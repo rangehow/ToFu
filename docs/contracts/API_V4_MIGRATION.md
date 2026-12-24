@@ -7,8 +7,8 @@ belongs to [API_CONTRACT.md](API_CONTRACT.md).
 
 ## Handler ownership and mounting
 
-`routes/api_v1/` is the shared handler carrier namespace. It remains live code:
-`routes/api_v4/__init__.py` projects every blueprint in `ALL_V1_BLUEPRINTS`
+`packages/tofu-front-rs/host/src/routes/` is the shared handler carrier namespace. It remains live code:
+`packages/tofu-front-rs/host/src/routes/` projects every blueprint in `ALL_V1_BLUEPRINTS`
 through `lib.api_v4.copy_blueprint_to_v4`. The projection changes the mount
 prefix and response boundary, preserving the same view functions, decorators,
 services, owner checks and domain policy. Some handler carriers already declare
@@ -57,11 +57,11 @@ compression and client parsing, not the handler's read. **Rejected:** hashing
 the final body never matches because of `meta`; a transport response cache
 would duplicate the browser cache and is excluded by the endpoint-registry
 rules; dropping `meta` would break the published envelope. Spec:
-`tests/api/test_api_v4_conditional_reads.py`.
+the owning crate's test suite.
 
 **Problem:** helper responses already own their JSON value, but the generic v4
 boundary parsed the framework's serialized bytes again, including on a matching
-304. **Decision:** `lib/http_transport/json_response.py` retains response-local
+304. **Decision:** `packages/tofu-front-rs/host/src/routes/http_client.rs` retains response-local
 provenance for unchanged stock Quart JSON output. The v4 boundary consumes it
 only after checking the actual response bytes. A matching validator can return
 304 without decoding; a helper-owned flat dict of exact immutable JSON scalars
@@ -87,7 +87,7 @@ serialized bytes; copying every graph first increased a nested-result prototype
 from 50.4–51.0 ms to 76.8–79.7 ms. Building the final envelope in each helper
 would precede the existing status/raw/cache-policy boundary and still require
 the original representation for its validator. Specs:
-`tests/api/test_api_v4_json_provenance.py`, alongside the conditional-read and
+the owning crate's test suite, alongside the conditional-read and
 product-boundary tests.
 
 Browser transport and public SDKs unwrap one recognized success envelope for
@@ -107,7 +107,7 @@ Defaults are `ACTIVE_API_MAJOR=4` and `API_V4_ENABLED=True`. Explicit
 this is supported runtime configuration, not the production test default.
 The v4 product projection has its own assembly latch; native Conversation Sync
 is independent. Tests of retired-major fencing, configuration and projection
-use small explicitly configured apps in `tests/api/test_api_v4_contract.py`.
+use small explicitly configured apps in the owning crate's test suite.
 
 Auth's v4 public-path policy is derived from the shared handler allowlist.
 No browser flag grants authority or changes server response shaping.
@@ -116,12 +116,12 @@ No browser flag grants authority or changes server response shaping.
 
 Authored browser clients address the released v4 mount directly. Generated
 orchestration clients project internal handler paths to the generated release
-major in `lib/orchestration/browser_endpoint_contract.py`, before TypeScript
+major in `packages/tofu-orchestration/`, before TypeScript
 emission. They do not require the transport's stale-link rewrite to operate.
 The rewrite remains for old links and external callers; it is not permission
 for new browser clients to introduce retired paths.
 
-`tests/frontend/test_frontend_api_contract.py` validates an AST inventory of
+the owning crate's test suite validates an AST inventory of
 retained and typed clients against production route assembly. The matcher uses
 Werkzeug converters, not normalized path equality, so generic collections and
 slide page suffixes are checked accurately. Dynamic caller/server-owned URLs

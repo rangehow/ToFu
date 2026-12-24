@@ -45,6 +45,14 @@ all-scenario latency/capacity claim follows. Real-provider/browser latency and
 sustained soak remain uncovered. Exact identities, bounds and samples live in
 `tofudb_rotation_publication_latency_20261009.json`.
 
+The real-file history regression waits for the CONTROL sync entry signal or
+publisher exit. It commits the successor before releasing the sync gate, then
+reopens and verifies the acknowledged bytes. The background-pack regressions
+wait for the worker's first round result after it updates its counters. These
+fixtures use operation results so slow preparation and file I/O before the
+CONTROL sync do not consume the time allowed to prove foreground progress
+while that sync is paused.
+
 Verification: 1,654 native tests pass (four explicitly ignored), including the
 new publication I/O error/short-write/lost-sync matrices and real blocked-fsync
 foreground tests; 25 provider-ingress/child-delivery tests pass. The candidate
@@ -556,7 +564,7 @@ prepared packs, full-catalog replacements, source bytes and attempted loose
 writes. Four process-lifetime atomic counters retain 32 bytes and reset at exit;
 preparation counters are not proof that CONTROL publication committed.
 
-`benchmarks/storage_write_pipeline.py` drives the production event FIFO before
+benchmarks/ (retired to git history) drives the production event FIFO before
 real semantic writes, checks push only after ACK, and delegates running/final
 SIGKILL, exact content/event replay and offline integrity to the retained
 conversation harness. Anchors separately measure FIFO delay, storage ACK,
@@ -580,7 +588,7 @@ browser/network rendering latency remain uncovered. Initial fresh authorities
 also do not reproduce a production-sized full catalog or sustained soak.
 
 Run `python3
-benchmarks/storage_write_pipeline.py --binary /path/to/tofu-db --directory
+benchmarks/storage_write_pipeline --binary /path/to/tofu-db --directory
 /path/to/disposable-volume --conversations 1000 --submission-mode queued --output /tmp/pipeline.json`.
 The exit status requires correctness, latency and coverage; `acceptance` retains
 each result independently. Failures remain evidence and never become a speedup
@@ -648,10 +656,10 @@ markers have native ACK/receive/DOM anchors, and reload renders each once.
 Maximum observed ACK-to-SSE was 214 ms; SSE-to-DOM was 19 ms. Providers are
 synthetic; sustained soak and paid-provider capacity remain uncovered.
 
-Reproduction: `benchmarks/task_delivery_waiters.py --reference <frozen-source>`;
-`benchmarks/storage_write_pipeline.py --submission-mode queued
+Reproduction: benchmarks/ --reference <frozen-source> (retired to git history);
+`benchmarks/storage_write_pipeline --submission-mode queued
 --stream-interval-ms 0`; native-backed visual test
-`tests/e2e/test_e2e_storage_stream_pipeline.py`. Exact source identities,
+the owning crate's test suite. Exact source identities,
 measurements, rejected controls and declared coverage live in
 `tofudb_storage_pipeline_deep_20261011.json`.
 
@@ -790,7 +798,7 @@ where existing validation returns immediately. This is why the low-concurrency
 neighbors are retained even though they do not provide precise micro-costs.
 
 Evidence lives under the ignored local directory
-`data/benchmarks/tofudb-parallel-20261019/stream-occ/`: all twelve reports and
+`data/benchmarks/`: all twelve reports and
 resource series, runner, summary, test/build logs, source patch and frozen
 artifacts. Both arms use the ac1df5394 Python client/fixture (benchmark SHA-256
 `2d96fe8c83d53e19ddf270b82821b5592fa16e0c408f0bec5065ccb4aa4e424a`),
@@ -877,7 +885,7 @@ are retained locally in `.tofu/evidence/storage-maintenance-preparation-20261027
 
 ### Application retention commands on the command preparation lane (2026-10-29)
 
-**Problem.** The application's retention owner (`lib/tasks_pkg/event_log.py`)
+**Problem.** The application's retention owner (`packages/tofu-tasks/`)
 still sent `turn.sync.prune`, `event.prune` and `turn.events.prune` through the
 exclusive writer path, so their cold index scans and payload decoding ran under
 the authority mutex. Production `authority_hold` lines (holds of at least 1 s)
@@ -1207,7 +1215,7 @@ batches averaged 1.01-1.05 frames under bulk load.
 
 **Verification.** `server::tests::stalled_wal_write_never_holds_the_authority_against_renewals_claims_or_reads`
 (a deterministic gate on the next WAL write) and
-`tests/tofudb/test_wal_stall_liveness.py` (a real Normal daemon under an
+the owning crate's test suite (a real Normal daemon under an
 `LD_PRELOAD` shim that blocks `.wal` writes; its bound is the worker lease
 contract's 40 s renewal window) fail on `bbb20ee8b3` and pass here.
 `wal::buffer_tests` covers queued Normal frames, the unsynced power-loss
@@ -1231,7 +1239,7 @@ production build, source `e899376a`; candidate source `4a2dd35e`):
   interference on both (base 16-438 ms, candidate 77-2,380 ms; median of the
   per-run p99s 265 ms against 267 ms): a response still waits for its own
   write.
-- Production-shaped mix (`scripts/tofudb_load_test.py`, Normal, 120 s per
+- Production-shaped mix (`scripts/`, Normal, 120 s per
   scale, one run each, 0 errors): at 3x, heartbeat p50/p99 48/211 to
   21/164 ms, `worker_job.claim_next` 205/308 to 57/122 ms,
   `worker_job.complete` 209/358 to 61/91 ms, `record.get` p99 38 to 21 ms,
@@ -1244,8 +1252,53 @@ production build, source `e899376a`; candidate source `4a2dd35e`):
 `stabilize_control_slots`, catalog publication, and rotation seal and install)
 still waits there for the synced frontier, which now includes frames the writer
 has not written; a volume stall that outlasts the gap between such publications
-still reaches the authority, later than before. Exclusive execution and
-commit-time validation reads (`execute` 26% and `read` 22% of the same
-1,012 s) are unchanged.
+still reaches the authority, later than before.
+
+## Single-compile dispatch, DB-4 rotation pages, and 3-phase segment spills (2026-12)
+
+**Problem.** Four remaining sources of write-path amplification persisted:
+(1) rotation publication (`engine_rotation_publication.rs`) still called
+`HistoryManifest::publish_pages` instead of `publish_pages_skipping_present`,
+rewriting already-durable manifest pages on every rotation;
+(2) `server.rs` compiled `TransactionIr` 2–4× per request across parallel
+preparation, `rehearse_exclusive_execution`, exclusive execution, and deferred
+spill replay, and re-ran `rehearse_exclusive_execution` even when parallel
+preparation had already warmed pages and `ChunkEncodingMemoGuard`;
+(3) `Engine::commit_envelope` deep-cloned `TransactionEnvelope` (including
+`inline_payload`) inside the authority hold solely to return `block_ids`;
+(4) multi-block deferred spills (`server.rs`, DB-5 Route 2) wrote one loose file
++ rename + shard dir sync per block off-lock, and oversized background overlay
+merges (`maintenance.rs`, DB-5 Route 3) repeatedly halved/re-encoded slices to
+fit `MAX_CARRIED_PAYLOAD_BYTES` and wrote megabytes of COW pages into the active
+WAL.
+
+**Decision.**
+- **DB-4 rotation manifest reuse**: `PreparedRotationPublication` captures the
+  previous durable manifest page set and calls
+  `HistoryManifest::publish_pages_skipping_present`.
+- **Single-compile dispatch & warm fallback**: `semantic_executor::compile_admitted_command_once`
+  compiles `TransactionIr` once off-lock inside a request-scoped
+  `ChunkEncodingMemoGuard`, skips `rehearse_exclusive_ir` when parallel
+  preparation already ran on a replica, and executes the compiled `&TransactionIr`
+  directly under the authority mutex (`dispatch_admitted_compiled`).
+- **Zero-clone commit envelope**: `Engine::commit_envelope` clones only
+  `envelope.block_ids` before moving `envelope` into `CommittedTransaction`.
+- **Shared 3-phase lock-free segment adoption (DB-5 Route 2 & Route 3)**:
+  `BlockStore::pack_payloads_into_segments` writes multi-block payloads into
+  GC-protected `TDBSEG01` segment(s) off-lock (deferring retirement on unadopted
+  drop), and `Engine::{try_prepare_external_segment_adoption, finish_external_segment_adoption}`
+  + `publish_prepared_external_segment_adoption` publish the extended
+  `PayloadManifest` + stabilized `CONTROL` chain outside the authority mutex
+  with zero block-store I/O under the writer. Both multi-block deferred spills
+  (`server.rs`, collapsing a 5.2 MiB spill from hundreds of loose VFS ops to 8
+  off-lock ops and 0 writer-held ops) and oversized background overlay merges
+  (`maintenance.rs`, gated solely by the existing protocol bound
+  `MAX_CARRIED_PAYLOAD_BYTES`) reuse this single primitive.
+
+**Alternatives rejected.** Publishing `PayloadManifest` synchronously under the
+authority mutex during deferred spill violates the zero-writer-I/O spill
+invariant (`server_spill_tests.rs`). Adding a smaller arbitrary byte threshold
+to pack tiny overlay merges would introduce a tuning knob and burn
+`MAX_PAYLOAD_SEGMENTS` slots / extra `CONTROL` fsyncs on small 20 KiB merges.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

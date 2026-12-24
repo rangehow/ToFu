@@ -1,5 +1,5 @@
 //! Pure-Rust vision prompt builder, stream response extractor, asset update
-//! payload builder (shared by `enrichment.py` and `image_ocr_jobs.py`),
+//! payload builder (shared by `enrichment` and `image_ocr_jobs`),
 //! owner-inventory cursor check, and enrichment lane snapshot formatting.
 
 use crate::error::{StudioError, StudioResult};
@@ -92,9 +92,32 @@ fn val_str(v: Option<&Value>) -> String {
     }
 }
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn asset_update_command_id(
+    mode: &str,
+    user_id: i64,
+    worker_intent_id: &str,
+    receipt_key: &str,
+) -> String {
+    let candidate = format!("knowledge.asset.{mode}:{user_id}:{worker_intent_id}:{receipt_key}");
+    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        let canonical = serde_json::to_vec(&json!([mode, user_id, worker_intent_id, receipt_key]))
+            .unwrap_or_default();
+        let digest = sha256_hex(&canonical);
+        format!("knowledge.asset.{mode}:{user_id}:{digest}")
+    }
+}
+
 /// RPC: `knowledge_enrichment_build_asset_update`
-/// Shared payload builder for `enrichment.py` (`ready`, `missing`, `failed`)
-/// and `image_ocr_jobs.py` (`ocr`).
+/// Shared payload builder for `enrichment` (`ready`, `missing`, `failed`)
+/// and `image_ocr_jobs` (`ocr`).
 pub fn op_build_asset_update(payload: &Value) -> StudioResult<Value> {
     let mode = payload
         .get("mode")
@@ -107,7 +130,7 @@ pub fn op_build_asset_update(payload: &Value) -> StudioResult<Value> {
 
     match mode {
         "missing" => Ok(json!({
-            "command_id": format!("knowledge.asset.missing:{user_id}:{worker_intent_id}:{receipt_key}"),
+            "command_id": asset_update_command_id("missing", user_id, &worker_intent_id, &receipt_key),
             "updates": {
                 "description": "",
                 "enrichment_status": "failed",
@@ -118,7 +141,7 @@ pub fn op_build_asset_update(payload: &Value) -> StudioResult<Value> {
             let err = val_str(payload.get("error"));
             let truncated = char_prefix(&err, 1000).to_owned();
             Ok(json!({
-                "command_id": format!("knowledge.asset.failed:{user_id}:{worker_intent_id}:{receipt_key}"),
+                "command_id": asset_update_command_id("failed", user_id, &worker_intent_id, &receipt_key),
                 "updates": {
                     "description": "",
                     "enrichment_status": "failed",
@@ -155,7 +178,7 @@ pub fn op_build_asset_update(payload: &Value) -> StudioResult<Value> {
             let chunk_content = proxy_text(&doc_name, &enriched_val);
             let chunk_search_text = index_text(&doc_name, &section, &chunk_content, Some(4096));
             Ok(json!({
-                "command_id": format!("knowledge.asset.ready:{user_id}:{worker_intent_id}:{receipt_key}"),
+                "command_id": asset_update_command_id("ready", user_id, &worker_intent_id, &receipt_key),
                 "updates": {
                     "description": description,
                     "enrichment_status": "ready",
@@ -194,7 +217,7 @@ pub fn op_build_asset_update(payload: &Value) -> StudioResult<Value> {
             let chunk_content = proxy_text(&doc_name, &enriched_val);
             let chunk_search_text = index_text(&doc_name, &section, &chunk_content, None);
             Ok(json!({
-                "command_id": format!("knowledge.asset.ocr:{user_id}:{worker_intent_id}:{receipt_key}"),
+                "command_id": asset_update_command_id("ocr", user_id, &worker_intent_id, &receipt_key),
                 "updates": {
                     "ocr_text": ocr_text,
                 },
@@ -299,5 +322,131 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.error_type, "RuntimeError");
         assert!(err.message.contains("did not advance"));
+    }
+
+    #[test]
+    fn test_build_asset_update_command_id_hygiene_and_tenant_scope() {
+        let asset_id = "asset-42";
+        let receipt_key = sha256_hex(asset_id.as_bytes());
+        let expected_fallback = |mode: &str, user_id: i64, intent: &str| {
+            let canonical = serde_json::to_vec(&json!([mode, user_id, intent, receipt_key]))
+                .expect("serialize canonical command_id tuple");
+            format!(
+                "knowledge.asset.{mode}:{user_id}:{}",
+                sha256_hex(&canonical)
+            )
+        };
+
+        let mut seen_oversized_digests = std::collections::HashSet::new();
+        for mode in ["missing", "failed", "ready", "ocr"] {
+            let short_intent = "intent-abc_123";
+            let short_cmd = op_build_asset_update(&json!({
+                "mode": mode,
+                "user_id": 7,
+                "asset_id": asset_id,
+                "worker_intent_id": short_intent,
+            }))
+            .unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                short_cmd,
+                format!("knowledge.asset.{mode}:7:{short_intent}:{receipt_key}")
+            );
+
+            // Exact 200-byte candidate preserves legacy string; 201 bytes hashes.
+            let prefix_len = format!("knowledge.asset.{mode}:7::").len() + receipt_key.len();
+            let exact_intent = "a".repeat(200 - prefix_len);
+            let exact_cmd = op_build_asset_update(&json!({
+                "mode": mode,
+                "user_id": 7,
+                "asset_id": asset_id,
+                "worker_intent_id": exact_intent,
+            }))
+            .unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(exact_cmd.len(), 200);
+            assert_eq!(
+                exact_cmd,
+                format!("knowledge.asset.{mode}:7:{exact_intent}:{receipt_key}")
+            );
+
+            let over_by_one = "a".repeat(200 - prefix_len + 1);
+            let over_one_cmd = op_build_asset_update(&json!({
+                "mode": mode,
+                "user_id": 7,
+                "asset_id": asset_id,
+                "worker_intent_id": over_by_one,
+            }))
+            .unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(over_one_cmd, expected_fallback(mode, 7, &over_by_one));
+            assert!(over_one_cmd.len() <= 200);
+            assert!(!over_one_cmd.bytes().any(|b| b.is_ascii_control()));
+
+            let huge_intent = "x".repeat(250);
+            let huge_cmd_u1 = op_build_asset_update(&json!({
+                "mode": mode,
+                "user_id": 1,
+                "asset_id": asset_id,
+                "worker_intent_id": huge_intent,
+            }))
+            .unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let huge_cmd_u2 = op_build_asset_update(&json!({
+                "mode": mode,
+                "user_id": 2,
+                "asset_id": asset_id,
+                "worker_intent_id": huge_intent,
+            }))
+            .unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(huge_cmd_u1, expected_fallback(mode, 1, &huge_intent));
+            assert_eq!(huge_cmd_u2, expected_fallback(mode, 2, &huge_intent));
+            assert!(huge_cmd_u1.len() <= 200);
+            assert!(huge_cmd_u2.len() <= 200);
+            assert_ne!(huge_cmd_u1, huge_cmd_u2);
+            let d1 = huge_cmd_u1.rsplit(':').next().unwrap().to_owned();
+            let d2 = huge_cmd_u2.rsplit(':').next().unwrap().to_owned();
+            assert_ne!(d1, d2);
+            assert!(seen_oversized_digests.insert(d1));
+
+            for bad_intent in ["bad\rintent", "bad\nintent", "bad\0intent", "a\r\n\0b"] {
+                let bad_u1 = op_build_asset_update(&json!({
+                    "mode": mode,
+                    "user_id": 1,
+                    "asset_id": asset_id,
+                    "worker_intent_id": bad_intent,
+                }))
+                .unwrap()["command_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let bad_u2 = op_build_asset_update(&json!({
+                    "mode": mode,
+                    "user_id": 2,
+                    "asset_id": asset_id,
+                    "worker_intent_id": bad_intent,
+                }))
+                .unwrap()["command_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert_eq!(bad_u1, expected_fallback(mode, 1, bad_intent));
+                assert_eq!(bad_u2, expected_fallback(mode, 2, bad_intent));
+                assert!(bad_u1.len() <= 200);
+                assert!(!bad_u1.bytes().any(|b| b.is_ascii_control()));
+                assert_ne!(bad_u1, bad_u2);
+            }
+        }
     }
 }

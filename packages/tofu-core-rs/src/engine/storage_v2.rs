@@ -13,13 +13,24 @@
 //! dispatcher; this adapter does not invent a second projection or queue policy.
 
 mod binding;
+mod headless;
+pub(crate) use binding::{
+    active_human_steers, commit_human_guidance_answer, human_steer_record,
+    start_attempt_with_project_grant,
+};
 pub use binding::{
-    claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
-    dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_all_task_events,
-    read_attempt, read_checkpoint_archive, read_resume_source_plan, read_turn_record,
-    retire_attempt_interrupted, start_attempt, verify_worker_claim_state, CheckpointArchive,
-    PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection, StorageV2DurableStore,
-    WorkerClaim,
+    claim_horizon, claim_next_worker_job, complete_worker_job, coordination_owner_source,
+    create_successor_attempt, dispatch_attempt_worker, heartbeat_worker_job,
+    list_compaction_archives, read_all_task_events, read_attempt, read_checkpoint_archive,
+    read_resume_source_plan, read_turn_record, resolve_owner_request_source,
+    retire_attempt_interrupted, retire_attempt_interrupted_with_options, start_attempt,
+    verify_worker_claim_state, CheckpointArchive, PreparedTurnEvent, SteerRequeue, StorageIdentity,
+    StorageProjection, StorageV2DurableStore, WorkerClaim,
+};
+pub use headless::{
+    is_scoped_headless_tool_task_id, owns_sqlite_headless_tool_record,
+    owns_tofudb_headless_tool_record, paid_headless_round_id, HeadlessTaskStore,
+    PaidHeadlessProtocol, PaidHeadlessRoute, PAID_CONTEXT,
 };
 
 use std::sync::Arc;
@@ -28,6 +39,12 @@ use serde_json::Value;
 use tofu_storage_client::CredentialRedactor;
 
 use super::redaction::SettlementRedactor;
+
+pub(crate) fn worker_cancellation_requested(job_or_claim: &Value) -> bool {
+    job_or_claim["cancelRequestedAtMs"]
+        .as_u64()
+        .is_some_and(|at| at > 0)
+}
 
 /// `SettlementRedactor` over the storage client's credential redactor.
 pub struct StorageCredentialRedactor(pub Arc<CredentialRedactor>);

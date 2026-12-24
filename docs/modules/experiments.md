@@ -1,8 +1,12 @@
 # Module map — experiments
 
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
+
 ## Responsibility and entry points
 
-`lib/experiments/` owns the versioned capability boundary for controlled
+packages/tofu-core-utils/src/experiments/ owns the versioned capability boundary for controlled
 experiments. Its public entry points are `resolve_experiment_spec`,
 `assign_experiment`, `apply_experiment`, `compile_experiment_application`,
 `compile_metric_extractor`, and
@@ -11,7 +15,7 @@ registry; it does not import routes, task managers, or a database backend.
 
 The machine-readable durable definition is
 [`contracts/experiments_v1.schema.json`](../../contracts/experiments_v1.schema.json).
-`lib/cost_experiments/cost_experiments.py` is the product adapter for the maintained context-cost
+packages/tofu-core-utils/src/cost_experiments is the product adapter for the maintained context-cost
 experiment. It owns compatibility fields and diagnostic rollups, but delegates
 strategy resolution, assignment, metric extraction, and the final decision to
 the generic capability layer.
@@ -40,14 +44,14 @@ benchmark also rejects retired working-set arms and cannot promote their knobs.
 
 | Owner | Owns | Must not own |
 |---|---|---|
-| `contracts.py` | structural validation, canonical JSON, immutable spec digest | product request fields or statistics |
-| `registry.py` | atomic, version-aware plugin mount/unmount, entry-point discovery, callback-free catalog | experiment activation or fallback policy |
-| `service.py` | owner-aware bucketing, provider identity checks, strategy application, compiled metric plans, analyzer dispatch | HTTP, storage, or product-specific metrics |
+| `contracts` | structural validation, canonical JSON, immutable spec digest | product request fields or statistics |
+| `registry` | atomic, version-aware plugin mount/unmount, entry-point discovery, callback-free catalog | experiment activation or fallback policy |
+| `service` | owner-aware bucketing, provider identity checks, strategy application, compiled metric plans, analyzer dispatch | HTTP, storage, or product-specific metrics |
 | a plugin | strategies, conflict policy, metric extractors, analyzer | user identity, persistence, or route behavior |
-| `cost_experiments.py` | context-cost adapter, outcome diagnostics, legacy settings/report shape | provider discovery or generic assignment algorithms |
-| `cost_experiment_repository.py` | owner-scoped cursor resumption, source-scan and result bounds | SQL, backend paths, or statistical decisions |
+| `cost_experiments` | context-cost adapter, outcome diagnostics, legacy settings/report shape | provider discovery or generic assignment algorithms |
+| `cost_experiment_repository` | owner-scoped cursor resumption, source-scan and result bounds | SQL, backend paths, or statistical decisions |
 | storage semantic operation | bounded legacy-record walk, owner/exact-window filtering, compact outcome projection | statistical decisions |
-| `routes/config.py` | HTTP parsing, off-loop storage call, response envelope | SQL, bucketing, or inference |
+| `packages/tofu-front-rs/host/src/routes/` | HTTP parsing, off-loop storage call, response envelope | SQL, bucketing, or inference |
 
 This split is deliberate: adding a strategy does not require changing the
 assignment kernel, and changing storage does not require reimplementing the
@@ -110,6 +114,30 @@ rows. Exact experiment/window and current conversation ownership are rechecked
 before the 5,000-result cap. Exhausting the source bound marks the report
 truncated, which blocks promotion rather than treating an incomplete scan as
 evidence.
+
+The Rust server serves `/api/v4/cost-experiments/report` through
+`tofu_core_utils::cost_experiments::CostExperimentReport`. It normalizes the
+saved configuration, scans the selected storage authority using the
+authenticated owner, and then computes the arm metrics and promotion decision.
+The shipped context-cost provider fingerprints retain compatibility with
+frozen outcomes. If a saved metric provider or analyzer cannot be matched,
+the report keeps descriptive counts and marks the decision invalid. A failed
+storage request or malformed page produces an HTTP error, preserving the
+distinction between a verified empty cohort and an unavailable report.
+
+The `/api/v4/server-config` settings routes use the same Rust config
+normalizer as the report. The save operation validates immutable fields
+against the fresh file under the settings writer lock before applying other
+fields in the submitted document. The server supplies the lifecycle timestamps
+when it starts or seals an experiment. Repeating the same save preserves the
+stored config and sealed experiment IDs remain closed.
+
+HTTP settings, the legacy Artificial Analysis key cleanup, and bootstrap
+provider staging hold `server_config.json.lock` across the read and atomic
+replacement. Locking the document itself would release protection when a writer
+renames another inode into place. Bootstrap preserves existing file permissions,
+uses private permissions for a new file, and returns an error if it cannot parse
+the saved object. Its pending provider draft keeps its separate atomic file.
 
 Provider metadata, never callbacks, is discoverable at
 `GET /api/v1/experiments/capabilities`.
@@ -192,12 +220,12 @@ registry, assignment service, or decision vocabulary.
 
 ## Tests
 
-- `tests/experiments/test_experiment_framework.py`: registry rollback/version coexistence,
+- the owning crate's test suite: registry rollback/version coexistence,
   immutable specs, owner-scoped assignment, drift/failure behavior, schema, and
   compiled metric/analyzer dispatch.
-- `tests/cost/test_cost_experiments.py`: product adapter, persistence outcome,
+- the owning crate's test suite: product adapter, persistence outcome,
   repository cursor resumption, report, and HTTP capability/report surfaces.
-- `tests/storage/test_storage_authority_sql_contract.py::test_task_results_cost_experiment_scan_projects_only_outcomes`:
+- `tests/::test_task_results_cost_experiment_scan_projects_only_outcomes`:
   compact owner/experiment projection and post-filter cap semantics.
-- `tests/context/test_context_efficiency_audit.py::test_benchmark_jsonl_budget_public_price_and_acceptance`:
+- `tests/::test_benchmark_jsonl_budget_public_price_and_acceptance`:
   benchmark non-inferiority release gate.

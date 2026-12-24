@@ -1339,24 +1339,28 @@
         assert_eq!(engine.transaction_snapshot().unwrap().len(), 2);
     }
 
+    fn prepare_fault_shards(vfs: &DeterministicVfs) {
+        // Hashes containing per-authority metadata can land in an existing
+        // shard in one fixture and a fresh shard in another. Fix directory
+        // prerequisites so the targeted sync ordinal is stable.
+        for shard in 0..=u8::MAX {
+            let path = Path::new("/data/blocks").join(format!("{shard:02x}"));
+            match vfs.metadata(&path) {
+                Ok(crate::vfs::FileKind::Directory) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    vfs.create_dir(&path).unwrap()
+                }
+                result => panic!("unexpected fault fixture shard: {result:?}"),
+            }
+        }
+        vfs.sync_directory(Path::new("/data/blocks")).unwrap();
+    }
+
     #[test]
     fn failed_control_publication_requires_reopen_before_more_authority_work() {
         let initialized = || {
             let (vfs, engine) = initialized_simulated_engine();
-            // Hashes containing per-authority metadata can land in an existing
-            // shard in one fixture and a fresh shard in another. Fix directory
-            // prerequisites so the targeted CONTROL-sync ordinal is stable.
-            for shard in 0..=u8::MAX {
-                let path = Path::new("/data/blocks").join(format!("{shard:02x}"));
-                match vfs.metadata(&path) {
-                    Ok(crate::vfs::FileKind::Directory) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        vfs.create_dir(&path).unwrap()
-                    }
-                    result => panic!("unexpected CONTROL fixture shard: {result:?}"),
-                }
-            }
-            vfs.sync_directory(Path::new("/data/blocks")).unwrap();
+            prepare_fault_shards(&vfs);
             vfs.arm_fault(None).unwrap();
             (vfs, engine)
         };
@@ -1406,6 +1410,37 @@
         assert!(!recovered.is_restart_required());
         assert!(recovered.state().durable_sequence <= 1);
         recovered.commit(b"after recovery").unwrap();
+    }
+
+    #[test]
+    fn raw_checkpoint_republishes_a_visible_history_segment_after_reopen() {
+        let (vfs, mut engine) = initialized_simulated_engine();
+        prepare_fault_shards(&vfs);
+        engine.commit(b"checkpoint me").unwrap();
+        // With the shard names already durable and no pending payloads,
+        // the first directory sync publishes the renamed history segment.
+        vfs.arm_operation_fault(
+            Operation::SyncDirectory,
+            1,
+            FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
+        )
+        .unwrap();
+        assert_eq!(engine.checkpoint().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(vfs.operation_fault_fired().unwrap());
+        assert!(vfs.trace().unwrap().contains(&Operation::Rename));
+        drop(engine);
+
+        vfs.arm_fault(None).unwrap();
+        let mut retry = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        assert_eq!(retry.checkpoint().unwrap(), 1);
+        drop(retry);
+        vfs.crash().unwrap();
+        let recovered = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
+        assert_eq!(recovered.state().checkpoint_sequence, 1);
+        assert_eq!(
+            recovered.transaction_snapshot().unwrap()[0].envelope.inline_payload,
+            b"checkpoint me"
+        );
     }
 
     #[test]
@@ -2052,6 +2087,49 @@
                     b"large result"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn prepared_batch_transfers_encoded_envelopes_and_result_ids() {
+        let (_vfs, mut engine) = initialized_simulated_engine();
+        let prepared = BatchTransaction {
+            inline_payload: b"prepared".to_vec(),
+            block_payloads: vec![b"carried".to_vec()],
+        }.prepare().unwrap();
+        let bytes = prepared.encoded_envelope.as_ptr();
+        let ids = prepared.block_ids.as_ptr();
+        let results = engine.commit_prepared_batch(vec![prepared]).unwrap();
+        let committed = &engine.committed_transactions()[0];
+        assert_eq!(committed.encoded_envelope.as_ptr(), bytes);
+        assert_eq!(results[0].block_ids.as_ptr(), ids);
+        assert_eq!(committed.envelope.block_ids, results[0].block_ids);
+        assert_eq!(committed.sequence, results[0].sequence);
+    }
+
+    #[test]
+    fn durable_reference_checks_reject_missing_and_corrupt_block_or_root_before_wal() {
+        for is_root in [false, true] {
+            let (vfs, mut engine) = initialized_simulated_engine();
+            let id = BlockId::for_payload(b"verified");
+            let commit = |engine: &mut Engine| if is_root {
+                engine.commit_references_with_authority_state(b"root", &[], Some(id))
+            } else {
+                engine.commit_references(b"block", &[id])
+            };
+            assert_eq!(commit(&mut engine).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(engine.blocks.put_loose(b"verified").unwrap(), id);
+            assert_eq!(commit(&mut engine).unwrap().sequence, 1);
+            assert_eq!(commit(&mut engine).unwrap().sequence, 2);
+            let len = engine.wal_len();
+            let mut file = vfs.open(&indexed_block_path(id), crate::vfs::OpenRequest {
+                write: true, ..Default::default()
+            }).unwrap();
+            file.write_all_at(0, b"X").unwrap();
+            engine.blocks.set_cache_capacity_bytes(0).unwrap();
+            assert_eq!(commit(&mut engine).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(engine.wal_len(), len);
+            assert_eq!(engine.state().durable_sequence, 2);
         }
     }
 
@@ -3187,11 +3265,12 @@
             .iter()
             .filter(|operation| matches!(operation, Operation::Read))
             .count();
-        // Carried-first replay touches only LOCK/CONTROL/store-format.v1/active.wal:
-        // the file operation count of a reopen must never scale with the number
-        // of WAL-carried block references (one open+read each on the old path).
+        // Carried-first replay touches only LOCK/CONTROL/store-format.v1/
+        // recovery-witness.cache/active.wal: the file operation count of a
+        // reopen must never scale with the number of WAL-carried block
+        // references (one open+read each on the old path).
         assert!(
-            opens <= 5 && reads <= 4,
+            opens <= 6 && reads <= 4,
             "reopen probed loose files: opens={opens} reads={reads}"
         );
         for (payload, block_id) in payloads.iter().zip(block_ids.iter()) {
@@ -3990,6 +4069,93 @@
         let reopened = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
         assert_eq!(reopened.payload_segment_count(), 1);
         assert_eq!(reopened.read_block(id).unwrap(), b"stalled-background-pack");
+    }
+
+    #[test]
+    fn unsealed_checkpoint_holds_the_old_unlink_until_the_successor_barrier() {
+        let (vfs, mut engine) = initialized_simulated_engine();
+        engine.commit(b"first").unwrap();
+        engine.checkpoint_indexed().unwrap();
+        drop(engine);
+        let mut engine = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        engine.commit(b"second").unwrap();
+        vfs.arm_fault(None).unwrap();
+        let snapshot = generation_snapshot(&mut engine);
+        // ENOENT does not prove the deletion survived a crash. The empty
+        // successor will publish that same directory before CONTROL advances.
+        assert_eq!(vfs.trace().unwrap(), vec![Operation::RemoveFile]);
+        assert!(!engine.wal_retirement.ready_for_rotation().unwrap());
+        let outcome = encode_rotation_segments(&snapshot);
+        assert_eq!(engine.finish_rotation_checkpoint(snapshot, outcome).unwrap(), 2);
+        assert!(engine.wal_retirement.ready_for_rotation().unwrap());
+        let durable = Arc::new(vfs.fork_durable().unwrap());
+        let reopened = Engine::open_with_vfs(Path::new("/data"), durable).unwrap();
+        assert_eq!(reopened.state.checkpoint_sequence, 2);
+        assert_eq!(reopened.transaction_at(1).unwrap().unwrap().envelope.inline_payload, b"first");
+        assert_eq!(reopened.transaction_at(2).unwrap().unwrap().envelope.inline_payload, b"second");
+    }
+
+    #[test]
+    fn successor_barrier_covers_visible_and_unsynced_retirements_across_faults() {
+        let home = Path::new("/data");
+        let old = crate::wal::active_log_path(home, 1).unwrap();
+        let (seed, mut db) = initialized_simulated_engine();
+        // Leave generation one for the next open to retire.
+        let registration = db.wal_retirement.register_worker().unwrap();
+        db.commit(b"first").unwrap();
+        db.checkpoint_indexed().unwrap();
+        db.commit(b"second").unwrap();
+        drop(db);
+        drop(registration);
+        let setup = |already_unlinked| {
+            let vfs = Arc::new(seed.fork_durable().unwrap());
+            if already_unlinked {
+                vfs.remove_file(&old).unwrap(); // Simulate process death before directory sync.
+            }
+            let db = Engine::open_with_vfs(home, vfs.clone()).unwrap();
+            assert!(vfs.durable_file(&old).unwrap().is_some());
+            vfs.arm_fault(None).unwrap();
+            (vfs, db)
+        };
+        for missing in [false, true] {
+            let (vfs, mut db) = setup(missing);
+            assert_eq!(db.checkpoint_indexed().unwrap(), 2);
+            let trace = vfs.trace().unwrap();
+            // Serial VFS publishes the successor last, immediately before CONTROL.
+            let control = trace.iter().rposition(|op| *op == Operation::Write).unwrap();
+            let create = trace[..control].iter().rposition(|op| *op == Operation::Open).unwrap();
+            assert!(trace[create..control].contains(&Operation::SyncAll));
+            assert!(trace[create..control].contains(&Operation::SyncDirectory));
+            for (index, op) in trace[..=control].iter().enumerate() {
+                let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::PermissionDenied)];
+                match op {
+                    Operation::SyncDirectory | Operation::SyncAll => actions.push(FaultAction::DropSync),
+                    Operation::Write => actions.push(FaultAction::ShortWrite(1)),
+                    _ => {}
+                }
+                for action in actions {
+                    let (vfs, mut db) = setup(missing);
+                    vfs.arm_fault(Some(FaultRule { operation_number: index as u64 + 1, action })).unwrap();
+                    let result = db.checkpoint_indexed();
+                    assert_eq!(vfs.trace().unwrap().get(index), Some(op));
+                    if (create..control).contains(&index) && matches!(action, FaultAction::ErrorBefore(_)) {
+                        assert!(result.is_err());
+                        assert!(!db.wal_retirement.ready_for_rotation().unwrap());
+                    }
+                    let durable = Arc::new(vfs.fork_durable().unwrap());
+                    let mut recovered = Engine::open_with_vfs(home, durable.clone()).unwrap();
+                    assert_eq!(recovered.state.durable_sequence, 2);
+                    assert_eq!(recovered.transaction_at(1).unwrap().unwrap().envelope.inline_payload, b"first");
+                    assert_eq!(recovered.transaction_at(2).unwrap().unwrap().envelope.inline_payload, b"second");
+                    if result.is_ok() {
+                        assert_eq!(recovered.state.checkpoint_sequence, 2);
+                    } else {
+                        assert_eq!(recovered.checkpoint_indexed().unwrap(), 2);
+                    }
+                    assert!(durable.durable_file(&old).unwrap().is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -5268,7 +5434,7 @@
         // even if the selected suffix excludes that transaction.
         source[crate::history::SEGMENT_HEADER_BYTES + 8] ^= 1;
         let corrupt_id = engine.write_block(&source).unwrap();
-        engine.history_manifest.as_mut().unwrap().segments[0].block_id = corrupt_id;
+        Arc::make_mut(engine.history_manifest.as_mut().unwrap()).segments[0].block_id = corrupt_id;
         let mut visited = 0;
         let before = crate::history::decode_work();
         assert_eq!(engine.visit_transaction_metadata_from(64, |_| { visited += 1; Ok(()) }).unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -5286,7 +5452,7 @@
 
     impl Engine {
         pub(crate) fn install_paged_history_for_test(&mut self) -> Vec<BlockId> {
-            let manifest = self.history_manifest.as_mut().unwrap();
+            let manifest = Arc::make_mut(self.history_manifest.as_mut().unwrap());
             let pages = manifest.encode_test_pages().unwrap();
             assert!(pages.len() > 1);
             let dependencies = manifest.manifest_page_ids.clone();
@@ -5416,6 +5582,7 @@
         vfs.cap_directory_entries(&shard, DOLPHINFS_DIRECTORY_ENTRY_CAP).unwrap();
         let refused = vfs.create_dir(&shard.join("probe")).unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(121), "DolphinFS's exact errno: {refused}");
+        #[cfg(target_os = "linux")]
         assert_eq!(refused.raw_os_error(), Some(libc::EREMOTEIO));
 
         let (after, after_filler) = spilled_commit_payloads(SHARD, "refused at the cap", 0xb2);

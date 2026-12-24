@@ -1,4 +1,4 @@
-//! Paper library (bookshelf) operations (`operations_pkg/_papers.py`).
+//! Paper library (bookshelf) operations (`operations_pkg/_papers`).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,7 +12,7 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-const PAPER_FANIN_MAX_PAPERS: usize = 40;
+pub(crate) const PAPER_FANIN_MAX_PAPERS: usize = 40;
 const PAPER_FANIN_MAX_TEXT_CHARS: i64 = 6_000;
 const PAPER_QA_MAX_SOURCE_CHARS: i64 = 1_000_000;
 
@@ -63,8 +63,27 @@ pub(super) fn paper_library_put(session: &Session<'_>, payload: &Payload) -> OpR
 pub(super) fn paper_library_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let paper_id = required_text(payload, "id", 256)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let expected = if let Some(reference) = payload.get("expected_reference") {
+        let Ok(reference) = serde_json::from_value::<tofu_contracts::paper_library::PaperReference>(reference.clone())
+        else {
+            return fail("database_protocol_error", "Invalid paper library reference");
+        };
+        let Ok(updated_at) = i64::try_from(reference.updated_at) else {
+            return fail("database_protocol_error", "Invalid paper library revision");
+        };
+        Some((reference, updated_at))
+    } else {
+        None
+    };
     session.lock_key("paper.library", &format!("{user_id}:{paper_id}"));
-    let deleted = session.execute("DELETE FROM paper_library WHERE id=? AND user_id=?", &params![paper_id, user_id])?;
+    let deleted = if let Some((reference, updated_at)) = expected {
+        session.execute(
+            "DELETE FROM paper_library WHERE id=? AND user_id=? AND pdf_filename=? AND paper_hash=? AND updated_at=?",
+            &params![paper_id, user_id, reference.pdf_filename, reference.paper_hash, updated_at],
+        )?
+    } else {
+        session.execute("DELETE FROM paper_library WHERE id=? AND user_id=?", &params![paper_id, user_id])?
+    };
     Ok(json!({"deleted": deleted != 0}))
 }
 
@@ -161,7 +180,7 @@ pub(super) fn paper_library_get(session: &Session<'_>, payload: &Payload) -> OpR
     }
 }
 
-pub(super) fn paper_library_reader(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn paper_library_reader(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let paper_id = required_text(payload, "id", 256)?;
     let row = session.fetch_one(
@@ -174,7 +193,7 @@ pub(super) fn paper_library_reader(session: &Session<'_>, payload: &Payload) -> 
     }
 }
 
-pub(super) fn paper_library_inputs(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn paper_library_inputs(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let max_text_chars = integer(payload, "max_text_chars", Some(0), Some(0), Some(PAPER_FANIN_MAX_TEXT_CHARS))?;
     let offered = match get(payload, "arxiv_ids") {

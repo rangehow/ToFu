@@ -13,7 +13,7 @@ These are evidence defects even when retrieval succeeds.
 [subsequent extraction corrections](https://github.com/adbar/trafilatura/releases/tag/v2.3.1)
 through the existing serialized extractor. Network policies, source limits,
 link inventories and the BeautifulSoup fallback retain their current owners.
-`tests/test_html_fidelity.py` exercises the actual dependency, including repeated
+`packages/tofu-server/tests` exercises the actual dependency, including repeated
 calls, rather than mocking its output. Published package metadata and the
 workspace lockfile must both exclude the affected versions.
 
@@ -36,7 +36,7 @@ The native tree is call-local and remains under the existing extraction lock.
 
 Both extraction paths exclude explicit `hidden`, `aria-hidden="true"` and
 inline `display:none` elements while retaining visible following text. This
-does not evaluate stylesheets or JavaScript. `tests/test_html_value_blocks.py`
+does not evaluate stylesheets or JavaScript. `packages/tofu-server/tests`
 covers short multilingual fields, mixed inline links, hidden content, nearby
 prose, related cards and source order through the real dependency.
 
@@ -67,7 +67,7 @@ will quote the evidence correctly.
 after its initial shell. Removing all hidden elements immediately loses that
 received body and leaves navigation or an obsolete loading fallback.
 
-**Decision:** `fetch/html_streaming.py` restores recognized Fizz completion
+**Decision:** `fetch/html_streaming` restores recognized Fizz completion
 declarations before the shared extraction and fragment-selection boundary.
 The behavior follows React's
 [streaming contract](https://react.dev/reference/react-dom/server/renderToPipeableStream#streaming-more-content-as-it-loads)
@@ -111,7 +111,7 @@ content; parsing arbitrary application JSON invents a second rendering owner;
 requiring a browser spends more resources even when the HTML is already here.
 Raising SPA text thresholds misclassifies genuine short sources and does not
 recover received HTML. Keep those concerns with their existing owners.
-`tests/test_html_streaming.py` covers source order, nested/incomplete boundaries,
+`packages/tofu-server/tests` covers source order, nested/incomplete boundaries,
 visibility, fragment/code/table fidelity, runtime bootstrap syntax, ordinary
 fast paths and public fetching without an extra request. A reviewed React
 runtime fixture is retained under `tests/fixtures/` with its MIT license.
@@ -124,7 +124,7 @@ that extraction and treated 200 characters of navigation as readiness. Static
 shell detection inspected only the first 8,000 HTML characters, missing roots
 after large heads, while short readable server-rendered pages could trigger it.
 
-**Decision:** `fetch/rendered_source.py` owns the shared browser readiness and
+**Decision:** `fetch/rendered_source` owns the shared browser readiness and
 source projection. Both identities retain their navigation, cookies/proxy and
 retirement owners. One selector priority (`main`, main role, then `article`)
 governs static admission and browser readiness, so an unrelated article card
@@ -157,7 +157,7 @@ Snapshot/extraction work is request-local and uses the existing demand worker.
 No persistent cache, resident pool, model call, paid API or new dependency is
 introduced. Existing cancellation joins context cleanup.
 
-`fetch/html_rendering.py` receives signals from the same restored, sanitized
+`fetch/html_rendering` receives signals from the same restored, sanitized
 DOM used for extraction. Real application attributes are distinguished from
 examples in scripts; readable primary text overrides length-only and optional
 noscript hints. A known application with an empty/loading main region can try
@@ -178,8 +178,8 @@ both identities and cleanup, using only loopback fixtures.
 only `innerText` loses links and preformatted structure; an unconditional
 browser retry adds cost to already readable HTML; including arbitrary hidden
 HTML makes non-rendered data look like evidence. Keep one extraction owner.
-Run `tests/test_html_rendering_admission.py` and `test_rendered_page_source.py`,
-then `TOFU_SEARCH_TEST_BROWSER=1 pytest tests/test_rendered_dom_browser.py` with
+Run `packages/tofu-server/tests` and `test_rendered_page_source`,
+then `TOFU_SEARCH_TEST_BROWSER=1 pytest packages/tofu-server/tests` with
 the optional Playwright runtime. Base-package CI skips only that opt-in test;
 ordinary source/admission tests need neither a browser nor external network.
 
@@ -192,7 +192,7 @@ the received extraction was discarded. Both pages declare
 `<link rel="alternate" type="text/markdown" href="….md">`, which returns the
 complete page.
 
-**Decision:** `fetch/declared_alternates.py` selects the first alternate the
+**Decision:** `fetch/declared_alternates` selects the first alternate the
 received document declares, `<link rel="alternate">` (resolved through its
 `<base>` and the final response URL) before an HTTP `Link` header, whose type is
 `text/markdown`, `text/x-markdown` or `text/plain` and whose origin is the
@@ -202,7 +202,7 @@ origins are ignored. Every branch where a received HTML document yields no
 content (application shell, empty extract, raw or extracted bot/JS wall) admits
 it once, before Playwright and the browser: both bot heuristics also match JS
 shells, and a genuine interstitial declares nothing, so it adds no request.
-`fetch/core.py` sends one GET through `_should_fetch`, the page budget, the byte
+`fetch/core` sends one GET through `_should_fetch`, the page budget, the byte
 limit and the document's TLS transport. Only a text answer is accepted and it is
 never searched for alternates. Success is cached under the requested URL and
 recorded as `strategy='declared_alternate'` with `alternate_url` in the raw
@@ -215,7 +215,7 @@ trying every declared alternate lets one page multiply requests; following an
 alternate's own declarations would recurse. The empty `<main>` on those pages
 comes from the sanitizer's class-word rule matching `banner` inside a Tailwind
 value (`pt-[calc(10rem+var(--banner-height,2.5rem))]`); that extraction rule is
-unchanged here. Run `tests/test_declared_alternates.py` with the admission tests.
+unchanged here. Run `packages/tofu-server/tests` with the admission tests.
 
 ## HTML fragment scope
 
@@ -223,7 +223,7 @@ unchanged here. Run `tests/test_declared_alternates.py` with the admission tests
 the same whole-page prefix as its bare URL. A definition late in a large manual
 could remain outside the output budget even after an agent followed its anchor.
 
-**Decision:** `fetch/html_fragments.py` selects a literal identifier from the
+**Decision:** `fetch/html_fragments` selects a literal identifier from the
 existing sanitized DOM, decoding a conventional fragment exactly once. Heading
 scopes include subordinate headings; definition scopes retain aliases and
 their descriptions; disclosure scopes retain both the summary signature and
@@ -261,8 +261,8 @@ and confuses prose with anchor identity. Selecting only the target element
 loses Sphinx descriptions and Rustdoc bodies located beside signatures. An LLM
 summary changes evidence and introduces cost. Structural selection reuses the
 existing fidelity boundary and fails back to the full document. Specifications
-live in `tests/test_html_fragments.py`; actual MCP calls exercise the same
-public fetch path in `tests/test_mcp_tool_calls.py`.
+live in `packages/tofu-server/tests`; actual MCP calls exercise the same
+public fetch path in `packages/tofu-server/tests`.
 
 ## PDF failure evidence
 
@@ -329,9 +329,9 @@ are expendable or caching arbitrary previews as complete evidence loses facts.
 The library instead preserves literal extracted text; scans need separate OCR,
 and extraction does not overcome HTTP refusals or guarantee reading order.
 
-Specifications: `test_default_pdf.py` (base/ABI failure, Unicode, rotation,
-encryption, limits and closure), `test_pdf_failure_evidence.py` (fidelity and
-public cache), `test_lazy_pdf_dependencies.py` (idle imports/concurrent loading),
+Specifications: `test_default_pdf` (base/ABI failure, Unicode, rotation,
+encryption, limits and closure), `test_pdf_failure_evidence` (fidelity and
+public cache), `test_lazy_pdf_dependencies` (idle imports/concurrent loading),
 and the existing native classic-seam tests. Community references:
 [pypdf extraction](https://pypdf.readthedocs.io/en/stable/user/extract-text.html),
 [pypdf package](https://pypi.org/project/pypdf/). The minimum version includes the
@@ -387,9 +387,9 @@ as body duplication invents equivalence. The representative-plus-members
 pattern is also used by [Elastic result collapsing and inner hits](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/collapse-search-results),
 but this implementation groups lexical overlap and exposes already observed
 rows without expansion queries or an Elastic dependency. Behavioral specs live
-in `tests/test_similar_snippet_candidates.py`, actual MCP calls in
-`tests/test_mcp_tool_calls.py`, and the host capture contract in
-`tests/search/test_search_similar_candidates.py` at the repository root.
+in `packages/tofu-server/tests`, actual MCP calls in
+`packages/tofu-server/tests`, and the host capture contract in
+`packages/tofu-search/rust/tests` at the repository root.
 
 ## Uncertain discovery candidates
 
@@ -423,7 +423,7 @@ distinguish Han, Kana and Hangul, so a Chinese query against a Japanese page is
 not mistaken for a same-language miss. Same-script misses
 and snippet-only listings retain their existing candidate boundary. Lowering the lexical coverage
 threshold instead would mislabel unrelated same-script pages. The public pipeline
-tests in `test_search_evidence_recovery.py` exercise both directions and retain
+tests in `test_search_evidence_recovery` exercise both directions and retain
 the uncertainty assertions.
 
 No network/model call, resident worker, cache or durable record is added. The
@@ -440,7 +440,7 @@ context without selecting better follow-ups; weakening the relevance threshold
 would overstate partial or cross-language evidence; adding a second uncertainty
 scorer duplicates ranking policy. Behavioral specifications cover partial
 matches, mixed scripts, received bodies, primary separation and the explicit
-opt-out in `tests/test_uncertain_candidate_ranking.py`, with native host and MCP
+opt-out in `packages/tofu-server/tests`, with native host and MCP
 invocation tests at their existing boundaries.
 
 ## Ranking and excerpts
@@ -449,7 +449,7 @@ invocation tests at their existing boundaries.
 adding only instructions to browse posts or watch reels. Complete lexical overlap
 then misrepresents the metadata as useful subject evidence.
 
-**Decision:** `search/quality.py` treats a narrow, explicit English collection
+**Decision:** `search/quality` treats a narrow, explicit English collection
 template as uncertain when both title and snippet cover the complete query
 subject and their remaining words supply only a collection action, media kind
 and boilerplate. At least three query terms are required. The novelty check
@@ -481,7 +481,7 @@ fetched body, no upstream ranks or no query subject retain their current policy.
 
 The same owner ranks snippets before fetching, so this can change which URLs
 receive the existing fetch budget. It adds no service, worker, model call or
-budget. `tests/test_snippet_rank_fusion.py` and the public small-pool tests cover
+budget. `packages/tofu-server/tests` and the public small-pool tests cover
 upstream placement, query-only uncertainty, zero-evidence candidates, fetched
 bodies and explicit `rerank=False`.
 
@@ -497,7 +497,7 @@ fetch. Search operators, navigation inventories and repeated text can consume
 ranking weight or the model's evidence budget. Returning a small candidate
 pool without sorting also exposes engine arrival order as apparent relevance.
 
-**Decision:** `tofu_search/lexical.py` owns Unicode matching and query-subject
+**Decision:** `tofu_search/lexical` owns Unicode matching and query-subject
 parsing for fetch admission, ranking and excerpts. Retrieval operators and
 negative operands are constraints, not positive subject evidence. Quoted
 literals remain subjects. CJK bigrams come from contiguous runs; non-Latin
@@ -599,7 +599,7 @@ Default admission also requires model facts through the shared
 explicit non-chat ranking capability, and correct treatment of local execution
 cost versus reference API prices. Missing API prices are not zero prices.
 The Qwen artifact has an admitted, pinned manifest generated into
-`tofu_search/generated_local_models.py`; publication alone does not install or
+`tofu_search/generated_local_models`; publication alone does not install or
 execute it. The host taxonomy excludes rerankers from chat selection/dispatch.
 
 **Optional execution decision:** `LocalReranker` accepts that pinned artifact
@@ -693,7 +693,7 @@ using a model adds an independent matching authority. Shared deterministic
 features fix ranking, admission and excerpt selection together. Text without
 candidate symbol syntax uses the ordinary word scan directly.
 
-`passages.py` scans the complete supplied body, excluding the extractor's
+`passages` scans the complete supplied body, excluding the extractor's
 explicit link inventory. It selects source spans using lexical coverage,
 phrase matches, bounded term density and complementary query terms. Repeated
 text does not consume another excerpt slot; similar passages are deprioritized,
@@ -702,7 +702,7 @@ overlapping spans are merged rather than repeated. Character limits include
 gap markers. An optional lead uses at most one third of the budget so page
 identity and relevant body evidence can both reach a relevance filter.
 
-`search/rerank.py` builds its bounded BM25 representation from those passages
+`search/rerank` builds its bounded BM25 representation from those passages
 and SERP metadata. The representation limit is not a source-prefix limit.
 The public search entry point ranks candidates even when the pool fits within
 the requested count; only explicit `rerank=False` disables this step. Skipping
@@ -746,7 +746,7 @@ pass. This trades possible warm-cache latency for evidence coverage. There is
 no new persistent store, worker pool or optional dependency. Literal URL
 fragments retain their existing scope before query selection.
 
-The host's `lib/search/search_extract.py` uses that same selector for its
+The host's `packages/tofu-search/rust/src` uses that same selector for its
 48,000-character evidence budget and existing single model pass. It retains
 page identity and uses the selector's explicit `fallback_edges` policy to keep
 the beginning and end on a lexical miss. Quote validation, raw source artifacts,
@@ -772,8 +772,8 @@ by [MCP Fetch's continuation interface](https://github.com/modelcontextprotocol/
 and [Exa's separate full-text/highlight views](https://github.com/exa-labs/agent-skills/blob/main/skills/build-with-exa/references/contents.md);
 neither service is a dependency or a quality baseline for this implementation.
 
-Verify `tests/test_query_fetch.py`, `tests/test_ranked_passages.py`, real MCP
-calls, and the host's `tests/tasks_pkg/test_fetch_url_full_source.py`. Captured
+Verify `packages/tofu-server/tests`, `packages/tofu-server/tests`, real MCP
+calls, and the host's `packages/tofu-tasks/src`. Captured
 source comparisons must keep byte-identical inputs and output budgets; synthetic
 regressions and selected pages do not establish search leadership.
 
@@ -784,7 +784,7 @@ and a query word in an arbitrary subdomain was presented as verified official
 identity. Absolute URL bonuses could put a page with no query evidence above
 an answer. Engine agreement and entity coverage could repeat that mistake.
 
-**Decision:** `search/authority.py` matches normalized HTTP(S) DNS hostnames at
+**Decision:** `search/authority` matches normalized HTTP(S) DNS hostnames at
 label boundaries. Query/host spelling, reference/documentation host patterns,
 and aggregator-like names are explicitly **unverified hints**. They do not
 certify ownership, primary-source status, or factual accuracy, including on
@@ -807,7 +807,7 @@ source hints also discards useful tie-breaking information. These conservative
 hints require no remote verification service, model, new cache, or additional
 network requests.
 
-`tests/test_source_hint_boundaries.py` specifies suffix collisions, URL
+`packages/tofu-server/tests` specifies suffix collisions, URL
 normalization, unverified labels, lexical relevance, and coverage behavior.
 The host persistence test carries the qualifier through disk offload.
 
@@ -830,8 +830,8 @@ challenge resets failure learning and prevents recovery.
 
 The structural indicators follow
 [Cloudflare's response contract](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
-and the [SearXNG DDG adapter](https://github.com/searxng/searxng/blob/master/searx/engines/duckduckgo.py).
-`tests/test_engine_block_pages.py` covers exhaustion, genuine recovery, ordinary
+and the [SearXNG DDG adapter](https://github.com/searxng/searxng/blob/master/searx/engines/duckduckgo).
+`packages/tofu-server/tests` covers exhaustion, genuine recovery, ordinary
 no-match pages, topic false positives and configured path failover.
 
 ### Unrelated engine SERPs and the user's market
@@ -845,7 +845,7 @@ follows the request locale (a Japanese market produced Japanese hotel/travel
 links, a US market produced unrelated local pages). The old parser accepted
 every `li.b_algo` block, so the fallback rows entered ranking as candidates.
 
-**Decision:** `search/quality.py::unrelated_serp_evidence` rejects a whole
+**Decision:** `search/quality::unrelated_serp_evidence` rejects a whole
 engine batch when the query contains at least one structured distinctive
 identifier (composite name, version/model token, camel-case name, symbolic code
 name, absolute URL/path or non-generic acronym) and **no** row's title, snippet,
@@ -885,8 +885,8 @@ subject is absent. When the engine already supplies the body, the existing gate
 can use its identifier, and the per-row classifier still judges the body before
 it becomes evidence; a snippet naming the identifier also works without a page
 fetch. These are lexical observations, not factual verification. The three
-strict expected failures in `tests/test_quoted_natural_serp_uncertainty.py`
-record the unresolved body-only case; `tests/test_existing_body_evidence_safety.py`
+strict expected failures in `packages/tofu-server/tests`
+record the unresolved body-only case; `packages/tofu-server/tests`
 checks received-body and snippet paths, no extra HTTP request, negative controls
 and operator bans. `fetch_page_content` is not a cache-only lookup: on a miss it
 can proceed to reader, authentication, browser and HTTP paths. Reading a shared
@@ -905,9 +905,9 @@ potentially relevant results; treating a lexical miss as proof of semantic
 relevance is equally unsupported. Removing the whole-batch gate lets a regional
 fallback masquerade as a query response; hard-coding one market reproduces the
 locale-dependent junk. The check is lexical and does not establish that the
-subject is absent. `tests/test_bing_request_fidelity.py`,
-`tests/test_unrelated_serp_fallback.py` and
-`tests/test_quoted_natural_serp_uncertainty.py` specify the request, rejection,
+subject is absent. `packages/tofu-server/tests`,
+`packages/tofu-server/tests` and
+`packages/tofu-server/tests` specify the request, rejection,
 quoted-literal, uncertainty and scope contracts.
 
 ### Offline measurements
@@ -927,10 +927,10 @@ and raw timings. Every report records source, fixture and benchmark hashes.
 Run revisions in separate processes with the same script and fixtures:
 
 ```bash
-python benchmarks/search_relevance.py \
+python benchmarks/search_relevance \
   --package-root /path/to/baseline/packages/tofu-search \
   --repeats 9 --output /tmp/search-baseline.json
-python benchmarks/search_relevance.py \
+python benchmarks/search_relevance \
   --package-root packages/tofu-search \
   --repeats 9 --output /tmp/search-candidate.json
 ```
@@ -945,7 +945,7 @@ retrieval coverage, stale/blocked sources, source correctness, latency and
 downstream task completion with a fixed agent/model and comparable budgets.
 Neither this benchmark nor green unit tests establish community leadership.
 
-`benchmarks/search_html_reference.py` scores previously frozen `<case>.md`
+`benchmarks/search_html_reference` scores previously frozen `<case>.md`
 outputs against a local Mozilla Readability `test-pages/<case>/expected.html`
 corpus, retaining source/reference/output hashes and optional input-manifest
 hashes. It performs no retrieval or model calls. Missing output cases remain
@@ -961,7 +961,7 @@ reference labels after a result obscures the measurement error. Retain older
 reports under their original definitions and rescore identical bytes separately.
 
 ```bash
-python benchmarks/search_html_reference.py \
+python benchmarks/search_html_reference \
   --corpus /tmp/readability-corpus --outputs /tmp/frozen-extractions \
   --out /tmp/html-word-overlap-v2.json
 ```
@@ -970,22 +970,13 @@ This is Unicode word overlap, not semantic entailment or field completeness.
 It does not model CSS/JavaScript visibility or segment CJK into linguistic
 words. Article-oriented references and an average score can hide omitted facts
 or extra bylines; inspect individual cases and preserve separate agent results.
-Verify `tests/meta/test_search_html_reference.py` before comparing measurements.
+Verify `packages/tofu-server/tests` before comparing measurements.
 
-### Agent retrieval diagnostic
+### Free retrieval diagnostic
 
-[`evaluations/search_quality`](../../../evaluations/search_quality/README.md)
-compares free Tofu/DDGS retrieval through the application's existing agent
-runtime. It freezes four multilingual public tasks, one model/provider,
-identical search/fetch schemas and budgets, and a common Tofu fetcher.
-Success requires observed source quotations and reference matches, with actual
-dispatch and tool-surface evidence. Model accounting, unavailable search,
-unsupported citations and incomplete runs remain separate observations.
-The default command is offline; live model/network execution requires `--live`.
-This small retrieval diagnostic does not certify product-wide superiority.
-
-The separate [community source probe](../../../evaluations/search_quality/source-probe.md)
-uses pinned external questions and URL annotations, with topic-balanced sampling
-before retrieval. It measures recorded-source coverage and optional first-result
-fetch availability through the same free workers. It uses no reference answers
-or model grading; neither a source hit nor nonempty text establishes an answer.
+The Rust live harness at [`packages/tofu-core-rs/tests/live_search_cases.rs`](../../../packages/tofu-core-rs/tests/live_search_cases.rs)
+runs frozen multilingual cases through the resident `web_search` tool without a
+model. It reports literal fact presence, authority-host hints, output size and
+wall time. The frozen manifests live under
+`packages/tofu-core-rs/tests/fixtures/`. This is a delivery diagnostic, not a
+model-answer grade or a product-wide ranking.

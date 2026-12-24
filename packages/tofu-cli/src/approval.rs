@@ -1,16 +1,21 @@
 //! Native Rust human-approval gate for live lifecycle actions (`stop`, `restart`).
 //!
 //! Shares the exact on-disk JSON store (`<data_dir>/lifecycle_approvals.json`
-//! under `<path>.lock`) with `lib/lifecycle_approval.py` so UI approvals,
+//! under `<path>.lock`) with `packages/tofu-front-rs/host/src/routes/router.rs` so UI approvals,
 //! interactive-terminal confirmations, and `TOFU_LIFECYCLE_GATE_PASSED` /
 //! `TOFU_RESTART_GATE_PASSED` handoffs interoperate seamlessly.
 
+#[cfg(unix)]
+use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
 use serde_json::{json, Map, Value};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::envpolicy::Env;
 use tofu_manager::json::python_pretty;
 use tofu_manager::procfs;
@@ -63,30 +68,46 @@ pub enum ApprovalDecision {
 }
 
 pub fn stdin_is_tty() -> bool {
-    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+    io::stdin().is_terminal()
 }
 
 fn stdin_tty_name() -> String {
-    let mut buf = [0u8; 256];
-    let rc = unsafe {
-        libc::ttyname_r(
-            libc::STDIN_FILENO,
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-        )
-    };
-    if rc != 0 {
-        return String::new();
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe {
+            libc::ttyname_r(
+                libc::STDIN_FILENO,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if rc != 0 {
+            return String::new();
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..len]).into_owned()
     }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..len]).into_owned()
+    #[cfg(not(unix))]
+    {
+        if stdin_is_tty() {
+            "console".to_owned()
+        } else {
+            String::new()
+        }
+    }
 }
 
 fn random_token_id() -> String {
     let mut bytes = [0u8; 16];
+    #[cfg(unix)]
     let filled = File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .is_ok();
+    #[cfg(windows)]
+    let filled = tofu_manager::win32::fill_random_bytes(&mut bytes).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let filled = false;
     if !filled {
         let nanos = (timing::now() * 1e9) as u128;
         let pid = std::process::id() as u128;
@@ -123,86 +144,115 @@ fn lock_file_for(path: &Path) -> PathBuf {
 }
 
 struct FileLock {
-    _file: Option<File>,
+    _file: File,
 }
 
 impl FileLock {
-    fn acquire_exclusive(path: &Path) -> Self {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    fn acquire_exclusive(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
         }
-        let Ok(file) = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o644)
-            .open(lock_file_for(path))
-        else {
-            return Self { _file: None };
-        };
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+        let lock_path = lock_file_for(path);
+        #[cfg(unix)]
+        {
+            let fd = open(
+                &lock_path,
+                OFlags::CREATE
+                    | OFlags::RDWR
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|err| {
+                if err == rustix::io::Errno::LOOP {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to follow symlink {}", lock_path.display()),
+                    )
+                } else {
+                    io::Error::from(err)
+                }
+            })?;
+            let file = File::from(fd);
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to lock non-regular file {}", lock_path.display()),
+                ));
+            }
+            loop {
+                match flock(&file, FlockOperation::LockExclusive) {
+                    Ok(()) => return Ok(Self { _file: file }),
+                    Err(err) if err == rustix::io::Errno::INTR => continue,
+                    Err(err) => return Err(io::Error::from(err)),
+                }
+            }
         }
-        Self { _file: Some(file) }
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to lock non-regular file {}", lock_path.display()),
+                    ));
+                }
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to lock non-regular file {}", lock_path.display()),
+                ));
+            }
+            #[cfg(windows)]
+            tofu_manager::win32::lock_file(&file, true, false)?;
+            Ok(Self { _file: file })
+        }
     }
 }
 
 fn load_document(path: &Path) -> Result<Map<String, Value>, String> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let parsed: Value = serde_json::from_slice(&bytes)
-                .map_err(|err| format!("lifecycle approval store is invalid JSON: {err}"))?;
-            let mut obj = parsed
-                .as_object()
-                .cloned()
-                .ok_or_else(|| "lifecycle approval store has invalid shape".to_owned())?;
-            let records = obj
-                .get("records")
-                .and_then(Value::as_array)
-                .ok_or_else(|| "lifecycle approval store has invalid shape".to_owned())?;
-            if records.iter().any(|item| !item.is_object()) {
-                return Err("lifecycle approval store contains an invalid record".into());
-            }
-            obj.entry("records".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            Ok(obj)
-        }
+    let file = match crate::companion::open_regular_nofollow(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let mut obj = Map::new();
             obj.insert("records".into(), Value::Array(Vec::new()));
-            Ok(obj)
+            return Ok(obj);
         }
-        Err(err) => Err(format!("cannot read lifecycle approval store: {err}")),
+        Err(err) => return Err(format!("cannot read lifecycle approval store: {err}")),
+    };
+    let bytes = crate::companion::read_open_file_bounded(file, MAX_FRAME_BODY_BYTES)
+        .map_err(|err| format!("cannot read lifecycle approval store: {err}"))?;
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("lifecycle approval store is invalid JSON: {err}"))?;
+    let mut obj = parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "lifecycle approval store has invalid shape".to_owned())?;
+    let records = obj
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "lifecycle approval store has invalid shape".to_owned())?;
+    if records.iter().any(|item| !item.is_object()) {
+        return Err("lifecycle approval store contains an invalid record".into());
     }
+    obj.entry("records".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    Ok(obj)
 }
 
 fn save_document_atomic(path: &Path, doc: &Map<String, Value>) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "lifecycle_approvals.json".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let mut encoded = python_pretty(&Value::Object(doc.clone()));
     encoded.push('\n');
-    let res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(encoded.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res.map_err(|err| err.to_string())
+    tofu_core_utils::json_store::write_private_bytes_atomic(path, encoded.as_bytes())
+        .map_err(|err| err.to_string())
 }
 
 fn sweep_expired(records: &mut [Value], now: f64) {
@@ -234,7 +284,10 @@ fn prune_records(records: &mut Vec<Value>) {
 }
 
 fn operator_provenance(kind: &str, source: &str, env: &Env, extra: Map<String, Value>) -> Value {
+    #[cfg(unix)]
     let ppid = unsafe { libc::getppid() } as i64;
+    #[cfg(not(unix))]
+    let ppid = 0i64;
     let parent_command: String = procfs::cmdline(ppid)
         .unwrap_or_default()
         .trim()
@@ -245,6 +298,7 @@ fn operator_provenance(kind: &str, source: &str, env: &Env, extra: Map<String, V
         .get("USER")
         .filter(|s| !s.is_empty())
         .or_else(|| env.get("LOGNAME").filter(|s| !s.is_empty()))
+        .or_else(|| env.get("USERNAME").filter(|s| !s.is_empty()))
         .cloned()
         .unwrap_or_default();
     let mut map = Map::new();
@@ -267,7 +321,8 @@ fn record_operator_pass(
     provenance: Value,
 ) -> Result<String, String> {
     let path = approvals_file(data_dir);
-    let _lock = FileLock::acquire_exclusive(&path);
+    let _lock = FileLock::acquire_exclusive(&path)
+        .map_err(|err| format!("cannot lock lifecycle approval store: {err}"))?;
     let mut doc = load_document(&path)?;
     let now = timing::now();
     let id = random_token_id();
@@ -302,7 +357,14 @@ fn consume_or_register_pending(
     env: &Env,
 ) -> ApprovalDecision {
     let path = approvals_file(data_dir);
-    let _lock = FileLock::acquire_exclusive(&path);
+    let _lock = match FileLock::acquire_exclusive(&path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return ApprovalDecision::StoreError(format!(
+                "cannot lock lifecycle approval store: {err}"
+            ));
+        }
+    };
     let mut doc = match load_document(&path) {
         Ok(doc) => doc,
         Err(err) => return ApprovalDecision::StoreError(err),
@@ -366,7 +428,9 @@ fn consume_or_register_pending(
         .and_then(|rec| rec.get("id").and_then(Value::as_str))
         .map(str::to_owned)
     {
-        let _ = save_document_atomic(&path, &doc);
+        if let Err(err) = save_document_atomic(&path, &doc) {
+            return ApprovalDecision::StoreError(err);
+        }
         return ApprovalDecision::PendingRequired {
             request_id: existing_id,
             reason: format!("no approved {} request", action.as_str()),
@@ -415,7 +479,7 @@ pub struct ApprovalRequest<'a> {
 /// Evaluate the human-approval gate with injectable TTY/prompt reader for tests.
 pub fn check_lifecycle_approval_with<R: BufRead>(
     req: &ApprovalRequest<'_>,
-    mut reader: Option<&mut R>,
+    reader: Option<&mut R>,
 ) -> ApprovalDecision {
     let data_dir = req.data_dir;
     let project = req.project;
@@ -463,10 +527,21 @@ pub fn check_lifecycle_approval_with<R: BufRead>(
             eprint!("{}", action.prompt());
             let _ = io::stderr().flush();
             let mut line = String::new();
-            let read_ok = if let Some(r) = reader.as_mut() {
-                r.read_line(&mut line).is_ok()
+            let read_ok = if let Some(r) = reader {
+                crate::http_client::read_line_bounded(
+                    r,
+                    &mut line,
+                    crate::bounded_exec::OUTPUT_LIMIT,
+                )
+                .is_ok()
             } else {
-                io::stdin().read_line(&mut line).is_ok()
+                let mut stdin = io::stdin().lock();
+                crate::http_client::read_line_bounded(
+                    &mut stdin,
+                    &mut line,
+                    crate::bounded_exec::OUTPUT_LIMIT,
+                )
+                .is_ok()
             };
             if read_ok {
                 matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
@@ -527,6 +602,49 @@ pub fn approve_lifecycle_if_needed(
     check_lifecycle_approval_with::<io::Empty>(&req, None)
 }
 
+fn open_append_regular_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        let fd = open(
+            path,
+            OFlags::CREATE
+                | OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        let file = File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to append to non-regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to append to non-regular file",
+                ));
+            }
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to append to non-regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
 /// Best-effort audit line in `<project>/logs/server-manager.log` for CLI restarts.
 pub fn append_restart_outcome_log(
     project: &Path,
@@ -540,7 +658,9 @@ pub fn append_restart_outcome_log(
         return;
     }
     let level = if ok { "INFO" } else { "ERROR" };
-    let words = if ok {
+    let words = if ok && stage == "accepted" {
+        "restart accepted".to_owned()
+    } else if ok {
         "restart succeeded".to_owned()
     } else {
         let single_line = reason
@@ -556,36 +676,29 @@ pub fn append_restart_outcome_log(
         "{ts},000 {level} [tofu-ctl] {words} (pid={}, source={source})\n",
         std::process::id()
     );
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join("server-manager.log"))
-    {
+    if let Ok(mut file) = open_append_regular_nofollow(&log_dir.join("server-manager.log")) {
         let _ = file.write_all(line.as_bytes());
     }
 }
 
 pub fn format_local_timestamp() -> String {
-    let secs = timing::now() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&secs, &mut tm);
-    }
+    let Some(c) = timing::local_civil(timing::now() as i64) else {
+        return "1970-01-01 00:00:00".to_owned();
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
+        c.year, c.month, c.day, c.hour, c.minute, c.second
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::fs::OpenOptions;
     use std::io::Cursor;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn scratch(label: &str) -> PathBuf {
@@ -732,6 +845,296 @@ mod tests {
         // Re-running after consumption is blocked again (one-time token).
         let d4 = check_lifecycle_approval_with::<Cursor<&[u8]>>(&req_no_yes, None);
         assert!(matches!(d4, ApprovalDecision::PendingRequired { .. }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_approval_lockfile_rejects_symlink_and_fifo() {
+        let dir = scratch("lock-reject");
+        let path = approvals_file(&dir);
+        let lock = lock_file_for(&path);
+        let env = Env::new();
+        let req = ApprovalRequest {
+            data_dir: &dir,
+            project: &dir,
+            action: ApprovalAction::Restart,
+            yes_flag: false,
+            source: "tofu-ctl",
+            env: &env,
+            is_tty: false,
+            tty_name: "",
+        };
+
+        // Dangling symlink at lock path must not be created or accepted.
+        let dangling = dir.join("should-not-exist");
+        std::os::unix::fs::symlink(&dangling, &lock).unwrap();
+        let decision = check_lifecycle_approval_with::<Cursor<&[u8]>>(&req, None);
+        assert!(
+            matches!(decision, ApprovalDecision::StoreError(_)),
+            "expected StoreError on symlink lockfile, got {decision:?}"
+        );
+        assert!(!dangling.exists(), "lockfile symlink target was created");
+        assert!(FileLock::acquire_exclusive(&path).is_err());
+        assert!(record_operator_pass(&dir, ApprovalAction::Restart, "test", json!({})).is_err());
+        fs::remove_file(&lock).unwrap();
+
+        // FIFO at lock path must be rejected without locking or blocking.
+        make_fifo(&lock);
+        let dir_clone = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let env = Env::new();
+            let req = ApprovalRequest {
+                data_dir: &dir_clone,
+                project: &dir_clone,
+                action: ApprovalAction::Restart,
+                yes_flag: false,
+                source: "tofu-ctl",
+                env: &env,
+                is_tty: false,
+                tty_name: "",
+            };
+            let _ = tx.send(check_lifecycle_approval_with::<Cursor<&[u8]>>(&req, None));
+        });
+        let decision = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("lock acquisition blocked on FIFO");
+        handle.join().unwrap();
+        assert!(
+            matches!(decision, ApprovalDecision::StoreError(_)),
+            "expected StoreError on FIFO lockfile, got {decision:?}"
+        );
+        assert!(FileLock::acquire_exclusive(&path).is_err());
+        fs::remove_file(&lock).unwrap();
+        let _held = FileLock::acquire_exclusive(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_load_document_rejects_symlink_fifo_and_oversized() {
+        let dir = scratch("load-reject");
+        let real = dir.join("real.json");
+        fs::write(&real, br#"{"records":[]}"#).unwrap();
+
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let sym_err = load_document(&link).unwrap_err();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+
+        let fifo = dir.join("store.fifo");
+        make_fifo(&fifo);
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(load_document(&fifo_clone));
+        });
+        let fifo_res = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("load_document blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        let fifo_err = fifo_res.unwrap_err();
+        assert!(fifo_err.contains("non-regular"), "{fifo_err}");
+
+        let huge = dir.join("huge.json");
+        let f = File::create(&huge).unwrap();
+        f.set_len(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES as u64 + 1)
+            .unwrap();
+        drop(f);
+        let huge_err = load_document(&huge).unwrap_err();
+        assert!(huge_err.contains("exceeds"), "{huge_err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_save_document_atomic_ignores_predictable_tmp_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("save-tmp-symlink");
+        let path = approvals_file(&dir);
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+        let predictable_tmp = dir.join(format!(
+            ".lifecycle_approvals.json.{}.tmp",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink(&victim, &predictable_tmp).unwrap();
+
+        let mut doc = Map::new();
+        doc.insert("records".into(), Value::Array(Vec::new()));
+        save_document_atomic(&path, &doc).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let target_link = dir.join("linked_approvals.json");
+        std::os::unix::fs::symlink(&victim, &target_link).unwrap();
+        assert!(save_document_atomic(&target_link, &doc).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w30_tty_prompt_rejects_line_exceeding_output_limit() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        struct RepeatBufReader {
+            prefix: &'static [u8],
+            fill_len: usize,
+            suffix: &'static [u8],
+            pos: usize,
+            consumed: Arc<AtomicUsize>,
+            chunk: [u8; 4096],
+        }
+
+        impl std::io::Read for RepeatBufReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let avail = self.fill_buf()?;
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+
+        impl BufRead for RepeatBufReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if self.pos < self.prefix.len() {
+                    return Ok(&self.prefix[self.pos..]);
+                }
+                let fill_pos = self.pos - self.prefix.len();
+                if fill_pos < self.fill_len {
+                    let rem = (self.fill_len - fill_pos).min(self.chunk.len());
+                    return Ok(&self.chunk[..rem]);
+                }
+                let suf_pos = fill_pos - self.fill_len;
+                if suf_pos < self.suffix.len() {
+                    return Ok(&self.suffix[suf_pos..]);
+                }
+                Ok(&[])
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.pos += amt;
+                self.consumed.fetch_add(amt, Ordering::Relaxed);
+            }
+        }
+
+        let dir = scratch("tty-oversize");
+        let env = Env::new();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let mut reader = RepeatBufReader {
+            prefix: b"y",
+            fill_len: crate::bounded_exec::OUTPUT_LIMIT + 16_384,
+            suffix: b"\n",
+            pos: 0,
+            consumed: Arc::clone(&consumed),
+            chunk: [b' '; 4096],
+        };
+        let req = ApprovalRequest {
+            data_dir: &dir,
+            project: &dir,
+            action: ApprovalAction::Restart,
+            yes_flag: false,
+            source: "tofu-ctl",
+            env: &env,
+            is_tty: true,
+            tty_name: "/dev/pts/4",
+        };
+        let decision = check_lifecycle_approval_with(&req, Some(&mut reader));
+        assert_eq!(decision, ApprovalDecision::Declined);
+        assert!(
+            consumed.load(Ordering::Relaxed) <= crate::bounded_exec::OUTPUT_LIMIT + 1,
+            "consumed {} bytes past OUTPUT_LIMIT",
+            consumed.load(Ordering::Relaxed)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_audit_distinguishes_admission_from_readiness() {
+        let dir = scratch("restart-audit-stage");
+        append_restart_outcome_log(&dir, "tofu-ctl", true, "accepted", "");
+        append_restart_outcome_log(&dir, "tofu-ctl", true, "ready", "");
+        let log = fs::read_to_string(dir.join("logs/server-manager.log")).unwrap();
+        let entries: Vec<_> = log.lines().collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].contains("restart accepted"), "{log}");
+        assert!(entries[1].contains("restart succeeded"), "{log}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_append_restart_outcome_log_rejects_symlink_and_fifo() {
+        let dir = scratch("log-reject");
+        let logs = dir.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log_path = logs.join("server-manager.log");
+
+        let victim = dir.join("victim.log");
+        fs::write(&victim, "untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, &log_path).unwrap();
+        append_restart_outcome_log(&dir, "tofu-ctl", true, "ready", "");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        fs::remove_file(&log_path).unwrap();
+
+        // FIFO without reader must not block.
+        make_fifo(&log_path);
+        let dir_clone = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            append_restart_outcome_log(&dir_clone, "tofu-ctl", true, "ready", "");
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(std::time::Duration::from_secs(2)).is_err() {
+            let _unblock = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&log_path);
+            let _ = handle.join();
+            panic!("append_restart_outcome_log blocked on FIFO");
+        }
+        handle.join().unwrap();
+
+        // FIFO with an active reader must still receive zero bytes.
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&log_path)
+            .unwrap();
+        append_restart_outcome_log(&dir, "tofu-ctl", false, "stage", "reason");
+        let mut buf = [0u8; 64];
+        match reader.read(&mut buf) {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            other => panic!("expected no bytes written to FIFO, got {other:?}"),
+        }
+        drop(reader);
+        fs::remove_file(&log_path).unwrap();
+        append_restart_outcome_log(&dir, "tofu-ctl", true, "ready", "");
+        assert!(fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("restart succeeded"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

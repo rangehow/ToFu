@@ -1,5 +1,4 @@
-//! Pure-Rust memory engine for Tofu (`rlib`, standalone `tofu-memory-cli`, and
-//! optional PyO3 `cdylib` under `--features python`).
+//! Pure-Rust memory engine for Tofu (`rlib` and standalone `tofu-memory-cli`).
 //!
 //! Owns CJK/Latin tokenization, BM25 streaming & corpus-index scoring, memory
 //! contracts & trust derivation, credential-shape scanning & redaction,
@@ -10,22 +9,11 @@
 //! working-facts pure kernels, trigger backfill, verdict ledgers, and canonical
 //! tool schemas.
 
-pub mod cache;
-pub mod consolidate;
 pub mod contracts;
 pub mod frontmatter;
-pub mod owner_memory;
-pub mod prefetch;
-pub mod profile;
-#[cfg(feature = "python")]
-pub mod python;
+pub mod fs_util;
+pub mod project_memory;
 pub mod redact;
-pub mod rpc;
-pub mod schemas;
-pub mod score;
 pub mod search;
 pub mod storage;
-pub mod tokenize;
-pub mod triggers;
-pub mod verification;
 pub mod working_facts;

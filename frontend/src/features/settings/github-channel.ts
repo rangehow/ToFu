@@ -13,15 +13,16 @@
  * Server state is the authority: every accepted command re-reads it. A pasted
  * token lives only in its input until submitted and is never rendered back.
  */
+import { safeLocaleTime } from '../../core/format';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
 import { createAlert, createButton, createSpinner } from '../../ui';
-import { apiFailure } from '../../api/errors';
+import { apiFailure, errorMessage as errorText } from '../../api/errors';
 import type { ChannelsEndpoints } from '../../api/endpoint-registry/channels';
 import { CHANNEL_DEFAULT_MODE_BY_KIND, CHANNEL_DEFAULT_REPLY_POLICY } from '../../api/channels.generated';
 import type {
-  AuditPage, ChannelThreadView, ConfigurableThreadMode, GitHubAccountView, OutboxItemView, ReplyPolicy,
+  AuditPage, ChannelThreadView, ConfigurableThreadMode, GitHubAccountView, GitHubRepoRule, OutboxItemView, ReplyPolicy,
 } from '../../api/channels.generated';
 import {
   auditCopy, card, cardSection, createAuditList, element, empty, facts, feedback, hint, outboxCard,
@@ -48,6 +49,8 @@ const REPLY_POLICIES: ReplyPolicy[] = ['notify', 'draft', 'auto', 'never'];
 const THREAD_PREFIX = 'github:';
 // Contract ThreadKey (GitHub part), accepted in any case: owner/repo#number.
 const THREAD_INPUT = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,9}$/;
+// Contract GitHubRepoName, accepted in any case: owner/repo.
+const REPO_INPUT = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
 // GitHub's public REST API base: any other base is a GitHub Enterprise Server.
 const GITHUB_COM_API = 'https://api.github.com';
 // GitHub's classic token form, pre-filled with the scope tokenHint asks for.
@@ -61,10 +64,6 @@ function channelsApi(): ChannelsEndpoints {
   const api = (featureRegistry.Api as { channels?: ChannelsEndpoints } | undefined)?.channels;
   if (!api) throw new Error('Channel API is not ready');
   return api;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function modeLabel(mode: ConfigurableThreadMode): string {
@@ -100,7 +99,7 @@ function commandView(current: number): CommandView {
 function pollingText(account: GitHubAccountView): string {
   const { intervalS, nextPollAtMs } = account.poll;
   if (!intervalS) return t('settings.github.pollingUnknown');
-  const time = nextPollAtMs ? new Date(nextPollAtMs).toLocaleTimeString() : '—';
+  const time = nextPollAtMs ? safeLocaleTime(nextPollAtMs, '—') : '—';
   return t('settings.github.pollingValue', { seconds: String(intervalS), time });
 }
 
@@ -226,16 +225,24 @@ function renderToken(state: GitHubState, view: CommandView): HTMLElement {
   return section;
 }
 
+function threadRepoRule(account: GitHubAccountView, key: string): GitHubRepoRule | undefined {
+  const repo = key.slice(THREAD_PREFIX.length).split('#')[0]?.toLowerCase() ?? '';
+  return (account.repoRules ?? []).find((rule) => rule.repo.toLowerCase() === repo);
+}
+
 function renderThread(state: GitHubState, thread: ChannelThreadView, view: CommandView): HTMLElement {
+  const inherited = threadRepoRule(state.account, thread.key);
+  const defaultMode = inherited?.mode ?? CHANNEL_DEFAULT_MODE_BY_KIND.issue;
+  const defaultReply = inherited?.replyPolicy ?? CHANNEL_DEFAULT_REPLY_POLICY;
   const mode = selectCell(t('settings.github.column.mode'), thread.modeOverride ?? '',
-    [{ value: '', label: t('settings.github.default', { value: modeLabel(CHANNEL_DEFAULT_MODE_BY_KIND.issue) }) },
+    [{ value: '', label: t('settings.github.default', { value: modeLabel(defaultMode) }) },
      ...CONFIGURABLE_MODES.map((value) => ({ value, label: modeLabel(value) }))],
     (select) => {
       const value = select.value as ConfigurableThreadMode | '';
       void runCommand(view, select, () => channelsApi().updateGitHubThread(thread.key, { mode: value || null }));
     });
   const reply = selectCell(t('settings.github.column.reply'), thread.replyPolicyOverride ?? '',
-    [{ value: '', label: t('settings.github.default', { value: replyLabel(CHANNEL_DEFAULT_REPLY_POLICY) }) },
+    [{ value: '', label: t('settings.github.default', { value: replyLabel(defaultReply) }) },
      ...REPLY_POLICIES.map((value) => ({ value, label: replyLabel(value) }))],
     (select) => {
       const value = select.value as ReplyPolicy | '';
@@ -244,6 +251,97 @@ function renderThread(state: GitHubState, thread: ChannelThreadView, view: Comma
     });
   const link = externalLink('channel-key', thread.key, threadUrl(state.account, thread.key));
   return threadRow(thread.title || thread.key, link, mode, reply);
+}
+
+function renderRepoRuleRow(
+  state: GitHubState,
+  rule: GitHubRepoRule,
+  view: CommandView,
+): HTMLElement {
+  const rules = state.account.repoRules ?? [];
+  const updateRules = (next: GitHubRepoRule[]) => channelsApi().updateGitHubAccount({ repoRules: next });
+  const mode = selectCell(
+    t('settings.github.column.mode'),
+    rule.mode,
+    CONFIGURABLE_MODES.map((value) => ({ value, label: modeLabel(value) })),
+    (select) => {
+      const next = rules.map((item) => (item.repo === rule.repo
+        ? { ...item, mode: select.value as ConfigurableThreadMode } : item));
+      void runCommand(view, select, () => updateRules(next));
+    },
+  );
+  const reply = selectCell(
+    t('settings.github.column.reply'),
+    rule.replyPolicy,
+    REPLY_POLICIES.map((value) => ({ value, label: replyLabel(value) })),
+    (select) => {
+      const next = rules.map((item) => (item.repo === rule.repo
+        ? { ...item, replyPolicy: select.value as ReplyPolicy } : item));
+      void runCommand(view, select, () => updateRules(next));
+    },
+  );
+  const remove = createButton({
+    label: t('settings.github.repoRemove'),
+    variant: 'ghost',
+    size: 'sm',
+    onClick: () => {
+      const next = rules.filter((item) => item.repo !== rule.repo);
+      void runCommand(view, remove, () => updateRules(next));
+    },
+  });
+  reply.appendChild(remove);
+  const link = externalLink('channel-key', rule.repo, `${state.account.webBaseUrl}/${rule.repo}`);
+  return threadRow(rule.repo, link, mode, reply);
+}
+
+function renderRepoRules(state: GitHubState, view: CommandView): HTMLElement {
+  const section = card(t('settings.github.repoRules'));
+  section.appendChild(hint(t('settings.github.repoRulesHint')));
+  const rules = state.account.repoRules ?? [];
+  const addRow = element('div', 'channel-actions');
+  const repoField = rowField({ label: t('settings.github.repoInput') });
+  const modeField = rowField({
+    label: t('settings.github.column.mode'),
+    value: 'watch',
+    choices: CONFIGURABLE_MODES.map((value) => ({ value, label: modeLabel(value) })),
+  });
+  const replyField = rowField({
+    label: t('settings.github.column.reply'),
+    value: 'draft',
+    choices: REPLY_POLICIES.map((value) => ({ value, label: replyLabel(value) })),
+  });
+  const add = createButton({
+    label: t('settings.github.repoAdd'),
+    onClick: () => {
+      const raw = (repoField.control as HTMLInputElement).value.trim();
+      const repo = raw.toLowerCase();
+      if (!REPO_INPUT.test(raw) || repo.endsWith('/.') || repo.endsWith('/..')) {
+        feedback(addRow, t('settings.github.repoInvalid'));
+        return;
+      }
+      if (rules.some((item) => item.repo.toLowerCase() === repo)) {
+        feedback(addRow, t('settings.github.repoDuplicate', { repo }));
+        return;
+      }
+      const mode = (modeField.control as HTMLSelectElement).value as ConfigurableThreadMode;
+      const replyPolicy = (replyField.control as HTMLSelectElement).value as ReplyPolicy;
+      void runCommand(view, add, () => channelsApi().updateGitHubAccount({
+        repoRules: [...rules, { repo, mode, replyPolicy }],
+      }));
+    },
+  });
+  addRow.append(repoField.el, modeField.el, replyField.el, add);
+  section.appendChild(cardSection(addRow));
+  if (!rules.length) {
+    section.appendChild(empty(t('settings.github.repoRulesEmpty')));
+    return section;
+  }
+  section.appendChild(threadTable(
+    { thread: t('settings.github.column.repo'), mode: t('settings.github.column.mode'),
+      reply: t('settings.github.column.reply') },
+    rules.map((rule) => renderRepoRuleRow(state, rule, view)),
+  ));
+  return section;
 }
 
 function renderThreads(state: GitHubState, view: CommandView, current: number): HTMLElement {
@@ -313,6 +411,7 @@ function render(state: GitHubState, current: number): void {
     renderAccount(state, view),
     renderToken(state, view),
     renderThreads(state, view, current),
+    renderRepoRules(state, view),
     outboxCard(state.outbox, {
       title: t('settings.github.outbox'), empty: t('settings.github.outboxEmpty'),
       approve: t('settings.github.approve'), discard: t('settings.github.discard'), state: stateLabel,

@@ -9,6 +9,19 @@ import type { RestartBoot } from './restart-observation';
 interface DockState { logs: HTMLElement; entries: string[]; signature: string; }
 const views = new WeakMap<HTMLElement, DockState>();
 
+/** True while the operator is selecting text inside this element. Live text
+ *  must not be replaced then: assigning textContent collapses the browser
+ *  selection and makes the card impossible to copy from. */
+function selectionWithin(element: HTMLElement): boolean {
+  const selection = element.ownerDocument?.getSelection?.();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+  for (let index = 0; index < selection.rangeCount; index += 1) {
+    const range = selection.getRangeAt(index);
+    if (element.contains(range.startContainer) || element.contains(range.endContainer)) return true;
+  }
+  return false;
+}
+
 export function dockRestartProgress(card: HTMLElement | null, label: string): void {
   if (!card) return;
   const doc = card.ownerDocument;
@@ -33,6 +46,7 @@ export function dockRestartProgress(card: HTMLElement | null, label: string): vo
   dock.appendChild(card);
   doc.body.appendChild(dock);
   doc.getElementById('updateModal')?.classList.remove('open');
+  doc.getElementById('settingsModal')?.classList.remove('open');
   views.set(card, {logs, entries: [], signature: ''});
 }
 
@@ -49,13 +63,15 @@ export function recordRestartDiagnostic(card: HTMLElement | null, boot: RestartB
   view.signature = line;
   view.entries.push(`${new Date().toLocaleTimeString()}  ${line.slice(0, 2000)}`);
   view.entries = view.entries.slice(-32);
+  // Keep the visible snapshot inside an active selection stable; the next
+  // diagnostic after the operator finishes copying repaints every retained
+  // entry (they are already accumulated above).
+  if (selectionWithin(view.logs)) return;
   view.logs.textContent = view.entries.join('\n');
 }
 
 export function offerRestartReload(card: HTMLElement | null, label: string, dismissLabel: string): void {
   if (!card) return;
-  // Existing boot-ready consumers refresh catalog/model data without reload.
-  card.ownerDocument.defaultView?.dispatchEvent(new Event('tofu:boot-ready'));
   card.appendChild(createButton({label, variant: 'secondary', size: 'sm',
     onClick: () => card.ownerDocument.defaultView?.location.reload(),
   }, card.ownerDocument));

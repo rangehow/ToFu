@@ -3,126 +3,17 @@
 
 use crate::error::{ResearchError, ResearchResult};
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 
-/// Compute lowercase hex SHA-256 of raw bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+/// Compute lowercase hex SHA-256 of raw bytes (shared implementation).
+pub use tofu_bytes_util::sha256_hex;
 
 /// Recursively sort all JSON object keys (UTF-8 / Unicode codepoint order).
 pub fn sort_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            let mut out = Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                out.insert(k.clone(), sort_json_value(v));
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_value).collect()),
-        other => other.clone(),
-    }
+    tofu_contracts::py_compat::sort_json_value(value)
 }
 
 /// Format a finite f64 matching Python's `json.dumps` / `repr(float)` rules.
-pub fn format_python_float(v: f64) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() {
-            "-0.0".to_string()
-        } else {
-            "0.0".to_string()
-        };
-    }
-    let abs = v.abs();
-    // Python uses fixed notation for 1e-4 <= |x| < 1e16, scientific notation otherwise.
-    let s = serde_json::to_string(&v).unwrap_or_else(|_| format!("{v}"));
-    // Normalize scientific notation exponent format: Rust writes `1e-5` / `1e20`,
-    // Python writes `1e-05` / `1e+20`.
-    if let Some(pos) = s.find(['e', 'E']) {
-        let (mantissa, exp_part) = s.split_at(pos);
-        let exp_str = &exp_part[1..];
-        let (sign, digits) = if let Some(rest) = exp_str.strip_prefix('-') {
-            ('-', rest)
-        } else if let Some(rest) = exp_str.strip_prefix('+') {
-            ('+', rest)
-        } else {
-            ('+', exp_str)
-        };
-        let exp_num: i32 = digits.parse().unwrap_or(0);
-        let signed_exp = if sign == '-' { -exp_num } else { exp_num };
-        // If Python would use fixed notation (1e-4 <= |v| < 1e16), expand it.
-        if (1e-4..1e16).contains(&abs) {
-            return expand_sci_to_fixed(mantissa, signed_exp);
-        }
-        let clean_mantissa = mantissa.strip_suffix(".0").unwrap_or(mantissa);
-        return format!("{clean_mantissa}e{sign}{exp_num:02}");
-    }
-    // Check if serde_json printed fixed notation where Python prints scientific (|v| >= 1e16 or < 1e-4).
-    if !(1e-4..1e16).contains(&abs) {
-        let sci = format!("{v:e}");
-        if let Some(pos) = sci.find('e') {
-            let (m, e) = sci.split_at(pos);
-            let exp_str = &e[1..];
-            let (sign, digits) = if let Some(rest) = exp_str.strip_prefix('-') {
-                ('-', rest)
-            } else {
-                ('+', exp_str)
-            };
-            let exp_num: i32 = digits.parse().unwrap_or(0);
-            return format!("{m}e{sign}{exp_num:02}");
-        }
-    }
-    if !s.contains('.') {
-        format!("{s}.0")
-    } else {
-        s
-    }
-}
-
-fn expand_sci_to_fixed(mantissa: &str, exp: i32) -> String {
-    let (neg, unsigned) = if let Some(rest) = mantissa.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, mantissa)
-    };
-    let (int_part, frac_part) = match unsigned.find('.') {
-        Some(idx) => (&unsigned[..idx], &unsigned[idx + 1..]),
-        None => (unsigned, ""),
-    };
-    let digits = format!("{int_part}{frac_part}");
-    let decimal_pos = (int_part.len() as i32) + exp;
-    let body = if decimal_pos <= 0 {
-        let zeros = "0".repeat((-decimal_pos) as usize);
-        let trimmed = digits.trim_end_matches('0');
-        if trimmed.is_empty() {
-            "0.0".to_string()
-        } else {
-            format!("0.{zeros}{trimmed}")
-        }
-    } else if (decimal_pos as usize) >= digits.len() {
-        let zeros = "0".repeat((decimal_pos as usize) - digits.len());
-        format!("{digits}{zeros}.0")
-    } else {
-        let split = decimal_pos as usize;
-        let left = &digits[..split];
-        let right = digits[split..].trim_end_matches('0');
-        if right.is_empty() {
-            format!("{left}.0")
-        } else {
-            format!("{left}.{right}")
-        }
-    };
-    if neg {
-        format!("-{body}")
-    } else {
-        body
-    }
-}
+pub use tofu_bytes_util::python_float_repr as format_python_float;
 
 /// Encode JSON string matching Python `json.dumps(s, ensure_ascii=False)`.
 fn write_json_str(out: &mut String, s: &str) {
@@ -218,6 +109,14 @@ pub fn python_json_dumps_default(value: &Value) -> String {
     out
 }
 
+/// Exact equivalent of Python `json.dumps(val, ensure_ascii=False, sort_keys=True)`
+/// (default separators `(", ", ": ")`).
+pub fn python_json_dumps_sorted(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_value(&mut out, value, true, ", ", ": ");
+    out
+}
+
 /// Exact equivalent of Python `json.dumps(val, sort_keys=True)` (ASCII-escaped, default separators).
 pub fn python_json_dumps_ascii_sorted(value: &Value) -> String {
     let mut raw = String::new();
@@ -274,30 +173,7 @@ fn parse_hex256(s: &str) -> ResearchResult<[u8; 32]> {
 
 /// Python-style `repr(str)` for exact error-message compatibility.
 pub fn py_repr_str(s: &str) -> String {
-    let has_single = s.contains('\'');
-    let has_double = s.contains('"');
-    let quote = if has_single && !has_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    tofu_bytes_util::py_str_repr(s)
 }
 
 /// Python-style `repr(list[str])` e.g. `['a', 'b']`.
@@ -383,9 +259,7 @@ pub fn is_hex32(s: &str) -> bool {
 }
 
 /// Truncate a string to at most `max_chars` Unicode scalar values (matching Python `s[:max_chars]`).
-pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+pub use tofu_bytes_util::truncate_chars;
 
 /// Strict JSON parser that rejects duplicate object keys and enforces nesting limit,
 /// matching Python's `decode_observation_json` and `compute_backends._decode_result`.

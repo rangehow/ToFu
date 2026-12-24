@@ -13,6 +13,8 @@
  * Entry points: projectFleet, tierChipState, capabilityAvailability, summarizeFleet. Dependencies: none.
  */
 
+import type { HubSnapshot } from './hub-model';
+
 export const TIERS = ['read', 'write', 'exec', 'gui', 'egress', 'codex_login'] as const;
 export type Tier = typeof TIERS[number];
 export type Tiers = Record<Tier, boolean>;
@@ -95,6 +97,7 @@ export interface WireWait {
 }
 
 export interface HomeFacts {
+  androidUrl?: string;
   version?: string;
   bootId?: string;
   bootedAt?: number | null;
@@ -118,6 +121,35 @@ export interface FabricComputeFacts {
 export type FabricReachabilityState =
   | 'unknown' | 'reachable' | 'auth_required' | 'unavailable' | 'policy_denied' | 'degraded' | 'stale';
 
+export type ResourceObservationScope =
+  | { node: string; workspace?: never }
+  | { workspace: string; node?: never };
+
+export interface ResourceObservation {
+  node_id: string;
+  name: string;
+  online: boolean;
+  report?: {
+    source: 'local' | 'native' | 'ssh' | 'service';
+    observed_at: number;
+    stale: boolean;
+  };
+  compute?: FabricComputeFacts;
+  storage?: {
+    scope: 'node_report' | 'home_data_volume';
+    disk_total_gib?: number;
+    disk_free_gib?: number;
+  };
+  runtimes?: Record<string, { available: boolean; version?: string }>;
+  network?: { states: Partial<Record<FabricReachabilityState, number>> };
+}
+
+export interface ResourceObservations {
+  evidence: 'resource_observations';
+  workspace?: string;
+  nodes: ResourceObservation[];
+}
+
 export interface FabricReachabilityCell {
   target: string;
   state: FabricReachabilityState;
@@ -134,6 +166,77 @@ export interface FabricSharedResource {
   target: string;
   bridge_kind: 'service_relay' | 'task_scoped_egress' | 'network_gateway';
   authorized: boolean;
+}
+
+export interface ResourceNetworkRouteScope {
+  network: string;
+  workspace?: string;
+}
+
+export interface ResourceNetworkRouteAdvice {
+  evidence: 'authorized_resource_placement';
+  network: {
+    consumer: string;
+    target: string;
+    mode?: 'service_relay';
+    state?: 'approval_required';
+    provider?: string;
+    protocol?: string;
+  };
+}
+
+export interface ResourceWorkspaceMoveScope {
+  workspace: string;
+  destination_node?: string;
+  workspace_exec?: true;
+}
+
+interface WorkspaceMoveRoot {
+  node: string;
+  name: string;
+  path: string;
+}
+
+interface WorkspaceMoveCheck {
+  message?: string;
+  error?: { message: string };
+}
+
+export interface ResourceWorkspaceMoveAdvice {
+  evidence: 'proposed_workspace_move';
+  workspace_move: {
+    address: string;
+    workspace_name: string;
+    source: WorkspaceMoveRoot;
+    destination: WorkspaceMoveRoot;
+    execution: WorkspaceMoveCheck & { state: 'authorized' | 'approval_required' | 'unavailable' };
+    runtimes?: WorkspaceMoveCheck & { state: 'available' | 'unavailable'; required: string[] };
+    network?: WorkspaceMoveCheck & {
+      state: 'authorized' | 'approval_required' | 'unavailable' | 'unchecked';
+      service_reviews?: unknown[];
+    };
+    review_request?: unknown;
+  };
+}
+
+export type FabricNetworkResourceAccess = 'home_web_read' | 'paired_web_read' | 'home_command_tcp' | 'paired_tcp';
+
+export interface FabricNetworkResourceProvider {
+  node_id: string;
+  protocol: 'http' | 'https' | 'tcp';
+  online: boolean;
+  reachability: FabricReachabilityState;
+  access: FabricNetworkResourceAccess[];
+}
+
+export interface FabricNetworkResource {
+  id: string;
+  address: string;
+  name: string;
+  kind: 'public_page' | 'public_site' | 'service';
+  access: FabricNetworkResourceAccess[];
+  follows_delegation: boolean;
+  providers?: FabricNetworkResourceProvider[];
 }
 
 export interface FabricResourceSummary {
@@ -155,6 +258,7 @@ export interface FabricNodeSummary {
   access: Array<'local' | 'native' | 'ssh' | 'service'>;
   resources: FabricResourceSummary[];
   compute?: FabricComputeFacts;
+  storage?: { disk_total_gib: number; disk_free_gib: number };
   runtimes?: string[];
   reachability?: FabricReachabilityCell[];
   shared_resources?: FabricSharedResource[];
@@ -164,7 +268,11 @@ export interface FabricNodeSummary {
 export interface FabricWorkspaceSummary {
   id: string;
   name: string;
-  bindings: Array<{ alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write' }>;
+  requirements?: { runtimes?: string[]; services?: Record<string, string> };
+  bindings: Array<{
+    alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write';
+    uri?: string; primary?: boolean;
+  }>;
 }
 
 export interface FabricServiceSummary {
@@ -199,6 +307,16 @@ export interface FabricResourceCenter {
   services: FabricServiceSummary[];
   reachability_matrix?: FabricReachabilityMatrix;
   network_exports?: FabricSharedResource[];
+  delegated_public_web?: { target: string; paired_nodes: boolean; from_site?: boolean }[];
+  network_resources?: FabricNetworkResource[];
+  discovered?: {
+    workspaces?: { node_id: string; directory_id: string; name: string }[];
+    services?: {
+      id: string; address: string;
+      reviewable?: boolean;
+      providers: (NamedServiceOfferSelector & { reviewable?: boolean })[];
+    }[];
+  };
 }
 
 export interface FabricGraph {
@@ -223,6 +341,8 @@ export interface FabricOwnerConfig {
 
 export interface FabricSnapshot {
   available: boolean;
+  can_manage?: boolean;
+  change_drafts?: boolean;
   rev: number;
   config: FabricOwnerConfig;
   resource_center: FabricResourceCenter | null;
@@ -243,6 +363,7 @@ export interface FleetSources {
   waits: Source<WireWait[]>;
   home: Source<HomeFacts>;
   fabric?: Source<FabricSnapshot>;
+  hub?: Source<HubSnapshot>;
 }
 
 export type DeviceState = 'online' | 'offline' | 'never' | 'pending' | 'conflict';
@@ -464,6 +585,149 @@ export function ageParts(thenMs: number, nowMs: number): { unit: 's' | 'm' | 'h'
 export const PRESETS = {
   read: { read: true, write: false, exec: false, gui: false, egress: false, codex_login: false },
   developer: { read: true, write: true, exec: true, gui: false, egress: false, codex_login: false },
-  full: { read: true, write: true, exec: true, gui: true, egress: true, codex_login: false },
+  full: { read: true, write: true, exec: true, gui: true, egress: true, codex_login: true },
 } as const satisfies Record<string, Tiers>;
 export type PresetName = keyof typeof PRESETS;
+
+export interface ColabSpec {
+  variant: string;
+  accelerator: string;
+  shape: string;
+}
+
+type SingleResourceChangeIntent =
+  | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
+      port?: number; name?: string; known_hosts?: string; workspace_root?: string; workspace_write?: boolean }
+  | { operation: 'register_service'; name: string; endpoint: string }
+  | { operation: 'share_public_page'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
+  | { operation: 'share_public_page_from_site'; endpoint: string; follow_delegated_providers?: boolean }
+  | { operation: 'revoke_public_page'; endpoint: string }
+  | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
+  | { operation: 'revoke_public_site'; endpoint: string }
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: boolean }
+  | { operation: 'share_http_service'; service_id: string; endpoint: string; paired_nodes?: boolean }
+  | { operation: 'revoke_http_service'; service_id: string }
+  | { operation: 'share_tcp_service'; service_id: string; endpoint: string; audience?: 'paired_nodes' | 'home_commands' | 'home_and_paired_nodes' }
+  | { operation: 'revoke_tcp_service'; service_id: string }
+  | { operation: 'extend_named_service_access'; service_id: string; consumer: string; endpoint: string; providers: string[] }
+  | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
+  | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
+      workspace_exec?: boolean;
+      native?: { node_id: string; root_id: string; filesystem_id: string } }
+  | { operation: 'set_workspace_requirements'; workspace: string;
+      workspace_requirements: { runtimes?: string[]; services?: Record<string, string> } }
+  | { operation: 'enable_workspace_execution'; workspace: string; alias?: string }
+  | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
+  | { operation: 'rollback_workspace'; change_id: string }
+  | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }
+  | { operation: 'move_named_service'; service_id: string; sources: [string, string][];
+      destination: string; destination_node: string; endpoint: string }
+  | { operation: 'rollback_service'; change_id: string; health_endpoint?: string }
+  | { operation: 'move_model_endpoint'; deployment_id: string; target_connection_id: string; catalog_endpoint?: string }
+  | { operation: 'rollback_model_endpoint'; change_id: string }
+  | { operation: 'deploy_oci_service'; spec: { name: string; image: string; container_port: number; readiness_path?: string } };
+
+export interface NamedServiceOfferSelector {
+  node_id: string;
+  protocol: FabricNetworkResourceProvider['protocol'];
+}
+
+export type DiscoveredResourceReview =
+  | { operation: 'register_workspace'; paired_workspace: { node: string; directory_id: string } }
+  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector; offer_digest?: string }
+  | { operation: 'extend_named_service_access'; service_id: string; consumer: string; grant: string };
+
+export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { grant: string }>;
+
+export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeIntent | DiscoveredResourceReview,
+  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_public_page_from_site' | 'share_named_service' }>
+  | ServiceAccessReviewRequest
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: true };
+
+export interface WorkspaceMoveReviewRequest {
+  operation: 'move_workspace';
+  selection: {
+    workspace: string;
+    destination_node: string;
+    destination_directory: string;
+    placement_digest: string;
+    workspace_exec?: true;
+  };
+}
+
+export interface WorkspaceMoveRecheck {
+  workspace_move: WorkspaceMoveReviewRequest['selection'];
+  runtimes?: string[];
+  services?: Record<string, string>;
+}
+
+export type CommandAccessReviewRequest = {
+  operation: 'approve_command_access';
+  changes: CommandAccessPrerequisiteRequest[];
+};
+
+interface WorkspaceExecutionReview {
+  node_id: string;
+  path: string;
+  addresses: string[];
+}
+
+interface CommandAccessPreviewItem {
+  preview: {
+    address?: string;
+    node_name?: string;
+    site?: string;
+    intent: Extract<SingleResourceChangeIntent, {
+      operation: 'enable_workspace_execution' | 'share_public_page' | 'share_http_service'
+        | 'share_public_page_from_site' | 'share_tcp_service' | 'extend_named_service_access' | 'set_public_web_audience';
+    }>;
+  };
+  workspace_execution_review?: WorkspaceExecutionReview;
+}
+
+export type ResourceChangeIntent = SingleResourceChangeIntent | {
+  operation: 'approve_command_access';
+  changes: CommandAccessPreviewItem[];
+  follow_delegated_providers: boolean;
+};
+
+export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview
+  | CommandAccessReviewRequest | WorkspaceMoveReviewRequest;
+
+export interface ResourceReviewOrigin {
+  conversation_id: string;
+  turn_id: string;
+  round: number;
+}
+
+export type ResourceChangeDraftRequest = ResourceChangeRequest & {
+  review_origin?: ResourceReviewOrigin;
+  replace_review?: string;
+};
+
+export interface ResourceChange {
+  id: string;
+  state: 'awaiting_confirmation' | 'model_endpoint_reviewed' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
+  base_revision: number;
+  revision: number | null;
+  preview: { resource_id?: string; address?: string; node_name?: string; site?: string; intent: ResourceChangeIntent };
+  colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
+  oci_service?: { container_id?: string | null; endpoint?: string | null; resource_id?: string | null; reason?: string | null };
+  model_endpoint?: {
+    deployment: string; offering: string; wire_model: string;
+    before: { id: string; target: { endpoint: string; readiness: string } };
+    after: { id: string; target: { endpoint: string; readiness: string } };
+  };
+  service_endpoint?: { service_id: string; source: string; target: string; readiness_endpoint: string };
+  workspace_execution_review?: WorkspaceExecutionReview;
+  workspace_move_review?: {
+    workspace_name: string;
+    address: string;
+    source: { node: string; name: string; path: string };
+    destination: { node: string; name: string; path: string };
+    register_destination?: boolean;
+  };
+  workspace_migration?: { workspace_id: string; alias: string; source_resource: string; target_resource: string;
+    version: { sha256: string; files: number; bytes: number }; reason?: string | null };
+  can_confirm: boolean;
+}

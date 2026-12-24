@@ -5,9 +5,10 @@
  */
 import type { TurnToolRound } from '../../api/conversation-sync.generated';
 import type { PaperPushEvent, PaperPushState } from './push-transport';
+import { applyPaperToolRoundEvent } from './headless-session';
 import {
-  applyPaperBatchProgress, findPaperToolOccurrence, finishPaperBatchProgress,
-  isPaperBatchProgress, settlePaperToolRound, type PaperToolOccurrence,
+  finishPaperBatchProgress,
+  type PaperToolOccurrence,
 } from './tool-batch-progress';
 
 export type ReportMeta = Record<string, unknown>;
@@ -297,18 +298,8 @@ export function createReportEventProjection(ports: ReportEventPorts) {
         // with its progress/done frames; never render a permanent spinner.
         if (ev.insight === true
             && !(typeof ev.toolCallId === 'string' && ev.toolCallId.trim())) return false;
-        // Chat-compatible round entry
-        s.toolRounds.push({
-          ...(ev.insight === true ? { _paperInsight: true } : {}),
-          roundNum: ev.roundNum,
-          toolName: ev.toolName,
-          query: ev.query || ev.toolName,
-          toolCallId: ev.toolCallId || '',
-          toolArgs: ev.toolArgs || '',
-          attentionKind: ev.attentionKind || '',
-          parentToolCallId: ev.parentToolCallId || '',
-          status: 'searching',
-          results: null,
+        applyPaperToolRoundEvent(s.toolRounds, ev, {
+          extraStartFields: ev.insight === true ? { _paperInsight: true } : undefined,
         });
         appendToolStart(s, ev);
         return true;
@@ -316,29 +307,16 @@ export function createReportEventProjection(ports: ReportEventPorts) {
 
       case 'tool_done': {
         if (s.status !== 'running' && !(s.status === 'done' && ev.insight === true)) return false;
-        const r = findPaperToolOccurrence(s.toolRounds, ev);
-        if (r && r.status === 'searching') {
-          settlePaperToolRound(r, ev);
-          if (typeof ev.elapsed === 'number') r._elapsed = ev.elapsed.toFixed(1) + 's';
-          if (ev.toolContent) r.toolContent = ev.toolContent;
-          if (ev.results) r.results = ev.results;
-          if (ev.searchDiag) r.searchDiag = ev.searchDiag;
-          if (ev.engineBreakdown) r.engineBreakdown = ev.engineBreakdown;
-          if (ev.vertical) r.vertical = ev.vertical;
-          if (ev.verticals) r.verticals = ev.verticals;
-          if (ev.cacheSource) r.cacheSource = ev.cacheSource;
-        }
-        return true;
+        return applyPaperToolRoundEvent(s.toolRounds, ev, {
+          formatElapsed: (elapsed) => (typeof elapsed === 'number' ? elapsed.toFixed(1) + 's' : undefined),
+        });
       }
 
       case 'tool_progress': {
         if (s.status !== 'running' && !(s.status === 'done' && ev.insight === true)) return false;
-        const round = findPaperToolOccurrence(s.toolRounds, ev);
-        if (!round) return false;
-        // Batch receipts are item evidence, not terminal-output chunks: never
-        // let one grow the command-output buffer.
-        if (isPaperBatchProgress(ev)) return applyPaperBatchProgress(round, ev);
-        return applyToolProgress(round, ev);
+        return applyPaperToolRoundEvent(s.toolRounds, ev, {
+          onNonBatchProgress: (round, event) => applyToolProgress(round, event as ReportEvent),
+        });
       }
 
       case 'delta':
@@ -497,7 +475,7 @@ export function createReportEventProjection(ports: ReportEventPorts) {
       case 'error':
         s.status = 'error';
         s.toolRounds?.forEach(finishPaperBatchProgress);
-        // ev.error is a typed error envelope dict from routes/paper.py.
+        // ev.error is a typed error envelope dict from packages/tofu-front-rs/host/src/routes/paper.rs.
         // Display surfaces use the short ``message`` field; keep the full
         // envelope on s._errorEnv for future kind-aware rendering.
         s._errorEnv = (typeof ports.normalizeError === 'function')

@@ -8,6 +8,11 @@ and PDF validation determine success. PDF, normalized SyncTeX and source
 manifest share one immutable build receipt. Location reads verify those
 artifacts and never recompile or read the changed source tree.
 
+The explicit local build keeps the final TeX label lines in memory for
+pagination checks before the temporary output directory disappears. Reading
+the project tree can yield missing or stale labels. Only successful builds
+return these diagnostics. The auxiliary file stays outside the artifact bundle.
+
 Source scans consume all directory entries incrementally without a private scan quota.
 The copied manifest is checked against both file content and a second inventory
 of file identities and membership; directory signatures also detect additions
@@ -15,6 +20,30 @@ behind an in-progress scan. Missing or inaccessible dependencies cannot become
 a silently partial snapshot. One detected source change may restart the copy;
 a second fails with `source_changed`. Only the exclusively owned incomplete
 copy is reclaimed. Accepted snapshots are made read-only before compilation.
+
+`POST /api/v4/paper/builds` admits a durable task and returns its `task_id`
+after its queued record commits. The build owner writes task records under the
+`paper.build.task.v1` namespace. `GET
+/api/v4/paper/builds/tasks/{task_id}` reports the retained receipt, while
+detach/renew update the subscriber record by compare-and-set so build settlement
+preserves concurrent subscription changes. An unknown task or subscriber returns
+the corresponding `detached: false` or `renewed: false` response. Renewal requires
+an attached subscriber and an active build in the current server instance.
+An expired subscription cannot renew. Detachment or expiry stops local
+source acquisition and compilation. The resident Overleaf build checks the
+durable browser subscription before starting its export. The API closes the
+request's write half on detach or expiry, which wakes the resident's cancel
+token for the exact MCP request. The response half remains open through
+settlement. The resident releases any verified export lease independently of
+the cancellation. An Overleaf compile already submitted to the remote service
+can continue there. For both targets,
+final publication checks that subscription inside the document's storage
+transaction, which also handles a detach that commits while the resident
+transfers artifacts. A revoked subscription settles the build as `aborted`
+and abandons only its requested document generation.
+A task whose owning route instance
+changed is reported as `interrupted by restart` instead of staying queued
+forever.
 
 `paper-build` uses the existing TaskRuntime. Preview requests join by revision
 and options; each document retains one active and one latest pending build.
@@ -39,12 +68,12 @@ renewal, release and eviction across processes. Expiry is checked on access and
 admission, with no resident cleanup worker. Invalid recent reader metadata stays
 protected until its bounded expiry; failed updates retain the previous file.
 
-Verify with `tests/paper/test_paper_build_*.py`,
-`tests/api/test_api_v1_paper_builds.py` and resource/shutdown neighbor tests.
+Verify with `packages/tofu-paper/src/` tests,
+the owning crate's test suite and resource/shutdown neighbor tests.
 
 ## Native compiler budget
 
-`process.py` supervises both TeX commands and toolchain version probes. By default it observes aggregate RSS and process counts without imposing a
+`process` supervises both TeX commands and toolchain version probes. By default it observes aggregate RSS and process counts without imposing a
 private memory ceiling or a 16-process refusal. An explicitly configured
 positive `TOFU_PAPER_BUILD_COMPILE_MAX_MIB` remains an operator RSS ceiling;
 unset or zero means no private ceiling, with no 1 GiB upper clamp. POSIX
@@ -58,7 +87,7 @@ retain lifecycle ownership, usage observations and explicit operator choices,
 and let actual compiler demand proceed. **Alternatives considered:** raising
 the constants repeats the same failure at a different document size; dropping
 process ownership would leak descendants on cancellation or parent death.
-Measurements in `tests/paper/test_paper_build_process.py` cover a 1 GiB
+Measurements in the owning crate's test suite cover a 1 GiB
 virtual mapping, two compiler children retaining over 256 MiB aggregate RSS,
 and 20 concurrent child processes, followed by joined cleanup. An isolated
 Linux measurement on 2026-10-13 completed with 482,496,512 peak RSS bytes and
@@ -77,11 +106,11 @@ temporary output and admission files are removed on completion or failure.
 Output-tree scans are incremental and byte/count bounded. Frozen Desktop and
 Agent launchers dispatch both command and PDF workers before application setup,
 including without console streams. Verify actual allocation, aggregate RSS,
-descendants, cancellation and probes in `tests/paper/test_paper_build_process.py`,
+descendants, cancellation and probes in the owning crate's test suite,
 then real TeX and Desktop boundary tests. Native Windows/macOS release behavior
 still requires verification in those environments.
 
-The wire authority is [`paper_build_v1.schema.json`](../contracts/paper_build_v1.schema.json); generated browser types come from `scripts/generate_paper_build_contract.py`. API commands and artifact reads require the `tasks` scope and an explicit authenticated owner.
+The wire authority is [`paper_build_v1.schema.json`](../contracts/paper_build_v1.schema.json); generated browser types come from `scripts/`. API commands and artifact reads require the `tasks` scope and an explicit authenticated owner.
 
 ## Incremental compile state
 
@@ -107,7 +136,7 @@ with LRU reclamation under the cache guard, and `toolchain_state_bytes` for
 the shared TEXMFVAR/font cache and generated formats of one toolchain.
 Document writes stay confined to the per-build scratch (TEXMFOUTPUT); shell
 escape remains disabled and the PDF publication gate below is unchanged.
-Verify with `tests/paper/test_paper_build_warm.py`.
+Verify with the owning crate's test suite.
 
 ## PDF publication gate
 
@@ -132,13 +161,13 @@ high-water usage. Frozen Desktop executables dispatch the same worker before
 server, tray or application-data startup, without requiring a console.
 
 Verify parser faults, native resource bounds and lifecycle with
-`tests/paper/test_paper_build_pdf_validation.py`; the Overleaf boundary suite also
+the owning crate's test suite; the Overleaf boundary suite also
 checks checksum-correct malformed PDFs and preservation of the previous build.
 
 ## PDF fidelity gate: reproduction and translation
 
 Structural validation proves a PDF is readable, not that our output kept its
-layout. `lib/paper/builds/pdf_fidelity.py` is the measurable gate behind the
+layout. `packages/tofu-paper/src/build_runner/` is the measurable gate behind the
 "100% format guarantee" for born-digital (not scanned) PDFs. The report
 (`tofu.pdf-fidelity/v1`) names its `mode` and lists every check's inputs and
 failures as `{page, check, detail}`.
@@ -178,11 +207,11 @@ identity, and sensitive to harmless antialiasing), trusting the build's
 SyncTeX (describes the source, not the delivered PDF), and loosening the
 reproduction checks for everyone (which would hide real reproduction defects).
 
-Run `python3 -m lib.paper.builds.pdf_fidelity --source original.pdf
---rendered rendered.pdf --fonts '{"latin":["Inter"],"cjk":["Noto Sans CJK SC"]}'
-[--mode translation] [--translation manifest.json] --report fidelity.json`; exit
-0 passes, 1 means a named check failed, 2 means the input was unusable. The
-fixture suite is `tests/paper/test_paper_pdf_fidelity.py`; every check has a
+The PDF fidelity gate (`packages/tofu-paper/src/build_runner/`) validates
+rendered PDFs against source geometry and declared font stacks (`--mode translation`
+with an explicit translation manifest when translating); exit 0 passes, 1 means a
+named check failed, 2 means the input was unusable. The
+fixture suite is the owning crate's test suite; every check has a
 synthetic negative control that must fail that check and leave the others
 passing, including four translation-mode controls (cross-column translation,
 a 2 pt figure move, a dropped block and a shifted non-translated block). The
@@ -244,6 +273,33 @@ DTOs. Local paths are relative to an exact owned `project_root`; Overleaf
 descriptors carry project/server identity and an optional configured main file.
 The current descriptor is always `paperDocument`, regardless of execution target.
 
+The native local scan admits the conversation's authorized roots when its
+MCP setting is enabled, disabled, or unset. It returns the same explicit
+selection or singleton candidate in all three cases. Discovery reads no MCP
+credentials and starts no remote calls for local results.
+The SQL Sidecar resolves existing paper identities only for the configured
+owner and its supported tenant scope. Discovery never creates an identity.
+Selecting a local file registers its exact source through that same scope.
+Re-selecting the source reuses the registered identity and applies the
+selection through the existing conversation settings compare-and-set.
+When the request names a tenant, discovery and selection require it to match the configured
+TofuDB tenant. Opening a document from a bound TofuDB tenant applies the
+same check before reading the retained record.
+SQLite and default-scope credentials retain their existing owner binding.
+
+Native Overleaf discovery can recover the conversation's existing selection
+when its registered document and all three retained capability fingerprints
+match the cached MCP catalog of the same owner and tenant. The catalog read
+does not start or relist a server. If a role or its schemas change, the saved
+selection is reported stale and the grant remains stored. The browser can
+open a recovered document through its owned identity. The document chooser
+also lists other registered Overleaf sources with matching cached capability
+fingerprints. An explicit choice revalidates the retained grant during the
+conversation settings compare-and-set and confirms the persisted selection.
+Overleaf discovery and selection make no tool calls and register no documents.
+Adding a new Overleaf grant and running Overleaf builds remain separate
+capabilities.
+
 Discovery is recursive but bounded to 32 roots, depth 32, 4,096 entries,
 64 candidates, 1 MiB per TeX file and 16 MiB aggregate reads. Hidden,
 vendor and output trees are excluded. Symlinks are refused; special inputs
@@ -259,8 +315,8 @@ or deletion of durable selection. Remote discovery is currently unavailable
 and reports `desktop_unavailable`; existing explicit Desktop builds remain
 supported without host fallback.
 
-Verify with `tests/paper/test_paper_documents.py` (service, settings CAS and HTTP
-owner isolation) and `tests/paper/test_paper_build_sources.py` (safe input reads).
+Verify with the owning crate's test suite (service, settings CAS and HTTP
+owner isolation) and the owning crate's test suite (safe input reads).
 
 ## Browser reader
 
@@ -297,11 +353,11 @@ including late acquisition acknowledgements. Missed renewals expire within the
 last acknowledged lifetime; an explicit expiry notice preserves painted pages
 and offers recompilation. Visibility wakeups recheck expiry without overlapping
 renewals. Page navigation releases reservations and marks a restored browser
-history page expired. Verify lifecycle and 50-cycle cleanup in `tests/paper/test_paper_viewer_lease.py`.
+history page expired. Verify lifecycle and 50-cycle cleanup in the owning crate's test suite.
 
-Verify with `tests/frontend/test_pdf_reader_browser.py`, Paper adapter/lifecycle tests
+Verify with the owning crate's test suite, Paper adapter/lifecycle tests
 and the real-PDF upload and journaled-TeX journeys in
-`tests/e2e/test_e2e_journeys.py`. The build endpoint supports host, Desktop Agent
+the owning crate's test suite. The build endpoint supports host, Desktop Agent
 and explicitly bound Overleaf execution. Both sources use the same browser
 document picker, build subscription and PDF reader.
 The source drawer accepts an Overleaf project ID or URL and an optional main
@@ -310,13 +366,31 @@ Unverified builds remain readable with source following disabled.
 
 ## Overleaf artifact producer
 
-`packages/tofu-overleaf-mcp/` is an independently installable MCP extension of
-`overleaf-mcp-plus[compile]==0.3.2`. Its `tofu-overleaf-mcp` stdio entry point
-preserves upstream project tools and adds schema-described build/read/release
-tools from the paper-build contract. The default application launcher uses this
-repository-owned source through the existing isolated uv runner and preparation
-stage. Exact previously shipped launch commands migrate while preserving
-credentials, disabled tools and server enablement. Custom commands stay intact.
+The offline `mock_upstream_lifecycle` integration test exercises the native
+lease server against a local child over stdio. The child's terse test output
+keeps the initialization reply on its own JSON-RPC line even in serial runs.
+
+The built-in MCP catalog launches the native `tofu-overleaf-mcp` lease server.
+It spawns the maintained upstream `overleaf-mcp-plus[compile]==0.3.2` server
+with `--exclude-newer-package overleaf-mcp-plus=false` so the reviewed exact
+pin is exempt from the supply cutoff while transitive requirements keep it, and
+then forwards every upstream project tool. It adds the bounded
+`paper_build_bundle`, `paper_read_artifact` and `paper_release_build` tools
+whose manifests, chunk envelopes and release receipts come from the existing
+`tofu-ops-tools` Overleaf operations. Host-side Overleaf selection, capability
+validation and chunk planning remain in `packages/tofu-paper/`. Previously
+shipped Overleaf launch commands, including the interim upstream `uvx` shapes
+and the retired Python wrapper, migrate to the native launcher while preserving
+credentials, disabled tools and server enablement. Custom commands stay
+intact.
+
+The native host checks owner, project, request and lease identity before
+admitting artifact work. After that check it sends one release even when the
+remaining manifest is invalid, the transfer fails, or an agent stops the
+build. Release carries the exact lease identity and uses an independent MCP
+call so the Stop does not cancel cleanup. A Stop observed before retention
+abandons the matching document generation. If the manifest never reaches the
+host, the exporter still owns lease expiration.
 
 `POST /api/v1/paper/documents/overleaf/select` stores an owned project/server,
 optional main file and validated capability contracts in conversation settings;
@@ -325,7 +399,7 @@ ownership and the actual input/output schemas again before execution and
 publication. Renaming a server grants no authority; changed capabilities require
 selection again. Shared scheduling, byte validation, cancellation and cache
 publication apply to all three execution targets. Verify the host boundary with
-`tests/paper/test_paper_build_overleaf.py`.
+the owning crate's test suite.
 
 One cloud compile supplies immutable PDF, SyncTeX and log bytes. Every download
 URL must name the same project and remote build. Cross-origin outputs require
@@ -344,7 +418,7 @@ The same compile log identifies the main file; a successful export without that
 proof or with a different requested main is refused. Identifying the main file
 does not establish a compiled source revision.
 
-`tests/paper/test_overleaf_paper_export.py` covers immutable export, ownership, byte
+the owning crate's test suite covers immutable export, ownership, byte
 budgets and retirement. Set `TOFU_OVERLEAF_TEST_PYTHON` to an interpreter with
 the extension installed to exercise its real stdio server and Tofu MCP bridge
 against an isolated Overleaf HTTP fixture.
@@ -406,7 +480,7 @@ next request. No persistent source cache is currently retained; repeated calls p
 for fresh clones. Linux lifecycle/resource behavior is tested; Windows/macOS and
 live cloud latency still need platform verification.
 
-`tests/paper/test_overleaf_git_worker.py` covers real clone/write/read, rejection recovery,
+the owning crate's test suite covers real clone/write/read, rejection recovery,
 native limits, cancellation, crash reclamation and cleanup failure. The write-receipt
 suite covers request/capability/owner fences and direct/progressive MCP stdio
 delivery. Pinned-upstream cases run with the independently installed
@@ -430,7 +504,7 @@ Cancellation bypasses worker admission; stop or 60 seconds without a valid poll
 cancels device work. Each build owns its temporary directory and releases it on
 completion/failure/cancellation. Command and stream state retire with the caller.
 
-`tests/paper/test_paper_build_desktop.py` runs the real poll loop, bridge, compiler and
+the owning crate's test suite runs the real poll loop, bridge, compiler and
 cache with an in-process HTTP seam. Transfer integrity, replay and byte limits
 are covered by bundle and bounded-stream tests. Remote write, patch and edit
 tools return versioned commit receipts after successful atomic mutation. The
@@ -439,7 +513,7 @@ and folds them into the running task before tool settlement. Partial batches
 report only successful writes; legacy device output has no commit proof.
 Remote filesystem tools bypass host-only speculative prefetch and execute
 through the addressed project handler, preserving device read-before-write
-tokens. `tests/e2e/test_e2e_journeys.py` exercises actual model tool dispatch,
+tokens. the owning crate's test suite exercises actual model tool dispatch,
 device reads/writes, canonical file facts, compilation and PDF.js together;
 its device HTTP transport is an isolated in-process seam.
 
@@ -454,7 +528,7 @@ compilation. The queue, source/output limits and worker retirement stay shared.
 Workspace saves reject oversized text, excess files and ambiguous source paths
 instead of silently truncating or dropping manuscript edits.
 
-`lib/research/compilation.py` holds a read lease through the workspace CAS,
+`packages/tofu-research/` holds a read lease through the workspace CAS,
 verifies owner/document/source identity, each artifact hash and the exact source
 manifest, then supplies an application-owned result. Cancelled, superseded,
 unverified or mismatched work cannot pass. The workspace repository ignores
@@ -481,12 +555,12 @@ Submission checks display every server-returned gate and the server's `ready`
 decision. Unsaved edits invalidate this projection, including edits made while
 a save/action reply is in flight. Checks expand on demand beside the compilation
 receipt; the browser does not duplicate scientific-readiness rules.
-Verify `tests/research/test_research_compilation.py` and the real workspace action/PDF
-journey in `tests/research/test_research_compile_browser.py`.
+Verify the owning crate's test suite and the real workspace action/PDF
+journey in the owning crate's test suite.
 
 ## Retained manuscript storage
 
-`artifact_repository.py` is the owner-scoped application port. Sidecar's
+`artifact_repository` is the owner-scoped application port. Sidecar's
 `paper_artifacts` domain owns immutable 256 KiB chunks, upload witnesses,
 document pins and read leases in `storage_records`. Keeping bytes and references
 in the same authority makes ordinary database backups and logical replay carry
@@ -525,12 +599,12 @@ incomplete artifact stays selected until all its chunks are deleted. No resident
 added. Optional hydration starts on demand, buffers one chunk at a time and publishes only checksum-verified immutable cache data;
 reading an older retained build never advances the compiler's success pointer.
 
-`artifact_reader.py` exposes the same seekable artifact port for cache files and
+`artifact_reader` exposes the same seekable artifact port for cache files and
 retained chunks. Missing, unavailable or damaged cache data falls back to the
 owned durable build. HTTP reads hold a lease through completion/disconnect and
 fetch only needed chunks; source location opens only the manifest and SyncTeX.
 Sidecar checks each retained chunk against its sealed digest. Werkzeug owns
-Range and conditional headers in `file_serving.py`, including single-byte,
+Range and conditional headers in `file_serving`, including single-byte,
 suffix, If-Range, If-None-Match and HEAD responses; ETags use the artifact digest.
 The first requested chunk is checked before headers, and later read failures
 abort the response. Reads and cleanup run outside the serving loop; cancellation
@@ -543,7 +617,7 @@ iteration; new chunk reads stop before their 240-second lease expires. Chunk
 JSON uses the strict two-string shape and the stdlib decoder to avoid orjson's
 over-4-MiB scratch allocation for a single base64 chunk. Verify ranges, cache
 pressure/corruption, lease retirement, disconnects, bounded admission and a
-9 MiB read below 4 MiB Python allocation with `tests/paper/test_paper_build_retained_streams.py`.
+9 MiB read below 4 MiB Python allocation with the owning crate's test suite.
 
 The experimental Tofu-DB adapter implements these eight artifact operations and
 Research publication in its native authority transaction. The generated receipt
@@ -559,10 +633,10 @@ short writes and dropped syncs; the retained-build differential scripts compare
 observable results with Sidecar. Production selection still requires the storage
 certification gates, including retained-state migration and complete replay.
 
-Verify real process/restart/HTTP behavior with `tests/paper/test_paper_build_retention.py`,
+Verify real process/restart/HTTP behavior with the owning crate's test suite,
 and quota, rollback, reader expiry, backup and measured Python-buffer/encoding
-growth with `tests/paper/test_paper_build_retention_faults.py`. Encrypted logical
-replay is checked by `tests/paper/test_paper_build_retention_replay.py`; the same
+growth with the owning crate's test suite. Encrypted logical
+replay is checked by the owning crate's test suite; the same
 process contract lane runs against isolated SQLite and PostgreSQL authorities.
 Chat builds now use the durable document publication boundary below. Research
 still pins only through its workspace CAS, so compiling a candidate cannot
@@ -595,6 +669,9 @@ requires the authenticated document owner, expected reading revision, writer ID
 and sequence. Within one writer, a newer sequence may arrive first and older
 saves cannot move the reader backwards. Another window must match the current
 revision; stale writers return 409 and another owner's ID returns 404.
+The native v4 route uses the same retained-build and writer CAS on SQLite and
+TofuDB. SQLite admits this write for the configured owner without a tenant
+label. A TofuDB caller's explicit tenant must match the bound authority.
 
 The contract bounds this durable catalog to 128 documents, 512 conversation
 associations and a 1 KiB reading-state shape; admission refuses excess without
@@ -619,13 +696,13 @@ local entry closed and releases it after exact write settlement. Closing
 drains within ten seconds; browser termination or network loss can still prevent
 acknowledgement. Failed or conflicting saves show one explicit retry action;
 retry refreshes the revision without reloading the PDF or starting a compiler.
-Verify ordering, bounded teardown and retry with `tests/paper/test_paper_saved_reading.py`
-and `tests/paper/test_paper_saved_preview.py`; the real chat browser journey covers
+Verify ordering, bounded teardown and retry with the owning crate's test suite
+and the owning crate's test suite; the real chat browser journey covers
 retained reopen after source/cache loss and subsequent editing.
 
 Verify registry identity, generation fences, rollback and demand admission with
-`tests/paper/test_paper_document_repository.py`; real restart, HTTP authority and the
-same PostgreSQL semantics with `tests/paper/test_paper_saved_documents.py`. Scheduler
+the owning crate's test suite; real restart, HTTP authority and the
+same PostgreSQL semantics with the owning crate's test suite. Scheduler
 and service tests cover cancellation retirement, failed cache preparation and
 successful durable commits whose disposable cache-pointer update fails.
 
@@ -713,7 +790,7 @@ and an explicit download link to the full log of that build.
 
 Update status appears once. Follow is opt-in and consumes only verified
 locations from the displayed build. A failed build preserves the previous PDF.
-Verify with `tests/paper/test_paper_preview_*.py` and the journal-to-preview journey.
+Verify with `packages/tofu-paper/src/` tests and the journal-to-preview journey.
 
 ## Agent compile loop
 
@@ -749,7 +826,7 @@ row would burn an unattended model turn.
 
 Every build additionally audits its frozen sources before publication:
 `\cite`/`\nocite` keys are cross-referenced with .bib entries (a minimal
-bounded BibTeX key extractor in `lib/paper/bib.py`), `\ref` keys with `\label`
+bounded BibTeX key extractor in `packages/tofu-paper/`), `\ref` keys with `\label`
 definitions, and duplicate keys are reported with positions. Keys the engine
 log already reported are not repeated, `\nocite{*}` suppresses the unused-pool
 summary, and the audit is byte-budgeted and advisory — it never changes the
@@ -799,7 +876,7 @@ transition per file — and returns the updated proposal plus per-hunk
 `results`; `POST /api/v1/paper/proposals/reject` only marks. Proposal status
 folds hunk states into `pending | applied | partial | rejected`.
 
-The proposal store (`lib/paper/builds/proposals.py`) is process-local and
+The proposal store (`packages/tofu-paper/src/build_runner/`) is process-local and
 bounded: 3600s TTL refreshed on each decision, at most 64 proposals per owner
 and 4096 globally, oldest evicted first, one module-level lock. Restart loses
 pending proposals — the user simply re-asks. TODO(enterprise): a durable
@@ -977,7 +1054,10 @@ default native compilation and cloud export wait for actual owned completion.
 Positive caller deadlines reach native workers without an upper clamp; toolchain
 version probes retain their separate diagnostic policy. Desktop compilation
 checks connection, Stop and worker ownership; Research maintains its subscriber
-while awaiting the task. Overleaf build calls no longer create a private deadline.
+while awaiting the task. Overleaf build calls no longer create a private deadline,
+and the private `command_control_v1` `paper_build` client now waits for the actual
+build reply instead of applying the two-second acknowledgement timeout; a caller
+deadline is honored without an upper clamp.
 MCP document calls may omit a deadline or request a positive one above 300
 seconds, retaining configured server policy, cancellation and no ambiguous-call
 replay. Artifact chunk-transfer and lease lifecycles remain independent.

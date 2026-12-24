@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{OpResult, StorageError};
+use crate::sync_util::lock_unpoisoned;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use storage::{appended, deadline, io, load, sync_dir, write_json};
@@ -38,13 +39,10 @@ pub fn shadow_paths(shadow_dir: &Path, manifest: &Value) -> OpResult<(PathBuf, P
     Ok((snapshot, wal))
 }
 
-pub(crate) fn restore_from_shadow(destination: &Path, source_db: &Path, source_wal: &Path) -> OpResult<()> {
-    selection::install(destination, source_db, source_wal)
-}
 const HEADER: u64 = 32;
 
 fn wall() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock").as_secs_f64()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
 }
 
 /// Apply to every connection before any write or close can checkpoint the front.
@@ -104,8 +102,11 @@ impl Fastpath {
                 .into());
             }
         }
+        let front_dir = local_db.parent().ok_or_else(|| {
+            StorageError::new("database_integrity", "fastpath local database path has no parent directory")
+        })?;
         write_json(
-            &local_db.parent().expect("front directory").join("tofu-fastpath.json"),
+            &front_dir.join("tofu-fastpath.json"),
             &json!({"authority_uuid":authority_uuid,"shadow_dir":shadow}),
         )?;
         let value = manifest.unwrap_or(Value::Null);
@@ -122,7 +123,7 @@ impl Fastpath {
         };
         let ready = snapshot.is_file() && matching;
         let mut maximum = 512 * 1024 * 1024;
-        for path in [local_db.parent().expect("front directory"), shadow.as_path()] {
+        for path in [front_dir, shadow.as_path()] {
             if let Ok(free) = storage::free_bytes(path) {
                 maximum = maximum.min((free / 50).max(64 * 1024 * 1024));
             }
@@ -156,7 +157,7 @@ impl Fastpath {
     /// is forward-shipped instead of checkpointed, preserving its exact lineage.
     pub fn initialize(&self, writer: &Connection, at: Instant) -> OpResult<()> {
         configure(writer)?;
-        let mut state = self.state.lock().expect("fastpath state");
+        let mut state = lock_unpoisoned(&self.state);
         if state.ready {
             self.ship_locked(&mut state, at)
         } else {
@@ -166,7 +167,7 @@ impl Fastpath {
 
     /// No writer lock is needed: only this owner is permitted to checkpoint.
     pub fn ship(&self) -> OpResult<()> {
-        let mut state = self.state.lock().expect("fastpath state");
+        let mut state = lock_unpoisoned(&self.state);
         let result = self.ship_locked(&mut state, Instant::now() + std::time::Duration::from_secs(30));
         if result.is_err() {
             state.failures += 1;
@@ -209,7 +210,7 @@ impl Fastpath {
 
     /// Caller holds the physical writer throughout the immutable image capture.
     pub fn snapshot(&self, writer: &Connection, at: Instant) -> OpResult<()> {
-        let mut state = self.state.lock().expect("fastpath state");
+        let mut state = lock_unpoisoned(&self.state);
         self.snapshot_locked(&mut state, writer, at)
     }
 
@@ -251,6 +252,14 @@ impl Fastpath {
     }
 
     fn publish(&self, state: &mut State) -> OpResult<()> {
+        let snapshot_name = state
+            .snapshot
+            .file_name()
+            .ok_or_else(|| StorageError::new("database_integrity", "fastpath snapshot path has no file name"))?;
+        let wal_name = state
+            .wal
+            .file_name()
+            .ok_or_else(|| StorageError::new("database_integrity", "fastpath WAL path has no file name"))?;
         write_json(
             &self.shadow.join("manifest.json"),
             &json!({
@@ -258,8 +267,8 @@ impl Fastpath {
                 "generation":state.generation,"wal_shipped_bytes":state.shipped,
                 "snapshot_bytes":storage::size(&state.snapshot)?,"updated_at":wall(),
                 "recovery_point_at":state.recovery_point,
-                "snapshot_file":state.snapshot.file_name().expect("snapshot name").to_string_lossy(),
-                "wal_file":state.wal.file_name().expect("WAL name").to_string_lossy()
+                "snapshot_file":snapshot_name.to_string_lossy(),
+                "wal_file":wal_name.to_string_lossy()
             }),
         )?;
         storage::link_replace(&state.snapshot, &self.shadow.join("snapshot.sqlite3"))?;
@@ -270,7 +279,7 @@ impl Fastpath {
     }
 
     pub fn status(&self) -> Value {
-        let state = self.state.lock().expect("fastpath state");
+        let state = lock_unpoisoned(&self.state);
         let local = storage::size(&appended(&self.local_db, "-wal"));
         let bytes = local.as_ref().copied().unwrap_or(0);
         json!({"generation":state.generation,"wal_shipped_bytes":state.shipped,

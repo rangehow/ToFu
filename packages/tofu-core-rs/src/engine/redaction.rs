@@ -3,9 +3,9 @@
 //! settlement commit, the events and the model see it.
 //!
 //! Replaces the settlement call site in
-//! `lib/tasks_pkg/tool_dispatch/_pipeline.py` (after post-tool hooks, before
+//! `packages/tofu-tasks/src` (after post-tool hooks, before
 //! the empty-result marker and `capture_result`), which applies
-//! `lib/tool_results/credential_redaction.py` `known_credential_redactor()` to
+//! `packages/tofu-core-rs/src/tools_catalog` `known_credential_redactor()` to
 //! the model-visible content and to the canonical source. Contract:
 //! `docs/contracts/TOOL_EXECUTION_POLICY.md`, "Known credentials are redacted
 //! at write time".
@@ -52,17 +52,12 @@ pub fn credential_marker(label: &str) -> String {
 /// Python `urllib.parse.quote(value, safe='')` (`plus = false`) or
 /// `quote_plus(value, safe='')` (`plus = true`) over UTF-8.
 fn percent_encode(value: &str, plus: bool) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => {
-                out.push(byte as char)
-            }
-            b' ' if plus => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
+    let encoded = tofu_bytes_util::percent_encode_component(value);
+    if plus {
+        encoded.replace("%20", "+")
+    } else {
+        encoded
     }
-    out
 }
 
 /// Exact-value redactor for tests (see module header).
@@ -142,6 +137,20 @@ pub fn redact_tool_content(
 }
 
 /// Redact every text a tool run carries before the loop settles it.
+/// Bind a native creation receipt before masking paths and model-facing text.
+pub(super) fn redact_creation_receipt(
+    redactor: &dyn SettlementRedactor,
+    owner_user_id: u64,
+    reference: &Value,
+    output: &str,
+) -> Option<String> {
+    use tofu_project::modifications_cmd_core::{created_file_output, created_file_receipt};
+
+    let output = created_file_output(reference, output)?;
+    let receipt = created_file_receipt(reference, &output);
+    Some(redactor.redact_value(owner_user_id, &receipt).to_string())
+}
+
 pub fn redact_tool_run(
     redactor: &dyn SettlementRedactor,
     owner_user_id: u64,
@@ -177,10 +186,34 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn managed_creation_settlement_keeps_the_action_after_filename_redaction() {
+        use tofu_project::modifications_cmd_core::{
+            created_file_output, created_file_receipt, settled_creation_status,
+        };
+
+        let credential = "fixture_credential_value_never_printed";
+        let redactor = ExactValueRedactor::new([("FIXTURE_TOKEN", credential)]);
+        let reference = json!({
+            "kind":"project_file_write",
+            "changeId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "path":format!("notes/{credential}.txt"),
+        });
+        let result = created_file_receipt(&reference, &format!("created {credential}")).to_string();
+        let settled = redact_creation_receipt(&redactor, 1, &reference, &result).unwrap();
+        assert!(!settled.contains(credential));
+        assert!(created_file_output(&reference, &settled).is_none());
+        assert_eq!(settled_creation_status(&reference, &settled), Some(true));
+
+        let mut foreign = reference.clone();
+        foreign["changeId"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(settled_creation_status(&foreign, &settled), Some(false));
+    }
+
     /// TOOL_EXECUTION_POLICY.md "Known credentials are redacted at write time":
     /// a known value printed by any tool never reaches the settlement, raw or
     /// URL-encoded; the marker text matches `credential_redaction._marker`
-    /// (tests/credentials_vault/test_known_credential_redaction.py).
+    /// (packages/tofu-server/tests).
     #[test]
     fn known_credential_is_redacted_in_tool_output_before_settlement() {
         let redactor =

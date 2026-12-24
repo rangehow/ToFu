@@ -13,6 +13,8 @@ function mountUploadProxy(env: Record<string, any>) {
       _vlmRestoreState, renderImagePreviews, _waitForImageProcessing,
       _waitForPendingArchives, _waitForPendingVideos, handleFileUpload,
       _handleImageDrop, handlePDFUpload, removeImage,
+      ensureOwnedImageAttachment: typeof _ensureOwnedImageAttachment === 'function'
+        ? _ensureOwnedImageAttachment : undefined,
     };`,
   );
   return fn(
@@ -70,5 +72,24 @@ describe('upload_proxy lazy facade', () => {
     await proxy._handleImageDrop(fakeFile);
     expect(loader).toHaveBeenCalledTimes(1);
     expect(handleDrop).toHaveBeenCalledWith(fakeFile);
+  });
+
+  it('routes a new image reference through the lazy owner and keeps a retained reference local', async () => {
+    const ensure = vi.fn(async () => ({ kind: 'image', attachmentId: 'new-image' }));
+    const scope: Record<string, any> = {};
+    const loader = vi.fn(async () => { scope._ensureOwnedImageAttachment = ensure; });
+    scope._loadUploadRuntime = loader;
+    const proxy = mountUploadProxy({ runtimeScope: scope });
+    const retained = { attachmentId: 'kept-image', sourceUrl: '/kept.png' };
+    const draft = { base64: 'iVBORw0KGgo=', mediaType: 'image/png' };
+    const signal = new AbortController().signal;
+
+    await expect(proxy.ensureOwnedImageAttachment(retained, signal))
+      .resolves.toEqual({ kind: 'image', attachmentId: 'kept-image' });
+    expect(loader).not.toHaveBeenCalled();
+    await expect(proxy.ensureOwnedImageAttachment(draft, signal))
+      .resolves.toEqual({ kind: 'image', attachmentId: 'new-image' });
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(ensure).toHaveBeenCalledWith(draft, signal);
   });
 });

@@ -72,6 +72,23 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid_data(message))?
+        .try_into()
+        .map_err(|_| invalid_data(message))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
 impl MultiplexedEngineLogicalOutboxSinkConfig {
     fn canonicalized(mut self) -> io::Result<Self> {
         LogicalOutboxOwnerScope::new(
@@ -118,13 +135,13 @@ impl MultiplexedEngineLogicalOutboxSinkConfig {
         if encoded.len() < CONFIG_HEADER_BYTES || !encoded.starts_with(CONFIG_MAGIC) {
             return Err(invalid_data("invalid multiplexed sink configuration"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+        let version = read_u32_le(encoded, 8, "invalid multiplexed sink configuration")?;
         let administrative_scope = LogicalOutboxOwnerScope {
-            tenant_id: u64::from_le_bytes(encoded[12..20].try_into().unwrap()),
-            owner_user_id: u64::from_le_bytes(encoded[20..28].try_into().unwrap()),
+            tenant_id: read_u64_le(encoded, 12, "invalid multiplexed sink configuration")?,
+            owner_user_id: read_u64_le(encoded, 20, "invalid multiplexed sink configuration")?,
         };
-        let max_logical_bytes = u64::from_le_bytes(encoded[28..36].try_into().unwrap());
-        let count = u32::from_le_bytes(encoded[36..40].try_into().unwrap()) as usize;
+        let max_logical_bytes = read_u64_le(encoded, 28, "invalid multiplexed sink configuration")?;
+        let count = read_u32_le(encoded, 36, "invalid multiplexed sink configuration")? as usize;
         let expected = CONFIG_HEADER_BYTES
             .checked_add(
                 count
@@ -143,8 +160,8 @@ impl MultiplexedEngineLogicalOutboxSinkConfig {
             .0
         {
             source_scopes.push(LogicalOutboxOwnerScope {
-                tenant_id: u64::from_le_bytes(chunk[..8].try_into().unwrap()),
-                owner_user_id: u64::from_le_bytes(chunk[8..].try_into().unwrap()),
+                tenant_id: read_u64_le(chunk, 0, "invalid multiplexed sink configuration")?,
+                owner_user_id: read_u64_le(chunk, 8, "invalid multiplexed sink configuration")?,
             });
         }
         Self {
@@ -171,10 +188,10 @@ impl OwnerState {
         if encoded.len() != STATE_BYTES || !encoded.starts_with(STATE_MAGIC) {
             return Err(invalid_data("invalid multiplexed sink owner state"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+        let version = read_u32_le(encoded, 8, "invalid multiplexed sink owner state")?;
         let state = Self {
-            durable_sequence: u64::from_le_bytes(encoded[12..20].try_into().unwrap()),
-            logical_bytes: u64::from_le_bytes(encoded[20..28].try_into().unwrap()),
+            durable_sequence: read_u64_le(encoded, 12, "invalid multiplexed sink owner state")?,
+            logical_bytes: read_u64_le(encoded, 20, "invalid multiplexed sink owner state")?,
         };
         if version != VERSION || (state.durable_sequence == 0) != (state.logical_bytes == 0) {
             return Err(invalid_data("invalid multiplexed sink owner state values"));
@@ -221,8 +238,12 @@ fn record_key(
 
 fn decode_counter(encoded: Option<Vec<u8>>) -> io::Result<u64> {
     match encoded {
-        Some(encoded) if encoded.len() == 8 => Ok(u64::from_le_bytes(encoded.try_into().unwrap())),
-        Some(_) => Err(invalid_data("invalid multiplexed sink total byte witness")),
+        Some(encoded) => {
+            let bytes: [u8; 8] = encoded
+                .try_into()
+                .map_err(|_| invalid_data("invalid multiplexed sink total byte witness"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
         None => Err(invalid_data(
             "multiplexed sink total byte witness is missing",
         )),

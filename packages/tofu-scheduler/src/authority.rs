@@ -33,8 +33,7 @@ pub fn encode(node: &JsonNode) -> String {
 /// Canonical JSON serialization of a `serde_json::Value` (sorted keys, compact
 /// separators, raw Unicode).
 pub fn encode_json_value(value: &Value) -> String {
-    let node = value_to_node(value);
-    encode(&node)
+    tofu_contracts::py_compat::to_canonical_json_string(value)
 }
 
 fn value_to_node(value: &Value) -> JsonNode {
@@ -149,29 +148,10 @@ fn write(node: &JsonNode, out: &mut String) {
 }
 
 fn write_text(text: &str, out: &mut String) {
-    out.push_str(&serde_json::to_string(text).expect("a str always serializes"));
+    out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned()));
 }
 
-pub fn json_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else if let Some(f) = n.as_f64() {
-                f != 0.0
-            } else {
-                false
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
+pub use tofu_contracts::py_compat::py_truthy as json_truthy;
 
 pub fn parse_tools_config(row: &Value) -> Option<Map<String, Value>> {
     let config = row.as_object()?.get("tools_config")?;
@@ -312,7 +292,6 @@ pub fn read_grant(row: &Value) -> Result<Option<Value>, RpcError> {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn row_scope_with_config(
     row: &Value,
     project_wake_type: &str,
@@ -698,6 +677,95 @@ pub fn evaluate_creator_state(
     json!({"state": "active"})
 }
 
+/// Resolve actor role, project/coordinator fields, and refusals from live lookup facts.
+pub fn resolve_actor(facts: &Value) -> Result<Value, RpcError> {
+    let is_dispatch = facts.get("is_dispatch").is_some_and(json_truthy);
+    if is_dispatch {
+        if !facts.get("dispatch_valid").is_some_and(json_truthy) {
+            return Err(RpcError::refused(
+                "scheduler_grant_unavailable",
+                "This task has no project dispatch grant to schedule under. Ask your Coordinator to schedule it.",
+            ));
+        }
+        let mode = facts
+            .get("dispatch_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if mode == "project" {
+            let req = facts.get("dispatch_request").unwrap_or(&Value::Null);
+            let grant = facts.get("dispatch_grant").unwrap_or(&Value::Null);
+            let binding = facts.get("dispatch_binding").unwrap_or(&Value::Null);
+            let req_attempt = req
+                .get("delegation")
+                .and_then(|d| d.get("attemptId"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            return Ok(json!({
+                "role": "worker",
+                "project_path": req.get("projectPath").cloned().unwrap_or(Value::Null),
+                "coordinator_id": req.get("coordinatorId").cloned().unwrap_or(Value::Null),
+                "binding_revision": grant.get("bindingRevision").cloned().unwrap_or(Value::Null),
+                "assignment_id": binding.get("assignmentId").cloned().unwrap_or(Value::Null),
+                "code_execution": facts.get("dispatch_code_execution").is_some_and(json_truthy),
+                "request_attempt_id": req_attempt,
+                "override_conversation_id": Value::Null,
+                "keep_scope": false,
+                "keep_manual_detect": false,
+            }));
+        }
+        if mode != "coordinator" {
+            return Err(RpcError::refused(
+                "scheduler_role_unsupported",
+                format!(
+                    "A {mode} assignment cannot use the scheduler. Ask your Coordinator to schedule it."
+                ),
+            ));
+        }
+    }
+    let scope = facts.get("coordinator_scope").filter(|v| json_truthy(v));
+    let Some(scope_obj) = scope.and_then(Value::as_object) else {
+        return Ok(json!({
+            "role": "owner",
+            "project_path": Value::Null,
+            "coordinator_id": Value::Null,
+            "binding_revision": Value::Null,
+            "assignment_id": Value::Null,
+            "code_execution": false,
+            "request_attempt_id": Value::Null,
+            "override_conversation_id": Value::Null,
+            "keep_scope": false,
+            "keep_manual_detect": facts.get("manual_detect_valid").is_some_and(json_truthy),
+        }));
+    };
+    if facts.get("is_watchdog").is_some_and(json_truthy) {
+        return Err(RpcError::refused(
+            "scheduler_role_unsupported",
+            "The Watchdog arms its re-checks with watchdog_schedule_recheck.",
+        ));
+    }
+    let role = if facts.get("is_router").is_some_and(json_truthy) {
+        "router"
+    } else {
+        "coordinator"
+    };
+    let conv_id = scope_obj
+        .get("conversation_id")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "role": role,
+        "project_path": scope_obj.get("project_path").cloned().unwrap_or(Value::Null),
+        "coordinator_id": conv_id,
+        "binding_revision": scope_obj.get("binding_revision").cloned().unwrap_or(Value::Null),
+        "assignment_id": Value::Null,
+        "code_execution": facts.get("coordinator_code_execution").is_some_and(json_truthy),
+        "request_attempt_id": Value::Null,
+        "override_conversation_id": conv_id,
+        "keep_scope": true,
+        "keep_manual_detect": false,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,14 +842,17 @@ mod tests {
         });
         assert_eq!(row_scope(&row).unwrap(), "project");
         assert_eq!(read_grant(&row).unwrap(), Some(grant.clone()));
-        assert!(require_control(
-            "worker",
-            Some("/work/project"),
-            Some("assign-1"),
-            &row,
-            Some(true)
-        )
-        .is_ok());
+        assert_eq!(
+            require_control(
+                "worker",
+                Some("/work/project"),
+                Some("assign-1"),
+                &row,
+                Some(true)
+            )
+            .unwrap(),
+            grant
+        );
         let err = require_control(
             "worker",
             Some("/work/project"),
@@ -790,11 +861,16 @@ mod tests {
             Some(true),
         )
         .unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("scheduler_out_of_grant"));
+        assert_eq!(err.error_type, "SchedulerRefused");
+        assert_eq!(err.code(), Some("scheduler_out_of_grant"));
         let err = require_control("coordinator", Some("/work/other"), None, &row, Some(false))
             .unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("scheduler_out_of_project"));
-        assert!(require_control("router", Some("/router"), None, &row, Some(false)).is_ok());
+        assert_eq!(err.error_type, "SchedulerRefused");
+        assert_eq!(err.code(), Some("scheduler_out_of_project"));
+        assert_eq!(
+            require_control("router", Some("/router"), None, &row, Some(false)).unwrap(),
+            grant
+        );
     }
 
     #[test]

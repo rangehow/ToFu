@@ -5,13 +5,14 @@ use crate::links::NodeLinks;
 use crate::permissions::Permissions;
 use crate::poll::{run_link, LinkOptions};
 use crate::util::Stop;
-use crate::{autostart, config, host_identity, links, log, pairing, post_install, tray};
+use crate::{autostart, companion, config, host_identity, links, log, pairing, post_install, tray};
 use serde_json::{json, Map, Value};
 use std::process::ExitCode;
 use std::time::Duration;
+use tofu_resource_fabric::network::public_page::{PublicWebScope, PublicWebShare};
 
 /// The packaged app's process capability for its own server, handed over by
-/// the launcher (`lib/desktop_wire/process_agent_token.py`).
+/// the launcher (`packages/tofu-node/src`).
 const LOCAL_CAPABILITY_ENV: &str = "TOFU_DESKTOP_AGENT_TOKEN";
 
 const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --bridge-token TOKEN]
@@ -19,7 +20,9 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
                  [--allow-codex-login] [--allow-all] [--poll-interval SECONDS]
                  [--root NAME=PATH]... [--tray] [--local-server URL]
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
-       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services] [--json]
+       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | list-roots | add-root <NAME=PATH> | remove-root <NAME> | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL> | share-tcp <ID> <URL> | unshare-tcp <ID> <URL>] [--json]
+       tofu node fetch <URL> [--home <attachment ID or name>] [--json]
+       tofu node forward <service address or ID | public HTTP(S) URL> [--port <port>] [--home <attachment ID or name>]
        tofu node host-identity [--json]
        tofu node attach <PAIR_CODE_OR_LINK> [--server URL] [--json]
        tofu node links [parse <INPUT> | parse-status --stdin | status-rows --stdin] [--json]
@@ -99,7 +102,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--allow-codex-login" => args.tiers.push("codex_login"),
             "--allow-all" => args.tiers.push("all"),
             // Fault-injection seam (tests/chaos): run as a simulated host so
-            // several "hosts" share one test machine, as tests/chaos/node_main.py
+            // several "hosts" share one test machine, as packages/tofu-server/tests
             // does for the Python node. It changes only which config slot this
             // process claims; the Home's credential binding and boot check apply.
             "--simulate-host" => {
@@ -125,7 +128,11 @@ fn parse(argv: &[String]) -> Result<Args, String> {
 fn node_main(argv: &[String]) -> ExitCode {
     match argv.first().map(String::as_str) {
         Some("autostart") => return autostart_main(&argv[1..]),
+        Some("companion") => return companion_main(&argv[1..]),
         Some("config") => return config_main(&argv[1..]),
+        Some("fetch") => return crate::peer_page::run(&argv[1..]),
+        #[cfg(unix)]
+        Some("forward") => return crate::tcp_forward::run(&argv[1..]),
         Some("host-identity") => return host_identity_main(&argv[1..]),
         Some("attach") => return attach_main(&argv[1..]),
         Some("links") => return links_main(&argv[1..]),
@@ -163,7 +170,7 @@ fn node_main(argv: &[String]) -> ExitCode {
     };
     let mut own = Permissions::from_tiers(&args.tiers);
     let (restored, saved) = tray::load_computer_control(&config::load());
-    if args.tray {
+    if args.tray || args.tiers.is_empty() {
         tray::restore_permissions(&mut own, &saved);
     }
     let permissions = std::sync::Arc::new(std::sync::RwLock::new(own));
@@ -270,10 +277,45 @@ fn node_main(argv: &[String]) -> ExitCode {
     for label in &started {
         log::info(&format!("serving {label}"));
     }
-    // Serve until the process is stopped; a refused link ends by itself.
+    // Serve until the process is stopped, watching desktop_agent.json every 1s
+    // so external `set-permissions`, `add-root`, or `attach` edits hot-reload cleanly.
+    let mut last_stamp = config::config_file_stamp();
     loop {
-        std::thread::park();
+        std::thread::sleep(Duration::from_secs(1));
+        sync_headless_config(&permissions, &links, &mut last_stamp);
     }
+}
+
+fn sync_headless_config(
+    permissions: &crate::permissions::SharedPermissions,
+    links: &NodeLinks,
+    last_stamp: &mut Option<(std::time::SystemTime, u64)>,
+) -> bool {
+    let stamp = config::config_file_stamp();
+    if stamp.is_none() || stamp == *last_stamp {
+        return false;
+    }
+    *last_stamp = stamp;
+    let cfg = config::load();
+    let (_, saved_perms) = tray::load_computer_control(&cfg);
+    let mut changed = false;
+    if !saved_perms.is_empty() {
+        let mut perms = permissions.write().unwrap_or_else(|e| e.into_inner());
+        let before = perms.as_allow_map();
+        tray::restore_permissions(&mut perms, &saved_perms);
+        if perms.as_allow_map() != before {
+            changed = true;
+        }
+    }
+    match links.sync_from_config() {
+        Ok(true) => changed = true,
+        Ok(false) => {}
+        Err(err) => log::warn(&format!("Could not hot-reload joined servers: {err}")),
+    }
+    if changed {
+        log::info("Hot-reloaded external desktop_agent.json changes into headless node");
+    }
+    changed
 }
 
 fn next_flag_value(
@@ -311,6 +353,7 @@ enum AutostartMode {
 #[derive(Debug, PartialEq, Eq)]
 struct AutostartArgs {
     mode: AutostartMode,
+    backend: Option<String>,
     app_path: Option<String>,
     extra_args: Vec<String>,
     cwd: Option<String>,
@@ -318,10 +361,11 @@ struct AutostartArgs {
 }
 
 const AUTOSTART_USAGE: &str =
-    "usage: tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]";
+    "usage: tofu node autostart [--enable | --disable | --status] [--backend auto|desktop|systemd] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]";
 
 fn parse_autostart_args(argv: &[String]) -> Result<AutostartArgs, String> {
     let mut mode: Option<AutostartMode> = None;
+    let mut backend = None;
     let mut app_path = None;
     let mut extra_args = Vec::new();
     let mut cwd = None;
@@ -348,6 +392,7 @@ fn parse_autostart_args(argv: &[String]) -> Result<AutostartArgs, String> {
                 }
                 mode = Some(AutostartMode::Status);
             }
+            "--backend" => backend = Some(next_flag_value(&mut it, flag, inline)?),
             "--app-path" => app_path = Some(next_flag_value(&mut it, flag, inline)?),
             "--arg" => extra_args.push(next_flag_value(&mut it, flag, inline)?),
             "--cwd" => cwd = Some(next_flag_value(&mut it, flag, inline)?),
@@ -361,6 +406,7 @@ fn parse_autostart_args(argv: &[String]) -> Result<AutostartArgs, String> {
     }
     Ok(AutostartArgs {
         mode: mode.unwrap_or(AutostartMode::Status),
+        backend,
         app_path,
         extra_args,
         cwd,
@@ -373,9 +419,29 @@ fn autostart_main(argv: &[String]) -> ExitCode {
         Ok(args) => args,
         Err(message) => return subcommand_usage_error("autostart", AUTOSTART_USAGE, &message),
     };
+    let use_systemd = match args.backend.as_deref() {
+        None => false,
+        Some(raw) => match autostart::AutostartKind::parse_linux_selector(raw) {
+            Ok(autostart::AutostartKind::LinuxSystemdUser) => true,
+            Ok(_) => false,
+            Err(err) => return autostart_error(args.json, &err),
+        },
+    };
     let outcome = match args.mode {
-        AutostartMode::Status => autostart::status(),
-        AutostartMode::Disable => autostart::disable(),
+        AutostartMode::Status => {
+            if use_systemd {
+                autostart::status_systemd()
+            } else {
+                autostart::status()
+            }
+        }
+        AutostartMode::Disable => {
+            if use_systemd {
+                autostart::disable_systemd()
+            } else {
+                autostart::disable()
+            }
+        }
         AutostartMode::Enable => {
             let app = match args.app_path {
                 Some(path) => path,
@@ -398,7 +464,11 @@ fn autostart_main(argv: &[String]) -> ExitCode {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-            autostart::enable(&full_argv, &cwd)
+            if use_systemd {
+                autostart::enable_systemd(&full_argv, &cwd)
+            } else {
+                autostart::enable(&full_argv, &cwd)
+            }
         }
     };
     match outcome {
@@ -433,6 +503,315 @@ fn autostart_error(as_json: bool, err: &autostart::AutostartError) -> ExitCode {
     ExitCode::from(1)
 }
 
+const COMPANION_USAGE: &str = "usage: tofu node companion <ACTION> [OPTIONS]
+  health [--server URL] [--json]
+  restart [--server URL] [--json]
+  logs [--open] [--json]
+  update <check|apply|stage> [--channel NAME] [--manifest-url URL] [--pubkey PATH] [--json]
+  quick-ask <PROMPT> [--conv ID] [--server URL] [--json]
+  clipboard-to-chat [--prompt TEXT] [--conv ID] [--server URL] [--json]
+  screen-to-chat [--prompt TEXT] [--conv ID] [--server URL] [--json]
+  hotkey [--spec COMBO] [--json]";
+
+fn companion_main(argv: &[String]) -> ExitCode {
+    let Some(action) = argv.first().map(String::as_str) else {
+        println!("{COMPANION_USAGE}");
+        return ExitCode::SUCCESS;
+    };
+    if matches!(action, "-h" | "--help" | "help") {
+        println!("{COMPANION_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let rest = &argv[1..];
+    let mut as_json = false;
+    let mut server: Option<String> = None;
+    let mut conv_id: Option<String> = None;
+    let mut prompt_text: Option<String> = None;
+    let mut open_flag = false;
+    let mut channel: Option<String> = None;
+    let mut manifest_url: Option<String> = None;
+    let mut pubkey: Option<std::path::PathBuf> = None;
+    let mut hotkey_spec: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "--json" => as_json = true,
+            "--open" => open_flag = true,
+            "--server" | "--api-url" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => server = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--conv" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => conv_id = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--prompt" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => prompt_text = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--channel" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => channel = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--manifest-url" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => manifest_url = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--pubkey" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => pubkey = Some(std::path::PathBuf::from(v)),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--spec" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => hotkey_spec = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "-h" | "--help" => {
+                println!("{COMPANION_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                return subcommand_usage_error(
+                    "companion",
+                    COMPANION_USAGE,
+                    &format!("unrecognized option: {other}"),
+                );
+            }
+            other => positional.push(other.to_owned()),
+        }
+    }
+
+    match action {
+        "health" => {
+            let ctrl = companion::LocalServerController::new(
+                companion::LocalServerConfig::from_env(server.as_deref()),
+            );
+            let report = ctrl.probe_health();
+            if as_json {
+                println!("{}", report.to_json());
+            } else {
+                println!(
+                    "local server: {} ({}) — {}",
+                    report.state.as_str(),
+                    report.server_url,
+                    report.detail
+                );
+            }
+            if report.ready {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        "restart" => {
+            let ctrl = companion::LocalServerController::new(
+                companion::LocalServerConfig::from_env(server.as_deref()),
+            );
+            match ctrl.restart_server() {
+                Ok(report) => {
+                    if as_json {
+                        println!("{}", report.to_json());
+                    } else {
+                        println!("{}", report.detail);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err}));
+                    } else {
+                        eprintln!("tofu node companion restart: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "logs" => {
+            let ctrl = companion::LocalServerController::new(
+                companion::LocalServerConfig::from_env(server.as_deref()),
+            );
+            let res = if open_flag {
+                ctrl.open_logs_with(companion::open_path_in_os)
+            } else {
+                ctrl.resolve_log_target()
+            };
+            match res {
+                Ok(path) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            json!({"ok": true, "path": path.to_string_lossy(), "opened": open_flag})
+                        );
+                    } else {
+                        println!("{}", path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err}));
+                    } else {
+                        eprintln!("tofu node companion logs: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "update" => {
+            let sub = positional.first().map(String::as_str).unwrap_or("check");
+            let svc = companion::CompanionUpdateService::new();
+            let req = companion::CompanionUpdateRequest {
+                channel,
+                manifest_url,
+                pubkey,
+                stage_only: sub == "stage",
+                ..companion::CompanionUpdateRequest::default()
+            };
+            match sub {
+                "check" => match svc.check(&req) {
+                    Ok(report) => {
+                        if as_json {
+                            println!("{}", report.to_json());
+                        } else {
+                            println!("{}", report.summary);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        if as_json {
+                            println!("{}", json!({"ok": false, "error": err}));
+                        } else {
+                            eprintln!("tofu node companion update check: {err}");
+                        }
+                        ExitCode::from(1)
+                    }
+                },
+                "apply" | "stage" => match svc.apply(&req) {
+                    Ok(report) => {
+                        if as_json {
+                            println!("{}", report.to_json());
+                        } else {
+                            println!("{}", report.summary);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        if as_json {
+                            println!("{}", json!({"ok": false, "error": err}));
+                        } else {
+                            eprintln!("tofu node companion update {sub}: {err}");
+                        }
+                        ExitCode::from(1)
+                    }
+                },
+                other => subcommand_usage_error(
+                    "companion",
+                    COMPANION_USAGE,
+                    &format!("unknown update action {other:?} (expected check|apply|stage)"),
+                ),
+            }
+        }
+        "quick-ask" => {
+            let text = prompt_text.unwrap_or_else(|| positional.join(" "));
+            let bridge = companion::QuickAskBridge::from_env(server.as_deref(), None);
+            match bridge.ask_prompt(&text, conv_id.as_deref()) {
+                Ok(res) => {
+                    if as_json {
+                        println!("{}", res.to_json());
+                    } else {
+                        println!("{}", res.chat_url);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err.to_string()}));
+                    } else {
+                        eprintln!("tofu node companion quick-ask: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "clipboard-to-chat" => {
+            let extra =
+                prompt_text.or_else(|| (!positional.is_empty()).then(|| positional.join(" ")));
+            let bridge = companion::QuickAskBridge::from_env(server.as_deref(), None);
+            match bridge.clipboard_to_chat(extra.as_deref(), conv_id.as_deref()) {
+                Ok(res) => {
+                    if as_json {
+                        println!("{}", res.to_json());
+                    } else {
+                        println!("{}", res.chat_url);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err.to_string()}));
+                    } else {
+                        eprintln!("tofu node companion clipboard-to-chat: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "screen-to-chat" => {
+            let extra =
+                prompt_text.or_else(|| (!positional.is_empty()).then(|| positional.join(" ")));
+            let bridge = companion::QuickAskBridge::from_env(server.as_deref(), None);
+            match bridge.screen_to_chat(extra.as_deref(), conv_id.as_deref(), Some(1600)) {
+                Ok(res) => {
+                    if as_json {
+                        println!("{}", res.to_json());
+                    } else {
+                        println!("{}", res.chat_url);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err.to_string()}));
+                    } else {
+                        eprintln!("tofu node companion screen-to-chat: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "hotkey" => {
+            let spec = match hotkey_spec {
+                Some(raw) => match companion::HotkeySpec::parse(&raw) {
+                    Ok(s) => s,
+                    Err(err) => return subcommand_usage_error("companion", COMPANION_USAGE, &err),
+                },
+                None => companion::default_quick_ask_hotkey(),
+            };
+            let guard = companion::start_global_hotkey_listener(spec, std::sync::Arc::new(|| {}));
+            if as_json {
+                println!("{}", guard.status().to_json());
+            } else {
+                let status = guard.status().to_json();
+                println!(
+                    "hotkey {} -> {} ({})",
+                    status["hotkey"].as_str().unwrap_or(""),
+                    status["mode"].as_str().unwrap_or("unknown"),
+                    status["reason"]
+                        .as_str()
+                        .unwrap_or(status["backend"].as_str().unwrap_or("ready"))
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        other => subcommand_usage_error(
+            "companion",
+            COMPANION_USAGE,
+            &format!("unknown companion action {other:?}"),
+        ),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ConfigAction {
     Show,
@@ -446,6 +825,12 @@ enum ConfigAction {
         renew_route: bool,
     },
     UpdateAttachment(String),
+    ListRoots,
+    AddRoot {
+        name: String,
+        path: String,
+    },
+    RemoveRoot(String),
     MergeRoots,
     SaveSnapshot,
     ComputerControl {
@@ -458,6 +843,21 @@ enum ConfigAction {
     },
     ListServices,
     RemoveService(String),
+    ShareWeb {
+        url: String,
+        scope: PublicWebScope,
+        shared: bool,
+    },
+    DelegatePublicWeb {
+        attachment: String,
+        allowed: bool,
+    },
+    ShareEndpoint {
+        id: String,
+        url: String,
+        tcp: bool,
+        shared: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -469,7 +869,7 @@ struct ConfigArgs {
     platform: Option<String>,
 }
 
-const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services] [--json]
+const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | list-roots | add-root <NAME=PATH> | remove-root <NAME> | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL>] [--json]
   show                              print the node config snapshot
   identity [--clear-predecessor]    resolve & persist this host's node_id and predecessor
   attachments [--raw]               list this host's joined servers (--raw includes secrets)
@@ -477,13 +877,27 @@ const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachmen
                                     atomically save one attachment JSON from stdin
   update-attachment <ID> --stdin    atomically update fields of one attachment from stdin
   computer-control [--set --stdin]  read or persist tray computer-control state
+  list-roots                        list declared shared folders (share_roots)
+  add-root <NAME=PATH | NAME PATH>  persist a validated shared folder
+  remove-root <NAME>                remove a declared shared folder by name
   merge-roots --stdin               merge --root NAME=PATH specs from stdin JSON
   save --stdin                      atomically replace full config snapshot from stdin JSON
   set-permissions [--enable|--disable] [--allow-write|--deny-write] [--allow-exec|--deny-exec]
                   [--allow-gui|--deny-gui] [--allow-egress|--deny-egress]
-                  [--allow-codex-login|--deny-codex-login] [--allow-all|--deny-all]
+                  [--allow-codex-login|--deny-codex-login] [--allow-all|--deny-all|--read-only]
   list-services                     list this host's joined servers (secrets omitted)
-  remove-service <ATTACHMENT_ID>    forget one joined server of this host";
+  remove-service <ATTACHMENT_ID>    forget one joined server of this host
+  share-page <URL>                   offer a public page to authorized Homes
+  unshare-page <URL>                 withdraw the public page
+  share-site <URL>                   offer public pages on the same scheme, host and port
+  unshare-site <URL>                 withdraw that site
+  delegate-public-web <ATTACHMENT_ID>
+                                    let this paired Home review public web reads
+  revoke-public-web <ATTACHMENT_ID>  withdraw its public web delegation
+  share-http <ID> <URL>              offer an exact HTTP endpoint as tofu://service/<ID>
+  unshare-http <ID> <URL>            withdraw that endpoint
+  share-tcp <ID> <URL>               offer an exact tcp://host:port endpoint
+  unshare-tcp <ID> <URL>             withdraw that endpoint";
 
 fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     let mut json = false;
@@ -523,13 +937,17 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
             }
             "--allow-all" => {
                 if allow_all == Some(false) {
-                    return Err("--allow-all and --deny-all are mutually exclusive".into());
+                    return Err(
+                        "--allow-all and --deny-all/--read-only are mutually exclusive".into(),
+                    );
                 }
                 allow_all = Some(true);
             }
-            "--deny-all" => {
+            "--deny-all" | "--read-only" => {
                 if allow_all == Some(true) {
-                    return Err("--allow-all and --deny-all are mutually exclusive".into());
+                    return Err(
+                        "--allow-all and --deny-all/--read-only are mutually exclusive".into(),
+                    );
                 }
                 allow_all = Some(false);
             }
@@ -593,6 +1011,39 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
             }
             ConfigAction::UpdateAttachment(positional[1].trim().to_string())
         }
+        "list-roots" => {
+            if positional.len() > 1 || has_perm_flags {
+                return Err("unexpected arguments for `config list-roots`".into());
+            }
+            ConfigAction::ListRoots
+        }
+        "add-root" => {
+            if has_perm_flags {
+                return Err("unexpected permission flags for `config add-root`".into());
+            }
+            if positional.len() == 2 {
+                let Some((name, path)) = positional[1].split_once('=') else {
+                    return Err("`config add-root` expects <NAME=PATH> or <NAME> <PATH>".into());
+                };
+                ConfigAction::AddRoot {
+                    name: name.trim().to_owned(),
+                    path: path.trim().to_owned(),
+                }
+            } else if positional.len() == 3 {
+                ConfigAction::AddRoot {
+                    name: positional[1].trim().to_owned(),
+                    path: positional[2].trim().to_owned(),
+                }
+            } else {
+                return Err("`config add-root` expects <NAME=PATH> or <NAME> <PATH>".into());
+            }
+        }
+        "remove-root" => {
+            if has_perm_flags || positional.len() != 2 || positional[1].trim().is_empty() {
+                return Err("`config remove-root` requires exactly one <NAME>".into());
+            }
+            ConfigAction::RemoveRoot(positional[1].trim().to_string())
+        }
         "merge-roots" => {
             if positional.len() > 1 || has_perm_flags || !stdin {
                 return Err("`config merge-roots` requires --stdin".into());
@@ -633,6 +1084,44 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
             }
             ConfigAction::RemoveService(positional[1].trim().to_string())
         }
+        action @ ("share-page" | "unshare-page" | "share-site" | "unshare-site") => {
+            if has_perm_flags || positional.len() != 2 {
+                return Err(format!("config {action} requires one public page URL"));
+            }
+            ConfigAction::ShareWeb {
+                url: positional[1].clone(),
+                scope: if action.ends_with("-site") {
+                    PublicWebScope::Site
+                } else {
+                    PublicWebScope::Page
+                },
+                shared: action.starts_with("share-"),
+            }
+        }
+        action @ ("delegate-public-web" | "revoke-public-web") => {
+            if has_perm_flags || positional.len() != 2 || positional[1].trim().is_empty() {
+                return Err(format!(
+                    "config {action} requires a paired Home attachment ID"
+                ));
+            }
+            ConfigAction::DelegatePublicWeb {
+                attachment: positional[1].trim().to_owned(),
+                allowed: action == "delegate-public-web",
+            }
+        }
+        action @ ("share-http" | "unshare-http" | "share-tcp" | "unshare-tcp") => {
+            if has_perm_flags || positional.len() != 3 {
+                return Err(format!(
+                    "config {action} requires a service ID and exact endpoint"
+                ));
+            }
+            ConfigAction::ShareEndpoint {
+                id: positional[1].clone(),
+                url: positional[2].clone(),
+                tcp: action.ends_with("-tcp"),
+                shared: action.starts_with("share-"),
+            }
+        }
         other => return Err(format!("unknown config action: {other:?}")),
     };
     Ok(ConfigArgs {
@@ -644,12 +1133,25 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     })
 }
 
-fn read_stdin_json() -> Result<Value, String> {
+fn read_reader_bounded<R: std::io::Read>(reader: R, max_bytes: usize) -> Result<String, String> {
     use std::io::Read;
-    let mut raw = String::new();
-    std::io::stdin()
-        .read_to_string(&mut raw)
+    let mut bytes = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("stdin: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("stdin exceeds {max_bytes} byte limit"));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("stdin: {e}"))
+}
+
+fn read_stdin_bounded() -> Result<String, String> {
+    read_reader_bounded(std::io::stdin(), crate::relay::MAX_BODY)
+}
+
+fn read_stdin_json() -> Result<Value, String> {
+    let raw = read_stdin_bounded()?;
     serde_json::from_str(&raw).map_err(|e| format!("invalid JSON on stdin: {e}"))
 }
 
@@ -678,6 +1180,8 @@ fn config_main(argv: &[String]) -> ExitCode {
         ConfigAction::Show => {
             let cfg = config::load();
             let (cc_enabled, cc_perms) = config::load_computer_control_from(&cfg);
+            let mut effective_perms = Permissions::safe_default();
+            tray::restore_permissions(&mut effective_perms, &cc_perms);
             let share_roots = cfg.get("share_roots").cloned().unwrap_or_else(|| json!([]));
             let path = config::config_path().display().to_string();
             let payload = json!({
@@ -694,6 +1198,25 @@ fn config_main(argv: &[String]) -> ExitCode {
             } else {
                 println!("config: {path}");
                 println!("computer_control: enabled={cc_enabled}");
+                println!(
+                    "permissions: read=true write={} exec={} gui={} egress={} codex_login={}",
+                    effective_perms.allows("write"),
+                    effective_perms.allows("exec"),
+                    effective_perms.allows("gui"),
+                    effective_perms.allows("egress"),
+                    effective_perms.allows("codex_login"),
+                );
+                let roots = share_roots.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                if roots.is_empty() {
+                    println!("share_roots: (none)");
+                } else {
+                    println!("share_roots:");
+                    for root in roots {
+                        let rname = root.get("name").and_then(Value::as_str).unwrap_or("");
+                        let rpath = root.get("path").and_then(Value::as_str).unwrap_or("");
+                        println!("  {rname} = {rpath}");
+                    }
+                }
             }
             ExitCode::SUCCESS
         }
@@ -812,6 +1335,53 @@ fn config_main(argv: &[String]) -> ExitCode {
                 Err(err) => config_error(args.json, "update-attachment", "io", &err),
             }
         }
+        ConfigAction::ListRoots => {
+            let roots = config::share_roots();
+            if args.json {
+                println!("{}", json!({"share_roots": roots}));
+            } else if roots.is_empty() {
+                println!("(no shared folders)");
+            } else {
+                for root in &roots {
+                    println!(
+                        "{}  {}",
+                        root.get("name").and_then(Value::as_str).unwrap_or(""),
+                        root.get("path").and_then(Value::as_str).unwrap_or(""),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        ConfigAction::AddRoot { name, path } => match config::add_share_root(&name, &path) {
+            Ok(roots) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({"name": name, "added": true, "share_roots": roots})
+                    );
+                } else {
+                    println!("added share root {name}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => config_error(args.json, "add-root", "value", &err),
+        },
+        ConfigAction::RemoveRoot(name) => match config::remove_share_root(&name) {
+            Ok((removed, roots)) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({"name": name, "removed": removed, "share_roots": roots})
+                    );
+                } else if removed {
+                    println!("removed share root {name}");
+                } else {
+                    println!("not found: {name}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => config_error(args.json, "remove-root", "value", &err),
+        },
         ConfigAction::MergeRoots => {
             let val = match read_stdin_json() {
                 Ok(v) => v,
@@ -1001,6 +1571,134 @@ fn config_main(argv: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        ConfigAction::DelegatePublicWeb {
+            attachment,
+            allowed,
+        } => {
+            let action = if allowed {
+                "delegate-public-web"
+            } else {
+                "revoke-public-web"
+            };
+            match config::set_public_web_delegation(&attachment, allowed) {
+                Ok(changed) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            json!({"attachment_id":attachment,"delegated":allowed,"changed":changed})
+                        );
+                    } else if allowed {
+                        println!("Paired Home {attachment} can use this node for approved public web reads.");
+                    } else {
+                        println!("Withdrew public web delegation for paired Home {attachment}.");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => config_error(args.json, action, "config_failed", &error),
+            }
+        }
+        ConfigAction::ShareWeb { url, scope, shared } => {
+            let action = match (scope, shared) {
+                (PublicWebScope::Page, true) => "share-page",
+                (PublicWebScope::Page, false) => "unshare-page",
+                (PublicWebScope::Site, true) => "share-site",
+                (PublicWebScope::Site, false) => "unshare-site",
+            };
+            let Some(share) = PublicWebShare::parse(&url, scope) else {
+                return config_error(
+                    args.json,
+                    action,
+                    "invalid_url",
+                    "Use a public HTTP(S) page URL without credentials, a query, or a fragment.",
+                );
+            };
+            let endpoint = share.page().target();
+            match config::set_public_web_shared(&share, shared) {
+                Ok(changed) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            json!({"url":endpoint,"shared":shared,"changed":changed})
+                        );
+                    } else {
+                        println!(
+                            "{} {}",
+                            if shared { "Shared" } else { "Withdrew" },
+                            endpoint
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => config_error(args.json, action, "config_failed", &error),
+            }
+        }
+        ConfigAction::ShareEndpoint {
+            id,
+            url,
+            tcp,
+            shared,
+        } => {
+            use tofu_resource_fabric::{
+                changes,
+                network::{http_service::address, tcp_service},
+                ServiceId,
+            };
+            let action = match (tcp, shared) {
+                (true, true) => "share-tcp",
+                (true, false) => "unshare-tcp",
+                (false, true) => "share-http",
+                (false, false) => "unshare-http",
+            };
+            let id = match ServiceId::parse(id) {
+                Ok(id) => id,
+                Err(error) => {
+                    return config_error(args.json, action, "invalid_service", &error.message)
+                }
+            };
+            let (endpoint, result) = if tcp {
+                let service = match changes::parse_tcp_service(&id, &url) {
+                    Ok(service) => service,
+                    Err(error) => {
+                        return config_error(args.json, action, "invalid_service", &error)
+                    }
+                };
+                (
+                    service.endpoint().to_owned(),
+                    config::set_network_export(
+                        id.as_str(),
+                        service.target(),
+                        tcp_service::PROTOCOL,
+                        shared,
+                    ),
+                )
+            } else {
+                let service = match changes::parse_http_service(&id, &url) {
+                    Ok(service) => service,
+                    Err(error) => {
+                        return config_error(args.json, action, "invalid_service", &error)
+                    }
+                };
+                (
+                    service.endpoint().to_owned(),
+                    config::set_http_service_shared(&service, shared),
+                )
+            };
+            let address = address(&id);
+            match result {
+                Ok(changed) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            json!({"address": address, "endpoint": endpoint, "offered": shared, "changed": changed})
+                        );
+                    } else {
+                        println!("{} {address}", if shared { "Offered" } else { "Withdrew" });
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => config_error(args.json, action, "config_failed", &error),
+            }
+        }
         ConfigAction::RemoveService(id) => match config::remove_attachment(&id) {
             Ok(removed) => {
                 if args.json {
@@ -1231,18 +1929,15 @@ fn parse_attach_args(argv: &[String]) -> Result<AttachArgs, String> {
 }
 
 fn attach_main(argv: &[String]) -> ExitCode {
-    use std::io::Read;
-
     let mut args = match parse_attach_args(argv) {
         Ok(args) => args,
         Err(message) => return subcommand_usage_error("attach", ATTACH_USAGE, &message),
     };
     let mut renew_route = true;
     if args.stdin {
-        let mut raw = String::new();
-        if std::io::stdin().read_to_string(&mut raw).is_err() {
+        let Ok(raw) = read_stdin_bounded() else {
             return attach_error(args.json, "missing_parts");
-        }
+        };
         let Ok(spec) = serde_json::from_str::<Value>(&raw) else {
             return attach_error(args.json, "missing_parts");
         };
@@ -1394,11 +2089,9 @@ fn links_main(argv: &[String]) -> ExitCode {
     match action {
         "parse" => {
             let input = if stdin {
-                use std::io::Read;
-                let mut raw = String::new();
-                if std::io::stdin().read_to_string(&mut raw).is_err() {
+                let Ok(raw) = read_stdin_bounded() else {
                     return ExitCode::from(1);
-                }
+                };
                 raw
             } else if positional.len() >= 2 {
                 positional[1..].join(" ")
@@ -1454,11 +2147,9 @@ fn links_main(argv: &[String]) -> ExitCode {
                     "parse-status requires --stdin",
                 );
             }
-            use std::io::Read;
-            let mut raw = String::new();
-            if std::io::stdin().read_to_string(&mut raw).is_err() {
+            let Ok(raw) = read_stdin_bounded() else {
                 return ExitCode::from(1);
-            }
+            };
             let mut statuses = Map::new();
             let mut lines_out = Vec::new();
             for line in raw.lines() {
@@ -1704,13 +2395,10 @@ fn post_install_main(argv: &[String]) -> ExitCode {
 }
 
 fn relay_pair_main() -> ExitCode {
-    use std::io::Read;
-
-    let mut raw = String::new();
-    if std::io::stdin().read_to_string(&mut raw).is_err() {
+    let Ok(raw) = read_stdin_bounded() else {
         println!("{}", serde_json::json!({"error": "browser_unavailable"}));
         return ExitCode::from(1);
-    }
+    };
     let Ok(spec) = serde_json::from_str::<serde_json::Value>(&raw) else {
         println!("{}", serde_json::json!({"error": "browser_unavailable"}));
         return ExitCode::from(1);
@@ -1894,9 +2582,100 @@ mod tests {
                 tiers: vec![("write", true), ("exec", false)],
             }
         );
+        assert_eq!(
+            parse_config_args(&svec(&[
+                "set-permissions",
+                "--enable",
+                "--read-only",
+                "--json"
+            ]))
+            .unwrap()
+            .action,
+            ConfigAction::SetPermissions {
+                enabled: Some(true),
+                allow_all: Some(false),
+                tiers: vec![],
+            }
+        );
+        assert!(
+            parse_config_args(&svec(&["set-permissions", "--allow-all", "--read-only"])).is_err()
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["list-roots", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::ListRoots
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["add-root", "work=/tmp/work", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::AddRoot {
+                name: "work".into(),
+                path: "/tmp/work".into(),
+            }
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["add-root", "work", "/tmp/work", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::AddRoot {
+                name: "work".into(),
+                path: "/tmp/work".into(),
+            }
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["remove-root", "work", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::RemoveRoot("work".into())
+        );
+        assert!(parse_config_args(&svec(&["add-root", "missing-eq"])).is_err());
+        assert!(parse_config_args(&svec(&["remove-root"])).is_err());
         assert!(parse_config_args(&svec(&["remove-service"])).is_err());
         assert!(parse_config_args(&svec(&["set-permissions", "--enable", "--disable"])).is_err());
         assert!(parse_config_args(&svec(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn headless_config_watcher_hot_reloads_permissions() {
+        let _guard = config::TEST_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("desktop_agent.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"computer_control":{"enabled":true,"perms":{"allow_write":false,"allow_exec":false}},"attachments":[]}"#,
+        )
+        .unwrap();
+        let prev = std::env::var_os("TOFU_DESKTOP_CONFIG");
+        std::env::set_var("TOFU_DESKTOP_CONFIG", &cfg_path);
+
+        let perms = std::sync::Arc::new(std::sync::RwLock::new(Permissions::safe_default()));
+        let links = NodeLinks::new(
+            "headless-node",
+            perms.clone(),
+            1.0,
+            std::sync::Arc::new(|| {}),
+        );
+        let mut stamp = config::config_file_stamp();
+        assert!(!sync_headless_config(&perms, &links, &mut stamp));
+
+        std::fs::write(
+            &cfg_path,
+            r#"{"computer_control":{"enabled":true,"perms":{"allow_write":true,"allow_exec":true}},"attachments":[]}"#,
+        )
+        .unwrap();
+        assert!(sync_headless_config(&perms, &links, &mut stamp));
+        assert!(perms.read().unwrap().allows("write"));
+        assert!(perms.read().unwrap().allows("exec"));
+        assert!(!sync_headless_config(&perms, &links, &mut stamp));
+
+        match prev {
+            Some(v) => std::env::set_var("TOFU_DESKTOP_CONFIG", v),
+            None => std::env::remove_var("TOFU_DESKTOP_CONFIG"),
+        }
     }
 
     #[test]
@@ -2004,5 +2783,55 @@ mod tests {
         assert_eq!(pi.timeout_secs, 120);
         assert!(pi.json);
         assert!(parse_post_install_args(&svec(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn read_reader_bounded_enforces_limit_before_utf8_decoding() {
+        struct CountingReader<'a, R> {
+            inner: R,
+            read: &'a mut usize,
+        }
+        impl<R: std::io::Read> std::io::Read for CountingReader<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                *self.read += n;
+                Ok(n)
+            }
+        }
+
+        let limit = crate::relay::MAX_BODY;
+        let mut exact = vec![b'a'; limit - 4];
+        exact.extend_from_slice("🦀".as_bytes());
+        assert_eq!(exact.len(), limit);
+        let mut read_exact = 0usize;
+        let out = read_reader_bounded(
+            CountingReader {
+                inner: std::io::Cursor::new(&exact),
+                read: &mut read_exact,
+            },
+            limit,
+        )
+        .expect("exact limit valid UTF-8 succeeds");
+        assert_eq!(out.len(), limit);
+        assert!(out.ends_with('🦀'));
+        assert_eq!(read_exact, limit);
+
+        let mut split_utf8 = vec![b'a'; limit - 1];
+        split_utf8.extend_from_slice("🦀".as_bytes());
+        split_utf8.extend_from_slice(&vec![b'z'; 4096]);
+        let mut read_over = 0usize;
+        let Err(err) = read_reader_bounded(
+            CountingReader {
+                inner: std::io::Cursor::new(&split_utf8),
+                read: &mut read_over,
+            },
+            limit,
+        ) else {
+            panic!("oversized stdin must fail");
+        };
+        assert_eq!(read_over, limit + 1);
+        assert!(err.contains("exceeds"), "expected limit error, got: {err}");
+
+        assert!(read_reader_bounded(std::io::Cursor::new(&[0xffu8, 0xfe]), limit).is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! Owner-scoped cooldown for directory grep scans proven too slow.
 //!
-//! Pure-Rust port of `lib/project_mod/grep_timeout_circuit.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};

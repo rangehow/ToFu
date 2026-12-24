@@ -3,110 +3,13 @@
 //! matching Python `decimal.Decimal`, regex/token helpers, and structured RPC errors.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
-/// Structured error returned over the JSON-lines RPC boundary.
-#[derive(Debug, Clone)]
-pub struct RpcError {
-    pub message: String,
-    pub error_type: String,
-    pub code: String,
-    pub field: Option<String>,
-}
-
-impl RpcError {
-    pub fn new(error_type: impl Into<String>, msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            error_type: error_type.into(),
-            code: String::new(),
-            field: None,
-        }
-    }
-
-    pub fn value_error(msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            error_type: "ValueError".to_owned(),
-            code: String::new(),
-            field: None,
-        }
-    }
-
-    pub fn bad_request(msg: impl Into<String>, field: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            error_type: "BadRequest".to_owned(),
-            code: "bad_request".to_owned(),
-            field: Some(field.into()),
-        }
-    }
-
-    pub fn pptd_error(msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            error_type: "PPTDError".to_owned(),
-            code: "pptd_error".to_owned(),
-            field: None,
-        }
-    }
-
-    pub fn asset_error(msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            error_type: "AssetError".to_owned(),
-            code: "asset_error".to_owned(),
-            field: None,
-        }
-    }
-
-    pub fn runtime_error(msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            error_type: "RuntimeError".to_owned(),
-            code: String::new(),
-            field: None,
-        }
-    }
-
-    pub fn type_error(msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            error_type: "TypeError".to_owned(),
-            code: String::new(),
-            field: None,
-        }
-    }
-
-    pub fn to_response_map(&self) -> Map<String, Value> {
-        let mut obj = Map::new();
-        obj.insert("ok".into(), Value::Bool(false));
-        obj.insert("error".into(), Value::String(self.message.clone()));
-        obj.insert("error_type".into(), Value::String(self.error_type.clone()));
-        if !self.code.is_empty() {
-            obj.insert("code".into(), Value::String(self.code.clone()));
-        }
-        if let Some(ref f) = self.field {
-            obj.insert("field".into(), Value::String(f.clone()));
-        }
-        obj
-    }
-
-    pub fn to_json_string(&self) -> String {
-        Value::Object(self.to_response_map()).to_string()
-    }
-}
-
-impl std::fmt::Display for RpcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-pub type RpcResult<T> = Result<T, RpcError>;
+/// Structured error returned over the JSON-lines RPC boundary
+/// (consolidated onto [`tofu_contracts::rpc_error::RpcError`]).
+pub use tofu_contracts::rpc_error::{RpcError, RpcResult};
 
 /// Python-equivalent `html.escape(s, quote=quote)`.
 pub fn html_escape(s: &str, quote: bool) -> String {
@@ -143,7 +46,9 @@ pub fn html_unescape(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -289,26 +194,7 @@ pub fn py_str_or_empty(v: Option<&Value>) -> String {
 }
 
 /// Convert JSON value into Python's `str(value)` (keeping falsy values like `0`, `False`).
-pub fn py_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::String(s) => s.clone(),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else if let Some(f) = n.as_f64() {
-                py_float_str(f)
-            } else {
-                n.to_string()
-            }
-        }
-        other => other.to_string(),
-    }
-}
+pub use tofu_contracts::py_compat::py_str_scalar as py_str;
 
 /// Format float matching Python `str(float(x))` for whole numbers (`1.0` instead of `1`).
 pub fn py_float_str(f: f64) -> String {
@@ -698,7 +584,9 @@ pub fn replace_html_tags(text: &str, replacement: &str) -> String {
                 continue;
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -718,7 +606,9 @@ pub fn find_html_tags(text: &str) -> Vec<&str> {
                 continue;
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         i += ch.len_utf8();
     }
     out
@@ -737,21 +627,7 @@ fn is_html_tag_start(bytes: &[u8], i: usize) -> bool {
 
 /// Sort JSON object keys recursively (matching Python `json.dumps(..., sort_keys=True)`).
 pub fn sort_json_value(val: &Value) -> Value {
-    match val {
-        Value::Object(map) => {
-            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
-            for (k, v) in map {
-                sorted.insert(k.clone(), sort_json_value(v));
-            }
-            let mut out = Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_value).collect()),
-        other => other.clone(),
-    }
+    tofu_contracts::py_compat::sort_json_value(val)
 }
 
 /// Build standard health/version JSON payload.

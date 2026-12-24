@@ -1,5 +1,5 @@
 //! Pure-Rust Python bytecode cache workload/namespace/policy analysis
-//! (`lib/project_mod/python_bytecode_cache.py`).
+//! (`packages/tofu-project/src`).
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -215,7 +215,6 @@ pub fn short_hash(value: &str, length: usize) -> String {
     hex_str.chars().take(length).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn namespace_name_from_stats(
     owner_user_id: i64,
     workspace: &str,

@@ -1,8 +1,8 @@
-//! Bounded read-ahead for the existing WAL frame decoder. Entry: buffered_reader.
+//! Bounded read-ahead for the existing WAL frame decoder. Entry: buffered_reader_from.
 //! The captured file length bounds I/O, never accepted durable work. Depends only
 //! on VfsFile and the generated fixed read-buffer size; framing stays in wal.rs.
 
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 
 use crate::generated_tofudb_ir::WAL_RECOVERY_READ_BUFFER_BYTES;
 use crate::vfs::VfsFile;
@@ -24,13 +24,17 @@ impl Read for WalReadCursor<'_> {
     }
 }
 
-pub(super) fn buffered_reader(file: &mut dyn VfsFile, length: u64) -> impl Read + '_ {
+pub(super) fn buffered_reader_from(
+    file: &mut dyn VfsFile,
+    start_offset: u64,
+    length: u64,
+) -> impl BufRead + '_ {
     BufReader::with_capacity(
         WAL_RECOVERY_READ_BUFFER_BYTES,
         WalReadCursor {
             file,
             length,
-            offset: 0,
+            offset: start_offset.min(length),
         },
     )
 }

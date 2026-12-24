@@ -8,45 +8,45 @@
  * `plainToolStatus`.
  * Dependencies: swarm launch evidence; callers provide Conversation Sync projection values.
  */
-import { swarmLaunchFailure, swarmLaunchReceipt } from './swarm-agent-presentation';
+import { EMPTY_RECORD, asRecordOrEmpty as record, stringField } from '../../core/value-guards';
+import { swarmLaunchFailure, swarmLaunchReceipt } from './swarm-launch-summary';
 
 import { isNativeProgramGateway } from './program-gateway-presentation';
-
-type UnknownRecord = Readonly<Record<string, unknown>>;
-
-const EMPTY_RECORD: UnknownRecord = Object.freeze({});
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : EMPTY_RECORD;
-}
 
 function toolName(round: unknown): string {
   const value = record(round).toolName;
   return typeof value === 'string' ? value : '';
 }
 
-function stringField(round: unknown, field: string): string {
-  const value = record(round)[field];
-  return typeof value === 'string' ? value : '';
-}
-
 export const PROJECT_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
+  'read_file',
   'read_files',
   'inspect_image',
   'inspect_video',
   'list_dir',
+  'list_files',
   'search_files',
   'grep_search',
   'find_files',
+  'glob',
   'write_file',
   'edit_file',
+  'multi_edit',
   'apply_diff',
   'apply_diffs',
+  'apply_patch',
   'insert_content',
   'insert_contents',
+  'delete_file',
+  'move_file',
+  'git_status',
+  'git_diff',
+  'git_log',
+  'code_symbols',
   'create_project',
   'run_command',
+  'poll',
+  'kill',
 ]);
 
 export const BROWSER_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
@@ -104,12 +104,38 @@ export const MOTION_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
   'produce_report',
   'produce_research',
   'produce_slides',
+  'slides_plan',
+  'slides_render',
+  'slides_create',
+  'slides_qa',
+  'slides_import',
+  'slides_to_video',
   'edit_slides',
   'edit_video',
   'patch_slides',
   'restyle_slides',
   'revert_slides',
   'revert_video',
+  'inspect_image',
+  'inspect_video',
+  'cinema_analyze_reference',
+  'cinema_lock_anchor',
+  'cinema_prepare_first_frame',
+  'cinema_check_clip',
+  'cinema_retime_clip',
+  'cinema_render_cutlist',
+  'cinema_mux_av',
+  'cinema_compare_versions',
+  'cinema_audio_analyze',
+  'cinema_score_render',
+  'cinema_cost_quote',
+  'cinema_taste_summary',
+  'cinema_blender_render',
+  'generate_image',
+  'generate_video',
+  'generate_music',
+  'generate_audio_stem',
+  'generate_speech',
 ]);
 
 const PROJECT_TOOLS = new Set(PROJECT_TOOL_PRESENTATION_NAMES);
@@ -139,6 +165,7 @@ const EXPLICIT_TOOL_ROUND_DISPLAYS: Readonly<Record<string, ToolRoundDisplay>> =
     search_knowledge: frozenDisplay('Knowledge', '#22c55e'),
     search_tools: frozenDisplay('Tool Search', '#818cf8'),
     fetch_url: frozenDisplay('Fetching', '#34d399'),
+    web_fetch: frozenDisplay('Fetching', '#34d399'),
     spawn_agents: frozenDisplay('Swarm', '#f59e0b'),
     await_agents: frozenDisplay('Awaiting Swarm', '#f59e0b'),
     get_agent_result: frozenDisplay('Agent Result', '#f59e0b'),
@@ -151,11 +178,19 @@ const EXPLICIT_TOOL_ROUND_DISPLAYS: Readonly<Record<string, ToolRoundDisplay>> =
     desktop_type: frozenDisplay('Desktop', '#94a3b8', 'keyboard'),
     desktop_screenshot: frozenDisplay('Desktop', '#94a3b8'),
     generate_image: frozenDisplay('Image', '#e879f9'),
+    generate_speech: frozenDisplay('Voiceover', '#a78bfa'),
+    cinema_mux_av: frozenDisplay('A/V Mux', '#f472b6'),
     ask_human: frozenDisplay('Guidance', '#a5b4fc'),
     produce_video: frozenDisplay('Video', '#f472b6'),
     produce_report: frozenDisplay('Report', '#f472b6'),
     produce_research: frozenDisplay('Research', '#f472b6'),
     produce_slides: frozenDisplay('Slides', '#38bdf8'),
+    slides_plan: frozenDisplay('Slides Plan', '#38bdf8'),
+    slides_render: frozenDisplay('Slides', '#38bdf8'),
+    slides_create: frozenDisplay('Slides', '#38bdf8'),
+    slides_qa: frozenDisplay('Slides QA', '#38bdf8'),
+    slides_import: frozenDisplay('Inspect PPTX', '#38bdf8'),
+    slides_to_video: frozenDisplay('Narrated Deck', '#f472b6'),
     edit_slides: frozenDisplay('Edit Slide', '#38bdf8'),
     edit_video: frozenDisplay('Edit Scene', '#f472b6'),
     patch_slides: frozenDisplay('Patch Slide', '#38bdf8'),
@@ -205,21 +240,34 @@ export function toolRoundDisplay(round: unknown): ToolRoundDisplay {
 }
 
 const PROJECT_ICON_KEYS: Readonly<Record<string, string>> = Object.freeze({
+  read_file: 'file',
   read_files: 'file',
   inspect_image: 'zoomimg',
   inspect_video: 'video',
   list_dir: 'folder',
+  list_files: 'folder',
   search_files: 'search',
   grep_search: 'search',
   find_files: 'find',
+  glob: 'find',
   write_file: 'write',
   edit_file: 'diff',
+  multi_edit: 'diff',
   apply_diff: 'diff',
   apply_diffs: 'diff',
+  apply_patch: 'diff',
   insert_content: 'insert',
   insert_contents: 'insert',
+  delete_file: 'delete',
+  move_file: 'move',
+  git_status: 'git',
+  git_diff: 'git',
+  git_log: 'git',
+  code_symbols: 'code',
   create_project: 'folder',
   run_command: 'terminal',
+  poll: 'poll',
+  kill: 'kill',
 });
 
 const BROWSER_ICON_KEYS: Readonly<Record<string, string>> = Object.freeze({
@@ -254,12 +302,37 @@ const MOTION_ICON_KEYS: Readonly<Record<string, string>> = Object.freeze({
   produce_report: 'mv_report',
   produce_research: 'mv_research',
   produce_slides: 'mv_report',
+  slides_plan: 'mv_storyboard',
+  slides_render: 'mv_report',
+  slides_create: 'mv_report',
+  slides_qa: 'mv_check',
+  slides_to_video: 'mv_render',
   edit_slides: 'mv_report',
   edit_video: 'mv_render',
   patch_slides: 'mv_report',
   restyle_slides: 'mv_report',
   revert_slides: 'mv_report',
   revert_video: 'mv_render',
+  inspect_image: 'mv_probe',
+  inspect_video: 'mv_probe',
+  cinema_analyze_reference: 'mv_check',
+  cinema_lock_anchor: 'mv_check',
+  cinema_prepare_first_frame: 'mv_render',
+  cinema_check_clip: 'mv_probe',
+  cinema_retime_clip: 'mv_render',
+  cinema_render_cutlist: 'mv_concat',
+  cinema_compare_versions: 'mv_concat',
+  cinema_audio_analyze: 'mv_narrate',
+  cinema_score_render: 'mv_mux',
+  cinema_cost_quote: 'mv_storyboard',
+  cinema_taste_summary: 'mv_storyboard',
+  cinema_blender_render: 'mv_render',
+  generate_image: 'mv_render',
+  generate_video: 'mv_render',
+  generate_music: 'mv_narrate',
+  generate_audio_stem: 'mv_narrate',
+  generate_speech: 'mv_narrate',
+  cinema_mux_av: 'mv_mux',
 });
 
 export function plainToolStatus(value: unknown, fallback?: unknown): string {
@@ -270,6 +343,7 @@ export function isFetchToolRound(round: unknown): boolean {
   const name = toolName(round);
   const query = stringField(round, 'query');
   return name === 'fetch_url'
+    || name === 'web_fetch'
     || query.startsWith('📄')
     || query.startsWith('🌐')
     || query.startsWith('📑');

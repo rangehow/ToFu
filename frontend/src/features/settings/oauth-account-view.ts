@@ -1,4 +1,5 @@
 /** Subscription account inventory presentation. Provider adapters own wire fields. */
+import {safeLocaleDateTime} from '../../core/format';
 import {createButton, createDisclosureSummary, createField} from '../../ui';
 import {quotaReasonCopy, type QuotaReasonCopy} from './quota-reason';
 
@@ -132,13 +133,28 @@ function compactTokens(value: number): string {
     .format(Math.max(0, value));
 }
 
+function compactKeyHint(hint: string): string {
+  const clean = hint.trim();
+  if (clean.length <= 20) return clean;
+  return `${clean.slice(0, 8)}…${clean.slice(-6)}`;
+}
+
+function quotaFillTone(remaining: number): string {
+  if (remaining < 20) return 'is-low';
+  if (remaining < 50) return 'is-caution';
+  return 'is-healthy';
+}
+
 /** The tightest account reading in the longest reported window. */
 function quotaUsed(quota: AccountQuota | undefined): number | null {
   if (!quota || quota.status !== 'ok' || !quota.windows?.length) return null;
   const byWindow = new Map<string, number>();
   for (const meter of quota.windows) {
-    byWindow.set(meter.name, Math.max(byWindow.get(meter.name) ?? 0, meter.used_percent));
+    const used = Number(meter.used_percent);
+    if (!Number.isFinite(used)) continue;
+    byWindow.set(meter.name, Math.max(byWindow.get(meter.name) ?? 0, used));
   }
+  if (!byWindow.size) return null;
   const name = ['monthly', 'weekly', 'rolling'].find(key => byWindow.has(key))
     ?? [...byWindow.keys()][0];
   return Math.max(0, Math.min(100, byWindow.get(name)!));
@@ -146,11 +162,10 @@ function quotaUsed(quota: AccountQuota | undefined): number | null {
 
 function resetLabel(seconds: number | null | undefined, textFor: SubscriptionAccountActions['text']): string {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
-  try {
-    return textFor('resetsAt', {time: new Date(seconds * 1000).toLocaleString(
-      document.documentElement.lang || undefined,
-      {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})});
-  } catch { return ''; }
+  const time = safeLocaleDateTime(seconds * 1000, '',
+    document.documentElement.lang || undefined,
+    {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+  return time ? textFor('resetsAt', {time}) : '';
 }
 
 function windowLabel(name: string, textFor: SubscriptionAccountActions['text']): string {
@@ -170,6 +185,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
   const detailsSummary = createDisclosureSummary(doc);
   details.append(detailsSummary, list);
   details.open = true;
+  details.hidden = true;
   const toolbar = doc.createElement('div');
   const header = doc.createElement('div');
   const notice = doc.createElement('p');
@@ -209,7 +225,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       : failure ? textFor('actionFailed')
       : refreshFailed ? textFor('loadFailed')
       : !snapshot ? textFor('loading')
-      : snapshot.accounts.length && snapshot.selectedId === null ? textFor('noneSelected') : '';
+      : snapshot.accounts.length > 1 && snapshot.selectedId === null ? textFor('noneSelected') : '';
   }
 
   async function run(command?: () => Promise<void | false>) {
@@ -269,11 +285,14 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       toolbar.append(button('refresh', textFor('refresh'), () => void run()));
     }
     const accounts = snapshot?.accounts ?? [];
-    const totalTokens = accounts.reduce((sum, account) => sum + (account.usage?.tokens ?? 0), 0);
+    const unknownTokens = snapshotValue?.usage?.status !== 'unavailable'
+      ? (snapshotValue?.usage?.unknown?.tokens ?? 0) : 0;
+    const totalTokens = accounts.reduce((sum, account) => sum + (account.usage?.tokens ?? 0), 0)
+      + unknownTokens;
     const used = accounts.map(account => quotaUsed(account.quota))
       .filter((value): value is number => value !== null);
     const quotaLoading = snapshot?.quotaState?.phase === 'loading'
-      && accounts.some(account => account.method === 'api_key');
+      && accounts.length > 0;
     details.hidden = accounts.length === 0;
     detailsSummary.textContent = accounts.length === 0 ? textFor('heading')
       : used.length
@@ -289,15 +308,21 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       const alias = aliases[index];
       const ordinal = textFor('number', {n: index + 1});
       const name = alias ? (counts.get(alias) === 1 ? alias : `${alias} · ${ordinal}`) : ordinal;
-      list.append(accountRow(account, name, alias,
-        snapshotValue?.selectedId === account.id, snapshotValue?.quotaState));
+      const isKimiPlanDefault = snapshotValue?.provider === 'kimi'
+        && account.method === 'api_key' && account.isDefault;
+      const selected = snapshotValue?.selectedId === account.id || isKimiPlanDefault;
+      list.append(accountRow(account, name, alias, selected, snapshotValue?.quotaState));
     });
     const unknown = snapshotValue?.usage?.unknown;
     if (snapshotValue?.usage?.status !== 'unavailable' && unknown && unknown.requests > 0) {
       const row = doc.createElement('li');
       row.className = 'oauth-account-row oauth-account-usage-unknown';
       const label = doc.createElement('span');
-      label.textContent = textFor('unknownUsage', {requests: unknown.requests, tokens: unknown.tokens});
+      label.textContent = textFor('unknownUsage', {
+        requests: unknown.requests,
+        tokens: unknown.tokens,
+        tokenText: compactTokens(unknown.tokens),
+      });
       row.append(label);
       list.append(row);
     }
@@ -324,10 +349,11 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
   function usageLine(usage: AccountUsageBucket): HTMLElement {
     const line = doc.createElement('p');
     line.className = 'oauth-account-notice oauth-account-usage';
+    const tokenText = compactTokens(usage.tokens);
     line.textContent = usage.pricedRequests > 0
       ? textFor('usageWithCost', {requests: usage.requests, tokens: usage.tokens,
-                                  cost: money(usage.costUsd)})
-      : textFor('usage', {requests: usage.requests, tokens: usage.tokens});
+                                  tokenText, cost: money(usage.costUsd)})
+      : textFor('usage', {requests: usage.requests, tokens: usage.tokens, tokenText});
     return line;
   }
 
@@ -357,7 +383,8 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       return section;
     }
     for (const meter of quota.windows) {
-      const remaining = Math.max(0, Math.min(100, Number(meter.remaining_percent)));
+      const rawRemaining = Number(meter.remaining_percent);
+      const remaining = Number.isFinite(rawRemaining) ? Math.max(0, Math.min(100, rawRemaining)) : 0;
       const row = doc.createElement('div');
       row.className = 'oauth-quota-row';
       const head = doc.createElement('div');
@@ -379,6 +406,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       const track = doc.createElement('div');
       track.className = 'oauth-quota-track';
       const fill = doc.createElement('span');
+      fill.className = quotaFillTone(remaining);
       fill.style.width = `${remaining}%`;
       track.append(fill);
       row.append(head, track);
@@ -418,21 +446,20 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     meta.className = 'oauth-account-notice oauth-account-meta';
     if (isKey) {
       meta.textContent = account.keyHint
-        ? `${textFor('keyShort')} ${account.keyHint}` : '';
+        ? `${textFor('keyShort')} ${compactKeyHint(account.keyHint)}` : '';
+      if (account.keyHint) meta.title = account.keyHint;
     } else if (account.expiresAt > 0) {
-      meta.textContent = textFor('expires', {time: new Date(account.expiresAt * 1000).toLocaleString()});
+      const expires = safeLocaleDateTime(account.expiresAt * 1000);
+      if (expires) meta.textContent = textFor('expires', {time: expires});
     }
     const commands = doc.createElement('div');
     commands.className = 'oauth-account-actions';
     row.append(heading);
     if (meta.textContent) row.append(meta);
-    if (isKey) {
+    if (isKey || account.quota) {
       row.append(quotaBlock(account.quota, '', quotaState));
-    } else {
-      const quota = doc.createElement('p');
-      quota.className = 'oauth-account-notice';
-      quota.textContent = textFor('quotaUnavailable');
-      row.append(quota);
+    } else if (quotaState?.phase === 'loading') {
+      row.append(quotaBlock(undefined, '', quotaState));
     }
     if (account.usage) {
       row.append(usageLine(account.usage));

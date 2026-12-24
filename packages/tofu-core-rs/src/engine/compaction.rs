@@ -3,20 +3,20 @@
 //! complete and durably archived; the active checklist always survives.
 //!
 //! Replaces, for the engine loop:
-//! - `lib/tasks_pkg/compaction/_admission_budget.py::resolve_admission_budget`
-//!   with `_tokens.py::_usable_context` (:631) and
-//!   `_compaction_trigger_threshold` (:805), constants from `_constants.py`
+//! - `packages/tofu-compaction/src`
+//!   with `_tokens::_usable_context` (:631) and
+//!   `_compaction_trigger_threshold` (:805), constants from `_constants`
 //!   (`_OUTPUT_RESERVE`, `_COMPACTION_RESERVE`, `_SUMMARY_TRIGGER_RATIO`) and
-//!   `_tokens.py::_MIN_USABLE_RATIO`;
-//! - the decisions of `_prompt_admission.py::enforce_dispatch_prompt_limit`
+//!   `_tokens::_MIN_USABLE_RATIO`;
+//! - the decisions of `_prompt_admission::enforce_dispatch_prompt_limit`
 //!   (:201), including `_MIN/_MAX_SUMMARY_PRESERVE_TOKENS`;
-//! - the completion gate of `_layer2/_summary_transport.py` (:139, :218) and
-//!   `_layer2/_summary.py` (`summary_empty`);
+//! - the completion gate of `_layer2/_summary_transport` (:139, :218) and
+//!   `_layer2/_summary` (`summary_empty`);
 //! - the joint L1/L2 detached candidate and its durable adoption
-//!   (`_layer2/_preparation.py`, `_projection.py`, `_compact.py`);
-//! - `llm_fallback/_credential_recovery.py::call_with_credential_recovery`
+//!   (`_layer2/_preparation`, `_projection`, `_compact`);
+//! - `llm_fallback/_credential_recovery::call_with_credential_recovery`
 //!   (`_CREDENTIAL_PREPARE_MAX_ATTEMPTS`, `_CREDENTIAL_PREPARE_RECOVERY_SECONDS`);
-//! - `context_composer/checklist.py` restoration with `lib/tools/todo.py`
+//! - `context_composer/checklist` restoration with `packages/tofu-core-rs/src/tools_catalog`
 //!   rendering and bounds.
 //!
 //! Contract: `docs/CONTEXT_COMPACTION.md` "Complete summaries without a
@@ -28,10 +28,13 @@
 //! Entry points, in loop order before each provider request:
 //! `restore_checklist` → (caller measures tokens) → `AdmissionBudget::resolve`
 //! → `admit` → on `CompactionRequired`: build a `CompactionCandidate` (the L1
-//! projection is the caller's), `summary_verdict` on the summary outcome
-//! (retrying credential failures with `credential_retry`), `carry_checklist`,
-//! re-measure, `CompactionCandidate::adoption` → archive through the store →
-//! `PendingAdoption::commit` → `admit_after_compaction`.
+//! projection is the caller's), `summary_verdict` on the summary outcome,
+//! `carry_checklist`, re-measure, `CompactionCandidate::adoption` → archive
+//! through the store → `PendingAdoption::commit` → `admit_after_compaction`.
+//! `credential_retry` is the pre-ingress prepare-recovery policy: in this
+//! composition route/credential resolution already happened before dispatch,
+//! so verdict failures are typed (`summary_verdict`) and settled honestly
+//! by the caller instead of retried here.
 //! Token counts are inputs; the token counter is not part of this module.
 //! Pure: no I/O, no clock (elapsed time is an input).
 
@@ -41,25 +44,25 @@ use serde_json::{json, Value};
 
 use super::types::{Message, ProviderOutcome, Role};
 
-/// `_constants._OUTPUT_RESERVE`.
-pub const OUTPUT_RESERVE_TOKENS: u64 = 128_000;
-/// `_constants._COMPACTION_RESERVE`.
-pub const COMPACTION_RESERVE_TOKENS: u64 = 8_000;
-/// `_tokens._MIN_USABLE_RATIO`.
-pub const MIN_USABLE_RATIO: f64 = 0.7;
-/// `_constants._SUMMARY_TRIGGER_RATIO`.
-pub const SUMMARY_TRIGGER_RATIO: f64 = 0.90;
+/// `_constants._OUTPUT_RESERVE` (single source of truth in `tofu-compaction`).
+pub const OUTPUT_RESERVE_TOKENS: u64 = tofu_compaction::tokens::OUTPUT_RESERVE as u64;
+/// `_constants._COMPACTION_RESERVE` (single source of truth in `tofu-compaction`).
+pub const COMPACTION_RESERVE_TOKENS: u64 = tofu_compaction::tokens::COMPACTION_RESERVE as u64;
+/// `_tokens._MIN_USABLE_RATIO` (single source of truth in `tofu-compaction`).
+pub const MIN_USABLE_RATIO: f64 = tofu_compaction::tokens::MIN_USABLE_RATIO;
+/// `_constants._SUMMARY_TRIGGER_RATIO` (single source of truth in `tofu-compaction`).
+pub use tofu_compaction::tokens::SUMMARY_TRIGGER_RATIO;
 /// `_prompt_admission._MIN_SUMMARY_PRESERVE_TOKENS` / `_MAX_…`.
 pub const MIN_SUMMARY_PRESERVE_TOKENS: u64 = 8_000;
 pub const MAX_SUMMARY_PRESERVE_TOKENS: u64 = 32_000;
-/// Finish reasons of a complete summary (`_summary_transport.py`).
+/// Finish reasons of a complete summary (`_summary_transport`).
 pub const COMPLETE_SUMMARY_FINISH_REASONS: [&str; 4] =
     ["stop", "end_turn", "stop_sequence", "completed"];
 /// `_credential_recovery._CREDENTIAL_PREPARE_MAX_ATTEMPTS`.
 pub const CREDENTIAL_PREPARE_MAX_ATTEMPTS: u32 = 3;
 /// `_credential_recovery._CREDENTIAL_PREPARE_RECOVERY_SECONDS`.
 pub const CREDENTIAL_PREPARE_RECOVERY: Duration = Duration::from_secs(30);
-/// `lib/tools/todo.py` bounds.
+/// `packages/tofu-core-rs/src/tools_catalog` bounds.
 pub const TODO_MAX_ITEMS: usize = 24;
 pub const TODO_MAX_CONTENT_CHARS: usize = 512;
 pub const TODO_MAX_EXPLANATION_CHARS: usize = 2048;
@@ -95,15 +98,96 @@ pub struct AdmissionBudget {
 impl AdmissionBudget {
     pub fn resolve(context_window: u64, output_tokens: u64) -> Self {
         let safety = window_safety(context_window);
-        let hard_ceiling = safety
-            .max(1)
-            .min(context_window.saturating_sub(output_tokens).max(1));
+        let hard_ceiling = safety.min(context_window.saturating_sub(output_tokens));
         Self {
             context_window,
             window_safety: safety,
             output_tokens,
             hard_ceiling,
         }
+    }
+
+    /// Maximum prompt tokens that simultaneously satisfy `hard_ceiling`,
+    /// `window_safety`, and `context_window - output_tokens` (0 when no room).
+    fn effective_ceiling(&self) -> u64 {
+        self.hard_ceiling
+            .min(self.window_safety)
+            .min(self.context_window.saturating_sub(self.output_tokens))
+    }
+
+    /// Returns `true` when the budget has strictly positive prompt headroom and
+    /// `total_tokens` fits within both `effective_ceiling()` and
+    /// `context_window` after reserving `output_tokens` (without overflowing).
+    fn fits_prompt(&self, total_tokens: u64) -> bool {
+        let ceiling = self.effective_ceiling();
+        ceiling > 0
+            && total_tokens <= ceiling
+            && total_tokens.saturating_add(self.output_tokens) <= self.context_window
+    }
+
+    /// Resolve dispatch budget guarded ONLY by an explicit external provider
+    /// pricing-tier cliff (`first_pricing_increase_boundary`) and optional 180K
+    /// dispatch-only coordinator ceiling.
+    ///
+    /// Flat-priced 1M models (`pricing_cliff_tokens == None`, e.g.
+    /// `deepseek-v4.1-flash`, `claude-opus-5.5`) retain their full physical
+    /// context window without being mis-locked to 272K.
+    pub fn resolve_with_pricing_cliff(
+        context_window: u64,
+        output_tokens: u64,
+        is_dispatch_coordinator: bool,
+        pricing_cliff_tokens: Option<u64>,
+    ) -> Self {
+        let mut budget = Self::resolve(context_window, output_tokens);
+        if let Some(cliff) = pricing_cliff_tokens.filter(|&c| c > 0 && context_window > c) {
+            let cliff_safety = window_safety(cliff);
+            budget.window_safety = budget.window_safety.min(cliff_safety);
+            budget.hard_ceiling = budget.hard_ceiling.min(cliff_safety);
+        }
+        if is_dispatch_coordinator {
+            let cap = super::ledger_runtime::DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS;
+            budget.hard_ceiling = budget.hard_ceiling.min(cap);
+            budget.window_safety = budget.window_safety.min(cap);
+        }
+        budget
+    }
+
+    /// Resolve dispatch budget for a concrete `(model_id, provider_id)` pair by
+    /// consulting `tofu_core_utils::pricing::first_pricing_increase_boundary`.
+    pub fn resolve_for_model(
+        context_window: u64,
+        output_tokens: u64,
+        is_dispatch_coordinator: bool,
+        model_id: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Self {
+        let cliff = model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .and_then(|m| {
+                tofu_core_utils::pricing::first_pricing_increase_boundary(m, provider_id)
+            });
+        Self::resolve_with_pricing_cliff(
+            context_window,
+            output_tokens,
+            is_dispatch_coordinator,
+            cliff,
+        )
+    }
+
+    /// Resolve dispatch budget with coordinator cap (without falsely locking
+    /// flat-rate >272K models when no model pricing cliff was supplied).
+    pub fn resolve_with_cost_guards(
+        context_window: u64,
+        output_tokens: u64,
+        is_dispatch_coordinator: bool,
+    ) -> Self {
+        Self::resolve_with_pricing_cliff(
+            context_window,
+            output_tokens,
+            is_dispatch_coordinator,
+            None,
+        )
     }
 }
 
@@ -149,8 +233,8 @@ pub enum Refusal {
 
 /// The first decision of `enforce_dispatch_prompt_limit`.
 pub fn admit(measured: PromptMeasurement, budget: &AdmissionBudget) -> Admission {
-    let target = budget.hard_ceiling;
-    if measured.total_tokens <= target {
+    let target = budget.effective_ceiling();
+    if budget.fits_prompt(measured.total_tokens) {
         return Admission::Admit;
     }
     if target <= measured.tool_schema_tokens {
@@ -178,24 +262,22 @@ pub enum CompactionResult {
 }
 
 /// The decision after compaction (`enforce_dispatch_prompt_limit` tail).
-/// There is no truncation outcome: a prompt that still does not fit is
-/// refused with its typed reason.
+/// There is no truncation outcome: a prompt that still does not fit (or faces
+/// a degenerate zero-room budget) is refused with its typed reason. A failed
+/// compaction defers to uncompacted dispatch only when the prompt still fits
+/// and `output_tokens > 0` (matching
+/// `tofu_compaction::pipeline_resume::admission_post_summary_decision`).
 pub fn admit_after_compaction(
     after: PromptMeasurement,
     budget: &AdmissionBudget,
     result: &CompactionResult,
 ) -> Admission {
-    if after.total_tokens <= budget.hard_ceiling {
-        return Admission::Admit;
-    }
+    let fits = budget.fits_prompt(after.total_tokens);
     match result {
         CompactionResult::Kept {
             failure: Some(code),
         } => {
-            let fits = after.total_tokens <= budget.hard_ceiling.min(budget.window_safety)
-                && after.total_tokens + budget.output_tokens <= budget.context_window
-                && budget.output_tokens > 0;
-            if fits {
+            if fits && budget.output_tokens > 0 {
                 return Admission::Admit;
             }
             if code == SummaryFailure::CredentialsUnavailable.code() {
@@ -208,6 +290,7 @@ pub fn admit_after_compaction(
                 total_tokens: after.total_tokens,
             })
         }
+        _ if fits => Admission::Admit,
         _ => Admission::Refuse(Refusal::StillOverCeiling {
             total_tokens: after.total_tokens,
             hard_ceiling: budget.hard_ceiling,
@@ -224,6 +307,7 @@ pub enum SummaryFailure {
     Cancelled,
     DispatchFailed,
     CredentialsUnavailable,
+    PermissionDenied,
 }
 
 impl SummaryFailure {
@@ -234,6 +318,7 @@ impl SummaryFailure {
             SummaryFailure::Cancelled => "summary_cancelled",
             SummaryFailure::DispatchFailed => "summary_dispatch_failed",
             SummaryFailure::CredentialsUnavailable => "summary_credentials_unavailable",
+            SummaryFailure::PermissionDenied => "summary_permission_denied",
         }
     }
 }
@@ -263,9 +348,18 @@ pub fn summary_verdict(outcome: &ProviderOutcome) -> Result<String, SummaryFailu
         ProviderOutcome::ContentFilter { .. } | ProviderOutcome::Dropped { .. } => {
             Err(SummaryFailure::Incomplete)
         }
-        ProviderOutcome::HttpError { .. } | ProviderOutcome::Internal { .. } => {
-            Err(SummaryFailure::DispatchFailed)
-        }
+        // Auth refusals (401/403) reached the provider with rejected
+        // credentials: type the cause instead of a generic dispatch
+        // failure. No credential-prepare retry applies here — route and
+        // credential resolution already happened at composition time,
+        // before this dispatch existed to retry.
+        ProviderOutcome::HttpError {
+            status: 401 | 403, ..
+        } => Err(SummaryFailure::PermissionDenied),
+        ProviderOutcome::ContextOverflow { .. }
+        | ProviderOutcome::HttpError { .. }
+        | ProviderOutcome::Internal { .. }
+        | ProviderOutcome::RouteUnavailable { .. } => Err(SummaryFailure::DispatchFailed),
     }
 }
 
@@ -320,7 +414,7 @@ pub fn failed_attempt_receipt(trigger: &str, failure: SummaryFailure) -> Value {
            "summary": {"accepted": false, "failure": {"code": failure.code()}}})
 }
 
-/// One accepted checklist row (`lib/tools/todo.py`).
+/// One accepted checklist row (`packages/tofu-core-rs/src/tools_catalog`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChecklistItem {
     pub content: String,
@@ -415,11 +509,15 @@ impl ChecklistSnapshot {
 
 /// `_evidence_scan` for carriers and direct todo results: whether the model
 /// can see the complete current checklist in `messages`.
-pub fn checklist_visible(messages: &[Message], snapshot: &ChecklistSnapshot) -> bool {
+pub fn checklist_visible<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
+    snapshot: &ChecklistSnapshot,
+) -> bool {
     let carrier = snapshot.carrier_text();
     let mut open: Vec<(String, String)> = Vec::new();
     let mut visible = false;
     for message in messages {
+        let message = message.borrow();
         match message.role {
             Role::Assistant => {
                 open = message
@@ -450,8 +548,8 @@ pub fn checklist_visible(messages: &[Message], snapshot: &ChecklistSnapshot) -> 
 /// required user-role carrier when the visible history lost it. Never
 /// truncated; only appends, so sent bytes stay identical. Call before every
 /// final measurement (initial, after compaction, reactive retry).
-pub fn restore_checklist(
-    messages: &mut Vec<Message>,
+pub fn restore_checklist<M: From<Message> + std::borrow::Borrow<Message>>(
+    messages: &mut Vec<M>,
     snapshot: Option<&ChecklistSnapshot>,
 ) -> bool {
     let Some(snapshot) = snapshot else {
@@ -460,7 +558,7 @@ pub fn restore_checklist(
     if checklist_visible(messages, snapshot) {
         return false;
     }
-    messages.push(Message::text(Role::User, snapshot.carrier_text()));
+    messages.push(M::from(Message::text(Role::User, snapshot.carrier_text())));
     true
 }
 
@@ -523,354 +621,16 @@ impl PendingAdoption {
         self,
         archived: Result<(), E>,
         fits: bool,
-        live: &mut Vec<Message>,
+        live: &mut Vec<std::sync::Arc<Message>>,
     ) -> CompactionResult {
         if archived.is_err() || !fits {
             return CompactionResult::Kept { failure: None };
         }
-        *live = self.view;
+        *live = self.view.into_iter().map(std::sync::Arc::new).collect();
         CompactionResult::Adopted
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::types::ToolCall;
-
-    fn completed(text: &str, finish: &str) -> ProviderOutcome {
-        ProviderOutcome::Completed {
-            text: text.into(),
-            tool_calls: vec![],
-            finish_reason: finish.into(),
-            usage: json!({}),
-        }
-    }
-
-    fn measured(total: u64, tools: u64) -> PromptMeasurement {
-        PromptMeasurement {
-            total_tokens: total,
-            tool_schema_tokens: tools,
-        }
-    }
-
-    /// Row "an overfull prompt is refused, never head-truncated"
-    /// (CONTEXT_COMPACTION.md "Complete summaries without a wall-clock
-    /// deadline"); pins `tests/compaction/test_summary_completion_policy.py`
-    /// and `tests/goals/test_checklist_context.py::
-    /// test_required_checklist_overflow_refuses_instead_of_dispatching_partial_state`.
-    #[test]
-    fn an_overfull_prompt_is_refused_never_head_truncated() {
-        let budget = AdmissionBudget::resolve(200_000, 32_000);
-        assert_eq!(
-            admit(measured(budget.hard_ceiling, 1_000), &budget),
-            Admission::Admit
-        );
-        let over = measured(budget.hard_ceiling + 50_000, 2_000);
-        assert!(matches!(
-            admit(over, &budget),
-            Admission::CompactionRequired { .. }
-        ));
-        assert!(matches!(
-            admit_after_compaction(over, &budget, &CompactionResult::Kept { failure: None }),
-            Admission::Refuse(Refusal::StillOverCeiling { .. })
-        ));
-        assert!(matches!(
-            admit_after_compaction(over, &budget, &CompactionResult::Adopted),
-            Admission::Refuse(Refusal::StillOverCeiling { .. })
-        ));
-        assert!(matches!(
-            admit(
-                measured(budget.hard_ceiling + 1, budget.hard_ceiling),
-                &budget
-            ),
-            Admission::Refuse(Refusal::ToolSchemaFloor { .. })
-        ));
-    }
-
-    /// Pins `test_summary_completion_policy.py::
-    /// test_first_round_and_economic_target_do_not_reduce_route_capacity`:
-    /// the ceiling is route capacity (window safety bounded by output room).
-    #[test]
-    fn capacity_is_physical_route_capacity() {
-        assert_eq!(usable_context(1_000_000), 864_000);
-        assert_eq!(window_safety(1_000_000), 777_600);
-        assert_eq!(usable_context(100_000), 70_000);
-        let budget = AdmissionBudget::resolve(1_050_000, 64_000);
-        assert_eq!(budget.hard_ceiling, window_safety(1_050_000));
-        let tight = AdmissionBudget::resolve(200_000, 150_000);
-        assert_eq!(tight.hard_ceiling, 50_000);
-        let Admission::CompactionRequired {
-            preserve_budget_tokens,
-            ..
-        } = admit(measured(900_000, 1_000), &budget)
-        else {
-            panic!()
-        };
-        assert_eq!(preserve_budget_tokens, MAX_SUMMARY_PRESERVE_TOKENS);
-    }
-
-    /// Row "only verified complete outputs qualify"; pins
-    /// `test_summary_completion_policy.py::
-    /// test_planned_summary_allowance_reaches_transport_without_accepting_truncation`
-    /// and `test_nonstream_incomplete_output_is_rejected_and_charged`
-    /// (finishes length, max_tokens, content_filter, tool_calls, '').
-    #[test]
-    fn only_a_verified_complete_summary_qualifies() {
-        for finish in ["stop", "end_turn", "stop_sequence", "completed", "STOP"] {
-            assert_eq!(
-                summary_verdict(&completed("## Objective", finish)).as_deref(),
-                Ok("## Objective")
-            );
-        }
-        for finish in ["length", "max_tokens", "content_filter", "tool_calls", ""] {
-            assert_eq!(
-                summary_verdict(&completed("## Objective", finish)),
-                Err(SummaryFailure::Incomplete)
-            );
-        }
-        assert_eq!(
-            summary_verdict(&completed("  \n", "stop")),
-            Err(SummaryFailure::Empty)
-        );
-        let dropped = ProviderOutcome::Dropped {
-            partial_text: "## Obj".into(),
-            detail: "eof".into(),
-        };
-        assert_eq!(summary_verdict(&dropped), Err(SummaryFailure::Incomplete));
-        let with_call = ProviderOutcome::Completed {
-            text: "x".into(),
-            tool_calls: vec![ToolCall {
-                id: "c".into(),
-                name: "n".into(),
-                arguments: "{}".into(),
-            }],
-            finish_reason: "stop".into(),
-            usage: json!({}),
-        };
-        assert_eq!(summary_verdict(&with_call), Err(SummaryFailure::Incomplete));
-    }
-
-    fn history() -> Vec<Message> {
-        vec![
-            Message::text(Role::User, "original request"),
-            Message::text(Role::Assistant, "long evidence ".repeat(50)),
-            Message::text(Role::User, "follow-up"),
-            Message::text(Role::Assistant, "recent tail"),
-        ]
-    }
-
-    fn candidate() -> CompactionCandidate {
-        let source = history();
-        let mut l1 = source.clone();
-        l1[1] = Message::text(Role::Assistant, "[preview]");
-        CompactionCandidate {
-            source,
-            l1_projection: l1,
-            summarized: (0, 2),
-            source_units: (0, 2),
-        }
-    }
-
-    /// Row "L1 and L2 planned jointly on a detached candidate, adopted
-    /// durably"; pins `tests/compaction/test_compaction_joint_projection.py::
-    /// test_joint_candidate_cleans_retained_images_and_keeps_original_archive`
-    /// (the summary reads original observations, not L1 previews) and
-    /// `test_joint_failure_keeps_source_and_has_no_l1_side_effects`.
-    #[test]
-    fn joint_candidate_is_detached_and_adopted_only_after_a_durable_ack() {
-        let candidate = candidate();
-        assert_eq!(candidate.summary_input(), &history()[0..2]);
-        let mut live = history();
-        for failure in [
-            SummaryFailure::Empty,
-            SummaryFailure::Incomplete,
-            SummaryFailure::Cancelled,
-        ] {
-            assert_eq!(candidate.adoption(Err(failure), None).unwrap_err(), failure);
-        }
-        let pending = candidate.adoption(Ok("summary".into()), None).unwrap();
-        assert_eq!(pending.archive["summary"]["complete"], true);
-        assert_eq!(
-            pending
-                .clone()
-                .commit(Err::<(), _>("storage down"), true, &mut live),
-            CompactionResult::Kept { failure: None }
-        );
-        assert_eq!(
-            pending.clone().commit(Ok::<(), ()>(()), false, &mut live),
-            CompactionResult::Kept { failure: None }
-        );
-        assert_eq!(live, history(), "failure keeps the sources");
-        assert_eq!(
-            pending.commit(Ok::<(), ()>(()), true, &mut live),
-            CompactionResult::Adopted
-        );
-        assert_eq!(live.len(), 3);
-        assert_eq!(live[0].content, "summary");
-        assert_eq!(candidate.source, history());
-    }
-
-    /// Row "Credential outages retry within the documented bound and settle
-    /// failed attempts authentically"; pins
-    /// `tests/compaction/test_summary_credential_resilience.py::
-    /// test_route_reselection_is_bounded_and_request_lifecycle_not_reset` and
-    /// `test_unsafe_or_owner_stopped_failure_never_reselects`.
-    #[test]
-    fn credential_outage_retries_at_most_three_times_within_thirty_seconds() {
-        let outage = CredentialFailure {
-            transient: true,
-            provider_reached: false,
-        };
-        assert_eq!(
-            credential_retry(1, Duration::ZERO, outage, true),
-            CredentialRetry::RetryAfter(Duration::from_secs(1))
-        );
-        assert_eq!(
-            credential_retry(2, Duration::from_secs(29), outage, true),
-            CredentialRetry::RetryAfter(Duration::from_secs(1))
-        );
-        assert_eq!(
-            credential_retry(2, Duration::from_millis(29_500), outage, true),
-            CredentialRetry::RetryAfter(Duration::from_millis(500))
-        );
-        assert_eq!(
-            credential_retry(3, Duration::ZERO, outage, true),
-            CredentialRetry::GiveUp
-        );
-        assert_eq!(
-            credential_retry(1, Duration::from_secs(30), outage, true),
-            CredentialRetry::GiveUp
-        );
-        assert!(!credential_retry_after_wait(Duration::from_secs(30)));
-        let reached = CredentialFailure {
-            transient: true,
-            provider_reached: true,
-        };
-        let permanent = CredentialFailure {
-            transient: false,
-            provider_reached: false,
-        };
-        assert_eq!(
-            credential_retry(1, Duration::ZERO, reached, true),
-            CredentialRetry::GiveUp
-        );
-        assert_eq!(
-            credential_retry(1, Duration::ZERO, permanent, true),
-            CredentialRetry::GiveUp
-        );
-        assert_eq!(
-            credential_retry(1, Duration::ZERO, outage, false),
-            CredentialRetry::GiveUp
-        );
-        let receipt = failed_attempt_receipt("working_set", SummaryFailure::CredentialsUnavailable);
-        assert_eq!(receipt["status"], "failed");
-        assert_eq!(receipt["outcomeReason"], "summary_credentials_unavailable");
-    }
-
-    /// A credential outage that leaves the prompt over the ceiling refuses
-    /// with the typed cause (`refuse_summary_credentials`); a failed summary
-    /// whose prompt still physically fits proceeds uncompacted.
-    #[test]
-    fn a_credential_outage_over_the_ceiling_refuses_with_its_cause() {
-        let budget = AdmissionBudget::resolve(200_000, 32_000);
-        let failed = CompactionResult::Kept {
-            failure: Some("summary_credentials_unavailable".into()),
-        };
-        assert_eq!(
-            admit_after_compaction(measured(budget.hard_ceiling + 1, 0), &budget, &failed),
-            Admission::Refuse(Refusal::SummaryCredentialsUnavailable {
-                total_tokens: budget.hard_ceiling + 1
-            })
-        );
-        assert_eq!(
-            admit_after_compaction(measured(1_000, 0), &budget, &failed),
-            Admission::Admit
-        );
-        let other = CompactionResult::Kept {
-            failure: Some("summary_empty".into()),
-        };
-        assert!(matches!(
-            admit_after_compaction(measured(budget.hard_ceiling + 1, 0), &budget, &other),
-            Admission::Refuse(Refusal::CompactionFailed { .. })
-        ));
-    }
-
-    fn full_checklist() -> ChecklistSnapshot {
-        ChecklistSnapshot {
-            items: (0..TODO_MAX_ITEMS)
-                .map(|i| ChecklistItem {
-                    content: format!("{i:03}") + &"s".repeat(TODO_MAX_CONTENT_CHARS - 3),
-                    status: ["pending", "in_progress", "blocked", "completed"][i % 4].into(),
-                })
-                .collect(),
-            explanation: "e".repeat(TODO_MAX_EXPLANATION_CHARS),
-        }
-    }
-
-    /// Row "The full active checklist survives final admission and
-    /// compaction"; pins `tests/goals/test_checklist_context.py::
-    /// test_final_summary_cannot_remove_snapshot_before_the_same_dispatch`,
-    /// `test_maximum_active_list_is_complete_even_under_tiny_optional_context_budget`
-    /// and `test_compaction_carries_state_without_emitting_another_intervention`.
-    #[test]
-    fn the_full_active_checklist_survives_compaction() {
-        let checklist = full_checklist();
-        assert!(checklist.within_bounds(false));
-        let pending = candidate()
-            .adoption(Ok("summary".into()), Some(&checklist))
-            .unwrap();
-        let carrier = pending.view.last().unwrap();
-        assert_eq!(carrier.content, checklist.carrier_text());
-        for item in &checklist.items {
-            assert!(carrier.content.contains(&item.content));
-        }
-        assert!(carrier.content.contains(&checklist.explanation));
-        assert!(checklist_visible(&pending.view, &checklist));
-    }
-
-    /// Pins `test_checklist_context.py::test_unchanged_state_preserves_cache_prefix_and_ignores_quoted_headings`,
-    /// `test_accepted_todo_result_proves_visibility_without_reinjection` and
-    /// `test_round_zero_admission_restores_snapshot_before_measurement`.
-    #[test]
-    fn restoration_appends_only_when_the_current_list_is_not_visible() {
-        let checklist = ChecklistSnapshot {
-            items: vec![ChecklistItem {
-                content: "write tests".into(),
-                status: "in_progress".into(),
-            }],
-            explanation: String::new(),
-        };
-        let mut messages = vec![Message::text(Role::User, "task")];
-        assert!(restore_checklist(&mut messages, Some(&checklist)));
-        let sent = messages.clone();
-        assert!(!restore_checklist(&mut messages, Some(&checklist)));
-        assert_eq!(messages, sent);
-        let mut receipt_history = vec![
-            Message::text(Role::User, "task"),
-            Message {
-                role: Role::Assistant,
-                content: String::new(),
-                tool_calls: vec![ToolCall {
-                    id: "t".into(),
-                    name: "todo_write".into(),
-                    arguments: "{}".into(),
-                }],
-                tool_call_id: None,
-            },
-            Message::tool_result(
-                "t",
-                format!(
-                    "Checklist updated: 0/1 completed.\n{}",
-                    checklist.render("Explanation")
-                ),
-            ),
-        ];
-        assert!(!restore_checklist(&mut receipt_history, Some(&checklist)));
-        let empty = ChecklistSnapshot::default();
-        assert!(empty
-            .carrier_text()
-            .contains("The accepted todo list is empty."));
-        assert!(!restore_checklist(&mut receipt_history, None));
-    }
-}
+#[path = "compaction_tests.rs"]
+mod tests;

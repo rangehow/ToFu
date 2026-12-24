@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
+use tofu_contracts::paper_build_viewer;
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -142,6 +143,11 @@ impl Request {
                         text(p, "request_key", 64)?;
                     }
                     Operation::Finish => {
+                        if p.get(paper_build_viewer::TASK_ID_FIELD).is_some_and(|id| {
+                            !id.as_str().is_some_and(paper_build_viewer::valid_task_id)
+                        }) {
+                            return Err(invalid("invalid paper viewer task"));
+                        }
                         integer(p, "generation", 1)?;
                         validate_definition(
                             p.get("receipt").unwrap_or(&Value::Null),
@@ -223,15 +229,39 @@ pub(crate) fn python_json(value: &Value, maximum: usize) -> io::Result<Vec<u8>> 
             }
         }
     }
+    struct SortedValue<'a>(&'a Value);
+    impl serde::Serialize for SortedValue<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::{SerializeMap, SerializeSeq};
+            match self.0 {
+                Value::Object(map) => {
+                    let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                    if entries.len() > 1 {
+                        entries.sort_unstable_by_key(|(a, _)| *a);
+                    }
+                    let mut state = serializer.serialize_map(Some(entries.len()))?;
+                    for (k, v) in entries {
+                        state.serialize_entry(k, &SortedValue(v))?;
+                    }
+                    state.end()
+                }
+                Value::Array(items) => {
+                    let mut state = serializer.serialize_seq(Some(items.len()))?;
+                    for item in items {
+                        state.serialize_element(&SortedValue(item))?;
+                    }
+                    state.end()
+                }
+                other => other.serialize(serializer),
+            }
+        }
+    }
     let mut writer = Bounded {
         bytes: Vec::new(),
         maximum,
     };
-    value
-        .serialize(&mut serde_json::Serializer::with_formatter(
-            &mut writer,
-            PythonFormatter,
-        ))
+    let mut serializer = serde_json::Serializer::with_formatter(&mut writer, PythonFormatter);
+    serde::Serialize::serialize(&SortedValue(value), &mut serializer)
         .map_err(|_| invalid("paper JSON exceeds its bound"))?;
     Ok(writer.bytes)
 }
@@ -315,8 +345,8 @@ fn account_registration(
     let mut counts = match db.entity_get(tx, &key)? {
         None => [0u64; 2],
         Some(raw) if raw.len() == 16 => [
-            u64::from_be_bytes(raw[..8].try_into().unwrap()),
-            u64::from_be_bytes(raw[8..].try_into().unwrap()),
+            u64::from_be_bytes(raw[..8].try_into().map_err(|_| corrupt())?),
+            u64::from_be_bytes(raw[8..].try_into().map_err(|_| corrupt())?),
         ],
         _ => return Err(corrupt()),
     };
@@ -327,30 +357,6 @@ fn account_registration(
         raw.extend_from_slice(&count.to_be_bytes());
     }
     db.entity_put(tx, key, raw)
-}
-
-/// Read-only view of the tenant-global document budget ledger, with the same
-/// bounds validation `reserve` applies. The migration adapter restores and
-/// verifies the exact ledger through this single decoding authority.
-pub(crate) fn budget_usage(
-    db: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-) -> io::Result<Option<(u64, u64)>> {
-    let key = EntityKey::new(
-        tx.tenant_id(),
-        TENANT_GLOBAL_OWNER_ID,
-        limits::DOCUMENT_BUDGET_NAMESPACE,
-        b"capacity",
-    )?;
-    let counts = match db.entity_get(tx, &key)? {
-        None => return Ok(None),
-        Some(raw) if raw.len() == 16 => [
-            u64::from_be_bytes(raw[..8].try_into().unwrap()),
-            u64::from_be_bytes(raw[8..].try_into().unwrap()),
-        ],
-        _ => return Err(corrupt()),
-    };
-    Ok(Some((counts[0], counts[1])))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -436,7 +442,10 @@ pub fn execute(
             if research {
                 source = research_source(db, tx, source)?;
             }
-            let supplied = source.as_object_mut().unwrap().remove("document_id");
+            let supplied = source
+                .as_object_mut()
+                .ok_or_else(|| invalid("paper document source must be an object"))?
+                .remove("document_id");
             let key = format!("{owner}:{}", binding(&source)?);
             if let Some(existing) = get(db, tx, SOURCE, &key)? {
                 let id = existing["document_id"].as_str().ok_or_else(corrupt)?;
@@ -493,7 +502,10 @@ pub fn execute(
         }
         Operation::Resolve => {
             let mut result = Vec::new();
-            for source in p["sources"].as_array().unwrap() {
+            let sources = p["sources"]
+                .as_array()
+                .ok_or_else(|| invalid("paper source lookup requires an array"))?;
+            for source in sources {
                 result.push(
                     get(db, tx, SOURCE, &format!("{owner}:{}", binding(source)?))?
                         .map_or(Value::Null, |row| row["document_id"].clone()),
@@ -551,17 +563,37 @@ pub fn execute(
                         row.completed_published = false;
                         put(db, tx, DOCUMENT, &key, &row, now)?;
                     }
+                    let current_key = current_key
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing paper document conversation key"))?;
                     put(
                         db,
                         tx,
                         CURRENT,
-                        current_key.as_ref().unwrap(),
+                        current_key,
                         &json!({"document_id":row.document_id}),
                         now,
                     )?;
                     json!({"generation":row.generation,"request_key":row.request_key})
                 }
-                Operation::Finish => finish(db, tx, p, key, row, now)?,
+                Operation::Finish => {
+                    if let Some(task_id) = p
+                        .get(paper_build_viewer::TASK_ID_FIELD)
+                        .and_then(Value::as_str)
+                    {
+                        let lease_key = paper_build_viewer::task_key(owner, task_id);
+                        let lease = get(db, tx, paper_build_viewer::TASK_NAMESPACE, &lease_key)?;
+                        if !lease.is_some_and(|lease| {
+                            paper_build_viewer::is_attached(&lease, owner, task_id, now)
+                        }) {
+                            return Ok(Some(encode_bounded(
+                                &paper_build_viewer::revoked_result(),
+                                MAX_LEGACY_DOCUMENT_BYTES,
+                            )?));
+                        }
+                    }
+                    finish(db, tx, p, key, row, now)?
+                }
                 Operation::Abandon => {
                     if integer(p, "generation", 1)? == row.generation
                         && row.status == Status::Pending
@@ -572,7 +604,7 @@ pub fn execute(
                     json!({"abandoned":row.status == Status::Interrupted})
                 }
                 Operation::Reading => reading(db, tx, p, key, row, now)?,
-                _ => unreachable!(),
+                _ => return Err(invalid("unsupported paper document operation")),
             }
         }
     };
@@ -707,12 +739,10 @@ fn reading(
     if !same_writer && row.reading_revision != expected {
         return Err(conflict("reading position changed in another viewer"));
     }
-    retained::read_document_receipt(
-        db,
-        tx,
-        &row.document_id,
-        state["build_id"].as_str().unwrap(),
-    )?;
+    let build_id = state["build_id"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid reading build identity"))?;
+    retained::read_document_receipt(db, tx, &row.document_id, build_id)?;
     row.reading = Some(state.clone());
     row.reading_revision = row.reading_revision.checked_add(1).ok_or_else(corrupt)?;
     row.reading_writer_id = Some(writer.into());

@@ -1,4 +1,4 @@
-//! `desktop_system_info`: the port of `lib/desktop_agent/_gui.py::cmd_system_info`.
+//! `desktop_system_info`: the port of `packages/tofu-node/src`.
 //!
 //! The Python node reads these facts through psutil; this node reads the
 //! platform directly (`/proc` and `statvfs` on Linux, `sysctl`/`vm_stat`/`ps`
@@ -85,9 +85,10 @@ fn overview() -> Value {
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output = crate::util::run_short_probe(cmd).ok()?;
     output
-        .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -293,8 +294,11 @@ fn processes(sample_cpu: bool) -> Vec<Proc> {
                 let name = stat[open + 1..close].to_string();
                 let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
                 let state = rest.first()?.chars().next()?;
-                let ticks =
-                    rest.get(11)?.parse::<u64>().ok()? + rest.get(12)?.parse::<u64>().ok()?;
+                let ticks = rest
+                    .get(11)?
+                    .parse::<u64>()
+                    .ok()?
+                    .saturating_add(rest.get(12)?.parse::<u64>().ok()?);
                 let statm = std::fs::read_to_string(entry.path().join("statm")).unwrap_or_default();
                 let rss_pages = statm
                     .split_whitespace()
@@ -351,7 +355,7 @@ fn processes(sample_cpu: bool) -> Vec<Proc> {
                 pid: raw.pid,
                 name: raw.name,
                 cpu,
-                memory_bytes: raw.rss_pages * page,
+                memory_bytes: raw.rss_pages.saturating_mul(page),
                 status: status.into(),
             }
         })
@@ -385,7 +389,7 @@ fn processes(_sample_cpu: bool) -> Vec<Proc> {
                 pid,
                 name,
                 cpu,
-                memory_bytes: rss_kb * 1024,
+                memory_bytes: rss_kb.saturating_mul(1024),
                 status: status.into(),
             })
         })
@@ -417,7 +421,7 @@ fn processes(_sample_cpu: bool) -> Vec<Proc> {
                 pid,
                 name: fields[0].clone(),
                 cpu: 0.0,
-                memory_bytes: kb * 1024,
+                memory_bytes: kb.saturating_mul(1024),
                 status: "running".into(),
             })
         })
@@ -443,15 +447,21 @@ fn terminate(pid: i64) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn terminate(pid: i64) -> std::io::Result<()> {
-    let status = Command::new("taskkill")
-        .args(["/F", "/PID", &pid.to_string()])
-        .output()?
-        .status;
-    if status.success() {
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/F", "/PID", &pid.to_string()]);
+    let output = crate::util::run_short_probe(cmd)?;
+    if output.timed_out {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "taskkill timed out",
+        ));
+    }
+    if output.status.success() {
         Ok(())
     } else {
         Err(std::io::Error::other(format!(
-            "taskkill exited with {status}"
+            "taskkill exited with {}",
+            output.status
         )))
     }
 }

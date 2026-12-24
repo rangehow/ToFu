@@ -5,8 +5,17 @@
  * renderAttachmentsBlock.
  * Dependencies: conversation-view-model, ports, icons, localized-copy.
  */
+import '../../../styles/application/02-image-results.css';
+import '../../../styles/application/02-image-batch.css';
+import { formatBytes } from '../../../core/format';
 import type { ConversationBlockViewModel } from '../../presentation/conversation-view-model';
 import type { ClassicConversationRendererPorts } from './ports';
+import {
+  ensureDocumentMediaCardDelegation,
+  renderUnifiedMediaCardHtml,
+  type UnifiedMediaAssetView,
+  type UnifiedMediaCardModel,
+} from '../../../features/media-studio/media-card';
 import {
   documentAttachmentGlyph,
   lineSvgIcon,
@@ -34,9 +43,7 @@ function safeMediaUrl(
 function compactFileSize(bytes: number | undefined): string {
   const value = Number(bytes || 0);
   if (!Number.isFinite(value) || value <= 0) return '';
-  if (value < 1024) return `${Math.round(value)} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return formatBytes(value);
 }
 
 export function renderImageGenerationBlock(
@@ -46,14 +53,51 @@ export function renderImageGenerationBlock(
 ): void {
   const generation = block.value;
   const document = node.ownerDocument;
+  ensureDocumentMediaCardDelegation(document);
   node.className = 'conversation-block conversation-block--image-generation message-body';
   const wrapper = document.createElement('div');
   wrapper.className = generation.mode === 'batch'
     ? 'ig-batch-wrapper' : 'ig-result-wrapper';
+
+  const okResults = generation.results
+    .map((result, index) => ({ result, index, source: safeMediaUrl(result.imageUrl, ports) }))
+    .filter((entry) => entry.result.ok && Boolean(entry.source));
+
+  // When all settled entries succeeded, render through the single shared Calm
+  // Editorial multimodal card (multi-image comparison, Remix, Download, Slides & Video handoff).
+  if (generation.status !== 'running' && okResults.length > 0 && okResults.length === generation.results.length) {
+    const first = okResults[0].result;
+    const assets: UnifiedMediaAssetView[] = okResults.map(({ result, source }) => ({
+      url: source,
+      downloadUrl: source,
+      modality: 'image',
+      model: result.model,
+      providerId: result.providerId,
+      aspectRatio: result.aspectRatio,
+      sizeBytes: result.fileSize,
+      elapsedSeconds: result.elapsedSeconds,
+      prompt: result.prompt,
+      ok: true,
+    }));
+    const cardModel: UnifiedMediaCardModel = {
+      generationId: generation.blockId || `ig-${Date.now()}`,
+      modality: 'image',
+      status: 'ready',
+      prompt: first.prompt || first.model || '',
+      modelId: first.model || '',
+      providerId: first.providerId || '',
+      elapsedSeconds: first.elapsedSeconds,
+      assets,
+    };
+    wrapper.innerHTML = renderUnifiedMediaCardHtml(cardModel);
+    node.replaceChildren(wrapper);
+    return;
+  }
+
   if (generation.mode === 'batch' || generation.results.length !== 1) {
     const banner = document.createElement('div');
     banner.className = 'ig-batch-banner';
-    const successes = generation.results.filter((result) => result.ok).length;
+    const successes = okResults.length;
     banner.textContent = generation.status === 'running'
       ? textFor(ports, 'chat.igGenerating', 'Generating…')
       : `${generation.results.length} results · ${successes} succeeded`;
@@ -69,61 +113,39 @@ export function renderImageGenerationBlock(
     slot.dataset.slotIdx = String(index);
     const source = safeMediaUrl(result.imageUrl, ports);
     if (result.ok && source) {
-      const card = document.createElement('div');
-      card.className = 'ig-result-card';
-      const preview = document.createElement('button');
-      preview.type = 'button';
-      preview.className = 'ig-result-preview';
-      preview.dataset.conversationAction = 'preview-generated-image';
-      preview.dataset.operation = String(index);
-      preview.setAttribute('aria-label', result.prompt || 'Preview generated image');
-      const image = document.createElement('img');
-      image.src = source;
-      image.alt = result.prompt || 'Generated image';
-      image.loading = 'lazy';
-      preview.appendChild(image);
-      const footer = document.createElement('div');
-      footer.className = 'ig-result-footer';
-      const prompt = document.createElement('span');
-      prompt.className = 'ig-result-prompt';
-      prompt.textContent = result.prompt || result.model;
-      prompt.title = result.prompt || '';
-      const metadata = document.createElement('div');
-      metadata.className = 'ig-result-meta';
-      for (const value of [
-        result.model,
-        result.providerId ? `@${result.providerId}` : '',
-        result.aspectRatio,
-        compactFileSize(result.fileSize),
-        result.elapsedSeconds == null ? '' : `${result.elapsedSeconds.toFixed(1)}s`,
-      ].filter(Boolean)) {
-        const pill = document.createElement('span');
-        pill.className = 'ig-meta-pill';
-        pill.textContent = String(value);
-        metadata.appendChild(pill);
+      const cardModel: UnifiedMediaCardModel = {
+        generationId: `${generation.blockId || 'ig'}-${index}`,
+        modality: 'image',
+        status: 'ready',
+        prompt: result.prompt || result.model || '',
+        modelId: result.model || '',
+        providerId: result.providerId || '',
+        elapsedSeconds: result.elapsedSeconds,
+        assets: [{
+          url: source,
+          downloadUrl: source,
+          modality: 'image',
+          model: result.model,
+          providerId: result.providerId,
+          aspectRatio: result.aspectRatio,
+          sizeBytes: result.fileSize,
+          elapsedSeconds: result.elapsedSeconds,
+          prompt: result.prompt,
+          ok: true,
+        }],
+      };
+      slot.innerHTML = renderUnifiedMediaCardHtml(cardModel);
+      const previewBtn = slot.querySelector<HTMLElement>('.ms-image-btn');
+      if (previewBtn) {
+        previewBtn.dataset.operation = String(index);
       }
-      const actions = document.createElement('div');
-      actions.className = 'ig-result-actions';
-      const download = document.createElement('a');
-      download.href = source;
-      download.download = `generated-image-${index + 1}`;
-      download.rel = 'noopener';
-      download.title = 'Download';
-      download.setAttribute('aria-label', 'Download');
-      download.appendChild(lineSvgIcon(document, [
-        'M8 2.5v7.25', 'm5.25 7 2.75 2.75L10.75 7', 'M3 13h10',
-      ]));
-      actions.appendChild(download);
-      footer.append(prompt, metadata, actions);
-      card.append(preview, footer);
-      slot.appendChild(card);
     } else if (generation.status === 'running' || result.error === 'pending') {
       slot.classList.add('ig-generating', 'ig-batch-loading');
       const spinner = document.createElement('div');
       spinner.className = 'ig-gen-spinner';
       const title = document.createElement('div');
       title.className = 'ig-gen-title';
-      title.textContent = result.model;
+      title.textContent = result.model || 'Generating…';
       const status = document.createElement('div');
       status.className = 'ig-gen-subtitle';
       status.textContent = textFor(ports, 'chat.igGenerating', 'Generating…');
@@ -202,7 +224,8 @@ export function renderAttachmentsBlock(
   /* A unified image attachment (a channel file, a lead's attached image) shows
    * as the thumbnail a human's uploaded image does. */
   const isImageMedia = (item: typeof block.mediaAttachments[number]): boolean =>
-    item.kind === 'document' && /^image\//i.test(item.mimeType ?? '')
+    ((item.kind as string) === 'image'
+      || (item.kind === 'document' && /^image\//i.test(item.mimeType ?? '')))
     && Boolean(safeMediaUrl(item.sourceUrl, ports));
   const imageMedia = block.mediaAttachments.filter(isImageMedia);
   if (block.images.length || imageMedia.length) {
@@ -250,9 +273,13 @@ export function renderAttachmentsBlock(
       }
       const size = document.createElement('span');
       size.className = 'msg-img-size';
+      const imgSizeBytes = (item as { sizeBytes?: number }).sizeBytes;
+      const sizeText = item.sizeKB != null
+        ? `${item.sizeKB}KB`
+        : (compactFileSize(imgSizeBytes) || '?KB');
       size.textContent = item.pdfPage
-        ? `P${item.pdfPage}/${item.pdfTotal ?? '?'} · ${item.sizeKB ?? '?'}KB`
-        : `${item.sizeKB ?? '?'}KB`;
+        ? `P${item.pdfPage}/${item.pdfTotal ?? '?'} · ${sizeText}`
+        : sizeText;
       thumb.appendChild(size);
       grid.appendChild(thumb);
     });
@@ -291,12 +318,21 @@ export function renderAttachmentsBlock(
       const unified = legacyIndex === null
         ? item as typeof block.mediaAttachments[number] : null;
       const legacy = legacyIndex === null
-        ? null : item as typeof block.videos[number];
+        ? null
+        : item as (typeof block.videos[number] & {
+            sourceUrl?: string;
+            previewUrl?: string;
+            durationSeconds?: number;
+            frameCount?: number;
+            sizeBytes?: number;
+            status?: string;
+            attachmentId?: string;
+          });
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'msg-video-card conversation-attachment-button';
       const videoUrl = safeMediaUrl(
-        unified?.sourceUrl ?? legacy?.video_url, ports);
+        unified?.sourceUrl ?? legacy?.sourceUrl ?? legacy?.video_url, ports);
       if (videoUrl) {
         card.dataset.conversationAction = unified ? 'open-media' : 'open-video';
         card.dataset.operation = unified
@@ -309,7 +345,7 @@ export function renderAttachmentsBlock(
       const thumb = document.createElement('span');
       thumb.className = 'msg-video-thumb';
       const poster = safeMediaUrl(
-        unified?.previewUrl ?? legacy?.poster, ports);
+        unified?.previewUrl ?? legacy?.previewUrl ?? legacy?.poster, ports);
       if (poster) {
         const image = document.createElement('img');
         image.src = poster;
@@ -334,16 +370,19 @@ export function renderAttachmentsBlock(
       metadata.className = 'msg-video-meta';
       const frameCount = unified
         ? (unified.frameCount ?? 0)
-        : (legacy?.frame_count ?? legacy?.frames?.length ?? 0);
+        : (legacy?.frameCount ?? legacy?.frame_count ?? legacy?.frames?.length ?? 0);
+      const durationSeconds = unified?.durationSeconds ?? legacy?.durationSeconds ?? legacy?.duration_s;
+      const videoSizeText = compactFileSize(unified?.sizeBytes ?? legacy?.sizeBytes);
       metadata.textContent = [
-        (unified?.durationSeconds ?? legacy?.duration_s)
-          ? formatDuration(unified?.durationSeconds ?? legacy?.duration_s ?? 0)
-          : '',
-        `${frameCount} ${textFor(ports, 'upload.videoFrames', 'frames')}`,
+        durationSeconds ? formatDuration(durationSeconds) : '',
+        frameCount > 0 || !videoSizeText
+          ? `${frameCount} ${textFor(ports, 'upload.videoFrames', 'frames')}`
+          : videoSizeText,
         unified
           ? unified.status
-          : (legacy?.transcript
-            ? textFor(ports, 'upload.videoTranscript', 'transcript') : ''),
+          : (legacy?.status
+            || (legacy?.transcript
+              ? textFor(ports, 'upload.videoTranscript', 'transcript') : '')),
       ].filter(Boolean).join(' · ');
       info.append(name, metadata);
       card.append(thumb, info);

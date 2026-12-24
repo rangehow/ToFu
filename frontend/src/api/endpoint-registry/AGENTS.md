@@ -18,7 +18,6 @@ global, permanent response cache, fallback transport or new durable state is
 allowed. The retained `runtime/sections/api.js` binds this registry until its
 last classic caller migrates. Keep generated Orchestration installation intact.
 
-Verify native lifecycle outcomes with `test_frontend_endpoint_registry.py`,
-paired methods/production routes with `test_frontend_api_contract.py`, malformed
-lists with `frontend_api_lists.test.mjs`, transport/recovery with the neighboring
-API suites, then `npm run check:frontend`.
+Verify with `tests/frontend_api_lists.test.mjs`,
+`tests/frontend_api_inventory.test.mjs`, the co-located Vitest API suites
+(`npm run test:unit`), and `npm run check:frontend`.

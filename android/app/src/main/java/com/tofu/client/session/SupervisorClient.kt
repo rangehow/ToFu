@@ -11,7 +11,7 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Client for the host-side supervisor daemon (see supervisor.py), which the app
+ * Client for the host-side supervisor daemon (tofu-manager), which the app
  * uses to START and STOP the Tofu server for a profile's [Profile.projectPath].
  *
  * Reachability: the supervisor sits behind the SAME code-server that proxies

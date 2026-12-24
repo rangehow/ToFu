@@ -7,6 +7,8 @@
  * refresh path. This owner has no DOM, transport, or conversation storage.
  */
 
+import { errorMessage } from '../../api/errors';
+
 export const CONVERSATION_CATALOG_REVISION_BUDGET = 64;
 export const CONVERSATION_CATALOG_REFRESH_DELAY_MS = 150;
 
@@ -38,10 +40,6 @@ function revisionRequest(
     && Number.isSafeInteger(revision) && Number(revision) > 0
     ? { conversationId, revision: Number(revision) }
     : null;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export function createConversationCatalogRevisionGate(

@@ -20,7 +20,7 @@ const response = (data: unknown, status = 200) => new Response(JSON.stringify(st
   { status, headers: { 'content-type': 'application/json' } });
 const frames: FrameRequestCallback[] = [];
 const drain = async () => {
-  for (let i = 0; i < 40; i++) { await Promise.resolve(); for (const frame of frames.splice(0)) frame(0); }
+  for (let i = 0; i < 80; i++) { await Promise.resolve(); for (const frame of frames.splice(0)) frame(0); }
 };
 
 afterEach(() => { vi.unstubAllGlobals(); document.body.replaceChildren(); scene.open = undefined; });
@@ -60,6 +60,10 @@ it.each(['reconnect', 'cancel'] as const)('%s replaces a stranded deliverables r
     await drain();
     expect(world.office()?.people.has(LEAD)).toBe(true);
     scene.open!({ kind: 'person', id: LEAD });
+    await vi.dynamicImportSettled();
+    await vi.waitFor(() => {
+      expect(root.querySelector('[data-section="progress"]')).not.toBeNull();
+    });
     await drain();
     expect(root.querySelector('[data-section="progress"]')?.getAttribute('aria-busy')).toBe('true');
     expect(deliverableRequests).toBe(1);

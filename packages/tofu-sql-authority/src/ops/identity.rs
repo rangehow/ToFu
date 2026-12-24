@@ -1,12 +1,12 @@
-//! `operation_domains/identity.py`: tenant user accounts
-//! (`operations_pkg/_tenant.py`) and bearer credentials
-//! (`operations_pkg/_credentials.py`).
+//! `operation_domains/identity`: tenant user accounts
+//! (`operations_pkg/_tenant`) and bearer credentials
+//! (`operations_pkg/_credentials`).
 
 use serde_json::{json, Map, Value};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::codec;
-use crate::error::{fail, OpResult};
+use crate::error::{fail, OpResult, StorageError};
 use crate::json::{float_value, truthy};
 use crate::params;
 use crate::payload::{char_len, get, integer, number, required_text, Payload};
@@ -16,6 +16,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "tenant.user.create", OperationSpec::command(true, tenant_user_create));
     add(registry, "tenant.user.get", OperationSpec::query(tenant_user_get));
     add(registry, "tenant.user.list", OperationSpec::query(tenant_user_list));
+    add(registry, tofu_contracts::account_patch::ADMIN_USER_PATCH, OperationSpec::command(true, tenant_user_patch));
     add(registry, "tenant.user.set_status", OperationSpec::command(true, tenant_user_set_status));
     add(registry, "tenant.user.set_role", OperationSpec::command(true, tenant_user_set_role));
     add(registry, "tenant.user.authentication", OperationSpec::query(tenant_user_authentication));
@@ -168,7 +169,7 @@ fn tenant_user_status(payload: &Payload, optional: bool) -> OpResult<String> {
     }
 }
 
-/// private port of `operations_pkg/_runs.py::_optional_text`; shared owner: core (runs).
+/// private port of `operations_pkg/_runs::_optional_text`; shared owner: core (runs).
 fn runs_optional_text(payload: &Payload, field: &str, maximum: usize, scope: &str) -> OpResult<String> {
     match payload.get(field) {
         None => Ok(String::new()),
@@ -179,6 +180,29 @@ fn runs_optional_text(payload: &Payload, field: &str, maximum: usize, scope: &st
 
 fn tenant_user_by_id(session: &Session<'_>, user_id: &str) -> OpResult<Option<Row>> {
     session.fetch_one(&format!("SELECT {TENANT_USER_COLUMNS} FROM tenant_users WHERE id = ?"), &params![user_id])
+}
+
+pub(crate) fn require_wallet_owner(session: &Session<'_>, wallet: &str, owner: i64) -> OpResult<()> {
+    require_wallet_owner_with_status(session, wallet, owner, None)
+}
+
+pub(crate) fn require_active_wallet_owner(session: &Session<'_>, wallet: &str, owner: i64) -> OpResult<()> {
+    require_wallet_owner_with_status(session, wallet, owner, Some("active"))
+}
+
+fn require_wallet_owner_with_status(
+    session: &Session<'_>,
+    wallet: &str,
+    owner: i64,
+    status: Option<&str>,
+) -> OpResult<()> {
+    if tenant_user_by_id(session, wallet)?.is_some_and(|row| {
+        row.opt_int("owner_user_id") == Some(owner)
+            && status.is_none_or(|status| row.get("status").as_str() == Some(status))
+    }) {
+        return Ok(());
+    }
+    fail("database_forbidden", "Wallet is outside the configured SQL owner scope")
 }
 
 fn tenant_user_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -220,6 +244,16 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         Some(row) => tenant_user_document(&row),
         None => fail("database_integrity", "Tenant user insert was not visible"),
     }
+}
+
+pub(crate) fn admin_create_user(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let request: tofu_contracts::account_patch::AdminUserCreate =
+        serde_json::from_value(Value::Object(payload.clone()))
+            .map_err(|_| StorageError::protocol("Invalid administrator account creation request"))?;
+    if request.sqlite_actor_owner().is_none() || !active_administrator(session, &request.actor)? {
+        return fail("database_forbidden", "Account creation requires an active administrator");
+    }
+    tenant_user_create(session, payload)
 }
 
 fn tenant_user_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -265,6 +299,141 @@ WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
     Ok(Value::Array(rows.iter().map(tenant_user_document).collect::<OpResult<_>>()?))
 }
 
+fn tenant_user_patch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::account_patch::AccountPatch;
+    let request: AccountPatch = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid administrator account patch"))?;
+    if !request.valid() {
+        return protocol("Invalid administrator account patch");
+    }
+    if matches!(&request.actor, tofu_contracts::account_patch::AccountPatchActor::Credential { tenant_id, .. } if !tenant_id.is_empty())
+    {
+        return fail("database_forbidden", "Account patch is outside the supported tenant");
+    }
+    if !active_administrator(session, &request.actor)? {
+        return fail("database_forbidden", "Account patch requires an active administrator");
+    }
+    let Some(target) = tenant_user_by_id(session, &request.user_id)? else {
+        return Ok(Value::Null);
+    };
+    let target_owner = request.target_owner_user_id as i64;
+    if target.int("owner_user_id")? != target_owner {
+        return fail("database_forbidden", "Account patch target owner changed");
+    }
+    session.execute(
+        "UPDATE tenant_users SET role = COALESCE(?, role), status = COALESCE(?, status) \
+WHERE id = ? AND owner_user_id = ?",
+        &params![request.role.as_deref(), request.status.as_deref(), request.user_id.as_str(), target_owner],
+    )?;
+    let updated = tenant_user_by_id(session, &request.user_id)?
+        .ok_or_else(|| StorageError::new("database_integrity", "Account patch target disappeared"))?;
+    tenant_user_document(&updated)
+}
+
+fn active_administrator(
+    session: &Session<'_>,
+    actor: &tofu_contracts::account_patch::AccountPatchActor,
+) -> OpResult<bool> {
+    Ok(active_administrator_account(session, actor)?.is_some())
+}
+
+fn active_administrator_account(
+    session: &Session<'_>,
+    actor: &tofu_contracts::account_patch::AccountPatchActor,
+) -> OpResult<Option<String>> {
+    use tofu_contracts::account_patch::AccountPatchActor;
+    let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = actor else {
+        return Ok(None);
+    };
+    if !tenant_id.is_empty() {
+        return Ok(None);
+    }
+    let owner_user_id = *owner_user_id as i64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| StorageError::new("database_integrity", "Invalid account authority clock"))?
+        .as_secs_f64();
+    let actor = session.fetch_one(
+        "SELECT account_user_id, scopes FROM auth_credentials \
+WHERE id = ? AND owner_user_id = ? AND tenant_id = ? AND disabled = 0 \
+AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        &params![credential_id.as_str(), owner_user_id, tenant_id.as_str(), now],
+    )?;
+    let Some(actor) = actor else {
+        return Ok(None);
+    };
+    let scopes = codec::load(actor.require("scopes")?)?;
+    let account_user_id = actor.text("account_user_id");
+    if scopes.as_array().is_some_and(|scopes| scopes.iter().any(|scope| scope == "admin"))
+        && (account_user_id.is_empty() || !account_rejected(session, &account_user_id, owner_user_id)?)
+    {
+        return Ok(Some(account_user_id));
+    }
+    Ok(None)
+}
+
+pub(crate) fn operator_key_mutation(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::account_patch::OperatorKeyMutation;
+
+    let request: OperatorKeyMutation = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid administrator key request"))?;
+    if request.sqlite_actor_owner(operation).is_none() {
+        return fail("database_forbidden", "Administrator key request escaped the configured SQLite scope");
+    }
+    let Some(account) = active_administrator_account(session, &request.actor)? else {
+        return fail("database_forbidden", "Key management requires an active administrator");
+    };
+    let key = &request.operator_key;
+    match operation {
+        "credential.create" => {
+            if get(key, "account_user_id").as_str() != Some(account.as_str()) {
+                return fail("database_forbidden", "Key account must match the administrator credential");
+            }
+            credential_create(session, key)
+        }
+        "credential.update" => {
+            if let Some(requested) = get(key, "updates").get("scopes") {
+                let current = credential_get(session, key)?;
+                if current.is_null() {
+                    return Ok(Value::Null);
+                }
+                let current_scopes = scopes(&current["scopes"])?;
+                let requested_scopes = scopes(requested)?;
+                let admin = |scopes: &[String]| scopes.iter().any(|scope| scope == "admin");
+                if requested_scopes.is_empty() || admin(&current_scopes) != admin(&requested_scopes) {
+                    return fail("database_forbidden", "Key update must preserve the current administrator tier");
+                }
+            }
+            credential_update(session, key)
+        }
+        _ => protocol("Invalid administrator key operation"),
+    }
+}
+
+pub(crate) fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::account_patch::AdminUserKeyMint;
+    let request: AdminUserKeyMint = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid administrator user key request"))?;
+    if request.sqlite_actor_owner().is_none() || !active_administrator(session, &request.actor)? {
+        return fail("database_forbidden", "User key issuance requires an active administrator");
+    }
+
+    let Some(target) = tenant_user_by_id(session, &request.credential.account_user_id)? else {
+        return Ok(Value::Null);
+    };
+    if u64::try_from(target.int("owner_user_id")?).ok() != Some(request.target_owner_user_id) {
+        return fail("database_forbidden", "User key target owner changed");
+    }
+    let Value::Object(mut key) =
+        serde_json::to_value(request.credential).map_err(|_| StorageError::protocol("Invalid user key"))?
+    else {
+        return Err(StorageError::protocol("Invalid user key").into());
+    };
+    key.insert("owner_user_id".into(), json!(request.target_owner_user_id));
+    key.insert("metadata".into(), json!({"origin":"admin_mint","email":target.text("email")}));
+    credential_create(session, &key)
+}
+
 fn tenant_user_set_status(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = required_text(payload, "user_id", 256)?;
     let status = tenant_user_status(payload, false)?;
@@ -293,15 +462,57 @@ fn tenant_user_set_role(session: &Session<'_>, payload: &Payload) -> OpResult<Va
 
 fn tenant_user_authentication(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let email = py_strip(&required_text(payload, "email", 320)?).to_lowercase();
+    let owner = if payload.get(tofu_contracts::password_session::LOOKUP_SCOPE_FIELD) == Some(&Value::Bool(true)) {
+        Some(integer(payload, "user_id", None, Some(1), None)?)
+    } else {
+        None
+    };
     let row = session.fetch_one(
-        &format!("SELECT {TENANT_USER_COLUMNS}, password_hash FROM tenant_users WHERE email = ?"),
-        &params![email],
+        &format!("SELECT {TENANT_USER_COLUMNS}, password_hash FROM tenant_users WHERE email = ? AND (? IS NULL OR owner_user_id = ?)"),
+        &params![email, owner, owner],
     )?;
     let Some(row) = row else { return Ok(Value::Null) };
     Ok(json!({
         "user": tenant_user_document(&row)?,
         "password_hash": or_empty(&row, "password_hash")?,
     }))
+}
+
+pub(crate) fn mint_password_session(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use sha2::{Digest, Sha256};
+    use tofu_contracts::password_session::{scopes, PasswordSessionMint};
+    let mint: PasswordSessionMint = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid password session request"))?;
+    if !mint.valid() {
+        return protocol("Invalid password session request");
+    }
+    let owner = mint.owner_user_id as i64;
+    let account_id = mint.account_user_id.as_str();
+    let account = session.fetch_one(
+        "SELECT email, role, password_hash FROM tenant_users WHERE id = ? AND owner_user_id = ? AND status = 'active'",
+        &params![account_id, owner],
+    )?;
+    let Some(account) = account else {
+        return Ok(Value::Null);
+    };
+    let password_hash = account.text("password_hash");
+    let observed_digest = format!("{:x}", Sha256::digest(password_hash));
+    if account.text("role") != mint.role || observed_digest != mint.password_record_digest {
+        return Ok(Value::Null);
+    }
+    let email = account.text("email");
+    let key = json!({
+        "owner_user_id":owner,"account_user_id":account_id,"credential_id":mint.credential_id,
+        "name":format!("session:{email}"),"prefix":mint.prefix,"secret_hash":mint.secret_hash,
+        "scopes":scopes(&mint.role, mint.model_relay),"rate_limit_rpm":60,"rate_limit_tpd":0,
+        "created_at":mint.created_at,"metadata":{"origin":"login","email":email},
+    });
+    let created = credential_create(session, key.as_object().expect("password session credential object"))?;
+    session.execute(
+        "UPDATE tenant_users SET last_login_at = MAX(last_login_at, ?) WHERE id = ? AND owner_user_id = ?",
+        &params![mint.created_at as i64, account_id, owner],
+    )?;
+    Ok(created)
 }
 
 fn tenant_user_record_login(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -318,7 +529,7 @@ const CREDENTIAL_COLUMNS: &str = "id, owner_user_id, account_user_id, tenant_id,
 rate_limit_rpm, rate_limit_tpd, created_at, last_used_at, expires_at, \
 disabled, revoked_at, metadata";
 
-/// `_credentials.py::_optional_text`.
+/// `_credentials::_optional_text`.
 fn optional_text(payload: &Payload, key: &str, maximum: usize) -> OpResult<String> {
     match payload.get(key) {
         None => Ok(String::new()),
@@ -401,7 +612,7 @@ fn account_rejected(session: &Session<'_>, account_user_id: &str, owner_user_id:
     })
 }
 
-fn credential_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn credential_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let credential_id = required_text(payload, "credential_id", 128)?;
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let account_user_id = optional_text(payload, "account_user_id", 256)?;
@@ -501,14 +712,22 @@ ORDER BY created_at DESC, id DESC"
     Ok(Value::Array(rows.iter().map(credential_document).collect::<OpResult<_>>()?))
 }
 
-fn credential_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn credential_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    credential_get_for_boundary(session, payload, false)
+}
+
+pub(super) fn credential_get_for_boundary(
+    session: &Session<'_>,
+    payload: &Payload,
+    include_revoked: bool,
+) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let credential_id = required_text(payload, "credential_id", 128)?;
+    let filter = if include_revoked { "" } else { " AND revoked_at IS NULL" };
     let row = session.fetch_one(
         &format!(
             "SELECT {CREDENTIAL_COLUMNS} FROM auth_credentials \
-WHERE id = ? AND owner_user_id = ? AND tenant_id = ? \
-AND revoked_at IS NULL"
+WHERE id = ? AND owner_user_id = ? AND tenant_id = ?{filter}"
         ),
         &params![credential_id, owner_user_id, tenant_id],
     )?;
@@ -653,7 +872,7 @@ fn credential_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     credential_get(session, payload)
 }
 
-fn credential_revoke(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn credential_revoke(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let credential_id = required_text(payload, "credential_id", 128)?;
     let row = session.fetch_one(

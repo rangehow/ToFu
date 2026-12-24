@@ -1,0 +1,1258 @@
+//! Resident-engine owner-scoped paid media generation adapter
+//! (`generate_image`, `generate_video`, `generate_music`, `generate_audio_stem`,
+//! `generate_speech`).
+//!
+//! Routes ALL five multimodal agent tools through the single-authority `28.0`
+//! `tofu_media_studio::generation::adapters` protocol engine, multi-subscription
+//! / companion-credit overflow (`StorageProviderResolver::resolve_media_candidates`),
+//! and crash-consistent `GenerationStore` persistence (so creations from
+//! `tofu-engine serve` automatically appear in Media Studio Gallery).
+
+#![forbid(unsafe_code)]
+
+use std::ffi::OsStr;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::generated_media_generation::{
+    MediaAsset, MediaGenerationJob, MediaGenerationStatus, MediaModality, MediaQuotaStatus,
+    SubscriptionSource, SubscriptionSourceKind,
+};
+use tofu_media_studio::generation::adapters::{
+    adapter_for, AdapterContext, AdapterPollOutcome, AdapterSubmitOutcome, GenerationSubmitInput,
+    PreparedHttpRequest, ResolvedMediaInputs,
+};
+use tofu_media_studio::generation::state_machine::{
+    next_generation_id, sniff_media_mime_ext, GenerationStore,
+};
+use tofu_media_studio::motion::cinema::{
+    resolve_binary,
+    score::{stitch_narration_segments, NarrationSegmentInput},
+};
+use tofu_model_routing::media_capabilities::{detect_provider_adapter, execution_protocol_for};
+use tofu_storage_client::StorageV2Client;
+
+use crate::engine::cancel::CancelToken;
+use crate::engine::oauth::OAuthTokenManager;
+use crate::engine::provider_routing::{ResolvedProviderRoute, StorageProviderResolver};
+
+use super::web::{http_fetch, WebToolConfig};
+use super::MediaGenTool;
+
+const TASK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const VIDEO_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const AUDIO_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
+// mirrors packages/tofu-front-rs/host/src/routes/media_generations.rs:92
+const MAX_MEDIA_ASSET_BYTES: usize = 128 * 1024 * 1024;
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn data_dir_from_config_dir(config_dir: &Path) -> PathBuf {
+    if config_dir.file_name() == Some(OsStr::new("config")) {
+        config_dir.parent().unwrap_or(config_dir).to_path_buf()
+    } else {
+        config_dir.to_path_buf()
+    }
+}
+
+pub(super) fn ensure_regular_file_nofollow(
+    path: &Path,
+    label: &str,
+) -> Result<std::fs::Metadata, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{label} not found: {}", path.display())
+        } else {
+            format!("failed to read {label} '{}': {e}", path.display())
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} must not be a symlink: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(meta)
+}
+
+pub(super) fn open_regular_file_nofollow(
+    path: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    ensure_regular_file_nofollow(path, label)?;
+    tofu_bytes_util::fs_safe::open_regular_nofollow_with_meta(path).map_err(|e| {
+        if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&e) {
+            format!("{label} must not be a symlink: {}", path.display())
+        } else if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&e) {
+            format!("{label} must be a regular file: {}", path.display())
+        } else if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{label} not found: {}", path.display())
+        } else {
+            format!("failed to read {label} '{}': {e}", path.display())
+        }
+    })
+}
+
+fn file_to_data_uri(path: &Path) -> Result<String, String> {
+    file_to_data_uri_with_limit(path, MAX_MEDIA_ASSET_BYTES)
+}
+
+fn file_to_data_uri_with_limit(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let (file, meta) = open_regular_file_nofollow(path, "media input")?;
+    let limit = max_bytes as u64;
+    if meta.len() > limit {
+        return Err(format!(
+            "media input '{}' exceeds maximum size of {} bytes (got {} bytes)",
+            path.display(),
+            max_bytes,
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read media input '{}': {e}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "media input '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let (mime, _) = sniff_media_mime_ext(&bytes, MediaModality::Image, None);
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
+fn resolve_media_input_uri(raw: &str) -> Result<String, String> {
+    if raw.starts_with("data:") || raw.starts_with("http://") || raw.starts_with("https://") {
+        Ok(raw.to_owned())
+    } else {
+        file_to_data_uri(Path::new(raw))
+    }
+}
+
+fn cfg_for_media(base: &WebToolConfig, timeout_s: u64, max_bytes: usize) -> WebToolConfig {
+    let mut cfg = base.clone();
+    cfg.timeout = Duration::from_secs(timeout_s);
+    cfg.max_body_bytes = max_bytes;
+    cfg
+}
+
+fn get_bytes_sync(
+    base_cfg: &WebToolConfig,
+    url: &str,
+    headers: &[(String, String)],
+    timeout_s: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let cfg = cfg_for_media(base_cfg, timeout_s, max_bytes);
+    let cancel = CancelToken::new();
+    let resp = http_fetch(&cfg, "GET", url, headers, None, false, &cancel)
+        .map_err(|e| format!("media provider GET failed: {e:?}"))?;
+    if resp.status / 100 != 2 {
+        let preview = String::from_utf8_lossy(&resp.body);
+        let snippet: String = preview.chars().take(400).collect();
+        return Err(format!(
+            "media GET returned HTTP {}: {}",
+            resp.status, snippet
+        ));
+    }
+    Ok(resp.body)
+}
+
+fn is_overflowable_http_status(status: u16, body: &[u8]) -> bool {
+    match status {
+        401 | 402 | 429 | 502 | 503 | 504 => true,
+        403 => {
+            let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+            lower.contains("quota")
+                || lower.contains("credit")
+                || lower.contains("balance")
+                || lower.contains("rate limit")
+                || lower.contains("insufficient")
+        }
+        _ => false,
+    }
+}
+
+fn is_loopback_base(base_url: &str) -> bool {
+    tofu_contracts::net::is_loopback_url(base_url)
+}
+
+struct UnifiedAttemptOutput {
+    route: ResolvedProviderRoute,
+    bytes: Vec<u8>,
+    mime: String,
+    duration_s: Option<f64>,
+    cost_usd: Option<f64>,
+    task_id: Option<String>,
+}
+
+enum SingleAttemptResult {
+    Ok(Box<UnifiedAttemptOutput>),
+    Overflow(String),
+    Fatal(String),
+}
+
+/// Execute any multimodal generation modality (`image`, `video`, `music`,
+/// `speech`) through the single-authority `tofu-media-studio::generation::adapters`
+/// engine over `web::http_fetch`, unlocking all 12 provider protocols (OpenAI,
+/// Google Gemini/Imagen/Veo/Lyria/TTS, MiniMax, DashScope, Volcengine Ark,
+/// Kling, Runway, PixVerse, xAI, Suno, OpenRouter).
+fn execute_unified_adapter_single(
+    web_cfg: &WebToolConfig,
+    route: &ResolvedProviderRoute,
+    modality: MediaModality,
+    prompt: &str,
+    params: &Map<String, Value>,
+    inputs: &ResolvedMediaInputs,
+    max_download_bytes: usize,
+) -> SingleAttemptResult {
+    let adapter_kind = detect_provider_adapter(
+        &route.base_url,
+        &route.wire_model_id,
+        &route.provider_id,
+        &route.creator_id,
+    );
+    let adapter = adapter_for(adapter_kind);
+    let ctx = AdapterContext {
+        base_url: route.base_url.clone(),
+        wire_model_id: route.wire_model_id.clone(),
+        provider_id: route.provider_id.clone(),
+        api_key: route.api_key.clone(),
+        use_oauth_bearer: route.oauth_bearer,
+        extra_headers: route.extra_headers.clone(),
+    };
+    let input = GenerationSubmitInput {
+        modality,
+        prompt: prompt.to_owned(),
+        params: params.clone(),
+        inputs: inputs.clone(),
+    };
+    let send_req = |req: &PreparedHttpRequest,
+                    timeout_s: u64,
+                    max_bytes: usize|
+     -> Result<(u16, Vec<u8>), String> {
+        let cfg = cfg_for_media(web_cfg, timeout_s, max_bytes);
+        let cancel = CancelToken::new();
+        let resp = http_fetch(
+            &cfg,
+            req.method,
+            &req.url,
+            &req.headers,
+            req.body.as_deref(),
+            false,
+            &cancel,
+        )
+        .map_err(|e| format!("media provider {} failed: {e:?}", req.method))?;
+        Ok((resp.status, resp.body))
+    };
+
+    let submit_req = match adapter.prepare_submit(&ctx, &input) {
+        Ok(r) => r,
+        Err(e) => return SingleAttemptResult::Fatal(e),
+    };
+    let (status, body) = match send_req(&submit_req, 180, max_download_bytes) {
+        Ok(r) => r,
+        Err(e) => return SingleAttemptResult::Overflow(e),
+    };
+    if is_overflowable_http_status(status, &body) {
+        let preview = String::from_utf8_lossy(&body);
+        let snippet: String = preview.chars().take(240).collect();
+        return SingleAttemptResult::Overflow(format!(
+            "provider '{}' returned HTTP {status}: {snippet}",
+            route.provider_id
+        ));
+    }
+    let outcome = match adapter.parse_submit(&ctx, &input, status, &body) {
+        Ok(o) => o,
+        Err(e) => return SingleAttemptResult::Fatal(e),
+    };
+
+    let (raw_bytes, mime_hint, duration_s, cost_usd, task_id) = match outcome {
+        AdapterSubmitOutcome::ImmediateAssets {
+            assets,
+            provider_task_id,
+            cost_usd,
+        } => {
+            let Some(first) = assets.into_iter().next() else {
+                return SingleAttemptResult::Fatal("provider returned no media asset".to_owned());
+            };
+            (
+                first.bytes,
+                first.mime_hint,
+                first.duration_s,
+                cost_usd,
+                provider_task_id,
+            )
+        }
+        AdapterSubmitOutcome::ImmediateUrls {
+            urls,
+            provider_task_id,
+            cost_usd,
+        } => {
+            let Some(first) = urls.into_iter().next() else {
+                return SingleAttemptResult::Fatal("provider returned no media URL".to_owned());
+            };
+            let bytes = match get_bytes_sync(
+                web_cfg,
+                &first.url,
+                &first.headers,
+                180,
+                max_download_bytes,
+            ) {
+                Ok(b) => b,
+                Err(e) => return SingleAttemptResult::Fatal(e),
+            };
+            (
+                bytes,
+                first.mime_hint,
+                first.duration_s,
+                cost_usd,
+                provider_task_id,
+            )
+        }
+        AdapterSubmitOutcome::AsyncJob {
+            provider_task_id,
+            mut poll_request,
+            ..
+        } => {
+            let started = Instant::now();
+            let mut expecting_followup = false;
+            loop {
+                if started.elapsed() > Duration::from_secs(30 * 60) {
+                    return SingleAttemptResult::Fatal(format!(
+                        "async media task '{provider_task_id}' timed out before settling"
+                    ));
+                }
+                if !expecting_followup {
+                    let delay = if is_loopback_base(&ctx.base_url) {
+                        Duration::from_millis(25)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    thread::sleep(delay);
+                }
+                let (p_status, p_body) = match send_req(&poll_request, 60, TASK_RESPONSE_BYTES) {
+                    Ok(r) => r,
+                    Err(e) => return SingleAttemptResult::Fatal(e),
+                };
+                let parsed = if expecting_followup {
+                    expecting_followup = false;
+                    adapter.parse_followup(&ctx, modality, p_status, &p_body)
+                } else {
+                    adapter.parse_poll(&ctx, modality, &provider_task_id, p_status, &p_body)
+                };
+                let poll_outcome = match parsed {
+                    Ok(o) => o,
+                    Err(e) => return SingleAttemptResult::Fatal(e),
+                };
+                match poll_outcome {
+                    AdapterPollOutcome::Pending { next_poll, .. } => {
+                        if let Some(np) = next_poll {
+                            poll_request = np;
+                        }
+                    }
+                    AdapterPollOutcome::FollowUpFetch { next_request, .. } => {
+                        poll_request = next_request;
+                        expecting_followup = true;
+                    }
+                    AdapterPollOutcome::ReadyAssets { assets, cost_usd } => {
+                        let Some(first) = assets.into_iter().next() else {
+                            return SingleAttemptResult::Fatal(
+                                "async media task produced no assets".to_owned(),
+                            );
+                        };
+                        break (
+                            first.bytes,
+                            first.mime_hint,
+                            first.duration_s,
+                            cost_usd,
+                            Some(provider_task_id),
+                        );
+                    }
+                    AdapterPollOutcome::ReadyUrls { urls, cost_usd } => {
+                        let Some(first) = urls.into_iter().next() else {
+                            return SingleAttemptResult::Fatal(
+                                "async media task produced no URLs".to_owned(),
+                            );
+                        };
+                        let bytes = match get_bytes_sync(
+                            web_cfg,
+                            &first.url,
+                            &first.headers,
+                            180,
+                            max_download_bytes,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => return SingleAttemptResult::Fatal(e),
+                        };
+                        break (
+                            bytes,
+                            first.mime_hint,
+                            first.duration_s,
+                            cost_usd,
+                            Some(provider_task_id),
+                        );
+                    }
+                    AdapterPollOutcome::Failed { message, .. } => {
+                        return SingleAttemptResult::Fatal(message);
+                    }
+                }
+            }
+        }
+    };
+
+    let (mime, _) = sniff_media_mime_ext(&raw_bytes, modality, mime_hint.as_deref());
+    SingleAttemptResult::Ok(Box::new(UnifiedAttemptOutput {
+        route: route.clone(),
+        bytes: raw_bytes,
+        mime: mime.to_owned(),
+        duration_s,
+        cost_usd,
+        task_id,
+    }))
+}
+
+fn execute_with_candidate_overflow(
+    web_cfg: &WebToolConfig,
+    candidates: &[ResolvedProviderRoute],
+    modality: MediaModality,
+    prompt: &str,
+    params: &Map<String, Value>,
+    inputs: &ResolvedMediaInputs,
+    max_download_bytes: usize,
+) -> Result<UnifiedAttemptOutput, String> {
+    let mut last_err = String::from("no candidate media provider succeeded");
+    for (idx, route) in candidates.iter().enumerate() {
+        let is_last = idx + 1 >= candidates.len();
+        match execute_unified_adapter_single(
+            web_cfg,
+            route,
+            modality,
+            prompt,
+            params,
+            inputs,
+            max_download_bytes,
+        ) {
+            SingleAttemptResult::Ok(out) => return Ok(*out),
+            SingleAttemptResult::Overflow(msg) => {
+                last_err = msg;
+                if is_last {
+                    return Err(last_err);
+                }
+            }
+            SingleAttemptResult::Fatal(msg) => {
+                return Err(msg);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn persist_settled_engine_job(
+    data_dir: &Path,
+    owner_user_id: u64,
+    tenant_id: &str,
+    conversation_id: Option<String>,
+    modality: MediaModality,
+    prompt: &str,
+    params: Map<String, Value>,
+    out: &UnifiedAttemptOutput,
+) -> Option<(String, MediaAsset)> {
+    let owner = i64::try_from(owner_user_id).ok()?;
+    let store = GenerationStore::open(data_dir);
+    let now_ms = now_millis();
+    let generation_id = next_generation_id(now_ms);
+    let asset = store
+        .save_asset(
+            owner,
+            &generation_id,
+            modality,
+            &out.bytes,
+            Some(&out.mime),
+            out.duration_s,
+            now_ms,
+        )
+        .ok()?;
+    let adapter = detect_provider_adapter(
+        &out.route.base_url,
+        &out.route.wire_model_id,
+        &out.route.provider_id,
+        &out.route.creator_id,
+    );
+    let source_kind = if out.route.provider_id.starts_with("oauth_") || out.route.oauth_bearer {
+        SubscriptionSourceKind::Oauth
+    } else if out.route.provider_id.starts_with("sub_credit_") {
+        SubscriptionSourceKind::ApiCredit
+    } else if out.route.keyless_local {
+        SubscriptionSourceKind::Local
+    } else {
+        SubscriptionSourceKind::ApiKey
+    };
+    let job = MediaGenerationJob {
+        generation_id: generation_id.clone(),
+        owner_user_id: owner,
+        tenant_id: tenant_id.to_owned(),
+        conversation_id,
+        modality,
+        status: MediaGenerationStatus::Ready,
+        progress_percent: Some(100),
+        stage_message: Some("已完成".to_owned()),
+        prompt: prompt.to_owned(),
+        model_id: out.route.logical_model_id.clone(),
+        creator_id: out.route.creator_id.clone(),
+        wire_model_id: out.route.wire_model_id.clone(),
+        provider_id: out.route.provider_id.clone(),
+        provider_name: out.route.provider_id.clone(),
+        provider_adapter: adapter,
+        execution_protocol: execution_protocol_for(modality, adapter, None),
+        subscription_source: SubscriptionSource {
+            source_kind,
+            provider_id: out.route.provider_id.clone(),
+            provider_name: out.route.provider_id.clone(),
+            subscription_id: (!out.route.subscription_provider.is_empty())
+                .then(|| out.route.subscription_provider.clone()),
+            credential_id: (!out.route.credential_id.is_empty())
+                .then(|| out.route.credential_id.clone()),
+            account_id: (!out.route.account_id.is_empty()).then(|| out.route.account_id.clone()),
+            account_alias: (!out.route.account_label.is_empty())
+                .then(|| out.route.account_label.clone()),
+            channel_tier: if out.route.provider_id.starts_with("sub_credit_") {
+                1
+            } else {
+                0
+            },
+            quota_status: MediaQuotaStatus::Unknown,
+            quota_remaining_percent: None,
+            overflow_available: false,
+            unlocked_modalities: vec![modality],
+        },
+        params,
+        input_refs: Vec::new(),
+        provider_task_id: out.task_id.clone(),
+        assets: vec![asset.clone()],
+        revised_prompt: None,
+        response_text: None,
+        pricing_estimate: None,
+        actual_cost_usd: out.cost_usd,
+        currency: Some("USD".to_owned()),
+        error: None,
+        error_code: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        started_at_ms: Some(now_ms),
+        finished_at_ms: Some(now_ms),
+    };
+    let _ = store.save_job(&job);
+    if let Some(cost) = out.cost_usd {
+        let _ = store.record_ledger_spend(&job, cost);
+    }
+    Some((generation_id, asset))
+}
+
+fn resolve_candidates_for_caps(
+    resolver: &StorageProviderResolver,
+    owner_user_id: u64,
+    tenant_id: &str,
+    caps: &[&str],
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+) -> Result<Vec<ResolvedProviderRoute>, String> {
+    let mut last_err = None;
+    for cap in caps {
+        match resolver.resolve_media_candidates(
+            owner_user_id,
+            tenant_id,
+            cap,
+            requested_model,
+            preferred_provider,
+        ) {
+            Ok(cands) if !cands.is_empty() => return Ok(cands),
+            Ok(_) => {}
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        format!(
+            "no provider configured for owner supporting capability '{}'",
+            caps.first().copied().unwrap_or("media")
+        )
+    }))
+}
+
+fn generate_single_modality_sync(
+    resolver: &StorageProviderResolver,
+    data_dir: &Path,
+    web_cfg: &WebToolConfig,
+    owner_user_id: u64,
+    tenant_id: &str,
+    tool_name: &str,
+    modality: MediaModality,
+    caps: &[&str],
+    max_download_bytes: usize,
+    args: &Value,
+) -> Result<Value, String> {
+    let prompt = args
+        .get("prompt")
+        .or_else(|| args.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{tool_name} requires a non-empty 'prompt'"))?;
+
+    let requested_model = args
+        .get("model_id")
+        .or_else(|| args.get("model"))
+        .and_then(Value::as_str);
+    let preferred_provider = args
+        .get("provider_id")
+        .or_else(|| args.get("creator_id"))
+        .and_then(Value::as_str);
+    let conversation_id = args
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let candidates = resolve_candidates_for_caps(
+        resolver,
+        owner_user_id,
+        tenant_id,
+        caps,
+        requested_model,
+        preferred_provider,
+    )?;
+
+    let mut ref_uris = Vec::new();
+    if let Some(refs) = args.get("reference_images").and_then(Value::as_array) {
+        for r in refs {
+            if let Some(raw) = r.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                ref_uris.push(resolve_media_input_uri(raw)?);
+            }
+        }
+    }
+    let first_frame_uri = match args
+        .get("first_frame_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(resolve_media_input_uri(raw)?),
+        None => None,
+    };
+    let last_frame_uri = match args
+        .get("last_frame_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(resolve_media_input_uri(raw)?),
+        None => None,
+    };
+
+    let mut params = Map::new();
+    for key in [
+        "aspect_ratio",
+        "resolution",
+        "size",
+        "quality",
+        "n",
+        "count",
+        "seed",
+        "duration_s",
+        "duration_seconds",
+        "generate_audio",
+        "lyrics",
+        "instrumental",
+        "style",
+        "format",
+    ] {
+        if let Some(v) = args.get(key) {
+            if !v.is_null() {
+                let target_key = if key == "duration_seconds" {
+                    "duration_s"
+                } else {
+                    key
+                };
+                params.insert(target_key.to_owned(), v.clone());
+            }
+        }
+    }
+    if tool_name == "generate_audio_stem" && !params.contains_key("instrumental") {
+        params.insert("instrumental".into(), Value::Bool(true));
+    }
+
+    let inputs = ResolvedMediaInputs {
+        reference_image_uris: ref_uris,
+        first_frame_uri: first_frame_uri.clone(),
+        last_frame_uri,
+        ..Default::default()
+    };
+    let out = execute_with_candidate_overflow(
+        web_cfg,
+        &candidates,
+        modality,
+        prompt,
+        &params,
+        &inputs,
+        max_download_bytes,
+    )?;
+
+    let persisted = persist_settled_engine_job(
+        data_dir,
+        owner_user_id,
+        tenant_id,
+        conversation_id,
+        modality,
+        prompt,
+        params,
+        &out,
+    );
+
+    let out_path_str = if let Some(raw) = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let out_path = PathBuf::from(raw);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create output dir for {tool_name}: {e}"))?;
+        }
+        std::fs::write(&out_path, &out.bytes)
+            .map_err(|e| format!("failed to write {tool_name} output: {e}"))?;
+        Some(out_path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let mut receipt = Map::new();
+    receipt.insert("ok".into(), Value::Bool(true));
+    receipt.insert("modality".into(), json!(modality.as_str()));
+    receipt.insert("provider".into(), json!(out.route.provider_id));
+    receipt.insert("model".into(), json!(out.route.logical_model_id));
+    receipt.insert("wire_model".into(), json!(out.route.wire_model_id));
+    receipt.insert("bytes".into(), json!(out.bytes.len()));
+    receipt.insert("mime".into(), json!(out.mime));
+    receipt.insert("prompt".into(), json!(prompt));
+    receipt.insert("request_id".into(), json!(out.task_id));
+    if let Some(p) = out_path_str {
+        receipt.insert("output_path".into(), json!(p));
+    }
+    if let Some(d) = out.duration_s {
+        receipt.insert("duration_s".into(), json!(d));
+    }
+    if let Some(c) = out.cost_usd {
+        receipt.insert("cost_usd".into(), json!(c));
+    }
+    if let Some((gen_id, asset)) = persisted {
+        receipt.insert("generation_id".into(), json!(gen_id));
+        receipt.insert("asset_id".into(), json!(asset.asset_id));
+        receipt.insert("asset_url".into(), json!(asset.asset_url));
+    }
+    if modality == MediaModality::Video {
+        receipt.insert(
+            "mode".into(),
+            json!(if first_frame_uri.is_some() {
+                "i2v"
+            } else {
+                "t2v"
+            }),
+        );
+        receipt.insert(
+            "generate_audio".into(),
+            json!(args
+                .get("generate_audio")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)),
+        );
+    }
+    Ok(Value::Object(receipt))
+}
+
+fn generate_speech_sync(
+    resolver: &StorageProviderResolver,
+    data_dir: &Path,
+    web_cfg: &WebToolConfig,
+    owner_user_id: u64,
+    tenant_id: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let requested_model = args
+        .get("model_id")
+        .or_else(|| args.get("model"))
+        .and_then(Value::as_str);
+    let preferred_provider = args
+        .get("provider_id")
+        .or_else(|| args.get("creator_id"))
+        .and_then(Value::as_str);
+    let conversation_id = args
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let candidates = resolve_candidates_for_caps(
+        resolver,
+        owner_user_id,
+        tenant_id,
+        &["tts", "audio_speech", "speech"],
+        requested_model,
+        preferred_provider,
+    )
+    .map_err(|_| {
+        "no TTS / speech provider configured for owner (configure a model with capability 'tts' in ToFu Settings)".to_owned()
+    })?;
+    let primary = &candidates[0];
+
+    let default_voice = args.get("voice").and_then(Value::as_str).unwrap_or("");
+    let default_speed = args.get("speed").and_then(Value::as_f64);
+    let default_instructions = args.get("instructions").and_then(Value::as_str);
+    let default_format = args.get("format").and_then(Value::as_str);
+    let default_pause = args
+        .get("pause_after_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.35);
+
+    struct SegReq {
+        id: String,
+        text: String,
+        voice: String,
+        speed: Option<f64>,
+        instructions: Option<String>,
+        pause_after_s: f64,
+    }
+
+    let mut seg_reqs: Vec<SegReq> = Vec::new();
+    if let Some(arr) = args.get("segments").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let text = item
+                .get("text")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("seg-{:02}", idx + 1));
+            let voice = item
+                .get("voice")
+                .and_then(Value::as_str)
+                .unwrap_or(default_voice)
+                .to_owned();
+            let speed = item.get("speed").and_then(Value::as_f64).or(default_speed);
+            let instructions = item
+                .get("instructions")
+                .and_then(Value::as_str)
+                .or(default_instructions)
+                .map(str::to_owned);
+            let pause_after_s = item.get("pause_after_s").and_then(Value::as_f64).unwrap_or(
+                if idx + 1 == arr.len() {
+                    0.2
+                } else {
+                    default_pause
+                },
+            );
+            seg_reqs.push(SegReq {
+                id,
+                text: text.to_owned(),
+                voice,
+                speed,
+                instructions,
+                pause_after_s,
+            });
+        }
+    } else if let Some(text) = args
+        .get("text")
+        .or_else(|| args.get("prompt"))
+        .or_else(|| args.get("input"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        seg_reqs.push(SegReq {
+            id: "seg-01".to_owned(),
+            text: text.to_owned(),
+            voice: default_voice.to_owned(),
+            speed: default_speed,
+            instructions: default_instructions.map(str::to_owned),
+            pause_after_s: args
+                .get("pause_after_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.2),
+        });
+    }
+
+    if seg_reqs.is_empty() {
+        return Err("generate_speech requires non-empty 'text' or 'segments'".to_string());
+    }
+
+    let out_str = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "generate_speech requires 'output_path'".to_string())?;
+    let out_path = PathBuf::from(out_str);
+    let out_dir = out_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let cache_dir = out_dir.join(".tts_cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+
+    let mut stitched_inputs: Vec<NarrationSegmentInput> = Vec::with_capacity(seg_reqs.len());
+    let mut cache_hits = 0usize;
+    let mut last_out: Option<UnifiedAttemptOutput> = None;
+    let mut last_persisted: Option<(String, MediaAsset)> = None;
+    let empty_inputs = ResolvedMediaInputs::default();
+
+    for seg in &seg_reqs {
+        let mut h = Sha256::new();
+        h.update(primary.provider_id.as_bytes());
+        h.update(b"\0");
+        h.update(primary.wire_model_id.as_bytes());
+        h.update(b"\0");
+        h.update(seg.voice.as_bytes());
+        h.update(b"\0");
+        h.update(format!("{:.3}", seg.speed.unwrap_or(1.0)).as_bytes());
+        h.update(b"\0");
+        h.update(seg.instructions.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        h.update(seg.text.as_bytes());
+        let key = hex::encode(&h.finalize()[..12]);
+
+        let cached_wav = cache_dir.join(format!("{key}.wav"));
+        let cached_mp3 = cache_dir.join(format!("{key}.mp3"));
+        let seg_path = if cached_wav.is_file() {
+            cache_hits += 1;
+            cached_wav
+        } else if cached_mp3.is_file() {
+            cache_hits += 1;
+            cached_mp3
+        } else {
+            let mut params = Map::new();
+            if !seg.voice.is_empty() {
+                params.insert("voice".into(), json!(seg.voice));
+            }
+            if let Some(sp) = seg.speed {
+                params.insert("speed".into(), json!(sp));
+            }
+            if let Some(inst) = seg.instructions.as_deref() {
+                params.insert("instructions".into(), json!(inst));
+            }
+            if let Some(fmt) = default_format {
+                params.insert("format".into(), json!(fmt));
+            }
+            let out = execute_with_candidate_overflow(
+                web_cfg,
+                &candidates,
+                MediaModality::Speech,
+                &seg.text,
+                &params,
+                &empty_inputs,
+                AUDIO_RESPONSE_BYTES,
+            )?;
+            let persisted = persist_settled_engine_job(
+                data_dir,
+                owner_user_id,
+                tenant_id,
+                conversation_id.clone(),
+                MediaModality::Speech,
+                &seg.text,
+                params,
+                &out,
+            );
+            let (_, ext_with_dot) =
+                sniff_media_mime_ext(&out.bytes, MediaModality::Speech, Some(&out.mime));
+            let ext = ext_with_dot.trim_start_matches('.');
+            let target = cache_dir.join(format!("{key}.{ext}"));
+            std::fs::write(&target, &out.bytes).map_err(|e| e.to_string())?;
+            last_out = Some(out);
+            last_persisted = persisted;
+            target
+        };
+
+        stitched_inputs.push(NarrationSegmentInput {
+            id: seg.id.clone(),
+            text: seg.text.clone(),
+            audio_path: seg_path,
+            pause_after_s: seg.pause_after_s,
+        });
+    }
+
+    let srt_path = args
+        .get("srt_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_path.with_extension("srt"));
+    let vtt_path = args
+        .get("vtt_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_path.with_extension("vtt"));
+    let ffmpeg = resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg");
+
+    let mut receipt = stitch_narration_segments(
+        &stitched_inputs,
+        &out_path,
+        Some(&srt_path),
+        Some(&vtt_path),
+        ffmpeg.as_deref(),
+    )
+    .map_err(|e| format!("failed to stitch synthesized narration segments: {e}"))?;
+
+    let used_route = last_out.as_ref().map(|o| &o.route).unwrap_or(primary);
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert("provider".into(), json!(used_route.provider_id));
+        obj.insert("model".into(), json!(used_route.wire_model_id));
+        obj.insert(
+            "voice".into(),
+            json!(if default_voice.is_empty() {
+                "default"
+            } else {
+                default_voice
+            }),
+        );
+        obj.insert("cache_hits".into(), json!(cache_hits));
+        obj.insert(
+            "request_id".into(),
+            json!(last_out.as_ref().and_then(|o| o.task_id.clone())),
+        );
+        if let Some((gen_id, asset)) = last_persisted {
+            obj.insert("generation_id".into(), json!(gen_id));
+            obj.insert("asset_id".into(), json!(asset.asset_id));
+            obj.insert("asset_url".into(), json!(asset.asset_url));
+        }
+    }
+    Ok(receipt)
+}
+
+/// Build an owner-scoped `MediaGenTool` backed directly by `StorageProviderResolver`,
+/// the unified `28.0` `tofu-media-studio` adapter engine, `GenerationStore`, and
+/// `web::http_fetch` for `tofu-engine serve`.
+pub fn build_storage_media_provider(
+    client: Arc<StorageV2Client>,
+    config_dir: PathBuf,
+    oauth_manager: Option<Arc<OAuthTokenManager>>,
+    tenant_id: String,
+    web_cfg: WebToolConfig,
+) -> Arc<MediaGenTool> {
+    let data_dir = data_dir_from_config_dir(&config_dir);
+    Arc::new(move |tool_name, owner_user_id, args| {
+        let mut resolver =
+            StorageProviderResolver::for_storage_client(Arc::clone(&client), config_dir.clone());
+        if let Some(ref mgr) = oauth_manager {
+            resolver = resolver.with_oauth_manager(Arc::clone(mgr));
+        }
+        match tool_name {
+            "generate_image" => generate_single_modality_sync(
+                &resolver,
+                &data_dir,
+                &web_cfg,
+                owner_user_id,
+                &tenant_id,
+                "generate_image",
+                MediaModality::Image,
+                &["image_gen", "image"],
+                IMAGE_RESPONSE_BYTES,
+                args,
+            ),
+            "generate_video" => generate_single_modality_sync(
+                &resolver,
+                &data_dir,
+                &web_cfg,
+                owner_user_id,
+                &tenant_id,
+                "generate_video",
+                MediaModality::Video,
+                &["video_gen", "video"],
+                VIDEO_RESPONSE_BYTES,
+                args,
+            ),
+            "generate_music" => generate_single_modality_sync(
+                &resolver,
+                &data_dir,
+                &web_cfg,
+                owner_user_id,
+                &tenant_id,
+                "generate_music",
+                MediaModality::Music,
+                &["audio_gen", "music"],
+                AUDIO_RESPONSE_BYTES,
+                args,
+            ),
+            "generate_audio_stem" => generate_single_modality_sync(
+                &resolver,
+                &data_dir,
+                &web_cfg,
+                owner_user_id,
+                &tenant_id,
+                "generate_audio_stem",
+                MediaModality::Music,
+                &["audio_gen", "music"],
+                AUDIO_RESPONSE_BYTES,
+                args,
+            ),
+            "generate_speech" => generate_speech_sync(
+                &resolver,
+                &data_dir,
+                &web_cfg,
+                owner_user_id,
+                &tenant_id,
+                args,
+            ),
+            other => Err(format!("unsupported media provider tool '{other}'")),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tofu_contracts::generated_media_generation::MediaProviderAdapter;
+
+    #[test]
+    fn unified_adapter_detection_and_overflow_status_classification() {
+        assert_eq!(
+            detect_provider_adapter(
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "doubao-seedream-5-0",
+                "volcengine",
+                "bytedance",
+            ),
+            MediaProviderAdapter::VolcengineArk
+        );
+        assert_eq!(
+            detect_provider_adapter(
+                "https://api.minimax.io/v1",
+                "MiniMax-Hailuo-02",
+                "minimax",
+                "minimax",
+            ),
+            MediaProviderAdapter::Minimax
+        );
+        assert_eq!(
+            detect_provider_adapter(
+                "https://generativelanguage.googleapis.com/v1beta",
+                "veo-3.1-fast",
+                "google",
+                "google",
+            ),
+            MediaProviderAdapter::GoogleGemini
+        );
+        assert!(is_overflowable_http_status(429, b"rate limited"));
+        assert!(is_overflowable_http_status(401, b"expired token"));
+        assert!(is_overflowable_http_status(402, b"insufficient credits"));
+        assert!(is_overflowable_http_status(
+            403,
+            b"{\"error\":\"quota exceeded\"}"
+        ));
+        assert!(!is_overflowable_http_status(
+            403,
+            b"{\"error\":\"safety policy violation\"}"
+        ));
+        assert!(!is_overflowable_http_status(400, b"bad request"));
+    }
+
+    #[test]
+    fn data_dir_resolution_strips_config_suffix() {
+        assert_eq!(
+            data_dir_from_config_dir(Path::new("/tmp/tofu_data/config")),
+            PathBuf::from("/tmp/tofu_data")
+        );
+        assert_eq!(
+            data_dir_from_config_dir(Path::new("/tmp/tofu_data")),
+            PathBuf::from("/tmp/tofu_data")
+        );
+    }
+
+    #[test]
+    fn resolve_media_input_uri_treats_http_prefix_without_scheme_as_local_path() {
+        assert_eq!(
+            resolve_media_input_uri("http://example.com/a.png").unwrap(),
+            "http://example.com/a.png"
+        );
+        assert_eq!(
+            resolve_media_input_uri("https://example.com/a.png").unwrap(),
+            "https://example.com/a.png"
+        );
+        assert_eq!(
+            resolve_media_input_uri("data:image/png;base64,AA==").unwrap(),
+            "data:image/png;base64,AA=="
+        );
+        assert!(
+            resolve_media_input_uri("httpfoo.png").is_err(),
+            "httpfoo.png must be resolved as a local path, not treated as an HTTP URL"
+        );
+        assert!(
+            resolve_media_input_uri("httpsbar.png").is_err(),
+            "httpsbar.png must be resolved as a local path, not treated as an HTTPS URL"
+        );
+    }
+
+    #[test]
+    fn file_to_data_uri_rejects_symlink_directory_and_oversized_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let regular = tmp.path().join("ok.png");
+        std::fs::write(&regular, b"\x89PNG\r\n\x1a\n12345678").unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+
+        assert!(file_to_data_uri(&regular).unwrap().starts_with("data:"));
+        assert!(file_to_data_uri(&dir).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.png");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            let err = file_to_data_uri(&link).expect_err("symlink must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+        }
+
+        let err =
+            file_to_data_uri_with_limit(&regular, 8).expect_err("oversized file must be rejected");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+
+        let sparse = tmp.path().join("sparse.png");
+        let sparse_file = std::fs::File::create(&sparse).unwrap();
+        sparse_file
+            .set_len((MAX_MEDIA_ASSET_BYTES + 1) as u64)
+            .unwrap();
+        drop(sparse_file);
+        let sparse_err = file_to_data_uri(&sparse)
+            .expect_err("file above MAX_MEDIA_ASSET_BYTES must be rejected");
+        assert!(
+            sparse_err.contains("exceeds"),
+            "unexpected sparse error: {sparse_err}"
+        );
+    }
+}

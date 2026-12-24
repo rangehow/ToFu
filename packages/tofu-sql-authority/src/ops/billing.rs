@@ -1,6 +1,6 @@
-//! `operation_domains/billing.py`: wallet/ledger (`_billing_wallets.py`),
-//! redemption codes (`_billing_redeem.py`) and payments
-//! (`_billing_payments.py`), with scalar validation from `_billing_values.py`.
+//! `operation_domains/billing`: wallet/ledger (`_billing_wallets`),
+//! redemption codes (`_billing_redeem`) and payments
+//! (`_billing_payments`), with scalar validation from `_billing_values`.
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,7 +34,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "billing.payment.list", OperationSpec::query(payment_list));
 }
 
-// `generated_billing_contract.py` (contracts/tofudb_ir_v1.json billing_wallets_and_ledger).
+// `generated_billing_contract` (contracts/tofudb_ir_v1.json billing_wallets_and_ledger).
 const LEDGER_KINDS: &[&str] = &[
     "adjust_credit",
     "adjust_debit",
@@ -147,6 +147,18 @@ fn guard_native_reservation(
         };
         if rejected {
             return fail("database_conflict", "Native admission requires an unreleased reservation");
+        }
+        let other_admission = match kind {
+            NATIVE_ADMISSION_KIND => Some(REQUEST_ADMISSION_KIND),
+            REQUEST_ADMISSION_KIND => Some(NATIVE_ADMISSION_KIND),
+            _ => None,
+        };
+        if let Some(other) = other_admission {
+            if ledger_find_row(session, user_id, kind, "reserve", ref_id)?.is_none()
+                && ledger_find_row(session, user_id, other, "reserve", ref_id)?.is_some()
+            {
+                return fail("database_conflict", "Reservation already admits a different execution path");
+            }
         }
         if kind == REQUEST_INVOICE_KIND
             && ledger_find_row(session, user_id, REQUEST_ADMISSION_KIND, "reserve", ref_id)?.is_none()
@@ -304,6 +316,7 @@ fn ledger_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let ts = int_min(payload, "ts", 0)?;
     let ref_type = text(payload, "ref_type", 100, false)?;
     let ref_id = text(payload, "ref_id", 300, false)?;
+    reject_timer_wallet_mutation(&ref_id)?;
     let note = text(payload, "note", 4000, false)?;
     if is_admission_kind(&kind)
         || (ref_type == "reserve" && (kind == "reserve" || kind == "reserve_release"))
@@ -343,11 +356,12 @@ fn ledger_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         Value::Array(items) if items.len() <= LEDGER_KINDS.len() => items,
         _ => return protocol("Invalid billing ledger kinds"),
     };
+    let mut valid_kinds: Vec<&str> = Vec::with_capacity(kinds.len());
     for kind in kinds {
         match kind {
             // `unhashable in frozenset` is a TypeError in Python.
             Value::Array(_) | Value::Object(_) => return crate::error::internal("TypeError: unhashable type"),
-            Value::String(kind) if LEDGER_KINDS.contains(&kind.as_str()) => {}
+            Value::String(kind) if LEDGER_KINDS.contains(&kind.as_str()) => valid_kinds.push(kind.as_str()),
             _ => return protocol("Invalid billing ledger kinds"),
         }
     }
@@ -356,9 +370,9 @@ fn ledger_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 balance_after_micro, note FROM billing_ledger WHERE user_id = ?",
     );
     let mut parameters = vec![SqlValue::from(user_id)];
-    if !kinds.is_empty() {
-        sql += &format!(" AND kind IN ({})", vec!["?"; kinds.len()].join(","));
-        parameters.extend(kinds.iter().map(|kind| SqlValue::from(kind.as_str().expect("kind"))));
+    if !valid_kinds.is_empty() {
+        sql += &format!(" AND kind IN ({})", vec!["?"; valid_kinds.len()].join(","));
+        parameters.extend(valid_kinds.iter().map(|kind| SqlValue::from(*kind)));
     }
     if !get(payload, "since_ts").is_null() {
         sql += " AND ts >= ?";
@@ -395,6 +409,48 @@ balance_micro = excluded.balance_micro, updated_at = excluded.updated_at",
 }
 
 fn wallet_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    wallet_apply_inner(session, payload, false)
+}
+
+fn reject_timer_wallet_mutation(request: &str) -> OpResult<()> {
+    if request.starts_with(tofu_contracts::timer_management::MODEL_CHECK_REQUEST_PREFIX) {
+        return fail("database_forbidden", "Timer billing requires its exact evaluation authority");
+    }
+    Ok(())
+}
+
+/// Use the existing wallet ledger under the timer transaction's live claim.
+pub(crate) fn timer_check_has_funds(session: &Session<'_>, wallet: &str, amount: i64) -> OpResult<bool> {
+    session.lock_key("billing.wallet", wallet);
+    Ok(current_wallet(session, wallet)?["balance_micro"].as_i64().unwrap_or_default() >= amount)
+}
+
+pub(crate) fn apply_model_check_hold(
+    session: &Session<'_>,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    claim: &tofu_contracts::timer_management::EvaluationClaim,
+    terms: &tofu_contracts::direct_model_pricing::DirectModelPriceTerms,
+) -> OpResult<bool> {
+    let Some([reserve, admission]) = payer.wallet_entries(claim, terms, now_seconds() as u64) else {
+        return fail("database_protocol_error", "Invalid timer wallet hold");
+    };
+    let Some(reserve_map) = reserve.as_object() else {
+        return fail("database_internal", "Expected JSON object for timer wallet reserve");
+    };
+    let Some(admission_map) = admission.as_object() else {
+        return fail("database_internal", "Expected JSON object for timer wallet admission");
+    };
+    let reserved = wallet_apply_inner(session, reserve_map, true)?;
+    if reserved["insufficient"] == true {
+        return Ok(false);
+    }
+    if reserved["applied"] != true || wallet_apply_inner(session, admission_map, true)?["applied"] != true {
+        return fail("database_conflict", "Unexpected timer wallet entry");
+    }
+    Ok(true)
+}
+
+fn wallet_apply_inner(session: &Session<'_>, payload: &Payload, timer_authorized: bool) -> OpResult<Value> {
     let user_id = text(payload, "user_id", 200, true)?;
     let kind = ledger_kind(payload)?;
     let amount = int_any(payload, "amount_micro")?;
@@ -404,6 +460,9 @@ fn wallet_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let ledger_id = text(payload, "ledger_id", 200, true)?;
     let ts = if !get(payload, "occurred_at").is_null() { int_min(payload, "occurred_at", 0)? } else { now_seconds() };
     let allow_negative = get(payload, "allow_negative") == &Value::Bool(true);
+    if !timer_authorized {
+        reject_timer_wallet_mutation(&ref_id)?;
+    }
     session.lock_key("billing.wallet", &user_id);
     guard_native_reservation(session, &user_id, &kind, &ref_type, &ref_id, amount, true)?;
     if let Some(existing) = ledger_find_row(session, &user_id, &kind, &ref_type, &ref_id)? {
@@ -414,7 +473,9 @@ fn wallet_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         }));
     }
     let wallet = current_wallet(session, &user_id)?;
-    let balance = wallet["balance_micro"].as_i64().expect("balance_micro");
+    let Some(balance) = wallet["balance_micro"].as_i64() else {
+        return fail("database_integrity", "Wallet balance is invalid");
+    };
     let updated = balance as i128 + amount as i128;
     if updated < 0 && !allow_negative {
         let needed = match amount.checked_neg() {
@@ -450,7 +511,101 @@ fn wallet_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }))
 }
 
+pub(crate) fn verify_compaction_settlement(
+    session: &Session<'_>,
+    payload: &Payload,
+    owner: i64,
+    wallet: &str,
+    request: &str,
+) -> OpResult<()> {
+    let reserved = int_min(payload, "reserved_micro", 1)?;
+    let actual = int_min(payload, "actual_micro", 0)?;
+    let hold = ledger_find_row(session, wallet, "reserve", "reserve", request)?;
+    let invoice = ledger_find_row(session, wallet, REQUEST_INVOICE_KIND, "reserve", request)?;
+    let invoice =
+        invoice.and_then(|entry| entry.get("note").as_str().and_then(|note| serde_json::from_str::<Value>(note).ok()));
+    let verified = hold.is_some_and(|entry| entry.opt_int("amount_micro") == reserved.checked_neg())
+        && invoice.is_some_and(|proof| {
+            proof["owner_user_id"] == owner
+                && proof["wallet_user_id"] == wallet
+                && proof["request_id"] == request
+                && proof["reserved_micro"] == reserved
+                && proof["cost_micro"] == actual
+                && proof["prepared_attempt_count"] == 1
+        });
+    if !verified {
+        return fail("database_conflict", "Compaction wallet settlement differs from its hold or invoice");
+    }
+    Ok(())
+}
+
 pub(crate) fn wallet_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    wallet_settle_inner(session, payload, false)
+}
+
+pub(crate) fn timer_model_transport_hold(
+    session: &Session<'_>,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    claim: &tofu_contracts::timer_management::EvaluationClaim,
+) -> OpResult<tofu_contracts::timer_management::ModelTransportHold> {
+    let reserve = ledger_find_row(session, &payer.wallet, "reserve", "reserve", &payer.request_id)?;
+    let admission = ledger_find_row(session, &payer.wallet, "request_admission", "reserve", &payer.request_id)?;
+    if let (Some(reserve), Some(admission)) = (reserve, admission) {
+        if let Some(hold) = payer.transport_hold(claim, &ledger_document(&reserve)?, &ledger_document(&admission)?) {
+            return Ok(hold);
+        }
+    }
+    fail("database_forbidden", "Timer transport differs from its paid admission")
+}
+
+/// Called only inside the timer transaction that verified the provider evidence.
+pub(crate) fn settle_model_check(
+    session: &Session<'_>,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    proof: &Value,
+) -> OpResult<()> {
+    let (Some(held), Some(cost)) = (proof["reserved_micro"].as_i64(), proof["cost_micro"].as_i64()) else {
+        return fail("database_conflict", "Timer invoice differs from its ledger evidence");
+    };
+    let invoice = json!({
+        "user_id":payer.wallet,"ref_id":payer.request_id,"kind":"request_invoice",
+        "amount_micro":0,"ref_type":"reserve","allow_negative":true,
+        "ledger_id":format!("{}:invoice", payer.request_id),
+        "note":proof.to_string(),
+    });
+    let settle = json!({
+        "user_id":payer.wallet,"ref_id":payer.request_id,"reserved_micro":held,"actual_micro":cost,
+        "note":"Timer request invoice",
+        "release_id":format!("{}:release", payer.request_id),
+        "debit_id":format!("{}:debit", payer.request_id),
+    });
+    let Some(invoice_map) = invoice.as_object() else {
+        return fail("database_internal", "Expected JSON object for timer invoice");
+    };
+    let Some(settle_map) = settle.as_object() else {
+        return fail("database_internal", "Expected JSON object for timer settlement");
+    };
+    let existing = ledger_find_row(session, &payer.wallet, "request_invoice", "reserve", &payer.request_id)?;
+    let entry = match existing {
+        Some(row) => ledger_document(&row)?,
+        None => wallet_apply_inner(session, invoice_map, true)?["entry"].clone(),
+    };
+    let recorded = entry["note"].as_str().and_then(|note| serde_json::from_str::<Value>(note).ok());
+    if recorded.as_ref() != Some(proof) {
+        return fail("database_conflict", "Timer invoice differs from its ledger evidence");
+    }
+    wallet_settle_inner(session, settle_map, true)?;
+    let release = ledger_find_row(session, &payer.wallet, "reserve_release", "reserve", &payer.request_id)?;
+    let debit = ledger_find_row(session, &payer.wallet, "debit", "task", &payer.request_id)?;
+    if release.and_then(|row| row.opt_int("amount_micro")) != Some(held)
+        || debit.and_then(|row| row.opt_int("amount_micro")) != cost.checked_neg()
+    {
+        return fail("database_conflict", "Timer invoice differs from its ledger evidence");
+    }
+    Ok(())
+}
+
+fn wallet_settle_inner(session: &Session<'_>, payload: &Payload, timer_authorized: bool) -> OpResult<Value> {
     let user_id = text(payload, "user_id", 200, true)?;
     let ref_id = text(payload, "ref_id", 300, true)?;
     let reserved = int_min(payload, "reserved_micro", 0)?;
@@ -460,11 +615,23 @@ pub(crate) fn wallet_settle(session: &Session<'_>, payload: &Payload) -> OpResul
     let release_id = text(payload, "release_id", 200, true)?;
     let debit_id = text(payload, "debit_id", 200, true)?;
     session.lock_key("billing.wallet", &user_id);
+    if !timer_authorized && ref_id.starts_with(tofu_contracts::timer_management::MODEL_CHECK_REQUEST_PREFIX) {
+        let release = ledger_find_row(session, &user_id, "reserve_release", "reserve", &ref_id)?;
+        let debit = ledger_find_row(session, &user_id, "debit", "task", &ref_id)?;
+        if release.as_ref().and_then(|entry| entry.opt_int("amount_micro")) != Some(reserved)
+            || debit.as_ref().and_then(|entry| entry.opt_int("amount_micro")) != actual.checked_neg()
+        {
+            return fail("database_forbidden", "Timer billing requires its exact evaluation authority");
+        }
+        return Ok(json!({"applied":false,"wallet":current_wallet(session, &user_id)?}));
+    }
     if ledger_find_row(session, &user_id, "debit", "task", &ref_id)?.is_some() {
         return Ok(json!({"applied": false, "wallet": current_wallet(session, &user_id)?}));
     }
     let wallet = current_wallet(session, &user_id)?;
-    let balance = wallet["balance_micro"].as_i64().expect("balance_micro");
+    let Some(balance) = wallet["balance_micro"].as_i64() else {
+        return fail("database_integrity", "Wallet balance is invalid");
+    };
     let prior_release = ledger_find_row(session, &user_id, "reserve_release", "reserve", &ref_id)?;
     let after_release = if prior_release.is_none() {
         let after_release = sqlite_int(balance as i128 + reserved as i128)?;
@@ -551,7 +718,10 @@ fn redeem_code_document(row: &Row) -> OpResult<Map<String, Value>> {
         "redeemed_at": row.int("redeemed_at")?,
         "note": str_or_empty(row, "note")?,
     });
-    Ok(value.as_object().expect("object").clone())
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => fail("database_internal", "Expected redeem code JSON object"),
+    }
 }
 
 /// Python `str(value)` of a column.
@@ -617,7 +787,9 @@ fn redeem_code_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if truthy(&document["redeemed_by"]) {
         return Ok(json!({"status": "already_redeemed", "code": document}));
     }
-    let expires_at = document["expires_at"].as_i64().expect("expires_at");
+    let Some(expires_at) = document["expires_at"].as_i64() else {
+        return fail("database_integrity", "Redemption code expiry is invalid");
+    };
     if expires_at != 0 && expires_at < redeemed_at {
         return Ok(json!({"status": "expired", "code": document}));
     }
@@ -729,7 +901,8 @@ fn payment_find(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 /// `orjson.dumps(dict(raw), option=OPT_SORT_KEYS).decode()`.
 fn raw_text(raw: &Value) -> String {
-    String::from_utf8(pyjson::dumps_sorted(raw)).expect("orjson output is UTF-8")
+    String::from_utf8(pyjson::dumps_sorted(raw))
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 fn payment_record(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -860,7 +1033,9 @@ fn payment_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return fail("database_conflict", "Only bound pending payments can settle");
     }
     let now = now_seconds();
-    let credit = payment["credit_micro"].as_i64().expect("credit_micro");
+    let Some(credit) = payment["credit_micro"].as_i64() else {
+        return fail("database_integrity", "Payment credit amount is invalid");
+    };
     if credit > 0 {
         let ref_id = if bound.is_empty() { payment_id.clone() } else { bound.clone() };
         let note = format!("{} payment settled", pyjson::python_str(&payment["provider"]));

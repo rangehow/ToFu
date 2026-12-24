@@ -8,6 +8,7 @@ export { ApiError } from './errors';
 
 import { readBrowserStorage, writeBrowserStorage } from '../core/browser-storage';
 import { BoundedMap } from '../core/bounded-map';
+import { asRecord as record } from '../core/value-guards';
 import {
   createNativeReauthGate,
   isGatewayAuthRejection,
@@ -62,11 +63,28 @@ type ApiGlobals = Window & typeof globalThis & {
   ) => Promise<T>;
 };
 
+const nativeShellProxy: NativeShellHandle = {
+  requestReauth(reason: string): void {
+    const live = (window as Window & { TofuNative?: NativeShellHandle }).TofuNative;
+    if (typeof live?.requestReauth === 'function') live.requestReauth(reason);
+  },
+};
+
 const nativeReauthGate = createNativeReauthGate({
-  native: (window as Window & { TofuNative?: NativeShellHandle }).TofuNative,
+  native: nativeShellProxy,
   now: () => Date.now(),
   onError: (error) => console.warn('[Api] native reauth request failed:', error),
 });
+
+let authExpiredObserver: ((detail: { status: number; method: string; url: string }) => void) | null = null;
+
+/** Desktop/browser auth-expiry observer: notified when an outer gateway 401/403
+ * rejects a request and no native shell handles re-login. */
+export function observeAuthExpired(
+  observer: ((detail: { status: number; method: string; url: string }) => void) | null,
+): void {
+  authExpiredObserver = observer;
+}
 
 /**
  * A gateway-shaped 401 means the outer edge session is dead; every queued
@@ -81,7 +99,16 @@ function maybeRequestNativeReauth(
   url: string,
 ): void {
   if (!isGatewayAuthRejection(status, envelope, problem)) return;
-  nativeReauthGate.requestReauth(`api ${status} ${method} ${url}`);
+  const live = (window as Window & { TofuNative?: NativeShellHandle }).TofuNative;
+  if (typeof live?.requestReauth === 'function') {
+    nativeReauthGate.requestReauth(`api ${status} ${method} ${url}`);
+  } else {
+    try {
+      authExpiredObserver?.({ status, method, url });
+    } catch (error) {
+      console.warn('[Api] auth-expired observer failed:', error);
+    }
+  }
 }
 
 let storageUnavailableObserver: (() => void) | null = null;
@@ -94,7 +121,66 @@ export function observeStorageUnavailable(observer: (() => void) | null): void {
   storageUnavailableObserver = observer;
 }
 
-function observeHttpFailure(
+let backendUnavailablePredicate: (() => boolean) | null = null;
+
+/** The backend availability monitor registers its confirmed-offline verdict
+ * here. While it holds, transport fails fast locally: every real fetch would
+ * only surface as a browser ERR_CONNECTION_REFUSED line, and the monitor
+ * already owns the single health-probe loop plus the recovery revalidation
+ * that refires the reads this gate turns away. One predicate; null releases
+ * it. A throwing predicate fails open to the plain fetch path. */
+export function observeBackendUnavailable(
+  predicate: (() => boolean) | null,
+): void {
+  backendUnavailablePredicate = predicate;
+}
+
+function backendUnavailable(): boolean {
+  try {
+    return backendUnavailablePredicate?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The liveness probe must stay exempt or a confirmed outage could never
+ * prove recovery. Only the canonical health endpoint qualifies. */
+function isHealthProbePath(path: string): boolean {
+  const normalized = path.split('?')[0].replace(/\/+$/, '');
+  return normalized === '/api/health' || normalized.endsWith('/api/health');
+}
+
+function gatedBackendUnavailable<T>(path: string, options: RequestOptions): T {
+  if (options.signal?.aborted) throw abortReason(options.signal);
+  if (options.onError === 'null') return null as T;
+  throw new ApiError('backend unavailable', {
+    status: 0,
+    code: 'network',
+    body: { backendUnavailable: true },
+    url: resolvePath(path),
+  });
+}
+
+function isStorageUnavailableFailure(
+  envelope: ErrorEnvelope | null,
+  problem: ApiProblemDetails | null,
+): boolean {
+  // A request deadline or admission-busy refusal is not an authority outage:
+  // the storage service answered, and the banner must not claim recovery.
+  const storageCode = envelope?.storageCode;
+  if (storageCode === 'database_timeout' || storageCode === 'database_busy') {
+    return false;
+  }
+  if (envelope?.kind === 'storage_unavailable' || storageCode === 'database_unavailable') {
+    return true;
+  }
+  const code = problem?.code;
+  if (code === 'storage_unavailable' || code === 'database_unavailable') return true;
+  if (code === 'service_unavailable' && problem?.detail === 'database_unavailable') return true;
+  return false;
+}
+
+export function observeHttpFailure(
   status: number,
   envelope: ErrorEnvelope | null,
   problem: ApiProblemDetails | null,
@@ -102,8 +188,7 @@ function observeHttpFailure(
   url: string,
 ): void {
   maybeRequestNativeReauth(status, envelope, problem, method, url);
-  if (envelope?.kind !== 'storage_unavailable'
-      && envelope?.storageCode !== 'database_unavailable') return;
+  if (!isStorageUnavailableFailure(envelope, problem)) return;
   try {
     storageUnavailableObserver?.();
   } catch (error) {
@@ -139,13 +224,13 @@ const conversationAffinity = new BoundedMap<string, string>(
 let requestSequence = 0;
 
 const COALESCED_GET_MAX = 128;
-const coalescedGets = new Map<string, Promise<unknown>>();
-
-function record(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
+interface CoalescedFlight {
+  promise: Promise<unknown>;
+  controller: AbortController | null;
+  waiters: number;
+  aborted: boolean;
 }
+const coalescedGets = new Map<string, CoalescedFlight>();
 
 function errorDetails(error: unknown): { name: string; message: string } {
   if (error instanceof Error) return error;
@@ -189,11 +274,11 @@ function abortReason(signal?: AbortSignal): unknown {
 }
 
 function coalescingKey(path: string, options: RequestOptions): string | null {
-  if (options.coalesce !== true) return null;
   const method = (options.method || 'GET').toUpperCase();
+  const autoCoalesce = isHealthProbePath(path) && options.coalesce !== false;
+  if (options.coalesce !== true && !autoCoalesce) return null;
   if (
     method !== 'GET'
-    || options.signal
     || options.body !== undefined
     || options.json !== undefined
     || options.parse === 'response'
@@ -262,9 +347,17 @@ function resolveApiPath(path: string): string {
   return path;
 }
 
+let registeredUrlResolver: ((path: string) => string) | null = null;
+
+/** Explicitly bind URL prefix resolution without waiting for window.apiUrl. */
+export function registerUrlResolver(resolver: ((path: string) => string) | null): void {
+  registeredUrlResolver = resolver;
+}
+
 export function resolvePath(path: string): string {
   if (/^https?:\/\//.test(path)) return path;
   path = resolveApiPath(path);
+  if (registeredUrlResolver) return registeredUrlResolver(path || '');
   if (typeof globals.apiUrl === 'function') return globals.apiUrl(path || '');
   const pathname = globals.location?.pathname || '';
   let entry = '';
@@ -281,7 +374,13 @@ export function resolvePath(path: string): string {
     : /\/(?:index\.html|trading\.html)?$/;
   const base = pathname.replace(pageSuffix, '');
   if (!path) return base;
-  return base + (path.startsWith('/') ? path : `/${path}`);
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  // Idempotent guard: never double-prefix a path that already starts with base
+  // (e.g. generated turnPage calling resolvePath before request()).
+  if (base && (normalized === base || normalized.startsWith(`${base}/`))) {
+    return normalized;
+  }
+  return base + normalized;
 }
 
 function queryString(params?: Record<string, unknown>): string {
@@ -671,10 +770,12 @@ async function requestDirect<T = unknown>(
       });
     }
     if (options.onError === 'null') {
-      console.warn(
-        '[Api] %s %s failed: %s [rid=%s]',
-        method, url, failure.message, failure.requestId,
-      );
+      if (!(failure.code === 'aborted' && userSignal?.aborted)) {
+        console.warn(
+          '[Api] %s %s failed: %s [rid=%s]',
+          method, url, failure.message, failure.requestId,
+        );
+      }
       return null as T;
     }
     throw failure;
@@ -688,6 +789,9 @@ async function rpcLaneRequest<T>(
   options: RequestOptions,
 ): Promise<T> {
   let effectiveOptions = options;
+  if (!isHealthProbePath(path) && backendUnavailable()) {
+    return gatedBackendUnavailable<T>(path, options);
+  }
   const rpcStartedAt = Date.now();
   if (CONSTRAINED_PROXY && options.rpcMethod) {
     const rpc = globals.pushRpcRequest;
@@ -745,22 +849,80 @@ async function rpcLaneRequest<T>(
   return requestDirect<T>(path, effectiveOptions);
 }
 
+function attachCoalescedWaiter<T>(
+  key: string,
+  flight: CoalescedFlight,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(abortReason(signal));
+  }
+  flight.waiters += 1;
+  if (!signal) {
+    return flight.promise.finally(() => {
+      flight.waiters = Math.max(0, flight.waiters - 1);
+    }) as Promise<T>;
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      flight.waiters = Math.max(0, flight.waiters - 1);
+      if (flight.waiters === 0) {
+        flight.aborted = true;
+        if (coalescedGets.get(key) === flight) coalescedGets.delete(key);
+        flight.controller?.abort(signal.reason);
+      }
+      reject(abortReason(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    flight.promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        flight.waiters = Math.max(0, flight.waiters - 1);
+        resolve(value as T);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        flight.waiters = Math.max(0, flight.waiters - 1);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function request<T = unknown>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
   const key = coalescingKey(path, options);
   if (!key) return rpcLaneRequest<T>(path, options);
+  if (options.signal?.aborted) {
+    return Promise.reject(abortReason(options.signal));
+  }
   const existing = coalescedGets.get(key);
-  if (existing) return existing as Promise<T>;
-  const promise = rpcLaneRequest<T>(path, options);
-  if (coalescedGets.size >= COALESCED_GET_MAX) return promise;
-  coalescedGets.set(key, promise);
-  const clear = () => {
-    if (coalescedGets.get(key) === promise) coalescedGets.delete(key);
-  };
-  promise.then(clear, clear);
-  return promise;
+  if (existing && !existing.aborted) return attachCoalescedWaiter<T>(key, existing, options.signal);
+  const controller = options.signal && typeof AbortController !== 'undefined'
+    ? new AbortController()
+    : null;
+  const sharedOptions = controller
+    ? { ...options, signal: controller.signal }
+    : options;
+  const promise = rpcLaneRequest<T>(path, sharedOptions);
+  const flight: CoalescedFlight = { promise, controller, waiters: 0, aborted: false };
+  if (coalescedGets.size < COALESCED_GET_MAX) {
+    coalescedGets.set(key, flight);
+    const clear = () => {
+      if (coalescedGets.get(key) === flight) coalescedGets.delete(key);
+    };
+    promise.then(clear, clear);
+  }
+  return attachCoalescedWaiter<T>(key, flight, options.signal);
 }
 
 export function taskStartAffinityOptions(
@@ -786,6 +948,7 @@ export interface ApiTransport {
   bindTaskAffinity: typeof bindTaskAffinity;
   taskStartAffinityOptions: typeof taskStartAffinityOptions;
   newIdempotencyKey: typeof newIdempotencyKey;
+  observeHttpFailure: typeof observeHttpFailure;
 }
 
 export const apiTransport: ApiTransport = Object.freeze({
@@ -796,6 +959,7 @@ export const apiTransport: ApiTransport = Object.freeze({
   bindTaskAffinity,
   taskStartAffinityOptions,
   newIdempotencyKey,
+  observeHttpFailure,
 });
 
 /** Keep ``instanceof ApiError`` stable while classic domains use this owner. */

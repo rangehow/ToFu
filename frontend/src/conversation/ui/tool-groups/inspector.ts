@@ -16,14 +16,14 @@ export function createToolInspectorRenderer(ports: ToolGroupPorts) {
     const ref = inspectorReference(r, baseTaskId);
     if (!ref) return '';
     const { taskId, roundNum: round, turn } = ref;
-    const lr = r.llmRound;
-    const agentId = r.agentId || '';
-    const riKey = taskId + ':' + round;
-    if (!_riDebugEntryLogged.has(riKey)) {
-      if (_riDebugEntryLogged.size > INSPECTOR_DIAGNOSTIC_KEY_LIMIT) _riDebugEntryLogged.clear();
-      _riDebugEntryLogged.add(riKey);
-      ports.debugLog('[ri] badge ' + riKey + ' (base=' + baseTaskId + ', agent=' +
-          (agentId || '-') + ', llmRound=' + lr + ')');
+    if (typeof ports.debugLog === 'function') {
+      const riKey = taskId + ':' + round;
+      if (!_riDebugEntryLogged.has(riKey)) {
+        if (_riDebugEntryLogged.size > INSPECTOR_DIAGNOSTIC_KEY_LIMIT) _riDebugEntryLogged.clear();
+        _riDebugEntryLogged.add(riKey);
+        ports.debugLog('[ri] badge ' + riKey + ' (base=' + baseTaskId + ', agent=' +
+          (r.agentId || '-') + ', llmRound=' + r.llmRound + ')');
+      }
     }
     const tip = ports.text('ri.toolAnchorTip', { round });
     const esc = escapeHtml(String(taskId));

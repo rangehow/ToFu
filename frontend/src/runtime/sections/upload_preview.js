@@ -31,8 +31,20 @@ async function previewPendingPdfText(i) {
   // An archive chip has no extracted-text body to preview — its value is the
   // on-disk tree. Open the project browser at the extracted folder instead.
   if (pdf._archive) {
-    if (pdf._path && typeof browseDirectory === 'function') {
-      try { browseDirectory(pdf._path); } catch (_e) { /* best-effort */ }
+    if (pdf._path) {
+      try {
+        if (typeof runtimeScope.browseDirectory !== 'function'
+            && typeof window !== 'undefined'
+            && typeof window.TofuModules?.prepareFeature === 'function') {
+          await window.TofuModules.prepareFeature('openProjectModal');
+        }
+        if (typeof runtimeScope.openProjectModal === 'function') {
+          runtimeScope.openProjectModal();
+        }
+        if (typeof runtimeScope.browseDirectory === 'function') {
+          runtimeScope.browseDirectory(pdf._path);
+        }
+      } catch (_e) { /* best-effort */ }
     }
     return;
   }
@@ -169,44 +181,3 @@ function openTextPreview(title, meta, text) {
 function closePreview() {
   closeAttachmentPreview(document);
 }
-
-// Event delegation for ptool-truncated "show all" bars (static render path)
-document.addEventListener('click', function(e) {
-  const trunc = e.target.closest('.ptool-truncated');
-  if (!trunc) return;
-  const body = trunc.closest('.ptool-panel-body');
-  if (!body) { trunc.remove(); return; }
-  // Resolve the owning Turn by its stable contract identity.
-  const turnEl = trunc.closest('.message[data-turn-id]');
-  if (turnEl) {
-    const conv = getActiveConv();
-    const state = conv && runtimeScope.ConversationTurnStore
-      ?.ensureRuntimeStore?.(conv.id)?.getState?.();
-    const turn = state?.turnsById?.[turnEl.dataset.turnId];
-    if (turn) {
-      const allRounds = turn.projection?.toolRounds || [];
-      if (allRounds.length > 0) {
-        trunc.remove();
-        /* Render the full grouped structure (parallel-batch .ptool-turn
-         * containers) in one shot via the shared helper so the expanded
-         * view matches the streaming/static layout exactly. */
-        if (typeof _renderToolGroupsHTML === 'function') {
-          body.innerHTML = _renderToolGroupsHTML(allRounds, allRounds);
-        } else {
-          body.innerHTML = '';
-          for (const round of allRounds) {
-            const slot = document.createElement('div');
-            slot.setAttribute('data-prn', round.roundNum);
-            slot.innerHTML = typeof _renderUnifiedToolLine === 'function'
-              ? _renderUnifiedToolLine(round, false)
-              : `<div class="ptool-line"><span class="ptool-text">${escapeHtml(round.toolName || round.query || '')}</span></div>`;
-            body.appendChild(slot);
-          }
-        }
-        return;
-      }
-    }
-  }
-  // Fallback: just remove the truncation bar
-  trunc.remove();
-});

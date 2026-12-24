@@ -1,8 +1,8 @@
 //! The Rust request path reproduces Python's sealed wire bytes, URL and
 //! headers for every route case of `tests/fixtures/wire_golden.json`
 //! (generated from `build_body` + `prepare_request` by
-//! `scripts/gen_wire_golden.py`). The full recorded corpus is compared by
-//! `benchmarks/harness_perf/byte_identity.py --rust`.
+//! `packages/tofu-xtask/src`). The full recorded corpus is compared by
+//! `benchmarks/harness_perf/byte_identity --rust`.
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -98,15 +98,22 @@ fn marker_count(payload: &Value) -> usize {
 #[test]
 fn cache_markers_follow_the_capability_matrix() {
     let golden = golden();
+    // Anthropic routes mark tools + system + mid + tail (4 markers).
     for name in [
         "friday-claude-anthropic",
         "friday-claude-anthropic-loop",
-        "friday-glm-chat",
-        "friday-deepseek-chat",
-        "friday-qwen-chat",
         "catpaw-glm-loop",
     ] {
         assert_eq!(marker_count(&payload_of(&golden, name)), 4, "{name}");
+    }
+    // OpenAI-protocol cache-honoring routes gate tool cache_control off (non-Anthropic),
+    // keeping system + mid + tail (3 markers).
+    for name in [
+        "friday-glm-chat",
+        "friday-deepseek-chat",
+        "friday-qwen-chat",
+    ] {
+        assert_eq!(marker_count(&payload_of(&golden, name)), 3, "{name}");
     }
     for name in [
         "friday-doubao-chat-no-markers",
@@ -146,7 +153,8 @@ fn openai_tail_marker_walks_back_past_tool_results() {
             .unwrap()
             .contains("cache_control"));
     }
-    assert_eq!(marker_count(&payload), 4);
+    // OpenAI-protocol routes omit tool cache_control, keeping system + mid + hoisted tail (3 markers).
+    assert_eq!(marker_count(&payload), 3);
 }
 
 #[test]

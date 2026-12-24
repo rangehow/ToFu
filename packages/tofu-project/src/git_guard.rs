@@ -1,6 +1,6 @@
 //! Pure-Rust port of the pure classification, ack-extraction, force-delete
 //! branch-name parsing, structured diagnostics, and refusal-formatting logic
-//! from `lib/project_mod/git_guard.py`.
+//! from `packages/tofu-project/src`.
 
 use regex::Regex;
 use serde_json::{json, Value};
@@ -492,4 +492,153 @@ pub fn format_refusal(
         "Acknowledgement tokens cannot override active project presence. Committing or stashing shared work does not clear this presence refusal. Do not disable the guard, delete locks, clear the index or force overwrite.".into(),
     ]);
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_ack_validates_position_and_token_syntax() {
+        assert_eq!(extract_ack("git status"), None);
+        assert_eq!(
+            extract_ack("TOFU_GIT_ACK=abcd_1234 git reset --hard HEAD"),
+            Some("abcd_1234".into())
+        );
+        assert_eq!(
+            extract_ack("FOO=bar TOFU_GIT_ACK=valid-token git clean -fd"),
+            Some("valid-token".into())
+        );
+        // Too short (<4 chars) or invalid chars rejected
+        assert_eq!(extract_ack("TOFU_GIT_ACK=abc git reset --hard"), None);
+        assert_eq!(extract_ack("TOFU_GIT_ACK=bad!tok git reset --hard"), None);
+        // Only leading env assignments are scanned, not arguments after command name
+        assert_eq!(extract_ack("echo TOFU_GIT_ACK=valid_tok"), None);
+    }
+
+    #[test]
+    fn extract_force_delete_branches_accepts_plain_shapes_and_refuses_overrides() {
+        assert_eq!(
+            extract_force_delete_branches("git branch -D feat-1 feat-2"),
+            Some(vec!["feat-1".into(), "feat-2".into()])
+        );
+        assert_eq!(
+            extract_force_delete_branches(
+                "git -C /repo branch --delete --force old && git branch -D old2"
+            ),
+            Some(vec!["old".into(), "old2".into()])
+        );
+        // Mixed non-delete segment, GIT_* env, -c config override, or unknown flag returns None
+        assert_eq!(
+            extract_force_delete_branches("git branch -D feat && git status"),
+            None
+        );
+        assert_eq!(
+            extract_force_delete_branches("GIT_DIR=/x git branch -D feat"),
+            None
+        );
+        assert_eq!(
+            extract_force_delete_branches("git -c core.bare=true branch -D feat"),
+            None
+        );
+        assert_eq!(
+            extract_force_delete_branches("git branch -D --remote origin/feat"),
+            None
+        );
+        assert_eq!(extract_force_delete_branches("git branch -D"), None);
+    }
+
+    #[test]
+    fn automatic_receipt_eligible_and_diagnostics_cover_all_verbs_and_caps() {
+        assert!(!automatic_receipt_eligible("git status", false));
+        assert!(automatic_receipt_eligible("git status", true));
+        assert!(automatic_receipt_eligible(
+            "git worktree remove /tmp/wt",
+            true
+        ));
+        // Forced worktree retirement is NOT automatically receipt-eligible
+        assert!(!automatic_receipt_eligible(
+            "git worktree remove --force /tmp/wt",
+            true
+        ));
+        // Unknown syntax is not eligible
+        assert!(!automatic_receipt_eligible("git status > out.txt", true));
+
+        let diag = command_diagnostics(
+            "git status && git reset --soft HEAD~1 && git restore --staged -- a.rs && git restore a.rs && git clean -fd && git merge --abort && git apply --reject p.diff && git worktree remove --force /tmp/wt",
+            true,
+        );
+        assert_eq!(diag["source"], "git_guard");
+        assert_eq!(diag["classification"], "tree_destroying");
+        assert_eq!(diag["automaticReceiptEligible"], false);
+        let segs = diag["segments"].as_array().unwrap();
+        // git status is readonly and skipped from flagged segments
+        assert_eq!(segs.len(), 7);
+        assert_eq!(segs[0]["verb"], "reset");
+        assert_eq!(segs[0]["reasonCode"], "head_rewrite");
+        assert_eq!(segs[1]["verb"], "restore");
+        assert_eq!(segs[1]["reasonCode"], "staged_content_removal");
+        assert_eq!(segs[2]["verb"], "restore");
+        assert_eq!(segs[2]["reasonCode"], "index_or_worktree_restore");
+        assert_eq!(segs[3]["verb"], "clean");
+        assert_eq!(segs[3]["reasonCode"], "untracked_deletion");
+        assert_eq!(segs[4]["verb"], "merge");
+        assert_eq!(segs[4]["riskyOptions"], json!(["--abort"]));
+        assert_eq!(segs[5]["verb"], "apply");
+        assert_eq!(segs[5]["riskyOptions"], json!(["--reject"]));
+        assert_eq!(segs[6]["verb"], "worktree");
+        assert_eq!(segs[6]["reasonCode"], "forced_worktree_retirement");
+
+        // Segment truncation at DIAGNOSTIC_SEGMENTS (16) reports omittedSegments
+        let many = (0..20)
+            .map(|_| "git clean -fd")
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let capped = command_diagnostics(&many, true);
+        assert_eq!(
+            capped["segments"].as_array().unwrap().len(),
+            DIAGNOSTIC_SEGMENTS
+        );
+        assert_eq!(capped["omittedSegments"], 4);
+
+        // refusal_diagnostics always sets automaticReceiptEligible=false and preserves syntaxFullyKnown
+        let refusal = refusal_diagnostics("git reset --hard HEAD", true);
+        assert_eq!(refusal["automaticReceiptEligible"], false);
+        assert_eq!(refusal["syntaxFullyKnown"], true);
+        assert_eq!(refusal["execution"], "not_started");
+        assert_eq!(refusal["evidenceLevel"], "advisory_presence_only");
+    }
+
+    #[test]
+    fn format_refusal_renders_segments_roots_peers_and_overflow_notices() {
+        let peers: Vec<Value> = (0..7)
+            .map(|i| {
+                json!({
+                    "convId": format!("conv-{i}"),
+                    "agentId": format!("agent-{i}"),
+                    "title": format!("Task {i}"),
+                    "currentFile": format!("src/f{i}.rs"),
+                    "checkoutRoot": "/repo/main"
+                })
+            })
+            .collect();
+        let roots: Vec<String> = (0..10).map(|i| format!("/repo/wt-{i}\nline")).collect();
+        let text = format_refusal(
+            "git merge --abort && git reset --hard HEAD",
+            &peers,
+            Some(&roots),
+            true,
+        );
+        assert!(text.contains("[git-guard] REFUSED before execution"));
+        assert!(text.contains("Trigger segment 1: git merge"));
+        assert!(text.contains("Risk options: --abort"));
+        assert!(text.contains("Trigger segment 2: git reset"));
+        assert!(text.contains("Checkout root: /repo/wt-0\\nline"));
+        assert!(text.contains("Additional checkout roots omitted from text"));
+        assert!(text.contains("Task 0 [convId=conv-0 agentId=agent-0]"));
+        assert!(text.contains("… and 2 more"));
+
+        let no_roots = format_refusal("git stash pop", &[], None, false);
+        assert!(no_roots.contains("Checkout root: (not supplied by caller)"));
+    }
 }

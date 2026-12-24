@@ -1,5 +1,5 @@
 //! Native Rust handlers for durable My Context, legacy Profile compatibility,
-//! and Owner Memory search/explain endpoints (mirrors `routes/api_v1/memory.py` +
+//! and Owner Memory search/explain endpoints (mirrors `packages/tofu-front-rs/host/src/routes` +
 //! `packages/tofu-memory/src/{profile,owner_memory}.rs`):
 //! - `GET` / `HEAD` / `PUT` / `POST` `/api/v4/context`
 //! - `PUT` / `DELETE` `/api/v4/context/{item_id}`
@@ -20,6 +20,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::agents::{bm25_rank, memory_tokenize};
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::memory::{
     find_lesson_by_id, load_all_lesson_records, resolve_project_path, secret_findings,
     secret_refusal_message, utc_iso_micros_now, value_as_py_str, write_text_file_atomic,
@@ -28,8 +29,8 @@ use crate::routes::memory::{
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, random_hex,
     require_owner_id, sha256_hex, update_json_file_atomic, v4_bad_request,
-    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response, v4_not_found,
-    v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
+    v4_native_runtime_unavailable, v4_not_found, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -37,6 +38,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use tofu_memory::contracts::{
+    MEMORY_SEARCH_BODY_MAX_CHARS, MEMORY_SEARCH_QUERY_MAX_CHARS, MEMORY_SEARCH_TOP_K_DEFAULT,
+    MEMORY_SEARCH_TOP_K_MAX, MEMORY_SEARCH_TOP_K_MIN, MEMORY_VERIFIED_BY_ACCEPTED_RESULT,
+};
 
 const CONTEXT_VERSION: i64 = 1;
 const CONTEXT_TYPES: [&str; 4] = [
@@ -50,12 +55,6 @@ const CONTEXT_STATUSES: [&str; 3] = ["active", "superseded", "needs_confirmation
 const CONTEXT_CHANGE_LIMIT: usize = 50;
 const DEFAULT_HEADER: &str = "## Preferences";
 const CLAIM_LEASE_SECONDS: f64 = 300.0;
-const MEMORY_SEARCH_QUERY_MAX_CHARS: usize = 2_048;
-const MEMORY_SEARCH_BODY_MAX_CHARS: usize = 2_000;
-const MEMORY_SEARCH_TOP_K_MIN: i64 = 1;
-const MEMORY_SEARCH_TOP_K_MAX: i64 = 50;
-const MEMORY_SEARCH_TOP_K_DEFAULT: i64 = 30;
-const MEMORY_VERIFIED_BY_ACCEPTED_RESULT: &str = "accepted_result";
 
 const USER_PROFILE_FILE: &str = ".tofu_user_profile.md";
 const USER_CONTEXT_FILE: &str = ".tofu_user_context.json";
@@ -133,8 +132,23 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -720,38 +734,133 @@ fn valid_doc(data: &Value) -> Option<Map<String, Value>> {
     Some(doc)
 }
 
-/// Load a user's My Context document from disk.
-/// Returns `None` if a one-time legacy markdown migration or legacy open-mode
-/// inheritance needs to run in Python.
-fn load_context_doc(data_dir: &Path, owner_id: i64) -> Option<Map<String, Value>> {
-    let scope = owner_id.to_string();
-    let cpath = context_path(data_dir, &scope);
-    if let Ok(raw) = std::fs::read_to_string(&cpath) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-            if let Some(doc) = valid_doc(&parsed) {
-                return Some(doc);
+fn migrate_legacy_context(
+    data_dir: &Path,
+    scope: &str,
+    body: &str,
+    cpath: &Path,
+) -> Option<Map<String, Value>> {
+    let _ = data_dir;
+    let now = utc_iso_micros_now();
+    let mut items: Vec<Value> = Vec::new();
+    for entry in parse_legacy_items(body) {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let header = obj.get("header").and_then(Value::as_str).unwrap_or("");
+        let text = obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let raw = match header {
+            "About the user" => json!({"type": "identity", "text": text}),
+            "Work rules" => {
+                let (condition, action) = text
+                    .split_once('→')
+                    .map(|(c, a)| (c.trim(), a.trim()))
+                    .unwrap_or(("", text));
+                json!({"type": "work_rule", "condition": condition, "action": action})
             }
+            _ => json!({"type": "response_preference", "text": text}),
+        };
+        if let Ok(Some(item)) = normalize_context_item(&raw, "legacy_migration", Some(&now), true) {
+            items.push(Value::Object(item));
         }
     }
-    // Check legacy markdown mirror migration guard.
-    let ppath = profile_path(data_dir, &scope);
-    if let Ok(legacy) = std::fs::read_to_string(&ppath) {
-        if !legacy.trim().is_empty() {
-            return None;
+    let doc = json!({
+        "version": CONTEXT_VERSION,
+        "items": items,
+        "inactive_items": [],
+    });
+    let _ = scope;
+    let _ = write_json_pretty_atomic(cpath, &doc);
+    valid_doc(&doc)
+}
+
+fn inherit_context_doc(root: &Map<String, Value>) -> Map<String, Value> {
+    let now = utc_iso_micros_now();
+    let mut items: Vec<Value> = Vec::new();
+    for raw in root
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut copy = raw.clone();
+        if let Some(obj) = copy.as_object_mut() {
+            obj.remove("id");
+            obj.insert(
+                "source".to_owned(),
+                Value::String("legacy_migration".to_owned()),
+            );
+        }
+        if let Ok(Some(item)) = normalize_context_item(&copy, "legacy_migration", Some(&now), true)
+        {
+            items.push(Value::Object(item));
         }
     }
-    // Check legacy open-mode inheritance guard (`owner_id == 1`).
-    if owner_id == 1 {
-        let root_ctx = context_path(data_dir, "");
-        if root_ctx.is_file() {
-            return None;
-        }
-    }
+    let mut doc = Map::new();
+    doc.insert("version".to_owned(), json!(CONTEXT_VERSION));
+    doc.insert("items".to_owned(), Value::Array(items));
+    doc.insert("inactive_items".to_owned(), Value::Array(Vec::new()));
+    doc
+}
+
+fn empty_context_doc() -> Map<String, Value> {
     let mut empty = Map::new();
     empty.insert("version".to_owned(), json!(CONTEXT_VERSION));
     empty.insert("items".to_owned(), Value::Array(Vec::new()));
     empty.insert("inactive_items".to_owned(), Value::Array(Vec::new()));
-    Some(empty)
+    empty
+}
+
+/// Load a user's My Context document from disk, performing one-time legacy
+/// markdown migration or open-mode owner inheritance natively in Rust.
+fn load_context_doc(data_dir: &Path, owner_id: i64) -> Map<String, Value> {
+    let scope = owner_id.to_string();
+    let cpath = context_path(data_dir, &scope);
+    match read_regular_nofollow_to_string_bounded(&cpath, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+        Ok(raw) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(doc) = valid_doc(&parsed) {
+                    return doc;
+                }
+            }
+        }
+        Err(BoundedReadError::NotFound) => {}
+        Err(_) => return empty_context_doc(),
+    }
+    // Migrate a legacy markdown mirror into the structured document once.
+    let ppath = profile_path(data_dir, &scope);
+    match read_regular_nofollow_to_string_bounded(&ppath, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+        Ok(legacy) => {
+            if !legacy.trim().is_empty() {
+                if let Some(doc) = migrate_legacy_context(data_dir, &scope, &legacy, &cpath) {
+                    return doc;
+                }
+            }
+        }
+        Err(BoundedReadError::NotFound) => {}
+        Err(_) => return empty_context_doc(),
+    }
+    // Open-mode inheritance: owner 1 starts from the server root context.
+    if owner_id == 1 {
+        let root_ctx = context_path(data_dir, "");
+        if let Ok(raw) =
+            read_regular_nofollow_to_string_bounded(&root_ctx, crate::MAX_NATIVE_JSON_BODY_BYTES)
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(root_doc) = valid_doc(&parsed) {
+                    let inherited = inherit_context_doc(&root_doc);
+                    if let Some(doc) = valid_doc(&Value::Object(inherited.clone())) {
+                        let _ = write_json_pretty_atomic(&cpath, &Value::Object(inherited));
+                        return doc;
+                    }
+                }
+            }
+        }
+    }
+    empty_context_doc()
 }
 
 fn write_json_pretty_atomic(path: &Path, val: &Value) -> std::io::Result<()> {
@@ -778,12 +887,16 @@ fn append_context_change(
     after: Option<&Value>,
 ) -> String {
     let path = context_changes_path(data_dir, scope);
-    let mut changes: Vec<Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("changes").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
     let change_id = short_id("chg_", 16);
+    let mut changes: Vec<Value> =
+        match read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+            Ok(t) => serde_json::from_str::<Value>(&t)
+                .ok()
+                .and_then(|v| v.get("changes").and_then(Value::as_array).cloned())
+                .unwrap_or_default(),
+            Err(BoundedReadError::NotFound) => Vec::new(),
+            Err(_) => return change_id,
+        };
     let item_id = after
         .or(before)
         .and_then(|v| v.get("id"))
@@ -824,7 +937,6 @@ fn item_text_for_scan(item: Option<&Map<String, Value>>) -> String {
 
 enum SaveContextErr {
     Validation(String),
-    Fallback,
     Io(String),
 }
 
@@ -839,9 +951,7 @@ fn save_context_items_locked(
             "items must be a list".to_owned(),
         ));
     };
-    let Some(current_doc) = load_context_doc(data_dir, owner_id) else {
-        return Err(SaveContextErr::Fallback);
-    };
+    let current_doc = load_context_doc(data_dir, owner_id);
     let previous: Vec<Map<String, Value>> = current_doc
         .get("items")
         .and_then(Value::as_array)
@@ -970,26 +1080,33 @@ async fn handle_get_context(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let status = tokio::task::spawn_blocking(move || {
+    let Ok(status) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let doc = load_context_doc(&data_dir, owner_id)?;
+        let doc = load_context_doc(&data_dir, owner_id);
         let items_vec: Vec<Map<String, Value>> = doc
             .get("items")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_object).cloned().collect())
             .unwrap_or_default();
         let chars = context_char_count(&items_vec);
-        Some(json!({
+        json!({
             "version": CONTEXT_VERSION,
             "items": doc.get("items").cloned().unwrap_or_else(|| json!([])),
             "inactive_items": doc.get("inactive_items").cloned().unwrap_or_else(|| json!([])),
             "chars": chars,
-        }))
+        })
     })
     .await
-    .ok()??;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to read user context",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method, headers, &status, request_id,
@@ -1014,14 +1131,21 @@ async fn handle_put_context(
     };
     let items_val = parsed.get("items").cloned().unwrap_or(Value::Null);
     let data_dir = routes.data_dir();
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         save_context_items_locked(&data_dir, owner_id, &items_val, "manual")
     })
     .await
-    .ok()?;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to save user context",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         Ok(map) => Some(v4_json_response(
@@ -1033,7 +1157,6 @@ async fn handle_put_context(
         Err(SaveContextErr::Validation(msg)) => {
             Some(v4_bad_request(method, &msg, path, request_id))
         }
-        Err(SaveContextErr::Fallback) => None,
         Err(SaveContextErr::Io(msg)) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1070,13 +1193,11 @@ async fn handle_create_context_item(
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
     let data_dir = routes.data_dir();
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, SaveContextErr> {
+    let Ok(res) = crate::spawn_blocking(move || -> Result<Value, SaveContextErr> {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(doc) = load_context_doc(&data_dir, owner_id) else {
-            return Err(SaveContextErr::Fallback);
-        };
+        let doc = load_context_doc(&data_dir, owner_id);
         let mut raw_obj = parsed;
         raw_obj.insert("source".to_owned(), Value::String("manual".to_owned()));
         let maybe_item = normalize_context_item(&Value::Object(raw_obj), "manual", None, false)
@@ -1099,7 +1220,14 @@ async fn handle_create_context_item(
         Ok(Value::Object(saved))
     })
     .await
-    .ok()?;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to create context item",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         Ok(val) => Some(v4_json_response(
@@ -1111,12 +1239,45 @@ async fn handle_create_context_item(
         Err(SaveContextErr::Validation(msg)) => {
             Some(v4_bad_request(method, &msg, path, request_id))
         }
-        Err(SaveContextErr::Fallback) => None,
         Err(SaveContextErr::Io(msg)) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Promotes a recurring experience memory into a durable My Context `work_rule`
+/// using the same locked single-authority writer as `POST /api/v4/context`.
+pub(crate) fn add_promoted_work_rule(
+    data_dir: &Path,
+    owner_id: i64,
+    condition: &str,
+    action: &str,
+) -> Result<Value, String> {
+    let _guard = context_scope_mutex()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let doc = load_context_doc(data_dir, owner_id);
+    let mut raw_obj = Map::new();
+    raw_obj.insert("type".to_owned(), Value::String("work_rule".to_owned()));
+    raw_obj.insert("source".to_owned(), Value::String("assistant".to_owned()));
+    raw_obj.insert("condition".to_owned(), Value::String(condition.to_owned()));
+    raw_obj.insert("action".to_owned(), Value::String(action.to_owned()));
+    let maybe_item = normalize_context_item(&Value::Object(raw_obj), "assistant", None, false)?;
+    let Some(item) = maybe_item else {
+        return Err("Promoted work_rule requires non-empty condition and action".to_owned());
+    };
+    let mut combined = doc
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    combined.push(Value::Object(item.clone()));
+    save_context_items_locked(data_dir, owner_id, &Value::Array(combined), "assistant").map_err(
+        |err| match err {
+            SaveContextErr::Validation(msg) | SaveContextErr::Io(msg) => msg,
+        },
+    )?;
+    Ok(Value::Object(item))
+}
+
 async fn handle_update_context_item(
     routes: &NativeRoutes,
     method: &Method,
@@ -1156,17 +1317,14 @@ async fn handle_update_context_item(
         Ok(Value),
         NotFound,
         Validation(String),
-        Fallback,
         Io(String),
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(doc) = load_context_doc(&data_dir, owner_id) else {
-            return UpdateCtxOutcome::Fallback;
-        };
+        let doc = load_context_doc(&data_dir, owner_id);
         let mut items = doc
             .get("items")
             .and_then(Value::as_array)
@@ -1210,12 +1368,18 @@ async fn handle_update_context_item(
                 UpdateCtxOutcome::Ok(Value::Object(saved))
             }
             Err(SaveContextErr::Validation(msg)) => UpdateCtxOutcome::Validation(msg),
-            Err(SaveContextErr::Fallback) => UpdateCtxOutcome::Fallback,
             Err(SaveContextErr::Io(msg)) => UpdateCtxOutcome::Io(msg),
         }
     })
     .await
-    .ok()?;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to update context item",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         UpdateCtxOutcome::Ok(val) => {
@@ -1228,7 +1392,6 @@ async fn handle_update_context_item(
             request_id,
         )),
         UpdateCtxOutcome::Validation(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
-        UpdateCtxOutcome::Fallback => None,
         UpdateCtxOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1250,17 +1413,14 @@ async fn handle_delete_context_item(
     enum DelCtxOutcome {
         Deleted,
         NotFound,
-        Fallback,
         Io(String),
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(mut doc) = load_context_doc(&data_dir, owner_id) else {
-            return DelCtxOutcome::Fallback;
-        };
+        let mut doc = load_context_doc(&data_dir, owner_id);
         let items = doc
             .get("items")
             .and_then(Value::as_array)
@@ -1279,7 +1439,6 @@ async fn handle_delete_context_item(
                 "manual",
             ) {
                 Ok(_) => DelCtxOutcome::Deleted,
-                Err(SaveContextErr::Fallback) => DelCtxOutcome::Fallback,
                 Err(SaveContextErr::Validation(msg) | SaveContextErr::Io(msg)) => {
                     DelCtxOutcome::Io(msg)
                 }
@@ -1310,7 +1469,14 @@ async fn handle_delete_context_item(
         DelCtxOutcome::Deleted
     })
     .await
-    .ok()?;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to delete context item",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         DelCtxOutcome::Deleted => Some(v4_json_response(
@@ -1325,7 +1491,6 @@ async fn handle_delete_context_item(
             path,
             request_id,
         )),
-        DelCtxOutcome::Fallback => None,
         DelCtxOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1348,24 +1513,22 @@ async fn handle_undo_context_change(
         Ok(Value),
         NotFound,
         Conflict(String),
-        Fallback,
         Io(String),
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(doc) = load_context_doc(&data_dir, owner_id) else {
-            return UndoOutcome::Fallback;
-        };
+        let doc = load_context_doc(&data_dir, owner_id);
         let scope = owner_id.to_string();
         let chg_path = context_changes_path(&data_dir, &scope);
-        let mut changes: Vec<Value> = std::fs::read_to_string(&chg_path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.get("changes").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+        let mut changes: Vec<Value> =
+            read_regular_nofollow_to_string_bounded(&chg_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("changes").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
         let Some(pos) = changes
             .iter()
             .position(|c| c.get("id").and_then(Value::as_str) == Some(target_change_id.as_str()))
@@ -1437,7 +1600,6 @@ async fn handle_undo_context_change(
             "manual",
         ) {
             Ok(s) => s,
-            Err(SaveContextErr::Fallback) => return UndoOutcome::Fallback,
             Err(SaveContextErr::Validation(msg) | SaveContextErr::Io(msg)) => {
                 return UndoOutcome::Io(msg);
             }
@@ -1452,7 +1614,14 @@ async fn handle_undo_context_change(
         UndoOutcome::Ok(Value::Object(saved))
     })
     .await
-    .ok()?;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to undo context change",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         UndoOutcome::Ok(val) => Some(v4_json_response(method, StatusCode::OK, &val, request_id)),
@@ -1463,7 +1632,6 @@ async fn handle_undo_context_change(
             request_id,
         )),
         UndoOutcome::Conflict(msg) => Some(v4_conflict(method, &msg, path, request_id)),
-        UndoOutcome::Fallback => None,
         UndoOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1472,7 +1640,9 @@ async fn handle_undo_context_change(
 
 fn load_pending_public(data_dir: &Path, scope: &str) -> Vec<Value> {
     let ppath = pending_path(data_dir, scope);
-    let Ok(text) = std::fs::read_to_string(&ppath) else {
+    let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&ppath, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return Vec::new();
     };
     let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
@@ -1504,11 +1674,11 @@ async fn handle_get_profile(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let payload = tokio::task::spawn_blocking(move || {
+    let Ok(payload) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let doc = load_context_doc(&data_dir, owner_id)?;
+        let doc = load_context_doc(&data_dir, owner_id);
         let items_vec: Vec<Map<String, Value>> = doc
             .get("items")
             .and_then(Value::as_array)
@@ -1518,26 +1688,29 @@ async fn handle_get_profile(
         let parsed_items = parse_legacy_items(&body);
         let chars = body.chars().count();
         let pending = load_pending_public(&data_dir, &owner_id.to_string());
-        Some(json!({
+        json!({
             "body": body,
             "items": parsed_items,
             "chars": chars,
             "pending": pending,
-        }))
+        })
     })
     .await
-    .ok()??;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to read user profile",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method, headers, &payload, request_id,
     ))
 }
 
-fn save_profile_body_locked(
-    data_dir: &Path,
-    owner_id: i64,
-    raw_body: &str,
-) -> Option<Map<String, Value>> {
+fn save_profile_body_locked(data_dir: &Path, owner_id: i64, raw_body: &str) -> Map<String, Value> {
     let scope = owner_id.to_string();
     let ppath = profile_path(data_dir, &scope);
     let trimmed = raw_body.trim();
@@ -1552,9 +1725,8 @@ fn save_profile_body_locked(
                 "path".to_owned(),
                 Value::String(ppath.to_string_lossy().into_owned()),
             );
-            Some(res)
+            res
         }
-        Err(SaveContextErr::Fallback) => None,
         Err(SaveContextErr::Validation(_) | SaveContextErr::Io(_)) => {
             let mut failed = Map::new();
             failed.insert(
@@ -1563,7 +1735,7 @@ fn save_profile_body_locked(
             );
             failed.insert("chars".to_owned(), json!(trimmed.chars().count()));
             failed.insert("saved".to_owned(), Value::Bool(false));
-            Some(failed)
+            failed
         }
     }
 }
@@ -1593,12 +1765,12 @@ async fn handle_put_profile(
         }
     };
     let data_dir = routes.data_dir();
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut save_res = save_profile_body_locked(&data_dir, owner_id, &raw_body)?;
-        let doc = load_context_doc(&data_dir, owner_id)?;
+        let mut save_res = save_profile_body_locked(&data_dir, owner_id, &raw_body);
+        let doc = load_context_doc(&data_dir, owner_id);
         let items_vec: Vec<Map<String, Value>> = doc
             .get("items")
             .and_then(Value::as_array)
@@ -1606,10 +1778,17 @@ async fn handle_put_profile(
             .unwrap_or_default();
         let reparsed = parse_legacy_items(&legacy_markdown(&items_vec));
         save_res.insert("items".to_owned(), Value::Array(reparsed));
-        Some(Value::Object(save_res))
+        Value::Object(save_res)
     })
     .await
-    .ok()??;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to save user profile",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_json_response(method, StatusCode::OK, &res, request_id))
 }
@@ -1656,7 +1835,6 @@ fn apply_new_preference_text(body: &str, text: &str, header: &str) -> Result<Opt
     Ok(Some(new_body))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_resolve_profile_pending(
     routes: &NativeRoutes,
     method: &Method,
@@ -1688,10 +1866,9 @@ async fn handle_resolve_profile_pending(
         NotFound,
         Busy,
         Error,
-        Fallback,
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let scope = owner_id.to_string();
         let ppath = pending_path(&data_dir, &scope);
         let claim = short_id("", 16);
@@ -1779,11 +1956,7 @@ async fn handle_resolve_profile_pending(
             let _guard = context_scope_mutex()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let Some(doc) = load_context_doc(&data_dir, owner_id) else {
-                // Release claim before falling through.
-                let _ = release_pending_claim(&ppath, &target_id, &claim);
-                return PendingOutcome::Fallback;
-            };
+            let doc = load_context_doc(&data_dir, owner_id);
             let items_vec: Vec<Map<String, Value>> = doc
                 .get("items")
                 .and_then(Value::as_array)
@@ -1798,11 +1971,7 @@ async fn handle_resolve_profile_pending(
                     "already_present": true,
                 }),
                 Ok(Some(new_body)) => {
-                    let Some(saved) = save_profile_body_locked(&data_dir, owner_id, &new_body)
-                    else {
-                        let _ = release_pending_claim(&ppath, &target_id, &claim);
-                        return PendingOutcome::Fallback;
-                    };
+                    let saved = save_profile_body_locked(&data_dir, owner_id, &new_body);
                     Value::Object(saved)
                 }
             };
@@ -1852,7 +2021,14 @@ async fn handle_resolve_profile_pending(
         }
     })
     .await
-    .ok()?;
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to resolve pending profile proposal",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         PendingOutcome::Resolved(val) => {
@@ -1876,7 +2052,6 @@ async fn handle_resolve_profile_pending(
             path,
             request_id,
         )),
-        PendingOutcome::Fallback => None,
     }
 }
 
@@ -2263,12 +2438,12 @@ async fn handle_owner_memory_search(
     let project_path = resolve_project_path(routes, query);
     let q_owned = q_str.clone();
 
-    let payload = tokio::task::spawn_blocking(move || {
+    let payload = crate::spawn_blocking(move || {
         let doc = {
             let _guard = context_scope_mutex()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            load_context_doc(&data_dir, owner_id)?
+            load_context_doc(&data_dir, owner_id)
         };
         let lessons_corpus =
             load_all_lesson_records(&data_dir, &project_path, MEMORY_SEARCH_BODY_MAX_CHARS)?;
@@ -2353,14 +2528,22 @@ async fn handle_owner_memory_search(
         }))
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten();
+    let Some(payload) = payload else {
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "Owner memory storage is unavailable for this operation.",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method, headers, &payload, request_id,
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_owner_memory_explain(
     routes: &NativeRoutes,
     method: &Method,
@@ -2377,11 +2560,6 @@ async fn handle_owner_memory_explain(
     if let Err(detail) = parse_top_k_query(query) {
         return Some(v4_bad_request(method, &detail, path, request_id));
     }
-    // Fall through cleanly when `?conversation_id=` asks for Turn provenance scan.
-    if query_param(query, "conversation_id").is_some_and(|s| !s.trim().is_empty()) {
-        return None;
-    }
-
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
     let target_id = item_id.to_owned();
@@ -2392,14 +2570,12 @@ async fn handle_owner_memory_explain(
         Fallback,
     }
 
-    let res = tokio::task::spawn_blocking(move || {
-        let Some(doc) = ({
+    let Ok(res) = crate::spawn_blocking(move || {
+        let doc = {
             let _guard = context_scope_mutex()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             load_context_doc(&data_dir, owner_id)
-        }) else {
-            return ExplainOutcome::Fallback;
         };
 
         let find_ctx = |id: &str| -> Option<Map<String, Value>> {
@@ -2586,8 +2762,14 @@ async fn handle_owner_memory_explain(
             "used_in": Value::Null,
         }))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to explain owner memory item",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         ExplainOutcome::Found(val) => Some(v4_conditional_read_response(
@@ -2599,7 +2781,12 @@ async fn handle_owner_memory_explain(
             path,
             request_id,
         )),
-        ExplainOutcome::Fallback => None,
+        ExplainOutcome::Fallback => Some(v4_native_runtime_unavailable(
+            method,
+            "Owner memory provenance is unavailable for this query.",
+            path,
+            request_id,
+        )),
     }
 }
 
@@ -2628,5 +2815,184 @@ mod tests {
             parsed,
             vec![json!({"header": "Preferences", "text": "Keep answers concise"})]
         );
+    }
+
+    #[tokio::test]
+    async fn user_context_reads_reject_symlinks_and_oversized_files() {
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+        use std::sync::Arc;
+
+        struct DummyCtxStore;
+        impl ApiStoragePort for DummyCtxStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+        }
+
+        let sample_ctx = r#"{"version":1,"items":[{"id":"ctx_secret","type":"response_preference","text":"secret","source":"manual","status":"active"}],"inactive_items":[]}"#;
+        assert!(valid_doc(&serde_json::from_str::<Value>(sample_ctx).unwrap()).is_some());
+        let sample_md = "## Preferences\n- Secret legacy pref\n";
+        let sample_changes = r#"{"version":1,"changes":[{"id":"chg_secret","operation":"create","item_id":"ctx_secret","before":null,"after":{"id":"ctx_secret"},"created_at":"2026-01-01T00:00:00Z","undone_at":""}]}"#;
+        let sample_pending = r#"[{"id":"pend_1","text":"secret"}]"#;
+        let pad_over = |payload: &str| {
+            let pad = (crate::MAX_NATIVE_JSON_BODY_BYTES + 1).saturating_sub(payload.len());
+            format!("{}{payload}", " ".repeat(pad))
+        };
+        let make_sparse = |path: &Path| {
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            let f = std::fs::File::create(path).unwrap();
+            f.set_len((crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64)
+                .unwrap();
+        };
+        let item_count = |doc: &Map<String, Value>| {
+            doc.get("items")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        };
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_ctx = outside.path().join("ctx.json");
+        let outside_md = outside.path().join("profile.md");
+        let outside_chg = outside.path().join("changes.json");
+        let outside_pend = outside.path().join("pending.json");
+        std::fs::write(&outside_ctx, sample_ctx).unwrap();
+        std::fs::write(&outside_md, sample_md).unwrap();
+        std::fs::write(&outside_chg, sample_changes).unwrap();
+        std::fs::write(&outside_pend, sample_pending).unwrap();
+
+        #[cfg(unix)]
+        {
+            // 1. Symlinked context file is ignored (and does not migrate legacy profile).
+            let d1 = tempfile::tempdir().unwrap();
+            let cpath = context_path(d1.path(), "1");
+            std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_ctx, &cpath).unwrap();
+            assert_eq!(item_count(&load_context_doc(d1.path(), 1)), 0);
+
+            // 2. Symlinked legacy profile is not migrated.
+            let d2 = tempfile::tempdir().unwrap();
+            let ppath = profile_path(d2.path(), "2");
+            std::fs::create_dir_all(ppath.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_md, &ppath).unwrap();
+            assert_eq!(item_count(&load_context_doc(d2.path(), 2)), 0);
+            assert!(!context_path(d2.path(), "2").exists());
+
+            // 3. Symlinked root context is not inherited by owner 1.
+            let d3 = tempfile::tempdir().unwrap();
+            let rpath = context_path(d3.path(), "");
+            std::fs::create_dir_all(rpath.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_ctx, &rpath).unwrap();
+            assert_eq!(item_count(&load_context_doc(d3.path(), 1)), 0);
+            assert!(!context_path(d3.path(), "1").exists());
+
+            // 4. Symlinked changes log is neither read on append nor undo.
+            let d4 = tempfile::tempdir().unwrap();
+            let chg_path = context_changes_path(d4.path(), "1");
+            std::fs::create_dir_all(chg_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_chg, &chg_path).unwrap();
+            let routes = NativeRoutes::with_store(Arc::new(DummyCtxStore)).with_data_dir(d4.path());
+            let principal = crate::auth::local_admin_context();
+            let resp = handle_undo_context_change(
+                &routes,
+                &Method::POST,
+                "/api/v4/context/changes/chg_secret/undo",
+                "chg_secret",
+                Some(&principal),
+                "uc-undo-link",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let _ = append_context_change(d4.path(), "1", "create", None, Some(&json!({"id":"x"})));
+            assert!(
+                std::fs::symlink_metadata(&chg_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "append_context_change must not replace or read symlinked changes log"
+            );
+
+            // 5. Symlinked pending profile returns empty.
+            let d5 = tempfile::tempdir().unwrap();
+            let pend_path = pending_path(d5.path(), "1");
+            std::fs::create_dir_all(pend_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_pend, &pend_path).unwrap();
+            assert!(load_pending_public(d5.path(), "1").is_empty());
+        }
+
+        // Oversized valid files and sparse files are rejected across all 6 read sites.
+        let big_ctx_dir = tempfile::tempdir().unwrap();
+        let cpath = context_path(big_ctx_dir.path(), "1");
+        std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+        std::fs::write(&cpath, pad_over(sample_ctx)).unwrap();
+        assert_eq!(item_count(&load_context_doc(big_ctx_dir.path(), 1)), 0);
+        make_sparse(&cpath);
+        assert_eq!(item_count(&load_context_doc(big_ctx_dir.path(), 1)), 0);
+
+        let big_md_dir = tempfile::tempdir().unwrap();
+        let ppath = profile_path(big_md_dir.path(), "2");
+        std::fs::create_dir_all(ppath.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ppath,
+            format!(
+                "{sample_md}{}\n",
+                " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1)
+            ),
+        )
+        .unwrap();
+        assert_eq!(item_count(&load_context_doc(big_md_dir.path(), 2)), 0);
+
+        let big_root_dir = tempfile::tempdir().unwrap();
+        let rpath = context_path(big_root_dir.path(), "");
+        std::fs::create_dir_all(rpath.parent().unwrap()).unwrap();
+        std::fs::write(&rpath, pad_over(sample_ctx)).unwrap();
+        assert_eq!(item_count(&load_context_doc(big_root_dir.path(), 1)), 0);
+
+        let big_chg_dir = tempfile::tempdir().unwrap();
+        let chg_path = context_changes_path(big_chg_dir.path(), "1");
+        std::fs::create_dir_all(chg_path.parent().unwrap()).unwrap();
+        std::fs::write(&chg_path, pad_over(sample_changes)).unwrap();
+        let routes =
+            NativeRoutes::with_store(Arc::new(DummyCtxStore)).with_data_dir(big_chg_dir.path());
+        let principal = crate::auth::local_admin_context();
+        let resp = handle_undo_context_change(
+            &routes,
+            &Method::POST,
+            "/api/v4/context/changes/chg_secret/undo",
+            "chg_secret",
+            Some(&principal),
+            "uc-undo-big",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let big_pend_dir = tempfile::tempdir().unwrap();
+        let pend_path = pending_path(big_pend_dir.path(), "1");
+        std::fs::create_dir_all(pend_path.parent().unwrap()).unwrap();
+        std::fs::write(&pend_path, pad_over(sample_pending)).unwrap();
+        assert!(load_pending_public(big_pend_dir.path(), "1").is_empty());
+        make_sparse(&pend_path);
+        assert!(load_pending_public(big_pend_dir.path(), "1").is_empty());
+
+        // Valid regular context & pending files still load normally.
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_ctx = context_path(ok_dir.path(), "3");
+        std::fs::create_dir_all(ok_ctx.parent().unwrap()).unwrap();
+        std::fs::write(&ok_ctx, sample_ctx).unwrap();
+        assert_eq!(item_count(&load_context_doc(ok_dir.path(), 3)), 1);
+        let ok_pend = pending_path(ok_dir.path(), "3");
+        std::fs::write(&ok_pend, sample_pending).unwrap();
+        assert_eq!(load_pending_public(ok_dir.path(), "3").len(), 1);
     }
 }

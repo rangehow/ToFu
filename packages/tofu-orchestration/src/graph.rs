@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::{json, Map, Value};
 
-use crate::specs::{
-    py_repr, py_str_repr, resolve_node_runtime_param, MAX_SUBFLOW_DEPTH, SCHEMA_ID,
-};
+use crate::specs::{py_repr, resolve_node_runtime_param, MAX_SUBFLOW_DEPTH};
 
 // ── GraphNavigator ──────────────────────────────────────────────────────
 
@@ -16,24 +14,138 @@ pub struct GraphNavigator {
     pub nodes: Map<String, Value>,
     pub fwd: Map<String, Value>,
     pub rev: Map<String, Value>,
+    id_to_idx: HashMap<String, usize>,
+    idx_to_id: Vec<String>,
+    /// Number of entries in `nodes` (`0..node_count` preserves `nodes.keys()` tie-break order).
+    node_count: usize,
+    fwd_adj: Vec<Vec<usize>>,
+    rev_adj: Vec<Vec<usize>>,
+    is_barrier: Vec<bool>,
 }
 
 impl GraphNavigator {
+    fn build_index(
+        nodes: &Map<String, Value>,
+        fwd: &Map<String, Value>,
+        rev: &Map<String, Value>,
+    ) -> (
+        HashMap<String, usize>,
+        Vec<String>,
+        usize,
+        Vec<Vec<usize>>,
+        Vec<Vec<usize>>,
+        Vec<bool>,
+    ) {
+        let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
+        let mut idx_to_id: Vec<String> = Vec::with_capacity(nodes.len());
+        let mut is_barrier: Vec<bool> = Vec::with_capacity(nodes.len());
+
+        for (id, node) in nodes {
+            let idx = idx_to_id.len();
+            id_to_idx.insert(id.clone(), idx);
+            idx_to_id.push(id.clone());
+            let barrier = node
+                .as_object()
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+                == Some("barrier");
+            is_barrier.push(barrier);
+        }
+        let node_count = idx_to_id.len();
+
+        let intern = |id: &str,
+                      id_to_idx: &mut HashMap<String, usize>,
+                      idx_to_id: &mut Vec<String>,
+                      is_barrier: &mut Vec<bool>|
+         -> usize {
+            if let Some(&idx) = id_to_idx.get(id) {
+                idx
+            } else {
+                let idx = idx_to_id.len();
+                id_to_idx.insert(id.to_owned(), idx);
+                idx_to_id.push(id.to_owned());
+                is_barrier.push(false);
+                idx
+            }
+        };
+
+        for map in [fwd, rev] {
+            for (src, arr) in map {
+                intern(src, &mut id_to_idx, &mut idx_to_id, &mut is_barrier);
+                if let Some(items) = arr.as_array() {
+                    for dst in items.iter().filter_map(Value::as_str) {
+                        intern(dst, &mut id_to_idx, &mut idx_to_id, &mut is_barrier);
+                    }
+                }
+            }
+        }
+
+        let total = idx_to_id.len();
+        let mut fwd_adj = vec![Vec::new(); total];
+        let mut rev_adj = vec![Vec::new(); total];
+        for (src, arr) in fwd {
+            if let (Some(&u), Some(items)) = (id_to_idx.get(src), arr.as_array()) {
+                fwd_adj[u].reserve(items.len());
+                for dst in items.iter().filter_map(Value::as_str) {
+                    if let Some(&v) = id_to_idx.get(dst) {
+                        fwd_adj[u].push(v);
+                    }
+                }
+            }
+        }
+        for (dst, arr) in rev {
+            if let (Some(&u), Some(items)) = (id_to_idx.get(dst), arr.as_array()) {
+                rev_adj[u].reserve(items.len());
+                for src in items.iter().filter_map(Value::as_str) {
+                    if let Some(&v) = id_to_idx.get(src) {
+                        rev_adj[u].push(v);
+                    }
+                }
+            }
+        }
+        (
+            id_to_idx, idx_to_id, node_count, fwd_adj, rev_adj, is_barrier,
+        )
+    }
+
     pub fn from_adjacency(
         nodes: Map<String, Value>,
         fwd: Map<String, Value>,
         rev: Map<String, Value>,
     ) -> Self {
-        Self { nodes, fwd, rev }
+        let (id_to_idx, idx_to_id, node_count, fwd_adj, rev_adj, is_barrier) =
+            Self::build_index(&nodes, &fwd, &rev);
+        Self {
+            nodes,
+            fwd,
+            rev,
+            id_to_idx,
+            idx_to_id,
+            node_count,
+            fwd_adj,
+            rev_adj,
+            is_barrier,
+        }
     }
 
     pub fn from_edges(nodes: Map<String, Value>, edges: &[Value]) -> Self {
-        let mut fwd_lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut rev_lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for node_id in nodes.keys() {
-            fwd_lists.insert(node_id.clone(), Vec::new());
-            rev_lists.insert(node_id.clone(), Vec::new());
+        let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
+        let mut idx_to_id: Vec<String> = Vec::with_capacity(nodes.len());
+        let mut is_barrier: Vec<bool> = Vec::with_capacity(nodes.len());
+        for (id, node) in &nodes {
+            let idx = idx_to_id.len();
+            id_to_idx.insert(id.clone(), idx);
+            idx_to_id.push(id.clone());
+            let barrier = node
+                .as_object()
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+                == Some("barrier");
+            is_barrier.push(barrier);
         }
+        let node_count = idx_to_id.len();
+        let mut fwd_adj = vec![Vec::new(); node_count];
+        let mut rev_adj = vec![Vec::new(); node_count];
         for edge in edges {
             let Some(edge_obj) = edge.as_object() else {
                 continue;
@@ -44,46 +156,63 @@ impl GraphNavigator {
             let Some(target) = edge_obj.get("to").and_then(Value::as_str) else {
                 continue;
             };
-            if nodes.contains_key(source) && nodes.contains_key(target) {
-                fwd_lists
-                    .entry(source.to_string())
-                    .or_default()
-                    .push(target.to_string());
-                rev_lists
-                    .entry(target.to_string())
-                    .or_default()
-                    .push(source.to_string());
+            if let (Some(&u), Some(&v)) = (id_to_idx.get(source), id_to_idx.get(target)) {
+                fwd_adj[u].push(v);
+                rev_adj[v].push(u);
             }
         }
-        let mut fwd = Map::new();
-        let mut rev = Map::new();
-        for node_id in nodes.keys() {
+        let mut fwd = Map::with_capacity(node_count);
+        let mut rev = Map::with_capacity(node_count);
+        for (u, node_id) in idx_to_id.iter().enumerate() {
             fwd.insert(
                 node_id.clone(),
-                json!(fwd_lists.get(node_id).cloned().unwrap_or_default()),
+                Value::Array(
+                    fwd_adj[u]
+                        .iter()
+                        .map(|&v| Value::String(idx_to_id[v].clone()))
+                        .collect(),
+                ),
             );
             rev.insert(
                 node_id.clone(),
-                json!(rev_lists.get(node_id).cloned().unwrap_or_default()),
+                Value::Array(
+                    rev_adj[u]
+                        .iter()
+                        .map(|&v| Value::String(idx_to_id[v].clone()))
+                        .collect(),
+                ),
             );
         }
-        Self { nodes, fwd, rev }
+        Self {
+            nodes,
+            fwd,
+            rev,
+            id_to_idx,
+            idx_to_id,
+            node_count,
+            fwd_adj,
+            rev_adj,
+            is_barrier,
+        }
     }
 
-    fn fwd_of(&self, node_id: &str) -> Vec<&str> {
-        self.fwd
-            .get(node_id)
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default()
+    #[inline]
+    fn fwd_of_idx(&self, idx: usize) -> &[usize] {
+        &self.fwd_adj[idx]
     }
 
-    fn rev_of(&self, node_id: &str) -> Vec<&str> {
-        self.rev
-            .get(node_id)
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default()
+    #[inline]
+    fn rev_of_idx(&self, idx: usize) -> &[usize] {
+        &self.rev_adj[idx]
+    }
+
+    #[inline]
+    fn node_order(&self, idx: usize) -> usize {
+        if idx < self.node_count {
+            idx
+        } else {
+            usize::MAX
+        }
     }
 
     pub fn node_label(&self, node_id: &str) -> String {
@@ -100,7 +229,10 @@ impl GraphNavigator {
     }
 
     pub fn single_next(&self, node_id: &str) -> Option<String> {
-        self.fwd_of(node_id).first().map(|s| (*s).to_string())
+        let &u = self.id_to_idx.get(node_id)?;
+        self.fwd_of_idx(u)
+            .first()
+            .map(|&v| self.idx_to_id[v].clone())
     }
 
     pub fn find_start(&self) -> Result<String, String> {
@@ -114,8 +246,8 @@ impl GraphNavigator {
                 return Ok(node_id.clone());
             }
         }
-        for node_id in self.nodes.keys() {
-            if self.rev_of(node_id).is_empty() {
+        for (idx, node_id) in self.idx_to_id[..self.node_count].iter().enumerate() {
+            if self.rev_of_idx(idx).is_empty() {
                 return Ok(node_id.clone());
             }
         }
@@ -123,38 +255,68 @@ impl GraphNavigator {
     }
 
     pub fn reachable(&self, start: &str) -> BTreeSet<String> {
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut stack: Vec<String> = vec![start.to_string()];
-        while let Some(node_id) = stack.pop() {
-            if !seen.insert(node_id.clone()) {
+        self.reachable_before(start, None)
+    }
+
+    fn reachable_before(&self, start: &str, boundary: Option<&str>) -> BTreeSet<String> {
+        if boundary == Some(start) {
+            return BTreeSet::new();
+        }
+        let Some(&start_idx) = self.id_to_idx.get(start) else {
+            let mut single = BTreeSet::new();
+            single.insert(start.to_owned());
+            return single;
+        };
+        let boundary_idx = boundary.and_then(|b| self.id_to_idx.get(b).copied());
+        let mut visited = vec![false; self.idx_to_id.len()];
+        let mut stack = vec![start_idx];
+        let mut seen = BTreeSet::new();
+        while let Some(u) = stack.pop() {
+            if boundary_idx == Some(u) || visited[u] {
                 continue;
             }
-            for succ in self.fwd_of(&node_id) {
-                stack.push(succ.to_string());
+            visited[u] = true;
+            seen.insert(self.idx_to_id[u].clone());
+            for &v in self.fwd_of_idx(u) {
+                if !visited[v] && boundary_idx != Some(v) {
+                    stack.push(v);
+                }
             }
         }
         seen
     }
 
     pub fn can_reach(&self, start: &str, target: &str, avoid: &str) -> bool {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut stack: Vec<String> = vec![start.to_string()];
-        while let Some(node_id) = stack.pop() {
-            if node_id == target {
+        if start == target {
+            return true;
+        }
+        let Some(&start_idx) = self.id_to_idx.get(start) else {
+            return false;
+        };
+        let Some(&target_idx) = self.id_to_idx.get(target) else {
+            return false;
+        };
+        let avoid_idx = if avoid.is_empty() {
+            None
+        } else {
+            self.id_to_idx.get(avoid).copied()
+        };
+        let mut visited = vec![false; self.idx_to_id.len()];
+        let mut stack = vec![start_idx];
+        while let Some(u) = stack.pop() {
+            if u == target_idx {
                 return true;
             }
-            if seen.contains(&node_id)
-                || (!avoid.is_empty() && node_id == avoid && node_id != start)
-            {
+            if visited[u] || (avoid_idx == Some(u) && u != start_idx) {
                 continue;
             }
-            seen.insert(node_id.clone());
-            for succ in self.fwd_of(&node_id) {
-                if succ == target {
+            visited[u] = true;
+            for &v in self.fwd_of_idx(u) {
+                if v == target_idx {
                     return true;
                 }
-                if avoid.is_empty() || succ != avoid {
-                    stack.push(succ.to_string());
+                if !visited[v] && avoid_idx != Some(v) {
+                    stack.push(v);
                 }
             }
         }
@@ -162,17 +324,38 @@ impl GraphNavigator {
     }
 
     pub fn distance(&self, start: &str, target: &str) -> i64 {
-        let mut queue: VecDeque<(String, i64)> = VecDeque::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        queue.push_back((start.to_string(), 0));
-        seen.insert(start.to_string());
-        while let Some((node_id, dist)) = queue.pop_front() {
-            if node_id == target {
+        self.distance_before(start, target, None)
+    }
+
+    fn distance_before(&self, start: &str, target: &str, boundary: Option<&str>) -> i64 {
+        if boundary == Some(start) {
+            return 1 << 30;
+        }
+        if start == target {
+            return 0;
+        }
+        let Some(&start_idx) = self.id_to_idx.get(start) else {
+            return 1 << 30;
+        };
+        let Some(&target_idx) = self.id_to_idx.get(target) else {
+            return 1 << 30;
+        };
+        let boundary_idx = boundary.and_then(|b| self.id_to_idx.get(b).copied());
+        let mut visited = vec![false; self.idx_to_id.len()];
+        let mut queue = VecDeque::new();
+        visited[start_idx] = true;
+        queue.push_back((start_idx, 0_i64));
+        while let Some((u, dist)) = queue.pop_front() {
+            if boundary_idx == Some(u) {
+                continue;
+            }
+            if u == target_idx {
                 return dist;
             }
-            for succ in self.fwd_of(&node_id) {
-                if seen.insert(succ.to_string()) {
-                    queue.push_back((succ.to_string(), dist + 1));
+            for &v in self.fwd_of_idx(u) {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back((v, dist + 1));
                 }
             }
         }
@@ -180,36 +363,37 @@ impl GraphNavigator {
     }
 
     pub fn loop_parts(&self, loop_id: &str) -> (Option<String>, Option<String>) {
-        let successors: Vec<String> = self
-            .fwd_of(loop_id)
-            .into_iter()
-            .map(ToString::to_string)
-            .collect();
-        let mut body: Option<String> = None;
-        let mut exit_node: Option<String> = None;
-        for succ in &successors {
-            if self.can_reach(succ, loop_id, loop_id) {
+        let Some(&loop_idx) = self.id_to_idx.get(loop_id) else {
+            return (None, None);
+        };
+        let successors = self.fwd_of_idx(loop_idx);
+        let mut body: Option<usize> = None;
+        let mut exit_node: Option<usize> = None;
+        for &succ in successors {
+            if self.can_reach(&self.idx_to_id[succ], loop_id, loop_id) {
                 if body.is_none() {
-                    body = Some(succ.clone());
+                    body = Some(succ);
                 }
             } else if exit_node.is_none() {
-                exit_node = Some(succ.clone());
+                exit_node = Some(succ);
             }
         }
         if body.is_none() {
-            body = successors.first().cloned();
+            body = successors.first().copied();
         }
         if exit_node.is_none() {
-            exit_node = successors
-                .iter()
-                .find(|s| Some(*s) != body.as_ref())
-                .cloned();
+            exit_node = successors.iter().copied().find(|&s| Some(s) != body);
         }
-        (body, exit_node)
+        (
+            body.map(|i| self.idx_to_id[i].clone()),
+            exit_node.map(|i| self.idx_to_id[i].clone()),
+        )
     }
 
     pub fn find_loop_planner(&self, loop_id: &str, body_entry: Option<&str>) -> Option<String> {
-        for pred in self.rev_of(loop_id) {
+        let &loop_idx = self.id_to_idx.get(loop_id)?;
+        for &pred_idx in self.rev_of_idx(loop_idx) {
+            let pred = self.idx_to_id[pred_idx].as_str();
             let is_role = self
                 .nodes
                 .get(pred)
@@ -231,51 +415,114 @@ impl GraphNavigator {
     }
 
     pub fn find_common_barrier(&self, branches: &[String]) -> Option<String> {
+        self.find_common_barrier_before(branches, None)
+    }
+
+    /// Rank common nodes without following feedback into another iteration.
+    /// Computes single-source BFS distances from `branches[0]` once and
+    /// intersects remaining branches with integer reachability sweeps.
+    pub(crate) fn find_common_barrier_before(
+        &self,
+        branches: &[String],
+        boundary: Option<&str>,
+    ) -> Option<String> {
         if branches.is_empty() {
             return None;
         }
-        let mut iter = branches.iter().map(|b| self.reachable(b));
-        let mut common = iter.next().unwrap_or_default();
-        for set in iter {
-            common = common.intersection(&set).cloned().collect();
-        }
-        let barriers: Vec<String> = common
-            .iter()
-            .filter(|id| {
-                self.nodes
-                    .get(*id)
-                    .and_then(Value::as_object)
-                    .and_then(|o| o.get("kind"))
-                    .and_then(Value::as_str)
-                    == Some("barrier")
-            })
-            .cloned()
-            .collect();
-        let candidates: Vec<String> = if !barriers.is_empty() {
-            barriers
-        } else {
-            common.into_iter().collect()
-        };
-        if candidates.is_empty() {
+        let first_branch = &branches[0];
+        if boundary == Some(first_branch.as_str()) {
             return None;
         }
-        let order: HashMap<&str, usize> = self
-            .nodes
-            .keys()
-            .enumerate()
-            .map(|(idx, k)| (k.as_str(), idx))
-            .collect();
-        let first_branch = &branches[0];
-        candidates.into_iter().min_by_key(|node_id| {
-            (
-                self.distance(first_branch, node_id),
-                *order.get(node_id.as_str()).unwrap_or(&usize::MAX),
-            )
-        })
+        let Some(&first_idx) = self.id_to_idx.get(first_branch.as_str()) else {
+            // Unindexed branch only reaches itself; common iff every branch equals it.
+            return branches
+                .iter()
+                .all(|b| b == first_branch)
+                .then(|| first_branch.clone());
+        };
+        let boundary_idx = boundary.and_then(|b| self.id_to_idx.get(b).copied());
+        let total = self.idx_to_id.len();
+
+        // Single BFS from `first_branch` yields both its reachable set AND
+        // exact shortest-path distances to every reachable candidate.
+        let mut dist_from_first = vec![1_i64 << 30; total];
+        let mut common_count = vec![0usize; total];
+        let mut queue = VecDeque::new();
+        dist_from_first[first_idx] = 0;
+        common_count[first_idx] = 1;
+        queue.push_back(first_idx);
+        let mut first_reachable: Vec<usize> = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            first_reachable.push(u);
+            let next_dist = dist_from_first[u] + 1;
+            for &v in self.fwd_of_idx(u) {
+                if boundary_idx != Some(v) && common_count[v] == 0 {
+                    common_count[v] = 1;
+                    dist_from_first[v] = next_dist;
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        // Reuse one stamp array and one stack across all remaining branches.
+        let mut stamp_seen = vec![0usize; total];
+        let mut stack: Vec<usize> = Vec::new();
+        for (offset, branch) in branches[1..].iter().enumerate() {
+            if boundary == Some(branch.as_str()) {
+                return None;
+            }
+            let &b_idx = self.id_to_idx.get(branch.as_str())?;
+            let stamp = offset + 1;
+            let expected_prev = stamp;
+            let mut survivors = 0usize;
+            stack.clear();
+            stack.push(b_idx);
+            while let Some(u) = stack.pop() {
+                if boundary_idx == Some(u) || stamp_seen[u] == stamp {
+                    continue;
+                }
+                stamp_seen[u] = stamp;
+                if common_count[u] == expected_prev {
+                    common_count[u] = expected_prev + 1;
+                    survivors += 1;
+                }
+                for &v in self.fwd_of_idx(u) {
+                    if boundary_idx != Some(v) && stamp_seen[v] != stamp {
+                        stack.push(v);
+                    }
+                }
+            }
+            if survivors == 0 {
+                return None;
+            }
+        }
+
+        let target_count = branches.len();
+        let mut best_barrier: Option<(i64, usize, usize)> = None;
+        let mut best_any: Option<(i64, usize, usize)> = None;
+        for u in first_reachable {
+            if common_count[u] != target_count {
+                continue;
+            }
+            let key = (dist_from_first[u], self.node_order(u), u);
+            if self.is_barrier[u] {
+                if best_barrier.is_none_or(|best| (key.0, key.1) < (best.0, best.1)) {
+                    best_barrier = Some(key);
+                }
+            } else if best_barrier.is_none()
+                && best_any.is_none_or(|best| (key.0, key.1) < (best.0, best.1))
+            {
+                best_any = Some(key);
+            }
+        }
+
+        best_barrier
+            .or(best_any)
+            .map(|(_, _, idx)| self.idx_to_id[idx].clone())
     }
 }
 
-// ── Canvas layout (_layout.py) ──────────────────────────────────────────
+// ── Canvas layout (_layout) ──────────────────────────────────────────
 
 fn is_finite_coord(val: Option<&Value>) -> bool {
     let Some(v) = val else {
@@ -517,214 +764,39 @@ pub fn project_definition_layout(defn: &Value) -> Value {
     projected
 }
 
-// ── Inline-subflow macro expansion (_subflow_expansion.py) ──────────────
+// ── Inline-subflow macro expansion (_subflow_expansion) ──────────────
 
 pub fn expand_subflows(
     definition: &Value,
     resolved_refs: &Map<String, Value>,
     depth: usize,
 ) -> Result<Value, String> {
-    if depth > MAX_SUBFLOW_DEPTH {
-        return Err(format!(
-            "subflow nesting exceeds MAX_SUBFLOW_DEPTH ({MAX_SUBFLOW_DEPTH})"
-        ));
-    }
-    let nodes = definition
-        .as_object()
-        .and_then(|o| o.get("nodes"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let edges = definition
-        .as_object()
-        .and_then(|o| o.get("edges"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    use tofu_contracts::orchestration_subflow::{self, SubflowExpansionError};
 
-    let has_inline = nodes.iter().any(|node| {
-        node.as_object().is_some_and(|o| {
-            o.get("type").and_then(Value::as_str) == Some("subflow")
-                && resolve_node_runtime_param(node, "scope").as_str() == Some("inline")
-        })
-    });
-    if !has_inline {
-        return Ok(definition.clone());
-    }
-
-    let mut out_nodes: Vec<Value> = Vec::new();
-    let mut out_edges: Vec<Value> = edges.into_iter().filter(Value::is_object).collect();
-
-    for node in nodes {
-        let is_subflow = node
-            .as_object()
-            .and_then(|o| o.get("type"))
-            .and_then(Value::as_str)
-            == Some("subflow");
-        if !is_subflow {
-            out_nodes.push(node);
-            continue;
+    orchestration_subflow::expand_subflows(definition, resolved_refs, depth, &|result| {
+        layout_definition_in_place(result, 230, 150, 40, 30);
+    })
+    .map_err(|error| match error {
+        SubflowExpansionError::Depth => {
+            format!("subflow nesting exceeds MAX_SUBFLOW_DEPTH ({MAX_SUBFLOW_DEPTH})")
         }
-        if resolve_node_runtime_param(&node, "scope").as_str() == Some("isolated") {
-            out_nodes.push(node);
-            continue;
+        SubflowExpansionError::InvalidReference { node, reference } => format!(
+            "subflow {} ref {} did not resolve to a definition",
+            py_repr(&node),
+            py_repr(&reference),
+        ),
+        SubflowExpansionError::UnresolvedReference { node, reference } => format!(
+            "subflow {} has a ref {} but no resolver was supplied to expand it",
+            py_repr(&node),
+            py_repr(&reference),
+        ),
+        SubflowExpansionError::InconsistentBranchEdges => {
+            "subflow expansion could not preserve ordered branch edges".to_owned()
         }
-        let subflow_id_val = node.get("id").cloned().unwrap_or(Value::Null);
-        let subflow_id = subflow_id_val.as_str().unwrap_or("").to_string();
-        let params = node
-            .get("params")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let child_raw = match params.get("definition") {
-            Some(c) if !c.is_null() => c.clone(),
-            _ => {
-                let ref_val = params.get("ref").cloned().unwrap_or(Value::Null);
-                let ref_str = ref_val.as_str().filter(|s| !s.is_empty());
-                match ref_str.and_then(|r| resolved_refs.get(r)) {
-                    Some(resolved) if resolved.is_object() => resolved.clone(),
-                    Some(_) => {
-                        return Err(format!(
-                            "subflow {} ref {} did not resolve to a definition",
-                            py_repr(&subflow_id_val),
-                            py_repr(&ref_val),
-                        ));
-                    }
-                    None => {
-                        return Err(format!(
-                            "subflow {} has a ref {} but no resolver was supplied to expand it",
-                            py_repr(&subflow_id_val),
-                            py_repr(&ref_val),
-                        ));
-                    }
-                }
-            }
-        };
-
-        let child = expand_subflows(&child_raw, resolved_refs, depth + 1)?;
-        let child_nodes: Vec<Value> = child
-            .get("nodes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(Value::is_object)
-            .collect();
-        let child_edges: Vec<Value> = child
-            .get("edges")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(Value::is_object)
-            .collect();
-
-        let prefix = format!("{subflow_id}/");
-        let prefixed = |cid: &str| format!("{prefix}{cid}");
-
-        let child_starts: HashSet<String> = child_nodes
-            .iter()
-            .filter(|c| c.get("kind").and_then(Value::as_str) == Some("start"))
-            .filter_map(|c| c.get("id").and_then(Value::as_str))
-            .map(ToString::to_string)
-            .collect();
-        let child_stops: HashSet<String> = child_nodes
-            .iter()
-            .filter(|c| c.get("kind").and_then(Value::as_str) == Some("stop"))
-            .filter_map(|c| c.get("id").and_then(Value::as_str))
-            .map(ToString::to_string)
-            .collect();
-
-        let entries: Vec<String> = child_edges
-            .iter()
-            .filter(|e| {
-                e.get("from")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| child_starts.contains(s))
-            })
-            .filter_map(|e| e.get("to").and_then(Value::as_str))
-            .map(ToString::to_string)
-            .collect();
-        let exits: Vec<String> = child_edges
-            .iter()
-            .filter(|e| {
-                e.get("to")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| child_stops.contains(s))
-            })
-            .filter_map(|e| e.get("from").and_then(Value::as_str))
-            .map(ToString::to_string)
-            .collect();
-
-        for child_node in &child_nodes {
-            let cid = child_node.get("id").and_then(Value::as_str).unwrap_or("");
-            if child_starts.contains(cid) || child_stops.contains(cid) {
-                continue;
-            }
-            let mut spliced = child_node.clone();
-            if let Some(so) = spliced.as_object_mut() {
-                so.insert("id".into(), json!(prefixed(cid)));
-            }
-            out_nodes.push(spliced);
-        }
-
-        for child_edge in &child_edges {
-            let source = child_edge.get("from").and_then(Value::as_str).unwrap_or("");
-            let target = child_edge.get("to").and_then(Value::as_str).unwrap_or("");
-            if child_starts.contains(source)
-                || child_stops.contains(target)
-                || child_stops.contains(source)
-                || child_starts.contains(target)
-            {
-                continue;
-            }
-            out_edges.push(json!({
-                "from": prefixed(source),
-                "to": prefixed(target),
-            }));
-        }
-
-        let mut rewired: Vec<Value> = Vec::new();
-        for edge in out_edges {
-            let from_s = edge.get("from").and_then(Value::as_str);
-            let to_s = edge.get("to").and_then(Value::as_str);
-            if to_s == Some(subflow_id.as_str()) {
-                for entry in &entries {
-                    rewired.push(json!({
-                        "from": edge.get("from").cloned().unwrap_or(Value::Null),
-                        "to": prefixed(entry),
-                    }));
-                }
-            } else if from_s == Some(subflow_id.as_str()) {
-                for exit_id in &exits {
-                    rewired.push(json!({
-                        "from": prefixed(exit_id),
-                        "to": edge.get("to").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-            } else {
-                rewired.push(edge);
-            }
-        }
-        out_edges = rewired;
-    }
-
-    let schema = definition
-        .get("schema")
-        .cloned()
-        .unwrap_or_else(|| json!(SCHEMA_ID));
-    let name = definition.get("name").cloned().unwrap_or_else(|| json!(""));
-    let mut result = json!({
-        "schema": schema,
-        "name": name,
-        "nodes": out_nodes,
-        "edges": out_edges,
-    });
-    layout_definition_in_place(&mut result, 230, 150, 40, 30);
-    Ok(result)
+    })
 }
 
-// ── Dry-run plan compiler (plan.py) ─────────────────────────────────────
+// ── Dry-run plan compiler (plan) ─────────────────────────────────────
 
 pub fn compile_plan(definition: &Value) -> Value {
     let verdict = crate::validation::validate_definition(definition, 0, &BTreeSet::new());
@@ -851,7 +923,7 @@ pub fn compile_plan(definition: &Value) -> Value {
     })
 }
 
-// ── Dynamic fanout expansion validation & DAG check (fanout_runtime.py) ──
+// ── Dynamic fanout expansion validation & DAG check (fanout_runtime) ──
 
 pub fn validate_fanout_expansion_specs(text: &str) -> Result<Value, String> {
     if text.len() > 64 * 1024 {
@@ -993,7 +1065,7 @@ pub fn validate_fanout_expansion_specs(text: &str) -> Result<Value, String> {
         return Err("fanout contains duplicate ids or unknown dependencies".to_string());
     }
 
-    // Kahn's algorithm cycle check matching lib/swarm/planner.py::resolve_execution_order.
+    // Kahn's algorithm cycle check matching packages/tofu-orchestration/src
     let mut in_degree: BTreeMap<String, usize> = ids_set.iter().map(|id| (id.clone(), 0)).collect();
     let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (id, deps) in &deps_by_id {
@@ -1033,7 +1105,50 @@ pub fn validate_fanout_expansion_specs(text: &str) -> Result<Value, String> {
     Ok(Value::Array(specs))
 }
 
-#[allow(dead_code)]
-fn _keep_py_str_repr() -> String {
-    py_str_repr("")
+#[cfg(test)]
+mod graph_perf_tests {
+    use super::*;
+
+    #[test]
+    fn navigator_1000_node_fanout_common_barrier_parity_and_speed() {
+        let mut nodes = Map::new();
+        let mut edges = Vec::new();
+        nodes.insert("start".into(), json!({"id": "start", "kind": "start"}));
+        let mut branches = Vec::with_capacity(500);
+        // 500 parallel branches, each 2 hops long -> 1,002 nodes converging on barrier_near -> barrier_far.
+        for i in 0..500usize {
+            let b = format!("b_{i:04}");
+            let m = format!("m_{i:04}");
+            nodes.insert(b.clone(), json!({"id": b, "kind": "step"}));
+            nodes.insert(m.clone(), json!({"id": m, "kind": "step"}));
+            edges.push(json!({"from": "start", "to": b}));
+            edges.push(json!({"from": b, "to": m}));
+            edges.push(json!({"from": m, "to": "barrier_near"}));
+            branches.push(b);
+        }
+        nodes.insert(
+            "barrier_near".into(),
+            json!({"id": "barrier_near", "kind": "barrier"}),
+        );
+        nodes.insert(
+            "barrier_far".into(),
+            json!({"id": "barrier_far", "kind": "barrier"}),
+        );
+        edges.push(json!({"from": "barrier_near", "to": "barrier_far"}));
+
+        let nav = GraphNavigator::from_edges(nodes, &edges);
+        let started = std::time::Instant::now();
+        let common = nav.find_common_barrier(&branches);
+        let elapsed = started.elapsed();
+
+        assert_eq!(common.as_deref(), Some("barrier_near"));
+        assert_eq!(nav.distance("b_0000", "barrier_near"), 2);
+        assert_eq!(nav.distance("b_0000", "barrier_far"), 3);
+        assert!(nav.can_reach("start", "barrier_far", ""));
+        assert!(!nav.can_reach("start", "barrier_far", "barrier_near"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "1,000-node fanout common barrier took {elapsed:?}"
+        );
+    }
 }

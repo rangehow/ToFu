@@ -1,6 +1,10 @@
 /** Native UI over persisted response data. No model markup, script or business state.
  * Entries own reader disclosure, compatible focus and abortable image requests.
  */
+import '../styles/application/03-rich-response.css';
+import '../styles/application/03-rich-choices.css';
+import '../styles/application/03-rich-citations.css';
+import '../styles/application/03-data-chart.css';
 import { createButton, createDisclosureSummary, createProgress } from '../ui';
 import { request, resolvePath } from '../api/transport';
 
@@ -18,6 +22,7 @@ import { renderSurfaceBlock } from './surface-blocks';
 import { renderGuidanceForm } from './guidance-form';
 import { renderResourcePanel } from './resource-panel';
 import { createResponseLayout } from './layout';
+import { registerRichResponseDisposer } from './detect';
 import type { SurfaceContext, ResourceHub } from './resource-client';
 export interface RichPorts {
   surfaceContext?: SurfaceContext;
@@ -49,6 +54,7 @@ export function disposeRichResponse(host: HTMLElement): void {
   mounts.get(host)?.entries.forEach(entry => entry.dispose());
   mounts.delete(host);
 }
+registerRichResponseDisposer(disposeRichResponse);
 
 /** A claimed pass cannot override an observable missed absolute budget. */
 export function metricStatus(value: metric): metric['status'] {
@@ -107,6 +113,7 @@ export function renderRichResponse(host: HTMLElement, value: unknown, ports: Ric
     const details = doc.createElement('details');
     details.className = 'rich-block';
     details.dataset.richBlock = block.id;
+    details.dataset.richBlockType = block.type;
     details.open = old ? old.node.open : true;
     details.append(createDisclosureSummary(doc, block.title));
     const abort = new AbortController();
@@ -228,7 +235,7 @@ export function renderRichResponse(host: HTMLElement, value: unknown, ports: Ric
         details.append(warning);
       }
     };
-    const image = (item: asset) => {
+    const image = (item: asset, container: HTMLElement = details) => {
       const figure = doc.createElement('figure');
       const status = element('p', text('rich.loading', 'Loading image…'));
       status.setAttribute('role', 'status');
@@ -324,7 +331,7 @@ export function renderRichResponse(host: HTMLElement, value: unknown, ports: Ric
           if (image && objectUrl) ports.previewImage?.(objectUrl);
         })] : []));
       figure.append(actions);
-      details.append(figure);
+      container.append(figure);
       initialImages.push(load);
     };
     let resource: Entry['resource'];
@@ -368,7 +375,14 @@ export function renderRichResponse(host: HTMLElement, value: unknown, ports: Ric
         if (item.budget !== undefined) row.append(element('p', `${text('rich.budget', 'Budget')}: ${number(item.budget)} ${item.unit}`));
         details.append(row);
       }
-    } else if (block.type === 'image_gallery') block.images.forEach(image);
+    } else if (block.type === 'image_gallery') {
+      const grid = element('div');
+      grid.className = 'rich-gallery-grid';
+      const count = block.images.length;
+      grid.dataset.mediaCount = count <= 1 ? '1' : count === 2 ? '2' : count === 3 ? '3' : 'many';
+      block.images.forEach(item => image(item, grid));
+      details.append(grid);
+    }
     else if (block.type === 'evidence') {
       const list = element('dl');
       block.items.forEach(item => list.append(element('dt', item.label), element('dd', item.value)));

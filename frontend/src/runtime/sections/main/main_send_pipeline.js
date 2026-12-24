@@ -320,7 +320,21 @@ function _sendAbortError() {
   }
 }
 
-async function sendMessage() {
+function _resolveBusySendMode(convId, opts) {
+  if (typeof runtimeScope.resolveBusyDeliveryForSend === 'function') {
+    return runtimeScope.resolveBusyDeliveryForSend({
+      isCoordinator: Boolean(runtimeScope.isCoordinatorConversation?.(convId)),
+      explicitOverride: opts?.deliveryModeOverride ?? null,
+      invertDefault: Boolean(opts?.invertBusyDelivery),
+    });
+  }
+  if (runtimeScope.isCoordinatorConversation?.(convId)) {
+    return opts?.invertBusyDelivery ? 'queue' : 'steer';
+  }
+  return opts?.invertBusyDelivery ? 'steer' : 'queue';
+}
+
+async function sendMessage(sendOpts) {
   if (isBootSendBlocked()) {
     showToast(t('boot.sendPaused'), 'info');
     return;
@@ -363,6 +377,10 @@ async function sendMessage() {
       return;
     }
   }
+  if (typeof desktopControl !== 'undefined' && desktopControl.blocksSend(activeConvId)) {
+    showToast(t('toolbar.desktopPending'), 'info');
+    return;
+  }
   const selectionAtSend = activeConvId;
   const lane = String(selectionAtSend || _NEW_CONVERSATION_SUBMISSION_LANE);
   const pending = _composerSubmissionGate.isPending(lane);
@@ -382,7 +400,7 @@ async function sendMessage() {
   try {
     await _composerSubmissionGate.run(lane, async () => {
       if (activeConvId !== selectionAtSend) return false;
-      return Boolean(await _submitComposerDraft());
+      return Boolean(await _submitComposerDraft(sendOpts));
     });
   } catch (error) {
     // Preparation is before the optimistic-draft transaction. Its failures
@@ -396,18 +414,18 @@ async function sendMessage() {
   }
 }
 
-async function _submitComposerDraft() {
+async function _submitComposerDraft(sendOpts) {
   const selectionBeforePreparation = activeConvId;
   const input = document.getElementById('userInput');
   if (!input) return;
   const initialText = input.value.trim();
-  if (!initialText && pendingImages.length === 0 && pendingPdfTexts.length === 0
-      && pendingVideos.length === 0) {
+  const hasPendingIntent = Boolean(runtimeScope.peekPendingComposerIntent?.());
+  if (!initialText && !hasPendingIntent && pendingImages.length === 0
+      && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
     return;
   }
 
-  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean)
-    || (typeof _pendingLogClean !== 'undefined' ? _pendingLogClean : null);
+  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean) || null;
   if (pendingLogClean) {
     const cleanup = pendingLogClean;
     const descriptions = cleanup.ops.map((operation) => operation.desc).join('、');
@@ -429,8 +447,6 @@ async function _submitComposerDraft() {
     }
     if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.hideLogCleanBanner === 'function') {
       runtimeScope.hideLogCleanBanner();
-    } else if (typeof hideLogCleanBanner === 'function') {
-      hideLogCleanBanner();
     }
   }
 
@@ -451,8 +467,8 @@ async function _submitComposerDraft() {
   }
   if (activeConvId !== selectionBeforePreparation) return;
   const finalText = input.value.trim();
-  if (!finalText && pendingImages.length === 0 && pendingPdfTexts.length === 0
-      && pendingVideos.length === 0) {
+  if (!finalText && !hasPendingIntent && pendingImages.length === 0
+      && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
     return;
   }
 
@@ -497,7 +513,7 @@ async function _submitComposerDraft() {
     // The minted conversation now owns this submission; a slow ACK must not
     // block sending from the next empty new-chat composer.
     _composerSubmissionGate.rekey(_NEW_CONVERSATION_SUBMISSION_LANE, conv.id);
-    sessionStorage.setItem('tofu_activeConvId', conv.id);
+    try { sessionStorage.setItem('tofu_activeConvId', conv.id); } catch (_) {}
     captureActiveConversationSettings();
     renderConversationList();
   }
@@ -525,7 +541,7 @@ async function _submitComposerDraft() {
   };
   let injectMode;
   if (runtimeScope.ConversationTurnRead?.activeMainAttemptId?.(conv)) {
-    injectMode = await _promptInjectMode(convId);
+    injectMode = _resolveBusySendMode(convId, sendOpts);
     if (injectMode === 'cancel') return false;
   }
   draft.commandId = _composerCommandId(draft);
@@ -552,11 +568,15 @@ async function _submitComposerDraft() {
   const readyLegacyVideos = draft.videos.filter(
     (video) => video && !video.attachmentId && !video._status,
   );
+  const capturedTurnIntent = typeof runtimeScope.consumePendingComposerIntent === 'function'
+    ? runtimeScope.consumePendingComposerIntent() : null;
+  const visibleText = finalText || capturedTurnIntent?.displayLabel || '';
   const msgPayload = {
-    text: finalText,
+    text: visibleText,
     images: [...draft.images],
     timestamp: Date.now(),
     _msgId: draft.commandId,
+    ...(capturedTurnIntent ? { turnIntent: capturedTurnIntent } : {}),
   };
   const mediaAttachments = [
     ...referencedDocuments.map((documentAttachment) =>
@@ -582,7 +602,7 @@ async function _submitComposerDraft() {
 
   const draftProjection = {
     role: 'user',
-    content: finalText,
+    content: visibleText,
     images: msgPayload.images,
     timestamp: msgPayload.timestamp,
     _msgId: msgPayload._msgId,
@@ -728,8 +748,14 @@ async function _submitComposerDraft() {
     }
     let acknowledgement;
     let selectedInjectMode = injectMode;
+    let ownedImagePayload;
     for (let submissionAttempt = 0; submissionAttempt < 2; submissionAttempt += 1) {
       try {
+        if (!ownedImagePayload && draft.images.length) {
+          const images = await Promise.all(draft.images.map((image) =>
+            _ensureOwnedImageAttachment(image, sendStart.signal)));
+          ownedImagePayload = { ...msgPayload, images };
+        }
         /* Every repeat sends the same frozen request and command identity,
          * so a commit whose ACK was lost replays instead of duplicating.
          * A Stop never aborts the request already sent: its answer (aborted
@@ -740,13 +766,17 @@ async function _submitComposerDraft() {
           signal: sendStart.signal,
           inFlightOnCancel: 'settle',
           run: (signal) => runtimeScope.ConversationTurnStore.submitConversation(
-            conv, msgPayload, sendConfig, buildTurnSubmissionExtra({
-              commandId: draft.commandId,
-              settings: sendSettings,
-              config: sendConfig,
-              signal,
-              injectMode: selectedInjectMode,
-            })),
+            conv, (ownedImagePayload || msgPayload),
+            sendConfig, {
+              ...buildTurnSubmissionExtra({
+                commandId: draft.commandId,
+                settings: sendSettings,
+                config: sendConfig,
+                signal,
+                injectMode: selectedInjectMode,
+              }),
+              ...(capturedTurnIntent ? { turnIntent: capturedTurnIntent } : {}),
+            }),
           onRetry: announceAutomaticRetry,
         });
         break;
@@ -760,7 +790,7 @@ async function _submitComposerDraft() {
          * authority; retry then reuses the same idempotency command identity. */
         clearOptimisticEcho();
         _restoreCapturedComposerDraft(draft);
-        const racedChoice = await _promptInjectMode(convId);
+        const racedChoice = _resolveBusySendMode(convId, sendOpts);
         if (racedChoice === 'cancel') {
           _forgetComposerCommand(draft.commandId);
           return false;
@@ -933,7 +963,7 @@ async function _submitComposerDraft() {
 /**
  * Count of DISPATCHABLE queued messages for a conversation.
  *
- * Mirrors the backend's `_get_queue_depth` (lib/message_queue.py), which
+ * Mirrors the backend's `_get_queue_depth` (packages/tofu-server/src/execution_host), which
  * excludes the legacy autopilot marker (kind='autopilot'). That compatibility
  * row is not dispatchable; the new ``goal_continuation`` command is. Every frontend
  * gate that means "is there pending work the backend will start next?" MUST
@@ -950,9 +980,8 @@ if (typeof window !== 'undefined') runtimeScope._dispatchableQueueCount = _dispa
 /** Read the queue from the same immutable store that projects the transcript. */
 function _queueItemsForConversation(convId) {
   if (!convId || !runtimeScope.ConversationTurnStore) return [];
-  const state = runtimeScope.ConversationTurnStore
-    .ensureRuntimeStore(convId).getState();
-  return Array.isArray(state.queueItems) ? state.queueItems : [];
+  const state = runtimeScope.ConversationTurnStore.readRuntimeState?.(convId);
+  return Array.isArray(state?.queueItems) ? state.queueItems : [];
 }
 
 async function _waitForVlmParsing(userMsg, convId, signal) {
@@ -1056,19 +1085,15 @@ const _QUEUE_ICON_X = `<svg width="10" height="10" viewBox="0 0 24 24" fill="non
 function renderPendingQueueUI(convId) {
   const _isActive = (typeof activeConvId !== 'undefined') && convId === activeConvId;
   let container = document.getElementById("pendingQueueBar");
+  // Ordinary pending turns are owned exclusively by ConversationSurface's
+  // collapsible queue drawer (.conversation-queue). This composer bar only
+  // renders the retired legacy autopilot sentinel when present, and removes
+  // itself synchronously when absent so it never collides with the drawer.
   const sentinels = _queueItemsForConversation(convId)
     .filter((item) => item && item.kind === 'autopilot');
   if (sentinels.length === 0) {
     if (container && _isActive) {
-      container.classList.add('queue-removing');
-      setTimeout(() => {
-        /* Idempotent: only remove if nothing repainted since. A later
-         * ``renderPendingQueueUI(activeConvId)`` clears ``queue-removing`` when
-         * it repopulates the same container. */
-        if (container && container.parentNode && container.classList.contains('queue-removing')) {
-          container.remove();
-        }
-      }, 200);
+      container.remove();
     }
     return;
   }
@@ -1082,9 +1107,9 @@ function renderPendingQueueUI(convId) {
   }
   container.classList.remove('queue-removing');
   /* Cancel on the sentinel row = DISARM (not just queue-remove). */
-  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autopilot will take over';
-  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autopilot';
-  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autopilot armed';
+  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autonomous continuation queued';
+  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autonomous continuation';
+  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autonomous mode armed';
   const rows = sentinels.map(() => `<div class="pending-queue-item pending-queue-autopilot">
     <span class="queue-item-number queue-item-autopilot-icon">${_QUEUE_ICON_AUTOPILOT}</span>
     <span class="queue-item-text">${escapeHtml(apLabel)}</span>
@@ -1094,6 +1119,35 @@ function renderPendingQueueUI(convId) {
     <span class="queue-header-label">${escapeHtml(headerLabel)}</span>
   </div><div class="queue-items">${rows}</div>`;
 }
+
+/**
+ * Bulk-clear all non-running pending queued turns for `convId` via
+ * `DELETE /api/v4/chat/queue/{conv_id}?scope=pending` (leaving any active
+ * running attempt untouched), then re-hydrate the authoritative TurnStore.
+ */
+async function _clearPendingQueue(convId) {
+  if (!convId || typeof Api === 'undefined' || !Api.chat?.queueClearPending) return null;
+  try {
+    const resp = await Api.chat.queueClearPending(convId);
+    const removed = Number(resp?.removedCount ?? 0);
+    if (typeof showToast === 'function') {
+      const msg = (typeof t === 'function')
+        ? t('queue.clearedToast', { count: removed })
+        : `Cleared ${removed} pending queued message(s)`;
+      showToast(msg, 'success');
+    }
+    await _refreshServerQueue(convId);
+    return resp;
+  } catch (err) {
+    console.warn('[Queue] clear pending queue failed:', err);
+    if (typeof showToast === 'function') {
+      const msg = (typeof t === 'function') ? t('queue.clearFailed') : 'Failed to clear pending queue';
+      showToast(msg, 'error');
+    }
+    return null;
+  }
+}
+if (typeof window !== 'undefined') runtimeScope.clearPendingQueue = _clearPendingQueue;
 
 /**
  * Cancel a legacy autopilot marker from the queue bar. The disarm endpoint

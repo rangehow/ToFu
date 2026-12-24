@@ -195,6 +195,11 @@ explicit disclosure/display actions flush that path before another UI action.
 Cancellation, host replacement and inactive-conversation checks guard every
 delivery. Scroll anchors retain separate leaf and Turn fallback offsets.
 
+`ui/round-outline.ts` refreshes active call searches as a round streams or
+replays. It keeps the query and current page when available, updates the
+localized match count, and reuses buttons by block ID. If a focused result
+leaves the page, focus returns to the search field. See `ui/round-outline.test.ts`.
+
 The equality owner charges each compared value against 4096 visits and stops at
 depth 32. Matching identity remains constant-time; oversized or cyclic values
 request a safe repaint. Queue receipts use the same semantic comparison rather
@@ -205,9 +210,9 @@ permission to omit visible changes or truncate authoritative history.
 
 Executable specs: `ui/surface-presentation-equality.test.ts`,
 `ui/conversation-viewport.test.ts`, `ui/conversation-surface.test.ts`,
-`tests/frontend/test_frontend_conversation_surface_vite.py`,
-`tests/visual/test_visual_turn_jump_scroll.py` and
-`tests/visual/test_visual_round_outline.py`.
+`frontend/src`,
+`frontend/src` and
+`frontend/src`.
 
 ## Renderer ownership
 
@@ -221,11 +226,16 @@ for existing consumers but never becomes another rendering-policy owner.
 The content graph is acyclic, enforced by `npm run check:renderer-boundaries`. Common glyphs, localized copy and stable HTML
 primitives have dedicated owners. Activity rows reuse the canonical compaction
 receipt subprojection, and queue and input surfaces share background-result
-markup. Thinking disclosure retains its explicit WeakMap cleanup; lazy tool
-results retain request cancellation through the existing lifecycle owner.
+markup. Thinking disclosure retains its explicit WeakMap cleanup.
 Unknown runtime block kinds render safely empty; a new typed kind must update
 dispatch before the module can compile. Each content owner writes only the
 Surface-owned node passed to it and never hydrates or mutates TurnStore.
+
+The browser's lazy renderer runs cleanup through the same modules that mounted
+the controls. Replacing or retiring a block aborts pending tool output, file
+inspection and usage checks. Disposal also stops the shared wait clock when
+the last timed block retires. Submitted recovery commands keep running, but a
+late reply cannot overwrite a replayed Goal conclusion on the same block.
 
 Failure receipt copy uses its own document's clipboard capability, falls back
 to a temporary textarea, and releases that node in `finally` even if native or
@@ -244,9 +254,9 @@ Applying both entry and ordinary-chunk ceilings to the same primary row was
 rejected because a graph traversal flag does not change its startup role.
 
 Executable specs: `renderers/failure-receipt.test.ts`,
-`tests/frontend/test_frontend_conversation_surface_vite.py`,
-`tests/background/test_background_completion_ui.py`,
-`tests/frontend/test_system_intervention_ui.py`, and the real-browser round,
+`frontend/src`,
+`packages/tofu-server/tests`,
+`frontend/src`, and the real-browser round,
 context-note, activity and long-conversation navigation checks under
 `tests/visual/`.
 
@@ -290,8 +300,8 @@ identity changes still produce fresh finish details.
 
 Executable specs: `presentation/view-model/program-blocks.test.ts`,
 `presentation/view-model/turn-memo.test.ts`,
-`tests/frontend/test_frontend_conversation_surface_vite.py`,
-`tests/conversation/test_conversation_view_model_note_grouping.py`, and the
+`frontend/src`,
+`packages/tofu-front-rs/host/tests`, and the
 real-browser round, activity, note-group and navigation suites.
 
 ## State scopes
@@ -313,6 +323,8 @@ real-browser round, activity, note-group and navigation suites.
   into the durable model. An edit session owns a persistent host element that
   `reconcileTurnInlineEditors()` re-attaches after each surface commit, so an
   open draft survives authoritative repaints without touching TurnStore.
+  While submission is pending, both Escape and Cancel are inactive so a failed
+  save leaves the draft available for retry.
   The
   surface's per-commit content-part ordering indexes only managed parts, so it
   never displaces the host (moving a focused node would blur it), and a
@@ -332,7 +344,11 @@ real-browser round, activity, note-group and navigation suites.
   chip blocks save because its projection payload does not exist yet. Each
   chip thumbnail is a native button carrying `data-preview-src`, so the
   surface's shared image lightbox opens it exactly as it opens a read-only
-  bubble image; the `×` remove control is a separate action.
+  bubble image. Each image keeps its preview and remove buttons through upload
+  completion. With multiple images, accessible names include the attachment
+  position and Left/Right moves between matching actions. Removing a focused
+  image moves focus to the next preview, the previous one at the end, or the
+  draft when no preview is available. See [the editor tests](ui/turn-inline-editor.test.ts).
 
 ## Dependency and mutation rules
 
@@ -380,7 +396,7 @@ real-browser round, activity, note-group and navigation suites.
   `continue`/`checkpoint_resume` retain the existing user-switch attribution;
   no-progress `regenerate` remains an ordinary regenerate without a synthetic
   fallback event. See `application/explicit-fallback-recovery.test.ts` and
-  `tests/frontend/test_explicit_fallback_recovery_bridge.py`.
+  `frontend/src`.
 - Explicit refresh orchestration lives in `application/conversation-refresh.ts`;
   catalog lookup, Turn hydration, retry presentation, and logging remain
   injected ports, and the command is never published as a browser global.
@@ -424,9 +440,9 @@ real-browser round, activity, note-group and navigation suites.
 
 | Stage | Owner |
 |---|---|
-| Pre-execution title | `lib/project_mod/tools.py::project_tool_display` |
-| Settled metadata and `editSummaries` | `lib/tools/meta.py::build_project_tool_meta` |
-| Structured refusal stamping | `lib/tasks_pkg/handlers/project.py`; per-edit outside-workspace facts in `lib/tools/meta.py` |
+| Pre-execution title | `packages/tofu-project/src` |
+| Settled metadata and `editSummaries` | `packages/tofu-core-rs/src/tools_catalog` |
+| Structured refusal stamping | `packages/tofu-core-rs/src/engine/tools`; per-edit outside-workspace facts in `packages/tofu-core-rs/src/tools_catalog` |
 | Header projection | Pure, DOM-free [`createToolHeaderPresentation`](presentation/tool-header-presentation.ts): `queryText` normalizes recognizable historical batch-count titles; `artifactHeaderHtml` delegates saved-output copy; `renderBadgeHtml` owns badge selection and HTML |
 | Saved-output continuation | [`tool-artifact-presentation.ts`](presentation/tool-artifact-presentation.ts) owns localized action/source/search-term copy and requested scope inside the existing result disclosure |
 | Repo-map requested scope | [`tool-repo-map-presentation.ts`](presentation/tool-repo-map-presentation.ts) shares localized identity and visible supplied `path`/`focus`/`max_tokens` across live, settled and historical headers; missing fields never imply defaults |
@@ -440,7 +456,11 @@ historical artifact summaries containing MCP-prefixed serialized errors. Object
 `toolContent` and results-only evidence follow the existing result-source owner.
 Private artifact references, digests and cursors, malformed/oversized JSON and
 unknown wrappers never become header or tooltip copy; raw evidence stays folded.
-Missing evidence still shows an honest failed verdict, without reexecution.
+Missing evidence still shows an honest failed verdict, without reexecution —
+except on a `returned` effect round, where the handler ran and captured its
+result: an error status then reports the operation's own outcome (a command's
+`exit 1` badge, the program's folded stderr), so the header never invents a
+tool-execution failure for a completed call whose code was wrong.
 
 The generic diagnostic marks its disclosure with `data-tool-failure-evidence="collapsed"`;
 `ui/round-outline.ts` keeps raw envelopes folded while the failure reason and
@@ -451,12 +471,14 @@ interactive/error evidence retains its existing first-paint behavior.
 Known executor wrappers and their duplicated `Arguments received` payload are
 removed before the prose safety check, so a confirmed non-start shows its refusal
 reason instead of a generic instruction or truncated command JSON. Other unsafe
-or unparseable evidence retains the generic fallback. Unknown effects never infer
-a safe retry or execution outcome from that prose. **Alternative rejected:**
+or unparseable evidence retains the generic fallback, except on `returned`
+rounds (`tool-effect-presentation.ts::toolEffectReturned`), which never fall
+back to a tool-failure verdict: the captured result is the evidence. Unknown
+effects never infer a safe retry or execution outcome from that prose. **Alternative rejected:**
 clipping raw JSON still leaks storage metadata and hides useful nested failure
 messages; promoting every diagnostic string would bypass the evidence safety check.
 Specs: `tool-failure-presentation.test.ts`,
-`tool-result-presentation.test.ts`, `tests/frontend/test_generic_tool_failure.py`.
+`tool-result-presentation.test.ts`, `frontend/src`.
 
 Repo-map requested scope stays visible even while its result is folded. Object/JSON
 arguments parse within 32,768 units; strings are escaped and visibly clipped at
@@ -465,8 +487,8 @@ arguments retain a bounded useful original title. Pointer selection does not
 toggle the result; native keyboard disclosure, result statistics and output stay intact.
 **Problem:** a fixed explanation hid request identity. **Decision:** separate scope
 from statistics. **Alternative rejected:** hover-only parameters fail on touch/copy.
-Specs: `tool-repo-map-presentation.test.ts`, `tests/tools/test_tool_header_presentation.py`
-and `tests/visual/test_visual_repo_map_parameters.py`.
+Specs: `tool-repo-map-presentation.test.ts`, `packages/tofu-core-rs/tests`
+and `frontend/src`.
 
 Projected rounds flow through these presentation owners to retained
 `runtime/sections/ui/tool_rounds.js`, which delegates header policy;
@@ -498,8 +520,8 @@ separates intent from technical evidence while preserving stored results, lazy
 loading, failure reasons, focus and open state. Alternatives rejected: shorter
 hashes still describe storage rather than purpose; hover-only +N patterns hide
 requested intent on touch devices; deleting scope loses diagnostic evidence.
-Executable specs: `tests/frontend/test_artifact_continuation_chip.py` and
-`tests/visual/test_visual_tool_artifact_readability.py`.
+Executable specs: `frontend/src` and
+`frontend/src`.
 Header normalization is capped at 8,192 text units, 120,000 argument units and
 128 edits; oversized or ambiguous titles remain verbatim. Explicit badge copy
 is capped at 2,000 units. The refusal owner bounds its projection to 32 paths
@@ -507,7 +529,7 @@ of 512 units and unknown kinds to 160 units, with visible ellipses; stored
 facts are untouched. Terminal-error headers use the same refusal-first policy.
 
 Focused verification: `npm run check:tool-header` covers
-`tests/tools/test_tool_header_presentation.py`, label/gate tests, and the existing
+`packages/tofu-core-rs/tests`, label/gate tests, and the existing
 wire-parity test.
 
 ### Intent-first action stream
@@ -536,7 +558,7 @@ evidence disclosure inside the panel. `presentation/round-outline.ts` supplies
 action state; `tool-execution-groups.ts` remains the risk/attention
 classification authority. Executable contracts:
 `presentation/grouped-turn-layout.test.ts`, `ui/conversation-surface.test.ts`
-and `tests/visual/test_visual_grouped_turn_layout.py`.
+and `frontend/src`.
 
 
 `program-gateway-presentation.ts` normalizes old exact native `execute_program`
@@ -548,7 +570,7 @@ Missing counters are unavailable; gateway settlement says Returned. Script
 return shapes never supply host outcomes or statistics. Raw evidence remains
 independently disclosed, including existing lazy result hydration.
 Executable specs: `ui/program-gateway-card.test.ts` and
-`tests/visual/test_visual_reported_tool_cards.py` (raw history plus synthetic pair,
+`frontend/src` (raw history plus synthetic pair,
 desktop/mobile with reload).
 
 `presentation/command-card-chrome.ts` shares escaped full intent and localized
@@ -560,9 +582,9 @@ wrapping selectable purpose first, compact outcome second, context/evidence
 controls beneath. Native checklist summary keeps progress; revisions/history
 remain in its body. Only proven self-contained cards lose nested outer chrome.
 
-Executable specifications: `tests/frontend/test_frontend_round_outline.py`,
-`tests/tools/test_tool_{command,browser}_execution_presentation.py`, and
-`tests/visual/test_visual_intent_first_actions.py` (isolated live app, both
+Executable specifications: `frontend/src`,
+`tests/tools/test_tool_{command,browser}_execution_presentation`, and
+`frontend/src` (isolated live app, both
 locales, desktop/phone, light/dark/Tofu themes, keyboard and replay state).
 
 ## History-search receipts
@@ -570,7 +592,7 @@ locales, desktop/phone, light/dark/Tofu themes, keyboard and replay state).
 Problem: a fixed past-search label discarded the keyword, repeated the source
 badge, and rendered English empty-result prose while losing pagination health.
 Decision: `ui/project-receipt/search.ts` renders same-query `conversationSearch`
-metadata from `lib/conv_ref/_query.py` through the normal tool handler. The sole
+metadata from `packages/tofu-business-domains/src/conv_ref` through the normal tool handler. The sole
 summary carries keyword, actual scope and returned count; the body localizes
 zero-hit versus incomplete/unknown coverage and states indexed-field limits.
 Records without metadata retain raw output without invented coverage/counts.
@@ -580,5 +602,5 @@ project scope without context. Tool parameters/results remain outside the index.
 Alternatives rejected: prose-parsed success, unconditional widening, foreground
 transcript loading, and treating the first empty page as complete absence.
 Specs: `ui/project-receipt/search.test.ts`,
-`tests/conversation/test_conv_ref_search_receipt.py`, and
-`tests/visual/test_visual_conversation_search_receipt.py`.
+`packages/tofu-front-rs/host/tests`, and
+`frontend/src`.

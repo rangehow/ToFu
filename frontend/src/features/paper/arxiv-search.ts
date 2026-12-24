@@ -1,6 +1,7 @@
-import { featureRegistry } from '../../feature-registry';
+import { errorMessage as coreErrorMessage } from '../../api/errors';
+import { featureGlobals, translateFeature as translate } from '../feature-context';
 import { escapeHtml as escape } from '../../html-safety';
-import type { I18nKey } from '../../i18n';
+import { html, nothing, repeat, safeLitRender, unsafeHTML, type TemplateResult } from './lit-render';
 type JsonObject = Record<string, unknown>;
 
 interface ArxivCard extends JsonObject {
@@ -40,11 +41,7 @@ type ArxivSearchWindow = Window & {
 };
 
 function globals(): ArxivSearchWindow {
-  return featureRegistry as unknown as ArxivSearchWindow;
-}
-
-function translate(key: I18nKey): string {
-  return globals().t?.(key) ?? key;
+  return featureGlobals<ArxivSearchWindow>();
 }
 
 function errorMessage(error: unknown): string {
@@ -52,9 +49,8 @@ function errorMessage(error: unknown): string {
     const row = error as JsonObject;
     const code = typeof row.code === 'string' ? row.code : '';
     if (code && !['network', 'timeout', 'parse'].includes(code)) return code;
-    if (typeof row.message === 'string') return row.message;
   }
-  return error instanceof Error ? error.message : String(error ?? '');
+  return coreErrorMessage(error, String(error ?? ''));
 }
 
 export function looksLikeArxivRef(value: string): boolean {
@@ -88,9 +84,13 @@ export function submitArxivQuery(): void {
 export async function searchArxivPapers(query: string): Promise<void> {
   const viewer = document.getElementById('paperPdfViewer');
   if (viewer) {
-    viewer.innerHTML = '<div class="paper-loading paper-search-loading">'
-      + '<div class="paper-loading-spinner"></div><div>'
-      + escape(translate('paper.searching')) + '</div></div>';
+    safeLitRender(
+      html`<div class="paper-loading paper-search-loading">
+        <div class="paper-loading-spinner"></div>
+        <div>${translate('paper.searching')}</div>
+      </div>`,
+      viewer,
+    );
   }
   try {
     const api = globals().Api?.paper;
@@ -115,13 +115,19 @@ export async function searchArxivPapers(query: string): Promise<void> {
     console.error('[Paper] arXiv search failed:', error);
     if (!viewer) return;
     const detail = errorMessage(error);
-    viewer.innerHTML = '<div class="paper-error">'
-      + escape(translate('paper.searchFailed'))
-      + (detail
-        ? '<div class="paper-error-detail">' + escape(detail) + '</div>'
-        : '')
-      + '<br><button data-tofu-action="_showPaperLanding()" class="paper-retry-btn">'
-      + escape(translate('paper.searchBack')) + '</button></div>';
+    safeLitRender(
+      html`<div class="paper-error">
+        ${translate('paper.searchFailed')}
+        ${detail ? html`<div class="paper-error-detail">${detail}</div>` : nothing}
+        <br />
+        <button
+          type="button"
+          data-tofu-action="_showPaperLanding()"
+          class="paper-retry-btn"
+        >${translate('paper.searchBack')}</button>
+      </div>`,
+      viewer,
+    );
   }
 }
 
@@ -157,16 +163,24 @@ export function escapeWithInlineMath(value: unknown): string {
   return html + escape(raw.slice(last));
 }
 
-function searchHeader(query: string): string {
-  return '<div class="paper-search-head">'
-    + '<button class="paper-search-back" data-tofu-action="_showPaperLanding()" title="'
-    + escape(translate('paper.searchBack')) + '">'
-    + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>'
-    + '</button><div class="paper-search-head-text">'
-    + '<div class="paper-search-head-title">'
-    + escape(translate('paper.searchResultsTitle')) + '</div>'
-    + '<div class="paper-search-head-q">“' + escape(query) + '”</div>'
-    + '</div></div>';
+function searchHeaderTemplate(query: string): TemplateResult {
+  return html`<div class="paper-search-head">
+    <button
+      type="button"
+      class="paper-search-back"
+      data-tofu-action="_showPaperLanding()"
+      title=${translate('paper.searchBack')}
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="19" y1="12" x2="5" y2="12"></line>
+        <polyline points="12 19 5 12 12 5"></polyline>
+      </svg>
+    </button>
+    <div class="paper-search-head-text">
+      <div class="paper-search-head-title">${translate('paper.searchResultsTitle')}</div>
+      <div class="paper-search-head-q">“${query}”</div>
+    </div>
+  </div>`;
 }
 
 export function renderArxivSearchResults(
@@ -176,46 +190,76 @@ export function renderArxivSearchResults(
   const viewer = document.getElementById('paperPdfViewer');
   if (!viewer) return;
   globals()._lastArxivSearchQuery = query;
-  const header = searchHeader(query);
   if (!results.length) {
-    viewer.innerHTML = '<div class="paper-search">' + header
-      + '<div class="paper-search-empty">'
-      + escape(translate('paper.searchNoResults')) + '</div></div>';
+    safeLitRender(
+      html`<div class="paper-search">
+        ${searchHeaderTemplate(query)}
+        <div class="paper-search-empty">${translate('paper.searchNoResults')}</div>
+      </div>`,
+      viewer,
+    );
     return;
   }
-  const cards = results.map((card, index) => {
-    const authors = Array.isArray(card.authors) ? card.authors.map(String) : [];
-    const authorText = authors.slice(0, 4).join(', ')
-      + (authors.length > 4 ? ' et al.' : '');
-    const meta: string[] = [];
-    if (card.primary_category) {
-      meta.push('<span class="paper-card-cat">'
-        + escape(card.primary_category) + '</span>');
-    }
-    if (card.published) {
-      meta.push('<span class="paper-card-date">' + escape(card.published) + '</span>');
-    }
-    meta.push('<span class="paper-card-id">arXiv:' + escape(card.arxiv_id) + '</span>');
-    return '<div class="paper-result-card" role="button" tabindex="0" data-idx="'
-      + index + '" data-tofu-action="_openArxivResult(' + index + ')"'
-      + ' data-tofu-action-keydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();_openArxivResult('
-      + index + ')}"><div class="paper-result-num">' + (index + 1) + '</div>'
-      + '<div class="paper-result-body"><div class="paper-result-title">'
-      + escapeWithInlineMath(card.title || card.arxiv_id) + '</div>'
-      + (authorText
-        ? '<div class="paper-result-authors">' + escape(authorText) + '</div>'
-        : '')
-      + (card.summary
-        ? '<div class="paper-result-summary">'
-          + escapeWithInlineMath(card.summary) + '</div>'
-        : '')
-      + '<div class="paper-result-meta">' + meta.join('') + '</div></div>'
-      + '<div class="paper-result-arrow"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></div></div>';
-  }).join('');
-  viewer.innerHTML = '<div class="paper-search">' + header
-    + '<div class="paper-search-hint">'
-    + escape(translate('paper.searchResultsHint')) + '</div>'
-    + '<div class="paper-result-list">' + cards + '</div></div>';
+  safeLitRender(
+    html`<div class="paper-search">
+      ${searchHeaderTemplate(query)}
+      <div class="paper-search-hint">${translate('paper.searchResultsHint')}</div>
+      <div class="paper-result-list">
+        ${repeat(
+          results,
+          (card, index) => card.arxiv_id || String(index),
+          (card, index) => {
+            const authors = Array.isArray(card.authors) ? card.authors.map(String) : [];
+            const authorText = authors.slice(0, 4).join(', ')
+              + (authors.length > 4 ? ' et al.' : '');
+            return html`<div
+              class="paper-result-card"
+              role="button"
+              tabindex="0"
+              data-idx=${String(index)}
+              @click=${() => openArxivResult(index)}
+              @keydown=${(event: KeyboardEvent) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  openArxivResult(index);
+                }
+              }}
+            >
+              <div class="paper-result-num">${index + 1}</div>
+              <div class="paper-result-body">
+                <div class="paper-result-title">
+                  ${unsafeHTML(escapeWithInlineMath(card.title || card.arxiv_id))}
+                </div>
+                ${authorText
+                  ? html`<div class="paper-result-authors">${authorText}</div>`
+                  : nothing}
+                ${card.summary
+                  ? html`<div class="paper-result-summary">
+                      ${unsafeHTML(escapeWithInlineMath(card.summary))}
+                    </div>`
+                  : nothing}
+                <div class="paper-result-meta">
+                  ${card.primary_category
+                    ? html`<span class="paper-card-cat">${card.primary_category}</span>`
+                    : nothing}
+                  ${card.published
+                    ? html`<span class="paper-card-date">${card.published}</span>`
+                    : nothing}
+                  <span class="paper-card-id">arXiv:${card.arxiv_id || ''}</span>
+                </div>
+              </div>
+              <div class="paper-result-arrow">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="9 18 15 12 9 6"></polyline>
+                </svg>
+              </div>
+            </div>`;
+          },
+        )}
+      </div>
+    </div>`,
+    viewer,
+  );
 }
 
 export function openArxivResult(index: number): void {

@@ -39,8 +39,6 @@ use crate::generated_tofudb_ir::{
     RAW_ARCHIVE_TASK_ROUND_INDEX_NAMESPACE, RAW_ARCHIVE_TENANT_USAGE_NAMESPACE,
 };
 
-pub(crate) mod migration;
-
 pub(crate) const ID_CLAIM_NAMESPACE: &str = RAW_ARCHIVE_ID_CLAIM_NAMESPACE;
 pub(crate) const TENANT_USAGE_NAMESPACE: &str = RAW_ARCHIVE_TENANT_USAGE_NAMESPACE;
 
@@ -151,6 +149,45 @@ fn conversation_stats_key(
     )
 }
 
+fn read_optional_u64(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: &EntityKey,
+    label: &str,
+) -> io::Result<Option<u64>> {
+    let Some(raw) = database.entity_get(transaction, key)? else {
+        return Ok(None);
+    };
+    let bytes: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| invalid_data(&format!("raw archive {label} is malformed")))?;
+    Ok(Some(u64::from_le_bytes(bytes)))
+}
+
+fn owner_bytes_key(transaction: &AuthorityTransaction) -> io::Result<EntityKey> {
+    counter_key(transaction, RAW_ARCHIVE_OWNER_COUNT_NAMESPACE, b"bytes")
+}
+
+/// Decrements the per-owner stored-bytes counter when tracked for this owner
+/// (pre-upgrade owners without the `b"bytes"` key stay cleanly compatible).
+fn subtract_owner_bytes(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    removed_bytes: u64,
+    remaining_owner_count: u64,
+) -> io::Result<()> {
+    let key = owner_bytes_key(transaction)?;
+    if let Some(current) = read_optional_u64(database, transaction, &key, "owner usage")? {
+        let next = current
+            .checked_sub(removed_bytes)
+            .ok_or_else(|| invalid_data("raw archive owner usage underflow"))?;
+        write_u64(database, transaction, key, next)?;
+    } else if remaining_owner_count == 0 {
+        write_u64(database, transaction, key, 0)?;
+    }
+    Ok(())
+}
+
 fn read_conversation_stats(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -163,13 +200,16 @@ fn read_conversation_stats(
     else {
         return Ok((0, 0));
     };
-    if raw.len() != 16 {
-        return Err(invalid_data("raw archive conversation stats are malformed"));
-    }
-    Ok((
-        u64::from_le_bytes(raw[..8].try_into().unwrap()),
-        u64::from_le_bytes(raw[8..].try_into().unwrap()),
-    ))
+    let bytes: [u8; 16] = raw
+        .try_into()
+        .map_err(|_| invalid_data("raw archive conversation stats are malformed"))?;
+    let count = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let stored = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    Ok((count, stored))
 }
 
 fn write_conversation_stats(
@@ -432,10 +472,9 @@ impl ArchiveDocument {
             "details": self.summary,
         });
         if let Some(replay) = replay {
-            value
-                .as_object_mut()
-                .unwrap()
-                .insert("idempotentReplay".to_owned(), Value::Bool(replay));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("idempotentReplay".to_owned(), Value::Bool(replay));
+            }
         }
         value
     }
@@ -682,13 +721,15 @@ fn reclaim_archive(
     retire_archive(database, transaction, identity)?;
     let owner_count_key = counter_key(transaction, RAW_ARCHIVE_OWNER_COUNT_NAMESPACE, b"count")?;
     let owner_count = read_u64(database, transaction, &owner_count_key, "owner count")?;
-    write_u64(
+    let next_owner_count = owner_count
+        .checked_sub(1)
+        .ok_or_else(|| invalid_data("raw archive owner count underflow"))?;
+    write_u64(database, transaction, owner_count_key, next_owner_count)?;
+    subtract_owner_bytes(
         database,
         transaction,
-        owner_count_key,
-        owner_count
-            .checked_sub(1)
-            .ok_or_else(|| invalid_data("raw archive owner count underflow"))?,
+        identity.stored_bytes,
+        next_owner_count,
     )?;
     let tenant_key = global_key(transaction, TENANT_USAGE_NAMESPACE, b"bytes")?;
     let tenant_usage = read_u64(database, transaction, &tenant_key, "tenant usage")?;
@@ -908,7 +949,10 @@ fn owner_ceiling_reached(
 }
 
 /// Whether a storable body exceeds the tenant budget while its Attempt still
-/// has room; a body its Attempt scrubs anyway never reclaims for bytes.
+/// has room AND retiring the putting owner's own stored bytes can actually make
+/// `requested` fit within `budget_bytes`. In multi-owner tenants, if other
+/// owners alone leave too little room for `requested`, this returns `false` so
+/// the putting owner never destroys its own oldest evidence in vain.
 fn byte_reclaim_needed(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -927,10 +971,22 @@ fn byte_reclaim_needed(
         return Ok(false);
     }
     let tenant_key = global_key(transaction, TENANT_USAGE_NAMESPACE, b"bytes")?;
-    Ok(
-        read_u64(database, transaction, &tenant_key, "tenant usage")?.saturating_add(requested)
-            > budget_bytes,
-    )
+    let tenant_usage = read_u64(database, transaction, &tenant_key, "tenant usage")?;
+    if tenant_usage.saturating_add(requested) <= budget_bytes {
+        return Ok(false);
+    }
+    let owner_key = owner_bytes_key(transaction)?;
+    if let Some(owner_bytes) = read_optional_u64(database, transaction, &owner_key, "owner usage")?
+    {
+        if owner_bytes == 0 {
+            return Ok(false);
+        }
+        let other_owners_bytes = tenant_usage.saturating_sub(owner_bytes);
+        if other_owners_bytes.saturating_add(requested) > budget_bytes {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Retires the putting Attempt's own oldest archives while its stored bytes
@@ -1058,14 +1114,13 @@ fn reclaim_owner_oldest(
 /// the owner's oldest archives for the owner ceiling and the owner's oldest
 /// bodies for the byte budget, at most `MAX_RAW_ARCHIVES_RECLAIMED_PER_PUT` in
 /// total. Byte reclamation walks the body age index so body-less placeholders,
-/// which free nothing, never consume that bound. A body that is scrubbed anyway
-/// (free space, parts above the budget, an Attempt still above its budget)
-/// never reclaims for bytes. Whatever is still exceeded afterwards keeps the
-/// existing refusal or scrub, and the next put continues reclaiming.
-// TODO(enterprise): the byte budget is tenant-wide while reclamation only
-// retires the putting owner's archives, so another owner's usage can make this
-// owner reclaim its own oldest evidence without fitting the new body.
-// Multi-user tenants need per-owner byte budgets.
+/// which free nothing, never consume that bound, and checks per-owner stored
+/// bytes (`RAW_ARCHIVE_OWNER_COUNT_NAMESPACE / b"bytes"`) so another owner's
+/// tenant usage never causes this owner to evict its own evidence in vain. A
+/// body that is scrubbed anyway (free space, parts above the budget, an Attempt
+/// still above its budget) never reclaims for bytes. Whatever is still exceeded
+/// afterwards keeps the existing refusal or scrub, and the next put continues
+/// reclaiming.
 fn reclaim_for_put(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1229,7 +1284,8 @@ fn put_contents(
             ));
         }
     }
-    let requested = u64::try_from(request_blob.len() + response_blob.len()).unwrap();
+    let requested = u64::try_from(request_blob.len() + response_blob.len())
+        .map_err(|_| invalid_input("raw archive payload size overflows u64"))?;
     let space_exhausted = *available_free_bytes > 0
         && (requested > *available_free_bytes
             || *available_free_bytes - requested < *min_free_bytes);
@@ -1427,6 +1483,21 @@ fn put_contents(
         transaction.owner_user_id().to_be_bytes().to_vec(),
     )?;
     write_u64(database, transaction, owner_count_key, owner_count + 1)?;
+    let owner_usage_key = owner_bytes_key(transaction)?;
+    if let Some(current_owner_bytes) =
+        read_optional_u64(database, transaction, &owner_usage_key, "owner usage")?
+    {
+        write_u64(
+            database,
+            transaction,
+            owner_usage_key,
+            current_owner_bytes
+                .checked_add(stored_bytes)
+                .ok_or_else(|| invalid_data("raw archive owner usage overflow"))?,
+        )?;
+    } else if owner_count == 0 {
+        write_u64(database, transaction, owner_usage_key, stored_bytes)?;
+    }
     write_u64(
         database,
         transaction,
@@ -1513,7 +1584,10 @@ pub(crate) fn delete_conversation(
         if page.is_empty() {
             break;
         }
-        let mut successor = page.last().unwrap().0.key_bytes().to_vec();
+        let Some((last_key, _)) = page.last() else {
+            break;
+        };
+        let mut successor = last_key.key_bytes().to_vec();
         successor.push(0);
         cursor = owner_key(
             transaction,
@@ -1580,14 +1654,11 @@ pub(crate) fn delete_conversation(
     )?;
     let owner_key = counter_key(transaction, RAW_ARCHIVE_OWNER_COUNT_NAMESPACE, b"count")?;
     let owner_count = read_u64(database, transaction, &owner_key, "owner count")?;
-    write_u64(
-        database,
-        transaction,
-        owner_key,
-        owner_count
-            .checked_sub(expected_count)
-            .ok_or_else(|| invalid_data("raw archive owner count underflow"))?,
-    )?;
+    let next_owner_count = owner_count
+        .checked_sub(expected_count)
+        .ok_or_else(|| invalid_data("raw archive owner count underflow"))?;
+    write_u64(database, transaction, owner_key, next_owner_count)?;
+    subtract_owner_bytes(database, transaction, expected_bytes, next_owner_count)?;
     database.entity_delete(
         transaction,
         conversation_stats_key(transaction, conversation_id)?,
@@ -1670,14 +1741,11 @@ pub(crate) fn delete_attempt(
     )?;
     let owner_key = counter_key(transaction, RAW_ARCHIVE_OWNER_COUNT_NAMESPACE, b"count")?;
     let owner_count = read_u64(database, transaction, &owner_key, "owner count")?;
-    write_u64(
-        database,
-        transaction,
-        owner_key,
-        owner_count
-            .checked_sub(removed_count)
-            .ok_or_else(|| invalid_data("raw archive owner count underflow"))?,
-    )?;
+    let next_owner_count = owner_count
+        .checked_sub(removed_count)
+        .ok_or_else(|| invalid_data("raw archive owner count underflow"))?;
+    write_u64(database, transaction, owner_key, next_owner_count)?;
+    subtract_owner_bytes(database, transaction, removed_bytes, next_owner_count)?;
     let (conversation_count, conversation_bytes) =
         read_conversation_stats(database, transaction, conversation_id)?;
     let next_count = conversation_count
@@ -1812,7 +1880,7 @@ pub fn execute(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{self, Write};
 
     use base64::Engine as _;
 
@@ -1848,7 +1916,9 @@ mod tests {
             .unwrap();
         compressed.truncate(compressed.len() - 4);
         let mangled = base64::engine::general_purpose::STANDARD.encode(compressed);
-        assert!(decode_part(&mangled).is_err());
+        let error = decode_part(&mangled).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "raw archive body is malformed");
     }
 
     #[test]
@@ -1858,20 +1928,31 @@ mod tests {
             .unwrap();
         compressed.extend_from_slice(b"garbage");
         let mangled = base64::engine::general_purpose::STANDARD.encode(compressed);
-        assert!(decode_part(&mangled).is_err());
+        let error = decode_part(&mangled).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "raw archive body is malformed");
     }
 
     #[test]
     fn decode_part_rejects_malformed_base64_and_bodies() {
-        assert!(decode_part("!!!not-base64!!!").is_err());
+        let bad_b64 = decode_part("!!!not-base64!!!").unwrap_err();
+        assert_eq!(bad_b64.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            bad_b64.to_string(),
+            "raw archive body encoding is malformed"
+        );
         let not_zlib = base64::engine::general_purpose::STANDARD.encode(b"plain bytes");
-        assert!(decode_part(&not_zlib).is_err());
+        let bad_zlib = decode_part(&not_zlib).unwrap_err();
+        assert_eq!(bad_zlib.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(bad_zlib.to_string(), "raw archive body is malformed");
     }
 
     #[test]
     fn decode_part_enforces_the_decoded_budget() {
         let raw = vec![0u8; MAX_RAW_ARCHIVE_DECODED_PART_BYTES + 1];
-        assert!(decode_part(&encoded(&raw)).is_err());
+        let error = decode_part(&encoded(&raw)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "raw archive body is malformed");
     }
 
     fn put_request() -> Request {
@@ -1901,25 +1982,30 @@ mod tests {
 
     #[test]
     fn put_validation_rejects_bad_digests_states_and_budgets() {
-        assert!(put_request().validate().is_ok());
+        assert!(put_request().validate().unwrap() > 0);
+        let assert_invalid = |request: Request, expected: &str| {
+            let error = request.validate().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert_eq!(error.to_string(), expected);
+        };
         let mut bad_digest = put_request();
         let Request::Put { request_sha256, .. } = &mut bad_digest else {
             unreachable!()
         };
         *request_sha256 = "xyz".to_owned();
-        assert!(bad_digest.validate().is_err());
+        assert_invalid(bad_digest, "invalid raw archive digest");
         let mut bad_integrity = put_request();
         let Request::Put { integrity, .. } = &mut bad_integrity else {
             unreachable!()
         };
         *integrity = "halfway".to_owned();
-        assert!(bad_integrity.validate().is_err());
+        assert_invalid(bad_integrity, "invalid raw archive state");
         let mut zero_budget = put_request();
         let Request::Put { budget_bytes, .. } = &mut zero_budget else {
             unreachable!()
         };
         *budget_bytes = 0;
-        assert!(zero_budget.validate().is_err());
+        assert_invalid(zero_budget, "invalid raw archive numeric bound");
         let mut bad_reason = put_request();
         let Request::Put {
             truncation_reason, ..
@@ -1928,7 +2014,7 @@ mod tests {
             unreachable!()
         };
         *truncation_reason = "mystery".to_owned();
-        assert!(bad_reason.validate().is_err());
+        assert_invalid(bad_reason, "invalid raw archive state");
     }
 
     #[test]
@@ -1950,25 +2036,30 @@ mod tests {
             offset: 0,
             limit: 16,
         };
-        assert!(base.validate().is_ok());
+        assert_eq!(base.validate().unwrap(), "task".len() + "archive".len());
+        let assert_invalid = |request: Request| {
+            let error = request.validate().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert_eq!(error.to_string(), "invalid raw archive read bound");
+        };
         let mut bad_part = base.clone();
         let Request::Read { part, .. } = &mut bad_part else {
             unreachable!()
         };
         *part = "metadata".to_owned();
-        assert!(bad_part.validate().is_err());
+        assert_invalid(bad_part);
         let mut zero_limit = base.clone();
         let Request::Read { limit, .. } = &mut zero_limit else {
             unreachable!()
         };
         *limit = 0;
-        assert!(zero_limit.validate().is_err());
+        assert_invalid(zero_limit);
         let mut oversized_limit = base;
         let Request::Read { limit, .. } = &mut oversized_limit else {
             unreachable!()
         };
         *limit = MAX_RAW_ARCHIVE_READ_CHUNK_BYTES + 1;
-        assert!(oversized_limit.validate().is_err());
+        assert_invalid(oversized_limit);
     }
 
     #[test]
@@ -2037,30 +2128,61 @@ mod tests {
                 },
             )
             .unwrap();
-            db.commit(tx).unwrap();
-            crate::turn::attempt_migration::execute(db, 7, 11, "migration.attempt.restore", json!({
-                "attempt_id":format!("{conversation}-attempt"),"conversation_id":conversation,
-                "turn_id":format!("{conversation}-turn"),"command_id":format!("{conversation}-command"),
-                "task_id":format!("{conversation}-task"),"operation":"generate","dispatch_mode":"",
-                "queue_id":"","queue_state":"","status":"completed","base_projection_revision":1,
-                "resume_anchor":{},"config":{},"error":{},"timing_trace":{},"created_at":1,
-                "started_at":2,"settled_at":3,"superseded_at":null
-            }))
-            .unwrap();
-            crate::turn::migration::execute(
+            crate::turn::create_pair(
                 db,
-                7,
-                11,
-                "migration.turn.restore",
-                json!({
-                    "turn_id":format!("{conversation}-turn"),"conversation_id":conversation,
-                    "presentation_id":"","lane_id":"main","parent_turn_id":null,"ordinal":1,
-                    "actor":"assistant","kind":"reply","run_id":"","status":"completed",
-                    "current_attempt_id":format!("{conversation}-attempt"),"projection":{},
-                    "projection_revision":1,"settlement":{},"created_at":1,"updated_at":3
-                }),
+                &mut tx,
+                &crate::turn::CreatePairRequest {
+                    automation_agent: None,
+                    require_new_conversation: false,
+                    dispatch_worker: false,
+                    dispatch_principal: None,
+                    project_birth: None,
+                    conversation_id: conversation.into(),
+                    command_id: format!("{conversation}-command"),
+                    dispatch_mode: String::new(),
+                    lane_id: "main".into(),
+                    input_actor: "user".into(),
+                    output_actor: "assistant".into(),
+                    input_projection: Map::new(),
+                    input_presentation_id: String::new(),
+                    output_presentation_id: String::new(),
+                    input_kind: "message".into(),
+                    output_kind: "reply".into(),
+                    run_id: String::new(),
+                    config: Map::new(),
+                    parent_turn_id: None,
+                    require_lane_idle: false,
+                    require_parent_is_lane_tail: false,
+                    expected_parent_projection_revision: None,
+                    expected_conversation_revision: None,
+                    require_parent_not_stopped: false,
+                    reject_if_human_queued: false,
+                    input_turn_id: format!("{conversation}-input-turn"),
+                    output_turn_id: format!("{conversation}-turn"),
+                    input_attempt_id: None,
+                    output_attempt_id: format!("{conversation}-attempt"),
+                    queue_binding: None,
+                    created_at_ms: 1,
+                    committed_at_ms: 1,
+                    defaults: crate::conversation_header::TurnDefaults {
+                        allow_create: false,
+                        title: String::new(),
+                        settings_json: b"{}".to_vec(),
+                        created_at_ms: 1,
+                    },
+                },
             )
             .unwrap();
+            crate::turn::attempt_bind(
+                db,
+                &mut tx,
+                &format!("{conversation}-attempt"),
+                &format!("{conversation}-task"),
+                "",
+                2,
+            )
+            .unwrap();
+            db.commit(tx).unwrap();
         }
 
         fn put_request(

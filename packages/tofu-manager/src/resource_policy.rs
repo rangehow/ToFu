@@ -1,9 +1,9 @@
 //! Launch resource policy and worker environment composition.
 //!
-//! Ports the manager-owned surface of `runtime_guards.py`,
-//! `tofu_workers/resources.py`, `server_manager.managed_worker_environment`,
-//! `serverctl_pkg/execution_service.py::ExecutionService.enabled`, and
-//! `serverctl_pkg/native_storage_service.py::NativeStorageService.shared_environment`.
+//! Ports the manager-owned surface of `runtime_guards`,
+//! `tofu_workers/resources`, `server_manager.managed_worker_environment`,
+//! `packages/tofu-manager/src`, and
+//! `packages/tofu-manager/src`.
 //!
 //! Single source of truth: `contracts/resource_policy_v1.json` is embedded at
 //! compile time, so launch setting names, classes (`unlimited`, `fixed`,
@@ -18,8 +18,10 @@ use crate::datapaths;
 use crate::envpolicy::{self, Env};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -33,13 +35,13 @@ const FINITE_MEMORY_SENTINEL: u64 = 1u64 << 60;
 const PERSONAL_STORAGE_DEFAULT_BACKEND: &str = "tofudb";
 
 /// `contracts/resource_policy_v1.json`, embedded at compile time as the single
-/// source of truth shared with `scripts/gen_resource_policy.py`.
+/// source of truth shared with `packages/tofu-xtask/src`.
 const RESOURCE_POLICY_CONTRACT_JSON: &str =
     include_str!("../../../contracts/resource_policy_v1.json");
 
 /// `server_manager.SERVER_ENV_KEYS` base keys (unioned with
 /// `RESOURCE_BUDGET_ENV_KEYS` to match `server_manager.SERVER_ENV_KEYS`).
-pub const SERVER_ENV_BASE_KEYS: [&str; 24] = [
+pub const SERVER_ENV_BASE_KEYS: [&str; 22] = [
     "PORT",
     "BIND_HOST",
     "TOFU_TLS",
@@ -50,10 +52,8 @@ pub const SERVER_ENV_BASE_KEYS: [&str; 24] = [
     "TOFU_DATA_LAYOUT",
     "XDG_DATA_HOME",
     "LOCALAPPDATA",
-    "TOFU_SERVER_PYTHON_CACHE",
-    "TOFU_SERVER_PYTHON_CACHE_DIR",
-    "TOFU_RUNTIME_REPLICA",
     "TOFU_LOCAL_DIR",
+    "TOFU_CORS_ORIGINS",
     "TOFU_AGENT_QUEUE_CAPACITY",
     "TOFU_AGENT_STUCK_REPLACEMENTS",
     "TOFU_SHUTDOWN_HARD_SECS",
@@ -332,6 +332,7 @@ fn cgroup_file_paths(controller: &str, filename: &str, fallbacks: &[&str]) -> Ve
     resolved
 }
 
+#[cfg(unix)]
 fn sysconf_bytes(page_name: libc::c_int) -> Option<u64> {
     // SAFETY: sysconf takes integer constants and has no pointer preconditions.
     let pages = unsafe { libc::sysconf(page_name) };
@@ -343,34 +344,41 @@ fn sysconf_bytes(page_name: libc::c_int) -> Option<u64> {
 }
 
 fn host_memory_bytes() -> (Option<u64>, Option<u64>) {
-    let mut total: Option<u64> = None;
-    let mut available: Option<u64> = None;
-    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            let Some((name, raw_value)) = line.split_once(':') else {
-                continue;
-            };
-            if name != "MemTotal" && name != "MemAvailable" {
-                continue;
-            }
-            if let Some(kb) = raw_value
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                if let Some(bytes) = kb.checked_mul(1024) {
-                    if name == "MemTotal" {
-                        total = Some(bytes);
-                    } else {
-                        available = Some(bytes);
+    #[cfg(unix)]
+    {
+        let mut total: Option<u64> = None;
+        let mut available: Option<u64> = None;
+        if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                let Some((name, raw_value)) = line.split_once(':') else {
+                    continue;
+                };
+                if name != "MemTotal" && name != "MemAvailable" {
+                    continue;
+                }
+                if let Some(kb) = raw_value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    if let Some(bytes) = kb.checked_mul(1024) {
+                        if name == "MemTotal" {
+                            total = Some(bytes);
+                        } else {
+                            available = Some(bytes);
+                        }
                     }
                 }
             }
         }
+        total = total.or_else(|| sysconf_bytes(libc::_SC_PHYS_PAGES));
+        available = available.or_else(|| sysconf_bytes(libc::_SC_AVPHYS_PAGES));
+        (total, available)
     }
-    total = total.or_else(|| sysconf_bytes(libc::_SC_PHYS_PAGES));
-    available = available.or_else(|| sysconf_bytes(libc::_SC_AVPHYS_PAGES));
-    (total, available)
+    #[cfg(windows)]
+    {
+        crate::win32::host_memory_bytes()
+    }
 }
 
 fn cgroup_memory_bytes() -> (Option<u64>, Option<u64>) {
@@ -401,38 +409,45 @@ fn cgroup_memory_bytes() -> (Option<u64>, Option<u64>) {
 }
 
 pub fn disk_capacity_bytes(volume_path: &Path) -> (Option<u64>, Option<u64>) {
-    let mut current = volume_path.to_path_buf();
-    loop {
-        if let Ok(raw) = CString::new(current.as_os_str().as_bytes()) {
-            // SAFETY: zeroed statvfs is valid out-parameter for libc::statvfs.
-            let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
-            // SAFETY: raw is a valid NUL-terminated path, info is valid pointer.
-            if unsafe { libc::statvfs(raw.as_ptr(), &mut info) } == 0 {
-                let frsize = if info.f_frsize > 0 {
-                    info.f_frsize as u128
-                } else {
-                    info.f_bsize as u128
-                };
-                let total = (info.f_blocks as u128).saturating_mul(frsize);
-                let free = (info.f_bavail as u128).saturating_mul(frsize);
-                return (u64::try_from(total).ok(), u64::try_from(free).ok());
-            }
-            let err = std::io::Error::last_os_error().raw_os_error();
-            if err != Some(libc::ENOENT) && err != Some(libc::ENOTDIR) {
+    #[cfg(unix)]
+    {
+        let mut current = volume_path.to_path_buf();
+        loop {
+            if let Ok(raw) = CString::new(current.as_os_str().as_bytes()) {
+                // SAFETY: zeroed statvfs is valid out-parameter for libc::statvfs.
+                let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+                // SAFETY: raw is a valid NUL-terminated path, info is valid pointer.
+                if unsafe { libc::statvfs(raw.as_ptr(), &mut info) } == 0 {
+                    let frsize = if info.f_frsize > 0 {
+                        info.f_frsize as u128
+                    } else {
+                        info.f_bsize as u128
+                    };
+                    let total = (info.f_blocks as u128).saturating_mul(frsize);
+                    let free = (info.f_bavail as u128).saturating_mul(frsize);
+                    return (u64::try_from(total).ok(), u64::try_from(free).ok());
+                }
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err != Some(libc::ENOENT) && err != Some(libc::ENOTDIR) {
+                    return (None, None);
+                }
+            } else {
                 return (None, None);
             }
-        } else {
-            return (None, None);
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            current = parent.to_path_buf();
         }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
+        (None, None)
     }
-    (None, None)
+    #[cfg(windows)]
+    {
+        crate::win32::disk_capacity_bytes(volume_path)
+    }
 }
 
 fn combine_memory_and_disk(
@@ -485,65 +500,9 @@ pub fn persistent_data_path(project: &Path, environment: &Env) -> PathBuf {
         .get("TOFU_PROJECT_PATH")
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project.to_path_buf());
-    if let Some(explicit) = environment
-        .get("TOFU_DATA_DIR")
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-    {
-        let path = PathBuf::from(explicit);
-        let abs = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir().unwrap_or_default().join(path)
-        };
-        let mut normalized = PathBuf::new();
-        for comp in abs.components() {
-            match comp {
-                std::path::Component::ParentDir => {
-                    normalized.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => normalized.push(other),
-            }
-        }
-        return if normalized.file_name().is_some_and(|n| n == "data") {
-            normalized
-        } else {
-            normalized.join("data")
-        };
-    }
-    let layout = environment
-        .get("TOFU_DATA_LAYOUT")
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "auto".to_owned());
-    let intree_data = root.join("data");
-    if layout == "intree" {
-        return intree_data;
-    }
-    let xdg_base = environment
-        .get("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join(".local")
-                .join("share")
-        });
-    let per_user_data = xdg_base.join("Tofu").join("data");
-    if layout == "xdg" {
-        return per_user_data;
-    }
-    if fs::read_dir(&intree_data)
-        .map(|mut entries| entries.next().is_some())
-        .unwrap_or(false)
-    {
-        intree_data
-    } else {
-        per_user_data
-    }
+        .map(Path::new)
+        .unwrap_or(project);
+    datapaths::runtime_base(root, environment).join("data")
 }
 
 pub fn probe_memory_and_disk(project: &Path, environment: &Env) -> MemoryDiskSnapshot {
@@ -1055,7 +1014,7 @@ pub struct Composition {
 /// Exact port of `manager_bridge._compose` (`server_manager.managed_worker_environment`
 /// + `ExecutionService.enabled` + `NativeStorageService.shared_environment`).
 pub fn compose(project: &Path, server_env: &Env, manager_values: &Env) -> Composition {
-    let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let project = crate::win32::canonical_path(project);
     let mut env = envpolicy::process_environment();
     for (key, value) in read_project_dotenv(&project) {
         if DOTENV_EXEC_EXCLUDED_KEYS.contains(&key.as_str())
@@ -1073,6 +1032,12 @@ pub fn compose(project: &Path, server_env: &Env, manager_values: &Env) -> Compos
     for (key, value) in server_env {
         env.insert(key.clone(), value.clone());
     }
+    // Pin the selected directory for both preparation and all managed children.
+    let data_dir = persistent_data_path(&project, &env);
+    env.insert(
+        "TOFU_DATA_DIR".into(),
+        data_dir.to_string_lossy().into_owned(),
+    );
     install_process_resource_defaults(&project, &mut env, None);
     let exec_enabled = execution_enabled(&project, &env);
     if exec_enabled {
@@ -1151,8 +1116,16 @@ pub fn sqlite_authority_bytes(data_dir: &Path) -> Option<i64> {
     (total > 0).then_some(total as i64)
 }
 
+/// The selected connection document, when a launch is given an existing authority.
+pub fn configured_storage_connection(environment: &Env) -> Option<&str> {
+    environment
+        .get("TOFU_STORAGE_CONNECTION_FILE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
 /// `runtime_guards.load_deployment_configuration(environment).storage_backend`
-/// for background precertification checks.
+/// for storage preparation checks.
 pub fn deployment_storage_backend(project: &Path, environment: &Env) -> Result<String, String> {
     let mode = environment
         .get("TOFU_DEPLOYMENT_MODE")
@@ -1297,39 +1270,28 @@ mod tests {
     }
 
     #[test]
-    fn server_env_keys_match_python_server_manager_and_runtime_guards() {
-        let server_manager_py = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server_manager.py"),
-        )
-        .unwrap();
-        let start = server_manager_py
-            .find("SERVER_ENV_KEYS = frozenset({")
-            .unwrap();
-        let end = start + server_manager_py[start..].find("})").unwrap();
-        let mut parsed = BTreeSet::new();
-        for token in server_manager_py[start..end].split('\'') {
-            if token
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-                && !token.is_empty()
-                && token.chars().next().unwrap().is_ascii_uppercase()
-            {
-                parsed.insert(token.to_owned());
-            }
-        }
-        let base_set: BTreeSet<String> = SERVER_ENV_BASE_KEYS
+    fn server_environment_whitelists_the_native_budget_and_lifecycle_contracts() {
+        let budget: BTreeSet<_> = resource_policy().classes.keys().cloned().collect();
+        let base: BTreeSet<_> = SERVER_ENV_BASE_KEYS
             .iter()
-            .map(|k| (*k).to_owned())
+            .map(|key| (*key).to_owned())
             .collect();
-        assert_eq!(parsed, base_set);
-
-        let runtime_guards_py = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime_guards.py"),
-        )
-        .unwrap();
-        assert!(runtime_guards_py.contains(&format!(
-            "RESOURCE_BUDGET_POLICY_VERSION = '{RESOURCE_BUDGET_POLICY_VERSION}'"
-        )));
+        let allowed = server_env_keys();
+        assert_eq!(allowed, base.union(&budget).cloned().collect());
+        for lifecycle_key in ["PORT", "BIND_HOST", "TOFU_TLS"] {
+            assert!(allowed.contains(lifecycle_key));
+        }
+        for ambient_only in [
+            "LD_PRELOAD",
+            "PATH",
+            "CODEX_HOME",
+            RESOURCE_BUDGET_POLICY_ENV,
+        ] {
+            assert!(
+                !allowed.contains(ambient_only),
+                "serverEnv unexpectedly forwards {ambient_only}"
+            );
+        }
     }
 
     #[test]
@@ -1388,6 +1350,7 @@ mod tests {
             "TOFU_PROJECT_PATH".into(),
             root.to_string_lossy().into_owned(),
         );
+        manager_values.insert("TOFU_SUPERVISOR_PORT".into(), "18001".into());
         let mut server_env = Env::new();
         server_env.insert("PORT".into(), "17000".into());
 
@@ -1401,6 +1364,13 @@ mod tests {
         assert_eq!(
             result.environment.get("TOFUDB_TRANSPORT").unwrap(),
             "daemon"
+        );
+        assert_eq!(
+            result
+                .environment
+                .get("TOFU_SUPERVISOR_PORT")
+                .map(String::as_str),
+            Some("18001")
         );
         assert_ne!(
             result.environment.get("LD_PRELOAD").map(String::as_str),

@@ -198,8 +198,22 @@ export function createBootSplashController(
   let renderedPhases = '';
 
   // Reassigning identical text destroys native selection during boot polling.
+  // An active selection inside the live text is also left alone: replacing it
+  // collapses the selection and makes the card impossible to copy from.
+  const selectionWithin = (element: HTMLElement): boolean => {
+    const selection = element.ownerDocument?.getSelection?.();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+    for (let index = 0; index < selection.rangeCount; index += 1) {
+      const range = selection.getRangeAt(index);
+      if (element.contains(range.startContainer) || element.contains(range.endContainer)) return true;
+    }
+    return false;
+  };
+
   const setText = (element: HTMLElement, text: string): void => {
-    if (element.textContent !== text) element.textContent = text;
+    if (element.textContent === text) return;
+    if (selectionWithin(element)) return;
+    element.textContent = text;
   };
 
   const buildOverlay = (): void => {
@@ -301,6 +315,9 @@ export function createBootSplashController(
     }));
     const signature = JSON.stringify(phases);
     if (signature === renderedPhases) return;
+    // Do not rebuild rows while the operator is selecting them; the next poll
+    // after the selection clears applies the latest snapshot.
+    if (selectionWithin(phaseListEl)) return;
     renderedPhases = signature;
     phaseListEl.textContent = '';
     for (const phase of phases) {
@@ -409,6 +426,22 @@ export function createBootSplashController(
     }
   };
 
+  let unavailableStreak = 0;
+
+  const nextPollDelayMs = (kind: BootVerdict['kind']): number => {
+    if (kind !== 'unavailable') {
+      unavailableStreak = 0;
+      return BOOT_SPLASH_POLICY.pollMs;
+    }
+    unavailableStreak += 1;
+    // Preserve fast initial retries (first 3 unavailable probes keep pollMs)
+    // and back off cleanly up to 15s when unreachable or hidden so a dead tab
+    // does not spin /api/v4/boot every 800ms indefinitely.
+    if (unavailableStreak <= 3) return BOOT_SPLASH_POLICY.pollMs;
+    const step = Math.min(unavailableStreak - 3, 5);
+    return Math.min(BOOT_SPLASH_POLICY.pollMs * (2 ** step), 15_000);
+  };
+
   const poll = async (): Promise<void> => {
     if (destroyed || finished) return;
     let verdict: BootVerdict;
@@ -432,7 +465,7 @@ export function createBootSplashController(
     // banners own the fully-unreachable case.
     pollTimer = ports.schedule.setTimeout(() => {
       void poll();
-    }, BOOT_SPLASH_POLICY.pollMs);
+    }, nextPollDelayMs(verdict.kind));
   };
 
   const onRetryClicked = async (): Promise<void> => {
@@ -550,10 +583,17 @@ export function startBootSplash(
         const payload = await request<unknown>('/api/v4/boot', options);
         return verdictFromBootPayload(payload);
       } catch (error) {
-        if (errorStatus(error) === 404) {
+        const status = errorStatus(error);
+        if (status === 404) {
           // Server predates the boot projection: one mode switch, then the
           // storage.ready verdict carries the splash for this page lifetime.
           legacyMode = true;
+          const health = await request<unknown>('/api/health', options);
+          return verdictFromHealthPayload(health);
+        }
+        if (status === 401 || status === 403) {
+          // Outer auth gate denied /api/v4/boot: fall back to public /api/health
+          // so boot-splash does not silently lock sends while auth UI owns recovery.
           const health = await request<unknown>('/api/health', options);
           return verdictFromHealthPayload(health);
         }

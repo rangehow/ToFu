@@ -24,13 +24,48 @@ use crate::IndexError;
 /// Key-value pair returned by ordered prefix scans.
 pub type KvEntry = (Vec<u8>, Vec<u8>);
 
+/// Visitor invoked per streamed entry by [`KvRead::scan_prefix_each`].
+pub type KvScanVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), IndexError>;
+
+/// Visitor invoked with a borrowed value slice by [`KvRead::get_with`].
+pub type KvValueVisitor<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), IndexError>;
+
 /// Read-only ordered key-value view (e.g., an MVCC snapshot or read transaction).
 pub trait KvRead {
     /// Retrieves the value associated with `key`, or `None` if absent.
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError>;
 
+    /// Invokes `f` with a borrowed slice of the value associated with `key` if present,
+    /// returning `Ok(true)` if the key existed and `Ok(false)` otherwise.
+    ///
+    /// The default implementation delegates to [`KvRead::get`], keeping all existing
+    /// implementors source-compatible while allowing in-memory or zero-copy backends
+    /// to eliminate per-lookup `Vec<u8>` clones on hot paths.
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        match self.get(key)? {
+            Some(bytes) => {
+                f(&bytes)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Scans all key-value pairs whose key begins with `prefix`, ordered lexicographically by key.
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError>;
+
+    /// Streams every key-value pair whose key begins with `prefix`, in the
+    /// same lexicographic order as [`KvRead::scan_prefix`], invoking `f`
+    /// per entry without materializing the whole scan. The default
+    /// implementation delegates to `scan_prefix`, so existing implementors
+    /// keep compiling unchanged; backends with cursor iteration override it
+    /// to avoid a full-corpus clone during snapshot loads.
+    fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+        for (key, value) in self.scan_prefix(prefix)? {
+            f(&key, &value)?;
+        }
+        Ok(())
+    }
 }
 
 /// Read-write ordered key-value view (e.g., an ACID write transaction).
@@ -49,8 +84,18 @@ impl<T: KvRead + ?Sized> KvRead for &T {
     }
 
     #[inline]
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        (**self).get_with(key, f)
+    }
+
+    #[inline]
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
         (**self).scan_prefix(prefix)
+    }
+
+    #[inline]
+    fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+        (**self).scan_prefix_each(prefix, f)
     }
 }
 
@@ -61,8 +106,18 @@ impl<T: KvRead + ?Sized> KvRead for &mut T {
     }
 
     #[inline]
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        (**self).get_with(key, f)
+    }
+
+    #[inline]
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
         (**self).scan_prefix(prefix)
+    }
+
+    #[inline]
+    fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+        (**self).scan_prefix_each(prefix, f)
     }
 }
 
@@ -167,6 +222,16 @@ impl KvRead for MemKv {
         Ok(self.inner.get(key).cloned())
     }
 
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        match self.inner.get(key) {
+            Some(v) => {
+                f(v)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
         let mut out = Vec::new();
         for (k, v) in self
@@ -179,6 +244,19 @@ impl KvRead for MemKv {
             out.push((k.clone(), v.clone()));
         }
         Ok(out)
+    }
+
+    fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+        for (k, v) in self
+            .inner
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+        {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            f(k, v)?;
+        }
+        Ok(())
     }
 }
 

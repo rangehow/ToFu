@@ -47,27 +47,40 @@ pub(super) fn pending_steer_record(
     images: &[Value],
     author: Option<&Value>,
 ) -> Value {
-    let mut preview = json!({"text": text.chars().take(1200).collect::<String>()});
+    let mut preview = Map::from_iter([(
+        "text".to_owned(),
+        Value::String(
+            text.chars()
+                .take(tofu_contracts::turn_steer::PREVIEW_CHARS)
+                .collect(),
+        ),
+    )]);
     if !images.is_empty() {
-        preview
-            .as_object_mut()
-            .unwrap()
-            .insert("images".to_owned(), Value::Array(images.to_vec()));
+        preview.insert("images".to_owned(), Value::Array(images.to_vec()));
     }
-    let mut record = json!({
-        "blockId": format!("injection:user-steer:{command_id}"),
-        "commandId": command_id,
-        "count": 1,
-        "previews": [preview],
-        "deliveryState": "pending"
-    });
+    let mut record = Map::from_iter([
+        (
+            "blockId".to_owned(),
+            Value::String(format!("injection:user-steer:{command_id}")),
+        ),
+        ("commandId".to_owned(), Value::String(command_id.to_owned())),
+        ("count".to_owned(), json!(1)),
+        (
+            "previews".to_owned(),
+            Value::Array(vec![Value::Object(preview)]),
+        ),
+        (
+            "deliveryState".to_owned(),
+            Value::String("pending".to_owned()),
+        ),
+    ]);
     if let Some(author) = author {
-        record
-            .as_object_mut()
-            .unwrap()
-            .insert("author".to_owned(), author.clone());
+        let mut normalized = author.clone();
+        if tofu_contracts::turn_steer::normalize_steer_author(&mut normalized, text) {
+            record.insert("author".to_owned(), normalized);
+        }
     }
-    record
+    Value::Object(record)
 }
 
 /// Older steer commits retired the head and appended records without updating

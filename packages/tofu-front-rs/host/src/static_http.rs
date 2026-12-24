@@ -1,28 +1,338 @@
 //! Conditional (`ETag`, `Last-Modified`, `If-None-Match`, `If-Modified-Since`)
 //! and byte-range (`Accept-Ranges`, `Range`, `If-Range`, `206`, `416`) static
-//! HTTP semantics matching `lib/static_serving.py` and RFC 9110.
+//! HTTP semantics matching `packages/tofu-front-rs/host/src/static_http.rs` and RFC 9110.
 //!
 //! Responsibility: deterministic validator computation (`"<mtime>-<size>-<adler32>"`),
 //! IMF-fixdate formatting/parsing, single byte-range resolution, and streaming
 //! file reads so `HEAD`, `304`, `416`, and narrow `206` slices never allocate
-//! the whole file in memory.
+//! the whole file in memory. The Adler-32 checksum is cached by exact file
+//! identity (device + inode + size + mtime): identity proves the bytes
+//! unchanged, so repeat conditional/HEAD/range requests skip the whole-file
+//! hash pass, and full `200` responses stream from disk once the validator
+//! is known instead of buffering the file.
 
 use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use http::header::{
-    HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED,
-    RANGE,
+    HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE, VARY,
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use std::io::{ErrorKind, SeekFrom};
+use std::collections::HashMap;
+use std::io::{ErrorKind, SeekFrom, Write};
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncSeekExt};
 
 use crate::{BoxBody, BoxError};
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Exact-identity key for the validator (Adler-32 checksum) cache: the file
+/// identity plus the observed size and full-resolution modification time.
+/// Any content rewrite that keeps the same identity must bump the mtime, so
+/// a cache hit proves the bytes — and therefore the checksum — are unchanged.
+/// Entries for retired generations simply never match again (retention only;
+/// no admission limit is derived from this cache).
+/// Keyed by `(dev, ino)` with exact `(size, modified)` stamp comparison so
+/// in-place file rewrites overwrite their prior entry instead of leaking old
+/// generations in memory.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct InodeKey {
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    size: u64,
+    modified: SystemTime,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ValidatorKey {
+    inode: InodeKey,
+    stamp: FileStamp,
+}
+
+fn validator_cache() -> &'static Mutex<HashMap<InodeKey, (FileStamp, u32)>> {
+    static CACHE: OnceLock<Mutex<HashMap<InodeKey, (FileStamp, u32)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Exact-invalidation cache for gzip-compressed static representations keyed
+/// by `(dev, ino)` with `(size, modified)` stamp verification. Stores
+/// `Some(bytes)` only when gzip strictly shrinks the payload, and `None` when
+/// raw bytes are already smaller or equal (zero arbitrary size thresholds).
+fn gzip_cache() -> &'static Mutex<HashMap<InodeKey, (FileStamp, Option<Bytes>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<InodeKey, (FileStamp, Option<Bytes>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_gzip(key: Option<ValidatorKey>) -> Option<Option<Bytes>> {
+    let key = key?;
+    let guard = gzip_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(&key.inode)
+        .filter(|(stamp, _)| *stamp == key.stamp)
+        .map(|(_, bytes)| bytes.clone())
+}
+
+fn store_gzip(key: Option<ValidatorKey>, compressed: Option<Bytes>) {
+    let Some(key) = key else { return };
+    let mut guard = gzip_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key.inode, (key.stamp, compressed));
+}
+
+/// RFC 9110 §12.5.3 `Accept-Encoding` negotiation for `gzip` / `x-gzip`.
+/// Respects explicit `q=0` refusals and wildcard `*` fallbacks.
+pub fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut explicit_gzip: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+    for header in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(raw) = header.to_str() else { continue };
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let Some(coding) = parts.next().map(str::trim) else {
+                continue;
+            };
+            if coding.is_empty() {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            for param in parts {
+                let param = param.trim();
+                if let Some(val) = param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                {
+                    if let Ok(parsed) = val.trim().parse::<f32>() {
+                        q = parsed;
+                    }
+                }
+            }
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                explicit_gzip = Some(explicit_gzip.map_or(q, |prev| prev.max(q)));
+            } else if coding == "*" {
+                wildcard = Some(wildcard.map_or(q, |prev| prev.max(q)));
+            }
+        }
+    }
+    match explicit_gzip {
+        Some(q) => q > 0.0,
+        None => wildcard.is_some_and(|q| q > 0.0),
+    }
+}
+
+/// True for text/structured wire media types that benefit from HTTP gzip
+/// content-coding (never re-compresses WOFF2 fonts, images, video, or archives).
+pub fn is_compressible_content_type(ct: &HeaderValue) -> bool {
+    let Ok(raw) = ct.to_str() else {
+        return false;
+    };
+    let mime = raw.split(';').next().unwrap_or("").trim();
+    mime.len() >= 5 && mime[..5].eq_ignore_ascii_case("text/")
+        || mime.eq_ignore_ascii_case("application/javascript")
+        || mime.eq_ignore_ascii_case("application/json")
+        || mime.eq_ignore_ascii_case("application/problem+json")
+        || mime.eq_ignore_ascii_case("application/manifest+json")
+        || mime.eq_ignore_ascii_case("image/svg+xml")
+        || mime.eq_ignore_ascii_case("application/xml")
+}
+
+/// Compress `raw` with fast RFC 1952 gzip, returning `Some(bytes)` strictly
+/// when compression reduces wire length (`compressed.len() < raw.len()`).
+pub fn gzip_if_smaller(raw: &[u8]) -> Option<Bytes> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    if compressed.len() < raw.len() {
+        Some(Bytes::from(compressed))
+    } else {
+        None
+    }
+}
+
+/// Strong quoted ETag for the gzipped representation (RFC 9110 §8.8.3.3).
+pub fn format_gzip_etag(mtime_secs: i64, size: u64, checksum: u32) -> String {
+    format!("\"{mtime_secs}-{size}-{checksum}-gz\"")
+}
+
+#[cfg(unix)]
+fn validator_key(meta: &std::fs::Metadata) -> Option<ValidatorKey> {
+    use std::os::unix::fs::MetadataExt;
+    Some(ValidatorKey {
+        inode: InodeKey {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        stamp: FileStamp {
+            size: meta.len(),
+            modified: meta.modified().ok()?,
+        },
+    })
+}
+
+#[cfg(not(unix))]
+fn validator_key(_meta: &std::fs::Metadata) -> Option<ValidatorKey> {
+    None
+}
+
+fn cached_checksum(key: Option<ValidatorKey>) -> Option<u32> {
+    let key = key?;
+    let guard = validator_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(&key.inode)
+        .filter(|(stamp, _)| *stamp == key.stamp)
+        .map(|(_, checksum)| *checksum)
+}
+
+fn store_checksum(key: Option<ValidatorKey>, checksum: u32) {
+    let Some(key) = key else { return };
+    let mut guard = validator_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key.inode, (key.stamp, checksum));
+}
+
+/// Streaming `hyper` body over a file slice: emits at most `remaining` bytes
+/// in fixed-size buffered chunks without materializing the slice in memory.
+struct FileStreamBody {
+    reader: tokio::io::BufReader<tokio::fs::File>,
+    remaining: u64,
+}
+
+impl hyper::body::Body for FileStreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        let remaining = self.remaining;
+        if remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let reader = Pin::new(&mut self.reader);
+        match reader.poll_fill_buf(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error.into()))),
+            Poll::Ready(Ok([])) => Poll::Ready(None),
+            Poll::Ready(Ok(content)) => {
+                let take = (content.len() as u64).min(remaining) as usize;
+                let bytes = Bytes::copy_from_slice(&content[..take]);
+                Pin::new(&mut self.reader).consume(take);
+                self.remaining = remaining - take as u64;
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))))
+            }
+        }
+    }
+}
+
+fn file_stream_body(handle: tokio::fs::File, remaining: u64) -> BoxBody {
+    BodyExt::boxed(FileStreamBody {
+        reader: tokio::io::BufReader::with_capacity(HASH_CHUNK_BYTES, handle),
+        remaining,
+    })
+}
+
+/// Streaming `hyper` body that gzip-compresses a file on the fly in fixed
+/// 64 KiB chunks (O(1) RAM regardless of file size, zero global cache growth).
+struct GzipFileStreamBody {
+    reader: tokio::io::BufReader<tokio::fs::File>,
+    encoder: Option<GzEncoder<Vec<u8>>>,
+    done: bool,
+}
+
+impl hyper::body::Body for GzipFileStreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        let this = self.as_mut().get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            match Pin::new(&mut this.reader).poll_fill_buf(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    this.done = true;
+                    this.encoder = None;
+                    return Poll::Ready(Some(Err(error.into())));
+                }
+                Poll::Ready(Ok([])) => {
+                    this.done = true;
+                    let Some(encoder) = this.encoder.take() else {
+                        return Poll::Ready(None);
+                    };
+                    return match encoder.finish() {
+                        Ok(trailer) if !trailer.is_empty() => {
+                            Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(trailer)))))
+                        }
+                        Ok(_) => Poll::Ready(None),
+                        Err(error) => Poll::Ready(Some(Err(error.into()))),
+                    };
+                }
+                Poll::Ready(Ok(content)) => {
+                    let take = content.len();
+                    let write_res = if let Some(encoder) = this.encoder.as_mut() {
+                        encoder.write_all(content)
+                    } else {
+                        this.done = true;
+                        return Poll::Ready(None);
+                    };
+                    Pin::new(&mut this.reader).consume(take);
+                    if let Err(error) = write_res {
+                        this.done = true;
+                        this.encoder = None;
+                        return Poll::Ready(Some(Err(error.into())));
+                    }
+                    let produced = this
+                        .encoder
+                        .as_mut()
+                        .map(|encoder| std::mem::take(encoder.get_mut()))
+                        .unwrap_or_default();
+                    if !produced.is_empty() {
+                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(
+                            produced,
+                        )))));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn gzip_file_stream_body(handle: tokio::fs::File) -> BoxBody {
+    BodyExt::boxed(GzipFileStreamBody {
+        reader: tokio::io::BufReader::with_capacity(HASH_CHUNK_BYTES, handle),
+        encoder: Some(GzEncoder::new(
+            Vec::with_capacity(HASH_CHUNK_BYTES),
+            Compression::fast(),
+        )),
+        done: false,
+    })
+}
 
 /// Incremental Adler-32 matching Python's `zlib.adler32(data) & 0xFFFFFFFF`.
 pub fn adler32_update(state: (u32, u32), data: &[u8]) -> (u32, u32) {
@@ -48,7 +358,7 @@ pub fn adler32(data: &[u8]) -> u32 {
     adler32_finish(adler32_update((1, 0), data))
 }
 
-/// Strong quoted ETag matching `lib/static_serving.py`:
+/// Strong quoted ETag matching `packages/tofu-front-rs/host/src/static_http.rs`:
 /// `"<int(mtime)>-<size>-<adler32>"`.
 pub fn format_etag(mtime_secs: i64, size: u64, checksum: u32) -> String {
     format!("\"{mtime_secs}-{size}-{checksum}\"")
@@ -76,31 +386,14 @@ const MONTHS: [&str; 12] = [
 ];
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32, d as u32)
+    tofu_bytes_util::civil::civil_from_days(days)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
+    let days = tofu_bytes_util::civil::days_from_civil(year, month, day);
     // Reject impossible calendar dates like Feb 30 by round-tripping.
     if civil_from_days(days) != (year, month, day) {
         return None;
@@ -253,7 +546,7 @@ pub fn if_modified_since_not_modified(headers: &HeaderMap, mtime_secs: i64) -> b
     parse_http_date(raw).is_some_and(|since_secs| mtime_secs <= since_secs)
 }
 
-/// RFC 9110 §13.1.5 and `lib/static_serving.py:if_range_allows`.
+/// RFC 9110 §13.1.5 and `packages/tofu-front-rs/host/src/static_http.rs`.
 ///
 /// Strong comparison only for ETags (weak `W/` ETags never match `If-Range`),
 /// and `mtime_secs <= date_secs` for HTTP-dates. Malformed values fail closed
@@ -297,7 +590,7 @@ fn parse_ascii_u64(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-/// Parse a single `Range: bytes=...` header matching `lib/static_serving.py`
+/// Parse a single `Range: bytes=...` header matching `packages/tofu-front-rs/host/src/static_http.rs`
 /// and RFC 9110 §14.1.2.
 pub fn parse_single_byte_range(raw: &str, total: u64) -> RangeOutcome {
     let trimmed = raw.trim();
@@ -308,7 +601,7 @@ pub fn parse_single_byte_range(raw: &str, total: u64) -> RangeOutcome {
         return RangeOutcome::Ignore;
     }
     let spec = spec.trim();
-    // Multi-range requests fall back to full 200 (mirrors lib/static_serving.py).
+    // Multi-range requests fall back to full 200 (mirrors packages/tofu-front-rs/host/src/static_http.rs).
     if spec.contains(',') {
         return RangeOutcome::Ignore;
     }
@@ -371,23 +664,94 @@ pub struct StaticOptions {
     pub cache_control: &'static str,
     pub is_font: bool,
     pub advertise_accept_ranges: bool,
+    /// Cache Adler-32 validators and pre-compressed gzip bytes in process-wide
+    /// caches. Default `false`; enable ONLY for finite immutable UI asset
+    /// bundles (`static/` / `static/vite/`), never for unbounded user uploads
+    /// or dynamic downloads.
+    pub cache_representation: bool,
+}
+
+impl Default for StaticOptions {
+    fn default() -> Self {
+        Self {
+            content_type: None,
+            cache_control: "no-store",
+            is_font: false,
+            advertise_accept_ranges: false,
+            cache_representation: false,
+        }
+    }
 }
 
 /// Serve one disk file with `ETag`, `Last-Modified`, conditional `304`, and
 /// single byte-range `206` / `416` parity.
+///
+/// Refuses to follow symlinks and avoids blocking on FIFOs/special files by
+/// opening with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix and delegating
+/// to `serve_open_file_result`, which verifies `fstat` reports a regular file.
 pub async fn serve_file_result(
     method: &Method,
     request_headers: &HeaderMap,
     file: &Path,
     options: StaticOptions,
 ) -> Result<Response<BoxBody>, StatusCode> {
-    let mut handle = match tokio::fs::File::open(file).await {
-        Ok(file) => file,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+    #[cfg(unix)]
+    let handle = {
+        use rustix::fs::{open, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let path = file.to_path_buf();
+        let opened = crate::spawn_blocking(move || {
+            open(
+                &path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        match opened {
+            Ok(fd) => tokio::fs::File::from_std(std::fs::File::from(fd)),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::ISDIR | Errno::NXIO) => {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+    #[cfg(not(unix))]
+    let handle = {
+        let meta = match tokio::fs::symlink_metadata(file).await {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        if !meta.file_type().is_file() {
             return Err(StatusCode::NOT_FOUND);
         }
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        match tokio::fs::File::open(file).await {
+            Ok(file) => file,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
     };
+    serve_open_file_result(method, request_headers, handle, options).await
+}
+
+/// Serve a file that was opened below an authenticated directory descriptor.
+pub(crate) async fn serve_open_file_result(
+    method: &Method,
+    request_headers: &HeaderMap,
+    mut handle: tokio::fs::File,
+    options: StaticOptions,
+) -> Result<Response<BoxBody>, StatusCode> {
     let meta = match handle.metadata().await {
         Ok(meta) => meta,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -406,10 +770,42 @@ pub async fn serve_file_result(
     let has_conditional = request_headers.contains_key(IF_NONE_MATCH)
         || request_headers.contains_key(IF_MODIFIED_SINCE);
     let has_range = request_headers.contains_key(RANGE);
+    let compressible = options
+        .content_type
+        .as_ref()
+        .is_some_and(is_compressible_content_type);
+    let want_gzip = !has_range && compressible && accepts_gzip(request_headers);
 
-    // For HEAD, conditional checks, or range requests, stream-hash the file in
-    // fixed 64 KiB chunks so 304/416/HEAD/small-206 never allocate the whole file.
-    let (checksum, preloaded_body) = if *method == Method::HEAD || has_conditional || has_range {
+    // Only cache validators & pre-compressed gzip bytes when explicitly opted
+    // into (`cache_representation: true`, finite UI asset bundles). Dynamic
+    // files and user attachments stream in constant 64 KiB chunks with zero
+    // process-wide cache retention.
+    let key = options
+        .cache_representation
+        .then(|| validator_key(&meta))
+        .flatten();
+    let cached = cached_checksum(key);
+
+    // Stream-hash in fixed 64 KiB chunks for non-cached files (so large
+    // uploads/attachments/text downloads never buffer whole files in RAM) as
+    // well as HEAD/conditional/range requests; only preload when caching a
+    // finite static asset's gzip representation.
+    let (checksum, preloaded_body) = if let Some(checksum) = cached {
+        (checksum, None)
+    } else if options.cache_representation
+        && want_gzip
+        && *method != Method::HEAD
+        && !has_conditional
+        && cached_gzip(key).is_none()
+    {
+        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+        if handle.read_to_end(&mut data).await.is_err() {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let checksum = adler32(&data);
+        store_checksum(key, checksum);
+        (checksum, Some(Bytes::from(data)))
+    } else {
         let mut state = (1u32, 0u32);
         let mut buf = vec![0u8; HASH_CHUNK_BYTES];
         loop {
@@ -422,28 +818,49 @@ pub async fn serve_file_result(
             }
             state = adler32_update(state, &buf[..read]);
         }
-        (adler32_finish(state), None)
-    } else {
-        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-        if handle.read_to_end(&mut data).await.is_err() {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        let checksum = adler32(&data);
-        (checksum, Some(Bytes::from(data)))
+        let checksum = adler32_finish(state);
+        store_checksum(key, checksum);
+        (checksum, None)
     };
 
     let etag = format_etag(mtime_secs, total, checksum);
+    let gz_etag = if want_gzip {
+        Some(format_gzip_etag(mtime_secs, total, checksum))
+    } else {
+        None
+    };
 
     // Conditional evaluation (RFC 9110 §13.2.2): If-None-Match supersedes If-Modified-Since.
     if request_headers.contains_key(IF_NONE_MATCH) {
+        if let Some(ref g_tag) = gz_etag {
+            if if_none_match_matches(request_headers, g_tag) {
+                return Ok(not_modified_response(
+                    g_tag,
+                    &last_modified,
+                    &options,
+                    compressible,
+                ));
+            }
+        }
         if if_none_match_matches(request_headers, &etag) {
-            return Ok(not_modified_response(&etag, &last_modified, &options));
+            return Ok(not_modified_response(
+                &etag,
+                &last_modified,
+                &options,
+                compressible,
+            ));
         }
     } else if !has_range && if_modified_since_not_modified(request_headers, mtime_secs) {
-        return Ok(not_modified_response(&etag, &last_modified, &options));
+        let tag = gz_etag.as_deref().unwrap_or(&etag);
+        return Ok(not_modified_response(
+            tag,
+            &last_modified,
+            &options,
+            compressible,
+        ));
     }
 
-    // Single byte-range evaluation (RFC 9110 §14.1 & lib/static_serving.py).
+    // Single byte-range evaluation (RFC 9110 §14.1 & packages/tofu-front-rs/host/src/static_http.rs).
     if let Some(range_raw) = request_headers
         .get(RANGE)
         .and_then(|value| value.to_str().ok())
@@ -456,24 +873,12 @@ pub async fn serve_file_result(
                 RangeOutcome::Satisfiable { start, end } => {
                     let slice_len = end - start + 1;
                     let body = if *method == Method::HEAD {
-                        Bytes::new()
+                        full_body(Bytes::new())
                     } else {
                         if handle.seek(SeekFrom::Start(start)).await.is_err() {
                             return Err(StatusCode::INTERNAL_SERVER_ERROR);
                         }
-                        let mut slice = Vec::with_capacity(usize::try_from(slice_len).unwrap_or(0));
-                        if handle
-                            .take(slice_len)
-                            .read_to_end(&mut slice)
-                            .await
-                            .is_err()
-                        {
-                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                        }
-                        if slice.len() as u64 != slice_len {
-                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                        }
-                        Bytes::from(slice)
+                        file_stream_body(handle, slice_len)
                     };
                     return Ok(partial_content_response(
                         body,
@@ -490,27 +895,88 @@ pub async fn serve_file_result(
         }
     }
 
-    // Full 200 OK response.
+    // Gzipped full 200 OK representation for compressible non-range requests.
+    // Cached UI assets buffer & cache pre-compressed bytes (emitting exact
+    // Content-Length); uncached dynamic/attachment files stream gzip on the fly
+    // in 64 KiB chunks (O(1) RAM, chunked transfer encoding without
+    // Content-Length).
+    if want_gzip && total > 0 {
+        if !options.cache_representation {
+            let body = if *method == Method::HEAD {
+                full_body(Bytes::new())
+            } else {
+                if handle.seek(SeekFrom::Start(0)).await.is_err() {
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                gzip_file_stream_body(handle)
+            };
+            let tag = gz_etag.as_deref().unwrap_or(&etag);
+            let mut resp = ok_response(body, None, tag, &last_modified, &options, true);
+            resp.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            return Ok(resp);
+        }
+        let compressed = match cached_gzip(key) {
+            Some(entry) => entry,
+            None => {
+                let raw = if let Some(ref bytes) = preloaded_body {
+                    bytes.clone()
+                } else {
+                    if handle.seek(SeekFrom::Start(0)).await.is_err() {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    let mut buf = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+                    if handle.read_to_end(&mut buf).await.is_err() {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    Bytes::from(buf)
+                };
+                let entry = gzip_if_smaller(&raw);
+                store_gzip(key, entry.clone());
+                entry
+            }
+        };
+        if let Some(gz_bytes) = compressed {
+            let gz_len = gz_bytes.len() as u64;
+            let body = if *method == Method::HEAD {
+                full_body(Bytes::new())
+            } else {
+                full_body(gz_bytes)
+            };
+            let tag = gz_etag.as_deref().unwrap_or(&etag);
+            let mut resp = ok_response(body, Some(gz_len), tag, &last_modified, &options, true);
+            resp.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            return Ok(resp);
+        }
+    }
+
+    // Full 200 OK response. When the body was not preloaded on the hashing
+    // pass (or served from the validator cache), stream the file from disk
+    // instead of buffering it whole in memory.
     let body = if *method == Method::HEAD {
-        Bytes::new()
+        full_body(Bytes::new())
     } else if let Some(bytes) = preloaded_body {
-        bytes
+        full_body(bytes)
     } else {
         if handle.seek(SeekFrom::Start(0)).await.is_err() {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
-        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-        if handle.read_to_end(&mut data).await.is_err() {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        Bytes::from(data)
+        file_stream_body(handle, total)
     };
 
-    Ok(ok_response(body, total, &etag, &last_modified, &options))
+    Ok(ok_response(
+        body,
+        Some(total),
+        &etag,
+        &last_modified,
+        &options,
+        compressible,
+    ))
 }
 
 /// Serve in-memory static bytes (e.g., embedded favicon SVG) with deterministic
-/// `ETag` and `If-None-Match` -> `304` support.
+/// `ETag`, `If-None-Match` -> `304`, and optional `gzip` negotiation.
 pub fn serve_bytes(
     method: &Method,
     request_headers: &HeaderMap,
@@ -518,18 +984,41 @@ pub fn serve_bytes(
     options: StaticOptions,
 ) -> Response<BoxBody> {
     let total = bytes.len() as u64;
-    let etag = format_etag(0, total, adler32(&bytes));
-    if request_headers.contains_key(IF_NONE_MATCH) && if_none_match_matches(request_headers, &etag)
+    let checksum = adler32(&bytes);
+    let etag = format_etag(0, total, checksum);
+    let compressible = options
+        .content_type
+        .as_ref()
+        .is_some_and(is_compressible_content_type);
+    let gz_bytes = if compressible && accepts_gzip(request_headers) {
+        gzip_if_smaller(&bytes)
+    } else {
+        None
+    };
+    let active_etag = if gz_bytes.is_some() {
+        format_gzip_etag(0, total, checksum)
+    } else {
+        etag.clone()
+    };
+
+    if request_headers.contains_key(IF_NONE_MATCH)
+        && (if_none_match_matches(request_headers, &active_etag)
+            || if_none_match_matches(request_headers, &etag))
     {
         let mut response = Response::new(full_body(Bytes::new()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
-        if let Ok(value) = HeaderValue::from_str(&etag) {
+        if let Ok(value) = HeaderValue::from_str(&active_etag) {
             response.headers_mut().insert(ETAG, value);
         }
         response.headers_mut().insert(
             CACHE_CONTROL,
             HeaderValue::from_static(options.cache_control),
         );
+        if compressible {
+            response
+                .headers_mut()
+                .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
         if options.is_font {
             response
                 .headers_mut()
@@ -538,16 +1027,21 @@ pub fn serve_bytes(
         return response;
     }
 
+    let (wire_bytes, is_gzip) = match gz_bytes {
+        Some(gz) => (gz, true),
+        None => (bytes, false),
+    };
+    let wire_len = wire_bytes.len() as u64;
     let body = if *method == Method::HEAD {
         Bytes::new()
     } else {
-        bytes
+        wire_bytes
     };
     let mut response = Response::new(full_body(body));
     *response.status_mut() = StatusCode::OK;
     response
         .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(total));
+        .insert(CONTENT_LENGTH, HeaderValue::from(wire_len));
     if let Some(content_type_header) = options.content_type {
         response
             .headers_mut()
@@ -557,7 +1051,17 @@ pub fn serve_bytes(
         CACHE_CONTROL,
         HeaderValue::from_static(options.cache_control),
     );
-    if let Ok(value) = HeaderValue::from_str(&etag) {
+    if is_gzip {
+        response
+            .headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    if compressible {
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if let Ok(value) = HeaderValue::from_str(&active_etag) {
         response.headers_mut().insert(ETAG, value);
     }
     if options.advertise_accept_ranges {
@@ -574,17 +1078,20 @@ pub fn serve_bytes(
 }
 
 fn ok_response(
-    body: Bytes,
-    total: u64,
+    body: BoxBody,
+    content_length: Option<u64>,
     etag: &str,
     last_modified: &str,
     options: &StaticOptions,
+    vary_encoding: bool,
 ) -> Response<BoxBody> {
-    let mut response = Response::new(full_body(body));
+    let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
-    response
-        .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(total));
+    if let Some(total) = content_length {
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(total));
+    }
     if let Some(content_type_header) = &options.content_type {
         response
             .headers_mut()
@@ -594,6 +1101,11 @@ fn ok_response(
         CACHE_CONTROL,
         HeaderValue::from_static(options.cache_control),
     );
+    if vary_encoding {
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     if let Ok(value) = HeaderValue::from_str(etag) {
         response.headers_mut().insert(ETAG, value);
     }
@@ -617,6 +1129,7 @@ fn not_modified_response(
     etag: &str,
     last_modified: &str,
     options: &StaticOptions,
+    vary_encoding: bool,
 ) -> Response<BoxBody> {
     let mut response = Response::new(full_body(Bytes::new()));
     *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -624,6 +1137,11 @@ fn not_modified_response(
         CACHE_CONTROL,
         HeaderValue::from_static(options.cache_control),
     );
+    if vary_encoding {
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     if let Ok(value) = HeaderValue::from_str(etag) {
         response.headers_mut().insert(ETAG, value);
     }
@@ -644,7 +1162,7 @@ fn not_modified_response(
 }
 
 fn partial_content_response(
-    body: Bytes,
+    body: BoxBody,
     start: u64,
     end: u64,
     total: u64,
@@ -653,7 +1171,7 @@ fn partial_content_response(
     options: &StaticOptions,
 ) -> Response<BoxBody> {
     let slice_len = end - start + 1;
-    let mut response = Response::new(full_body(body));
+    let mut response = Response::new(body);
     *response.status_mut() = StatusCode::PARTIAL_CONTENT;
     response
         .headers_mut()
@@ -879,5 +1397,108 @@ mod tests {
             RangeOutcome::Ignore
         );
         assert_eq!(parse_single_byte_range("bytes=-", 10), RangeOutcome::Ignore);
+    }
+
+    #[tokio::test]
+    async fn uncached_files_stream_gzip_without_populating_global_caches() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic.txt");
+        let payload = "hello streaming gzip world\n".repeat(6000);
+        std::fs::write(&path, payload.as_bytes()).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let key = validator_key(&meta);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let resp = serve_file_result(
+            &Method::GET,
+            &headers,
+            &path,
+            StaticOptions {
+                content_type: Some(HeaderValue::from_static("text/plain; charset=utf-8")),
+                cache_control: "private, no-store",
+                is_font: false,
+                advertise_accept_ranges: true,
+                cache_representation: false,
+            },
+        )
+        .await
+        .expect("serve uncached gzip file");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert!(
+            resp.headers().get(CONTENT_LENGTH).is_none(),
+            "streaming gzip must omit Content-Length for chunked transfer"
+        );
+        let compressed = resp.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = GzDecoder::new(compressed.as_ref());
+        let mut roundtrip = String::new();
+        decoder.read_to_string(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip, payload);
+
+        // Uncached file must NEVER enter global validator or gzip caches.
+        if let Some(k) = key {
+            assert!(!validator_cache().lock().unwrap().contains_key(&k.inode));
+            assert!(!gzip_cache().lock().unwrap().contains_key(&k.inode));
+        }
+
+        // Static UI asset with `cache_representation: true` DOES populate caches
+        // and emits exact Content-Length.
+        let ui_path = dir.path().join("bundle.js");
+        std::fs::write(&ui_path, payload.as_bytes()).unwrap();
+        let ui_meta = std::fs::metadata(&ui_path).unwrap();
+        let ui_key = validator_key(&ui_meta);
+        let ui_resp = serve_file_result(
+            &Method::GET,
+            &headers,
+            &ui_path,
+            StaticOptions {
+                content_type: Some(HeaderValue::from_static("application/javascript")),
+                cache_control: "public, max-age=31536000, immutable",
+                is_font: false,
+                advertise_accept_ranges: true,
+                cache_representation: true,
+            },
+        )
+        .await
+        .expect("serve cached gzip asset");
+        assert_eq!(ui_resp.status(), StatusCode::OK);
+        assert_eq!(ui_resp.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert!(ui_resp.headers().get(CONTENT_LENGTH).is_some());
+        if let Some(k) = ui_key {
+            assert!(validator_cache().lock().unwrap().contains_key(&k.inode));
+            assert!(gzip_cache().lock().unwrap().contains_key(&k.inode));
+            // Clean up test entries from global caches.
+            validator_cache().lock().unwrap().remove(&k.inode);
+            gzip_cache().lock().unwrap().remove(&k.inode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_file_result_rejects_symlink_and_serves_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("note.txt");
+        std::fs::write(&regular, b"hello").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+
+        let headers = HeaderMap::new();
+        let ok = serve_file_result(&Method::GET, &headers, &regular, StaticOptions::default())
+            .await
+            .expect("regular file should serve");
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            b"hello"
+        );
+
+        let err = serve_file_result(&Method::GET, &headers, &link, StaticOptions::default())
+            .await
+            .expect_err("symlink must be rejected");
+        assert_eq!(err, StatusCode::NOT_FOUND);
     }
 }

@@ -117,9 +117,12 @@ export function blendLayout(from: OfficeLayout, to: OfficeLayout, k: number, car
   const corridors = to.corridors.map((value, index) => mix(from.corridors[index] ?? from.corridors[from.corridors.length - 1] ?? value, value, k));
   return {
     layout: {
-      width: mix(from.width, to.width, k), height: mix(from.height, to.height, k), wall: to.wall, owner: to.owner, zones, watchdog,
+      mode: to.mode, floor: to.floor, floors: to.floors, roomKey: to.roomKey,
+      width: mix(from.width, to.width, k), height: mix(from.height, to.height, k), wall: to.wall, owner: to.owner,
+      atrium: from.atrium && to.atrium ? rect(from.atrium, to.atrium, k) : to.atrium,
+      zones, watchdog,
       entrance: point(from.entrance, to.entrance, k), lounge: rect(from.lounge, to.lounge, k), bar: rect(from.bar, to.bar, k),
-      // A commons is only the place its furniture (decor, above) was laid out for.
+      roomExtras: to.roomExtras,
       spine: to.spine, corridors, decor, commons: to.commons,
     },
     zoneAlpha, podAlpha, decorAlpha, watchdogAlpha,

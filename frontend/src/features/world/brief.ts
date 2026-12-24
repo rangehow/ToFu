@@ -8,6 +8,10 @@
  * Every item keeps the Turn or artifact it came from; the full transcript is the classic view's.
  * Pure. Entry point: projectBrief. */
 import type { ProjectDispatchHistoryRow } from '../../api/project-dispatch.generated';
+import type { CoordinatorProgressWaitKind } from '../../api/project-coordination.generated';
+import {
+  classifyPendingTask, coordinatorBlockerParts, isRevivableWaitKind, pendingTaskWaitDetail,
+} from '../coordinator-progress-summary';
 import { assignmentStatus, type CoordinationGraphStatus } from '../project-coordination-graph';
 import {
   deliverableCopy, deliverableDays, deliverableVisual, type DeliverableVisual, type LeadDeliverable,
@@ -53,6 +57,19 @@ export interface BriefJournal {
   more: boolean; loadingMore: boolean;
   error: string;
 }
+export interface BriefBoardTask {
+  key?: string;
+  title: string;
+  status: string;
+  progress: string;
+  waitKind?: CoordinatorProgressWaitKind;
+  waitDetail?: string;
+  whatToDo?: string;
+  context?: string;
+  checkCondition?: string;
+  questionId?: string;
+  linkedDecision?: BriefDecision;
+}
 export interface Brief {
   person: Person;
   decisions: BriefDecision[];
@@ -65,8 +82,14 @@ export interface Brief {
   review: { decision: 'accept' | 'rework' | 'reject'; note: string } | null;
   delivery: { checkpoint: string; status: string; reason: string } | null;
   board: {
+    projectPath: string;
     summary: string; done: number; total: number; updatedAt: number;
-    tasks: Array<{ title: string; status: string; progress: string }>;
+    tasks: BriefBoardTask[];
+    limits: BriefBoardTask[];
+    revivableCount: number;
+    ownerActionCount: number;
+    danglingCount: number;
+    externalWaitCount: number;
   } | null;
   journal: BriefJournal;
 }
@@ -192,12 +215,92 @@ export function projectBrief(person: Person, input: TeamInput | undefined, now: 
     // The board as the lead's board shows it: its own display translation where it has one.
     const shown = new Map((input.progress?.translation?.texts || []).map(entry => [entry.source, entry.text]));
     const text = (value: string) => shown.get(value) || value;
-    const live = board.tasks.filter(task => task.status !== 'cancelled');
-    const open = live.filter(task => task.status !== 'completed');
+    const keys = input.progress?.taskKeys?.length === board.tasks.length ? input.progress.taskKeys : [];
+    const evidenceByKey = input.progress?.progressEvidence
+      ? new Map(input.progress.progressEvidence.map(row => [row.taskKey, row]))
+      : undefined;
+    const decisionById = new Map<string, BriefDecision>();
+    const openQuestionIds = new Set<string>();
+    for (const d of brief.decisions) {
+      const id = d.guidanceId.trim();
+      if (id) {
+        decisionById.set(id, d);
+        openQuestionIds.add(id);
+      }
+    }
+    for (const q of input.progress?.openQuestions ?? []) {
+      const id = q.guidanceId.trim();
+      if (id) openQuestionIds.add(id);
+    }
+    const knownOpenQuestions = input.questions !== undefined || input.progress?.openQuestions !== undefined
+      ? openQuestionIds
+      : undefined;
+    const liveIndices = board.tasks
+      .map((task, index) => ({ task, index }))
+      .filter(({ task }) => task.status !== 'cancelled');
+    const openIndices = liveIndices.filter(({ task }) => task.status !== 'completed');
+    const orderedOpen = [
+      ...openIndices.filter(({ task }) => task.status === 'in_progress'),
+      ...openIndices.filter(({ task }) => task.status !== 'in_progress'),
+    ];
+    const tasks: BriefBoardTask[] = [];
+    const limits: BriefBoardTask[] = [];
+    let revivableCount = 0;
+    let ownerActionCount = 0;
+    let danglingCount = 0;
+    let externalWaitCount = 0;
+    for (const { task, index } of orderedOpen) {
+      const key = keys[index];
+      const evidence = key ? evidenceByKey?.get(key) : undefined;
+      const waitKind = classifyPendingTask(task, evidence, knownOpenQuestions);
+      const waitDetail = task.status === 'pending'
+        ? pendingTaskWaitDetail(task, waitKind, text)
+        : '';
+      const blockerParts = task.status === 'pending'
+        && task.blocker?.kind === 'needs_external_resource'
+        && !('unavailable' in task.blocker && task.blocker.unavailable === true)
+        ? coordinatorBlockerParts(task.blocker, text)
+        : undefined;
+      const qid = (task.blocker?.kind === 'needs_owner_decision'
+        ? task.blocker.questionId
+        : evidence?.questionId)?.trim() || undefined;
+      const linkedDecision = qid ? decisionById.get(qid) : undefined;
+      const projected: BriefBoardTask = {
+        ...(key ? { key } : {}),
+        title: text(task.title),
+        status: task.status,
+        progress: task.progress ? text(task.progress) : '',
+        ...(waitKind ? { waitKind } : {}),
+        ...(waitDetail ? { waitDetail } : {}),
+        ...(blockerParts?.primary ? { whatToDo: blockerParts.primary } : {}),
+        ...(blockerParts?.context ? { context: blockerParts.context } : {}),
+        ...(blockerParts?.check ? { checkCondition: blockerParts.check } : {}),
+        ...(qid ? { questionId: qid } : {}),
+        ...(linkedDecision ? { linkedDecision } : {}),
+      };
+      if (waitKind === 'terminal_limit') {
+        limits.push(projected);
+      } else {
+        tasks.push(projected);
+        if (isRevivableWaitKind(waitKind)) revivableCount += 1;
+        if (waitKind === 'owner_action') ownerActionCount += 1;
+        if (waitKind === 'dangling_decision') danglingCount += 1;
+        if (waitKind === 'external_resource') externalWaitCount += 1;
+      }
+    }
+    const diag = input.progress?.waitDiagnostics;
     brief.board = {
-      summary: text(board.summary), done: live.length - open.length, total: live.length, updatedAt: board.updatedAt,
-      tasks: [...open.filter(task => task.status === 'in_progress'), ...open.filter(task => task.status !== 'in_progress')]
-        .map(task => ({ title: text(task.title), status: task.status, progress: task.progress ? text(task.progress) : '' })),
+      projectPath: input.progress?.projectPath || input.key,
+      summary: text(board.summary),
+      done: liveIndices.length - openIndices.length,
+      total: liveIndices.length,
+      updatedAt: board.updatedAt,
+      tasks,
+      limits,
+      revivableCount: diag?.actionableReviveCount ?? revivableCount,
+      ownerActionCount: diag?.ownerAction ?? ownerActionCount,
+      danglingCount: diag?.danglingDecision ?? danglingCount,
+      externalWaitCount: diag?.externalResource ?? externalWaitCount,
     };
   }
   return brief;

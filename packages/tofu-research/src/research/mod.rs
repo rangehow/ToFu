@@ -1,11 +1,37 @@
-//! Pure-Rust research domain modules (`lib/research/` cutover).
+//! Pure-Rust research domain modules (`packages/tofu-research/src/research/` cutover).
 
+pub mod analysis_resume;
 pub mod contracts;
 pub mod decisions;
 pub mod discovery_lit;
+pub mod document;
+pub mod evaluation_resume;
 pub mod execution_observation;
+pub mod exemplar_study;
+pub mod figure_blueprints;
+pub mod figure_depth_audit;
+pub mod figure_exemplars;
+pub mod figure_icons_extended;
+pub mod figure_math;
+pub mod figure_render;
+pub mod figure_studio;
+pub mod figure_workshop;
+pub mod figures;
+pub mod iteration;
+pub mod manuscript_resume;
+pub mod metric_reconcile;
 pub mod observation_audit;
+pub mod paper_depth;
+pub mod portfolio;
+pub mod pre_writing_gate;
 pub mod program;
+pub mod protocol_draft;
+pub mod published_resume;
 pub mod quality_eval;
 pub mod records_action;
 pub mod science_reduction;
+pub mod submission_policy;
+pub mod survey;
+pub mod venue;
+pub mod venue_migrate;
+pub mod writing_craft;

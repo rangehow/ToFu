@@ -46,7 +46,7 @@ export function prepareMarkdownSource(text: string, escapeRawHtml: boolean) {
    * corrupted ordinary code/regex (e.g. `r'\d+ : \d+'`, `_RG_MATCH_LINE`)
    * into garbled subscripts and was removed.  Models that want typeset math
    * must emit $…$ / \(…\), not backticks.
-   * See tests/frontend/test_frontend_markdown_backtick_code.py. */
+   * See frontend/src. */
   p = p.replace(/(`[^`\n]+`)/g, (m) => {
     codeStore.push(m);
     return "\x02CODE" + (codeStore.length - 1) + "\x03";
@@ -87,10 +87,12 @@ export function prepareMarkdownSource(text: string, escapeRawHtml: boolean) {
    * adjacent CJK punctuation so marked's stock flanking rules detect emphasis.
    * Runs while code/math are still placeholders → code blocks are untouched. */
   p = preprocessCjkEmphasis(p);
-  for (let i = 0; i < codeStore.length; i++) {
-    p = p
-      .split("\x02CODE" + i + "\x03")
-      .join(upgradeFenceIfNeeded(codeStore[i]));
+  if (codeStore.length > 0) {
+    // eslint-disable-next-line no-control-regex
+    p = p.replace(/\x02CODE(\d+)\x03/g, (match, index: string) => {
+      const idx = Number(index);
+      return idx >= 0 && idx < codeStore.length ? upgradeFenceIfNeeded(codeStore[idx]) : match;
+    });
   }
 
   /* FIX: Normalize missing spaces in Markdown structural markers.

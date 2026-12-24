@@ -63,7 +63,7 @@ session/
   ProfileForm.kt      pure add/edit validation (alias/URL/secret rules)
   CookieBridge.kt     OkHttp cookie → WebView jar; Max-Age upgrade + flush; purgeHost
   TofuProbe.kt        pure Tofu↔gateway 401 discrimination + paste-time verdicts
-                      (mirror of lib/desktop_agent/_probe.py: {"ok":false,"error":{…}}
+                      (mirror of the desktop node reachability probe: {"ok":false,"error":{…}}
                       vs {"error":"Unauthorized"}; 200+bootId is the Tofu signal)
   HealthProbe.kt      GET {base}/api/health WITH the session cookie — a cookie-less
                       probe would measure the gate, not the server
@@ -240,8 +240,9 @@ reinstates stale fields; swallowing cancellation permits late publication.
 
 Verification: `UrlCredentialsTest`, `ProfileFormTest`, `SessionControllerTest`,
 `UpdateProbeTest`, `HealthProbeTest`, `NativeHttpCancellationTest`, `SecretVaultTest` and the real
-AndroidX `ProfilesViewModelTest`. `tests/test_profile_save_query.py` executes the
-actual Room DAO SQL against in-memory SQLite, not generated Room bindings.
+AndroidX `ProfilesViewModelTest`. Run `./test-local.sh --sql` to execute the
+production Room DAO query and exported schema against in-memory SQLite through
+the locked Rust test harness.
 The local ladder does not prove Compose/Paparazzi/APK packaging, real gateway
 policy, process-kill cookie persistence or on-device intent delivery.
 
@@ -249,12 +250,12 @@ policy, process-kill cookie persistence or on-device intent delivery.
 
 **Problem:** a floating latest link and a source-version badge can describe
 unrelated APKs; a public debug signing key lets anyone forge an update.
-**Decision:** keep `rangehow/tofu-android` separate from desktop releases and
-advertise only `android/published-release.json` through
-`lib/mobile_distribution/` and `/api/health`. Settings → General → About &
-Update uses that asset's version-pinned URL and matching badge. Health reads the
-local receipt once per process; it makes no release-service requests and never
-promotes a new receipt automatically.
+**Decision.** Keep `rangehow/tofu-android` separate from desktop releases.
+`packages/tofu-front-rs/host/src/routes/mobile.rs` publishes the configured
+distribution URL or the local release download page through `/api/health`.
+Settings → General → About & Update and the Resource Center use this result.
+The server performs no release-service lookup. The publication receipt is
+historical evidence and never enables a download on its own.
 
 The receipt currently names **legacy 0.1.15 / build 16**:
 
@@ -269,19 +270,21 @@ advance without changing this download. Publication requires separate signing,
 asset verification and receipt promotion; an asset URL alone is not byte or
 signature evidence.
 
-`TOFU_MOBILE_CLIENT_URL` overrides the Android asset. An alternate URL gets no
-badge unless explicitly paired with `TOFU_MOBILE_CLIENT_VERSION`; a version-only
-override cannot relabel the default artifact. Empty, invalid or credential-
-bearing URLs disable downloads. iOS remains in development until a real signed
-distribution is supplied through `TOFU_IOS_CLIENT_URL`.
+`TOFU_MOBILE_CLIENT_URL` overrides the Android asset. Invalid or credential-
+bearing URLs are withheld. Pair a custom URL or `TOFU_ANDROID_APK_PATH` with
+`TOFU_MOBILE_CLIENT_VERSION` for a badge. Only the default local
+`app/build/outputs/apk/release/app-release.apk` can inherit the Gradle version.
+Supply a separate signed iOS distribution through `TOFU_IOS_CLIENT_URL`.
 
-Authenticated `/api/v4/mobile/android` and `/api/v4/mobile/android/apk` also
-serve the operator's configured local APK (`TOFU_ANDROID_APK_PATH`). No browser
-credential enters a download URL or QR; the phone signs in independently. Local
-delivery does not inspect the APK signature/manifest on each request: validate
-it before configuring that file. JSON links retain a configured ASGI root_path;
-behind a stripping gateway, the scan page derives the exact prefix from browser
-location and sends the same-host root explicitly as `base`.
+The authenticated `/api/v4/mobile/android` page uses the same local APK
+check as `/api/v4/mobile/android/apk`. Validate the signer and manifest
+before serving a file. The runtime checks readability and the ZIP header.
+When the file is unavailable, `/api/v4/mobile/android/link` reports
+`available: false` and issues no download token or QR. For an available APK,
+an administrator can generate a QR with a short-lived `mobile:apk` token.
+The phone signs in independently. Server connection codes remain available
+without an APK. Behind a stripping gateway, the download page sends its
+same-host root including the prefix as `base`.
 
 **Alternatives rejected:** floating latest links can change the artifact;
 source badges are not publication evidence; retaining public-key update
@@ -294,12 +297,12 @@ compatibility permits a forged update to read saved secrets.
 **`com.tofu.client.debug`**, so the public debug key cannot replace a production
 install. Debug verification needs no private release credentials.
 
-An explicitly pushed `android-v<versionName>` tag stages an owner-only private
-keystore, checks tag/build monotonicity, builds one release APK, verifies its
-signer and manifest, and publishes APK plus receipt to the Android repository.
-Missing configuration, a mismatched signer/tag/manifest, multiple APKs or missing
-assets fail publication. Key cleanup runs after failure too. Ordinary source
-pushes do not publish an APK.
+The workflow also supports manual runs. It verifies the APK signature, debug
+package identity, version, build number and debuggable flag, then uploads
+`app-debug.apk`, its SHA-256 checksum and the verification JSON as the
+`tofu-debug-apk` Actions artifact. It has read-only
+repository permissions. The server never picks up that artifact as a release.
+Private signing, release verification and publication remain separate operations.
 
 ### Private signing and migration
 
@@ -316,12 +319,26 @@ Gradle resolves the signing file relative to `android/app` and passes its
 (any Java 11+ source launcher runs it, so its specs need no Android JDK).
 That public path is the only argument; passwords remain in the environment.
 The guard verifies the real private-key entry, certificate validity and pin,
-including copied/renamed public debug keys. CI also requires
-`TOFU_ANDROID_KEYSTORE_BASE64` and `TOFU_ANDROID_RELEASE_PAT` as secrets.
-`validate_release.py` runs real `apksigner verify --print-certs` and
+including copied/renamed public debug keys.
+Release APK validation requires real `apksigner verify --print-certs` and
 `aapt dump badging`: exactly one pinned non-debug signer, the production package,
 expected version/build and a non-debuggable manifest are required. R8 and
 resource shrinking remain enabled.
+
+Run the read-only verifier from the repository root with Android SDK Build
+Tools (`apksigner` and `aapt`) on `PATH`. Supply the trusted public certificate
+fingerprint from an independent source. The verifier needs no private key.
+
+```sh
+node scripts/verify_android_apk.mjs debug android/app/build/outputs/apk/debug/app-debug.apk
+node scripts/verify_android_apk.mjs release android/app/build/outputs/apk/release/app-release.apk "$TOFU_ANDROID_SIGNER_SHA256"
+```
+
+It checks the Gradle version, rejects a changed APK during verification and
+prints a JSON record only on success. It never promotes a file to the
+download directory. Run it before configuring a local APK for distribution.
+`node --test tests/android_apk_verification.test.cjs` exercises parser and
+rejection cases with simulated SDK output.
 
 **Legacy migration is deliberate.** Android normally refuses an in-place update
 from the public debug certificate to a private certificate. Record server
@@ -366,7 +383,7 @@ per known LAN hostname (which still cannot cover raw IPs).
 Beyond "open" (the WebView), a profile can carry an optional **project path** so
 the app can **start and stop** the Tofu server on the host. Because a stopped
 server can't answer a "start me" request, this is driven by a separate always-on
-daemon, `supervisor.py` (this repo's root), NOT by Tofu itself. Design +
+daemon, `tofu-manager` (`packages/tofu-manager/`, launched via `./supervisor.sh`), NOT by Tofu itself. Design +
 rationale: [`docs/SUPERVISOR_DESIGN.md`](docs/SUPERVISOR_DESIGN.md).
 
 - **Reachability:** the supervisor is proxied by the SAME code-server as Tofu,
@@ -510,7 +527,7 @@ proot exits with the status of the last guest that exited normally (255 if none)
 so statuses other than proot's own SIGKILL are hints: the server's own exits
 (0, 1, 2) come through, but a guest's signal death can surface as any earlier
 status. Non-zero is restarted as a crash; a stale 0 stops without a restart loop.
-The restart budget is the desktop lifecycle manager's (`server_manager.py`
+The restart budget is the desktop lifecycle manager's (`tofu-manager`
 `DEFAULT_MAX_FAILURES`, `DEFAULT_FAILURE_WINDOW`); a requested stop never spends
 it and a user start resets it.
 
@@ -518,7 +535,7 @@ it and a user start resets it.
 `PTRACE_O_EXITKILL`, so its guests would run on untraced). A stop sends SIGTERM to
 the server pid from the stdout record; `--kill-on-exit` ends the rest. Before that
 record exists, or at the launch contract's stop deadline, 35 s after SIGTERM
-(§7: `TOFU_SHUTDOWN_HARD_SECS` 30 s plus `server_manager.py`'s 5 s margin;
+(§7: `TOFU_SHUTDOWN_HARD_SECS` 30 s plus `tofu-manager`'s 5 s margin;
 `LaunchProtocol.STOP_ESCALATION_MS`), the stop is forced with SIGQUIT to proot, found
 as the app's direct child in `/proc`, which SIGKILLs every guest and exits.
 Android's `java.lang.Process` has no `pid()`, and `destroy()` would only send the
@@ -560,7 +577,9 @@ the ongoing "Tofu is running on this phone" with Open and Stop, and failure
 notices with guidance) and "Approval needed" (high importance, for approval
 prompts). A partial wakelock is held only while `LocalKernel.setHasRunningWork`
 is true and the kernel is ready; the app sets it from the kernel's
-`/health/quiescence` while the user is away from This phone. The first start on
+`/health/quiescence` while the user is away from This phone, and an answer the
+kernel cannot make (`"state":"unknown"`) keeps it held rather than reporting an
+idle kernel the app never measured. The first start on
 Android 13+ asks for `POST_NOTIFICATIONS`; if it is denied the kernel still runs,
 but the ongoing notification (with Stop) and the failure notices stay hidden, so
 the "This phone" card carries its own Stop. `allowBackup="false"` stays, and
@@ -751,10 +770,10 @@ stages/redirect privacy and actual Robolectric clipboard content/sensitive flag.
 Run `./test-local.sh`, then `./gradlew test :app:assembleDebug :app:assembleRelease`.
 
 **Serving side.** The endpoint lives in
-`routes/api_v1/client_support.py`; reports are appended (JSONL, self-rotating,
+`packages/tofu-front-rs/host/src/routes/mobile.rs` (`/api/v4/mobile/client-report`); reports are appended (JSONL, self-rotating,
 newest-8-segments retained) to `<data_root>/client_reports/`
 (`TOFU_CLIENT_REPORTS_DIR` overrides), and `GET
-/api/v1/mobile/client-report?limit=N` lists the newest ones so the operator can
+/api/v4/mobile/client-report?limit=N` lists the newest ones so the operator can
 read what testers sent. The route is behind the normal auth gate, so on an
 `open`-mode personal server it just works; a `private`-mode server that the app
 has not authenticated to will answer 401/404 and the app degrades to
@@ -810,7 +829,7 @@ a link opens review and does not mark setup complete.
 
 **Official QR producer (server side).** So the app's scanner has a real source
 instead of a hand-made code, Tofu serves one itself
-(`routes/api_v1/mobile.py`):
+(`packages/tofu-front-rs/host/src/routes/mobile.rs`):
 
 - `GET /api/v4/mobile/connect` — a scan-to-connect page. Its QR is built from
   `location` in the browser, so the encoded address is correct behind any
@@ -853,10 +872,8 @@ retry cooldown, successful checks a six-hour cooldown, and changed server URLs
 or restored connectivity after a failure can retry. Only a started, visible
 list runs the retry timer. Changed/deleted server sets fence old probe results.
 
-Advertisements describe the published artifact, not an unbuilt source bump:
-`published-release.json` currently records **0.1.15 / build 16**. The receipt-backed
-backend metadata is independent of the local source's `BuildConfig` version;
-source version 0.1.18/build 19 is not proof that such an APK was published.
+See [Distribution](#distribution) for the health fields and version selection.
+Rebuild the default local release APK after changing its Gradle version.
 
 ## Performance, compatibility & localization
 
@@ -942,11 +959,6 @@ focused selectors run only the requested tier, never substitute a stub:
   sshd-core/common 2.20.1, eddsa 0.3.0 and SLF4J jars. It compiles actual SSH
   carrier/identity/controller sources and tests trust/ownership semantics;
   it does not establish a live CodeLab login or cellular reachability.
-- `PYTHON=/path/to/python3` selects the full ladder's SDK-free actual-DAO
-  SQLite query specification. Its table is derived from the exported Room 3
-  schema rather than a separately maintained table definition; the schema is
-  included in the rechecked input manifest. This is SQL scope proof, not
-  generated Room/APK proof.
 
 Bare class arguments select the smallest pure-JVM suite; `--updates`, `--pure`,
 `--robolectric`, `--lifecycle` or `--ssh` select one genuine tier and accept
@@ -1043,11 +1055,10 @@ mechanism is removed):**
    verify signature/certificate and manifest, and perform device install/update
    checks. Merely finding an asset name is not signature evidence.
 5. Only then promote the receipt into `android/published-release.json` in a
-   reviewed commit. The receipt is also included by `tofu.spec`; normal operator
-   restart/redeployment is needed for health to advertise the new artifact.
-   Publication alone cannot change the pinned download.
+   reviewed commit. Configure the verified asset URL and version or deploy
+   the verified APK locally. Check the download on `/api/health` after deployment.
 
-`python3 validate_release.py --help` describes local validation inputs. A receipt
+Local release validation checks APK signatures and manifests directly. A receipt
 from the SDK's real `apksigner` and `aapt` is evidence of the local APK, not proof
 that uploaded/downloaded bytes match. Root tests include real JDK private/public
 certificate and relative-path checks plus simulated native-tool failures. They

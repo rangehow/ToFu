@@ -1,5 +1,5 @@
 //! Per-login local request usage attribution & aggregation, ported from
-//! `lib/oauth/account_usage.py` with exact `lib/cost.py:observed_usage_totals`
+//! `packages/tofu-oauth/src` with exact `packages/tofu-core-utils/src/cost_engine.rs`
 //! semantics for OpenAI and Anthropic cache-token conventions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,8 +25,6 @@ const CACHE_READ_ALIASES: &[&str] = &[
     "cached_content_token_count",
 ];
 const THINKING_ALIASES: &[&str] = &["reasoning_tokens", "thinking_tokens"];
-const ANTHROPIC_RESIDUAL_KEYS: &[&str] =
-    &["cache_read_input_tokens", "cache_creation_input_tokens"];
 
 fn parse_non_neg_counter(v: &Value) -> Option<i64> {
     match v {
@@ -100,51 +98,11 @@ fn first_truthy_int(obj: &Map<String, Value>, keys: &[&str]) -> i64 {
     0
 }
 
-fn nested_cached(usage: &Map<String, Value>) -> i64 {
-    for &k in &[
-        "cached_tokens",
-        "effectiveCachedTokens",
-        "prompt_cache_hit_tokens",
-        "cached_content_token_count",
-    ] {
-        let v = first_truthy_int(usage, &[k]);
-        if v != 0 {
-            return v;
-        }
-    }
-    if let Some(details) = usage
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object)
-    {
-        return first_truthy_int(details, &["cached_tokens"]);
-    }
-    0
-}
-
 fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
-    if ANTHROPIC_RESIDUAL_KEYS
-        .iter()
-        .any(|&k| usage.get(k).is_some_and(|v| !v.is_null()))
-    {
-        return "anthropic";
-    }
-    if usage.get("prompt_tokens").is_some_and(|v| !v.is_null()) {
-        let cr = first_truthy_int(usage, &["cache_read_tokens"]);
-        let cached = if cr != 0 { cr } else { nested_cached(usage) };
-        let written = first_truthy_int(usage, &["cache_write_tokens"]);
-        let prompt = first_truthy_int(usage, &["prompt_tokens"]);
-        if cached + written > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    if usage.get("input_tokens").is_some_and(|v| !v.is_null()) {
-        return "anthropic";
-    }
-    "openai"
+    tofu_contracts::usage::usage_cache_convention_map(usage)
 }
 
-/// Exact port of `lib/cost.py:observed_usage_totals(usage)[0]` (observed total tokens).
+/// Exact port of `packages/tofu-core-utils/src/cost_engine.rs(usage)[0]` (observed total tokens).
 pub fn observed_usage_tokens(usage: Option<&Value>) -> i64 {
     let Some(raw) = usage.and_then(Value::as_object) else {
         return 0;
@@ -155,12 +113,7 @@ pub fn observed_usage_tokens(usage: Option<&Value>) -> i64 {
     let cw = first_truthy_int(&clean, CACHE_WRITE_ALIASES);
     let mut cr = first_truthy_int(&clean, CACHE_READ_ALIASES);
     if cr == 0 {
-        if let Some(details) = clean
-            .get("prompt_tokens_details")
-            .and_then(Value::as_object)
-        {
-            cr = first_truthy_int(details, &["cached_tokens"]);
-        }
+        cr = tofu_contracts::usage::nested_cached(&clean);
     }
     let total_input = if cw == 0 && cr == 0 {
         inp
@@ -571,7 +524,11 @@ pub fn compile_conversation_turns(turns: &[Value]) -> Value {
             }
 
             // Per-provider account summary (receipt scope is per provider).
-            if let Some(ref m) = marker {
+            // Attribute both OAuth (`subscriptionProvider`) and plan-key
+            // (`providerId` when no `subscriptionProvider` marker is set) turns
+            // so coding-plan inventories show real local usage instead of 0.
+            let acct_provider = marker.as_ref().or(provider_str.as_ref());
+            if let Some(m) = acct_provider {
                 let p_seen = acct_seen.entry(m.clone()).or_default();
                 let take_acct = match &receipt {
                     None => true,
@@ -693,7 +650,7 @@ pub fn aggregate_account_usage(
                 if row.len() < 8 {
                     continue;
                 }
-                if row[1].as_str() != Some(provider) {
+                if row[1].as_str().or_else(|| row[3].as_str()) != Some(provider) {
                     continue;
                 }
                 if let Some(receipt) = row[0].as_str() {
@@ -890,5 +847,108 @@ mod tests {
         assert_eq!(summary["accounts"]["oa_1"]["tokens"], 150);
         assert_eq!(summary["unknown"]["requests"], 1);
         assert_eq!(summary["unknown"]["tokens"], 15);
+    }
+
+    #[test]
+    fn compile_and_aggregate_attributes_plan_key_providers() {
+        let turns = vec![json!({
+            "apiRounds": [{
+                "providerId": "bailian_token_plan",
+                "accountId": "oa_plan_1",
+                "usageReceiptId": "rp1",
+                "requestTimestampMs": 1_700_000_000_000_i64,
+                "usage": {"prompt_tokens": 3000, "completion_tokens": 1200},
+                "cost": {"costUsd": 0.08}
+            }]
+        })];
+        let compiled = compile_conversation_turns(&turns);
+        let agg = aggregate_account_usage(
+            &[compiled.clone(), compiled],
+            "bailian_token_plan",
+            &["oa_plan_1".to_owned()],
+            2,
+        );
+        assert_eq!(agg["accounts"]["oa_plan_1"]["requests"], 1);
+        assert_eq!(agg["accounts"]["oa_plan_1"]["tokens"], 4200);
+        assert_eq!(agg["unknown"]["requests"], 0);
+    }
+
+    #[test]
+    fn compile_and_aggregate_deduplicate_cross_conversation_receipts_and_track_days() {
+        let conv1_turns = vec![json!({
+            "apiRounds": [
+                {
+                    "subscriptionProvider": "codex",
+                    "accountId": "oa_1",
+                    "usageReceiptId": "rcpt-shared",
+                    "requestTimestampMs": 1_700_000_000_000_i64,
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 50},
+                    "cost": {"costUsd": 0.05}
+                },
+                {
+                    "providerId": "opencode_go",
+                    "usageReceiptId": "rcpt-plan-1",
+                    "requestTimestampMs": 1_700_000_010_000_i64,
+                    "usage": {"input_tokens": 100, "output_tokens": 25, "cache_read_input_tokens": 300},
+                    "cost": {"costUsd": 0.01}
+                }
+            ]
+        })];
+        // Second conversation replays `rcpt-shared` (must NOT double count!) and adds a unique receipt.
+        let conv2_turns = vec![json!({
+            "apiRounds": [
+                {
+                    "subscriptionProvider": "codex",
+                    "accountId": "oa_1",
+                    "usageReceiptId": "rcpt-shared",
+                    "requestTimestampMs": 1_700_000_000_000_i64,
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 50},
+                    "cost": {"costUsd": 0.05}
+                },
+                {
+                    "subscriptionProvider": "codex",
+                    "accountId": "oa_2",
+                    "usageReceiptId": "rcpt-unique",
+                    "requestTimestampMs": 1_700_086_400_000_i64,
+                    "usage": {"prompt_tokens": -50, "completion_tokens": 30},
+                    "cost": {"costUsd": -1.0}
+                }
+            ]
+        })];
+
+        let c1 = compile_conversation_turns(&conv1_turns);
+        let c2 = compile_conversation_turns(&conv2_turns);
+
+        let acct_agg = aggregate_account_usage(
+            &[c1.clone(), c2.clone()],
+            "codex",
+            &["oa_1".into(), "oa_2".into()],
+            2,
+        );
+        assert_eq!(acct_agg["accounts"]["oa_1"]["requests"], 1);
+        assert_eq!(acct_agg["accounts"]["oa_1"]["tokens"], 250);
+        assert_eq!(acct_agg["accounts"]["oa_2"]["requests"], 1);
+        // Negative prompt_tokens sanitized to 0, negative cost ignored (pricedRequests == 0).
+        assert_eq!(acct_agg["accounts"]["oa_2"]["tokens"], 30);
+        assert_eq!(acct_agg["accounts"]["oa_2"]["pricedRequests"], 0);
+        assert_eq!(acct_agg["truncated"], false);
+        assert_eq!(
+            acct_agg["window"],
+            json!({"fromMs": 1_700_000_000_000_i64, "toMs": 1_700_086_400_000_i64})
+        );
+
+        let sub_agg =
+            aggregate_subscription_usage(&[c1, c2], &["opencode_go".into()], MAX_CONVERSATIONS);
+        assert_eq!(sub_agg["providers"]["codex"]["requests"], 2);
+        assert_eq!(sub_agg["providers"]["codex"]["tokens"], 280);
+        assert_eq!(
+            sub_agg["providers"]["codex"]["days"]
+                .as_object()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(sub_agg["plans"]["opencode_go"]["tokens"], 425);
+        assert_eq!(sub_agg["truncated"], true);
     }
 }

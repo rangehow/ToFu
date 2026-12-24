@@ -1,7 +1,7 @@
 //! URL blocklist, SSRF / private-IP guard, fetch admission & domain circuit breaker.
 //!
-//! Matches `packages/tofu-search/tofu_search/generated_url_blocklist.py`
-//! (authority `lib/search/url_blocklist.py`) and `tofu_search/fetch/utils.py`.
+//! Matches `packages/tofu-search/rust/src`
+//! (authority `packages/tofu-search/rust/src`) and `tofu_search/fetch/utils`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
@@ -560,6 +560,12 @@ fn ipv4_is_global(ip: Ipv4Addr) -> bool {
     true
 }
 
+fn ipv4_from_segments(hi: u16, lo: u16) -> Ipv4Addr {
+    let [a, b] = hi.to_be_bytes();
+    let [c, d] = lo.to_be_bytes();
+    Ipv4Addr::new(a, b, c, d)
+}
+
 fn ipv6_is_global(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return ipv4_is_global(v4);
@@ -608,9 +614,16 @@ fn ipv6_is_global(ip: Ipv6Addr) -> bool {
             }
         }
     }
-    // Global unicast is 2000::/3 (plus 64:ff9b::/96 well-known prefix is global in Python)
+    // 6to4 2002::/16 (RFC 3056): validate the embedded IPv4 address in segments 1..=2.
+    if s[0] == 0x2002 {
+        return ipv4_is_global(ipv4_from_segments(s[1], s[2]));
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): validate the embedded IPv4 address.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return ipv4_is_global(ipv4_from_segments(s[6], s[7]));
+    }
+    // Global unicast is 2000::/3 (SIIT ::ffff:0:0:0/96 and ::/96 remain non-global).
     (s[0] & 0xe000) == 0x2000
-        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
 }
 
 /// True if `ip` is private / loopback / link-local / multicast / reserved / non-global.
@@ -624,7 +637,7 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
 pub fn ip_str_is_blocked(ip_str: &str) -> bool {
     let trimmed = ip_str.trim().trim_matches(['[', ']']);
     let Ok(ip) = trimmed.parse::<IpAddr>() else {
-        return false;
+        return true;
     };
     ip_is_blocked(ip)
 }
@@ -653,7 +666,22 @@ pub fn host_is_allowlisted<S: AsRef<str>>(host: &str, allow_private_hosts: &[S])
     false
 }
 
-/// Synchronous SSRF check matching `fetch/utils.py:_host_is_safe`.
+fn resolved_ips_are_safe(ips: impl IntoIterator<Item = IpAddr>) -> bool {
+    let mut saw_any = false;
+    for ip in ips {
+        saw_any = true;
+        if ip_is_blocked(ip) {
+            return false;
+        }
+    }
+    saw_any
+}
+
+/// Synchronous fail-closed SSRF check.
+///
+/// Rejects empty or failed DNS resolution and applies the same `ip_is_blocked`
+/// rule to literal and resolved addresses. Callers that intentionally delegate
+/// DNS resolution to a trusted local proxy must skip this check explicitly.
 pub fn check_host_safe_sync<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]) -> bool {
     let h = host.trim().trim_matches(['[', ']']);
     if h.is_empty() {
@@ -665,20 +693,18 @@ pub fn check_host_safe_sync<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]
     if host_is_allowlisted(h, allow_private_hosts) {
         return true;
     }
-    let addrs = match (h, 80u16).to_socket_addrs() {
-        Ok(iter) => iter.collect::<Vec<_>>(),
-        Err(_) => return true, // Proxy-side DNS fallback: let transport handle
-    };
-    for sa in addrs {
-        let ip = sa.ip();
-        if ip_is_blocked(ip) && !is_teredo_address(ip) {
-            return false;
-        }
+    match (h, 80u16).to_socket_addrs() {
+        Ok(iter) => resolved_ips_are_safe(iter.map(|sa| sa.ip())),
+        Err(_) => false,
     }
-    true
 }
 
-/// Async SSRF check matching `fetch/utils.py:_host_is_safe`.
+/// Async fail-closed SSRF check.
+///
+/// Rejects empty or failed DNS resolution and applies the same `ip_is_blocked`
+/// rule to literal and resolved addresses. Callers that intentionally delegate
+/// DNS resolution to a trusted local proxy must skip this check explicitly.
+#[cfg(feature = "http-runtime")]
 pub async fn check_host_safe_async<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]) -> bool {
     let h = host.trim().trim_matches(['[', ']']);
     if h.is_empty() {
@@ -690,17 +716,10 @@ pub async fn check_host_safe_async<S: AsRef<str>>(host: &str, allow_private_host
     if host_is_allowlisted(h, allow_private_hosts) {
         return true;
     }
-    let addrs = match tokio::net::lookup_host((h, 80u16)).await {
-        Ok(iter) => iter.collect::<Vec<_>>(),
-        Err(_) => return true,
-    };
-    for sa in addrs {
-        let ip = sa.ip();
-        if ip_is_blocked(ip) && !is_teredo_address(ip) {
-            return false;
-        }
+    match tokio::net::lookup_host((h, 80u16)).await {
+        Ok(iter) => resolved_ips_are_safe(iter.map(|sa| sa.ip())),
+        Err(_) => false,
     }
-    true
 }
 
 // ═══════════════════════════════════════════════════════
@@ -1063,7 +1082,9 @@ const LOGIN_WALL_PATTERNS: &[&str] = &[
 ];
 
 fn extract_body_inner(html: &str) -> Option<&str> {
-    let lower = html.to_lowercase();
+    // ASCII-only lowercasing preserves byte offsets 1:1 even on multi-byte
+    // Unicode characters like Turkish `İ` whose full lowercase changes byte length.
+    let lower = html.to_ascii_lowercase();
     let start_tag = lower.find("<body")?;
     let after_open = html[start_tag..].find('>')? + start_tag + 1;
     let end_rel = lower[after_open..].find("</body>")?;
@@ -1164,9 +1185,11 @@ pub struct FetchRefusal {
     pub detail: String,
 }
 
+#[cfg(feature = "http-runtime")]
 pub async fn check_url_fetchable_async(
     url: &str,
     policy: &SafetyPolicy,
+    trust_proxy_dns: bool,
 ) -> Result<(), FetchRefusal> {
     let Ok(parsed) = pyurl::urlsplit(url, "") else {
         return Err(FetchRefusal {
@@ -1207,13 +1230,13 @@ pub async fn check_url_fetchable_async(
             ),
         });
     }
-    if policy.block_private_addresses {
+    if policy.block_private_addresses && !trust_proxy_dns {
         let host = pyurl::hostname(&parsed.netloc).unwrap_or_default();
         if !check_host_safe_async(&host, &policy.allow_private_hosts).await {
             return Err(FetchRefusal {
                 reason: "ssrf_blocked".into(),
                 detail: format!(
-                    "Blocked by the SSRF guard: host '{host}' resolves to a private / loopback / reserved address."
+                    "Blocked by the SSRF guard: host '{host}' resolves to a private / loopback / reserved address or could not be resolved."
                 ),
             });
         }
@@ -1429,6 +1452,106 @@ mod tests {
             "127.0.0.1",
             &["127.0.0.1".to_string()]
         ));
+    }
+
+    #[test]
+    fn ssrf_blocks_embedded_ipv4_and_teredo_literally_and_when_resolved() {
+        let no_allow: [&str; 0] = [];
+        for blocked in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "64:ff9b:1::8.8.8.8",
+            "2002:7f00:0001::1",
+            "2002:0a00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "::ffff:127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:8.8.8.8",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                ip_str_is_blocked(blocked),
+                "expected literal block: {blocked}"
+            );
+            assert!(
+                !check_host_safe_sync(blocked, &no_allow),
+                "expected sync check block: {blocked}"
+            );
+            assert!(
+                !resolved_ips_are_safe([ip]),
+                "expected resolved block: {blocked}"
+            );
+        }
+
+        let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let teredo_ip: IpAddr = "2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap();
+        assert!(!resolved_ips_are_safe([public_ip, teredo_ip]));
+
+        for allowed in [
+            "64:ff9b::8.8.8.8",
+            "2002:0808:0808::1",
+            "::ffff:8.8.8.8",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                !ip_str_is_blocked(allowed),
+                "expected literal allow: {allowed}"
+            );
+            assert!(
+                check_host_safe_sync(allowed, &no_allow),
+                "expected sync check allow: {allowed}"
+            );
+            assert!(
+                resolved_ips_are_safe([ip]),
+                "expected resolved allow: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_str_is_blocked_fails_closed_on_unparseable_and_covers_special_ranges() {
+        for bad in ["", "   ", "not-an-ip", "127.0.0.1%eth0", "0177.0.0.1", "[]"] {
+            assert!(
+                ip_str_is_blocked(bad),
+                "expected fail-closed block for unparseable input {bad:?}"
+            );
+        }
+        for blocked in ["0.1.2.3", "198.18.0.1", "240.0.0.1", "2001:10::1"] {
+            assert!(ip_str_is_blocked(blocked), "expected block for {blocked}");
+        }
+    }
+
+    #[test]
+    fn ssrf_fails_closed_on_empty_or_unresolvable_dns_sync() {
+        let no_allow: [&str; 0] = [];
+        assert!(!resolved_ips_are_safe(std::iter::empty()));
+        assert!(!check_host_safe_sync("nonexistent.invalid", &no_allow));
+    }
+
+    #[cfg(feature = "http-runtime")]
+    #[tokio::test]
+    async fn ssrf_fails_closed_on_unresolvable_dns_async_unless_proxy_dns_trusted() {
+        let no_allow: [&str; 0] = [];
+        assert!(!check_host_safe_async("nonexistent.invalid", &no_allow).await);
+        assert!(!check_host_safe_async("2001:0000:4136:e378:8000:63bf:3fff:fdd2", &no_allow).await);
+        assert!(!check_host_safe_async("64:ff9b::127.0.0.1", &no_allow).await);
+        assert!(!check_host_safe_async("2002:7f00:0001::1", &no_allow).await);
+        assert!(check_host_safe_async("64:ff9b::8.8.8.8", &no_allow).await);
+
+        let policy = SafetyPolicy::default();
+        let blocked = check_url_fetchable_async("https://nonexistent.invalid/doc", &policy, false)
+            .await
+            .unwrap_err();
+        assert_eq!(blocked.reason, "ssrf_blocked");
+        assert!(
+            check_url_fetchable_async("https://nonexistent.invalid/doc", &policy, true)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

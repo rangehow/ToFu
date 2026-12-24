@@ -19,34 +19,57 @@
  */
 
 function toggleAutoApply() {
-  autoApplyWrites = !autoApplyWrites;
+  const curTier = typeof runtimeScope.readWorkspacePermissionTier === 'function'
+    ? runtimeScope.readWorkspacePermissionTier(autoApplyWrites)
+    : (autoApplyWrites ? 'auto_edit' : 'supervised');
+  const nextTier = typeof runtimeScope.nextWorkspacePermissionTier === 'function'
+    ? runtimeScope.nextWorkspacePermissionTier(curTier)
+    : (autoApplyWrites ? 'supervised' : 'auto_edit');
+  if (typeof runtimeScope.writeWorkspacePermissionTier === 'function') {
+    runtimeScope.writeWorkspacePermissionTier(nextTier);
+  }
+  autoApplyWrites = typeof runtimeScope.permissionTierToAutoApply === 'function'
+    ? runtimeScope.permissionTierToAutoApply(nextTier)
+    : (nextTier !== 'supervised');
   _updateAutoApplyUI();
-  /* Per-conversation override (2026-08-21 policy: default Auto; Manual only
-   * when the user explicitly switches THIS conversation). Stamp the conv and
-   * persist through the standard conversation-settings seam (local capture +
-   * debounced
-   * server PATCH), so the choice survives reloads and conv switches. */
   const conv = getActiveConv();
   if (conv) {
     conv.autoApply = autoApplyWrites;
+    conv.permissionTier = nextTier;
     captureActiveConversationSettings();
   }
-  debugLog(
-    "Write mode: " +
-      (autoApplyWrites ? "Auto (no confirmation)" : "Manual (confirm each)"),
-    "success",
-  );
+  debugLog("Workspace permission mode: " + nextTier, "success");
 }
 
 function _updateAutoApplyUI() {
   const btn = document.getElementById("autoApplyToggle");
   if (!btn) return;
+  const tier = typeof runtimeScope.readWorkspacePermissionTier === 'function'
+    ? runtimeScope.readWorkspacePermissionTier(autoApplyWrites)
+    : (autoApplyWrites ? 'auto_edit' : 'supervised');
+  const isZh = (typeof _i18nLang === 'string' && _i18nLang === 'zh')
+    || document.documentElement.lang?.startsWith('zh');
   btn.classList.toggle("auto-mode", autoApplyWrites);
-  btn.querySelector(".autoapply-label").textContent = t(autoApplyWrites
-    ? 'conversationBar.auto' : 'conversationBar.manual');
-  btn.title = t(autoApplyWrites ? 'conversationBar.autoHint' : 'conversationBar.manualHint');
-  btn.setAttribute('aria-label', btn.title);
+  btn.dataset.permissionTier = tier;
+  const labelEl = btn.querySelector(".autoapply-label");
+  if (labelEl) {
+    if (tier === 'full_access') {
+      labelEl.textContent = isZh ? '完全自主' : 'Full Access';
+    } else if (tier === 'auto_edit') {
+      labelEl.textContent = isZh ? '自动写入' : 'Auto-Edit';
+    } else {
+      labelEl.textContent = isZh ? '人工审批' : 'Supervised';
+    }
+  }
+  const hint = tier === 'full_access'
+    ? (isZh ? '完全自主模式 — 自动应用修改并执行工作区命令（点击切换）' : 'Full Access — auto-apply edits & workspace commands (click to cycle)')
+    : tier === 'auto_edit'
+      ? (isZh ? '自动写入模式 — 自动应用文件编辑（点击切换）' : 'Auto-Edit — auto-apply file edits (click to cycle)')
+      : (isZh ? '人工审批模式 — 写入前需确认（点击切换）' : 'Supervised — require approval before writes (click to cycle)');
+  btn.title = hint;
+  btn.setAttribute('aria-label', hint);
   btn.setAttribute('aria-pressed', String(autoApplyWrites));
+  runtimeScope.syncTurnActionBar?.();
 }
 
 // Per-conversation project path helpers
@@ -120,7 +143,18 @@ function _hasProjectComposerDraft() {
 const _conversationProjectController = createConversationProjectController({
   activeId: () => activeConvId,
   exists: id => conversations.some(conv => conv && conv.id === id),
-  apply: data => { projectState = data; _updateProjectUI(); },
+  apply: data => {
+    if (projectState && typeof projectState === 'object'
+        && data && typeof data === 'object' && data !== projectState) {
+      for (const k of Object.keys(projectState)) {
+        if (!Object.prototype.hasOwnProperty.call(data, k)) delete projectState[k];
+      }
+      Object.assign(projectState, data);
+    } else {
+      projectState = data;
+    }
+    _updateProjectUI();
+  },
 });
 function _restoreConvProject(conv, eligible) {
   const restored = _conversationProjectController.restore(conv, eligible);
@@ -140,7 +174,7 @@ function _enrichConvProjectContext(conv, eligible) {
   if (!id || activeConvId !== id || !conversations.some(x => x && x.id === id)
       || (eligible && !eligible())) return;
   const primaryPath = typeof _getConvProjectPath === 'function' ? _getConvProjectPath(conv) : (conv.projectPath || '');
-  const extraPaths = typeof _getConvExtraProjectPaths === 'function' ? _getConvExtraProjectPaths(conv) : (conv.extraProjectPaths || []);
+  const extraPaths = conv.extraProjectPaths || [];
   const pathsKey = JSON.stringify([primaryPath, extraPaths]);
   const last = _enrichConvProjectContext._last;
   if (eligible && last && last.eligible === eligible && last.id === id && last.pathsKey === pathsKey) {
@@ -154,10 +188,22 @@ function _enrichConvProjectContext(conv, eligible) {
   Promise.resolve(Api.project.status(id))
     .then((data) => {
       if (!data || !stillCurrent()) return;
-      if (typeof runtimeScope.applyProjectGitState === 'function'
-          && (Object.prototype.hasOwnProperty.call(data, 'gitBranch')
-              || Object.prototype.hasOwnProperty.call(data, 'gitBranches'))) {
-        runtimeScope.applyProjectGitState(data);
+      const hasGit = Object.prototype.hasOwnProperty.call(data, 'gitBranch')
+        || Object.prototype.hasOwnProperty.call(data, 'gitBranches');
+      if (hasGit) {
+        if (projectState && typeof projectState === 'object') {
+          if (typeof data.gitBranch === 'string') projectState.gitBranch = data.gitBranch;
+          else if (Array.isArray(data.gitBranches) && data.gitBranches.length) {
+            projectState.gitBranch = data.gitBranches[0].branch || '';
+          } else if (Object.prototype.hasOwnProperty.call(data, 'gitBranch')) {
+            projectState.gitBranch = '';
+          }
+          if (Array.isArray(data.gitBranches)) projectState.gitBranches = data.gitBranches;
+        }
+        if (typeof runtimeScope.applyProjectGitState === 'function') {
+          runtimeScope.applyProjectGitState(data);
+        }
+        _updateProjectUI();
       }
     })
     .catch(() => { /* branch context is optional enrichment */ });
@@ -167,15 +213,114 @@ function _enrichConvProjectContext(conv, eligible) {
 let _projectBarFolders = [];
 
 let _projectContextView = null;
+let _projectContextHost = null;
+let _projectContextModule = null;
+let _projectContextPromise = null;
+let _projectContextTrigger = null;
+let _projectContextLatest = { roots: [], status: '' };
+let _projectContextSeq = 0;
+
+function _onProjectBarTriggerClick() {
+  if (!_projectContextView && !projectState?.active) {
+    runtimeScope.openProjectModal?.();
+  }
+}
+
+function _detachProjectBarTrigger() {
+  if (_projectContextTrigger) {
+    _projectContextTrigger.removeEventListener('click', _onProjectBarTriggerClick);
+    _projectContextTrigger = null;
+  }
+}
+
+function _syncProjectBarTrigger(bar) {
+  const trigger = (!_projectContextView && bar)
+    ? bar.querySelector('#projectBarFolders') : null;
+  if (trigger === _projectContextTrigger) return;
+  _detachProjectBarTrigger();
+  if (trigger) {
+    trigger.addEventListener('click', _onProjectBarTriggerClick);
+    _projectContextTrigger = trigger;
+  }
+}
+
+function _applyProjectContextView(bar) {
+  if (!bar) {
+    if (_projectContextView) {
+      _projectContextView.destroy();
+      _projectContextView = null;
+      _projectContextHost = null;
+    }
+    _detachProjectBarTrigger();
+    return;
+  }
+  if (_projectContextView && _projectContextHost !== bar) {
+    _projectContextView.destroy();
+    _projectContextView = null;
+    _projectContextHost = null;
+  }
+  if (_projectContextView) {
+    _projectContextView.update(_projectContextLatest);
+    return;
+  }
+  if (!projectState?.active) {
+    bar.dataset.active = 'false';
+    const auto = bar.querySelector('#autoApplyToggle');
+    if (auto instanceof HTMLElement) auto.hidden = true;
+    _syncProjectBarTrigger(bar);
+    return;
+  }
+  if (_projectContextModule) {
+    _detachProjectBarTrigger();
+    _projectContextHost = bar;
+    _projectContextView = _projectContextModule.createProjectContext({
+      bar, t,
+      manage: () => runtimeScope.openProjectModal(),
+      openPaper: () => { if (activeConvId) runtimeScope._paperPreviewOpen(activeConvId); },
+      clear: () => { void clearProject(); },
+      toggleReadOnly: index => { void toggleProjectBarReadOnly(index); },
+    });
+    _projectContextView.update(_projectContextLatest);
+    return;
+  }
+  _syncProjectBarTrigger(bar);
+  if (!_projectContextPromise) {
+    const loadSeq = _projectContextSeq;
+    _projectContextPromise = loadLazyFeature(
+      'projectContext', () => import('../features/conversation-bar/project-context'),
+    ).then((mod) => {
+      _projectContextModule = mod;
+      _projectContextPromise = null;
+      const currentBar = document.getElementById('projectBar');
+      if (loadSeq !== _projectContextSeq && !projectState?.active) {
+        _syncProjectBarTrigger(currentBar);
+        return mod;
+      }
+      _applyProjectContextView(currentBar);
+      return mod;
+    }).catch((error) => {
+      _projectContextPromise = null;
+      console.warn('[projectContext] lazy load failed:', error);
+    });
+  }
+}
 
 async function clearProject() {
   // Detach this conversation locally; do not clear another worker's registry.
   _saveConvProjectPath("");
-  projectState = {
+  const clearedProjectState = {
     active: false, path: "", fileCount: 0, dirCount: 0, totalSize: 0,
     languages: {}, scanning: false, scanProgress: "", scanDetail: "",
-    scannedAt: 0, extraRoots: [], readOnly: false,
+    scannedAt: 0, extraRoots: [], readOnly: false, gitBranch: "", gitBranches: [],
   };
+  if (projectState && typeof projectState === 'object') {
+    for (const k of Object.keys(projectState)) {
+      if (!Object.prototype.hasOwnProperty.call(clearedProjectState, k)) delete projectState[k];
+    }
+    Object.assign(projectState, clearedProjectState);
+  } else {
+    projectState = clearedProjectState;
+  }
   _updateProjectUI();
   const projectModalPresentation = runtimeScope.ProjectModalPresentation;
   if (projectModalPresentation
@@ -190,7 +335,7 @@ async function clearProject() {
 function _applyProjectData(data) {
   // Unscoped server/SSE status is enrichment only, not workspace authority.
   if (!projectStatusMatchesWorkspace(data, projectState)) return;
-  projectState = {
+  const nextProjectState = {
     ...projectState,
     active: true,
     path: data.path || projectState.path,
@@ -202,7 +347,25 @@ function _applyProjectData(data) {
     scanProgress: data.scanProgress || "",
     scanDetail: data.scanDetail || "",
     scannedAt: data.scannedAt ?? projectState.scannedAt,
+    gitBranch: Object.prototype.hasOwnProperty.call(data, 'gitBranch')
+      ? (typeof data.gitBranch === 'string'
+        ? data.gitBranch
+        : (Array.isArray(data.gitBranches) && data.gitBranches.length
+          ? (data.gitBranches[0].branch || '')
+          : ''))
+      : (projectState.gitBranch || ''),
+    gitBranches: Array.isArray(data.gitBranches)
+      ? data.gitBranches
+      : (Array.isArray(projectState.gitBranches) ? projectState.gitBranches : []),
   };
+  if (projectState && typeof projectState === 'object') {
+    for (const k of Object.keys(projectState)) {
+      if (!Object.prototype.hasOwnProperty.call(nextProjectState, k)) delete projectState[k];
+    }
+    Object.assign(projectState, nextProjectState);
+  } else {
+    projectState = nextProjectState;
+  }
   // Merge in extra roots — backend always sends extraRoots[] in get_state()
   if (Array.isArray(data.extraRoots)) {
     projectState.extraRoots = projectState.extraRoots.map((root, index) => ({
@@ -247,16 +410,6 @@ function _updateProjectUI() {
   const toggle = document.getElementById("projectToggle");
   badge?.classList.toggle('visible', !!projectState.active);
   toggle?.classList.toggle('active', !!projectState.active);
-  if (bar && !_projectContextView) {
-    _projectContextView = createProjectContext({
-      bar, t,
-      manage: () => runtimeScope.openProjectModal(),
-
-      openPaper: () => { if (activeConvId) runtimeScope._paperPreviewOpen(activeConvId); },
-      clear: () => { void clearProject(); },
-      toggleReadOnly: index => { void toggleProjectBarReadOnly(index); },
-    });
-  }
 
   // ── Render folder badges ──
   // BUG FIX: Build badge list directly from projectState instead of
@@ -280,11 +433,17 @@ function _updateProjectUI() {
   }
   _projectBarFolders = _barFolders;
   const dc = projectState.active && projectState.crossDC;
-  _projectContextView?.update({
+  const activeBranch = projectState.active
+    ? String(projectState.gitBranch || projectState.gitBranches?.[0]?.branch || '').trim()
+    : '';
+  _projectContextSeq += 1;
+  _projectContextLatest = {
     roots: _barFolders,
     status: dc && dc.latencyClass !== 'local'
       ? t('conversationBar.remoteStatus', { cluster: dc.cluster || '', latency: dc.latencyMs || '?' }) : '',
-  });
+    ...(activeBranch ? { branch: activeBranch } : {}),
+  };
+  _applyProjectContextView(bar);
   _updateAutoApplyUI();
 }
 

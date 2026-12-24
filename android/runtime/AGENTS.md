@@ -1,15 +1,15 @@
 # Runtime image builder guidance
 
-`android/runtime/` builds the local kernel's rootfs and payload archives. Its
-README is the producer half of the runtime contract (lane L5's installer and
-the proot lane consume it): change the README in the same commit as any
-change to archive names, `index.json`, `.manifest.json`, the on-device
-layout or the guest entry, and tell the consumer lanes.
+`android/runtime/` holds the local kernel's rootfs pins (`pins.json`) and
+guest payload (`payload/bin/tofu-local-kernel`). Its `README.md` is the
+producer half of the runtime contract (the Android installer and proot lane
+consume it): update `README.md` in the same commit as any change to archive
+names, `index.json`, `.manifest.json`, the on-device layout, or the guest entry.
 
-- `pins.json` is written only by `build_runtime.py resolve`; review its diff.
+- `pins.json` pins deterministic image inputs; review its diff carefully.
 - Builds must stay byte-identical for the same inputs. Anything that records
-  the build host (paths, times, interpreters) is a defect, not noise.
-- Verification: `python -m pytest android/runtime/tests` (no build needed),
-  then the artifact and host-boot tiers with `--runtime-out`,
-  `--runtime-out-repeat` and `--runtime-host-payload` (README §8). The
+  the build host (paths, times, host environment) is a defect, not noise.
+- Verification: `cargo test --locked --offline -p tofu-xtask` (Android proot
+  packaging helpers in `packages/tofu-xtask/src/android_proot.rs`) and the runtime
+  artifact/host-boot verification steps in `android/runtime/README.md`. The
   Gradle tiers in `android/AGENTS.md` do not cover this directory.

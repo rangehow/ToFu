@@ -29,16 +29,19 @@ function filesIn(directory, predicate) {
   return paths.sort();
 }
 
-function sourceFile(sourcePath) {
-  const source = fs.readFileSync(sourcePath, 'utf8');
+function parseSourceFile(sourcePath, source) {
   const scriptKind = sourcePath.endsWith('.tsx')
     ? ts.ScriptKind.TSX
     : sourcePath.endsWith('.ts')
       ? ts.ScriptKind.TS
       : ts.ScriptKind.JS;
   return ts.createSourceFile(
-    sourcePath, source, ts.ScriptTarget.Latest, true, scriptKind,
+    sourcePath, source, ts.ScriptTarget.Latest, false, scriptKind,
   );
+}
+
+function mayDeclareAction(source) {
+  return source.includes('data-tofu-action') || source.includes('tofuAction');
 }
 
 function htmlSourcesIn(directory) {
@@ -112,11 +115,34 @@ export function expressionLiteralFragments(node) {
   return [];
 }
 
+function isDatasetPropertyAccess(node) {
+  return ts.isPropertyAccessExpression(node) && node.name.text === 'dataset';
+}
+
+function isDatasetTofuActionTarget(node) {
+  if (ts.isPropertyAccessExpression(node)) {
+    return isDatasetPropertyAccess(node.expression)
+      && /^tofuAction[A-Za-z]*$/.test(node.name.text);
+  }
+  if (ts.isElementAccessExpression(node)) {
+    const arg = node.argumentExpression;
+    return isDatasetPropertyAccess(node.expression)
+      && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))
+      && /^tofuAction[A-Za-z]*$/.test(arg.text);
+  }
+  return false;
+}
+
 export function authoredDomActionValues(root) {
+  const sourceText = root.text;
+  const checkSetAttr = sourceText.includes('setAttribute');
+  const checkDataset = sourceText.includes('dataset') && sourceText.includes('tofuAction');
+  if (!checkSetAttr && !checkDataset) return [];
   const values = [];
   const actionAttributeName = /^data-tofu-action(?:-[a-z]+)?$/;
   const visit = (node) => {
-    if (ts.isCallExpression(node)
+    if (checkSetAttr
+        && ts.isCallExpression(node)
         && ts.isPropertyAccessExpression(node.expression)
         && node.expression.name.text === 'setAttribute'
         && node.arguments.length >= 2) {
@@ -125,11 +151,10 @@ export function authoredDomActionValues(root) {
           && actionAttributeName.test(name.text)) {
         values.push(...expressionLiteralFragments(node.arguments[1]));
       }
-    } else if (ts.isBinaryExpression(node)
+    } else if (checkDataset
+        && ts.isBinaryExpression(node)
         && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
-        && /\.dataset(?:\.|\[['"])(?:tofuAction)[A-Za-z]*/.test(
-          node.left.getText(root),
-        )) {
+        && isDatasetTofuActionTarget(node.left)) {
       values.push(...expressionLiteralFragments(node.right));
     }
     ts.forEachChild(node, visit);
@@ -143,13 +168,16 @@ export function readRepositoryActionReferences(repositoryRoot) {
   const retainedSourceFiles = filesIn(
     path.join(repositoryRoot, 'frontend/src/runtime/sections'),
     (sourcePath) => sourcePath.endsWith('.js'),
-  ).map(sourceFile);
+  ).flatMap((sourcePath) => {
+    const source = fs.readFileSync(sourcePath, 'utf8');
+    return mayDeclareAction(source) ? [parseSourceFile(sourcePath, source)] : [];
+  });
   const typedSourceFiles = filesIn(
     path.join(repositoryRoot, 'frontend/src'),
     (sourcePath) => sourcePath.endsWith('.ts') || sourcePath.endsWith('.tsx'),
   ).flatMap((sourcePath) => {
     const source = fs.readFileSync(sourcePath, 'utf8');
-    return source.includes('data-tofu-action') ? [sourceFile(sourcePath)] : [];
+    return mayDeclareAction(source) ? [parseSourceFile(sourcePath, source)] : [];
   });
   const rawSources = [
     fs.readFileSync(path.join(repositoryRoot, 'index.html'), 'utf8'),
@@ -173,7 +201,7 @@ export function collectTopLevelActionReceivers({
   seedNames = [],
 }) {
   const definitions = ts.createSourceFile(
-    definitionPath, definitionSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS,
+    definitionPath, definitionSource, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS,
   );
   const topLevelFunctions = new Set(definitions.statements
     .filter((statement) => ts.isFunctionDeclaration(statement) && statement.name)
@@ -184,9 +212,13 @@ export function collectTopLevelActionReceivers({
     .sort((left, right) => left.localeCompare(right));
 }
 
-/** Return every bare receiver named by an authored action attribute. */
-export function collectAuthoredActionNames({ references, seedNames = [] }) {
-  const actionNames = new Set(seedNames);
+const baseActionNamesCache = new WeakMap();
+
+function baseAuthoredActionNames(references) {
+  if (references && typeof references === 'object' && baseActionNamesCache.has(references)) {
+    return baseActionNamesCache.get(references);
+  }
+  const actionNames = new Set();
   const actionInputs = [
     ...references.authoredSourceFiles.flatMap(authoredLiteralFragments),
     ...references.rawSources,
@@ -204,5 +236,15 @@ export function collectAuthoredActionNames({ references, seedNames = [] }) {
     const bare = /^([A-Za-z_$][\w$]*)$/.exec(attributeValue.trim());
     if (bare) actionNames.add(bare[1]);
   }
+  if (references && typeof references === 'object') {
+    baseActionNamesCache.set(references, actionNames);
+  }
+  return actionNames;
+}
+
+/** Return every bare receiver named by an authored action attribute. */
+export function collectAuthoredActionNames({ references, seedNames = [] }) {
+  const actionNames = new Set(baseAuthoredActionNames(references));
+  for (const seed of seedNames) actionNames.add(seed);
   return actionNames;
 }

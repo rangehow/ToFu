@@ -161,15 +161,21 @@ fn frontier_refuses_unknown_phase_identity_bytes_and_missing_paid_state() {
             store.record.lock().unwrap().as_mut().unwrap().2 = None;
         }
         let before = store.record.lock().unwrap().clone();
-        assert!(
+        let expected_err = match fault {
+            "new" | "inflight" | "terminal" | "writer" => Error::Ineligible,
+            "owner" | "task" | "snapshot" | "identity" => Error::Invalid,
+            "bound" => Error::Oversize,
+            _ => unreachable!(),
+        };
+        assert_eq!(
             inspect_abandoned_frontier(
                 &store,
                 if fault == "owner" { 8 } else { 7 },
                 if fault == "task" { "other" } else { "task" },
                 if fault == "bound" { 1 } else { 1048576 },
                 if fault == "identity" { 1 } else { 1024 }
-            )
-            .is_err(),
+            ),
+            Err(expected_err),
             "{fault}"
         );
         assert_eq!(*store.record.lock().unwrap(), before);
@@ -558,7 +564,11 @@ fn simultaneous_acquisitions_have_one_owner() {
             std::thread::spawn(move || {
                 let j = journal(store.as_ref());
                 barrier.wait();
-                j.acquire(&format!("worker-{i}")).is_ok()
+                match j.acquire(&format!("worker-{i}")) {
+                    Ok(_) => true,
+                    Err(Error::Conflict | Error::Ineligible) => false,
+                    Err(other) => panic!("unexpected acquire race error: {other:?}"),
+                }
             })
         })
         .collect::<Vec<_>>();
@@ -601,7 +611,7 @@ fn failed_completed_publication_and_corrupt_headers_never_reopen_effects() {
         }
         assert_eq!(lease.complete(&snapshot()), Err(Error::Storage));
         assert_eq!(lease.begin(1), Err(Error::Poisoned));
-        assert!(j.acquire("other").is_err());
+        assert_eq!(j.acquire("other").err(), Some(Error::Ineligible));
     }
     for mode in 0..5 {
         let store = MemoryStore::default();
@@ -752,10 +762,16 @@ fn task_terminal_fence_precedes_persistence_and_unknown_seal_retry_never_reexecu
         };
         let mut invalid = (*candidate).clone();
         invalid.status = tofu_runtime::task::TaskStatus::Running;
-        assert!(persistence.persist_once(&invalid).is_err());
+        assert!(matches!(
+            persistence.persist_once(&invalid),
+            Err(tofu_runtime::task::PortError)
+        ));
         invalid.status = tofu_runtime::task::TaskStatus::Done;
         invalid.identity.owner_user_id = 8;
-        assert!(persistence.persist_once(&invalid).is_err());
+        assert!(matches!(
+            persistence.persist_once(&invalid),
+            Err(tofu_runtime::task::PortError)
+        ));
         assert_eq!(work.load(Ordering::SeqCst), 1);
         assert_eq!(released.load(Ordering::SeqCst), 1);
         assert_eq!(ports.published.load(Ordering::SeqCst), 1);
@@ -763,7 +779,10 @@ fn task_terminal_fence_precedes_persistence_and_unknown_seal_retry_never_reexecu
             store.record.lock().unwrap().as_ref().unwrap().1["phase"],
             "terminal"
         );
-        assert!(journal(store.as_ref()).acquire("other").is_err());
+        assert_eq!(
+            journal(store.as_ref()).acquire("other").err(),
+            Some(Error::Ineligible)
+        );
     }
 }
 #[test]
@@ -788,9 +807,12 @@ fn committed_suspend_keeps_frontier_but_ordinary_abort_and_cleanup_failure_seal(
             fail_write: false.into(),
             pause: mode == "suspend",
         });
-        assert!(policy
-            .terminal_persistence(Arc::new(MemoryStore::default()), ports.clone())
-            .is_err());
+        assert_eq!(
+            policy
+                .terminal_persistence(Arc::new(MemoryStore::default()), ports.clone())
+                .err(),
+            Some(Error::Invalid)
+        );
         let persistence = policy
             .terminal_persistence(store.clone(), ports.clone())
             .unwrap();
@@ -835,7 +857,7 @@ fn committed_suspend_keeps_frontier_but_ordinary_abort_and_cleanup_failure_seal(
                 policy.begin(identity, 0).unwrap();
                 if mode != "abort" {
                     let state = snapshot();
-                    let ledger = tofu_runtime::progress::Ledger::default();
+                    let ledger = tofu_runtime::agent_checkpoint::Ledger::default();
                     policy
                         .complete(View {
                             identity,
@@ -844,13 +866,13 @@ fn committed_suspend_keeps_frontier_but_ordinary_abort_and_cleanup_failure_seal(
                             messages: state["messages"].as_array().unwrap(),
                             usage: state["usage"].as_array().unwrap(),
                             progress: &ledger,
-                            budget: tofu_runtime::agent::Budget {
+                            budget: tofu_runtime::agent_checkpoint::Budget {
                                 rounds: Some(3),
                                 tool_calls: Some(3),
                                 retained_bytes: 1048576,
                                 feedback_bytes: 1048576,
                             },
-                            limits: tofu_runtime::progress::Limits::default(),
+                            limits: tofu_runtime::agent_checkpoint::Limits::default(),
                             model_account: None,
                             deadline_unix_ms: None,
                         })
@@ -875,7 +897,7 @@ fn committed_suspend_keeps_frontier_but_ordinary_abort_and_cleanup_failure_seal(
                 Some(snapshot())
             );
         } else {
-            assert!(j.acquire("resumed").is_err());
+            assert_eq!(j.acquire("resumed").err(), Some(Error::Ineligible));
         }
     }
 }
@@ -946,7 +968,12 @@ fn owned_parallel_load_callbacks_have_one_winner() {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                lease.load().is_ok()
+                match lease.load() {
+                    Ok(None) => true,
+                    Ok(Some(v)) => panic!("unexpected snapshot {v}"),
+                    Err(Error::Ineligible) => false,
+                    Err(other) => panic!("unexpected load race error: {other:?}"),
+                }
             })
         })
         .collect::<Vec<_>>();
@@ -960,6 +987,29 @@ fn owned_parallel_load_callbacks_have_one_winner() {
     lease.begin(0).unwrap();
     lease.complete(&snapshot()).unwrap();
     lease.release().unwrap();
+}
+
+#[test]
+fn cleanup_of_an_unused_lease_excludes_a_racing_load() {
+    for seal in [false, true] {
+        let store = Arc::new(MemoryStore::default());
+        let previous = owned(store.clone(), "previous");
+        previous.load().unwrap();
+        previous.begin(0).unwrap();
+        previous.complete(&snapshot()).unwrap();
+        previous.release().unwrap();
+        let lease = Arc::new(owned(store.clone(), "unused"));
+        let racing = lease.clone();
+        *store.before_commit.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(racing.load(), Err(Error::Ineligible));
+        }));
+        if seal {
+            lease.seal().unwrap();
+        } else {
+            lease.release().unwrap();
+        }
+        assert_eq!(*store.snapshot_reads.lock().unwrap(), 0);
+    }
 }
 #[test]
 fn owned_policy_restoration_failure_poisoning_survives_callback_return() {
@@ -1062,6 +1112,12 @@ fn paid_tool_frontier_requires_dead_writer_and_exact_reconciled_prefix() {
     assert_eq!(journal.recover("second").err(), Some(Error::Ineligible));
     store.writer_dead.store(true, Ordering::Release);
     let recovered = journal.recover("second").unwrap();
+    assert_eq!(recovered.release(), Err(Error::Ineligible));
+    assert_eq!(
+        recovered.complete(&reconciled_snapshot(&pending)),
+        Err(Error::Ineligible)
+    );
+    assert_eq!(*store.snapshot_reads.lock().unwrap(), 0);
     assert_eq!(recovered.load().unwrap(), Some(pending.clone()));
     for key in [
         "usage",
@@ -1091,6 +1147,132 @@ fn paid_tool_frontier_requires_dead_writer_and_exact_reconciled_prefix() {
     recovered.complete(&reconciled_snapshot(&pending)).unwrap();
     recovered.begin(1).unwrap();
     assert_eq!(*store.snapshot_writes.lock().unwrap(), 2);
+}
+
+#[test]
+fn policy_publishes_readiness_only_after_restoration_returns() {
+    use std::cell::OnceCell;
+    use tofu_runtime::agent_checkpoint::{Identity, Port, ReconciledTool};
+    use tofu_runtime::checkpoint_journal::{Policy, Recovery};
+    use tofu_runtime::session::Registry;
+
+    struct Probe<'a>(OnceCell<&'a Policy<'a, 'a>>);
+    impl Recovery for Probe<'_> {
+        fn restore(&self, identity: Identity<'_>, state: &Value) -> Result<(), Value> {
+            let policy = self.0.get().unwrap();
+            let lease = &policy.lease;
+            assert_eq!(lease.release(), Err(Error::Ineligible));
+            assert_eq!(lease.seal(), Err(Error::Ineligible));
+            assert_eq!(lease.begin(1), Err(Error::Ineligible));
+            if state["tools_pending"] == true {
+                assert_eq!(
+                    policy.reconcile(identity, state).err(),
+                    Some(json!({"kind":"checkpoint_journal","code":"ineligible"}))
+                );
+                assert_eq!(
+                    lease.complete(&reconciled_snapshot(state)),
+                    Err(Error::Ineligible)
+                );
+            }
+            Ok(())
+        }
+        fn reconcile(&self, _: Identity<'_>, _: &Value) -> Result<Vec<ReconciledTool>, Value> {
+            Ok(vec![ReconciledTool {
+                call_id: "write-1".into(),
+                content: json!("publication proved"),
+            }])
+        }
+    }
+
+    let sessions = Registry::new();
+    let session = sessions.start("restore", "task", 7, "", None).unwrap();
+    let identity = Identity {
+        owner: 7,
+        task_id: "task",
+        epoch: "epoch",
+        binding: "model-tools-account",
+        session: &session,
+    };
+    for state in [pending_snapshot(), snapshot()] {
+        let store = MemoryStore::default();
+        *store.writer.lock().unwrap() =
+            Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
+        let journal = journal(&store);
+        let first = journal.acquire("first").unwrap();
+        first.load().unwrap();
+        first.begin(0).unwrap();
+        let pending = state["tools_pending"] == true;
+        if pending {
+            first.pending(&state).unwrap();
+        } else {
+            first.complete(&state).unwrap();
+        }
+        store.writer_dead.store(true, Ordering::Release);
+        let probe = Probe(OnceCell::new());
+        let policy = Policy::new(journal.recover("next").unwrap(), &probe, false);
+        assert!(probe.0.set(&policy).is_ok());
+        if pending {
+            assert_eq!(
+                policy.reconcile(identity, &state).err(),
+                Some(json!({"kind":"checkpoint_journal","code":"ineligible"}))
+            );
+        }
+        assert_eq!(policy.load(identity).unwrap().as_ref(), Some(&state));
+        if pending {
+            assert_eq!(
+                policy.reconcile(identity, &state).unwrap()[0].call_id,
+                "write-1"
+            );
+            policy.lease.complete(&reconciled_snapshot(&state)).unwrap();
+        }
+        policy.lease.release().unwrap();
+    }
+}
+
+#[test]
+fn restoration_panic_poisons_the_recovered_lease() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use tofu_runtime::agent_checkpoint::{Identity, Port};
+    use tofu_runtime::checkpoint_journal::{Policy, Recovery};
+    use tofu_runtime::session::Registry;
+    struct Broken;
+    impl Recovery for Broken {
+        fn restore(&self, _: Identity<'_>, _: &Value) -> Result<(), Value> {
+            panic!("lost financial authority");
+        }
+    }
+    let store = MemoryStore::default();
+    *store.writer.lock().unwrap() =
+        Some(json!({"boot_id":"boot","pid_namespace":1,"pid":12,"start_ticks":10}));
+    let journal = journal(&store);
+    let first = journal.acquire("first").unwrap();
+    first.load().unwrap();
+    first.begin(0).unwrap();
+    let pending = pending_snapshot();
+    first.pending(&pending).unwrap();
+    store.writer_dead.store(true, Ordering::Release);
+    let policy = Policy::new(journal.recover("next").unwrap(), &Broken, false);
+    let sessions = Registry::new();
+    let session = sessions.start("restore", "task", 7, "", None).unwrap();
+    let identity = Identity {
+        owner: 7,
+        task_id: "task",
+        epoch: "epoch",
+        binding: "model-tools-account",
+        session: &session,
+    };
+    assert!(catch_unwind(AssertUnwindSafe(|| policy.load(identity))).is_err());
+    assert_eq!(
+        policy.lease.complete(&reconciled_snapshot(&pending)),
+        Err(Error::Poisoned)
+    );
+    assert_eq!(policy.lease.release(), Err(Error::Poisoned));
+    assert_eq!(policy.lease.seal(), Err(Error::Poisoned));
+    assert_eq!(
+        policy.reconcile(identity, &pending).err(),
+        Some(json!({"kind":"checkpoint_journal","code":"poisoned"}))
+    );
+    assert_eq!(*store.snapshot_writes.lock().unwrap(), 1);
 }
 
 #[test]

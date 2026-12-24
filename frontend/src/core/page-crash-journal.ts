@@ -12,7 +12,14 @@
  * per instance (the contract's maxBodyBytes) inside sessionStorage's own quota;
  * a refused write drops the oldest errors first and counts them.
  */
-import contract from '../../../contracts/client_crash_v1.schema.json';
+import {
+  CLIENT_CRASH_CONTEXT_KEYS,
+  CLIENT_CRASH_ERROR_MAX_LENGTHS,
+  CLIENT_CRASH_ID_MAX_LENGTH,
+  CLIENT_CRASH_ID_PATTERN,
+  CLIENT_CRASH_LABEL_MAX_LENGTH,
+  CLIENT_CRASH_MAX_BODY_BYTES,
+} from './page-crash-contract';
 import {
   ORIGIN_EVIDENCE_FIELDS,
   startPageCrashOrigin,
@@ -22,6 +29,7 @@ import {
   type PageCrashOrigin,
 } from './page-crash-origin';
 import type { TurnState } from './turn-state';
+import { safeJsonParseRecord as parseRecord } from './value-guards';
 
 export type { CrashLockPort } from './page-crash-origin';
 
@@ -112,12 +120,12 @@ export interface PageCrashJournal {
 
 const PREFIX = 'tofu.crash.v1.';
 const ALIVE_KEY = `${PREFIX}alive`;
-const MAX_REPORT_BYTES: number = contract.maxBodyBytes;
-const ERROR_FIELDS = contract.$defs.errorBreadcrumb.properties;
-const LABEL_LENGTH: number = contract.$defs.label.maxLength;
-const ID_PATTERN = new RegExp(contract.$defs.id.pattern);
-const ID_LENGTH: number = contract.$defs.id.maxLength;
-const CRASH_CONTEXT_KEYS: Record<string, number> = contract.crashContextKeys;
+const MAX_REPORT_BYTES: number = CLIENT_CRASH_MAX_BODY_BYTES;
+const ERROR_FIELDS = CLIENT_CRASH_ERROR_MAX_LENGTHS;
+const LABEL_LENGTH: number = CLIENT_CRASH_LABEL_MAX_LENGTH;
+const ID_PATTERN = new RegExp(CLIENT_CRASH_ID_PATTERN);
+const ID_LENGTH: number = CLIENT_CRASH_ID_MAX_LENGTH;
+const CRASH_CONTEXT_KEYS: Readonly<Record<string, number>> = CLIENT_CRASH_CONTEXT_KEYS;
 
 /** Known extension DOM markers. Presence only; no page content is read. */
 export const EXTENSION_MARKERS: ReadonlyArray<{ id: string; selector: string }> = Object.freeze([
@@ -264,15 +272,6 @@ export function installPageCrashInputs(journal: Pick<PageCrashJournal, 'recordEr
     events.removeEventListener('popstate', onRoute);
     if (consoleLike.error === wrappedError) consoleLike.error = nativeError;
   };
-}
-
-function parseRecord(text: string | null): Record<string, unknown> | null {
-  if (!text) return null;
-  try {
-    const value: unknown = JSON.parse(text);
-    return value !== null && typeof value === 'object' && !Array.isArray(value)
-      ? value as Record<string, unknown> : null;
-  } catch { return null; }
 }
 
 const finite = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
@@ -521,10 +520,10 @@ export function startPageCrashJournal(ports: PageCrashJournalPorts): PageCrashJo
     try {
       const now = ports.now();
       const record: CrashErrorBreadcrumb = {
-        at: now, kind, message: String(message ?? '').slice(0, ERROR_FIELDS.message.maxLength),
+        at: now, kind, message: String(message ?? '').slice(0, ERROR_FIELDS.message),
       };
-      if (details.source) record.source = String(details.source).slice(0, ERROR_FIELDS.source.maxLength);
-      if (details.stack) record.stack = String(details.stack).slice(0, ERROR_FIELDS.stack.maxLength);
+      if (details.source) record.source = String(details.source).slice(0, ERROR_FIELDS.source);
+      if (details.stack) record.stack = String(details.stack).slice(0, ERROR_FIELDS.stack);
       const previousError = lastError;
       if (previousError && previousError.record.kind === record.kind
           && previousError.record.message === record.message

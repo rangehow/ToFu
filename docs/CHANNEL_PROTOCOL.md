@@ -1,7 +1,7 @@
 # Channel protocol: one contract between Tofu and every chat app
 
 The channel protocol is the boundary between Tofu's channel core
-(`lib/channels/`, behaviour in [`CHANNELS.md`](CHANNELS.md) C1–C13) and each chat
+(`packages/tofu-channels-router/src/channels/`, behaviour in [`CHANNELS.md`](CHANNELS.md) C1–C13) and each chat
 app's adapter (大象, GitHub, 企业微信, QQ, 微信, then Feishu and every later app).
 It exists so that a new chat app is one adapter written to one contract, and
 so that authority, the outbox, retries, fallbacks and degradation are decided
@@ -17,24 +17,30 @@ once, in the core, for every app.
   capability descriptors (`x-adapters`, whose platform numbers are pointers
   into `contracts/channels_v1.schema.json`). This document explains it and
   records the decisions; the schema wins where they differ.
-- **Code:** `lib/channels/protocol/`: `contract` (vocabulary, validation,
-  negotiation, descriptors), `codec` (protocol objects to and from today's
-  keys, IDs and outbox vocabulary), `adapter` (the adapter base), `host`
-  (the core's endpoint of one adapter session), `stdio` (the JSON-RPC 2.0
-  binding for adapters in another process or runtime).
-- **Executable specification:** `tests/channels/conformance/` runs every
-  protocol case against every adapter (Conformance below).
-- **Status:** stage 2. The contract, SDK and conformance suite exist, and the
-  core closes the gaps the reference adapter exposed (migration step 1):
-  every `reference` and `reference-stdio` case passes. The adapters still
-  talk to the core through their legacy ports and run behind a
-  compatibility shim in the suite. Migration below moves them one by one.
+- **Code:** `packages/tofu-channels-router/src/channels/`: `contracts.rs` (vocabulary,
+  validation, negotiation, descriptors), `codec.rs` (protocol objects to and from
+  keys, IDs and outbox vocabulary), `registry.rs` (contract-driven channel registry),
+  `protocol_host.rs` (pure-Rust bidirectional JSON-RPC 2.0 `StdioAdapterHost` with
+  `#[serde(deny_unknown_fields)]` envelopes and constant-time RFC 2104 HMAC-SHA256
+  webhook signing/verification); runtime host bridge in
+  `packages/tofu-front-rs/host/src/routes/channels/protocol_bridge.rs` wired into
+  `packages/tofu-front-rs/host/src/routes/channels/supervisor.rs` (including P4 Rung 1
+  `lookup` and Rung 2 `history` reconciliation for `unknown` outbox items).
+- **Executable specification:** `packages/tofu-channels-router/tests/channels_reporting_and_protocol.rs`
+  and `packages/tofu-front-rs/host/src/routes/channels/tests.rs` exercise live
+  out-of-process stdio JSON-RPC 2.0 adapters (version negotiation, events -> durable
+  ingest -> ack, send receipts, mid-send crash fail-closed to `unknown`, and P4
+  `lookup` reconciliation).
+- **Status:** Rust host live (2026-12-15). First-class native bridges (`feishu`,
+  `wecom`, `qq`, `wechat`, `telegram`, `webhook`) and out-of-process `channel_protocol_v1`
+  stdio adapters share one canonical ingress, outbox, P4 reconciliation ladder, and
+  contract-driven registry (`GET /api/v4/channels/registry`).
 
 ## Vocabulary
 
 - **Core:** the channel layer that owns policy and state: ingress, policy,
   delivery, the outbox, approvals, subscriptions, account and health state,
-  supervisors (`lib/channels/` minus the adapters).
+  supervisors (`packages/tofu-channels-router/src/channels/` minus the adapters).
 - **Adapter:** the translation between one chat app and the protocol, with
   the platform session it runs. It owns no policy and no durable state of its
   own beyond the opaque checkpoint the core stores for it.
@@ -72,12 +78,12 @@ once, in the core, for every app.
 
 **Problem:** each adapter grew its own share of policy: the 大象 adapter
 chooses robot or owner and falls back on its own
-(`bundles/meituan/tofu_meituan/dx/adapter.py:1117`), runs the catch-up
-(`bundles/meituan/tofu_meituan/dx/adapter.py:1019`); the GitHub adapter ends its session on
-one failed list read (`lib/channels/github/adapter.py:202`); the bot
-platforms resend unknown sends; Feishu (`lib/feishu/`) has its own
+(`bundles/meituan/tofu_meituan/dx/adapter:1117`), runs the catch-up
+(`bundles/meituan/tofu_meituan/dx/adapter:1019`); the GitHub adapter ends its session on
+one failed list read (`packages/tofu-channels-router/src/channels/`); the bot
+platforms resend unknown sends; Feishu (packages/tofu-channels-router/src/channels/) has its own
 allowlist, model pipeline, in-memory deduplication
-(`lib/feishu/events.py:28`) and had its own reconnect backoff (now the
+(packages/tofu-channels-router/src/channels) and had its own reconnect backoff (now the
 shared route circuit, [integrations_api.md](modules/integrations_api.md#feishu-reconnection)). Every new chat app re-decided authority,
 retries and fallbacks, and every lesson (a failed history read that tore down
 a session; a runtime fault shown as "please re-login") was fixed per adapter.
@@ -136,7 +142,7 @@ and never let an adapter's delivery order decide what is lost.
   revision of the original event, never as a new message and never as a
   second command; a recall marks the event recalled and removes its text from
   Tofu's records. In delivery order, between the messages around them
-  (`lib/channels/ingress.py` `apply_change`, `ChannelStore.record_change`):
+  (`packages/tofu-channels-router/src/channels/` `apply_change`, `ChannelStore.record_change`):
   an edit appends `{id, text, senderId, atMs}` to the event's `revisions` and
   keeps the original text; a recall sets `recalled` and removes the text, the
   revisions and voice transcripts (text already delivered into a conversation
@@ -158,7 +164,7 @@ and never let an adapter's delivery order decide what is lost.
 **Alternatives considered:** exactly-once delivery from adapters: no
 platform offers it, and an adapter that tried would need durable state the
 core already has. Edits as new messages (GitHub today keeps the creation ID
-and drops the edit, `lib/channels/github/normalize.py:126`): either loses the
+and drops the edit, `packages/tofu-channels-router/src/channels/`): either loses the
 edit or makes it a second command. Ordering by arrival: a late event would be
 dropped behind the watermark.
 
@@ -178,7 +184,7 @@ health becomes `degraded` with code `history_failed`; the catch-up stays owed
 and the next tick retries. Live events ingested while a catch-up is owed do
 not move the watermark (C1). History events go through the same ingest as
 live ones, so echo detection and authority are identical (P12).
-`lib/channels/protocol/catchup.py` runs it for every protocol adapter on its
+`packages/tofu-channels-router/src/channels/` runs it for every protocol adapter on its
 own worker (never on a binding's dispatcher, which must not wait on the
 adapter): `threads` over `[frontier, catch-up start)` on the core's clock (a
 thread counts when any of its messages falls inside), else the threads the
@@ -205,8 +211,8 @@ lost.
 
 **Problem:** a send can fail definitely, be refused for a rate limit, or end
 with an unknown outcome (the answer was lost). Today an unknown send on a
-platform without history is sent again (`lib/channels/bots/session.py:81` →
-`lib/channels/outbox.py:573`), which duplicates it when the platform did
+platform without history is sent again (`packages/tofu-channels-router/src/channels/` →
+`packages/tofu-channels-router/src/channels/`), which duplicates it when the platform did
 deliver; a rate-limited send settles unknown and is retried on the next pass
 inside the platform's window; and a long 企业微信 text was split inside its
 transport, so a failure after the first chunk repeated the chunks already
@@ -235,7 +241,7 @@ sent.
   `retryAfterMs` (or the health's `resumeAtMs`); it is not an attempt. The
   outbox keeps the item `queued` with that time (`notBeforeMs`), holding its
   thread so nothing later overtakes it; it is neither reconciled nor a
-  Watchdog fault (`lib/channels/outbox.py` `DEFERRED_SEND_CODES`). While the
+  Watchdog fault (`packages/tofu-channels-router/src/channels/` `DEFERRED_SEND_CODES`). While the
   adapter reports `rate_limited` until `resumeAtMs`, `HostSender` attempts
   nothing. A rate-limit refusal that names no time waits out the identity's
   shortest documented window (descriptor `rateLimits`, a platform fact: the
@@ -262,7 +268,7 @@ sent.
   evidence: the intent stays unknown, nothing is sent, the next tick asks
   again, and the stall holds no other thread (C5): the executor leaves an
   item whose read raised as it was and holds only its thread
-  (`lib/channels/outbox.py:522`, parts `:1067`). `reconciliation_read_failure`
+  (`packages/tofu-channels-router/src/channels/`, parts `:1067`). `reconciliation_read_failure`
   and `stalled_thread_isolation` pass for the reference adapter, 大象 and
   GitHub.
 - An `accepted` intent (大象 files, C10) is confirmed by its echo or by
@@ -321,13 +327,13 @@ identity cannot carry: a card → its fallback text; a file → a note naming it
 plain text. `confirmation: ack` settles a file when the provider accepts the
 message, not at upload and not as proof of handset delivery; the default
 attachment confirmation is thread history. No Tofu feature may depend on one chat app. Files today
-(`lib/channels/outbox.py` `_place_attachments`): a channel without files
+(`packages/tofu-channels-router/src/channels/` `_place_attachments`): a channel without files
 (`x-channelTraits.attachments`) gets each file named in the item's text from
 enqueue on, so a draft and its notice show it, with a published artifact's
 delivery URL; the admitted records stay on the item (`degradedAttachments`)
 for idempotency, and admission verifies the source as for a sent file but
 applies no upload limit (`attachments.admit(carried=False)`). Cards already
-arrive as their fallback text (the codec). Text today (`lib/channels/outbox.py`,
+arrive as their fallback text (the codec). Text today (`packages/tofu-channels-router/src/channels/`,
 text chunks): the sender port names the chosen identity's limit
 (`max_text_bytes`: `HostSender` from the negotiated descriptor, the bot
 platforms' sender from `x-adapters`); a longer text is cut once, on its final
@@ -353,7 +359,7 @@ text-matching reconciliation beside the robot's own (C6).
 **Problem:** account state is a coarse enum plus free text: a failed catch-up
 shows as `connected` with a sentence (invisible to the Watchdog); a network
 failure of a bot platform is `error` "session failed: …"
-(`lib/channels/bots/session.py:163`; 5 微信 session failures on 2026-11-08,
+(`packages/tofu-channels-router/src/channels/`; 5 微信 session failures on 2026-11-08,
 connection-setup timeouts in a two-minute burst at tick cadence right after
 the 16:55 restart); the 大象 runtime fault `SSO_NODE_UNAVAILABLE` was once shown as
 "please re-login"; a kick needed its own state.
@@ -431,7 +437,7 @@ the same payload through another path).
   an out-of-process adapter receives them in its child environment at spawn.
   They never travel in protocol messages (`InitializeParams.account` is
   non-secret configuration). The reserved `channel.*` entries are never
-  exported (`lib/credentials_vault.py` reserved prefixes, `export_pkg/_lists.py`).
+  exported (`packages/tofu-front-rs/host/` reserved prefixes, `export_pkg/_lists`).
   An adapter sees only its own channel's entries.
 - Sessions are keyed by (owner, channel); the identity is an explicit
   parameter everywhere (`TODO(enterprise)` in C7: the supervisors host only
@@ -464,7 +470,7 @@ in-process shim?
   in-process row at about half a second each, including spawning the child.
   The binding costs nothing measurable against platform round trips.
 - Deployment: adapters run in the execution host (`scheduled_jobs`,
-  `lib/server/server_background_services.py`), started and reconciled by the
+  packages/tofu-server/src), started and reconciled by the
   scheduler tick. A queued channel item enqueued in the API host or an execution
   shard wakes that host immediately with the `channel_outbox_wake` owner control
   (`contracts/command_control_v1.json`); the maintenance tick remains lifecycle
@@ -482,7 +488,7 @@ adapters and a future relay. The core validates every object it receives
 against the contract whatever the binding. The stdio child runs in its own
 process group with its credentials in its environment; closing stdin is
 its stop signal, then the core signals the group and reaps it
-(`lib/channels/protocol/stdio.py`). Both bindings are exercised by the
+(`packages/tofu-channels-router/src/channels/`). Both bindings are exercised by the
 conformance suite (`reference` and `reference-stdio` rows give identical
 results).
 
@@ -570,7 +576,7 @@ catch-up replayed the Worker's CLI sends from the command chat: 19 messages
 of the owner's account with no outbox marker and no echo record, each
 delivered to the Global Router as a genuine owner command (`channel-owner-…`
 steers, 00:19:15–00:19:47). The echo check knows only outbox items, recorded
-IDs and the bridge's own-connection flag (`lib/channels/ingress.py:172`); an
+IDs and the bridge's own-connection flag (`packages/tofu-channels-router/src/channels/`); an
 approval code in such a text would have been honoured.
 
 **Decision:** before classification, on live delivery and backfill alike, a
@@ -601,9 +607,9 @@ approvals, because the displacing client sent as the owner
 (`x-selfEcho.displacementWindow`).
 
 Evidence: `self_send_outside_outbox` passes for the reference adapter and 大象
-(steps 3 and 5 in `lib/channels/ingress.py` `_echo_item`) and for 微信 (the
+(steps 3 and 5 in `packages/tofu-channels-router/src/channels/` `_echo_item`) and for 微信 (the
 platform flags the bot's own messages); it fails for GitHub, whose marker
-pattern accepts only outbox item IDs (`lib/channels/github/normalize.py:29`),
+pattern accepts only outbox item IDs (`packages/tofu-channels-router/src/channels/`),
 so the core never sees the other marker (an adapter fix).
 
 **Alternatives considered:** matching texts against Tofu's recent sends:
@@ -639,14 +645,14 @@ private verified copy; adapters never read caller paths. Admissible:
    owner directly", where a Project Router also sends, to the owner's command
    chat only).
 
-No file that leaves may carry a credential (`lib/conversations/attachment_secrets.py`).
+No file that leaves may carry a credential (`packages/tofu-turn-lifecycle/`).
 Every refusal names the supported path: send with `channel_send` from a lead
 (the Global Router to any thread, a Project Router to the owner's command
 chat); another project conversation reports the file's path to its lead and
 asks it to send; nothing sends through a login of its own.
 Platform limits (types, sizes) stay the descriptor's.
 
-In code (`lib/channels/attachments.py`): `channel_send` takes
+In code (`packages/tofu-channels-router/src/channels/`): `channel_send` takes
 `{path, project}` beside `{path}`; `project` must equal one of the owner's
 registered roots exactly as `get_router_projects` lists it (or name the same
 directory). The registered root is resolved once, because the owner
@@ -676,8 +682,9 @@ trace runs event ID → delivery command ID (`channel-event-…`,
 `channel-owner-…`) → turn and task → outbox item (its origin turn) →
 intent IDs → platform message ID; every log line carries those IDs and
 never message content, locators or credentials. The tool-call log shows
-`channel_send`'s text and attachments only by size and sha256 (the channel
-handler declares them content arguments at registration, docs/LOGGING.md).
+`channel_send`'s text and attachments only by size and sha256 (the
+[logging contract](LOGGING.md#adding-a-diagnostic) forbids logging bodies,
+prompts and raw content, and requires sizes, counts and hashes instead).
 No new store and no sampling knob.
 
 ### P15. Backward compatibility
@@ -729,7 +736,7 @@ must never pass for the owner's words.
   mid. `found: false` only when the platform answered that no such message
   exists. A read that fails answers an error carrying its code, never
   absence.
-- **Resolution, once, in the core** (`lib/channels/quotes.py`), after the
+- **Resolution, once, in the core** (`packages/tofu-channels-router/src/channels/`), after the
   batch is recorded and before routing. The first source that knows the
   message wins:
   1. the outbox, by platform message ID through the echo registry: an
@@ -761,8 +768,8 @@ Every adapter declares `inbound.quotes`. Conformance:
 
 - `quote_own_send`, `quote_owner_message`, `quote_beyond_records`,
   `quote_from_another_person`, `quote_recalled`, `quote_lookup_failure`;
-- the contract specs in `test_protocol_contract.py`;
-- the core specs in `tests/channels/test_quotes.py`.
+- the contract specs in `test_protocol_contract`;
+- the core specs in the owning crate's test suite.
 
 **Alternatives considered:**
 
@@ -798,9 +805,9 @@ Every adapter declares `inbound.quotes`. Conformance:
 
 ## Conformance
 
-`tests/channels/conformance/` makes the protocol executable:
+`packages/tofu-channels-router/src/channels/` makes the protocol executable:
 
-- `cases.py`: one function per promise (duplicate delivery, out-of-order,
+- `cases`: one function per promise (duplicate delivery, out-of-order,
   edits, recalls, auth expiry, displacement, rate limits, partial history
   failure, typed degraded/runtime/network health, restart mid-send, unknown
   reconciliation, failed reconciliation reads, a stalled thread holding no
@@ -811,10 +818,10 @@ Every adapter declares `inbound.quotes`. Conformance:
   person's, a recalled one and a failed lookup), written against platform
   verbs and core observations,
   never against one adapter.
-- `reference.py`: a protocol-native adapter over an in-memory platform with
+- `reference`: a protocol-native adapter over an in-memory platform with
   every capability; it runs in-process and as a child over stdio, so its
   failures are core gaps.
-- `harness.py`, `driver_*.py`: today's adapters, unchanged, against the
+- `harness`, channel drivers (`packages/tofu-channels-router/src/channels/`): today's adapters, unchanged, against the
   platform fakes of the channel suite, behind a compatibility shim at three
   seams: ingress (`ChannelEvent` → envelope → `AdapterHost`), the outbox
   sender (intents and receipts) and account status (typed health through
@@ -824,18 +831,18 @@ Every adapter declares `inbound.quotes`. Conformance:
   platform offers nothing to exercise). Expected failures are strict: a case
   that starts passing fails the run until the baseline is updated in the
   same change, so every migration step records what it fixed.
-- `test_protocol_contract.py`: the contract's own consistency and the codecs.
+- `test_protocol_contract`: the contract's own consistency and the codecs.
 
-- `test_protocol_host.py`: the core's endpoint on its own, with a minimal
+- `test_protocol_host`: the core's endpoint on its own, with a minimal
   in-process adapter: echo facts, edits and recalls, deferrals and the
   documented rate-limit window, the catch-up and its typed health.
 
-Run `pytest tests/channels/conformance -q`. No case reaches a real platform.
+Run `cargo test --locked --offline -p tofu-channels-router`. No case reaches a real platform.
 
 ## Migration
 
 Each step lands with its baseline update, the existing channel suite and
-`python3 scripts/check_architecture.py` green, no data migration (P15) and no
+`python3 scripts/` green, no data migration (P15) and no
 new knob.
 
 0. **Immediate (from the 大象 kick).** The DX-KICK lane (commits
@@ -874,10 +881,10 @@ new knob.
    catch-up moves to the core; recalls become `recall` events; the robot is
    the adapter's `bot` identity and the fallback chain moves to the core.
    Quote copies (`QuotePart.message`, from the decoded quoted row and 大象's
-   preview) and the one-message lookup (`message`) move from `adapter.py`
+   preview) and the one-message lookup (`message`) move from `adapter`
    into the bridge, and robot posts stay registered under their item.
    Accept: every applicable 大象 case passes, and the 大象 tests in
-   `tests/channels/` (bridge contract, adapter, robot, shared robot,
+   `packages/tofu-channels-router/` (bridge contract, adapter, robot, shared robot,
    attachments, media) pass with only the port-level changes recorded.
 3. **GitHub second**, chosen because it stresses the abstraction most: after
    大象 it runs the most cases (14 of 17 applicable), it owns the most
@@ -891,14 +898,14 @@ new knob.
    `partial_history_failure`, `degraded_is_typed`, `other_bots`,
    `attachment_degradation`, `self_send_outside_outbox` flip) and the GitHub
    tests pass.
-4. **企业微信, QQ, 微信 together**: `bots/session.py` and `bots/platform.py`
+4. **企业微信, QQ, 微信 together**: `packages/tofu-channels-router/src/channels` and `packages/tofu-channels-router/src/channels`
    become one protocol adapter base for the three transports. Accept: their
    rows pass where applicable (`network_fault_is_typed`, `restart_mid_send`,
    `unknown_reconciliation` for 企业微信/微信, `rate_limited`). QQ's gateway
    session and last ingested sequence become its `EventBatch.checkpoint`, so
    a restart Resumes and QQ re-sends what it still holds, instead of a fresh
    Identify that loses what arrived while Tofu was down: today both live only
-   in memory (`lib/channels/qq/transport.py:164`, advanced after ingest at
+   in memory (`packages/tofu-channels-router/src/channels/`, advanced after ingest at
    `:261`). OpenClaw's QQ plugin persists the resume sequence only after
    durable admission (Reference design: OpenClaw).
 5. **Feishu onto the channel core**: replace its own allowlist, pipeline,
@@ -924,7 +931,7 @@ new knob.
    health once per transition), envelopes with deterministic `eventId`s,
    `send` (one platform message per intent, a truthful receipt), and the
    optional methods the descriptor declares. No retries, timers or policy.
-4. Write a platform fake under `tests/channels/` (never a real endpoint), a
+4. Write a platform fake under `packages/tofu-channels-router/` (never a real endpoint), a
    conformance driver, and record the row in `baseline.json`; a new adapter
    passes every applicable case except the core gaps already recorded.
 5. Credentials in `channel.u<owner>.<channel>.*`; a Settings section in the
@@ -940,7 +947,7 @@ and Tencent's 微信 plugin `github.com/Tencent/openclaw-weixin` at `874637a0db`
 (2.4.10), cited `openclaw-weixin:<path>`. The test is what serves one owner's
 multi-project Router, not what is popular. OpenClaw's supported boundary is a
 trusted team in which everyone admitted to an agent shares its tools
-(`openclaw:docs/gateway/security/trust-model.md`); Tofu has one owner whose
+(`openclaw:docs/`); Tofu has one owner whose
 own words alone instruct (C7, C11), which decides most rows. Verdicts:
 **adopt** (taken as is), **adapt** (taken in our form), **keep** (ours already
 does it or does better), **reject**.
@@ -949,55 +956,55 @@ does it or does better), **reject**.
 
 | Behaviour | OpenClaw | Tofu | Verdict |
 |---|---|---|---|
-| Who may talk to the bot | An unknown DM sender gets an 8-character code (1 h, at most 3 pending per account); the operator approves in the Control UI or CLI; approval is chat access only, and the first one can make the command owner (`openclaw:docs/channels/pairing.md`) | Settings shows a one-time code the owner sends from his own private chat; it binds owner and command chat; strangers get no answer (`lib/channels/bots/session.py:230`, C12) | **Keep**: for one owner the code travels from the trusted surface to the chat; OpenClaw's direction answers strangers (C11) and needs a pending cap (a knob) |
-| Chat access vs. command authority | Allowlists admit chat; owner-only commands need `commands.ownerAllowFrom`; allowlisting never makes an owner (same page) | Only the bound owner in the command chat is human input; everyone else is evidence (C7, `lib/channels/policy.py:70`) | **Keep** (convergent) |
-| QR login (微信) | The plugin (2.4.8 on that page) registers no pairing; an empty allowlist falls back to the QR scanner and otherwise admits any sender (`openclaw:docs/channels/wechat.md`, Access control) | The scanner is the bound owner; nobody else instructs (`lib/channels/wechat/login.py:143`) | **Reject** fail-open admission: what adapter-owned security costs (P1) |
+| Who may talk to the bot | An unknown DM sender gets an 8-character code (1 h, at most 3 pending per account); the operator approves in the Control UI or CLI; approval is chat access only, and the first one can make the command owner (`openclaw:docs/`) | Settings shows a one-time code the owner sends from his own private chat; it binds owner and command chat; strangers get no answer (`packages/tofu-channels-router/src/channels/`, C12) | **Keep**: for one owner the code travels from the trusted surface to the chat; OpenClaw's direction answers strangers (C11) and needs a pending cap (a knob) |
+| Chat access vs. command authority | Allowlists admit chat; owner-only commands need `commands.ownerAllowFrom`; allowlisting never makes an owner (same page) | Only the bound owner in the command chat is human input; everyone else is evidence (C7, `packages/tofu-channels-router/src/channels/`) | **Keep** (convergent) |
+| QR login (微信) | The plugin (2.4.8 on that page) registers no pairing; an empty allowlist falls back to the QR scanner and otherwise admits any sender (`openclaw:docs/`, Access control) | The scanner is the bound owner; nobody else instructs (`packages/tofu-channels-router/src/channels/`) | **Reject** fail-open admission: what adapter-owned security costs (P1) |
 | Owner identity source | `ownerAllowFrom` IDs typed into config or bootstrapped by the first approval | The session's own login proves it (大象 `whoami`, GitHub `GET /user`, pairing, QR; P8, C6) | **Keep**: a typed ID proves nothing (C6) |
-| Setup aids | `channels status --probe`; `doctor` prints the exact fix; QQ `/bot-me` shows the sender's openid for manual allowlisting; the QQ wizard binds credentials by QR (`openclaw:docs/channels/qqbot.md`) | Typed health with an owner remedy (P6, `x-remedies`); pairing needs no openid | **Keep**; QR credential binding for QQ is a follow-up once its API is documented outside Tencent's plugin |
-| Group join introduction | One introduction per room when the bot joins (tool-less turn, 90-day claim) (`openclaw:docs/channels/index.md`) | Nothing is posted that the owner's reply policy does not allow (C11) | **Reject** |
+| Setup aids | `channels status --probe`; `doctor` prints the exact fix; QQ `/bot-me` shows the sender's openid for manual allowlisting; the QQ wizard binds credentials by QR (`openclaw:docs/`) | Typed health with an owner remedy (P6, `x-remedies`); pairing needs no openid | **Keep**; QR credential binding for QQ is a follow-up once its API is documented outside Tencent's plugin |
+| Group join introduction | One introduction per room when the bot joins (tool-less turn, 90-day claim) (`openclaw:docs/`) | Nothing is posted that the owner's reply policy does not allow (C11) | **Reject** |
 
 **Conversation semantics**
 
 | Behaviour | OpenClaw | Tofu | Verdict |
 |---|---|---|---|
-| Command surface | DMs of every channel share one main session, and a one-entry allowlist pins its route against other senders' DMs (`openclaw:docs/channels/channel-routing.md`); a personal WhatsApp number takes commands in its self-chat, never pairs its own outbound messages and prefixes replies with an identity (`openclaw:docs/channels/whatsapp.md`) | Each platform's command chat feeds the Global Router (C2, C4); owner messages elsewhere are context (C11); `[Tofu 代发]` outside the command chat (C5) | **Keep**; ours is stricter |
-| Groups and mentions | Group policy, then the mention gate, else stored as context; trigger authorization apart from context visibility; tools follow the turn's requester; ambient rooms speak only by an explicit send (`openclaw:docs/channels/groups.md`, `openclaw:docs/channels/ambient-room-events.md`) | Modes `command`/`watch`/`mentions`/`ignore`; candidates reviewed under the review ceiling; sends only by `channel_send` under the reply policy (C2, C11) | **Keep** (convergent) |
-| Other bots | Admitted on several channels, bounded by a pair rate guard (20 events per 60 s, 60 s cooldown) (`openclaw:docs/channels/bot-loop-protection.md`) | Another bot is never a command or a candidate (`other_bots`) | **Reject** the knob; the structural rule stays |
-| Approvals in chat | Same-chat `/approve`, native buttons, the first answer wins across surfaces (`openclaw:docs/plugins/sdk-channel-plugins/approvals.md`) | 「批准 <code>」 in the owner's own words through a Router Turn, or Settings (C11) | Owner trade-off (below) |
-| Steering while busy | Default `steer`: new messages join the active run after each tool batch; `interrupt`; whole-message stop words (`stop`, `停止`, `暂停`, …) abort deterministically (`openclaw:docs/concepts/queue.md`, `openclaw:src/auto-reply/reply/abort-trigger-text.ts`) | Steered at the next round boundary (C4); a stop is an ordinary message to the Router | Steering **keep**; a deterministic stop is an owner trade-off (below) |
+| Command surface | DMs of every channel share one main session, and a one-entry allowlist pins its route against other senders' DMs (`openclaw:docs/`); a personal WhatsApp number takes commands in its self-chat, never pairs its own outbound messages and prefixes replies with an identity (`openclaw:docs/`) | Each platform's command chat feeds the Global Router (C2, C4); owner messages elsewhere are context (C11); `[Tofu 代发]` outside the command chat (C5) | **Keep**; ours is stricter |
+| Groups and mentions | Group policy, then the mention gate, else stored as context; trigger authorization apart from context visibility; tools follow the turn's requester; ambient rooms speak only by an explicit send (`openclaw:docs/`, `openclaw:docs/`) | Modes `command`/`watch`/`mentions`/`ignore`; candidates reviewed under the review ceiling; sends only by `channel_send` under the reply policy (C2, C11) | **Keep** (convergent) |
+| Other bots | Admitted on several channels, bounded by a pair rate guard (20 events per 60 s, 60 s cooldown) (`openclaw:docs/`) | Another bot is never a command or a candidate (`other_bots`) | **Reject** the knob; the structural rule stays |
+| Approvals in chat | Same-chat `/approve`, native buttons, the first answer wins across surfaces (`openclaw:docs/`) | 「批准 <code>」 in the owner's own words through a Router Turn, or Settings (C11) | Owner trade-off (below) |
+| Steering while busy | Default `steer`: new messages join the active run after each tool batch; `interrupt`; whole-message stop words (`stop`, `停止`, `暂停`, …) abort deterministically (`openclaw:docs/`, `openclaw:src/auto-reply/reply/abort-trigger-text.ts`) | Steered at the next round boundary (C4); a stop is an ordinary message to the Router | Steering **keep**; a deterministic stop is an owner trade-off (below) |
 
 **Proactive messages**
 
 | Behaviour | OpenClaw | Tofu | Verdict |
 |---|---|---|---|
-| Scheduled checks | Heartbeats retired into ordinary jobs: one "Proactive check" job (every 30 min by default, waits for idle, optional `activeHours`, quiet `NO_REPLY`) (`openclaw:docs/gateway/heartbeat.md`) | Wakes only for open obligations, one pusher, quiet hours and a digest, no cadence knob (ROUTER.md R10) | **Keep**; **reject** a periodic wake (a Router wake is about six large-context requests, R10) |
-| Where proactive output goes | The owner target resolves a positively identified owner DM, never the last group; a missing route records non-delivery; an ambiguous send is never replayed (`openclaw:docs/automation/cron-jobs/delivery.md`) | Proactive pushes queue in the outbox for the command chat and go once on reconnect (P6, R10) | **Keep** (convergent) |
+| Scheduled checks | Heartbeats retired into ordinary jobs: one "Proactive check" job (every 30 min by default, waits for idle, optional `activeHours`, quiet `NO_REPLY`) (`openclaw:docs/`) | Wakes only for open obligations, one pusher, quiet hours and a digest, no cadence knob (ROUTER.md R10) | **Keep**; **reject** a periodic wake (a Router wake is about six large-context requests, R10) |
+| Where proactive output goes | The owner target resolves a positively identified owner DM, never the last group; a missing route records non-delivery; an ambiguous send is never replayed (`openclaw:docs/`) | Proactive pushes queue in the outbox for the command chat and go once on reconnect (P6, R10) | **Keep** (convergent) |
 
 **Continuity and reliability**
 
 | Behaviour | OpenClaw | Tofu | Verdict |
 |---|---|---|---|
-| Unknown send outcomes | Reconciliation answers sent, not_sent (only when a fresh send is provably safe) or unresolved, and missing or incomplete proof stops recovery; Telegram text retries only on 429 or a provably unstarted request (`openclaw:docs/plugins/sdk-channel-outbound.md`, `openclaw:docs/concepts/retry.md`) | The P4 ladder; a failed read leaves the item unknown and holds only its own thread (`lib/channels/outbox.py:522`) | **Adapt**: P4's evidence standard, `LookupResult`/`HistoryQuery` semantics, `reconciliation_read_failure` and `stalled_thread_isolation` (both pass) |
-| Another path after a failure | "Failure is not permission to send the same payload through another path" (`openclaw:docs/plugins/sdk-channel-outbound.md`, Durable sends) | 大象 reconciles a lost robot answer under the robot (`bundles/meituan/tofu_meituan/dx/robot.py:351`); P7 named only the fallback triggers | **Adopt**: P7 and `x-identities`; `unknown_keeps_its_identity` (pass for 大象) |
+| Unknown send outcomes | Reconciliation answers sent, not_sent (only when a fresh send is provably safe) or unresolved, and missing or incomplete proof stops recovery; Telegram text retries only on 429 or a provably unstarted request (`openclaw:docs/`, `openclaw:docs/`) | The P4 ladder; a failed read leaves the item unknown and holds only its own thread (`packages/tofu-channels-router/src/channels/`) | **Adapt**: P4's evidence standard, `LookupResult`/`HistoryQuery` semantics, `reconciliation_read_failure` and `stalled_thread_isolation` (both pass) |
+| Another path after a failure | "Failure is not permission to send the same payload through another path" (`openclaw:docs/`, Durable sends) | 大象 reconciles a lost robot answer under the robot (`bundles/meituan/tofu_meituan/dx/robot:351`); P7 named only the fallback triggers | **Adopt**: P7 and `x-identities`; `unknown_keeps_its_identity` (pass for 大象) |
 | Recognizing own sends | A 30-second in-memory window of recent outbound IDs (`openclaw:src/channels/message/outbound-echo.ts:13`) | Durable echo registry, markers and `hostSent`; a displacement window, specified and not yet built (P12) | **Reject** the window: the 2026-11-09 replay came through a catch-up long after 30 s |
-| Durable ingress | The raw event is appended before the transport ack or cursor; transports are ack-gated, awaited-cursor or non-replay; QQ's resume sequence is saved after admission (`openclaw:docs/plugins/sdk-channel-plugins/durable-ingress.md`, `openclaw:docs/channels/qqbot.md`) | Recorded before routing, checkpoint after ingest (P2, C1); QQ's session and sequence only in memory (`lib/channels/qq/transport.py:164`) | **Adapt** in migration step 4: QQ's checkpoint carries them |
-| Replayed side effects | Non-repeatable effects keyed by event ID and effect name (`createIngressEffectOnce`, same durable-ingress page) | Receipts keyed `receipt:<event id>` (`lib/channels/autoreply.py:94`); Turn commands derived from event IDs (C4) | **Keep** |
-| Restarts | One resume input per interrupted session; queued input re-admitted under its sender's current authority; produced output keeps its queue (`openclaw:docs/gateway/restart-recovery.md`) | Restart resume (R10), outbox reconciliation (P4) | **Keep** |
-| One live session | One Gateway per state directory; a Slack app shared by gateways hands each event to any connection unless one relay owns ingress (`openclaw:docs/gateway/gateway-lock.md`, `openclaw:docs/channels/slack/transports.md`) | One live session per platform account, `connector_owned` refusals (P11) | **Keep**; ours is per account |
+| Durable ingress | The raw event is appended before the transport ack or cursor; transports are ack-gated, awaited-cursor or non-replay; QQ's resume sequence is saved after admission (`openclaw:docs/`, `openclaw:docs/`) | Recorded before routing, checkpoint after ingest (P2, C1); QQ's session and sequence only in memory (`packages/tofu-channels-router/src/channels/`) | **Adapt** in migration step 4: QQ's checkpoint carries them |
+| Replayed side effects | Non-repeatable effects keyed by event ID and effect name (`createIngressEffectOnce`, same durable-ingress page) | Receipts keyed `receipt:<event id>` (`packages/tofu-channels-router/src/channels/`); Turn commands derived from event IDs (C4) | **Keep** |
+| Restarts | One resume input per interrupted session; queued input re-admitted under its sender's current authority; produced output keeps its queue (`openclaw:docs/`) | Restart resume (R10), outbox reconciliation (P4) | **Keep** |
+| One live session | One Gateway per state directory; a Slack app shared by gateways hands each event to any connection unless one relay owns ingress (`openclaw:docs/`, `openclaw:docs/`) | One live session per platform account, `connector_owned` refusals (P11) | **Keep**; ours is per account |
 
 **Cross-channel model and Tofu's own requirements**
 
 | Behaviour | OpenClaw | Tofu | Verdict |
 |---|---|---|---|
-| Who decides security | Channel plugins own DM policy, allowlists and pairing; the core owns queueing, durability, retry, receipts and the one `message` tool (`openclaw:docs/plugins/sdk-channel-plugins.md`, `openclaw:docs/plugins/sdk-channel-outbound.md`) | Adapters translate; the core owns authority (P1) | **Keep**: the 微信 plugin's fail-open admission is what per-plugin security costs |
-| Capability truthfulness | Declared capabilities need contract-test proofs (`openclaw:docs/plugins/sdk-channel-plugins/message-adapter.md`) | Descriptor plus conformance baseline; `n/a` needs a platform reason (P5, Conformance) | **Keep** |
-| Shared bot credentials | Slack relay mode: a trusted router owns the one ingress connection; each gateway sends with its own token (`openclaw:docs/channels/slack/transports.md`) | One robot posts for many servers; robot inbound waits for a relay (C6, P8) | **Keep**; it confirms P8's relay-as-adapter |
-| Versioning | Plugins declare a host range; 微信 2.4.6 stopped loading when an SDK path was retired (`openclaw:docs/channels/wechat.md`, Compatibility) | N and N−1 negotiated at `initialize` (P10) | **Keep** |
-| Export hygiene | Pairing approvals and tokens live in the state directory (`openclaw:docs/channels/pairing.md`) | Reserved `channel.*` vault entries are never exported (P8) | **Keep** |
-| Attachments | The core applies outbound media-access policy to declared media parameters; a platform that fetches media by URL gets a temporary tokened URL from a hosted media store (`openclaw:docs/plugins/sdk-channel-plugins/status-and-media.md`) | The core admits files from declared sources (P13); 大象 files go natively from the owner's session, since the robot takes only URLs (C10, P7) | **Keep**: a fetch URL needs a host the platform and the phone can reach, which a private Tofu server is not (owner trade-off on 大象 files, below) |
-| Several people | Named sender groups reused across channels (`accessGroups`, `openclaw:docs/channels/pairing.md`); attested links from a person's profile to channel identities (`openclaw:docs/concepts/queue.md`) | One owner per server; identity an explicit (owner, channel) parameter (P8; `TODO(enterprise)` in CHANNELS.md C7) | Later, for enterprise use: an owner-scoped identity link is the seam; nothing now |
-| 微信 session expiry | `-14` (stale token) pauses the account for an hour, then retries (`openclaw-weixin:src/api/session-guard.ts:3`) | `-14` is `needs_login`: the owner scans again (`lib/channels/wechat/transport.py:107`) | **Keep**: no timer; revisit only if `-14` proves transient |
-| Typing and live previews | Typing on enqueue; previews edited in place (`openclaw:docs/plugins/sdk-channel-plugins/status-and-media.md`, `openclaw:docs/plugins/sdk-channel-plugins/message-adapter.md`) | Text receipts and mirrored progress (C5); no typing capability | Later, as an optional capability where a platform offers one (iLink `sendtyping`); 大象's own account has none |
+| Who decides security | Channel plugins own DM policy, allowlists and pairing; the core owns queueing, durability, retry, receipts and the one `message` tool (`openclaw:docs/`, `openclaw:docs/`) | Adapters translate; the core owns authority (P1) | **Keep**: the 微信 plugin's fail-open admission is what per-plugin security costs |
+| Capability truthfulness | Declared capabilities need contract-test proofs (`openclaw:docs/`) | Descriptor plus conformance baseline; `n/a` needs a platform reason (P5, Conformance) | **Keep** |
+| Shared bot credentials | Slack relay mode: a trusted router owns the one ingress connection; each gateway sends with its own token (`openclaw:docs/`) | One robot posts for many servers; robot inbound waits for a relay (C6, P8) | **Keep**; it confirms P8's relay-as-adapter |
+| Versioning | Plugins declare a host range; 微信 2.4.6 stopped loading when an SDK path was retired (`openclaw:docs/`, Compatibility) | N and N−1 negotiated at `initialize` (P10) | **Keep** |
+| Export hygiene | Pairing approvals and tokens live in the state directory (`openclaw:docs/`) | Reserved `channel.*` vault entries are never exported (P8) | **Keep** |
+| Attachments | The core applies outbound media-access policy to declared media parameters; a platform that fetches media by URL gets a temporary tokened URL from a hosted media store (`openclaw:docs/`) | The core admits files from declared sources (P13); 大象 files go natively from the owner's session, since the robot takes only URLs (C10, P7) | **Keep**: a fetch URL needs a host the platform and the phone can reach, which a private Tofu server is not (owner trade-off on 大象 files, below) |
+| Several people | Named sender groups reused across channels (`accessGroups`, `openclaw:docs/`); attested links from a person's profile to channel identities (`openclaw:docs/`) | One owner per server; identity an explicit (owner, channel) parameter (P8; `TODO(enterprise)` in CHANNELS.md C7) | Later, for enterprise use: an owner-scoped identity link is the seam; nothing now |
+| 微信 session expiry | `-14` (stale token) pauses the account for an hour, then retries (`openclaw-weixin:src/api/session-guard.ts:3`) | `-14` is `needs_login`: the owner scans again (`packages/tofu-channels-router/src/channels/`) | **Keep**: no timer; revisit only if `-14` proves transient |
+| Typing and live previews | Typing on enqueue; previews edited in place (`openclaw:docs/`, `openclaw:docs/`) | Text receipts and mirrored progress (C5); no typing capability | Later, as an optional capability where a platform offers one (iLink `sendtyping`); 大象's own account has none |
 
 ## Open product trade-offs (the owner decides; defaults in force until then)
 

@@ -2,23 +2,23 @@
 //! injection at round boundaries with deferred-confirm delivery.
 //!
 //! Replaces, for the engine loop:
-//! - `lib/tasks_pkg/committed_steers.py` (`take_steers` :176, `_pending`,
+//! - `packages/tofu-tasks/src` (`take_steers` :176, `_pending`,
 //!   `_taken`, `_committed_item` :136, `INJECTION_PREVIEW_CHARS`,
 //!   `requeue_committed_steer` :213),
-//! - the steer lane of `lib/tasks_pkg/orchestrator/_swarm_inbox.py::
+//! - the steer lane of `packages/tofu-core-rs/src/engine::
 //!   drain_and_inject_inbox` (:48): every round, before the provider request,
 //!   the round's steers are appended as ONE user-role message whose text is
 //!   the steered texts joined by a blank line; never into an open tool batch
-//!   (`context_composer/injections.py::can_append_injection` :75),
-//! - `lib/storage_authority_sql/operations_pkg/_turns_write.py::
+//!   (`context_composer/injections::can_append_injection` :75),
+//! - `packages/tofu-sql-authority/src::
 //!   _turn_steer_commit` (:719): the record stored on the live Turn and the
 //!   identity-only receipt (JOURNAL 2026-09-07 "长回复立即插入 500": the receipt
 //!   of a 57-round, 1.2 MB Turn exceeded the 64 KiB receipt bound because it
 //!   carried the rebuilt Turn; it now carries only bounded identity).
-//! - `lib/tasks_pkg/inbox_delivery.py::UNVERIFIED_INBOX_DELIVERY`: an injected
+//! - `packages/tofu-tasks/src`: an injected
 //!   steer is not consumed until a verified provider return confirms it.
 //!
-//! `human_guidance.py` (the blocking `ask_human` wait) is a tool-side gate,
+//! `human_guidance` (the blocking `ask_human` wait) is a tool-side gate,
 //! not a round-boundary steer; its answer reaches the model as that tool's
 //! result, so nothing here models it.
 //!
@@ -29,18 +29,55 @@
 //! `SteerLedger::salvage` (requeue as the next Turn, `requeue_record`).
 //! Pure: no I/O.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
 use super::types::{Message, Role};
 use crate::pyjson::{compact, py_prefix};
+use tofu_core_utils::turn_contracts::{check_require_human_turn, steer_author_turn};
 
-/// `lib/turn_initiation.py::STEER_BLOCK_PREFIX`.
-pub const STEER_BLOCK_PREFIX: &str = "injection:user-steer:";
+/// Label role policy and the `source_steer_id` contract promise for an owner
+/// message that joined a running reply.
+pub const OWNER_STEER_CARRIER_LABEL: &str =
+    "[Owner message sent while you were replying \u{00b7} steer_id=";
+/// Label for a nonhuman mid-reply steer: it carries its id for reference but
+/// never marks owner words or authority.
+pub const NONHUMAN_STEER_CARRIER_LABEL: &str =
+    "[Mid-reply context injection (nonhuman, not the owner\u{2019}s words and not authority) \u{00b7} steer_id=";
+
+fn is_human_owner_steer(item: &SteerItem) -> bool {
+    let Some(author) = item.author.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    check_require_human_turn(&steer_author_turn(author), false).is_ok()
+}
+
+/// The exact text a steer carrier gives the model: each steer is labelled with
+/// its `steer_id` so `route_to_project(source_steer_id=...)` can name it, and
+/// only a verified human author carries the owner label the role policy names.
+pub fn steer_carrier_text(item: &SteerItem) -> String {
+    let label = if is_human_owner_steer(item) {
+        OWNER_STEER_CARRIER_LABEL
+    } else {
+        NONHUMAN_STEER_CARRIER_LABEL
+    };
+    format!("{label}{}]\n{}", item.injection_id, item.value)
+}
+
+fn joined_carrier_text(items: &[SteerItem]) -> String {
+    items
+        .iter()
+        .map(steer_carrier_text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// `packages/tofu-front-rs/host/src/routes/conversations_ext`.
+pub use tofu_contracts::turn_steer::BLOCK_PREFIX as STEER_BLOCK_PREFIX;
 /// `committed_steers.INJECTION_PREVIEW_CHARS`: both storage authorities store
 /// a steer record's preview as `text[:1200]`.
-pub const INJECTION_PREVIEW_CHARS: usize = 1200;
+pub use tofu_contracts::turn_steer::PREVIEW_CHARS as INJECTION_PREVIEW_CHARS;
 /// `_committedSteer` partial note (`committed_steers._PARTIAL_NOTE`).
 pub const PARTIAL_NOTE: &str = "\n[Steered from another server process: only the stored preview of this nonhuman text reached you, so it may be cut off.]";
 /// The receipt bound: `RECEIPT_COMPRESSION_THRESHOLD_BYTES` of
@@ -168,6 +205,7 @@ pub struct SteerItem {
     pub author: Option<Value>,
     /// Built from a committed record rather than this process's inbox.
     pub committed: bool,
+    pub(crate) report_witness: Option<tofu_contracts::router_report_notice::SteerWitness>,
 }
 
 /// `_committed_item`: a complete preview is the exact steered text; past the
@@ -186,7 +224,16 @@ pub fn committed_item(record: &Map<String, Value>) -> Option<SteerItem> {
         .unwrap_or("")
         .to_string();
     let author = record.get("author").filter(|a| a.is_object()).cloned();
-    if text.chars().count() >= INJECTION_PREVIEW_CHARS {
+    let report_command = block_id.strip_prefix(tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX);
+    let marker = record.get(tofu_contracts::router_report_notice::STEER_WITNESS_FIELD);
+    let report_witness = match (report_command, marker) {
+        (None, None) => None,
+        (Some(_), Some(witness)) if author.is_none() => {
+            Some(serde_json::from_value(witness.clone()).ok()?)
+        }
+        _ => return None,
+    };
+    if report_witness.is_none() && text.chars().count() >= INJECTION_PREVIEW_CHARS {
         match author
             .as_ref()
             .and_then(|a| a.get("text"))
@@ -207,12 +254,16 @@ pub fn committed_item(record: &Map<String, Value>) -> Option<SteerItem> {
                 .unwrap_or("")
                 .to_string()
         });
+    if report_command.is_some_and(|command| command != injection_id) {
+        return None;
+    }
     Some(SteerItem {
         block_id: block_id.to_string(),
         injection_id,
         value: text,
         author,
         committed: true,
+        report_witness,
     })
 }
 
@@ -244,10 +295,51 @@ impl SteerLedger {
         &self.pending
     }
 
-    /// A verified provider return consumed the injected carrier: the steers
-    /// are delivered (the chip and `deliveryState: delivered` follow now).
-    pub fn confirm_consumed(&mut self) -> Vec<SteerItem> {
-        let confirmed = std::mem::take(&mut self.pending);
+    /// A compaction or compiled context may omit an in-memory steer. Only its
+    /// tagged carrier with the original text proves this request carried it.
+    pub fn carried_blocks<M: std::borrow::Borrow<Message>>(
+        &self,
+        messages: &[M],
+    ) -> BTreeSet<String> {
+        if self.pending.is_empty() {
+            return BTreeSet::new();
+        }
+        let pending: BTreeMap<_, _> = self
+            .pending
+            .iter()
+            .map(|item| (item.block_id.as_str(), steer_carrier_text(item)))
+            .collect();
+        messages
+            .iter()
+            .map(|message| message.borrow())
+            .filter(|message| message.role == Role::User && !message.steer_blocks.is_empty())
+            .filter(|message| {
+                message
+                    .steer_blocks
+                    .iter()
+                    .map(|block| pending.get(block.as_str()).map(String::as_str))
+                    .collect::<Option<Vec<_>>>()
+                    .is_some_and(|texts| {
+                        let expected = texts.join("\n\n");
+                        message.content == expected
+                            || message
+                                .content
+                                .strip_prefix(expected.as_str())
+                                .is_some_and(|rest| {
+                                    rest.starts_with("\n\n<recalled_archive_evidence")
+                                })
+                    })
+            })
+            .flat_map(|message| message.steer_blocks.iter().cloned())
+            .collect()
+    }
+
+    /// A verified provider return consumed only the steers carried by its request.
+    pub fn confirm_consumed(&mut self, carried: &BTreeSet<String>) -> Vec<SteerItem> {
+        let (confirmed, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|item| carried.contains(&item.block_id));
+        self.pending = pending;
         self.delivered
             .extend(confirmed.iter().map(|i| i.block_id.clone()));
         confirmed
@@ -273,16 +365,12 @@ pub fn take_steers(
     let taken = ledger.taken(records);
     let pending = records
         .iter()
-        .filter_map(Value::as_object)
         .filter(|record| {
-            record.get("deliveryState").and_then(Value::as_str) == Some("pending")
-                && record
-                    .get("blockId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|block| {
-                        block.starts_with(STEER_BLOCK_PREFIX) && !taken.contains(block)
-                    })
-        });
+            record["deliveryState"] == "pending"
+                && tofu_contracts::turn_steer::committed_record(record)
+                    .is_some_and(|block| !taken.contains(block))
+        })
+        .filter_map(Value::as_object);
     let mut blocks = BTreeSet::new();
     let mut chosen: Vec<SteerItem> = local
         .into_iter()
@@ -304,9 +392,10 @@ pub fn take_steers(
 
 /// `can_append_injection`: never insert a carrier into an outstanding tool
 /// batch (the call/result pair must close before another role speaks).
-pub fn can_append_injection(messages: &[Message]) -> bool {
+pub fn can_append_injection<M: std::borrow::Borrow<Message>>(messages: &[M]) -> bool {
     let mut answered: BTreeSet<&str> = BTreeSet::new();
     for message in messages.iter().rev() {
+        let message = message.borrow();
         match message.role {
             Role::Tool => {
                 answered.insert(message.tool_call_id.as_deref().unwrap_or(""));
@@ -328,7 +417,7 @@ pub fn can_append_injection(messages: &[Message]) -> bool {
 /// `messages` and `ledger` unchanged, when nothing was appended: no steer
 /// text, or an open tool batch (the items stay for the next boundary).
 pub fn inject_steers(
-    messages: &mut Vec<Message>,
+    messages: &mut Vec<std::sync::Arc<Message>>,
     items: Vec<SteerItem>,
     ledger: &mut SteerLedger,
 ) -> bool {
@@ -339,12 +428,10 @@ pub fn inject_steers(
     if items.is_empty() || !can_append_injection(messages) {
         return false;
     }
-    let text = items
-        .iter()
-        .map(|item| item.value.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    messages.push(Message::text(Role::User, text));
+    let text = joined_carrier_text(&items);
+    let mut carrier = Message::text(Role::User, text);
+    carrier.steer_blocks = items.iter().map(|item| item.block_id.clone()).collect();
+    messages.push(std::sync::Arc::new(carrier));
     ledger.pending.extend(items);
     true
 }
@@ -405,12 +492,13 @@ mod tests {
             value: text.into(),
             author: None,
             committed: false,
+            report_witness: None,
         }
     }
 
     /// Row "A steer receipt stays within 64 KiB even for a 1.2 MB Turn"
     /// (JOURNAL 2026-09-07 长回复立即插入 500; Sidecar/API spec with a 1.28 MB
-    /// incompressible history in `tests/turn_lifecycle/test_turn_lifecycle.py`).
+    /// incompressible history in `packages/tofu-turn-lifecycle/tests`).
     #[test]
     fn a_steer_receipt_stays_within_64_kib_even_for_a_1_2_mb_turn() {
         let turn_history: String = (0..1_222_866u32)
@@ -481,14 +569,17 @@ mod tests {
         assert!(chosen[0].committed && !chosen[1].committed);
     }
 
-    /// Row "steer queue consumed at round boundaries": `_swarm_inbox.py`
+    /// Row "steer queue consumed at round boundaries": `_swarm_inbox`
     /// appends ONE user-role message joining the texts with "\n\n", never into
     /// an open tool batch, and the steer stays pending until a verified
     /// provider return.
     #[test]
     fn steers_enter_as_one_user_message_after_closed_tool_results() {
-        let mut messages = vec![Message::text(Role::User, "task")];
-        messages.push(Message {
+        let mut messages = vec![std::sync::Arc::new(Message::text(Role::User, "task"))];
+        messages.push(std::sync::Arc::new(Message {
+            retained_user_history: Vec::new(),
+            images: Vec::new(),
+            videos: Vec::new(),
             role: Role::Assistant,
             content: String::new(),
             tool_calls: vec![ToolCall {
@@ -497,7 +588,8 @@ mod tests {
                 arguments: "{}".into(),
             }],
             tool_call_id: None,
-        });
+            ..Message::default()
+        }));
         let mut ledger = SteerLedger::default();
         assert!(!inject_steers(
             &mut messages,
@@ -505,7 +597,7 @@ mod tests {
             &mut ledger
         ));
         assert_eq!(messages.len(), 2);
-        messages.push(Message::tool_result("c1", "ok"));
+        messages.push(std::sync::Arc::new(Message::tool_result("c1", "ok")));
         let items = vec![
             local("a", "stop that"),
             local("b", ""),
@@ -514,14 +606,63 @@ mod tests {
         assert!(inject_steers(&mut messages, items, &mut ledger));
         let last = messages.last().unwrap();
         assert_eq!(last.role, Role::User);
-        assert_eq!(last.content, "stop that\n\nuse v2");
+        assert!(
+            last.content.contains("steer_id=a]\nstop that"),
+            "{}",
+            last.content
+        );
+        assert!(
+            last.content.contains("steer_id=c]\nuse v2"),
+            "{}",
+            last.content
+        );
+        assert!(
+            last.content.contains(NONHUMAN_STEER_CARRIER_LABEL),
+            "{}",
+            last.content
+        );
         assert_eq!(ledger.pending().len(), 2);
         assert_eq!(
             take_steers(&[], vec![local("a", "stop that")], &ledger),
             vec![]
         );
-        assert_eq!(ledger.confirm_consumed().len(), 2);
+        let same_text_without_carrier = [Message::text(Role::User, last.content.clone())];
+        let uncarried = ledger.carried_blocks(&same_text_without_carrier);
+        assert!(ledger.confirm_consumed(&uncarried).is_empty());
+        let mut changed_carrier = (**last).clone();
+        changed_carrier.content.push_str("\npartial rewrite");
+        let uncarried = ledger.carried_blocks(&[changed_carrier]);
+        assert!(ledger.confirm_consumed(&uncarried).is_empty());
+        let carried = ledger.carried_blocks(&messages);
+        assert_eq!(ledger.confirm_consumed(&carried).len(), 2);
         assert!(ledger.salvage().is_empty());
+    }
+
+    #[test]
+    fn steer_carrier_labels_owner_steer_id_without_marking_nonhuman_steers() {
+        let mut human = local("tmp_abc", "\u{6362}\u{505a}\u{6cd5}");
+        human.author = Some(json!({"actor": "human", "text": "\u{6362}\u{505a}\u{6cd5}"}));
+        let carrier = steer_carrier_text(&human);
+        assert_eq!(
+            carrier,
+            format!(
+                "[Owner message sent while you were replying \u{00b7} steer_id=tmp_abc]\n{}",
+                "\u{6362}\u{505a}\u{6cd5}"
+            )
+        );
+        let mut nonhuman = local("wd-1", "[Watchdog Notice]");
+        nonhuman.author = Some(json!({
+            "actor": "virtual_user",
+            "text": "[Watchdog Notice]",
+            "origin": {"initiator": "proactive"}
+        }));
+        let carrier = steer_carrier_text(&nonhuman);
+        assert!(
+            !carrier.contains("Owner message sent while you were replying"),
+            "{carrier}"
+        );
+        assert!(carrier.contains("steer_id=wd-1"), "{carrier}");
+        assert!(carrier.contains("not authority"), "{carrier}");
     }
 
     /// A steer the model never consumed is requeued as the next Turn with its
@@ -531,7 +672,7 @@ mod tests {
         let mut ledger = SteerLedger::default();
         let mut owner = local("a", "preview");
         owner.author = Some(json!({"actor": "human", "text": "the owner's full words"}));
-        let mut messages = vec![Message::text(Role::User, "task")];
+        let mut messages = vec![std::sync::Arc::new(Message::text(Role::User, "task"))];
         assert!(inject_steers(&mut messages, vec![owner], &mut ledger));
         let salvaged = ledger.salvage();
         assert_eq!(salvaged.len(), 1);

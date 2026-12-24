@@ -50,27 +50,27 @@ fn banned_rules() -> &'static [(Regex, &'static str)] {
     RULES.get_or_init(|| {
         vec![
             (
-                Regex::new(r"\bDate\.now\s*\(").unwrap(),
+                Regex::new(r"\bDate\.now\s*\(").expect("valid regex"),
                 "Date.now() (render-time clock)",
             ),
             (
-                Regex::new(r"\bperformance\.now\s*\(").unwrap(),
+                Regex::new(r"\bperformance\.now\s*\(").expect("valid regex"),
                 "performance.now() (render-time clock)",
             ),
             (
-                Regex::new(r"\bMath\.random\s*\(").unwrap(),
+                Regex::new(r"\bMath\.random\s*\(").expect("valid regex"),
                 "Math.random() (unseeded randomness)",
             ),
             (
-                Regex::new(r"repeat\s*:\s*-1").unwrap(),
+                Regex::new(r"repeat\s*:\s*-1").expect("valid regex"),
                 "repeat: -1 (infinite loop breaks seek)",
             ),
             (
-                Regex::new(r"\brequestAnimationFrame\s*\(").unwrap(),
+                Regex::new(r"\brequestAnimationFrame\s*\(").expect("valid regex"),
                 "requestAnimationFrame (frame-chained state)",
             ),
             (
-                Regex::new(r"\bsetInterval\s*\(").unwrap(),
+                Regex::new(r"\bsetInterval\s*\(").expect("valid regex"),
                 "setInterval (wall-clock state)",
             ),
         ]
@@ -572,4 +572,113 @@ pub fn verify_spec(
         );
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_scene_budget_and_storyboard_flag_clamping_gaps_overlaps_and_narration_overflow() {
+        let scenes = json!([
+            {
+                "id": "s1",
+                "start": 0.0,
+                "end": 12.0,
+                "text": "这是一段很长的口播内容用于测试超过场景预算的情况并且完全复制到了屏幕字幕里所以会触发预算报警",
+                "on_screen": "这是一段很长的口播内容用于测试超过场景预算的情况并且完全复制到了屏幕字幕里所以会触发预算报警"
+            },
+            {
+                "id": "s2",
+                "start": 13.0,
+                "end": 14.0,
+                "text": "这段口播需要超过三秒但画面只有一秒肯定撑爆时间轴",
+                "on_screen": "短标题"
+            }
+        ]);
+        let budget = check_scene_budget(&scenes, 1080, 1440, 12.0, 4.2, true);
+        let budget_joined = budget.join("\n");
+        assert!(
+            budget_joined.contains("saturated at the 12.0s ceiling"),
+            "{budget_joined}"
+        );
+        assert!(
+            budget_joined.contains("narration needs ~"),
+            "{budget_joined}"
+        );
+
+        let sb = check_storyboard(&scenes, [0.0, 15.0], 0.05);
+        let sb_joined = sb.join("\n");
+        assert!(sb_joined.contains("gap vs previous scene"), "{sb_joined}");
+        assert!(
+            sb_joined.contains("last scene ends at 14.000"),
+            "{sb_joined}"
+        );
+        assert!(
+            sb_joined.contains("scene durations sum to 13.000s"),
+            "{sb_joined}"
+        );
+    }
+
+    #[test]
+    fn check_composition_html_text_fidelity_and_ffprobe_verify_spec_enforce_determinism() {
+        let good_html = r#"<div data-composition-id="main" data-duration="4.5" data-width="1080" data-height="1920">
+            <style>.x { color: red; }</style>
+            <h1>模型提速 3 倍</h1>
+            <script>
+              /* Math.random() inside block comment is ignored */
+              const tl = gsap.timeline({ paused: true });
+              window.__timelines['main'] = tl;
+            </script>
+        </div>"#;
+        assert!(check_composition_html(good_html).is_empty());
+        assert_eq!(visible_text(good_html), vec!["模型提速 3 倍"]);
+
+        let bad_html = r#"<div data-composition-id="scene-1" data-duration="4">
+            <p>模型提速速 3 倍</p>
+            <script>
+              const tl = gsap.timeline({ repeat: -1 });
+              window.__timelines['other'] = tl;
+              const x = Date.now() + Math.random();
+            </script>
+        </div>"#;
+        let html_errs = check_composition_html(bad_html).join("\n");
+        assert!(
+            html_errs.contains("missing data-width / data-height"),
+            "{html_errs}"
+        );
+        assert!(
+            html_errs.contains("window.__timelines key must equal"),
+            "{html_errs}"
+        );
+        assert!(html_errs.contains("paused: true"), "{html_errs}");
+        assert!(html_errs.contains("Date.now()"), "{html_errs}");
+        assert!(html_errs.contains("Math.random()"), "{html_errs}");
+        assert!(html_errs.contains("repeat: -1"), "{html_errs}");
+
+        // Doubled CJK typo absent from scene source is caught.
+        let fidelity = check_text_fidelity(
+            bad_html,
+            &json!({"text": "模型提速 3 倍", "on_screen": "提速 3 倍"}),
+        );
+        assert_eq!(fidelity.len(), 1);
+        assert!(fidelity[0].contains("'速速'"), "{}", fidelity[0]);
+
+        // ffprobe JSON parsing + spec verification.
+        let ffprobe = r#"{
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1080, "height": 1920, "r_frame_rate": "30000/1001", "duration": "4.5"},
+                {"codec_type": "audio", "codec_name": "aac", "duration": "4.5"}
+            ]
+        }"#;
+        let probed = parse_ffprobe_json(ffprobe, false).expect("parsed probe");
+        assert_eq!(probed["width"], json!(1080));
+        assert_eq!(probed["has_audio"], json!(true));
+        let spec_errs = verify_spec(&probed, 1080, 1920, 30.0, 4.5, 0.2, true);
+        assert_eq!(spec_errs.len(), 1);
+        assert!(
+            spec_errs[0].contains("scene MP4 has an audio track"),
+            "{spec_errs:?}"
+        );
+    }
 }

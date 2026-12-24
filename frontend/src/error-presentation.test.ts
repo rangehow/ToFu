@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { createErrorEnvelopePresentation } from './error-presentation';
+import { ERROR_KIND_LABELS, createErrorEnvelopePresentation } from './error-presentation';
 import type { Translator } from './i18n';
+import en from './i18n/locales/en.json';
+import zh from './i18n/locales/zh.json';
 
 const translate = ((key: string) => key === 'err.k.internal.title'
   ? 'Internal error'
@@ -51,5 +53,34 @@ describe('subscription sign-in recovery', () => {
     const html = presentation.renderErrorEnvelope({kind: 'internal', message: 'Internal error',
       detail: 'TypeError: body conversion failed'});
     expect(html).not.toContain('error-block-signin-btn');
+  });
+});
+
+describe('delivery_unknown error kind presentation', () => {
+  it('labels delivery_unknown and never offers a replay or recovery action', () => {
+    expect(ERROR_KIND_LABELS.delivery_unknown).toBe('Delivery outcome unknown');
+    expect(presentation.errorEnvelopeKind({
+      kind: 'delivery_unknown', message: 'Response lost after delivery',
+    })).toBe('delivery_unknown');
+    expect(presentation.errorEnvelopeKindLabel({
+      kind: 'delivery_unknown', message: 'Response lost after delivery',
+    })).toBe('Delivery outcome unknown');
+    const html = presentation.renderErrorEnvelope({
+      kind: 'delivery_unknown',
+      severity: 'error',
+      retryable: false,
+      message: 'Response lost after delivery',
+      detail: 'provider_delivery_unknown: response head failed: unexpected EOF',
+    });
+    expect(html).not.toContain('_recoverOfflineConversations');
+    expect(html).not.toContain('data-tofu-action="retry"');
+  });
+
+  it('localizes the delivery_unknown chip, title and hint in both source locales', () => {
+    for (const locale of [en, zh] as Readonly<Record<string, string>>[]) {
+      expect(typeof locale['err.k.delivery_unknown.chip']).toBe('string');
+      expect(typeof locale['err.k.delivery_unknown.title']).toBe('string');
+      expect(typeof locale['err.k.delivery_unknown.hint']).toBe('string');
+    }
   });
 });

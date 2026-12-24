@@ -1,7 +1,34 @@
+import { safeDate } from '../../core/format';
 import { destroyPodcastRuntime } from './podcast-runtime';
 import { destroyVideoRuntime } from './video-runtime';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtml as escape } from '../../html-safety';
+import { clearLitContainer, html, nothing, repeat, safeLitRender, type TemplateResult } from './lit-render';
+import {
+  clearActiveProjectPaper,
+  getActiveProjectPaper,
+  openProjectInPaperMode,
+} from './project-bridge';
+import {
+  buildManuscriptContextText,
+  type PaperManuscriptOverview,
+  fetchPaperProjectsList,
+  fetchProjectPaperOverview,
+  getCachedPaperProjects,
+  getCachedProjectPaperOverview,
+  type PaperProjectSummary,
+} from './project-overview-client';
+import {
+  classifyProjectManuscripts,
+  formatManuscriptDisplay,
+  formatProjectSummaryTitle,
+} from './project-paper-presenter';
+import {
+  getSubmissionHubState,
+  loadSubmissionHub,
+  subscribeSubmissionHub,
+  type SubmissionPaperItem,
+} from './submission-hub-client';
 
 import {
   readBrowserStorage,
@@ -86,7 +113,8 @@ type PaperLibraryWindow = Window & {
   _paperParsedText?: string;
   _paperArxivId?: string;
   _paperQAHistory?: JsonObject[];
-  _paperQAAbort?: AbortController | null;
+  _destroyPaperQA?: () => void;
+  _destroyPaperPdfViewer?: () => void;
   _paperReportCache?: string;
   _paperReportMeta?: unknown;
   _paperReviewCache?: string;
@@ -103,6 +131,8 @@ type PaperLibraryWindow = Window & {
   _destroyFulltextRuntime?: () => void;
   _cancelPaperDeepenJobs?: () => void;
   _cancelPaperNotes?: () => void;
+  _setPaperMobileView?: (view: string) => void;
+  _cancelProjectPaperHandoff?: () => void;
   _switchPaperTab?: (tab: string) => void;
   _fetchArxivPaper?: (arxivId: string, entryId?: string) => Promise<unknown>;
   _loadPaperFolders?: typeof loadPaperFolders;
@@ -555,7 +585,9 @@ export function setActivePaperId(id?: string | null): void {
   const value = id || '';
   paperSelectionRevision += 1;
   const shared = state();
-  if (String(shared._activePaperId || '') !== value) {
+  // An empty library ID can also mean a different project manuscript.
+  if (!value || String(shared._activePaperId || '') !== value) {
+    shared._destroyPaperQA?.();
     destroyPodcastRuntime();
     destroyVideoRuntime();
     shared._destroyFulltextRuntime?.();
@@ -565,6 +597,36 @@ export function setActivePaperId(id?: string | null): void {
   shared._activePaperId = value;
   if (value) writeBrowserStorage(ACTIVE_KEY, value);
   else removeBrowserStorage(ACTIVE_KEY);
+}
+
+/** Project manuscripts share the empty library ID. A handoff, selection or
+ * refresh replaces the source, even if its ID or PDF path is unchanged. */
+export function bindProjectManuscript(ms: PaperManuscriptOverview | null): void {
+  openGeneration += 1;
+  const shared = state();
+  // A new compilation may replace the PDF at precisely the same project URL.
+  if (ms?.pdf_url || !ms) shared._destroyPaperPdfViewer?.();
+  shared._resetAllReportViews?.();
+  setActivePaperId('');
+  shared._paperQAHistory = [];
+  shared._paperReportCache = '';
+  shared._paperReviewCache = '';
+  const preset = (ms?.venue_hint || ms?.check_health.simulated_review?.venue || '').toLowerCase();
+  shared._paperReviewVenue = ['acl', 'emnlp', 'neurips', 'icml', 'iclr', 'cvpr', 'iccv', 'eccv', 'nlpcc', 'generic'].includes(preset)
+    ? preset : preset ? 'generic' : '';
+  shared._paperImages = [];
+  shared._paperArxivId = '';
+  shared._paperHash = '';
+  shared._paperFileName = ms
+    ? formatManuscriptDisplay(ms, getActiveProjectPaper()?.overview.project_name).title : '';
+  shared._paperPdfUrl = ms?.pdf_url || '';
+  shared._paperPdfFilename = ms?.pdf_rel_path || '';
+  shared._paperTotalPages = ms?.page_count || 0;
+  shared._paperParsedText = ms ? buildManuscriptContextText(ms) : '';
+  const qa = document.getElementById('paperQAMessages');
+  if (qa) clearLitContainer(qa);
+  shared._updatePaperTitles?.();
+  shared._renderPaperLibrary?.();
 }
 
 export function newPaperEntryId(): string {
@@ -629,7 +691,7 @@ export function createPaperEntry(
   if (explicitId) {
     const existing = shared._paperLibrary?.find((entry) => entry.id === explicitId);
     if (existing) {
-      existing.title = title || existing.title || 'Untitled Paper';
+      existing.title = title || existing.title || translate('paper.untitled', 'Untitled Paper');
       existing.pdfUrl = pdfUrl || '';
       existing.parsedText = parsedText || '';
       if (arxivId) existing.arxivId = arxivId;
@@ -642,7 +704,7 @@ export function createPaperEntry(
   }
   const entry: PaperEntry = {
     id: explicitId || newPaperEntryId(),
-    title: title || 'Untitled Paper',
+    title: title || translate('paper.untitled', 'Untitled Paper'),
     pdfUrl: pdfUrl || '',
     pdfFilename: '',
     arxivId: arxivId || '',
@@ -723,7 +785,356 @@ export function deletePaperEntry(id: string): void {
   shared._updatePaperTitles?.();
 }
 
+const expandedProjects = new Set<string>();
+let paperProjectsRefreshing = false;
+let projectSwitcherMode: 'ddl' | 'projects' = 'ddl';
+let submissionHubSubBound = false;
+
+function ensureSubmissionHubSubscribed(): void {
+  if (submissionHubSubBound) return;
+  submissionHubSubBound = true;
+  subscribeSubmissionHub(() => {
+    renderPaperLibrary();
+  });
+}
+
+function openDdlHubModal(initialSelection?: { kind: 'campaign'; id: string } | { kind: 'venue'; key: string } | { kind: 'all' }): void {
+  void import('../../surfaces/submission-hub').then(({ openSubmissionHubModal }) => {
+    openSubmissionHubModal({
+      initialSelection,
+      onOpenPaper: (paper: SubmissionPaperItem) => {
+        openProjectInPaperMode({
+          projectPath: paper.project_path,
+          projectId: paper.project_id,
+          manuscriptId: paper.manuscript_id,
+          page: paper.page_count > 0 ? 1 : null,
+          tab: 'overview',
+        });
+      },
+    });
+  }).catch((error: unknown) => {
+    console.warn('[Paper:Library] failed to open DDL hub:', error);
+  });
+}
+
+export async function loadPaperProjects(force = false): Promise<PaperProjectSummary[]> {
+  ensureSubmissionHubSubscribed();
+  if (force) {
+    paperProjectsRefreshing = true;
+    renderPaperLibrary();
+  }
+  try {
+    const [list] = await Promise.all([
+      fetchPaperProjectsList({ force }),
+      loadSubmissionHub(force),
+    ]);
+    return list;
+  } finally {
+    paperProjectsRefreshing = false;
+    renderPaperLibrary();
+  }
+}
+
+function toggleProjectPapersExpanded(proj: PaperProjectSummary): void {
+  if (expandedProjects.has(proj.project_id)) {
+    expandedProjects.delete(proj.project_id);
+    renderPaperLibrary();
+    return;
+  }
+  expandedProjects.add(proj.project_id);
+  renderPaperLibrary();
+  const cached = getCachedProjectPaperOverview(proj.project_path)
+    ?? getCachedProjectPaperOverview(proj.project_id);
+  if (!cached) {
+    void fetchProjectPaperOverview(proj.project_path || proj.project_id).then(() => {
+      if (expandedProjects.has(proj.project_id)) renderPaperLibrary();
+    }).catch((error: unknown) => {
+      console.warn('[Paper:Library] project overview load failed:', error);
+    });
+  }
+}
+
+function ddlGroupsTemplate(activeProjId: string, activeMsId: string): TemplateResult | typeof nothing {
+  const hub = getSubmissionHubState().data;
+  if (!hub) return nothing;
+  const campaigns = hub.campaigns.filter(c => !c.archived);
+  const groups = hub.smart_venue_groups;
+  if (!campaigns.length && !groups.length) return nothing;
+
+  const renderPaperButton = (paper: SubmissionPaperItem) => {
+    const selected = paper.project_id === activeProjId && paper.manuscript_id === activeMsId;
+    const subMeta = [
+      paper.project_name,
+      paper.page_count > 0 ? translate('paper.showcase.pagesCount', `${paper.page_count}p`, { count: paper.page_count }) : '',
+      paper.panel_score !== null ? `Panel ${paper.panel_score.toFixed(1)}` : '',
+    ].filter(Boolean).join(' · ');
+    return html`<button
+      type="button"
+      class=${`paper-proj-child${selected ? ' active' : ''}`}
+      data-manuscript-id=${paper.manuscript_id}
+      title=${`${paper.title} · ${paper.project_name}`}
+      @click=${() => openProjectInPaperMode({
+        projectPath: paper.project_path,
+        projectId: paper.project_id,
+        manuscriptId: paper.manuscript_id,
+        page: paper.page_count > 0 ? 1 : null,
+        tab: 'overview',
+      })}
+    >
+      <span class="paper-proj-dot" data-status=${paper.compile_status} data-verdict=${paper.verdict} aria-hidden="true"></span>
+      <span class="paper-proj-child-title">${paper.title}</span>
+      ${subMeta ? html`<span class="paper-proj-child-meta">${subMeta}</span>` : nothing}
+    </button>`;
+  };
+
+  return html`<div class="paper-ddl-list" data-paper-ddl-switcher="true">
+    ${campaigns.map(c => {
+      const progress = c.target_count ? `${c.collected_count}/${c.target_count}` : String(c.collected_count);
+      return html`<div class="paper-ddl-group">
+        <div class="paper-ddl-group-head">
+          <button
+            type="button"
+            class="paper-ddl-group-title-btn"
+            @click=${() => openDdlHubModal({ kind: 'campaign', id: c.id })}
+          >
+            <span class="paper-ddl-group-name">${c.title}</span>
+            <span class="paper-proj-switcher-count">${progress}</span>
+          </button>
+        </div>
+        <div class="paper-proj-children">
+          ${c.items.map(renderPaperButton)}
+        </div>
+      </div>`;
+    })}
+    ${groups.map(g => html`<div class="paper-ddl-group">
+      <div class="paper-ddl-group-head">
+        <button
+          type="button"
+          class="paper-ddl-group-title-btn"
+          @click=${() => openDdlHubModal({ kind: 'venue', key: g.key })}
+        >
+          <span class="paper-ddl-group-name">${g.key === 'unassigned' ? translate('paper.ddl.unassignedVenue', 'Unassigned Venue') : g.venue}</span>
+          <span class="paper-proj-switcher-count">${g.paper_count}</span>
+        </button>
+      </div>
+      <div class="paper-proj-children">
+        ${g.items.map(renderPaperButton)}
+      </div>
+    </div>`)}
+  </div>`;
+}
+
+function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
+  ensureSubmissionHubSubscribed();
+  const projects = getCachedPaperProjects() ?? [];
+  const hub = getSubmissionHubState().data;
+  const hasHubItems = Boolean(hub && (hub.campaigns.length > 0 || hub.all_papers.length > 0));
+  if (!projects.length && !hasHubItems) return nothing;
+  const activeState = getActiveProjectPaper();
+  const activeProjId = activeState?.overview.project_id ?? '';
+  const activeMsId = activeState?.manuscriptId ?? '';
+  const effectiveMode = projectSwitcherMode === 'ddl' && hasHubItems ? 'ddl' : 'projects';
+  const totalBadge = effectiveMode === 'ddl' && hub ? hub.all_papers.length : projects.length;
+  return html`<div class="paper-proj-switcher" data-paper-project-switcher="true">
+    <div class="paper-proj-switcher-head">
+      <span class="paper-proj-switcher-label">${translate('paper.projectSwitcher.title', 'Project Papers')}</span>
+      <span class="paper-proj-switcher-tools">
+        <span class="paper-proj-switcher-count">${totalBadge}</span>
+        <button
+          type="button"
+          class="paper-ddl-open-btn"
+          title=${translate('paper.ddl.hubTitle', 'DDL Submission Hub')}
+          @click=${() => openDdlHubModal()}
+        >${translate('paper.ddl.sidebarOpenHub', 'DDL Hub')}</button>
+        <button
+          type="button"
+          class=${`paper-proj-refresh-btn${paperProjectsRefreshing ? ' is-spinning' : ''}`}
+          title=${translate('paper.showcase.refresh', 'Refresh paper status')}
+          aria-label=${translate('paper.showcase.refresh', 'Refresh paper status')}
+          ?disabled=${paperProjectsRefreshing}
+          @click=${() => void loadPaperProjects(true)}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
+            <path d="M21 3v5h-5"></path>
+            <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
+            <path d="M3 21v-5h5"></path>
+          </svg>
+        </button>
+      </span>
+    </div>
+    ${hasHubItems
+      ? html`<div class="paper-ddl-seg" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="paper-ddl-seg-btn"
+            data-active=${String(effectiveMode === 'ddl')}
+            aria-selected=${String(effectiveMode === 'ddl')}
+            @click=${() => {
+              projectSwitcherMode = 'ddl';
+              renderPaperLibrary();
+            }}
+          >${translate('paper.ddl.modeByDdl', 'By DDL / Venue')}</button>
+          <button
+            type="button"
+            role="tab"
+            class="paper-ddl-seg-btn"
+            data-active=${String(effectiveMode === 'projects')}
+            aria-selected=${String(effectiveMode === 'projects')}
+            @click=${() => {
+              projectSwitcherMode = 'projects';
+              renderPaperLibrary();
+            }}
+          >${translate('paper.ddl.modeByProject', 'By Project')}</button>
+        </div>`
+      : nothing}
+    ${effectiveMode === 'ddl'
+      ? ddlGroupsTemplate(activeProjId, activeMsId)
+      : repeat(
+      projects,
+      (proj) => proj.project_id,
+      (proj) => {
+        const isActiveProj = proj.project_id === activeProjId;
+        const cachedOv = getCachedProjectPaperOverview(proj.project_path)
+          ?? getCachedProjectPaperOverview(proj.project_id);
+        const classified = cachedOv?.is_paper_project ? classifyProjectManuscripts(cachedOv) : null;
+        const summaryPapers = proj.papers ?? [];
+        const realCount = classified ? classified.papers.length : Math.max(summaryPapers.length, proj.manuscript_count);
+        const canExpand = realCount > 1 || proj.manuscript_count > 1;
+        const isExpanded = canExpand && (isActiveProj || expandedProjects.has(proj.project_id));
+        const isMultiPaper = realCount > 1;
+        const heading = isMultiPaper
+          ? { primary: proj.project_name || formatProjectSummaryTitle(proj).primary, secondary: '' }
+          : formatProjectSummaryTitle(proj);
+        const metaParts = [
+          heading.secondary,
+          (classified && classified.papers.length > 1) || summaryPapers.length > 1
+            ? translate('paper.showcase.papersCount', `${realCount} papers`, { count: realCount })
+            : !classified && proj.manuscript_count > 1
+              ? translate('paper.projectSwitcher.manuscriptsCount', `${proj.manuscript_count} manuscripts`, { count: proj.manuscript_count })
+              : '',
+          proj.venue_hint || '',
+          proj.page_count > 0 ? translate('paper.showcase.pagesCount', `${proj.page_count}p`, { count: proj.page_count }) : '',
+        ].filter(Boolean);
+        return html`<div class=${`paper-proj-group${isActiveProj ? ' active' : ''}${isExpanded ? ' is-expanded' : ''}`}>
+          <div class="paper-proj-row">
+            ${canExpand
+              ? html`<button
+                  type="button"
+                  class="paper-proj-caret-btn"
+                  aria-expanded=${String(isExpanded)}
+                  aria-label=${translate('paper.showcase.switchPaper', 'Switch paper')}
+                  @click=${(event: Event) => {
+                    event.stopPropagation();
+                    toggleProjectPapersExpanded(proj);
+                  }}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="9 6 15 12 9 18"></polyline>
+                  </svg>
+                </button>`
+              : nothing}
+            <button
+              type="button"
+              class=${`paper-proj-item${isActiveProj ? ' active' : ''}`}
+              data-project-id=${proj.project_id}
+              title=${`${heading.primary}${heading.secondary ? ` · ${heading.secondary}` : ''}`}
+              @click=${() => openProjectInPaperMode({
+                projectPath: proj.project_path,
+                projectId: proj.project_id,
+                manuscriptId: proj.manuscript_id,
+                page: proj.page_count > 0 ? 1 : null,
+                tab: 'overview',
+              })}
+            >
+              <span class="paper-proj-dot" data-status=${proj.compile_status} aria-hidden="true"></span>
+              <span class="paper-proj-info">
+                <span class="paper-proj-title">${heading.primary}</span>
+                ${metaParts.length ? html`<span class="paper-proj-meta">${metaParts.join(' · ')}</span>` : nothing}
+              </span>
+              ${proj.open_blocker_count > 0
+                ? html`<span class="paper-proj-blocker">${proj.open_blocker_count}</span>`
+                : nothing}
+            </button>
+          </div>
+          ${isExpanded && classified && classified.papers.length > 1
+            ? html`<div class="paper-proj-children">
+                ${repeat(
+                  classified.papers,
+                  (group) => group.primary.id,
+                  (group) => {
+                    const cand = group.primary;
+                    const display = formatManuscriptDisplay(cand, proj.project_name);
+                    const selected = isActiveProj && (cand.id === activeMsId || group.variants.some(v => v.id === activeMsId));
+                    const subMeta = [
+                      cand.submission_readiness?.venue || cand.venue_hint || '',
+                      cand.page_count > 0 ? translate('paper.showcase.pagesCount', `${cand.page_count}p`, { count: cand.page_count }) : '',
+                    ].filter(Boolean).join(' · ');
+                    return html`<button
+                      type="button"
+                      class=${`paper-proj-child${selected ? ' active' : ''}`}
+                      data-manuscript-id=${cand.id}
+                      title=${display.pathHint ? `${display.title} — ${display.pathHint}` : display.title}
+                      @click=${() => openProjectInPaperMode({
+                        projectPath: proj.project_path,
+                        projectId: proj.project_id,
+                        manuscriptId: cand.id,
+                        overview: cachedOv ?? undefined,
+                        page: cand.page_count > 0 ? 1 : null,
+                        tab: 'overview',
+                      })}
+                    >
+                      <span class="paper-proj-dot" data-status=${cand.compile_status} aria-hidden="true"></span>
+                      <span class="paper-proj-child-title">${display.title}</span>
+                      ${subMeta ? html`<span class="paper-proj-child-meta">${subMeta}</span>` : nothing}
+                    </button>`;
+                  },
+                )}
+              </div>`
+            : isExpanded && summaryPapers.length > 1
+              ? html`<div class="paper-proj-children">
+                  ${repeat(
+                    summaryPapers,
+                    (paper) => paper.id,
+                    (paper) => {
+                      const selected = isActiveProj && paper.id === activeMsId;
+                      const subMeta = [
+                        paper.target_venue || paper.venue_hint || '',
+                        paper.page_count > 0 ? translate('paper.showcase.pagesCount', `${paper.page_count}p`, { count: paper.page_count }) : '',
+                      ].filter(Boolean).join(' · ');
+                      return html`<button
+                        type="button"
+                        class=${`paper-proj-child${selected ? ' active' : ''}`}
+                        data-manuscript-id=${paper.id}
+                        title=${paper.title}
+                        @click=${() => openProjectInPaperMode({
+                          projectPath: proj.project_path,
+                          projectId: proj.project_id,
+                          manuscriptId: paper.id,
+                          page: paper.page_count > 0 ? 1 : null,
+                          tab: 'overview',
+                        })}
+                      >
+                        <span class="paper-proj-dot" data-status=${paper.compile_status} aria-hidden="true"></span>
+                        <span class="paper-proj-child-title">${paper.title}</span>
+                        ${subMeta ? html`<span class="paper-proj-child-meta">${subMeta}</span>` : nothing}
+                      </button>`;
+                    },
+                  )}
+                </div>`
+              : isExpanded && !classified
+                ? html`<div class="paper-proj-children"><span class="paper-proj-child-loading">${translate('common.loading', 'Loading…')}</span></div>`
+                : nothing}
+        </div>`;
+      },
+    )}
+  </div>`;
+}
+
 export async function openPaperEntry(entry: PaperEntry): Promise<void> {
+  globals()._cancelProjectPaperHandoff?.();
+  clearActiveProjectPaper();
   const generation = ++openGeneration;
   const previousActive = getActivePaperEntry();
   const hydrated = await hydratePaperEntry(entry);
@@ -733,13 +1144,11 @@ export async function openPaperEntry(entry: PaperEntry): Promise<void> {
   }
   const shared = state();
   if (previousActive?.id !== entry.id) void saveActivePaperState();
-  try { shared._paperQAAbort?.abort(); } catch { /* best-effort prior stream */ }
-  shared._paperQAAbort = null;
   shared._resetAllReportViews?.();
   setActivePaperId(entry.id);
   shared._paperPdfUrl = entry.pdfUrl || '';
   shared._paperPdfFilename = entry.pdfFilename || '';
-  shared._paperFileName = entry.title || 'Untitled';
+  shared._paperFileName = entry.title || translate('paper.untitled', 'Untitled Paper');
   shared._paperParsedText = entry.parsedText || '';
   shared._paperArxivId = entry.arxivId || '';
   shared._paperQAHistory = entry.qaHistory || [];
@@ -753,17 +1162,101 @@ export async function openPaperEntry(entry: PaperEntry): Promise<void> {
   shared._paperTotalPages = entry.pageCount || 0;
   const report = document.getElementById('paperReportContent');
   if (report) {
-    report.innerHTML = '<div class="paper-loading"><div class="paper-loading-spinner">'
-      + '</div><div>Loading…</div></div>';
+    safeLitRender(
+      html`<div class="paper-loading">
+        <div class="paper-loading-spinner"></div>
+        <div>${translate('paper.loadingReport', 'Loading…')}</div>
+      </div>`,
+      report,
+    );
   }
   const qa = document.getElementById('paperQAMessages');
-  if (qa) qa.innerHTML = '';
+  if (qa) clearLitContainer(qa);
   shared._updatePaperTitles?.();
   renderPaperLibrary();
   if (shared._paperPdfUrl) void shared._loadPaperPdf?.(shared._paperPdfUrl);
   else shared._showPaperLanding?.();
   shared._switchPaperTab?.(shared._paperActiveTab || 'qa');
   trimPaperDetailCache();
+}
+
+function paperFolderBarTemplate(): TemplateResult {
+  const label = translate('paper.newFolder', 'New folder');
+  return html`<div class="paper-folder-bar">
+    <button
+      type="button"
+      class="paper-folder-new-btn"
+      data-tofu-action="_promptNewPaperFolder()"
+      title=${label}
+    >
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+        <line x1="12" y1="10" x2="12" y2="16"></line>
+        <line x1="9" y1="13" x2="15" y2="13"></line>
+      </svg>
+      <span>${label}</span>
+    </button>
+  </div>`;
+}
+
+function paperLibItemTemplate(entry: PaperEntry): TemplateResult {
+  const active = entry.id === state()._activePaperId;
+  const recommended = isRecommendedEntry(entry);
+  const date = formatPaperDate(entry.createdAt);
+  const page = entry.pageCount ? `${entry.pageCount}p` : '';
+  const folderId = entry.folderId || '';
+  const folders = state()._paperFolders ?? [];
+  const reportSuffix = entry.hasReport ? ` · ${translate('paper.libraryReportBadge', 'report')}` : '';
+  return html`<div
+    class=${`paper-lib-item${active ? ' active' : ''}${recommended ? ' paper-lib-item-rec' : ''}`}
+    data-id=${entry.id}
+    @click=${() => onPaperLibClick(entry.id)}
+  >
+    <div class="paper-lib-item-icon">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+        <polyline points="14 2 14 8 20 8"></polyline>
+      </svg>
+    </div>
+    <div class="paper-lib-item-info">
+      <span class="paper-lib-item-title" title=${entry.title}>${entry.title}</span>
+      <span class="paper-lib-item-meta">
+        ${recommended
+          ? html`<span class="paper-lib-rec-badge">${translate('paper.recommended')}</span>${date}`
+          : `${date}${page ? ` · ${page}` : ''}${reportSuffix}`}
+      </span>
+    </div>
+    <select
+      class="paper-lib-item-folder"
+      title=${translate('paper.folderMoveTo', 'Move to folder')}
+      @click=${(event: Event) => event.stopPropagation()}
+      @change=${(event: Event) => {
+        event.stopPropagation();
+        assignPaperFolder(entry.id, (event.target as HTMLSelectElement).value);
+      }}
+    >
+      <option value="" ?selected=${!folderId}>${translate('paper.folderNone', 'No folder')}</option>
+      ${repeat(
+        folders,
+        (folder) => folder.id,
+        (folder) => html`<option value=${folder.id} ?selected=${folder.id === folderId}>${folder.name}</option>`,
+      )}
+    </select>
+    <button
+      type="button"
+      class="paper-lib-item-del"
+      title=${translate('paper.delete', 'Delete')}
+      @click=${(event: Event) => {
+        event.stopPropagation();
+        deletePaperEntry(entry.id);
+      }}
+    >
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <line x1="18" y1="6" x2="6" y2="18"></line>
+        <line x1="6" y1="6" x2="18" y2="18"></line>
+      </svg>
+    </button>
+  </div>`;
 }
 
 export function renderPaperLibrary(): void {
@@ -774,18 +1267,29 @@ export function renderPaperLibrary(): void {
   const count = document.getElementById('paperLibCount');
   if (count) count.textContent = String(papers.length || '');
   if (shared._paperLibraryLoading && papers.length === 0) {
-    list.innerHTML = '<div class="paper-lib-loading">'
-      + '<span class="paper-lib-loading-spinner"></span>'
-      + `<span>${escape(translate('paper.loadingLibrary'))}</span></div>`;
+    safeLitRender(
+      html`<div class="paper-lib-loading">
+        <span class="paper-lib-loading-spinner"></span>
+        <span>${translate('paper.loadingLibrary')}</span>
+      </div>`,
+      list,
+    );
     return;
   }
   if (papers.length === 0) {
-    list.innerHTML = paperFolderBarHTML()
-      + '<div class="paper-lib-empty">'
-      + '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.3"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
-      + `<span>${escape(translate('paper.noPapersYet'))}</span>`
-      + `<span class="paper-lib-empty-hint">${escape(translate('paper.noPapersHint'))}</span>`
-      + '</div>';
+    safeLitRender(
+      html`${projectPapersSwitcherTemplate()}
+        ${paperFolderBarTemplate()}
+        <div class="paper-lib-empty">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.3" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+          </svg>
+          <span>${translate('paper.noPapersYet')}</span>
+          <span class="paper-lib-empty-hint">${translate('paper.noPapersHint')}</span>
+        </div>`,
+      list,
+    );
     return;
   }
   if (shared._activePaperFolderId) {
@@ -793,16 +1297,21 @@ export function renderPaperLibrary(): void {
     const members = papers.filter(
       (entry) => (entry.folderId || '') === shared._activePaperFolderId,
     );
-    const body = members.length
-      ? members.map(paperLibItemHTML).join('')
-      : `<div class="paper-lib-empty"><span>${escape(
-        translate('paper.folderEmpty', 'No papers in this folder yet'),
-      )}</span></div>`;
-    list.innerHTML = '<div class="paper-folder-crumb" data-tofu-action="_setActivePaperFolder(null)">'
-      + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>'
-      + `<span>${escape(translate('paper.folderBackAll', '← All papers'))}</span>`
-      + `<span class="paper-folder-crumb-name">${escape(folder?.name || '')}</span>`
-      + `</div>${body}`;
+    safeLitRender(
+      html`<div class="paper-folder-crumb" @click=${() => setActivePaperFolder(null)}>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+          <span>${translate('paper.folderBackAll', '← All papers')}</span>
+          <span class="paper-folder-crumb-name">${folder?.name || ''}</span>
+        </div>
+        ${members.length
+          ? repeat(members, (entry) => entry.id, (entry) => paperLibItemTemplate(entry))
+          : html`<div class="paper-lib-empty">
+              <span>${translate('paper.folderEmpty', 'No papers in this folder yet')}</span>
+            </div>`}`,
+      list,
+    );
     return;
   }
   const folders = [...(shared._paperFolders ?? [])].sort((left, right) => (
@@ -822,27 +1331,77 @@ export function renderPaperLibrary(): void {
       unfiled.push(entry);
     }
   });
-  let html = paperFolderBarHTML();
-  folders.forEach((folder) => {
-    const members = byFolder[folder.id] ?? [];
-    const collapsed = isPaperFolderCollapsed(folder.id);
-    html += `<div class="paper-folder-group${collapsed ? ' collapsed' : ''}"`
-      + ` data-folder="${escape(folder.id)}">`
-      + `<div class="paper-folder-head" data-tofu-action="_togglePaperFolderCollapse('${folder.id}')">`
-      + '<svg class="paper-folder-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="9 6 15 12 9 18"/></svg>'
-      + '<svg class="paper-folder-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>'
-      + `<span class="paper-folder-name" title="${escape(folder.name)}">${escape(folder.name)}</span>`
-      + `<span class="paper-folder-count">${members.length}</span>`
-      + `<span class="paper-folder-open" title="${escape(translate('paper.folderOpen', 'Open folder'))}" data-tofu-action="event.stopPropagation();_setActivePaperFolder('${folder.id}')">`
-      + '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/><polyline points="12 5 19 12 12 19"/></svg></span>'
-      + `<span class="paper-folder-rename" title="${escape(translate('paper.folderRename', 'Rename'))}" data-tofu-action="event.stopPropagation();_renamePaperFolder('${folder.id}')">`
-      + '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></span>'
-      + `<span class="paper-folder-del" title="${escape(translate('paper.delete', 'Delete'))}" data-tofu-action="event.stopPropagation();_confirmDeletePaperFolder('${folder.id}')">`
-      + '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></span>'
-      + `</div><div class="paper-folder-body">${members.map(paperLibItemHTML).join('')}</div></div>`;
-  });
-  html += unfiled.map(paperLibItemHTML).join('');
-  list.innerHTML = html;
+  safeLitRender(
+    html`${projectPapersSwitcherTemplate()}
+      ${paperFolderBarTemplate()}
+      ${repeat(
+        folders,
+        (folder) => folder.id,
+        (folder) => {
+          const members = byFolder[folder.id] ?? [];
+          const collapsed = isPaperFolderCollapsed(folder.id);
+          return html`<div
+            class=${`paper-folder-group${collapsed ? ' collapsed' : ''}`}
+            data-folder=${folder.id}
+          >
+            <div class="paper-folder-head" @click=${() => togglePaperFolderCollapse(folder.id)}>
+              <svg class="paper-folder-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
+                <polyline points="9 6 15 12 9 18"></polyline>
+              </svg>
+              <svg class="paper-folder-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+              </svg>
+              <span class="paper-folder-name" title=${folder.name}>${folder.name}</span>
+              <span class="paper-folder-count">${members.length}</span>
+              <span
+                class="paper-folder-open"
+                title=${translate('paper.folderOpen', 'Open folder')}
+                @click=${(event: Event) => {
+                  event.stopPropagation();
+                  setActivePaperFolder(folder.id);
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <path d="M5 12h14"></path>
+                  <polyline points="12 5 19 12 12 19"></polyline>
+                </svg>
+              </span>
+              <span
+                class="paper-folder-rename"
+                title=${translate('paper.folderRename', 'Rename')}
+                @click=${(event: Event) => {
+                  event.stopPropagation();
+                  renamePaperFolder(folder.id);
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <path d="M12 20h9"></path>
+                  <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"></path>
+                </svg>
+              </span>
+              <span
+                class="paper-folder-del"
+                title=${translate('paper.delete', 'Delete')}
+                @click=${(event: Event) => {
+                  event.stopPropagation();
+                  confirmDeletePaperFolder(folder.id);
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18"></line>
+                  <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+              </span>
+            </div>
+            <div class="paper-folder-body">
+              ${repeat(members, (entry) => entry.id, (entry) => paperLibItemTemplate(entry))}
+            </div>
+          </div>`;
+        },
+      )}
+      ${repeat(unfiled, (entry) => entry.id, (entry) => paperLibItemTemplate(entry))}`,
+    list,
+  );
 }
 
 export function paperFolderBarHTML(): string {
@@ -860,7 +1419,7 @@ export function paperLibItemHTML(entry: PaperEntry): string {
   const page = entry.pageCount ? `${entry.pageCount}p` : '';
   const meta = recommended
     ? `<span class="paper-lib-rec-badge">${escape(translate('paper.recommended'))}</span>${date}`
-    : `${date}${page ? ` · ${page}` : ''}${entry.hasReport ? ' · report' : ''}`;
+    : `${date}${page ? ` · ${page}` : ''}${entry.hasReport ? ` · ${escape(translate('paper.libraryReportBadge', 'report'))}` : ''}`;
   const folderId = entry.folderId || '';
   let options = `<option value=""${folderId ? '' : ' selected'}>`
     + `${escape(translate('paper.folderNone', 'No folder'))}</option>`;
@@ -894,13 +1453,17 @@ export function onPaperLibClick(id: string): void {
 
 export function formatPaperDate(timestamp?: number): string {
   if (!timestamp) return '';
-  const date = new Date(timestamp);
+  const date = safeDate(timestamp);
+  if (!date) return '';
   const difference = Date.now() - date.getTime();
-  if (difference < 86400000) {
+  if (difference >= 0 && difference < 86400000) {
     return `${date.getHours().toString().padStart(2, '0')}:`
       + date.getMinutes().toString().padStart(2, '0');
   }
-  if (difference < 86400000 * 7) return `${Math.floor(difference / 86400000)}d ago`;
+  if (difference >= 0 && difference < 86400000 * 7) {
+    const days = Math.floor(difference / 86400000);
+    return translate('paper.daysAgo', `${days}d ago`, { count: days });
+  }
   return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 

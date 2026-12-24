@@ -1,7 +1,7 @@
-//! `operation_domains/archives.py`: compaction transcript archives
-//! (`operations_pkg/_archives.py`), durable model continuations
-//! (`_model_continuation.py`) and child invocation birth evidence
-//! (`_invocations.py`).
+//! `operation_domains/archives`: compaction transcript archives
+//! (`operations_pkg/_archives`), durable model continuations
+//! (`_model_continuation`) and child invocation birth evidence
+//! (`_invocations`).
 
 use serde_json::{json, Map, Value};
 
@@ -11,16 +11,15 @@ use super::conversations::support::{
 };
 use super::{register as add, OperationSpec, Registry};
 use crate::codec;
-use crate::error::{fail, OpResult};
+use crate::error::{fail, OpResult, StorageError};
 use crate::json::truthy;
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-mod continuation;
+pub(crate) mod continuation;
 mod invocations;
 mod task_result_codec;
-mod worker_process;
 
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
 const MAX_MESSAGES_BYTES: usize = 8 * 1024 * 1024;
@@ -150,7 +149,9 @@ fn metadata(row: &Row) -> OpResult<Map<String, Value>> {
         "resultStatus": receipt.get("status").filter(|value| truthy(value)).map(crate::json::python_str).unwrap_or_else(|| "legacy".into()),
         "resultStrategy": receipt.get("strategy").filter(|value| truthy(value)).map(crate::json::python_str).unwrap_or_default(),
     });
-    let Value::Object(map) = value else { unreachable!("metadata is an object") };
+    let Value::Object(map) = value else {
+        return Err(StorageError::new("database_integrity", "Archive metadata must be an object").into());
+    };
     Ok(map)
 }
 
@@ -336,11 +337,11 @@ fn archive_get_inner(session: &Session<'_>, payload: &Payload, selection: bool) 
     })
 }
 
-fn archive_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn archive_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     Ok(archive_get_inner(session, payload, false)?.unwrap_or(Value::Null))
 }
 
-/// `operations_pkg/_archives.py::resume_selection_inputs`.
+/// `operations_pkg/_archives::resume_selection_inputs`.
 pub(crate) fn resume_selection_inputs(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<Value> {
     let mut list_payload = Map::new();
     list_payload.insert("conversation_id".into(), Value::String(conversation_id.to_owned()));
@@ -385,6 +386,57 @@ pub(crate) fn resume_selection_inputs(session: &Session<'_>, conversation_id: &s
     } else {
         Ok(Value::Null)
     }
+}
+
+pub(super) fn finish_manual_compaction(
+    session: &Session<'_>,
+    user_id: i64,
+    conversation_id: &str,
+    archive_id: &str,
+    source_revision: i64,
+    archive: &Value,
+) -> OpResult<()> {
+    let Some(mut payload) = archive.as_object().cloned() else {
+        return protocol("Invalid manual archive result");
+    };
+    let receipt = &archive["receipt"];
+    if receipt["status"] != "completed"
+        || receipt["trigger"] != "manual"
+        || receipt["summary"]["complete"] != true
+        || receipt["summary"]["accepted"] != true
+    {
+        return protocol("Manual archive needs a complete accepted receipt");
+    }
+    if text(&payload, "summary", 200_000)?.trim().is_empty() {
+        return protocol("Invalid manual archive summary");
+    }
+    let Some(post) = archive["post_messages"].as_array().filter(|messages| !messages.is_empty()) else {
+        return protocol("Manual archive needs its post-compaction view");
+    };
+    let unavailable = "Manual archive does not match the pending conversation revision";
+    let Some(row) = session.fetch_one_for_update(
+        "SELECT trigger,receipt_json FROM storage_compaction_archives \
+         WHERE archive_id=? AND user_id=? AND conversation_id=? AND archive_scope=''",
+        &params![archive_id, user_id, conversation_id],
+    )?
+    else {
+        return fail("database_conflict", unavailable);
+    };
+    let pending = decoded_receipt(&row)?;
+    if row.text("trigger") != "manual"
+        || pending.get("status").and_then(Value::as_str) != Some("pending")
+        || pending.get("sourceConversationRevision").and_then(Value::as_i64) != Some(source_revision)
+    {
+        return fail("database_conflict", unavailable);
+    }
+    payload.insert("archive_id".to_owned(), json!(archive_id));
+    payload.insert("archive_scope".to_owned(), json!(""));
+    payload.insert("user_id".to_owned(), json!(user_id));
+    payload.insert("msgs_after".to_owned(), json!(post.len()));
+    if archive_update_summary(session, &payload)?["updated"] != true {
+        return fail("database_conflict", unavailable);
+    }
+    Ok(())
 }
 
 fn archive_update_summary(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

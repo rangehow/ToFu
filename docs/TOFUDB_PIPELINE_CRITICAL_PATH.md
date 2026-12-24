@@ -3,7 +3,7 @@
 Owner: `packages/tofu-db/src/turn_search_worker.rs`,
 `packages/tofu-db/src/listener.rs`,
 `packages/tofu-db/src/semantic_search_backfill.rs`,
-`benchmarks/conversation_concurrency.py` and `scripts/tofudb_profile_report.py`.
+benchmarks/ (retired to git history) and `scripts/`.
 Publication still depends on the existing source activation and WAL witness;
 benchmark interpretation depends on process identity and completed populations.
 
@@ -27,7 +27,7 @@ barrier metrics RPC remains inside this event interval. Existing phase names
 retain their historical meanings. That terminal snapshot is explicitly nonquiescent.
 The pipeline source witness includes both authority and concurrency harness files.
 
-Run `scripts/tofudb_profile_report.py REPORT.json --pipeline-window` only for
+Run `scripts/ REPORT.json --pipeline-window` only for
 profile-on attribution. It refuses missing/mismatched provenance, nonquiescent
 boundaries, sampling other than every request, dropped samples, decreasing or
 inconsistent counters and unmatched completed populations. Each endpoint must
@@ -48,8 +48,8 @@ latency in separate, profile-off matched arms with unchanged workload/recovery.
 A profiler trace with too few samples or missing native mappings likewise
 cannot establish CPU attribution, regardless of a successful workload run.
 
-**Verification:** `test_conversation_metric_boundaries.py` covers process changes
-and embedded same-process incarnations; `test_pipeline_profile_window.py` covers
+**Verification:** `test_conversation_metric_boundaries` covers process changes
+and embedded same-process incarnations; `test_pipeline_profile_window` covers
 multi-operation subtraction and refused evidence. Existing single-operation
 window/report and pipeline acceptance tests remain required. Four real strict
 application/embedded × phase/delta runs verified restart identity, boundary
@@ -290,7 +290,7 @@ would ignore settlement regressions. Continue targeting measured serial commit
 work while preserving fresh-head OCC, strict durability and recovery behavior.
 
 Reproduction evidence is retained locally under
-`data/benchmarks/tofudb-parallel-20261019/stream-tail/`: all eight raw reports,
+`data/benchmarks/`: all eight raw reports,
 per-process samples, original runner failure, continuation, diagnostic profile,
 focused test/build logs, source patch and both build manifests. `summary.json`
 binds these records and the interference window. Baseline native source is

@@ -67,7 +67,7 @@ pub struct Engine {
     blob_chunk_encoder: Arc<crate::blob::ChunkEncoder>,
     vfs: Arc<dyn Vfs>,
     state: ControlState,
-    history_manifest: Option<HistoryManifest>,
+    history_manifest: Option<Arc<HistoryManifest>>,
     payload_manifest: Option<PayloadManifest>,
     committed: Vec<CommittedTransaction>,
     rotation_read_batches: Vec<Arc<Vec<CommittedTransaction>>>,
@@ -281,7 +281,7 @@ impl BatchTransaction {
         let deferred =
             !self.block_payloads.is_empty() && carried_bytes <= MAX_CARRIED_PAYLOAD_BYTES;
         let envelope = TransactionEnvelope {
-            block_ids: block_ids.clone(),
+            block_ids,
             inline_payload: self.inline_payload,
             authority_state_update: None,
         };
@@ -296,6 +296,7 @@ impl BatchTransaction {
         } else {
             envelope.encode()?
         };
+        let block_ids = envelope.block_ids;
         let wal_encoded_bytes = encoded_envelope
             .len()
             .checked_add(WAL_RECORD_OVERHEAD_BYTES)
@@ -466,6 +467,23 @@ impl Drop for Engine {
                     &format!("Engine::drop CONTROL flush failed: {error}"),
                 );
             }
+        }
+        let mut priority_blocks = Vec::with_capacity(3);
+        if let Some(id) = self.state.history_manifest_block_id {
+            priority_blocks.push(id);
+        }
+        if let Some(id) = self
+            .history_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.payload_index_root_id)
+        {
+            priority_blocks.push(id);
+        }
+        if let Some(id) = self.state.authority_state_root.flatten() {
+            priority_blocks.push(id);
+        }
+        if !priority_blocks.is_empty() {
+            self.blocks.note_boot_priority_blocks(&priority_blocks);
         }
         if let Err(error) = self.blocks.save_read_hints() {
             crate::engine_log::warn(
@@ -767,29 +785,51 @@ impl Engine {
         profile.advance(Phase::RecoveryIds);
         check_cancelled()?;
         let mut recovery_ids = BTreeSet::new();
+        let mut history_recovery_ids = BTreeSet::new();
         let mut has_payload_references = false;
-        recovery_ids.extend(state.history_manifest_block_id);
-        recovery_ids.extend(state.authority_state_root.flatten());
-        for record in &recovery.records {
-            check_cancelled()?;
-            // Replay below remains the authority for malformed/ambiguous tails.
-            let Ok(envelope) = TransactionEnvelope::decode_skipping_carried(&record.payload) else {
-                break;
-            };
-            has_payload_references |= !envelope.block_ids.is_empty()
-                || matches!(envelope.authority_state_update, Some(Some(_)));
-            recovery_ids.extend(envelope.block_ids);
-            if let Some(Some(root)) = envelope.authority_state_update {
-                recovery_ids.insert(root);
+        // Without a selected catalog there are no packed or historical
+        // locations to resolve. Skip the entire envelope prepass and its
+        // ID indexes. Replay still verifies every carried hash, checks
+        // identifier-only references and records loose sync obligations.
+        let has_catalog =
+            state.payload_manifest_block_id.is_some() || state.history_manifest_block_id.is_some();
+        if has_catalog {
+            recovery_ids.extend(state.history_manifest_block_id);
+            recovery_ids.extend(state.authority_state_root.flatten());
+            history_recovery_ids.extend(state.history_manifest_block_id);
+            history_recovery_ids.extend(state.authority_state_root.flatten());
+            for record in &recovery.records {
+                check_cancelled()?;
+                // Replay below remains the authority for malformed/ambiguous tails.
+                let visit = |id, is_carried_or_root| {
+                    has_payload_references = true;
+                    recovery_ids.insert(id);
+                    if is_carried_or_root {
+                        history_recovery_ids.insert(id);
+                    }
+                };
+                if TransactionEnvelope::visit_recovery_ids(&record.payload, visit).is_err() {
+                    break;
+                }
             }
         }
         profile.set_work(Work::SelectedRecoveryIds, recovery_ids.len() as u64);
         profile.advance(Phase::PackedLookup);
         check_cancelled()?;
-        let mut carried_recovery = if !has_payload_references {
+        let mut carried_recovery = if !has_catalog && !recovery.records.is_empty() {
+            crate::block::CarriedRecoveryLookup::without_catalog()
+        } else if !has_payload_references {
             // Inline-only WAL deltas need the same verified root point reads
             // as an empty window. Unrelated packed history must not tax open.
             Default::default()
+        } else if state.payload_manifest_block_id.is_some_and(|manifest_id| {
+            blocks.recovery_witness_matches(manifest_id, state.durable_sequence)
+        }) {
+            // The last catalog publication witnessed exactly the catalog
+            // CONTROL still names: presence was proven at commit time, so
+            // reopen skips the catalog-wide index pass entirely and
+            // restages carried payloads from the WAL (lever 2).
+            blocks.prepare_witnessed_carried_recovery(recovery_ids)
         } else {
             blocks.prepare_carried_recovery_until(recovery_ids, should_stop)?
         };
@@ -809,11 +849,11 @@ impl Engine {
                         "CONTROL checkpoint does not match history manifest",
                     ));
                 }
-                Some(manifest)
+                Some(Arc::new(manifest))
             }
             None => None,
         };
-        if let Some(manifest) = &history_manifest {
+        if let Some(manifest) = history_manifest.as_deref() {
             let routing = manifest
                 .payload_index_root_id
                 .map(|id| {
@@ -824,25 +864,45 @@ impl Engine {
                 .transpose()?;
             blocks.install_history_payload_catalog(manifest, routing)?;
         }
-        blocks.prepare_history_recovery_until(&mut carried_recovery, should_stop)?;
+        if carried_recovery.is_witnessed() {
+            blocks.prepare_history_recovery_for_ids_until(
+                &mut carried_recovery,
+                history_recovery_ids.into_iter(),
+                should_stop,
+            )?;
+        } else {
+            blocks.prepare_history_recovery_until(&mut carried_recovery, should_stop)?;
+        }
 
         profile.advance(Phase::PayloadReplay);
         check_cancelled()?;
         let mut keep_records = recovery.records.len();
         let mut committed = Vec::with_capacity(recovery.records.len());
+        let mut carried_ranges: Vec<Option<(usize, usize)>> = Vec::new();
         for (index, record) in recovery.records.iter_mut().enumerate() {
             check_cancelled()?;
-            let (envelope, carried, authority_state_carried) =
-                TransactionEnvelope::decode_with_carried(&record.payload)?;
+            let (envelope, authority_state_carried) =
+                TransactionEnvelope::decode_with_carried_ranges(
+                    &record.payload,
+                    &mut carried_ranges,
+                )?;
+            // Only a catalogued, unconfirmed record can need a rollback in
+            // the shared pending set. Loose replay owns its own undo list.
+            let stage_before = if has_catalog && record.sequence > state.durable_sequence {
+                Some(blocks.recovery_stage_sequence()?)
+            } else {
+                None
+            };
             let mut truncate_here = false;
             for (slot, block_id) in envelope.block_ids.iter().enumerate() {
                 check_cancelled()?;
-                match carried.get(slot).and_then(Option::as_ref) {
+                match carried_ranges.get(slot).and_then(|slot| *slot) {
                     // Reuse a byte-verified published segment copy; otherwise
                     // stage the carried payload without probing loose files.
                     // Restaging an already packed copy would create another
                     // segment on every read-only daemon reopen.
-                    Some(payload) => {
+                    Some((start, end)) => {
+                        let payload = &record.payload[start..end];
                         let restored =
                             blocks.restore_carried_with_lookup(payload, &mut carried_recovery)?;
                         if restored != *block_id {
@@ -852,8 +912,19 @@ impl Engine {
                             ));
                         }
                     }
-                    None => match blocks.get_for_recovery(*block_id, &carried_recovery) {
-                        Ok(_) => {}
+                    None if record.sequence <= state.durable_sequence
+                        && carried_recovery.witnessed_present(*block_id) =>
+                    {
+                        // The recovery witness matched CONTROL's manifest:
+                        // this reference's presence was proven when its
+                        // transaction committed against that catalog, and
+                        // later byte reads still verify through the
+                        // ordinary paths (recovery_witness.rs). A valid
+                        // frame beyond CONTROL still needs a real lookup
+                        // before recovery can publish it as durable.
+                    }
+                    None => match blocks.verify_wal_reference(*block_id, &mut carried_recovery) {
+                        Ok(()) => {}
                         Err(error)
                             if error.kind() == io::ErrorKind::NotFound
                                 || error.kind() == io::ErrorKind::InvalidData =>
@@ -881,13 +952,17 @@ impl Engine {
                 }
             }
             if truncate_here {
+                if let Some(before) = stage_before {
+                    blocks.discard_recovery_record(before, &envelope.block_ids)?;
+                }
                 break;
             }
             if let Some(Some(root)) = envelope.authority_state_update {
-                match authority_state_carried.as_ref() {
+                match authority_state_carried {
                     // Same catalog-aware recovery as ordinary block slots;
                     // loose-file reads stay off the carried recovery path.
-                    Some(payload) => {
+                    Some((start, end)) => {
+                        let payload = &record.payload[start..end];
                         let restored =
                             blocks.restore_carried_with_lookup(payload, &mut carried_recovery)?;
                         if restored != root {
@@ -897,14 +972,17 @@ impl Engine {
                             ));
                         }
                     }
-                    None => match blocks.get_for_recovery(root, &carried_recovery) {
-                        Ok(_) => {}
+                    None => match blocks.verify_wal_reference(root, &mut carried_recovery) {
+                        Ok(()) => {}
                         Err(error)
                             if error.kind() == io::ErrorKind::NotFound
                                 || error.kind() == io::ErrorKind::InvalidData =>
                         {
                             if record.sequence > state.durable_sequence {
                                 keep_records = index;
+                                if let Some(before) = stage_before {
+                                    blocks.discard_recovery_record(before, &envelope.block_ids)?;
+                                }
                                 break;
                             }
                             return Err(io::Error::new(
@@ -918,14 +996,15 @@ impl Engine {
                         Err(error) => return Err(error),
                     },
                 }
-                blocks.stage_pending_sync_for_recovery(root, &carried_recovery)?;
             }
             // Every replayed loose file may predate the last power event, so
             // the next checkpoint re-fsyncs all of them before its CONTROL
             // publication can retire these WAL records.
-            for block_id in &envelope.block_ids {
-                blocks.stage_pending_sync_for_recovery(*block_id, &carried_recovery)?;
-            }
+            blocks.admit_recovery_references(
+                &envelope.block_ids,
+                envelope.authority_state_update.flatten(),
+                &mut carried_recovery,
+            )?;
             committed.push(CommittedTransaction {
                 sequence: record.sequence,
                 record_hash: record.record_hash,
@@ -936,7 +1015,7 @@ impl Engine {
                 encoded_envelope: std::mem::take(&mut record.payload),
             });
         }
-        drop(carried_recovery);
+        blocks.finish_carried_recovery(carried_recovery)?;
         profile.set_work(Work::ReplayedTransactions, committed.len() as u64);
         profile.advance(Phase::WitnessPublish);
         check_cancelled()?;
@@ -1024,6 +1103,8 @@ impl Engine {
             };
             control.publish(&next)?;
             state = next;
+        } else {
+            control.confirm_rotation_on_reopen(data_dir, vfs.as_ref(), &state)?;
         }
         profile.advance(Phase::RuntimeInit);
         check_cancelled()?;
@@ -1088,7 +1169,7 @@ impl Engine {
             engine.unstaged_history_bytes =
                 engine.committed.iter().map(transaction_history_bytes).sum();
             engine.rotation_in_flight = true;
-            let snapshot = match engine.prepare_rotation_checkpoint_inner()? {
+            let snapshot = match engine.prepare_rotation_checkpoint_inner(None)? {
                 RotationCheckpointPreparation::Ready(snapshot) => snapshot,
                 _ => {
                     return Err(io::Error::other(
@@ -1165,7 +1246,13 @@ impl Engine {
             .control
             .lock()
             .map_err(|_| io::Error::other("tofu-db CONTROL lock is poisoned"))
-            .and_then(|mut control| control.publish(next));
+            .and_then(|mut control| {
+                if next.checkpoint_sequence > self.state.checkpoint_sequence {
+                    control.publish_checkpoint(next, &self.state)
+                } else {
+                    control.publish(next)
+                }
+            });
         if let Err(error) = publish_result {
             // A failed CONTROL write or fsync can have reached stable storage even
             // when the caller observes an error. The in-memory generation must not
@@ -1335,10 +1422,9 @@ impl Engine {
     }
 
     /// Deferred commits advance the in-memory durable point without a CONTROL
-    /// publication. Structural transitions (WAL rotation, manifest changes)
-    /// must first catch the published durable point up in a standalone
-    /// ordinary publication so every CONTROL transition stays explicable
-    /// under the slot state-machine rules.
+    /// publication. Catalog maintenance first catches up in a standalone
+    /// ordinary publication. A checkpoint has an exact, WAL-synchronized
+    /// predecessor and folds that logical advancement into its final slot.
     fn flush_dirty_control(&mut self, staging: ControlStaging) -> io::Result<()> {
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_FLUSH_DIRTY);
         if !self.control_dirty {
@@ -1472,7 +1558,6 @@ impl Engine {
         let sequence = self.state.durable_sequence.checked_add(1).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "transaction sequence overflow")
         })?;
-        crate::fsync_stats::note_wal_append();
         let root_hash = {
             let _wal_timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_WAL);
             match self.wal.append(sequence, self.state.root_hash, &envelope) {
@@ -1542,13 +1627,12 @@ impl Engine {
             .cloned()
             .map(BatchTransaction::prepare)
             .collect::<io::Result<Vec<_>>>()?;
-        let prepared_references = prepared.iter().collect::<Vec<_>>();
-        self.commit_prepared_batch(&prepared_references)
+        self.commit_prepared_batch(prepared)
     }
 
     pub(crate) fn commit_prepared_batch(
         &mut self,
-        transactions: &[&PreparedBatchTransaction],
+        transactions: Vec<PreparedBatchTransaction>,
     ) -> io::Result<Vec<CommitResult>> {
         self.require_write_admission()?;
         if transactions.is_empty() || transactions.len() > MAX_GROUP_TRANSACTIONS {
@@ -1559,7 +1643,7 @@ impl Engine {
         }
 
         let mut logical_payload_bytes = 0_usize;
-        for transaction in transactions {
+        for transaction in &transactions {
             logical_payload_bytes = logical_payload_bytes
                 .checked_add(transaction.logical_payload_bytes())
                 .ok_or_else(|| {
@@ -1589,12 +1673,18 @@ impl Engine {
             .sum();
         self.prepare_append_maintenance(needs_rotation, must_rotate, upcoming_wal_bytes)?;
 
-        for transaction in transactions {
-            for payload in &transaction.block_payloads {
+        for transaction in &transactions {
+            // Preparation already hashed each payload into `block_ids`;
+            // staging reuses those identities instead of re-hashing.
+            for (id, payload) in transaction
+                .block_ids
+                .iter()
+                .zip(&transaction.block_payloads)
+            {
                 if transaction.deferred {
-                    self.blocks.put_deferred(payload)?;
+                    self.blocks.put_deferred_with_id(*id, payload)?;
                 } else {
-                    self.blocks.put(payload)?;
+                    self.blocks.put_with_id(*id, payload)?;
                 }
             }
         }
@@ -1602,14 +1692,19 @@ impl Engine {
         let first_sequence = self.state.durable_sequence.checked_add(1).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "transaction sequence overflow")
         })?;
-        let authority_state_root = transactions.iter().try_fold(
-            self.state.authority_state_root,
-            |current, transaction| {
-                let envelope =
-                    TransactionEnvelope::decode_skipping_carried(&transaction.encoded_envelope)?;
-                Ok::<_, io::Error>(envelope.authority_state_update.map(Some).unwrap_or(current))
-            },
-        )?;
+        // Decode each envelope once: the same pass folds the authority
+        // state root now and feeds `record_committed` after the append.
+        let mut authority_state_root = self.state.authority_state_root;
+        let mut envelopes = Vec::with_capacity(transactions.len());
+        for transaction in transactions.iter() {
+            let envelope =
+                TransactionEnvelope::decode_skipping_carried(&transaction.encoded_envelope)?;
+            authority_state_root = envelope
+                .authority_state_update
+                .map(Some)
+                .unwrap_or(authority_state_root);
+            envelopes.push(envelope);
+        }
         let hashes =
             match self
                 .wal
@@ -1642,19 +1737,22 @@ impl Engine {
             sealed_log: self.state.sealed_log.clone(),
         };
         let mut results = Vec::with_capacity(transactions.len());
-        for (index, (transaction, record_hash)) in transactions.iter().zip(hashes).enumerate() {
+        for (index, ((transaction, record_hash), envelope)) in transactions
+            .into_iter()
+            .zip(hashes)
+            .zip(envelopes)
+            .enumerate()
+        {
             let sequence = first_sequence + index as u64;
-            let envelope =
-                TransactionEnvelope::decode_skipping_carried(&transaction.encoded_envelope)?;
             self.record_committed(CommittedTransaction {
                 sequence,
                 record_hash,
                 envelope,
-                encoded_envelope: transaction.encoded_envelope.clone(),
+                encoded_envelope: transaction.encoded_envelope,
             });
             results.push(CommitResult {
                 sequence,
-                block_ids: transaction.block_ids.clone(),
+                block_ids: transaction.block_ids,
             });
         }
         self.state = next;
@@ -1679,6 +1777,11 @@ impl Engine {
     pub(crate) fn read_block_shared(&self, block_id: BlockId) -> io::Result<Arc<Vec<u8>>> {
         self.require_usable_authority()?;
         self.blocks.get_shared(block_id)
+    }
+
+    /// Evict a decoded entity page's redundant raw copy from `BlockPayloadCache`.
+    pub(crate) fn evict_cached_block(&self, block_id: BlockId) {
+        self.blocks.evict_cached_block(block_id);
     }
 
     pub fn write_block(&self, payload: &[u8]) -> io::Result<BlockId> {
@@ -1718,6 +1821,15 @@ impl Engine {
     /// copy-on-write page and root-directory paths). Skips the durable dedup
     /// probe; see `BlockStore::put_deferred_fresh`.
     /// Captured immutable fresh pages retain ordinary admission and WAL staging.
+    pub(crate) fn write_block_prepared(
+        &self,
+        payload: &crate::block::PreparedBlockPayload,
+    ) -> io::Result<BlockId> {
+        self.require_write_admission()?;
+        let (id, _) = self.blocks.put_deferred_prepared(payload)?;
+        Ok(id)
+    }
+
     pub(crate) fn write_block_fresh_prepared(
         &self,
         payload: &crate::block::PreparedBlockPayload,
@@ -1798,6 +1910,88 @@ impl Engine {
         self.blocks.flush_pending_references(&references)
     }
 
+    /// Window-local liveness at materialization (R5-SP stage 2): drops staged
+    /// payloads that only superseded page versions of this window's committed
+    /// transactions reach, so the checkpoint that retires the window
+    /// materializes what its final roots reach rather than every version the
+    /// window ever staged. Returns the dropped block count.
+    ///
+    /// Conservative and crash-safe: only IDs an active committed transaction's
+    /// envelope names are candidates, so a staged page from an uncommitted
+    /// prepared commit or a foreign raw writer always materializes; engine
+    /// metadata roots (payload/history manifests and their segments) are never
+    /// candidates; and a walk failure drops nothing. Dropped bytes stay carried
+    /// by the WAL frame of the transaction that staged them and by the history
+    /// segment that retires it, exactly like the superseded pages the online
+    /// collector reclaims after publication.
+    pub(crate) fn drop_superseded_staged_payloads(&mut self) -> io::Result<usize> {
+        let Some(Some(authority_state_root)) = self.state.authority_state_root else {
+            return Ok(0);
+        };
+        let (payloads, _) = self.blocks.pending_checkpoint_snapshot()?;
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+        let staged: BTreeSet<BlockId> = payloads.into_iter().map(|(id, _)| id).collect();
+        let mut protected: BTreeSet<BlockId> = BTreeSet::new();
+        protected.extend(self.state.payload_manifest_block_id);
+        protected.extend(self.state.history_manifest_block_id);
+        protected.extend(
+            self.staged_history
+                .iter()
+                .map(|reference| reference.block_id),
+        );
+        protected.extend(
+            self.staged_history
+                .iter()
+                .filter_map(|reference| reference.payload_index_block_id),
+        );
+        if let Some(manifest) = self.history_manifest.as_ref() {
+            for reference in &manifest.segments {
+                protected.insert(reference.block_id);
+                protected.extend(reference.payload_index_block_id);
+            }
+        }
+        let mut candidates: BTreeSet<BlockId> = self
+            .committed
+            .iter()
+            .flat_map(|transaction| {
+                transaction
+                    .envelope
+                    .block_ids
+                    .iter()
+                    .copied()
+                    .chain(transaction.envelope.authority_state_update.flatten())
+            })
+            .filter(|id| staged.contains(id) && !protected.contains(id))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let live = std::cell::RefCell::new(BTreeSet::<BlockId>::new());
+        let stopped = || Ok(());
+        let reader = self.blocks.traversal_reader(stopped)?;
+        crate::authority_gc_online::visit_live_graph_blocks(
+            &[Some(authority_state_root)],
+            &reader,
+            &stopped,
+            &|block_id| {
+                if candidates.contains(&block_id) {
+                    live.borrow_mut().insert(block_id);
+                }
+                Ok(())
+            },
+        )?;
+        let mut live = live.into_inner();
+        // The walk itself is the only proof a staged ID is unreachable.
+        candidates.retain(|id| !live.remove(id));
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        self.blocks.retire_staged_payloads(&candidates)?;
+        Ok(candidates.len())
+    }
+
     /// Materializes pending staged blocks before WAL retirement. Sorted blocks
     /// across hash shards share bounded segments, rather than one file per shard.
     /// The extended catalog is durable before staged copies are retired. A full
@@ -1834,16 +2028,68 @@ impl Engine {
         }
     }
 
+    fn confirm_deduplicated_staged_blocks(
+        &self,
+        deduplicated: &std::collections::BTreeMap<BlockId, Uuid>,
+    ) -> BTreeSet<BlockId> {
+        if deduplicated.is_empty() {
+            return BTreeSet::new();
+        }
+        let Some(manifest) = self.payload_manifest.as_ref() else {
+            return BTreeSet::new();
+        };
+        let installed: std::collections::HashSet<Uuid> = manifest
+            .segments
+            .iter()
+            .map(|reference| reference.segment_id)
+            .collect();
+        let mut confirmed = BTreeSet::new();
+        for (&id, &segment_id) in deduplicated {
+            if installed.contains(&segment_id) {
+                // Record under `&mut Engine` before retiring the staged copy so
+                // no later online-GC reclaim or consolidation can drop `id`
+                // from `segment_id`.
+                self.blocks.note_relink(id);
+                confirmed.insert(id);
+            }
+        }
+        confirmed
+    }
+
+    fn retire_confirmed_deduplicated_blocks(
+        &mut self,
+        confirmed: &BTreeSet<BlockId>,
+        catalog_just_stabilized: bool,
+    ) -> io::Result<()> {
+        if confirmed.is_empty() {
+            return Ok(());
+        }
+        if !catalog_just_stabilized
+            && !self
+                .control_slots_name_only_payload_manifest(self.state.payload_manifest_block_id)?
+        {
+            self.stabilize_control_slots()?;
+        }
+        self.blocks.retire_staged_payloads(confirmed)
+    }
+
     /// Publishes a background-packed payload segment, if one finished. Runs
     /// on the commit/checkpoint path or through the capacity-gated idle
     /// maintenance entry point. Returns false when no pack had completed.
     fn adopt_background_pack(&mut self) -> io::Result<bool> {
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_PACK_ADOPT);
         let blocks = Arc::clone(&self.blocks);
-        let Some((reference, packed, _publication)) = blocks.take_completed_background_pack()?
+        let Some((completed, _publication)) = blocks.take_completed_background_pack_with_dedup()?
         else {
             return Ok(false);
         };
+        let deduplicated_retired = self.confirm_deduplicated_staged_blocks(&completed.deduplicated);
+        let Some(reference) = completed.reference else {
+            let retired_any = !deduplicated_retired.is_empty();
+            self.retire_confirmed_deduplicated_blocks(&deduplicated_retired, false)?;
+            return Ok(retired_any);
+        };
+        let packed = completed.packed;
         let existing = self
             .payload_manifest
             .as_ref()
@@ -1876,8 +2122,125 @@ impl Engine {
             }
             self.blocks.retire_staged_payloads(&plan.packed)?;
         }
+        self.retire_confirmed_deduplicated_blocks(&deduplicated_retired, plan.changed)?;
         self.blocks.flush_pending_subset(&plan.fallback)?;
         Ok(true)
+    }
+
+    /// Phase 1 of 3-phase lock-free adoption for externally pre-packed
+    /// `TDBSEG01` payload segments (DB-5 deferred spills and off-lock overlay
+    /// merges). Holds the authority mutex with zero filesystem I/O: reserves
+    /// the physical lane and precomputes the manifest + CONTROL transition
+    /// chain. Returns `Ok(Err(batch))` when the catalog is full or another
+    /// physical publication owns the lane so the caller can fall back cleanly.
+    pub(crate) fn can_adopt_external_segments(&self) -> bool {
+        !self.async_publication_in_flight
+            && !self.rotation_in_flight
+            && self.blocks.payload_segment_store().is_ok()
+            && self.payload_segment_count() < MAX_PAYLOAD_SEGMENTS
+    }
+
+    pub(crate) fn try_prepare_external_segment_adoption(
+        &mut self,
+        batch: crate::block::PackedSegmentBatch,
+    ) -> io::Result<Result<Box<PreparedExternalSegmentAdoption>, crate::block::PackedSegmentBatch>>
+    {
+        self.require_usable_authority()?;
+        if self.async_publication_in_flight
+            || self.rotation_in_flight
+            || self.payload_segment_count() + batch.references.len() > MAX_PAYLOAD_SEGMENTS
+        {
+            return Ok(Err(batch));
+        }
+        let existing = self
+            .payload_manifest
+            .as_ref()
+            .map_or(&[][..], |manifest| manifest.segments.as_slice());
+        let mut references = Vec::with_capacity(existing.len() + batch.references.len());
+        references.extend_from_slice(existing);
+        references.extend(batch.references.iter().cloned());
+        let manifest = PayloadManifest::new(references)?;
+        let manifest_bytes = manifest.encode()?;
+        let manifest_block_id = BlockId::for_payload(&manifest_bytes);
+        let mut generation = self.state.generation;
+        let catchup = if self.control_dirty {
+            generation = generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CONTROL overflow"))?;
+            Some(ControlState {
+                generation,
+                ..self.state.clone()
+            })
+        } else {
+            None
+        };
+        generation = generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CONTROL overflow"))?;
+        let manifest_next = ControlState {
+            generation,
+            payload_manifest_block_id: Some(manifest_block_id),
+            ..self.state.clone()
+        };
+        generation = generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CONTROL overflow"))?;
+        let stabilize_next = ControlState {
+            generation,
+            ..manifest_next.clone()
+        };
+        let wal_cover = self
+            .wal
+            .publication_cover(Arc::clone(&self.vfs), "external segment adoption")?;
+        self.async_publication_in_flight = true;
+        self.open_publication_gc_window();
+        Ok(Ok(Box::new(PreparedExternalSegmentAdoption {
+            batch,
+            manifest,
+            manifest_bytes,
+            manifest_block_id,
+            catchup,
+            manifest_next,
+            stabilize_next,
+            blocks: Arc::clone(&self.blocks),
+            control: Arc::clone(&self.control),
+            wal_cover,
+            restart_required: Arc::clone(&self.restart_required),
+            completed: false,
+        })))
+    }
+
+    /// Phase 3 (holds the authority mutex, performs no filesystem I/O): records
+    /// the published catalog and reconciles any commits that advanced the
+    /// logical tip while Phase 2 ran off-lock.
+    pub(crate) fn finish_external_segment_adoption(
+        &mut self,
+        mut prepared: Box<PreparedExternalSegmentAdoption>,
+        outcome: io::Result<()>,
+    ) -> io::Result<()> {
+        self.async_publication_in_flight = false;
+        self.close_publication_gc_window();
+        prepared.completed = true;
+        match outcome {
+            Err(error) => {
+                self.latch_unless_abandoned(&error);
+                Err(error)
+            }
+            Ok(()) => {
+                prepared.batch.mark_adopted();
+                let advanced = self.state.durable_sequence
+                    != prepared.stabilize_next.durable_sequence
+                    || self.state.root_hash != prepared.stabilize_next.root_hash
+                    || self.state.authority_state_root
+                        != prepared.stabilize_next.authority_state_root;
+                self.state.generation = prepared.stabilize_next.generation;
+                self.state.payload_manifest_block_id =
+                    prepared.stabilize_next.payload_manifest_block_id;
+                self.control_dirty = advanced;
+                self.payload_manifest = Some(prepared.manifest.clone());
+                Ok(())
+            }
+        }
     }
 
     /// One idle maintenance publication; a full catalog stays with the
@@ -1903,11 +2266,25 @@ impl Engine {
         if self.async_publication_in_flight {
             return Ok(PackAdoptionPreparation::Busy);
         }
-        let Some((reference, packed, publication)) =
-            self.blocks.take_completed_background_pack()?
+        let Some((completed, publication)) =
+            self.blocks.take_completed_background_pack_with_dedup()?
         else {
             return Ok(PackAdoptionPreparation::Empty);
         };
+        let deduplicated_retired = self.confirm_deduplicated_staged_blocks(&completed.deduplicated);
+        if completed.reference.is_none() {
+            if deduplicated_retired.is_empty() {
+                drop(publication);
+                return Ok(PackAdoptionPreparation::Empty);
+            }
+            if self
+                .control_slots_name_only_payload_manifest(self.state.payload_manifest_block_id)?
+            {
+                self.blocks.retire_staged_payloads(&deduplicated_retired)?;
+                drop(publication);
+                return Ok(PackAdoptionPreparation::Empty);
+            }
+        }
         self.async_publication_in_flight = true;
         // The pack-slot release moves from the guard's Drop to
         // finish_pack_adoption (both outcomes); forgetting the guard is the
@@ -1915,34 +2292,45 @@ impl Engine {
         // return path.
         std::mem::forget(publication);
         self.open_publication_gc_window();
-        let segment_id = reference.segment_id;
-        let result = self.prepare_pack_adoption_inner(reference, packed);
+        let segment_id = completed.segment_id;
+        let result = self.prepare_pack_adoption_inner(
+            segment_id,
+            completed.reference,
+            completed.packed,
+            deduplicated_retired,
+        );
         if result.is_err() {
             self.async_publication_in_flight = false;
             self.close_publication_gc_window();
             let _ = self.blocks.fail_background_pack(segment_id);
+            self.notify_publication_lane_free();
         }
         result
     }
 
     fn prepare_pack_adoption_inner(
         &self,
-        reference: PayloadSegmentReference,
+        segment_id: Uuid,
+        reference: Option<PayloadSegmentReference>,
         packed: BTreeSet<BlockId>,
+        deduplicated_retired: BTreeSet<BlockId>,
     ) -> io::Result<PackAdoptionPreparation> {
         let existing = self
             .payload_manifest
             .as_ref()
             .map_or(&[][..], |manifest| manifest.segments.as_slice());
         let mut references = existing.to_vec();
-        let segment_id = reference.segment_id;
         // Reserve the publication lane using metadata only. Full-catalog
         // merge reads, sealing and retirement belong to the unlocked phase.
-        let overflow = if references.len() >= MAX_PAYLOAD_SEGMENTS {
-            Some((reference, self.blocks.reserve_background_merge(segment_id)?))
-        } else {
-            references.push(reference);
-            None
+        let overflow = match reference {
+            Some(reference) if references.len() >= MAX_PAYLOAD_SEGMENTS => {
+                Some((reference, self.blocks.reserve_background_merge(segment_id)?))
+            }
+            Some(reference) => {
+                references.push(reference);
+                None
+            }
+            None => None,
         };
         let manifest = PayloadManifest::new(references)?;
         let manifest_bytes = manifest.encode()?;
@@ -1986,6 +2374,7 @@ impl Engine {
                 segment_id,
                 overflow,
                 packed,
+                deduplicated_retired,
                 manifest,
                 manifest_bytes,
                 manifest_block_id,
@@ -2012,6 +2401,7 @@ impl Engine {
         self.async_publication_in_flight = false;
         self.close_publication_gc_window();
         let _ = self.blocks.fail_background_pack(prepared.segment_id);
+        self.notify_publication_lane_free();
         match outcome {
             // Abandoned before any CONTROL write, by its driver's stop or by a
             // WAL cover the barrier worker had not synchronized by the barrier
@@ -2120,7 +2510,23 @@ impl Engine {
         let mut chunk_ids: Vec<BlockId> = Vec::new();
         let mut chunk_bytes = 0_u64;
         let mut processed_bytes = 0_u64;
+        let mut already_catalogued: BTreeSet<BlockId> = BTreeSet::new();
+        let has_catalog = self.payload_manifest.is_some();
         for (id, len) in sorted {
+            if has_catalog
+                && self
+                    .blocks
+                    .catalogued_payload_segment_if_indexed(id)?
+                    .is_some()
+            {
+                self.blocks.note_relink(id);
+                already_catalogued.insert(id);
+                processed_bytes += len;
+                if chunk_ids.is_empty() && processed_bytes >= byte_budget {
+                    break;
+                }
+                continue;
+            }
             if !chunk_ids.is_empty()
                 && (chunk_ids.len() >= MAX_SEGMENT_BLOCKS
                     || chunk_bytes + len > MAX_SEGMENT_PAYLOAD_BYTES
@@ -2157,6 +2563,7 @@ impl Engine {
             }
             self.blocks.retire_staged_payloads(&plan.packed)?;
         }
+        self.retire_confirmed_deduplicated_blocks(&already_catalogued, plan.changed)?;
         Ok((processed_bytes, plan.fallback))
     }
 
@@ -2193,18 +2600,13 @@ impl Engine {
         let can_grow = plan.references.len() < MAX_PAYLOAD_SEGMENTS;
         if can_grow {
             let segment_id = self.next_checkpoint_segment_id();
-            let segment = self.blocks.payload_segment_store()?.create(
+            let (reference, segment) = self.blocks.payload_segment_store()?.create_verified(
                 segment_id,
                 chunk_ids.to_vec(),
-                |block_id| self.blocks.get(block_id),
+                |block_id| self.blocks.get_shared(block_id),
             )?;
-            let reference = PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )?;
-            self.blocks.verify_payload_segment(&reference)?;
-            self.blocks.note_packed(chunk_ids)?;
+            self.blocks
+                .install_verified_payload_segment(&reference, segment)?;
             plan.references.push(reference);
             plan.packed.extend(chunk_ids.iter().copied());
             plan.changed = true;
@@ -2245,35 +2647,32 @@ impl Engine {
         // failing the seal on them.
         merged_ids.dedup();
         let segment_id = self.next_checkpoint_segment_id();
-        let segment =
-            self.blocks
-                .payload_segment_store()?
-                .create(segment_id, merged_ids, |block_id| {
-                    // A WAL-restaged overlap wins, preserving recovery's
-                    // repair semantics. Historical IDs already have an exact
-                    // verified segment: never search the whole catalog per ID.
-                    if self.blocks.pending_payload(block_id)?.is_some() {
-                        return self.blocks.get(block_id);
-                    }
-                    self.blocks
-                        .payload_segment_store()?
-                        .get_with_handle(&oldest_segment, block_id)?
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "checkpoint merge source block is missing",
-                            )
-                        })
-                })?;
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
+        let (reference, segment) = self.blocks.payload_segment_store()?.create_verified(
+            segment_id,
+            merged_ids,
+            |block_id| {
+                // A WAL-restaged overlap wins, preserving recovery's
+                // repair semantics. Historical IDs already have an exact
+                // verified segment: never search the whole catalog per ID.
+                if self.blocks.pending_payload(block_id)?.is_some() {
+                    return self.blocks.get(block_id);
+                }
+                self.blocks
+                    .payload_segment_store()?
+                    .get_with_handle(&oldest_segment, block_id)?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "checkpoint merge source block is missing",
+                        )
+                    })
+            },
         )?;
         // The merged-away segment's IDs are in the packed filter while it
         // covers that segment; only the chunk is new.
-        self.blocks.verify_merged_payload_segment(
+        self.blocks.install_verified_merged_payload_segment(
             &reference,
+            segment,
             &oldest,
             &oldest_segment,
             chunk_ids,
@@ -2427,9 +2826,82 @@ impl Engine {
         self.active_transactions().cloned().collect()
     }
 
+    /// Streaming writer-side witness check for atomic blob reads (LAT-1.3):
+    /// searches newest-first across the active WAL, in-flight rotation read
+    /// batches, and retained history segments. Indexed history segments whose
+    /// v2 `SegmentIndex::referenced_ids` do not contain every required block ID
+    /// are skipped without reading or decoding the segment body.
+    pub(crate) fn has_committed_transaction_referencing_all(
+        &self,
+        required: &BTreeSet<BlockId>,
+    ) -> io::Result<bool> {
+        self.require_usable_authority()?;
+        if self
+            .committed
+            .iter()
+            .rev()
+            .any(|tx| block_ids_cover_all(&tx.envelope.block_ids, required))
+        {
+            return Ok(true);
+        }
+        for batch in self.rotation_read_batches.iter().rev() {
+            if batch
+                .iter()
+                .rev()
+                .any(|tx| block_ids_cover_all(&tx.envelope.block_ids, required))
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(manifest) = self.history_manifest.as_deref() {
+            for reference in manifest.segments.iter().rev() {
+                if let Some(index_id) = reference.payload_index_block_id {
+                    let index_bytes = self.blocks.get_materialized_shared(index_id)?;
+                    if matches!(
+                        crate::history_payload::SegmentIndex::contains_all_referenced(
+                            &index_bytes,
+                            reference.block_id,
+                            required,
+                        )?,
+                        Some(false)
+                    ) {
+                        continue;
+                    }
+                }
+                let encoded = self.blocks.get_materialized_shared(reference.block_id)?;
+                if crate::history::decode_segment_views(&encoded, reference)?
+                    .iter()
+                    .rev()
+                    .any(|tx| block_ids_cover_all(&tx.envelope.block_ids, required))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The checkpointed history CONTROL names.
     pub(crate) fn history_manifest(&self) -> Option<&crate::history::HistoryManifest> {
-        self.history_manifest.as_ref()
+        self.history_manifest.as_deref()
+    }
+
+    /// Page IDs the current history manifest durably published (its
+    /// descendants plus its root): the skip set for the next manifest
+    /// publication, whose unchanged leaves keep their content addresses
+    /// under sequence-aligned grouping (DB-4).
+    fn present_history_pages(&self) -> std::collections::BTreeSet<crate::block::BlockId> {
+        self.history_manifest
+            .as_ref()
+            .map(|manifest| {
+                manifest
+                    .manifest_page_ids
+                    .iter()
+                    .copied()
+                    .chain(self.state.history_manifest_block_id)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn retained_history_first_sequence(&self) -> Option<u64> {
@@ -2496,6 +2968,11 @@ impl Engine {
     }
 
     pub(crate) fn plan_payload_segment_orphan(&self) -> io::Result<PayloadSegmentOrphanPlan> {
+        // GC rounds drive retirement progress even when publications pause;
+        // sweep expired retirements before collecting protected IDs.
+        let _ = self
+            .blocks
+            .sweep_deferred_segment_retirements(crate::payload_segment::segment_retirement_delay());
         let mut referenced_ids = self
             .payload_segment_references()
             .iter()
@@ -2506,18 +2983,6 @@ impl Engine {
         let unpublished = self.blocks.protected_segment_ids()?;
         let skip_temporary = !unpublished.is_empty();
         referenced_ids.extend(unpublished);
-        if referenced_ids.len()
-            >= crate::generated_tofudb_ir::MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "payload manifest exceeds orphan scan admission bound",
-            ));
-        }
-        // GC rounds drive retirement progress even when publications pause.
-        let _ = self
-            .blocks
-            .sweep_deferred_segment_retirements(crate::payload_segment::segment_retirement_delay());
         self.blocks
             .payload_segment_store()?
             .plan_orphan_file(&referenced_ids, skip_temporary)
@@ -2674,11 +3139,6 @@ impl Engine {
 
     /// Packs one bounded victim set, publishes its catalog root, stabilizes
     /// both CONTROL fallback slots, and only then reclaims the loose copies.
-    /// Publish the catalog location table once for whole-store readers.
-    pub(crate) fn publish_first_catalog_locations(&self) -> io::Result<bool> {
-        self.blocks.publish_first_catalog_locations(|| Ok(()))
-    }
-
     pub fn compact_payload_blocks(
         &mut self,
         block_ids: &[BlockId],
@@ -2726,18 +3186,13 @@ impl Engine {
         }
 
         let segment_id = Uuid::new_v4();
-        let segment = self.blocks.payload_segment_store()?.create(
+        let (reference, segment) = self.blocks.payload_segment_store()?.create_verified(
             segment_id,
             sorted_ids.clone(),
-            |block_id| self.blocks.get(block_id),
+            |block_id| self.blocks.get_shared(block_id),
         )?;
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )?;
-        self.blocks.verify_payload_segment(&reference)?;
-        self.blocks.note_packed(&sorted_ids)?;
+        self.blocks
+            .install_verified_payload_segment(&reference, Arc::clone(&segment))?;
         let mut references = existing_segments.to_vec();
         references.push(reference);
         let manifest = PayloadManifest::new(references)?;
@@ -2782,10 +3237,8 @@ impl Engine {
             })?;
         let retired_reference = current.segments[position];
         self.blocks.verify_payload_segment(&retired_reference)?;
-        let retired_segment = self
-            .blocks
-            .payload_segment_store()?
-            .open_segment(segment_id)?;
+        let store = self.blocks.payload_segment_store()?;
+        let retired_segment = store.open_segment_cached(segment_id)?;
         let all_block_ids = retired_segment.block_ids().collect::<Vec<_>>();
         let mut retained_ids = live_block_ids.to_vec();
         retained_ids.sort_unstable();
@@ -2812,29 +3265,30 @@ impl Engine {
             (None, 0)
         } else {
             let replacement_id = Uuid::new_v4();
-            let replacement = self.blocks.payload_segment_store()?.create(
-                replacement_id,
-                retained_ids.clone(),
-                |block_id| {
-                    retired_segment.get(block_id)?.ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "payload segment GC source block is missing",
-                        )
-                    })
-                },
-            )?;
-            let replacement_reference = PayloadSegmentReference::new(
-                replacement.metadata(),
-                replacement.first_block_id(),
-                replacement.last_block_id(),
-            )?;
-            self.blocks.verify_payload_segment(&replacement_reference)?;
+            let (replacement_reference, replacement) = self
+                .blocks
+                .payload_segment_store()?
+                .create_verified(replacement_id, retained_ids.clone(), |block_id| {
+                    store
+                        .get_with_handle(&retired_segment, block_id)?
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "payload segment GC source block is missing",
+                            )
+                        })
+                })?;
+            let replacement_file_bytes = replacement.metadata().file_bytes;
+            self.blocks
+                .install_verified_payload_segment(&replacement_reference, replacement)?;
             references[position] = replacement_reference;
-            (Some(replacement_id), replacement.metadata().file_bytes)
+            (Some(replacement_id), replacement_file_bytes)
         };
-        let manifest_block_id =
-            self.publish_payload_manifest(PayloadManifest::new(references)?, &[])?;
+        let manifest_block_id = self.publish_payload_manifest_with_gc_notify(
+            PayloadManifest::new(references)?,
+            &[],
+            false,
+        )?;
         let retired_file_bytes = self
             .blocks
             .payload_segment_store()?
@@ -2854,6 +3308,60 @@ impl Engine {
             replacement_file_bytes,
             manifest_block_id,
         })
+    }
+
+    /// Pure in-memory fingerprint of the engine's authority root, payload
+    /// manifest root, history manifest, staged history, and active WAL
+    /// committed envelopes for online GC's O(1) persistent state-change gate.
+    /// Never performs file I/O or opens the relink fence.
+    pub(crate) fn online_gc_engine_state_fingerprint(
+        &self,
+    ) -> io::Result<(Option<BlockId>, Option<BlockId>, [u8; 32])> {
+        let authority_state_root = self.state.authority_state_root.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "online GC refuses a legacy CONTROL root",
+            )
+        })?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tofu-db:online-gc:engine-history-wal:v1\0");
+        match self.state.history_manifest_block_id {
+            Some(id) => {
+                hasher.update(&[1]);
+                hasher.update(&id.0);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        if let Some(manifest) = self.history_manifest.as_ref() {
+            hasher.update(&(manifest.segments.len() as u64).to_le_bytes());
+            for seg in &manifest.segments {
+                hasher.update(&seg.block_id.0);
+                hasher.update(&seg.first_sequence.to_le_bytes());
+                hasher.update(&seg.last_sequence.to_le_bytes());
+            }
+        } else {
+            hasher.update(&0_u64.to_le_bytes());
+        }
+        hasher.update(&(self.staged_history.len() as u64).to_le_bytes());
+        for seg in &self.staged_history {
+            hasher.update(&seg.block_id.0);
+            hasher.update(&seg.first_sequence.to_le_bytes());
+            hasher.update(&seg.last_sequence.to_le_bytes());
+        }
+        let mut tx_count = 0_u64;
+        for tx in self.active_transactions() {
+            tx_count += 1;
+            hasher.update(&tx.sequence.to_le_bytes());
+            hasher.update(&tx.record_hash);
+        }
+        hasher.update(&tx_count.to_le_bytes());
+        Ok((
+            authority_state_root,
+            self.state.payload_manifest_block_id,
+            *hasher.finalize().as_bytes(),
+        ))
     }
 
     /// Eager source-validated snapshot for backup, verification and salvage.
@@ -2929,12 +3437,30 @@ impl Engine {
     /// Re-validates catalog currency and the relink fence under the hold;
     /// contention or any re-reference of an excluded block defers the whole
     /// rewrite with `WouldBlock` so a later epoch retries from fresh marks.
+    #[cfg(test)]
     pub(crate) fn finish_segment_reclaim(
         &mut self,
         segment_id: Uuid,
         expected: &PayloadSegmentReference,
         retained_ids: &[BlockId],
         replacement: Option<PayloadSegmentReference>,
+    ) -> io::Result<PayloadSegmentGcMetrics> {
+        self.finish_segment_reclaim_collecting_dead(
+            segment_id,
+            expected,
+            retained_ids,
+            replacement,
+            &mut Vec::new(),
+        )
+    }
+
+    pub(crate) fn finish_segment_reclaim_collecting_dead(
+        &mut self,
+        segment_id: Uuid,
+        expected: &PayloadSegmentReference,
+        retained_ids: &[BlockId],
+        replacement: Option<PayloadSegmentReference>,
+        dead_out: &mut Vec<BlockId>,
     ) -> io::Result<PayloadSegmentGcMetrics> {
         self.require_usable_authority()?;
         self.require_physical_maintenance_available()?;
@@ -2955,11 +3481,12 @@ impl Engine {
                 "payload segment catalog moved during the online rewrite",
             ));
         }
-        let retired_segment = self
+        // Read the dying segment's verified index without admitting it to
+        // `OpenSegmentCache` or building a throwaway Bloom filter.
+        let (all_block_ids, _) = self
             .blocks
             .payload_segment_store()?
-            .open_segment(segment_id)?;
-        let all_block_ids = retired_segment.block_ids().collect::<Vec<_>>();
+            .verified_index_block_ids_and_lengths(expected)?;
         let mut retained_ids = retained_ids.to_vec();
         retained_ids.sort_unstable();
         if retained_ids.windows(2).any(|pair| pair[0] == pair[1])
@@ -2979,12 +3506,12 @@ impl Engine {
             ));
         }
         let retained_set = retained_ids.iter().copied().collect::<BTreeSet<_>>();
-        if self.blocks.any_relinked(
-            all_block_ids
-                .iter()
-                .copied()
-                .filter(|block_id| !retained_set.contains(block_id)),
-        )? {
+        let excluded_ids: Vec<BlockId> = all_block_ids
+            .iter()
+            .copied()
+            .filter(|block_id| !retained_set.contains(block_id))
+            .collect();
+        if self.blocks.any_relinked(excluded_ids.iter().copied())? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "relinked block inside the reclaim victim; defer to the next epoch",
@@ -3004,8 +3531,11 @@ impl Engine {
                 (None, 0)
             }
         };
-        let manifest_block_id =
-            self.publish_payload_manifest(PayloadManifest::new(references)?, &[])?;
+        let manifest_block_id = self.publish_payload_manifest_with_gc_notify(
+            PayloadManifest::new(references)?,
+            &[],
+            false,
+        )?;
         let retired_file_bytes = self
             .blocks
             .payload_segment_store()?
@@ -3016,6 +3546,7 @@ impl Engine {
                 "retired payload segment size changed after verification",
             ));
         }
+        dead_out.extend(excluded_ids);
         Ok(PayloadSegmentGcMetrics {
             retired_segment_id: segment_id,
             replacement_segment_id,
@@ -3035,11 +3566,12 @@ impl Engine {
     /// re-reference defers with `WouldBlock` for a later epoch. Victims are
     /// parked for the deferred-retirement sweep once both CONTROL slots name
     /// the new catalog.
-    pub(crate) fn finish_segment_consolidation(
+    pub(crate) fn finish_segment_consolidation_collecting_dead(
         &mut self,
         victims: &[PayloadSegmentReference],
         retained_per_victim: &[Vec<BlockId>],
         replacement: Option<PayloadSegmentReference>,
+        dead_out: &mut Vec<BlockId>,
     ) -> io::Result<SegmentConsolidationMetrics> {
         self.require_usable_authority()?;
         self.require_physical_maintenance_available()?;
@@ -3053,31 +3585,43 @@ impl Engine {
             .payload_manifest
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no payload manifest"))?;
-        let mut positions = Vec::with_capacity(victims.len());
+        let segment_positions: std::collections::HashMap<Uuid, usize> = current
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(index, reference)| (reference.segment_id, index))
+            .collect();
+        let mut first = usize::MAX;
+        let mut victim_ids = std::collections::HashSet::with_capacity(victims.len());
         for victim in victims {
-            let position = current
-                .segments
-                .iter()
-                .position(|reference| reference.segment_id == victim.segment_id)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "payload segment is not current")
-                })?;
+            let Some(&position) = segment_positions.get(&victim.segment_id) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "payload segment is not current",
+                ));
+            };
             if &current.segments[position] != victim {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "payload segment catalog moved during the consolidation",
                 ));
             }
-            positions.push(position);
+            if first == usize::MAX {
+                first = position;
+            }
+            if !victim_ids.insert(victim.segment_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "segment consolidation victims must be distinct",
+                ));
+            }
         }
         let store = self.blocks.payload_segment_store()?;
         let mut all_excluded_are_clean = true;
         let mut total_retained = 0_usize;
+        let mut excluded_ids = Vec::new();
         for (victim, retained_ids) in victims.iter().zip(retained_per_victim.iter()) {
-            let all_block_ids = store
-                .open_segment(victim.segment_id)?
-                .block_ids()
-                .collect::<Vec<_>>();
+            let (all_block_ids, _) = store.verified_index_block_ids_and_lengths(victim)?;
             let mut retained_ids = retained_ids.clone();
             retained_ids.sort_unstable();
             if retained_ids.windows(2).any(|pair| pair[0] == pair[1])
@@ -3091,12 +3635,17 @@ impl Engine {
                 ));
             }
             let retained_set = retained_ids.iter().copied().collect::<BTreeSet<_>>();
-            if self.blocks.any_relinked(
+            let start = excluded_ids.len();
+            excluded_ids.extend(
                 all_block_ids
                     .iter()
                     .copied()
                     .filter(|block_id| !retained_set.contains(block_id)),
-            )? {
+            );
+            if self
+                .blocks
+                .any_relinked(excluded_ids[start..].iter().copied())?
+            {
                 all_excluded_are_clean = false;
                 break;
             }
@@ -3114,19 +3663,35 @@ impl Engine {
                 "consolidation replacement requires retained blocks",
             ));
         }
-        let first = positions[0];
-        let mut references = current.segments.clone();
-        // Remove victims back-to-front so positions stay valid.
-        let mut sorted_positions = positions.clone();
-        sorted_positions.sort_unstable_by(|a, b| b.cmp(a));
-        for position in sorted_positions {
-            references.remove(position);
+        let mut references = Vec::with_capacity(
+            current
+                .segments
+                .len()
+                .saturating_sub(victim_ids.len())
+                .saturating_add(usize::from(replacement.is_some())),
+        );
+        let mut inserted_replacement = false;
+        for (index, reference) in current.segments.iter().enumerate() {
+            if index == first {
+                if let Some(built) = replacement {
+                    references.push(built);
+                    inserted_replacement = true;
+                }
+            }
+            if !victim_ids.contains(&reference.segment_id) {
+                references.push(*reference);
+            }
         }
-        if let Some(reference) = replacement {
-            references.insert(first.min(references.len()), reference);
+        if !inserted_replacement {
+            if let Some(built) = replacement {
+                references.push(built);
+            }
         }
-        let manifest_block_id =
-            self.publish_payload_manifest(PayloadManifest::new(references)?, &[])?;
+        let manifest_block_id = self.publish_payload_manifest_with_gc_notify(
+            PayloadManifest::new(references)?,
+            &[],
+            false,
+        )?;
         // Both CONTROL slots now name the new catalog, but readers off this
         // mutex may still hold a victim's index or a pre-publication catalog
         // view; park the victims behind the retirement floor like every
@@ -3143,6 +3708,7 @@ impl Engine {
             }
             retired_file_bytes += bytes;
         }
+        dead_out.extend(excluded_ids);
         Ok(SegmentConsolidationMetrics {
             victims: victims.len() as u32,
             replacement_segment_id: replacement.map(|reference| reference.segment_id),
@@ -3192,7 +3758,8 @@ impl Engine {
         let mut references = existing_segments.to_vec();
         references.push(built_reference);
         let manifest = PayloadManifest::new(references)?;
-        let manifest_block_id = self.publish_payload_manifest(manifest, sorted_ids)?;
+        let manifest_block_id =
+            self.publish_payload_manifest_with_gc_notify(manifest, sorted_ids, false)?;
         Ok(PayloadCompactionMetrics {
             segment_id: built_reference.segment_id,
             blocks_packed: sorted_ids.len() as u32,
@@ -3253,6 +3820,15 @@ impl Engine {
         manifest: PayloadManifest,
         forbidden_loose_removals: &[BlockId],
     ) -> io::Result<BlockId> {
+        self.publish_payload_manifest_with_gc_notify(manifest, forbidden_loose_removals, true)
+    }
+
+    fn publish_payload_manifest_with_gc_notify(
+        &mut self,
+        manifest: PayloadManifest,
+        forbidden_loose_removals: &[BlockId],
+        notify_gc: bool,
+    ) -> io::Result<BlockId> {
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CATALOG_PUBLISH);
         let encoded = manifest.encode()?;
         let manifest_block_id = BlockId::for_payload(&encoded);
@@ -3269,7 +3845,7 @@ impl Engine {
         {
             let _timer =
                 crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CATALOG_WRITE);
-            self.blocks.put_loose(&encoded)?;
+            self.blocks.put_loose_with_gc_notify(&encoded, notify_gc)?;
         }
         let next =
             ControlState {
@@ -3284,7 +3860,13 @@ impl Engine {
         self.control_dirty = false;
         let install_timer =
             crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CATALOG_INSTALL);
-        if let Err(error) = self.blocks.install_payload_manifest(manifest.clone()) {
+        let install_result = if notify_gc {
+            self.blocks.install_payload_manifest(manifest.clone())
+        } else {
+            self.blocks
+                .install_payload_manifest_from_online_gc(manifest.clone())
+        };
+        if let Err(error) = install_result {
             self.restart_required
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(error);
@@ -3293,6 +3875,22 @@ impl Engine {
         self.payload_manifest = Some(manifest);
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CATALOG_CONTROL);
         self.stabilize_control_slots()?;
+        // The manifest is durable in both CONTROL slots; witness it so a
+        // later payload-referencing reopen can skip the catalog-wide
+        // index pass (recovery_witness.rs). Best-effort: a failed save
+        // only costs the next open its full scan.
+        if let Err(error) = self
+            .blocks
+            .record_recovery_witness(manifest_block_id, self.state.durable_sequence)
+        {
+            crate::engine_log::warn(
+                "recovery",
+                &format!(
+                    "step=witness_unrecorded manifest={} error={error}",
+                    manifest_block_id.to_hex()
+                ),
+            );
+        }
         // Best-effort deferred-retirement sweep: the publication is already
         // durable, so a failed unlink retries on a later round (or as an
         // orphan after a restart) instead of latching restart-required.
@@ -3340,12 +3938,11 @@ impl Engine {
             }
             for reference in &manifest.segments {
                 visitor(reference.block_id)?;
-                for transaction in decode_segment(&self.blocks.get(reference.block_id)?, reference)?
-                {
-                    for block_id in transaction.envelope.block_ids {
-                        visitor(block_id)?;
-                    }
-                }
+                crate::history_payload::visit_segment_referenced_block_ids(
+                    &mut |id| self.blocks.get(id),
+                    reference,
+                    &mut |block_id| visitor(block_id),
+                )?;
             }
         }
         for reference in &self.staged_history {
@@ -3564,6 +4161,48 @@ impl Engine {
             })
     }
 
+    pub(crate) fn require_embedded_checkpoint(&self) -> io::Result<()> {
+        self.require_usable_authority()?;
+        if self.rotation_driver_attached
+            || self.rotation_in_flight
+            || self.async_publication_in_flight
+            || self.state.sealed_log.is_some()
+            || self.pending_rotation.is_some()
+            || self.deferred_rotation.is_some()
+            || self.blocks.background_packer_running()
+            || self.blocks.background_pack_active()?
+        {
+            return Err(checkpoint_busy());
+        }
+        Ok(())
+    }
+
+    /// Exclusive entity writers can use the same indexed history and CONTROL
+    /// transition as rotation. Raw Engine::checkpoint still materializes the
+    /// independent block store for callers that require it.
+    pub(crate) fn checkpoint_indexed(&mut self) -> io::Result<u64> {
+        let _timer =
+            crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CHECKPOINT_TOTAL);
+        self.require_embedded_checkpoint()?;
+        let snapshot = match self.try_prepare_rotation_checkpoint()? {
+            RotationCheckpointPreparation::Empty => return Ok(self.state.checkpoint_sequence),
+            RotationCheckpointPreparation::Busy => return Err(checkpoint_busy()),
+            RotationCheckpointPreparation::Ready(snapshot) => snapshot,
+        };
+        // Always return the snapshot to the installer, including on failure.
+        // It owns the GC window, reader pins and restart fence.
+        let mut writes =
+            crate::history_payload::HistoryWrites::batched(self.checkpoint_materialize_batch_bytes);
+        let outcome = encode_rotation_segments_with(&snapshot, &mut writes).and_then(|outcome| {
+            // A raw write_block may have staged data outside the envelopes.
+            // Only carried bytes have the indexed copy as a durability proof.
+            self.blocks
+                .flush_pending_outside_history(&outcome.indexed_payload_ids)?;
+            Ok(outcome)
+        });
+        self.finish_rotation_checkpoint_with(snapshot, outcome, writes)
+    }
+
     pub fn checkpoint(&mut self) -> io::Result<u64> {
         let _timer =
             crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CHECKPOINT_TOTAL);
@@ -3571,10 +4210,7 @@ impl Engine {
         if self.rotation_in_flight {
             // A prepared rotation owns the history pipeline; synchronous
             // callers defer exactly like a catalog publication lane hit.
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "tofu-db rotation checkpoint in flight; defer checkpoint",
-            ));
+            return Err(checkpoint_busy());
         }
         if self.committed.is_empty() {
             return Err(io::Error::new(
@@ -3599,7 +4235,6 @@ impl Engine {
             let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_DRAIN);
             self.materialize_deferred_blocks()?;
         }
-        self.flush_dirty_control(ControlStaging::Staged)?;
         crate::fsync_stats::note_checkpoint();
         crate::fsync_stats::note_checkpoint_history_tail(self.unstaged_history_bytes as u64);
         let _segments_timer =
@@ -3613,7 +4248,10 @@ impl Engine {
         let remaining = &self.committed[self.staged_history_transactions..];
         if !remaining.is_empty() {
             visit_segments(remaining, parent_hash, |segment| {
-                let block_id = self.blocks.put(&segment.encoded)?;
+                // The pending drain already ran. A retry may see a renamed
+                // segment whose directory sync failed, so publish its name
+                // now before CONTROL can retire the only durable WAL copy.
+                let block_id = self.blocks.put_loose(&segment.encoded)?;
                 new_references.push(HistorySegmentReference {
                     block_id,
                     payload_index_block_id: None,
@@ -3640,10 +4278,11 @@ impl Engine {
                 .as_ref()
                 .and_then(|manifest| manifest.payload_index_root_id),
             segments,
+            page_cache: Default::default(),
         };
         let manifest_block_id = {
             let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_MANIFEST);
-            manifest.store(&self.blocks)?
+            manifest.store_skipping_present(&self.blocks, &self.present_history_pages())?
         };
         let next_active_generation = self
             .state
@@ -3707,7 +4346,7 @@ impl Engine {
             self.wal = next_wal;
         }
         self.state = next;
-        self.history_manifest = Some(manifest);
+        self.history_manifest = Some(Arc::new(manifest));
         {
             let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_CLEAR);
             self.committed.clear();
@@ -3726,6 +4365,13 @@ impl Engine {
     /// Offline/manual callers retain synchronous checkpoint preparation.
     pub(crate) fn try_prepare_rotation_checkpoint(
         &mut self,
+    ) -> io::Result<RotationCheckpointPreparation> {
+        self.try_prepare_rotation_checkpoint_with_prestaged(None)
+    }
+
+    fn try_prepare_rotation_checkpoint_with_prestaged(
+        &mut self,
+        prestaged: Option<PreStagedWal>,
     ) -> io::Result<RotationCheckpointPreparation> {
         self.require_usable_authority()?;
         if self.rotation_in_flight || self.deferred_rotation.is_some() {
@@ -3750,7 +4396,7 @@ impl Engine {
             self.blocks.rotate_pending_for_rotation()?;
         }
         self.rotation_in_flight = true;
-        let result = self.prepare_rotation_checkpoint_inner();
+        let result = self.prepare_rotation_checkpoint_inner(prestaged);
         match &result {
             Ok(RotationCheckpointPreparation::Ready(prepared)) => {
                 self.open_rotation_gc_window(&prepared.staged_history);
@@ -3762,6 +4408,48 @@ impl Engine {
             }
         }
         result
+    }
+
+    /// O(1), non-I/O peek for the rotation driver: when a fresh WAL handover
+    /// is due, returns the successor generation and WAL barrier witness so the
+    /// driver can create/fsync the successor WAL and wait for the WAL barrier
+    /// outside the authority mutex.
+    pub(crate) fn rotation_handover_prestage_plan(&self) -> Option<RotationHandoverPrestage> {
+        if self.is_restart_required()
+            || !self.rotation_driver_attached
+            || self.rotation_in_flight
+            || self.deferred_rotation.is_some()
+            || self.pending_rotation.is_some()
+            || self.committed.is_empty()
+            || self.state.sealed_log.is_some()
+            || self.async_publication_in_flight
+        {
+            return None;
+        }
+        if !self.blocks.background_drain_requested()
+            && self.wal.len() < self.rotation_threshold_bytes
+        {
+            return None;
+        }
+        let next_generation = self.state.active_log_generation.checked_add(1)?;
+        Some(RotationHandoverPrestage {
+            data_dir: self.data_dir.clone(),
+            vfs: Arc::clone(&self.vfs),
+            next_generation,
+            wal_barrier: self.wal_barrier.clone(),
+            wal_len: self.wal.len(),
+        })
+    }
+
+    /// O(1) peek under lock: if foreground commits appended new WAL bytes
+    /// after `prestage_rotation_handover` finished, returns the barrier and
+    /// target length so the rotation driver can drop the authority lock and
+    /// await the WAL fsync off-mutex before entering `rotation.prepare`.
+    pub(crate) fn rotation_handover_unsynced_wal(&self) -> Option<(crate::wal::WalBarrier, u64)> {
+        if self.state.sealed_log.is_some() || self.wal.unsynced_bytes() == 0 {
+            return None;
+        }
+        Some((self.wal_barrier.clone()?, self.wal.len()))
     }
 
     /// Opens the in-flight rotation's online-GC window (rule S9), seeded with
@@ -3803,7 +4491,18 @@ impl Engine {
     /// Durable ownership handover, before any predecessor encoding. The
     /// successor starts empty and chains from the sealed terminal witness;
     /// no transaction bytes are copied to it.
+    #[cfg(test)]
     fn seal_wal_for_checkpoint(&mut self) -> io::Result<()> {
+        if let Some(mut predecessor) = self.seal_wal_for_checkpoint_with_prestaged(None)? {
+            predecessor.trim_preallocated_tail()?;
+        }
+        Ok(())
+    }
+
+    fn seal_wal_for_checkpoint_with_prestaged(
+        &mut self,
+        prestaged: Option<PreStagedWal>,
+    ) -> io::Result<Option<ActiveLog>> {
         let _stage = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_ROTATION_GENERATION_HANDOVER,
         );
@@ -3812,30 +4511,40 @@ impl Engine {
         }
         // The handover changes no engine state before its CONTROL publication
         // succeeds (a successor file it created is reused by the retry), so a
-        // missed barrier deadline in either publication abandons it.
-        self.flush_dirty_control(ControlStaging::Unstaged("WAL generation handover"))?;
-        self.wal.trim_preallocated_tail()?;
+        // missed barrier deadline before publication abandons it without
+        // latching. Sync pending WAL bytes once before publishing CONTROL;
+        // trimming the sealed predecessor's preallocated zero-tail runs
+        // off-mutex after the swap so `set_len` + `fsync` never holds the
+        // global authority lock.
+        if let Err(error) = self.wal.sync_pending() {
+            let error = abandon_if_uncovered("WAL generation handover", error);
+            self.latch_unless_abandoned(&error);
+            return Err(error);
+        }
         let generation = self
             .state
             .active_log_generation
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL generation overflow"))?;
-        let mut successor = match ActiveLog::initialize_generation_with_vfs(
-            &self.data_dir,
-            generation,
-            Arc::clone(&self.vfs),
-        ) {
-            Ok(log) => log,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let mut log = ActiveLog::open_generation_with_vfs(
-                    &self.data_dir,
-                    generation,
-                    Arc::clone(&self.vfs),
-                )?;
-                log.resync_empty_generation(&self.data_dir, self.vfs.as_ref())?;
-                log
-            }
-            Err(error) => return Err(error),
+        let mut successor = match prestaged {
+            Some(ready) if ready.generation == generation => ready.log,
+            _ => match ActiveLog::initialize_generation_with_vfs(
+                &self.data_dir,
+                generation,
+                Arc::clone(&self.vfs),
+            ) {
+                Ok(log) => log,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let mut log = ActiveLog::open_generation_with_vfs(
+                        &self.data_dir,
+                        generation,
+                        Arc::clone(&self.vfs),
+                    )?;
+                    log.resync_empty_generation(&self.data_dir, self.vfs.as_ref())?;
+                    log
+                }
+                Err(error) => return Err(error),
+            },
         };
         let next =
             ControlState {
@@ -3851,17 +4560,25 @@ impl Engine {
                 ..self.state.clone()
             };
         self.publish_control(&next, ControlStaging::Unstaged("WAL generation handover"))?;
+        // Detach the shared WalBarrier from the already-synced predecessor WAL
+        // before re-pointing the barrier at the empty successor, so off-mutex
+        // `predecessor.trim_preallocated_tail()` never waits on the successor's
+        // barrier (which would deadlock until MAX_BARRIER_WAIT).
+        self.wal.detach_barrier();
         successor.set_durability(self.wal_durability);
         if let Some(barrier) = &self.wal_barrier {
             successor.attach_barrier(barrier);
         }
-        self.wal = successor;
+        let predecessor = std::mem::replace(&mut self.wal, successor);
         self.state = next;
         self.control_dirty = false;
-        Ok(())
+        Ok(Some(predecessor))
     }
 
-    fn prepare_rotation_checkpoint_inner(&mut self) -> io::Result<RotationCheckpointPreparation> {
+    fn prepare_rotation_checkpoint_inner(
+        &mut self,
+        prestaged: Option<PreStagedWal>,
+    ) -> io::Result<RotationCheckpointPreparation> {
         // Resolve artifact ownership before moving transaction buffers. A
         // sealed installation keeps its current successor; a fresh handover
         // prepares exactly the old active generation's successor.
@@ -3875,11 +4592,17 @@ impl Engine {
                     io::Error::new(io::ErrorKind::InvalidData, "WAL generation overflow")
                 })?
         };
-        // The next publication may retire one more WAL only after its
-        // predecessor has been reclaimed. Failed cleanup defers checkpointing.
-        if !self.rotation_driver_attached || !self.blocks.background_packer_running() {
-            self.wal_retirement.reclaim()?;
-        }
+        // An unsealed manual install always publishes an empty successor.
+        // Leave the slot occupied until its directory barrier covers this
+        // unlink. A sealed install keeps its successor and has no such barrier.
+        let pending_unlink = if !self.rotation_driver_attached && self.state.sealed_log.is_none() {
+            self.wal_retirement.unlink_before_successor()?
+        } else {
+            if !self.rotation_driver_attached || !self.blocks.background_packer_running() {
+                self.wal_retirement.reclaim()?;
+            }
+            None
+        };
         // A partial encoder is only a cache of WAL-owned bytes. Complete its
         // bounded segment before the covered prefix moves out.
         if self.history_preparation.is_some() {
@@ -3892,10 +4615,13 @@ impl Engine {
             .map_or(self.state.checkpoint_hash, |reference| {
                 reference.terminal_hash
             });
-        if self.rotation_driver_attached && self.state.sealed_log.is_none() {
-            let _hold = crate::authority_watch::AuthorityHoldTimer::probe("rotation.handover");
-            self.seal_wal_for_checkpoint()?;
-        }
+        let sealed_predecessor_wal =
+            if self.rotation_driver_attached && self.state.sealed_log.is_none() {
+                let _hold = crate::authority_watch::AuthorityHoldTimer::probe("rotation.handover");
+                self.seal_wal_for_checkpoint_with_prestaged(prestaged)?
+            } else {
+                None
+            };
         let covered = Arc::new(std::mem::take(&mut self.committed));
         self.rotation_read_batches.push(Arc::clone(&covered));
         Ok(RotationCheckpointPreparation::Ready(Box::new(
@@ -3908,19 +4634,22 @@ impl Engine {
                 unstaged_history_bytes: std::mem::replace(&mut self.unstaged_history_bytes, 0),
                 covered,
                 parent_hash,
-                history_manifest_segments: self
-                    .history_manifest
-                    .as_ref()
-                    .map_or_else(Vec::new, |manifest| manifest.segments.clone()),
-                history_payload_index_root_id: self
-                    .history_manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest.payload_index_root_id),
+                history_manifest: self.history_manifest.as_ref().map(Arc::clone),
                 blocks: Arc::clone(&self.blocks),
                 data_dir: self.data_dir.clone(),
                 vfs: Arc::clone(&self.vfs),
                 sealed_log: self.state.sealed_log.clone(),
                 next_active_log_generation,
+                pending_unlink,
+                sealed_predecessor_wal,
+                checkpoint_batch_bytes: self.checkpoint_materialize_batch_bytes,
+                // Only the sealed path builds the manifest off-authority.
+                // The unsealed path takes its skip set at installation.
+                present_manifest_pages: if self.state.sealed_log.is_some() {
+                    self.present_history_pages()
+                } else {
+                    BTreeSet::new()
+                },
             },
         )))
     }
@@ -3937,7 +4666,20 @@ impl Engine {
         snapshot: Box<PreparedRotationCheckpoint>,
         outcome: io::Result<RotationSegmentOutcome>,
     ) -> io::Result<u64> {
-        let result = self.finish_rotation_checkpoint_inner(snapshot, outcome);
+        self.finish_rotation_checkpoint_with(
+            snapshot,
+            outcome,
+            crate::history_payload::HistoryWrites::default(),
+        )
+    }
+
+    fn finish_rotation_checkpoint_with(
+        &mut self,
+        snapshot: Box<PreparedRotationCheckpoint>,
+        outcome: io::Result<RotationSegmentOutcome>,
+        writes: crate::history_payload::HistoryWrites,
+    ) -> io::Result<u64> {
+        let result = self.finish_rotation_checkpoint_inner(snapshot, outcome, writes);
         if let Err(error) = &result {
             if error.kind() != io::ErrorKind::WouldBlock || self.deferred_rotation.is_none() {
                 self.restart_required
@@ -3955,6 +4697,7 @@ impl Engine {
         &mut self,
         snapshot: Box<PreparedRotationCheckpoint>,
         outcome: io::Result<RotationSegmentOutcome>,
+        writes: crate::history_payload::HistoryWrites,
     ) -> io::Result<u64> {
         if snapshot.sealed_log.is_some() {
             return self.finish_predecessor_checkpoint(snapshot, outcome);
@@ -3989,6 +4732,7 @@ impl Engine {
             // manifest's hash chain (integrity failure under load).
             self.rotation_in_flight = true;
             self.deferred_rotation = Some((snapshot, outcome));
+            self.signal_rotation_wakeup();
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "background publication owns materialization; rotation deferred",
@@ -4003,16 +4747,14 @@ impl Engine {
             staged_history_transactions,
             unstaged_history_bytes: _,
             parent_hash: _,
-            history_manifest_segments,
+            history_manifest,
+            pending_unlink,
             ..
         } = *snapshot;
+        let history_manifest_segments = history_manifest
+            .as_deref()
+            .map_or_else(Vec::new, |manifest| manifest.segments.clone());
         debug_assert!(staged_history_transactions <= covered.len());
-        {
-            let _stage = crate::fsync_stats::StageTimer::diagnostic(
-                crate::fsync_stats::STAGE_ROTATION_INSTALL_DIRTY_CONTROL,
-            );
-            self.flush_dirty_control(ControlStaging::Staged)?;
-        }
         crate::fsync_stats::note_checkpoint();
         crate::fsync_stats::note_checkpoint_history_tail(self.unstaged_history_bytes as u64);
         // Final small segment covering the window commits (usually tiny).
@@ -4044,6 +4786,7 @@ impl Engine {
             payload_index_root_id,
             payload_routing,
             indexed_payload_ids,
+            sealed_manifest: _,
         } = outcome;
         let mut segments = history_manifest_segments;
         segments.extend(new_references);
@@ -4053,46 +4796,25 @@ impl Engine {
             checkpoint_hash: self.state.root_hash,
             payload_index_root_id,
             segments,
-        };
-        let manifest_block_id = {
-            let _stage = crate::fsync_stats::StageTimer::diagnostic(
-                crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
-            );
-            let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_MANIFEST);
-            manifest.store(&self.blocks)?
+            page_cache: Default::default(),
         };
         let next_active_generation = self
             .state
             .active_log_generation
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL generation overflow"))?;
-        let wal_stage = crate::fsync_stats::StageTimer::diagnostic(
-            crate::fsync_stats::STAGE_ROTATION_INSTALL_WAL,
-        );
-        let next_wal = match ActiveLog::initialize_generation_with_vfs(
+        let (manifest_block_id, next_wal) = publish_rotation_artifacts(
             &self.data_dir,
+            &self.vfs,
             next_active_generation,
-            Arc::clone(&self.vfs),
-        ) {
-            Ok(log) => log,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let mut log = ActiveLog::open_generation_with_vfs(
-                    &self.data_dir,
-                    next_active_generation,
-                    Arc::clone(&self.vfs),
-                )?;
-                if !log.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "orphan next-generation WAL is not empty",
-                    ));
-                }
-                log.resync_empty_generation(&self.data_dir, self.vfs.as_ref())?;
-                log
-            }
-            Err(error) => return Err(error),
-        };
-        drop(wal_stage);
+            &self.blocks,
+            &mut manifest,
+            &self.present_history_pages(),
+            writes,
+        )?;
+        if let Some(unlink) = pending_unlink {
+            self.wal_retirement.confirm_unlink(unlink, &next_wal)?;
+        }
         let previous_wal_generation = self.state.active_log_generation;
         let next =
             ControlState {
@@ -4136,7 +4858,7 @@ impl Engine {
         self.blocks
             .release_history_carried_payloads(&indexed_payload_ids)?;
         self.blocks.restore_rotation_pending()?;
-        self.history_manifest = Some(manifest);
+        self.history_manifest = Some(Arc::new(manifest));
         self.close_rotation_gc_window();
         self.staged_history_transactions = 0;
         self.unstaged_history_bytes = 0;
@@ -4179,39 +4901,29 @@ impl Engine {
                 "background publication owns materialization; rotation deferred",
             ));
         }
-        let sealed = snapshot.sealed_log.as_ref().unwrap();
+        let sealed = snapshot.sealed_log.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint snapshot missing sealed WAL",
+            )
+        })?;
         if self.state.sealed_log.as_ref() != Some(sealed) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "checkpoint lost its sealed WAL ownership",
             ));
         }
-        self.flush_dirty_control(ControlStaging::Staged)?;
         crate::fsync_stats::note_checkpoint();
         // Zero residual encoding under authority: all successor bytes remain
         // WAL-owned. This metric remains comparable to the legacy install.
         crate::fsync_stats::note_checkpoint_history_tail(0);
         let RotationSegmentOutcome {
-            new_references,
-            payload_index_root_id,
             payload_routing,
             indexed_payload_ids,
+            sealed_manifest,
+            ..
         } = outcome;
-        let mut segments = snapshot.history_manifest_segments;
-        segments.extend(new_references);
-        let mut manifest = HistoryManifest {
-            manifest_page_ids: Vec::new(),
-            checkpoint_sequence: sealed.terminal_sequence,
-            checkpoint_hash: sealed.terminal_hash,
-            payload_index_root_id,
-            segments,
-        };
-        let manifest_block_id = {
-            let _timer = crate::fsync_stats::StageTimer::diagnostic(
-                crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
-            );
-            manifest.store(&self.blocks)?
-        };
+        let (manifest, manifest_block_id) = *sealed_manifest.ok_or_else(missing_sealed_manifest)?;
         let next =
             ControlState {
                 generation: self.state.generation.checked_add(1).ok_or_else(|| {
@@ -4239,7 +4951,7 @@ impl Engine {
         self.blocks
             .release_history_carried_payloads(&indexed_payload_ids)?;
         self.blocks.restore_rotation_pending()?;
-        self.history_manifest = Some(manifest);
+        self.history_manifest = Some(Arc::new(manifest));
         self.close_rotation_gc_window();
         self.wal_retirement.retire(sealed.generation)?;
         self.blocks.wake_background_packer()?;
@@ -4326,10 +5038,37 @@ impl Engine {
         }
     }
 
+    /// Wakes any event-driven background driver (rotation or pack adoption)
+    /// that deferred while `async_publication_in_flight` owned the lane.
+    pub(crate) fn notify_publication_lane_free(&self) {
+        if self.rotation_work_pending() {
+            self.signal_rotation_wakeup();
+        }
+        if self.blocks.has_completed_background_pack() {
+            let _ = self.blocks.wake_background_packer();
+        }
+    }
+
+    /// Whether rotation work is currently pending or deferred (i.e. `Ok(None)`
+    /// from `take_prepared_rotation` means Busy rather than Idle).
+    pub(crate) fn rotation_work_pending(&self) -> bool {
+        self.deferred_rotation.is_some()
+            || self.pending_rotation.is_some()
+            || self.blocks.background_drain_requested()
+            || self.wal.len() >= self.rotation_threshold_bytes
+    }
+
     /// Hands a prepared rotation to the daemon's rotation driver.
     /// Work handed to the rotation driver: a fresh snapshot to encode, or a
     /// parked (snapshot, encoded-segments) pair to install directly.
     pub(crate) fn take_prepared_rotation(&mut self) -> io::Result<Option<RotationWork>> {
+        self.take_prepared_rotation_with_prestaged(None)
+    }
+
+    pub(crate) fn take_prepared_rotation_with_prestaged(
+        &mut self,
+        prestaged: Option<PreStagedWal>,
+    ) -> io::Result<Option<RotationWork>> {
         if let Some((snapshot, outcome)) = self.deferred_rotation.take() {
             // The in-flight guard travels with the retry: handing the parked
             // pair out without it let a second rotation prepare while the
@@ -4346,7 +5085,7 @@ impl Engine {
                 || self.wal.len() >= self.rotation_threshold_bytes)
         {
             if let RotationCheckpointPreparation::Ready(prepared) =
-                self.try_prepare_rotation_checkpoint()?
+                self.try_prepare_rotation_checkpoint_with_prestaged(prestaged)?
             {
                 self.pending_rotation = Some(prepared);
             }
@@ -4716,7 +5455,7 @@ impl Engine {
                     // Already-durable references stay identifier-only; the
                     // read preserves commit-time detection of a missing
                     // block.
-                    self.blocks.get(*block_id)?;
+                    self.blocks.get_shared(*block_id)?;
                     carried.push(None);
                 }
             }
@@ -4738,7 +5477,7 @@ impl Engine {
                     authority_state_carried = Some(payload);
                 }
                 None => {
-                    self.blocks.get(root)?;
+                    self.blocks.get_shared(root)?;
                 }
             }
         }
@@ -4839,17 +5578,40 @@ impl Engine {
             crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_COMMIT_TAIL);
         self.state = next;
         self.control_dirty = true;
+        let result_block_ids = envelope.block_ids.clone();
         self.record_committed(CommittedTransaction {
             sequence,
             record_hash: root_hash,
-            envelope: envelope.clone(),
+            envelope,
             encoded_envelope: encoded,
         });
         Ok(CommitResult {
             sequence,
-            block_ids: envelope.block_ids,
+            block_ids: result_block_ids,
         })
     }
+}
+
+fn block_ids_cover_all(block_ids: &[BlockId], required: &BTreeSet<BlockId>) -> bool {
+    if block_ids.len() < required.len() {
+        return false;
+    }
+    if required.is_empty() {
+        return true;
+    }
+    if required.len() <= 8 {
+        return required.iter().all(|id| block_ids.contains(id));
+    }
+    let mut matched = BTreeSet::new();
+    for id in block_ids {
+        if required.contains(id) {
+            matched.insert(*id);
+            if matched.len() == required.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Frozen covered prefix of a rotation checkpoint. The bulk segment
@@ -4863,8 +5625,7 @@ pub(crate) struct PreparedRotationCheckpoint {
     staged_history_transactions: usize,
     unstaged_history_bytes: usize,
     parent_hash: [u8; 32],
-    history_manifest_segments: Vec<HistorySegmentReference>,
-    history_payload_index_root_id: Option<BlockId>,
+    history_manifest: Option<Arc<HistoryManifest>>,
     blocks: Arc<BlockStore>,
     /// Install-time artifact coordinates captured under the prepare hold so
     /// the rotation driver can pre-stage them outside the authority mutex:
@@ -4873,13 +5634,129 @@ pub(crate) struct PreparedRotationCheckpoint {
     data_dir: std::path::PathBuf,
     vfs: Arc<dyn crate::vfs::Vfs>,
     next_active_log_generation: u64,
+    pending_unlink: Option<crate::wal_retirement::UnlinkedWal>,
     sealed_log: Option<crate::control::SealedLog>,
+    /// Sealed predecessor WAL detached under `rotation.prepare` so its
+    /// preallocated zero-tail is trimmed off-mutex before segment encoding.
+    sealed_predecessor_wal: Option<ActiveLog>,
+    checkpoint_batch_bytes: u64,
+    present_manifest_pages: BTreeSet<BlockId>,
+}
+
+impl PreparedRotationCheckpoint {
+    /// Trims any unused preallocated zero-tail from the sealed predecessor WAL
+    /// outside the authority mutex. Idempotent; no-op once already trimmed.
+    pub(crate) fn trim_sealed_predecessor_wal(&mut self) -> io::Result<()> {
+        if let Some(mut predecessor) = self.sealed_predecessor_wal.take() {
+            predecessor.trim_preallocated_tail()?;
+        }
+        Ok(())
+    }
 }
 
 /// Pre-create the next-generation WAL file off the authority mutex. The
 /// install's `AlreadyExists` arm reuses an empty pre-staged file, so this is
 /// idempotent; failures only mean the install pays the create in-hold, as
 /// before (logged and tolerated by the driver).
+/// Off-mutex WAL handover pre-staging plan captured by the rotation driver
+/// before taking the `rotation.prepare` authority hold.
+pub(crate) struct RotationHandoverPrestage {
+    data_dir: PathBuf,
+    vfs: Arc<dyn Vfs>,
+    next_generation: u64,
+    wal_barrier: Option<crate::wal::WalBarrier>,
+    wal_len: u64,
+}
+
+/// Durably initialized successor WAL file created off-mutex for handover.
+pub(crate) struct PreStagedWal {
+    generation: u64,
+    log: ActiveLog,
+}
+
+/// Pre-creates and durably syncs the successor WAL file and awaits the active
+/// WAL barrier off the authority mutex so `rotation.prepare` skips file
+/// creation, directory fsync, and bulk WAL barrier waiting while holding the
+/// global writer lock.
+pub(crate) fn prestage_rotation_handover(
+    plan: &RotationHandoverPrestage,
+) -> io::Result<PreStagedWal> {
+    let log = prepare_empty_successor(&plan.data_dir, plan.next_generation, &plan.vfs)?;
+    if let Some(barrier) = &plan.wal_barrier {
+        let _ = barrier.wait_synced(
+            plan.wal_len,
+            std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
+        );
+    }
+    Ok(PreStagedWal {
+        generation: plan.next_generation,
+        log,
+    })
+}
+
+fn prepare_empty_successor(
+    data_dir: &Path,
+    generation: u64,
+    vfs: &Arc<dyn Vfs>,
+) -> io::Result<ActiveLog> {
+    match ActiveLog::initialize_generation_with_vfs(data_dir, generation, Arc::clone(vfs)) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut log =
+                ActiveLog::open_generation_with_vfs(data_dir, generation, Arc::clone(vfs))?;
+            log.resync_empty_generation(data_dir, vfs.as_ref())?;
+            Ok(log)
+        }
+        result => result,
+    }
+}
+
+/// Neither immutable files nor the empty successor expose a commit. Wait for
+/// both durability proofs before publishing CONTROL, even if one failed.
+fn publish_rotation_artifacts(
+    data_dir: &Path,
+    vfs: &Arc<dyn Vfs>,
+    generation: u64,
+    blocks: &BlockStore,
+    manifest: &mut HistoryManifest,
+    present: &BTreeSet<BlockId>,
+    writes: crate::history_payload::HistoryWrites,
+) -> io::Result<(BlockId, ActiveLog)> {
+    let concurrent = writes.is_batched() && vfs.supports_concurrent_file_publication();
+    let publish = || {
+        let _stage = crate::fsync_stats::StageTimer::diagnostic(
+            crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
+        );
+        let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_MANIFEST);
+        writes.publish_manifest(blocks, manifest, present)
+    };
+    let prepare = || {
+        let _stage = crate::fsync_stats::StageTimer::diagnostic(
+            crate::fsync_stats::STAGE_ROTATION_INSTALL_WAL,
+        );
+        prepare_empty_successor(data_dir, generation, vfs)
+    };
+    if !concurrent {
+        return Ok((publish()?, prepare()?));
+    }
+    let component = crate::fsync_stats::current_component();
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("tofu-db-successor".into())
+            .spawn_scoped(scope, || {
+                crate::fsync_stats::set_current_component(component);
+                prepare()
+            });
+        let published = publish();
+        let prepared = match worker {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => prepare(),
+        };
+        Ok((published?, prepared?))
+    })
+}
+
 pub(crate) fn prestage_rotation_wal(prepared: &PreparedRotationCheckpoint) -> io::Result<()> {
     if prepared.sealed_log.is_some() {
         return Ok(());
@@ -4893,6 +5770,15 @@ pub(crate) fn prestage_rotation_wal(prepared: &PreparedRotationCheckpoint) -> io
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Shared by raw and entity writers. Maintenance owns the checkpoint lane
+/// before any of this caller's publication work has begun.
+pub(crate) fn checkpoint_busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "tofu-db checkpoint deferred because maintenance owns publication",
+    )
 }
 
 /// Whether an error is the background pack's in-flight publication owning
@@ -5004,6 +5890,16 @@ pub(crate) struct RotationSegmentOutcome {
     payload_index_root_id: Option<BlockId>,
     payload_routing: Option<crate::history_payload::RoutingRoot>,
     indexed_payload_ids: BTreeSet<BlockId>,
+    /// A sealed prefix already owns an immutable manifest. As with all
+    /// phase-two writes, CONTROL is the only publication point.
+    sealed_manifest: Option<Box<(HistoryManifest, BlockId)>>,
+}
+
+fn missing_sealed_manifest() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "sealed checkpoint missing durable manifest",
+    )
 }
 
 /// Phase 2 of the mutex-free rotation checkpoint: encode the covered prefix
@@ -5012,6 +5908,17 @@ pub(crate) struct RotationSegmentOutcome {
 pub(crate) fn encode_rotation_segments(
     snapshot: &PreparedRotationCheckpoint,
 ) -> io::Result<RotationSegmentOutcome> {
+    let mut writes =
+        crate::history_payload::HistoryWrites::batched(snapshot.checkpoint_batch_bytes);
+    let outcome = encode_rotation_segments_with(snapshot, &mut writes)?;
+    writes.flush(&snapshot.blocks)?;
+    Ok(outcome)
+}
+
+fn encode_rotation_segments_with(
+    snapshot: &PreparedRotationCheckpoint,
+    writes: &mut crate::history_payload::HistoryWrites,
+) -> io::Result<RotationSegmentOutcome> {
     snapshot.blocks.flush_pending_subset(&BTreeSet::new())?;
     let mut new_references = Vec::new();
     let mut locations = BTreeMap::new();
@@ -5019,7 +5926,7 @@ pub(crate) fn encode_rotation_segments(
     for reference in &snapshot.staged_history {
         let encoded = snapshot.blocks.get(reference.block_id)?;
         let (reference, index) =
-            crate::history_payload::persist_segment(&snapshot.blocks, &encoded, reference.clone())?;
+            writes.persist_segment(&snapshot.blocks, encoded, reference.clone())?;
         locations.extend(index.locations());
         indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
         indexed_payload_ids.insert(reference.block_id);
@@ -5028,31 +5935,28 @@ pub(crate) fn encode_rotation_segments(
     }
     let remaining = &snapshot.covered[snapshot.staged_history_transactions..];
     if !remaining.is_empty() {
-        visit_segments(remaining, snapshot.parent_hash, |segment| {
-            let block_id = BlockId::for_payload(&segment.encoded);
-            let reference = HistorySegmentReference {
-                block_id,
-                payload_index_block_id: None,
-                first_sequence: segment.first_sequence,
-                last_sequence: segment.last_sequence,
-                parent_hash: segment.parent_hash,
-                terminal_hash: segment.terminal_hash,
-            };
-            let (reference, index) = crate::history_payload::persist_segment(
-                &snapshot.blocks,
-                &segment.encoded,
-                reference,
-            )?;
-            locations.extend(index.locations());
-            indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
-            indexed_payload_ids.insert(reference.block_id);
-            indexed_payload_ids.extend(reference.payload_index_block_id);
-            new_references.push(reference);
-            Ok(())
-        })?;
+        writes.visit_fresh(
+            &snapshot.blocks,
+            remaining,
+            snapshot.parent_hash,
+            |reference, index| {
+                locations.extend(index.locations());
+                indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
+                indexed_payload_ids.insert(reference.block_id);
+                indexed_payload_ids.extend(reference.payload_index_block_id);
+                new_references.push(reference);
+            },
+        )?;
     }
-    let previous = snapshot
-        .history_payload_index_root_id
+    let previous_segments: &[HistorySegmentReference] = snapshot
+        .history_manifest
+        .as_deref()
+        .map_or(&[], |manifest| manifest.segments.as_slice());
+    let previous_payload_index_root_id = snapshot
+        .history_manifest
+        .as_deref()
+        .and_then(|manifest| manifest.payload_index_root_id);
+    let previous = previous_payload_index_root_id
         .map(|id| {
             crate::history_payload::RoutingRoot::decode(
                 &snapshot.blocks.get_materialized_shared(id)?,
@@ -5061,29 +5965,62 @@ pub(crate) fn encode_rotation_segments(
         .transpose()?;
     let payload_routing = if previous.is_some() || !locations.is_empty() {
         // Exactly the segments of the manifest every install publishes.
-        let retained: BTreeSet<BlockId> = snapshot
-            .history_manifest_segments
+        let retained: BTreeSet<BlockId> = previous_segments
             .iter()
             .chain(&new_references)
             .map(|reference| reference.block_id)
             .collect();
-        Some(
-            previous
-                .unwrap_or_default()
-                .append(&snapshot.blocks, &locations, &retained)?,
-        )
+        Some(previous.unwrap_or_default().append_with(
+            &snapshot.blocks,
+            &locations,
+            &retained,
+            writes,
+        )?)
     } else {
         None
     };
-    let payload_index_root_id = payload_routing
-        .as_ref()
-        .map(|root| snapshot.blocks.put_loose(&root.encode()?))
-        .transpose()?;
+    let payload_index_root_id = if locations.is_empty() {
+        // An identifier-only suffix has not changed the published routing tree.
+        previous_payload_index_root_id
+    } else {
+        payload_routing
+            .as_ref()
+            .map(|root| writes.put(&snapshot.blocks, root.encode()?))
+            .transpose()?
+    };
+    let sealed_manifest = if let Some(sealed) = snapshot.sealed_log.as_ref() {
+        let mut segments = Vec::with_capacity(previous_segments.len() + new_references.len());
+        segments.extend_from_slice(previous_segments);
+        segments.extend(new_references.iter().cloned());
+        let mut manifest = HistoryManifest {
+            manifest_page_ids: Vec::new(),
+            checkpoint_sequence: sealed.terminal_sequence,
+            checkpoint_hash: sealed.terminal_hash,
+            payload_index_root_id,
+            segments,
+            page_cache: Default::default(),
+        };
+        // A sealed predecessor's tip cannot move. The manifest belongs to
+        // that prefix alone, so it can join the last immutable batch before
+        // reserving the CONTROL lane or capturing a successor WAL cover.
+        let _timer = crate::fsync_stats::StageTimer::diagnostic(
+            crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
+        );
+        let manifest_id = std::mem::take(writes).publish_manifest(
+            &snapshot.blocks,
+            &mut manifest,
+            &snapshot.present_manifest_pages,
+        )?;
+        Some(Box::new((manifest, manifest_id)))
+    } else {
+        None
+    };
     Ok(RotationSegmentOutcome {
         new_references,
         payload_index_root_id,
         payload_routing,
         indexed_payload_ids,
+        sealed_manifest,
     })
 }
 
@@ -5103,28 +6040,22 @@ fn append_rotation_suffix(
         .last()
         .map_or(parent_fallback, |reference| reference.terminal_hash);
     let mut locations = BTreeMap::new();
-    visit_segments(window, parent, |segment| {
-        let reference = HistorySegmentReference {
-            block_id: BlockId::for_payload(&segment.encoded),
-            payload_index_block_id: None,
-            first_sequence: segment.first_sequence,
-            last_sequence: segment.last_sequence,
-            parent_hash: segment.parent_hash,
-            terminal_hash: segment.terminal_hash,
-        };
-        let (reference, index) =
-            crate::history_payload::persist_segment(blocks, &segment.encoded, reference)?;
-        locations.extend(index.locations());
-        outcome
-            .indexed_payload_ids
-            .extend(index.entries.iter().map(|entry| entry.0));
-        outcome.indexed_payload_ids.insert(reference.block_id);
-        outcome
-            .indexed_payload_ids
-            .extend(reference.payload_index_block_id);
-        outcome.new_references.push(reference);
-        Ok(())
-    })?;
+    crate::history_payload::HistoryWrites::default().visit_fresh(
+        blocks,
+        window,
+        parent,
+        |reference, index| {
+            locations.extend(index.locations());
+            outcome
+                .indexed_payload_ids
+                .extend(index.entries.iter().map(|entry| entry.0));
+            outcome.indexed_payload_ids.insert(reference.block_id);
+            outcome
+                .indexed_payload_ids
+                .extend(reference.payload_index_block_id);
+            outcome.new_references.push(reference);
+        },
+    )?;
     if !locations.is_empty() {
         let retained: BTreeSet<BlockId> = retained_history
             .iter()
@@ -5159,6 +6090,7 @@ pub(crate) struct PreparedPackAdoption {
     segment_id: Uuid,
     overflow: Option<(PayloadSegmentReference, Uuid)>,
     packed: BTreeSet<BlockId>,
+    deduplicated_retired: BTreeSet<BlockId>,
     manifest: PayloadManifest,
     manifest_bytes: Vec<u8>,
     manifest_block_id: BlockId,
@@ -5323,7 +6255,7 @@ pub(crate) fn publish_prepared_pack_adoption(
             ids.sort_unstable();
             ids.dedup();
             let stop = prepared.stop.clone();
-            let merged = store.create(merge_id, ids, |id| {
+            let (reference, merged) = store.create_verified(merge_id, ids, |id| {
                 if stop
                     .as_ref()
                     .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire))
@@ -5339,12 +6271,9 @@ pub(crate) fn publish_prepared_pack_adoption(
                     )
                 })
             })?;
-            let reference = PayloadSegmentReference::new(
-                merged.metadata(),
-                merged.first_block_id(),
-                merged.last_block_id(),
-            )?;
-            prepared.blocks.verify_payload_segment(&reference)?;
+            prepared
+                .blocks
+                .install_verified_payload_segment(&reference, merged)?;
             let mut references = prepared.manifest.segments.clone();
             references[index] = reference;
             prepared.manifest = PayloadManifest::new(references)?;
@@ -5388,7 +6317,26 @@ pub(crate) fn publish_prepared_pack_adoption(
     prepared
         .blocks
         .install_payload_manifest(prepared.manifest.clone())?;
+    // Both CONTROL slots now name this catalog; witness it for bounded
+    // reopens exactly like the synchronous publication funnel.
+    if let Err(error) = prepared.blocks.record_recovery_witness(
+        prepared.manifest_block_id,
+        prepared.manifest_next.durable_sequence,
+    ) {
+        crate::engine_log::warn(
+            "recovery",
+            &format!(
+                "step=witness_unrecorded manifest={} error={error}",
+                prepared.manifest_block_id.to_hex()
+            ),
+        );
+    }
     prepared.blocks.retire_staged_payloads(&prepared.packed)?;
+    if !prepared.deduplicated_retired.is_empty() {
+        prepared
+            .blocks
+            .retire_staged_payloads(&prepared.deduplicated_retired)?;
+    }
     prepared.blocks.flush_pending_subset(&BTreeSet::new())?;
     // Retired sources are parked, not unlinked: a reader holding the
     // pre-install candidate snapshot can still resolve every manifest
@@ -5406,12 +6354,83 @@ pub(crate) fn publish_prepared_pack_adoption(
     Ok(())
 }
 
+pub(crate) struct PreparedExternalSegmentAdoption {
+    batch: crate::block::PackedSegmentBatch,
+    manifest: PayloadManifest,
+    manifest_bytes: Vec<u8>,
+    manifest_block_id: BlockId,
+    catchup: Option<ControlState>,
+    manifest_next: ControlState,
+    stabilize_next: ControlState,
+    blocks: Arc<BlockStore>,
+    control: Arc<Mutex<ControlFile>>,
+    wal_cover: Option<crate::wal::PublicationWalCover>,
+    restart_required: Arc<std::sync::atomic::AtomicBool>,
+    completed: bool,
+}
+
+impl Drop for PreparedExternalSegmentAdoption {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.restart_required
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Phase 2 (runs completely outside the authority mutex): syncs the WAL cover,
+/// publishes the extended `PayloadManifest` and stabilized CONTROL slots,
+/// installs the read catalog, retires staged copies, and admits payloads to
+/// the shared block cache.
+pub(crate) fn publish_prepared_external_segment_adoption(
+    prepared: &PreparedExternalSegmentAdoption,
+) -> io::Result<()> {
+    if let Some(cover) = &prepared.wal_cover {
+        cover.sync()?;
+    }
+    let mut control = prepared
+        .control
+        .lock()
+        .map_err(|_| io::Error::other("tofu-db CONTROL lock is poisoned"))?;
+    if let Some(catchup) = &prepared.catchup {
+        control.publish(catchup)?;
+    }
+    prepared.blocks.put_loose(&prepared.manifest_bytes)?;
+    control.publish(&prepared.manifest_next)?;
+    control.publish(&prepared.stabilize_next)?;
+    drop(control);
+    prepared
+        .blocks
+        .install_payload_manifest(prepared.manifest.clone())?;
+    if let Err(error) = prepared.blocks.record_recovery_witness(
+        prepared.manifest_block_id,
+        prepared.manifest_next.durable_sequence,
+    ) {
+        crate::engine_log::warn(
+            "recovery",
+            &format!(
+                "step=witness_unrecorded manifest={} error={error}",
+                prepared.manifest_block_id.to_hex()
+            ),
+        );
+    }
+    let packed_ids: Vec<BlockId> = prepared.batch.packed_ids.iter().copied().collect();
+    prepared.blocks.note_packed(&packed_ids)?;
+    prepared
+        .blocks
+        .retire_staged_payloads(&prepared.batch.packed_ids)?;
+    prepared
+        .blocks
+        .cache_shared_payloads(&prepared.batch.payloads)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     include!("engine_tests.rs");
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "engine_restart_open_tests.rs"]
 mod restart_open_tests;
 

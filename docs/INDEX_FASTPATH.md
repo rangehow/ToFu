@@ -5,7 +5,7 @@ latency even for reconstructible indexes. The project file index historically
 used the sessions directory inside that checkout. Placing the database authority
 or unfinished task files on a disposable local disk would change durability.
 
-**Decision.** Reuse `serverctl_pkg/local_placement.py` for automatic file-index
+**Decision.** Reuse `packages/tofu-manager/` for automatic file-index
 and native search-index placement. `TOFU_INDEX_FASTPATH=auto` is the default.
 Only a network/userspace source (or an unclassified source measured above
 50 microseconds) and a local target with at least a 3x median metadata win
@@ -28,8 +28,8 @@ Apply environment changes at the next normal restart.
 
 File-index namespaces hash the canonical sessions root. Their atomic blob
 publication, freshness limits, write invalidation and complete result behavior
-remain owned by `tree_index.py`; which files an index lists is Git's view of
-the work tree (`tree_index_coverage.py`, decision record in
+remain owned by `tree_index`; which files an index lists is Git's view of
+the work tree (`tree_index_coverage`, decision record in
 [tools_execution.md](modules/tools_execution.md#the-file-index-lists-what-git-lists)). This reduces persistence/reload and synchronous
 invalidation I/O used by file tools and index-backed command paths. The optional
 content cache below owns file bytes separately. Neither redirects arbitrary
@@ -111,7 +111,7 @@ fails with `ENOSPC`, and the free count is below the engine's own
 16,777-inode search-volume reserve, so projection writes pause as well.
 
 **Decision.** The projection reuses the census and headroom rules of an
-automatic native front (`lib/storage_authority_sql/native_fastpath_auto.py`);
+automatic native front (`packages/tofu-sql-authority/`);
 no new threshold or setting is introduced.
 
 - A new local copy is admitted only with room for the measured data-volume
@@ -161,7 +161,7 @@ front's measured rules already answer the same question.
 **Problem.** A project may contain terabytes of data, dependencies and Git
 history. Copying it before a command can cost more than the work. A second
 writable tree also needs explicit publication and recovery authority. The old
-`content_shadow.py` was not connected to production search; it tried to fill
+`content_shadow` was not connected to production search; it tried to fill
 an entire index, required completeness and trusted second-resolution metadata.
 
 **Decision.** Indexed `grep` uses the same search engine over a mixture of local
@@ -201,7 +201,7 @@ repeats the live search within the original deadline and bypasses that root's
 cache for 60 seconds. Validation uses eight physical I/O groups through the
 existing project demand executor, with joined lifetime; no hardware-derived
 worker/task cap is introduced. The grouping is defined once in
-`lib/observability.map_in_io_groups`, which memory listing also uses. All normal partial, timeout, paging, count and
+lib/observability.map_in_io_groups, which memory listing also uses. All normal partial, timeout, paging, count and
 remainder evidence remain with the search owner. Only filename fields are
 rewritten; matched user content is never rewritten.
 
@@ -238,7 +238,7 @@ live shared checkout or its data to enable these caches.
 
 ## Measurement and verification
 
-`python3 benchmarks/index_fastpath.py --source <network-directory> --local
+`python3 benchmarks/index_fastpath --source <network-directory> --local
 <non-temporary-local-directory>` creates only disposable owned directories.
 It alternates nine pairs after equal warmup, executes the same production
 serializer/loader and verifies all paths, sizes and mtimes after every read.
@@ -254,7 +254,7 @@ remains even with a local blob. Each run verified all 20 roundtrips.
 This is an index-storage observation, not end-to-end command or transaction
 latency. Automatic selection remains measurement-gated on each deployment.
 
-`benchmarks/project_content_fastpath.py --source-parent <network-directory>
+`benchmarks/project_content_fastpath --source-parent <network-directory>
 --cache-parent <local-directory>` measures complete indexed search, including
 both freshness passes, path rewriting and joined validation carriers. It
 creates disposable fixtures, records copy cost separately, alternates nine

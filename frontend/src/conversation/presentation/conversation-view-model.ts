@@ -54,6 +54,10 @@ import {
   insertCoordinatorReports,
   placeCoordinatorReports,
 } from './view-model/report-placement';
+import {
+  classifyInternalWakeTurn,
+  isSilentBackgroundTurn,
+} from './lead-signal-classification';
 
 export type {
   ConversationBlockKind,
@@ -123,6 +127,7 @@ interface TurnVmMemoEntry {
   commandPending: string;
   translationMode: string;
   costSignature: string;
+  parentRequestedModel: string;
   inspector: boolean;
   translationActivity: TranslationActivity | undefined;
   vm: ConversationTurnViewModel;
@@ -411,6 +416,11 @@ function composeSelection(
         const costSignatureForMetadata = turn.projection.cost
           ? undefined
           : presentation.costSignatureByTurnId?.get(turn.turnId);
+        const parentContextSnapshot = turn.actor !== 'human' && turn.parentTurnId
+          ? state.turnsById[turn.parentTurnId]?.projection?.contextSnapshot?.snapshot
+          : undefined;
+        const parentRequestedModel = typeof parentContextSnapshot?.model === 'string'
+          ? parentContextSnapshot.model.trim() : '';
         const inspectorEnabled = Boolean(presentation.requestInspectorEnabled);
         const hostedReports = reportsByHost.get(turn.turnId);
         const plain = !hostedReports && branches.length === 0
@@ -425,6 +435,7 @@ function composeSelection(
               && cached.commandPending === commandPendingValue
               && cached.translationMode === preferredTranslationMode
               && cached.costSignature === (costSignatureForMetadata || '')
+              && cached.parentRequestedModel === parentRequestedModel
               && cached.taskTimePresentations === taskTimePresentations
               && cached.inspector === inspectorEnabled
               && cached.translationActivity === translationActivity) {
@@ -526,9 +537,10 @@ function composeSelection(
            * fill (historical turns without a stamped cost) needs the
            * presentation-state signature. */
           costSignatureForMetadata,
+          parentRequestedModel || undefined,
         );
         if (taskTimePresentations?.length) metadata.taskTimePresentations = taskTimePresentations;
-        const turnVm: ConversationTurnViewModel = {
+        const baseTurnVm: ConversationTurnViewModel = {
           turnId: turn.turnId,
           presentationId: turn.presentationId || turn.turnId,
           laneId: laneIdUsed,
@@ -543,16 +555,23 @@ function composeSelection(
           projectionRevision: Number(turn.projectionRevision || 0),
           commandPending,
           finish,
+          actions: [],
+          blocks,
+          branches,
+          metadata,
+          source: turn,
+        };
+        const internalCoordinationTurn = classifyInternalWakeTurn(baseTurnVm) !== null
+          || isSilentBackgroundTurn(baseTurnVm);
+        const turnVm: ConversationTurnViewModel = {
+          ...baseTurnVm,
           actions: actionsFor(
             turn.actor, laneIdUsed, commandPending, finish,
             metadata.translation, turn.status, taskId,
             inspectorEnabled,
             Boolean(turn.projection.backgroundCommand),
+            internalCoordinationTurn,
           ),
-          blocks,
-          branches,
-          metadata,
-          source: turn,
         };
         if (plain) {
           turnVmMemo.set(turn, {
@@ -561,6 +580,7 @@ function composeSelection(
             commandPending: commandPendingValue,
             translationMode: preferredTranslationMode,
             costSignature: costSignatureForMetadata || '',
+            parentRequestedModel,
             taskTimePresentations,
             inspector: inspectorEnabled,
             translationActivity,

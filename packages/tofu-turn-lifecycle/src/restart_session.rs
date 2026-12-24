@@ -1,6 +1,6 @@
-//! Restart resume (`restart_resume.py`), session observation/control
-//! (`session_control.py`, `session_model.py`), and coordinator worker helpers
-//! (`coordinator_workers.py`).
+//! Restart resume (`restart_resume`), session observation/control
+//! (`session_control`, `session_model`), and coordinator worker helpers
+//! (`coordinator_workers`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -29,7 +29,7 @@ const WORKER_TERMINAL: &[&str] = &[
 ];
 const HELD_DELIVERY: &[&str] = &["blocked", "failed", "preserved"];
 
-// ── restart_resume.py ──────────────────────────────────────────────────────
+// ── restart_resume ──────────────────────────────────────────────────────
 
 pub fn unknown_effects_to_review(turn: &Value) -> Vec<Value> {
     let Some(effects) = turn
@@ -109,6 +109,18 @@ pub fn pause_reason(previous_shutdown: &Value) -> Option<Value> {
             "reason": "manual shutdown: the owner stopped the server, so nothing resumes by itself",
         }));
     }
+    // A second, separately named guard for a different shape: stops that were
+    // asked for and never finished draining. It is deliberately worded as a
+    // hang, not a crash loop — a drain timeout is a `clean` stop, and calling it
+    // a crash is the lie the three-state settlement removed. Nothing is lost by
+    // keeping it out of `restart_storm`: the two never share evidence (a drain
+    // timeout is `clean`, which the crash gate skips by design).
+    if obj.get("drain_timeout_repeat").is_some_and(is_truthy) {
+        return Some(json!({
+            "guard": "drain_timeout_repeat",
+            "reason": "repeated unfinished stops: the engine was asked to stop and did not finish draining, over and over, so automatic resume stands down and cannot re-run paid turns into it; Continue it once a stop finishes draining again",
+        }));
+    }
     None
 }
 
@@ -158,7 +170,6 @@ pub fn merge_restart_candidates(named: &[Value]) -> Vec<Value> {
     order.into_iter().filter_map(|k| map.remove(&k)).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn restart_result_row(
     owner: &Value,
     conversation_id: &str,
@@ -444,7 +455,7 @@ pub fn failed_notice_resume_precheck(turn: &Value) -> Value {
     }
 }
 
-// ── session_control.py & session_model.py ──────────────────────────────────
+// ── session_control & session_model ──────────────────────────────────
 
 pub fn turn_view(turn: &Value) -> Value {
     let mut out = Map::new();
@@ -499,14 +510,14 @@ pub fn validate_window_cursor(arguments: &Value) -> Result<(String, Option<i64>)
     let lane = match lane_val {
         None => "main".to_owned(),
         Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 128 => s.clone(),
-        _ => return Err(RpcError::value("lane_id must be a Turn laneId")),
+        _ => return Err(crate::error::value("lane_id must be a Turn laneId")),
     };
     let before = match arguments.get("before_ordinal") {
         None | Some(Value::Null) => None,
         Some(v) => match strict_i64(v) {
             Some(n) if n >= 0 => Some(n),
             _ => {
-                return Err(RpcError::value(
+                return Err(crate::error::value(
                     "before_ordinal must be a window.next_before_ordinal value",
                 ));
             }
@@ -515,7 +526,6 @@ pub fn validate_window_cursor(arguments: &Value) -> Result<(String, Option<i64>)
     Ok((lane, before))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn session_control_command_id(
     owner: i64,
     coord_id: &str,
@@ -568,7 +578,7 @@ pub fn held_resume_option(
             .map(crate::projection::value_to_py_str)
             .unwrap_or_else(|| "None".to_owned());
         let cause_s = cause.filter(|s| !s.is_empty()).unwrap_or("no cause");
-        return Err(RpcError::value(format!(
+        return Err(crate::error::value(format!(
             "resume continues a Worker a lead held; this Turn is {status_s} ({cause_s}). Use the operation its settlement.resumeOptions offers instead"
         )));
     }
@@ -587,7 +597,7 @@ pub fn held_resume_option(
             }
         }
     }
-    Err(RpcError::value(
+    Err(crate::error::value(
         "This held Turn offers no continue or checkpoint_resume; follow_up gives it a new instruction instead",
     ))
 }
@@ -599,7 +609,7 @@ pub fn validate_session_model_request(arguments: &Value) -> Result<Value, RpcErr
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if !ok {
-            return Err(RpcError::value(format!("{name} is required")));
+            return Err(crate::error::value(format!("{name} is required")));
         }
     }
     let model_val = arguments.get("model");
@@ -609,7 +619,7 @@ pub fn validate_session_model_request(arguments: &Value) -> Result<Value, RpcErr
             Value::String(s.trim().to_owned())
         }
         _ => {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "model must be a model id of 1–256 characters, or null to clear the session override",
             ));
         }
@@ -619,7 +629,7 @@ pub fn validate_session_model_request(arguments: &Value) -> Result<Value, RpcErr
         .and_then(Value::as_str)
         .unwrap_or("");
     if reason.chars().count() > 2048 {
-        return Err(RpcError::value("reason exceeds 2048 characters"));
+        return Err(crate::error::value("reason exceeds 2048 characters"));
     }
     Ok(json!({
         "conversation_id": arguments["conversation_id"],
@@ -628,7 +638,7 @@ pub fn validate_session_model_request(arguments: &Value) -> Result<Value, RpcErr
     }))
 }
 
-// ── coordinator_workers.py ─────────────────────────────────────────────────
+// ── coordinator_workers ─────────────────────────────────────────────────
 
 pub fn worker_phase(row: &Value) -> &'static str {
     let status = row.get("status").and_then(Value::as_str).unwrap_or("");
@@ -727,29 +737,388 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lane_tail_verdict_ignores_ingested_turns() {
-        let later = vec![
+    fn unknown_effects_lane_tail_and_pause_reason_cover_all_guards() {
+        let turn = json!({
+            "settlement": {
+                "error": {
+                    "unknownEffects": [
+                        {"toolName": "run_command", "toolCallId": "call_1"},
+                        "ignored_non_object",
+                        {"toolName": "edit_file", "toolCallId": "call_2"}
+                    ]
+                }
+            }
+        });
+        let effects = unknown_effects_to_review(&turn);
+        assert_eq!(effects.len(), 2);
+        let desc = describe_unknown_effects(&effects);
+        assert!(desc.contains("run_command call_1, edit_file call_2"));
+        assert!(unknown_effects_to_review(&json!({})).is_empty());
+
+        // Ignores ingested turns; flags real human input queued before interrupted_at vs after.
+        let later_ingested = vec![
             json!({"turnId": "t2", "actor": "human", "kind": "ingested", "createdAt": 100}),
             json!({"turnId": "t3", "actor": "assistant", "kind": "reply", "createdAt": 200}),
         ];
-        let v = lane_tail_verdict(&later, Some(150.0));
-        assert_eq!(v["supersededBy"], Value::Null);
-        assert_eq!(v["later"], 2);
+        let v_ing = lane_tail_verdict(&later_ingested, Some(150.0));
+        assert_eq!(v_ing["supersededBy"], Value::Null);
+        assert_eq!(v_ing["tail"], false);
+        assert_eq!(v_ing["later"], 2);
+
+        let later_queued = vec![
+            json!({"turnId": "t-human", "actor": "human", "kind": "message", "createdAt": 120.0}),
+            json!({"turnId": "t-reply", "actor": "assistant", "status": "completed"}),
+        ];
+        let v_q = lane_tail_verdict(&later_queued, Some(150.0));
+        assert_eq!(v_q["supersededBy"], "t-human");
+        assert_eq!(v_q["queued"], true);
+        assert_eq!(
+            reply_state(&later_queued, "t-human"),
+            "; its reply is completed"
+        );
+
+        assert_eq!(
+            pause_reason(&json!({"restart_storm": true})).unwrap()["guard"],
+            "restart_storm"
+        );
+        assert_eq!(
+            pause_reason(&json!({"verdict": "clean", "reason": "manual"})).unwrap()["guard"],
+            "manual_shutdown"
+        );
+        assert_eq!(
+            pause_reason(&json!({"drain_timeout_repeat": true})).unwrap()["guard"],
+            "drain_timeout_repeat"
+        );
+        assert_eq!(
+            pause_reason(&json!({"verdict": "clean", "reason": "upgrade"})),
+            None
+        );
+        assert_eq!(pause_reason(&Value::Null), None);
     }
 
     #[test]
-    fn worker_phase_covers_delivery_and_review() {
+    fn merge_candidates_summary_and_describe_conversation_state_cover_every_branch() {
+        let merged = merge_restart_candidates(&[
+            json!({"owner": 1, "conversationId": "c1", "turnId": null}),
+            json!({"owner": 1, "conversationId": "c1", "turnId": "t1", "attemptId": "a1"}),
+            json!({"owner": 1, "conversationId": "c1", "turnId": "t1", "attemptId": "dup"}),
+            json!({"owner": 1, "conversationId": "c2"}),
+            json!({"owner": "bad", "conversationId": "c3"}),
+        ]);
+        // Turnless row for c1 is dropped because t1 exists; duplicate t1 deduplicated; c2 kept.
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["conversationId"], "c1");
+        assert_eq!(merged[0]["attemptId"], "a1");
+        assert_eq!(merged[1]["conversationId"], "c2");
+        assert!(merged[1]["turnId"].is_null());
+
+        let r1 = restart_result_row(
+            &json!(1),
+            "c1",
+            "resumed",
+            "ok",
+            None,
+            &json!("t1"),
+            &json!("a1"),
+            &json!("continue"),
+            &Value::Null,
+        );
+        let r2 = restart_result_row(
+            &json!(1),
+            "c2",
+            "failed",
+            "missing checkpoint",
+            None,
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+        );
+        assert_eq!(r1["disposition"], "resumed");
+        assert_eq!(r2["disposition"], "lost");
+        let summary = format_restart_summary(&[r1, r2]);
+        assert_eq!(summary["warning"], true);
+        let msg = summary["message"].as_str().unwrap();
+        assert!(msg.contains("1 of 2 interrupted conversation(s) resumed"));
+        assert!(msg.contains("resumed=1"));
+        assert!(msg.contains("lost=1"));
+        assert!(msg.contains("c2: lost (missing checkpoint)"));
+
+        // describe_conversation_state branches:
+        assert_eq!(
+            describe_conversation_state(&Value::Null, &[], &Value::Null, None, &Value::Null),
+            "no Turn found"
+        );
+        assert_eq!(
+            describe_conversation_state(
+                &json!({"status": "running"}),
+                &[],
+                &json!({"operation": "continue", "createdAt": 20_000}),
+                Some(10.0),
+                &Value::Null
+            ),
+            "resumed from its checkpoint (continue), running"
+        );
+        assert_eq!(
+            describe_conversation_state(
+                &json!({"status": "pending"}),
+                &[],
+                &json!({"operation": "send", "createdAt": 5_000}),
+                Some(10.0),
+                &Value::Null
+            ),
+            "kept running through the restart"
+        );
+        assert_eq!(
+            describe_conversation_state(
+                &json!({"status": "interrupted", "settlement": {"cause": "server_restart"}}),
+                &[],
+                &json!({"settledAt": 9_000}),
+                Some(10.0),
+                &json!({"outcome": "not_resumed", "reason": "manual shutdown"})
+            ),
+            "still interrupted, not resumed: manual shutdown"
+        );
+        assert_eq!(
+            describe_conversation_state(
+                &json!({"status": "completed"}),
+                &[],
+                &json!({"operation": "checkpoint_resume", "createdAt": 20_000}),
+                Some(10.0),
+                &Value::Null
+            ),
+            "resumed from its checkpoint (checkpoint_resume), then completed"
+        );
+        assert_eq!(
+            describe_conversation_state(
+                &json!({"status": "completed"}),
+                &[],
+                &json!({"createdAt": 1_000, "settledAt": 5_000}),
+                Some(10.0),
+                &Value::Null
+            ),
+            "not interrupted by this restart: its latest work completed before it"
+        );
+    }
+
+    #[test]
+    fn failed_notice_resume_precheck_enforces_every_safety_gate() {
+        assert_eq!(failed_notice_resume_precheck(&Value::Null)["ok"], false);
+        assert_eq!(
+            failed_notice_resume_precheck(&json!({"status": "completed"}))["ok"],
+            false
+        );
+        assert_eq!(
+            failed_notice_resume_precheck(&json!({"status": "failed"}))["reason"],
+            "this failed Turn has no Attempt to resume"
+        );
+
+        let base = json!({
+            "status": "failed",
+            "currentAttemptId": "att-1",
+            "settlement": {
+                "error": {"kind": "abnormal_stop", "raw": "empty_stop"},
+                "resumeOptions": [{"operation": "continue", "anchor": "a1"}]
+            },
+            "projection": {"content": "", "segments": []},
+            "parentTurn": {"turnId": "notice-1"}
+        });
+        let ok = failed_notice_resume_precheck(&base);
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["option"]["operation"], "continue");
+
+        // Rejects non-empty content, deliberate-silence, missing parentTurn, answer_guidance, missing continue.
+        let mut with_content = base.clone();
+        with_content["projection"]["content"] = json!("already answered");
+        assert!(failed_notice_resume_precheck(&with_content)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("already has an answer"));
+
+        let mut silent = base.clone();
+        silent["projection"]["segments"] = json!([{"noteKind": "deliberate-silence"}]);
+        assert!(failed_notice_resume_precheck(&silent)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("already declared reviewed"));
+
+        let mut no_parent = base.clone();
+        no_parent.as_object_mut().unwrap().remove("parentTurn");
+        assert!(failed_notice_resume_precheck(&no_parent)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("notice input Turn is required"));
+
+        let mut guidance = base.clone();
+        guidance["settlement"]["resumeOptions"] =
+            json!([{"operation": "answer_guidance"}, {"operation": "continue"}]);
+        assert!(failed_notice_resume_precheck(&guidance)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("answer_guidance"));
+
+        let mut regen_only = base;
+        regen_only["settlement"]["resumeOptions"] = json!([{"operation": "regenerate"}]);
+        assert!(failed_notice_resume_precheck(&regen_only)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("offers no continue/checkpoint resume"));
+    }
+
+    #[test]
+    fn session_control_model_validation_and_worker_filtering_enforced() {
+        let tv = turn_view(&json!({"turnId": "t1", "status": "running", "secret": "dropped"}));
+        assert_eq!(tv, json!({"turnId": "t1", "status": "running"}));
+        let av = attempt_view(&json!({"attemptId": "a1", "operation": "send", "extra": 1}));
+        assert_eq!(av, json!({"attemptId": "a1", "operation": "send"}));
+
+        assert_eq!(
+            validate_window_cursor(&json!({})),
+            Ok(("main".to_owned(), None))
+        );
+        assert_eq!(
+            validate_window_cursor(&json!({"lane_id": "sub", "before_ordinal": 5})),
+            Ok(("sub".to_owned(), Some(5)))
+        );
+        assert_eq!(
+            validate_window_cursor(&json!({"lane_id": ""})),
+            Err(crate::error::value("lane_id must be a Turn laneId"))
+        );
+        assert_eq!(
+            validate_window_cursor(&json!({"before_ordinal": -1})),
+            Err(crate::error::value(
+                "before_ordinal must be a window.next_before_ordinal value"
+            ))
+        );
+
+        let cmd1 = session_control_command_id(
+            1,
+            "c1",
+            &json!(2),
+            "k",
+            "conv",
+            "t1",
+            "a1",
+            "resume",
+            &json!(null),
+            &json!(null),
+            None,
+        );
+        let cmd2 = session_control_command_id(
+            1,
+            "c1",
+            &json!(2),
+            "k",
+            "conv",
+            "t1",
+            "a1",
+            "follow_up",
+            &json!(null),
+            &json!(null),
+            Some(("do x", &Value::Null)),
+        );
+        assert!(cmd1.starts_with("session-control:"));
+        assert_ne!(cmd1, cmd2);
+
+        let held_turn = json!({
+            "status": "interrupted",
+            "settlement": {
+                "cause": "lead_hold",
+                "resumeOptions": [
+                    {"operation": "checkpoint_resume", "anchor": "cp-1"},
+                    {"operation": "continue", "anchor": "cont-1"}
+                ]
+            }
+        });
+        assert_eq!(
+            held_resume_option(&held_turn, "lead_hold"),
+            Ok(("continue".to_owned(), json!("cont-1")))
+        );
+        let wrong_cause = held_resume_option(&held_turn, "other_hold").unwrap_err();
+        assert_eq!(wrong_cause.error_type, "value_error");
+        assert!(wrong_cause.message.contains("lead_hold"));
+
+        let model_ok = validate_session_model_request(&json!({
+            "conversation_id": "c1",
+            "reason": "upgrade model",
+            "idempotency_key": "k1",
+            "model": "  gpt-5.4  "
+        }))
+        .unwrap();
+        assert_eq!(model_ok["model"], "gpt-5.4");
+        let model_clear = validate_session_model_request(&json!({
+            "conversation_id": "c1",
+            "reason": "reset",
+            "idempotency_key": "k2",
+            "model": null
+        }))
+        .unwrap();
+        assert!(model_clear["model"].is_null());
+        assert_eq!(
+            validate_session_model_request(&json!({"conversation_id": "c1", "reason": "r", "idempotency_key": "k", "model": "   "})),
+            Err(crate::error::value(
+                "model must be a model id of 1–256 characters, or null to clear the session override"
+            ))
+        );
+        assert_eq!(
+            validate_session_model_request(
+                &json!({"conversation_id": " ", "reason": "r", "idempotency_key": "k"})
+            ),
+            Err(crate::error::value("conversation_id is required"))
+        );
+
+        // worker_phase all branches + own_workers_filter + delegation_key.
+        assert_eq!(worker_phase(&json!({"status": "cancelled"})), "cancelled");
+        assert_eq!(worker_phase(&json!({"status": "held"})), "on_hold");
+        assert_eq!(worker_phase(&json!({"status": "running"})), "running");
+        assert_eq!(worker_phase(&json!({"status": "failed"})), "ended");
         assert_eq!(
             worker_phase(
-                &json!({"status": "completed", "publication_requested": true, "canonical_delivery": false, "delivery": {"status": "blocked"}})
+                &json!({"status": "completed", "publication_requested": true, "canonical_delivery": true})
+            ),
+            "delivered"
+        );
+        assert_eq!(
+            worker_phase(
+                &json!({"status": "completed", "publication_requested": true, "delivery": {"status": "closed"}})
+            ),
+            "reviewed"
+        );
+        assert_eq!(
+            worker_phase(
+                &json!({"status": "completed", "publication_requested": true, "delivery": {"status": "blocked"}})
             ),
             "held"
         );
         assert_eq!(
             worker_phase(
-                &json!({"status": "completed", "publication_requested": false, "review": null})
+                &json!({"status": "completed", "publication_requested": true, "delivery": {"status": "queued"}})
             ),
+            "delivering"
+        );
+        assert_eq!(
+            worker_phase(&json!({"status": "completed", "review": {"verdict": "ok"}})),
+            "reviewed"
+        );
+        assert_eq!(
+            worker_phase(&json!({"status": "completed", "review": null})),
             "needs_review"
         );
+        let sk = worker_settlement_key(
+            &json!({"status": "completed", "task_id": "t1", "attempt_id": "a1", "delivery": {"status": "queued"}, "publication_requested": true}),
+        );
+        assert_eq!(sk, json!(["delivering", "t1", "a1", "queued"]));
+
+        let scope = json!({"conversation_id": "coord-1", "binding_revision": 2});
+        let candidates = vec![
+            json!({"id": "w1", "request": {"coordinatorId": "coord-1", "delegation": {"attemptId": "att-1"}, "profile": {"mode": "worker"}}, "grant": {"bindingRevision": 2, "tenant": 1}}),
+            json!({"id": "w-coord", "request": {"coordinatorId": "coord-1", "delegation": {"attemptId": "att-1"}, "profile": {"mode": "coordinator"}}, "grant": {"bindingRevision": 2, "tenant": 1}}),
+            json!({"id": "w-other", "request": {"coordinatorId": "coord-2", "delegation": {"attemptId": "att-1"}, "profile": {"mode": "worker"}}, "grant": {"bindingRevision": 2, "tenant": 1}}),
+        ];
+        let own = own_workers_filter(&candidates, &scope, &json!(1), Some("att-1"));
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0]["id"], "w1");
+        assert_eq!(delegation_key("att-1", "k1"), delegation_key("att-1", "k1"));
+        assert_ne!(delegation_key("att-1", "k1"), delegation_key("att-1", "k2"));
     }
 }

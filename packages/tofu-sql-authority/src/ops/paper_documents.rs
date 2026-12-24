@@ -1,11 +1,9 @@
-//! `operation_domains/paper_documents.py`: owned paper source bindings,
+//! `operation_domains/paper_documents`: owned paper source bindings,
 //! build publication fences and reading-state CAS
-//! (`operations_pkg/_paper_documents.py`).
+//! (`operations_pkg/_paper_documents`).
 //!
 //! Records go through the generic record primitive (`_records._record_get` /
 //! `_record_put`): sorted orjson BLOBs with a per-record version.
-
-use std::io::Read;
 
 use serde_json::{json, Map, Value};
 
@@ -43,7 +41,7 @@ fn record_key(key: &str) -> OpResult<()> {
     Ok(())
 }
 
-/// `_get`: private port of `operations_pkg/_records.py::_record_get` for
+/// `_get`: private port of `operations_pkg/_records::_record_get` for
 /// this module's fixed namespaces; shared owner: core.
 fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     record_key(key)?;
@@ -57,7 +55,7 @@ fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     }
 }
 
-/// `_put`: private port of `operations_pkg/_records.py::_record_put` (no
+/// `_put`: private port of `operations_pkg/_records::_record_put` (no
 /// expected version); shared owner: core.
 fn put(session: &Session<'_>, namespace: &str, key: &str, value: &Value) -> OpResult<()> {
     record_key(key)?;
@@ -168,7 +166,7 @@ fn projection(session: &Session<'_>, owner: i64, row: &Map<String, Value>) -> Op
 /// `secrets.token_hex(32)`.
 fn token_hex_32() -> OpResult<String> {
     let mut bytes = [0u8; 32];
-    match std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)) {
+    match crate::platform::fill_os_random(&mut bytes) {
         Ok(()) => Ok(hex::encode(bytes)),
         Err(error) => internal(format!("urandom: {error}")),
     }
@@ -341,6 +339,20 @@ fn paper_document_finish(session: &Session<'_>, payload: &Payload) -> OpResult<V
     validated(&receipt, "PaperBuildReceiptV1")?;
     let (key, mut row) = document(session, owner, payload_get(payload, "document_id"), true)?;
     require_build_authority(&row)?;
+    use tofu_contracts::paper_build_viewer;
+    if let Some(value) = payload.get(paper_build_viewer::TASK_ID_FIELD) {
+        let Some(task_id) = value.as_str().filter(|task_id| paper_build_viewer::valid_task_id(task_id)) else {
+            return fail("database_protocol_error", "Invalid paper viewer task");
+        };
+        let lease = crate::ops::core::records::record_get_value(
+            session,
+            paper_build_viewer::TASK_NAMESPACE,
+            &paper_build_viewer::task_key(owner as u64, task_id),
+        )?;
+        if !paper_build_viewer::is_attached(&lease["value"], owner as u64, task_id, now_ms() as u64) {
+            return Ok(paper_build_viewer::revoked_result());
+        }
+    }
     let row_document = field(&row, "document_id")?.clone();
     if !py_eq(&receipt["document_id"], &row_document) || !py_eq(&receipt["owner_user_id"], &Value::from(owner)) {
         return fail("database_protocol_error", "Build receipt belongs to a different paper document");

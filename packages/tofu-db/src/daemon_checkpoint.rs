@@ -8,12 +8,11 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
+#[cfg(feature = "native-runtime-checkpoints")]
+use std::sync::atomic::Ordering;
 use std::{
     io,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
 #[path = "generated_checkpoint_transport.rs"]
@@ -25,7 +24,7 @@ pub(crate) struct DaemonCheckpointControl {
     #[cfg(feature = "native-runtime-checkpoints")]
     runtime: Arc<Runtime>,
     #[cfg(feature = "native-runtime-checkpoints")]
-    registry: crate::embed_ffi::checkpoint::Registry,
+    registry: crate::checkpoint_registry::Registry,
     runtime_id: String,
     scope: AuthenticatedScope,
 }
@@ -201,6 +200,7 @@ impl DaemonCheckpointControl {
         }
         #[cfg(not(feature = "native-runtime-checkpoints"))]
         {
+            let _ = (query.operation, query.payload);
             Err(invalid("native checkpoints are not enabled"))
         }
     }

@@ -1,10 +1,9 @@
 //! Pure-Rust project context assembly, `.gitignore` maintenance, and guidance
-//! rendering (`lib/project_mod/indexer.py`, `lib/project_mod/instructions.py`).
+//! rendering (`packages/tofu-project/src`, `packages/tofu-project/src`).
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
@@ -51,18 +50,17 @@ pub fn gitignore_has_entry(existing_lines: &HashSet<String>, entry: &str) -> boo
 pub fn ensure_gitignored(root: &str, entries: &[String], header: &str) -> Option<Vec<String>> {
     let gitignore = shlex_compat::posix_join(root, ".gitignore");
     let gi_path = Path::new(&gitignore);
-    let has_gi = gi_path.is_file();
-    if !has_gi && !within_git_tree(root) {
-        return None;
-    }
-    let existing = if has_gi {
-        match fs::read(&gitignore) {
+    let existing =
+        match crate::fs_compat::read_regular_nofollow_bounded(gi_path, MAX_GUIDANCE_BYTES as u64) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !within_git_tree(root) {
+                    return None;
+                }
+                String::new()
+            }
             Err(_) => return None,
-        }
-    } else {
-        String::new()
-    };
+        };
     let existing_lines: HashSet<String> = existing.lines().map(|l| l.trim().to_owned()).collect();
     let missing: Vec<String> = entries
         .iter()
@@ -76,11 +74,7 @@ pub fn ensure_gitignored(root: &str, entries: &[String], header: &str) -> Option
     if !existing.is_empty() && !existing.ends_with('\n') {
         block.insert(0, '\n');
     }
-    let mut f = match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&gitignore)
-    {
+    let mut f = match crate::fs_compat::open_append_nofollow(gi_path) {
         Ok(f) => f,
         Err(_) => return None,
     };
@@ -90,7 +84,6 @@ pub fn ensure_gitignored(root: &str, entries: &[String], header: &str) -> Option
     Some(missing)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_context_prompt(
     path: &str,
     primary_name: &str,
@@ -259,4 +252,89 @@ pub fn render_guidance(rows: &[Value]) -> ProjectResult<(String, Vec<String>)> {
         }
     }
     Ok((sections.join("\n"), warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+    use std::fs;
+
+    #[test]
+    fn ensure_gitignored_appends_idempotently_and_rejects_oversized() {
+        let dir = TempDirGuard::new("tofu-ctx-gi-").expect("tempdir");
+        let root = dir.path();
+        let root_str = root.to_str().expect("utf8 path");
+        let entries = vec![".tofu-cache/".to_owned()];
+
+        fs::create_dir(root.join(".git")).expect("mkdir .git");
+        let added = ensure_gitignored(root_str, &entries, "Tofu").expect("create .gitignore");
+        assert_eq!(added, entries);
+        let first = fs::read_to_string(root.join(".gitignore")).expect("read .gitignore");
+        assert_eq!(first, "# Tofu\n.tofu-cache/\n");
+
+        assert_eq!(ensure_gitignored(root_str, &entries, "Tofu"), None);
+        assert_eq!(
+            fs::read_to_string(root.join(".gitignore")).expect("read .gitignore"),
+            first
+        );
+
+        let oversized = vec![b'a'; MAX_GUIDANCE_BYTES + 1];
+        fs::write(root.join(".gitignore"), &oversized).expect("write oversized .gitignore");
+        assert_eq!(
+            ensure_gitignored(root_str, &[".other/".to_owned()], "Tofu"),
+            None,
+            "oversized .gitignore must be rejected"
+        );
+        assert_eq!(
+            fs::metadata(root.join(".gitignore")).expect("meta").len() as usize,
+            MAX_GUIDANCE_BYTES + 1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_gitignored_rejects_symlink_and_dangling_symlink() {
+        let dir = TempDirGuard::new("tofu-ctx-sym-").expect("tempdir");
+        let root = dir.path();
+        let root_str = root.to_str().expect("utf8 path");
+        fs::create_dir(root.join(".git")).expect("mkdir .git");
+        let entries = vec![".tofu-cache/".to_owned()];
+
+        let target = root.join("outside.txt");
+        fs::write(&target, "keep\n").expect("write target");
+        let gi = root.join(".gitignore");
+        std::os::unix::fs::symlink(&target, &gi).expect("symlink .gitignore");
+        assert_eq!(
+            ensure_gitignored(root_str, &entries, "Tofu"),
+            None,
+            "symlink .gitignore must be rejected"
+        );
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "keep\n");
+
+        fs::remove_file(&gi).expect("remove symlink");
+        let missing = root.join("never-created.txt");
+        std::os::unix::fs::symlink(&missing, &gi).expect("dangling symlink");
+        assert_eq!(
+            ensure_gitignored(root_str, &entries, "Tofu"),
+            None,
+            "dangling symlink .gitignore must be rejected"
+        );
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_gitignored_rejects_fifo_without_blocking() {
+        let dir = TempDirGuard::new("tofu-ctx-fifo-").expect("tempdir");
+        let root = dir.path();
+        let root_str = root.to_str().expect("utf8 path");
+        fs::create_dir(root.join(".git")).expect("mkdir .git");
+        crate::fs_compat::make_fifo(&root.join(".gitignore"));
+        assert_eq!(
+            ensure_gitignored(root_str, &[".tofu-cache/".to_owned()], "Tofu"),
+            None,
+            "FIFO .gitignore must be rejected without blocking"
+        );
+    }
 }

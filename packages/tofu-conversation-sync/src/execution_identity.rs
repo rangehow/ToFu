@@ -1,12 +1,54 @@
 //! Accepted conversation execution identity and capability policy, ported from
-//! `lib/conversation_sync/execution_identity.py`.
+//! `packages/tofu-conversation-sync/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
 pub const MANUAL_DETECT_ACTION: &str = "schedule_manage.run.provider_probe_daily";
 pub const ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.antigravity";
+pub const OPENCODE_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.opencode";
+pub const CODEX_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.codex";
+pub const CLAUDE_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.claude";
+pub const COMMAND_CODE_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.command_code";
+pub const QWEN_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.qwen";
+pub const KIRO_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.kiro";
+pub const COPILOT_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.copilot";
+pub const GEMINI_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.gemini";
+
+/// Map a canonical external-runtime subscription ID to its capability grant action.
+pub fn external_runtime_action_for(subscription: &str) -> Option<&'static str> {
+    match subscription {
+        "antigravity" => Some(ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION),
+        "opencode" => Some(OPENCODE_EXTERNAL_RUNTIME_ACTION),
+        "codex" => Some(CODEX_EXTERNAL_RUNTIME_ACTION),
+        "claude" => Some(CLAUDE_EXTERNAL_RUNTIME_ACTION),
+        "command_code" => Some(COMMAND_CODE_EXTERNAL_RUNTIME_ACTION),
+        "qwen" => Some(QWEN_EXTERNAL_RUNTIME_ACTION),
+        "kiro" => Some(KIRO_EXTERNAL_RUNTIME_ACTION),
+        "copilot" => Some(COPILOT_EXTERNAL_RUNTIME_ACTION),
+        "gemini" => Some(GEMINI_EXTERNAL_RUNTIME_ACTION),
+        _ => None,
+    }
+}
+
+/// The `(runtime, subscription)` selection an external-runtime action requires.
+pub fn external_runtime_selection_for_action(action: &str) -> Option<(&'static str, &'static str)> {
+    match action {
+        ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION => Some(("acp", "antigravity")),
+        OPENCODE_EXTERNAL_RUNTIME_ACTION => Some(("opencode_acp", "opencode")),
+        CODEX_EXTERNAL_RUNTIME_ACTION => Some(("codex_app_server", "codex")),
+        CLAUDE_EXTERNAL_RUNTIME_ACTION => Some(("claude_code", "claude")),
+        COMMAND_CODE_EXTERNAL_RUNTIME_ACTION => Some(("command_code_acp", "command_code")),
+        QWEN_EXTERNAL_RUNTIME_ACTION => Some(("qwen_acp", "qwen")),
+        KIRO_EXTERNAL_RUNTIME_ACTION => Some(("kiro_acp", "kiro")),
+        COPILOT_EXTERNAL_RUNTIME_ACTION => Some(("copilot_acp", "copilot")),
+        GEMINI_EXTERNAL_RUNTIME_ACTION => Some(("gemini_acp", "gemini")),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct IdentityContract {
@@ -108,6 +150,48 @@ impl IdentityContract {
             binding_fields,
         })
     }
+
+    /// Load and parse the identity & worker lifecycle contracts directly from `repo_root/contracts/`.
+    pub fn load_from_repo_root(repo_root: &str) -> Result<(Self, Value), String> {
+        let contracts_dir = Path::new(repo_root).join("contracts");
+        let id_raw =
+            fs::read_to_string(contracts_dir.join("conversation_execution_identity_v1.json"))
+                .map_err(|e| format!("failed to read execution identity contract: {e}"))?;
+        let wk_raw = fs::read_to_string(contracts_dir.join("worker_job_lifecycle_v1.json"))
+            .map_err(|e| format!("failed to read worker lifecycle contract: {e}"))?;
+        let mut id_val: Value = serde_json::from_str(&id_raw)
+            .map_err(|e| format!("invalid execution identity contract JSON: {e}"))?;
+        let wk_val: Value = serde_json::from_str(&wk_raw)
+            .map_err(|e| format!("invalid worker lifecycle contract JSON: {e}"))?;
+        let worker_key = wk_val
+            .get("conversationExecutionWitness")
+            .and_then(|w| w.get("configKey"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing conversationExecutionWitness.configKey".to_owned())?
+            .to_owned();
+        if let Some(obj) = id_val.as_object_mut() {
+            obj.insert(
+                "workerExecutionConfigKey".to_owned(),
+                Value::String(worker_key.clone()),
+            );
+        }
+        let contract = Self::from_value(&id_val)?;
+        let review_source = id_val
+            .get("reviewSource")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let meta = json!({
+            "configKey": contract.config_key,
+            "workerExecutionConfigKey": contract.worker_execution_config_key,
+            "reservedConfigFields": contract.reserved_fields.iter().cloned().collect::<Vec<_>>(),
+            "reviewSourceConfigKey": review_source.get("configKey").cloned().unwrap_or(Value::Null),
+            "reviewSourceSchema": review_source.get("schema").cloned().unwrap_or(Value::Null),
+            "bindingField": contract.binding_field,
+            "bindingFields": contract.binding_fields,
+        });
+        Ok((contract, meta))
+    }
 }
 
 /// Drop reserved execution authority keys without inspecting untrusted values.
@@ -157,7 +241,7 @@ pub fn bind_accepted_capabilities(
 
 /// Only issue request-conditioned execution grants when the attempt selects them.
 pub fn capability_applicable(action: &str, config: &Map<String, Value>) -> bool {
-    if action == ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION {
+    if let Some((want_runtime, want_sub)) = external_runtime_selection_for_action(action) {
         let Some(raw) = config.get("externalRuntime").and_then(Value::as_object) else {
             return false;
         };
@@ -171,13 +255,18 @@ pub fn capability_applicable(action: &str, config: &Map<String, Value>) -> bool 
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        return runtime == "acp" && sub == "antigravity";
+        return runtime == want_runtime && sub == want_sub;
     }
     true
 }
 
+pub enum CapabilityIssuance<'a> {
+    None,
+    Applicable,
+    Only(&'a str),
+}
+
 /// Build the captured execution identity config from validated principal payload.
-#[allow(clippy::too_many_arguments)]
 pub fn capture_execution_identity(
     contract: &IdentityContract,
     config: &Map<String, Value>,
@@ -186,7 +275,7 @@ pub fn capture_execution_identity(
     subject_id: &str,
     tenant_id: Option<&str>,
     principal_scopes: &[String],
-    issue_capabilities: bool,
+    issuance: CapabilityIssuance<'_>,
 ) -> Result<Map<String, Value>, String> {
     if !contract.supported_kinds.contains(principal_kind) {
         return Err("Nonhuman conversation execution requires trusted grant admission".to_owned());
@@ -208,7 +297,7 @@ pub fn capture_execution_identity(
     envelope.insert("principal".to_owned(), frozen_principal);
     envelope.insert("attended".to_owned(), Value::Bool(true));
 
-    if issue_capabilities {
+    if !matches!(issuance, CapabilityIssuance::None) {
         let has_scope = |needed: &str| -> bool {
             principal_scopes
                 .iter()
@@ -218,7 +307,12 @@ pub fn capture_execution_identity(
             .capability_grants
             .iter()
             .filter_map(|(action, scope)| {
-                if has_scope(scope) && capability_applicable(action, &accepted) {
+                let selected = match issuance {
+                    CapabilityIssuance::None => false,
+                    CapabilityIssuance::Applicable => true,
+                    CapabilityIssuance::Only(allowed) => action == allowed,
+                };
+                if selected && has_scope(scope) && capability_applicable(action, &accepted) {
                     Some(action.clone())
                 } else {
                     None
@@ -392,7 +486,6 @@ pub fn validate_restore_execution_identity(
 }
 
 /// Validate durable detect records (`attempt` and `turn`) before restoring principal.
-#[allow(clippy::too_many_arguments)]
 pub fn validate_durable_detect_records(
     contract: &IdentityContract,
     attempt: &Map<String, Value>,
@@ -575,6 +668,25 @@ pub fn has_external_runtime_antigravity_admission(
     expected_principal: &Value,
     conversation_id: &str,
 ) -> bool {
+    has_external_runtime_admission(
+        contract,
+        config,
+        owner,
+        expected_principal,
+        conversation_id,
+        ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+    )
+}
+
+/// Check whether `config` carries a valid bound grant for `action` matching `principal`.
+pub fn has_external_runtime_admission(
+    contract: &IdentityContract,
+    config: &Map<String, Value>,
+    owner: i64,
+    expected_principal: &Value,
+    conversation_id: &str,
+    action: &str,
+) -> bool {
     if config.contains_key("_projectDispatchAdmission") {
         return false;
     }
@@ -584,10 +696,7 @@ pub fn has_external_runtime_antigravity_admission(
     let has_cap = envelope
         .get(&contract.capability_field)
         .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|x| x.as_str() == Some(ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION))
-        });
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(action)));
     if !has_cap {
         return false;
     }
@@ -640,6 +749,7 @@ mod tests {
             "capabilityBindingFields": ["conversationId", "turnId", "attemptId"],
             "capabilityGrants": {
                 "external_runtime.local_cli.antigravity": "admin",
+                "external_runtime.local_cli.opencode": "admin",
                 "schedule_manage.run.provider_probe_daily": "agents:scheduler"
             },
             "reservedConfigFields": ["_conversationExecutionIdentity", "_turnOwnerUserId", "_turnPrincipalTenantId"]
@@ -662,7 +772,7 @@ mod tests {
             "user:7",
             Some("t1"),
             &["agents:scheduler".to_owned()],
-            true,
+            CapabilityIssuance::Applicable,
         )
         .unwrap();
         assert!(!captured.contains_key("_turnOwnerUserId"));
@@ -678,5 +788,163 @@ mod tests {
             validate_restore_execution_identity(&contract, bound.as_object().unwrap(), 7).unwrap();
         assert_eq!(restored["owner_user_id"], 7);
         assert_eq!(restored["tenant_id"], "t1");
+    }
+
+    #[test]
+    fn opencode_selection_issues_only_opencode_grant_and_admits() {
+        let contract = test_contract();
+        let cfg = json!({
+            "model": "opencode/big-pickle",
+            "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(capability_applicable(
+            OPENCODE_EXTERNAL_RUNTIME_ACTION,
+            &cfg
+        ));
+        assert!(!capability_applicable(
+            ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+            &cfg
+        ));
+        let captured = capture_execution_identity(
+            &contract,
+            &cfg,
+            1,
+            "user",
+            "user:1",
+            None,
+            &["admin".to_owned()],
+            CapabilityIssuance::Only(OPENCODE_EXTERNAL_RUNTIME_ACTION),
+        )
+        .unwrap();
+        let (bound, changed) = bind_accepted_capabilities(
+            &Value::Object(captured),
+            &contract.config_key,
+            &contract.binding_field,
+            &contract.binding_fields,
+            &[json!("c1"), json!("t1"), json!("a1")],
+        );
+        assert!(changed);
+        let bound_obj = bound.as_object().unwrap().clone();
+        let mut with_ids = bound_obj.clone();
+        with_ids.insert("_turnId".into(), json!("t1"));
+        with_ids.insert("_attemptId".into(), json!("a1"));
+        let principal = validate_restore_execution_identity(&contract, &with_ids, 1).unwrap();
+        assert!(has_external_runtime_admission(
+            &contract,
+            &with_ids,
+            1,
+            &principal,
+            "c1",
+            OPENCODE_EXTERNAL_RUNTIME_ACTION,
+        ));
+        assert!(!has_external_runtime_admission(
+            &contract,
+            &with_ids,
+            1,
+            &principal,
+            "c1",
+            ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+        ));
+        // Wrong selection never issues the grant.
+        let other = json!({
+            "model": "x",
+            "externalRuntime": {"runtime": "acp", "subscription": "antigravity"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(!capability_applicable(
+            OPENCODE_EXTERNAL_RUNTIME_ACTION,
+            &other
+        ));
+    }
+
+    #[test]
+    fn all_registered_external_cli_actions_bind_and_verify_roundtrip() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let (contract, _) = IdentityContract::load_from_repo_root(root.to_str().unwrap()).unwrap();
+        let pairs = [
+            ("acp", "antigravity"),
+            ("opencode_acp", "opencode"),
+            ("codex_app_server", "codex"),
+            ("claude_code", "claude"),
+            ("command_code_acp", "command_code"),
+            ("qwen_acp", "qwen"),
+            ("kiro_acp", "kiro"),
+            ("copilot_acp", "copilot"),
+            ("gemini_acp", "gemini"),
+        ];
+        for (driver, sub) in pairs {
+            let action = external_runtime_action_for(sub).expect("action");
+            assert_eq!(
+                external_runtime_selection_for_action(action),
+                Some((driver, sub))
+            );
+            assert_eq!(
+                contract.capability_grants.get(action).map(String::as_str),
+                Some("admin"),
+                "contract must grant {action}"
+            );
+            let cfg = json!({
+                "model": "test-model",
+                "externalRuntime": {"runtime": driver, "subscription": sub}
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            assert!(capability_applicable(action, &cfg));
+            let captured = capture_execution_identity(
+                &contract,
+                &cfg,
+                1,
+                "user",
+                "user:1",
+                None,
+                &["admin".to_owned()],
+                CapabilityIssuance::Only(action),
+            )
+            .unwrap();
+            let (bound, changed) = bind_accepted_capabilities(
+                &Value::Object(captured),
+                &contract.config_key,
+                &contract.binding_field,
+                &contract.binding_fields,
+                &[json!("c1"), json!("t1"), json!("a1")],
+            );
+            assert!(changed);
+            let mut with_ids = bound.as_object().unwrap().clone();
+            with_ids.insert("_turnId".into(), json!("t1"));
+            with_ids.insert("_attemptId".into(), json!("a1"));
+            let principal = validate_restore_execution_identity(&contract, &with_ids, 1).unwrap();
+            assert!(has_external_runtime_admission(
+                &contract, &with_ids, 1, &principal, "c1", action,
+            ));
+        }
+        assert_eq!(external_runtime_action_for("unknown"), None);
+    }
+
+    #[test]
+    fn loads_contracts_directly_from_repo_root() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let (contract, meta) =
+            IdentityContract::load_from_repo_root(root.to_str().unwrap()).unwrap();
+        assert_eq!(meta["configKey"], contract.config_key);
+        assert_eq!(
+            meta["workerExecutionConfigKey"],
+            contract.worker_execution_config_key
+        );
+        assert!(contract
+            .reserved_fields
+            .contains(&contract.worker_execution_config_key));
+        assert!(meta["reviewSourceConfigKey"].is_string());
     }
 }

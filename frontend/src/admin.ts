@@ -1,5 +1,5 @@
 import { installActionRegistry, type ActionCallable } from './action-registry';
-import { apiTransport } from './api/transport';
+import { apiTransport, observeAuthExpired } from './api/transport';
 import { setLanguage, t } from './i18n';
 import * as relayAdmin from './admin/relay-admin.js';
 import { mountStudioAdminConsole } from './admin/studio-console';
@@ -33,8 +33,16 @@ async function start(): Promise<void> {
   const studioHost = document.getElementById('studioOwnerConsole');
   if (studioHost) {
     const consoleCtrl = mountStudioAdminConsole(studioHost);
-    const ok = await consoleCtrl.refresh();
-    studioHost.style.display = ok ? '' : 'none';
+    observeAuthExpired(consoleCtrl.expireSession);
+    await consoleCtrl.refresh();
+    studioHost.style.display = '';
+    const followSubscriptionLink = () => {
+      if (window.location.hash !== '#subscriptions') return;
+      consoleCtrl.openOrders();
+      studioHost.scrollIntoView({ block: 'start' });
+    };
+    followSubscriptionLink();
+    window.addEventListener('hashchange', followSubscriptionLink);
   }
   window.dispatchEvent(new CustomEvent('tofu:app-ready', {
     detail: { version: 3, entry: 'admin' },

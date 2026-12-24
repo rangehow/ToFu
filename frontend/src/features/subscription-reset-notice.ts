@@ -15,6 +15,7 @@ export const CODEX_RESET_NOTICE_PUSH_FALLBACK_MS = 15 * 1000;
 export const CODEX_RESET_NOTICE_MAX_REFRESH_RETRIES = 6;
 export const CODEX_RESET_NOTICE_MAX_SEEN_KEYS = 16;
 import { isContractedPushFrame } from '../core/frame-identity';
+import { asRecord as record } from '../core/value-guards';
 
 export const CODEX_RESET_NOTICE_PUSH_CHANNEL = 'oauth';
 export const CODEX_RESET_NOTICE_PUSH_TASK_ID = 'codex-reset';
@@ -71,12 +72,6 @@ export interface SubscriptionResetNoticeController {
   checkNow(): Promise<void>;
   checkIfDue(): Promise<void>;
   destroy(): void;
-}
-
-function record(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 }
 
 function integer(value: unknown, minimum = 0): number | null {
@@ -201,6 +196,8 @@ function openResetSettings(dependencies: SubscriptionResetNoticeDependencies): v
     if (opened && typeof (opened as PromiseLike<unknown>).then === 'function') {
       void Promise.resolve(opened).then(() => {
         dependencies.switchSettingsTab?.('oauth');
+      }).catch(() => {
+        // The persistent Settings callout remains discoverable if navigation fails.
       });
     } else {
       dependencies.switchSettingsTab?.('oauth');

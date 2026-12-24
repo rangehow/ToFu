@@ -1,5 +1,5 @@
 //! Transport classification, credential templating and redaction
-//! (`lib/mcp/transport.py`, the Python oracle).
+//! (`packages/tofu-mcp/src`, the Python oracle).
 //!
 //! Credentials have one home, a server's `env` block. `url` and `headers` are
 //! templates of `${VAR}` placeholders; the resolved strings carry live secrets

@@ -1,5 +1,5 @@
 //! Per-user browser domain access policy, write grants, site scope, and audit parameter summary
-//! (`lib/browser/access.py`, `lib/browser/site_scope.py`).
+//! (`packages/tofu-browser/src`, `packages/tofu-browser/src`).
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -29,13 +29,17 @@ const SENSITIVE_KEYS: &[&str] = &[
 ];
 
 const BROWSER_DOMAIN_WRITE_TOOLS: &[&str] = &[
+    "browser_batch",
     "browser_click",
     "browser_devtools",
+    "browser_dialog",
     "browser_execute_js",
     "browser_fill_form",
+    "browser_hover",
     "browser_menu_click",
     "browser_press_key",
     "browser_type",
+    "browser_upload",
 ];
 
 const DEVTOOLS_READ_OR_LIFECYCLE_ACTIONS: &[&str] = &[
@@ -46,14 +50,55 @@ const DEVTOOLS_READ_OR_LIFECYCLE_ACTIONS: &[&str] = &[
     "debug_start",
     "debug_state",
     "debug_stop",
+    "network_clear",
+    "network_requests",
     "script_source",
 ];
 
-pub fn user_key(user_id: &str) -> String {
-    if user_id.is_empty() {
-        "_local".to_owned()
+/// Canonical single-user local bucket when a caller invokes legacy single-user
+/// helpers without an authenticated user identifier.
+const PERSONAL_LOCAL_USER_KEY: &str = "_local";
+
+/// Validate and normalize an authenticated owner policy key (default-deny).
+///
+/// Rejects empty or non-positive owner identifiers so multi-tenant callers
+/// cannot accidentally share an unauthenticated fallback bucket.
+pub fn require_user_key(user_id: &str) -> Result<String, BrowserError> {
+    let trimmed = user_id.trim();
+    if !crate::dispatch::validate_dispatch_owner(trimmed) {
+        return Err(BrowserError::access_denied(
+            "Browser access policy requires an authenticated owner",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Produce a tenant- and owner-scoped policy key for multi-tenant deployments
+/// while preserving the plain positive `owner_id` key for personal mode.
+pub fn scoped_user_key(tenant_id: Option<&str>, user_id: &str) -> Result<String, BrowserError> {
+    let owner = require_user_key(user_id)?;
+    let tenant = tenant_id.map(str::trim).unwrap_or("");
+    if tenant.is_empty() {
+        Ok(owner)
+    } else if tenant.contains(':')
+        || tenant.contains('/')
+        || tenant.contains('\\')
+        || tenant.len() > 256
+    {
+        Err(BrowserError::access_denied(
+            "Browser access policy tenant identifier is invalid",
+        ))
     } else {
-        user_id.to_owned()
+        Ok(format!("{tenant}:{owner}"))
+    }
+}
+
+pub fn user_key(user_id: &str) -> String {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        PERSONAL_LOCAL_USER_KEY.to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -66,8 +111,13 @@ fn empty_user_obj() -> Value {
 
 fn as_f64_or_zero(v: Option<&Value>) -> f64 {
     match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+        Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()).unwrap_or(0.0),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.0),
         _ => 0.0,
     }
 }
@@ -164,6 +214,43 @@ pub fn has_write_grant_against(
         .unwrap_or(false)
 }
 
+fn ensure_object_mut(val: &mut Value) -> &mut Map<String, Value> {
+    match val {
+        Value::Object(map) => map,
+        other => {
+            *other = Value::Object(Map::new());
+            ensure_object_mut(other)
+        }
+    }
+}
+
+fn ensure_array_mut(val: &mut Value) -> &mut Vec<Value> {
+    match val {
+        Value::Array(arr) => arr,
+        other => {
+            *other = Value::Array(Vec::new());
+            ensure_array_mut(other)
+        }
+    }
+}
+
+fn ensure_user_row_mut<'a>(doc: &'a mut Value, user_id: &str) -> &'a mut Map<String, Value> {
+    let root = ensure_object_mut(doc);
+    let users = ensure_object_mut(root.entry("users").or_insert_with(|| json!({})));
+    let row = users
+        .entry(user_key(user_id))
+        .or_insert_with(empty_user_obj);
+    if !row.is_object() {
+        *row = empty_user_obj();
+    }
+    ensure_object_mut(row)
+}
+
+fn ensure_array_field_mut<'a>(row: &'a mut Map<String, Value>, field: &str) -> &'a mut Vec<Value> {
+    let entry = row.entry(field.to_owned()).or_insert_with(|| json!([]));
+    ensure_array_mut(entry)
+}
+
 pub fn mutate_touch_write_grant(
     store_data: &Value,
     user_id: &str,
@@ -177,29 +264,12 @@ pub fn mutate_touch_write_grant(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let key = user_key(user_id);
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(key)
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    let grants = row
-        .as_object_mut()
-        .unwrap()
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    if let Some(arr) = row
         .entry("write_grants")
-        .or_insert_with(|| json!([]));
-    if let Some(arr) = grants.as_array_mut() {
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    {
         for g in arr.iter_mut() {
             if grant_matches(g, host, client_id, profile) {
                 if let Some(m) = g.as_object_mut() {
@@ -229,23 +299,8 @@ pub fn mutate_replace_read_denials(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(user_key(user_id))
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    row.as_object_mut().unwrap().insert(
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    row.insert(
         "read_denied_domains".into(),
         Value::Array(normalized.into_iter().map(Value::String).collect()),
     );
@@ -279,31 +334,8 @@ pub fn mutate_grant_write(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(user_key(user_id))
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    let grants = row
-        .as_object_mut()
-        .unwrap()
-        .entry("write_grants")
-        .or_insert_with(|| json!([]));
-    if !grants.is_array() {
-        *grants = json!([]);
-    }
-    let arr = grants.as_array_mut().unwrap();
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    let arr = ensure_array_field_mut(row, "write_grants");
     arr.retain(|g| !grant_matches(g, &host, client_id, profile));
     let gb = if granted_by.is_empty() {
         user_id
@@ -334,28 +366,12 @@ pub fn mutate_revoke_write(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(user_key(user_id))
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    let grants = row
-        .as_object_mut()
-        .unwrap()
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    if let Some(arr) = row
         .entry("write_grants")
-        .or_insert_with(|| json!([]));
-    if let Some(arr) = grants.as_array_mut() {
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    {
         arr.retain(|g| {
             let Some(m) = g.as_object() else { return true };
             let matches = m.get("domain").and_then(Value::as_str) == Some(host.as_str())
@@ -426,25 +442,8 @@ pub fn mutate_replace_write_grants(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(user_key(user_id))
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    row.as_object_mut()
-        .unwrap()
-        .insert("write_grants".into(), Value::Array(normalized));
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    row.insert("write_grants".into(), Value::Array(normalized));
     Ok((doc, count))
 }
 
@@ -557,7 +556,25 @@ pub fn browser_tool_domain_from_tabs(tabs: &Value, tab_id: Option<&Value>) -> St
         .unwrap_or_default()
 }
 
-/// SiteScope check (`lib/browser/site_scope.py`).
+pub fn devtools_source_url(fn_name: &str, fn_args: Option<&Value>) -> Option<String> {
+    if fn_name != "browser_devtools" {
+        return None;
+    }
+    let m = fn_args.and_then(Value::as_object)?;
+    let raw = val_to_str(m.get("source_url").or_else(|| m.get("sourceUrl")));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = crate::url_util::PyUrlSplit::parse(trimmed).ok()?;
+    if matches!(parsed.scheme.as_str(), "http" | "https") {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+/// SiteScope check (`packages/tofu-browser/src`).
 pub fn check_site_scope(
     url: &str,
     domains: &[String],
@@ -593,50 +610,44 @@ pub fn check_site_scope(
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_access_policy_roundtrip() {
-        let (doc, cnt) = mutate_replace_read_denials(
-            &json!({}),
-            "41",
-            &["WWW.Denied.Test".into(), "denied.test".into()],
-        );
-        assert_eq!(cnt, 1);
-        let pol = extract_access_policy(&doc, "41");
-        assert!(!is_read_allowed_against(&pol, "https://sub.denied.test/x"));
-        assert!(is_read_allowed_against(&pol, "https://allowed.test/x"));
-        let (doc2, host) =
-            mutate_grant_write(&doc, "41", "https://a.test/p", "dev-1", "p1", "41", 100.0).unwrap();
-        assert_eq!(host, "a.test");
-        let pol2 = extract_access_policy(&doc2, "41");
-        assert!(has_write_grant_against(
-            &pol2,
-            "https://a.test/q",
-            "dev-1",
-            "p1"
-        ));
-        assert!(!has_write_grant_against(
-            &pol2,
-            "https://sub.a.test/q",
-            "dev-1",
-            "p1"
+pub fn plan_tool_access_precheck(
+    fn_name: &str,
+    fn_args: Option<&Value>,
+    owner_user_id: &str,
+    resolved_client: &str,
+    client_owner: &str,
+) -> Result<Value, BrowserError> {
+    let owner = owner_user_id.trim();
+    if !crate::dispatch::validate_dispatch_owner(owner) {
+        return Err(BrowserError::access_denied(
+            "Browser tool requires an authenticated owner",
         ));
     }
-
-    #[test]
-    fn test_devtools_write_classification() {
-        assert!(!browser_tool_requires_write(
-            "browser_devtools",
-            Some(&json!({"action": "console_read"}))
+    if !resolved_client.is_empty() && client_owner != owner {
+        return Err(BrowserError::access_denied(
+            "Browser client is not connected for this user",
         ));
-        assert!(browser_tool_requires_write(
-            "browser_devtools",
-            Some(&json!({"action": "evaluate"}))
-        ));
-        assert!(browser_tool_requires_write("browser_click", None));
-        assert!(!browser_tool_requires_write("browser_read_page", None));
     }
+    if matches!(
+        fn_name,
+        "browser_list_tabs" | "browser_close_tab" | "browser_site"
+    ) {
+        return Ok(json!({"action": "skip"}));
+    }
+    let requires_write = browser_tool_requires_write(fn_name, fn_args);
+    if resolved_client.is_empty() {
+        if requires_write {
+            return Err(BrowserError::write_auth_required("unknown-domain", "", ""));
+        }
+        return Ok(json!({"action": "skip"}));
+    }
+    Ok(json!({
+        "action": "check",
+        "requires_write": requires_write,
+        "source_url": devtools_source_url(fn_name, fn_args),
+    }))
 }
+
+#[cfg(test)]
+#[path = "access_tests.rs"]
+mod tests;

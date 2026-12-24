@@ -9,6 +9,7 @@
  * no DOM, transcript state, owner identity, or copy of server merge policy.
  */
 
+import { asRecord as record } from '../../core/value-guards';
 import { captureConversationProject, type ProjectConversation } from './conversation-project';
 
 type UnknownRecord = Record<string, unknown>;
@@ -18,12 +19,14 @@ export interface ConversationSettingsSource extends UnknownRecord {
   readonly modelRef?: unknown;
   readonly preferredProviderId?: unknown;
   readonly externalRuntime?: unknown;
+  readonly workerRuntime?: unknown;
   readonly thinkingDepth?: unknown;
   readonly searchMode?: unknown;
   readonly fetchEnabled?: unknown;
   readonly codeExecEnabled?: unknown;
   readonly browserEnabled?: unknown;
   readonly desktopEnabled?: unknown;
+  readonly desktopControlEnabled?: unknown;
   readonly memoryEnabled?: unknown;
   readonly schedulerEnabled?: unknown;
   readonly autopilotEnabled?: unknown;
@@ -40,6 +43,7 @@ export interface ConversationSettingsSource extends UnknownRecord {
   readonly planMode?: unknown;
   readonly delegateMode?: unknown;
   readonly disabledTools?: unknown;
+  readonly toolProfile?: unknown;
   readonly projectPaths?: unknown;
   readonly readOnlyPaths?: unknown;
   readonly autoTranslate?: unknown;
@@ -98,17 +102,18 @@ export interface ConversationSettingsResolution {
   ): Promise<ConversationSettingsResponse>;
 }
 
-function record(value: unknown): UnknownRecord | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : null;
-}
-
 function unwrapEnvelope(value: unknown): UnknownRecord {
   const result = { ...(record(value) || {}) };
   delete result.ok;
   delete result.request_id;
   return result;
+}
+
+function normalizeToolProfile(raw: unknown): 'full' | 'coding' | 'minimal' {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (clean === 'minimal' || clean === 'minimal_coding' || clean === 'minimal-coding') return 'minimal';
+  if (clean === 'coding' || clean === 'coding_with_search' || clean === 'coding-with-search') return 'coding';
+  return 'full';
 }
 
 export function buildConversationSettingsSnapshot(
@@ -121,12 +126,14 @@ export function buildConversationSettingsSnapshot(
     modelRef: source.modelRef,
     preferredProviderId: source.preferredProviderId,
     externalRuntime: source.externalRuntime,
+    workerRuntime: source.workerRuntime,
     thinkingDepth: source.thinkingDepth,
     searchMode: source.searchMode,
     fetchEnabled: source.fetchEnabled,
     codeExecEnabled: source.codeExecEnabled,
     browserEnabled: source.browserEnabled,
     desktopEnabled: source.desktopEnabled,
+    desktopControlEnabled: source.desktopControlEnabled,
     memoryEnabled: source.memoryEnabled,
     schedulerEnabled: source.schedulerEnabled,
     autopilotEnabled: source.autopilotEnabled,
@@ -145,6 +152,7 @@ export function buildConversationSettingsSnapshot(
     disabledTools: Array.isArray(source.disabledTools)
       ? source.disabledTools.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
       : [],
+    toolProfile: normalizeToolProfile(source.toolProfile),
     ...captureConversationProject(source as ProjectConversation),
     autoTranslate: source.autoTranslate,
     uiLang: source.uiLang || uiLanguage,
@@ -209,17 +217,23 @@ export function createConversationSettingsResolution(
     conversationId: string,
     inputs: ConversationSettingsInputs,
   ): Promise<ConversationSettingsResponse> => {
+    // Only a deliberate consent change can write desktop access. A delayed
+    // toolbar save in another tab must never undo a revocation.
+    const settings = { ...inputs.conv_settings };
+    delete settings.desktopEnabled;
+    delete settings.desktopControlEnabled;
+    const ordinary = { ...inputs, conv_settings: settings };
     if (resolvedWriteSupported) {
       const response = await ports.patchResolvedSettings(
-        conversationId, inputs,
+        conversationId, ordinary,
       );
       if (response.ok || response.status !== 404) return response;
       resolvedWriteSupported = false;
     }
-    return ports.patchSettings(
-      conversationId,
-      await resolveSettings(inputs),
-    );
+    const resolved = await resolveSettings(ordinary);
+    delete resolved.desktopEnabled;
+    delete resolved.desktopControlEnabled;
+    return ports.patchSettings(conversationId, resolved);
   };
 
   return Object.freeze({

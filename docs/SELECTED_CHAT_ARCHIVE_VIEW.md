@@ -11,11 +11,8 @@ created the archive.
 
 Use the synthetic fixture independently of either storage backend:
 
-```sh
-PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q \
-  tests/conversation/test_portable_chat_view.py \
-  tests/conversation/test_portable_chat_package.py
-```
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 
 The archive structurally excludes configuration, credentials, ciphertext,
 grants and pending commands. It cannot detect secrets embedded in deliberately
@@ -28,11 +25,11 @@ requires no Tofu checkout, package dependencies, settings, or credentials at
 runtime. Run these examples against a synthetic archive:
 
 ```sh
-python3 scripts/build_portable_chat_reader.py /your/local/path/tofu-chat-archive.pyz
-python3 -I -S /your/local/path/tofu-chat-archive.pyz verify fixture.json
-python3 -I -S /your/local/path/tofu-chat-archive.pyz list fixture.json
-python3 -I -S /your/local/path/tofu-chat-archive.pyz read fixture.json chat-a
-python3 -I -S /your/local/path/tofu-chat-archive.pyz attachment fixture.json SHA256 > original.bin
+cargo run --locked --offline -p tofu-xtask -- /your/local/path/tofu-chat-archivez
+python3 -I -S /your/local/path/tofu-chat-archivez verify fixture.json
+python3 -I -S /your/local/path/tofu-chat-archivez list fixture.json
+python3 -I -S /your/local/path/tofu-chat-archivez read fixture.json chat-a
+python3 -I -S /your/local/path/tofu-chat-archivez attachment fixture.json SHA256 > original.bin
 ```
 
 `list` emits JSON lines. `read` emits literal text, escaping terminal controls;
@@ -43,5 +40,5 @@ but peak memory still scales with package size. Unsupported
 versions, corrupt archives and missing IDs return nonzero. There is no import
 or Continue command.
 
-`tests/conversation/test_portable_chat_cli.py` builds the artifact and exercises
+the owning crate's test suite builds the artifact and exercises
 all commands outside the source checkout using Python isolated/no-site mode.

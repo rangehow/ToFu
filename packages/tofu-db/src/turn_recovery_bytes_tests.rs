@@ -243,3 +243,228 @@ fn steer_images_recover_with_their_writer_index_and_never_pass_as_legacy_records
         }
     }
 }
+
+#[test]
+fn turn_recover_interrupts_orphaned_live_attempt_whose_worker_job_is_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+
+    // Seed two conversations with real `conversation-attempt:*` worker_jobs.
+    let zombie_pair = execute(
+        &mut database,
+        &request(
+            "turn.create_pair",
+            11,
+            json!({
+                "conversation_id": "coordinator-zombie",
+                "user_id": 11,
+                "command_id": "zombie-pair-1",
+                "input_projection": {"content": "hello"},
+                "dispatch_mode": "conversation_executor",
+                "dispatch_worker": true,
+                "conversation_defaults": {"allowCreate": true},
+                "config": {"model": "fixture"},
+            }),
+            Some("zombie-pair-1"),
+        ),
+        1_000,
+    )
+    .unwrap();
+    let active_pair = execute(
+        &mut database,
+        &request(
+            "turn.create_pair",
+            11,
+            json!({
+                "conversation_id": "coordinator-active",
+                "user_id": 11,
+                "command_id": "active-pair-1",
+                "input_projection": {"content": "still running"},
+                "dispatch_mode": "conversation_executor",
+                "dispatch_worker": true,
+                "conversation_defaults": {"allowCreate": true},
+                "config": {"model": "fixture"},
+            }),
+            Some("active-pair-1"),
+        ),
+        1_001,
+    )
+    .unwrap();
+
+    let zombie_attempt_id = zombie_pair["attempt"]["attemptId"].as_str().unwrap();
+    let zombie_turn_id = zombie_pair["turn"]["turnId"].as_str().unwrap();
+    let zombie_task_id = zombie_pair["attempt"]["taskId"].as_str().unwrap();
+    let active_attempt_id = active_pair["attempt"]["attemptId"].as_str().unwrap();
+    let active_turn_id = active_pair["turn"]["turnId"].as_str().unwrap();
+    let active_task_id = active_pair["attempt"]["taskId"].as_str().unwrap();
+
+    // Claim both jobs and start both attempts (`status = running`).
+    let first_claim = execute(
+        &mut database,
+        &request(
+            "worker_job.claim_next",
+            11,
+            json!({
+                "user_id": 11,
+                "task_kinds": ["conversation-attempt"],
+                "worker_id": "resident-w1",
+                "lease_ms": 60_000,
+                "now_ms": 1_010,
+            }),
+            Some("claim-1"),
+        ),
+        1_010,
+    )
+    .unwrap();
+    let second_claim = execute(
+        &mut database,
+        &request(
+            "worker_job.claim_next",
+            11,
+            json!({
+                "user_id": 11,
+                "task_kinds": ["conversation-attempt"],
+                "worker_id": "resident-w1",
+                "lease_ms": 60_000,
+                "now_ms": 1_011,
+            }),
+            Some("claim-2"),
+        ),
+        1_011,
+    )
+    .unwrap();
+    let claim_for = |task: &str| {
+        if first_claim["taskId"].as_str() == Some(task) {
+            &first_claim
+        } else {
+            &second_claim
+        }
+    };
+    let zombie_claim = claim_for(zombie_task_id);
+    let active_claim = claim_for(active_task_id);
+    execute(
+        &mut database,
+        &request(
+            "turn.attempt.start",
+            11,
+            json!({
+                "user_id": 11,
+                "attempt_id": zombie_attempt_id,
+                "task_id": zombie_task_id,
+                "worker_claim": {
+                    "worker_id": "resident-w1",
+                    "fencing_token": zombie_claim["fencingToken"],
+                },
+            }),
+            Some("start-zombie"),
+        ),
+        1_020,
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &request(
+            "turn.attempt.start",
+            11,
+            json!({
+                "user_id": 11,
+                "attempt_id": active_attempt_id,
+                "task_id": active_task_id,
+                "worker_claim": {
+                    "worker_id": "resident-w1",
+                    "fencing_token": active_claim["fencingToken"],
+                },
+            }),
+            Some("start-active"),
+        ),
+        1_021,
+    )
+    .unwrap();
+
+    // Mark ONLY the zombie's `worker_job` failed without settling the Turn —
+    // reproducing the exact pre-fix orphan bug that stranded Coordinators across restarts.
+    execute(
+        &mut database,
+        &request(
+            "worker_job.complete",
+            11,
+            json!({
+                "user_id": 11,
+                "task_id": zombie_task_id,
+                "worker_id": "resident-w1",
+                "fencing_token": zombie_claim["fencingToken"],
+                "terminal_status": "failed",
+                "error": {"message": "simulated terminal commit failure"},
+                "now_ms": 1_050,
+            }),
+            Some("fail-zombie-job"),
+        ),
+        1_050,
+    )
+    .unwrap();
+
+    // Running `turn.recover` must heal ONLY the orphaned zombie attempt while leaving
+    // the still-active worker_job's running attempt untouched!
+    let recovered = execute(
+        &mut database,
+        &request(
+            "turn.recover",
+            11,
+            json!({"user_id": 11}),
+            Some("recover-orphaned-zombie"),
+        ),
+        2_000,
+    )
+    .unwrap();
+    assert_eq!(recovered["recovered"], 1, "{recovered}");
+
+    let zombie_after = execute(
+        &mut database,
+        &request(
+            "turn.get",
+            11,
+            json!({
+                "conversation_id": "coordinator-zombie",
+                "turn_id": zombie_turn_id,
+                "user_id": 11,
+            }),
+            None,
+        ),
+        2_001,
+    )
+    .unwrap();
+    assert_eq!(zombie_after["status"], "interrupted", "{zombie_after}");
+    assert_eq!(zombie_after["settlement"]["cause"], "server_restart");
+    assert_eq!(zombie_after["settlement"]["evidence"], "system_recovery");
+
+    let active_after = execute(
+        &mut database,
+        &request(
+            "turn.get",
+            11,
+            json!({
+                "conversation_id": "coordinator-active",
+                "turn_id": active_turn_id,
+                "user_id": 11,
+            }),
+            None,
+        ),
+        2_002,
+    )
+    .unwrap();
+    assert_eq!(active_after["status"], "running", "{active_after}");
+
+    // Second recovery pass is strictly idempotent.
+    let second = execute(
+        &mut database,
+        &request(
+            "turn.recover",
+            11,
+            json!({"user_id": 11}),
+            Some("recover-orphaned-zombie-2"),
+        ),
+        2_005,
+    )
+    .unwrap();
+    assert_eq!(second["recovered"], 0, "{second}");
+}

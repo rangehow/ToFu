@@ -41,6 +41,46 @@ impl WorkspaceBinding {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceRequirements {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub runtimes: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub services: std::collections::BTreeMap<String, String>,
+}
+
+impl WorkspaceRequirements {
+    pub fn is_empty(&self) -> bool {
+        self.runtimes.is_empty() && self.services.is_empty()
+    }
+
+    pub fn command_services(&self) -> Result<crate::command_services::CommandServices> {
+        crate::command_services::CommandServices::from_tool(Some(&serde_json::json!(self.services)))
+            .map_err(|error| FabricError::invalid(error.to_string()))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for runtime in &self.runtimes {
+            crate::ids::validate_alias(runtime).map_err(|_| {
+                FabricError::invalid(format!(
+                    "Use a runtime identifier such as git or cargo instead of {runtime:?}."
+                ))
+            })?;
+        }
+        self.command_services()?;
+        Ok(())
+    }
+
+    pub fn schema() -> serde_json::Value {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/distributed_workspace_v1.schema.json"
+        ))
+        .expect("distributed workspace contract");
+        contract["$defs"]["requirements"].clone()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DistributedWorkspace {
@@ -49,6 +89,8 @@ pub struct DistributedWorkspace {
     pub bindings: Vec<WorkspaceBinding>,
     #[serde(default)]
     pub default_policy: PlacementMode,
+    #[serde(default, skip_serializing_if = "WorkspaceRequirements::is_empty")]
+    pub requirements: WorkspaceRequirements,
 }
 
 impl DistributedWorkspace {
@@ -59,6 +101,7 @@ impl DistributedWorkspace {
                 format!("workspace {} name must be 1..=128 bytes", self.id),
             ));
         }
+        self.requirements.validate()?;
         if self.bindings.is_empty() {
             return Err(FabricError::new(
                 codes::INVALID,
@@ -195,6 +238,175 @@ impl ResolvedPath {
     }
 }
 
+/// A logical workspace address survives a move of its backing resource.
+pub const WORKSPACE_URI_PREFIX: &str = "tofu://workspace/";
+
+pub fn binding_uri(workspace: &WorkspaceId, binding: &WorkspaceBinding) -> String {
+    logical_workspace_uri(workspace, &binding.alias, "")
+}
+
+pub fn logical_workspace_uri(workspace: &WorkspaceId, alias: &str, relative: &str) -> String {
+    format!(
+        "{WORKSPACE_URI_PREFIX}{workspace}/{alias}/{}",
+        encode_path(relative)
+    )
+}
+
+/// A human workspace reference plus an optional path in its logical namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSelector {
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+pub(crate) fn workspace_by_reference<'a>(
+    reference: &str,
+    workspaces: &'a [DistributedWorkspace],
+) -> Result<&'a DistributedWorkspace> {
+    let reference = reference.trim();
+    if reference.starts_with(WORKSPACE_URI_PREFIX) {
+        let (id, alias, relative) = parse_workspace_uri(reference)?;
+        if !relative.is_empty() {
+            return Err(FabricError::invalid("Choose the workspace binding root."));
+        }
+        return workspaces
+            .iter()
+            .find(|workspace| workspace.id == id && workspace.binding_for_alias(&alias).is_some())
+            .ok_or_else(|| {
+                FabricError::new(
+                    codes::UNKNOWN_ALIAS,
+                    "Choose a registered workspace binding address.",
+                )
+            });
+    }
+    workspace_by_name_or_id(reference, workspaces)
+}
+
+fn workspace_by_name_or_id<'a>(
+    reference: &str,
+    workspaces: &'a [DistributedWorkspace],
+) -> Result<&'a DistributedWorkspace> {
+    if let Some(workspace) = workspaces
+        .iter()
+        .find(|workspace| workspace.id.as_str() == reference)
+    {
+        return Ok(workspace);
+    }
+    let folded = reference.to_lowercase();
+    let mut matches = workspaces
+        .iter()
+        .filter(|workspace| workspace.name.to_lowercase() == folded);
+    let workspace = matches.next().ok_or_else(|| {
+        FabricError::new(codes::UNKNOWN_WORKSPACE, "Choose a registered workspace.")
+    })?;
+    if let Some(second) = matches.next() {
+        return Err(FabricError::invalid(
+            "Several workspaces have that name. Choose its ID or binding address.",
+        )
+        .with_reasons(
+            [workspace, second]
+                .into_iter()
+                .chain(matches)
+                .map(|workspace| workspace.id.to_string()),
+        ));
+    }
+    Ok(workspace)
+}
+
+impl WorkspaceSelector {
+    /// Select a stable binding without using or authorizing its physical path.
+    pub fn resolve(
+        &self,
+        workspaces: &[DistributedWorkspace],
+    ) -> Result<(WorkspaceId, String, String)> {
+        Self::resolve_reference(&self.workspace, self.path.as_deref(), workspaces)
+    }
+
+    pub(crate) fn resolve_reference(
+        reference: &str,
+        path: Option<&str>,
+        workspaces: &[DistributedWorkspace],
+    ) -> Result<(WorkspaceId, String, String)> {
+        let reference = reference.trim();
+        if reference.starts_with(WORKSPACE_URI_PREFIX) {
+            if path.is_some() {
+                return Err(FabricError::invalid(
+                    "Include the relative path in the workspace address.",
+                ));
+            }
+            let target = parse_workspace_uri(reference)?;
+            if !workspaces.iter().any(|workspace| {
+                workspace.id == target.0 && workspace.binding_for_alias(&target.1).is_some()
+            }) {
+                return Err(FabricError::new(
+                    codes::UNKNOWN_ALIAS,
+                    "Choose a registered workspace binding address.",
+                ));
+            }
+            return Ok(target);
+        }
+        let workspace = workspace_by_name_or_id(reference, workspaces)?;
+        let path = path.unwrap_or_default();
+        let binding_path = if path.is_empty() {
+            workspace
+                .bindings
+                .iter()
+                .find(|binding| binding.primary)
+                .map_or(path, |binding| binding.alias.as_str())
+        } else {
+            path
+        };
+        let normalized = normalize_relative(binding_path)?;
+        let (binding, relative) = select_binding(workspace, &normalized)?;
+        Ok((workspace.id.clone(), binding.alias.clone(), relative))
+    }
+}
+
+pub fn resolve_workspace_uri(inventory: &Inventory, uri: &str, now: f64) -> Result<ResolvedPath> {
+    resolve_workspace_uri_for(inventory, uri, WORKSPACE_READ, now)
+}
+
+pub fn resolve_workspace_uri_for(
+    inventory: &Inventory,
+    uri: &str,
+    capability: &str,
+    now: f64,
+) -> Result<ResolvedPath> {
+    let (workspace_id, alias, relative) = parse_workspace_uri(uri)?;
+    let workspace = inventory.workspace(&workspace_id).ok_or_else(|| {
+        FabricError::new(
+            codes::UNKNOWN_WORKSPACE,
+            format!("workspace {workspace_id} is not registered"),
+        )
+    })?;
+    let binding = workspace.binding_for_alias(&alias).ok_or_else(|| {
+        FabricError::new(
+            codes::UNKNOWN_ALIAS,
+            format!("workspace {workspace_id} has no binding named {alias:?}"),
+        )
+    })?;
+    let location = locate_binding(inventory, &workspace_id, binding, relative)?;
+    resolve_location(inventory, location, capability, now)
+}
+
+pub fn parse_workspace_uri(uri: &str) -> Result<(WorkspaceId, String, String)> {
+    let invalid = || {
+        FabricError::new(
+            codes::PATH_INVALID,
+            "expected tofu://workspace/<workspace-id>/<alias>/<relative-path>",
+        )
+    };
+    let tail = uri.strip_prefix(WORKSPACE_URI_PREFIX).ok_or_else(invalid)?;
+    let mut parts = tail.split('/');
+    let workspace_id = WorkspaceId::parse(decode_segment(parts.next().ok_or_else(invalid)?)?)?;
+    let alias = decode_segment(parts.next().ok_or_else(invalid)?)?;
+    crate::ids::validate_alias(&alias)?;
+    let relative = decode_join(&parts.collect::<Vec<_>>())?;
+    Ok((workspace_id, alias, relative))
+}
+
 /// Parse `tofu://node/<node>/workspace/<resource>/<relative>` or
 /// `tofu://home/workspace/<resource>/<relative>`.
 pub fn parse_uri(uri: &str) -> Result<(Option<NodeId>, ResourceId, String)> {
@@ -232,7 +444,7 @@ fn decode_join(parts: &[&str]) -> Result<String> {
     normalize_relative(&joined)
 }
 
-fn encode_path(relative: &str) -> String {
+pub fn encode_path(relative: &str) -> String {
     if relative.is_empty() {
         return String::new();
     }
@@ -315,6 +527,15 @@ pub fn locate(
     })?;
     let normalized = normalize_relative(logical_path)?;
     let (binding, relative) = select_binding(workspace, &normalized)?;
+    locate_binding(inventory, workspace_id, binding, relative)
+}
+
+fn locate_binding(
+    inventory: &Inventory,
+    workspace_id: &WorkspaceId,
+    binding: &WorkspaceBinding,
+    relative: String,
+) -> Result<LocatedPath> {
     let (node, resource) = inventory.resource(&binding.resource_id).ok_or_else(|| {
         FabricError::new(
             codes::UNKNOWN_RESOURCE,
@@ -349,7 +570,7 @@ pub fn locate(
         )
     })?;
     Ok(LocatedPath {
-        workspace_id: workspace.id.clone(),
+        workspace_id: workspace_id.clone(),
         alias: binding.alias.clone(),
         node: node.id.clone(),
         resource: resource.id.clone(),
@@ -367,6 +588,15 @@ pub fn resolve(
     now: f64,
 ) -> Result<ResolvedPath> {
     let located = locate(inventory, workspace_id, logical_path)?;
+    resolve_location(inventory, located, WORKSPACE_READ, now)
+}
+
+fn resolve_location(
+    inventory: &Inventory,
+    located: LocatedPath,
+    capability: &str,
+    now: f64,
+) -> Result<ResolvedPath> {
     let (node, resource) = inventory.resource(&located.resource).ok_or_else(|| {
         FabricError::new(
             codes::UNKNOWN_RESOURCE,
@@ -375,18 +605,20 @@ pub fn resolve(
     })?;
     let relative = located.relative.clone();
     let caps = inventory.usable_capabilities_for_path(resource, &relative, now)?;
-    if !caps.contains(&crate::capability::capability(WORKSPACE_READ)) {
+    if !caps.contains(&crate::capability::capability(capability)) {
         return Err(FabricError::new(
             codes::CAPABILITY_MISSING,
             format!(
-                "resource {} cannot read {}",
+                "resource {} does not grant {capability} for {}",
                 resource.id,
                 if relative.is_empty() { "/" } else { &relative }
             ),
         )
-        .with_reasons(missing_reasons(inventory, resource, &relative, now)?));
+        .with_reasons(missing_reasons(
+            inventory, resource, &relative, capability, now,
+        )?));
     }
-    let access = access_refs(node, WORKSPACE_READ)?;
+    let access = access_refs(node, capability)?;
     Ok(ResolvedPath {
         workspace_id: located.workspace_id,
         alias: located.alias,
@@ -455,18 +687,17 @@ fn missing_reasons(
     inventory: &Inventory,
     resource: &Resource,
     relative: &str,
+    capability: &str,
     now: f64,
 ) -> Result<Vec<String>> {
+    let required = crate::capability::capability(capability);
     let mut reasons = Vec::new();
-    if !resource
-        .available
-        .contains(&crate::capability::capability(WORKSPACE_READ))
-    {
+    if !resource.available.contains(&required) {
         reasons.push("capability is not available now".to_string());
     }
     let granted = inventory.granted_capabilities_for_path(resource, relative, now)?;
-    if !granted.contains(&crate::capability::capability(WORKSPACE_READ)) {
-        reasons.push("the owner grant does not cover workspace.read here".to_string());
+    if !granted.contains(&required) {
+        reasons.push(format!("the owner grant does not cover {capability} here"));
     }
     if let Some(node) = inventory.node(&resource.node_id) {
         if !node.access.iter().any(|path| path.is_usable()) {
@@ -701,6 +932,71 @@ mod tests {
         .unwrap();
         assert_eq!(docs.node_id.as_str(), "home");
         assert_eq!(docs.relative, "README.md");
+    }
+
+    #[test]
+    fn workspace_listing_uses_the_search_grant_at_the_requested_directory() {
+        let mut inventory = fixture_inventory();
+        let id = WorkspaceId::parse("docs").unwrap();
+        let binding = &inventory.workspace(&id).unwrap().bindings[0];
+        let uri = binding_uri(&id, binding);
+        let resource = binding.resource_id.clone();
+        let search = crate::capability::capability(crate::capability::WORKSPACE_SEARCH);
+        let grant = inventory
+            .grants
+            .iter_mut()
+            .find(|grant| grant.resource_id == resource && grant.capabilities.contains(&search))
+            .unwrap();
+        grant.capabilities.remove(&search);
+        let mut inherited = grant.clone();
+        inherited.id = crate::ids::GrantId::parse("docs-manual-search").unwrap();
+        inherited.path_prefix = "manual".into();
+        inherited.capabilities = std::collections::BTreeSet::from([search]);
+        inventory.grants.push(inherited);
+        let search = crate::capability::WORKSPACE_SEARCH;
+        assert_eq!(
+            resolve_workspace_uri_for(&inventory, &uri, search, now())
+                .unwrap_err()
+                .code,
+            codes::CAPABILITY_MISSING,
+        );
+        let listing_dir =
+            resolve_workspace_uri_for(&inventory, &format!("{uri}manual/"), search, now()).unwrap();
+        assert_eq!(listing_dir.relative, "manual");
+        assert!(resolve_workspace_uri(&inventory, &format!("{uri}index.md"), now()).is_ok());
+    }
+
+    #[test]
+    fn logical_uri_requires_the_exact_alias_and_current_grant() {
+        let mut inventory = fixture_inventory();
+        let id = WorkspaceId::parse("docs").unwrap();
+        let binding = &inventory.workspace(&id).unwrap().bindings[0];
+        let base = binding_uri(&id, binding);
+        let uri = format!("{base}Field%20notes.md");
+        let resolved = resolve_workspace_uri(&inventory, &uri, now()).unwrap();
+        assert_eq!(resolved.relative, "Field notes.md");
+        assert_eq!(resolved.node_id.as_str(), "home");
+        assert_eq!(
+            resolve_workspace_uri(&inventory, "tofu://workspace/docs/typo/file", now())
+                .unwrap_err()
+                .code,
+            codes::UNKNOWN_ALIAS,
+        );
+        assert_eq!(
+            resolve_workspace_uri(&inventory, &format!("{base}%2e%2e/file"), now())
+                .unwrap_err()
+                .code,
+            codes::PATH_ESCAPE,
+        );
+        inventory
+            .grants
+            .retain(|grant| grant.resource_id != resolved.resource_id);
+        assert_eq!(
+            resolve_workspace_uri(&inventory, &uri, now())
+                .unwrap_err()
+                .code,
+            codes::CAPABILITY_MISSING,
+        );
     }
 
     #[test]

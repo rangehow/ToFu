@@ -1,10 +1,10 @@
 //! Catalog projections and generations of the bridge (`MCPBridge`'s catalog
-//! reads in `lib/mcp/client/_bridge.py`).
+//! reads in `packages/tofu-mcp/src`).
 //!
 //! The model-visible projection is the enabled rows of the tool index sorted
 //! by namespaced name; the generation (`State::generation`) advances on every
 //! change of it. Python caches each projection per generation; here they are
-//! derived under one lock, and the binding (`lib/mcp/rust_host.py`) keeps the
+//! derived under one lock, and the binding (`packages/tofu-mcp/src`) keeps the
 //! per-generation objects (`catalog.projection` / `catalog.frozen_defs` answer
 //! only the generation when the caller's is current).
 
@@ -63,10 +63,20 @@ impl Bridge {
     /// `get_enabled_tool_summary`: per-server counts of model-visible tools.
     pub fn get_enabled_tool_summary(&self) -> Value {
         let state = self.lock();
-        let mut counts: BTreeMap<&String, u64> = state.servers.keys().map(|n| (n, 0)).collect();
+        Self::enabled_tool_summary(&state, |_| true)
+    }
+
+    fn enabled_tool_summary(state: &State, include_server: impl Fn(&str) -> bool) -> Value {
+        let mut counts: BTreeMap<&str, u64> = state
+            .servers
+            .keys()
+            .map(String::as_str)
+            .filter(|name| include_server(name))
+            .map(|name| (name, 0))
+            .collect();
         for info in state.tool_index.values() {
             let server = info["server_name"].as_str().unwrap_or_default();
-            let Some(count) = counts.get_mut(&server.to_string()) else {
+            let Some(count) = counts.get_mut(server) else {
                 continue;
             };
             if !disabled_tools(&state.configs, server)
@@ -82,6 +92,33 @@ impl Bridge {
             .collect();
         let total: u64 = counts.values().sum();
         json!({"servers": servers, "total": total})
+    }
+
+    /// Cached Settings status and its compact tool count in the same generation.
+    pub(crate) fn settings_snapshot(&self) -> Value {
+        let state = self.lock();
+        let servers: Map<_, _> = Self::server_rows(&state, true)
+            .into_iter()
+            .filter_map(|row| {
+                let name = row["name"].as_str()?.to_owned();
+                Some((name, row))
+            })
+            .collect();
+        let summary = Self::enabled_tool_summary(&state, |name| servers.contains_key(name));
+        let now = self.wall();
+        let breaker: Map<_, _> = state
+            .breaker
+            .iter()
+            .map(|(name, &(failures, next))| {
+                (name.clone(), Self::breaker_view(failures, next, now))
+            })
+            .collect();
+        json!({
+            "servers": servers,
+            "breaker": breaker,
+            "cred_health": state.credentials.cached_health(),
+            "tool_summary": summary,
+        })
     }
 
     /// `get_frozen_openai_tool_defs`: the generation and its definitions.
@@ -100,6 +137,57 @@ impl Bridge {
             .iter()
             .map(catalog_snapshot_row)
             .collect()
+    }
+
+    /// Existing discovery output, including catalog-preserving idle parking.
+    pub(crate) fn live_tool_catalog_snapshot(&self) -> Option<Vec<Value>> {
+        let state = self.lock();
+        if !state.started || state.servers.is_empty() {
+            return None;
+        }
+        Some(
+            catalog_rows(&state)
+                .iter()
+                .map(catalog_snapshot_row)
+                .collect(),
+        )
+    }
+
+    /// The management projection includes disabled rows and servers with zero tools.
+    pub(crate) fn live_tool_inventory(&self) -> Option<Value> {
+        let state = self.lock();
+        if !state.started {
+            return None;
+        }
+        let servers: BTreeMap<_, _> = state
+            .servers
+            .iter()
+            .filter(|(_, handle)| {
+                handle
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| !session.is_transport_closed())
+            })
+            .map(|(name, _)| (name.as_str(), disabled_tools(&state.configs, name)))
+            .collect();
+        let tools: Vec<_> = state
+            .tool_index
+            .values()
+            .filter_map(|row| {
+                let server = row["server_name"].as_str()?;
+                let name = row["tool_name"].as_str()?;
+                let disabled = servers.get(server)?;
+                Some(json!({
+                    "server": server,
+                    "name": name,
+                    "namespaced_name": row["namespaced_name"],
+                    "description": row["description"],
+                    "input_schema": row["input_schema"],
+                    "enabled": !disabled.contains(name),
+                }))
+            })
+            .collect();
+        Some(json!({"tools": tools, "servers_connected": servers.len()}))
     }
 
     /// `get_tool_catalog_projection`: the internal rows and their fingerprint.
@@ -171,6 +259,10 @@ impl Bridge {
                     .unwrap_or_default()
             ))),
             "catalog.counts" => Ok(self.catalog_counts()),
+            "catalog.generations" => Ok(json!({
+                "generation": self.tool_catalog_generation(),
+                "servers": self.server_catalog_generations(),
+            })),
             _ => Err(CallError::Invalid(format!("unknown host method {method}"))),
         }
     }

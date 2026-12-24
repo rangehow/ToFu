@@ -1,6 +1,6 @@
 //! Default `AGENTS.md` renderer for managed repositories.
 //!
-//! Pure-Rust port of `lib/project_mod/managed_repository_guidance.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

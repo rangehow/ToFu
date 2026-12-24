@@ -12,8 +12,10 @@ injected translator, task names only through the work directory, model-authored
 free text only through `context.freeText` (display translation), and IDs only
 through `debug()`, which renders in debug mode only. `enrichment.ts` owns the
 facts that settle after paint (an assignment's conversation, translations) and
-notifies subscribed blocks to repaint. No DOM, transport, timers or durable state; the one click
-behavior (`handleToolCardClick`) opens a conversation through an injected port.
+notifies subscribed blocks to repaint. Presenters avoid DOM, transport, timers
+and durable state. `handleToolCardClick` opens conversations and resource
+reviews through injected ports. The resource change UI owns the
+review request and approval dialog.
 Keep the lazy-result markup contract that `../renderers/tool-blocks.ts` binds.
 
 Add a presenter with a fixture round, then run `tool-cards.test.ts` (its copy

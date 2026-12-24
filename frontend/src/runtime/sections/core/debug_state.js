@@ -1,117 +1,204 @@
 /* ===== migrated source: core/debug_state.js ===== */
-/* Thin compatibility port; collection, bounds, and lifecycle are typed. */
-const _debugRuntimeOwner = createDebugRuntimeOwner({
-  now: () => Date.now(),
-  writeConsole: (level, message) => console.log(`[${level}]`, message),
-  warnConsole: (message, error) => console.warn(message, error),
-  currentUrl: () => location.href,
-  userAgent: () => navigator.userAgent,
-  conversationCount: () => conversations?.length || 0,
-  report: (payload) => Api.clientError.report(payload),
-  subscribeError: (listener) => {
-    window.addEventListener('error', listener);
-    return () => window.removeEventListener('error', listener);
-  },
-  subscribeUnhandledRejection: (listener) => {
-    window.addEventListener('unhandledrejection', listener);
-    return () => window.removeEventListener('unhandledrejection', listener);
-  },
-  resolveClipboardWrite: () => {
-    const clipboard = navigator.clipboard;
-    return clipboard?.writeText ? (text) => clipboard.writeText(text) : null;
-  },
-  createClipboardTextarea: () => document.createElement('textarea'),
-  appendClipboardTextarea: (textarea) => document.body.appendChild(textarea),
-  removeClipboardTextarea: (textarea) => textarea.remove(),
-  executeClipboardCopy: () => { document.execCommand('copy'); },
-  activeConversationId: () => activeConvId,
-  conversations: () => conversations,
-  config: () => config,
-  visible: () => Boolean(debugVisible),
-  setVisible: (value) => { debugVisible = value; },
-  readTurnState: (conversationId) =>
-    runtimeScope.ConversationTurnRead?.state?.(conversationId),
-});
-_debugRuntimeOwner.start();
-retainedCompositionLifecycle.add(() => _debugRuntimeOwner.dispose());
-const debugLog = _debugRuntimeOwner.debugLog;
-const _reportClientError = _debugRuntimeOwner.reportClientError;
-function _safeClipboardWrite(text) {
-  return _debugRuntimeOwner.safeClipboardWrite(text);
-}
-const _riTaskIdForRound = _debugRuntimeOwner.taskIdForRound;
-const DebugShellState = _debugRuntimeOwner.shellState;
-runtimeScope.__tofuDiagRing = _debugRuntimeOwner.diagnosticRing;
+/* Lean cold-boot diagnostics proxy; owner + crash journal + responsiveness
+ * monitor wiring live in lazy `diag-boot-runtime.generated.js` (`core/debug_boot.js`)
+ * loaded post-boot or on first client error. */
+let _debugRuntimeOwner = null;
+let _debugBootPromise = null;
+let _debugRuntimeDisposed = false;
+let _bootReadySeen = false;
+const _earlyDiagRing = [];
+const _pendingClientErrors = [];
+const _pendingDebugSnapshots = [];
+const _earlyDebugCache = Object.create(null);
+const _earlyDebugRequests = Object.create(null);
+runtimeScope.__tofuDiagRing = _earlyDiagRing;
 
-// Crash breadcrumbs live in this tab's sessionStorage so they survive a
-// renderer crash; the next page instance reports them once boot is ready.
-// A visible page also publishes an origin record, so that any later tab of the
-// same owner and browser session reports it if the page's tab was closed instead.
-const _pageCrashJournal = startPageCrashJournal({
-  storage: window.sessionStorage,
-  lifecycle: window,
-  wasDiscarded: () => Boolean(document.wasDiscarded),
-  hasOpener: () => Boolean(window.opener),
-  navigationType: () => performance.getEntriesByType?.('navigation')?.[0]?.type || '',
-  now: () => Date.now(),
-  newInstanceId: () => newPageInstanceId(crypto),
-  environment: () => crashEnvironment(navigator, document),
-  context: () => crashContext(location.hash, activeConvId,
-    runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
-  crashReport: window.crashReport || null,
-  originStorage: resolveBrowserLocalStorage() ?? null,
-  locks: navigator.locks ?? null,
-  browserSession: () => browserSessionId(document, () => newPageInstanceId(crypto),
-    location.protocol === 'https:'),
-  visibility: document,
-});
-const _disposePageCrashInputs = installPageCrashInputs(_pageCrashJournal, window, console);
-const _sendPendingPageCrashes = () => {
-  // Another tab's record is reported only to its own owner.
-  void initCurrentUserId()
-    .then((ownerId) => _pageCrashJournal.noteOwner(ownerId))
-    .then(() => _pageCrashJournal.sendPending((report) => Api.clientCrash.report(report).catch((error) => {
-      // The server refused the report itself; resending it cannot succeed.
-      if (error?.status === 400 || error?.status === 413) return null;
-      throw error;
-    })));
+const _onEarlyWindowError = (event) => {
+  if (_debugRuntimeOwner) return;
+  _reportClientError(`[uncaught] ${String(event?.message ?? '')}`, {
+    source: event?.filename,
+    line: event?.lineno,
+    col: event?.colno,
+    stack: String(event?.error?.stack ?? '').slice(0, 1000),
+  });
 };
-window.addEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-// The composition is destroyed by an earlier-registered final-pagehide
-// listener; the journal itself stays installed so that pagehide still clears
-// the alive marker (otherwise every clean reload would read as a crash).
+const _onEarlyUnhandledRejection = (event) => {
+  if (_debugRuntimeOwner) return;
+  const reason = event?.reason;
+  _reportClientError(`[unhandledRejection] ${String(reason?.message ?? reason ?? 'unknown')}`, {
+    stack: String(reason?.stack ?? '').slice(0, 1000),
+  });
+};
+
+const _debugBootBridge = {
+  attached: false,
+  getOwner: () => _debugRuntimeOwner,
+  isDisposed: () => _debugRuntimeDisposed,
+  bootReadySeen: () => _bootReadySeen,
+  getVisible: () => Boolean(debugVisible),
+  setVisible: (value) => { debugVisible = Boolean(value); },
+  ensureDebugRuntimeOwner: null,
+  startResponsiveness: null,
+  onBootReady: null,
+  noteContext: null,
+  disposeResponsiveness: null,
+  installOwner(owner) {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('error', _onEarlyWindowError);
+      window.removeEventListener('unhandledrejection', _onEarlyUnhandledRejection);
+    }
+    if (_earlyDiagRing.length) {
+      owner.diagnosticRing.push(..._earlyDiagRing);
+      if (owner.diagnosticRing.length > 80) {
+        owner.diagnosticRing.splice(0, owner.diagnosticRing.length - 80);
+      }
+    }
+    runtimeScope.__tofuDiagRing = owner.diagnosticRing;
+    Object.assign(owner.shellState.cache, _earlyDebugCache);
+    Object.assign(owner.shellState.requests, _earlyDebugRequests);
+    _debugRuntimeOwner = owner;
+    while (_pendingDebugSnapshots.length) {
+      const [taskId, snapshot] = _pendingDebugSnapshots.shift();
+      owner.shellState.recordSnapshot(taskId, snapshot);
+    }
+    while (_pendingClientErrors.length) {
+      const [msg, extra] = _pendingClientErrors.shift();
+      owner.reportClientError(msg, extra);
+    }
+  },
+};
+runtimeScope._debugBootBridge = _debugBootBridge;
+
+function _ensureDiagBoot() {
+  if (_debugRuntimeDisposed) return Promise.resolve(null);
+  if (_debugBootBridge.attached) return Promise.resolve(_debugBootBridge);
+  if (!_debugBootPromise) {
+    const loader = runtimeScope._loadDiagBootRuntime;
+    if (typeof loader !== 'function') return Promise.resolve(null);
+    const pending = Promise.resolve(loader()).then(() => _debugBootBridge).catch((error) => {
+      if (_debugBootPromise === pending) _debugBootPromise = null;
+      console.warn('[DebugBoot] lazy load failed:', error);
+      return null;
+    });
+    _debugBootPromise = pending;
+  }
+  return _debugBootPromise;
+}
+
+function _ensureDebugRuntimeOwner() {
+  if (_debugRuntimeOwner) return Promise.resolve(_debugRuntimeOwner);
+  return _ensureDiagBoot().then((bridge) => (
+    bridge && typeof bridge.ensureDebugRuntimeOwner === 'function'
+      ? bridge.ensureDebugRuntimeOwner()
+      : null
+  ));
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('error', _onEarlyWindowError);
+  window.addEventListener('unhandledrejection', _onEarlyUnhandledRejection);
+}
+
+const _onBootReadyForCrashes = () => {
+  _bootReadySeen = true;
+  _debugBootBridge.onBootReady?.();
+};
+window.addEventListener('tofu:boot-ready', _onBootReadyForCrashes);
+
 retainedCompositionLifecycle.add(() => {
-  window.removeEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-  _disposePageCrashInputs();
+  _debugRuntimeDisposed = true;
+  window.removeEventListener('tofu:boot-ready', _onBootReadyForCrashes);
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('error', _onEarlyWindowError);
+    window.removeEventListener('unhandledrejection', _onEarlyUnhandledRejection);
+  }
+  _debugBootBridge.disposeResponsiveness?.();
+  _debugRuntimeOwner?.dispose();
+  _debugRuntimeOwner = null;
 });
 
-// Passive diagnostics use the canonical read service and the existing relay.
-const _responsivenessInteractions = createBrowserInteractionContext(document, () => performance.now());
-retainedCompositionLifecycle.add(() => _responsivenessInteractions.dispose());
-const _responsivenessMonitor = startBrowserResponsivenessMonitor({
-  now: () => performance.now(),
-  wallNow: () => Date.now(),
-  schedule: window,
-  lifecycle: window,
-  interactionContext: (startMs, endMs) => _responsivenessInteractions.context(startMs, endMs),
-  timeOriginMs: performance.timeOrigin,
-  visibility: document,
-  observe: (type, receive) => {
-    if (typeof PerformanceObserver === 'undefined'
-        || !PerformanceObserver.supportedEntryTypes.includes(type)) return null;
-    const observer = new PerformanceObserver((list) => receive(list.getEntries()));
-    observer.observe({ type, buffered: false });
-    return { disconnect: () => observer.disconnect(), takeRecords: () => observer.takeRecords() };
+function debugLog(message, level = 'INFO') {
+  if (_debugRuntimeOwner) {
+    _debugRuntimeOwner.debugLog(message, level);
+    return;
+  }
+  console.log(`[${level}]`, message);
+  const line = `[${new Date().toISOString()}] [${level}] ${String(message ?? '').slice(0, 4000)}`;
+  _earlyDiagRing.push(line);
+  if (_earlyDiagRing.length > 80) _earlyDiagRing.shift();
+}
+
+function _reportClientError(message, extra) {
+  if (_debugRuntimeOwner) {
+    _debugRuntimeOwner.reportClientError(message, extra);
+    return;
+  }
+  _pendingClientErrors.push([message, extra]);
+  void _ensureDebugRuntimeOwner();
+}
+
+function _safeClipboardWrite(text) {
+  if (_debugRuntimeOwner) return _debugRuntimeOwner.safeClipboardWrite(text);
+  const value = String(text ?? '');
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null;
+  if (clipboard?.writeText) {
+    return clipboard.writeText(value).catch(() =>
+      _ensureDebugRuntimeOwner().then((owner) => owner?.safeClipboardWrite(value)));
+  }
+  return _ensureDebugRuntimeOwner().then((owner) => owner?.safeClipboardWrite(value));
+}
+
+function _riTaskIdForRound(round) {
+  if (_debugRuntimeOwner) return _debugRuntimeOwner.taskIdForRound(round);
+  if (round && typeof round === 'object') {
+    const direct = round.taskId ?? round._taskId;
+    if (direct) return String(direct);
+  }
+  return '';
+}
+
+const DebugShellState = Object.freeze({
+  get activeConversationId() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.activeConversationId : activeConvId;
   },
-  context: () => responsivenessContext(activeConvId,
-    runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
-  memory: () => performance.memory ?? null,
-  domElementCount: () => document.getElementsByTagName('*').length,
-  report: (message) => {
-    console.warn(message);
-    const evidence = freezeEvidenceFromReport(message);
-    if (evidence) _pageCrashJournal.recordFreeze(evidence);
-    runtimeScope.__clientLogRelay?.flush({ urgent: true });
+  get conversations() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.conversations : conversations;
   },
+  get config() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.config : config;
+  },
+  get visible() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.visible : Boolean(debugVisible);
+  },
+  set visible(value) {
+    if (_debugRuntimeOwner) _debugRuntimeOwner.shellState.visible = Boolean(value);
+    else debugVisible = Boolean(value);
+  },
+  get cache() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.cache : _earlyDebugCache;
+  },
+  get requests() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.requests : _earlyDebugRequests;
+  },
+  recordSnapshot(taskId, snapshot) {
+    if (_debugRuntimeOwner) {
+      _debugRuntimeOwner.shellState.recordSnapshot(taskId, snapshot);
+      return;
+    }
+    _pendingDebugSnapshots.push([taskId, snapshot]);
+    void _ensureDebugRuntimeOwner();
+  },
+  reportError: _reportClientError,
 });
-retainedCompositionLifecycle.add(() => _responsivenessMonitor.dispose());
+
+const _schedulePostBootDiag = () => {
+  if (_debugRuntimeDisposed) return;
+  void _ensureDiagBoot().then((bridge) => {
+    if (!_debugRuntimeDisposed) bridge?.startResponsiveness?.();
+  });
+};
+if (typeof window !== 'undefined' && typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(_schedulePostBootDiag);
+} else {
+  queueMicrotask(_schedulePostBootDiag);
+}

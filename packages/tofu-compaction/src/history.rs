@@ -1,4 +1,4 @@
-//! Historical user evidence carriers (`_history.py`).
+//! Historical user evidence carriers (`_history`).
 
 use std::collections::HashMap;
 
@@ -302,12 +302,13 @@ pub fn collect_history_entries(
         if !prior.is_empty() {
             candidates.extend(prior);
         } else if is_request_message(message) {
-            let content = message.as_object().and_then(|m| m.get("content"));
-            let valid = matches!(content, Some(Value::String(_) | Value::Array(_)))
-                && content.is_some_and(py_is_truthy);
-            if !valid {
+            let Some(content) = message
+                .as_object()
+                .and_then(|m| m.get("content"))
+                .filter(|&c| matches!(c, Value::String(_) | Value::Array(_)) && py_is_truthy(c))
+            else {
                 continue;
-            }
+            };
             let kind = if opening_index == Some(idx) {
                 "opening_request"
             } else {
@@ -315,7 +316,7 @@ pub fn collect_history_entries(
             };
             candidates.push(json!({
                 "kind": kind,
-                "content": content.cloned().unwrap(),
+                "content": content.clone(),
             }));
         }
     }
@@ -327,6 +328,15 @@ pub fn collect_history_entries(
             == Some("opening_request")
     });
 
+    // Deduplicate identical user request content across successive carriers and
+    // live retries without ever dropping the authoritative opening anchor.
+    let mut seen_contents: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(pos) = opening_pos {
+        if let Some(content) = candidates[pos].get("content") {
+            seen_contents.insert(crate::common::canonical_json_compact(content));
+        }
+    }
+
     let max_cap = max_messages.max(0) as usize;
     let budget = budget_tokens.max(0) as usize;
     let mut picked: Vec<Value> = Vec::new();
@@ -334,6 +344,13 @@ pub fn collect_history_entries(
 
     for (idx, entry) in candidates.iter().enumerate().rev() {
         if opening_pos == Some(idx) {
+            continue;
+        }
+        let content_key = entry
+            .get("content")
+            .map(crate::common::canonical_json_compact)
+            .unwrap_or_default();
+        if !content_key.is_empty() && !seen_contents.insert(content_key) {
             continue;
         }
         let synthetic = json!({

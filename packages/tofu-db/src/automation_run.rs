@@ -437,6 +437,108 @@ pub(crate) fn read(
         })
         .transpose()
 }
+
+pub(crate) fn authorize_control_flow(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    admission: &tofu_contracts::automation_flow::Admission,
+    tenant: &str,
+    payload: &serde_json::Map<String, Value>,
+) -> io::Result<tofu_contracts::automation_flow::Identity> {
+    let row = read(db, tx, RUNS, &admission.run_key)?
+        .ok_or_else(|| conflict("Automation flow parent run is missing"))?;
+    let run = &row["value"];
+    let job_id = format!("automation-run:{}", digest(admission.run_key.as_bytes()));
+    let user = tx.owner_user_id();
+    let parent = worker_job::get(db, tx, &job_id, user)?
+        .ok_or_else(|| conflict("Automation flow parent job is missing"))?;
+    let parent: Value = serde_json::from_slice(&parent)
+        .map_err(|_| integrity("Malformed automation flow parent job"))?;
+    let now = db.worker_lease_now_ms()?;
+    let proof: Value = serde_json::from_slice(&worker_job::claim_state(
+        db,
+        tx,
+        &job_id,
+        &admission.claim.worker_id,
+        admission.claim.fencing_token,
+        now,
+    )?)
+    .map_err(|_| integrity("Malformed automation flow claim proof"))?;
+    if run["jobId"] != job_id
+        || parent["taskKind"] != "automation-run"
+        || parent["tenantId"] != tenant
+        || parent["payload"]["runId"] != run["id"]
+        || proof["ok"] != true
+        || proof["cancelSequence"] != 0
+    {
+        return Err(conflict("Automation flow claim changed"));
+    }
+    admission
+        .authorize(run, user, tenant, now, payload, digest)
+        .ok_or_else(|| conflict("Automation flow authorization changed"))
+}
+
+pub(crate) fn authorize_agent_queue(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    attempt: &serde_json::Map<String, Value>,
+    conversation: &str,
+    request: &crate::turn::AttemptDispatchWorkerRequest,
+) -> io::Result<()> {
+    use tofu_contracts::automation_agent::{
+        AgentBudget, AttemptBinding, ATTEMPT_FIELD, BUDGET_FIELD,
+    };
+
+    let stored = attempt
+        .get("_config")
+        .and_then(|config| config.get(ATTEMPT_FIELD));
+    let (Some(binding), Some(claim)) = (stored, &request.automation_agent) else {
+        return if stored.is_none() && request.automation_agent.is_none() {
+            Ok(())
+        } else {
+            Err(conflict("Automation Attempt requires its own worker claim"))
+        };
+    };
+    let binding: AttemptBinding = serde_json::from_value(binding.clone())
+        .map_err(|_| invalid("Invalid automation Attempt binding"))?;
+    let ids = binding.attempt_ids(digest);
+    let row = read(db, tx, RUNS, &binding.run_key)?
+        .ok_or_else(|| conflict("Automation parent run is missing"))?;
+    let run = &row["value"];
+    let budget: AgentBudget = serde_json::from_value(attempt["_config"][BUDGET_FIELD].clone())
+        .map_err(|_| invalid("Invalid automation Agent budget"))?;
+    let job_id = text(run, "jobId", 200)?;
+    let parent = worker_job::get(db, tx, job_id, request.user_id)?
+        .ok_or_else(|| conflict("Automation parent job is missing"))?;
+    let parent: Value =
+        serde_json::from_slice(&parent).map_err(|_| integrity("Malformed parent job"))?;
+    let now = db.worker_lease_now_ms()?;
+    let proof: Value = serde_json::from_slice(&worker_job::claim_state(
+        db,
+        tx,
+        job_id,
+        &claim.worker_id,
+        claim.fencing_token,
+        now,
+    )?)
+    .map_err(|_| integrity("Malformed automation claim proof"))?;
+    if binding.conversation_id != conversation
+        || attempt.get("attemptId").and_then(Value::as_str) != Some(ids.attempt.as_str())
+        || attempt.get("turnId").and_then(Value::as_str) != Some(ids.output_turn.as_str())
+        || parent["tenantId"] != request.tenant_label
+        || parent["taskKind"] != "automation-run"
+        || parent["payload"]["runId"] != run["id"]
+        || job_id != format!("automation-run:{}", digest(binding.run_key.as_bytes()))
+        || proof["ok"] != true
+        || proof["cancelSequence"] != 0
+        || !budget.admitted_by(run)
+        || !binding.authorizes(run, &request.principal, now, claim, digest)
+    {
+        return Err(conflict("Automation Agent authorization changed"));
+    }
+    Ok(())
+}
+
 pub(crate) fn put(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -668,6 +770,20 @@ pub(crate) fn execute(
         {
             return Err(conflict("automation cancellation requires settlement"));
         }
+        crate::automation_responsibility::reserve(
+            db,
+            tx,
+            &existing["value"],
+            &req.run,
+            &req.tenant_id,
+        )?;
+        crate::automation_responsibility::settle(
+            db,
+            tx,
+            &existing["value"],
+            &req.run,
+            &req.tenant_id,
+        )?;
         let saved = put(
             db,
             tx,
@@ -708,7 +824,11 @@ pub(crate) fn execute(
         || req.run["definitionRevision"].as_u64() != req.definition_revision
         || req.run["definitionDigest"].as_str() != req.definition_digest.as_deref()
         || d["deleted"] == true
-        || (d["definition"]["enabled"] != true && req.run["trigger"]["kind"] != "manual")
+        || (d["definition"]["enabled"] != true
+            && (req.run["trigger"]["kind"] != "manual"
+                || d["compiled"]["actions"]
+                    .get("project.responsibility.run")
+                    .is_some()))
     {
         return Err(conflict("automation definition changed before admission"));
     }

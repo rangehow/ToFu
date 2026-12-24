@@ -1,12 +1,11 @@
 //! Manifest-declared plugin row operations (`plugin.<namespace>.<operation>`).
 //!
 //! One-to-one port of the legacy `_plugin_dynamic` dispatch
-//! (`operations_pkg/_plugins.py`): the registered manifest is the only
+//! (`operations_pkg/_plugins`): the registered manifest is the only
 //! authority for tables, columns, primary keys, unique indexes and operation
 //! kinds; every action is evaluated against that declaration — plugin code
-//! never supplies an expression. Row/unique-claim physical layout is shared
-//! with the certified migration lane (`plugin_migration.rs`), so rows written
-//! by either path are indistinguishable.
+//! never supplies an expression. Row/unique-claim physical layout uses
+//! tenant/owner-scoped versioned documents and unique-claim keys.
 //!
 //! `legacy_scan` is the one deliberate constant: it reads pre-authority SQL
 //! tables, and no such table can exist inside a native authority, so the
@@ -19,9 +18,74 @@ use sha2::{Digest, Sha256};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
-use crate::generated_tofudb_ir::{MAX_PLUGIN_NAMESPACE_CHARACTERS, PLUGIN_ROW_DOCUMENT_NAMESPACE};
-use crate::plugin_migration::{row_composite, row_document_key, unique_claim_key};
+use crate::generated_tofudb_ir::{
+    MAX_PLUGIN_NAMESPACE_CHARACTERS, PLUGIN_ROW_DOCUMENT_NAMESPACE, PLUGIN_ROW_UNIQUE_NAMESPACE,
+};
 use crate::versioned_document::{self, PutRequest};
+
+fn row_composite(namespace: &str, table: &str, row_key: &str) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(namespace.len() + table.len() + row_key.len() + 4);
+    for part in [namespace, table] {
+        raw.extend_from_slice(
+            &u16::try_from(part.len())
+                .map_err(|_| invalid_input("plugin row identity exceeds its bound"))?
+                .to_be_bytes(),
+        );
+        raw.extend_from_slice(part.as_bytes());
+    }
+    raw.extend_from_slice(row_key.as_bytes());
+    Ok(raw)
+}
+
+fn row_document_key(
+    transaction: &AuthorityTransaction,
+    namespace: &str,
+    table: &str,
+    row_key: &str,
+) -> io::Result<EntityKey> {
+    EntityKey::new(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        PLUGIN_ROW_DOCUMENT_NAMESPACE,
+        &row_composite(namespace, table, row_key)?,
+    )
+}
+
+fn unique_composite(
+    namespace: &str,
+    table: &str,
+    index_name: &str,
+    index_value: &str,
+) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(
+        namespace.len() + table.len() + index_name.len() + index_value.len() + 6,
+    );
+    for part in [namespace, table, index_name] {
+        raw.extend_from_slice(
+            &u16::try_from(part.len())
+                .map_err(|_| invalid_input("plugin unique identity exceeds its bound"))?
+                .to_be_bytes(),
+        );
+        raw.extend_from_slice(part.as_bytes());
+    }
+    raw.extend_from_slice(index_value.as_bytes());
+    Ok(raw)
+}
+
+fn unique_claim_key(
+    transaction: &AuthorityTransaction,
+    namespace: &str,
+    table: &str,
+    index_name: &str,
+    index_value: &str,
+) -> io::Result<EntityKey> {
+    EntityKey::new(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        PLUGIN_ROW_UNIQUE_NAMESPACE,
+        &unique_composite(namespace, table, index_name, index_value)?,
+    )
+}
 
 const MAX_OPERATION_NAME_CHARACTERS: usize = 63;
 const MAX_LIST_CURSOR_CHARACTERS: usize = 512;
@@ -231,13 +295,11 @@ fn read_row(
     else {
         return Ok(None);
     };
-    let envelope: Value = serde_json::from_slice(&raw)
+    let mut envelope: Value = serde_json::from_slice(&raw)
         .map_err(|_| invalid_data("plugin row envelope is malformed"))?;
-    let document = envelope
-        .get("value")
-        .and_then(Value::as_object)
-        .cloned()
-        .ok_or_else(|| invalid_data("plugin row document is malformed"))?;
+    let Some(Value::Object(document)) = envelope.get_mut("value").map(Value::take) else {
+        return Err(invalid_data("plugin row document is malformed"));
+    };
     let version = envelope
         .get("version")
         .and_then(Value::as_u64)
@@ -254,13 +316,14 @@ fn read_row(
     }))
 }
 
-fn row_response(stored: &StoredRow) -> io::Result<Vec<u8>> {
-    serde_json::to_vec(&Value::Object(json_map(&[
-        ("document", Value::Object(stored.document.clone())),
-        ("version", Value::from(stored.version)),
-        ("updated_at_ms", Value::from(stored.updated_at_ms)),
-    ])))
-    .map_err(|_| invalid_data("plugin row response cannot be encoded"))
+fn row_response(stored: StoredRow) -> io::Result<Vec<u8>> {
+    let fields = Map::from_iter([
+        ("document".into(), Value::Object(stored.document)),
+        ("version".into(), Value::from(stored.version)),
+        ("updated_at_ms".into(), Value::from(stored.updated_at_ms)),
+    ]);
+    serde_json::to_vec(&Value::Object(fields))
+        .map_err(|_| invalid_data("plugin row response cannot be encoded"))
 }
 
 fn json_map(fields: &[(&str, Value)]) -> Map<String, Value> {
@@ -421,7 +484,14 @@ fn list_rows(
     table_spec: &Map<String, Value>,
     payload: &Map<String, Value>,
     limit_max: u64,
+    replay: Option<tofu_contracts::trading_replay_read::Projection<'_>>,
 ) -> io::Result<Vec<u8>> {
+    let projection =
+        tofu_contracts::trading_sim_read::Archive::requested(namespace, "list", payload)
+            .map_err(invalid_input)?;
+    let coverage =
+        tofu_contracts::trading_market_coverage::Dataset::requested(namespace, "list", payload)
+            .map_err(invalid_input)?;
     let limit = match payload.get("limit") {
         None if limit_max >= 100 => 100_usize,
         None => return Err(invalid_input("plugin list limit is invalid")),
@@ -521,10 +591,11 @@ fn list_rows(
             PLUGIN_ROW_DOCUMENT_NAMESPACE,
             crate::generated_tofudb_ir::MAX_PLUGIN_ROW_DOCUMENT_BYTES + ENVELOPE_OVERHEAD_BYTES,
         )?;
-        let document = serde_json::from_slice::<Value>(&value_json)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .ok_or_else(|| invalid_data("plugin row document is malformed"))?;
+        let Value::Object(mut document) = serde_json::from_slice(&value_json)
+            .map_err(|_| invalid_data("plugin row document is malformed"))?
+        else {
+            return Err(invalid_data("plugin row document is malformed"));
+        };
         if !key_prefix.is_empty() {
             let key = key_string(document.get(primary_key)).unwrap_or_default();
             if !key.starts_with(&key_prefix) {
@@ -534,6 +605,15 @@ fn list_rows(
         if filters.iter().all(|(field, value)| {
             crate::plugin::python_value_eq(document.get(field).unwrap_or(&Value::Null), value)
         }) {
+            if let Some(projection) = projection {
+                projection.project(&mut document).map_err(invalid_data)?;
+            }
+            if let Some(coverage) = coverage {
+                coverage.project(&mut document).map_err(invalid_data)?;
+            }
+            if let Some(replay) = replay {
+                replay.project(&mut document).map_err(invalid_data)?;
+            }
             result.push(Value::Object(json_map(&[
                 ("document", Value::Object(document)),
                 ("version", Value::from(version)),
@@ -605,13 +685,32 @@ pub(crate) fn execute(
         .ok_or_else(|| invalid_data("stored plugin manifest table is missing"))?;
     let table = &normalize_table_spec(table)?;
     let namespace = request.namespace.as_str();
-    match text_field(spec, "action")? {
+    let action = text_field(spec, "action")?;
+    if action != "list"
+        && request
+            .payload
+            .contains_key(tofu_contracts::trading_market_coverage::projection())
+    {
+        return Err(invalid_input("Invalid trading coverage projection"));
+    }
+    let replay = tofu_contracts::trading_replay_read::Projection::requested(
+        namespace,
+        action,
+        &request.payload,
+    )
+    .map_err(invalid_input)?;
+    match action {
         "get" => {
             let primary_key = text_field(table, "primary_key_name")?;
             let key = required_payload_text(&request.payload, primary_key, 512)?;
             match read_row(database, transaction, namespace, table_name, key)? {
                 None => Ok(None),
-                Some(stored) => row_response(&stored).map(Some),
+                Some(mut stored) => {
+                    if let Some(replay) = replay {
+                        replay.project(&mut stored.document).map_err(invalid_data)?;
+                    }
+                    row_response(stored).map(Some)
+                }
             }
         }
         "list" => {
@@ -627,6 +726,7 @@ pub(crate) fn execute(
                 table,
                 &request.payload,
                 limit_max,
+                replay,
             )
             .map(Some)
         }
@@ -749,7 +849,9 @@ fn execute_batch(
     }
     let mut results = Vec::with_capacity(mutations.len());
     for mutation in mutations {
-        let mutation = mutation.as_object().expect("validated batch mutation");
+        let mutation = mutation
+            .as_object()
+            .ok_or_else(|| invalid_input("Plugin mutation must be an object"))?;
         let encoded = match mutation.get("action").and_then(Value::as_str) {
             Some("put") => put_document(
                 database,
@@ -773,7 +875,7 @@ fn execute_batch(
                     mutation,
                 )?
             }
-            _ => unreachable!("validated batch action"),
+            _ => return Err(invalid_input("Unsupported plugin batch mutation")),
         };
         results.push(
             serde_json::from_slice::<Value>(&encoded)

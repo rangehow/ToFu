@@ -1,5 +1,5 @@
 {
-  "$comment": "Authoritative streaming-event and push-frame contract (Rust rewrite Phase 0). Edit this file first, then lib/agent_core/events.py (the emission registry); scripts/gen_event_contract.py fails when either side has an event, phase, frame or field the other lacks; tofu-xtask contracts (packages/tofu-xtask) derives frontend/src/api/event-contract.generated.ts and packages/tofu-contracts/src/generated_events_v1.rs from this file. Prose reference: docs/contracts/EVENTS.md.",
+  "$comment": "Authoritative streaming-event and push-frame contract (Rust rewrite Phase 0). Edit this file first; `tofu-xtask contracts` (packages/tofu-xtask) derives frontend/src/api/event-contract.generated.ts and packages/tofu-contracts/src/generated_events_v1.rs from this file. Prose reference: docs/contracts/EVENTS.md.",
   "contract": "tofu.events/v1",
   "eventContractVersion": 1,
   "pushFrameContractVersion": 1,
@@ -38,6 +38,7 @@
     "model_fallback",
     "model_request_complete",
     "model_request_start",
+    "supply_wait",
     "tool_complete",
     "tool_progress",
     "tool_result",
@@ -1936,6 +1937,10 @@
         "fallbackFrom": "the original model that failed",
         "fallbackKind": "error kind that triggered the fallback",
         "fallbackReason": "human-readable reason (kind: detail, capped at 300 chars)",
+        "fromProvider": "optional upstream provider id the turn fell back FROM",
+        "toProvider": "optional upstream provider id the turn fell back TO",
+        "failureClass": "optional canonical supply_resilience_v1 FailureClass string",
+        "resetAtMs": "optional upstream reset epoch ms when known",
         "emittedAt": "epoch ms when the backend handed this frame to the event chokepoint",
         "executionAtMs": "Server monotonic execution timestamp anchored at acceptance; captured before observers.",
         "executionOriginAtMs": "Epoch anchor for the producing task execution clock.",
@@ -1971,6 +1976,159 @@
           "name": "fallbackReason",
           "kind": "str",
           "required": true
+        },
+        {
+          "name": "fromProvider",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "toProvider",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "failureClass",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "resetAtMs",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "emittedAt",
+          "kind": "number",
+          "required": false
+        },
+        {
+          "name": "executionAtMs",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "executionOriginAtMs",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "executionClockId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "taskId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "attemptId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "flowProjection",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "turnRole",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "emits",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "vuMsgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "autopilotRunId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "supply_wait",
+      "category": "lifecycle",
+      "purpose": "All eligible supply routes are temporarily cooling down and the harness has entered a cancellable, preemptible wait until the earliest known recovery instant before automatically resuming the round.",
+      "terminal": false,
+      "requiresResponse": false,
+      "readPolicy": "informational",
+      "since": 1,
+      "fields": {
+        "wakeAtMs": "epoch ms when the earliest eligible supply route is expected to reopen",
+        "waitMs": "wait duration in ms from emission until wakeAtMs",
+        "reason": "human-readable summary of why the harness is waiting",
+        "resumingModel": "optional logical model that will resume when the wait ends",
+        "resumingProvider": "optional provider id that will resume when the wait ends",
+        "triedRoutes": "list of TriedRouteReceipt summaries attempted before waiting",
+        "emittedAt": "epoch ms when the backend handed this frame to the event chokepoint",
+        "executionAtMs": "Server monotonic execution timestamp anchored at acceptance; captured before observers.",
+        "executionOriginAtMs": "Epoch anchor for the producing task execution clock.",
+        "executionClockId": "Identity of the producing task monotonic clock; never a client clock.",
+        "taskId": "Owning executor task id, stamped by delivery.",
+        "conversationId": "Owning conversation identity, stamped by task delivery and preserved by push mirrors.",
+        "attemptId": "Producing execution attempt identity; preserves scope through tool dispatch and replay.",
+        "requestId": "Optional request correlation id, stamped by delivery.",
+        "seq": "Task-local event sequence, assigned by the runtime.",
+        "flowProjection": "Optional scheduler presentation policy; not execution authority.",
+        "turnRole": "Optional role of the invocation producing this visible Turn.",
+        "emits": "Optional declared presentation side of the invocation.",
+        "vuMsgId": "Optional virtual-user presentation identity.",
+        "autopilotRunId": "Optional owning Goal run identity."
+      },
+      "schema": [
+        {
+          "name": "wakeAtMs",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "waitMs",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "reason",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "resumingModel",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "resumingProvider",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "triedRoutes",
+          "kind": "list",
+          "required": false
         },
         {
           "name": "emittedAt",
@@ -3138,6 +3296,7 @@
         "toolCallId": "tool-call id",
         "toolName": "canonical tool name",
         "results": "list of {toolName,title,snippet,source}",
+        "evidenceLedger": "(optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools",
         "query": "display string",
         "status": "terminal VERDICT, always present on frames emitted via _finalize_tool_round: 'done' on success, else the backend's failure verdict ('error' / 'rejected' / 'aborted' / 'unanswerable'). The client renders this field as the ONLY truth — it must never infer success from the frame's arrival (older backends omitted it except 'rejected'; a missing status on an in-flight round is the only case the client may settle as 'done')",
         "_rejected": "(optional) {attempted, suggestions} for a rejected hallucinated tool",
@@ -3201,6 +3360,11 @@
           "name": "results",
           "kind": "list",
           "required": true
+        },
+        {
+          "name": "evidenceLedger",
+          "kind": "dict",
+          "required": false
         },
         {
           "name": "query",
@@ -3410,6 +3574,7 @@
         "compactedToChars": "post-compaction model-visible chars",
         "rawToolTokens": "(optional) real tokens of the pre-compaction producer result (never entered context)",
         "toolResultEvidence": "(optional) bounded non-model tofu.tool-result-evidence/v1 sidecar for runtime/evaluation",
+        "evidenceLedger": "(optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools",
         "llmRound": "(optional, swarm emissions) provider LLM round index when it differs from the task roundNum",
         "agentId": "(optional, swarm emissions) owning sub-agent id (see tool_start)",
         "rejection": "(optional) normalized tool-rejection descriptor (kind/tool/reason/suggestions); stamped together with the `_rejected` legacy alias by stamp_tool_rejection",
@@ -3491,6 +3656,11 @@
         },
         {
           "name": "toolResultEvidence",
+          "kind": "dict",
+          "required": false
+        },
+        {
+          "name": "evidenceLedger",
           "kind": "dict",
           "required": false
         },
@@ -5101,26 +5271,26 @@
     {
       "type": "compaction",
       "category": "context",
-      "purpose": "A pre-compaction transcript snapshot was archived.",
+      "purpose": "A compaction boundary was reported: a pre-compaction transcript archive or a ledger-internal synthetic marker with no persisted snapshot.",
       "terminal": false,
       "requiresResponse": false,
       "readPolicy": "durable",
       "since": 1,
       "fields": {
-        "archiveId": "owner-scoped archive id",
+        "archiveId": "owner-scoped archive id, or ledger-synthetic:<convId>:<...> for a ledger-internal compaction with no persisted archive (never openable)",
         "convId": "conversation id",
         "trigger": "working_set|window|force|reactive|manual",
         "roundNum": "zero-based producer round number",
-        "tokensBefore": "estimated pre-compaction input tokens",
-        "tokensAfter": "estimated post tokens; zero until complete",
-        "tokenCountKind": "estimated",
-        "msgsBefore": "pre-compaction message count",
-        "msgsAfter": "post-compaction count; zero until complete",
+        "tokensBefore": "estimated pre-compaction input tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero",
+        "tokensAfter": "estimated post tokens; zero until complete or when tokenCountKind=synthetic_zero",
+        "tokenCountKind": "estimated for heuristic counts; exact when measured; synthetic_zero marks unmeasured zero placeholders on a ledger-internal synthetic compaction",
+        "msgsBefore": "pre-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero",
+        "msgsAfter": "post-compaction count; zero until complete or when tokenCountKind=synthetic_zero",
         "model": "task model id, not summary-model attribution",
         "taskModel": "explicit parent task model id",
         "receipt": "bounded recorded summary route/cost evidence",
         "reason": "bounded trigger explanation",
-        "snapshotKind": "pre_compaction_transcript",
+        "snapshotKind": "pre_compaction_transcript for a persisted archive; none for a ledger-internal synthetic compaction with no stored transcript",
         "ts": "epoch seconds",
         "executionAtMs": "Server monotonic execution timestamp anchored at acceptance; captured before observers.",
         "executionOriginAtMs": "Epoch anchor for the producing task execution clock.",
@@ -5282,23 +5452,23 @@
     {
       "type": "compaction_done",
       "category": "context",
-      "purpose": "A compaction archive received its final estimated counts.",
+      "purpose": "A compaction boundary received its final counts, or a ledger-internal synthetic marker settled without measured counts.",
       "terminal": false,
       "requiresResponse": false,
       "readPolicy": "durable",
       "since": 1,
       "fields": {
-        "archiveId": "owner-scoped archive id",
+        "archiveId": "owner-scoped archive id, or ledger-synthetic:<convId>:<...> for a ledger-internal compaction with no persisted archive (never openable)",
         "convId": "conversation id",
         "trigger": "working_set|window|force|reactive|manual",
-        "tokensBefore": "estimated pre-compaction input tokens",
-        "tokensAfter": "estimated complete post-compaction tokens",
-        "tokenCountKind": "estimated",
-        "msgsBefore": "pre-compaction message count",
-        "msgsAfter": "complete post-compaction message count",
-        "reductionPct": "estimated percentage token reduction",
+        "tokensBefore": "estimated pre-compaction input tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero",
+        "tokensAfter": "estimated complete post-compaction tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero",
+        "tokenCountKind": "estimated for heuristic counts; exact when measured; synthetic_zero marks unmeasured zero placeholders on a ledger-internal synthetic compaction",
+        "msgsBefore": "pre-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero",
+        "msgsAfter": "complete post-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero",
+        "reductionPct": "estimated percentage token reduction; 0.0 is an unmeasured placeholder when tokenCountKind=synthetic_zero, not an observed reduction",
         "roundNum": "zero-based producer round number",
-        "receipt": "bounded tofu.compaction-receipt/v1 result",
+        "receipt": "bounded tofu.compaction-receipt/v1 result; status=fallback for a ledger-internal synthetic fallback marker",
         "summaryDispatchCalls": "at most 16 observed _dispatch model/provider identities; absent means unknown",
         "taskModel": "explicit parent task model id",
         "anchorBlockId": "producer-scoped occurrence witnessed before compaction preflight",
@@ -10950,6 +11120,29 @@
       ]
     },
     {
+      "type": "attention.changed",
+      "channel": "notify",
+      "task": "__attention__",
+      "purpose": "Wake hint: an owner attention item (blocking live gate, owner decision, board owner action, lifecycle approval, outbox draft, DAG redline, unread delivery/blocked report, or durable owner-attention record) opened, changed, or settled. Clients reconcile exclusively through GET /api/v4/attention (ETag/304), so a lost or duplicated hint never loses state.",
+      "since": 1,
+      "fields": {
+        "userId": "Owner user id; the browser frame-ownership check is mandatory.",
+        "reason": "Optional short producer category hint (e.g. ask_human, owner_question, board, lifecycle_approval, outbox, report)."
+      },
+      "schema": [
+        {
+          "name": "userId",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "reason",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
       "type": "codex.reset_offer.updated",
       "channel": "oauth",
       "task": "codex-reset",
@@ -11112,6 +11305,1384 @@
           "name": "blocking",
           "kind": "bool",
           "required": false
+        }
+      ]
+    },
+    {
+      "type": "conversation.invalidated",
+      "channel": "notify",
+      "task": "conversation-id",
+      "purpose": "Ordering wake hint emitted by ConversationWakeBroker when a conversation commits a newer sequence (contracts/conversation_sync_v3.yaml ConversationInvalidation). Carries no lineage and never resumes replay; clients reconcile through Conversation Sync v3.",
+      "since": 1,
+      "fields": {
+        "contract": "Always 'tofu.conversation-sync.invalidation/v1'.",
+        "conversationId": "Invalidated conversation id.",
+        "cursorHint": "Opaque committed-sequence hint used only to suppress redundant reads.",
+        "userId": "Owner user id; the browser frame-ownership check is mandatory."
+      },
+      "schema": [
+        {
+          "name": "contract",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "cursorHint",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "userId",
+          "kind": "str | int",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "swarm_autocontinue_started",
+      "channel": "swarm",
+      "task": "conversation-id",
+      "purpose": "Swarm auto-continue dispatched a follow-up task for the owning conversation; browser attaches runtime observation.",
+      "since": 1,
+      "fields": {
+        "convId": "Owning conversation id.",
+        "newTaskId": "Newly dispatched follow-up task id."
+      },
+      "schema": [
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "newTaskId",
+          "kind": "str",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "swarm_started",
+      "channel": "swarm",
+      "task": "conversation-id",
+      "purpose": "Lifecycle wake hint: a swarm run started for a conversation; triggers background-activity refresh.",
+      "since": 1,
+      "fields": {
+        "swarmId": "Swarm run or session task id.",
+        "convId": "Owning conversation id (legacy alias).",
+        "conversationId": "Canonical owning conversation id."
+      },
+      "schema": [
+        {
+          "name": "swarmId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "swarm_complete",
+      "channel": "swarm",
+      "task": "conversation-id",
+      "purpose": "Lifecycle wake hint: a swarm run completed for a conversation; triggers background-activity refresh.",
+      "since": 1,
+      "fields": {
+        "swarmId": "Swarm run or session task id.",
+        "convId": "Owning conversation id (legacy alias).",
+        "conversationId": "Canonical owning conversation id.",
+        "status": "Terminal swarm status."
+      },
+      "schema": [
+        {
+          "name": "swarmId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "summary_start",
+      "channel": "compaction",
+      "task": "conversation-id",
+      "purpose": "Manual compaction started streaming a live summary preview for the conversation.",
+      "since": 1,
+      "fields": {
+        "archiveId": "Optional compaction archive id allocated for this run."
+      },
+      "schema": [
+        {
+          "name": "archiveId",
+          "kind": "int | str | None",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "summary_delta",
+      "channel": "compaction",
+      "task": "conversation-id",
+      "purpose": "Incremental text chunk of a manual compaction summary preview.",
+      "since": 1,
+      "fields": {
+        "text": "Incremental summary text chunk.",
+        "archiveId": "Optional compaction archive id allocated for this run."
+      },
+      "schema": [
+        {
+          "name": "text",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "archiveId",
+          "kind": "int | str | None",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "summary_done",
+      "channel": "compaction",
+      "task": "conversation-id",
+      "purpose": "Manual compaction finished and committed its summary archive; authoritative hydration happens over HTTP.",
+      "since": 1,
+      "fields": {
+        "archiveId": "Committed compaction archive id.",
+        "tokensBefore": "Estimated token count before compaction.",
+        "tokensAfter": "Estimated token count after compaction.",
+        "tokenCountKind": "Token accounting method label (e.g. 'estimated').",
+        "msgsBefore": "Message count before compaction.",
+        "msgsAfter": "Message count after compaction.",
+        "reductionPct": "Percentage token reduction achieved.",
+        "receipt": "Structured compaction receipt object."
+      },
+      "schema": [
+        {
+          "name": "archiveId",
+          "kind": "int | str | None",
+          "required": false
+        },
+        {
+          "name": "tokensBefore",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "tokensAfter",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "tokenCountKind",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "msgsBefore",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "msgsAfter",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "reductionPct",
+          "kind": "int | number",
+          "required": false
+        },
+        {
+          "name": "receipt",
+          "kind": "dict",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "summary_failed",
+      "channel": "compaction",
+      "task": "conversation-id",
+      "purpose": "Manual compaction failed or aborted before committing; conversation remains intact.",
+      "since": 1,
+      "fields": {
+        "archiveId": "Optional compaction archive id.",
+        "reason": "Machine-readable failure or abort outcome reason.",
+        "receipt": "Structured failure/abort compaction receipt."
+      },
+      "schema": [
+        {
+          "name": "archiveId",
+          "kind": "int | str | None",
+          "required": false
+        },
+        {
+          "name": "reason",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "receipt",
+          "kind": "dict",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "project_brain_changed",
+      "channel": "project",
+      "task": "project-key",
+      "purpose": "Project Brain committed a new event sequence for a project; clients refresh project brain and coordination projections over HTTP.",
+      "since": 1,
+      "fields": {
+        "projectSequence": "Committed monotonic Project Brain sequence number.",
+        "projectKey": "Normalized project key."
+      },
+      "schema": [
+        {
+          "name": "projectSequence",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "projectKey",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "path_overlap",
+      "channel": "project",
+      "task": "project-key",
+      "purpose": "Advisory wake hint that concurrent project activity touched overlapping file paths.",
+      "since": 1,
+      "fields": {
+        "projectKey": "Normalized project key.",
+        "paths": "Overlapping repository-relative paths.",
+        "conversationId": "Conversation that triggered the overlap hint."
+      },
+      "schema": [
+        {
+          "name": "projectKey",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "paths",
+          "kind": "list",
+          "required": false
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "integration",
+      "channel": "project",
+      "task": "project-key",
+      "purpose": "Project integration workspace state changed; clients re-read integration status over HTTP.",
+      "since": 1,
+      "fields": {
+        "projectPath": "Normalized root path of the affected project.",
+        "projectKey": "Optional normalized project key."
+      },
+      "schema": [
+        {
+          "name": "projectPath",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "projectKey",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "timer_changed",
+      "channel": "timer",
+      "task": "*",
+      "purpose": "Wake hint: an owner timer was created, updated, progressed, fired, or cancelled; clients refresh timer lists over HTTP.",
+      "since": 1,
+      "fields": {
+        "change": "Kind of timer mutation (e.g. created, updated, progress, fired, cancelled)."
+      },
+      "schema": [
+        {
+          "name": "change",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "running",
+      "channel": "translate",
+      "task": "task-id",
+      "purpose": "In-progress translation preview update for a turn or thinking segment.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'running'.",
+        "convId": "Owning conversation id.",
+        "turnId": "Target turn id.",
+        "msgId": "Target message id.",
+        "field": "Translated field name (e.g. 'translatedContent').",
+        "statusKind": "Progress indicator kind (e.g. 'in_progress').",
+        "partialByRound": "Partial translated text keyed by segment/round key."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "turnId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "msgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "field",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "statusKind",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "partialByRound",
+          "kind": "dict",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "done",
+      "channel": "translate",
+      "task": "task-id",
+      "purpose": "Translation task completed or settled as a no-op; clients hydrate the durable translated turn over HTTP.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'done'.",
+        "convId": "Owning conversation id.",
+        "turnId": "Target turn id.",
+        "msgId": "Target message id.",
+        "field": "Translated field name (e.g. 'translatedContent').",
+        "model": "Translation model id (or 'skipped' on no-op).",
+        "noop": "True when source text was already in the target language.",
+        "reason": "Optional no-op reason (e.g. 'already_target')."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "turnId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "msgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "field",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "model",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "noop",
+          "kind": "bool",
+          "required": false
+        },
+        {
+          "name": "reason",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "channel": "translate",
+      "task": "task-id",
+      "purpose": "Translation task failed; clients clear active translation progress and surface the failure.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'error'.",
+        "convId": "Owning conversation id.",
+        "turnId": "Target turn id.",
+        "msgId": "Target message id.",
+        "field": "Translated field name.",
+        "error": "Failure summary string or structured error envelope.",
+        "message": "Optional human-readable error message."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "turnId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "msgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "field",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "error",
+          "kind": "str | dict",
+          "required": false
+        },
+        {
+          "name": "message",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "aborted",
+      "channel": "translate",
+      "task": "task-id",
+      "purpose": "Translation task was aborted/cancelled before completion.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'aborted'.",
+        "convId": "Owning conversation id.",
+        "turnId": "Target turn id.",
+        "msgId": "Target message id.",
+        "field": "Translated field name."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "turnId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "msgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "field",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "stage",
+      "channel": "update",
+      "task": "task-id",
+      "purpose": "Per-stage progress update for a running self-update apply task.",
+      "since": 1,
+      "fields": {
+        "stage": "Update stepper stage name.",
+        "status": "Stage status ('active', 'done', or 'error').",
+        "detail": "Optional stage detail text.",
+        "pct": "Optional determinate completion percentage (0-100).",
+        "loaded": "Optional bytes or items completed.",
+        "total": "Optional total bytes or items.",
+        "speed": "Optional formatted transfer speed."
+      },
+      "schema": [
+        {
+          "name": "stage",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "detail",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "pct",
+          "kind": "int | number | None",
+          "required": false
+        },
+        {
+          "name": "loaded",
+          "kind": "int | None",
+          "required": false
+        },
+        {
+          "name": "total",
+          "kind": "int | None",
+          "required": false
+        },
+        {
+          "name": "speed",
+          "kind": "str | None",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "update.done",
+      "channel": "update",
+      "task": "task-id",
+      "purpose": "Terminal completion receipt emitted by POST /api/v4/update/apply background runner (routes/update.rs) and consumed by frontend/src/runtime/sections/update.js. On the wire, routes/update.rs sends type='done' on channel 'update' and reports both success (ok=true) and failure (ok=false, error) on this single frame; 'update.done' is the globally unique ContractedPushFrame tag because 'translate' owns bare 'done'.",
+      "since": 1,
+      "fields": {
+        "ok": "True when the update succeeded; false when apply failed (replacing the retired update.error frame).",
+        "changed": "True when a new revision or release slot was applied.",
+        "needs_restart": "True when a server restart is required to activate the updated binaries.",
+        "hot_reloaded": "True when a UI-only delta update hot-swapped static assets in place.",
+        "staged_only": "True when the release slot was staged without activation.",
+        "strategy": "Optional update strategy name ('git', 'full_release', 'frontend_delta', 'rollback').",
+        "verified_key_id": "Optional signing key id verified for signed release manifests.",
+        "storage_backup": "Optional pre-upgrade TofuDB backup path when storage engine changed.",
+        "new_version": "Target or resulting Tofu version string.",
+        "old_version": "Previous Tofu version string before apply.",
+        "old_commit": "Git commit SHA before apply (empty for non-git releases).",
+        "new_commit": "Git commit SHA after apply (empty for non-git releases).",
+        "running_commit": "Git commit SHA of the currently running server process.",
+        "deps_changed": "True when dependency manifests changed.",
+        "deps_installed": "True when dependency installation succeeded.",
+        "error": "Optional failure summary string when ok is false.",
+        "detail": "Optional diagnostic or git/release output text.",
+        "status": "Optional legacy terminal status string ('done' or 'error')."
+      },
+      "schema": [
+        {
+          "name": "ok",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "changed",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "needs_restart",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "hot_reloaded",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "staged_only",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "strategy",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "verified_key_id",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "storage_backup",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "new_version",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "old_version",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "old_commit",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "new_commit",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "running_commit",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "deps_changed",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "deps_installed",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "error",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "detail",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "command_output",
+      "channel": "command_output",
+      "task": "command-id",
+      "purpose": "Demand-driven live terminal output frame emitted by CommandOutputHub (push/command_output.rs) while a subscriber has a command row expanded. On the wire, 'kind' ('append' | 'replace') discriminates pure tail appends from full rolling screen snapshots.",
+      "since": 1,
+      "fields": {
+        "kind": "Frame mode: 'append' for pure tail chunks or 'replace' for full rolling screen snapshots (carriage-return rewrites, truncation, or terminal finish).",
+        "text": "UTF-8 output chunk (for 'append') or full bounded terminal tail (for 'replace').",
+        "truncated": "True when earlier lines were evicted to stay inside the WebSocket tail budget.",
+        "running": "True while the command is still running; false on the terminal finish replace frame."
+      },
+      "schema": [
+        {
+          "name": "kind",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "text",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "truncated",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "running",
+          "kind": "bool",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "flow_start",
+      "channel": "orchestration",
+      "task": "run-id",
+      "purpose": "Orchestration graph run started (routes/orchestrations_ext/live_replay.rs + tofu-orchestration/src/engine_runtime.rs).",
+      "since": 1,
+      "fields": {
+        "name": "Optional human-readable orchestration definition name.",
+        "nodes": "Number of nodes in the orchestration graph.",
+        "seq": "Optional run-local sequence index stamped by live_replay.",
+        "requestId": "Optional originating HTTP request correlation id."
+      },
+      "schema": [
+        {
+          "name": "name",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "nodes",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "step_start",
+      "channel": "orchestration",
+      "task": "run-id",
+      "purpose": "Orchestration graph step entered during execution (tofu-orchestration/src/engine_runtime.rs).",
+      "since": 1,
+      "fields": {
+        "node_id": "Graph node identifier being entered.",
+        "role": "Optional role name for role nodes.",
+        "name": "Optional display name of the step.",
+        "emits": "Optional declared output symbol(s) emitted by the step.",
+        "isolation": "Optional execution/workspace isolation mode.",
+        "seq": "Optional run-local sequence index stamped by live_replay.",
+        "requestId": "Optional originating HTTP request correlation id."
+      },
+      "schema": [
+        {
+          "name": "node_id",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "role",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "name",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "emits",
+          "kind": "str | list | None",
+          "required": false
+        },
+        {
+          "name": "isolation",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "loop_iteration",
+      "channel": "orchestration",
+      "task": "run-id",
+      "purpose": "Orchestration loop node entered an iteration (tofu-orchestration/src/engine_runtime.rs).",
+      "since": 1,
+      "fields": {
+        "node_id": "Loop node identifier.",
+        "iteration": "One-based current loop iteration.",
+        "max": "Optional configured iteration cap when bounded.",
+        "seq": "Optional run-local sequence index stamped by live_replay.",
+        "requestId": "Optional originating HTTP request correlation id."
+      },
+      "schema": [
+        {
+          "name": "node_id",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "iteration",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "max",
+          "kind": "int | None",
+          "required": false
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "fanout_complete",
+      "channel": "orchestration",
+      "task": "run-id",
+      "purpose": "Orchestration parallel fanout/join node completed (tofu-orchestration/src/engine_runtime.rs).",
+      "since": 1,
+      "fields": {
+        "node_id": "Fanout/join node identifier.",
+        "execution_id": "Parallel execution scope identifier.",
+        "output": "Joined branch output preview.",
+        "status": "Completion status (e.g. 'completed').",
+        "seq": "Optional run-local sequence index stamped by live_replay.",
+        "requestId": "Optional originating HTTP request correlation id."
+      },
+      "schema": [
+        {
+          "name": "node_id",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "execution_id",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "output",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "flow_complete",
+      "channel": "orchestration",
+      "task": "run-id",
+      "purpose": "Orchestration graph run finished with a structured terminal outcome (tofu-orchestration/src/engine_runtime.rs).",
+      "since": 1,
+      "fields": {
+        "status": "Engine terminal status (e.g. 'completed', 'failed').",
+        "agents_run": "Count of role steps executed.",
+        "elapsed": "Elapsed wall-clock seconds rounded to 0.1s.",
+        "ok": "True when the run succeeded.",
+        "stop_reason": "Terminal stop reason code.",
+        "lifecycle_status": "Lifecycle terminal status ('done', 'error', 'aborted').",
+        "outcome_category": "Terminal outcome category (e.g. 'success', 'failure').",
+        "finish_reason": "Terminal finish reason.",
+        "outcome": "Structured TerminalOutcome wire object.",
+        "seq": "Optional run-local sequence index stamped by live_replay.",
+        "requestId": "Optional originating HTTP request correlation id."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "agents_run",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "elapsed",
+          "kind": "int | number",
+          "required": true
+        },
+        {
+          "name": "ok",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "stop_reason",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "lifecycle_status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "outcome_category",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "finish_reason",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "outcome",
+          "kind": "dict",
+          "required": true
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "orchestration.terminal",
+      "channel": "orchestration",
+      "task": "run-id",
+      "purpose": "Terminal replay settlement frame emitted by live_replay::publish (routes/orchestrations_ext/live_replay.rs). On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'orchestration.terminal' is the unique ContractedPushFrame tag.",
+      "since": 1,
+      "fields": {
+        "status": "Terminal lifecycle status ('done', 'error', or 'aborted').",
+        "workerActive": "Always false on settlement.",
+        "result": "Complete orchestration result payload.",
+        "seq": "Optional run-local sequence index stamped by live_replay.",
+        "requestId": "Optional originating HTTP request correlation id."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "workerActive",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "result",
+          "kind": "dict",
+          "required": true
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "scene_done",
+      "channel": "motion",
+      "task": "task-id",
+      "purpose": "Per-scene render completion progress emitted during motion film generation (tofu-server/src/motion_film_owner.rs).",
+      "since": 1,
+      "fields": {
+        "scene_id": "Completed motion film scene identifier.",
+        "ok": "Always true when the scene clip finished rendering."
+      },
+      "schema": [
+        {
+          "name": "scene_id",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "ok",
+          "kind": "bool",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "final",
+      "channel": "motion",
+      "task": "task-id",
+      "purpose": "Rendered motion film or subtitle/scene revision artifact receipt emitted on settlement (tofu-server/src/motion_subtitles.rs).",
+      "since": 1,
+      "fields": {
+        "final_path": "Relative path to the rendered video artifact (e.g. 'final.mp4').",
+        "duration": "Optional rendered video duration in seconds.",
+        "task_id": "Optional owning motion task id (initial film render).",
+        "scenes": "Optional rendered scene count or scene list.",
+        "applied": "Optional true flag when a subtitle or scene revision was applied.",
+        "edit_of": "Optional parent motion job id for subtitle revisions.",
+        "scene_id": "Optional revised scene id for single-scene revisions.",
+        "op": "Optional revision operation name (e.g. 'set_subtitle_style').",
+        "style": "Optional applied subtitle style override object.",
+        "version": "Optional published revision version number.",
+        "seq": "Optional task-local sequence index.",
+        "requestId": "Optional originating HTTP request correlation id."
+      },
+      "schema": [
+        {
+          "name": "final_path",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "duration",
+          "kind": "int | number",
+          "required": false
+        },
+        {
+          "name": "task_id",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "scenes",
+          "kind": "int | list",
+          "required": false
+        },
+        {
+          "name": "applied",
+          "kind": "bool",
+          "required": false
+        },
+        {
+          "name": "edit_of",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "scene_id",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "op",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "style",
+          "kind": "dict",
+          "required": false
+        },
+        {
+          "name": "version",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "motion.settled",
+      "channel": "motion",
+      "task": "task-id",
+      "purpose": "Terminal motion task settlement frame emitted by MotionSubtitles (tofu-server/src/motion_subtitles.rs). On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'motion.settled' is the unique ContractedPushFrame tag.",
+      "since": 1,
+      "fields": {
+        "status": "Terminal motion task status ('done', 'error', or 'aborted').",
+        "workerActive": "Always false on settlement.",
+        "result": "Optional settled motion result payload when status is 'done'.",
+        "error": "Optional structured error ({kind, message}) when status is 'error'.",
+        "seq": "Optional task-local sequence index.",
+        "requestId": "Optional originating HTTP request correlation id."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "workerActive",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "result",
+          "kind": "dict | None",
+          "required": false
+        },
+        {
+          "name": "error",
+          "kind": "dict | None",
+          "required": false
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "progress",
+      "channel": "paper",
+      "task": "task-id",
+      "purpose": "Progress update emitted for background paper pipeline tasks on channel 'paper' and its topic sub-channels (paper_translate, paper_report, paper_qa, paper_deepen, paper_video, paper_recommend; routes/paper_pipeline.rs).",
+      "since": 1,
+      "fields": {
+        "stage": "Current paper pipeline stage label (e.g. 'running').",
+        "progress": "Fractional completion progress in [0.0, 1.0]."
+      },
+      "schema": [
+        {
+          "name": "stage",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "progress",
+          "kind": "int | number",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "paper.settled",
+      "channel": "paper",
+      "task": "task-id",
+      "purpose": "Terminal completion frame emitted by finish_paper_task (routes/paper_pipeline.rs) on channel 'paper' and its topic sub-channels. On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'paper.settled' is the unique ContractedPushFrame tag.",
+      "since": 1,
+      "fields": {
+        "status": "Terminal paper task status ('done', 'error', or 'aborted').",
+        "progress": "Optional completion fraction (1.0 when status is 'done').",
+        "result": "Optional paper task result payload (content, text, model, paper_hash) when status is 'done'.",
+        "error": "Optional failure diagnostic string when status is 'error'."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "progress",
+          "kind": "int | number",
+          "required": false
+        },
+        {
+          "name": "result",
+          "kind": "dict",
+          "required": false
+        },
+        {
+          "name": "error",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "media_generation.updated",
+      "channel": "media_generation",
+      "task": "generation-id",
+      "purpose": "Live state and progress update emitted whenever a unified multimodal generation job advances through queued/submitting/rendering/downloading (routes/media_generations.rs).",
+      "since": 1,
+      "fields": {
+        "generationId": "Durable multimodal generation job identifier.",
+        "modality": "Generation modality ('image', 'video', 'music', or 'speech').",
+        "status": "Current persistent state-machine status.",
+        "progressPercent": "Optional completion percentage in [0, 100].",
+        "stageMessage": "Optional human-readable stage detail.",
+        "providerId": "Selected provider identifier.",
+        "modelId": "Selected model identifier.",
+        "updatedAtMs": "Monotonic server update timestamp in milliseconds."
+      },
+      "schema": [
+        {
+          "name": "generationId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "modality",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "progressPercent",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "stageMessage",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "providerId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "modelId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "updatedAtMs",
+          "kind": "int",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "media_generation.settled",
+      "channel": "media_generation",
+      "task": "generation-id",
+      "purpose": "Terminal completion frame emitted when a unified multimodal generation job reaches ready, failed, or cancelled (routes/media_generations.rs).",
+      "since": 1,
+      "fields": {
+        "generationId": "Durable multimodal generation job identifier.",
+        "modality": "Generation modality ('image', 'video', 'music', or 'speech').",
+        "status": "Terminal status ('ready', 'failed', or 'cancelled').",
+        "assets": "Optional list of persisted MediaAsset summaries when status is 'ready'.",
+        "actualCostUsd": "Optional settled cost in USD.",
+        "error": "Optional failure diagnostic message when status is 'failed'.",
+        "errorCode": "Optional machine-readable failure code.",
+        "finishedAtMs": "Terminal timestamp in milliseconds."
+      },
+      "schema": [
+        {
+          "name": "generationId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "modality",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "assets",
+          "kind": "list",
+          "required": false
+        },
+        {
+          "name": "actualCostUsd",
+          "kind": "int | number",
+          "required": false
+        },
+        {
+          "name": "error",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "errorCode",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "finishedAtMs",
+          "kind": "int",
+          "required": true
         }
       ]
     }

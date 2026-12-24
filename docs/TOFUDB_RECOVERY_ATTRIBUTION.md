@@ -64,6 +64,85 @@ every block adds unbounded output proportional to recovery; treating unfinished
 stages as zero hides the location of failure. The single existing open owner
 provides the needed interval without any new execution path.
 
+## Reopening an embedded store
+
+An embedded store may have only an active WAL and loose blocks. Such a store
+used to build per-reference lookup tables even when CONTROL named neither
+a history catalog nor a packed payload catalog. The WAL reader also copied
+each payload from frame scratch into a second allocation.
+
+Read each bounded frame into a fixed header and trailer and its final owned
+payload. Compare the complete header with the canonical encoding of the
+expected sequence, parent and length. Check both length fields, CRC32C and
+BLAKE3 before accepting the record. An I/O error still propagates even when
+the frame header is damaged. The durable witness still decides whether an
+invalid suffix prevents opening the store or can be truncated.
+
+Only a named catalog needs a prepass to select IDs for lookup. Without
+either catalog, `selected_recovery_ids` is zero even when the WAL carries
+blocks. Replay still checks each payload hash, resolves identifier-only
+references and stages every loose-file sync obligation. The pending map
+allocates bytes only for a vacant content ID. Entity overlay replay loads and
+verifies the root once through the new page cache, including complete roots.
+
+With neither catalog selected, the exclusive opener builds the final pending
+maps locally and installs them once. Looking for a historical or packed copy
+at each carried slot would acquire shared locks for two absent catalogs.
+Hash every occurrence before comparing its reference. The pending staging
+order map proves when a later identifier-only slot or authority root already
+has verified bytes, including earlier slots of the same transaction. Other
+identifier-only slots still use the verified store read. No later slot can
+satisfy an earlier missing reference.
+
+Keep only the current transaction's newly staged IDs and loose-file checks
+in reusable lists. Admit their sync obligations together, including carried
+blocks that might already have loose files. If a missing reference truncates
+an unconfirmed suffix, remove its tentative payloads and keep any sync
+obligation the admitted prefix had for those IDs. The pending counters then
+cover the same unique payloads as the admitted transactions. Catalogued and
+witnessed opens can use catalog presence proofs for identifier-only slots
+only through CONTROL's durable sequence. Later valid frames still need a
+verified lookup before recovery can advance CONTROL. Catalogued opens can
+also stage fallback payloads. For an unconfirmed record only, remember the
+staging sequence at entry and remove just that record's new insertions if
+an identifier-only slot or root rejects it.
+
+Carried block IDs cover the same domain prefix and bytes as regular writes.
+The recovery lookup reuses one contiguous hash input so BLAKE3 can process
+independent chunks together. Feeding the short prefix separately forces
+extra incremental work on page-sized blocks. The scratch buffer holds one
+domain prefix and one slot at a time. The existing envelope limit bounds
+that slot and replay releases the buffer on completion. Empty, multi-chunk and maximum-length
+inputs must match the ordinary block ID computation after reuse.
+
+Skipping the WAL scan on a clean shutdown would hide post-close damage.
+The CONTROL catch-up on close and its durability barrier remain necessary.
+An entity overlay merge publishes a materialized tree while leaving those
+transactions in the active WAL. Only an engine checkpoint or generation
+rotation retires the covered records. When comparing a reopen after an
+explicit WAL checkpoint, report that checkpoint cost separately and
+include it in the total through the first verified read.
+The `startup_integrity` integration suite with `recovery-profile` checks
+catalog selection. WAL framing tests cover checksum-valid malformed headers,
+bad trailers and preservation of acknowledged bytes.
+
+## WAL frame validation
+
+Recovery used to split every frame into header, payload and trailer before
+feeding the checksum and hash incrementally. The on-disk bytes already place
+both inputs consecutively. Recovery now checks CRC32C over the header and
+payload and BLAKE3 over those same bytes plus the stored CRC, borrowing the
+read-ahead window when the entire frame after the prefix is present. A split
+frame is read completely into one bounded allocation before classifying any
+metadata error. Its payload moves to the front of that allocation, retaining
+only the fixed framing overhead as spare capacity. The WAL format and write
+path are unchanged.
+
+Always allocating the framing overhead would penalize small records.
+Validating a partial header early could misclassify a later read error as
+a torn suffix. Tests split the prefix, header, payload, CRC, hash and final
+length across the read-ahead boundary and recover the following empty record.
+
 ## Replay buffer ownership
 
 Problem: recovery retained every scanned WAL frame while cloning each admitted
@@ -119,7 +198,7 @@ boundary. A runtime optional observer still carries state and branches in an
 ordinary build. The non-default diagnostic feature keeps attribution available
 while compiling that observer state and environment/clock work out by default.
 
-Verify `recovery_profile` and `tests/startup_integrity.rs` in both default and
+Verify `recovery_profile` and the owning crate's test suite in both default and
 `recovery-profile` feature builds. The former must ignore a probe environment
 flag and preserve exact recovery; the latter checks exact sequential accounting,
 actual replay counts, and incomplete failed-open reports without changing the
@@ -360,6 +439,94 @@ catalog orders, confirmed and unconfirmed records), catalogued history
 metadata and the published first table. Also
 `engine::recovery_witness_tests::a_dirty_reopen_reads_each_catalogued_index_at_most_once_and_builds_no_packed_filter`
 and `block::tests::carried_recovery_lookup_repairs_invalid_files_but_propagates_io_errors`.
+
+## Recovery witness: reopen bounded by the last catalog publication
+
+**Problem:** lever 1 still reads every catalogued index once at open when
+any WAL record references a payload — at production shape that pass is
+seconds-to-tens-of-seconds of the reopen, paid even when the referencing
+tail is tiny.
+
+**Decision:** every payload-catalog publication (the synchronous funnel,
+pack adoption, and history-promotion compaction — the three paths that
+install a manifest in both CONTROL slots) durably records a reconstructible
+witness beside the authority: `{manifest_block_id, covered_sequence}` in
+`recovery-witness.cache`, overwritten and synced in place
+(`recovery_witness.rs`). At open, when CONTROL's payload manifest equals
+the witnessed manifest, recovery skips the catalog pass entirely:
+carried payloads restage from their WAL copies, identifier-only
+references trust the witness for existence (presence was proven when the
+transaction committed against a catalog no newer than the witnessed one,
+segments are immutable, and every later catalog change rewrites the
+witness), and every actual byte read keeps its ordinary verified path.
+A missing, stale, torn or mismatching witness leaves lever 1 in charge,
+so the witness can only ever cost the full scan it replaces.
+
+**Verification:** `engine::recovery_witness_tests` — a crash after a
+witnessed adoption reopens within 32 file opens against a 64-segment cold
+catalog and reads back byte-exact; a crash at *every* operation of a
+witnessed reopen reaches the same durable sequence within the same bound;
+a clean close restages carried payloads from WAL copies with no catalog
+reads. Production-shape timing (the 19–29 s catalog pass) is not re-claimed
+here; the bound is structural (open count independent of catalog size).
+
+### Witnessed multi-block segment reopen, zero-copy WAL scan, and sorted history lookup (2026-12-13)
+
+**Problem:** `prepare_witnessed_carried_recovery` marks `CarriedRecoveryLookup`
+with `complete = false, witnessed = true` (because the packed catalog scan was
+skipped). In `BlockStore::restore_carried_with_lookup`, the branch
+`} else if !lookup.complete {` fell through to `restore_carried` even when
+`lookup.witnessed` was true. Single-block segment fixtures hid the bug because
+`first_block_id == last_block_id` skipped every segment by range check; on
+multi-block segments spanning the cryptographic ID space, every carried WAL
+block probed ~99% of catalogued segments ($O(C \times S)$ index reads, CRC32C,
+BLAKE3, and bloom builds — 3,964 index reads and 57.1 MiB read on a 20-segment
+× 300-block + 200-carried-block fixture with zero open-segment cache). Three
+adjacent recovery costs also scaled with WAL size: `Phase::RecoveryIds` decoded
+and cloned `inline_payload` into a temporary `Vec<u8>` just to collect block
+IDs; `Phase::PayloadReplay` copied every carried payload out of the WAL buffer
+into owned `Vec<u8>` allocations; and witnessed opens still passed
+identifier-only references (skipped during replay) into
+`prepare_history_recovery_until`, where `RoutingRoot::prepare_lookup` binary
+searched each page from index 0 per ID.
+
+**Decision:**
+1. Guard the conservative packed-catalog fallback in
+   `BlockStore::restore_carried_with_lookup` (`block.rs`) with
+   `!lookup.complete && !lookup.witnessed`, so witnessed carried WAL blocks go
+   directly to `restore_loose_with_id` with zero segment opens, and pass the
+   already-computed `BlockId` in the non-witnessed fallback to avoid a second
+   BLAKE3 hash and history probe.
+2. Add zero-copy `TransactionEnvelope::visit_recovery_ids` and
+   `TransactionEnvelope::decode_with_carried_ranges` (`transaction.rs`), used
+   by `Phase::RecoveryIds` and `Phase::PayloadReplay` (`engine.rs`) so recovery
+   validates framing and borrows carried `&[u8]` slices directly from WAL
+   records without temporary payload heap clones.
+3. On witnessed reopen, pass only roots and carried block IDs to
+   `prepare_history_recovery_for_ids_until` (handling witnessed identifier-only
+   refs via `stage_pending_loose_sync` without unbatched cold routing page
+   reads), store `RecoveryLookup` in a sorted `Vec` instead of `BTreeMap`, and
+   advance a galloping lower-bound cursor across sorted IDs in
+   `RoutingRoot::prepare_lookup` (`history_payload.rs`).
+
+**Alternatives considered:** (a) Marking witnessed lookups `complete = true` —
+rejected because `complete` asserts the catalog was scanned and absent IDs are
+proven missing, whereas `witnessed` proves presence only for committed
+references and preserves restaging for carried WAL copies. (b) Enlarging the
+open-segment cache — rejected under Design Principle 5 (masks $O(C \times S)$
+only until catalog size exceeds cache).
+
+**Verification & `--release` measurement:**
+`engine::recovery_witness_tests::witnessed_reopen_with_multi_block_segments_and_carried_wal_blocks_opens_zero_segments`
+asserts `index_reads == 0` and `vfs_opens <= 12` on a 20-segment × 300-block +
+200-carried-block fixture. On the same fixture (`bench_p3_witnessed_reopen_multi_block_segments`,
+`--release`):
+- Zero open-segment cache (`TOFU_DB_PAYLOAD_SEGMENT_CACHE_BYTES=0`): reopen
+  **76.11 ms → 0.99 ms (77.1× faster)**, `index_reads` **3,964 → 0**,
+  `index_bytes` **57,081,600 B → 0 B**, `vfs_opens` **27 → 7**.
+- Default open-segment cache: reopen **1.88 ms → 0.69 ms (2.73× faster)**,
+  `index_reads` **20 → 0**, `index_bytes` **288,000 B → 0 B**, `vfs_opens`
+  **27 → 7**.
 
 ## Fixed-image comparison boundary
 

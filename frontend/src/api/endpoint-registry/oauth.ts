@@ -25,15 +25,87 @@ export interface AntigravityInstallResult {
   version?: string;
   reason?: string;
 }
-export type AntigravityPromptResult = {state: 'ready'; text: string}
-  | {state: Exclude<AntigravityState, 'ready'>; browser_login_available?: boolean};
 const ANTIGRAVITY_PATH = '/api/v4/oauth/antigravity';
+export interface OpencodeModel { id: string; name: string; free?: boolean; }
+export type OpencodeState = 'unsupported' | 'missing_cli' | 'login_required' | 'ready' | 'unavailable';
+export interface OpencodeStatus {
+  state: OpencodeState;
+  models?: OpencodeModel[];
+  engineReady?: boolean;
+}
+export interface OpencodeInstallResult {
+  provider: string;
+  status: 'installed' | 'already' | 'unsupported' | 'failed';
+  executable?: string;
+  version?: string;
+  reason?: string;
+}
+const OPENCODE_PATH = '/api/v4/oauth/opencode';
+const EXTERNAL_CLIS_PATH = '/api/v4/oauth/external-clis';
+const EXTERNAL_CLIS_PROBE_PATH = '/api/v4/oauth/external-clis/probe';
+
+export type ExternalCliState =
+  | 'unsupported'
+  | 'missing_cli'
+  | 'installed_unprobed'
+  | 'login_required'
+  | 'ready'
+  | 'unavailable';
+
+export interface ExternalCliModel {
+  id: string;
+  name: string;
+  free?: boolean;
+}
+
+export interface ExternalCliEntry {
+  driver: string;
+  subscription: string;
+  provider_id: string;
+  label: string;
+  brand: string;
+  protocol: string;
+  executable: string;
+  executable_path?: string;
+  installed: boolean;
+  state: ExternalCliState;
+  has_free_or_cli_quota?: boolean;
+  requires_verified_account?: boolean;
+  supports_mode_c?: boolean;
+  install_command?: string;
+  docs_url?: string;
+  models?: ExternalCliModel[];
+  model_count?: number;
+  cached_at?: number | null;
+  engineReady?: boolean;
+  issue?: string;
+  synced?: boolean;
+}
+
+export interface ExternalClisInventory {
+  supported: boolean;
+  mode_c_ready: boolean;
+  engine_ready: boolean;
+  clis: ExternalCliEntry[];
+}
 
 export function createOauthEndpoints(ports: EndpointPorts) {
   const { request, get, post } = ports;
   const oauth = {
     status:      (options: Pick<RequestOptions, 'signal' | 'query'> = {}) => get('/api/v4/oauth/status', { ...options, onError: 'null' }),
-    antigravityStatus: (options: Pick<RequestOptions, 'signal'>) => get<AntigravityStatus>(ANTIGRAVITY_PATH, options),
+    antigravityStatus: (options: Pick<RequestOptions, 'signal' | 'query'>) => get<AntigravityStatus>(ANTIGRAVITY_PATH, options),
+    opencodeStatus: (options: Pick<RequestOptions, 'signal' | 'query'>) => get<OpencodeStatus>(OPENCODE_PATH, options),
+    opencodeInstall: (options: Pick<RequestOptions, 'signal'> = {}) =>
+      post<OpencodeInstallResult>(`${OPENCODE_PATH}/install`, undefined, {timeout: 900_000, ...options}),
+    externalClisStatus: (options: Pick<RequestOptions, 'signal' | 'query'> = {}) =>
+      get<ExternalClisInventory>(EXTERNAL_CLIS_PATH, options),
+    externalCliProbe: (
+      target: string,
+      options: Pick<RequestOptions, 'signal'> & {refresh?: boolean} = {},
+    ) => {
+      const {refresh = true, ...rest} = options;
+      return post<ExternalCliEntry>(EXTERNAL_CLIS_PROBE_PATH, {target, refresh}, {timeout: 120_000, ...rest});
+    },
     antigravityLogin: (options: Pick<RequestOptions, 'signal'>) =>
       post<AntigravityStatus>(`${ANTIGRAVITY_PATH}/login`, undefined, options),
     antigravityVerify: (options: Pick<RequestOptions, 'signal'>) =>
@@ -42,8 +114,6 @@ export function createOauthEndpoints(ports: EndpointPorts) {
       post<AntigravityStatus>(`${ANTIGRAVITY_PATH}/logout`, undefined, options),
     antigravityInstall: (options: Pick<RequestOptions, 'signal'> = {}) =>
       post<AntigravityInstallResult>(`${ANTIGRAVITY_PATH}/install`, undefined, {timeout: 900_000, ...options}),
-    antigravityPrompt: (prompt: string, options: Pick<RequestOptions, 'signal'>) =>
-      post<AntigravityPromptResult>(ANTIGRAVITY_PATH, {prompt}, options),
     loginPost:   (provider: string, preferConsole: boolean) =>
       post<Response | null>('/api/oauth/login',
            preferConsole ? { provider, prefer_console: true } : { provider },

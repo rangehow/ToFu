@@ -16,6 +16,7 @@
  * with the approval-gated local_serve agent tools.
  */
 
+import { copyTextToClipboard } from '../../core/clipboard';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtml } from '../../html-safety';
 import { t } from '../../i18n';
@@ -212,14 +213,12 @@ function ldStartChat(promptText: string): void {
 }
 
 function ldCopy(text: string, btn: HTMLElement): void {
-  function done() {
+  void copyTextToClipboard(text).then((ok) => {
+    if (!ok) return;
     const prev = btn.textContent;
     btn.textContent = t('settings.localRecCopied');
     setTimeout(() => { btn.textContent = prev; }, 1500);
-  }
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    void navigator.clipboard.writeText(text).then(done, () => {});
-  }
+  });
 }
 
 // ─────────────────────────── hardware card ───────────────────────────
@@ -268,6 +267,10 @@ function ldLoadHardware(modal: HTMLElement): void {
       return;
     }
     box.innerHTML = ldHardwareHtml(data.hardware);
+  }).catch(() => {
+    if (!(box as HTMLElement).isConnected) return;
+    box.innerHTML = '<span class="stg-ld-hw-item stg-ld-hw-warn">' +
+      escapeHtml(t('settings.localRecError')) + '</span>';
   });
 }
 
@@ -377,6 +380,10 @@ function ldLoadRecommendations(modal: HTMLElement, purpose: string): void {
       candidates.forEach((cand) => { box.appendChild(ldRecCard(cand)); });
     }
     if (data.cloud_alternative) box.appendChild(ldCloudCard(data.cloud_alternative));
+  }).catch(() => {
+    if (!(box as HTMLElement).isConnected) return;
+    box.innerHTML = '<div class="stg-ld-hint">' +
+      escapeHtml(t('settings.localRecError')) + '</div>';
   });
 }
 
@@ -464,6 +471,10 @@ function ldLoadDeployments(modal: HTMLElement): void {
       return;
     }
     rows.forEach((inst) => { box.appendChild(ldInstanceRow(inst)); });
+  }).catch(() => {
+    if (!(box as HTMLElement).isConnected) return;
+    box.innerHTML = '<div class="stg-ld-hint">' +
+      escapeHtml(t('settings.localRecError')) + '</div>';
   });
 }
 
@@ -569,53 +580,58 @@ function openLocalEndpointDialog(preset: LocalDeployPreset): void {
     probeBtn.disabled = true;
     resultsEl.innerHTML = '';
     setStatus(t('settings.epProbingN', { n: urls.length }), 'stg-auto-loading');
-    const bridge = globals();
-    const probes = await Promise.allSettled(urls.map((url) => {
-      return bridge.Api?.providers?.probe(url, apiKey, '');
-    }));
-    let okCount = 0;
-    for (let i = 0; i < urls.length; i++) {
-      const row = document.createElement('div');
-      row.className = 'stg-local-endpoint-row';
-      const probed = probes[i];
-      const bundle = probed.status === 'fulfilled' &&
-        probed.value && probed.value.provider_bundle;
-      if (bundle) {
-        try {
-          // Sequential staging: each success bumps the v2 revision.
-          if (await bridge._stageModelRoutingProviderBundle?.(bundle, apiKey)) {
-            okCount++;
-            row.classList.add('is-ok');
-            row.textContent = urls[i] + ' · ' + t('settings.epModelsCount', {
-              n: (bundle.deployments || []).length,
-            });
-          } else {
+    try {
+      const bridge = globals();
+      const probes = await Promise.allSettled(urls.map((url) => {
+        return bridge.Api?.providers?.probe(url, apiKey, '');
+      }));
+      let okCount = 0;
+      for (let i = 0; i < urls.length; i++) {
+        const row = document.createElement('div');
+        row.className = 'stg-local-endpoint-row';
+        const probed = probes[i];
+        const bundle = probed.status === 'fulfilled' &&
+          probed.value && probed.value.provider_bundle;
+        if (bundle) {
+          try {
+            // Sequential staging: each success bumps the v2 revision.
+            if (await bridge._stageModelRoutingProviderBundle?.(bundle, apiKey)) {
+              okCount++;
+              row.classList.add('is-ok');
+              row.textContent = urls[i] + ' · ' + t('settings.epModelsCount', {
+                n: (bundle.deployments || []).length,
+              });
+            } else {
+              row.classList.add('is-fail');
+              row.textContent = urls[i] + ' · ' + t('settings.localDeployDuplicate');
+            }
+          } catch (error) {
             row.classList.add('is-fail');
-            row.textContent = urls[i] + ' · ' + t('settings.localDeployDuplicate');
+            row.textContent = urls[i] + ' · ' + String((error as Error)?.message || error);
           }
-        } catch (error) {
+        } else {
+          const reason = probed.status === 'rejected'
+            ? String((probed.reason as Error)?.message || probed.reason)
+            : String((probed.status === 'fulfilled' && probed.value
+                && (probed.value.error || probed.value.message)) ||
+                t('settings.epProbeFailed'));
           row.classList.add('is-fail');
-          row.textContent = urls[i] + ' · ' + String((error as Error)?.message || error);
+          row.textContent = urls[i] + ' · ' + reason;
         }
-      } else {
-        const reason = probed.status === 'rejected'
-          ? String((probed.reason as Error)?.message || probed.reason)
-          : String((probed.status === 'fulfilled' && probed.value
-              && (probed.value.error || probed.value.message)) ||
-              t('settings.epProbeFailed'));
-        row.classList.add('is-fail');
-        row.textContent = urls[i] + ' · ' + reason;
+        resultsEl.appendChild(row);
       }
-      resultsEl.appendChild(row);
+      if (okCount) {
+        setStatus(t('settings.localDeployAddedSummary', {
+          ok: okCount, total: urls.length,
+        }), 'stg-auto-success');
+      } else {
+        setStatus(t('settings.localDeployNoneOk'), 'stg-auto-error');
+      }
+    } catch (error) {
+      setStatus(String((error as Error)?.message || error), 'stg-auto-error');
+    } finally {
+      probeBtn.disabled = false;
     }
-    if (okCount) {
-      setStatus(t('settings.localDeployAddedSummary', {
-        ok: okCount, total: urls.length,
-      }), 'stg-auto-success');
-    } else {
-      setStatus(t('settings.localDeployNoneOk'), 'stg-auto-error');
-    }
-    probeBtn.disabled = false;
   };
   textarea.focus();
 }

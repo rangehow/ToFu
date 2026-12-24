@@ -1,7 +1,7 @@
 # Continuous workspace delivery
 
-Owner: `lib/project_mod/delivery.py`, `task_delta_delivery.py`, `delivery_retry.py`
-and `lib/integration_control.py`. See [the integration map](modules/project_integration.md).
+Owner: `packages/tofu-project/`, `task_delta_delivery`, `delivery_retry`
+and packages/tofu-project/src/git_landing_engine.rs. See [the integration map](modules/project_integration.md).
 
 ## Scope: opt-in isolated tasks
 
@@ -25,7 +25,7 @@ restriction does not grant execution authority; live grant and I/O fences remain
 with [project coordination](PROJECT_COORDINATION.md).
 **Problem:** mandatory project-input snapshotting and checkout delay even reads.
 **Decision:** make direct execution independent of publication eligibility; the
-owner is `lib/project_mod/workspace_policy.py`. No tree scan, input snapshot,
+owner is `packages/tofu-project/`. No tree scan, input snapshot,
 checkout, or publication-ref probe is needed at direct startup. Only actual
 isolated creation emits `workspacePreparing`. **Alternatives rejected:** optimizing
 mandatory copies retains the cost; lazy-first-write isolation postpones it and
@@ -74,7 +74,7 @@ any wake hint. No new queue or worker is introduced. Alternatives rejected:
 declaring delivery complete before capture loses evidence; imposing a Git wall
 deadline interrupts valid work; replaying checkpoint capture inside boot couples
 all service availability to the slowest old checkout. Verification:
-`tests/project_mod/test_startup_workspace_intent.py`, existing delivery recovery,
+the owning crate's test suite, existing delivery recovery,
 revocation, pagination and startup lifecycle specifications.
 
 Equivalent-work measurement (2026-11-05): three disposable SQLite-authority/Git
@@ -148,7 +148,7 @@ byte for byte. **Alternatives rejected:** translating CR/CRLF back after capture
 `\r`); shelling `git apply` only for non-text files (the corruption is in the
 patch transport, not the file type); leaving text mode and relying on `--3way`
 blob fallback (the corrupted hunk still fails to apply to the original blob).
-Specifications: `tests/project_mod/test_task_delta_byte_fidelity.py` (add CR,
+Specifications: the owning crate's test suite (add CR,
 add CRLF, modify CRLF, modify-with-CR, dirty canonical CR target).
 
 Background commands and child agents must retire before checkpoint capture.
@@ -216,7 +216,7 @@ The existing paged worker revisits it; a page-read failure still reaches the
 worker's storage backoff. Alternatives: a second retry queue duplicates state;
 marking failed rows delivered would discard evidence. No new rows, refs or
 retention policy are introduced. The three fault cases in
-`tests/project_mod/test_delivery_recovery_isolation.py` each deliver the healthy
+the owning crate's test suite each deliver the healthy
 row on the first pass, the failed row on the next, and perform no third-pass
 publication.
 
@@ -294,7 +294,7 @@ between rows); a persistent private index as a stat cache (still a whole-tree wa
 conflict); keying on canonical HEAD or a time window (other sessions edit the checkout
 without moving HEAD; a window is a tuning knob). Specification:
 `test_boot_pass_rechecks_settled_conflicts_without_recapturing_the_canonical_tree` in
-`tests/project_mod/test_continuous_delivery.py` (a boot pass over three settled
+the owning crate's test suite (a boot pass over three settled
 conflicts captures nothing; changing one conflict's path re-merges and delivers only
 that row); the object-growth and literal-pathspec cases in the same file still pass.
 
@@ -319,7 +319,7 @@ source changed. Alternatives rejected: `add -A -f` (stages untracked ignored fil
 capture never stages); accepting exit 1 when stderr names ignored paths (parses
 localized text, and the same status reports real failures); untracking the directories
 (deletes tracked content, and a tracked deletion there fails the same way).
-Specification: `tests/project_mod/test_delivery_ignored_tracked_paths.py` (a modified,
+Specification: the owning crate's test suite (a modified,
 deleted or renamed tracked file under an ignored directory delivers exactly the delta
 as working-tree bytes and as a reviewed delivery's commit; a held conflict on a rename's
 source is rechecked when the source changes; the path observation equals the whole
@@ -328,7 +328,7 @@ capture and never stages an untracked ignored file).
 **A held conflict is rechecked when an input changes, not on every pass
 (2026-11-08).** Problem: that path recheck still ran on every pass, after taking the
 whole-delta claims lease (one file claim per delta path; a 1,100-path delta holds about
-3,700 lease keys and cost 7-15 s of CPU per admission, `benchmarks/workspace_claims_lease.py`),
+3,700 lease keys and cost 7-15 s of CPU per admission, benchmarks/ (retired to git history)),
 and each lane's lease release woke the integration worker, whose next pass requeued the
 same unchanged rows. With 29 held conflicts in two projects, the delivery lanes held
 34-48% of the execution host's GIL samples in every 2026-11-08 profile window
@@ -354,9 +354,9 @@ watch (no reliable notification on DolphinFS). Known limit: a change to the user
 global excludes file is observed at the next change of another input. Specifications:
 `test_held_conflict_is_rechecked_when_an_input_changes_not_on_every_pass` and
 `test_a_delivery_lanes_release_does_not_wake_the_worker_that_queued_it`
-(`tests/project_mod/test_continuous_delivery.py`) and
+(the owning crate's test suite) and
 `test_held_landing_takes_no_claims_lease_until_an_input_changes`
-(`tests/project_mod/test_delivery_integrity.py`).
+(the owning crate's test suite).
 
 **A vanished project root is one stable hold (2026-11-11).** Problem: a delivery
 whose canonical root no longer existed (a test project under `$HOME`, removed) was
@@ -372,7 +372,7 @@ resumes the same phase. Alternatives rejected: a terminal `preserved` receipt (a
 transient lookup failure would end an automatic delivery that only needs to
 wait); a retry interval (a tuning knob). Specification:
 `test_a_vanished_project_root_holds_once_and_resumes_when_it_returns`
-(`tests/project_mod/test_frozen_delivery_recovery.py`).
+(the owning crate's test suite).
 
 Conflict names are capped at 64 and 4,096 encoded bytes, with count/truncation
 metadata. One replaceable owner/task input ref pins the immutable dossier;
@@ -405,7 +405,7 @@ change checkpoint metadata; recording every poll's capture in the receipt
 changes `workspace_delivery_retry_v1.schema.json`. Verify
 `test_blocked_polls_after_unrelated_canonical_edits_mint_no_commits` and
 `test_delivery_mints_only_commits_its_refs_keep` in
-`tests/project_mod/test_continuous_delivery.py`.
+the owning crate's test suite.
 
 Failure notifications bound their UTF-8 narrative to the existing 720-byte
 Project Brain limit before storage admission; the durable delivery receipt
@@ -425,7 +425,7 @@ Last cooperative write release wakes only an already-running authorized worker,
 outside lease/registry locks. Cross-process/external changes retain existing
 bounded recovery polling. No model polling or automatic repair permission exists.
 
-Specifications: `tests/project_mod/test_workspace_first_delivery.py`, continuous
+Specifications: the owning crate's test suite, continuous
 conflict/recovery tests, integration delivery/revocation and writer lease suites.
 
 Resource observation: ten local disposable Git/SQLite task settlements with

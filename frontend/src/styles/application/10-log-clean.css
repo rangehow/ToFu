@@ -1,0 +1,169 @@
+/* ═══════════════════════════════════════════
+   Log Noise Clean Banner — strict token parity across all themes
+   ═══════════════════════════════════════════ */
+.log-clean-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-2);
+  background: var(--info-bg);
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-sm);
+  animation: slideUp 0.3s ease;
+}
+.log-clean-banner-icon {
+  font-size: var(--font-size-xl);
+  flex-shrink: 0;
+  line-height: 1;
+  margin-top: calc(2 * var(--control-edge-inset));
+  color: var(--info-text);
+}
+.log-clean-banner-body {
+  flex: 1;
+  min-width: 0;
+}
+.log-clean-banner-info {
+  font-size: var(--font-size-sm);
+  color: var(--info-text);
+  line-height: 1.5;
+}
+.log-clean-banner-info strong {
+  color: var(--text-primary);
+  font-weight: var(--weight-bold);
+}
+.log-clean-banner-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+}
+.log-clean-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--font-size-xs);
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--surface-panel);
+  border: 1px solid var(--info-border);
+  color: var(--info-text);
+  white-space: nowrap;
+}
+.log-clean-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-0);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: var(--space-3);
+}
+.log-clean-breakdown-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-xs);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+}
+.log-clean-breakdown-icon {
+  font-size: var(--font-size-lg);
+}
+.log-clean-banner-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  align-items: center;
+}
+.log-clean-btn {
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--info-border);
+  background: var(--surface-control);
+  color: var(--info-text);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color var(--transition), border-color var(--transition), color var(--transition);
+  white-space: nowrap;
+}
+.log-clean-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--info-text);
+}
+.log-clean-btn.apply {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--text-on-accent);
+}
+.log-clean-btn.apply:hover {
+  background: var(--accent-hover);
+  color: var(--text-on-accent);
+}
+.log-clean-btn.ai-compress {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.log-clean-btn.ai-compress:hover {
+  background: var(--bg-hover);
+}
+.log-clean-btn.ai-compress:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+.log-clean-btn.dismiss {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-tertiary);
+  padding: var(--space-1) var(--space-2);
+}
+.log-clean-btn.dismiss:hover {
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+}
+.log-clean-compare {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.log-clean-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.log-clean-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-tertiary);
+  border-bottom: 1px solid var(--border);
+}
+.log-clean-section-title {
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+.log-clean-section-meta {
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+}
+.log-clean-code {
+  padding: var(--space-3);
+  margin: var(--space-0);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 300px;
+  overflow-y: auto;
+}

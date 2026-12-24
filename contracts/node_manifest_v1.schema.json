@@ -32,7 +32,8 @@
         "network_observation": {"type": "integer", "minimum": 0},
         "workspace_binding": {"type": "integer", "minimum": 0},
         "service_export": {"type": "integer", "minimum": 0},
-        "execution_receipt": {"type": "integer", "minimum": 0}
+        "execution_receipt": {"type": "integer", "minimum": 0},
+        "workspace_transfer": {"type": "integer", "minimum": 0}
       },
       "description": "Omitted features are unknown/unsupported; older nodes are never assumed to support newer features."
     },
@@ -196,9 +197,42 @@
       "additionalProperties": false,
       "properties": {
         "browser": {"type": "boolean"},
+        "browser_cdp": {"type": "boolean"},
         "desktop": {"type": "boolean"},
         "terminal": {"type": "boolean"},
-        "gui": {"type": "boolean"}
+        "gui": {"type": "boolean"},
+        "skydive": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "supported": {"type": "boolean"},
+            "protocol_version": {"type": "integer", "minimum": 1},
+            "transports": {
+              "type": "array",
+              "items": {"enum": ["ws", "poll"]}
+            },
+            "burst": {"type": "boolean"},
+            "stream": {"type": "boolean"},
+            "ax_tree": {"type": "boolean"},
+            "overlay": {"type": "boolean"},
+            "esc_abort": {"type": "boolean"}
+          }
+        },
+        "displays": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "width", "height"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1, "maxLength": 64},
+              "width": {"type": "integer", "minimum": 1},
+              "height": {"type": "integer", "minimum": 1},
+              "scale_factor": {"type": "number", "exclusiveMinimum": 0},
+              "primary": {"type": "boolean"}
+            }
+          }
+        }
       }
     },
     "dynamicState": {

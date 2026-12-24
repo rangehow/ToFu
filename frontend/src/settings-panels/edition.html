@@ -1,101 +1,103 @@
-<!-- Source: frontend/src/settings-panels/edition.html. Static delivery is generated; edit this source only. -->
+<!-- Source: frontend/src/settings-panels/edition.html. Static delivery is generated. -->
 <div class="settings-tab-panel" id="settingsTab_edition">
-  <header class="ed-header">
-    <div>
-      <div class="ed-eyebrow" data-i18n="settings.editionEyebrow">TOFU STUDIO · 商业授权与版本</div>
-      <div class="settings-section-title" data-i18n="settings.editionTitle">版本与授权</div>
-      <p class="ed-subtitle" data-i18n="settings.editionSubtitle">离线 Ed25519 签名校验，自带订阅与 API Key 零算力加价，断网与实验室集群同样可用。</p>
-    </div>
-    <div id="edCurrencyToggle" class="ed-currency-switch" role="radiogroup" aria-label="Currency"></div>
-  </header>
+  <h2 class="ed-title" data-i18n="settings.editionTitle">版本与授权</h2>
 
-  <section class="ed-hero" id="edHeroCard" aria-live="polite">
-    <div class="ed-hero-top">
-      <div class="ed-hero-identity">
-        <span class="ed-hero-kicker" data-i18n="settings.editionCurrentPlan">当前版本</span>
-        <div class="ed-hero-tier-row">
-          <strong class="ed-hero-tier" id="edTierName">—</strong>
-          <span class="ed-seal" id="edStatusSeal"></span>
+  <div class="ed-overview">
+    <section class="ed-hero" id="edHeroCard" aria-labelledby="edCurrentPlan">
+      <div class="ed-hero-top">
+        <h3 id="edCurrentPlan" data-i18n="settings.editionCurrentPlan">当前版本</h3>
+        <div id="edHeroActions"></div>
+      </div>
+      <div class="ed-hero-tier-row" aria-live="polite">
+        <strong class="ed-hero-tier" id="edTierName">—</strong>
+        <span class="ed-seal" id="edStatusSeal" hidden></span>
+      </div>
+      <dl class="ed-stats-strip" id="edStatsStrip" hidden></dl>
+      <p class="ed-feedback" id="edOverviewFeedback" role="status" hidden></p>
+    </section>
+
+    <details class="ed-fold ed-vault" id="edVaultCard">
+      <summary class="ui-disclosure"><span id="edVaultTitle" data-i18n="settings.editionVaultTitle">输入授权码</span></summary>
+      <div class="ed-fold-body">
+        <label class="ed-label" for="edTokenInput" data-i18n="settings.editionTokenLabel">授权码</label>
+        <textarea id="edTokenInput" class="ui-input ed-token-input" rows="2" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="edTokenHint edFeedback" data-i18n-placeholder="settings.editionTokenPlaceholder" placeholder="粘贴授权码"></textarea>
+        <p class="ed-token-hint" id="edTokenHint" hidden></p>
+        <div class="ed-actions" id="edVaultControls"></div>
+        <p class="ed-feedback" id="edFeedback" role="status" hidden></p>
+      </div>
+    </details>
+  </div>
+
+  <div class="ed-directory">
+    <details class="ed-fold" id="edPlansCard">
+      <summary class="ui-disclosure"><span data-i18n="settings.editionPlansTitle">版本与价格</span></summary>
+      <div class="ed-fold-body">
+        <div class="ed-plan-toolbar">
+          <label class="ed-label" for="edCurrencyToggle" data-i18n="settings.editionCurrency">币种</label>
+          <select class="ui-input" id="edCurrencyToggle">
+            <option value="cny">CNY (¥)</option>
+            <option value="usd">USD ($)</option>
+          </select>
         </div>
-        <p class="ed-hero-summary" id="edTierSummary"></p>
+        <div id="edPlansGrid"></div>
+        <details class="ed-fold ed-quote" id="edLabQuoteCard" hidden>
+          <summary class="ui-disclosure"><span data-i18n="settings.editionQuoteTitle">课题组费用估算</span></summary>
+          <div class="ed-fold-body">
+            <div class="ed-quote-controls">
+              <label class="ed-label">
+                <span data-i18n="settings.editionQuoteSeatsLabel">席位数</span>
+                <select class="ui-input" id="edQuoteSeats">
+                  <option value="10">10</option>
+                  <option value="25" selected>25</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                </select>
+              </label>
+              <label class="ed-label">
+                <span data-i18n="settings.editionQuoteTermLabel">授权年限</span>
+                <select class="ui-input" id="edQuoteYears">
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                </select>
+              </label>
+            </div>
+            <div class="ed-quote-summary" id="edQuoteSummary"></div>
+            <p class="ed-feedback" id="edQuoteFeedback" role="status" hidden></p>
+          </div>
+        </details>
       </div>
-      <div class="ed-hero-actions" id="edHeroActions"></div>
-    </div>
-    <dl class="ed-stats-strip" id="edStatsStrip"></dl>
-    <div class="ed-runway" id="edRunway" hidden>
-      <div class="ed-runway-track"><div class="ed-runway-fill" id="edRunwayFill"></div></div>
-      <span class="ed-runway-label" id="edRunwayLabel"></span>
-    </div>
-  </section>
+    </details>
 
-  <section class="ed-vault" id="edVaultCard">
-    <div class="ed-card-head">
-      <div>
-        <h3 class="ed-card-title" data-i18n="settings.editionVaultTitle">激活离线授权证书</h3>
-        <p class="ed-card-desc" data-i18n="settings.editionVaultDesc">粘贴由 ToFu Studio 签发的 Ed25519 离线授权码（tofu.license.v1.…），即时解锁无水印导出、多订阅溢出与跨机织网。</p>
-      </div>
-    </div>
-    <div class="ed-vault-input-row">
-      <textarea id="edTokenInput" class="ui-input ed-token-input" rows="2" spellcheck="false" autocomplete="off" data-i18n-placeholder="settings.editionTokenPlaceholder" placeholder="tofu.license.v1.<payload>.<signature>"></textarea>
-    </div>
-    <div class="ed-vault-footer">
-      <span class="ed-token-hint" id="edTokenHint" data-i18n="settings.editionOfflineGuarantee">所有校验均在本地 Rust 权威层完成，不上传未发表手稿或私有代码。</span>
-      <div class="ed-vault-controls" id="edVaultControls"></div>
-    </div>
-    <div class="ed-feedback" id="edFeedback" role="status" aria-live="polite" hidden></div>
-  </section>
+    <details class="ed-fold">
+      <summary class="ui-disclosure"><span data-i18n="settings.editionMatrixTitle">当前版本可用功能</span></summary>
+      <div class="ed-fold-body" id="edMatrixGrid"></div>
+    </details>
+  </div>
 
-  <section class="ed-section">
-    <div class="ed-section-head">
-      <h3 class="ed-card-title" data-i18n="settings.editionPlansTitle">版本阶梯与透明定价</h3>
-      <span class="ed-section-note" data-i18n="settings.editionByokNote">BYOK 自带订阅 / Key，软件买断感与高透明度，零 Token 加价</span>
-    </div>
-    <div class="ed-plans-grid" id="edPlansGrid"></div>
-  </section>
-
-  <section class="ed-section">
-    <div class="ed-section-head">
-      <h3 class="ed-card-title" data-i18n="settings.editionMatrixTitle">实时能力权益矩阵</h3>
-      <span class="ed-section-note" id="edMatrixSource">Rust · tofu-licensing</span>
-    </div>
-    <div class="ed-matrix-grid" id="edMatrixGrid"></div>
-  </section>
-
-  <section class="ed-cockpit-grid">
-    <div class="ed-cockpit-card" id="edLedgerCard">
-      <div class="ed-card-head">
-        <div>
-          <h3 class="ed-card-title" data-i18n="settings.editionLedgerTitle">零幻觉交付账本与溯源证书</h3>
-          <p class="ed-card-desc" data-i18n="settings.editionLedgerDesc">每次论文、双语 PDF 与 PPT 导出均由 Rust 权威层写入防篡改 SHA-256 凭证。</p>
+  <div class="ed-directory">
+    <details class="ed-fold" id="edDevicesCard">
+      <summary class="ui-disclosure"><span data-i18n="settings.editionDevicesTitle">授权设备</span></summary>
+      <div class="ed-fold-body">
+        <div class="ed-section-bar">
+          <p id="edSeatMeter"></p>
+          <div id="edDeviceEnrollAction"></div>
         </div>
-        <div id="edCertAction"></div>
+        <div id="edDevicesList"></div>
+        <p class="ed-feedback" id="edDeviceFeedback" role="status" hidden></p>
       </div>
-      <dl class="ed-ledger-kpis" id="edLedgerKpis"></dl>
-      <div class="ed-receipts-list" id="edReceiptsList"></div>
-    </div>
+    </details>
 
-    <div class="ed-cockpit-card" id="edDevicesCard">
-      <div class="ed-card-head">
-        <div>
-          <h3 class="ed-card-title" data-i18n="settings.editionDevicesTitle">工作站席位管理</h3>
-          <p class="ed-card-desc" data-i18n="settings.editionDevicesDesc">实时查看并管理当前账号已激活的电脑与实验室 GPU 节点席位。</p>
+    <details class="ed-fold" id="edLedgerCard">
+      <summary class="ui-disclosure"><span data-i18n="settings.editionLedgerTitle">导出记录与凭证</span></summary>
+      <div class="ed-fold-body">
+        <div class="ed-section-bar">
+          <dl class="ed-ledger-kpis" id="edLedgerKpis"></dl>
+          <div id="edCertAction"></div>
         </div>
-        <div id="edDeviceEnrollAction"></div>
+        <div id="edReceiptsList"></div>
+        <p class="ed-feedback" id="edLedgerFeedback" role="status" hidden></p>
       </div>
-      <div class="ed-seat-meter" id="edSeatMeter"></div>
-      <div class="ed-devices-list" id="edDevicesList"></div>
-    </div>
-  </section>
-
-  <section class="ed-quote-card" id="edLabQuoteCard">
-    <div class="ed-card-head">
-      <div>
-        <span class="ed-eyebrow" data-i18n="settings.editionQuoteEyebrow">RESEARCH LAB · 课题组与高校采购</span>
-        <h3 class="ed-card-title" data-i18n="settings.editionQuoteTitle">课题组年度报价与报销说明生成器</h3>
-        <p class="ed-card-desc" data-i18n="settings.editionQuoteDesc">支持内网/离线 GPU 集群部署、全组共享模板与合规科研经费报销，一键生成双语正式报价单。</p>
-      </div>
-    </div>
-    <div class="ed-quote-controls" id="edQuoteControls"></div>
-    <div class="ed-quote-summary" id="edQuoteSummary"></div>
-  </section>
+    </details>
+  </div>
 </div>

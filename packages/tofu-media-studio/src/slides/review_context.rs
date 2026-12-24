@@ -1,4 +1,4 @@
-//! Slide review context projection (`lib/slides/review_context.py`).
+//! Slide review context projection (`packages/tofu-media-studio/src`).
 
 use serde_json::{json, Map, Value};
 
@@ -152,4 +152,77 @@ pub fn build_review_context(
     // serde_json::to_string uses compact; let's match standard JSON validity (keys sorted).
     let sorted = sort_json_value(&Value::Object(payload));
     serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_review_context_projects_per_page_and_contact_sheet_modes_with_bounds() {
+        let outline = json!({
+            "title": "Deck   Title",
+            "scenario": "academic-research",
+            "pages": [
+                {
+                    "purpose": "Frame problem",
+                    "key_message": "Latency cut 40%",
+                    "content_notes": "Measured on 10k requests",
+                    "sources": [
+                        {"id": "M1", "title": "Bench", "url": "https://example.com", "point": "40% lower p99"},
+                        {"id": "M2", "title": "Extra", "url": "", "point": "p2"},
+                        {"id": "M3", "title": "Extra", "url": "", "point": "p3"},
+                        {"id": "M4", "title": "Extra", "url": "", "point": "p4"},
+                        {"id": "M5", "title": "Capped", "url": "", "point": "p5"}
+                    ]
+                },
+                {
+                    "purpose": "Summarize",
+                    "key_message": "Ship v2"
+                }
+            ]
+        });
+
+        let page_texts = vec!["Latency   cut 40%".to_string()];
+        let number_sources =
+            vec![json!({"id": "M9", "section": "Results", "point": "10k requests"})];
+        let per_page_raw = build_review_context(
+            &outline,
+            Some(0),
+            "Keep   numbers exact",
+            Some(&number_sources),
+            Some(&page_texts),
+        );
+        let per_page: Value = serde_json::from_str(&per_page_raw).expect("valid json");
+        assert_eq!(per_page["deck_title"], json!("Deck Title"));
+        assert_eq!(per_page["page"], json!(1));
+        assert_eq!(per_page["deck_page_count"], json!(2));
+        // Cited sources are capped at 4.
+        assert_eq!(
+            per_page["cited_source_excerpts"].as_array().unwrap().len(),
+            4
+        );
+        assert_eq!(
+            per_page["authored_page_text"]["texts"],
+            json!(["Latency cut 40%"])
+        );
+        assert_eq!(
+            per_page["source_units_stating_other_visible_numbers"][0]["id"],
+            json!("M9")
+        );
+        assert!(per_page.get("model_authored_story_plan").is_none());
+
+        // Contact-sheet mode omits per-page fields and projects story plan.
+        let sheet_raw = build_review_context(&outline, None, "Check flow", None, None);
+        let sheet: Value = serde_json::from_str(&sheet_raw).expect("valid json");
+        assert!(sheet.get("page").is_none());
+        assert!(sheet["contact_sheet_scope"]
+            .as_str()
+            .unwrap()
+            .contains("contact sheet"));
+        let story = sheet["model_authored_story_plan"].as_array().unwrap();
+        assert_eq!(story.len(), 2);
+        assert_eq!(story[0]["page"], json!(1));
+        assert_eq!(story[1]["key_message"], json!("Ship v2"));
+    }
 }

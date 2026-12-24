@@ -29,7 +29,7 @@ const _SW_SVG = {
   pencil: '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
   chevron: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4.5 6 3.5 3.5L11.5 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
-/* Tool names that mutate files on disk — mirrors lib/swarm/master.py
+/* Tool names that mutate files on disk — mirrors packages/tofu-orchestration/src
    _FILE_WRITE_TOOLS. Used to flag sub-agents that edited the workspace. */
 const _SW_FILE_WRITE_TOOLS = new Set([
   "write_file", "edit_file", "apply_diff", "apply_diffs", "insert_content", "insert_contents",
@@ -86,7 +86,7 @@ function _swTokenText(tokens) {
    user expands it. Returns [] when no handle is recoverable. */
 /* Persisted swarm results are bare (legacy), a full tool-result/v2 envelope,
    or the sparse {summary, items} model projection — _model_projection in
-   lib/tools/result_envelope.py intentionally drops contractVersion from that
+   packages/tofu-core-rs/src/tools_catalog intentionally drops contractVersion from that
    projection, so the marker alone cannot gate unwrapping (conv mtgvz7gyrf3pg2:
    the spawn handle WAS persisted, but marker-gated recovery found no agents
    and the reloaded panel rendered 子智能体明细未被持久化). */
@@ -94,7 +94,7 @@ function _swarmUnwrapResultPayload(parsed) {
   if (!parsed || typeof parsed !== "object") return parsed;
   /* A bare payload carries its own fields at the top level — never unwrap it. */
   const barePayload = parsed.agent_id
-    || ["agents", "completed", "results"].some(key => Array.isArray(parsed[key]));
+    || ["agents", "spawned", "completed", "results"].some(key => Array.isArray(parsed[key]));
   const items = !barePayload && Array.isArray(parsed.items)
     && (parsed.contractVersion === "tofu.tool-result/v2"
         || (parsed.contractVersion === undefined
@@ -102,90 +102,21 @@ function _swarmUnwrapResultPayload(parsed) {
     ? parsed.items : null;
   if (!items) return parsed;
   const payload = items.find(item => item && typeof item === "object" && (
-    item.agent_id || ["agents", "completed", "results"].some(
+    item.agent_id || ["agents", "spawned", "completed", "results"].some(
       key => Array.isArray(item[key])
     )
   ));
   return payload || items.find(item => item && typeof item === "object") || parsed;
 }
-function _swarmResultsByAgent(allRounds) {
-  const map = {};
-  if (!Array.isArray(allRounds)) return map;
-  const _merge = (id, patch) => {
-    if (!id) return;
-    const cur = map[id] || {};
-    for (const k in patch) {
-      // Don't overwrite an existing non-empty value with an empty one.
-      if (patch[k] === "" || patch[k] === undefined || patch[k] === null) continue;
-      cur[k] = patch[k];
-    }
-    map[id] = cur;
-  };
-  for (const r of allRounds) {
-    const tn = r && r.toolName;
-    if (tn !== "await_agents" && tn !== "get_agent_result") continue;
-    let payload;
-    try { payload = _swarmUnwrapResultPayload(JSON.parse(r.toolContent)); } catch (e) { continue; }
-    if (!payload || typeof payload !== "object") continue;
-    if (Array.isArray(payload.completed)) {
-      for (const c of payload.completed) {
-        _merge(c.agent_id, {
-          role: c.role, objective: c.objective, status: c.status,
-          elapsed: c.elapsed, tokens: c.tokens, preview: c.preview,
-          error: c.error,
-        });
-      }
-    }
-    // get_agent_result: single mode carries the agent fields at top level;
-    // batch mode (agent_ids[]) carries a `results` array of the same shape.
-    // Normalise both to a flat list of per-agent entries.
-    const gaEntries = Array.isArray(payload.results)
-      ? payload.results
-      : (payload.agent_id ? [payload] : []);
-    for (const ent of gaEntries) {
-      if (!ent || !ent.agent_id || !(ent.final_answer || ent.found)) continue;
-      // `status:'ok'` is the wrapper status, not the agent status — derive the
-      // agent status from error/final_answer presence.
-      const agentStatus = ent.error
-        ? "failed"
-        : (ent.final_answer ? "completed" : ent.status);
-      _merge(ent.agent_id, {
-        role: ent.role, objective: ent.objective, status: agentStatus,
-        elapsed: ent.elapsed, tokens: ent.tokens,
-        preview: ent.final_answer || "", error: ent.error,
-        toolCallCount: ent.tool_calls,
-      });
-    }
-  }
-  return map;
-}
 
-/* Collect every agentId proven complete by a persisted inbox-inject row.
-   `_handleSwarmInboxInject` (sse_handlers_lifecycle.js) pushes a synthetic
-   `_inboxInject` tool round carrying `inboxAgentIds` into the message's
-   toolRounds — and unlike the live-only `_swarmAgents` map, those rows are
-   persisted (survive reload). An inbox-inject for agent X means the model
-   RECEIVED X's `<swarm-update>` result, so X is definitively done. Returns a
-   Set of such agentIds. */
-function _swarmInjectedAgentIds(allRounds) {
-  const ids = new Set();
-  if (!Array.isArray(allRounds)) return ids;
-  for (const r of allRounds) {
-    if (!r || !r._inboxInject) continue;
-    const list = Array.isArray(r.inboxAgentIds) ? r.inboxAgentIds : [];
-    for (const id of list) if (id) ids.add(id);
-  }
-  return ids;
-}
-
-function _recoverSwarmAgents(round, allRounds) {
+function _recoverSwarmAgents(round, _allRounds) {
   /* Durable snapshot (root-cause fix) — preferred source after reload.
      The backend writes `round._swarmSnapshot` onto the spawn round when the
      swarm settles (and incrementally per agent), carrying each agent's REAL
      status/preview/tokens/elapsed/modifiedFiles. Unlike the handle + sibling
      recovery below, it works even when `await_agents` was NEVER called (the
      fire-and-forget case) — so those agents render with their true outcome,
-     not `unknown` stubs. See lib/swarm/snapshot.py. */
+     not `unknown` stubs. See packages/tofu-orchestration/src. */
   const snap = round && round._swarmSnapshot;
   if (snap && Array.isArray(snap.agents) && (snap.settled || snap.agents.length > 0)) {
     return snap.agents.map((a) => {
@@ -278,53 +209,26 @@ function _recoverSwarmAgents(round, allRounds) {
       return [];  /* tool result wasn't the JSON handle — nothing to recover */
     }
   }
-  const list = (handle && Array.isArray(handle.agents)) ? handle.agents : [];
-  /* The live `_swarmAgents` array (synthesized from swarm_* SSE events) is
-     gone after a reload, but the agent RESULTS were persisted on sibling
-     await_agents / get_agent_result rounds. Cross-reference them so the
-     recovered panel shows real status + result, not objective-only stubs. */
-  const results = _swarmResultsByAgent(allRounds);
-  const enriched = Object.keys(results).length > 0;
-  /* Inbox-inject completion proof (root-cause fix — conv mr2ysg473scxv8).
-     A `<swarm-update>` drained into the model's context is DEFINITIVE proof
-     that agent X finished — and unlike the live `_swarmAgents` map it SURVIVES
-     reload, persisted as synthetic `_inboxInject` tool rows (see
-     sse_handlers_lifecycle.js `_handleSwarmInboxInject`, which stamps
-     `inboxAgentIds` onto rounds pushed into `toolRounds`). Without this, a
-     fire-and-forget swarm (no await_agents/get_agent_result sibling rounds,
-     no _swarmSnapshot) recovered every agent as `unknown` → the panel showed
-     0/N + "Unconfirmed" + 无结果 even though the chips proved the agents
-     finished and were injected. Treat an injected agentId as authoritative
-     `done` when no stronger sibling-result status exists. */
-  const injectedDone = _swarmInjectedAgentIds(allRounds);
-  if (list.length === 0) {
-    console.warn("[Swarm] _recoverSwarmAgents: spawn handle had no agents[] — panel body will be empty (round", round && round.roundNum, ")");
-  } else {
-    console.warn("[Swarm] _recoverSwarmAgents: rebuilt", list.length,
-      "agent(s) from persisted handle (results cross-referenced from sibling rounds:", enriched,
-      "; inbox-injected done:", injectedDone.size, "; round",
-      round && round.roundNum, ")");
-  }
+  const list = (handle && Array.isArray(handle.agents)) ? handle.agents
+    : (handle && Array.isArray(handle.spawned)) ? handle.spawned : [];
+  /* Handle-only fallback when a brand-new launch receipt has not yet been
+     hydrated with a server-side `_swarmSnapshot`. Authoritative settled and
+     running rosters arrive directly on `round._swarmSnapshot` from Rust. */
   return list.map((a) => {
-    const id = a.id || "";
-    const res = results[id] || {};
-    // Precedence: an explicit sibling-round result (await/get_agent_result)
-    // wins; else an inbox-inject for this id is authoritative `done`; else it
-    // never reported back → keep it visibly unfinished rather than faking a
-    // green "done".
-    const status = res.status || (injectedDone.has(id) ? "done" : "unknown");
+    const id = a.id || a.agent_id || a.agentId || "";
+    const status = "unknown";
     return {
       id,
-      role: res.role || a.role || "agent",
+      role: a.role || "agent",
       ...normalizeSwarmAgent(a),
-      model: res.model || a.model || "",
-      objective: res.objective || a.objective || "",
+      model: a.model || "",
+      objective: a.objective || "",
       status,
       phase: status,
-      preview: res.preview || "",
-      elapsed: res.elapsed || "",
-      tokens: res.tokens || "",
-      error: res.error || "",
+      preview: "",
+      elapsed: "",
+      tokens: "",
+      error: "",
       tools: [],
     };
   });
@@ -385,11 +289,11 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
      saved mid-flight with _swarmActive:true but a settled snapshot must read
      as Complete, not tick "Running" toward Stale). Idempotent. */
   if (round._swarmSnapshot && round._swarmSnapshot.settled
-      && (round._swarmActive || round._asyncRunning || round.status === "searching"
+      && (round._swarmActive || round._asyncRunning || swarmRoundStatusIsActive(round.status)
           || !round._swarmEndTime)) {
     round._swarmActive = false;
     round._asyncRunning = false;
-    if (round.status === "searching") round.status = "done";
+    if (swarmRoundStatusIsActive(round.status)) round.status = "done";
     if (!round._swarmEndTime) {
       round._swarmEndTime = round._swarmStartTime || Date.now();
     }
@@ -542,7 +446,7 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
          result is never clipped. The durable snapshot carries the complete
          text and CSS owns the visual bounding (scroll), not a JS slice. */
       const preview = a.preview || a.error || "";
-      /* Backend log token — matches `[Agent:%s]` in lib/swarm/agent.py
+      /* Backend log token — matches `[Agent:%s]` in packages/tofu-orchestration/src
          (self.agent_id = f'agent-{role}-{spec.id}') so a user copying
          the chip can grep server logs directly. */
       const role = (a.role || "general");
@@ -619,7 +523,7 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
       /* Tool names alone are evidence only when no per-call record exists. */
       if (timelineCalls.length === 0 && omittedToolCalls === 0 && a.tools && a.tools.length > 0) {
         const toolHTML = a.tools.slice(-6).map(name => {
-          const td = _TOOL_DISPLAY[name];
+          const td = explicitToolRoundDisplay(name);
           const label = td ? (td.label || name) : name;
           return `<span class="sw-a-tool-tag" title="${escapeHtml(name)}">${toolRoundSvg({ toolName: name })}${escapeHtml(label)}</span>`;
         }).join("");
@@ -710,7 +614,11 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
         ? `<span class="sw-a-edited" title="${escapeHtml(t('swarm.editedFiles', { count: editCount }))}">${_SW_SVG.pencil}${editCount}</span>`
         : "";
 
-      return `<div class="sw-agent ${sClass}${autoOpen}" data-agent-id="${escapeHtml(a.id || '')}" data-sw-agent-status="${escapeHtml(a.status || '')}">` +
+      const nodeKey = canonicalId || `agent-${i + 1}`;
+      const depAttr = (a.dependsOn && a.dependsOn.length > 0)
+        ? ` data-depends-on="${escapeHtml(a.dependsOn.join(','))}"`
+        : "";
+      return `<div class="sw-agent ${sClass}${autoOpen}" data-node-id="${escapeHtml(nodeKey)}" data-agent-id="${escapeHtml(a.id || '')}" data-sw-agent-status="${escapeHtml(a.status || '')}"${depAttr}>` +
         `<div class="sw-a-header" data-tofu-action="_swarmToggleClass(this,'.sw-agent','sw-a-open')">` +
           `<span class="sw-a-status-icon">${sIcon}</span>` +
           `<span class="sw-a-num">${taskNum}</span>` +
@@ -788,19 +696,44 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
  * visible surface has demand. Both live and reloaded unresolved rosters
  * recover through the same bounded merge; parent liveness is not proof that
  * child pushes arrived. Settled snapshots always win over late responses. */
+function _swarmRoundExplicitSessionKey(round) {
+  if (!round) return "";
+  if (round._swarmKey) return String(round._swarmKey);
+  const snap = round._swarmSnapshot;
+  const snapKey = snap && (snap.swarm_key || snap.swarmKey);
+  if (snapKey) return String(snapKey);
+  if (round.toolContent) {
+    try {
+      const parsed = typeof round.toolContent === "string"
+        ? JSON.parse(round.toolContent) : round.toolContent;
+      const handle = _swarmUnwrapResultPayload(parsed);
+      const key = handle && (handle.swarm_key || handle.swarmKey);
+      if (key) return String(key);
+    } catch { /* Not a JSON handle; fall through to session aliases. */ }
+  }
+  if (Array.isArray(round.results)) {
+    for (const result of round.results) {
+      if (!result || typeof result !== "object") continue;
+      const receipt = result.swarmLaunchReceipt;
+      const key = result.swarm_key || result.swarmKey
+        || (receipt && (receipt.swarm_key || receipt.swarmKey));
+      if (key) return String(key);
+    }
+  }
+  if (snap && snap.task_id) return String(snap.task_id);
+  return "";
+}
+
 function _swarmRoundTaskId(msg, conv, round) {
   /* Probe-key precedence, most-authoritative first:
-     1. ``round._swarmKey`` — the backend-stamped session key (conv-scoped),
-        carried on the spawning event. ALWAYS resolves to the session.
-     2. ``conv.id`` — IS the swarm key for every conv-scoped session
-        (``swarm_key_for`` prefers convId). Covers panels persisted before
-        the _swarmKey stamp existed.
+     1. an explicit session key persisted on the launch (``round._swarmKey``,
+        snapshot, toolContent ``swarm_key``, or receipt). Native admitted
+        swarms use ``swarm:<owner>:<conversation>``, not the bare conv id.
+     2. ``conv.id`` — legacy conv-scoped sessions whose key was the conv id.
      3. the SPAWNING task id (``msg._taskId``) — resolves via the server-side
         alias table. ONLY a fallback: probing with a LATER turn's task id
-        misses the alias table and the route answers active:false for a LIVE
-        swarm — the false-settle
-        that froze panels into Unconfirmed with every agent 无结果. */
-  return (round && round._swarmKey) || (conv && conv.id)
+        misses the alias table and answers active:false for a LIVE swarm. */
+  return _swarmRoundExplicitSessionKey(round) || (conv && conv.id)
       || (msg && msg._taskId) || null;
 }
 
@@ -1047,10 +980,10 @@ async function _reconcileStuckSwarmPanelsOnce() {
           const settledSnapshot = Boolean(
             round._swarmSnapshot?.settled,
           );
-          const unresolved = agents.some((agent) => !agent || !agent.status
+          const unresolved = agents.length === 0 || agents.some((agent) => !agent || !agent.status
             || ['pending', 'running', 'thinking', 'unknown', 'stalled',
               'waiting', 'queued'].includes(agent.status));
-          if (settledSnapshot || !agents.length || !unresolved) return;
+          if (settledSnapshot || !unresolved) return;
         }
         const taskId = _swarmRoundTaskId(messageView, conv, round);
         if (!taskId) return;
@@ -1153,17 +1086,21 @@ async function _reconcileStuckSwarmPanelsOnce() {
         reconcileState.activeFingerprint = fingerprint;
         reconcileState.unchangedActivePolls = 0;
       }
-      /* A detached live swarm has no SSE owner, so retain status recovery but
-         back off when successive probes report the same facts. The scheduler
-         sleeps directly to the earliest due probe; 20→40→80→120s bounds both
-         browser wakeups, request noise, and terminal-detection delay. */
-      const backoffMs = Math.min(
-        120000,
-        _SW_RECONCILE_INTERVAL_MS
-          * (2 ** Math.min(reconcileState.unchangedActivePolls, 3)),
-      );
-      reconcileState.nextProbeAt = now + backoffMs;
-      requestFollowup(backoffMs);
+      /* Live PushHub (`swarm` channel) + Conversation Sync v3 SSE now drive
+         active swarms and Rust hydrates `_swarmSnapshot` on every sync/history
+         read. When PushHub is connected, never arm the 20→40→80→120s periodic
+         self-rescue poll timer; only schedule a follow-up when push is offline. */
+      const pushCheck = typeof runtimeScope !== 'undefined' ? runtimeScope.pushIsConnected : undefined;
+      const pushLive = typeof pushCheck === 'function' && pushCheck() === true;
+      if (!pushLive) {
+        const backoffMs = Math.min(
+          120000,
+          _SW_RECONCILE_INTERVAL_MS
+            * (2 ** Math.min(reconcileState.unchangedActivePolls, 3)),
+        );
+        reconcileState.nextProbeAt = now + backoffMs;
+        requestFollowup(backoffMs);
+      }
       _swUpdateReconciledRound(entry, (round) => {
         round._swActiveConfirmedAt = now;
         round._swarmActive = true;
@@ -1189,11 +1126,23 @@ function _swReconcileDocumentHidden() {
       || runtimeScope.nativeVisibility?.isHidden() === true);
 }
 
+function _swParseActiveStart(el, now) {
+  const start = +el.getAttribute('data-sw-start');
+  if (!Number.isFinite(start) || start <= 0) return 0;
+  /* Freeze zombie elapsed text at the same offline-staleness boundary. */
+  if (now - start > _SW_STALE_MS) return 0;
+  return start;
+}
+
 function _swResumeTimerTicker() {
-  if (typeof document !== 'undefined'
-      && typeof document.querySelector === 'function'
-      && document.querySelector('.sw-panel [data-sw-start]')) {
-    _swEnsureTicker();
+  if (typeof document === 'undefined'
+      || typeof document.querySelectorAll !== 'function') return;
+  const now = Date.now();
+  for (const el of document.querySelectorAll('.sw-panel [data-sw-start]')) {
+    if (_swParseActiveStart(el, now) > 0) {
+      _swEnsureTicker();
+      return;
+    }
   }
 }
 
@@ -1226,6 +1175,13 @@ function _swDemandReconciliation(delayMs = _SW_RECONCILE_INTERVAL_MS) {
   _swReconciliationScheduler.demand(delayMs);
 }
 
+if (typeof runtimeScope !== 'undefined'
+    && typeof runtimeScope.pushOnReconnect === 'function'
+    && !runtimeScope.__swarmReconcileReconnectWired) {
+  runtimeScope.__swarmReconcileReconnectWired = true;
+  runtimeScope.pushOnReconnect(() => { _swDemandReconciliation(0); });
+}
+
 /* Update elapsed nodes in place without defeating the render fingerprint. */
 function _tickSwarmTimers() {
   const els = document.querySelectorAll('.sw-panel [data-sw-start]');
@@ -1235,17 +1191,21 @@ function _tickSwarmTimers() {
     return;
   }
   const now = Date.now();
+  let hasActive = false;
   for (const el of els) {
-    const start = +el.getAttribute('data-sw-start');
+    const start = _swParseActiveStart(el, now);
     if (!start) continue;
-    /* Freeze zombie elapsed text at the same offline-staleness boundary. */
-    if (now - start > _SW_STALE_MS) continue;
+    hasActive = true;
     const txt = _swElapsedText(Math.floor((now - start) / 1000));
     if (el.textContent !== txt) el.textContent = txt;
   }
+  if (!hasActive) {
+    /* Every matching node is stale or invalid; stop until a fresh render re-arms. */
+    _swStopTimerTicker();
+  }
 }
 /* Lazy 1Hz ticker: armed only when rendering a live elapsed-time node and
-   stopped on its first empty DOM tick. */
+   stopped once no fresh matching nodes remain in the DOM. */
 function _swStopTimerTicker() {
   if (runtimeScope._swTimerTicker != null
       && typeof clearInterval === 'function') {
@@ -1259,4 +1219,124 @@ function _swEnsureTicker() {
       && typeof setInterval === 'function') {
     runtimeScope._swTimerTicker = setInterval(_tickSwarmTimers, 1000);
   }
+}
+
+/* Keyed in-place DOM reconciler for live Swarm panels: preserves existing
+   `.sw-agent[data-node-id]` card nodes, user-toggled `sw-a-open` classes, and
+   open `<details>` disclosures across status/timer ticks instead of rebuilding
+   the panel subtree. */
+function _patchSwarmPanelDOM(existingPanel, nextHtml) {
+  if (!existingPanel || !nextHtml || typeof document === 'undefined') return false;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = nextHtml;
+  const nextPanel = tpl.content.firstElementChild;
+  if (!nextPanel || !nextPanel.classList.contains('sw-panel')) return false;
+
+  const wasCollapsed = existingPanel.classList.contains('sw-collapsed');
+  existingPanel.className = nextPanel.className;
+  if (wasCollapsed) existingPanel.classList.add('sw-collapsed');
+  const nextTone = nextPanel.getAttribute('data-sw-tone');
+  if (nextTone != null) existingPanel.setAttribute('data-sw-tone', nextTone);
+
+  const patchSlot = (selector) => {
+    const cur = existingPanel.querySelector(selector);
+    const nxt = nextPanel.querySelector(selector);
+    if (cur && nxt && cur.innerHTML !== nxt.innerHTML) {
+      cur.innerHTML = nxt.innerHTML;
+    }
+  };
+  patchSlot('.sw-header-info');
+  patchSlot('.sw-header-right');
+
+  const curProg = existingPanel.querySelector(':scope > .sw-progress');
+  const nxtProg = nextPanel.querySelector(':scope > .sw-progress');
+  if (curProg && nxtProg) {
+    if (curProg.innerHTML !== nxtProg.innerHTML) curProg.innerHTML = nxtProg.innerHTML;
+  } else if (!curProg && nxtProg) {
+    existingPanel.querySelector(':scope > .sw-header')?.after(nxtProg);
+  } else if (curProg && !nxtProg) {
+    curProg.remove();
+  }
+
+  const curGrid = existingPanel.querySelector(':scope > .sw-agent-grid');
+  const nxtGrid = nextPanel.querySelector(':scope > .sw-agent-grid');
+  if (curGrid && nxtGrid) {
+    const existingById = new Map();
+    for (const card of curGrid.querySelectorAll(':scope > .sw-agent[data-node-id]')) {
+      existingById.set(card.getAttribute('data-node-id'), card);
+    }
+    const nextCards = Array.from(nxtGrid.querySelectorAll(':scope > .sw-agent[data-node-id]'));
+    if (nextCards.length > 0) {
+      const seen = new Set();
+      nextCards.forEach((nxtCard, index) => {
+        const key = nxtCard.getAttribute('data-node-id');
+        seen.add(key);
+        const curCard = existingById.get(key);
+        if (!curCard) {
+          const ref = curGrid.children[index] || null;
+          curGrid.insertBefore(nxtCard, ref);
+          return;
+        }
+        const wasOpen = curCard.classList.contains('sw-a-open');
+        const prevStatus = curCard.getAttribute('data-sw-agent-status');
+        const nextStatus = nxtCard.getAttribute('data-sw-agent-status');
+        curCard.className = nxtCard.className;
+        if (wasOpen && prevStatus === nextStatus) curCard.classList.add('sw-a-open');
+        if (nextStatus != null) curCard.setAttribute('data-sw-agent-status', nextStatus);
+        const nextDeps = nxtCard.getAttribute('data-depends-on');
+        if (nextDeps != null) curCard.setAttribute('data-depends-on', nextDeps);
+        else curCard.removeAttribute('data-depends-on');
+
+        const curHdr = curCard.querySelector(':scope > .sw-a-header');
+        const nxtHdr = nxtCard.querySelector(':scope > .sw-a-header');
+        if (curHdr && nxtHdr && curHdr.innerHTML !== nxtHdr.innerHTML) {
+          curHdr.innerHTML = nxtHdr.innerHTML;
+        }
+        const curBody = curCard.querySelector(':scope > .sw-a-body');
+        const nxtBody = nxtCard.querySelector(':scope > .sw-a-body');
+        if (curBody && nxtBody) {
+          if (curBody.innerHTML !== nxtBody.innerHTML) {
+            const openDetails = new Set(
+              Array.from(curBody.querySelectorAll('details[open]'))
+                .map((d) => d.className + ':' + (d.querySelector('summary')?.textContent || '')),
+            );
+            curBody.innerHTML = nxtBody.innerHTML;
+            for (const d of curBody.querySelectorAll('details')) {
+              const sig = d.className + ':' + (d.querySelector('summary')?.textContent || '');
+              if (openDetails.has(sig)) d.open = true;
+            }
+          }
+        } else if (!curBody && nxtBody) {
+          curCard.appendChild(nxtBody);
+        } else if (curBody && !nxtBody) {
+          curBody.remove();
+        }
+        const expectedAt = curGrid.children[index];
+        if (expectedAt !== curCard) curGrid.insertBefore(curCard, expectedAt || null);
+      });
+      for (const [key, card] of existingById.entries()) {
+        if (!seen.has(key)) card.remove();
+      }
+    } else if (curGrid.innerHTML !== nxtGrid.innerHTML) {
+      curGrid.innerHTML = nxtGrid.innerHTML;
+    }
+  } else if (!curGrid && nxtGrid) {
+    existingPanel.appendChild(nxtGrid);
+  } else if (curGrid && !nxtGrid) {
+    curGrid.remove();
+  }
+
+  const curFooter = existingPanel.querySelector(':scope > .sw-footer');
+  const nxtFooter = nextPanel.querySelector(':scope > .sw-footer');
+  if (curFooter && nxtFooter) {
+    if (curFooter.innerHTML !== nxtFooter.innerHTML) curFooter.innerHTML = nxtFooter.innerHTML;
+  } else if (!curFooter && nxtFooter) {
+    existingPanel.appendChild(nxtFooter);
+  } else if (curFooter && !nxtFooter) {
+    curFooter.remove();
+  }
+  return true;
+}
+if (typeof runtimeScope !== 'undefined' && runtimeScope) {
+  runtimeScope._patchSwarmPanelDOM = _patchSwarmPanelDOM;
 }

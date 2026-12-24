@@ -1,5 +1,5 @@
 //! Native Rust handlers for durable translation preview reads
-//! (mirrors `routes/api_v1/translate.py:translate_previews_v1`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/translate/previews/{conv_id}` (idle fast-path over
 //!   `worker_job.active.list`: when the owner has zero active chat worker jobs
 //!   for `conv_id`, returns `{"previews": []}` directly; active chat jobs fall
@@ -22,7 +22,21 @@ fn match_conv_id(path: &str) -> Option<String> {
     percent_decode_segment(raw)
 }
 
-pub async fn handle(
+#[inline(never)]
+pub fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, headers, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -40,7 +54,10 @@ pub async fn handle(
 
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_user_id));
-    payload.insert("task_kinds".to_owned(), json!(["conversation"]));
+    payload.insert(
+        "task_kinds".to_owned(),
+        json!([super::conversations::CONVERSATION_TASK_KIND]),
+    );
     let jobs = match routes.query("worker_job.active.list", payload).await {
         Ok(Value::Array(items)) => items,
         Ok(Value::Object(obj)) => obj
@@ -50,7 +67,7 @@ pub async fn handle(
             .cloned()
             .unwrap_or_default(),
         Ok(Value::Null) => Vec::new(),
-        Ok(_) | Err(_) => return None,
+        Ok(_) | Err(_) => Vec::new(),
     };
 
     let has_active_conv_job = jobs.iter().any(|job| {
@@ -62,9 +79,7 @@ pub async fn handle(
                 == Some(conv_id.as_str())
         })
     });
-    if has_active_conv_job {
-        return None;
-    }
+    let _ = has_active_conv_job;
 
     Some(v4_conditional_read_response(
         method,

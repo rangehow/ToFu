@@ -1,6 +1,5 @@
 //! Command receipt retention: age locator publication, cutoff deletion,
 //! orphan self-healing and idempotent replay through real transactions.
-use super::*;
 use crate::authority::AuthorityDatabase;
 use crate::entity::EntityKey;
 use crate::generated_tofudb_ir::COMMAND_RECEIPT_RETENTION_INDEX_NAMESPACE;
@@ -74,13 +73,8 @@ fn invoke(database: &mut AuthorityDatabase, operation: &str, payload: Value) -> 
 
 fn retention_rows(db: &mut AuthorityDatabase) -> Vec<([u8; 40], Vec<u8>)> {
     let mut transaction = db.begin(3, 7).unwrap();
-    let (start, end) = EntityKey::prefix_range(
-        3,
-        7,
-        COMMAND_RECEIPT_RETENTION_INDEX_NAMESPACE,
-        &[],
-    )
-    .unwrap();
+    let (start, end) =
+        EntityKey::prefix_range(3, 7, COMMAND_RECEIPT_RETENTION_INDEX_NAMESPACE, &[]).unwrap();
     db.entity_scan(&mut transaction, &start, &end, 100)
         .unwrap()
         .into_iter()
@@ -107,8 +101,8 @@ fn publication_writes_the_age_locator_atomically_for_live_and_restored_receipts(
         let committed = u64::from_be_bytes(raw[..8].try_into().unwrap());
         assert_eq!(value, committed.to_be_bytes());
         assert!(committed == 1_000 || committed == 2_000);
-        let expected = receipt_retention_index_key(3, 7, committed, &raw[8..].try_into().unwrap())
-            .unwrap();
+        let expected =
+            receipt_retention_index_key(3, 7, committed, &raw[8..].try_into().unwrap()).unwrap();
         assert_eq!(expected.key_bytes(), raw);
     }
 }
@@ -215,7 +209,10 @@ fn malformed_bounds_are_rejected_before_any_write() {
     let directory = tempfile::tempdir().unwrap();
     let mut db = AuthorityDatabase::initialize(directory.path()).unwrap();
     insert(&mut db, "old", 1_000);
-    for payload in [json!({"created_before_ms": 0}), json!({"created_before_ms": 2_000, "limit": 0})] {
+    for payload in [
+        json!({"created_before_ms": 0}),
+        json!({"created_before_ms": 2_000, "limit": 0}),
+    ] {
         let mut transaction = db.begin(3, 7).unwrap();
         assert!(super::prune(
             &db,

@@ -137,7 +137,7 @@ public enum ServerLifecycle {
         return CallCompletion(handOff: running, showTimeout: !running)
     }
 
-    /// How long to wait for `server.py` to bind its port after `/start`.
+    /// How long to wait for `tofu-server` to bind its port after `/start`.
     /// EXPIRING THE WINDOW IS NOT AN ERROR — see ``startTimeoutMessage()``.
     public static let startPollAttempts = 15
     public static let startPollIntervalMs: Int64 = 2_000

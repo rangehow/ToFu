@@ -1,5 +1,5 @@
 //! Process-lifetime attempt-event write counters
-//! (`operations_pkg/_turns_core.py::_attempt_event_metrics`), reported as
+//! (`operations_pkg/_turns_core::_attempt_event_metrics`), reported as
 //! `system.metrics.attempt_events`. Like Python, observations are process
 //! counters: a rolled-back transaction still counted its attempted write.
 
@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
+
+use crate::sync_util::lock_unpoisoned;
 
 pub const ATTEMPT_EVENT_MAX_NONTERMINAL_BYTES: usize = 4 * 1024 * 1024;
 
@@ -30,7 +32,7 @@ struct TypeCounters {
 static METRICS: Mutex<BTreeMap<String, TypeCounters>> = Mutex::new(BTreeMap::new());
 
 fn with_type(event_type: &str, update: impl FnOnce(&mut TypeCounters)) {
-    let mut metrics = METRICS.lock().expect("attempt event metrics");
+    let mut metrics = lock_unpoisoned(&METRICS);
     update(metrics.entry(event_type.to_owned()).or_default());
 }
 
@@ -76,7 +78,7 @@ pub fn observe_checkpoint_materialization(event_type: &str, checkpoint_bytes: i6
 
 /// `attempt_event_write_metrics()`.
 pub fn snapshot() -> Value {
-    let metrics = METRICS.lock().expect("attempt event metrics");
+    let metrics = lock_unpoisoned(&METRICS);
     let mut by_type = serde_json::Map::new();
     for (event_type, values) in metrics.iter() {
         by_type.insert(

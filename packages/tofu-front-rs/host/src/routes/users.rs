@@ -1,6 +1,6 @@
 //! Native Rust handlers for user profile, identity introspection, admin user
 //! reads/updates/key-minting, and owner-scoped UI language mirror routes
-//! (mirrors `routes/api_v1/users.py` + `lib/ui_language_settings.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-core-utils/src`):
 //! - `GET` / `HEAD` `/api/v4/users/me`
 //! - `GET` / `HEAD` `/api/v4/users/me/ui-language`
 //! - `POST` `/api/v4/users/me/ui-language`
@@ -17,48 +17,29 @@
 //!   session cookie minting/clearing).
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES};
+use crate::auth_mode::browser_request_is_cross_site;
 use crate::routes::fernet::{hash_password_pbkdf2, verify_password_pbkdf2};
+use crate::routes::owner_auth::{self, OwnerAuthState, OwnerLoginCheck};
 use crate::routes::{
     now_seconds, optional_list_str, optional_str, parse_json_body, percent_decode_segment,
-    query_param, random_hex, require_owner_id, require_str, sha256_hex, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    query_param, random_hex, read_json_file_bounded, require_owner_id, require_str, sha256_hex,
+    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use tofu_contracts::account_patch::{
+    AccountPatch, AccountPatchActor, ADMIN_USER_PATCH, USER_ROLES, USER_STATUSES,
+};
+use tofu_contracts::account_read::{
+    AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD,
+};
+use tofu_contracts::ui_language::{ui_languages, UI_LANGUAGE_NAMESPACE};
 
-const UI_LANGUAGES_JSON: &str = include_str!("../../../../../frontend/src/i18n/languages.json");
-const UI_LANGUAGE_NAMESPACE: &str = "ui.language.mirror.v1";
-
-const USER_ROLES: [&str; 2] = ["user", "admin"];
-const USER_STATUSES: [&str; 3] = ["active", "suspended", "deleted"];
 const RESERVED_USER_SEGMENTS: [&str; 4] = ["me", "login", "logout", "signup"];
-
-fn ui_languages() -> &'static BTreeSet<String> {
-    static LANGUAGES: OnceLock<BTreeSet<String>> = OnceLock::new();
-    LANGUAGES.get_or_init(|| {
-        let document: Value = serde_json::from_str(UI_LANGUAGES_JSON)
-            .expect("frontend/src/i18n/languages.json must be valid JSON");
-        let mut codes = BTreeSet::new();
-        if let Some(entries) = document.get("languages").and_then(Value::as_array) {
-            for entry in entries {
-                if let Some(code) = entry.get("code").and_then(Value::as_str) {
-                    if !code.is_empty() {
-                        codes.insert(code.to_owned());
-                    }
-                }
-            }
-        }
-        assert!(
-            !codes.is_empty(),
-            "frontend/src/i18n/languages.json must declare at least one language code"
-        );
-        codes
-    })
-}
 
 fn match_user_id_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v4/users/")?;
@@ -105,8 +86,23 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -163,11 +159,12 @@ pub(crate) async fn handle(
     if path == "/api/v4/users" {
         return match *method {
             Method::GET | Method::HEAD => {
-                Some(handle_list_users(routes, method, query, headers, request_id).await)
+                Some(handle_list_users(routes, method, query, headers, principal, request_id).await)
             }
-            Method::POST => {
-                Some(handle_admin_create_user(routes, method, headers, body, request_id).await)
-            }
+            Method::POST => Some(
+                handle_admin_create_user(routes, method, headers, body, principal, request_id)
+                    .await,
+            ),
             _ => None,
         };
     }
@@ -176,16 +173,25 @@ pub(crate) async fn handle(
             return None;
         }
         return Some(
-            handle_mint_user_key(routes, method, path, &user_id, headers, body, request_id).await,
+            handle_mint_user_key(
+                routes, method, path, &user_id, headers, body, principal, request_id,
+            )
+            .await,
         );
     }
     if let Some(user_id) = match_user_id_path(path) {
         return match *method {
-            Method::GET | Method::HEAD => {
-                Some(handle_get_user(routes, method, path, &user_id, headers, request_id).await)
-            }
+            Method::GET | Method::HEAD => Some(
+                handle_get_user(
+                    routes, method, path, &user_id, headers, principal, request_id,
+                )
+                .await,
+            ),
             Method::PATCH => Some(
-                handle_patch_user(routes, method, path, &user_id, headers, body, request_id).await,
+                handle_patch_user(
+                    routes, method, path, &user_id, headers, body, principal, request_id,
+                )
+                .await,
             ),
             _ => None,
         };
@@ -479,26 +485,12 @@ async fn read_ui_language_mirror(
     }))
 }
 
-async fn set_ui_language_mirror(
+async fn put_ui_language_mirror(
     routes: &NativeRoutes,
     owner_id: i64,
     language: &str,
     expected_revision: i64,
 ) -> Result<Value, RouteStorageError> {
-    let current = read_ui_language_mirror(routes, owner_id).await?;
-    let current_rev = current
-        .get("revision")
-        .and_then(Value::as_i64)
-        .unwrap_or(-1);
-    if current_rev != expected_revision {
-        return Err(RouteStorageError::new(
-            "database_conflict",
-            "UI language revision changed",
-            false,
-            None,
-            None,
-        ));
-    }
     let cmd_suffix = random_hex(16).map_err(|msg| {
         RouteStorageError::new("database_unavailable", msg, true, Some(100), None)
     })?;
@@ -550,6 +542,29 @@ async fn set_ui_language_mirror(
         "ownerId": owner_id,
         "revision": expected_revision + 1,
     }))
+}
+
+async fn set_ui_language_mirror(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    language: &str,
+    expected_revision: i64,
+) -> Result<Value, RouteStorageError> {
+    let current = read_ui_language_mirror(routes, owner_id).await?;
+    let current_rev = current
+        .get("revision")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    if current_rev != expected_revision {
+        return Err(RouteStorageError::new(
+            "database_conflict",
+            "UI language revision changed",
+            false,
+            None,
+            None,
+        ));
+    }
+    put_ui_language_mirror(routes, owner_id, language, expected_revision).await
 }
 
 async fn handle_read_ui_language(
@@ -633,7 +648,7 @@ async fn handle_write_ui_language(
             Ok(current) if current.get("revision").and_then(Value::as_i64).unwrap_or(0) != 0 => {
                 Ok(current)
             }
-            Ok(_) => match set_ui_language_mirror(routes, owner_id, language, 0).await {
+            Ok(_) => match put_ui_language_mirror(routes, owner_id, language, 0).await {
                 Ok(created) => Ok(created),
                 Err(error) if error.code == "database_conflict" => {
                     read_ui_language_mirror(routes, owner_id).await
@@ -655,9 +670,21 @@ async fn handle_list_users(
     method: &Method,
     query: Option<&str>,
     headers: &HeaderMap,
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
     let instance = "/api/v4/users";
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, instance, request_id);
+    };
+    if principal.is_none_or(|actor| !actor.has_scope(ADMIN_SCOPE)) {
+        return v4_forbidden(
+            method,
+            "Missing required scope: admin",
+            instance,
+            request_id,
+        );
+    }
     let limit = match query_param(query, "limit").filter(|s| !s.is_empty()) {
         None => 100i64,
         Some(raw) => match raw.trim().parse::<i64>() {
@@ -702,9 +729,25 @@ async fn handle_list_users(
     payload.insert("limit".to_owned(), Value::from(limit));
     payload.insert("offset".to_owned(), Value::from(offset));
     payload.insert("status".to_owned(), Value::String(status));
-    let rows = match routes.query("tenant.user.list", payload).await {
+    if routes.store.bound_sqlite_owner().is_some() {
+        payload.insert("user_id".to_owned(), Value::from(owner));
+        payload.insert(
+            ADMIN_USER_SCOPE_FIELD.into(),
+            sqlite_admin_user_scope(owner),
+        );
+    }
+    let rows = match routes.query(ADMIN_USER_LIST, payload).await {
         Ok(Value::Array(items)) => items,
-        Ok(_) => Vec::new(),
+        Ok(_) => {
+            let error = RouteStorageError::new(
+                "database_integrity",
+                "tenant.user.list returned non-array",
+                false,
+                None,
+                None,
+            );
+            return v4_storage_problem(method, &error, instance, request_id, false);
+        }
         Err(error) => return v4_storage_problem(method, &error, instance, request_id, false),
     };
     let mut users = Vec::with_capacity(rows.len());
@@ -722,17 +765,46 @@ async fn handle_list_users(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
+fn admin_user_lookup_payload(
+    routes: &NativeRoutes,
+    owner: i64,
+    user_id: &str,
+) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
+    if routes.store.bound_sqlite_owner().is_some() {
+        payload.insert(
+            ADMIN_USER_SCOPE_FIELD.into(),
+            sqlite_admin_user_scope(owner),
+        );
+    }
+    payload
+}
+
+fn sqlite_admin_user_scope(owner: i64) -> Value {
+    json!(AccountReadScope {
+        owner_user_id: owner as u64,
+        access: AccountReadAccess::Admin,
+    })
+}
+
 async fn handle_get_user(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     user_id: &str,
     headers: &HeaderMap,
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-    match routes.query("tenant.user.get", payload).await {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if principal.is_none_or(|actor| !actor.has_scope("admin")) {
+        return v4_forbidden(method, "Missing required scope: admin", path, request_id);
+    }
+    let payload = admin_user_lookup_payload(routes, owner, user_id);
+    match routes.query(ADMIN_USER_GET, payload).await {
         Ok(Value::Null) => v4_not_found(method, "user not found", path, request_id),
         Ok(row) => match user_payload(&row) {
             Ok(data) => v4_conditional_read_response(method, headers, &data, request_id),
@@ -749,72 +821,94 @@ async fn handle_patch_user(
     user_id: &str,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
+    let Some(actor) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !actor.has_scope(ADMIN_SCOPE) {
+        return v4_forbidden(method, "Missing required scope: admin", path, request_id);
+    }
     let parsed = match parse_json_body(body, headers, false, false, Some(&["role", "status"])) {
         Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-    let mut current_row = match routes.query("tenant.user.get", get_payload).await {
+    for (field, allowed) in [
+        ("role", USER_ROLES.as_slice()),
+        ("status", USER_STATUSES.as_slice()),
+    ] {
+        if let Some(value) = parsed.get(field) {
+            if !value.as_str().is_some_and(|value| allowed.contains(&value)) {
+                return v4_bad_request(
+                    method,
+                    &format!("Invalid {field}: {}", py_value_repr(value)),
+                    path,
+                    request_id,
+                );
+            }
+        }
+    }
+
+    let role = parsed
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let status = parsed
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let changes_account = role.is_some() || status.is_some();
+    if changes_account
+        && (actor.tenant_id.is_some()
+            || (actor.via_open_mode && routes.store.bound_sqlite_owner().is_some()))
+    {
+        return v4_forbidden(
+            method,
+            "Account updates require an administrator in the supported tenant",
+            path,
+            request_id,
+        );
+    }
+    let lookup = admin_user_lookup_payload(routes, owner, user_id);
+    let current_row = match routes.query(ADMIN_USER_GET, lookup).await {
         Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
         Ok(row) => row,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-
-    if let Some(role_val) = parsed.get("role") {
-        let Some(role) = role_val.as_str().filter(|role| USER_ROLES.contains(role)) else {
-            return v4_bad_request(
-                method,
-                &format!("Invalid role: {}", py_value_repr(role_val)),
-                path,
-                request_id,
-            );
-        };
-        let suffix = match random_hex(16) {
-            Ok(hex) => hex,
-            Err(msg) => {
-                let err =
-                    RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
-                return v4_storage_problem(method, &err, path, request_id, false);
-            }
-        };
-        let mut cmd_payload = Map::new();
-        cmd_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-        cmd_payload.insert("role".to_owned(), Value::String(role.to_owned()));
-        match routes
-            .command(
-                "tenant.user.set_role",
-                cmd_payload,
-                Some(format!("tenant.user.set_role:{suffix}")),
-            )
-            .await
-        {
-            Ok(Value::Null) => {
-                return v4_bad_request(
-                    method,
-                    &format!("No such user: {user_id}"),
-                    path,
-                    request_id,
-                );
-            }
-            Ok(updated) => current_row = updated,
-            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-        }
-    }
-
-    if let Some(status_val) = parsed.get("status") {
-        let Some(status) = status_val
-            .as_str()
-            .filter(|status| USER_STATUSES.contains(status))
+    let updated_row = if changes_account {
+        let Some(target_owner_user_id) = current_row
+            .get("owner_user_id")
+            .and_then(Value::as_u64)
+            .filter(|owner| *owner > 0 && i64::try_from(*owner).is_ok())
         else {
-            return v4_bad_request(
-                method,
-                &format!("Invalid status: {}", py_value_repr(status_val)),
-                path,
-                request_id,
+            let error = RouteStorageError::new(
+                "database_integrity",
+                "Invalid account target owner",
+                false,
+                None,
+                None,
             );
+            return v4_storage_problem(method, &error, path, request_id, false);
+        };
+        let actor = if actor.via_open_mode {
+            AccountPatchActor::PersonalOpen
+        } else {
+            AccountPatchActor::Credential {
+                owner_user_id: owner as u64,
+                credential_id: actor.key_id.clone(),
+                tenant_id: actor.tenant_id.clone().unwrap_or_default(),
+            }
+        };
+        let request = AccountPatch {
+            user_id: user_id.to_owned(),
+            target_owner_user_id,
+            actor,
+            role,
+            status,
         };
         let suffix = match random_hex(16) {
             Ok(hex) => hex,
@@ -824,31 +918,23 @@ async fn handle_patch_user(
                 return v4_storage_problem(method, &err, path, request_id, false);
             }
         };
-        let mut cmd_payload = Map::new();
-        cmd_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-        cmd_payload.insert("status".to_owned(), Value::String(status.to_owned()));
+        let payload = crate::routes::envelopes::json_object_map(json!(request));
         match routes
             .command(
-                "tenant.user.set_status",
-                cmd_payload,
-                Some(format!("tenant.user.set_status:{suffix}")),
+                ADMIN_USER_PATCH,
+                payload,
+                Some(format!("{ADMIN_USER_PATCH}:{suffix}")),
             )
             .await
         {
-            Ok(Value::Null) => {
-                return v4_bad_request(
-                    method,
-                    &format!("No such user: {user_id}"),
-                    path,
-                    request_id,
-                );
-            }
-            Ok(updated) => current_row = updated,
+            Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
+            Ok(row) => row,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         }
-    }
-
-    match user_payload(&current_row) {
+    } else {
+        current_row
+    };
+    match user_payload(&updated_row) {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
@@ -867,21 +953,7 @@ fn model_relay_enabled(routes: &NativeRoutes) -> bool {
             );
         }
     }
-    let relay_path = routes.config_dir().join("relay.json");
-    if let Ok(text) = std::fs::read_to_string(relay_path) {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
-            if let Some(val) = map.get("model_relay_enabled") {
-                return match val {
-                    Value::Bool(b) => *b,
-                    Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
-                    Value::String(s) => !s.is_empty(),
-                    Value::Null => false,
-                    _ => true,
-                };
-            }
-        }
-    }
-    true
+    relay_bool_field(&read_relay_config(routes), "model_relay_enabled", true)
 }
 
 fn parse_py_int_or_default(value: Option<&Value>, default: i64) -> Result<i64, String> {
@@ -924,7 +996,6 @@ fn parse_py_int_or_default(value: Option<&Value>, default: i64) -> Result<i64, S
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_mint_user_key(
     routes: &NativeRoutes,
     method: &Method,
@@ -932,11 +1003,41 @@ async fn handle_mint_user_key(
     user_id: &str,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let mut get_payload = Map::new();
-    get_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-    let user_row = match routes.query("tenant.user.get", get_payload).await {
+    let sqlite = routes.store.bound_sqlite_owner().is_some();
+    let sqlite_actor = if sqlite {
+        let Some(actor) = principal else {
+            return v4_unauthorized(method, path, request_id);
+        };
+        let Some(owner) = require_owner_id(principal) else {
+            return v4_unauthorized(method, path, request_id);
+        };
+        if actor.tenant_id.is_some() || actor.via_open_mode {
+            return v4_forbidden(
+                method,
+                "User key issuance requires an administrator in the supported tenant",
+                path,
+                request_id,
+            );
+        }
+        Some((
+            owner,
+            AccountPatchActor::Credential {
+                owner_user_id: owner as u64,
+                credential_id: actor.key_id.clone(),
+                tenant_id: String::new(),
+            },
+        ))
+    } else {
+        None
+    };
+    let lookup = sqlite_actor.as_ref().map_or_else(
+        || Map::from_iter([("user_id".into(), Value::String(user_id.into()))]),
+        |(owner, _)| admin_user_lookup_payload(routes, *owner, user_id),
+    );
+    let user_row = match routes.query(ADMIN_USER_GET, lookup).await {
         Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
         Ok(row) => row,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -1045,34 +1146,42 @@ async fn handle_mint_user_key(
     let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
     let key_id = format!("k_{key_rand}");
     let secret_hash = sha256_hex(plaintext.as_bytes());
-    let sorted_scopes: Vec<Value> = scope_set.into_iter().map(Value::String).collect();
-
-    let mut payload = Map::new();
-    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
-    payload.insert("tenant_id".to_owned(), Value::String(String::new()));
-    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
-    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
-    payload.insert("name".to_owned(), Value::String(name));
-    payload.insert("prefix".to_owned(), Value::String(prefix));
-    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
-    payload.insert("scopes".to_owned(), Value::Array(sorted_scopes));
-    payload.insert("rate_limit_rpm".to_owned(), Value::from(rpm));
-    payload.insert("rate_limit_tpd".to_owned(), Value::from(tpd));
-    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
-    payload.insert("expires_at".to_owned(), Value::Null);
-    payload.insert(
-        "metadata".to_owned(),
-        json!({"origin": "admin_mint", "email": user_email}),
-    );
-
+    use tofu_contracts::account_patch::{AdminUserKey, AdminUserKeyMint, ADMIN_USER_KEY_MINT};
+    let credential = AdminUserKey {
+        account_user_id,
+        credential_id: key_id.clone(),
+        name,
+        prefix,
+        secret_hash,
+        scopes: scope_set.into_iter().collect(),
+        rate_limit_rpm: rpm,
+        rate_limit_tpd: tpd,
+        created_at: now_seconds(),
+    };
+    let (operation, request) = if let Some((owner, actor)) = sqlite_actor {
+        let mint = AdminUserKeyMint {
+            requester_owner_user_id: owner as u64,
+            target_owner_user_id: owner_user_id as u64,
+            actor,
+            credential,
+        };
+        (ADMIN_USER_KEY_MINT, json!(mint))
+    } else {
+        let mut request = json!(credential);
+        request["owner_user_id"] = json!(owner_user_id);
+        request["tenant_id"] = json!("");
+        request["expires_at"] = Value::Null;
+        request["metadata"] = json!({"origin":"admin_mint","email":user_email});
+        ("credential.create", request)
+    };
+    let payload = crate::routes::envelopes::json_object_map(request);
     let row = match routes
-        .command(
-            "credential.create",
-            payload,
-            Some(format!("credential.create:{key_id}")),
-        )
+        .command(operation, payload, Some(format!("{operation}:{key_id}")))
         .await
     {
+        Ok(Value::Null) if sqlite => {
+            return v4_not_found(method, "user not found", path, request_id)
+        }
         Ok(row) if !row.is_null() => row,
         Ok(_) => {
             let err = RouteStorageError::new(
@@ -1095,21 +1204,6 @@ async fn handle_mint_user_key(
 }
 
 const SESSION_COOKIE_MAX_AGE: i64 = 2_592_000;
-const BASE_SESSION_SCOPES: [&str; 13] = [
-    "chat",
-    "tasks",
-    "conversations",
-    "files",
-    "agents:paper",
-    "agents:translate",
-    "agents:memory",
-    "agents:browser",
-    "agents:search",
-    "agents:image",
-    "webhooks",
-    "capabilities",
-    "usage",
-];
 
 fn valid_email(email: &str) -> bool {
     if email.is_empty() || email.len() > 255 || email.chars().any(char::is_whitespace) {
@@ -1129,10 +1223,13 @@ fn valid_email(email: &str) -> bool {
 
 fn read_relay_config(routes: &NativeRoutes) -> Map<String, Value> {
     let relay_path = routes.config_dir().join("relay.json");
-    std::fs::read_to_string(relay_path)
+    read_json_file_bounded(&relay_path)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
         .unwrap_or_default()
 }
 
@@ -1144,22 +1241,6 @@ fn relay_bool_field(map: &Map<String, Value>, key: &str, default: bool) -> bool 
         Some(Value::Null) => false,
         _ => default,
     }
-}
-
-fn session_scopes(routes: &NativeRoutes) -> Vec<String> {
-    let mut scopes: Vec<String> = BASE_SESSION_SCOPES
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    if !model_relay_enabled(routes) {
-        scopes.retain(|s| s != "chat");
-        for extra in ["providers", "agents:run"] {
-            if !scopes.iter().any(|s| s == extra) {
-                scopes.push(extra.to_owned());
-            }
-        }
-    }
-    scopes
 }
 
 fn append_session_cookie(response: &mut Response<BoxBody>, headers: &HeaderMap, token: &str) {
@@ -1184,6 +1265,7 @@ fn append_session_cookie(response: &mut Response<BoxBody>, headers: &HeaderMap, 
 async fn mint_session_key_for_user(
     routes: &NativeRoutes,
     user_row: &Value,
+    password_record_digest: Option<String>,
 ) -> Result<(Value, String), RouteStorageError> {
     let user_obj = user_row.as_object().ok_or_else(|| {
         RouteStorageError::new(
@@ -1228,12 +1310,31 @@ async fn mint_session_key_for_user(
     let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
     let key_id = format!("k_{key_rand}");
     let secret_hash = sha256_hex(plaintext.as_bytes());
-    let scopes: Vec<Value> = if is_admin {
-        vec![Value::String(ADMIN_SCOPE.to_owned())]
-    } else {
-        let set: BTreeSet<String> = session_scopes(routes).into_iter().collect();
-        set.into_iter().map(Value::String).collect()
-    };
+    let model_relay = model_relay_enabled(routes);
+    let created_at = now_seconds();
+    if let Some(password_record_digest) = password_record_digest {
+        use tofu_contracts::password_session::PasswordSessionMint;
+        let request = PasswordSessionMint {
+            owner_user_id: owner_user_id as u64,
+            account_user_id: user_id.to_owned(),
+            password_record_digest,
+            role: role.to_owned(),
+            model_relay,
+            credential_id: key_id.clone(),
+            prefix,
+            secret_hash,
+            created_at,
+        };
+        let payload = crate::routes::envelopes::json_object_map(json!(request));
+        let row = routes
+            .command(
+                "credential.create",
+                payload,
+                Some(format!("credential.create:{key_id}")),
+            )
+            .await?;
+        return Ok((row, plaintext));
+    }
 
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
@@ -1246,10 +1347,13 @@ async fn mint_session_key_for_user(
     payload.insert("name".to_owned(), Value::String(format!("session:{email}")));
     payload.insert("prefix".to_owned(), Value::String(prefix));
     payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
-    payload.insert("scopes".to_owned(), Value::Array(scopes));
+    payload.insert(
+        "scopes".to_owned(),
+        json!(tofu_contracts::password_session::scopes(role, model_relay)),
+    );
     payload.insert("rate_limit_rpm".to_owned(), Value::from(60));
     payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
-    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
+    payload.insert("created_at".to_owned(), Value::from(created_at));
     payload.insert("expires_at".to_owned(), Value::Null);
     payload.insert(
         "metadata".to_owned(),
@@ -1272,6 +1376,7 @@ async fn create_tenant_user_record(
     password: &str,
     display_name: &str,
     role: &str,
+    actor: Option<AccountPatchActor>,
 ) -> Result<Value, Result<String, RouteStorageError>> {
     if !valid_email(email) {
         return Err(Ok(format!(
@@ -1283,7 +1388,7 @@ async fn create_tenant_user_record(
         return Err(Ok(format!("Invalid role: {}", py_single_quote_repr(role))));
     }
     let pw = password.to_owned();
-    let password_hash = tokio::task::spawn_blocking(move || hash_password_pbkdf2(&pw))
+    let password_hash = crate::spawn_blocking(move || hash_password_pbkdf2(&pw))
         .await
         .map_err(|e| {
             Err(RouteStorageError::new(
@@ -1323,7 +1428,11 @@ async fn create_tenant_user_record(
         Value::String(display_name.to_owned()),
     );
     payload.insert("role".to_owned(), Value::String(role.to_owned()));
-    payload.insert("metadata".to_owned(), Value::Object(Map::new()));
+    if let Some(actor) = actor {
+        payload.insert("actor".to_owned(), json!(actor));
+    } else {
+        payload.insert("metadata".to_owned(), Value::Object(Map::new()));
+    }
     payload.insert("created_at".to_owned(), Value::from(created_at));
 
     match routes
@@ -1347,9 +1456,33 @@ async fn handle_admin_create_user(
     method: &Method,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
     let instance = "/api/v4/users";
+    let actor = if routes.store.bound_sqlite_owner().is_some() {
+        let Some(actor) = principal else {
+            return v4_unauthorized(method, instance, request_id);
+        };
+        let Some(owner) = require_owner_id(principal) else {
+            return v4_unauthorized(method, instance, request_id);
+        };
+        if actor.via_open_mode || actor.tenant_id.is_some() {
+            return v4_forbidden(
+                method,
+                "Account creation requires an administrator in the supported tenant",
+                instance,
+                request_id,
+            );
+        }
+        Some(AccountPatchActor::Credential {
+            owner_user_id: owner as u64,
+            credential_id: actor.key_id.clone(),
+            tenant_id: String::new(),
+        })
+    } else {
+        None
+    };
     let parsed = match parse_json_body(
         body,
         headers,
@@ -1384,12 +1517,14 @@ async fn handle_admin_create_user(
             request_id,
         );
     }
-    let row = match create_tenant_user_record(routes, &email, &password, &display_name, &role).await
-    {
-        Ok(r) => r,
-        Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
-        Err(Err(err)) => return v4_storage_problem(method, &err, instance, request_id, false),
-    };
+    let row =
+        match create_tenant_user_record(routes, &email, &password, &display_name, &role, actor)
+            .await
+        {
+            Ok(r) => r,
+            Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
+            Err(Err(err)) => return v4_storage_problem(method, &err, instance, request_id, false),
+        };
     let projected = match user_payload(&row) {
         Ok(p) => p,
         Err(err) => return v4_storage_problem(method, &err, instance, request_id, false),
@@ -1402,6 +1537,107 @@ async fn handle_admin_create_user(
     )
 }
 
+fn request_is_cross_site(headers: &HeaderMap) -> bool {
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    browser_request_is_cross_site(headers, host)
+}
+
+async fn owner_session_response(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    request_id: &str,
+    email: &str,
+    display_name: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/users/login";
+    let (key, token) = match owner_auth::mint_session(routes, display_name).await {
+        Ok(pair) => pair,
+        Err(error) => return v4_storage_problem(method, &error, instance, request_id, false),
+    };
+    let mut response = v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "user": {
+                "id": "owner",
+                "email": email,
+                "display_name": display_name,
+                "role": "admin",
+            },
+            "token": token,
+            "key": key,
+        }),
+        request_id,
+    );
+    append_session_cookie(&mut response, headers, &token);
+    response
+}
+
+async fn handle_owner_setup(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/users/signup";
+    if request_is_cross_site(headers) {
+        return v4_forbidden(method, "Cross-site request refused", instance, request_id);
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["display_name", "email", "password"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let email = match require_str(&parsed, "email", Some(255)) {
+        Ok(value) => value.trim().to_ascii_lowercase(),
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    if !owner_auth::valid_email(&email) {
+        return v4_bad_request(method, "Invalid email address", instance, request_id);
+    }
+    let password = match require_str(&parsed, "password", Some(255)) {
+        Ok(value) => value,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    if let Some(problem) = owner_auth::password_problem(&password) {
+        return v4_bad_request(method, problem, instance, request_id);
+    }
+    let display_name = match optional_str(&parsed, "display_name", "Owner", Some(80)) {
+        Ok(value) => value,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let password_hash = match owner_auth::hash(&password).await {
+        Ok(value) => value,
+        Err(message) => return v4_internal_error(method, &message, instance, request_id),
+    };
+    match owner_auth::save(routes, &email, &password_hash).await {
+        Ok(_) => {}
+        Err(message) if message.contains("already configured") => {
+            return v4_conflict(
+                method,
+                "An owner account is already configured. Sign in instead.",
+                instance,
+                request_id,
+            )
+        }
+        Err(message) => return v4_internal_error(method, &message, instance, request_id),
+    }
+    let mut response =
+        owner_session_response(routes, method, headers, request_id, &email, &display_name).await;
+    *response.status_mut() = StatusCode::CREATED;
+    response
+}
+
 async fn handle_signup(
     routes: &NativeRoutes,
     method: &Method,
@@ -1412,6 +1648,14 @@ async fn handle_signup(
     let instance = "/api/v4/users/signup";
     let settings = read_relay_config(routes);
     if !relay_bool_field(&settings, "signup_enabled", false) {
+        // Personal first-run setup is the graphical path for an instance that
+        // has no tenant account. It closes permanently once `owner_auth.json`
+        // exists. A relay with signup enabled keeps the tenant flow below.
+        if matches!(owner_auth::state(routes), OwnerAuthState::Missing)
+            && owner_auth::setup_available(routes, headers)
+        {
+            return handle_owner_setup(routes, method, headers, body, request_id).await;
+        }
         return v4_forbidden(
             method,
             "Signup is disabled on this relay. Contact the operator for a redemption code or an invitation.",
@@ -1455,7 +1699,8 @@ async fn handle_signup(
         .filter(|r| USER_ROLES.contains(r))
         .unwrap_or("user");
 
-    let row = match create_tenant_user_record(routes, &email, &password, &display_name, role).await
+    let row = match create_tenant_user_record(routes, &email, &password, &display_name, role, None)
+        .await
     {
         Ok(r) => r,
         Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
@@ -1497,7 +1742,7 @@ async fn handle_signup(
                 .await;
         }
     }
-    let (key_row, token) = match mint_session_key_for_user(routes, &row).await {
+    let (key_row, token) = match mint_session_key_for_user(routes, &row, None).await {
         Ok(pair) => pair,
         Err(err) => return v4_storage_problem(method, &err, instance, request_id, false),
     };
@@ -1536,12 +1781,51 @@ async fn handle_login(
         Ok(val) => val,
         Err(detail) => return Some(v4_bad_request(method, &detail, instance, request_id)),
     };
+    if request_is_cross_site(headers) {
+        return Some(v4_forbidden(
+            method,
+            "Cross-site request refused",
+            instance,
+            request_id,
+        ));
+    }
+    if owner_auth::state(routes).configured() {
+        match owner_auth::check_login(routes, &email, &password).await {
+            OwnerLoginCheck::Ok => {
+                return Some(
+                    owner_session_response(routes, method, headers, request_id, &email, "Owner")
+                        .await,
+                )
+            }
+            OwnerLoginCheck::Mismatch => {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Invalid email or password",
+                    instance,
+                    request_id,
+                ))
+            }
+            OwnerLoginCheck::Invalid => {
+                return Some(v4_internal_error(
+                    method,
+                    "The owner password record is unreadable. Restore it from a backup or remove it to run first-run setup again.",
+                    instance,
+                    request_id,
+                ))
+            }
+            OwnerLoginCheck::NotConfigured | OwnerLoginCheck::NotOwner => {}
+        }
+    }
+    use tofu_contracts::password_session::AUTHENTICATION;
+    let sqlite_owner = routes.store.bound_sqlite_owner();
     let mut auth_payload = Map::new();
     auth_payload.insert("email".to_owned(), Value::String(email));
-    let material = match routes
-        .query("tenant.user.authentication", auth_payload)
-        .await
-    {
+    if let Some(owner) = sqlite_owner {
+        auth_payload.insert("user_id".to_owned(), json!(owner));
+    }
+    let material = match routes.query(AUTHENTICATION, auth_payload).await {
         Ok(Value::Null) => {
             return Some(v4_problem_with_code(
                 method,
@@ -1595,17 +1879,21 @@ async fn handle_login(
             request_id,
         ));
     }
-    if stored_hash.starts_with("bcrypt$") {
-        // Legacy bcrypt rows fall through cleanly to Python's bcrypt.checkpw.
-        return None;
-    }
+    let password_record_digest = sqlite_owner.map(|_| sha256_hex(stored_hash.as_bytes()));
     let pw_owned = password.clone();
     let hash_owned = stored_hash.to_owned();
-    let verified = tokio::task::spawn_blocking(move || {
-        verify_password_pbkdf2(&pw_owned, &hash_owned).unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false);
+    let verified = if let Some(legacy_hash) = hash_owned.strip_prefix("bcrypt$") {
+        let hash = legacy_hash.to_owned();
+        crate::spawn_blocking(move || bcrypt::verify(&pw_owned, &hash).unwrap_or(false))
+            .await
+            .unwrap_or(false)
+    } else {
+        crate::spawn_blocking(move || {
+            verify_password_pbkdf2(&pw_owned, &hash_owned).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    };
     if !verified {
         return Some(v4_problem_with_code(
             method,
@@ -1616,29 +1904,31 @@ async fn handle_login(
             request_id,
         ));
     }
-    let user_id = user_row
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let login_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
-    let mut rec_payload = Map::new();
-    rec_payload.insert("user_id".to_owned(), Value::String(user_id));
-    rec_payload.insert(
-        "last_login_at".to_owned(),
-        Value::from(now_seconds() as i64),
-    );
-    if let Err(err) = routes
-        .command(
-            "tenant.user.record_login",
-            rec_payload,
-            Some(format!("tenant.user.record_login:{login_suffix}")),
-        )
-        .await
-    {
-        return Some(v4_storage_problem(
-            method, &err, instance, request_id, false,
-        ));
+    if sqlite_owner.is_none() {
+        let user_id = user_row
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let login_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+        let mut rec_payload = Map::new();
+        rec_payload.insert("user_id".to_owned(), Value::String(user_id));
+        rec_payload.insert(
+            "last_login_at".to_owned(),
+            Value::from(now_seconds() as i64),
+        );
+        if let Err(err) = routes
+            .command(
+                "tenant.user.record_login",
+                rec_payload,
+                Some(format!("tenant.user.record_login:{login_suffix}")),
+            )
+            .await
+        {
+            return Some(v4_storage_problem(
+                method, &err, instance, request_id, false,
+            ));
+        }
     }
     let projected = match user_payload(user_row) {
         Ok(p) => p,
@@ -1648,14 +1938,25 @@ async fn handle_login(
             ))
         }
     };
-    let (key_row, token) = match mint_session_key_for_user(routes, user_row).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            return Some(v4_storage_problem(
-                method, &err, instance, request_id, false,
-            ))
-        }
-    };
+    let (key_row, token) =
+        match mint_session_key_for_user(routes, user_row, password_record_digest).await {
+            Ok((Value::Null, _)) if sqlite_owner.is_some() => {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Invalid email or password",
+                    instance,
+                    request_id,
+                ));
+            }
+            Ok(pair) => pair,
+            Err(err) => {
+                return Some(v4_storage_problem(
+                    method, &err, instance, request_id, false,
+                ))
+            }
+        };
     let mut response = v4_json_response(
         method,
         StatusCode::OK,
@@ -1694,5 +1995,351 @@ mod tests {
             Some("usr_123".to_owned())
         );
         assert_eq!(match_user_id_path("/api/v4/users/usr_123/keys"), None);
+    }
+
+    #[tokio::test]
+    async fn ui_language_post_at_revision_zero_skips_redundant_preread_and_handles_conflict() {
+        use crate::routes::ApiStoragePort;
+        use http_body_util::BodyExt as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct UiLangStore {
+            record: Mutex<Option<(i64, Value)>>,
+            get_calls: AtomicUsize,
+            put_calls: AtomicUsize,
+            put_expected_versions: Mutex<Vec<i64>>,
+            inject_conflict_lang: Mutex<Option<String>>,
+            did_inject: AtomicBool,
+        }
+
+        impl ApiStoragePort for UiLangStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.get" {
+                    self.get_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some((ver, val)) = self.record.lock().unwrap().clone() {
+                        return Ok(json!({ "version": ver, "value": val }));
+                    }
+                    return Ok(Value::Null);
+                }
+                Ok(Value::Null)
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.put" {
+                    self.put_calls.fetch_add(1, Ordering::SeqCst);
+                    let expected = payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1);
+                    self.put_expected_versions.lock().unwrap().push(expected);
+                    let mut rec = self.record.lock().unwrap();
+                    if !self.did_inject.swap(true, Ordering::SeqCst) {
+                        if let Some(winner) = self.inject_conflict_lang.lock().unwrap().take() {
+                            let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                            *rec = Some((1, json!({ "owner": owner, "language": winner })));
+                            return Err(RouteStorageError::new(
+                                "database_conflict",
+                                "concurrent insert",
+                                false,
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                    let cur = rec.as_ref().map(|(v, _)| *v).unwrap_or(0);
+                    if cur != expected {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version mismatch",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next = cur + 1;
+                    *rec = Some((next, payload.get("value").cloned().unwrap_or(Value::Null)));
+                    return Ok(json!({ "version": next }));
+                }
+                Ok(Value::Null)
+            }
+        }
+
+        let make_principal = |owner: i64| AuthContext {
+            key_id: "k".to_owned(),
+            name: "n".to_owned(),
+            scopes: BTreeSet::from(["conversations".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: format!("u{owner}"),
+            tenant_id: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let principal = make_principal(7);
+
+        // 1. Fresh POST (`revision == 0`): strictly 1 `record.get` before `record.put(expected_version: 0)`.
+        let store = Arc::new(UiLangStore {
+            record: Mutex::new(None),
+            get_calls: AtomicUsize::new(0),
+            put_calls: AtomicUsize::new(0),
+            put_expected_versions: Mutex::new(Vec::new()),
+            inject_conflict_lang: Mutex::new(None),
+            did_inject: AtomicBool::new(false),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let resp = handle_write_ui_language(
+            &routes,
+            &Method::POST,
+            &headers,
+            br#"{"expectedOwnerId":7,"language":"zh"}"#,
+            Some(&principal),
+            "req-post-init",
+            false,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            body["data"],
+            json!({ "language": "zh", "ownerId": 7, "revision": 1 })
+        );
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*store.put_expected_versions.lock().unwrap(), vec![0]);
+
+        // 2. Concurrent `database_conflict` on POST at `revision == 0` reads and returns winner.
+        let conflict_store = Arc::new(UiLangStore {
+            record: Mutex::new(None),
+            get_calls: AtomicUsize::new(0),
+            put_calls: AtomicUsize::new(0),
+            put_expected_versions: Mutex::new(Vec::new()),
+            inject_conflict_lang: Mutex::new(Some("en".to_owned())),
+            did_inject: AtomicBool::new(false),
+        });
+        let conflict_routes = NativeRoutes::with_store(conflict_store.clone());
+        let resp_conflict = handle_write_ui_language(
+            &conflict_routes,
+            &Method::POST,
+            &headers,
+            br#"{"expectedOwnerId":7,"language":"zh"}"#,
+            Some(&principal),
+            "req-post-conflict",
+            false,
+        )
+        .await;
+        assert_eq!(resp_conflict.status(), StatusCode::OK);
+        let body_conflict: Value = serde_json::from_slice(
+            &resp_conflict
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            body_conflict["data"],
+            json!({ "language": "en", "ownerId": 7, "revision": 1 })
+        );
+        assert_eq!(conflict_store.get_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(conflict_store.put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *conflict_store.put_expected_versions.lock().unwrap(),
+            vec![0]
+        );
+
+        // 3. PUT (`require_revision == true`) still validates expectedRevision and returns 409 on mismatch.
+        let resp_stale = handle_write_ui_language(
+            &routes,
+            &Method::PUT,
+            &headers,
+            br#"{"expectedOwnerId":7,"language":"en","expectedRevision":0}"#,
+            Some(&principal),
+            "req-put-stale",
+            true,
+        )
+        .await;
+        assert_eq!(resp_stale.status(), StatusCode::CONFLICT);
+    }
+
+    struct NoopRelayStore;
+
+    impl crate::routes::ApiStoragePort for NoopRelayStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[test]
+    fn relay_config_reads_reject_symlink_and_oversized_and_preserve_defaults() {
+        let env_unset = std::env::var_os("TOFU_RELAY_MODEL").is_none();
+        let make_routes = |dir: &std::path::Path| {
+            NativeRoutes::with_store(std::sync::Arc::new(NoopRelayStore)).with_data_dir(dir)
+        };
+
+        // Missing relay.json preserves empty config and default `true` for model relay.
+        let tmp_missing = tempfile::tempdir().unwrap();
+        let routes_missing = make_routes(tmp_missing.path());
+        assert!(read_relay_config(&routes_missing).is_empty());
+        if env_unset {
+            assert!(model_relay_enabled(&routes_missing));
+        }
+
+        // Normal regular relay.json is read faithfully.
+        let tmp_ok = tempfile::tempdir().unwrap();
+        let cfg_ok = tmp_ok.path().join("config");
+        std::fs::create_dir_all(&cfg_ok).unwrap();
+        std::fs::write(
+            cfg_ok.join("relay.json"),
+            r#"{"signup_enabled":true,"model_relay_enabled":false}"#,
+        )
+        .unwrap();
+        let routes_ok = make_routes(tmp_ok.path());
+        assert_eq!(
+            read_relay_config(&routes_ok).get("signup_enabled"),
+            Some(&Value::Bool(true))
+        );
+        if env_unset {
+            assert!(!model_relay_enabled(&routes_ok));
+        }
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) valid JSON is rejected.
+        let tmp_big = tempfile::tempdir().unwrap();
+        let cfg_big = tmp_big.path().join("config");
+        std::fs::create_dir_all(&cfg_big).unwrap();
+        let prefix = r#"{"signup_enabled":true,"model_relay_enabled":false,"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(cfg_big.join("relay.json"), format!("{prefix}{pad}{suffix}")).unwrap();
+        let routes_big = make_routes(tmp_big.path());
+        assert!(
+            read_relay_config(&routes_big).is_empty(),
+            "read_relay_config must reject oversized relay.json"
+        );
+        if env_unset {
+            assert!(
+                model_relay_enabled(&routes_big),
+                "model_relay_enabled must ignore oversized relay.json"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let tmp_link = tempfile::tempdir().unwrap();
+            let cfg_link = tmp_link.path().join("config");
+            std::fs::create_dir_all(&cfg_link).unwrap();
+            let target = tmp_link.path().join("outside-relay.json");
+            std::fs::write(
+                &target,
+                r#"{"signup_enabled":true,"model_relay_enabled":false}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&target, cfg_link.join("relay.json")).unwrap();
+            let routes_link = make_routes(tmp_link.path());
+            assert!(
+                read_relay_config(&routes_link).is_empty(),
+                "read_relay_config must reject symlinked relay.json"
+            );
+            if env_unset {
+                assert!(
+                    model_relay_enabled(&routes_link),
+                    "model_relay_enabled must ignore symlinked relay.json"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_config_reads_reject_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let fifo = cfg.join("relay.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(NoopRelayStore)).with_data_dir(tmp.path());
+        let env_unset = std::env::var_os("TOFU_RELAY_MODEL").is_none();
+
+        let (tx_cfg, rx_cfg) = std::sync::mpsc::channel();
+        let routes_cfg = std::sync::Arc::clone(&routes);
+        let handle_cfg = std::thread::spawn(move || {
+            let _ = tx_cfg.send(read_relay_config(&routes_cfg));
+        });
+        match rx_cfg.recv_timeout(Duration::from_secs(2)) {
+            Ok(map) => {
+                let _ = handle_cfg.join();
+                assert!(map.is_empty(), "FIFO relay.json must yield empty map");
+            }
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = handle_cfg.join();
+                panic!("read_relay_config blocked on FIFO");
+            }
+        }
+
+        if env_unset {
+            let (tx_en, rx_en) = std::sync::mpsc::channel();
+            let routes_en = std::sync::Arc::clone(&routes);
+            let handle_en = std::thread::spawn(move || {
+                let _ = tx_en.send(model_relay_enabled(&routes_en));
+            });
+            match rx_en.recv_timeout(Duration::from_secs(2)) {
+                Ok(enabled) => {
+                    let _ = handle_en.join();
+                    assert!(enabled, "FIFO relay.json must yield default true");
+                }
+                Err(_) => {
+                    let _ = open(
+                        &fifo,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = handle_en.join();
+                    panic!("model_relay_enabled blocked on FIFO");
+                }
+            }
+        }
     }
 }

@@ -1,8 +1,8 @@
-//! Strict dispatch argument translation, error envelopes, and client routing (`lib/browser/dispatch.py`).
+//! Strict dispatch argument translation, error envelopes, and client routing (`packages/tofu-browser/src`).
 
 use regex::Regex;
-use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use crate::error::BrowserError;
@@ -79,7 +79,7 @@ pub fn origin_relative_js_requires_explicit_tab(fn_name: &str, fn_args: &Value) 
     if map.get("tabId").is_some_and(|v| !v.is_null()) {
         return false;
     }
-    let code = val_to_str(map.get("code"));
+    let code = val_to_str(map.get("code").or_else(|| map.get("expression")));
     for m in FETCH_SLASH_RE.find_iter(&code) {
         // Negative lookahead `(?!/)`: next byte after matched `/` must NOT be `/`
         if code.as_bytes().get(m.end()) != Some(&b'/') {
@@ -238,34 +238,291 @@ pub fn validate_dispatch_owner(owner_user_id: &str) -> bool {
     crate::url_util::is_valid_positive_owner(owner_user_id)
 }
 
-#[allow(dead_code)]
-fn _keep_map_import(_: &Map<String, Value>) {}
+const WORKING_TAB_TOOLS: &[&str] = &[
+    "browser_read_page",
+    "browser_execute_js",
+    "browser_devtools",
+    "browser_click",
+    "browser_type",
+    "browser_press_key",
+    "browser_menu_click",
+    "browser_fill_form",
+    "browser_check",
+    "browser_select_option",
+    "browser_scroll",
+    "browser_screenshot",
+];
+
+pub fn is_working_tab_tool(fn_name: &str) -> bool {
+    WORKING_TAB_TOOLS.contains(&fn_name)
+}
+
+#[derive(Default)]
+pub struct StickyClientCache {
+    entries: Vec<(String, String)>,
+}
+
+impl StickyClientCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pick(&mut self, owner_user_id: &str, owned: &[Value], capacity: usize) -> String {
+        let owned_ids: HashSet<String> = owned
+            .iter()
+            .filter_map(|row| row.get("client_id").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .collect();
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == owner_user_id) {
+            let (k, cid) = self.entries.remove(pos);
+            if !cid.is_empty() && owned_ids.contains(&cid) {
+                self.entries.push((k, cid.clone()));
+                return cid;
+            }
+        }
+        let chosen = pick_most_recent_client(owned);
+        if !chosen.is_empty() {
+            self.entries
+                .push((owner_user_id.to_owned(), chosen.clone()));
+            let cap = capacity.max(1);
+            while self.entries.len() > cap {
+                self.entries.remove(0);
+            }
+        }
+        chosen
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        n
+    }
+}
+
+pub fn dispatch_error_spec(kind: &str) -> Value {
+    match kind {
+        "owner_required" => json!({
+            "code": "browser_owner_required", "retryable": false,
+            "message": "Browser tool requires an authenticated owner.",
+            "next_action": "Restore the authenticated task owner before using browser tools.",
+        }),
+        "explicit_tab_required" => json!({
+            "code": "browser_explicit_tab_required", "retryable": true,
+            "message": "browser_execute_js contains an origin-relative fetch, but tab_id was omitted. The server will not guess which page origin to use.",
+            "next_action": "Call browser_list_tabs, choose the intended site, and retry with explicit tab_id. For read-only extraction, use browser_research_page with the full URL.",
+        }),
+        "client_disconnected" => json!({
+            "code": "browser_client_disconnected", "retryable": true,
+            "message": "The selected browser client is not connected for this user at execution time.",
+            "next_action": "Report this connection blocker. Reconnect the selected device to this Tofu server with the same owner, then retry. An earlier connected snapshot is not current connection evidence; do not repeat calls until the connection changes or switch devices implicitly.",
+        }),
+        _ => json!({
+            "code": "browser_extension_disconnected", "retryable": true,
+            "message": "No browser extension is connected for this user at execution time.",
+            "next_action": "Report this connection blocker. Check the extension server URL and authentication, reconnect, then retry. An earlier connected snapshot is not current connection evidence; do not repeat calls until the connection changes.",
+        }),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_normalize_args() {
-        let out = normalize_browser_args(&json!({"tab_id": 7, "full_page": false})).unwrap();
+    fn normalize_args_translates_snake_case_and_rejects_camel_case_or_non_object() {
+        let out = normalize_browser_args(&json!({
+            "tab_id": 7,
+            "full_page": false,
+            "max_elements": 120,
+            "custom_flag": "keep",
+        }))
+        .unwrap();
         assert_eq!(out["tabId"], 7);
         assert_eq!(out["fullPage"], false);
-        assert!(normalize_browser_args(&json!({"tabId": 7})).is_err());
+        assert_eq!(out["maxElements"], 120);
+        assert_eq!(out["custom_flag"], "keep");
+        assert!(out.get("tab_id").is_none());
+
+        let camel_err = normalize_browser_args(&json!({"tabId": 7, "fullPage": true})).unwrap_err();
+        assert_eq!(camel_err.error_type, "ValueError");
+        assert_eq!(
+            camel_err.message,
+            "Browser tool arguments must use snake_case: fullPage, tabId"
+        );
+
+        let non_obj = normalize_browser_args(&json!(["bad"])).unwrap_err();
+        assert_eq!(non_obj.error_type, "ValueError");
+        assert_eq!(non_obj.message, "Browser tool arguments must be an object");
     }
 
     #[test]
-    fn test_origin_relative_fetch() {
-        assert!(origin_relative_js_requires_explicit_tab(
-            "browser_execute_js",
-            &json!({"code": "fetch('/api/items')"})
-        ));
+    fn origin_relative_fetch_detection_handles_quotes_protocol_relative_and_explicit_tab() {
+        for code in [
+            "fetch('/api/items')",
+            "FETCH(\"/v2/user\")",
+            "await fetch( `/graphql` )",
+        ] {
+            assert!(
+                origin_relative_js_requires_explicit_tab(
+                    "browser_execute_js",
+                    &json!({"code": code})
+                ),
+                "expected explicit tab requirement for {code}"
+            );
+            assert!(origin_relative_js_requires_explicit_tab(
+                "browser_execute_js",
+                &json!({"tabId": null, "code": code})
+            ));
+        }
         assert!(!origin_relative_js_requires_explicit_tab(
             "browser_execute_js",
             &json!({"code": "fetch('//cdn.example/a.js')"})
         ));
         assert!(!origin_relative_js_requires_explicit_tab(
             "browser_execute_js",
+            &json!({"code": "fetch('https://api.example.test/items')"})
+        ));
+        assert!(!origin_relative_js_requires_explicit_tab(
+            "browser_execute_js",
             &json!({"tabId": 1, "code": "fetch('/api/items')"})
         ));
+        assert!(!origin_relative_js_requires_explicit_tab(
+            "browser_read_page",
+            &json!({"code": "fetch('/api/items')"})
+        ));
+    }
+
+    #[test]
+    fn sticky_client_cache_picks_highest_last_poll_preserves_sticky_and_evicts_lru() {
+        let mut cache = StickyClientCache::new();
+        // Put the more recently polled client FIRST to prove selection uses `last_poll` rather than slice order.
+        let owned = vec![
+            json!({"client_id": "c-recent", "last_poll": 200.0}),
+            json!({"client_id": "c-older", "last_poll": 100.0}),
+        ];
+        assert_eq!(cache.pick("u1", &owned, 2), "c-recent");
+
+        // Sticky preference survives even if another client later polls more recently.
+        let updated = vec![
+            json!({"client_id": "c-recent", "last_poll": 200.0}),
+            json!({"client_id": "c-older", "last_poll": 300.0}),
+        ];
+        assert_eq!(cache.pick("u1", &updated, 2), "c-recent");
+
+        // When the sticky client disconnects, cache falls back to the most recent remaining client.
+        assert_eq!(cache.pick("u1", &updated[1..], 2), "c-older");
+
+        // Capacity cap evicts least-recently-used owner.
+        assert_eq!(cache.pick("u2", &owned, 2), "c-recent");
+        assert_eq!(cache.pick("u3", &owned, 2), "c-recent");
+        assert_eq!(cache.clear(), 2);
+        assert_eq!(cache.clear(), 0);
+    }
+
+    #[test]
+    fn route_unpinned_client_enforces_single_default_offline_and_ambiguous_policies() {
+        let single = vec![json!({"client_id": "dev-1", "name": "Laptop"})];
+        assert_eq!(
+            route_unpinned_client(&single, None),
+            json!({"client_id": "dev-1", "refusal": null})
+        );
+
+        let two = vec![
+            json!({"client_id": "dev-b", "name": "Work"}),
+            json!({"client_id": "dev-a", "name": ""}),
+        ];
+        assert_eq!(
+            route_unpinned_client(&two, Some("dev-b")),
+            json!({"client_id": "dev-b", "refusal": null})
+        );
+
+        let offline = route_unpinned_client(&two, Some("dev-missing"));
+        assert!(offline["client_id"].is_null());
+        assert_eq!(offline["refusal"]["code"], "device_offline");
+        assert_eq!(offline["refusal"]["retryable"], true);
+        let msg = offline["refusal"]["message"].as_str().unwrap();
+        assert!(msg.contains("dev-missing"), "{msg}");
+        assert!(msg.contains("Work (dev-b), dev-a (dev-a)"), "{msg}");
+
+        let ambiguous = route_unpinned_client(&two, None);
+        assert!(ambiguous["client_id"].is_null());
+        assert_eq!(ambiguous["refusal"]["code"], "device_ambiguous");
+        assert_eq!(ambiguous["refusal"]["retryable"], false);
+        assert!(ambiguous["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2 of your browsers are connected"));
+    }
+
+    #[test]
+    fn terminal_access_and_dispatch_error_specs_and_result_formatting() {
+        let js_write = terminal_access_error_spec(
+            "browser_write_authorization_required",
+            "ignored",
+            "app.test",
+            "browser_execute_js",
+            Some(&json!({"tabId": 12})),
+        );
+        assert_eq!(js_write["code"], "browser_write_authorization_required");
+        assert_eq!(js_write["retryable"], false);
+        assert!(js_write["message"]
+            .as_str()
+            .unwrap()
+            .contains("tab #12 on app.test"));
+
+        let generic_deny = terminal_access_error_spec(
+            "browser_access_denied",
+            "denied by policy",
+            "",
+            "browser_click",
+            None,
+        );
+        assert_eq!(generic_deny["message"], "denied by policy");
+        assert!(generic_deny["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("unknown-domain"));
+
+        assert_eq!(
+            dispatch_error_spec("owner_required")["code"],
+            "browser_owner_required"
+        );
+        assert_eq!(dispatch_error_spec("owner_required")["retryable"], false);
+        assert_eq!(
+            dispatch_error_spec("explicit_tab_required")["code"],
+            "browser_explicit_tab_required"
+        );
+        assert_eq!(
+            dispatch_error_spec("client_disconnected")["code"],
+            "browser_client_disconnected"
+        );
+        assert_eq!(
+            dispatch_error_spec("other")["code"],
+            "browser_extension_disconnected"
+        );
+
+        assert!(is_working_tab_tool("browser_click"));
+        assert!(!is_working_tab_tool("browser_list_tabs"));
+        assert!(validate_dispatch_owner("42"));
+        assert!(!validate_dispatch_owner("0"));
+
+        let ok_fmt = format_advanced_result(
+            "browser_fill_form",
+            &json!({"success": true, "steps_completed": 3, "details": {"filled": 2}}),
+            "\n[receipt]",
+        );
+        assert!(ok_fmt.starts_with("browser_fill_form succeeded (3 steps)\n"));
+        assert!(ok_fmt.contains("\"filled\": 2"));
+        assert!(ok_fmt.ends_with("\n[receipt]"));
+
+        let fail_fmt = format_advanced_result(
+            "browser_fill_form",
+            &json!({"success": false, "error": "selector missing", "steps_completed": 1}),
+            "",
+        );
+        assert_eq!(
+            fail_fmt,
+            "browser_fill_form failed: selector missing (completed 1 steps)"
+        );
     }
 }

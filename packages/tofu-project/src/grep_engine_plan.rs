@@ -1,5 +1,5 @@
 //! Pure-Rust grep record-line parser, safe-exclude injector, and GNU-to-rg
-//! fast-path translator (`lib/project_mod/grep_engine.py`).
+//! fast-path translator (`packages/tofu-project/src`).
 
 use regex::Regex;
 use std::path::Path;

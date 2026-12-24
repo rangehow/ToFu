@@ -14,6 +14,33 @@ fn prepared_rotation_publication(engine: &mut Engine) -> Box<PreparedRotationPub
 }
 
 #[test]
+fn sealed_prefix_finishes_immutable_files_before_reserving_control() {
+    let (vfs, mut engine) = initialized_simulated_engine();
+    engine.attach_rotation_driver();
+    engine.commit_transaction(b"old", &[b"old payload"]).unwrap();
+    let snapshot = generation_snapshot(&mut engine);
+    engine.commit_transaction(b"new", &[b"new payload"]).unwrap();
+    let outcome = encode_rotation_segments(&snapshot);
+    vfs.arm_fault(None).unwrap();
+    let publication = engine.prepare_rotation_publication(snapshot, outcome).unwrap();
+    let RotationPublication::Prepared(prepared) = publication else {
+        panic!("sealed rotation must prepare publication")
+    };
+    let result = publish_rotation_publication(&prepared);
+    let trace = vfs.trace().unwrap();
+    engine.finish_rotation_publication(prepared, result).unwrap();
+    assert_eq!(trace.iter().filter(|&&op| op == Operation::Write).count(), 1);
+    assert!(!trace.contains(&Operation::Rename));
+    assert!(!trace.contains(&Operation::SyncDirectory));
+    let image = Arc::new(vfs.fork_durable().unwrap());
+    let recovered = Engine::open_with_vfs(Path::new("/data"), image).unwrap();
+    assert_eq!(recovered.state.checkpoint_sequence, 1);
+    assert_eq!(recovered.state.durable_sequence, 2);
+    assert_eq!(recovered.read_block(BlockId::for_payload(b"old payload")).unwrap(), b"old payload");
+    assert_eq!(recovered.read_block(BlockId::for_payload(b"new payload")).unwrap(), b"new payload");
+}
+
+#[test]
 fn rotation_publication_preparation_has_no_io_and_preserves_newer_successor_state() {
     for normal in [false, true] {
         let (vfs, mut engine) = initialized_simulated_engine();
@@ -49,6 +76,7 @@ fn rotation_publication_preparation_has_no_io_and_preserves_newer_successor_stat
         engine
             .finish_rotation_publication(prepared, published)
             .unwrap();
+        assert_eq!(engine.state.generation, newest.generation + 1);
         assert_eq!(engine.state.durable_sequence, newest.durable_sequence);
         assert_eq!(engine.state.root_hash, newest.root_hash);
         assert_eq!(
@@ -87,21 +115,35 @@ fn rotation_publication_every_io_fault_keeps_acknowledged_predecessor_and_succes
     seed.crash().unwrap();
     let perform = |engine: &mut Engine, vfs: &DeterministicVfs| {
         engine.attach_rotation_driver();
-        let prepared = prepared_rotation_publication(engine);
+        let snapshot = generation_snapshot(engine);
         engine
             .commit_transaction(b"concurrent", &[b"new payload"])
             .unwrap();
         vfs.arm_fault(None).unwrap();
-        prepared
+        snapshot
+    };
+    // Include all immutable writes in the fault matrix even when their
+    // preparation finishes before the CONTROL lane is reserved.
+    let publish = |engine: &mut Engine, snapshot: Box<PreparedRotationCheckpoint>| -> io::Result<()> {
+        let outcome = encode_rotation_segments(&snapshot);
+        let prepared = match engine.prepare_rotation_publication(snapshot, outcome)? {
+            RotationPublication::Prepared(prepared) => prepared,
+            RotationPublication::Complete(_) => panic!("expected a sealed prefix"),
+        };
+        let outcome = publish_rotation_publication(&prepared);
+        let failed = outcome.is_err();
+        let result = engine.finish_rotation_publication(prepared, outcome);
+        if failed {
+            assert!(result.is_err());
+        }
+        result.map(|_| ())
     };
     let sample = Arc::new(seed.fork_durable().unwrap());
     let mut engine = Engine::open_with_vfs(Path::new("/data"), sample.clone()).unwrap();
-    let prepared = perform(&mut engine, &sample);
-    let outcome = publish_rotation_publication(&prepared);
+    let snapshot = perform(&mut engine, &sample);
+    publish(&mut engine, snapshot).unwrap();
     let trace = sample.trace().unwrap();
-    engine
-        .finish_rotation_publication(prepared, outcome)
-        .unwrap();
+    assert!(trace.contains(&Operation::Rename));
     let mut cases = 0;
     for (index, operation) in trace.iter().enumerate() {
         let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Other)];
@@ -117,22 +159,19 @@ fn rotation_publication_every_io_fault_keeps_acknowledged_predecessor_and_succes
         for action in actions {
             let vfs = Arc::new(seed.fork_durable().unwrap());
             let mut engine = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-            let prepared = perform(&mut engine, &vfs);
+            let snapshot = perform(&mut engine, &vfs);
             let occurrence = trace[..=index]
                 .iter()
                 .filter(|candidate| *candidate == operation)
                 .count();
             vfs.arm_operation_fault(*operation, occurrence, action)
                 .unwrap();
-            let outcome = publish_rotation_publication(&prepared);
-            let failed = outcome.is_err();
-            let result = engine.finish_rotation_publication(prepared, outcome);
+            let result = publish(&mut engine, snapshot);
             assert!(
                 vfs.operation_fault_fired().unwrap(),
                 "fault {index} {operation:?} must fire"
             );
-            if failed {
-                assert!(result.is_err());
+            if result.is_err() {
                 assert!(engine.is_restart_required());
             }
             std::mem::forget(engine);
@@ -172,8 +211,9 @@ fn measure_rotation_publication_overlap(unlocked: bool, delay_ms: u64) -> (f64, 
         None => tempfile::tempdir().unwrap(),
     };
     let (entered_sender, entered_receiver) = std::sync::mpsc::sync_channel(1);
+    let entered_sender = Arc::new(entered_sender);
     let gate = Arc::new(GenerationIoGate {
-        entered: entered_sender,
+        entered: Arc::downgrade(&entered_sender),
         armed: std::sync::atomic::AtomicBool::new(false),
         released: Mutex::new(false),
         wake: std::sync::Condvar::new(),
@@ -271,8 +311,9 @@ fn rotation_publication_real_control_fsync_does_not_block_foreground_ack() {
 fn history_publication_real_control_fsync_does_not_block_foreground_ack() {
     let directory = tempfile::tempdir().unwrap();
     let (entered_sender, entered_receiver) = std::sync::mpsc::sync_channel(1);
+    let entered_sender = Arc::new(entered_sender);
     let gate = Arc::new(GenerationIoGate {
-        entered: entered_sender,
+        entered: Arc::downgrade(&entered_sender),
         armed: std::sync::atomic::AtomicBool::new(false),
         released: Mutex::new(false),
         wake: std::sync::Condvar::new(),
@@ -292,16 +333,24 @@ fn history_publication_real_control_fsync_does_not_block_foreground_ack() {
     let prepared = engine.try_prepare_history_compaction(1).unwrap().unwrap();
     gate.armed.store(true, std::sync::atomic::Ordering::Release);
     let publisher = std::thread::spawn(move || {
+        // The gate only borrows the sender. Exiting before reaching CONTROL
+        // (including an unwind) closes the channel and wakes the test.
+        let _entered_sender = entered_sender;
         let outcome = encode_history_compaction(&prepared);
         (prepared, outcome)
     });
-    let entered = entered_receiver.recv_timeout(std::time::Duration::from_secs(5));
-    let foreground =
-        engine.commit_transaction(b"during history publish", &[b"live history-window bytes"]);
+    let foreground = entered_receiver.recv().is_ok().then(|| {
+        engine.commit_transaction(b"during history publish", &[b"live history-window bytes"])
+    });
     *gate.released.lock().unwrap() = true;
     gate.wake.notify_all();
     let (prepared, outcome) = publisher.join().unwrap();
-    entered.expect("history publication must pause in actual CONTROL sync");
+    let foreground = foreground.unwrap_or_else(|| {
+        panic!(
+            "history publication exited before actual CONTROL sync: {:?}",
+            outcome.as_ref().err()
+        )
+    });
     assert_eq!(foreground.unwrap().sequence, 3);
     engine.finish_history_compaction(prepared, outcome).unwrap();
     assert_eq!(engine.state.durable_sequence, 3);
@@ -1053,6 +1102,57 @@ fn a_rotation_handover_whose_wal_barrier_misses_the_deadline_is_abandoned_withou
     }
 }
 
+/// Sealing the active WAL detaches the shared `WalBarrier` from the already-
+/// synced predecessor before re-pointing that barrier at the empty successor.
+/// Off-mutex predecessor tail trimming must therefore return immediately without
+/// ever waiting on the successor's unsynced barrier (which previously deadlocked
+/// for the full 30s `MAX_BARRIER_WAIT` deadline).
+#[test]
+fn trimming_sealed_predecessor_wal_does_not_wait_on_successor_barrier() {
+    let (vfs, mut engine) = initialized_simulated_engine();
+    engine.attach_rotation_driver();
+    let barrier = crate::wal::WalBarrierShared::buffered_for_test(1024 * 1024);
+    engine.attach_wal_barrier(&barrier).unwrap();
+    engine
+        .commit_transaction(b"predecessor tx", &[b"predecessor payload"])
+        .unwrap();
+    barrier.sync_for_test(vfs.as_ref()).unwrap();
+
+    let mut prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
+        RotationCheckpointPreparation::Ready(prepared) => prepared,
+        _ => panic!("expected rotation checkpoint preparation to seal active WAL"),
+    };
+    assert_eq!(
+        engine.wal.len(),
+        0,
+        "barrier now tracks the empty successor WAL"
+    );
+
+    // Even with an immediately-expired barrier deadline and no driver syncing
+    // the successor WAL, trimming the already-synced sealed predecessor must
+    // succeed immediately instead of blocking on the successor's barrier.
+    let started = std::time::Instant::now();
+    {
+        let _expired = crate::wal::ExpiredPublicationCovers::on_this_thread();
+        prepared
+            .trim_sealed_predecessor_wal()
+            .expect("sealed predecessor tail trim must not wait on successor barrier");
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "sealed predecessor trim stalled: {:?}",
+        started.elapsed()
+    );
+
+    // The successor WAL still uses the shared barrier cleanly for new commits.
+    engine
+        .commit_transaction(b"successor tx", &[b"successor payload"])
+        .unwrap();
+    assert!(engine.wal.unsynced_bytes() > 0);
+    barrier.sync_for_test(vfs.as_ref()).unwrap();
+    assert_eq!(engine.wal.unsynced_bytes(), 0);
+}
+
 /// The publication rule itself: a synchronous CONTROL publication waits for
 /// the WAL barrier before its write. A caller that changed no engine state
 /// first (`ControlStaging::Unstaged`) abandons a missed deadline without
@@ -1209,4 +1309,59 @@ fn only_the_first_commit_in_a_spill_deferral_scope_may_defer() {
             "the inline spill left a carried block staged"
         );
     }
+}
+
+/// DB-4: rotation publication skips rewriting already-durable history manifest
+/// pages and publishes only newly created pages, preserving full reopen recovery.
+#[test]
+fn rotation_publication_skips_unchanged_history_manifest_pages() {
+    let (vfs, mut engine) = initialized_simulated_engine();
+    engine.attach_rotation_driver();
+    // Seed an existing history manifest first so `present_manifest_pages` is populated.
+    engine
+        .commit_transaction(b"rot-1", &[b"payload-1"])
+        .unwrap();
+    let prepared1 = prepared_rotation_publication(&mut engine);
+    assert!(prepared1.snapshot.as_ref().unwrap().present_manifest_pages.is_empty());
+    let outcome1 = publish_rotation_publication(&prepared1);
+    engine
+        .finish_rotation_publication(prepared1, outcome1)
+        .unwrap();
+    let first_manifest_id = engine
+        .state
+        .history_manifest_block_id
+        .expect("first rotation published manifest");
+    // Second rotation inherits `first_manifest_id` (and any paged leaves) in `present_manifest_pages`.
+    engine
+        .commit_transaction(b"rot-2", &[b"payload-2"])
+        .unwrap();
+    let prepared2 = prepared_rotation_publication(&mut engine);
+    assert!(
+        prepared2
+            .snapshot.as_ref().unwrap()
+            .present_manifest_pages
+            .contains(&first_manifest_id),
+        "rotation publication must track previously durable manifest pages"
+    );
+    let outcome2 = publish_rotation_publication(&prepared2);
+    engine
+        .finish_rotation_publication(prepared2, outcome2)
+        .unwrap();
+    engine.wal.sync_pending().unwrap();
+    std::mem::forget(engine);
+    vfs.crash().unwrap();
+    let reopened = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
+    assert_eq!(reopened.state.durable_sequence, 2);
+    assert_eq!(
+        reopened
+            .read_block(BlockId::for_payload(b"payload-1"))
+            .unwrap(),
+        b"payload-1"
+    );
+    assert_eq!(
+        reopened
+            .read_block(BlockId::for_payload(b"payload-2"))
+            .unwrap(),
+        b"payload-2"
+    );
 }

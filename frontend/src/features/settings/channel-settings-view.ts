@@ -18,6 +18,7 @@
  * opening tab's lifecycle scope, the `Api.credentials` list and the runtime
  * `closeSettings` / `loadConversation` bindings.
  */
+import { formatBytes as byteSize } from '../../core/format';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import type { LifecycleScope } from '../../lifecycle';
@@ -64,8 +65,9 @@ export interface OutboxCopy {
   empty: string;
   approve: string;
   discard: string;
+  retry?: string;
   state: (state: OutboxState) => string;
-  /** Channels with attachments (大象) name them; others never list any. */
+  /** Channels with attachments name them; others never list any. */
   attachments?: AttachmentCopy;
   /** A draft's approval code, which the owner's own chat message names to decide it (C11). */
   code?: (code: string) => string;
@@ -111,6 +113,7 @@ export interface AttachmentCopy {
 export interface OutboxDecisions {
   approve: (id: string) => Promise<unknown>;
   discard: (id: string) => Promise<unknown>;
+  retry?: (id: string) => Promise<unknown>;
 }
 
 type RuntimeBindings = { closeSettings?: () => void; loadConversation?: (id: string) => void };
@@ -341,12 +344,6 @@ export function staticCell(label: string, value: string): HTMLElement {
   return cell;
 }
 
-function byteSize(size: number): string {
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 /**
  * An item's attachments: each name, type and size with its delivery state; an
  * original image also shows its thumbnail, and a preview copy names its original.
@@ -428,6 +425,14 @@ export function outboxCard(items: OutboxItemView[], copy: OutboxCopy, view: Comm
         onClick: () => { void runCommand(view, approve, () => decide.approve(item.id)); },
       });
       actions.appendChild(approve);
+    }
+    if ((item.state === 'unknown' || item.state === 'failed') && copy.retry && decide.retry) {
+      const retryAction = decide.retry;
+      const retry = createButton({
+        label: copy.retry, variant: 'secondary', size: 'sm',
+        onClick: () => { void runCommand(view, retry, () => retryAction(item.id)); },
+      });
+      actions.appendChild(retry);
     }
     if (DISCARDABLE.has(item.state)) {
       const discard = createButton({

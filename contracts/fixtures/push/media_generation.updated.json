@@ -1,0 +1,11 @@
+{
+  "generationId": "s",
+  "modality": "s",
+  "modelId": "s",
+  "progressPercent": 1,
+  "providerId": "s",
+  "stageMessage": "s",
+  "status": "s",
+  "type": "media_generation.updated",
+  "updatedAtMs": 1
+}

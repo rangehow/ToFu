@@ -5,13 +5,9 @@
  * renderer owns the SVG wrapper; callers select a semantic name and never
  * inject path markup.
  *
- * Responsibility: render trusted, generic UI glyphs and welcome capability
- * pills without reading DOM, globals, or retained runtime state.
- * Entry points: `iconHtml`, `statusDotIconHtml`, `hasIcon`, and
- * `welcomePillsHtml`. Dependencies: the injected generated i18n translator.
+ * Responsibility: render trusted, generic UI glyphs.
+ * Entry points: `iconHtml`, `statusDotIconHtml`, and `hasIcon`.
  */
-
-import type { Translator } from './i18n';
 
 // Name → inner SVG markup (paths/circles/etc., no <svg> wrapper).
 const ICON_PATHS: Readonly<Record<string, string>> = {
@@ -48,6 +44,8 @@ const ICON_PATHS: Readonly<Record<string, string>> = {
     fileSheet: '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/>',
     fileCode: '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 12.5 8 15l2 2.5"/><path d="m14 12.5 2 2.5-2 2.5"/>',
     slides: '<path d="M2 3h20"/><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"/><path d="m7 21 5-5 5 5"/>',
+    film: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/>',
+    volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
     trash: '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
     eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
     info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
@@ -63,6 +61,7 @@ const ICON_PATHS: Readonly<Record<string, string>> = {
     upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
     refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 21v-5h5"/>',
     compass: '<path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/>',
+    globe: '<circle cx="12" cy="12" r="10"/><line x1="2" x2="22" y1="12" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
@@ -128,24 +127,4 @@ const ICON_PATHS: Readonly<Record<string, string>> = {
   /** Public capability probe for literal-callsite and feature-boundary checks. */
   export function hasIcon(name: string): boolean {
     return Object.prototype.hasOwnProperty.call(ICON_PATHS, name);
-  }
-
-  // Welcome-screen capability chips — icon + label. Shared by the three
-  // welcome render sites (index.html static markup and newChat()) so the pill
-  // set stays identical everywhere.
-  const WELCOME_PILLS = [
-    ['brain',    'welcome.extendedThinking'],
-    ['search',   'welcome.search'],
-    ['download', 'welcome.urlFetch'],
-    ['image',    'welcome.imageInput'],
-    ['zap',      'welcome.coPilot'],
-    ['compass',  'welcome.browser'],
-  ] as const;
-
-  /** Render the fixed welcome capability list through the injected translator. */
-  export function welcomePillsHtml(translate: Translator): string {
-    return WELCOME_PILLS.map(function (p) {
-      return '<span class="feature-pill">' + iconHtml(p[0], 13) +
-        '<span data-i18n="' + p[1] + '">' + translate(p[1]) + '</span></span>';
-    }).join('');
   }

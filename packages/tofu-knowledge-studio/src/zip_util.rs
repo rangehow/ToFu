@@ -7,12 +7,10 @@
 
 use flate2::read::DeflateDecoder;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-
-const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
-const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
-const EOCD_SIG: u32 = 0x0605_4b50;
-const ZIP64_EOCD_LOCATOR_SIG: u32 = 0x0706_4b50;
-const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+use tofu_bytes_util::zip::{
+    read_u16_le, read_u32_le, read_u64_le, CENTRAL_DIR_HEADER_SIG, EOCD_SIG, LOCAL_FILE_HEADER_SIG,
+    ZIP64_EOCD_LOCATOR_SIG, ZIP64_EOCD_SIG,
+};
 
 #[derive(Debug, Clone)]
 pub struct EocdInfo {
@@ -63,23 +61,6 @@ pub struct ZipReader<R: Read + Seek> {
     reader: R,
     pub eocd: EocdInfo,
     pub entries: Vec<ZipEntryInfo>,
-}
-
-fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
-    let s = data.get(off..off + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
-    let s = data.get(off..off + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
-    let s = data.get(off..off + 8)?;
-    Some(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
 }
 
 /// Inspect EOCD metadata directly from the tail of any `Read + Seek` source.
@@ -453,4 +434,423 @@ pub fn open_zip_slice(
     max_cd_bytes: Option<u64>,
 ) -> Result<ZipReader<Cursor<&[u8]>>, String> {
     ZipReader::open(Cursor::new(data), max_entries, max_cd_bytes)
+}
+
+#[cfg(test)]
+pub(crate) mod test_zip {
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use tofu_bytes_util::zip::{
+        CENTRAL_DIR_HEADER_SIG, EOCD_SIG, LOCAL_FILE_HEADER_SIG, ZIP64_EOCD_LOCATOR_SIG,
+        ZIP64_EOCD_SIG,
+    };
+
+    #[derive(Clone)]
+    pub(crate) struct SpecEntry<'a> {
+        pub name: &'a [u8],
+        pub payload: &'a [u8],
+        pub method: u16,
+        pub flags: u16,
+        pub external_attr: u32,
+        pub version_made_by: u16,
+        pub override_crc: Option<u32>,
+        pub override_uncomp_size: Option<u64>,
+        pub override_comp_payload: Option<Vec<u8>>,
+        pub use_zip64_extra: bool,
+    }
+
+    impl<'a> SpecEntry<'a> {
+        pub fn stored(name: &'a str, payload: &'a [u8]) -> Self {
+            Self {
+                name: name.as_bytes(),
+                payload,
+                method: 0,
+                flags: 0x0800,
+                external_attr: 0o100644 << 16,
+                version_made_by: (3 << 8) | 20,
+                override_crc: None,
+                override_uncomp_size: None,
+                override_comp_payload: None,
+                use_zip64_extra: false,
+            }
+        }
+
+        pub fn deflated(name: &'a str, payload: &'a [u8]) -> Self {
+            Self {
+                method: 8,
+                ..Self::stored(name, payload)
+            }
+        }
+
+        pub fn dir(name: &'a str) -> Self {
+            Self {
+                external_attr: 0o040755 << 16,
+                ..Self::stored(name, b"")
+            }
+        }
+    }
+
+    pub(crate) struct ZipBuildOptions<'a> {
+        pub comment: &'a [u8],
+        pub zip64_eocd: bool,
+        pub disk_number: u16,
+        pub cd_start_disk: u16,
+        pub override_disk_entries: Option<u16>,
+        pub override_total_entries: Option<u16>,
+        pub override_cd_size: Option<u32>,
+        pub override_cd_offset: Option<u32>,
+    }
+
+    impl Default for ZipBuildOptions<'_> {
+        fn default() -> Self {
+            Self {
+                comment: b"",
+                zip64_eocd: false,
+                disk_number: 0,
+                cd_start_disk: 0,
+                override_disk_entries: None,
+                override_total_entries: None,
+                override_cd_size: None,
+                override_cd_offset: None,
+            }
+        }
+    }
+
+    pub(crate) fn build_zip(entries: &[SpecEntry<'_>]) -> Vec<u8> {
+        build_zip_with_options(entries, &ZipBuildOptions::default())
+    }
+
+    pub(crate) fn build_zip_with_options(
+        entries: &[SpecEntry<'_>],
+        opts: &ZipBuildOptions<'_>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for entry in entries {
+            let local_offset = out.len() as u64;
+            let comp_bytes = if let Some(ref raw) = entry.override_comp_payload {
+                raw.clone()
+            } else if entry.method == 8 {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(entry.payload).expect("deflate write");
+                enc.finish().expect("deflate finish")
+            } else {
+                entry.payload.to_vec()
+            };
+            let crc = entry.override_crc.unwrap_or_else(|| {
+                let mut h = crc32fast::Hasher::new();
+                h.update(entry.payload);
+                h.finalize()
+            });
+            let comp_size = comp_bytes.len() as u64;
+            let uncomp_size = entry
+                .override_uncomp_size
+                .unwrap_or(entry.payload.len() as u64);
+
+            // Local file header
+            out.extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&entry.flags.to_le_bytes());
+            out.extend_from_slice(&entry.method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(comp_size.min(0xFFFF_FFFF) as u32).to_le_bytes());
+            out.extend_from_slice(&(uncomp_size.min(0xFFFF_FFFF) as u32).to_le_bytes());
+            out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(entry.name);
+            out.extend_from_slice(&comp_bytes);
+
+            // Central directory header
+            let mut extra = Vec::new();
+            let (cd_comp_u32, cd_uncomp_u32, cd_off_u32) = if entry.use_zip64_extra {
+                extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                extra.extend_from_slice(&24u16.to_le_bytes());
+                extra.extend_from_slice(&uncomp_size.to_le_bytes());
+                extra.extend_from_slice(&comp_size.to_le_bytes());
+                extra.extend_from_slice(&local_offset.to_le_bytes());
+                (0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+            } else {
+                (comp_size as u32, uncomp_size as u32, local_offset as u32)
+            };
+
+            cd.extend_from_slice(&CENTRAL_DIR_HEADER_SIG.to_le_bytes());
+            cd.extend_from_slice(&entry.version_made_by.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&entry.flags.to_le_bytes());
+            cd.extend_from_slice(&entry.method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&cd_comp_u32.to_le_bytes());
+            cd.extend_from_slice(&cd_uncomp_u32.to_le_bytes());
+            cd.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+            cd.extend_from_slice(&entry.external_attr.to_le_bytes());
+            cd.extend_from_slice(&cd_off_u32.to_le_bytes());
+            cd.extend_from_slice(entry.name);
+            cd.extend_from_slice(&extra);
+        }
+
+        let cd_offset = out.len() as u64;
+        let cd_size = cd.len() as u64;
+        out.extend_from_slice(&cd);
+
+        let total_entries = entries.len() as u64;
+        if opts.zip64_eocd {
+            let z64_eocd_offset = out.len() as u64;
+            // ZIP64 EOCD record (56 bytes)
+            out.extend_from_slice(&ZIP64_EOCD_SIG.to_le_bytes());
+            out.extend_from_slice(&44u64.to_le_bytes()); // size of remaining record
+            out.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u32.to_le_bytes()); // disk number
+            out.extend_from_slice(&0u32.to_le_bytes()); // cd start disk
+            out.extend_from_slice(&total_entries.to_le_bytes());
+            out.extend_from_slice(&total_entries.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+
+            // ZIP64 EOCD locator (20 bytes)
+            out.extend_from_slice(&ZIP64_EOCD_LOCATOR_SIG.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&z64_eocd_offset.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+        }
+
+        let eocd_entries_u16 = opts.override_total_entries.unwrap_or(if opts.zip64_eocd {
+            0xFFFF
+        } else {
+            entries.len() as u16
+        });
+        let eocd_disk_entries_u16 = opts.override_disk_entries.unwrap_or(eocd_entries_u16);
+        let eocd_cd_size_u32 = opts.override_cd_size.unwrap_or(if opts.zip64_eocd {
+            0xFFFF_FFFF
+        } else {
+            cd_size as u32
+        });
+        let eocd_cd_off_u32 = opts.override_cd_offset.unwrap_or(if opts.zip64_eocd {
+            0xFFFF_FFFF
+        } else {
+            cd_offset as u32
+        });
+
+        out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&opts.disk_number.to_le_bytes());
+        out.extend_from_slice(&opts.cd_start_disk.to_le_bytes());
+        out.extend_from_slice(&eocd_disk_entries_u16.to_le_bytes());
+        out.extend_from_slice(&eocd_entries_u16.to_le_bytes());
+        out.extend_from_slice(&eocd_cd_size_u32.to_le_bytes());
+        out.extend_from_slice(&eocd_cd_off_u32.to_le_bytes());
+        out.extend_from_slice(&(opts.comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(opts.comment);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_zip::{build_zip, build_zip_with_options, SpecEntry, ZipBuildOptions};
+    use super::*;
+
+    #[test]
+    fn valid_multi_entry_stored_and_deflated_archive_with_comment() {
+        let data = build_zip_with_options(
+            &[
+                SpecEntry::dir("docs/"),
+                SpecEntry::stored("docs/readme.txt", b"hello stored"),
+                SpecEntry::deflated(
+                    "docs/nested/report.txt",
+                    b"alpha beta gamma ".repeat(64).as_slice(),
+                ),
+            ],
+            &ZipBuildOptions {
+                comment: b"archive-comment-v1",
+                ..Default::default()
+            },
+        );
+        let mut reader = open_zip_slice(&data, Some(10), Some(4096)).expect("open valid zip");
+        assert!(!reader.eocd.is_zip64);
+        assert_eq!(reader.eocd.total_entries, 3);
+        assert_eq!(reader.eocd.comment_len, 18);
+        assert_eq!(reader.entries.len(), 3);
+        assert!(reader.entries[0].is_dir());
+        assert_eq!(reader.entries[0].unix_mode(), 0o040755);
+        assert_eq!(reader.entries[0].create_system, 3);
+        assert!(!reader.entries[1].is_dir());
+        assert!(!reader.entries[1].is_encrypted());
+        assert_eq!(reader.find_index("docs/readme.txt"), Some(1));
+        assert_eq!(reader.find_index("missing.txt"), None);
+        assert_eq!(
+            reader
+                .read_member_by_name("docs/readme.txt", Some(64))
+                .unwrap(),
+            Some(b"hello stored".to_vec())
+        );
+        assert_eq!(
+            reader
+                .read_member_by_name("docs/nested/report.txt", Some(4096))
+                .unwrap(),
+            Some(b"alpha beta gamma ".repeat(64))
+        );
+        assert_eq!(
+            reader.read_member_by_name("does-not-exist", None).unwrap(),
+            None
+        );
+        let oob = reader.read_entry_bytes(99, None).unwrap_err();
+        assert_eq!(oob, "ZIP entry index out of bounds");
+    }
+
+    #[test]
+    fn zip64_eocd_and_extra_field_0x0001_are_parsed_and_verified() {
+        let payload = b"zip64 member payload verified by crc32";
+        let mut entry = SpecEntry::deflated("big/data.bin", payload);
+        entry.use_zip64_extra = true;
+        let data = build_zip_with_options(
+            &[entry],
+            &ZipBuildOptions {
+                zip64_eocd: true,
+                ..Default::default()
+            },
+        );
+        let mut reader = open_zip_slice(&data, None, None).expect("open zip64");
+        assert!(reader.eocd.is_zip64);
+        assert_eq!(reader.eocd.total_entries_u16, 0xFFFF);
+        assert_eq!(reader.eocd.total_entries, 1);
+        assert_eq!(reader.entries[0].uncomp_size, payload.len() as u64);
+        assert_eq!(reader.entries[0].local_offset, 0);
+        let extracted = reader
+            .read_entry_bytes(0, Some(1024))
+            .expect("extract zip64 entry");
+        assert_eq!(extracted, payload);
+    }
+
+    #[test]
+    fn rejects_crc32_mismatch_for_stored_and_deflated_entries() {
+        let mut bad_stored = SpecEntry::stored("bad_stored.txt", b"authentic");
+        bad_stored.override_crc = Some(0xDEAD_BEEF);
+        let mut bad_deflated = SpecEntry::deflated("bad_deflated.txt", b"authentic deflated");
+        bad_deflated.override_crc = Some(0xCAFE_BABE);
+        let data = build_zip(&[bad_stored, bad_deflated]);
+
+        let mut reader = open_zip_slice(&data, None, None).expect("open zip");
+        let err_stored = reader.read_entry_bytes(0, None).unwrap_err();
+        assert_eq!(err_stored, "Bad CRC-32 for file 'bad_stored.txt'");
+        let err_deflated = reader.read_entry_bytes(1, None).unwrap_err();
+        assert_eq!(err_deflated, "Bad CRC-32 for file 'bad_deflated.txt'");
+    }
+
+    #[test]
+    fn rejects_encrypted_unsupported_method_corrupt_deflate_and_bad_local_header() {
+        let mut enc = SpecEntry::stored("secret.txt", b"cipher");
+        enc.flags |= 0x0001;
+        let mut unsupported = SpecEntry::stored("bzip.txt", b"data");
+        unsupported.method = 12;
+        let mut bad_deflate = SpecEntry::deflated("broken.txt", b"ignored");
+        bad_deflate.override_comp_payload = Some(vec![0xFF, 0x00, 0xAA, 0x55]);
+        let ok_entry = SpecEntry::stored("local_corrupt.txt", b"ok");
+        let mut data = build_zip(&[enc, unsupported, bad_deflate, ok_entry]);
+
+        let mut reader = open_zip_slice(&data, None, None).expect("open zip");
+        assert_eq!(
+            reader.read_entry_bytes(0, None).unwrap_err(),
+            "Encrypted ZIP entry not supported: secret.txt"
+        );
+        assert_eq!(
+            reader.read_entry_bytes(1, None).unwrap_err(),
+            "Unsupported ZIP compression method 12 for bzip.txt"
+        );
+        let err_deflate = reader.read_entry_bytes(2, None).unwrap_err();
+        assert!(
+            err_deflate.starts_with("Deflate decode failed for broken.txt:"),
+            "unexpected deflate error: {err_deflate}"
+        );
+
+        // Corrupt local file header signature for entry 3
+        let lfh_off = reader.entries[3].local_offset as usize;
+        data[lfh_off] = 0x00;
+        let mut reader2 = open_zip_slice(&data, None, None).expect("open zip with bad lfh");
+        assert_eq!(
+            reader2.read_entry_bytes(3, None).unwrap_err(),
+            "Invalid local header for local_corrupt.txt"
+        );
+    }
+
+    #[test]
+    fn enforces_open_limits_and_streaming_uncompressed_budget() {
+        let bomb_payload = vec![b'A'; 4096];
+        let data = build_zip(&[
+            SpecEntry::stored("a.txt", b"0123456789"),
+            SpecEntry::deflated("bomb.txt", &bomb_payload),
+        ]);
+
+        let err_entries = open_zip_slice(&data, Some(1), None)
+            .err()
+            .expect("must reject entry count above cap");
+        assert!(err_entries.contains("ZIP archive exceeds entry limit (2 > 1)"));
+
+        let err_cd = open_zip_slice(&data, None, Some(10))
+            .err()
+            .expect("must reject CD size above cap");
+        assert!(err_cd.contains("ZIP central directory exceeds byte limit"));
+
+        let mut reader = open_zip_slice(&data, None, None).expect("open zip");
+        let err_stored_cap = reader.read_entry_bytes(0, Some(5)).unwrap_err();
+        assert!(err_stored_cap.contains("ZIP entry a.txt exceeds byte budget"));
+        let err_deflate_cap = reader.read_entry_bytes(1, Some(128)).unwrap_err();
+        assert!(err_deflate_cap.contains("ZIP entry bomb.txt exceeds byte budget"));
+    }
+
+    #[test]
+    fn rejects_non_zip_truncated_and_corrupt_central_directory() {
+        assert_eq!(
+            open_zip_slice(b"short", None, None).err().as_deref(),
+            Some("File is not a zip file")
+        );
+        assert_eq!(
+            open_zip_slice(&[0u8; 64], None, None).err().as_deref(),
+            Some("File is not a zip file")
+        );
+
+        // Out-of-bounds CD offset
+        let bad_bounds = build_zip_with_options(
+            &[SpecEntry::stored("a.txt", b"x")],
+            &ZipBuildOptions {
+                override_cd_offset: Some(9999),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            open_zip_slice(&bad_bounds, None, None).err().as_deref(),
+            Some("Invalid central directory bounds")
+        );
+
+        // Claim more entries than CD bytes contain
+        let truncated_cd = build_zip_with_options(
+            &[SpecEntry::stored("a.txt", b"x")],
+            &ZipBuildOptions {
+                override_total_entries: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            open_zip_slice(&truncated_cd, None, None).err().as_deref(),
+            Some("Truncated central directory")
+        );
+
+        // Corrupt central directory entry signature
+        let mut bad_sig = build_zip(&[SpecEntry::stored("a.txt", b"x")]);
+        let cd_off = inspect_eocd(&mut Cursor::new(&bad_sig)).unwrap().cd_offset as usize;
+        bad_sig[cd_off] ^= 0xFF;
+        assert_eq!(
+            open_zip_slice(&bad_sig, None, None).err().as_deref(),
+            Some("Invalid central directory header signature")
+        );
+    }
 }

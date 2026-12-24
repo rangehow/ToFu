@@ -2,7 +2,7 @@
 /* Generated lazy retained runtime: diagnostics-presenters. Do not edit directly. */
 import { featureRegistry as runtimeScope } from '../feature-registry';
 import { createInspectorFeed } from '../features/inspector-feed';
-import { renderInspectorLoading, renderInspectorFailure, renderInspectorBack } from '../features/inspector-pane-view';
+import { renderInspectorLoading, renderInspectorFailure, renderInspectorBack, renderInspectorMetadataPane } from '../features/inspector-pane-view';
 import { createDiagnosticsMessageReconciler } from '../features/diagnostics-message-reconciliation';
 import { createInspectorSession } from '../features/inspector-session';
 import { createInspectorPayloads } from '../features/inspector-payloads';
@@ -14,6 +14,7 @@ import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
 import { createInspectorDisclosure, syncInspectorDisclosure } from '../features/diagnostics-message-disclosure';
 import { DISCLOSURE_CHEVRON_SVG } from '../ui/index';
+import { ensureTemplateMounted } from '../application-shell/template-mount';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('diagnostics-presenters runtime dependency is unavailable: Api');
@@ -38,10 +39,13 @@ if (typeof _safeClipboardWrite !== 'function') throw new Error('diagnostics-pres
    ═══════════════════════════════════════════════════════════════════ */
 
 function clearDebug() {
-  document.getElementById("debugContent").innerHTML = "";
-  document.getElementById("debugTitle").innerHTML = Icon('inbox', 14) + ' Messages';
   const p = document.getElementById("debugContent");
-  if (p) p._rawMessages = null;
+  if (p) {
+    p.innerHTML = "";
+    p._rawMessages = null;
+  }
+  const title = document.getElementById("debugTitle");
+  if (title) title.innerHTML = Icon('inbox', 14) + ' Messages';
 }
 /* ── Debug-panel helpers (pure) ────────────────────────────────────────
  * Shared between full + incremental render paths and the header
@@ -83,7 +87,7 @@ function _debugMsgTokens(msg) {
  *    handler in ui.js (most reliable, includes from→to chars).
  * 2. Content sniff — server-emitted ``messages_snapshot`` does NOT
  *    carry per-message metadata, so we recognize the placeholder
- *    pattern produced by lib/tasks_pkg/compaction.py. */
+ *    pattern produced by packages/tofu-tasks/src. */
 function _debugCompactionInfo(msg) {
   if (!msg) return null;
   if (msg._compactionLayer) {
@@ -1038,7 +1042,7 @@ const DebugPresentationState = Object.freeze({
  *
  * The drawer renders ONE flat message list for the whole conversation —
  * every message exactly once, from the server fold
- * (lib/tasks_pkg/request_inspector.get_conv_inspector_wire). Turn, agent
+ * (packages/tofu-tasks/src/request_inspector.get_conv_inspector_wire). Turn, agent
  * and rebuild sections render as dividers; the turn nav is a SCROLL
  * model (the conversation bar's turn-nav-label pattern): jumping never
  * switches or loads a view, it scrolls to the divider. The drill-down it
@@ -1057,7 +1061,8 @@ const _riSession = createInspectorSession({
   load: (convId) => _riFeed.load(convId, true),
   fingerprint: (convId) => _riStoreFingerprint(convId),
   subscribe: (convId, changed) => {
-    const store = convId && runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(convId);
+    if (!convId || !runtimeScope.ConversationTurnStore?.readRuntimeState?.(convId)) return null;
+    const store = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(convId);
     return store && typeof store.subscribe === 'function' ? store.subscribe(changed) : null;
   },
   failed: (error) => debugLog('[ri] refresh failed: ' + String(error), 'warn'),
@@ -1105,6 +1110,11 @@ const _riDetails = createInspectorDetails(_riSession, {
       { resetScroll: true, contextManifest: payload.contextManifest || [] });
     return true;
   },
+  metadata: (payload) => {
+    renderInspectorMetadataPane(_riEl('debugContent'), _riEl('debugTitle'), payload, t,
+      (time) => _riAbsTime(time));
+    return true;
+  },
   back: (pane) => _riShowFeedBackBar(pane),
   failed: (retry) => _riDetailFailed(retry),
   feed: () => _riFeed.render(),
@@ -1120,6 +1130,7 @@ const _riInline = createInspectorInline({
     return _riDetails.detached(taskId, roundNum, turn);
   },
   translate: (key) => t(key),
+  absoluteTime: (time) => _riAbsTime(time),
   render: (node, messages) => renderDebugBlocksInto(node, messages, null),
   characters: (message) => typeof _debugMsgChars === 'function' ? _debugMsgChars(message) : 0,
   expand: (node) => { if (typeof _debugOpenBlock === 'function') _debugOpenBlock(node); },
@@ -1153,6 +1164,7 @@ function toggleRequestInspector() {
 }
 
 function openRequestInspector() {
+  ensureTemplateMounted('riDrawer');
   _riSession.open(DebugShellState.activeConversationId || null);
   _riNavigation.open();
   DebugShellState.visible = true;

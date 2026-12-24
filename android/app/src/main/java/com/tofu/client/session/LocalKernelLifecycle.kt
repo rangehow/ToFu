@@ -26,10 +26,14 @@ object LocalKernelPolicy {
 
 /** What the running local kernel reports about its own activity; null = could not tell. */
 interface LocalKernelActivity {
-    /** A task is running (`GET /health/quiescence`). */
+    /**
+     * A task is running (`GET /health/quiescence`). `null` means the kernel could
+     * not tell — it has no engine to look at, or it answered a body this app
+     * cannot read as a measurement. `null` is never "idle".
+     */
     suspend fun runningWork(endpoint: LocalKernelEndpoint): Boolean?
 
-    /** At least one schedule is enabled (`GET /api/v1/scheduler/tasks`). */
+    /** At least one schedule is enabled (`GET /api/v4/scheduler/tasks`). */
     suspend fun enabledSchedule(endpoint: LocalKernelEndpoint): Boolean?
 }
 
@@ -47,9 +51,11 @@ interface LocalKernelActivity {
  * ([ServerLifecycle.START_POLL_INTERVAL_MS], also the cadence at which the
  * desktop supervisor polls the same `/health/quiescence` before a deferred
  * restart): it holds the partial wakelock while a task runs, and stops the
- * kernel once nothing runs and no schedule is enabled. Schedules are read when
- * that decision first comes up and again whenever a task has just finished
- * (a one-shot schedule may have been its trigger).
+ * kernel once nothing runs and no schedule is enabled. An answer the kernel
+ * cannot make (`null`) neither stops it nor releases the wakelock: the kernel
+ * stays, so the work it may be running keeps the CPU it needs. Schedules are
+ * read when that decision first comes up and again whenever a task has just
+ * finished (a one-shot schedule may have been its trigger).
  */
 class LocalKernelLifecycle(
     private val kernel: StateFlow<LocalKernelState>,
@@ -78,7 +84,9 @@ class LocalKernelLifecycle(
         var schedule: Boolean? = null
         while (true) {
             val work = activity.runningWork(ready.endpoint)
-            setHasRunningWork(work == true)
+            // Unknown is not idle: the kernel keeps running on an unknown answer
+            // (`LocalKernelPolicy`), so it keeps the wakelock too.
+            setHasRunningWork(work != false)
             if (!inputs.keepRunning && work == false) {
                 if (schedule == null || previousWork != false) schedule = activity.enabledSchedule(ready.endpoint)
                 if (!LocalKernelPolicy.keepRunning(inputs.keepRunning, inputs.inFront, inputs.appVisible, work, schedule)) {
@@ -96,14 +104,20 @@ class LocalKernelLifecycle(
 /**
  * [LocalKernelActivity] over the kernel's existing HTTP surface, as native
  * calls with `Authorization: Bearer <install secret>` (launch contract §6):
- * - `GET /health/quiescence` (`routes/common.py`): the process-wide running-
- *   task count, the same judge as the update-restart guard; a registry failure
- *   already answers busy (`quiet: false`);
- * - `GET /api/v1/scheduler/tasks` (`routes/api_v1/scheduler.py`): enabled
- *   scheduled tasks only.
- * Blocking I/O: [call] runs each request on its dispatcher. Bodies are read
- * with anchored regexes, as [ApiMetaGate] does (org.json is not on the pure
- * JVM test classpath).
+ * - `GET /health/quiescence`
+ *   (`packages/tofu-front-rs/host/src/routes/quiescence.rs`): the engine's live
+ *   attempt count. The body says which of the two it is — `"state":"measured"`
+ *   with `quiet`/`in_flight` a reading of the engine's registry, or
+ *   `"state":"unknown"` with `quiet: null` and the reason it could not look.
+ *   Only a measured answer decides anything. A kernel that predates `state`
+ *   answered the constant `"quiet":true` without reading anything, so its
+ *   `true` is not evidence (its `false` still is: a constant never claimed
+ *   work);
+ * - `GET /api/v4/scheduler/tasks`: enabled scheduled tasks only (v4
+ *   `{"data":{"tasks":[...]},"meta":{...}}` envelope, with fallback for direct
+ *   `{"tasks":[...]}`).
+ * Blocking I/O: [call] runs each request on its dispatcher. Bodies are parsed
+ * in pure Kotlin without `org.json` (not on the pure JVM test classpath).
  */
 class HttpLocalKernelActivity(
     private val http: OkHttpClient,
@@ -112,23 +126,11 @@ class HttpLocalKernelActivity(
 ) : LocalKernelActivity {
 
     override suspend fun runningWork(endpoint: LocalKernelEndpoint): Boolean? = call {
-        get(endpoint, "health/quiescence") { body ->
-            when (QUIET.find(body)?.groupValues?.get(1)) {
-                "true" -> false
-                "false" -> true
-                else -> null
-            }
-        }
+        get(endpoint, "health/quiescence") { body -> parseRunningWork(body) }
     }
 
     override suspend fun enabledSchedule(endpoint: LocalKernelEndpoint): Boolean? = call {
-        get(endpoint, "api/v1/scheduler/tasks") { body ->
-            when {
-                NO_TASKS.containsMatchIn(body) -> false
-                TASKS.containsMatchIn(body) -> true
-                else -> null
-            }
-        }
+        get(endpoint, "api/v4/scheduler/tasks", ::parseEnabledSchedule)
     }
 
     private fun get(endpoint: LocalKernelEndpoint, path: String, read: (String) -> Boolean?): Boolean? = try {
@@ -142,9 +144,146 @@ class HttpLocalKernelActivity(
         null // unreachable, or no secret to present: the kernel cannot tell, so nothing is decided on it
     }
 
-    private companion object {
-        val QUIET = Regex("\"quiet\"\\s*:\\s*(true|false)")
-        val NO_TASKS = Regex("\"tasks\"\\s*:\\s*\\[\\s*]")
-        val TASKS = Regex("\"tasks\"\\s*:\\s*\\[")
+    internal companion object {
+        private val STATE = Regex("\"state\"\\s*:\\s*\"(measured|unknown)\"")
+        private val QUIET = Regex("\"quiet\"\\s*:\\s*(true|false)")
+
+        /**
+         * Read `GET /health/quiescence` without `org.json`.
+         *
+         * `state` is the kernel's own word about what it did: `measured` means
+         * `quiet` is a reading of the engine's registry, `unknown` means the
+         * front door could not see the engine (no attached source, a dead or
+         * still booting execution host) and printed no boolean at all. Unknown
+         * is `null` here: neither idle nor busy.
+         *
+         * A body with no `state` comes from a kernel that answered the constant
+         * `{"quiet":true,"quiescent":true,"in_flight":0}` without reading the
+         * engine at all. Its `true` is therefore not evidence of an idle engine —
+         * but a constant never said `false`, so `quiet:false` still proves work.
+         */
+        fun parseRunningWork(body: String): Boolean? {
+            val quiet = when (QUIET.find(body)?.groupValues?.get(1)) {
+                "true" -> true
+                "false" -> false
+                else -> null
+            }
+            return when (STATE.find(body)?.groupValues?.get(1)) {
+                "measured" -> when (quiet) {
+                    true -> false
+                    false -> true
+                    null -> null // a measured answer without a verdict is not a verdict
+                }
+                "unknown" -> null
+                else -> when (quiet) {
+                    false -> true
+                    null -> null
+                    true -> null // the old front door's constant: no reading, no verdict
+                }
+            }
+        }
+
+        /**
+         * Parse `GET /api/v4/scheduler/tasks` (`{"data":{"tasks":[...]},"meta":{...}}`)
+         * as well as direct `{"tasks":[...]}` bodies without `org.json`, ignoring any
+         * `"tasks"` substrings inside string values or unrelated fields.
+         */
+        fun parseEnabledSchedule(body: String): Boolean? {
+            val start = skipWs(body, 0)
+            if (start >= body.length || body[start] != '{') return null
+            val dataStart = findObjectMemberValueStart(body, start, "data")
+            if (dataStart != null && dataStart < body.length && body[dataStart] == '{') {
+                val tasksInData = findObjectMemberValueStart(body, dataStart, "tasks")
+                if (tasksInData != null) return nonEmptyJsonArray(body, tasksInData)
+            }
+            val tasksAtRoot = findObjectMemberValueStart(body, start, "tasks")
+            if (tasksAtRoot != null) return nonEmptyJsonArray(body, tasksAtRoot)
+            return null
+        }
+
+        private fun skipWs(s: String, from: Int): Int {
+            var i = from
+            while (i < s.length && s[i] in " \t\r\n") i++
+            return i
+        }
+
+        private fun parseJsonStringEnd(s: String, quoteIdx: Int): Int {
+            var i = quoteIdx + 1
+            while (i < s.length) {
+                val ch = s[i]
+                if (ch == '\\') {
+                    i += 2
+                } else if (ch == '"') {
+                    return i + 1
+                } else {
+                    i++
+                }
+            }
+            return -1
+        }
+
+        private fun skipJsonValue(s: String, from: Int): Int {
+            var i = skipWs(s, from)
+            if (i >= s.length) return -1
+            return when (s[i]) {
+                '"' -> parseJsonStringEnd(s, i)
+                '{', '[' -> {
+                    var depth = 0
+                    while (i < s.length) {
+                        when (s[i]) {
+                            '"' -> {
+                                i = parseJsonStringEnd(s, i)
+                                if (i < 0) return -1
+                            }
+                            '{', '[' -> { depth++; i++ }
+                            '}', ']' -> {
+                                depth--; i++
+                                if (depth == 0) return i
+                            }
+                            else -> i++
+                        }
+                    }
+                    -1
+                }
+                else -> {
+                    val start = i
+                    while (i < s.length && s[i] !in ",}] \t\r\n") i++
+                    if (i == start) -1 else i
+                }
+            }
+        }
+
+        private fun findObjectMemberValueStart(s: String, openBrace: Int, targetKey: String): Int? {
+            var i = skipWs(s, openBrace + 1)
+            if (i < s.length && s[i] == '}') return null
+            while (i < s.length) {
+                if (s[i] != '"') return null
+                val keyEnd = parseJsonStringEnd(s, i)
+                if (keyEnd < 0) return null
+                val rawKey = s.substring(i + 1, keyEnd - 1)
+                val colon = skipWs(s, keyEnd)
+                if (colon >= s.length || s[colon] != ':') return null
+                val valStart = skipWs(s, colon + 1)
+                if (valStart >= s.length) return null
+                if (rawKey == targetKey) return valStart
+                val next = skipJsonValue(s, valStart)
+                if (next < 0) return null
+                val sep = skipWs(s, next)
+                if (sep >= s.length) return null
+                when (s[sep]) {
+                    ',' -> i = skipWs(s, sep + 1)
+                    '}' -> return null
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        private fun nonEmptyJsonArray(s: String, bracketIdx: Int): Boolean? {
+            if (bracketIdx >= s.length || s[bracketIdx] != '[') return null
+            val first = skipWs(s, bracketIdx + 1)
+            if (first >= s.length) return null
+            return s[first] != ']'
+        }
     }
 }

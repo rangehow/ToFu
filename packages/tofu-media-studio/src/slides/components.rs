@@ -1,5 +1,5 @@
 //! Semantic PPTD components expanded into editable native primitives
-//! (`lib/slides/components.py`).
+//! (`packages/tofu-media-studio/src`).
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -20,7 +20,7 @@ pub const COMPONENT_TYPES: [&str; 6] = [
 
 fn id_sanitize_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_-]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_-]+").expect("valid regex"))
 }
 
 fn parse_bounds(component: &Map<String, Value>) -> RpcResult<(f64, f64, f64, f64)> {
@@ -134,7 +134,13 @@ fn expand_metric(
     let support = compact_ws(&py_str_or_empty(component.get("support")), 500);
     let source = compact_ws(&py_str_or_empty(component.get("source")), 240);
     let value_height = height * 0.42;
-    let value_font_size = (height * 0.24).clamp(32.0, 80.0);
+    let char_span = value
+        .chars()
+        .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
+        .sum::<f64>()
+        .max(1.0);
+    let max_by_width = width / char_span;
+    let value_font_size = (height * 0.24).min(max_by_width).clamp(28.0, 80.0);
     let mut out = vec![
         make_text(
             format!("{cid}--value"),
@@ -379,12 +385,21 @@ fn expand_sequence(
         }
         out.push(make_text(
             format!("{prefix}-label"),
-            (
-                item_x + slot * 0.07,
-                y + height * if process { 0.18 } else { 0.02 },
-                slot * 0.78,
-                height * 0.20,
-            ),
+            if process {
+                (
+                    item_x + slot * 0.14,
+                    y + height * 0.10,
+                    slot * 0.66,
+                    height * 0.48,
+                )
+            } else {
+                (
+                    item_x + slot * 0.07,
+                    y + height * 0.02,
+                    slot * 0.78,
+                    height * 0.20,
+                )
+            },
             label,
             "$body",
             ("center", "middle"),
@@ -528,9 +543,133 @@ pub fn expand_page_components(page: &Value) -> RpcResult<Vec<Value>> {
             "timeline" => expand_sequence(component, &cid, bounds, false)?,
             "process" => expand_sequence(component, &cid, bounds, true)?,
             "code" => expand_code(component, &cid, bounds)?,
-            _ => unreachable!(),
+            other => {
+                return Err(RpcError::value_error(format!(
+                    "unsupported componentType: {other}"
+                )));
+            }
         };
         elements.extend(expanded);
     }
     Ok(elements)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_all_semantic_components_and_escapes_code_html() {
+        let page = json!({
+            "elements": [{
+                "elementId": "existing",
+                "elementType": "text",
+                "bounds": [40, 20, 400, 60],
+                "content": {"text": "Title"}
+            }],
+            "components": [
+                {
+                    "componentId": "kpi-1",
+                    "componentType": "metric",
+                    "bounds": [40, 100, 300, 180],
+                    "value": "94.2%",
+                    "label": "Accuracy",
+                    "support": "+3.1 pts vs baseline"
+                },
+                {
+                    "componentId": "q-1",
+                    "componentType": "quote",
+                    "bounds": [360, 100, 400, 180],
+                    "quote": "Simplicity scales.",
+                    "attribution": "Author 2025"
+                },
+                {
+                    "componentId": "cmp-1",
+                    "componentType": "comparison",
+                    "bounds": [40, 300, 600, 220],
+                    "left": {"heading": "Before", "points": ["Slow", "Dense"]},
+                    "right": {"heading": "After", "points": ["Fast", "Sparse"]}
+                },
+                {
+                    "componentId": "tl-1",
+                    "componentType": "timeline",
+                    "bounds": [40, 540, 600, 140],
+                    "items": [
+                        {"label": "2024", "detail": "Prototype"},
+                        {"label": "2025", "detail": "Release"}
+                    ]
+                },
+                {
+                    "componentId": "proc-1",
+                    "componentType": "process",
+                    "bounds": [660, 300, 560, 180],
+                    "items": [
+                        {"label": "Ingest", "detail": "Parse"},
+                        {"label": "Verify", "detail": "Check"}
+                    ]
+                },
+                {
+                    "componentId": "code-1",
+                    "componentType": "code",
+                    "bounds": [660, 500, 560, 180],
+                    "title": "Rust",
+                    "code": "if a < b && c > 0 {}"
+                }
+            ]
+        });
+        let expanded = expand_page_components(&page).unwrap();
+        assert_eq!(expanded[0]["elementId"], "existing");
+        assert!(expanded
+            .iter()
+            .any(|e| e["elementId"] == "kpi-1--value" && e["content"]["text"] == "94.2%"));
+        assert!(expanded.iter().any(|e| e["elementId"] == "q-1--quote"));
+        assert!(expanded.iter().any(|e| e["elementId"] == "tl-1--rail"));
+        assert!(expanded
+            .iter()
+            .any(|e| e["elementId"] == "proc-1--item-1-shape"));
+        let code_el = expanded
+            .iter()
+            .find(|e| e["elementId"] == "code-1--code")
+            .unwrap();
+        assert_eq!(
+            code_el["content"]["text"],
+            "if a &lt; b &amp;&amp; c &gt; 0 {}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_component_types_duplicate_ids_and_bad_bounds() {
+        let non_arr = expand_page_components(&json!({"components": "bad"})).unwrap_err();
+        assert_eq!(non_arr.error_type, "ValueError");
+        assert_eq!(non_arr.message, "page components must be an array");
+
+        let bad_type = expand_page_components(&json!({
+            "components": [{"componentId": "c1", "componentType": "carousel", "bounds": [0, 0, 100, 100]}]
+        }))
+        .unwrap_err();
+        assert_eq!(bad_type.error_type, "ValueError");
+        assert!(bad_type
+            .message
+            .contains("unsupported componentType 'carousel'"));
+
+        let dup_id = expand_page_components(&json!({
+            "components": [
+                {"componentId": "m1", "componentType": "metric", "bounds": [0, 0, 100, 100], "value": "1", "label": "A"},
+                {"componentId": "m1", "componentType": "metric", "bounds": [120, 0, 100, 100], "value": "2", "label": "B"}
+            ]
+        }))
+        .unwrap_err();
+        assert_eq!(dup_id.error_type, "ValueError");
+        assert!(dup_id.message.contains("unique componentId"));
+
+        let bad_bounds = expand_page_components(&json!({
+            "components": [{"componentId": "m1", "componentType": "metric", "bounds": [0, 0, -10, 50], "value": "1", "label": "A"}]
+        }))
+        .unwrap_err();
+        assert_eq!(bad_bounds.error_type, "ValueError");
+        assert_eq!(
+            bad_bounds.message,
+            "component bounds must be [x,y,w,h] positive numbers"
+        );
+    }
 }

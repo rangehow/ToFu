@@ -83,7 +83,7 @@ export function fixtureLive(snapshot: FixtureSnapshot, onChange: () => void, opt
   return {
     replies,
     ...(deliverables ? { deliverables } : {}),
-    hintDeliverable(conversationId) { for (const changed of hinted) changed(conversationId); },
+    hintDeliverable(conversationId) { for (const changed of [...hinted]) changed(conversationId); },
     confirmations,
     async confirmDefault(conversationId, guidanceId) {
       const fixture = questionTeam(conversationId);

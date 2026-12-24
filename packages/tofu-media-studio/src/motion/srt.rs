@@ -35,7 +35,9 @@ fn parts_to_seconds(h: &str, m: &str, s: &str, ms: &str) -> f64 {
     let hh: u64 = h.parse().unwrap_or(0);
     let mm: u64 = m.parse().unwrap_or(0);
     let ss: u64 = s.parse().unwrap_or(0);
-    (hh * 3600 + mm * 60 + ss) as f64 + (millis as f64) / 1000.0
+    // Accumulate whole milliseconds before converting to the public seconds representation.
+    let total_ms = (hh * 3600 + mm * 60 + ss) * 1000 + millis;
+    total_ms as f64 / 1000.0
 }
 
 pub fn parse_timestamp(ts: &str) -> Result<f64, RpcError> {
@@ -149,4 +151,47 @@ pub fn total_span(entries: &[Value]) -> (f64, f64) {
         .fold(f64::NEG_INFINITY, f64::max);
     let end = if last_end.is_finite() { last_end } else { 0.0 };
     (first_start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_format_timestamp_handle_precision_clamping_and_malformed_inputs() {
+        assert!((parse_timestamp("01:02:03,456").unwrap() - 3723.456).abs() < 1e-9);
+        // Dot separator and short fractional digits right-pad to milliseconds (`.5` -> 500ms).
+        assert!((parse_timestamp(" 0:00:04.5 ").unwrap() - 4.5).abs() < 1e-9);
+        assert!((parse_timestamp("00:00:04,05").unwrap() - 4.05).abs() < 1e-9);
+
+        assert_eq!(format_timestamp(-3.2), "00:00:00,000");
+        assert_eq!(format_timestamp(3723.456), "01:02:03,456");
+        assert_eq!(format_timestamp(59.9996), "00:01:00,000");
+
+        let err = parse_timestamp("not-a-time").unwrap_err();
+        assert_eq!(err.error_type, "ValueError");
+        assert_eq!(err.message, "invalid SRT timestamp: 'not-a-time'");
+    }
+
+    #[test]
+    fn parse_srt_handles_bom_crlf_reordering_and_counts_malformed_or_inverted_blocks() {
+        let srt = "\u{feff}2\r\n00:00:05,000 --> 00:00:08,500\r\nSecond cue\r\nline two\r\n\r\n\
+                   bad-block\r\nno timestamp here\r\n\r\n\
+                   3\r\n00:00:04,000 --> 00:00:04,000\r\nZero duration skipped\r\n\r\n\
+                   1\r\n00:00:01,250 --> 00:00:04,000\r\nFirst cue\r\n";
+        let (entries, skipped) = parse_srt(srt);
+        assert_eq!(skipped, 2);
+        assert_eq!(entries.len(), 2);
+        // Entries are sorted by start time and re-indexed sequentially from 1.
+        assert_eq!(entries[0].index, 1);
+        assert!((entries[0].start - 1.25).abs() < 1e-9);
+        assert_eq!(entries[0].text, "First cue");
+        assert_eq!(entries[1].index, 2);
+        assert!((entries[1].end - 8.5).abs() < 1e-9);
+        assert_eq!(entries[1].text, "Second cue line two");
+
+        let vals: Vec<Value> = entries.iter().map(SrtEntry::to_value).collect();
+        assert_eq!(total_span(&vals), (1.25, 8.5));
+        assert_eq!(total_span(&[]), (0.0, 0.0));
+    }
 }

@@ -6,6 +6,20 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["home", "nodes"],
+  "x-tofu-storage-records": {
+    "config": "resource_fabric_config",
+    "remote_access_config": "resource_fabric.remote_access.config.v1",
+    "colab_authorization": "resource_fabric.colab.authorization.v1",
+    "gdrive_authorization": "resource_fabric.gdrive.authorization.v1",
+    "hub_items": "resource_hub.items.v1",
+    "hub_credentials": "resource_hub.credentials.v1",
+    "charter": "resource_charter.v1",
+    "supply_health": "resource_supply_health.v1",
+    "change": "resource_fabric.change.v1",
+    "native_manifest": "desktop.resource_manifest.v1",
+    "ssh_observation": "resource_fabric.ssh_observation.v1",
+    "workspace_write": "resource_fabric.workspace_write.v1"
+  },
   "properties": {
     "home": {"$ref": "#/$defs/home"},
     "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}},
@@ -491,7 +505,9 @@
         "alias": {"type": "string", "minLength": 1, "maxLength": 128},
         "node_id": {"$ref": "#/$defs/nodeId"},
         "resource_id": {"$ref": "#/$defs/resourceId"},
-        "mode": {"$ref": "#/$defs/workspaceMode"}
+        "mode": {"$ref": "#/$defs/workspaceMode"},
+        "uri": {"type": "string", "format": "uri"},
+        "primary": {"type": "boolean"}
       }
     },
 
@@ -537,6 +553,36 @@
       }
     },
 
+    "networkResourceAccess": {
+      "enum": ["home_web_read", "paired_web_read", "home_command_tcp", "paired_tcp"]
+    },
+    "networkResourceProvider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "protocol", "online", "reachability", "access"],
+      "properties": {
+        "node_id": {"type": "string"},
+        "protocol": {"enum": ["http", "https", "tcp"]},
+        "online": {"type": "boolean"},
+        "reachability": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityState"},
+        "access": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/networkResourceAccess"}}
+      }
+    },
+    "networkResource": {
+      "type": "object",
+      "description": "An approved logical public web scope or named service. Providers carry observed route state and reviewed access for their protocol.",
+      "additionalProperties": false,
+      "required": ["id", "address", "name", "kind", "access", "follows_delegation"],
+      "properties": {
+        "id": {"type": "string"},
+        "address": {"type": "string", "format": "uri"},
+        "name": {"type": "string"},
+        "kind": {"enum": ["public_page", "public_site", "service"]},
+        "access": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/networkResourceAccess"}},
+        "follows_delegation": {"type": "boolean"},
+        "providers": {"type": "array", "items": {"$ref": "#/$defs/networkResourceProvider"}}
+      }
+    },
     "resourceCenter": {
       "type": "object",
       "additionalProperties": false,
@@ -547,7 +593,67 @@
         "workspaces": {"type": "array", "items": {"$ref": "#/$defs/workspaceSummary"}},
         "services": {"type": "array", "items": {"$ref": "#/$defs/serviceSummary"}},
         "reachability_matrix": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityMatrix"},
-        "network_exports": {"type": "array", "items": {"$ref": "#/$defs/sharedResourceSummary"}}
+        "network_exports": {"type": "array", "items": {"$ref": "#/$defs/sharedResourceSummary"}},
+        "network_resources": {"type": "array", "items": {"$ref": "#/$defs/networkResource"}},
+        "discovered": {"$ref": "#/$defs/discoveredResources"},
+        "delegated_public_web": {
+          "type": "array",
+          "description": "Reviewed public web scopes served by current and future providers that delegate public web access to this Home.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["target", "paired_nodes"],
+            "properties": {
+              "target": {"type": "string", "minLength": 1, "maxLength": 512},
+              "paired_nodes": {"type": "boolean"},
+              "from_site": {"type": "boolean", "description": "The exact page is served through the provider's site scope."}
+            }
+          }
+        }
+      }
+    },
+    "discoveredResources": {
+      "type": "object",
+      "description": "Current paired-node workspace and named service declarations. The identities start a review and convey no grant or physical endpoint.",
+      "additionalProperties": false,
+      "properties": {
+        "workspaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["node_id", "directory_id", "name"],
+            "additionalProperties": false,
+            "properties": {
+              "node_id": {"$ref": "#/$defs/nodeId"},
+              "directory_id": {"$ref": "#/$defs/resourceId"},
+              "name": {"type": "string"}
+            }
+          }
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "address", "providers"],
+            "additionalProperties": false,
+            "properties": {
+              "id": {"type": "string"},
+              "address": {"type": "string", "format": "uri"},
+              "providers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["node_id", "protocol"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "node_id": {"$ref": "#/$defs/nodeId"},
+                    "protocol": {"enum": ["http", "https", "tcp"]}
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

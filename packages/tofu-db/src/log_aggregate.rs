@@ -74,15 +74,6 @@ fn document_key(transaction: &AuthorityTransaction, fingerprint: &str) -> io::Re
     )
 }
 
-fn document_range(transaction: &AuthorityTransaction) -> io::Result<(EntityKey, EntityKey)> {
-    EntityKey::prefix_range(
-        transaction.tenant_id(),
-        transaction.owner_user_id(),
-        LOG_AGGREGATE_DOCUMENT_NAMESPACE,
-        b"",
-    )
-}
-
 fn sweep_index_key(
     transaction: &AuthorityTransaction,
     last_seen: u64,
@@ -108,17 +99,6 @@ fn sweep_index_range(transaction: &AuthorityTransaction) -> io::Result<(EntityKe
     )
 }
 
-fn next_document_key(transaction: &AuthorityTransaction, raw: &[u8]) -> io::Result<EntityKey> {
-    let mut successor = raw.to_vec();
-    successor.push(0);
-    EntityKey::new(
-        transaction.tenant_id(),
-        transaction.owner_user_id(),
-        LOG_AGGREGATE_DOCUMENT_NAMESPACE,
-        &successor,
-    )
-}
-
 fn sequence_key(transaction: &AuthorityTransaction) -> io::Result<EntityKey> {
     EntityKey::new(
         transaction.tenant_id(),
@@ -134,8 +114,12 @@ fn read_sequence(
 ) -> io::Result<u64> {
     match database.entity_get(transaction, &sequence_key(transaction)?)? {
         None => Ok(0),
-        Some(raw) if raw.len() == 8 => Ok(u64::from_le_bytes(raw.try_into().unwrap())),
-        Some(_) => Err(invalid_data("log-aggregate sequence is malformed")),
+        Some(raw) => {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("log-aggregate sequence is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -348,7 +332,10 @@ pub(crate) fn flush(
             if key_bytes.len() < 9 {
                 return Err(invalid_data("log-aggregate sweep index key is malformed"));
             }
-            let last_seen = u64::from_be_bytes(key_bytes[..8].try_into().unwrap());
+            let last_seen_bytes: [u8; 8] = key_bytes[..8]
+                .try_into()
+                .map_err(|_| invalid_data("log-aggregate sweep index key is malformed"))?;
+            let last_seen = u64::from_be_bytes(last_seen_bytes);
             if last_seen >= cutoff {
                 break;
             }
@@ -398,27 +385,31 @@ pub(crate) fn query(
     {
         return Err(invalid_input("invalid log-aggregate query"));
     }
-    let (mut cursor, end) = document_range(transaction)?;
+    let (start, mut page_end) = sweep_index_range(transaction)?;
     let mut matches = Vec::new();
     let mut scanned = 0_usize;
-    loop {
-        let page_size = (MAX_LOG_AGGREGATE_SCAN_ROWS + 1 - scanned)
+    // Scan newest-first via the `(last_seen_be, fingerprint)` sweep index and
+    // stop cleanly at `MAX_LOG_AGGREGATE_SCAN_ROWS` so accumulating >4096 rows
+    // never permanently bricks `log_aggregate.query` with
+    // `database_resource_exhausted`.
+    while scanned < MAX_LOG_AGGREGATE_SCAN_ROWS {
+        let page_size = (MAX_LOG_AGGREGATE_SCAN_ROWS - scanned)
             .min(crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS);
-        let page = database.entity_scan(transaction, &cursor, &end, page_size)?;
+        let page = database.entity_scan_reverse(transaction, &start, &page_end, page_size)?;
         if page.is_empty() {
             break;
         }
-        for (key, _) in &page {
-            scanned += 1;
-            if scanned > MAX_LOG_AGGREGATE_SCAN_ROWS {
-                return Err(crate::resource_exhaustion::domain_bound(
-                    "log-aggregate scan exceeds its bound",
-                ));
+        let fetched = page.len();
+        for (index_key, _) in &page {
+            let key_bytes = index_key.key_bytes();
+            if key_bytes.len() < 9 {
+                return Err(invalid_data("log-aggregate sweep index key is malformed"));
             }
-            let fingerprint = std::str::from_utf8(key.key_bytes())
-                .map_err(|_| invalid_data("log-aggregate fingerprint key is malformed"))?;
+            let fingerprint = std::str::from_utf8(&key_bytes[8..])
+                .map_err(|_| invalid_data("log-aggregate sweep index key is malformed"))?;
             let document = get_document(database, transaction, fingerprint)?
                 .ok_or_else(|| invalid_data("log-aggregate document disappeared"))?;
+            scanned += 1;
             if (!level.is_empty() && document.level != level)
                 || !simple_folded_contains(&document.template, q)
             {
@@ -426,10 +417,13 @@ pub(crate) fn query(
             }
             matches.push(document);
         }
-        if page.len() < page_size {
+        if fetched < page_size || scanned >= MAX_LOG_AGGREGATE_SCAN_ROWS {
             break;
         }
-        cursor = next_document_key(transaction, page.last().unwrap().0.key_bytes())?;
+        let Some((last_key, _)) = page.last() else {
+            break;
+        };
+        page_end = last_key.clone();
     }
     let total_rows = matches.len() as u64;
     let total_events = matches.iter().fold(0_u64, |total, document| {
@@ -523,8 +517,204 @@ mod tests {
 
     #[test]
     fn query_sort_variants_cover_the_legacy_orders() {
-        assert_eq!(QuerySort::Count, QuerySort::Count);
-        assert_ne!(QuerySort::Count, QuerySort::LastSeen);
-        assert_ne!(QuerySort::Level, QuerySort::Count);
+        use super::{flush, query, AuthorityDatabase, FlushRow};
+        use serde_json::Value;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let rows = vec![
+            // sequence 0: ERROR, count=10, last_seen=300
+            FlushRow {
+                fingerprint: "fp-err-early".to_owned(),
+                level: "ERROR".to_owned(),
+                logger: "storage".to_owned(),
+                template: "Disk FULL on volume".to_owned(),
+                sample: "Disk FULL on /data".to_owned(),
+                count: 10,
+                first_seen: 100,
+                last_seen: 300,
+            },
+            // sequence 1: ERROR, tied count=10, tied last_seen=300 (must sort after seq 0)
+            FlushRow {
+                fingerprint: "fp-err-tie".to_owned(),
+                level: "ERROR".to_owned(),
+                logger: "storage".to_owned(),
+                template: "Disk full on wal".to_owned(),
+                sample: "Disk full on wal-1".to_owned(),
+                count: 10,
+                first_seen: 110,
+                last_seen: 300,
+            },
+            // sequence 2: WARNING, tied count=10, newer last_seen=500 (must beat seq 0/1 in Count & LastSeen)
+            FlushRow {
+                fingerprint: "fp-warn-new".to_owned(),
+                level: "WARNING".to_owned(),
+                logger: "net".to_owned(),
+                template: "Slow peer response".to_owned(),
+                sample: "Slow peer response 12s".to_owned(),
+                count: 10,
+                first_seen: 200,
+                last_seen: 500,
+            },
+            // sequence 3: CRITICAL, highest count=25, oldest last_seen=150
+            FlushRow {
+                fingerprint: "fp-crit-top".to_owned(),
+                level: "CRITICAL".to_owned(),
+                logger: "kernel".to_owned(),
+                template: "Corruption detected".to_owned(),
+                sample: "Corruption detected #1".to_owned(),
+                count: 25,
+                first_seen: 50,
+                last_seen: 150,
+            },
+            // sequence 4: ERROR, lower count=3, newest last_seen=700
+            FlushRow {
+                fingerprint: "fp-err-latest".to_owned(),
+                level: "ERROR".to_owned(),
+                logger: "auth".to_owned(),
+                template: "Token expired".to_owned(),
+                sample: "Token expired for user".to_owned(),
+                count: 3,
+                first_seen: 650,
+                last_seen: 700,
+            },
+        ];
+
+        let mut tx = database.begin(7, 11).unwrap();
+        let flushed: Value =
+            serde_json::from_slice(&flush(&database, &mut tx, &rows, None, 1_000).unwrap())
+                .unwrap();
+        database.commit(tx).unwrap();
+        assert_eq!(flushed["flushed"], 5);
+        assert_eq!(flushed["swept"], 0);
+
+        let run_query = |level: &str, q: &str, sort: QuerySort, limit: usize| -> Value {
+            let mut tx = database.begin(7, 11).unwrap();
+            let raw = query(&database, &mut tx, level, q, sort, limit).unwrap();
+            serde_json::from_slice(&raw).unwrap()
+        };
+        let fingerprints = |response: &Value| -> Vec<String> {
+            response["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["fingerprint"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // Count: count DESC, last_seen DESC, sequence ASC.
+        let by_count = run_query("", "", QuerySort::Count, 10);
+        assert_eq!(by_count["total_rows"], 5);
+        assert_eq!(by_count["total_events"], 58);
+        assert_eq!(
+            fingerprints(&by_count),
+            vec![
+                "fp-crit-top",
+                "fp-warn-new",
+                "fp-err-early",
+                "fp-err-tie",
+                "fp-err-latest",
+            ]
+        );
+
+        // LastSeen: last_seen DESC, sequence ASC.
+        let by_last_seen = run_query("", "", QuerySort::LastSeen, 10);
+        assert_eq!(
+            fingerprints(&by_last_seen),
+            vec![
+                "fp-err-latest",
+                "fp-warn-new",
+                "fp-err-early",
+                "fp-err-tie",
+                "fp-crit-top",
+            ]
+        );
+
+        // Level: level ASC ("CRITICAL" < "ERROR" < "WARNING"), count DESC, sequence ASC.
+        let by_level = run_query("", "", QuerySort::Level, 10);
+        assert_eq!(
+            fingerprints(&by_level),
+            vec![
+                "fp-crit-top",
+                "fp-err-early",
+                "fp-err-tie",
+                "fp-err-latest",
+                "fp-warn-new",
+            ]
+        );
+
+        // Filtering by level and case-folded template, plus limit preserving totals.
+        let filtered = run_query("ERROR", "disk full", QuerySort::Count, 1);
+        assert_eq!(filtered["total_rows"], 2);
+        assert_eq!(filtered["total_events"], 20);
+        assert_eq!(fingerprints(&filtered), vec!["fp-err-early"]);
+    }
+
+    #[test]
+    fn query_stays_bounded_newest_first_when_rows_exceed_scan_limit() {
+        use super::{
+            flush, query, AuthorityDatabase, FlushRow, MAX_LOG_AGGREGATE_FLUSH_BATCH,
+            MAX_LOG_AGGREGATE_SCAN_ROWS,
+        };
+        use serde_json::Value;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let overflow_count = 64_usize;
+        let total = MAX_LOG_AGGREGATE_SCAN_ROWS + overflow_count;
+
+        let mut inserted = 0_usize;
+        while inserted < total {
+            let batch_end = (inserted + MAX_LOG_AGGREGATE_FLUSH_BATCH).min(total);
+            let rows: Vec<FlushRow> = (inserted..batch_end)
+                .map(|i| FlushRow {
+                    fingerprint: format!("fp-{i:05}"),
+                    level: if i % 2 == 0 {
+                        "ERROR".to_owned()
+                    } else {
+                        "WARNING".to_owned()
+                    },
+                    logger: "runtime".to_owned(),
+                    template: format!("event template {i}"),
+                    sample: format!("event sample {i}"),
+                    count: 1,
+                    first_seen: 1_000 + i as u64,
+                    last_seen: 1_000 + i as u64,
+                })
+                .collect();
+            let mut tx = database.begin(7, 11).unwrap();
+            flush(&database, &mut tx, &rows, None, 100_000).unwrap();
+            database.commit(tx).unwrap();
+            inserted = batch_end;
+        }
+
+        let mut tx = database.begin(7, 11).unwrap();
+        let raw = query(&database, &mut tx, "", "", QuerySort::LastSeen, 5)
+            .expect("log_aggregate.query must not brick when >4096 rows exist");
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["total_rows"], MAX_LOG_AGGREGATE_SCAN_ROWS as u64);
+        assert_eq!(parsed["total_events"], MAX_LOG_AGGREGATE_SCAN_ROWS as u64);
+        let items = parsed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        // Must surface the newest rows (highest last_seen) first.
+        assert_eq!(items[0]["fingerprint"], format!("fp-{:05}", total - 1));
+        assert_eq!(items[4]["fingerprint"], format!("fp-{:05}", total - 5));
+
+        // Filtering over the bounded newest window still works cleanly.
+        let mut tx = database.begin(7, 11).unwrap();
+        let raw_filtered = query(
+            &database,
+            &mut tx,
+            "ERROR",
+            "template",
+            QuerySort::Count,
+            10,
+        )
+        .expect("filtered query must also succeed above scan bound");
+        let filtered: Value = serde_json::from_slice(&raw_filtered).unwrap();
+        assert_eq!(
+            filtered["total_rows"],
+            (MAX_LOG_AGGREGATE_SCAN_ROWS / 2) as u64
+        );
     }
 }

@@ -1,3 +1,4 @@
+import { safeDeepClone } from '../../core/value-guards';
 import { applyMessageReceipt, applyMessageReceipts, coalesceMessageReceipts, projectMessageReceipts, messageReceiptIdentity, sameMessageReceipt } from '../presentation/agent-message-receipts';
 import { entityRecordValues, isPublishedEntityRecord } from '../domain/turn-store';
 /**
@@ -48,15 +49,17 @@ const SWARM_ROUND_PRESENTATION_FIELDS = Object.freeze([
 ] as const);
 
 function cloneValue<T>(value: T): T {
-  if (value == null) return value;
+  if (typeof safeDeepClone === 'function') return safeDeepClone(value);
+  if (value === null || value === undefined || typeof value !== 'object') return value;
   if (typeof structuredClone === 'function') {
-    try {
-      return structuredClone(value);
-    } catch {
-      // Conversation projections are JSON-shaped; retain the lean fallback.
-    }
+    try { return structuredClone(value); } catch { /* fall through */ }
   }
-  return JSON.parse(JSON.stringify(value)) as T;
+  try {
+    const encoded = JSON.stringify(value);
+    return encoded === undefined ? value : JSON.parse(encoded) as T;
+  } catch {
+    return value;
+  }
 }
 
 function mutableProjection(projection: TurnProjection): MutableProjection {
@@ -335,16 +338,68 @@ function newestAssistantTurns(state: TurnState, limit = Infinity): TurnRecord[] 
   return turns;
 }
 
-function selectCandidates(
-  conversationId: string,
-  state: TurnState,
-  readOverlay: SwarmOverlayReader,
-): TurnRecord[] {
-  const turns = newestAssistantTurns(state).map((durable) => rebase(
-    durable,
-    readOverlay(conversationId, durable.turnId),
-  ) ?? durable);
-  projectMessageReceipts({ toolRounds: turns.flatMap(turn => turn.projection.toolRounds ?? []) });
+const NO_OVERLAY_KEY = {};
+const rebasedCache = new WeakMap<TurnRecord, WeakMap<object, TurnRecord>>();
+const overlaidIdsMap = new WeakMap<TurnState, ReadonlyArray<string>>();
+const receiptInfoCache = new WeakMap<TurnRecord, {
+  hasWritable: boolean;
+  receipts: Record<string, any>[];
+  senders: Array<readonly [string, TurnToolRound]>;
+}>();
+const enrichedCache = new WeakMap<TurnRecord, { key: string; turn: TurnRecord }>();
+const receiptKey = (r: Record<string, any>) => JSON.stringify([r.swarmRunId, r.agentId, r.messageId]);
+
+function receiptInfo(turn: TurnRecord) {
+  let info = receiptInfoCache.get(turn);
+  if (info) return info;
+  let hasWritable = false;
+  const receipts: Record<string, any>[] = [];
+  const senders: Array<readonly [string, TurnToolRound]> = [];
+  const seen = new Set<string>();
+  for (const round of turn.projection?.toolRounds ?? []) {
+    if (!round || typeof round !== 'object') continue;
+    if (!hasWritable && presentationWritableRound(round)) hasWritable = true;
+    const snap = round._swarmSnapshot as { agents?: any[]; messageReceipts?: any[] } | undefined;
+    if (Array.isArray(round._swarmMessageReceipts)) receipts.push(...round._swarmMessageReceipts);
+    if (Array.isArray(snap?.messageReceipts)) receipts.push(...snap.messageReceipts);
+    for (const a of [...(Array.isArray(round._swarmAgents) ? round._swarmAgents : []), ...(snap?.agents ?? [])]) {
+      if (Array.isArray(a?.messageReceipts)) receipts.push(...a.messageReceipts);
+    }
+    if (round.toolName === 'send_agent_message') {
+      const id = messageReceiptIdentity(round), k = receiptKey(id);
+      if (sameMessageReceipt(id, id) && !seen.has(k)) { seen.add(k); senders.push([k, round]); }
+    }
+  }
+  info = { hasWritable, receipts, senders };
+  receiptInfoCache.set(turn, info);
+  return info;
+}
+
+function memoizedRebase(durable: TurnRecord, overlay: TurnRecord | null | undefined): TurnRecord {
+  const key = overlay ?? NO_OVERLAY_KEY;
+  let byOverlay = rebasedCache.get(durable);
+  const hit = byOverlay?.get(key);
+  if (hit) return hit;
+  const next = rebase(durable, overlay) ?? durable;
+  if (!byOverlay) rebasedCache.set(durable, byOverlay = new WeakMap());
+  byOverlay.set(key, next);
+  return next;
+}
+
+export function swarmOverlaidTurnIds(state: TurnState | null | undefined): ReadonlyArray<string> | undefined {
+  return state ? overlaidIdsMap.get(state) : undefined;
+}
+
+function selectCandidates(conversationId: string, state: TurnState, readOverlay: SwarmOverlayReader): TurnRecord[] {
+  const writableRounds: TurnToolRound[] = [];
+  const turns = newestAssistantTurns(state).map((durable) => {
+    const overlay = readOverlay(conversationId, durable.turnId);
+    if (!overlay && !receiptInfo(durable).hasWritable) return durable;
+    const next = rebase(durable, overlay) ?? durable;
+    if (next.projection.toolRounds?.length) writableRounds.push(...next.projection.toolRounds);
+    return next;
+  });
+  if (writableRounds.length) projectMessageReceipts({ toolRounds: writableRounds });
   return turns;
 }
 
@@ -357,48 +412,54 @@ function compose(
 ): TurnState {
   let turnsById = transientState.turnsById;
   let changed = false;
+  const overlaidIds: string[] = [];
   for (const durable of newestAssistantTurns(durableState, candidateLimit)) {
     const overlay = readOverlay(conversationId, durable.turnId);
     if (!overlay && !hasSwarm(durable)) continue;
     if (!changed) turnsById = { ...turnsById };
-    turnsById[durable.turnId] = rebase(durable, overlay) ?? durable;
+    turnsById[durable.turnId] = memoizedRebase(durable, overlay);
+    overlaidIds.push(durable.turnId);
     changed = true;
   }
-  if (changed) {
-    const rounds = Object.values(turnsById).flatMap(turn => turn?.projection.toolRounds ?? []);
-    const receipts = rounds.flatMap(round => {
-      const snapshot = round._swarmSnapshot as { agents?: Record<string, any>[]; messageReceipts?: Record<string, any>[] } | undefined;
-      return [...(Array.isArray(round._swarmMessageReceipts) ? round._swarmMessageReceipts : []),
-        ...(snapshot?.messageReceipts ?? []),
-        ...[...(Array.isArray(round._swarmAgents) ? round._swarmAgents : []), ...(snapshot?.agents ?? [])]
-          .flatMap((agent: any) => agent.messageReceipts ?? [])];
-    });
-    const senders = new Map<string, TurnToolRound>();
-    const receiptKey = (receipt: Record<string, any>) => JSON.stringify([
-      receipt.swarmRunId, receipt.agentId, receipt.messageId,
-    ]);
-    for (const round of rounds) {
-      if (round.toolName !== 'send_agent_message') continue;
-      const identity = messageReceiptIdentity(round);
-      const key = receiptKey(identity);
-      if (sameMessageReceipt(identity, identity) && !senders.has(key)) senders.set(key, round);
-    }
-    const enrichedReceipts = coalesceMessageReceipts(receipts).map(receipt => {
+  if (!changed) return transientState;
+  const allTurns = Object.values(turnsById);
+  const receipts: Record<string, any>[] = [];
+  const senders = new Map<string, TurnToolRound>();
+  for (const turn of allTurns) {
+    if (!turn) continue;
+    const info = receiptInfo(turn);
+    if (info.receipts.length) receipts.push(...info.receipts);
+    for (const [k, r] of info.senders) if (!senders.has(k)) senders.set(k, r);
+  }
+  if (receipts.length) {
+    const enriched = coalesceMessageReceipts(receipts).map(receipt => {
       const sender = senders.get(receiptKey(receipt));
       let content: unknown;
       try { content = typeof sender?.toolArgs === 'string' ? JSON.parse(sender.toolArgs).content
-        : (sender?.toolArgs as Record<string, unknown> | undefined)?.content; } catch { /* Body unavailable. */ }
+        : (sender?.toolArgs as Record<string, unknown> | undefined)?.content; } catch { /* unavailable */ }
       return { ...receipt, ...(typeof receipt.content !== 'string' && typeof content === 'string' ? { content } : {}) };
     });
-    if (enrichedReceipts.length) for (const turn of Object.values(turnsById)) {
-      if (!turn) continue;
-      // One private copy per Turn, regardless of receipt count. The batch
-      // mutates only this copy and never the authoritative/transient inputs.
-      const copy = presentationTurn(turn);
-      if (applyMessageReceipts(copy.projection, enrichedReceipts)) turnsById[turn.turnId] = copy;
+    if (enriched.length) {
+      const sig = JSON.stringify(enriched);
+      const overlaidSet = new Set(overlaidIds);
+      for (const turn of allTurns) {
+        if (!turn || !receiptInfo(turn).hasWritable) continue;
+        let hit = enrichedCache.get(turn);
+        if (!hit || hit.key !== sig) {
+          const copy = presentationTurn(turn);
+          hit = { key: sig, turn: applyMessageReceipts(copy.projection, enriched) ? copy : turn };
+          enrichedCache.set(turn, hit);
+        }
+        if (hit.turn !== turn) {
+          turnsById[turn.turnId] = hit.turn;
+          if (!overlaidSet.has(turn.turnId)) { overlaidSet.add(turn.turnId); overlaidIds.push(turn.turnId); }
+        }
+      }
     }
   }
-  return changed ? { ...transientState, turnsById } : transientState;
+  const nextState: TurnState = { ...transientState, turnsById };
+  overlaidIdsMap.set(nextState, overlaidIds);
+  return nextState;
 }
 
 export const swarmPresentationOverlay = Object.freeze({
@@ -461,6 +522,7 @@ export interface SwarmPresentationController {
       durableState: TurnState,
       transientState: TurnState,
     ): TurnState;
+    overlaidTurnIds(state: TurnState | null | undefined): ReadonlyArray<string> | undefined;
     update(
       conversation: SwarmConversationReference,
       turnId: string,
@@ -630,6 +692,7 @@ export function createSwarmPushPresentationController(
   const presentation = Object.freeze({
     candidates,
     compose: composePresentation,
+    overlaidTurnIds: swarmOverlaidTurnIds,
     update,
     settle,
   });

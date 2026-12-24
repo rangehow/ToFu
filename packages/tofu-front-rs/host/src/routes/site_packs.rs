@@ -1,16 +1,19 @@
 //! Native Rust handlers for three-layer site-pack management
-//! (mirrors `routes/api_v1/site_packs.py` + `lib/site_packs/_loader.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-browser/src`):
 //! - `GET` / `HEAD` `/api/v4/site-packs`
 //! - `DELETE` `/api/v4/site-packs/{pack_id}`
 //!
 //! Layers are resolved in exact precedence order:
 //! `lib/site_packs/data/` (core) < `bundles/*/site_packs/` (bundle) <
 //! `<data_dir>/config/site_packs/` (user).
-//! Also exports `pack_auth_catalog()` for `routes/auth_sources.rs`.
+//! Also exports `pack_auth_catalog_async()` for `routes/auth_sources.rs`.
 
+use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
-    is_strict_int, parse_json_body, percent_decode_segment, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found, NativeRoutes,
+    is_strict_int, parse_json_body, percent_decode_segment, require_owner_id,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
+    v4_internal_error, v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -68,18 +71,16 @@ fn is_valid_pack_id(pack_id: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-fn repo_root_for(routes: &NativeRoutes) -> PathBuf {
+pub(crate) fn repo_root_from(data: &Path, cwd: &Path) -> PathBuf {
     // Derive checkout root from `<data_dir>/..` when `lib/site_packs/data` exists
     // there, otherwise fall back to `project_root()`.
-    let data = routes.data_dir();
     if let Some(parent) = data.parent() {
         if parent.join("lib").join("site_packs").join("data").is_dir() {
             return parent.to_path_buf();
         }
     }
-    let cwd = routes.project_root();
     if cwd.join("lib").join("site_packs").join("data").is_dir() {
-        return cwd;
+        return cwd.to_path_buf();
     }
     // Compile-time fallback to this checkout's root (5 levels above routes/).
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -87,7 +88,11 @@ fn repo_root_for(routes: &NativeRoutes) -> PathBuf {
         .and_then(Path::parent)
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .unwrap_or(cwd)
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+fn repo_root_for(routes: &NativeRoutes) -> PathBuf {
+    repo_root_from(&routes.data_dir(), &routes.project_root())
 }
 
 fn bundle_site_pack_dirs(repo_root: &Path) -> Vec<PathBuf> {
@@ -109,11 +114,7 @@ fn bundle_site_pack_dirs(repo_root: &Path) -> Vec<PathBuf> {
 }
 
 fn parse_pack_file(path: &Path, layer: &'static str) -> Option<LoadedSitePack> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_PACK_FILE_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_regular_nofollow_to_string_bounded(path, MAX_PACK_FILE_BYTES as usize).ok()?;
     let raw: Value = serde_json::from_str(&text).ok()?;
     let obj = raw.as_object()?;
     let id = obj.get("id")?.as_str()?.trim().to_owned();
@@ -336,9 +337,13 @@ fn project_operation_input_schema(authored: &Value, raw_steps: &[Value]) -> Valu
 }
 
 /// Project loaded site packs into `SiteAdapter.public_dict()` rows sorted by `id`
-/// with offline health (mirrors `lib/browser/adapters.py:adapters_payload(client_id="")`).
-pub(crate) fn load_offline_adapter_rows(routes: &NativeRoutes) -> Vec<Value> {
-    let mut packs = load_packs(routes);
+/// with offline health (mirrors `packages/tofu-browser/src(client_id="")`).
+pub(crate) fn load_offline_adapter_rows_from(
+    data_dir: &Path,
+    project_root: &Path,
+    config_dir: &Path,
+) -> Vec<Value> {
+    let mut packs = load_packs_from(data_dir, project_root, config_dir);
     packs.sort_by(|a, b| a.id.cmp(&b.id));
     let mut rows = Vec::with_capacity(packs.len());
     for pack in packs {
@@ -441,11 +446,26 @@ pub(crate) fn load_offline_adapter_rows(routes: &NativeRoutes) -> Vec<Value> {
     rows
 }
 
-pub(crate) fn load_packs(routes: &NativeRoutes) -> Vec<LoadedSitePack> {
-    let repo_root = repo_root_for(routes);
+async fn load_packs_async(routes: &NativeRoutes) -> Option<Vec<LoadedSitePack>> {
+    let data_dir = routes.data_dir();
+    let project_root = routes.project_root();
+    let config_dir = routes.config_dir();
+    match crate::spawn_blocking(move || load_packs_from(&data_dir, &project_root, &config_dir))
+        .await
+    {
+        Ok(packs) => Some(packs),
+        Err(err) => {
+            eprintln!("[site_packs] load_packs task failed: {err}");
+            None
+        }
+    }
+}
+
+fn load_packs_from(data_dir: &Path, project_root: &Path, config_dir: &Path) -> Vec<LoadedSitePack> {
+    let repo_root = repo_root_from(data_dir, project_root);
     let core_dir = repo_root.join("lib").join("site_packs").join("data");
     let bundle_dirs = bundle_site_pack_dirs(&repo_root);
-    let user_dir = routes.config_dir().join("site_packs");
+    let user_dir = config_dir.join("site_packs");
 
     let mut layers: Vec<(PathBuf, &'static str)> = Vec::new();
     layers.push((core_dir, "core"));
@@ -492,11 +512,14 @@ pub(crate) fn load_packs(routes: &NativeRoutes) -> Vec<LoadedSitePack> {
 }
 
 /// Project site-pack `auth` sections into `auth_sources` catalog entries
-/// (mirrors `lib/site_packs/_loader.py:pack_auth_catalog`).
-pub(crate) fn pack_auth_catalog(routes: &NativeRoutes) -> Vec<Map<String, Value>> {
+/// (mirrors `packages/tofu-browser/src`).
+pub(crate) async fn pack_auth_catalog_async(
+    routes: &NativeRoutes,
+) -> Option<Vec<Map<String, Value>>> {
+    let packs = load_packs_async(routes).await?;
     let mut order: Vec<String> = Vec::new();
     let mut by_domain: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    for pack in load_packs(routes) {
+    for pack in packs {
         let Some(auth_obj) = pack.auth.as_ref().and_then(Value::as_object) else {
             continue;
         };
@@ -563,10 +586,12 @@ pub(crate) fn pack_auth_catalog(routes: &NativeRoutes) -> Vec<Map<String, Value>
         }
         by_domain.insert(domain, entry);
     }
-    order
-        .into_iter()
-        .filter_map(|d| by_domain.remove(&d))
-        .collect()
+    Some(
+        order
+            .into_iter()
+            .filter_map(|d| by_domain.remove(&d))
+            .collect(),
+    )
 }
 
 fn is_valid_op_name(name: &str) -> bool {
@@ -583,7 +608,7 @@ fn is_valid_op_name(name: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Extract `{param}`, `{param|raw}`, `{param|floor:N}` placeholders matching `lib/site_packs/_templates.py`.
+/// Extract `{param}`, `{param|raw}`, `{param|floor:N}` placeholders matching `packages/tofu-browser/src`.
 fn extract_template_params(template: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     let bytes = template.as_bytes();
@@ -865,7 +890,7 @@ fn validate_step(step: &Value, depth: usize) -> Result<(), String> {
 }
 
 /// Validate a `tofu.site-pack/v1` manifest matching `contracts/site_pack_v1.schema.json`
-/// and `lib/site_packs/_manifest.py:_check_semantics`.
+/// and `packages/tofu-browser/src`.
 fn validate_site_pack_manifest(raw: &Map<String, Value>) -> Result<String, String> {
     if raw.is_empty() {
         return Err("body must be a site pack manifest object".to_owned());
@@ -1162,7 +1187,7 @@ fn validate_site_pack_manifest(raw: &Map<String, Value>) -> Result<String, Strin
             validate_step(s, 0)?;
         }
 
-        // Semantic checks matching `lib/site_packs/_manifest.py:_check_semantics`.
+        // Semantic checks matching `packages/tofu-browser/src`.
         let params: HashSet<String> = op
             .get("input_schema")
             .and_then(|s| s.get("properties"))
@@ -1285,16 +1310,43 @@ pub fn claims_mutation(method: &Method, path: &str) -> bool {
     false
 }
 
-pub async fn handle(
+#[inline(never)]
+pub fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     if path == "/api/v4/site-packs" && matches!(method, &Method::GET | &Method::HEAD) {
-        let packs: Vec<Value> = load_packs(routes).into_iter().map(|p| p.to_row()).collect();
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        let Some(loaded) = load_packs_async(routes).await else {
+            return Some(v4_internal_error(
+                method,
+                "Failed to load site packs",
+                path,
+                request_id,
+            ));
+        };
+        let packs: Vec<Value> = loaded.into_iter().map(|p| p.to_row()).collect();
         let count = packs.len();
         return Some(v4_conditional_read_response(
             method,
@@ -1305,6 +1357,17 @@ pub async fn handle(
     }
 
     if path == "/api/v4/site-packs" && *method == Method::POST {
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        if !principal.is_some_and(|ctx| ctx.has_scope("admin")) {
+            return Some(v4_forbidden(
+                method,
+                "Admin scope required",
+                path,
+                request_id,
+            ));
+        }
         let data = match parse_json_body(body, headers, false, false, None) {
             Ok(m) => m,
             Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
@@ -1313,26 +1376,66 @@ pub async fn handle(
             Ok(id) => id,
             Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
         };
-        let before = load_packs(routes).into_iter().find(|p| p.id == pack_id);
+        let Some(before_packs) = load_packs_async(routes).await else {
+            return Some(v4_internal_error(
+                method,
+                "Failed to load site packs",
+                path,
+                request_id,
+            ));
+        };
+        let before = before_packs.into_iter().find(|p| p.id == pack_id);
         let overridden = before.as_ref().is_some_and(|p| p.layer != "user");
         let target = routes
             .config_dir()
             .join("site_packs")
             .join(format!("{pack_id}.json"));
-        if let Err(err) = update_json_file_atomic(
-            &target,
-            Value::Null,
-            true,
-            move |_| -> Result<(Option<Value>, ()), ()> { Ok((Some(Value::Object(data)), ())) },
-        ) {
-            return Some(v4_bad_request(
+        let target_for_write = target.clone();
+        let write_res = crate::spawn_blocking(move || {
+            update_json_file_atomic(
+                &target_for_write,
+                Value::Null,
+                true,
+                move |_| -> Result<(Option<Value>, ()), ()> { Ok((Some(Value::Object(data)), ())) },
+            )
+        })
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!(
+                    "[site_packs] persist failed pack_id={pack_id} path={} request_id={request_id} detail={err:?}",
+                    target.display()
+                );
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to persist site pack",
+                    path,
+                    request_id,
+                ));
+            }
+            Err(err) => {
+                eprintln!(
+                    "[site_packs] persist task failed pack_id={pack_id} path={} request_id={request_id} detail={err:?}",
+                    target.display()
+                );
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to persist site pack",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        let Some(after_packs) = load_packs_async(routes).await else {
+            return Some(v4_internal_error(
                 method,
-                &format!("could not persist pack: {err:?}"),
+                "Failed to load site packs",
                 path,
                 request_id,
             ));
-        }
-        let installed = load_packs(routes)
+        };
+        let installed = after_packs
             .into_iter()
             .find(|p| p.id == pack_id)
             .map(|p| p.to_row())
@@ -1351,6 +1454,17 @@ pub async fn handle(
     if *method == Method::DELETE {
         if let Some(raw_id) = path.strip_prefix("/api/v4/site-packs/") {
             if !raw_id.is_empty() && !raw_id.contains('/') {
+                if require_owner_id(principal).is_none() {
+                    return Some(v4_unauthorized(method, path, request_id));
+                }
+                if !principal.is_some_and(|ctx| ctx.has_scope("admin")) {
+                    return Some(v4_forbidden(
+                        method,
+                        "Admin scope required",
+                        path,
+                        request_id,
+                    ));
+                }
                 let pack_id = percent_decode_segment(raw_id)?;
                 if !is_valid_pack_id(&pack_id) {
                     return Some(v4_not_found(
@@ -1364,7 +1478,10 @@ pub async fn handle(
                     .config_dir()
                     .join("site_packs")
                     .join(format!("{pack_id}.json"));
-                if !target.is_file() {
+                if !tokio::fs::metadata(&target)
+                    .await
+                    .is_ok_and(|m| m.is_file())
+                {
                     return Some(v4_not_found(
                         method,
                         &format!("no user-tier site pack: {pack_id}"),
@@ -1372,15 +1489,20 @@ pub async fn handle(
                         request_id,
                     ));
                 }
-                if let Err(err) = std::fs::remove_file(&target) {
-                    return Some(v4_bad_request(
+                if let Err(err) = tokio::fs::remove_file(&target).await {
+                    return Some(delete_pack_io_error_response(
+                        method, path, request_id, &pack_id, &target, &err,
+                    ));
+                }
+                let Some(after_packs) = load_packs_async(routes).await else {
+                    return Some(v4_internal_error(
                         method,
-                        &format!("could not delete pack: {err}"),
+                        "Failed to load site packs",
                         path,
                         request_id,
                     ));
-                }
-                let restored = load_packs(routes)
+                };
+                let restored = after_packs
                     .into_iter()
                     .find(|p| p.id == pack_id)
                     .map(|p| p.to_row());
@@ -1398,4 +1520,406 @@ pub async fn handle(
     }
 
     None
+}
+
+fn delete_pack_io_error_response(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    pack_id: &str,
+    target: &Path,
+    err: &std::io::Error,
+) -> Response<BoxBody> {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return v4_not_found(
+            method,
+            &format!("no user-tier site pack: {pack_id}"),
+            path,
+            request_id,
+        );
+    }
+    eprintln!(
+        "[site_packs] delete failed pack_id={pack_id} path={} request_id={request_id} detail={err}",
+        target.display()
+    );
+    v4_internal_error(method, "Failed to delete site pack", path, request_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{local_admin_context, AuthContext};
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    fn principal(scopes: &[&str]) -> AuthContext {
+        AuthContext {
+            key_id: "k".into(),
+            name: "u".into(),
+            scopes: scopes
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn site_packs_mutations_require_admin_while_get_stays_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        let member = principal(&["capabilities", "chat"]);
+        let admin = principal(&["admin"]);
+        let open = local_admin_context();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/site-packs",
+                &HeaderMap::new(),
+                b"",
+                Some(&member),
+                "r1"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::POST,
+                "/api/v4/site-packs",
+                &headers,
+                b"{}",
+                Some(&member),
+                "r2"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/site-packs/demo",
+                &HeaderMap::new(),
+                b"",
+                Some(&member),
+                "r3"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Admin and open-mode principals pass the scope gate (reaching 400/404 validation).
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::POST,
+                "/api/v4/site-packs",
+                &headers,
+                b"{}",
+                Some(&admin),
+                "r4"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/site-packs/demo",
+                &HeaderMap::new(),
+                b"",
+                Some(&open),
+                "r5"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        // Admin can delete an existing user-tier site pack via async fs and blocking pack reload.
+        let user_dir = routes.config_dir().join("site_packs");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let demo_path = user_dir.join("demo.json");
+        std::fs::write(&demo_path, b"{}").unwrap();
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/site-packs/demo",
+                &HeaderMap::new(),
+                b"",
+                Some(&open),
+                "r6"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK
+        );
+        assert!(!demo_path.exists());
+    }
+
+    #[tokio::test]
+    async fn post_site_pack_persist_failure_returns_500_without_debug_formatting() {
+        use http_body_util::BodyExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        std::fs::create_dir_all(
+            routes
+                .config_dir()
+                .join("site_packs")
+                .join("demo_fail.json"),
+        )
+        .unwrap();
+        let admin = principal(&["admin"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let valid_pack = json!({
+            "pack": "tofu.site-pack/v1",
+            "id": "demo_fail",
+            "name": "Demo Fail",
+            "version": 1,
+            "domains": ["example.org"],
+            "operations": [{
+                "name": "open-home",
+                "description": "Navigate",
+                "access": "read",
+                "steps": [{"do": "navigate", "url": "https://example.org/"}]
+            }]
+        });
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/site-packs",
+            &headers,
+            serde_json::to_vec(&valid_pack).unwrap().as_slice(),
+            Some(&admin),
+            "r-persist-fail",
+        )
+        .await
+        .expect("matched POST site-packs");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        let tmp_str = tmp.path().to_string_lossy();
+        assert!(!text.contains("Io("), "leaked Debug Io: {text}");
+        assert!(!text.contains("os error"), "leaked os error: {text}");
+        assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
+    }
+
+    #[tokio::test]
+    async fn delete_site_pack_maps_missing_to_404_and_io_error_to_500_without_leaking_os_error() {
+        use http_body_util::BodyExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        let admin = principal(&["admin"]);
+
+        let missing = handle(
+            &routes,
+            &Method::DELETE,
+            "/api/v4/site-packs/missing_pack",
+            &HeaderMap::new(),
+            b"",
+            Some(&admin),
+            "r-del-missing",
+        )
+        .await
+        .expect("matched DELETE site-packs");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Concurrent-removal NotFound on `remove_file` maps to 404, while other I/O errors
+        // map to 500 with a static message (never leaking raw OS text or filesystem paths).
+        let not_found_resp = delete_pack_io_error_response(
+            &Method::DELETE,
+            "/api/v4/site-packs/raced_pack",
+            "r-del-race",
+            "raced_pack",
+            Path::new("/secret/internal/raced_pack.json"),
+            &std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No such file or directory (os error 2)",
+            ),
+        );
+        assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+
+        let perm_resp = delete_pack_io_error_response(
+            &Method::DELETE,
+            "/api/v4/site-packs/denied_pack",
+            "r-del-perm",
+            "denied_pack",
+            Path::new("/secret/internal/denied_pack.json"),
+            &std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            ),
+        );
+        assert_eq!(perm_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let perm_bytes = perm_resp.into_body().collect().await.unwrap().to_bytes();
+        let perm_text = String::from_utf8_lossy(&perm_bytes);
+        assert!(
+            !perm_text.contains("os error"),
+            "leaked os error: {perm_text}"
+        );
+        assert!(
+            !perm_text.contains("Permission denied"),
+            "leaked OS permission message: {perm_text}"
+        );
+        assert!(
+            !perm_text.contains("/secret/internal"),
+            "leaked path: {perm_text}"
+        );
+
+        #[cfg(unix)]
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreMode(PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let user_dir = routes.config_dir().join("site_packs");
+            std::fs::create_dir_all(&user_dir).unwrap();
+            let target = user_dir.join("locked_pack.json");
+            std::fs::write(&target, b"{}").unwrap();
+            std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let _restore = RestoreMode(user_dir.clone());
+
+            let resp = handle(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/site-packs/locked_pack",
+                &HeaderMap::new(),
+                b"",
+                Some(&admin),
+                "r-del-io-fail",
+            )
+            .await
+            .expect("matched DELETE site-packs");
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            let tmp_str = tmp.path().to_string_lossy();
+            assert!(!text.contains("os error"), "leaked os error: {text}");
+            assert!(
+                !text.contains("Permission denied"),
+                "leaked OS permission message: {text}"
+            );
+            assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
+        }
+    }
+
+    #[test]
+    fn parse_pack_file_rejects_symlink_and_oversized_and_preserves_normal() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(parse_pack_file(&tmp.path().join("missing.json"), "user").is_none());
+
+        let normal = tmp.path().join("demo.json");
+        std::fs::write(
+            &normal,
+            r#"{"id":"demo_pack","name":"Demo","domains":["example.com"],"operations":[]}"#,
+        )
+        .unwrap();
+        let pack = parse_pack_file(&normal, "user").expect("regular site pack parses");
+        assert_eq!(pack.id, "demo_pack");
+
+        let oversized = tmp.path().join("oversized.json");
+        let prefix =
+            r#"{"id":"demo_pack","name":"Demo","domains":["example.com"],"operations":[],"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(MAX_PACK_FILE_BYTES as usize + 1 - prefix.len() - suffix.len());
+        std::fs::write(&oversized, format!("{prefix}{pad}{suffix}")).unwrap();
+        assert!(
+            parse_pack_file(&oversized, "user").is_none(),
+            "oversized site pack must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("demo-link.json");
+            std::os::unix::fs::symlink(&normal, &link).unwrap();
+            assert!(
+                parse_pack_file(&link, "user").is_none(),
+                "symlinked site pack must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_pack_file_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pack.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(parse_pack_file(&fifo_bg, "user").is_none());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(is_none) => assert!(is_none, "FIFO site pack must be rejected"),
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                panic!("parse_pack_file blocked on FIFO");
+            }
+        }
+    }
 }

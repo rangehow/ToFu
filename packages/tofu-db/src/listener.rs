@@ -4,8 +4,12 @@
 //! socket and connection lifetimes, then delegates each admitted stream to the
 //! storage.v2 connection loop while locking the authority for one request only.
 
-use std::io::{self, Read};
+use std::io::{self, BufReader, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,8 +22,8 @@ use crate::generated_storage_v2::{
     MAX_IO_TIMEOUT_MILLISECONDS, MAX_SESSION_IDLE_TIMEOUT_MILLISECONDS, MIN_CONNECTION_STACK_BYTES,
 };
 use crate::server::{
-    serve_connection_until, ConnectionMetrics, FrameAdmissionBudget, StorageV2Authenticator,
-    StorageV2Stores, DEFAULT_SESSION_IDLE_TIMEOUT,
+    serve_connection_multiplexed, ConnectionMetrics, DispatchWorkerPool, FrameAdmissionBudget,
+    OwnedStorageV2Stores, StorageV2Authenticator, StorageV2Stores, DEFAULT_SESSION_IDLE_TIMEOUT,
 };
 use crate::turn_search_projection::TurnSearchProjection;
 
@@ -149,9 +153,170 @@ impl LoopbackListenerObserver {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn current_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata("/proc/self")?.uid())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn current_uid() -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "current UID lookup without /proc/self is unsupported",
+    ))
+}
+
+#[cfg(unix)]
+fn verify_private_unix_dir(dir: &Path, require_rwx: bool) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket parent is not a directory",
+        ));
+    }
+    if meta.uid() != current_uid()? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket directory is not owned by the current user",
+        ));
+    }
+    let mode_ok = if require_rwx {
+        meta.mode() & 0o777 == 0o700
+    } else {
+        meta.mode() & 0o077 == 0
+    };
+    if !mode_ok {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket directory must be mode 0700",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn ensure_private_unix_dir_inner(dir: &Path, allow_tighten_existing: bool) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    let created = match builder.create(dir) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket parent is not a directory",
+        ));
+    }
+    if meta.uid() != current_uid()? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket directory is not owned by the current user",
+        ));
+    }
+    if created || (allow_tighten_existing && meta.mode() & 0o777 != 0o700) {
+        if created && meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Unix socket directory must be mode 0700",
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    verify_private_unix_dir(dir, true)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_private_unix_dir(dir: &Path) -> io::Result<()> {
+    ensure_private_unix_dir_inner(dir, false)
+}
+
+#[cfg(unix)]
+fn temp_dir_ancestry(parent: &Path) -> Option<PathBuf> {
+    let temp = std::env::temp_dir();
+    if parent != temp && parent.starts_with(&temp) {
+        return Some(temp);
+    }
+    let canonical_temp = std::fs::canonicalize(&temp).ok()?;
+    if parent != canonical_temp && parent.starts_with(&canonical_temp) {
+        return Some(canonical_temp);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn verify_temp_intermediate_ancestors(temp_root: &Path, parent: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let rel = parent
+        .strip_prefix(temp_root)
+        .map_err(|_| invalid_input("Unix socket parent escaped temp_dir"))?;
+    let components: Vec<_> = rel.components().collect();
+    if components
+        .iter()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(invalid_input(
+            "Unix socket parent must not contain traversal",
+        ));
+    }
+    if components.len() <= 1 {
+        return Ok(());
+    }
+    let uid = current_uid()?;
+    let mut cursor = temp_root.to_path_buf();
+    for component in &components[..components.len() - 1] {
+        cursor.push(component);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&cursor)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Unix socket ancestor under temp_dir must be owned and non-writable by others",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixSocketGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|meta| meta.file_type().is_socket()) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LoopbackServer {
     listener: TcpListener,
+    #[cfg(unix)]
+    unix_listener: Option<UnixListener>,
+    #[cfg(unix)]
+    unix_socket_path: Option<UnixSocketGuard>,
     config: LoopbackListenerConfig,
     shared: Arc<Mutex<ListenerState>>,
 }
@@ -184,9 +349,78 @@ impl LoopbackServer {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            #[cfg(unix)]
+            unix_listener: None,
+            #[cfg(unix)]
+            unix_socket_path: None,
             config,
             shared: Arc::default(),
         })
+    }
+
+    /// Attach a local `AF_UNIX` stream listener (`0600` mode, same-UID peer
+    /// credential verification) alongside loopback TCP so local clients bypass
+    /// the TCP loopback stack and ephemeral port pool.
+    #[cfg(unix)]
+    pub fn with_unix_socket(mut self, path: PathBuf) -> io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            if let Some(temp_root) = temp_dir_ancestry(parent) {
+                verify_temp_intermediate_ancestors(&temp_root, parent)?;
+                // Verify non-symlink, same-UID ownership, and tighten a
+                // pre-existing user-owned temp dir (e.g. `tempfile::tempdir()`)
+                // to `0700` via the `O_NOFOLLOW` descriptor before `bind()`;
+                // `daemon.rs` additionally enforces strict refusal on existing
+                // non-`0700` `tofu-db-{uid}-{short_id}` directories first.
+                ensure_private_unix_dir_inner(parent, true)?;
+            } else {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(parent)?;
+                let opened = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(parent)?;
+                if !opened.metadata()?.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Unix socket parent is not a directory",
+                    ));
+                }
+            }
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(invalid_input("refusing to bind Unix socket over a symlink"));
+                }
+                if !meta.file_type().is_socket() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "refusing to replace non-socket entry at Unix socket path",
+                    ));
+                }
+                std::fs::remove_file(&path)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let unix = UnixListener::bind(&path)?;
+        let guard = UnixSocketGuard(path);
+        std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o600))?;
+        unix.set_nonblocking(true)?;
+        self.unix_listener = Some(unix);
+        self.unix_socket_path = Some(guard);
+        Ok(self)
+    }
+
+    /// Bound `AF_UNIX` socket path, if attached.
+    #[cfg(unix)]
+    pub fn unix_socket_path(&self) -> Option<&Path> {
+        self.unix_socket_path.as_ref().map(|g| g.0.as_path())
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -265,7 +499,7 @@ impl LoopbackServer {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_with_published_queries(
-        self,
+        mut self,
         database: Arc<Mutex<AuthorityDatabase>>,
         search_projection: Option<Arc<Mutex<TurnSearchProjection>>>,
         authenticator: Arc<StorageV2Authenticator>,
@@ -304,6 +538,31 @@ impl LoopbackServer {
                 Ok::<_, io::Error>(view)
             })
             .transpose()?;
+        let owned_stores = {
+            let mut stores = StorageV2Stores::new(&database, search_projection.as_deref())
+                .with_authority_gc_budget(authority_gc_budget)
+                .with_authority_admission(authority_admission)
+                .with_control_observers(control_observers)
+                .with_checkpoint_control(checkpoint_control)
+                .with_worker_control(Arc::clone(&worker_control), authenticator.scope())
+                .with_rotation_barrier(rotation_barrier);
+            if let Some(view) = published_queries {
+                stores = stores.with_published_queries(view);
+            }
+            if let Some(view) = published_search {
+                stores = stores.with_published_search(view);
+            }
+            if let Some(barrier) = wal_barrier {
+                stores = stores.with_wal_barrier(barrier);
+            }
+            Arc::new(OwnedStorageV2Stores::new(
+                Arc::clone(&database),
+                search_projection.clone(),
+                stores.into_bindings(),
+            ))
+        };
+        let dispatch_pool =
+            DispatchWorkerPool::new(self.config.connection_stack_bytes, self.config.idle_timeout);
         loop {
             match parent_lease_alive() {
                 Ok(true) => {}
@@ -324,8 +583,10 @@ impl LoopbackServer {
             {
                 workers.shrink_to(self.config.initial_connection_reservations);
             }
+            let mut accepted_any = false;
             match accept_connection(|| self.listener.accept()) {
                 Ok(Some((stream, peer))) => {
+                    accepted_any = true;
                     if !peer.ip().is_loopback() {
                         if let Err(error) = record_rejection(&self.shared) {
                             terminal_error = Some(error);
@@ -344,89 +605,100 @@ impl LoopbackServer {
                         terminal_error = Some(error);
                         break;
                     }
-                    // Share the socket without duplicating its descriptor. The
-                    // acceptor retains a read-shutdown handle until the worker
-                    // exits, so parent EOF can interrupt idle/partial frames.
-                    let socket = Arc::new(stream);
-                    let worker_socket = Arc::clone(&socket);
-                    let idle_timeout = self.config.idle_timeout;
-                    let database = Arc::clone(&database);
-                    let authority_admission = Arc::clone(&authority_admission);
-                    let published_queries = published_queries.clone();
-                    let published_search = published_search.clone();
-                    let search_projection = search_projection.clone();
-                    let authenticator = Arc::clone(&authenticator);
-                    let frame_budget = frame_budget.clone();
-                    let wal_barrier = wal_barrier.clone();
-                    let control_observers = control_observers.clone();
-                    let rotation_barrier = Arc::clone(&rotation_barrier);
-                    let connection_stopping = Arc::clone(&stopping);
-                    let checkpoint_control = checkpoint_control.clone();
-                    let worker_control = worker_control.clone();
-                    let worker = thread::Builder::new()
-                        .name("tofu-db-v2-connection".to_owned())
-                        .stack_size(self.config.connection_stack_bytes)
-                        .spawn(move || {
-                            let mut reader = worker_socket.as_ref();
-                            let mut writer = worker_socket.as_ref();
-                            let result = serve_connection_until(
-                                &mut reader,
-                                &mut writer,
-                                {
-                                    let stores = StorageV2Stores::new(
-                                        &database,
-                                        search_projection.as_deref(),
-                                    )
-                                    .with_authority_gc_budget(authority_gc_budget)
-                                    .with_authority_admission(authority_admission)
-                                    .with_control_observers(control_observers)
-                                    .with_checkpoint_control(checkpoint_control)
-                                    .with_worker_control(worker_control, authenticator.scope())
-                                    .with_rotation_barrier(rotation_barrier);
-                                    let stores = match published_queries {
-                                        Some(view) => stores.with_published_queries(view),
-                                        None => stores,
-                                    };
-                                    let stores = match published_search {
-                                        Some(view) => stores.with_published_search(view),
-                                        None => stores,
-                                    };
-                                    match &wal_barrier {
-                                        Some(barrier) => stores.with_wal_barrier(barrier.clone()),
-                                        None => stores,
-                                    }
-                                },
-                                &authenticator,
-                                &frame_budget,
-                                idle_timeout,
-                                current_unix_milliseconds,
-                                || !connection_stopping.load(Ordering::Acquire),
-                            );
-                            ownership.finish(result);
-                        });
-                    match worker {
-                        Ok(worker) => workers.push(ConnectionWorker { socket, worker }),
+                    let socket = ConnectionSocket::Tcp(Arc::new(stream));
+                    match spawn_connection_worker(
+                        socket,
+                        ownership,
+                        &self.config,
+                        &owned_stores,
+                        &authenticator,
+                        &frame_budget,
+                        &dispatch_pool,
+                        &stopping,
+                    ) {
+                        Ok(worker) => workers.push(worker),
                         Err(error) => {
                             terminal_error = Some(error);
                             break;
                         }
                     }
                 }
-                Ok(None) => {
-                    if let Err(error) =
-                        wait_for_connection(&self.listener, self.config.accept_poll_interval)
-                    {
+                Ok(None) => {}
+                Err(error) => {
+                    terminal_error = Some(error);
+                    break;
+                }
+            }
+            #[cfg(unix)]
+            if let Some(ref unix_listener) = self.unix_listener {
+                match accept_connection(|| unix_listener.accept()) {
+                    Ok(Some((stream, _peer))) => {
+                        accepted_any = true;
+                        if !verify_unix_peer_same_uid(&stream) {
+                            if let Err(error) = record_rejection(&self.shared) {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                            continue;
+                        }
+                        let ownership = match ConnectionOwnership::acquire(&self.shared) {
+                            Ok(ownership) => ownership,
+                            Err(error) => {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                        };
+                        if let Err(error) = configure_unix_stream(&stream, self.config.io_timeout) {
+                            terminal_error = Some(error);
+                            break;
+                        }
+                        let socket = ConnectionSocket::Unix(Arc::new(stream));
+                        match spawn_connection_worker(
+                            socket,
+                            ownership,
+                            &self.config,
+                            &owned_stores,
+                            &authenticator,
+                            &frame_budget,
+                            &dispatch_pool,
+                            &stopping,
+                        ) {
+                            Ok(worker) => workers.push(worker),
+                            Err(error) => {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
                         terminal_error = Some(error);
                         break;
                     }
                 }
-                Err(error) => {
+            }
+            if !accepted_any {
+                #[cfg(unix)]
+                let wait_res = wait_for_connection_dual(
+                    &self.listener,
+                    self.unix_listener.as_ref(),
+                    self.config.accept_poll_interval,
+                );
+                #[cfg(not(unix))]
+                let wait_res =
+                    wait_for_connection(&self.listener, self.config.accept_poll_interval);
+                if let Err(error) = wait_res {
                     terminal_error = Some(error);
                     break;
                 }
             }
         }
         let observer = self.observer();
+        #[cfg(unix)]
+        {
+            drop(self.unix_listener.take());
+            drop(self.unix_socket_path.take());
+        }
         drop(self.listener);
         stopping.store(true, Ordering::Release);
         worker_control.close();
@@ -444,6 +716,7 @@ impl LoopbackServer {
                 terminal_error = Some(io::Error::other("storage.v2 connection worker panicked"));
             }
         }
+        dispatch_pool.close_and_join();
         if let Some(error) = terminal_error {
             return Err(error);
         }
@@ -463,19 +736,37 @@ impl LoopbackServer {
     }
 }
 
-// Readiness wakes immediately for new connections. The timeout only bounds
-// parent-lease observation; it must not become a per-request latency floor.
-#[cfg(unix)]
+// Readiness wakes immediately for new connections on either loopback TCP or
+// optional `AF_UNIX`. The timeout only bounds parent-lease observation; it
+// must not become a per-request latency floor.
+#[cfg(all(unix, test))]
 fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<()> {
+    wait_for_connection_dual(listener, None, timeout)
+}
+
+#[cfg(unix)]
+fn wait_for_connection_dual(
+    listener: &TcpListener,
+    unix_listener: Option<&UnixListener>,
+    timeout: Duration,
+) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let mut descriptor = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
+    let mut descriptors = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: unix_listener.map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds = if unix_listener.is_some() { 2 } else { 1 };
     let milliseconds = timeout.as_millis().max(1).min(i32::MAX as u128) as i32;
-    // SAFETY: one initialized pollfd, live borrowed socket, bounded timeout.
-    let result = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
+    // SAFETY: initialized pollfd array, live borrowed sockets, bounded timeout.
+    let result = unsafe { libc::poll(descriptors.as_mut_ptr(), nfds, milliseconds) };
     if result < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -483,6 +774,258 @@ fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn configure_unix_stream(stream: &UnixStream, timeout: Duration) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_same_uid(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let my_uid = unsafe { libc::geteuid() };
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: valid fd and aligned ucred buffer.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        rc == 0 && cred.uid == my_uid
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        let mut euid: libc::uid_t = u32::MAX;
+        let mut egid: libc::gid_t = u32::MAX;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        rc == 0 && euid == my_uid
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    )))]
+    {
+        let _ = (stream, my_uid);
+        true
+    }
+}
+
+struct ArcTcpWriter(Arc<TcpStream>);
+
+impl Write for ArcTcpWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        (&*self.0).write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+#[cfg(unix)]
+struct ArcUnixWriter(Arc<UnixStream>);
+
+#[cfg(unix)]
+impl Write for ArcUnixWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        (&*self.0).write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+/// Fixed `storage.v2` 4-byte big-endian body length prefix
+/// (`tofu_contracts::storage_protocol::read_frame_or_idle_with_buffer_plan`).
+const FRAME_LENGTH_PREFIX_BYTES: usize = std::mem::size_of::<u32>();
+/// Fixed `storage.v2` 4-byte CRC32C trailer following every frame body.
+const FRAME_CRC32C_TRAILER_BYTES: u64 = std::mem::size_of::<u32>() as u64;
+
+/// Buffered `storage.v2` frame reader that reclaims the calling
+/// `tofu-db-v2-connection` thread's mimalloc heap right before blocking on the
+/// next frame's first byte, once all buffered pipelined frames are drained and
+/// no lock or frame decode buffer is held.
+struct ReclaimingFrameReader<R> {
+    inner: BufReader<R>,
+    header: [u8; FRAME_LENGTH_PREFIX_BYTES],
+    header_len: usize,
+    remaining_frame_bytes: u64,
+    completed_frame: bool,
+    seen_frame: bool,
+}
+
+impl<R: Read> ReclaimingFrameReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            inner: BufReader::new(reader),
+            header: [0_u8; FRAME_LENGTH_PREFIX_BYTES],
+            header_len: 0,
+            remaining_frame_bytes: 0,
+            completed_frame: false,
+            seen_frame: false,
+        }
+    }
+
+    fn at_frame_boundary(&self) -> bool {
+        self.header_len == 0 && self.remaining_frame_bytes == 0
+    }
+
+    fn note_bytes(&mut self, bytes: &[u8]) {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            if self.remaining_frame_bytes > 0 {
+                let available = (bytes.len() - offset) as u64;
+                let consume = self.remaining_frame_bytes.min(available) as usize;
+                self.remaining_frame_bytes -= consume as u64;
+                offset += consume;
+                if self.remaining_frame_bytes == 0 {
+                    self.completed_frame = true;
+                    self.seen_frame = true;
+                }
+            } else {
+                let needed = FRAME_LENGTH_PREFIX_BYTES - self.header_len;
+                let take = needed.min(bytes.len() - offset);
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&bytes[offset..offset + take]);
+                self.header_len += take;
+                offset += take;
+                if self.header_len == FRAME_LENGTH_PREFIX_BYTES {
+                    let body_len = u64::from(u32::from_be_bytes(self.header));
+                    self.header_len = 0;
+                    // Zero-length or oversized frames are rejected immediately
+                    // by the caller, which closes the connection without
+                    // calling `read` again.
+                    self.remaining_frame_bytes = body_len + FRAME_CRC32C_TRAILER_BYTES;
+                }
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for ReclaimingFrameReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !buf.is_empty()
+            && self.at_frame_boundary()
+            && self.inner.buffer().is_empty()
+            && (self.completed_frame || (self.seen_frame && crate::has_pending_allocator_reclaim()))
+        {
+            self.completed_frame = false;
+            crate::reclaim_thread_allocator_on_park();
+        }
+        let read = self.inner.read(buf)?;
+        self.note_bytes(&buf[..read]);
+        Ok(read)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_connection_worker(
+    socket: ConnectionSocket,
+    ownership: ConnectionOwnership,
+    config: &LoopbackListenerConfig,
+    owned_stores: &Arc<OwnedStorageV2Stores>,
+    authenticator: &Arc<StorageV2Authenticator>,
+    frame_budget: &FrameAdmissionBudget,
+    dispatch_pool: &Arc<DispatchWorkerPool>,
+    stopping: &Arc<AtomicBool>,
+) -> io::Result<ConnectionWorker> {
+    let worker_socket = socket.clone();
+    let idle_timeout = config.idle_timeout;
+    let owned_stores = Arc::clone(owned_stores);
+    let authenticator = Arc::clone(authenticator);
+    let frame_budget = frame_budget.clone();
+    let dispatch_pool = Arc::clone(dispatch_pool);
+    let connection_stopping = Arc::clone(stopping);
+    let worker = thread::Builder::new()
+        .name("tofu-db-v2-connection".to_owned())
+        .stack_size(config.connection_stack_bytes)
+        .spawn(move || {
+            let result = match worker_socket {
+                ConnectionSocket::Tcp(ref tcp) => {
+                    let mut reader = ReclaimingFrameReader::new(tcp.as_ref());
+                    let writer = ArcTcpWriter(Arc::clone(tcp));
+                    let wake_socket = Arc::clone(tcp);
+                    serve_connection_multiplexed(
+                        &mut reader,
+                        writer,
+                        owned_stores,
+                        &authenticator,
+                        &frame_budget,
+                        &dispatch_pool,
+                        idle_timeout,
+                        current_unix_milliseconds,
+                        &connection_stopping,
+                        move || {
+                            let _ = wake_socket.shutdown(Shutdown::Read);
+                        },
+                    )
+                }
+                #[cfg(unix)]
+                ConnectionSocket::Unix(ref unix) => {
+                    let mut reader = ReclaimingFrameReader::new(unix.as_ref());
+                    let writer = ArcUnixWriter(Arc::clone(unix));
+                    let wake_socket = Arc::clone(unix);
+                    serve_connection_multiplexed(
+                        &mut reader,
+                        writer,
+                        owned_stores,
+                        &authenticator,
+                        &frame_budget,
+                        &dispatch_pool,
+                        idle_timeout,
+                        current_unix_milliseconds,
+                        &connection_stopping,
+                        move || {
+                            let _ = wake_socket.shutdown(Shutdown::Read);
+                        },
+                    )
+                }
+            };
+            ownership.finish(result);
+        })?;
+    Ok(ConnectionWorker { socket, worker })
+}
+
+#[derive(Clone)]
+enum ConnectionSocket {
+    Tcp(Arc<TcpStream>),
+    #[cfg(unix)]
+    Unix(Arc<UnixStream>),
+}
+
+impl ConnectionSocket {
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -533,7 +1076,7 @@ fn current_unix_milliseconds() -> u64 {
 }
 
 struct ConnectionWorker {
-    socket: Arc<TcpStream>,
+    socket: ConnectionSocket,
     worker: JoinHandle<()>,
 }
 
@@ -1567,5 +2110,393 @@ mod tests {
         assert_eq!(metrics.active_connections, 0);
         assert_eq!(metrics.request_frames, 3);
         assert_eq!(metrics.response_frames, 4);
+    }
+
+    #[test]
+    fn multiplexed_single_connection_runs_reads_while_commit_watch_is_parked_and_cancels_on_close()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let (address, parent_alive, worker) = start_server(config(), &directory);
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        hello_acknowledged(&mut client);
+
+        let now = current_unix_milliseconds();
+        // 1. Prime conversation_watch cursor (returns immediately with cursor).
+        let init_watch = Message::Request(Request {
+            correlation_id: [1; 16],
+            deadline_unix_ms: now + 5_000,
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: None,
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: crate::worker_control::CONVERSATION_WATCH_OPERATION.to_owned(),
+            payload: br#"{"cursor":null}"#.to_vec(),
+        });
+        write_frame(&mut client, &init_watch).unwrap();
+        let Message::Response(init_reply) = read_frame(&mut client).unwrap() else {
+            panic!("expected watch cursor response");
+        };
+        assert_eq!(init_reply.status, 0);
+        let cursor_val: serde_json::Value = serde_json::from_slice(&init_reply.payload).unwrap();
+        let parked_payload = serde_json::to_vec(&serde_json::json!({
+            "cursor": cursor_val["cursor"],
+        }))
+        .unwrap();
+
+        // 2. Park a 10s long-poll watch on this exact socket.
+        let parked_watch = Message::Request(Request {
+            correlation_id: [2; 16],
+            deadline_unix_ms: current_unix_milliseconds() + 10_000,
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: None,
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: crate::worker_control::CONVERSATION_WATCH_OPERATION.to_owned(),
+            payload: parked_payload,
+        });
+        write_frame(&mut client, &parked_watch).unwrap();
+
+        // 3. While the 10s watch is parked, pipeline 8 reads on the SAME socket.
+        let started = std::time::Instant::now();
+        let mut expected_ids = std::collections::BTreeSet::new();
+        for idx in 10_u8..18_u8 {
+            let cid = [idx; 16];
+            expected_ids.insert(cid);
+            let req = Message::Request(Request {
+                correlation_id: cid,
+                deadline_unix_ms: current_unix_milliseconds() + 5_000,
+                owner_id: 11,
+                tenant_id: Some(7),
+                command_id: None,
+                schema_id: STORAGE_SCHEMA_VERSION,
+                operation: "conversation.count".to_owned(),
+                payload: br#"{"user_id":11}"#.to_vec(),
+            });
+            write_frame(&mut client, &req).unwrap();
+        }
+        while !expected_ids.is_empty() {
+            let Message::Response(reply) = read_frame(&mut client).unwrap() else {
+                panic!("expected read response while watch parked");
+            };
+            assert_eq!(reply.status, 0);
+            assert!(
+                expected_ids.remove(&reply.correlation_id),
+                "unexpected correlation_id {:?}",
+                reply.correlation_id
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "8 reads on the same socket must bypass parked 10s commit watch; took {:?}",
+            started.elapsed()
+        );
+
+        // 4. Closing the socket cancels the parked 10s watch promptly on server shutdown.
+        let shutdown_started = std::time::Instant::now();
+        drop(client);
+        parent_alive.store(false, Ordering::Release);
+        let metrics = worker.join().unwrap().unwrap();
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(2),
+            "closing socket must wake parked 10s watch immediately; took {:?}",
+            shutdown_started.elapsed()
+        );
+        assert_eq!(metrics.accepted_connections, 1);
+    }
+
+    #[test]
+    fn reclaim_thread_connection_worker_advances_generation_on_park() {
+        use crate::allocator_reclaim_test_support as reclaim;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (address, parent_alive, worker) = start_server(config(), &directory);
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        hello_acknowledged(&mut client);
+
+        let before = reclaim::stats("tofu-db-v2-connection");
+        let target = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        let request = Message::Request(Request {
+            correlation_id: [9; 16],
+            deadline_unix_ms: current_unix_milliseconds().saturating_add(5_000),
+            owner_id: 11,
+            tenant_id: Some(7),
+            command_id: None,
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: "conversation.count".to_owned(),
+            payload: br#"{"user_id":11}"#.to_vec(),
+        });
+        write_frame(&mut client, &request).unwrap();
+        let Message::Response(reply) = read_frame(&mut client).unwrap() else {
+            panic!("expected response frame");
+        };
+        assert_eq!(reply.status, 0);
+
+        let after = reclaim::wait_for_forced_reclaim(
+            "tofu-db-v2-connection",
+            before,
+            target,
+            Duration::from_secs(3),
+        );
+        drop(client);
+        parent_alive.store(false, Ordering::Release);
+        worker.join().unwrap().unwrap();
+        assert!(
+            after.forced > before.forced && after.last_generation >= target,
+            "expected tofu-db-v2-connection to reclaim on park (before={before:?}, after={after:?}, target={target})"
+        );
+    }
+
+    #[test]
+    fn reclaim_thread_frame_reader_reclaims_only_at_drained_frame_boundaries() {
+        use crate::allocator_reclaim_test_support as reclaim;
+        use std::collections::VecDeque;
+
+        struct ScriptedReader(VecDeque<io::Result<Vec<u8>>>);
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.pop_front() {
+                    Some(Ok(chunk)) => {
+                        let copy = chunk.len().min(buf.len());
+                        buf[..copy].copy_from_slice(&chunk[..copy]);
+                        if copy < chunk.len() {
+                            self.0.push_front(Ok(chunk[copy..].to_vec()));
+                        }
+                        Ok(copy)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        fn raw_frame(body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + body.len() + 4);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            out
+        }
+
+        let name = "tofu-db-test-frame-reader-reclaim";
+        thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let f1 = raw_frame(b"abcd");
+                let mut f2_and_f3 = raw_frame(b"xy");
+                f2_and_f3.extend_from_slice(&raw_frame(b"z"));
+                let scripted = ScriptedReader(VecDeque::from([
+                    Ok(f1[..2].to_vec()),
+                    Ok(f1[2..6].to_vec()),
+                    Ok(f1[6..].to_vec()),
+                    Ok(f2_and_f3),
+                    Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                    Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                ]));
+                let mut reader = ReclaimingFrameReader::new(scripted);
+                let mut buf = [0_u8; 64];
+
+                // No reclaim before first frame or mid-header/mid-body.
+                assert_eq!(reader.read(&mut buf[..4]).unwrap(), 2);
+                assert_eq!(reclaim::stats(name).calls, 0);
+                assert_eq!(reader.read(&mut buf[..2]).unwrap(), 2);
+                assert_eq!(reclaim::stats(name).calls, 0);
+                reader.read_exact(&mut buf[..4]).unwrap();
+                assert_eq!(reclaim::stats(name).calls, 0);
+                reader.read_exact(&mut buf[..4]).unwrap();
+                assert_eq!(reclaim::stats(name).calls, 0);
+
+                // First read after completing frame 1 with empty BufReader reclaims once.
+                // Bump from another thread so this thread's TLS is only updated by
+                // `ReclaimingFrameReader` itself.
+                let t1 = thread::spawn(|| {
+                    let target = crate::allocator_reclaim_generation_for_test() + 1;
+                    crate::reclaim_allocator_memory();
+                    target
+                })
+                .join()
+                .unwrap();
+                reader.read_exact(&mut buf[..10]).unwrap();
+                let s1 = reclaim::stats(name);
+                assert_eq!(s1.calls, 1);
+                assert_eq!(s1.forced, 1);
+                assert!(reclaim::last_thread_generation() >= t1);
+
+                // Frame 3 is already buffered in BufReader: reading it must NOT reclaim.
+                reader.read_exact(&mut buf[..9]).unwrap();
+                assert_eq!(reclaim::stats(name).calls, 1);
+
+                // BufReader is now drained: next read reclaims before hitting WouldBlock.
+                let err = reader.read(&mut buf[..4]).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(reclaim::stats(name).calls, 2);
+
+                // Retry after WouldBlock with a new global generation reclaims once forced.
+                let t2 = thread::spawn(|| {
+                    let target = crate::allocator_reclaim_generation_for_test() + 1;
+                    crate::reclaim_allocator_memory();
+                    target
+                })
+                .join()
+                .unwrap();
+                let err = reader.read(&mut buf[..4]).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                let s2 = reclaim::stats(name);
+                assert_eq!(s2.calls, 3);
+                assert!(s2.forced > s1.forced);
+                assert!(reclaim::last_thread_generation() >= t2);
+
+                // EOF retry with unchanged generation performs zero reclaim calls.
+                let gen_before_eof = reclaim::last_thread_generation();
+                assert_eq!(reader.read(&mut buf[..4]).unwrap(), 0);
+                if crate::allocator_reclaim_generation_for_test() == gen_before_eof {
+                    assert_eq!(reclaim::stats(name).calls, 3);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_unix_socket_refuses_symlink_and_unsafe_temp_subdir() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"preserve").unwrap();
+        let link = dir.path().join("s.sock");
+        symlink(&victim, &link).unwrap();
+
+        let server = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap();
+        let err = server.with_unix_socket(link.clone()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "must not unlink pre-existing symlink"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve");
+
+        let wide = std::env::temp_dir().join(format!(
+            "tofu-db-unsafe-dir-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            ensure_private_unix_dir(&wide).is_err(),
+            "strict ensure_private_unix_dir must refuse 0o755 subdir"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&wide)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        let parent_link = std::env::temp_dir().join(format!(
+            "tofu-db-link-dir-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        symlink(&wide, &parent_link).unwrap();
+        let server = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap();
+        let link_res = server.with_unix_socket(parent_link.join("s.sock"));
+        let _ = std::fs::remove_file(&parent_link);
+        assert!(
+            link_res.is_err(),
+            "must refuse symlinked parent subdir under temp_dir"
+        );
+        // Existing user-owned temp subdir is tightened to 0o700 before bind,
+        // preserving compatibility with `tempfile::tempdir()` callers while
+        // closing the pre-chmod window.
+        let server = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap();
+        let bound_wide = server.with_unix_socket(wide.join("s.sock")).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&wide)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        drop(bound_wide);
+        let _ = std::fs::remove_dir_all(&wide);
+
+        // Missing parent subdir under temp_dir is created 0o700.
+        let created_sub =
+            std::env::temp_dir().join(format!("tofu-db-new-dir-{}", uuid::Uuid::new_v4().simple()));
+        let bound_new = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap()
+        .with_unix_socket(created_sub.join("s.sock"))
+        .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&created_sub)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        drop(bound_new);
+        let _ = std::fs::remove_dir_all(&created_sub);
+
+        // Regular file is refused without unlinking; stale socket is replaced with mode 0o600.
+        let server = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            server.with_unix_socket(victim.clone()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve");
+
+        let stale = dir.path().join("stale.sock");
+        let stale_listener = UnixListener::bind(&stale).unwrap();
+        drop(stale_listener);
+        let bound = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap()
+        .with_unix_socket(stale.clone())
+        .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&stale)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        drop(bound);
     }
 }

@@ -70,86 +70,116 @@ function _nativeRegenerateInputOptions(resolved, inputEdit) {
 }
 
 /* Recovery never creates a durable browser flag. A page reload leaves the
- * ordinary settled Stop/Continue/Regenerate controls as the only continuation. */
-const _explicitFallbackRecovery = createExplicitFallbackRecovery({
-  hydrate(conversationId) {
-    return runtimeScope.ConversationTurnStore.hydrateConversation({ id: conversationId });
+ * ordinary settled Stop/Continue/Regenerate controls as the only continuation.
+ * Demand-loaded on first 429 fallback click so startup pays zero bytes. */
+let _explicitFallbackRecoveryReal = null;
+let _explicitFallbackRecoveryLoading = null;
+function _ensureExplicitFallbackRecovery() {
+  if (_explicitFallbackRecoveryReal) return Promise.resolve(_explicitFallbackRecoveryReal);
+  if (!_explicitFallbackRecoveryLoading) {
+    _explicitFallbackRecoveryLoading = loadLazyFeature(
+      'explicitFallbackRecovery',
+      () => import('../conversation/application/explicit-fallback-recovery'),
+    ).then(({ createExplicitFallbackRecovery }) => {
+      if (_explicitFallbackRecoveryReal) return _explicitFallbackRecoveryReal;
+      _explicitFallbackRecoveryReal = createExplicitFallbackRecovery({
+        hydrate(conversationId) {
+          return runtimeScope.ConversationTurnStore.hydrateConversation({ id: conversationId });
+        },
+        subscribe(conversationId, changed) {
+          const store = runtimeScope.ConversationTurnStore.ensureRuntimeStore(conversationId);
+          return store.subscribe(changed);
+        },
+        readState(conversationId) {
+          return runtimeScope.ConversationTurnStore.readRuntimeState(conversationId);
+        },
+        async prepareTarget(offer, state, signal) {
+          const conv = (typeof conversations !== 'undefined'
+            ? conversations.find(item => item?.id === offer.conversationId) : null)
+            || { id: offer.conversationId };
+          const phase = state.livePhase;
+          const turn = state.turnsById[offer.turnId];
+          const active = state.activeAttemptPhase?.attemptId
+            ? state.activeAttemptPhase.attemptId === offer.attemptId
+            : turn?.currentAttemptId === offer.attemptId;
+          if (!active || !configuredFallbackPhaseOffer(
+              phase, turn, _registeredFallbackRoute(offer.conversationId))
+              || state.commandPending[offer.turnId]
+              || turn.projectionRevision !== offer.projectionRevision
+              || turn.currentAttemptId !== offer.attemptId
+              || turn.projection?.model && turn.projection.model !== offer.currentModel) {
+            throw new Error('The 429 wait or fallback route changed; no Attempt was stopped.');
+          }
+          const previous = _captureFallbackSelectionEffects();
+          try {
+            const row = _registeredModels.find(item => item.model_id === offer.model);
+            if (!row || selectModelRoute(row) !== true
+                || config.model !== offer.model) {
+              throw new Error('The configured fallback is not an available chat route.');
+            }
+            const resolved = await _buildConvConfig(conv);
+            /* The read resolved the fallback route explicitly selected above. Do
+             * not let its conv_settings write-back silently switch it later. */
+            if (signal.aborted) throw new DOMException('Recovery superseded', 'AbortError');
+            if (resolved.disableModelFallback === true) {
+              throw new Error('This execution disables model fallback.');
+            }
+            for (const key of ['autopilot', 'activeFlow', 'flowDefinition', 'flowBuiltin', 'flowId', '_projectDispatchAdmission']) {
+              if (resolved[key]) throw new Error('Explicit fallback is limited to ordinary main-lane chat.');
+            }
+            return { config: resolved };
+          } finally {
+            _restoreFallbackSelectionEffects(previous);
+          }
+        },
+        contextInputUpdate(turn, state) {
+          return _nativeResumeCtxOptions({ turn, state }, 'checkpoint_resume');
+        },
+        regenerateInputUpdate(turn, state) {
+          return _nativeRegenerateInputOptions({ turn, state });
+        },
+        abortAttempt(attemptId) {
+          return runtimeScope.ConversationTurnStore.abortAttempt(attemptId);
+        },
+        operateAttempt(command) {
+          return runtimeScope.ConversationTurnStore.operateConversation(
+            { id: command.conversationId }, command.turnId, command.operation, command.config, {
+              commandId: command.commandId,
+              ...(command.resumeAnchor ? { resumeAnchor: command.resumeAnchor } : {}),
+              ...(command.inputUpdate ? { inputUpdate: command.inputUpdate } : {}),
+              ...(command.expectedInputProjectionRevision !== undefined
+                ? { expectedInputProjectionRevision: command.expectedInputProjectionRevision } : {}),
+            },
+          );
+        },
+        hasAuthoritativeCommand(conversationId, commandId) {
+          return runtimeScope.ConversationTurnStore.hasAuthoritativeCommand(conversationId, commandId);
+        },
+        reportError(error) {
+          if (typeof showToast === 'function') {
+            showToast(error?.message || 'Explicit fallback recovery failed', 'error');
+          }
+        },
+        commandId: createTurnCommandId,
+      });
+      return _explicitFallbackRecoveryReal;
+    }).catch((error) => {
+      _explicitFallbackRecoveryLoading = null;
+      throw error;
+    });
+  }
+  return _explicitFallbackRecoveryLoading;
+}
+const _explicitFallbackRecovery = Object.freeze({
+  retryOffer() {
+    return _explicitFallbackRecoveryReal ? _explicitFallbackRecoveryReal.retryOffer() : null;
   },
-  subscribe(conversationId, changed) {
-    const store = runtimeScope.ConversationTurnStore.ensureRuntimeStore(conversationId);
-    return store.subscribe(changed);
+  use(offer) {
+    return _ensureExplicitFallbackRecovery().then((owner) => owner.use(offer));
   },
-  readState(conversationId) {
-    return runtimeScope.ConversationTurnStore.readRuntimeState(conversationId);
+  retry() {
+    return _explicitFallbackRecoveryReal ? _explicitFallbackRecoveryReal.retry() : Promise.resolve();
   },
-  async prepareTarget(offer, state, signal) {
-    const conv = (typeof conversations !== 'undefined'
-      ? conversations.find(item => item?.id === offer.conversationId) : null)
-      || { id: offer.conversationId };
-    const phase = state.livePhase;
-    const turn = state.turnsById[offer.turnId];
-    const active = state.activeAttemptPhase?.attemptId
-      ? state.activeAttemptPhase.attemptId === offer.attemptId
-      : turn?.currentAttemptId === offer.attemptId;
-    if (!active || !configuredFallbackPhaseOffer(
-        phase, turn, _registeredFallbackRoute(offer.conversationId))
-        || state.commandPending[offer.turnId]
-        || turn.projectionRevision !== offer.projectionRevision
-        || turn.currentAttemptId !== offer.attemptId
-        || turn.projection?.model && turn.projection.model !== offer.currentModel) {
-      throw new Error('The 429 wait or fallback route changed; no Attempt was stopped.');
-    }
-    const previous = _captureFallbackSelectionEffects();
-    try {
-      const row = _registeredModels.find(item => item.model_id === offer.model);
-      if (!row || selectModelRoute(row) !== true
-          || config.model !== offer.model) {
-        throw new Error('The configured fallback is not an available chat route.');
-      }
-      const resolved = await _buildConvConfig(conv);
-      /* The read resolved the fallback route explicitly selected above. Do
-       * not let its conv_settings write-back silently switch it later. */
-      if (signal.aborted) throw new DOMException('Recovery superseded', 'AbortError');
-      if (resolved.disableModelFallback === true) {
-        throw new Error('This execution disables model fallback.');
-      }
-      for (const key of ['autopilot', 'activeFlow', 'flowDefinition', 'flowBuiltin', 'flowId', '_projectDispatchAdmission']) {
-        if (resolved[key]) throw new Error('Explicit fallback is limited to ordinary main-lane chat.');
-      }
-      return { config: resolved };
-    } finally {
-      _restoreFallbackSelectionEffects(previous);
-    }
-  },
-  contextInputUpdate(turn, state) {
-    return _nativeResumeCtxOptions({ turn, state }, 'checkpoint_resume');
-  },
-  regenerateInputUpdate(turn, state) {
-    return _nativeRegenerateInputOptions({ turn, state });
-  },
-  abortAttempt(attemptId) {
-    return runtimeScope.ConversationTurnStore.abortAttempt(attemptId);
-  },
-  operateAttempt(command) {
-    return runtimeScope.ConversationTurnStore.operateConversation(
-      { id: command.conversationId }, command.turnId, command.operation, command.config, {
-        commandId: command.commandId,
-        ...(command.resumeAnchor ? { resumeAnchor: command.resumeAnchor } : {}),
-        ...(command.inputUpdate ? { inputUpdate: command.inputUpdate } : {}),
-        ...(command.expectedInputProjectionRevision !== undefined
-          ? { expectedInputProjectionRevision: command.expectedInputProjectionRevision } : {}),
-      },
-    );
-  },
-  hasAuthoritativeCommand(conversationId, commandId) {
-    return runtimeScope.ConversationTurnStore.hasAuthoritativeCommand(conversationId, commandId);
-  },
-  reportError(error) {
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Explicit fallback recovery failed', 'error');
-    }
-  },
-  commandId: createTurnCommandId,
 });
 
 /* Resume operations that reopen an interrupted attempt on the same lane.
@@ -197,7 +227,7 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
         conv, turnId, operation, cfg, current,
       );
     } catch (error) {
-      const refusal = laterTurnsRefusal(error);
+      const refusal = await laterTurnsRefusal(error);
       if (!refusal) throw error;
       if (refusal.closure.count === 0 && !retriedEmptyClosure) {
         /* The Turns the owner agreed to discard are already gone: nothing
@@ -207,6 +237,7 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
           ...current,
           commandId: laterTurnsDiscardCommandId(options.commandId, []),
           discardLaterTurnIds: undefined,
+          discardLaterTurnsReviewRevision: undefined,
         };
         continue;
       }
@@ -216,10 +247,22 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
       if (!acknowledged) return null;
       current = {
         ...current,
-        commandId: laterTurnsDiscardCommandId(options.commandId, acknowledged),
+        commandId: laterTurnsDiscardCommandId(options.commandId, acknowledged, refusal.reviewRevision),
         discardLaterTurnIds: acknowledged,
+        discardLaterTurnsReviewRevision: refusal.reviewRevision,
       };
     }
+  }
+}
+
+async function _recoverAfterTurnMutationError(conv, error, fallbackMessage) {
+  try {
+    await runtimeScope.ConversationTurnStore.hydrateConversation(conv);
+  } catch (hydrateError) {
+    console.warn('[ConversationTurnStore] recovery hydrate failed after mutation error:', hydrateError);
+  }
+  if (typeof showToast === 'function') {
+    showToast(error?.message || fallbackMessage, 'error');
   }
 }
 
@@ -246,11 +289,7 @@ async function _operateNativeTurn(conv, turnId, operation, inputEdit) {
     );
     return response !== null;
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || `${operation} failed`, 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, `${operation} failed`);
     return false;
   }
 }
@@ -271,7 +310,7 @@ async function _resumeInterruptedConversationById(conversationId) {
     console.warn('[PendingResume] hydrate failed for', conversationId, error);
     return false;
   }
-  const pick = pickPendingResumeTurn(
+  const pick = await pickPendingResumeTurn(
     runtimeScope.ConversationTurnRead?.ordered?.(conv) || [],
   );
   if (!pick) return false;
@@ -328,11 +367,7 @@ async function _commitNativeTurnEdit(conv, turnId, projection, content) {
     );
     return true;
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Edit failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Edit failed');
     return false;
   }
 }
@@ -423,14 +458,18 @@ function _blobToBase64(blob) {
  * itself bumps. Writing it back verbatim would leave a turn image that can
  * never load again and that the model cannot see. Re-home those bytes as an
  * uploaded image so the edited projection references a durable URL. */
-async function _durableEditedImages(images) {
+async function _durableEditedImages(images, resend) {
   return Promise.all((images || []).map(async (image) => {
-    if (!_isLazyTurnImagePreview(image)) return image;
+    if (!_isLazyTurnImagePreview(image)) {
+      return resend ? _ensureOwnedImageAttachment(image) : image;
+    }
     const response = await Api.images.readTurnImage(image.preview);
     if (!response?.ok) throw new Error(`Image reload failed (${response.status})`);
     const blob = await response.blob();
     const mediaType = blob.type || image.mediaType || 'image/png';
-    const uploaded = await Api.images.upload({ base64: await _blobToBase64(blob), mediaType });
+    const base64 = await _blobToBase64(blob);
+    if (resend) return _ensureOwnedImageAttachment({ base64, mediaType });
+    const uploaded = await Api.images.upload({ base64, mediaType });
     if (!uploaded?.url) throw new Error('Image upload failed');
     return { ...image, mediaType, url: uploaded.url, preview: uploaded.url };
   }));
@@ -448,7 +487,7 @@ async function _editNativeTurn(conv, turnId) {
       || projection.pdfTexts?.length || projection.attachments?.length,
   );
   if (typeof openTurnInlineEditor === 'function') {
-    const session = openTurnInlineEditor({
+    const session = await openTurnInlineEditor({
       conversationId: conv.id,
       turnId,
       text: currentText,
@@ -487,7 +526,7 @@ async function _editNativeTurn(conv, turnId) {
       async onSubmit({ text, resend, images: editedImages }) {
         let images;
         try {
-          images = editedImages && await _durableEditedImages(editedImages);
+          images = editedImages && await _durableEditedImages(editedImages, resend);
         } catch (error) {
           if (typeof showToast === 'function') {
             showToast(error?.message || 'Edit failed', 'error');
@@ -547,11 +586,7 @@ async function _deleteNativeTurn(conv, turnId) {
   try {
     await runtimeScope.ConversationTurnStore.deleteConversationTurns(conv, turnIds);
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Delete failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Delete failed');
   }
 }
 
@@ -651,6 +686,9 @@ async function _createNativeBranchFromSelection(
 ) {
   if (!conv || !parentTurnId || !title?.trim()
       || typeof runtimeScope.ConversationTurnStore === 'undefined') return false;
+  const { createSelectionBranch } = await loadLazyFeature(
+    'selectionBranch', () => import('../selection-branch'),
+  );
   return createSelectionBranch({
     create: () => runtimeScope.ConversationTurnStore.createBranchLane(
       conv, parentTurnId, {
@@ -772,9 +810,15 @@ async function sendBranchMessage(text, images) {
     replyQuotes = getPendingReplyQuotes() || [];
     if (replyQuotes.length) clearReplyQuote();
   }
+  const rawImages = Array.isArray(images) ? images : [];
+  let normalizedImages = rawImages;
+  if (rawImages.length && typeof _ensureOwnedImageAttachment === 'function') {
+    normalizedImages = await Promise.all(rawImages.map((image) =>
+      _ensureOwnedImageAttachment(image)));
+  }
   const payload = {
     text: String(text || ''),
-    images: images || [],
+    images: normalizedImages,
     ...(replyQuotes.length ? { replyQuotes } : {}),
   };
   try {
@@ -796,11 +840,7 @@ async function sendBranchMessage(text, images) {
       },
     );
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* best-effort recovery */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Branch send failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Branch send failed');
   }
 }
 
@@ -834,8 +874,7 @@ async function _deleteNativeBranch(conv, parentTurnId, laneId) {
       conv, parentTurnId, laneId,
     );
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); } catch (_e) { /* best effort */ }
-    if (typeof showToast === 'function') showToast('Branch delete failed', 'error');
+    await _recoverAfterTurnMutationError(conv, error, 'Branch delete failed');
   }
 }
 
@@ -884,13 +923,13 @@ async function _removeNativeQueueItem(conv, queueId) {
   }
 }
 
-async function _mutateNativeTurnFiles(conv, turnId, operation) {
+async function _mutateNativeTurnFiles(conv, turnId, operation, resumeRequest) {
   const service = runtimeScope.ConversationTurnStore;
   if (!conv || !turnId || !service?.mutateConversationFileChanges) return;
   const current = service.ensureRuntimeStore(conv.id)
     .getState().turnsById[turnId];
   const count = current?.projection?.fileChanges?.count || 0;
-  if (operation === 'undo' && typeof showConfirm === 'function') {
+  if (operation === 'undo' && !resumeRequest && typeof showConfirm === 'function') {
     const confirmed = await showConfirm(
       typeof t === 'function'
         ? t('project.undoTurnConfirm', { count })
@@ -901,7 +940,7 @@ async function _mutateNativeTurnFiles(conv, turnId, operation) {
   }
   try {
     const response = await service.mutateConversationFileChanges(
-      conv, turnId, operation,
+      conv, turnId, operation, resumeRequest,
     );
     const effect = response?.effect || {};
     if (typeof showToast === 'function') {
@@ -928,7 +967,7 @@ async function _mutateNativeTurnFiles(conv, turnId, operation) {
   }
 }
 
-const _nativeTurnRenderers = createClassicConversationRenderers({
+const _nativeTurnRenderers = createLazyClassicConversationRenderers({
 
   configuredFallbackTarget: _registeredFallbackRoute,
   explicitFallbackRetry(conversationId, turnId) {
@@ -1004,6 +1043,13 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       : null;
   },
   renderToolBlockHtml(block, turn) {
+    /* A settled turn can never receive a human-guidance answer again — the
+     * backend pending-request map is process-local and the blocked handler
+     * either finalized the round itself (user Stop) or died with the process
+     * (server restart, which leaves the persisted round at awaiting_human
+     * forever). The renderer downgrades those leftovers to an expired,
+     * non-interactive card off this flag. */
+    const turnSettled = !(turn.status === 'pending' || turn.status === 'running');
     const sourceRound = block.round || {
       attemptId: block.source?.attemptId,
       taskId: block.source?.taskId,
@@ -1015,15 +1061,8 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       toolArgs: block.input,
       toolContent: block.result?.content,
       result: block.result,
-      status: block.result?.status,
+      status: block.result?.status ?? (!turnSettled ? 'searching' : undefined),
     };
-    /* A settled turn can never receive a human-guidance answer again — the
-     * backend pending-request map is process-local and the blocked handler
-     * either finalized the round itself (user Stop) or died with the process
-     * (server restart, which leaves the persisted round at awaiting_human
-     * forever). The renderer downgrades those leftovers to an expired,
-     * non-interactive card off this flag. */
-    const turnSettled = !(turn.status === 'pending' || turn.status === 'running');
     /* A settled turn that died inside ask_human keeps the persisted question
      * round at awaiting_human forever. When its settlement offers the
      * answer_guidance resume option for THIS question, the expired card
@@ -1102,9 +1141,15 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
      * back through the positional compatibility message array: that would
      * make an otherwise keyed render depend on array order and a second
      * projection snapshot. */
+    const conv = typeof getConvById === 'function'
+      ? getConvById(turn.source.conversationId) : null;
+    const _verification = typeof summarizeTurnVerification === 'function'
+      ? summarizeTurnVerification(turn) : null;
     const finishProjection = {
       ...turn.source.projection,
       _conversationId: turn.source.conversationId,
+      _conversationModel: conv?.model || conv?.settings?.model || '',
+      _conversationProviderId: conv?.provider_id || conv?.settings?.preferredProviderId || '',
       ...(turn.taskId ? { _taskId: turn.taskId } : {}),
       _turnStatus: turn.status,
       _turnSettlement: turn.source.settlement || {},
@@ -1113,12 +1158,24 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       _turnUpdatedAt: Number(turn.source.updatedAt) || 0,
       _commandPending: turn.commandPending || null,
       waitingOn: turn.source.projection.waitingOn,
+      ...(_verification ? { _verification } : {}),
     };
     if (turn.metadata.fallbackInTimeline) {
       delete finishProjection.fallbackModel;
       delete finishProjection.fallbackFrom;
       delete finishProjection.fallbackReason;
       delete finishProjection.fallbackKind;
+    } else if (!finishProjection.fallbackModel && turn.metadata.fallback?.model) {
+      finishProjection.fallbackModel = turn.metadata.fallback.model;
+      if (turn.metadata.fallback.from) {
+        finishProjection.fallbackFrom = turn.metadata.fallback.from;
+      }
+      if (turn.metadata.fallback.reason) {
+        finishProjection.fallbackReason = turn.metadata.fallback.reason;
+      }
+      if (turn.metadata.fallback.kind) {
+        finishProjection.fallbackKind = turn.metadata.fallback.kind;
+      }
     }
     const html = renderFinishInfo(finishProjection, turn.turnId);
     if (!html) return '';
@@ -1127,21 +1184,7 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
     const finish = holder.firstElementChild;
     return finish?.classList.contains('message-finish') ? finish.innerHTML : html;
   },
-  renderContextProvenanceHtml,
-  contextProvenanceFacts,
-  renderProvenanceBlockHtml(block) {
-    const value = block.value || {};
-    const passive = { ...value };
-    const awaiting = !value.mcpLoginHint?.phase || value.mcpLoginHint.phase === 'awaiting_approval';
-    if (awaiting) delete passive.mcpLoginHint;
-    if (Array.isArray(passive.preferencesLearned)) {
-      passive.preferencesLearned = passive.preferencesLearned.filter(item => !item.pending);
-      if (!passive.preferencesLearned.length) delete passive.preferencesLearned;
-    }
-    return (awaiting ? renderMcpLoginHintHtml(value.mcpLoginHint) : '')
-      + renderTurnProvenanceHtml(passive)
-      + renderPreferenceLearnedHtml(value.preferencesLearned);
-  },
+  loadProvenancePorts: _loadTurnProvenancePorts,
   resolveMediaUrl(url) {
     return typeof apiUrl === 'function' && String(url || '').startsWith('/')
       ? apiUrl(url) : String(url || '');
@@ -1179,7 +1222,11 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       .catch(() => null);
   },
   async resumeGoalRun(runId) {
-    const { createOrchestrationTaskRequestClient } = await import('../features/orchestration/task-request');
+    const [{ createOrchestrationTaskRequestClient }, { installOrchestrationApiClient, resolveOrchestrationApiClient }] = await Promise.all([
+      import('../features/orchestration/task-request'),
+      import('../features/orchestration/api-client'),
+    ]);
+    installOrchestrationApiClient(Api);
     const result = await createOrchestrationTaskRequestClient({
       api: resolveOrchestrationApiClient(Api),
     }).resume(runId);
@@ -1187,27 +1234,43 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       runId: String(result.runId || ''), error: String(result.error || '') };
   },
   roleLabel(turn) {
+    const translate = (key, fallback) => {
+      const translated = typeof t === 'function' ? t(key) : '';
+      return translated && translated !== key ? translated : fallback;
+    };
     const initiator = turn?.metadata?.origin?.initiator;
     const originLabels = {
-      autopilot: ['initiator.autopilot', 'Autopilot'],
-      proactive: ['initiator.proactive', 'Proactive Agent'],
+      autopilot: ['initiator.autopilot', 'Autonomous'],
+      proactive: ['initiator.proactive', 'Scheduled check'],
       timer: ['initiator.timer', 'Timer'],
-      brain: ['initiator.brain', 'Project Brain'],
-      peer: ['peer.senderLabel', 'Peer'],
+      brain: ['initiator.brain', 'Lead dispatch'],
+      peer: ['peer.senderLabel', 'Coordination'],
       operator: ['peer.operatorLabel', 'Operator'],
       swarm: ['initiator.swarm', 'Auto-continued'],
     };
     if (originLabels[initiator]) {
       const [key, fallback] = originLabels[initiator];
-      const translated = typeof t === 'function' ? t(key) : '';
-      return translated && translated !== key ? translated : fallback;
+      return translate(key, fallback);
     }
     if (turn.actor === 'human') {
-      return typeof t === 'function' ? t('role.you') : 'You';
+      return translate('role.you', 'You');
+    }
+    if (turn.actor === 'virtual_user') {
+      return translate('initiator.leadSchedule', 'System sync');
+    }
+    if (turn.actor === 'assistant') {
+      const convId = turn?.source?.conversationId || '';
+      const coordRole = typeof runtimeScope !== 'undefined'
+        ? runtimeScope.coordinatorRoleForConversation?.(convId) : null;
+      if (coordRole === 'router') return translate('world.role.router', 'Global Router');
+      if (coordRole === 'watchdog') return translate('world.role.watchdog', 'Watchdog');
+      if (coordRole === 'lead' || convId.startsWith('coordinator-')) {
+        return translate('coordinator.roleLead', 'Project Lead');
+      }
+      return 'Agent';
     }
     return {
-      assistant: 'Agent', planner: 'Planner', critic: 'Critic',
-      virtual_user: 'Autopilot',
+      planner: 'Planner', critic: 'Critic',
     }[turn.actor] || turn.actor;
   },
   actionLabel(action, turn, actionView) {
@@ -1246,7 +1309,10 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
   },
 });
 
-const _planDecisionBar = createPlanDecisionBar({
+let _planDecisionBarImpl = null;
+let _planDecisionBarPromise = null;
+let _planDecisionActiveConvId = null;
+const _planDecisionBarOptions = {
   translate(key) {
     return typeof t === 'function' ? t(key) : '';
   },
@@ -1304,24 +1370,114 @@ const _planDecisionBar = createPlanDecisionBar({
       );
     }
   },
-});
+};
+const _planDecisionBar = {
+  activateConversation(conversationId) {
+    _planDecisionActiveConvId = conversationId || null;
+    _planDecisionBarImpl?.activateConversation(_planDecisionActiveConvId);
+  },
+  render(node, conversationId, decision) {
+    if (_planDecisionBarImpl) {
+      _planDecisionBarImpl.render(node, conversationId, decision);
+      return;
+    }
+    if (!_planDecisionBarPromise) {
+      _planDecisionBarPromise = loadLazyFeature(
+        'planDecisionBar', () => import('../conversation/ui/plan-decision-bar'),
+      ).then(({ createPlanDecisionBar }) => {
+        _planDecisionBarImpl = createPlanDecisionBar(_planDecisionBarOptions);
+        _planDecisionBarImpl.activateConversation(_planDecisionActiveConvId);
+        return _planDecisionBarImpl;
+      }).catch((error) => {
+        _planDecisionBarPromise = null;
+        throw error;
+      });
+    }
+    void _planDecisionBarPromise.then((bar) => {
+      if (node.isConnected) bar.render(node, conversationId, decision);
+    }).catch(() => {});
+  },
+};
 
-runtimeScope.PaperPreviewPresentation = createPaperPreviewChanges({
-  changed(changes) {
-    const entry = runtimeScope._paperPreviewReceipts;
-    if (typeof entry === 'function') void Promise.resolve(entry(changes)).catch((error) => {
-      console.warn('[PaperPreview] feature unavailable:', error);
+let _paperPreviewChangesImpl = null;
+let _paperPreviewChangesPromise = null;
+function _ensurePaperPreviewChanges() {
+  if (_paperPreviewChangesImpl) return Promise.resolve(_paperPreviewChangesImpl);
+  if (!_paperPreviewChangesPromise) {
+    _paperPreviewChangesPromise = loadLazyFeature(
+      'paperPreviewChanges', () => import('../features/paper/preview-changes'),
+    ).then(({ createPaperPreviewChanges }) => {
+      _paperPreviewChangesImpl = createPaperPreviewChanges({
+        changed(changes) {
+          const entry = runtimeScope._paperPreviewReceipts;
+          if (typeof entry === 'function') void Promise.resolve(entry(changes)).catch((error) => {
+            console.warn('[PaperPreview] feature unavailable:', error);
+          });
+        },
+        discover(conversationId, hint) {
+          runtimeScope._paperPreviewDiscover(conversationId, hint);
+        },
+        activated(conversationId) {
+          const entry = featureRegistry._paperPreviewActivate;
+          if (typeof entry === 'function') entry(conversationId);
+          const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
+          if (conv?.paperDocument) runtimeScope._paperPreviewDiscover(conversationId);
+        },
+      });
+      return _paperPreviewChangesImpl;
+    }).catch((error) => {
+      _paperPreviewChangesPromise = null;
+      throw error;
     });
-  },
-  discover(conversationId, hint) {
-    runtimeScope._paperPreviewDiscover(conversationId, hint);
-  },
-  activated(conversationId) {
-    const entry = featureRegistry._paperPreviewActivate;
-    if (typeof entry === 'function') entry(conversationId);
-
+  }
+  return _paperPreviewChangesPromise;
+}
+function _stateHasPaperPreviewSignal(conversationId, state) {
+  const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
+  if (conv?.paperDocument || typeof featureRegistry._paperPreviewActivate === 'function') return true;
+  const turns = state?.turnsById ? Object.values(state.turnsById) : [];
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const proj = turns[i]?.projection;
+    if (!proj) continue;
+    const files = proj.fileChanges?.files || proj.modifiedFileList;
+    if (Array.isArray(files)) {
+      for (const f of files) {
+        if (f?.source === 'overleaf' || (typeof f?.path === 'string' && /\.(?:tex|ltx|bib|cls|sty|bst)$/i.test(f.path))) {
+          return true;
+        }
+      }
+    }
+    const rounds = proj.toolRounds;
+    if (Array.isArray(rounds)) {
+      for (const r of rounds) {
+        const tn = typeof r?.toolName === 'string' ? r.toolName : '';
+        if (tn.startsWith('mcp__overleaf__') || tn.startsWith('paper_')) return true;
+      }
+    }
+  }
+  return false;
+}
+runtimeScope.PaperPreviewPresentation = Object.freeze({
+  activateConversation(conversationId) {
+    if (_paperPreviewChangesImpl) {
+      _paperPreviewChangesImpl.activateConversation(conversationId);
+      return;
+    }
+    if (!conversationId) return;
     const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
-    if (conv?.paperDocument) runtimeScope._paperPreviewDiscover(conversationId);
+    if (!conv?.paperDocument && typeof featureRegistry._paperPreviewActivate !== 'function') return;
+    void _ensurePaperPreviewChanges().then((impl) => impl.activateConversation(conversationId)).catch(() => {});
+  },
+  observe(conversationId, state, update) {
+    if (_paperPreviewChangesImpl) {
+      _paperPreviewChangesImpl.observe(conversationId, state, update);
+      return;
+    }
+    if (!_stateHasPaperPreviewSignal(conversationId, state)) return;
+    void _ensurePaperPreviewChanges().then((impl) => {
+      impl.activateConversation(activeConvId === conversationId ? conversationId : null);
+      impl.observe(conversationId, state, update);
+    }).catch(() => {});
   },
 });
 
@@ -1331,30 +1487,102 @@ runtimeScope.PlanDecisionPresentation = Object.freeze({
   },
 });
 
-const _automationTimeClient = createAutomationManagementClient();
-// Temporary retained bridge: remove with the shell migration; the typed owner
-// holds the only dialog lifetime and borrows existing conversation lifecycle.
-const _turnReviewPresentation = createTurnReviewPresentation({
-  activeConversationId: () => typeof getActiveConv === 'function' ? getActiveConv()?.id || null : null,
-  load: (convId, turnId, signal) => Api.conversations.turnReview(convId, turnId, signal),
-  save: (convId, turnId, command, signal) => Api.conversations.saveTurnReview(convId, turnId, command, signal),
-  facts: (convId, signal) => Api.conversations.workingFacts(convId, signal),
-  outputs: async (convId, signal) => {
-    const value = await Api.artifacts.forConv(convId, signal);
-    if (!Array.isArray(value?.artifacts)) throw new Error(t('turnReview.outputsError'));
-    return value.artifacts.map(item => ({ id: String(item.id), title: String(item.title || '') }));
+let _automationTimeClient = null;
+function _loadAutomationTimeClient() {
+  if (_automationTimeClient) return Promise.resolve(_automationTimeClient);
+  return import('../api/automations').then(({ createAutomationManagementClient }) => {
+    if (!_automationTimeClient) _automationTimeClient = createAutomationManagementClient();
+    return _automationTimeClient;
+  });
+}
+
+// Demand-loaded turn review dialog: startup pays zero bytes until opened.
+let _turnReviewReal = null;
+let _turnReviewLoading = null;
+let _turnReviewActiveConvId = null;
+function _ensureTurnReviewPresentation() {
+  if (_turnReviewReal) return Promise.resolve(_turnReviewReal);
+  if (!_turnReviewLoading) {
+    _turnReviewLoading = loadLazyFeature(
+      'turnReview',
+      () => import('../features/turn-review/presentation'),
+    ).then(({ createTurnReviewPresentation }) => {
+      if (_turnReviewReal) return _turnReviewReal;
+      _turnReviewReal = createTurnReviewPresentation({
+        activeConversationId: () => typeof getActiveConv === 'function' ? getActiveConv()?.id || null : null,
+        load: (convId, turnId, signal) => Api.conversations.turnReview(convId, turnId, signal),
+        save: (convId, turnId, command, signal) => Api.conversations.saveTurnReview(convId, turnId, command, signal),
+        facts: (convId, signal) => Api.conversations.workingFacts(convId, signal),
+        outputs: async (convId, signal) => {
+          const value = await Api.artifacts.forConv(convId, signal);
+          if (!Array.isArray(value?.artifacts)) throw new Error(t('turnReview.outputsError'));
+          return value.artifacts.map(item => ({ id: String(item.id), title: String(item.title || '') }));
+        },
+        openOutput: id => window.open(Api.artifacts.viewUrl(id), '_blank', 'noopener'),
+        text: (key, fallback) => { const value = t(key); return value && value !== key ? value : fallback; },
+        reportError: message => { if (typeof showToast === 'function') showToast(message, 'error'); },
+      });
+      if (_turnReviewActiveConvId) _turnReviewReal.activate(_turnReviewActiveConvId);
+      return _turnReviewReal;
+    }).catch((error) => {
+      _turnReviewLoading = null;
+      throw error;
+    });
+  }
+  return _turnReviewLoading;
+}
+const _turnReviewPresentation = Object.freeze({
+  open(convId, turnId) {
+    return _ensureTurnReviewPresentation().then((owner) => owner.open(convId, turnId));
   },
-  openOutput: id => window.open(Api.artifacts.viewUrl(id), '_blank', 'noopener'),
-  text: (key, fallback) => { const value = t(key); return value && value !== key ? value : fallback; },
-  reportError: message => { if (typeof showToast === 'function') showToast(message, 'error'); },
+  activate(convId) {
+    _turnReviewActiveConvId = convId || null;
+    _turnReviewReal?.activate(convId);
+  },
+  observe(convId, turnsById) {
+    _turnReviewReal?.observe(convId, turnsById);
+  },
+  disposeConversation(convId) {
+    _turnReviewReal?.disposeConversation(convId);
+  },
+  destroy() {
+    _turnReviewReal?.destroy();
+    _turnReviewReal = null;
+  },
 });
 if (typeof retainedCompositionLifecycle !== 'undefined') {
   retainedCompositionLifecycle.add(() => _turnReviewPresentation.destroy());
 }
 
-const _conversationSurfaceController = createConversationSurfaceController({
+let _postCommitReadFrame = 0;
+function _schedulePostCommitReadPhase() {
+  if (typeof requestAnimationFrame !== 'function') {
+    runtimeScope.renderBackgroundAgents?.();
+    _updateScrollToBottomBtn();
+    runtimeScope.scheduleRailTracks?.();
+    return;
+  }
+  if (_postCommitReadFrame) return;
+  _postCommitReadFrame = requestAnimationFrame(() => {
+    _postCommitReadFrame = 0;
+    runtimeScope.renderBackgroundAgents?.();
+    _updateScrollToBottomBtn();
+    runtimeScope.scheduleRailTracks?.();
+    runtimeScope.cleanupDetachedWaitBlocks?.();
+  });
+}
+
+const _conversationSurfaceRenderers = {
+  ..._nativeTurnRenderers,
+  renderPlanDecision(node, decision, context) {
+    _planDecisionBar.activateConversation(context.conversationId);
+    _planDecisionBar.render(node, context.conversationId, decision);
+  },
+};
+
+const _conversationSurfaceController = createConversationSurfaceControllerCore({
   loadTaskTimePresentations(conversationId, attemptId, signal) {
-    return _automationTimeClient.presentations(conversationId, attemptId, { signal });
+    return _loadAutomationTimeClient().then((client) => client.presentations(conversationId, attemptId, { signal }));
   },
   taskTimePresentationError(error) {
     debugLog(`[automation-time] ${error?.message || error}`);
@@ -1366,13 +1594,7 @@ const _conversationSurfaceController = createConversationSurfaceController({
     return document.getElementById('chatInner');
   },
   schedule: createAnimationFrameScheduler(globalThis).schedule,
-  nativeRenderers: {
-    ..._nativeTurnRenderers,
-    renderPlanDecision(node, decision, context) {
-      _planDecisionBar.activateConversation(context.conversationId);
-      _planDecisionBar.render(node, context.conversationId, decision);
-    },
-  },
+  nativeRenderers: _conversationSurfaceRenderers,
   requestInspectorEnabled() {
     return Boolean(
       typeof _featureFlags !== 'undefined' && _featureFlags?.debug_mode,
@@ -1386,28 +1608,44 @@ const _conversationSurfaceController = createConversationSurfaceController({
    * appears. The signature makes the fill visible to that compare. Cache
    * misses return null and simply rejoin the already-queued batch — no extra
    * requests. */
-  costSignatureSnapshot(state) {
-    const signatures = new Map();
-    if (typeof calcCostCny !== 'function') return signatures;
-    const turnsById = state?.turnsById || {};
-    for (const turnId of entityRecordKeys(turnsById)) {
-      const turn = turnsById[turnId];
-      if (!turn || turn.actor !== 'assistant') continue;
-      if (!['completed', 'interrupted', 'truncated', 'failed']
-          .includes(turn.status)) continue;
-      const projection = turn.projection || {};
-      if (projection.cost || !projection.usage) continue;
-      const cost = calcCostCny(
-        projection.usage,
-        projection.model || '',
-        projection.providerId || projection.provider_id || '',
-      );
-      if (cost && cost.costCny > 0) {
-        signatures.set(turnId, String(cost.costCny));
+  costSignatureSnapshot: (() => {
+    const SETTLED = new Set(['completed', 'interrupted', 'truncated', 'failed']);
+    const unpriced = new WeakMap();
+    const priced = new WeakMap();
+    return function costSignatureSnapshot(state) {
+      const signatures = new Map();
+      const turnsById = typeof calcCostCny === 'function' ? state?.turnsById : null;
+      if (!turnsById) return signatures;
+      let list = unpriced.get(turnsById);
+      if (!list) {
+        list = entityRecordKeys(turnsById).flatMap((id) => {
+          const turn = turnsById[id];
+          return turn && turn.actor === 'assistant' && SETTLED.has(turn.status)
+            && turn.projection && !turn.projection.cost && turn.projection.usage ? [[id, turn]] : [];
+        });
+        if (isPublishedEntityRecord(turnsById)) unpriced.set(turnsById, list);
       }
-    }
-    return signatures;
-  },
+      const conv = typeof getConvById === 'function'
+        ? getConvById(state?.conversationId || (typeof activeConvId !== 'undefined' ? activeConvId : null))
+        : null;
+      const fallbackModel = conv?.model || conv?.settings?.model || '';
+      const fallbackProvider = conv?.provider_id || conv?.settings?.preferredProviderId || '';
+      for (const [id, turn] of list) {
+        let value = priced.get(turn);
+        if (value === undefined) {
+          const p = turn.projection;
+          const cost = calcCostCny(
+            p.usage,
+            p.model || fallbackModel,
+            p.providerId || p.provider_id || fallbackProvider,
+          );
+          if (cost && cost.costCny > 0) priced.set(turn, value = String(cost.costCny));
+        }
+        if (value !== undefined) signatures.set(id, value);
+      }
+      return signatures;
+    };
+  })(),
   getScrollViewport() {
     return document.getElementById('chatContainer');
   },
@@ -1461,6 +1699,10 @@ const _conversationSurfaceController = createConversationSurfaceController({
       void _removeNativeQueueItem(conv, intent.queueId);
       return;
     }
+    if (intent.type === 'clear-pending-queue') {
+      void runtimeScope.clearPendingQueue?.(conv.id);
+      return;
+    }
     if (intent.type === 'open-project-brain') {
         if (typeof runtimeScope.openProjectBrain === 'function') {
           runtimeScope.openProjectBrain();
@@ -1508,6 +1750,46 @@ const _conversationSurfaceController = createConversationSurfaceController({
       return;
     }
     if (!intent.turnId) return;
+    if (intent.type === 'open-diff-drawer') {
+      runtimeScope.openDiffReviewDrawer?.({ turnId: intent.turnId });
+      return;
+    }
+    if (intent.type === 'verify-turn-edits') {
+      const targetTurn = _nativeTurnState(conv, intent.turnId)?.turn
+        || runtimeScope.ConversationTransientTurns?.get?.(conv.id, intent.turnId);
+      const fileSet = new Set();
+      const rawFiles = Array.isArray(targetTurn?.projection?.fileChanges?.files)
+        ? targetTurn.projection.fileChanges.files
+        : [];
+      for (const item of rawFiles) {
+        if (item && typeof item.path === 'string' && item.path.trim()) {
+          fileSet.add(item.path.trim());
+        }
+      }
+      const files = Array.from(fileSet);
+      const prompt = files.length > 0
+        ? (typeof t === 'function'
+            ? t('verification.verifyPromptFiles', { files: files.join(', ') })
+            : `Run the narrowest relevant build/test verification for the edited files (${files.join(', ')}) and report the exact command and exit output.`)
+        : (typeof t === 'function'
+            ? t('verification.verifyPrompt')
+            : 'Run the narrowest relevant build/test verification for the recent edits and report the exact command and exit output.');
+      prefillWorkUnitComposer(document, prompt, () => {
+        if (typeof updateSendButton === 'function') updateSendButton();
+      });
+      return;
+    }
+    if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {
+      if (intent.fileChangesRequest) {
+        void _mutateNativeTurnFiles(
+          conv,
+          intent.turnId,
+          intent.type === 'resume-file-undo' ? 'undo' : 'redo',
+          intent.fileChangesRequest,
+        );
+      }
+      return;
+    }
     if (intent.type === 'undo-turn-files' || intent.type === 'redo-turn-files') {
       void _mutateNativeTurnFiles(
         conv,
@@ -1567,14 +1849,16 @@ const _conversationSurfaceController = createConversationSurfaceController({
       const mediaAttachment = projection.attachments?.find(
         (item) => item?.attachmentId === intent.operation,
       );
-      const isImage = /^image\//i.test(String(mediaAttachment?.mimeType || ''));
+      const isImage = mediaAttachment?.kind === 'image'
+        || /^image\//i.test(String(mediaAttachment?.mimeType || ''));
       const source = safeAttachmentUrl(mediaAttachment?.sourceUrl, isImage);
       if (source && isImage && typeof openImagePreview === 'function') openImagePreview(source);
       else if (source && typeof openVideoUrl === 'function') openVideoUrl(source);
     }
     else if (intent.type === 'open-video' && Number.isInteger(attachmentIndex)) {
+      const videoEntry = projection.videos?.[attachmentIndex];
       const source = safeAttachmentUrl(
-        projection.videos?.[attachmentIndex]?.video_url, false,
+        videoEntry?.sourceUrl || videoEntry?.video_url, false,
       );
       if (source && typeof openVideoUrl === 'function') openVideoUrl(source);
     }
@@ -1685,7 +1969,6 @@ const _conversationSurfaceController = createConversationSurfaceController({
     if (conversationReview.viewed(conv.id,
       runtimeScope.ConversationTurnRead.ordered(conv),
       mountedTurnIds)) renderConversationList();
-    runtimeScope.renderBackgroundAgents?.();
     /* A cold selection commits its empty state before the snapshot lands.
      * Its served model is still unknown there, so the notice the selection
      * held keeps the composer still until a commit with Turns replaces it. */
@@ -1703,22 +1986,33 @@ const _conversationSurfaceController = createConversationSurfaceController({
       conv.id, state,
       mountedTurnIds,
     );
-    /* Running and terminal revisions reconcile into the same data-turn-id
-     * node; this adapter never creates an alternate message identity. */
-    _updateScrollToBottomBtn();
+    /* Defer layout-reading post-commit work (scroll-to-bottom button,
+     * background agent dock mount, and context-rail track geometry) into a
+     * single coalesced rAF read phase so DOM writes never trigger synchronous
+     * forced reflow inside the same commit task. */
+    _schedulePostCommitReadPhase();
     if (typeof buildTurnNav === 'function') buildTurnNav(conv);
     if (typeof _cvRefreshContextGauge === 'function') _cvRefreshContextGauge();
     if (typeof reconcileTurnInlineEditors === 'function') {
       reconcileTurnInlineEditors();
     }
+    runtimeScope.syncConversationDock?.();
   },
-});
+}, (container, options) => createConversationSurfaceEngine(
+  container,
+  options,
+  createConversationSurfaceDesignCore(options, _conversationSurfaceRenderers),
+));
 
 const _conversationTransientTurnOverlay = createTransientTurnOverlay();
 
 runtimeScope.ConversationSurfacePresentation = Object.freeze({
   activateConversation(conversationId) {
     _turnReviewPresentation.activate(conversationId || null);
+    // A new draft replaces #chatInner with the welcome shell without a
+    // conversation render. Release the old Surface now so its rail-track
+    // latch (and observers) never remain on the reused chat hosts.
+    if (!conversationId) _conversationSurfaceController.clearActive();
   },
   isMounted(conversationId) {
     return _conversationSurfaceController.isMounted(conversationId);
@@ -1757,14 +2051,42 @@ function _conversationReadState(conversationOrId) {
  * the classic card answers in the open conversation; a card outside it (the studio person panel) first
  * opens that conversation so the quoted chat reply leaves through the same composer and send pipeline. */
 function _guidanceAnswerPorts(conversationId, turnId, replyInChat, options = {}) {
-  return createAuthenticatedChoiceInteractionPorts({
-    conversationId, turnId,
-    commandId: createTurnCommandId,
-    text: (key, fallback) => { const value = typeof t === 'function' ? t(key) : ''; return value && value !== key ? value : fallback; },
-    replyInChat,
-    displayTranslation: (request) => _guidanceDisplayTranslation(request),
-    deferDisplayTranslation: Boolean(options.deferDisplayTranslation),
-  });
+  const commandId = createTurnCommandId;
+  const text = (key, fallback) => {
+    const value = typeof t === 'function' ? t(key) : '';
+    return value && value !== key ? value : fallback;
+  };
+  const deferDisplayTranslation = Boolean(options.deferDisplayTranslation);
+  let portsPromise = null;
+  const ensurePorts = () => {
+    if (!portsPromise) {
+      portsPromise = loadLazyFeature(
+        'choiceInteraction', () => import('../conversation/application/choice-interaction'),
+      ).then(({ createAuthenticatedChoiceInteractionPorts }) => createAuthenticatedChoiceInteractionPorts({
+        conversationId, turnId, commandId, text, replyInChat,
+        displayTranslation: (request) => _guidanceDisplayTranslation(request),
+        deferDisplayTranslation,
+      })).catch((error) => {
+        portsPromise = null;
+        throw error;
+      });
+    }
+    return portsPromise;
+  };
+  return {
+    commandId,
+    text,
+    async load(interactionId, signal) {
+      return (await ensurePorts()).load(interactionId, signal);
+    },
+    async display(interactionId, signal) {
+      const ports = await ensurePorts();
+      return ports.display ? ports.display(interactionId, signal) : null;
+    },
+    async submit(interactionId, response, submitCommandId, signal) {
+      return (await ensurePorts()).submit(interactionId, response, submitCommandId, signal);
+    },
+  };
 }
 runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanceAnswerPorts(
   conversationId, turnId, async (request) => {
@@ -1777,6 +2099,11 @@ runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanc
  * overlay uses, cached in its presentation store); null leaves them as written. */
 const _GUIDANCE_TRANSLATION_SEPARATOR = '\n‖‖‖\n';
 async function _guidanceDisplayTranslation({ conversationId, guidanceId, question, options, descriptions }) {
+  if (typeof document !== 'undefined'
+      && document.body?.dataset?.workspace === 'world'
+      && (!document.body?.dataset?.conversationDock || document.body?.dataset?.conversationDock === 'closed')) {
+    return null;
+  }
   const conv = conversations.find(item => item?.id === conversationId);
   if (!conv || !convAutoTranslate(conv)) return null;
   const project = (state) => state?.translatedQuestion ? {
@@ -1831,9 +2158,30 @@ runtimeScope.ConversationTurnRead = Object.freeze({
   },
 });
 
-const _backgroundActivityEvidenceChanged = createBackgroundActivityEvidenceObserver();
+const _backgroundActivityEvidenceChanged = (state, update) => (
+  runtimeScope._backgroundActivityEvidenceChangedImpl
+    ? runtimeScope._backgroundActivityEvidenceChangedImpl(state, update)
+    : false
+);
+let _lastSurfaceComp = null;
+function _bridgeComposedUpdate(conv, state, transientState, presentationState, repaint) {
+  const prev = _lastSurfaceComp;
+  const ids = runtimeScope.ConversationSwarmPresentation?.overlaidTurnIds?.(presentationState) || [];
+  _lastSurfaceComp = conv?.id ? { convId: conv.id, state, presentationState, plain: transientState === state, ids } : null;
+  const u = repaint?.update;
+  if (!u || presentationState === state || !prev || prev.convId !== conv?.id || u.previousState !== prev.state
+      || !u.changes || u.changes.reset || transientState !== state || !prev.plain || ids.length !== prev.ids.length) {
+    return repaint || {};
+  }
+  const dirty = new Set(u.changes.turnIds);
+  const prevSet = new Set(prev.ids);
+  if (!ids.every((id) => prevSet.has(id) && (dirty.has(id) || presentationState.turnsById[id] === prev.presentationState.turnsById[id]))) {
+    return repaint || {};
+  }
+  return { ...repaint, update: { ...u, previousState: prev.presentationState } };
+}
 function _renderConversationSurfaceState(conv, state, repaint) {
-  _pageCrashJournal.noteContext();
+  _debugBootBridge.noteContext?.();
 
   // The reducer receipt (store-driven renders only) lets both observers skip
   // Turns a transition did not write.
@@ -1848,10 +2196,13 @@ function _renderConversationSurfaceState(conv, state, repaint) {
   const presentationState = runtimeScope.ConversationSwarmPresentation?.compose?.(
     conv, state, transientState,
   ) || transientState;
+  const effectiveRepaint = _bridgeComposedUpdate(
+    conv, state, transientState, presentationState, repaint,
+  );
   return _conversationSurfaceController.render(
     conv,
     presentationState,
-    repaint || {},
+    effectiveRepaint,
   );
 }
 
@@ -1906,8 +2257,11 @@ runtimeScope.renderAuthoritativeConversationSurface = function (conversationId, 
 runtimeScope.requestAuthoritativeConversationRender = function (
   conversationId, repaint,
 ) {
+  const skipHydrate = repaint?.hydrate === false;
+  const surfaceRepaint = skipHydrate ? { ...repaint } : (repaint || {});
+  if (skipHydrate) delete surfaceRepaint.hydrate;
   if (runtimeScope.renderAuthoritativeConversationSurface(
-    conversationId, repaint || {},
+    conversationId, surfaceRepaint,
   )) return true;
   const service = runtimeScope.ConversationTurnStore;
   const conv = service?.findConversation?.(conversationId)
@@ -1917,8 +2271,8 @@ runtimeScope.requestAuthoritativeConversationRender = function (
   const store = service.ensureRuntimeStore(conversationId);
   const state = store?.getState?.();
   const rendered = state
-    ? _renderConversationSurfaceState(conv, state, repaint || {}) : false;
-  if (store?._snapshotLoaded || conv._localOnly) return Boolean(rendered);
+    ? _renderConversationSurfaceState(conv, state, surfaceRepaint) : false;
+  if (skipHydrate || store?._snapshotLoaded || conv._localOnly) return Boolean(rendered);
   if (!service.hydrateConversation) return Boolean(rendered);
   Promise.resolve(service.hydrateConversation(conv)).catch((error) => {
     console.warn(
@@ -1931,17 +2285,66 @@ runtimeScope.requestAuthoritativeConversationRender = function (
 
 (function installConversationTurnStore(global) {
   'use strict';
+  const _mountedTurnNodeById = new Map();
+  let _mountedTurnCacheConvId = '';
+  function _findMountedTurnNode(conversationId, turnId) {
+    if (activeConvId !== conversationId) return null;
+    const chatInner = document.getElementById('chatInner');
+    if (!chatInner) return null;
+    if (_mountedTurnCacheConvId !== conversationId) {
+      _mountedTurnNodeById.clear();
+      _mountedTurnCacheConvId = conversationId;
+    }
+    const cached = _mountedTurnNodeById.get(turnId);
+    if (cached && cached.isConnected
+        && cached.getAttribute('data-turn-id') === turnId
+        && chatInner.contains(cached)) {
+      return cached;
+    }
+    const found = chatInner.querySelector(`[data-turn-id="${CSS.escape(turnId)}"]`) || null;
+    if (found) _mountedTurnNodeById.set(turnId, found);
+    else _mountedTurnNodeById.delete(turnId);
+    return found;
+  }
   runtimeScope.ConversationTurnStore = createConversationTurnRuntime({
     api: conversationSyncApi,
     streamClientId: requiredApiTransport.pageRequestId(),
 
-    snapshotViewport() {
-      const pane = document.getElementById('chatContainer');
-      return {
-        width: pane?.clientWidth || window.innerWidth,
-        height: pane?.clientHeight || window.innerHeight,
+    snapshotViewport: (() => {
+      let cachedWidth = 0;
+      let cachedHeight = 0;
+      let observedPane = null;
+      let resizeObserver = null;
+      const ensureObserved = (pane) => {
+        if (!pane || pane === observedPane) return;
+        observedPane = pane;
+        if (typeof ResizeObserver === 'function') {
+          if (!resizeObserver) {
+            resizeObserver = new ResizeObserver((entries) => {
+              const box = entries?.[0]?.contentRect;
+              if (box) {
+                cachedWidth = box.width > 0 ? Math.round(box.width) : 0;
+                cachedHeight = box.height > 0 ? Math.round(box.height) : 0;
+              }
+            });
+            if (typeof retainedCompositionLifecycle !== 'undefined') {
+              retainedCompositionLifecycle.add(() => { resizeObserver?.disconnect(); resizeObserver = null; observedPane = null; });
+            }
+          } else {
+            resizeObserver.disconnect();
+          }
+          resizeObserver.observe(pane);
+        }
       };
-    },
+      return function snapshotViewport() {
+        const pane = document.getElementById('chatContainer');
+        ensureObserved(pane);
+        return {
+          width: cachedWidth || window.innerWidth,
+          height: cachedHeight || window.innerHeight,
+        };
+      };
+    })(),
     findConversation(conversationId) {
       if (typeof conversations === 'undefined' || !Array.isArray(conversations)) return null;
       return conversations.find(item => item?.id === conversationId) || null;
@@ -1986,6 +2389,7 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     applySettings(conv, settings, projection) {
       const previousPaper = JSON.stringify(conv.paperDocument || null);
       if (typeof _applySettingsToConv === 'function') _applySettingsToConv(conv, settings, projection);
+      if (activeConvId === conv.id) desktopControl.paint();
       if (activeConvId === conv.id && previousPaper !== JSON.stringify(conv.paperDocument || null)) {
         runtimeScope._paperPreviewDiscover(conv.id);
       }
@@ -2005,14 +2409,11 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     },
     getTurnMountToken: (() => {
       const tracker = createTurnMountTracker({
-        root: typeof document === 'undefined' ? undefined : document,
+        root: typeof document === 'undefined'
+          ? undefined
+          : (document.getElementById('chatContainer') || document),
         observer: typeof MutationObserver === 'function' ? MutationObserver : undefined,
-        findTurn(conversationId, turnId) {
-          return activeConvId === conversationId
-            ? document.getElementById('chatInner')?.querySelector(
-              `[data-turn-id="${CSS.escape(turnId)}"]`,
-            ) || null : null;
-        },
+        findTurn: _findMountedTurnNode,
       });
       if (typeof retainedCompositionLifecycle !== 'undefined') {
         retainedCompositionLifecycle.add(() => tracker.destroy());
@@ -2020,13 +2421,25 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       return tracker.getToken;
     })(),
     isTurnMounted(conversationId, turnId) {
-      const node = activeConvId === conversationId && document.getElementById('chatInner')?.querySelector(
-        `[data-turn-id="${CSS.escape(turnId)}"]`,
-      );
-      // The office keeps the chat column mounted but hidden: a hidden turn has no paint opportunity.
-      return Boolean(node) && node.checkVisibility?.() !== false;
+      const node = _findMountedTurnNode(conversationId, turnId);
+      if (!node || !node.isConnected || node.hidden) return false;
+      // O(1) visibility check matching 01-workspace-dock.css / 38-devices-pill.css
+      // without invoking node.checkVisibility() (which forces synchronous Blink style recalc).
+      const body = document.body;
+      const ws = body?.dataset?.workspace;
+      if ((ws === 'world' && body?.dataset?.conversationDock !== 'chat')
+          || ws === 'devices'
+          || (!ws && document.documentElement?.dataset?.landing === 'world')) {
+        return false;
+      }
+      return !node.closest('[hidden]');
     },
     disposeRenderedState(conversationId) {
+      if (_mountedTurnCacheConvId === conversationId) {
+        _mountedTurnNodeById.clear();
+        _mountedTurnCacheConvId = '';
+      }
+      if (_lastSurfaceComp?.convId === conversationId) _lastSurfaceComp = null;
       _turnReviewPresentation.disposeConversation(conversationId);
       const modelNotice = document.getElementById('composerModelNotice');
       if (modelNotice?.dataset.conversationId === conversationId) {
@@ -2048,6 +2461,10 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       if (typeof showToast === 'function') showToast('停止请求未确认，请重试', 'warning');
     },
     buildNavigation(conv) {
+      // When a Surface paint is already pending, afterConversationCommit will
+      // update the scroll-to-bottom button and turn nav immediately after the
+      // DOM commits — avoiding a duplicate pre-rAF synchronous layout read.
+      if (conv?.id && !_conversationSurfaceController.ownsConversation(conv.id)) return;
       _updateScrollToBottomBtn();
       if (typeof buildTurnNav === 'function') buildTurnNav(conv);
     },
@@ -2065,11 +2482,16 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       console.warn('[ConversationSync] snapshot recovery failed for turn',
                    turnId, error?.message || error);
     },
-    onHealth(conversationId) {
-      if (typeof renderConversationList === 'function') renderConversationList();
+    onHealth(conversationId, health) {
+      if (typeof requestConversationListRender === 'function') requestConversationListRender();
       if (conversationId === activeConvId) {
+        const state = health?.state;
+        const passiveHealth = state === 'recovering' || state === 'offline' || state === 'connecting';
         runtimeScope.requestAuthoritativeConversationRender?.(
-          conversationId, { force: false, forceScroll: false },
+          conversationId,
+          passiveHealth
+            ? { force: false, forceScroll: false, hydrate: false }
+            : { force: false, forceScroll: false },
         );
       }
     },

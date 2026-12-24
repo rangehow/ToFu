@@ -1,5 +1,9 @@
 /** Timer receipt composition over authoritative recovery presentation. Entry points below; dependencies are explicit imports and ports. */
+import '../../../styles/application/08-timer-receipt-shell.css';
+import '../../../styles/application/08-timer-receipt-metadata.css';
+import '../../../styles/application/08-timer-receipt-evidence.css';
 import { escapeHtmlText as escapeValue } from "../../../html-safety";
+import { isActiveToolStatus } from "../../presentation/tool-execution-groups";
 import { TIMER_CARD_POLICY } from "./contracts";
 import { timerNextPollText } from "./labels";
 import { timerHeader } from "./header";
@@ -17,7 +21,9 @@ export function renderTimerCard(round: TimerRound, recovered: TimerRecovery, con
   }
   const polls = recovered.polls;
   const triggered = recovered.triggered;
-  const isActive = round.status === "searching" && !triggered && !round._timerBackground;
+  const isActive = isActiveToolStatus(round.status)
+    && String(round.status ?? "").toLowerCase() !== "queued"
+    && !triggered && !round._timerBackground;
   const timerId = round._timerTimerId || "";
   let totalPolls = 0;
   let lastPoll: TimerPoll | null = null;

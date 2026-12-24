@@ -3,6 +3,41 @@
 //! No user state is removed; unmatched/corrupt catalogue entries remain fenced.
 use super::*;
 
+/// Only a single open main-lane Attempt can receive a live report notice.
+pub(crate) fn single_live_main_attempt(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+) -> io::Result<Option<(String, String)>> {
+    single_live_attempt(database, transaction, conversation_id, "main")
+}
+
+/// The single live Attempt on `lane_id`, or `None` when the lane is empty or
+/// ambiguous.
+pub(crate) fn single_live_attempt(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    lane_id: &str,
+) -> io::Result<Option<(String, String)>> {
+    let prefix = lane_live_attempt_prefix(conversation_id, lane_id)?;
+    let (start, end) = EntityKey::prefix_range(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        TURN_LANE_LIVE_ATTEMPT_NAMESPACE,
+        &prefix,
+    )?;
+    // The second entry proves ambiguity; there is no need to read the rest.
+    let entries = database.entity_scan(transaction, &start, &end, 2)?;
+    let [(key, turn_id)] = entries.as_slice() else {
+        return Ok(None);
+    };
+    let attempt_id = lane_live_attempt_id(key, conversation_prefix(conversation_id)?.len())?;
+    let turn_id = std::str::from_utf8(turn_id)
+        .map_err(|_| invalid_data("lane live attempt Turn identity is malformed"))?;
+    Ok(Some((attempt_id, turn_id.to_owned())))
+}
+
 /// Conversation deletion detaches attempt documents by range retirement, but
 /// the tenant-global dispatch catalogue lies outside those ranges. Every
 /// dispatchable attempt is lane-live, so only live attempts are read.
@@ -232,7 +267,8 @@ fn stranded_dispatchable_entry(
     let Some(created_at_ms) = index_key
         .key_bytes()
         .get(..8)
-        .map(|bytes| u64::from_be_bytes(bytes.try_into().unwrap()))
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map(u64::from_be_bytes)
     else {
         return Ok(None);
     };

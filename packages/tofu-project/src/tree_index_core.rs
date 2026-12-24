@@ -1,11 +1,10 @@
 //! Pure-Rust binary `.tfix` persistence, prefix queries, freshness/refresh
-//! calculations, and disk retention scanning for `tree_index.py` and
-//! `tree_index_storage.py`.
+//! calculations, and disk retention scanning for `tree_index` and
+//! `tree_index_storage`.
 
 use serde_json::{json, Value};
-use std::fs::{self, File};
-use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 use crate::error::{ProjectError, ProjectResult};
@@ -90,7 +89,7 @@ pub fn encode_blob(
     encode_tfix_bytes(root, built_at, paths, sizes, mtimes, partial_dirs)
 }
 
-/// Write a TFIX003 blob directly to `tmp_path` and return its byte length.
+/// Write a TFIX003 blob atomically to `tmp_path` and return its byte length.
 pub fn persist_write(
     root: &str,
     built_at: f64,
@@ -101,9 +100,25 @@ pub fn persist_write(
     tmp_path: &str,
 ) -> ProjectResult<usize> {
     let blob = encode_tfix_bytes(root, built_at, paths, sizes, mtimes, partial_dirs)?;
-    let mut f = File::create(tmp_path)
-        .map_err(|e| ProjectError::os(format!("cannot create {tmp_path}: {e}")))?;
-    f.write_all(&blob)
+    let target = Path::new(tmp_path);
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ProjectError::os(format!(
+                "cannot write {tmp_path}: refusing to write through symbolic link"
+            )));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(ProjectError::os(format!(
+                "cannot write {tmp_path}: path is not a regular file"
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ProjectError::os(format!("cannot write {tmp_path}: {e}")));
+        }
+    }
+    crate::state_file::write_atomic(target, &blob)
         .map_err(|e| ProjectError::os(format!("cannot write {tmp_path}: {e}")))?;
     Ok(blob.len())
 }
@@ -111,7 +126,9 @@ pub fn persist_write(
 /// Read and validate a TFIX003 snapshot on disk. Returns `None` on missing,
 /// corrupt, magic-mismatched, or root-mismatched blobs.
 pub fn load_disk(path: &str, expected_root: &str) -> Option<Value> {
-    let blob = fs::read(path).ok()?;
+    let mut file = crate::fs_compat::open_regular_nofollow(Path::new(path)).ok()?;
+    let mut blob = Vec::new();
+    file.read_to_end(&mut blob).ok()?;
     if blob.len() < HEADER_SIZE {
         return None;
     }
@@ -295,14 +312,17 @@ fn is_20_hex(s: &str) -> bool {
 }
 
 fn parse_staging_pid(name: &str) -> Option<i64> {
-    let rest = name.strip_suffix("")?;
-    if rest.len() < 20 + 10 {
+    let bytes = name.as_bytes();
+    if bytes.len() < 20 + 10 {
         return None;
     }
-    let (hex_part, tail) = rest.split_at(20);
-    if !is_20_hex(hex_part) {
+    if !bytes[..20]
+        .iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return None;
     }
+    let tail = &name[20..];
     let after = tail.strip_prefix(".tfix.tmp.")?;
     let mut parts = after.split('.');
     let pid_s = parts.next()?;
@@ -365,18 +385,28 @@ pub fn storage_scan_dir(
             Ok(m) => m,
             Err(_) => return json!({"ok": false}),
         };
-        let is_reg = (info.mode() & 0o170000) == 0o100000;
-        if !is_reg || info.nlink() != 1 || owner_uid.is_some_and(|u| info.uid() != u) {
+        let is_reg = (crate::fs_compat::meta_mode(&info) & 0o170000) == 0o100000;
+        #[cfg(unix)]
+        let owned_single_link = {
+            use std::os::unix::fs::MetadataExt;
+            info.nlink() == 1 && !owner_uid.is_some_and(|u| info.uid() != u)
+        };
+        #[cfg(not(unix))]
+        let owned_single_link = {
+            let _ = owner_uid;
+            true
+        };
+        if !is_reg || !owned_single_link {
             continue;
         }
-        let mtime = info.mtime() as f64 + (info.mtime_nsec() as f64 / 1_000_000_000.0);
+        let mtime = crate::fs_compat::meta_mtime_secs_f64(&info);
         if let Some(pid) = staging_pid {
             if now_s - mtime > orphan_age_s {
                 stale_staging.push((name, pid));
             }
             continue;
         }
-        let size = info.size();
+        let size = info.len();
         total += size;
         if name == target_name {
             replacement = size;
@@ -396,4 +426,267 @@ pub fn storage_scan_dir(
         "replacement": replacement,
         "stale_staging": stale_staging.into_iter().map(|(n, p)| json!([n, p])).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+
+    #[test]
+    fn tfix_blob_encode_persist_load_and_corruption_rejection() {
+        let dir = TempDirGuard::new("tree-index-").unwrap();
+        let paths = vec![
+            "docs/readme.md".to_owned(),
+            "src/a.rs".to_owned(),
+            "src/sub/b.rs".to_owned(),
+        ];
+        let sizes = vec![100, 250, 500];
+        let mtimes = vec![10, 20, 30];
+        let partials = vec!["vendor".to_owned()];
+
+        let expected_len = tfix_blob_size("/repo", &paths, &partials);
+        let blob = encode_blob("/repo", 1234.5, &paths, &sizes, &mtimes, &partials).unwrap();
+        assert_eq!(blob.len(), expected_len);
+
+        let file = dir.path().join("0123456789abcdef0123.tfix");
+        let written = persist_write(
+            "/repo",
+            1234.5,
+            &paths,
+            &sizes,
+            &mtimes,
+            &partials,
+            file.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written, expected_len);
+
+        // Exact root loads cleanly
+        let loaded = load_disk(file.to_str().unwrap(), "/repo").expect("valid tfix loads");
+        assert_eq!(loaded["built_at"], 1234.5);
+        assert_eq!(loaded["paths"], json!(paths));
+        assert_eq!(loaded["sizes"], json!(sizes));
+        assert_eq!(loaded["partial_dirs"], json!(partials));
+
+        // Mismatched root, bad magic, or truncated blob all return None
+        assert_eq!(load_disk(file.to_str().unwrap(), "/other"), None);
+        let corrupt = dir.path().join("corrupt.tfix");
+        fs::write(&corrupt, b"BADMAGIC12345678901234567890").unwrap();
+        assert_eq!(load_disk(corrupt.to_str().unwrap(), "/repo"), None);
+        fs::write(&corrupt, &blob[..blob.len() - 3]).unwrap();
+        assert_eq!(load_disk(corrupt.to_str().unwrap(), "/repo"), None);
+
+        // Column length mismatch returns ProjectError::Value
+        let err = encode_blob("/repo", 0.0, &paths, &[1], &mtimes, &[]).unwrap_err();
+        assert_eq!(err, ProjectError::Value("column length mismatch".into()));
+    }
+
+    #[test]
+    fn prefix_bounds_covers_matching_grep_candidates_freshness_and_storage_scan() {
+        let paths = vec![
+            "docs/a.md".to_owned(),
+            "src/a.rs".to_owned(),
+            "src/sub/b.rs".to_owned(),
+            "src2/c.rs".to_owned(),
+        ];
+        let sizes = vec![10, 20, 30, 40];
+        let partials = vec!["src/sub".to_owned()];
+
+        assert_eq!(prefix_bounds(&paths, ""), (0, 4));
+        assert_eq!(prefix_bounds(&paths, "src"), (1, 3));
+        assert_eq!(prefix_bounds(&paths, "missing"), (1, 1));
+
+        assert!(covers(&paths, &partials, "src"));
+        assert!(!covers(&paths, &partials, "src/sub"));
+        assert!(!covers(&paths, &partials, "missing"));
+
+        let matches = find_matching(&paths, &sizes, "src", "*.rs", 1, true).unwrap();
+        assert_eq!(matches, vec![("src/a.rs".to_owned(), 20)]);
+
+        let (cands, total) = grep_candidates("/repo", &paths, &sizes, "src", Some("*.rs")).unwrap();
+        assert_eq!(cands, vec!["/repo/src/a.rs", "/repo/src/sub/b.rs"]);
+        assert_eq!(total, 50);
+
+        assert_eq!(freshness_evidence(5.0, 10.0, 20.0), None);
+        let stale = freshness_evidence(15.0, 10.0, 20.0).unwrap();
+        assert_eq!(stale["ageSeconds"], 15.0);
+
+        let backed_off = refresh_schedule(true, 1, 30.0, 10.0, 100.0);
+        assert_eq!(backed_off["unchanged_refreshes"], 2);
+        assert_eq!(backed_off["refresh_after_s"], 60.0);
+        let reset = refresh_schedule(false, 4, 100.0, 10.0, 100.0);
+        assert_eq!(reset["unchanged_refreshes"], 0);
+        assert_eq!(reset["refresh_after_s"], 10.0);
+
+        // storage_scan_dir distinguishes valid .tfix blobs and stale staging files
+        let dir = TempDirGuard::new("tree-scan-").unwrap();
+        let valid_name = "0123456789abcdef0123.tfix";
+        let stale_name = "0123456789abcdef0123.tfix.tmp.4242.1.99";
+        fs::write(dir.path().join(valid_name), b"12345").unwrap();
+        fs::write(dir.path().join(stale_name), b"tmp").unwrap();
+        fs::write(dir.path().join("ignore.txt"), b"x").unwrap();
+
+        let scan = storage_scan_dir(
+            dir.path().to_str().unwrap(),
+            valid_name,
+            None,
+            f64::MAX / 2.0,
+            60.0,
+        );
+        assert_eq!(scan["ok"], true);
+        assert_eq!(scan["total"], 5);
+        assert_eq!(scan["replacement"], 5);
+        assert_eq!(scan["stale_staging"], json!([[stale_name, 4242]]));
+        assert_eq!(
+            storage_scan_dir("/nonexistent/tree/dir", valid_name, None, 0.0, 1.0)["ok"],
+            false
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_nonblocking_fifo_writer<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: worker thread panicked on FIFO");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _reader = open(
+                    fifo,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("{label}: blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_write_and_load_disk_reject_symlinks_and_fifos_without_hanging() {
+        let dir = TempDirGuard::new("tree-index-nf-").unwrap();
+        let paths = vec!["src/a.rs".to_owned()];
+        let sizes = vec![12];
+        let mtimes = vec![34];
+        let partials: Vec<String> = Vec::new();
+
+        let real = dir.path().join("real.tfix");
+        persist_write(
+            "/repo",
+            1.0,
+            &paths,
+            &sizes,
+            &mtimes,
+            &partials,
+            real.to_str().unwrap(),
+        )
+        .unwrap();
+        let orig_bytes = fs::read(&real).unwrap();
+
+        let link = dir.path().join("link.tfix");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(load_disk(link.to_str().unwrap(), "/repo"), None);
+        assert!(persist_write(
+            "/repo",
+            2.0,
+            &paths,
+            &sizes,
+            &mtimes,
+            &partials,
+            link.to_str().unwrap(),
+        )
+        .is_err());
+        assert_eq!(fs::read(&real).unwrap(), orig_bytes);
+
+        let dangling_target = dir.path().join("dangling-target.tfix");
+        let dangling = dir.path().join("dangling.tfix");
+        std::os::unix::fs::symlink(&dangling_target, &dangling).unwrap();
+        assert!(persist_write(
+            "/repo",
+            2.0,
+            &paths,
+            &sizes,
+            &mtimes,
+            &partials,
+            dangling.to_str().unwrap(),
+        )
+        .is_err());
+        assert!(!dangling_target.exists());
+
+        let fifo = dir.path().join("pipe.tfix");
+        crate::fs_compat::make_fifo(&fifo);
+        let fifo_str = fifo.to_str().unwrap().to_owned();
+        let load_str = fifo_str.clone();
+        assert_eq!(
+            crate::state_file::run_nonblocking_fifo(&fifo, "load_disk", move || {
+                load_disk(&load_str, "/repo")
+            }),
+            None
+        );
+        let write_str = fifo_str.clone();
+        assert!(
+            run_nonblocking_fifo_writer(&fifo, "persist_write", move || {
+                persist_write("/repo", 3.0, &paths, &sizes, &mtimes, &partials, &write_str)
+            })
+            .is_err()
+        );
+        assert!(!fs::symlink_metadata(&fifo).unwrap().is_file());
+    }
+
+    #[test]
+    fn load_disk_allows_blobs_larger_than_frame_body_limit() {
+        let dir = TempDirGuard::new("tree-index-big-").unwrap();
+        let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+        let paths = vec!["a".repeat(limit + 1)];
+        let sizes = vec![1];
+        let mtimes = vec![1];
+        let file = dir.path().join("big.tfix");
+        let written = persist_write(
+            "/repo",
+            1.0,
+            &paths,
+            &sizes,
+            &mtimes,
+            &[],
+            file.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(written > limit);
+        let loaded = load_disk(file.to_str().unwrap(), "/repo").expect("large tfix must load");
+        assert_eq!(loaded["paths"][0].as_str().unwrap().len(), limit + 1);
+    }
+
+    #[test]
+    fn parse_staging_pid_handles_multibyte_utf8_names_without_panicking() {
+        assert_eq!(
+            parse_staging_pid("你好世界测试文件名.tfix.tmp.123.1.1"),
+            None
+        );
+        assert_eq!(
+            parse_staging_pid("🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀.tfix.tmp.123.1.1"),
+            None
+        );
+        assert_eq!(
+            parse_staging_pid("0123456789abcdef0123.tfix.tmp.42.7.99"),
+            Some(42)
+        );
+    }
 }

@@ -1,16 +1,116 @@
 /* ══════════════════════════════════════════════════════════════════════════
    SHELL POLISH — Calm Editorial Chrome (strict token-only, zero [data-theme])
-   Responsibility: quiet topbar & system status popover, cohesive borderless
-   sidebar rhythm, focused welcome hero, clean empty-chat composer, and light
-   reading hierarchy. All color/spacing values flow from 00-design-tokens.css.
+   Responsibility: quiet topbar, cohesive borderless sidebar rhythm, focused
+   welcome hero, clean empty-chat composer, and light reading hierarchy. All
+   color/spacing values flow from 00-design-tokens.css.
    ══════════════════════════════════════════════════════════════════════════ */
 
-/* ── 1. Calm Topbar & System Status Popover ────────────────────────────── */
+/* ── 1. Calm Topbar ────────────────────────────────────────────────────── */
 .topbar {
   gap: var(--space-2);
   padding: 0 var(--space-4);
   background: var(--bg-primary);
   border-bottom: var(--control-edge-inset) solid var(--border-light);
+}
+/* Desktop standalone app window: unify the native OS title bar (tinted to
+ * --bg-secondary via <meta name="theme-color"> & Win32 DWMWA_CAPTION_COLOR)
+ * with a sleek 44px top chrome band spanning both sidebar and workspace, then
+ * elevate the main canvas with an inset hairline frame and balanced standalone
+ * sidebar/topbar proportions. */
+html[data-desktop-app="1"] body {
+  background: var(--bg-secondary);
+}
+html[data-desktop-app="1"] .sidebar {
+  --sidebar-width: var(--desktop-sidebar-w);
+  --project-rail-w: var(--desktop-rail-w);
+  --sidebar-list-min: var(--desktop-list-min);
+  width: var(--desktop-sidebar-w);
+  min-width: var(--desktop-sidebar-w);
+  border-right-color: transparent;
+}
+html[data-desktop-app="1"] .sidebar-header {
+  height: var(--desktop-chrome-h);
+  min-height: var(--desktop-chrome-h);
+  padding: 0 var(--space-3);
+  background: var(--bg-secondary);
+  border-bottom: var(--control-edge-inset) solid transparent;
+}
+html[data-desktop-app="1"] .sidebar-header h1 .sidebar-brand {
+  display: none;
+}
+html[data-desktop-app="1"] .sidebar-header .sidebar-tofu-icon {
+  width: var(--space-5);
+  height: var(--space-5);
+}
+html[data-desktop-app="1"] .main {
+  background: var(--bg-secondary);
+}
+html[data-desktop-app="1"] .topbar {
+  height: var(--desktop-chrome-h);
+  min-height: var(--desktop-chrome-h);
+  gap: var(--space-1-5);
+  padding: 0 var(--space-3);
+  background: var(--bg-secondary);
+  border-bottom: var(--control-edge-inset) solid transparent;
+}
+html[data-desktop-app="1"] .topbar-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  min-width: 0;
+}
+html[data-desktop-app="1"] .topbar-tool-btn {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
+}
+html[data-desktop-app="1"] .chat-wrapper,
+html[data-desktop-app="1"] #devicesPageContainer,
+html[data-desktop-app="1"] #knowledgePageContainer {
+  background: var(--bg-primary);
+}
+@media (min-width: 769px) {
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .main > .chat-wrapper,
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .main > #devicesPageContainer:not(:empty),
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .main > #knowledgePageContainer:not(:empty) {
+    border-top: var(--control-edge-inset) solid var(--border);
+    border-left: var(--control-edge-inset) solid var(--border);
+    border-top-left-radius: var(--desktop-canvas-radius);
+  }
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .sidebar.collapsed ~ .main > .chat-wrapper,
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .sidebar.collapsed ~ .main > #devicesPageContainer:not(:empty),
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .sidebar.collapsed ~ .main > #knowledgePageContainer:not(:empty) {
+    border-left-color: transparent;
+    border-top-left-radius: 0;
+  }
+}
+/* Local standalone desktop talks to 127.0.0.1 — hide the remote RTT badge to
+ * keep the desktop topbar calm and uncluttered. */
+html[data-desktop-app="1"][data-desktop-local="1"] #netLatencyBadge {
+  display: none;
+}
+/* Compact standalone windows (e.g. 1080p @ 150% DPI): collapse secondary topbar
+ * button labels to crisp icon triggers so the title never gets crushed. */
+@media (max-width: 1180px) {
+  html[data-desktop-app="1"] .topbar-tools .topbar-tool-btn .topbar-tool-label {
+    display: none;
+  }
+  html[data-desktop-app="1"] .topbar-tools .topbar-tool-btn {
+    padding: 0 var(--space-1-5);
+  }
+}
+/* Safe Window Controls Overlay (installed PWA with WCO): reserve right-hand
+ * titlebar inset for native OS window buttons and enable topbar drag. */
+@media (display-mode: window-controls-overlay) {
+  html[data-desktop-app="1"] .sidebar-header,
+  html[data-desktop-app="1"] .topbar {
+    -webkit-app-region: drag;
+  }
+  html[data-desktop-app="1"] .sidebar-header :is(button, a, input),
+  html[data-desktop-app="1"] .topbar :is(button, a, input, [role="button"]) {
+    -webkit-app-region: no-drag;
+  }
+  html[data-desktop-app="1"] .topbar {
+    padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + var(--space-3));
+  }
 }
 .topbar-title {
   font-size: var(--font-size-lg);
@@ -45,111 +145,217 @@
   color: var(--accent);
   font-weight: var(--weight-semibold);
 }
-
-/* Quiet system status trigger + popover (consolidates RTT, Optimizer & Debug) */
-.topbar-status-menu {
-  position: relative;
+.conv-dock-toggle-btn[aria-expanded="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent-border);
+  font-weight: var(--weight-semibold);
+}
+.conv-dock-toggle-btn[data-live="true"]::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
   flex-shrink: 0;
 }
-.topbar-status-trigger {
-  list-style: none;
+.conv-dock-toggle-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-pill);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--space-1);
-  min-width: var(--control-h-sm);
-  height: var(--control-h-sm);
-  padding: 0 var(--space-2);
-  border: var(--control-edge-inset) solid transparent;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  user-select: none;
-  transition: background var(--motion-fast) var(--ease-standard),
-    color var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
-.topbar-status-trigger::-webkit-details-marker { display: none; }
-.topbar-status-trigger:hover,
-.topbar-status-menu[open] > .topbar-status-trigger {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-  border-color: var(--border);
-}
-.topbar-status-trigger:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-.topbar-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-pill);
-  background: var(--text-tertiary);
-  flex-shrink: 0;
-}
-.topbar-status-menu:has(#netLatencyBadge[data-state="good"]) .topbar-status-dot {
-  background: var(--success-text);
-}
-.topbar-status-menu:has(#netLatencyBadge[data-state="ok"]) .topbar-status-dot {
-  background: var(--warning-text);
-}
-.topbar-status-menu:has(#netLatencyBadge[data-state="poor"]) .topbar-status-dot,
-.topbar-status-menu:has(#netLatencyBadge[data-state="offline"]) .topbar-status-dot {
-  background: var(--error-text);
-}
-.topbar-status-popover {
-  position: absolute;
-  top: calc(100% + var(--space-2));
-  right: 0;
-  z-index: var(--z-dropdown);
-  min-width: 220px;
-  padding: var(--space-2);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  background: var(--surface-elevated);
-  border: var(--control-edge-inset) solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-popover);
-}
-.topbar-status-row {
+.conv-dock-toggle-badge[hidden] { display: none; }
+
+/* ── 1c. Mission Control Sidebar Filter Bar & 3-Tier Permission Pill ────── */
+.sidebar-mission-filter {
   display: flex;
   align-items: center;
-  min-width: 0;
+  gap: var(--space-1);
+  padding: var(--space-1-5) var(--space-3);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+  background: var(--bg-secondary);
+  flex-shrink: 0;
 }
-.topbar-status-popover .net-latency-badge,
-.topbar-status-popover .optimizer-badge {
-  width: 100%;
-  min-height: var(--control-h-sm);
-  padding: 0 var(--space-2);
-  margin: 0;
-  border: var(--control-edge-inset) solid transparent;
-  border-radius: var(--radius-xs);
-  background: transparent;
+.sidebar-mission-filter[hidden] {
+  display: none;
+}
+.smf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-full);
+  border: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-elevated);
   color: var(--text-secondary);
-  box-shadow: none;
-  justify-content: flex-start;
-  font-size: var(--font-size-sm);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: 0;
+  cursor: pointer;
 }
-.topbar-status-popover .optimizer-badge:hover,
-.topbar-status-popover .topbar-status-debug-btn:hover {
-  background: var(--bg-hover);
+.smf-pill:hover {
+  border-color: var(--accent);
   color: var(--text-primary);
 }
-.topbar-status-popover .topbar-status-debug-btn {
-  width: 100%;
-  height: var(--control-h-sm);
-  padding: 0 var(--space-2);
-  justify-content: flex-start;
-  gap: var(--space-2);
-  border-radius: var(--radius-xs);
-  font-family: var(--font-ui);
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-medium);
+.smf-pill[aria-pressed="true"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.smf-pill--live .smf-count {
+  color: var(--accent);
+}
+.smf-pill--warn .smf-count {
+  color: var(--warning-text);
+}
+.smf-count {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+}
+.project-autoapply-toggle[data-permission-tier="full_access"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.project-autoapply-toggle[data-permission-tier="full_access"] .autoapply-dot {
+  background: var(--accent);
+}
+
+/* ── 1b. Unified Owner Attention Center topbar trigger & slide-over drawer ─ */
+.attention-center-btn[aria-expanded="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent-border);
+  font-weight: var(--weight-semibold);
+}
+.attention-center-btn[data-tone="urgent"] {
+  color: var(--error-text);
+}
+.attention-center-btn[data-tone="action"] {
+  color: var(--warning-text);
+}
+.attention-center-badge {
+  min-width: var(--space-4);
+  height: var(--space-4);
+  padding: var(--space-0) var(--space-1);
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-tertiary);
   color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.attention-center-btn[data-tone="urgent"] .attention-center-badge {
+  background: var(--error-bg);
+  color: var(--error-text);
+  border: var(--control-edge-inset) solid var(--error-border);
+}
+.attention-center-btn[data-tone="action"] .attention-center-badge {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border: var(--control-edge-inset) solid var(--warning-border);
+}
+.attention-center-btn[data-tone="updates"] .attention-center-badge {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.attention-center-badge[hidden] { display: none; }
+
+.attention-drawer-backdrop[hidden],
+.attention-drawer[hidden] {
+  display: none;
+}
+.attention-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay);
+  background: var(--backdrop);
+}
+.attention-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(var(--conversation-inspector-width), 94vw);
+  max-width: 100%;
+  z-index: var(--z-modal);
+  border-left: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+}
+
+/* ── 1a. Conversation Context & Execution Dock shell placement ───────────── */
+.conv-dock {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: var(--conv-dock-w);
+  max-width: 100%;
+  z-index: 30;
+}
+.conv-dock[hidden],
+.conv-dock-backdrop[hidden] {
+  display: none;
+}
+.conv-dock-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  background: var(--backdrop);
+}
+@media (min-width: 1100px) {
+  .conv-dock-backdrop { display: none; }
+  body.conv-dock-open:not(.ri-open):not([data-workspace="world"]) .chat-wrapper {
+    padding-right: var(--conv-dock-w);
+    transition: padding-right var(--motion-base) var(--ease-standard);
+  }
+  body.conv-dock-resizing .chat-wrapper {
+    transition: none;
+  }
+  body.conv-dock-open:not(.ri-open):not([data-workspace="world"]) .scroll-to-bottom-btn {
+    left: calc((100% - var(--conv-dock-w)) / 2);
+  }
+}
+@media (max-width: 1099px) {
+  body.conv-dock-open .conv-dock {
+    width: min(var(--conv-dock-w), 92vw);
+    box-shadow: var(--shadow-popover);
+  }
+}
+body[data-workspace="world"] .conv-dock {
+  width: min(var(--conv-dock-w), 92%);
+  box-shadow: var(--shadow-popover);
+}
+body.ri-open .conv-dock,
+body.ri-open .conv-dock-backdrop {
+  display: none;
+}
+/* When the unified Conversation Dock is open, suppress the legacy inline per-turn
+ * rail track so the transcript breathes cleanly without a duplicate right column. */
+body.conv-dock-open .chat-inner,
+body.conv-dock-open .input-inner {
+  --rail-w: 0px !important;
+  --rail-gap: 0px !important;
+}
+body.conv-dock-open .turn-ctx {
+  display: none !important;
 }
 
 /* ── 2. Cohesive Borderless-First Sidebar ──────────────────────────────── */
@@ -166,7 +372,7 @@
   background: var(--surface-control);
   color: var(--text-primary);
   border: var(--control-edge-inset) solid var(--border);
-  box-shadow: var(--s-shadow-xs);
+  box-shadow: none;
   font-weight: var(--weight-semibold);
 }
 .new-chat-btn:hover {
@@ -191,93 +397,121 @@
   color: var(--text-primary);
   border-color: transparent;
 }
-.sidebar-devices-pill {
-  margin: 0;
-  padding: var(--space-3) var(--space-4);
-  border: 0;
+.sidebar-resource-dock {
   border-top: var(--control-edge-inset) solid var(--border-light);
-  border-radius: 0;
-  background: transparent;
 }
-.sidebar-devices-pill:hover {
-  background: var(--bg-hover);
+/* Active conversation left accent spine — single theme-agnostic owner via var(--accent). */
+.conv-item {
+  border-radius: var(--radius-sm);
 }
-.sidebar-devices-pill[aria-current="page"] {
-  background: var(--accent-subtle);
-  border-top-color: var(--border);
+.conv-item::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 0;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+  transition: height var(--motion-base) var(--ease-spring);
+  pointer-events: none;
+}
+.conv-item.active::before {
+  height: 58%;
+}
+.conv-item.active {
+  background: linear-gradient(90deg, var(--accent-subtle) 0%, var(--bg-active) 60%);
 }
 
-/* ── 3. Focused Editorial Welcome Screen ───────────────────────────────── */
-.welcome {
-  gap: var(--space-2);
-  padding: var(--space-6) var(--space-4);
+/* The transcript keeps its own scroll area and bottom-docked composer.
+ * In a new chat the brand, composer and shortcuts form one centered stack. */
+.chat-wrapper:has(#chatInner > .welcome) {
+  background: radial-gradient(ellipse at 50% 35%, var(--accent-subtle), transparent 58%);
+}
+.chat-wrapper:has(#chatInner > .welcome) > .chat-container {
+  flex: 0 1 auto;
+  margin-block-start: auto;
+}
+.chat-inner:has(> .welcome) {
+  padding-block: 0;
+}
+.chat-wrapper .welcome {
+  min-height: 0;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4) var(--space-5);
   animation: none;
 }
-.feature-pills {
-  gap: var(--space-1) var(--space-3);
-  margin-top: var(--space-2);
-  max-width: 520px;
+.chat-wrapper .welcome .welcome-icon {
+  inline-size: var(--space-16);
+  block-size: var(--space-16);
+  margin-block-end: var(--space-2);
 }
-.feature-pill {
-  padding: var(--space-1) 0;
-  border: 0;
-  border-radius: 0;
+.chat-wrapper .welcome .welcome-icon img {
+  animation: none;
+}
+.chat-wrapper .welcome .welcome-icon::before {
+  animation: none;
+}
+.chat-wrapper .welcome h2.tofu-brand {
+  margin: 0;
+  line-height: var(--leading-tight);
+}
+.chat-wrapper:has(#chatInner > .welcome) > .input-area {
   background: transparent;
-  box-shadow: none;
-  color: var(--text-tertiary);
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-regular);
-  gap: var(--space-1);
+  border-top: 0;
+  padding-block-start: 0;
+  margin-block-end: auto;
 }
-.feature-pill:hover {
-  background: transparent;
-  border-color: transparent;
-  color: var(--text-secondary);
-  transform: none;
-  box-shadow: none;
+.chat-wrapper:has(#chatInner > .welcome) .input-inner {
+  min-width: 0;
+  width: min(var(--conversation-reading-measure), 100% - var(--space-8));
+  max-width: none;
+  margin-inline: auto;
 }
-.welcome-browser-install {
-  max-width: var(--conversation-reading-measure);
-  width: 100%;
-  margin-top: var(--space-3);
-  padding: var(--space-2) var(--space-4);
-  border: var(--control-edge-inset) solid var(--border-light);
-  border-radius: var(--radius-sm);
-  background: var(--surface-panel);
-  box-shadow: none;
-  gap: var(--space-3);
+.chat-wrapper:has(#chatInner > .welcome) .input-box {
+  margin-block-start: 0;
 }
-.welcome-browser-install__copy strong {
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-medium);
-  color: var(--text-primary);
+.welcome-shortcuts {
+  display: none;
 }
-.welcome-browser-install__copy span {
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
+.chat-wrapper:has(#chatInner > .welcome) .welcome-shortcuts {
+  display: grid;
+  justify-items: stretch;
+  gap: var(--space-2);
+  margin-block-start: var(--space-3);
 }
-.welcome-browser-install .ui-btn.welcome-browser-install__action {
-  height: var(--control-h-sm);
-  padding: 0 var(--space-3);
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-medium);
-  border-radius: var(--radius-xs);
-  background: var(--surface-control);
-  color: var(--text-primary);
-  border: var(--control-edge-inset) solid var(--border);
-  box-shadow: none;
+.chat-wrapper:has(#chatInner > .welcome) .input-footer {
+  display: none;
 }
-.welcome-browser-install .ui-btn.welcome-browser-install__action:hover {
-  background: var(--surface-control-hover);
-  border-color: var(--accent);
-  color: var(--accent);
+@media (max-width: 768px) {
+  .chat-wrapper:has(#chatInner > .welcome) .input-inner {
+    width: calc(100% - var(--space-4));
+  }
+  .chat-wrapper .welcome {
+    padding-block-end: var(--space-4);
+  }
+}
+@media (max-height: 460px) {
+  .chat-wrapper .welcome .welcome-icon {
+    display: none;
+  }
 }
 
 /* ── 4. Clean Composer & Auto-Collapsing Empty Status Strip ────────────── */
+.input-area {
+  border-top: none;
+  background: transparent;
+}
 .conv-status-strip:has(#projectBar[data-active="false"]):has(#turnNav[data-empty="true"]):not(:has(.bg-activity-chip:not([style*="none"]):not([hidden]))) {
   display: none;
 }
+/* Eliminate duplicate "Attach project / Studio" button once a workspace project is already bound in #projectBar. */
+.input-box:has(#projectBar[data-active="true"]) #chatModeToggle {
+  display: none;
+}
 .input-area .input-box {
+  background: var(--surface-elevated);
   border-color: var(--border);
   border-radius: var(--s-radius-lg);
   box-shadow: var(--shadow-card);
@@ -286,12 +520,38 @@
   border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
   box-shadow: var(--focus-ring), var(--shadow-card);
 }
+.preset-toggle-wrapper {
+  max-width: 100%;
+}
 .input-actions .attach-btn,
 .input-actions .preset-toggle,
 .input-actions .submenu-trigger,
 .input-actions .search-mode-toggle {
   min-height: var(--control-h-sm);
   border-radius: var(--radius-xs);
+}
+.input-actions .preset-toggle {
+  max-width: 100%;
+}
+.input-actions :is(#presetToggle, #searchModeToggle):focus-visible {
+  outline: var(--control-edge-inset) solid var(--accent);
+  outline-offset: calc(-1 * var(--control-edge-inset));
+}
+.preset-toggle .ps-effort {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+.preset-toggle .ps-effort[hidden] {
+  display: none;
 }
 .send-btn {
   min-width: var(--control-h-md);
@@ -316,6 +576,190 @@
 .md-content :not(pre) > code {
   border-radius: var(--radius-xs);
 }
+/* ── 5a. Unified Code Blocks & Three-Theme WCAG AA Syntax Highlighting ── */
+.md-content pre {
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+  box-shadow: none;
+  overflow: hidden;
+}
+.md-content pre > code,
+.md-content pre > code.hljs {
+  display: block;
+  margin: var(--space-0);
+  padding: var(--space-3) var(--space-4);
+  border: none;
+  border-radius: 0;
+  overflow-x: auto;
+  background: var(--bg-code);
+  color: var(--syntax-ink);
+  font-family: var(--font-mono);
+  font-size: var(--conversation-font-size-content);
+  line-height: var(--conversation-leading-compact);
+}
+pre.code-long[data-collapsed="true"]::after {
+  background: linear-gradient(to bottom, transparent, var(--bg-code));
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+}
+.code-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-h-md);
+  padding: var(--space-1) var(--space-3);
+  background: var(--bg-secondary);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+}
+.code-header > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.code-header .copy-btn,
+.code-header .code-collapse-btn,
+.code-header .apply-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--space-6);
+  padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+.code-header .code-collapse-btn {
+  color: var(--accent);
+}
+.code-header .apply-btn {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+}
+.code-header .copy-btn:hover,
+.code-header .code-collapse-btn:hover,
+.code-header .apply-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border);
+}
+.code-header .code-collapse-btn:hover,
+.code-header .apply-btn:hover {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.code-header .copy-btn.copied {
+  color: var(--success-text);
+  border-color: var(--success-border);
+  background: var(--success-bg);
+}
+
+/* Single token-pure highlight.js owner across Dark, Light, and Tofu.
+   Every ink token in 00-design-tokens.css is mathematically verified ≥4.5:1 AA
+   against its theme's --bg-code background. */
+pre code.hljs {
+  display: block;
+  overflow-x: auto;
+  padding: var(--space-3) var(--space-4);
+}
+.hljs {
+  color: var(--syntax-ink);
+  background: var(--bg-code);
+}
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type,
+.hljs-variable.language_ {
+  color: var(--syntax-keyword);
+}
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.class_.inherited__,
+.hljs-title.function_ {
+  color: var(--syntax-entity);
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-number,
+.hljs-operator,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id,
+.hljs-variable {
+  color: var(--syntax-constant);
+}
+.hljs-meta {
+  color: var(--syntax-meta);
+}
+.hljs-regexp,
+.hljs-string,
+.hljs-meta .hljs-string {
+  color: var(--syntax-string);
+}
+.hljs-built_in,
+.hljs-symbol {
+  color: var(--syntax-builtin);
+}
+.hljs-comment,
+.hljs-code,
+.hljs-formula {
+  color: var(--syntax-comment);
+}
+.hljs-name,
+.hljs-quote,
+.hljs-selector-pseudo,
+.hljs-selector-tag {
+  color: var(--syntax-tag);
+}
+.hljs-subst {
+  color: var(--syntax-ink);
+}
+.hljs-section {
+  color: var(--syntax-constant);
+  font-weight: var(--weight-bold);
+}
+.hljs-bullet {
+  color: var(--syntax-builtin);
+}
+.hljs-emphasis {
+  color: var(--syntax-ink);
+  font-style: italic;
+}
+.hljs-strong {
+  color: var(--syntax-ink);
+  font-weight: var(--weight-bold);
+}
+.hljs-addition {
+  color: var(--syntax-add-ink);
+  background-color: var(--syntax-add-bg);
+}
+.hljs-deletion {
+  color: var(--syntax-del-ink);
+  background-color: var(--syntax-del-bg);
+}
 .message .message-actions {
   margin-top: var(--space-1);
   gap: var(--space-1);
@@ -332,11 +776,15 @@
 }
 @media (hover: hover) {
   .message .message-actions {
-    opacity: 0.35;
+    opacity: 0.28;
     transition: opacity var(--motion-fast) var(--ease-standard);
   }
+  .message:last-child .message-actions {
+    opacity: 0.62;
+  }
   .message:hover .message-actions,
-  .message:focus-within .message-actions {
+  .message:focus-within .message-actions,
+  .message.turn-failed .message-actions {
     opacity: 1;
   }
 }
@@ -405,14 +853,253 @@
 
 /* ── 7. Mobile Composer Control Harmony ────────────────────────────────── */
 @media (max-width: 768px) {
+  .input-area .input-actions {
+    column-gap: var(--space-1);
+    padding-inline: var(--space-2);
+  }
+  .input-actions .input-actions-right {
+    gap: var(--space-1);
+  }
+  .input-actions-right > .send-btn {
+    margin-inline-start: 0;
+  }
+  .input-actions > .input-group:has(#submenuConvTools) {
+    flex: none;
+  }
+  #presetToggle {
+    max-inline-size: min(100%, 150px);
+  }
   .input-area .input-actions .attach-btn,
   .input-area .input-actions .mobile-more-btn,
+  .input-area .input-actions .conv-tools-trigger,
+  .input-area .input-actions .search-mode-toggle {
+    border: var(--control-edge-inset) solid transparent;
+    background: transparent;
+    border-radius: var(--radius-sm);
+    box-shadow: none;
+  }
+  .input-area .input-actions .search-mode-toggle.active,
+  .input-area .input-actions .mobile-more-btn.has-active,
+  .input-area .input-actions .conv-tools-trigger.has-active {
+    background: var(--accent-subtle);
+    border-color: var(--border);
+    color: var(--accent);
+  }
   .input-area .input-actions .preset-toggle,
-  .input-area .input-actions .search-mode-toggle,
   .input-area .input-actions .send-btn {
     border-radius: var(--radius-sm);
   }
-  .welcome-browser-install {
-    padding: var(--space-3);
+}
+
+/* ── 8. Unified Calm Connectivity Status Host ──────────────────────────── */
+.tofu-connectivity-host {
+  position: fixed;
+  top: calc(var(--space-12) + var(--space-2) + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  width: min(680px, calc(100vw - var(--space-8)));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  pointer-events: none;
+}
+.tofu-connectivity-banner {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-popover);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  line-height: var(--leading-title);
+}
+.tofu-connectivity-banner--error {
+  border-color: var(--error-border);
+  border-left: 3px solid var(--error-text);
+  background: var(--surface-elevated);
+}
+.tofu-connectivity-banner--error .tofu-connectivity-banner__icon {
+  color: var(--error-text);
+}
+.tofu-connectivity-banner--warning {
+  border-color: var(--warning-border);
+  border-left: 3px solid var(--warning-text);
+  background: var(--surface-elevated);
+}
+.tofu-connectivity-banner--warning .tofu-connectivity-banner__icon {
+  color: var(--warning-text);
+}
+.tofu-connectivity-banner__icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.tofu-connectivity-banner__text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+}
+.tofu-connectivity-banner__text .bom-elapsed,
+.tofu-connectivity-banner__text .bom-desc,
+.tofu-connectivity-banner__text .saw-detail {
+  color: var(--text-secondary);
+}
+.tofu-connectivity-banner__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+.tofu-connectivity-banner__btn {
+  min-height: var(--control-h-sm);
+  padding: var(--space-0) var(--space-3);
+  border-radius: var(--radius-xs);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-control);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+}
+.tofu-connectivity-banner__btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-light);
+}
+.tofu-connectivity-banner__btn--primary {
+  background: var(--accent);
+  color: var(--text-on-accent);
+  border-color: transparent;
+}
+.tofu-connectivity-banner__btn--primary:hover {
+  background: var(--accent-hover);
+  color: var(--text-on-accent);
+}
+
+/* ── 9. Unified Keyboard :focus-visible Parity & Reduced Motion ────────── */
+:is(
+  .topbar-tool-btn,
+  .toggle-sidebar-btn,
+  .action-btn,
+  .folder-tab,
+  .folder-quickadd,
+  .folder-tab-add,
+  .project-rail-collapse,
+  .conv-item,
+  .conv-date-group,
+  .conv-action-btn,
+  .conv-load-more,
+  .sidebar-search-clear,
+  .attach-btn,
+  .submenu-trigger,
+  .conv-tools-trigger,
+  .mobile-more-btn,
+  .send-btn,
+  .code-header .copy-btn,
+  .code-header .code-collapse-btn,
+  .code-header .apply-btn,
+  .table-header .copy-btn,
+  .msg-action-btn,
+  .bilingual-copy-btn,
+  .thinking-header,
+  .sw-agent-head,
+  .sw-card-head,
+  .sw-disclosure > summary,
+  .diff-toggle-btn,
+  .ptool-diff-toggle,
+  .ptool-approve-btn,
+  .ptool-reject-btn,
+  .ptool-cmd-toggle,
+  .log-clean-btn,
+  .tofu-connectivity-banner__btn
+):focus-visible {
+  outline: calc(2 * var(--control-edge-inset)) solid var(--accent);
+  outline-offset: calc(-2 * var(--control-edge-inset));
+}
+.send-btn:focus-visible,
+.new-chat-btn:focus-visible,
+.log-clean-btn:focus-visible,
+.tofu-connectivity-banner__btn:focus-visible {
+  outline-offset: calc(2 * var(--control-edge-inset));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conv-item::before,
+  body.conv-dock-open .chat-wrapper {
+    transition: none;
+  }
+  .conv-streaming-dot,
+  .conv-translating-dot,
+  .conv-memprefetch-dot,
+  .conv-awaiting-human-dot,
+  .conv-waiting-dot,
+  .collab-peer-dot,
+  .folder-tab-dot.streaming,
+  .stream-status .pulse,
+  .stream-phase-icon,
+  .stream-phase-dots span,
+  .stream-stuck-warn,
+  .stream-stuck-severe,
+  .stream-stuck-activity,
+  .stream-liveness-warn,
+  .search-orbit-center,
+  .search-orbit-dot,
+  .translate-loading::before,
+  .translate-loading-label,
+  .translate-caret,
+  .stream-translated-body .md-content > :last-child::after,
+  .stdin-pulse,
+  .plan-card-status-dot,
+  .plan-card-body[data-translation-state="streaming"] > :last-child::after,
+  .sw-typing-cursor,
+  .branch-node-pulse,
+  .branch-panel-stop,
+  .branch-streaming .pulse,
+  .ptool-cmd-running .ptool-cmd-icon::before,
+  .ptool-cmd-running::after,
+  .ptool-cmd-running .ptool-cmd-code code::after {
+    animation: none;
+  }
+}
+
+/* ── 9. Sidebar-visible reading column anchors beside the sidebar ──────────
+ * With a pinned project sidebar visible the constrained reading grid starts
+ * at the pane's left edge instead of centering in the surplus width; the
+ * readable width cap stays authoritative, so the prose never stretches. The
+ * composer and scroll control follow the same column. A collapsed sidebar,
+ * drawer/mobile widths, non-chat workspaces, and the world dock keep their
+ * existing centered placement. */
+@media (min-width: 1025px) {
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .chat-inner {
+    margin-left: 0;
+    margin-right: auto;
+  }
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .input-inner {
+    margin-left: var(--space-6);
+    margin-right: auto;
+  }
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .chat-wrapper:has(#chatInner > .welcome) {
+    background: radial-gradient(ellipse at calc(var(--space-6) + min(calc(100% - var(--space-12)), calc(var(--msg-measure) + var(--composer-avatar-track))) / 2) 35%, var(--accent-subtle), transparent 58%);
+  }
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .chat-wrapper:has(#chatInner > .welcome) .input-inner {
+    margin-left: max(var(--space-6), calc(var(--space-6) + (min(calc(100% - var(--space-12)), calc(var(--msg-measure) + var(--composer-avatar-track))) - min(var(--msg-measure), calc(100% - var(--space-8)))) / 2));
+  }
+  body[data-workspace="chat"] .sidebar:not(.collapsed) ~ .main .scroll-to-bottom-btn {
+    left: calc(var(--space-6) + min(calc(100% - var(--space-12)), calc(var(--msg-measure) + var(--composer-avatar-track))) / 2);
+  }
+}
+@media (min-width: 1100px) {
+  body[data-workspace="chat"].conv-dock-open:not(.ri-open) .sidebar:not(.collapsed) ~ .main .scroll-to-bottom-btn {
+    left: calc(var(--space-6) + min(calc(100% - var(--conv-dock-w) - var(--space-12)), calc(var(--msg-measure) + var(--composer-avatar-track))) / 2);
   }
 }

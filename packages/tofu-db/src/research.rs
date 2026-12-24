@@ -10,6 +10,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
@@ -21,6 +22,11 @@ use crate::generated_tofudb_ir::{
     RESEARCH_WORKSPACE_DOCUMENT_NAMESPACE,
 };
 use crate::versioned_document::{self, PutRequest};
+
+pub(crate) mod discovery_birth;
+pub(crate) mod discovery_publication;
+pub(crate) mod ideate_map;
+pub(crate) mod survey_map;
 
 const ARTIFACT_LOGICAL_NAMESPACE: &str = "research_artifacts";
 const WORKSPACE_LOGICAL_NAMESPACE: &str = "research_workspaces";
@@ -116,8 +122,12 @@ fn created_index_key(
 fn decode_count(raw: Option<Vec<u8>>) -> io::Result<u64> {
     match raw {
         None => Ok(0),
-        Some(raw) if raw.len() == 8 => Ok(u64::from_le_bytes(raw.try_into().unwrap())),
-        Some(_) => Err(invalid_data("research artifact count is malformed")),
+        Some(raw) => {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("research artifact count is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -168,6 +178,7 @@ fn scan_created_index(
 
 #[derive(Clone, Debug)]
 pub struct ArtifactUpsertRequest {
+    pub publication_only: bool,
     pub paper_hash: String,
     pub lang_key: String,
     pub report: String,
@@ -176,6 +187,15 @@ pub struct ArtifactUpsertRequest {
     pub created_at: u64,
     pub updated_at_ms: u64,
 }
+
+#[derive(Clone, Debug)]
+pub struct ActionSettlement {
+    pub terminal: Value,
+    pub response_digest: String,
+    pub analysis: Option<AnalysisEvidence>,
+}
+
+pub use tofu_contracts::research_analysis_resume::AnalysisEvidence;
 
 #[derive(Clone, Debug)]
 pub enum ResearchRequest {
@@ -193,6 +213,7 @@ pub enum ResearchRequest {
     },
     WorkspacePut {
         artifact_proof: Option<Value>,
+        action_settlement: Option<ActionSettlement>,
         paper_hash: String,
         lang: String,
         expected_revision: u64,
@@ -466,6 +487,24 @@ fn artifact_upsert(
         &request.paper_hash,
         &request.lang_key,
     )?;
+    if request.publication_only && prior.is_some() {
+        let document = get_artifact(
+            database,
+            transaction,
+            &request.paper_hash,
+            &request.lang_key,
+        )?
+        .ok_or_else(|| invalid_data("research artifact state has no document"))?;
+        if document.report == request.report
+            && document.model == request.model
+            && document.meta == request.meta
+        {
+            return Ok(br#"{"saved":true}"#.to_vec());
+        }
+        return Err(conflict(
+            "A different research artifact is already published",
+        ));
+    }
     if let Some(prior) = &prior {
         database.entity_delete(
             transaction,
@@ -805,6 +844,245 @@ fn workspace_put(
     Ok(value_json)
 }
 
+const ACTION_TERMINAL: &str = "research.action_terminal.v1";
+
+fn research_action_record(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    namespace: &str,
+    key: &str,
+) -> io::Result<Option<(Value, u64)>> {
+    let physical = versioned_document::record_key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        namespace,
+        key,
+    )?;
+    versioned_document::get_value_with_version(database, transaction, &physical, namespace, key)?
+        .map(|(value, version)| {
+            let value = serde_json::from_slice(&value)
+                .map_err(|_| invalid_data("invalid retained Research journal document"))?;
+            Ok((value, version))
+        })
+        .transpose()
+}
+
+fn action_terminal_key(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    settlement: &ActionSettlement,
+) -> io::Result<String> {
+    let terminal = &settlement.terminal;
+    let owner_id = tx.owner_user_id();
+    let task = terminal["task_id"]
+        .as_str()
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 160
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+        .ok_or_else(|| invalid_input("invalid Research task identity"))?;
+    let task = serde_json::to_vec(&json!({"task_id":task}))
+        .map_err(|_| invalid_input("invalid Research task identity"))?;
+    let key = format!("{owner_id}:{:x}:", Sha256::digest(task));
+    let (actor, 1) = research_action_record(database, tx, "research.execution_owners.v1", &key)?
+        .ok_or_else(|| conflict("Research executor claim is missing"))?
+    else {
+        return Err(conflict("Research executor claim changed"));
+    };
+    if actor["schema_version"] != 1
+        || actor["replay_allowed"] != false
+        || actor["binding"]["user_id"] != owner_id
+        || actor["binding"]["task_id"] != terminal["task_id"]
+        || actor["binding"]["direction_hash"] != terminal["direction_hash"]
+        || actor["binding"]["lang"] != terminal["lang"]
+        || actor["binding"]["revision"] != terminal["expected_revision"]
+        || research_action_record(database, tx, "research.execution_owner_heads.v1", &key)?
+            .is_some()
+        || research_action_record(database, tx, ACTION_TERMINAL, &key)?.is_some()
+    {
+        return Err(conflict("Research executor or terminal claim changed"));
+    }
+
+    #[cfg(feature = "native-runtime-checkpoints")]
+    let exited =
+        tofu_runtime::checkpoint_writer::legacy_research_writer_quiescent(&actor["process"])
+            .unwrap_or(false);
+    #[cfg(not(feature = "native-runtime-checkpoints"))]
+    let exited = false;
+    if !exited {
+        return Err(conflict("Research executor death is not established"));
+    }
+
+    let call = format!("{key}1");
+    let (usage, 1) = research_action_record(database, tx, "research.model_call_usage.v1", &call)?
+        .ok_or_else(|| conflict("Research usage evidence is missing"))?
+    else {
+        return Err(conflict("Research usage evidence changed"));
+    };
+    if usage["binding"] != actor["binding"]
+        || usage["response_digest"] != settlement.response_digest
+        || usage["usage_snapshot"] != terminal["usage_snapshot"]
+        || research_action_record(
+            database,
+            tx,
+            "research.model_call_intents.v1",
+            &format!("{key}2"),
+        )?
+        .is_some()
+        || research_action_record(
+            database,
+            tx,
+            "research.action_observation_intents.v1",
+            &call,
+        )?
+        .is_some()
+    {
+        return Err(conflict(
+            "Research response accounting or action effects changed",
+        ));
+    }
+    if let Some(evidence) = &settlement.analysis {
+        validate_analysis_source(
+            database,
+            tx,
+            &key,
+            &actor["binding"],
+            &usage,
+            settlement,
+            evidence,
+        )?;
+    }
+    Ok(key)
+}
+
+fn validate_analysis_source(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    key: &str,
+    binding: &Value,
+    usage: &Value,
+    settlement: &ActionSettlement,
+    evidence: &AnalysisEvidence,
+) -> io::Result<()> {
+    let invalid = || conflict("Research analysis source or request evidence changed");
+    let call = format!("{key}1");
+    let (intent, 1) =
+        research_action_record(database, tx, "research.model_call_intents.v1", &call)?
+            .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    let (request, 1) = research_action_record(
+        database,
+        tx,
+        "research.request_contexts.v1",
+        &format!("{key}{}", evidence.request_digest),
+    )?
+    .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    let (response, 1) = research_action_record(database, tx, "research.model_responses.v1", &call)?
+        .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    let definition = &request["action_definition"];
+    if [usage, &intent, &request, &response]
+        .iter()
+        .any(|row| row["schema_version"] != 1)
+        || usage["usage_mapping_received"] != true
+        || usage["ordinal"] != 1
+        || usage["admission_id"] != intent["admission_id"]
+        || intent["binding"] != *binding
+        || intent["request_digest"] != evidence.request_digest
+        || intent["ordinal"] != 1
+        || intent["round_index"] != 0
+        || request["binding"] != *binding
+        || request["request_digest"] != evidence.request_digest
+        || definition["action"] != "analyze"
+        || definition["confirm_external_writes"] != false
+        || definition["expected_revision"] != binding["revision"]
+        || definition["lang"] != binding["lang"]
+        || response["binding"] != *binding
+        || response["ordinal"] != 1
+        || response["admission_id"] != intent["admission_id"]
+        || response["response_digest"] != settlement.response_digest
+    {
+        return Err(invalid());
+    }
+    let owner = tx.owner_user_id();
+    let workspace = workspace_get(
+        database,
+        tx,
+        binding["direction_hash"].as_str().ok_or_else(invalid)?,
+        binding["lang"].as_str().ok_or_else(invalid)?,
+    )?
+    .ok_or_else(invalid)?;
+    let current: Value = serde_json::from_slice(&workspace).map_err(|_| invalid())?;
+    let updated = &settlement.terminal["result"]["workspace"];
+    if current["revision"] != binding["revision"]
+        || updated["stage"] != "evidence"
+        || [
+            "runs",
+            "figures",
+            "tables",
+            "hypothesis",
+            "protocol",
+            "source_files",
+            "manuscript",
+            "compilation",
+            "publication",
+            "capability_bindings",
+        ]
+        .iter()
+        .any(|field| updated[field] != current["workspace"][field])
+    {
+        return Err(invalid());
+    }
+    let runs = current["workspace"]["runs"]
+        .as_array()
+        .ok_or_else(invalid)?;
+    if evidence.sources.len() > runs.len() {
+        return Err(invalid());
+    }
+    let mut attested = Vec::with_capacity(evidence.sources.len());
+    for source in &evidence.sources {
+        let experiment = json!({"task_id":source.experiment_task}).to_string();
+        let experiment_key = format!("{owner}:{:x}:", Sha256::digest(experiment.as_bytes()));
+        let (prior, 1) = research_action_record(database, tx, ACTION_TERMINAL, &experiment_key)?
+            .ok_or_else(invalid)?
+        else {
+            return Err(invalid());
+        };
+        let run = runs
+            .iter()
+            .find(|run| source.matches_run(run))
+            .ok_or_else(invalid)?;
+        if !source.attests(&prior, binding, run) {
+            return Err(invalid());
+        }
+        attested.push(run);
+    }
+    if evidence
+        .sources
+        .iter()
+        .any(|source| source.terminal_digest.is_some())
+        && !tofu_contracts::research_analysis_resume::claims_use_attested_runs(
+            &current["workspace"]["claims"],
+            &updated["claims"],
+            &attested,
+        )
+    {
+        return Err(invalid());
+    }
+
+    Ok(())
+}
+
 pub fn execute(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -831,19 +1109,50 @@ pub fn execute(
             updated_at_seconds,
             workspace,
             artifact_proof,
+            action_settlement,
             physical_updated_at_ms,
-        } => workspace_put(
-            database,
-            transaction,
-            paper_hash,
-            lang,
-            *expected_revision,
-            *updated_at_seconds,
-            workspace,
-            artifact_proof.as_ref(),
-            *physical_updated_at_ms,
-        )
-        .map(Some),
+        } => {
+            let terminal = action_settlement
+                .as_ref()
+                .map(|pending| {
+                    action_terminal_key(database, transaction, pending)
+                        .map(|key| (key, &pending.terminal))
+                })
+                .transpose()?;
+            let saved = workspace_put(
+                database,
+                transaction,
+                paper_hash,
+                lang,
+                *expected_revision,
+                *updated_at_seconds,
+                workspace,
+                artifact_proof.as_ref(),
+                *physical_updated_at_ms,
+            )?;
+            if let Some((logical_key, value)) = terminal {
+                let key = versioned_document::record_key(
+                    transaction.tenant_id(),
+                    transaction.owner_user_id(),
+                    ACTION_TERMINAL,
+                    &logical_key,
+                )?;
+                versioned_document::put(
+                    database,
+                    transaction,
+                    PutRequest {
+                        key,
+                        namespace: ACTION_TERMINAL.to_owned(),
+                        logical_key,
+                        value_json: serde_json::to_vec(value)
+                            .map_err(|_| invalid_input("invalid Research terminal result"))?,
+                        expected_version: Some(0),
+                        updated_at_ms: *physical_updated_at_ms,
+                    },
+                )?;
+            }
+            Ok(Some(saved))
+        }
     }
 }
 

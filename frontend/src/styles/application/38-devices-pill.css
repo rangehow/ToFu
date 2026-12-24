@@ -1,24 +1,101 @@
-/* Sidebar Devices pill (features/devices-pill.ts fills the status; the link itself is static index.html markup).
- * Critical because the anchor is painted with the shell; the live status arrives at idle. */
+/* Sleek Single-Tier Sidebar Resource Hub Dock + Floating Quick-Peek Popover.
+ * Strictly consumes only declared tokens from `00-design-tokens.css`. */
+.sidebar-resource-dock {
+  position: relative;
+  flex-shrink: 0;
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border-light);
+  background: var(--bg-secondary);
+}
+.sidebar.paper-active .sidebar-resource-dock { display: none; }
+
+.resource-dock__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__bar:hover {
+  border-color: var(--border);
+}
+
 .sidebar-devices-pill {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  flex-shrink: 0;
-  margin: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
   border-radius: var(--radius);
-  background: var(--bg-primary);
   color: var(--text-primary);
   text-decoration: none;
   font-size: var(--font-size-sm);
   line-height: var(--leading-tight);
-  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+  transition: background var(--motion-fast) var(--ease-standard);
 }
-.sidebar-devices-pill:hover { background: var(--bg-hover); }
-.sidebar-devices-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.sidebar-devices-pill[aria-current="page"] { border-color: var(--accent); background: var(--accent-subtle); }
+.sidebar-devices-pill:hover {
+  background: var(--bg-hover);
+}
+.sidebar-devices-pill:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.sidebar-devices-pill[aria-current="page"] {
+  background: var(--accent-subtle);
+}
+
+.resource-dock__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+}
+.resource-dock__icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: var(--space-8);
+  height: var(--space-8);
+  border-radius: var(--radius);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.sidebar-devices-pill[data-tone="warn"] .resource-dock__icon {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+.sidebar-devices-pill[data-tone="off"] .resource-dock__icon {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.sidebar-devices-pill__text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0);
+  flex: 1;
+  min-width: 0;
+}
+.sidebar-devices-pill__label {
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+.sidebar-devices-pill__status {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-devices-pill__status:empty { display: none; }
+
 .sidebar-devices-pill__dot {
   width: var(--space-2);
   height: var(--space-2);
@@ -29,23 +106,234 @@
 .sidebar-devices-pill[data-tone="ok"] .sidebar-devices-pill__dot { background: var(--success-text); }
 .sidebar-devices-pill[data-tone="warn"] .sidebar-devices-pill__dot { background: var(--warning-text); }
 .sidebar-devices-pill[data-tone="off"] .sidebar-devices-pill__dot { background: var(--error-text); }
-.sidebar-devices-pill__text { display: flex; flex-direction: column; min-width: 0; }
-.sidebar-devices-pill__label { font-weight: var(--weight-semibold); }
-.sidebar-devices-pill__status {
-  overflow: hidden;
+
+.resource-dock__peek-btn {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: var(--space-8);
+  height: var(--space-8);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__peek-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.resource-dock__peek-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.resource-dock__peek-btn[aria-expanded="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.resource-dock__peek-btn svg {
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__peek-btn[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+/* Floating Quick-Peek popover anchored cleanly above the dock */
+.resource-dock__peek {
+  position: absolute;
+  left: var(--space-3);
+  right: var(--space-3);
+  bottom: calc(100% + var(--space-1));
+  z-index: calc(var(--z-dropdown) + 4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  box-shadow: var(--submenu-shadow-default);
+}
+.resource-dock__peek[hidden] { display: none; }
+
+.resource-dock__peek-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.resource-dock__peek-title {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-secondary);
+}
+.resource-dock__peek-refresh {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--text-secondary);
   font-size: var(--font-size-xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  cursor: pointer;
 }
-.sidebar-devices-pill__status:empty { display: none; }
-.sidebar.paper-active .sidebar-devices-pill { display: none; }
+.resource-dock__peek-refresh:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
 
-/* The Devices workspace shows its own page in .main; the top bar keeps only the narrow-screen sidebar toggle. */
+.resource-dock__peek-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0);
+}
+.resource-dock__peek-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2);
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  text-align: start;
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__peek-row:hover {
+  background: var(--bg-hover);
+}
+.resource-dock__peek-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.resource-dock__peek-dot {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  flex-shrink: 0;
+}
+.resource-dock__peek-dot--ok { background: var(--success-text); }
+.resource-dock__peek-dot--warn { background: var(--warning-text); }
+.resource-dock__peek-row-name {
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+}
+.resource-dock__peek-row-meta {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.resource-dock__peek-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-light);
+}
+.resource-dock__peek-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__peek-action:hover { background: var(--bg-hover); }
+.resource-dock__peek-action--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+.resource-dock__peek-action--primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.resource-dock__peek-action--full {
+  grid-column: 1 / -1;
+}
+.resource-dock__peek-action--live {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-text);
+}
+
+/* Always-accessible topbar Public Tunnel & Mobile QR Connect button */
+.remote-access-topbar-btn .remote-access-topbar-dot {
+  display: none;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--success-text);
+  flex-shrink: 0;
+}
+.remote-access-topbar-btn[data-active="true"] {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-text);
+}
+.remote-access-topbar-btn[data-active="true"] .remote-access-topbar-dot {
+  display: inline-block;
+}
+
+/* The Resource Hub workspace shows its own scrollable page in .main,
+ * isolated into its own stacking context so nothing inside it can rise above
+ * shell modals (#settingsModal). On narrow screens the top bar keeps only the
+ * sidebar toggle. */
 #devicesPageContainer { display: none; }
-body[data-workspace="devices"] #devicesPageContainer { display: block; flex: 1; min-height: 0; overflow: auto; }
+body[data-workspace="devices"] #devicesPageContainer {
+  display: block;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  isolation: isolate;
+}
 body[data-workspace="devices"] .main > :not(#devicesPageContainer):not(.topbar) { display: none; }
 body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: none; }
 @media (min-width: 769px) {
   body[data-workspace="devices"] .topbar { display: none; }
+}
+
+/* First-class Knowledge Studio workspace (`#/knowledge`) mounts in .main
+ * beneath the topbar so users can jump seamlessly between Chat, Office,
+ * Paper, and Knowledge while preserving stacking isolation below shell modals. */
+#knowledgePageContainer { display: none; }
+body[data-workspace="knowledge"] #knowledgePageContainer {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  isolation: isolate;
+}
+body[data-workspace="knowledge"] .main > :not(#knowledgePageContainer):not(.topbar) { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .resource-dock__bar,
+  .sidebar-devices-pill,
+  .resource-dock__peek-btn,
+  .resource-dock__peek-btn svg,
+  .resource-dock__peek-row,
+  .resource-dock__peek-action {
+    transition: none;
+  }
 }

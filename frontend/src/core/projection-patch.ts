@@ -1,8 +1,10 @@
 /**
  * Apply ordered projection-patch operations without mutating prior reducer
  * state or borrowed patch values. Entry: applyProjectionPatch; dependencies:
- * standard JavaScript only. Producer: lib/turn_projection_patch.py.
+ * standard JavaScript only. Producer: packages/tofu-core-utils/src/turn_projection.rs.
  */
+
+import { asRecord as record } from './value-guards';
 
 type UnknownRecord = Record<string, unknown>;
 type PathPart = string | number;
@@ -19,11 +21,6 @@ export interface ProjectionPatch extends UnknownRecord {
   baseRevision: number;
   targetRevision: number;
   operations: ProjectionPatchOperation[];
-}
-
-function record(value: unknown): UnknownRecord | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : null;
 }
 
 /** Only arrays created by this invocation may be edited again in place.

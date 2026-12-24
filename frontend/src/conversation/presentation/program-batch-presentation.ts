@@ -14,7 +14,7 @@
 import { normalizeProgramPresentation } from './program-gateway-presentation';
 import { programExecutionPresentation } from './program-execution-presentation';
 import {
-  shouldCollapseProgramBatch, summarizeToolAttention, type ToolAttentionLevel,
+  isActiveToolStatus, shouldCollapseProgramBatch, summarizeToolAttention, type ToolAttentionLevel,
 } from './tool-execution-groups';
 
 /** Reading order of a batch head: work in flight first, then outcomes. */
@@ -55,7 +55,7 @@ export interface ProgramBatchSummary {
 export function programBatchStatus(value: unknown, live?: boolean): ProgramBatchStatus {
   const row = normalizeProgramPresentation(value);
   const waiting = row.programStatus === 'waiting';
-  if (waiting || row.status === 'searching' || row.programStatus === 'running') {
+  if (waiting || isActiveToolStatus(row.status) || row.programStatus === 'running') {
     return live === false ? 'incomplete' : waiting ? 'waiting' : 'running';
   }
   if (programExecutionPresentation(row).needsModel) return 'handoff';

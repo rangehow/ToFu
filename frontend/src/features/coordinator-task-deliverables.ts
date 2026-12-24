@@ -55,17 +55,21 @@ export interface TaskDeliverables {
 interface TaskList {
   items: LeadDeliverable[];
   cursor: string | null;
-  firstCursor: string | null | undefined;
+  firstPage?: { cursor: string | null; count: number; hasDeliveryReport?: boolean };
   cursorEnd: string | null;
-  state: 'idle' | 'loading' | 'ok' | 'error';
+  // Visible items survive both a failed refresh (null cursor) and a failed older page.
+  state: 'idle' | 'loading' | 'ok' | { retryCursor: string | null; message: string };
   flight: AbortController | null;
   again: boolean;
   region: HTMLElement;
 }
 
-/* The latest summary of each project's lead, so a board mounted again (a project switch back)
- * paints its counts at once while its fresh summary reads. One entry per project. */
-const lastSummaries = new Map<string, { conversationId: string; tasks: TaskDeliverableSummary[]; otherCount: number }>();
+/* The latest summary of the current project's lead, so a board mounted again paints its counts
+ * at once while its fresh summary reads. Only the active project is kept: another project or
+ * lead replaces the entry instead of growing a per-project cache over the session. */
+let lastSummary: {
+  projectPath: string; conversationId: string; tasks: TaskDeliverableSummary[]; otherCount: number;
+} | null = null;
 
 async function defaultOpener(): Promise<DeliverableOpener> {
   const module = await import('./lead-deliverables/open');
@@ -76,23 +80,28 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
   const now = ports.now || (() => Date.now());
   let opener: Promise<DeliverableOpener> | null = null;
   const openerPort = () => (opener ??= (ports.opener || defaultOpener)());
-  const remembered = lastSummaries.get(ports.projectPath);
-  const resumed = remembered?.conversationId === ports.conversationId ? remembered : undefined;
+  const resumed = lastSummary?.projectPath === ports.projectPath
+    && lastSummary.conversationId === ports.conversationId ? lastSummary : undefined;
   let summary: TaskDeliverableSummary[] = resumed ? resumed.tasks : [];
   let byKey = new Map(summary.map(task => [task.key, task]));
   let otherCount = resumed ? resumed.otherCount : 0;
   let summaryFlight: AbortController | null = null;
+  let readSequence = 0, summarySequence = 0;
   let alive = true;
   const lists = new Map<string, TaskList>();
   const open = new Set<string>();
 
-  function adoptSummary(page: LeadDeliverablePage) {
+  function adoptSummary(page: LeadDeliverablePage, sequence: number) {
+    // Every page carries the whole board's counts. Even an unchanged response
+    // supersedes earlier reads for those counts, independently of each task's list.
+    if (sequence < summarySequence) return;
+    summarySequence = sequence;
     const next = JSON.stringify([page.tasks, page.otherCount]);
     if (next === JSON.stringify([summary, otherCount])) return;
     summary = page.tasks.map(task => ({ ...task }));
     byKey = new Map(summary.map(task => [task.key, task]));
     otherCount = page.otherCount;
-    lastSummaries.set(ports.projectPath, { conversationId: ports.conversationId, tasks: summary, otherCount });
+    lastSummary = { projectPath: ports.projectPath, conversationId: ports.conversationId, tasks: summary, otherCount };
     changed();
   }
 
@@ -101,8 +110,9 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     const controller = new AbortController();
     summaryFlight = controller;
     try {
+      const sequence = ++readSequence;
       const page = await ports.read({ task: OTHER_TASKS }, controller.signal);
-      if (alive && summaryFlight === controller) adoptSummary(page);
+      if (alive && summaryFlight === controller) adoptSummary(page, sequence);
     } catch (error) {
       // The board stays usable without counts; the next push or reconnect reads again.
       if (!controller.signal.aborted) console.warn('[TaskDeliverables] summary read failed', apiFailure(error).message);
@@ -118,46 +128,67 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
       region.className = 'coordinator-task-deliverables';
       region.dataset.task = key;
       region.setAttribute('role', 'region');
-      entry = { items: [], cursor: null, firstCursor: undefined, cursorEnd: null,
-        state: 'idle', flight: null, again: false, region };
+      entry = {
+        items: [], cursor: null, cursorEnd: null,
+        state: 'idle', flight: null, again: false, region,
+      };
       lists.set(key, entry);
     }
     return entry;
   }
 
-  async function load(key: string, first: boolean) {
+  async function load(key: string, cursor: string | null = null) {
+    if (!alive) return;
     const entry = list(key);
     if (entry.flight) {
-      if (first) entry.again = true;
+      if (cursor === null) entry.again = true;
       return;
     }
     const controller = new AbortController();
     entry.flight = controller;
     entry.state = 'loading';
     paint(key);
+    const changedItems = new Set<string>();
     try {
-      const page = await ports.read({ task: key, ...(first ? {} : entry.cursor ? { cursor: entry.cursor } : {}) },
-        controller.signal);
+      const sequence = ++readSequence;
+      const page = await ports.read({ task: key, ...(cursor === null ? {} : { cursor }) }, controller.signal);
       if (!alive || entry.flight !== controller) return;
-      if (first) {
-        // A re-read first page keeps the older pages already shown; item keys never move.
-        if (entry.firstCursor === undefined || entry.firstCursor !== page.nextCursor) {
-          entry.cursor = page.nextCursor;
-          entry.cursorEnd = page.items.at(-1)?.id ?? null;
-        }
-        entry.firstCursor = page.nextCursor;
+      // A report can gain a translation or files without changing its ID. Row actions
+      // capture the whole item, so compare overlapping items on every incoming page.
+      const incoming = new Map(page.items.map(item => [item.id, item]));
+      for (const item of entry.items) {
+        const next = incoming.get(item.id);
+        if (next && next !== item && JSON.stringify(item) !== JSON.stringify(next)) changedItems.add(item.id);
+      }
+      if (cursor === null) {
         const summary = page.tasks.find(task => task.key === key);
+        const count = key === OTHER_TASKS ? page.otherCount : summary?.count ?? 0;
         const pageTail = page.nextCursor ? page.items.at(-1)?.createdAt : undefined;
         // A synthetic note can disappear on reopen or be replaced by a linked delivery.
         // Retain one outside the refreshed interval only if the summary doesn't supersede it.
-        const older = entry.items.filter(item => item.kind !== 'completion' || (summary && !summary.hasDeliveryReport
-          && pageTail !== undefined && item.createdAt <= pageTail));
+        const older = entry.items.filter(item => {
+          // A newly linked report leaves Other. Only retain rows beyond the
+          // refreshed interval, including ties at a partial page boundary.
+          if (key === OTHER_TASKS) return pageTail !== undefined && item.createdAt <= pageTail;
+          return item.kind !== 'completion' || (summary && !summary.hasDeliveryReport
+            && pageTail !== undefined && item.createdAt <= pageTail);
+        });
         const retainedIds = new Set([...page.items, ...older].map(item => item.id));
-        if (entry.cursorEnd && !retainedIds.has(entry.cursorEnd)) {
+        // Linking an old report preserves its date. A first delivery can even replace
+        // a completion note without raising the count. Compare this list's own reads,
+        // since the board summary may already be newer.
+        const previous = entry.firstPage;
+        const addedReports = previous && (count > previous.count
+          || (summary?.hasDeliveryReport && !previous.hasDeliveryReport));
+        if (previous?.cursor !== page.nextCursor || (addedReports && count > retainedIds.size)) {
+          entry.cursor = page.nextCursor;
+          entry.cursorEnd = page.items.at(-1)?.id ?? null;
+        } else if (entry.cursorEnd && !retainedIds.has(entry.cursorEnd)) {
           // Removing a completion anchor must not move its continuation beyond retained older rows.
           const end = entry.items.findIndex(item => item.id === entry.cursorEnd);
           entry.cursorEnd = entry.items.slice(0, end).reverse().find(item => retainedIds.has(item.id))?.id ?? null;
         }
+        entry.firstPage = { cursor: page.nextCursor, count, hasDeliveryReport: summary?.hasDeliveryReport };
         entry.items = appendDeliverables(page.items, older);
       } else {
         // A refreshed head can leave retained older rows beyond this continuation's interval.
@@ -168,54 +199,74 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
         entry.cursorEnd = page.items.at(-1)?.id ?? entry.cursorEnd;
       }
       entry.state = 'ok';
-      adoptSummary(page);
+      adoptSummary(page, sequence);
     } catch (error) {
       if (controller.signal.aborted || entry.flight !== controller) return;
-      entry.state = 'error';
-      entry.region.dataset.error = apiFailure(error).message;
+      entry.state = { retryCursor: cursor, message: apiFailure(error).message };
     } finally {
       if (entry.flight === controller) {
         entry.flight = null;
-        paint(key);
-        if (entry.again) { entry.again = false; void load(key, true); }
+        paint(key, changedItems);
+        if (entry.again) { entry.again = false; void load(key); }
       }
     }
   }
 
-  function paint(key: string) {
+  function paint(key: string, changedItems?: ReadonlySet<string>) {
     const entry = list(key);
     const other = key === OTHER_TASKS;
     const keep = new Map<string, HTMLLIElement>();
     const rows = entry.region.querySelector<HTMLOListElement>(':scope > .coordinator-task-deliverables__list')
       ?? Object.assign(document.createElement('ol'), { className: 'coordinator-task-deliverables__list' });
     for (const node of rows.querySelectorAll<HTMLLIElement>(':scope > .lead-deliverable')) {
-      if (!node.dataset.deliverableId?.startsWith('completion:')) keep.set(node.dataset.deliverableId || '', node);
+      keep.set(node.dataset.deliverableId || '', node);
     }
-    rows.replaceChildren(...entry.items.map(item => keep.get(item.id) || deliverableRow(item, {
-      opener: openerPort, now,
-      showProject: other && !!item.projectPath && item.projectPath !== ports.projectPath,
-    })));
+    const focused = document.activeElement instanceof HTMLButtonElement && rows.contains(document.activeElement)
+      ? document.activeElement : null;
+    let restoreFocus = focused;
+    rows.replaceChildren(...entry.items.map(item => {
+      const previous = keep.get(item.id);
+      if (previous && !changedItems?.has(item.id)) return previous;
+      const row = deliverableRow(item, {
+        opener: openerPort, now,
+        showProject: other && !!item.projectPath && item.projectPath !== ports.projectPath,
+      });
+      if (focused && previous?.contains(focused)) {
+        // Attachments may reorder or disappear. Never move focus to a different file.
+        restoreFocus = [...row.querySelectorAll('button')].find(button =>
+          button.className === focused.className && button.dataset.artifactId === focused.dataset.artifactId)
+          ?? row.querySelector<HTMLButtonElement>('.lead-deliverable__open');
+      }
+      return row;
+    }));
     const status = document.createElement('p');
     status.className = 'coordinator-task-deliverables__status';
     status.setAttribute('role', 'status');
+    const failure = typeof entry.state === 'object' ? entry.state : null;
     status.textContent = entry.state === 'loading' && !entry.items.length ? t('leadDeliverables.loading')
-      : entry.state === 'error' ? t('leadDeliverables.error')
+      : failure ? t('leadDeliverables.error')
         : entry.state === 'ok' && !entry.items.length ? t('leadDeliverables.empty') : '';
     const controls: Node[] = [];
     if (entry.cursor && entry.state === 'ok') {
-      controls.push(createButton({ label: t('leadDeliverables.more'), variant: 'ghost', size: 'sm',
-        onClick: () => void load(key, false) }));
+      controls.push(createButton({
+        label: t('leadDeliverables.more'), variant: 'ghost', size: 'sm',
+        onClick: () => { if (entry.state === 'ok' && entry.cursor) void load(key, entry.cursor); },
+      }));
     }
-    if (entry.state === 'error') {
-      controls.push(createButton({ label: t('leadDeliverables.retry'), variant: 'ghost', size: 'sm',
-        onClick: () => void load(key, !entry.items.length) }));
-    }
+    if (failure) {
+      entry.region.dataset.error = failure.message;
+      controls.push(createButton({
+        label: t('leadDeliverables.retry'), variant: 'ghost', size: 'sm',
+        onClick: () => { if (entry.state === failure) void load(key, failure.retryCursor); },
+      }));
+    } else delete entry.region.dataset.error;
     entry.region.replaceChildren(rows, ...(status.textContent ? [status] : []), ...controls);
+    restoreFocus?.focus({ preventScroll: true });
   }
 
   function refresh() {
     void readSummary();
-    for (const key of open) void load(key, true);
+    for (const key of open) void load(key);
     // A list read ahead but not open is stale now: its opening reads it again.
     for (const [key, entry] of lists) if (!open.has(key) && (entry.flight || entry.state === 'ok')) {
       entry.flight?.abort();
@@ -225,8 +276,9 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     }
   }
   const release = ports.subscribe(frame => {
-    if (frame && frame.kind !== undefined && (frame.kind !== 'lead_deliverable'
-        || frame.conversationId !== ports.conversationId)) return;
+    if (frame && frame.kind !== undefined
+        && ((frame.kind !== 'lead_deliverable' && frame.kind !== 'coordinator_report')
+          || frame.conversationId !== ports.conversationId)) return;
     refresh();
   });
   const releaseBoard = ports.subscribeBoard?.(refresh);
@@ -249,14 +301,14 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
       else {
         open.add(key);
         const entry = list(key);
-        if (entry.state === 'idle' || entry.state === 'error') void load(key, true);
-        else paint(key);
+        if (entry.state === 'loading' || entry.state === 'ok') paint(key);
+        else void load(key);
       }
       changed();
     },
     prefetch(key) {
       const entry = list(key);
-      if (entry.state === 'idle') void load(key, true);
+      if (entry.state === 'idle') void load(key);
     },
     region: key => list(key).region,
     destroy() {
@@ -265,7 +317,10 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
       releaseBoard?.();
       window.removeEventListener('tofu:language-change', relabel);
       summaryFlight?.abort();
-      for (const entry of lists.values()) entry.flight?.abort();
+      for (const entry of lists.values()) {
+        entry.flight?.abort();
+        entry.flight = null;
+      }
     },
   };
 }

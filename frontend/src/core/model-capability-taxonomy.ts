@@ -6,8 +6,9 @@
  * group and describe models. Entry point: `createModelCapabilityTaxonomy`.
  * Dependencies: none; composition publishes one controller to retained and
  * lazy consumers after applying the latest server configuration. The
- * authority is lib/model_info/capability_taxonomy.py; the fallbacks below are
- * pinned to it by tests/model_routing/test_capability_taxonomy_parity.py.
+ * authority is packages/tofu-mcp-and-tooling/src/model_info/taxonomy_and_facts.rs;
+ * the fallbacks below are a browser bootstrap and must match the server
+ * projection.
  */
 
 export const CHAT_EXCLUDED_CAPS_FALLBACK = Object.freeze([
@@ -23,8 +24,9 @@ export const CHAT_EXCLUDED_CAPS_FALLBACK = Object.freeze([
 /**
  * Ordered capability-toggle list, mirroring the backend taxonomy's
  * KNOWN_CAPABILITIES. The settings toggle grids render this until the
- * server's ``known_capabilities`` arrives; the parity test pins it to
- * lib/model_info/capability_taxonomy.py so the two never drift.
+ * server's ``known_capabilities`` arrives; the server projection in
+ * packages/tofu-mcp-and-tooling/src/model_info/taxonomy_and_facts.rs is the
+ * authority, so the two never drift.
  */
 export const KNOWN_CAPABILITIES_FALLBACK = Object.freeze([
   'text',
@@ -83,6 +85,43 @@ export const MODEL_KINDS_FALLBACK: readonly ModelKindDescriptor[] = Object.freez
 
 export interface CapabilityBearingModel {
   capabilities?: readonly unknown[] | null;
+  model_id?: string;
+  pending_identity?: boolean;
+}
+
+const NON_CHAT_PENDING_PATTERNS: readonly RegExp[] = [
+  /(?:^|\/)(?:omni|text)-moderation(?:-|$)/,
+  /(?:^|\/)gpt-realtime(?:-|$)/,
+  /(?:^|\/)gpt-audio(?:-|$)/,
+  /(?:^|\/)gpt-live(?:-|$)/,
+  /(?:^|\/)aqa$/,
+  /(?:^|\/)(?:babbage|davinci)-002$/,
+  /(?:^|\/)computer-use(?:-|$)/,
+  /(?:^|\/)deep-research(?:-|$)/,
+  /(?:^|\/)antigravity-preview(?:-|$)/,
+  /(?:^|\/)gemini-omni(?:-|$)/,
+  /(?:^|\/)gemini-decision(?:-|$)/,
+  /(?:^|\/)nano-banana(?:-|$)/,
+  /(?:^|\/)genie-(?:\d|$)/,
+  /(?:^|\/)lyria(?:-|$)/,
+  /(?:^|\/)(?:sora|veo|imagen|dall-e|gpt-image|whisper)(?:-|$)/,
+  /(?:^|\/)tts(?:-|$)/,
+  /-native-audio(?:-|$)/,
+  /-realtime(?:-|$)/,
+  /-live(?:-|$)/,
+  /-robotics(?:-|$)/,
+  /-tts(?:-|$)/,
+  /-asr(?:-|$)/,
+  /-transcribe(?:-|$)/,
+  /-video(?:-|$)/,
+  /embedding|rerank/,
+];
+
+function isNonChatPendingModel(model: CapabilityBearingModel): boolean {
+  if (!model.pending_identity || typeof model.model_id !== 'string') return false;
+  const lower = model.model_id.trim().toLowerCase();
+  if (!lower) return false;
+  return NON_CHAT_PENDING_PATTERNS.some((pattern) => pattern.test(lower));
 }
 
 export interface ModelCapabilityTaxonomy {
@@ -139,6 +178,7 @@ export function createModelCapabilityTaxonomy(): ModelCapabilityTaxonomy {
   const isChatModel = (value: unknown): boolean => {
     if (!value || typeof value !== 'object') return true;
     const model = value as CapabilityBearingModel;
+    if (isNonChatPendingModel(model)) return false;
     const capabilities = Array.isArray(model.capabilities)
       ? model.capabilities : [];
     return !capabilities.some((capability) => (

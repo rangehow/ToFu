@@ -1,5 +1,5 @@
 //! Schema creation and forward migration replayed from
-//! `contracts/sql_authority_schema_v1.json` (`schema.py::initialize_schema`).
+//! `contracts/sql_authority_schema_v1.json` (`schema::initialize_schema`).
 
 use std::sync::OnceLock;
 
@@ -66,15 +66,19 @@ fn migration(version: i64) -> &'static [String] {
 /// `_sql_for_backend` for SQLite: the logical JSONDOC type is TEXT.
 pub fn render_sqlite(sql: &str) -> String {
     static JSONDOC: OnceLock<Regex> = OnceLock::new();
-    JSONDOC.get_or_init(|| Regex::new(r"\bJSONDOC\b").unwrap()).replace_all(sql, "TEXT").into_owned()
+    JSONDOC
+        .get_or_init(|| Regex::new(r"\bJSONDOC\b").expect("static JSONDOC regex"))
+        .replace_all(sql, "TEXT")
+        .into_owned()
 }
 
 /// `_sql_for_backend` for PostgreSQL: JSONDOC -> JSONB, BLOB -> BYTEA, strip WITHOUT ROWID.
 pub fn render_postgres(sql: &str) -> String {
     static JSONDOC: OnceLock<Regex> = OnceLock::new();
     static BLOB: OnceLock<Regex> = OnceLock::new();
-    let step1 = BLOB.get_or_init(|| Regex::new(r"\bBLOB\b").unwrap()).replace_all(sql, "BYTEA");
-    let step2 = JSONDOC.get_or_init(|| Regex::new(r"\bJSONDOC\b").unwrap()).replace_all(&step1, "JSONB");
+    let step1 = BLOB.get_or_init(|| Regex::new(r"\bBLOB\b").expect("static BLOB regex")).replace_all(sql, "BYTEA");
+    let step2 =
+        JSONDOC.get_or_init(|| Regex::new(r"\bJSONDOC\b").expect("static JSONDOC regex")).replace_all(&step1, "JSONB");
     step2.replace(" WITHOUT ROWID", "")
 }
 
@@ -141,7 +145,10 @@ fn table_exists(session: &Session<'_>, table: &str) -> OpResult<bool> {
 
 fn statement_already_applied(session: &Session<'_>, statement: &str) -> OpResult<bool> {
     for retired in &contract().retired_tables {
-        let probe = Regex::new(&format!(r"(^|[^A-Za-z0-9_]){}([^A-Za-z0-9_]|$)", regex::escape(retired))).unwrap();
+        let probe =
+            Regex::new(&format!(r"(^|[^A-Za-z0-9_]){}([^A-Za-z0-9_]|$)", regex::escape(retired))).map_err(|err| {
+                StorageError::new("database_internal", format!("invalid retired-table regex for {retired}: {err}"))
+            })?;
         if probe.is_match(statement) && !table_exists(session, retired)? {
             return Ok(true);
         }
@@ -149,7 +156,7 @@ fn statement_already_applied(session: &Session<'_>, statement: &str) -> OpResult
     static ADD_COLUMN: OnceLock<Regex> = OnceLock::new();
     let pattern = ADD_COLUMN.get_or_init(|| {
         Regex::new(r"(?i)^\s*ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-            .unwrap()
+            .expect("static ALTER TABLE ADD COLUMN regex")
     });
     match pattern.captures(statement) {
         None => Ok(false),
@@ -185,14 +192,6 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
         && !all_have_user_id(session, &["paper_reports", "paper_translations", "paper_podcasts", "paper_notes"])?
     {
         for statement in migration(32) {
-            session.execute(&render_for_backend(session.backend, statement), &[])?;
-        }
-    }
-    if current_version.is_none() && !all_have_user_id(session, &["optimizer_proposals", "optimizer_action_log"])? {
-        for statement in migration(37) {
-            if statement_already_applied(session, statement)? {
-                continue;
-            }
             session.execute(&render_for_backend(session.backend, statement), &[])?;
         }
     }
@@ -244,6 +243,12 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
              WHERE namespace IN ('project.dispatch.documents.v2','project.dispatch.heads.v2')",
             &[],
         )?;
+        session.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turn_ledger_record_range \
+             ON storage_records(namespace, record_key COLLATE \"C\") \
+             WHERE namespace LIKE 'turn.ledger.%'",
+            &[],
+        )?;
     }
     Ok(())
 }
@@ -288,7 +293,7 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn initializes_v71_and_migrates_from_v70() {
+    fn initializes_current_schema_and_migrates_from_v70() {
         let connection = Connection::open_in_memory().unwrap();
         let session = Session::new(&connection, "test", None, true);
         initialize_schema(&session).unwrap();
@@ -297,8 +302,10 @@ mod tests {
             .unwrap()
             .unwrap()
             .text("meta_value");
-        assert_eq!(version, "71");
+        let current_version = contract().version.to_string();
+        assert_eq!(version, current_version);
         assert!(table_exists(&session, "swarm_run_lifecycle").unwrap());
+        assert!(column_exists(&session, "orchestration_runs", "resident_role_cursor").unwrap());
         for index in [
             "idx_swarm_lifecycle_key",
             "idx_swarm_sessions_run",
@@ -312,8 +319,9 @@ mod tests {
             .iter()
             .any(|s| deferred_index_name(s) == "idx_storage_command_receipts_v2_committed"));
 
-        // Simulate a v70 database lacking swarm_run_lifecycle and its indexes.
+        // Simulate v70 without the lifecycle tables, indexes, or resident role cursor.
         session.execute("DROP TABLE swarm_run_lifecycle", &[]).unwrap();
+        session.execute("ALTER TABLE orchestration_runs DROP COLUMN resident_role_cursor", &[]).unwrap();
         for index in ["idx_swarm_sessions_run", "idx_swarm_mailbox_run", "idx_swarm_mailbox_disposed_key"] {
             session.execute(&format!("DROP INDEX {index}"), &[]).unwrap();
         }
@@ -326,8 +334,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .text("meta_value");
-        assert_eq!(upgraded, "71");
+        assert_eq!(upgraded, current_version);
         assert!(table_exists(&session, "swarm_run_lifecycle").unwrap());
+        assert!(column_exists(&session, "orchestration_runs", "resident_role_cursor").unwrap());
         assert!(session.index_exists("idx_swarm_lifecycle_key").unwrap());
         assert!(session.index_exists("idx_swarm_mailbox_disposed_key").unwrap());
     }

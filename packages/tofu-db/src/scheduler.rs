@@ -5,6 +5,10 @@
 //! owner-bound blobs; compact counts, claims, and covering indexes commit in
 //! the same OCC transaction.
 
+mod manual_delivery;
+mod run_history;
+pub(crate) use manual_delivery::Delivery;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,13 +156,7 @@ fn task_history_range(
     namespace: &str,
     task_id: &str,
 ) -> io::Result<(EntityKey, EntityKey)> {
-    let mut prefix = Vec::with_capacity(task_id.len() + 2);
-    prefix.extend_from_slice(
-        &u16::try_from(task_id.len())
-            .map_err(|_| invalid_input("scheduler task ID is too long"))?
-            .to_be_bytes(),
-    );
-    prefix.extend_from_slice(task_id.as_bytes());
+    let prefix = task_history_prefix(task_id)?;
     EntityKey::prefix_range(
         transaction.tenant_id(),
         transaction.owner_user_id(),
@@ -167,7 +165,7 @@ fn task_history_range(
     )
 }
 
-fn poll_task_prefix(task_id: &str) -> io::Result<Vec<u8>> {
+fn task_history_prefix(task_id: &str) -> io::Result<Vec<u8>> {
     let mut prefix = Vec::with_capacity(task_id.len() + 2);
     prefix.extend_from_slice(
         &u16::try_from(task_id.len())
@@ -183,7 +181,7 @@ fn poll_document_key(
     task_id: &str,
     poll_id: u64,
 ) -> io::Result<EntityKey> {
-    let mut raw = poll_task_prefix(task_id)?;
+    let mut raw = task_history_prefix(task_id)?;
     raw.extend_from_slice(&poll_id.to_be_bytes());
     owner_key(transaction, SCHEDULER_POLL_DOCUMENT_NAMESPACE, &raw)
 }
@@ -194,7 +192,7 @@ fn poll_index_key(
     poll_time: &str,
     poll_id: u64,
 ) -> io::Result<EntityKey> {
-    let mut raw = poll_task_prefix(task_id)?;
+    let mut raw = task_history_prefix(task_id)?;
     descending_text(&mut raw, poll_time);
     raw.extend_from_slice(&(!poll_id).to_be_bytes());
     owner_key(transaction, SCHEDULER_POLL_TIME_INDEX_NAMESPACE, &raw)
@@ -279,10 +277,10 @@ fn scan_task_index(
         }
         let page = database.entity_scan(transaction, &start, end, page_limit)?;
         let complete = page.len() < page_limit;
-        if page.is_empty() {
+        let Some((last_key, _)) = page.last() else {
             break;
-        }
-        let successor = page.last().unwrap().0.clone().exact_range()?.1;
+        };
+        let successor = last_key.clone().exact_range()?.1;
         output.try_reserve(page.len()).map_err(|_| {
             crate::resource_exhaustion::reservation_failure("scheduler index allocation failed")
         })?;
@@ -317,13 +315,7 @@ fn parse_fixed_digits(bytes: &[u8], start: usize, count: usize) -> Option<i64> {
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let adjusted_year = year - i64::from(month <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    tofu_bytes_util::civil::days_from_civil(year, month as u32, day as u32)
 }
 
 pub(crate) fn parse_timestamp(value: &str) -> Option<ParsedTimestamp> {
@@ -920,6 +912,10 @@ impl SystemTaskWatch {
         }
     }
 
+    pub(crate) fn is_unread(&self) -> bool {
+        self.unread.load(Ordering::SeqCst)
+    }
+
     /// The flag the driver passes to a gated epoch as its stop flag.
     pub(crate) fn interrupt(&self) -> &AtomicBool {
         &self.interrupt
@@ -951,8 +947,13 @@ impl SystemTaskWatch {
 
     fn publish(&self, held: bool) {
         self.unread.store(false, Ordering::SeqCst);
-        if !self.held.swap(held, Ordering::SeqCst) && held {
+        let was_held = self.held.swap(held, Ordering::SeqCst);
+        if !was_held && held {
             self.raise_for_stop();
+        } else if was_held && !held {
+            if let Some(driver) = self.driver.get() {
+                driver.unpark();
+            }
         }
     }
 }
@@ -1055,6 +1056,7 @@ fn delete_task_state(
     for namespace in [
         SCHEDULER_POLL_DOCUMENT_NAMESPACE,
         SCHEDULER_POLL_TIME_INDEX_NAMESPACE,
+        run_history::NAMESPACE,
     ] {
         let (start, end) = task_history_range(transaction, namespace, task_id)?;
         if !database
@@ -1085,6 +1087,10 @@ pub enum Request {
     Get {
         task_id: String,
     },
+    RunHistory {
+        task_id: String,
+        limit: usize,
+    },
     List {
         limit: usize,
         enabled_only: bool,
@@ -1096,6 +1102,16 @@ pub enum Request {
     Update {
         task_id: String,
         updates: Map<String, Value>,
+        updated_at_ms: u64,
+    },
+    OwnerControl {
+        task_id: String,
+        control: tofu_contracts::scheduler_owner_control::OwnerControl,
+        updated_at_ms: u64,
+    },
+    ManualDelivery {
+        task_id: String,
+        delivery: Delivery,
         updated_at_ms: u64,
     },
     ExecutionLookup {
@@ -1142,6 +1158,8 @@ impl Request {
             Self::Create { .. }
                 | Self::Ensure { .. }
                 | Self::Update { .. }
+                | Self::OwnerControl { .. }
+                | Self::ManualDelivery { .. }
                 | Self::SettleExecution { .. }
                 | Self::RecordResult { .. }
                 | Self::ClaimDue { .. }
@@ -1196,6 +1214,15 @@ impl Request {
                 }
                 Ok(task_id.len())
             }
+            Self::RunHistory { task_id, limit } => {
+                if !valid_task_id(task_id)
+                    || !(1..=tofu_contracts::scheduler_run_history::MAX_HISTORY_LIMIT as usize)
+                        .contains(limit)
+                {
+                    return Err(invalid_input("invalid scheduler run history query"));
+                }
+                Ok(task_id.len())
+            }
             Self::List { .. } | Self::ListAll { .. } => Ok(0),
             Self::Update {
                 task_id,
@@ -1206,6 +1233,39 @@ impl Request {
                     return Err(invalid_input("invalid scheduler task update"));
                 }
                 Ok(task_id.len() + serde_json::to_vec(updates).map_or(0, |raw| raw.len()))
+            }
+            Self::OwnerControl {
+                task_id,
+                control,
+                updated_at_ms,
+            } => {
+                if !valid_task_id(task_id) || !control.valid() || *updated_at_ms == 0 {
+                    return Err(invalid_input("invalid scheduled owner control"));
+                }
+                Ok(task_id.len() + control.updated_at.len())
+            }
+            Self::ManualDelivery {
+                task_id,
+                delivery,
+                updated_at_ms,
+            } => {
+                if !valid_task_id(task_id)
+                    || delivery.target.is_empty()
+                    || delivery.target.len() > 512
+                    || delivery.command.is_empty()
+                    || delivery.command.len() > 128
+                    || delivery.now.is_empty()
+                    || delivery.now.len() > 64
+                    || *updated_at_ms == 0
+                {
+                    return Err(invalid_input("invalid scheduled agent delivery"));
+                }
+                Ok(task_id.len()
+                    + delivery.target.len()
+                    + delivery.command.len()
+                    + delivery.now.len()
+                    + serde_json::to_vec(&delivery.config).map_or(0, |raw| raw.len())
+                    + serde_json::to_vec(&delivery.tools).map_or(0, |raw| raw.len()))
             }
             Self::ExecutionLookup { execution_id } => {
                 if !valid_task_id(execution_id) {
@@ -1285,6 +1345,67 @@ impl Request {
             }
         }
     }
+}
+
+/// Update only the scheduler row whose current execution is this exact worker.
+pub(crate) fn settle_current_execution(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    execution_id: &str,
+    status: &str,
+    now: Option<&str>,
+    updated_at_ms: u64,
+) -> io::Result<usize> {
+    let prefix = execution_prefix(execution_id);
+    let (start, end) = EntityKey::prefix_range(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        SCHEDULER_TASK_EXECUTION_INDEX_NAMESPACE,
+        &prefix,
+    )?;
+    let rows = scan_task_index(database, transaction, start, &end, 0)?;
+    let mut changed = 0usize;
+    for (key, raw) in rows {
+        let value: Value = serde_json::from_slice(&raw)
+            .map_err(|_| invalid_data("scheduler execution index malformed"))?;
+        let task_id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_data("scheduler execution index ID missing"))?;
+        let mut document = read_document(database, transaction, task_id)?
+            .ok_or_else(|| invalid_data("scheduler execution document missing"))?;
+        if document.get("task_type").and_then(Value::as_str) != Some("agent")
+            || document
+                .get("last_execution_task_id")
+                .and_then(Value::as_str)
+                != Some(execution_id)
+            || execution_key(transaction, &document)? != Some(key)
+        {
+            return Err(invalid_data("scheduler execution index witness differs"));
+        }
+        let was_running = document["last_execution_status"] == "running";
+        if now.is_none() && !was_running {
+            continue;
+        }
+        document.insert("last_execution_status".into(), json!(status));
+        if was_running && now.is_none() {
+            run_history::record_completed_attempt(database, transaction, task_id, &document)?;
+        }
+        if let Some(now) = now {
+            document.insert("updated_at".into(), json!(now));
+        }
+        validate_document(&document, transaction.owner_user_id(), task_id)?;
+        put_document(
+            database,
+            transaction,
+            task_id,
+            &document,
+            updated_at_ms,
+            None,
+        )?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 pub(crate) fn execute(
@@ -1454,6 +1575,15 @@ pub(crate) fn execute(
                     .map_err(|_| invalid_data("scheduler get response cannot be encoded"))
             })
             .transpose(),
+        Request::RunHistory { task_id, limit } => {
+            let Some(document) = read_document(database, transaction, task_id)? else {
+                return Ok(None);
+            };
+            let history = run_history::list(database, transaction, task_id, *limit)?;
+            serde_json::to_vec(&json!({"task": document, "history": history}))
+                .map(Some)
+                .map_err(|_| invalid_data("scheduler run history cannot be encoded"))
+        }
         Request::List {
             limit,
             enabled_only,
@@ -1537,9 +1667,7 @@ pub(crate) fn execute(
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
             delete_indexes(database, transaction, &document)?;
-            for (field, value) in updates {
-                document.insert(field.clone(), value.clone());
-            }
+            document.extend(updates.clone());
             validate_document(&document, transaction.owner_user_id(), task_id)?;
             put_document(
                 database,
@@ -1551,6 +1679,39 @@ pub(crate) fn execute(
             )?;
             write_indexes(database, transaction, &document)?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
+        }
+        Request::OwnerControl {
+            task_id,
+            control,
+            updated_at_ms,
+        } => {
+            let Some(mut document) = read_document(database, transaction, task_id)? else {
+                return Ok(Some(br#"{"changed":false}"#.to_vec()));
+            };
+            delete_indexes(database, transaction, &document)?;
+            document.extend(control.updates(&document));
+            validate_document(&document, transaction.owner_user_id(), task_id)?;
+            put_document(
+                database,
+                transaction,
+                task_id,
+                &document,
+                *updated_at_ms,
+                None,
+            )?;
+            write_indexes(database, transaction, &document)?;
+            Ok(Some(br#"{"changed":true}"#.to_vec()))
+        }
+        Request::ManualDelivery {
+            task_id,
+            delivery,
+            updated_at_ms,
+        } => {
+            let result =
+                manual_delivery::deliver(database, transaction, task_id, delivery, *updated_at_ms)?;
+            serde_json::to_vec(&result)
+                .map(Some)
+                .map_err(|_| invalid_data("scheduled delivery receipt cannot encode"))
         }
         Request::ExecutionLookup { execution_id } => {
             let marker = owner_key(
@@ -1616,46 +1777,14 @@ pub(crate) fn execute(
             updated_at_ms,
         } => {
             ensure_execution_index(database, transaction)?;
-            let prefix = execution_prefix(execution_id);
-            let (start, end) = EntityKey::prefix_range(
-                transaction.tenant_id(),
-                transaction.owner_user_id(),
-                SCHEDULER_TASK_EXECUTION_INDEX_NAMESPACE,
-                &prefix,
+            let changed = settle_current_execution(
+                database,
+                transaction,
+                execution_id,
+                status,
+                Some(now),
+                *updated_at_ms,
             )?;
-            let rows = scan_task_index(database, transaction, start, &end, 0)?;
-            let mut changed = 0usize;
-            for (key, raw) in rows {
-                let value: Value = serde_json::from_slice(&raw)
-                    .map_err(|_| invalid_data("scheduler execution index malformed"))?;
-                let task_id = value
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid_data("scheduler execution index ID missing"))?;
-                let mut document = read_document(database, transaction, task_id)?
-                    .ok_or_else(|| invalid_data("scheduler execution document missing"))?;
-                if document.get("task_type").and_then(Value::as_str) != Some("agent")
-                    || document
-                        .get("last_execution_task_id")
-                        .and_then(Value::as_str)
-                        != Some(execution_id.as_str())
-                    || execution_key(transaction, &document)? != Some(key)
-                {
-                    return Err(invalid_data("scheduler execution index witness differs"));
-                }
-                document.insert("last_execution_status".into(), json!(status));
-                document.insert("updated_at".into(), json!(now));
-                validate_document(&document, transaction.owner_user_id(), task_id)?;
-                put_document(
-                    database,
-                    transaction,
-                    task_id,
-                    &document,
-                    *updated_at_ms,
-                    None,
-                )?;
-                changed += 1;
-            }
             serde_json::to_vec(&json!({"changed":changed}))
                 .map(Some)
                 .map_err(|_| invalid_data("scheduler execution result cannot encode"))
@@ -1680,6 +1809,7 @@ pub(crate) fn execute(
                 .ok_or_else(|| invalid_data("scheduler fail count is malformed"))?
                 .checked_add(i64::from(!success))
                 .ok_or_else(|| invalid_data("scheduler fail count overflows"))?;
+            run_history::record_result(database, transaction, &document, now, *success, result)?;
             document.insert("last_run".to_owned(), json!(now));
             document.insert("last_result".to_owned(), json!(result));
             document.insert(

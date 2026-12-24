@@ -1,0 +1,25 @@
+[package]
+name = "tofu-bytes-util"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Shared byte-level helpers: SHA-256 hex digests and ZIP signature/little-endian readers for first-party crates."
+publish = false
+
+[lib]
+name = "tofu_bytes_util"
+crate-type = ["rlib"]
+
+[dependencies]
+hex.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

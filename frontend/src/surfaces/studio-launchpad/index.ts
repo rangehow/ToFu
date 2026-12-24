@@ -20,7 +20,6 @@ import {
 export interface MountStudioLaunchpadOptions {
   t?: (key: string) => string;
   onLaunchCard?: (cardId: StudioCardId) => void;
-  onOpenEdition?: () => void;
   language?: string;
 }
 
@@ -64,10 +63,6 @@ export function mountStudioLaunchpadSurface(
   const ports: StudioLaunchpadViewPorts = {
     t: options.t ?? (key => fallbackT(key)),
     onLaunchCard: options.onLaunchCard ?? (cardId => { launchStudioCard(cardId); }),
-    onOpenEdition: options.onOpenEdition ?? (() => {
-      const action = window.TofuModules?.resolveAction?.('jumpToSetting');
-      if (typeof action === 'function') action('edition');
-    }),
   };
 
   const handle = StudioLaunchpadSurface.mount(host, { language }, ports);

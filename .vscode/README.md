@@ -7,7 +7,7 @@ Codespaces) gets the same editor behaviour out of the box.
 | File | Purpose | Committed? |
 |---|---|---|
 | `settings.json` | Workspace settings — mainly `files.watcherExclude` / `search.exclude` to stop code-server's `fileWatcher` from OOMing the host by recursing into `data/pgdata/`, `logs/`, FUSE mounts, etc. | ✅ yes |
-| `extensions.json` | Recommended extensions prompt on first open (Python, Ruff, …). | ✅ yes |
+| `extensions.json` | Recommended extensions prompt on first open (rust-analyzer, Vitest). | ✅ yes |
 | `launch.json` / `tasks.json` / `*.code-workspace` | Personal debug / task configs. | ❌ gitignored |
 
 ## Why we need `files.watcherExclude`
@@ -24,7 +24,24 @@ subdirectory of the workspace, including `data/pgdata/` (Postgres page files),
 The `files.watcherExclude` block in `settings.json` prunes the watch tree so
 this can't happen again. Keep it in sync with:
 - `.gitignore` (new ignored dirs should usually also be excluded from watching)
-- `CLAUDE.md` §1 (directory map) and §9 (cross-DC notes)
+- `AGENTS.md` and `docs/MONOREPO.md` (workspace and directory map)
+
+## Install-time machine settings (`tofu install source`)
+
+The workspace settings above only apply when this checkout is the folder
+opened in the editor. When a user instead opens their home directory (or
+any other folder) as the workspace root, the remote `fileWatcher` walks
+that whole tree — on the dev host this measured ~171k inotify watches and
+~7.4 GB RSS with the home root, and every cargo/frontend build churned it.
+
+To close that hole at the mechanism level, `tofu install source` merges
+category-based exclusions (build outputs, tool state, scratch/temp trees,
+plus this checkout's `data`/`logs` trees when it lives under `$HOME`) into
+the **machine-level** settings, `~/.vscode-server/data/Machine/settings.json`,
+which apply to any opened folder. The merge is additive only (existing
+values, including an explicit `false`, are respected), preserves comments
+and unrelated keys, is a no-op when already applied, and never fails the
+installation. Implementation: `packages/tofu-cli/src/bootstrap_install/vscode_settings.rs`.
 
 ## If memory blows up anyway
 

@@ -133,13 +133,22 @@ The daemon schedules an epoch when the maintenance lane reports idle, with
 exponential backoff when no garbage is found (never while the payload catalog
 ends an epoch at 90% of its ceiling or more, see "Catalog pressure keeps the
 minimum interval"), and expedites an epoch when
-the launch probe reports volume pressure (`has_volume_pressure`). Every
+the driver observes volume pressure: the launch probe seeds the verdict
+(`has_volume_pressure`), then each poll re-reads the authority volume's free
+bytes against the same writable minimum, so a volume filling days after
+launch expedites epochs exactly like launch pressure did. Transitions are
+logged (`step=volume_pressure`) and mirrored in
+`system.metrics.onlineGarbageCollector.volume_pressure`; a failed
+observation keeps the last verdict. Every
 trigger — doorbell, pressure, idle timer — respects one pacing floor: epoch
 starts are at least `ONLINE_GC_MIN_EPOCH_INTERVAL` apart and the collector
 never exceeds a 50% duty cycle, so multi-minute epochs on slow mounts can
 never run the collector continuously (2026-09-21 wedge class). There is no
 user-facing knob; budgets derive from the launch resource probe via the
-existing `AuthorityGarbageCollectionBudget::from_resource_budget`.
+existing `AuthorityGarbageCollectionBudget::from_resource_budget`, and at
+each epoch end the driver re-derives that budget from a fresh probe and
+re-applies it only when a derived cache/write-path value changed
+(equality-triggered; failures keep the last applied budget).
 
 At ≥75% of the 4,096-entry payload catalog ceiling the collector enters
 consolidation mode: each pressured epoch merges up to 8 small or
@@ -345,7 +354,7 @@ read-path builds stop only on the driver's own stop.
 4. Process: daemon serves reads/writes continuously while epochs reclaim
    (assert p99 foreground latency budget unchanged); `system.reclaim`
    reports progress; offline CLI still passes its existing suite.
-5. Differential: `tests/tofudb/test_tofudb_differential.py` stays green;
+5. Differential: the owning crate's test suite stays green;
    `system.reclaim` response shape stays contract-compatible.
 
 ## Compatibility
@@ -2324,11 +2333,24 @@ Alternatives rejected.
 
 Not fixed here:
 
-- The history backlog itself (DB-4's lane). Its per-lookup cost of ~21 MB of
+- The history backlog itself (DB-4's lane, [scale program](TOFUDB_SCALE_PROGRAM.md)).
+  Its per-lookup cost of ~21 MB of
   routing pages is gone with history routing slices.
 - Internal pages, still read one lookup each.
-- The decode of every retained history segment on each mark (R5, the carried
-  mark).
+
+Resolved since the section above: the carried mark no longer decodes
+retained history segments. Segment indexes persist a version-2 referenced
+section — the sorted union of every block ID the segment's envelopes
+reference — so `history_payload::visit_segment_referenced_block_ids`
+answers a segment's mark references from one small verified block.
+Version-1 indexes, missing indexes and unreadable index blocks fall back
+to the exact segment decode, so the mark set never narrows; verify and
+history promotion accept either encoding (`SegmentIndex::matches_stored`).
+Counters surface as `historyRouting.segmentReferenceIndexHits/Fallbacks`
+in `system.metrics`. Specifications:
+`history_payload::tests::referenced_index_v2_round_trips_and_v1_stays_compatible`,
+`visit_segment_references_skips_the_segment_body_only_for_a_complete_index`
+(asserts the segment block is never requested on a complete index).
 
 Verification:
 
@@ -2369,3 +2391,100 @@ Verification:
 - The production-shaped measurement (GC read bytes and syscalls per mark,
   peak RSS, foreground commit p99 and holds of 1 s or more during the mark)
   lives in `.eval-runs/tofudb-background-io-20261113/`.
+
+## Segment rewrites and consolidations reuse one read handle (2026-12-21)
+
+Problem. Every segment rewrite, consolidation and the offline
+`collect_payload_segment` copied retained blocks through
+`PayloadSegment::get`, which opens the segment file on every call. On the
+production network/FUSE mount an `open` is a remote metadata round trip, so
+rewriting a 65,536-block victim with half live blocks issued ~32k opens
+(production 2026-12-18/19: 80 rewrites in one 5,024 s epoch, ~63 s each;
+one-consolidation epochs 60-300 s). The redundant opens also loaded the shared
+mount while foreground requests waited on the authority, producing
+`authority_hold` and `deadline_elapsed` bursts.
+
+Decision. These loops read through
+`PayloadSegmentStore::get_with_handle`, the existing point-read path that keeps
+one shared handle per immutable segment (already used by checkpoint merges,
+pack adoption, catalog and backup reads). Integrity verification is unchanged:
+`get_with_handle` still reads the entry bytes and checks CRC32C, decompression
+and the content hash per block. The replacement build keeps its post-build
+reference verification, so a manifest witness and membership coverage are
+still established before publication. The offline collector follows the same
+shared handle path.
+
+Verification (`authority_gc_online/tests_segment_reads.rs`):
+`rewriting_a_segment_reuses_one_read_handle_for_every_retained_block` and
+`consolidating_segments_reuses_one_read_handle_per_victim` count VFS `open`
+calls on each victim segment path. Both fail before the change (8 opens for 8
+retained blocks; 4 opens for a 4-block consolidation victim) and pass after it
+(at most the verification open plus the first cached-handle open), while the
+replacement's block set, reference count and every retained payload are
+asserted exact. The existing rewrite, consolidation, fault, retirement and
+offline `authority_gc` specifications pass unchanged.
+
+## Foreground-pressure yielding and catalog-location coalescing (2026-12-20)
+
+Problem. On the live authority `logs/native-storage-host.log` recorded two long
+epochs (`step=epoch_complete elapsed_ms=118720` with 60 rewritten segments and
+`elapsed_ms=193472` with 9 rewrites and 2 consolidations), while 177 of 181
+requests in a 46 s window failed with `deadline_elapsed` across
+`turn.event.record`, `turn.event.record_batch`, `worker_job.heartbeat`,
+`compaction_archive.update_summary` and `turn.ledger.append_group`. Each GC
+segment rewrite/consolidation builds a replacement segment and runs a large
+fsync chain (`create` syncs the file and directory, read-back verifies, then
+publishes both CONTROL slots) back to back in `reclaim_planned_segments`
+(`packages/tofu-db/src/authority_gc_online.rs`); the four epoch phases only
+consulted the stop flag. Meanwhile every GC catalog publication changed the
+installed publication, and the maintenance driver derived the whole
+~33.7M-block `CatalogLocationTable` again for each one
+(`packages/tofu-db/src/maintenance.rs`, `CatalogLocationStores::advance`), so
+catalog publications grew from 1-9 ms to 145-321 ms and competed with the
+foreground on the same mount. `docs/TOFUDB_ONLINE_GC.md` requires the
+collector never to block the foreground.
+
+Decision. Reuse the existing foreground signals, adding no timer, threshold or
+tuning knob:
+
+- `reclaim_planned_segments` samples a `ForegroundYield` at each consolidation
+  plan, consolidation victim, wave boundary and rewrite victim: a foreground
+  request actively queued behind another `AuthorityAdmission` FIFO claimant or
+  blocked on the authority mutex (`has_waiters`), or growth of that authority's
+  admission `foreground_wait_nanos()` since the previous boundary. The counter
+  is owned by the authority's `AuthorityAdmission`, advances only after a real
+  contested wait (never the uncontended fast path, replica construction, another
+  authority, or a lone active holder), and no process-global timing or threshold
+  feeds the GC decision. When pressure is observed it yields the scheduling turn
+  and ends the current round, leaving the remaining victims for a later epoch.
+  The epoch still records its marks and dead bitsets, so two-mark confirmation
+  is unchanged: remaining victims must be confirmed again by the next mark
+  before rewrite. `delete_confirmed` skips trailing compaction on that path,
+  and the epoch reports pending work so it cannot settle.
+- While a collector epoch is active, `OnlineGcStateChangeSignal` exposes the
+  active flag to its `BlockStore`: `notify_catalog_location_wake` coalesces
+  wakes and `CatalogLocationStores::advance` skips derivation. At epoch end
+  the collector rings one catalog wake, so maintenance derives the final
+  installed catalog once.
+
+Alternatives rejected. A fixed sleep, retry cap or smaller batch is a tuning
+knob; polling the mutex adds contention; deferring only inside the mark build
+leaves the build+fsync chain uninterrupted; deriving per publication is the
+amplification being removed.
+
+Verification (`authority_gc_online/tests_reclaim_throughput.rs` and
+`authority_gc_online/tests.rs`):
+`foreground_waiter_at_a_victim_boundary_leaves_remaining_victims_for_a_later_epoch`
+(one confirmed victim goes, the other waits for a later epoch, then both are
+reclaimed), `catalog_location_wake_is_coalesced_while_a_gc_epoch_is_active`
+(no wake during the active epoch, one wake at epoch end),
+`foreground_yield_ignores_uncontended_acquisition_timing`,
+`foreground_yield_follows_only_its_own_authority_contended_wait`,
+`foreground_yield_observes_authority_admission_waiters`,
+`genuine_fifo_queueing_records_contended_wait_and_yields`,
+`uncontended_foreground_acquisition_and_replica_build_record_no_wait_pressure`
+and `blocked_foreground_authority_acquisition_records_contended_wait`. The
+first two fail on the previous code (it processed every victim and woke per
+publication); the foreground-yield specifications fail on the prior
+process-global wait-total signal (uncontended traffic yielded and other
+authorities cross-talked).

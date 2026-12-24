@@ -1,5 +1,5 @@
 //! Candidate-compiler eligibility/ranking helpers, ported from
-//! `lib/model_routing/candidate_compiler.py`.
+//! `packages/tofu-model-routing/src`.
 //!
 //! The compiler's traversal and `RouteCandidate` construction stay Python;
 //! these pure checks own the per-candidate quota and price decisions.

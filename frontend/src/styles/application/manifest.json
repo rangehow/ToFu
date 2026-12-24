@@ -4,44 +4,15 @@
   "output": "static/styles.css",
   "sections": [
     {
-      "path": "34-working-facts.css",
-      "responsibility": "On-demand source-bound working facts and task impact",
-      "featureEntry": "frontend/src/features/working-facts/dialog.ts"
+      "path": "00-design-tokens.css"
+    },
+    {
+      "path": "01-brand-icon.css",
+      "responsibility": "Shared model/provider brand badge box, critical because the badge renders before any feature sheet"
     },
     {
       "path": "03-rich-surfaces.css",
       "responsibility": "Composable native response surfaces"
-    },
-    {
-      "path": "18-artifact-review.css",
-      "responsibility": "Version-bound owner review within the artifact panel"
-    },
-    {
-      "path": "18-artifact-file-card.css",
-      "responsibility": "Published attachment card and presentation page preview within the artifact panel"
-    },
-    {
-      "path": "33-project-coordination.css",
-      "responsibility": "Demand-loaded project coordinator workspace",
-      "featureEntry": "frontend/src/features/project-coordination.ts"
-    },
-    {
-      "path": "03-rich-response.css"
-    },
-    {
-      "path": "03-rich-choices.css",
-      "responsibility": "Owner-bound human guidance layout"
-    },
-    {
-      "path": "03-rich-citations.css",
-      "responsibility": "Supplied-source citation chips and preview dialogs"
-    },
-    {
-      "path": "03-data-chart.css",
-      "responsibility": "Native bounded numeric data charts"
-    },
-    {
-      "path": "00-design-tokens.css"
     },
     {
       "path": "01-shell-navigation.css"
@@ -60,7 +31,7 @@
     },
     {
       "path": "40-welcome-studio-launchpad.css",
-      "responsibility": "Welcome screen Studio Launchpad 2x2 quick-start cards"
+      "responsibility": "Welcome workspace shortcuts with a responsive grid"
     },
     {
       "path": "01-message-surfaces.css",
@@ -71,20 +42,8 @@
       "responsibility": "Completed replies awaiting review in the conversation sidebar"
     },
     {
-      "path": "31-folder-settings.css",
-      "responsibility": "Sidebar folder settings workbench: default roots rail and searchable recents"
-    },
-    {
-      "path": "32-agent-sidebar-dock.css",
-      "responsibility": "Keyed background-agent dock and responsive right-hand rail"
-    },
-    {
-      "path": "35-global-router.css",
-      "responsibility": "Main coordinator (Global Router) card slot, its compact conversation header and the compact Router controls it hosts: Worker model, standing instructions and health checks"
-    },
-    {
-      "path": "35-router-watchdog.css",
-      "responsibility": "Health checks (Router Watchdog) fold body in the main coordinator's header (one sentence and the way into its chat), and the Watchdog conversation header"
+      "path": "31-folder-rail.css",
+      "responsibility": "Borderless sidebar project rail navigation chrome"
     },
     {
       "path": "02-inspector-tool-anchors.css",
@@ -92,8 +51,7 @@
     },
     {
       "path": "02-composer-geometry.css",
-      "responsibility": "composer geometry",
-      "legacyTokenSha256": "58c9ef61debd41d24537ef4fed64c15dd1ca702ac27b6c30433852bea8ca34de"
+      "responsibility": "composer geometry"
     },
     {
       "path": "02-composer-field.css",
@@ -106,18 +64,6 @@
     {
       "path": "02-shell-actions.css",
       "responsibility": "shell actions"
-    },
-    {
-      "path": "02-update-shell.css",
-      "responsibility": "update shell and separated status cards"
-    },
-    {
-      "path": "02-update-steps.css",
-      "responsibility": "update steps"
-    },
-    {
-      "path": "02-update-log.css",
-      "responsibility": "update log"
     },
     {
       "path": "02-composer-controls.css",
@@ -144,25 +90,6 @@
       "responsibility": "composer footer"
     },
     {
-      "path": "02-image-toolbar.css",
-      "responsibility": "image toolbar",
-      "legacyTokenSha256": "de83a52c80d4f9f28ede8fb7792b3199bec17f79f359f3d23874a1229a77d972"
-    },
-    {
-      "path": "02-image-toolbar-model-options.css",
-      "responsibility": "image toolbar options the selected Model does not support"
-    },
-    {
-      "path": "02-image-results.css",
-      "responsibility": "image results",
-      "legacyTokenSha256": "23d87e9f975e213b3c6c50a649fa95c9aae401b4e09a41fad1ed7a624c576051"
-    },
-    {
-      "path": "02-image-batch.css",
-      "responsibility": "image batch",
-      "legacyTokenSha256": "9b21748ce9b8194bb24af81a58d9f812cc36f9629b5f93bd72c139ea2130331c"
-    },
-    {
       "path": "02-message-residency.css",
       "responsibility": "message residency"
     },
@@ -171,55 +98,14 @@
       "responsibility": "message navigation"
     },
     {
-      "path": "03-paper-reader.css",
-      "responsibility": "Paper sidebar, workbench and report reading"
-    },
-    {
-      "path": "03-paper-reader-streaming.css"
-    },
-    {
-      "path": "03-paper-reader-responsive.css"
-    },
-    {
-      "path": "03-paper-workbench.css"
-    },
-    {
-      "path": "03-paper-evidence.css"
-    },
-    {
-      "path": "03-paper-studio.css"
-    },
-    {
-      "path": "04-paper-reader-themes.css"
-    },
-    {
       "path": "05-paper-report-media.css"
     },
     {
       "path": "06-file-changes-settings-shell.css"
     },
     {
-      "path": "07-settings-providers-onboarding.css"
-    },
-    {
-      "path": "08-swarm-shell.css",
-      "responsibility": "Parallel-execution card shell, header, verdict, completion bar and usage"
-    },
-    {
-      "path": "08-swarm-messages.css",
-      "responsibility": "Run-level agent communication and delivery evidence"
-    },
-    {
-      "path": "08-swarm-agent-cards.css",
-      "responsibility": "Agent rows, states, body spine and disclosures"
-    },
-    {
-      "path": "08-swarm-agent-activity.css",
-      "responsibility": "Agent execution timeline, results and failures"
-    },
-    {
-      "path": "08-swarm-background-status.css",
-      "responsibility": "Live verdict glyphs: spinner and background dot"
+      "path": "07-cost-tags.css",
+      "responsibility": "Compact .btn-sm utility and message finish cost tags"
     },
     {
       "path": "08-injection-receipts.css",
@@ -230,62 +116,20 @@
       "responsibility": "Live result preview, prerequisites and shared keyframes"
     },
     {
-      "path": "08-preview-modal.css",
-      "responsibility": "Image and text attachment preview"
-    },
-    {
-      "path": "08-scheduler-panel.css",
-      "responsibility": "Scheduler badge and dropdown",
-      "legacyTokenSha256": "276d11fe4a19ae04e39a440c75edbc75b44ce90dd40779992174187dc2205c1c"
-    },
-    {
-      "path": "08-optimizer-panel.css",
-      "responsibility": "Daily optimizer badge and panel",
-      "legacyTokenSha256": "39ad33947b52c80d0794b8086aad5521127b2fcbc8d049bb16ced17b6c05c6bd"
-    },
-    {
       "path": "08-conversation-signals.css",
       "responsibility": "Proactive, fallback and latency signals"
-    },
-    {
-      "path": "08-timer-panels.css",
-      "responsibility": "Timer toolbar and poll-log panel",
-      "legacyTokenSha256": "51ff096d9662048ab81ff2bc0d839ca3f3be5cea5a36e51b8c6a9856266951d2"
-    },
-    {
-      "path": "08-timer-panel-actions.css",
-      "responsibility": "Timer panel check-now action"
-    },
-    {
-      "path": "08-program-execution.css",
-      "responsibility": "Program execution status, source and output",
-      "legacyTokenSha256": "62e8a5b1269993d356fc2e27a115176d39e1e402337d5af662a22b39dcd33d20"
     },
     {
       "path": "08-round-cards.css",
       "responsibility": "Unified and parallel round cards; compact program disclosures"
     },
     {
-      "path": "08-timer-receipt-shell.css",
-      "responsibility": "Timer receipt state, identity and disclosures"
-    },
-    {
-      "path": "08-timer-receipt-metadata.css",
-      "responsibility": "Timer verification instruction, command and cadence"
-    },
-    {
-      "path": "08-timer-receipt-evidence.css",
-      "responsibility": "Timer checks, full failure evidence and countdown"
-    },
-    {
       "path": "08-tool-group-timeline.css",
-      "responsibility": "Interleaved prose and theme-specific batch chrome",
-      "legacyTokenSha256": "92b2bcd8d47ba9dcb5ef5dfe79c75bf04db711898a8fe5bd2e6727ca46c59f27"
+      "responsibility": "Interleaved prose and theme-specific batch chrome"
     },
     {
       "path": "08-tool-group-history.css",
-      "responsibility": "Historical tool-tail disclosure",
-      "legacyTokenSha256": "bdb57413ea9c71fa12669e9e7eb125e55717bb55f0f682ee08824d306d31b2bd"
+      "responsibility": "Historical tool-tail disclosure"
     },
     {
       "path": "08-tool-row-shell.css",
@@ -313,8 +157,7 @@
     },
     {
       "path": "08-tool-search-catalog.css",
-      "responsibility": "Matched native tool catalog",
-      "legacyTokenSha256": "37bd2826231ca1969d11814b06b61dd82eb31c703bb162fb6e879a6796d49de7"
+      "responsibility": "Matched native tool catalog"
     },
     {
       "path": "08-tool-search-results.css",
@@ -322,13 +165,11 @@
     },
     {
       "path": "08-tool-search-queries.css",
-      "responsibility": "Per-query search evidence groups",
-      "legacyTokenSha256": "97dcd390a6dafd20eaa391044bec5d23614034ca44cdbcecaf8955ec1a2f2ed1"
+      "responsibility": "Per-query search evidence groups"
     },
     {
       "path": "08-tool-search-motion.css",
-      "responsibility": "Search activity motion",
-      "legacyTokenSha256": "55543f3661e9a79fc6b7f8bad54701a1630cb3b4a3c6b28d8dbbe3437c88877d"
+      "responsibility": "Search activity motion"
     },
     {
       "path": "09-tool-terminal-details.css",
@@ -336,8 +177,7 @@
     },
     {
       "path": "09-command-controls.css",
-      "responsibility": "Interrupt, continuation and stdin controls",
-      "legacyTokenSha256": "c65e6a4474d8733a7c2efec7015a1e1d438ee7901b61811f9c0a3097e8aa667c"
+      "responsibility": "Interrupt, continuation and stdin controls"
     },
     {
       "path": "09-command-output.css",
@@ -345,8 +185,7 @@
     },
     {
       "path": "09-tool-approval.css",
-      "responsibility": "Manual approval and refused calls",
-      "legacyTokenSha256": "6a01b2daa1000ce2de3a6a234aad5249935440e40ed5a1b3b2951de5064826ed"
+      "responsibility": "Manual approval and refused calls"
     },
     {
       "path": "09-tool-diffs.css",
@@ -369,41 +208,12 @@
       "responsibility": "Registered tool cards: localized title, summary, structured body"
     },
     {
-      "path": "09-tool-project.css",
-      "responsibility": "Structured project and production receipts"
-    },
-    {
       "path": "09-diff-details.css",
-      "responsibility": "Per-edit disclosure, diff detail and approval actions",
-      "legacyTokenSha256": "94db988c6249faec48f0d1107125430c8e21d7ea63ddd70f0baf483b4b8194a3"
+      "responsibility": "Per-edit disclosure, diff detail and approval actions"
     },
     {
       "path": "09-diff-review.css",
       "responsibility": "Revision action inside an expanded edit diff"
-    },
-    {
-      "path": "09-guidance-question.css",
-      "responsibility": "Guidance card and Markdown question",
-      "legacyTokenSha256": "aa85959b585a7ab9f89a24372926c636fc5062c6e5ce6b250254869021c974c2"
-    },
-    {
-      "path": "09-guidance-input.css",
-      "responsibility": "Free-text answer and translation states",
-      "legacyTokenSha256": "4367fe39f8d9e267e9b925160457104dfa0702c76142dd366c97374d62bd84ea"
-    },
-    {
-      "path": "09-guidance-choices.css",
-      "responsibility": "Option cards, notes and submitted answer",
-      "legacyTokenSha256": "d36f1e0927ac17b3cbe5e221997b585ec02191c89f3048df8e38c72d2ffe0e81"
-    },
-    {
-      "path": "09-guidance-batch.css",
-      "responsibility": "Batch guidance form and skipped state",
-      "legacyTokenSha256": "119710f316f309a2401a16022c42e462b3e8c73f868a161e2d08e026a3517e92"
-    },
-    {
-      "path": "09-guidance-chat-reply.css",
-      "responsibility": "Non-blocking chat-reply question card, hint and replied/superseded rows"
     },
     {
       "path": "09-tool-failures.css",
@@ -411,58 +221,11 @@
     },
     {
       "path": "09-turn-activity.css",
-      "responsibility": "Turn activity rows and execution failures",
-      "legacyTokenSha256": "286653bdf5d93ede0066ae60f8334c4be474783b9d3d38d8e400acb287439cf1"
-    },
-    {
-      "path": "09-workunit.css",
-      "responsibility": "WorkUnit status, page gallery and motion cards"
-    },
-    {
-      "path": "09-workunit-outline.css",
-      "responsibility": "Interactive slide outline review"
-    },
-    {
-      "path": "09-browser-command.css",
-      "responsibility": "Browser JavaScript command identity and narrow layout"
-    },
-    {
-      "path": "10-project-apply.css",
-      "responsibility": "Project application progress"
+      "responsibility": "Turn activity rows and execution failures"
     },
     {
       "path": "10-tooltips.css",
       "responsibility": "Shared positioned tooltip"
-    },
-    {
-      "path": "10-project-modal-shell.css",
-      "responsibility": "Project chooser shell and responsive panes"
-    },
-    {
-      "path": "10-project-roots.css",
-      "responsibility": "Workspace root rows and reorder",
-      "legacyTokenSha256": "068b203e72a85742cf9bf3ecd37e01d4d91ffe5041061de07933a2182ec280e7"
-    },
-    {
-      "path": "10-project-workspace.css",
-      "responsibility": "Co-Pilot browser pane, pinned actions and add-path controls"
-    },
-    {
-      "path": "10-project-browser.css",
-      "responsibility": "Shared server-folder browser: breadcrumbs, filter and path jump, rows, create/delete"
-    },
-    {
-      "path": "10-project-recent.css",
-      "responsibility": "Recent paths, filters and narrow-screen layouts"
-    },
-    {
-      "path": "10-file-change-modal.css",
-      "responsibility": "File-change comparison overlay"
-    },
-    {
-      "path": "10-optimizer-preview.css",
-      "responsibility": "Optimizer preview and log-clean comparison",
-      "legacyTokenSha256": "d2692e1995f7b67c89e2f5f1bd7a494fdc41ce9b8f5fe5fb7709e63be1230be8"
     },
     {
       "path": "10-theme-pickers.css",
@@ -470,28 +233,23 @@
     },
     {
       "path": "10-light-foundation.css",
-      "responsibility": "Light palette, typography and syntax",
-      "legacyTokenSha256": "cc085c6a169face2dd002302e4a3188e9a0151ff44dd4e580006dc5ad618afc9"
+      "responsibility": "Light structural and reading overrides (palette tokens live in 00-design-tokens.css)"
     },
     {
       "path": "10-light-activity.css",
-      "responsibility": "Light search, toolbar and project activity",
-      "legacyTokenSha256": "e5e2f76e67212f9802c416f1936dd178a7b4decd204fa8c86183b2710b5fa734"
+      "responsibility": "Light search, toolbar and project activity"
     },
     {
       "path": "10-light-tool-receipts.css",
-      "responsibility": "Light approvals and command receipts",
-      "legacyTokenSha256": "c9724eaabfe789d631a04e9a7158b16e1949e7b518c111030052419e289c646e"
+      "responsibility": "Light approvals and command receipts"
     },
     {
       "path": "10-light-chrome.css",
-      "responsibility": "Light presets, sidebar and finish tags",
-      "legacyTokenSha256": "222569161f2fb82a1dd1eee93eb17ab58d03490c2bb6b2858de886f112664e99"
+      "responsibility": "Light presets, sidebar and finish tags"
     },
     {
       "path": "10-theme-animations.css",
-      "responsibility": "Tofu motion vocabulary",
-      "legacyTokenSha256": "4d7b5b9745ba6b793745e989f0ec9dbd363f18b465fffd0503d822acf24b3854"
+      "responsibility": "Tofu motion vocabulary"
     },
     {
       "path": "11-tofu-theme-foundation.css"
@@ -503,27 +261,12 @@
       "path": "13-tofu-theme-composer-tools.css"
     },
     {
-      "path": "14-selection-popup.css",
-      "responsibility": "Selection actions and composer quote previews"
-    },
-    {
-      "path": "14-browser-setup.css",
-      "responsibility": "Browser setup instructions and desktop capability state",
-      "legacyTokenSha256": "dfe74e86c477321a6d2ac6c658e8c7111dccbd1305598c484dc913c9d5e7c2cf"
-    },
-    {
       "path": "14-capability-controls.css",
       "responsibility": "Shared capability toggle state and modal-link geometry"
     },
     {
-      "path": "14-memory-shell.css",
-      "responsibility": "Memory frame and palette under the shared viewport policy",
-      "legacyTokenSha256": "b9deddedc5faabf4de3d9cbb417cad8baffd5860aabcf1a94493504c470acff6"
-    },
-    {
       "path": "14-conversation-branches.css",
-      "responsibility": "Conversation branch lanes and composer branch state",
-      "legacyTokenSha256": "4f4ffd1290880494f7b906dba2652285802741c3e82989447f031cab4fb87dc8"
+      "responsibility": "Conversation branch lanes and composer branch state"
     },
     {
       "path": "14-conversation-context.css",
@@ -531,8 +274,7 @@
     },
     {
       "path": "14-agent-role-evidence.css",
-      "responsibility": "Planner, critic and autopilot evidence in shared conversation turns",
-      "legacyTokenSha256": "8274997f69970653cdc712bc56ca2bbc79b4efd1f665fa51e3de76b4511bbf10"
+      "responsibility": "Planner, critic and autopilot evidence in shared conversation turns"
     },
     {
       "path": "14-toasts.css",
@@ -546,16 +288,10 @@
       "path": "15-queue-mobile-my-day.css"
     },
     {
-      "path": "16-my-day-context-indicators.css"
-    },
-    {
       "path": "17-compaction-background-activity.css"
     },
     {
       "path": "18-artifacts-knowledge-library.css"
-    },
-    {
-      "path": "19-project-brain.css"
     },
     {
       "path": "21-local-knowledge-plan-mode.css"
@@ -589,9 +325,6 @@
       "path": "23-reading-responsive.css"
     },
     {
-      "path": "23-reading-editor.css"
-    },
-    {
       "path": "23-reading-background.css"
     },
     {
@@ -617,7 +350,7 @@
     },
     {
       "path": "39-shell-polish.css",
-      "responsibility": "Calm editorial shell chrome: topbar status popover, cohesive sidebar, focused welcome, idle composer collapse, and Paper button coherence"
+      "responsibility": "Calm editorial shell chrome: quiet topbar, cohesive sidebar, focused welcome, idle composer collapse, and Paper button coherence"
     },
     {
       "path": "38-tool-lifecycle-controls.css",
@@ -625,6 +358,11 @@
     }
   ],
   "deferredSections": [
+    {
+      "path": "42-trading-replays.css",
+      "responsibility": "Owner-scoped historical trading replay page",
+      "featureEntry": "frontend/src/trading-replays.ts"
+    },
     {
       "path": "38-devices.css",
       "responsibility": "Devices workspace: fleet page, device drawer, add-device wizard and topology",
@@ -635,81 +373,63 @@
       "featureEntry": "frontend/src/features/world.ts"
     },
     {
-      "path": "09-slide-editor.css",
-      "responsibility": "Lazy slide editor overlay",
-      "legacyTokenSha256": "84b3740a570641aa56bb7b89f32bbc5a058dd7583303d4ff558210116d6d01eb",
-      "featureEntry": "frontend/src/features/slides.ts"
-    },
-    {
       "path": "08-app-dialogs.css",
       "responsibility": "Demand-loaded application dialogs and choices",
-      "legacyTokenSha256": "e918c0c311b88c2e81efbdf60c795854c58f1cc91afc146a3c4f6f6385164991",
       "featureEntry": "frontend/src/dialog-controller.ts"
     },
     {
       "path": "03-pdf-reader.css",
       "responsibility": "Shared PDF page, text, link and highlight geometry",
-      "legacyTokenSha256": "438c292e7419afea2dc9402b37440462a0d3b57b44e94e874012486db002081d",
       "featureEntry": "frontend/src/features/paper/pdf-reader.ts"
     },
     {
       "path": "24-paper-preview-shell.css",
       "responsibility": "Shared reader frame, focus dialog and status",
-      "legacyTokenSha256": "870298b08221f8009db78c210eafc0326c75faa9bcfe9a2385297ef5764ca25f",
       "featureEntry": "frontend/src/features/paper/reader-controls.ts"
     },
     {
       "path": "24-paper-preview-controls.css",
       "responsibility": "Shared reader controls, navigation and drawer",
-      "legacyTokenSha256": "e7d407ccc8eccaf0985f587626ee3b74743b8ee46987f3aa6377ff279abcf459",
       "featureEntry": "frontend/src/features/paper/reader-controls.ts"
     },
     {
       "path": "24-paper-preview-responsive.css",
       "responsibility": "Responsive shared reader and chat split",
-      "legacyTokenSha256": "21beae650d2aabbf9ba99fd4d1be0b0dce87aff1d3f9a0b3c7a7a4bdcf8635d9",
       "featureEntry": "frontend/src/features/paper/reader-controls.ts"
     },
     {
       "path": "24-paper-preview-sources.css",
       "responsibility": "Read-only source tree and file display",
-      "legacyTokenSha256": "3806f4e96f93ba8dabb97310213febd1299882cc5e7f2977f9af79fba2b6b3ad",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-problems.css",
       "responsibility": "Structured build diagnostics",
-      "legacyTokenSha256": "926af94d3022fd6b8b98b6721953cc2825730243d9f8be2f36bbae00a67ffd8e",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-layout.css",
       "responsibility": "Page budget and layout evidence",
-      "legacyTokenSha256": "2567d2c3b55aa5e36211d2f05ac791487af1ebf65324be2c1f7b59c875a8350b",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-editor.css",
       "responsibility": "CodeMirror source editor chrome",
-      "legacyTokenSha256": "f5a3d83eb813ba6ab85929a641a8e21a3ea4274e113dcb0bc3778779d9864ddf",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-selection.css",
       "responsibility": "Selection action menu",
-      "legacyTokenSha256": "4f7f96a6985cca058b7ac1a6cb2315fd8ce1cc243655ccad5ec0cda0ee380757",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-error-assist.css",
       "responsibility": "Diagnostic assistance",
-      "legacyTokenSha256": "f794709ef2cedb36c0cac210d29866df21c078226ab927d0f1eed1a0f2c4d2d5",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-proposal.css",
       "responsibility": "Source-edit proposal review",
-      "legacyTokenSha256": "6dcba4599c671ea8e343a256e1f0a3a2ffde0fa7fae78615ca3bf55b56a085f9",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
@@ -750,7 +470,6 @@
     {
       "path": "14-memory-panel.css",
       "responsibility": "Memory dialog, cards, editing, installation and responsive layout",
-      "legacyTokenSha256": "d98cd67bf1fc8aef71b327b8ccb1259305ddeb9079748a478b4e4d255a01452e",
       "featureEntry": "frontend/src/features/memory/panel.ts"
     },
     {
@@ -762,11 +481,6 @@
       "path": "16-my-day-token-costs.css",
       "responsibility": "My Day current-date token costs and standard-rate model comparison",
       "featureEntry": "frontend/src/features/myday.ts"
-    },
-    {
-      "path": "36-lead-office.css",
-      "responsibility": "Lead office team view beneath a lead's sidebar entry",
-      "featureEntry": "frontend/src/features/lead-office/office.ts"
     },
     {
       "path": "36-lead-deliverables.css",
@@ -787,6 +501,361 @@
       "path": "38-conversation-tools.css",
       "responsibility": "Demand-loaded popover for conversation-scoped tool addition and deletion",
       "featureEntry": "frontend/src/features/conversation-tools.ts"
+    },
+    {
+      "path": "33-project-coordination.css",
+      "responsibility": "Demand-loaded project coordinator workspace",
+      "featureEntry": "frontend/src/features/project-coordination.ts"
+    },
+    {
+      "path": "34-working-facts.css",
+      "responsibility": "On-demand source-bound working facts and task impact",
+      "featureEntry": "frontend/src/features/working-facts/dialog.ts"
+    },
+    {
+      "path": "03-paper-reader.css",
+      "responsibility": "Demand-loaded Paper sidebar, workbench and report reading",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-reader-streaming.css",
+      "responsibility": "Demand-loaded Paper streaming & recommendation indicators",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-reader-responsive.css",
+      "responsibility": "Demand-loaded Paper responsive layout rules",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-guide-prose.css",
+      "responsibility": "Shared paper excerpt language controls and typeset mathematics",
+      "featureEntry": "frontend/src/features/paper/guide-prose.ts"
+    },
+    {
+      "path": "03-paper-workbench.css",
+      "responsibility": "Demand-loaded Paper workbench tabs, Fast-Read Guide rail, and project switcher",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-project-showcase.css",
+      "responsibility": "Demand-loaded Paper-Centric Project Showcase card in World & Project Coordinator",
+      "featureEntry": "frontend/src/features/paper/project-paper-showcase.ts"
+    },
+    {
+      "path": "03-paper-evidence.css",
+      "responsibility": "Demand-loaded Paper evidence citations",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-studio.css",
+      "responsibility": "Demand-loaded Paper studio media controls",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "04-paper-reader-themes.css",
+      "responsibility": "Demand-loaded Paper theme overrides",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "05-paper-report-studio.css",
+      "responsibility": "Demand-loaded Paper enhanced report reader and podcast/video studio",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "05-cost-popover.css",
+      "responsibility": "Demand-loaded per-round cost and cache-break breakdown popover",
+      "featureEntry": "frontend/src/features/cost-popover.ts"
+    },
+    {
+      "path": "19-project-brain.css",
+      "responsibility": "Demand-loaded Project Brain workspace overlay",
+      "featureEntry": "frontend/src/features/project-brain.ts"
+    },
+    {
+      "path": "02-update-shell.css",
+      "responsibility": "Demand-loaded update modal shell and status cards",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "02-update-steps.css",
+      "responsibility": "Demand-loaded update modal progress steps",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "02-update-log.css",
+      "responsibility": "Demand-loaded update modal log viewer",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "16-my-day-context-indicators.css",
+      "responsibility": "My Day stream and context indicator cards",
+      "featureEntry": "frontend/src/features/myday.ts"
+    },
+    {
+      "path": "06-settings-modal-shell.css",
+      "responsibility": "Settings modal shell and panels, demand-loaded with Settings",
+      "featureEntry": "frontend/src/features/settings.ts"
+    },
+    {
+      "path": "07-settings-providers-onboarding.css",
+      "responsibility": "Settings modal tables, provider/onboarding modals and footer buttons, demand-loaded with Settings & Onboarding",
+      "featureEntry": "frontend/src/features/settings.ts"
+    },
+    {
+      "path": "18-artifacts-panel.css",
+      "responsibility": "Artifacts side-panel viewer and library, demand-loaded with Artifacts",
+      "featureEntry": "frontend/src/features/artifacts.ts"
+    },
+    {
+      "path": "21-local-knowledge.css",
+      "responsibility": "Local Knowledge workbench modal and Settings Knowledge tab, demand-loaded with Knowledge Base",
+      "featureEntry": "frontend/src/features/settings/knowledge-tab.ts"
+    },
+    {
+      "path": "08-preview-modal.css",
+      "responsibility": "Image and text attachment preview, demand-loaded with attachment preview lifecycle",
+      "featureEntry": "frontend/src/attachment-preview-lifecycle.ts"
+    },
+    {
+      "path": "09-cinema-studio.css",
+      "responsibility": "Deliverable Studio bar, inline cinema previews, budget approval, tasting grid, lightbox, interactive slide studio and video theater",
+      "featureEntry": "frontend/src/conversation/ui/cinema-director/controller.ts"
+    },
+    {
+      "path": "03-rich-response.css",
+      "responsibility": "Rich-response cards and layout, demand-loaded with rich-response renderer",
+      "featureEntry": "frontend/src/rich-response/renderer.ts"
+    },
+    {
+      "path": "03-rich-choices.css",
+      "responsibility": "Owner-bound human guidance layout, demand-loaded with rich-response renderer",
+      "featureEntry": "frontend/src/rich-response/renderer.ts"
+    },
+    {
+      "path": "03-rich-citations.css",
+      "responsibility": "Supplied-source citation chips and preview dialogs, demand-loaded with rich-response renderer and evidence presenter",
+      "featureEntry": "frontend/src/rich-response/renderer.ts"
+    },
+    {
+      "path": "03-data-chart.css",
+      "responsibility": "Native bounded numeric data charts, demand-loaded with rich-response renderer",
+      "featureEntry": "frontend/src/rich-response/renderer.ts"
+    },
+    {
+      "path": "18-artifact-file-card.css",
+      "responsibility": "Published attachment card and presentation page preview, demand-loaded with artifact delivery",
+      "featureEntry": "frontend/src/rich-response/artifact-delivery.ts"
+    },
+    {
+      "path": "08-timer-receipt-shell.css",
+      "responsibility": "Timer receipt state, identity and disclosures, demand-loaded with timer card presenter",
+      "featureEntry": "frontend/src/conversation/ui/timer-card/index.ts"
+    },
+    {
+      "path": "08-timer-receipt-metadata.css",
+      "responsibility": "Timer verification instruction, command and cadence, demand-loaded with timer card presenter",
+      "featureEntry": "frontend/src/conversation/ui/timer-card/index.ts"
+    },
+    {
+      "path": "08-timer-receipt-evidence.css",
+      "responsibility": "Timer checks, full failure evidence and countdown, demand-loaded with timer card presenter",
+      "featureEntry": "frontend/src/conversation/ui/timer-card/index.ts"
+    },
+    {
+      "path": "09-workunit.css",
+      "responsibility": "WorkUnit status, page gallery and motion cards, demand-loaded with WorkUnit tracker",
+      "featureEntry": "frontend/src/conversation/ui/work-unit/tracker.ts"
+    },
+    {
+      "path": "09-workunit-outline.css",
+      "responsibility": "Interactive slide outline review, demand-loaded with WorkUnit tracker",
+      "featureEntry": "frontend/src/conversation/ui/work-unit/tracker.ts"
+    },
+    {
+      "path": "23-reading-editor.css",
+      "responsibility": "In-place turn inline editor, demand-loaded on edit",
+      "featureEntry": "frontend/src/conversation/ui/turn-inline-editor.ts"
+    },
+    {
+      "path": "35-global-router.css",
+      "responsibility": "Main coordinator (Global Router) card slot and controls, demand-loaded with presence",
+      "featureEntry": "frontend/src/features/global-router.ts"
+    },
+    {
+      "path": "35-router-watchdog.css",
+      "responsibility": "Health checks (Router Watchdog) fold and header, demand-loaded with presence",
+      "featureEntry": "frontend/src/features/router-watchdog.ts"
+    },
+    {
+      "path": "10-project-modal-shell.css",
+      "responsibility": "Project chooser shell and responsive panes",
+      "featureEntry": "frontend/src/features/project/workspace-rail.ts"
+    },
+    {
+      "path": "10-project-roots.css",
+      "responsibility": "Workspace root rows and reorder",
+      "featureEntry": "frontend/src/features/project/workspace-rail.ts"
+    },
+    {
+      "path": "10-project-workspace.css",
+      "responsibility": "Co-Pilot browser pane, pinned actions and add-path controls",
+      "featureEntry": "frontend/src/features/project/workspace-rail.ts"
+    },
+    {
+      "path": "10-project-browser.css",
+      "responsibility": "Shared server-folder browser: breadcrumbs, filter and path jump, rows, create/delete",
+      "featureEntry": "frontend/src/features/project/folder-browser.ts"
+    },
+    {
+      "path": "10-project-recent.css",
+      "responsibility": "Recent paths, filters and narrow-screen layouts",
+      "featureEntry": "frontend/src/features/project/workspace-rail.ts"
+    },
+    {
+      "path": "10-project-apply.css",
+      "responsibility": "Project application progress",
+      "featureEntry": "frontend/src/features/project.ts"
+    },
+    {
+      "path": "31-folder-settings.css",
+      "responsibility": "Sidebar folder settings dialog workbench: default roots rail and searchable recents",
+      "featureEntry": "frontend/src/conversation/ui/folder-settings.ts"
+    },
+    {
+      "path": "08-swarm-shell.css",
+      "responsibility": "Parallel-execution card shell, header, verdict, completion bar and usage",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "08-swarm-messages.css",
+      "responsibility": "Run-level agent communication and delivery evidence",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "08-swarm-agent-cards.css",
+      "responsibility": "Agent rows, states, body spine and disclosures",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "08-swarm-agent-activity.css",
+      "responsibility": "Agent execution timeline, results and failures",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "08-swarm-background-status.css",
+      "responsibility": "Live verdict glyphs: spinner and background dot",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "32-agent-sidebar-dock.css",
+      "responsibility": "Keyed background-agent dock and responsive right-hand rail",
+      "featureEntry": "frontend/src/agent-sidebar-dock.ts"
+    },
+    {
+      "path": "02-image-toolbar.css",
+      "responsibility": "image toolbar",
+      "featureEntry": "frontend/src/features/image.ts"
+    },
+    {
+      "path": "02-image-toolbar-model-options.css",
+      "responsibility": "image toolbar options the selected Model does not support",
+      "featureEntry": "frontend/src/features/image.ts"
+    },
+    {
+      "path": "02-image-results.css",
+      "responsibility": "image results",
+      "featureEntry": "frontend/src/features/image.ts"
+    },
+    {
+      "path": "02-image-batch.css",
+      "responsibility": "image batch",
+      "featureEntry": "frontend/src/features/image.ts"
+    },
+    {
+      "path": "08-timer-panels.css",
+      "responsibility": "Timer toolbar and poll-log panel",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "08-timer-panel-actions.css",
+      "responsibility": "Timer panel check-now action",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "14-browser-setup.css",
+      "responsibility": "Browser setup instructions and desktop capability state",
+      "featureEntry": "frontend/src/features/browser-extension.ts"
+    },
+    {
+      "path": "10-log-clean.css",
+      "responsibility": "Log-clean banner and comparison",
+      "featureEntry": "frontend/src/surfaces/log-clean/index.ts"
+    },
+    {
+      "path": "14-memory-shell.css",
+      "responsibility": "Memory frame and palette under the shared viewport policy",
+      "featureEntry": "frontend/src/features/memory/panel.ts"
+    },
+    {
+      "path": "10-file-change-modal.css",
+      "responsibility": "File-change comparison overlay",
+      "featureEntry": "frontend/src/features/misc.ts"
+    },
+    {
+      "path": "18-artifact-review.css",
+      "responsibility": "Version-bound owner review within the artifact panel",
+      "featureEntry": "frontend/src/rich-response/artifact-review.ts"
+    },
+    {
+      "path": "09-tool-project.css",
+      "responsibility": "Structured project and production receipts",
+      "featureEntry": "frontend/src/conversation/ui/project-receipt/index.ts"
+    },
+    {
+      "path": "08-program-execution.css",
+      "responsibility": "Program execution status, source and output",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-browser-command.css",
+      "responsibility": "Browser JavaScript command identity and narrow layout",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-question.css",
+      "responsibility": "Guidance card and Markdown question",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-input.css",
+      "responsibility": "Free-text answer and translation states",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-choices.css",
+      "responsibility": "Option cards, notes and submitted answer",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-batch.css",
+      "responsibility": "Batch guidance form and skipped state",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-chat-reply.css",
+      "responsibility": "Non-blocking chat-reply question card, hint and replied/superseded rows",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "17-compaction-drawer.css",
+      "responsibility": "Compaction viewer right-side drawer, context snapshot, summary and history tabs",
+      "featureEntry": "frontend/src/features/compaction-viewer.ts"
+    },
+    {
+      "path": "14-selection-popup.css",
+      "responsibility": "Selection actions and composer quote previews",
+      "featureEntry": "frontend/src/selection-popup.ts"
     }
   ]
 }

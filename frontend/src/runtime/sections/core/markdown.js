@@ -6,8 +6,8 @@ const markdownRenderer = createMarkdownRenderer({
   maximumCacheEntries: 300,
   getEnvironment: () => ({
     document: typeof document === 'undefined' ? null : document,
-    parser: typeof marked === 'undefined' ? null : marked,
-    sanitizer: typeof DOMPurify === 'undefined' ? null : DOMPurify,
+    parser: typeof getLoadedMarked === 'function' ? getLoadedMarked() : null,
+    sanitizer: typeof getLoadedDOMPurify === 'function' ? getLoadedDOMPurify() : null,
     highlighter: typeof hljs === 'undefined' ? null : hljs,
     mathRenderer: typeof katex === 'undefined' ? null : katex,
     basePath: typeof BASE_PATH === 'undefined' ? '' : BASE_PATH,
@@ -19,8 +19,66 @@ const markdownRenderer = createMarkdownRenderer({
   ensureMath: () => typeof _ensureKatex === 'function' ? _ensureKatex() : undefined,
   ensureHighlightLanguage: typeof ensureHljsLanguage === 'function' ? ensureHljsLanguage : undefined,
   canEnsureHighlightLanguage: typeof canEnsureHljsLanguage === 'function' ? canEnsureHljsLanguage : undefined,
+  highlightCodeAsync: typeof highlightCodeInWorker === 'function' ? highlightCodeInWorker : undefined,
 });
+let _markdownVendorLoadPending = null;
+const _markdownVendorPendingConvs = new Set();
+function _activeMarkdownConversationId() {
+  if (typeof activeConvId === 'string' && activeConvId) return activeConvId;
+  if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.activeConvId === 'string' && runtimeScope.activeConvId) {
+    return runtimeScope.activeConvId;
+  }
+  return '';
+}
+function _requestMarkdownVendorLoad() {
+  const convId = _activeMarkdownConversationId();
+  if (convId) _markdownVendorPendingConvs.add(convId);
+  if (_markdownVendorLoadPending || typeof ensureMarkdownVendors !== 'function') return;
+  let loadPromise;
+  try {
+    loadPromise = ensureMarkdownVendors();
+  } catch (error) {
+    _markdownVendorPendingConvs.clear();
+    console.warn('[Markdown] lazy vendor load failed:', error);
+    return;
+  }
+  const pending = Promise.resolve(loadPromise)
+    .then(() => {
+      if (_markdownVendorLoadPending === pending) _markdownVendorLoadPending = null;
+      const pendingConvs = [..._markdownVendorPendingConvs];
+      _markdownVendorPendingConvs.clear();
+      if (typeof markdownRenderer !== 'undefined') markdownRenderer.clearCache();
+      if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+      const activeId = _activeMarkdownConversationId();
+      if (!activeId || !pendingConvs.includes(activeId)) return;
+      if (typeof runtimeScope !== 'undefined'
+          && typeof runtimeScope.requestAuthoritativeConversationRender === 'function') {
+        // ConversationSurface memoizes turns/blocks/thinking bodies by source text
+        // (not parser readiness); dispose the mounted fallback surface so every
+        // block that painted escaped `<pre>` rebuilds with marked + DOMPurify.
+        if (typeof _conversationSurfaceController !== 'undefined'
+            && _conversationSurfaceController?.isMounted?.(activeId)) {
+          _conversationSurfaceController.disposeConversation(activeId);
+        }
+        runtimeScope.requestAuthoritativeConversationRender(
+          activeId,
+          { force: true, forceScroll: false, hydrate: false },
+        );
+      }
+    })
+    .catch((error) => {
+      if (_markdownVendorLoadPending === pending) _markdownVendorLoadPending = null;
+      _markdownVendorPendingConvs.clear();
+      console.warn('[Markdown] lazy vendor load failed:', error);
+    });
+  _markdownVendorLoadPending = pending;
+}
 function renderMarkdown(text, options) {
+  if (text
+      && (typeof getLoadedMarked !== 'function' || !getLoadedMarked()
+          || typeof getLoadedDOMPurify !== 'function' || !getLoadedDOMPurify())) {
+    _requestMarkdownVendorLoad();
+  }
   return markdownRenderer.render(text, options);
 }
 function toggleCodeBlock(btn) {

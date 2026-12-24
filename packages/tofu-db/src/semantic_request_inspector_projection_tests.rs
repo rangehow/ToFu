@@ -39,7 +39,7 @@ fn request_inspector_projection_is_owned_and_replay_safe() {
         let invalid_read = request("event.list", 11,
             json!({"task_id": "inspector", "payload_projection": invalid}), None);
         assert!(matches!(execute(&mut database, &invalid_read, 2000),
-            Err(SemanticExecutionError::InvalidPayload)));
+            Err(SemanticExecutionError::InvalidPayloadFence(_))));
     }
     assert_eq!(execute(&mut database, &full_read, 2001).unwrap(), original);
     drop(database);

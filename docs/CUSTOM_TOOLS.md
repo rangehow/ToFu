@@ -22,7 +22,7 @@ tool receives no ambient database, project or filesystem authority.
 
 ## 2. The central object — `ToolEnvironment`
 
-`lib/tools/tool_env.py` owns a single per-request object that holds **both**
+`packages/tofu-core-rs/src/tools_catalog/` owns a single per-request object that holds **both**
 the custom schemas and their handlers. It is created in the route, attached to
 the task as `task['_tool_env']`, and disposed when the task reaches a terminal
 state. **No process-global registry is ever mutated by a request.**
@@ -53,7 +53,7 @@ source completeness/freshness. Transport/MCP envelopes are different contracts.
 
 ## 3. The inverted handler lookup (the one core change)
 
-`_execute_tool_one` (`lib/tasks_pkg/executor/_execute.py`) already receives the live
+`_execute_tool_one` (`packages/tofu-tasks/`) already receives the live
 `task` dict. The only behavioural change is to consult the task-local
 resolver **before** the global registry:
 
@@ -161,6 +161,25 @@ server never executes user logic** → no RCE, no SSRF, no contamination by
 construction. This is the OpenAI/Anthropic function-calling model and the
 correct default for a public API.
 
+### Rust resident callback
+
+Storage-admitted conversation workers validate client tool declarations in the
+attempt's `tools` configuration. Only the provider schema leaves the worker.
+The authenticated `POST /api/v4/tasks/{id}/tool_result` route relays the owner,
+task and call to the active execution process. The first matching response
+unblocks the call after the durable `custom_tool_call` publication. Foreign,
+duplicate, expired and cancelled callbacks return 404. Interactions start after
+the provider round ends so they can use the Session's committed event stream.
+
+`POST /api/v4/agent/run` also admits explicit client tool declarations through
+the Rust Session. Supply `stream: true`, `async: true`, or
+`Prefer: respond-async` so the caller can receive the task ID before answering.
+Async callers can read the callback event at `GET /api/v4/tasks/{id}/stream`.
+The task result and event journal retain the interaction without creating a
+saved conversation. The client catalog accepts requests without declared
+idempotent reuse. Webhook, sandbox, and declared idempotent reuse still need
+native execution bindings. The waiter belongs to the live execution process.
+
 ### 6.2 `webhook` (declarative remote functions)
 The tool declares `{url, auth, headers, timeout_s}`. On a call, the server
 POSTs `{tool, arguments}` to the URL and returns the response body as the tool
@@ -252,7 +271,7 @@ POST /api/v4/agent/run
 
     { "type": "function",
       "function": { "name": "custom__fmt", "parameters": { ... } },
-      "execution": { "mode": "sandbox", "command": "python3 fmt.py" },
+      "execution": { "mode": "sandbox", "command": "python3 fmt" },
       "write": true }
   ]
 }
@@ -274,20 +293,20 @@ POST /api/v4/tasks/{task_id}/tool_result
 
 | File | Change |
 |---|---|
-| `lib/tools/tool_env.py` | `ToolEnvironment`, `_CustomTool`, `ToolLimits`, three backends, `mint_tool_env` / `dispose_tool_env`, client-result registry, validation |
-| `lib/tools/registry/_build.py` | `ToolSpec('custom', _build_custom, …)` registered last |
-| `lib/tasks_pkg/executor/_execute.py` | per-task resolver consulted before global lookup in `_execute_tool_one` |
-| `lib/tasks_pkg/tool_dispatch/_flags.py` | `_task_partitions(task)` — per-task write/idempotent union |
-| `lib/swarm/agent.py` | `RunArtifactTools`: the run's artifact tools in front of the parent's `_tool_env`, whose flag and handoff attributes it passes through |
-| `routes/api_v1/agent_run.py` | parse `tools`, mint env, attach to task, dispose on terminal + every error path |
-| `routes/api_v1/tasks.py` | `POST /api/v4/tasks/{id}/tool_result` callback |
-| `tests/tools/test_custom_tool_isolation.py` | Isolation guards |
+| `packages/tofu-core-rs/src/tools_catalog/` | `ToolEnvironment`, `_CustomTool`, `ToolLimits`, three backends, `mint_tool_env` / `dispose_tool_env`, client-result registry, validation |
+| `packages/tofu-core-rs/src/tools_catalog/` | `ToolSpec('custom', _build_custom, …)` registered last |
+| `packages/tofu-tasks/` | per-task resolver consulted before global lookup in `_execute_tool_one` |
+| `packages/tofu-core-rs/src/engine/tools/` | `_task_partitions(task)` — per-task write/idempotent union |
+| `packages/tofu-front-rs/host/src/routes/swarm/` | `RunArtifactTools`: the run's artifact tools in front of the parent's `_tool_env`, whose flag and handoff attributes it passes through |
+| `packages/tofu-front-rs/host/src/routes/` | parse `tools`, mint env, attach to task, dispose on terminal + every error path |
+| `packages/tofu-front-rs/host/src/routes/` | `POST /api/v4/tasks/{id}/tool_result` callback |
+| the owning crate's test suite | Isolation guards |
 
 ---
 
 ## 11. Guardrails (tests)
 
-`tests/tools/test_custom_tool_isolation.py` asserts:
+the owning crate's test suite asserts:
 
 * validation: rejects non-`custom__` names, rejects built-in collisions,
   enforces explicit positive `max_tools` choices, strips `execution`/`write`/`idempotent` from the

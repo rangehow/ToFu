@@ -93,7 +93,12 @@ function resolveValue(
 
   const decode = /^decodeURIComponent\(([\s\S]*)\)$/.exec(value);
   if (decode) {
-    return decodeURIComponent(String(resolveValue(decode[1], event, element, resolve) ?? ''));
+    const raw = String(resolveValue(decode[1], event, element, resolve) ?? '');
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
   }
   const integer = /^parseInt\(([\s\S]+),\s*(\d+)\)$/.exec(value);
   if (integer) {
@@ -332,14 +337,24 @@ export function installActionRegistry(resolve: ActionResolver): () => void {
   for (const eventType of delegatedEvents) {
     document.addEventListener(eventType, (event) => {
       const start = event.target instanceof Element ? event.target : null;
-      const element = start?.closest<HTMLElement>(
+      let element = start?.closest<HTMLElement>(
         eventType === 'click'
           ? '[data-tofu-action],[data-tofu-action-click]'
           : `[data-tofu-action-${eventType}]`,
       );
-      if (!element) return;
-      const command = commandFor(element, eventType);
-      if (!command) return;
+      let command = element ? commandFor(element, eventType) : '';
+      if (!command && eventType === 'keydown') {
+        const ke = event as KeyboardEvent;
+        if (ke.key === 'Enter' || ke.key === ' ') {
+          const btnLike = start?.closest<HTMLElement>('[role="button"][data-tofu-action]');
+          if (btnLike && !['BUTTON', 'A', 'INPUT', 'TEXTAREA', 'SELECT'].includes(btnLike.tagName)) {
+            ke.preventDefault();
+            element = btnLike;
+            command = commandFor(btnLike, 'click');
+          }
+        }
+      }
+      if (!element || !command) return;
       try {
         const result = executeCommand(command, event, element, resolve);
         if (result instanceof Promise) {

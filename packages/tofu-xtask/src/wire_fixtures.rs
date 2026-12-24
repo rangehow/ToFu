@@ -1,9 +1,9 @@
-//! Golden-wire fixture corpus generator (replaces `scripts/gen_wire_fixtures.py`).
+//! Golden-wire fixture corpus generator.
 //!
-//! Derives all 87 deterministic minimal wire payloads strictly from the
+//! Derives deterministic minimal wire payloads strictly from the
 //! machine-readable contract authorities:
-//! - `contracts/events_v1.json` -> `contracts/fixtures/events/<type>.json` (71)
-//!   and `contracts/fixtures/push/<type>.json` (7)
+//! - `contracts/events_v1.json` -> `contracts/fixtures/events/<type>.json`
+//!   and `contracts/fixtures/push/<type>.json`
 //! - `contracts/conversation_sync_v3.yaml` -> `contracts/fixtures/sync_v3/<Schema>.json`
 //!   (5 modern + 2 legacy observation + 2 legacy lastRoundUsage attribution = 9)
 
@@ -15,7 +15,7 @@ use serde_json::{json, Map, Number, Value};
 
 use crate::json::{array, field, object, string, Object};
 use crate::output::Output;
-use crate::python::{load_yaml_unique, python_json_ascii_pretty};
+use crate::yaml_json::{load_yaml_unique, python_json_ascii_pretty};
 
 pub const EVENTS_CONTRACT: &str = "contracts/events_v1.json";
 pub const SYNC_CONTRACT: &str = "contracts/conversation_sync_v3.yaml";
@@ -65,6 +65,9 @@ fn pattern_sample(pattern: &str, schema_name: &str) -> Result<String, String> {
         "^[0-9a-f]{64}$" => "a".repeat(64),
         "^sha256:[0-9a-f]{64}$" => format!("sha256:{}", "a".repeat(64)),
         "^[A-Za-z0-9][A-Za-z0-9._:~-]*$" => "s".to_string(),
+        "^[a-z][a-z0-9._-]{0,127}$" => "cinema.starter".to_string(),
+        "^S[1-9][0-9]{0,5}$" => "S1".to_string(),
+        "^M[1-9][0-9]{0,5}$" => "M1".to_string(),
         _ => {
             return Err(format!(
                 "pattern string needs an explicit matching sample in _PATTERN_SAMPLES: {schema_name} ({pattern:?})"
@@ -180,6 +183,9 @@ pub fn sample_openapi(schemas: &Object, schema: &Value, stack: &[String]) -> Res
     if let Some(properties) = obj.get("properties").and_then(Value::as_object) {
         let mut out = Map::with_capacity(properties.len());
         for (name, child) in properties {
+            if child.get("x-tofu-fixture-skip").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
             out.insert(name.clone(), sample_openapi(schemas, child, stack)?);
         }
         return Ok(Value::Object(out));
@@ -351,18 +357,6 @@ pub fn render_outputs(events_json: &str, sync_yaml: &str) -> Result<Vec<Output>,
         .collect())
 }
 
-pub fn render_sample_schema(sync_yaml: &str, schema_name: &str) -> Result<String, String> {
-    let sync_doc = load_yaml_unique(sync_yaml, SYNC_CONTRACT)?;
-    let sync_root = object(&sync_doc, SYNC_CONTRACT)?;
-    let components = object(field(sync_root, "components", SYNC_CONTRACT)?, "components")?;
-    let schemas = object(field(components, "schemas", SYNC_CONTRACT)?, "schemas")?;
-    let schema = schemas
-        .get(schema_name)
-        .ok_or_else(|| format!("{SYNC_CONTRACT}: missing schema {schema_name:?}"))?;
-    let value = sample_openapi(schemas, schema, &[schema_name.to_string()])?;
-    serde_json::to_string(&value).map_err(|error| format!("encode sample JSON: {error}"))
-}
-
 /// Find committed JSON files under `contracts/fixtures` that are not in `expected_paths`.
 pub fn find_orphan_fixtures(
     root: &Path,
@@ -395,4 +389,358 @@ pub fn find_orphan_fixtures(
     }
     orphans.sort();
     Ok(orphans)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn minimal_sync_yaml(with_attempt_id: bool, with_last_round_usage: bool) -> String {
+        let mut obs_props = Map::new();
+        if with_attempt_id {
+            obs_props.insert("attemptId".into(), json!({"type": "string"}));
+        }
+        obs_props.insert("event".into(), json!({"type": "string"}));
+
+        let mut proj_props = Map::new();
+        if with_last_round_usage {
+            proj_props.insert(
+                "lastRoundUsage".into(),
+                json!({
+                    "type": "object",
+                    "properties": {"inputTokens": {"type": "integer"}}
+                }),
+            );
+        }
+        proj_props.insert(
+            "timingTrace".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "clientObservations": {
+                        "type": "array",
+                        "items": {"$ref": "#/components/schemas/ClientObservation"}
+                    }
+                }
+            }),
+        );
+
+        json!({
+            "openapi": "3.1.0",
+            "components": {
+                "schemas": {
+                    "ClientObservation": {"type": "object", "properties": obs_props},
+                    "TurnProjection": {"type": "object", "properties": proj_props},
+                    "TurnItem": {
+                        "type": "object",
+                        "properties": {
+                            "projection": {"$ref": "#/components/schemas/TurnProjection"}
+                        }
+                    },
+                    "ConversationSyncSnapshot": {
+                        "type": "object",
+                        "properties": {
+                            "turns": {
+                                "type": "array",
+                                "items": {"$ref": "#/components/schemas/TurnItem"}
+                            }
+                        }
+                    },
+                    "ConversationTurnPage": {
+                        "type": "object",
+                        "properties": {
+                            "turns": {
+                                "type": "array",
+                                "items": {"$ref": "#/components/schemas/TurnItem"}
+                            }
+                        }
+                    },
+                    "SyncHeartbeat": {
+                        "type": "object",
+                        "properties": {"seq": {"type": "integer"}}
+                    },
+                    "ConversationChange": {
+                        "type": "object",
+                        "properties": {"conversationId": {"type": "string"}}
+                    },
+                    "SyncResetRequired": {
+                        "type": "object",
+                        "properties": {"reason": {"const": "gap"}}
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn sample_openapi_handles_refs_cycles_bounds_patterns_and_skips() {
+        let schemas = json!({
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "pattern": "^plan_[0-9a-f]{24}$"},
+                    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                    "source": {"type": "string", "pattern": "^S[1-9][0-9]{0,5}$"},
+                    "method": {"type": "string", "pattern": "^M[1-9][0-9]{0,5}$"},
+                    "child": {"$ref": "#/components/schemas/Node"},
+                    "skipped": {"type": "string", "x-tofu-fixture-skip": true},
+                    "clampedStr": {"type": "string", "minLength": 5, "maxLength": 3},
+                    "clampedInt": {"type": "integer", "minimum": 10, "maximum": 20},
+                    "clampedNum": {"type": "number", "maximum": 0.5},
+                    "choice": {"enum": ["first", "second"]},
+                    "union": {"oneOf": [{"const": "fixed"}, {"type": "integer"}]},
+                    "boundedArr": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 2,
+                        "items": {"type": "boolean"}
+                    },
+                    "dynamicMap": {
+                        "type": "object",
+                        "minProperties": 1,
+                        "propertyNames": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:~-]*$"},
+                        "additionalProperties": {"type": "integer"}
+                    }
+                }
+            }
+        });
+        let schemas_obj = schemas.as_object().unwrap();
+        let sample = sample_openapi(
+            schemas_obj,
+            &json!({"$ref": "#/components/schemas/Node"}),
+            &[],
+        )
+        .expect("sample_openapi succeeds");
+
+        assert_eq!(sample["id"], format!("plan_{}", "a".repeat(24)));
+        assert_eq!(sample["digest"], format!("sha256:{}", "a".repeat(64)));
+        assert_eq!(sample["source"], "S1");
+        assert_eq!(sample["method"], "M1");
+        assert_eq!(sample["child"], json!({}), "cycle breaks with empty object");
+        assert!(
+            sample.get("skipped").is_none(),
+            "x-tofu-fixture-skip omitted"
+        );
+        assert_eq!(sample["clampedStr"], "sss");
+        assert_eq!(sample["clampedInt"], 10);
+        assert_eq!(sample["clampedNum"], 0.5);
+        assert_eq!(sample["choice"], "first");
+        assert_eq!(sample["union"], "fixed");
+        assert_eq!(sample["boundedArr"], json!([true, true]));
+        assert_eq!(sample["dynamicMap"], json!({"s": 1}));
+    }
+
+    #[test]
+    fn sample_openapi_refuses_unknown_refs_and_unknown_patterns() {
+        let empty = Map::new();
+        let bad_prefix = sample_openapi(&empty, &json!({"$ref": "#/defs/Foo"}), &[]).unwrap_err();
+        assert_eq!(bad_prefix, "unknown schema reference: \"#/defs/Foo\"");
+
+        let missing_ref = sample_openapi(
+            &empty,
+            &json!({"$ref": "#/components/schemas/Missing"}),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing_ref,
+            "unknown schema reference: \"#/components/schemas/Missing\""
+        );
+
+        let bad_pattern = sample_openapi(
+            &empty,
+            &json!({"type": "string", "pattern": "^custom-[0-9]+$"}),
+            &["CustomField".into()],
+        )
+        .unwrap_err();
+        assert!(
+            bad_pattern.contains("CustomField") && bad_pattern.contains("^custom-[0-9]+$"),
+            "unexpected pattern error: {bad_pattern}"
+        );
+    }
+
+    #[test]
+    fn render_relative_map_is_deterministic_and_synthesizes_legacy_variants() {
+        let events_json = json!({
+            "fieldKinds": ["str", "int", "number", "bool", "dict", "list", "None"],
+            "events": [
+                {"type": "uncontracted", "schema": null},
+                {
+                    "type": "z_event",
+                    "schema": [
+                        {"name": "label", "kind": "None | str"},
+                        {"name": "count", "kind": "int"},
+                        {"name": "score", "kind": "number"},
+                        {"name": "flag", "kind": "bool"},
+                        {"name": "meta", "kind": "dict"},
+                        {"name": "items", "kind": "list"},
+                        {"name": "nothing", "kind": "None"}
+                    ]
+                },
+                {
+                    "type": "a_event",
+                    "schema": [{"name": "ok", "kind": "bool"}]
+                }
+            ],
+            "pushFrames": [
+                {"type": "ping", "schema": [{"name": "seq", "kind": "int"}]},
+                {"type": "ignored"}
+            ]
+        })
+        .to_string();
+
+        let sync_yaml = minimal_sync_yaml(true, true);
+        let rendered = render_relative_map(&events_json, &sync_yaml).expect("render map");
+        let keys: Vec<&str> = rendered.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "events/a_event.json",
+                "events/z_event.json",
+                "push/ping.json",
+                "sync_v3/ConversationChange.json",
+                "sync_v3/ConversationSyncSnapshot.json",
+                "sync_v3/ConversationSyncSnapshot.legacy-last-round-usage-attribution.json",
+                "sync_v3/ConversationSyncSnapshot.legacy-observation-attempt-id.json",
+                "sync_v3/ConversationTurnPage.json",
+                "sync_v3/ConversationTurnPage.legacy-last-round-usage-attribution.json",
+                "sync_v3/ConversationTurnPage.legacy-observation-attempt-id.json",
+                "sync_v3/SyncHeartbeat.json",
+                "sync_v3/SyncResetRequired.json",
+            ]
+        );
+        for (rel, text) in &rendered {
+            assert!(text.ends_with('\n'), "{rel} must end with newline");
+        }
+
+        // Legacy observation variant stripped attemptId; modern kept it.
+        let modern: Value =
+            serde_json::from_str(&rendered["sync_v3/ConversationSyncSnapshot.json"]).unwrap();
+        let legacy_obs: Value = serde_json::from_str(
+            &rendered["sync_v3/ConversationSyncSnapshot.legacy-observation-attempt-id.json"],
+        )
+        .unwrap();
+        assert_eq!(
+            modern["turns"][0]["projection"]["timingTrace"]["clientObservations"][0]["attemptId"],
+            "s"
+        );
+        assert!(
+            legacy_obs["turns"][0]["projection"]["timingTrace"]["clientObservations"][0]
+                .get("attemptId")
+                .is_none()
+        );
+
+        // Legacy lastRoundUsage attribution variant injected subscriptionProvider + accountId.
+        let legacy_usage: Value = serde_json::from_str(
+            &rendered["sync_v3/ConversationSyncSnapshot.legacy-last-round-usage-attribution.json"],
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_usage["turns"][0]["projection"]["lastRoundUsage"]["subscriptionProvider"],
+            "codex"
+        );
+        assert_eq!(
+            legacy_usage["turns"][0]["projection"]["lastRoundUsage"]["accountId"],
+            format!("oa_{}", "a".repeat(32))
+        );
+
+        // render_outputs prefixes every path with contracts/fixtures/.
+        let outputs = render_outputs(&events_json, &sync_yaml).expect("render outputs");
+        assert_eq!(outputs.len(), rendered.len());
+        assert_eq!(outputs[0].path, "contracts/fixtures/events/a_event.json");
+    }
+
+    #[test]
+    fn render_relative_map_refuses_unknown_kinds_missing_schemas_and_vacuous_legacy() {
+        let sync_yaml = minimal_sync_yaml(true, true);
+        let bad_kind_events = json!({
+            "fieldKinds": ["str"],
+            "events": [{"type": "bad", "schema": [{"name": "x", "kind": "float"}]}],
+            "pushFrames": []
+        })
+        .to_string();
+        let err = render_relative_map(&bad_kind_events, &sync_yaml).unwrap_err();
+        assert_eq!(err, "unknown FieldSpec kind alternative: \"float\"");
+
+        let ok_events = json!({
+            "fieldKinds": ["str"],
+            "events": [],
+            "pushFrames": []
+        })
+        .to_string();
+        let missing_schema_err = render_relative_map(
+            &ok_events,
+            "openapi: \"3.1.0\"\ncomponents:\n  schemas: {}\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing_schema_err,
+            "contracts/conversation_sync_v3.yaml: missing schema \"ConversationSyncSnapshot\""
+        );
+
+        let no_attempt_id_err =
+            render_relative_map(&ok_events, &minimal_sync_yaml(false, true)).unwrap_err();
+        assert!(
+            no_attempt_id_err.contains("legacy fixture is vacuous"),
+            "unexpected error: {no_attempt_id_err}"
+        );
+
+        let no_usage_err =
+            render_relative_map(&ok_events, &minimal_sync_yaml(true, false)).unwrap_err();
+        assert!(
+            no_usage_err.contains("legacy lastRoundUsage fixture is vacuous"),
+            "unexpected error: {no_usage_err}"
+        );
+    }
+
+    #[test]
+    fn find_orphan_fixtures_detects_sorted_unexpected_json_files_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // Missing directory yields empty vec rather than error.
+        assert!(find_orphan_fixtures(root, &HashSet::new())
+            .unwrap()
+            .is_empty());
+
+        fs::create_dir_all(root.join("contracts/fixtures/events")).unwrap();
+        fs::create_dir_all(root.join("contracts/fixtures/push")).unwrap();
+        fs::write(root.join("contracts/fixtures/events/keep.json"), "{}\n").unwrap();
+        fs::write(root.join("contracts/fixtures/events/z_orphan.json"), "{}\n").unwrap();
+        fs::write(root.join("contracts/fixtures/push/a_orphan.json"), "{}\n").unwrap();
+        fs::write(root.join("contracts/fixtures/events/README.txt"), "note\n").unwrap();
+
+        let expected = HashSet::from(["contracts/fixtures/events/keep.json".to_string()]);
+        let orphans = find_orphan_fixtures(root, &expected).expect("orphan scan");
+        assert_eq!(
+            orphans,
+            vec![
+                "contracts/fixtures/events/z_orphan.json",
+                "contracts/fixtures/push/a_orphan.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn committed_contracts_produce_zero_orphans_and_exact_fixture_bytes() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let events = fs::read_to_string(root.join(EVENTS_CONTRACT)).expect("events_v1.json");
+        let sync = fs::read_to_string(root.join(SYNC_CONTRACT)).expect("conversation_sync_v3.yaml");
+        let outputs = render_outputs(&events, &sync).expect("render committed fixtures");
+        let expected: HashSet<String> = outputs.iter().map(|o| o.path.to_string()).collect();
+        assert!(
+            find_orphan_fixtures(&root, &expected)
+                .expect("orphan check")
+                .is_empty(),
+            "committed fixture directory must contain zero orphans"
+        );
+        for output in &outputs {
+            let committed = fs::read_to_string(root.join(output.path.as_ref()))
+                .unwrap_or_else(|e| panic!("missing committed fixture {}: {e}", output.path));
+            assert_eq!(output.text, committed, "drift in {}", output.path);
+        }
+    }
 }

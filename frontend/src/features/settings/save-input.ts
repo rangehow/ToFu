@@ -4,6 +4,7 @@
  * Entry points: captureSettingsSaveInput, settingsSaveInputChanged,
  * applyLocalSettingsInput. Depends on retained collectors and search-gateway.
  */
+import { safeDeepClone } from '../../core/value-guards';
 import {featureRegistry} from '../../feature-registry';
 import {collectSearchGatewayPayload, type SearchGatewayPayload} from './search-gateway';
 
@@ -44,7 +45,6 @@ interface InputPorts {
   _collectCostExperimentConfig?: () => unknown;
   _collectProxyPool?: () => unknown;
   _collectProxyBypassDomains?: () => unknown;
-  _collectFeishuConfig?: () => unknown;
   _collectMtProviderConfig?: () => unknown;
 }
 const globals = () => featureRegistry as unknown as InputPorts;
@@ -53,7 +53,6 @@ const featureFields = [
   ['settingTradingEnabled', 'trading_enabled'],
   ['settingPptxTranslateEnabled', 'pptx_translate_enabled'],
   ['settingDebugMode', 'debug_mode'],
-  ['settingOptimizerEnabled', 'optimizer_enabled'],
 ] as const;
 export type SettingsFeatureFlag = typeof featureFields[number][1];
 export interface SettingsSaveInput {
@@ -118,18 +117,13 @@ function captureServerPayload(): ServerSettingsPayload {
     ? bridge._collectProxyBypassDomains() : null;
   if (bypass !== null) payload.proxy_bypass_domains = bypass;
 
-  // Feishu bot config
-  if (typeof bridge._collectFeishuConfig === 'function') {
-    payload.feishu = bridge._collectFeishuConfig();
-  }
-
   // Machine translation provider config
   if (typeof bridge._collectMtProviderConfig === 'function') {
     payload.mt_provider = bridge._collectMtProviderConfig();
   }
 
-  // Detach every collector result exactly as the JSON transport would.
-  return JSON.parse(JSON.stringify(payload)) as ServerSettingsPayload;
+  // Detach every collector result safely without throwing on malformed fields.
+  return safeDeepClone(payload) as ServerSettingsPayload;
 }
 
 export function captureSettingsSaveInput(): SettingsSaveInput {

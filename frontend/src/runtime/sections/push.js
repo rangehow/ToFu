@@ -2,7 +2,8 @@
 /* Responsibility: multiplex non-conversation events over one /api/push socket.
    Entries: pushSubscribe, pushUnsubscribe, pushOnReconnect, pushOnBuildId,
    pushRpcRequest.
-   Dependencies: WebSocket, page visibility, apiUrl, and bounded timers.
+   Dependencies: WebSocket, page visibility, apiUrl, bounded timers, and
+   the backend-availability offline gate (runtimeScope bridge).
    Conversation turns retain resumable SSE; handlers receive wire events. */
 
 const _push = (() => {
@@ -16,6 +17,8 @@ const _push = (() => {
   let _everConnected = false;      // true once the FIRST onopen fired — distinguishes a genuine RECONNECT from the initial connect
   let _policyRefused = false;      // passive browser wake cannot bypass a 1008 refusal
   let _reconnectListeners = new Set();  // fn() called after a genuine reconnect (not the first connect)
+  let _statusListeners = new Set();     // fn(connected: boolean) called on connected edge transitions
+  let _lastPublishedConnected = false;
   let _pendingSends = [];          // control messages queued while disconnected ()
   // Correlated requests never use _pendingSends: replaying an RPC after a
   // reconnect would give an old request a new socket lifetime. The endpoint
@@ -47,6 +50,20 @@ const _push = (() => {
     return _pageHidden() ? Math.max(PING_HIDDEN_TIMEOUT_MS, foreground) : foreground;
   }
 
+  // While the availability monitor holds a confirmed-offline verdict, a
+  // reconnect attempt can only mint a browser connection-refused line; the
+  // monitor's single health-probe loop owns detection and its recovery path
+  // nudges pushConnect() once the phase is online again. Fail open when the
+  // bridge is absent (boot order, isolated tests).
+  function _backendOffline() {
+    try {
+      return typeof runtimeScope !== 'undefined'
+        && runtimeScope.BackendAvailabilityGate?.isOffline() === true;
+    } catch (error) {
+      return false;
+    }
+  }
+
   function _pageHidden() {
     // The Android WebView reports visible while backgrounded; the shell's
     // nativeVisibility bridge is the only reliable pocket signal there.
@@ -60,6 +77,10 @@ const _push = (() => {
   }
   let _pingTimer = null;
   let _pingTimeoutTimer = null;    // per-ping watchdog emits before the next tick
+  // A hidden tab releases its WebSocket so several open Tofu tabs cannot
+  // exhaust the browser's per-origin connection pool for foreground requests.
+  // Resuming reconnects and replays subscriptions; the server owns the work.
+  let _suspendedForHidden = false;
   // A socket that never opens is as dead as a silent open one: a client-side
   // forwarder can accept TCP while its tunnel carries no bytes, leaving the
   // browser's WebSocket in CONNECTING forever with no open/error/close event.
@@ -83,7 +104,7 @@ const _push = (() => {
     if (typeof value !== 'string' || value.length > 180 ||
         !/^main-[A-Za-z0-9_-]+\.js$/.test(value) || value === _lastBuildId) return;
     _lastBuildId = value;
-    for (const fn of _buildIdListeners) {
+    for (const fn of [..._buildIdListeners]) {
       try { fn(value); }
       catch (e) { console.error('[Push] build-id listener error:', e); }
     }
@@ -92,9 +113,16 @@ const _push = (() => {
   function _emitLatency() {
     // Stamp each reading for diagnostics and late-subscriber presentation.
     const reading = getLatency();
-    for (const fn of _latencyListeners) {
+    for (const fn of [..._latencyListeners]) {
       try { fn(reading); }
       catch (e) { console.error('[Push] latency listener error:', e); }
+    }
+    if (_connected !== _lastPublishedConnected) {
+      _lastPublishedConnected = _connected;
+      for (const fn of [..._statusListeners]) {
+        try { fn(_connected); }
+        catch (e) { console.error('[Push] status listener error:', e); }
+      }
     }
   }
 
@@ -172,7 +200,7 @@ const _push = (() => {
       return Promise.reject(signal.reason || _rpcError('Request aborted', 'aborted'));
     }
     if (!_socketIsOpen()) {
-      connect();
+      connect({ passive: true });
       return Promise.reject(_rpcError(
         'Control socket is unavailable', 'rpc_unavailable'));
     }
@@ -211,6 +239,7 @@ const _push = (() => {
   }
 
   function _sendPing() {
+    if (_suspendedForHidden) return;
     if (!_socketIsOpen()) return;
     // A still-outstanding ping older than the timeout means the pong never
     // came back AND no other frame arrived either (any inbound frame resets
@@ -271,9 +300,10 @@ const _push = (() => {
       _reconnectAttempt = 0;
     }
     if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-    _downReason = _policyRefused ? 'refused'
-      : latencyState === 'timeout' ? 'timeout'
-        : _connected ? 'dropped' : 'handshake';
+    _downReason = _suspendedForHidden ? 'suspended'
+      : _policyRefused ? 'refused'
+        : latencyState === 'timeout' ? 'timeout'
+          : _connected ? 'dropped' : 'handshake';
     _connected = false;
     _connectedAt = 0;
     _ws = null;
@@ -318,7 +348,29 @@ const _push = (() => {
     _pingTimer = setInterval(_sendPing, _pingIntervalMs());
   }
 
+  function _suspendForHidden() {
+    if (_suspendedForHidden) return;
+    _suspendedForHidden = true;
+    if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
+    const socket = _ws;
+    if (!socket) { _stopPinging(); return; }
+    _retireSocket(socket);
+    try { socket.close(); }
+    catch (e) { console.debug('[Push] hidden-tab close failed:', e); }
+  }
+
+  function _resumeFromHidden() {
+    if (!_suspendedForHidden) return;
+    _suspendedForHidden = false;
+    connect();
+  }
+
   function _refreshPingCadence() {
+    if (_pageHidden()) {
+      _suspendForHidden();
+      return;
+    }
+    _resumeFromHidden();
     if (!_connected) {
       // Activation is fresh demand even after a clean proxy close. Consume a
       // throttled retry now; connect() coalesces repeated browser wake signals.
@@ -359,11 +411,17 @@ const _push = (() => {
     _emitLatency();
   }
 
-  if (typeof document !== 'undefined' && document.addEventListener) {
-    document.addEventListener('visibilitychange', _refreshPingCadence);
+  if (runtimeScope.PageWakeCoordinator?.subscribe) {
+    runtimeScope.PageWakeCoordinator.subscribe(_refreshPingCadence);
+  } else {
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('visibilitychange', _refreshPingCadence);
+    }
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('online', _refreshPingCadence);
+    }
   }
   if (typeof window !== 'undefined' && window.addEventListener) {
-    window.addEventListener('online', _refreshPingCadence);
     window.addEventListener('pageshow', _refreshPingCadence);
   }
 
@@ -372,7 +430,7 @@ const _push = (() => {
   /* Per-socket correlation id, minted once per connect attempt.
    *
    * A browser `WebSocket` cannot set custom headers, so the id rides a QUERY
-   * PARAM instead of `X-Request-ID` (server.py::_resolve_inbound_rid honors
+   * PARAM instead of `X-Request-ID` (tofu-server::_resolve_inbound_rid honors
    * both channels, so it is one id space across transports). Reconnects mint
    * a FRESH id on purpose: each socket is its own session in the log, and
    * reusing one id across reconnects would merge unrelated lifetimes.
@@ -429,7 +487,14 @@ const _push = (() => {
       ? ['tofu.push.v1', 'tofu.origin-proof.' + proof] : [];
   }
 
-  function connect() {
+  function connect(options) {
+    const passive = Boolean(options && options.passive);
+    if (_pageHidden()) {
+      _suspendForHidden();
+      return;
+    }
+    if (_suspendedForHidden) return;
+    if (_backendOffline()) return;
     if (_ws && (_ws.readyState === WebSocket.OPEN || _ws.readyState === WebSocket.CONNECTING)) {
       // Already connected/connecting. If the socket is OPEN, onopen has
       // already fired (and won't fire again), so a late caller — e.g. the
@@ -437,6 +502,13 @@ const _push = (() => {
       // socket — would never get pinging started. Kick it off here; it's
       // idempotent (guarded by _pingTimer).
       if (_ws.readyState === WebSocket.OPEN && _connected) _startPinging();
+      return;
+    }
+
+    // Passive callers (pushSubscribe, send, rpc) must NEVER cancel an active
+    // exponential-backoff timer or bypass a 1008 policy refusal: resetting the
+    // retry schedule on every subscription caused 403/502 reconnect storms.
+    if (passive && (_reconnectTimer || _policyRefused)) {
       return;
     }
 
@@ -506,7 +578,7 @@ const _push = (() => {
        *   device's change), so a reconnect must trigger an immediate
        *   reconciliation — this is the third "回来即新" resume trigger. */
       if (_everConnected) {
-        for (const fn of _reconnectListeners) {
+        for (const fn of [..._reconnectListeners]) {
           try { fn(); } catch (e) { console.error('[Push] reconnect listener error:', e); }
         }
       }
@@ -549,7 +621,7 @@ const _push = (() => {
       const key = _key(channel, taskId);
       const handlers = _handlers.get(key);
       if (handlers) {
-        for (const fn of handlers) {
+        for (const fn of [...handlers]) {
           try { fn(frame); } catch (e) { console.error('[Push] Handler error:', e); }
         }
       }
@@ -562,7 +634,7 @@ const _push = (() => {
       if (globalKey !== key) {
         const globalHandlers = _handlers.get(globalKey);
         if (globalHandlers) {
-          for (const fn of globalHandlers) {
+          for (const fn of [...globalHandlers]) {
             try { fn(frame); } catch (e) { console.error('[Push] Global handler error:', e); }
           }
         }
@@ -585,27 +657,28 @@ const _push = (() => {
       // burn CPU reconnecting in a tight loop — onopen alone is not a
       // sufficient signal that the server is healthy.
       if (!_retireSocket(socket)) return;
-      if (e.code === 1000) return;                  // normal close
       // Policy refusal is terminal. RFC 6455's 1011 is an unexpected server
       // condition, not an authorization denial; it must recover like 1006.
       if (e.code === 1008) {
         console.warn(`[Push] Server closed with permanent code ${e.code} — not reconnecting`);
+        try {
+          window.dispatchEvent(new CustomEvent('tofu:push-policy-refused', { detail: { code: e.code } }));
+        } catch (_e) { /* ignore */ }
         return;
       }
-      // A latency observer may already own a replacement. The retired
-      // lifetime cannot schedule a retry behind that connection's verdict.
+      // Proxy idle timeouts and graceful server restarts send code 1000 on live
+      // tabs; reconnect cleanly instead of leaving push silently dead.
       if (!_ws) _scheduleReconnect();
     };
   }
 
   function _scheduleReconnect() {
-    if (_reconnectTimer) return;
-    // Full jitter (decorrelated): pick a random delay in [0, base], where
-    // base grows exponentially up to 30 s. Jitter is essential when many
-    // tabs / windows reconnect after the server bounces — without it they
-    // stampede in lockstep, hammer the server, and re-trigger the bounce.
+    if (_suspendedForHidden || _reconnectTimer || _backendOffline()) return;
+    // Equal jitter: pick a random delay in [0.5 * base, base], where base grows
+    // exponentially from 1 s up to 30 s. Keeps a strict non-zero floor (never
+    // 0–50ms spin storms on handshake refusal) while still desynchronizing tabs.
     const baseDelay = Math.min(1000 * Math.pow(1.5, _reconnectAttempt), 30000);
-    const delay = Math.random() * baseDelay;
+    const delay = Math.round(baseDelay * (0.5 + Math.random() * 0.5));
     _reconnectAttempt++;
     _reconnectTimer = setTimeout(() => {
       _reconnectTimer = null;
@@ -631,7 +704,7 @@ const _push = (() => {
     } else {
       // _handlers is the durable subscription source. onopen replays each
       // unique key exactly once; a second pending queue sent every key twice.
-      connect();
+      connect({ passive: true });
     }
   }
 
@@ -672,7 +745,7 @@ const _push = (() => {
         console.warn('[Push] send queue full — dropped oldest queued message');
       }
       _pendingSends.push(msg);
-      connect();   // ensure a reconnect is in flight so the queue drains
+      connect({ passive: true });   // ensure a reconnect is in flight without breaking backoff
     }
   }
 
@@ -681,7 +754,15 @@ const _push = (() => {
   function getLatency() {
     // lastInboundAt doubles as the proof-of-life ledger's public readout —
     // diagnostics can tell "socket silent for N ms" apart from "closed".
-    return { ms: _latencyMs, state: _latencyState, connected: _connected, downReason: _connected ? null : _downReason, at: Date.now(), lastInboundAt: _lastInboundAt };
+    return {
+      ms: _latencyMs,
+      state: _latencyState,
+      connected: _connected,
+      everConnected: _everConnected,
+      downReason: _connected ? null : _downReason,
+      at: Date.now(),
+      lastInboundAt: _lastInboundAt,
+    };
   }
 
   function onLatency(fn) {
@@ -718,7 +799,13 @@ const _push = (() => {
     return () => _buildIdListeners.delete(fn);
   }
 
-  return { connect, subscribe, unsubscribe, send, request, isConnected, getLatency, onLatency, onReconnect, onBuildId, socketRequestId };
+  function onStatusChange(fn) {
+    if (typeof fn !== 'function') return () => {};
+    _statusListeners.add(fn);
+    return () => _statusListeners.delete(fn);
+  }
+
+  return { connect, subscribe, unsubscribe, send, request, isConnected, getLatency, onLatency, onReconnect, onStatusChange, onBuildId, socketRequestId };
 })();
 
 // Public API
@@ -729,6 +816,7 @@ function pushIsConnected() { return _push.isConnected(); }
 function pushGetLatency() { return _push.getLatency(); }
 function pushOnLatency(fn) { return _push.onLatency(fn); }
 function pushOnReconnect(fn) { return _push.onReconnect(fn); }
+function pushOnStatusChange(fn) { return _push.onStatusChange(fn); }
 function pushOnBuildId(fn) { return _push.onBuildId(fn); }
 function pushRpcRequest(method, params, options) { return _push.request(method, params, options); }
 
@@ -740,5 +828,6 @@ runtimeScope.pushSubscribe = pushSubscribe;
 runtimeScope.pushUnsubscribe = pushUnsubscribe;
 runtimeScope.pushIsConnected = pushIsConnected;
 runtimeScope.pushOnReconnect = pushOnReconnect;
+runtimeScope.pushOnStatusChange = pushOnStatusChange;
 runtimeScope.pushOnLatency = pushOnLatency;
 runtimeScope.pushRpcRequest = pushRpcRequest;

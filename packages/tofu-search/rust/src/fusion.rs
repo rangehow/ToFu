@@ -2,9 +2,9 @@
 //! BM25 + RRF + authority + entity/domain-diversity ranking pipeline.
 //!
 //! Pure-Rust port of:
-//! - `tofu_search/search/candidates.py` (`CandidateAccumulator`)
-//! - `tofu_search/search/rerank.py` (`_rank_candidates`, `rerank_by_bm25`, `rerank_by_scores`)
-//! - `tofu_search/search/dedup.py` (`dedup_by_full_content`, `attach_similar_snippets`)
+//! - `tofu_search/search/candidates` (`CandidateAccumulator`)
+//! - `tofu_search/search/rerank` (`_rank_candidates`, `rerank_by_bm25`, `rerank_by_scores`)
+//! - `tofu_search/search/dedup` (`dedup_by_full_content`, `attach_similar_snippets`)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -159,14 +159,12 @@ impl CandidateAccumulator {
             row.similar_snippets.clear();
             row.similar_snippets_omitted = 0;
 
-            if !row.full_content.is_empty() {
-                if self.fetch_pages {
-                    if row.full_content.chars().count() > self.max_chars {
-                        row.full_content = row.full_content.chars().take(self.max_chars).collect();
-                    }
-                } else {
-                    row.full_content.clear();
-                }
+            // `fetch_pages` gates the separate page-fetch pass. It must not
+            // discard content the provider already returned (a Wikipedia lead
+            // or a structured API record): that text is evidence the tool can
+            // read without another request. It is still bounded here.
+            if row.full_content.chars().count() > self.max_chars {
+                row.full_content = row.full_content.chars().take(self.max_chars).collect();
             }
 
             if !matches_site_constraints(&row.url, &self.constraint_scopes) {
@@ -279,7 +277,8 @@ pub fn group_candidates_by_content(
         .iter()
         .map(|r| format!("{} {}", r.title.trim(), r.snippet.trim()))
         .collect();
-    dedup::group_indices(&texts, threshold)
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    dedup::group_indices(&refs, threshold)
 }
 
 fn merge_duplicate_evidence(kept: &mut SearchCandidate, duplicate: &SearchCandidate) {
@@ -322,7 +321,7 @@ pub fn dedup_candidates_by_full_content(
     if candidates.len() <= 1 {
         return candidates;
     }
-    let texts: Vec<String> = candidates.iter().map(|r| r.full_content.clone()).collect();
+    let texts: Vec<&str> = candidates.iter().map(|r| r.full_content.as_str()).collect();
     let decisions = dedup::full_content_duplicates(&texts, threshold);
     let mut kept: Vec<SearchCandidate> = Vec::with_capacity(candidates.len());
     for (row, dup_of) in candidates.into_iter().zip(decisions) {
@@ -630,7 +629,7 @@ pub fn fuse_and_rank_batches(
     let groups = group_candidates_by_content(&pool, opts.snippet_dedup_threshold);
 
     // Keep each group's representative (plus any candidate that independently
-    // carries full_content, preserving fetched evidence as in orchestrator.py).
+    // carries full_content, preserving fetched evidence as in orchestrator).
     let mut representatives: Vec<SearchCandidate> = Vec::new();
     for group in &groups {
         if let Some(&first_idx) = group.first() {

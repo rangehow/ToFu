@@ -1,78 +1,36 @@
 // @ts-check
 
-// Temporary selection/composer port; remove with retained popup composition.
-import { createSelectionPopup, renderReplyQuotePreviews } from '../selection-popup';
-import { createSelectionBranch } from '../selection-branch';
-
-
-import { renderRichResponse, disposeRichResponse } from '../rich-response/renderer';
-
 // Temporary toolbar seam; delete with retained model action composition.
-import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker';
+import { projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker/catalog';
+import { createLazyModelPicker } from '../application-shell/model-picker/lazy';
 
 // Temporary boot seam; remove when retained application initialization migrates.
 import { installApplicationInteractions, installViewportHeightGuard } from '../application-shell/interactions';
 
-// Temporary receipt ports; remove with retained tool dispatch.
-import { renderChecklistCard } from '../conversation/ui/checklist-card';
-import { renderTimerCard } from '../conversation/ui/timer-card';
-// Context rail bridge (info-rail.js); remove when the Surface port takes the rail host directly.
-import {
-  renderTurnContextRailHtml,
-  renderTurnContextRootBranchHtml,
-  renderTurnContextChecklistRowHtml,
-} from '../conversation/ui/turn-context-rail';
-import { refreshTimerCountdowns, toggleTimerWatcher, toggleTimerInstruction, toggleTimerPoll } from '../conversation/ui/timer-card/interactions';
-
-// Temporary multimedia receipt port; remove with retained tool dispatch.
-import { renderProjectReceipt } from '../conversation/ui/project-receipt';
-import { renderMotionCard } from '../conversation/ui/motion-card';
-import { createWorkUnitTracker } from '../conversation/ui/work-unit/tracker';
+// Lazy-loaded receipt/card presenters (zero first-paint cost until such a tool round renders).
+const loadWorkUnitTrackerModule = () => loadLazyFeature(
+  'workUnitTracker', () => import('../conversation/ui/work-unit/tracker'));
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
-import { observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
-
-import { inspectorReference } from '../features/inspector-evidence';
-
-import { isContextInjectionNote, contextNoteDisplayKind, sameContextNoteScope } from '../conversation/presentation/context-note-grouping';
-import { contextNoteFacet, contextNoteTextRuns } from '../conversation/presentation/context-note-presentation';
+import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
 
 // Temporary lexical port; remove with the retained finish-info renderer.
 import { normalizeTokenUsage } from '../token-usage';
-import { createPaperPreviewChanges } from '../features/paper/preview-changes';
 import { featureRegistry } from '../feature-registry';
 /* Generated once during the classic-to-ESM migration. Vite owns this module. */
-import { _applyI18n, _i18nLang, _onLanguageChange, setLanguage, t } from '../i18n';
-import { iconHtml, statusDotIconHtml, welcomePillsHtml } from '../icons';
+import { _applyI18n, _i18nLang, _onLanguageChange, clearFailedI18nDomains, setLanguage, t } from '../i18n';
+import { iconHtml, statusDotIconHtml } from '../icons';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
 import { createDialogServices } from '../lazy-dialog-controller';
-import { recoverFeatureLoad } from '../core/feature-load-recovery';
-import { createComposerOptionsSheet } from '../composer-options-sheet';
-
-// Temporary lexical bridge; remove when the sidebar presentation migrates to TypeScript.
-import { createBackgroundActivityController } from '../background-activity-controller';
-
-import { createAgentSidebarDock, backgroundAgentContextHost } from '../agent-sidebar-dock';
-
-import { agentDockProjection } from '../agent-sidebar-dock-projection';
-import { coordinatorWorkerStatus } from '../features/coordinator-worker-status';
-
-import { swarmMessagesProjection } from '../conversation/presentation/swarm-messages-projection';
-import { createBackgroundActivityEvidenceObserver } from '../conversation/presentation/background-command-completion';
+import { offerFeatureLoadRecovery } from '../core/feature-load-recovery';
 import { createSidebarSearchController } from '../sidebar-search-controller';
 import { createBackendAvailabilityMonitor } from '../backend-availability-monitor';
 import { createNetworkIndicator } from '../network-indicator';
 import { createAvailabilityHealthProbeCoordinator } from '../availability-health-probe';
 import { createFeatureFlagsLoader } from '../core/feature-flags-loader';
 import { createModelPickerStartup } from '../features/model-catalog/model-picker-startup';
-// Temporary voice boot/action ports; remove with retained application composition.
-import { initVoiceInput, toggleVoiceInput, destroyVoiceInput } from '../features/voice-input';
-import { audioCapabilities } from '../features/voice/audio-capabilities';
-import { createImageViewerActionsController } from '../image-viewer-actions';
-
-import { showAttachmentPreview, closeAttachmentPreview } from '../attachment-preview-lifecycle';
-import { installMarkdownPolicy } from '../markdown-policy';
 import { createMarkdownRenderer } from '../markdown';
 import { createStorageAvailabilityMonitor } from '../storage-availability-monitor';
+import { installRestartBundleReload } from '../features/settings/restart-bundle-reload';
 import {
   createErrorEnvelopePresentation,
   distillFallbackDetail,
@@ -84,6 +42,7 @@ import {
 } from '../api/errors';
 import { apiTransport as requiredApiTransport } from '../api/transport';
 import { createEndpointRegistry } from '../api/endpoint-registry/index';
+import { startWorkspaceBootstrap } from '../core/bootstrap-hydration';
 import {
   CONVERSATION_SYNC_STREAM_POLICY,
   conversationSyncApi,
@@ -102,7 +61,6 @@ import {
 import {
   createLazyConversationMetadataCache,
 } from '../core/conversation-metadata-cache-lazy';
-import { createCompactionHistoryState } from '../core/compaction-history-state';
 import { HTTP_RESULT } from '../core/http-result';
 import { createCurrentUserIdentityController } from '../core/current-user';
 import { createConversationCatalogAvailability } from '../conversation/application/conversation-catalog-availability';
@@ -119,27 +77,19 @@ import {
   createModelBrandResolver,
   detectModelBrand,
 } from '../core/model-brand-detection';
-import { brandIconHtml } from '../core/model-brand-icons';
+import { lazyBrandIconHtml } from '../core/model-brand-icons-lazy';
 import { createModelDisplayNames } from '../core/model-display-names';
 import { createModelGroupPolicy } from '../core/model-group';
 import { modelDisplayUnits } from '../core/model-display-fold';
 import { createRecentModelsController } from '../core/recent-models';
 import { createRoleAvatarIcons } from '../core/role-avatar-icons';
-import { createCookieCaptureConsentController } from '../core/cookie-capture-consent';
 import { createBuildWatchController } from '../core/build-watch-controller';
+import { toast as showUiToast } from '../ui';
 import {
   NATIVE_BRIDGE_POLICY,
   createNativeVisibility,
 } from '../core/native-bridge';
 import { clientLogFlushBaseDelayMs, createClientLogFlushScheduler } from '../core/client-log-flush-scheduler';
-import { responsivenessContext, startBrowserResponsivenessMonitor } from '../core/browser-responsiveness-monitor';
-import {
-  crashContext, crashEnvironment, freezeEvidenceFromReport, installPageCrashInputs,
-  newPageInstanceId, startPageCrashJournal,
-} from '../core/page-crash-journal';
-import { browserSessionId } from '../core/page-crash-origin';
-import { createBrowserInteractionContext } from '../core/browser-interaction-context';
-import { createDebugRuntimeOwner } from '../core/debug-runtime-owner';
 import { TRANSLATION_CLAIMS } from '../core/translation-claim-registry';
 import {
   buildTurnSubmissionExtra,
@@ -151,26 +101,16 @@ import { createTurnMountTracker } from '../conversation/application/turn-mount-t
 import { createConversationRefresh } from '../conversation/application/conversation-refresh';
 import { createConversationWakeRecovery } from '../conversation/application/conversation-wake-recovery';
 import { createSendPreparationOverlayController } from '../conversation/application/send-preparation-overlay';
-import { createExplicitFallbackRecovery } from '../conversation/application/explicit-fallback-recovery';
 import { configuredFallbackPhaseOffer } from '../conversation/presentation/live-phase';
 
 import { createComposerTranslationStatus } from '../conversation/application/composer-translation-status';
-import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
-import { createGlobalRouterEntry } from '../features/global-router';
-import { createRouterWatchdogEntry } from '../features/router-watchdog';
-import { createSameTaskReadJoin } from '../features/project-coordination-read-join';
-import { createCoordinatorConversationGroups } from '../features/coordinator-conversation-group';
 
 import { createProjectConversationNavigation } from '../features/project-conversation-navigation';
 
 
-/* A failed lazy import is cached for the document's lifetime, so only the boot
- * recovery authority can heal a tab whose build generation has been pruned.
- * Direct section imports must hand the failure over instead of showing it. */
+/* Direct section imports share the shell's offer to recover failed assets. */
 const loadLazyFeature = (feature, load) => load().catch(error => {
-  if (recoverFeatureLoad(feature, error)) {
-    return new Promise(() => {});
-  }
+  offerFeatureLoadRecovery(feature, error);
   throw error;
 });
 
@@ -201,38 +141,43 @@ import { createConversationCatalogRevisionGate } from '../conversation/applicati
 
 import { createFolderPresetMutations, folderPresetWorkspace } from '../conversation/application/folder-presets';
 
-// Project settings load with their folder browser and workspace rail when they first open.
-const loadFolderSettingsDialog = () => loadLazyFeature(
-  'folderSettings', () => import('../conversation/ui/folder-settings'));
-import { createAutomationManagementClient } from '../api/automations';
+import { createDesktopControl } from '../conversation/ui/desktop-control';
 import { holdComposerModelNotice, renderComposerModelNotice } from '../conversation/ui/composer-model-notice';
 
 // Temporary shell badge port; remove with the retained new-chat presentation.
 import { paintNewChatFolderBadges } from '../conversation/ui/new-chat-folder-badges';
 import { paintOptionalProjectAttachment } from '../conversation/ui/optional-project-attachment';
-import { createTurnReviewPresentation } from '../features/turn-review/presentation';
-import { createConversationSurfaceController } from '../conversation/application/conversation-surface-controller';
+import { createConversationSurfaceControllerCore } from '../conversation/application/conversation-surface-controller-core';
+import { createConversationSurfaceDesignCore } from '../conversation/ui/surface-design-core';
+import { createConversationSurfaceEngine } from '../conversation/ui/surface-engine';
 import { createAnimationFrameScheduler, createCoalescedRender } from '../conversation/ui/animation-frame-scheduler';
 import { entityRecordValues, entityRecordKeys, isPublishedEntityRecord } from '../core/entity-record';
 import { createConversationStartup } from '../conversation/application/conversation-startup';
-import {
-  createPendingResumePrompter,
-  pickPendingResumeTurn,
-} from '../conversation/application/pending-resume';
-import {
-  laterTurnsDiscardCommandId,
-  laterTurnsRefusal,
-  reviewLaterTurnsDiscard,
-} from '../conversation/application/later-turns-discard';
+const loadPendingResumeModule = () => import('../conversation/application/pending-resume');
+const loadLaterTurnsDiscardModule = () => import('../conversation/application/later-turns-discard');
+let _loadedLaterTurnsDiscard = null;
+async function ensureLaterTurnsDiscardModule() {
+  if (!_loadedLaterTurnsDiscard) _loadedLaterTurnsDiscard = await loadLaterTurnsDiscardModule();
+  return _loadedLaterTurnsDiscard;
+}
+async function reviewLaterTurnsDiscard(...args) {
+  const mod = await ensureLaterTurnsDiscardModule();
+  return mod.reviewLaterTurnsDiscard(...args);
+}
+function laterTurnsDiscardCommandId(...args) {
+  return _loadedLaterTurnsDiscard?.laterTurnsDiscardCommandId?.(...args) ?? createTurnCommandId();
+}
+async function laterTurnsRefusal(...args) {
+  const mod = await ensureLaterTurnsDiscardModule();
+  return mod.laterTurnsRefusal(...args);
+}
+async function pickPendingResumeTurn(...args) {
+  const mod = await loadPendingResumeModule();
+  return mod.pickPendingResumeTurn(...args);
+}
 import { createConversationProjectController, captureConversationProject, captureProjectStatus, projectStatusMatchesWorkspace, noteConversationProjectChoice, protectHydratingProjectSettings, withProjectHydration } from '../conversation/application/conversation-project';
-import { createThinkingDepthSlider, effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-slider';
+import { effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-policy';
 
-import { createProjectContext } from '../features/conversation-bar/project-context';
-import { createContextMeter } from '../features/conversation-bar/context-meter';
-import {
-  cancelledCompactionNotice, createScheduledCompactions, readCancelledCompaction, scheduledCompactionNotice,
-} from '../features/conversation-bar/scheduled-compaction';
-import { createTurnNavigation } from '../features/conversation-bar/turn-navigation';
 import { createConversationModelController, captureComposerModel, commitComposerModel } from '../conversation/application/conversation-model';
 import { createBranchComposerSession } from '../conversation/application/branch-composer';
 import {
@@ -250,29 +195,6 @@ import {
   orderedConversationTurns,
 } from '../conversation/application/conversation-read-model';
 import { createTransientTurnOverlay } from '../conversation/application/transient-turn-overlay';
-import { createSwarmPushRuntime } from '../conversation/application/swarm-presentation-overlay';
-
-import { projectAgentTimeline } from '../conversation/presentation/agent-message-receipts';
-import { swarmOutcomeStatus, swarmFailureReason, swarmAgentFailureCard } from '../conversation/presentation/swarm-failure-presentation';
-import {
-  backgroundActivityByConversation, backgroundActivityLabel, backgroundActivitySummary,
-  changedBackgroundActivityConversations, renderBackgroundActivityAgent,
-  sidebarBackgroundActivity, summarizeBackgroundActivity,
-} from '../background-activity-presentation';
-import {
-  mergeSwarmAgent, mergeSwarmAgentCards, normalizeSwarmAgent,
-  swarmRoundAgentIds, swarmStatusAgents, swarmFrameMatchesExecution, swarmFrameExecutionTaskId,
-  swarmLaunchSelection, swarmLaunchFailure, swarmRoundRunId, swarmRoundExplicitRunId, swarmAgentLogId,
-  swarmAgentPhaseLabel, swarmAgentBrief,
-  swarmRoundIsActive, swarmRoundNeedsRecovery, swarmStatusFingerprint,
-} from '../conversation/presentation/swarm-agent-presentation';
-import {
-  createSwarmReconciliationScheduler,
-  SWARM_RECONCILIATION_POLICY,
-} from '../conversation/application/swarm-reconciliation-scheduler';
-import {
-  createDemandScopedPresentationTicker,
-} from '../conversation/application/demand-scoped-presentation-ticker';
 import { createTransientStatusTurn } from '../conversation/application/transient-status-turn';
 import {
   createOptimisticTurnPair,
@@ -280,129 +202,49 @@ import {
 } from '../conversation/application/optimistic-user-turn';
 import { createHumanGuidancePresentationStore } from '../conversation/application/human-guidance-presentation';
 
-import { createAuthenticatedChoiceInteractionPorts } from '../conversation/application/choice-interaction';
-import { findQuestionFocus } from '../conversation/application/question-focus';
 
 import { createTurnCommandId } from '../core/turn-command';
 import {
-  createClassicConversationRenderers,
-} from '../conversation/ui/classic-conversation-renderers';
-import {
-  createHumanGuidanceActions,
-} from '../conversation/ui/human-guidance-actions';
+  createLazyClassicConversationRenderers,
+} from '../conversation/ui/classic-conversation-renderers-lazy';
 import { isBootSendBlocked, setBootSendBlocked, subscribeBootReadiness } from '../boot-readiness';
 import { updateComposerSendControls } from '../conversation/ui/composer-send-controls';
-import {
-  openTurnInlineEditor,
-  reconcileTurnInlineEditors,
-} from '../conversation/ui/turn-inline-editor';
+let _loadedTurnInlineEditor = null;
+async function openTurnInlineEditor(options) {
+  if (!_loadedTurnInlineEditor) {
+    _loadedTurnInlineEditor = await loadLazyFeature('turn-inline-editor', () => import('../conversation/ui/turn-inline-editor'));
+  }
+  return _loadedTurnInlineEditor.openTurnInlineEditor(options);
+}
+function reconcileTurnInlineEditors() {
+  _loadedTurnInlineEditor?.reconcileTurnInlineEditors?.();
+}
 
 import { presentConversationActivity } from '../conversation/presentation/conversation-activity';
 import { createConversationReviewTracker, isReviewedReply } from '../conversation-review';
+import { isBatchExecutionGateway } from '../conversation/presentation/execution-gateway';
 import {
-  computeExecutionBatches,
-  computeToolBatches,
-  presentToolExecutionPanel,
-  siblingTitleDiscriminators,
-  shouldCollapseToolBatch,
-  summarizeToolAttention,
-  toolGroupRoundDisplay,
-  toolGroupRoundNumber,
-  toolGroupRoundTitle,
-  toolExecutionLlmRound,
-} from '../conversation/presentation/tool-execution-groups';
-import { projectChecklistHistory, isSupersededToolOrphan, renderToolSegmentTimeline } from '../conversation/ui/segment-timeline/index';
-import { createToolGroupPresentation } from '../conversation/ui/tool-groups/index';
+  renderInlineMarkdown,
+} from '../conversation/presentation/turn-provenance-inline';
 import {
-  handleToolExecutionDisclosureClick,
-} from '../conversation/ui/tool-execution-disclosure';
-import {
-  EXPLICIT_TOOL_ROUND_DISPLAY_NAMES,
-  explicitToolRoundDisplay,
-  imageGenerationMode,
-  isBrowserToolRound,
-  isCodeExecutionToolRound,
-  isConversationMetadataToolRound,
-  isFetchToolRound,
-  isMotionToolRound,
-  isProgramToolRound,
-  isProjectToolRound,
-  isSearchToolRound,
-  isSwarmToolRound,
-  isToolSearchRound,
-  programDisplayValue,
-  toolRoundDisplay,
-  toolRoundIconKey,
-} from '../conversation/presentation/tool-round-presentation';
-import {
-  programExecutionCardHtml,
-} from '../conversation/ui/program-execution-card';
-import {
-  TOOL_ROUND_CHEVRON_RIGHT_SVG,
-  toolRoundSvg,
-} from '../conversation/presentation/tool-round-icons';
-import {
-  createTurnProvenancePresentation,
-} from '../conversation/presentation/turn-provenance';
-import {
-  agentApiRoundCount,
-  latestAgentApiRoundUsage,
   resolveTurnServingRoute,
 
   presentTurnReasoningMapping,
 } from '../conversation/presentation/turn-serving-route';
 import { presentTurnExecutionTiming } from '../conversation/presentation/turn-finish';
-
-import { renderMcpResourceLinks } from '../conversation/presentation/mcp-resource-links';
-import {
-  createToolHeaderPresentation,
-} from '../conversation/presentation/tool-header-presentation';
-import {
-  createToolResultPresentation,
-} from '../conversation/presentation/tool-result-presentation';
-// Temporary tool-card port; remove with retained tool dispatch.
-import { createToolCardPresentation, handleToolCardClick } from '../conversation/ui/tool-cards';
-import { paperDocumentsApi } from '../api/paper-documents';
-import { installPaperProposalObserver } from '../features/paper/proposal-card';
-import { nudgePreviewRebuild } from '../features/paper/preview-rebuild';
-import {
-  createToolSearchPresentation,
-} from '../conversation/presentation/tool-search-presentation';
-import {
-  createToolImagePresentation,
-} from '../conversation/presentation/tool-image-presentation';
-import {
-  createToolBrowserExecutionPresentation,
-} from '../conversation/presentation/tool-browser-execution-presentation';
-import {
-  createToolCommandExecutionPresentation,
-  commandExecutionTiming,
-} from '../conversation/presentation/tool-command-execution-presentation';
-import {
-  createToolApprovalPresentation,
-} from '../conversation/presentation/tool-approval-presentation';
-import {
-  createToolInjectionPresentation,
-} from '../conversation/presentation/tool-injection-presentation';
-import {
-  createToolHumanGuidancePresentation,
-} from '../conversation/presentation/tool-human-guidance-presentation';
-import {
-  createWriteGateRefusalPresentation,
-} from '../conversation/presentation/write-gate-refusal';
+import { summarizeTurnVerification } from '../conversation/presentation/turn-verification-receipt';
 import {
   conversationDisplayTitle,
   conversationTimestampLabels,
   stripNoTranslateTags,
 } from '../conversation/presentation/shell-localization';
-import { mountFolderConfigControls, installFolderConfigInteractions, makeFolderContextMenuAccessible } from '../conversation/ui/folder-config-control';
-import { createPlanDecisionBar } from '../conversation/ui/plan-decision-bar';
+import { mountFolderConfigControls, installFolderConfigInteractions } from '../conversation/ui/folder-config-control';
 import {
   createSendStartupLease, createComposerSubmissionGate, awaitSendPreparation, retryTransientSendStartup,
 } from '../core/send-startup';
 import { sendFailureToastDetail } from '../conversation/presentation/send-failure-message';
 import {
-  DOMPurify, canEnsureHljsLanguage, ensureHljsLanguage, hljs, loadHtml2Canvas, loadKatex, marked,
+  canEnsureHljsLanguage, ensureHljsLanguage, ensureMarkdownVendors, getLoadedDOMPurify, getLoadedMarked, highlightCodeInWorker, hljs, loadHtml2Canvas, loadKatex,
 } from '../vendor-runtime';
 // The retained service registry is infrastructure, not a feature initialized
 // in manifest order. Declare it before any eager composition so adding a new
@@ -413,129 +255,34 @@ runtimeScope.t = t;
 // Settings publishes the typed owner after its static presenter import has
 // evaluated. Resolve it on click rather than capturing an unavailable service.
 runtimeScope.getManualMatrixProbe = () => runtimeScope.manualMatrixProbe;
-installMarkdownPolicy(marked);
+runtimeScope.ensureMarkdownVendors = ensureMarkdownVendors;
 // Temporary lexical names consumed by retained sections. The typed icon owner
 // remains module-private; only `Icon` is injected into declared lazy features.
 const Icon = iconHtml;
 const _conversationDisplayTitle = (title, localizedDefaultTitle) =>
   conversationDisplayTitle(title, localizedDefaultTitle, t);
-const turnProvenancePresentation = createTurnProvenancePresentation({
-  translate: t,
-  iconHtml,
-});
-const {
-  inlineMarkdown: _tpInlineMd,
-  renderMcpLoginHintHtml,
-  renderTurnProvenanceHtml,
-  contextProvenanceFacts,
-  renderContextProvenanceHtml,
-  renderPreferenceLearnedHtml,
-} = turnProvenancePresentation;
-const writeGateRefusalPresentation = createWriteGateRefusalPresentation({
-  translate: t,
-  iconHtml,
-});
-const {
-  queryText: toolHeaderQueryText,
-  artifactHeaderHtml: renderToolArtifactHeaderHtml,
-  repoMapHeaderHtml: renderRepoMapHeaderHtml,
-  renderBadgeHtml: renderToolHeaderBadgeHtml,
-} = createToolHeaderPresentation({ translate: t, writeGateRefusal: writeGateRefusalPresentation });
-const toolResultPresentation = createToolResultPresentation({
-  renderMarkdown: source => renderMarkdown(source),
-  translate: t,
-  writeGateRefusal: writeGateRefusalPresentation,
-});
-const toolCardPresentation = createToolCardPresentation({
-  translate: t,
-  markdown: source => renderMarkdown(source),
-  // '' (not the untitled label) when the catalog does not name it, so the card can look further.
-  conversationTitle: conversationId => queryConversationTitleById(conversations, conversationId, ''),
-  debugEnabled: () => typeof _featureFlags !== 'undefined' && !!_featureFlags.debug_mode,
-  /* A review/cancel receipt older than its conversation_id field names only the
-   * assignment; its durable record names the Worker conversation. */
-  async assignmentConversation(assignmentId) {
-    const conv = conversations.find(item => item?.id === activeConvId);
-    const projectPath = String(conv?.projectPath || '').trim();
-    if (!projectPath) return '';
-    const page = await Api.project.coordinationAssignments(projectPath, undefined, { assignmentId });
-    const row = (page?.assignments || []).find(item => item?.assignmentId === assignmentId);
-    return String(row?.request?.recipientId || '');
-  },
-  // The catalog holds only loaded pages of Worker conversations.
-  async lookupConversationTitle(conversationId) {
-    const preview = await Api.conversations.preview(conversationId);
-    return String(preview?.title || '');
-  },
-  // Model-authored card text follows the conversation's translation setting, like its messages.
-  translationTarget: () => {
-    const conv = conversations.find(item => item?.id === activeConvId);
-    return conv && convAutoTranslate(conv) && typeof _uiTranslateTarget === 'function'
-      ? _uiTranslateTarget() : '';
-  },
-  async translateText(source, target) {
-    if (await _isAlreadyInTarget(source, target)) return source;
-    return _callTranslateAPI(source, target);
-  },
-});
-// Settings (a lazy bundle) repaints tool cards when debug mode changes.
-runtimeScope.refreshToolCards = () => toolCardPresentation.refresh();
-const {
-  renderCompactionLabelHtml: renderToolResultCompactionLabelHtml,
-  renderWriteResultHtml: renderWriteToolResultHtml,
-  renderGenericResultHtml: renderGenericToolResultHtml,
-} = toolResultPresentation;
-/* Track B: hydrate `paper_propose_edits` review cards as their skeletons
- * mount in the chat timeline. The observer owns no conversation state; the
- * card updates itself through the typed proposals API, and a successful
- * accept nudges the preview rebuild through the panel's registered hook. */
-installPaperProposalObserver({
-  api: paperDocumentsApi,
-  tr: t,
-  onApplied: () => nudgePreviewRebuild(),
-});
-const toolSearchPresentation = createToolSearchPresentation({
-  translate: t,
-  iconHtml,
-});
-const { renderSearchHtml: renderToolSearchHtml } = toolSearchPresentation;
-const toolImagePresentation = createToolImagePresentation({
-  translate: t,
-  iconHtml,
-});
-const { renderImageHtml: renderToolImageHtml } = toolImagePresentation;
-const toolBrowserExecutionPresentation = createToolBrowserExecutionPresentation({
-  translate: t,
-});
-const {
-  renderBrowserExecutionHtml: renderToolBrowserExecutionHtml,
-} = toolBrowserExecutionPresentation;
-const toolCommandExecutionPresentation = createToolCommandExecutionPresentation({
-  translate: t,
-});
-const {
-  renderRunningCommandHtml: renderRunningToolCommandHtml,
-  renderSettledCommandHtml: renderSettledToolCommandHtml,
-} = toolCommandExecutionPresentation;
-const toolApprovalPresentation = createToolApprovalPresentation({
-  translate: t,
-});
-const { renderApprovalHtml: renderToolApprovalHtml } = toolApprovalPresentation;
-const toolInjectionPresentation = createToolInjectionPresentation({
-  translate: t,
-  renderMarkdown: (source) => renderMarkdown(source),
-  iconHtml,
-  resolveConversationTitle: (conversationId) => convTitleById(conversationId),
-  resolveMediaUrl: (url) => (url.startsWith('/') ? apiUrl(url) : url),
-});
-const { renderInjectionHtml: renderToolInjectionHtml } =
-  toolInjectionPresentation;
-const toolHumanGuidancePresentation = createToolHumanGuidancePresentation({
-  translate: t,
-  renderMarkdown: (source) => renderMarkdown(source),
-});
-const { renderGuidanceHtml: renderToolHumanGuidanceHtml } =
-  toolHumanGuidancePresentation;
+const _tpInlineMd = renderInlineMarkdown;
+let _turnProvenancePorts = null;
+let _turnProvenancePortsPromise = null;
+function _loadTurnProvenancePorts() {
+  if (_turnProvenancePorts) return Promise.resolve(_turnProvenancePorts);
+  if (!_turnProvenancePortsPromise) {
+    _turnProvenancePortsPromise = loadLazyFeature(
+      'turn-provenance',
+      () => import('../conversation/presentation/turn-provenance'),
+    ).then(({ createTurnProvenanceRendererPorts }) => {
+      _turnProvenancePorts = createTurnProvenanceRendererPorts({
+        translate: t,
+        iconHtml,
+      });
+      return _turnProvenancePorts;
+    }).catch((error) => {
+      _turnProvenancePortsPromise = null;
+      throw error;
+    });
+  }
+  return _turnProvenancePortsPromise;
+}
 const humanGuidancePresentationState =
   createHumanGuidancePresentationStore();
 const humanGuidancePresentation = Object.freeze({
@@ -611,89 +358,125 @@ async function replyToGuidanceInChat({ conversationId, quote, responseText }) {
   input.focus();
   return 'drafted';
 }
-const humanGuidanceActions = createHumanGuidanceActions({
-  translate: t,
-  activeConversation: () => {
-    const conversation = typeof getActiveConv === 'function'
-      ? getActiveConv()
-      : null;
-    const conversationId = typeof conversation?.id === 'string'
-      ? conversation.id
-      : '';
-    return conversationId
-      ? {
-        conversationId,
-        autoTranslate: typeof convAutoTranslate === 'function'
-          ? Boolean(convAutoTranslate(conversation))
-          : false,
-      }
-      : null;
-  },
-  translateResponse: (source) =>
-    _callTranslateAPI(source, 'English', 'Chinese'),
-  submitResponse: ({ conversationId, guidanceId, responseText }) =>
-    Api.chat.humanResponse(guidanceId, responseText, conversationId),
-  submitLateAnswer: ({ conversationId, turnId, responseText }) => {
-    const conversation = typeof getActiveConv === 'function'
-      ? getActiveConv()
-      : null;
-    if (
-      !conversation
-      || conversation.id !== conversationId
-      || typeof runtimeScope.answerHumanGuidanceLate !== 'function'
-    ) {
-      return Promise.reject(new Error('Conversation is not active.'));
-    }
-    return runtimeScope.answerHumanGuidanceLate(
-      conversation,
-      turnId,
-      responseText,
-    );
-  },
-  replyInChat: (request) => replyToGuidanceInChat(request),
-  markSubmitted: (conversationId, guidanceId, originalResponse) => {
-    humanGuidancePresentation.patch(
-      conversationId,
-      guidanceId,
-      { submittedResponse: originalResponse },
-    );
-  },
-  requestExpiredRender: (conversationId) => {
-    runtimeScope.requestAuthoritativeConversationRender?.(
-      conversationId,
-      { force: true, forceScroll: false },
-    );
-  },
-  renderConversationList: () => {
-    if (typeof renderConversationList === 'function') {
-      renderConversationList();
-    }
-  },
-  showToast: (message, kind) => {
-    if (typeof showToast === 'function') showToast(message, kind);
-  },
-  log: (level, message) => {
-    if (typeof debugLog === 'function') debugLog(message, level);
-  },
-  schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
-});
+let _humanGuidanceActions = null;
+let _humanGuidanceActionsPromise = null;
+function ensureHumanGuidanceActions() {
+  if (_humanGuidanceActions) return Promise.resolve(_humanGuidanceActions);
+  if (!_humanGuidanceActionsPromise) {
+    _humanGuidanceActionsPromise = loadLazyFeature(
+      'human-guidance-actions',
+      () => import('../conversation/ui/human-guidance-actions'),
+    ).then((mod) => {
+      _humanGuidanceActions = mod.createHumanGuidanceActions({
+        translate: t,
+        activeConversation: () => {
+          const conversation = typeof getActiveConv === 'function'
+            ? getActiveConv()
+            : null;
+          const conversationId = typeof conversation?.id === 'string'
+            ? conversation.id
+            : '';
+          return conversationId
+            ? {
+              conversationId,
+              autoTranslate: typeof convAutoTranslate === 'function'
+                ? Boolean(convAutoTranslate(conversation))
+                : false,
+            }
+            : null;
+        },
+        translateResponse: (source) =>
+          _callTranslateAPI(source, 'English', 'Chinese'),
+        submitResponse: ({ conversationId, guidanceId, responseText }) =>
+          Api.chat.humanResponse(guidanceId, responseText, conversationId),
+        submitLateAnswer: ({ conversationId, turnId, responseText }) => {
+          const conversation = typeof getActiveConv === 'function'
+            ? getActiveConv()
+            : null;
+          if (
+            !conversation
+            || conversation.id !== conversationId
+            || typeof runtimeScope.answerHumanGuidanceLate !== 'function'
+          ) {
+            return Promise.reject(new Error('Conversation is not active.'));
+          }
+          return runtimeScope.answerHumanGuidanceLate(
+            conversation,
+            turnId,
+            responseText,
+          );
+        },
+        replyInChat: (request) => replyToGuidanceInChat(request),
+        markSubmitted: (conversationId, guidanceId, originalResponse) => {
+          humanGuidancePresentation.patch(
+            conversationId,
+            guidanceId,
+            { submittedResponse: originalResponse },
+          );
+        },
+        requestExpiredRender: (conversationId) => {
+          runtimeScope.requestAuthoritativeConversationRender?.(
+            conversationId,
+            { force: true, forceScroll: false },
+          );
+        },
+        renderConversationList: () => {
+          if (typeof renderConversationList === 'function') {
+            renderConversationList();
+          }
+        },
+        showToast: (message, kind) => {
+          if (typeof showToast === 'function') showToast(message, kind);
+        },
+        log: (level, message) => {
+          if (typeof debugLog === 'function') debugLog(message, level);
+        },
+        schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
+      });
+      return _humanGuidanceActions;
+    }).catch((error) => {
+      _humanGuidanceActionsPromise = null;
+      throw error;
+    });
+  }
+  return _humanGuidanceActionsPromise;
+}
 function submitHumanGuidanceChoice(element) {
-  return humanGuidanceActions.submitChoice(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitChoice(element));
 }
 
 function submitHumanGuidanceFreeText(element) {
-  return humanGuidanceActions.submitFreeText(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitFreeText(element));
 }
 
 function selectBatchChoice(element) {
-  return humanGuidanceActions.selectBatchChoice(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.selectBatchChoice(element));
 }
 
 function submitBatchAnswers(element) {
-  return humanGuidanceActions.submitBatch(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitBatch(element));
 }
 
-const imageViewerActions = createImageViewerActionsController({ document });
+// Retained media-URL normalizer for injection receipts (kept in _prelude.js to preserve API inventory ownership).
+const _resolveInjectionMediaUrl = (url) => (url.startsWith('/') ? apiUrl(url) : url);
+
+let _imageViewerActions = null;
+let _imageViewerActionsPromise = null;
+function _ensureImageViewerActions() {
+  if (_imageViewerActions) return Promise.resolve(_imageViewerActions);
+  if (!_imageViewerActionsPromise) {
+    _imageViewerActionsPromise = loadLazyFeature(
+      'imageViewerActions', () => import('../image-viewer-actions'),
+    ).then(({ createImageViewerActionsController }) => {
+      _imageViewerActions = createImageViewerActionsController({ document });
+      return _imageViewerActions;
+    }).catch((error) => {
+      _imageViewerActionsPromise = null;
+      throw error;
+    });
+  }
+  return _imageViewerActionsPromise;
+}
 const retainedCompositionLifecycle = createLifecycleScope();
 
 const composerTranslationStatus = createComposerTranslationStatus({
@@ -701,12 +484,37 @@ const composerTranslationStatus = createComposerTranslationStatus({
   now: () => performance.now(), label: key => t(key),
 });
 retainedCompositionLifecycle.add(() => composerTranslationStatus.destroy());
-const composerOptionsSheet = createComposerOptionsSheet({
-  document, refresh: () => updateMobileSheet(), label: () => t('toolbar.moreOptionsTooltip'),
+let _composerOptionsSheetImpl = null;
+let _composerOptionsSheetPromise = null;
+const composerOptionsSheet = Object.freeze({
+  toggle() {
+    if (_composerOptionsSheetImpl) { _composerOptionsSheetImpl.toggle(); return; }
+    if (!_composerOptionsSheetPromise) {
+      _composerOptionsSheetPromise = loadLazyFeature(
+        'composerOptionsSheet', () => import('../composer-options-sheet'),
+      ).then(({ createComposerOptionsSheet }) => {
+        _composerOptionsSheetImpl = createComposerOptionsSheet({
+          document, refresh: () => refreshMobileSheetOnOpen(), label: () => t('toolbar.moreOptionsTooltip'),
+        });
+        return _composerOptionsSheetImpl;
+      }).catch((error) => {
+        _composerOptionsSheetPromise = null;
+        throw error;
+      });
+    }
+    void _composerOptionsSheetPromise.then((sheet) => sheet.toggle()).catch(() => {});
+  },
+  close() {
+    _composerOptionsSheetImpl?.close();
+  },
+  destroy() {
+    _composerOptionsSheetImpl?.destroy();
+  },
 });
 retainedCompositionLifecycle.add(() => composerOptionsSheet.destroy());
-retainedCompositionLifecycle.add(() => imageViewerActions.destroy());
-retainedCompositionLifecycle.add(() => humanGuidanceActions.destroy());
+retainedCompositionLifecycle.add(() => _imageViewerActions?.destroy());
+retainedCompositionLifecycle.add(() => _humanGuidanceActions?.destroy());
+let buildUpdateNotice = null;
 const buildWatchController = createBuildWatchController({
   subscribeBuildId: (listener) => (
     typeof pushOnBuildId === 'function' ? pushOnBuildId(listener) : () => {}
@@ -714,25 +522,21 @@ const buildWatchController = createBuildWatchController({
   loadedBuildId: () => (
     typeof _loadedBuildId === 'function' ? _loadedBuildId() : null
   ),
-  isBusy: () => (
-    typeof _buildWatchBusy === 'function' ? _buildWatchBusy() : true
-  ),
-  now: () => Date.now(),
-  readReloadGuard: (key) => sessionStorage.getItem(key),
-  writeReloadGuard: (key, buildId) => sessionStorage.setItem(key, buildId),
-  showPendingNotice: () => {
-    if (typeof showToast === 'function') {
-      showToast('', t('buildWatch.title'), t('buildWatch.body'), 8000);
-    }
-  },
-  reload: () => {
-    if (typeof _reloadPage === 'function') _reloadPage();
+  showUpdateNotice: (buildId) => {
+    buildUpdateNotice?.dismiss();
+    buildUpdateNotice = buildId ? showUiToast(t('buildWatch.title'), {
+      duration: 0,
+      action: { label: t('boot.reload'), onClick: () => window.location.reload() },
+    }) : null;
   },
   onError: (error) => console.debug(
     '[BuildWatch] lifecycle error:', error?.message || error,
   ),
 });
-retainedCompositionLifecycle.add(() => buildWatchController.destroy());
+retainedCompositionLifecycle.add(() => {
+  buildWatchController.destroy();
+  buildUpdateNotice?.dismiss();
+});
 /* Page teardown waits for a non-persisted pagehide. beforeunload also fires
  * for navigations that never unload (a cancelled leave prompt, a link that
  * answers with a download); destroying there left a live page whose dialogs
@@ -776,6 +580,7 @@ const availabilityHealthProbe = createAvailabilityHealthProbeCoordinator({
   request: (timeoutMs) => Api.health.check({
     signal: AbortSignal.timeout(timeoutMs),
   }),
+  schedule: backendAvailabilitySchedule,
 });
 
 // Android native shell bridge: a WebView keeps document.visibilityState
@@ -804,6 +609,23 @@ nativeVisibility.subscribe(() => {
     console.warn('[native-bridge] visibilitychange relay failed:', error);
   }
 });
+window.__tofuEffectiveHidden = () => nativeVisibility.isEffectivelyHidden();
+// A verified restart changes the main bundle, which only a navigation can
+// load. This owner refuses while the composer owns a draft/attachment (or the
+// tab is hidden), so the explicit reload offer remains the fallback.
+const restartBundleReload = installRestartBundleReload({
+  hasComposerDraft: () => (
+    typeof _hasProjectComposerDraft === 'function'
+      ? _hasProjectComposerDraft()
+      : true
+  ),
+  isVisible: () => !nativeVisibility.isEffectivelyHidden(),
+  readValue: (key) => window.sessionStorage.getItem(key),
+  writeValue: (key, value) => window.sessionStorage.setItem(key, value),
+  reload: () => window.location.reload(),
+  log: console,
+});
+window.__tofuRestartBundleReload = (bootId) => restartBundleReload.maybeReload(bootId);
 const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
   document,
   browserEvents: window,
@@ -853,6 +675,7 @@ const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
       'conn.backendOfflineElapsed', { t: duration },
     ),
     retryNow: () => t('conn.backendRetryNow'),
+    reloadPage: () => t('conn.reloadPage'),
     snooze: () => t('conn.backendSnooze'),
     restoredTitle: () => t('conn.backendRestored'),
     restoredDescription: () => t('conn.backendRestoredDesc'),
@@ -865,15 +688,26 @@ const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
 // scope to the typed monitor or duplicate its liveness state.
 const backendAvailabilityRestartScope = Object.freeze({
   begin: () => {
-    setBootSendBlocked('restart', true);
     backendAvailabilityMonitor.beginPlannedInterruption();
   },
+  // The old process keeps serving (and accepting sends) for the whole
+  // preparation window. Close the send gate only when the cutover actually
+  // removes it.
+  cutover: () => setBootSendBlocked('restart', true),
   end: (backendReachable) => {
     setBootSendBlocked('restart', false);
     backendAvailabilityMonitor.endPlannedInterruption(backendReachable);
   },
 });
 retainedCompositionLifecycle.add(subscribeBootReadiness(() => updateSendButton()));
+let _lastBackendAvailabilityPhase = backendAvailabilityMonitor.snapshot().phase;
+retainedCompositionLifecycle.add(backendAvailabilityMonitor.subscribe((phase) => {
+  const recovered = _lastBackendAvailabilityPhase !== 'online' && phase === 'online';
+  _lastBackendAvailabilityPhase = phase;
+  if (recovered && clearFailedI18nDomains()) {
+    _applyI18n();
+  }
+}));
 const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
   document,
   schedule: backendAvailabilitySchedule,
@@ -896,20 +730,33 @@ const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
     dismiss: () => t('conn.dismiss'),
   },
 });
-// A fence that begins after startup is first seen as a failed request.
-observeStorageUnavailable(() => { void storageAvailabilityMonitor.check(); });
+// A fence that begins after startup is first seen as a failed 503 request.
+// Surface the warning immediately (do not wait on liveness-only /api/health
+// which always returns ready:true while avoiding blocking on a fenced RPC).
+observeStorageUnavailable(() => { storageAvailabilityMonitor.reportUnavailable(); });
 retainedCompositionLifecycle.add(() => observeStorageUnavailable(null));
+// Confirmed-offline verdict gates the shared transport: while the monitor
+// owns its single health-probe loop, other callers fail fast locally instead
+// of each minting a browser connection-refused line. The monitor's recovery
+// callbacks refire the revalidation reads on reconnect.
+observeBackendUnavailable(
+  () => backendAvailabilityMonitor.snapshot().phase === 'offline',
+);
+retainedCompositionLifecycle.add(() => observeBackendUnavailable(null));
 retainedCompositionLifecycle.add(() => backendAvailabilityMonitor.destroy());
 retainedCompositionLifecycle.add(() => storageAvailabilityMonitor.destroy());
 
 /** @param {unknown} source */
 function _openImageFullscreen(source) {
-  imageViewerActions.openImageFullscreen(String(source ?? ''));
+  const src = String(source ?? '');
+  if (_imageViewerActions) { _imageViewerActions.openImageFullscreen(src); return; }
+  void _ensureImageViewerActions().then((ctrl) => ctrl.openImageFullscreen(src)).catch(() => {});
 }
 
 /** @param {Element|null} button */
 function _downloadGenImage(button) {
-  imageViewerActions.downloadGeneratedImage(button);
+  if (_imageViewerActions) { _imageViewerActions.downloadGeneratedImage(button); return; }
+  void _ensureImageViewerActions().then((ctrl) => ctrl.downloadGeneratedImage(button)).catch(() => {});
 }
 
 const sendPreparationOverlay = createSendPreparationOverlayController({
@@ -1024,7 +871,6 @@ const IconDot = statusDotIconHtml;
 // Temporary short alias consumed by retained presentation helpers. The
 // escaping policy itself remains module-private and typed.
 const _esc = escapeHtml;
-const _welcomePillsHtml = () => welcomePillsHtml(t);
 const moduleTranslate = t;
 const errorEnvelopePresentation = createErrorEnvelopePresentation({
   translate: t,
@@ -1069,43 +915,55 @@ const cookieCaptureConsentLifecycle = createLifecycleScope();
 cookieCaptureConsentLifecycle.listen(window, 'pagehide', (event) => {
   if (!event.persisted) cookieCaptureConsentLifecycle.destroy();
 });
-queueMicrotask(() => {
+// Post-paint lazy subscription for cookie-capture consent push prompts so boot pays zero bytes.
+const _startCookieCaptureConsent = () => {
   if (cookieCaptureConsentLifecycle.signal.aborted) return;
-  const controller = createCookieCaptureConsentController({
-    subscribe: (channel, taskId, handler) =>
-      pushSubscribe(channel, taskId, handler),
-    unsubscribe: (channel, taskId, handler) =>
-      pushUnsubscribe(channel, taskId, handler),
-    showToast: (message, kind) => showToast(message, kind),
-    translate: (key) => t(key),
-  });
-  cookieCaptureConsentLifecycle.add(() => controller.destroy());
-});
-// The saved-Flow picker is part of the startup toolbar, but the Studio and
-// Task Mode controller graphs are user-triggered. Keep only this small typed
-// presentation seam eager; frontend/src/features/orchestration.ts owns the
-// complete Orchestration registry and retained runtime.
-import {
-  createOrchestrationFlowCatalog,
-} from '../features/orchestration/flow-catalog';
-import {
-  installOrchestrationApiClient,
-  resolveOrchestrationApiClient,
-} from '../features/orchestration/api-client';
-import {
-  orchestrationFlowPickerDisplayName,
-  orchestrationFlowPickerIcon,
-  projectOrchestrationFlowPickerItems,
-  reconcileOrchestrationFlowSelection,
-  renderOrchestrationFlowCatalogNotice,
-  wireOrchestrationFlowPicker,
-} from '../features/orchestration/flow-picker';
+  void import('../core/cookie-capture-consent').then(({ createCookieCaptureConsentController }) => {
+    if (cookieCaptureConsentLifecycle.signal.aborted) return;
+    const controller = createCookieCaptureConsentController({
+      subscribe: (channel, taskId, handler) =>
+        pushSubscribe(channel, taskId, handler),
+      unsubscribe: (channel, taskId, handler) =>
+        pushUnsubscribe(channel, taskId, handler),
+      showToast: (message, kind) => showToast(message, kind),
+      translate: (key) => t(key),
+    });
+    cookieCaptureConsentLifecycle.add(() => controller.destroy());
+  }).catch(() => {});
+};
+if (typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(_startCookieCaptureConsent);
+} else {
+  queueMicrotask(_startCookieCaptureConsent);
+}
+// Demand-loaded saved-Flow picker & catalogue: zero first-paint bytes until
+// the user opens the Flow menu or resumes a conversation with a custom Flow.
+let _loadedOrchestrationFlowPicker = null;
+let _orchestrationFlowPickerPromise = null;
+function _ensureOrchestrationFlowPicker() {
+  if (_loadedOrchestrationFlowPicker) return Promise.resolve(_loadedOrchestrationFlowPicker);
+  if (!_orchestrationFlowPickerPromise) {
+    _orchestrationFlowPickerPromise = loadLazyFeature(
+      'orchestrationFlowPicker',
+      () => import('../features/orchestration/flow-picker-bundle'),
+    ).then((bundle) => {
+      _loadedOrchestrationFlowPicker = bundle;
+      if (typeof Api !== 'undefined') bundle.installOrchestrationApiClient(Api);
+      runtimeScope.resolveOrchestrationApiClient = bundle.resolveOrchestrationApiClient;
+      return bundle;
+    }).catch((error) => {
+      _orchestrationFlowPickerPromise = null;
+      throw error;
+    });
+  }
+  return _orchestrationFlowPickerPromise;
+}
 
 // Retained sections still use these lexical names while their DOM owners are
 // migrated. The policy and asset registries are typed, module-private, and
 // composed once; no compatibility name is published to `window`.
 const _detectBrand = detectModelBrand;
-const _brandSvg = brandIconHtml;
+const _brandSvg = lazyBrandIconHtml;
 // The one brand-resolution interface for every model surface: explicit
 // Creator identity wins, the registered-models catalog covers id-only
 // callers, and name-pattern detection remains as the fallback for ids the
@@ -1148,6 +1006,16 @@ const {
 // The ESM entry exposes only selected functions through TofuModules v3.
 runtimeScope.nativeVisibility = nativeVisibility;
 runtimeScope.BackendAvailabilityRestartScope = backendAvailabilityRestartScope;
+// Narrow offline predicate for the retained push section: while the monitor
+// holds a confirmed-offline verdict, push reconnect attempts only mint
+// browser-refused WebSocket lines. Recovery nudges pushConnect() after the
+// phase is already back online, so the gate cannot strand the socket.
+runtimeScope.BackendAvailabilityGate = Object.freeze({
+  isOffline: () => backendAvailabilityMonitor.snapshot().phase === 'offline',
+});
+retainedCompositionLifecycle.add(() => {
+  delete runtimeScope.BackendAvailabilityGate;
+});
 retainedCompositionLifecycle.add(() => {
   if (runtimeScope.BackendAvailabilityRestartScope ===
       backendAvailabilityRestartScope) {
@@ -1184,52 +1052,150 @@ const conversationWakeRecovery = createConversationWakeRecovery({
 });
 const _probeAllStuckStreamsOnWake = () => conversationWakeRecovery.probe();
 conversationWakeRecovery.start(window);
-const swarmPushRuntime = createSwarmPushRuntime({
+// Demand-loaded Swarm push & presentation overlay: ordinary non-swarm sessions
+// pay zero bytes for swarm-presentation-overlay.ts / swarm-agent-presentation.ts;
+// the first swarm push frame or swarm-bearing conversation loads and replays cleanly.
+let _swarmOverlayImpl = null;
+let _swarmOverlayPromise = null;
+let _swarmOverlayDestroyed = false;
+const _swarmOverlayPendingFrames = [];
+let _swarmOverlayProxyHandler = null;
 
-  translate: (key, vars) => t(key, vars),
-  notifyFailure: ({ conversationId, title, detail, hint }) => {
-    showToast('❌', escapeHtml(title), escapeHtml(detail), 10000, { convId: conversationId, hint });
-  },
-  findConversation: (conversationId) => (
-    conversations.find((item) => item?.id === conversationId) || null
-  ),
-  readTurnState: (conversationId) => (
-    runtimeScope.ConversationTurnStore
-      ?.ensureRuntimeStore?.(conversationId)?.getState?.() || null
-  ),
-  readOverlay: (conversationId, turnId) => (
-    runtimeScope.ConversationTransientTurns?.get?.(
-      conversationId, turnId,
-    ) || null
-  ),
-  upsertOverlay: (conversation, turn) => {
-    runtimeScope.ConversationTransientTurns?.upsert?.(conversation, turn);
-  },
-  removeOverlay: (conversation, turnId) => {
-    runtimeScope.ConversationTransientTurns?.remove?.(conversation, turnId);
-  },
-  hydrateConversation: (conversation) => {
-    const service = runtimeScope.ConversationTurnStore;
-    return service?.hydrateConversation
-      ? service.hydrateConversation(conversation) : null;
-  },
-  attachAutoContinue: (conversationId) => {
-    if (conversations.some((item) => item?.id === conversationId)) {
-      void refreshConversationRuntime(conversationId).catch(() => {});
+function _convHasSwarmCandidate(conv) {
+  if (!conv) return false;
+  const state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(conv.id);
+  if (!state?.turnsById) return false;
+  for (const turn of Object.values(state.turnsById)) {
+    const rounds = turn?.projection?.toolRounds;
+    if (!Array.isArray(rounds)) continue;
+    for (const r of rounds) {
+      if (r && (r.isSwarm || r._swarm || r._swarmKey || r._swarmRunId || r._swarmSnapshot
+          || r.toolName === 'spawn_agents' || r.toolName === 'spawn_swarm')) {
+        return true;
+      }
     }
+  }
+  return false;
+}
+
+function _ensureSwarmOverlayRuntime() {
+  if (_swarmOverlayDestroyed) return Promise.resolve(null);
+  if (_swarmOverlayImpl) return Promise.resolve(_swarmOverlayImpl);
+  if (!_swarmOverlayPromise) {
+    _swarmOverlayPromise = loadLazyFeature(
+      'swarmPresentationOverlay',
+      () => import('../conversation/application/swarm-presentation-overlay'),
+    ).then(({ createSwarmPushRuntime }) => {
+      if (_swarmOverlayDestroyed) return null;
+      if (_swarmOverlayProxyHandler && typeof pushUnsubscribe === 'function') {
+        pushUnsubscribe('swarm', '*', _swarmOverlayProxyHandler);
+        _swarmOverlayProxyHandler = null;
+      }
+      const instance = createSwarmPushRuntime({
+        translate: (key, vars) => t(key, vars),
+        notifyFailure: ({ conversationId, title, detail, hint }) => {
+          showToast('❌', escapeHtml(title), escapeHtml(detail), 10000, { convId: conversationId, hint });
+        },
+        findConversation: (conversationId) => (
+          conversations.find((item) => item?.id === conversationId) || null
+        ),
+        readTurnState: (conversationId) => (
+          runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId) || null
+        ),
+        readOverlay: (conversationId, turnId) => (
+          runtimeScope.ConversationTransientTurns?.get?.(
+            conversationId, turnId,
+          ) || null
+        ),
+        upsertOverlay: (conversation, turn) => {
+          runtimeScope.ConversationTransientTurns?.upsert?.(conversation, turn);
+        },
+        removeOverlay: (conversation, turnId) => {
+          runtimeScope.ConversationTransientTurns?.remove?.(conversation, turnId);
+        },
+        hydrateConversation: (conversation) => {
+          const service = runtimeScope.ConversationTurnStore;
+          return service?.hydrateConversation
+            ? service.hydrateConversation(conversation) : null;
+        },
+        attachAutoContinue: (conversationId) => {
+          if (conversations.some((item) => item?.id === conversationId)) {
+            void refreshConversationRuntime(conversationId).catch(() => {});
+          }
+        },
+        reducePhase: _handleSwarmPhase,
+        reduceAgent: _handleSwarmAgent,
+        debug: (message, detail) => { console.debug(message, detail); },
+        warn: (message, detail) => { console.warn(message, detail); },
+        subscribe: (handler) => { pushSubscribe('swarm', '*', handler); },
+        unsubscribe: (handler) => { pushUnsubscribe('swarm', '*', handler); },
+      });
+      _swarmOverlayImpl = instance;
+      runtimeScope.ConversationSwarmPresentation = instance.presentation;
+      instance.start();
+      const queued = _swarmOverlayPendingFrames.splice(0, _swarmOverlayPendingFrames.length);
+      for (const frame of queued) {
+        try { instance.handleFrame?.(frame); } catch (err) { console.warn('[SwarmOverlay] replay failed:', err); }
+      }
+      runtimeScope._refreshSwarmDock?.();
+      if (typeof activeConvId === 'string' && activeConvId) {
+        runtimeScope.requestAuthoritativeConversationRender?.(activeConvId, { forceScroll: false });
+      }
+      return instance;
+    }).catch((error) => {
+      _swarmOverlayPromise = null;
+      console.warn('[SwarmOverlay] lazy load failed:', error);
+      return null;
+    });
+  }
+  return _swarmOverlayPromise;
+}
+
+runtimeScope.ConversationSwarmPresentation = Object.freeze({
+  candidates(conv) {
+    if (_swarmOverlayImpl) return _swarmOverlayImpl.presentation.candidates(conv);
+    if (_convHasSwarmCandidate(conv)) void _ensureSwarmOverlayRuntime();
+    return [];
   },
-  reducePhase: _handleSwarmPhase,
-  reduceAgent: _handleSwarmAgent,
-  debug: (message, detail) => { console.debug(message, detail); },
-  warn: (message, detail) => { console.warn(message, detail); },
-  subscribe: (handler) => { pushSubscribe('swarm', '*', handler); },
-  unsubscribe: (handler) => { pushUnsubscribe('swarm', '*', handler); },
+  overlaidTurnIds(state) {
+    return _swarmOverlayImpl ? _swarmOverlayImpl.presentation.overlaidTurnIds(state) : [];
+  },
+  compose(conv, state, transientState) {
+    if (_swarmOverlayImpl) return _swarmOverlayImpl.presentation.compose(conv, state, transientState);
+    if (_convHasSwarmCandidate(conv)) void _ensureSwarmOverlayRuntime();
+    return transientState;
+  },
+  applySnapshot(conv, turnId, roundIdentity, snapshot) {
+    if (_swarmOverlayImpl) return _swarmOverlayImpl.presentation.applySnapshot(conv, turnId, roundIdentity, snapshot);
+    void _ensureSwarmOverlayRuntime().then((inst) => inst?.presentation?.applySnapshot?.(conv, turnId, roundIdentity, snapshot));
+    return false;
+  },
+  clearConversation(convId) {
+    _swarmOverlayImpl?.presentation?.clearConversation?.(convId);
+  },
 });
-runtimeScope.ConversationSwarmPresentation = swarmPushRuntime.presentation;
 window.addEventListener('pagehide', (event) => {
-  if (!event.persisted) swarmPushRuntime.destroy();
+  if (!event.persisted) {
+    _swarmOverlayDestroyed = true;
+    if (_swarmOverlayProxyHandler && typeof pushUnsubscribe === 'function') {
+      pushUnsubscribe('swarm', '*', _swarmOverlayProxyHandler);
+      _swarmOverlayProxyHandler = null;
+    }
+    _swarmOverlayImpl?.destroy();
+  }
 });
-queueMicrotask(swarmPushRuntime.start);
+queueMicrotask(() => {
+  if (_swarmOverlayDestroyed || _swarmOverlayImpl || typeof pushSubscribe !== 'function') return;
+  _swarmOverlayProxyHandler = (frame) => {
+    if (_swarmOverlayImpl) {
+      _swarmOverlayImpl.handleFrame?.(frame);
+      return;
+    }
+    if (_swarmOverlayPendingFrames.length < 256) _swarmOverlayPendingFrames.push(frame);
+    void _ensureSwarmOverlayRuntime();
+  };
+  pushSubscribe('swarm', '*', _swarmOverlayProxyHandler);
+});
 const conversationStartup = createConversationStartup({
   loadConversationCatalog,
   loadFolders,
@@ -1257,42 +1223,51 @@ const conversationStartup = createConversationStartup({
   },
 });
 const initActiveTasks = () => conversationStartup.initialize();
-/* Restart batch-resume prompt (pending-resume.ts owns the policy; this is the
- * retained bridge): after a server stop interrupted in-flight generations,
- * offer one dialog to resume them instead of per-conversation "继续" clicks.
- * Copy resolves through literal t('…') keys so check_i18n_usage sees them. */
-const pendingResumePrompter = createPendingResumePrompter({
-  loadPending: async () => {
-    const data = await Api.conversations.pendingResume();
-    return data && typeof data === 'object' ? data : null;
-  },
-  dismiss: (conversationIds) => (
-    Api.conversations.dismissPendingResume(conversationIds)
-  ),
-  showChoice: (config) => showChoice(config),
-  resumeConversation: (conversationId) => (
-    _resumeInterruptedConversationById(conversationId)
-  ),
-  openConversation: (conversationId) => {
-    if (typeof loadConversation === 'function') loadConversation(conversationId);
-  },
-  notify: (message) => {
-    if (typeof showToast === 'function') showToast(message, 'success');
-  },
-  copy: {
-    title: () => t('pendingResume.title'),
-    message: (count) => t('pendingResume.message', { count }),
-    resumeAll: (count) => t('pendingResume.resumeAll', { count }),
-    later: () => t('pendingResume.later'),
-    resumedToast: (count) => t('pendingResume.resumedToast', { count }),
-    conversationLabel: (conversation) => (
-      String(conversation?.title || '').trim() || t('toast.untitledConv')
-    ),
-  },
-  warn: (message, error) => { console.warn(message, error); },
-});
+/* Restart batch-resume prompt (pending-resume.ts owns the policy; loaded lazily
+ * only when maybeShow() runs after boot, paying zero initial bundle bytes). */
+let _pendingResumePrompterPromise = null;
+function _ensurePendingResumePrompter() {
+  if (!_pendingResumePrompterPromise) {
+    _pendingResumePrompterPromise = loadPendingResumeModule().then(({ createPendingResumePrompter }) => (
+      createPendingResumePrompter({
+        loadPending: async () => {
+          const data = await Api.conversations.pendingResume();
+          return data && typeof data === 'object' ? data : null;
+        },
+        dismiss: (conversationIds) => (
+          Api.conversations.dismissPendingResume(conversationIds)
+        ),
+        showChoice: (config) => showChoice(config),
+        resumeConversation: (conversationId) => (
+          _resumeInterruptedConversationById(conversationId)
+        ),
+        openConversation: (conversationId) => {
+          if (typeof loadConversation === 'function') loadConversation(conversationId);
+        },
+        notify: (message) => {
+          if (typeof showToast === 'function') showToast(message, 'success');
+        },
+        copy: {
+          title: () => t('pendingResume.title'),
+          message: (count) => t('pendingResume.message', { count }),
+          resumeAll: (count) => t('pendingResume.resumeAll', { count }),
+          later: () => t('pendingResume.later'),
+          resumedToast: (count) => t('pendingResume.resumedToast', { count }),
+          conversationLabel: (conversation) => (
+            String(conversation?.title || '').trim() || t('toast.untitledConv')
+          ),
+        },
+        warn: (message, error) => { console.warn(message, error); },
+      })
+    )).catch((error) => {
+      _pendingResumePrompterPromise = null;
+      throw error;
+    });
+  }
+  return _pendingResumePrompterPromise;
+}
 runtimeScope.PendingResume = Object.freeze({
-  maybeShow: () => pendingResumePrompter.maybeShow(),
+  maybeShow: () => _ensurePendingResumePrompter().then((prompter) => prompter.maybeShow()),
 });
 const modelCapabilityTaxonomy = createModelCapabilityTaxonomy();
 const {
@@ -1380,6 +1355,22 @@ const _frameIsOurs = (frameOwnerId) => frameBelongsToOwner(
   frameOwnerId,
 );
 runtimeScope._frameIsOurs = _frameIsOurs;
+
+/** True while the full-viewport `#/world` office hides classic chat chrome
+ *  (no docked chat open). Used to defer hidden classic sidebar/presence/voice
+ *  and conversation-restore network work until the user actually enters chat. */
+function _worldHidesClassicChrome() {
+  if (typeof document === 'undefined') return false;
+  if (document.body?.dataset?.conversationDock === 'chat') return false;
+  const ws = document.body?.dataset?.workspace;
+  if (ws) return ws === 'world';
+  if (document.documentElement?.dataset?.landing === 'world') return true;
+  const hash = typeof location === 'object' && typeof location.hash === 'string'
+    ? location.hash
+    : '';
+  return hash === '#/world' || hash.startsWith('#/world/');
+}
+runtimeScope._worldHidesClassicChrome = _worldHidesClassicChrome;
 
 let katex;
 let html2canvas;

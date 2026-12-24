@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { ProjectDispatchHistoryRow } from '../../api/project-dispatch.generated';
 import { openQuestions } from './attention';
 import { deskDocuments, personName, projectOffice, trophiesOf, type PersonLabels } from './model';
 import {
@@ -67,6 +68,15 @@ describe('office projection on recorded live shapes', () => {
     expect(office.people.get(REPORTER)?.state).toBe('waiting');
     const running = projectOffice(NOW, [tofu({ team: teamPage(reporterBusy), assignments: [assignmentRunning] })], labels);
     expect(running.people.get(REPORTER)?.state).toBe('working');
+  });
+
+  it('drops revoked non-running assignments so revoked workers do not ghost as waiting', () => {
+    const revokedRunning = { ...assignmentRunning, revoked: true };
+    const idleRevoked = projectOffice(NOW, [tofu({ team: teamPage(reporterIdle), assignments: [revokedRunning] })], labels);
+    expect(idleRevoked.people.has(REPORTER)).toBe(false);
+    // If runtime still actively runs the attempt, keep showing them as working until execution stops.
+    const liveRevoked = projectOffice(NOW, [tofu({ team: teamPage(reporterBusy), assignments: [revokedRunning] })], labels);
+    expect(liveRevoked.people.get(REPORTER)?.state).toBe('working');
   });
 
   it('names people by recognizable roles and task tags, never by conversation id', () => {
@@ -146,5 +156,60 @@ describe('office projection on recorded live shapes', () => {
       ref: { source: 'lead-report', conversationId: LEAD, turnId: reportProgress.latest!.turnId, reportKind: 'progress' } });
     const [delivery] = deskDocuments([tofu({ reports: reportDelivery })]);
     expect(delivery.kind).toBe('deliverable');
+  });
+
+  it('collects unreviewed failed workers onto the room Incident Board without occupying live desks', () => {
+    const failedAssignment: ProjectDispatchHistoryRow = {
+      ...assignmentRunning,
+      assignmentId: 'asgn-failed-1',
+      delivery: { ...assignmentRunning.delivery!, status: 'failed' },
+      execution: {
+        ...assignmentRunning.execution!,
+        status: 'failed',
+        result: { errorSummary: 'Provider quota exhausted (429)\nstack trace omitted' },
+      },
+      review: null,
+      revoked: false,
+    };
+    const office = projectOffice(NOW, [tofu({
+      team: teamPage(memberRunning, reporterIdle),
+      assignments: [assignmentOtherRunning, failedAssignment],
+    })], labels);
+    // Historical / unreviewed failed workers never take live desk seats.
+    expect(office.people.has(REPORTER)).toBe(false);
+    expect(office.teams[0].failedWorkers).toBe(1);
+    expect(office.teams[0].failedIncidents).toMatchObject([{
+      id: REPORTER,
+      name: 'XUECHENG-DELETE-1',
+      errorSummary: 'Provider quota exhausted (429)',
+      assignmentId: 'asgn-failed-1',
+      turnId: assignmentRunning.execution!.turnId,
+      resultRevision: assignmentRunning.execution!.resultRevision,
+    }]);
+    expect(office.teams[0].routine).toBe(1);
+
+    // Once reviewed or revoked, the failed incident clears from the Incident Board too.
+    const reviewed = { ...failedAssignment, review: assignmentReported.review };
+    const revoked = { ...failedAssignment, revoked: true };
+    const afterReview = projectOffice(NOW, [tofu({ team: teamPage(reporterIdle), assignments: [reviewed] })], labels);
+    const afterRevoke = projectOffice(NOW, [tofu({ team: teamPage(reporterIdle), assignments: [revoked] })], labels);
+    expect(afterReview.teams[0].failedWorkers).toBeUndefined();
+    expect(afterReview.teams[0].failedIncidents).toBeUndefined();
+    expect(afterRevoke.teams[0].failedWorkers).toBeUndefined();
+    expect(afterRevoke.teams[0].failedIncidents).toBeUndefined();
+  });
+
+  it('surfaces richer lead emphasis for jammed queues, dirty checkouts, failed workers, and human gates', () => {
+    const calmBase = { progress: { ...tofu().progress!, commitments: [] }, reports: { ...reportProgress, unread: false }, questions: [] };
+    const dirtyOffice = projectOffice(NOW, [tofu({ ...calmBase, dirtyCheckout: true })], labels);
+    expect(dirtyOffice.people.get(LEAD)?.emphasis).toBe('exception');
+    expect(dirtyOffice.teams[0].dirtyCheckout).toBe(true);
+
+    const jammedOffice = projectOffice(NOW, [tofu({ ...calmBase, queueDepth: 150, leadPhase: 'queue_jammed' })], labels);
+    expect(jammedOffice.people.get(LEAD)?.emphasis).toBe('exception');
+    expect(jammedOffice.teams[0].queueDepth).toBe(150);
+
+    const gateOffice = projectOffice(NOW, [tofu({ ...calmBase, leadPhase: 'waiting_human_gate' })], labels);
+    expect(gateOffice.people.get(LEAD)?.emphasis).toBe('decision');
   });
 });

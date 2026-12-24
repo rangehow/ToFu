@@ -1,3 +1,5 @@
+import { safeLocaleDateTime, safeLocaleTime } from '../../core/format';
+
 /** Small DOM builders for the Devices feature; text is always set as text, never parsed as HTML. */
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K, className = '', text = '',
@@ -18,10 +20,27 @@ export function svg<K extends keyof SVGElementTagNameMap>(
 }
 
 export function clockTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString(document.documentElement.lang || undefined,
+  return safeLocaleTime(ms, '', document.documentElement.lang || undefined,
     { hour: '2-digit', minute: '2-digit' });
 }
 
 export function fullTime(ms: number): string {
-  return new Date(ms).toLocaleString(document.documentElement.lang || undefined);
+  return safeLocaleDateTime(ms, '', document.documentElement.lang || undefined);
+}
+
+export function usageMeter(label: string, value: string, pct: number): HTMLElement {
+  const meter = el('div', 'rh-meter-block');
+  const head = el('div', 'rh-meter-block__head');
+  head.append(el('span', '', label), el('strong', '', value));
+  const track = el('div', 'rh-meter');
+  track.setAttribute('role', 'progressbar');
+  track.setAttribute('aria-label', label);
+  track.setAttribute('aria-valuenow', String(pct));
+  track.setAttribute('aria-valuemin', '0');
+  track.setAttribute('aria-valuemax', '100');
+  const fill = el('div', pct >= 85 ? 'rh-meter__fill rh-meter__fill--warn' : 'rh-meter__fill');
+  fill.style.width = `${pct}%`;
+  track.append(fill);
+  meter.append(head, track);
+  return meter;
 }

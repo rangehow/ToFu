@@ -11,14 +11,15 @@ use crate::receipt::ExecutionOutcome;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Deployed desktop command names (lib/tasks_pkg/handlers/project.py
+/// Deployed desktop command names (packages/tofu-core-rs/src/engine/tools
 /// `_REMOTE_CMD_MAP`). Changing one here without changing the node is a
 /// contract break, not a refactor.
 pub fn command_name(operation: WorkspaceOperation) -> &'static str {
     match operation {
         WorkspaceOperation::ListDir => "project_list_dir",
         WorkspaceOperation::ReadFiles => "project_read_files",
-        WorkspaceOperation::Search | WorkspaceOperation::Find => "project_grep_search",
+        WorkspaceOperation::Search => "project_grep_search",
+        WorkspaceOperation::Find => "project_find_files",
         WorkspaceOperation::WriteFile => "project_write_file",
         WorkspaceOperation::ApplyDiff => "project_apply_diff",
         WorkspaceOperation::EditFile => "project_edit_file",
@@ -104,7 +105,7 @@ mod tests {
             (WorkspaceOperation::ListDir, "project_list_dir"),
             (WorkspaceOperation::ReadFiles, "project_read_files"),
             (WorkspaceOperation::Search, "project_grep_search"),
-            (WorkspaceOperation::Find, "project_grep_search"),
+            (WorkspaceOperation::Find, "project_find_files"),
             (WorkspaceOperation::WriteFile, "project_write_file"),
             (WorkspaceOperation::ApplyDiff, "project_apply_diff"),
             (WorkspaceOperation::EditFile, "project_edit_file"),

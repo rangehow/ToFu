@@ -4,7 +4,16 @@ lifecycles, and the rules for extending the browser application. Boot status use
 
 Task-time reads follow visible demand and explicit invalidation: forced paints amplified unchanged reads; paint force now preserves settled reads while server wake hints refresh them. A throttle was rejected because it still amplifies requests and delays updates. The machine-readable ownership and shrinking-debt authority is
 `contracts/frontend_conversation_architecture_v1.json`. The one-hop map for
-conversation browser work is `frontend/src/conversation/README.md`. Update status cards use component-scoped `--space-4` sibling spacing in `02-update-shell.css`: the local-code restart notice and release verdict remain separate without global badge margins; `tests/visual/test_visual_update_spacing.py` verifies all themes and narrow layouts.
+conversation browser work is `frontend/src/conversation/README.md`. Update status cards use component-scoped `--space-4` sibling spacing in `02-update-shell.css`: the local-code restart notice and release verdict remain separate without global badge margins; the owning crate's test suite verifies all themes and narrow layouts.
+
+## First-screen bootstrap aggregation & Day-1 onboarding
+
+**Problem:** Cold page loads previously issued 7 chained/parallel HTTP round-trips (`users/me`, `users/me/ui-language`, `server-config`, `model-routing`, `folders`, `conversations?meta=1`, `conversations/pending-resume`), compounding latency on mobile and Remote Access tunnels. Meanwhile, the first-run onboarding wizard only exposed raw API keys and Claude/Codex OAuth, rejecting keyless local servers and omitting Google Gemini and free model pools.
+
+**Decision:**
+1. `packages/tofu-front-rs/host/src/routes/bootstrap.rs` serves read-only conditional `GET /api/v4/bootstrap`, executing the existing single-authority domain read handlers concurrently via `tokio::join!` and returning `ETag`/`304` while keeping every legacy endpoint 100% compatible.
+2. `frontend/src/core/bootstrap-hydration.ts` + `frontend/src/api/endpoint-registry/bootstrap.ts` start one single-flight bootstrap request in `frontend/src/runtime/sections/api.js`. Each cold-boot facade (`users`, `server-config`, `model-routing`, `folders`, `conversations`) consumes its section at most once during cold boot and falls back transparently to its dedicated endpoint on refreshes or errors.
+3. `frontend/src/surfaces/onboarding/` adds **Google Gemini** (official Antigravity OAuth + zero-install Google AI Studio Free Tier key unlocking chat and all 4 media modalities) and **Local & Free Pools** (one-click auto-probe for OpenCode Free, Ollama, and LM Studio via `GET /api/v4/resources/hub/discover` with keyless loopback credential handling and `tofu.credential-secret/v1` secret envelopes).
 
 ## Declarative lit-html surfaces & LLM-debuggable provenance
 
@@ -44,7 +53,7 @@ and bring `frontend/src/main.ts` down to ~601.5 KiB gzip (26.5 KiB headroom
 below the 628 KiB strict ceiling). `diag_collect.js` deliberately stays eager as
 the wedged Android WebView rollback collector. Shell landmarks in `index.html`
 also carry `data-surface` / `data-surface-owner` attributes so
-`designs/ui-lab/audit.py` can map any visual finding directly back to its owning
+designs/ui-lab/ (retired to git history) can map any visual finding directly back to its owning
 source file.
 
 **Alternatives rejected:** Adopting React/Vue/Svelte would duplicate build
@@ -62,9 +71,12 @@ subsystems (`onboarding`, `log-clean`, `artifacts`, `cost-popover`,
 Problem: optional pages depended on deleted classic API/vendor assets and
 implicit global initialization. Decision: `frontend/authoring-inputs.json`
 declares host entries once for Vite, publication and server rendering.
+Its authoring digest covers bundle inputs only: test and spec sources
+(`*.test.*`, `*.spec.*`) under `frontend/src` are excluded because Vite never
+imports them, so test-only commits do not force a full graph rebuild.
 `plugin.ts` loads shared fonts and hands `PluginHostV1` ports to the same-mount
-module declared by the page. `plugins/ports.ts` composes the existing endpoint
-registry/transport and locked Markdown parser/sanitizer; `plugins/page.ts`
+module declared by the page. `plugins/` composes the existing endpoint
+registry/transport and locked Markdown parser/sanitizer; `plugins/`
 awaits `mount(host)` and exposes loading, ready and visible failure states.
 The async `tofu_plugin_assets()` Jinja helper uses the existing manifest owner.
 Trading binds these ports before its feature modules and initialization run.
@@ -122,9 +134,56 @@ location-specific graph into a delivery. Task capture also restores
 enter a task delta at all; the receiving checkout rebuilds the graph after the
 source change lands.
 
+Nothing under `static/vite` is tracked, including `manifest.json`: the manifest
+is published by `scripts/vite_asset_publication.mjs` from a build, and the
+serving host reads it from disk (`packages/tofu-front-rs/host/src/lib.rs`),
+never from Git. A checkout that needs to serve therefore builds once with
+`npm run build:frontend` (or `tofu ctl prepare-frontend`, which validates the
+published graph and rebuilds it when stale); without that step the graph is
+absent, not stale.
+
 ## Background agent dock
 
 **Problem:** composer popovers obscured agent execution evidence.
+
+## Objective Proof-of-Work & Verification Receipt UI (2026-12-23)
+
+**Problem:** Completed agent turns automatically fold reasoning, interim narration, and tool panels, leaving the reader looking at prose with no immediate objective proof that files were actually inspected, edited cleanly, or verified with a passing build/test command — while default fallback thinking depth sat at `medium` rather than CLI-grade `high`.
+
+**Decision:**
+- Add pure, `WeakMap`-memoized `frontend/src/conversation/presentation/turn-verification-receipt.ts` (`summarizeTurnVerification`) deriving an unforgeable `TurnVerificationReceipt` (`verified` | `failed` | `unverified` | `inspected`) strictly from observed Turn tool rounds, exit codes, post-edit command ordering, `file-changes`, and route/fallback metadata (zero extra API calls, zero storage writes, `null` for plain prose chat).
+- Surface the objective verdict in three coordinated places without mutating `ToolPanelSummary` or shifting block indices:
+  1. Settled `.conversation-tool-panel__verdict` pill in `frontend/src/conversation/ui/surface-design-core.ts` (wired by `surface-turn-renderer.ts`) so the collapsed Execution Sheet header immediately shows `Verified · <cmd>`, `Unverified edits`, `Check failed`, or `Grounded`.
+  2. `.fc-verify-badge` and 1-click `.fc-verify-btn` (`data-conversation-action="verify-turn-edits"`, pre-filling `#userInput` via the shared `prefillWorkUnitComposer` port in `conversation_turn_store.js` with a targeted verification prompt naming the edited files) in `frontend/src/conversation/ui/renderers/change-receipt-blocks.ts`.
+  3. Compact `.finish-tag.verify-*` receipt badge in `frontend/src/conversation/ui/renderers/turn-chrome.ts` and `frontend/src/runtime/sections/ui/finish_info.js`.
+- Restore pure-filesystem zero-subprocess `gitBranch` / `gitBranches` probing on `/api/v4/project/status` and project-workspace mutations (`packages/tofu-front-rs/host/src/routes/project_workspace.rs`, handling normal `.git/HEAD`, detached HEAD, and linked worktree `gitdir:` pointers) and render a compact monospace `.project-branch-badge` inside `#projectBar` (`frontend/src/features/conversation-bar/project-context.ts`, `frontend/src/runtime/sections/project_state.js`, `25-conversation-bar.css`) alongside the attached workspace name so users immediately see the active branch like a CLI prompt, while simultaneously feeding `convDock` and `info-rail.js`.
+- Raise fallback `defaultThinkingDepth` / `displayThinkingDepth` from `medium` to `high` (`frontend/src/runtime/sections/core/cost.js`, `frontend/src/features/thinking-depth-policy.ts`) so reasoning-capable models match CLI depth expectations out of the box when no explicit depth is stored.
+
+**Alternatives rejected:** Keeping the tool panel expanded on every completed turn (breaks settled-turn reading focus and existing `grouped-turn-layout` tests); auto-sending a follow-up turn on clicking `Verify` without letting the owner inspect the command (violates explicit user control); spawning `git rev-parse` subprocesses on every `/api/v4/project/status` poll (unnecessary fork latency when `.git/HEAD` is a single file read); inventing a parallel backend verification store (duplicates authoritative Turn tool-round records). Tests: `frontend/src/conversation/presentation/turn-verification-receipt.test.ts`, `frontend/src/conversation/ui/turn-verification-surface.test.ts`, `tests/project_location.test.cjs`, and `packages/tofu-front-rs/host/src/routes/project_workspace.rs` (`probe_git_branch_reads_branch_detached_worktree_and_snapshot_fields`).
+
+## Conversation Context & Execution Dock (`conversation-dock`)
+
+**Problem:** The right-hand conversation sidebar disappeared in production due to four compounding faults:
+1. `packages/tofu-front-rs/host/src/routes/conversations_ext/turn_submit.rs` allowlisted `ctx`/`_ctx` in validation but never extracted or wrote `contextSnapshot` into `input_projection`, leaving persisted user turns without snapshots so every `.turn-ctx` rail hid itself (`data-turn-context-rail="absent"` or `"pending"`) and `backgroundAgentContextHost()` returned `null`.
+2. `@container chatpane (min-width: 1056px)` silently hid the per-turn rail on 1440 px desktop viewports whenever the 376 px `.sidebar.has-rail` project rail was visible (`1440 - 376 - 15 = 1049 px < 1056 px`).
+3. Context telemetry, todos, background agents/commands, Studio deliverables, published artifacts, workspace roots, citations, and the Request Inspector were fragmented across five separate UI surfaces with no topbar right-dock toggle or keyboard shortcut.
+
+**Decision:**
+- Fix `turn_submit.rs` to normalize and persist `ctx` / `_ctx` / `contextSnapshot` into `input_projection["contextSnapshot"]` on every turn submission.
+- Introduce a single lazy-loaded declarative `lit-html` surface (`frontend/src/surfaces/conversation-dock/{types,projection,view,index,surface.css}`) mounted on `#convDock` with an always-present topbar toggle (`#convDockToggleBtn`, shortcut `⌘\`) and drag/keyboard width resizing (`280–480 px`, persisted in `localStorage`).
+- Reuse every existing projection authority rather than creating parallel polling loops or duplicate state: `normalizeTokenUsage` + authoritative `turn.projection.{usage,cost}` (USD & CNY + cache hit/savings), `contextUsageSummary()` + manual compaction/history, `normalizeTurnContextChecklist`, `agentDockProjection` + `background-activity.js` commands, `_cinemaDirectorController` studio snapshot (Slide Studio / Video Theater / downloads), `Artifacts` conversation files, `turn.projection.fileChanges`, `projectState` roots/branches, extracted citations/`convRefs`, and one-click Request Inspector launch.
+- Load the dock dynamically via `import('./surfaces/conversation-dock')` in `application.ts` so `main.ts` stays well under `BUILD_MAIN_MAX_KIB` (628 KiB) and `static/styles.css` receives only the minimal shell placement/toggle rules in `39-shell-polish.css`. On wide screens (`>= 1100 px`) the dock docks beside `.chat-wrapper` and suppresses the legacy inline `.turn-ctx` track to prevent double columns; on narrower screens and World docked chat it opens as an overlay drawer without squeezing the reading column; when `body.ri-open` is active it yields cleanly to the Trace Inspector.
+
+**Alternatives considered:** Patching only the `1056 px` container breakpoint kept telemetry, deliverables, artifacts, and Inspector fragmented and offered no discoverable toggle; importing the dock statically in `main.ts` would have pulled `lit-html` into the startup entry and breached the 628 KiB gzip budget; adding independent `/api` polls inside the dock would have duplicated traffic and violated Principle 4.
+
+### Background agent dock (retained inline fallback)
+
+In `swarm-agent-presentation.ts`, updates to the same tool call reuse its
+position when overlapping windows merge. Replacing a position along with its
+contents lost the first shared occurrence and inflated the omitted count.
+The newest contiguous suffix is measured from the end, including array
+punctuation and escaped UTF-16 units, so each candidate is encoded once.
+
 **Decision:** `agent-sidebar-dock.ts` renders conversation-level background activity inside
 the current main round input's existing information column, below model/tools/workspace.
 Round inputs are the user-role Turns the round directory counts (human, critic and
@@ -216,7 +275,7 @@ Another poller, fabricated full transcripts and per-message activity chrome dupl
 Surface commits and the rail track pass (info-rail.js) remount the section into the rail's
 sticky card from the same snapshot without reads.
 Specs: `agent-sidebar-dock.test.ts`, `agent-sidebar-dock-projection.test.ts` and
-`tests/visual/test_visual_agent_sidebar_dock.py`.
+the owning crate's test suite.
 
 ## Folder configuration and workspace defaults
 
@@ -240,10 +299,24 @@ Rejected: copying legacy modal DOM would lose native focus/lifecycle ownership;
 truncating stored paths would lose directory identity; disclosure-gated recents
 hid the primary pick surface behind an extra click.
 
-Browser specification: `tests/visual/test_visual_folder_settings.py` covers
+Browser specification: the owning crate's test suite covers
 three themes, Chinese/English, long paths, 390px layout, native focus/Escape,
 name-only creation and directory selection using the existing local HTTP fixture.
-API/store journeys remain in `tests/e2e/test_folder_settings.py`.
+API/store journeys remain in the owning crate's test suite.
+
+Saving a display name or color for a linked folder sends the current project
+roots and read-only selections with `expectedRevision`. The Rust folder owner
+compares that snapshot with the stored links under the folder update lock, then
+saves the metadata and advances the revision. This leaves the stored links
+intact and keeps project provisioning tied to changes to the project roots.
+The `storage_backed_route::folder_metadata` tests cover saving and reopening
+the linked folder with SQLite or TofuDB selected.
+
+Creating a folder with one existing project uses the selected storage
+authority's owner-scoped Project Router binding. The binding must still
+resolve to an available Router for that same path. The normal folder creation
+receipt stores the linked root and its read-only selection. The same tests
+verify the saved links after restart and the preserved Router revision.
 
 ### Shared server-folder browser
 
@@ -273,7 +346,7 @@ active conversation's project apply path); two controllers sharing only CSS
 (they drift); HTML-string rows with global actions (not reusable by typed
 dialogs and they force runtime action exports).
 Specs: `folder-browser.test.ts`, `folder-settings.test.ts`,
-`tests/frontend/test_frontend_project_folder_browser_bridge.py`.
+the owning crate's test suite.
 
 ### Shared workspace rail
 
@@ -302,7 +375,7 @@ Rejected: giving the folder editor's own renderer the Co-Pilot classes (two
 controllers drift again); opening the Co-Pilot modal for folder defaults
 (couples sidebar defaults to the active conversation's apply path).
 Specs: `workspace-rail.test.ts`, `folder-settings.test.ts`,
-`tests/frontend/test_frontend_project_folder_browser_bridge.py`.
+the owning crate's test suite.
 
 
 **Problem:** repeated outlined project cards overwhelmed navigation, and only
@@ -316,7 +389,7 @@ slots; compact rails retain icon-only navigation and context access. Zero
 counts remain omitted by the existing renderer. **Rejected:** badge pills imply
 unread urgency; permanently separate desktop menu columns waste name space;
 hiding touch menus excludes discoverable configuration access.
-Spec: `tests/visual/test_visual_project_rail_list.py`.
+Spec: the owning crate's test suite.
 
 Rail colors consume theme surfaces and primary/secondary text tokens, never the
 legacy beige gradient or brown/amber text overrides. Selection uses weight,
@@ -389,8 +462,8 @@ phase-keying the outer shell destroys focused code; showing raw measurements in
 the summary makes pure computation look like failure; rewriting stored rounds to
 drop the stale edge mutates durable user state for a presentation concern.
 Specs: `program-execution-card.test.ts`, tool-group contracts,
-`tests/visual/test_visual_program_execution_surfaces.py` and
-`tests/visual/test_visual_tool_artifact_readability.py` (real Chromium).
+the owning crate's test suite and
+the owning crate's test suite (real Chromium).
 
 ## Composer recent models
 
@@ -408,20 +481,20 @@ introduced. **Alternatives rejected:** a page-load snapshot is stale; reading li
 composer config after asynchronous send acceptance can record a different
 conversation's model; server synchronization is a separate cross-device feature,
 not another authority for this browser preference. Specs: `tests/model_picker.test.cjs`
-and `tests/model_routing/test_recent_models_browser.py`; full-app integration
-also lives in `test_model_picker_startup_browser.py`.
+and the owning crate's test suite; full-app integration
+also lives in `test_model_picker_startup_browser`.
 
 ## Shared agent machine-token sanitation
 
 Problem: historical virtual-user settlement comparison copied the Python token
-regex grammar into the browser. Decision: `scripts/gen_agent_machine_tokens.py`
-reads the registry in `lib/agent_verdict/_handoff.py` through selected AST
+regex grammar into the browser. Decision: `scripts/`
+reads the registry in packages/tofu-core-rs/src/engine through selected AST
 declarations (no application import), generating the TypeScript sanitizer and
 native Rust pattern constants. Unicode digit, whitespace and case-fold semantics
 are translated mechanically; unchanged text retains its exact outer whitespace.
 `npm run generate:agent-machine-tokens` regenerates both outputs;
 `npm run check:agent-machine-tokens` is part of the frontend drift gate.
-`tests/agent_verdict/test_generated_machine_tokens.py` compares the real Python
+the owning crate's test suite compares the real Python
 strip function with bundled generated TypeScript. Hand-maintained browser/native
 regex copies were rejected because protocol additions would silently drift.
 
@@ -432,7 +505,7 @@ Problem: independently maintained artifact files and export CDN literals can
 keep an older renderer after the application dependency is upgraded. Decision:
 `scripts/frontend_vendor_assets.mjs` validates the installed lockfile version,
 captures its renderer, stylesheet and complete referenced font closure, then
-generates the static delivery files and `lib/http_transport/generated_frontend_vendor.py`.
+generates the static delivery files and `packages/tofu-front-rs/host/src/routes/http_client.rs`.
 The artifact adapter is authored in `frontend/src/artifacts/`; its static copy
 is generated. Report exports consume the generated versioned CDN URLs and
 SHA-384 integrity values. They still require CDN access or a browser cache.
@@ -440,20 +513,20 @@ SHA-384 integrity values. They still require CDN access or a browser cache.
 `npm run generate:vendor` updates declared outputs; the frontend gate and direct
 build both reject drift. Generation preflights inputs, atomically replaces each
 changed file, publishes metadata last and leaves unowned files alone.
-`lib/http_transport/frontend_vendor.py` gives diagnostics exact byte verification without a
+`packages/tofu-front-rs/host/src/routes/http_client.rs` gives diagnostics exact byte verification without a
 Node installation. Size thresholds and separate manually pinned versions were
 rejected because neither proves that the tested dependency is the one served.
 DOMPurify is a runtime dependency because `vendor-runtime.ts` bundles it into
 the application. The artifact/export CSP and opaque-origin sandbox remain the
 delivery boundary; dependencies do not gain access to application state.
 
-Public font responses in `lib/static_serving.py` include anonymous CORS headers
+Public font responses in packages/tofu-front-rs/host/src/static_http.rs include anonymous CORS headers
 on full, range and conditional responses. Opaque artifact origins need that
 permission to use fonts; allowing same-origin frames or relaxing script CSP
 would unnecessarily expose application state. Other static assets do not gain
 this header.
 
-Report Markdown math belongs to `lib/paper/report_markup.py`. Its preprocessor
+Report Markdown math belongs to `packages/tofu-paper/`. Its preprocessor
 runs after whitespace normalization and fenced-code extraction, before HTML
 block parsing, and uses Python-Markdown's own HTML stash. The previous external
 control-character placeholders were erased during normalization and leaked as
@@ -486,7 +559,7 @@ frontend/src/styles/{application,settings} + manifests
        static/{styles,settings}.css (generated)
 
 frontend/src/i18n/locales/{zh,en}.json (authored sources)
-                    │ translate_i18n_locales.py (LLM translate → review → validate)
+                    │ translate_i18n_locales (LLM translate → review → validate)
                     ▼
 frontend/src/i18n/locales/{ja,ko,fr,de,ru}.json (derived) + languages.json
                     │ gen_i18n_contract.mjs
@@ -498,7 +571,7 @@ frontend/src/i18n/locales/{ja,ko,fr,de,ru}.json (derived) + languages.json
                                   content-hashed data assets
 
 index.html + frontend/src/application-shell/fragments
-                    │ application_shell_fragments.py
+                    │ application_shell_fragments
                     ▼
        served application shell (generic server assembly)
 ```
@@ -584,7 +657,7 @@ itself stays with the release-drift work. Alternatives rejected: landing the
 i18n sources without a rebuild (breaks startup artifact validation); trimming
 unrelated drifted sources to shave bytes (cross-owner, hides the drift);
 holding the fix until the drift is resolved (blocks an unrelated delivery).
-The separate `scripts/frontend_budget.py` CI ceilings (561/1026/1270/142/120)
+The separate `scripts/` CI ceilings (561/1026/1270/142/120)
 are stale against the committed graph at baseline and belong to that same
 release-drift repair, not to this decision.
 
@@ -592,7 +665,7 @@ release-drift repair, not to this decision.
 Problem: both the post-landing refresh and the in-app restart rebuild a stale
 graph; when the graph crossed 630 KiB the build refused, no manifest was
 published, and the restart answered 409 while the code that grew the graph
-could not go live. Decision: automatic artifact preparation (`serverctl.py
+could not go live. Decision: automatic artifact preparation (`tofu ctl
 prepare-frontend`, used by the in-app restart and the post-landing refresh)
 builds with `TOFU_FRONTEND_BUDGET_POLICY=report`. A complete graph that passes
 the manifest validator and the shipped-graph canary is published; the overage
@@ -610,6 +683,53 @@ measurement (loses the ratchet signal). Tests:
 `test_frontend_repair_capture_output_surfaces_the_build_log`,
 `tests/vite_asset_publication.test.cjs`.
 
+**Wave P1 startup bundle ratchet (2026-12-14): 628 → 508 KiB.** Problem:
+`frontend/src/main.ts` had reached `627.9 KiB` gzip (within 0.1 KiB of the 628 KiB
+ceiling) because demand-only features, raw JSON contract schemas, eager vendor
+grammars, brand SVG icons, and 13 non-startup API endpoint domains were still
+bundled into `application-*.js` (`1,851.1 kB` raw), while 15 lazy-feature
+stylesheets remained in eager `static/styles.css` (`224.2 KiB` gzip). Decision:
+- Lazy-split `frontend/src/rich-response/` behind a lightweight synchronous fence
+  detector (`frontend/src/rich-response/detect.ts`) and remove the dead eager
+  import in `frontend/src/runtime/sections/_prelude.js`.
+- Lazy-split rich tool-round card presenters (`motion-card`, `work-unit`,
+  `timer-card`, `checklist-card`, `project-receipt`) via shell hydration in
+  `frontend/src/runtime/sections/ui/tool_rounds_rich.js` and
+  `frontend/src/runtime/sections/ui/workunit_tracker.js`.
+- Move `highlight.js` core + default grammars off eager
+  `frontend/src/vendor-runtime.ts` into `frontend/src/hljs-lazy-langs.ts`;
+  deduplicate `amazon`/`bedrock` and lazy-split 66 brand SVGs behind
+  `frontend/src/core/model-brand-icons-lazy.ts`; extract crash-contract constants
+  into `frontend/src/core/page-crash-contract.ts` instead of bundling the raw
+  JSON schema.
+- Split 13 non-startup endpoint domains out of eager
+  `frontend/src/api/endpoint-registry/index.ts` via
+  `frontend/src/api/endpoint-registry/attach.ts`; lazy-split
+  `frontend/src/conversation/ui/turn-inline-editor.ts`,
+  `frontend/src/conversation/ui/human-guidance-actions.ts`, and coordination tool
+  cards (`frontend/src/conversation/ui/tool-cards/lazy.ts`); move the cache-break
+  diagnostic dictionary into already-lazy
+  `frontend/src/runtime/sections/ui/finish_info_rich.js`; add `swarm`, `presence`,
+  and `mobile-panels` lazy runtime bundles (and move `upload_preview.js` into
+  `upload`) in `frontend/src/runtime/sections/manifest.json`.
+- Replace the 135 KiB `CONVERSATION_SYNC_SCHEMAS` raw JSON schema blob + runtime
+  interpreter in `packages/tofu-xtask/src/conversation_sync.rs` with compiled
+  direct TypeScript validator combinators (`frontend/src/api/conversation-sync.generated.ts`,
+  minified `84.1 → 45.0 KiB` raw) and remove duplicate `AttemptEvent` validation
+  on SSE arrival.
+- Split cinema/slide studio CSS into
+  `frontend/src/styles/application/09-cinema-studio.css` and move 15 lazy-owned
+  stylesheets to `deferredSections` in
+  `frontend/src/styles/application/manifest.json` imported by their lazy owners.
+- Measured results (post-merge with `feat/conversation-dock` & `01-brand-icon.css`):
+  `frontend/src/main.ts` drops **`627.9 → 482.1 KiB`** gzip (`-145.8 KiB` /
+  `-23.2%`; `application-*.js` `1,851.1 → 1,413.0 kB` raw), `static/styles.css`
+  drops **`224.2 → 211.1 KiB`** gzip (`-13.1 KiB`), and `BUILD_MAIN_MAX_KIB`
+  ratchets from `628` to **`508 KiB`** (~25.9 KiB headroom). Alternatives
+  rejected: removing features or preloading lazy chunks unconditionally on idle;
+  keeping a raw JSON schema interpreter alongside compiled validators (would
+  retain startup bytes and duplicate contract logic).
+
 Self-hosted font delivery uses lossless WOFF2 generated from the retained TTF
 sources: the nine converted files total 259,548 bytes instead of 771,600 bytes.
 Glyph maps, glyph order, advance widths and vertical metrics are preserved;
@@ -617,7 +737,7 @@ the existing font-display policies and first-paint preload selection remain.
 **Alternatives rejected:** raising size limits hides startup cost; embedding both
 locale dictionaries loads unused language data; waiting for localization before
 requesting the application preserves the waterfall. Tests: `main.test.ts`,
-`test_frontend_budget.py`, the shipped-graph canary, and browser refresh timing.
+`test_frontend_budget`, the shipped-graph canary, and browser refresh timing.
 
 ## Ownership rules
 
@@ -627,14 +747,14 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
 - Fetch-like response projection into the status-preserving `{ok, status, data}` envelope and canonical result-error recovery live in `frontend/src/core/http-result.ts`. Retained orchestration consumers receive its immutable `HTTP_RESULT` port as a static lexical dependency; it is not a browser global or a second transport owner.
 - The typed HTTP transport assembles public error `message`, `detail`, and `hint` into `ApiError.message` so Toast callers retain the backend's useful diagnosis. Event errors use `errorEnvelopeMessage`, which appends public occurrence detail to the localized category title and falls back to localized log guidance when an internal event has no detail. A 500 includes its request ID for log correlation even when the server publishes no safe occurrence detail. The transport never promotes an arbitrary private exception body into a public response; the API boundary owns disclosure. Toast text is escaped before DOM insertion.
 
-- **Problem:** the chat-send catch preferred `body.error.message` over `ApiError.message`, discarding the transport's 500 request ID and providing no conversation ID. **Decision:** the typed send-failure presenter retains the public transport message, appends the full request ID if absent and the full conversation ID, and projects them as selectable multiline escaped text in the error toast. No server exception body is newly disclosed. **Alternative rejected:** truncating IDs or relying on a sidebar badge prevents pasted toast text from identifying the failed conversation. Executable specs: `tests/send_failure_message.test.cjs`, `tests/frontend/test_frontend_toast_error_display.py`.
+- **Problem:** the chat-send catch preferred `body.error.message` over `ApiError.message`, discarding the transport's 500 request ID and providing no conversation ID. **Decision:** the typed send-failure presenter retains the public transport message, appends the full request ID if absent and the full conversation ID, and projects them as selectable multiline escaped text in the error toast. No server exception body is newly disclosed. **Alternative rejected:** truncating IDs or relying on a sidebar badge prevents pasted toast text from identifying the failed conversation. Executable specs: `tests/send_failure_message.test.cjs`, the owning crate's test suite.
 - Lazy features use the private runtime service registry. A retained feature that is not needed for application readiness belongs to a manifest-declared lazy runtime; the composer validates its imports and service dependencies. Core owners are static imports and are not republished as mutable globals.
 - A typed feature that still consumes a retained presentation island names an explicit `runtimeScope` service; optional property access is not service registration. `npm run check:runtime` rejects closed, unreachable chains of top-level retained callables in every generated runtime, as well as stale composition and missing lazy dependencies.
 - Every listener, timer, EventSource, observer, and subscription has a declared scope and disposal path.
 - Background activity owns at most one timer/request, no hidden-page polling timers, and composition teardown; unchanged popovers refresh elapsed text without rebuilding rows or rerendering chat.
-- Backend process liveness and Sidecar storage readiness are separate verdicts. `backend-availability-monitor.ts` treats push/browser state as suspicion and requires two failed health probes before alarming; the independent `storage-availability-monitor.ts` owns one visibility-aware, single-flight recovery poll. It checks at startup and again whenever a response's error envelope reports unavailable storage (`api/transport.ts` `observeStorageUnavailable`, one observer, released with the composition), because a fence that begins after startup otherwise showed nothing (2026-11-11: 92 minutes). The warning names the fence's start (`storage.unavailable_since`), its cause (`storage.last_error`, or the storage host's recorded error), and that only an explicit restart helps once the runtime is degraded or the host's record says `failed` (`storage.host`). The recovery poll refreshes these details and clears the warning on readiness. Their overlapping `/api/health` reads share the no-cache `availability-health-probe.ts` coordinator: the opener's bounded request supplies one immutable status snapshot, and a lazy memoized `json()` lets independent consumers read the body without duplicating the wire request or consuming it twice. The flight is released on either settlement, so later recovery checks remain authoritative. Both verdict owners receive DOM, health, clock, copy, and logging ports at composition, publish no browser global, and are destroyed with the retained page composition lifecycle.
-- Long-lived-tab frontend self-healing lives in `frontend/src/core/build-watch-controller.ts`. The DOM-free controller owns only one bounded pending-build record, the 30-minute busy defer, and the session reload guard. Served build identity arrives on the existing push pong every five minutes and on visibility resume; retained composition adds no health HTTP poll, timer, or visibility listener, replays the last valid identity to late subscribers, and remains inert against older servers.
-- Lazy feature-chunk load failures self-heal in `frontend/src/core/feature-load-recovery.ts`. A failed dynamic import is cached by the browser module map for the document's whole lifetime, so the DOM-free controller answers a JS/CSS asset-load-shaped failure with at most one reload per 60-second guard interval and hands the pending feature entry to the next boot through sessionStorage (5-minute replay expiry); anything else still falls through to the `feature.loadFailed` toast. The HTML boot handler leaves JS/CSS failures uncancelled as soon as the feature port exists, including the pre-ready window. `main.ts` routes both `invokeFeature` and `prepareFeature` domain loads through that seam and replays the pending entry via the retained bridge stub after `tofu:app-ready`; the classic `feature-bridge.js` module-graph-timeout path mirrors the same storage keys for the case where the failed ESM graph is exactly what the typed owner cannot survive.
+- Backend process liveness and Sidecar storage readiness are separate verdicts. `backend-availability-monitor.ts` treats push/browser state as suspicion and requires two failed health probes before alarming; the independent `storage-availability-monitor.ts` owns one visibility-aware, single-flight recovery poll. It checks at startup and again whenever a response's error envelope reports unavailable storage (`api/transport.ts` `observeStorageUnavailable`). Per-request `database_timeout`/`database_busy` refusals remain retryable request errors and never report a storage outage. The warning names the fence's start (`storage.unavailable_since`), its cause (`storage.last_error`, or the storage host's recorded error), and that only an explicit restart helps once the runtime is degraded or the host's record says `failed` (`storage.host`). The overlapping `/api/health` reads share the no-cache `availability-health-probe.ts` coordinator: the opener's bounded request supplies one immutable status snapshot, and a lazy memoized `json()` lets independent consumers read the body without duplicating the wire request or consuming it twice. Both the coordinator and the monitor bound the awaited flight with their own deadline, so a browser fetch that never settles cannot pin `probing`/in-flight forever; the next recovery poll opens a fresh request. The offline banner offers reload, retry and snooze, and `pageshow` re-probes a document restored from the back/forward cache. **Decision (offline gate):** once the monitor confirms `offline`, that verdict also gates the other lanes — `api/transport.ts` (`observeBackendUnavailable`, registered in `_prelude.js`) fails requests fast as transient `network` failures without issuing fetch, the canonical `/api/health` probe stays exempt so recovery remains detectable, and the retained push section (`runtimeScope.BackendAvailabilityGate`) stops minting reconnect attempts until the monitor's recovery nudge. `suspect` stays ungated so a push-only drop never blocks a healthy HTTP path. Problem: during a restart window every subsystem retried on its own clock, flooding the console with connection-refused lines and a post-recovery salvo. Alternative rejected: queueing reads until reconnect — queued-then-stale reads already caused the boot salvo; turned-away reads are refired by the existing recovery revalidation callbacks. Both verdict owners receive DOM, health, clock, copy, and logging ports at composition, publish no browser global, and are destroyed with the retained page composition lifecycle.
+- **Problem:** publishing a frontend graph during restart preparation could trigger an automatic document reload before the replacement worker was ready. An asset failure or a slow bootstrap could trigger another navigation or wait indefinitely for diagnostics. **Decision:** the restart observer publishes `tofu:boot-ready` on verified completion, and the loaded shell reconnects and refreshes in place. `frontend/src/core/build-watch-controller.ts` turns the served build identity from the existing push pong into a deduplicated, dismissible update notice with a reload button. `frontend/src/features/settings/restart-bundle-reload.ts` applies the verified restart's new main bundle automatically only when the document is visible and the composer owns no draft or pending attachment; it records one boot identity per session so a stale document cannot reload in a loop. Any editor's `beforeunload` guard still wins because the navigation is a normal `location.reload()`, and a refused navigation leaves the explicit reload button on the restart card. The restart card is docked non-modally and the composer keeps accepting sends for the entire preparation window; the send gate closes only when health proves the old process has gone (or the first new boot phase appears). The `index.html` bootstrap retries a failed entry resource within the document, shows loading errors before any diagnostic HEAD request settles, and removes the error panel if boot recovers. **Alternative considered:** an unconditional automatic reload races draft or attachment work; a hidden-tab reload destroys unsaved state the operator cannot see; closing the send gate at preparation start turns a safe build into apparent downtime.
+- Lazy feature JS/CSS failures flow through `frontend/src/core/feature-load-recovery.ts`. The browser module map can cache a failed dynamic import for the life of the document. Feature calls still reject so their loading states can settle. The user can choose to reload and carry the feature entry to the next `tofu:app-ready` through sessionStorage with a five-minute replay expiry. The classic feature bridge reports a module-readiness timeout, and the HTML boot handler leaves the Vite rejection intact. Once the feature port exists it owns feature failures, including during app startup.
  Two upstream changes make
   that recovery rare instead of routine. The asset publication retains
   multiple generations (`scripts/vite_asset_retention.mjs`): the current and
@@ -648,15 +768,15 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   carry day/subscription notices and update checks. One weakly keyed graph flight
   per declared loader keeps JS/CSS failures sticky until document teardown.
 - The Memory panel owns one active catalog request per open epoch and at most one trailing request after close/reopen invalidates presentation ownership. Repeated opens and scope-tab clicks share the active all-scope snapshot and filter it locally; generation checks still prevent a superseded view from rendering. Settlement releases both flights, so the feature retains no page-lifetime server-data cache.
-- Push WebSocket RTT, per-ping timeout, half-open force-close, and close verdicts remain one authority in `frontend/src/runtime/sections/push.js`; its reading names why the socket is down (`downReason`: `connecting`, `handshake` = closed before open, `dropped`, `timeout`, `refused` = 1008). The socket offers the page shell's session-bound `pushOriginProof` (boot config) as the subprotocol `tofu.origin-proof.<hex>` beside `tofu.push.v1`, never in the URL, because a path-prefixed gateway (`/proxy/15000`) rewrites `Host` and Chrome sends no Fetch Metadata on socket handshakes, so the server's `Origin`/`Host` comparison alone refused every proxied socket (`docs/modules/auth_providers_billing.md`).
+- Push WebSocket RTT, per-ping timeout, half-open force-close, and close verdicts remain one authority in `frontend/src/runtime/sections/push.js`; its reading names why the socket is down (`downReason`: `connecting`, `handshake` = closed before open, `dropped`, `timeout`, `refused` = 1008). The socket offers the page shell's session-bound `pushOriginProof` (boot config) as the subprotocol `tofu.origin-proof.<hex>` beside `tofu.push.v1`, never in the URL, because a path-prefixed gateway (`/proxy/15000`) rewrites `Host` and Chrome sends no Fetch Metadata on socket handshakes, so the server's `Origin`/`Host` comparison alone refused every proxied socket (`docs/modules/auth_providers_billing.md`). An effectively hidden page closes the socket (and the conversation response) and reconnects on the next visibility signal; several open tabs therefore cannot exhaust the per-origin connection pool and starve `/api/health` or a foreground fetch.
 - The topbar network badge is `frontend/src/network-indicator.ts`: a pure state machine (`projectNetworkIndicator`) over the Push reading, the typed conversation-stream aggregate of streams that lost their transport (server-reported storage degradation stays on its conversation; see "Health" in `docs/contracts/CONVERSATION_SYNC_V3.md`) and the backend-availability phase (`frontend/src/backend-availability-monitor.ts`, which owns HTTP reachability and publishes its phase through `subscribe`). Problem: the badge equated "Push socket closed" with "offline", so a refused socket showed 离线 while HTTP and the conversation kept working. Decision: `offline` only when the availability owner confirms the server unreachable; a down socket with a reachable server is `reconnecting` with the socket's reason in the tooltip; a live socket shows RTT, or a reconnect warning while a chat stream lost its transport. Alternative rejected: an HTTP probe owned by the badge, which would duplicate the availability owner's confirmation policy. The badge owns no clock, connection, endpoint or probe; `main.js` starts it beside the availability monitor and the retained composition lifecycle destroys it.
-- Collaboration Bar summary ordering and its local peer mirror live in `frontend/src/features/presence-summary-controller.ts`. The DOM-free owner retains one displayed-scope summary, one same-scope shared request flight, a generation guard against rapid conversation/project switches, and at most 32 project roots × 128 conversation IDs. The retained presence projection refreshes once after its late boot wiring, then only from explicit conversation/project funnels or push-invalidated 300 ms demand debounce; it owns no page-lifetime interval.
+- Collaboration Bar summary ordering and its local peer mirror (formerly `presence-summary-controller.ts`) retain one displayed-scope summary, one same-scope shared request flight, a generation guard against rapid conversation/project switches, and at most 32 project roots × 128 conversation IDs. The retained presence projection refreshes once after its late boot wiring, then only from explicit conversation/project funnels or push-invalidated 300 ms demand debounce; it owns no page-lifetime interval.
 - Browser-console flush timing lives in the browser-global-free `frontend/src/core/client-log-flush-scheduler.ts` owner. It resolves the direct/constrained-proxy 15/60-second profiles, coalesces repeated log demand behind one asynchronous flush, and owns a timer plus visibility subscription only while the bounded relay queue is non-empty. Hidden demand releases its timer and keeps one resume signal; empty settlement, kill-switch clearing, and teardown release both. The retained adapter remains the sole owner of console patching, its 400-line / 200-entry / 800-character bounds, the never-amplify drop policy, and the existing pagehide beacon.
 - The per-turn MCP context rail owns no transport or tool-schema cache. Its bounded server/count projection piggybacks on the already-required `server-config` first-screen response, then on MCP catalog and per-tool mutation responses while Settings is active. `applyMcpToolSummary` replaces the projection synchronously; a page that never opens Settings issues zero `/api/v4/mcp/tools` requests merely to count tools, and opening a server's tool-toggle panel remains the only browser demand for full schema rows.
 
-- **Problem:** a fixed 232px per-turn context rail leaves unused gutter in a wide chat pane. **Decision:** `runtime/sections/main.js` resolves its width against the actual `.chat-container` pane: consume surplus space up to 480px, squeeze the rail below 232px before prose would fall under its 700px measure floor, and mirror the resolved width/gap into both the chat grid and composer. The `chatpane` query still grants the rail only when there is room; its 48px grid inset cap applies only in rail-granted panes, so narrow panes retain the compact fold and the composer's old centering. The geometry sweep in `tests/turn_lifecycle/test_turn_ctx_rail_geometry.py` covers sidebar/drawer states and keeps the rail contained. A narrow `chatpane` query forces zero rail furniture even if the observer still carries the previous wide-pane inline grant for one frame; otherwise the hidden rail's stale track can reduce the compact fold to 0px in a ~244px pane. **Alternative rejected:** a percentage or container-query width inside the rail grid track resolves cyclically against `.chat-inner` and can enlarge the track beyond the pane.
+- **Problem:** a fixed 232px per-turn context rail leaves unused gutter in a wide chat pane. **Decision:** `runtime/sections/main.js` resolves its width against the actual `.chat-container` pane: consume surplus space up to 480px, squeeze the rail below 232px before prose would fall under its 700px measure floor, and mirror the resolved width/gap into both the chat grid and composer. The `chatpane` query still grants the rail only when there is room; its 48px grid inset cap applies only in rail-granted panes, so narrow panes retain the compact fold and the composer's old centering. With a pinned, non-collapsed project sidebar at desktop widths (`>=1025px`, chat workspace), `39-shell-polish.css` anchors the capped reading grid, welcome stack, composer and scroll control beside the sidebar and leaves the surplus on the right; collapsed sidebars, drawer/mobile widths, the world dock and non-chat workspaces keep their centered placement. The geometry sweep in the owning crate's test suite covers sidebar/drawer states and keeps the rail contained. A narrow `chatpane` query forces zero rail furniture even if the observer still carries the previous wide-pane inline grant for one frame; otherwise the hidden rail's stale track can reduce the compact fold to 0px in a ~244px pane. **Alternative rejected:** a percentage or container-query width inside the rail grid track resolves cyclically against `.chat-inner` and can enlarge the track beyond the pane.
 - **Problem:** in a wide rail, the model label's growing flex item pushes its effort badge to the far edge; for a long label, a merely shrinkable item can instead wrap the badge away. **Decision:** the header renders model and effort as one non-growing, shrinkable flex group: short names keep the badge beside the name, long names truncate within the group, and other mode badges may still wrap separately. **Alternative rejected:** changing only the model label's `flex-grow` fixes short names but leaves long labels and their badge on separate lines.
-- Deployment-flag loading lives in the DOM-free `frontend/src/core/feature-flags-loader.ts` owner. The normal first screen consumes the bounded snapshot carried by `server-config` and issues no `/api/v4/features` request. The owner accepts at most 256 valid boolean keys, requires the core debug/optimizer flags, ignores only API-envelope metadata, and commits only a changed snapshot. Missing/invalid piggyback data (including an older server) activates one shared compatibility request; concurrent callers join it and settlement immediately releases it. It owns no timer or page-lifetime cache. The retained adapter alone projects a committed change to badges, launch visibility, the sidebar, and the active conversation with `forceScroll:false`.
+- Deployment-flag loading lives in the DOM-free `frontend/src/core/feature-flags-loader.ts` owner. The normal first screen consumes the bounded snapshot carried by `server-config` and issues no `/api/v4/features` request. The owner accepts at most 256 valid boolean keys, requires the core debug flag, ignores only API-envelope metadata, and commits only a changed snapshot. Missing/invalid piggyback data (including an older server) activates one shared compatibility request; concurrent callers join it and settlement immediately releases it. It owns no timer or page-lifetime cache. The retained adapter alone projects a committed change to badges, launch visibility, the sidebar, and the active conversation with `forceScroll:false`.
 - Confirm, alert, prompt, and multi-option choice dialogs share the lazy typed
   `frontend/src/lazy-dialog-controller.ts` service and
   `frontend/src/dialog-controller.ts` DOM owner plus its deferred CSS.
@@ -710,11 +830,12 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Reload selection keeps the exact session/last-active ID even when the first
   metadata catalog omits a newly durable conversation. The retained boot adapter
   delegates that ID to ordinary `loadConversation` and its generation-fenced
-  `project-conversation-navigation.ts` resolver. A deleted/denied target or a
-  transient lookup failure remains an observable open failure, never permission
-  to substitute another chat; recency is only a no-saved-ID fallback. A second
-  restore store or waiting for catalog freshness would duplicate identity ownership.
-- A folder can bind DEFAULT project roots (`folder.projectPaths[]`, each ≤512 chars, ≤32 roots, schema-validated by `routes/api_v1/folders.py` create/update; the legacy scalar `projectPath` is kept mirroring the primary root for back-compat). The create and rename dialogs use a multi-root picker (`_buildFolderPathsPicker` in `main_folders_mobile.js`): a removable-chip list (first = primary) fed by the server-persisted recent-projects list plus a manual add-row — no forced absolute-path typing. The retained `folderDefaultProjectPaths(folderId)` resolver in `core/folders.js` returns the ordered, de-duplicated roots. A brand-new conversation created inside a folder inherits every root (first = primary, rest = extra roots): `newChat` pre-attaches them to the empty draft via `_conversationProjectController.chooseDraft` (so the project bar shows them immediately and the user can still change or clear them), and the send pipeline in `main_send_pipeline.js` stamps them onto the new conversation's empty workspace before the first submission binds roots. An explicit composer/project-modal attachment always wins — the folder default only fills an empty workspace, and existing conversations already in the folder keep their current binding. Clearing all roots removes the binding. Specs: `tests/frontend/test_frontend_folder_project_path.py` (resolver) and `tests/frontend/test_frontend_folder_paths_picker.py` (picker interactions); round-trip covered by `test_api_v1_integration.py::test_folders_crud_full_lifecycle`.
+  `project-conversation-navigation.ts` resolver. The catalog fallback requests
+  `window=1` for the metadata read. TurnStore hydrates the transcript separately.
+  Deleted or denied targets and transient lookup failures remain observable.
+  Recency is only a fallback when there is no saved ID. A second restore store
+  or waiting for catalog freshness would duplicate identity ownership.
+- A folder can bind DEFAULT project roots (`folder.projectPaths[]`, each ≤512 chars, ≤32 roots, schema-validated by `packages/tofu-front-rs/host/src/routes/` create/update; the legacy scalar `projectPath` is kept mirroring the primary root for back-compat). The create and rename dialogs use a multi-root picker (`_buildFolderPathsPicker` in `main_folders_mobile.js`): a removable-chip list (first = primary) fed by the server-persisted recent-projects list plus a manual add-row — no forced absolute-path typing. The retained `folderDefaultProjectPaths(folderId)` resolver in `core/folders.js` returns the ordered, de-duplicated roots. A brand-new conversation created inside a folder inherits every root (first = primary, rest = extra roots): `newChat` pre-attaches them to the empty draft via `_conversationProjectController.chooseDraft` (so the project bar shows them immediately and the user can still change or clear them), and the send pipeline in `main_send_pipeline.js` stamps them onto the new conversation's empty workspace before the first submission binds roots. An explicit composer/project-modal attachment always wins — the folder default only fills an empty workspace, and existing conversations already in the folder keep their current binding. Clearing all roots removes the binding. Specs: the owning crate's test suite (resolver) and the owning crate's test suite (picker interactions); round-trip covered by `test_api_v1_integration::test_folders_crud_full_lifecycle`.
 - Composer Option+Enter (macOS) and Alt+Enter (Windows/Linux) insert a newline
   at the caret, replacing selected text and emitting the normal input event,
   in both Enter-send and Ctrl+Enter-send modes. IME candidate confirmation takes
@@ -736,7 +857,8 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Desktop/mobile share off/low/medium/high/xhigh/max (default medium); the current level renders once, beside the heading, with no scale or explanatory footer.
   A 24px capsule groove carries a solid fill with a two-tone tick dot at each stop; a 26px card-colored knob overlaps the groove, and the fill reaches both rail ends, with 44/48px hit targets. Captured pointers bypass native touch slop; one geometry read per gesture preserves grab offset, fractional thumb/fill/label movement, no DOM reconstruction or saves while dragging.
   Release snaps and commits a changed level once through `selectThinkingDepth`; keyboard remains native integer range. Cancel/blur/focus loss/model sync release capture without saves, and a fresh keyboard gesture clears cancelled ownership even without pointerup. Teardown releases capture/listeners.
-  Locale/ARIA and legacy ultra→Max are display-only; provider mapping stays backend-owned. Specs: `tests/thinking_depth_slider.test.cjs`, isolated real-Chromium `tests/application_shell_fragments/test_thinking_depth_slider_browser.py`.
+  Persistent is a separate, opt-in 24-hour mode, **not** the next slider rung after Max. Only a positive `reasoning_controls[].persistent` on the selected route enables its desktop/mobile button. All eligible candidates must support it. The button sends `thinkingDepth: "persistent"`; switching it off restores the previous rung. Never infer it from a model name, an old saved token, or a provider effort ladder.
+  Locale/ARIA and legacy ultra→Max are display-only; provider mapping stays backend-owned. Specs: `tests/thinking_depth_slider.test.cjs`, isolated real-Chromium the owning crate's test suite.
 - Pre-send translating/connecting presentation lives in
   `frontend/src/conversation/application/send-preparation-overlay.ts`. It owns
   one stable transient Turn and remembers the initiating conversation so a
@@ -821,7 +943,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Rendering the calendar never fetches: one month load per month and page is
   in flight at a time. A render that also fetched turned the IndexedDB month
   paint into one more calendar request per cache read, the 2026-11-08 request
-  storm (`tests/myday/test_myday_calendar_single_flight.py`).
+  storm (the owning crate's test suite).
   `frontend/src/features/background.ts` has no presenter import: cache-first
   digest refresh and reminders can preload without parsing the panel. The
   board's styles are the deferred `16-my-day-goals.css` of the same chunk.
@@ -899,10 +1021,10 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   outline and logs open on demand; verified build locations can follow edits.
   See [Paper builds](PAPER_BUILDS.md#chat-preview) for bounds and verification.
 - Settings retained presenters are demand-loaded as the manifest-owned `settings-presenters` runtime. `frontend/src/features/settings.ts` evaluates the typed Settings owners before that retained island, so every declared typed service is present when the generated runtime closes its dependency boundary. The shell routes `openSettings`, `closeSettings`, `saveSettings`, `switchSettingsTab`, and onboarding's immediate `_oauthLogin` through the feature bridge. Saving keeps its busy latch until feature-toggle writes are acknowledged; a rejected, missing, or failed acknowledgement reaches the footer error and leaves Settings open for retry. Routing-authority reads are coalesced and retried before dependent speech/routing persistence. Reassignable shell state and Settings working copies cross the private registry through live accessors; a captured array, set, boolean, or cache reference is not an acceptable lazy-runtime dependency. Optional panel presentation follows the same residency boundary: the Tools inventory owns its complete base/comfort rules in `tools-inventory.css`, and shared modal-only refinements live in `settings-comfort.css`. A manifest-generated CSS entry imports ordered base sections before those refinements; Vite waits for CSS before invocation. The project-folder remote-device picker stays eager because it can render without opening Settings.
-- The composer has one compact **conversation bar**, owned by `features/conversation-bar/{project-context,context-meter,turn-navigation}.ts` and `25-conversation-bar.css`. Project location is the left segment of a content-sized project cluster: Auto stays beside the names. Idle width lives in the strip between Auto and the meter, not inside a stretched trigger. Names that fit that leftover (strip minus Auto/meter/turns/chrome) join with a middle dot; `+N` only counts names that do not. Labels are measured at `max-content` so ellipsis stretch cannot collapse a fit to `+N`. A ResizeObserver on the strip/bar (and sibling mutations) refits the list and is disconnected on destroy. A literal context meter and fixed previous/count/next follow it. There is no pet, scene, pocket, separate project card or ornamental sphere. Native buttons open shared nonmodal `disclosure.ts` panels for full paths and permissions, context counts/compaction actions, and a TurnStore jump list. Named container queries compact labels by actual pane width, not only screen width. Narrow panes move Auto/Manual into project details; the bar never wraps. Panels become fixed before anchor measurement so body flex cannot shift the UI. Escape returns focus; native outside click/focus wins, and resize/scroll/ hidden-page dismissal releases the panel's temporary listeners. Retained project/context/turn adapters inject existing command and accounting ports, not another store. Exact rank jumps hydrate stable IDs through the v3 coordinator, then the Surface mounts its bounded 80-turn window and aligns through the viewport owner. Instant alignment and one cancellable layout correction replace competing native smooth scrolling; lazy-history frames are invalidated before a jump. The directory shows the authoritative round total and mounts at most 50 rows with numeric/first/last access, not loaded-body arithmetic. Late history responses are fenced by view generation; project permission/clear completion shares the project controller's navigation generation. Manual compaction is single-flight per page and its progress is visible only in the originating conversation. UI previews cap text at 24,000 characters; durable summaries stay server-owned. Specs: `node --test tests/context_meter.test.cjs tests/turn_navigation.test.cjs tests/project_location.test.cjs`, `tests/conversation/test_conversation_bar_browser.py`, Surface window/reveal tests and `tests/visual/test_visual_turn_jump_scroll.py`.
-- Timer creation settles an immutable `timerReceipt` through ordinary tool-result metadata; typed cards describe the background handoff after reload without a waiting-task spinner or browser timer. Live panel rows distinguish code predicates, ready dispatch, fired, failed and expired states; desktop/mobile evidence lives in `tests/visual/test_visual_timer_panel.py`. Update, Timer, and Optimizer retained presenters are one demand-loaded
-  `utility-panels` runtime behind `frontend/src/features/utility-panels.ts`.
-  Their five pre-land entries have one feature domain, and the shell prepares
+- The composer has one compact **conversation bar**, owned by `features/conversation-bar/{project-context,context-meter,turn-navigation}.ts` and `25-conversation-bar.css`. Project location is the left segment of a content-sized project cluster: Auto stays beside the names. Idle width lives in the strip between Auto and the meter, not inside a stretched trigger. Names that fit that leftover (strip minus Auto/meter/turns/chrome) join with a middle dot; `+N` only counts names that do not. Labels are measured at `max-content` so ellipsis stretch cannot collapse a fit to `+N`. A ResizeObserver on the strip/bar (and sibling mutations) refits the list and is disconnected on destroy. A literal context meter and fixed previous/count/next follow it. There is no pet, scene, pocket, separate project card or ornamental sphere. Native buttons open shared nonmodal `disclosure.ts` panels for full paths and permissions, context counts/compaction actions, and a TurnStore jump list. Named container queries compact labels by actual pane width, not only screen width. Narrow panes move Auto/Manual into project details; the bar never wraps. Panels become fixed before anchor measurement so body flex cannot shift the UI. Escape returns focus; native outside click/focus wins, and resize/scroll/ hidden-page dismissal releases the panel's temporary listeners. Retained project/context/turn adapters inject existing command and accounting ports, not another store. Exact rank jumps hydrate stable IDs through the v3 coordinator, then the Surface mounts its bounded 80-turn window and aligns through the viewport owner. Instant alignment and one cancellable layout correction replace competing native smooth scrolling; lazy-history frames are invalidated before a jump. The directory shows the authoritative round total and mounts at most 50 rows with numeric/first/last access, not loaded-body arithmetic. Late history responses are fenced by view generation; project permission/clear completion shares the project controller's navigation generation. Manual compaction is single-flight per page and its progress is visible only in the originating conversation. UI previews cap text at 24,000 characters; durable summaries stay server-owned. The meter's `tok/s` follows opencode's `SessionTurn.tokensPerSecond`: it sums each response-authoring API round's output tokens over the windows the provider streamed them (TTFT excluded; inter-round tool time never enters the divisor), falling back per round to the request window when first-token timing is absent, reasoning stayed out of view, or the decode window implies an impossible burst; without per-round timing it uses the aggregate request window, and without any stream window it shows nothing. Provider round timing is measured on the network stream; the async delta flusher queues each streamed `tool_start` behind all preceding deltas, so durable persistence latency stays out of the decode window and never blocks provider reads while keeping announcement order and the speculative-tool durability barrier intact. Specs: `node --test tests/context_meter.test.cjs tests/turn_navigation.test.cjs tests/project_location.test.cjs`, the owning crate's test suite, Surface window/reveal tests and the owning crate's test suite.
+- Timer creation settles an immutable `timerReceipt` through ordinary tool-result metadata; typed cards describe the background handoff after reload without a waiting-task spinner or browser timer. Live panel rows distinguish code predicates, ready dispatch, fired, failed and expired states; desktop/mobile evidence lives in the owning crate's test suite. Update and Timer retained presenters are one demand-loaded `utility-panels`
+  runtime behind `frontend/src/features/utility-panels.ts`.
+  Their four pre-land entries have one feature domain, and the shell prepares
   that domain from its existing idle callback so ambient badges and pollers
   start after the critical first screen. A user action before idle imports the
   same owner immediately. `prepare()` emits the standard
@@ -940,25 +1062,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   `runtimeScope`, while the lazy presenter is the sole writer, preserving drop
   arbitration without a browser global or captured state.
 - The Project folder workbench is the manifest-owned, demand-loaded `project-presenters` runtime behind `frontend/src/features/project.ts`. Core project state, bar rendering, restore/SSE reconciliation, and background rescan remain retained because they run without the modal. A conversation restore carries its primary recent-path intent inside the same `setPaths` request; an explicit workbench apply carries a primary-first prefix of at most 32 selected roots without truncating the authoritative project list. The browser owns no second recent-path write, and background/status reconciliation omits the optional intent. Write approvals, subprocess stdin, and apply-code confirmation remain in the small retained `execution-interactions.js` section, so coding actions neither wait for nor retain the folder browser. The generated presenter imports its typed browse coordinator, the shared folder browser (`features/project/folder-browser.ts`) and static icon owner only on demand; the section only binds the staged workspace, drop zone and remote-device group to that browser. Mutable conversation/project authority crosses one frozen `ProjectPresentationShellState` live accessor object; individual values must not be captured through `featureRegistry`. The retained clear path probes the optional `ProjectModalPresentation` cleanup owner and never invokes the open/close feature stub, preventing an idle clear from fetching the workspace.
-- **Computer control has no browser surface (owner decision 2026-11-17).**
-  Problem: the "Local Control" (本机控制) surface framed device control as
-  local, while Tofu is moving to seamless, consistent connections with many
-  kinds of devices; its pairing, node list, Settings → Devices tab and
-  Project-panel remote-device picker would have to be relearned under the new
-  design. Decision: remove every frontend entry point for computer control —
-  the composer Extras and mobile rows, the dialog with its desktop switch,
-  pairing, node list, diagnostics inbox and browser-assisted SSO poll relay,
-  the Settings → Devices tab and its `setting:devices` jump target, and the
-  Project-panel remote-device group — removed, not flag-hidden, with the copy
-  that only served them. Device tools, the deep link and Settings → Devices
-  now belong to the Devices workspace below. The backend (desktop wire,
-  node protocol, pairing, device waits, remote worktrees and their HTTP
-  routes) is unchanged, and conversations already bound to a `remote:` path
-  still restore. Where multi-device connectivity lives in the UI is decided by
-  the multi-device design in [remote execution](modules/remote_execution.md).
-  Alternatives rejected: hiding the surface behind a feature flag (dead code
-  that still ships and drifts) and keeping the desktop half under a new name
-  (pre-empts the multi-device design).
+- **Computer control is scoped to a single chat.** The previous global Local Control dialog mixed pairing and access. Device setup belongs to the Devices workspace. The composer uses the same consent controller on desktop and mobile, with an explicit confirmation, a visible revoke action and a send pause during an uncertain settings write. A draft or copied chat cannot inherit access. See [remote execution](modules/remote_execution.md).
 - **One pairing flow and a first-use extension CTA (owner decision 2026-11-24).**
   Problem: the add-device wizard offered five radio "device kinds" even though
   the Home mints ONE pairing (`POST /api/v4/desktop/pair-code` returns a link, a
@@ -984,7 +1088,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   `contracts/device_routing_v1.schema.json` and owner decision 7).
   Specs: `frontend/src/features/devices/wizard.test.ts`,
   `frontend/src/features/devices-pill.test.ts` and
-  `tests/frontend/test_frontend_browser_extension_dialog.py`.
+  the owning crate's test suite.
 - **Devices workspace: computer control returns as a device capability**
   ([multi-device design](MULTI_DEVICE_NETWORK_DESIGN.md) §9, decision 4).
   Problem: the removal above left pairing, fleet health and permissions with
@@ -1010,7 +1114,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   announced as a restart. Settings → Devices keeps only the default device
   per kind and pending device waits, plus a link to the page. The browser no
   longer sends `desktopEnabled`: the Home decides device tools for the owner's
-  attended turn (`lib/conv_config/_resolve.py`, Home ceiling ∩ device switch).
+  attended turn (packages/tofu-front-rs/host/src/routes/conversations.rs, Home ceiling ∩ device switch).
   The node's `#tofu-agent-relay` deep link starts the browser relay
   (`features/devices/relay.ts`, broker protocol unchanged) and lands on the
   page. Devices keeps a sticky return-to-chat action that restores the
@@ -1043,9 +1147,9 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Before: Home health is keyed as `self` with the browser-visible host address
   and a process boot ID; desktop rows have `node_id` and optional credential ID;
   browser rows have `client_id`. There is a current classification discrepancy:
-  `lib/bridge_auth.py` assigns the packaged agent the nonempty key ID
+  packages/tofu-front-rs/host/src/auth.rs assigns the packaged agent the nonempty key ID
   `process:desktop-agent`, poll registration and the bridge listing retain it,
-  and `routes/api_v1/desktop.py::_node_row` classifies any nonempty key ID as
+  and `packages/tofu-front-rs/host/src/routes/::_node_row` classifies any nonempty key ID as
   `attachment: paired`, even without a pairing record or stored credential.
   `attachment: process` requires all three to be absent; that schema-valid
   example is not the current authenticated packaged-agent listing. Consequently
@@ -1066,7 +1170,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   of each existing service identity to it; neither is in the current canonical
   fleet read model. This is a contract gap, not a request to change producers,
   protocols, pairing, permission policy or action routing. The inert real-browser
-  fixture `tests/frontend/test_devices_identity_gap_browser.py` validates its
+  fixture the owning crate's test suite validates its
   producer-derived nodes against `NodeListing` and its complete defaults
   (all three kinds plus revision) against `DefaultsResponse`. It renders that
   synthetic read model, which contains no physical binding. Same-machine
@@ -1162,7 +1266,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   continues through the existing exact previous-round diff rather than a
   second payload cache. State/request preference, optional-diff failure,
   retryable storage errors and the common message renderer keep their owners.
-  Verify `test_inspector_read_lifecycle.py`, retained feed/inline contracts,
+  Verify `test_inspector_read_lifecycle`, retained feed/inline contracts,
   actual browser close/reopen/retry controls and Inspector reading journeys.
 
   **Problem:** feed navigation kept an array index across history changes,
@@ -1185,7 +1289,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   selection after history insertion; a second popover or scroll scheduler
   duplicates existing owners; rebuilding rows discards focus. Wire loading,
   history limits, common message rendering and diagnostic detail ownership
-  are unchanged. Specs: `test_inspector_navigation.py` and its browser controls.
+  are unchanged. Specs: `test_inspector_navigation` and its browser controls.
 
   **Problem:** retained Trace markup silently omitted depths above three,
   treated zero timestamps as absent, and invented a time axis for receipt-only
@@ -1202,7 +1306,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   another clock or reducer would invent server evidence; a second CSS loader
   duplicates feature preload. Original-pane reads, back navigation, retention
   and server folding keep their existing owners. Specs:
-  `test_inspector_trace_projection.py` and `test_inspector_trace_browser.py`.
+  `test_inspector_trace_projection` and `test_inspector_trace_browser`.
 
   **Problem:** inline tool lookup interpolated task IDs into CSS selectors,
   lost the matched Turn/phase, and picked the first row when several phases
@@ -1228,8 +1332,8 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   **Alternatives rejected:** selector escaping alone cannot resolve phase
   ambiguity; connected-node checks alone still retain DOM while awaiting;
   a new observer, payload cache or renderer duplicates existing responsibilities.
-  Specs: `test_inspector_inline_owner.py`, structured-body and inline contracts,
-  and `test_inspector_inline_browser.py` for real keyboard/GC witnesses.
+  Specs: `test_inspector_inline_owner`, structured-body and inline contracts,
+  and `test_inspector_inline_browser` for real keyboard/GC witnesses.
 
   **Problem:** feed success respected the selected pane, but loading/failure
   branches could replace Trace or detached evidence. Returning before a first
@@ -1247,7 +1351,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   **Alternatives rejected:** separate guards on each retained error branch leave
   multiple state owners; a second message renderer would duplicate reconciliation
   and evidence semantics. The read controller, session, navigation and payload
-  cache remain independent existing owners. Specs: `test_inspector_feed_owner.py`,
+  cache remain independent existing owners. Specs: `test_inspector_feed_owner`,
   flat-feed/read-lifecycle contracts and the Inspector browser journeys.
 
   A native `event.list` page can exceed the storage authority's 8 MiB
@@ -1308,7 +1412,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   are not new extension points. `languages.json` is also the only list of UI
   languages: picker order, BCP 47 `<html lang>` tags, endonyms, the default
   and the fallback; the server cookie whitelist and i18n digest read it
-  through `lib/http_transport/ui_languages.py`. Settings shows one native
+  through `packages/tofu-front-rs/host/src/routes/http_client.rs`. Settings shows one native
   language select styled like its neighbouring fields; the i18n owner renders
   its options from the manifest, each led by the endonym and, for the other
   languages, followed by the name in the active UI language from
@@ -1317,7 +1421,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   languages, and the markup duplicated the manifest. Alternatives rejected: a
   pill grid that grows with every language, and a custom popup that
   re-implements native select keyboard, focus and dismissal. Derived locales (ja, ko, fr, de, ru) are
-  produced by `scripts/translate_i18n_locales.py` from both sources with a
+  produced by `scripts/` from both sources with a
   shared glossary, cross-family model review and mechanical checks; source
   fingerprints in `translation-sources.json` mark edited copy stale. A derived
   entry may use each placeholder at most as often as the sources, because some
@@ -1392,7 +1496,10 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   scan/display budgets are 512 catalog records / 64 cards / 8 arguments, 100
   web rows, 64 vertical records / 256 sources / 512 items / 12 rows per card,
   and 32 engines / 512 URLs. Localized limit rows disclose every truncated
-  family. The retained dispatcher owns branch order, not search grouping,
+  family. A zero-result or partial `search_tools` payload renders its
+  structured reason (already visible, previously disclosed, missing or
+  ambiguous names, unknown namespace, or notice) instead of claiming no
+  match. The retained dispatcher owns branch order, not search grouping,
   diagnostics, link safety, vertical merging, mutation, or resource policy.
 - Read/inspect/preview thumbnails and generated/edited image cards live in the
   DOM-free
@@ -1447,6 +1554,12 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   conversation-title lookup are injected capabilities. Retained code owns
   timeline chronology and the peer-jump event lifecycle only; it carries no
   XML, sender-deduplication, escaping, localization, or resource policy.
+  Preview-image thumbnails admit only the shared safe URL whitelist: an explicit
+  preview/source URL first, else the registered
+  `/api/v4/media/attachments/<id>/source` original route (never an invented
+  sub-path), and an entry with no safe source — or whose bytes fail to load in
+  `renderInjectionBlock` — degrades to an honest `IMG` placeholder instead of a
+  broken `<img>`.
 - Human Guidance cards and compact outcome rows live in the DOM-free `frontend/src/conversation/presentation/tool-human-guidance-presentation.ts` owner. Its single immutable port closes the awaiting → skipped → submitted state order. Settled unanswered questions are read-only unless the exact Turn settlement offers `answer_guidance`; that late-answer projection keeps the original choice UI interactive after Stop. It admits at most 16 options, parses legacy option JSON only below 65,536 code units, bounds identifiers at 512, questions at 32,768, labels at 1,024, descriptions at 8,192, and each option-owned note at 4,096 units, and makes every elision or unavailable response visible. Guidance IDs, ordered option indexes, and original choice labels remain escaped `data-*` values consumed by static restricted actions; none can enter executable action text. Translation and sanitized Markdown are injected capabilities. Delegated response behavior lives separately in the lifecycle-scoped `frontend/src/conversation/ui/human-guidance-actions.ts` owner. It reads only card-scoped static selectors, requires card/group/button/note datasets and ordered indexes to agree, rejects more than 16 option groups, and submits only the chosen label and that option's draft. It caps free-text replies at 32,768 code units before translation or transport and permits one in-flight submission per conversation/guidance identity. Choice rollback is exact; translation failure falls back to the bounded original; backend 404 triggers an expired repaint while transport failure keeps its distinct error. Composition owns the presentation store through an immutable lexical port. Retained code keeps only EN-to-CN arrival translation and two forwarding action entries; it publishes no Human Guidance state through `runtimeScope`. A non-blocking question (`guidanceBlocking: false` on a `done` round) renders the same inputs as a card that never expires, marked `data-hg-reply="chat"` with a neutral badge, a hint, and its trimmed question text (batch questions joined by blank lines) as an escaped `data-hg-quote` bounded at 4,096 units. The action owner routes that card's untranslated answer to the required `replyInChat` composition port instead of the guidance transport: an idle ordinary composer sends it as a quoted chat message (`sent` marks the card replied and collapses it to a read-only row); otherwise the quote and answer join the unsent draft (`drafted`, with a notice; the card stays open). A blocking question the user bypassed by chatting (`guidanceSuperseded`) becomes a read-only row.
 - The chat-picker capability taxonomy lives in the pure, stateful
   `frontend/src/core/model-capability-taxonomy.ts` controller. It starts from
@@ -1465,8 +1578,8 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Model shows the reasoning editor only when it declares reasoning support.
   The Settings composition publishes `modelCapabilityLabel` and
   `modelMediaPriceSummary` to the retained supply matrix, which keeps no label
-  map of its own. `frontend/src/features/image/composer-constraints.ts`
-  decides which image composer options a routed Model's `media_profile`
+  map of its own. `frontend/src/features/media-studio/parameter-controls.ts`
+  decides which multimodal composer options a routed Model's parameter schema
   supports.
 - Vendor grouping for model pickers lives in the pure
   `frontend/src/core/model-group.ts` policy. The ESM composition boundary
@@ -1474,6 +1587,15 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   only through the private runtime scope. Toolbar and Settings consumers use
   it directly: wire protocols and OAuth/adapter credential kinds never become
   alternate grouping policies or browser globals.
+- The composer picker merges three route kinds — registered Creator Models,
+  pending Offerings, and external-runtime subscription models — but each row
+  has one source surface: the model name owns the left side and
+  `.ps-dd-provider-chip-label` always names the serving source. Only a
+  registered Model supplied by several Providers gets a clickable preference
+  chip; a single-Provider Model, a pending Offering, and a subscription model
+  render that one source statically (provider/access identity label, or the
+  subscription label such as `Antigravity (CLI)`) instead of an
+  `自动服务商` placeholder or a separate tag dialect.
 - Brand detection and brand badge rendering live separately in
   `frontend/src/core/model-brand-detection.ts` and
   `frontend/src/core/model-brand-icons.ts`; model/provider text and natural,
@@ -1552,8 +1674,7 @@ sufficient.
 | Sidecar readiness warning and bounded recovery poll | `frontend/src/storage-availability-monitor.ts` |
 | Push RTT, half-open timeout, close verdict and down reason | `frontend/src/runtime/sections/push.js` |
 | Push/SSE/availability network-badge state machine | `frontend/src/network-indicator.ts` |
-| Timer-free served-build mismatch gating and reload guard | `frontend/src/core/build-watch-controller.ts` |
-| Collaboration summary request ordering and bounded peer mirror | `frontend/src/features/presence-summary-controller.ts` |
+| Timer-free served-build mismatch notification | `frontend/src/core/build-watch-controller.ts` |
 | Demand-scoped browser-console flush clock and transport-profile delay | `frontend/src/core/client-log-flush-scheduler.ts` |
 | Eager bounded client errors, diagnostics snapshots, and clipboard fallback | `frontend/src/core/debug-runtime-owner.ts`; retained dependency port in `runtime/sections/core/debug_state.js` |
 | Page-instance crash journal: unclean-exit marker, sessionStorage breadcrumbs, `window.crashReport` keys and the post-boot report ([Browser crash capture](LOGGING.md#browser-crash-capture)) | `frontend/src/core/page-crash-journal.ts`; retained port in `runtime/sections/core/debug_state.js`, per-render context hook in `runtime/sections/main/conversation_turn_store.js` |
@@ -1627,16 +1748,16 @@ sufficient.
 | Server-projected chat-model capability taxonomy and ordered capability-toggle list | `frontend/src/core/model-capability-taxonomy.ts` |
 | Model vendor grouping and group labels | `frontend/src/core/model-group.ts` |
 | Model brand detection | `frontend/src/core/model-brand-detection.ts` |
-| Model brand SVG/color presentation (mono currentColor only — no url(#…) paint-server refs; every template/vendor key must resolve, enforced by `tests/providers/test_provider_template_brand_icons.py`) | `frontend/src/core/model-brand-icons.ts` |
+| Model brand SVG/color presentation (mono currentColor only — no url(#…) paint-server refs; every template/vendor key must resolve, enforced by the owning crate's test suite) | `frontend/src/core/model-brand-icons.ts` |
 | Model/provider display names and natural ordering | `frontend/src/core/model-display-names.ts` |
 | Conversation role-avatar snippets | `frontend/src/core/role-avatar-icons.ts` |
 | Alias/family model display projection | `frontend/src/core/model-display-fold.ts` |
 | Bounded recent-model persistence | `frontend/src/core/recent-models.ts` |
 | Settings 服务商 (Providers) tab: provider-scoped supply only — ProviderAccess summary with in-card Connection/Credential editor and per-provider 模型管理 dialog (Offering enable/alias/remove, no tabs); classic two-row key card (hint-only secret + today's per-key stats/override toggle) fed by `GET /api/v4/dispatch/key-stats` (`key_namespace` composes the owner-scoped provider id that override writes must target). Never re-renders the 模型 tab. | `runtime/sections/settings/provider_render.js::_renderModelRoutingProvidersTab` + `_renderV2KeyCardStats` |
-| Provider template catalog: searchable official/third-party/local groups of compact brand+name tiles (endpoint host on the tooltip; seed metadata powers search only, never renders), single-flight fresh reads, keyboard/teardown lifecycle, credential-first empty-inventory discovery; never infers account availability from template membership. Specs: `tests/provider_template_picker.test.cjs`, `tests/providers/test_provider_template_picker_browser.py`. | `frontend/src/features/settings/provider-template-picker.ts` + API adapter in `frontend/src/features/settings.ts`; retained `_stageModelRoutingProviderBundle` owns the existing CAS create path |
+| Provider template catalog: searchable official/third-party/local groups of compact brand+name tiles (endpoint host on the tooltip; seed metadata powers search only, never renders), single-flight fresh reads, keyboard/teardown lifecycle, credential-first empty-inventory discovery; never infers account availability from template membership. Specs: `tests/provider_template_picker.test.cjs`, the owning crate's test suite. | `frontend/src/features/settings/provider-template-picker.ts` + API adapter in `frontend/src/features/settings.ts`; retained `_stageModelRoutingProviderBundle` owns the existing CAS create path |
 | Settings 模型 (Models) tab: global, read-only Creator/Model registry grouped by model developer — kept up-to-date by world-catalogue sync + subscription sync; provider supply, credentials, offerings, deployments, aliases, routes never render here (the Creator/Model-only projection handed to the feature is the data boundary, not a view convention). Flows that reload the v2 authority or mutate creators/models repaint both tabs via `_renderModelRoutingTabs()`. | `runtime/sections/settings/model_catalog_tab.js::_renderModelCatalogTab` + `frontend/src/features/model-catalog/panel.ts` |
 | Owner-scoped model-routing v2 Settings load/CAS/secret replacement | `frontend/src/features/settings/model-routing-authority.ts` + `save-export.ts`; reads coalesce, Save joins authority readiness, and committed responses enter the common picker projection |
-| 本地部署 page: live hardware strip, curated catalog ranked against it (purpose-filtered, fit-tiered, download-hint cards that hand off to the chat agent), DeepSeek V4 Flash cloud escape hatch deep-linking the template wizard, managed-instance ledger with failure diagnosis → agent repair handoff, then the engine preset chooser / batch endpoint probe-and-stage / managed model-path handoff | `runtime/sections/settings/local_deploy.js::addLocalProvider` (read-only `Api.localServe` → `routes/api_v1/local_serve.py`; staging via `provider_render.js::_stageModelRoutingProviderBundle`) |
+| 本地部署 page: live hardware strip, curated catalog ranked against it (purpose-filtered, fit-tiered, download-hint cards that hand off to the chat agent), DeepSeek V4 Flash cloud escape hatch deep-linking the template wizard, managed-instance ledger with failure diagnosis → agent repair handoff, then the engine preset chooser / batch endpoint probe-and-stage / managed model-path handoff | `runtime/sections/settings/local_deploy.js::addLocalProvider` (read-only `Api.localServe` → `packages/tofu-front-rs/host/src/routes/`; staging via `provider_render.js::_stageModelRoutingProviderBundle`) |
 | Provider-first chat picker, automatic Provider choice, and provider-scoped pending identity | `runtime/sections/main/main_toolbar_ui.js::_modelRoutingDropdownModels` |
 | Chat picker startup, committed routing projection and readiness recovery | `frontend/src/features/model-catalog/model-picker-startup.ts` + the retained toolbar bridge |
 | Model visibility/default projection from enabled v2 Offerings | `runtime/sections/settings/core_panel.js::_getAllModels` + `runtime/sections/settings/visibility_defaults.js` |
@@ -1676,7 +1797,7 @@ Status rows use `data-i18n` for delayed locale repaint. Catalog arrival refreshe
 provisional display into selection or overwriting offering identity. Teardown aborts reads/timers/listeners and ignores late results.
 **Alternatives rejected:** global transport retries/forced reloads hide unrelated failures, lose state and spin on failed boot;
 one-shot retry-only recovery misses disconnects and delayed responses. Specs: `tests/model_picker_startup.test.cjs`,
-`tests/thinking_depth_slider.test.cjs`, `tests/model_routing/test_model_picker_startup_browser.py` (real browser).
+`tests/thinking_depth_slider.test.cjs`, the owning crate's test suite (real browser).
 The adapter in `runtime/sections/main/conversation_turn_store.js` injects
 cache, toolbar, settings, and DOM-host callbacks into the typed owners. It
 holds no transcript, attempt, phase, transport, or renderer state.
@@ -1706,7 +1827,7 @@ refresh its authoritative status without sending another abort. Unconfirmed
 requests can be retried; an old timeout or rejection cannot clear a later
 request. A settled, removed or replaced attempt releases the control only
 after applying the canonical projection. See `frontend/src/core/turn-stop-feedback.ts`
-and `tests/e2e/test_e2e_journeys.py::test_abort_halts_stream_and_keeps_partial`.
+and `tests/::test_abort_halts_stream_and_keeps_partial`.
 
 Published artifacts form one **related-files list per conversation**, not a
 chip row under each Turn. `runtime/sections/artifacts.js` keeps the active
@@ -1719,8 +1840,8 @@ when artifact metadata arrives. Alternatives rejected: a strip pinned at the
 transcript end (still reads as part of the last Turn) and a Surface-owned
 conversation block (adds a non-Turn entry to the windowed transcript). The
 per-Turn file-changes receipt stays, because it owns that Turn's undo/redo.
-Executable specifications: `tests/frontend/test_frontend_artifacts_filter.py`
-and `tests/visual/test_visual_terminal_render_convergence.py`.
+Executable specifications: the owning crate's test suite
+and the owning crate's test suite.
 A new artifact open synchronously hides and clears the previous version selector
 before awaiting metadata. Otherwise a pending or failed open retains another
 artifact's options; clearing only after a versions read misses metadata failures.
@@ -1729,8 +1850,8 @@ successes and failures apply only while both artifact identity and the panel's
 navigation epoch still match; returning to the same artifact does not admit an
 earlier preview session's rejection. A current versions error still hides and
 clears the selector without replacing the document. Synthetic component coverage:
-`tests/frontend/test_frontend_artifact_version_race.py`; offline Chromium coverage:
-`tests/visual/test_visual_artifact_version_navigation.py`.
+the owning crate's test suite; offline Chromium coverage:
+the owning crate's test suite.
 
 Artifact preview reads are not equivalent materializations: the conversation
 list selects latest-per-path entries, metadata authorizes the selected row and
@@ -1753,9 +1874,9 @@ issued keeps its original ID, but its late response cannot repaint a later
 navigation, including a same-ID revisit. Reading mutable current identity after
 an await was rejected because it changes the selected action's owner. These
 checks add no reads or caches and leave fresh explicit-open reads unchanged.
-Offline in-memory controls: `tests/frontend/test_frontend_artifact_action_ownership.py`.
-Specs: `tests/artifacts/test_artifacts_versioning.py` exercises this counterexample
-through disposable-storage API reads; `tests/frontend/test_artifact_repeated_open.py`
+Offline in-memory controls: the owning crate's test suite.
+Specs: the owning crate's test suite exercises this counterexample
+through disposable-storage API reads; the owning crate's test suite
 counts synthetic two-project reader activation/open hooks and checks revision,
 withdrawal and successful late-response fencing. Its logical API counts and
 local jsdom materialization measurements are not network or online latency proof.
@@ -1803,7 +1924,7 @@ browser frame latency. `turn-runtime-ingestion.test.ts` withholds all painting,
 accepts 64 ordered changes, injects a design failure, accepts another change and
 commits the newest graph with one initial snapshot. The renderer boundary gate
 rejects CSS, visual writes and design composition imports in the engine. Backend
-`test_conversation_sync_wake_budget.py` exercises 20,000 wake hints with a stalled
+`test_conversation_sync_wake_budget` exercises 20,000 wake hints with a stalled
 observer; the durable log and existing wake owner remain unchanged. Native
 browser convergence and history journeys cover the complete renderer graph.
 
@@ -1869,7 +1990,7 @@ cannot invent network timing. Existing retention remains 64 receive clocks and
 128 mounted identities. `perception-recorder.ts` still owns paint scheduling,
 receipt queues and retries. **Alternative rejected:** moving receipt delivery into
 the renderer would duplicate retry/lifecycle ownership and couple DOM presentation
-to transport. Specs: `tests/turn_lifecycle/test_turn_runtime_perception_commit.py`.
+to transport. Specs: the owning crate's test suite.
 Healthy heartbeat callback deduplication applies only after the active Surface has
 acknowledged its graph. A pending or failed commit retains the existing heartbeat's
 repair demand; inactive or converged surfaces still avoid redundant paints. Ordered
@@ -1883,7 +2004,7 @@ graph; a renderer error retains canonical repair demand and withdraws convergenc
 badges, endless RAF retries, or adding a transcript poller creates false success,
 unbounded work or a competing authority. Specs: `turn-runtime-ingestion.test.ts`,
 `conversation-surface-controller.test.ts`, `animation-frame-scheduler.test.ts` and
-`tests/visual/test_visual_terminal_render_convergence.py`.
+the owning crate's test suite.
 Initial catalog boot is metadata-only: inactive shells issue zero Turn snapshot requests, so startup network/memory concurrency does not grow with sidebar size. Opening a conversation owns one on-demand snapshot: no second settings request or fallback to archived bodies or IndexedDB transcripts.
 
 Settled Turns normally carry their authoritative cost stamp in that snapshot.
@@ -1893,7 +2014,7 @@ in-flight fingerprints, and request one authoritative repaint only after the
 aligned result lands. The browser never emits one pricing request per Turn,
 caches a partial response as no-charge, or performs pricing arithmetic.
 
-The finish footer and lazy cost popover share `frontend/src/token-usage.ts` for **token presentation only**, mirroring `lib/cost.py`. Problem: partial/missing pricing formerly fabricated zero input. Decision: prefer explicit cost counts (including zero), fall back to usage, otherwise show localized “unknown”; money stays pending. Reject `Number(value) || 0` and price availability as evidence of token usage. Provider read/write totals remain distinct from estimated allocations (including unmarked legacy records); all structured reasons retain evidence strength, not provider causality. Verify with `token-usage.test.ts`, finish-info harnesses and `tests/visual/test_visual_cache_accounting.py` against the isolated app.
+The finish footer and lazy cost popover share `frontend/src/token-usage.ts` for **token presentation only**, mirroring packages/tofu-core-utils/src/cost_engine.rs. Problem: partial/missing pricing formerly fabricated zero input. Decision: prefer explicit cost counts (including zero), fall back to usage, otherwise show localized “unknown”; money stays pending. Reject `Number(value) || 0` and price availability as evidence of token usage. Provider read/write totals remain distinct from estimated allocations (including unmarked legacy records); all structured reasons retain evidence strength, not provider causality. Verify with `token-usage.test.ts`, finish-info harnesses and the owning crate's test suite against the isolated app.
 `TurnState.historyByLane` owns the server total, `hasMore`, and exclusive older
 ordinal for each loaded lane. `ConversationSyncCoordinator.loadTurnPage()`
 requires the currently applied `syncSeq`, shares only an identical in-flight
@@ -1920,7 +2041,7 @@ uncertain/stale case still revalidate the authoritative catalog. The ordered
 conversation stream or an authoritative reset snapshot is the only Turn
 projection writer.
 
-Diagnostics are a read-only projection of `ConversationTurnRead`, connection metadata, and the active Surface dataset. Collecting diagnostics never issues a conversation request, parses a message array, or creates a recovery state path. Its collector is retained and bounded, while Debug/Request Inspector presentation is demand-loaded; a closed owner performs no task, trace, payload, or reconstructed-message read. Request Inspector keeps its pre-request message/schema snapshot for exact historical reconstruction and joins the matching bounded `tool_wire_projection` event for provider-bound truth. The round list is requests only (state mirrors are served per round through the payload endpoint, never listed), and each round row names the tools that round INVOKED — folded server-side from the next snapshot's new-message tail, the same glanceability contract as the chat timeline's turn blocks. A delegating run (Goal mode) merges its swarm children's rounds into the same list: each child event log is folded independently (attempt/wire/tool joins stay scoped to that log's own `(turn, roundNum)` space), merged rows carry `sourceTaskId` plus the agent badge, and the drawer's per-round payload, previous-round diff base, and raw-archive reads all address `sourceTaskId` instead of the selected parent. At most 32 child streams are merged into one fold; overflow reports `coverageReason:child-limit` so the bounded diagnostic never claims full coverage. Sub-agent snapshots reuse the finalized request body's canonical messages, model, tools, and wire parameters rather than reconstructing a second approximation. Round detail exposes final wire names, schema-token estimate, exact fingerprint, discovery backend, budget and omissions; assembly snapshots never stand for input. At the existing 10,000-structural/200,000-scanned boundary, one-row lookahead proves whether more rows exist. Source-bound `eventReadBounds` share the byte-bounded cache and mark overflow partial; exact-boundary exhaustion stays complete. Truncated histories cannot establish latest snapshots or missing rounds: detail fails retryably, wire gaps stay unexpired, and prior evidence carries a window notice. Storage-only snapshot delta v2 shares one chronological `(task, turn)` baseline across request/state kinds; the server rebuilds full kind-specific payloads, while unversioned v1 histories retain their original interpretation. The per-round endpoint decodes one proxy-added escape layer only for minted `<phase>:<32-hex-token>` turn addresses and minted `parent#agent:child` stream IDs. A direct address stays exact; an arbitrary percent-escaped caller value is never widened. A failed event-store read returns 503, distinct from a confirmed missing/expired round (404). The inline Round panel shows a retry control for transport or storage failure and uses the request snapshot when the optional post-tool mirror was not captured.
+Diagnostics are a read-only projection of `ConversationTurnRead`, connection metadata, and the active Surface dataset. Collecting diagnostics never issues a conversation request, parses a message array, or creates a recovery state path. Its collector is retained and bounded, while Debug/Request Inspector presentation is demand-loaded; a closed owner performs no task, trace, payload, or reconstructed-message read. Request Inspector keeps its pre-request message/schema snapshot for exact historical reconstruction and joins the matching bounded `tool_wire_projection` event for provider-bound truth. The round list is requests only (state mirrors are served per round through the payload endpoint, never listed), and each round row names the tools that round INVOKED — folded server-side from the next snapshot's new-message tail, the same glanceability contract as the chat timeline's turn blocks. A delegating run (Goal mode) merges its swarm children's rounds into the same list: each child event log is folded independently (attempt/wire/tool joins stay scoped to that log's own `(turn, roundNum)` space), merged rows carry `sourceTaskId` plus the agent badge, and the drawer's per-round payload, previous-round diff base, and raw-archive reads all address `sourceTaskId` instead of the selected parent. At most 32 child streams are merged into one fold; overflow reports `coverageReason:child-limit` so the bounded diagnostic never claims full coverage. Sub-agent snapshots reuse the finalized request body's canonical messages, model, tools, and wire parameters rather than reconstructing a second approximation. Round detail exposes final wire names, schema-token estimate, exact fingerprint, discovery backend, budget and omissions; assembly snapshots never stand for input. At the existing 10,000-structural/200,000-scanned boundary, one-row lookahead proves whether more rows exist. Source-bound `eventReadBounds` share the byte-bounded cache and mark overflow partial; exact-boundary exhaustion stays complete. Truncated histories cannot establish latest snapshots or missing rounds: detail fails retryably, wire gaps stay unexpired, and prior evidence carries a window notice. Storage-only snapshot delta v2 shares one chronological `(task, turn)` baseline across request/state kinds; the server rebuilds full kind-specific payloads, while unversioned v1 histories retain their original interpretation. The per-round endpoint decodes one proxy-added escape layer only for minted `<phase>:<32-hex-token>` turn addresses and minted `parent#agent:child` stream IDs. A direct address stays exact; an arbitrary percent-escaped caller value is never widened. A failed event-store read returns 503, distinct from a confirmed missing/expired round (404). The inline Round panel shows a retry control for transport or storage failure and uses the request snapshot when the optional post-tool mirror was not captured. Native conversation Attempt rounds return `metadataOnly: true` receipts instead of message snapshots; the inline panel and drawer detached pane render the receipt's entry time, model and token counts with an explicit disclosure rather than the expired/unavailable state. Metadata-only receipts are never cached as historical evidence so a later usage receipt still updates the displayed facts.
 
 **Problem.** A web proxy changed the encoded colon in an Inspector turn from
 `%3A` to `%253A`; the server compared the resulting literal `%3A` with the
@@ -1936,8 +2057,8 @@ Problem: hashlib releases the GIL for every update of 2,048 bytes or more, so be
 busy threads each message waited about a switch interval, twice; projecting a 3.8 MB
 history took 6.0 s next to two CPU-bound threads while other tasks queued behind the
 process-wide projector lock. Decision: both digests feed hashlib slices below that
-threshold (`lib/utils.py` `update_holding_gil`); digests and rows stay byte-identical, and the same
-projection took 51 ms (`benchmarks/round_prep_body.py`). Alternatives: a cheaper
+threshold (packages/tofu-core-utils/src `update_holding_gil`); digests and rows stay byte-identical, and the same
+projection took 51 ms (benchmarks/ (retired to git history)). Alternatives: a cheaper
 non-cryptographic fingerprint changes the retained digest contract; per-task locks would
 stop the queueing but leave every scan as slow.
 Raw archives are lazy blocks on the selected diagnostic Turn. Each block retains one
@@ -2099,7 +2220,7 @@ and adding another observer/scheduler. Verification and measurements live in
   near the loaded top. The Surface anchors and reveals prepended Turns without
   creating a second render path. Durable authority remains in storage; no
   transcript copy enters IndexedDB. Specs: `conversation-surface-history.test.ts`,
-  `surface-windowing.test.ts`, `tests/visual/test_visual_history_paging_latency.py`.
+  `surface-windowing.test.ts`, the owning crate's test suite.
 - Catalog fingerprints are invalidation metadata only. They contain no content
   document and cannot suppress a Surface commit for the active conversation.
 - Backend-authored live phase stays in TurnState. There is no phase Map,
@@ -2194,7 +2315,7 @@ npm run generate:styles
 npm run generate:conversation-sync
 npm run generate:i18n
 npm run check:frontend
-python3 scripts/frontend_budget.py
+python3 scripts/build_frontend.mjs
 ```
 
 `check:frontend` verifies generated runtime, styles, conversation and i18n contracts, all literal i18n calls/attributes, actions, TypeScript, and the production build. Retained runtime composition also rejects import-time use of a later top-level lexical declaration; infrastructure registries such as `runtimeScope` are declared before eager composition and cannot depend on manifest concatenation order. Before any new asset enters the live directory, the unpublished minified graph is loaded in one bounded, headless Chromium canary with in-memory API fixtures. Publication requires `tofu:app-ready`, the conversation and folder bootstrap requests, and no unhandled page or fatal boot error. A failed canary leaves the existing manifest and all served assets untouched. The canary defaults `PLAYWRIGHT_NODEJS_PATH` to the build process's `process.execPath`, while preserving an explicit operator value. Problem: Playwright's bundled Node can require a newer glibc than the host even when Vite builds successfully. Decision: reuse the Node already executing the build. Alternative rejected: skipping the browser canary would publish an unverified graph. The Vite manifest carries the locale-source digest; the deployment controller and packaging gates refuse a graph whose language chunks predate the locale source. The ASGI lifespan validates only the complete published graph, which is also the atomic request-serving commit: authoring source edits cannot withdraw the last validated graph during process recovery, and requests adopt new bytes only after a complete manifest publish. Composition tests prove the manifests recreate the checked-in delivery bytes; size budgets apply to authoring sections as well as shipped resources.
@@ -2213,12 +2334,12 @@ progressing for a whole window fails with that reason; a page error or fatal
 boot console error is reported instead. Alternatives rejected: a larger fixed
 deadline still refuses a slower healthy boot; evaluating readiness in a poll
 loop hangs exactly when the page is too busy. Specification:
-`tests/frontend/test_frontend_bundle_canary.py` (slow, hung and broken boots in
+the owning crate's test suite (slow, hung and broken boots in
 a real Chromium page).
 
 **The canary's browser is provided, never assumed (2026-11-16).** Problem: on
 a moved CodeLab whose `~/.cache/ms-playwright` had not been restored (the owner
-ran `python server.py` instead of `scripts/migrate_host.py --start`), the canary
+ran `tofu-server` instead of `scripts/ --start`), the canary
 found no Chromium, so every startup build failed with a Node stack trace from
 `build_frontend.mjs`. A colleague's fresh laptop would fail the same way.
 Decision: `chromium_env.ensure_headless_shell()` is the one authority that
@@ -2227,20 +2348,19 @@ resolves the canary's browser; when none is installed it runs
 Playwright launches from (`playwright_registry`). The installer inherits the
 process network policy through its environment (`HTTPS_PROXY`/`NO_PROXY`, the
 pre-dependency port in `docs/NETWORK.md`). The canary calls it before every
-run, and `serverctl` runs `chromium_env.py --ensure-headless-shell` in the
+run, and `serverctl` runs `chromium_env --ensure-headless-shell` in the
 build's own interpreter and environment before a startup/restart rebuild, so an
 impossible install refuses the start with one line naming the install command
-and `migrate_host.py --start`, before any build output. The canary exits 69
+and `migrate_host --start`, before any build output. The canary exits 69
 (`EXIT_CHROMIUM_UNAVAILABLE`) for that case and the build prints one line
 instead of a stack trace. Missing CJK fonts stay a warning
-(`describe_chromium_env()['font_issues']`); `migrate_host.py --check` reports
+(`describe_chromium_env()['font_issues']`); `migrate_host --check` reports
 both as WARN findings with the remedy. Alternatives rejected: skipping or
 weakening the canary without a browser (publishes an unjudged graph); a setting
 or env flag to disable the install (a knob on a correctness gate); failing
 early without installing (every fresh host would need a manual step the build
 can do itself). Specification: the on-demand install tests in
-`tests/browser/test_chromium_env.py`, `tests/frontend/test_frontend_bundle_canary.py`,
-`tests/server/test_frontend_preparation_lock.py` and `tests/deploy/test_migrate_host.py`.
+the owning crate's test suite and the owning crate's test suite.
 
 **A lifecycle rebuild follows sources that change under it (2026-11-16).**
 Problem: an in-app restart found the graph stale and rebuilt it; a landing
@@ -2249,16 +2369,16 @@ was stale again when validated and the restart refused with "remained invalid
 after rebuild" until someone rebuilt by hand. Decision:
 `serverctl._rebuild_frontend_until_sources_settle` fingerprints the build
 inputs (`vite_assets.source_authoring_fingerprint`, read in a fresh interpreter
-through `verify_frontend_dist.py --source-fingerprint`) before each attempt.
+through `verify_frontend_dist --source-fingerprint`) before each attempt.
 When the build or the post-build validation fails, a changed fingerprint means
 the failure belongs to sources that moved under the attempt, so the new
 sources are built; an unchanged fingerprint returns the failure. Cancellation
 and a builder that cannot start never retry. Alternatives rejected: a retry
 count (a tuning knob; a fixed count still refuses a busy landing sequence and
 retries a genuinely broken build); taking the landing lock during builds
-(couples lifecycle to `git_land.py` and misses uncommitted edits by other
+(couples lifecycle to `git_land` and misses uncommitted edits by other
 writers). Specification: the rebuild cases in
-`tests/server/test_frontend_preparation_lock.py`.
+the owning crate's test suite.
 
 ## Extension checklist
 
@@ -2335,8 +2455,8 @@ Everyday chat has one capability mode. Legacy Air/Pro/Studio selections normaliz
 to `chat`; `ui/optional-project-attachment.ts` paints the optional attachment action
 without changing model, Plan, Goal or Flow controls. Automatic private output
 roots are server-owned accepted-attempt configuration, never saved user attachments.
-Specs: `conversation-project.test.ts`, `test_conversation_project_restore.py`,
-`tests/conversation/test_automatic_workspace.py` and the workspace browser journey.
+Specs: `conversation-project.test.ts`, `test_conversation_project_restore`,
+the owning crate's test suite and the workspace browser journey.
 
 `conversation/application/conversation-model.ts` applies the same draft rule to models/presets, provider references and thinking depth. Only explicit model/depth choices and send commit selection; navigation/settings capture never do. Cold hydration checks selection identity and navigation generation. Catalog refresh never substitutes unavailable models; legacy preset aliases resolve at paint.
 
@@ -2344,7 +2464,7 @@ Authoring source demand — Problem: preflight read only a CPU/memory-sized thre
 
 ## Composer translation wait receipt
 
-**Problem:** send translation was represented only by an assistant placeholder, conflating provider execution with command acceptance and storage waits. **Decision:** `conversation/application/composer-translation-status.ts` projects a compact, wrapping receipt inside the composer for send and manual Turn translations. The existing demand-scoped presentation ticker owns its one visible-demand timer and visibility listener; settlement, navigation away, and composition teardown release scheduling. Only pending operations and one terminal receipt are retained, never history. Elapsed seconds mean browser waiting (queueing/translation/saving/poll delivery), not provider execution duration. Actual returned model labels are shown on success; missing labels remain explicitly unknown. Cancellation and failure are distinct, terminal duplicate deliveries are idempotent, and task IDs fence stale terminal pushes. No transport or durable Turn write is added. A send command now acknowledges before its input translation runs, so the receipt covers command acceptance; a later translation verdict arrives on the input Turn and renders as the durable `translation-failed` tag under the human bubble. **Alternatives rejected:** showing the cheap-pool candidate as the actual model is misleading; calling the whole HTTP round-trip model execution time hides storage contention. Provider execution duration for historical turns is unavailable and is not fabricated. Specs: `composer-translation-status.test.ts` and `tests/visual/test_visual_composer_translation_status.py`.
+**Problem:** send translation was represented only by an assistant placeholder, conflating provider execution with command acceptance and storage waits. **Decision:** `conversation/application/composer-translation-status.ts` projects a compact, wrapping receipt inside the composer for send and manual Turn translations. The existing demand-scoped presentation ticker owns its one visible-demand timer and visibility listener; settlement, navigation away, and composition teardown release scheduling. Only pending operations and one terminal receipt are retained, never history. Elapsed seconds mean browser waiting (queueing/translation/saving/poll delivery), not provider execution duration. Actual returned model labels are shown on success; missing labels remain explicitly unknown. Cancellation and failure are distinct, terminal duplicate deliveries are idempotent, and task IDs fence stale terminal pushes. No transport or durable Turn write is added. A send command now acknowledges before its input translation runs, so the receipt covers command acceptance; a later translation verdict arrives on the input Turn and renders as the durable `translation-failed` tag under the human bubble. **Alternatives rejected:** showing the cheap-pool candidate as the actual model is misleading; calling the whole HTTP round-trip model execution time hides storage contention. Provider execution duration for historical turns is unavailable and is not fabricated. Specs: `composer-translation-status.test.ts` and the owning crate's test suite.
 
 ### Active Goal/flow progress context
 
@@ -2378,7 +2498,7 @@ exact machine-token sanitizer equivalence to a canonical completion is hidden.
 
 Executable evidence: `conversation-activity.test.ts`, `live-phase.test.ts`,
 `view-model/{goal-progress,terminal-segment-presentation}.test.ts` and Chromium
-`tests/visual/test_visual_goal_progress.py`: run/actor fences, phase parity,
+the owning crate's test suite: run/actor fences, phase parity,
 rich-round retention, narrow EN/ZH context, sidebar rate limits and settled cleanup.
 
 ## Committed model-routing projection
@@ -2437,7 +2557,7 @@ dirty-check readers test the sentinel for truthiness); re-rendering plan cards
 on every later adoption (papers over the refused load and leaves other
 preserveDraft readers, e.g. Catpaw, broken on a fresh page). Specification:
 `plans_refresh_loads_authority_when_none_staged` in
-`tests/providers/test_subscription_settings_cards.py`.
+the owning crate's test suite.
 
 Alternatives rejected: another whole-catalog GET wastes the successful PUT
 response; painting only the model list leaves reasoning controls stale; sharing
@@ -2445,8 +2565,7 @@ the mutable draft with the composer publishes unsaved changes; dropping every
 older-started read would also drop a provably newer server revision.
 
 Specifications: `tests/model_picker_startup.test.cjs`,
-`tests/frontend/test_settings_routing_projection.py`, and
-`tests/model_routing/test_model_reasoning_settings_browser.py`. The browser
+the owning crate's test suite. The browser
 journey verifies model/provider inheritance and no extra catalog GET after Save.
 
 ### Credential replacement settlement
@@ -2481,8 +2600,7 @@ clearing the map only at batch completion replays successful rotations after a
 later failure; assigning a partial receipt's revision to the draft risks writing
 stale secret references; replacing the entire Provider DOM loses active edits.
 
-Specifications: `tests/frontend/test_settings_credential_replacement.py`,
-`tests/providers/test_provider_credentials_view.py`, and the Provider browser
+Specifications: the owning crate's test suite, and the Provider browser
 credential replacement journeys exercise real edits during and after Save.
 
 ### Catpaw connection lifetime
@@ -2528,7 +2646,7 @@ reimport; a second Catpaw queue races the routing editor; resetting an import
 latch during rendering confuses observation with user intent; persistent local
 storage would introduce another owner/authentication-policy authority.
 
-Specifications: `tests/providers/test_catpaw_connection_lifecycle.py` exercises
+Specifications: the owning crate's test suite exercises
 the actual native adapter, shared authority and controls; Provider mutation
 contracts cover confirmation targets and atomic deletion. Backend local-import
 tests remain the service-policy authority.
@@ -2607,9 +2725,9 @@ rebuilding a bundle just to toggle can discard grants, probe evidence and
 sibling accesses; a browser credential cache creates a second secret store;
 a new global setting duplicates the existing owner route-availability policy.
 
-Specifications: `tests/providers/test_speech_routing_lifecycle.py`,
-`test_speech_provider_persist.py`, `test_speech_settings_browser.py`, and
-`tests/frontend/test_frontend_stt_settings.py` cover ordering, unchanged saves,
+Specifications: the owning crate's test suite,
+`test_speech_provider_persist`, `test_speech_settings_browser`, and
+the owning crate's test suite cover ordering, unchanged saves,
 late edits, receipts, secret retirement and the live Settings registry boundary.
 
 ### Provider Settings read projection
@@ -2637,7 +2755,7 @@ The projection adds only render-local indexes, with no retained cache or timers.
 
 Verification: `tests/provider_settings_projection.test.cjs` specifies identity,
 source indices, access isolation, legacy duplicates, pricing and picker
-eligibility. `tests/providers/test_provider_model_add.py` covers the retained
+eligibility. the owning crate's test suite covers the retained
 integration; the request-name, reasoning and manual-probe browser journeys cover
 the rendered surface. A seeded comparison against the pre-extraction readers
 matched 203 documents. Paired Node 22 measurements (3 warmups, 15 samples) for
@@ -2679,7 +2797,7 @@ made while a request was pending; incremental mutation plus rollback duplicates
 every changed field and can miss a later failure; independent face resolvers
 would let alias and model-add routing rules diverge.
 
-Specifications: `tests/providers/test_provider_model_staging.py` reproduces the
+Specifications: the owning crate's test suite reproduces the
 11 failure/concurrency cases before the fix. The native connection/model staging
 tests cover pure preparation, fault injection, policy preservation and failed
 Save semantics. The request-name browser journey adds a disabled-face model,
@@ -2719,7 +2837,7 @@ durability contract. Replacing the existing overlay with a native top-layer
 dialog would also alter styling and its relationship with retained error dialogs,
 so this change keeps the current view rather than introducing a second modal API.
 
-Specifications: `tests/providers/test_provider_model_picker.py` exercises pending
+Specifications: the owning crate's test suite exercises pending
 Save, refused preparation, reopened sessions, focus and retired DOM events using
 the actual retained view and native staging owner. Settings close/save tests
 cover disposal wiring; the Provider browser journey covers the registered actions.
@@ -2779,7 +2897,7 @@ older write response does not order the actual backend commands; a provider-ID
 guess or arbitrary matching bucket is not owner evidence; serializing every
 credential behind one queue would delay independent work.
 
-Specifications: `tests/providers/test_provider_credentials_view.py` covers
+Specifications: the owning crate's test suite covers
 retirement, draft replacement, staged edits, focus, failed reads, namespace
 selection, ordered writes and independent targets. The Provider browser journey
 reproduces a reveal response arriving after the real Settings close action.
@@ -2829,7 +2947,7 @@ treating every post-write refresh problem as write failure invites duplicate
 secrets; merging a partial receipt into an arbitrary newer draft would invent a
 conflict resolution policy without the full committed write response.
 
-Specifications: `tests/providers/test_provider_mutations.py` covers input
+Specifications: the owning crate's test suite covers input
 retirement, confirmation identity, retry and ordering, draft/CAS preservation,
 secret replacements and acknowledged refresh failures. The Provider browser
 credential editor journey exercises real cancel, Enter, refusal, retry and
@@ -2862,11 +2980,11 @@ write-origin field in the push contract and leaves the receipt racing opening
 and other-tab reads; waiting for live sync to settle adds a timing policy;
 rebasing a kept draft onto the new authority invents a merge policy.
 
-Specifications: `tests/providers/test_provider_mutations.py` drives the real
+Specifications: the owning crate's test suite drives the real
 live-sync and authority owners through both read orders, draft/secret
 preservation and write-chain admission;
-`tests/frontend/test_settings_routing_projection.py` pins the refresh rule; and
-`tests/e2e/test_provider_template_add.py` holds the receipt in real Chromium so
+the owning crate's test suite pins the refresh rule; and
+the owning crate's test suite holds the receipt in real Chromium so
 the wake-hint read is provably in flight while the new card opens.
 
 ### Surface projection and retirement ownership
@@ -2932,7 +3050,7 @@ Alternatives rejected: scanning or serializing the complete summary map on every
 streaming frame repeats work; a renderer force-refresh masks stale projection
 and adds another invalidation path. No new cache, event, poll or transcript state
 is introduced. Specs: `presentation/view-model/selection-deltas.test.ts` and
-`tests/frontend/test_frontend_conversation_surface_vite.py`.
+the owning crate's test suite.
 
 ### Composer voice capabilities and media lifetime
 
@@ -2994,11 +3112,10 @@ writing stale server fields. General local controls remain interactive.
 publishes config/pricing only from the current request/session. Its pending
 record retires inside the read before resolving waiters. Export uses a separate
 raw read and can finish after close without altering the active editor.
-`client-downloads.ts` owns readonly desktop/mobile markup and version projection;
-late failures cannot hide a later card, and unavailable iOS links return to an
-inert coming-soon row. Browser architecture probing shares one page-lifetime
-promise; it affects display only. The existing API facade forwards cancellation
-without changing endpoints, timeout/retry policy or backend authority.
+`client-downloads.ts` projects desktop and mobile availability independently.
+Session identity and the active platform request protect against late replies.
+Browser architecture probing shares one page-lifetime promise and only affects
+recommendations for the visitor's OS.
 
 Alternatives rejected: checking only the modal's open class accepts old results
 after reopen; only checking DOM presence does not distinguish reused elements;
@@ -3006,13 +3123,35 @@ clearing or aborting the shared routing owner on close can disrupt accepted
 writes; per-tab config caches duplicate authority. The common read session
 leaves specialized form/write lifetimes with their existing owners.
 
-### Desktop installer download layout
+### Device setup in Settings and Resources
 
-Desktop installer links share the mobile card styling, but put version, size
-and the recommendation below the installer name. The grid fits columns to
-available card width and lets installer details wrap without clipping them or
-the localized download action. The Chromium specification is
-`tests/visual/test_visual_settings_desktop_downloads.py`.
+An absent installer used to hide phone access or direct users to a guessed
+Windows archive. General keeps web access, phone QR and computer pairing
+available even when package discovery fails. The buttons enter the existing
+`resources`, `resources/remote` and `resources/add` routes. The add-device
+wizard links back to the desktop card through the `desktop-downloads` Settings
+jump. Only the wizard's explicit next step requests a pairing code.
+
+The browser card keeps the current proxy prefix or uses a server-advertised
+address when opened on loopback. On visibility it requests the existing
+remote-access status and displays a matching web QR. Copy and Windows URL
+or macOS webloc shortcuts open `#/resources` without session credentials.
+Opening Settings never mints a mobile login token. When the browser offers
+web app installation, `web-install.ts` retains that one-use prompt for an
+explicit click. The browser's regular install menu remains available.
+
+One desktop catalog read offers the newest validated package per OS and CPU,
+with the visitor's platform first. Windows uses the native installer. The
+card omits old versions, rejected files, release history and build metadata.
+If the visitor's installer is missing, the card says so before listing other
+platforms. Downloads use the proxy-aware authenticated route. Android and iOS show only
+individual links returned by health. Returning to the tab refreshes package
+discovery without polling. The remote access dialog offers
+web and Android connection codes on LAN even without a public tunnel or APK.
+It reads the APK link on demand when the app tab opens. Settings uses its own
+surface and ink tokens in every theme. Focused browser specs live in
+`settings/client-downloads.test.ts`, `devices/wizard.test.ts` and
+`devices/remote_access.test.ts` under `frontend/src/features/`.
 
 ### Settings save input and feedback ownership
 
@@ -3099,12 +3238,12 @@ pollers would preserve overlapping requests and duplicate cleanup. Resetting the
 editor from the login response would discard user work and bypass routing's
 committed-state authority.
 
-Verification: `tests/frontend/test_settings_import_oauth_lifecycle.py` exercises
+Verification: the owning crate's test suite exercises
 retired reads, confirmations, accepted writes, flow replacement, captured PKCE
 parameters, shared requests, timer release and retained drafts. Existing OAuth
 gate/exchange/reset/fallback specifications retain their real authorization code;
 classic fragment fixtures explicitly mount the real typed presentation scope.
-`test_settings_oauth_lifecycle_browser.py` verifies close/reopen and device resume
+`test_settings_oauth_lifecycle_browser` verifies close/reopen and device resume
 through actual controls with synthetic intercepted responses. The same fenced
 read owns the subscription status notice: loading and read failure are not
 rendered as a fresh signed-out result, and a superseded read cannot publish.
@@ -3144,8 +3283,8 @@ The exact flow
 GET can reconcile an ambiguous completion without retrying the write. A
 retired mount cannot paint or start a follow-on command. Treating the singleton
 or the desktop adapter inventory as the common roster was rejected. Verify
-with `test_settings_oauth_account_api_browser.py` (real v4 routes on loopback,
-synthetic upstream and vault) and `test_settings_oauth_accounts_browser.py`
+with `test_settings_oauth_account_api_browser` (real v4 routes on loopback,
+synthetic upstream and vault) and `test_settings_oauth_accounts_browser`
 (isolated widget behavior). The device reconnect specification exercises expired
 and locally cancelled attempts with two synthetic accounts, including keyboard
 focus, stopped polling, a fresh same-account flow, and unchanged default/neighbor
@@ -3159,7 +3298,7 @@ finish after conflict. Prepared normal requests retain their exact account and
 credential generation across default changes; the fixture checks their bearer
 and account headers with a fake transport, not a live model call.
 The single-tab default-switch specification in
-`test_settings_oauth_default_delayed_browser.py` seeds two connected local
+`test_settings_oauth_default_delayed_browser` seeds two connected local
 accounts without sign-in, delays an older roster response across Back/re-entry,
 and changes the default with the ordinary row buttons. The retired response
 cannot restore an older default or change either row's identity/status. Account
@@ -3185,9 +3324,9 @@ the committed routing authority, and close retires a pending catalogue read. The
 retained OAuth section keeps only action bridges into both owners. Alternatives
 rejected: a dedicated plan-key endpoint duplicates Provider creation; a browser
 plan list drifts from the templates. Verification:
-`tests/providers/test_subscription_settings_cards.py` (real `oauth.html`
+the owning crate's test suite (real `oauth.html`
 markup, synthetic transport) and the Kimi device scenarios of
-`tests/frontend/test_settings_import_oauth_lifecycle.py`.
+the owning crate's test suite.
 
 
 ### Settings independent tab activation and MCP reads
@@ -3462,6 +3601,92 @@ projection of Turns); tabs for progress, tasks and files ("Tabs" direction: the 
 files, so nothing hides behind a tab); KPI tiles with a one-line feed ("Digest" direction: more chrome, the
 summaries lost); a composer in the office (a second chat surface; the classic view is one click away).
 
+### Two-level Company Map & Independent Project Studios (2026-12-24)
+
+**Problem:** on real production workspaces with 8+ projects and many historical failed assignments,
+the single flat open-plan layout broke in three compounding ways: (1) seating unreviewed historical
+`failed` workers (`model.ts::SEATED`) put 257 non-running workers onto permanent zombie desks and
+inflated HUD exceptions to 261; (2) row-height equalization stretched short rooms to match the
+tallest room while `commons.ts::furnishArea()` and `diorama.ts::roomFurniture()` tiled 50+ identical
+decorative sofas/meeting tables/cafés across every spare strip; (3) global `contain` zoom shrunk
+the entire floor to ~0.23× scale, turning characters and the Owner's Office into unreadable specks.
+
+**Decision:** redesign `#/world` into a **two-level spatial game** sharing one stage, sprite atlas,
+actor/route engine, and dock (`layout.ts`, `diorama.ts`, `life.ts`, `scene.ts`, `drawers.ts`, `app.ts`):
+- **Live presence vs. Incident Board (`model.ts`, `drawers.ts`)**: only live work (`running`,
+  `queued`, `waiting`, `blocked`) occupies physical desks. Unreviewed failed assignments are collected
+  into `Team.failedIncidents` (surfaced via room `!N` alert pills, the Room Interior's back-wall
+  Incident Board, and a dedicated Room Incident Drawer with direct Brief/Chat/Attention-Center triage)
+  instead of occupying zombie desks or falsely flagging idle leads.
+- **Zero procedural furniture tiling (`layout.ts`, `diorama.ts`)**: retired `commons.ts` filler
+  tiling from `layoutOffice` and `roomFurniture`. The entire company has **strictly one** real
+  Company Atrium Terrace (beside the Owner's Office & Global Router in the top HQ Executive Wing)
+  housing the single Collaboration Lounge, Print Hub, and Coffee Bar; the bottom lobby holds only
+  the Entrance and Watchdog station.
+- **Level 1 — Company Campus Map (`mode: 'map'`)**: uniform architectural project studio modules
+  (`MAP_ROOM_W × MAP_ROOM_H`, never stretched by neighbours) showing room plaque, daily wage, live
+  mini-Kanban, Lead desk, up to `MAP_PREVIEW_SEATS` (6) active preview workers (`+N` overflow pill),
+  and `!N` incident badge. Active studios stay brightly lit with brass Router links while quiet
+  studios rest under a soft dim wash. Companies with >15 projects paginate cleanly across floors
+  (`1F`, `2F`, … at `MAP_ROOMS_PER_FLOOR = 12`) so the camera never shrinks people into ants.
+- **Level 2 — Independent Project Studio (`mode: 'room'`)**: clicking any studio on the map (or
+  using `1–9` / the bottom Room Switcher dock) enters that team's dedicated 1:1 studio interior
+  with full-size 8-seat workstation pods for all active workers, large back-wall Kanban board, Wall
+  Incident Board, ONE cozy Team Break Corner, central huddle table when idle, and a doorway/breadcrumb
+  (`Esc`) back to the Company Map.
+
+**Alternatives rejected:** keeping one single scrollable Gather-style mega-floor (loses 3-second
+company-wide situational awareness when zoomed in, or collapses readability when zoomed out);
+vertical elevator tower (mismatches the existing 3/4 top-down sprite & prop atlas); keeping
+historical failed workers seated with a cap (still mixes dead history with live presence).
+
+### Living office: real payroll, harness integration, docked session parity & beat-locked rendering (2026-12-13)
+
+**Problem:** the owner found the office still too monotonous and unable to replace the classic Session UI
+(2026-12-13): every real chat action still forced a full-page jump back to `#/chat`, personal/non-office
+conversations and New Chat were unreachable from the office, real daily LLM spend per project had no
+workplace representation, active agent-harness behaviors (swarms, background shell commands, live project
+boards, Watchdog signal counts) were disconnected from the floor, and the canvas ran continuous 60 fps
+frames even when everyone was seated and settled.
+
+**Decision:** supersede the 2026-11-18 hard eject-to-classic constraint while preserving calm single-click
+Brief as the default, and align every visual element, facility, and interaction 1:1 with real backend truth:
+- **Real daily workplace payroll (`GET /api/v4/router/office/payroll`, `tofu.office-payroll/v1`)**:
+  `packages/tofu-front-rs/host/src/routes/router/office_payroll.rs` aggregates real daily API turn spend via
+  `pricing::compute_cost` (exact-invalidation cache keyed per owner/date by `(rev, updated_at, usd_to_cny)`,
+  scanning only conversations active in the target day window in `TURN_USAGE_BATCH_SIZE = 64` batches) into
+  departments (Projects, Global Router, Watchdog, Owner Direct) and staff payslips, including prompt-cache
+  rebate savings (`cacheSavingsCny`). On the floor, real spend drives the Owner's Office Payroll Wall Board,
+  room-sign daily wage pills (`signs.ts`), logarithmic Lead desk coin stacks (`life.ts::drawWageStack`),
+  and floating `+¥` receipts (`particles.popWage`) whenever real daily spend increases. Clicking the board
+  or HUD payroll pill opens the interactive **Company Payroll Ledger** drawer (`drawers.ts`).
+- **Live agent-harness floor semantics**: `live.ts` reads `GET /api/v4/activity/background` (read-only,
+  push-coalesced) and `GET /api/v4/conversations`. `scene.ts` renders live in-room back-wall mini-Kanban
+  boards, orbiting Swarm orbs (`drawSwarmOrbs`), `>_` background command badges (`drawTerminalBadge`),
+  Router-to-active-project brass routing links, Watchdog radar/signal monitor (`drawWatchdogMonitor`), and
+  five interactive office facilities: Payroll Wall Board, Owner's Desk (All Sessions & New Chat), Coffee Bar
+  (Standby staff), Print Hub (Unread reports & deliverables), and Collaboration Lounge (Live swarms & commands).
+- **Complete in-office Session parity without duplicating chat code**: `01-workspace-dock.css` supports
+  `data-conversation-dock="brief" | "chat" | "payroll" | "desk"` plus `data-dock-wide="true"`. Single-click
+  opens calm Brief (`data-conversation-dock="brief"`, transcript transport suspended); switching `[Brief | Session]`,
+  double-clicking a person, clicking `+ New chat`, answering a question in chat, or picking any session in the
+  Owner's Command Desk docks the real `.chat-wrapper` in `grid-area: body` (`data-conversation-dock="chat"`)
+  and unsuspends `ConversationTurnStore` ONLY while docked chat is active. HUD & panel shortcuts invoke
+  Settings, Command Palette, Paper Studio, My Day, Resources, Project Brain, Debug Inspector, and New Project
+  directly over or from `#/world`.
+- **Algorithmic performance (zero tuning hyperparameters)**: `scene.ts` caches `teamsByKey`, `zoneByKey`,
+  `lightsCache`, `tagLinesCache`, and `hitsById`, batches all tags/signs/tooltip into one `frame.screen()`
+  pass, and switches `nextWake()` to beat-locked keyframe intervals (`BEAT_MS = 125 ms` when active & settled,
+  `IDLE_TICK_MS = 250 ms` when idle & settled; `0` only during smooth walking, tweens, drops, particles, or
+  exceptions). `office-game/engine/stage.ts` replaces `JSON.stringify` target diffing with zero-allocation
+  structural comparison.
+
+**Alternatives rejected:** building a second chat renderer or mini-composer inside `features/world/`
+(duplicates streaming, rich choices, composer, model picker and tools; violates Standing Principle #4);
+synthesizing decorative salaries or fake office events (violates truth-first alignment); throttling canvas
+FPS via an arbitrary user knob or frame-skipping cap (violates Standing Principle #5 — beat-locked wake
+scheduling aligns wakes exactly with animation keyframe boundaries instead).
+
 ### Office art direction (2026-11-17)
 
 **Problem:** the owner found the office "still far too ugly" (11-17): flat pastel rooms that were mostly
@@ -3523,7 +3748,7 @@ The rules that keep it a status board:
   benches, floor lamps, credenzas, bordered rugs), signs, clocks, tags, bubbles, the alarm ring, steam and
   confetti are drawn procedurally in the same style. Room floors are quiet (carpet tiles a 4.5 % tone apart,
   narrow boards close in tone, sparse terrazzo, faint broadloom bands), so the people and signals on them
-  carry the contrast. Every asset is original to Tofu (generated by `scripts/gen_world_art.py` or drawn in
+  carry the contrast. Every asset is original to Tofu (generated by `scripts/` or drawn in
   code; no third-party art; no licence to record).
 - **Camera and composition**: the whole office still fits the view. Rooms in a row share its height (a
   window taller than the plan gives its spare height to the rooms, `layout.ts`) and the head desk and pods sit
@@ -3633,8 +3858,17 @@ the entrance while nobody else moved, and the art had decoded at 0.8 s (6.9 s be
 - Animating tool calls or attempt churn: it is noise, not progress; only presence changes and reports move.
 - PixiJS/three.js: a second engine beside the office game stage.
 
-**Measured:** not yet on production. The frame, long-task and heap figures with 351+ agents on live data
-replace this line once recorded after the R3 restart window.
+**Measured (2026-12-15, Headless Chromium 159 @ 1600×960 DPR 2, 5.85M backing px, software rasterizer):**
+- **Problem:** Profiling the Canvas2D office game stage under real DPR 2 workloads exposed four structural bottlenecks: (1) `floorLayer` and `lightLayer` were keyed by viewport `ctx.getTransform()`, forcing full redraws (`floorDirect=12`) and 23 MB offscreen rebuilds (`lightBuilds=12`) on every pan frame (**3.0 FPS**, `p50=266.6 ms` with 50 actors); (2) walking animations set `targetsDirty = true` on every frame (`294` `.evo-target` DOM mutations per burst) and `pointer.ts` called `getBoundingClientRect()` on every `pointermove`; (3) an idle office woke 4×/s (`IDLE_TICK_MS = 250`, `15` paints / `15` timers per 3 s window) solely for wall-clock second hands; and (4) dense layouts clipped worker nameplates over hair, overlapped lead `!` emblems onto room plaques, overflowed the Owner's Office Payroll Wall Board, and overlapped `FLOOR_CARD` onto Lead Office props while leaving Lead Office wall clocks handless.
+- **Decision:**
+  - **1:1 world-space `floorLayer` & zero-offscreen direct grade (`scene-layers.ts`, `diorama.ts`, `scene-renderer.ts`):** rasterize `floorLayer` once in world space at exact viewport density (`Math.min(devicePerUnit, ART_SCALE)`) and blit only the visible viewport sub-rect under an identity transform at integer device pixels (0% resampling during steady state and panning; bilinear mip fallback during active zoom). Replaced the 23 MB `lightLayer` offscreen buffer with cached-gradient direct `drawGrade` + a pre-baked 64×64 radial lamp sprite, cached per-zoom name-tag bitmap sprites (`life.ts`) and place plaques (`signs.ts`), added exact viewport frustum culling, and kept `'high'` smoothing strictly inside one-time offscreen builders while using fast bilinear (`'low'`) on live per-frame sprite passes.
+  - **Zero-thrash stage & zero-CPU idle (`office-game/engine/{loop,camera,pointer,paint,stage}.ts`, `world/{scene,scene-targets}.ts`, `lead-office/{layout,art,scene}.ts`):** pre-allocated `SceneFrame`, cached `DOMRect` in `pointer.ts`, batched `.evo-target` updates via `prevById` diffing + stale `dataset` key pruning, decoupled live walking pointer hit-testing (`hitAt`) from accessible DOM target sync, rounded sub-ms beat wakes with `Math.max(1, Math.ceil(wake))`, switched idle wall-clock updates to `MINUTE_MS`, marked `lead-office/scene.ts` `opaque: true`, and watched live DPR changes via `matchMedia`.
+  - **Visual polish & interaction closure:** included half-pill clearance in `deskTagY`, offset lead emblems below `BACK_WALL`, fitted/clipped `drawPayrollWallBoard`, distinguished `blocked` workers with an amber pause badge (`blockedBubble`) vs queued `thinking`, compacted `FLOOR_CARD` (`height: 42`) with live clock hands + role-differentiated monitor screens + server-rack LEDs in Lead Office, and added `Shift+Drag`/toolbar marquee selection (`框选`) with floating quick-jump bar, clickable room back-wall mini-Kanban boards (`mode: 'board'`), live zoom readout, and `1-9` / `F` / `M` / `/` / `0` / `R` / `Esc` shortcuts.
+- **Measured before → after (same fixture & hardware):**
+  - Steady active 14 actors (dark / light): **56.4 → 60.3 / 59.6 FPS** (`floorHits=100%`, `targetMutations=0`, `-23.4 MB` offscreen light VRAM).
+  - Stress 50 actors zoomed pan + report walk: **3.0 → 24.9 FPS (+8.3×)**, **`p50` 266.6 → 33.3 ms (-87.5%)**, **`p95` 299.9 → 50.0 ms (-83.3%)**, `floorDirect` **12 → 0**, `lightBuilds` **12 → 0**.
+  - Idle 5 actors (3 s) & hidden tab: **`idlePaints` 15 → 0**, **`idleTimers` 15 → 0**, **`hiddenPaints` = 0**.
+- **Alternatives rejected:** throttling FPS via a tuning cap or shrinking backing DPR below native density (violates Standing Principles #3 and #5 and blurs retina text); keeping a full-canvas 1× `lightLayer` blitted under `'high'` smoothing (measured ~90 ms/frame Skia 16-tap bicubic stall).
 
 Specifications: `model.test.ts`, `events.test.ts`, `brief.test.ts`, `live.test.ts` and `layout.test.ts`
 use recorded live shapes (`testing/recorded.ts`); `attention.test.ts`, `world-dom.test.ts`; walkways
@@ -3645,12 +3879,10 @@ stage's spatial focus and view-fit camera `office-game/testing/engine.test.cjs`;
 card, answer binding, marker and status clearing, paging and per-lead questions `question-card.test.ts`; the office
 brief's timeline, files, hint re-read, Worker steps and classic hand-off `office-brief.test.ts`;
 `conversation/application/question-focus.test.ts`, the question target in `conversation-viewport.test.ts`, the
-real-browser reveal, highlight and reply chip `tests/visual/test_visual_answer_in_conversation.py`; the cold office
+real-browser reveal, highlight and reply chip the owning crate's test suite; the cold office
 read and loading state through the real transport (`live-office-read.test.ts`, `app.test.ts`); the shell,
-send and held-office-read journeys `tests/e2e/test_e2e_world_office.py`. Live read-only review uses
-`scripts/browser_crash_repro/readonly_proxy.mjs --frontend-upstream` (page from a scratch server running
-the candidate, API reads and push from production, every write refused and logged), or `--frontend-dir`
-for a frontend-only candidate build.
+send and held-office-read journeys the owning crate's test suite. Live read-only review previously used
+the retired `readonly_proxy.mjs` helper (`--frontend-upstream` or `--frontend-dir`) against a scratch candidate build.
 
 **Before it can replace the classic default for good:**
 - A busy-change push hint (proposed to HARNESS-1C): without it a team page is re-read on member hints.
@@ -3694,3 +3926,205 @@ key is corrected in all seven locales offline; no translation service is used.
 Executable specifications live in `features/devices/views.test.ts` (synthetic peers
 and desktop/narrow viewport parameters) and the Devices store/navigation suites.
 These DOM tests do not establish real-browser layout or actual-device behavior.
+
+## Frontend-Backend Wire Parity, Connectivity UX & LLM Navigation Map (2026-12-07)
+
+**Problem:** End-to-end connection resilience and LLM discoverability had seven silent failure modes:
+1. Rust `native_storage_error_response` omits `error.message` (providing `detail` + `extensions.storageCode`), causing `normalizeErrorEnvelope` to demote 503 storage outages to `"Unknown error"` and miss `storageUnavailableObserver`; RFC 7807 `problem+json` `storage_unavailable` / `database_unavailable` responses were similarly unobserved.
+2. Outer gateway 401/403 bare-string JSON (`{"error":"Unauthorized"}`) was wrapped into `source: 'frontend-legacy'` envelopes, defeating `isGatewayAuthRejection`; non-iOS browsers also received no re-auth UX.
+3. `resolvePath` double-prefixed already-prefixed reverse-proxy subpaths; `paperBuildApi.bytes()` ignored `!response.ok`; `endpoint-registry/ports.ts:failRetriedWrite` bypassed `observeHttpFailure`; `MultiplexedConversationSource` discarded HTTP close codes, letting `conversation-sync.ts` loop forever every 15s on permanent 401/403/404/410 failures; `arxiv-fetch.ts` leaked superseded SSE streams; `boot-splash.ts` polled at a flat 2s interval and broke on 401/403 from `/api/v4/boot`; `push.js` never reconnected on unexpected `1000` close or surfaced `1008` policy refusal.
+4. `backend-availability-monitor.ts` and `storage-availability-monitor.ts` mounted fixed `top: 0` crimson inline-styled bars that overlapped each other and ignored safe-area insets.
+5. `settings_panels` had a 12-vs-13 split-brain between `frontend/src/settings-panels/` and `static/settings_panels/`, `frontend/authoring-inputs.json` still referenced deleted the retired frontend_bundle_canary Python script, and LLMs had no single-hop frontend map or live surface inspector.
+
+**Decision:**
+- Harden `api/errors.ts`, `core/native-bridge.ts`, `api/transport.ts`, `api/endpoint-registry/ports.ts`, `api/paper-build.ts`, `core/conversation-event-multiplexer.ts`, `core/conversation-sync.ts`, `features/paper/arxiv-fetch.ts`, `boot-splash.ts`, and `runtime/sections/push.js` with end-to-end Vitest parity specs (`frontend/src/api/wire-contract-parity.test.ts`).
+- Consolidate connectivity status into one stacked, token-styled, safe-area-aware host (`frontend/src/connectivity-banner-host.ts`, `data-surface="connectivity-status"`) serving backend unavailability, storage recovery, and session-expired banners without overlap.
+- Unify all 25 settings panel fragments under `frontend/src/settings-panels/`, add read-only `window.__tofuInspect.inspectSurfaceTree()` in `application.ts`, fix `authoring-inputs.json` to reference `scripts/frontend_bundle_canary.mjs`, add `scripts/gen_frontend_map.mjs` (`docs/FRONTEND_MAP.md`) + `npm run check:frontend:fast` + `npm run audit:ui`, and add domain `AGENTS.md` maps for `styles/application/` and `runtime/sections/`.
+
+**Alternatives rejected:** Suppressing 401/403 errors globally in `transport.ts` would hide genuine API credential errors (only outer gateway rejections trigger auth-expiry UX); polling indefinitely on 404/410 conversations wastes battery and bandwidth.
+
+**Tracked backend follow-ups (resolved / refined 2026-12-08):**
+- `packages/tofu-front-rs/host/src/routes/non_v4.rs`: `/api/health` intentionally stays non-blocking liveness-only (`storage.ready: true`); `storage-availability-monitor.ts` now exposes `reportUnavailable()` invoked directly on HTTP 503 `storage_unavailable` responses so post-startup storage outages surface immediately without waiting on liveness probes.
+- `packages/tofu-front-rs/host/src/routes/pages.rs`: `css_link_tag` now caches hashed stylesheet tags by `(mtime, file_size)` instead of re-reading and SHA-256 hashing `static/styles.css` synchronously on every `GET /` request.
+- `frontend/src/application.ts`: `window.__tofuInspect.getDiagnosticsSnapshot()` now exposes read-only theme, resolved core tokens, workspace, active connectivity banners, WS push latency, and mounted declarative surfaces in one call; all 8 surfaces under `frontend/src/surfaces/` carry unit specs.
+
+## Unified Resource Hub & Sidebar Resource Dock (2026-12-08)
+
+**Problem:** The sidebar footer ("设备") showed only a flat single-line node counter and jumped into a bare accordion page where paired nodes, Fabric hardware/network telemetry, Google Colab (Gemini managed compute), proxies, storage engine capacity, subscriptions, and cloud drives were disconnected or absent.
+
+**Decision:**
+- Add pure domain model `packages/tofu-resource-fabric/src/hub.rs` (`tofu.resource-hub/v1`) and native Rust aggregator + custom cloud-drive/compute/network registry + live HTTP/mount probe endpoints in `packages/tofu-front-rs/host/src/routes/resources_hub/` (`/api/v4/resources/hub*`), registered in `contracts/api_v1.yaml` with owner-scoped Fernet secret sealing (`resource_hub.items.v1`) and push invalidations (`notify_devices_changed`).
+- Upgrade the sidebar footer into a multi-pillar Resource Dock (`#sidebarResourceDock` / `#sidebarDevicesPill`, `38-devices-pill.css`, `devices-pill.ts`) with a floating Quick-Peek overview card (`#resourceDockPeek`) and canonical `#/resources` routing (preserving `#/devices/*` full backward compatibility in `page-host.ts` and `navigation.ts`).
+- Ship lazy declarative `lit-html` surface `frontend/src/surfaces/resource-hub/` (`index.ts`, `view.ts`, `add-modal.ts`, `surface.css`, `surface.test.ts`) mounted inside `devices/page.ts` when `GET /api/v4/resources/hub` is served, featuring 5 interactive category pillars, live telemetry meters, inline Colab & Cloud Drive actions, and a unified blueprint connect/edit modal while preserving collapsible Fabric catalog/topology/fleet workbenches underneath.
+
+## Off-screen Turn Containment & Streaming Markdown DOM Stability (2026-12-13)
+
+**Problem:**
+1. `23-reading-context-rail.css` unconditionally applied `.message:has(> .turn-ctx) { content-visibility: visible; contain: layout style; }`, defeating `.message { content-visibility: auto; }` on 100% of turns because `surface-turn-renderer.ts` mounts `<aside class="... turn-ctx" hidden>` on every turn.
+2. During live token streaming, `setStreamingMarkdownHtml` (`conversation/ui/renderers/stable-dom.ts`) only patched plain `<p>` tails in place: growing `<pre><code>` blocks and `<ul>`/`<ol>` lists replaced their entire tail element every frame, resetting horizontal `scrollLeft` and native text selection. Meanwhile `rich-response/markdown.ts` called `resetManagedHtml(el)` unconditionally on every streaming render even when no inline citation/choice mounts were active, invalidating `_tofuRenderedHtml`.
+3. Demand-only feature CSS (Artifacts panel/library, Local Knowledge workbench, My Day modal shell, Settings/Onboarding modal rules) and `highlight.js/styles/github-dark.css` still shipped in the eager startup CSS payload.
+
+**Decision:**
+- Scope `.message:has(> .turn-ctx:not([hidden])) { content-visibility: visible; contain: layout style; }` inside `@container chatpane (min-width: 1056px)` in `23-reading-context-rail.css` so off-screen turns without a visible desktop context rail regain `content-visibility: auto` while visible sticky rails keep full layout containment.
+- Extend `setStreamingMarkdownHtml` in `frontend/src/conversation/ui/renderers/stable-dom.ts` with O(delta) `patchStreamingPre` (appending deltas directly to the existing `<code>` `Text` node while syncing `<pre>` classes/attributes and `.code-header` metadata in place) and `patchStreamingList` (preserving identical leading `<li>` nodes and appending plain-text deltas on the active `<li>`). Guard `resetManagedHtml(el)` in `frontend/src/rich-response/markdown.ts` behind `if (previous?.mounts.length)`. Verified by `frontend/src/conversation/ui/renderers/stable-dom.test.ts` and `frontend/src/rich-response/citation-integration.test.ts`.
+- Long code blocks start collapsed. When a reader expands a top-level block, `stable-dom.ts` keeps its toggle, focus and horizontal scroll through new lines and final highlighting. It reuses the block only when the language and toggle match and the code is unchanged or grows by appending text. Replacement code gets the renderer's default.
+- Streaming paragraphs and list items keep matching inline nodes mounted and update only the changed end of a text node. The final paragraph or list keeps that prefix through settlement. This preserves link focus and selected prose before newly formatted words. A changed link destination replaces the link even when its label stays the same.
+- A growing Markdown table keeps its horizontal scroll position, focused links and selected text in unchanged cell prefixes through settlement. Both table update paths preserve row separators so later prose can reuse the table. Tables with multiple row groups or extra sections use the complete parsed markup to keep every row visible.
+- Add demand-loaded `frontend/src/features/artifacts.ts` (importing `18-artifacts-panel.css` alongside `artifacts-runtime.generated.js`), remove `highlight.js/styles/github-dark.css` from `vendor-runtime.ts`, and defer `21-local-knowledge.css` and `07-settings-providers-onboarding.css` (`static/styles.css` `235.8` → **`222.0 KiB`** level-9 gzip; eager `application-*.css` drops `github-dark.css`; `frontend/src/main.ts` JS `623.6 KiB` gzip vs `628 KiB` ceiling).
+
+**Alternatives rejected:** Removing `<aside class="turn-ctx">` from turn markup would complicate sticky rail projection when a rail activates mid-turn; heuristic token throttling or debounce windows in `setStreamingMarkdownHtml` would violate the zero-hyperparameter rule and add perceived lag instead of fixing DOM identity directly.
+
+## Tier-A Demand-Only CSS Deferral, Startup JS Round-2 Deep Split & 60fps Streaming (2026-12-14)
+
+**Problem:**
+1. After `tranche6` (`esbuild` CSS minification and retiring the legacy settings stylesheet), critical `static/styles.css` still shipped `723,748 B` raw (`108.1 KiB` level-9 gzip) because 33 demand-only feature sheets (Project modal/folder browser, Swarm/agent dock, Image Generation mode, Timer panels, Browser setup, Log Clean, Memory shell, File-change modal, Artifact review, Specialty tool-round cards, Selection popup) remained in critical `sections`.
+2. Eager startup JS (`frontend/src/main.ts` = `482.6 KiB` gzip; `application-*.js` = `1,414.79 kB` raw) still bundled non-first-paint subsystems: leaked Orchestration flow-picker & Paper preview/proposal imports in `_prelude.js`, specialty tool-round presenters (`ui/tool_rounds*.js`), secondary block renderers, residual eager swarm overlay & background-activity runtime, secondary interaction-only widgets (`selection-popup`, `selection-branch`, `composer-options-sheet`, `voice-input`, `image-viewer-actions`, `thinking-depth-slider`, `round-directory-navigation`, `turn-navigation`, `turn-review`, `explicit-fallback-recovery`, `compaction-history-state`, `api/automations`), 28 non-boot async `endpoint-registry` domains, and post-boot diagnostics (`perception-recorder`, `debug-runtime-owner`, `browser-responsiveness-monitor`).
+3. On 100+ tool-round and code/table-heavy streaming sessions, five per-token hotspots degraded frame pacing: synchronous post-write `writeBottom()` inside `followLatest(false)` forced layout on every token; `surface-engine.ts` ran two full-subtree `root.querySelector()` walks and `surface-turn-renderer.ts` ran 7 `Array.from(content.children)` flat-schema adoption loops per turn per commit; open trailing fenced code blocks re-ran `marked.parse` + `DOMPurify.sanitize` + `scratch.innerHTML` (with synthetic trailing `\n` defeating `patchStreamingPre`) while ordered lists and GFM tables re-parsed O(N²); `RoundOutline.completeBlock` queried every mounted historical tool row on every frame; and `info-rail.js` observers fired on every chat mutation even with zero visible `.turn-ctx` rails.
+
+**Decision:**
+- **Tier-A CSS deferral:** Move 33 lazy-owned sheets from `sections` to `deferredSections` in `frontend/src/styles/application/manifest.json` (splitting permanent sidebar `#folderTabs` rules into `31-folder-rail.css`, keeping topbar timer/badge rules in `08-conversation-signals.css` and capability toggle active rules in `14-capability-controls.css`), statically importing each sheet in its lazy TS owner (`features/project*.ts`, `conversation/ui/folder-settings.ts`, `features/swarm-runtime.ts`, `agent-sidebar-dock.ts`, `features/image.ts`, `conversation/ui/renderers/media-blocks.ts`, `features/utility-panels.ts`, `features/browser-extension.ts`, `surfaces/log-clean/index.ts`, `features/memory/panel.ts`, `features/misc.ts`, `rich-response/artifact-review.ts`, `conversation/ui/project-receipt/index.ts`, `features/tool-rounds-runtime.ts`, `selection-popup.ts`). `static/styles.css` drops from **`723,748 B` (`108.1 KiB` gz)** to **`606,700 B` (`92.2 KiB` gz)** (`-117.0 kB` raw / `-15.9 KiB` gz).
+- **Startup JS Round-2 Deep Split:** Add `tool-rounds` (`tool-rounds-runtime.generated.js` behind `ui/tool_rounds_proxy.js`) and `background-activity` (`background-activity-runtime.generated.js` behind `background_activity_proxy.js`) lazy runtime bundles, `classic-conversation-renderers-lazy.ts` for runtime rendering (retaining synchronous `classic-conversation-renderers.ts` for specs), `thinking-depth-policy.ts` pure policy split, `createLazyAsyncDomain` Proxy for 28 non-boot `endpoint-registry` domains, demand-loaded facades for Orchestration flow picker, Paper preview/proposals, interaction-only popups/navigation/voice/review/fallback/compaction/automations, and post-paint loading for `debug-runtime-owner.ts`, `browser-responsiveness-monitor.ts`, and `perception-recorder.ts` (keeping `diag_collect.js` eager). `frontend/src/main.ts` drops from **`482.6 KiB` gzip** (`application-*.js` **`1,414.79 kB` raw**) to **`379.6 KiB` gzip** (`application-*.js` **`1,072.51 kB` raw**) — **`-103.0 KiB` gzip (`-21.3%`) / `-342.3 kB` raw (`-24.2%`)**.
+- **60fps streaming hot path:** Defer `writeBottom()` inside `followLatest(false)` (`conversation-viewport.ts`) strictly to `scheduleAfterLayout` (zero sync post-write layout reads; `force: true` stays immediate); replace `surface-engine.ts`'s two per-commit `root.querySelector` walks with incremental visibility tracking via `ManagedTurnElement.{_tofuContextRail,_tofuBlocksLater}` and gate `surface-turn-renderer.ts`'s flat-schema adoption loop with a per-surface `WeakSet<HTMLElement>`; add an O(delta) open trailing fenced code block fast path (`markdown/streaming-prefix.ts`, `markdown/index.ts`, `stable-dom.ts`), extend `findStreamingTightListSplit` to ordered `<ol>` lists, and add `patchStreamingTable` + offset-tracked `patchStreamingTableFromOffsets` in `stable-dom.ts`; memoize `RoundOutline.completeBlock` via `WeakMap` (`round-outline.ts`); and short-circuit `info-rail.js` `ResizeObserver`/`MutationObserver` callbacks when zero visible `.turn-ctx` rails exist. Verified by Vitest specs in `conversation-viewport.test.ts`, `stable-dom.test.ts`, `round-outline.test.ts`, and `markdown/streaming-fast-paths.test.ts`.
+
+**Alternatives rejected:** Adding token debounce/throttle timers or frame-skipping heuristics would violate Principle 5 (zero tuning hyperparameters) and add visible latency; splitting `classic-conversation-renderers.ts` into an async-only interface would break synchronous unit/golden test specs instead of cleanly composing a lazy runtime facade beside it.
+
+## Calm Editorial Navigation, Command Palette, Settings Consolidation & Lazy Dialogs (2026-12-15)
+
+**Problem:**
+1. Core user journeys suffered from discoverability and navigation clutter: Knowledge Studio was buried as Settings tab #7; `#topbarTools` crowded everyday workspaces with `#debugToggle` exposed to all users; Welcome Launchpad duplicated topbar Office/Paper links and had a duplicate `#welcomeStudioLaunchpadHost` DOM ID bug; and Settings fragmented 20 tabs across mismatched groups (splitting Model Selection, Providers, Models, and OAuth across 4 separate entries while hiding tab search on mobile).
+2. Keyboard-first controls had sharp UX defects: `surfaces/command-palette/` advertised an unwired `⌘N` shortcut, hardcoded `isZh` prose and macOS-only `⌘` glyphs, showed bare `convId` subtitles, and missed model switching and direct jumps to Knowledge/Resources/Media/Trace; `application-shell/model-picker/index.ts` lacked arrow-key navigation and auto-focus, gated search/settings behind a magic `> 10` model threshold (violating Principle 5), rendered `"Loading models…"` forever on 0-model catalogs, and exposed raw `<b>` markup from `msg.tooManyModels`.
+3. Paper Reader's 6 `flex: 1` tabs squished labels on split viewports while Report and Review each rendered redundant 8–9 button toolbars; `index.html` eagerly shipped four large static legacy `.modal-overlay` subtrees (`#dailyReportModal`, `#browserExtensionModal`, `#memoryModal`, `#applyModal`), `#riDrawer` rendered duplicate close buttons, and `#deliverableStudioBar` hardcoded Chinese labels.
+
+**Decision:**
+- **Top-level Knowledge Studio & slimmed navigation:** Promoted Knowledge Studio to a first-class page route `#/knowledge` via `frontend/src/features/knowledge-workspace.ts` (wired into `application-shell/page-host.ts` and `application.ts`, mounting the shared `knowledge-tab.ts` workbench). Reduced `#topbarTools` to 4 everyday destinations (`Office`, `Paper`, `Knowledge`, `Context`) plus `#netLatencyBadge`, hid `#debugToggle` unless `debug_mode` is enabled (`runtime/sections/settings/mcp.js`), and added a Trace Inspector launcher card in `frontend/src/settings-panels/advanced.html` plus a `⌘K` action. Refactored Welcome Launchpad (`application-shell/studio-launchpad.ts`, `surfaces/studio-launchpad/view.ts`) to a focused 2×2 grid of 4 starting intents (`project`, `paper`, `knowledge`, `deliverables`) and eliminated the duplicate `#welcomeStudioLaunchpadHost` DOM ID in `main_conv_lifecycle.js`.
+- **Settings 20 → 8 consolidation:** Grouped Settings into 8 primary destinations (`general`, `models_hub`, `capabilities`, `tools`, `network`, `channels`, `context`, `system`, plus maintainer-only `experiments` preserving the exact opensource stripping markers consumed by `packages/tofu-front-rs/host/src/routes/pages.rs`) via `frontend/src/features/settings/hub-tabs.ts` and `core-panel.ts`. Unified Providers, Models, Model Selection, and OAuth into one segmented "Models & Access" hub, kept the sidebar search input visible on mobile synced with `#settingsTabSelect` (`tab-filter.ts`), and extended `scripts/gen_ui_nav_targets.mjs` to extract `SETTINGS_SUBTAB_META` into `contracts/ui_nav_targets_v1.json` so every legacy jump target routes seamlessly.
+- **Super `⌘K` Command Palette & Model Picker ergonomics:** Added `frontend/src/core/platform-shortcut.ts` (`⌘` on Apple platforms, `Ctrl` elsewhere) consumed by `command-palette` and `shortcuts-help`; removed phantom `⌘N`, localized all palette copy across 7 languages via `t()`, added live model switching, direct workspace jumps, and `Folder · Time` conversation subtitles. Upgraded `application-shell/model-picker/index.ts` with `↑`/`↓`/`Home`/`End` keyboard navigation, auto-focus on open, removal of the `> 10` threshold (Principle 5), an actionable Connect Provider CTA when the authoritative catalog is empty (`loading: false`), and safe DOM `<strong>` rendering for inline `<b>` hint markup (`tests/model_picker.test.cjs`).
+- **Paper Studio & `index.html` lazy `<dialog>` slimming:** Collapsed Paper Reader's Report and Review toolbars (`application-shell/fragments/paper_workspace.html`, `features/paper/reader-prefs.ts`) into a clean single-row bar + `Display & actions` popover with symmetrical `A−`/`A+` controls, localized selection actions, and horizontally scrollable non-squishing tabs. Created `frontend/src/surfaces/lazy-modal-dialog.ts` and migrated `#memoryModal`, `#dailyReportModal`, `#browserExtensionModal`, and `#applyModal` out of `index.html` (`-202` lines) into lazy `lit-html` native `<dialog>` surfaces (`surfaces/{memory,myday,browser-extension,apply-code}-dialog/`), removed `#riDrawer`'s duplicate close button, and localized `#debugTitle` and `#deliverableStudioBar`.
+
+**Alternatives rejected:** Keeping `> 10` search gating in the model picker violated Principle 5 and hid search/settings for mid-sized catalogs; rendering `msg.tooManyModels` via `innerHTML` would reintroduce an HTML injection sink; hard-deleting legacy Settings tab jump IDs would break deep links and tests instead of routing through `SETTINGS_SUBTAB_META`.
+
+## Headless Agent Core Convergence & Declarative Thin Frontend (2026-12-16)
+
+**Problem:**
+1. Thin HTTP route modules (`packages/tofu-front-rs/host/src/routes/paper_pipeline.rs`, `packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs`, `packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs`, `packages/tofu-front-rs/host/src/routes/myday/decomposition.rs`, `packages/tofu-front-rs/host/src/routes/daily_report.rs`, `packages/tofu-front-rs/host/src/routes/uploads.rs`, `packages/tofu-front-rs/host/src/routes/agents.rs`) carried volatile `OnceLock<Mutex<HashMap>>` task maps, 8 direct upstream LLM HTTP bypasses with hardcoded `12_000`/`8_000`-char truncations (violating Principle 5), and duplicated BM25/redaction code.
+2. Five parallel client task transports and 6 hand-rolled polling loops (`frontend/src/features/paper/qa.ts`, `frontend/src/features/paper/report-task-transport.ts`, `frontend/src/features/paper/push-transport.ts`, `frontend/src/features/paper/deepen.ts`, `frontend/src/features/paper/recommend.ts`, `frontend/src/features/paper/report-review-translation.ts`, `frontend/src/features/orchestration/ephemeral-run.ts`, `frontend/src/features/orchestration/cursor-poller.ts`, `frontend/src/runtime/sections/translation.js`, `frontend/src/runtime/sections/ui/finish_info.js`, `frontend/src/runtime/sections/ui/streaming_swarm_panel.js`, `frontend/src/features/media-studio/composer-bar.ts`) kept polling even while PushHub and Conversation Sync v3 multiplexed SSE were open, and Paper QA duplicated tool-round reduction and DOM reconciliation.
+3. Seven UI entrypoints drove the agent by pasting raw localized prompt walls and internal tool names into DOM `#userInput` (`frontend/src/conversation/ui/cinema-director/controller.ts`, `frontend/src/conversation/ui/cinema-director/slide-studio.ts`, `frontend/src/conversation/ui/motion-card/cinema.ts`, `frontend/src/conversation/ui/motion-card/production.ts`, `frontend/src/features/media-studio/composer-bar.ts`, `frontend/src/features/browser-site-packs-hub.ts`, `frontend/src/features/paper/chat-composer.ts`, `frontend/src/features/devices.ts`, `frontend/src/application-shell/studio-launchpad.ts`).
+4. Frontend presentation modules ran brittle regex heuristics over raw protocol text (`frontend/src/conversation/presentation/lead-signal-classification.ts`, `frontend/src/conversation/presentation/tool-injection-presentation.ts`, `frontend/src/conversation/presentation/tool-edit-outcome-parsing.ts`) and cross-round swarm stitching (`frontend/src/runtime/sections/ui/streaming_swarm_panel.js`), while duplicate Slides editors and legacy image-generation runtime sections (with client-forged Turn projections) remained active.
+
+**Decision:**
+- **Rust headless execution & durable storage:** Route Paper, Translate, and My Day completions through `TaskExecutionPort` (`packages/tofu-server/src/native_execution/headless_text.rs`, using `NativeNetworkBinding` for remote providers and direct loopback without arbitrary char truncations), migrate all volatile route task maps onto durable Storage V2 records, and replace inline BM25/redaction in `packages/tofu-front-rs/host/src/routes/agents.rs` with `tofu-memory`.
+- **Canonical push-first transport & Headless Paper Session:** Introduce `frontend/src/core/task-event-transport.ts` (`observePushFirstTask`, `ingestTaskEvent`, `ingestTaskReplayPage`) and `frontend/src/features/paper/headless-session.ts` (`paperSessionConversationId`, `applyPaperToolRoundEvent`, `reconcilePaperToolMarkup`). All Paper tasks, Orchestration runs (`orchestration` channel), Turn translations (`translate` channel + `notify_conv_changed`), Swarm waiting blocks (`swarm` channel + TurnStore `_swarmSnapshot`), Swarm panel reconciliation, and Media Studio jobs arm zero periodic polling timers while PushHub is connected, reconciling once on `pushOnReconnect`.
+- **Strongly-typed `submitTurnIntent()`:** Extend `contracts/conversation_sync_v3.yaml` with `TurnIntentPayload` (`CreateTurnRequest.turnIntent`, `TurnProjection.turnIntent`), resolve a closed 20-intent catalog in Rust (`packages/tofu-core-utils/src/turn_intent.rs`, `packages/tofu-front-rs/host/src/routes/conversations_ext/turn_submit.rs`, `packages/tofu-core-rs/src/engine/serve/bootstrap_turn.rs`), and route all 7 UI surfaces through `frontend/src/conversation/application/turn-intent.ts` (`submitTurnIntent` / `attachPendingComposerIntent`).
+- **Rust structured Turn projections & single Studios:** Extend `contracts/conversation_sync_v3.yaml` with `TurnWakeEvent`, `TurnControlOutcome`, `TurnInjectionPayload`, and `TurnToolEditOutcome`, computed in `packages/tofu-turn-lifecycle/src/structured_projection.rs` plus server-hydrated `_swarmSnapshot` in `packages/tofu-front-rs/host/src/routes/swarm.rs`. Slim `lead-signal-classification.ts`, `tool-injection-presentation.ts`, `tool-edit-outcome-parsing.ts`, and `streaming_swarm_panel.js` to read those fields directly. Unify Slide Studio on `/api/v4/slides/{manifest,page-html,patch,to-video}` with `runStudioExportGate` (`frontend/src/features/slides.ts` -> `frontend/src/conversation/ui/cinema-director/slide-studio.ts`) and retire the legacy parallel Slides editor and legacy image-generation runtime in favor of `frontend/src/features/media-studio/`.
+
+**Alternatives rejected:** Keeping client-side fallback regex parsers alongside Rust projections would mask contract drift and retain duplicate logic; deleting `/api/v4/motion/cinema/slides/*` server routes outright would break external callers instead of converging frontend traffic onto canonical `/api/v4/slides/*`.
+
+## Office layout search
+
+During resize, `fitOffice` reuses its first height measurement. When testing
+narrower team rooms, the row pass identifies breaks that closing one pod
+column could remove. Only a team on the preceding row or the first team
+after such a break can change the packing. Other candidates keep the same
+rows and can only maintain or increase the floor height. Recompute those
+breaks after each accepted move and retain team order when two moves tie.
+
+## Frontend Freeze, OOM & Responsiveness Hardening + Permanent Gates (2026-12-16)
+
+**Problem:**
+Forensic static analysis, production `logs/frontend.log` (`11,323ms` / `7,010ms` / `5,555ms` LoAF stalls, `3,792ms` layout frames, `push_drop` storms, missing `zh:conversationBar.*` warnings), and headless Chrome CDP profiling isolated seven root causes of Page Unresponsive freezes and V8 OOM crashes:
+1. `frontend/src/features/world/layout.ts` (`fitOffice`) halved `scale` without a lower bound while `tagBands(scale)` enforced a positive screen-height floor (`~75.29px × rows`), causing short viewports / DevTools / split-screen resizes to diverge into billion-pixel widths, millions of `decor` objects in `frontend/src/features/world/commons.ts` (`furnishArea`), infinite loops, or V8 OOM ("Aw, Snap!").
+2. `packages/tofu-front-rs/host/src/storage_auth.rs` never validated the `tofu.origin-proof.<proof>` WebSocket subprotocol issued by `packages/tofu-front-rs/host/src/routes/pages.rs`, rejecting reverse-proxy/LAN `/api/push` handshakes with HTTP 403 while `frontend/src/runtime/sections/push.js` used zero-floor random backoff (`Math.random() * baseDelay`) and let passive `subscribe`/`send`/`rpc` calls reset `_reconnectTimer`, triggering `push_drop` → `/api/health` storms.
+3. Hot-path layout thrash and CSS style cascades: `frontend/src/conversation/ui/rich-card-reconciliation.ts` read `scrollTop`/`scrollLeft` on every card's root and `<pre, textarea>` leaves; `frontend/src/runtime/sections/main/conversation_turn_store.js` read scroll height and `frontend/src/agent-sidebar-dock.ts` called `getComputedStyle` synchronously after commits; `frontend/src/conversation/ui/surface-engine.ts` called synchronous `refillRetainedTails` `getBoundingClientRect()` + double commit on streaming renders; `frontend/src/runtime/sections/info-rail.js` attached a `subtree: true` `MutationObserver` on `.chat-container`; and `frontend/src/styles/application/23-reading-context-rail.css`, `frontend/src/styles/application/08-round-cards.css`, and `frontend/src/styles/application/32-agent-sidebar-dock.css` used subtree `:has()` selectors plus blanket `content-visibility: visible` on all desktop railed `.message` nodes.
+4. Push-first observers (`frontend/src/core/task-event-transport.ts`, `frontend/src/runtime/sections/translation.js`, `frontend/src/features/paper/push-transport.ts`, `frontend/src/features/media-studio/composer-bar.ts`) armed zero timers when PushHub was initially open and never armed fallback polling when PushHub dropped mid-flight; `frontend/src/features/paper/report-review-translation.ts` omitted `onPushEvent`.
+5. `#/world` fired 107 `/api/` startup requests (N+1 `project.coordination` + 5 eager GETs per team + hidden classic `frontend/src/runtime/sections/presence.js` duplicates + uncoalesced signal-bearing GETs) and +50 requests per return; `frontend/src/features/world/drawers.ts` and `frontend/src/features/world/app.ts` ran per-frame `JSON.stringify`, double `mergedSessions`, and unguarded `scrollTop` reads; `frontend/src/features/world/scene-layers.ts` retained stale offscreen canvases across theme/hour/zoom changes.
+6. Cold startup shipped 500 conversations in `/api/v4/bootstrap` (`packages/tofu-front-rs/host/src/routes/bootstrap.rs`), ran `JSON.stringify + TextEncoder` on every IndexedDB cold-read row (`frontend/src/core/conversation-metadata-cache.ts`), eagerly bundled `frontend/src/conversation/presentation/swarm-agent-presentation.ts` and post-paint diagnostics (`page-crash-journal`, `cookie-capture-consent`, `pending-resume`, `later-turns-discard`), and registered scattered `visibilitychange`/`online` listeners.
+7. Secondary amplifiers: `[ri] badge` hot-path console spam (`frontend/src/conversation/ui/tool-groups/inspector.ts` / `frontend/src/runtime/sections/ui/tool_rounds.js`), zero-delay `schedule(0)` error spin (`frontend/src/features/devices/relay.ts`), detached/off-screen `.wait-block` push subscriptions (`frontend/src/runtime/sections/ui/finish_info.js`), unbounded SSE multiplex URL length (`frontend/src/core/conversation-event-multiplexer.ts`), missing `conversationBar.*` keys across all 7 locales, and homepage `502 /api/v4/translate` when hidden chat auto-translated or MT/`cheap` failed upstream without LLM fallback (`packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs`).
+
+**Decision:**
+- **Bounded geometry (`frontend/src/features/world/layout.ts`, `frontend/src/features/world/commons.ts`):** Enforce `MIN_READABLE_SCALE = TAG_MIN_PX / PERSON_H`, `BISECT_MAX_STEPS = 53`, 8K extent ceilings, a shared greedy row pass for measurement and rendering with precomputed pod shapes and allocation-free candidate evaluation, pure geometric `screenHeightAt`, compact single-row fallback, and `furnishArea` guards.
+- **Origin-proof WS auth & equal-jitter backoff (`packages/tofu-front-rs/host/src/storage_auth.rs`, `packages/tofu-front-rs/host/src/push/socket.rs`, `frontend/src/runtime/sections/push.js`, `frontend/src/backend-availability-monitor.ts`):** Verify HMAC-SHA256 `tofu.origin-proof.<proof>` bound to the HttpOnly `tofu_push_session` cookie (echoing only `tofu.push.v1`), switch reconnect delay to `[0.5, 1.0] * baseDelay`, stop passive `connect({ passive: true })` from resetting `_reconnectTimer`, expose `pushOnStatusChange`, and ignore initial handshake rejections as `push_drop`.
+- **Zero-reflow streaming & O(1) CSS (`frontend/src/conversation/ui/rich-card-reconciliation.ts`, `frontend/src/conversation/ui/surface-lane-reconciler.ts`, `frontend/src/conversation/ui/surface-turn-renderer.ts`, `frontend/src/conversation/ui/surface-engine.ts`, `frontend/src/conversation/ui/surface-residency.ts`, `frontend/src/agent-sidebar-dock.ts`, `frontend/src/runtime/sections/info-rail.js`, `frontend/src/runtime/sections/main/conversation_turn_store.js`, `frontend/src/styles/application/23-reading-context-rail.css`, `frontend/src/styles/application/08-round-cards.css`, `frontend/src/styles/application/32-agent-sidebar-dock.css`):** Track scrolled elements strictly via passive capture `scroll` listener; defer `refillRetainedTails`, `renderBackgroundAgents`, and `_updateScrollToBottomBtn` into rAF read phases; replace `.chat-container`/`.chat-inner`/`.message`/`[data-prn]` `:has()` rules with O(1) data attributes; remove `info-rail.js`'s `subtree: true` `MutationObserver` in favor of `ResizeObserver` + `IntersectionObserver` (`data-tctx-in-view="true"` on only visible/covering rounds so all other off-screen turns keep `content-visibility: auto`).
+- **Mid-flight push drop recovery (`frontend/src/core/task-event-transport.ts`, `frontend/src/runtime/sections/translation.js`, `frontend/src/features/paper/push-transport.ts`, `frontend/src/features/media-studio/composer-bar.ts`, `frontend/src/features/paper/report-review-translation.ts`):** Wire `pushOnStatusChange` so a `connected → disconnected` edge immediately arms bounded fallback replay and cancels it on reconnect; wire `onPushEvent` into `report-review-translation.ts`.
+- **World N+1 elimination, GPU cleanup & cold-start slimming (`frontend/src/api/transport.ts`, `frontend/src/api/endpoint-registry/project.ts`, `frontend/src/api/endpoint-registry/index.ts`, `frontend/src/runtime/sections/presence.js`, `frontend/src/features/world/live.ts`, `frontend/src/features/world/app.ts`, `frontend/src/features/world/drawers.ts`, `frontend/src/features/world/scene-layers.ts`, `frontend/src/features/world.ts`, `packages/tofu-front-rs/host/src/routes/bootstrap.rs`, `packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs`, `frontend/src/core/conversation-metadata-cache.ts`, `frontend/src/core/page-wake-coordinator.ts`, `frontend/src/core/conversation-event-multiplexer.ts`, `frontend/src/conversation/presentation/swarm-launch-summary.ts`):** Add abort-safe in-flight GET coalescing; defer hidden `#/world` `presence.js` and auto-translate calls; use batched `/api/v4/router/projects` + facts-gated selective reads + `WORLD_READ_CONCURRENCY = 4` + on-demand `ensureTeamDetails`; release stale GPU canvases (`width = height = 0`) on theme/hour/level transitions; cap `/api/v4/bootstrap` initial page to `meta=1&limit=50`; add fast shallow UTF-8 byte checks in metadata cache; unify `visibilitychange`/`online` listeners behind `PageWakeCoordinator`; extract `swarm-launch-summary.ts` and lazy-load post-paint diagnostics/modals; shard SSE multiplex URLs at `7_168` chars; silence `[ri] badge` in production, back off `devices/relay.ts`, clean off-screen `.wait-block` subscriptions, populate all 6 `conversationBar.*` keys across 7 locales, and fall back MT → `cheap` → `chat` in `translate_agents_ext.rs`.
+- **Permanent anti-regression gates:** `scripts/check_frontend_responsiveness_invariants.mjs` (wired into `scripts/check_frontend_parallel.mjs` / `make test-frontend`) enforces all static CSS/observer/i18n/backoff/layout invariants; `scripts/frontend_responsiveness_gate.mjs` drives headless Chromium over native Node CDP against isolated `make verify-live` to verify cold-start API counts, `/api/push` handshake, extreme short-viewport `#/world` resizes (`120px`–`300px`), round-trip `#/world` ↔ `#/chat` zero `setInterval` leaks, zero uncaught errors, zero i18n warnings, and LoAF/DOM metrics.
+
+**Alternatives rejected:** Debouncing layout reads or adding heuristic render cutoffs would violate Principle 5 and mask root causes; disabling `content-visibility: auto` globally would sacrifice scroll performance on long transcripts; using external browser drivers or Python would violate the zero-Python / zero-external-dep constraint.
+
+## Paper-Centric Project Showcase & Paper Mode Fast-Read Bridge (2026-12-16)
+
+**Problem:** Paper-iteration projects in `#/world` and the Project Coordinator canvas showed only raw task progress without surfacing the paper cover, figures, vitality metrics, or a fastest path to read the manuscript; meanwhile Paper Mode (`#/paper`) lacked direct project switching, a structured project Fast-Read Guide rail, and direct toolbar page navigation.
+
+**Decision:**
+- **Visual-first Project Showcase (`frontend/src/features/paper/project-paper-showcase.ts`, `frontend/src/styles/application/03-paper-project-showcase.css`):** Mounts via minimal hooks at the top of `#/world` (`frontend/src/features/world/panel.ts`) and Project Coordinator (`frontend/src/features/project-coordination-surface.ts`) ONLY when `overview.is_paper_project === true`, staying completely detached for non-paper projects (`attachTo` leaves zero extra DOM nodes). Both hosts can open before Paper Mode, so the showcase waits for the lazy `paper` catalog before painting even a skeleton. Cached translations render synchronously; a failed catalog load offers a core-language retry. The collapsed strip reserves room for status and actions and truncates the title and venue within the remaining space. Renders a `pdf.js` Page-1 cover preview, compile status pill, quick figure strip, vitality badges, multi-manuscript switcher, 5-step interactive Fast-Read Guide, and direct "Open in Paper Mode" / "Open PDF" CTAs.
+  If the PDF asset is unavailable, the cover keeps the manuscript title sheet.
+  `project-paper-showcase.test.ts` verifies this fallback with real PDF.js,
+  answering the asset request separately from delayed project overviews and
+  awaiting the preview before teardown.
+- **Bidirectional Project ↔ Paper Mode Bridge (`frontend/src/features/paper/project-bridge.ts`, `frontend/src/features/paper/project-overview-client.ts`, `frontend/src/features/paper/session.ts`, `frontend/src/features/paper/library.ts`):** A project reading step opens the matching guide item and positions the PDF when a page hint exists. On narrow screens the reader stays visible. Figures and checks can link to source when there is no PDF destination. The source inspector opens by its trigger and restores focus on close. The “Project Papers” quick-switcher lives at the top of `#paperLibraryList`.
+- The guide groups problem, method and results before revisions and review. These are manuscript excerpts. A time promise or generated finding could misrepresent missing results. `frontend/src/features/paper/guide-prose.ts` renders text nodes and lazy, untrusted KaTeX for excerpts. Opening the guide in the Chinese UI requests translation of marked prose via the existing translation client. The collapsed project strip and passive project overview initiate no new automatic reading session. File controls and source code stay outside the translation input. The client protects math and code, checks segment order, caches translated strings by snapshot and language, and preserves the original on failure. Switching to the original or disposing a view cancels its request.
+- **Built-in Fast-Read Guide & PDF Reader Polish (`frontend/src/features/paper/fast-read-guide.ts`, `frontend/src/features/paper/workbench.ts`, `frontend/src/features/paper/pdf-viewer.ts`, `frontend/src/styles/application/03-paper-workbench.css`):** Adds a 4-view Fast-Read Guide rail (Reading Path with completion tracking, Section Outline, Figures & Tables Gallery with filter, Checks & Review issues) plus an inline LaTeX Source Inspector (`GET /api/v4/paper/project-asset`), native PDF outline/destination jumping for standalone library PDFs, dynamic `< [page] / total >` toolbar navigation with NaN/clamp zoom guards, and complete 7-locale i18n coverage. The score rationale uses `createDisclosureSummary` so the native details control shares the application chevron.
+
+**Alternatives rejected:** Rendering showcase cards inside the Coordinator progress card would bloat non-paper coordination DOM and break `.coordinator-progress` ordering invariants; introducing a separate Paper Project viewer route would duplicate PDF/Q&A/Report/Review machinery instead of converging on Paper Mode (`AGENTS.md` Principle 4).
+
+## Human-Readable Resource Center & Chat Action Decluttering (2026-12-16)
+
+**Problem:**
+1. The Resource Center (`frontend/src/surfaces/resource-hub/`) lacked authoritative inventory statistics and dumped dense technical telemetry (raw mount paths, URLs, capability badges, multi-bar meters, and long descriptions) onto every card, making the resource inventory tiring for humans to scan.
+2. Ordinary chat turns emitted an unconditional `review` (`任务验收`) button next to `copy` on every assistant reply (even trivial greetings or streaming turns), and the Conversation Dock (`frontend/src/surfaces/conversation-dock/`) permanently rendered the `当前依据` (`workingFacts`) chip in `cd-quick-links` even when a conversation had zero recorded working facts.
+
+**Decision:**
+- **Server-side Resource Hub inventory statistics (`packages/tofu-front-rs/host/src/routes/resources_hub/stats.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub/snapshot.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub/snapshot_infra.rs`):** Compute an authoritative `stats` block (`total`, `by_health`: `{ online, healthy, attention, degraded, offline, unconfigured }`, 5-way disjoint `by_category`, and `highlights` including GPU count, free/total VRAM GiB, mounted drives, connected hosts, running services, paired devices, remote access, free models, and knowledge sources) on the full unfiltered inventory before response filtering, keeping `tofu-front-host` at zero production `.unwrap()` calls.
+- **Human-first Resource Center with progressive disclosure (`frontend/src/surfaces/resource-hub/stats.ts`, `frontend/src/surfaces/resource-hub/view.ts`, `frontend/src/surfaces/resource-hub/inspector.ts`, `frontend/src/surfaces/resource-hub/surface.css`):** Add a top Executive Summary Strip with clickable health KPI filter tiles (Total / Online / Attention / Offline), proportional health distribution bar, and quiet aggregate capacity highlights; group the primary filter bar into 4 human-readable categories (`compute_hosts`, `storage_drives`, `services_tools`, `devices_remote`) while preserving legacy `HubCategory` deep-link intents; constrain every resource card to 3 scannable lines (icon + title + single status pill, 1-line localized plain-language summary free of raw paths/URLs, and 1 primary action + `Details` inspector chevron), relocating raw IDs, endpoints, mount paths, tags, supply tiers, metrics, probe receipts, and management controls into the slide-over Inspector drawer across all 7 locales.
+- **Turn Review & Working Facts declutter (`frontend/src/conversation/presentation/view-model/turn-metadata.ts`, `frontend/src/surfaces/conversation-dock/projection.ts`, `frontend/src/surfaces/conversation-dock/view.ts`, `frontend/src/surfaces/conversation-dock/index.ts`):** Gate `{ action: 'review' }` in `actionsFor()` behind `hasRecordedTurnReview()` so everyday assistant turns never show an unconditional `任务验收` button while keeping the backend `turn-review` / `artifact-review` contracts and formal Artifact deliverable review panels intact. Hide the Conversation Dock's `当前依据` chip unless the conversation has active or stale working facts (loaded on demand with `AbortController` fencing and zero polling timers, surfacing a subtle warning badge when stale facts exist).
+
+**Alternatives rejected:** Computing aggregate GPU VRAM / drive / host statistics only in the browser would duplicate classification rules and drift across clients; deleting the `turn-review` or `working-facts` backends or artifact review presenters would break formal acceptance workflows instead of reserving UI chrome for conversations that actually carry review criteria or working facts.
+
+## Cold-Boot i18n Core/Domain Split, Secondary Lazy Runtime, SSE Tab-Resume & 1× Command Snapshot (2026-12-17)
+
+**Problem:**
+1. Live sessions emitted 57 `[i18n] missing` warnings across `err.k.{checkpoint_tool_prefix_mismatch,database_forbidden}.chip`, `update.phase.building_server`, `settings.localRecPurpose*` (4), `toolsInv.group.*` (6), `toolsInv.family.*` (8), and `toolsInv.tool.*` (36).
+2. Cold boot fetched the entire monolithic `<locale>.generated.json` catalog (`561 KiB` `zh` / `569 KiB` `en` / `881 KiB` `ru`, `9,063` keys) and allocated 9,063 `[key, value]` tuples via `Object.entries()` during startup hydration (`frontend/src/i18n/index.ts`).
+3. Secondary modal, rail, diagnostic, popup, turn-navigation, and folder-action sections remained eagerly bundled inside `frontend/src/runtime/app-runtime.js` (`885 KiB` raw source; `application-*.js` `1,117.22 KiB` raw / `357.67 KiB` gzip).
+4. In `frontend/src/core/conversation-event-multiplexer.ts`, `applyVisibility()` closed the underlying `EventSource` on tab hide without transitioning active members' `readyState` from `OPEN` (`1`) to `CONNECTING` (`0`), so resuming a hidden tab failed to fire `open` on reconnect until a subsequent frame arrived.
+5. Generated idempotent commands in `packages/tofu-xtask/src/conversation_sync.rs` (`frontend/src/api/conversation-sync.generated.ts`) executed `JSON.parse(JSON.stringify(validated))` to snapshot payloads and then `JSON.stringify` again inside `transport.request`, performing 2× stringify + 1× parse per command.
+
+**Decision:**
+- **Complete 7-locale i18n coverage (`frontend/src/i18n/locales/{zh,en,ja,ko,fr,de,ru}.json`):** Add natural translations for all 57 missing keys (`9,063` keys total across all 7 locales), verified at 0 `[i18n] missing` warnings under live headless Chromium.
+- **Core/Domain i18n split + zero-tuple hydration (`scripts/gen_i18n_contract.mjs`, `frontend/src/i18n/index.ts`, `frontend/src/application.ts`):** Partition each locale into `<lang>.generated.core.json` (`3,722` keys, auto-pinning all `index.html` `[data-i18n*]` keys plus boot-critical keys) and 11 lazy domain chunks (`settings`, `devices`, `orch`, `paper`, `world`, `project-brain`, `update`, `compaction-viewer`, `knowledge`, `media`, `extras`; `5,341` keys deferred), reducing cold-boot i18n transfer by **~59–60%** (`zh`: `561.0 → 223.2 KiB` raw / `179.1 → 73.3 KiB` gz; `en`: `569.0 → 228.3 KiB` raw / `161.8 → 66.2 KiB` gz; `ru`: `880.6 → 362.0 KiB` raw / `208.8 → 86.7 KiB` gz) while retaining `<lang>.generated.json` on disk (unimported by Vite) for offline spec compatibility. Replace `Object.entries()` with zero-tuple `for (const key in record)` loops, expose `ensureI18nDomains()` / `domainForKey()`, load domains in parallel inside `application.ts` `domainLoaders`, auto-load DOM-referenced domains in `ready()` for standalone pages (`admin.html`, `trading-replays.html`), and reload active domains across `setLanguage()`.
+- **6 new lazy runtime bundles + mobile-gestures split (`frontend/src/runtime/sections/manifest.json`, `frontend/src/runtime/sections/{info_rail_proxy,context_bar_proxy,diag_collect_proxy}.js`, `frontend/src/runtime/sections/ui/{finish_info_proxy,popups_turn_nav_proxy}.js`, `frontend/src/runtime/sections/core/{debug_state,debug_boot}.js`, `frontend/src/runtime/sections/main/{main_folders_mobile,folder_actions,mobile_gestures}.js`):** Extract `info-rail`, `context-bar`, `finish-info`, `chat-popups-nav`, `folder-actions`, and `diag-boot` into demand-loaded runtime chunks (bringing lazy bundles from 21 to 27) and move touch-only gestures into the existing `mobile-panels` bundle. `diag_collect_proxy.js` keeps `window.__tofuCollectDiagnostics` registered synchronously at boot for Android/iOS WebView hooks while `core/debug_state.js` warms `diag-boot` on the first post-boot `requestAnimationFrame`. `app-runtime.js` drops from `885,349 B` to `741,907 B` (`-143.4 KB` / `-16.2%`), `application-*.js` drops from `1,117.22 KiB` raw / `357.67 KiB` gzip to `1,056.10 KiB` raw / `336.97 KiB` gzip (`-61.13 KiB` raw / `-20.71 KiB` gzip), and `frontend/src/main.ts` drops to `382.05 KiB` gzip. `export-images.js` (`1 KiB`), `voice.js` (`3.4 KiB`, already thin dynamic-import proxies), and `core/client_log_relay.js` (`5.9 KiB`, synchronous `console.*` boot hook) remain eager.
+- **SSE tab-resume `readyState` fix (`frontend/src/core/conversation-event-multiplexer.ts`, `frontend/src/core/conversation-event-multiplexer.test.ts`):** Transition non-closed active members to `CONNECTING` (`0`) inside `applyVisibility()` when suspending on tab hide so `connect()` fires `'open'` immediately upon tab resume.
+- **1× command body snapshot (`packages/tofu-xtask/src/conversation_sync.rs`, `frontend/src/api/conversation-sync.generated.ts`):** Cache `{ commandId, body: JSON.stringify(validated) }` once per command attempt and pass the pre-serialized JSON string directly with `Content-Type: application/json` across retries (`1× stringify, 0× parse`).
+
+**Alternatives rejected:** Deleting `<lang>.generated.json` would break offline specs importing the full catalog directly; splitting i18n into tiny <4 KiB per-feature files would cause Vite to inline them or create waterfall requests instead of 11 cohesive >5.5 KiB domain chunks loaded in parallel with feature JS; making `client_log_relay.js` lazy would miss early boot console errors.
+
+## Unified Owner Attention Center Across Classic Mode & Game UI Mode (2026-12-21)
+
+**Problem:** Owner-facing attention signals were fragmented across 9 disjoint endpoints and surfaces (live chat `ask_human` / `write_approval` / `stdin_request`, persisted `request_user_decision` questions, Coordinator board `owner_decision` / `owner_action` / `dangling_decision` rows, overdue commitments, unread reports, DAG redlines, server lifecycle approvals, channel outbox drafts, and durable `router.owner.attention.v1` notices). Classic Mode had no global inbox entry point, Game UI Mode (`#/world`) missed non-project chats and non-question gates, and board tasks waiting on owner prerequisites rendered dead-end `等你拍板` badges with raw git commands and no actionable buttons.
+
+**Decision:**
+- **Single backend aggregator & thin action facade (`packages/tofu-front-rs/host/src/routes/attention/mod.rs`, `frontend/src/api/endpoint-registry/attention.ts`):** `GET /api/v4/attention` aggregates all 9 canonical sources concurrently in tier order (`blocking_gate` > `decision` > `owner_action` > `exception` > `deliverable`), deduplicating board `owner_decision` rows onto their live questions; `POST /api/v4/attention/act` delegates every inline action straight to its owning handler and emits PushHub `attention.changed` on `notify:__attention__`.
+- **Tiny shared reactive store (`frontend/src/core/attention-store.ts`):** Zero-`lit-html`, zero-polling singleton store using single-flight read coalescing, PushHub `attention.changed` invalidation, reconnect refresh, and `PageWakeCoordinator` wake hooks, keeping `main.ts` well under `BUILD_MAIN_MAX_KIB`.
+- **One shared declarative `lit-html` surface (`frontend/src/surfaces/attention-center/`):** Mounted lazily in Classic Mode's right-hand slide-over drawer (`#attentionDrawer`, triggered by `#attentionCenterBtn`, `⌘I` / `Ctrl+I`, Command Palette, or any task row's `去拍板`/`去处理`) and embedded directly as the first tab (`inbox`, "待处理") of Game UI Mode's Owner Command Desk (`frontend/src/features/world/drawers.ts`, triggered by clicking the HUD `待决定` chip, Owner's Desk when `actionRequired > 0`, `F`, or `⌘I`). Supports 2 clean tabs (`待我处理` / `动态与交付`), scope filter chips, deep-link card focus/highlight, human-first `owner_action` callouts with collapsible `<details>` check conditions, and inline resolution right on every card while preserving drafts across live repaints.
+- **Task-board & World Brief parity (`coordinator-progress-summary.ts`, `coordinator-progress.ts`, `project-coordination-surface.ts`, `world/{facts,brief,panel,app,drawers}.ts`):** Enforces the actionability invariant so zero `owner_decision` or `owner_action` task rows render without an inline resolution path, mirrors unified counts onto the `#/world` HUD and seated agents, and covers all 7 locales.
+
+**Alternatives rejected:** Building separate inbox UIs for Classic Mode and Game UI Mode (rejected: violates Standing Principle 4 and drifts on every new gate type); polling `/api/v4/attention` on an interval (rejected: violates Standing Principle 5 — PushHub `attention.changed` + wake hooks deliver exact event-driven updates); eager-bundling `lit-html` into `main.ts` for the topbar badge (rejected: splitting `attention-store.ts` from lazy `surfaces/attention-center/` keeps startup cost negligible).
+
+## Developer Workbench, Diff Review v2, Safe-Rust PTY Terminal & Frictionless Agent Control (2026-12-23)
+
+**Problem:** Compared with focused developer agent clients (such as T3 Code), ToFu's web frontend still forced context switches out to an external IDE or shell for everyday coding workflows: Diff Review only inspected turn checkpoints in a unified view without Git uncommitted/branch/commit diffs, side-by-side layout, staging, line-level review feedback, worktree creation, or Commit/Push/PR actions; there was no in-browser quick file picker (`⌘P`), regex code search (`⌘⇧P`), zero-config project script runner, interactive workspace terminal (`⌘J`), live localhost preview pane (`⌘⇧J`), or inline `@file` composer mentions; sending a follow-up while an ordinary or Worker turn streamed popped a blocking `Steer / Queue` modal; permission toggles were binary instead of a 3-tier `Supervised / Auto-Edit / Full Access` control; keyboard shortcuts were hard-coded; and the sidebar lacked a single-click `All / Live / Attention` mission-control filter.
+
+**Decision:**
+- **Single-authority Workbench & Terminal Backend (`packages/tofu-front-rs/host/src/routes/{workspace_workbench,workspace_terminal_ws}.rs`, `packages/tofu-api-contracts/src/route_registry/conversations.rs`, `contracts/api_v1.paths.yaml`):** Add 10 authenticated, conversation-owner-scoped, workspace-confined routes under `/api/v4/conversations/{conv_id}/workbench/*` (`git/status`, `git/diff`, `git/stage`, `git/branch`, `git/commit`, `files`, `file`, `search`, `scripts`) plus WebSocket `GET /api/v4/conversations/{conv_id}/terminal/ws` (`tofu.terminal.v1`). All routes reuse the shared confinement/authz helpers from `workspace_checkpoints.rs` (explicit owner check, `.git` rejection, canonical symlink containment, worktrees strictly created under `<data_dir>/conversation-worktrees/<owner>/<conv>/<slug>` and primary-checkout removal refused). The terminal allocates a real PTY via 100% safe Rust (`unsafe_code = "forbid"`, zero new Cargo dependencies) using `/usr/bin/script` on Linux/macOS with graceful shell fallback, automatically loads `tofu.toolchains.json` env/`path_prepend`, enforces same-origin + `AuthGate::authorize_push` + `"conversations"` scope, and reaps the child process on disconnect.
+- **Lazy Declarative Workbench Surfaces (`frontend/src/api/endpoint-registry/workbench.ts`, `frontend/src/surfaces/{diff-review-drawer,workspace-explorer,workspace-terminal,live-preview,turn-action-bar,shortcuts-help}/`):** Keep every workbench client and `lit-html` surface behind dynamic `import()` boundaries in `frontend/src/application.ts` so `main.ts` stays well under `BUILD_MAIN_MAX_KIB` (`628 KiB` gzip) and passes `check:style-tokens` with zero raw colors/lengths:
+  1. **Diff Review Drawer v2 (`diff-review-drawer/`):** 4 scopes (`Snapshots` / `Uncommitted` / `Branch` / `Commits`), Unified & Split side-by-side (`s`), line-level inline review comments compiled directly into composer prompts, per-file Stage/Unstage, isolated Git Worktree creation + immediate conversation binding, and a Commit/Push/Open PR popover with Conventional Commit fallback.
+  2. **Workspace Explorer (`workspace-explorer/`, `⌘P` / `⌘⇧P`):** Fuzzy file picker with confined line-numbered preview, line-range quoting, `@file` insertion, full-text/regex/glob code search, and zero-config script discovery (`t3.json`, `tofu.toolchains.json`, `package.json`, `Makefile`, `Cargo.toml`) wired directly into the terminal drawer.
+  3. **Interactive Workspace Terminal Drawer (`workspace-terminal/`, `⌘J`):** Zero-dependency ANSI SGR renderer with bounded 2,000-line scrollback, multi-tab shells, script runner menu, `Ctrl+C` SIGINT, drag-resize height, and 1-click "Attach output to Agent".
+  4. **Live Dev-Server Preview Pane (`live-preview/`, `⌘⇧J`):** URL bar (`⌘L`), reload (`⌘R`), localhost presets, Desktop/768px/390px responsive viewport toggles, and 1-click "Attach to Agent".
+  5. **Developer Workbench Action Bar & `@file` Mentions (`turn-action-bar/`):** Compact single-row bar above `#userInput` surfacing live Git branch/worktree/dirty badge, quick surface launchers, streaming busy-delivery pill (`Enter → Queue · ⌘↵ → Steer now`), and inline `@file` fuzzy autocomplete directly on `#userInput`.
+- **Frictionless Delivery, 3-Tier Permissions, Customizable Keybindings & Mission Control Sidebar (`frontend/src/core/{composer-delivery-mode,keybindings}.ts`, `frontend/src/runtime/sections/main/{main_input_handling,main_send_pipeline,project_state}.js`, `ui/{send_button,conversation_list}.js`, `application-shell/interactions/shortcuts.ts`):** Replace the blocking `Steer / Queue` modal during active streaming with deterministic single-keystroke delivery (`Enter` follows the default/selected mode — `queue` for ordinary/Worker chats, `steer` for Coordinators — while `⌘↵` / `Ctrl+Enter` inverts to the opposite mode with zero modal interruption). Upgrade the workspace mode control to 3 explicit tiers (`supervised` / `auto_edit` / `full_access`) while remaining backwards-compatible with persisted boolean flags. Back all global shell shortcuts with a customizable `tofu_keybindings_v1` registry editable inside `shortcuts-help` with conflict detection and Reset Defaults. Add an `All | Live | Attention` Mission Control filter bar at the top of the conversation sidebar.
+
+**Alternatives considered:** Adding a `portable-pty` native FFI crate for the terminal (rejected: triggers `unsafe_code = "forbid"` in root `Cargo.toml` and adds platform-specific C/FFI build complexity where `/usr/bin/script` + `tokio::process::Command` delivers interactive PTY semantics in 100% safe Rust with zero new dependencies); bundling `xterm.js` or Monaco eagerly (rejected: violates the 628 KiB gzip startup budget and adds heavyweight dependencies where a zero-dep SGR renderer + declarative `lit-html` split diff view keep cold boot unchanged); keeping the blocking `showChoice` modal for busy sends (rejected: breaks developer flow during fast iteration compared to visible default + `⌘↵` inversion).
+
+
+
+

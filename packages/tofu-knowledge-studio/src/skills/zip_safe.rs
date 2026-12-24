@@ -1,11 +1,12 @@
 //! Safe, bounded pure-Rust ZIP inspection and extraction for skill packages.
 
 use crate::error::{StudioError, StudioResult};
+use crate::skills::installer::open_regular_file_nofollow;
 use crate::skills::py_repr_str;
 use crate::util::realpath_lenient;
 use crate::zip_util::{inspect_eocd, ZipEntryInfo, ZipReader};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -208,7 +209,7 @@ pub fn safe_extract_zip_file(
     max_bytes: u64,
     not_zip_message: &str,
 ) -> StudioResult<usize> {
-    let mut file = File::open(archive_path)
+    let (mut file, _meta) = open_regular_file_nofollow(archive_path)
         .map_err(|e| StudioError::installer_error(format!("Cannot read zip archive: {e}")))?;
     guard_zip_directory(&mut file, not_zip_message)?;
     let mut reader = ZipReader::open(
@@ -374,4 +375,41 @@ pub fn safe_extract_zip_file(
     }
 
     Ok(file_count)
+}
+
+#[cfg(test)]
+#[path = "zip_safe_tests.rs"]
+mod tests;
+
+#[cfg(all(test, unix))]
+mod nofollow_tests {
+    use super::*;
+    use crate::zip_util::test_zip::{build_zip, SpecEntry};
+    use uuid::Uuid;
+
+    #[test]
+    fn safe_extract_zip_file_rejects_symlinked_archive() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("tofu-zip-nofollow-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let real_zip = dir.join("real.zip");
+        fs::write(
+            &real_zip,
+            build_zip(&[SpecEntry::stored("SKILL.md", b"ok")]),
+        )
+        .unwrap();
+        let link_zip = dir.join("link.zip");
+        std::os::unix::fs::symlink(&real_zip, &link_zip).unwrap();
+
+        let dst = dir.join("out");
+        fs::create_dir(&dst).unwrap();
+        let err = safe_extract_zip_file(&link_zip, &dst, None, &HashSet::new(), 1024 * 1024, "bad")
+            .unwrap_err();
+        assert_eq!(err.error_type, "InstallerError");
+        assert!(err.message.starts_with("Cannot read zip archive:"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

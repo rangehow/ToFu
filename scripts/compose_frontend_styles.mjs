@@ -3,15 +3,18 @@
 /**
  * Compose shipped stylesheets from ordered, model-readable source sections.
  *
- * CSS order is part of the cascade contract, so the manifest is explicit and
- * composition is byte-for-byte concatenation. Deferred sections name their
- * static feature import; generated CSS entries preserve the same ordered
- * manifest for Vite. Entry: composeStyles / CLI. No browser runtime or transport policy.
+ * CSS order is part of the cascade contract, so the manifest is explicit,
+ * sections are concatenated in manifest order, and emitted static sheets are
+ * deterministically minified via bundled esbuild. Deferred sections and
+ * sourceEntry-only sheets (like settings, lazy-loaded via Vite) preserve the
+ * same ordered manifest for Vite. Entry: composeStyles / CLI. No browser
+ * runtime or transport policy.
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { transform as esbuildTransform } from 'esbuild';
 import ts from 'typescript';
 import { unchangedLegacyTokenCopy } from './style_token_policy.mjs';
 
@@ -25,7 +28,7 @@ const sheetSpecs = [
   },
   {
     name: 'settings',
-    output: 'static/settings.css',
+    output: null,
     sourceRoot: 'frontend/src/styles/settings',
   },
 ];
@@ -67,8 +70,12 @@ async function readManifest(spec, projectRoot) {
   if (manifest.version !== 1 || !Array.isArray(manifest.sections)) {
     throw new Error(`unsupported stylesheet manifest: ${spec.sourceRoot}/manifest.json`);
   }
-  if (manifest.output !== spec.output) {
-    throw new Error(`stylesheet output mismatch in ${spec.sourceRoot}/manifest.json`);
+  if (spec.output) {
+    if (manifest.output !== spec.output) {
+      throw new Error(`stylesheet output mismatch in ${spec.sourceRoot}/manifest.json`);
+    }
+  } else if (manifest.output !== undefined) {
+    throw new Error(`stylesheet ${spec.name} is Vite-only and must not declare a static output in ${spec.sourceRoot}/manifest.json`);
   }
   const names = new Set();
   const deferred = manifest.deferredSections ?? [];
@@ -96,7 +103,20 @@ async function readManifest(spec, projectRoot) {
   } else if (manifest.featureEntry !== undefined) {
     throw new Error('stylesheet feature owner requires a generated source entry');
   }
+  if (!spec.output && !sourceEntry) {
+    throw new Error(`stylesheet ${spec.name} must declare either output or sourceEntry`);
+  }
   return { manifest, root, sourceEntry };
+}
+
+async function minifyCss(rawCss, sourcefile) {
+  const result = await esbuildTransform(rawCss, {
+    loader: 'css',
+    minify: true,
+    legalComments: 'none',
+    sourcefile,
+  });
+  return result.code;
 }
 
 async function renderSheet(spec, projectRoot) {
@@ -115,7 +135,8 @@ async function renderSheet(spec, projectRoot) {
       const relative = path.relative(path.dirname(sourceEntry), path.resolve(root, row.path)).split(path.sep).join('/');
       return `@import ${JSON.stringify('./' + relative)};\n`;
     }).join('') : null;
-  return { content: pieces.join(''), sectionCount: pieces.length, sourceEntry, entryContent };
+  const content = spec.output ? await minifyCss(pieces.join(''), spec.output) : null;
+  return { content, sectionCount: pieces.length, sourceEntry, entryContent };
 }
 
 async function writeOutput(outputPath, content, { check }) {
@@ -136,7 +157,7 @@ async function writeOutput(outputPath, content, { check }) {
 async function composeSheet(spec, { check, projectRoot }) {
   const { content, sectionCount, sourceEntry, entryContent } = await renderSheet(spec, projectRoot);
   const entryChanged = sourceEntry ? await writeOutput(sourceEntry, entryContent, { check }) : false;
-  const outputChanged = await writeOutput(repositoryPath(spec.output, projectRoot), content, { check });
+  const outputChanged = spec.output ? await writeOutput(repositoryPath(spec.output, projectRoot), content, { check }) : false;
   return { changed: entryChanged || outputChanged, sectionCount };
 }
 

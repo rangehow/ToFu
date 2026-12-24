@@ -15256,8 +15256,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
-   "payload_len": 50635,
+   "payload_sha256": "ae7329eaefdf41724a30d61ad8e0734b12aced898ab42e24f6c0773e7ce54591",
+   "payload_len": 49866,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -15656,8 +15656,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "87d4daa10f860313492b1a273b4ad597b28f696d7e987b574049bb820465c169",
-   "payload_len": 103231,
+   "payload_sha256": "f413f3365f20257776030a3c1ab03334f98700ef462f44fa2dca651cb98dab9b",
+   "payload_len": 102186,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16082,8 +16082,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "b0ea55224e29c60b3c5b00c1913bbe75edc7d0d8cd52283d9d01734047fbbb06",
-   "payload_len": 107222,
+   "payload_sha256": "8fa1bf9cecf6b689d48d5f8a8928dfa1ddc33eefea47f7181218f6d503510ef0",
+   "payload_len": 106177,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16510,8 +16510,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
-   "payload_len": 50635,
+   "payload_sha256": "ae7329eaefdf41724a30d61ad8e0734b12aced898ab42e24f6c0773e7ce54591",
+   "payload_len": 49866,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16912,8 +16912,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "8b874f88bcccd9b1843a1b0566273d52f4106c0e543dc41493dc75479e6d33f7",
-   "payload_len": 52941,
+   "payload_sha256": "36270356522d0eb4c0bf0be400f732b3579efd4ea71c94e6e2a1cc00287d00c3",
+   "payload_len": 52172,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17322,8 +17322,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "5067102b17bb02666907fea3d9f27a3c516fefce186801d94d8f1f499b78bd3a",
-   "payload_len": 61336,
+   "payload_sha256": "25b94ed8cb1072d23d3848a10c5e80a40fc6693b04d4d757dd58dd59b113616c",
+   "payload_len": 60567,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17737,8 +17737,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
-   "payload_len": 50635,
+   "payload_sha256": "ae7329eaefdf41724a30d61ad8e0734b12aced898ab42e24f6c0773e7ce54591",
+   "payload_len": 49866,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18137,8 +18137,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
-   "payload_len": 50635,
+   "payload_sha256": "ae7329eaefdf41724a30d61ad8e0734b12aced898ab42e24f6c0773e7ce54591",
+   "payload_len": 49866,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18537,8 +18537,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "47d54d7bccbaba6268e135aa4334370c5db03f74d938b0cc015cce48f3d25e8b",
-   "payload_len": 49792,
+   "payload_sha256": "8bf95589cde45a11fd13c916705e4322ff1c6c64fa84e2fcb36fb800006d3d42",
+   "payload_len": 49764,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18937,8 +18937,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "47d54d7bccbaba6268e135aa4334370c5db03f74d938b0cc015cce48f3d25e8b",
-   "payload_len": 49792,
+   "payload_sha256": "8bf95589cde45a11fd13c916705e4322ff1c6c64fa84e2fcb36fb800006d3d42",
+   "payload_len": 49764,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19337,8 +19337,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
-   "payload_len": 50635,
+   "payload_sha256": "ae7329eaefdf41724a30d61ad8e0734b12aced898ab42e24f6c0773e7ce54591",
+   "payload_len": 49866,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19671,8 +19671,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "10bef7a3701f0c7c18c9548ea116269025025ed1d2290dbbab75becc3226b6ad",
-   "payload_len": 13187,
+   "payload_sha256": "1ed3ba4010355987859b47ccdabfe3116f02f42c693242a9759bc450103c9747",
+   "payload_len": 12142,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -21231,8 +21231,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
-   "payload_len": 51434,
+   "payload_sha256": "4ad07580fa0b872b2e210df70095d60e1e1c5dec8b95934afb4f16b28793a19a",
+   "payload_len": 50628,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -21613,8 +21613,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c29bacad588aa93389784bc628806f10444f7d796f8f7d2fb20469bc6b2ee590",
-   "payload_len": 104784,
+   "payload_sha256": "907dd07330fc7c9b5dbf95094ab42adc1a76e778e5f5bcdc8334e77c9c9b7447",
+   "payload_len": 103702,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22021,8 +22021,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "b34f7ec2d76c485dd03e4ba9f0ea127dcea1439180fdf108d12ff419b8b71860",
-   "payload_len": 108833,
+   "payload_sha256": "06ed893315f98e42e947d8bf3f35588212af61a4f0c37744123f0f71e46e3d5b",
+   "payload_len": 107751,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22438,8 +22438,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
-   "payload_len": 51434,
+   "payload_sha256": "4ad07580fa0b872b2e210df70095d60e1e1c5dec8b95934afb4f16b28793a19a",
+   "payload_len": 50628,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22826,8 +22826,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "da31e6f2c77bc8c5422454a26fbb0c035ab7f6e0c7744085d403a43a5e9797f1",
-   "payload_len": 52678,
+   "payload_sha256": "643183503367fe9c5acea2f80344009aa1ee7a357badb1e1a7448491a1e70cb3",
+   "payload_len": 51872,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23223,8 +23223,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "891c1e465f83a8443b05f8dd410431712a7e99a5c94a7606f81da185c33d271a",
-   "payload_len": 62367,
+   "payload_sha256": "f0e2c20047e996347223bd37ec5a69efa1dd0b041f3f54ea9a08a4c2fc0671b9",
+   "payload_len": 61561,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23613,8 +23613,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
-   "payload_len": 51434,
+   "payload_sha256": "4ad07580fa0b872b2e210df70095d60e1e1c5dec8b95934afb4f16b28793a19a",
+   "payload_len": 50628,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23995,8 +23995,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "dda9e7ed4cf50ffed6bb38181f3ef91a02206bd23c298c63ada2b82975b532c7",
-   "payload_len": 50591,
+   "payload_sha256": "75ee6d55ef70de754563c605e30270080f622480b142bfafdd1c85045f11decc",
+   "payload_len": 50526,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24311,8 +24311,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "eec6bad1fb21f0576c703c1583f332155a45b7fcd59da32743b7c67950615395",
-   "payload_len": 13406,
+   "payload_sha256": "52b59a8125ab08c1d2905b584d731dc0bdcf60e4162d37b5e4efe56209de19ec",
+   "payload_len": 12324,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24681,8 +24681,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "710644a565a13f67baf4175c76f8981eb6cbd1a7f96bc4cc62829daf76c0a149",
-   "payload_len": 49105,
+   "payload_sha256": "48e751ba697d5be2c9b04beef6b3cf3b17ec1ecf959d63df74156ca7c331aace",
+   "payload_len": 48292,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25057,8 +25057,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4c8b62dbd569ec7ebae7848fa42963311c0f963530e9ffeabb0637f84a5c34e0",
-   "payload_len": 96111,
+   "payload_sha256": "cfdf9c8185e59d83828eab556b8d7d8c5e52f5913d9613e0b32d1332d09140b9",
+   "payload_len": 95066,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25466,8 +25466,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "710644a565a13f67baf4175c76f8981eb6cbd1a7f96bc4cc62829daf76c0a149",
-   "payload_len": 49105,
+   "payload_sha256": "48e751ba697d5be2c9b04beef6b3cf3b17ec1ecf959d63df74156ca7c331aace",
+   "payload_len": 48292,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25834,8 +25834,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "38e1a08b38dd0fcbf51bddb076bdcca38d5cc9a72ffc44848fbf2684f6ca43be",
-   "payload_len": 49790,
+   "payload_sha256": "8076d120b3e9e83563e7902588431f845b721c1a1ccdd17bbab32a08943b9c92",
+   "payload_len": 48977,
    "payload_skeleton": {
     "model": "kimi-k3",
     "messages": [
@@ -26172,8 +26172,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
-   "payload_len": 51417,
+   "payload_sha256": "227a2a2e038335cbe1fd52096c26f1705909d358a5c44034e8eec3903ebd40a9",
+   "payload_len": 50645,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26252,7 +26252,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -26519,8 +26519,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4ba72863c0adfe60a224a46118321b488c723480c77c647d6db62218bcb0242b",
-   "payload_len": 104819,
+   "payload_sha256": "74fbe4f2eb8c9f885471cef7498d9b69e0b27d7d0041e9046364b89010c9bf93",
+   "payload_len": 103771,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26599,7 +26599,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -26892,8 +26892,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c6f0aa7be9017f5faf6cbfd3b7d318d406b37099a435736122888562e4b94db6",
-   "payload_len": 108872,
+   "payload_sha256": "764ff9f0f73ed2863e159f44e79db1b58631d6d5ffc69a4ffaf984836a0f490e",
+   "payload_len": 107824,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26972,7 +26972,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -27274,8 +27274,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
-   "payload_len": 51417,
+   "payload_sha256": "227a2a2e038335cbe1fd52096c26f1705909d358a5c44034e8eec3903ebd40a9",
+   "payload_len": 50645,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27354,7 +27354,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -27621,8 +27621,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
-   "payload_len": 51417,
+   "payload_sha256": "227a2a2e038335cbe1fd52096c26f1705909d358a5c44034e8eec3903ebd40a9",
+   "payload_len": 50645,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27701,7 +27701,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -27968,8 +27968,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
-   "payload_len": 51417,
+   "payload_sha256": "227a2a2e038335cbe1fd52096c26f1705909d358a5c44034e8eec3903ebd40a9",
+   "payload_len": 50645,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -28048,7 +28048,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",

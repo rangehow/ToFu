@@ -1,7 +1,7 @@
 //! Scientific research-program contract normalization, readiness, history archive
 //! aggregates, receipt-page & source-index pure validation
-//! (ports `lib/research/program.py`, pure domain of `lib/research/history.py`,
-//! `lib/research/source_index.py`, and `lib/research/receipt_pages.py`).
+//! (ports `packages/tofu-research/src/research`, pure domain of `packages/tofu-research/src/research`,
+//! `packages/tofu-research/src/research`, and `packages/tofu-research/src/research`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -9,10 +9,11 @@ use crate::json_util::{
     is_hex64, sha256_hex, truncate_chars,
 };
 use crate::research::decisions::{
-    authoritative, effective_outcome, has_unresolved_evidence, manuscript_audit,
-    normalize_portfolio, receipt_outcome_consistent, research_decision, value_to_str_or_empty,
+    authoritative, effective_outcome, evidence_ids, has_unresolved_evidence, manuscript_audit,
+    normalize_portfolio, research_decision, unresolved_measurement, value_to_str_or_empty,
+    EvidenceReview,
 };
-use crate::research::execution_observation::normalize_execution_observation;
+use crate::research::execution_observation::{is_canonical_state, normalize_execution_observation};
 use crate::research::observation_audit::{
     normalize_decision_rule, normalize_measurement_scope, normalize_observation_format,
     AUDIT_VERSION as OBSERVATION_AUDIT_VERSION, CHECKS as AUDIT_CHECKS,
@@ -20,7 +21,7 @@ use crate::research::observation_audit::{
 use crate::research::science_reduction::normalize_receipt_evidence;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use url::Url;
 
@@ -41,13 +42,15 @@ fn re_capability() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"^(literature|experiment|compute|evaluation|figure|manuscript|publication)\.[a-z0-9_.-]+$")
-            .unwrap()
+            .expect("valid static regex: capability")
     })
 }
 
 fn re_source_path() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_./-]{1,240}$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9_./-]{1,240}$").expect("valid static regex: source_path")
+    })
 }
 
 fn text_field(value: Option<&Value>, maximum: usize) -> String {
@@ -99,31 +102,7 @@ fn public_http_url(value: Option<&Value>) -> String {
     candidate
 }
 
-fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_string();
-    }
-    let mut comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if comps.last().map(|&c| c != "..").unwrap_or(false) {
-                comps.pop();
-            } else {
-                comps.push("..");
-            }
-        } else {
-            comps.push(comp);
-        }
-    }
-    if comps.is_empty() {
-        ".".to_string()
-    } else {
-        comps.join("/")
-    }
-}
+use tofu_bytes_util::posix_normpath;
 
 pub fn normalize_source_path(value: &Value) -> String {
     let raw = value_to_str_or_empty(value).trim().replace('\\', "/");
@@ -257,7 +236,7 @@ pub fn normalize_receipt_page_reference(value: &Value) -> ResearchResult<Value> 
             "Invalid Research receipt page reference",
         ));
     }
-    // Note: receipt_pages.py checks schema first (allowing integral float), then checks exact int
+    // Note: receipt_pages checks schema first (allowing integral float), then checks exact int
     let Some(count_val) = obj.get("count") else {
         return Err(ResearchError::value_error(
             "Invalid Research receipt page reference",
@@ -286,6 +265,137 @@ pub fn normalize_receipt_page_reference(value: &Value) -> ResearchResult<Value> 
         ));
     }
     Ok(value.clone())
+}
+
+/// Prove the immutable head of a scoped receipt chain before serving its run.
+pub fn validate_receipt_page(row: &Value, reference: &Value) -> ResearchResult<()> {
+    // Historical receipt-page format.
+    const PAGE_BYTES: usize = 128 * 1024;
+    const PAGE_RECEIPTS: usize = 32;
+    let invalid = || ResearchError::value_error("Research receipt page is missing or invalid");
+    let reference = normalize_receipt_page_reference(reference)?;
+    let page = &row["value"];
+    let receipts = page["receipts"].as_array().ok_or_else(invalid)?;
+    let count = page["count"].as_u64().ok_or_else(invalid)?;
+    let previous = normalize_receipt_page_reference(&page["previous"])?;
+    if row["version"].as_i64() != Some(1)
+        || page.as_object().is_none_or(|value| value.len() != 3)
+        || reference["count"].as_u64() != Some(count)
+        || !(1..=PAGE_RECEIPTS).contains(&receipts.len())
+        || previous["count"]
+            .as_u64()
+            .and_then(|value| value.checked_add(receipts.len() as u64))
+            != Some(count)
+    {
+        return Err(invalid());
+    }
+    let encoded = crate::json_util::canonical_json_sorted(page);
+    if encoded.len() > PAGE_BYTES
+        || reference["head"] != crate::json_util::sha256_hex(encoded.as_bytes())
+        || normalize_tool_receipts(&page["receipts"])? != *receipts
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Read proof for the stored receipt-progress checkpoint and its index roots.
+/// The receipt boundary must agree with the run selected by the workspace.
+pub fn validate_receipt_progress<'a>(
+    row: &'a Value,
+    pointer: &str,
+    expected_receipt_history: &Value,
+) -> ResearchResult<(&'a str, &'a str)> {
+    let invalid =
+        || ResearchError::value_error("Research receipt progress checkpoint is missing or invalid");
+    let checkpoint = &row["value"];
+    let index = checkpoint["index"].as_object().ok_or_else(invalid)?;
+    let history = normalize_receipt_page_reference(&checkpoint["receipt_history"])?;
+    let receipts = index
+        .get("receipts")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    if row["version"].as_i64() != Some(1)
+        || checkpoint.as_object().is_none_or(|value| value.len() != 3)
+        || checkpoint["version"].as_i64() != Some(1)
+        || index.len() != 5
+        || history != *expected_receipt_history
+        || history["count"].as_u64() != Some(receipts)
+        || canonical_digest(checkpoint) != pointer
+        || !index
+            .get("last_state")
+            .and_then(Value::as_str)
+            .is_some_and(is_canonical_state)
+    {
+        return Err(invalid());
+    }
+
+    let sources = index.get("sources").ok_or_else(invalid)?;
+    let jobs = index.get("jobs").ok_or_else(invalid)?;
+    normalize_source_index_reference(sources)?;
+    normalize_source_index_reference(jobs)?;
+    let counts = index
+        .get("job_counts")
+        .and_then(Value::as_object)
+        .ok_or_else(invalid)?;
+    let total = counts
+        .iter()
+        .try_fold(0u64, |sum, (state, count)| {
+            if !is_canonical_state(state) {
+                return None;
+            }
+            sum.checked_add(count.as_u64()?)
+        })
+        .ok_or_else(invalid)?;
+    if sources["version"].as_i64() != Some(1)
+        || jobs["version"].as_i64() != Some(1)
+        || sources["count"]
+            .as_u64()
+            .is_none_or(|count| count > receipts)
+        || jobs["count"].as_u64() != Some(total)
+        || counts.len() != 5
+        || total > receipts
+    {
+        return Err(invalid());
+    }
+    Ok((
+        sources["root"].as_str().ok_or_else(invalid)?,
+        jobs["root"].as_str().ok_or_else(invalid)?,
+    ))
+}
+
+/// Verify a root using the same leaf/branch format as receipt source indexes.
+pub fn validate_receipt_index_root(row: &Value, root: &str) -> ResearchResult<()> {
+    let invalid =
+        || ResearchError::value_error("Research receipt source node is missing or invalid");
+    let node = &row["value"];
+    let fields = node.as_object().ok_or_else(invalid)?;
+    let valid_shape = match node["kind"].as_str() {
+        Some("leaf") => {
+            fields.len() == 3
+                && ["key", "facts"]
+                    .into_iter()
+                    .all(|field| node[field].as_str().is_some_and(is_hex64))
+        }
+        Some("branch") => {
+            fields.len() == 2
+                && node["children"].as_object().is_some_and(|children| {
+                    !children.is_empty()
+                        && children.iter().all(|(digit, digest)| {
+                            digit.len() == 1
+                                && digit.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                                && digest.as_str().is_some_and(is_hex64)
+                        })
+                })
+        }
+        _ => false,
+    };
+    if row["version"].as_i64() != Some(1) || !valid_shape || canonical_digest(node) != root {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 // ── Protocol, bindings, receipts, runs, claims, manuscript, visuals ─────────
@@ -535,7 +645,11 @@ pub fn normalize_run_evidence(value: &Value) -> ResearchResult<Vec<Value>> {
     let mut result = Vec::with_capacity(arr.len());
     let mut seen: HashSet<String> = HashSet::new();
     for (index, row) in arr.iter().enumerate() {
-        let obj = row.as_object().unwrap();
+        let Some(obj) = row.as_object() else {
+            return Err(ResearchError::value_error(
+                "Research run evidence contains malformed records",
+            ));
+        };
         let mut run_id = text_field(obj.get("id"), 96);
         if run_id.is_empty() {
             run_id = format!("run-{}", index + 1);
@@ -675,7 +789,10 @@ pub fn normalize_run_evidence(value: &Value) -> ResearchResult<Vec<Value>> {
 
 pub fn run_result_identity(run: &Value) -> ResearchResult<String> {
     let rows = normalize_run_evidence(&Value::Array(vec![run.clone()]))?;
-    let row = rows[0].as_object().unwrap();
+    let row = rows
+        .first()
+        .and_then(Value::as_object)
+        .ok_or_else(|| ResearchError::value_error("Normalized run evidence must be an object"))?;
     let mut evidence = Map::new();
     for key in [
         "task_id",
@@ -688,18 +805,21 @@ pub fn run_result_identity(run: &Value) -> ResearchResult<String> {
         "remote_job_id",
         "backend",
     ] {
-        evidence.insert(key.into(), row[key].clone());
+        evidence.insert(key.into(), row.get(key).cloned().unwrap_or(Value::Null));
     }
-    let receipts: Vec<Value> = row["tool_receipts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            let mut m = r.as_object().cloned().unwrap_or_default();
-            m.remove("observed_at");
-            Value::Object(m)
+    let receipts: Vec<Value> = row
+        .get("tool_receipts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|r| {
+                    let mut m = r.as_object().cloned().unwrap_or_default();
+                    m.remove("observed_at");
+                    Value::Object(m)
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
     evidence.insert("tool_receipts".into(), Value::Array(receipts));
     Ok(canonical_digest(&Value::Object(evidence)))
 }
@@ -859,7 +979,7 @@ pub fn normalize_visuals(value: &Value) -> Vec<Value> {
 }
 
 pub fn default_program_fields() -> Value {
-    let empty_proto = normalize_protocol(&json!({})).unwrap();
+    let empty_proto = normalize_protocol(&json!({})).unwrap_or_else(|_| Value::Object(Map::new()));
     json!({
         "protocol": empty_proto,
         "capability_bindings": [],
@@ -938,20 +1058,7 @@ pub fn claim_evidence_digest(claim: &Value, runs: &[Value]) -> String {
         .unwrap_or_default();
     let mut linked = Vec::new();
     for row in runs {
-        let mut row_ids: Vec<&str> = Vec::new();
-        for k in ["id", "task_id", "artifact_ref"] {
-            if let Some(s) = row.get(k).and_then(Value::as_str) {
-                row_ids.push(s);
-            }
-        }
-        if let Some(arr) = row.get("artifact_refs").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    row_ids.push(s);
-                }
-            }
-        }
-        if row_ids.iter().any(|id| refs.contains(*id)) {
+        if evidence_ids(row).any(|id| refs.contains(id)) {
             linked.push(row.clone());
         }
     }
@@ -964,7 +1071,7 @@ pub fn claim_evidence_digest(claim: &Value, runs: &[Value]) -> String {
     }))
 }
 
-// ── History pure domain (ports `lib/research/history.py`) ───────────────────
+// ── History pure domain (ports `packages/tofu-research/src/research`) ───────────────────
 
 pub fn scope_digest(program: &Value) -> ResearchResult<String> {
     let deps = dependency_digests(program)?;
@@ -994,6 +1101,57 @@ pub fn empty_history(program: &Value) -> ResearchResult<Value> {
         "audit_failures": Value::Object(audit_failures),
         "artifact_count": 0,
     }))
+}
+
+/// Validate a retained archive page before following or exposing its lineage.
+/// The caller supplies the exact hash/count from the committed workspace head.
+pub fn validate_observation_page<'a>(
+    row: &'a Value,
+    head: &str,
+    count: u64,
+) -> ResearchResult<&'a Value> {
+    // Historical archive format: at most sixteen canonical completed runs.
+    const PAGE_RUNS: usize = 16;
+    let invalid = || ResearchError::value_error("Research history page is missing or invalid");
+    let value = &row["value"];
+    let page = value.as_object().ok_or_else(invalid)?;
+    let previous = page
+        .get("previous")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    let previous_count = page
+        .get("previous_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    let runs = page
+        .get("runs")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    if row["version"].as_i64() != Some(1)
+        || !is_hex64(head)
+        || count == 0
+        || page.len() != 4
+        || page.get("count").and_then(Value::as_u64) != Some(count)
+        || !(1..=PAGE_RUNS).contains(&runs.len())
+        || count.checked_sub(previous_count) != Some(runs.len() as u64)
+        || previous.is_empty() != (previous_count == 0)
+        || (!previous.is_empty() && !is_hex64(previous))
+    {
+        return Err(invalid());
+    }
+    let encoded = crate::json_util::canonical_json_sorted(value);
+    if encoded.len() > MAX_PROGRAM_BYTES || crate::json_util::sha256_hex(encoded.as_bytes()) != head
+    {
+        return Err(invalid());
+    }
+    if normalize_run_evidence(&page["runs"])? != *runs
+        || runs
+            .iter()
+            .any(|run| run["execution_status"] != "completed")
+    {
+        return Err(invalid());
+    }
+    Ok(value)
 }
 
 pub fn normalize_history(value: &Value) -> ResearchResult<Value> {
@@ -1123,12 +1281,11 @@ pub fn summary_for_program(program: &Value) -> ResearchResult<Value> {
         return empty_history(program);
     }
     if history.get("audit_version").and_then(as_exact_i64) != Some(OBSERVATION_AUDIT_VERSION) {
-        let eligible: i64 = history["outcomes"]
-            .as_object()
-            .unwrap()
-            .values()
-            .filter_map(as_exact_i64)
-            .sum();
+        let eligible: i64 = history
+            .get("outcomes")
+            .and_then(Value::as_object)
+            .map(|m| m.values().filter_map(as_exact_i64).sum())
+            .unwrap_or(0);
         let mut af = Map::new();
         for c in AUDIT_CHECKS {
             af.insert(c.into(), json!(eligible));
@@ -1224,7 +1381,9 @@ pub fn validated_evidence(raw: &Value) -> ResearchResult<(Vec<Value>, Vec<Value>
     let deps = dependency_digests(raw)?;
     let mut runs = normalize_run_evidence(raw.get("runs").unwrap_or(&Value::Null))?;
     for run in &mut runs {
-        let obj = run.as_object_mut().unwrap();
+        let Some(obj) = run.as_object_mut() else {
+            continue;
+        };
         let pd = obj
             .get("protocol_digest")
             .and_then(Value::as_str)
@@ -1244,53 +1403,18 @@ pub fn validated_evidence(raw: &Value) -> ResearchResult<(Vec<Value>, Vec<Value>
     }
     let history = summary_for_program(raw)?;
     let proto = raw.get("protocol");
-    let unresolved = has_unresolved_evidence(&runs, Some(&history), proto);
     let mut claims = normalize_claims(raw.get("claims").unwrap_or(&Value::Null));
-
-    let mut supported_refs_by_outcome: HashMap<String, HashSet<String>> = HashMap::new();
-    if !claims.is_empty() {
-        for run in &runs {
-            if authoritative(run) && receipt_outcome_consistent(run, proto) {
-                let oc = run
-                    .get("scientific_outcome")
-                    .and_then(Value::as_str)
-                    .unwrap_or("inconclusive")
-                    .to_string();
-                let set = supported_refs_by_outcome.entry(oc).or_default();
-                for k in ["id", "task_id", "artifact_ref"] {
-                    if let Some(s) = run.get(k).and_then(Value::as_str) {
-                        set.insert(s.to_string());
-                    }
-                }
-                if let Some(arr) = run.get("artifact_refs").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            set.insert(s.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    if claims.is_empty() {
+        return Ok((runs, claims));
     }
-
+    let review = EvidenceReview::collect(&runs, Some(&history), proto);
+    let unresolved = review.unresolved();
     for claim in &mut claims {
         let c_ev_dig = claim_evidence_digest(claim, &runs);
-        let cobj = claim.as_object_mut().unwrap();
-        let refs: HashSet<String> = cobj
-            .get("evidence_refs")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let scope = cobj
-            .get("outcome_scope")
-            .and_then(Value::as_str)
-            .unwrap_or("supported");
-        let empty_set = HashSet::new();
-        let supported_refs = supported_refs_by_outcome.get(scope).unwrap_or(&empty_set);
+        let grounded = review.supports_claim(claim);
+        let Some(cobj) = claim.as_object_mut() else {
+            continue;
+        };
         let c_pd = cobj
             .get("protocol_digest")
             .and_then(Value::as_str)
@@ -1309,8 +1433,7 @@ pub fn validated_evidence(raw: &Value) -> ResearchResult<(Vec<Value>, Vec<Value>
             && c_pd == deps.protocol_digest
             && c_hd == deps.hypothesis_digest
             && c_ed == c_ev_dig
-            && !refs.is_empty()
-            && refs.is_subset(supported_refs);
+            && grounded;
         let validity = if current {
             "current"
         } else if missing {
@@ -1365,13 +1488,15 @@ pub fn scientific_dependency_digest(program: &Value) -> ResearchResult<String> {
 
     let history = summary_for_program(program)?;
     if has_unresolved_evidence(&runs, Some(&history), program.get("protocol")) {
-        let eligible: Vec<&Value> = runs.iter().filter(|r| authoritative(r)).collect();
-        let hist_count: i64 = history["outcomes"]
-            .as_object()
-            .unwrap()
-            .values()
-            .filter_map(as_exact_i64)
-            .sum();
+        let eligible: Vec<&Value> = runs
+            .iter()
+            .filter(|r| authoritative(r) || unresolved_measurement(r))
+            .collect();
+        let hist_count: i64 = history
+            .get("outcomes")
+            .and_then(Value::as_object)
+            .map(|m| m.values().filter_map(as_exact_i64).sum())
+            .unwrap_or(0);
         let mut acc = history["evidence_sum"]
             .as_str()
             .unwrap_or(&"0".repeat(64))
@@ -1434,20 +1559,17 @@ pub fn compilation_current(compilation: &Value, source_digest: &str) -> bool {
 pub fn normalize_program_fields(raw: &Value) -> ResearchResult<Value> {
     let empty_map = Map::new();
     let raw_obj = raw.as_object().unwrap_or(&empty_map);
-    let comp_val = raw_obj
+    let comp = raw_obj
         .get("compilation")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let comp = comp_val.as_object().unwrap();
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let comp_val = Value::Object(comp.clone());
     let compile_mode = text_field(comp.get("mode"), 40);
     let mut compile_status = text_field(comp.get("status"), 40);
-    let pub_val = raw_obj
+    let pub_obj = raw_obj
         .get("publication")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let pub_obj = pub_val.as_object().unwrap();
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
     let publish_status = text_field(pub_obj.get("status"), 40);
 
     let source_files = normalize_source_files(raw_obj.get("source_files").unwrap_or(&Value::Null));
@@ -1541,18 +1663,15 @@ pub fn normalize_program_fields(raw: &Value) -> ResearchResult<Value> {
 pub fn readiness(program: &Value) -> ResearchResult<Value> {
     let empty_map = Map::new();
     let pobj = program.as_object().unwrap_or(&empty_map);
-    let protocol_val = pobj
+    let protocol = pobj
         .get("protocol")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let protocol = protocol_val.as_object().unwrap();
-    let manuscript_val = pobj
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let protocol_val = Value::Object(protocol.clone());
+    let manuscript = pobj
         .get("manuscript")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let manuscript = manuscript_val.as_object().unwrap();
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
     let (runs, claims) = validated_evidence(program)?;
     let source_files = pobj
         .get("source_files")
@@ -1705,21 +1824,8 @@ pub fn compact_observations(program: &Value) -> ResearchResult<(Vec<Value>, Vec<
         if retained.len() <= WORKING_RUNS && !pressured(&retained)? {
             break;
         }
-        let mut identities: HashSet<String> = HashSet::new();
-        for k in ["id", "task_id", "artifact_ref"] {
-            if let Some(s) = run.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                identities.insert(s.to_string());
-            }
-        }
-        if let Some(arr) = run.get("artifact_refs").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
-                    identities.insert(s.to_string());
-                }
-            }
-        }
         if run.get("execution_status").and_then(Value::as_str) == Some("completed")
-            && refs.is_disjoint(&identities)
+            && !evidence_ids(run).any(|id| refs.contains(id))
         {
             archived.push(run.clone());
             if let Some(pos) = retained.iter().position(|r| r == run) {
@@ -1733,23 +1839,311 @@ pub fn compact_observations(program: &Value) -> ResearchResult<(Vec<Value>, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+
+    fn gate_ok(readiness_val: &Value, id: &str) -> bool {
+        readiness_val["gates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["id"] == id)
+            .unwrap_or_else(|| panic!("missing readiness gate {id}"))["ok"]
+            .as_bool()
+            .unwrap()
+    }
 
     #[test]
-    fn test_normalize_source_path() {
+    fn audit_v10_reviews_v9_history_without_rewriting_mixed_trial_evidence() {
+        let (protocol, _, receipt) =
+            sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        let mut program = json!({"protocol": protocol});
+        let deps = dependency_digests(&program).unwrap();
+        let mut provisional = receipt.clone();
+        provisional["execution_observation"] = json!({"state":"running"});
+        let run = json!({
+            "id":"run-1","task_id":"exp-task-1","execution_status":"completed",
+            "protocol_digest":deps.protocol_digest,"hypothesis_digest":deps.hypothesis_digest,
+            "scientific_outcome":"supported","artifact_ref":"r1","tool_receipts":[receipt, provisional],
+        });
+        let mut replay = empty_history(&program).unwrap();
+        replay["head"] = json!("a".repeat(64));
+        replay["count"] = json!(1);
+        aggregate_observation(&mut replay, &run, &program).unwrap();
+        assert_eq!(replay["outcomes"]["inconclusive"], 1);
+        // v9 ignored provisional measurements alongside a completed comparison.
+        let mut saved = replay.clone();
+        saved["audit_version"] = json!(9);
+        saved["outcomes"]["inconclusive"] = json!(0);
+        saved["outcomes"]["supported"] = json!(1);
+        saved["audit_failures"] = empty_history(&program).unwrap()["audit_failures"].clone();
+        program["history"] = saved.clone();
+        let review = normalize_program_fields(&program).unwrap();
+        assert_eq!(review["history"], saved);
+        assert_eq!(review["decision"]["status"], "inconclusive");
+        assert_eq!(
+            summary_for_program(&program).unwrap()["outcomes"],
+            replay["outcomes"]
+        );
+    }
+
+    #[test]
+    fn audit_v9_replays_legacy_support_against_the_current_observation_contract() {
+        let (protocol, mut payload, mut receipt) =
+            sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        let mut program = json!({"protocol": protocol});
+        let deps = dependency_digests(&program).unwrap();
+        payload["scientific_observations"]["samples"]["failed_seeds"] = json!([1]);
+        receipt["result_excerpt"] = json!(payload.to_string());
+        let run = json!({
+            "id":"run-1","task_id":"exp-task-1","execution_status":"completed",
+            "protocol_digest":deps.protocol_digest,"hypothesis_digest":deps.hypothesis_digest,
+            "scientific_outcome":"supported","artifact_ref":"r1","tool_receipts":[receipt],
+        });
+        let mut history = empty_history(&program).unwrap();
+        history["head"] = json!("a".repeat(64));
+        history["count"] = json!(1);
+        let mut legacy = history.clone();
+        legacy["audit_version"] = json!(8);
+        legacy["outcomes"]["supported"] = json!(1);
+        program["history"] = legacy;
+        let stale = summary_for_program(&program).unwrap();
+        assert_eq!(stale["outcomes"]["inconclusive"], 1);
+        assert_eq!(stale["outcomes"]["supported"], 0);
+        aggregate_observation(&mut history, &run, &program).unwrap();
+        assert_eq!(history["outcomes"], stale["outcomes"]);
+        assert_eq!(history["audit_failures"], stale["audit_failures"]);
+        assert_eq!(history["head"], stale["head"]);
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/research_program_v1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["$defs"]["history"]["properties"]["audit_version"]["enum"],
+            json!((0..=OBSERVATION_AUDIT_VERSION).collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
+    fn test_normalize_source_path_confinement() {
         assert_eq!(
             normalize_source_path(&json!("sections/intro.tex")),
             "sections/intro.tex"
         );
         assert_eq!(normalize_source_path(&json!("a\\b\\c.tex")), "a/b/c.tex");
-        assert_eq!(normalize_source_path(&json!("../escape.tex")), "");
-        assert_eq!(normalize_source_path(&json!("/etc/passwd")), "");
         assert_eq!(normalize_source_path(&json!("a/b/../c.tex")), "a/c.tex");
+        // Path confinement refusals: traversal, root escape, absolute, dots, invalid chars
+        for unsafe_path in [
+            "../escape.tex",
+            "a/../../escape.tex",
+            "/etc/passwd",
+            ".",
+            "..",
+            "",
+            "bad name with spaces.tex",
+            "null\0byte.tex",
+        ] {
+            assert_eq!(
+                normalize_source_path(&json!(unsafe_path)),
+                "",
+                "must reject unsafe path {unsafe_path:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_default_program_readiness() {
-        let defaults = default_program_fields();
-        let r = readiness(&defaults).unwrap();
-        assert_eq!(r["ready"], false);
+    fn test_program_readiness_state_machine_and_stage_transitions() {
+        // Stage 0: fresh default program fails every readiness gate
+        let mut prog = default_program_fields();
+        let r0 = readiness(&prog).unwrap();
+        assert_eq!(r0["ready"], false);
+        assert_eq!(r0["published_current"], false);
+        assert_eq!(r0["decision"]["status"], "inconclusive");
+        for gate in [
+            "protocol",
+            "run_evidence",
+            "claims",
+            "manuscript",
+            "compile",
+            "claim_traceability",
+        ] {
+            assert!(!gate_ok(&r0, gate), "stage 0 gate {gate} must be false");
+        }
+
+        // Stage 1: freeze valid protocol -> only `protocol` gate turns green
+        let (protocol, _obs, receipt) =
+            sample_protocol_and_observation(&[0.91, 0.93, 0.92], &[0.80, 0.81, 0.80], "art-1");
+        prog["protocol"] = protocol;
+        let deps = dependency_digests(&prog).unwrap();
+        let r1 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r1, "protocol"));
+        assert!(!gate_ok(&r1, "run_evidence"));
+        assert_eq!(r1["ready"], false);
+
+        // Stage 2: add completed current run with verified receipt -> `run_evidence` & audit checks turn green
+        prog["runs"] = json!([{
+            "id": "run-1",
+            "task_id": "exp-task-1",
+            "execution_status": "completed",
+            "scientific_outcome": "supported",
+            "validity": "current",
+            "protocol_digest": deps.protocol_digest,
+            "hypothesis_digest": deps.hypothesis_digest,
+            "artifact_ref": "art-1",
+            "artifact_refs": ["art-1"],
+            "tool_receipts": [receipt],
+        }]);
+        let r2 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r2, "run_evidence"));
+        assert_eq!(r2["decision"]["status"], "retain");
+        assert!(!gate_ok(&r2, "claims"));
+        assert_eq!(r2["ready"], false);
+
+        // Stage 3: add supported claim referencing verified artifact + exact evidence_digest -> `claims` & `claim_traceability` turn green
+        let mut claim = json!({
+            "id": "claim-1",
+            "text": "ProposedNet beats BaselineNet by +0.11 accuracy",
+            "status": "supported",
+            "validity": "current",
+            "evidence_refs": ["art-1"],
+            "protocol_digest": deps.protocol_digest,
+            "hypothesis_digest": deps.hypothesis_digest,
+        });
+        let (norm_runs, _) = validated_evidence(&prog).unwrap();
+        claim["evidence_digest"] = json!(claim_evidence_digest(&claim, &norm_runs));
+        prog["claims"] = json!([claim]);
+        let r3 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r3, "claims"));
+        assert!(gate_ok(&r3, "claim_traceability"));
+        assert!(!gate_ok(&r3, "manuscript"));
+
+        // Stage 4: draft manuscript with matching scientific_dependency_digest + source_files -> `manuscript` turns green
+        let sci_dep = scientific_dependency_digest(&prog).unwrap();
+        prog["manuscript"] = json!({
+            "title": "Spectral Routing",
+            "abstract": "Concrete technical problem and solution.",
+            "method": "Formal derivation.",
+            "results": "Verified gains on heldout-bench-v1.",
+            "limitations": "Bounded to tested regime.",
+            "scientific_dependency_digest": sci_dep,
+        });
+        prog["source_files"] = json!([
+            {"path": "main.tex", "content": "\\documentclass{article}\\begin{document}Hi\\end{document}"}
+        ]);
+        let src_digest = source_tree_digest(&prog["source_files"]);
+        let r4 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r4, "manuscript"));
+        assert!(!gate_ok(&r4, "compile"));
+        assert_eq!(r4["ready"], false);
+
+        // Stage 5: valid passing paper_build matching current source_digest -> ALL gates & `ready == true`
+        prog["compilation"] = json!({
+            "mode": "paper_build",
+            "status": "passing",
+            "source_digest": src_digest,
+            "build": {
+                "document_id": "a".repeat(32),
+                "build_id": "b".repeat(32),
+                "source_digest": src_digest,
+                "manifest_digest": "c".repeat(64),
+                "pdf_sha256": "d".repeat(64),
+            }
+        });
+        let r5 = readiness(&prog).unwrap();
+        assert!(gate_ok(&r5, "compile"));
+        assert_eq!(r5["ready"], true, "all gates must pass: {}", r5["gates"]);
+        assert_eq!(r5["published_current"], false);
+
+        // Stage 6: publish with matching digest -> `published_current == true`
+        prog["publication"] = json!({
+            "provider": "overleaf",
+            "status": "published",
+            "project_url": "https://www.overleaf.com/project/123",
+            "source_digest": src_digest,
+        });
+        let r6 = readiness(&prog).unwrap();
+        assert_eq!(r6["ready"], true);
+        assert_eq!(r6["published_current"], true);
+
+        // Mutation regression: editing main.tex invalidates compilation & publication freshness immediately
+        prog["source_files"][0]["content"] =
+            json!("\\documentclass{article}\\begin{document}Edited\\end{document}");
+        let norm_after_edit = normalize_program_fields(&prog).unwrap();
+        assert_eq!(norm_after_edit["compilation"]["status"], "not_run");
+        let r_stale = readiness(&prog).unwrap();
+        assert!(!gate_ok(&r_stale, "compile"));
+        assert_eq!(r_stale["ready"], false);
+        assert_eq!(r_stale["published_current"], false);
+    }
+
+    #[test]
+    fn test_receipt_page_and_source_index_validation_and_compaction_retention() {
+        // Source index reference validation
+        let empty_idx = empty_source_index_reference(0);
+        assert_eq!(
+            normalize_source_index_reference(&empty_idx).unwrap(),
+            empty_idx
+        );
+        assert_eq!(
+            normalize_source_index_reference(
+                &json!({"version": 0, "root": "a".repeat(64), "count": 1})
+            )
+            .unwrap_err()
+            .message,
+            "Invalid Research receipt source index"
+        );
+        assert_eq!(
+            normalize_source_index_reference(&json!({"version": 1, "root": "", "count": 1}))
+                .unwrap_err()
+                .message,
+            "Invalid Research receipt source index"
+        );
+
+        // Receipt page cryptographic head validation & tamper refusal
+        let rcpt = normalize_tool_receipts(&json!([{
+            "tool": "run_command",
+            "call_id": "c1",
+            "source_task_id": "t1",
+            "status": "done",
+            "result_digest": "e".repeat(64)
+        }]))
+        .unwrap();
+        let page = json!({
+            "previous": empty_receipt_page_reference(),
+            "count": 1,
+            "receipts": rcpt,
+        });
+        let head = sha256_hex(canonical_json_sorted(&page).as_bytes());
+        let reference = json!({"head": head, "count": 1});
+        let row = json!({"version": 1, "value": page});
+        validate_receipt_page(&row, &reference).expect("valid receipt page");
+
+        let mut bad_ref = reference.clone();
+        bad_ref["head"] = json!("f".repeat(64));
+        assert_eq!(
+            validate_receipt_page(&row, &bad_ref).unwrap_err().message,
+            "Research receipt page is missing or invalid"
+        );
+
+        // Compaction rollover archives unreferenced completed runs while retaining claim-cited runs
+        let mut runs = Vec::new();
+        for i in 0..ROLLOVER_RUNS {
+            runs.push(json!({
+                "id": format!("run-{i}"),
+                "execution_status": "completed",
+                "scientific_outcome": "supported",
+                "validity": "current",
+                "artifact_ref": format!("art-{i}"),
+            }));
+        }
+        let prog = json!({
+            "runs": runs,
+            "claims": [{"id": "c1", "evidence_refs": ["art-0"]}]
+        });
+        let (retained, archived) = compact_observations(&prog).unwrap();
+        assert_eq!(retained.len(), WORKING_RUNS);
+        assert_eq!(archived.len(), ROLLOVER_RUNS - WORKING_RUNS);
+        // run-0 (cited by claim c1 via art-0) must NEVER be archived
+        assert!(retained.iter().any(|r| r["id"] == "run-0"));
+        assert!(!archived.iter().any(|r| r["id"] == "run-0"));
     }
 }

@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 
 #[derive(Debug, Default, Clone)]
 pub struct DynamicOverrides {

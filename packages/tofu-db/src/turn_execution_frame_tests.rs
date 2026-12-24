@@ -72,6 +72,7 @@ fn seed_projection(database: &mut AuthorityDatabase, projection: Value, runtime:
 
 fn request(revision: u64, index: usize) -> EventRecordRequest {
     EventRecordRequest { worker_claim: None, model_continuation:Value::Null, attempt_id:ATTEMPT.into(), task_id:TASK.into(),
+        steer_delivery:None,
         terminal:false, status:"running".into(), slim:false, content:String::new(), thinking:String::new(),
         projection:Value::Null, projection_patch:Some(json!({"version":1, "baseRevision":revision,
             "targetRevision":revision+1, "operations":[
@@ -302,6 +303,7 @@ fn execution_frame_error_abandons_prefix_and_forbids_effect_boundaries() {
         if kind == "later_read" {
             command.steps.push(TransactionIrStep::TurnAttemptGet {
                 attempt_id: ATTEMPT.into(),
+                command_lookup: None,
                 slot: 3,
                 include_execution_config: false,
             });

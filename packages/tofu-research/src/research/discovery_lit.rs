@@ -1,7 +1,7 @@
 //! Literature bibliometrics, discovery query diversification & corpus deduplication,
 //! capability catalog ranking & validation, and manuscript LaTeX scaffolding & ZIP export
-//! (ports `lib/research/literature.py`, `lib/research/discovery.py`,
-//! `lib/research/capabilities.py`, `lib/research/manuscript.py`).
+//! (ports `packages/tofu-research/src/research`, `packages/tofu-research/src/research`,
+//! `packages/tofu-research/src/research`, `packages/tofu-research/src/research`).
 
 use crate::error::ResearchResult;
 use crate::json_util::{as_exact_i64, canonical_json_unsorted, sha256_hex, truncate_chars};
@@ -18,36 +18,41 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-// ── Literature helpers (`lib/research/literature.py`) ───────────────────────
+// ── Literature helpers (`packages/tofu-research/src/research`) ───────────────────────
 
 fn re_doi_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)")
+            .expect("valid static regex: doi_prefix")
+    })
 }
 
 fn re_doi_valid() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^10\.\d{4,9}/\S+$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^10\.\d{4,9}/\S+$").expect("valid static regex: doi_valid"))
 }
 
 fn re_iso_date() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}(?:T.*)?$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^\d{4}-\d{2}-\d{2}(?:T.*)?$").expect("valid static regex: iso_date")
+    })
 }
 
 fn re_word_hyphen() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[\w-]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[\w-]+").expect("valid static regex: word_hyphen"))
 }
 
 fn re_s2_id() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9]{1,64}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9]{1,64}$").expect("valid static regex: s2_id"))
 }
 
 fn re_cap_token() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[a-z0-9_.-]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[a-z0-9_.-]+").expect("valid static regex: cap_token"))
 }
 
 pub fn normalize_doi(value: &Value) -> String {
@@ -185,7 +190,259 @@ pub fn crossref_record(item: &Value) -> Value {
     })
 }
 
-// ── Discovery (`lib/research/discovery.py`) ─────────────────────────────────
+fn re_arxiv_in_url() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)arxiv(?:\.org/(?:abs|pdf)/|[./:])(\d{4}\.\d{4,5})")
+            .expect("valid static regex: arxiv_in_url")
+    })
+}
+
+/// Reconstruct an abstract string deterministically from an OpenAlex
+/// `abstract_inverted_index` object (`{"word": [pos1, pos2, ...]}`).
+pub fn reconstruct_openalex_abstract(inverted: &Value) -> String {
+    let Some(map) = inverted.as_object() else {
+        return String::new();
+    };
+    let mut positions: Vec<(usize, &str)> = Vec::new();
+    for (word, idxs) in map {
+        if let Some(arr) = idxs.as_array() {
+            for pos in arr {
+                if let Some(p) = pos.as_u64() {
+                    positions.push((p as usize, word.as_str()));
+                }
+            }
+        }
+    }
+    if positions.is_empty() {
+        return String::new();
+    }
+    positions.sort_by_key(|(p, _)| *p);
+    positions
+        .into_iter()
+        .map(|(_, w)| w)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Normalize one OpenAlex `/works` result object into the shared discovery hit schema.
+pub fn openalex_record(item: &Value) -> Value {
+    let empty = Map::new();
+    let obj = item.as_object().unwrap_or(&empty);
+    let mut arxiv_id = String::new();
+    let mut check_str = |s: &str| {
+        if arxiv_id.is_empty() {
+            if let Some(caps) = re_arxiv_in_url().captures(s) {
+                arxiv_id = caps[1].to_string();
+            }
+        }
+    };
+    if let Some(doi) = obj.get("doi").and_then(Value::as_str) {
+        check_str(doi);
+    }
+    if let Some(primary) = obj.get("primary_location").and_then(Value::as_object) {
+        if let Some(lp) = primary.get("landing_page_url").and_then(Value::as_str) {
+            check_str(lp);
+        }
+        if let Some(pdf) = primary.get("pdf_url").and_then(Value::as_str) {
+            check_str(pdf);
+        }
+    }
+    if let Some(locs) = obj.get("locations").and_then(Value::as_array) {
+        for loc in locs {
+            if let Some(lo) = loc.as_object() {
+                if let Some(lp) = lo.get("landing_page_url").and_then(Value::as_str) {
+                    check_str(lp);
+                }
+                if let Some(pdf) = lo.get("pdf_url").and_then(Value::as_str) {
+                    check_str(pdf);
+                }
+            }
+        }
+    }
+    if let Some(ids) = obj.get("ids").and_then(Value::as_object) {
+        for v in ids.values() {
+            if let Some(s) = v.as_str() {
+                check_str(s);
+            }
+        }
+    }
+    let venue = item
+        .pointer("/primary_location/source/display_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let abstract_text = obj
+        .get("abstract_inverted_index")
+        .map(reconstruct_openalex_abstract)
+        .unwrap_or_default();
+    let doi_raw = obj.get("doi").and_then(Value::as_str).unwrap_or("");
+    let doi = normalize_doi(&Value::String(doi_raw.to_string()));
+    json!({
+        "arxiv_id": arxiv_id,
+        "doi": doi,
+        "openalex_id": obj.get("id").and_then(Value::as_str).unwrap_or(""),
+        "title": obj.get("title").and_then(Value::as_str).unwrap_or(""),
+        "abstract": abstract_text,
+        "year": obj.get("publication_year").cloned().unwrap_or(Value::Null),
+        "source": "openalex",
+        "venue": venue,
+        "citation_count": obj.get("cited_by_count").and_then(nonnegative_integer),
+    })
+}
+
+/// True when `venue` matches a CCF-A main conference (official 7th edition AI/ML/NLP/CV/DM/Systems/DB/SE/Security).
+/// Current calendar year in UTC (derived from system clock, avoiding stale hardcoded years).
+pub fn current_utc_year() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_767_225_600);
+    1970 + (secs / 31_556_952)
+}
+
+fn frontier_arxiv_prefix(current_year: i64) -> String {
+    let yy = (current_year - 1).clamp(2000, 2099) % 100;
+    format!("{yy:02}01")
+}
+
+/// Build taxonomy-aware multi-angle literature survey queries covering core problem,
+/// mechanism synonyms, competing baselines, negative/counterevidence studies, and recent surveys.
+pub fn build_comprehensive_survey_queries(
+    title: &str,
+    method_terms: &[String],
+    problem_terms: &[String],
+) -> Vec<(String, String)> {
+    // Academic paper titles often place a literary hook before `:` and the technical
+    // descriptors after `:`. Prefer the technical subtitle when non-trivial.
+    let technical_span = title
+        .split_once(':')
+        .map(|(_, rhs)| rhs.trim())
+        .filter(|rhs| rhs.split_whitespace().count() >= 3)
+        .unwrap_or(title);
+    let sanitize_keywords = |raw: &str, max_terms: usize| -> String {
+        const STOP: &[&str] = &[
+            "the", "and", "for", "with", "from", "into", "under", "over", "via", "using",
+            "without", "when", "what", "why", "how", "does", "can", "not", "all", "are", "its",
+            "our", "their", "this", "that", "through", "toward", "towards", "beyond", "between",
+            "across", "nothing", "paying",
+        ];
+        raw.chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c.is_whitespace() || c == '-' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .filter(|w| {
+                let lc = w.to_ascii_lowercase();
+                w.len() >= 2 && !STOP.contains(&lc.as_str())
+            })
+            .take(max_terms)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let core = sanitize_keywords(technical_span, 6);
+    let fallback_core = sanitize_keywords(title, 6);
+    let core = if core.is_empty() { fallback_core } else { core };
+    let mut out = Vec::new();
+    if !core.is_empty() {
+        out.push(("direct".to_string(), core.clone()));
+    }
+    let method_str: String = method_terms
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let problem_str: String = problem_terms
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !method_str.is_empty() {
+        out.push(("mechanism".to_string(), method_str.clone()));
+        out.push((
+            "competing_baseline".to_string(),
+            format!("{method_str} baseline comparison"),
+        ));
+    }
+    if !problem_str.is_empty() {
+        out.push((
+            "problem_survey".to_string(),
+            format!("{problem_str} survey benchmark"),
+        ));
+        out.push((
+            "counterevidence".to_string(),
+            format!("{problem_str} failure limitation analysis"),
+        ));
+    } else if !core.is_empty() {
+        out.push(("problem_survey".to_string(), format!("{core} survey")));
+        out.push((
+            "counterevidence".to_string(),
+            format!("{core} limitation failure"),
+        ));
+    }
+    out
+}
+
+pub fn is_ccfa_venue(venue: &str) -> bool {
+    let lc = venue.to_lowercase();
+    if lc.is_empty() || lc.contains("workshop") || lc.contains("findings") {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "neurips",
+        "neural information processing systems",
+        "icml",
+        "international conference on machine learning",
+        "iclr",
+        "international conference on learning representations",
+        "cvpr",
+        "computer vision and pattern recognition",
+        "iccv",
+        "international conference on computer vision",
+        "annual meeting of the association for computational linguistics",
+        "aaai conference on artificial intelligence",
+        "sigkdd",
+        "knowledge discovery and data mining",
+        "sigir",
+        "world wide web",
+        "the web conference",
+        "sigmod",
+        "vldb",
+        "sosp",
+        "osdi",
+        "sigcomm",
+        "nsdi",
+        "usenix security",
+        "computer and communications security",
+        "ieee symposium on security and privacy",
+        "icse",
+        "pldi",
+        "popl",
+        "siggraph",
+        "acm multimedia",
+    ];
+    if MARKERS.iter().any(|m| lc.contains(m)) {
+        return true;
+    }
+    // Exact acronym matches with word boundaries for short acronyms (ACL, KDD, AAAI, WWW, CCS).
+    for token in re_word_hyphen().find_iter(&lc) {
+        if matches!(token.as_str(), "acl" | "kdd" | "aaai" | "www" | "ccs") {
+            return true;
+        }
+    }
+    false
+}
+
+// ── Discovery (`packages/tofu-research/src/research`) ─────────────────────────────────
 
 pub const MAX_CITATION_CALLS: usize = 8;
 pub const CITATION_CALLS_PER_TARGET: f64 = 0.13;
@@ -386,7 +643,9 @@ impl DiscoveryCorpusState {
         for duplicate in existing.iter().skip(1) {
             if let Some(dup_idx) = self.find_row_idx(duplicate) {
                 let (_, other) = self.rows.remove(dup_idx);
-                let main_idx = self.find_row_idx(&key).unwrap();
+                let Some(main_idx) = self.find_row_idx(&key) else {
+                    continue;
+                };
                 let row = &mut self.rows[main_idx].1;
                 Self::merge_metadata(row, &other);
                 for field in [
@@ -412,20 +671,19 @@ impl DiscoveryCorpusState {
                 if let Some(other_prov) =
                     other.get("retrieval_provenance").and_then(Value::as_array)
                 {
-                    let rp = row
+                    if let Some(rp) = row
                         .get_mut("retrieval_provenance")
                         .and_then(Value::as_array_mut)
-                        .unwrap();
-                    rp.extend(other_prov.iter().cloned());
+                    {
+                        rp.extend(other_prov.iter().cloned());
+                    }
                 }
                 if let Some(other_qf) = other.get("query_families").and_then(Value::as_array) {
-                    let qf = row
-                        .get_mut("query_families")
-                        .and_then(Value::as_array_mut)
-                        .unwrap();
-                    for item in other_qf {
-                        if !qf.contains(item) {
-                            qf.push(item.clone());
+                    if let Some(qf) = row.get_mut("query_families").and_then(Value::as_array_mut) {
+                        for item in other_qf {
+                            if !qf.contains(item) {
+                                qf.push(item.clone());
+                            }
                         }
                     }
                 }
@@ -451,7 +709,9 @@ impl DiscoveryCorpusState {
             self.aliases.insert(id, key.clone());
         }
 
-        let main_idx = self.find_row_idx(&key).unwrap();
+        let Some(main_idx) = self.find_row_idx(&key) else {
+            return (None, false);
+        };
         let row = &mut self.rows[main_idx].1;
         let abstract_val = hit_obj
             .get("abstract")
@@ -508,23 +768,22 @@ impl DiscoveryCorpusState {
             .unwrap_or_else(|| "injected_search".to_string());
         receipt.insert("source".into(), Value::String(truncate_chars(&src_str, 80)));
         let receipt_val = Value::Object(receipt);
-        let rp = row
+        if let Some(rp) = row
             .get_mut("retrieval_provenance")
             .and_then(Value::as_array_mut)
-            .unwrap();
-        if !rp.contains(&receipt_val) {
-            rp.push(receipt_val);
+        {
+            if !rp.contains(&receipt_val) {
+                rp.push(receipt_val);
+            }
         }
         if let Some(fam) = prov_obj
             .and_then(|p| p.get("family"))
             .filter(|v| !value_to_str_or_empty(v).is_empty())
         {
-            let qf = row
-                .get_mut("query_families")
-                .and_then(Value::as_array_mut)
-                .unwrap();
-            if !qf.contains(fam) {
-                qf.push(fam.clone());
+            if let Some(qf) = row.get_mut("query_families").and_then(Value::as_array_mut) {
+                if !qf.contains(fam) {
+                    qf.push(fam.clone());
+                }
             }
         }
 
@@ -568,6 +827,206 @@ impl DiscoveryCorpusState {
             .filter(|t| words.contains(t.as_str()))
             .count();
         (overlap as f64) / (self.query_terms.len().max(1) as f64)
+    }
+
+    /// Composite field-mastery score balancing topic relevance with scholarly
+    /// citation impact (`ln(1 + cites)`), frontier recency (`current_year - 1..=current_year`),
+    /// and CCF-A venue authority. Zero relevance stays near zero so off-topic
+    /// high-citation papers never hijack the corpus.
+    pub fn mastery_score(&self, row: &Map<String, Value>, current_year: i64) -> f64 {
+        let rel = self.relevance(row);
+        if rel <= 0.0 {
+            return 0.0;
+        }
+        let cites = row
+            .get("citation_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0) as f64;
+        let impact = (1.0 + cites).ln() / 10.0; // ~0.69 at 1k cites, ~0.92 at 10k cites
+        let year = row.get("year").and_then(Value::as_i64).unwrap_or(0);
+        let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
+        let recent_prefix = frontier_arxiv_prefix(current_year);
+        let recent_arxiv = aid
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.iter().all(u8::is_ascii_digit) && p >= recent_prefix.as_bytes());
+        let recency = if year >= current_year - 1 || recent_arxiv {
+            0.20
+        } else if year >= current_year - 2 {
+            0.08
+        } else {
+            0.0
+        };
+        let venue = row.get("venue").and_then(Value::as_str).unwrap_or("");
+        let venue_signal = if is_ccfa_venue(venue) { 0.15 } else { 0.0 };
+        rel * (1.0 + impact + recency + venue_signal)
+    }
+
+    /// Select a balanced field-mastery corpus of arXiv-ingestible papers:
+    /// 1) explicit user seeds,
+    /// 2) top relevant high-citation / CCF-A landmarks (up to 1/3 of remaining slots),
+    /// 3) top relevant recent frontier SOTA papers (up to 1/3 of remaining slots),
+    /// 4) remaining slots by composite mastery score.
+    pub fn select_balanced_corpus(
+        &self,
+        explicit_seeds: &[String],
+        target: usize,
+        current_year: i64,
+    ) -> Vec<Value> {
+        let mut selected: Vec<Value> = Vec::new();
+        let mut chosen: HashSet<String> = HashSet::new();
+        for seed in explicit_seeds {
+            if chosen.insert(seed.clone()) {
+                selected.push(json!({"arxiv_id": seed, "title": "", "selection_role": "seed"}));
+            }
+        }
+        if selected.len() >= target {
+            selected.truncate(target);
+            return selected;
+        }
+        let remaining = target - selected.len();
+        let candidates: Vec<(usize, &Map<String, Value>, f64, f64)> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (pid, row))| {
+                let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
+                let doi = row.get("doi").and_then(Value::as_str).unwrap_or("");
+                let venue_str = row.get("venue").and_then(Value::as_str).unwrap_or("");
+                let has_abstract = row
+                    .get("abstract")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let key = if !aid.is_empty() {
+                    aid
+                } else if !doi.is_empty() && (is_ccfa_venue(venue_str) || has_abstract) {
+                    doi
+                } else if !pid.is_empty() && is_ccfa_venue(venue_str) && has_abstract {
+                    pid.as_str()
+                } else {
+                    return None;
+                };
+                if chosen.contains(key) {
+                    return None;
+                }
+                Some((
+                    idx,
+                    row,
+                    self.relevance(row),
+                    self.mastery_score(row, current_year),
+                ))
+            })
+            .collect();
+
+        let push_row = |selected: &mut Vec<Value>,
+                        chosen: &mut HashSet<String>,
+                        row: &Map<String, Value>,
+                        role: &str| {
+            let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
+            let doi = row.get("doi").and_then(Value::as_str).unwrap_or("");
+            let pid = row.get("paper_id").and_then(Value::as_str).unwrap_or("");
+            let dedup_key = if !aid.is_empty() {
+                aid
+            } else if !doi.is_empty() {
+                doi
+            } else {
+                pid
+            };
+            if !dedup_key.is_empty() && chosen.insert(dedup_key.to_string()) {
+                selected.push(json!({
+                    "arxiv_id": aid,
+                    "doi": doi,
+                    "paper_id": pid,
+                    "title": row.get("title").and_then(Value::as_str).unwrap_or(""),
+                    "year": row.get("year").cloned().unwrap_or(Value::Null),
+                    "venue": row.get("venue").and_then(Value::as_str).unwrap_or(""),
+                    "citation_count": row.get("citation_count").cloned().unwrap_or(Value::Null),
+                    "open_access_pdf": row.get("open_access_pdf").cloned().unwrap_or(Value::Null),
+                    "abstract": row.get("abstract").cloned().unwrap_or(Value::Null),
+                    "selection_role": role,
+                }));
+            }
+        };
+
+        let landmark_quota = remaining / 3;
+        let frontier_quota = remaining / 3;
+
+        // Pass 1: Seminal high-impact / CCF-A landmarks
+        let mut landmarks: Vec<_> = candidates
+            .iter()
+            .filter(|(_, row, rel, _)| {
+                *rel > 0.0
+                    && (row
+                        .get("citation_count")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        >= 50
+                        || is_ccfa_venue(row.get("venue").and_then(Value::as_str).unwrap_or("")))
+            })
+            .collect();
+        landmarks.sort_by(|a, b| {
+            let ca =
+                a.1.get("citation_count")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+            let cb =
+                b.1.get("citation_count")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+            b.3.partial_cmp(&a.3)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| cb.cmp(&ca))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (_, row, _, _) in landmarks.into_iter().take(landmark_quota) {
+            if selected.len() >= target {
+                break;
+            }
+            push_row(&mut selected, &mut chosen, row, "landmark");
+        }
+
+        // Pass 2: Frontier recent SOTA (current_year - 1 ..= current_year)
+        let recent_prefix = frontier_arxiv_prefix(current_year);
+        let mut frontier: Vec<_> = candidates
+            .iter()
+            .filter(|(_, row, rel, _)| {
+                let yr = row.get("year").and_then(Value::as_i64).unwrap_or(0);
+                let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
+                let recent_aid = aid.as_bytes().get(..4).is_some_and(|p| {
+                    p.iter().all(u8::is_ascii_digit) && p >= recent_prefix.as_bytes()
+                });
+                *rel > 0.0 && (yr >= current_year - 1 || recent_aid)
+            })
+            .collect();
+        frontier.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (_, row, _, _) in frontier.into_iter().take(frontier_quota) {
+            if selected.len() >= target {
+                break;
+            }
+            push_row(&mut selected, &mut chosen, row, "frontier");
+        }
+
+        // Pass 3: Remaining slots ranked by composite mastery score then relevance
+        let mut rest = candidates;
+        rest.sort_by(|a, b| {
+            b.3.partial_cmp(&a.3)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (_, row, _, _) in rest {
+            if selected.len() >= target {
+                break;
+            }
+            push_row(&mut selected, &mut chosen, row, "relevance_mastery");
+        }
+        selected
     }
 
     pub fn next_graph_core(&mut self) -> Option<Value> {
@@ -639,7 +1098,21 @@ impl DiscoveryCorpusState {
                     }
                 }
             }
+            let venue_str = paper
+                .get("venue")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mastery = self.mastery_score(&paper, current_utc_year());
             paper.insert("relevance_score".into(), json!(rel));
+            paper.insert(
+                "mastery_score".into(),
+                json!((mastery * 1000.0).round() / 1000.0),
+            );
+            paper.insert(
+                "is_ccfa_venue".into(),
+                Value::Bool(is_ccfa_venue(&venue_str)),
+            );
             paper.insert("selected_core".into(), Value::Bool(rank < MAX_CORE_PAPERS));
             if rank < MAX_CORE_PAPERS {
                 if let Some(pid) = paper.get("paper_id").and_then(Value::as_str) {
@@ -676,7 +1149,7 @@ impl DiscoveryCorpusState {
     }
 }
 
-// ── Capabilities (`lib/research/capabilities.py`) ───────────────────────────
+// ── Capabilities (`packages/tofu-research/src/research`) ───────────────────────────
 
 pub struct CapabilitySpec {
     pub id: &'static str,
@@ -1039,7 +1512,7 @@ pub fn validate_bindings(bindings: &[Value], catalog: &Value) -> Value {
     json!({"resolved": resolved, "problems": problems})
 }
 
-// ── Manuscript scaffolding & ZIP export (`lib/research/manuscript.py`) ──────
+// ── Manuscript scaffolding & ZIP export (`packages/tofu-research/src/research`) ──────
 
 pub fn latex_escape(value: &Value) -> String {
     let text = value_to_str_or_empty(value);
@@ -1303,5 +1776,152 @@ mod tests {
     #[test]
     fn test_latex_escape() {
         assert_eq!(latex_escape(&json!("50% of a_b & c")), r"50\% of a\_b \& c");
+    }
+
+    #[test]
+    fn test_openalex_record_and_ccfa_balanced_selection() {
+        let oa = json!({
+            "id": "https://openalex.org/W123",
+            "title": "FlashAttention: Fast and Memory-Efficient Exact Attention",
+            "doi": "https://doi.org/10.48550/arXiv.2205.14135",
+            "publication_year": 2022,
+            "cited_by_count": 4200,
+            "primary_location": {
+                "source": {"display_name": "Advances in Neural Information Processing Systems"},
+                "landing_page_url": "https://arxiv.org/abs/2205.14135"
+            },
+            "abstract_inverted_index": {"IO-aware": [0], "exact": [1], "attention": [2]}
+        });
+        let rec = openalex_record(&oa);
+        assert_eq!(rec["arxiv_id"], "2205.14135");
+        assert_eq!(rec["abstract"], "IO-aware exact attention");
+        assert_eq!(rec["citation_count"], 4200);
+        assert!(is_ccfa_venue(rec["venue"].as_str().unwrap()));
+        assert!(!is_ccfa_venue("NeurIPS Workshop on Toy Models"));
+
+        let mut state = DiscoveryCorpusState::new("exact attention memory efficient", 3);
+        state.accept(&rec, &json!({"depth": 0, "family": "direct"}));
+        state.accept(
+            &json!({
+                "arxiv_id": "2601.00123",
+                "title": "Memory efficient exact attention with sparse kernels",
+                "abstract": "Recent frontier exact attention method",
+                "year": 2026,
+                "citation_count": 3,
+                "venue": "ICLR"
+            }),
+            &json!({"depth": 0, "family": "direct"}),
+        );
+        state.accept(
+            &json!({
+                "arxiv_id": "2301.99999",
+                "title": "Random unrelated topic",
+                "abstract": "Cooking recipes",
+                "year": 2023,
+                "citation_count": 9000,
+                "venue": "NeurIPS"
+            }),
+            &json!({"depth": 0, "family": "direct"}),
+        );
+        let picked = state.select_balanced_corpus(&[], 2, 2026);
+        assert_eq!(picked.len(), 2);
+        let ids: Vec<&str> = picked
+            .iter()
+            .filter_map(|p| p["arxiv_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"2205.14135"), "missed landmark: {ids:?}");
+        assert!(ids.contains(&"2601.00123"), "missed frontier: {ids:?}");
+    }
+
+    #[test]
+    fn test_semantic_crossref_records_capability_bindings_and_scaffold_zip_export() {
+        let s2 = semantic_record(&json!({
+            "paperId": "s2abc",
+            "title": "Sparse Attention",
+            "year": 2024,
+            "citationCount": 120,
+            "venue": "ICML",
+            "externalIds": {"ArXiv": "2402.12345", "DOI": "10.1145/999"},
+            "abstract": "Sub-quadratic attention."
+        }));
+        assert_eq!(s2["arxiv_id"], "2402.12345");
+        assert_eq!(s2["doi"], "10.1145/999");
+        assert_eq!(s2["citation_count"], 120);
+
+        let cr = crossref_record(&json!({
+            "DOI": "10.1000/XYZ",
+            "title": ["CrossRef Title"],
+            "is-referenced-by-count": 77,
+            "container-title": ["NeurIPS"],
+            "issued": {"date-parts": [[2025, 1, 1]]}
+        }));
+        assert_eq!(cr["doi"], "10.1000/XYZ");
+        assert_eq!(normalize_doi(&cr["doi"]), "10.1000/xyz");
+        assert_eq!(cr["title"], "CrossRef Title");
+        assert_eq!(cr["year"], 2025);
+        assert_eq!(cr["citation_count"], 77);
+
+        // Capability catalog & binding validation (valid match, changed hash, unavailable tool)
+        let slurm_hash = "1".repeat(64);
+        let arxiv_hash = "2".repeat(64);
+        let catalog = build_capability_catalog_from_rows(&[
+            json!({
+                "namespaced_name": "mcp__slurm__submit",
+                "description": "Submit GPU compute job to Slurm cluster",
+                "schema_hash": slurm_hash,
+                "read_only_hint": false
+            }),
+            json!({
+                "namespaced_name": "mcp__arxiv__search",
+                "description": "Search academic literature papers on arXiv",
+                "schema_hash": arxiv_hash,
+                "read_only_hint": true
+            }),
+        ]);
+        assert_eq!(catalog["tools"].as_array().unwrap().len(), 2);
+        let valid_report = validate_bindings(
+            &[
+                json!({"capability": "compute.submit", "tool": "mcp__slurm__submit", "schema_hash": slurm_hash, "enabled": true}),
+                json!({"capability": "literature.search", "tool": "mcp__arxiv__search", "schema_hash": "0".repeat(64), "enabled": true}),
+                json!({"capability": "evaluation.run", "tool": "missing_tool", "schema_hash": arxiv_hash, "enabled": true}),
+            ],
+            &catalog,
+        );
+        assert_eq!(valid_report["resolved"].as_array().unwrap().len(), 1);
+        assert_eq!(valid_report["resolved"][0]["tool"], "mcp__slurm__submit");
+        let problems = valid_report["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().any(|p| p["code"] == "tool_schema_changed"));
+        assert!(problems
+            .iter()
+            .any(|p| p["code"] == "tool_unavailable" && p["tool"] == "missing_tool"));
+
+        // Scaffold + deterministic ZIP export roundtrip
+        let prog = json!({
+            "direction": "KV Routing",
+            "manuscript": {
+                "title": "KV Routing & 50% Speedup",
+                "abstract": "Fast attention.",
+                "method": "Exact projection."
+            }
+        });
+        let files = scaffold_source_files(&prog, 1_700_000_000).unwrap();
+        let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
+        assert!(paths.contains(&"main.tex"));
+        assert!(paths.contains(&"references.bib"));
+        assert!(paths.contains(&"sections/abstract.tex"));
+        let main_tex = files.iter().find(|f| f["path"] == "main.tex").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(main_tex.contains(r"KV Routing \& 50\% Speedup"));
+
+        let zip_b64 = export_source_zip_b64(&json!({"source_files": files})).unwrap();
+        let zip_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&zip_b64)
+            .unwrap();
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+        // Deterministic: second export yields identical bytes
+        let zip_b64_again = export_source_zip_b64(&json!({"source_files": files})).unwrap();
+        assert_eq!(zip_b64, zip_b64_again);
     }
 }

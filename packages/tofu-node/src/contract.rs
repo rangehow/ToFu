@@ -42,7 +42,7 @@ pub fn protocol_version() -> i64 {
 pub fn limit(name: &str) -> usize {
     bridge()["x-resource-limits"][name]
         .as_u64()
-        .unwrap_or_else(|| panic!("unknown bridge limit {name}")) as usize
+        .expect("embedded desktop_bridge_v3 x-resource-limits entry") as usize
 }
 
 pub fn journal_retention_seconds() -> f64 {
@@ -58,13 +58,13 @@ pub fn pairing(key: &str) -> &'static Value {
 pub fn pairing_str(key: &str) -> &'static str {
     pairing(key)
         .as_str()
-        .unwrap_or_else(|| panic!("x-pairing.{key}"))
+        .expect("embedded desktop_node_v1 x-pairing string entry")
 }
 
 pub fn transport_path(key: &str) -> &'static str {
     node()["x-transport"][key]
         .as_str()
-        .unwrap_or_else(|| panic!("x-transport.{key}"))
+        .expect("embedded desktop_node_v1 x-transport string entry")
 }
 
 pub fn tier_order() -> Vec<&'static str> {

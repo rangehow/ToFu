@@ -9,6 +9,7 @@
  * deliverableProject, deliverableAge, deliverableVisual, deliverableDays, deliverableDayLabel,
  * deliverablePreview. Dependencies: the generated wire types.
  */
+import { safeDate, safeLocaleDateTime } from '../../core/format';
 import type { LeadDeliverable, LeadDeliverableKind, LeadDeliverablePage, LeadDeliverableTurn } from '../../api/project-coordination.generated';
 
 export type { LeadDeliverable, LeadDeliverableKind, LeadDeliverablePage, LeadDeliverableTurn };
@@ -84,15 +85,21 @@ export function deliverableAge(createdAt: number, now: number, locale?: string):
 /** What a row looks like: a report by its own kind, a file by its format. */
 export type DeliverableVisual =
   | 'delivery' | 'progress' | 'decision' | 'blocked' | 'report'
-  | 'deck' | 'pdf' | 'sheet' | 'image' | 'document' | 'file' | 'merge' | 'completion';
+  | 'deck' | 'video' | 'audio' | 'pdf' | 'sheet' | 'image' | 'document' | 'file' | 'merge' | 'completion';
 
 const SHEET_FORMATS = new Set(['xlsx', 'xls', 'csv', 'tsv']);
 const IMAGE_FORMATS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
+const DECK_FORMATS = new Set(['pptx', 'ppt', 'key']);
+const VIDEO_FORMATS = new Set(['mp4', 'webm', 'mov', 'mkv']);
+const AUDIO_FORMATS = new Set(['wav', 'mp3', 'm4a', 'aac', 'flac', 'ogg']);
 
 export function deliverableVisual(item: LeadDeliverable): DeliverableVisual {
   if (item.kind === 'report') return item.reportKind || 'report';
   if (item.kind !== 'file') return item.kind;
   const format = (item.format || /\.([a-z0-9]+)$/i.exec(item.title)?.[1] || '').toLowerCase();
+  if (DECK_FORMATS.has(format)) return 'deck';
+  if (VIDEO_FORMATS.has(format)) return 'video';
+  if (AUDIO_FORMATS.has(format)) return 'audio';
   if (format === 'pdf') return 'pdf';
   if (SHEET_FORMATS.has(format)) return 'sheet';
   if (IMAGE_FORMATS.has(format)) return 'image';
@@ -122,16 +129,18 @@ export function deliverableDays(items: ReadonlyArray<LeadDeliverable>): Delivera
 
 /** "Today", "Yesterday", then the weekday and date (with the year once it differs). */
 export function deliverableDayLabel(start: number, now: number, locale?: string): string {
-  if (!start) return '';
-  const days = Math.round((dayStart(now) - start) / 86_400_000);
+  const startDate = start ? safeDate(start) : null;
+  if (!startDate) return '';
+  const nowDate = safeDate(now) ?? new Date();
+  const days = Math.round((dayStart(nowDate.getTime()) - startDate.getTime()) / 86_400_000);
   if (days >= 0 && days < 2) {
     const word = new Intl.RelativeTimeFormat(locale || undefined, { numeric: 'auto' }).format(-days, 'day');
     return word.charAt(0).toLocaleUpperCase(locale || undefined) + word.slice(1);
   }
-  const sameYear = new Date(start).getFullYear() === new Date(now).getFullYear();
+  const sameYear = startDate.getFullYear() === nowDate.getFullYear();
   return new Intl.DateTimeFormat(locale || undefined, {
     weekday: 'short', month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }),
-  }).format(start);
+  }).format(startDate);
 }
 
 /** The hover preview: the whole (displayed) title, the exact time and the report's opening paragraph as plain text. */
@@ -139,7 +148,8 @@ export function deliverablePreview(item: LeadDeliverable, locale?: string): stri
   const copy = deliverableCopy(item);
   // A translated title keeps the original as written right below it.
   const lines = copy.title === item.title ? [item.title] : [copy.title, item.title];
-  if (item.createdAt) lines.push(new Date(item.createdAt).toLocaleString(locale || undefined));
+  const created = item.createdAt ? safeLocaleDateTime(item.createdAt, '', locale || undefined) : '';
+  if (created) lines.push(created);
   const opening = copy.summary.trim().split(/\n\s*\n/)[0]
     .replace(/^#+\s*/gm, '').replace(/^\s*[-*]\s+/gm, '• ').replace(/(\*\*|__|`)/g, '').trim();
   if (opening) lines.push('', opening);

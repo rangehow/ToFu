@@ -1,5 +1,5 @@
-//! `operations_pkg/_automation_events.py` (`automation.event.settle`) with
-//! private ports of `lib/automations/events.py` (`initial_delivery_cursor`,
+//! `operations_pkg/_automation_events` (`automation.event.settle`) with
+//! private ports of `packages/tofu-business-domains/src/automations` (`initial_delivery_cursor`,
 //! `validate_event_job`, `validate_delivery_advance`, `task_started_job`,
 //! `subscription_prefixes`).
 

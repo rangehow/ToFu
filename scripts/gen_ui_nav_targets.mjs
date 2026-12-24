@@ -9,7 +9,7 @@
  * Names/descriptions follow DOM ownership in the existing panel/tab markup,
  * resolving data-i18n, data-i18n-html, and literal label text. Ambiguous or
  * missing associations fail generation; freshness is not semantic proof.
- * The backend context-composer block (lib/tasks_pkg/context_composer/_providers.py)
+ * The backend context-composer block (`packages/tofu-core-rs/src/engine/context.rs`)
  * renders this file into the system prompt; the model answers with links
  * like `[打开调试模式](setting:debug-mode)` / `[打开记忆](page:memory)`.
  *
@@ -226,7 +226,8 @@ export function settingLabel(panel, elementId, catalogs) {
 }
 
 function tabLabel(shell, tabId, catalogs) {
-  const button = only([...shell.querySelectorAll('button.settings-tab[data-tab]')]
+  const root = shell.querySelector('#settingsModalTemplate')?.content ?? shell;
+  const button = only([...root.querySelectorAll('button.settings-tab[data-tab]')]
     .filter((el) => el.dataset.tab === tabId), `settings tab ${tabId}`);
   // Includes literal labels such as MCP without a separate hardcoded map.
   return localize([button], catalogs);
@@ -265,17 +266,36 @@ function buildTargets() {
   const targets = [];
   const problems = [];
 
+  const subTabMeta = new Map(extractRegistry(
+    'frontend/src/features/settings/hub-tabs.ts', 'SETTINGS_SUBTAB_META'));
+  const subTabLabel = (subTabId) => {
+    const meta = subTabMeta.get(subTabId);
+    if (!meta) throw new Error(`unknown settings subTab ${subTabId}`);
+    if (meta.i18n) {
+      const name = bilingual(meta.i18n);
+      if (!name) throw new Error(`missing translations for subTab ${subTabId} (${meta.i18n})`);
+      return name;
+    }
+    if (meta.literal) return { zh: meta.literal, en: meta.literal };
+    throw new Error(`subTab ${subTabId} has neither i18n nor literal label`);
+  };
+
   const settingEntries = extractRegistry(
     'frontend/src/features/settings/setting-jump.ts', 'SETTING_JUMP_TARGETS');
   for (const [key, target] of settingEntries) {
     const entry = { key, scheme: 'setting', tab: target.tab };
     try {
       if (target.elementId) {
-        Object.assign(entry, settingLabel(readPanel(target.tab), target.elementId, catalogs));
+        if (target.subTab) entry.subTab = target.subTab;
+        Object.assign(entry, settingLabel(readPanel(target.subTab ?? target.tab), target.elementId, catalogs));
       } else if (target.platform) {
         entry.tabLevel = true;
         entry.platform = target.platform;
         entry.name = platformLabel(readPanel(target.tab), target.platform, catalogs);
+      } else if (target.subTab) {
+        entry.tabLevel = true;
+        entry.subTab = target.subTab;
+        entry.name = subTabLabel(target.subTab);
       } else {
         entry.tabLevel = true;
         entry.name = tabLabel(shell, target.tab, catalogs);

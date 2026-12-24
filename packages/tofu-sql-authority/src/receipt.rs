@@ -1,4 +1,4 @@
-//! Exactly-once command receipts (`receipt_codec.py`).
+//! Exactly-once command receipts (`receipt_codec`).
 
 use std::io::Read;
 
@@ -33,6 +33,28 @@ pub fn command_receipt_key_v2(command_id: &str) -> Result<Vec<u8>, StorageError>
     hasher.update(COMMAND_KEY_DOMAIN);
     hasher.update(command_id.as_bytes());
     Ok(hasher.finalize().to_vec())
+}
+
+/// The shared SQL admission predicate for a mutating command's id.
+pub fn command_id_valid(command_id: Option<&str>) -> bool {
+    command_id.is_some_and(|id| !id.is_empty() && id.chars().count() <= 200)
+}
+
+/// Every mutating command requires a valid `command_id`, independently of its
+/// receipt policy: native admission (`tofu-db/src/semantic.rs`) requires a
+/// command ID for every state-changing catalog operation, so the SQL authority
+/// refuses the same request at both its protocol and backend boundaries.
+pub fn require_command_id(
+    operation_name: &str,
+    command_id: Option<&str>,
+    receipt_required: bool,
+) -> Result<(), StorageError> {
+    let catalog_command =
+        crate::ops::registry().get(operation_name).is_some_and(|spec| spec.kind == crate::ops::Kind::Command);
+    if (receipt_required || catalog_command) && !command_id_valid(command_id) {
+        return Err(StorageError::protocol("A valid command_id is required"));
+    }
+    Ok(())
 }
 
 pub fn command_receipt_identity_v2(
@@ -73,7 +95,17 @@ pub fn decode_command_receipt_lookup(rows: &[Row]) -> Result<Option<Value>, Stor
     decode_receipt_response(row.get("response_json")).map(Some)
 }
 
-pub fn encode_receipt_response(response: &Value) -> Vec<u8> {
+pub fn encode_receipt_response(operation: &str, response: &Value) -> Vec<u8> {
+    // Coordinator publication emits an immediate conversation hint on the
+    // committing call. Its durable receipt carries just the semantic result.
+    let response = if matches!(
+        operation,
+        tofu_contracts::coordinator_report::PUBLISH_OPERATION | tofu_contracts::router_report_notice::DELIVER_OPERATION
+    ) {
+        response.get("value").unwrap_or(response)
+    } else {
+        response
+    };
     let raw = json::dumps_sorted(response);
     if raw.len() <= RECEIPT_COMPRESSION_THRESHOLD_BYTES || raw.len() > 0xFFFF_FFFF {
         return raw;

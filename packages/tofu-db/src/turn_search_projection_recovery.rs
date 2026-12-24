@@ -26,6 +26,42 @@ pub(super) fn open_until(
     }
 }
 
+fn create_recovery_sibling(recovery: &Path, parent: &Path, vfs: &RealVfs) -> io::Result<()> {
+    match fs::create_dir(recovery) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !is_interrupted_repair(recovery) {
+                return Err(error);
+            }
+            crate::engine_log::warn(
+                "search_recovery",
+                "reclaiming interrupted repair sibling and retrying disposable search projection rebuild",
+            );
+            fs::remove_dir_all(recovery)?;
+            sync_directory_barrier(vfs, parent)?;
+            fs::create_dir(recovery)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `recovery` holds only a dead repairer's own staged layout. A
+/// foreign entry, a symlink, or an unreadable listing keeps the sibling
+/// (and the original `AlreadyExists` error) untouched.
+fn is_interrupted_repair(recovery: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(recovery) else {
+        return false;
+    };
+    entries.all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        matches!(name, "replacement" | "retired")
+            && fs::symlink_metadata(entry.path())
+                .is_ok_and(|metadata| metadata.file_type().is_dir())
+    })
+}
+
 fn rebuild(data_dir: &Path, cause: io::Error) -> io::Result<AuthorityDatabase> {
     // The interior lease prevents moving an index still owned by a writer.
     // Symlink roots are not disposable recovery targets.
@@ -50,9 +86,13 @@ fn rebuild(data_dir: &Path, cause: io::Error) -> io::Result<AuthorityDatabase> {
     recovery_name.push(name);
     recovery_name.push(".startup-recovery");
     let recovery = parent.join(recovery_name);
-    // Exclusive create refuses a concurrent/interrupted repair or foreign path.
-    // Never delete an existing sibling to make room for this attempt.
-    fs::create_dir(&recovery)?;
+    // Exclusive create refuses a concurrent repair or foreign path. A
+    // sibling holding only this repair's own layout (`replacement` /
+    // `retired` directories) belongs to a repairer that died before
+    // publishing; the interior lease above proves no live repairer owns
+    // it, so that one shape is reclaimed and retried. Anything else is
+    // evidence and is never deleted to make room.
+    create_recovery_sibling(&recovery, parent, &vfs)?;
     let replacement = recovery.join("replacement");
     let retired = recovery.join("retired");
     if let Err(error) = AuthorityDatabase::initialize(&replacement) {
@@ -176,47 +216,29 @@ mod tests {
     }
 
     #[test]
-    fn both_native_transports_reach_readiness_after_projection_integrity_failure() {
-        for embedded in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let source = directory.path().join("source");
-            let projection = directory.path().join("projection");
-            drop(AuthorityDatabase::initialize(&source).unwrap());
-            let source_control = fs::read(source.join("CONTROL")).unwrap();
-            drop(TurnSearchProjection::initialize(&projection, 1 << 20).unwrap());
-            corrupt_acknowledged_suffix(&projection);
-            let mut secret = [b's'; 32];
-            if embedded {
-                let runtime = crate::embed::EmbeddedRuntime::open(
-                    &source,
-                    11,
-                    Some(7),
-                    Some(&projection),
-                    &mut secret,
-                )
-                .unwrap();
-                drop(runtime);
-            } else {
-                let config = crate::daemon::DaemonConfig::new(&source, 11, Some(7), &mut secret)
-                    .unwrap()
-                    .with_search_projection_dir(&projection)
-                    .unwrap();
-                let mut readiness = Vec::new();
-                crate::daemon::serve_supervised(
-                    config,
-                    io::Cursor::new(Vec::new()),
-                    &mut readiness,
-                )
-                .unwrap();
-                let document: serde_json::Value = serde_json::from_slice(&readiness).unwrap();
-                assert_eq!(
-                    document["resourceBudget"]["searchProjectionAvailable"],
-                    false
-                );
-            }
-            assert_eq!(fs::read(source.join("CONTROL")).unwrap(), source_control);
-            assert!(TurnSearchProjection::open(&projection, 1 << 20).is_ok());
-        }
+    fn daemon_reaches_readiness_after_projection_integrity_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let projection = directory.path().join("projection");
+        drop(AuthorityDatabase::initialize(&source).unwrap());
+        let source_control = fs::read(source.join("CONTROL")).unwrap();
+        drop(TurnSearchProjection::initialize(&projection, 1 << 20).unwrap());
+        corrupt_acknowledged_suffix(&projection);
+        let mut secret = [b's'; 32];
+        let config = crate::daemon::DaemonConfig::new(&source, 11, Some(7), &mut secret)
+            .unwrap()
+            .with_search_projection_dir(&projection)
+            .unwrap();
+        let mut readiness = Vec::new();
+        crate::daemon::serve_supervised(config, io::Cursor::new(Vec::new()), &mut readiness)
+            .unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&readiness).unwrap();
+        assert_eq!(
+            document["resourceBudget"]["searchProjectionAvailable"],
+            false
+        );
+        assert_eq!(fs::read(source.join("CONTROL")).unwrap(), source_control);
+        assert!(TurnSearchProjection::open(&projection, 1 << 20).is_ok());
     }
 
     #[test]
@@ -261,5 +283,23 @@ mod tests {
             assert_eq!(fs::read(path.join("CONTROL")).unwrap(), control);
             assert_eq!(fs::read(recovery.join("evidence")).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn interrupted_repair_sibling_is_reclaimed_and_the_rebuild_succeeds() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("projection");
+        drop(TurnSearchProjection::initialize(&path, 1 << 20).unwrap());
+        corrupt_acknowledged_suffix(&path);
+        // A dead repairer's own layout: staged replacement with junk and
+        // an empty retired slot. The interior lease is free (no live
+        // projection), so the rebuild reclaims and retries once.
+        let recovery = directory.path().join(".projection.startup-recovery");
+        fs::create_dir_all(recovery.join("replacement").join("blocks")).unwrap();
+        fs::write(recovery.join("replacement").join("junk"), b"partial").unwrap();
+        fs::create_dir(recovery.join("retired")).unwrap();
+        let rebuilt = TurnSearchProjection::open(&path, 1 << 20).unwrap();
+        assert!(rebuilt.available());
+        assert!(!recovery.exists(), "successful rebuild retires its sibling");
     }
 }

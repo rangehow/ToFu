@@ -1,5 +1,5 @@
 //! Canonical `tofu.model-routing/v2` aggregate normalization and selection parsing,
-//! ported from `lib/model_routing/domain.py`.
+//! ported from `packages/tofu-model-routing/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -9,9 +9,11 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::creator_identity::{
-    creator_family, merge_keys, strip_creator_namespace, strip_region_display_tag,
-    strip_routing_decoration,
+    creator_family, infer_model_kind_from_id, merge_keys, strip_creator_namespace,
+    strip_region_display_tag, strip_routing_decoration, VALID_ENABLEMENT_SOURCES,
+    VALID_MODEL_KINDS, VALID_SERVICE_TIERS,
 };
+use crate::error::RoutingError;
 use crate::headers::{is_credential_header, sanitise_extra_headers};
 use crate::inference::{
     validate_inference_profile, validate_media_pricing, validate_media_profile,
@@ -23,7 +25,6 @@ use crate::json_util::{
 use crate::model_defaults::{apply_model_defaults, ModelDefaultsTable};
 use crate::offering::apply_inherited_model_fields_val;
 use crate::registration::validate_registration_metadata;
-use crate::rpc::RoutingError;
 use crate::subscriptions::{normalize_accounts, normalize_subscription_tiers};
 
 pub const CONTRACT_VERSION: &str = "tofu.model-routing/v2";
@@ -308,13 +309,61 @@ fn unique_index(
 fn alias_date_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|[^a-z0-9])(20\d{6}|\d{6}|20\d{2}|0\d{3})(?:[^a-z0-9]|$)").unwrap()
+        Regex::new(
+            r"(?:^|[^a-z0-9])(20\d{6}|\d{6}|20\d{2}|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))(?:[^a-z0-9]|$)",
+        )
+        .expect("static alias date token regex")
     })
+}
+
+fn ensure_reasoning_thinking_capability(model: &mut Map<String, Value>) {
+    let supports_reasoning = model
+        .get("inference_profile")
+        .and_then(as_plain_object)
+        .and_then(|ip| ip.get("reasoning"))
+        .and_then(as_plain_object)
+        .and_then(|r| r.get("support"))
+        .and_then(Value::as_str)
+        == Some("supported");
+    if !supports_reasoning {
+        return;
+    }
+    let model_id = model.get("model_id").and_then(Value::as_str).unwrap_or("");
+    let explicit_kind = model.get("model_kind").and_then(Value::as_str);
+    let mut caps: BTreeSet<String> = model
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let effective_kind = explicit_kind.unwrap_or_else(|| {
+        let by_caps = crate::registration::model_kind_for_caps(&caps);
+        if by_caps != "chat" {
+            by_caps
+        } else {
+            infer_model_kind_from_id(model_id)
+        }
+    });
+    if effective_kind != "chat" {
+        return;
+    }
+    if caps.insert("thinking".to_owned()) {
+        model.insert(
+            "capabilities".into(),
+            Value::Array(caps.into_iter().map(Value::String).collect()),
+        );
+    }
 }
 
 fn alias_quant_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)[-.](?:fp8|fp16|fp32|bf16|int4|int8|awq|gptq)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)[-.](?:fp8|fp16|fp32|bf16|int4|int8|awq|gptq)$")
+            .expect("static alias quant suffix regex")
+    })
 }
 
 fn alias_survivor_rank(row: &Map<String, Value>) -> (i32, isize, String) {
@@ -408,7 +457,9 @@ fn merge_trained_model_alias_rows(
                 max_qual = max_qual.max(q);
             }
         }
-        let survivor_row = model_by_ref.get_mut(&survivor).unwrap();
+        let Some(survivor_row) = model_by_ref.get_mut(&survivor) else {
+            continue;
+        };
         survivor_row.insert(
             "capabilities".into(),
             Value::Array(caps_set.into_iter().map(Value::String).collect()),
@@ -880,6 +931,20 @@ pub fn normalize_document(
             model.insert("media_profile".into(), validated);
         }
         validate_registration_metadata(&Value::Object(model.clone()))?;
+        if let Some(mot) = model.get("max_output_tokens") {
+            let validated =
+                validate_positive_int(Some(mot), &format!("models[{index}].max_output_tokens"))?;
+            model.insert("max_output_tokens".into(), Value::Number(validated.into()));
+        }
+        if let Some(prov) = model.get("metadata_provenance") {
+            if !matches!(
+                prov.as_str(),
+                Some("official_catalog" | "upstream_reported" | "owner_override" | "unverified")
+            ) {
+                return Err(RoutingError::routing("invalid metadata_provenance")
+                    .with_field(format!("models[{index}].metadata_provenance")));
+            }
+        }
         if let Some(rs) = model.get("registration_state") {
             if !matches!(
                 rs.as_str(),
@@ -887,6 +952,13 @@ pub fn normalize_document(
             ) {
                 return Err(RoutingError::routing("invalid registration_state")
                     .with_field(format!("models[{index}].registration_state")));
+            }
+        }
+        if let Some(mk) = model.get("model_kind") {
+            let valid_mk = mk.as_str().is_some_and(|s| VALID_MODEL_KINDS.contains(&s));
+            if !valid_mk {
+                return Err(RoutingError::routing("invalid model_kind")
+                    .with_field(format!("models[{index}].model_kind")));
             }
         }
         if let Some(issues) = model.get("registration_issues") {
@@ -902,6 +974,7 @@ pub fn normalize_document(
             }
         }
         apply_model_defaults(&mut model, None, defaults)?;
+        ensure_reasoning_thinking_capability(&mut model);
         model_by_ref.insert(model_ref, model);
     }
 
@@ -924,12 +997,15 @@ pub fn normalize_document(
         if canonical == r || model_by_ref.contains_key(&canonical) {
             continue;
         }
-        let mut row = model_by_ref.remove(&r).unwrap();
+        let Some(mut row) = model_by_ref.remove(&r) else {
+            continue;
+        };
         row.insert("model_id".into(), Value::String(bare.clone()));
         if row.get("display_name").and_then(Value::as_str) == Some(r.model_id.as_str()) {
             row.insert("display_name".into(), Value::String(bare));
         }
         apply_model_defaults(&mut row, None, defaults)?;
+        ensure_reasoning_thinking_capability(&mut row);
         model_by_ref.insert(canonical.clone(), row);
         for target in alias_map.values_mut() {
             if *target == r {
@@ -1071,6 +1147,46 @@ pub fn normalize_document(
                 );
             }
         }
+        if let Some(ext_val) = connection.get("external_runtime").cloned() {
+            if !ext_val.is_null() {
+                let Some(ext) = as_plain_object(&ext_val) else {
+                    return Err(RoutingError::routing(format!(
+                        "connections[{index}].external_runtime must contain only runtime and subscription"
+                    ))
+                    .with_field(format!("connections[{index}].external_runtime")));
+                };
+                if ext.len() != 2
+                    || !ext.contains_key("runtime")
+                    || !ext.contains_key("subscription")
+                {
+                    return Err(RoutingError::routing(format!(
+                        "connections[{index}].external_runtime must contain only runtime and subscription"
+                    ))
+                    .with_field(format!("connections[{index}].external_runtime")));
+                }
+                if connection.get("protocol").and_then(Value::as_str) != Some("local_cli") {
+                    return Err(RoutingError::routing(
+                        "connections.external_runtime requires protocol local_cli",
+                    )
+                    .with_field(format!("connections[{index}].external_runtime")));
+                }
+                let runtime = validate_identifier(
+                    ext.get("runtime"),
+                    &format!("connections[{index}].external_runtime.runtime"),
+                )?;
+                let subscription = validate_identifier(
+                    ext.get("subscription"),
+                    &format!("connections[{index}].external_runtime.subscription"),
+                )?;
+                connection.insert(
+                    "external_runtime".into(),
+                    json!({
+                        "runtime": runtime,
+                        "subscription": subscription,
+                    }),
+                );
+            }
+        }
         if let Some(adapter_val) = connection.get("adapter").cloned() {
             if !adapter_val.is_null() {
                 let Some(adapter) = as_plain_object(&adapter_val) else {
@@ -1114,8 +1230,10 @@ pub fn normalize_document(
                 let host = parsed
                     .host_str()
                     .map(|h| h.trim_start_matches('[').trim_end_matches(']'));
-                let protocol_ok =
-                    connection.get("protocol").and_then(Value::as_str) == Some("openai");
+                let protocol_ok = matches!(
+                    connection.get("protocol").and_then(Value::as_str),
+                    Some("openai" | "openai_chat")
+                );
                 if parsed.scheme() != "http"
                     || !matches!(host, Some("127.0.0.1" | "localhost" | "::1"))
                     || base_port != Some(port)
@@ -1329,6 +1447,19 @@ pub fn normalize_document(
             Value::Array(connection_ids.into_iter().map(Value::String).collect()),
         );
         new_auth.insert("models".into(), Value::Array(sorted_models));
+        if let Some(raw_offering_ids) = authorization.get("offering_ids") {
+            if !raw_offering_ids.is_null() {
+                let offering_ids = validate_string_set(
+                    Some(raw_offering_ids),
+                    &format!("credentials[{index}].authorization.offering_ids"),
+                    None,
+                )?;
+                new_auth.insert(
+                    "offering_ids".into(),
+                    Value::Array(offering_ids.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
         if let Some(cag) = authorization.get("codex_account_grants") {
             let field = format!("credentials[{index}].authorization.codex_account_grants");
             let access_provider = accesses[access_idx]
@@ -1527,11 +1658,115 @@ pub fn normalize_document(
         let stale = py_truthy(offering.get("stale"));
         offering.insert("enabled".into(), Value::Bool(enabled));
         offering.insert("stale".into(), Value::Bool(stale));
+        if let Some(ft) = offering.get("free_tier") {
+            let Some(ft_bool) = ft.as_bool() else {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].free_tier must be a boolean"
+                ))
+                .with_field(format!("offerings[{index}].free_tier")));
+            };
+            offering.insert("free_tier".into(), Value::Bool(ft_bool));
+        }
+        if let Some(st) = offering.get("service_tier") {
+            let Some(st_str) = st.as_str().filter(|s| VALID_SERVICE_TIERS.contains(s)) else {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].service_tier is invalid"
+                ))
+                .with_field(format!("offerings[{index}].service_tier")));
+            };
+            let st_owned = st_str.to_owned();
+            if st_owned == "free" {
+                offering.insert("free_tier".into(), Value::Bool(true));
+            } else if offering.get("free_tier").and_then(Value::as_bool) == Some(true) {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].service_tier '{st_owned}' conflicts with free_tier=true"
+                ))
+                .with_kind("service_tier_conflict")
+                .with_field(format!("offerings[{index}].service_tier")));
+            }
+        }
+        if let Some(es) = offering.get("enablement_source") {
+            let valid_es = es
+                .as_str()
+                .is_some_and(|s| VALID_ENABLEMENT_SOURCES.contains(&s));
+            if !valid_es {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].enablement_source is invalid"
+                ))
+                .with_field(format!("offerings[{index}].enablement_source")));
+            }
+        }
+        if let Some(mk) = offering.get("model_kind") {
+            let valid_mk = mk.as_str().is_some_and(|s| VALID_MODEL_KINDS.contains(&s));
+            if !valid_mk {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].model_kind is invalid"
+                ))
+                .with_field(format!("offerings[{index}].model_kind")));
+            }
+        }
+        if let Some(mot) = offering.get("max_output_tokens") {
+            let validated =
+                validate_positive_int(Some(mot), &format!("offerings[{index}].max_output_tokens"))?;
+            offering.insert("max_output_tokens".into(), Value::Number(validated.into()));
+        }
+        if let Some(prov) = offering.get("metadata_provenance") {
+            if !matches!(
+                prov.as_str(),
+                Some("official_catalog" | "upstream_reported" | "owner_override" | "unverified")
+            ) {
+                return Err(RoutingError::routing("invalid metadata_provenance")
+                    .with_field(format!("offerings[{index}].metadata_provenance")));
+            }
+        }
+        if let Some(udn) = offering.get("upstream_display_name") {
+            let Some(s) = udn
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+            else {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].upstream_display_name must be a non-empty string <= 256 chars"
+                ))
+                .with_field(format!("offerings[{index}].upstream_display_name")));
+            };
+            offering.insert("upstream_display_name".into(), Value::String(s.to_owned()));
+        }
         let priority = match offering.get("priority") {
             None => 100,
             Some(v) => validate_non_negative_int(Some(v), &format!("offerings[{index}].priority"))?,
         };
         offering.insert("priority".into(), Value::Number(priority.into()));
+    }
+
+    for (index, credential) in credentials.iter().enumerate() {
+        let access_id = credential
+            .get("provider_access_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(offering_ids) = credential
+            .get("authorization")
+            .and_then(as_plain_object)
+            .and_then(|a| a.get("offering_ids"))
+            .and_then(Value::as_array)
+        {
+            for oid_val in offering_ids {
+                let oid = oid_val.as_str().unwrap_or("");
+                let valid = offering_by_id.get(oid).is_some_and(|&oidx| {
+                    offerings[oidx]
+                        .get("provider_access_id")
+                        .and_then(Value::as_str)
+                        == Some(access_id)
+                });
+                if !valid {
+                    return Err(RoutingError::routing(format!(
+                        "credential authorization references unknown or cross-access offering {oid}"
+                    ))
+                    .with_kind("credential_authorization_scope_violation")
+                    .with_field(format!("credentials[{index}].authorization.offering_ids")));
+                }
+            }
+        }
     }
 
     unique_index(&mut deployments, "deployment_id", "deployments")?;
@@ -1585,6 +1820,75 @@ pub fn normalize_document(
         deployment.insert("offering_id".into(), Value::String(offering_id));
         deployment.insert("connection_id".into(), Value::String(connection_id));
         deployment.insert("wire_model_id".into(), Value::String(wire_model_id));
+        if let Some(ft) = deployment.get("free_tier") {
+            let Some(ft_bool) = ft.as_bool() else {
+                return Err(RoutingError::routing(format!(
+                    "deployments[{index}].free_tier must be a boolean"
+                ))
+                .with_field(format!("deployments[{index}].free_tier")));
+            };
+            deployment.insert("free_tier".into(), Value::Bool(ft_bool));
+        }
+        if let Some(st) = deployment.get("service_tier") {
+            let Some(st_str) = st.as_str().filter(|s| VALID_SERVICE_TIERS.contains(s)) else {
+                return Err(RoutingError::routing(format!(
+                    "deployments[{index}].service_tier is invalid"
+                ))
+                .with_field(format!("deployments[{index}].service_tier")));
+            };
+            let st_owned = st_str.to_owned();
+            if st_owned == "free" {
+                deployment.insert("free_tier".into(), Value::Bool(true));
+            } else if deployment.get("free_tier").and_then(Value::as_bool) == Some(true) {
+                return Err(RoutingError::routing(format!(
+                    "deployments[{index}].service_tier '{st_owned}' conflicts with free_tier=true"
+                ))
+                .with_kind("service_tier_conflict")
+                .with_field(format!("deployments[{index}].service_tier")));
+            }
+        }
+        if let Some(ew_val) = deployment.get("effort_wire_ids").cloned() {
+            if ew_val.is_null() {
+                deployment.shift_remove("effort_wire_ids");
+            } else {
+                let Some(ew_obj) = as_plain_object(&ew_val) else {
+                    return Err(RoutingError::routing(format!(
+                        "deployments[{index}].effort_wire_ids must be an object"
+                    ))
+                    .with_field(format!("deployments[{index}].effort_wire_ids")));
+                };
+                if ew_obj.len() > 16 {
+                    return Err(RoutingError::routing(format!(
+                        "deployments[{index}].effort_wire_ids exceeds maximum 16 entries"
+                    ))
+                    .with_field(format!("deployments[{index}].effort_wire_ids")));
+                }
+                let mut normalized_ew = Map::new();
+                for (ek, ev) in ew_obj {
+                    let valid_key = !ek.is_empty()
+                        && ek.len() <= 64
+                        && ek
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+                    if !valid_key {
+                        return Err(RoutingError::routing(format!(
+                            "deployments[{index}].effort_wire_ids key is invalid"
+                        ))
+                        .with_field(format!("deployments[{index}].effort_wire_ids")));
+                    }
+                    let wire = validate_identifier(
+                        Some(ev),
+                        &format!("deployments[{index}].effort_wire_ids.{ek}"),
+                    )?;
+                    normalized_ew.insert(ek.clone(), Value::String(wire));
+                }
+                if normalized_ew.is_empty() {
+                    deployment.shift_remove("effort_wire_ids");
+                } else {
+                    deployment.insert("effort_wire_ids".into(), Value::Object(normalized_ew));
+                }
+            }
+        }
         if let Some(mot) = deployment.get("max_output_tokens").cloned() {
             if !mot.is_null() {
                 let v = validate_positive_int(
@@ -1765,4 +2069,358 @@ pub fn normalize_document(
     }
 
     Ok(Value::Object(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_doc() -> Value {
+        json!({
+            "contract_version": CONTRACT_VERSION,
+            "revision": 1,
+            "creators": [
+                {"creator_id": "openai", "name": "OpenAI"}
+            ],
+            "models": [
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-5.4",
+                    "display_name": "GPT 5.4",
+                    "capabilities": ["vision", "chat"],
+                    "context_window": 128_000,
+                    "quality_rank": 95,
+                    "release_date": "2026-01-01",
+                    "official_pricing": {"input": 1.0}
+                }
+            ],
+            "providers": [
+                {"provider_id": "openai", "name": "OpenAI", "scope": "public"},
+                {"provider_id": "openrouter", "name": "OpenRouter", "scope": "public"},
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-oa", "provider_id": "openai", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-or", "provider_id": "openrouter", "enabled": true, "quota_policy": {}},
+            ],
+            "connections": [
+                {
+                    "connection_id": "c-oa",
+                    "provider_access_id": "pa-oa",
+                    "base_url": "https://api.openai.com/v1/",
+                    "protocol": "openai",
+                    "enabled": true,
+                    "extra_headers": {"X-App": "Tofu"}
+                },
+                {
+                    "connection_id": "c-or",
+                    "provider_access_id": "pa-or",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "protocol": "openai",
+                    "enabled": true,
+                    "extra_headers": {}
+                }
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-oa",
+                    "provider_access_id": "pa-oa",
+                    "kind": "api_key",
+                    "secret_reference": "mrs_oa_1",
+                    "enabled": true,
+                    "experiment_reserved_for": "stale-field",
+                    "quota_policy": {},
+                    "authorization": {
+                        "connection_ids": ["c-oa"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-5.4"}]
+                    }
+                }
+            ],
+            "offerings": [
+                {
+                    "offering_id": "off-oa",
+                    "provider_access_id": "pa-oa",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "openai", "model_id": "gpt-5.4"},
+                    "inherited_model_fields": ["context_window", "capabilities"],
+                    "capabilities": ["chat"],
+                    "context_window": 32_768,
+                    "enabled": true
+                }
+            ],
+            "deployments": [
+                {
+                    "deployment_id": "dep-oa",
+                    "offering_id": "off-oa",
+                    "connection_id": "c-oa",
+                    "wire_model_id": "gpt-5.4",
+                    "identity_confidence": "high",
+                    "probe_status": "passed",
+                    "priority": 1
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn parse_native_model_selection_accepts_structured_refs_and_rejects_legacy_and_scope_errors() {
+        let model_sel = parse_native_model_selection(&json!({
+            "model": {"creator_id": "openai", "model_id": "gpt-5.4"},
+            "routing": {"preferred_provider_id": "openai", "required_context": 32000}
+        }))
+        .unwrap();
+        assert_eq!(
+            model_sel.model,
+            Some(ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-5.4".into(),
+            })
+        );
+        assert_eq!(model_sel.provider_offering, None);
+        assert_eq!(model_sel.preferred_provider_id, "openai");
+
+        let off_sel = parse_native_model_selection(&json!({
+            "model": {"provider_id": "openrouter", "offering_id": "off-1"},
+            "routing": {"preferred_provider_id": "openrouter"}
+        }))
+        .unwrap();
+        assert_eq!(off_sel.model, None);
+        assert_eq!(
+            off_sel.provider_offering,
+            Some(ProviderOfferingRef {
+                provider_id: "openrouter".into(),
+                offering_id: "off-1".into(),
+            })
+        );
+
+        // Legacy inline provider block rejected.
+        let inline_err = parse_native_model_selection(&json!({
+            "provider": {"base_url": "https://x"},
+            "model": {"creator_id": "openai", "model_id": "gpt-5.4"}
+        }))
+        .unwrap_err();
+        assert_eq!(inline_err.kind, "legacy_inline_provider_removed");
+        assert_eq!(inline_err.field, "provider");
+
+        // Legacy model@provider string rejected.
+        let at_err = parse_native_model_selection(&json!({"model": "gpt-5@openai"})).unwrap_err();
+        assert_eq!(at_err.kind, "legacy_model_selector_removed");
+        assert_eq!(at_err.field, "model");
+
+        // Bare string model rejected.
+        let str_err = parse_native_model_selection(&json!({"model": "gpt-5"})).unwrap_err();
+        assert_eq!(str_err.kind, "structured_model_ref_required");
+        assert_eq!(str_err.field, "model");
+
+        // Mixed or extra keys in model rejected.
+        let mix_err = parse_native_model_selection(&json!({
+            "model": {"creator_id": "openai", "model_id": "gpt-5", "provider_id": "openai"}
+        }))
+        .unwrap_err();
+        assert_eq!(mix_err.field, "model");
+        assert!(mix_err.message.contains("creator_id+model_id"));
+
+        // Unknown routing field rejected.
+        let unk_routing = parse_native_model_selection(&json!({
+            "model": {"creator_id": "openai", "model_id": "gpt-5"},
+            "routing": {"secret_knob": 1}
+        }))
+        .unwrap_err();
+        assert_eq!(unk_routing.field, "routing");
+        assert_eq!(unk_routing.message, "unknown routing fields: secret_knob");
+
+        // Provider-scoped offering preferring a different provider -> provider_scope_violation.
+        let scope_err = parse_native_model_selection(&json!({
+            "model": {"provider_id": "openrouter", "offering_id": "off-1"},
+            "routing": {"preferred_provider_id": "openai"}
+        }))
+        .unwrap_err();
+        assert_eq!(scope_err.kind, "provider_scope_violation");
+        assert_eq!(scope_err.field, "routing.preferred_provider_id");
+    }
+
+    #[test]
+    fn normalize_document_canonicalizes_strips_derived_fields_and_refuses_secrets_and_legacy() {
+        let defaults = ModelDefaultsTable::default();
+        let norm = normalize_document(&valid_doc(), Some(7), &defaults, &[]).unwrap();
+        assert_eq!(norm["revision"], 7);
+        // Trailing slash stripped from base_url.
+        assert_eq!(
+            norm["connections"][0]["base_url"],
+            "https://api.openai.com/v1"
+        );
+        // Derived fields stripped from model; legacy experiment_reserved_for stripped from credential.
+        assert!(norm["models"][0].get("release_date").is_none());
+        assert!(norm["models"][0].get("official_pricing").is_none());
+        assert!(norm["credentials"][0]
+            .get("experiment_reserved_for")
+            .is_none());
+        // Inherited fields refreshed from model (capabilities sorted, context_window upgraded to 128000).
+        assert_eq!(
+            norm["offerings"][0]["capabilities"],
+            json!(["chat", "vision"])
+        );
+        assert_eq!(norm["offerings"][0]["context_window"], 128_000);
+        assert_eq!(
+            norm["offerings"][0]["inherited_model_fields"],
+            json!(["capabilities", "context_window"])
+        );
+
+        // Forbidden secret material anywhere in tree is refused.
+        let mut with_secret = valid_doc();
+        with_secret["credentials"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("api_key".into(), json!("sk-raw-leak"));
+        let sec_err = normalize_document(&with_secret, None, &defaults, &[]).unwrap_err();
+        assert_eq!(sec_err.kind, "secret_material_forbidden");
+        assert_eq!(sec_err.field, "document.credentials[0].api_key");
+
+        // Forbidden legacy fields anywhere in tree are refused.
+        let mut with_legacy = valid_doc();
+        with_legacy["models"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("aliases".into(), json!(["gpt5"]));
+        let leg_err = normalize_document(&with_legacy, None, &defaults, &[]).unwrap_err();
+        assert_eq!(leg_err.kind, "legacy_model_routing_state_removed");
+        assert_eq!(leg_err.field, "document.models[0].aliases");
+
+        // Unknown top-level field & negative revision refused.
+        let mut with_unknown = valid_doc();
+        with_unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_key".into(), json!(true));
+        let unk_err = normalize_document(&with_unknown, None, &defaults, &[]).unwrap_err();
+        assert_eq!(unk_err.message, "unknown model routing fields: rogue_key");
+
+        let neg_rev = normalize_document(&valid_doc(), Some(-1), &defaults, &[]).unwrap_err();
+        assert_eq!(neg_rev.field, "revision");
+    }
+
+    #[test]
+    fn normalize_document_enforces_scope_secret_ref_adapter_headers_and_offering_bounds() {
+        let defaults = ModelDefaultsTable::default();
+
+        // Duplicate ProviderAccess for the same provider refused.
+        let mut dup_acc = valid_doc();
+        dup_acc["provider_accesses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "provider_access_id": "pa-oa-dup",
+                "provider_id": "openai",
+                "enabled": true,
+                "quota_policy": {}
+            }));
+        let err = normalize_document(&dup_acc, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.kind, "duplicate_provider_access");
+
+        // Credential using `oauth_` secret_reference refused.
+        let mut bad_ref = valid_doc();
+        bad_ref["credentials"][0]["secret_reference"] = json!("oauth_private");
+        let err = normalize_document(&bad_ref, None, &defaults, &[]).unwrap_err();
+        assert_eq!(
+            err.message,
+            "Private subscription reference is not a generic route credential"
+        );
+
+        // Non-local_identity credential without secret_reference refused.
+        let mut missing_ref = valid_doc();
+        missing_ref["credentials"][0]["secret_reference"] = json!("");
+        let err = normalize_document(&missing_ref, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.field, "credentials[0].secret_reference");
+
+        // Credential crossing provider_access via connection_ids refused.
+        let mut cross_conn = valid_doc();
+        cross_conn["credentials"][0]["authorization"]["connection_ids"] = json!(["c-or"]);
+        let err = normalize_document(&cross_conn, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.kind, "credential_authorization_scope_violation");
+
+        // Desktop adapter connection pointing to non-loopback host refused.
+        let mut bad_adapter = valid_doc();
+        bad_adapter["connections"][0]["adapter"] = json!({"agent_id": "ag1", "port": 8080});
+        let err = normalize_document(&bad_adapter, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.kind, "desktop_adapter_connection_invalid");
+
+        // Valid loopback desktop adapter succeeds.
+        let mut ok_adapter = valid_doc();
+        ok_adapter["connections"][0]["base_url"] = json!("http://127.0.0.1:8080/v1");
+        ok_adapter["connections"][0]["adapter"] = json!({"agent_id": "ag1", "port": 8080});
+        let norm_ok = normalize_document(&ok_adapter, None, &defaults, &[]).unwrap();
+        assert_eq!(norm_ok["connections"][0]["adapter"]["port"], 8080);
+
+        // Offering claiming capabilities absent from official model refused.
+        let mut cap_expand = valid_doc();
+        cap_expand["offerings"][0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("inherited_model_fields");
+        cap_expand["offerings"][0]["capabilities"] = json!(["chat", "video_gen"]);
+        let err = normalize_document(&cap_expand, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.kind, "offering_capability_expansion");
+
+        // Offering context_window exceeding official model refused.
+        let mut ctx_expand = valid_doc();
+        ctx_expand["offerings"][0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("inherited_model_fields");
+        ctx_expand["offerings"][0]["context_window"] = json!(999_999);
+        let err = normalize_document(&ctx_expand, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.kind, "offering_context_expansion");
+
+        // Deployment crossing provider_access between offering and connection refused.
+        let mut dep_scope = valid_doc();
+        dep_scope["deployments"][0]["connection_id"] = json!("c-or");
+        let err = normalize_document(&dep_scope, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.kind, "deployment_scope_violation");
+
+        // Duplicate wire_model_id within same provider_access refused.
+        let mut dup_wire = valid_doc();
+        dup_wire["deployments"].as_array_mut().unwrap().push(json!({
+            "deployment_id": "dep-oa-2",
+            "offering_id": "off-oa",
+            "connection_id": "c-oa",
+            "wire_model_id": "gpt-5.4",
+            "identity_confidence": "high",
+            "probe_status": "passed",
+            "priority": 2
+        }));
+        let err = normalize_document(&dup_wire, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.kind, "duplicate_wire_model_id");
+
+        // Invalid identity_confidence and probe_status on deployment refused.
+        let mut bad_conf = valid_doc();
+        bad_conf["deployments"][0]["identity_confidence"] = json!("bogus");
+        let err = normalize_document(&bad_conf, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.field, "deployments[0].identity_confidence");
+
+        let mut bad_probe = valid_doc();
+        bad_probe["deployments"][0]["probe_status"] = json!("bogus");
+        let err = normalize_document(&bad_probe, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.field, "deployments[0].probe_status");
+
+        // Deployment carrying credential header in extra_headers refused.
+        let mut dep_cred_hdr = valid_doc();
+        dep_cred_hdr["deployments"][0]["extra_headers"] = json!({"X-Client-Token": "leak"});
+        let err = normalize_document(&dep_cred_hdr, None, &defaults, &[]).unwrap_err();
+        assert_eq!(err.field, "deployments[0].extra_headers");
+
+        // Sole publisher-namespaced model (`openai/gpt-5.4`) is re-keyed to bare `gpt-5.4`.
+        let mut namespaced = valid_doc();
+        namespaced["models"][0]["model_id"] = json!("openai/gpt-5.4");
+        namespaced["models"][0]["display_name"] = json!("openai/gpt-5.4");
+        namespaced["credentials"][0]["authorization"]["models"][0]["model_id"] =
+            json!("openai/gpt-5.4");
+        namespaced["offerings"][0]["model"]["model_id"] = json!("openai/gpt-5.4");
+        let rekeyed = normalize_document(&namespaced, None, &defaults, &[]).unwrap();
+        assert_eq!(rekeyed["models"][0]["model_id"], "gpt-5.4");
+        assert_eq!(rekeyed["models"][0]["display_name"], "gpt-5.4");
+        assert_eq!(rekeyed["offerings"][0]["model"]["model_id"], "gpt-5.4");
+        assert_eq!(
+            rekeyed["credentials"][0]["authorization"]["models"][0]["model_id"],
+            "gpt-5.4"
+        );
+    }
 }

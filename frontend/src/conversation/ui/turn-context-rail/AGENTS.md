@@ -42,7 +42,5 @@ Rules:
   branch suffix `[data-tctx-git]`, the checklist row `[data-tctx-todo]`):
   the live patch replaces them in place.
 
-Verify `turn-context-rail.test.ts`, the Surface bundle cases in
-`tests/frontend/test_frontend_conversation_surface_vite.py`, the rail specs in
-`tests/turn_lifecycle/test_turn_ctx_rail_*.py`,
-`tests/visual/test_visual_context_rail_*.py`, then `npm run check:styles`.
+Verify `turn-context-rail.test.ts` (`npm run test:unit`), `npm run check:styles`,
+and `npm run check:frontend`.

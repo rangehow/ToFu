@@ -5,7 +5,7 @@
 import type { TurnRecord, TurnToolRound } from '../../../api/conversation-sync.generated';
 import { roundIdentityOf, type RoundIdentity } from '../round-outline';
 import { createProgramGatewayResolver } from '../program-activity';
-import { isBatchExecutionGateway, isExecutionGatewayName } from '../execution-gateway';
+import { effectiveGatewayToolArgs, isBatchExecutionGateway, isExecutionGatewayName } from '../execution-gateway';
 import type {
   ProgramBlockViewModel,
   ConversationBlockViewModel,
@@ -120,7 +120,7 @@ export function addProgramBlocks(
     const replacement = replacements.get(readIndex);
     if (replacement) blocks[writeIndex++] = replacement;
     else if (block.kind !== 'tool' || !isBatchExecutionGateway({
-      toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
+      toolName: block.name, toolArgs: effectiveGatewayToolArgs(block.input, block.round?.toolArgs),
     })) blocks[writeIndex++] = block;
   }
   blocks.length = writeIndex;

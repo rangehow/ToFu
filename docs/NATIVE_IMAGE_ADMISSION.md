@@ -68,15 +68,14 @@ read ownership. Path replacement after open cannot substitute different bytes.
 Source and image descriptors close on every refused admission. No cache, worker
 or retained data is added. Verify the real no-writer FIFO in a disposable joined
 process, path replacement, byte-budget/digest failures and normal sealed-image
-lifetime in `tests/agent_core/test_native_executable_source.py`.
+lifetime in the owning crate's test suite.
 
 
 Installed executable admission separates one-time distribution validation from
 per-application execution validation. Problem: a ROOT request needs the binary,
 but archive admission also reads and hashes optional libraries, contracts and
-licenses. Decision: `python -m scripts.build_native_runtime --check ARCHIVE
---install-executable /absolute/new/path --archive-sha256 PIN
---application-version VERSION` verifies the complete pinned archive and all
+licenses. Decision: archive verification and release certification (`tofu-db certify-release`
+and `packages/tofu-runtime` release validation) verifies the complete pinned archive and all
 runtime self checks, then publishes only its sealed executable bytes via an
 exclusive, fsynced file. It refuses replacement; retain the archive for licenses,
 contracts and optional libraries. Its JSON receipt distinguishes archive and
@@ -242,7 +241,7 @@ retaining completed invocation/context owners until cyclic garbage collection.
 Decision: preserve the same constructor-time identity and all terminal checks
 without that back-reference. Alternatives rejected: disabling or freezing GC
 hides retained state; clearing projection callbacks before joined completion
-would compromise terminal retries. `test_native_completion.py` verifies prompt
+would compromise terminal retries. `test_native_completion` verifies prompt
 release without GC together with retry, post-commit and cancellation behavior.
 This lifecycle correction alone grants no latency or default-selection verdict.
 

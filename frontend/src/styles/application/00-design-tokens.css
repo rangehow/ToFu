@@ -24,6 +24,7 @@
      THE fix for misaligned UI: all margins/padding/gaps in new code come
      from this scale. Half-steps and magic numbers are gate-rejected. */
   --space-0:0;
+  --space-0-5:2px;
   --chat-primary-background:var(--bg-primary);
   --chat-primary-hover:var(--bg-hover);
   --chat-primary-ink:var(--text-primary);
@@ -31,15 +32,49 @@
   --chat-primary-shadow:none;
   --composer-background:var(--bg-secondary);
   --space-1:4px;
+  --space-1-5:6px;
   --space-2:8px;
+  --space-2-5:10px;
   --space-3:12px;
+  --space-3-5:14px;
   --space-4:16px;
+  --space-4-5:18px;
   --space-5:20px;
+  --space-5-5:22px;
   --space-6:24px;
   --space-8:32px;
   --space-10:40px;
   --space-12:48px;
   --space-16:64px;
+  --composer-avatar-track:52px;
+  --composer-measure-fallback:820px;
+  --sidebar-width:272px;
+  --desktop-chrome-h:44px;
+  --desktop-sidebar-w:248px;
+  --desktop-rail-w:112px;
+  --desktop-list-min:228px;
+  --desktop-canvas-radius:10px;
+  --chat-bottom-clearance:120px;
+  --palette-top-offset:112px;
+  --offscreen-inset:-9999px;
+  --cjk-fallback:'PingFang SC','Microsoft YaHei','Hiragino Sans GB','Noto Sans SC','Noto Sans CJK SC';
+  --md-sans:'Plus Jakarta Sans','Jakarta Fallback','Inter',var(--cjk-fallback),-apple-system,sans-serif;
+  --radius:12px;
+  --radius-sm:8px;
+  --radius-xs:6px;
+  --transition:0.2s cubic-bezier(0.4,0,0.2,1);
+  --shadow:0 2px 12px rgba(0,0,0,0.4);
+  --search-blue:#3b82f6;
+  --search-cyan:#06b6d4;
+  --search-purple:#8b5cf6;
+  --fetch-green:#10b981;
+  --fetch-teal:#14b8a6;
+  --chip-err-color:var(--error-text);
+  --chip-err-bg:var(--error-bg);
+  --chip-err-border:var(--error-border);
+  --chip-neutral-color:var(--text-tertiary);
+  --chip-neutral-bg:var(--bg-tertiary);
+  --chip-neutral-border:var(--border);
 
   /* ── Font-size scale ───────────────────────────────────────────────────
      Consolidated from real usage (9–16px with half-steps); migration maps
@@ -71,7 +106,7 @@
   --conversation-leading-prose:1.65;
   --conversation-leading-compact:1.5;
   /* Shared measure for shell, composer, prose and rails; the reading contract
-     keeps it within 700–800px (tests/visual/test_visual_conversation_reading.py). */
+     keeps it within 700–800px (frontend/src/conversation/). */
   --conversation-reading-measure:800px;
   /* Mixed chronology: shared process row, label column and evidence inset.
      Content order stays in the Surface; these tokens only set reading geometry. */
@@ -91,6 +126,7 @@
   --conversation-process-shell-inset:var(--space-0);
   --conversation-reading-inset:var(--space-0);
   --conversation-inspector-width:440px;
+  --conv-dock-w:336px;
   /* Tool rows: ONE role vocabulary for every tool family's call row.
      23-reading-tool-summary.css draws each row from these roles and
      23-reading-tool-panel.css only adds the card, so a retune here reaches
@@ -104,7 +140,16 @@
   --tool-row-ok-ink:var(--chip-ok-color);
   --tool-row-glyph-ink:var(--text-tertiary);
   --tool-row-glyph-ink-live:var(--accent);
-  --tool-row-glyph-ink-attention:var(--warning-text);
+  --tool-row-glyph-ink-attention:var(--error-text);
+  --tool-row-divider:color-mix(in srgb, var(--border) 52%, transparent);
+  --tool-row-sheet:var(--surface-elevated);
+  --tool-row-sheet-header:color-mix(in srgb, var(--bg-secondary) 84%, var(--surface-elevated));
+  --tool-cat-read:var(--text-secondary);
+  --tool-cat-search:var(--search-blue);
+  --tool-cat-edit:var(--success-text);
+  --tool-cat-run:var(--warning-text);
+  --tool-cat-web:var(--search-cyan);
+  --tool-cat-agent:var(--search-purple);
   --conversation-answer-gap:var(--space-5);
   --inspector-reading-measure:860px;
   --weight-regular:400;
@@ -124,10 +169,10 @@
   --control-h-md:34px;
   --control-h-lg:42px;
 
-  /* Project workbench chrome: geometry is identical across themes. */
+  /* Project workbench chrome: calm hairline editorial frame across all themes. */
   --project-dialog-measure:920px;
-  --project-frame-width:3px;
-  --project-panel-width:2px;
+  --project-frame-width:1px;
+  --project-panel-width:1px;
   --project-surface:var(--bg-secondary);
   --project-panel:var(--bg-primary);
   --project-band:var(--bg-tertiary);
@@ -159,20 +204,98 @@
 
   /* ── Unified UI font: dark/light body face; tofu overrides below ── */
   --font-ui:var(--md-sans);
+  --font-serif:'Newsreader',Georgia,var(--cjk-fallback),serif;
   --font-mono:'JetBrains Mono',ui-monospace,monospace;
 
   /* ── Text painted directly on --accent fills ──
      Matches every existing ghost fallback (#fff) → zero visual change. */
   --text-on-accent:#fff;
+  --accent-border:color-mix(in srgb, var(--accent) 32%, transparent);
 
-  /* Composer toolbar submenus: the count badge stays white on --accent in
-     every theme (unlike --text-on-accent); light theme swaps in a warm shadow. */
-  --submenu-count-ink:#fff;
+  /* Composer toolbar submenus: count badge follows theme accent contrast. */
+  --submenu-count-ink:var(--text-on-accent);
+  /* Semantic layout/surface aliases closing undefined-token gaps across legacy panels. */
+  --bg-elevated:var(--surface-elevated);
+  --bg-surface:var(--surface-panel);
+  --panel-bg:var(--surface-elevated);
+  --border-color:var(--border);
+  --border-subtle:color-mix(in srgb, var(--border) 65%, transparent);
+  --accent-soft:var(--accent-subtle);
+  --s-bg-soft:var(--surface-panel);
+  --s-shadow-lg:var(--shadow-modal);
+  --radius-md:var(--radius);
+  --radius-lg:var(--s-radius-lg);
+  --radius-full:var(--radius-pill);
+  --shadow-sm:var(--shadow-card);
+  --s-muted:var(--s-ink-soft);
+  --s-border-color:var(--border);
+  --scrim-dark:rgba(0,0,0,0.72);
+  --scrim-deep:rgba(0,0,0,0.92);
+  --scrim-soft:rgba(0,0,0,0.45);
+  --scrim-ink:#ffffff;
+  --scrim-ink-muted:rgba(255,255,255,0.72);
+  --drop-overlay-bg:rgba(10,10,12,0.92);
+
+  /* ── Wordmark gradients & provider brand glyph colors ── */
+  --brand-t:linear-gradient(135deg,#f5d5a0,#e8b86d);
+  --brand-o:linear-gradient(135deg,#fdf2d7,#f0dbb8);
+  --brand-f:linear-gradient(135deg,#dcc8a4,#c5a87e);
+  --brand-u:linear-gradient(135deg,#e8b86d,#d4a050);
+  --brand-claude:#D97706;
+  --brand-openai:#10a37f;
+  --brand-gemini:#4285f4;
+  --brand-qwen:#8b5cf6;
+  --brand-doubao:#3B82F6;
+  --brand-minimax:#ef4444;
+  --brand-deepseek:#60a5fa;
+  --brand-mistral:#f97316;
+  --brand-glm:#60a5fa;
+  --brand-meituan:#eab308;
+  --brand-tsinghua:#a855f7;
+
+  /* ── Creative image generation & visual media accents ── */
+  --ig-accent-pink:#f472b6;
+  --ig-accent-purple:#a78bfa;
+  --ig-accent-cyan:#22d3ee;
+  --ig-accent-magenta:#e879f9;
+  --ig-accent-amber:#fb923c;
+
+  /* ── Model catalog modality kind inks (Dark defaults; light/tofu retuned below) ── */
+  --mc-kind-image:#f472b6;
+  --mc-kind-video:#a78bfa;
+  --mc-kind-audio:#fb923c;
+  --mc-kind-tts:#2dd4bf;
+  --mc-kind-stt:#60a5fa;
+  --mc-kind-embed:#38bdf8;
+  --mc-kind-rerank:#a3e635;
+
+  /* ── Agent role & vertical-domain evidence accents (Dark defaults; retuned per theme) ── */
+  --role-planner:#818cf8;
+  --role-critic:#f59e0b;
+  --vertical-accent:#c4b5fd;
+  --vertical-title:#ddd6fe;
+  --vertical-title-hover:#ede9fe;
+  --avatar-user-ink:#a5b4fc;
+  --avatar-assistant-bg:linear-gradient(135deg,var(--accent),#a78bfa);
+
+  /* ── Word-level diff & interactive review drawer tokens (WCAG AA across themes) ── */
+  --diff-add-word:rgba(134,216,150,0.34);
+  --diff-del-word:rgba(228,161,147,0.36);
+  --diff-gutter-ink:var(--text-tertiary);
+  --diff-hunk-bg:rgba(217,195,161,0.08);
+  --diff-hunk-ink:var(--accent);
+
+  /* ── Composer segmented context budget bar tokens (WCAG AA across themes) ── */
+  --ctx-seg-system:#60a5fa;
+  --ctx-seg-history:#d9c3a1;
+  --ctx-seg-cached:#86d896;
+  --ctx-seg-headroom:rgba(240,231,216,0.10);
   --submenu-shadow-default:0 12px 40px rgba(0,0,0,0.36),0 2px 10px rgba(0,0,0,0.18);
   --submenu-shadow-light:0 10px 30px rgba(50,42,26,0.14),0 2px 8px rgba(50,42,26,0.08);
 
-  /* Scannable QR quiet zones stay white in every theme. */
+  /* Scannable QR quiet zones and sandboxed artifact previews stay white in every theme. */
   --qr-plate-background:#fff;
+  --artifact-canvas-bg:#fff;
 
   /* ── Feedback colors (dark) ────────────────────────────────────────────
      Text values target ≥4.5:1 on --bg-primary; verified in the ui-gallery
@@ -199,10 +322,10 @@
   --preview-image-shadow:0 8px 32px rgba(0,0,0,0.5);
   --focus-ring:0 0 0 3px rgba(110,86,207,0.35);
   --knob-shadow:0 1px 2px rgba(0,0,0,0.30);
-  /* Theme picker swatches depict each theme, so they are fixed in every theme. */
-  --theme-swatch-dark:linear-gradient(135deg,#1c1b18 0%,#2b2824 55%,#d9c3a1 100%);
-  --theme-swatch-light:linear-gradient(135deg,#ffffff 0%,#eef0f4 55%,#4F46E5 100%);
-  --theme-swatch-tofu:linear-gradient(135deg,#FFFEFA 0%,#EFE8DA 55%,#8F5126 100%);
+  /* Theme picker swatches depict each theme cleanly without harsh neon ramps. */
+  --theme-swatch-dark:linear-gradient(135deg,#1c1b18 0%,#2b2824 62%,#d9c3a1 100%);
+  --theme-swatch-light:linear-gradient(135deg,#ffffff 0%,#f5f4f0 64%,#c7d2fe 100%);
+  --theme-swatch-tofu:linear-gradient(135deg,#FFFEFA 0%,#F1EADC 64%,#C48F5F 100%);
 
   /* ── Office game palette ──
      Theme-invariant art direction for the pixel office (features/office-game):
@@ -330,6 +453,7 @@
   --bg-active:#403b33;
   --border:#484239;
   --border-light:#595146;
+  --border-control:#82786a;
   --text-primary:#f0e7d8;
   --text-secondary:#b9ae9c;
   --text-tertiary:#a39887;
@@ -345,10 +469,11 @@
   --error-text:#e4a193;
   --error-bg:color-mix(in srgb, var(--error-text) 8%, transparent);
   --error-border:color-mix(in srgb, var(--error-text) 30%, transparent);
-  --success-text:var(--text-secondary);
-  /* Success ink stays quiet; its pill keeps a visible fill like the other themes. */
+  --success-text:#86d896;
+  /* Calm sage-emerald keeps status dots, badges and alerts semantically clear
+     in dark mode while routine tool-row ticks stay quiet via --chip-ok-color. */
   --success-bg:color-mix(in srgb, var(--success-text) 12%, transparent);
-  --success-border:var(--border);
+  --success-border:color-mix(in srgb, var(--success-text) 28%, transparent);
   --warning-text:#e2c18b;
   --warning-bg:color-mix(in srgb, var(--warning-text) 8%, transparent);
   --warning-border:color-mix(in srgb, var(--warning-text) 30%, transparent);
@@ -402,17 +527,153 @@
   --s-radius:10px;
   --s-radius-sm:6px;
   --s-radius-lg:16px;
-  --s-toggle-track:#34302a;
-  --s-toggle-thumb:#d8cebe;
+  --s-toggle-track:#3a362f;
+  --s-toggle-thumb:#f0e7d8;
+  --s-canvas:#191815;
+  --s-card-hover:#2b2823;
+  --switch-track-off:#3a362f;
+  --switch-track-off-hover:#464139;
+  --switch-track-border:var(--border-control);
+  --switch-track-inset:inset 0 1px 2px rgba(0,0,0,0.42);
+  --switch-track-on:#d9b684;
+  --switch-track-on-hover:#e5c79b;
+  --switch-thumb:#f0e7d8;
+  --switch-thumb-on:#1d1b18;
+  --switch-thumb-shadow:0 1px 3px rgba(0,0,0,0.45),0 0 0 0.5px rgba(255,255,255,0.08);
+  --slider-track:#3a352e;
+  --slider-track-inset:inset 0 1px 2px rgba(0,0,0,0.42);
+  --slider-fill:#d9b684;
+  --slider-thumb-bg:#f5ede0;
+  --slider-thumb-border:#d9b684;
+  --slider-thumb-shadow:0 2px 6px rgba(0,0,0,0.48),0 0 0 1px rgba(255,255,255,0.10);
+  --slider-thumb-halo:0 0 0 5px rgba(217,182,132,0.22);
+  --slider-dot:rgba(217,195,161,0.38);
+  --slider-dot-on:#1f1d1a;
+
+  /* ── Code block surface & WCAG AA (≥4.5:1) syntax palette (Dark on #1c1b18) ── */
+  --bg-code:#1c1b18;
+  --syntax-ink:#ebe4d6;
+  --syntax-keyword:#f28b82;
+  --syntax-entity:#d6b4fc;
+  --syntax-constant:#88c0f8;
+  --syntax-string:#98d8a4;
+  --syntax-builtin:#f0b266;
+  --syntax-comment:#9d9485;
+  --syntax-tag:#7bd4c2;
+  --syntax-meta:#c7b5e8;
+  --syntax-add-ink:#a8ebae;
+  --syntax-add-bg:#17331e;
+  --syntax-del-ink:#ffbcb5;
+  --syntax-del-bg:#451c1a;
 }
 
 :root[data-theme="light"]{
-  /* Deepened indigo accent clears WCAG AA (6.29:1 with white label);
+  /* Light palette promoted into the single token authority so 10-light-foundation.css
+     consumes tokens only. Deepened indigo accent clears WCAG AA (6.29:1 with white label);
      tertiary ink deepened to clear AA on panel and control surfaces. */
+  --bg-primary:#f4f2ed;
+  --bg-secondary:#eceae4;
+  --bg-tertiary:#e3e1da;
+  --bg-hover:#d9d7cf;
+  --bg-active:#d0cdc4;
+  --border:#c2beb3;
+  --border-light:#ada89c;
+  --border-control:#868177;
+  --text-primary:#272732;
+  --text-secondary:#504f5b;
+  --text-tertiary:#5E5D6A;
   --accent:#4F46E5;
   --accent-hover:#4338CA;
   --accent-subtle:rgba(79,70,229,0.09);
-  --text-tertiary:#5E5D6A;
+  --thinking-bg:rgba(174,118,0,0.06);
+  --thinking-border:rgba(174,118,0,0.22);
+  --thinking-text:#96620e;
+  --error-bg:rgba(200,50,50,0.06);
+  --error-border:rgba(200,50,50,0.18);
+  --error-text:#b82020;
+  --chip-ok-color:#1F7A5C;
+  --chip-ok-bg:rgba(31,122,92,0.10);
+  --chip-ok-border:rgba(31,122,92,0.26);
+  --chip-warn-color:#a06e00;
+  --chip-warn-bg:rgba(180,120,0,0.10);
+  --chip-warn-border:rgba(180,120,0,0.25);
+  --chip-err-color:var(--error-text);
+  --chip-err-bg:var(--error-bg);
+  --chip-err-border:var(--error-border);
+  --chip-info-color:#475569;
+  --chip-info-bg:rgba(100,116,139,0.08);
+  --chip-info-border:rgba(100,116,139,0.18);
+  --chip-neutral-color:var(--text-tertiary);
+  --chip-neutral-bg:var(--bg-tertiary);
+  --chip-neutral-border:var(--border);
+  --user-bubble:#e2def0;
+  --shadow:0 1px 4px rgba(0,0,0,0.06),0 1px 2px rgba(0,0,0,0.03);
+  --search-blue:#4068b8;
+  --search-cyan:#1990a8;
+  --search-purple:#7a5cbd;
+  --fetch-green:#1f7a5c;
+  --fetch-teal:#28857a;
+  --brand-light-t:linear-gradient(135deg,#A06C1C,#85560F);
+  --brand-light-o:linear-gradient(135deg,#B07C24,#96661A);
+  --brand-light-f:linear-gradient(135deg,#85560F,#6B430A);
+  --brand-light-u:linear-gradient(135deg,#A06C1C,#784C0D);
+  --brand-t:var(--brand-light-t);
+  --brand-o:var(--brand-light-o);
+  --brand-f:var(--brand-light-f);
+  --brand-u:var(--brand-light-u);
+  --avatar-assistant-light-bg:linear-gradient(135deg,var(--accent),#818cf8);
+  --avatar-assistant-bg:var(--avatar-assistant-light-bg);
+  --avatar-user-ink:#4F46E5;
+  --drop-overlay-bg:var(--light-drop-bg);
+  --role-planner:#4F46E5;
+  --role-critic:#96620e;
+  --vertical-accent:#6d28d9;
+  --vertical-title:#5b21b6;
+  --vertical-title-hover:#4c1d95;
+  --diff-add-word:rgba(25,102,77,0.24);
+  --diff-del-word:rgba(184,32,32,0.22);
+  --diff-gutter-ink:#5E5D6A;
+  --diff-hunk-bg:rgba(79,70,229,0.08);
+  --diff-hunk-ink:#4338CA;
+  --ctx-seg-system:#385B9E;
+  --ctx-seg-history:#4F46E5;
+  --ctx-seg-cached:#19664D;
+  --ctx-seg-headroom:rgba(28,27,24,0.08);
+  --light-modal-scrim:rgba(30,28,20,0.18);
+  --light-preview-scrim:rgba(0,0,0,0.55);
+  --light-preview-close-bg:rgba(255,255,255,0.25);
+  --light-preview-close-hover:rgba(255,255,255,0.4);
+  --light-drop-bg:rgba(244,242,237,0.92);
+  --light-debug-bg:rgba(244,242,237,0.97);
+  --light-debug-ink:#505060;
+  --light-debug-border:rgba(0,0,0,0.12);
+  --light-debug-pre-ink:#333;
+  --light-debug-key:#0b4f9e;
+  --light-debug-str:#1b5e20;
+  --light-debug-num:#9c3200;
+  --light-debug-null:#00606b;
+  --light-debug-role-system:#9a5b00;
+  --light-debug-role-user:#0b5c8a;
+  --light-debug-role-assistant:#1f6b3a;
+  --light-debug-role-tool:#6b3fa0;
+  --light-debug-role-tools:#8a4b00;
+  --light-quote-bg:rgba(0,0,0,0.025);
+  --light-inline-code-bg:rgba(0,0,0,0.045);
+  --light-inline-code-border:rgba(0,0,0,0.07);
+  --bg-code:#eceae4;
+  --syntax-ink:#272732;
+  --syntax-keyword:#b42333;
+  --syntax-entity:#5b32b8;
+  --syntax-constant:#0b519c;
+  --syntax-string:#1a6334;
+  --syntax-builtin:#9a4406;
+  --syntax-comment:#595e66;
+  --syntax-tag:#15665a;
+  --syntax-meta:#614099;
+  --syntax-add-ink:#165e2d;
+  --syntax-add-bg:#dcefe1;
+  --syntax-del-ink:#9e1c24;
+  --syntax-del-bg:#f9e1e3;
   --surface-elevated:#ffffff;
   --surface-panel:#f5f4f0;
   --surface-sunken:#eceae3;
@@ -464,12 +725,127 @@
   --backdrop:rgba(30,28,20,0.28);
   --focus-ring:0 0 0 3px rgba(79,70,229,0.22);
   --knob-shadow:0 1px 2px rgba(0,0,0,0.18);
-  --s-toggle-track:#d7dbe3;
+  --s-toggle-track:#d4d6df;
   --s-toggle-thumb:#ffffff;
+  --s-canvas:#f3f2ee;
+  --s-card-hover:#f8f7f4;
+  --switch-track-off:#d4d6df;
+  --switch-track-off-hover:#c4c7d4;
+  --switch-track-border:var(--border-control);
+  --switch-track-inset:inset 0 1px 2px rgba(24,24,27,0.14);
+  --switch-track-on:#4F46E5;
+  --switch-track-on-hover:#4338CA;
+  --switch-thumb:#ffffff;
+  --switch-thumb-on:#ffffff;
+  --switch-thumb-shadow:0 1px 3px rgba(24,24,27,0.22),0 0 0 0.5px rgba(24,24,27,0.08);
+  --slider-track:#dddce5;
+  --slider-track-inset:inset 0 1px 2px rgba(24,24,27,0.12);
+  --slider-fill:#4F46E5;
+  --slider-thumb-bg:#ffffff;
+  --slider-thumb-border:#4F46E5;
+  --slider-thumb-shadow:0 2px 6px rgba(24,24,27,0.18),0 0 0 1px rgba(79,70,229,0.14);
+  --slider-thumb-halo:0 0 0 5px rgba(79,70,229,0.16);
+  --slider-dot:rgba(79,70,229,0.30);
+  --slider-dot-on:#ffffff;
 }
 
-:root[data-theme="tofu"]{
+:root[data-theme="tofu"], [data-theme="tofu"]{
+  /* Core Tofu palette promoted from 11-tofu-theme-foundation.css so 00-design-tokens.css
+     is the single color-definition authority across Dark, Light, and Tofu. */
+  --chat-primary-background:#FFFEFA;
+  --chat-primary-hover:#FBF1E0;
+  --chat-primary-ink:#5E4426;
+  --chat-primary-border:#E2CDAB;
+  --chat-primary-shadow:inset 0 1px 0 #FFFFFF,0 1px 2px rgba(94,68,38,0.06);
+  --bg-primary:#F7F1E6;
+  --bg-secondary:#F1EADC;
+  --bg-tertiary:#EAE1CE;
+  --bg-hover:#E5DAC4;
+  --bg-active:#D9CDB4;
+  --border:#DED2B9;
+  --border-light:#ECE3D0;
+  --border-control:#8e7f69;
+  --text-primary:#2C261D;
+  --text-secondary:#6A5F4C;
+  /* Promoted AA-verified tertiary & success inks (4.91:1 on --bg-secondary;
+     5.40:1 on #F3EDE0 paper surfaces). */
+  --text-tertiary:#6B6452;
+  --accent:#8F5126;
+  --accent-hover:#7A441F;
+  --accent-subtle:rgba(143,81,38,0.10);
+  --brand-ink:#85502A;
+  --thinking-bg:rgba(143,81,38,0.05);
+  --thinking-border:rgba(143,81,38,0.22);
+  --thinking-text:#7E4A1E;
+  --error-bg:rgba(178,96,80,0.07);
+  --error-border:rgba(178,96,80,0.22);
+  --error-text:#9E4838;
+  --chip-ok-color:#3B6B32;
+  --chip-ok-bg:rgba(106,138,94,0.1);
+  --chip-ok-border:rgba(106,138,94,0.25);
+  --chip-warn-color:#7A441F;
+  --chip-warn-bg:rgba(143,81,38,0.10);
+  --chip-warn-border:rgba(143,81,38,0.24);
+  --chip-err-color:var(--error-text);
+  --chip-err-bg:var(--error-bg);
+  --chip-err-border:var(--error-border);
+  --chip-info-color:#7A441F;
+  --chip-info-bg:rgba(143,81,38,0.10);
+  --chip-info-border:rgba(143,81,38,0.20);
+  --chip-neutral-color:var(--text-tertiary);
+  --chip-neutral-bg:var(--bg-tertiary);
+  --chip-neutral-border:var(--border);
+  --user-bubble:#F3E7D0;
+  --shadow:0 1px 2px rgba(92,72,44,0.05),0 3px 14px rgba(92,72,44,0.07);
+  --radius:14px;
+  --radius-sm:10px;
+  --radius-xs:8px;
+  --cjk-fallback:'PingFang SC','Microsoft YaHei','Hiragino Sans GB','Noto Sans SC','Noto Sans CJK SC';
+  --serif-display:'Newsreader',var(--cjk-fallback),system-ui,serif;
+  --sans-display:'Sora',var(--cjk-fallback),system-ui,sans-serif;
+  --sans-body:'Sora','Inter',var(--cjk-fallback),system-ui,sans-serif;
   --font-ui:var(--sans-body);
+  --search-blue:#5E90AE;
+  --search-cyan:#4FA3AC;
+  --search-purple:#8C7FB0;
+  --fetch-green:#C1794B;
+  --fetch-teal:#5E9E8C;
+  --clay-sm:0 1px 2px rgba(92,72,44,0.06);
+  --clay-md:0 2px 10px rgba(92,72,44,0.08);
+  --clay-lg:0 12px 30px rgba(92,72,44,0.12);
+  --clay-pressed:inset 0 1px 3px rgba(92,72,44,0.12);
+  --stitch:1px solid #DED3BC;
+  --drop-overlay-bg:rgba(247,241,230,0.94);
+  --avatar-user-ink:#8F5126;
+  --avatar-assistant-bg:linear-gradient(135deg,#8F5126,#B87342);
+  --role-planner:#5F4285;
+  --role-critic:#8B560F;
+  --vertical-accent:#7A5C8A;
+  --vertical-title:#5E4670;
+  --vertical-title-hover:#4A3656;
+  --diff-add-word:rgba(59,107,50,0.22);
+  --diff-del-word:rgba(158,72,56,0.24);
+  --diff-gutter-ink:#6B6452;
+  --diff-hunk-bg:rgba(143,81,38,0.09);
+  --diff-hunk-ink:#7A441F;
+  --ctx-seg-system:#335E7A;
+  --ctx-seg-history:#8F5126;
+  --ctx-seg-cached:#3B6B32;
+  --ctx-seg-headroom:rgba(44,38,29,0.08);
+  --bg-code:#EAE1CE;
+  --syntax-ink:#2C261D;
+  --syntax-keyword:#8E2C4D;
+  --syntax-entity:#34528A;
+  --syntax-constant:#245C73;
+  --syntax-string:#316136;
+  --syntax-builtin:#7D4613;
+  --syntax-comment:#5F5644;
+  --syntax-tag:#246159;
+  --syntax-meta:#5F4285;
+  --syntax-add-ink:#28592E;
+  --syntax-add-bg:#DCE6D2;
+  --syntax-del-ink:#8E2E24;
+  --syntax-del-bg:#F0DBD3;
   --surface-elevated:#FFFEFA;
   --surface-panel:#F3EDE0;
   --surface-sunken:#EAE1CE;
@@ -489,14 +865,34 @@
   --s-gold-glow:rgba(143,81,38,0.14);
   --s-ink:#2C261D;
   --s-ink-soft:#635847;
-  --s-done:#4E7A42;
+  --s-done:#3B6B32;
   --s-blocked:#9E4838;
   --s-accent:#8F5126;
   --s-danger:#9E4838;
   --s-line:rgba(44,38,29,0.09);
   --s-line-strong:rgba(44,38,29,0.16);
-  --s-toggle-track:#dfd5c2;
+  --s-toggle-track:#ddd2bf;
   --s-toggle-thumb:#fffefa;
+  --s-canvas:#F6F0E4;
+  --s-card-hover:#FBF7EE;
+  --switch-track-off:#ddd2bf;
+  --switch-track-off-hover:#d1c3ac;
+  --switch-track-border:var(--border-control);
+  --switch-track-inset:inset 0 1px 2px rgba(74,56,32,0.16);
+  --switch-track-on:#8F5126;
+  --switch-track-on-hover:#7B431E;
+  --switch-thumb:#FFFEFA;
+  --switch-thumb-on:#FFFEFA;
+  --switch-thumb-shadow:0 1px 3px rgba(44,32,16,0.26),0 0 0 0.5px rgba(44,32,16,0.08);
+  --slider-track:#E5DBC7;
+  --slider-track-inset:inset 0 1px 2px rgba(74,56,32,0.14);
+  --slider-fill:#8F5126;
+  --slider-thumb-bg:#FFFEFA;
+  --slider-thumb-border:#8F5126;
+  --slider-thumb-shadow:0 2px 6px rgba(74,50,24,0.24),0 0 0 1px rgba(143,81,38,0.16);
+  --slider-thumb-halo:0 0 0 5px rgba(143,81,38,0.16);
+  --slider-dot:rgba(110,90,62,0.42);
+  --slider-dot-on:#FFFEFA;
   --s-shadow:0 4px 10px rgba(74,56,32,0.06),0 18px 44px rgba(74,56,32,0.12);
   --s-shadow-md:0 2px 4px rgba(74,56,32,0.05),0 8px 22px rgba(74,56,32,0.09);
   --s-shadow-sm:0 1px 2px rgba(74,56,32,0.04),0 3px 8px rgba(74,56,32,0.06);
@@ -544,6 +940,13 @@
 }
 
 [data-theme="light"], [data-theme="tofu"]{
+  --mc-kind-image:#b93b70;
+  --mc-kind-video:#754ad4;
+  --mc-kind-audio:#b8621c;
+  --mc-kind-tts:#167c73;
+  --mc-kind-stt:#2c5cd6;
+  --mc-kind-embed:#167a96;
+  --mc-kind-rerank:#5a8219;
   --office-paper:#f8f3e8;
   --office-card:#fffdf8;
   --office-sunk:#efe6d3;
@@ -571,54 +974,4 @@
     --motion-base:0.01s;
     --motion-slow:0.01s;
   }
-}
-
-/* Exact paints migrated verbatim (same value in every theme) from the legacy
-   03-paper-reader.css and 14-local-control.css (now 14-browser-extension.css) sheets when they left the
-   frozen-copy list. Fold them into semantic roles when those screens are
-   redesigned; do not reuse them for new UI. */
-:root{
-  --legacy-hex-1e293b:#1e293b;
-  --legacy-hex-22c55e:#22c55e;
-  --legacy-hex-2a2a35:#2a2a35;
-  --legacy-hex-7e22ce:#7e22ce;
-  --legacy-hex-9898a8:#9898a8;
-  --legacy-hex-a855f7:#a855f7;
-  --legacy-hex-b08d57:#b08d57;
-  --legacy-hex-d29922:#d29922;
-  --legacy-hex-e2e8f0:#e2e8f0;
-  --legacy-hex-e8e8ed:#e8e8ed;
-  --legacy-hex-ef4444:#ef4444;
-  --legacy-hex-fff:#fff;
-  --legacy-rgba-0-0-0-a012:rgba(0,0,0,0.012);
-  --legacy-rgba-0-0-0-a09:rgba(0,0,0,0.09);
-  --legacy-rgba-0-0-0-a15:rgba(0,0,0,.15);
-  --legacy-rgba-0-0-0-a3:rgba(0,0,0,0.3);
-  --legacy-rgba-0-0-0-a3-rgba0003:rgba(0,0,0,.3);
-  --legacy-rgba-0-0-0-a35:rgba(0,0,0,0.35);
-  --legacy-rgba-0-0-0-a45:rgba(0,0,0,.45);
-  --legacy-rgba-0-0-0-a5:rgba(0,0,0,0.5);
-  --legacy-rgba-110-86-207-a04:rgba(110,86,207,0.04);
-  --legacy-rgba-110-86-207-a06:rgba(110,86,207,0.06);
-  --legacy-rgba-110-86-207-a28:rgba(110,86,207,.28);
-  --legacy-rgba-110-86-207-a4:rgba(110,86,207,.4);
-  --legacy-rgba-120-120-120-a12:rgba(120,120,120,.12);
-  --legacy-rgba-126-34-206-a05:rgba(126,34,206,0.05);
-  --legacy-rgba-126-34-206-a1:rgba(126,34,206,0.1);
-  --legacy-rgba-126-34-206-a35:rgba(126,34,206,0.35);
-  --legacy-rgba-168-85-247-a06:rgba(168,85,247,0.06);
-  --legacy-rgba-168-85-247-a12:rgba(168,85,247,0.12);
-  --legacy-rgba-168-85-247-a14:rgba(168,85,247,0.14);
-  --legacy-rgba-168-85-247-a18:rgba(168,85,247,0.18);
-  --legacy-rgba-168-85-247-a4:rgba(168,85,247,0.4);
-  --legacy-rgba-20-20-28-a95:rgba(20,20,28,0.95);
-  --legacy-rgba-239-68-68-a1:rgba(239,68,68,.1);
-  --legacy-rgba-255-255-255-a015:rgba(255,255,255,0.015);
-  --legacy-rgba-255-255-255-a12:rgba(255,255,255,0.12);
-  --legacy-rgba-34-197-94-a1:rgba(34,197,94,.1);
-  --legacy-rgba-34-197-94-a16:rgba(34,197,94,0.16);
-  --legacy-rgba-34-197-94-a4:rgba(34,197,94,0.4);
-  --legacy-rgba-99-102-241-a04:rgba(99,102,241,.04);
-  --legacy-rgba-99-102-241-a1:rgba(99,102,241,.1);
-  --legacy-rgba-99-102-241-a12:rgba(99,102,241,.12);
 }

@@ -1,5 +1,5 @@
-//! `operation_domains/desktop.py`: owner-scoped durable desktop egress-agent
-//! preference (`operations_pkg/_desktop.py`).
+//! `operation_domains/desktop`: owner-scoped durable desktop egress-agent
+//! preference (`operations_pkg/_desktop`).
 
 use serde_json::{json, Value};
 

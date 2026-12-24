@@ -10,8 +10,12 @@
  * the shared HTML escaping policy. This module reads no DOM or browser state.
  */
 
+import { asRecordOrEmpty as record, isRecord, stringField } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
+import { renderInlineMarkdown } from './turn-provenance-inline';
+
+export { renderInlineMarkdown };
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
 type IconHtml = (name: string, size?: number | string) => string;
@@ -64,23 +68,9 @@ const FIELD_CLASS: Readonly<Record<string, string>> = {
   mcpLoginHint: 'tp-seg-login',
 };
 
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
-
 function records(value: unknown): readonly UnknownRecord[] {
   if (!Array.isArray(value)) return [];
-  return value
-    .filter((item): item is UnknownRecord => (
-      item !== null && typeof item === 'object' && !Array.isArray(item)
-    ));
-}
-
-function stringField(value: unknown, field: string): string {
-  const candidate = record(value)[field];
-  return typeof candidate === 'string' ? candidate : '';
+  return value.filter(isRecord);
 }
 
 function numberField(value: unknown, field: string): number {
@@ -96,17 +86,6 @@ function actionStringArgument(value: string): string {
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029');
   return escapeHtmlText(serialized);
-}
-
-function renderInlineMarkdown(text: unknown): string {
-  return String(text ?? '').split(/(`[^`]+`)/g).map((part) => {
-    if (part.length >= 2 && part.startsWith('`') && part.endsWith('`')) {
-      return `<code>${escapeHtmlText(part.slice(1, -1))}</code>`;
-    }
-    return escapeHtmlText(part)
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
-  }).join('');
 }
 
 /** Plain glimpse of inline-Markdown items: markers dropped, never parsed. */
@@ -576,5 +555,34 @@ export function createTurnProvenancePresentation(
     contextProvenanceFacts,
     renderContextProvenanceHtml,
     renderPreferenceLearnedHtml,
+  });
+}
+
+/** Build the narrow renderer-port facade over `createTurnProvenancePresentation`
+ * so lazy callers do not retain provenance block-splitting policy eagerly. */
+export function createTurnProvenanceRendererPorts(
+  dependencies: TurnProvenancePresentationDependencies,
+) {
+  const presentation = createTurnProvenancePresentation(dependencies);
+  return Object.freeze({
+    renderContextProvenanceHtml: presentation.renderContextProvenanceHtml,
+    contextProvenanceFacts: presentation.contextProvenanceFacts,
+    renderProvenanceBlockHtml(block: Readonly<{ value?: unknown }>): string {
+      const value = record(block?.value);
+      const passive: Record<string, unknown> = { ...value };
+      const loginPhase = stringField(value.mcpLoginHint, 'phase');
+      const awaiting = !loginPhase || loginPhase === 'awaiting_approval';
+      if (awaiting) delete passive.mcpLoginHint;
+      if (Array.isArray(passive.preferencesLearned)) {
+        const settled = passive.preferencesLearned.filter(
+          (item) => !(item && typeof item === 'object' && (item as UnknownRecord).pending),
+        );
+        if (settled.length) passive.preferencesLearned = settled;
+        else delete passive.preferencesLearned;
+      }
+      return (awaiting ? presentation.renderMcpLoginHintHtml(value.mcpLoginHint) : '')
+        + presentation.renderTurnProvenanceHtml(passive)
+        + presentation.renderPreferenceLearnedHtml(value.preferencesLearned);
+    },
   });
 }

@@ -147,9 +147,9 @@ class ProfilesViewModel(
         _pendingPrefill.value = null
     }
 
-    fun rejectConnectLink() {
+    fun rejectConnectLink(message: String = com.tofu.client.session.DeepLink.INVALID_LINK_MESSAGE) {
         formChanged()
-        _status.value = UiStatus.Error(com.tofu.client.session.DeepLink.INVALID_LINK_MESSAGE)
+        _status.value = UiStatus.Error(message)
     }
 
     /** A scan/paste result belongs to the exact URL form that requested it. */

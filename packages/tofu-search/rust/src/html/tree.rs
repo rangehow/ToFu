@@ -7,7 +7,9 @@
 //! whitespace-only string collapse). Nodes live in an arena; `decompose`
 //! detaches a subtree from its parent like BeautifulSoup does.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::chars;
 
@@ -109,13 +111,17 @@ impl Dom {
         }
     }
 
+    /// Borrowed string view of a non-list attribute, avoiding cloning `Attr::One`.
+    pub fn attr_cow(&self, id: usize, key: &str) -> Option<Cow<'_, str>> {
+        self.attr(id, key).map(|value| match value {
+            Attr::One(text) => Cow::Borrowed(text.as_str()),
+            Attr::List(items) => Cow::Owned(items.join(" ")),
+        })
+    }
+
     /// `tag.get(key)` as the string a non-list attribute holds.
     pub fn attr_str(&self, id: usize, key: &str) -> Option<String> {
-        self.attr(id, key).map(|value| match value {
-            Attr::One(text) => text.clone(),
-            // `str(list)` never occurs for the attributes queried this way.
-            Attr::List(items) => items.join(" "),
-        })
+        self.attr_cow(id, key).map(Cow::into_owned)
     }
 
     /// Pre-order descendants (BeautifulSoup `.descendants`).
@@ -130,14 +136,27 @@ impl Dom {
     }
 
     pub fn find_all_named(&self, id: usize, name: &str) -> Vec<usize> {
-        self.descendants(id)
-            .into_iter()
-            .filter(|&n| self.name(n) == Some(name))
-            .collect()
+        let mut out = Vec::new();
+        let mut stack: Vec<usize> = self.nodes[id].children.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            if self.name(node) == Some(name) {
+                out.push(node);
+            }
+            stack.extend(self.nodes[node].children.iter().rev());
+        }
+        out
     }
 
+    /// Short-circuiting DFS lookup for the first descendant element named `name`.
     pub fn find_named(&self, id: usize, name: &str) -> Option<usize> {
-        self.find_all_named(id, name).into_iter().next()
+        let mut stack: Vec<usize> = self.nodes[id].children.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            if self.name(node) == Some(name) {
+                return Some(node);
+            }
+            stack.extend(self.nodes[node].children.iter().rev());
+        }
+        None
     }
 
     pub fn has_ancestor_named(&self, id: usize, names: &[&str]) -> bool {
@@ -170,27 +189,78 @@ impl Dom {
         }
     }
 
-    /// `tag.get_text(separator, strip)`.
+    /// `tag.get_text(separator, strip)` in a single streaming DFS without intermediate node lists.
     pub fn get_text(&self, id: usize, separator: &str, strip: bool) -> String {
         let types = self.interesting(id);
-        let mut parts: Vec<&str> = Vec::new();
-        for node in self.descendants(id) {
-            if let Data::Str { kind, text } = &self.nodes[node].data {
-                if !types.contains(kind) {
-                    continue;
+        let mut out = String::new();
+        let mut any = false;
+        let mut stack: Vec<usize> = self.nodes[id].children.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            match &self.nodes[node].data {
+                Data::Str { kind, text } => {
+                    if !types.contains(kind) {
+                        continue;
+                    }
+                    let value = if strip {
+                        text.trim_matches(chars::is_space)
+                    } else {
+                        text.as_str()
+                    };
+                    if strip && value.is_empty() {
+                        continue;
+                    }
+                    if any && !separator.is_empty() {
+                        out.push_str(separator);
+                    }
+                    out.push_str(value);
+                    any = true;
                 }
-                let value = if strip {
-                    text.trim_matches(chars::is_space)
-                } else {
-                    text
-                };
-                if strip && value.is_empty() {
-                    continue;
+                Data::Element { .. } => {
+                    stack.extend(self.nodes[node].children.iter().rev());
                 }
-                parts.push(value);
             }
         }
-        parts.join(separator)
+        out
+    }
+
+    /// Short-circuiting check equivalent to `get_text(id, "", strip).chars().count() > threshold`.
+    pub fn text_char_len_exceeds(&self, id: usize, strip: bool, threshold: usize) -> bool {
+        let mut count = 0usize;
+        self.visit_text(id, strip, |value| {
+            count += value.chars().count();
+            count <= threshold
+        });
+        count > threshold
+    }
+
+    /// Visit visible text fragments under `id` in document order (matching `get_text`),
+    /// stopping early if `f` returns `false`.
+    pub fn visit_text(&self, id: usize, strip: bool, mut f: impl FnMut(&str) -> bool) {
+        let types = self.interesting(id);
+        let mut stack: Vec<usize> = self.nodes[id].children.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            match &self.nodes[node].data {
+                Data::Str { kind, text } => {
+                    if !types.contains(kind) {
+                        continue;
+                    }
+                    let value = if strip {
+                        text.trim_matches(chars::is_space)
+                    } else {
+                        text.as_str()
+                    };
+                    if strip && value.is_empty() {
+                        continue;
+                    }
+                    if !f(value) {
+                        return;
+                    }
+                }
+                Data::Element { .. } => {
+                    stack.extend(self.nodes[node].children.iter().rev());
+                }
+            }
+        }
     }
 }
 
@@ -225,7 +295,7 @@ impl Builder {
         Builder {
             dom: Dom { nodes: vec![root] },
             stack: vec![ROOT],
-            open_counter: HashMap::new(),
+            open_counter: HashMap::default(),
             preserve_whitespace: Vec::new(),
             string_containers: Vec::new(),
             data: String::new(),
@@ -252,7 +322,11 @@ impl Builder {
 
     fn push_tag(&mut self, id: usize, name: &str) {
         self.stack.push(id);
-        *self.open_counter.entry(name.to_owned()).or_insert(0) += 1;
+        if let Some(count) = self.open_counter.get_mut(name) {
+            *count += 1;
+        } else {
+            self.open_counter.insert(name.to_owned(), 1);
+        }
         if name == "pre" || name == "textarea" {
             self.preserve_whitespace.push(id);
         }
@@ -302,10 +376,10 @@ impl Builder {
         self.has_data = false;
         if self.preserve_whitespace.is_empty()
             && text
-                .chars()
-                .all(|c| matches!(c, ' ' | '\n' | '\t' | '\x0c' | '\r'))
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\n' | b'\t' | 0x0c | b'\r'))
         {
-            text = if text.contains('\n') {
+            text = if text.as_bytes().contains(&b'\n') {
                 "\n".to_owned()
             } else {
                 " ".to_owned()
@@ -423,5 +497,104 @@ impl Builder {
     pub fn finish(mut self) -> Dom {
         self.end_data(None);
         self.dom
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html::tokenizer::parse;
+
+    #[test]
+    fn traversal_ancestors_attributes_and_decompose_behave_like_bs4() {
+        let html = r#"<!DOCTYPE html>
+            <html><body>
+              <nav id="top"><a href="/home" rel="noopener noreferrer" class="btn primary" data-x="first" data-x="second">Home</a></nav>
+              <main><article class="post"><p>Alpha <b>Beta</b></p><aside>Ad copy</aside><p>Gamma</p></article></main>
+            </body></html>"#;
+        let mut dom = parse(html);
+
+        let nav = dom.find_named(ROOT, "nav").expect("nav");
+        let link = dom.find_named(nav, "a").expect("a");
+        assert!(dom.is_element(link));
+        assert!(dom.has_ancestor_named(link, &["nav", "header"]));
+        assert!(!dom.has_ancestor_named(link, &["article", "main"]));
+        // Duplicate attribute: last wins; multi-valued attributes split on whitespace
+        assert_eq!(dom.attr_str(link, "data-x").as_deref(), Some("second"));
+        assert!(matches!(
+            dom.attr(link, "class"),
+            Some(Attr::List(items)) if items == &["btn", "primary"]
+        ));
+        assert!(matches!(
+            dom.attr(link, "rel"),
+            Some(Attr::List(items)) if items == &["noopener", "noreferrer"]
+        ));
+        assert_eq!(
+            dom.attr_str(link, "rel").as_deref(),
+            Some("noopener noreferrer")
+        );
+
+        // Pre-order descendants and decompose detaches subtree without disturbing siblings
+        let article = dom.find_named(ROOT, "article").expect("article");
+        let ps_before = dom.find_all_named(article, "p");
+        assert_eq!(ps_before.len(), 2);
+        assert_eq!(dom.get_text(article, " ", true), "Alpha Beta Ad copy Gamma");
+
+        let aside = dom.find_named(article, "aside").expect("aside");
+        dom.decompose(aside);
+        assert_eq!(dom.nodes[aside].parent, None);
+        assert_eq!(dom.find_named(article, "aside"), None);
+        assert_eq!(dom.get_text(article, " ", true), "Alpha Beta Gamma");
+    }
+
+    #[test]
+    fn handles_malformed_nesting_void_tags_stray_closers_and_whitespace() {
+        // Overlapping tags + void <br>/<img> with redundant </img> + stray </div> + unclosed <p>
+        let html = "<div><p>One<br>Two<img src=\"a.png\"></img><b>Bold</p>After</b></span></div></div><pre>  keep\n  spaces  </pre>";
+        let dom = parse(html);
+        let div = dom.find_named(ROOT, "div").expect("div");
+        assert_eq!(dom.find_all_named(div, "br").len(), 1);
+        assert_eq!(dom.find_all_named(div, "img").len(), 1);
+        assert_eq!(dom.get_text(div, "|", true), "One|Two|Bold|After");
+
+        // <pre> preserves exact internal whitespace unlike normal elements
+        let pre = dom.find_named(ROOT, "pre").expect("pre");
+        assert_eq!(dom.get_text(pre, "", false), "  keep\n  spaces  ");
+    }
+
+    #[test]
+    fn isolates_script_style_template_ruby_and_comment_containers_from_body_text() {
+        let html = r#"<div>
+            <!-- hidden comment -->
+            <script>var secret = 1;</script>
+            <style>.x { display: none; }</style>
+            <template><p>Template hidden</p></template>
+            <ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp></ruby>
+            <p>Visible &amp; &#65; &#x42;</p>
+        </div>"#;
+        let dom = parse(html);
+        let div = dom.find_named(ROOT, "div").expect("div");
+        // Body get_text excludes script, style, template, ruby annotations, and comments
+        assert_eq!(dom.get_text(div, " ", true), "漢 Visible & A B");
+
+        // Direct query on script/style/rt/rp yields their dedicated container text
+        let script = dom.find_named(div, "script").expect("script");
+        assert_eq!(dom.get_text(script, "", true), "var secret = 1;");
+        let style = dom.find_named(div, "style").expect("style");
+        assert_eq!(dom.get_text(style, "", true), ".x { display: none; }");
+        let rt = dom.find_named(div, "rt").expect("rt");
+        assert_eq!(dom.get_text(rt, "", true), "かん");
+
+        // CDATA sections are included in main text while comments/PIs are excluded
+        let mut b = Builder::new();
+        b.handle_starttag("p".into(), vec![], false);
+        b.handle_data("Lead ");
+        b.unknown_decl("CDATA[raw payload");
+        b.handle_comment("ignored");
+        b.handle_pi("xml version=\"1.0\"");
+        b.handle_endtag("p", true);
+        let cdom = b.finish();
+        let p = cdom.find_named(ROOT, "p").expect("p");
+        assert_eq!(cdom.get_text(p, "", false), "Lead raw payload");
     }
 }

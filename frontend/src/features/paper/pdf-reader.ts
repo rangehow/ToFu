@@ -308,10 +308,12 @@ export class PdfReader {
     if (!view) return false;
     const generation = ++this.navigationGeneration;
     const shell = view.pages[this.anchor().page - 1];
+    if (!shell) return false;
     const page = shell.page ?? await view.document.getPage(shell.number);
     const bounds = await columnTextBounds(page, side);
     if (this.current !== view || generation !== this.navigationGeneration || this.anchor().page !== shell.number) return false;
     this.acceptDimensions(view, shell, page.getViewport({ scale: 1 }));
+    if (!(shell.width > 0) || !(bounds.right > bounds.left)) return false;
     const rect = this.container.getBoundingClientRect();
     return this.zoomAt({ sourceId: view.id, page: shell.number,
       x: (bounds.left + bounds.right) / 2 / shell.width, y: 0 },
@@ -413,12 +415,20 @@ export class PdfReader {
     const view = this.current;
     if (!view) return;
     const page = view.pages[clamp(Math.floor(anchor.page), 1, view.pages.length) - 1];
-    this.savedAnchor = { page: page.number, fraction: clamp(anchor.fraction, 0, 1), horizontal: clamp(anchor.horizontal, 0, 1) };
-    if (!this.container.clientWidth || !this.container.clientHeight) { this.layoutSuspended = true; return; }
-    this.container.scrollTop = this.pageTop(view, page) + clamp(anchor.fraction, 0, 1) * page.height * this.scale;
+    const fraction = clamp(anchor.fraction, 0, 1);
+    const horizontal = clamp(anchor.horizontal, 0, 1);
+    this.savedAnchor = { page: page.number, fraction, horizontal };
+    const clientWidth = this.container.clientWidth;
+    const clientHeight = this.container.clientHeight;
+    if (!clientWidth || !clientHeight) { this.layoutSuspended = true; return; }
+    const targetTop = this.pageTop(view, page) + fraction * page.height * this.scale;
     const rect = page.element.getBoundingClientRect();
-    if (rect.width) this.container.scrollLeft += rect.left + clamp(anchor.horizontal, 0, 1) * rect.width
-      - this.container.getBoundingClientRect().left - this.container.clientWidth / 2;
+    const targetLeft = rect.width
+      ? this.container.scrollLeft + (rect.left + horizontal * rect.width
+        - this.container.getBoundingClientRect().left - clientWidth / 2)
+      : null;
+    this.container.scrollTop = targetTop;
+    if (targetLeft !== null) this.container.scrollLeft = targetLeft;
   }
   private resizePages(view: DocumentView): void {
     for (const page of view.pages) {

@@ -16,7 +16,7 @@ identifiers:
     personalReservedValue: 1
     allocation: transactional-global-sequence
     normalization:
-      authority: lib.identity.require_user_id
+      authority: packages/tofu-front-rs/host/src/auth.rs
       acceptedRepresentations: [integer, base-10-integer-text]
       floatingPointInput: reject
       booleanInput: reject
@@ -43,6 +43,7 @@ authorities:
       - tenant.user.create
       - tenant.user.get
       - tenant.user.list
+      - tenant.user.patch
       - tenant.user.set_status
       - tenant.user.set_role
       - tenant.user.authentication
@@ -82,7 +83,7 @@ credentialLifecycle:
     ownerQueriesExposeTombstones: false
     internalIdentification: exact-secret-hash-without-authority
   scopes:
-    vocabulary: lib.api_keys.ALL_SCOPES
+    vocabulary: packages/tofu-front-rs/host/src/auth.rs
     adminTierImmutable: true
 
 deviceBridge:

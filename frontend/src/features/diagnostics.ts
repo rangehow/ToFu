@@ -1,3 +1,4 @@
+import { errorMessage } from '../api/errors';
 import { getRuntimeService } from '../runtime/app-runtime.js';
 
 export interface FrontendDiagnostics {
@@ -65,11 +66,6 @@ function activeConversationSnapshot(): JsonObject {
       livePhase: state?.livePhase ?? null,
     };
   }, { error: 'activeConv snapshot failed' });
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
 }
 
 function conversationSyncConfiguration(): JsonObject {

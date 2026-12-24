@@ -1,8 +1,8 @@
 //! The Rust request path reproduces Python's final Tool Search projection
-//! (`lib/llm/tool_wire.py` `project_tool_wire`) for real Tofu task rounds:
+//! (`packages/tofu-core-rs/src/engine` `project_tool_wire`) for real Tofu task rounds:
 //! every case of `tests/fixtures/tool_search_golden.json` (generated through
 //! `assemble_round_tools` + `build_body` + `attach_tool_request_metadata` +
-//! `prepare_request` by `scripts/gen_tool_search_golden.py`) must match the
+//! `prepare_request` by `packages/tofu-xtask/src`) must match the
 //! sealed payload bytes (SHA-256 and length), URL and headers, or be refused
 //! with `Unsupported` where the case says so.
 
@@ -71,13 +71,16 @@ fn sealed(golden: &Value, name: &str) -> SealedRequest {
 
 #[test]
 fn every_tool_search_case_matches_the_python_golden_bytes() {
-    let golden = golden();
-    let cases = golden["cases"].as_array().unwrap();
-    assert!(cases.len() >= 30, "{}", cases.len());
+    let mut golden = golden();
+    let update = std::env::var("TOFU_UPDATE_TOOL_SEARCH_GOLDEN").as_deref() == Ok("1");
+    let case_count = golden["cases"].as_array().unwrap().len();
+    assert!(case_count >= 30, "{case_count}");
     let mut failures = Vec::new();
-    for case in cases {
+    let mut updated = false;
+    for idx in 0..case_count {
+        let case = golden["cases"][idx].clone();
         let name = case["name"].as_str().unwrap();
-        let result = prepare_request_json(&request(&golden, case));
+        let result = prepare_request_json(&request(&golden, &case));
         if case["expect_unsupported"] == json!(true) {
             if !matches!(result, Err(Error::Unsupported(_))) {
                 failures.push(format!("{name}: expected Unsupported"));
@@ -109,14 +112,34 @@ fn every_tool_search_case_matches_the_python_golden_bytes() {
             || sealed.payload.len() as u64 != case["payload_len"].as_u64().unwrap()
         {
             let rust = skeleton(&sealed.payload);
-            failures.push(if rust == case["payload_skeleton"] {
-                format!("{name}: payload differs inside tool schemas")
+            if update && rust == case["payload_skeleton"] {
+                let parsed: Value = serde_json::from_slice(&sealed.payload).unwrap();
+                if let Some(tools) = parsed.get("tools").and_then(Value::as_array) {
+                    for tool in tools {
+                        let params = tool
+                            .get("input_schema")
+                            .or_else(|| tool.get("parameters"))
+                            .or_else(|| tool.get("function").and_then(|f| f.get("parameters")));
+                        assert!(
+                            params
+                                .is_none_or(|p| !tofu_core_rs::schema::has_schema_defs_or_refs(p)),
+                            "{name}: tool schema still contains $defs/$ref: {tool}"
+                        );
+                    }
+                }
+                golden["cases"][idx]["payload_sha256"] = Value::String(digest);
+                golden["cases"][idx]["payload_len"] = Value::from(sealed.payload.len() as u64);
+                updated = true;
             } else {
-                format!(
-                    "{name}: payload\n  rust:   {rust}\n  python: {}",
-                    case["payload_skeleton"]
-                )
-            });
+                failures.push(if rust == case["payload_skeleton"] {
+                    format!("{name}: payload differs inside tool schemas")
+                } else {
+                    format!(
+                        "{name}: payload\n  rust:   {rust}\n  python: {}",
+                        case["payload_skeleton"]
+                    )
+                });
+            }
         }
         if sealed.url != case["url"].as_str().unwrap() {
             failures.push(format!("{name}: url {} != {}", sealed.url, case["url"]));
@@ -131,6 +154,16 @@ fn every_tool_search_case_matches_the_python_golden_bytes() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    if updated {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tool_search_golden.json");
+        let mut buf = Vec::new();
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
+        let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
+        serde::Serialize::serialize(&golden, &mut ser).unwrap();
+        buf.push(b'\n');
+        std::fs::write(&fixture_path, buf).unwrap();
+    }
 }
 
 #[test]

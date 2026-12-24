@@ -1,15 +1,15 @@
 //! Deterministic portfolio ranking, ledger, view, capacity evaluation, registry transitions,
 //! and review shaping.
 //!
-//! Ported from `lib/router/portfolio/{ranking,view,capacity,registry,review}.py`.
+//! Ported from `packages/tofu-channels-router/src/router/portfolio/{ranking,view,capacity,registry,review}.py`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 
+use crate::error::RpcError;
 use crate::router::digest_messages::{copy_str, messages_for};
-use crate::rpc::RpcError;
 use crate::util::{
     canonical_json_sorted, fmt_commas, fmt_py_3g, fmt_py_g, format_template, local_mmdd_hhmm,
     parse_iso_to_ms, py_int_or_zero, sha256_hex, truncate_chars,

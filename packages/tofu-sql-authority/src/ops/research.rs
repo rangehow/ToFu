@@ -1,10 +1,12 @@
-//! `operation_domains/research.py`: paper reports, translations, library,
+//! `operation_domains/research`: paper reports, translations, library,
 //! notes, daily cost, podcasts and the Research Foundry workspace/artifacts
-//! (`operations_pkg/_papers.py`, `_research_workspace.py` and the research
-//! handlers of `_artifacts.py`).
+//! (`operations_pkg/_papers`, `_research_workspace` and the research
+//! handlers of `_artifacts`).
 
 mod artifacts;
+pub(crate) use artifacts::publish_artifact_pair;
 mod library;
+pub(crate) use library::{paper_library_inputs, paper_library_reader, PAPER_FANIN_MAX_PAPERS};
 mod notes_costs_podcasts;
 mod reports;
 pub mod workspace;
@@ -69,7 +71,7 @@ pub fn register(registry: &mut Registry) {
     );
 }
 
-/// Private port of `operations_pkg/_runs.py::_optional_text`; shared owner: workflows.
+/// Private port of `operations_pkg/_runs::_optional_text`; shared owner: workflows.
 fn optional_text(payload: &Payload, field: &str, default: &str, maximum: usize, scope: &str) -> OpResult<String> {
     match payload.get(field) {
         None => {
@@ -83,7 +85,7 @@ fn optional_text(payload: &Payload, field: &str, default: &str, maximum: usize, 
     }
 }
 
-/// Private port of `operations_pkg/_runs.py::_json_text`; shared owner: workflows.
+/// Private port of `operations_pkg/_runs::_json_text`; shared owner: workflows.
 fn json_text(value: &Value) -> OpResult<String> {
     Ok(String::from_utf8(codec::dump(value)?).expect("orjson output is UTF-8"))
 }

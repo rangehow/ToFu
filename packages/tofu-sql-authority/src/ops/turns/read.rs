@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_read.py`: turn/attempt reads, event replay pages
+//! `operations_pkg/_turns_read`: turn/attempt reads, event replay pages
 //! and conversation-sync snapshots (`turn.visible.sync` lives in
 //! `visible.rs`).
 
@@ -84,14 +84,14 @@ fn with_sync_lineage(
     user_id: i64,
     head: i64,
     head_digest: Option<Value>,
-) -> OpResult<Value> {
+) -> OpResult<Obj> {
     result.insert("authorityEpoch".into(), Value::String(sync_lineage_epoch(session)?));
     let digest = match head_digest {
         Some(digest) => digest,
         None => change_digest_at(session, conv_id, user_id, head)?,
     };
     result.insert("headDigest".into(), digest);
-    Ok(Value::Object(result))
+    Ok(result)
 }
 
 /// `_turn_get`.
@@ -210,6 +210,11 @@ pub fn turn_timing_trace_get(session: &Session<'_>, payload: &Payload) -> OpResu
 /// `_turn_timing_trace_list`.
 pub fn turn_timing_trace_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = turn_identity(payload)?;
+    let include_request_counts = match payload.get("include_request_counts") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        _ => return fail("database_protocol_error", "Invalid include_request_counts"),
+    };
     let limit = integer(payload, "limit", Some(30), Some(1), Some(100))?;
     let mut args = vec![SqlValue::Text(conv_id), SqlValue::Integer(user_id)];
     let mut before_clause = "";
@@ -226,14 +231,22 @@ pub fn turn_timing_trace_list(session: &Session<'_>, payload: &Payload) -> OpRes
     let has_more = rows.len() as i64 > limit;
     let mut records = Vec::new();
     for row in rows.iter().take(limit as usize) {
-        records.push(json!({
-            "attempt_id": row.text("attempt_id"),
-            "task_id": row.text("task_id"),
+        let attempt_id = row.text("attempt_id");
+        let task_id = row.text("task_id");
+        let mut record = json!({
+            "attempt_id": attempt_id,
+            "task_id": task_id,
             "status": row.text("status"),
             "turn_id": row.text("turn_id"),
             "created_at": row.opt_int("created_at").unwrap_or(0),
             "settled_at": if row.get("settled_at").is_null() { Value::Null } else { Value::from(row.int("settled_at")?) },
-        }));
+        });
+        if include_request_counts
+            && tofu_contracts::conversation_task_read::attempt_id(&task_id) == Some(attempt_id.as_str())
+        {
+            record["request_count"] = json!(crate::ops::core::events::model_round_count(session, &task_id,)?);
+        }
+        records.push(record);
     }
     Ok(json!({"records": records, "has_more": has_more}))
 }
@@ -342,12 +355,28 @@ pub fn turn_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 /// `_attempt_get`.
 pub fn attempt_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
-    let mut row = session.fetch_one(
-        "SELECT a.* FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id WHERE a.attempt_id=? AND t.user_id=?",
-        &params![attempt_id, user_id],
-    )?;
+    let include_config = match payload.get("include_execution_config") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return fail("database_protocol_error", "Invalid attempt execution-config flag"),
+    };
+    let command_lookup = payload.get("attempt_id").is_none_or(|value| matches!(value, Value::Null))
+        && (payload.contains_key("conversation_id") || payload.contains_key("command_id"));
+    let mut row = if command_lookup {
+        let conversation_id = required_text(payload, "conversation_id", 256)?;
+        let command_id = required_text(payload, "command_id", 256)?;
+        session.fetch_one(
+            "SELECT a.* FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id WHERE a.conversation_id=? AND a.command_id=? AND t.user_id=?",
+            &params![conversation_id, command_id, user_id],
+        )?
+    } else {
+        let attempt_id = required_text(payload, "attempt_id", 128)?;
+        session.fetch_one(
+            "SELECT a.* FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id WHERE a.attempt_id=? AND t.user_id=?",
+            &params![attempt_id, user_id],
+        )?
+    };
     if let Some(found) = &row {
         if truthy(get(payload, "resolve_executor")) {
             let config = load(found.get("config_json"))?;
@@ -365,11 +394,6 @@ pub fn attempt_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
             }
         }
     }
-    let include_config = match payload.get("include_execution_config") {
-        None => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(_) => return fail("database_protocol_error", "Invalid attempt execution-config flag"),
-    };
     let Some(row) = row else { return Ok(Value::Null) };
     let mut result = attempt_public(&row)?;
     if include_config {
@@ -380,23 +404,42 @@ pub fn attempt_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
 
 /// `_attempt_dispatchable_list`.
 pub fn attempt_dispatchable_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
     let created_before = integer(payload, "created_before_ms", None, Some(0), None)?;
     let limit = integer(payload, "limit", Some(8), Some(1), Some(32))?;
     let rows = session.fetch_all(
-        "SELECT a.*, t.user_id AS owner_user_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id WHERE a.status='pending' AND a.task_id='' AND a.queue_state='' AND a.dispatch_mode=? AND a.created_at<=? AND t.status='pending' AND t.current_attempt_id=a.attempt_id ORDER BY a.created_at, a.attempt_id LIMIT ?",
-        &params![CONVERSATION_EXECUTOR_DISPATCH_MODE, created_before, limit],
+        "SELECT a.*, t.user_id AS owner_user_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id WHERE t.user_id=? AND a.status='pending' AND a.task_id='' AND a.queue_state='' AND a.dispatch_mode=? AND a.created_at<=? AND t.status='pending' AND t.current_attempt_id=a.attempt_id ORDER BY a.created_at, a.attempt_id LIMIT ?",
+        &params![owner, CONVERSATION_EXECUTOR_DISPATCH_MODE, created_before, limit],
     )?;
-    let mut dispatchable = Vec::new();
+    if rows.is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    // Batch-fetch the matching Turn rows in a single IN query instead of N per-row lookups.
+    let placeholders = vec!["?"; rows.len()].join(",");
+    let mut turn_params = Vec::with_capacity(rows.len() + 1);
+    turn_params.push(SqlValue::Integer(owner));
     for row in &rows {
-        let owner = row.int("owner_user_id")?;
-        let turn = session.fetch_one(
-            "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=? AND current_attempt_id=? AND status='pending'",
-            &params![row.get("conversation_id"), owner, row.get("turn_id"), row.get("attempt_id")],
-        )?;
-        let Some(turn) = turn else { continue };
+        turn_params.push(row.get("turn_id").clone());
+    }
+    let turn_rows = session.fetch_all(
+        &format!(
+            "SELECT * FROM storage_conversation_turns WHERE user_id=? AND status='pending' AND turn_id IN ({placeholders})"
+        ),
+        &turn_params,
+    )?;
+    let mut turns_by_key: std::collections::HashMap<(String, String, String), &crate::session::Row> =
+        std::collections::HashMap::with_capacity(turn_rows.len());
+    for turn in &turn_rows {
+        turns_by_key
+            .insert((turn.text("conversation_id"), turn.text("turn_id"), turn.text("current_attempt_id")), turn);
+    }
+    let mut dispatchable = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let key = (row.text("conversation_id"), row.text("turn_id"), row.text("attempt_id"));
+        let Some(&turn) = turns_by_key.get(&key) else { continue };
         dispatchable.push(json!({
             "userId": owner,
-            "turn": turn_public(session, &turn)?,
+            "turn": turn_public(session, turn)?,
             "attempt": attempt_public(row)?,
             "config": Value::Object(stored_object(row.get("config_json"), "attempt config")?),
         }));
@@ -883,10 +926,7 @@ pub fn turn_sync_snapshot(session: &Session<'_>, payload: &Payload) -> OpResult<
     );
     result.insert("attempts".into(), Value::Array(attempts.iter().map(attempt_public).collect::<OpResult<_>>()?));
     result.insert("queueItems".into(), Value::Array(queue_items));
-    let mut result = match with_sync_lineage(result, session, &conv_id, user_id, sync_sequence, None)? {
-        Value::Object(map) => map,
-        _ => unreachable!(),
-    };
+    let mut result = with_sync_lineage(result, session, &conv_id, user_id, sync_sequence, None)?;
     if let Some(phase) = snapshot_active_attempt_phase(session, &turns, &attempts, &conv_id, user_id)? {
         result.insert("activeAttemptPhase".into(), phase);
     }
@@ -1035,9 +1075,7 @@ pub fn turn_sync_page(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         Value::Array(page_rows.iter().map(|row| turn_public(session, row)).collect::<OpResult<_>>()?),
     );
     page.insert("attempts".into(), Value::Array(attempts.iter().map(attempt_public).collect::<OpResult<_>>()?));
-    let Value::Object(mut page) = with_sync_lineage(page, session, &conv_id, user_id, sync_sequence, None)? else {
-        unreachable!()
-    };
+    let mut page = with_sync_lineage(page, session, &conv_id, user_id, sync_sequence, None)?;
     if anchor_sequence != 0 {
         let digest = if anchor_sequence == sync_sequence {
             page["headDigest"].clone()
@@ -1119,7 +1157,7 @@ pub fn turn_sync_changes(session: &Session<'_>, payload: &Payload) -> OpResult<V
         result.insert("events".into(), Value::Array(vec![]));
         result.insert("resetRequired".into(), Value::Bool(true));
         result.insert("resetReason".into(), Value::String(reason.into()));
-        with_sync_lineage(result, session, &conv_id, user_id, head, None)
+        with_sync_lineage(result, session, &conv_id, user_id, head, None).map(Value::Object)
     };
     if after > head {
         return reset("cursor_invalid");
@@ -1168,9 +1206,7 @@ pub fn turn_sync_changes(session: &Session<'_>, payload: &Payload) -> OpResult<V
     page.insert("resetRequired".into(), Value::Bool(false));
     page.insert("hasMore".into(), Value::Bool(last_sequence.is_some_and(|sequence| sequence < head)));
     page.insert("changeDigests".into(), Value::Array(digests.into_iter().map(Value::String).collect()));
-    let Value::Object(mut page) = with_sync_lineage(page, session, &conv_id, user_id, head, head_digest)? else {
-        unreachable!()
-    };
+    let mut page = with_sync_lineage(page, session, &conv_id, user_id, head, head_digest)?;
     if after != 0 {
         page.insert("anchorDigest".into(), anchor);
     }

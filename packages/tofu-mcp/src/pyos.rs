@@ -1,6 +1,5 @@
 //! CPython `os.path`, `str` and `shlex` semantics the ported policies depend on.
 
-use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
 /// `os.path.join(a, b)` for two POSIX parts.
@@ -203,57 +202,10 @@ pub fn shlex_split(text: &str) -> Result<Vec<String>, &'static str> {
 }
 
 /// Python `str(value)` for a decoded JSON value.
-pub fn py_str(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => py_repr_value(other),
-    }
-}
-
-fn py_repr_value(value: &Value) -> String {
-    match value {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(number) => {
-            if number.is_f64() {
-                crate::pyjson::float_repr(number.as_f64().unwrap_or_default())
-            } else {
-                number.to_string()
-            }
-        }
-        Value::String(text) => crate::pyjson::py_repr(text),
-        Value::Array(items) => {
-            format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(py_repr_value)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-        Value::Object(map) => format!(
-            "{{{}}}",
-            map.iter()
-                .map(|(k, v)| format!("{}: {}", crate::pyjson::py_repr(k), py_repr_value(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
+pub use tofu_contracts::py_compat::py_str;
 
 /// Python truthiness of a JSON value.
-pub fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-    }
-}
+pub use tofu_contracts::py_compat::py_truthy_opt as truthy;
 
 /// `os.path.basename`.
 pub fn basename(path: &str) -> &str {
@@ -261,6 +213,7 @@ pub fn basename(path: &str) -> &str {
 }
 
 /// CPython's `OSError` subclass name for an errno (PEP 3151).
+#[cfg(unix)]
 pub fn os_error_name(error: &std::io::Error) -> &'static str {
     match error.raw_os_error() {
         Some(libc::EACCES) | Some(libc::EPERM) => "PermissionError",
@@ -274,7 +227,24 @@ pub fn os_error_name(error: &std::io::Error) -> &'static str {
     }
 }
 
+/// CPython's `OSError` subclass name for a non-Unix `io::Error`.
+#[cfg(not(unix))]
+pub fn os_error_name(error: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::PermissionDenied => "PermissionError",
+        ErrorKind::NotFound => "FileNotFoundError",
+        ErrorKind::IsADirectory => "IsADirectoryError",
+        ErrorKind::NotADirectory => "NotADirectoryError",
+        ErrorKind::AlreadyExists => "FileExistsError",
+        ErrorKind::Interrupted => "InterruptedError",
+        ErrorKind::TimedOut => "TimeoutError",
+        _ => "OSError",
+    }
+}
+
 /// `os.strerror(errno)`.
+#[cfg(unix)]
 pub fn strerror(error: &std::io::Error) -> String {
     match error.raw_os_error() {
         Some(code) => {
@@ -284,6 +254,12 @@ pub fn strerror(error: &std::io::Error) -> String {
         }
         None => error.to_string(),
     }
+}
+
+/// OS error description on non-Unix targets where `raw_os_error()` is not a POSIX errno.
+#[cfg(not(unix))]
+pub fn strerror(error: &std::io::Error) -> String {
+    error.to_string()
 }
 
 #[cfg(test)]

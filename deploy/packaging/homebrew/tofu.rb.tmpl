@@ -1,0 +1,35 @@
+class Tofu < Formula
+  desc "Local-first pure-Rust AI agent studio, virtual office, and research workspace"
+  homepage "https://github.com/rangehow/ToFu"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "{{DARWIN_ARM64_URL}}"
+      sha256 "{{DARWIN_ARM64_SHA256}}"
+    else
+      url "{{DARWIN_X86_64_URL}}"
+      sha256 "{{DARWIN_X86_64_SHA256}}"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "{{LINUX_AARCH64_URL}}"
+      sha256 "{{LINUX_AARCH64_SHA256}}"
+    else
+      url "{{LINUX_X86_64_URL}}"
+      sha256 "{{LINUX_X86_64_SHA256}}"
+    end
+  end
+
+  def install
+    libexec.install Dir["*", ".tofu-prebuilt"].select { |p| File.exist?(p) }
+    bin.install_symlink libexec/"bin/tofu" => "tofu"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/tofu --version --project #{libexec}")
+  end
+end

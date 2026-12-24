@@ -1,7 +1,5 @@
 //! Bounded tenant-global billing wallet and immutable ledger authority.
 
-pub(crate) mod migration;
-
 use crate::generated_tofudb_ir::{
     BILLING_IDEMPOTENCY_NAMESPACE, BILLING_LEDGER_ID_CLAIM_NAMESPACE, BILLING_LEDGER_KINDS,
     BILLING_LEDGER_NAMESPACE, BILLING_NATIVE_ADMISSION_KIND, BILLING_PAYMENT_COUNT_NAMESPACE,
@@ -34,6 +32,9 @@ use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     io,
 };
+use tofu_contracts::timer_management::{
+    model_check_request_owner, EvaluationClaim, ModelCheckPayer, MODEL_CHECK_REQUEST_PREFIX,
+};
 
 const KINDS: &[&str] = BILLING_LEDGER_KINDS;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -56,7 +57,7 @@ pub struct LedgerListRequest {
     pub kinds: BTreeSet<String>,
     pub since_ts: Option<u64>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WalletApplyRequest {
     pub user_id: String,
     pub amount_micro: i64,
@@ -429,6 +430,9 @@ fn entry_value(e: &LedgerEntry) -> Value {
 fn wallet_value(w: &Wallet) -> Value {
     json!({"user_id":w.user_id,"balance_micro":w.balance_micro,"currency":w.currency,"low_balance_alert_micro":w.low_balance_alert_micro,"updated_at":w.updated_at})
 }
+fn encode_record<T: Serialize>(value: &T, message: &str) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|_| err(io::ErrorKind::InvalidData, message))
+}
 fn decode<T: for<'a> Deserialize<'a>>(raw: &[u8], m: &str) -> io::Result<T> {
     serde_json::from_slice(raw).map_err(|_| err(io::ErrorKind::InvalidData, m))
 }
@@ -464,7 +468,7 @@ fn write_wallet(
     db.entity_put(
         t,
         wallet_key(t, &w.user_id)?,
-        serde_json::to_vec(w).unwrap(),
+        encode_record(w, "billing wallet encoding failed")?,
     )
 }
 fn read_entry(
@@ -573,9 +577,13 @@ fn reserve_update(
     if e.kind == "reserve" {
         r.last_reserve_ts = r.last_reserve_ts.max(e.ts)
     }
-    db.entity_put(t, k, serde_json::to_vec(&r).unwrap())?;
+    db.entity_put(t, k, encode_record(&r, "billing reserve encoding failed")?)?;
     if r.held_micro > 0 && r.last_reserve_ts > 0 {
-        db.entity_put(t, age_key(t, &r)?, serde_json::to_vec(&r).unwrap())?;
+        db.entity_put(
+            t,
+            age_key(t, &r)?,
+            encode_record(&r, "billing reserve age encoding failed")?,
+        )?;
     }
     Ok(())
 }
@@ -614,37 +622,45 @@ fn append(
         .total_micro
         .checked_add(e.amount_micro)
         .ok_or_else(|| err(io::ErrorKind::InvalidInput, "billing sum overflow"))?;
-    db.entity_put(t, ledger_key(t, &e.id)?, serde_json::to_vec(e).unwrap())?;
+    db.entity_put(
+        t,
+        ledger_key(t, &e.id)?,
+        encode_record(e, "billing ledger encoding failed")?,
+    )?;
     db.entity_put(
         t,
         claim_key(t, &e.id)?,
-        serde_json::to_vec(&Claim {
-            identity: vec![e.id.clone()],
-            ledger_id: e.id.clone(),
-        })
-        .unwrap(),
+        encode_record(
+            &Claim {
+                identity: vec![e.id.clone()],
+                ledger_id: e.id.clone(),
+            },
+            "billing claim encoding failed",
+        )?,
     )?;
     if !e.ref_type.is_empty() && !e.ref_id.is_empty() {
         db.entity_put(
             t,
             idem_key(t, e)?,
-            serde_json::to_vec(&Claim {
-                identity: vec![
-                    e.user_id.clone(),
-                    e.kind.clone(),
-                    e.ref_type.clone(),
-                    e.ref_id.clone(),
-                ],
-                ledger_id: e.id.clone(),
-            })
-            .unwrap(),
+            encode_record(
+                &Claim {
+                    identity: vec![
+                        e.user_id.clone(),
+                        e.kind.clone(),
+                        e.ref_type.clone(),
+                        e.ref_id.clone(),
+                    ],
+                    ledger_id: e.id.clone(),
+                },
+                "billing idempotency encoding failed",
+            )?,
         )?;
     }
     db.entity_put(t, time_key(t, e)?, e.id.as_bytes().to_vec())?;
     db.entity_put(
         t,
         aggregate_key(t, &e.user_id)?,
-        serde_json::to_vec(&a).unwrap(),
+        encode_record(&a, "billing aggregate encoding failed")?,
     )?;
     reserve_update(db, t, e)?;
     Ok((e.clone(), true))
@@ -655,6 +671,7 @@ pub(crate) fn ledger_append(
     t: &mut AuthorityTransaction,
     e: &LedgerEntry,
 ) -> io::Result<Vec<u8>> {
+    reject_timer_wallet_mutation(&e.ref_id)?;
     guard_native_reservation(db, t, e, false)?;
     let (e, _) = append(db, t, e)?;
     encode(&entry_value(&e))
@@ -673,6 +690,17 @@ pub(crate) fn ledger_find(
         || !text(rid, 300, false)
     {
         return Err(err(io::ErrorKind::InvalidInput, "invalid billing lookup"));
+    }
+    if rid.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
+        let owner = t.owner_user_id();
+        if model_check_request_owner(rid) != Some(owner)
+            || crate::tenant_user::account_id_for_owner(db, t, owner)?.as_deref() != Some(user)
+        {
+            return Err(err(
+                io::ErrorKind::PermissionDenied,
+                "Timer billing escaped the wallet owner",
+            ));
+        }
     }
     let p = LedgerEntry {
         id: String::new(),
@@ -748,7 +776,11 @@ pub(crate) fn ledger_list(
                 }
             }
         }
-        cursor = next(t, page.last().unwrap().0.key_bytes())?;
+        let Some((last_key, _)) = page.last() else {
+            ended = true;
+            break;
+        };
+        cursor = next(t, last_key.key_bytes())?;
         if page.len() < n {
             ended = true;
             break;
@@ -825,6 +857,21 @@ fn guard_native_reservation(
                 "native admission requires an unreleased reservation",
             ));
         }
+        let other_admission = match entry.kind.as_str() {
+            BILLING_NATIVE_ADMISSION_KIND => Some(BILLING_REQUEST_ADMISSION_KIND),
+            BILLING_REQUEST_ADMISSION_KIND => Some(BILLING_NATIVE_ADMISSION_KIND),
+            _ => None,
+        };
+        if let Some(other) = other_admission {
+            if existing(db, t, &lookup(&entry.kind))?.is_none()
+                && existing(db, t, &lookup(other))?.is_some()
+            {
+                return Err(err(
+                    io::ErrorKind::AlreadyExists,
+                    "Reservation already admits a different execution path",
+                ));
+            }
+        }
         if entry.kind == BILLING_REQUEST_INVOICE_KIND
             && existing(db, t, &lookup(BILLING_REQUEST_ADMISSION_KIND))?.is_none()
         {
@@ -848,6 +895,52 @@ fn guard_native_reservation(
 }
 
 pub(crate) fn wallet_apply(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    q: &WalletApplyRequest,
+) -> io::Result<Vec<u8>> {
+    reject_timer_wallet_mutation(&q.ref_id)?;
+    wallet_apply_inner(db, t, q)
+}
+
+fn reject_timer_wallet_mutation(request: &str) -> io::Result<()> {
+    if request.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
+        return Err(err(
+            io::ErrorKind::PermissionDenied,
+            "Timer billing requires its exact evaluation authority",
+        ));
+    }
+    Ok(())
+}
+
+/// Runs inside the same authority transaction as the live timer Worker entry.
+pub(crate) fn apply_model_check_hold(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    payer: &ModelCheckPayer,
+    claim: &EvaluationClaim,
+    terms: &tofu_contracts::direct_model_pricing::DirectModelPriceTerms,
+    at_seconds: u64,
+) -> io::Result<bool> {
+    let refused = || err(io::ErrorKind::InvalidData, "Unexpected timer wallet entry");
+    let [reserve, admission] = payer
+        .wallet_entries(claim, terms, at_seconds)
+        .ok_or_else(refused)?;
+    let apply = |transaction: &mut AuthorityTransaction, entry| -> io::Result<Value> {
+        let entry = serde_json::from_value(entry)?;
+        serde_json::from_slice(&wallet_apply_inner(db, transaction, &entry)?).map_err(Into::into)
+    };
+    let reserved = apply(t, reserve)?;
+    if reserved["insufficient"] == true {
+        return Ok(false);
+    }
+    if reserved["applied"] != true || apply(t, admission)?["applied"] != true {
+        return Err(refused());
+    }
+    Ok(true)
+}
+
+fn wallet_apply_inner(
     db: &AuthorityDatabase,
     t: &mut AuthorityTransaction,
     q: &WalletApplyRequest,
@@ -896,6 +989,151 @@ pub(crate) fn wallet_apply(
     )
 }
 pub(crate) fn wallet_settle(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    q: &WalletSettleRequest,
+) -> io::Result<Vec<u8>> {
+    if q.ref_id.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
+        let release =
+            find_timer_ledger(db, t, &q.user_id, "reserve_release", "reserve", &q.ref_id)?;
+        let debit = find_timer_ledger(db, t, &q.user_id, "debit", "task", &q.ref_id)?;
+        let reserved = i64::try_from(q.reserved_micro).ok();
+        let actual = i64::try_from(q.actual_micro)
+            .ok()
+            .and_then(i64::checked_neg);
+        if reserved.is_none()
+            || actual.is_none()
+            || release["amount_micro"].as_i64() != reserved
+            || debit["amount_micro"].as_i64() != actual
+        {
+            reject_timer_wallet_mutation(&q.ref_id)?;
+        }
+        return encode(
+            &json!({"applied":false,"wallet":wallet_value(&read_wallet(db,t,&q.user_id)?)}),
+        );
+    }
+    wallet_settle_inner(db, t, q)
+}
+
+fn find_timer_ledger(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    wallet: &str,
+    kind: &str,
+    reference_type: &str,
+    request: &str,
+) -> io::Result<Value> {
+    ledger_find(db, t, wallet, kind, reference_type, request)?
+        .map(|raw| serde_json::from_slice(&raw).map_err(Into::into))
+        .transpose()
+        .map(|entry| entry.unwrap_or(Value::Null))
+}
+
+pub(crate) fn timer_model_transport_hold(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    payer: &ModelCheckPayer,
+    claim: &EvaluationClaim,
+) -> io::Result<tofu_contracts::timer_management::ModelTransportHold> {
+    let reserve = find_timer_ledger(
+        db,
+        t,
+        &payer.wallet,
+        "reserve",
+        "reserve",
+        &payer.request_id,
+    )?;
+    let admission = find_timer_ledger(
+        db,
+        t,
+        &payer.wallet,
+        "request_admission",
+        "reserve",
+        &payer.request_id,
+    )?;
+    payer
+        .transport_hold(claim, &reserve, &admission)
+        .ok_or_else(|| {
+            err(
+                io::ErrorKind::PermissionDenied,
+                "Timer transport differs from its paid admission",
+            )
+        })
+}
+
+/// Called only inside the timer transaction that verified the provider evidence.
+pub(crate) fn settle_model_check(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    payer: &ModelCheckPayer,
+    proof: &Value,
+    at_seconds: u64,
+) -> io::Result<()> {
+    let invalid = || {
+        err(
+            io::ErrorKind::InvalidData,
+            "Timer invoice differs from its ledger evidence",
+        )
+    };
+    let held = proof["reserved_micro"].as_i64().ok_or_else(invalid)?;
+    let cost = proof["cost_micro"].as_i64().ok_or_else(invalid)?;
+    let invoice = WalletApplyRequest {
+        user_id: payer.wallet.clone(),
+        ref_id: payer.request_id.clone(),
+        kind: BILLING_REQUEST_INVOICE_KIND.into(),
+        ref_type: "reserve".into(),
+        amount_micro: 0,
+        note: proof.to_string(),
+        ledger_id: format!("{}:invoice", payer.request_id),
+        occurred_at: at_seconds,
+        allow_negative: true,
+    };
+    let settled = WalletSettleRequest {
+        user_id: payer.wallet.clone(),
+        ref_id: payer.request_id.clone(),
+        reserved_micro: u64::try_from(held)
+            .map_err(|_| err(io::ErrorKind::InvalidData, "Invalid timer hold"))?,
+        actual_micro: u64::try_from(cost).map_err(|_| invalid())?,
+        note: "Timer request invoice".into(),
+        release_id: format!("{}:release", payer.request_id),
+        debit_id: format!("{}:debit", payer.request_id),
+        occurred_at: at_seconds,
+    };
+    let existing = find_timer_ledger(
+        db,
+        t,
+        &payer.wallet,
+        BILLING_REQUEST_INVOICE_KIND,
+        "reserve",
+        &payer.request_id,
+    )?;
+    let entry = if existing.is_null() {
+        let applied: Value = serde_json::from_slice(&wallet_apply_inner(db, t, &invoice)?)?;
+        applied["entry"].clone()
+    } else {
+        existing
+    };
+    let recorded: Value = serde_json::from_str(entry["note"].as_str().ok_or_else(invalid)?)?;
+    if &recorded != proof {
+        return Err(invalid());
+    }
+    wallet_settle_inner(db, t, &settled)?;
+    let release = find_timer_ledger(
+        db,
+        t,
+        &payer.wallet,
+        "reserve_release",
+        "reserve",
+        &payer.request_id,
+    )?;
+    let debit = find_timer_ledger(db, t, &payer.wallet, "debit", "task", &payer.request_id)?;
+    if release["amount_micro"] != held || debit["amount_micro"] != -cost {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn wallet_settle_inner(
     db: &AuthorityDatabase,
     t: &mut AuthorityTransaction,
     q: &WalletSettleRequest,
@@ -955,8 +1193,13 @@ pub(crate) fn wallet_settle(
     encode(&json!({"applied":true,"wallet":wallet_value(&w)}))
 }
 
-fn payment_value(payment: &Payment) -> Value {
-    serde_json::to_value(payment).unwrap()
+fn payment_value(payment: &Payment) -> io::Result<Value> {
+    serde_json::to_value(payment).map_err(|_| {
+        err(
+            io::ErrorKind::InvalidData,
+            "billing payment encoding failed",
+        )
+    })
 }
 
 fn read_payment(
@@ -1103,7 +1346,7 @@ pub(crate) fn payment_find(
         ));
     }
     read_payment_claim(db, t, provider, provider_id)?
-        .map(|payment| encode(&payment_value(&payment)))
+        .map(|payment| encode(&payment_value(&payment)?))
         .transpose()
 }
 
@@ -1124,7 +1367,7 @@ pub(crate) fn payment_record(
     }
     if !provider_id.is_empty() {
         if let Some(payment) = read_payment_claim(db, t, provider, provider_id)? {
-            return encode(&json!({"created":false,"payment":payment_value(&payment)}));
+            return encode(&json!({"created":false,"payment":payment_value(&payment)?}));
         }
     }
     let payload: Value = decode(payload_json, "billing payment payload malformed")?;
@@ -1152,7 +1395,7 @@ pub(crate) fn payment_record(
                 )
             })?;
             if existing.user_id == user_id && existing.provider == provider {
-                return encode(&json!({"created":false,"payment":payment_value(&existing)}));
+                return encode(&json!({"created":false,"payment":payment_value(&existing)?}));
             }
         }
         return Err(err(
@@ -1200,7 +1443,7 @@ pub(crate) fn payment_record(
     db.entity_put(
         t,
         payment_id_claim_key(t, &payment.id)?,
-        serde_json::to_vec(&id_claim).unwrap(),
+        encode_record(&id_claim, "billing payment ID claim encoding failed")?,
     )?;
     if !provider_id.is_empty() {
         let provider_claim = PaymentClaim {
@@ -1210,7 +1453,10 @@ pub(crate) fn payment_record(
         db.entity_put(
             t,
             payment_provider_claim_key(t, provider, provider_id)?,
-            serde_json::to_vec(&provider_claim).unwrap(),
+            encode_record(
+                &provider_claim,
+                "billing payment provider claim encoding failed",
+            )?,
         )?;
     }
     db.entity_put(
@@ -1218,8 +1464,12 @@ pub(crate) fn payment_record(
         payment_created_key(t, &payment)?,
         payment.id.as_bytes().to_vec(),
     )?;
-    db.entity_put(t, count_key, serde_json::to_vec(&(count + 1)).unwrap())?;
-    encode(&json!({"created":true,"payment":payment_value(&payment)}))
+    db.entity_put(
+        t,
+        count_key,
+        encode_record(&(count + 1), "billing payment count encoding failed")?,
+    )?;
+    encode(&json!({"created":true,"payment":payment_value(&payment)?}))
 }
 
 pub(crate) fn payment_bind(
@@ -1278,7 +1528,7 @@ pub(crate) fn payment_bind(
             ));
         }
         if payment.provider_id == provider_id {
-            return encode(&json!({"accepted":true,"payment":payment_value(&payment)}));
+            return encode(&json!({"accepted":true,"payment":payment_value(&payment)?}));
         }
         let legacy_checkout = provider == "stripe"
             && payment.status == "pending"
@@ -1312,9 +1562,9 @@ pub(crate) fn payment_bind(
     db.entity_put(
         t,
         payment_provider_claim_key(t, &provider, &provider_id)?,
-        serde_json::to_vec(&claim).unwrap(),
+        encode_record(&claim, "billing payment provider claim encoding failed")?,
     )?;
-    encode(&json!({"accepted":true,"payment":payment_value(&payment)}))
+    encode(&json!({"accepted":true,"payment":payment_value(&payment)?}))
 }
 
 pub(crate) fn payment_settle(
@@ -1335,7 +1585,7 @@ pub(crate) fn payment_settle(
         return encode(&json!({"found":false,"settled":false,"payment":null}));
     };
     if payment.status == "settled" {
-        return encode(&json!({"found":true,"settled":false,"payment":payment_value(&payment)}));
+        return encode(&json!({"found":true,"settled":false,"payment":payment_value(&payment)?}));
     }
     if payment.provider_id.is_empty() || payment.status != "pending" {
         return Err(err(
@@ -1390,7 +1640,7 @@ pub(crate) fn payment_settle(
     payment.status = "settled".into();
     payment.settled_at = settled_at;
     write_payment(db, t, &payment, None, physical_updated_at_ms)?;
-    encode(&json!({"found":true,"settled":true,"payment":payment_value(&payment)}))
+    encode(&json!({"found":true,"settled":true,"payment":payment_value(&payment)?}))
 }
 
 pub(crate) fn payment_list(
@@ -1456,7 +1706,11 @@ pub(crate) fn payment_list(
                 }
             }
         }
-        let mut next_raw = page.last().unwrap().0.key_bytes().to_vec();
+        let Some((last_key, _)) = page.last() else {
+            ended = true;
+            break;
+        };
+        let mut next_raw = last_key.key_bytes().to_vec();
         next_raw.push(0);
         cursor = key(t, BILLING_PAYMENT_CREATED_INDEX_NAMESPACE, &next_raw)?;
         if page.len() < maximum {
@@ -1469,12 +1723,12 @@ pub(crate) fn payment_list(
             "billing payment filters exceed scan bound",
         ));
     }
-    encode(&Value::Array(
-        rows.into_iter()
-            .skip(request.offset)
-            .map(|payment| payment_value(&payment))
-            .collect(),
-    ))
+    let items = rows
+        .into_iter()
+        .skip(request.offset)
+        .map(|payment| payment_value(&payment))
+        .collect::<io::Result<Vec<_>>>()?;
+    encode(&Value::Array(items))
 }
 
 fn read_redeem_batch(
@@ -1881,7 +2135,11 @@ pub(crate) fn redeem_codes_mint(
         redeem_batch_created_key(t, &batch)?,
         record_id.as_bytes().to_vec(),
     )?;
-    db.entity_put(t, count_key, serde_json::to_vec(&updated_count).unwrap())?;
+    db.entity_put(
+        t,
+        count_key,
+        encode_record(&updated_count, "billing redeem count encoding failed")?,
+    )?;
     encode(&json!({"created":request.codes.len(),"codes":request.codes}))
 }
 
@@ -2077,7 +2335,11 @@ pub(crate) fn redeem_codes_list(
         if !page_complete {
             break;
         }
-        let mut raw = page.last().unwrap().0.key_bytes().to_vec();
+        let Some((last_key, _)) = page.last() else {
+            ended = true;
+            break;
+        };
+        let mut raw = last_key.key_bytes().to_vec();
         raw.push(0);
         cursor = key(t, namespace, &raw)?;
         if page.len() < 1000 {
@@ -2147,7 +2409,10 @@ pub(crate) fn reserve_stale(
                 "user_id":reserve.user_id,"ref_id":reserve.ref_id,"held_micro":reserve.held_micro,
             }));
         }
-        let mut raw = page.last().unwrap().0.key_bytes().to_vec();
+        let Some((last_key, _)) = page.last() else {
+            break;
+        };
+        let mut raw = last_key.key_bytes().to_vec();
         raw.push(0);
         cursor = key(t, BILLING_RESERVE_AGE_INDEX_NAMESPACE, &raw)?;
         if page.len() < maximum {

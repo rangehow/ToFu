@@ -1,4 +1,4 @@
-//! `operations_pkg/_conversation_portable_import.py`: atomic import of passive
+//! `operations_pkg/_conversation_portable_import`: atomic import of passive
 //! portable chat transcripts and their staged/verified original attachments.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -6,7 +6,6 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
-use super::segments::projection_with_stable_segments;
 use super::support::{load, now_ms, prefix_chars};
 use crate::codec::{self, py_eq};
 use crate::error::{fail, internal, OpResult};
@@ -15,6 +14,7 @@ use crate::ops::knowledge::{
     knowledge_document_create, knowledge_document_find_digest, safe_stored_name, validate_document,
 };
 use crate::ops::turns::append_conversation_change;
+use crate::ops::turns::projection_with_stable_segments;
 use crate::params;
 use crate::payload::{integer, required_text, Payload};
 use crate::session::{Session, SqlValue};
@@ -469,7 +469,7 @@ fn value_float_or_zero(map: &Map<String, Value>, key: &str) -> OpResult<f64> {
     }
 }
 
-/// `lib/media_attachments.py::attachment_ref`.
+/// `packages/tofu-core-rs/src/engine/serve/attachment_input.rs`.
 fn attachment_ref(document: &Map<String, Value>, raw_metadata: &Value) -> OpResult<Value> {
     let empty = Map::new();
     let metadata = raw_metadata.as_object().unwrap_or(&empty);

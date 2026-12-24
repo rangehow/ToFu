@@ -1,16 +1,25 @@
 import {
-  featureRegistry,
-  readLiveRuntimeBinding,
-  writeLiveRuntimeBinding,
-} from '../../feature-registry';
+  featureErrorMessage as errorMessage,
+  featureGlobals,
+  translateFeatureOr,
+} from '../feature-context';
+import { activePaperHash, setActivePaperHash } from './report-preferences';
 import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
 import type { PaperSaveScope } from './library';
 import { createButton } from '../../ui/button';
-import { moveRetainedNodeBefore, reconcileRichCardHtml } from '../../conversation/ui/rich-card-reconciliation';
+import { moveRetainedNodeBefore } from '../../conversation/ui/rich-card-reconciliation';
 import { decoratePaperEvidence, destroyPaperEvidence } from './evidence';
+import { clearLitContainer, html, safeLitRender, unsafeHTML } from './lit-render';
 import {
-  paperAttachPush,
+  applyPaperToolRoundEvent,
+  ensurePaperHeadlessSession,
+  paperSessionConversationId,
+  reconcilePaperToolMarkup,
+  type PaperToolRoundLike,
+} from './headless-session';
+import {
+  observePaperTask,
   paperDetachPush,
   paperIngestEvent,
   taskReplayIngestPage,
@@ -21,27 +30,12 @@ import {
   canonicalPaperHash,
   paperSourceRetryRequired,
 } from './source-start';
-import {
-  applyPaperBatchProgress, findPaperToolOccurrence, finishPaperBatchProgress,
-  isPaperBatchProgress, settlePaperToolRound, type PaperToolOccurrence,
-} from './tool-batch-progress';
+import { finishPaperBatchProgress } from './tool-batch-progress';
 
 type JsonObject = Record<string, unknown>;
 type QAStatus = 'running' | 'done' | 'error' | 'aborted';
-const PAPER_QA_SOURCE_MAX_CHARS = 1_000_000;
 
-interface QAToolRound extends JsonObject, PaperToolOccurrence {
-  roundNum?: unknown;
-  toolName?: unknown;
-  status?: string;
-  results?: unknown;
-  _elapsed?: string;
-  toolContent?: unknown;
-  searchDiag?: unknown;
-  engineBreakdown?: unknown;
-  vertical?: unknown;
-  verticals?: unknown;
-}
+type QAToolRound = PaperToolRoundLike;
 
 interface QAMessage extends PaperPushState {
   role: 'user' | 'assistant';
@@ -50,6 +44,7 @@ interface QAMessage extends PaperPushState {
   toolRounds?: QAToolRound[];
   status?: QAStatus;
   _qaTaskId?: string;
+  _qaWake?: () => void;
 }
 
 interface QAPollResponse {
@@ -65,10 +60,13 @@ interface PaperQAApi {
 }
 
 type QAElement = HTMLElement & {
-  _qaCls?: string; _qaSig?: string; _qaMessage?: QAMessage; _qaPaperId?: string;
-  _qaBatchAmbiguous?: boolean; _qaRoundOwners?: QAToolRound[];
+  _qaCls?: string;
+  _qaSig?: string;
+  _qaMessage?: QAMessage;
+  _qaPaperId?: string;
+  _paperBatchAmbiguous?: boolean;
+  _paperRoundOwners?: QAToolRound[];
 };
-type QASlot = HTMLElement & { _paperRoundOwner?: QAToolRound };
 type QAContainer = HTMLElement & { _qaPaperId?: string };
 
 type PaperQAWindow = Window & {
@@ -82,7 +80,6 @@ type PaperQAWindow = Window & {
   _paperQAHistory?: QAMessage[];
   _paperQAStreaming?: boolean;
   _paperQAAbort?: AbortController | null;
-  _paperQAAbortRequested?: boolean;
   _paperParsedText?: string;
   _activePaperId?: string;
   _paperHash?: string;
@@ -108,7 +105,7 @@ type PaperQAWindow = Window & {
 };
 
 function globals(): PaperQAWindow {
-  return featureRegistry as unknown as PaperQAWindow;
+  return featureGlobals<PaperQAWindow>();
 }
 
 function api(): PaperQAApi {
@@ -121,17 +118,8 @@ function stringValue(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
-function activePaperHash(): string {
-  return stringValue(readLiveRuntimeBinding('_paperHash')).trim();
-}
-
-function setActivePaperHash(value: unknown): void {
-  writeLiveRuntimeBinding('_paperHash', stringValue(value));
-}
-
 function translate(key: I18nKey, fallback: string = key): string {
-  const helper = globals().t;
-  return typeof helper === 'function' ? helper(key) : fallback;
+  return translateFeatureOr(key, fallback);
 }
 
 function icon(name: string, size: number): string {
@@ -145,23 +133,13 @@ function history(): QAMessage[] {
   return state._paperQAHistory;
 }
 
-function errorMessage(error: unknown, fallback: string): string {
-  const helper = globals().errorEnvelopeMessage;
-  if (typeof helper === 'function') {
-    const message = helper(error);
-    if (message) return message;
-  }
-  if (error instanceof Error && error.message) return error.message;
-  return stringValue(error) || fallback;
-}
-
 function qaStartIsCurrent(assistant: QAMessage, paperId: string): boolean {
   return String(globals()._activePaperId || '') === paperId
     && assistant.status === 'running'
     && history().includes(assistant);
 }
 
-/** Build one Q&A bubble while preserving the classic rendering contract. */
+/** Build one Q&A bubble while reusing the canonical Turn tool-round & markdown renderers. */
 export function qaMsgInnerHtml(message: QAMessage): string {
   const isUser = message.role === 'user';
   let inner = '';
@@ -186,124 +164,7 @@ export function qaMsgInnerHtml(message: QAMessage): string {
   return inner;
 }
 
-/* An actual batch key is only one fence: it must be unique on both sides and
- * contain a surviving uniquely addressed round. A synthetic S<roundNum> is
- * not a batch identity: it is usable only as a singleton address coupled to
- * that exact surviving object. Missing/repeated identities fail closed. */
-function reconcilePaperQAMessage(root: QAElement, html: string, rounds: QAToolRound[]): void {
-  const template = document.createElement('template');
-  template.innerHTML = html;
-  // roundNum is the producer's task-local address; only a unique numeric
-  // address may refer to an existing projected object. Object identity stops
-  // a replacement with the same address from inheriting the former control.
-  const owners = new Map<string, QAToolRound | undefined>();
-  for (const round of rounds) {
-    if (typeof round.roundNum !== 'number' || !Number.isSafeInteger(round.roundNum) || round.roundNum < 0) continue;
-    const key = String(round.roundNum);
-    owners.set(key, owners.has(key) ? undefined : round);
-  }
-  type Batch = { node: HTMLElement; key: string; slots: QASlot[]; ids: (QAToolRound | undefined)[]; valid: boolean; ambiguous: boolean };
-  const collect = (parent: ParentNode, existing: boolean): Batch[] => {
-    const entries = Array.from(parent.querySelectorAll<HTMLElement>('.ptool-turn'))
-      .map(node => {
-        const slots = Array.from(node.children).filter(child => child.hasAttribute('data-prn')) as QASlot[];
-        return { node, key: node.dataset.llmRound ?? '', slots,
-          ids: slots.map(slot => existing ? slot._paperRoundOwner : owners.get(slot.dataset.prn ?? '')),
-          valid: true, ambiguous: false };
-      });
-    const counts = new Map<QAToolRound | undefined, number>();
-    for (const entry of entries) for (const id of entry.ids) counts.set(id, (counts.get(id) ?? 0) + 1);
-    for (const entry of entries) {
-      const unique = (id: QAToolRound | undefined) => Boolean(id) && counts.get(id) === 1;
-      const synthetic = /(?:^|\|)S(\d+)$/.exec(entry.key);
-      const syntheticSingleton = !synthetic || (entry.slots.length === 1
-        && entry.slots[0].dataset.prn === synthetic[1]);
-      entry.valid = Boolean(entry.key) && !/#\d+$/.test(entry.key)
-        && syntheticSingleton && entry.ids.some(unique);
-      entry.ambiguous = !entry.valid || !entry.ids.every(unique);
-    }
-    return entries;
-  };
-  const old = collect(root, true), next = collect(template.content, false);
-  const protectedKeys = [root, template.content].flatMap(parent =>
-    Array.from(parent.querySelectorAll<HTMLElement>('[data-rich-key]')))
-    .filter(node => !node.hasAttribute('data-paper-batch-keyed') && !node.hasAttribute('data-paper-member-keyed'))
-    .map(node => node.dataset.richKey ?? '');
-  let prefix = 'paper-batch:';
-  while (protectedKeys.some(key => key.startsWith(prefix))) prefix = '_' + prefix;
-  const index = (entries: Batch[]) => {
-    const result = new Map<string, Batch[]>();
-    for (const entry of entries) {
-      const key = entry.key.replace(/#\d+$/, '');
-      const values = result.get(key) ?? [];
-      values.push(entry); result.set(key, values);
-    }
-    return result;
-  };
-  const oldIndex = index(old), nextIndex = index(next);
-  const originalBatchKey = (node: HTMLElement) => node.hasAttribute('data-paper-batch-keyed')
-    ? node.dataset.paperBatchOriginalKey ?? '' : node.dataset.richKey ?? '';
-  root._qaBatchAmbiguous = next.some(entry => entry.ambiguous
-    || (nextIndex.get(entry.key.replace(/#\d+$/, ''))?.length ?? 0) !== 1);
-  for (const [side, entries, ownIndex, otherIndex] of
-    [['old', old, oldIndex, nextIndex], ['new', next, nextIndex, oldIndex]] as const) {
-    for (const entry of entries) {
-      const base = entry.key.replace(/#\d+$/, '');
-      const peers = ownIndex.get(base) ?? [], matches = otherIndex.get(base) ?? [];
-      const match = matches[0];
-      const shared = new Set(match?.ids ?? []);
-      const stable = entry.valid && peers.length === 1 && matches.length === 1 && match.valid
-        && entry.key === match.key && originalBatchKey(entry.node) === originalBatchKey(match.node)
-        && entry.ids.some(id => Boolean(id) && shared.has(id));
-      entry.node.dataset.paperBatchOriginalKey = originalBatchKey(entry.node);
-      entry.node.dataset.richKey = prefix + (stable ? 'stable:' + entry.key : side);
-      entry.node.dataset.paperBatchKeyed = 'true';
-    }
-  }
-  // A surviving sibling justifies retaining the batch, not another slot.
-  // Reuse a member only if the same uniquely addressed object occurs on both
-  // sides; a same-number replacement receives a disjoint reconciliation key.
-  const members = (entries: Batch[]) => {
-    const result = new Map<QAToolRound, QASlot | null>();
-    for (const entry of entries) entry.ids.forEach((id, index) => {
-      if (id) result.set(id, result.has(id) ? null : entry.slots[index]);
-    });
-    return result;
-  };
-  const oldMembers = members(old), nextMembers = members(next);
-  // Keep any presenter-supplied explicit key as an additional identity fence.
-  const originalKey = (slot: QASlot) => slot.hasAttribute('data-paper-member-keyed')
-    ? slot.dataset.paperMemberOriginalKey ?? '' : slot.dataset.richKey ?? '';
-  const memberKeys = new Map<QAToolRound, string>();
-  for (const [id, previous] of oldMembers) {
-    const upcoming = nextMembers.get(id);
-    if (previous && upcoming && previous.dataset.prn === upcoming.dataset.prn
-        && originalKey(previous) === originalKey(upcoming)) {
-      memberKeys.set(id, prefix + 'member:stable:' + memberKeys.size);
-    }
-  }
-  for (const [side, entries] of [['old', old], ['new', next]] as const) {
-    let ordinal = 0;
-    for (const entry of entries) entry.slots.forEach((slot, index) => {
-      const id = entry.ids[index];
-      slot.dataset.paperMemberOriginalKey = originalKey(slot);
-      slot.dataset.richKey = (id && memberKeys.get(id)) || prefix + 'member:' + side + ':' + ordinal++;
-      slot.dataset.paperMemberKeyed = 'true';
-    });
-  }
-  reconcileRichCardHtml(root, template.innerHTML);
-  root.querySelectorAll<HTMLElement>('.ptool-turn').forEach(group => {
-    Array.from(group.children).forEach(child => {
-      if (child.hasAttribute('data-prn')) {
-        const slot = child as QASlot;
-        slot._paperRoundOwner = owners.get(slot.dataset.prn ?? '');
-      }
-    });
-  });
-  root._qaRoundOwners = rounds.slice();
-}
-
-/** Reconcile message nodes in place so streaming only repaints the last bubble. */
+/** Reconcile message nodes in place so streaming only repaints the active bubble. */
 export function renderPaperQA(): void {
   const container = document.getElementById('paperQAMessages') as QAContainer | null;
   if (!container) return;
@@ -311,8 +172,6 @@ export function renderPaperQA(): void {
   const samePaper = container._qaPaperId === paperId;
   const active = container.ownerDocument.activeElement as HTMLElement | null;
   const focusedInside = Boolean(active && container.contains(active));
-  // A document's reader choices cannot migrate into another paper, even when
-  // its messages happen to have identical markup or provider call IDs.
   if (!samePaper && container._qaPaperId !== undefined) container.replaceChildren();
   container._qaPaperId = paperId;
   const restoreFocus = () => {
@@ -334,42 +193,45 @@ export function renderPaperQA(): void {
     if (!container.hasAttribute('tabindex')) container.tabIndex = -1;
     container.focus({ preventScroll: true });
   };
+
   const messages = history();
   if (messages.length === 0) {
-    container.innerHTML = '<div class="paper-qa-empty"><div class="paper-qa-empty-icon">'
-      + `${icon('messageCircle', 32)}</div>`
-      + `<p>${escape(translate('paper.qaEmptyTitle'))}</p>`
-      + `<p class="paper-qa-hint">${escape(translate('paper.qaEmptyHint'))}</p></div>`;
-    const starters = document.createElement('div');
-    starters.className = 'paper-qa-starters';
-    for (const [label, question] of [
+    const starterPairs = [
       ['paper.qaStarterProblem', 'paper.workbenchQuestionProblem'],
       ['paper.qaStarterMethod', 'paper.workbenchQuestionMethod'],
       ['paper.qaStarterEvidence', 'paper.workbenchQuestionEvidence'],
       ['paper.qaStarterLimits', 'paper.workbenchQuestionLimits'],
-    ] as const) {
-      const card = document.createElement('div');
-      card.className = 'paper-qa-starter';
-      const hint = document.createElement('p');
-      hint.textContent = translate(question);
-      card.append(createButton({ label: translate(label), variant: 'secondary',
-        onClick: () => paperAskQuestion(translate(question)),
-      }), hint);
-      starters.append(card);
-    }
-    container.firstElementChild?.append(starters);
+    ] as const;
+    safeLitRender(
+      html`<div class="paper-qa-empty">
+        <div class="paper-qa-empty-icon">${unsafeHTML(icon('messageCircle', 32))}</div>
+        <p>${translate('paper.qaEmptyTitle')}</p>
+        <p class="paper-qa-hint">${translate('paper.qaEmptyHint')}</p>
+        <div class="paper-qa-starters">
+          ${starterPairs.map(([label, question]) => {
+            const btn = createButton({
+              label: translate(label),
+              variant: 'secondary',
+              onClick: () => paperAskQuestion(translate(question)),
+            });
+            return html`<div class="paper-qa-starter">
+              ${btn}
+              <p>${translate(question)}</p>
+            </div>`;
+          })}
+        </div>
+      </div>`,
+      container,
+    );
     restoreFocus();
     return;
   }
 
   const first = container.firstElementChild;
-  if (first && !first.classList.contains('paper-qa-msg')) container.innerHTML = '';
+  if (first && !first.classList.contains('paper-qa-msg')) clearLitContainer(container);
   const nearBottom = container.scrollHeight - container.scrollTop
     - container.clientHeight < 80;
   let changed = false;
-  // Message object identity is local to this paper's history. Index or text is
-  // not an identity: deleting a same-named earlier message must not transfer
-  // its open panel to the next one.
   const existing = new Map<QAMessage, QAElement[]>();
   for (const child of Array.from(container.children) as QAElement[]) {
     if (!child._qaMessage || child._qaPaperId !== paperId) continue;
@@ -396,12 +258,14 @@ export function renderPaperQA(): void {
     }
     const signature = `${globals()._i18nLang ?? ''}:${message.status ?? 'done'}:${inner}`;
     const rounds = message.toolRounds ?? [];
-    const sameRounds = node._qaRoundOwners?.length === rounds.length
-      && rounds.every((round, index) => node!._qaRoundOwners![index] === round);
-    if (node._qaSig !== signature || node._qaBatchAmbiguous || !sameRounds) {
-      reconcilePaperQAMessage(node, inner, rounds);
+    const sameRounds = node._paperRoundOwners?.length === rounds.length
+      && rounds.every((round, idx) => node!._paperRoundOwners![idx] === round);
+    if (node._qaSig !== signature || node._paperBatchAmbiguous || !sameRounds) {
+      reconcilePaperToolMarkup(node, inner, rounds);
       node._qaSig = signature;
-      if (message.role === 'assistant' && (!message.status || message.status === 'done')) decoratePaperEvidence(node);
+      if (message.role === 'assistant' && (!message.status || message.status === 'done')) {
+        decoratePaperEvidence(node);
+      }
       changed = true;
     }
   });
@@ -414,45 +278,24 @@ export function renderPaperQA(): void {
 }
 
 const activeMessages = new Set<QAMessage>();
+let pendingSendTimer: number | null = null;
 
-/** Fold a task event into the current assistant message. */
+function scheduleSendQuestion(): void {
+  if (pendingSendTimer != null) window.clearTimeout(pendingSendTimer);
+  pendingSendTimer = window.setTimeout(() => {
+    pendingSendTimer = null;
+    void sendPaperQuestion();
+  }, 100);
+}
+
+/** Fold a task event into the current assistant message using the shared Paper tool reducer. */
 export function applyQAEvent(
   assistant: QAMessage,
   event: PaperPushEvent,
 ): boolean {
   const rounds = assistant.toolRounds ??= [];
-  if (event.type === 'tool_start') {
-    rounds.push({
-      roundNum: event.roundNum,
-      toolName: event.toolName,
-      query: event.query,
-      toolCallId: event.toolCallId,
-      toolArgs: event.toolArgs,
-      attentionKind: event.attentionKind,
-      parentToolCallId: event.parentToolCallId,
-      status: 'searching',
-      results: null,
-    });
-    return true;
-  }
-  if (event.type === 'tool_done') {
-    const round = findPaperToolOccurrence(rounds, event);
-    if (round && round.status === 'searching') {
-      settlePaperToolRound(round, event);
-      if (event.elapsed != null) round._elapsed = `${String(event.elapsed)}s`;
-      if (event.toolContent) round.toolContent = event.toolContent;
-      if (event.results) round.results = event.results;
-      if (event.searchDiag) round.searchDiag = event.searchDiag;
-      if (event.engineBreakdown) round.engineBreakdown = event.engineBreakdown;
-      if (event.vertical) round.vertical = event.vertical;
-      if (event.verticals) round.verticals = event.verticals;
-    }
-    return true;
-  }
-  if (event.type === 'tool_progress') {
-    if (!isPaperBatchProgress(event)) return false;
-    const round = findPaperToolOccurrence(rounds, event);
-    return round ? applyPaperBatchProgress(round, event) : false;
+  if (event.type === 'tool_start' || event.type === 'tool_done' || event.type === 'tool_progress') {
+    return applyPaperToolRoundEvent(rounds, event);
   }
   if (event.type === 'delta') {
     assistant.content += stringValue(event.delta);
@@ -465,96 +308,109 @@ export function applyQAEvent(
   return false;
 }
 
-/** Poll remains the availability floor; push and poll share one sequence gate. */
+/** Observe a headless Paper QA task via canonical push-first transport + Conversation Sync v3 wake. */
 export async function pollQATask(
   taskId: string,
   assistant: QAMessage,
   startPaperId: string,
 ): Promise<void> {
-  let cursor = 0;
-  const state = globals();
   assistant._qaTaskId = taskId;
   activeMessages.add(assistant);
-  paperAttachPush(assistant, taskId, {
-    isCurrent: () => startPaperId === globals()._activePaperId,
-    onEvent(event) {
-      let dirty = Boolean(paperIngestEvent(
-        assistant,
-        event,
-        (_current, accepted) => applyQAEvent(assistant, accepted),
-      ));
-      if (event.type === 'done') {
-        assistant.status = 'done';
-        assistant.toolRounds?.forEach(finishPaperBatchProgress);
-        if (event.answer) assistant.content = stringValue(event.answer);
-        dirty = true;
-      } else if (event.type === 'error') {
-        assistant.status = 'error';
-        assistant.toolRounds?.forEach(finishPaperBatchProgress);
-        dirty = true;
-      }
-      if (dirty) renderPaperQA();
-    },
-  });
+  const convId = paperSessionConversationId(activePaperHash() || startPaperId);
 
   try {
-    while (true) {
-      if (state._paperQAAbortRequested) {
-        state._paperQAAbortRequested = false;
-        break;
-      }
-      const response = await api().qaPoll(taskId, cursor);
-      if (!response?.ok) {
-        if (response?.status === 404) {
+    await observePaperTask<QAMessage, JsonObject>({
+      channel: 'paper',
+      taskId,
+      conversationId: convId || undefined,
+      state: assistant,
+      fallbackIntervalMs: 700,
+      isCurrent: () => activeMessages.has(assistant),
+      registerWake: (wake) => {
+        assistant._qaWake = wake;
+      },
+      readPage: (id, cursor) => api().qaPoll(id, cursor),
+      onPushEvent(event) {
+        if (startPaperId !== globals()._activePaperId) return;
+        let dirty = Boolean(paperIngestEvent(
+          assistant,
+          event,
+          (_current, accepted) => applyQAEvent(assistant, accepted),
+        ));
+        if (event.type === 'done') {
+          assistant.status = 'done';
+          assistant.toolRounds?.forEach(finishPaperBatchProgress);
+          const resultObj = event.result && typeof event.result === 'object'
+            ? event.result as JsonObject : null;
+          const answer = stringValue(event.answer || resultObj?.content || resultObj?.text);
+          if (answer) assistant.content = answer;
+          dirty = true;
+        } else if (event.type === 'error') {
           assistant.status = 'error';
-          assistant.content ||= translate('paper.qaExpired', 'Q&A task expired.');
-          break;
+          assistant.toolRounds?.forEach(finishPaperBatchProgress);
+          dirty = true;
         }
-        throw new Error(`HTTP ${response?.status ?? '?'}`);
-      }
-      const data = await response.json();
-      if (data.ok === false) throw new Error(stringValue(data.error) || 'Poll failed');
-      const replay = taskReplayIngestPage(
-        assistant,
-        data,
-        (_current, event) => applyQAEvent(assistant, event),
-        cursor,
-      );
-      cursor = replay.nextCursor;
-      if (data.status === 'done') {
-        assistant.status = 'done';
-        assistant.toolRounds?.forEach(finishPaperBatchProgress);
-        if (data.answer) assistant.content = stringValue(data.answer);
-        if (startPaperId === globals()._activePaperId) renderPaperQA();
-        break;
-      }
-      if (data.status === 'error') {
+        if (dirty) renderPaperQA();
+      },
+      onNotFound() {
         assistant.status = 'error';
-        assistant.toolRounds?.forEach(finishPaperBatchProgress);
-        assistant.content += '\n\n' + icon('alertTriangle', 14) + ' '
-          + `${translate('paper.qaError', 'Error')}: `
-          + errorMessage(data.error, 'Error');
+        assistant.content ||= translate('paper.qaExpired', 'Q&A task expired.');
         if (startPaperId === globals()._activePaperId) renderPaperQA();
-        break;
-      }
-      if (startPaperId === globals()._activePaperId) renderPaperQA();
-      await new Promise<void>((resolve) => { window.setTimeout(resolve, 700); });
-    }
+      },
+      onPage(data, cursor) {
+        if (data.ok === false) throw new Error(stringValue(data.error) || 'Poll failed');
+        const replay = taskReplayIngestPage(
+          assistant,
+          data,
+          (_current, event) => applyQAEvent(assistant, event),
+          cursor,
+        );
+        if (data.status === 'done') {
+          assistant.status = 'done';
+          assistant.toolRounds?.forEach(finishPaperBatchProgress);
+          const resultObj = data.result && typeof data.result === 'object'
+            ? data.result as JsonObject : null;
+          const answer = stringValue(data.answer || resultObj?.content || resultObj?.text);
+          if (answer) assistant.content = answer;
+          if (startPaperId === globals()._activePaperId) renderPaperQA();
+          return { nextCursor: replay.nextCursor, settled: true };
+        }
+        if (data.status === 'error') {
+          assistant.status = 'error';
+          assistant.toolRounds?.forEach(finishPaperBatchProgress);
+          assistant.content += '\n\n' + icon('alertTriangle', 14) + ' '
+            + `${translate('paper.qaError', 'Error')}: `
+            + errorMessage(data.error, 'Error');
+          if (startPaperId === globals()._activePaperId) renderPaperQA();
+          return { nextCursor: replay.nextCursor, settled: true };
+        }
+        if (data.status === 'aborted') {
+          assistant.status = 'aborted';
+          assistant.toolRounds?.forEach(finishPaperBatchProgress);
+          if (startPaperId === globals()._activePaperId) renderPaperQA();
+          return { nextCursor: replay.nextCursor, settled: true };
+        }
+        if (startPaperId === globals()._activePaperId) renderPaperQA();
+        return { nextCursor: replay.nextCursor, settled: false };
+      },
+    });
   } finally {
-    paperDetachPush(assistant);
+    assistant._qaWake = undefined;
     activeMessages.delete(assistant);
   }
 }
 
-/** Start a paper-grounded question through hash-first source resolution. */
+/** Start a paper-grounded question bound to the headless Paper Session. */
 export async function sendPaperQuestion(): Promise<void> {
   const input = document.getElementById('paperQAInput') as HTMLTextAreaElement | null;
   const question = input?.value.trim() ?? '';
   const state = globals();
   if (!question || state._paperQAStreaming) return;
+  const messages = history();
   const paperHash = canonicalPaperHash(activePaperHash());
   if (!paperHash && !state._paperParsedText) {
     const available = await state._ensurePaperText?.();
+    if (messages !== history() || state._paperQAStreaming) return;
     if (!available) {
       state.debugLog?.(
         'No paper text available — PDF may be scanned or parsing failed',
@@ -565,15 +421,17 @@ export async function sendPaperQuestion(): Promise<void> {
   }
   let paperText = stringValue(state._paperParsedText);
 
-  const messages = history();
   const recent = messages.slice(-10).map((message) => ({
     role: message.role,
     content: message.content,
   }));
   messages.push({ role: 'user', content: question, timestamp: Date.now() });
   const assistant: QAMessage = {
-    role: 'assistant', content: '', timestamp: Date.now(),
-    toolRounds: [], status: 'running',
+    role: 'assistant',
+    content: '',
+    timestamp: Date.now(),
+    toolRounds: [],
+    status: 'running',
   };
   messages.push(assistant);
   if (input) input.value = '';
@@ -581,6 +439,7 @@ export async function sendPaperQuestion(): Promise<void> {
   renderPaperQA();
 
   const startPaperId = state._activePaperId || '';
+  const conversationId = ensurePaperHeadlessSession(paperHash || startPaperId);
   try {
     const startBody: JsonObject = {
       question,
@@ -588,6 +447,7 @@ export async function sendPaperQuestion(): Promise<void> {
       history: recent,
       model: state._paperReportModel || undefined,
       title: state._paperFileName || '',
+      ...(conversationId ? { conversation_id: conversationId } : {}),
     };
     if (paperHash) startBody.paper_hash = paperHash;
     else startBody.paper_text = paperText;
@@ -613,7 +473,7 @@ export async function sendPaperQuestion(): Promise<void> {
       );
       data = await api().qaStart({
         ...startBody,
-        paper_text: paperText.slice(0, PAPER_QA_SOURCE_MAX_CHARS),
+        paper_text: paperText,
       });
     }
     const taskId = stringValue(data.task_id);
@@ -630,16 +490,19 @@ export async function sendPaperQuestion(): Promise<void> {
     }
     await pollQATask(taskId, assistant, startPaperId);
   } catch (error: unknown) {
+    if (messages !== history()) return;
     assistant.status = 'error';
     assistant.content += '\n\n' + icon('alertTriangle', 14) + ' '
       + `${translate('paper.qaError', 'Error')}: `
-      + errorMessage(error, 'Q&A failed');
+      + errorMessage(error, translate('paper.qaFailed', 'Q&A failed'));
     renderPaperQA();
     console.warn('[Paper:QA] failed:', error);
   } finally {
-    state._paperQAStreaming = false;
-    state._paperQAAbort = null;
-    state._saveActivePaperState?.('qa');
+    if (messages === history()) {
+      state._paperQAStreaming = false;
+      state._paperQAAbort = null;
+      state._saveActivePaperState?.('qa');
+    }
   }
 }
 
@@ -654,7 +517,7 @@ export function paperAskQuestion(value: string): void {
   if (!input) return;
   input.value = text;
   input.focus();
-  window.setTimeout(() => { void sendPaperQuestion(); }, 100);
+  scheduleSendQuestion();
 }
 
 export function quotePaperSelection(): void {
@@ -679,17 +542,19 @@ export function askAboutPaperSelection(): void {
   const state = globals();
   if (state._paperActiveTab !== 'qa') state._switchPaperTab?.('qa');
   state._setPaperMobileView?.('reader');
-  input.value = `> ${text.replace(/\n/g, '\n> ')}\n\nExplain this part of the paper.`;
+  input.value = `> ${text.replace(/\n/g, '\n> ')}\n\n${translate('paper.qaExplainSelection', 'Explain this part of the paper.')}`;
   selection.removeAllRanges();
   hidePaperQuoteBar();
-  window.setTimeout(() => { void sendPaperQuestion(); }, 100);
+  scheduleSendQuestion();
+}
+
+function setBarDisplay(bar: HTMLElement | null, display: 'none' | 'flex'): void {
+  if (bar && bar.style.display !== display) bar.style.display = display;
 }
 
 export function hidePaperQuoteBar(): void {
-  const pdfBar = document.getElementById('paperQuoteBtn');
-  const reportBar = document.getElementById('paperReportQuoteBtn');
-  if (pdfBar) pdfBar.style.display = 'none';
-  if (reportBar) reportBar.style.display = 'none';
+  setBarDisplay(document.getElementById('paperQuoteBtn'), 'none');
+  setBarDisplay(document.getElementById('paperReportQuoteBtn'), 'none');
 }
 
 export function handlePaperTextSelection(): void {
@@ -697,17 +562,24 @@ export function handlePaperTextSelection(): void {
   const text = selection?.toString().trim();
   const pdfBar = document.getElementById('paperQuoteBtn');
   const reportBar = document.getElementById('paperReportQuoteBtn');
-  if (reportBar) reportBar.style.display = 'none';
-  if (pdfBar) pdfBar.style.display = 'none';
-  if (!selection || !text || text.length < 3 || selection.rangeCount === 0) return;
+  if (!selection || !text || text.length < 3 || selection.rangeCount === 0) {
+    setBarDisplay(reportBar, 'none');
+    setBarDisplay(pdfBar, 'none');
+    return;
+  }
 
   const viewer = document.getElementById('paperPdfViewer');
   if (pdfBar && viewer?.contains(selection.anchorNode) && viewer.contains(selection.focusNode)) {
-    const rect = selection.getRangeAt(0).getBoundingClientRect();
     const left = document.querySelector<HTMLElement>('.paper-left');
-    if (!left) return;
+    if (!left) {
+      setBarDisplay(reportBar, 'none');
+      setBarDisplay(pdfBar, 'none');
+      return;
+    }
+    const rect = selection.getRangeAt(0).getBoundingClientRect();
     const bounds = left.getBoundingClientRect();
-    pdfBar.style.display = 'flex';
+    setBarDisplay(reportBar, 'none');
+    setBarDisplay(pdfBar, 'flex');
     pdfBar.style.top = `${rect.top - bounds.top - 40}px`;
     pdfBar.style.left = `${Math.max(
       4, rect.left - bounds.left + rect.width / 2 - 80,
@@ -718,30 +590,49 @@ export function handlePaperTextSelection(): void {
   const report = [...document.querySelectorAll('.paper-report-article')]
     .find(article => article.contains(selection.anchorNode) && article.contains(selection.focusNode));
   if (reportBar && report) {
-    const rect = selection.getRangeAt(0).getBoundingClientRect();
     const right = document.querySelector<HTMLElement>('.paper-right');
-    if (!right) return;
+    if (!right) {
+      setBarDisplay(reportBar, 'none');
+      setBarDisplay(pdfBar, 'none');
+      return;
+    }
+    const rect = selection.getRangeAt(0).getBoundingClientRect();
     const bounds = right.getBoundingClientRect();
-    reportBar.style.display = 'flex';
+    const rightWidth = right.clientWidth;
+    setBarDisplay(pdfBar, 'none');
+    setBarDisplay(reportBar, 'flex');
+    const barWidth = reportBar.offsetWidth;
     reportBar.style.top = `${Math.max(4, rect.top - bounds.top - 40)}px`;
-    reportBar.style.left = `${Math.min(Math.max(4, right.clientWidth - reportBar.offsetWidth - 4), Math.max(
+    reportBar.style.left = `${Math.min(Math.max(4, rightWidth - barWidth - 4), Math.max(
       4, rect.left - bounds.left + rect.width / 2 - 80,
     ))}px`;
+    return;
   }
+
+  setBarDisplay(reportBar, 'none');
+  setBarDisplay(pdfBar, 'none');
 }
 
 export function destroyPaperQA(): void {
   destroyPaperEvidence();
+  if (pendingSendTimer != null) {
+    window.clearTimeout(pendingSendTimer);
+    pendingSendTimer = null;
+  }
   const state = globals();
-  state._paperQAAbortRequested = activeMessages.size > 0;
-  activeMessages.forEach((message) => {
+  const snapshot = [...activeMessages];
+  activeMessages.clear();
+  state._paperQAAbort?.abort();
+  state._paperQAAbort = null;
+  state._paperQAStreaming = false;
+  for (const message of snapshot) {
     paperDetachPush(message);
+    message._qaWake?.();
     const taskId = message._qaTaskId;
     if (taskId && state.Api?.paper?.qaAbort) {
       void state.Api.paper.qaAbort(taskId).catch(() => undefined);
     }
-  });
-  activeMessages.clear();
+  }
 }
 
 export function installPaperQAGlobals(): void {

@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn an_unknown_model_or_protocol_is_refused() {
         let inventory = fixture_inventory();
-        let request = ModelCallRequest {
+        let mut request = ModelCallRequest {
             location: ModelLocation {
                 connection_id: "conn-1".into(),
                 node_id: NodeId::parse("model-server").unwrap(),
@@ -283,7 +283,15 @@ mod tests {
             model: "not-offered".into(),
             protocol: "openai".into(),
         };
-        assert!(request.validate(&inventory).is_err());
+        let model_err = request.validate(&inventory).unwrap_err();
+        assert_eq!(model_err.code, codes::INVALID);
+        assert!(model_err.message.contains("not-offered"));
+
+        request.model = "qwen".into();
+        request.protocol = "grpc".into();
+        let proto_err = request.validate(&inventory).unwrap_err();
+        assert_eq!(proto_err.code, codes::INVALID);
+        assert!(proto_err.message.contains("grpc"));
     }
 
     #[test]

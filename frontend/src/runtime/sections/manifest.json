@@ -21,6 +21,12 @@
      "bindings": [
       "escapeHtml"
      ]
+    },
+    {
+     "source": "frontend/src/application-shell/template-mount.ts",
+     "bindings": [
+      "ensureTemplateMounted"
+     ]
     }
    ],
    "registryImports": [],
@@ -242,120 +248,6 @@
    "runtimeBindings": []
   },
   {
-   "name": "image-generation",
-   "output": "frontend/src/runtime/image-generation-runtime.generated.js",
-   "moduleImports": [
-    {
-     "source": "frontend/src/features/image/composer-constraints.ts",
-     "bindings": [
-      "supportedImageComposerOptions"
-     ]
-    },
-    {
-     "source": "frontend/src/html-safety.ts",
-     "bindings": [
-      "escapeHtml"
-     ]
-    }
-   ],
-   "registryImports": [],
-   "runtimeServices": [
-    {
-     "name": "Api",
-     "kind": "object"
-    },
-    {
-     "name": "Icon",
-     "kind": "function"
-    },
-    {
-     "name": "ImageGenerationComposerState",
-     "kind": "object"
-    },
-    {
-     "name": "_applyImageGenUI",
-     "kind": "function"
-    },
-    {
-     "name": "_buildConvSettings",
-     "kind": "function"
-    },
-    {
-     "name": "_brandSvg",
-     "kind": "function"
-    },
-    {
-     "name": "_detectBrand",
-     "kind": "function"
-    },
-    {
-     "name": "_modelBrand",
-     "kind": "function"
-    },
-    {
-     "name": "_modelShortName",
-     "kind": "function"
-    },
-    {
-     "name": "_scheduleReflow",
-     "kind": "function"
-    },
-    {
-     "name": "_waitForImageProcessing",
-     "kind": "function"
-    },
-    {
-     "name": "apiUrl",
-     "kind": "function"
-    },
-    {
-     "name": "captureActiveConversationSettings",
-     "kind": "function"
-    },
-    {
-     "name": "debugLog",
-     "kind": "function"
-    },
-    {
-     "name": "getActiveConv",
-     "kind": "function"
-    },
-    {
-     "name": "renderConversationList",
-     "kind": "function"
-    },
-    {
-     "name": "renderImagePreviews",
-     "kind": "function"
-    },
-    {
-     "name": "scrollToBottom",
-     "kind": "function"
-    },
-    {
-     "name": "updateSubmenuCounts",
-     "kind": "function"
-    }
-   ],
-   "sections": [
-    {
-     "source": "image-gen.js",
-     "path": "image-gen.js"
-    },
-    {
-     "source": "image-gen-batch.js",
-     "path": "image-gen-batch.js"
-    }
-   ],
-   "runtimeExports": [
-    "_igCancelGeneration",
-    "_igRetryGenerationTurn",
-    "_igUpdateGenButton",
-    "_loadIgModels"
-   ],
-   "runtimeBindings": []
-  },
-  {
    "name": "myday-presenters",
    "output": "frontend/src/runtime/myday-presenters.generated.js",
    "moduleImports": [
@@ -464,6 +356,12 @@
      "bindings": [
       "createWorkspaceRail"
      ]
+    },
+    {
+     "source": "frontend/src/application-shell/template-mount.ts",
+     "bindings": [
+      "ensureTemplateMounted"
+     ]
     }
    ],
    "registryImports": [],
@@ -540,7 +438,9 @@
     }
    ],
    "runtimeExports": [
-    "ProjectModalPresentation"
+    "ProjectModalPresentation",
+    "_addDropDirAsRoot",
+    "browseDirectory"
    ],
    "runtimeBindings": []
   },
@@ -604,7 +504,8 @@
      "bindings": [
       "renderInspectorLoading",
       "renderInspectorFailure",
-      "renderInspectorBack"
+      "renderInspectorBack",
+      "renderInspectorMetadataPane"
      ]
     },
     {
@@ -672,6 +573,12 @@
      "source": "frontend/src/ui/index.ts",
      "bindings": [
       "DISCLOSURE_CHEVRON_SVG"
+     ]
+    },
+    {
+     "source": "frontend/src/application-shell/template-mount.ts",
+     "bindings": [
+      "ensureTemplateMounted"
      ]
     }
    ],
@@ -808,7 +715,17 @@
       "restartPhaseLabel",
       "restartPhaseProgress",
       "restartBindProgress",
-      "restartWaitNotice"
+      "restartPreparationProgress",
+      "restartDrainProgress",
+      "restartWaitNotice",
+      "parseRestartManagerProgress",
+      "restartManagerStageProgress"
+     ]
+    },
+    {
+     "source": "frontend/src/application-shell/template-mount.ts",
+     "bindings": [
+      "ensureTemplateMounted"
      ]
     }
    ],
@@ -877,10 +794,6 @@
    ],
    "sections": [
     {
-     "source": "optimizer.js",
-     "path": "optimizer.js"
-    },
-    {
      "source": "update.js",
      "path": "update.js"
     },
@@ -890,10 +803,9 @@
     }
    ],
    "runtimeExports": [
-    "_refreshOptimizerPanel",
     "_refreshTimerPanel",
     "_renderSettingsUpdatePill",
-    "toggleOptimizerPanel"
+    "toggleTimerPanel"
    ],
    "runtimeBindings": []
   },
@@ -1317,7 +1229,6 @@
     "_applyDebugModeVisibility",
     "_applyTradingVisibility",
     "_collectCostExperimentConfig",
-    "_collectFeishuConfig",
     "_collectMtProviderConfig",
     "_collectProxyBypassDomains",
     "_collectProxyPool",
@@ -1325,8 +1236,8 @@
     "_loadOAuthStatus",
     "_oauthConsumeReset",
     "_oauthLogin",
+    "_oauthRefreshQuota",
     "_populateAdvancedTab",
-    "_populateFeishuTab",
     "_populateMcpTab",
     "_populateMtProviderSection",
     "_populateNetworkTab",
@@ -2048,7 +1959,8 @@
     {
      "source": "frontend/src/i18n/index.ts",
      "bindings": [
-      "t"
+      "t",
+      "_i18nLang"
      ]
     },
     {
@@ -2081,22 +1993,6 @@
      "kind": "function"
     },
     {
-     "name": "_cacheBreakReason",
-     "kind": "function"
-    },
-    {
-     "name": "_cacheBreakState",
-     "kind": "function"
-    },
-    {
-     "name": "_cacheBreakCulprits",
-     "kind": "function"
-    },
-    {
-     "name": "_CP_KEY_SVG",
-     "kind": "value"
-    },
-    {
      "name": "_CP_WARN_SVG",
      "kind": "value"
     }
@@ -2108,7 +2004,8 @@
     }
    ],
    "runtimeExports": [
-    "_toggleCostPopover"
+    "_toggleCostPopover",
+    "_cacheBreakReason"
    ],
    "runtimeBindings": []
   },
@@ -2195,6 +2092,13 @@
      "bindings": [
       "escapeHtml"
      ]
+    },
+    {
+     "source": "frontend/src/attachment-preview-lifecycle.ts",
+     "bindings": [
+      "showAttachmentPreview",
+      "closeAttachmentPreview"
+     ]
     }
    ],
    "registryImports": [],
@@ -2254,20 +2158,16 @@
     {
      "name": "onProjectAttached",
      "kind": "function"
-    },
-    {
-     "name": "openImagePreview",
-     "kind": "function"
-    },
-    {
-     "name": "openTextPreview",
-     "kind": "function"
     }
    ],
    "sections": [
     {
      "source": "upload.js",
      "path": "upload.js"
+    },
+    {
+     "source": "upload_preview.js",
+     "path": "upload_preview.js"
     }
    ],
    "runtimeExports": [
@@ -2281,6 +2181,7 @@
     "handleDocUpload",
     "_routeComposerFile",
     "processImageFile",
+    "_ensureOwnedImageAttachment",
     "openVideoUrl",
     "removeImage",
     "removePdfText",
@@ -2291,8 +2192,1141 @@
     "_waitForPendingVideos",
     "_archivePayloadForSend",
     "_documentPayloadForSend",
-    "_videoPayloadForSend"
+    "_videoPayloadForSend",
+    "previewPendingImage",
+    "previewPendingPdfText",
+    "openImagePreview",
+    "openTextPreview",
+    "closePreview"
    ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "mobile-panels",
+   "output": "frontend/src/runtime/mobile-panels-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/features/orchestration/flow-picker.ts",
+     "bindings": [
+      "orchestrationFlowPickerIcon",
+      "projectOrchestrationFlowPickerItems",
+      "renderOrchestrationFlowCatalogNotice",
+      "wireOrchestrationFlowPicker"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "closeMobileSheet",
+     "kind": "function"
+    },
+    {
+     "name": "openOrchestrationFromAgentMode",
+     "kind": "function"
+    },
+    {
+     "name": "_orchestrationFlowCatalog",
+     "kind": "object"
+    },
+    {
+     "name": "setActiveFlow",
+     "kind": "function"
+    },
+    {
+     "name": "updateMobileSheet",
+     "kind": "function"
+    },
+    {
+     "name": "activeFlow",
+     "kind": "value"
+    },
+    {
+     "name": "toggleSidebar",
+     "kind": "function"
+    },
+    {
+     "name": "isMobileViewport",
+     "kind": "function"
+    },
+    {
+     "name": "isDrawerViewport",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "mobile_panels.js",
+     "path": "mobile_panels.js"
+    },
+    {
+     "source": "main/mobile_gestures.js",
+     "path": "main/mobile_gestures.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "swarm",
+   "output": "frontend/src/runtime/swarm-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/agent-message-receipts.ts",
+     "bindings": [
+      "projectAgentTimeline"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/swarm-failure-presentation.ts",
+     "bindings": [
+      "swarmOutcomeStatus",
+      "swarmFailureReason",
+      "swarmAgentFailureCard"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/swarm-agent-presentation.ts",
+     "bindings": [
+      "mergeSwarmAgent",
+      "mergeSwarmAgentCards",
+      "normalizeSwarmAgent",
+      "swarmRoundAgentIds",
+      "swarmStatusAgents",
+      "swarmFrameMatchesExecution",
+      "swarmFrameExecutionTaskId",
+      "swarmLaunchSelection",
+      "swarmLaunchFailure",
+      "swarmRoundRunId",
+      "swarmRoundExplicitRunId",
+      "swarmAgentLogId",
+      "swarmAgentPhaseLabel",
+      "swarmAgentBrief",
+      "swarmRoundIsActive",
+      "swarmRoundNeedsRecovery",
+      "swarmRoundStatusIsActive",
+      "swarmStatusFingerprint"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/application/swarm-reconciliation-scheduler.ts",
+     "bindings": [
+      "createSwarmReconciliationScheduler",
+      "SWARM_RECONCILIATION_POLICY"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/tool-round-icons.ts",
+     "bindings": [
+      "toolRoundSvg"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/tool-round-presentation.ts",
+     "bindings": [
+      "explicitToolRoundDisplay"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "renderMarkdown",
+     "kind": "function"
+    },
+    {
+     "name": "debugLog",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "errorEnvelopeMessage",
+     "kind": "function"
+    },
+    {
+     "name": "_safeClipboardWrite",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "getConvById",
+     "kind": "function"
+    },
+    {
+     "name": "conversations",
+     "kind": "object"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/swarm_live_projection.js",
+     "path": "ui/swarm_live_projection.js"
+    },
+    {
+     "source": "ui/streaming_swarm_panel.js",
+     "path": "ui/streaming_swarm_panel.js"
+    }
+   ],
+   "runtimeExports": [
+    "_buildSwarmPanelHTML",
+    "_recoverSwarmAgents",
+    "_handleSwarmPhase",
+    "_handleSwarmAgent",
+    "_swDemandReconciliation",
+    "_swarmToggleClass",
+    "_swarmCopyAgentId",
+    "_reconcileStuckSwarmPanelsOnce",
+    "_swEnsureTicker",
+    "_swStopTimerTicker"
+   ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "presence",
+   "output": "frontend/src/runtime/presence-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/core/entity-record.ts",
+     "bindings": [
+      "entityRecordValues"
+     ]
+    },
+    {
+     "source": "frontend/src/features/project-coordination-surface.ts",
+     "bindings": [
+      "createProjectCoordinationSurface"
+     ]
+    },
+    {
+     "source": "frontend/src/features/global-router.ts",
+     "bindings": [
+      "createGlobalRouterEntry"
+     ]
+    },
+    {
+     "source": "frontend/src/features/router-watchdog.ts",
+     "bindings": [
+      "createRouterWatchdogEntry"
+     ]
+    },
+    {
+     "source": "frontend/src/features/project-coordination-read-join.ts",
+     "bindings": [
+      "createSameTaskReadJoin"
+     ]
+    },
+    {
+     "source": "frontend/src/features/coordinator-conversation-group.ts",
+     "bindings": [
+      "createCoordinatorConversationGroups"
+     ]
+    },
+    {
+     "source": "frontend/src/features/coordinator-worker-status.ts",
+     "bindings": [
+      "coordinatorWorkerStatus"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "_getConvProjectPath",
+     "kind": "function"
+    },
+    {
+     "name": "projectState",
+     "kind": "object"
+    },
+    {
+     "name": "getFolders",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveFolderId",
+     "kind": "function"
+    },
+    {
+     "name": "conversations",
+     "kind": "object"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushUnsubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushOnReconnect",
+     "kind": "function"
+    },
+    {
+     "name": "_compareModelsByDisplayName",
+     "kind": "function"
+    },
+    {
+     "name": "_modelShortName",
+     "kind": "function"
+    },
+    {
+     "name": "_promptRenameFolder",
+     "kind": "function"
+    },
+    {
+     "name": "renderConversationList",
+     "kind": "function"
+    },
+    {
+     "name": "_projectConversationNavigation",
+     "kind": "object"
+    },
+    {
+     "name": "openProjectCoordinationWorkspace",
+     "kind": "function"
+    },
+    {
+     "name": "openCoordinatorTaskHistory",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "loadConversation",
+     "kind": "function"
+    },
+    {
+     "name": "mergeConversationCatalogRows",
+     "kind": "function"
+    },
+    {
+     "name": "_buildConvItemHTML",
+     "kind": "function"
+    },
+    {
+     "name": "_conversationDisplayTitle",
+     "kind": "function"
+    },
+    {
+     "name": "_CONV_WINDOW_PAGE",
+     "kind": "value"
+    },
+    {
+     "name": "_CONV_WINDOW_PREFETCH_PX",
+     "kind": "value"
+    },
+    {
+     "name": "_swapActiveConvItem",
+     "kind": "function"
+    },
+    {
+     "name": "_convStatusFlags",
+     "kind": "function"
+    },
+    {
+     "name": "_hasProjectComposerDraft",
+     "kind": "function"
+    },
+    {
+     "name": "newChat",
+     "kind": "function"
+    },
+    {
+     "name": "_saveConvProjectPath",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "presence.js",
+     "path": "presence.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "tool-rounds",
+   "output": "frontend/src/runtime/tool-rounds-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/application/conversation-catalog-queries.ts",
+     "bindings": [
+      "conversationTitleById"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/tool-rounds-presenters.ts",
+     "bindings": [
+      "EXPLICIT_TOOL_ROUND_DISPLAY_NAMES",
+      "TOOL_ROUND_CHEVRON_RIGHT_SVG",
+      "commandExecutionTiming",
+      "computeExecutionBatches",
+      "contextNoteDisplayKind",
+      "contextNoteFacet",
+      "contextNoteTextRuns",
+      "createDemandScopedPresentationTicker",
+      "createToolGroupPresentation",
+      "createToolRoundsPresenters",
+      "explicitToolRoundDisplay",
+      "handleToolCardClick",
+      "handleToolExecutionDisclosureClick",
+      "isActiveToolStatus",
+      "isBatchExecutionGateway",
+      "isContextInjectionNote",
+      "isConversationMetadataToolRound",
+      "isMotionToolRound",
+      "isSearchToolRound",
+      "isSupersededToolOrphan",
+      "presentToolExecutionPanel",
+      "programExecutionCardHtml",
+      "projectChecklistHistory",
+      "renderMcpResourceLinks",
+      "renderToolSegmentTimeline",
+      "sameContextNoteScope",
+      "stripNoTranslateTags",
+      "toolRoundDisplay",
+      "toolRoundSvg"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "Icon",
+     "kind": "function"
+    },
+    {
+     "name": "ImageGenerationComposerState",
+     "kind": "object"
+    },
+    {
+     "name": "_buildSwarmPanelHTML",
+     "kind": "function"
+    },
+    {
+     "name": "_callTranslateAPI",
+     "kind": "function"
+    },
+    {
+     "name": "_isAlreadyInTarget",
+     "kind": "function"
+    },
+    {
+     "name": "_resolveInjectionMediaUrl",
+     "kind": "function"
+    },
+    {
+     "name": "_riTaskIdForRound",
+     "kind": "function"
+    },
+    {
+     "name": "_safeClipboardWrite",
+     "kind": "function"
+    },
+    {
+     "name": "_tpInlineMd",
+     "kind": "function"
+    },
+    {
+     "name": "_wuScanSoon",
+     "kind": "function"
+    },
+    {
+     "name": "convAutoTranslate",
+     "kind": "function"
+    },
+    {
+     "name": "convFullIdById",
+     "kind": "function"
+    },
+    {
+     "name": "convTitleById",
+     "kind": "function"
+    },
+    {
+     "name": "debugLog",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "getToolRoundsFromMsg",
+     "kind": "function"
+    },
+    {
+     "name": "isBranchModeActive",
+     "kind": "function"
+    },
+    {
+     "name": "loadConversation",
+     "kind": "function"
+    },
+    {
+     "name": "loadLazyFeature",
+     "kind": "function"
+    },
+    {
+     "name": "renderMarkdown",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/tool_rounds_init.js",
+     "path": "ui/tool_rounds_init.js"
+    },
+    {
+     "source": "ui/tool_rounds.js",
+     "path": "ui/tool_rounds.js"
+    },
+    {
+     "source": "ui/tool_rounds_rich.js",
+     "path": "ui/tool_rounds_rich.js"
+    },
+    {
+     "source": "ui/tool_rounds_publish.js",
+     "path": "ui/tool_rounds_publish.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "background-activity",
+   "output": "frontend/src/runtime/background-activity-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/background-activity-controller.ts",
+     "bindings": [
+      "createBackgroundActivityController"
+     ]
+    },
+    {
+     "source": "frontend/src/background-activity-presentation.ts",
+     "bindings": [
+      "backgroundActivityByConversation",
+      "backgroundActivityLabel",
+      "backgroundActivitySummary",
+      "changedBackgroundActivityConversations",
+      "renderBackgroundActivityAgent",
+      "sidebarBackgroundActivity",
+      "summarizeBackgroundActivity"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/background-command-completion.ts",
+     "bindings": [
+      "createBackgroundActivityEvidenceObserver"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/swarm-agent-presentation.ts",
+     "bindings": [
+      "swarmRoundNeedsRecovery"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "_SW_RECONCILE_FAST_MS",
+     "kind": "value"
+    },
+    {
+     "name": "_buildSwarmPanelHTML",
+     "kind": "function"
+    },
+    {
+     "name": "_recoverSwarmAgents",
+     "kind": "function"
+    },
+    {
+     "name": "_swDemandReconciliation",
+     "kind": "function"
+    },
+    {
+     "name": "_swarmPresentationRoundKey",
+     "kind": "function"
+    },
+    {
+     "name": "getConvById",
+     "kind": "function"
+    },
+    {
+     "name": "loadConversation",
+     "kind": "function"
+    },
+    {
+     "name": "pushOnReconnect",
+     "kind": "function"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushUnsubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "refreshBackgroundConversationStatuses",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "background-activity.js",
+     "path": "background-activity.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "info-rail",
+   "output": "frontend/src/runtime/info-rail-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/ui/turn-context-rail/index.ts",
+     "bindings": [
+      "renderTurnContextRailHtml",
+      "renderTurnContextRootBranchHtml",
+      "renderTurnContextChecklistRowHtml"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "InfoRailShellState",
+     "kind": "object"
+    },
+    {
+     "name": "_brandSvg",
+     "kind": "function"
+    },
+    {
+     "name": "_detectBrand",
+     "kind": "function"
+    },
+    {
+     "name": "_flowDisplayName",
+     "kind": "function"
+    },
+    {
+     "name": "_isThinkingCapable",
+     "kind": "function"
+    },
+    {
+     "name": "_modelBrand",
+     "kind": "function"
+    },
+    {
+     "name": "_modelShortName",
+     "kind": "function"
+    },
+    {
+     "name": "_routeThinkingDepth",
+     "kind": "function"
+    },
+    {
+     "name": "debugLog",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "info-rail.js",
+     "path": "info-rail.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "context-bar",
+   "output": "frontend/src/runtime/context-bar-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/token-usage.ts",
+     "bindings": [
+      "normalizeTokenUsage"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/turn-serving-route.ts",
+     "bindings": [
+      "agentApiRoundCount",
+      "isAgentApiRound",
+      "latestAgentApiRoundUsage"
+     ]
+    },
+    {
+     "source": "frontend/src/features/conversation-bar/context-meter.ts",
+     "bindings": [
+      "createContextMeter"
+     ]
+    },
+    {
+     "source": "frontend/src/features/conversation-bar/scheduled-compaction.ts",
+     "bindings": [
+      "cancelledCompactionNotice",
+      "createScheduledCompactions",
+      "readCancelledCompaction",
+      "scheduledCompactionNotice"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "ConvCache",
+     "kind": "object"
+    },
+    {
+     "name": "config",
+     "kind": "object"
+    },
+    {
+     "name": "convIsBusy",
+     "kind": "function"
+    },
+    {
+     "name": "getConvById",
+     "kind": "function"
+    },
+    {
+     "name": "hydrateConversationRuntime",
+     "kind": "function"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushUnsubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "context-bar.js",
+     "path": "context-bar.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "finish-info",
+   "output": "frontend/src/runtime/finish-info-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/token-usage.ts",
+     "bindings": [
+      "normalizeTokenUsage"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/turn-serving-route.ts",
+     "bindings": [
+      "resolveTurnServingRoute",
+      "presentTurnReasoningMapping"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/turn-finish.ts",
+     "bindings": [
+      "presentTurnExecutionTiming"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "Icon",
+     "kind": "function"
+    },
+    {
+     "name": "_brandSvg",
+     "kind": "function"
+    },
+    {
+     "name": "_detectBrand",
+     "kind": "function"
+    },
+    {
+     "name": "_featureFlags",
+     "kind": "object"
+    },
+    {
+     "name": "_modelBrand",
+     "kind": "function"
+    },
+    {
+     "name": "_providerDisplayName",
+     "kind": "function"
+    },
+    {
+     "name": "calcCostCny",
+     "kind": "function"
+    },
+    {
+     "name": "errorEnvelopeKindLabel",
+     "kind": "function"
+    },
+    {
+     "name": "errorEnvelopeMessage",
+     "kind": "function"
+    },
+    {
+     "name": "fallbackCauseParts",
+     "kind": "function"
+    },
+    {
+     "name": "formatCny",
+     "kind": "function"
+    },
+    {
+     "name": "normalizeErrorEnvelope",
+     "kind": "function"
+    },
+    {
+     "name": "pushOnReconnect",
+     "kind": "function"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushUnsubscribe",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/finish_info.js",
+     "path": "ui/finish_info.js"
+    }
+   ],
+   "runtimeExports": [
+    "renderFinishInfo"
+   ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "chat-popups-nav",
+   "output": "frontend/src/runtime/chat-popups-nav-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/application/question-focus.ts",
+     "bindings": [
+      "findQuestionFocus"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "_getChatContainer",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "loadConversation",
+     "kind": "function"
+    },
+    {
+     "name": "loadLazyFeature",
+     "kind": "function"
+    },
+    {
+     "name": "promptNewBranch",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/popups.js",
+     "path": "ui/popups.js"
+    },
+    {
+     "source": "ui/turn_nav.js",
+     "path": "ui/turn_nav.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "folder-actions",
+   "output": "frontend/src/runtime/folder-actions-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/ui/folder-config-control.ts",
+     "bindings": [
+      "makeFolderContextMenuAccessible"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "createFolder",
+     "kind": "function"
+    },
+    {
+     "name": "deleteFolder",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveFolderId",
+     "kind": "function"
+    },
+    {
+     "name": "getFolderById",
+     "kind": "function"
+    },
+    {
+     "name": "getFolders",
+     "kind": "function"
+    },
+    {
+     "name": "loadFolders",
+     "kind": "function"
+    },
+    {
+     "name": "loadLazyFeature",
+     "kind": "function"
+    },
+    {
+     "name": "renderConversationList",
+     "kind": "function"
+    },
+    {
+     "name": "setActiveFolderId",
+     "kind": "function"
+    },
+    {
+     "name": "setConversationFolder",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "updateFolder",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "main/folder_actions.js",
+     "path": "main/folder_actions.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "diag-boot",
+   "output": "frontend/src/runtime/diag-boot-runtime.generated.js",
+   "moduleImports": [],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "config",
+     "kind": "object"
+    },
+    {
+     "name": "initCurrentUserId",
+     "kind": "function"
+    },
+    {
+     "name": "resolveBrowserLocalStorage",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "core/debug_boot.js",
+     "path": "core/debug_boot.js"
+    },
+    {
+     "source": "diag_collect.js",
+     "path": "diag_collect.js"
+    }
+   ],
+   "runtimeExports": [],
    "runtimeBindings": []
   }
  ],
@@ -2366,32 +3400,24 @@
    "path": "ui/streaming_render.js"
   },
   {
-   "source": "ui/popups.js",
-   "path": "ui/popups.js"
+   "source": "ui/popups_turn_nav_proxy.js",
+   "path": "ui/popups_turn_nav_proxy.js"
   },
   {
-   "source": "ui/finish_info.js",
-   "path": "ui/finish_info.js"
+   "source": "ui/finish_info_proxy.js",
+   "path": "ui/finish_info_proxy.js"
   },
   {
-   "source": "ui/tool_rounds.js",
-   "path": "ui/tool_rounds.js"
-  },
-  {
-   "source": "ui/tool_rounds_rich.js",
-   "path": "ui/tool_rounds_rich.js"
+   "source": "ui/tool_rounds_proxy.js",
+   "path": "ui/tool_rounds_proxy.js"
   },
   {
    "source": "ui/workunit_tracker.js",
    "path": "ui/workunit_tracker.js"
   },
   {
-   "source": "ui/turn_nav.js",
-   "path": "ui/turn_nav.js"
-  },
-  {
-   "source": "ui/swarm_live_projection.js",
-   "path": "ui/swarm_live_projection.js"
+   "source": "ui/swarm_proxy.js",
+   "path": "ui/swarm_proxy.js"
   },
   {
    "source": "ui/send_button.js",
@@ -2408,10 +3434,6 @@
   {
    "source": "upload_proxy.js",
    "path": "upload_proxy.js"
-  },
-  {
-   "source": "upload_preview.js",
-   "path": "upload_preview.js"
   },
   {
    "source": "voice.js",
@@ -2446,8 +3468,8 @@
    "path": "main/main_input_handling.js"
   },
   {
-   "source": "diag_collect.js",
-   "path": "diag_collect.js"
+   "source": "diag_collect_proxy.js",
+   "path": "diag_collect_proxy.js"
   },
   {
    "source": "main.js",
@@ -2458,32 +3480,28 @@
    "path": "compaction-viewer-state.js"
   },
   {
-   "source": "context-bar.js",
-   "path": "context-bar.js"
+   "source": "context_bar_proxy.js",
+   "path": "context_bar_proxy.js"
   },
   {
-   "source": "background-activity.js",
-   "path": "background-activity.js"
+   "source": "background_activity_proxy.js",
+   "path": "background_activity_proxy.js"
   },
   {
-   "source": "presence.js",
-   "path": "presence.js"
+   "source": "presence_proxy.js",
+   "path": "presence_proxy.js"
   },
   {
-   "source": "info-rail.js",
-   "path": "info-rail.js"
+   "source": "info_rail_proxy.js",
+   "path": "info_rail_proxy.js"
   },
   {
-   "source": "mobile_panels.js",
-   "path": "mobile_panels.js"
+   "source": "mobile_panels_proxy.js",
+   "path": "mobile_panels_proxy.js"
   },
   {
    "source": "core/conversation_invalidation.js",
    "path": "core/conversation_invalidation.js"
-  },
-  {
-   "source": "ui/streaming_swarm_panel.js",
-   "path": "ui/streaming_swarm_panel.js"
   },
   {
    "source": "execution-interactions.js",

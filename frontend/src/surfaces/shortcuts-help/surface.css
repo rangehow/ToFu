@@ -1,0 +1,159 @@
+/* Keyboard Shortcuts Help surface — colocated strict token CSS (zero [data-theme], zero !important). */
+dialog.sh-dialog {
+  width: min(640px, calc(100vw - var(--space-8)));
+  max-height: min(600px, calc(100dvh - var(--space-12)));
+  margin: min(14vh, var(--palette-top-offset)) auto auto;
+  padding: var(--space-0);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--s-radius-lg);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+dialog.sh-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog.sh-dialog::backdrop {
+  background: var(--backdrop);
+}
+.sh-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: inherit;
+}
+.sh-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+}
+.sh-title-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.sh-title {
+  margin: var(--space-0);
+  font-size: var(--font-size-lg);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  line-height: var(--leading-title);
+}
+.sh-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-4) var(--space-5);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--space-5);
+}
+.sh-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.sh-section-title {
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-tertiary);
+}
+.sh-list {
+  list-style: none;
+  margin: var(--space-0);
+  padding: var(--space-0);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.sh-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--surface-panel);
+  border: var(--control-edge-inset) solid var(--border-light);
+}
+.sh-label {
+  font-size: var(--font-size-sm);
+  color: var(--text-primary);
+  min-width: 0;
+}
+.sh-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+.sh-keys kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: 1.5;
+}
+.sh-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+.sh-conflict {
+  padding: var(--space-2) var(--space-5);
+  background: var(--error-bg);
+  color: var(--error-text);
+  font-size: var(--font-size-xs);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+}
+.sh-keys--editable {
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  padding: var(--space-0-5);
+  background: transparent;
+  cursor: pointer;
+}
+.sh-keys--editable:hover,
+.sh-keys--editable[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+.sh-recording {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  color: var(--accent);
+  padding: var(--space-0) var(--space-1-5);
+}
+.sh-row[data-customized="true"] {
+  border-color: var(--accent);
+}
+.sh-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5);
+  border-top: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-panel);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+}

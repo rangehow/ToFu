@@ -1,4 +1,4 @@
-//! Usage normalisation: `lib/cost.py` (`normalize_usage`,
+//! Usage normalisation: `packages/tofu-core-utils/src/cost_engine.rs` (`normalize_usage`,
 //! `canonicalize_usage_cache_keys`, `usage_cache_convention`,
 //! `split_input_tokens`) and the provider usage converters of the Anthropic
 //! (`_convert_usage`) and Responses (`_usage_to_openai`) translators.
@@ -144,12 +144,11 @@ fn nested_cached(usage: &Map<String, Value>) -> Flow<i64> {
             }
         }
     }
-    if let Some(details) = usage
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object)
-    {
-        if let Some(value) = details.get("cached_tokens").filter(|v| truthy(Some(v))) {
-            return Ok(py::int_or_none(value)?.unwrap_or(0));
+    for details_key in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(details) = usage.get(details_key).and_then(Value::as_object) {
+            if let Some(value) = details.get("cached_tokens").filter(|v| truthy(Some(v))) {
+                return Ok(py::int_or_none(value)?.unwrap_or(0));
+            }
         }
     }
     Ok(0)
@@ -167,17 +166,29 @@ pub fn usage_cache_convention(usage: &Map<String, Value>) -> Flow<&'static str> 
         }
         let written = strict_int(usage.get("cache_write_tokens"))?;
         let prompt = strict_int(usage.get("prompt_tokens"))?;
-        return Ok(if cached + written > prompt {
+        return Ok(if cached.saturating_add(written) > prompt {
             "anthropic"
         } else {
             "openai"
         });
     }
-    Ok(if present(usage, "input_tokens") {
-        "anthropic"
-    } else {
-        "openai"
-    })
+    if present(usage, "input_tokens") {
+        if usage
+            .get("input_tokens_details")
+            .is_some_and(Value::is_object)
+        {
+            let cached = nested_cached(usage)?;
+            let written = strict_int(usage.get("cache_write_tokens"))?;
+            let prompt = strict_int(usage.get("input_tokens"))?;
+            return Ok(if cached.saturating_add(written) > prompt {
+                "anthropic"
+            } else {
+                "openai"
+            });
+        }
+        return Ok("anthropic");
+    }
+    Ok(tofu_contracts::usage::usage_cache_convention_map(usage))
 }
 
 /// `split_input_tokens`.
@@ -197,10 +208,17 @@ pub fn split_input_tokens(usage: &Map<String, Value>) -> Flow<(i64, i64)> {
             Some(native) if !truthy(Some(native)) => 0,
             Some(native) => py::int_or_none(native)?.unwrap_or(input),
         };
-        return Ok((residual, residual + write + read));
+        return Ok((
+            residual,
+            residual.saturating_add(write).saturating_add(read),
+        ));
     }
-    let uncached = (input - write - read).max(0);
-    let total = if input == 0 { write + read } else { input };
+    let uncached = input.saturating_sub(write).saturating_sub(read).max(0);
+    let total = if input == 0 {
+        write.saturating_add(read)
+    } else {
+        input
+    };
     Ok((uncached, total))
 }
 
@@ -220,7 +238,7 @@ pub fn convert_anthropic_usage(usage: &Map<String, Value>) -> Flow<Map<String, V
     let top_cw = count(usage, "cache_creation_input_tokens")?;
     let top_cr = count(usage, "cache_read_input_tokens")?;
     let top_thinking = count(usage, "thinking_tokens")?;
-    let effective_prompt = top_inp + top_cw + top_cr;
+    let effective_prompt = top_inp.saturating_add(top_cw).saturating_add(top_cr);
     let iterations: Vec<&Map<String, Value>> = match usage.get("iterations") {
         Some(Value::Array(rows)) => rows.iter().filter_map(Value::as_object).collect(),
         _ => Vec::new(),
@@ -228,7 +246,11 @@ pub fn convert_anthropic_usage(usage: &Map<String, Value>) -> Flow<Map<String, V
     let (inp, out, cw, cr, thinking) = if iterations.is_empty() {
         (top_inp, top_out, top_cw, top_cr, top_thinking)
     } else {
-        let sum = |key: &str| -> Flow<i64> { iterations.iter().map(|row| count(row, key)).sum() };
+        let sum = |key: &str| -> Flow<i64> {
+            iterations
+                .iter()
+                .try_fold(0_i64, |acc, row| Ok(acc.saturating_add(count(row, key)?)))
+        };
         (
             sum("input_tokens")?,
             sum("output_tokens")?,
@@ -237,12 +259,12 @@ pub fn convert_anthropic_usage(usage: &Map<String, Value>) -> Flow<Map<String, V
             sum("thinking_tokens")?.max(top_thinking),
         )
     };
-    let full_prompt = inp + cr + cw;
+    let full_prompt = inp.saturating_add(cr).saturating_add(cw);
     let mut result = Map::new();
     for (key, value) in [
         ("prompt_tokens", full_prompt),
         ("completion_tokens", out),
-        ("total_tokens", full_prompt + out),
+        ("total_tokens", full_prompt.saturating_add(out)),
         ("input_tokens", inp),
         ("output_tokens", out),
         ("cache_creation_input_tokens", cw),
@@ -261,13 +283,14 @@ pub fn convert_anthropic_usage(usage: &Map<String, Value>) -> Flow<Map<String, V
             .iter()
             .filter(|row| row.get("type").and_then(Value::as_str) == Some("compaction"))
             .collect();
-        let mut input_total = 0;
-        let mut output_total = 0;
+        let mut input_total = 0_i64;
+        let mut output_total = 0_i64;
         for row in &compaction {
-            input_total += count(row, "input_tokens")?
-                + count(row, "cache_creation_input_tokens")?
-                + count(row, "cache_read_input_tokens")?;
-            output_total += count(row, "output_tokens")?;
+            input_total = input_total
+                .saturating_add(count(row, "input_tokens")?)
+                .saturating_add(count(row, "cache_creation_input_tokens")?)
+                .saturating_add(count(row, "cache_read_input_tokens")?);
+            output_total = output_total.saturating_add(count(row, "output_tokens")?);
         }
         result.insert("compaction_iterations".into(), json!(compaction.len()));
         result.insert("compaction_input_tokens".into(), json!(input_total));
@@ -285,9 +308,9 @@ pub fn convert_anthropic_usage(usage: &Map<String, Value>) -> Flow<Map<String, V
     if !breakdowns.is_empty() {
         let mut creation = Map::new();
         for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
-            let mut total = 0;
+            let mut total = 0_i64;
             for row in &breakdowns {
-                total += count(row, key)?;
+                total = total.saturating_add(count(row, key)?);
             }
             creation.insert(key.into(), json!(total));
         }
@@ -316,7 +339,7 @@ pub fn convert_responses_usage(usage: &Value) -> Flow<Map<String, Value>> {
     let total = if usage.contains_key("total_tokens") {
         token_count(usage.get("total_tokens"))?
     } else {
-        input + output
+        input.saturating_add(output)
     };
     out.insert("prompt_tokens".into(), json!(input));
     out.insert("completion_tokens".into(), json!(output));

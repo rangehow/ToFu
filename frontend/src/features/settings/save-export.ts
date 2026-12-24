@@ -25,13 +25,16 @@ interface SaveExportFeatureFlags {
   trading_enabled?: boolean;
   pptx_translate_enabled?: boolean;
   debug_mode?: boolean;
-  optimizer_enabled?: boolean;
 }
 
 type SaveExportGlobals = Window & {
   Api?: {
     features?: { set(flags: Record<string, boolean>): Promise<{ json(): Promise<{ ok?: boolean }> } | null> };
-    serverConfig?: { update(payload: unknown): Promise<{ json(): Promise<{ ok?: boolean; error?: string }> } | null> };
+    serverConfig?: {
+      update(payload: unknown): Promise<{
+        json(): Promise<{ ok?: boolean; error?: string; detail?: string; title?: string }>;
+      } | null>;
+    };
   };
   config?: Record<string, unknown>;
   debugLog?: (message: string, level?: string) => void;
@@ -144,16 +147,15 @@ async function persistFeatureFlag(
 ): Promise<void> {
   const bridge = globals();
   const response = await bridge.Api?.features?.set({ [flag]: newVal });
-  const data = response ? await response.json() : null;
+  const data = response ? await response.json().catch(() => null) : null;
   if (data?.ok !== true) throw new Error(t('settings.featureSaveFailed'));
   const labels: Record<string, [string, string]> = {
     trading_enabled: ['Trading module enabled — applied', 'Trading module disabled — applied'],
     pptx_translate_enabled: ['PPTX translate enabled', 'PPTX translate disabled'],
     debug_mode: ['Debug mode enabled', 'Debug mode disabled'],
-    optimizer_enabled: ['Daily Optimizer enabled', 'Daily Optimizer disabled'],
   };
   const label = labels[flag];
-  bridge.debugLog?.(newVal ? label[0] : label[1], 'success');
+  if (label) bridge.debugLog?.(newVal ? label[0] : label[1], 'success');
   if (bridge._featureFlags) bridge._featureFlags[flag] = newVal;
   onApplied?.();
 }
@@ -167,10 +169,6 @@ function applyFeatureFlag(flag: SettingsFeatureFlag, value: boolean): void {
     const conversation = bridge.getActiveConv?.();
     if (conversation) bridge.requestAuthoritativeConversationRender?.(conversation.id, {forceScroll: true});
   }
-  if (flag === 'optimizer_enabled') {
-    const badge = document.getElementById('optimizerBadge');
-    if (badge) badge.style.display = value ? 'inline-flex' : 'none';
-  }
 }
 
 async function saveSettingsBody(
@@ -180,8 +178,7 @@ async function saveSettingsBody(
   applyLocalSettingsInput();
   for (const {flag, value} of input.flags) {
     const current = bridge._featureFlags?.[flag];
-    const previous = flag === 'optimizer_enabled' && current === undefined ? true : !!current;
-    if (value !== previous) await persistFeatureFlag(flag, value, () => applyFeatureFlag(flag, value));
+    if (value !== !!current) await persistFeatureFlag(flag, value, () => applyFeatureFlag(flag, value));
   }
   if (input.server) {
     // Routing retains its common draft/CAS queue and credential settlement.
@@ -210,8 +207,12 @@ async function saveServerConfig(input: SettingsSaveInput, feedback: SettingsSave
   await bridge._persistModelRoutingNow?.();
   const credentials = await persistModelRoutingCredentialSecrets();
   const response = await bridge.Api?.serverConfig?.update(payload);
-  const data = response ? await response.json() : null;
-  if (!data?.ok) throw new Error(data?.error || 'server-config save returned no acknowledgement');
+  const data = response ? await response.json().catch(() => null) : null;
+  if (!data?.ok) {
+    throw new Error(
+      data?.detail || data?.error || data?.title || 'server-config save returned no acknowledgement',
+    );
+  }
 
   // Check current intent before acknowledging a submitted plaintext field.
   const edited = !feedback.isCurrent() || feedback.wasEdited() || settingsSaveInputChanged(input);
@@ -241,6 +242,8 @@ function exportServerConfig(): void {
     a.click();
     URL.revokeObjectURL(a.href);
     bridge.debugLog?.('[Settings] Config exported', 'success');
+  }).catch((error) => {
+    bridge.debugLog?.('[Settings] Config export failed: ' + String(error), 'error');
   });
 }
 

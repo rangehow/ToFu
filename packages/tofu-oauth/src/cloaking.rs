@@ -37,9 +37,106 @@ pub const CLAUDE_OAUTH_BETAS: &[&str] = &[
 pub const CLAUDE_TOOLS_BETA: &str = "advanced-tool-use-2025-11-20";
 
 pub const CODEX_ORIGINATOR: &str = "codex-tui";
-pub const CODEX_CLIENT_VERSION: &str = "0.146.0";
+pub const CODEX_CLIENT_VERSION: &str = "0.180.0";
 pub const CODEX_USER_AGENT: &str =
-    "codex-tui/0.146.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.146.0)";
+    "codex-tui/0.180.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.180.0)";
+
+fn is_valid_semver_identifiers(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let (without_build, build) = match raw.split_once('+') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (raw, None),
+    };
+    if build.is_some_and(|b| !is_valid_semver_identifiers(b)) {
+        return None;
+    }
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (without_build, None),
+    };
+    if prerelease.is_some_and(|p| !is_valid_semver_identifiers(p)) {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let parse_num = |part: &str| -> Option<u64> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    let major = parse_num(parts.next()?)?;
+    let minor = parse_num(parts.next()?)?;
+    let patch = parse_num(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Resolve the Codex client version and matching `User-Agent`.
+/// Uses `CODEX_CLIENT_VERSION` as the floor and automatically upgrades when a
+/// newer local Codex CLI `models_cache.json` or `version.json` is present on
+/// the host so newer models gated by server-side version checks stay accessible.
+pub fn resolve_codex_client_identity(
+    codex_home: Option<&str>,
+    home_dir: Option<&str>,
+) -> (String, String) {
+    let base_triple = parse_semver_triple(CODEX_CLIENT_VERSION).unwrap_or((0, 180, 0));
+    let mut best_ver = CODEX_CLIENT_VERSION.to_owned();
+    let mut best_triple = base_triple;
+
+    let base_dir = codex_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            home_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".codex"))
+        });
+
+    if let Some(dir) = base_dir {
+        for (file, field) in [
+            ("models_cache.json", "client_version"),
+            ("version.json", "latest_version"),
+        ] {
+            if let Ok(raw) = crate::codex_native::read_bounded_regular_file(&dir.join(file)) {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&raw) {
+                    if let Some(candidate) = parsed.get(field).and_then(Value::as_str) {
+                        if let Some(triple) = parse_semver_triple(candidate) {
+                            if triple > best_triple {
+                                best_triple = triple;
+                                best_ver = candidate.to_owned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ua = format!(
+        "codex-tui/{best_ver} (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; {best_ver})"
+    );
+    (best_ver, ua)
+}
+
+/// Convenience wrapper reading `CODEX_HOME` and `HOME` from the current process environment.
+pub fn resolve_codex_client_identity_from_env() -> (String, String) {
+    let codex_home = std::env::var("CODEX_HOME").ok();
+    let home_dir = std::env::var("HOME").ok();
+    resolve_codex_client_identity(codex_home.as_deref(), home_dir.as_deref())
+}
 
 pub const OAUTH_PROVIDERS: &[&str] = &["claude", "codex", "kimi"];
 pub const BILLING_FP_SALT: &str = "59cf53e54c78";
@@ -67,12 +164,20 @@ pub fn claude_code_static_prompt() -> String {
     .join("\n\n")
 }
 
-/// Bounded per-token stable `X-Claude-Code-Session-Id` store (max 256 entries, FIFO/LRU eviction).
-#[derive(Default)]
+/// Default capacity for [`SessionIdCache`].
+pub const DEFAULT_SESSION_ID_CACHE_SIZE: usize = 256;
+
+/// Bounded per-token stable `X-Claude-Code-Session-Id` store (default 256 entries, FIFO eviction).
 pub struct SessionIdCache {
     map: HashMap<String, String>,
     order: VecDeque<String>,
     max_size: usize,
+}
+
+impl Default for SessionIdCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_SESSION_ID_CACHE_SIZE)
+    }
 }
 
 impl SessionIdCache {
@@ -186,7 +291,8 @@ fn claude_tool_rename(name: &str) -> Option<&'static str> {
 fn user_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^user_[a-fA-F0-9]{64}_account_[0-9a-f-]{36}_session_[0-9a-f-]{36}$").unwrap()
+        Regex::new(r"^user_[a-fA-F0-9]{64}_account_[0-9a-f-]{36}_session_[0-9a-f-]{36}$")
+            .expect("valid static regex: user_id_re")
     })
 }
 
@@ -504,7 +610,6 @@ pub fn validate_codex_account_proof(
 }
 
 /// Build Codex outbound request headers (strips case-insensitive Authorization / ChatGPT-Account-Id).
-#[allow(clippy::too_many_arguments)]
 pub fn build_codex_headers(
     existing_headers: &Map<String, Value>,
     model: &str,
@@ -544,13 +649,22 @@ pub fn build_codex_headers(
             Value::String(format!("model={trimmed_model}")),
         );
     }
-    let aff = affinity_id
-        .filter(|s| !s.is_empty())
+    let explicit_affinity = affinity_id.filter(|s| !s.is_empty());
+    let aff = explicit_affinity
         .map(str::to_owned)
         .unwrap_or_else(generate_uuid_v4);
+    let client_req_id = if explicit_affinity.is_some() {
+        generate_uuid_v4()
+    } else {
+        aff.clone()
+    };
     hdrs.insert("session-id".to_owned(), Value::String(aff.clone()));
-    hdrs.insert("thread-id".to_owned(), Value::String(aff.clone()));
-    hdrs.insert("x-client-request-id".to_owned(), Value::String(aff));
+    hdrs.insert("session_id".to_owned(), Value::String(aff.clone()));
+    hdrs.insert("thread-id".to_owned(), Value::String(aff));
+    hdrs.insert(
+        "x-client-request-id".to_owned(),
+        Value::String(client_req_id),
+    );
     if !account_id.is_empty() {
         hdrs.insert(
             "chatgpt-account-id".to_owned(),
@@ -635,37 +749,31 @@ pub fn build_claude_headers(
     hdrs
 }
 
-/// Map a `chatgpt_plan_type` to its fallback Codex model table (unknown -> pro).
+/// Map a `chatgpt_plan_type` to its offline-bootstrap Codex model table
+/// (unknown -> pro).
+///
+/// The live `codex_models_cache.json` returned by
+/// `GET https://chatgpt.com/backend-api/codex/models` is the authoritative
+/// accessible catalog whenever it is present; this table is only the
+/// no-cache baseline. It contains ONLY models observed in the live
+/// ChatGPT-account Codex accessible catalog (visible list entries:
+/// `gpt-6-luna`, `gpt-5.6-terra`, `gpt-5.6-luna`). Models that the Codex
+/// ChatGPT-account endpoint rejects with `400 model_not_found`
+/// (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, subreason
+/// `model_not_in_accessible_catalog`) are deliberately absent; they remain
+/// available on OpenAI API-key providers (`openai` / `sub_credit_codex`).
 pub fn codex_tier_models(plan_type: &str) -> Vec<&'static str> {
     let mut tier = plan_type.trim().to_ascii_lowercase();
     if tier == "business" || tier == "go" {
         tier = "team".to_owned();
     }
     match tier.as_str() {
-        "free" => vec![
-            "gpt-5.5",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "codex-auto-review",
-        ],
-        "team" => vec![
-            "gpt-5.5",
-            "gpt-6-astra",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "codex-auto-review",
-        ],
-        _ => vec![
-            "gpt-5.3-codex-spark",
-            "gpt-5.5",
-            "gpt-6-astra",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "codex-auto-review",
-        ],
+        "free" => vec!["gpt-5.6-terra", "gpt-5.6-luna"],
+        _ => vec!["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
     }
+    .into_iter()
+    .filter(|m| tofu_model_routing::provider_capabilities::codex_chatgpt_account_supports_model(m))
+    .collect()
 }
 
 pub fn managed_specs_json() -> Value {
@@ -807,5 +915,279 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn resolve_codex_client_identity_upgrades_from_newer_local_cache_and_never_downgrades() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-codex-ver-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Older local cache must never downgrade below CODEX_CLIENT_VERSION.
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"client_version":"0.146.0"}"#,
+        )
+        .unwrap();
+        let (ver_old, ua_old) = resolve_codex_client_identity(dir.to_str(), None);
+        assert_eq!(ver_old, CODEX_CLIENT_VERSION);
+        assert!(ua_old.contains(CODEX_CLIENT_VERSION));
+
+        // Newer local cache automatically upgrades the outbound version and UA.
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"client_version":"0.199.2"}"#,
+        )
+        .unwrap();
+        let (ver_new, ua_new) = resolve_codex_client_identity(dir.to_str(), None);
+        assert_eq!(ver_new, "0.199.2");
+        assert!(ua_new.contains("codex-tui/0.199.2"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_codex_headers_keeps_affinity_stable_and_generates_distinct_request_ids() {
+        let h1 = build_codex_headers(
+            &Map::new(),
+            "gpt-6.2-sol",
+            "0.172.0",
+            "codex-tui/0.172.0",
+            Some("11111111-2222-5333-8444-555555555555"),
+            "acct-abc",
+            "turn-state-1",
+        );
+        let h2 = build_codex_headers(
+            &Map::new(),
+            "gpt-6.2-sol",
+            "0.172.0",
+            "codex-tui/0.172.0",
+            Some("11111111-2222-5333-8444-555555555555"),
+            "acct-abc",
+            "turn-state-2",
+        );
+        assert_eq!(h1["session-id"], "11111111-2222-5333-8444-555555555555");
+        assert_eq!(h1["session_id"], "11111111-2222-5333-8444-555555555555");
+        assert_eq!(h1["thread-id"], "11111111-2222-5333-8444-555555555555");
+        assert_eq!(h1["session-id"], h2["session-id"]);
+        assert_eq!(h1["session_id"], h2["session_id"]);
+        assert_eq!(h1["thread-id"], h2["thread-id"]);
+        assert_ne!(h1["x-client-request-id"], h2["x-client-request-id"]);
+        assert_ne!(h1["x-client-request-id"], h1["session-id"]);
+        assert_eq!(h1["x-codex-routing-hint"], "model=gpt-6.2-sol");
+        assert_eq!(h1["chatgpt-account-id"], "acct-abc");
+        assert_eq!(h1["x-codex-turn-state"], "turn-state-1");
+        assert_eq!(h2["x-codex-turn-state"], "turn-state-2");
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "tofu-oauth-cloaking-{label}-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn parse_semver_and_resolve_identity_reject_malicious_candidates_and_keep_valid() {
+        for valid in [
+            "1.2.3",
+            "1.2.3-alpha.1",
+            "1.2.3-rc.1+build.42",
+            "1.2.3+build.1-foo",
+        ] {
+            assert_eq!(
+                parse_semver_triple(valid),
+                Some((1, 2, 3)),
+                "expected valid semver to pass: {valid:?}"
+            );
+            let dir = TempDirGuard::new("valid-ver");
+            std::fs::write(
+                dir.0.join("models_cache.json"),
+                json!({ "client_version": valid }).to_string(),
+            )
+            .unwrap();
+            let (ver, ua) = resolve_codex_client_identity(dir.0.to_str(), None);
+            assert_eq!(ver, valid);
+            assert!(ua.contains(&format!("codex-tui/{valid} ")));
+            assert!(ua.contains(&format!("(codex-tui; {valid})")));
+        }
+
+        for invalid in [
+            "9.9.9-x\r\nX-Injected: 1",
+            "9.9.9+x\r\nX-Injected: 1",
+            "9.9.9-a b",
+            "9.9.9-\0",
+            "9.9.9-",
+            "9.9.9+",
+            "9.9.9-+",
+            "9.9.9-+a",
+            "9.9.9-a.",
+            "9.9.9-.a",
+            "9.9.9-a..b",
+            "9.9.9+a.",
+            "9.9.9+a+b",
+            "9.9.9-é",
+            "9.9.9-a/b",
+            "9.9.9-a&foo=1",
+            "9.9.9.",
+            "9.9.9.0",
+            "+9.9.9",
+            "9.+9.9",
+            " 9.9.9",
+            "9.9.9 ",
+            "9.9.9\r\n",
+            "99999999999999999999999.0.0",
+        ] {
+            assert_eq!(
+                parse_semver_triple(invalid),
+                None,
+                "expected invalid semver to be rejected: {invalid:?}"
+            );
+            let dir = TempDirGuard::new("invalid-ver");
+            std::fs::write(
+                dir.0.join("models_cache.json"),
+                json!({ "client_version": invalid }).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.0.join("version.json"),
+                json!({ "latest_version": "0.200.0" }).to_string(),
+            )
+            .unwrap();
+            let (ver, ua) = resolve_codex_client_identity(dir.0.to_str(), None);
+            assert_eq!(
+                ver, "0.200.0",
+                "malicious candidate {invalid:?} must not beat valid lower version"
+            );
+            assert!(!ua.contains('\r') && !ua.contains('\n') && !ua.contains('\0'));
+
+            // Also verify reverse ordering: malicious candidate in version.json cannot overwrite valid models_cache.json.
+            let rev = TempDirGuard::new("invalid-ver-rev");
+            std::fs::write(
+                rev.0.join("models_cache.json"),
+                json!({ "client_version": "0.200.0" }).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                rev.0.join("version.json"),
+                json!({ "latest_version": invalid }).to_string(),
+            )
+            .unwrap();
+            let (rev_ver, rev_ua) = resolve_codex_client_identity(rev.0.to_str(), None);
+            assert_eq!(rev_ver, "0.200.0");
+            assert!(!rev_ua.contains('\r') && !rev_ua.contains('\n') && !rev_ua.contains('\0'));
+        }
+    }
+
+    #[test]
+    fn resolve_codex_client_identity_rejects_oversized_files() {
+        let dir = TempDirGuard::new("oversize");
+        let pad = "a".repeat(crate::codex_native::MAX_FILE_BYTES as usize);
+        let payload = format!(r#"{{"client_version":"9.9.9","pad":"{pad}"}}"#);
+        std::fs::write(dir.0.join("models_cache.json"), payload).unwrap();
+        let (ver, _) = resolve_codex_client_identity(dir.0.to_str(), None);
+        assert_eq!(ver, CODEX_CLIENT_VERSION);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_codex_client_identity_rejects_symlink_dir_and_fifo_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDirGuard::new("unix-special");
+        let real_target = dir.0.join("real.json");
+        std::fs::write(
+            &real_target,
+            r#"{"client_version":"9.9.9","latest_version":"9.9.9"}"#,
+        )
+        .unwrap();
+
+        let link_dir = TempDirGuard::new("unix-link");
+        symlink(&real_target, link_dir.0.join("models_cache.json")).unwrap();
+        symlink(&real_target, link_dir.0.join("version.json")).unwrap();
+        assert_eq!(
+            resolve_codex_client_identity(link_dir.0.to_str(), None).0,
+            CODEX_CLIENT_VERSION
+        );
+
+        let sub_dir = TempDirGuard::new("unix-dir");
+        std::fs::create_dir(sub_dir.0.join("models_cache.json")).unwrap();
+        assert_eq!(
+            resolve_codex_client_identity(sub_dir.0.to_str(), None).0,
+            CODEX_CLIENT_VERSION
+        );
+
+        let fifo_dir = TempDirGuard::new("unix-fifo");
+        let fifo = fifo_dir.0.join("models_cache.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let fifo_dir_str = fifo_dir.0.to_string_lossy().into_owned();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve_codex_client_identity(Some(&fifo_dir_str), None).0);
+        });
+        let ver = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resolve_codex_client_identity blocked on FIFO");
+        assert_eq!(ver, CODEX_CLIENT_VERSION);
+    }
+
+    #[test]
+    fn session_id_cache_default_caches_256_entries_and_evicts_fifo() {
+        assert_eq!(DEFAULT_SESSION_ID_CACHE_SIZE, 256);
+        let mut cache = SessionIdCache::default();
+        let mut sids = Vec::with_capacity(DEFAULT_SESSION_ID_CACHE_SIZE);
+        for i in 0..DEFAULT_SESSION_ID_CACHE_SIZE {
+            sids.push(cache.get_or_create(&format!("token-{i}")));
+        }
+        assert_eq!(cache.len(), DEFAULT_SESSION_ID_CACHE_SIZE);
+        assert!(!cache.is_empty());
+        assert_eq!(cache.get_or_create("token-0"), sids[0]);
+        assert_eq!(
+            cache.get_or_create(&format!("token-{}", DEFAULT_SESSION_ID_CACHE_SIZE - 1)),
+            sids[DEFAULT_SESSION_ID_CACHE_SIZE - 1]
+        );
+
+        let extra_token = format!("token-{DEFAULT_SESSION_ID_CACHE_SIZE}");
+        let extra = cache.get_or_create(&extra_token);
+        assert_eq!(cache.len(), DEFAULT_SESSION_ID_CACHE_SIZE);
+        assert_eq!(cache.get_or_create(&extra_token), extra);
+        assert_eq!(cache.get_or_create("token-1"), sids[1]);
+        assert_ne!(cache.get_or_create("token-0"), sids[0]);
+        assert_eq!(cache.len(), DEFAULT_SESSION_ID_CACHE_SIZE);
+
+        let mut min_cache = SessionIdCache::new(0);
+        let first = min_cache.get_or_create("only-1");
+        assert_eq!(min_cache.get_or_create("only-1"), first);
+        assert_eq!(min_cache.len(), 1);
     }
 }

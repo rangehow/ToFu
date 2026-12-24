@@ -116,12 +116,9 @@ pub(crate) enum Work {
     PublishedReadReuse,
     PublishedReadFallback,
     PublishedReadPublication,
-    EmbeddedBindingsReuse,
     PinRegistryAcquire,
     PinBudgetReserve,
     PinBudgetRelease,
-    EmbeddedReplyReuse,
-    EmbeddedReplyCreate,
     IrResultMovedBytes,
     IrResultCopiedBytes,
     SemanticPayloadDecodedBytes,
@@ -131,7 +128,7 @@ pub(crate) enum Work {
     FreshStreamSegments,
     FreshStreamBytes,
 }
-const WORK_NAMES: [&str; 52] = [
+const WORK_NAMES: [&str; 49] = [
     "entity_get",
     "entity_read_reuse",
     "entity_overlay_read",
@@ -170,12 +167,9 @@ const WORK_NAMES: [&str; 52] = [
     "published_read_reuse",
     "published_read_fallback",
     "published_read_publication",
-    "embedded_bindings_reuse",
     "pin_registry_acquire",
     "pin_budget_reserve_ops",
     "pin_budget_release_ops",
-    "embedded_reply_reuse",
-    "embedded_reply_create",
     "ir_result_moved_bytes",
     "ir_result_copied_bytes",
     "semantic_payload_decoded_bytes",
@@ -198,7 +192,6 @@ thread_local! {
     static HOLD_SEQUENCE: Cell<u64> = const { Cell::new(0) };
     static NEXT_HOLD: Cell<u64> = const { Cell::new(0) };
     static HOLD: RefCell<HoldState> = RefCell::new(HoldState::idle());
-    static REPLY_REUSED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static QUEUE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
@@ -262,7 +255,10 @@ impl RequestState {
             self.sample.invalid_spans += 1;
             return;
         }
-        let frame = self.frames.pop().unwrap();
+        let Some(frame) = self.frames.pop() else {
+            self.sample.invalid_spans += 1;
+            return;
+        };
         let stage = &mut self.sample.stages[frame.stage];
         stage.calls += 1;
         stage.inclusive += elapsed;
@@ -435,7 +431,10 @@ impl HoldState {
             self.invalid_spans += 1;
             return;
         }
-        let frame = self.frames.pop().unwrap();
+        let Some(frame) = self.frames.pop() else {
+            self.invalid_spans += 1;
+            return;
+        };
         let exclusive = elapsed.saturating_sub(frame.children);
         if frame.children > elapsed {
             self.invalid_spans += 1;
@@ -650,31 +649,18 @@ impl Drop for Probe {
     }
 }
 
-/// Embedded enqueue-to-worker delay is adjacent to, NOT part of dispatch time.
-pub(crate) struct QueueContext(Option<u64>, Option<bool>, PhantomData<Rc<()>>);
+#[cfg(test)]
+pub(crate) struct QueueContext(Option<u64>, PhantomData<Rc<()>>);
+#[cfg(test)]
 impl QueueContext {
-    pub(crate) fn completed_inline() -> Self {
-        Self::with_context(Some(0), None)
-    }
-    pub(crate) fn with_reply_reuse(nanos: Option<u64>, reused: bool) -> Self {
-        Self::with_context(nanos, Some(reused))
-    }
-    fn with_context(nanos: Option<u64>, reused: Option<bool>) -> Self {
-        Self(
-            QUEUE.with(|q| q.replace(nanos)),
-            REPLY_REUSED.with(|q| q.replace(reused)),
-            PhantomData,
-        )
-    }
-    #[cfg(test)]
     pub(crate) fn new(nanos: Option<u64>) -> Self {
-        Self::with_context(nanos, None)
+        Self(QUEUE.with(|q| q.replace(nanos)), PhantomData)
     }
 }
+#[cfg(test)]
 impl Drop for QueueContext {
     fn drop(&mut self) {
         QUEUE.with(|q| q.set(self.0));
-        REPLY_REUSED.with(|q| q.set(self.1));
     }
 }
 
@@ -685,14 +671,6 @@ pub(crate) struct RequestGuard {
     _thread: PhantomData<Rc<()>>,
 }
 impl RequestGuard {
-    /// An owned result-cache hit has already proved it will complete here.
-    /// Attribute its bounded lookup prelude without sampling failed probes a
-    /// second time when they later enter the ordinary worker dispatch.
-    pub(crate) fn start_at(operation: &str, started_at: Instant) -> Option<Self> {
-        let mut guard = Self::start(operation)?;
-        guard.start = started_at;
-        Some(guard)
-    }
     pub(crate) fn start(operation: &str) -> Option<Self> {
         let every = sample_every();
         if every == 0 || crate::control_ops::is_control_operation(operation) {
@@ -712,14 +690,7 @@ impl RequestGuard {
             if active.is_some() {
                 return false;
             }
-            let mut sample = Sample::new(sequence, operation, QUEUE.with(|q| q.get()));
-            if let Some(reused) = REPLY_REUSED.with(|q| q.get()) {
-                sample.work[if reused {
-                    Work::EmbeddedReplyReuse
-                } else {
-                    Work::EmbeddedReplyCreate
-                } as usize] = 1;
-            }
+            let sample = Sample::new(sequence, operation, QUEUE.with(|q| q.get()));
             *active = Some(Box::new(RequestState {
                 sample,
                 frames: Vec::with_capacity(MAX_DEPTH),

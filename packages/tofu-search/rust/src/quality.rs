@@ -2,9 +2,9 @@
 //! and one-hop deepen candidate scoring.
 //!
 //! Pure-Rust port of:
-//! - `tofu_search/search/quality.py`
-//! - `tofu_search/search/prefetch_gate.py`
-//! - `tofu_search/search/deepen.py` (pure link harvesting & scoring)
+//! - `tofu_search/search/quality`
+//! - `tofu_search/search/prefetch_gate`
+//! - `tofu_search/search/deepen` (pure link harvesting & scoring)
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -427,6 +427,24 @@ fn serp_identifier_query(query: &str) -> String {
 
 /// Structured query identifiers whose total absence marks an entire SERP batch
 /// unrelated (`quality.query_identifiers`).
+/// CJK subject bigrams used only by the unrelated-SERP guard. The identifier
+/// path deliberately keeps Latin product/version tokens; CJK queries have no
+/// such tokens, so without this a poisoned Chinese SERP passes as "usable".
+fn cjk_subject_terms(query: &str) -> Vec<String> {
+    let subject = query_subject(query);
+    let mut terms = Vec::new();
+    for term in tokenize(&subject) {
+        let chars: Vec<char> = term.chars().collect();
+        if chars.len() >= 2
+            && chars.iter().all(|&ch| crate::lexical::is_cjk(ch))
+            && !terms.contains(&term)
+        {
+            terms.push(term);
+        }
+    }
+    terms
+}
+
 pub fn query_identifiers(query: &str) -> Vec<String> {
     let gate_query = serp_identifier_query(query);
     let subject_query = query_subject(&gate_query);
@@ -483,7 +501,12 @@ pub fn unrelated_serp_evidence(
     query: &str,
     rows: &[RowFields<'_>],
 ) -> Option<UnrelatedSerpEvidence> {
-    let identifiers = query_identifiers(query);
+    let mut identifiers = query_identifiers(query);
+    for term in cjk_subject_terms(query) {
+        if !identifiers.contains(&term) {
+            identifiers.push(term);
+        }
+    }
     if rows.is_empty() || identifiers.is_empty() {
         return None;
     }
@@ -536,10 +559,19 @@ pub fn unrelated_serp_evidence(
         .map(|id| format!(" {} ", matching_text(id)))
         .collect();
 
-    if normalized_ids
-        .iter()
-        .any(|nid| normalized_rows.iter().any(|nr| nr.contains(nid.as_str())))
-    {
+    if normalized_ids.iter().any(|nid| {
+        let id = nid.trim();
+        // `matching_text` keeps a CJK run as one lexeme, so a bigram is a
+        // substring of the row rather than a space-delimited word.
+        let cjk = !id.is_empty() && id.chars().all(crate::lexical::is_cjk);
+        normalized_rows.iter().any(|nr| {
+            if cjk {
+                nr.contains(id)
+            } else {
+                nr.contains(nid.as_str())
+            }
+        })
+    }) {
         return None;
     }
 
@@ -832,7 +864,7 @@ pub fn serp_status_rank(status: &str) -> u8 {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Pre-fetch relevance gate (`search/prefetch_gate.py`)
+//  Pre-fetch relevance gate (`search/prefetch_gate`)
 // ═══════════════════════════════════════════════════════
 
 /// Fail-open lexical overlap check (`prefetch_gate.should_fetch_result`).
@@ -874,7 +906,7 @@ pub fn partition_fetchable(
 }
 
 // ═══════════════════════════════════════════════════════
-//  One-hop deepen link harvesting & scoring (`search/deepen.py`)
+//  One-hop deepen link harvesting & scoring (`search/deepen`)
 // ═══════════════════════════════════════════════════════
 
 /// Harvest `- [anchor](https://url)` lines from `--- Page Links ---` sections
@@ -986,6 +1018,29 @@ mod tests {
 
         // OR branch without identifier fails open
         assert!(unrelated_serp_evidence("GPT-4o OR generic news", &rows).is_none());
+    }
+
+    #[test]
+    fn detects_unrelated_cjk_serp_by_subject_bigrams() {
+        let query = "香港天文台 一號 八號 熱帶氣旋警告 信號 方向";
+        let poisoned = [RowFields {
+            title: "Understanding Friedel Crafts Halogenation - Unacademy",
+            snippet: "Electrophilic aromatic substitution",
+            url: "https://unacademy.com/content/upsc/study-material/chemistry/",
+            full_content: "",
+            source: "Bing",
+        }];
+        let ev = unrelated_serp_evidence(query, &poisoned).unwrap();
+        assert_eq!(ev.reason, "unrelated_serp");
+
+        let relevant = [RowFields {
+            title: "香港熱帶氣旋警告信號 - 維基百科",
+            snippet: "香港天文台發出的熱帶氣旋警告信號",
+            url: "https://zh.wikipedia.org/wiki/香港熱帶氣旋警告信號",
+            full_content: "",
+            source: "Bing",
+        }];
+        assert!(unrelated_serp_evidence(query, &relevant).is_none());
     }
 
     #[test]

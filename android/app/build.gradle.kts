@@ -35,8 +35,8 @@ android {
         applicationId = "com.tofu.client"
         minSdk = 26          // API 26: EncryptedSharedPreferences + modern WebView
         targetSdk = 34
-        versionCode = 20
-        versionName = "0.1.19"
+        versionCode = 21
+        versionName = "0.20.0"
 
         // Pin a pasted report to retained native sources, including same-version
         // local test APKs. No device-side hashing or Git checkout is required.

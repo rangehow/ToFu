@@ -1,5 +1,5 @@
 //! `_dump` / `_load` and the lossless projection storage codec
-//! (`operations_pkg/_common.py`, `projection_codec.py`).
+//! (`operations_pkg/_common`, `projection_codec`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,6 +11,11 @@ use crate::session::SqlValue;
 
 pub const STORAGE_PROJECTION_CODEC_KEY: &str = "_tofuStorageProjectionCodec";
 pub const STORAGE_PROJECTION_CODEC_VERSION: i64 = 1;
+
+/// Python `==` between two JSON objects without wrapping/cloning into `Value`.
+pub fn py_eq_obj(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
+    left.len() == right.len() && left.iter().all(|(key, value)| right.get(key).is_some_and(|other| py_eq(value, other)))
+}
 
 /// Python `==` between two JSON-decoded values (`1 == 1.0 == True`).
 pub fn py_eq(left: &Value, right: &Value) -> bool {
@@ -38,66 +43,92 @@ pub fn py_eq(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn codec_error(_reason: &str) -> StorageError {
+fn codec_error() -> StorageError {
     StorageError::new("database_integrity", "Stored turn projection encoding is invalid")
 }
 
-fn segment_tool_call_id(segment: &Map<String, Value>) -> String {
+fn segment_tool_call_id(segment: &Map<String, Value>) -> &str {
     let id = segment.get("id").filter(|value| json::truthy(value)).or_else(|| segment.get("toolCallId"));
     match id {
-        Some(Value::String(text)) => text.clone(),
-        _ => String::new(),
+        Some(Value::String(text)) => text.as_str(),
+        _ => "",
     }
 }
 
-fn unique_tool_rounds_by_id(tool_rounds: &[Value]) -> HashMap<String, &Map<String, Value>> {
-    let mut indexed = HashMap::new();
-    let mut duplicates = HashSet::new();
+fn unique_tool_rounds_by_id(tool_rounds: &[Value]) -> HashMap<&str, &Map<String, Value>> {
+    let mut indexed: HashMap<&str, &Map<String, Value>> = HashMap::with_capacity(tool_rounds.len());
+    let mut duplicates: HashSet<&str> = HashSet::new();
     for candidate in tool_rounds {
         let Value::Object(round) = candidate else { continue };
         let Some(Value::String(id)) = round.get("toolCallId") else { continue };
         if id.is_empty() {
             continue;
         }
+        let id = id.as_str();
         if indexed.contains_key(id) {
-            duplicates.insert(id.clone());
+            duplicates.insert(id);
             continue;
         }
-        indexed.insert(id.clone(), round);
+        indexed.insert(id, round);
     }
     for id in duplicates {
-        indexed.remove(&id);
+        indexed.remove(id);
     }
     indexed
 }
 
-fn is_projection_shape(value: &Value) -> bool {
-    matches!(value, Value::Object(map)
-        if map.get("segments").is_some_and(Value::is_array) && map.get("toolRounds").is_some_and(Value::is_array))
+fn is_projection_map_shape(map: &Map<String, Value>) -> bool {
+    map.get("segments").is_some_and(Value::is_array) && map.get("toolRounds").is_some_and(Value::is_array)
+}
+
+pub fn is_projection_shape(value: &Value) -> bool {
+    matches!(value, Value::Object(map) if is_projection_map_shape(map))
 }
 
 fn sorted(map: Map<String, Value>) -> Map<String, Value> {
-    let mut entries: Vec<(String, Value)> = map.into_iter().collect();
-    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    entries.into_iter().collect()
+    if map.len() <= 1 {
+        return map;
+    }
+    let mut already_sorted = true;
+    let mut prev: Option<&[u8]> = None;
+    for key in map.keys() {
+        let kb = key.as_bytes();
+        if let Some(p) = prev {
+            if p > kb {
+                already_sorted = false;
+                break;
+            }
+        }
+        prev = Some(kb);
+    }
+    if already_sorted {
+        return map;
+    }
+    let len = map.len();
+    let mut entries: Vec<(String, Value)> = Vec::with_capacity(len);
+    entries.extend(map);
+    entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut out = Map::with_capacity(len);
+    for (k, v) in entries {
+        out.insert(k, v);
+    }
+    out
 }
 
 /// The public projection used the reserved codec namespace.
 #[derive(Debug)]
 pub struct ReservedCodecKey;
 
-/// `encode_projection_for_storage`; `Ok(None)` keeps the projection verbatim.
-pub fn encode_projection(projection: &Value) -> Result<Option<Value>, ReservedCodecKey> {
-    if !is_projection_shape(projection) {
+fn encode_projection_map(map: &Map<String, Value>) -> Result<Option<Value>, ReservedCodecKey> {
+    if !is_projection_map_shape(map) {
         return Ok(None);
     }
-    let map = projection.as_object().expect("projection shape");
     if map.contains_key(STORAGE_PROJECTION_CODEC_KEY) {
         return Err(ReservedCodecKey);
     }
     let segments = map["segments"].as_array().expect("segments");
     let tool_rounds = unique_tool_rounds_by_id(map["toolRounds"].as_array().expect("toolRounds"));
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(segments.len());
     for candidate in segments {
         if let Value::Object(segment) = candidate {
             let id = segment_tool_call_id(segment);
@@ -111,10 +142,10 @@ pub fn encode_projection(projection: &Value) -> Result<Option<Value>, ReservedCo
     for (index, candidate) in segments.iter().enumerate() {
         let Value::Object(segment) = candidate else { continue };
         let id = segment_tool_call_id(segment);
-        if counts.get(&id) != Some(&1) {
+        if counts.get(id) != Some(&1) {
             continue;
         }
-        let Some(round) = tool_rounds.get(&id) else { continue };
+        let Some(round) = tool_rounds.get(id) else { continue };
         let input_from_round = segment.contains_key("input")
             && round.contains_key("toolArgs")
             && py_eq(&segment["input"], &round["toolArgs"]);
@@ -129,7 +160,7 @@ pub fn encode_projection(projection: &Value) -> Result<Option<Value>, ReservedCo
         let mut encoded_segment = segment.clone();
         let mut reference = Map::new();
         reference.insert("segmentIndex".into(), Value::from(index as i64));
-        reference.insert("toolCallId".into(), Value::String(id.clone()));
+        reference.insert("toolCallId".into(), Value::String(id.to_owned()));
         if input_from_round {
             encoded_segment.shift_remove("input");
             reference.insert("inputFromToolRound".into(), Value::Bool(true));
@@ -156,79 +187,101 @@ pub fn encode_projection(projection: &Value) -> Result<Option<Value>, ReservedCo
     Ok(Some(Value::Object(encoded)))
 }
 
+/// `encode_projection_for_storage`; `Ok(None)` keeps the projection verbatim.
+pub fn encode_projection(projection: &Value) -> Result<Option<Value>, ReservedCodecKey> {
+    let Value::Object(map) = projection else { return Ok(None) };
+    encode_projection_map(map)
+}
+
 /// `decode_projection_from_storage`.
 pub fn decode_projection(projection: Value) -> Result<Value, StorageError> {
-    let Value::Object(map) = &projection else { return Ok(projection) };
-    let Some(codec) = map.get(STORAGE_PROJECTION_CODEC_KEY) else { return Ok(projection) };
-    if !is_projection_shape(&projection) {
-        return Err(codec_error("projection shape is missing"));
+    let Value::Object(mut map) = projection else { return Ok(projection) };
+    if !map.contains_key(STORAGE_PROJECTION_CODEC_KEY) {
+        return Ok(Value::Object(map));
     }
-    let Value::Object(codec) = codec else { return Err(codec_error("codec envelope")) };
+    if !is_projection_map_shape(&map) {
+        return Err(codec_error()); // projection shape is missing
+    }
+    let Some(Value::Object(codec)) = map.shift_remove(STORAGE_PROJECTION_CODEC_KEY) else {
+        return Err(codec_error()); // codec envelope
+    };
     if json::as_strict_int(codec.get("version").unwrap_or(&Value::Null)) != Some(STORAGE_PROJECTION_CODEC_VERSION)
         || matches!(codec.get("version"), Some(Value::Bool(_)))
     {
-        return Err(codec_error("unsupported codec version"));
+        return Err(codec_error()); // unsupported codec version
     }
-    let segments = map["segments"].as_array().expect("segments");
-    let references = match codec.get("segmentToolRoundReferences") {
-        Some(Value::Array(references)) if !references.is_empty() && references.len() <= segments.len() => references,
-        _ => return Err(codec_error("reference list is invalid")),
+    let Some(Value::Array(mut decoded_segments)) = map.shift_remove("segments") else {
+        return Err(codec_error()); // projection segments must be a list
     };
-    let tool_rounds = unique_tool_rounds_by_id(map["toolRounds"].as_array().expect("toolRounds"));
-    let mut decoded_segments = segments.clone();
-    let mut seen_indexes = HashSet::new();
-    let mut seen_ids = HashSet::new();
+    let references = match codec.get("segmentToolRoundReferences") {
+        Some(Value::Array(references)) if !references.is_empty() && references.len() <= decoded_segments.len() => {
+            references
+        }
+        _ => return Err(codec_error()), // reference list is invalid
+    };
+    let Some(tool_rounds_raw) = map.get("toolRounds").and_then(Value::as_array) else {
+        return Err(codec_error()); // projection toolRounds must be a list
+    };
+    let tool_rounds = unique_tool_rounds_by_id(tool_rounds_raw);
+    let mut seen_indexes = HashSet::with_capacity(references.len());
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(references.len());
     for reference in references {
-        let Value::Object(reference) = reference else { return Err(codec_error("reference")) };
+        let Value::Object(reference) = reference else {
+            return Err(codec_error()); // reference
+        };
         let index = match reference.get("segmentIndex") {
             Some(Value::Number(number)) => number.as_i64(),
             _ => None,
         };
-        let Some(index) = index.filter(|i| *i >= 0 && (*i as usize) < segments.len()) else {
-            return Err(codec_error("segment index"));
+        let Some(index) = index.filter(|i| *i >= 0 && (*i as usize) < decoded_segments.len()) else {
+            return Err(codec_error()); // segment index
         };
         if !seen_indexes.insert(index) {
-            return Err(codec_error("segment index"));
+            return Err(codec_error()); // segment index
         }
         let id = match reference.get("toolCallId") {
-            Some(Value::String(id)) if !id.is_empty() && !seen_ids.contains(id) => id.clone(),
-            _ => return Err(codec_error("tool-call identity")),
+            Some(Value::String(id)) if !id.is_empty() && !seen_ids.contains(id.as_str()) => id.as_str(),
+            _ => return Err(codec_error()), // tool-call identity
         };
-        seen_ids.insert(id.clone());
-        let Value::Object(candidate) = &decoded_segments[index as usize] else {
-            return Err(codec_error("segment identity"));
+        seen_ids.insert(id);
+        let Value::Object(segment) = &mut decoded_segments[index as usize] else {
+            return Err(codec_error()); // segment identity
         };
-        if segment_tool_call_id(candidate) != id {
-            return Err(codec_error("segment identity"));
+        if segment_tool_call_id(segment) != id {
+            return Err(codec_error()); // segment identity
         }
-        let Some(round) = tool_rounds.get(&id) else { return Err(codec_error("tool round")) };
+        let Some(round) = tool_rounds.get(id) else {
+            return Err(codec_error()); // tool round
+        };
         let restore_input = reference.get("inputFromToolRound") == Some(&Value::Bool(true));
         let restore_content = reference.get("resultContentFromToolRound") == Some(&Value::Bool(true));
         if !restore_input && !restore_content {
-            return Err(codec_error("no restorable field"));
+            return Err(codec_error()); // no restorable field
         }
-        let mut segment = candidate.clone();
         if restore_input && !segment.contains_key("input") {
-            let Some(args) = round.get("toolArgs") else { return Err(codec_error("tool args")) };
+            let Some(args) = round.get("toolArgs") else {
+                return Err(codec_error()); // tool args
+            };
             segment.insert("input".into(), args.clone());
         }
         if restore_content {
-            let Some(Value::Object(result)) = segment.get("result") else {
-                return Err(codec_error("segment result"));
+            let Some(Value::Object(result)) = segment.get_mut("result") else {
+                return Err(codec_error()); // segment result
             };
-            let mut result = result.clone();
             if !result.contains_key("content") {
-                let Some(content) = round.get("toolContent") else { return Err(codec_error("tool result")) };
+                let Some(content) = round.get("toolContent") else {
+                    return Err(codec_error()); // tool result
+                };
                 result.insert("content".into(), content.clone());
             }
-            segment.insert("result".into(), Value::Object(sorted(result)));
+            let taken = std::mem::take(result);
+            *result = sorted(taken);
         }
-        decoded_segments[index as usize] = Value::Object(sorted(segment));
+        let taken = std::mem::take(segment);
+        *segment = sorted(taken);
     }
-    let mut decoded = map.clone();
-    decoded.shift_remove(STORAGE_PROJECTION_CODEC_KEY);
-    decoded.insert("segments".into(), Value::Array(decoded_segments));
-    Ok(Value::Object(sorted(decoded)))
+    map.insert("segments".into(), Value::Array(decoded_segments));
+    Ok(Value::Object(sorted(map)))
 }
 
 /// `_dump(value)`: orjson sorted bytes of the storage-encoded projection,
@@ -241,8 +294,21 @@ pub fn dump(value: &Value) -> OpResult<Vec<u8>> {
     }
 }
 
+/// `_dump(map)` without cloning `Map<String, Value>` into a temporary `Value::Object`.
+pub fn dump_map(map: &Map<String, Value>) -> OpResult<Vec<u8>> {
+    match encode_projection_map(map) {
+        Ok(Some(encoded)) => Ok(json::dumps_sorted(&encoded)),
+        Ok(None) => Ok(json::dumps_map_sorted(map)),
+        Err(ReservedCodecKey) => fail("database_protocol_error", "Projection storage encoding is invalid"),
+    }
+}
+
 pub fn dump_param(value: &Value) -> OpResult<SqlValue> {
     Ok(SqlValue::JsonBytes(dump(value)?))
+}
+
+pub fn dump_map_param(map: &Map<String, Value>) -> OpResult<SqlValue> {
+    Ok(SqlValue::JsonBytes(dump_map(map)?))
 }
 
 /// `_load(column)`: decode stored JSON text/bytes and hydrate projections.
@@ -299,5 +365,56 @@ mod tests {
         assert!(py_eq(&json!(1), &json!(1.0)));
         assert!(py_eq(&json!(true), &json!(1)));
         assert!(!py_eq(&json!("1"), &json!(1)));
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_decode_projection_large() {
+        use std::time::Instant;
+
+        let payload_text = "x".repeat(16 * 1024);
+        let mut segments = Vec::with_capacity(100);
+        let mut tool_rounds = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let cid = format!("call-{i:04}");
+            segments.push(json!({
+                "type": "tool",
+                "id": cid,
+                "name": "read_file",
+                "input": {"path": format!("/repo/src/file_{i}.rs"), "start": 1, "end": 400},
+                "result": {"ok": true, "content": payload_text},
+            }));
+            tool_rounds.push(json!({
+                "toolCallId": cid,
+                "toolName": "read_file",
+                "toolArgs": {"path": format!("/repo/src/file_{i}.rs"), "start": 1, "end": 400},
+                "toolContent": payload_text,
+            }));
+        }
+        let projection = json!({
+            "role": "assistant",
+            "content": "Completed inspecting all files.".repeat(200),
+            "segments": segments,
+            "toolRounds": tool_rounds,
+        });
+        let stored_bytes = dump(&projection).unwrap();
+        let encoded_val = json::loads(&stored_bytes).unwrap();
+
+        let iters = 50usize;
+        let mut total_ms = 0.0f64;
+        let mut last_seg_len = 0usize;
+        for _ in 0..iters {
+            let input = encoded_val.clone();
+            let start = Instant::now();
+            let decoded = decode_projection(input).unwrap();
+            total_ms += start.elapsed().as_secs_f64() * 1000.0;
+            last_seg_len = decoded["segments"].as_array().unwrap().len();
+        }
+        assert_eq!(last_seg_len, 100);
+        eprintln!(
+            "[BENCH] tofu-sql-authority::codec::decode_projection (100 tool segs, {}B stored): {:.3} ms/call",
+            stored_bytes.len(),
+            total_ms / iters as f64
+        );
     }
 }

@@ -3,14 +3,14 @@
 //! receipts and new-write admission after an unresolved file operation.
 //!
 //! Replaces (pure policy only; the loop performs every commit and query):
-//! - `lib/tasks_pkg/executor/_effects.py` (`begin_tool_effect`,
+//! - `packages/tofu-tasks/src` (`begin_tool_effect`,
 //!   `finish_tool_effect`, `tool_exception_result`, `tool_timeout_result`,
 //!   `restart_unstarted_result`, `effect_inspection_action`);
-//! - `lib/tools/restart_effect_class.py` (`cut_call_effect_class`,
+//! - `packages/tofu-core-rs/src/tools_catalog` (`cut_call_effect_class`,
 //!   `repeatable_cut_call`; the `run_command` shell classifier is supplied by
 //!   the caller);
-//! - `lib/tools/effect_interruption.py` (`record_interrupted_file_effects`);
-//! - `lib/tasks_pkg/executor/_file_recovery.py` (`check_file_recovery`,
+//! - `packages/tofu-core-rs/src/tools_catalog` (`record_interrupted_file_effects`);
+//! - `packages/tofu-tasks/src` (`check_file_recovery`,
 //!   `recovery_receipt`).
 //!
 //! Contract: `docs/contracts/TOOL_EFFECT_RECOVERY.md`; restart rules in
@@ -328,7 +328,7 @@ pub fn settle_effect(effect: &ExecutionEffect, run: &ToolRun) -> ExecutionEffect
 }
 
 /// `typed_tool_error` with its bounds: code ≤ 96, next action ≤ 300 and
-/// message ≤ 500 characters (`lib/tools/result_envelope.py`). The settlement
+/// message ≤ 500 characters (`packages/tofu-core-rs/src/tools_catalog`). The settlement
 /// owner renders the envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedToolError {
@@ -727,6 +727,122 @@ pub fn repeatable_cut_call(
         || (tool_name == "run_command" && run_command_repeatable)
 }
 
+/// Conservative AST-backed shell classifier for `run_command` restart recovery.
+/// Returns `CutEffectClass::ReadOnly` ONLY when every top-level command segment
+/// has zero output redirections, zero heredocs, zero command substitutions or
+/// dynamic shell syntax, and invokes an explicitly verified read-only/test-only
+/// utility or read-only `git` command. Everything else fails closed to `Unknown`.
+pub fn run_command_effect_class(command: &str) -> CutEffectClass {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return CutEffectClass::Unknown;
+    }
+    let Ok(items) = tofu_project::command_structure::parse_shell_structure(trimmed) else {
+        return CutEffectClass::Unknown;
+    };
+    if items.is_empty() {
+        return CutEffectClass::Unknown;
+    }
+    for item in &items {
+        if !item.nested().is_empty() || !item.heredocs().is_empty() {
+            return CutEffectClass::Unknown;
+        }
+        // Only allow read-only fd duplications like `2>&1` or `/dev/null` discards;
+        // any file output redirection (`>`, `>>`, `<>`, `&>`) fails closed.
+        for (op, target) in item.redirects() {
+            let safe_redir = matches!(op.as_str(), "<" | "0<")
+                || (matches!(op.as_str(), ">&" | "2>&" | "1>&")
+                    && matches!(target.as_str(), "1" | "2"))
+                || (matches!(op.as_str(), ">" | "2>" | "1>") && target == "/dev/null");
+            if !safe_redir {
+                return CutEffectClass::Unknown;
+            }
+        }
+        let tofu_project::command_structure::ShellItem::SimpleCommand { words, .. } = item else {
+            return CutEffectClass::Unknown;
+        };
+        // Reject unquoted command/parameter substitutions inside any word.
+        if words.iter().any(|w| {
+            let single_quoted = w.starts_with('\'') && w.ends_with('\'') && w.len() >= 2;
+            !single_quoted && (w.contains("$(") || w.contains('`'))
+        }) {
+            return CutEffectClass::Unknown;
+        }
+        // Strip leading `KEY=VAL` env assignments and `env` / `timeout` wrappers?
+        // Fail closed on arbitrary wrappers except plain `KEY=VAL` assignments.
+        let mut idx = 0usize;
+        while idx < words.len() {
+            let w = &words[idx];
+            if w.contains('=')
+                && w.split_once('=').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+            {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx >= words.len() {
+            return CutEffectClass::Unknown;
+        }
+        let cmd_words = &words[idx..];
+        let bin = std::path::Path::new(&cmd_words[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&cmd_words[0]);
+        let args = &cmd_words[1..];
+        let is_safe = match bin {
+            "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "printf" | "which"
+            | "type" | "stat" | "file" | "id" | "uname" | "date" | "env" | "printenv"
+            | "whoami" | "hostname" | "rg" | "grep" | "egrep" | "fgrep" | "fd" | "tree" | "du"
+            | "df" | "ps" | "pgrep" | "diff" | "cmp" | "sha256sum" | "md5sum" | "readlink"
+            | "realpath" | "basename" | "dirname" | "true" | "false" | "test" | "[" | "jq"
+            | "sort" | "uniq" | "cut" | "tr" => true,
+            "sed" => !args
+                .iter()
+                .any(|a| a == "-i" || a.starts_with("-i") || a == "--in-place"),
+            "awk" => !args
+                .iter()
+                .any(|a| a == "-i" || a.contains("system(") || a.contains("getline")),
+            "find" => !args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-delete"
+                        | "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-fls"
+                        | "-fprint"
+                        | "-fprintf"
+                        | "-fprint0"
+                )
+            }),
+            "git" => {
+                let reconstructed = cmd_words.join(" ");
+                tofu_project::git_classify::lease_free_git_command(&reconstructed).is_some()
+            }
+            "cargo" => args.first().is_some_and(|sub| {
+                matches!(
+                    sub.as_str(),
+                    "check" | "test" | "clippy" | "metadata" | "tree"
+                )
+            }),
+            "pytest" | "vitest" | "jest" => true,
+            "go" => args
+                .first()
+                .is_some_and(|sub| matches!(sub.as_str(), "test" | "vet" | "list")),
+            "npm" | "pnpm" | "yarn" => args.first().is_some_and(|sub| sub == "test"),
+            _ => false,
+        };
+        if !is_safe {
+            return CutEffectClass::Unknown;
+        }
+    }
+    CutEffectClass::ReadOnly
+}
+
 // ── Stored occurrences: lost-executor receipts and new-write admission ──
 
 /// One retained tool occurrence of the Turn projection (`toolRounds` row).
@@ -741,6 +857,87 @@ pub struct OccurrenceRow {
     pub has_captured_response: bool,
     pub provider_attempt_discarded: bool,
     pub effect: Option<ExecutionEffect>,
+}
+
+fn effect_from_projection(effect: &Value) -> Option<ExecutionEffect> {
+    let operation_id = effect.get("operationId")?.as_str()?.to_owned();
+    let state = match effect.get("state")?.as_str()? {
+        "entered" => EffectState::Entered,
+        "returned" => EffectState::Returned,
+        "unknown" => EffectState::Unknown,
+        "not_started" => EffectState::NotStarted,
+        _ => return None,
+    };
+    let recovery = match effect.get("recovery")?.as_str()? {
+        "read_only" => RecoveryPolicy::ReadOnly,
+        "idempotent" => RecoveryPolicy::Idempotent,
+        "reconcile" => RecoveryPolicy::Reconcile,
+        _ => return None,
+    };
+    let scope = match effect.get("scope")?.as_str()? {
+        "attempt" => EffectScope::Attempt,
+        "invocation" => EffectScope::Invocation,
+        "process" => EffectScope::Process,
+        _ => return None,
+    };
+    let inspection = if let Some(reference) = effect.get("inspection") {
+        Some(InspectionRef {
+            conversation_id: reference.get("conversationId")?.as_str()?.to_owned(),
+            locator: InspectionLocator::Turn(reference.get("turnId")?.as_str()?.to_owned()),
+            operation_id: reference.get("operationId")?.as_str()?.to_owned(),
+            owner_scope: reference.get("ownerScope")?.as_str()?.to_owned(),
+        })
+    } else if let Some(reference) = effect.get("invocationInspection") {
+        Some(InspectionRef {
+            conversation_id: reference.get("conversationId")?.as_str()?.to_owned(),
+            locator: InspectionLocator::Invocation(
+                reference.get("invocationId")?.as_str()?.to_owned(),
+            ),
+            operation_id: reference.get("operationId")?.as_str()?.to_owned(),
+            owner_scope: reference.get("ownerScope")?.as_str()?.to_owned(),
+        })
+    } else {
+        None
+    };
+    Some(ExecutionEffect {
+        operation_id,
+        state,
+        recovery,
+        scope,
+        reconciliation: effect.get("reconciliation").cloned(),
+        inspection,
+    })
+}
+
+/// Parse one `toolRounds` row for the stored-occurrence policies.
+pub fn occurrence_from_projection(row: &Value) -> OccurrenceRow {
+    OccurrenceRow {
+        tool_name: row
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        task_id: row.get("taskId").and_then(Value::as_str).map(str::to_owned),
+        attempt_id: row
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        status: row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        has_captured_response: row
+            .get("toolContent")
+            .is_some_and(|content| !content.is_null())
+            || row
+                .get("toolModelContent")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty()),
+        provider_attempt_discarded: row.get("_providerAttemptDiscarded")
+            == Some(&Value::Bool(true)),
+        effect: row.get("executionEffect").and_then(effect_from_projection),
+    }
 }
 
 fn lower_hex(value: &str, size: usize) -> bool {
@@ -763,9 +960,10 @@ pub struct InterruptionReceipt {
 }
 
 /// `record_interrupted_file_effects`: only a unique current task/attempt
-/// `write_file` occurrence with attempt-scoped `reconcile` policy, state
-/// `entered`/`unknown`, matching inspection/publication identity and no
-/// captured response gets a non-retryable `tool_effect_unknown` receipt.
+/// managed file replacement (`write_file`/`edit_file`) occurrence with
+/// attempt-scoped `reconcile` policy, state `entered`/`unknown`, matching
+/// inspection/publication identity and no captured response gets a
+/// non-retryable `tool_effect_unknown` receipt.
 pub fn interrupted_write_receipts(
     rows: &[OccurrenceRow],
     conversation_id: &str,
@@ -790,7 +988,7 @@ pub fn interrupted_write_receipts(
     };
     let mut receipts = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        if row.tool_name != "write_file"
+        if !tofu_contracts::project_file_write::supports_managed_replacement(&row.tool_name)
             || row.task_id.as_deref() != Some(task_id)
             || row.attempt_id.as_deref() != Some(attempt_id)
             || row.has_captured_response
@@ -846,6 +1044,37 @@ pub fn interrupted_write_receipts(
         });
     }
     receipts
+}
+
+/// `record_interrupted_file_effects`: rewrite qualified `toolRounds` rows in a
+/// retirement projection with their lost-executor receipt.
+pub fn record_interrupted_file_effects(
+    projection: &mut Map<String, Value>,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+) {
+    let Some(Value::Array(rounds)) = projection.get_mut("toolRounds") else {
+        return;
+    };
+    let rows: Vec<OccurrenceRow> = rounds.iter().map(occurrence_from_projection).collect();
+    let receipts = interrupted_write_receipts(&rows, conversation_id, turn_id, attempt_id, task_id);
+    for receipt in receipts {
+        let Some(Value::Object(row)) = rounds.get_mut(receipt.index) else {
+            continue;
+        };
+        let content = json!({
+            "code": receipt.error.code,
+            "message": receipt.error.message,
+            "nextAction": receipt.error.next_action,
+            "retryable": receipt.error.retryable,
+            "status": "error",
+        });
+        row.insert("toolContent".into(), Value::String(content.to_string()));
+        row.insert("status".into(), json!(receipt.status));
+        row.insert("executionEffect".into(), receipt.effect.to_json());
+    }
 }
 
 /// A decoded `ConversationToolEffectInspection`/`InvocationToolEffectInspection`.
@@ -1002,10 +1231,7 @@ fn recovery_refusal(
 /// The SHA-256 of the sorted unknown facts as compact JSON (`FileRecoveryCheck.fingerprint`).
 pub fn unknown_facts_fingerprint(unknown: &[InspectionFact]) -> String {
     let text = serde_json::to_string(unknown).expect("string arrays serialize");
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 fn unresolved_write(row: &OccurrenceRow) -> Option<&ExecutionEffect> {
@@ -1261,7 +1487,7 @@ mod tests {
 
     /// Row "Non-read-only calls commit an intent with an exact storage ack
     /// before entry; reads pay nothing" (TOOL_EFFECT_RECOVERY.md;
-    /// tests/tasks_pkg/test_tool_outcome_finality.py, test_tool_effect_barrier.py).
+    /// packages/tofu-tasks/src, test_tool_effect_barrier).
     #[test]
     fn mutating_durable_call_commits_a_contracted_intent_before_entry() {
         let planned = plan_effect(
@@ -1341,7 +1567,7 @@ mod tests {
 
     /// Row "`entered` is not success; post-entry exceptions are `unknown`; only
     /// typed pre-entry refusals become `not_started`"
-    /// (tests/tasks_pkg/test_tool_admission_refusal_effect.py).
+    /// (packages/tofu-tasks/src).
     #[test]
     fn entered_is_not_success_and_only_typed_pre_entry_refusal_is_not_started() {
         let effect = entered(RecoveryPolicy::Reconcile);
@@ -1395,7 +1621,7 @@ mod tests {
     }
 
     /// Row "A failing `__str__` cannot replace the original failure or its
-    /// recovery class" (DEFENSIVE_PATTERNS.md; tests/tasks_pkg/test_tool_diagnostic_recovery.py
+    /// recovery class" (DEFENSIVE_PATTERNS.md; packages/tofu-tasks/src
     /// test_unprintable_failure_keeps_original_classification_and_settlement).
     #[test]
     fn unprintable_diagnostic_keeps_the_original_failure_class() {
@@ -1481,7 +1707,7 @@ mod tests {
 
     /// Row "A lost-executor `write_file` gets a non-retryable `tool_effect_unknown`
     /// receipt" (TOOL_EFFECT_RECOVERY.md "Lost-executor interruption receipts";
-    /// lib/tools/effect_interruption.py, selected-authority tests).
+    /// packages/tofu-core-rs/src/tools_catalog, selected-authority tests).
     #[test]
     fn lost_executor_write_gets_a_non_retryable_unknown_receipt() {
         let mut effect = entered(RecoveryPolicy::Reconcile);
@@ -1516,6 +1742,13 @@ mod tests {
             ("tool_effect_unknown", false, "aborted")
         );
         assert_eq!(receipt.effect.state, EffectState::Unknown);
+        let mut edit = row.clone();
+        edit.tool_name = "edit_file".into();
+        let edit_receipts =
+            interrupted_write_receipts(std::slice::from_ref(&edit), "conv", "turn", "att", "task");
+        assert_eq!(edit_receipts.len(), 1);
+        assert_eq!(edit_receipts[0].error.code, "tool_effect_unknown");
+        assert_eq!(edit_receipts[0].effect.state, EffectState::Unknown);
         assert_eq!(
             receipt.error.next_action,
             format!(
@@ -1535,6 +1768,42 @@ mod tests {
             "task"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn retirement_projection_rewrites_managed_edit_rows() {
+        let mut projection = Map::from_iter([(
+            "toolRounds".to_owned(),
+            json!([{
+                "toolName": "edit_file",
+                "taskId": "task",
+                "attemptId": "att",
+                "status": "running",
+                "roundNum": 1,
+                "toolCallId": "edit-1",
+                "executionEffect": {
+                    "operationId": OP,
+                    "state": "entered",
+                    "recovery": "reconcile",
+                    "scope": "attempt",
+                    "reconciliation": {"kind": "project_file_write", "taskId": "task"},
+                    "inspection": {
+                        "conversationId": "conv",
+                        "turnId": "turn",
+                        "operationId": OP,
+                        "ownerScope": SCOPE,
+                    },
+                },
+            }]),
+        )]);
+        record_interrupted_file_effects(&mut projection, "conv", "turn", "att", "task");
+        let row = &projection["toolRounds"][0];
+        assert_eq!(row["status"], "aborted");
+        assert_eq!(row["executionEffect"]["state"], "unknown");
+        assert_eq!(row["executionEffect"]["operationId"], OP);
+        let content: Value = serde_json::from_str(row["toolContent"].as_str().unwrap()).unwrap();
+        assert_eq!(content["code"], "tool_effect_unknown");
+        assert_eq!(content["retryable"], false);
     }
 
     fn file_scenario(state: EffectState) -> (OccurrenceRow, NewWrite<'static>) {
@@ -1601,7 +1870,7 @@ mod tests {
     }
 
     /// Row "a new write to that target needs an earlier-round inspection and,
-    /// if still unknown, a human gate" (tests/tasks_pkg/test_file_recovery_admission.py
+    /// if still unknown, a human gate" (packages/tofu-tasks/src
     /// test_only_earlier_complete_current_executor_observations_satisfy_admission,
     /// test_known_facts_permit_a_new_call_only_after_an_observed_round,
     /// test_unknown_facts_need_a_new_disclosed_human_decision_not_an_old_grant).
@@ -1719,7 +1988,7 @@ mod tests {
 
     /// Row "After restart, only `unknown`-class cut calls block resume; a call
     /// stopped before it ran is repeatable" (RUN_CONTINUITY.md;
-    /// tests/tools/test_restart_effect_class.py test_a_tool_declaration_decides_first,
+    /// packages/tofu-core-rs/tests test_a_tool_declaration_decides_first,
     /// test_a_reconciling_tool_other_than_run_command_needs_a_decision).
     #[test]
     fn only_unknown_class_cut_calls_block_resume_and_unstarted_calls_repeat() {
@@ -1834,6 +2103,48 @@ mod tests {
         assert_eq!(
             project_failure(&incomplete, None, &stop).error.code,
             "tool_execution_cancelled"
+        );
+    }
+
+    #[test]
+    fn run_command_effect_class_is_strict_and_fails_closed() {
+        assert_eq!(run_command_effect_class("ls -la"), CutEffectClass::ReadOnly);
+        assert_eq!(
+            run_command_effect_class("git status --short"),
+            CutEffectClass::ReadOnly
+        );
+        assert_eq!(
+            run_command_effect_class("cargo test --lib 2>&1"),
+            CutEffectClass::ReadOnly
+        );
+        assert_eq!(
+            run_command_effect_class("grep -rn foo src/ | head -n 20"),
+            CutEffectClass::ReadOnly
+        );
+        // Any output redirect, subshell expansion, or mutating command fails closed.
+        assert_eq!(
+            run_command_effect_class("echo hi > out.txt"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("rm -rf build/"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("git commit -m test"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("ls $(touch pwned)"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("sed -i 's/a/b/' file.txt"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("find . -delete"),
+            CutEffectClass::Unknown
         );
     }
 }

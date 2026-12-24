@@ -99,6 +99,8 @@ fn acceptance_01_ssh_node_without_model_credentials() {
                 identity: None,
                 host_key_sha256: "SHA256:abcdefghijklmnop".into(),
                 connect_timeout_s: 15,
+                proxy_jump: None,
+                control_persist_s: None,
             },
             roots: vec![tofu_resource_fabric::inventory::RootProjection {
                 resource_id: Some(ResourceId::parse("backend").unwrap()),
@@ -146,6 +148,7 @@ fn acceptance_01_ssh_node_without_model_credentials() {
                 primary: true,
             }],
             default_policy: PlacementMode::WorkspaceAffinity,
+            requirements: Default::default(),
         }],
         services: Vec::new(),
         manifests: Vec::new(),
@@ -602,25 +605,35 @@ fn acceptance_13_results_are_traceable() {
 /// 14. The deployed project protocol, local tools and model location still line up.
 #[test]
 fn acceptance_14_existing_owners_still_match() {
-    // The Rust native adapter must use the deployed bridge command names.
-    let python = std::fs::read_to_string("../../lib/tasks_pkg/handlers/project.py");
-    if let Ok(source) = python {
-        for operation in [
-            WorkspaceOperation::ListDir,
-            WorkspaceOperation::ReadFiles,
-            WorkspaceOperation::WriteFile,
-            WorkspaceOperation::ApplyDiff,
-            WorkspaceOperation::EditFile,
-            WorkspaceOperation::Search,
-            WorkspaceOperation::Find,
-            WorkspaceOperation::RunCommand,
-        ] {
-            let name = command_name(operation);
-            assert!(
-                source.contains(name),
-                "deployed project handler no longer mentions {name}"
-            );
-        }
+    // The Rust native adapter command names and permission tiers must match the
+    // authoritative desktop_node_v1 contract table (never grep raw `.rs` source).
+    let contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/desktop_node_v1.schema.json"
+    ))
+    .expect("desktop_node_v1.schema.json must be valid JSON");
+    let command_tiers = contract["x-command-tiers"]
+        .as_object()
+        .expect("desktop_node_v1 contract must declare x-command-tiers");
+    for operation in [
+        WorkspaceOperation::ListDir,
+        WorkspaceOperation::ReadFiles,
+        WorkspaceOperation::WriteFile,
+        WorkspaceOperation::ApplyDiff,
+        WorkspaceOperation::EditFile,
+        WorkspaceOperation::Search,
+        WorkspaceOperation::Find,
+        WorkspaceOperation::RunCommand,
+    ] {
+        let name = command_name(operation);
+        let contract_tier = command_tiers
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("desktop_node_v1 x-command-tiers missing command {name}"));
+        assert_eq!(
+            contract_tier,
+            required_tier(operation),
+            "tier mismatch between desktop_node_v1 contract and native adapter for {name}"
+        );
     }
 
     // Local read/write keeps its versioned, atomic semantics.
@@ -660,6 +673,8 @@ fn acceptance_14_existing_owners_still_match() {
         identity: None,
         host_key_sha256: "SHA256:abcdefghijklmnop".into(),
         connect_timeout_s: 15,
+        proxy_jump: None,
+        control_persist_s: None,
     };
     let command = build_command(
         &access,

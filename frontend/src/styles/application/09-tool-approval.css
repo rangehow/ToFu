@@ -1,97 +1,144 @@
-
 /* ═══════════════════════════════════════════
-   ★ Pending Approval (manual project tool)
+   ★ Pending Approval & Write-Gate Refusal (strict tokens, calm editorial)
    ═══════════════════════════════════════════ */
-.ptool-pending-wrap {
-  margin: 2px 0;
-  border: 1px solid rgba(234,179,8,0.3);
+.ptool-pending-wrap,
+.pending-tool-card {
+  margin: var(--space-2) var(--space-0);
+  border: 1px solid var(--warning-border);
+  border-left: 3px solid var(--warning-text);
   border-radius: var(--radius-sm);
-  background: rgba(234,179,8,0.04);
+  background: var(--surface-elevated);
   overflow: hidden;
-  animation: ptoolPendingPulse 2.5s ease-in-out infinite;
+  box-shadow: var(--shadow-card);
 }
-@keyframes ptoolPendingPulse {
-  0%, 100% { border-color: rgba(234,179,8,0.3); box-shadow: 0 0 0 0 rgba(234,179,8,0); }
-  50%      { border-color: rgba(234,179,8,0.55); box-shadow: 0 0 8px -2px rgba(234,179,8,0.12); }
+.ptool-pending-wrap .ptool-line.ptool-pending,
+.pending-tool-card .ptool-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-primary);
+  background: var(--warning-bg);
+  border-bottom: 1px solid var(--warning-border);
 }
-.ptool-pending-wrap .ptool-line.ptool-pending {
-  color: #fbbf24;
-  background: rgba(234,179,8,0.06);
-  border-bottom: 1px solid rgba(234,179,8,0.12);
+.pending-tool-card .ptool-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
 }
-.ptool-badge-warn {
+.pending-tool-card .ptool-body {
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.pending-tool-card .ptool-summary {
+  font-size: var(--font-size-sm);
+  line-height: var(--leading-title);
+  color: var(--text-secondary);
+}
+.pending-tool-card .ptool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.pending-tool-card .ptool-btn {
+  min-height: var(--control-h-sm);
+  padding: var(--space-0) var(--space-3);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--surface-control);
+  color: var(--text-primary);
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+}
+.pending-tool-card .ptool-btn:hover {
+  background: var(--bg-hover);
+}
+.pending-tool-card .ptool-btn-approve {
+  background: var(--accent);
+  color: var(--text-on-accent);
+  border-color: transparent;
+}
+.pending-tool-card .ptool-btn-approve:hover {
+  background: var(--accent-hover);
+  color: var(--text-on-accent);
+}
+.pending-tool-card .ptool-btn-reject {
+  color: var(--error-text);
+  border-color: var(--error-border);
+  background: var(--error-bg);
+}
+.pending-tool-card .ptool-btn-reject:hover {
+  border-color: var(--error-text);
+}
+.ptool-badge-warn,
+.ptool-badge-pending {
   color: var(--chip-warn-color);
   background: var(--chip-warn-bg);
   border: 1px solid var(--chip-warn-border);
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px var(--space-2);
-  border-radius: 8px;
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill);
   white-space: nowrap;
-  animation: ptoolBadgeBlink 1.8s ease-in-out infinite;
 }
 
-/* ── Write-gate refusal (stale / read-first interception) ──
- * Static amber — a terminal intercepted state, NOT a transient warning, so
- * the header badge opts out of the warn blink via .ptool-badge-gate. The
- * notice card explains WHY the write was intercepted and that the assistant
- * re-reads + re-issues on its own (no user action). */
+/* ── Write-gate refusal (stale / read-first interception) ── */
 .ptool-badge-gate { animation: none; }
 .ptool-gate-note {
   display: flex;
-  gap: 10px;
+  gap: var(--space-3);
   align-items: flex-start;
-  margin: 2px var(--space-2) var(--space-2) var(--space-6);
+  margin: var(--space-1) var(--space-2) var(--space-2) var(--space-6);
   padding: var(--space-2) var(--space-3);
-  border: 1px solid rgba(245,158,11,0.28);
+  border: 1px solid var(--warning-border);
   border-radius: var(--radius-sm);
-  background: rgba(245,158,11,0.07);
+  background: var(--warning-bg);
 }
-.ptool-gate-note-icon { color: #f59e0b; flex: none; margin-top: 1px; }
+.ptool-gate-note-icon { color: var(--warning-text); flex: none; margin-top: var(--space-0); }
 .ptool-gate-note-icon > svg { display: block; }
 .ptool-gate-note-body { min-width: 0; }
-.ptool-gate-note-title { font-size: var(--font-size-sm); font-weight: 600; color: #f59e0b; margin-bottom: 3px; }
-.ptool-gate-note-text { font-size: var(--font-size-sm); line-height: 1.55; color: var(--text-secondary); }
-.ptool-gate-note-path { font-size: var(--font-size-xs); padding: 0 5px; border-radius: 4px; background: rgba(245,158,11,0.13); color: var(--text-primary); }
+.ptool-gate-note-title { font-size: var(--font-size-sm); font-weight: var(--weight-semibold); color: var(--warning-text); margin-bottom: var(--space-1); }
+.ptool-gate-note-text { font-size: var(--font-size-sm); line-height: var(--leading-title); color: var(--text-secondary); }
+.ptool-gate-note-path { font-size: var(--font-size-xs); font-family: var(--font-mono); padding: var(--space-0) var(--space-1); border-radius: var(--radius-xs); background: var(--surface-panel); color: var(--text-primary); }
 
-/* ── Rejected hallucinated tool call (not a real tool, never executed) ── */
-.ptool-line.ptool-rejected {
-  opacity: 0.92;
-}
-.ptool-line.ptool-rejected .ptool-icon { opacity: 0.5; }
+/* ── Rejected hallucinated tool call ── */
+.ptool-line.ptool-rejected { opacity: 0.92; }
+.ptool-line.ptool-rejected .ptool-icon { opacity: 0.55; }
 .ptool-reject-name {
   text-decoration: line-through;
-  text-decoration-color: rgba(239,68,68,0.6);
-  color: var(--text-muted, #9ca3af);
+  text-decoration-color: var(--error-text);
+  color: var(--text-tertiary);
 }
 .ptool-badge-reject {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  color: #ef4444;
-  background: rgba(239,68,68,0.12);
-  border: 1px solid rgba(239,68,68,0.3);
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px var(--space-2);
-  border-radius: 8px;
+  color: var(--error-text);
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill);
   white-space: nowrap;
 }
 .ptool-reject-hint {
   font-size: var(--font-size-xs);
-  color: var(--text-muted, #9ca3af);
-  margin-left: 2px;
+  color: var(--text-tertiary);
+  margin-left: var(--space-1);
 }
 .ptool-reject-sugg {
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  font-size: 10.5px;
-  color: var(--accent, #6ea8fe);
-  background: rgba(110,168,254,0.1);
-  border: 1px solid rgba(110,168,254,0.2);
-  border-radius: 5px;
-  padding: 0 5px;
-}
-@keyframes ptoolBadgeBlink {
-  0%, 100% { opacity: 1; }
-  50%      { opacity: 0.6; }
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--accent);
+  background: var(--accent-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  padding: var(--space-0) var(--space-1);
 }

@@ -6,7 +6,6 @@ pub(crate) mod policy;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +14,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Failure, OpResult, StorageError};
+use crate::platform;
 use crate::session::Session;
+
+// Reuses the 64 KiB small-metadata bound from `lease.rs` / `fastpath/storage.rs`
+// (`tofu.storage-backup.v1` is a single-artifact JSON object; `policy.rs` caps
+// `publication_valid` even tighter at 16 KiB).
+const MAX_MANIFEST_BYTES: u64 = 65536;
 
 fn io(error: std::io::Error) -> Failure {
     Failure::Internal(error.to_string())
@@ -35,7 +40,7 @@ fn appended(path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub(crate) fn sync_directory(path: &Path) -> OpResult<()> {
-    File::open(path).map_err(io)?.sync_all().map_err(io)
+    platform::sync_directory(path).map_err(io)
 }
 
 pub(crate) fn sync_file(path: &Path) -> OpResult<()> {
@@ -43,14 +48,31 @@ pub(crate) fn sync_file(path: &Path) -> OpResult<()> {
 }
 
 pub(crate) fn load_manifest(path: &Path) -> OpResult<Option<Value>> {
+    let unreadable =
+        || -> Failure { StorageError::new("database_integrity", "backup checksum manifest is unreadable").into() };
     let manifest_path = appended(path, ".manifest.json");
-    if !manifest_path.is_file() {
-        return Ok(None);
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(unreadable());
     }
-    let bytes = fs::read(&manifest_path)
-        .map_err(|_| StorageError::new("database_integrity", "backup checksum manifest is unreadable"))?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| StorageError::new("database_integrity", "backup checksum manifest is unreadable"))?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    platform::set_open_nofollow(&mut options, true);
+    let file = match options.open(&manifest_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unreadable()),
+    };
+    let metadata = file.metadata().map_err(|_| unreadable())?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(unreadable());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes).map_err(|_| unreadable())?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(unreadable());
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
     if !value.is_object() {
         return Err(StorageError::new("database_integrity", "backup checksum manifest is invalid").into());
     }
@@ -58,13 +80,26 @@ pub(crate) fn load_manifest(path: &Path) -> OpResult<Option<Value>> {
 }
 
 pub(crate) fn write_json(path: &Path, value: &Value) -> OpResult<()> {
-    let replacement = appended(path, ".new");
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&replacement).map_err(io)?;
-    file.write_all(&crate::json::dumps_sorted(value)).map_err(io)?;
-    file.write_all(b"\n").map_err(io)?;
-    file.sync_all().map_err(io)?;
-    fs::rename(replacement, path).map_err(io)?;
-    sync_directory(path.parent().expect("manifest parent"))
+    let replacement = appended(path, &format!(".new-{}", uuid::Uuid::new_v4().simple()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    platform::set_open_mode(&mut options, 0o600);
+    platform::set_open_nofollow(&mut options, true);
+    let mut file = options.open(&replacement).map_err(io)?;
+    let result = (|| {
+        platform::set_file_mode(&file, 0o600).map_err(io)?;
+        file.write_all(&crate::json::dumps_sorted(value)).map_err(io)?;
+        file.write_all(b"\n").map_err(io)?;
+        file.sync_all().map_err(io)?;
+        drop(file);
+        fs::rename(&replacement, path).map_err(io)?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        sync_directory(parent)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&replacement);
+    }
+    result
 }
 
 pub(crate) fn checksum(path: &Path, at: Instant) -> OpResult<String> {
@@ -79,59 +114,57 @@ pub(crate) fn checksum(path: &Path, at: Instant) -> OpResult<String> {
         }
         digest.update(&buffer[..count]);
     })();
-    unsafe {
-        libc::posix_fadvise(input.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
-    }
+    platform::advise_dontneed(&input);
     result
 }
 
 pub(crate) fn timestamps() -> (String, String) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock");
-    let seconds = now.as_secs() as libc::time_t;
-    let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // gmtime_r writes only caller-owned memory and strftime receives fixed formats.
-    unsafe {
-        libc::gmtime_r(&seconds, utc.as_mut_ptr());
-        let utc = utc.assume_init();
-        let format = |pattern: &[u8]| {
-            let mut bytes = [0u8; 64];
-            let len = libc::strftime(bytes.as_mut_ptr().cast(), bytes.len(), pattern.as_ptr().cast(), &utc);
-            String::from_utf8_lossy(&bytes[..len]).into_owned()
-        };
-        (format(b"%Y%m%dT%H%M%SZ\0"), format!("{}.{:06}+00:00", format(b"%Y-%m-%dT%H:%M:%S\0"), now.subsec_micros()))
-    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    platform::format_utc_timestamps(now)
 }
 
-struct ManifestLock(Option<File>);
+struct ManifestLock(File);
 
 impl ManifestLock {
     fn acquire(manifest: &Path) -> OpResult<Self> {
-        let file = OpenOptions::new().write(true).create(true).truncate(false).open(appended(manifest, ".lock")).ok();
+        let lock_path = appended(manifest, ".lock");
+        let invalid = || -> Failure {
+            StorageError::new("database_integrity", "backup manifest lock must be a regular file").into()
+        };
+        #[cfg(not(unix))]
+        if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(invalid());
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        platform::set_open_mode(&mut options, 0o600);
+        platform::set_open_nofollow(&mut options, true);
+        let file = match options.open(&lock_path) {
+            Ok(file) => file,
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Err(invalid()),
+            Err(error) => return Err(io(error)),
+        };
+        if !file.metadata().map_err(io)?.file_type().is_file() {
+            return Err(invalid());
+        }
         // json_store.locked_path also degrades on filesystems without flock;
         // the caller's backup lock still excludes concurrent local jobs.
-        if let Some(file) = &file {
-            unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_EX);
-            }
-        }
+        let _ = platform::lock_exclusive(&file);
         Ok(Self(file))
     }
 }
 
 impl Drop for ManifestLock {
     fn drop(&mut self) {
-        if let Some(file) = &self.0 {
-            unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        platform::unlock_file(&self.0);
     }
 }
 
 pub(crate) fn job(temporary: &Path, source: &Path, state: &str, estimate: u64, pages: Option<i32>) -> OpResult<()> {
     let _lock = ManifestLock::acquire(&appended(temporary, ".job.json"))?;
     let mut value = json!({"version":1,"pid":std::process::id(),"source":source,
-        "temporary_path":temporary,"state":state,"updated_at":SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock").as_secs_f64(),
+        "temporary_path":temporary,"state":state,"updated_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
         "estimated_bytes":estimate});
     if let Some(pages) = pages {
         value["total_pages"] = json!(pages);
@@ -153,10 +186,38 @@ pub(crate) fn retire_job(path: &Path) -> OpResult<()> {
 }
 
 pub(crate) fn cleanup(path: &Path) -> OpResult<()> {
-    unlink(path)?;
-    unlink(&appended(path, "-wal"))?;
-    unlink(&appended(path, "-shm"))?;
-    retire_job(path)
+    let mut failure = None;
+    let mut attempt = |result: OpResult<()>| {
+        if let Err(error) = result {
+            failure.get_or_insert(error);
+        }
+    };
+    attempt(unlink(path));
+    attempt(unlink(&appended(path, "-wal")));
+    attempt(unlink(&appended(path, "-shm")));
+    attempt(retire_job(path));
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn finish_backup_attempt(
+    result: OpResult<Value>,
+    temporary: &Path,
+    target: &Path,
+    manifest_path: &Path,
+) -> OpResult<Value> {
+    if result.is_ok() {
+        retire_job(temporary)?;
+        return result;
+    }
+    let _ = cleanup(temporary);
+    if target.exists() && !manifest_path.exists() {
+        let _ = unlink(target);
+    }
+    let _ = retire_job(temporary);
+    result
 }
 
 fn copy(
@@ -227,11 +288,12 @@ pub fn backup_from_connection_with_mode(
     let (stamp, _) = timestamps();
     let id = uuid::Uuid::new_v4().simple().to_string();
     let target = backups.join(format!("storage-sqlite-{stamp}-{}.sqlite3", &id[..8]));
-    let temporary = backups.join(format!(
-        ".{}.tmp-{}",
-        target.file_name().expect("target").to_string_lossy(),
-        uuid::Uuid::new_v4().simple()
-    ));
+    let target_name = target
+        .file_name()
+        .ok_or_else(|| Failure::Internal("backup target path has no file name".into()))?
+        .to_string_lossy()
+        .into_owned();
+    let temporary = backups.join(format!(".{target_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
     if target.exists() {
         return Err(StorageError::new("database_conflict", "Backup target already exists").into());
     }
@@ -275,7 +337,7 @@ pub fn backup_from_connection_with_mode(
             "format": "tofu.storage-backup.v1",
             "backend": "sqlite",
             "created_at": timestamps().1,
-            "artifact": target.file_name().expect("target").to_string_lossy(),
+            "artifact": target_name,
             "bytes": bytes,
             "sha256": sha256,
             "integrity": "ok"
@@ -286,12 +348,17 @@ pub fn backup_from_connection_with_mode(
         write_json(&manifest_path, &manifest)?;
         let pruned = policy::prune(&backups, &target)?;
         let relative = |path: &Path| {
+            if project_root == Path::new(".") && !path.is_absolute() {
+                return Ok(path.strip_prefix(project_root).unwrap_or(path).to_string_lossy().into_owned());
+            }
             path.strip_prefix(project_root)
                 .map(|p| p.to_string_lossy().into_owned())
                 .map_err(|e| Failure::Internal(e.to_string()))
         };
         let mut result = capacity;
-        let object = result.as_object_mut().expect("capacity object");
+        let object = result
+            .as_object_mut()
+            .ok_or_else(|| Failure::Internal("backup capacity report is not an object".into()))?;
         object.insert("ok".into(), json!(true));
         object.insert("backup".into(), json!(relative(&target)?));
         object.insert("manifest".into(), json!(relative(&manifest_path)?));
@@ -301,14 +368,7 @@ pub fn backup_from_connection_with_mode(
         object.insert("pruned".into(), json!(pruned));
         Ok(result)
     })();
-    if result.is_err() {
-        cleanup(&temporary)?;
-        if target.exists() && !manifest_path.exists() {
-            unlink(&target)?;
-        }
-    }
-    retire_job(&temporary)?;
-    result
+    finish_backup_attempt(result, &temporary, &target, &manifest_path)
 }
 
 /// Copy a source path whose lifetime/fastpath pin is owned by the caller.
@@ -338,7 +398,7 @@ pub fn baseline(session: &Session<'_>, authority_path: &Path, at: Instant) -> Op
         let identifier = row.text("name").replace('"', "\"\"");
         let count = session
             .fetch_one(&format!("SELECT COUNT(*) AS count FROM \"{identifier}\""), &[])?
-            .expect("COUNT row")
+            .ok_or_else(|| Failure::Internal("baseline COUNT query returned no row".into()))?
             .int("count")?;
         tables.push(json!({"name":row.text("name"),"rows":count}));
     }
@@ -351,3 +411,96 @@ pub fn baseline(session: &Session<'_>, authority_path: &Path, at: Instant) -> Op
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod atomic_io_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn manifest_lock_rejects_symlink_and_sets_0o600() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("job.json");
+        let lock = ManifestLock::acquire(&manifest).unwrap();
+        let lock_path = appended(&manifest, ".lock");
+        assert_eq!(fs::symlink_metadata(&lock_path).unwrap().permissions().mode() & 0o777, 0o600);
+        drop(lock);
+
+        let victim = dir.path().join("victim.lock");
+        fs::write(&victim, b"keep").unwrap();
+        let manifest2 = dir.path().join("job2.json");
+        symlink(&victim, appended(&manifest2, ".lock")).unwrap();
+        assert!(ManifestLock::acquire(&manifest2).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+
+        let missing = dir.path().join("missing.lock");
+        let manifest3 = dir.path().join("job3.json");
+        symlink(&missing, appended(&manifest3, ".lock")).unwrap();
+        assert!(ManifestLock::acquire(&manifest3).is_err());
+        assert!(!missing.exists());
+
+        let manifest4 = dir.path().join("job4.json");
+        fs::create_dir(appended(&manifest4, ".lock")).unwrap();
+        assert!(ManifestLock::acquire(&manifest4).is_err());
+    }
+
+    #[test]
+    fn load_manifest_rejects_symlink_directory_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent.sqlite3");
+        assert!(load_manifest(&absent).unwrap().is_none());
+
+        let target = dir.path().join("real.json");
+        fs::write(&target, b"{\"ok\":true}").unwrap();
+        let artifact = dir.path().join("backup.sqlite3");
+        symlink(&target, appended(&artifact, ".manifest.json")).unwrap();
+        assert!(matches!(load_manifest(&artifact), Err(Failure::Storage(e)) if e.code == "database_integrity"));
+
+        let dangling_art = dir.path().join("dangling.sqlite3");
+        symlink(dir.path().join("missing.json"), appended(&dangling_art, ".manifest.json")).unwrap();
+        assert!(matches!(load_manifest(&dangling_art), Err(Failure::Storage(e)) if e.code == "database_integrity"));
+
+        let dir_art = dir.path().join("dir.sqlite3");
+        fs::create_dir(appended(&dir_art, ".manifest.json")).unwrap();
+        assert!(matches!(load_manifest(&dir_art), Err(Failure::Storage(e)) if e.code == "database_integrity"));
+
+        let prefix = b"{\"p\":\"";
+        let suffix = b"\"}";
+        let mut exact_bytes = Vec::with_capacity(65536);
+        exact_bytes.extend_from_slice(prefix);
+        exact_bytes.resize(65536 - suffix.len(), b'a');
+        exact_bytes.extend_from_slice(suffix);
+        let exact_art = dir.path().join("exact.sqlite3");
+        fs::write(appended(&exact_art, ".manifest.json"), &exact_bytes).unwrap();
+        assert!(load_manifest(&exact_art).unwrap().is_some());
+
+        let mut oversized_bytes = Vec::with_capacity(65537);
+        oversized_bytes.extend_from_slice(prefix);
+        oversized_bytes.resize(65537 - suffix.len(), b'a');
+        oversized_bytes.extend_from_slice(suffix);
+        let oversized_art = dir.path().join("oversized.sqlite3");
+        fs::write(appended(&oversized_art, ".manifest.json"), &oversized_bytes).unwrap();
+        assert!(matches!(load_manifest(&oversized_art), Err(Failure::Storage(e)) if e.code == "database_integrity"));
+    }
+
+    #[test]
+    fn write_json_ignores_preplanted_new_symlink_and_sets_0o600() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"untouched").unwrap();
+        let target = dir.path().join("manifest.json");
+        symlink(&victim, appended(&target, ".new")).unwrap();
+
+        write_json(&target, &json!({"ok": true})).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        let meta = fs::symlink_metadata(&target).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let blocked = dir.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("keep"), b"x").unwrap();
+        assert!(write_json(&blocked, &json!({"ok": true})).is_err());
+        assert!(fs::read_dir(dir.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".new-")));
+    }
+}

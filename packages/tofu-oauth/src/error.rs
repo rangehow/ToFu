@@ -1,39 +1,40 @@
 //! Structured error vocabulary for `tofu-oauth` library and JSONL RPC responses.
-
-use std::fmt;
+//!
+//! Consolidated onto [`tofu_contracts::rpc_error::RpcError`] while preserving
+//! `OAuthError`'s message-only `Display` formatting.
 
 use serde_json::{Map, Value};
+use std::fmt;
+use std::ops::Deref;
+pub use tofu_contracts::rpc_error::RpcError;
 
+/// Compact OAuth error backed by [`RpcError`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OAuthErrorInner {
-    error_type: String,
-    message: String,
-    kind: Option<String>,
-    field: Option<String>,
-    status_code: Option<i64>,
-    detail: Option<String>,
-    reason: Option<String>,
-    credential_source: Option<String>,
-    transient: Option<bool>,
+pub struct OAuthError(pub RpcError);
+
+impl Deref for OAuthError {
+    type Target = RpcError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-/// Compact boxed OAuth error (8 bytes on the stack, zero clippy `result_large_err` bloat).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OAuthError(Box<OAuthErrorInner>);
+impl From<RpcError> for OAuthError {
+    fn from(err: RpcError) -> Self {
+        Self(err)
+    }
+}
+
+impl From<OAuthError> for RpcError {
+    fn from(err: OAuthError) -> Self {
+        err.0
+    }
+}
 
 impl OAuthError {
     fn new(error_type: &str, message: impl Into<String>) -> Self {
-        Self(Box::new(OAuthErrorInner {
-            error_type: error_type.to_owned(),
-            message: message.into(),
-            kind: None,
-            field: None,
-            status_code: None,
-            detail: None,
-            reason: None,
-            credential_source: None,
-            transient: None,
-        }))
+        Self(RpcError::plain(error_type, message))
     }
 
     pub fn value_error(message: impl Into<String>) -> Self {
@@ -53,9 +54,10 @@ impl OAuthError {
     }
 
     pub fn exchange(message: impl Into<String>, status_code: i64) -> Self {
-        let mut err = Self::new("OAuthExchangeError", message);
-        err.0.status_code = Some(status_code);
-        err
+        Self(
+            RpcError::plain("OAuthExchangeError", message)
+                .with_flat_field("status_code", Value::from(status_code)),
+        )
     }
 
     pub fn credential_unavailable(
@@ -64,11 +66,12 @@ impl OAuthError {
         transient: bool,
     ) -> Self {
         let reason_str = reason.into();
-        let mut err = Self::new("SubscriptionCredentialUnavailableError", reason_str.clone());
-        err.0.reason = Some(reason_str);
-        err.0.credential_source = Some(credential_source.into());
-        err.0.transient = Some(transient);
-        err
+        Self(
+            RpcError::plain("SubscriptionCredentialUnavailableError", reason_str.clone())
+                .with_flat_field("reason", Value::String(reason_str))
+                .with_flat_field("credential_source", Value::String(credential_source.into()))
+                .with_flat_field("transient", Value::Bool(transient)),
+        )
     }
 
     pub fn install_failure(reason: impl Into<String>) -> Self {
@@ -79,24 +82,34 @@ impl OAuthError {
         Self::new("JsonStoreReadError", message)
     }
 
-    pub fn with_kind(mut self, kind: impl Into<String>) -> Self {
-        self.0.kind = Some(kind.into());
-        self
+    pub fn antigravity_error(message: impl Into<String>) -> Self {
+        Self::new("AntigravityError", message)
     }
 
-    pub fn with_field(mut self, field: impl Into<String>) -> Self {
-        self.0.field = Some(field.into());
-        self
+    pub fn native_route_error(message: impl Into<String>) -> Self {
+        Self::new("NativeRouteError", message)
     }
 
-    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
-        self.0.detail = Some(detail.into());
-        self
+    pub fn with_kind(self, kind: impl Into<String>) -> Self {
+        Self(self.0.with_flat_field("kind", Value::String(kind.into())))
     }
 
-    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
-        self.0.reason = Some(reason.into());
-        self
+    pub fn with_field(self, field: impl Into<String>) -> Self {
+        Self(self.0.with_field(field))
+    }
+
+    pub fn with_detail(self, detail: impl Into<String>) -> Self {
+        Self(
+            self.0
+                .with_flat_field("detail", Value::String(detail.into())),
+        )
+    }
+
+    pub fn with_reason(self, reason: impl Into<String>) -> Self {
+        Self(
+            self.0
+                .with_flat_field("reason", Value::String(reason.into())),
+        )
     }
 
     pub fn error_type(&self) -> &str {
@@ -108,43 +121,11 @@ impl OAuthError {
     }
 
     pub fn to_response_map(&self) -> Map<String, Value> {
-        let mut obj = Map::new();
-        obj.insert("ok".to_owned(), Value::Bool(false));
-        obj.insert(
-            "error_type".to_owned(),
-            Value::String(self.0.error_type.clone()),
-        );
-        obj.insert("error".to_owned(), Value::String(self.0.message.clone()));
-        if let Some(ref kind) = self.0.kind {
-            obj.insert("kind".to_owned(), Value::String(kind.clone()));
-        }
-        if let Some(ref field) = self.0.field {
-            obj.insert("field".to_owned(), Value::String(field.clone()));
-        }
-        if let Some(status_code) = self.0.status_code {
-            obj.insert("status_code".to_owned(), Value::from(status_code));
-        }
-        if let Some(ref detail) = self.0.detail {
-            obj.insert("detail".to_owned(), Value::String(detail.clone()));
-        }
-        if let Some(ref reason) = self.0.reason {
-            obj.insert("reason".to_owned(), Value::String(reason.clone()));
-        }
-        if let Some(ref source) = self.0.credential_source {
-            obj.insert(
-                "credential_source".to_owned(),
-                Value::String(source.clone()),
-            );
-        }
-        if let Some(transient) = self.0.transient {
-            obj.insert("transient".to_owned(), Value::Bool(transient));
-        }
-        obj
+        self.0.to_response_map()
     }
 
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| self.0.message.clone())
+        self.0.to_json_string()
     }
 }
 

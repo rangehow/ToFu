@@ -581,7 +581,7 @@ function _proxyPoolTest(btn) {
           .replace('{label}', r.label || r.target)
           .replace('{code}', String(r.status));
       }
-      if (r.verdict === 'proxy_auth') {
+      if (r.verdict === 'proxy_auth' || r.verdict === 'proxy_auth_required') {
         return (t('settings.proxyTestAuthTpl') || '{label} 代理认证失败（凭证失效或已过期）')
           .replace('{label}', r.label || r.target);
       }
@@ -592,8 +592,9 @@ function _proxyPoolTest(btn) {
   }).catch(function (e) {
     btn.disabled = false;
     result.className = 'pp-result err';
-    result.textContent = ((e && e.body && e.body.error) || (e && e.message) ||
-      (t('settings.proxyTestFail') || '测试失败'));
+    result.textContent = ((e && e.body && (e.body.detail || e.body.error || e.body.title))
+      || (e && e.message)
+      || (t('settings.proxyTestFail') || '测试失败'));
   });
 }
 
@@ -692,82 +693,6 @@ function _testMtProvider() {
     result.textContent = t('settings.mtTestReqFail') + e.message;
     result.style.color = 'var(--accent-red, #f44336)';
   });
-}
-
-// ══════════════════════════════════════════════════════
-//  Feishu Bot settings (in General tab → Modules)
-// ══════════════════════════════════════════════════════
-
-/** Cached Feishu config for dirty-checking restart hint */
-var _feishuOrigConfig = null;
-
-function _populateFeishuTab(cfg) {
-  var f = cfg.feishu || {};
-  _feishuOrigConfig = JSON.parse(JSON.stringify(f));
-
-  // Status dot
-  var dot = document.getElementById('feishuStatusDot');
-  var label = document.getElementById('feishuStatusLabel');
-  var desc = document.getElementById('feishuStatusDesc');
-  if (dot && label && desc) {
-    if (f.connected) {
-      dot.innerHTML = IconDot('green'); dot.title = t('settings.feishuConnected');
-      desc.textContent = t('settings.feishuConnectedDesc', { app: (f.app_id_masked || '—') });
-    } else if (f.enabled) {
-      dot.innerHTML = IconDot('yellow'); dot.title = t('settings.feishuEnabledNotConnected');
-      // The connection's own reason (a refused App Secret, a missing SDK) when it reported one.
-      desc.textContent = (f.status && f.status.detail) || t('settings.feishuCredsNotConnected');
-    } else {
-      dot.innerHTML = IconDot('grey'); dot.title = t('settings.feishuDisabled');
-      desc.textContent = t('settings.feishuDisabledDesc');
-    }
-  }
-
-  // Populate fields
-  _setVal('settingFeishuAppId', f.app_id || '');
-  // Don't populate secret — show placeholder instead
-  var secretInput = document.getElementById('settingFeishuAppSecret');
-  if (secretInput) {
-    secretInput.value = '';
-    secretInput.placeholder = f.has_secret ? t('settings.feishuSecretSaved') : t('settings.feishuSecretPlaceholder');
-  }
-  var au = document.getElementById('settingFeishuAllowedUsers');
-  if (au) au.value = (f.allowed_users || []).join('\n');
-
-  // Restart hint on credential change
-  var appIdInput = document.getElementById('settingFeishuAppId');
-  if (appIdInput) {
-    appIdInput.oninput = _checkFeishuRestartHint;
-  }
-  if (secretInput) {
-    secretInput.oninput = _checkFeishuRestartHint;
-  }
-}
-
-function _checkFeishuRestartHint() {
-  var hint = document.getElementById('feishuRestartHint');
-  if (!hint || !_feishuOrigConfig) return;
-  var appId = (document.getElementById('settingFeishuAppId') || {}).value || '';
-  var secret = (document.getElementById('settingFeishuAppSecret') || {}).value || '';
-  var changed = appId !== (_feishuOrigConfig.app_id || '') || secret.length > 0;
-  hint.style.display = changed ? 'block' : 'none';
-}
-
-function _collectFeishuConfig() {
-  var appId = (document.getElementById('settingFeishuAppId') || {}).value || '';
-  var secret = (document.getElementById('settingFeishuAppSecret') || {}).value || '';
-  var au = (document.getElementById('settingFeishuAllowedUsers') || {}).value || '';
-  var allowedUsers = au.split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
-
-  var cfg = {
-    app_id: appId.trim(),
-    allowed_users: allowedUsers,
-  };
-  // Only include secret if user typed something new
-  if (secret.trim()) {
-    cfg.app_secret = secret.trim();
-  }
-  return cfg;
 }
 
 function _populateAdvancedTab(cfg) {

@@ -1,6 +1,6 @@
 //! YAML-like frontmatter parsing, serialization, and package metadata extraction.
 //!
-//! Pure-Rust owner replacing `lib/memory/storage/_frontmatter.py` and the
+//! Pure-Rust owner replacing `packages/tofu-memory/src` and the
 //! `agents/openai.yaml` sidecar policy parser.
 
 use std::sync::LazyLock;
@@ -8,8 +8,11 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-static FM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)\A---\s*\n(.*?)\n---\s*\n").expect("valid FM_RE"));
+// Include the newline before the fence so YAML can apply its chomping rules.
+// Accepts optional CRLF line endings and closing `---` at EOF without a trailing newline.
+static FM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)\A---\s*\r?\n(.*?\r?\n)---\s*(?:\r?\n|\z)").expect("valid FM_RE")
+});
 
 const COMMA_LIST_KEYS: &[&str] = &["tags", "keywords"];
 
@@ -52,162 +55,135 @@ fn yaml_to_json(val: serde_yaml::Value) -> Value {
     }
 }
 
-/// Parse YAML-like frontmatter from markdown text, returning `(meta, body)`.
-pub fn parse_frontmatter(text: &str) -> (Map<String, Value>, String) {
+/// Parse a package document without copying its Markdown body.
+pub fn parse_frontmatter_ref(text: &str) -> (Map<String, Value>, &str) {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let Some(cap) = FM_RE.captures(text) else {
-        return (Map::new(), text.to_string());
+        return (Map::new(), text);
     };
-    let full = cap.get(0).expect("group 0");
-    let fm_text = cap.get(1).expect("group 1").as_str();
-    let body = text[full.end()..].to_string();
+    let (matched, [header]) = cap.extract();
+    let (meta, _) = parse_fields(header);
+    (meta, &text[matched.len()..])
+}
+
+pub fn parse_frontmatter(text: &str) -> (Map<String, Value>, String) {
+    let (meta, body) = parse_frontmatter_ref(text);
+    (meta, body.to_owned())
+}
+
+/// Parse a delimited header including its final line break. The nested flag
+/// protects fields outside the flat memory editor's schema during updates.
+pub fn parse_fields(mut header: &str) -> (Map<String, Value>, bool) {
     let mut meta = Map::new();
-
-    let raw_lines: Vec<&str> = fm_text.split('\n').collect();
-    let mut i = 0;
-    while i < raw_lines.len() {
-        let raw = raw_lines[i];
-        let stripped = raw.trim();
-        if stripped.is_empty() || stripped.starts_with('#') || !raw.contains(':') {
-            i += 1;
+    let mut nested = false;
+    while let Some(raw) = take_line(&mut header) {
+        if raw.starts_with(' ') || raw.trim_start().starts_with('#') {
             continue;
         }
-        let leading = raw.len() - raw.trim_start_matches(' ').len();
-        if leading > 0 {
-            i += 1;
-            continue;
-        }
-        let Some((key_raw, val_raw)) = raw.split_once(':') else {
-            i += 1;
+        let Some((key, val)) = raw.split_once(':') else {
             continue;
         };
-        let key = key_raw.trim().to_string();
-        let val = val_raw.trim();
-
-        // Case A: folded/literal scalar (`key: >` or `key: |`)
-        if val == ">" || val == "|" {
-            let mut buf: Vec<&str> = Vec::new();
-            let mut j = i + 1;
-            while j < raw_lines.len() {
-                let nxt = raw_lines[j];
-                if nxt.trim().is_empty() {
-                    j += 1;
-                    continue;
-                }
-                if !nxt.starts_with(' ') && !nxt.starts_with('\t') {
-                    break;
-                }
-                buf.push(nxt.trim());
-                j += 1;
+        let (key, val) = (key.trim(), val.trim());
+        let value = match val {
+            ">" | "|" => {
+                let lines = take_indented(&mut header)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                Value::String(lines.join(if val == ">" { " " } else { "\n" }))
             }
-            let joined = if val == ">" {
-                buf.join(" ")
-            } else {
-                buf.join("\n")
-            };
-            meta.insert(key, Value::String(joined));
-            i = j;
-            continue;
-        }
-
-        // Case A2: nested YAML block (`key:` + indented lines)
-        if val.is_empty() {
-            let mut buf: Vec<&str> = Vec::new();
-            let mut j = i + 1;
-            while j < raw_lines.len() {
-                let nxt = raw_lines[j];
-                if !nxt.trim().is_empty() && !nxt.starts_with(' ') && !nxt.starts_with('\t') {
-                    break;
-                }
-                if !nxt.trim().is_empty() {
-                    buf.push(nxt);
-                }
-                j += 1;
-            }
-            if !buf.is_empty() {
-                let block = buf.join("\n");
-                let parsed = match serde_yaml::from_str::<serde_yaml::Value>(&block) {
-                    Ok(v) => yaml_to_json(v),
-                    Err(_) => Value::String(String::new()),
-                };
-                meta.insert(key, parsed);
-                i = j;
-                continue;
-            }
-        }
-
-        // Case B: JSON object (single- or multi-line)
-        if val.starts_with('{') {
-            let mut buf: Vec<&str> = vec![val];
-            let mut depth: i64 = val.matches('{').count() as i64 - val.matches('}').count() as i64;
-            let mut j = i + 1;
-            while depth > 0 && j < raw_lines.len() {
-                let nxt = raw_lines[j];
-                buf.push(nxt.trim());
-                depth += nxt.matches('{').count() as i64 - nxt.matches('}').count() as i64;
-                j += 1;
-            }
-            let joined = buf.join(" ");
-            match serde_json::from_str::<Value>(&joined) {
-                Ok(parsed) => {
-                    meta.insert(key, parsed);
-                }
-                Err(_) => {
-                    meta.insert(key, Value::String(joined));
+            "" => {
+                let block = take_indented(&mut header);
+                if block.trim().is_empty() {
+                    Value::String(String::new())
+                } else {
+                    nested = true;
+                    serde_yaml::from_str(block)
+                        .map(yaml_to_json)
+                        .unwrap_or_else(|_| Value::String(String::new()))
                 }
             }
-            i = j;
-            continue;
-        }
-
-        // Case C: scalar / list / boolean
-        let lower = val.to_lowercase();
-        let value = if lower == "true" || lower == "yes" {
-            Value::Bool(true)
-        } else if lower == "false" || lower == "no" {
-            Value::Bool(false)
-        } else if val.starts_with('[') && val.ends_with(']') {
-            let inner = &val[1..val.len() - 1];
-            let list: Vec<Value> = inner
-                .split(',')
-                .filter_map(|v| {
-                    let trimmed = v.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(Value::String(
-                            trimmed.trim_matches(|c| c == '"' || c == '\'').to_string(),
-                        ))
-                    }
-                })
-                .collect();
-            Value::Array(list)
-        } else if COMMA_LIST_KEYS.contains(&key.as_str()) && val.contains(',') {
-            let list: Vec<Value> = val
-                .split(',')
-                .filter_map(|v| {
-                    let trimmed = v.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(Value::String(
-                            trimmed.trim_matches(|c| c == '"' || c == '\'').to_string(),
-                        ))
-                    }
-                })
-                .collect();
-            Value::Array(list)
-        } else if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-        {
-            Value::String(val[1..val.len() - 1].to_string())
-        } else {
-            Value::String(val.to_string())
+            _ if val.starts_with('{') => parse_object(val, &mut header),
+            _ if val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes") => {
+                Value::Bool(true)
+            }
+            _ if val.eq_ignore_ascii_case("false") || val.eq_ignore_ascii_case("no") => {
+                Value::Bool(false)
+            }
+            _ if val.starts_with('[') && val.ends_with(']') => comma_list(&val[1..val.len() - 1]),
+            _ if COMMA_LIST_KEYS.contains(&key) && val.contains(',') => comma_list(val),
+            _ if val.len() >= 2
+                && ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\''))) =>
+            {
+                Value::String(val[1..val.len() - 1].to_owned())
+            }
+            _ => Value::String(val.to_owned()),
         };
-        meta.insert(key, value);
-        i += 1;
+        meta.insert(key.to_owned(), value);
     }
+    (meta, nested)
+}
 
-    (meta, body)
+fn take_line<'a>(input: &mut &'a str) -> Option<&'a str> {
+    let line = input.split_inclusive('\n').next()?;
+    *input = &input[line.len()..];
+    Some(line)
+}
+
+fn take_indented<'a>(input: &mut &'a str) -> &'a str {
+    let len = input
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with([' ', '\t']) || line.trim().is_empty())
+        .map(str::len)
+        .sum();
+    let (block, rest) = input.split_at(len);
+    *input = rest;
+    block
+}
+
+fn comma_list(input: &str) -> Value {
+    Value::Array(
+        input
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| Value::String(item.trim_matches(['"', '\'']).to_owned()))
+            .collect(),
+    )
+}
+
+/// Only structural braces extend an object onto the next line. JSON strings
+/// cannot span physical lines, so quoting state is local to each line.
+fn brace_delta(line: &str) -> isize {
+    let mut bytes = line.bytes();
+    let mut quoted = false;
+    let mut depth = 0;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b'{' if !quoted => depth += 1,
+            b'}' if !quoted => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+fn parse_object(first: &str, header: &mut &str) -> Value {
+    let mut object = std::borrow::Cow::Borrowed(first);
+    let mut depth = brace_delta(first);
+    while depth > 0 {
+        let Some(line) = take_line(header) else { break };
+        depth += brace_delta(line);
+        object.to_mut().push(' ');
+        object.to_mut().push_str(line.trim());
+    }
+    serde_json::from_str(&object).unwrap_or_else(|_| Value::String(object.into_owned()))
 }
 
 pub fn value_to_py_str(val: &Value) -> String {
@@ -329,50 +305,7 @@ pub fn extract_package_metadata(meta: &Map<String, Value>) -> Map<String, Value>
 
 /// Format JSON matching Python's `json.dumps(val, ensure_ascii=False)` (with `, ` and `: `).
 pub fn py_json_dumps(value: &Value, sort_keys: bool, compact: bool) -> String {
-    let mut out = String::new();
-    write_py_json(value, sort_keys, compact, &mut out);
-    out
-}
-
-fn write_py_json(value: &Value, sort_keys: bool, compact: bool, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            out.push_str(&serde_json::to_string(s).expect("string serialization"));
-        }
-        Value::Array(items) => {
-            out.push('[');
-            let sep = if compact { "," } else { ", " };
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(sep);
-                }
-                write_py_json(item, sort_keys, compact, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            let item_sep = if compact { "," } else { ", " };
-            let kv_sep = if compact { ":" } else { ": " };
-            let mut keys: Vec<&String> = map.keys().collect();
-            if sort_keys {
-                keys.sort_unstable();
-            }
-            for (idx, key) in keys.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(item_sep);
-                }
-                out.push_str(&serde_json::to_string(key).expect("key serialization"));
-                out.push_str(kv_sep);
-                write_py_json(&map[key], sort_keys, compact, out);
-            }
-            out.push('}');
-        }
-    }
+    tofu_contracts::py_compat::py_json_dumps(value, sort_keys, false, compact)
 }
 
 /// One-line JSON object whose inner values escape `{` and `}` as `\u007b`/`\u007d`.
@@ -428,6 +361,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn multiline_objects_do_not_consume_keys_after_quoted_braces() {
+        let (meta, body) = parse_frontmatter(concat!(
+            "---\nprovenance: {\n",
+            "  \"note\": \"quoted \\\"} and { {\",\n",
+            "  \"inner\": {\"id\": 1}\n",
+            "}\ntags: ['a', b, , \"c\"]\n---\nbody"
+        ));
+        assert_eq!(meta["provenance"]["inner"]["id"], 1);
+        assert_eq!(meta["tags"], json!(["a", "b", "c"]));
+        assert_eq!(body, "body");
+    }
+
+    #[test]
     fn parses_bare_comma_tags_and_json_and_folded() {
         let text = "---\nname: Test\ndescription: >\n  line one\n  line two\ntags: a, b, c\nenabled: true\nprovenance: {\"source_class\": \"agent_report\", \"note\": \"a \\u007bb\\u007d\"}\n---\n\nhello\n";
         let (meta, body) = parse_frontmatter(text);
@@ -447,6 +393,32 @@ mod tests {
         assert_eq!(pkg["requires_env"], json!(["API_KEY"]));
         assert_eq!(pkg["requires_bins"], json!(["git"]));
         assert_eq!(pkg["always"], json!(true));
+    }
+
+    #[test]
+    fn nested_yaml_metadata_preserves_literal_paragraph_and_trailing_breaks() {
+        let text = concat!(
+            "---\n",
+            "name: pkg\n",
+            "metadata:\n",
+            "  description: |\n",
+            "    first paragraph\n",
+            "\n",
+            "    second paragraph\n",
+            "  notes: |+\n",
+            "    final line\n",
+            "\n",
+            "---\n",
+            "body\n",
+        );
+        for document in [text.to_owned(), text.replace('\n', "\r\n")] {
+            let (meta, _) = parse_frontmatter(&document);
+            assert_eq!(
+                meta["metadata"]["description"],
+                json!("first paragraph\n\nsecond paragraph\n")
+            );
+            assert_eq!(meta["metadata"]["notes"], json!("final line\n\n"));
+        }
     }
 
     #[test]

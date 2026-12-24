@@ -23,9 +23,16 @@ function _purgeEmptyConvs() {
      *   conversation AND its project bar state (2026-08-21 report: "switching
      *   conversations loses the project bar's per-conv state"; frontend.log
      *   showed the user re-attaching via mpApplyFolders 4× in 7 minutes). */
+    /* Only purge purely client-local unsaved drafts. Server-backed shells are
+     *   marked `_localOnly = false` when adopted from catalog/coordination
+     *   endpoints; endpoints whose contract omits `rev` (such as
+     *   `CoordinatorConversationPage` in presence.js for `worker-*` rows, and
+     *   `createEmptyChat` in main_toolbar_ui.js) yield 0-turn shells without
+     *   `_serverRev`. Dropping them here caused coordinator groups to re-fetch
+     *   and re-adopt the exact same rows on every conversation switch. */
     const turnCount = runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0;
     const keep = turnCount > 0 || c.id === activeConvId || (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired
-      || !!c.projectPath || Number.isInteger(c._serverRev);
+      || !!c.projectPath || Number.isInteger(c._serverRev) || c._localOnly === false;
     if (!keep) purged.push(`${c.id.slice(0,8)}(turns=${turnCount},srv=${c._serverTurnCount||0},snapshotRequired=${!!c._turnSnapshotRequired})`);
     return keep;
   });
@@ -55,7 +62,7 @@ function _reasoningOptionsFor(selection) {
   const ref = selection.modelRef;
   return projectReasoningControl(_reasoningControls,
     ref?.model_id && ref.model_id !== selection.model ? null : ref,
-    selection.preferredProviderId || '',
+    selection.preferredProviderId || (selection._modelIsProvisional && typeof serverProvider !== 'undefined' ? serverProvider : '') || '',
     /* The composer can display a model with no confirmed v2 ref yet: a
      * provisional server default painted before modelRef is resolved, or a
      * fresh conversation that never stored one. A null ref would project
@@ -144,27 +151,42 @@ function _applyModelUI(modelId) {
   const _extRuntime = !_provisional && config.externalRuntime && typeof config.externalRuntime === 'object'
     ? config.externalRuntime : null;
   const _matchedRow = _registeredModels.find(m => m.model_id === modelId
-    && Boolean(m.external_runtime) === Boolean(_extRuntime));
+    && Boolean(m.external_runtime) === Boolean(_extRuntime))
+    || _registeredModels.find(m => m.model_id === modelId);
   const brand = _extRuntime
     ? (_matchedRow?.brand || _extRuntime.subscription || 'antigravity')
     : (typeof _modelBrand === 'function'
-      ? _modelBrand(modelId)
+      ? _modelBrand(modelId, _matchedRow?.creator_id)
       : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic'));
   const shortName = (_matchedRow && _matchedRow.display_name && _matchedRow.display_name !== _matchedRow.model_id)
     ? _matchedRow.display_name
     : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
-  const depth = _composerDepthIntent(config.thinkingDepth);
+  const depthIntent = config.thinkingDepth === 'persistent'
+    ? _routeThinkingDepth(config.thinkingDepth) : _composerDepthIntent(config.thinkingDepth);
+  const effectiveDepth = _routeThinkingDepth(config.thinkingDepth);
+  const badgeDepth = effectiveDepth && effectiveDepth !== 'default' ? effectiveDepth : depthIntent;
   const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
   const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
-    if (!modelBadge) return;
-    if (isThinking && depth !== 'off') {
-      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-    } else modelBadge.textContent = shortName;
+    if (modelBadge) {
+      if (isThinking && badgeDepth !== 'off') {
+        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[badgeDepth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[badgeDepth] || badgeDepth}`;
+      } else modelBadge.textContent = shortName;
+    }
+    const effortBadge = document.getElementById("presetEffortBadge");
+    if (effortBadge) {
+      if (isThinking && badgeDepth && badgeDepth !== 'off') {
+        effortBadge.textContent = THINKING_DEPTH_LABELS[badgeDepth] || badgeDepth;
+        effortBadge.hidden = false;
+      } else {
+        effortBadge.textContent = '';
+        effortBadge.hidden = true;
+      }
+    }
   };
   if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
-    _updateDepthButtons(depth);
+    _updateDepthButtons(depthIntent);
     paintBadge();
     if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
     return;
@@ -189,7 +211,7 @@ function _applyModelUI(modelId) {
       if (brand !== 'generic' && typeof _brandSvg === 'function') {
         iconEl.innerHTML = _brandSvg(brand, 12);
       } else if (isThinking) {
-        iconEl.innerHTML = _DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK;
+        iconEl.innerHTML = _DEPTH_ICONS[badgeDepth] || _DEPTH_ICON_FALLBACK;
       } else {
         iconEl.textContent = '';
       }
@@ -197,7 +219,7 @@ function _applyModelUI(modelId) {
   }
 
   if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
-  _updateDepthButtons(depth);
+  _updateDepthButtons(depthIntent);
 
   /* Show/hide the thinking-depth section. It now lives INSIDE the model
    * dropdown (folded out of the toolbar row), so its visibility no longer
@@ -214,12 +236,37 @@ function _applyModelUI(modelId) {
    * so the same token count maps to a different fill % and zone. */
   if (typeof runtimeScope.updateContextBar === 'function') runtimeScope.updateContextBar();
 }
+/** Zero-layout visibility check for the composer so hidden workspaces and
+ *  paper reading mode never force synchronous layout via `offsetParent` or
+ *  `getComputedStyle`. */
+function _isComposerHidden() {
+  if (typeof document === 'undefined') return true;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return true;
+  const ws = document.body?.dataset?.workspace;
+  if (ws === 'devices' || ws === 'knowledge' || ws === 'paper') return true;
+  const area = document.querySelector('.input-area');
+  if (area) {
+    if (area.hidden || area.style.display === 'none') return true;
+    const wrapper = area.closest('.chat-wrapper');
+    if (wrapper && (wrapper.hidden || wrapper.style.display === 'none')) return true;
+    if (area.closest('.paper-preview-open[data-paper-preview-reading="true"]')) return true;
+  } else if (document.querySelector('.paper-preview-open[data-paper-preview-reading="true"]')) {
+    return true;
+  }
+  return false;
+}
+
 /* _scheduleReflow: coalesce multiple _reflowToolbar requests into a single
  * rAF callback.  Without this, rapid UI changes (e.g. _resetToolsToDefaults
  * calling _applyModelUI + _applyImageGenUI) would each schedule their own
  * _reflowToolbar, causing 2-3× redundant forced-layout cycles per frame. */
 let _reflowPending = false;
+let _reflowDeferredWhileHidden = false;
 function _scheduleReflow() {
+  if (_isComposerHidden()) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
   if (_reflowPending) return;
   _reflowPending = true;
   requestAnimationFrame(() => {
@@ -240,54 +287,27 @@ function _scheduleReflow() {
  *   4. (Removed) --chat-w is no longer synced — chat area is decoupled.
  */
 let _lastToolbarReflowSig = '';
+let _lastToolbarReflowAtFloor = false;
+let _cachedToolbarViewportWidth = 0;
+/* Matches the widest `@container composer-box (max-width:880px)` rule in
+ * frontend/src/styles/application/05-paper-report-media.css; above this
+ * content-box width, blowing `--toolbar-w` out to 9999px cannot alter
+ * container-query visibility, gap, or padding. */
+const _COMPOSER_BOX_CQ_MAX_WIDTH = 880;
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('resize', () => {
+    _cachedToolbarViewportWidth = 0;
+  }, { passive: true });
+}
 
-function _reflowToolbar() {
-  const inputBox = document.querySelector('.input-box');
-  const isIgMode = inputBox && inputBox.classList.contains('ig-active');
-  const bar = document.querySelector(isIgMode ? '.ig-toolbar' : '.input-actions');
-  if (!bar) return;
-  const inputInner = document.querySelector('.input-inner');
-  if (!inputInner) return;
-
-  /* Bail if the input area is hidden (e.g. Paper Reading Mode sets
-   * .input-area display:none). While hidden, every child's
-   * getBoundingClientRect() returns width 0, so the measured sum collapses
-   * and we'd write the Math.max(480) floor → a scrunched toolbar that
-   * persists after returning to chat. Skip entirely; exitPaperMode()
-   * re-runs the reflow once the area is visible again. */
-  if (inputInner.offsetParent === null) return;
-
-  /* Skip the 9999px blow-out + forced synchronous layout when neither the
-   * toolbar's visible child structure/labels nor viewport/theme/font status
-   * changed since the last settled measurement. */
-  const vw = document.documentElement.clientWidth;
-  const theme = document.documentElement.getAttribute('data-theme') || '';
-  const fontStatus = (document.fonts && document.fonts.status) || '';
-  let sig = (isIgMode ? '1' : '0') + '|' + vw + '|' + theme + '|' + fontStatus;
-  for (const ch of bar.children) {
-    if (ch.classList.contains('ig-flex')) continue;
-    sig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
-      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+function _hasInlineHiddenAncestor(el) {
+  for (let node = el; node; node = node.parentElement) {
+    if (node.hidden || (node.style && node.style.display === 'none')) return true;
   }
-  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w');
-  if (existingToolbarW && sig === _lastToolbarReflowSig) return;
+  return false;
+}
 
-  /* 1. Blow out max-width so toolbar lays out naturally */
-  inputInner.style.transition = 'none';
-  inputInner.style.setProperty('--toolbar-w', '9999px');
-
-  /* 2. Measure children's natural width using getBoundingClientRect for
-   *    sub-pixel accuracy (offsetWidth rounds to integer, losing ~0.5px
-   *    per child — with 10+ children this can undercount by 5-8px,
-   *    causing the model name to be truncated).
-   *    Skip .ig-flex spacer — it has flex:1 so at 9999px it expands
-   *    to fill all available space, inflating the sum enormously.
-   *    Include horizontal margins — they sit outside the border box
-   *    but consume space in flex layout on top of gap.
-   *    IMPORTANT: Skip margin-left/right = 'auto' — getComputedStyle
-   *    resolves auto margins to the USED value (the pixel amount of
-   *    distributed free space). At --toolbar-w: 9999px, an auto margin
-   *    resolves to thousands of px, grossly inflating the measurement. */
+function _measureToolbarContentWidth(bar, barStyle) {
   let w = 0;
   let visibleKids = 0;
   for (const ch of bar.children) {
@@ -308,18 +328,84 @@ function _reflowToolbar() {
     w += rect.width + ml + mr;
     visibleKids++;
   }
-  const style = getComputedStyle(bar);
+  const style = barStyle || getComputedStyle(bar);
   const gap = parseFloat(style.gap) || parseFloat(style.columnGap) || 0;
   const padL = parseFloat(style.paddingLeft) || 0;
   const padR = parseFloat(style.paddingRight) || 0;
-  w += gap * Math.max(0, visibleKids - 1) + padL + padR;
+  return w + gap * Math.max(0, visibleKids - 1) + padL + padR;
+}
 
-  /* 3. Clamp to viewport and apply.
-   *    Round up (ceil) so sub-pixel fractions don't cause compression.
-   *    Add 1px safety margin to absorb any remaining rounding in
-   *    browser's gap/margin computation that getBoundingClientRect
-   *    might not perfectly capture. */
-  w = Math.ceil(w) + 1;
+function _writeToolbarWidth(inputInner, nextToolbarW, currentToolbarW) {
+  if (nextToolbarW === currentToolbarW) return;
+  inputInner.style.transition = 'none';
+  inputInner.style.setProperty('--toolbar-w', nextToolbarW);
+  /* Re-enable transition after a frame so the initial set is instant */
+  requestAnimationFrame(() => {
+    inputInner.style.transition = '';
+  });
+}
+
+function _reflowToolbar() {
+  if (_isComposerHidden()) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
+  const inputBox = document.querySelector('.input-box');
+  const isIgMode = inputBox && inputBox.classList.contains('ig-active');
+  const bar = document.querySelector(isIgMode ? '.ig-toolbar' : '.input-actions');
+  if (!bar) return;
+  const inputInner = document.querySelector('.input-inner');
+  if (!inputInner) return;
+
+  /* Zero-layout visibility guard for detached or inline-hidden nodes so
+   * hidden states never trigger offsetParent layout before the signature check. */
+  if (inputInner.isConnected === false || bar.isConnected === false
+      || _hasInlineHiddenAncestor(inputInner) || _hasInlineHiddenAncestor(bar)) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
+
+  /* Check the pure-DOM/state signature BEFORE any layout read (offsetParent,
+   * documentElement.clientWidth, scrollWidth, getComputedStyle, or
+   * getBoundingClientRect) so repeated calls when neither the toolbar nor the
+   * viewport changed perform 0 layout reads and 0 style writes. */
+  const theme = document.documentElement.getAttribute('data-theme') || '';
+  const fontStatus = (document.fonts && document.fonts.status) || '';
+  let domSig = (isIgMode ? '1' : '0') + '|' + theme + '|' + fontStatus;
+  for (const ch of bar.children) {
+    if (ch.classList.contains('ig-flex')) continue;
+    domSig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
+      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+  }
+  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w').trim();
+  if (_cachedToolbarViewportWidth > 0) {
+    const cachedSig = _cachedToolbarViewportWidth + '|' + domSig;
+    if (cachedSig === _lastToolbarReflowSig && (existingToolbarW || _lastToolbarReflowAtFloor)) {
+      _reflowDeferredWhileHidden = false;
+      return;
+    }
+  }
+
+  /* Bail if the input area is still hidden by CSS (e.g. narrow-viewport
+   * media queries). Checked only on signature miss / after resize so unchanged
+   * repeated calls never force synchronous layout. While hidden, every child's
+   * getBoundingClientRect() returns width 0, so the measured sum collapses
+   * and we'd write the floor → a scrunched toolbar that persists after
+   * returning to chat. Skip entirely; becoming visible again re-runs the
+   * reflow via _mirrorRailGeometry() / exitPaperMode(). */
+  if (inputInner.offsetParent === null) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
+  _reflowDeferredWhileHidden = false;
+
+  const vw = _cachedToolbarViewportWidth > 0
+    ? _cachedToolbarViewportWidth
+    : document.documentElement.clientWidth;
+  if (vw > 0) _cachedToolbarViewportWidth = vw;
+  const sig = vw + '|' + domSig;
+  if (sig === _lastToolbarReflowSig && (existingToolbarW || _lastToolbarReflowAtFloor)) return;
+
   const maxW = vw - 48; /* 24px padding each side */
   /* Floor the composer to the chat reading column so the input box lines up
    * with the Turns above it, instead of collapsing to the (now much
@@ -337,7 +423,7 @@ function _reflowToolbar() {
    * composer at ~1178px under an 820px message column, i.e. an input box
    * visibly wider than the text it belongs to. Measured desync in every
    * roomy state before this changed; guarded by the composer-alignment
-   * assertion in tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+   * assertion in packages/tofu-turn-lifecycle/tests. */
   let readingFloor = 820;
   const chatInner = document.querySelector('.chat-inner');
   if (chatInner) {
@@ -345,16 +431,92 @@ function _reflowToolbar() {
       getComputedStyle(chatInner).getPropertyValue('--msg-measure'));
     if (mw && isFinite(mw)) readingFloor = mw;
   }
-  w = Math.min(Math.max(w, readingFloor), maxW);
   /* Add border width of .input-box (varies by theme: 1.5px default, 2.5px tofu) */
-  const boxBorder = inputBox
-    ? (parseFloat(getComputedStyle(inputBox).borderLeftWidth) || 0)
-      + (parseFloat(getComputedStyle(inputBox).borderRightWidth) || 0)
+  const boxCs = inputBox ? getComputedStyle(inputBox) : null;
+  const boxBorder = boxCs
+    ? (parseFloat(boxCs.borderLeftWidth) || 0)
+      + (parseFloat(boxCs.borderRightWidth) || 0)
     : 3;
-  w += boxBorder;
+  const clampedFloor = (Math.min(readingFloor, maxW) + boxBorder) + 'px';
+  const barClientW = bar.clientWidth;
+  const barScrollW = bar.scrollWidth;
+  /* Fast path: when the toolbar already fits at the reading floor (either
+   * using CSS's default fallback or already pinned to `clampedFloor`), skip
+   * the 9999px write-read-write blow-out completely. An existing oversized
+   * `--toolbar-w` (`existingToolbarW !== '' && existingToolbarW !== clampedFloor`)
+   * still runs measurement so removing or shrinking a button can collapse it. */
+  if (barClientW > 0 && barScrollW <= barClientW
+      && (!existingToolbarW || existingToolbarW === clampedFloor)) {
+    _lastToolbarReflowSig = sig;
+    _lastToolbarReflowAtFloor = !existingToolbarW;
+    return;
+  }
+  /* When the viewport cap is already at or below the reading floor, the final
+   * clamped width is unconditionally `clampedFloor` regardless of child width. */
+  if (readingFloor >= maxW) {
+    _lastToolbarReflowSig = sig;
+    _lastToolbarReflowAtFloor = false;
+    _writeToolbarWidth(inputInner, clampedFloor, existingToolbarW);
+    return;
+  }
+  /* When an expanded single-row toolbar already fits without overflow above the
+   * widest composer-box container query breakpoint, measure in place inside the
+   * same read phase (0 writes). If slack remains (no flex-shrink compression),
+   * skip the 9999px blow-out and skip writing `--toolbar-w` when unchanged. */
+  if (!isIgMode && inputBox && boxCs && barClientW > 0 && barScrollW <= barClientW) {
+    const boxContentW = inputBox.clientWidth
+      - (parseFloat(boxCs.paddingLeft) || 0)
+      - (parseFloat(boxCs.paddingRight) || 0);
+    if (boxContentW > _COMPOSER_BOX_CQ_MAX_WIDTH) {
+      const barStyle = getComputedStyle(bar);
+      const isSingleRow = (barStyle.flexDirection === 'row' || barStyle.flexDirection === 'row-reverse')
+        && barStyle.flexWrap === 'nowrap';
+      if (isSingleRow) {
+        const barBorderX = (parseFloat(barStyle.borderLeftWidth) || 0)
+          + (parseFloat(barStyle.borderRightWidth) || 0);
+        const barInnerW = bar.getBoundingClientRect().width - barBorderX;
+        const naturalInPlace = Math.ceil(_measureToolbarContentWidth(bar, barStyle)) + 1;
+        if (naturalInPlace <= barInnerW) {
+          const nextToolbarW = (Math.min(Math.max(naturalInPlace, readingFloor), maxW) + boxBorder) + 'px';
+          _lastToolbarReflowSig = sig;
+          _lastToolbarReflowAtFloor = false;
+          _writeToolbarWidth(inputInner, nextToolbarW, existingToolbarW);
+          return;
+        }
+      }
+    }
+  }
+
+  /* 1. Blow out max-width so a constrained, overflowing, wrapped, or IG-mode
+   *    toolbar lays out naturally */
+  inputInner.style.transition = 'none';
+  inputInner.style.setProperty('--toolbar-w', '9999px');
+
+  /* 2. Measure children's natural width using getBoundingClientRect for
+   *    sub-pixel accuracy (offsetWidth rounds to integer, losing ~0.5px
+   *    per child — with 10+ children this can undercount by 5-8px,
+   *    causing the model name to be truncated).
+   *    Skip .ig-flex spacer — it has flex:1 so at 9999px it expands
+   *    to fill all available space, inflating the sum enormously.
+   *    Include horizontal margins — they sit outside the border box
+   *    but consume space in flex layout on top of gap. */
+  const measured = _measureToolbarContentWidth(bar);
+
+  /* 3. Clamp to viewport and apply.
+   *    Round up (ceil) so sub-pixel fractions don't cause compression.
+   *    Add 1px safety margin to absorb any remaining rounding in
+   *    browser's gap/margin computation that getBoundingClientRect
+   *    might not perfectly capture.
+   *    Always restore the resolved value unless it is literally `9999px`,
+   *    because step 1 temporarily overwrote `--toolbar-w` with `9999px`. */
+  const w = Math.min(Math.max(Math.ceil(measured) + 1, readingFloor), maxW) + boxBorder;
+  const nextToolbarW = w + 'px';
 
   _lastToolbarReflowSig = sig;
-  inputInner.style.setProperty('--toolbar-w', w + 'px');
+  _lastToolbarReflowAtFloor = false;
+  if (nextToolbarW !== '9999px') {
+    inputInner.style.setProperty('--toolbar-w', nextToolbarW);
+  }
 
   /* Re-enable transition after a frame so the initial set is instant */
   requestAnimationFrame(() => {
@@ -368,18 +530,14 @@ function _reflowToolbar() {
  * may need more space. */
 if (document.fonts && document.fonts.ready) {
   document.fonts.ready.then(() => {
-    /* Suppress the .input-inner max-width .4s transition for THIS re-snap.
-     * With preload the metrics usually already match (no-op), but on a cold
-     * cache the glyph widths still change here — without this guard the width
-     * delta animates as a visible 0.4s "settle". Restore the transition on the
-     * next frame so genuine user-driven width changes still animate. */
-    const inner = document.querySelector('.input-inner');
-    const prev = inner ? inner.style.transition : null;
-    if (inner) inner.style.transition = 'none';
-    _reflowToolbar();
-    if (inner) {
-      requestAnimationFrame(() => { inner.style.transition = prev || ''; });
+    if (_isComposerHidden()) {
+      _reflowDeferredWhileHidden = true;
+      return;
     }
+    /* Route through _scheduleReflow() so hidden boots never mutate
+     * .input-inner transition or force layout synchronously; _reflowToolbar()
+     * suppresses and restores the transition whenever it re-measures. */
+    _scheduleReflow();
   });
 }
 /* _mirrorRailGeometry: copy the rail grant (--rail-w/--rail-gap) from
@@ -397,7 +555,7 @@ if (document.fonts && document.fonts.ready) {
  * every pixel beyond measure+avatar+gap up to a cap, and squeezes below its
  * 232px floor before the text measure may drop under its 700px floor. The
  * constants mirror the .chat-inner grant comment in 01-shell-navigation.css
- * and the derived floor in tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+ * and the derived floor in packages/tofu-turn-lifecycle/tests. */
 const _RAIL_MIN_PANE = 1056;
 const _RAIL_GAP = 24;
 const _RAIL_CAP = 480;
@@ -420,11 +578,51 @@ function _adaptiveRailWidth(paneW, msgMeasure) {
   return Math.min(Math.max(floor, surplus), _RAIL_CAP);
 }
 
-function _mirrorRailGeometry() {
+let _lastRailPaneWidth = 0;
+let _railMirrorRaf = null;
+let _railMirrorToken = 0;
+function _cancelRailMirrorFrame() {
+  _railMirrorToken += 1;
+  if (_railMirrorRaf !== null) {
+    const id = _railMirrorRaf;
+    _railMirrorRaf = null;
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
+  }
+}
+function _mirrorRailGeometry(entries) {
+  const hasEntry = Array.isArray(entries) && entries.length > 0;
+  /* Cancel any pending coalesced RO write before proceeding so a newer RO
+   * update or a synchronous call (e.g. syncConvDockLayout) cannot be
+   * overwritten by a stale frame. */
+  _cancelRailMirrorFrame();
+  if (!hasEntry && _isComposerHidden()) {
+    _lastRailPaneWidth = 0;
+    return;
+  }
   const chatInner = document.querySelector('.chat-inner');
   const inputInner = document.querySelector('.input-inner');
-  const cont = document.querySelector('.chat-container');
   if (!chatInner || !inputInner) return;
+  /* Skip the write when unchanged — a no-op setProperty still invalidates
+   * style, and the RO fires per frame during the drawer/sidebar animation.
+   * 02-composer-geometry.css already defaults .input-inner's --rail-w and
+   * --rail-gap to 0px, so remove inline properties when granted === 0 instead
+   * of writing '0px' onto .input-inner right before sibling ROs run. */
+  const syncVar = (el, name, value) => {
+    if (el.style.getPropertyValue(name) === value) return;
+    if (value) el.style.setProperty(name, value);
+    else el.style.removeProperty(name);
+  };
+  const applyVars = (rw, rg) => {
+    syncVar(chatInner, '--rail-w', rw);
+    syncVar(chatInner, '--rail-gap', rg);
+    syncVar(inputInner, '--rail-w', rw);
+    syncVar(inputInner, '--rail-gap', rg);
+  };
+  const dockOpen = Boolean(document.body?.classList.contains('conv-dock-open'));
+  if (!hasEntry && dockOpen) {
+    applyVars('', '');
+    return;
+  }
   /* Compute the grant HERE from .chat-container's inline size — the exact
    * pane (viewport − sidebar − drawer), the same width the `chatpane`
    * container query keys on. A percentage or cqw inside the CSS grid-track
@@ -435,31 +633,78 @@ function _mirrorRailGeometry() {
    * SAME drawer margin-right, so the two bands always share one width and
    * one grant). .chat-inner's inline value overrides the stylesheet's 232px
    * fallback; clearing it (no rail) restores the stylesheet default. */
-  const paneW = cont ? cont.clientWidth : 0;
-  const msgMeasure = parseFloat(
-    getComputedStyle(chatInner).getPropertyValue('--msg-measure')) || 820;
-  const granted = _adaptiveRailWidth(paneW, msgMeasure);
+  const entryWidth = hasEntry ? entries[0]?.contentRect?.width : undefined;
+  const cont = Number.isFinite(entryWidth) ? null : document.querySelector('.chat-container');
+  const paneW = Number.isFinite(entryWidth) ? entryWidth : (cont ? cont.clientWidth : 0);
+  if (paneW <= 0) {
+    _lastRailPaneWidth = 0;
+    return;
+  }
+  const wasHidden = _lastRailPaneWidth === 0;
+  _lastRailPaneWidth = paneW;
+  let granted = 0;
+  if (!dockOpen && paneW >= _RAIL_MIN_PANE) {
+    const msgMeasure = parseFloat(
+      getComputedStyle(chatInner).getPropertyValue('--msg-measure')) || 820;
+    granted = _adaptiveRailWidth(paneW, msgMeasure);
+  }
   const rw = granted > 0 ? granted + 'px' : '';
   const rg = granted > 0 ? _RAIL_GAP + 'px' : '';
-  /* Skip the write when unchanged — a no-op setProperty still invalidates
-   * style, and the RO fires per frame during the drawer/sidebar animation. */
-  if (chatInner.style.getPropertyValue('--rail-w') !== rw)
-    chatInner.style.setProperty('--rail-w', rw);
-  if (chatInner.style.getPropertyValue('--rail-gap') !== rg)
-    chatInner.style.setProperty('--rail-gap', rg);
-  const outRW = granted > 0 ? granted + 'px' : '0px';
-  const outRG = granted > 0 ? _RAIL_GAP + 'px' : '0px';
-  if (inputInner.style.getPropertyValue('--rail-w') !== outRW)
-    inputInner.style.setProperty('--rail-w', outRW);
-  if (inputInner.style.getPropertyValue('--rail-gap') !== outRG)
-    inputInner.style.setProperty('--rail-gap', outRG);
+  const changed = chatInner.style.getPropertyValue('--rail-w') !== rw
+    || chatInner.style.getPropertyValue('--rail-gap') !== rg
+    || inputInner.style.getPropertyValue('--rail-w') !== rw
+    || inputInner.style.getPropertyValue('--rail-gap') !== rg;
+  if (changed) {
+    if (hasEntry && typeof requestAnimationFrame === 'function') {
+      /* Defer RO custom-property writes into a single rAF so sibling
+       * ResizeObserver callbacks (e.g. paneResize) read clean post-layout
+       * geometry without write-before-read style invalidation. */
+      const token = ++_railMirrorToken;
+      const id = requestAnimationFrame(() => {
+        if (token !== _railMirrorToken) return;
+        _railMirrorRaf = null;
+        _railMirrorToken += 1;
+        applyVars(rw, rg);
+      });
+      if (token === _railMirrorToken) _railMirrorRaf = id;
+    } else {
+      applyVars(rw, rg);
+    }
+  }
+  if (wasHidden && _reflowDeferredWhileHidden) {
+    _reflowDeferredWhileHidden = false;
+    _scheduleReflow();
+  }
 }
 function _installRailGeometryMirror() {
-  _mirrorRailGeometry();
+  const hidden = _isComposerHidden();
+  if (hidden) {
+    _lastRailPaneWidth = 0;
+    _reflowDeferredWhileHidden = true;
+  }
   const cont = document.querySelector('.chat-container');
   if (cont && typeof ResizeObserver === 'function') {
-    try { new ResizeObserver(_mirrorRailGeometry).observe(cont); }
-    catch (err) { console.warn('rail-geometry mirror ResizeObserver failed:', err); }
+    /* Rely on ResizeObserver's initial delivery instead of forcing a
+     * synchronous clientWidth layout flush during boot. */
+    let observer = null;
+    try {
+      observer = new ResizeObserver(_mirrorRailGeometry);
+      observer.observe(cont);
+      if (typeof retainedCompositionLifecycle !== 'undefined') {
+        retainedCompositionLifecycle.add(() => {
+          observer?.disconnect();
+          observer = null;
+          _cancelRailMirrorFrame();
+        });
+      }
+    } catch (err) {
+      observer?.disconnect();
+      observer = null;
+      console.warn('rail-geometry mirror ResizeObserver failed:', err);
+      if (!hidden) _mirrorRailGeometry();
+    }
+  } else if (!hidden && typeof ResizeObserver !== 'function') {
+    _mirrorRailGeometry();
   }
 }
 
@@ -467,7 +712,7 @@ function _installRailGeometryMirror() {
 function selectThinkingDepth(depth) {
 
   const controls = _composerReasoningOptions();
-  if (controls && !controls.levels.includes(depth)) return;
+  if (depth === 'persistent' ? !controls?.persistent : controls && !controls.levels.includes(depth)) return;
   config.thinkingDepth = depth;
   /* The legacy compatibility toggle is server-derived from thinkingDepth at
    * submission; no client-side enabled mirror is kept. */
@@ -486,6 +731,16 @@ function selectThinkingDepth(depth) {
       modelBadge.textContent = shortName;
     } else {
       modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+    }
+  }
+  const effortBadge = document.getElementById("presetEffortBadge");
+  if (effortBadge) {
+    if (depth && depth !== 'off') {
+      effortBadge.textContent = THINKING_DEPTH_LABELS[depth] || depth;
+      effortBadge.hidden = false;
+    } else {
+      effortBadge.textContent = '';
+      effortBadge.hidden = true;
     }
   }
   const toggle = document.getElementById("presetToggle");
@@ -511,14 +766,63 @@ function selectThinkingDepth(depth) {
 
   catch (e) { debugLog(`[selectThinkingDepth] localStorage save failed: ${e.message}`, 'error'); }
 }
+runtimeScope.selectThinkingDepth = selectThinkingDepth;
 
-// Narrow retained adapter; remove with the remaining composer model UI migration.
-const _thinkingDepthSlider = createThinkingDepthSlider({
-  document, translate: (key) => t(key), commit: (depth) => selectThinkingDepth(depth),
+// Demand-loaded interactive slider widget; pure depth policy lives in thinking-depth-policy.ts.
+let _thinkingDepthSliderImpl = null;
+let _thinkingDepthSliderPromise = null;
+let _thinkingDepthSliderDestroyed = false;
+let _thinkingDepthSliderLastSync = null;
+function _ensureThinkingDepthSlider() {
+  if (_thinkingDepthSliderDestroyed) return Promise.resolve(null);
+  if (_thinkingDepthSliderImpl) return Promise.resolve(_thinkingDepthSliderImpl);
+  if (!_thinkingDepthSliderPromise) {
+    _thinkingDepthSliderPromise = loadLazyFeature(
+      'thinkingDepthSlider', () => import('../features/thinking-depth-slider'),
+    ).then(({ createThinkingDepthSlider }) => {
+      if (_thinkingDepthSliderDestroyed) return null;
+      _thinkingDepthSliderImpl = createThinkingDepthSlider({
+        document, translate: (key) => t(key), commit: (depth) => selectThinkingDepth(depth),
+      });
+      if (_thinkingDepthSliderLastSync) {
+        _thinkingDepthSliderImpl.sync(_thinkingDepthSliderLastSync[0], _thinkingDepthSliderLastSync[1]);
+      }
+      return _thinkingDepthSliderImpl;
+    }).catch((error) => {
+      _thinkingDepthSliderPromise = null;
+      console.warn('[ThinkingDepthSlider] lazy load failed:', error);
+      return null;
+    });
+  }
+  return _thinkingDepthSliderPromise;
+}
+if (typeof document !== 'undefined') {
+  const _wakeThinkingSlider = (event) => {
+    const target = event?.target;
+    if (target instanceof Element && target.closest('[data-thinking-depth-slider], #modelPickerTrigger, #modelDropdown')) {
+      void _ensureThinkingDepthSlider();
+    }
+  };
+  document.addEventListener('pointerdown', _wakeThinkingSlider, { capture: true, passive: true });
+  document.addEventListener('focusin', _wakeThinkingSlider, { capture: true, passive: true });
+  retainedCompositionLifecycle.add(() => {
+    document.removeEventListener('pointerdown', _wakeThinkingSlider, true);
+    document.removeEventListener('focusin', _wakeThinkingSlider, true);
+  });
+}
+retainedCompositionLifecycle.add(() => {
+  _thinkingDepthSliderDestroyed = true;
+  _thinkingDepthSliderImpl?.destroy();
 });
-retainedCompositionLifecycle.add(() => _thinkingDepthSlider.destroy());
 function _updateDepthButtons(activeDepth) {
-  _thinkingDepthSlider.sync(activeDepth, _composerReasoningOptions() ?? _isThinkingCapable(config.model));
+  const options = _composerReasoningOptions() ?? _isThinkingCapable(config.model);
+  _thinkingDepthSliderLastSync = [activeDepth, options];
+  if (_thinkingDepthSliderImpl) {
+    _thinkingDepthSliderImpl.sync(activeDepth, options);
+  } else if (typeof window !== 'undefined' && typeof requestAnimationFrame === 'function') {
+    // Load asynchronously after first paint so visible slider tracks sync cleanly without taxing startup.
+    requestAnimationFrame(() => { void _ensureThinkingDepthSlider(); });
+  }
 }
 function _applySearchModeUI(mode) {
   // 'single' is a retired mode — fold legacy values into 'multi'.
@@ -535,6 +839,7 @@ function _applySearchModeUI(mode) {
   const toggle = document.getElementById("searchModeToggle");
   if (toggle) {
     toggle.setAttribute("data-mode", searchMode);
+    toggle.setAttribute("aria-pressed", String(searchMode !== "off"));
     toggle.querySelector(".sm-label").textContent = titles[searchMode];
     toggle.querySelector(".sm-mode-pill").textContent = labels[searchMode];
   }
@@ -599,7 +904,7 @@ function _applyMemoryUI(enabled) {
   /* memory.js is DEFERRED (Epic-E sub-9): the modal button painter is
    * absent until the lazy ESM domain lands — gate, or the composer-settings
    * application path throws ReferenceError. */
-  if (typeof _updateMemoryModalBtn === 'function') _updateMemoryModalBtn();
+  runtimeScope._updateMemoryModalBtn?.();
 }
 function _applyImageGenToolUI(enabled) {
   imageGenEnabled = !!enabled;
@@ -614,6 +919,34 @@ function toggleImageGenTool() {
   debugLog(`Image Gen Tool: ${imageGenEnabled ? 'ON' : 'OFF'}`, imageGenEnabled ? 'success' : 'info');
 }
 const _GATEWAY_TOOLS = new Set(['search_tools', 'execute', 'execute_tools', 'execute_program']);
+let toolProfile = 'full';
+function _normalizeToolProfile(raw) {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (clean === 'minimal' || clean === 'minimal_coding' || clean === 'minimal-coding') return 'minimal';
+  if (clean === 'coding' || clean === 'coding_with_search' || clean === 'coding-with-search') return 'coding';
+  return 'full';
+}
+function _applyToolProfileUI(profile) {
+  toolProfile = _normalizeToolProfile(profile);
+  document.getElementById('convToolsTrigger')?.classList.toggle(
+    'has-active',
+    disabledTools.length > 0 || toolProfile !== 'full',
+  );
+  runtimeScope._onConversationToolProfileChanged?.(toolProfile);
+}
+function getConversationToolProfile() { return toolProfile; }
+function setConversationToolProfile(nextProfile) {
+  const clean = _normalizeToolProfile(nextProfile);
+  if (clean === toolProfile) return false;
+  _applyToolProfileUI(clean);
+  const conv = getActiveConv();
+  if (conv) {
+    conv.toolProfile = clean;
+    reconcileConversationCatalogMetadata(null);
+    scheduleConversationSettingsPersist(conv, 150);
+  }
+  return true;
+}
 function _normalizeDisabledToolRules(raw) {
   if (!Array.isArray(raw)) return [];
   const seen = new Set();
@@ -628,7 +961,10 @@ function _normalizeDisabledToolRules(raw) {
 function _applyDisabledToolsUI(list) {
   disabledTools = _normalizeDisabledToolRules(list);
   const count = disabledTools.length;
-  document.getElementById('convToolsTrigger')?.classList.toggle('has-active', count > 0);
+  document.getElementById('convToolsTrigger')?.classList.toggle(
+    'has-active',
+    count > 0 || (typeof toolProfile !== 'undefined' && toolProfile !== 'full'),
+  );
   const badge = document.getElementById('convToolsDisabledBadge');
   if (badge) {
     badge.textContent = count > 0 ? `-${count}` : '';
@@ -697,11 +1033,14 @@ function restoreAllConversationTools() {
 if (typeof window !== 'undefined') {
   Object.assign(runtimeScope, {
     _applyDisabledToolsUI,
+    _applyToolProfileUI,
     _getActiveConvId: () => getActiveConv()?.id || '',
     getConversationDisabledTools,
     setConversationToolDisabled,
     toggleConversationToolDisabled,
     restoreAllConversationTools,
+    getConversationToolProfile,
+    setConversationToolProfile,
   });
 }
 function _applyHumanGuidanceUI(enabled) {
@@ -749,6 +1088,112 @@ function _applyImageGenUI(enabled) {
     _scheduleReflow();
   }
 }
+
+const _cinemaDirectorController = (() => {
+  let instance = null;
+  let loading = null;
+  let installedDoc = null;
+  const ports = {
+    getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
+    getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
+    submitIntent: (intentPayload) => {
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, intentPayload);
+    },
+    sendPrompt: (promptText) => {
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, {
+        intent: 'cinema.action',
+        params: { action: 'custom', detail: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 500),
+      });
+    },
+    fillPrompt: (promptText) => {
+      runtimeScope.attachPendingComposerIntent?.({
+        intent: 'deliverables.start',
+        params: { topic: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 200),
+      });
+    },
+    showToast: (msg, type) => {
+      if (typeof showToast === 'function') showToast(msg, type);
+    },
+    onVisibilityChange: () => {
+      if (typeof _scheduleReflow === 'function') _scheduleReflow();
+    },
+    onSnapshotChange: () => {
+      runtimeScope.syncConversationDock?.();
+    },
+  };
+  const ensure = () => {
+    if (instance) return Promise.resolve(instance);
+    if (!loading) {
+      const load = runtimeScope._loadCinemaDirector;
+      if (typeof load !== 'function') return Promise.resolve(null);
+      loading = Promise.resolve(load()).then((mod) => {
+        instance = mod.createCinemaDirectorController(ports);
+        if (installedDoc) instance.install(installedDoc);
+        return instance;
+      }).catch((error) => {
+        loading = null;
+        console.warn('[cinema-director] lazy load failed:', error);
+        return null;
+      });
+    }
+    return loading;
+  };
+  return {
+    install(doc) {
+      if (installedDoc) return;
+      installedDoc = doc;
+      if (instance) { instance.install(doc); return; }
+      doc.addEventListener('click', (ev) => {
+        if (instance) return;
+        const target = ev.target?.closest?.('[data-cinema-action]');
+        if (!target) return;
+        ev.preventDefault();
+        void ensure().then((ctrl) => { if (ctrl) target.click(); });
+      }, true);
+    },
+    refresh(convId) {
+      if (!convId) {
+        if (instance) instance.refresh('');
+        else if (installedDoc) {
+          installedDoc.querySelector('.input-box')?.classList.remove('deliverables-active');
+        }
+        return;
+      }
+      if (instance) { instance.refresh(convId); return; }
+      void ensure().then((ctrl) => ctrl?.refresh(convId));
+    },
+    scheduleRefresh() {
+      if (instance) { instance.scheduleRefresh(); return; }
+      void ensure().then((ctrl) => ctrl?.scheduleRefresh());
+    },
+    closeDrawer() {
+      instance?.closeDrawer();
+    },
+    getSnapshot() {
+      return instance ? instance.getSnapshot?.() ?? null : null;
+    },
+    openSlideStudio(deckPath, convId, page) {
+      if (instance) { instance.openSlideStudio?.(deckPath, convId, page); return; }
+      void ensure().then((ctrl) => ctrl?.openSlideStudio?.(deckPath, convId, page));
+    },
+    openVideoTheater(src, caption, opts) {
+      if (instance) { instance.openVideoTheater?.(src, caption, opts); return; }
+      void ensure().then((ctrl) => ctrl?.openVideoTheater?.(src, caption, opts));
+    },
+    previewImage(src, caption) {
+      if (instance) { instance.previewImage?.(src, caption); return; }
+      void ensure().then((ctrl) => ctrl?.previewImage?.(src, caption));
+    },
+  };
+})();
+if (typeof document !== 'undefined') {
+  _cinemaDirectorController.install(document);
+}
+
 function captureActiveConversationSettings() {
   const conv = getActiveConv();
   if (!conv) return;
@@ -764,7 +1209,7 @@ function captureActiveConversationSettings() {
    * conversations accurately record which model was actually used, without
    * polluting the chat model field (which _applyModelUI reads on restore). */
   if (imageGenMode) {
-    conv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+    conv.imageGenModel = _igSelectedModel || '';
     conv.imageGenProviderId = _igSelectedProviderId || '';
     conv.imageGenCount = _igSelectedCount || 1;
     conv.imageGenAspect = _igSelectedAspect || '1:1';
@@ -774,8 +1219,7 @@ function captureActiveConversationSettings() {
   conv.fetchEnabled = !!fetchEnabled;
   conv.codeExecEnabled = !!codeExecEnabled;
   conv.browserEnabled = !!browserEnabled;
-  /* Device tools are the Home's decision (Devices page: Home ceiling ∩ device switch;
-   * lib/conv_config/_resolve.py), never a per-conversation browser switch. */
+  // desktopEnabled is written only by explicit consent in the desktop control.
   conv.memoryEnabled = !!memoryEnabled;
   conv.schedulerEnabled = !!schedulerEnabled;
   conv.autopilotEnabled = !!autopilotEnabled;
@@ -787,6 +1231,9 @@ function captureActiveConversationSettings() {
   conv.planMode = !!planMode;
   conv.delegateMode = !!delegateMode;
   conv.disabledTools = _normalizeDisabledToolRules(disabledTools);
+  conv.toolProfile = typeof _normalizeToolProfile === 'function'
+    ? _normalizeToolProfile(typeof toolProfile !== 'undefined' ? toolProfile : 'full')
+    : 'full';
   /* Tool/settings capture is not a project selection. A draft may deliberately
    * carry a different composer project across conversation navigation. */
   /* Do not overwrite autoTranslate on a conversation with an active Turn.
@@ -868,33 +1315,18 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
+  if (typeof _applyToolProfileUI === 'function') _applyToolProfileUI(conv.toolProfile || 'full');
   /* Per-conv write-mode override; absent means the global default (Auto). */
   autoApplyWrites = conv.autoApply !== undefined ? !!conv.autoApply : true;
   _updateAutoApplyUI();
   // Project attachment is independent from everyday capabilities and Flow.
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  /* Restore the image gen model + batch count + aspect + resolution from conv settings */
+  /* Restore the image gen model + parameters from conv settings */
   if (conv.imageGenModel) _igSelectedModel = conv.imageGenModel;
   _igSelectedProviderId = conv.imageGenProviderId || '';
-  if (conv.imageGenCount) {
-    _igSelectedCount = conv.imageGenCount;
-    document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', parseInt(b.dataset.count) === _igSelectedCount));
-    const genText = document.querySelector('.ig-gen-text');
-    if (genText) genText.textContent = _igSelectedCount > 1 ? t('main.igBatchGo', { n: _igSelectedCount }) : t('main.igGenerate');
-  }
-  /* Restore aspect ratio selection */
-  if (conv.imageGenAspect) {
-    _igSelectedAspect = conv.imageGenAspect;
-    document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.ar === _igSelectedAspect));
-  }
-  /* Restore resolution selection */
-  if (conv.imageGenResolution) {
-    _igSelectedResolution = conv.imageGenResolution;
-    document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.res === _igSelectedResolution));
-  }
+  if (conv.imageGenCount) _igSelectedCount = conv.imageGenCount;
+  if (conv.imageGenAspect) _igSelectedAspect = conv.imageGenAspect;
+  if (conv.imageGenResolution) _igSelectedResolution = conv.imageGenResolution;
   /* Auto-translate toggle: restore the per-conv frozen value, BUT never pull
    *   a live global-ON down to a conv that was frozen OFF — otherwise opening
    *   an old conversation silently turns the user's global "auto-translate on"
@@ -943,25 +1375,18 @@ function _resetToolsToDefaults() {
    * class of bug as the Desktop flag above: reset it to the default OFF. */
   _applyHumanGuidanceUI(false);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI([]);
+  if (typeof _applyToolProfileUI === 'function') _applyToolProfileUI('full');
   /* New chat defaults to the Chat tier (everyday all-rounder). This runs the
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  if (typeof paperMode !== 'undefined' && paperMode && typeof exitPaperMode === 'function') exitPaperMode();
+  if (runtimeScope.paperMode && typeof runtimeScope.exitPaperMode === 'function') runtimeScope.exitPaperMode();
   _applyAutoTranslateUI(convAutoTranslate(null));
   /* Reset image gen creative mode settings to defaults */
   _igSelectedAspect = '1:1';
   _igSelectedResolution = '1K';
   _igSelectedCount = 1;
   _igSelectedProviderId = '';
-  document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.ar === '1:1'));
-  document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.res === '1K'));
-  document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', parseInt(b.dataset.count) === 1));
-  const genText = document.querySelector('.ig-gen-text');
-  if (genText) genText.textContent = t('toolbar.generate');
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   /* Reflow toolbar after resetting tools (toolbar width may differ). */
   _scheduleReflow();
@@ -984,21 +1409,6 @@ function _installViewportHeightGuard() {
   }));
 }
 
-/* Build watch — the long-lived-tab handshake. A tab keeps running the
- * bundle it was loaded with indefinitely: the vite:preloadError reload only
- * fires when a lazy chunk 404s, so a rebuilt frontend never reaches an old
- * tab that stays on already-loaded code (the "bug fixed hours ago but the
- * user still sees it" class — e.g. the sidebar 今天→昨天→今天 date-group
- * interleave, whose fix only reached tabs that happened to reload).
- * The existing push ping/pong carries the served entry-bundle basename on a
- * 5-minute / visibility-resume probe; hard-reload when it differs from ours.
- * This adds no HTTP poll, timer, or visibility listener. Reloads are
- * IDLE-GATED (no active streams, empty composer) so an
- * in-flight generation or a half-typed draft is never yanked, and
- * LOOP-GUARDED (one attempt per build id per tab session) so a stale-cached
- * index.html upstream can never spin the tab into a reload loop. The typed
- * build-watch controller owns bounded busy-defer and session-guard state. */
-
 function _loadedBuildId() {
   /* The boot graph's own entry script tag carries the content hash:
    * <script type="module" src="static/vite/assets/main-<hash>.js">. */
@@ -1008,17 +1418,6 @@ function _loadedBuildId() {
   const m = src.match(/assets\/(main-[^/?#]+\.js)/);
   return m ? m[1] : null;
 }
-
-function _buildWatchBusy() {
-  if (typeof conversations !== 'undefined' && Array.isArray(conversations) &&
-      conversations.some(c => typeof convIsBusy === 'function' && convIsBusy(c))) return true;
-  const ta = document.getElementById('userInput');
-  return !!(ta && ta.value && ta.value.trim());
-}
-
-/* Test seam: the page-reload primitive, indirect so jsdom harnesses can spy
- * on navigation (jsdom's location.reload is unimplemented). */
-function _reloadPage() { window.location.reload(); }
 
 function _startBuildWatch() {
   if (typeof buildWatchController !== 'undefined') buildWatchController.start();
@@ -1047,14 +1446,14 @@ function _startBuildWatch() {
   // ── Init model toggle from config ──
   (function initModelToggle() {
     _applyModelUI(config.model);
-    _loadServerConfigAndPopulate();
+    runtimeScope._initialModelRoutingPromise = Promise.resolve(_loadServerConfigAndPopulate()).catch(() => {});
   })();
   // Apply stored input-send-mode hint text on load
   try { refreshInputSendHint(); } catch (_) {}
-  /* Composer left-edge lock: mirror the rail grant onto .input-inner now
-   * (first paint) and on every .chat-container resize (sidebar/drawer/
-   * window). Without the boot call the composer renders one frame with the
-   * no-rail defaults and then snaps. */
+  /* Composer left-edge lock: mirror the rail grant onto .input-inner via
+   * ResizeObserver's initial delivery (or synchronously when unavailable) and
+   * on every .chat-container resize (sidebar/drawer/window), avoiding a forced
+   * synchronous layout flush at boot. */
   try { _installRailGeometryMirror(); } catch (e) { console.warn('rail mirror install failed:', e); }
   // fetchToggle / fetchBadge removed — fetch is always on
   document
@@ -1070,7 +1469,6 @@ function _startBuildWatch() {
     .getElementById("memoryBadge")
     ?.classList.toggle("visible", memoryEnabled);
   if (typeof updateSubmenuCounts === "function") updateSubmenuCounts();
-  renderConversationList();
   const reportInteractionFailure = error => {
     console.warn('[ApplicationInteraction]', error);
     showToast(error instanceof Error ? error.message : String(error), 'error');
@@ -1118,7 +1516,22 @@ function _startBuildWatch() {
       reportFailure: error => console.warn('[InputAreaGeometry]', error) },
     shortcuts: {
       toggleSearch: toggleSidebarSearch, closeSearch: closeSidebarSearch,
+      openCommandPalette: () => runtimeScope.openCommandPalette?.(),
+      openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
+      openDiffReviewDrawer: () => runtimeScope.openDiffReviewDrawer?.(),
+      openFilePicker: () => runtimeScope.openWorkspaceExplorer?.({ initialTab: 'files' }),
+      openWorkspaceSearch: () => runtimeScope.openWorkspaceExplorer?.({ initialTab: 'search' }),
+      toggleTerminal: () => runtimeScope.toggleWorkspaceTerminal?.(),
+      toggleLivePreview: () => runtimeScope.toggleLivePreview?.(),
+      openSettings: () => runtimeScope.openSettings?.(),
+      toggleSidebar: () => toggleSidebar(),
+      toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),
+      toggleAttentionCenter: () => runtimeScope.toggleAttentionCenter?.(),
       closeApply: closeApplyModal, closePreview,
+      closeMemory: () => runtimeScope.closeMemoryModal?.(),
+      closeUpdate: () => runtimeScope.closeUpdateModal?.(),
+      closeSysPrompt: () => runtimeScope.closeSysPromptModal?.(),
+      closeProjectBrain: () => runtimeScope.closeProjectBrain?.(),
       closeSettings: () => runtimeScope.closeSettings(), closeProject: () => runtimeScope.closeProjectModal(),
       closeBrowserExtension: () => runtimeScope.closeBrowserExtensionModal(), closeDailyReport: () => runtimeScope.closeDailyReport(),
     },
@@ -1153,7 +1566,40 @@ function _startBuildWatch() {
    * neither owner can block catalog/folder initialization. */
   backendAvailabilityMonitor.start();
   networkIndicator.start();
-  void storageAvailabilityMonitor.check();
+  // Coalesce cold-boot storage readiness check with GET /api/v4/bootstrap
+  // (which embeds ready.ok + ready.storageReady) so a healthy cold boot never
+  // fires a duplicate /api/health probe alongside bootstrap. Any non-ready or
+  // failed bootstrap immediately runs storageAvailabilityMonitor.check().
+  const _bootPromiseForStorage = runtimeScope._workspaceBootstrapPromise;
+  if (_bootPromiseForStorage && typeof _bootPromiseForStorage.then === 'function') {
+    void _bootPromiseForStorage.then((payload) => {
+      if (payload?.ready?.ok === true && payload.ready.storageReady === true) return;
+      return storageAvailabilityMonitor.check();
+    }, () => storageAvailabilityMonitor.check());
+  } else {
+    void storageAvailabilityMonitor.check();
+  }
+
+  let _bootCatalogSettled = false;
+  let _bootRestoreDeferred = false;
+  runtimeScope.flushDeferredBootRestore = () => {
+    if (!_bootRestoreDeferred) return;
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+    _bootRestoreDeferred = false;
+    if (activeConvId || typeof loadConversation !== 'function') return;
+    if (_bootCatalogSettled) {
+      _bootRestoreActiveConv(_restoredConvId);
+      if (activeConvId) _resumePendingTranslations(activeConvId);
+    } else {
+      let _target = null;
+      if (_restoredConvId && conversations.find(c => c.id === _restoredConvId)) {
+        _target = _restoredConvId;
+      } else if (!_restoredConvId && conversations.length > 0) {
+        _target = conversations[0].id;
+      }
+      if (_target) loadConversation(_target, { restore: true });
+    }
+  };
 
   // ── Restore PDF/VLM state from sessionStorage (survives page refresh) ──
   if (typeof _vlmRestoreState === 'function') {
@@ -1184,6 +1630,10 @@ function _startBuildWatch() {
        *   server reconcile is a surgical in-place
        *   refresh, not a re-open. */
       if (!activeConvId && typeof loadConversation === 'function') {
+        if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+          _bootRestoreDeferred = true;
+          return;
+        }
         let _target = null;
         if (_restoredConvId && conversations.find(c => c.id === _restoredConvId)) {
           /* Specific last-active conv IS in the cache → transfer its Surface
@@ -1204,7 +1654,7 @@ function _startBuildWatch() {
          *   conversations[0] would strand the user on the wrong conv (the
          *   post-server _bootRestoreActiveConv opens the real id once the
          *   authoritative server list confirms it). */
-        if (_target) loadConversation(_target);
+        if (_target) loadConversation(_target, { restore: true });
       }
     }).catch(e => debugLog(`cache hydrate: ${e.message}`, 'warn'));
   }
@@ -1221,7 +1671,7 @@ function _startBuildWatch() {
     catch (_e) { /* storage disabled — no-op */ }
   };
   window.addEventListener('pagehide', _persistLastActiveConv);
-  document.addEventListener('visibilitychange', () => {
+  const _onHidePersist = () => {
     // The Android shell-hide flip arrives as a synthetic visibilitychange
     // with document.visibilityState still 'visible' — persist on it too, so
     // a backgrounded-then-killed app still restores the last conversation.
@@ -1229,7 +1679,12 @@ function _startBuildWatch() {
         || runtimeScope.nativeVisibility?.isHidden() === true) {
       _persistLastActiveConv();
     }
-  });
+  };
+  if (runtimeScope.PageWakeCoordinator?.subscribe) {
+    runtimeScope.PageWakeCoordinator.subscribe(_onHidePersist);
+  } else {
+    document.addEventListener('visibilitychange', _onHidePersist);
+  }
 
   /* Resolve this tab's storage owner before any push subscriber is wired.
    * Conversation and folder invalidations compare
@@ -1253,11 +1708,7 @@ function _startBuildWatch() {
      *   reconciles in real time. */
     if (typeof _wireConvSyncPush === 'function') _wireConvSyncPush();
 
-    /* Long-lived-tab handshake (see _startBuildWatch above): reload the
-     * tab when a push pong reports a NEWER frontend build than the bundle
-     * this page is running — the root fix for "already-fixed sidebar bugs
-     * (今天→昨天→今天) still visible in a days-old tab". Idle-gated and
-     * loop-guarded; inert when the server predates pong buildId. */
+    // Offer the updated bundle when push reports a different build identity.
     if (typeof _startBuildWatch === 'function') _startBuildWatch();
   });
 
@@ -1275,8 +1726,13 @@ function _startBuildWatch() {
     } else {
       _clearBootReconnectBanner();
     }
+    _bootCatalogSettled = true;
     renderConversationList();
-    _bootRestoreActiveConv(_restoredConvId);
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _bootRestoreDeferred = true;
+    } else {
+      _bootRestoreActiveConv(_restoredConvId);
+    }
     /* Restart batch-resume prompt: offer to continue conversations the boot
      * recovery settled as interrupted. Runs once per page load; failures are
      * swallowed inside (a null payload simply shows nothing). */
@@ -1300,18 +1756,25 @@ function _startBuildWatch() {
   /* Conversation Sync v3 owns resume and periodic revalidation in
    * core/conversation_invalidation.js. */
   // ── Tab visibility: resume pending translations when user switches back ──
-  document.addEventListener('visibilitychange', () => {
+  let _translateResumeTimer = null;
+  const _onTranslateVisible = () => {
     if (document.visibilityState === 'visible'
         && runtimeScope.nativeVisibility?.isHidden() !== true && activeConvId) {
-      // Small delay to let the page settle after tab switch
-      setTimeout(() => {
+      // Small delay to let the page settle after tab switch; coalesce repeated wakes.
+      if (_translateResumeTimer) clearTimeout(_translateResumeTimer);
+      _translateResumeTimer = setTimeout(() => {
+        _translateResumeTimer = null;
         if (activeConvId) {
-          console.log(`%c[Translate] 👁 Tab visible — checking pending translations for conv=${activeConvId.slice(0,8)}`, 'color:#8b5cf6');
           _resumePendingTranslations(activeConvId);
         }
       }, 500);
     }
-  });
+  };
+  if (runtimeScope.PageWakeCoordinator?.onWake) {
+    runtimeScope.PageWakeCoordinator.onWake(_onTranslateVisible);
+  } else {
+    document.addEventListener('visibilitychange', _onTranslateVisible);
+  }
 
   // ── Theme init ──
   applyTheme(_getCurrentTheme());
@@ -1360,13 +1823,13 @@ function _startBuildWatch() {
     if (activeConvId) return;  // user already navigated during the load — leave them be
     // Catalog omission is not deletion; navigation resolves and fences the exact ID.
     if (restoredId) {
-      loadConversation(restoredId);
+      loadConversation(restoredId, { restore: true });
       return;
     }
     if (conversations.length > 0) {
-      const input = document.getElementById('messageInput');
+      const input = document.getElementById('userInput');
       const hasInput = input && input.value.trim().length > 0;
-      if (!hasInput) loadConversation(conversations[0].id);
+      if (!hasInput) loadConversation(conversations[0].id, { restore: true });
     }
   }
 

@@ -23,9 +23,10 @@
   /* Snapshot the catalog shell and its authoritative TurnState read model. */
   function _activeConvSnapshot() {
     return _safe(function () {
-      var id = (typeof activeConvId !== 'undefined') ? activeConvId : null;
-      if (!id || typeof conversations === 'undefined') return { activeConvId: id };
-      var c = conversations.find(function (x) { return x && x.id === id; });
+      var id = runtimeScope.activeConvId ?? null;
+      var convs = runtimeScope.conversations;
+      if (!id || !Array.isArray(convs)) return { activeConvId: id };
+      var c = convs.find(function (x) { return x && x.id === id; });
       if (!c) return { activeConvId: id, found: false };
       var state = runtimeScope.ConversationTurnRead?.state?.(c);
       return {
@@ -68,7 +69,7 @@
 
   function _liveStateProbe() {
     return _safe(function () {
-      var id = (typeof activeConvId !== 'undefined') ? activeConvId : null;
+      var id = runtimeScope.activeConvId ?? null;
       if (!id) return { skipped: 'no active conversation' };
       var state = runtimeScope.ConversationTurnRead?.state?.(id);
       if (!state) return {
@@ -108,7 +109,7 @@
         return s ? (s.getAttribute('src') || '').replace(/^.*\//, '') : '(dev, unbundled)';
       }, null),
       conversationCount: _safe(function () {
-        return (typeof conversations !== 'undefined') ? conversations.length : null;
+        return Array.isArray(runtimeScope.conversations) ? runtimeScope.conversations.length : null;
       }, null),
       conversationSync: _conversationSyncConfig(),
       surface: _surfaceSnapshot(),
@@ -123,6 +124,7 @@
    * Keep the full collector above as rollback authority: stale manifests,
    * blocked module requests, and older Android WebViews must still produce the
    * diagnostic blob precisely when the rest of the SPA is unhealthy. */
+  runtimeScope._collectDiagnosticsLegacyImpl = _collectDiagnosticsLegacy;
   runtimeScope.__tofuCollectDiagnostics = function () {
     var modern = _safe(function () {
       return window.TofuModules && window.TofuModules.collectDiagnostics;

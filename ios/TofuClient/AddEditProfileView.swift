@@ -70,9 +70,10 @@ struct AddEditProfileView: View {
                 if isBusy {
                     ProgressView()
                 } else {
-                    Button("Save", action: submit)
-                        .fontWeight(.semibold)
-                        .disabled(model.pendingConnection != nil)
+                    Button(action: submit) {
+                        Text("Save").fontWeight(.semibold)
+                    }
+                    .disabled(model.pendingConnection != nil)
                 }
             }
         }
@@ -128,7 +129,7 @@ struct AddEditProfileView: View {
                 // The same policy as OS/QR links: never overwrite an open form.
                 model.receiveConnection(text)
             }
-            Text("Paste the full address, e.g. https://…-vscode-….mlp.internal.example.com/proxy/15000/")
+            Text("Paste the full address, e.g. https://tofu.example.com or http://192.168.1.20:15000")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } header: {

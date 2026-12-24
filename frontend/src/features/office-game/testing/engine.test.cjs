@@ -112,6 +112,13 @@ test('the accessible target layer follows the world while HUD insets ease, not o
  stage.setScene({width:960,height:720,backdrop:()=>undefined,step(){},draw(){},nextWake:()=>Infinity,hit:()=>'',activate(){},
   targets:()=>[{id:'desk',label:'Desk',x:400,y:300,width:40,height:20}]});
  const button=()=>document.querySelector('.evo-target[data-target=desk]');
+ const layer=()=>document.querySelector('.evo-stage-targets');
+ const screenPos=()=>{
+  const m=/translate3d\(([^,]+)px,\s*([^,]+)px,\s*0(?:px)?\)\s*scale\(([^)]+)\)/.exec(layer().style.transform||'');
+  assert.ok(m,`expected composited transform on layer, got ${layer().style.transform}`);
+  const ox=parseFloat(m[1]),oy=parseFloat(m[2]),s=parseFloat(m[3]);
+  return {x:ox+parseFloat(button().style.left)*s,y:oy+parseFloat(button().style.top)*s};
+ };
  const settled=async check=>{
   const deadline=Date.now()+20000;
   while(Date.now()<deadline&&!(check()&&!stage.metrics().pending.frame))await new Promise(resolve=>setTimeout(resolve,16));
@@ -119,12 +126,14 @@ test('the accessible target layer follows the world while HUD insets ease, not o
  };
  const expected=()=>camera.worldToScreen(stage.camera,{x:400,y:300});
  await settled(()=>!!button());
- near(parseFloat(button().style.left),expected().x);
- // Live motion eases the inset over many frames; only the frame centre moves.
+ near(parseFloat(button().style.left),400);
+ near(screenPos().x,expected().x);
+ // Live motion eases the inset over many frames; only the layer transform moves while target buttons stay in world space.
  stage.setInsets({top:0,right:400,bottom:0,left:0});
  await settled(()=>stage.camera.insets.right===400);
- near(parseFloat(button().style.left),expected().x);near(parseFloat(button().style.top),expected().y);
- assert.ok(Math.abs(parseFloat(button().style.left)-400)>100,'the docked window moved the world');
+ near(parseFloat(button().style.left),400);
+ near(screenPos().x,expected().x);near(screenPos().y,expected().y);
+ assert.ok(Math.abs(screenPos().x-400)>100,'the docked window moved the world');
  stage.dispose();d.window.close();
 });
 
@@ -166,4 +175,189 @@ test('arrow keys move focus between targets on a targets stage and the camera fo
  press('ArrowDown');assert.equal(document.activeElement.dataset.target,'below');
  press('KeyD');assert.equal(steps,0,'a targets stage has no held movement');
  stage.dispose();d.window.close();
+});
+
+test('loop rounds fractional positive wake intervals up to >= 1ms to avoid beat-boundary double wakes',()=>{
+ const s=scheduler();
+ let wakes=[0.2,124.3,Infinity],idx=0;
+ const loop=createGameLoop({...s.ports,visible:()=>true,step(){},render(){},nextWake:()=>wakes[Math.min(idx++,wakes.length-1)]});
+ loop.wake();s.frame(100);
+ assert.equal(s.timers.size,1);
+ assert.equal([...s.timers.values()][0].ms,1,'0.2ms wake rounds up to 1ms');
+ s.fire();s.frame(101);
+ assert.equal([...s.timers.values()][0].ms,125,'124.3ms wake rounds up to 125ms');
+ loop.dispose();
+});
+
+test('worldToScreenInto and screenRectToWorld match worldToScreen/screenToWorld at zoomed pan positions',()=>{
+ const c=camera.createCamera(1600,900);camera.resizeCamera(c,1200,720);
+ camera.zoomAt(c,2,{x:600,y:360});camera.panBy(c,-120,80);
+ const out={x:0,y:0};
+ const expected=camera.worldToScreen(c,{x:420,y:310});
+ camera.worldToScreenInto(c,420,310,out);
+ near(out.x,expected.x);near(out.y,expected.y);
+ const rect=camera.screenRectToWorld(c,{x:100,y:80,width:240,height:160});
+ const tl=camera.screenToWorld(c,{x:100,y:80}),br=camera.screenToWorld(c,{x:340,y:240});
+ near(rect.x,tl.x);near(rect.y,tl.y);near(rect.width,br.x-tl.x);near(rect.height,br.y-tl.y);
+});
+
+test('opaque stages skip clearRect/backdrop, prune removed target dataset keys, and route shortcuts',async()=>{
+ const d=new JSDOM('<div id="host"></div>',{pretendToBeVisual:true});
+ Object.assign(global,{window:d.window,document:d.window.document});
+ let clears=0,backdrops=0,contextCalls=[];
+ const fakeCtx={
+  canvas:{width:960,height:720},
+  setTransform(){},clearRect(){clears++;},fillRect(){},strokeRect(){},beginPath(){},moveTo(){},lineTo(){},
+  arc(){},ellipse(){},quadraticCurveTo(){},closePath(){},fill(){},stroke(){},save(){},restore(){},
+  setLineDash(){},measureText:t=>({width:t.length*7}),fillText(){},drawImage(){},
+  createRadialGradient:()=>({addColorStop(){}}),
+ };
+ d.window.HTMLCanvasElement.prototype.getContext=(type,opts)=>{contextCalls.push([type,opts]);return fakeCtx;};
+ const stage=loadTree('engine/stage').mountStage(document.getElementById('host'),{label:'Stage',fontFamily:'sans-serif',gestures:'camera',navigation:'targets'});
+ let targets=[{id:'p1',label:'Worker',x:100,y:100,width:40,height:40,data:{person:'p1',emphasis:'decision'}}];
+ const shortcuts=[],zooms=[];
+ stage.setScene({
+  width:960,height:720,opaque:true,
+  backdrop(){backdrops++;return undefined;},
+  step(){},draw(){},nextWake:()=>Infinity,hit:()=>'',activate(){},
+  targets:()=>targets,
+  shortcut(key){shortcuts.push(key);return key==='m';},
+  onViewChange(z){zooms.push(z);},
+ });
+ const waitFrame=()=>new Promise(r=>setTimeout(r,40));
+ await waitFrame();
+ assert.equal(clears,0,'opaque scene skips clearRect');
+ assert.equal(backdrops,0,'opaque scene skips backdrop');
+ assert.deepEqual(contextCalls,[['2d',{alpha:false}]],'opaque scene requests { alpha: false } 2D context');
+ const btn=document.querySelector('.evo-target[data-target=p1]');
+ assert.equal(btn.dataset.emphasis,'decision');
+ targets=[{id:'p1',label:'Worker',x:100,y:100,width:40,height:40,data:{person:'p1'}}];
+ stage.wake();await waitFrame();
+ assert.equal('emphasis' in btn.dataset,false,'stale dataset key is deleted when omitted');
+ document.getElementById('host').focus();
+ const press=key=>document.getElementById('host').dispatchEvent(new d.window.KeyboardEvent('keydown',{key,code:key,bubbles:true}));
+ press('+');assert.ok(stage.camera.zoom>1);
+ press('r');assert.equal(stage.camera.zoom,1);
+ press('m');assert.deepEqual(shortcuts,['m']);
+ assert.ok(zooms.length>=2);
+ stage.dispose();d.window.close();
+});
+
+test('syncTargets batches newly created evo-target buttons via DocumentFragment and preserves order on updates',async()=>{
+ const d=new JSDOM('<div id="host"></div>',{pretendToBeVisual:true});
+ Object.assign(global,{window:d.window,document:d.window.document});
+ d.window.HTMLCanvasElement.prototype.getContext=()=>null;
+ const stage=loadTree('engine/stage').mountStage(document.getElementById('host'),{label:'Stage',fontFamily:'sans-serif'});
+ const layer=document.querySelector('.evo-stage-targets');
+ let liveInserts=0;
+ const origAppend=layer.appendChild.bind(layer);
+ const origInsert=layer.insertBefore.bind(layer);
+ layer.appendChild=node=>{liveInserts++;return origAppend(node);};
+ layer.insertBefore=(node,ref)=>{liveInserts++;return origInsert(node,ref);};
+ let targets=['a','b','c','d'].map((id,i)=>({id,label:id,x:i*20,y:0,width:10,height:10}));
+ stage.setScene({width:960,height:720,backdrop:()=>undefined,step(){},draw(){},nextWake:()=>Infinity,hit:()=>'',activate(){},targets:()=>targets});
+ const waitFrame=()=>new Promise(r=>setTimeout(r,40));
+ await waitFrame();
+ assert.deepEqual([...layer.children].map(el=>el.dataset.target),['a','b','c','d']);
+ assert.equal(liveInserts,1,'initial batch inserts all new buttons via one DocumentFragment');
+ targets=['n1','b','n2','n3','a','n4'].map((id,i)=>({id,label:id,x:i*20,y:0,width:10,height:10}));
+ stage.wake();await waitFrame();
+ assert.deepEqual([...layer.children].map(el=>el.dataset.target),['n1','b','n2','n3','a','n4']);
+ stage.dispose();d.window.close();
+});
+
+test('painter caches binary-search text clips and renders all semantic emotes and marquee frames',()=>{
+ const {createPainter}=load('engine/paint.ts');
+ let measureCalls=0;
+ const texts=[];
+ const ctx={
+  font:'',fillStyle:'',strokeStyle:'',lineWidth:1,lineCap:'',lineJoin:'',textAlign:'',textBaseline:'',globalAlpha:1,
+  setLineDash(){},save(){},restore(){},beginPath(){},moveTo(){},lineTo(){},arc(){},arcTo(){},ellipse(){},quadraticCurveTo(){},
+  closePath(){},fill(){},stroke(){},fillRect(){},strokeRect(){},fillText(t){texts.push(t);},
+  measureText(s){measureCalls++;return {width:s.length*8};},
+ };
+ const p=createPainter('sans-serif');
+ p.plate(ctx,'A very long engineering task title for caching',100,100,'default');
+ const afterFirst=measureCalls;
+ p.plate(ctx,'A very long engineering task title for caching',100,100,'default');
+ assert.equal(measureCalls,afterFirst,'cached plate clip makes zero measureText calls on repeat');
+ assert.ok(texts[0].endsWith('…'));
+ for(const kind of ['work','think','ask','compute','hourglass','alert','fail','code','test','deliver','report','quota']){
+  p.emote(ctx,100,100,kind,0);
+ }
+ p.marquee(ctx,{x:10,y:20,width:120,height:80});
+});
+
+test('stage ignores zero-sized ResizeObserver entries without reading host layout, resizing, or waking the loop',()=>{
+ const prevResizeObserver=global.ResizeObserver;
+ const prevWindow=global.window,prevDocument=global.document;
+ const d=new JSDOM('<div id="host"></div>',{pretendToBeVisual:true});
+ const frames=new Map();let nextFrameId=1,rafCalls=0;
+ d.window.requestAnimationFrame=fn=>{rafCalls++;const id=nextFrameId++;frames.set(id,fn);return id;};
+ d.window.cancelAnimationFrame=id=>frames.delete(id);
+ const flushFrames=now=>{const batch=[...frames.values()];frames.clear();batch.forEach(fn=>fn(now));};
+ d.window.HTMLCanvasElement.prototype.getContext=()=>null;
+ const observers=[];
+ class FakeResizeObserver{
+  constructor(cb){this.cb=cb;this.targets=new Set();observers.push(this);}
+  observe(target){this.targets.add(target);}
+  unobserve(target){this.targets.delete(target);}
+  disconnect(){this.targets.clear();}
+ }
+ global.ResizeObserver=FakeResizeObserver;
+ d.window.ResizeObserver=FakeResizeObserver;
+ Object.assign(global,{window:d.window,document:d.window.document});
+ const host=document.getElementById('host');
+ let clientWidthReads=0,clientHeightReads=0,hostWidth=640,hostHeight=480;
+ Object.defineProperty(host,'clientWidth',{configurable:true,get:()=>{clientWidthReads++;return hostWidth;}});
+ Object.defineProperty(host,'clientHeight',{configurable:true,get:()=>{clientHeightReads++;return hostHeight;}});
+ let stage;
+ try{
+  stage=loadTree('engine/stage').mountStage(host,{label:'Stage',fontFamily:'sans-serif'});
+  const zooms=[];
+  stage.setScene({width:960,height:720,backdrop:()=>undefined,step(){},draw(){},nextWake:()=>Infinity,hit:()=>'',activate(){},
+   targets:()=>[],onViewChange(z){zooms.push(z);}});
+  const hostObserver=observers.find(o=>o.targets.has(host));
+  assert.ok(hostObserver,'stage observes host with ResizeObserver');
+  const canvas=host.querySelector('canvas');
+  hostObserver.cb([{target:host,contentRect:{width:1280,height:720}}],hostObserver);
+  flushFrames(16);
+  assert.equal(canvas.width,1280);assert.equal(canvas.height,720);
+  assert.equal(stage.metrics().pending.frame,false);
+
+  const resizesBefore=stage.metrics().resizes;
+  const zoomsBefore=zooms.length;
+  clientWidthReads=0;clientHeightReads=0;rafCalls=0;
+  for(const [width,height] of [[0,0],[100,0],[0,100]]){
+   hostObserver.cb([{target:host,contentRect:{width,height}}],hostObserver);
+  }
+  assert.equal(clientWidthReads,0,'zero-sized RO entries do not read host.clientWidth');
+  assert.equal(clientHeightReads,0,'zero-sized RO entries do not read host.clientHeight');
+  assert.equal(canvas.width,1280);assert.equal(canvas.height,720);
+  assert.equal(stage.metrics().resizes,resizesBefore);
+  assert.equal(stage.metrics().pending.frame,false);
+  assert.equal(rafCalls,0,'zero-sized RO entries do not wake the loop');
+  assert.equal(zooms.length,zoomsBefore);
+
+  // Positive entries and empty-entry calls still resize and wake the loop.
+  hostObserver.cb([{target:host,contentRect:{width:800,height:600}}],hostObserver);
+  assert.equal(clientWidthReads,0);assert.equal(clientHeightReads,0);
+  assert.equal(canvas.width,800);assert.equal(canvas.height,600);
+  assert.equal(stage.metrics().resizes,resizesBefore+1);
+  assert.equal(rafCalls,1);
+  flushFrames(32);
+
+  hostWidth=720;hostHeight=540;
+  hostObserver.cb([],hostObserver);
+  assert.equal(clientWidthReads,1);assert.equal(clientHeightReads,1);
+  assert.equal(canvas.width,720);assert.equal(canvas.height,540);
+  assert.equal(stage.metrics().resizes,resizesBefore+2);
+  assert.equal(rafCalls,2);
+ }finally{
+  stage?.dispose();
+  if(prevResizeObserver===undefined)delete global.ResizeObserver;else global.ResizeObserver=prevResizeObserver;
+  if(prevWindow===undefined)delete global.window;else global.window=prevWindow;
+  if(prevDocument===undefined)delete global.document;else global.document=prevDocument;
+  d.window.close();
+ }
 });

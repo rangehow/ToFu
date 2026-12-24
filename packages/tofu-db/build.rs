@@ -184,12 +184,6 @@ fn closure(crate_dir: &Path, relative: PathBuf, crates: &mut BTreeMap<PathBuf, P
 }
 
 fn main() {
-    // Late allocator TLS destructors retain executable code through teardown.
-    if env::var_os("CARGO_FEATURE_EMBEDDED_MIMALLOC").is_some()
-        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-    {
-        println!("cargo:rustc-link-arg-cdylib=-Wl,-z,nodelete");
-    }
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let mut crates = BTreeMap::new();
     closure(&root, PathBuf::new(), &mut crates);
@@ -198,10 +192,10 @@ fn main() {
         let manifest = parse_manifest(&location.join("Cargo.toml"));
         let paths = crate_source_paths(&location, &manifest);
         println!("cargo:rerun-if-changed={}", location.join("src").display());
-        println!(
-            "cargo:rerun-if-changed={}",
-            location.join(".cargo").display()
-        );
+        let cargo_dir = location.join(".cargo");
+        if cargo_dir.exists() {
+            println!("cargo:rerun-if-changed={}", cargo_dir.display());
+        }
         let prefix = if relative.as_os_str().is_empty() {
             PathBuf::from("tofu-db")
         } else {

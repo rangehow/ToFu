@@ -26,7 +26,11 @@ import {
   type ConversationPresentationState,
 } from './types';
 
-import { normalizeSwarmAgent, mergeSwarmAgentCards, swarmLaunchReceipt, swarmRoundIsActive } from '../swarm-agent-presentation';
+import {
+  swarmAgentStatus,
+  swarmLaunchReceipt,
+  swarmRoundIsActive,
+} from '../swarm-launch-summary';
 import { toolBlockActivityState } from '../round-outline';
 import { toolSummaryIdentity } from '../tool-summary-identity';
 
@@ -53,14 +57,36 @@ export function selectGoalProgress(
     if ((!round._swarm && round.toolName !== 'spawn_agents') || round._swarmEndTime
         || (round._swarmSnapshot as { settled?: boolean } | undefined)?.settled) continue;
     const snapshot = round._swarmSnapshot as { agents?: Record<string, unknown>[] } | undefined;
-    const recovered = snapshot?.agents ?? swarmLaunchReceipt(round).agents ?? [];
-    const agents = mergeSwarmAgentCards(round, recovered).map(normalizeSwarmAgent);
+    const recovered = Array.isArray(snapshot?.agents)
+      ? snapshot.agents
+      : (Array.isArray(swarmLaunchReceipt(round).agents) ? swarmLaunchReceipt(round).agents as Record<string, unknown>[] : []);
+    const live = Array.isArray(round._swarmAgents) ? round._swarmAgents as Record<string, unknown>[] : [];
+    const mergedById = new Map<string, Record<string, unknown>>();
+    for (const item of recovered) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || item.agentId || '');
+      if (id) mergedById.set(id, item);
+    }
+    const hasRecovered = mergedById.size > 0;
+    for (const item of live) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || item.agentId || '');
+      if (!id || (hasRecovered && !mergedById.has(id))) continue;
+      const prev = mergedById.get(id) ?? {};
+      mergedById.set(id, { ...prev, ...item, _toolCalls: item._toolCalls ?? item.toolCalls ?? prev._toolCalls ?? prev.toolCalls });
+    }
+    const agents: Array<Record<string, unknown> & { id: string; status: string }> = [...mergedById.values()].map(agent => ({
+      ...agent,
+      id: String(agent.id || agent.agentId || ''),
+      status: swarmAgentStatus(agent),
+    }));
     if (!swarmRoundIsActive(round, agents)) continue;
     for (const agent of agents) {
       if (workers.length >= 8) break;
       if (!['running', 'pending'].includes(agent.status)) continue;
-      const calls = Array.isArray(agent._toolCalls) ? agent._toolCalls : [];
-      const latest = calls[calls.length - 1];
+      const calls = Array.isArray(agent._toolCalls) ? agent._toolCalls
+        : Array.isArray(agent.toolCalls) ? agent.toolCalls : [];
+      const latest = calls[calls.length - 1] as Record<string, unknown> | undefined;
       workers.push({
         text: String(agent.name || agent.id).slice(0, 160), status: String(agent.status),
         phase: String(agent.phase || agent.status), waitReason: String(agent.waitReason || ''),
@@ -179,6 +205,8 @@ export function liveAttemptPresentation(
       ? {} : { statusCode: numberValue('statusCode') }),
     ...(stringValue('model') ? { model: stringValue('model') } : {}),
     ...(stringValue('providerId') ? { providerId: stringValue('providerId') } : {}),
+    ...(numberValue('wakeAtMs') == null ? {} : { wakeAtMs: numberValue('wakeAtMs') }),
+    ...(numberValue('waitMs') == null ? {} : { waitMs: numberValue('waitMs') }),
     ...(phase.dispatchMode === 'strict_model' || phase.dispatchMode === 'pool_rescue'
       ? { dispatchMode: phase.dispatchMode } : {}),
     ...(modelRoute ? { modelRoute } : {}),
@@ -304,7 +332,7 @@ export function waitingPlaceholderRedundant(
   if (liveStatus.phase === 'responding') return tail.kind === 'text';
   if (contentGrowth !== undefined || !isBareWaiting(liveStatus)) return false;
   if (tail.kind !== 'thinking' && tail.kind !== 'text') return false;
-  return !tail.terminal;
+  return !tail.terminal || (tail.kind === 'text' && tail.blockId === 'text:terminal');
 }
 
 /**

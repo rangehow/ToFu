@@ -1,9 +1,9 @@
 //! Quality & efficiency comparison, LLM-as-judge evaluation aggregation,
 //! revision cycle pure helpers, usage telemetry aggregation, progress projection,
 //! and entailment verification/aggregation
-//! (ports `lib/research/quality_comparison.py`, `lib/research/evaluation.py`,
-//! `lib/research/revision.py`, `lib/research/telemetry.py`,
-//! `lib/research/progress.py`, `lib/research/entailment.py`).
+//! (ports `packages/tofu-research/src/research`, `packages/tofu-research/src/research`,
+//! `packages/tofu-research/src/research`, `packages/tofu-research/src/research`,
+//! `packages/tofu-research/src/research`, `packages/tofu-research/src/research`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -15,7 +15,7 @@ use crate::research::observation_audit::{fsum, hypot_slice};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
-// ── Quality & Efficiency Comparison (`lib/research/quality_comparison.py`) ──
+// ── Quality & Efficiency Comparison (`packages/tofu-research/src/research`) ──
 
 pub const QUALITY_METRICS: [&str; 4] = [
     "supported_claim_precision",
@@ -120,7 +120,10 @@ fn efficiency_comparison(pairs: &[Value], quality_pairs: &[Value]) -> Value {
                 excluded.push(json!({"index": index, "reasons": ["quality_pair_excluded"]}));
                 continue;
             };
-            let pobj = pair.as_object().unwrap();
+            let Some(pobj) = pair.as_object() else {
+                excluded.push(json!({"index": index, "reasons": ["quality_pair_excluded"]}));
+                continue;
+            };
             let pair_id = pobj.get("pair_id").cloned().unwrap_or(Value::Null);
             let mut reasons: Vec<String> = Vec::new();
             if qrow.get("system_digests").is_none() {
@@ -206,10 +209,10 @@ fn efficiency_comparison(pairs: &[Value], quality_pairs: &[Value]) -> Value {
                             json!(tv as f64 - cv as f64)
                         }
                     } else {
-                        json!(trt[key].as_f64().unwrap() - ctrl[key].as_f64().unwrap())
+                        json!(trt[key].as_f64().unwrap_or(0.0) - ctrl[key].as_f64().unwrap_or(0.0))
                     }
                 } else {
-                    json!(trt[key].as_f64().unwrap() - ctrl[key].as_f64().unwrap())
+                    json!(trt[key].as_f64().unwrap_or(0.0) - ctrl[key].as_f64().unwrap_or(0.0))
                 };
                 diffs.insert(key.into(), diff);
             }
@@ -411,17 +414,27 @@ pub fn compare_quality(pairs_val: &Value) -> ResearchResult<Value> {
             excluded.push(json!({"index": index, "pair_id": identity, "reasons": reasons}));
             continue;
         }
+        let (Some(cm), Some(tm)) = (
+            control.get("metrics").and_then(Value::as_object),
+            treatment.get("metrics").and_then(Value::as_object),
+        ) else {
+            excluded.push(json!({"index": index, "pair_id": identity, "reasons": ["missing_or_invalid_metrics"]}));
+            continue;
+        };
         let mut diffs = Map::new();
-        let cm = control["metrics"].as_object().unwrap();
-        let tm = treatment["metrics"].as_object().unwrap();
         for key in QUALITY_METRICS {
-            diffs.insert(
-                key.into(),
-                json!(tm[key].as_f64().unwrap() - cm[key].as_f64().unwrap()),
-            );
+            let tv = tm.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let cv = cm.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            diffs.insert(key.into(), json!(tv - cv));
         }
-        let cost_diff =
-            treatment["actual_cost"].as_f64().unwrap() - control["actual_cost"].as_f64().unwrap();
+        let cost_diff = treatment
+            .get("actual_cost")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            - control
+                .get("actual_cost")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
         let mut row = Map::new();
         row.insert("pair_id".into(), identity);
         row.insert("input_index".into(), json!(index));
@@ -507,7 +520,7 @@ pub fn compare_quality(pairs_val: &Value) -> ResearchResult<Value> {
     }))
 }
 
-// ── Evaluation (`lib/research/evaluation.py`) ───────────────────────────────
+// ── Evaluation (`packages/tofu-research/src/research`) ───────────────────────────────
 
 pub const EVALUATION_SCHEMA_VERSION: i64 = 2;
 pub const EVALUATION_AXES: [&str; 8] = [
@@ -1232,7 +1245,7 @@ pub fn eval_aggregate(
     out
 }
 
-// ── Revision helpers (`lib/research/revision.py`) ───────────────────────────
+// ── Revision helpers (`packages/tofu-research/src/research`) ───────────────────────────
 
 pub const REVISION_MAX_ISSUES: usize = 24;
 pub const MAX_CONTEXT_IDEAS: usize = 12;
@@ -1688,7 +1701,23 @@ pub fn revision_merge_review(
         .collect())
 }
 
-// ── Telemetry (`lib/research/telemetry.py`) ─────────────────────────────────
+// ── Telemetry (`packages/tofu-research/src/research`) ─────────────────────────────────
+
+pub(super) const RESEARCH_USAGE_COUNTERS: [&str; 13] = [
+    "calls",
+    "priced_calls",
+    "unmetered_calls",
+    "prompt_tokens",
+    "completion_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+    "agent_tokens",
+    "agent_token_budget",
+    "agent_dispatches",
+    "agent_dispatch_budget",
+];
 
 pub fn aggregate_research_usage(
     survey_usage: &Value,
@@ -1724,23 +1753,8 @@ pub fn aggregate_research_usage(
             if e.is_object() { e.clone() } else { json!({}) },
         );
     }
-    let additive = [
-        "calls",
-        "priced_calls",
-        "unmetered_calls",
-        "prompt_tokens",
-        "completion_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "reasoning_tokens",
-        "total_tokens",
-        "agent_tokens",
-        "agent_token_budget",
-        "agent_dispatches",
-        "agent_dispatch_budget",
-    ];
     let mut total = Map::new();
-    for key in additive {
+    for key in RESEARCH_USAGE_COUNTERS {
         let sum: i64 = stages
             .values()
             .filter_map(Value::as_object)
@@ -1803,41 +1817,44 @@ pub fn aggregate_research_usage(
     })
 }
 
-// ── Progress projection (`lib/research/progress.py`) ────────────────────────
+// ── Progress projection (`packages/tofu-research/src/research`) ────────────────────────
 
 pub fn project_progress(previous: &Value, event: &Value, run_id: &str, now_ms: i64) -> Value {
-    let mut value = if previous.is_object() && !previous.as_object().unwrap().is_empty() {
-        previous.clone()
-    } else {
-        json!({
-            "schema_version": 1,
-            "execution_state": "running",
-            "run_id": run_id,
-            "revision": 0,
-            "last_business_progress_at": 0,
-            "blocked_reason": "",
-            "quality_state": "unknown",
-            "stage": "",
-            "activity": "",
-            "artifact_ready": false,
-            "counts": {
-                "discovered": 0,
-                "admitted": 0,
-                "parsed": 0,
-                "cache_hits": 0,
-                "failed": 0,
-                "excerpt_covered": null,
-                "candidates": null,
-                "accepted": null,
-                "rejected": null,
-            },
-        })
+    let mut vobj = match previous.as_object() {
+        Some(prev) if !prev.is_empty() => prev.clone(),
+        _ => {
+            let mut m = Map::new();
+            m.insert("schema_version".into(), json!(1));
+            m.insert("execution_state".into(), json!("running"));
+            m.insert("run_id".into(), json!(run_id));
+            m.insert("revision".into(), json!(0));
+            m.insert("last_business_progress_at".into(), json!(0));
+            m.insert("blocked_reason".into(), json!(""));
+            m.insert("quality_state".into(), json!("unknown"));
+            m.insert("stage".into(), json!(""));
+            m.insert("activity".into(), json!(""));
+            m.insert("artifact_ready".into(), json!(false));
+            m.insert(
+                "counts".into(),
+                json!({
+                    "discovered": 0,
+                    "admitted": 0,
+                    "parsed": 0,
+                    "cache_hits": 0,
+                    "failed": 0,
+                    "excerpt_covered": null,
+                    "candidates": null,
+                    "accepted": null,
+                    "rejected": null,
+                }),
+            );
+            m
+        }
     };
     let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
     if matches!(ev_type, "heartbeat" | "ping" | "keepalive") {
-        return value;
+        return Value::Object(vobj);
     }
-    let vobj = value.as_object_mut().unwrap();
     let rev = vobj.get("revision").and_then(Value::as_i64).unwrap_or(0);
     vobj.insert("revision".into(), json!(rev + 1));
     let cur_run = vobj.get("run_id").and_then(Value::as_str).unwrap_or("");
@@ -1916,10 +1933,10 @@ pub fn project_progress(previous: &Value, event: &Value, run_id: &str, now_ms: i
     {
         vobj.insert("artifact_ready".into(), Value::Bool(true));
     }
-    value
+    Value::Object(vobj)
 }
 
-// ── Entailment (`lib/research/entailment.py`) ───────────────────────────────
+// ── Entailment (`packages/tofu-research/src/research`) ───────────────────────────────
 
 pub fn verify_quote(card: &Value, sources: &Value) -> bool {
     let (Some(cobj), Some(sobj)) = (card.as_object(), sources.as_object()) else {
@@ -2030,38 +2047,158 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_project_progress_heartbeat_noop() {
+    fn test_project_progress_state_transitions_clamping_and_publish_readiness() {
+        // Heartbeat does not advance revision
         let p = project_progress(&json!(null), &json!({"type": "heartbeat"}), "r1", 100);
         assert_eq!(p["revision"], 0);
-        let p2 = project_progress(
+        assert_eq!(p["artifact_ready"], false);
+
+        // Stage progress advances revision, clamps counts to [0, 200], and keeps timestamp monotonic
+        let p1 = project_progress(
             &p,
+            &json!({
+                "type": "stage_start",
+                "stage": "survey",
+                "counts": {"discovered": 350, "candidates": -5}
+            }),
+            "r1",
+            250,
+        );
+        assert_eq!(p1["revision"], 1);
+        assert_eq!(p1["stage"], "survey");
+        assert_eq!(p1["activity"], "stage_start");
+        assert_eq!(p1["last_business_progress_at"], 250);
+        assert_eq!(p1["counts"]["discovered"], 200);
+        assert_eq!(p1["counts"]["candidates"], 0);
+
+        // Publish stage completion marks artifact_ready=true; older timestamp does not regress progress clock
+        let p2 = project_progress(
+            &p1,
+            &json!({"type": "stage_done", "stage": "publish"}),
+            "r1",
+            180,
+        );
+        assert_eq!(p2["revision"], 2);
+        assert_eq!(p2["artifact_ready"], true);
+        assert_eq!(p2["last_business_progress_at"], 250);
+
+        // Final event sets quality_state=passed vs degraded and computes candidate sum
+        let p3 = project_progress(
+            &p2,
             &json!({"type": "final", "accepted": 3, "rejected": 2, "degraded": false}),
             "r1",
-            200,
+            300,
         );
-        assert_eq!(p2["revision"], 1);
-        assert_eq!(p2["counts"]["candidates"], 5);
-        assert_eq!(p2["quality_state"], "passed");
+        assert_eq!(p3["revision"], 3);
+        assert_eq!(p3["counts"]["candidates"], 5);
+        assert_eq!(p3["quality_state"], "passed");
+
+        let p4 = project_progress(
+            &p3,
+            &json!({"type": "final", "accepted": 1, "rejected": 0, "degraded": true, "blocked_reason": "quota"}),
+            "r1",
+            350,
+        );
+        assert_eq!(p4["quality_state"], "degraded");
+        assert_eq!(p4["blocked_reason"], "quota");
     }
 
     #[test]
-    fn test_verify_quote_unicode() {
+    fn test_verify_quote_unicode_and_tamper_offset_version_rejection() {
         let text = "Hello 世界 test";
         let sha = sha256_hex(text.as_bytes());
-        let card = json!({
+        let valid_card = json!({
             "arxiv_id": "2401.00001",
             "source": "parsed_text",
             "start": 6,
             "end": 8,
             "quote": "世界",
             "snapshot_sha256": sha,
+            "source_version": "v2",
+            "paper_hash": "ph-1",
         });
         let sources = json!({
             "2401.00001": {
                 "source": "parsed_text",
                 "content": text,
+                "source_version": "v2",
+                "paper_hash": "ph-1",
             }
         });
-        assert!(verify_quote(&card, &sources));
+        assert!(verify_quote(&valid_card, &sources));
+
+        // Tampered quote text rejected
+        let mut bad_quote = valid_card.clone();
+        bad_quote["quote"] = json!("世a");
+        assert!(!verify_quote(&bad_quote, &sources));
+
+        // Tampered snapshot sha256 rejected
+        let mut bad_sha = valid_card.clone();
+        bad_sha["snapshot_sha256"] = json!("0".repeat(64));
+        assert!(!verify_quote(&bad_sha, &sources));
+
+        // Out-of-bounds / negative / empty offsets rejected
+        for (start, end) in [(-1, 2), (6, 6), (8, 6), (6, 99)] {
+            let mut bad_off = valid_card.clone();
+            bad_off["start"] = json!(start);
+            bad_off["end"] = json!(end);
+            assert!(
+                !verify_quote(&bad_off, &sources),
+                "offsets ({start}, {end})"
+            );
+        }
+
+        // Wrong source kind, mismatched source_version, or mismatched paper_hash rejected
+        let mut bad_src = valid_card.clone();
+        bad_src["source"] = json!("abstract_only");
+        assert!(!verify_quote(&bad_src, &sources));
+
+        let mut bad_ver = valid_card.clone();
+        bad_ver["source_version"] = json!("v1");
+        assert!(!verify_quote(&bad_ver, &sources));
+
+        let mut bad_ph = valid_card.clone();
+        bad_ph["paper_hash"] = json!("ph-2");
+        assert!(!verify_quote(&bad_ph, &sources));
+    }
+
+    #[test]
+    fn test_entailment_reduce_gap_verdicts_and_incompleteness_flags() {
+        let base_gap = json!({"id": "gap-1", "statement": "Scaling bottleneck"});
+
+        // Contradicted closes the gap even when supported is also present
+        let contra = entailment_reduce_gap(
+            &base_gap,
+            &[
+                json!({"status": "supported"}),
+                json!({"status": "contradicted"}),
+            ],
+            0,
+            false,
+        );
+        assert_eq!(contra["entailment"], "contradicted");
+        assert_eq!(contra["status"], "closed");
+        assert_eq!(contra["low_confidence"], false);
+
+        // Supported with complete batches keeps gap open with high confidence
+        let open = entailment_reduce_gap(&base_gap, &[json!({"status": "supported"})], 0, false);
+        assert_eq!(open["entailment"], "supported");
+        assert_eq!(open["status"], "open");
+        assert_eq!(open["assessment_incomplete"], false);
+        assert_eq!(open["low_confidence"], false);
+
+        // Supported with failed batches or dropped cards downgrades status to uncertain + low_confidence
+        let degraded =
+            entailment_reduce_gap(&base_gap, &[json!({"status": "supported"})], 1, false);
+        assert_eq!(degraded["entailment"], "supported");
+        assert_eq!(degraded["status"], "uncertain");
+        assert_eq!(degraded["assessment_incomplete"], true);
+        assert_eq!(degraded["low_confidence"], true);
+
+        // No decisive assessments yields insufficient + uncertain + low_confidence
+        let insuff = entailment_reduce_gap(&base_gap, &[], 0, false);
+        assert_eq!(insuff["entailment"], "insufficient");
+        assert_eq!(insuff["status"], "uncertain");
+        assert_eq!(insuff["low_confidence"], true);
     }
 }

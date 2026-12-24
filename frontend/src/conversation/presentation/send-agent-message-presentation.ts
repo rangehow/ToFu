@@ -4,6 +4,7 @@
  * source selection, escaping and locale authority. Request args own the body;
  * only exact known receipts/outcome texts establish the quiet submission state.
  */
+import { asRecordOrEmpty as record, asString as text } from '../../core/value-guards';
 import { messageReceiptIdentity, sameMessageReceipt, messageReceiptStatus } from './agent-message-receipts';
 import type { Translator } from '../../i18n';
 import { escapeHtmlText } from '../../html-safety';
@@ -20,11 +21,6 @@ const MAX_RESULT_CHARS = 120_000;
 const MAX_MESSAGE_CODE_UNITS = 8192;
 // The collapsed row shows one authored line; CSS truncates it to the row.
 const MAX_PREVIEW_CODE_UNITS = 240;
-function record(value: unknown): RecordValue {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as RecordValue : {};
-}
-function text(value: unknown): string { return typeof value === 'string' ? value : ''; }
 function parsedRecord(value: unknown): RecordValue {
   if (typeof value !== 'string') return record(value);
   if (value.length > MAX_ARGUMENT_JSON_CHARS) return {};

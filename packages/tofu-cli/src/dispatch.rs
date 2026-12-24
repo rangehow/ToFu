@@ -3,13 +3,13 @@
 //!
 //! Search order (fail-closed if no executable is found):
 //! 1. Sibling binary next to `std::env::current_exe()`
-//! 2. Repository `target/release/<binary>`, then `target/debug/<binary>`
-//! 3. Standalone package `target/release/<binary>`, then `target/debug/<binary>`
-//! 4. `PATH` entries
+//! 2. Unified workspace `target/release/<binary>`, then `target/debug/<binary>`
+//! 3. `PATH` entries
 
 use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,7 +19,6 @@ pub struct BinarySpec {
     pub binary: &'static str,
     pub subcommand: Option<&'static str>,
     pub package: &'static str,
-    pub package_dirs: &'static [&'static str],
     pub build_hint: &'static str,
     pub description: &'static str,
     pub in_process_via_tofu: bool,
@@ -31,26 +30,25 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-manager",
         subcommand: Some("manager"),
         package: "packages/tofu-manager",
-        package_dirs: &[],
         build_hint: "cargo build --release -p tofu-manager",
-        description: "Lifecycle supervisor & manager HTTP door (runs in-process via `tofu manager`)",
+        description:
+            "Lifecycle supervisor & manager HTTP door (runs in-process via `tofu manager`)",
         in_process_via_tofu: true,
     },
     BinarySpec {
-        binary: "tofu-front-host",
+        binary: "tofu-server",
         subcommand: Some("serve"),
-        package: "packages/tofu-front-rs",
-        package_dirs: &["packages/tofu-front-rs", "packages/tofu-front-rs/host"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-front-rs/Cargo.toml -p tofu-front-host",
-        description: "Rust HTTP/SSE/WebSocket front-door server",
+        package: "packages/tofu-server",
+        build_hint: "cargo build --release -p tofu-server",
+        description:
+            "Rust HTTP/API server composition (front host, storage-backed routes, native execution)",
         in_process_via_tofu: false,
     },
     BinarySpec {
         binary: "tofu-engine",
         subcommand: Some("engine"),
         package: "packages/tofu-core-rs",
-        package_dirs: &["packages/tofu-core-rs"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-core-rs/Cargo.toml --bin tofu-engine",
+        build_hint: "cargo build --release -p tofu-core-rs --bin tofu-engine",
         description: "Rust agent round execution engine",
         in_process_via_tofu: false,
     },
@@ -58,8 +56,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-db",
         subcommand: Some("db"),
         package: "packages/tofu-db",
-        package_dirs: &["packages/tofu-db"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-db/Cargo.toml",
+        build_hint: "cargo build --release -p tofu-db --bin tofu-db",
         description: "Native TofuDB storage engine",
         in_process_via_tofu: false,
     },
@@ -67,8 +64,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-sql-authority",
         subcommand: Some("sql-authority"),
         package: "packages/tofu-sql-authority",
-        package_dirs: &["packages/tofu-sql-authority"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-sql-authority/Cargo.toml",
+        build_hint: "cargo build --release -p tofu-sql-authority",
         description: "Rust SQLite/PostgreSQL storage authority sidecar",
         in_process_via_tofu: false,
     },
@@ -76,54 +72,33 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-node",
         subcommand: Some("node"),
         package: "packages/tofu-node",
-        package_dirs: &["packages/tofu-node"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-node/Cargo.toml --bin tofu-node",
+        build_hint: "cargo build --release -p tofu-node --bin tofu-node",
         description: "Peer node daemon & pairing runtime",
         in_process_via_tofu: false,
     },
     BinarySpec {
         binary: "tofu-mcp-host",
         subcommand: Some("mcp-host"),
-        package: "packages/tofu-mcp",
-        package_dirs: &["packages/tofu-mcp"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-mcp/Cargo.toml --bin tofu-mcp-host",
-        description: "Rust MCP client host",
+        package: "packages/tofu-server",
+        build_hint:
+            "make build-native (multicall hardlink of tofu-server; library in packages/tofu-mcp)",
+        description: "Rust MCP client host (multicall alias of tofu-server)",
         in_process_via_tofu: false,
     },
     BinarySpec {
-        binary: "tofu-channel-stdio-link",
-        subcommand: Some("channel-stdio-link"),
-        package: "packages/tofu-channel-stdio",
-        package_dirs: &["packages/tofu-channel-stdio"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-channel-stdio/Cargo.toml --bin tofu-channel-stdio-link",
-        description: "Rust stdio channel bridge",
-        in_process_via_tofu: false,
-    },
-    BinarySpec {
-        binary: "tofu-agent-runtime",
-        subcommand: Some("agent-runtime"),
-        package: "packages/tofu-agent-runtime",
-        package_dirs: &[],
-        build_hint: "cargo build --release -p tofu-agent-runtime",
-        description: "External agent runtime & vendor CLI adapter",
+        binary: "tofu-project-cli",
+        subcommand: Some("project"),
+        package: "packages/tofu-project",
+        build_hint: "cargo build --release -p tofu-project --bin tofu-project-cli",
+        description: "Native project folder preparation and Git workspace operations",
         in_process_via_tofu: false,
     },
     BinarySpec {
         binary: "tofu-fabric",
         subcommand: Some("fabric"),
         package: "packages/tofu-resource-fabric",
-        package_dirs: &[],
         build_hint: "cargo build --release -p tofu-resource-fabric",
         description: "Resource Fabric 2.0 placement & node graph CLI",
-        in_process_via_tofu: false,
-    },
-    BinarySpec {
-        binary: "tofu-xtask",
-        subcommand: Some("xtask"),
-        package: "packages/tofu-xtask",
-        package_dirs: &["packages/tofu-xtask"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-xtask/Cargo.toml",
-        description: "Contract & schema code generator",
         in_process_via_tofu: false,
     },
 ];
@@ -170,10 +145,11 @@ impl fmt::Display for MissingBinaryError {
 impl std::error::Error for MissingBinaryError {}
 
 pub fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    tofu_bytes_util::is_executable_file(path)
+}
+
+fn candidate_binary_name(name: &str) -> String {
+    tofu_manager::win32::exe_name(name)
 }
 
 /// Deterministic binary resolution with injectable roots/PATH for unit testing.
@@ -199,6 +175,8 @@ pub fn resolve_binary_with(
         }
     };
 
+    let bin_name = candidate_binary_name(spec.binary);
+
     if spec.binary == "tofu-manager" {
         if let Some(explicit) = manager_override {
             if let Some(found) = check(explicit.to_path_buf(), "env") {
@@ -208,34 +186,29 @@ pub fn resolve_binary_with(
     }
 
     if let Some(dir) = exe_dir {
-        if let Some(found) = check(dir.join(spec.binary), "sibling") {
+        if let Some(found) = check(dir.join(&bin_name), "sibling") {
             return Ok(found);
         }
     }
 
     if let Some(root) = project_root {
+        if let Some(found) = check(root.join("current/bin").join(&bin_name), "release-slot") {
+            return Ok(found);
+        }
         if let Some(found) = check(
-            root.join("target/release").join(spec.binary),
-            "repo-release",
+            root.join("data/releases/current").join(&bin_name),
+            "release-slot",
         ) {
             return Ok(found);
         }
-        if let Some(found) = check(root.join("target/debug").join(spec.binary), "repo-debug") {
+        if let Some(found) = check(root.join("bin").join(&bin_name), "release-bin") {
             return Ok(found);
         }
-        for pkg_dir in spec.package_dirs {
-            if let Some(found) = check(
-                root.join(pkg_dir).join("target/release").join(spec.binary),
-                "package-release",
-            ) {
-                return Ok(found);
-            }
-            if let Some(found) = check(
-                root.join(pkg_dir).join("target/debug").join(spec.binary),
-                "package-debug",
-            ) {
-                return Ok(found);
-            }
+        if let Some(found) = check(root.join("target/release").join(&bin_name), "repo-release") {
+            return Ok(found);
+        }
+        if let Some(found) = check(root.join("target/debug").join(&bin_name), "repo-debug") {
+            return Ok(found);
         }
     }
 
@@ -244,7 +217,7 @@ pub fn resolve_binary_with(
             if entry.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = entry.join(spec.binary);
+            let candidate = entry.join(&bin_name);
             if is_executable_file(&candidate) {
                 return Ok(ResolvedBinary {
                     path: candidate,
@@ -275,7 +248,7 @@ pub fn resolve_binary(
     let path_env = std::env::var_os("PATH");
     let manager_override = if spec.binary == "tofu-manager" {
         std::env::var_os("TOFU_MANAGER_BINARY")
-            .filter(|val| !val.is_empty() && val != "python")
+            .filter(|val| !val.is_empty())
             .map(PathBuf::from)
     } else {
         None
@@ -301,11 +274,23 @@ pub fn exec_dispatched(
     exec_path(&resolved.path, forwarded_args)
 }
 
-/// Execute `binary` in place via Unix `CommandExt::exec`.
+/// Execute `binary` in place via Unix `CommandExt::exec`, or spawn and
+/// forward its exit code on non-Unix platforms.
 pub fn exec_path(binary: &Path, forwarded_args: &[String]) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-    let err = Command::new(binary).args(forwarded_args).exec();
-    Err(format!("failed to exec {}: {err}", binary.display()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = Command::new(binary).args(forwarded_args).exec();
+        Err(format!("failed to exec {}: {err}", binary.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = Command::new(binary)
+            .args(forwarded_args)
+            .status()
+            .map_err(|err| format!("failed to launch {}: {err}", binary.display()))?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
 }
 
 /// Structured inventory of `tofu` itself plus every Tofu Rust binary.
@@ -368,6 +353,7 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -378,7 +364,7 @@ mod tests {
         let path_dir = root.join("path");
         let spec = find_dispatched_subcommand("serve").unwrap();
 
-        let path_bin = path_dir.join("tofu-front-host");
+        let path_bin = path_dir.join("tofu-server");
         make_exec(&path_bin);
         let r1 = resolve_binary_with(
             spec,
@@ -391,8 +377,8 @@ mod tests {
         assert_eq!(r1.source, "path");
         assert_eq!(r1.path, path_bin);
 
-        let pkg_bin = root.join("packages/tofu-front-rs/target/release/tofu-front-host");
-        make_exec(&pkg_bin);
+        let debug_bin = root.join("target/debug/tofu-server");
+        make_exec(&debug_bin);
         let r2 = resolve_binary_with(
             spec,
             Some(&exe_dir),
@@ -401,10 +387,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(r2.source, "package-release");
-        assert_eq!(r2.path, pkg_bin);
+        assert_eq!(r2.source, "repo-debug");
+        assert_eq!(r2.path, debug_bin);
 
-        let release_bin = root.join("target/release/tofu-front-host");
+        let release_bin = root.join("target/release/tofu-server");
         make_exec(&release_bin);
         let r3 = resolve_binary_with(
             spec,
@@ -417,7 +403,7 @@ mod tests {
         assert_eq!(r3.source, "repo-release");
         assert_eq!(r3.path, release_bin);
 
-        let sibling_bin = exe_dir.join("tofu-front-host");
+        let sibling_bin = exe_dir.join("tofu-server");
         make_exec(&sibling_bin);
         let r4 = resolve_binary_with(
             spec,
@@ -449,12 +435,26 @@ mod tests {
         assert!(msg.contains("tofu db"), "{msg}");
         assert!(msg.contains("tofu-db"), "{msg}");
         assert!(msg.contains("packages/tofu-db"), "{msg}");
-        assert!(!err.searched.is_empty());
+        assert!(
+            err.searched.contains(&root.join("empty-bin/tofu-db")),
+            "expected sibling search path in {:?}",
+            err.searched
+        );
+        assert!(
+            err.searched.contains(&root.join("target/release/tofu-db")),
+            "expected release search path in {:?}",
+            err.searched
+        );
+        assert!(
+            err.searched.contains(&root.join("target/debug/tofu-db")),
+            "expected debug search path in {:?}",
+            err.searched
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn all_ten_dispatched_subcommands_are_registered() {
+    fn all_dispatched_subcommands_are_registered() {
         for name in [
             "serve",
             "engine",
@@ -462,10 +462,8 @@ mod tests {
             "sql-authority",
             "node",
             "mcp-host",
-            "channel-stdio-link",
-            "agent-runtime",
+            "project",
             "fabric",
-            "xtask",
         ] {
             assert!(
                 find_dispatched_subcommand(name).is_some(),
@@ -474,5 +472,11 @@ mod tests {
         }
         // `manager` runs in-process, never out-of-process.
         assert!(find_dispatched_subcommand("manager").is_none());
+        for removed in ["front-host", "channel-stdio-link", "agent-runtime"] {
+            assert!(
+                find_dispatched_subcommand(removed).is_none(),
+                "unexpected removed subcommand {removed}"
+            );
+        }
     }
 }

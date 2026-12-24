@@ -1,0 +1,34 @@
+[package]
+name = "tofu-runtime-ops"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "First-party runtime operations engine for rootless VMs, desktop/remote execution and runtime distribution."
+publish = false
+
+[lib]
+name = "tofu_runtime_ops"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-runtime-ops-cli"
+path = "src/bin/tofu_runtime_ops_cli.rs"
+
+[dependencies]
+base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex.workspace = true
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2.workspace = true
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
+url.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process", "thread"] }
+
+[lints]
+workspace = true

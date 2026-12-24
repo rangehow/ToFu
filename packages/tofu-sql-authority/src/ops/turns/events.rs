@@ -1,29 +1,27 @@
-//! `operations_pkg/_turns_events.py::_turn_event_record` plus the private
+//! `operations_pkg/_turns_events::_turn_event_record` plus the private
 //! model-continuation settlement it performs in the terminal transaction.
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::background::acknowledge_background_command_receipt;
 use super::core::{
-    as_obj, attempt_public, now_ms, payload_now, py_int, text, text_or, turn_event_append, turn_public,
-    upsert_turn_search_row, Obj,
+    as_obj, attempt_public, now_ms, payload_now, text, text_or, turn_event_append, turn_public, upsert_turn_search_row,
+    Obj,
 };
 use super::head::{
     delete_checkpoint, fold_head, head_state, load_base, plan_head_append, update_projection_row, upsert_checkpoint,
     HeadState, PROJECTION_CACHE_CHARGE_MULTIPLIER, PROJECTION_INLINE_LIVE_MAX_BYTES,
 };
-use super::normalize::py_json_dumps;
-use super::patch::{apply_projection_patch, build_projection_patch, is_text_projection_patch};
+use super::patch::{apply_projection_patch_owned, build_projection_patch, is_text_projection_patch};
 use super::segments::projection_with_stable_segments;
-use super::taskevents::append_event_row;
 use super::trace::merge_client_trace_evidence;
-use super::worker::{require_conversation_publication_claim, starts_tool_effect};
-use super::write::{model_projection_for_context, preserve_guidance_answers};
+use super::write::preserve_guidance_answers;
 use crate::attempt_event_metrics;
-use crate::codec::{dump, dump_param, load, py_eq};
+use crate::codec::{dump, dump_param, load, py_eq, py_eq_obj};
 use crate::error::{fail, Failure, OpResult};
 use crate::json::truthy;
+use crate::ops::core::events::append_carried_event;
+use crate::ops::worker_jobs::{starts_tool_effect, AfterCancel, Publication};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
@@ -57,17 +55,64 @@ fn loaded_obj(value: &SqlValue) -> OpResult<Obj> {
     }
 }
 
+/// Only the bound task stream can be written inside a Turn transaction.
+fn validate_task_carrier(carrier: &Value, owner: i64, task_id: &str, attempt: &str, root: &str) -> OpResult<()> {
+    let Some(rows) = carrier.as_object() else {
+        return fail("database_protocol_error", "Invalid task event carrier");
+    };
+    let preceding: &[Value] = match rows.get("preceding_events") {
+        None => &[],
+        Some(Value::Array(rows)) if rows.len() < PROGRESS_BATCH_MAX_FRAMES => rows,
+        _ => return fail("database_protocol_error", "Invalid progress event batch size"),
+    };
+    let owned_attempt = |id: &Value| id.as_str() == Some(attempt) || (!root.is_empty() && id.as_str() == Some(root));
+    for row in preceding.iter().chain(std::iter::once(carrier)) {
+        let event = &row["event"];
+        if row["task_id"].as_str() != Some(task_id)
+            || ["user_id", "owner_user_id"]
+                .iter()
+                .any(|key| row.get(*key).is_some_and(|value| value.as_i64() != Some(owner)))
+            || event.get("taskId").is_some_and(|id| id.as_str() != Some(task_id))
+            || event.get("attemptId").is_some_and(|id| !owned_attempt(id))
+        {
+            return fail("database_forbidden", "Turn event carrier escaped its owned task");
+        }
+        if let Some(witness) = row.get("require_attempts_live").filter(|value| !value.is_null()) {
+            if !witness.as_array().is_some_and(|ids| ids.iter().all(owned_attempt)) {
+                return fail("database_forbidden", "Turn event carrier escaped its owned Attempt fence");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `turn.event.record` handler.
 pub fn turn_event_record(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    event_record(session, payload, false)
+    let owner_only = get(payload, "_nativeOwnerScope") == &Value::Bool(true);
+    record_with_scope(session, payload, false, owner_only)
 }
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_flow_parent: bool) -> OpResult<Value> {
+    record_with_scope(session, payload, settling_flow_parent, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn record_with_scope(
+    session: &Session<'_>,
+    payload: &Payload,
+    settling_flow_parent: bool,
+    owner_only: bool,
+) -> OpResult<Value> {
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let background_ack = get(payload, "background_command_ack");
     let task_event = get(payload, "task_event");
+    let steer_delivery = tofu_contracts::turn_steer::Delivery::from_event(
+        payload.get("steer_delivery"),
+        task_event.get("event").unwrap_or(&Value::Null),
+    )
+    .map_err(crate::error::StorageError::protocol)?;
     if truthy(get(payload, "terminal")) || !background_ack.is_null() {
         let identity = session.fetch_one(
             "SELECT a.conversation_id FROM storage_generation_attempts a JOIN storage_conversation_turns t ON t.turn_id=a.turn_id WHERE a.attempt_id=? AND t.user_id=?",
@@ -165,15 +210,47 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         Some(parent) if !flow_root.is_empty() => parent.text("task_id"),
         _ => attempt.text("task_id"),
     };
+    if !task_event.is_null() {
+        if claim_task.is_empty()
+            || payload.get("task_id").is_some_and(|task| task.as_str() != Some(claim_task.as_str()))
+        {
+            return fail("database_forbidden", "Turn event carrier escaped its owned task");
+        }
+        validate_task_carrier(task_event, user_id, &claim_task, &attempt_id, &flow_root)?;
+    }
     let terminal = truthy(get(payload, "terminal"));
-    require_conversation_publication_claim(
+    if steer_delivery.is_some()
+        && (get(payload, "worker_claim").is_null()
+            || terminal
+            || truthy(get(payload, "slim"))
+            || text_or(get(payload, "status"), "running") != "running"
+            || attempt.text("status") != "running"
+            || turn.text("status") != "running"
+            || turn.text("lane_id") != "main"
+            || !flow_root.is_empty()
+            || claim_task != format!("conversation-attempt:{attempt_id}")
+            || get(payload, "task_id").as_str() != Some(claim_task.as_str())
+            || text_or(get(payload, "event_type"), "projection_updated") != "projection_updated")
+    {
+        return fail("database_conflict", "Steer delivery requires its live main-lane Worker");
+    }
+    let scope = if owner_only { Publication::OwnerTurn } else { Publication::Turn };
+    let after_cancel = if starts_effect {
+        AfterCancel::Deny
+    } else if terminal {
+        AfterCancel::Settle
+    } else if steer_delivery.is_none() {
+        AfterCancel::DrainEntered
+    } else {
+        AfterCancel::Deny
+    };
+    scope.check(
         session,
         if flow_root.is_empty() { &attempt_id } else { &flow_root },
         &claim_task,
         user_id,
         get(payload, "worker_claim"),
-        terminal && !starts_effect,
-        !starts_effect,
+        after_cancel,
     )?;
     let now = payload_now(payload)?;
     let old_revision = turn.int("projection_revision")?;
@@ -247,8 +324,7 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
             None => Ok(load_base(session, &turn, &head, false)?.payload_bytes),
         }
     };
-    let mut previous = if stored_is_mapping { stored.clone() } else { json!({}) };
-    let wire_previous = previous.clone();
+    let wire_previous = if stored_is_mapping { stored } else { json!({}) };
     let wire_matches_stored = stored_matches_previous;
     let mut normalization_changed = false;
     let projection_patch = get(payload, "projection_patch");
@@ -267,17 +343,20 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         if truthy(get(payload, "slim")) {
             return fail("database_protocol_error", "Slim turn events cannot carry a projection patch");
         }
-        text_patch = !terminal
+        text_patch = steer_delivery.is_none()
+            && !terminal
             && status == "running"
             && !segments_stable
             && background_ack.is_null()
             && is_text_projection_patch(projection_patch);
+        let mut previous = wire_previous.clone();
         if !text_patch && !previous_has_stable_segments {
             let actor = text_or(&turn.get("actor").to_json()?, "assistant");
             let turn_status = text(&turn.get("status").to_json()?);
             let normalized = Value::Object(projection_with_stable_segments(&previous, &actor, &turn_status)?);
-            stored_matches_previous = stored_matches_previous && py_eq(&normalized, &previous);
-            normalization_changed = !py_eq(&normalized, &previous);
+            let same = py_eq(&normalized, &previous);
+            stored_matches_previous = stored_matches_previous && same;
+            normalization_changed = !same;
             previous = normalized;
         }
         if !text_patch {
@@ -297,19 +376,79 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         let (Some(base_revision), Some(target_revision)) = (base_revision, target_revision) else {
             return fail("database_protocol_error", "Projection patch revisions must be integers");
         };
-        if base_revision != old_revision {
-            return fail("turn_projection_stale", "Projection patch base revision is stale");
-        }
-        if target_revision != new_revision {
-            return fail("database_protocol_error", "Projection patch must advance exactly one revision");
-        }
-        projection = match apply_projection_patch(&previous, projection_patch) {
+        let rebased_patch_value;
+        let effective_projection_patch = if base_revision != old_revision {
+            let steer_count = previous
+                .get("_userSteerInjects")
+                .and_then(Value::as_array)
+                .map_or(0_i64, |records| records.len() as i64);
+            let mutates_steers = patch.get("operations").and_then(Value::as_array).is_some_and(|operations| {
+                operations.iter().any(|operation| {
+                    let Some(path) = operation.get("path").and_then(Value::as_array) else {
+                        return false;
+                    };
+                    (path.first().and_then(Value::as_str) == Some("_userSteerInjects"))
+                        || (path.is_empty()
+                            && operation
+                                .get("value")
+                                .and_then(Value::as_object)
+                                .is_some_and(|v| v.contains_key("_userSteerInjects")))
+                })
+            });
+            let can_rebase = base_revision < old_revision
+                && target_revision == base_revision + 1
+                && !mutates_steers
+                && steer_count > 0
+                && old_revision.saturating_sub(base_revision) <= steer_count
+                && !task_event.is_null()
+                && {
+                    let mut all_fresh = true;
+                    let preceding_rows = match get(payload, "preceding_task_events") {
+                        Value::Array(items) => items.as_slice(),
+                        _ => &[],
+                    };
+                    for row in preceding_rows.iter().chain(std::iter::once(task_event)) {
+                        let tid = row.get("task_id").and_then(Value::as_str).unwrap_or("");
+                        let Some(seq) = row.get("sequence").and_then(Value::as_i64) else {
+                            all_fresh = false;
+                            break;
+                        };
+                        if tid.is_empty() {
+                            all_fresh = false;
+                            break;
+                        }
+                        let exists = session.fetch_one(
+                            "SELECT 1 FROM storage_events WHERE task_id = ? AND sequence = ?",
+                            &params![tid, seq],
+                        )?;
+                        if exists.is_some() {
+                            all_fresh = false;
+                            break;
+                        }
+                    }
+                    all_fresh
+                };
+            if !can_rebase {
+                return fail("turn_projection_stale", "Projection patch base revision is stale");
+            }
+            let mut cloned = patch.clone();
+            cloned.insert("baseRevision".into(), json!(old_revision));
+            cloned.insert("targetRevision".into(), json!(new_revision));
+            rebased_patch_value = Value::Object(cloned);
+            &rebased_patch_value
+        } else {
+            if target_revision != new_revision {
+                return fail("database_protocol_error", "Projection patch must advance exactly one revision");
+            }
+            projection_patch
+        };
+        projection = match apply_projection_patch_owned(previous, effective_projection_patch) {
             Ok(applied) => applied,
             Err(_) => return fail("database_protocol_error", "Projection patch is invalid"),
         };
-        replay = Some(projection_patch.clone());
+        replay = Some(effective_projection_patch.clone());
     } else if settling_flow_parent {
-        projection = previous.clone();
+        projection = wire_previous.clone();
     } else {
         let supplied = get(payload, "projection");
         projection = if truthy(supplied) { supplied.clone() } else { json!({}) };
@@ -322,21 +461,19 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         text_or(get(payload, "event_type"), "projection_updated")
     };
     if terminal {
-        if let Value::Object(map) = &projection {
+        if let Value::Object(mut map) = projection {
             let attempt_trace = load(attempt.get("timing_trace_json"))?;
             let attempt_trace = if truthy(&attempt_trace) { attempt_trace } else { json!({}) };
             let before = map.get("timingTrace").cloned();
             let task =
                 if attempt.get("task_id").truthy() { attempt.text("task_id") } else { text(get(payload, "task_id")) };
-            let merged = merge_client_trace_evidence(get(map, "timingTrace"), &attempt_trace, &task)?;
-            let mut map = map.clone();
+            let merged = merge_client_trace_evidence(get(&map, "timingTrace"), &attempt_trace, &task)?;
             if !merged.is_empty() {
                 map.insert("timingTrace".into(), Value::Object(merged));
             } else {
                 map.shift_remove("timingTrace");
             }
-            let after = map.get("timingTrace").cloned();
-            let same = match (&before, &after) {
+            let same = match (&before, map.get("timingTrace")) {
                 (None, None) => true,
                 (Some(a), Some(b)) => py_eq(a, b),
                 _ => false,
@@ -350,20 +487,27 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
     let slim = truthy(get(payload, "slim")) || text_patch;
     let projection_is_mapping = projection.is_object();
     let mut next: Obj;
-    let next_has_stable_segments: bool;
-    if slim {
-        let values = if !projection_patch.is_null() { as_obj(&projection) } else { payload.clone() };
-        let content = text(get(&values, "content"));
-        let thinking = text(get(&values, "thinking"));
-        if !projection_patch.is_null() {
-            next = as_obj(&projection);
+
+    let next_has_stable_segments: bool = if slim {
+        let (content, thinking) = if !projection_patch.is_null() {
+            let map = match projection {
+                Value::Object(map) => map,
+                _ => Obj::new(),
+            };
+            let content = text(get(&map, "content"));
+            let thinking = text(get(&map, "thinking"));
+            next = map;
+            projection = Value::Null;
+            (content, thinking)
         } else {
-            next = as_obj(&previous);
+            let content = text(get(payload, "content"));
+            let thinking = text(get(payload, "thinking"));
+            next = as_obj(&wire_previous);
             next.insert("content".into(), Value::String(content.clone()));
             next.insert("thinking".into(), Value::String(thinking.clone()));
             let mut previous_text = Obj::new();
             for field in ["content", "thinking"] {
-                if let Some(value) = previous.get(field) {
+                if let Some(value) = wire_previous.get(field) {
                     previous_text.insert(field.into(), value.clone());
                 }
             }
@@ -373,28 +517,74 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
                 old_revision,
                 new_revision,
             ));
-        }
-        let text_changed = content != text(previous.get("content").unwrap_or(&Value::Null))
-            || thinking != text(previous.get("thinking").unwrap_or(&Value::Null));
-        next_has_stable_segments = previous_has_stable_segments && !text_changed && status == turn.text("status");
+            (content, thinking)
+        };
+        let text_changed = content != text(wire_previous.get("content").unwrap_or(&Value::Null))
+            || thinking != text(wire_previous.get("thinking").unwrap_or(&Value::Null));
+        previous_has_stable_segments && !text_changed && status == turn.text("status")
     } else {
-        next = as_obj(&projection);
-        // Only the authenticated producer can attest that its patch target
-        // already crossed `projection_with_stable_segments`.
-        next_has_stable_segments = !projection_patch.is_null() && segments_stable;
+        next = match projection {
+            Value::Object(map) => {
+                projection = Value::Null;
+                map
+            }
+            other => {
+                projection = other;
+                Obj::new()
+            }
+        };
+        let replaces_document =
+            projection_patch.get("operations").and_then(Value::as_array).is_some_and(|operations| {
+                operations.iter().any(|operation| {
+                    operation.get("op").and_then(Value::as_str) == Some("set")
+                        && operation.get("path").and_then(Value::as_array).is_some_and(|path| path.is_empty())
+                })
+            });
+        if !segments_stable && !projection_patch.is_null() && replaces_document {
+            let actor = text_or(&turn.get("actor").to_json()?, "assistant");
+            let next_ref = Value::Object(next);
+            let normalized = projection_with_stable_segments(&next_ref, &actor, &status)?;
+            if let Value::Object(orig_next) = next_ref {
+                if !py_eq_obj(&normalized, &orig_next) {
+                    normalization_changed = true;
+                }
+            }
+            next = normalized;
+        }
+        !projection_patch.is_null() && segments_stable
+    };
+    let wire_previous_obj = wire_previous.as_object();
+    let empty_obj = Obj::new();
+    let mut preserved = preserve_guidance_answers(wire_previous_obj.unwrap_or(&empty_obj), &next)?;
+    if let Some(previous_map) = wire_previous_obj {
+        tofu_contracts::turn_steer::preserve_omitted_records(previous_map, &mut preserved);
     }
-    let preserved = preserve_guidance_answers(&as_obj(&wire_previous), &next)?;
-    if !py_eq(&Value::Object(preserved.clone()), &Value::Object(next.clone())) {
+    if let Some(delivery) = &steer_delivery {
+        let Some(previous_map) = wire_previous_obj else {
+            return fail("database_conflict", "The Turn has no committed steer projection");
+        };
+        if let Err(message) = tofu_contracts::turn_steer::confirm_records(previous_map, &mut preserved, delivery) {
+            return fail("database_conflict", message);
+        }
+    }
+    if !py_eq_obj(&preserved, &next) {
         next = preserved;
-        projection = Value::Object(next.clone());
         replay = None;
     }
+    let terminal_trace = if terminal {
+        match next.get("timingTrace") {
+            Some(trace @ Value::Object(_)) => trace.clone(),
+            _ => json!({}),
+        }
+    } else {
+        Value::Null
+    };
+    let next_value = Value::Object(next);
     let replay = match replay {
         Some(patch) if !normalization_changed => patch,
-        _ => build_projection_patch(&wire_previous, &Value::Object(next.clone()), old_revision, new_revision),
+        _ => build_projection_patch(&wire_previous, &next_value, old_revision, new_revision),
     };
     let replay_is_exact = head.active() || wire_matches_stored;
-    let next_value = Value::Object(next.clone());
     let projection_changed = !projection_is_mapping || !py_eq(&next_value, &wire_previous);
     let patch_bytes = dump(&replay)?.len() as i64;
     let next_head = plan_head_append(
@@ -452,8 +642,11 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         let logical_unchanged = projection_is_mapping && !projection_changed;
         let next_charge = (cache_charge_bytes + patch_bytes * PROJECTION_CACHE_CHARGE_MULTIPLIER).max(1);
         let bytes = if slim {
-            dump(&json!({"content": text(get(&next, "content")), "thinking": text(get(&next, "thinking"))}))?.len()
-                as i64
+            dump(&json!({
+                "content": text(next_value.get("content").unwrap_or(&Value::Null)),
+                "thinking": text(next_value.get("thinking").unwrap_or(&Value::Null)),
+            }))?
+            .len() as i64
         } else {
             (next_charge / PROJECTION_CACHE_CHARGE_MULTIPLIER).max(1)
         };
@@ -506,8 +699,8 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
             checkpoint_materialized: None,
         }
     } else if slim && !head.active() && !head.checkpoint_active() && stored_matches_previous {
-        let content = text(get(&next, "content"));
-        let thinking = text(get(&next, "thinking"));
+        let content = text(next_value.get("content").unwrap_or(&Value::Null));
+        let thinking = text(next_value.get("thinking").unwrap_or(&Value::Null));
         let changed = update_projection_row(
             session,
             &turn_id,
@@ -536,8 +729,8 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
             checkpoint_materialized: None,
         }
     } else {
-        let materialized_projection = if slim { next_value.clone() } else { projection.clone() };
-        let encoded = dump(&materialized_projection)?;
+        let materialized_projection = if slim || projection_is_mapping { &next_value } else { &projection };
+        let encoded = dump(materialized_projection)?;
         let bytes = encoded.len() as i64;
         let changed = update_projection_row(
             session,
@@ -577,15 +770,11 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         return not_applied();
     }
     if terminal {
-        let trace = match next.get("timingTrace") {
-            Some(trace @ Value::Object(_)) => trace.clone(),
-            _ => json!({}),
-        };
         let error = get(payload, "error");
         let error = if truthy(error) { error.clone() } else { json!({}) };
         session.execute(
             "UPDATE storage_generation_attempts SET status=?, error_json=?, timing_trace_json=?, settled_at=? WHERE attempt_id=? AND status IN ('pending','running')",
-            &params![status.clone(), dump_param(&error)?, dump_param(&trace)?, now, attempt_id.clone()],
+            &params![status.clone(), dump_param(&error)?, dump_param(&terminal_trace)?, now, attempt_id.clone()],
         )?;
     }
     let continuation_status = if terminal {
@@ -610,12 +799,29 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
             &attempt.text("conversation_id"),
             user_id,
             background_ack,
-            &next,
+            next_value.as_object().expect("next_value is an object"),
         )?;
         event_payload.insert("removedQueueIds".into(), Value::Array(removed_ids));
     }
     if terminal {
         event_payload.insert("modelContinuationStatus".into(), continuation_status.clone());
+        // Live clients fold the terminal Turn from this payload; the stored
+        // settlement is otherwise only seen on the next full snapshot. Publish
+        // the authoritative settlement (typed error envelope, usage, resume
+        // options) and runtime state with the terminal frame.
+        event_payload.insert("settlement".into(), settlement.clone());
+        event_payload.insert(
+            "turnState".into(),
+            json!({
+                "turnId": turn_id,
+                "status": status.clone(),
+                "actor": text_or(&turn.get("actor").to_json()?, "assistant"),
+                "kind": turn.get("kind").to_json()?,
+                "currentAttemptId": turn.get("current_attempt_id").to_json()?,
+                "settlement": settlement.clone(),
+                "updatedAt": now,
+            }),
+        );
     }
     event_payload.shift_remove("projection");
     event_payload.insert("projectionPatch".into(), replay);
@@ -651,9 +857,9 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         let Value::Object(carrier) = task_event else {
             return fail("database_protocol_error", "Invalid task event carrier");
         };
-        let preceding = match carrier.get("preceding_events") {
-            None => vec![],
-            Some(Value::Array(rows)) if rows.len() < PROGRESS_BATCH_MAX_FRAMES => rows.clone(),
+        let preceding: &[Value] = match carrier.get("preceding_events") {
+            None => &[],
+            Some(Value::Array(rows)) if rows.len() < PROGRESS_BATCH_MAX_FRAMES => rows,
             Some(_) => return fail("database_protocol_error", "Invalid progress event batch size"),
         };
         if !preceding.is_empty() {
@@ -693,11 +899,11 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
             if wire_bytes > PROGRESS_BATCH_MAX_WIRE_BYTES {
                 return fail("database_protocol_error", "Progress event batch exceeds wire budget");
             }
-            for row in &preceding {
-                append_event_row(session, &as_obj(row))?;
+            for row in preceding {
+                append_carried_event(session, row.as_object().expect("validated progress event"))?;
             }
         }
-        task_event_result = append_event_row(session, carrier)?;
+        task_event_result = append_carried_event(session, carrier)?;
         task_event_count = preceding.len() + 1;
     }
     if let Some(cache) = cache {
@@ -748,13 +954,13 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
             child_payload.insert("error".into(), if truthy(error) { error.clone() } else { json!({}) });
             child_payload.insert("event_type".into(), json!("terminal_settlement"));
             child_payload.insert("event_payload".into(), json!({"phase": null}));
-            let child_result = event_record(session, &child_payload, true)?;
+            let child_result = record_with_scope(session, &child_payload, true, owner_only)?;
             if let Some(Value::Array(child_events)) = child_result.get("_conversationSyncAttemptEvents") {
                 events.extend(child_events.iter().cloned());
             }
         }
     }
-    Ok(json!({
+    let mut response = json!({
         "applied": true,
         "status": status,
         "projection_revision": new_revision,
@@ -762,162 +968,18 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         "task_event_count": task_event_count,
         "model_continuation_status": continuation_status,
         "_conversationSyncAttemptEvents": events,
-    }))
+    });
+    if let Some(delivery) = steer_delivery {
+        response["steer_delivery"] = json!(delivery);
+    }
+    Ok(response)
 }
 
-// ── private ports of `_model_continuation.py` / `storage/model_continuation.py`;
-//    shared owner: model continuation operations ─────────────────────────────
-
-const CONTINUATION_NAMESPACE: &str = "model.continuation.v1";
-const MAX_ENTRY_BYTES: usize = 8_388_608;
-const MAX_JSON_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-const MAX_MESSAGES: usize = 16_384;
-const MAX_TURN_WITNESSES: usize = 4096;
-
-fn is_hex64(value: &Value) -> bool {
-    matches!(value, Value::String(text) if text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-}
-
-/// `encode_projection(projection)`.
-pub(super) fn encode_continuation(projection: &Value) -> Option<String> {
-    let Value::Object(map) = projection else { return None };
-    let messages = map.get("messages");
-    let turns = map.get("turns");
-    let allowed = if map.contains_key("historyProof") { 1 } else { MAX_TURN_WITNESSES };
-    let Some(Value::Array(messages)) = messages else { return None };
-    if messages.is_empty() || messages.len() > MAX_MESSAGES || !messages.iter().all(Value::is_object) {
-        return None;
-    }
-    if messages.last().and_then(|message| message.get("role")) != Some(&json!("assistant")) {
-        return None;
-    }
-    let Some(Value::Array(turns)) = turns else { return None };
-    if turns.is_empty() || turns.len() > allowed {
-        return None;
-    }
-    if let Some(proof) = map.get("historyProof") {
-        let Value::Object(proof) = proof else { return None };
-        let keys_ok = proof.len() == 3 && ["version", "count", "digest"].iter().all(|key| proof.contains_key(*key));
-        let version_ok = matches!(proof.get("version"), Some(Value::Number(n)) if matches!(n.as_i64(), Some(1 | 2)));
-        let count_ok = matches!(proof.get("count"), Some(Value::Number(n)) if n.as_i64().is_some_and(|c| (0..=MAX_JSON_SAFE_INTEGER).contains(&c)));
-        if !keys_ok || !version_ok || !count_ok || !is_hex64(proof.get("digest").unwrap_or(&Value::Null)) {
-            return None;
-        }
-    }
-    for witness in turns {
-        let valid = matches!(witness, Value::Array(pair) if pair.len() == 2
-            && matches!(&pair[0], Value::String(id) if !id.is_empty() && id.chars().count() <= 256)
-            && is_hex64(&pair[1]));
-        if !valid {
-            return None;
-        }
-    }
-    let encoded = py_json_dumps(projection, false);
-    if encoded.len() > MAX_ENTRY_BYTES {
-        return None;
-    }
-    Some(encoded)
-}
-
-/// `settled_witness(row)` for a public Turn.
-pub(super) fn settled_witness(turn: &Obj) -> Value {
-    let mut source = Obj::new();
-    for key in ["actor", "laneId", "parentTurnId", "status", "currentAttemptId"] {
-        source.insert(key.into(), get(turn, key).clone());
-    }
-    let revision = if turn.contains_key("modelContextRevision") {
-        get(turn, "modelContextRevision").clone()
-    } else {
-        let projection = py_int(get(turn, "projectionRevision")).unwrap_or(0);
-        Value::from(projection)
-    };
-    source.insert("modelContextRevision".into(), revision);
-    let projection = get(turn, "projection");
-    let projection = if truthy(projection) { as_obj(projection) } else { Obj::new() };
-    source.insert("projection".into(), Value::Object(model_projection_for_context(&projection)));
-    let digest = hex::encode(Sha256::digest(py_json_dumps(&Value::Object(source), true).as_bytes()));
-    json!([get(turn, "turnId").clone(), digest])
-}
-
-pub(super) fn continuation_key(user_id: i64, conversation_id: &str, lane_id: &str) -> String {
-    format!(
-        "{user_id}:{}:{}",
-        hex::encode(Sha256::digest(conversation_id.as_bytes())),
-        hex::encode(Sha256::digest(lane_id.as_bytes()))
-    )
-}
-
-fn continuation_put(
-    session: &Session<'_>,
-    user_id: i64,
-    conversation_id: &str,
-    lane_id: &str,
-    projection: &Value,
-) -> OpResult<bool> {
-    let mut identity = Payload::new();
-    identity.insert("user_id".into(), Value::from(user_id));
-    identity.insert("conversation_id".into(), Value::String(conversation_id.into()));
-    identity.insert("lane_id".into(), Value::String(lane_id.into()));
-    let user_id = integer(&identity, "user_id", None, Some(1), None)?;
-    let conversation_id = required_text(&identity, "conversation_id", 256)?;
-    let lane_id = required_text(&identity, "lane_id", 256)?;
-    let owned = session
-        .fetch_one(
-            "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
-            &params![conversation_id.clone(), user_id],
-        )?
-        .is_some();
-    let key = continuation_key(user_id, &conversation_id, &lane_id);
-    if !owned {
-        return Ok(false);
-    }
-    let Some(encoded) = encode_continuation(projection) else { return Ok(false) };
-    let witness = projection["turns"].as_array().and_then(|turns| turns.last()).cloned().unwrap_or(Value::Null);
-    let row = session.fetch_one(
-        "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? AND turn_id=?",
-        &[
-            SqlValue::Text(conversation_id),
-            SqlValue::Integer(user_id),
-            SqlValue::Text(lane_id),
-            crate::session::json_param(&witness[0])?,
-        ],
-    )?;
-    let Some(row) = row else { return Ok(false) };
-    if !matches!(row.text("status").as_str(), "completed" | "truncated") {
-        return Ok(false);
-    }
-    let public = as_obj(&turn_public(session, &row)?);
-    if settled_witness(&public) != witness {
-        return Ok(false);
-    }
-    let frontier = row.int("ordinal")? + 1;
-    let current = session.fetch_one(
-        "SELECT value_json,version FROM storage_records WHERE namespace=? AND record_key=?",
-        &params![CONTINUATION_NAMESPACE, key.clone()],
-    )?;
-    if let Some(current) = current {
-        let actual = current.int("version")?;
-        if frontier < actual {
-            return Ok(false);
-        }
-        if frontier == actual {
-            return Ok(py_eq(&load(current.get("value_json"))?, projection));
-        }
-        let changed = session.execute(
-            "UPDATE storage_records SET value_json=?,version=?,updated_at_ms=? WHERE namespace=? AND record_key=? AND version=?",
-            &params![encoded, frontier, now_ms(), CONTINUATION_NAMESPACE, key, actual],
-        )?;
-        return Ok(changed == 1);
-    }
-    session.execute(
-        "INSERT INTO storage_records(namespace,record_key,value_json,version,updated_at_ms) VALUES (?,?,?,?,?)",
-        &params![CONTINUATION_NAMESPACE, key, encoded, frontier, now_ms()],
-    )?;
-    Ok(true)
-}
+// ── model-continuation settlement (delegated to ops::archives::continuation) ──
 
 /// `settle_continuation(session, turn, candidate, status=)`.
 fn settle_continuation(session: &Session<'_>, turn: &Row, candidate: &Value, status: &str) -> OpResult<String> {
+    use crate::ops::archives::continuation;
     if status != "completed" && status != "truncated" {
         return Ok("not_completed".into());
     }
@@ -928,7 +990,7 @@ fn settle_continuation(session: &Session<'_>, turn: &Row, candidate: &Value, sta
             _ => "invalid".into(),
         });
     };
-    if encode_continuation(projection).is_none() {
+    if !continuation::validate_projection_structure(projection) {
         return Ok("invalid_or_over_budget".into());
     }
     let Some(row) = session.fetch_one(
@@ -948,14 +1010,29 @@ fn settle_continuation(session: &Session<'_>, turn: &Row, candidate: &Value, sta
     let mut projection = as_obj(projection);
     let mut turns = projection["turns"].as_array().cloned().unwrap_or_default();
     turns.pop();
-    turns.push(settled_witness(&target));
+    turns.push(continuation::settled_witness(&target)?);
     projection.insert("turns".into(), Value::Array(turns));
-    let stored = continuation_put(
+    let user_id = turn.int("user_id")?;
+    let conversation_id = turn.text("conversation_id");
+    let lane_id = turn.text("lane_id");
+    let owned = session
+        .fetch_one(
+            "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![conversation_id.as_str(), user_id],
+        )?
+        .is_some();
+    if !owned {
+        return Ok("rejected".into());
+    }
+    let key = continuation::continuation_record_key(user_id, &conversation_id, &lane_id);
+    let stored = continuation::continuation_put_for_lane(
         session,
-        turn.int("user_id")?,
-        &turn.text("conversation_id"),
-        &turn.text("lane_id"),
+        user_id,
+        &conversation_id,
+        &lane_id,
+        &key,
         &Value::Object(projection),
+        false,
     )?;
     Ok(if stored { "stored" } else { "rejected" }.into())
 }
@@ -1056,9 +1133,9 @@ fn iterable(value: &Value) -> OpResult<Vec<Value>> {
 }
 
 /// `_validate_turn_event_batch`.
-fn validate_turn_event_batch(payload: &Payload) -> OpResult<Vec<Value>> {
+fn validate_turn_event_batch(payload: &Payload) -> OpResult<&[Value]> {
     let entries = match payload.get("entries") {
-        Some(Value::Array(entries)) if !entries.is_empty() => entries.clone(),
+        Some(Value::Array(entries)) if !entries.is_empty() => entries,
         _ => return fail("database_protocol_error", "Invalid turn event batch"),
     };
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
@@ -1066,7 +1143,7 @@ fn validate_turn_event_batch(payload: &Payload) -> OpResult<Vec<Value>> {
     let mut previous_sequence = -1i64;
     let mut rows = 0usize;
     let mut wire_bytes = 0usize;
-    for entry in &entries {
+    for entry in entries {
         let Value::Object(entry) = entry else {
             return fail("database_protocol_error", "Invalid turn event batch entry");
         };
@@ -1102,9 +1179,9 @@ fn validate_turn_event_batch(payload: &Payload) -> OpResult<Vec<Value>> {
         }
         identity = Some(entry_identity);
         let carrier = task_event.as_object().expect("carrier");
-        let preceding = match carrier.get("preceding_events") {
-            None => vec![],
-            Some(Value::Array(rows)) => rows.clone(),
+        let preceding: &[Value] = match carrier.get("preceding_events") {
+            None => &[],
+            Some(Value::Array(rows)) => rows,
             Some(_) => return fail("database_protocol_error", "Invalid progress event batch size"),
         };
         for row in preceding.iter().chain(std::iter::once(task_event)) {
@@ -1136,13 +1213,15 @@ fn validate_turn_event_batch(payload: &Payload) -> OpResult<Vec<Value>> {
 pub fn turn_event_record_batch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let entries = validate_turn_event_batch(payload)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
-    let attempt_id = text(get(&as_obj(&entries[entries.len() - 1]), "attempt_id"));
-    let mut results: Vec<Value> = Vec::new();
+    let attempt_id = text(&entries[entries.len() - 1]["attempt_id"]);
+    let mut results: Vec<Value> = Vec::with_capacity(entries.len());
+    let owner_only = get(payload, "_nativeOwnerScope") == &Value::Bool(true);
     let outcome = (|| -> OpResult<()> {
-        for entry in &entries {
-            let result = event_record(session, &as_obj(entry), false)?;
+        for entry in entries {
+            let result =
+                record_with_scope(session, entry.as_object().expect("validated batch entry"), false, owner_only)?;
             if let Some(first) = results.first() {
-                if truthy(get(&as_obj(&result), "applied")) != truthy(get(&as_obj(first), "applied")) {
+                if truthy(&result["applied"]) != truthy(&first["applied"]) {
                     return fail("database_conflict", "Turn event batch entries diverged inside one transaction");
                 }
             }
@@ -1172,6 +1251,31 @@ pub fn turn_event_record_batch(session: &Session<'_>, payload: &Payload) -> OpRe
 #[cfg(test)]
 mod unbound_fence_tests {
     use super::*;
+
+    #[test]
+    fn carried_and_standalone_events_share_replay_but_keep_distinct_claim_checks() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let session = Session::new(&connection, "test", None, true);
+        crate::schema::initialize_schema(&session).unwrap();
+        let mut event = json!({
+            "task_id": "conversation-attempt:a", "sequence": 1,
+            "event": {"type":"delta","content":"x".repeat(70000),"usage":{"tokens":1,"_wire_fp":"private"}}
+        });
+        let row = event.as_object_mut().unwrap();
+        let standalone = crate::ops::core::events::event_append(&session, row).unwrap();
+        assert_eq!(standalone["rejected"], "worker_claim_stale");
+        // The caller of the carried writer has already checked the enclosing Turn's claim.
+        assert_eq!(append_carried_event(&session, row).unwrap()["inserted"], true);
+        row["event"]["usage"]["_wire_fp"] = json!("changed");
+        assert_eq!(append_carried_event(&session, row).unwrap()["inserted"], false);
+        row["event"]["content"] = json!("conflict");
+        assert!(
+            matches!(append_carried_event(&session, row), Err(Failure::Storage(e)) if e.code == "database_conflict")
+        );
+        let version: i64 =
+            connection.query_row("SELECT append_version FROM storage_event_read_guards", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 1);
+    }
 
     #[test]
     fn startup_failure_fence_rejects_invalid_markers_and_bound_attempts() {

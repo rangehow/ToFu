@@ -1,5 +1,5 @@
-//! `operations_pkg/_tool_result_query.py` plus the manifest/ref validation of
-//! `lib/tool_results/tool_result_query_contract.py`: owner-scoped streaming
+//! `operations_pkg/_tool_result_query` plus the manifest/ref validation of
+//! `packages/tofu-core-rs/src/tools_catalog`: owner-scoped streaming
 //! DFS read/search over retained tool results with HMAC-signed route cursors.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -53,7 +53,7 @@ fn invalid_cursor() -> Failure {
     failure("invalid_cursor", "Invalid continuation cursor")
 }
 
-/// `_artifacts.py::_tool_result_digest`.
+/// `_artifacts::_tool_result_digest`.
 pub fn tool_result_digest(artifact_ref: &Value) -> OpResult<String> {
     let text = if truthy(artifact_ref) { python_str(artifact_ref) } else { String::new() };
     let digest = text.strip_prefix("tool-result:").unwrap_or(&text);
@@ -209,9 +209,7 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
+use tofu_bytes_util::constant_time_eq;
 
 /// `cursor_key`.
 fn cursor_key(session: &Session<'_>) -> OpResult<Vec<u8>> {

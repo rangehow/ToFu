@@ -64,6 +64,27 @@ it('rejects a graph belonging to another conversation', () => {
   f.flush(); expect(f.commits).toHaveLength(0);
 });
 
+it('clearActive disposes the mounted surface and releases its rail-track host latch', () => {
+  const f = controllerFixture();
+  const outer = document.createElement('div');
+  outer.className = 'chat-container';
+  f.container.className = 'chat-inner';
+  f.container.replaceWith(outer);
+  outer.append(f.container);
+  cleanups.push(() => outer.remove());
+  try {
+    f.paint(); f.flush();
+    expect(f.container.querySelector('.conversation-surface')).not.toBeNull();
+    expect(f.container.dataset.turnContextRailActive).toBe('true');
+    expect(outer.dataset.turnContextRailActive).toBe('true');
+
+    f.controller.clearActive();
+    expect(f.container.querySelector('.conversation-surface')).toBeNull();
+    expect(f.container.dataset.turnContextRailActive).toBeUndefined();
+    expect(outer.dataset.turnContextRailActive).toBeUndefined();
+  } finally { outer.remove(); }
+});
+
 it('mounts into the current container even when the previous host stays connected', () => {
   const f = controllerFixture(); f.paint(); f.flush();
   const old = f.container;
@@ -151,7 +172,7 @@ it('retains the newest canonical graph and retries a failed scheduled commit wit
   try {
     store.dispatch({ type: 'snapshot', snapshot: { conversationRevision: 1, turns: [answer(1, 'running')] } });
     frames.shift()!();
-    expect(container.textContent).toContain('Waiting for an execution status update');
+    expect(container.textContent).toContain('Working on your request');
     fail = true;
     store.dispatch({ type: 'snapshot', snapshot: { conversationRevision: 2, turns: [answer(2, 'completed')] } });
     expect(() => frames.shift()!()).not.toThrow();
@@ -160,7 +181,7 @@ it('retains the newest canonical graph and retries a failed scheduled commit wit
     expect(frames).toHaveLength(1);
     frames.shift()!();
     expect(container.textContent).toContain('Complete final answer');
-    expect(container.textContent).not.toContain('Waiting for an execution status update');
+    expect(container.textContent).not.toContain('Working on your request');
     expect(controller.ownsConversation('conv')).toBe(true);
     expect(commits).toEqual(['running', 'completed']);
     expect(warning).toHaveBeenCalledTimes(1);

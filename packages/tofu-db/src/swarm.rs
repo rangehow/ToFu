@@ -5,8 +5,9 @@
 //! acknowledgement never rewrites message history. A tenant-global exact
 //! swarm-key claim prevents cross-owner aliasing; every data read is owner local.
 
-pub(crate) mod migration;
 mod lifecycle;
+mod native_dispatch;
+pub(crate) use lifecycle::guard_run_result_write;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -544,26 +545,52 @@ pub(crate) fn execute(
     request: &Request,
 ) -> io::Result<Option<Vec<u8>>> {
     request.validate()?;
+    let exact_run = |field: &str| {
+        request
+            .payload
+            .get(field)
+            .and_then(Value::as_str)
+            .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest)
+            .is_some()
+    };
+    if (exact_run("run_id")
+        && matches!(
+            request.operation.as_str(),
+            "swarm.agent.save" | "swarm.agent.append" | "swarm.agent.checkpoint.mark"
+        ))
+        || (exact_run("task_id") && request.operation == "swarm.session.save")
+    {
+        return Err(conflict(
+            "Native Swarm membership and results require their exact Worker",
+        ));
+    }
     match request.operation.as_str() {
-        "swarm.session.save" => {
-            match request.payload.get("save_mode").and_then(Value::as_str) {
-                None => {
-                    let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
-                    if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
-                        return Err(conflict("swarm key requires exact save mode"));
-                    }
-                    session_save(database, tx, request)
+        "swarm.session.save" => match request.payload.get("save_mode").and_then(Value::as_str) {
+            None => {
+                let swarm_key =
+                    required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+                if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
+                    return Err(conflict("swarm key requires exact save mode"));
                 }
-                Some("admit") => lifecycle::admit(database, tx, request),
-                Some("continue_rebind") => lifecycle::rebind_continue(database, tx, request),
-                Some(_) => lifecycle::session_save_exact(database, tx, request),
+                session_save(database, tx, request)
             }
-        }
+            Some(tofu_contracts::swarm_native_dispatch::LAUNCH_MODE) => {
+                native_dispatch::launch(database, tx, request)
+            }
+            Some("native_worker_start") => native_dispatch::worker_start(database, tx, request),
+            Some("native_worker_complete") => {
+                native_dispatch::worker_complete(database, tx, request)
+            }
+            Some("admit") => lifecycle::admit(database, tx, request),
+            Some("continue_rebind") => lifecycle::rebind_continue(database, tx, request),
+            Some(_) => lifecycle::session_save_exact(database, tx, request),
+        },
         "swarm.session.terminate" => {
             if request.payload.contains_key("run_id") {
                 lifecycle::session_terminate_exact(database, tx, request)
             } else {
-                let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+                let swarm_key =
+                    required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
                 if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
                     return Err(conflict("swarm termination requires its exact current run"));
                 }
@@ -591,7 +618,9 @@ pub(crate) fn execute(
         "swarm.session.lifecycle.get" => lifecycle::lifecycle_get(database, tx, request),
         "swarm.agent.save" => lifecycle::agent_save_fenced(database, tx, request),
         "swarm.agent.append" => lifecycle::agent_append_fenced(database, tx, request),
-        "swarm.agent.checkpoint.mark" => lifecycle::agent_checkpoint_mark_fenced(database, tx, request),
+        "swarm.agent.checkpoint.mark" => {
+            lifecycle::agent_checkpoint_mark_fenced(database, tx, request)
+        }
         "swarm.agents.mark_delivered" => {
             if request.payload.contains_key("task_id") {
                 lifecycle::mark_delivered_exact(database, tx, request)

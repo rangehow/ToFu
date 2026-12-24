@@ -1,17 +1,17 @@
 //! Native Rust handlers for ordinary Turn owner acceptance reviews
-//! (mirrors `routes/api_v1/turn_review.py` + `lib/acceptance/{review,turns,continuity}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/acceptance/{review,turns,continuity}.py`):
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversation_id}/turns/{turn_id}/review`
 //! - `POST` `/api/v4/conversations/{conversation_id}/turns/{turn_id}/review`
 //!
 //! Also exports the shared `pub(crate)` review CAS/projection helpers used by
 //! `routes/artifacts.rs` (`GET`/`POST` `/api/v4/artifacts/{artifact_id}/review`).
 //!
-//! Dynamic fallthrough invariant:
-//! - If any stored decision or incoming command references non-empty
-//!   `factBindings`, returns `None` so Python resolves external working-fact
-//!   witnesses via `lib/acceptance/dependencies.py`.
+//! Supporting fact revisions are revalidated through the owned working-facts graph.
 
 use crate::auth::AuthContext;
+use crate::routes::review_fact_bindings::{
+    capture_review_facts, review_dependencies_current, ReviewFactScope, ReviewFacts,
+};
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
@@ -26,8 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) const MAX_REVIEW_REQUEST_BYTES: usize = 1_048_576;
 pub(crate) const MAX_REVIEW_RECORD_BYTES: usize = 8 * 1024 * 1024;
-const TURN_REVIEW_NAMESPACE: &str = "turn_review_v1";
-const REVIEW_SOURCE_CONFIG_KEY: &str = "_reviewSource";
+use tofu_contracts::acceptance_records::{self, TURN as TURN_REVIEW_NAMESPACE};
 
 const TURN_COMMAND_FIELDS: &[&str] = &[
     "action",
@@ -52,16 +51,21 @@ pub(crate) fn canonical_digest(value: &Value) -> String {
     sha256_hex(compact.as_bytes())
 }
 
+pub(crate) struct ReviewRecordKey {
+    digest: String,
+    scope: Value,
+}
+
 pub(crate) fn review_record_key(
     owner: i64,
     tenant_id: Option<&str>,
     kind: &str,
     target: &Value,
-) -> String {
-    let tenant_val = tenant_id
-        .map(|t| Value::String(t.to_owned()))
-        .unwrap_or(Value::Null);
-    canonical_digest(&json!([owner, tenant_val, kind, target]))
+) -> ReviewRecordKey {
+    ReviewRecordKey {
+        digest: acceptance_records::key(owner as u64, tenant_id, kind, target, sha256_hex),
+        scope: json!({"kind":kind,"target":target,"tenant":tenant_id}),
+    }
 }
 
 pub(crate) fn is_valid_criterion_id(id: &str) -> bool {
@@ -84,37 +88,18 @@ pub(crate) fn principal_subject_id(principal: &AuthContext, owner: i64) -> Strin
     }
 }
 
-pub(crate) fn decisions_have_fact_bindings(decisions: &Map<String, Value>) -> bool {
-    decisions
-        .get("items")
-        .and_then(Value::as_object)
-        .is_some_and(|items| {
-            items.values().any(|ev| {
-                ev.as_object()
-                    .and_then(|o| o.get("factBindings"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| !arr.is_empty())
-            })
-        })
-}
-
-pub(crate) fn command_has_fact_bindings(body: &Map<String, Value>) -> bool {
-    body.get("factBindings")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-}
-
 pub(crate) async fn read_review_record(
     routes: &NativeRoutes,
     namespace: &'static str,
-    key: &str,
+    key: &ReviewRecordKey,
     owner: i64,
     tenant_id: Option<&str>,
 ) -> Result<(Map<String, Value>, i64), ReviewError> {
     let mut payload = Map::new();
     payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
-    payload.insert("key".to_owned(), Value::String(key.to_owned()));
+    payload.insert("key".to_owned(), Value::String(key.digest.clone()));
     payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert(acceptance_records::SCOPE.into(), key.scope.clone());
     let row = routes
         .query("record.get", payload)
         .await
@@ -139,12 +124,11 @@ pub(crate) async fn read_review_record(
     Ok((value, version))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn put_review_record(
     routes: &NativeRoutes,
     namespace: &'static str,
     operation_prefix: &str,
-    key: &str,
+    key: &ReviewRecordKey,
     owner: i64,
     tenant_id: Option<&str>,
     mut value: Map<String, Value>,
@@ -157,7 +141,7 @@ pub(crate) async fn put_review_record(
             .map(|t| Value::String(t.to_owned()))
             .unwrap_or(Value::Null),
     );
-    let commit = canonical_digest(&json!([key, revision, Value::Object(value.clone())]));
+    let commit = canonical_digest(&json!([key.digest, revision, Value::Object(value.clone())]));
     value.insert("_commitDigest".to_owned(), Value::String(commit.clone()));
     let encoded_len = serde_json::to_string(&Value::Object(value.clone()))
         .map(|s| s.len())
@@ -170,8 +154,9 @@ pub(crate) async fn put_review_record(
 
     let mut payload = Map::new();
     payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
-    payload.insert("key".to_owned(), Value::String(key.to_owned()));
+    payload.insert("key".to_owned(), Value::String(key.digest.clone()));
     payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert(acceptance_records::SCOPE.into(), key.scope.clone());
     payload.insert("value".to_owned(), Value::Object(value));
     payload.insert("expected_version".to_owned(), Value::from(revision));
     let cmd_id = format!("{operation_prefix}:{commit}");
@@ -214,49 +199,7 @@ pub(crate) async fn put_review_record(
 }
 
 pub(crate) fn project_criteria(requirements: &Map<String, Value>, revision: i64) -> Value {
-    let criteria = requirements
-        .get("criteria")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let obj_gen = requirements
-        .get("objectiveGeneration")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mut constraints: Vec<Value> = criteria
-        .iter()
-        .filter(|item| item.get("kind").and_then(Value::as_str) == Some("constraint"))
-        .cloned()
-        .collect();
-    constraints.sort_by(|a, b| {
-        a.get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
-    });
-    let scope = json!([obj_gen, constraints]);
-
-    let mut projected = Vec::with_capacity(criteria.len());
-    for item in &criteria {
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-        let version_input = if kind == "requirement" {
-            json!([item, scope])
-        } else {
-            json!([item, obj_gen])
-        };
-        let digest = canonical_digest(&version_input);
-        projected.push(json!({
-            "id": item.get("id").cloned().unwrap_or(Value::Null),
-            "text": item.get("text").cloned().unwrap_or(Value::Null),
-            "kind": item.get("kind").cloned().unwrap_or(Value::Null),
-            "digest": digest,
-        }));
-    }
-    json!({
-        "requirementsRevision": revision,
-        "objective": requirements.get("objective").and_then(Value::as_str).unwrap_or(""),
-        "criteria": projected,
-    })
+    acceptance_records::project_criteria(requirements, revision, sha256_hex)
 }
 
 pub(crate) fn validate_and_generate_requirements(
@@ -401,7 +344,6 @@ pub(crate) enum ReviewError {
     Forbidden(String),
     Internal(String),
     Storage(RouteStorageError),
-    Fallthrough,
 }
 
 pub(crate) fn review_error_response(
@@ -411,7 +353,6 @@ pub(crate) fn review_error_response(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match error {
-        ReviewError::Fallthrough => None,
         ReviewError::NotFound(msg) => Some(v4_not_found(method, &msg, path, request_id)),
         ReviewError::BadRequest(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
         ReviewError::Conflict(msg) => Some(v4_conflict(method, &msg, path, request_id)),
@@ -476,59 +417,343 @@ async fn load_owned_ordinary_turn(
     Ok(turn)
 }
 
+async fn load_review_attempt(
+    routes: &NativeRoutes,
+    owner: i64,
+    attempt_id: &str,
+) -> Result<Value, ReviewError> {
+    let payload = json!({"user_id":owner,"attempt_id":attempt_id,"include_execution_config":true});
+    match routes
+        .query(
+            "turn.attempt.get",
+            payload.as_object().expect("attempt lookup").clone(),
+        )
+        .await
+    {
+        Ok(attempt) if attempt["attemptId"] == attempt_id => Ok(attempt),
+        Ok(_) => Err(ReviewError::NotFound("not_found".to_owned())),
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "database_not_found" | "database_forbidden"
+            ) =>
+        {
+            Err(ReviewError::NotFound("not_found".to_owned()))
+        }
+        Err(error) => Err(ReviewError::Storage(error)),
+    }
+}
+
+fn review_source_contract() -> &'static Value {
+    static CONTRACT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../contracts/conversation_execution_identity_v1.json"
+        )))
+        .expect("conversation execution identity contract")["reviewSource"]
+            .clone()
+    })
+}
+
+use tofu_contracts::py_compat::py_eq;
+
+use tofu_contracts::py_compat::py_str;
+
+fn json_type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "integer" => {
+            if let Value::Number(n) = value {
+                n.is_i64()
+                    || n.is_u64()
+                    || n.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            } else {
+                false
+            }
+        }
+        "number" => value.is_number(),
+        _ => true,
+    }
+}
+
+fn validate_review_source_schema(root: &Value, schema: &Value, value: &Value) -> bool {
+    let Some(sch) = schema.as_object() else {
+        return true;
+    };
+    if let Some(ref_str) = sch.get("$ref").and_then(Value::as_str) {
+        let Some(target) = ref_str
+            .strip_prefix("#/$defs/")
+            .and_then(|name| root.get("$defs")?.get(name))
+        else {
+            return false;
+        };
+        return validate_review_source_schema(root, target, value);
+    }
+    if let Some(any_of) = sch.get("anyOf").and_then(Value::as_array) {
+        if !any_of
+            .iter()
+            .any(|branch| validate_review_source_schema(root, branch, value))
+        {
+            return false;
+        }
+    }
+    if let Some(expected_type) = sch.get("type").and_then(Value::as_str) {
+        if !json_type_matches(value, expected_type) {
+            return false;
+        }
+    }
+    if let Some(expected_const) = sch.get("const") {
+        let eq = match (value, expected_const) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
+            _ => py_eq(value, expected_const),
+        };
+        if !eq {
+            return false;
+        }
+    }
+    if let Some(enum_vals) = sch.get("enum").and_then(Value::as_array) {
+        let matched = enum_vals.iter().any(|cand| match (value, cand) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
+            _ => py_eq(value, cand),
+        });
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(s) = value.as_str() {
+        let char_len = s.chars().count() as u64;
+        if sch
+            .get("minLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|min_len| char_len < min_len)
+        {
+            return false;
+        }
+        if sch
+            .get("maxLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|max_len| char_len > max_len)
+        {
+            return false;
+        }
+    }
+    if let Some(n) = value.as_number() {
+        if sch
+            .get("minimum")
+            .and_then(Value::as_f64)
+            .is_some_and(|min_v| n.as_f64().is_some_and(|v| v < min_v))
+        {
+            return false;
+        }
+    }
+    if let Some(arr) = value.as_array() {
+        if sch
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|min_items| (arr.len() as u64) < min_items)
+        {
+            return false;
+        }
+        if sch
+            .get("maxItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|max_items| (arr.len() as u64) > max_items)
+        {
+            return false;
+        }
+        if let Some(item_schema) = sch.get("items") {
+            if !arr
+                .iter()
+                .all(|item| validate_review_source_schema(root, item_schema, item))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(required) = sch.get("required").and_then(Value::as_array) {
+            for req in required {
+                if let Some(key) = req.as_str() {
+                    if !obj.contains_key(key) {
+                        return false;
+                    }
+                }
+            }
+        }
+        let props = sch.get("properties").and_then(Value::as_object);
+        let allow_extra = sch
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        for (k, v) in obj {
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                if !validate_review_source_schema(root, prop_schema, v) {
+                    return false;
+                }
+            } else if !allow_extra {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn validate_review_source_step1<'a>(
+    turn_id: &str,
+    conversation: &str,
+    attempt_id: &str,
+    attempt: &'a Value,
+    owner: i64,
+    tenant: &str,
+    config_key: &str,
+    schema: &Value,
+) -> Result<&'a Map<String, Value>, ReviewError> {
+    let config = attempt.get("config").and_then(Value::as_object);
+    let source = config.and_then(|c| c.get(config_key));
+    let Some(source) = source else {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    };
+    let cfg_tenant = config
+        .and_then(|c| c.get("_turnPrincipalTenantId"))
+        .map(py_str)
+        .unwrap_or_default();
+    let owner_val = Value::from(owner);
+    let schema_ok = validate_review_source_schema(schema, schema, source);
+    let src_obj = source.as_object();
+    let valid = attempt.get("attemptId").and_then(Value::as_str) == Some(attempt_id)
+        && attempt.get("turnId").and_then(Value::as_str) == Some(turn_id)
+        && attempt.get("conversationId").and_then(Value::as_str) == Some(conversation)
+        && cfg_tenant == tenant
+        && schema_ok
+        && src_obj.is_some_and(|s| {
+            s.get("owner")
+                .is_some_and(|o| !o.is_boolean() && py_eq(o, &owner_val))
+                && s.get("tenant").and_then(Value::as_str) == Some(tenant)
+                && s.get("conversation").and_then(Value::as_str) == Some(conversation)
+                && s.get("turn").and_then(Value::as_str) != Some(turn_id)
+        });
+    if !valid {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    Ok(src_obj.expect("validated review source object"))
+}
+
+fn validate_review_source_step2(
+    source: &Map<String, Value>,
+    original: &Map<String, Value>,
+) -> Result<(), ReviewError> {
+    if original.get("actor").and_then(Value::as_str) != Some("assistant")
+        || original.get("laneId").and_then(Value::as_str) != Some("main")
+        || original.get("currentAttemptId") != source.get("attempt")
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_owned_attempt(
+    attempt: &Value,
+    turn: &Map<String, Value>,
+    tenant: &str,
+) -> Result<(), ReviewError> {
+    let cfg_tenant = attempt
+        .get("config")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("_turnPrincipalTenantId"))
+        .map(py_str)
+        .unwrap_or_default();
+    if attempt.get("turnId") != turn.get("turnId")
+        || attempt.get("conversationId") != turn.get("conversationId")
+        || cfg_tenant != tenant
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_review_source_step3(
+    source: &Map<String, Value>,
+    origin_attempt: &Value,
+    config_key: &str,
+) -> Result<(), ReviewError> {
+    let origin_cfg = origin_attempt.get("config").and_then(Value::as_object);
+    if origin_attempt.get("taskId") != source.get("task")
+        || origin_cfg.is_some_and(|c| c.contains_key(config_key))
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    Ok(())
+}
+
 async fn resolve_record_turn_id(
     routes: &NativeRoutes,
     turn: &Map<String, Value>,
     owner: i64,
+    tenant: Option<&str>,
 ) -> Result<String, ReviewError> {
     let turn_id = turn
         .get("turnId")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+        .ok_or_else(|| ReviewError::NotFound("not_found".to_owned()))?;
     let Some(attempt_id) = turn
         .get("currentAttemptId")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|id| !id.is_empty())
     else {
-        return Ok(turn_id);
+        return Ok(turn_id.to_owned());
     };
-    let mut payload = Map::new();
-    payload.insert(
-        "attempt_id".to_owned(),
-        Value::String(attempt_id.to_owned()),
-    );
-    payload.insert("user_id".to_owned(), Value::from(owner));
-    payload.insert("include_execution_config".to_owned(), Value::Bool(true));
-    let attempt = match routes.query("turn.attempt.get", payload).await {
-        Ok(Value::Object(obj)) => obj,
-        Ok(_) => return Err(ReviewError::NotFound("not_found".to_owned())),
-        Err(err)
-            if matches!(
-                err.code.as_str(),
-                "database_not_found" | "database_forbidden"
-            ) =>
-        {
-            return Err(ReviewError::NotFound("not_found".to_owned()));
-        }
-        Err(err) => return Err(ReviewError::Storage(err)),
-    };
-    if attempt.get("turnId").and_then(Value::as_str) != Some(turn_id.as_str())
-        || attempt.get("conversationId").and_then(Value::as_str)
-            != turn.get("conversationId").and_then(Value::as_str)
+    let attempt = load_review_attempt(routes, owner, attempt_id).await?;
+    let conversation = turn
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReviewError::NotFound("not_found".to_owned()))?;
+    if attempt["turnId"] != turn_id || attempt["conversationId"] != conversation {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+
+    let contract = review_source_contract();
+    let key = contract["configKey"]
+        .as_str()
+        .expect("review source config key");
+    if attempt["config"].get(key).is_none() {
+        return Ok(turn_id.to_owned());
+    }
+    let tenant = tenant.unwrap_or_default();
+    let source = validate_review_source_step1(
+        turn_id,
+        conversation,
+        attempt_id,
+        &attempt,
+        owner,
+        tenant,
+        key,
+        &contract["schema"],
+    )?;
+    let origin_id = source["turn"]
+        .as_str()
+        .expect("validated review source Turn");
+    let original = load_owned_ordinary_turn(routes, conversation, origin_id, owner).await?;
+    if original.get("turnId").and_then(Value::as_str) != Some(origin_id)
+        || original.get("conversationId").and_then(Value::as_str) != Some(conversation)
     {
         return Err(ReviewError::NotFound("not_found".to_owned()));
     }
-    let has_review_source = attempt
-        .get("config")
-        .and_then(Value::as_object)
-        .is_some_and(|c| c.contains_key(REVIEW_SOURCE_CONFIG_KEY));
-    if has_review_source {
-        // Continuation turns with `_reviewSource` validate source schema +
-        // origin turn/attempt chain in Python.
-        return Err(ReviewError::Fallthrough);
-    }
-    Ok(turn_id)
+    validate_review_source_step2(source, &original)?;
+    let origin_attempt_id = source["attempt"]
+        .as_str()
+        .expect("validated review source Attempt");
+    let origin_attempt = load_review_attempt(routes, owner, origin_attempt_id).await?;
+    validate_owned_attempt(&origin_attempt, &original, tenant)?;
+    validate_review_source_step3(source, &origin_attempt, key)?;
+    Ok(origin_id.to_owned())
 }
 
 async fn load_owned_artifact_meta(
@@ -580,16 +805,20 @@ async fn build_turn_review_view(
     let (decisions, dec_rev) =
         read_review_record(routes, TURN_REVIEW_NAMESPACE, &dec_key, owner, tenant_id).await?;
 
-    if decisions_have_fact_bindings(&decisions) {
-        return Err(ReviewError::Fallthrough);
-    }
-
     let criteria_proj = project_criteria(&requirements, req_rev);
     let criteria_items = criteria_proj
         .get("criteria")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+
+    let scope = ReviewFactScope {
+        owner,
+        tenant: tenant_id,
+        conversation: conv_id,
+    };
+    let review_facts =
+        ReviewFacts::load_for_decisions(routes, scope, &criteria_items, &decisions).await?;
 
     // Build outputs list (answer + declared artifact slots).
     let cur_attempt = turn.get("currentAttemptId").cloned().unwrap_or(Value::Null);
@@ -667,6 +896,7 @@ async fn build_turn_review_view(
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
         let digest = item.get("digest").and_then(Value::as_str).unwrap_or("");
         let evidence = dec_items.and_then(|m| m.get(cid)).cloned();
+        let dependencies = review_facts.project_for_decision(evidence.as_ref())?;
 
         let state = if let Some(Value::Object(ref ev)) = evidence {
             let crit_match = ev.get("criterionDigest").and_then(Value::as_str) == Some(digest);
@@ -692,7 +922,11 @@ async fn build_turn_review_view(
             } else {
                 true
             };
-            if crit_match && bindings_ok && constraint_ok {
+            if crit_match
+                && bindings_ok
+                && constraint_ok
+                && review_dependencies_current(&dependencies)
+            {
                 let verdict = ev.get("verdict").and_then(Value::as_str).unwrap_or("stale");
                 if verdict == "pass" {
                     for b in &bindings {
@@ -712,7 +946,7 @@ async fn build_turn_review_view(
         let mut row = item.as_object().cloned().unwrap_or_default();
         row.insert("state".to_owned(), Value::String(state.to_owned()));
         row.insert("evidence".to_owned(), evidence.unwrap_or(Value::Null));
-        row.insert("factDependencies".to_owned(), Value::Array(Vec::new()));
+        row.insert("factDependencies".to_owned(), Value::Array(dependencies));
         projected_criteria.push(Value::Object(row));
     }
 
@@ -756,8 +990,22 @@ pub fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && match_turn_review_path(path).is_some()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn handle(
+#[inline(never)]
+pub fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -778,7 +1026,7 @@ pub async fn handle(
             Ok(t) => t,
             Err(err) => return review_error_response(method, err, path, request_id),
         };
-        let record_turn_id = match resolve_record_turn_id(routes, &turn, owner).await {
+        let record_turn_id = match resolve_record_turn_id(routes, &turn, owner, tenant_opt).await {
             Ok(id) => id,
             Err(err) => return review_error_response(method, err, path, request_id),
         };
@@ -960,10 +1208,11 @@ pub async fn handle(
                 Err(err) => return review_error_response(method, err, path, request_id),
             };
             let bound_attempt = turn.get("currentAttemptId").cloned();
-            let record_turn_id = match resolve_record_turn_id(routes, &turn, owner).await {
-                Ok(id) => id,
-                Err(err) => return review_error_response(method, err, path, request_id),
-            };
+            let record_turn_id =
+                match resolve_record_turn_id(routes, &turn, owner, tenant_opt).await {
+                    Ok(id) => id,
+                    Err(err) => return review_error_response(method, err, path, request_id),
+                };
             let target = json!([conv_id, record_turn_id]);
             let req_key = review_record_key(owner, tenant_opt, "requirements", &target);
             let (previous, current_rev) = match read_review_record(
@@ -1086,9 +1335,6 @@ pub async fn handle(
                         request_id,
                     ));
                 }
-            }
-            if command_has_fact_bindings(&parsed) {
-                return None;
             }
             let Some(req_rev) = parsed
                 .get("requirementsRevision")
@@ -1260,10 +1506,11 @@ pub async fn handle(
                 Err(err) => return review_error_response(method, err, path, request_id),
             };
             let bound_attempt = turn.get("currentAttemptId").cloned();
-            let record_turn_id = match resolve_record_turn_id(routes, &turn, owner).await {
-                Ok(id) => id,
-                Err(err) => return review_error_response(method, err, path, request_id),
-            };
+            let record_turn_id =
+                match resolve_record_turn_id(routes, &turn, owner, tenant_opt).await {
+                    Ok(id) => id,
+                    Err(err) => return review_error_response(method, err, path, request_id),
+                };
             let current_view = match build_turn_review_view(
                 routes,
                 &conv_id,
@@ -1383,9 +1630,21 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if decisions_have_fact_bindings(&decisions) {
-                return None;
-            }
+            let previous = decisions
+                .get("items")
+                .and_then(|items| items.get(criterion_id));
+            let scope = ReviewFactScope {
+                owner,
+                tenant: tenant_opt,
+                conversation: &conv_id,
+            };
+            let fact_bindings =
+                match capture_review_facts(routes, scope, parsed.get("factBindings"), previous)
+                    .await
+                {
+                    Ok(bindings) => bindings,
+                    Err(error) => return review_error_response(method, error, path, request_id),
+                };
             let captured: Vec<Value> = parsed_bindings
                 .into_iter()
                 .map(|(bid, bver)| {
@@ -1420,7 +1679,7 @@ pub async fn handle(
                     "note": note,
                     "reviewer": principal_subject_id(ctx, owner),
                     "reviewedAt": now_millis(),
-                    "factBindings": [],
+                    "factBindings": fact_bindings,
                 }),
             );
             decisions.remove("_commitDigest");

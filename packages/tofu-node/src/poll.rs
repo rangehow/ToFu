@@ -1,6 +1,6 @@
 //! One outbound bridge loop ("link") to one Home: poll, execute, report.
 //!
-//! Port of `lib/desktop_agent/_run.py::run_agent` (bridge v3). Every poll
+//! Port of `packages/tofu-node/src` (bridge v3). Every poll
 //! carries the registration frame (`AgentRegistration` in
 //! contracts/desktop_bridge_v3.schema.json), the acknowledged-prefix outboxes
 //! and receives a validated command batch. A pending node (not yet confirmed
@@ -33,7 +33,8 @@ const TERMINAL_REFUSALS: &[&str] = &[
     "desktop_node_unregistered",
 ];
 /// Results larger than this are replaced by a typed error (the Python node's bound).
-const RESULT_TRANSPORT_BYTES: usize = 500_000;
+pub(crate) const RESULT_TRANSPORT_BYTES: usize =
+    tofu_resource_fabric::network::public_page::MAX_REPLY_BYTES;
 /// Consecutive dead-route polls before the candidate walk, and its pacing
 /// (the Python node's route self-repair constants).
 const ROUTE_REPAIR_THRESHOLD: u32 = 6;
@@ -126,9 +127,11 @@ fn os_release_version() -> (String, String) {
     };
     let mut release = field(&uts.release);
     if cfg!(target_os = "macos") {
-        if let Ok(out) = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
+        let mut cmd = std::process::Command::new("sw_vers");
+        cmd.arg("-productVersion");
+        if let Some(out) = crate::util::run_short_probe(cmd)
+            .ok()
+            .filter(|o| !o.timed_out)
         {
             let mac = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !mac.is_empty() {
@@ -141,10 +144,11 @@ fn os_release_version() -> (String, String) {
 
 #[cfg(not(unix))]
 fn os_release_version() -> (String, String) {
-    let out = std::process::Command::new("cmd")
-        .args(["/d", "/c", "ver"])
-        .output();
-    let text = out
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/d", "/c", "ver"]);
+    let text = crate::util::run_short_probe(cmd)
+        .ok()
+        .filter(|o| !o.timed_out)
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     let version = text
@@ -252,7 +256,7 @@ fn probe_server(url: &str, timeout: Duration) -> Result<(), String> {
 }
 
 /// Probe-first route repair over the attachment's own candidates
-/// (`lib/desktop_agent/_pair.py::resume_attachment`): a credential is never
+/// (`packages/tofu-node/src`): a credential is never
 /// carried to a discovered route.
 fn repair_route(current: &str, candidates: &[String]) -> Option<String> {
     if probe_server(current, Duration::from_secs(3)).is_ok() {
@@ -282,6 +286,24 @@ fn repair_route(current: &str, candidates: &[String]) -> Option<String> {
     }
     log::info("No route of this attachment answers; retrying the saved one");
     None
+}
+
+fn transport_result(cmd_type: &str, result: Value) -> Value {
+    let encoded = serde_json::to_string(&result).unwrap_or_default();
+    if encoded.len() <= RESULT_TRANSPORT_BYTES {
+        return result;
+    }
+    if cmd_type == "desktop_step" {
+        // A truncated frame cannot be observed. Never expose partial pixels
+        // or encourage the caller to retry input just to recover a screenshot.
+        let status = match result["applied"].as_bool() {
+            Some(true) => "input applied",
+            Some(false) => "no input",
+            None => "input status unknown",
+        };
+        return json!({"error":format!("Desktop step: {status}. Observation too large for transport. Do not replay. Observe again.")});
+    }
+    json!({"error": "Result too large for transport", "partial": crate::util::truncate_chars(&encoded, 100_000)})
 }
 
 struct Executor {
@@ -324,7 +346,7 @@ impl Executor {
         self.runtime.finish(&id);
     }
 
-    fn execute(self: &Arc<Self>, cmd: Value) {
+    fn execute(self: &Arc<Self>, cmd: Value, workspace_link: (&str, &str, &str)) {
         let cmd_id = cmd["id"].as_str().unwrap_or("").to_string();
         let cmd_type = cmd["type"].as_str().unwrap_or("").to_string();
         let params = cmd.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -337,6 +359,12 @@ impl Executor {
         if let Some(recorded) = self.journal.begin(&cmd_id, &cmd_type, &params) {
             return self.complete(None, recorded);
         }
+        // Every linked Home addresses the same physical pointer and keyboard.
+        // Hold the display across the frame check, input and follow-up capture.
+        // Check the live local switch *after* any wait behind another action.
+        static DISPLAY: Mutex<()> = Mutex::new(());
+        let display = matches!(cmd_type.as_str(), "desktop_gui_action" | "desktop_step")
+            .then(|| DISPLAY.lock().unwrap_or_else(|e| e.into_inner()));
         let refusal = permission_refusal(
             &cmd_type,
             &params,
@@ -354,11 +382,70 @@ impl Executor {
         if commands::is_streamed(&cmd_type) {
             return self.start_streamed(cmd_id, cmd_type, params);
         }
-        let mut result = commands::dispatch(&cmd_type, &params);
-        let encoded = serde_json::to_string(&result).unwrap_or_default();
-        if encoded.len() > RESULT_TRANSPORT_BYTES {
-            result = json!({"error": "Result too large for transport", "partial": crate::util::truncate_chars(&encoded, 100_000)});
-        }
+        use tofu_resource_fabric::network::public_page::{PROBE_COMMAND, STREAM_COMMAND};
+        let delegated_web = cmd_type == PROBE_COMMAND
+            || (matches!(cmd_type.as_str(), "egress_http" | STREAM_COMMAND)
+                && params["delegated"] == true);
+        let result = if delegated_web
+            && !crate::config::delegates_public_web(
+                &crate::config::load(),
+                workspace_link.0,
+                workspace_link.1,
+                workspace_link.2,
+            ) {
+            json!({"error": "This pairing has no public web delegation on the node."})
+        } else if cmd_type == PROBE_COMMAND {
+            match commands::egress::probe_delegated_web_share(&params) {
+                Ok(result) => result,
+                Err(error) => json!({"error": error}),
+            }
+        } else if cmd_type == "egress_http" && delegated_web {
+            commands::egress::delegated_web_read(&params)
+        } else if cmd_type == tofu_resource_fabric::network::tcp_service::OPEN_COMMAND {
+            #[cfg(unix)]
+            let result =
+                crate::tcp_forward::open_provider(workspace_link.1, workspace_link.2, &params);
+            #[cfg(not(unix))]
+            let result: Result<(), String> = Err("TCP forwarding requires a POSIX node.".into());
+            match result {
+                Ok(()) => json!({"connected": true}),
+                Err(error) => json!({"error": error}),
+            }
+        } else if cmd_type == STREAM_COMMAND {
+            let (_, base, credential) = workspace_link;
+            match commands::egress::stream_public_page(
+                &cmd_id,
+                base,
+                credential,
+                &params,
+                delegated_web,
+            ) {
+                Ok(result) => result,
+                Err(error) => json!({"error": error}),
+            }
+        } else if tofu_resource_fabric::native_workspace::is_command(&cmd_type) {
+            let (node, base, credential) = workspace_link;
+            commands::workspace_transfer::run(
+                &cmd_type,
+                &cmd_id,
+                node,
+                base,
+                credential,
+                params.clone(),
+                self.runtime.stop.clone(),
+            )
+        } else {
+            commands::dispatch_with_gui_control(&cmd_type, &params, &|| {
+                !self.runtime.stop.is_set()
+                    && self
+                        .permissions
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .allows("gui")
+            })
+        };
+        drop(display);
+        let result = transport_result(&cmd_type, result);
         let error = result.get("error").cloned().unwrap_or(Value::Null);
         self.complete(
             Some((&cmd_type, &params)),
@@ -482,9 +569,12 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
     let mut consecutive_errors = 0u32;
     let mut negotiated = false;
     let mut rtt_ms: Option<u64> = None;
+    let mut ws_conn: Option<crate::ws::DesktopWsClient> = None;
+    let mut ws_advertised = false;
+    let mut ws_disabled_until: Option<Instant> = None;
     log::info(&format!(
         "Node link starting: server {url}, node {} ({}), credential {}",
-        &agent_id[..agent_id.len().min(8)],
+        agent_id.chars().take(8).collect::<String>(),
         python_platform(),
         if secret.is_empty() {
             "missing"
@@ -518,7 +608,10 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         };
         let active_ids = runtime.active_command_ids();
         let cur_perms = current(&permissions);
-        let cur_roots = crate::config::share_roots();
+        let local_config = crate::config::load();
+        let cur_roots = crate::config::share_roots_from(&local_config);
+        let public_web_delegated = cur_perms.allows("egress")
+            && crate::config::delegates_public_web(&local_config, agent_id, &url, &secret);
         frame.insert("execution_slots".into(), runtime.available_slots().into());
         frame.insert("capabilities".into(), cur_perms.capabilities());
         frame.insert("share_roots".into(), Value::Array(cur_roots.clone()));
@@ -542,6 +635,20 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                     active_tasks: active_count,
                 },
             );
+            if public_web_delegated {
+                if !matches!(frame.get("protocol_features"), Some(Value::Object(_))) {
+                    frame.insert("protocol_features".into(), json!({}));
+                }
+                if let Some(features) = frame
+                    .get_mut("protocol_features")
+                    .and_then(Value::as_object_mut)
+                {
+                    features.insert(
+                        tofu_resource_fabric::network::public_page::DELEGATION_FEATURE.into(),
+                        json!(1),
+                    );
+                }
+            }
             json!({"results": out_results, "streams": out_streams, "agent": Value::Object(frame.clone())})
         };
         // A present page is preferred over a direct route an SSO edge refuses.
@@ -558,15 +665,94 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 )
             });
         let via_browser = relayed.is_some();
+        if via_browser {
+            if let Some(mut c) = ws_conn.take() {
+                c.close();
+            }
+        }
         let sent = match relayed {
             Some(response) => Ok(response),
             None => {
-                let headers: Vec<(&str, &str)> = if secret.is_empty() {
-                    vec![]
-                } else {
-                    vec![("X-Bridge-Secret", secret.as_str())]
-                };
-                http::post_json(&endpoint, &payload_for("direct"), &headers, POLL_TIMEOUT)
+                let payload = payload_for("direct");
+                let mut ws_response: Option<http::Response> = None;
+                let ws_allowed = ws_advertised
+                    && !secret.is_empty()
+                    && ws_disabled_until.is_none_or(|until| Instant::now() >= until);
+                if ws_allowed {
+                    if ws_conn.is_none() {
+                        match crate::ws::DesktopWsClient::connect(
+                            &url,
+                            &secret,
+                            Duration::from_secs(3),
+                        ) {
+                            Ok(client) => {
+                                client.set_read_timeout(Some(Duration::from_millis(500)));
+                                client.set_write_timeout(Some(Duration::from_secs(5)));
+                                ws_conn = Some(client);
+                            }
+                            Err(_) => {
+                                // Proxy/server does not support /api/desktop/ws — back off and use HTTP poll.
+                                ws_disabled_until = Some(Instant::now() + Duration::from_secs(120));
+                            }
+                        }
+                    }
+                    if let Some(client) = ws_conn.as_mut() {
+                        if client.send_json(&payload).is_ok() {
+                            match client.recv_json() {
+                                Ok(Some(body_val)) => {
+                                    let resp = ws_reply_to_http_response(body_val);
+                                    if resp.status != 200 {
+                                        if let Some(mut c) = ws_conn.take() {
+                                            c.close();
+                                        }
+                                    }
+                                    ws_response = Some(resp);
+                                }
+                                Ok(None) => {
+                                    if out_results.is_empty() && out_streams.is_empty() {
+                                        // Idle read slice expired with no server push and nothing
+                                        // pending to acknowledge; synthesize empty idle poll reply.
+                                        ws_response = Some(http::Response {
+                                            status: 200,
+                                            body: json!({
+                                                "protocol_version": protocol_version(),
+                                                "server_time": crate::util::unix_now(),
+                                                "commands": [],
+                                            })
+                                            .to_string()
+                                            .into_bytes(),
+                                        });
+                                    } else {
+                                        // Pending outbox items were NOT acknowledged by the server:
+                                        // drop the stalled WS and fall back to HTTP POST without
+                                        // synthesizing a 200 ACK.
+                                        if let Some(mut c) = ws_conn.take() {
+                                            c.close();
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    if let Some(mut c) = ws_conn.take() {
+                                        c.close();
+                                    }
+                                }
+                            }
+                        } else if let Some(mut c) = ws_conn.take() {
+                            c.close();
+                        }
+                    }
+                }
+                match ws_response {
+                    Some(resp) => Ok(resp),
+                    None => {
+                        let headers: Vec<(&str, &str)> = if secret.is_empty() {
+                            vec![]
+                        } else {
+                            vec![("X-Bridge-Secret", secret.as_str())]
+                        };
+                        http::post_json(&endpoint, &payload, &headers, POLL_TIMEOUT)
+                    }
+                }
             }
         };
         let response = match sent {
@@ -680,6 +866,13 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
             rtt_ms = Some(started.elapsed().as_millis() as u64);
         }
         if data
+            .get("ws_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p == "/api/desktop/ws")
+        {
+            ws_advertised = true;
+        }
+        if data
             .get("manifest_resync_required")
             .and_then(Value::as_bool)
             .unwrap_or(false)
@@ -706,7 +899,10 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         for cmd in commands {
             let cmd_type = cmd["type"].as_str().unwrap_or("");
             let expires_at = cmd.get("expires_at").and_then(Value::as_f64);
-            if contract::required_tier(cmd_type, &json!({})) == Some("control") {
+            // Workspace stops use the normal acknowledged command delivery.
+            if cmd_type != tofu_resource_fabric::native_workspace::CANCEL_EXECUTION
+                && contract::required_tier(cmd_type, &json!({})) == Some("control")
+            {
                 // Cancellation is a nonblocking control-plane signal, not work.
                 if runtime.expired(expires_at) {
                     continue;
@@ -748,12 +944,16 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 continue;
             }
             let worker = executor.clone();
+            let workspace_link = (agent_id.to_owned(), url.clone(), secret.clone());
             let spawned = std::thread::Builder::new()
                 .name("tofu-node-command".into())
                 .spawn(move || {
                     let paper = (cmd["type"] == "paper_build")
                         .then(|| cmd["id"].as_str().unwrap_or("").to_string());
-                    worker.execute(cmd);
+                    worker.execute(
+                        cmd,
+                        (&workspace_link.0, &workspace_link.1, &workspace_link.2),
+                    );
                     // Every exit path (refusal, journal replay, build) frees the admission.
                     if let (Some(id), Some(paper)) = (paper, worker.paper.get()) {
                         paper.release(&id);
@@ -770,19 +970,74 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
             }
         }
         if !runtime.draining() {
-            stop.wait(Duration::from_secs_f64(options.poll_interval.max(0.01)));
+            stop.wait(safe_poll_sleep(options.poll_interval));
         }
     }
     stop.set();
+    if let Some(mut c) = ws_conn.take() {
+        c.close();
+    }
     if let Some(worker) = executor.paper.get() {
         worker.close();
     }
     runtime.close();
 }
 
+fn safe_poll_sleep(poll_interval: f64) -> Duration {
+    let secs = if poll_interval.is_finite() {
+        poll_interval.max(0.01)
+    } else {
+        0.01
+    };
+    Duration::try_from_secs_f64(secs).unwrap_or(Duration::from_millis(10))
+}
+
+fn ws_reply_to_http_response(body_val: Value) -> http::Response {
+    let err_code = body_val
+        .get("error")
+        .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(Value::as_str)));
+    let explicit_false = body_val.get("ok").and_then(Value::as_bool) == Some(false);
+    let status = if err_code == Some("bridge_auth_required") {
+        401
+    } else if err_code.is_some_and(|code| TERMINAL_REFUSALS.contains(&code)) {
+        409
+    } else if explicit_false {
+        body_val
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|s| u16::try_from(s).ok())
+            .filter(|&s| s != 200)
+            .unwrap_or(400)
+    } else {
+        200
+    };
+    http::Response {
+        status,
+        body: body_val.to_string().into_bytes(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_step_omits_partial_pixels_and_reports_if_input_was_applied() {
+        for applied in [true, false] {
+            let result = transport_result(
+                "desktop_step",
+                json!({
+                    "base64":"a".repeat(RESULT_TRANSPORT_BYTES), "applied":applied,
+                }),
+            );
+            assert_eq!(result.as_object().unwrap().len(), 1);
+            let reason = result["error"].as_str().unwrap();
+            assert!(
+                reason.contains(if applied { "input applied" } else { "no input" }),
+                "{reason}"
+            );
+        }
+    }
 
     #[test]
     fn frame_is_a_valid_agent_registration() {
@@ -803,6 +1058,11 @@ mod tests {
             let sys_errors = contract::validate_definition(&schema, "SystemFacts", system);
             assert!(sys_errors.is_empty(), "{sys_errors:?}");
         }
+        assert_eq!(frame["protocol_features"]["desktop_step"], json!(2));
+        assert_eq!(frame["protocol_features"]["desktop_ws"], json!(1));
+        assert_eq!(frame["protocol_features"]["desktop_burst"], json!(1));
+        assert_eq!(frame["protocol_features"]["desktop_stream"], json!(1));
+        assert_eq!(frame["protocol_features"]["desktop_ax_tree"], json!(1));
         assert_eq!(frame["capabilities"]["write"], json!(true));
         assert_eq!(frame["capabilities"]["exec"], json!(false));
         assert_eq!(frame["version"], json!(env!("TOFU_PRODUCT_VERSION")));
@@ -953,5 +1213,48 @@ mod tests {
                 Status::Ok { via_browser: false },
             ]
         );
+    }
+
+    #[test]
+    fn ws_reply_status_maps_auth_and_terminal_refusals_and_safe_poll_sleep_handles_non_finite() {
+        let auth = ws_reply_to_http_response(json!({
+            "ok": false,
+            "error": "bridge_auth_required",
+        }));
+        assert_eq!(auth.status, 401);
+
+        let conflict = ws_reply_to_http_response(json!({
+            "ok": false,
+            "error": "desktop_node_identity_conflict",
+            "reason": "duplicate",
+        }));
+        assert_eq!(conflict.status, 409);
+
+        let unregistered = ws_reply_to_http_response(json!({
+            "ok": false,
+            "error": {"code": "desktop_node_unregistered"},
+        }));
+        assert_eq!(unregistered.status, 409);
+
+        let generic_err = ws_reply_to_http_response(json!({
+            "ok": false,
+            "error": "transient_failure",
+        }));
+        assert_ne!(generic_err.status, 200);
+
+        let ok = ws_reply_to_http_response(json!({
+            "protocol_version": protocol_version(),
+            "commands": [],
+        }));
+        assert_eq!(ok.status, 200);
+
+        assert_eq!(safe_poll_sleep(f64::NAN), Duration::from_millis(10));
+        assert_eq!(safe_poll_sleep(f64::INFINITY), Duration::from_millis(10));
+        assert_eq!(
+            safe_poll_sleep(f64::NEG_INFINITY),
+            Duration::from_millis(10)
+        );
+        assert_eq!(safe_poll_sleep(1e308), Duration::from_millis(10));
+        assert_eq!(safe_poll_sleep(0.25), Duration::from_millis(250));
     }
 }

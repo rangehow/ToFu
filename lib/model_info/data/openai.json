@@ -29,7 +29,17 @@
     "cache_write_mul": 1.25,
     "cache_read_mul": 0.10,
     "models": {
-
+      "gpt-6.3-astra": {
+        "name": "GPT-6.3 Astra",
+        "role": "flagship",
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_reasoning_effort": "medium",
+        "input": 8.00,
+        "cached_input": 0.40,
+        "output": 40.00,
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+        "checked_at": "2026-12-15"
+      },
       "gpt-6.2-astra": {
         "name": "GPT-6.2 Astra",
         "role": "flagship",
@@ -125,9 +135,9 @@
     }
   },
   "catalog_mode": "curated",
-  "catalog_source": {"url": "https://platform.openai.com/docs/models", "checked_at": "2026-09-23"},
+  "catalog_source": {"url": "https://platform.openai.com/docs/models", "checked_at": "2026-12-15"},
   "offering_recipes": [
-
+    {"model_id": "gpt-6.3-astra", "capabilities": ["text", "vision", "audio_chat", "video", "thinking"], "context_window": 1050000, "max_output_tokens": 128000},
     {"model_id": "gpt-6.2-astra", "capabilities": ["text", "vision", "thinking"]},
     {"model_id": "gpt-6.2-sol", "capabilities": ["text", "vision", "thinking"]},
     {"model_id": "gpt-6.1-sol", "capabilities": ["text", "vision", "thinking", "cheap"], "rpm": 60, "cost": 0.010},

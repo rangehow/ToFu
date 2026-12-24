@@ -68,7 +68,8 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
     let body = null;
     try { body = await r.json(); } catch (_) {}
     if (!r.ok) {
-      const msg = (body && (body.error || body.message)) || ('HTTP ' + r.status);
+      const msg = (body && (body.detail || body.error || body.message || body.title))
+        || ('HTTP ' + r.status);
       throw new Error(msg);
     }
     return body;
@@ -250,7 +251,7 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
   // ── Pricing tab (margin-only) ───────────────────────────────────
   //
   // Per-model RATES are NO LONGER editable here. They are authoritative in
-  // lib/pricing.py (the single cost engine lib.cost.compute_cost reads them),
+  // packages/tofu-core-utils/src/pricing (the single cost engine tofu_core_utils::cost_engine reads them),
   // so a second writable rate table would only drift — exactly the bug the
   // 2026-06-24 unification removed. The ONLY billing knob still tunable from
   // the UI is the relay profit margin; the model rates below are read-only,
@@ -490,7 +491,7 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
     }
     // Surface a banner whenever the deployment is restricted on EITHER
     // axis (no billing, or BYO-only model access). The two flags are
-    // independent (see lib/relay_config.py).
+    // independent (see packages/tofu-front-rs/host/src/routes/billing.rs).
     if (!_billingEnabled || !_modelRelayEnabled) {
       const banner = document.getElementById('agentOnlyBanner');
       const txt = document.getElementById('agentOnlyBannerText');

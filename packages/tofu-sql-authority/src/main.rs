@@ -1,20 +1,18 @@
-//! Process entry point (`lib/storage_authority_sql/__main__.py` and
-//! `lib/storage_authority_sql/cli.py`): the same environment, project lease,
+//! Process entry point (`packages/tofu-sql-authority/src` and
+//! `packages/tofu-sql-authority/src`): the same environment, project lease,
 //! stdout startup envelope, stdin/PPID ownership channel, and offline SQLite
 //! maintenance commands as the Python Sidecar.
 //!
 //! Commands:
 //! - `tofu-sql-authority [serve] [--root <project_root>]`
-//! - `tofu-sql-authority unported`
 //! - `tofu-sql-authority status [--root <project_root>] [--json]`
 //! - `tofu-sql-authority preflight [--root <project_root>] [--json]`
 //! - `tofu-sql-authority backup [--root <project_root>] [--json]`
 //! - `tofu-sql-authority baseline [--root <project_root>] [--json]`
 //! - `tofu-sql-authority integrity-check [--root <project_root>] [--json]`
+//! - `tofu-sql-authority pg-migrate --dsn-file <path> [--json]`
+//! - `tofu-sql-authority pg-integrity-check --dsn-file <path> [--json]`
 //! - `tofu-sql-authority restore --backup <path> --confirm [--root <project_root>] [--json]`
-//! - `tofu-sql-authority retire-fastpath --confirm [--root <project_root>] [--json]`
-//! - `tofu-sql-authority cutover-check [--root <project_root>] [--json]`
-//! - `tofu-sql-authority handoff --target-host <host> [--force] [--reason <text>] [--root <project_root>] [--json]`
 //! - `tofu-sql-authority integration-status --root <path> --user-id <n> [--data-dir <path>] [--project-root <path>] [--json]`
 //! - `tofu-sql-authority inspect --conv-id <id> [--db <path> | --data-dir <path> | --root <path>] [--user-id <n>] [--json]`
 //! - `tofu-sql-authority deep-clean [--root <project_root>] (--analyze | --offline | --retire-rollback <basename>) [--ttl-days <f>] [--no-vacuum | --low-space] [--retire-legacy-conversation-mirrors] [--confirm] [--json]`
@@ -25,19 +23,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod connection_handoff;
+
+use connection_handoff::ConnectionHandoff;
 use serde_json::{json, Value};
 use tofu_sql_authority::backend::{Backend, Config};
 use tofu_sql_authority::error::StorageError;
 use tofu_sql_authority::lease::ProjectLease;
 use tofu_sql_authority::maintenance;
-use tofu_sql_authority::maintenance_sqlite_cutover;
 use tofu_sql_authority::pg_backend::{self, PgBackend, PgBackendConfig};
+use tofu_sql_authority::platform;
 use tofu_sql_authority::server::{Server, PROTOCOL_VERSION};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn request_stop(_signal: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
+#[derive(Debug, PartialEq)]
+enum PgMaintenanceAction {
+    Migrate,
+    IntegrityCheck,
 }
 
 #[derive(Debug, PartialEq)]
@@ -49,8 +52,8 @@ enum Command {
         dsn_file: Option<PathBuf>,
         allow_schema_migration: bool,
     },
-    Unported,
-    PgMigrate {
+    PgMaintenance {
+        action: PgMaintenanceAction,
         dsn: Option<String>,
         dsn_file: Option<PathBuf>,
         json_output: bool,
@@ -59,20 +62,10 @@ enum Command {
         db: PathBuf,
         json_output: bool,
     },
-    SettleSource {
-        db: PathBuf,
-        execute: bool,
-        max_rows: i64,
-        json_output: bool,
-    },
     ResolveSqliteAuthority {
         root: Option<PathBuf>,
         data_dir: Option<PathBuf>,
         db: Option<PathBuf>,
-        json_output: bool,
-    },
-    SqliteCutover {
-        action: SqliteCutoverAction,
         json_output: bool,
     },
     Status {
@@ -100,26 +93,11 @@ enum Command {
         backup: PathBuf,
         json_output: bool,
     },
-    RetireFastpath {
-        root: Option<PathBuf>,
-        json_output: bool,
-    },
     IntegrationStatus {
         root: Option<PathBuf>,
         data_dir: Option<PathBuf>,
         project_root: Option<String>,
         user_id: i64,
-        json_output: bool,
-    },
-    CutoverCheck {
-        root: Option<PathBuf>,
-        json_output: bool,
-    },
-    Handoff {
-        root: Option<PathBuf>,
-        target_host: String,
-        force: bool,
-        reason: String,
         json_output: bool,
     },
     Inspect {
@@ -147,35 +125,6 @@ enum DeepCleanMode {
     Analyze,
     Offline,
     RetireRollback(String),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum SqliteCutoverAction {
-    Validate {
-        candidate: PathBuf,
-        report: PathBuf,
-        data_dir: PathBuf,
-    },
-    Activate {
-        candidate: PathBuf,
-        report: PathBuf,
-        canonical: PathBuf,
-        data_dir: PathBuf,
-        owner_approved: bool,
-        source_still_read_only: bool,
-    },
-    VerifyMarker {
-        db: PathBuf,
-        data_dir: PathBuf,
-    },
-    PgHistory {
-        pgdata: PathBuf,
-        data_dir: PathBuf,
-    },
-    PgQuiescence {
-        dsn: Option<String>,
-        dsn_file: Option<PathBuf>,
-    },
 }
 
 fn parse_root_flag(items: &[String], index: &mut usize) -> Result<Option<PathBuf>, String> {
@@ -261,13 +210,7 @@ where
         });
     }
     match items[0].as_str() {
-        "unported" => {
-            if items.len() > 1 {
-                return Err(format!("unexpected argument {:?} for unported", items[1]));
-            }
-            return Ok(Command::Unported);
-        }
-        "pg-migrate" => {
+        operation @ ("pg-migrate" | "pg-integrity-check") => {
             let mut dsn = None;
             let mut dsn_file = None;
             let mut json_output = false;
@@ -285,9 +228,14 @@ where
                 }
             }
             if dsn.is_none() && dsn_file.is_none() {
-                return Err("pg-migrate requires --dsn or --dsn-file".into());
+                return Err(format!("{operation} requires --dsn or --dsn-file"));
             }
-            return Ok(Command::PgMigrate { dsn, dsn_file, json_output });
+            let action = if operation == "pg-migrate" {
+                PgMaintenanceAction::Migrate
+            } else {
+                PgMaintenanceAction::IntegrityCheck
+            };
+            return Ok(Command::PgMaintenance { action, dsn, dsn_file, json_output });
         }
         "init-sqlite" => {
             let mut db = None;
@@ -307,35 +255,6 @@ where
                 return Err("init-sqlite requires --db".into());
             };
             return Ok(Command::InitSqlite { db, json_output });
-        }
-        "settle-source" => {
-            let mut db = None;
-            let mut execute = false;
-            let mut max_rows: i64 = 8;
-            let mut json_output = false;
-            let mut index = 1usize;
-            while index < items.len() {
-                if let Some(v) = parse_flag_value(&items, &mut index, "--db")? {
-                    db = Some(PathBuf::from(v));
-                } else if let Some(v) = parse_flag_value(&items, &mut index, "--max-rows")? {
-                    max_rows = v.trim().parse::<i64>().map_err(|_| "--max-rows must be a positive integer")?;
-                    if max_rows < 1 {
-                        return Err("--max-rows must be a positive integer".into());
-                    }
-                } else if items[index] == "--execute" {
-                    execute = true;
-                    index += 1;
-                } else if items[index] == "--json" {
-                    json_output = true;
-                    index += 1;
-                } else {
-                    return Err(format!("unknown argument {:?}", items[index]));
-                }
-            }
-            let Some(db) = db else {
-                return Err("settle-source requires --db".into());
-            };
-            return Ok(Command::SettleSource { db, execute, max_rows, json_output });
         }
         "resolve-sqlite-authority" => {
             let mut root = None;
@@ -358,84 +277,6 @@ where
                 }
             }
             return Ok(Command::ResolveSqliteAuthority { root, data_dir, db, json_output });
-        }
-        "sqlite-cutover" => {
-            let Some(sub) = items.get(1).map(String::as_str) else {
-                return Err("sqlite-cutover requires a subcommand: validate, activate, verify-marker, pg-history, or pg-quiescence".into());
-            };
-            let mut index = 2usize;
-            let mut candidate = None;
-            let mut report = None;
-            let mut canonical = None;
-            let mut data_dir = None;
-            let mut db = None;
-            let mut pgdata = None;
-            let mut dsn = None;
-            let mut dsn_file = None;
-            let mut owner_approved = false;
-            let mut source_still_read_only = false;
-            let mut json_output = false;
-            while index < items.len() {
-                if let Some(v) = parse_flag_value(&items, &mut index, "--candidate")? {
-                    candidate = Some(PathBuf::from(v));
-                } else if let Some(v) = parse_flag_value(&items, &mut index, "--report")? {
-                    report = Some(PathBuf::from(v));
-                } else if let Some(v) = parse_flag_value(&items, &mut index, "--canonical")? {
-                    canonical = Some(PathBuf::from(v));
-                } else if let Some(v) = parse_flag_value(&items, &mut index, "--data-dir")? {
-                    data_dir = Some(PathBuf::from(v));
-                } else if let Some(v) = parse_flag_value(&items, &mut index, "--db")? {
-                    db = Some(PathBuf::from(v));
-                } else if let Some(v) = parse_flag_value(&items, &mut index, "--pgdata")? {
-                    pgdata = Some(PathBuf::from(v));
-                } else if let Some(v) = parse_flag_value(&items, &mut index, "--dsn")? {
-                    dsn = Some(v);
-                } else if let Some(v) = parse_flag_value(&items, &mut index, "--dsn-file")? {
-                    dsn_file = Some(PathBuf::from(v));
-                } else if items[index] == "--owner-approved" {
-                    owner_approved = true;
-                    index += 1;
-                } else if items[index] == "--source-still-read-only" {
-                    source_still_read_only = true;
-                    index += 1;
-                } else if items[index] == "--json" {
-                    json_output = true;
-                    index += 1;
-                } else {
-                    return Err(format!("unknown argument {:?}", items[index]));
-                }
-            }
-            let action = match sub {
-                "validate" => SqliteCutoverAction::Validate {
-                    candidate: candidate.ok_or("sqlite-cutover validate requires --candidate")?,
-                    report: report.ok_or("sqlite-cutover validate requires --report")?,
-                    data_dir: data_dir.ok_or("sqlite-cutover validate requires --data-dir")?,
-                },
-                "activate" => SqliteCutoverAction::Activate {
-                    candidate: candidate.ok_or("sqlite-cutover activate requires --candidate")?,
-                    report: report.ok_or("sqlite-cutover activate requires --report")?,
-                    canonical: canonical.ok_or("sqlite-cutover activate requires --canonical")?,
-                    data_dir: data_dir.ok_or("sqlite-cutover activate requires --data-dir")?,
-                    owner_approved,
-                    source_still_read_only,
-                },
-                "verify-marker" => SqliteCutoverAction::VerifyMarker {
-                    db: db.ok_or("sqlite-cutover verify-marker requires --db")?,
-                    data_dir: data_dir.ok_or("sqlite-cutover verify-marker requires --data-dir")?,
-                },
-                "pg-history" => SqliteCutoverAction::PgHistory {
-                    pgdata: pgdata.ok_or("sqlite-cutover pg-history requires --pgdata")?,
-                    data_dir: data_dir.ok_or("sqlite-cutover pg-history requires --data-dir")?,
-                },
-                "pg-quiescence" => {
-                    if dsn.is_none() && dsn_file.is_none() {
-                        return Err("sqlite-cutover pg-quiescence requires --dsn or --dsn-file".into());
-                    }
-                    SqliteCutoverAction::PgQuiescence { dsn, dsn_file }
-                }
-                other => return Err(format!("unknown sqlite-cutover subcommand {other:?}")),
-            };
-            return Ok(Command::SqliteCutover { action, json_output });
         }
         "status" => {
             let (root, json_output) = parse_simple_maintenance_args(&items)?;
@@ -502,33 +343,6 @@ where
                 return Err("restore requires --confirm".into());
             }
             return Ok(Command::Restore { root, backup, json_output });
-        }
-        "retire-fastpath" => {
-            let mut root = None;
-            let mut confirm = false;
-            let mut json_output = false;
-            let mut index = 1usize;
-            while index < items.len() {
-                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
-                    root = Some(parsed_root);
-                    continue;
-                }
-                match items[index].as_str() {
-                    "--confirm" => {
-                        confirm = true;
-                        index += 1;
-                    }
-                    "--json" => {
-                        json_output = true;
-                        index += 1;
-                    }
-                    other => return Err(format!("unknown argument {other:?}")),
-                }
-            }
-            if !confirm {
-                return Err("retire-fastpath requires --confirm".into());
-            }
-            return Ok(Command::RetireFastpath { root, json_output });
         }
         "integration-status" => {
             let mut root = None;
@@ -604,64 +418,6 @@ where
                 return Err("integration-status requires --user-id N".into());
             };
             return Ok(Command::IntegrationStatus { root, data_dir, project_root, user_id, json_output });
-        }
-        "cutover-check" => {
-            let (root, json_output) = parse_simple_maintenance_args(&items)?;
-            return Ok(Command::CutoverCheck { root, json_output });
-        }
-        "handoff" => {
-            let mut root = None;
-            let mut target_host: Option<String> = None;
-            let mut force = false;
-            let mut reason = String::new();
-            let mut json_output = false;
-            let mut index = 1usize;
-            while index < items.len() {
-                if let Some(parsed_root) = parse_root_flag(&items, &mut index)? {
-                    root = Some(parsed_root);
-                    continue;
-                }
-                let arg = items[index].as_str();
-                if arg == "--target-host" {
-                    index += 1;
-                    let Some(value) = items.get(index) else {
-                        return Err("--target-host requires a value".into());
-                    };
-                    if value.trim().is_empty() {
-                        return Err("--target-host requires a non-empty value".into());
-                    }
-                    target_host = Some(value.clone());
-                    index += 1;
-                } else if let Some(value) = arg.strip_prefix("--target-host=") {
-                    if value.trim().is_empty() {
-                        return Err("--target-host requires a non-empty value".into());
-                    }
-                    target_host = Some(value.to_owned());
-                    index += 1;
-                } else if arg == "--reason" {
-                    index += 1;
-                    let Some(value) = items.get(index) else {
-                        return Err("--reason requires a value".into());
-                    };
-                    reason = value.clone();
-                    index += 1;
-                } else if let Some(value) = arg.strip_prefix("--reason=") {
-                    reason = value.to_owned();
-                    index += 1;
-                } else if arg == "--force" {
-                    force = true;
-                    index += 1;
-                } else if arg == "--json" {
-                    json_output = true;
-                    index += 1;
-                } else {
-                    return Err(format!("unknown argument {arg:?}"));
-                }
-            }
-            let Some(target_host) = target_host else {
-                return Err("handoff requires --target-host HOST".into());
-            };
-            return Ok(Command::Handoff { root, target_host, force, reason, json_output });
         }
         "inspect" => {
             let mut root = None;
@@ -860,9 +616,9 @@ where
                 || other == "--allow-schema-migration" => {}
         other => {
             return Err(format!(
-                "unknown command {other:?}; expected serve, unported, pg-migrate, resolve-sqlite-authority, \
-                 sqlite-cutover, status, preflight, backup, baseline, integrity-check, restore, \
-                 retire-fastpath, cutover-check, handoff, integration-status, inspect, or deep-clean"
+                "unknown command {other:?}; expected serve, pg-migrate, pg-integrity-check, init-sqlite, \
+                 resolve-sqlite-authority, status, preflight, backup, baseline, integrity-check, restore, \
+                 integration-status, inspect, or deep-clean"
             ));
         }
     }
@@ -911,6 +667,8 @@ struct Environment {
     token: String,
     parent_pid: Option<i32>,
     backend: String,
+    handoff: Option<ConnectionHandoff>,
+    read_only_preview: bool,
 }
 
 fn resolve_requested_root(cli_root: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -935,6 +693,8 @@ fn environment(
     has_explicit_dsn: bool,
 ) -> Result<Environment, String> {
     let allow_override = std::env::var("TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE").as_deref() == Ok("1");
+    let distributed =
+        std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default().trim().eq_ignore_ascii_case("distributed");
     let env_backend = std::env::var("TOFU_STORAGE_TEST_BACKEND").unwrap_or_default().trim().to_lowercase();
     let backend = if let Some(b) = cli_backend {
         b
@@ -946,23 +706,49 @@ fn environment(
             return Err("TOFU_STORAGE_TEST_BACKEND must be sqlite or postgres".into());
         }
         env_backend
-    } else if has_explicit_dsn
-        || std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default().trim().eq_ignore_ascii_case("distributed")
-    {
+    } else if has_explicit_dsn || distributed {
         "postgres".to_owned()
     } else {
         "sqlite".to_owned()
     };
-    if !std::env::var("TOFU_STORAGE_CONNECTION_FILE").unwrap_or_default().trim().is_empty() {
-        return Err("connection-file mode is not ported to the Rust SQL authority".into());
-    }
     if backend == "sqlite" {
         let _ = tofu_sql_authority::native_checkpoint::NativeCheckpointConfiguration::from_environment()?;
     }
-    let token = std::env::var("TOFU_STORAGE_TOKEN").unwrap_or_default();
-    if token.len() < 32 {
-        return Err("TOFU_STORAGE_TOKEN is missing or too short".into());
-    }
+    let preview_mode = std::env::var("TOFU_DISTRIBUTED_PREVIEW_MODE").unwrap_or_default();
+    let read_only_preview = match preview_mode.trim().to_ascii_lowercase().as_str() {
+        "" if !distributed => false,
+        "read-only" => true,
+        _ => return Err("Distributed preview requires TOFU_DISTRIBUTED_PREVIEW_MODE=read-only".into()),
+    };
+    let parent_pid = match std::env::var("TOFU_STORAGE_PARENT_PID").unwrap_or_default().trim() {
+        "" => None,
+        raw => match raw.parse::<i32>() {
+            Ok(pid) if pid > 1 => Some(pid),
+            _ => return Err("invalid TOFU_STORAGE_PARENT_PID".into()),
+        },
+    };
+    let configured_token = std::env::var("TOFU_STORAGE_TOKEN").unwrap_or_default();
+    let connection_file = std::env::var("TOFU_STORAGE_CONNECTION_FILE").unwrap_or_default();
+    let connection_file = connection_file.trim();
+    let (handoff, token) = if connection_file.is_empty() {
+        if configured_token.len() < 32 {
+            return Err("TOFU_STORAGE_TOKEN is missing or too short".into());
+        }
+        (None, configured_token)
+    } else {
+        if parent_pid.is_some() || !configured_token.is_empty() {
+            return Err("Storage connection-file mode cannot use a supervisor PID or an injected token".into());
+        }
+        let owner = std::env::var("TOFUDB_OWNER_ID").unwrap_or_default();
+        let owner_id = match owner.trim() {
+            "" => 1,
+            raw => raw.parse::<u64>().ok().filter(|id| *id > 0).ok_or("TOFUDB_OWNER_ID must be a positive integer")?,
+        };
+        let handoff = ConnectionHandoff::acquire(std::path::Path::new(connection_file), owner_id)
+            .map_err(|error| format!("Storage connection file: {error}"))?;
+        let token = handoff.token().to_owned();
+        (Some(handoff), token)
+    };
     let env_root = std::env::var("TOFU_STORAGE_PROJECT_ROOT").unwrap_or_default();
     let env_root = env_root.trim();
     let requested_root = if !env_root.is_empty() {
@@ -980,14 +766,7 @@ fn environment(
     let data_dir = project_root.join("data");
     std::fs::create_dir_all(&data_dir).map_err(|error| format!("data dir: {error}"))?;
     std::fs::create_dir_all(project_root.join("logs")).map_err(|error| format!("logs dir: {error}"))?;
-    let parent_pid = match std::env::var("TOFU_STORAGE_PARENT_PID").unwrap_or_default().trim() {
-        "" => None,
-        raw => match raw.parse::<i32>() {
-            Ok(pid) if pid > 1 => Some(pid),
-            _ => return Err("invalid TOFU_STORAGE_PARENT_PID".into()),
-        },
-    };
-    Ok(Environment { data_dir, token, parent_pid, backend })
+    Ok(Environment { data_dir, token, parent_pid, backend, handoff, read_only_preview })
 }
 
 fn watch_parent(parent_pid: i32) {
@@ -1008,12 +787,9 @@ fn watch_parent(parent_pid: i32) {
         .expect("parent watch thread");
     std::thread::Builder::new()
         .name("storage-ppid-watch".into())
-        .spawn(move || loop {
-            if unsafe { libc::getppid() } != parent_pid {
-                STOP.store(true, Ordering::SeqCst);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(250));
+        .spawn(move || {
+            platform::wait_for_parent_exit(parent_pid);
+            STOP.store(true, Ordering::SeqCst);
         })
         .expect("ppid watch thread");
 }
@@ -1025,7 +801,7 @@ fn serve(
     cli_dsn_file: Option<PathBuf>,
     allow_schema_migration: bool,
 ) -> i32 {
-    let environment = match environment(cli_root, cli_backend, cli_dsn.is_some() || cli_dsn_file.is_some()) {
+    let mut environment = match environment(cli_root, cli_backend, cli_dsn.is_some() || cli_dsn_file.is_some()) {
         Ok(environment) => environment,
         Err(diagnostic) => {
             startup_error("database_unavailable", &diagnostic);
@@ -1058,6 +834,13 @@ fn serve(
                 return 2;
             }
         };
+        if environment.read_only_preview && pg_config.allow_schema_migration {
+            startup_error(
+                "database_unavailable",
+                "Read-only preview requires PostgreSQL schema migration before startup",
+            );
+            return 2;
+        }
         let pg_backend = match PgBackend::start(pg_config) {
             Ok(b) => Arc::new(b),
             Err(error) => {
@@ -1066,7 +849,7 @@ fn serve(
             }
         };
         lease.publish_storage_locator(pg_backend.diagnostic_locator());
-        let server = Server::new_postgres(Arc::clone(&pg_backend), environment.token, false);
+        let server = Server::new_postgres(Arc::clone(&pg_backend), environment.token, environment.read_only_preview);
         (server, BackendClose::Postgres(pg_backend), "postgres")
     } else {
         let config = match Config::from_environment(environment.data_dir.clone()) {
@@ -1084,7 +867,7 @@ fn serve(
             }
         };
         lease.publish_storage_locator(backend.diagnostic_locator());
-        let server = Server::new(Arc::clone(&backend), environment.token, false);
+        let server = Server::new(Arc::clone(&backend), environment.token, environment.read_only_preview);
         (server, BackendClose::Sqlite(backend), "sqlite")
     };
 
@@ -1096,13 +879,10 @@ fn serve(
         }
     };
     let port = listener.local_addr().map(|address| address.port()).unwrap_or(0);
-    unsafe {
-        libc::signal(libc::SIGTERM, request_stop as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, request_stop as *const () as libc::sighandler_t);
-    }
+    platform::install_shutdown_handlers(&STOP);
     if let Some(parent) = environment.parent_pid {
         watch_parent(parent);
-        if unsafe { libc::getppid() } != parent {
+        if !platform::parent_process_alive(parent) {
             startup_error("database_unavailable", "Storage supervisor exited during startup");
             return 2;
         }
@@ -1112,20 +892,32 @@ fn serve(
         .name("storage-accept".into())
         .spawn(move || accept_server.serve(listener))
         .expect("accept thread");
-    let ready = json!({"type": "storage.ready", "protocol": PROTOCOL_VERSION, "port": port, "backend": ready_backend});
-    let mut stdout = std::io::stdout();
-    let _ = writeln!(stdout, "{ready}");
-    let _ = stdout.flush();
-    while !STOP.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let publication = environment.handoff.as_mut().map(|handoff| handoff.publish(port, ready_backend)).transpose();
+    let exit_code = match publication {
+        Err(error) => {
+            startup_error("database_unavailable", &format!("Storage connection publication failed: {error}"));
+            2
+        }
+        Ok(_) => {
+            let ready =
+                json!({"type": "storage.ready", "protocol": PROTOCOL_VERSION, "port": port, "backend": ready_backend});
+            let mut stdout = std::io::stdout();
+            let _ = writeln!(stdout, "{ready}");
+            let _ = stdout.flush();
+            while !STOP.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            0
+        }
+    };
     server.stop();
     match backend_close {
         BackendClose::Sqlite(b) => b.close(),
         BackendClose::Postgres(b) => b.close(),
     }
+    drop(environment.handoff);
     lease.release();
-    0
+    exit_code
 }
 
 fn load_cli_dsn(dsn: Option<String>, dsn_file: Option<PathBuf>) -> Result<String, StorageError> {
@@ -1215,22 +1007,15 @@ fn main() {
         Command::Serve { root, backend, dsn, dsn_file, allow_schema_migration } => {
             serve(root, backend, dsn, dsn_file, allow_schema_migration)
         }
-        Command::Unported => {
-            for name in tofu_sql_authority::ops::unported_operations() {
-                println!("{name}");
-            }
-            0
-        }
-        Command::PgMigrate { dsn, dsn_file, json_output } => {
-            let outcome = load_cli_dsn(dsn, dsn_file)
-                .and_then(|d| pg_backend::migrate_external_postgres(&d))
-                .map(|version| json!({"ok": true, "backend": "postgres", "schema_version": version}));
+        Command::PgMaintenance { action, dsn, dsn_file, json_output } => {
+            let outcome = load_cli_dsn(dsn, dsn_file).and_then(|dsn| match action {
+                PgMaintenanceAction::Migrate => pg_backend::migrate_external_postgres(&dsn)
+                    .map(|version| json!({"ok": true, "backend": "postgres", "schema_version": version})),
+                PgMaintenanceAction::IntegrityCheck => pg_backend::inspect_external_postgres_integrity(&dsn),
+            });
             emit_maintenance_result(outcome, json_output)
         }
         Command::InitSqlite { db, json_output } => emit_maintenance_result(maintenance::init_sqlite(&db), json_output),
-        Command::SettleSource { db, execute, max_rows, json_output } => {
-            emit_maintenance_result(maintenance::settle_source(&db, execute, max_rows), json_output)
-        }
         Command::ResolveSqliteAuthority { root, data_dir, db, json_output } => {
             let outcome = if let Some(explicit) = db {
                 let resolved = std::fs::canonicalize(&explicit).unwrap_or(explicit);
@@ -1263,39 +1048,6 @@ fn main() {
             };
             emit_maintenance_result(outcome, json_output)
         }
-        Command::SqliteCutover { action, json_output } => {
-            let outcome = match action {
-                SqliteCutoverAction::Validate { candidate, report, data_dir } => {
-                    maintenance_sqlite_cutover::validate_candidate(&candidate, &report, &data_dir)
-                }
-                SqliteCutoverAction::Activate {
-                    candidate,
-                    report,
-                    canonical,
-                    data_dir,
-                    owner_approved,
-                    source_still_read_only,
-                } => maintenance_sqlite_cutover::activate_candidate(
-                    &candidate,
-                    &report,
-                    &canonical,
-                    &data_dir,
-                    owner_approved,
-                    source_still_read_only,
-                ),
-                SqliteCutoverAction::VerifyMarker { db, data_dir } => {
-                    maintenance_sqlite_cutover::validate_authority_marker(&db, &data_dir)
-                }
-                SqliteCutoverAction::PgHistory { pgdata, data_dir } => {
-                    let exists = maintenance_sqlite_cutover::pg_history_exists(&pgdata, &data_dir);
-                    Ok(json!({"pg_history_exists": exists}))
-                }
-                SqliteCutoverAction::PgQuiescence { dsn, dsn_file } => {
-                    load_cli_dsn(dsn, dsn_file).and_then(|d| pg_backend::pg_quiescence(&d))
-                }
-            };
-            emit_maintenance_result(outcome, json_output)
-        }
         Command::Status { root, json_output } => run_maintenance(root, json_output, |r| maintenance::status(r)),
         Command::Preflight { root, json_output } => run_maintenance(root, json_output, |r| maintenance::preflight(r)),
         Command::Backup { root, json_output } => run_maintenance(root, json_output, |r| maintenance::backup(r)),
@@ -1305,15 +1057,6 @@ fn main() {
         }
         Command::Restore { root, backup, json_output } => {
             run_maintenance(root, json_output, |r| maintenance::restore(r, &backup))
-        }
-        Command::RetireFastpath { root, json_output } => {
-            run_maintenance(root, json_output, |r| maintenance::retire_fastpath(r))
-        }
-        Command::CutoverCheck { root, json_output } => {
-            run_maintenance(root, json_output, |r| maintenance::cutover_check(r))
-        }
-        Command::Handoff { root, target_host, force, reason, json_output } => {
-            run_maintenance(root, json_output, |r| maintenance::handoff(r, &target_host, force, &reason))
         }
         Command::Inspect { root, data_dir, db, conv_id, user_id, json_output } => {
             let resolved_data_dir = match (&db, data_dir) {
@@ -1405,7 +1148,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_args_accepts_serve_root_unported_and_maintenance_subcommands() {
+    fn parse_args_accepts_serve_root_and_maintenance_subcommands() {
         let default_serve = |root: Option<PathBuf>| Command::Serve {
             root,
             backend: None,
@@ -1442,24 +1185,25 @@ mod tests {
         );
         assert_eq!(
             parse_args(["pg-migrate", "--dsn", "postgresql://127.0.0.1/tofu", "--json"]),
-            Ok(Command::PgMigrate {
+            Ok(Command::PgMaintenance {
+                action: PgMaintenanceAction::Migrate,
                 dsn: Some("postgresql://127.0.0.1/tofu".into()),
                 dsn_file: None,
                 json_output: true,
             })
         );
         assert_eq!(
-            parse_args(["init-sqlite", "--db", "/tmp/p/data/tofu.db", "--json"]),
-            Ok(Command::InitSqlite { db: PathBuf::from("/tmp/p/data/tofu.db"), json_output: true })
+            parse_args(["pg-integrity-check", "--dsn-file", "/run/secrets/tofu/postgres-dsn"]),
+            Ok(Command::PgMaintenance {
+                action: PgMaintenanceAction::IntegrityCheck,
+                dsn: None,
+                dsn_file: Some(PathBuf::from("/run/secrets/tofu/postgres-dsn")),
+                json_output: false,
+            })
         );
         assert_eq!(
-            parse_args(["settle-source", "--db", "/tmp/p/data/tofu.db", "--execute", "--max-rows", "16", "--json"]),
-            Ok(Command::SettleSource {
-                db: PathBuf::from("/tmp/p/data/tofu.db"),
-                execute: true,
-                max_rows: 16,
-                json_output: true,
-            })
+            parse_args(["init-sqlite", "--db", "/tmp/p/data/tofu.db", "--json"]),
+            Ok(Command::InitSqlite { db: PathBuf::from("/tmp/p/data/tofu.db"), json_output: true })
         );
         assert_eq!(
             parse_args(["resolve-sqlite-authority", "--data-dir", "/tmp/p/data", "--json"]),
@@ -1471,7 +1215,6 @@ mod tests {
             })
         );
         assert!(parse_args(["--backend", "mysql"]).is_err());
-        assert_eq!(parse_args(["unported"]), Ok(Command::Unported));
         assert_eq!(
             parse_args(["status", "--root", "/tmp/p", "--json"]),
             Ok(Command::Status { root: Some(PathBuf::from("/tmp/p")), json_output: true })
@@ -1496,10 +1239,6 @@ mod tests {
                 backup: PathBuf::from("/tmp/p/data/backups/a.sqlite3"),
                 json_output: false,
             })
-        );
-        assert_eq!(
-            parse_args(["retire-fastpath", "--confirm", "--root=/tmp/p", "--json"]),
-            Ok(Command::RetireFastpath { root: Some(PathBuf::from("/tmp/p")), json_output: true })
         );
         assert_eq!(
             parse_args(["integration-status", "--root", "/tmp/p", "--user-id", "7", "--json"]),
@@ -1528,30 +1267,6 @@ mod tests {
             })
         );
 
-        assert_eq!(
-            parse_args(["cutover-check", "--root", "/tmp/p", "--json"]),
-            Ok(Command::CutoverCheck { root: Some(PathBuf::from("/tmp/p")), json_output: true })
-        );
-        assert_eq!(
-            parse_args([
-                "handoff",
-                "--target-host",
-                "host-b",
-                "--force",
-                "--reason",
-                "drill",
-                "--root",
-                "/tmp/p",
-                "--json"
-            ]),
-            Ok(Command::Handoff {
-                root: Some(PathBuf::from("/tmp/p")),
-                target_host: "host-b".into(),
-                force: true,
-                reason: "drill".into(),
-                json_output: true,
-            })
-        );
         assert_eq!(
             parse_args(["inspect", "--conv-id", "c-1", "--db", "/tmp/p/data/tofu.db", "--user-id", "3", "--json"]),
             Ok(Command::Inspect {
@@ -1614,11 +1329,9 @@ mod tests {
         assert!(parse_args(["--root"]).is_err());
         assert!(parse_args(["--root", ""]).is_err());
         assert!(parse_args(["unknown"]).is_err());
-        assert!(parse_args(["unported", "--root", "/tmp/x"]).is_err());
+        assert!(parse_args(["unported"]).is_err());
         assert!(parse_args(["restore", "--backup", "/tmp/x"]).is_err());
         assert!(parse_args(["restore", "--confirm"]).is_err());
-        assert!(parse_args(["retire-fastpath"]).is_err());
-        assert!(parse_args(["handoff"]).is_err());
         assert!(parse_args(["inspect", "--root", "/tmp/p"]).is_err());
         assert!(parse_args(["inspect", "--conv-id", "c-1", "--user-id", "0"]).is_err());
         assert!(parse_args(["deep-clean", "--root", "/tmp/p"]).is_err());

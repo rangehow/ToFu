@@ -34,6 +34,8 @@ it('normal report reopen already reuses exact Markdown projection, not dialog DO
       const before = { parses, sanitizations, renderCalls };
       expect(opener.open(item)).toBe(true);
       const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+      await vi.dynamicImportSettled();
+      expect(dialog.querySelector('details[data-tool-card="report_to_user"]')).not.toBeNull();
       outputs.push(dialog.innerHTML);
       observations.push({ parses: parses - before.parses, sanitizations: sanitizations - before.sanitizations,
         renderCalls: renderCalls - before.renderCalls });
@@ -45,10 +47,12 @@ it('normal report reopen already reuses exact Markdown projection, not dialog DO
     expect(observations.map(row => row.renderCalls)).toEqual([1, 1, 1]);
     expect(observations.map(row => row.parses)).toEqual([1, 0, 0]);
     expect(observations.slice(1).every(row => row.sanitizations === 0)).toBe(true);
-    opener.open({ ...item, summary: 'Changed **same report ID**.' });
+    expect(opener.open({ ...item, summary: 'Changed **same report ID**.' })).toBe(true);
+    const updatedDialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+    await vi.dynamicImportSettled();
+    expect(updatedDialog.textContent).toContain('Changed same report ID.');
     expect(parses).toBe(2);
-    expect(document.querySelector('dialog')!.textContent).toContain('Changed same report ID.');
-    expect(document.querySelector('dialog')!.textContent).not.toContain('Paragraph 159');
+    expect(updatedDialog.textContent).not.toContain('Paragraph 159');
     console.info('normal report opens', JSON.stringify(observations));
   } finally { document.querySelector<HTMLDialogElement>('dialog')?.close(); renderer.dispose(); }
 });

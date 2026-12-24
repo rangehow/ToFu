@@ -31,17 +31,23 @@ function priceAmount(value: unknown): number | null {
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
 
-/** Standard 3:1 input/output blended cost per million tokens. */
+/**
+ * Artificial Analysis 7:2:1 blended price per million tokens:
+ * 70% cache-hit input, 20% uncached input, 10% output — the definition AA
+ * uses on its official price charts. A Model without a published cache-hit
+ * price assumes no cache discount (cache-hit = input price).
+ */
 export function blendedModelCost(pricing: ModelPricing | null): number | null {
   if (!pricing) return null;
   const input = priceAmount(pricing.input);
   const output = priceAmount(pricing.output);
   if (input === null || output === null) return null;
+  const cacheHit = priceAmount(pricing.cache_read) ?? input;
   // An all-zero card is a scan placeholder for "price unknown", never an
   // official free tier: report it as unplottable so the chart lists the
   // Model under missing-price exclusions instead of a fake $0 frontier.
-  if (input <= 0 && output <= 0) return null;
-  return (3 * input + output) / 4;
+  if (input <= 0 && output <= 0 && cacheHit <= 0) return null;
+  return 0.7 * cacheHit + 0.2 * input + 0.1 * output;
 }
 
 /** Catalog Models carrying a published AA Intelligence Index score. */
@@ -49,7 +55,11 @@ export function countAaScoredModels(groups: readonly VendorGroup[]): number {
   let scored = 0;
   for (const group of groups) {
     for (const row of group.models) {
-      if (row.aa?.intelligence !== null && row.aa?.intelligence !== undefined) scored += 1;
+      const headline = row.aa?.intelligence !== null && row.aa?.intelligence !== undefined;
+      const variant = (row.aa?.variants ?? []).some(
+        (entry) => entry.intelligence !== null && entry.intelligence !== undefined,
+      );
+      if (headline || variant) scored += 1;
     }
   }
   return scored;
@@ -106,6 +116,22 @@ function compareRegistrations(left: ModelCatalogRow, right: ModelCatalogRow): nu
   return 0;
 }
 
+const PROVENANCE_RANK: Record<string, number> = {
+  official_catalog: 4,
+  owner_override: 3,
+  upstream_reported: 2,
+  unverified: 1,
+};
+
+function strongerProvenance(
+  left: ModelCatalogRow['metadataProvenance'],
+  right: ModelCatalogRow['metadataProvenance'],
+): ModelCatalogRow['metadataProvenance'] {
+  if (!left) return right;
+  if (!right) return left;
+  return (PROVENANCE_RANK[right] ?? 0) > (PROVENANCE_RANK[left] ?? 0) ? right : left;
+}
+
 /**
  * Collapse duplicate registrations of one semantic model into the canonical
  * row (bare id > clean id > priced > scored > shorter), filling facts the
@@ -122,6 +148,8 @@ function collapseRegistrations(rows: ModelCatalogRow[], kindOf: ModelKindResolve
     survivor.aa ??= twin.aa;
     survivor.speed ??= twin.speed;
     if (!survivor.contextWindow) survivor.contextWindow = twin.contextWindow;
+    if (!survivor.maxOutputTokens && twin.maxOutputTokens) survivor.maxOutputTokens = twin.maxOutputTokens;
+    survivor.metadataProvenance = strongerProvenance(survivor.metadataProvenance, twin.metadataProvenance);
     survivor.lifecycle ??= twin.lifecycle;
     survivor.capabilities = unique([...survivor.capabilities, ...twin.capabilities]);
   }
@@ -151,9 +179,9 @@ export function buildVendorGroups(
 
   const rows: ModelCatalogRow[] = [];
   for (const model of document.models) {
-    // Persisted drafts belong to admission and research, not the official
-    // registry. Legacy unmarked rows remain visible pending classification.
-    if (model.registration_state && model.registration_state !== 'ready') continue;
+    // Surface pending_metadata / pending_validation models with their
+    // informational badge; hide only explicitly disabled models.
+    if (model.registration_state === 'disabled') continue;
     const creator = creators.get(model.creator_id);
     const creatorLabel = creator?.name || model.creator_id;
     const vendor = detectVendor(model.creator_id, creatorLabel, model.model_id);
@@ -168,10 +196,13 @@ export function buildVendorGroups(
       capabilities,
       kind: kindOf(capabilities),
       contextWindow: Number(model.context_window) || 0,
+      maxOutputTokens: Number(model.max_output_tokens) > 0 ? Number(model.max_output_tokens) : null,
       inferenceProfile: model.inference_profile,
       registeredQualityRank: Number.isFinite(score) && score > 0 ? score : null,
       releaseDate: model.release_date ?? null,
       registrationState: model.registration_state, registrationIssues: model.registration_issues,
+      metadataProvenance: model.metadata_provenance
+        ?? (model.registration_state === 'ready' ? 'official_catalog' : undefined),
       aa: aaScores[`${model.creator_id}::${model.model_id}`] ?? null,
       speed: aaSpeeds[`${model.creator_id}::${model.model_id}`] ?? null,
       pricing: model.list_pricing ?? model.official_pricing ?? null,

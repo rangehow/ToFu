@@ -166,6 +166,12 @@ async function processImageFile(file) {
   return runtimeScope.processImageFile?.(file);
 }
 
+async function _ensureOwnedImageAttachment(image, signal) {
+  if (image.attachmentId) return { kind: 'image', attachmentId: image.attachmentId };
+  await _ensureUploadRuntime();
+  return runtimeScope._ensureOwnedImageAttachment(image, signal);
+}
+
 async function openVideoUrl(url) {
   await _ensureUploadRuntime();
   return runtimeScope.openVideoUrl?.(url);
@@ -193,3 +199,34 @@ runtimeScope._vlmParseEntry = async function (...args) {
   await _ensureUploadRuntime();
   return runtimeScope._vlmParseEntry?.(...args);
 };
+
+async function previewPendingImage(i) {
+  await _ensureUploadRuntime();
+  return runtimeScope.previewPendingImage?.(i);
+}
+
+async function previewPendingPdfText(i) {
+  await _ensureUploadRuntime();
+  return runtimeScope.previewPendingPdfText?.(i);
+}
+
+function openImagePreview(src) {
+  if (!src) return;
+  if (_uploadLoaded && typeof runtimeScope.openImagePreview === 'function') {
+    return runtimeScope.openImagePreview(src);
+  }
+  void _ensureUploadRuntime().then(() => runtimeScope.openImagePreview?.(src));
+}
+
+function openTextPreview(title, meta, text) {
+  if (_uploadLoaded && typeof runtimeScope.openTextPreview === 'function') {
+    return runtimeScope.openTextPreview(title, meta, text);
+  }
+  void _ensureUploadRuntime().then(() => runtimeScope.openTextPreview?.(title, meta, text));
+}
+
+function closePreview() {
+  if (_uploadLoaded && typeof runtimeScope.closePreview === 'function') {
+    return runtimeScope.closePreview();
+  }
+}

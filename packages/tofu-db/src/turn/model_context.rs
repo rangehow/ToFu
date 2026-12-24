@@ -94,7 +94,7 @@ impl ContinuePlanRequest {
         {
             return Err(typed_conflict(TurnConflictKind::ProjectionStale));
         }
-        let (id, current) =
+        let (id, current, _) =
             attempt_source(database, transaction, public, self.projection_revision)?;
         let status = current
             .as_ref()
@@ -508,27 +508,33 @@ impl<'a> Page<'a> {
             None
         };
         let eligible = self.turns.iter().all(|row| row.media_free);
-        let mut result = json!({
-            "supported": true, "covered": covered,
-            "nextTurnId": next_turn_id,
-            "continuationStatus": continuation_status,
-            "historyProof": {"version": 2, "count": proof_count, "digest": digest},
-            "proofEligible": eligible,
-        });
+        let mut result = Map::new();
+        result.insert("supported".to_owned(), Value::Bool(true));
+        result.insert("covered".to_owned(), Value::from(covered));
+        result.insert("nextTurnId".to_owned(), Value::from(next_turn_id));
+        result.insert(
+            "continuationStatus".to_owned(),
+            Value::from(continuation_status),
+        );
+        result.insert(
+            "historyProof".to_owned(),
+            json!({"version": 2, "count": proof_count, "digest": digest}),
+        );
+        result.insert("proofEligible".to_owned(), Value::Bool(eligible));
         // Move the private continuation; json! would clone a borrowed one.
-        result["continuation"] = continuation.unwrap_or(Value::Null);
+        result.insert(
+            "continuation".to_owned(),
+            continuation.unwrap_or(Value::Null),
+        );
         if let Some(mut plan) = continue_plan {
             if let Some(inputs) = plan
                 .as_object_mut()
                 .and_then(|obj| obj.remove("continueSelectionInputs"))
             {
-                result["continueSelectionInputs"] = inputs;
+                result.insert("continueSelectionInputs".to_owned(), inputs);
             }
-            result["continuePlan"] = plan;
+            result.insert("continuePlan".to_owned(), plan);
         }
-        let Value::Object(result) = result else {
-            unreachable!("json! object literal")
-        };
         // Rows were encoded once when selected; `turns` sorts last, so the
         // response is the encoder's own output without encoding them again.
         let rows = self.turns.into_iter().map(|row| row.encoded).collect();

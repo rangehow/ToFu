@@ -21,7 +21,7 @@ function _warnModelCapsMissing() {
 if (typeof window !== 'undefined') runtimeScope._warnModelCapsMissing = _warnModelCapsMissing;
 
 // Everyday chat capabilities; aliases air/pro/studio normalize to chat.
-// Keep this wire-default table in parity with lib/tasks_pkg/chat_mode.py.
+// Keep this wire-default table in parity with packages/tofu-tasks/src.
 const _CHAT_MODE_DEFAULTS = {
   chat: {
     searchMode: 'multi',
@@ -215,14 +215,16 @@ if (typeof window !== 'undefined') runtimeScope._deriveChatModeFromFlags = _deri
  * search and popup resources belong to one typed owner; persistence stays here. */
 let _modelPickerUi = null;
 let _extRuntimes = [];
-let _extWarmed = false;
+const _extWarmedSubs = new Set();
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
-  _modelPickerUi = createModelPicker({
+  _modelPickerUi = createLazyModelPicker({
     window, document, list,
     selection: () => ({
       modelId: config.model || serverModel,
-      preferredProviderId: config.preferredProviderId || '',
+      preferredProviderId: config._modelIsProvisional
+        ? (typeof serverProvider !== 'undefined' ? serverProvider : '')
+        : (config.preferredProviderId || ''),
       modelRef: config.modelRef,
       externalRuntime: config.externalRuntime || null,
     }),
@@ -245,13 +247,54 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
     },
     icon: (brand, size) => typeof _brandSvg === 'function' ? _brandSvg(brand, size) : '', text: t,
     select: model => (model.external_runtime || model.routing_v2) ? selectModelRoute(model) : selectModel(model.model_id),
-    openSettings: () => { if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings(); if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('preset'); },
+    restartRuntime: () => { runtimeScope.restartServer?.(); },
+    isCoordinatorConversation: () => {
+      const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
+      const id = conv?.id || '';
+      return Boolean(id && (runtimeScope.isCoordinatorConversation?.(id) || conv?._coordinatorSource || String(id).startsWith('coordinator-')));
+    },
+    openSettings: target => {
+      if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings();
+      if (typeof runtimeScope.switchSettingsTab === 'function') {
+        runtimeScope.switchSettingsTab(target === 'providers' ? 'api' : 'preset');
+      }
+    },
   });
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => _modelPickerUi?.destroy());
   return _modelPickerUi;
 }
 function _modelRoutingDropdownModels(doc) {
-  return (doc ? projectModelPickerCatalog(doc, _reasoningControls) : []).concat(projectExternalRuntimeCatalog(_extRuntimes));
+  const covered = new Set((doc?.providers || []).map(p => p.provider_id));
+  return (doc ? projectModelPickerCatalog(doc, _reasoningControls, _modelPickerHealth) : [])
+    .concat(projectExternalRuntimeCatalog(_extRuntimes, covered));
+}
+let _modelPickerHealth = null;
+let _modelPickerHealthDigest = '';
+let _modelPickerHealthInFlight = null;
+function _refreshModelPickerHealth() {
+  if (_modelPickerHealthInFlight || !Api?.dispatch?.modelHealth) return;
+  _modelPickerHealthInFlight = Promise.resolve(Api.dispatch.modelHealth())
+    .then(resp => {
+      if (!resp || typeof resp !== 'object') return;
+      const digest = JSON.stringify(resp);
+      if (digest === _modelPickerHealthDigest) return;
+      _modelPickerHealthDigest = digest;
+      _modelPickerHealth = resp;
+      if (_modelPickerLastRouting) {
+        _populateModelDropdown(_modelRoutingDropdownModels(_modelPickerLastRouting), true);
+      }
+    })
+    .catch(() => {})
+    .finally(() => { _modelPickerHealthInFlight = null; });
+}
+function _routingDeferredByWorld() {
+  if (typeof _worldHidesClassicChrome !== 'function' || !_worldHidesClassicChrome()) return false;
+  return !(typeof location === 'object' && typeof location.search === 'string'
+    && new URLSearchParams(location.search).get('setup') === '1');
+}
+function _refreshExtRouting() {
+  if (_routingDeferredByWorld() && !_modelPickerLastRouting) return;
+  Api?.modelRouting?.get?.({ timeout: 15000 }).then(r => { if (r) _adoptModelRoutingResponse(r); }).catch(() => {});
 }
 function _setExtRuntime(entry) {
   if (!entry?.subscription) return;
@@ -260,9 +303,10 @@ function _setExtRuntime(entry) {
   const rows = _modelRoutingDropdownModels(_modelPickerLastRouting);
   _populateModelDropdown(rows, Boolean(_modelPickerLastRouting || rows.length));
   _applyModelUI(config._modelIsProvisional ? null : config.model);
+  if (entry.connected && entry.models?.length) _refreshExtRouting();
 }
 if (typeof window !== 'undefined') {
-  const onExt = e => e?.detail?.subscription ? _setExtRuntime(e.detail) : _refreshServerConfigAfterSave?.();
+  const onExt = () => { _refreshServerConfigAfterSave?.(); _refreshExtRouting(); };
   window.addEventListener('tofu:ext-models', onExt);
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => window.removeEventListener('tofu:ext-models', onExt));
 }
@@ -276,7 +320,10 @@ function _populateModelDropdown(models, authoritative = true) {
   if (!dropdown || !Array.isArray(models)) return;
   _registeredModels = models;
   if (authoritative) _registeredModelsLoaded = true;
-  _getModelPickerUi(dropdown).populate(models);
+  _getModelPickerUi(dropdown).populate(models, {
+    loading: !authoritative,
+    routingDocument: _modelPickerLastRouting,
+  });
   if (typeof _applyImageGenAvailability === 'function') _applyImageGenAvailability();
 }
 
@@ -313,6 +360,7 @@ function _adoptModelRoutingResponse(response) {
 }
 let _modelPickerLastRouting = null;
 let _configuredFallbackModelId = '';
+let _configuredFallbackProviderId = '';
 function _registeredFallbackRoute(conversationId) {
   const conv = typeof conversations !== 'undefined'
     ? conversations.find(item => item?.id === conversationId) : null;
@@ -321,15 +369,25 @@ function _registeredFallbackRoute(conversationId) {
   const row = _registeredModels.find(model => model.model_id === _configuredFallbackModelId);
   if (!row || (typeof runtimeScope.isChatModel === 'function'
       && !runtimeScope.isChatModel(row))) return null;
+  const preferredId = _configuredFallbackProviderId || row.provider_id || '';
+  const preferredOption = preferredId && Array.isArray(row.provider_options)
+    ? row.provider_options.find(opt => opt.provider_id === preferredId) : null;
+  const preferredName = preferredOption?.provider_name || row.provider_name || '';
   return {
     model: row.model_id,
-    ...(row.provider_id ? { providerId: row.provider_id } : {}),
-    ...(row.provider_name ? { providerName: row.provider_name } : {}),
+    ...(preferredId ? { providerId: preferredId } : {}),
+    ...(preferredName ? { providerName: preferredName } : {}),
   };
 }
 const _modelPickerStartup = createModelPickerStartup({
   loadConfig: signal => Api.serverConfig.get({ signal, timeout: 15000 }),
-  loadRouting: signal => Api.modelRouting.get({ signal, timeout: 15000 }),
+  loadRouting: signal => {
+    const pending = Api.modelRouting.get({ signal, timeout: 15000 });
+    if (!_modelPickerLastRouting) {
+      runtimeScope._initialModelRoutingPromise = Promise.resolve(pending).catch(() => {});
+    }
+    return pending;
+  },
   routingRevision: response => response?.revision ?? response?.model_routing?.revision,
   onBootReady: callback => {
     window.addEventListener('tofu:boot-ready', callback);
@@ -340,6 +398,43 @@ const _modelPickerStartup = createModelPickerStartup({
   onActivityChange: callback => {
     document.addEventListener('visibilitychange', callback);
     return () => document.removeEventListener('visibilitychange', callback);
+  },
+  isRoutingActive: () => !_routingDeferredByWorld(),
+  onRoutingActivityChange: callback => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
+    let lastActive = !_routingDeferredByWorld();
+    const notify = () => {
+      const nextActive = !_routingDeferredByWorld();
+      if (nextActive === lastActive) return;
+      lastActive = nextActive;
+      callback();
+    };
+    window.addEventListener('hashchange', notify);
+    window.addEventListener('popstate', notify);
+    let observer = null;
+    if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(notify);
+      if (document.body) {
+        observer.observe(document.body, {
+          attributes: true,
+          attributeFilter: ['data-workspace', 'data-conversation-dock'],
+        });
+      }
+      if (document.documentElement) {
+        observer.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-landing'],
+        });
+      }
+    }
+    return () => {
+      window.removeEventListener('hashchange', notify);
+      window.removeEventListener('popstate', notify);
+      if (observer) {
+        try { observer.disconnect(); } catch (_) { /* ignore */ }
+        observer = null;
+      }
+    };
   },
   probeBootReady: async () => {
     const boot = await Api.get('/api/v4/boot', { onError: 'throw', timeout: 5000 });
@@ -369,13 +464,17 @@ const _modelPickerStartup = createModelPickerStartup({
       runtimeScope._loadIgModels?.();
       const cfgDefault = data.model_defaults?.default_model;
       if (cfgDefault) serverModel = cfgDefault;
+      if (typeof serverProvider !== 'undefined') serverProvider = String(data.model_defaults?.default_provider_id || '').trim();
       _configuredFallbackModelId = String(data.model_defaults?.fallback_model || '').trim();
+      _configuredFallbackProviderId = String(data.model_defaults?.fallback_provider_id || '').trim();
       if (Array.isArray(data.external_runtimes)) {
         _extRuntimes = data.external_runtimes;
-        const p = !_extWarmed && _extRuntimes.find(e => e?.subscription === 'antigravity' && e.connected && e.refreshing && !e.models?.length);
-        if (p && Api?.oauth?.antigravityStatus) {
-          _extWarmed = true;
-          Api.oauth.antigravityStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...p, refreshing: false, models: r.models })).catch(() => {});
+        for (const [sub, fn] of [['antigravity', Api?.oauth?.antigravityStatus], ['opencode', Api?.oauth?.opencodeStatus]]) {
+          const item = !_extWarmedSubs.has(sub) && _extRuntimes.find(e => e?.subscription === sub && e.connected && e.availability !== 'no_route' && e.refreshing && !e.models?.length);
+          if (item && fn) {
+            _extWarmedSubs.add(sub);
+            fn({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...item, refreshing: false, models: r.models })).catch(() => {});
+          }
         }
       }
       const _configModels = _modelRoutingDropdownModels(_modelPickerLastRouting);
@@ -391,21 +490,14 @@ const _modelPickerStartup = createModelPickerStartup({
         if (!routingDocument) throw new Error('Model routing unavailable');
         _modelPickerLastRouting = routingDocument;
         // Accepted routing is a wake hint; the audio API owns callability.
-        void audioCapabilities.routingAccepted(routingResponse.revision ?? routingDocument.revision);
+        runtimeScope._audioCapabilitiesRoutingAccepted?.(routingResponse.revision ?? routingDocument.revision);
         _reasoningControls = Array.isArray(routingResponse?.reasoning_controls)
           ? routingResponse.reasoning_controls : undefined;
         const v2Models = _modelRoutingDropdownModels(
           routingDocument);
         /* A successful empty authority is authoritative too: never fabricate
          * a selectable model from the provisional server default. */
-        _populateModelDropdown(v2Models);
-        if (!v2Models.length) {
-          const row = document.querySelector('#presetDropdownList .ps-dd-loading');
-          if (row) {
-            row.dataset.i18n = 'toolbar.noModelsAvailable';
-            row.textContent = t('toolbar.noModelsAvailable');
-          }
-        }
+        _populateModelDropdown(v2Models, true);
         if (v2Models.length) {
           const selectedRef = config.modelRef;
           const selected = v2Models.find(row => {
@@ -428,30 +520,30 @@ const _modelPickerStartup = createModelPickerStartup({
         }
         _applyModelUI(config._modelIsProvisional ? null : config.model);
         _maybeAutoOpenSettings(routingDocument);
+        _refreshModelPickerHealth();
   },
   showFailure: error => {
     console.warn('[model picker] owner catalog load failed:', error?.message || error);
     /* Never turn a transport failure into a fake one-model authority. */
     const dropdown = document.getElementById('presetDropdownList');
     if (dropdown) {
-      if (_modelPickerLastRouting && ![401, 403].includes(error?.status)) {
+      const keepCatalog = Boolean(_modelPickerLastRouting && ![401, 403].includes(error?.status));
+      if (keepCatalog) {
         _populateModelDropdown(_modelRoutingDropdownModels(_modelPickerLastRouting));
       } else {
         _modelPickerLastRouting = null;
         _registeredModels = [];
-        dropdown.innerHTML = '';
       }
-      dropdown.querySelectorAll('.ps-dd-loading').forEach(row => row.remove());
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.className = 'ps-dd-loading';
-      retry.dataset.i18n = 'toolbar.retryLoadingModels';
-      retry.textContent = t('toolbar.retryLoadingModels');
-      retry.addEventListener('click', () => {
-        if (!_modelPickerLastRouting) _populateModelDropdown([], false);
-        void _modelPickerStartup.load();
-      }, { once: true });
-      dropdown.appendChild(retry);
+      _getModelPickerUi(dropdown).showFailure({
+        keepCatalog,
+        label: t('toolbar.retryLoadingModels'),
+        onRetry: () => {
+          if (!_modelPickerLastRouting) _populateModelDropdown([], false);
+          void (_routingDeferredByWorld()
+            ? _modelPickerStartup.ensureRouting()
+            : _modelPickerStartup.load());
+        },
+      });
     }
     void loadFeatureFlags();
   },
@@ -464,7 +556,7 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   const fromBootstrap = params.get('setup') === '1';
   const accesses = modelRoutingDocument?.provider_accesses || [];
   const credentials = modelRoutingDocument?.credentials || [];
-  const noKeys = !_extRuntimes.some(e => e?.connected)
+  const noKeys = !_extRuntimes.some(e => e?.connected && e.availability !== 'no_route')
     && (!accesses.some(a => a.enabled) || !credentials.some(c => c.enabled));
 
   if (fromBootstrap || noKeys) {
@@ -508,7 +600,11 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   }
 }
 
-function togglePresetDropdown(event) { _getModelPickerUi().toggle(event); }
+function togglePresetDropdown(event) {
+  void _modelPickerStartup.ensureRouting();
+  _refreshModelPickerHealth();
+  _getModelPickerUi().toggle(event);
+}
 function _commitSelectedModel(modelId, logLine) {
   _applyModelUI(modelId);
   _refreshModelPickerSelection();
@@ -580,15 +676,17 @@ function toggleAutoTranslate() {
   captureActiveConversationSettings();
   toolCardPresentation.refresh();
   debugLog(`Auto-Translate: ${autoTranslate ? "ON" : "OFF"}`, "success");
-  if (autoTranslate && !localStorage.getItem("claude_translate_hint_shown")) {
-    localStorage.setItem("claude_translate_hint_shown", "1");
+  let translateHintShown = null;
+  try { translateHintShown = localStorage.getItem("claude_translate_hint_shown"); } catch (_) {}
+  if (autoTranslate && !translateHintShown) {
+    try { localStorage.setItem("claude_translate_hint_shown", "1"); } catch (_) {}
     showToast("", "Translation Tip", "Select text and press Ctrl+J to wrap it in &lt;notranslate&gt; — that part won't be translated.", 8000);
   }
 }
 function _applyAutoTranslateUI(enabled) {
   if (enabled !== undefined) {
     autoTranslate = !!enabled;
-    localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate));
+    try { localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate)); } catch (_) {}
   }
   document.getElementById("translateToggle")?.classList.toggle("active", autoTranslate);
   const badge = document.getElementById("translateBadge");
@@ -613,9 +711,45 @@ function toggleSubmenu(id) {
     if (tr) { tr.classList.add("open"); tr.setAttribute('aria-expanded', 'true'); }
   }
 }
-document.addEventListener("click", e => { if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus(); });
+document.addEventListener("click", e => {
+  if (!(e.target instanceof Element)) return;
+  if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus();
+});
+
+// Remove this adapter with retained composer actions. The typed control owns
+// consent and the settings PATCH, while the catalog owns the selected shell.
+const desktopControl = createDesktopControl({
+  document, current: () => getActiveConv(), t: (key) => t(key),
+  checkpoint: () => _projectConversationNavigation.checkpoint(),
+  eligible: () => !isBootSendBlocked() && !imageGenMode && !activeFlow
+    && resolveAgentMode(planMode, autopilotEnabled, delegateMode) === 'standard'
+    && !runtimeScope.isCoordinatorConversation?.(activeConvId)
+    && !(_agentInteractionChangeBlocked() || (activeConvId && !getActiveConv()))
+    && !_composerSubmissionGate.isPending(activeConvId || _NEW_CONVERSATION_SUBMISSION_LANE),
+  confirm: () => showConfirm(t('toolbar.desktopConfirm'), { okText: t('toolbar.desktopAllow') }),
+  create: () => Api.conversations.createEmptyChat(),
+  adopt: (id) => {
+    const conv = getConvById(id) || _newCatalogShell({ id, title: 'New Chat' });
+    Object.assign(conv, _conversationProjectController.captureDraftIdentity());
+    if (!getConvById(id)) conversations.unshift(conv);
+    activeConvId = id;
+    try { sessionStorage.setItem('tofu_activeConvId', id); } catch (_) {}
+    captureActiveConversationSettings();
+    renderConversationList();
+    return conv;
+  },
+  patch: (id, updates) => Api.conversations.patchSettings(id, updates),
+  warn: () => showToast(t('toolbar.desktopFailed'), 'error'),
+  changed: () => updateSubmenuCounts(),
+});
+function toggleDesktopControl() {
+  _closeToolbarSubmenus();
+  closeMobileSheet();
+  return desktopControl.toggle();
+}
 
 function updateSubmenuCounts() {
+  desktopControl.paint();
   /* Track whether any count pill's VISIBILITY flipped (display:none ↔
    * inline-block).  That pill is the only thing here that changes the
    * toolbar's natural content width — when it appears, the box must be
@@ -640,7 +774,7 @@ function updateSubmenuCounts() {
   // (Scheduler, Swarm and Browser are default tools — no toggles — so they
   // don't count.)
   const extrasCount = (autoTranslate ? 1 : 0) + (humanGuidanceEnabled ? 1 : 0)
-    + (imageGenEnabled ? 1 : 0);
+    + (imageGenEnabled ? 1 : 0) + (desktopControl.granted(getActiveConv()) ? 1 : 0);
   _setCount(document.getElementById("submenuExtrasCount"), extrasCount);
   const extrasTrigger = document.querySelector("#submenuExtras .submenu-trigger");
   if (extrasTrigger) extrasTrigger.classList.toggle("has-active", extrasCount > 0);
@@ -659,17 +793,25 @@ function _hasImageGenModel() {
   const models = (typeof _registeredModels !== 'undefined' && _registeredModels) || [];
   for (const m of models) {
     const caps = (m && m.capabilities) || [];
-    for (let i = 0; i < caps.length; i++) if (caps[i] === 'image_gen') return true;
+    for (let i = 0; i < caps.length; i++) {
+      if (caps[i] === 'image_gen' || caps[i] === 'video_gen'
+          || caps[i] === 'music_gen' || caps[i] === 'speech_gen') {
+        return true;
+      }
+    }
   }
   return false;
 }
 if (typeof window !== 'undefined') runtimeScope._hasImageGenModel = _hasImageGenModel;
 
 function _applyImageGenAvailability() {
-  const models = (typeof _registeredModels !== 'undefined' && _registeredModels) || [];
   if (!_registeredModelsLoaded) return;
   const ok = _hasImageGenModel();
-  const ids = ['imageGenToggle', 'imageGenModeBtn', 'mobileImageGenToggle', 'mobileImageGenModeBtn'];
+  // Keep #imageGenModeBtn & #mobileImageGenModeBtn (first-class 4-modality
+  // Creation Studio entry) always visible — Creation Studio renders the Asset
+  // Gallery and a 1-click subscription unlock CTA when no media route is bound.
+  // Only hide the agent-chat image-tool toggle when no media model exists.
+  const ids = ['imageGenToggle', 'mobileImageGenToggle'];
   for (const id of ids) {
     const el = document.getElementById(id);
     if (el) el.style.display = ok ? '' : 'none';
@@ -810,8 +952,9 @@ function _applyFlowUI(flowVal) {
 }
 
 function _reconcileActiveFlowCatalog(custom) {
-  if (typeof reconcileOrchestrationFlowSelection !== 'function') return false;
-  const next = reconcileOrchestrationFlowSelection(activeFlow, custom, true);
+  const picker = _loadedOrchestrationFlowPicker;
+  if (!picker || typeof picker.reconcileOrchestrationFlowSelection !== 'function') return false;
+  const next = picker.reconcileOrchestrationFlowSelection(activeFlow, custom, true);
   if (next === activeFlow) return false;
   _applyFlowUI(next);
   const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
@@ -829,10 +972,15 @@ function _reconcileActiveFlowCatalog(custom) {
 }
 
 function _flowDisplayName(flowVal) {
-  return typeof orchestrationFlowPickerDisplayName === 'function'
-    ? orchestrationFlowPickerDisplayName(
-      flowVal, _flowCatalogSnapshot(), t)
-    : String(flowVal || '');
+  const picker = _loadedOrchestrationFlowPicker;
+  if (picker && typeof picker.orchestrationFlowPickerDisplayName === 'function') {
+    return picker.orchestrationFlowPickerDisplayName(
+      flowVal, _flowCatalogSnapshot(), t);
+  }
+  if (flowVal) {
+    void _ensureOrchestrationFlowPicker().then(() => _syncActiveFlowLabel()).catch(() => {});
+  }
+  return String(flowVal || '');
 }
 
 function _syncActiveFlowLabel() {
@@ -936,15 +1084,12 @@ let _flowMenuRenderGeneration = 0;
 function openOrchestrationFromAgentMode() {
   _closeAgentModeMenu();
   if (typeof closeMobileSheet === 'function') closeMobileSheet();
-  /* The Studio stylesheet lives in the lazy features/orchestration chunk.
-   * Only the feature-bridge stub on runtimeScope loads that chunk; calling
-   * the lexical openOrchestration directly mounts the shell unstyled. */
-  const lexical = typeof openOrchestration === 'function' ? openOrchestration : null;
-  const routed = (typeof runtimeScope !== 'undefined'
-      && typeof runtimeScope.openOrchestration === 'function'
-      && runtimeScope.openOrchestration !== lexical)
+  /* The Studio stylesheet lives in the lazy features/orchestration chunk;
+   * route through the feature-bridge stub on runtimeScope so it loads styled. */
+  const routed = typeof runtimeScope !== 'undefined'
+    && typeof runtimeScope.openOrchestration === 'function'
     ? runtimeScope.openOrchestration
-    : lexical;
+    : null;
   if (!routed) return false;
   routed();
   return true;
@@ -952,7 +1097,8 @@ function openOrchestrationFromAgentMode() {
 
 function _renderFlowMenu(custom) {
   const list = document.getElementById("flowMenuList");
-  if (!list || typeof projectOrchestrationFlowPickerItems !== 'function') {
+  const picker = _loadedOrchestrationFlowPicker;
+  if (!list || !picker || typeof picker.projectOrchestrationFlowPickerItems !== 'function') {
     return false;
   }
   const focused = list.contains(document.activeElement)
@@ -960,22 +1106,22 @@ function _renderFlowMenu(custom) {
   const catalog = typeof _orchestrationFlowCatalog !== 'undefined'
     ? _orchestrationFlowCatalog : null;
   let catalogNoticeVisible = false;
-  if (typeof renderOrchestrationFlowCatalogNotice === 'function') {
-    catalogNoticeVisible = renderOrchestrationFlowCatalogNotice(
+  if (typeof picker.renderOrchestrationFlowCatalogNotice === 'function') {
+    catalogNoticeVisible = picker.renderOrchestrationFlowCatalogNotice(
       document.getElementById('flowMenuStatus'), catalog, t);
   }
-  const items = projectOrchestrationFlowPickerItems(custom, t, {
+  const items = picker.projectOrchestrationFlowPickerItems(custom, t, {
     includeNone: false, includeBuiltins: false,
   });
   list.innerHTML = items.length ? items.map(it => {
     const sel = it.flow === activeFlow;
     const on = sel ? 'true' : 'false';
-    return `<button type="button" class="flow-menu-item${sel ? ' selected' : ''}" role="radio" aria-checked="${on}" aria-selected="${on}" data-flow="${escapeHtml(it.flow)}"><span class="flow-menu-icon">${orchestrationFlowPickerIcon(it.flow)}</span><span class="flow-menu-text"><span class="flow-menu-name">${escapeHtml(it.name)}</span><span class="flow-menu-desc">${escapeHtml(it.desc)}</span></span><span class="flow-menu-check">✓</span></button>`;
+    return `<button type="button" class="flow-menu-item${sel ? ' selected' : ''}" role="radio" aria-checked="${on}" aria-selected="${on}" data-flow="${escapeHtml(it.flow)}"><span class="flow-menu-icon">${picker.orchestrationFlowPickerIcon(it.flow)}</span><span class="flow-menu-text"><span class="flow-menu-name">${escapeHtml(it.name)}</span><span class="flow-menu-desc">${escapeHtml(it.desc)}</span></span><span class="flow-menu-check">✓</span></button>`;
   }).join('') : (catalogNoticeVisible ? ''
     : `<div class="agent-workflow-empty">${escapeHtml(t('toolbar.noSavedWorkflows'))}</div>`);
-  if (typeof wireOrchestrationFlowPicker === 'function') {
+  if (typeof picker.wireOrchestrationFlowPicker === 'function') {
     const focusTrigger = () => document.getElementById('agentModeToggle')?.focus();
-    wireOrchestrationFlowPicker(list, {
+    picker.wireOrchestrationFlowPicker(list, {
       onSelect(flow) { setActiveFlow(flow); focusTrigger(); },
       onEscape() { if (_closeAgentModeMenu()) focusTrigger(); },
     });
@@ -993,9 +1139,9 @@ function _renderFlowMenu(custom) {
 async function _populateFlowMenu() {
   const list = document.getElementById("flowMenuList");
   if (!list) return;
-  // One shared catalogue owns custom-workflow transport, projection,
-  // freshness and failure fallback for desktop and mobile.
   const owner = ++_flowMenuRenderGeneration;
+  await _ensureOrchestrationFlowPicker();
+  if (owner !== _flowMenuRenderGeneration) return false;
   const catalog = typeof _orchestrationFlowCatalog !== 'undefined'
       && _orchestrationFlowCatalog ? _orchestrationFlowCatalog : null;
   const request = catalog ? catalog.load() : Promise.resolve([]);

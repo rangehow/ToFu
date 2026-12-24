@@ -1,0 +1,26 @@
+[package]
+name = "tofu-trading"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Native historical trading simulation and reporting"
+publish = false
+
+[dependencies]
+hex.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+tofu-contracts = { path = "../../packages/tofu-contracts", default-features = false }
+tofu-storage-client = { path = "../../packages/tofu-storage-client" }
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tofu-db = { path = "../../packages/tofu-db" }
+tofu-sql-authority = { path = "../../packages/tofu-sql-authority" }
+
+[lints]
+workspace = true

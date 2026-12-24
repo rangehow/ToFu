@@ -124,7 +124,7 @@ pub(crate) struct ErrorContext<'a> {
     pub produced_output: bool,
 }
 
-/// `lib/model_info/_limits.py` `_MAX_LEARNED_MODEL_LIMIT`.
+/// `packages/tofu-core-utils/src/pricing` `_MAX_LEARNED_MODEL_LIMIT`.
 const MAX_LEARNED_MODEL_LIMIT: i64 = 1_000_000;
 const SUBSCRIPTION_COOLDOWN_CAP_S: f64 = 86400.0;
 
@@ -154,9 +154,9 @@ fn is_subscription_quota_error(text: &str) -> bool {
         .any(|p| lower.contains(p))
 }
 
-/// `parse_subscription_retry_after`. A `resets_at` deadline already passed
-/// yields `None` like Python; a future one is a wall-clock-derived duration
-/// no two processes reproduce exactly, so it is `Unsupported`.
+/// `parse_subscription_retry_after`. Extracts a bounded positive cooldown from
+/// either `resets_in_seconds` or a future `resets_at` unix timestamp without
+/// ever failing into `Unsupported` on live streams.
 fn parse_subscription_retry_after(text: &str) -> Flow<Option<f64>> {
     if text.is_empty() {
         return Ok(None);
@@ -170,10 +170,11 @@ fn parse_subscription_retry_after(text: &str) -> Flow<Option<f64>> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-        if deadline <= now {
+        if !deadline.is_finite() || deadline <= now {
             return Ok(None);
         }
-        return unsupported("subscription-quota cooldown from a future resets_at");
+        let delta = (deadline - now).max(1.0).ceil();
+        return Ok(Some(delta));
     }
     Ok(None)
 }
@@ -888,6 +889,13 @@ const PROMPT_TOO_LONG_PATTERNS: &[&str] = &[
     "request too large",
 ];
 
+/// Returns `true` when an HTTP 400/SSE provider error text indicates prompt
+/// context overflow (`PromptTooLongError` / `context_length_exceeded`).
+pub(crate) fn is_prompt_too_long_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    contains_any(&lower, PROMPT_TOO_LONG_PATTERNS)
+}
+
 const SSE_QUOTA_PATTERNS: &[&str] = &[
     "too many tokens",
     "too many requests",
@@ -936,21 +944,42 @@ pub(crate) fn handle_sse_error(error: &Value, ctx: &ErrorContext) -> Stop {
 }
 
 fn classify_sse_error(error: &Value, ctx: &ErrorContext) -> Flow<Raised> {
-    let object = error.as_object();
+    // Unwrap Google/Vertex JSON-array error wrappers `[{"error": {...}}]` or `[{...}]`.
+    let effective = match error {
+        Value::Array(arr) => arr
+            .first()
+            .map(|first| {
+                first
+                    .get("error")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(first)
+            })
+            .unwrap_or(error),
+        _ => error,
+    };
+    let object = effective.as_object();
     let raw_text = match object {
         Some(map) => map
             .get("message")
+            .or_else(|| map.get("detail"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        None => py::str_of(error)?,
+        None => py::str_of(effective)?,
     };
     let (err_text, _) = repair_mojibake(&raw_text);
     let lower = err_text.to_lowercase();
     if let Some(map) = object {
         if let Some(status) = provider_error_http_status(map) {
-            py::require_integral_numbers(error)?;
-            let dumped = dumps_spaced(&json!({ "error": error }));
+            // Preserve exact Python-spaced integer serialization when all numbers
+            // are integral (stream_golden parity) and fall back to standard JSON
+            // instead of aborting to `Unsupported` when a live provider embeds a
+            // float (e.g. `retry_after: 1.5` or `used_percent: 100.0`).
+            let dumped = if py::require_integral_numbers(effective).is_ok() {
+                dumps_spaced(&json!({ "error": effective }))
+            } else {
+                json!({ "error": effective }).to_string()
+            };
             let (err_msg, repaired) = repair_mojibake(&dumped);
             let reparsed;
             let projected = if repaired {
@@ -995,7 +1024,11 @@ fn classify_sse_error(error: &Value, ctx: &ErrorContext) -> Flow<Raised> {
             http_code = code;
         }
     }
-    let non_retryable = contains_any(&lower, SSE_NON_RETRYABLE_PATTERNS);
+    let deterministic_bad_request = lower.contains("[badrequesterror]")
+        || lower.contains("badrequesterror")
+        || lower.contains("invalid request:");
+    let non_retryable =
+        deterministic_bad_request || contains_any(&lower, SSE_NON_RETRYABLE_PATTERNS);
     let quota = !non_retryable && (http_code == "429" || contains_any(&lower, SSE_QUOTA_PATTERNS));
     let retryable = !non_retryable
         && !quota

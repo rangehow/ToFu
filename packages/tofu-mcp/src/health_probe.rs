@@ -1,4 +1,4 @@
-//! The credential health-probe contract (`lib/mcp/health_probe.py`, the
+//! The credential health-probe contract (`packages/tofu-mcp/src`, the
 //! Python oracle): `validate_health_probe` normalizes a server's declared
 //! `health_probe` and `classify_probe_result` turns a probe's result text into
 //! `ok`/`expired`. Both are pure; the bridge (`bridge/credentials.rs`) runs the

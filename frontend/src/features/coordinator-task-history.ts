@@ -54,6 +54,15 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, 
   return element;
 }
 
+/** The row's text-only fields keep their text nodes across task changes. An
+ * absent note must still be empty for the stylesheet's :empty selector. */
+function setRowText(element: HTMLElement, value: string) {
+  const text = element.firstChild;
+  if (text instanceof Text && value) {
+    if (text.data !== value) text.data = value;
+  } else if (text || value) element.textContent = value;
+}
+
 function timeFormatter() {
   const locale = document.documentElement.lang || undefined;
   const formats = {
@@ -70,29 +79,40 @@ function timeFormatter() {
 
 const groupLabel = (filter: HistoryFilter) => t(`coordinatorHistory.group.${filter}`);
 
-export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts): CoordinatorTaskHistoryView {
-  const now = () => ports.now?.() ?? Date.now();
-  const when = timeFormatter();
-  const state = {
-    filter: 'all' as HistoryFilter, query: '', tasks: [] as CoordinatorProgressHistoryTask[],
-    counts: EMPTY_COUNTS, nextCursor: null as string | null, recorded: true,
+function historyState(filter: HistoryFilter, query: string) {
+  return {
+    filter, query, loaded: false, tasks: [] as CoordinatorProgressHistoryTask[],
+    counts: EMPTY_COUNTS, nextCursor: null as string | null, coverage: 'complete' as 'page' | 'complete', recorded: true,
     translation: undefined as CoordinatorProgressTranslation | undefined,
   };
+}
+
+export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts): CoordinatorTaskHistoryView {
+  const now = () => ports.now?.() ?? Date.now();
+  let when = timeFormatter();
+  let state = historyState('all', '');
   // A task on the board shows its board text, so the board's display translation covers it;
   // a task off the board carries its own.
   const displayed = (text: string, own?: CoordinatorProgressTranslation) =>
     own?.texts.find(entry => entry.source === text)?.text ?? coordinatorProgressText(state.translation, text);
   let generation = 0, loading = false, loadingMore = false, failed = false, moreFailed = false, refreshQueued = false;
-  let loaded = false, alive = true;
+  let seenCursors = new Set<string>();
+  let alive = true;
   let details: ReturnType<typeof createDialog> | null = null;
   let reading: AbortController | null = null, readingMore: AbortController | null = null;
   let rows: HistoryRow[] = [], offsets = rowOffsets([], ROW_HEIGHTS), taskPositions: number[] = [];
-  const mounted = new Map<string, { el: HTMLElement; signature: string }>();
+  type TaskStatus = Parameters<typeof coordinatorProgressGlyph>[0];
+  type TaskShell = ReturnType<typeof taskShell>;
+  type RowView = { el: HTMLElement; reusable?: TaskShell };
+  const mounted = new Map<string, RowView & { signature: string }>();
+  let mountedFirst = 0, mountedEnd = 0;
+  let setSize = '0';
 
   const root = node('div', 'coordinator-history');
   root.style.setProperty('--coordinator-history-group-height', `${ROW_HEIGHTS.group}px`);
   root.style.setProperty('--coordinator-history-task-height', `${ROW_HEIGHTS.task}px`);
   const search = createField({ label: t('coordinatorHistory.search'), size: 'sm' });
+  const searchLabel = search.el.querySelector('.ui-field__label')!;
   search.el.classList.add('coordinator-history-search');
   const input = search.control as HTMLInputElement;
   input.type = 'search';
@@ -124,40 +144,71 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     return element;
   }
 
-  function taskRow(task: CoordinatorProgressHistoryTask): HTMLElement {
-    const at = now();
-    const say = (text: string) => displayed(text, task.translation);
+  function taskShell() {
     const row = node('article', 'coordinator-history-task');
-    row.dataset.status = task.status;
-    if (task.dropped) row.dataset.dropped = 'true';
     const line = node('div', 'coordinator-history-task-line');
-    const status = task.dropped ? 'dropped' : coordinatorTaskStatus(task.status, task.reason, task.blocker);
-    const glyph = coordinatorProgressGlyph(status);
-    const title = node('span', 'coordinator-history-task-title', say(task.title));
-    title.id = `coordinator-history-${task.key}`;
-    row.setAttribute('aria-labelledby', title.id);
-    line.append(glyph, title);
+    const title = node('span', 'coordinator-history-task-title');
+    const note = node('div', 'coordinator-history-task-note');
+    const meta = node('div', 'coordinator-history-task-meta');
+    const factsLabel = node('span', 'coordinator-history-task-facts');
+    meta.append(factsLabel);
+    row.append(line, note, meta);
+    // Only static icons, one per encountered status for this visible row and locale.
+    const glyphs = new Map<TaskStatus, HTMLSpanElement>();
+    return { locale: document.documentElement.lang, markers: '', glyphs, row, line, title, note, meta, factsLabel };
+  }
+
+  function setTaskMarkers(shell: TaskShell, task: CoordinatorProgressHistoryTask, status: TaskStatus) {
+    const key = `${task.status}:${status}:${task.onBoard}`;
+    if (shell.markers === key) return;
+    shell.markers = key;
+    shell.row.dataset.status = task.status;
+    if (task.dropped) shell.row.dataset.dropped = 'true';
+    const { line, title, glyphs } = shell;
+    let glyph = glyphs.get(status);
+    if (!glyph) {
+      glyph = coordinatorProgressGlyph(status);
+      glyphs.set(status, glyph);
+    }
+    if (!line.firstChild) line.append(glyph, title);
+    else if (line.firstChild !== glyph) line.firstChild.replaceWith(glyph);
+    while (title.nextSibling) title.nextSibling.remove();
     if (task.onBoard) line.append(badge('board', t('coordinatorHistory.onBoard')));
     if (task.dropped) line.append(badge('dropped', groupLabel('dropped')));
     if (status === 'waiting') line.append(badge('waiting', t('coordinatorProgress.status.waiting')));
     if (status === 'limited') line.append(badge('limit', t('coordinatorProgress.status.limited')));
     if (status === 'cancelled') line.append(badge('cancelled', t('coordinatorProgress.status.cancelled')));
     if (task.status === 'completed') line.append(badge('completed', t('coordinatorProgress.status.completed')));
+  }
+
+  function taskRow(task: CoordinatorProgressHistoryTask, outgoing: TaskShell[]): RowView {
+    const at = now();
+    const say = (text: string) => displayed(text, task.translation);
+    const status = task.dropped ? 'dropped' : coordinatorTaskStatus(task.status, task.reason, task.blocker);
     const reason = task.reason ? say(task.reason) : undefined;
     const progress = task.progress ? say(task.progress) : undefined;
     const explanation = coordinatorTaskExplanation(status, reason, progress, task.blocker);
-    const note = node('div', 'coordinator-history-task-note', explanation);
+    // A disclosure captures the task in a closure. A deadline adds its own
+    // dated badge. Neither can move to a different task.
+    const plain = !task.dropped && !reason && !task.dueOutcome;
+    const shell = (plain && outgoing.pop()) || taskShell();
+    setTaskMarkers(shell, task, status);
+    const { row, title, note, meta, factsLabel } = shell;
+    const label = say(task.title);
+    setRowText(title, label);
+    title.id = `coordinator-history-${task.key}`;
+    row.setAttribute('aria-labelledby', title.id);
+    setRowText(note, explanation ?? '');
     const facts = [t('coordinatorHistory.firstSeen', { time: when(task.firstSeenAt, at) }),
       t(task.onBoard ? 'coordinatorHistory.updated' : 'coordinatorHistory.lastSeen', { time: when(task.onBoard ? task.changedAt : task.lastSeenAt, at) })];
     if (task.formerTitles?.length) facts.push(t('coordinatorHistory.formerTitles', { titles: task.formerTitles.map(say).join(' / ') }));
     // The promise leads the time facts, so it stays visible however narrow the row.
-    const meta = node('div', 'coordinator-history-task-meta');
     if (task.dueOutcome && task.dueAt !== undefined) {
-      meta.append(badge(`due-${task.dueOutcome}`, t(`coordinatorHistory.due.${task.dueOutcome}`, { time: when(task.dueAt, at) })));
+      meta.prepend(badge(`due-${task.dueOutcome}`, t(`coordinatorHistory.due.${task.dueOutcome}`, { time: when(task.dueAt, at) })));
     }
-    meta.append(node('span', 'coordinator-history-task-facts', facts.join(' · ')));
+    setRowText(factsLabel, facts.join(' · '));
     // Each line is cut to fit its fixed row; the tooltip keeps every text.
-    row.title = [...new Set([say(task.title), task.title]),
+    row.title = [...new Set([label, task.title]),
       ...(task.formerTitles ?? []).map(former => t('coordinatorHistory.formerTitles', { titles: say(former) })),
       explanation].filter(Boolean).join('\n');
     if (task.dropped || reason) {
@@ -173,8 +224,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
       } });
       meta.append(button);
     }
-    row.append(line, note, meta);
-    return row;
+    return { el: row, reusable: plain ? shell : undefined };
   }
 
   function groupRow(row: Extract<HistoryRow, { kind: 'group' }>): HTMLElement {
@@ -187,72 +237,153 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     return heading;
   }
 
-  function layout() {
+  // Capture at settlement: the reader may have scrolled while pages were in flight.
+  // Prefer the focused task, then the first visible task still in its original group.
+  function readingPosition() {
+    const top = viewport.scrollTop, active = document.activeElement;
+    if (top <= 0 && !content.contains(active)) return;
+    const height = viewport.clientHeight;
+    const [first, end] = visibleRange(offsets, top, height);
+    const visible = new Map<string, { group: CoordinatorProgressHistoryGroup; y: number; focused: boolean }>();
+    for (let index = first; index < end; index++) {
+      const row = rows[index];
+      if (row.kind !== 'task') continue;
+      const focused = mounted.get(row.id)?.el.contains(active) ?? false;
+      if (top > 0 || focused) visible.set(row.id, { group: row.group, y: offsets[index] - top, focused });
+    }
+    return { top, height, visible };
+  }
+
+  function layout(refresh = false) {
+    const reading = refresh ? readingPosition() : undefined;
     rows = historyRows(state.tasks, state.filter, state.counts);
+    setSize = String(historyTotal(state.counts, state.filter));
     offsets = rowOffsets(rows, ROW_HEIGHTS);
     taskPositions = [];
     let position = 0;
-    for (const row of rows) taskPositions.push(row.kind === 'task' ? ++position : 0);
+    let anchor: { id: string; y: number; top: number; focused: boolean } | undefined;
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
+      taskPositions.push(row.kind === 'task' ? ++position : 0);
+      if (!reading || anchor?.focused) continue;
+      const previous = reading.visible.get(row.id);
+      if (!previous || previous.group !== row.group) continue;
+      if (!anchor || previous.focused || previous.y < anchor.y) {
+        anchor = { id: row.id, y: previous.y, top: offsets[index] - previous.y, focused: previous.focused };
+      }
+    }
     content.style.height = `${offsets[rows.length]}px`;
-    content.setAttribute('aria-busy', String(loading || loadingMore));
-    paint();
+    if (reading && anchor && anchor.top !== reading.top) {
+      viewport.scrollTop = Math.max(0, Math.min(anchor.top, offsets[rows.length] - reading.height));
+    }
+    paintWindow(true);
+    if (anchor?.focused && !content.contains(document.activeElement)) {
+      mounted.get(anchor.id)?.el.querySelector('button')?.focus({ preventScroll: true });
+    }
   }
 
   function paint() {
+    paintWindow(false);
+  }
+
+  function paintWindow(layoutChanged: boolean) {
     if (!alive) return;
     const [first, end] = visibleRange(offsets, viewport.scrollTop, viewport.clientHeight);
-    const shown = new Set<string>();
-    const total = String(historyTotal(state.counts, state.filter));
+    if (layoutChanged || first !== mountedFirst || end !== mountedEnd) {
+      reconcile(first, end, layoutChanged);
+      mountedFirst = first;
+      mountedEnd = end;
+    }
+    if (end === rows.length && state.nextCursor && !loading && !loadingMore && !failed && !moreFailed) void loadMore();
+  }
+
+  function hasRowSelection() {
+    const selection = document.getSelection();
+    // Removing the last selected row can leave the caret between articles.
+    if (!selection || (selection.isCollapsed && selection.anchorNode === content)) return false;
+    for (let index = 0; index < selection.rangeCount; index++) {
+      if (selection.getRangeAt(index).intersectsNode(content)) return true;
+    }
+    return false;
+  }
+
+  function reconcile(first: number, end: number, layoutChanged: boolean) {
+    // A jump can rebind plain rows in DOM order. Detach instead if a selection
+    // would follow the old text into a different task.
+    const inPlace = !layoutChanged && (first >= mountedEnd || end <= mountedFirst) && !hasRowSelection();
+    const outgoing: TaskShell[] = [];
+    const locale = document.documentElement.lang;
+    function retire(id: string) {
+      const entry = mounted.get(id);
+      if (!entry) return;
+      mounted.delete(id);
+      const shell = entry.reusable;
+      if (!inPlace || shell?.locale !== locale) entry.el.remove();
+      if (shell?.locale === locale) outgoing.push(shell);
+    }
+    if (layoutChanged) {
+      // A read can reorder tasks, change translations or update counts.
+      const shown = new Set<string>();
+      for (let index = first; index < end; index++) shown.add(rows[index].id);
+      for (const id of mounted.keys()) if (!shown.has(id)) retire(id);
+    } else {
+      // Retire only the departing edges, backwards so pop() gives the first row.
+      for (let i = mountedEnd - 1; i >= Math.max(end, mountedFirst); i--) retire(rows[i].id);
+      for (let i = Math.min(first, mountedEnd) - 1; i >= mountedFirst; i--) retire(rows[i].id);
+    }
     let previous: Element | null = null;
     for (let index = first; index < end; index++) {
       const row = rows[index];
+      let entry = mounted.get(row.id);
+      if (entry && !layoutChanged) {
+        previous = entry.el;
+        continue;
+      }
       const signature = row.kind === 'task'
         ? rowSignature(row) + JSON.stringify([row.task.title, row.task.progress ?? '', row.task.reason ?? '', ...(row.task.formerTitles ?? [])]
           .map(text => displayed(text, row.task.translation)))
         : rowSignature(row);
-      let entry = mounted.get(row.id);
       if (!entry || entry.signature !== signature) {
-        const element = row.kind === 'group' ? groupRow(row) : taskRow(row.task);
-        entry?.el.replaceWith(element);
-        entry = { el: element, signature };
+        const view = row.kind === 'group' ? { el: groupRow(row) } : taskRow(row.task, outgoing);
+        entry?.el.replaceWith(view.el);
+        entry = { ...view, signature };
         mounted.set(row.id, entry);
       }
-      shown.add(row.id);
       const element = entry.el;
       const offset = `translateY(${offsets[index]}px)`;
-      if (element.style.transform !== offset) element.style.transform = offset;
+      if (!layoutChanged || element.style.transform !== offset) element.style.transform = offset;
       if (row.kind === 'task') {
         const position = String(taskPositions[index]);
-        if (element.getAttribute('aria-posinset') !== position) element.setAttribute('aria-posinset', position);
-        if (element.getAttribute('aria-setsize') !== total) element.setAttribute('aria-setsize', total);
+        if (!layoutChanged || element.getAttribute('aria-posinset') !== position) element.setAttribute('aria-posinset', position);
+        if (element.getAttribute('aria-setsize') !== setSize) element.setAttribute('aria-setsize', setSize);
       }
       const anchor: Element | null = previous ? previous.nextElementSibling : content.firstElementChild;
       if (anchor !== element) content.insertBefore(element, anchor);
       previous = element;
     }
-    for (const [id, entry] of mounted) {
-      if (!shown.has(id)) { entry.el.remove(); mounted.delete(id); }
-    }
-    if (end === rows.length && state.nextCursor && !loading && !loadingMore && !moreFailed) void loadMore();
+    if (inPlace) for (const shell of outgoing) shell.row.remove();
   }
 
   function showStatus() {
+    root.dataset.coverage = state.coverage;
+    content.setAttribute('aria-busy', String(loading || loadingMore));
     for (const [filter, chip] of chips) {
-      chip.textContent = t('coordinatorHistory.chip', { label: groupLabel(filter), n: historyTotal(state.counts, filter) });
+      const label = groupLabel(filter);
+      chip.textContent = state.loaded ? t('coordinatorHistory.chip', { label, n: historyTotal(state.counts, filter) }) : label;
       chip.setAttribute('aria-pressed', String(filter === state.filter));
     }
     const parts: Node[] = [];
     const retry = (action: () => void) => createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: action });
-    if (failed) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.error')), retry(() => { void load('reset'); }));
-    else if (loading && !loaded) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.loading')));
+    if (failed) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.error')), retry(() => { void load(); }));
+    else if (loading && !state.loaded) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.loading')));
     else if (moreFailed) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.error')),
       retry(() => { moreFailed = false; void loadMore(); }));
     else if (loadingMore) parts.push(node('span', 'coordinator-history-status-text', t('coordinatorHistory.loadingMore')));
-    else if (loaded && !state.tasks.length) {
+    else if (state.loaded && !state.tasks.length) {
       parts.push(node('span', 'coordinator-history-status-text',
         t(state.query || state.filter !== 'all' ? 'coordinatorHistory.noMatch' : 'coordinatorHistory.empty')));
     }
-    if (loaded && !state.recorded && !failed) parts.push(node('span', 'coordinator-history-status-note', t('coordinatorHistory.unrecorded')));
+    if (state.loaded && !state.recorded && !failed) parts.push(node('span', 'coordinator-history-status-note', t('coordinatorHistory.unrecorded')));
     status.replaceChildren(...parts);
     status.hidden = parts.length === 0;
   }
@@ -263,54 +394,72 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     ...(cursor ? { cursor } : {}),
   });
 
-  function settle(page: CoordinatorProgressHistoryPage, tasks: CoordinatorProgressHistoryTask[]) {
+  function settle(page: CoordinatorProgressHistoryPage, tasks: CoordinatorProgressHistoryTask[],
+    nextCursor: string | null = page.nextCursor) {
+    state.loaded = true;
     state.tasks = tasks;
     state.counts = page.counts;
-    state.nextCursor = page.nextCursor;
+    state.nextCursor = nextCursor;
+    state.coverage = page.coverage;
     state.recorded = page.recorded;
     state.translation = page.translation;
   }
 
-  /** reset: the first page of a new query. refresh: re-read as many tasks as are loaded. */
-  async function load(kind: 'reset' | 'refresh') {
+  /** Read the first page and refresh any further pages already shown for this query. */
+  async function load() {
+    if (!alive) return;
     reading?.abort(); readingMore?.abort();
-    const own = ++generation, controller = new AbortController(), wanted = Math.max(state.tasks.length, 1);
+    const own = ++generation, controller = new AbortController(), wanted = state.tasks.length;
     reading = controller;
-    loading = true; loadingMore = false; moreFailed = false;
+    loading = true; loadingMore = false; failed = false; moreFailed = false;
     showStatus();
+    if (!state.loaded) {
+      viewport.scrollTop = 0;
+      layout();
+    }
     try {
       let tasks: CoordinatorProgressHistoryTask[] = [], cursor: string | undefined, page: CoordinatorProgressHistoryPage;
-      do {
+      seenCursors = new Set<string>();
+      for (;;) {
         page = await ports.read(query(cursor), controller.signal);
         if (own !== generation) return;
+        const before = tasks.length;
         tasks = appendPage(tasks, page.tasks);
-        cursor = page.nextCursor ?? undefined;
-      } while (kind === 'refresh' && cursor && tasks.length < wanted);
-      settle(page, tasks);
-      failed = false; loaded = true;
-      if (kind === 'reset') viewport.scrollTop = 0;
+        const next = page.nextCursor ?? undefined;
+        // A repeated cursor or a page adding no unseen task would page forever;
+        // stop on what is loaded and leave no cursor so the view settles.
+        const stalled = !!next && (seenCursors.has(next) || tasks.length === before);
+        if (!next || stalled) { settle(page, tasks, stalled ? null : next); break; }
+        if (tasks.length >= wanted) { settle(page, tasks, next); break; }
+        seenCursors.add(next);
+        cursor = next;
+      }
     } catch {
       if (own !== generation) return;
       failed = true;
     } finally {
       if (own === generation) {
         reading = null; loading = false;
-        showStatus(); layout();
-        if (refreshQueued && alive) { refreshQueued = false; void load('refresh'); }
+        showStatus(); layout(!failed && wanted > 0);
+        if (refreshQueued && alive) { refreshQueued = false; void load(); }
       }
     }
   }
 
   async function loadMore() {
     const cursor = state.nextCursor;
-    if (!cursor || loading || loadingMore) return;
+    if (!alive || !cursor || loading || loadingMore || failed) return;
     const own = generation, controller = new AbortController();
     readingMore = controller; loadingMore = true;
     showStatus();
     try {
       const page = await ports.read(query(cursor), controller.signal);
       if (own !== generation) return;
-      settle(page, appendPage(state.tasks, page.tasks));
+      const tasks = appendPage(state.tasks, page.tasks);
+      const next = page.nextCursor ?? undefined;
+      const stalled = tasks.length === state.tasks.length || (!!next && (next === cursor || seenCursors.has(next)));
+      if (next && !stalled) seenCursors.add(next);
+      settle(page, tasks, stalled ? null : next);
     } catch {
       if (own !== generation) return;
       moreFailed = true;
@@ -320,18 +469,19 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     }
   }
 
-  function choose(filter: HistoryFilter) {
-    if (filter === state.filter) return;
-    state.filter = filter;
-    void load('reset');
+  function choose(filter: HistoryFilter, query = state.query) {
+    if (!alive || (filter === state.filter && query === state.query)) return;
+    // The server binds each cursor to both the search text and the group.
+    // Retire the whole result before a new first page can fail or be superseded.
+    state = historyState(filter, query);
+    seenCursors = new Set<string>();
+    refreshQueued = false;
+    void load();
   }
 
   input.addEventListener('input', event => {
     if ((event as InputEvent).isComposing) return;
-    const next = input.value.trim();
-    if (next === state.query) return;
-    state.query = next;
-    void load('reset');
+    choose(state.filter, input.value.trim());
   });
   input.addEventListener('compositionend', () => input.dispatchEvent(new Event('input')));
   viewport.addEventListener('scroll', paint, { passive: true });
@@ -339,15 +489,31 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
   resize.observe(viewport);
   const unsubscribe = ports.subscribe(() => {
     if (!alive) return;
-    if (loading) refreshQueued = true; else void load('refresh');
+    if (loading) refreshQueued = true; else void load();
   });
-  void load('reset');
+  // Labels, chips and dates are baked into the DOM; a language switch rebuilds them in place.
+  function relabel() {
+    if (!alive) return;
+    when = timeFormatter();
+    searchLabel.textContent = t('coordinatorHistory.search');
+    input.placeholder = t('coordinatorHistory.searchPlaceholder');
+    filters.setAttribute('aria-label', t('coordinatorHistory.filterLabel'));
+    viewport.setAttribute('aria-label', t('coordinatorHistory.title'));
+    mounted.clear();
+    content.replaceChildren();
+    mountedFirst = 0; mountedEnd = 0;
+    showStatus();
+    layout();
+  }
+  window.addEventListener('tofu:language-change', relabel);
+  void load();
 
   return {
     el: root,
     paint,
     destroy() {
       alive = false; generation++;
+      window.removeEventListener('tofu:language-change', relabel);
       reading?.abort(); readingMore?.abort();
       details?.close();
       resize.disconnect(); unsubscribe();

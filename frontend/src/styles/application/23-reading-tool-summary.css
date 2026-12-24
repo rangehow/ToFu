@@ -1,25 +1,22 @@
-/* Shared outer action language: each call is ONE quiet line, the step's
- * intent and a single outcome at the row's end. Routine settled steps recede
- * into the secondary ink; a running or unresolved step reads in primary ink
- * and a failure keeps its error outcome. Everything else is one gesture away:
- * - per-call debug anchors, command and output folds and the disclosure
- *   caret show on row hover or keyboard focus and while the step is open;
- *   touch devices keep the controls visible;
- * - a long intent clamps to one line (two on phones) without overflowing;
- *   its full text is the title tooltip and the step's evidence;
- * - reasoning between calls folds into the step whose result it reads.
+/* Shared outer action language: each call is ONE crisp scannable line —
+ * leading glyph/intent, structured verb + path/target/range typography, quiet
+ * trailing metadata lane (compaction chips, telemetry, hover controls), and a
+ * single status + disclosure column at the end.
+ *
+ * Routine settled steps read cleanly; running steps carry primary ink + live
+ * accent; failures keep high-contrast error chips and inline failure reasons.
  * Native evidence owners retain their bodies and controls. ui/tool-summary.ts
- * keeps the exact identity (tool + target) in the intent's tooltip; round
- * controls belong to ui/round-outline.ts. Every tool family, including unknown MCP fallbacks,
- * consumes this one type, spacing and state vocabulary, and every ink comes
- * from the --tool-row-* roles in 00-design-tokens.css. */
+ * stamps exact identity tooltips, semantic category/bucket attributes, and
+ * structured verb/target spans; round controls belong to ui/round-outline.ts.
+ * Every ink comes from the --tool-row-* and --tool-cat-* roles in
+ * 00-design-tokens.css. */
 
 .conversation-surface [data-action-summary] {
   position: relative;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0 var(--space-3);
+  gap: 0 var(--space-2);
   min-width: 0;
   min-height: var(--conversation-process-row-height);
   padding: var(--space-1) var(--conversation-process-inset);
@@ -31,21 +28,35 @@
   font-family: var(--font-ui);
   font-size: var(--conversation-process-font-size);
   line-height: var(--leading-title);
+  transition: background var(--motion-fast) var(--ease-standard);
 }
 .conversation-surface [data-action-summary]:hover { background: var(--turn-process-hover); }
-/* Every process label shares the turn's one text edge with the role,
- * narration and answer (timeline reading contract), so rows carry no leading
- * glyph: the step's identity names the exact tool. */
+
+/* Tame legacy theme-specific CRT/bevel overrides inside the calm reading surface. */
+.conversation-surface .ptool-cmd-header {
+  background: transparent;
+  border-bottom: 0;
+}
+.conversation-surface .ptool-line {
+  border-bottom: 0;
+}
+.conversation-surface .ptool-cmd-running::after,
+.conversation-surface .ptool-cmd-running .ptool-cmd-code code::after {
+  content: none;
+  display: none;
+}
+
+/* Outside an open grouped panel, rows share the turn's flush-left reading edge;
+ * 23-reading-tool-panel.css enables the unified 20px icon micro-tile column. */
 .conversation-surface [data-action-summary]::before { content: none; }
 .conversation-surface .thinking-block .thinking-header > :is(.thinking-icon, .thinking-state-dot) { display: none; }
 .conversation-surface :is([data-action-summary], .ptool-result-header, .ptool-results-header, .sw-inbox-row-header, .ptool-todo-header) > :is(.ptool-icon, .ptool-cmd-icon) { display: none; }
+
 .conversation-surface [data-action-summary] :is(.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title, .ptc-title, .sw-header-title) {
   flex: 0 1 auto;
   min-width: 0;
   margin: 0;
   padding: 0;
-  /* One visual line that still wraps internally: it never overflows the row
-   * and stays selectable; ui/tool-summary.ts keeps the full text as title. */
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 1;
@@ -57,15 +68,88 @@
   line-height: var(--leading-title);
   white-space: normal;
   overflow-wrap: anywhere;
-  /* The clamped line fills to the edge: a long path or file name is cut at
-   * the ellipsis instead of jumping whole to the hidden second line. */
   word-break: break-all;
 }
+
+/* Structured semantic row intent (verb + path/dir/file/range/code/scope). */
+.conversation-surface [data-action-summary] :is(.ptool-text, .ptool-cmd-desc-inline):has(> .ptool-row-verb):not(:has(> .ptool-error-reason)) {
+  display: block;
+  -webkit-line-clamp: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  word-break: normal;
+}
+.conversation-surface [data-action-summary] :is(.ptool-text, .ptool-cmd-desc-inline):has(> .ptool-error-reason) {
+  display: block;
+  -webkit-line-clamp: none;
+  overflow: visible;
+  white-space: normal;
+  word-break: normal;
+}
+.conversation-surface [data-action-summary] :is(.ptool-text, .ptool-cmd-desc-inline):has(> .ptool-error-reason) .ptool-row-target--code {
+  word-break: break-all;
+}
+.conversation-surface [data-action-summary] .ptool-row-verb {
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-weight: var(--weight-medium);
+}
+.conversation-surface [data-action-summary] .ptool-row-verb--command {
+  color: var(--text-primary);
+  font-family: var(--font-mono), var(--cjk-fallback), monospace;
+  font-size: var(--conversation-font-size-meta);
+  font-weight: var(--weight-medium);
+  font-variant-ligatures: none;
+}
+.conversation-surface [data-action-summary] .ptool-row-path {
+  font-family: var(--font-mono), var(--cjk-fallback), monospace;
+  font-size: var(--conversation-font-size-meta);
+  font-variant-ligatures: none;
+}
+.conversation-surface [data-action-summary] .ptool-row-dir {
+  color: var(--text-tertiary);
+}
+.conversation-surface [data-action-summary] .ptool-row-file {
+  color: var(--text-primary);
+  font-weight: var(--weight-medium);
+}
+.conversation-surface [data-action-summary] .ptool-row-target--code {
+  color: var(--text-primary);
+  font-family: var(--font-mono), var(--cjk-fallback), monospace;
+  font-size: var(--conversation-font-size-meta);
+  font-variant-ligatures: none;
+}
+.conversation-surface [data-action-summary] .ptool-row-target {
+  color: var(--text-primary);
+}
+.conversation-surface [data-action-summary] .ptool-row-range {
+  display: inline-block;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  color: var(--text-secondary);
+  font-family: var(--font-mono), var(--cjk-fallback), monospace;
+  font-size: var(--conversation-font-size-caption);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  vertical-align: baseline;
+}
+.conversation-surface [data-action-summary] .ptool-row-scope {
+  color: var(--text-tertiary);
+  font-family: var(--font-ui);
+}
+
 /* A command standing in for a missing description reads as code. */
 .conversation-surface [data-action-summary] .ptool-cmd-desc-command {
   font-family: var(--font-mono), var(--cjk-fallback), monospace;
   font-size: var(--conversation-font-size-meta);
+  font-variant-ligatures: none;
 }
+.conversation-surface [data-action-summary] .ptool-cmd-desc-command .ptool-row-target--code {
+  color: var(--text-secondary);
+}
+
 /* An intent that carries structured evidence (Repo Map parameters, saved-
  * output search terms) keeps its owners' contract: visible, wrapping and
  * selectable before expansion, never clamped to a hover-only summary. */
@@ -75,9 +159,6 @@
   overflow: visible;
   word-break: normal;
 }
-/* A saved-output read-back is a routine call like its siblings: its action
- * takes the shared intent type and ink, and the glyph and outcome stay on
- * that line instead of centering beside the source and term lines. */
 .conversation-surface [data-action-summary]:has(.ptool-artifact-header) {
   align-items: flex-start;
 }
@@ -85,6 +166,7 @@
   color: inherit;
   font-weight: inherit;
 }
+
 /* A human-guidance question is the step itself: never clamped or quieted. */
 .conversation-surface [data-action-summary] .hg-title {
   min-width: 0;
@@ -97,31 +179,24 @@
   line-height: var(--leading-title);
   overflow-wrap: anywhere;
 }
-/* Heads with their own meta line (program, checklist, swarm) keep wrapping;
- * the intent holds most of the first line. */
+
 .conversation-surface [data-action-summary] > :is(.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title, .ptc-title) {
   max-width: 72%;
 }
-/* Secondary text gives way first: it shrinks a thousand times faster than the
- * intent, so a long preview or command never squeezes "发给 X 的消息" or a
- * step's intent down to an ellipsis. */
+
 .conversation-surface [data-action-summary] > .ptool-line-preview {
   flex: 0 1000 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--tool-row-meta-ink);
-  font-family: var(--font-mono), var(--cjk-fallback), monospace;
+  font-family: var(--font-ui);
   font-size: var(--conversation-font-size-meta);
   font-weight: var(--weight-regular);
   line-height: var(--leading-title);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.conversation-surface [data-action-summary] > .ptool-line-preview { font-family: var(--font-ui); }
-/* A registered tool card's intent is structured (title, subject, outcome
- * pills; 09-tool-cards.css): it stays one flex line whose subject alone
- * truncates, never the clamp's single text run that butts its parts
- * together. */
+
 .conversation-surface [data-action-summary] > :is(.ptool-coord-header, .ptool-text:has(> .ptool-coord-title)) {
   display: flex;
   flex: 1 1 auto;
@@ -129,20 +204,12 @@
   white-space: nowrap;
   word-break: normal;
 }
-/* A free-standing swarm sheet keeps its own inner inset (inside an open tool
- * panel it takes the card's call columns, 23-reading-tool-panel.css). Its
- * title already names the operation, with no repeated tool-name line. Its
- * verdict (.sw-status-pill) is its outcome; ui/round-outline.ts appends no
- * generic state beside it. */
+
 .conversation-surface .conversation-block .sw-header[data-action-summary] {
   padding: var(--space-1) var(--space-3);
   border-radius: 0;
 }
-/* A program head (ui/program-execution-card.ts) names its step once: the
- * localized title is the intent, never clamped or shrunk, with no repeated
- * tool-name line. Its status stays on one line, and the head keeps wrapping
- * so its summary takes its
- * own line beneath instead of squeezing title and status into one row. */
+
 .conversation-surface .conversation-block .ptc-head[data-action-summary] { flex-wrap: wrap; }
 .conversation-surface .conversation-block .ptc-head[data-action-summary] > .ptc-title {
   flex: none;
@@ -152,12 +219,10 @@
   white-space: nowrap;
 }
 .conversation-surface details[open] > [data-action-summary] > .ptool-line-preview { visibility: hidden; }
-/* Outcomes (owner report 2026-11-01): a chip in a row always means "look
- * here". Telemetry (tokens, characters), counts and routine status words are
- * metadata: quiet tabular text in the meta ink and the UI face, never the
- * accent and never monospace, which belongs to code evidence.
- * A routine success is a bare check. Only failures, warnings, skips and
- * refusals draw a chip, from the shared --chip-* palette. */
+
+/* Outcomes: metadata & telemetry stay quiet tabular text; routine success is a
+ * crisp green check; chips are reserved for failures, warnings, skips, refusals,
+ * and active live badges. */
 .conversation-surface [data-action-summary] :is(.ptool-badge, .ptool-cmd-status, .ptool-line-status, .conversation-tool-card__chip, .conversation-action-state) {
   flex: 0 0 auto;
   padding: 0;
@@ -175,8 +240,6 @@
   white-space: nowrap;
 }
 .conversation-surface [data-action-summary] .ptool-line-status--ok { color: var(--tool-row-ok-ink); }
-/* A successful command's outcome is a check, not "exit 0": the code stays in
- * the accessibility tree and in the open step's evidence. */
 .conversation-surface .ptool-cmd-ok [data-action-summary] .ptool-cmd-status {
   color: var(--tool-row-ok-ink);
   font-size: 0;
@@ -197,17 +260,35 @@
   font-weight: var(--weight-medium);
   line-height: var(--space-5);
 }
-.conversation-surface [data-action-summary] :is(.ptool-badge-err, .ptool-badge-reject, .ptool-line-status--err, .conversation-tool-card__chip--err, .ptool-cmd-err .ptool-cmd-status) {
-  border-color: var(--chip-err-border);
+.conversation-surface [data-action-summary] :is(.ptool-badge-err, .ptool-badge-reject, .ptool-line-status--err, .conversation-tool-card__chip--err, .ptool-cmd-err .ptool-cmd-status),
+.conversation-surface .conversation-block[data-action-state="attention"] [data-action-summary] .ptool-badge-info {
+  padding: 0 var(--space-2);
+  border: var(--control-edge-inset) solid var(--chip-err-border);
+  border-radius: var(--radius-pill);
   background: var(--chip-err-bg);
   color: var(--chip-err-color);
+  font-size: var(--conversation-font-size-caption);
+  font-weight: var(--weight-medium);
+  line-height: var(--space-5);
+}
+.conversation-surface [data-action-summary] .conversation-action-state[data-state="active"] {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-size: var(--conversation-font-size-caption);
+  font-weight: var(--weight-medium);
+  line-height: var(--space-5);
 }
 .conversation-surface [data-action-summary] :is(.ptool-badge, .conversation-tool-card__chip, .conversation-tool-card__badge)[hidden] { display: none; }
+
 .conversation-surface [data-action-summary] .ptool-error-reason {
-  margin: 0;
+  display: block;
+  margin: var(--space-0-5) 0 0;
   padding: 0;
   color: var(--error-text);
-  font-size: var(--conversation-font-size-meta);
+  font-family: var(--font-ui);
+  font-size: var(--conversation-font-size-caption);
   font-weight: var(--weight-regular);
   line-height: var(--leading-title);
   white-space: normal;
@@ -220,21 +301,34 @@
   flex: 0 0 100%;
   order: 10;
 }
+
 .conversation-surface [data-action-summary] .ptool-cmd-fold {
   min-height: 0;
+  height: var(--space-5);
   padding: 0 var(--space-2);
-  font-size: var(--conversation-font-size-meta);
-  line-height: var(--leading-title);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--tool-row-sheet);
+  font-size: var(--conversation-font-size-caption);
+  line-height: 1;
+}
+.conversation-surface [data-action-summary] .ptool-cmd-fold:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-subtle);
 }
 .conversation-surface .ptool-cmd-header[data-action-summary] .ptool-cmd-meta { flex: 0 0 auto; }
 .conversation-surface .ptool-cmd-header[data-action-summary] .ptool-cmd-timer { display: none; }
-/* Step controls sit before the outcome (as command rows already do), so a
- * hidden debug anchor never pushes "970 tok" off the shared end column. */
-.conversation-surface [data-action-summary] > .ptool-row-ctl { order: 1; }
-.conversation-surface [data-action-summary] > :is(.ptool-badge, .ptool-line-status, .conversation-action-state, .conversation-tool-card__chip, .conversation-tool-card__badge) { order: 2; }
 
-/* Call rows reserve one end lane for the disclosure caret, so every outcome
- * (exit codes, counts, "created") ends on the same column, caret or not. */
+/* Trailing metadata lane ordering: compaction chip + debug anchor sit neatly
+ * before the final outcome badge/status, never interrupting the row title. */
+.conversation-surface [data-action-summary] > .ptool-compaction-label { order: 1; }
+.conversation-surface [data-action-summary] > .ptool-row-ctl { order: 2; margin-left: 0; }
+.conversation-surface [data-action-summary] > .ptool-spinner { order: 3; }
+.conversation-surface [data-action-summary] > :is(.ptool-badge, .ptool-line-status, .conversation-action-state, .conversation-tool-card__chip, .conversation-tool-card__badge) { order: 4; }
+
+/* Call rows reserve one end lane for the disclosure caret so every outcome
+ * aligns on the exact same vertical column, expandable or not. */
 .conversation-surface :is(.ptool-result-header, .ptool-results-header, .ptool-cmd-header, .ptool-line, .conversation-tool-summary)[data-action-summary],
 .conversation-surface .sw-inbox-row-header {
   position: relative;
@@ -247,28 +341,19 @@
   top: calc(50% - var(--space-1));
   margin: 0;
 }
+
 @media (min-width: 601px) {
   .conversation-surface :is(.ptool-result-header, .ptool-results-header, .ptool-cmd-header, .ptool-line, .conversation-tool-summary)[data-action-summary] { flex-wrap: nowrap; }
   .conversation-surface :is(.ptool-result-header, .ptool-results-header, .ptool-cmd-header, .ptool-line, .conversation-tool-summary)[data-action-summary] > :is(.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title) {
     flex: 1 1 auto;
     max-width: none;
   }
-  /* Beside a message preview the intent never shrinks: a sub-pixel share of
-   * the overflow would push its last glyph onto the clamped second line
-   * ("发给 X 的消…"). It caps at a share of the row instead. An open step
-   * or expanded fold puts nothing beside the intent, so it keeps the settled
-   * row and its outcome stays on the end column. */
   .conversation-surface [data-action-summary]:has(> .ptool-line-preview) > :is(.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title) {
     flex-shrink: 0;
     max-width: 62%;
   }
-  /* A failure's reason takes its own line under the step. */
   .conversation-surface :is(.ptool-result-header, .ptool-results-header, .ptool-cmd-header, .ptool-line, .conversation-tool-summary)[data-action-summary]:has(> .ptool-error-reason) { flex-wrap: wrap; }
   .conversation-surface :is(.ptool-result-header, .ptool-results-header, .ptool-cmd-header, .ptool-line, .conversation-tool-summary)[data-action-summary]:has(> .ptool-error-reason) > :is(.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title) { flex-basis: 0; }
-  /* A saved-output read-back keeps its action and outcomes on one line; its
-   * source, search terms and failure reason span the row beneath them, not
-   * the column left of the outcomes (owner report 2026-11-12). The intent
-   * wrappers only leave layout; they keep the tooltip and selectable text. */
   .conversation-surface .ptool-result-header[data-action-summary]:has(> .ptool-text > .ptool-artifact-header) {
     flex-wrap: wrap;
     row-gap: var(--space-1);
@@ -291,23 +376,26 @@
   }
 }
 
-/* Step controls (command/output folds, per-call debug anchors) and disclosure
- * carets are chrome: pointer readers get them on row hover or keyboard focus.
- * They stay in layout and focusable, so nothing moves when they appear; an
- * expanded fold stays visible as its own close control. */
+/* Step controls (command/output folds, debug anchors) reveal on hover/focus
+ * without moving layout; disclosure carets stay subtly visible (0.42) so
+ * readers immediately recognize expandable rows and snap to full contrast on
+ * hover, focus, or when expanded. */
 @media (hover: hover) {
   .conversation-surface .sw-header[data-action-summary] > .sw-header-right > .ri-tool-anchor:not(:hover, :focus-visible) {
     opacity: 0;
     transition: opacity var(--motion-fast) var(--ease-standard);
   }
   .conversation-surface .sw-header[data-action-summary]:is(:hover, :focus-within) > .sw-header-right > .ri-tool-anchor:not(:hover, :focus-visible) {
-    opacity: 0.6;
+    opacity: 0.65;
   }
-  .conversation-surface [data-action-summary] :is(.ptool-row-ctl, .ptool-cmd-fold:not([aria-expanded="true"])),
-  .conversation-surface :is([data-action-summary], .sw-inbox-row-header)::after,
-  .conversation-surface .thinking-header > .thinking-toggle {
+  .conversation-surface [data-action-summary] :is(.ptool-row-ctl, .ptool-cmd-fold:not([aria-expanded="true"])) {
     opacity: 0;
     transition: opacity var(--motion-fast) var(--ease-standard);
+  }
+  .conversation-surface :is([data-action-summary], .sw-inbox-row-header)::after,
+  .conversation-surface .thinking-header > .thinking-toggle {
+    opacity: 0.42;
+    transition: opacity var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
   }
   .conversation-surface [data-action-summary]:is(:hover, :focus-within) :is(.ptool-row-ctl, .ptool-cmd-fold),
   .conversation-surface :is([data-action-summary], .sw-inbox-row-header):is(:hover, :focus-visible)::after,
@@ -325,7 +413,6 @@
 .conversation-surface .conversation-block[data-action-state="active"] [data-action-summary] :is(.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title, .ptc-title, .sw-header-title) {
   font-weight: var(--weight-medium);
 }
-/* A step that needs the reader shows its whole intent. */
 .conversation-surface .conversation-block[data-action-state="attention"] [data-action-summary] :is(.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title, .ptc-title, .sw-header-title) {
   -webkit-line-clamp: none;
 }
@@ -334,7 +421,6 @@
 .conversation-surface .conversation-block[data-action-state="attention"] [data-action-summary] .conversation-action-state { color: var(--error-text); }
 
 .conversation-surface .thinking-label { font-weight: var(--weight-regular); }
-/* Injection rows read like a step: the delivered agent list is detail. */
 .conversation-surface .sw-inbox-row-header .ptool-text { font-weight: var(--weight-regular); }
 .conversation-surface .sw-inbox-row-header .sw-inbox-row-ids { display: none; }
 .conversation-surface details[open] > .sw-inbox-row-header .sw-inbox-row-ids { display: inline; }
@@ -353,8 +439,6 @@
   font-size: var(--conversation-font-size-meta);
 }
 .conversation-round-label { flex: 1 1 auto; font-weight: var(--weight-medium); }
-/* The finder is a quiet field on the heading line: a hairline underline at
- * rest, the full field on hover/focus or while it holds a query. */
 .conversation-round-search {
   min-width: 0;
   width: 12em;
@@ -403,9 +487,6 @@
   outline-offset: var(--space-1);
 }
 
-/* One head over a model round's sibling programs (RoundOutline). Members stay
- * keyed leaves; the fold only hides them. Counts are text; a genuine failure
- * also colors its own count, never the handoffs beside it. */
 .conversation-surface .conversation-program-batch {
   display: flex;
   align-items: center;
@@ -446,8 +527,6 @@
 @media (max-width: 600px) {
   .conversation-round-search { flex: 1 1 100%; width: 100%; }
   .conversation-surface [data-action-summary] { column-gap: var(--space-2); }
-  /* Phone rows keep the compact ramp. A message preview moves under the
-   * intent, and a long outcome wraps rather than squeezing the intent. */
   .conversation-surface [data-action-summary] > .ptool-line-preview { flex-basis: 100%; max-width: none; order: 10; }
   .conversation-surface [data-action-summary] > :is(.ptool-text, .ptool-cmd-desc-inline, .conversation-tool-card__title, .ptc-title) {
     max-width: none;

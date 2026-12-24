@@ -1,0 +1,40 @@
+/* Compact action button utility and message finish cost tags (critical, strict tokens). */
+.btn-sm {
+  padding: var(--space-1) var(--space-3) !important;
+  font-size: var(--font-size-xs) !important;
+}
+.cost-tag {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-bold);
+  font-family: var(--font-mono);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-pill);
+  line-height: 1.4;
+  white-space: nowrap;
+  color: var(--warning-text);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  cursor: default;
+  position: relative;
+}
+.cost-tag-detail .cost-breakdown {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  opacity: 0.7;
+  margin-left: var(--space-1);
+}
+.finish-tag.verify-verified {
+  color: var(--success-text);
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+.finish-tag.verify-unverified {
+  color: var(--warning-text);
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+}
+.finish-tag.verify-failed {
+  color: var(--error-text);
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}

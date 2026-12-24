@@ -307,7 +307,7 @@
           "default": "data",
           "type": "string",
           "maxLength": 64,
-          "description": "json_payload: required payload key holding the data (default 'data'). Successful input also requires ok=true, integer 2xx status and the observed document/request/response source receipt defined by lib/browser/content_contract.py:JSON_READ_SOURCE_SCHEMA."
+          "description": "json_payload: required payload key holding the data (default 'data'). Successful input also requires ok=true, integer 2xx status and the observed document/request/response source receipt defined by packages/tofu-browser/src/."
         },
         "coverage_scope": {
           "default": "requested_attributes",

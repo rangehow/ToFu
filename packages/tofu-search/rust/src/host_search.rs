@@ -1,13 +1,13 @@
-//! Pure-Rust host search domain logic powering `lib/search/**` single-path cutover.
+//! Pure-Rust host search domain logic powering `packages/tofu-search/rust/src/**` single-path cutover.
 //!
 //! Ports pure-domain logic from:
-//!   - `lib/search/saved_domain_lists.py`
-//!   - `lib/search/search_settings.py`
-//!   - `lib/search/search_gateway.py`
-//!   - `lib/search/search_extract_contract.py` & `lib/search/search_extract.py`
-//!   - `lib/search/url_access.py`
-//!   - `lib/search/browser_scope.py`
-//!   - `lib/search/search_bridge.py`
+//!   - `packages/tofu-search/rust/src`
+//!   - `packages/tofu-search/rust/src`
+//!   - `packages/tofu-search/rust/src`
+//!   - `packages/tofu-search/rust/src` & `packages/tofu-search/rust/src`
+//!   - `packages/tofu-search/rust/src`
+//!   - `packages/tofu-search/rust/src`
+//!   - `packages/tofu-search/rust/src`
 
 use std::collections::BTreeSet;
 
@@ -16,7 +16,7 @@ use crate::pyurl;
 use crate::safety::{blocked_url, same_blocklist_entry, valid_blocklist_entry};
 
 // ═══════════════════════════════════════════════════════
-//  Saved domain lists (lib/search/saved_domain_lists.py)
+//  Saved domain lists (packages/tofu-search/rust/src)
 // ═══════════════════════════════════════════════════════
 
 pub const SKIP_DOMAINS_SCHEMA_KEY: &str = "skip_domains_schema";
@@ -96,7 +96,7 @@ pub fn strict_saved_skip_domains(settings: &JsonValue) -> Result<Vec<String>, St
 }
 
 // ═══════════════════════════════════════════════════════
-//  Search settings (lib/search/search_settings.py)
+//  Search settings (packages/tofu-search/rust/src)
 // ═══════════════════════════════════════════════════════
 
 pub fn normalise_domain(domain: &str) -> String {
@@ -215,7 +215,7 @@ pub fn mutate_skip_domains(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Search gateway settings (lib/search/search_gateway.py)
+//  Search gateway settings (packages/tofu-search/rust/src)
 // ═══════════════════════════════════════════════════════
 
 pub const SEARCH_GATEWAY_VAULT_ENTRY: &str = "search_gateway_key";
@@ -572,7 +572,7 @@ pub fn gateway_engine_settings(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Extraction contract (lib/search/search_extract_contract.py)
+//  Extraction contract (packages/tofu-search/rust/src)
 // ═══════════════════════════════════════════════════════
 
 fn find_char_offset(haystack: &str, needle: &str) -> Option<(usize, usize)> {
@@ -587,8 +587,8 @@ fn extract_markdown_links(excerpt: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = excerpt.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
+    while let Some(ch) = excerpt[i..].chars().next() {
+        if ch == '[' {
             let start = i;
             i += 1;
             let label_start = i;
@@ -621,7 +621,6 @@ fn extract_markdown_links(excerpt: &str) -> Vec<String> {
                 }
             }
         } else {
-            let ch = excerpt[i..].chars().next().unwrap();
             i += ch.len_utf8();
         }
     }
@@ -742,7 +741,7 @@ pub fn project_extraction(
 }
 
 // ═══════════════════════════════════════════════════════
-//  URL access & blocklist scanner (lib/search/url_access.py)
+//  URL access & blocklist scanner (packages/tofu-search/rust/src)
 // ═══════════════════════════════════════════════════════
 
 fn is_url_token_stop(c: char) -> bool {
@@ -916,7 +915,10 @@ mod tests {
             vec!["spam.example".to_string()]
         );
         let bad = json_lite::parse(r#"{"search":{"skip_domains_schema":99}}"#).unwrap();
-        assert!(strict_saved_skip_domains(&bad).is_err());
+        assert_eq!(
+            strict_saved_skip_domains(&bad).unwrap_err(),
+            "unsupported search.skip_domains_schema"
+        );
 
         assert_eq!(
             normalise_domain("https://www.Spammy.Example:8080/path/"),

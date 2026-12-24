@@ -2,11 +2,11 @@
 //! query builders.
 //!
 //! Pure-Rust port of:
-//! - `tofu_search/search/quality.py` (`site_scopes`, `matches_site_constraints`)
-//! - `tofu_search/search/engine_selection.py` (web-operator constraint checks)
+//! - `tofu_search/search/quality` (`site_scopes`, `matches_site_constraints`)
+//! - `tofu_search/search/engine_selection` (web-operator constraint checks)
 //! - `tofu_search/search/vertical/` (`detect_vertical_intent`, domain planners,
 //!   `arxiv.build_query` / `sanitize_terms`, `travel_slots.looks_like_*`)
-//! - `tofu_search/search/engines/bing.py` (`_market_for_query`, `_accept_language`)
+//! - `tofu_search/search/engines/bing` (`_market_for_query`, `_accept_language`)
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -65,7 +65,7 @@ pub struct QueryPlan {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Site constraints (`search/quality.py`)
+//  Site constraints (`search/quality`)
 // ═══════════════════════════════════════════════════════
 
 /// Hide quoted text while preserving character positions and quote boundaries
@@ -270,7 +270,7 @@ pub fn has_web_operators(query: &str) -> bool {
 }
 
 /// True when `query` contains at least two CJK unified ideographs
-/// (`vertical/registry.py::_is_cjk_query`).
+/// (`vertical/registry::_is_cjk_query`).
 pub fn is_cjk_query(query: &str) -> bool {
     query
         .chars()
@@ -302,14 +302,49 @@ pub fn script_families(text: &str) -> Vec<String> {
     set.into_iter().map(str::to_string).collect()
 }
 
+/// Characters that are conventional in Traditional Chinese but rare in
+/// Simplified Chinese or Japanese. Script, not the UI language, decides which
+/// Bing market can actually read the query.
+fn traditional_chinese_markers(query: &str) -> usize {
+    query
+        .chars()
+        .filter(|ch| "號帶氣廣臺灣這說對麼樣".contains(*ch))
+        .count()
+}
+
+fn simplified_chinese_markers(query: &str) -> usize {
+    query
+        .chars()
+        .filter(|ch| "号带气广这说对么样".contains(*ch))
+        .count()
+}
+
+fn is_kana(ch: char) -> bool {
+    matches!(ch, '\u{3040}'..='\u{30ff}')
+}
+
 /// Map a user UI language code or query script to Bing `(mkt, setlang)`
-/// (`engines/bing.py::_market_for_query`).
+/// (`engines/bing::_market_for_query`).
+///
+/// The query script wins over a generic `zh` UI language: a Traditional
+/// Chinese query sent to Bing's `zh-CN` market is frequently answered with an
+/// unrelated SERP, while the same query works in `zh-HK`. Text with kana is
+/// Japanese even when the UI language says `zh`.
 pub fn bing_market_for_query(query: &str, language: &str) -> (&'static str, &'static str) {
+    let traditional = traditional_chinese_markers(query);
+    let simplified = simplified_chinese_markers(query);
+    let has_kana = query.chars().any(is_kana);
     let code = language.trim().to_ascii_lowercase().replace('_', "-");
     if !code.is_empty() {
         let base = code.split('-').next().unwrap_or("");
         match base {
-            "zh" => return ("zh-CN", "zh-hans"),
+            "zh" => {
+                return if traditional > simplified {
+                    ("zh-HK", "zh-hant")
+                } else {
+                    ("zh-CN", "zh-hans")
+                };
+            }
             "en" => return ("en-US", "en"),
             "ja" => return ("ja-JP", "ja"),
             "ko" => return ("ko-KR", "ko"),
@@ -324,15 +359,21 @@ pub fn bing_market_for_query(query: &str, language: &str) -> (&'static str, &'st
         .filter(|&ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
         .count();
     let letters = query.chars().filter(|&ch| chars::is_alpha(ch)).count();
-    if cjk > 0 && (letters == 0 || (cjk as f64) / (letters as f64) >= 0.2) {
-        ("zh-CN", "zh-hans")
+    if has_kana {
+        ("ja-JP", "ja")
+    } else if cjk > 0 && (letters == 0 || (cjk as f64) / (letters as f64) >= 0.2) {
+        if traditional > simplified {
+            ("zh-HK", "zh-hant")
+        } else {
+            ("zh-CN", "zh-hans")
+        }
     } else {
         ("en-US", "en")
     }
 }
 
 /// Build the `Accept-Language` header matching a selected Bing market
-/// (`engines/bing.py::_accept_language`).
+/// (`engines/bing::_accept_language`).
 pub fn bing_accept_language(mkt: &str, setlang: &str) -> String {
     let mut parts = vec![mkt.to_string()];
     if !setlang.is_empty() && setlang != mkt {
@@ -343,7 +384,7 @@ pub fn bing_accept_language(mkt: &str, setlang: &str) -> String {
 }
 
 // ═══════════════════════════════════════════════════════
-//  arXiv query sanitization & builder (`vertical/arxiv.py`)
+//  arXiv query sanitization & builder (`vertical/arxiv`)
 // ═══════════════════════════════════════════════════════
 
 fn is_arxiv_unsafe(c: char) -> bool {
@@ -380,7 +421,7 @@ fn is_arxiv_unsafe(c: char) -> bool {
 }
 
 /// Remove arXiv query-parser-breaking characters and return clean tokens
-/// (`vertical/arxiv.py::sanitize_terms`).
+/// (`vertical/arxiv::sanitize_terms`).
 pub fn arxiv_sanitize_terms(terms: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for term in terms {
@@ -398,7 +439,7 @@ pub fn arxiv_sanitize_terms(terms: &[String]) -> Vec<String> {
 }
 
 /// Build an arXiv `search_query` string and mode (`fielded` | `domain` | `terms` | `empty`)
-/// (`vertical/arxiv.py::build_query`).
+/// (`vertical/arxiv::build_query`).
 pub fn arxiv_build_query(
     identity_terms: &[String],
     domain_terms: &[String],
@@ -424,7 +465,7 @@ pub fn arxiv_build_query(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Travel cues (`vertical/travel_slots.py`)
+//  Travel cues (`vertical/travel_slots`)
 // ═══════════════════════════════════════════════════════
 
 const FLIGHT_STRONG: &[&str] = &["机票", "航班", "flight", "flights", "airfare", "airline"];
@@ -543,10 +584,10 @@ pub fn looks_like_hotel(q: &str) -> bool {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Vertical intent detection chain (`vertical/registry.py`)
+//  Vertical intent detection chain (`vertical/registry`)
 // ═══════════════════════════════════════════════════════
 
-/// Strip trailing sentence punctuation from a DOI (`vertical/doi.py::strip_doi`).
+/// Strip trailing sentence punctuation from a DOI (`vertical/doi::strip_doi`).
 pub fn strip_doi(doi: &str) -> &str {
     doi.trim_end_matches(['.', ',', ';', ':', ')', '>', ']', '\'', '"'])
 }
@@ -1179,7 +1220,7 @@ fn detect_semantic_scholar(q: &str) -> Option<VerticalIntent> {
                         .then(|| match_word(b, "to").map(|end| ("related", end)))
                         .flatten()
                 } else if let Some(end) = match_word(pos, "citing") {
-                    // Matches Python `semantic_scholar.py`: `'cite' in verb` is False for `"citing"`.
+                    // Matches Python `semantic_scholar`: `'cite' in verb` is False for `"citing"`.
                     Some(("related", end))
                 } else if let Some(a) = match_word(pos, "that") {
                     let b = skip_ws(a);
@@ -1366,7 +1407,24 @@ fn detect_stock(q: &str) -> Option<VerticalIntent> {
     None
 }
 
-/// Ordered vertical intent detection chain (`vertical/registry.py::detect_vertical_intent`),
+/// Detect a single named vertical type on `query` without calling other detectors.
+pub fn detect_vertical_by_type(kind: &str, query: &str) -> Option<VerticalIntent> {
+    match kind {
+        "cve" => detect_cve(query),
+        "doi" => detect_doi(query),
+        "arxiv" => detect_arxiv(query),
+        "pypi" => detect_pypi(query),
+        "npm" => detect_npm(query),
+        "github" => detect_github(query),
+        "ip" => detect_ip(query),
+        "hf_papers" => detect_hf_papers(query),
+        "semantic_scholar" => detect_semantic_scholar(query),
+        "stock" => detect_stock(query),
+        _ => None,
+    }
+}
+
+/// Ordered vertical intent detection chain (`vertical/registry::detect_vertical_intent`),
 /// excluding clock-dependent travel date slot resolution (reported separately via
 /// `looks_like_flight` / `looks_like_hotel`).
 pub fn detect_vertical_intent(query: &str) -> Option<VerticalIntent> {
@@ -1386,7 +1444,7 @@ pub fn detect_vertical_intent(query: &str) -> Option<VerticalIntent> {
         .or_else(|| detect_stock(q))
 }
 
-/// Explicit domain fan-out planner (`vertical/registry.py::_DOMAIN_PLANNERS`).
+/// Explicit domain fan-out planner (`vertical/registry::_DOMAIN_PLANNERS`).
 pub fn plan_domain_subtypes(domain: &str, query: &str) -> Vec<VerticalPlan> {
     match domain {
         "academic" => {
@@ -1710,7 +1768,16 @@ mod tests {
             bing_market_for_query("大模型推理框架", ""),
             ("zh-CN", "zh-hans")
         );
+        assert_eq!(
+            bing_market_for_query("香港天文台 一號 八號 熱帶氣旋警告 信號 方向", ""),
+            ("zh-HK", "zh-hant")
+        );
+        assert_eq!(
+            bing_market_for_query("香港天文台 一號 八號 熱帶氣旋警告 信號 方向", "zh-CN"),
+            ("zh-HK", "zh-hant")
+        );
         assert_eq!(bing_market_for_query("rust", "ja"), ("ja-JP", "ja"));
+        assert_eq!(bing_market_for_query("東京の天気", ""), ("ja-JP", "ja"));
         assert_eq!(
             bing_accept_language("zh-CN", "zh-hans"),
             "zh-CN, zh-hans;q=0.9, en;q=0.8"

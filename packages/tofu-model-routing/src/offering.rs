@@ -1,5 +1,5 @@
 //! Declared Model inheritance inside the owner routing aggregate, ported from
-//! `lib/model_routing/offering_metadata.py`.
+//! `packages/tofu-model-routing/src`.
 //!
 //! The v2 Offering schema owns the two-field vocabulary. Legacy unmarked
 //! values remain explicit overrides; fallback budgets never become measured
@@ -7,8 +7,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::error::RoutingError;
 use crate::json_util::{as_plain_object, is_positive_exact_int};
-use crate::rpc::RoutingError;
 
 pub const MODEL_METADATA_FIELDS: [&str; 2] = ["capabilities", "context_window"];
 /// Admission budget for an unbound ID-only listing, never a provider claim.
@@ -132,23 +132,164 @@ mod tests {
     }
 
     #[test]
-    fn the_declared_vocabulary_is_the_schema_vocabulary() {
-        assert_eq!(MODEL_METADATA_FIELDS, ["capabilities", "context_window"]);
-        assert_eq!(UNKNOWN_CONTEXT_ADMISSION_BUDGET, 32_768);
+    fn inherited_vocabulary_matches_v2_schema_and_rejects_unknown_or_malformed_fields() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../contracts/model_routing_v2.schema.json"
+        ))
+        .unwrap();
+        let prop = &schema["$defs"]["offering"]["properties"]["inherited_model_fields"];
+        let schema_vocab: Vec<&str> = prop["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(schema_vocab, MODEL_METADATA_FIELDS.to_vec());
+        assert_eq!(
+            prop["maxItems"].as_u64(),
+            Some(MODEL_METADATA_FIELDS.len() as u64)
+        );
+
+        // Missing field yields empty list; valid vocabulary sorts deterministically.
+        assert_eq!(
+            inherited_model_fields_val(&json!({})).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            inherited_model_fields_val(&json!({
+                "inherited_model_fields": ["context_window", "capabilities"]
+            }))
+            .unwrap(),
+            names(&["capabilities", "context_window"])
+        );
+
+        // Non-object, non-array, non-string element, unknown field, and duplicates all fail with exact field.
+        for bad in [
+            json!("not-an-object"),
+            json!({"inherited_model_fields": "capabilities"}),
+            json!({"inherited_model_fields": [123]}),
+            json!({"inherited_model_fields": ["actual_pricing"]}),
+            json!({"inherited_model_fields": ["capabilities", "capabilities"]}),
+        ] {
+            let err = inherited_model_fields_val(&bad).unwrap_err();
+            assert_eq!(err.field, "inherited_model_fields");
+            assert_eq!(err.message, "invalid inherited Model fields");
+        }
     }
 
     #[test]
-    fn declared_context_window_handles_big_ints_and_rejects_bools() {
+    fn apply_inherited_model_fields_refreshes_marked_fields_and_preserves_explicit_overrides() {
+        let model = json!({
+            "capabilities": ["chat", "vision"],
+            "context_window": 256_000,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        // Only `context_window` marked inherited -> `capabilities` explicit override stays intact.
+        let mut partial = json!({
+            "inherited_model_fields": ["context_window"],
+            "capabilities": ["chat"],
+            "context_window": 32_768,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_inherited_model_fields_val(&mut partial, Some(&model)).unwrap();
+        assert_eq!(partial["capabilities"], json!(["chat"]));
+        assert_eq!(partial["context_window"], json!(256_000));
+        assert_eq!(partial["inherited_model_fields"], json!(["context_window"]));
+
+        // Both marked in reverse order -> sorted and both refreshed from model.
+        let mut both = json!({
+            "inherited_model_fields": ["context_window", "capabilities"],
+            "capabilities": ["chat"],
+            "context_window": 8_192,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_inherited_model_fields_val(&mut both, Some(&model)).unwrap();
+        assert_eq!(
+            both["inherited_model_fields"],
+            json!(["capabilities", "context_window"])
+        );
+        assert_eq!(both["capabilities"], json!(["chat", "vision"]));
+        assert_eq!(both["context_window"], json!(256_000));
+
+        // Pending identity (model = None) validates/sorts field names without clobbering local values.
+        let mut pending = json!({
+            "inherited_model_fields": ["context_window", "capabilities"],
+            "context_window": 32_768,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_inherited_model_fields_val(&mut pending, None).unwrap();
+        assert_eq!(
+            pending["inherited_model_fields"],
+            json!(["capabilities", "context_window"])
+        );
+        assert_eq!(pending["context_window"], json!(32_768));
+
+        // Unknown field inside apply_inherited_model_fields_val is rejected.
+        let mut invalid = json!({"inherited_model_fields": ["pricing"]})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = apply_inherited_model_fields_val(&mut invalid, Some(&model)).unwrap_err();
+        assert_eq!(err.field, "inherited_model_fields");
+    }
+
+    #[test]
+    fn discovery_context_budget_enforces_positive_exact_ints_and_falls_back_to_admission_budget() {
+        // Explicit context_window wins over context_length.
+        assert_eq!(
+            discovery_context_budget_val(
+                &json!({"context_window": 128_000, "context_length": 64_000})
+            ),
+            json!(128_000)
+        );
+        // Falls back to context_length when context_window is invalid.
+        assert_eq!(
+            discovery_context_budget_val(&json!({"context_window": 0, "context_length": 65_536})),
+            json!(65_536)
+        );
+        // Zero, negative, bool, float, string, missing, and non-object all fall back to admission budget.
+        for fallback_case in [
+            json!({}),
+            json!({"context_window": 0}),
+            json!({"context_window": -4096}),
+            json!({"context_window": true}),
+            json!({"context_window": 128000.5}),
+            json!({"context_window": "128000"}),
+            json!(["not-an-object"]),
+        ] {
+            assert_eq!(
+                declared_context_window_val(&fallback_case),
+                None,
+                "expected None for {fallback_case}"
+            );
+            assert_eq!(
+                discovery_context_budget_val(&fallback_case),
+                json!(UNKNOWN_CONTEXT_ADMISSION_BUDGET),
+                "expected admission budget for {fallback_case}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_context_window_accepts_large_ints_and_rejects_bools() {
+        // Standard serde_json stores integer literals beyond `u64` as `f64`
+        // (the workspace keeps `arbitrary_precision` disabled so internally
+        // tagged enums keep decoding), so the admitted value is the rounded
+        // finite integer rather than the original literal.
         let big: Value =
             serde_json::from_str(r#"{"context_window": 1208925819614629174706176}"#).unwrap();
-        assert_eq!(
-            declared_context_window_val(&big)
-                .unwrap()
-                .as_number()
-                .unwrap()
-                .as_str(),
-            "1208925819614629174706176"
-        );
+        let declared = declared_context_window_val(&big).unwrap();
+        let declared = declared.as_f64().unwrap();
+        assert!(declared > 1.0e24 && declared.fract() == 0.0);
         assert_eq!(
             declared_context_window_val(&json!({"context_window": true, "context_length": 16384})),
             Some(json!(16384))

@@ -597,3 +597,414 @@ fn dispatchable_index_and_recovery_settlement_commit_atomically_under_io_faults(
         );
     }
 }
+
+#[test]
+fn atomic_human_turn_birth_preserves_the_authenticated_worker_principal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let auth = json!({"kind":"user","subject_id":"account:browser","owner_user_id":11,"tenant_id":"7","scopes":[]});
+    let request_body = json!({
+        "conversation_id":"authenticated-chat", "user_id":11, "command_id":"browser-send",
+        "input_projection":{"content":"A real user message"}, "conversation_defaults":{"allowCreate":true},
+        "config":{"model":"fixture","_conversationExecutionIdentity":{"version":1,"attended":true,"principal":auth}},
+        "dispatch_mode":"conversation_executor", "dispatch_worker":true, "dispatch_principal":auth,
+        "require_new_conversation": true,
+    });
+    let mut mismatched = request_body.clone();
+    mismatched["dispatch_principal"]["tenant_id"] = json!("22");
+    mismatched["config"]["_conversationExecutionIdentity"]["principal"]["tenant_id"] = json!("22");
+    assert!(execute(&mut database, &request("turn.create_pair",11,mismatched,Some("foreign-tenant")),1000).is_err());
+    let accepted = execute(&mut database,&request("turn.create_pair",11,request_body.clone(),Some("browser-ok")),1001).unwrap();
+    let replay = execute(&mut database,&request("turn.create_pair",11,request_body.clone(),Some("browser-retry")),1002).unwrap();
+    assert_eq!(replay["attempt"]["attemptId"], accepted["attempt"]["attemptId"]);
+    assert_eq!(replay["idempotentReplay"], true);
+    let task = &accepted["attempt"]["taskId"];
+    assert!(task.as_str().is_some_and(|task| task.starts_with("conversation-attempt:")));
+    let job = execute(&mut database,&request("worker_job.get",11,json!({"user_id":11,"task_id":task}),None),1003).unwrap();
+    assert_eq!(job["payload"]["principal"], auth);
+    let mut raced = request_body;
+    raced["command_id"] = json!("competing-browser-send");
+    let rejection = execute(&mut database, &request("turn.create_pair", 11, raced,
+        Some("competing-browser-send")), 1004).unwrap_err();
+    assert!(rejection.to_string().contains("turn_lane_advanced"), "{rejection}");
+}
+
+#[test]
+fn atomic_attended_regenerate_keeps_the_turn_and_queues_exactly_one_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let conversation = "browser-regenerate";
+    let call = |db: &mut AuthorityDatabase, operation, body, command, now| {
+        execute(db, &request(operation, 11, body, command), now)
+    };
+    call(&mut database, "conversation.create", json!({
+        "conv_id":conversation,"user_id":11,"title":"Regenerate",
+    }), Some("create"), 1000).unwrap();
+    let original = call(&mut database, "turn.append_settled", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"input","turn_id":"input",
+        "actor":"human","kind":"input","projection":{"content":"Original text","timestamp":123,
+            "originalContent":"old source","translatedContent":"old translation"},
+    }), Some("fixture-input"), 1001).unwrap();
+    let source = call(&mut database, "turn.append_settled", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"reply","turn_id":"reply",
+        "actor":"assistant","kind":"reply","parent_turn_id":"input",
+        "projection":{"content":"Original response"},"settlement":{"outcome":"completed"},
+    }), Some("fixture-reply"), 1002).unwrap();
+    let auth = json!({"kind":"user","subject_id":"account:browser","owner_user_id":11,"tenant_id":"7","scopes":[]});
+    let payload = json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"new-attempt","turn_id":"reply",
+        "expected_conversation_revision":source["conversationRevision"],
+        "expected_projection_revision":source["turn"]["projectionRevision"],
+        "expected_input_projection_revision":original["turn"]["projectionRevision"],
+        "input_update":{"content":"Edited text","contextSnapshot":{"snapshot":{"model":"fixture"}}},
+        "operation":"regenerate","dispatch_mode":"conversation_executor",
+        "target_actor":"assistant","target_kind":"reply","dispatch_principal":auth,
+        "config":{"model":"fixture","_dispatchRequestStartedAtMs":1003,
+            "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":auth}},
+    });
+    let mut stale = payload.clone();
+    stale["expected_conversation_revision"] = json!(0);
+    let error = call(&mut database, "turn.attempt.create", stale, Some("stale"), 1004).unwrap_err();
+    assert_eq!(error.code(), "turn_lane_advanced");
+    let mut stale_parent = payload.clone();
+    stale_parent["expected_input_projection_revision"] = json!(0);
+    let error = call(&mut database, "turn.attempt.create", stale_parent, Some("stale-parent"), 1004).unwrap_err();
+    assert_eq!(error.code(), "turn_projection_stale");
+    let accepted = call(&mut database, "turn.attempt.create", payload.clone(), Some("retry"), 1005).unwrap();
+    assert_eq!(accepted["turn"]["turnId"], "reply");
+    assert_eq!(accepted["turn"]["status"], "pending");
+    assert_eq!(accepted["_needsStart"], false);
+    assert_eq!(accepted["turn"]["projection"]["content"], "");
+    let edited = &accepted["submittedTurn"];
+    assert_eq!(edited["turnId"], "input");
+    assert_eq!(edited["projection"]["content"], "Edited text");
+    assert_eq!(edited["projection"]["segments"][0]["text"], "Edited text");
+    assert_eq!(edited["projection"]["timestamp"], 123);
+    assert_eq!(edited["projection"]["contextSnapshot"]["snapshot"]["model"], "fixture");
+    assert!(edited["projection"].get("translatedContent").is_none());
+    let replay = call(&mut database, "turn.attempt.create", payload, Some("replay"), 1006).unwrap();
+    assert_eq!(replay["idempotentReplay"], true);
+    assert_eq!(replay["attempt"], accepted["attempt"]);
+    assert_eq!(replay["submittedTurn"], accepted["submittedTurn"]);
+    let job = call(&mut database, "worker_job.get", json!({
+        "user_id":11,"task_id":accepted["attempt"]["taskId"],
+    }), None, 1007).unwrap();
+    assert_eq!(job["status"], "queued");
+    assert_eq!(job["payload"]["principal"], auth);
+    assert_eq!(job["payload"]["operation"], "regenerate");
+}
+
+/// A delegated Worker Turn is born from a `dispatch_worker` request. The
+/// `dispatch_mode` declaration is optional on the wire, so a direct-dispatch
+/// request that omits it must still birth a claimable Attempt and never need a
+/// queue binding (`turn.create_pair` used to refuse it with
+/// `database_protocol_error`, which broke every `delegate_project_work`).
+#[test]
+fn direct_worker_dispatch_without_a_dispatch_mode_declaration_births_a_claimable_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let birth = |database: &mut AuthorityDatabase, command: &str, projection: &str, now_ms| {
+        execute(
+            database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "delegated-worker",
+                    "user_id": 11,
+                    "command_id": command,
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "input_projection": {"content": projection},
+                    "dispatch_worker": true,
+                    "require_new_conversation": true,
+                    "config": {"model": "dispatch-model", "sessionRole": "task_worker_l2"},
+                    "conversation_defaults": {"allowCreate": true, "title": "Delegated Worker"},
+                    "now": now_ms,
+                }),
+                Some(command),
+            ),
+            now_ms,
+        )
+    };
+    let pair = birth(&mut database, "delegate-turn", "Add parser tests", 1_000).unwrap();
+    assert_eq!(pair["attempt"]["status"], "pending");
+    assert_eq!(pair["_needsStart"], false);
+    // Worker dispatch is a direct conversation-executor birth: the worker job is
+    // bound with the pair, so nothing waits for a queue row or a later claim.
+    let task_id = pair["attempt"]["taskId"]
+        .as_str()
+        .filter(|task| !task.is_empty())
+        .unwrap_or_else(|| panic!("delegated worker task: {pair}"))
+        .to_owned();
+    let job = execute(
+        &mut database,
+        &request(
+            "worker_job.get",
+            11,
+            json!({"user_id": 11, "task_id": task_id}),
+            None,
+        ),
+        1_500,
+    )
+    .unwrap();
+    assert_eq!(job["status"], "queued");
+    assert!(
+        execute(
+            &mut database,
+            &request(
+                "queue.list",
+                11,
+                json!({"conv_id": "delegated-worker", "user_id": 11, "mode": "full"}),
+                None,
+            ),
+            1_600,
+        )
+        .unwrap()
+        .as_array()
+        .is_some_and(Vec::is_empty),
+        "direct worker dispatch must not create a queue binding"
+    );
+    assert_eq!(
+        dispatchable_attempts(&mut database, 2_500).unwrap(),
+        json!([])
+    );
+}
+
+/// The explicit pairing that in-tree callers use stays accepted, so the fix
+/// widens the contract instead of moving it.
+#[test]
+fn direct_worker_dispatch_keeps_accepting_the_explicit_conversation_executor_pairing() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let pair = execute(
+        &mut database,
+        &request(
+            "turn.create_pair",
+            11,
+            json!({
+                "conversation_id": "explicit-worker",
+                "user_id": 11,
+                "command_id": "explicit-turn",
+                "input_actor": "virtual_user",
+                "input_projection": {"content": "Run the suite"},
+                "dispatch_mode": "conversation_executor",
+                "dispatch_worker": true,
+                "config": {"model": "dispatch-model"},
+                "conversation_defaults": {"allowCreate": true, "title": "Explicit Worker"},
+            }),
+            Some("explicit-turn"),
+        ),
+        1_000,
+    )
+    .unwrap();
+    let task_id = pair["attempt"]["taskId"]
+        .as_str()
+        .filter(|task| !task.is_empty())
+        .unwrap_or_else(|| panic!("explicit worker task: {pair}"))
+        .to_owned();
+    let job = execute(
+        &mut database,
+        &request(
+            "worker_job.get",
+            11,
+            json!({"user_id": 11, "task_id": task_id}),
+            None,
+        ),
+        1_500,
+    )
+    .unwrap();
+    assert_eq!(job["status"], "queued");
+}
+
+/// Queued delivery keeps its own path: a bound queue never becomes direct
+/// executor work, and activating the lane hands exactly one attempt to the
+/// dispatchable index even when the lane holds a backlog.
+#[test]
+fn queued_lane_backlog_stays_queued_and_activates_one_direct_attempt_at_a_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    execute(
+        &mut database,
+        &request(
+            "conversation.create",
+            11,
+            json!({"conv_id": "backlog-lane", "user_id": 11, "title": "Backlog"}),
+            Some("backlog-lane-create"),
+        ),
+        1_000,
+    )
+    .unwrap();
+    for index in 0..8 {
+        let lane = format!("backlog-lane-{index}");
+        execute(
+            &mut database,
+            &request(
+                "conversation.create",
+                11,
+                json!({"conv_id": lane, "user_id": 11, "title": lane}),
+                Some(&format!("{lane}-create")),
+            ),
+            1_000 + index,
+        )
+        .unwrap();
+        let queued = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": lane,
+                    "user_id": 11,
+                    "command_id": format!("backlog-{index}"),
+                    "input_actor": "human",
+                    "input_projection": {"content": format!("queued {index}")},
+                    "queue_binding": {"queueId": format!("{lane}-queue")},
+                    "config": {"model": "dispatch-model"},
+                }),
+                Some(&format!("backlog-{index}")),
+            ),
+            1_100 + index,
+        )
+        .unwrap();
+        assert_eq!(queued["queued"], true, "row {index}: {queued}");
+        assert_eq!(queued["attempt"]["taskId"], json!(""));
+    }
+    assert_eq!(
+        dispatchable_attempts(&mut database, 1_500).unwrap(),
+        json!([])
+    );
+
+    let activated = execute(
+        &mut database,
+        &request(
+            "turn.queue.activate",
+            11,
+            json!({"conversation_id": "backlog-lane-0", "queue_id": "backlog-lane-0-queue",
+                   "user_id": 11}),
+            Some("backlog-lane-activate"),
+        ),
+        2_000,
+    )
+    .unwrap();
+    // Activation promotes the bound lane into one live Turn; queued human work
+    // never leaks into the worker-dispatch index, and the other seven lanes keep
+    // their own bound item.
+    let activated_attempt = activated["attempt"]["attemptId"].as_str().unwrap();
+    let live = execute(
+        &mut database,
+        &request(
+            "turn.attempt.get",
+            11,
+            json!({"attempt_id": activated_attempt, "user_id": 11}),
+            None,
+        ),
+        2_400,
+    )
+    .unwrap();
+    assert_eq!(live["attemptId"], json!(activated_attempt));
+    assert_eq!(
+        dispatchable_attempts(&mut database, 2_500).unwrap(),
+        json!([])
+    );
+    for index in 0..8 {
+        let lane = format!("backlog-lane-{index}");
+        let listed = execute(
+            &mut database,
+            &request(
+                "queue.list",
+                11,
+                json!({"conv_id": lane, "user_id": 11, "mode": "full"}),
+                None,
+            ),
+            2_600,
+        )
+        .unwrap();
+        let expected: usize = if index == 0 { 0 } else { 1 };
+        assert_eq!(
+            listed.as_array().unwrap().len(),
+            expected,
+            "lane {lane} after activating lane 0: {listed}"
+        );
+    }
+}
+
+/// Worker dispatch that really is queued, or that declares a different mode,
+/// stays a protocol error with the documented message.
+#[test]
+fn worker_dispatch_conflicts_stay_refused_with_the_documented_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let refused = |database: &mut AuthorityDatabase, extra: Value, command: &str, now_ms| {
+        let mut body = json!({
+            "conversation_id": "conflict-worker",
+            "user_id": 11,
+            "command_id": command,
+            "input_actor": "human",
+            "input_projection": {"content": "conflict"},
+            "dispatch_worker": true,
+            "config": {"model": "dispatch-model"},
+            "conversation_defaults": {"allowCreate": true, "title": "Conflict Worker"},
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        execute(
+            database,
+            &request("turn.create_pair", 11, body, Some(command)),
+            now_ms,
+        )
+        .unwrap_err()
+    };
+    let queued_dispatch = refused(
+        &mut database,
+        json!({"queue_binding": {"queueId": "conflict-queue"}}),
+        "conflict-queued",
+        1_000,
+    );
+    assert_eq!(queued_dispatch.code(), "database_protocol_error");
+    assert!(
+        format!("{queued_dispatch:?}")
+            .contains("dispatch_worker requires conversation_executor dispatch without a queue binding"),
+        "{queued_dispatch:?}"
+    );
+    let foreign_mode = refused(
+        &mut database,
+        json!({"dispatch_mode": "queued_lane_dispatch"}),
+        "conflict-mode",
+        1_100,
+    );
+    assert_eq!(foreign_mode.code(), "database_protocol_error");
+    assert!(
+        format!("{foreign_mode:?}").contains("unsupported dispatch_mode"),
+        "{foreign_mode:?}"
+    );
+    // Refusals are total: nothing was written, so the same command id still
+    // births a live Turn once the request drops the conflict.
+    assert_eq!(
+        dispatchable_attempts(&mut database, 1_500).unwrap(),
+        json!([])
+    );
+    let accepted = execute(
+        &mut database,
+        &request(
+            "turn.create_pair",
+            11,
+            json!({
+                "conversation_id": "conflict-worker",
+                "user_id": 11,
+                "command_id": "conflict-queued",
+                "input_actor": "human",
+                "input_projection": {"content": "conflict"},
+                "dispatch_worker": true,
+                "config": {"model": "dispatch-model"},
+                "conversation_defaults": {"allowCreate": true, "title": "Conflict Worker"},
+            }),
+            Some("conflict-queued"),
+        ),
+        1_600,
+    )
+    .unwrap();
+    assert_ne!(accepted["attempt"]["attemptId"], json!(null));
+    assert_eq!(accepted["idempotentReplay"], false);
+}

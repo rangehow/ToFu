@@ -13,6 +13,10 @@ import {
   type TurnFinishPresentation,
 } from '../turn-finish';
 import {
+  isAgentApiRound,
+  resolveTurnServingRoute,
+} from '../turn-serving-route';
+import {
   type ConversationBlockViewModel,
   type TurnMetadataViewModel,
   type TranslationDisplayMode,
@@ -33,14 +37,31 @@ function failureText(value: unknown): string {
   return '';
 }
 
+const LEGACY_FALLBACK_TAG_RE = /^FALLBACK(?:$|[-_])/i;
+
+function hasLegacyFallbackRoundTag(projection: TurnProjection): boolean {
+  const lastTag = projection.lastRoundUsage?.tag;
+  if (typeof lastTag === 'string' && LEGACY_FALLBACK_TAG_RE.test(lastTag.trim())) {
+    return true;
+  }
+  const rounds = projection.apiRounds;
+  if (!Array.isArray(rounds)) return false;
+  return rounds.some((round) => {
+    if (!isAgentApiRound(round)) return false;
+    const tag = (round as Readonly<Record<string, unknown>>).tag;
+    return typeof tag === 'string' && LEGACY_FALLBACK_TAG_RE.test(tag.trim());
+  });
+}
+
 export function metadataFrom(
   projection: TurnProjection,
   blocks: ReadonlyArray<ConversationBlockViewModel>,
   preferredTranslationMode: TranslationDisplayMode,
   activity?: TranslationActivity,
   costSignature?: string,
+  requestedModelHint?: string,
 ): TurnMetadataViewModel {
-  const hasFallback = Boolean(
+  const hasExplicitFallback = Boolean(
     projection.fallbackModel || projection.fallbackFrom
     || projection.fallbackReason || projection.fallbackKind,
   );
@@ -50,6 +71,25 @@ export function metadataFrom(
         (transition) => transition.kind !== 'initial',
       ),
     );
+  // Historical projections written before `LiveProjection` persisted
+  // `model_fallback` still stamped `tag: "FALLBACK"` on the serving round.
+  // Surface the recorded switch honestly (requested model from the parent
+  // turn's contextSnapshot when distinct, never inventing a failure cause).
+  let legacyFallback: TurnMetadataViewModel['fallback'] | undefined;
+  if (!hasExplicitFallback && !fallbackInTimeline && hasLegacyFallbackRoundTag(projection)) {
+    const route = resolveTurnServingRoute(projection);
+    const actualModel = route.model || route.logicalModel || projection.model || '';
+    const hint = typeof requestedModelHint === 'string' ? requestedModelHint.trim() : '';
+    const candidateFrom = hint
+      || (projection.model && projection.model !== actualModel ? projection.model : '');
+    const fromModel = candidateFrom && candidateFrom !== actualModel ? candidateFrom : '';
+    if (actualModel) {
+      legacyFallback = {
+        model: actualModel,
+        ...(fromModel ? { from: fromModel } : {}),
+      };
+    }
+  }
   const translationAvailable = blocks.some((block) => (
     (block.kind === 'text' || block.kind === 'thinking')
       && Boolean(block.translatedMarkdown)
@@ -92,12 +132,12 @@ export function metadataFrom(
     ...(projection.orchestration
       ? { orchestration: projection.orchestration } : {}),
     ...(projection.origin ? { origin: projection.origin } : {}),
-    ...(hasFallback ? { fallback: {
+    ...(hasExplicitFallback ? { fallback: {
       ...(projection.fallbackModel ? { model: projection.fallbackModel } : {}),
       ...(projection.fallbackFrom ? { from: projection.fallbackFrom } : {}),
       ...(projection.fallbackReason ? { reason: projection.fallbackReason } : {}),
       ...(projection.fallbackKind ? { kind: projection.fallbackKind } : {}),
-    } } : {}),
+    } } : legacyFallback ? { fallback: legacyFallback } : {}),
     fallbackInTimeline,
     translation: {
       completed,
@@ -115,6 +155,22 @@ export function metadataFrom(
   };
 }
 
+/** True only when a turn carries explicit recorded acceptance-review state or criteria. */
+export function hasRecordedTurnReview(reviewState: unknown): boolean {
+  if (!reviewState || typeof reviewState !== 'object' || Array.isArray(reviewState)) {
+    return false;
+  }
+  const rec = reviewState as Readonly<Record<string, unknown>>;
+  if (Array.isArray(rec.criteria) && rec.criteria.length > 0) return true;
+  if (typeof rec.status === 'string') {
+    const status = rec.status.trim().toLowerCase();
+    if (status && status !== 'unconfigured') return true;
+  }
+  if (typeof rec.requirementsRevision === 'number' && rec.requirementsRevision > 0) return true;
+  if (typeof rec.decisionsRevision === 'number' && rec.decisionsRevision > 0) return true;
+  return false;
+}
+
 export function actionsFor(
   actor: TurnRecord['actor'],
   laneId: string,
@@ -125,12 +181,29 @@ export function actionsFor(
   taskId: string | undefined,
   requestInspectorEnabled: boolean,
   backgroundCommandInjected: boolean,
+  internalCoordinationTurn = false,
+  recordedReview: boolean | unknown = false,
 ): ConversationTurnActionViewModel[] {
   const disabled = Boolean(commandPending);
   if (laneId !== 'main') {
     return [{ action: 'copy', disabled: false }];
   }
-  const review: ConversationTurnActionViewModel[] = actor === 'assistant' && !backgroundCommandInjected
+  if (internalCoordinationTurn) {
+    if (status === 'pending' || status === 'running') return [];
+    return [
+      { action: 'copy', disabled: false },
+      ...(requestInspectorEnabled && taskId
+        ? [{ action: 'inspect' as const, operation: taskId, disabled: false }]
+        : []),
+      { action: 'delete', disabled },
+    ];
+  }
+  const hasReview = typeof recordedReview === 'boolean'
+    ? recordedReview
+    : hasRecordedTurnReview(recordedReview);
+  const review: ConversationTurnActionViewModel[] = actor === 'assistant'
+    && !backgroundCommandInjected
+    && hasReview
     ? [{ action: 'review', disabled: false }] : [];
   if (status === 'pending' || status === 'running') return review;
   const actions: ConversationTurnActionViewModel[] = [

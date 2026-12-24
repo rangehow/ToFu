@@ -5,9 +5,11 @@
 //! performs exactly one Hello negotiation, and is the only supported bridge
 //! from decoded protocol requests to the semantic executor.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,7 +38,7 @@ use response::DispatchedResponse;
 
 #[derive(Clone, Debug)]
 pub struct FrameAdmissionBudget {
-    shared: Arc<Mutex<FrameAdmissionState>>,
+    shared: Arc<FrameAdmissionAtomics>,
     memory_hint_bytes: usize,
 }
 
@@ -52,13 +54,33 @@ pub struct FrameAdmissionMetrics {
 }
 
 #[derive(Debug, Default)]
-struct FrameAdmissionState {
-    metrics: FrameAdmissionMetrics,
+struct FrameAdmissionAtomics {
+    in_flight_frames: AtomicUsize,
+    in_flight_bytes: AtomicUsize,
+    peak_in_flight_frames: AtomicUsize,
+    peak_in_flight_bytes: AtomicUsize,
+    memory_buffer_bytes: AtomicUsize,
+    file_buffer_bytes: AtomicUsize,
+    owned_payload_bytes: AtomicUsize,
+}
+
+impl FrameAdmissionAtomics {
+    fn checked_fetch_add(counter: &AtomicUsize, delta: usize) -> Option<usize> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(delta)?;
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(next),
+                Err(observed) => current = observed,
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct FrameAdmissionGuard {
-    shared: Arc<Mutex<FrameAdmissionState>>,
+    shared: Arc<FrameAdmissionAtomics>,
     bytes: usize,
     storage: FrameStorage,
 }
@@ -99,22 +121,49 @@ impl FrameAdmissionBudget {
                 "invalid storage.v2 frame size",
             ));
         }
-        let mut state = self
-            .shared
-            .lock()
-            .map_err(|_| io::Error::other("storage.v2 frame budget is poisoned"))?;
-        let spilled = state
-            .metrics
-            .memory_buffer_bytes
-            .checked_add(bytes)
-            .is_none_or(|next| next > self.memory_hint_bytes);
+        let spilled = loop {
+            let current = self.shared.memory_buffer_bytes.load(Ordering::Acquire);
+            match current.checked_add(bytes) {
+                Some(next) if next <= self.memory_hint_bytes => {
+                    if self
+                        .shared
+                        .memory_buffer_bytes
+                        .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break false;
+                    }
+                }
+                _ => break true,
+            }
+        };
         let storage = if spilled {
+            self.shared
+                .file_buffer_bytes
+                .fetch_add(bytes, Ordering::AcqRel);
             FrameStorage::File
         } else {
             FrameStorage::Memory
         };
-        let guard = self.admit_locked(&mut state, bytes, storage)?;
-        Ok(FrameBufferPlan { guard, spilled })
+        match self.admit_totals(bytes, storage) {
+            Ok(guard) => Ok(FrameBufferPlan { guard, spilled }),
+            Err(error) => {
+                match storage {
+                    FrameStorage::Memory => {
+                        self.shared
+                            .memory_buffer_bytes
+                            .fetch_sub(bytes, Ordering::AcqRel);
+                    }
+                    FrameStorage::File => {
+                        self.shared
+                            .file_buffer_bytes
+                            .fetch_sub(bytes, Ordering::AcqRel);
+                    }
+                    FrameStorage::Payload => {}
+                }
+                Err(error)
+            }
+        }
     }
 
     fn admit_streamed_payload(&self, bytes: usize) -> io::Result<FrameAdmissionGuard> {
@@ -132,42 +181,49 @@ impl FrameAdmissionBudget {
         bytes: usize,
         storage: FrameStorage,
     ) -> io::Result<FrameAdmissionGuard> {
-        let mut state = self
-            .shared
-            .lock()
-            .map_err(|_| io::Error::other("storage.v2 frame budget is poisoned"))?;
-        self.admit_locked(&mut state, bytes, storage)
+        let guard = self.admit_totals(bytes, storage)?;
+        match storage {
+            FrameStorage::Memory => {
+                self.shared
+                    .memory_buffer_bytes
+                    .fetch_add(bytes, Ordering::AcqRel);
+            }
+            FrameStorage::File => {
+                self.shared
+                    .file_buffer_bytes
+                    .fetch_add(bytes, Ordering::AcqRel);
+            }
+            FrameStorage::Payload => {
+                self.shared
+                    .owned_payload_bytes
+                    .fetch_add(bytes, Ordering::AcqRel);
+            }
+        }
+        Ok(guard)
     }
 
-    fn admit_locked(
-        &self,
-        state: &mut FrameAdmissionState,
-        bytes: usize,
-        storage: FrameStorage,
-    ) -> io::Result<FrameAdmissionGuard> {
-        let next_frames = state
-            .metrics
-            .in_flight_frames
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("storage.v2 frame count accounting overflow"))?;
-        let next_bytes = state.metrics.in_flight_bytes.checked_add(bytes);
-        if next_bytes.is_none() {
+    fn admit_totals(&self, bytes: usize, storage: FrameStorage) -> io::Result<FrameAdmissionGuard> {
+        let Some(next_frames) =
+            FrameAdmissionAtomics::checked_fetch_add(&self.shared.in_flight_frames, 1)
+        else {
+            return Err(io::Error::other(
+                "storage.v2 frame count accounting overflow",
+            ));
+        };
+        let Some(next_bytes) =
+            FrameAdmissionAtomics::checked_fetch_add(&self.shared.in_flight_bytes, bytes)
+        else {
+            self.shared.in_flight_frames.fetch_sub(1, Ordering::AcqRel);
             return Err(crate::resource_exhaustion::accounting_overflow(
                 "storage.v2 frame byte accounting overflow",
             ));
-        }
-        state.metrics.in_flight_frames = next_frames;
-        state.metrics.in_flight_bytes = next_bytes.unwrap();
-        state.metrics.peak_in_flight_frames = state.metrics.peak_in_flight_frames.max(next_frames);
-        state.metrics.peak_in_flight_bytes = state
-            .metrics
+        };
+        self.shared
+            .peak_in_flight_frames
+            .fetch_max(next_frames, Ordering::AcqRel);
+        self.shared
             .peak_in_flight_bytes
-            .max(state.metrics.in_flight_bytes);
-        match storage {
-            FrameStorage::Memory => state.metrics.memory_buffer_bytes += bytes,
-            FrameStorage::File => state.metrics.file_buffer_bytes += bytes,
-            FrameStorage::Payload => state.metrics.owned_payload_bytes += bytes,
-        }
+            .fetch_max(next_bytes, Ordering::AcqRel);
         Ok(FrameAdmissionGuard {
             shared: Arc::clone(&self.shared),
             bytes,
@@ -176,24 +232,40 @@ impl FrameAdmissionBudget {
     }
 
     pub fn metrics(&self) -> io::Result<FrameAdmissionMetrics> {
-        self.shared
-            .lock()
-            .map(|state| state.metrics)
-            .map_err(|_| io::Error::other("storage.v2 frame budget is poisoned"))
+        Ok(FrameAdmissionMetrics {
+            in_flight_frames: self.shared.in_flight_frames.load(Ordering::Acquire),
+            in_flight_bytes: self.shared.in_flight_bytes.load(Ordering::Acquire),
+            peak_in_flight_frames: self.shared.peak_in_flight_frames.load(Ordering::Acquire),
+            peak_in_flight_bytes: self.shared.peak_in_flight_bytes.load(Ordering::Acquire),
+            memory_buffer_bytes: self.shared.memory_buffer_bytes.load(Ordering::Acquire),
+            file_buffer_bytes: self.shared.file_buffer_bytes.load(Ordering::Acquire),
+            owned_payload_bytes: self.shared.owned_payload_bytes.load(Ordering::Acquire),
+        })
     }
 }
 
 impl Drop for FrameAdmissionGuard {
     fn drop(&mut self) {
-        let Ok(mut state) = self.shared.lock() else {
-            return;
-        };
-        state.metrics.in_flight_frames = state.metrics.in_flight_frames.saturating_sub(1);
-        state.metrics.in_flight_bytes = state.metrics.in_flight_bytes.saturating_sub(self.bytes);
+        self.shared.in_flight_frames.fetch_sub(1, Ordering::AcqRel);
+        self.shared
+            .in_flight_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
         match self.storage {
-            FrameStorage::Memory => state.metrics.memory_buffer_bytes -= self.bytes,
-            FrameStorage::File => state.metrics.file_buffer_bytes -= self.bytes,
-            FrameStorage::Payload => state.metrics.owned_payload_bytes -= self.bytes,
+            FrameStorage::Memory => {
+                self.shared
+                    .memory_buffer_bytes
+                    .fetch_sub(self.bytes, Ordering::AcqRel);
+            }
+            FrameStorage::File => {
+                self.shared
+                    .file_buffer_bytes
+                    .fetch_sub(self.bytes, Ordering::AcqRel);
+            }
+            FrameStorage::Payload => {
+                self.shared
+                    .owned_payload_bytes
+                    .fetch_sub(self.bytes, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -270,6 +342,21 @@ struct PendingStreamedRequest {
 }
 
 impl PendingStreamedRequest {
+    fn append_map(
+        pending_map: &mut HashMap<[u8; 16], Self>,
+        chunk: crate::protocol::BlobChunk,
+        session: &StorageV2Session,
+        frame_budget: &FrameAdmissionBudget,
+        now_unix_ms: u64,
+    ) -> io::Result<()> {
+        let mut entry = pending_map.remove(&chunk.correlation_id);
+        let result = Self::append(&mut entry, chunk, session, frame_budget, now_unix_ms);
+        if let Some(state) = entry {
+            pending_map.insert(state.correlation_id, state);
+        }
+        result
+    }
+
     fn append(
         pending: &mut Option<Self>,
         chunk: crate::protocol::BlobChunk,
@@ -447,7 +534,7 @@ impl Drop for StorageV2Authenticator {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct StorageV2Session {
     authenticated_scope: AuthenticatedScope,
     negotiated: NegotiatedProtocol,
@@ -455,32 +542,9 @@ pub struct StorageV2Session {
 
 #[path = "server_bindings.rs"]
 mod bindings;
-pub(crate) use bindings::{StorageV2Bindings, StorageV2Stores};
+pub(crate) use bindings::{OwnedStorageV2Stores, StorageV2Stores};
 
 impl StorageV2Session {
-    pub(crate) fn admit_owned(
-        &self,
-        request: Request,
-        now_unix_ms: u64,
-        streamed: bool,
-    ) -> Result<crate::semantic::OwnedAdmittedRequest, Response> {
-        crate::semantic::admit_owned_request_preserving_request(
-            request,
-            self.negotiated,
-            self.authenticated_scope,
-            now_unix_ms,
-            streamed,
-        )
-        .map_err(|refused| {
-            let (error, request) = *refused;
-            error_response(
-                &request,
-                self.negotiated.schema_id,
-                SessionDispatchError::Admission(error),
-            )
-        })
-    }
-
     pub const fn negotiated(&self) -> NegotiatedProtocol {
         self.negotiated
     }
@@ -509,29 +573,6 @@ impl StorageV2Session {
             AuthorityGarbageCollectionBudget::conservative(),
         )
         .into_response()
-    }
-
-    pub(crate) fn admit_borrowed_query<'a>(
-        &self,
-        owner_id: u64,
-        tenant_id: Option<u64>,
-        schema_id: u32,
-        operation: &'a str,
-        payload_len: usize,
-        deadline_unix_ms: u64,
-        now_unix_ms: u64,
-    ) -> Option<(crate::semantic::AdmittedOperation<'a>, u64)> {
-        crate::semantic::admit_borrowed_query(
-            owner_id,
-            tenant_id,
-            schema_id,
-            operation,
-            payload_len,
-            deadline_unix_ms,
-            self.negotiated,
-            self.authenticated_scope,
-            now_unix_ms,
-        )
     }
 
     pub(crate) fn admit<'request>(
@@ -593,6 +634,24 @@ impl StorageV2Session {
         self.finish_admitted(admitted, result, notices)
     }
 
+    pub(crate) fn dispatch_admitted_compiled(
+        &self,
+        database: &mut AuthorityDatabase,
+        admitted: crate::semantic::AdmittedRequest<'_>,
+        ir: &crate::transaction_ir::TransactionIr,
+        now_unix_ms: u64,
+    ) -> DispatchedResponse {
+        let mut notices = Vec::new();
+        let result = crate::semantic_executor::execute_compiled_ir_with_notices(
+            database,
+            admitted,
+            ir,
+            now_unix_ms,
+            &mut notices,
+        );
+        self.finish_admitted(admitted, result, notices)
+    }
+
     fn finish_admitted(
         &self,
         admitted: crate::semantic::AdmittedRequest<'_>,
@@ -600,18 +659,54 @@ impl StorageV2Session {
         notices: Vec<crate::authority::ConversationCommitNotice>,
     ) -> DispatchedResponse {
         let request = admitted.request;
-        let result = result.and_then(|payload| {
-            if notices.is_empty() { return Ok(payload); }
-            let value: serde_json::Value = serde_json::from_slice(&payload).map_err(|_| crate::semantic_executor::integrity_failure("commit notice payload is not valid JSON"))?;
-            let events: Vec<_> = notices.into_iter().map(|notice| serde_json::json!({
-                "contract": crate::generated_storage_v2::COMMIT_NOTICE_CONTRACT, "topic": "conversation",
-                "userId": notice.user_id, "key": notice.key, "sequence": notice.sequence,
-            })).collect();
-            serde_json::to_vec(&serde_json::json!({"_storageCommitContract": crate::generated_storage_v2::COMMITTED_EVENTS_CONTRACT, "value": value, "events": events}))
-                .map(crate::transaction_ir::IrResponse::unverified)
-                .map_err(|_| crate::semantic_executor::integrity_failure("failed to serialize the commit-event envelope"))
-        })
-        .map_err(SessionDispatchError::Execution);
+        let result = result
+            .and_then(|payload| {
+                if notices.is_empty() {
+                    return Ok(payload);
+                }
+                if !payload.json_proven() {
+                    serde_json::from_slice::<serde::de::IgnoredAny>(&payload).map_err(|_| {
+                        crate::semantic_executor::integrity_failure(
+                            "commit notice payload is not valid JSON",
+                        )
+                    })?;
+                }
+                let mut out = Vec::with_capacity(payload.len() + 128 + notices.len() * 112);
+                let encode_err = || {
+                    crate::semantic_executor::integrity_failure(
+                        "failed to serialize the commit-event envelope",
+                    )
+                };
+                out.extend_from_slice(b"{\"_storageCommitContract\":");
+                serde_json::to_writer(
+                    &mut out,
+                    crate::generated_storage_v2::COMMITTED_EVENTS_CONTRACT,
+                )
+                .map_err(|_| encode_err())?;
+                out.extend_from_slice(b",\"value\":");
+                out.extend_from_slice(&payload);
+                out.extend_from_slice(b",\"events\":[");
+                for (idx, notice) in notices.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"{\"contract\":");
+                    serde_json::to_writer(
+                        &mut out,
+                        crate::generated_storage_v2::COMMIT_NOTICE_CONTRACT,
+                    )
+                    .map_err(|_| encode_err())?;
+                    out.extend_from_slice(b",\"topic\":\"conversation\",\"userId\":");
+                    let _ = write!(out, "{}", notice.user_id);
+                    out.extend_from_slice(b",\"key\":");
+                    serde_json::to_writer(&mut out, &notice.key).map_err(|_| encode_err())?;
+                    out.extend_from_slice(b",\"sequence\":");
+                    let _ = write!(out, "{}}}", notice.sequence);
+                }
+                out.extend_from_slice(b"]}");
+                Ok(crate::transaction_ir::IrResponse::unverified(out))
+            })
+            .map_err(SessionDispatchError::Execution);
         match result {
             Ok(payload) => DispatchedResponse::successful(request, payload),
             Err(error) => error_response(request, self.negotiated.schema_id, error).into(),
@@ -704,6 +799,7 @@ enum AuthorityPermit<'database> {
     Synchronous {
         _permit: crate::authority_admission::Permit<'database>,
     },
+    #[cfg(test)]
     Queued {
         _permit: crate::authority_admission::OwnedPermit,
     },
@@ -713,6 +809,7 @@ impl AuthorityPermit<'_> {
     fn admission(&self) -> &crate::authority_admission::AuthorityAdmission {
         match self {
             Self::Synchronous { _permit } => _permit.admission(),
+            #[cfg(test)]
             Self::Queued { _permit } => _permit.admission(),
         }
     }
@@ -755,7 +852,6 @@ fn acquire_authority_until<'database>(
     connection_alive: &mut impl FnMut() -> bool,
     admission: &'database crate::authority_admission::AuthorityAdmission,
 ) -> io::Result<AuthorityAcquisition<'database>> {
-    let _wait = crate::fsync_stats::ForegroundWait::start();
     let _stage = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_AUTHORITY_WAIT);
     let started_at = Instant::now();
     let wait_budget = Duration::from_millis(remaining_millis);
@@ -782,6 +878,7 @@ fn acquire_authority_until<'database>(
     )
 }
 
+#[cfg(test)]
 fn acquire_authority_owned_until<'database>(
     database: &'database Mutex<AuthorityDatabase>,
     remaining_millis: u64,
@@ -795,7 +892,6 @@ fn acquire_authority_owned_until<'database>(
             "queued permit belongs to another authority admission",
         ));
     }
-    let _wait = crate::fsync_stats::ForegroundWait::start();
     let stage = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_AUTHORITY_WAIT);
     acquire_authority_permit_until(
         database,
@@ -822,6 +918,10 @@ fn acquire_authority_permit_until<'database>(
     _stage: crate::fsync_stats::StageTimer,
 ) -> io::Result<AuthorityAcquisition<'database>> {
     let mutex_wait = crate::request_profile::Probe::new(crate::request_profile::MUTEX_WAIT);
+    // Only a `WouldBlock` below starts this observer: an uncontended
+    // `try_lock` success records no foreground wait pressure.
+    let mut contended_wait =
+        crate::authority_admission::ContendedForegroundWait::new(_permit.admission());
     loop {
         let observed_release = _permit.admission().release_generation();
         match database.try_lock() {
@@ -833,6 +933,7 @@ fn acquire_authority_permit_until<'database>(
                     );
                 drop(mutex_wait);
                 drop(_stage);
+                drop(contended_wait);
                 return Ok(AuthorityAcquisition::Acquired(AuthorityGuard {
                     authority,
                     _authority_release: authority_release,
@@ -854,6 +955,7 @@ fn acquire_authority_permit_until<'database>(
                     return Ok(AuthorityAcquisition::DeadlineElapsed);
                 }
                 let slice = (wait_budget - elapsed).min(AUTHORITY_MUTEX_WAIT_SLICE);
+                contended_wait.start();
                 _permit
                     .admission()
                     .wait_for_release_timeout(observed_release, slice)?;
@@ -940,7 +1042,6 @@ fn build_replica_until(
     purpose: ReplicaPurpose,
     published: Option<&crate::authority::PublishedQueryView>,
 ) -> io::Result<ReplicaBuildOutcome> {
-    let _wait = crate::fsync_stats::ForegroundWait::start();
     let started_at = Instant::now();
     let wait_budget = Duration::from_millis(remaining_millis);
     if !connection_alive() {
@@ -952,10 +1053,13 @@ fn build_replica_until(
     if database.is_poisoned() {
         return Err(io::Error::other("storage.v2 authority mutex is poisoned"));
     }
-    if let Some(view) = published.filter(|_| matches!(purpose, ReplicaPurpose::Query)) {
+    if let Some(view) = published {
         let result = {
             let _probe = crate::request_profile::Probe::new(crate::request_profile::REPLICA_BUILD);
-            view.try_build()
+            match purpose {
+                ReplicaPurpose::Query => view.try_build(),
+                ReplicaPurpose::Preparation => view.try_build_preparation(),
+            }
         };
         match result {
             Some(Ok(replica)) => return Ok(ReplicaBuildOutcome::Built(replica)),
@@ -1181,6 +1285,465 @@ pub(crate) fn serve_connection_until(
     }
 }
 
+/// Demand-created, zero-admission-cap dispatch pool for multiplexed
+/// `storage.v2` connections. Reuses idle workers via futex wakeup (~1-2 us) and
+/// spawns immediately when no worker is idle so hardware never caps or queues
+/// admitted RPCs; idle workers retire naturally after `idle_timeout`.
+pub(crate) struct DispatchWorkerPool {
+    stack_bytes: usize,
+    idle_timeout: Duration,
+    state: Arc<(Mutex<DispatchPoolState>, Condvar)>,
+}
+
+struct DispatchPoolState {
+    queue: VecDeque<Box<dyn FnOnce() + Send>>,
+    sleeping: usize,
+    waking: usize,
+    active_workers: usize,
+    closing: bool,
+}
+
+impl DispatchWorkerPool {
+    pub(crate) fn new(stack_bytes: usize, idle_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            stack_bytes,
+            idle_timeout,
+            state: Arc::new((
+                Mutex::new(DispatchPoolState {
+                    queue: VecDeque::new(),
+                    sleeping: 0,
+                    waking: 0,
+                    active_workers: 0,
+                    closing: false,
+                }),
+                Condvar::new(),
+            )),
+        })
+    }
+
+    pub(crate) fn execute(&self, task: Box<dyn FnOnce() + Send>) {
+        let (lock, cv) = &*self.state;
+        let need_spawn = {
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.queue.push_back(task);
+            if guard.sleeping > guard.waking {
+                guard.waking += 1;
+                cv.notify_one();
+                false
+            } else {
+                guard.active_workers += 1;
+                true
+            }
+        };
+        if !need_spawn {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let idle_timeout = self.idle_timeout;
+        let spawned = thread::Builder::new()
+            .name("tofu-db-v2-dispatch".to_owned())
+            .stack_size(self.stack_bytes)
+            .spawn(move || Self::worker_loop(state, idle_timeout));
+        if spawned.is_err() {
+            // If the OS refuses a thread spawn, run one queued task inline and
+            // release the worker slot so the request never hangs.
+            let inline_task = {
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.active_workers = guard.active_workers.saturating_sub(1);
+                if guard.active_workers == 0 {
+                    cv.notify_all();
+                }
+                guard.queue.pop_front()
+            };
+            if let Some(task) = inline_task {
+                task();
+            }
+        }
+    }
+
+    fn worker_loop(state: Arc<(Mutex<DispatchPoolState>, Condvar)>, idle_timeout: Duration) {
+        let (lock, cv) = &*state;
+        let mut ran_task = false;
+        loop {
+            let task = {
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(task) = guard.queue.pop_front() {
+                    Some(task)
+                } else if guard.closing {
+                    guard.active_workers = guard.active_workers.saturating_sub(1);
+                    if guard.active_workers == 0 {
+                        cv.notify_all();
+                    }
+                    return;
+                } else if ran_task {
+                    // Release the pool lock before running thread-local
+                    // `mi_collect`, then re-check the queue/closing flag so no
+                    // concurrent wakeup is ever missed.
+                    drop(guard);
+                    ran_task = false;
+                    crate::reclaim_thread_allocator_on_park();
+                    continue;
+                } else {
+                    guard.sleeping += 1;
+                    let waited = cv
+                        .wait_timeout(guard, idle_timeout)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut guard = waited.0;
+                    guard.sleeping -= 1;
+                    if guard.waking > 0 {
+                        guard.waking -= 1;
+                    }
+                    if let Some(task) = guard.queue.pop_front() {
+                        Some(task)
+                    } else if guard.closing || waited.1.timed_out() {
+                        guard.active_workers = guard.active_workers.saturating_sub(1);
+                        if guard.active_workers == 0 {
+                            cv.notify_all();
+                        }
+                        return;
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(task) = task {
+                task();
+                ran_task = true;
+            }
+        }
+    }
+
+    pub(crate) fn close_and_join(&self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closing = true;
+        cv.notify_all();
+        while guard.active_workers > 0 {
+            guard = cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+struct MuxWriterState<W> {
+    writer: W,
+    response_frames: u64,
+    write_error: Option<io::Error>,
+}
+
+struct InFlightGuard {
+    tracker: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.tracker;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+/// Full-duplex multiplexed `storage.v2` connection loop.
+///
+/// Decodes incoming frames continuously on the connection reader thread and
+/// dispatches each complete request concurrently onto `dispatch_pool`, writing
+/// responses back over the shared serialized writer as each completes (possibly
+/// out of order, matched by `correlation_id`). Long-lived commit watches never
+/// head-of-line block sibling reads/writes on the same socket, and client
+/// disconnect cancels parked watches immediately while letting already-admitted
+/// commits finish cleanly before teardown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_connection_multiplexed<R, W, S>(
+    reader: &mut R,
+    mut writer: W,
+    stores: Arc<OwnedStorageV2Stores>,
+    authenticator: &StorageV2Authenticator,
+    frame_budget: &FrameAdmissionBudget,
+    dispatch_pool: &Arc<DispatchWorkerPool>,
+    idle_timeout: Duration,
+    now_unix_ms: fn() -> u64,
+    stopping: &Arc<AtomicBool>,
+    wake_reader_on_write_error: S,
+) -> io::Result<ConnectionMetrics>
+where
+    R: Read,
+    W: Write + Send + 'static,
+    S: Fn() + Send + Sync + 'static,
+{
+    let first = read_frame_or_eof_with_buffer_plan(reader, |bytes| frame_budget.plan_frame(bytes))?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "storage.v2 connection closed before Hello",
+            )
+        })?;
+    let Message::Hello(hello) = first else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "storage.v2 first frame must be Hello",
+        ));
+    };
+    let session = authenticator.authenticate(&hello)?;
+    let acknowledgement = Message::Response(Response {
+        correlation_id: hello.correlation_id,
+        schema_id: session.negotiated().schema_id,
+        payload: Vec::new(),
+        status: 0,
+        error_code: None,
+        error_message: None,
+        retryable: false,
+    });
+    write_frame_with_buffer_plan(&mut writer, &acknowledgement, |bytes| {
+        frame_budget.plan_frame(bytes)
+    })?;
+
+    let mux_writer = Arc::new(Mutex::new(MuxWriterState {
+        writer,
+        response_frames: 1,
+        write_error: None,
+    }));
+    let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let conn_cancelled = Arc::new(AtomicBool::new(false));
+    let wake_reader = Arc::new(wake_reader_on_write_error);
+    let mut request_frames: u64 = 0;
+    let mut pending_streams: HashMap<[u8; 16], PendingStreamedRequest> = HashMap::new();
+    let mut idle_since: Option<Instant> = None;
+    let mut read_error: Option<io::Error> = None;
+
+    let is_alive = || !stopping.load(Ordering::Acquire) && !conn_cancelled.load(Ordering::Acquire);
+
+    loop {
+        if !is_alive() {
+            break;
+        }
+        let eviction_now_ms = now_unix_ms();
+        pending_streams.retain(|_, pending| pending.deadline_unix_ms > eviction_now_ms);
+        let message = match read_frame_or_idle_with_buffer_plan(reader, |bytes| {
+            frame_budget.plan_frame(bytes)
+        }) {
+            Ok(FrameRead::Message(message)) => {
+                idle_since = None;
+                message
+            }
+            Ok(FrameRead::Eof) => break,
+            Ok(FrameRead::IdleLapsed) => {
+                if !is_alive() {
+                    break;
+                }
+                let active_in_flight = *in_flight
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if active_in_flight > 0 {
+                    // Active requests (e.g. long-poll commit watches) keep the
+                    // session busy; only count idle time when nothing is running.
+                    idle_since = None;
+                    continue;
+                }
+                let started = idle_since.get_or_insert_with(Instant::now);
+                if started.elapsed() >= idle_timeout {
+                    break;
+                }
+                continue;
+            }
+            Err(error)
+                if !is_alive()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                break;
+            }
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        };
+
+        let admitted_at_ms = now_unix_ms();
+        let (request, streamed, stream_reservations) = match message {
+            Message::BlobChunk(chunk) => {
+                if let Err(error) = PendingStreamedRequest::append_map(
+                    &mut pending_streams,
+                    chunk,
+                    &session,
+                    frame_budget,
+                    admitted_at_ms,
+                ) {
+                    read_error = Some(error);
+                    break;
+                }
+                match request_frames.checked_add(1) {
+                    Some(next) => request_frames = next,
+                    None => {
+                        read_error = Some(io::Error::other("storage.v2 request metric overflow"));
+                        break;
+                    }
+                }
+                continue;
+            }
+            Message::Request(request) => {
+                if let Some(pending) = pending_streams.remove(&request.correlation_id) {
+                    match pending.consume(request) {
+                        Ok((assembled, reservations)) => (assembled, true, reservations),
+                        Err(error) => {
+                            read_error = Some(error);
+                            break;
+                        }
+                    }
+                } else {
+                    (request, false, Vec::new())
+                }
+            }
+            _ => {
+                read_error = Some(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "negotiated storage.v2 session accepts only request or blob-chunk messages",
+                ));
+                break;
+            }
+        };
+
+        match request_frames.checked_add(1) {
+            Some(next) => request_frames = next,
+            None => {
+                read_error = Some(io::Error::other("storage.v2 request metric overflow"));
+                break;
+            }
+        }
+
+        {
+            let mut count = in_flight
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *count += 1;
+        }
+        let guard = InFlightGuard {
+            tracker: Arc::clone(&in_flight),
+        };
+        let worker_stores = Arc::clone(&stores);
+        let worker_writer = Arc::clone(&mux_writer);
+        let worker_budget = frame_budget.clone();
+        let worker_stopping = Arc::clone(stopping);
+        let worker_cancel = Arc::clone(&conn_cancelled);
+        let worker_wake_reader = Arc::clone(&wake_reader);
+
+        dispatch_pool.execute(Box::new(move || {
+            let _in_flight_guard = guard;
+            let _stream_reservations = stream_reservations;
+            let stores_view = worker_stores.as_stores();
+            let mut local_now = now_unix_ms;
+            let mut local_alive = || {
+                !worker_stopping.load(Ordering::Acquire) && !worker_cancel.load(Ordering::Acquire)
+            };
+            let dispatched = dispatch_one_request_with_cancel(
+                &stores_view,
+                &session,
+                &request,
+                streamed,
+                admitted_at_ms,
+                &mut local_now,
+                &mut local_alive,
+                Some(&worker_cancel),
+            );
+            drop(_stream_reservations);
+
+            match dispatched {
+                Ok(RequestDispatch::Responded(response)) => {
+                    let mut w = worker_writer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if w.write_error.is_some() {
+                        return;
+                    }
+                    match write_response_frames(
+                        &mut w.writer,
+                        response.into_response(),
+                        &worker_budget,
+                    ) {
+                        Ok(written) => match w.response_frames.checked_add(written) {
+                            Some(next) => w.response_frames = next,
+                            None => {
+                                w.write_error =
+                                    Some(io::Error::other("storage.v2 response metric overflow"));
+                                worker_cancel.store(true, Ordering::Release);
+                                if let Some(control) = worker_stores.worker_control() {
+                                    control.notify_cancel();
+                                }
+                                worker_wake_reader();
+                            }
+                        },
+                        Err(error) => {
+                            w.write_error = Some(error);
+                            worker_cancel.store(true, Ordering::Release);
+                            if let Some(control) = worker_stores.worker_control() {
+                                control.notify_cancel();
+                            }
+                            worker_wake_reader();
+                        }
+                    }
+                }
+                Ok(RequestDispatch::ConnectionClosed) => {}
+                Err(error) => {
+                    let mut w = worker_writer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if w.write_error.is_none() {
+                        w.write_error = Some(error);
+                    }
+                    worker_cancel.store(true, Ordering::Release);
+                    if let Some(control) = worker_stores.worker_control() {
+                        control.notify_cancel();
+                    }
+                    worker_wake_reader();
+                }
+            }
+        }));
+    }
+
+    // Drop any incomplete streamed uploads immediately to release admission memory,
+    // wake parked commit watches on this connection, and wait for all admitted
+    // requests to complete their response writes before closing the socket.
+    pending_streams.clear();
+    conn_cancelled.store(true, Ordering::Release);
+    if let Some(control) = stores.worker_control() {
+        control.notify_cancel();
+    }
+    {
+        let (lock, cv) = &*in_flight;
+        let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *count > 0 {
+            count = cv
+                .wait(count)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    let mut w = mux_writer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let write_error = w.write_error.take();
+    let response_frames = w.response_frames;
+    drop(w);
+
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    Ok(ConnectionMetrics {
+        request_frames,
+        response_frames,
+    })
+}
+
 /// Outcome of one dispatched request on the shared pipeline.
 pub(crate) enum RequestDispatch {
     Responded(DispatchedResponse),
@@ -1205,8 +1768,31 @@ pub(crate) fn dispatch_one_request(
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
 ) -> io::Result<RequestDispatch> {
+    dispatch_one_request_with_cancel(
+        stores,
+        session,
+        request,
+        streamed,
+        admitted_at_ms,
+        now_unix_ms,
+        connection_alive,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_one_request_with_cancel(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    request: &Request,
+    streamed: bool,
+    admitted_at_ms: u64,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+    watch_cancel: Option<&AtomicBool>,
+) -> io::Result<RequestDispatch> {
     profile_request_dispatch(&request.operation, || {
-        dispatch_one_request_inner(
+        dispatch_one_request_inner_mode_with_cancel(
             stores,
             session,
             request,
@@ -1214,6 +1800,8 @@ pub(crate) fn dispatch_one_request(
             admitted_at_ms,
             now_unix_ms,
             connection_alive,
+            watch_cancel,
+            true,
         )
     })
 }
@@ -1237,27 +1825,7 @@ pub(crate) fn profile_request_dispatch(
     result
 }
 
-pub(crate) fn dispatch_one_request_inner(
-    stores: &StorageV2Stores<'_>,
-    session: &StorageV2Session,
-    request: &Request,
-    streamed: bool,
-    admitted_at_ms: u64,
-    now_unix_ms: &mut impl FnMut() -> u64,
-    connection_alive: &mut impl FnMut() -> bool,
-) -> io::Result<RequestDispatch> {
-    dispatch_one_request_inner_mode(
-        stores,
-        session,
-        request,
-        streamed,
-        admitted_at_ms,
-        now_unix_ms,
-        connection_alive,
-        true,
-    )
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_one_request_inner_mode(
     stores: &StorageV2Stores<'_>,
@@ -1269,6 +1837,31 @@ pub(crate) fn dispatch_one_request_inner_mode(
     connection_alive: &mut impl FnMut() -> bool,
     allow_parallel: bool,
 ) -> io::Result<RequestDispatch> {
+    dispatch_one_request_inner_mode_with_cancel(
+        stores,
+        session,
+        request,
+        streamed,
+        admitted_at_ms,
+        now_unix_ms,
+        connection_alive,
+        None,
+        allow_parallel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_one_request_inner_mode_with_cancel(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    request: &Request,
+    streamed: bool,
+    admitted_at_ms: u64,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+    watch_cancel: Option<&AtomicBool>,
+    allow_parallel: bool,
+) -> io::Result<RequestDispatch> {
     if allow_parallel {
         crate::fsync_stats::note_foreground_request();
     }
@@ -1276,16 +1869,18 @@ pub(crate) fn dispatch_one_request_inner_mode(
         request.operation.as_str(),
         crate::worker_control::WATCH_OPERATION
             | crate::worker_control::CONVERSATION_WATCH_OPERATION
+            | crate::swarm_result_watch::OPERATION
     );
     let response = if let Some((control, scope)) =
         stores.worker_control.as_ref().filter(|_| worker_watch)
     {
         control
-            .respond(
+            .respond_cancelled(
                 request,
                 session.negotiated.schema_id,
                 admitted_at_ms,
                 *scope,
+                watch_cancel,
             )
             .into()
     } else if let Some(checkpoint_control) = stores.checkpoint_control.as_ref().filter(|_| {
@@ -1403,15 +1998,49 @@ pub(crate) fn dispatch_one_request_inner_mode(
                     && connection_alive()
                     && now_unix_ms() < request.deadline_unix_ms
                 {
-                    if let Some(cached) = stores
-                        .published_queries
-                        .as_ref()
-                        .and_then(|view| view.try_cached(request.into()))
-                    {
-                        return Ok(RequestDispatch::Responded(DispatchedResponse::successful(
-                            request,
-                            cached.into_response(),
-                        )));
+                    if let Some(view) = stores.published_queries.as_ref() {
+                        if let Some(cached) = view.try_cached(request.into()) {
+                            return Ok(RequestDispatch::Responded(DispatchedResponse::successful(
+                                request,
+                                cached.into_response(),
+                            )));
+                        }
+                        // LAT-1.4: zero-pin, non-blocking cache-only fast path for
+                        // hot published reads on the wire daemon (falls back
+                        // seamlessly to pinned `build_query_replica_until` on any
+                        // cold page, external blob, contention, or non-ok result).
+                        if matches!(
+                            admitted.operation.name,
+                            "record.get"
+                                | "record.list"
+                                | "conversation.count"
+                                | "conversation.get"
+                                | "conversation.list"
+                                | "turn.get"
+                                | "turn.revision"
+                                | "turn.sync.snapshot"
+                                | "attempt.get"
+                        ) {
+                            let now = now_unix_ms();
+                            if let Some((snapshot, response)) =
+                                view.try_with_cache_only(|snapshot, mut replica| {
+                                    let _probe = crate::request_profile::Probe::new(
+                                        crate::request_profile::QUERY_EXECUTE,
+                                    );
+                                    let response = session.dispatch_admitted(
+                                        &mut replica,
+                                        admitted,
+                                        now,
+                                        stores.authority_gc_budget,
+                                    );
+                                    (!replica.cache_only_missed() && response.status == 0)
+                                        .then_some((snapshot, response))
+                                })
+                            {
+                                view.remember(request, snapshot, &response);
+                                return Ok(RequestDispatch::Responded(response));
+                            }
+                        }
                     }
                 }
                 match build_query_replica_until(
@@ -1449,19 +2078,56 @@ pub(crate) fn dispatch_one_request_inner_mode(
                 }
             }
             Ok(mut admitted) => {
-                if allow_parallel {
-                    if let Some(outcome) = try_parallel_command(
-                        stores,
-                        session,
+                // Request-scoped memo: parallel preparation / exclusive
+                // rehearsal compresses chunks once off-lock; exclusive
+                // execution and any defer_spill replay reuse exact frames
+                // without re-running Zstd under the authority mutex.
+                let mut chunk_memo = Some(crate::blob_codec::ChunkEncodingMemoGuard::enter());
+                let (mut compiled_ir, parallel_safe) = {
+                    let _probe = crate::request_profile::Probe::new(
+                        crate::request_profile::PARALLEL_COMPILE,
+                    );
+                    match crate::semantic_executor::compile_admitted_command_once(
                         admitted,
-                        now_unix_ms,
-                        connection_alive,
-                    )? {
-                        return Ok(outcome);
+                        now_unix_ms(),
+                    ) {
+                        Ok(Some((ir, safe))) => (Some(ir), safe),
+                        Ok(None) => (None, false),
+                        Err(error) => {
+                            let response = RequestDispatch::Responded(session.finish_admitted(
+                                admitted,
+                                Err(error),
+                                Vec::new(),
+                            ));
+                            return Ok(response);
+                        }
+                    }
+                };
+                let mut parallel_warmed = false;
+                if allow_parallel && parallel_safe {
+                    if let Some(ir) = compiled_ir.as_ref() {
+                        match try_parallel_command_compiled(
+                            stores,
+                            session,
+                            admitted,
+                            ir,
+                            now_unix_ms,
+                            connection_alive,
+                        )? {
+                            ParallelCommandOutcome::Dispatched(outcome) => return Ok(outcome),
+                            ParallelCommandOutcome::FallbackWarmed => {
+                                parallel_warmed = true;
+                            }
+                            ParallelCommandOutcome::FallbackCold => {}
+                        }
                     }
                 }
                 let is_command = admitted.request.command_id.is_some();
-                rehearse_exclusive_execution(stores, admitted, now_unix_ms());
+                if !parallel_warmed {
+                    if let Some(ir) = compiled_ir.as_ref() {
+                        rehearse_exclusive_ir(stores, admitted, ir, now_unix_ms());
+                    }
+                }
                 let mut parks = 0_u8;
                 // Open from a deferred spill until its replay has committed.
                 let mut spill_window: Option<DeferredSpillWindow> = None;
@@ -1486,12 +2152,20 @@ pub(crate) fn dispatch_one_request_inner_mode(
                                 let spill = spill_window
                                     .is_none()
                                     .then(crate::engine::SpillDeferralScope::allow);
-                                let response = session.dispatch_admitted(
-                                    &mut authority,
-                                    admitted,
-                                    now_unix_ms(),
-                                    stores.authority_gc_budget,
-                                );
+                                let response = match compiled_ir.as_ref() {
+                                    Some(ir) => session.dispatch_admitted_compiled(
+                                        &mut authority,
+                                        admitted,
+                                        ir,
+                                        now_unix_ms(),
+                                    ),
+                                    None => session.dispatch_admitted(
+                                        &mut authority,
+                                        admitted,
+                                        now_unix_ms(),
+                                        stores.authority_gc_budget,
+                                    ),
+                                };
                                 (response, spill.and_then(|spill| spill.take_deferred()))
                             };
                             if let Some(references) = deferred_spill {
@@ -1506,9 +2180,11 @@ pub(crate) fn dispatch_one_request_inner_mode(
                                 );
                                 drop(authority);
                                 drop(response);
-                                if let Err(error) =
-                                    window.blocks.publish_deferred_spill(&references)
-                                {
+                                if let Err(error) = publish_deferred_spill_outside_authority(
+                                    stores,
+                                    &window.blocks,
+                                    &references,
+                                ) {
                                     crate::engine_log::warn("spill_deferral", &format!(
                                         "off-lock publication failed; the replay spills inline: {error}"));
                                 }
@@ -1542,6 +2218,7 @@ pub(crate) fn dispatch_one_request_inner_mode(
                                     // physical write or fsync.
                                     let witness = barrier.witness(authority.wal_len()?)?;
                                     drop(authority);
+                                    chunk_memo.take();
                                     let _stage = crate::fsync_stats::StageTimer::new(
                                         crate::fsync_stats::STAGE_WAL_BARRIER_WAIT,
                                     );
@@ -1617,6 +2294,7 @@ pub(crate) fn dispatch_one_request_inner_mode(
                         break attempt;
                     }
                     parks += 1;
+                    compiled_ir = None;
                     admitted = match admit(now_unix_ms()) {
                         Ok(admitted) => admitted,
                         Err(response) => break response.into(),
@@ -1634,19 +2312,27 @@ pub(crate) fn dispatch_one_request_inner_mode(
 /// so hot keys cannot livelock through repeated optimistic retries.
 /// Owned phase boundary: preparation may leave its execution carrier while
 /// the transaction retains pins/private blobs until commit or cancellation.
+#[cfg(test)]
 #[path = "server_command_continuation.rs"]
 mod command_continuation;
-pub(crate) use command_continuation::{
-    CompiledOwnedCommand, OwnedCommandOutcome, PreparedOwnedCommand,
-};
+#[cfg(test)]
+pub(crate) use command_continuation::{CompiledOwnedCommand, OwnedCommandOutcome};
 
 #[allow(clippy::large_enum_variant)]
 enum ParallelPreparationOutcome {
     Fallback,
+    FallbackWarmed,
     Finished(RequestDispatch),
     Prepared(crate::transaction_ir::PreparedTransactionIr),
 }
 
+enum ParallelCommandOutcome {
+    Dispatched(RequestDispatch),
+    FallbackWarmed,
+    FallbackCold,
+}
+
+#[cfg(test)]
 fn try_parallel_command(
     stores: &StorageV2Stores<'_>,
     session: &StorageV2Session,
@@ -1654,8 +2340,79 @@ fn try_parallel_command(
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
 ) -> io::Result<Option<RequestDispatch>> {
-    match prepare_parallel_command(stores, session, admitted, now_unix_ms, connection_alive)? {
-        ParallelPreparationOutcome::Fallback => Ok(None),
+    let ir = match crate::semantic_executor::compile_parallel_transaction(admitted, now_unix_ms()) {
+        Ok(Some(ir)) => ir,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            return Ok(Some(RequestDispatch::Responded(session.finish_admitted(
+                admitted,
+                Err(error),
+                Vec::new(),
+            ))));
+        }
+    };
+    match try_parallel_command_compiled(
+        stores,
+        session,
+        admitted,
+        &ir,
+        now_unix_ms,
+        connection_alive,
+    )? {
+        ParallelCommandOutcome::Dispatched(response) => Ok(Some(response)),
+        ParallelCommandOutcome::FallbackWarmed | ParallelCommandOutcome::FallbackCold => Ok(None),
+    }
+}
+
+#[cfg(test)]
+fn prepare_parallel_command(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    admitted: crate::semantic::AdmittedRequest<'_>,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+) -> io::Result<ParallelPreparationOutcome> {
+    let ir = match crate::semantic_executor::compile_parallel_transaction(admitted, now_unix_ms()) {
+        Ok(Some(ir)) => ir,
+        Ok(None) => return Ok(ParallelPreparationOutcome::Fallback),
+        Err(error) => {
+            return Ok(ParallelPreparationOutcome::Finished(
+                RequestDispatch::Responded(session.finish_admitted(
+                    admitted,
+                    Err(error),
+                    Vec::new(),
+                )),
+            ));
+        }
+    };
+    prepare_parallel_command_compiled(
+        stores,
+        session,
+        admitted,
+        &ir,
+        now_unix_ms,
+        connection_alive,
+    )
+}
+
+fn try_parallel_command_compiled(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    admitted: crate::semantic::AdmittedRequest<'_>,
+    ir: &crate::transaction_ir::TransactionIr,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+) -> io::Result<ParallelCommandOutcome> {
+    match prepare_parallel_command_compiled(
+        stores,
+        session,
+        admitted,
+        ir,
+        now_unix_ms,
+        connection_alive,
+    )? {
+        ParallelPreparationOutcome::Fallback => Ok(ParallelCommandOutcome::FallbackCold),
+        ParallelPreparationOutcome::FallbackWarmed => Ok(ParallelCommandOutcome::FallbackWarmed),
         ParallelPreparationOutcome::Finished(response) => {
             // A refusal can report state its preparation replica read before
             // the WAL acknowledged it; answer once everything requested is.
@@ -1666,44 +2423,31 @@ fn try_parallel_command(
                 barrier
                     .wait_requested_acknowledged(Instant::now() + crate::wal::MAX_BARRIER_WAIT)?;
             }
-            Ok(Some(response))
+            Ok(ParallelCommandOutcome::Dispatched(response))
         }
-        ParallelPreparationOutcome::Prepared(prepared) => finish_parallel_command(
+        ParallelPreparationOutcome::Prepared(prepared) => match finish_parallel_command(
             stores,
             session,
             admitted,
             prepared,
             now_unix_ms,
             connection_alive,
-        ),
+        )? {
+            Some(response) => Ok(ParallelCommandOutcome::Dispatched(response)),
+            None => Ok(ParallelCommandOutcome::FallbackWarmed),
+        },
     }
 }
 
-fn prepare_parallel_command(
+fn prepare_parallel_command_compiled(
     stores: &StorageV2Stores<'_>,
     session: &StorageV2Session,
     admitted: crate::semantic::AdmittedRequest<'_>,
+    ir: &crate::transaction_ir::TransactionIr,
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
 ) -> io::Result<ParallelPreparationOutcome> {
     let request = admitted.request;
-    let compiled = {
-        let _probe = crate::request_profile::Probe::new(crate::request_profile::PARALLEL_COMPILE);
-        crate::semantic_executor::compile_parallel_transaction(admitted, now_unix_ms())
-    };
-    let ir = match compiled {
-        Ok(Some(ir)) => ir,
-        Ok(None) => return Ok(ParallelPreparationOutcome::Fallback),
-        Err(error) => {
-            return Ok(ParallelPreparationOutcome::Finished(
-                RequestDispatch::Responded(session.finish_admitted(
-                    admitted,
-                    Err(error),
-                    Vec::new(),
-                )),
-            ))
-        }
-    };
     let remaining = request.deadline_unix_ms.saturating_sub(now_unix_ms());
     // Pin saturation is admission pressure, not a reason to execute the whole
     // command under the writer mutex. Share the query lane's bounded,
@@ -1751,7 +2495,7 @@ fn prepare_parallel_command(
             ))
         }
     };
-    prepare_parallel_ir(replica, session, admitted, &ir, now_unix_ms)
+    prepare_parallel_ir(replica, session, admitted, ir, now_unix_ms)
 }
 
 fn prepare_parallel_ir(
@@ -1773,7 +2517,7 @@ fn prepare_parallel_ir(
     // blob bytes; dropping the facade must not release either prematurely.
     drop(replica);
     drop(preparation_timer);
-    let prepared = match prepared {
+    let mut prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error)
             if error.kind() == io::ErrorKind::WouldBlock
@@ -1783,7 +2527,7 @@ fn prepare_parallel_ir(
                 crate::fsync_stats::ParallelFallbackPhase::Preparation,
                 &error,
             );
-            return Ok(ParallelPreparationOutcome::Fallback);
+            return Ok(ParallelPreparationOutcome::FallbackWarmed);
         }
         Err(error) => {
             return Ok(ParallelPreparationOutcome::Finished(
@@ -1795,6 +2539,19 @@ fn prepare_parallel_ir(
             ))
         }
     };
+    // Pre-validate, frame, and BLAKE3-hash staged stream appends completely
+    // off-lock before acquiring the commit mutex.
+    if let Some(tx) = prepared.transaction.as_mut() {
+        if let Err(error) = tx.preencode_off_lock() {
+            return Ok(ParallelPreparationOutcome::Finished(
+                RequestDispatch::Responded(session.finish_admitted(
+                    admitted,
+                    Err(crate::semantic_executor::map_storage_error(error)),
+                    Vec::new(),
+                )),
+            ));
+        }
+    }
     Ok(ParallelPreparationOutcome::Prepared(prepared))
 }
 
@@ -1806,17 +2563,36 @@ fn finish_parallel_command(
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
 ) -> io::Result<Option<RequestDispatch>> {
-    finish_parallel_command_with_permit(
+    let request = admitted.request;
+    let remaining = request.deadline_unix_ms.saturating_sub(now_unix_ms());
+    if remaining == 0 {
+        return Ok(Some(RequestDispatch::Responded(session.finish_admitted(
+            admitted,
+            Err(SemanticExecutionError::DeadlineElapsed),
+            Vec::new(),
+        ))));
+    }
+    if prepared_commit_refused_off_lock(stores, &prepared) {
+        return Ok(None);
+    }
+    let acquisition = acquire_authority_until(
+        stores.authority,
+        remaining,
+        connection_alive,
+        &stores.authority_admission,
+    )?;
+    finish_parallel_command_acquired(
         stores,
         session,
         admitted,
         prepared,
-        None,
+        acquisition,
         now_unix_ms,
         connection_alive,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn finish_parallel_command_with_permit(
     stores: &StorageV2Stores<'_>,
     session: &StorageV2Session,
@@ -1855,6 +2631,27 @@ pub(crate) fn finish_parallel_command_with_permit(
             &stores.authority_admission,
         )?,
     };
+    finish_parallel_command_acquired(
+        stores,
+        session,
+        admitted,
+        prepared,
+        acquisition,
+        now_unix_ms,
+        connection_alive,
+    )
+}
+
+fn finish_parallel_command_acquired(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    admitted: crate::semantic::AdmittedRequest<'_>,
+    prepared: crate::transaction_ir::PreparedTransactionIr,
+    acquisition: AuthorityAcquisition<'_>,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+) -> io::Result<Option<RequestDispatch>> {
+    let request = admitted.request;
     let mut authority = match acquisition {
         AuthorityAcquisition::Acquired(authority) => authority,
         AuthorityAcquisition::DeadlineElapsed => {
@@ -1980,21 +2777,55 @@ fn prepared_commit_refused_off_lock(
     }
 }
 
-/// Executes the command once on a lock-free, preparation-capable replica of
-/// the newest published head and drops everything it produced, so the pages
-/// its exclusive execution reads are cached before it queues for the writer.
-/// The command still executes exactly once, in FIFO order under the writer,
-/// so the exclusive lane keeps its progress guarantee.
-fn rehearse_exclusive_execution(
+/// DB-5 Route 2: publishes a multi-block deferred spill by packing its staged
+/// payloads into bounded `TDBSEG01` payload segment(s) off the authority mutex
+/// and adopting them via the 3-phase lock-free catalog publication funnel
+/// (zero block-store I/O under the authority mutex). Single-block spills,
+/// legacy stores, and busy/full catalogs fall back transparently to the loose
+/// deferred-spill path.
+fn publish_deferred_spill_outside_authority(
+    stores: &StorageV2Stores<'_>,
+    blocks: &Arc<crate::block::BlockStore>,
+    references: &std::collections::BTreeSet<crate::block::BlockId>,
+) -> io::Result<()> {
+    let (payloads, sync_only) = blocks.collect_deferred_spill_payloads(references)?;
+    if let Some(batch) = blocks.pack_payloads_into_segments(payloads)? {
+        let prepared = {
+            let mut authority =
+                crate::authority_admission::lock_authority_notifying(stores.authority)?;
+            authority.try_prepare_external_segment_adoption(batch)?
+        };
+        if let Ok(prepared) = prepared {
+            let outcome = crate::engine::publish_prepared_external_segment_adoption(&prepared);
+            let finish_result = {
+                let mut authority =
+                    crate::authority_admission::lock_authority_notifying(stores.authority)?;
+                authority.finish_external_segment_adoption(prepared, outcome)
+            };
+            finish_result?;
+            if !sync_only.is_empty() {
+                blocks.flush_pending_references(&sync_only)?;
+            }
+            return Ok(());
+        }
+        // Catalog full or another physical publication owns the lane: the
+        // unadopted batch's Drop defers segment retirement and we fall back to
+        // loose publication off-lock.
+    }
+    blocks.publish_deferred_spill(references)
+}
+
+/// Executes the already-compiled command IR once on a lock-free,
+/// preparation-capable replica of the newest published head and drops
+/// everything it produced, so the pages its exclusive execution reads are
+/// cached before it queues for the writer.
+fn rehearse_exclusive_ir(
     stores: &StorageV2Stores<'_>,
     admitted: crate::semantic::AdmittedRequest<'_>,
+    ir: &crate::transaction_ir::TransactionIr,
     now_unix_ms: u64,
 ) {
     let Some(view) = &stores.published_queries else {
-        return;
-    };
-    let Some(ir) = crate::semantic_executor::compile_exclusive_rehearsal(admitted, now_unix_ms)
-    else {
         return;
     };
     let _rehearsal =
@@ -2011,8 +2842,7 @@ fn rehearse_exclusive_execution(
     if let Ok(crate::transaction_ir::PreparedTransactionIr {
         transaction: Some(mut transaction),
         ..
-    }) =
-        crate::transaction_ir::prepare_transaction_ir_with_deadline(&mut replica, &ir, remaining)
+    }) = crate::transaction_ir::prepare_transaction_ir_with_deadline(&mut replica, ir, remaining)
     {
         let _ = replica.rehearse_commit_owned_effects(&mut transaction);
     }
@@ -2064,15 +2894,6 @@ fn error_response(
     response_schema_id: u32,
     error: SessionDispatchError,
 ) -> Response {
-    // A corruption fence must leave a server-side trace: client logs only
-    // carry what the wire sends, and pre-diagnostic builds echoed the bare
-    // code, so this line is the durable record of WHICH fence fired.
-    if let SessionDispatchError::Execution(SemanticExecutionError::Integrity(diagnostic)) = &error {
-        crate::engine_log::error(
-            "integrity_fence",
-            &format!("operation={} diagnostic={}", request.operation, diagnostic),
-        );
-    }
     let (status, code, retryable, error_message) = match &error {
         SessionDispatchError::Admission(admission) => {
             let status = match admission {
@@ -2119,24 +2940,57 @@ fn error_response(
             };
             let code = execution.code();
             // Integrity and internal failures, literal validation and
-            // conflict fences and deterministic resource bounds carry their
-            // exact diagnostic, and a full volume its fixed cause; every other
-            // code keeps echoing the code as the message.
+            // conflict fences, deterministic resource bounds and counted
+            // transient refusals carry their exact fixed diagnostic, and a
+            // full volume its fixed cause; every other code keeps echoing the
+            // code as the message.
             let error_message = match &execution {
                 SemanticExecutionError::Integrity(message)
                 | SemanticExecutionError::Internal(message) => message.clone(),
-                SemanticExecutionError::InvalidPayloadFence(reason)
-                | SemanticExecutionError::ConflictFence(reason) => (*reason).to_owned(),
+                SemanticExecutionError::InvalidPayloadFence(reason) => reason.clone(),
+                SemanticExecutionError::ConflictFence(reason) => (*reason).to_owned(),
                 SemanticExecutionError::SearchCursorInvalidPayload => {
                     "invalid conversation search cursor".to_owned()
                 }
+                // Defense in depth: execution boundaries wrap payload
+                // refusals with their operation context, but a refusal
+                // reaching this layer unwrapped still names its operation
+                // here instead of echoing the bare code as the message.
+                SemanticExecutionError::InvalidPayload => {
+                    format!("{}: invalid payload", request.operation)
+                }
+                SemanticExecutionError::DiagnosticInvalidPayload => {
+                    format!("{}: invalid diagnostic payload", request.operation)
+                }
                 SemanticExecutionError::StorageFull => "storage_full".to_owned(),
                 SemanticExecutionError::ResourceBound(bound) => bound.message().to_owned(),
+                SemanticExecutionError::ResourceExhausted(refusal) => refusal.message().to_owned(),
                 _ => code.to_owned(),
             };
             (status, code, execution.retryable(), error_message)
         }
     };
+    // Every refused request leaves a server-side trace naming the operation,
+    // the wire code, the fence/diagnostic message and the correlation id, so
+    // a client-side `database_protocol_error` can be matched to the exact
+    // request and validation fence in the daemon log. A counted resource
+    // refusal also names its fixed reason class (never payload bytes).
+    // Client logs only carry what the wire sends; bare-code refusals would
+    // otherwise be anonymous.
+    let correlation_id = hex::encode(request.correlation_id);
+    let resource_reason = match &error {
+        SessionDispatchError::Execution(SemanticExecutionError::ResourceExhausted(refusal)) => {
+            format!(" resource_exhaustion_reason={}", refusal.reason())
+        }
+        _ => String::new(),
+    };
+    crate::engine_log::error(
+        "request_error",
+        &format!(
+            "operation={} code={} retryable={} correlation_id={} message={}{}",
+            request.operation, code, retryable, correlation_id, error_message, resource_reason
+        ),
+    );
     Response {
         correlation_id: request.correlation_id,
         schema_id: response_schema_id,
@@ -2149,2955 +3003,7 @@ fn error_response(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::{
-        read_frame, read_frame_or_eof_with_admission, write_frame, PROTOCOL_VERSION,
-    };
-    use crate::turn_search_projection::TurnSearchDocument;
-    use crate::vfs::{DeterministicVfs, Vfs};
-    use serde_json::{json, Value};
-    use std::io::Cursor;
-    use std::sync::Arc;
-
-    fn hello() -> Hello {
-        Hello {
-            correlation_id: [1; 16],
-            minimum_version: PROTOCOL_VERSION,
-            maximum_version: PROTOCOL_VERSION,
-            schema_ids: vec![STORAGE_SCHEMA_VERSION],
-            auth_token: [9; crate::protocol::AUTH_TOKEN_BYTES],
-        }
-    }
-
-    fn request(operation: &str, owner_id: u64, payload: Value) -> Request {
-        Request {
-            correlation_id: [2; 16],
-            deadline_unix_ms: 10_000,
-            owner_id,
-            tenant_id: Some(7),
-            command_id: None,
-            schema_id: STORAGE_SCHEMA_VERSION,
-            operation: operation.to_owned(),
-            payload: serde_json::to_vec(&payload).unwrap(),
-        }
-    }
-
-    fn scope() -> AuthenticatedScope {
-        AuthenticatedScope {
-            owner_id: 11,
-            tenant_id: Some(7),
-        }
-    }
-
-    fn authenticator() -> StorageV2Authenticator {
-        StorageV2Authenticator::new(&[9; crate::protocol::AUTH_TOKEN_BYTES], scope()).unwrap()
-    }
-
-    #[test]
-    fn resume_anchor_conflict_echoes_the_bare_conflict_code_on_the_wire() {
-        // An anchor that does not match the current settlement is an ordinary
-        // optimistic-concurrency conflict, exactly like the SQL authority's
-        // "The requested resume anchor is not current." It is NOT a
-        // ConflictFence literal: those are reserved for the deterministic
-        // worker-claim ownership fences and the command-receipt identity
-        // fence. Pin the wire shape here because
-        // turn.attempt.create's admission path is what a Coordinator hits
-        // when it echoes a stale or mistyped resume anchor.
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let mut create = request(
-            "conversation.create",
-            11,
-            json!({
-                "conv_id": "anchor-wire", "user_id": 11, "title": "Anchor wire", "settings": {}
-            }),
-        );
-        create.command_id = Some("anchor-wire-conversation".into());
-        assert_eq!(session.dispatch(&mut database, &create, 500).status, 0);
-        let mut seed = request(
-            "turn.append_settled",
-            11,
-            json!({
-                "conversation_id": "anchor-wire", "user_id": 11,
-                "command_id": "anchor-wire-seed", "actor": "assistant", "kind": "reply",
-                "turn_id": "anchor-wire-turn",
-                "projection": {"content": "done", "thinking": "", "segments": [], "toolRounds": []},
-                "settlement": {"outcome": "completed", "cause": "fixture", "resumeOptions": [
-                    {"operation": "regenerate", "anchor": {"type": "turn_start"}}]},
-                "defaults": {"allowCreate": true, "title": "Anchor wire", "settings": {},
-                             "created_at_ms": 1_000}
-            }),
-        );
-        seed.command_id = Some("anchor-wire-seed-receipt".into());
-        let seeded = session.dispatch(&mut database, &seed, 1_000);
-        assert_eq!(seeded.status, 0, "seed refused: {:?}", seeded.error_message);
-        let mut stale = request(
-            "turn.attempt.create",
-            11,
-            json!({
-                "conversation_id": "anchor-wire", "turn_id": "anchor-wire-turn", "user_id": 11,
-                "command_id": "anchor-wire-stale", "operation": "regenerate",
-                "dispatch_mode": "conversation_executor", "target_actor": "assistant",
-                "target_kind": "reply", "expected_projection_revision": 1, "config": {},
-                "resume_anchor": {"type": "tool_checkpoint"}
-            }),
-        );
-        stale.command_id = Some("anchor-wire-stale-receipt".into());
-        let refused = session.dispatch(&mut database, &stale, 2_000);
-        assert_eq!(
-            refused.error_code.as_deref(),
-            Some("database_conflict"),
-            "unexpected refusal: {:?}",
-            refused.error_message
-        );
-        assert_eq!(refused.error_message.as_deref(), Some("database_conflict"));
-        assert!(!refused.retryable);
-        let mut advertised = stale.clone();
-        advertised.command_id = Some("anchor-wire-advertised-receipt".into());
-        advertised.payload = serde_json::to_vec(&json!({
-            "conversation_id": "anchor-wire", "turn_id": "anchor-wire-turn", "user_id": 11,
-            "command_id": "anchor-wire-advertised", "operation": "regenerate",
-            "dispatch_mode": "conversation_executor", "target_actor": "assistant",
-            "target_kind": "reply", "expected_projection_revision": 1, "config": {},
-            "resume_anchor": {"type": "turn_start"}
-        }))
-        .unwrap();
-        let accepted = session.dispatch(&mut database, &advertised, 3_000);
-        assert_eq!(
-            accepted.status, 0,
-            "advertised anchor refused: {:?}",
-            accepted.error_message
-        );
-    }
-
-    #[test]
-    fn a_reused_command_id_names_its_receipt_conflict_on_the_wire() {
-        // A command ID whose receipt names another request carries the same
-        // literal reason the SQL authority returns. A conversation command
-        // reused with other content was already accepted; a client that saw
-        // only the bare code took it for a closed steer window and queued the
-        // input a second time (2026-11-17 Global Router re-forwards).
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let create = |title: &str| {
-            let mut create = request(
-                "conversation.create",
-                11,
-                json!({"conv_id": "reuse-wire", "user_id": 11, "title": title, "settings": {}}),
-            );
-            create.command_id = Some("reuse-wire-command".into());
-            create
-        };
-        let created = session.dispatch(&mut database, &create("First"), 500);
-        assert_eq!(
-            created.status, 0,
-            "create refused: {:?}",
-            created.error_message
-        );
-        let replay = session.dispatch(&mut database, &create("First"), 600);
-        assert_eq!(
-            replay.status, 0,
-            "identical replay refused: {:?}",
-            replay.error_message
-        );
-        let reused = session.dispatch(&mut database, &create("Second"), 700);
-        assert_eq!(reused.error_code.as_deref(), Some("database_conflict"));
-        assert_eq!(
-            reused.error_message.as_deref(),
-            Some(crate::semantic_executor::COMMAND_ID_REUSED)
-        );
-        assert!(!reused.retryable);
-    }
-
-    #[test]
-    fn recovery_snapshot_reads_published_state_while_writer_is_held() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database
-            .configure_logical_outbox(&[72; 32], 1024 * 1024, 128 * 1024)
-            .unwrap();
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let work_id = format!("pw_{:x}", Sha256::digest(b"task"));
-        let mut start = request(
-            "project_brain.work.start",
-            11,
-            json!({
-                "owner_user_id": 11, "project_key": "/recovery",
-                "work_item": {"id": &work_id[..27], "taskId": "task", "status": "active",
-                    "title": "Recover me", "startedAt": 1, "conversationId": "conversation",
-                    "trigger": "file_write", "changedPaths": [], "artifacts": [],
-                    "resultSummary": "", "finishedAt": null,
-                    "_titlePriority": 100, "_titleRefined": false}, "timestamp": 1
-            }),
-        );
-        start.command_id = Some("recovery-seed".into());
-        let seeded = session.dispatch(&mut database, &start, 1_000);
-        assert_eq!(seeded.status, 0, "{:?}", seeded.error_message);
-        let before = database.logical_outbox_status(7, 11).unwrap().last_sequence;
-        let wal_before = database.wal_len().unwrap();
-        let published = database.enable_published_queries().unwrap();
-        let database = Mutex::new(database);
-        let stores = StorageV2Stores::new(&database, None).with_published_queries(published);
-        let crate::authority_admission::Admission::Entered(_permit) = stores
-            .authority_admission
-            .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
-            .unwrap()
-        else {
-            panic!("writer admission failed")
-        };
-        let guard = database.lock().unwrap();
-        let mut snapshot = request("project_brain.recovery.snapshot", 11, json!({}));
-        snapshot.command_id = Some("recovery-read".into());
-        snapshot.deadline_unix_ms = 1_100;
-        let RequestDispatch::Responded(response) = dispatch_one_request(
-            &stores,
-            &session,
-            &snapshot,
-            false,
-            1_000,
-            &mut || 1_000,
-            &mut || true,
-        )
-        .unwrap() else {
-            panic!("recovery disconnected")
-        };
-        assert_eq!(response.status, 0, "{:?}", response.error_message);
-        let page: Value = serde_json::from_slice(&response.payload).unwrap();
-        assert_eq!(page["projects"][0]["workItems"][0]["taskId"], "task");
-        assert_eq!(page["capped"], false);
-        assert_eq!(guard.wal_len().unwrap(), wal_before);
-        assert_eq!(
-            guard.logical_outbox_status(7, 11).unwrap().last_sequence,
-            before
-        );
-        // Snapshot routing never bypasses the normal admission boundary.
-        snapshot.owner_id = 12;
-        let RequestDispatch::Responded(denied) = dispatch_one_request(
-            &stores,
-            &session,
-            &snapshot,
-            false,
-            1_000,
-            &mut || 1_000,
-            &mut || true,
-        )
-        .unwrap() else {
-            panic!("denied recovery disconnected")
-        };
-        assert_eq!(
-            denied.error_code.as_deref(),
-            Some("authority_scope_mismatch")
-        );
-    }
-
-    #[test]
-    fn canonical_dispatch_payload_survives_transfer_and_public_mutation_discards_proof() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let session = authenticator().authenticate(&hello()).unwrap();
-        for (index, value) in [
-            json!({"text":"plain"}),
-            json!({"text":"\n\\\"中".repeat(10000)}),
-            json!({"numbers":[u64::MAX, i64::MIN, 1.25, -0.0, 1e-200]}),
-            json!({"escaped\nkey": [null, true, {"$serde_json::private::RawValue":"null"}]}),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let key = format!("proof-{index}");
-            let mut put = request(
-                "record.put",
-                11,
-                json!({"namespace":"proof", "key":key, "value":value, "user_id":11}),
-            );
-            put.command_id = Some(format!("put-{key}"));
-            assert_eq!(session.dispatch(&mut database, &put, 1000).status, 0);
-            let get = request(
-                "record.get",
-                11,
-                json!({"namespace":"proof", "key":key, "user_id":11}),
-            );
-            let admitted = session.admit(&get, 1000).unwrap();
-            let response = session.dispatch_admitted(
-                &mut database,
-                admitted,
-                1000,
-                AuthorityGarbageCollectionBudget::conservative(),
-            );
-            assert_eq!(response.status, 0);
-            assert_eq!(
-                response.canonical_payload(),
-                Some(response.payload.as_slice())
-            );
-            let encoded = crate::embed::dispatched_response_to_encoded_json(&response).unwrap();
-            let envelope: Value = serde_json::from_slice(&encoded).unwrap();
-            let payload: Value = serde_json::from_slice(&response.payload).unwrap();
-            assert_eq!(
-                envelope,
-                json!({"status":0,"error_code":null,"error_message":null,
-                "retryable":false,"payload":payload})
-            );
-            // The public API exposes a Vec only after consuming the capsule.
-            // Rewrapping even byte-identical public bytes cannot mint a proof.
-            let mut public = response.into_response();
-            assert!(DispatchedResponse::from(public.clone())
-                .canonical_payload()
-                .is_none());
-            public.payload = b"not JSON".to_vec();
-            let mutated = DispatchedResponse::from(public);
-            let encoded = crate::embed::dispatched_response_to_encoded_json(&mutated).unwrap();
-            assert!(serde_json::from_slice::<Value>(&encoded).unwrap()["payload"].is_null());
-        }
-        let missing = request(
-            "record.get",
-            11,
-            json!({"namespace":"proof","key":"missing","user_id":11}),
-        );
-        let response = session.dispatch_admitted(
-            &mut database,
-            session.admit(&missing, 1000).unwrap(),
-            1000,
-            AuthorityGarbageCollectionBudget::conservative(),
-        );
-        // The exact absence literal is certified by the immutable IR shape.
-        // Public extraction still destroys both canonical and snapshot proof.
-        assert_eq!(response.canonical_payload(), Some(b"null".as_slice()));
-        assert_eq!(response.payload, b"null");
-        let public = DispatchedResponse::from(response.into_response());
-        assert!(public.canonical_payload().is_none());
-        assert!(!public.snapshot_cacheable());
-        let denied = request(
-            "record.get",
-            12,
-            json!({"namespace":"proof","key":"proof-0","user_id":12}),
-        );
-        assert_eq!(
-            session.dispatch(&mut database, &denied, 1000).status,
-            STATUS_FORBIDDEN
-        );
-    }
-
-    #[test]
-    fn commit_notice_reencoding_and_unverified_literals_do_not_inherit_payload_proof() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let mut put = request(
-            "record.put",
-            11,
-            json!({"namespace":"proof","key":"notice","value":{"v":1},"user_id":11}),
-        );
-        put.command_id = Some("notice-put".to_owned());
-        assert_eq!(session.dispatch(&mut database, &put, 1000).status, 0);
-        let get = request(
-            "record.get",
-            11,
-            json!({"namespace":"proof","key":"notice","user_id":11}),
-        );
-        let admitted = session.admit(&get, 1000).unwrap();
-        let selected = execute_admitted_request_with_notices(
-            &mut database,
-            admitted,
-            1000,
-            AuthorityGarbageCollectionBudget::conservative(),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert!(selected.json_proven());
-        let response = session.finish_admitted(
-            admitted,
-            Ok(selected),
-            vec![crate::authority::ConversationCommitNotice {
-                user_id: 11,
-                key: "conversation".to_owned(),
-                sequence: 1,
-            }],
-        );
-        assert_eq!(response.status, 0);
-        assert!(response.canonical_payload().is_none());
-        let envelope: Value = serde_json::from_slice(
-            &crate::embed::dispatched_response_to_encoded_json(&response).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(envelope["payload"]["value"]["value"], json!({"v":1}));
-        for bytes in [
-            b"[18446744073709551616,1.25]".as_slice(),
-            b"[-0,1.5]",
-            b"[1,]",
-            b"1e400",
-        ] {
-            let response = session.finish_admitted(
-                admitted,
-                Ok(crate::transaction_ir::IrResponse::unverified(
-                    bytes.to_vec(),
-                )),
-                Vec::new(),
-            );
-            assert!(response.canonical_payload().is_none());
-            let expected = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
-            let envelope: Value = serde_json::from_slice(
-                &crate::embed::dispatched_response_to_encoded_json(&response).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(envelope["payload"], expected);
-        }
-    }
-
-    #[test]
-    fn integrity_error_response_carries_the_bounded_diagnostic() {
-        let req = request("turn.event.record", 11, json!({}));
-        let response = error_response(
-            &req,
-            STORAGE_SCHEMA_VERSION,
-            SessionDispatchError::Execution(crate::semantic_executor::integrity_failure(
-                "stored turn projection\nis missing segments",
-            )),
-        );
-        assert_eq!(response.status, STATUS_INTEGRITY_FAILURE);
-        assert_eq!(response.error_code.as_deref(), Some("database_integrity"));
-        let message = response.error_message.unwrap();
-        assert!(message.contains("stored turn projection is missing segments"));
-        assert!(!message.contains('\n'));
-    }
-
-    #[test]
-    fn validation_fence_names_its_literal_while_other_invalid_input_stays_opaque() {
-        let req = request("turn.event.record", 11, json!({}));
-        let respond = |error: io::Error| {
-            error_response(
-                &req,
-                STORAGE_SCHEMA_VERSION,
-                SessionDispatchError::Execution(crate::semantic_executor::map_storage_error(error)),
-            )
-        };
-        let fenced = respond(crate::semantic_executor::validation_fence(
-            "attempt event exceeds the conversation-sync document bound",
-        ));
-        assert_eq!(fenced.status, STATUS_BAD_REQUEST);
-        assert_eq!(
-            fenced.error_code.as_deref(),
-            Some("database_protocol_error")
-        );
-        assert!(!fenced.retryable);
-        assert_eq!(
-            fenced.error_message.as_deref(),
-            Some("attempt event exceeds the conversation-sync document bound")
-        );
-        let opaque = respond(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid type: string \"private user-body\"",
-        ));
-        assert_eq!(
-            opaque.error_code.as_deref(),
-            Some("database_protocol_error")
-        );
-        assert_eq!(
-            opaque.error_message.as_deref(),
-            Some("database_protocol_error")
-        );
-    }
-
-    #[test]
-    fn framed_request_negotiates_dispatches_and_preserves_correlation() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let session = authenticator().authenticate(&hello()).unwrap();
-        assert_eq!(session.negotiated().schema_id, STORAGE_SCHEMA_VERSION);
-        let request = request("desktop.egress_agent.get", 11, json!({"owner_user_id": 11}));
-        let mut request_frame = Vec::new();
-        write_frame(&mut request_frame, &Message::Request(request.clone())).unwrap();
-        let decoded = read_frame(&mut Cursor::new(request_frame)).unwrap();
-        let response = session
-            .dispatch_message(&mut database, &decoded, 1_000)
-            .unwrap();
-        let mut response_frame = Vec::new();
-        write_frame(&mut response_frame, &response).unwrap();
-        let Message::Response(response) = read_frame(&mut Cursor::new(response_frame)).unwrap()
-        else {
-            panic!("server response was not a response message");
-        };
-        assert_eq!(response.status, 0);
-        assert_eq!(response.correlation_id, request.correlation_id);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response.payload).unwrap(),
-            json!({"present": false, "agent_id": "", "updated_at_ms": 0})
-        );
-    }
-
-    #[test]
-    fn authentication_and_cross_owner_fail_before_storage_io() {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(std::path::Path::new("/data")).unwrap();
-        vfs.sync_directory(std::path::Path::new("/")).unwrap();
-        let mut database =
-            AuthorityDatabase::initialize_with_vfs(std::path::Path::new("/data"), vfs.clone())
-                .unwrap();
-        let authenticator = authenticator();
-        let mut wrong_token = hello();
-        wrong_token.auth_token = [8; crate::protocol::AUTH_TOKEN_BYTES];
-        assert_eq!(
-            authenticator.authenticate(&wrong_token).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        let rendered = format!("{authenticator:?}");
-        assert!(rendered.contains("<redacted>"));
-        assert!(!rendered.contains("9, 9"));
-
-        let session = authenticator.authenticate(&hello()).unwrap();
-        let cross_owner_request =
-            request("desktop.egress_agent.get", 12, json!({"owner_user_id": 12}));
-        vfs.arm_fault(None).unwrap();
-        let response = session.dispatch(&mut database, &cross_owner_request, 1_000);
-        assert_eq!(response.status, STATUS_FORBIDDEN);
-        assert_eq!(
-            response.error_code.as_deref(),
-            Some("authority_scope_mismatch")
-        );
-        assert!(vfs.trace().unwrap().is_empty());
-
-        let mut wrong_schema =
-            request("desktop.egress_agent.get", 11, json!({"owner_user_id": 11}));
-        wrong_schema.schema_id += 1;
-        let response = session.dispatch(&mut database, &wrong_schema, 1_000);
-        assert_eq!(response.status, STATUS_BAD_REQUEST);
-        assert_eq!(response.schema_id, STORAGE_SCHEMA_VERSION);
-        assert_eq!(response.correlation_id, wrong_schema.correlation_id);
-        assert_eq!(
-            response.error_code.as_deref(),
-            Some("schema_not_negotiated")
-        );
-    }
-
-    #[test]
-    fn authenticated_session_rejects_non_request_messages() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let session = authenticator().authenticate(&hello()).unwrap();
-        assert_eq!(
-            session
-                .dispatch_message(&mut database, &Message::Hello(hello()), 1_000)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[test]
-    fn connection_requires_authenticated_hello_and_runs_until_clean_boundary_eof() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let request = request("desktop.egress_agent.get", 11, json!({"owner_user_id": 11}));
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        write_frame(&mut input, &Message::Request(request.clone())).unwrap();
-        let mut reader = Cursor::new(input);
-        let mut output = Vec::new();
-        let frame_budget = FrameAdmissionBudget::maximum();
-        let metrics = serve_connection(
-            &mut reader,
-            &mut output,
-            &database,
-            &authenticator(),
-            &frame_budget,
-            || 1_000,
-        )
-        .unwrap();
-        assert_eq!(
-            metrics,
-            ConnectionMetrics {
-                request_frames: 1,
-                response_frames: 2,
-            }
-        );
-
-        let mut responses = Cursor::new(output);
-        let Message::Response(acknowledgement) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not emit a Hello acknowledgement");
-        };
-        assert_eq!(acknowledgement.correlation_id, hello().correlation_id);
-        assert_eq!(acknowledgement.status, 0);
-        assert!(acknowledgement.payload.is_empty());
-        let Message::Response(response) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not emit a request response");
-        };
-        assert_eq!(response.correlation_id, request.correlation_id);
-        assert_eq!(response.status, 0);
-        assert!(read_frame_or_eof_with_admission(&mut responses, |_| Ok(()))
-            .unwrap()
-            .is_none());
-        assert_eq!(frame_budget.metrics().unwrap().in_flight_frames, 0);
-        assert_eq!(frame_budget.metrics().unwrap().in_flight_bytes, 0);
-    }
-
-    #[test]
-    fn control_operations_answer_before_semantic_admission() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let health = request("system.health", 11, json!({}));
-        let metrics_request = request("system.metrics", 11, json!({}));
-        let unknown = request("system.nope", 11, json!({}));
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        for message in [&health, &metrics_request, &unknown] {
-            write_frame(&mut input, &Message::Request(message.clone())).unwrap();
-        }
-        let mut reader = Cursor::new(input);
-        let mut output = Vec::new();
-        let frame_budget = FrameAdmissionBudget::maximum();
-        let stores = StorageV2Stores::new(&database, None).with_control_observers(
-            crate::control_ops::ControlObservers {
-                wal_durability: Some("strict"),
-                wal_flush_interval_milliseconds: Some(0),
-                resource_budget: Some(json!({"memoryCapacityBytes": 4096})),
-                ..crate::control_ops::ControlObservers::default()
-            },
-        );
-        serve_connection_until(
-            &mut reader,
-            &mut output,
-            stores,
-            &authenticator(),
-            &frame_budget,
-            DEFAULT_SESSION_IDLE_TIMEOUT,
-            || 1_000,
-            || true,
-        )
-        .unwrap();
-
-        let mut responses = Cursor::new(output);
-        let Message::Response(_) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not emit a Hello acknowledgement");
-        };
-        let Message::Response(health_response) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not answer system.health");
-        };
-        assert_eq!(health_response.status, 0);
-        assert_eq!(health_response.correlation_id, health.correlation_id);
-        let health_payload: Value = serde_json::from_slice(&health_response.payload).unwrap();
-        assert_eq!(
-            health_payload["contract"],
-            json!(crate::control_ops::SYSTEM_HEALTH_CONTRACT)
-        );
-        assert_eq!(health_payload["ready"], json!(true));
-        assert_eq!(health_payload["walDurability"], json!("strict"));
-        assert_eq!(
-            health_payload["resourceBudget"],
-            json!({"memoryCapacityBytes": 4096})
-        );
-
-        let Message::Response(metrics_response) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not answer system.metrics");
-        };
-        assert_eq!(metrics_response.status, 0);
-        assert_eq!(
-            metrics_response.correlation_id,
-            metrics_request.correlation_id
-        );
-        let metrics_payload: Value = serde_json::from_slice(&metrics_response.payload).unwrap();
-        assert_eq!(
-            metrics_payload["contract"],
-            json!(crate::control_ops::SYSTEM_METRICS_CONTRACT)
-        );
-        assert!(metrics_payload["commitStages"].is_array());
-        assert!(metrics_payload["durability"].is_object());
-
-        // Other system.* names still flow through semantic admission and fail
-        // closed as unknown operations.
-        let Message::Response(unknown_response) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not answer the unknown operation");
-        };
-        assert_eq!(unknown_response.status, STATUS_BAD_REQUEST);
-        assert_eq!(
-            unknown_response.error_code.as_deref(),
-            Some("unknown_operation")
-        );
-    }
-
-    #[test]
-    fn command_parks_through_a_rotation_install_instead_of_bouncing_busy() {
-        // Fill an authority to the hard WAL ceiling with the soft threshold
-        // disabled, then reserve the rotation lane: appends backpressure
-        // until the install completes. The framed command must be held by
-        // the park loop and succeed after the install — an instant reject
-        // (today's client-visible busy) fails this test.
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let rotation_barrier = std::sync::Arc::new(crate::rotation_barrier::RotationBarrier::new());
-        let prepared = {
-            let mut authority = database.lock().unwrap();
-            let engine = authority.engine_mut_for_test();
-            engine.set_rotation_threshold_bytes_for_test(crate::ACTIVE_LOG_CHECKPOINT_BYTES);
-            for index in 0..31_u8 {
-                let payload = vec![index; 2 * 1024 * 1024];
-                engine
-                    .commit_transaction(b"large-seed", &[&payload])
-                    .unwrap();
-            }
-            match engine.try_prepare_rotation_checkpoint().unwrap() {
-                crate::engine::RotationCheckpointPreparation::Ready(prepared) => prepared,
-                other => panic!("expected a ready rotation, got {other:?}"),
-            }
-        };
-        let mut command = request(
-            "record.put",
-            11,
-            json!({"namespace": "bench", "key": "parked", "value": {"v": 1}}),
-        );
-        command.command_id = Some("parked-command-1".to_owned());
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        write_frame(&mut input, &Message::Request(command.clone())).unwrap();
-        let mut reader = Cursor::new(input);
-        let mut output = Vec::new();
-        let frame_budget = FrameAdmissionBudget::maximum();
-        let stores = StorageV2Stores::new(&database, None)
-            .with_rotation_barrier(std::sync::Arc::clone(&rotation_barrier));
-        std::thread::scope(|scope| {
-            let connection = scope.spawn(move || {
-                serve_connection_until(
-                    &mut reader,
-                    &mut output,
-                    stores,
-                    &authenticator(),
-                    &frame_budget,
-                    DEFAULT_SESSION_IDLE_TIMEOUT,
-                    || 1_000,
-                    || true,
-                )
-                .unwrap();
-                output
-            });
-            // Let the command reach its park, then install the rotation and
-            // signal — exactly what the daemon rotation driver does.
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            {
-                let mut authority = database.lock().unwrap();
-                let outcome = crate::engine::encode_rotation_segments(&prepared);
-                authority
-                    .finish_rotation_checkpoint(prepared, outcome)
-                    .unwrap();
-            }
-            rotation_barrier.signal_completion();
-            let output = connection.join().unwrap();
-            let mut responses = Cursor::new(output);
-            let Message::Response(_) = read_frame(&mut responses).unwrap() else {
-                panic!("connection did not emit a Hello acknowledgement");
-            };
-            let Message::Response(response) = read_frame(&mut responses).unwrap() else {
-                panic!("connection did not answer the parked command");
-            };
-            assert_eq!(response.status, 0);
-            assert_eq!(response.correlation_id, command.correlation_id);
-        });
-    }
-
-    #[test]
-    fn prepared_command_rechecks_deadline_before_publication() {
-        let directory = tempfile::tempdir().unwrap();
-        let authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let wal_before = authority.wal_len().unwrap();
-        let database = Mutex::new(authority);
-        let stores = StorageV2Stores::new(&database, None);
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let mut command = request(
-            "record.put",
-            11,
-            json!({"namespace": "deadline-test", "key": "k", "value": {"v": 1}}),
-        );
-        command.command_id = Some("prepared-deadline".to_owned());
-        command.deadline_unix_ms = 2_000;
-        // Advance wall time after the preparation budget was sampled. No
-        // amount of available commit capacity authorizes an expired command.
-        let mut fresh_reads = 4;
-        let mut now = || {
-            if fresh_reads > 0 {
-                fresh_reads -= 1;
-                1_000
-            } else {
-                2_000
-            }
-        };
-        let RequestDispatch::Responded(response) = dispatch_one_request(
-            &stores,
-            &session,
-            &command,
-            false,
-            1_000,
-            &mut now,
-            &mut || true,
-        )
-        .unwrap() else {
-            panic!("live connection lost");
-        };
-        assert_eq!(response.error_code.as_deref(), Some("deadline_elapsed"));
-        let authority = database.lock().unwrap();
-        assert_eq!(authority.wal_len().unwrap(), wal_before);
-        assert_eq!(authority.snapshot_pin_metrics().unwrap().active_handles, 0);
-    }
-
-    #[test]
-    fn parked_rotation_observes_deadline_and_disconnect_without_mutation() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let engine = authority.engine_mut_for_test();
-        let store = engine.block_store_shared();
-        let registration = store.register_background_packer().unwrap();
-        engine
-            .commit_transaction(b"covered", &[b"covered payload"])
-            .unwrap();
-        let prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
-            crate::engine::RotationCheckpointPreparation::Ready(prepared) => prepared,
-            other => panic!("expected rotation, got {other:?}"),
-        };
-        let outcome = crate::engine::encode_rotation_segments(&prepared).unwrap();
-        // Capture a legacy single-WAL snapshot before attaching the driver:
-        // its install still retires window writes and requires this fence.
-        engine.attach_rotation_driver();
-        engine
-            .commit_transaction(b"window", &[b"window payload"])
-            .unwrap();
-        let _adoption = engine.prepare_pack_publication_for_test();
-        assert_eq!(
-            engine
-                .finish_rotation_checkpoint(prepared, Ok(outcome))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
-        let wal_before = authority.wal_len().unwrap();
-        let staged_before = store.pending_staged_bytes().unwrap();
-        let database = Mutex::new(authority);
-        let barrier = std::sync::Arc::new(crate::rotation_barrier::RotationBarrier::new());
-        let stores = StorageV2Stores::new(&database, None).with_rotation_barrier(barrier);
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let mut command = request(
-            "record.put",
-            11,
-            json!({"namespace": "park-test", "key": "k", "value": {"v": 1}}),
-        );
-        command.command_id = Some("park-deadline".to_owned());
-        command.deadline_unix_ms = 1_200;
-        let start = Instant::now();
-        let RequestDispatch::Responded(response) = dispatch_one_request(
-            &stores,
-            &session,
-            &command,
-            false,
-            1_000,
-            &mut || 1_000,
-            &mut || true,
-        )
-        .unwrap() else {
-            panic!("live connection lost");
-        };
-        assert_eq!(response.error_code.as_deref(), Some("database_busy"));
-        assert!(start.elapsed() >= Duration::from_millis(100));
-        assert!(start.elapsed() < Duration::from_secs(3));
-        command.deadline_unix_ms = 61_000;
-        let mut checks = 0;
-        let start = Instant::now();
-        assert!(matches!(
-            dispatch_one_request(
-                &stores,
-                &session,
-                &command,
-                false,
-                1_000,
-                &mut || 1_000,
-                &mut || {
-                    checks += 1;
-                    checks < 3
-                }
-            )
-            .unwrap(),
-            RequestDispatch::ConnectionClosed
-        ));
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(database.lock().unwrap().wal_len().unwrap(), wal_before);
-        assert_eq!(store.pending_staged_bytes().unwrap(), staged_before);
-        drop(registration);
-    }
-
-    #[test]
-    fn connection_reassembles_identity_bound_blob_chunks_under_shared_budget() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let payload = serde_json::to_vec(&json!({
-            "user_id":11,
-            "content":"streamed tool result",
-            "media_type":"text/plain",
-            "created_at_ms":1_000,
-            "expires_at_ms":2_000
-        }))
-        .unwrap();
-        let midpoint = payload.len() / 2;
-        let correlation_id = [7; 16];
-        let stream_id = [8; 16];
-        let command_id = "streamed-tool-put".to_owned();
-        let chunk = |index: u32, final_chunk: bool, bytes: &[u8]| {
-            Message::BlobChunk(crate::protocol::BlobChunk {
-                correlation_id,
-                deadline_unix_ms: 10_000,
-                owner_id: 11,
-                tenant_id: Some(7),
-                command_id: Some(command_id.clone()),
-                schema_id: STORAGE_SCHEMA_VERSION,
-                payload: bytes.to_vec(),
-                stream_id,
-                chunk_index: index,
-                final_chunk,
-                total_payload_bytes: payload.len() as u64,
-            })
-        };
-        let terminator = Request {
-            correlation_id,
-            deadline_unix_ms: 10_000,
-            owner_id: 11,
-            tenant_id: Some(7),
-            command_id: Some(command_id.clone()),
-            schema_id: STORAGE_SCHEMA_VERSION,
-            operation: "tool_result_artifact.put".to_owned(),
-            payload: Vec::new(),
-        };
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        write_frame(&mut input, &chunk(0, false, &payload[..midpoint])).unwrap();
-        write_frame(&mut input, &chunk(1, true, &payload[midpoint..])).unwrap();
-        write_frame(&mut input, &Message::Request(terminator)).unwrap();
-        let mut output = Vec::new();
-        let frame_budget = FrameAdmissionBudget::maximum();
-        let metrics = serve_connection(
-            &mut Cursor::new(input),
-            &mut output,
-            &database,
-            &authenticator(),
-            &frame_budget,
-            || 1_000,
-        )
-        .unwrap();
-        assert_eq!(metrics.request_frames, 3);
-        assert_eq!(metrics.response_frames, 2);
-        let mut responses = Cursor::new(output);
-        let _acknowledgement = read_frame(&mut responses).unwrap();
-        let Message::Response(response) = read_frame(&mut responses).unwrap() else {
-            panic!("streamed request did not emit a response");
-        };
-        assert_eq!(response.status, 0);
-        let response: Value = serde_json::from_slice(&response.payload).unwrap();
-        assert_eq!(response["sizeBytes"], "streamed tool result".len());
-        assert!(response["artifactRef"]
-            .as_str()
-            .unwrap()
-            .starts_with("tool-result:"));
-        let budget_metrics = frame_budget.metrics().unwrap();
-        assert_eq!(budget_metrics.in_flight_frames, 0);
-        assert_eq!(budget_metrics.in_flight_bytes, 0);
-        assert!(budget_metrics.peak_in_flight_frames >= 2);
-        assert!(budget_metrics.peak_in_flight_bytes >= payload.len());
-    }
-
-    #[test]
-    fn streamed_transport_defers_operation_and_command_admission_to_semantics() {
-        for (operation, command_id) in [
-            ("swarm.agent.save", Some("save")),
-            ("turn.projection.update", Some("turn")),
-            ("raw_archive.put", Some("archive")),
-            ("record.get", None),
-        ] {
-            let session = authenticator().authenticate(&hello()).unwrap();
-            let budget = FrameAdmissionBudget::maximum();
-            let mut pending = None;
-            PendingStreamedRequest::append(
-                &mut pending,
-                crate::protocol::BlobChunk {
-                    correlation_id: [7; 16],
-                    deadline_unix_ms: 10_000,
-                    owner_id: 11,
-                    tenant_id: Some(7),
-                    command_id: command_id.map(str::to_owned),
-                    schema_id: STORAGE_SCHEMA_VERSION,
-                    payload: b"{}".to_vec(),
-                    stream_id: [8; 16],
-                    chunk_index: 0,
-                    final_chunk: true,
-                    total_payload_bytes: 2,
-                },
-                &session,
-                &budget,
-                1_000,
-            )
-            .unwrap();
-            let (request, reservations) = pending
-                .unwrap()
-                .consume(Request {
-                    correlation_id: [7; 16],
-                    deadline_unix_ms: 10_000,
-                    owner_id: 11,
-                    tenant_id: Some(7),
-                    command_id: command_id.map(str::to_owned),
-                    schema_id: STORAGE_SCHEMA_VERSION,
-                    operation: operation.to_owned(),
-                    payload: Vec::new(),
-                })
-                .unwrap();
-            assert_eq!(
-                session
-                    .admit_streamed(&request, 1_000)
-                    .unwrap()
-                    .operation
-                    .name,
-                operation
-            );
-            if command_id.is_some() {
-                let missing_id = Request {
-                    command_id: None,
-                    ..request
-                };
-                assert_eq!(
-                    session
-                        .admit_streamed(&missing_id, 1_000)
-                        .unwrap_err()
-                        .error_code
-                        .as_deref(),
-                    Some("command_id_required")
-                );
-            }
-            drop(reservations);
-            assert_eq!(budget.metrics().unwrap().in_flight_bytes, 0);
-        }
-    }
-
-    #[test]
-    fn streamed_request_rejects_gaps_and_reserves_declared_total_once() {
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let budget = FrameAdmissionBudget::maximum();
-        let make_chunk =
-            |chunk_index, final_chunk, total_payload_bytes| crate::protocol::BlobChunk {
-                correlation_id: [7; 16],
-                deadline_unix_ms: 10_000,
-                owner_id: 11,
-                tenant_id: Some(7),
-                command_id: Some("stream-budget".to_owned()),
-                schema_id: STORAGE_SCHEMA_VERSION,
-                payload: vec![1],
-                stream_id: [8; 16],
-                chunk_index,
-                final_chunk,
-                total_payload_bytes,
-            };
-
-        let mut pending = None;
-        assert_eq!(
-            PendingStreamedRequest::append(
-                &mut pending,
-                make_chunk(1, false, 2),
-                &session,
-                &budget,
-                1_000,
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        PendingStreamedRequest::append(
-            &mut pending,
-            make_chunk(0, false, 2),
-            &session,
-            &budget,
-            1_000,
-        )
-        .unwrap();
-        assert_eq!(budget.metrics().unwrap().in_flight_frames, 1);
-        assert_eq!(budget.metrics().unwrap().in_flight_bytes, 2);
-        assert_eq!(
-            PendingStreamedRequest::append(
-                &mut pending,
-                make_chunk(1, true, 3),
-                &session,
-                &budget,
-                1_000,
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        PendingStreamedRequest::append(
-            &mut pending,
-            make_chunk(1, true, 2),
-            &session,
-            &budget,
-            1_000,
-        )
-        .unwrap();
-        drop(pending);
-        assert_eq!(budget.metrics().unwrap().in_flight_frames, 0);
-        assert_eq!(budget.metrics().unwrap().in_flight_bytes, 0);
-    }
-
-    #[test]
-    fn streamed_request_demand_beyond_former_byte_and_chunk_quotas_completes_and_releases() {
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let budget = FrameAdmissionBudget::maximum();
-        let mut pending = None;
-        for ordinal in 0..70 {
-            PendingStreamedRequest::append(
-                &mut pending,
-                crate::protocol::BlobChunk {
-                    correlation_id: [7; 16],
-                    deadline_unix_ms: 10_000,
-                    owner_id: 11,
-                    tenant_id: Some(7),
-                    command_id: Some("request-demand".to_owned()),
-                    schema_id: STORAGE_SCHEMA_VERSION,
-                    payload: vec![9; 1024 * 1024],
-                    stream_id: [8; 16],
-                    chunk_index: ordinal,
-                    final_chunk: ordinal == 69,
-                    total_payload_bytes: 70 * 1024 * 1024,
-                },
-                &session,
-                &budget,
-                1_000,
-            )
-            .unwrap();
-        }
-        let (request, reservations) = pending
-            .take()
-            .unwrap()
-            .consume(Request {
-                correlation_id: [7; 16],
-                deadline_unix_ms: 10_000,
-                owner_id: 11,
-                tenant_id: Some(7),
-                command_id: Some("request-demand".to_owned()),
-                schema_id: STORAGE_SCHEMA_VERSION,
-                operation: "record.get".to_owned(),
-                payload: Vec::new(),
-            })
-            .unwrap();
-        assert_eq!(request.payload.len(), 70 * 1024 * 1024);
-        assert!(request.payload.iter().all(|byte| *byte == 9));
-        assert_eq!(
-            budget.metrics().unwrap().owned_payload_bytes,
-            70 * 1024 * 1024
-        );
-        drop(request);
-        drop(reservations);
-        assert_eq!(budget.metrics().unwrap().in_flight_bytes, 0);
-    }
-
-    #[test]
-    fn maximum_streamed_request_has_owned_accounting_without_raw_buffer_quota() {
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let chunk = || crate::protocol::BlobChunk {
-            correlation_id: [7; 16],
-            deadline_unix_ms: 10_000,
-            owner_id: 11,
-            tenant_id: Some(7),
-            command_id: Some("maximum-stream-budget".to_owned()),
-            schema_id: STORAGE_SCHEMA_VERSION,
-            payload: vec![1],
-            stream_id: [8; 16],
-            chunk_index: 0,
-            final_chunk: false,
-            total_payload_bytes: (70 * 1024 * 1024) as u64,
-        };
-
-        let constrained = FrameAdmissionBudget::new(MAX_FRAME_BODY_BYTES).unwrap();
-        let mut requested = None;
-        PendingStreamedRequest::append(&mut requested, chunk(), &session, &constrained, 1_000)
-            .unwrap();
-        assert_eq!(
-            constrained.metrics().unwrap().owned_payload_bytes,
-            (70 * 1024 * 1024)
-        );
-        assert_eq!(constrained.metrics().unwrap().memory_buffer_bytes, 0);
-        drop(requested);
-        assert_eq!(constrained.metrics().unwrap().in_flight_bytes, 0);
-
-        let sufficient = FrameAdmissionBudget::maximum();
-        let mut accepted = None;
-        PendingStreamedRequest::append(&mut accepted, chunk(), &session, &sufficient, 1_000)
-            .unwrap();
-        let accepted_state = accepted.as_ref().unwrap();
-        assert_eq!(accepted_state.payload.capacity(), (70 * 1024 * 1024));
-        assert_eq!(accepted_state.payload.len(), 1);
-        let metrics = sufficient.metrics().unwrap();
-        assert_eq!(metrics.in_flight_frames, 1);
-        assert_eq!(metrics.in_flight_bytes, (70 * 1024 * 1024));
-        drop(accepted);
-        let released = sufficient.metrics().unwrap();
-        assert_eq!(released.in_flight_frames, 0);
-        assert_eq!(released.in_flight_bytes, 0);
-        assert_eq!(released.peak_in_flight_frames, 1);
-        assert_eq!(released.peak_in_flight_bytes, (70 * 1024 * 1024));
-    }
-
-    #[test]
-    fn large_success_response_streams_ordered_chunks_then_empty_terminator() {
-        let payload = vec![7; STREAMED_RESPONSE_CHUNK_BYTES * 2 + 7];
-        let response = Response {
-            correlation_id: [12; 16],
-            schema_id: STORAGE_SCHEMA_VERSION,
-            payload: payload.clone(),
-            status: 0,
-            error_code: None,
-            error_message: None,
-            retryable: false,
-        };
-        let budget = FrameAdmissionBudget::maximum();
-        let mut encoded = Vec::new();
-        assert_eq!(
-            write_response_frames(&mut encoded, response, &budget).unwrap(),
-            4
-        );
-
-        let mut reader = Cursor::new(encoded);
-        let mut reassembled = Vec::new();
-        for expected_index in 0..3 {
-            let Message::ResponseChunk(chunk) = read_frame(&mut reader).unwrap() else {
-                panic!("large response did not emit an ordered response chunk");
-            };
-            assert_eq!(chunk.correlation_id, [12; 16]);
-            assert_eq!(chunk.schema_id, STORAGE_SCHEMA_VERSION);
-            assert_eq!(chunk.stream_id, [12; 16]);
-            assert_eq!(chunk.chunk_index, expected_index);
-            assert_eq!(chunk.final_chunk, expected_index == 2);
-            reassembled.extend_from_slice(&chunk.payload);
-        }
-        let Message::Response(terminator) = read_frame(&mut reader).unwrap() else {
-            panic!("large response did not emit its success terminator");
-        };
-        assert_eq!(terminator.correlation_id, [12; 16]);
-        assert_eq!(terminator.status, 0);
-        assert!(terminator.payload.is_empty());
-        assert_eq!(reassembled, payload);
-        assert_eq!(budget.metrics().unwrap().in_flight_frames, 0);
-        assert_eq!(budget.metrics().unwrap().in_flight_bytes, 0);
-    }
-
-    #[test]
-    fn response_demand_beyond_former_byte_and_chunk_quotas_reassembles_exactly() {
-        let expected = vec![9; 70 * 1024 * 1024 + 7];
-        let response = Response {
-            correlation_id: [13; 16],
-            schema_id: STORAGE_SCHEMA_VERSION,
-            payload: expected.clone(),
-            status: 0,
-            error_code: None,
-            error_message: None,
-            retryable: false,
-        };
-        let budget = FrameAdmissionBudget::maximum();
-        let mut encoded = Vec::new();
-        assert_eq!(
-            write_response_frames(&mut encoded, response, &budget).unwrap(),
-            72
-        );
-        let mut reader = Cursor::new(encoded);
-        let mut restored = Vec::new();
-        for ordinal in 0..71 {
-            let Message::ResponseChunk(chunk) = read_frame(&mut reader).unwrap() else {
-                panic!("missing response chunk");
-            };
-            assert_eq!(chunk.chunk_index, ordinal);
-            assert_eq!(chunk.final_chunk, ordinal == 70);
-            restored.extend_from_slice(&chunk.payload);
-        }
-        let Message::Response(end) = read_frame(&mut reader).unwrap() else {
-            panic!("missing terminator");
-        };
-        assert_eq!(end.status, 0);
-        assert_eq!(end.correlation_id, [13; 16]);
-        assert!(end.payload.is_empty());
-        assert_eq!(blake3::hash(&restored), blake3::hash(&expected));
-        assert_eq!(budget.metrics().unwrap().in_flight_bytes, 0);
-    }
-
-    #[test]
-    fn connection_streams_large_artifact_get_without_expanding_frame_limit() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let content = "z".repeat(STREAMED_RESPONSE_CHUNK_BYTES + 17);
-        let mut create = request(
-            "artifact.create",
-            11,
-            json!({
-                "artifact_id":"large-artifact",
-                "conv_id":"large-conversation",
-                "source":"write_file",
-                "source_ref":{"path":"large.md"},
-                "format":"markdown",
-                "title":"large.md",
-                "content":content,
-                "meta":{},
-                "created_at":1_000
-            }),
-        );
-        create.command_id = Some("create-large-artifact".to_owned());
-        let get = request(
-            "artifact.get",
-            11,
-            json!({"artifact_id":"large-artifact","include_content":true}),
-        );
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        write_frame(&mut input, &Message::Request(create)).unwrap();
-        write_frame(&mut input, &Message::Request(get)).unwrap();
-        let mut output = Vec::new();
-        let budget = FrameAdmissionBudget::maximum();
-        let metrics = serve_connection(
-            &mut Cursor::new(input),
-            &mut output,
-            &database,
-            &authenticator(),
-            &budget,
-            || 1_000,
-        )
-        .unwrap();
-        assert_eq!(metrics.request_frames, 2);
-        assert_eq!(metrics.response_frames, 5);
-
-        let mut reader = Cursor::new(output);
-        let _acknowledgement = read_frame(&mut reader).unwrap();
-        let Message::Response(created) = read_frame(&mut reader).unwrap() else {
-            panic!("artifact create response was not singular");
-        };
-        assert_eq!(created.status, 0);
-        let mut reassembled = Vec::new();
-        for expected_index in 0..2 {
-            let Message::ResponseChunk(chunk) = read_frame(&mut reader).unwrap() else {
-                panic!("artifact get response was not streamed");
-            };
-            assert_eq!(chunk.chunk_index, expected_index);
-            assert_eq!(chunk.final_chunk, expected_index == 1);
-            reassembled.extend_from_slice(&chunk.payload);
-        }
-        let Message::Response(terminator) = read_frame(&mut reader).unwrap() else {
-            panic!("artifact get stream lacked its terminator");
-        };
-        assert_eq!(terminator.status, 0);
-        assert!(terminator.payload.is_empty());
-        let document: Value = serde_json::from_slice(&reassembled).unwrap();
-        assert_eq!(document["content"].as_str().unwrap(), content);
-        assert_eq!(budget.metrics().unwrap().in_flight_frames, 0);
-    }
-
-    #[test]
-    fn conversation_search_uses_projection_without_acquiring_authority() {
-        let authority_directory = tempfile::tempdir().unwrap();
-        let projection_directory = tempfile::tempdir().unwrap();
-        let database =
-            Mutex::new(AuthorityDatabase::initialize(authority_directory.path()).unwrap());
-        let mut projection =
-            TurnSearchProjection::initialize(projection_directory.path(), 128 * 1024 * 1024)
-                .unwrap();
-        projection
-            .replace_conversation(
-                7,
-                11,
-                "conversation-1",
-                5_000,
-                "",
-                &[TurnSearchDocument {
-                    turn_id: "turn-1".to_owned(),
-                    ordinal: 1,
-                    search_text: "independent projection lane".to_owned(),
-                    chunk_index: 0,
-                    role: "user".into(),
-                    match_field: "content".into(),
-                }],
-            )
-            .unwrap();
-        let projection = Mutex::new(projection);
-        let authority_guard = database.lock().unwrap();
-        let search = request(
-            "conversation.search",
-            11,
-            json!({"user_id": 11, "query": "projection", "limit": 50}),
-        );
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        write_frame(&mut input, &Message::Request(search)).unwrap();
-        let mut output = Vec::new();
-
-        let metrics = serve_connection_until(
-            &mut Cursor::new(input),
-            &mut output,
-            StorageV2Stores::new(&database, Some(&projection)),
-            &authenticator(),
-            &FrameAdmissionBudget::maximum(),
-            DEFAULT_SESSION_IDLE_TIMEOUT,
-            || 1_000,
-            || true,
-        )
-        .unwrap();
-        drop(authority_guard);
-
-        assert_eq!(metrics.request_frames, 1);
-        let mut responses = Cursor::new(output);
-        read_frame(&mut responses).unwrap();
-        let Message::Response(response) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not emit a search response");
-        };
-        assert_eq!(response.status, 0);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response.payload).unwrap(),
-            json!([{"id": "conversation-1", "snippet": "…independent projection lane…",
-                "role": "user", "match_field": "content", "turn_id": "turn-1", "ordinal": 1}])
-        );
-    }
-
-    #[test]
-    fn connection_rejects_expired_request_without_waiting_for_authority() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let authority_guard = database.lock().unwrap();
-        let mut expired = request("desktop.egress_agent.get", 11, json!({"owner_user_id": 11}));
-        expired.deadline_unix_ms = 999;
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        write_frame(&mut input, &Message::Request(expired.clone())).unwrap();
-        let mut output = Vec::new();
-
-        let metrics = serve_connection(
-            &mut Cursor::new(input),
-            &mut output,
-            &database,
-            &authenticator(),
-            &FrameAdmissionBudget::maximum(),
-            || 1_000,
-        )
-        .unwrap();
-        drop(authority_guard);
-
-        assert_eq!(metrics.request_frames, 1);
-        let mut responses = Cursor::new(output);
-        read_frame(&mut responses).unwrap();
-        let Message::Response(response) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not emit a deadline response");
-        };
-        assert_eq!(response.correlation_id, expired.correlation_id);
-        assert_eq!(response.status, STATUS_DEADLINE_ELAPSED);
-        assert_eq!(response.error_code.as_deref(), Some("deadline_elapsed"));
-    }
-
-    #[test]
-    fn connection_authority_acquisition_is_bounded_by_request_deadline() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let authority_guard = database.lock().unwrap();
-        let mut bounded = request("desktop.egress_agent.get", 11, json!({"owner_user_id": 11}));
-        bounded.deadline_unix_ms = 1_002;
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        write_frame(&mut input, &Message::Request(bounded.clone())).unwrap();
-        let mut output = Vec::new();
-
-        let started_at = Instant::now();
-        let metrics = serve_connection(
-            &mut Cursor::new(input),
-            &mut output,
-            &database,
-            &authenticator(),
-            &FrameAdmissionBudget::maximum(),
-            || 1_000,
-        )
-        .unwrap();
-        let elapsed = started_at.elapsed();
-        drop(authority_guard);
-
-        assert_eq!(metrics.request_frames, 1);
-        assert!(elapsed < Duration::from_secs(1));
-        let mut responses = Cursor::new(output);
-        read_frame(&mut responses).unwrap();
-        let Message::Response(response) = read_frame(&mut responses).unwrap() else {
-            panic!("connection did not emit an acquisition deadline response");
-        };
-        assert_eq!(response.correlation_id, bounded.correlation_id);
-        assert_eq!(response.status, STATUS_DEADLINE_ELAPSED);
-        assert_eq!(response.error_code.as_deref(), Some("deadline_elapsed"));
-    }
-
-    #[test]
-    fn authority_acquisition_releases_connection_worker_during_shutdown() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let authority_guard = database.lock().unwrap();
-        let mut connection_alive = || false;
-
-        let admission = crate::authority_admission::AuthorityAdmission::default();
-        let outcome =
-            acquire_authority_until(&database, 60_000, &mut connection_alive, &admission).unwrap();
-        drop(authority_guard);
-
-        assert!(matches!(outcome, AuthorityAcquisition::ConnectionClosed));
-    }
-
-    #[test]
-    fn authority_acquisition_wakes_via_condvar_on_background_release() {
-        let directory = tempfile::tempdir().unwrap();
-        let authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let admission = authority.authority_admission();
-        let database = Arc::new(Mutex::new(authority));
-
-        // Background holder acquires the mutex through the notifying guard.
-        let bg_guard = crate::authority_admission::lock_authority_notifying(&database).unwrap();
-        let wait_db = Arc::clone(&database);
-        let wait_admission = Arc::clone(&admission);
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let waiter = thread::spawn(move || {
-            entered_tx.send(()).unwrap();
-            let started = Instant::now();
-            let acquired =
-                acquire_authority_until(&wait_db, 5_000, &mut || true, &wait_admission).unwrap();
-            let waited = started.elapsed();
-            assert!(matches!(acquired, AuthorityAcquisition::Acquired(_)));
-            done_tx.send(waited).unwrap();
-        });
-
-        entered_rx.recv().unwrap();
-        // Give the waiter a brief window to park on Condvar::wait_timeout.
-        thread::sleep(Duration::from_millis(5));
-        let release_at = Instant::now();
-        drop(bg_guard);
-
-        let waited = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let wake_latency = release_at.elapsed();
-        waiter.join().unwrap();
-        // Condvar wakes immediately on drop instead of waiting for a 25 ms
-        // fallback slice or polling every 1 ms.
-        assert!(
-            wake_latency < Duration::from_millis(20),
-            "expected prompt Condvar wakeup after release, took {wake_latency:?} (total {waited:?})"
-        );
-    }
-
-    #[test]
-    fn connection_rejects_wrong_token_without_ack_or_storage_io() {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(std::path::Path::new("/data")).unwrap();
-        vfs.sync_directory(std::path::Path::new("/")).unwrap();
-        let database = Mutex::new(
-            AuthorityDatabase::initialize_with_vfs(std::path::Path::new("/data"), vfs.clone())
-                .unwrap(),
-        );
-        let mut invalid_hello = hello();
-        invalid_hello.auth_token = [8; crate::protocol::AUTH_TOKEN_BYTES];
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(invalid_hello)).unwrap();
-        let mut output = Vec::new();
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(
-            serve_connection(
-                &mut Cursor::new(input),
-                &mut output,
-                &database,
-                &authenticator(),
-                &FrameAdmissionBudget::maximum(),
-                || 1_000,
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert!(output.is_empty());
-        assert!(vfs.trace().unwrap().is_empty());
-    }
-
-    #[test]
-    fn connection_distinguishes_clean_eof_from_a_truncated_next_frame() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        input.extend_from_slice(&[0, 0, 1]);
-        assert_eq!(
-            serve_connection(
-                &mut Cursor::new(input),
-                &mut Vec::new(),
-                &database,
-                &authenticator(),
-                &FrameAdmissionBudget::maximum(),
-                || 1_000,
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-    }
-
-    #[test]
-    fn small_frame_reservations_exceed_retired_count_quota_and_release_all_bytes() {
-        let budget = FrameAdmissionBudget::new(MAX_FRAME_BODY_BYTES).unwrap();
-        let guards: Vec<_> = (0..1024).map(|_| budget.admit(64).unwrap()).collect();
-        assert_eq!(budget.metrics().unwrap().in_flight_frames, 1024);
-        assert_eq!(budget.metrics().unwrap().in_flight_bytes, 65536);
-        drop(guards);
-        assert_eq!(budget.metrics().unwrap().in_flight_frames, 0);
-        assert_eq!(budget.metrics().unwrap().in_flight_bytes, 0);
-    }
-
-    #[test]
-    fn resource_exhaustion_retry_flag_follows_its_contract_reason() {
-        // A deterministic per-request bound (domain_resource_bound) arrives
-        // non-retryable and names itself: replaying the identical request
-        // re-reads the same bytes to be refused again. Transient shedding
-        // stays retryable and keeps echoing the code.
-        let request = request(
-            "conversation.get",
-            11,
-            json!({"conv_id": "c", "user_id": 11}),
-        );
-        for (execution, retryable, message) in [
-            (
-                crate::semantic_executor::map_storage_error(
-                    crate::resource_exhaustion::domain_bound("turn list exceeds 10000 rows"),
-                ),
-                false,
-                "turn list exceeds 10000 rows",
-            ),
-            (
-                crate::semantic_executor::map_storage_error(
-                    crate::resource_exhaustion::capacity_quota("swarm session capacity reached"),
-                ),
-                true,
-                "database_resource_exhausted",
-            ),
-        ] {
-            let response = error_response(
-                &request,
-                STORAGE_SCHEMA_VERSION,
-                SessionDispatchError::Execution(execution),
-            );
-            assert_eq!(response.status, STATUS_RESOURCE_EXHAUSTED);
-            assert_eq!(
-                response.error_code.as_deref(),
-                Some("database_resource_exhausted")
-            );
-            assert_eq!(response.error_message.as_deref(), Some(message));
-            assert_eq!(response.retryable, retryable);
-        }
-    }
-
-    #[test]
-    fn a_full_volume_answers_a_retryable_unavailable_naming_storage_full() {
-        // The code stays the transient database_unavailable every caller
-        // already retries; only the message names the cause, also when the
-        // refusal arrives through a latched barrier that kept its kind.
-        let request = request(
-            "conversation.get",
-            11,
-            json!({"conv_id": "c", "user_id": 11}),
-        );
-        for (error, message) in [
-            (
-                io::Error::new(io::ErrorKind::StorageFull, "No space left on device"),
-                "storage_full",
-            ),
-            (
-                io::Error::new(io::ErrorKind::QuotaExceeded, "Disk quota exceeded"),
-                "storage_full",
-            ),
-            (
-                crate::engine::reopen_required(
-                    io::ErrorKind::QuotaExceeded,
-                    "tofu-db WAL background barrier failed; close and reopen the engine".to_owned(),
-                ),
-                "storage_full",
-            ),
-            (
-                crate::engine::reopen_required(
-                    io::ErrorKind::Other,
-                    "tofu-db authority outcome is uncertain; close and reopen the engine"
-                        .to_owned(),
-                ),
-                "database_unavailable",
-            ),
-        ] {
-            let response = error_response(
-                &request,
-                STORAGE_SCHEMA_VERSION,
-                SessionDispatchError::Execution(crate::semantic_executor::map_storage_error(error)),
-            );
-            assert_eq!(response.status, STATUS_UNAVAILABLE);
-            assert_eq!(response.error_code.as_deref(), Some("database_unavailable"));
-            assert_eq!(response.error_message.as_deref(), Some(message));
-            assert!(response.retryable);
-        }
-    }
-
-    #[test]
-    fn an_unclassified_engine_error_answers_a_non_retryable_internal_error_naming_its_cause() {
-        let request = request(
-            "conversation.get",
-            11,
-            json!({"conv_id": "c", "user_id": 11}),
-        );
-        let response = error_response(
-            &request,
-            STORAGE_SCHEMA_VERSION,
-            SessionDispatchError::Execution(crate::semantic_executor::map_storage_error(
-                io::Error::other("entity overlay lock is poisoned"),
-            )),
-        );
-        assert_eq!(response.status, STATUS_INTERNAL);
-        assert_eq!(response.error_code.as_deref(), Some("database_internal"));
-        assert_eq!(
-            response.error_message.as_deref(),
-            Some("entity overlay lock is poisoned")
-        );
-        assert!(!response.retryable);
-    }
-
-    #[test]
-    fn sub_frame_and_zero_memory_hints_select_file_buffers_without_refusal() {
-        for hint in [0, 1, 1024, MAX_FRAME_BODY_BYTES - 1] {
-            let budget = FrameAdmissionBudget::new(hint).unwrap();
-            let plan = budget.plan_frame(MAX_FRAME_BODY_BYTES).unwrap();
-            assert!(plan.spilled);
-            assert_eq!(budget.metrics().unwrap().memory_buffer_bytes, 0);
-            assert_eq!(
-                budget.metrics().unwrap().file_buffer_bytes,
-                MAX_FRAME_BODY_BYTES
-            );
-            drop(plan);
-            assert_eq!(budget.metrics().unwrap().in_flight_bytes, 0);
-        }
-    }
-
-    #[test]
-    fn zero_memory_hint_round_trips_real_frames_through_anonymous_files() {
-        let budget = FrameAdmissionBudget::new(0).unwrap();
-        let message = Message::Response(Response {
-            correlation_id: [9; 16],
-            schema_id: STORAGE_SCHEMA_VERSION,
-            payload: vec![7; 4096],
-            status: 0,
-            error_code: None,
-            error_message: None,
-            retryable: false,
-        });
-        let mut encoded = Vec::new();
-        write_frame_with_buffer_plan(&mut encoded, &message, |bytes| {
-            let plan = budget.plan_frame(bytes)?;
-            assert!(plan.spilled);
-            Ok(plan)
-        })
-        .unwrap();
-        let restored = crate::protocol::read_frame_or_eof_with_buffer_plan(
-            &mut Cursor::new(encoded),
-            |bytes| {
-                let plan = budget.plan_frame(bytes)?;
-                assert!(plan.spilled);
-                Ok(plan)
-            },
-        )
-        .unwrap();
-        assert_eq!(restored.unwrap(), message);
-        let metrics = budget.metrics().unwrap();
-        assert_eq!(metrics.in_flight_frames, 0);
-        assert_eq!(metrics.in_flight_bytes, 0);
-        assert_eq!(metrics.memory_buffer_bytes, 0);
-        assert_eq!(metrics.file_buffer_bytes, 0);
-        assert!(metrics.peak_in_flight_bytes > 4096);
-    }
-
-    #[test]
-    fn aggregate_frame_threshold_spills_without_refusal_and_releases_each_owner() {
-        let budget = FrameAdmissionBudget::new(MAX_FRAME_BODY_BYTES).unwrap();
-        let memory = budget.plan_frame(MAX_FRAME_BODY_BYTES).unwrap();
-        let file = budget.plan_frame(1).unwrap();
-        assert!(!memory.spilled && file.spilled);
-        let metrics = budget.metrics().unwrap();
-        assert_eq!(metrics.memory_buffer_bytes, MAX_FRAME_BODY_BYTES);
-        assert_eq!(metrics.file_buffer_bytes, 1);
-        assert_eq!(metrics.in_flight_bytes, MAX_FRAME_BODY_BYTES + 1);
-        drop(memory);
-        drop(file);
-        assert_eq!(budget.metrics().unwrap().in_flight_frames, 0);
-        assert_eq!(budget.metrics().unwrap().in_flight_bytes, 0);
-    }
-
-    /// A query admitted against a replica executes with NO authority
-    /// mutex held: build the replica first (brief hold), then lock the
-    /// authority and prove the dispatch still answers.
-    #[test]
-    fn query_dispatch_executes_outside_the_authority_mutex() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-
-        // Seed one conversation through the writer lane.
-        let mut create = request(
-            "conversation.create",
-            11,
-            json!({"conv_id":"replica-lane-conv","user_id":11,"title":"replica lane"}),
-        );
-        create.command_id = Some("replica-lane-create-1".to_owned());
-        let count = request("conversation.count", 11, json!({"user_id": 11}));
-        let mut input = Vec::new();
-        write_frame(&mut input, &Message::Hello(hello())).unwrap();
-        write_frame(&mut input, &Message::Request(create)).unwrap();
-        write_frame(&mut input, &Message::Request(count)).unwrap();
-        let mut output = Vec::new();
-        serve_connection(
-            &mut Cursor::new(input),
-            &mut output,
-            &database,
-            &authenticator(),
-            &FrameAdmissionBudget::maximum(),
-            || 1_000,
-        )
-        .unwrap();
-        let mut reader = Cursor::new(output);
-        let _ack = read_frame(&mut reader).unwrap();
-        let Message::Response(created) = read_frame(&mut reader).unwrap() else {
-            panic!("create response missing");
-        };
-        assert_eq!(created.status, 0);
-        let Message::Response(counted) = read_frame(&mut reader).unwrap() else {
-            panic!("count response missing");
-        };
-        assert_eq!(
-            counted.status,
-            0,
-            "count failed: {}",
-            String::from_utf8_lossy(&counted.payload)
-        );
-        let count_payload: serde_json::Value = serde_json::from_slice(&counted.payload).unwrap();
-        assert_eq!(count_payload["count"], 1);
-
-        // Now the decisive property: a replica built under a brief hold
-        // executes its whole query while the authority stays locked.
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let mut replica = {
-            let authority = database.lock().unwrap();
-            authority.build_read_replica().unwrap()
-        };
-        let authority_guard = database.lock().unwrap();
-        let count = request("conversation.count", 11, json!({"user_id": 11}));
-        let admitted = admit_request(&count, session.negotiated(), scope(), 1_000).unwrap();
-        let response = session.dispatch_admitted(
-            &mut replica,
-            admitted,
-            1_000,
-            AuthorityGarbageCollectionBudget::conservative(),
-        );
-        assert_eq!(response.status, 0);
-        let payload: serde_json::Value = serde_json::from_slice(&response.payload).unwrap();
-        assert_eq!(payload["count"], 1);
-        drop(authority_guard);
-    }
-
-    #[test]
-    fn reader_capture_crosses_retired_count_quota_and_preserves_close_and_deadline() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let admission = crate::authority_admission::AuthorityAdmission::default();
-        let replicas: Vec<_> = (0..512)
-            .map(|_| database.lock().unwrap().build_read_replica().unwrap())
-            .collect();
-        assert!(matches!(
-            build_read_replica_until(&database, 0, &mut || true, &admission).unwrap(),
-            ReadReplicaAcquisition::DeadlineElapsed
-        ));
-        assert!(matches!(
-            build_read_replica_until(&database, 1000, &mut || false, &admission).unwrap(),
-            ReadReplicaAcquisition::ConnectionClosed
-        ));
-        let ReadReplicaAcquisition::Built(replica) =
-            build_read_replica_until(&database, 1000, &mut || true, &admission).unwrap()
-        else {
-            panic!("reader was refused while old readers remained live");
-        };
-        database.lock().unwrap().begin(7, 11).unwrap();
-        drop(replica);
-        drop(replicas);
-    }
-
-    #[test]
-    fn preparation_capture_crosses_retired_count_quota_without_waiting_for_release() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let admission = crate::authority_admission::AuthorityAdmission::default();
-        let replicas: Vec<_> = (0..512)
-            .map(|_| database.lock().unwrap().build_read_replica().unwrap())
-            .collect();
-        {
-            let mut authority = database.lock().unwrap();
-            let mut transaction = authority.begin(7, 11).unwrap();
-            authority
-                .entity_put(
-                    &mut transaction,
-                    crate::entity::EntityKey::new(7, 11, "preparation", b"progress").unwrap(),
-                    b"committed".to_vec(),
-                )
-                .unwrap();
-            authority.commit(transaction).unwrap();
-        }
-        let ReplicaBuildOutcome::Built(replica) = build_replica_until(
-            &database,
-            1000,
-            &mut || true,
-            &admission,
-            ReplicaPurpose::Preparation,
-            None,
-        )
-        .unwrap() else {
-            panic!("preparation refused")
-        };
-        assert!(replica.is_preparing_transaction());
-        let mut transaction = replica.begin(7, 11).unwrap();
-        assert_eq!(
-            replica
-                .entity_get(
-                    &mut transaction,
-                    &crate::entity::EntityKey::new(7, 11, "preparation", b"progress").unwrap()
-                )
-                .unwrap(),
-            Some(b"committed".to_vec())
-        );
-        drop(transaction);
-        drop(replica);
-        drop(replicas);
-    }
-    fn queued_permit(
-        gate: &Arc<crate::authority_admission::AuthorityAdmission>,
-    ) -> crate::authority_admission::OwnedPermit {
-        let ticket = gate.enqueue(std::task::Waker::noop().clone()).unwrap();
-        let crate::authority_admission::AdmissionPoll::Entered(permit) =
-            ticket.try_enter().unwrap()
-        else {
-            panic!("test queue must be empty")
-        };
-        permit
-    }
-
-    #[test]
-    fn queued_parallel_completion_reuses_position_and_cancels_without_publication() {
-        for outcome in ["commit", "deadline", "disconnect"] {
-            let directory = tempfile::tempdir().unwrap();
-            let authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-            let wal_before = authority.wal_len().unwrap();
-            let database = Mutex::new(authority);
-            let stores = StorageV2Stores::new(&database, None);
-            let session = authenticator().authenticate(&hello()).unwrap();
-            let mut command = request(
-                "record.put",
-                11,
-                json!({"namespace":"queued-test", "key":"k", "value":{"v":1}}),
-            );
-            command.command_id = Some("queued-completion".to_owned());
-            command.deadline_unix_ms = 2_000;
-            let admitted = session.admit(&command, 1_000).unwrap();
-            let ParallelPreparationOutcome::Prepared(prepared) =
-                prepare_parallel_command(&stores, &session, admitted, &mut || 1_000, &mut || true)
-                    .unwrap()
-            else {
-                panic!("record.put must prepare")
-            };
-            let permit = queued_permit(&stores.authority_admission);
-            assert_eq!(stores.authority_admission.waiting_count(), 1);
-            let response = finish_parallel_command_with_permit(
-                &stores,
-                &session,
-                admitted,
-                prepared,
-                Some(permit),
-                &mut || if outcome == "deadline" { 2_000 } else { 1_000 },
-                &mut || outcome != "disconnect",
-            )
-            .unwrap()
-            .unwrap();
-            match response {
-                RequestDispatch::Responded(response) if outcome == "commit" => {
-                    assert_eq!(response.status, 0)
-                }
-                RequestDispatch::Responded(response) if outcome == "deadline" => {
-                    assert_eq!(response.error_code.as_deref(), Some("deadline_elapsed"))
-                }
-                RequestDispatch::ConnectionClosed if outcome == "disconnect" => {}
-                _ => panic!("unexpected queued completion outcome"),
-            }
-            assert_eq!(stores.authority_admission.waiting_count(), 0);
-            let authority = database.lock().unwrap();
-            if outcome == "commit" {
-                assert!(authority.wal_len().unwrap() > wal_before);
-            } else {
-                assert_eq!(authority.wal_len().unwrap(), wal_before);
-            }
-            assert_eq!(authority.snapshot_pin_metrics().unwrap().active_handles, 0);
-        }
-    }
-
-    #[test]
-    fn queued_permit_from_another_gate_is_denied_and_released() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Mutex::new(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let expected = Arc::new(crate::authority_admission::AuthorityAdmission::default());
-        let other = Arc::new(crate::authority_admission::AuthorityAdmission::default());
-        let permit = queued_permit(&other);
-        let Err(error) =
-            acquire_authority_owned_until(&database, 100, &mut || true, &expected, permit)
-        else {
-            panic!("another admission gate must be refused")
-        };
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(other.waiting_count(), 0);
-        assert_eq!(expected.waiting_count(), 0);
-    }
-
-    #[test]
-    fn queued_guard_unlocks_authority_before_notifying_next_claimant() {
-        struct ObserveUnlock {
-            database: std::sync::Weak<Mutex<AuthorityDatabase>>,
-            observed: std::sync::atomic::AtomicBool,
-        }
-        impl std::task::Wake for ObserveUnlock {
-            fn wake(self: Arc<Self>) {
-                let database = self.database.upgrade().unwrap();
-                self.observed.store(
-                    database.try_lock().is_ok(),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let database = Arc::new(Mutex::new(
-            AuthorityDatabase::initialize(directory.path()).unwrap(),
-        ));
-        let gate = Arc::new(crate::authority_admission::AuthorityAdmission::default());
-        let permit = queued_permit(&gate);
-        let AuthorityAcquisition::Acquired(guard) =
-            acquire_authority_owned_until(&database, 100, &mut || true, &gate, permit).unwrap()
-        else {
-            panic!("owned head must enter without waiting on itself")
-        };
-        let observer = Arc::new(ObserveUnlock {
-            database: Arc::downgrade(&database),
-            observed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let next = gate
-            .enqueue(std::task::Waker::from(Arc::clone(&observer)))
-            .unwrap();
-        drop(guard);
-        assert!(observer.observed.load(std::sync::atomic::Ordering::Relaxed));
-        let crate::authority_admission::AdmissionPoll::Entered(next) = next.try_enter().unwrap()
-        else {
-            panic!("successor was stranded")
-        };
-        drop(next);
-        assert_eq!(gate.waiting_count(), 0);
-    }
-
-    #[test]
-    fn owned_command_phases_cross_workers_and_cancel_without_wal_or_pin_leaks() {
-        for commit in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-            let wal_before = authority.wal_len().unwrap();
-            let database = Mutex::new(authority);
-            let stores = StorageV2Stores::new(&database, None);
-            let session = authenticator().authenticate(&hello()).unwrap();
-            let mut command = request(
-                "record.put",
-                11,
-                json!({"namespace":"owned-phase","key":"k","value":{"v":1}}),
-            );
-            command.command_id = Some("owned-phase-command".to_owned());
-            let owned =
-                crate::semantic::admit_owned_request(command, session.negotiated, scope(), 1_000)
-                    .unwrap();
-            let OwnedCommandOutcome::Ready(compiled) =
-                CompiledOwnedCommand::compile(owned, &session, 1_000)
-            else {
-                panic!("record.put must compile")
-            };
-            let permit = queued_permit(&stores.authority_admission);
-            let prepared = std::thread::scope(|threads| {
-                threads
-                    .spawn(|| {
-                        compiled.prepare(&stores, &session, permit, &mut || 1_000, &mut || true)
-                    })
-                    .join()
-                    .unwrap()
-                    .unwrap()
-            });
-            let OwnedCommandOutcome::Ready(prepared) = prepared else {
-                panic!("must prepare")
-            };
-            assert_eq!(stores.authority_admission.waiting_count(), 0);
-            assert_eq!(database.lock().unwrap().wal_len().unwrap(), wal_before);
-            if commit {
-                let permit = queued_permit(&stores.authority_admission);
-                let result = std::thread::scope(|threads| {
-                    threads
-                        .spawn(|| {
-                            prepared.finish(&stores, &session, permit, &mut || 1_000, &mut || true)
-                        })
-                        .join()
-                        .unwrap()
-                        .unwrap()
-                });
-                let OwnedCommandOutcome::Finished(RequestDispatch::Responded(response)) = result
-                else {
-                    panic!("must respond")
-                };
-                assert_eq!(response.status, 0);
-                assert!(database.lock().unwrap().wal_len().unwrap() > wal_before);
-            } else {
-                std::thread::spawn(move || drop(prepared)).join().unwrap();
-            }
-            assert_eq!(stores.authority_admission.waiting_count(), 0);
-            assert_eq!(
-                database
-                    .lock()
-                    .unwrap()
-                    .snapshot_pin_metrics()
-                    .unwrap()
-                    .active_handles,
-                0
-            );
-        }
-    }
-
-    fn retention_command(operation: &str, payload: Value, command_id: &str) -> Request {
-        let mut command = request(operation, 11, payload);
-        command.command_id = Some(command_id.to_owned());
-        command
-    }
-
-    fn dispatched(
-        database: &mut AuthorityDatabase,
-        session: &StorageV2Session,
-        request: &Request,
-        now: u64,
-    ) -> Value {
-        let response = session.dispatch(database, request, now);
-        assert_eq!(
-            response.status, 0,
-            "{} {:?}",
-            request.operation, response.error_message
-        );
-        serde_json::from_slice(&response.payload).unwrap()
-    }
-
-    /// One settled Attempt whose sync replay, Attempt events and task events
-    /// all fall before the retention cutoff (2,000 ms). Production write-path
-    /// settings are pinned; the logical outbox is optional per deployment.
-    fn seed_settled_retention(
-        database: &mut AuthorityDatabase,
-        session: &StorageV2Session,
-        outbox: bool,
-    ) {
-        database.set_write_overlay_for_test(true);
-        database.set_entity_tombstone_reclaim_override_for_test(Some(true));
-        let mut seed = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        crate::turn::append_settled(
-            database,
-            &mut seed,
-            &crate::turn::AppendSettledRequest {
-                conversation_id: "retention-conversation".to_owned(),
-                actor: "assistant".to_owned(),
-                status: "pending".to_owned(),
-                projection_json: serde_json::to_vec(&json!({
-                    "content": "before", "thinking": "",
-                    "largeStableEvidence": "x".repeat(128 * 1024),
-                }))
-                .unwrap(),
-                projection_timestamp: None,
-                settlement_json: b"{}".to_vec(),
-                lane_id: "main".to_owned(),
-                command_id: "retention-seed".to_owned(),
-                kind: "reply".to_owned(),
-                run_id: String::new(),
-                turn_id: "retention-turn".to_owned(),
-                attempt_id: Some("retention-attempt".to_owned()),
-                created_at_ms: 1_000,
-                committed_at_ms: 1_000,
-                defaults: crate::conversation_header::TurnDefaults {
-                    allow_create: true,
-                    title: "Retention".to_owned(),
-                    settings_json: b"{}".to_vec(),
-                    created_at_ms: 1_000,
-                },
-            },
-        )
-        .unwrap();
-        database.commit(seed).unwrap();
-        let mut bind = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        crate::turn::attempt_bind(
-            database,
-            &mut bind,
-            "retention-attempt",
-            "retention-task",
-            "",
-            1_200,
-        )
-        .unwrap();
-        database.commit(bind).unwrap();
-        if outbox {
-            database
-                .configure_logical_outbox(&[72; 32], 1024 * 1024, 128 * 1024)
-                .unwrap();
-        }
-        dispatched(
-            database,
-            session,
-            &retention_command(
-                "turn.event.record",
-                json!({
-                    "attempt_id": "retention-attempt", "task_id": "retention-task", "user_id": 11,
-                    "slim": true, "content": "after", "thinking": "running",
-                    "task_event": {
-                        "task_id": "retention-task", "sequence": 2,
-                        "event": {"type": "delta", "content": "after"},
-                        "preceding_events": [
-                            {"task_id": "retention-task", "sequence": 0, "event": {"type": "delta", "content": "a"}},
-                            {"task_id": "retention-task", "sequence": 1, "event": {"type": "delta", "content": "ft"}}
-                        ]
-                    },
-                    "now": 1_300
-                }),
-                "retention-running",
-            ),
-            1_300,
-        );
-        dispatched(
-            database,
-            session,
-            &retention_command(
-                "turn.event.record",
-                json!({
-                    "attempt_id": "retention-attempt", "task_id": "retention-task", "user_id": 11,
-                    "terminal": true, "status": "completed", "slim": true,
-                    "content": "final", "thinking": "done",
-                    "settlement": {"outcome": "completed", "cause": "finished", "resumeOptions": []},
-                    "now": 1_400
-                }),
-                "retention-terminal",
-            ),
-            1_400,
-        );
-    }
-
-    fn retention_state(database: &mut AuthorityDatabase, session: &StorageV2Session) -> Value {
-        let mut state = serde_json::Map::new();
-        for (name, operation, payload) in [
-            (
-                "sync",
-                "turn.sync.changes",
-                json!({"conversation_id": "retention-conversation", "user_id": 11, "after": 0, "limit": 100}),
-            ),
-            (
-                "attemptEvents",
-                "turn.events.list",
-                json!({"attempt_id": "retention-attempt", "user_id": 11, "projection_mode": "patch"}),
-            ),
-            (
-                "turn",
-                "turn.get",
-                json!({"conversation_id": "retention-conversation", "turn_id": "retention-turn", "user_id": 11}),
-            ),
-            (
-                "settledTaskEvents",
-                "event.list",
-                json!({"task_id": "retention-task"}),
-            ),
-            (
-                "settledTaskBounds",
-                "event.bounds",
-                json!({"task_id": "retention-task"}),
-            ),
-            (
-                "liveTaskEvents",
-                "event.list",
-                json!({"task_id": "live-task"}),
-            ),
-            (
-                "liveTaskBounds",
-                "event.bounds",
-                json!({"task_id": "live-task"}),
-            ),
-            (
-                "foreground",
-                "record.list",
-                json!({"namespace": "retention-foreground", "prefix": "", "limit": 100}),
-            ),
-        ] {
-            let value = dispatched(database, session, &request(operation, 11, payload), 9_000);
-            state.insert(
-                name.to_owned(),
-                if name == "sync" {
-                    crate::turn::without_sync_lineage(value)
-                } else {
-                    value
-                },
-            );
-        }
-        Value::Object(state)
-    }
-
-    /// The first deferred write after any overlay merge or structural commit
-    /// republishes the root directory; under tombstone reclaim that root is
-    /// part of every range witness. Steady state between merges starts there.
-    #[test]
-    fn metadata_and_worker_settlement_prepare_without_writer_and_revalidate_conflicts() {
-        for operation in [
-            "integration.workspace.set_meta",
-            "worker_job.complete",
-            "worker_job.heartbeat",
-        ] {
-            for conflict in [false, true] {
-                let session = authenticator().authenticate(&hello()).unwrap();
-                let directory = tempfile::tempdir().unwrap();
-                let mut seeded = AuthorityDatabase::initialize(directory.path()).unwrap();
-                seeded.set_write_overlay_for_test(true);
-                let (command, concurrent) = if operation == "integration.workspace.set_meta" {
-                    dispatched(
-                        &mut seeded,
-                        &session,
-                        &retention_command(
-                            "integration.workspace.register",
-                            json!({
-                                "user_id":11, "project_root":"/project", "task_id":"workspace", "title":"workspace",
-                                "workspace_path":"/workspace", "managed":false, "base_sha":"a".repeat(40), "now":1.0,
-                            }),
-                            "register",
-                        ),
-                        1000,
-                    );
-                    let patch = |key: &str| {
-                        retention_command(
-                            "integration.workspace.set_meta",
-                            json!({
-                                "user_id":11, "project_root":"/project", "task_id":"workspace",
-                                "patch_json":format!("{{\"{key}\":true}}"), "now":1.0,
-                            }),
-                            key,
-                        )
-                    };
-                    (patch("prepared"), patch("concurrent"))
-                } else {
-                    dispatched(
-                        &mut seeded,
-                        &session,
-                        &retention_command(
-                            "worker_job.enqueue",
-                            json!({
-                                "task_id":"settlement", "user_id":11, "tenant_id":"", "task_kind":"prepare-test",
-                                "idempotency_key":"settlement", "payload":{}, "priority":0, "available_at_ms":0, "now_ms":1000,
-                            }),
-                            "enqueue",
-                        ),
-                        1000,
-                    );
-                    let claim = dispatched(
-                        &mut seeded,
-                        &session,
-                        &retention_command(
-                            "worker_job.claim_next",
-                            json!({
-                                "worker_id":"holder", "task_kinds":["prepare-test"], "now_ms":1000, "lease_ms":300000,
-                            }),
-                            "claim",
-                        ),
-                        1000,
-                    );
-                    let complete = retention_command(
-                        "worker_job.complete",
-                        json!({
-                            "task_id":"settlement", "worker_id":"holder", "fencing_token":claim["fencingToken"],
-                            "now_ms":1000, "terminal_status":"succeeded", "result_ref":"result", "replay_cursor":0, "error":{},
-                        }),
-                        "complete",
-                    );
-                    if operation == "worker_job.complete" {
-                        (
-                            complete,
-                            retention_command(
-                                "worker_job.request_cancel",
-                                json!({
-                                    "task_id":"settlement", "user_id":11, "now_ms":1000, "reason":"Stop",
-                                }),
-                                "cancel",
-                            ),
-                        )
-                    } else {
-                        // The holder's settlement ends the claim the heartbeat read.
-                        (
-                            retention_command(
-                                "worker_job.heartbeat",
-                                json!({
-                                    "task_id":"settlement", "worker_id":"holder", "fencing_token":claim["fencingToken"],
-                                    "now_ms":1000, "lease_ms":300000, "replay_cursor":7,
-                                }),
-                                "heartbeat",
-                            ),
-                            complete,
-                        )
-                    }
-                };
-                let database = Mutex::new(seeded);
-                let stores = StorageV2Stores::new(&database, None);
-                let admitted = session.admit(&command, 1000).unwrap();
-                let wal_before = database.lock().unwrap().wal_len().unwrap();
-                let ParallelPreparationOutcome::Prepared(prepared) = prepare_parallel_command(
-                    &stores,
-                    &session,
-                    admitted,
-                    &mut || 1000,
-                    &mut || true,
-                )
-                .unwrap() else {
-                    panic!("{} must prepare outside the writer", command.operation)
-                };
-                assert_eq!(database.try_lock().unwrap().wal_len().unwrap(), wal_before);
-                if conflict {
-                    dispatched(&mut database.lock().unwrap(), &session, &concurrent, 1000);
-                } else {
-                    dispatched(
-                        &mut database.lock().unwrap(),
-                        &session,
-                        &retention_command(
-                            "record.put",
-                            json!({
-                                "namespace":"unrelated", "key":"live", "value":1,
-                            }),
-                            "live",
-                        ),
-                        1000,
-                    );
-                }
-                let finished = finish_parallel_command(
-                    &stores,
-                    &session,
-                    admitted,
-                    prepared,
-                    &mut || 1000,
-                    &mut || true,
-                )
-                .unwrap();
-                if conflict {
-                    assert!(
-                        finished.is_none(),
-                        "changed owner must invalidate preparation"
-                    );
-                    let result =
-                        dispatched(&mut database.lock().unwrap(), &session, &command, 1000);
-                    if operation == "integration.workspace.set_meta" {
-                        assert_eq!(result["origin"]["concurrent"], true);
-                    } else {
-                        assert_eq!(result["ok"], false);
-                    }
-                } else {
-                    let Some(RequestDispatch::Responded(response)) = finished else {
-                        panic!("unrelated write refused")
-                    };
-                    assert_eq!(response.status, 0, "{:?}", response.error_message);
-                    let result: Value = serde_json::from_slice(&response.payload).unwrap();
-                    assert_eq!(result["ok"], true);
-                    if operation == "worker_job.heartbeat" {
-                        let stored = dispatched(
-                            &mut database.lock().unwrap(),
-                            &session,
-                            &request(
-                                "worker_job.get",
-                                11,
-                                json!({"task_id":"settlement", "user_id":11}),
-                            ),
-                            1000,
-                        );
-                        assert_eq!(
-                            stored["replayCursor"], 7,
-                            "the prepared heartbeat is what committed"
-                        );
-                        assert_eq!(stored["leaseDeadlineMs"], result["job"]["leaseDeadlineMs"]);
-                    }
-                }
-                assert_eq!(
-                    database
-                        .lock()
-                        .unwrap()
-                        .snapshot_pin_metrics()
-                        .unwrap()
-                        .active_handles,
-                    0
-                );
-            }
-        }
-    }
-
-    fn republish_root<'a>(
-        databases: impl IntoIterator<Item = &'a mut AuthorityDatabase>,
-        session: &StorageV2Session,
-        label: &str,
-    ) {
-        for database in databases {
-            dispatched(
-                database,
-                session,
-                &retention_command(
-                    "record.put",
-                    json!({"namespace": "retention-prime",
-                "key": label, "value": {"prime": true}}),
-                    &format!("prime-{label}"),
-                ),
-                4_000,
-            );
-        }
-    }
-
-    #[test]
-    fn retention_prunes_prepare_outside_writer_beside_live_writes_and_match_serial() {
-        for outbox in [false, true] {
-            let session = authenticator().authenticate(&hello()).unwrap();
-            let control_directory = tempfile::tempdir().unwrap();
-            let mut control = AuthorityDatabase::initialize(control_directory.path()).unwrap();
-            seed_settled_retention(&mut control, &session, outbox);
-            let directory = tempfile::tempdir().unwrap();
-            let mut seeded = AuthorityDatabase::initialize(directory.path()).unwrap();
-            seed_settled_retention(&mut seeded, &session, outbox);
-            let database = Mutex::new(seeded);
-            let stores = StorageV2Stores::new(&database, None);
-            // Sync replay releases its Attempt references before event retention.
-            let prunes = [
-                retention_command(
-                    "turn.sync.prune",
-                    json!({"user_id": 11, "created_before_ms": 2_000, "max_rows": 20_000}),
-                    "retention-sync-prune",
-                ),
-                retention_command(
-                    "turn.events.prune",
-                    json!({"user_id": 11, "settled_before_ms": 2_000, "max_attempts": 16, "max_rows": 4_096}),
-                    "retention-attempt-prune",
-                ),
-                retention_command(
-                    "event.prune",
-                    json!({"created_before_ms": 2_000, "retention_class": "streaming", "limit": 100}),
-                    "retention-task-prune",
-                ),
-            ];
-            for (index, prune) in prunes.iter().enumerate() {
-                let now = 5_000 + index as u64;
-                // Live streaming load committed between preparation and commit.
-                let live = [
-                    retention_command(
-                        "event.append",
-                        json!({"task_id": "live-task", "sequence": index + 1,
-                        "event": {"type": "delta", "content": "live"}}),
-                        &format!("live-append-{index}"),
-                    ),
-                    retention_command(
-                        "record.put",
-                        json!({"namespace": "retention-foreground",
-                        "key": format!("k{index}"), "value": {"v": index}}),
-                        &format!("live-record-{index}"),
-                    ),
-                ];
-                republish_root(
-                    [&mut control, &mut *database.lock().unwrap()],
-                    &session,
-                    &format!("{outbox}-{index}"),
-                );
-                let expected = session.dispatch(&mut control, prune, now);
-                assert_eq!(expected.status, 0, "{:?}", expected.error_message);
-                for write in &live {
-                    dispatched(&mut control, &session, write, now);
-                }
-                let admitted = session.admit(prune, now).unwrap();
-                let wal_before = database.lock().unwrap().wal_len().unwrap();
-                let ParallelPreparationOutcome::Prepared(prepared) =
-                    prepare_parallel_command(&stores, &session, admitted, &mut || now, &mut || {
-                        true
-                    })
-                    .unwrap()
-                else {
-                    panic!("{} must prepare on the snapshot lane", prune.operation)
-                };
-                assert_eq!(database.lock().unwrap().wal_len().unwrap(), wal_before);
-                for write in &live {
-                    dispatched(&mut database.lock().unwrap(), &session, write, now);
-                }
-                let Some(RequestDispatch::Responded(response)) = finish_parallel_command(
-                    &stores,
-                    &session,
-                    admitted,
-                    prepared,
-                    &mut || now,
-                    &mut || true,
-                )
-                .unwrap() else {
-                    panic!(
-                        "{} conflicted with unrelated live writes (outbox={outbox})",
-                        prune.operation
-                    )
-                };
-                assert_eq!(response.status, 0, "{:?}", response.error_message);
-                assert_eq!(response.payload, expected.payload, "{}", prune.operation);
-                if prune.operation == "turn.events.prune" {
-                    assert_ne!(
-                        serde_json::from_slice::<Value>(&response.payload).unwrap()["deleted_rows"],
-                        0
-                    );
-                }
-                assert_eq!(
-                    database
-                        .lock()
-                        .unwrap()
-                        .snapshot_pin_metrics()
-                        .unwrap()
-                        .active_handles,
-                    0
-                );
-            }
-            let state = retention_state(&mut database.lock().unwrap(), &session);
-            assert_eq!(state, retention_state(&mut control, &session));
-            assert_eq!(state["attemptEvents"], json!([]));
-            assert_eq!(state["settledTaskEvents"], json!([]));
-            assert_eq!(state["turn"]["projection"]["content"], "final");
-            assert_eq!(state["liveTaskEvents"].as_array().unwrap().len(), 3);
-        }
-    }
-
-    #[test]
-    fn prepared_retention_prune_commits_across_older_merges_and_retries_on_writer_after_newer_ones()
-    {
-        // A drain merge and the next deferred write physically replace the
-        // witnessed root. A merge of only writes older than the snapshot leaves
-        // what the prune read unchanged, so the prepared prune commits. A merge
-        // that consumes a newer write sends validation to the tree, whose range
-        // witnesses refuse any rewritten leaf under tombstone reclaim, so the
-        // prune is retried on the writer. Both match serial execution.
-        for merge_consumes_newer_write in [false, true] {
-            let session = authenticator().authenticate(&hello()).unwrap();
-            let control_directory = tempfile::tempdir().unwrap();
-            let mut control = AuthorityDatabase::initialize(control_directory.path()).unwrap();
-            seed_settled_retention(&mut control, &session, false);
-            let directory = tempfile::tempdir().unwrap();
-            let mut seeded = AuthorityDatabase::initialize(directory.path()).unwrap();
-            seed_settled_retention(&mut seeded, &session, false);
-            let database = Mutex::new(seeded);
-            let stores = StorageV2Stores::new(&database, None);
-            republish_root(
-                [&mut control, &mut *database.lock().unwrap()],
-                &session,
-                "before-merge",
-            );
-            let prune = retention_command(
-                "turn.sync.prune",
-                json!({"user_id": 11,
-                "created_before_ms": 2_000, "max_rows": 20_000}),
-                "merged-sync-prune",
-            );
-            let admitted = session.admit(&prune, 5_000).unwrap();
-            let ParallelPreparationOutcome::Prepared(prepared) =
-                prepare_parallel_command(&stores, &session, admitted, &mut || 5_000, &mut || true)
-                    .unwrap()
-            else {
-                panic!("turn.sync.prune must prepare on the snapshot lane")
-            };
-            for authority in [&mut control, &mut *database.lock().unwrap()] {
-                if merge_consumes_newer_write {
-                    republish_root([&mut *authority], &session, "after-merge");
-                    authority.merge_entity_overlay_fully().unwrap();
-                } else {
-                    authority.merge_entity_overlay_fully().unwrap();
-                    republish_root([&mut *authority], &session, "after-merge");
-                }
-            }
-            let expected = session.dispatch(&mut control, &prune, 5_000);
-            assert_eq!(expected.status, 0, "{:?}", expected.error_message);
-            let finished = finish_parallel_command(
-                &stores,
-                &session,
-                admitted,
-                prepared,
-                &mut || 5_000,
-                &mut || true,
-            )
-            .unwrap();
-            let response = if merge_consumes_newer_write {
-                assert!(
-                    finished.is_none(),
-                    "a prune whose merged root holds a newer write must retry on the writer"
-                );
-                assert_eq!(
-                    database
-                        .lock()
-                        .unwrap()
-                        .snapshot_pin_metrics()
-                        .unwrap()
-                        .active_handles,
-                    0
-                );
-                let RequestDispatch::Responded(response) = dispatch_one_request(
-                    &stores,
-                    &session,
-                    &prune,
-                    false,
-                    5_000,
-                    &mut || 5_000,
-                    &mut || true,
-                )
-                .unwrap() else {
-                    panic!("prune retry disconnected")
-                };
-                response
-            } else {
-                let Some(RequestDispatch::Responded(response)) = finished else {
-                    panic!("a merge of older writes must not refuse the prepared prune")
-                };
-                response
-            };
-            assert_eq!(response.status, 0, "{:?}", response.error_message);
-            assert_eq!(response.payload, expected.payload);
-            assert!(
-                serde_json::from_slice::<Value>(&response.payload).unwrap()["deletedRows"]
-                    .as_u64()
-                    .unwrap()
-                    > 0
-            );
-            assert_eq!(
-                retention_state(&mut database.lock().unwrap(), &session),
-                retention_state(&mut control, &session)
-            );
-        }
-    }
-
-    #[test]
-    fn prepared_attempt_event_prune_refused_by_a_new_reference_keeps_the_stream_on_writer_retry() {
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let mut seeded = AuthorityDatabase::initialize(directory.path()).unwrap();
-        seed_settled_retention(&mut seeded, &session, false);
-        dispatched(
-            &mut seeded,
-            &session,
-            &retention_command(
-                "turn.sync.prune",
-                json!({"user_id": 11,
-            "created_before_ms": 2_000, "max_rows": 20_000}),
-                "release-sync-references",
-            ),
-            4_000,
-        );
-        dispatched(
-            &mut seeded,
-            &session,
-            &retention_command(
-                "record.put",
-                json!({"namespace": "retention-prime",
-            "key": "steady", "value": {"prime": true}}),
-                "prime-steady",
-            ),
-            4_000,
-        );
-        let database = Mutex::new(seeded);
-        let stores = StorageV2Stores::new(&database, None);
-        let events = |database: &Mutex<AuthorityDatabase>| {
-            dispatched(
-                &mut database.lock().unwrap(),
-                &session,
-                &request(
-                    "turn.events.list",
-                    11,
-                    json!({"attempt_id": "retention-attempt", "user_id": 11,
-                "projection_mode": "patch"}),
-                ),
-                5_000,
-            )
-        };
-        let retained = events(&database);
-        assert!(!retained.as_array().unwrap().is_empty());
-        let prune = retention_command(
-            "turn.events.prune",
-            json!({"user_id": 11, "settled_before_ms": 2_000,
-            "max_attempts": 16, "max_rows": 4_096}),
-            "referenced-attempt-prune",
-        );
-        let admitted = session.admit(&prune, 5_000).unwrap();
-        let ParallelPreparationOutcome::Prepared(prepared) =
-            prepare_parallel_command(&stores, &session, admitted, &mut || 5_000, &mut || true)
-                .unwrap()
-        else {
-            panic!("turn.events.prune must prepare on the snapshot lane")
-        };
-        {
-            let mut authority = database.lock().unwrap();
-            let mut reference = authority.begin_with_identity_claim_scopes(7, 11).unwrap();
-            crate::turn::reference_attempt_events_for_test(
-                &authority,
-                &mut reference,
-                "retention-attempt",
-                "retention-conversation",
-                999,
-                1,
-            )
-            .unwrap();
-            authority.commit(reference).unwrap();
-        }
-        assert!(
-            finish_parallel_command(
-                &stores,
-                &session,
-                admitted,
-                prepared,
-                &mut || 5_000,
-                &mut || true
-            )
-            .unwrap()
-            .is_none(),
-            "a stale prune deleted a referenced stream"
-        );
-        assert_eq!(
-            database
-                .lock()
-                .unwrap()
-                .snapshot_pin_metrics()
-                .unwrap()
-                .active_handles,
-            0
-        );
-        assert_eq!(events(&database), retained);
-        let RequestDispatch::Responded(response) = dispatch_one_request(
-            &stores,
-            &session,
-            &prune,
-            false,
-            5_000,
-            &mut || 5_000,
-            &mut || true,
-        )
-        .unwrap() else {
-            panic!("prune retry disconnected")
-        };
-        assert_eq!(response.status, 0, "{:?}", response.error_message);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response.payload).unwrap(),
-            json!({"deleted_rows": 0, "deleted_attempts": 0, "remaining": 1})
-        );
-        assert_eq!(events(&database), retained);
-    }
-
-    #[test]
-    fn prepared_task_event_prune_refuses_concurrent_append_to_its_task() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-        authority.set_write_overlay_for_test(true);
-        authority.set_entity_tombstone_reclaim_override_for_test(Some(true));
-        let database = Mutex::new(authority);
-        let stores = StorageV2Stores::new(&database, None);
-        let session = authenticator().authenticate(&hello()).unwrap();
-        let append = |sequence: u64| {
-            retention_command(
-                "event.append",
-                json!({"task_id": "renewed-task",
-            "sequence": sequence, "event": {"type": "delta"}}),
-                &format!("renewed-{sequence}"),
-            )
-        };
-        for sequence in [1, 2] {
-            dispatched(
-                &mut database.lock().unwrap(),
-                &session,
-                &append(sequence),
-                1_000,
-            );
-        }
-        let prune = retention_command(
-            "event.prune",
-            json!({"created_before_ms": 2_000,
-            "retention_class": "streaming", "limit": 100}),
-            "renewed-prune",
-        );
-        let admitted = session.admit(&prune, 5_000).unwrap();
-        let ParallelPreparationOutcome::Prepared(prepared) =
-            prepare_parallel_command(&stores, &session, admitted, &mut || 5_000, &mut || true)
-                .unwrap()
-        else {
-            panic!("event.prune must prepare on the snapshot lane")
-        };
-        // The prepared batch retires the whole task; this append changes its
-        // metadata and physical stream, so publishing the stale batch would
-        // corrupt both.
-        dispatched(&mut database.lock().unwrap(), &session, &append(3), 5_000);
-        assert!(
-            finish_parallel_command(
-                &stores,
-                &session,
-                admitted,
-                prepared,
-                &mut || 5_000,
-                &mut || true
-            )
-            .unwrap()
-            .is_none(),
-            "stale prune was published"
-        );
-        let sequences = |database: &Mutex<AuthorityDatabase>| {
-            dispatched(
-                &mut database.lock().unwrap(),
-                &session,
-                &request("event.list", 11, json!({"task_id": "renewed-task"})),
-                5_000,
-            )
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["sequence"].as_u64().unwrap())
-            .collect::<Vec<_>>()
-        };
-        assert_eq!(sequences(&database), vec![1, 2, 3]);
-        let RequestDispatch::Responded(response) = dispatch_one_request(
-            &stores,
-            &session,
-            &prune,
-            false,
-            5_000,
-            &mut || 5_000,
-            &mut || true,
-        )
-        .unwrap() else {
-            panic!("prune retry disconnected")
-        };
-        assert_eq!(response.status, 0, "{:?}", response.error_message);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response.payload).unwrap()["deleted"],
-            2
-        );
-        assert_eq!(sequences(&database), vec![3]);
-        assert_eq!(
-            dispatched(
-                &mut database.lock().unwrap(),
-                &session,
-                &request("event.bounds", 11, json!({"task_id": "renewed-task"})),
-                5_000
-            ),
-            json!({"retained_count": 1, "base_cursor": 3, "next_cursor": 4})
-        );
-        assert_eq!(
-            database
-                .lock()
-                .unwrap()
-                .snapshot_pin_metrics()
-                .unwrap()
-                .active_handles,
-            0
-        );
-    }
-
-    include!("server_archive_lane_tests.rs");
-    include!("server_liveness_tests.rs");
-    include!("server_worker_job_preparation_tests.rs");
-    include!("server_cold_io_tests.rs");
-    include!("server_spill_tests.rs");
-    include!("server_commit_watch_tests.rs");
-}
+mod tests;
 
 #[cfg(test)]
 mod published_query_tests {
@@ -5238,7 +3144,7 @@ mod snapshot_capture_deadline_tests {
                 },
                 &admission,
                 ReplicaPurpose::Preparation,
-                Some(&view),
+                None,
             )
             .unwrap();
             if connection_closes {
@@ -5247,6 +3153,19 @@ mod snapshot_capture_deadline_tests {
                 assert!(matches!(outcome, ReplicaBuildOutcome::DeadlineElapsed));
             }
             assert!(started.elapsed() < Duration::from_secs(1));
+            // With an active PublishedQueryView, Preparation captures lock-free even while
+            // the authority mutex is held, and releases its pin cleanly on drop.
+            let lock_free = build_replica_until(
+                &database,
+                20,
+                &mut || true,
+                &admission,
+                ReplicaPurpose::Preparation,
+                Some(&view),
+            )
+            .unwrap();
+            assert!(matches!(lock_free, ReplicaBuildOutcome::Built(_)));
+            drop(lock_free);
             drop(held);
             assert_eq!(
                 database

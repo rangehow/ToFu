@@ -1,4 +1,4 @@
-//! Launcher resolution and install jobs (`lib/mcp/client/_install.py`, the
+//! Launcher resolution and install jobs (`packages/tofu-mcp/src`, the
 //! Python oracle): the interpreter-adjacent self-heal (`_resolve_launcher`,
 //! `_prepend_interpreter_bin_to_path`), the user-facing install hint, and the
 //! non-blocking install-job registry. An install job is a task on the host's
@@ -47,9 +47,43 @@ fn interpreter_dir(ctx: &LauncherContext) -> String {
     }
 }
 
+fn has_path_sep(command: &str) -> bool {
+    #[cfg(unix)]
+    {
+        command.contains('/')
+    }
+    #[cfg(not(unix))]
+    {
+        command.contains('/') || command.contains('\\')
+    }
+}
+
+fn path_basename(path: &str) -> &str {
+    #[cfg(unix)]
+    {
+        pyos::basename(path)
+    }
+    #[cfg(not(unix))]
+    {
+        path.rsplit(['/', '\\']).next().unwrap_or(path)
+    }
+}
+
+#[cfg(not(unix))]
+fn strip_windows_exe_suffix(name: &str) -> &str {
+    for suffix in [".exe", ".cmd", ".bat", ".com"] {
+        if name.len() > suffix.len()
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return &name[..name.len() - suffix.len()];
+        }
+    }
+    name
+}
+
 /// `_resolve_launcher`: a bare launcher next to the running interpreter.
 pub fn resolve_launcher(ctx: &LauncherContext, command: &str) -> Option<String> {
-    if command.is_empty() || command.contains('/') {
+    if command.is_empty() || has_path_sep(command) {
         return None;
     }
     let mut candidates: Vec<String> = Vec::new();
@@ -57,15 +91,57 @@ pub fn resolve_launcher(ctx: &LauncherContext, command: &str) -> Option<String> 
         if base.is_empty() {
             continue;
         }
-        let bin_dirs = if matches!(pyos::basename(&base), "bin" | "Scripts") {
+        let bin_dirs = if matches!(path_basename(&base), "bin" | "Scripts") {
             vec![base.clone()]
         } else {
-            vec![pyos::join(&base, "bin"), pyos::join(&base, "Scripts")]
+            #[cfg(unix)]
+            {
+                vec![pyos::join(&base, "bin"), pyos::join(&base, "Scripts")]
+            }
+            #[cfg(not(unix))]
+            {
+                vec![
+                    std::path::Path::new(&base)
+                        .join("Scripts")
+                        .to_string_lossy()
+                        .into_owned(),
+                    std::path::Path::new(&base)
+                        .join("bin")
+                        .to_string_lossy()
+                        .into_owned(),
+                ]
+            }
         };
         for bin_dir in bin_dirs {
-            let candidate = pyos::join(&bin_dir, command);
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
+            #[cfg(unix)]
+            {
+                let candidate = pyos::join(&bin_dir, command);
+                if !candidates.contains(&candidate) {
+                    candidates.push(candidate);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let lower = command.to_ascii_lowercase();
+                let has_ext = [".exe", ".cmd", ".bat", ".com"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext));
+                let mut names = Vec::with_capacity(5);
+                if has_ext {
+                    names.push(command.to_string());
+                }
+                for ext in [".exe", ".cmd", ".bat", ".com"] {
+                    names.push(format!("{command}{ext}"));
+                }
+                for name in names {
+                    let candidate = std::path::Path::new(&bin_dir)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned();
+                    if !candidates.contains(&candidate) {
+                        candidates.push(candidate);
+                    }
+                }
             }
         }
     }
@@ -80,23 +156,66 @@ pub fn prepend_interpreter_bin_to_path(ctx: &LauncherContext, env: &mut Env) {
     if exe_dir.is_empty() || !is_dir(&exe_dir) {
         return;
     }
-    let current = env.get("PATH").cloned().unwrap_or_default();
-    let parts: Vec<&str> = if current.is_empty() {
-        Vec::new()
-    } else {
-        current.split(':').collect()
-    };
-    if parts.first() == Some(&exe_dir.as_str()) {
-        return;
+    #[cfg(unix)]
+    {
+        let current = env.get("PATH").cloned().unwrap_or_default();
+        let parts: Vec<&str> = if current.is_empty() {
+            Vec::new()
+        } else {
+            current.split(':').collect()
+        };
+        if parts.first() == Some(&exe_dir.as_str()) {
+            return;
+        }
+        let mut path = vec![exe_dir.as_str()];
+        path.extend(parts.into_iter().filter(|p| *p != exe_dir));
+        env.insert("PATH".into(), path.join(":"));
     }
-    let mut path = vec![exe_dir.as_str()];
-    path.extend(parts.into_iter().filter(|p| *p != exe_dir));
-    env.insert("PATH".into(), path.join(":"));
+    #[cfg(not(unix))]
+    {
+        let current = take_env_path(env).unwrap_or_default();
+        let parts: Vec<&str> = current.split(';').filter(|p| !p.is_empty()).collect();
+        if parts
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(&exe_dir))
+        {
+            env.insert("PATH".into(), current);
+            return;
+        }
+        let mut path = vec![exe_dir.as_str()];
+        path.extend(
+            parts
+                .into_iter()
+                .filter(|p| !p.eq_ignore_ascii_case(&exe_dir)),
+        );
+        env.insert("PATH".into(), path.join(";"));
+    }
+}
+
+#[cfg(not(unix))]
+fn take_env_path(env: &mut Env) -> Option<String> {
+    let keys: Vec<String> = env
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .collect();
+    let mut existing = None;
+    for key in keys {
+        if let Some(value) = env.remove(&key) {
+            if key == "PATH" || existing.is_none() {
+                existing = Some(value);
+            }
+        }
+    }
+    existing
 }
 
 /// `_launcher_install_hint`: an actionable hint for a missing launcher.
 pub fn launcher_install_hint(ctx: &LauncherContext, command: &str) -> String {
+    #[cfg(unix)]
     let base = command.rsplit('/').next().unwrap_or(command);
+    #[cfg(not(unix))]
+    let base = strip_windows_exe_suffix(path_basename(command));
     if let Some((source, _editable)) = vendor::find_vendored_source(ctx, base) {
         let why = vendor::last_error(base);
         let warm = format!(
@@ -150,18 +269,51 @@ fn install_environment(ctx: &LauncherContext) -> Result<Env, String> {
             front.push(bundled);
         }
         front.push(interpreter_dir(ctx));
-        front.push(pyos::join(&ctx.base_prefix, "bin"));
-        let existing = env.get("PATH").cloned().unwrap_or_default();
-        let mut path: Vec<String> = Vec::new();
-        for entry in front
-            .into_iter()
-            .chain(existing.split(':').map(str::to_string))
+        #[cfg(unix)]
         {
-            if !path.contains(&entry) {
-                path.push(entry);
+            front.push(pyos::join(&ctx.base_prefix, "bin"));
+            let existing = env.get("PATH").cloned().unwrap_or_default();
+            let mut path: Vec<String> = Vec::new();
+            for entry in front
+                .into_iter()
+                .chain(existing.split(':').map(str::to_string))
+            {
+                if !path.contains(&entry) {
+                    path.push(entry);
+                }
             }
+            env.insert("PATH".into(), path.join(":"));
         }
-        env.insert("PATH".into(), path.join(":"));
+        #[cfg(not(unix))]
+        {
+            if !ctx.base_prefix.is_empty() {
+                front.push(
+                    std::path::Path::new(&ctx.base_prefix)
+                        .join("Scripts")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                front.push(
+                    std::path::Path::new(&ctx.base_prefix)
+                        .join("bin")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            let existing = take_env_path(&mut env).unwrap_or_default();
+            let mut path: Vec<String> = Vec::new();
+            for entry in front.into_iter().chain(
+                existing
+                    .split(';')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            ) {
+                if !entry.is_empty() && !path.iter().any(|seen| seen.eq_ignore_ascii_case(&entry)) {
+                    path.push(entry);
+                }
+            }
+            env.insert("PATH".into(), path.join(";"));
+        }
     }
     stdio_env::validate_environment(&env)?;
     Ok(env)
@@ -213,10 +365,10 @@ pub fn get_install_job(command: &str) -> Option<Value> {
 pub fn start_install_job(ctx: LauncherContext, command: &str) -> Result<Value, String> {
     let environment = install_environment(&ctx)?;
     let warmable = !command.is_empty()
-        && !command.contains('/')
+        && !has_path_sep(command)
         && vendor::vendored_launch_argv(&ctx, command)?.is_some();
     if command.is_empty()
-        || command.contains('/')
+        || has_path_sep(command)
         || (!warmable && resolve_executable(command, &environment).is_some())
     {
         let job = Job {

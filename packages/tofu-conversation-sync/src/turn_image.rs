@@ -1,5 +1,5 @@
 //! Lazy historical Turn-image validation and owner-scope hashing, ported from
-//! `lib/conversation_sync/turn_images.py`.
+//! `packages/tofu-conversation-sync/src`.
 //!
 //! The storage sidecar returns one owner/revision-fenced encoded payload. This
 //! module enforces the byte budget, verifies base64, sniffs the real image MIME,
@@ -209,11 +209,7 @@ pub fn turn_image_owner_scope(user_id: i64, conversation_id: &str) -> Result<Str
     material.push(0);
     material.extend_from_slice(conversation_id.as_bytes());
     let digest = blake2s_personalized(&material, 12, b"tofuimg");
-    let mut hex = String::with_capacity(24);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    Ok(hex)
+    Ok(hex::encode(digest))
 }
 
 /// Validate request parameters for a lazy historical turn image read.
@@ -237,6 +233,30 @@ pub fn validate_turn_image_request(
         return Err("Invalid conversation Turn image request".to_owned());
     }
     Ok(())
+}
+
+/// Validate raw JSON-encoded request parameters (including type and i64-range checks).
+pub fn validate_turn_image_request_value(
+    conversation_id: &serde_json::Value,
+    turn_id: &serde_json::Value,
+    user_id: &serde_json::Value,
+    projection_revision: &serde_json::Value,
+    image_index: &serde_json::Value,
+    max_turn_images: i64,
+) -> Result<(), String> {
+    let err = || "Invalid conversation Turn image request".to_owned();
+    let exact_i64 = |v: &serde_json::Value| -> Option<i64> {
+        match v {
+            serde_json::Value::Number(n) if !n.is_f64() => n.as_i64(),
+            _ => None,
+        }
+    };
+    let cid = conversation_id.as_str().ok_or_else(err)?;
+    let tid = turn_id.as_str().ok_or_else(err)?;
+    let uid = exact_i64(user_id).ok_or_else(err)?;
+    let rev = exact_i64(projection_revision).ok_or_else(err)?;
+    let idx = exact_i64(image_index).ok_or_else(err)?;
+    validate_turn_image_request(cid, tid, uid, rev, idx, max_turn_images)
 }
 
 #[cfg(test)]
@@ -323,7 +343,183 @@ mod tests {
             turn_image_owner_scope(999_999, &long_a).unwrap(),
             "b1e4e11572807dc6f45ae9ef"
         );
-        assert!(turn_image_owner_scope(0, "conv").is_err());
-        assert!(turn_image_owner_scope(1, "").is_err());
+        assert_eq!(
+            turn_image_owner_scope(0, "conv"),
+            Err("Invalid Turn image owner scope".to_owned())
+        );
+        assert_eq!(
+            turn_image_owner_scope(-5, "conv"),
+            Err("Invalid Turn image owner scope".to_owned())
+        );
+        assert_eq!(
+            turn_image_owner_scope(1, ""),
+            Err("Invalid Turn image owner scope".to_owned())
+        );
+    }
+
+    #[test]
+    fn validate_turn_image_request_value_rejects_bad_types_and_bounds() {
+        use serde_json::json;
+        let expected_err = Err("Invalid conversation Turn image request".to_owned());
+
+        // Exact inclusive boundaries succeed.
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!(1),
+                &json!(1),
+                &json!(0),
+                8,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c".repeat(256)),
+                &json!("t".repeat(128)),
+                &json!(i64::MAX),
+                &json!(i64::MAX),
+                &json!(7),
+                8,
+            ),
+            Ok(())
+        );
+
+        // Wrong JSON types: bool, float, integer > i64::MAX, non-string ids.
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!(true),
+                &json!(1),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!(1),
+                &json!(1.0),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!(1),
+                &json!(9_223_372_036_854_775_808_u64),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!(123),
+                &json!("t1"),
+                &json!(1),
+                &json!(1),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!(null),
+                &json!(1),
+                &json!(1),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+
+        // Out-of-range bounds on every field.
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!(1),
+                &json!(1),
+                &json!(8),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!(1),
+                &json!(1),
+                &json!(-1),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!(0),
+                &json!(1),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t1"),
+                &json!(1),
+                &json!(0),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!(""),
+                &json!("t1"),
+                &json!(1),
+                &json!(1),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c".repeat(257)),
+                &json!("t1"),
+                &json!(1),
+                &json!(1),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
+        assert_eq!(
+            validate_turn_image_request_value(
+                &json!("c1"),
+                &json!("t".repeat(129)),
+                &json!(1),
+                &json!(1),
+                &json!(0),
+                8,
+            ),
+            expected_err
+        );
     }
 }

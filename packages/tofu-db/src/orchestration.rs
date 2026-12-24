@@ -8,12 +8,20 @@
 #[cfg(feature = "native-runtime-checkpoints")]
 #[path = "orchestration_goal_claim.rs"]
 pub(crate) mod goal_claim;
-pub(crate) mod migration;
+pub(crate) mod text_role;
 
 use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::orchestration_control_recovery::{
+    self as recovery, ControlRecovery, ControlSourceHistory,
+};
+use tofu_contracts::orchestration_human_gate::{
+    self as human_gate, HumanGateDecision, HumanGateOpening,
+};
+use tofu_contracts::orchestration_role_chain::completed_control_events;
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -205,6 +213,8 @@ struct RunCore {
 struct RunState {
     #[serde(default)]
     continuity_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_chain: Option<tofu_contracts::orchestration_role_chain::Cursor>,
     status: String,
     final_text: String,
     error: Value,
@@ -467,10 +477,10 @@ fn read_count(
     database
         .entity_get(tx, &key)?
         .map(|raw| {
-            if raw.len() != 8 {
-                return Err(invalid_data("orchestration count is malformed"));
-            }
-            Ok(u64::from_be_bytes(raw.try_into().unwrap()))
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("orchestration count is malformed"))?;
+            Ok(u64::from_be_bytes(bytes))
         })
         .transpose()
         .map(|value| value.unwrap_or(0))
@@ -806,7 +816,7 @@ fn append_event(
     state.next_event_sequence = state.next_event_sequence.max(sequence.saturating_add(1));
     Ok(true)
 }
-// Keep in exact lockstep with `lib/goal_runs/contract.py::goal_run_policy`:
+// Keep in exact lockstep with `packages/tofu-orchestration/src`:
 // `goal_start` admits only this canonical policy, so any contract-side
 // evolution must land here in the same change or every GoalRun start is
 // rejected as `database_protocol_error`.
@@ -1144,6 +1154,7 @@ fn definition_change(
 fn initial_state(now: u64) -> RunState {
     RunState {
         continuity_pending: false,
+        role_chain: None,
         status: "pending".into(),
         final_text: String::new(),
         error: Value::Null,
@@ -1224,7 +1235,74 @@ fn run_create(
 ) -> io::Result<Option<Vec<u8>>> {
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
-    let definition = Value::Object(object(p, "definition")?);
+    let completed = p.get("completed_control_flow");
+    use tofu_contracts::automation_flow::{self, ADMISSION};
+    let owned_flow = if let Some(raw) = p.get(ADMISSION) {
+        let admission: automation_flow::Admission = serde_json::from_value(raw.clone())
+            .map_err(|_| invalid_input("Invalid automation flow admission"))?;
+        let identity =
+            crate::automation_run::authorize_control_flow(database, tx, &admission, label, p)?;
+        let source = read_definition(
+            database,
+            tx,
+            &identity.definition_id,
+            tx.owner_user_id(),
+            label,
+        )?
+        .ok_or_else(|| conflict("Automation orchestration definition is missing"))?;
+        if automation_flow::definition_digest(&source.definition, |bytes| {
+            format!("{:x}", Sha256::digest(bytes))
+        }) != admission.definition_digest
+        {
+            return Err(conflict(
+                "Automation orchestration definition changed during admission",
+            ));
+        }
+        Some(identity)
+    } else if automation_flow::targets_reserved_identity(p) {
+        return Err(conflict(
+            "An automation flow requires its owning run admission",
+        ));
+    } else {
+        None
+    };
+    let role = p
+        .get(text_role::FIELD)
+        .map(|value| text_role::plan(value, label))
+        .transpose()?;
+    let human = p
+        .get(human_gate::OPEN_FIELD)
+        .map(|value| {
+            serde_json::from_value::<HumanGateOpening>(value.clone())
+                .map_err(|_| invalid_input("invalid durable human gate opening"))
+        })
+        .transpose()?;
+    if human.is_some()
+        && (!label.is_empty()
+            || role.is_some()
+            || completed.is_some()
+            || p.contains_key("definition"))
+    {
+        return Err(invalid_input(
+            "orchestration admits one owner-scoped durable human gate",
+        ));
+    }
+    if role.is_some() && (completed.is_some() || p.contains_key("definition")) {
+        return Err(invalid_input(
+            "orchestration run admits exactly one prepared definition",
+        ));
+    }
+    let definition = match (&human, &role, completed) {
+        (Some(gate), _, _) => Value::Object(gate.definition.clone()),
+        (None, Some(role), _) => Value::Object(role.definition.clone()),
+        (None, None, Some(value)) => Value::Object(object(
+            value
+                .as_object()
+                .ok_or_else(|| invalid_input("invalid completed control flow"))?,
+            "definition",
+        )?),
+        (None, None, None) => Value::Object(object(p, "definition")?),
+    };
     let now = request.now_ms;
     let core = RunCore {
         id: id.into(),
@@ -1237,8 +1315,131 @@ fn run_create(
         created_by: optional_text(p, "created_by", 256)?,
         created_at: now,
     };
-    let state = initial_state(now);
+    let mut state = initial_state(now);
+    if let Some(human) = human {
+        let gate_id = human
+            .request_id(id, &core.input, |bytes| {
+                format!("{:x}", Sha256::digest(bytes))
+            })
+            .filter(|_| !matches!(core.created_by.as_str(), "chat_goal_mode" | "goal_run"))
+            .ok_or_else(|| invalid_input("durable human request does not match its run"))?;
+        state.status = "paused".into();
+        for (index, event) in human.events.iter().enumerate() {
+            if !append_event(
+                database,
+                tx,
+                &core,
+                &mut state,
+                index as u64 + 1,
+                event.clone(),
+                now,
+            )? {
+                return Err(conflict("durable human gate journal already exists"));
+            }
+        }
+        create_run(database, tx, &core, &state, now)?;
+        return bounded_response(
+            &json!({"created":true,"paused_human_gate":true,"request_id":gate_id}),
+        );
+    }
+    if let Some(role) = &role {
+        if core.created_by == GOAL_CREATED_BY {
+            return Err(invalid_input(
+                "an orchestration text role is not a chat Goal run",
+            ));
+        }
+        state.role_chain = role.cursor.clone();
+        for (index, event) in role.events.iter().enumerate() {
+            append_event(
+                database,
+                tx,
+                &core,
+                &mut state,
+                index as u64 + 1,
+                event.clone(),
+                now,
+            )?;
+        }
+        create_run(database, tx, &core, &state, now)?;
+        return bounded_response(&text_role::stage(database, tx, id, now, role)?);
+    }
+    if let Some(completed) = completed {
+        let final_text = completed["final"]
+            .as_str()
+            .ok_or_else(|| invalid_input("completed control flow requires a final result"))?;
+        let completion = core
+            .definition
+            .as_object()
+            .and_then(|definition| {
+                completed_control_events(definition, &core.input, final_text, &completed["events"])
+            })
+            .ok_or_else(|| invalid_input("completed control flow requires its ordered events"))?;
+        if core.created_by == GOAL_CREATED_BY {
+            return Err(invalid_input("invalid completed control flow outcome"));
+        }
+        state.status = completion.status.into();
+        state.finished_at = now;
+        state.final_text = final_text.into();
+        if let Some(reason) = completion.error {
+            state.error = json!(reason);
+        }
+        for (index, event) in completion.events.iter().enumerate() {
+            append_event(
+                database,
+                tx,
+                &core,
+                &mut state,
+                index as u64 + 1,
+                event.clone(),
+                now,
+            )?;
+        }
+    }
+    if let Some(flow) = owned_flow {
+        let result = flow.result_turn(&state.final_text, state.error.as_str());
+        crate::conversation_header::create(
+            database,
+            tx,
+            &crate::conversation_header::CreateRequest {
+                conversation_id: flow.conversation_id.clone(),
+                title: core.name.chars().take(500).collect(),
+                settings_json: b"{}".to_vec(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                committed_at_ms: now,
+            },
+        )?;
+        crate::turn::append_settled_with_receipt_proof(
+            database,
+            tx,
+            &crate::turn::AppendSettledRequest {
+                conversation_id: flow.conversation_id,
+                actor: "assistant".into(),
+                status: result.status.into(),
+                projection_json: encode(&result.projection, "automation flow result projection")?,
+                projection_timestamp: None,
+                settlement_json: encode(&result.settlement, "automation flow result settlement")?,
+                lane_id: "main".into(),
+                command_id: result.id.clone(),
+                kind: "orchestration".into(),
+                run_id: flow.run_id,
+                turn_id: result.id.clone(),
+                attempt_id: Some(result.id),
+                created_at_ms: now,
+                committed_at_ms: now,
+                defaults: crate::conversation_header::TurnDefaults {
+                    allow_create: false,
+                    title: String::new(),
+                    settings_json: b"{}".to_vec(),
+                    created_at_ms: now,
+                },
+            },
+        )?;
+    }
     create_run(database, tx, &core, &state, now)?;
+    if completed.is_some() {
+        return bounded_response(&json!({"created":true,"completed_control_flow":true}));
+    }
     bounded_response(&json!({"created":true}))
 }
 fn indexed_runs(
@@ -1320,6 +1521,20 @@ fn run_update(
 ) -> io::Result<Option<Vec<u8>>> {
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
+    if let Some(proof) = p.get(recovery::FIELD) {
+        if p.contains_key("status") || !label.is_empty() {
+            return Err(invalid_input(
+                "invalid deterministic orchestration recovery scope",
+            ));
+        }
+        return recover_control_run(database, tx, id, proof, request.now_ms);
+    }
+    if let Some(proof) = p.get(human_gate::FIELD) {
+        if p.contains_key("status") || !label.is_empty() {
+            return Err(invalid_input("invalid durable human decision scope"));
+        }
+        return settle_human_gate(database, tx, id, proof, request.now_ms);
+    }
     let status = text(p, "status", 64)?;
     if !STATUSES.contains(&status) {
         return Err(invalid_input("invalid orchestration run status"));
@@ -1327,6 +1542,35 @@ fn run_update(
     let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return bounded_response(&json!({"changed":false}));
     };
+    if p.get("native_text_role_stop") == Some(&Value::Bool(true)) {
+        if status != "running"
+            || p.contains_key("native_text_role_entry")
+            || p.contains_key("native_text_role_finish")
+            || p.contains_key("final")
+            || p.contains_key("error")
+        {
+            return Err(invalid_input("invalid orchestration role chain stop"));
+        }
+        return text_role::stop_chain(database, tx, &core, &state, request.now_ms);
+    }
+    if let Some(entry) = p.get("native_text_role_entry") {
+        if status != "running"
+            || p.contains_key("final")
+            || p.contains_key("error")
+            || p.contains_key("native_text_role_finish")
+        {
+            return Err(invalid_input("invalid orchestration role entry transition"));
+        }
+        return text_role::enter(database, tx, &core, state, entry, request.now_ms);
+    }
+    if let Some(finish) = p.get("native_text_role_finish") {
+        return text_role::finish(database, tx, &core, state, request, status, finish);
+    }
+    if text_role::has_resident_role(database, tx, &core, &state, false)? {
+        return Err(invalid_input(
+            "orchestration role lifecycle requires the role authority",
+        ));
+    }
     if is_terminal(&state.status) && state.status != status {
         return bounded_response(&json!({"changed":false}));
     }
@@ -1354,6 +1598,136 @@ fn run_update(
     write_run_state(database, tx, &core, &old, &state, request.now_ms)?;
     bounded_response(&json!({"changed":true}))
 }
+fn settle_human_gate(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    id: &str,
+    proof: &Value,
+    now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let proof: HumanGateDecision = serde_json::from_value(proof.clone())
+        .map_err(|_| invalid_input("invalid durable human decision"))?;
+    let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), "")? else {
+        return Err(conflict("durable human decision source no longer exists"));
+    };
+    if state.status != "paused"
+        || core.created_at != proof.source_created_at
+        || matches!(core.created_by.as_str(), "chat_goal_mode" | "goal_run")
+        || state.next_event_sequence != proof.source_cursor
+        || text_role::has_resident_role(database, tx, &core, &state, false)?
+    {
+        return Err(conflict("durable human decision source changed"));
+    }
+    let raw = event_page(
+        database,
+        tx,
+        &Request {
+            operation: "orchestration.event.page".into(),
+            payload: Map::from_iter([("run_id".into(), json!(id))]),
+            now_ms,
+        },
+        "",
+    )?
+    .ok_or_else(|| invalid_data("durable human decision returned no source events"))?;
+    let page: Value = decode(&raw, "durable human decision source events")?;
+    let status = proof
+        .terminal_status(&core.definition, &page, now_ms as f64 / 1000.0)
+        .ok_or_else(|| conflict("durable human decision no longer matches the pause"))?;
+    if !proof.legacy_expiry && !proof.owner_cancel {
+        state.final_text = proof.final_text().unwrap_or_default().to_owned();
+    }
+    let cursor = proof.source_cursor;
+    for (offset, event) in proof.into_new_events().enumerate() {
+        if !append_event(
+            database,
+            tx,
+            &core,
+            &mut state,
+            cursor + offset as u64,
+            event,
+            now_ms,
+        )? {
+            return Err(conflict("durable human decision event already exists"));
+        }
+    }
+    state.status = status.into();
+    state.updated_at = now_ms;
+    state.finished_at = now_ms;
+    write_run_state(database, tx, &core, "paused", &state, now_ms)?;
+    bounded_response(&json!({"status":status}))
+}
+
+fn recover_control_run(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    id: &str,
+    proof: &Value,
+    now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let proof: ControlRecovery = serde_json::from_value(proof.clone())
+        .map_err(|_| invalid_input("invalid deterministic orchestration recovery"))?;
+    let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), "")? else {
+        return Err(conflict("orchestration recovery source no longer exists"));
+    };
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    if core.created_at != proof.source_created_at
+        || state.next_event_sequence != proof.source_cursor
+        || !proof.matches_successor(id, &format!("recover_{}", &hash[..40]))
+        || !recovery::is_interrupted(&state.status, &state.error, &core.created_by)
+        || text_role::has_resident_role(database, tx, &core, &state, false)?
+    {
+        return Err(conflict("orchestration recovery source changed"));
+    }
+    let page = event_page(
+        database,
+        tx,
+        &Request {
+            operation: "orchestration.event.page".into(),
+            payload: Map::from_iter([("run_id".into(), json!(id))]),
+            now_ms,
+        },
+        "",
+    )?
+    .ok_or_else(|| invalid_data("orchestration recovery returned no source events"))?;
+    let page: Value = decode(&page, "orchestration recovery source events")?;
+    if !matches!(
+        recovery::source_history(&page, proof.source_cursor),
+        Some(ControlSourceHistory::Ready)
+    ) || !proof.matches_source_journal(&page)
+    {
+        return Err(conflict(
+            "orchestration recovery source has ambiguous events",
+        ));
+    }
+    let successor = Request {
+        operation: "orchestration.run.create".into(),
+        payload: Map::from_iter([
+            ("run_id".into(), json!(proof.successor_run_id)),
+            ("orch_id".into(), json!(core.orch_id)),
+            ("name".into(), json!(core.name)),
+            ("input".into(), json!(core.input)),
+            ("created_by".into(), json!(core.created_by)),
+            (
+                "completed_control_flow".into(),
+                proof.completion(&core.definition),
+            ),
+        ]),
+        now_ms,
+    };
+    run_create(database, tx, &successor, "")?;
+    append_event(
+        database,
+        tx,
+        &core,
+        &mut state,
+        proof.source_cursor,
+        recovery::claim_event(&proof.successor_run_id),
+        now_ms,
+    )?;
+    write_run_state(database, tx, &core, "error", &state, now_ms)?;
+    bounded_response(&json!({"successor_run_id":proof.successor_run_id}))
+}
+
 fn error_value(p: &Map<String, Value>) -> Value {
     p.get("error").cloned().unwrap_or(Value::Null)
 }
@@ -1465,7 +1839,10 @@ fn retire_owner(
         let Some((c, s)) = read_run(database, tx, &index.id, index.owner, label)? else {
             return Err(invalid_data("run index target missing"));
         };
-        if !is_terminal(&s.status) && !durable_human_wait(database, tx, &c, &s)? {
+        if !is_terminal(&s.status)
+            && !durable_human_wait(database, tx, &c, &s)?
+            && !text_role::has_resident_role(database, tx, &c, &s, true)?
+        {
             targets.push((c, s));
             if targets.len() > MAX_ORCHESTRATION_MAINTENANCE_ROWS {
                 return Err(crate::resource_exhaustion::domain_bound(
@@ -1521,7 +1898,9 @@ fn retire_all(
         if is_terminal(&s.status) {
             return Err(invalid_data("active run index points to terminal state"));
         }
-        if durable_human_wait(database, tx, &c, &s)? {
+        if durable_human_wait(database, tx, &c, &s)?
+            || text_role::has_resident_role(database, tx, &c, &s, true)?
+        {
             continue;
         }
         retire_one(database, tx, &c, s, error.clone(), request.now_ms, true)?;
@@ -1586,6 +1965,11 @@ fn run_delete(
     let Some((core, state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return bounded_response(&json!({"deleted":false}));
     };
+    if state.role_chain.is_some() && !is_terminal(&state.status) {
+        return Err(conflict(
+            "active orchestration role chain requires settlement before deletion",
+        ));
+    }
     database.entity_delete(tx, run_core_key(tx, id)?)?;
     database.entity_delete(tx, run_state_key(tx, id)?)?;
     database.entity_delete(tx, run_claim_key(tx, id)?)?;
@@ -1639,14 +2023,27 @@ fn event_write(
 ) -> io::Result<Option<Vec<u8>>> {
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
-    let sequence = integer(p, "sequence", None)?;
-    let event = Value::Object(object(p, "event")?);
     let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "orchestration run does not exist",
         ));
     };
+    if let Some(progress) = p.get("native_text_role_progress") {
+        if request.operation != "orchestration.event.project" {
+            return Err(invalid_input(
+                "invalid orchestration role projection operation",
+            ));
+        }
+        return text_role::progress(database, tx, &core, state, progress, request.now_ms);
+    }
+    let sequence = integer(p, "sequence", None)?;
+    let event = Value::Object(object(p, "event")?);
+    if text_role::has_resident_role(database, tx, &core, &state, false)? {
+        return Err(invalid_input(
+            "orchestration role replay requires the role authority",
+        ));
+    }
     let old = state.status.clone();
     let inserted = append_event(
         database,
@@ -2024,6 +2421,60 @@ mod tests {
             "completed"
         );
         database.commit(terminal).unwrap();
+    }
+
+    #[test]
+    fn completed_control_flow_publishes_terminal_run_and_events_in_one_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut request = Request {
+            operation: "orchestration.run.create".to_owned(),
+            payload: json!({
+                "run_id":"control-run","user_id":11,"tenant_id":"label",
+                "completed_control_flow":{
+                    "definition":{"nodes":[]},
+                    "final":"result",
+                    "events":[
+                        {"type":"execution_journal_start"},
+                        {"type":"execution_journal_ready"},
+                        {"type":"flow_start"},
+                        {"type":"flow_complete","lifecycle_status":"done","ok":true}
+                    ]
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            now_ms: 100,
+        };
+        let mut write = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let receipt = execute(&database, &mut write, &request).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&receipt).unwrap()["completed_control_flow"],
+            true
+        );
+
+        request.payload.remove("completed_control_flow");
+        request.operation = "orchestration.run.get".into();
+        let mut before = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        assert_eq!(
+            execute(&database, &mut before, &request).unwrap(),
+            Some(b"null".to_vec())
+        );
+        drop(before);
+        database.commit(write).unwrap();
+        let mut read = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let header = execute(&database, &mut read, &request).unwrap().unwrap();
+        let header: Value = serde_json::from_slice(&header).unwrap();
+        assert_eq!(header["status"], "done");
+        assert_eq!(header["final"], "result");
+
+        request.operation = "orchestration.event.page".into();
+        let page = execute(&database, &mut read, &request).unwrap().unwrap();
+        let page: Value = serde_json::from_slice(&page).unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 4);
+        assert_eq!(page["events"][3]["type"], "flow_complete");
+        assert_eq!(page["caught_up"], true);
     }
 
     #[test]

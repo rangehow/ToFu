@@ -21,8 +21,8 @@ data class KernelCommand(val argv: List<String>, val environment: Map<String, St
  *   `app_neverallows.te` forbids hard links for apps), `--root-id` (dpkg/apt;
  *   matches the `/root` home mount), `--rootfs`, and `/dev`, `/proc`, `/sys`.
  * - Recommended by the proot lane, pending the S1 device spike: `--sysvipc`,
- *   `--ashmem-memfd`, and an app directory on `/dev/shm` (Python
- *   multiprocessing's `sem_open`).
+ *   `--ashmem-memfd`, and an app directory on `/dev/shm` (POSIX shared memory
+ *   and glibc `sem_open`).
  * - The environment is complete and explicit: proot hands it to the guest
  *   unchanged, so `LD_PRELOAD`/`LD_LIBRARY_PATH` must never be present.
  */
@@ -114,7 +114,7 @@ object LaunchProtocol {
     /**
      * Stop escalation: the kernel's own drain deadline (`TOFU_SHUTDOWN_HARD_SECS`,
      * default 30 s, after which it exits 1) plus the desktop lifecycle
-     * manager's margin (`server_manager.py` `WORKER_TERMINATE_TIMEOUT_MARGIN`,
+     * manager's margin (`tofu-manager` `WORKER_TERMINATE_TIMEOUT_MARGIN`,
      * 5 s), so the kernel's deadline always fires first.
      */
     const val STOP_ESCALATION_MS = (30 + 5) * 1000L
@@ -202,7 +202,7 @@ class MetaReadinessProbe(
     }
 
     companion object {
-        /** The boot gate's failed-boot error code (`lib/http_transport/request_lifecycle.py`). */
+        /** The boot gate's failed-boot error code (`packages/tofu-front-rs/host/src/lib.rs`). */
         const val BOOT_FAILED = "server_boot_failed"
 
         fun classify(status: Int, body: String?): Readiness = when {

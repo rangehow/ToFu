@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tofu.local/contracts/execution_spec_v1.schema.json",
+  "title": "ToFu Unified Execution Specification Contract v1",
+  "description": "Single machine-readable authority for normalized Turn/Worker execution parameters: route selection, external runtime binding, autonomy role classification, continuity/supply-resume metadata, and canonical sanitization key lists shared across bootstrap, failover, and successor creation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version"],
+  "properties": {
+    "contract_version": { "const": "tofu.execution-spec/v1" },
+    "spec": { "$ref": "#/$defs/execution_spec" }
+  },
+  "$defs": {
+    "route_selection_spec": {
+      "description": "Normalized model & provider routing pins extracted from camelCase/snake_case attempt configs and modelRef.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_id"],
+      "properties": {
+        "model_id": { "type": "string", "maxLength": 256 },
+        "tenant_id": { "type": "string", "maxLength": 128 },
+        "creator_id": { "type": ["string", "null"], "maxLength": 128 },
+        "preferred_provider_id": { "type": ["string", "null"], "maxLength": 128 },
+        "offering_id": { "type": ["string", "null"], "maxLength": 256 },
+        "deployment_id": { "type": ["string", "null"], "maxLength": 256 },
+        "disable_model_fallback": { "type": "boolean", "default": false },
+        "max_tokens": { "type": ["integer", "null"], "minimum": 1 },
+        "temperature": { "type": ["number", "null"] }
+      }
+    },
+    "runtime_binding_spec": {
+      "description": "External CLI/ACP runtime binding and native failover policy.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["driver", "subscription"],
+      "properties": {
+        "driver": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "subscription": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "account_id": { "type": ["string", "null"], "maxLength": 256 },
+        "native_fallback_model": { "type": ["string", "null"], "maxLength": 256 },
+        "auto_fallback_on_free_failure": { "type": "boolean", "default": true }
+      }
+    },
+    "execution_role_kind": {
+      "description": "Canonical multi-level autonomy role classification.",
+      "type": "string",
+      "enum": [
+        "global_router_l0",
+        "attended_project_coordinator",
+        "project_coordinator_l1",
+        "watchdog",
+        "task_worker_l2",
+        "unspecified"
+      ]
+    },
+    "continuity_spec": {
+      "description": "Autonomous background execution markers and durable supply-recovery resume metadata.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "is_delegated_worker": { "type": "boolean", "default": false },
+        "goal_run_id": { "type": ["string", "null"], "maxLength": 256 },
+        "autopilot": { "type": "boolean", "default": false },
+        "is_automation": { "type": "boolean", "default": false },
+        "dag_node_id": { "type": ["string", "null"], "maxLength": 256 },
+        "dag_coordinator_wake": { "type": "boolean", "default": false },
+        "supply_resume_after_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "supply_resume_routing_revision": { "type": ["integer", "null"], "minimum": 0 },
+        "supply_resume_source_attempt_id": { "type": ["string", "null"], "maxLength": 256 }
+      }
+    },
+    "execution_spec": {
+      "description": "Top-level normalized execution envelope parsed once from raw attempt config.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["route", "role", "continuity"],
+      "properties": {
+        "route": { "$ref": "#/$defs/route_selection_spec" },
+        "runtime": {
+          "oneOf": [
+            { "$ref": "#/$defs/runtime_binding_spec" },
+            { "type": "null" }
+          ]
+        },
+        "role": { "$ref": "#/$defs/execution_role_kind" },
+        "continuity": { "$ref": "#/$defs/continuity_spec" },
+        "plan_mode": { "type": "boolean", "default": false },
+        "headless_checkpoint": { "type": "boolean", "default": false }
+      }
+    }
+  }
+}

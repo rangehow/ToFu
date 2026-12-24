@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use crate::generated_tofudb_ir::BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES;
 use crate::payload_manifest::{PayloadManifest, PayloadSegmentReference};
-use crate::payload_segment::{CatalogLocationTable, PayloadSegment, PayloadSegmentStore};
+use crate::payload_segment::{
+    CatalogLocationTable, PayloadSegment, PayloadSegmentStore, MAX_SEGMENT_BLOCKS,
+    MAX_SEGMENT_PAYLOAD_BYTES,
+};
 #[cfg(test)]
 use crate::vfs::VfsPositionedReader;
 use crate::vfs::{
@@ -149,8 +152,12 @@ impl PackedBlockFilter {
     /// uniform digest, so slicing two u64 words yields independent
     /// bases. The odd step guarantees a full period mod 2^k.
     fn hashes(id: BlockId) -> (u64, u64) {
-        let base = u64::from_le_bytes(id.0[0..8].try_into().unwrap());
-        let step = u64::from_le_bytes(id.0[8..16].try_into().unwrap()) | 1;
+        let base = u64::from_le_bytes([
+            id.0[0], id.0[1], id.0[2], id.0[3], id.0[4], id.0[5], id.0[6], id.0[7],
+        ]);
+        let step = u64::from_le_bytes([
+            id.0[8], id.0[9], id.0[10], id.0[11], id.0[12], id.0[13], id.0[14], id.0[15],
+        ]) | 1;
         (base, step)
     }
 
@@ -263,12 +270,49 @@ pub(crate) mod packed_filter_counters {
 /// and verified, so an unlocated ID is in no catalogued segment.
 #[derive(Default)]
 pub(crate) struct CarriedRecoveryLookup {
+    /// Only for an exclusive open with neither payload nor history catalog.
+    loose: Option<Box<LooseReplay>>,
+    /// Reused only during this open. The envelope bounds one carried
+    /// payload independently of the number of records in the WAL.
+    hash_input: Vec<u8>,
     locations: BTreeMap<BlockId, (Option<(PayloadSegmentReference, u32)>, bool)>,
     complete: bool,
+    /// The persisted recovery witness matched CONTROL's payload manifest:
+    /// every selected ID's presence was proven when its transaction
+    /// committed against a catalog no newer than the witnessed one, so
+    /// replay existence checks trust the witness instead of reading the
+    /// catalog. Byte reads still verify through the ordinary paths.
+    witnessed: bool,
     history: Option<(
         Arc<crate::history_payload::Catalog>,
         crate::history_payload::RecoveryLookup,
     )>,
+}
+
+impl CarriedRecoveryLookup {
+    pub(crate) fn without_catalog() -> Self {
+        Self {
+            loose: Some(Box::default()),
+            ..Self::default()
+        }
+    }
+
+    fn carried_id(&mut self, payload: &[u8]) -> BlockId {
+        // A single contiguous hash lets BLAKE3 process independent chunks
+        // together, even though the domain is shorter than one chunk.
+        self.hash_input.clear();
+        self.hash_input.extend_from_slice(BlockId::DOMAIN);
+        self.hash_input.extend_from_slice(payload);
+        BlockId(*blake3::hash(&self.hash_input).as_bytes())
+    }
+
+    pub(crate) fn is_witnessed(&self) -> bool {
+        self.witnessed
+    }
+
+    pub(crate) fn witnessed_present(&self, id: BlockId) -> bool {
+        self.witnessed && self.locations.contains_key(&id)
+    }
 }
 
 #[cfg(test)]
@@ -330,9 +374,11 @@ impl fmt::Debug for BlockId {
 }
 
 impl BlockId {
+    const DOMAIN: &'static [u8] = b"tofu-db:block:v1\0";
+
     pub fn for_payload(payload: &[u8]) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"tofu-db:block:v1\0");
+        hasher.update(Self::DOMAIN);
         hasher.update(payload);
         Self(*hasher.finalize().as_bytes())
     }
@@ -375,39 +421,55 @@ fn hex_nibble(value: u8) -> io::Result<u8> {
 /// resource budget on long-lived authorities.
 const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Byte-bounded exact LRU over verified block payloads. Population happens
-/// only after the full on-disk verification path (magic, version, CRC32C,
-/// content hash) has run, never at write time, so a corruption test that
-/// rewrites a block behind the store still observes the failure on its next
-/// read.
+/// A decompression result is never a verified block, even if its source
+/// and a requested payload happen to have the same content ID.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum BlockCacheKey {
+    Payload(BlockId),
+    HistoryChunk {
+        source: BlockId,
+        source_bytes: u32,
+        index: u32,
+    },
+}
+
+/// One byte-bounded CLOCK for verified block payloads and history chunks.
+/// Ordinary payloads enter only after on-disk verification. A history chunk
+/// can only save decompression after comparing the actual compressed bytes
+/// read from the source. Its requested slice still needs a full content hash.
 ///
 /// Each entry is charged its payload's allocated capacity plus a fixed
 /// metadata overhead (slot, index entry, shared-vector header), so the one
-/// launch-derived byte budget bounds small and zero-byte payloads too. A
-/// separate count cap left a multi-GiB budget unreachable: typical blocks are
-/// 2-4 KiB, so 65,536 entries used about 1-2% of it and a larger working set
-/// thrashed. Recency is an intrusive doubly linked list over a slot slab:
-/// access, insertion and eviction are constant time, with no recency records
-/// to compact.
+/// launch-derived byte budget bounds small and zero-byte payloads too.
+/// Concurrent readers acquire only `RwLock::read()` and flip an entry's atomic
+/// `referenced` bit (read-before-write to avoid shared cache-line bouncing);
+/// eviction on miss runs under `RwLock::write()` in O(1) amortized time with
+/// exact byte-budget accounting. Each entry carries a monotonic generation so
+/// lazy removal tombstones in the CLOCK ring never alias a later reinsertion.
 struct BlockPayloadCache {
-    index: HashMap<BlockId, u32>,
-    slots: Vec<CacheSlot>,
-    free_slots: Vec<u32>,
-    newest: u32,
-    oldest: u32,
+    entries: HashMap<BlockCacheKey, CacheEntry>,
+    clock: VecDeque<(BlockCacheKey, u64)>,
+    next_generation: u64,
     resident_bytes: usize,
     capacity_bytes: usize,
+    /// Recently decoded entity B+Tree pages evicted from `entries` upon
+    /// admission into `DecodedPageCache`, bounded by
+    /// `MAX_PERSISTED_PAYLOAD_HINTS`. Resolved against `CatalogLocationTable`
+    /// during `save_read_hints` (never a durability or dedupe witness).
+    decoded_entity_pages: VecDeque<BlockId>,
+    decoded_entity_pages_set: HashSet<BlockId>,
+    /// Boot-critical block IDs (roots and `trash_migration_check` descent
+    /// pages) pinned to the newest end of `payload-read-hints.cache` on save,
+    /// bounded by `MAX_PERSISTED_PAYLOAD_HINTS`.
+    boot_priority_pages: VecDeque<BlockId>,
+    boot_priority_pages_set: HashSet<BlockId>,
 }
 
-const NO_SLOT: u32 = u32::MAX;
-
-struct CacheSlot {
-    id: BlockId,
-    payload: Option<Arc<Vec<u8>>>,
-    /// Toward the most recently used end; `NO_SLOT` for the newest entry.
-    newer: u32,
-    /// Toward the least recently used end; `NO_SLOT` for the oldest entry.
-    older: u32,
+struct CacheEntry {
+    payload: Arc<Vec<u8>>,
+    charge: usize,
+    generation: u64,
+    referenced: AtomicBool,
 }
 
 fn cache_charge(payload: &Vec<u8>) -> usize {
@@ -419,70 +481,158 @@ fn cache_charge(payload: &Vec<u8>) -> usize {
 impl BlockPayloadCache {
     fn new(capacity_bytes: usize) -> Self {
         Self {
-            index: HashMap::new(),
-            slots: Vec::new(),
-            free_slots: Vec::new(),
-            newest: NO_SLOT,
-            oldest: NO_SLOT,
+            entries: HashMap::new(),
+            clock: VecDeque::new(),
+            next_generation: 0,
             resident_bytes: 0,
             capacity_bytes,
+            decoded_entity_pages: VecDeque::new(),
+            decoded_entity_pages_set: HashSet::new(),
+            boot_priority_pages: VecDeque::new(),
+            boot_priority_pages_set: HashSet::new(),
         }
     }
 
-    fn get(&mut self, id: BlockId) -> Option<Arc<Vec<u8>>> {
-        let slot = *self.index.get(&id)?;
-        self.move_to_newest(slot);
-        self.slots[slot as usize].payload.clone()
+    fn note_decoded_entity_page(&mut self, id: BlockId) {
+        if self.decoded_entity_pages_set.insert(id) {
+            self.decoded_entity_pages.push_back(id);
+            while self.decoded_entity_pages.len()
+                > crate::generated_tofudb_ir::MAX_PERSISTED_PAYLOAD_HINTS
+            {
+                if let Some(oldest) = self.decoded_entity_pages.pop_front() {
+                    self.decoded_entity_pages_set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn note_boot_priority_pages(&mut self, ids: &[BlockId]) {
+        for &id in ids {
+            if !self.boot_priority_pages_set.insert(id) {
+                if let Some(position) = self
+                    .boot_priority_pages
+                    .iter()
+                    .position(|entry| *entry == id)
+                {
+                    self.boot_priority_pages.remove(position);
+                }
+            }
+            self.boot_priority_pages.push_back(id);
+            while self.boot_priority_pages.len()
+                > crate::generated_tofudb_ir::MAX_PERSISTED_PAYLOAD_HINTS
+            {
+                if let Some(oldest) = self.boot_priority_pages.pop_front() {
+                    self.boot_priority_pages_set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Snapshots deterministic, bounded hint-seeding candidates in
+    /// highest-priority-first (newest-first) order:
+    /// `(boot_priority, decoded_entity_pages, cached_payloads)`.
+    fn snapshot_hint_candidates(&self, limit: usize) -> (Vec<BlockId>, Vec<BlockId>, Vec<BlockId>) {
+        let cap = limit.min(crate::generated_tofudb_ir::MAX_PERSISTED_PAYLOAD_HINTS);
+        if cap == 0 {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let boot = self
+            .boot_priority_pages
+            .iter()
+            .rev()
+            .take(cap)
+            .copied()
+            .collect();
+        let decoded = self
+            .decoded_entity_pages
+            .iter()
+            .rev()
+            .take(cap)
+            .copied()
+            .collect();
+        let mut referenced = Vec::new();
+        let mut unreferenced = Vec::new();
+        for (key, generation) in self.clock.iter().rev() {
+            if referenced.len().saturating_add(unreferenced.len()) >= cap {
+                break;
+            }
+            let BlockCacheKey::Payload(id) = *key else {
+                continue;
+            };
+            let Some(entry) = self
+                .entries
+                .get(key)
+                .filter(|entry| entry.generation == *generation)
+            else {
+                continue;
+            };
+            if entry.referenced.load(Ordering::Relaxed) {
+                referenced.push(id);
+            } else {
+                unreferenced.push(id);
+            }
+        }
+        let remaining = cap.saturating_sub(referenced.len());
+        referenced.extend(unreferenced.into_iter().take(remaining));
+        (boot, decoded, referenced)
+    }
+
+    fn get(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
+        self.get_key(BlockCacheKey::Payload(id))
+    }
+
+    fn get_key(&self, id: BlockCacheKey) -> Option<Arc<Vec<u8>>> {
+        let entry = self.entries.get(&id)?;
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(Arc::clone(&entry.payload))
     }
 
     /// Read-only lookup for probe paths: a hit skips the recency update a
     /// full `get` would perform, and a miss never needed it.
     fn peek_shared(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
-        let slot = *self.index.get(&id)?;
-        self.slots[slot as usize].payload.clone()
+        self.entries
+            .get(&BlockCacheKey::Payload(id))
+            .map(|entry| Arc::clone(&entry.payload))
     }
 
     fn insert_shared(&mut self, id: BlockId, payload: Arc<Vec<u8>>) {
+        self.insert_key(BlockCacheKey::Payload(id), payload);
+    }
+
+    fn insert_key(&mut self, id: BlockCacheKey, payload: Arc<Vec<u8>>) {
         let charge = cache_charge(&payload);
         if self.capacity_bytes == 0 || charge > self.capacity_bytes {
             return;
         }
-        if let Some(&slot) = self.index.get(&id) {
-            let previous = self.slots[slot as usize].payload.replace(payload);
-            self.resident_bytes -= previous.as_deref().map_or(0, cache_charge);
+        if let Some(existing) = self.entries.get_mut(&id) {
+            self.resident_bytes -= existing.charge;
+            existing.payload = payload;
+            existing.charge = charge;
+            existing.referenced.store(true, Ordering::Relaxed);
             self.resident_bytes += charge;
-            self.move_to_newest(slot);
         } else {
-            // Evict before admitting so neither the budget nor the slab ever
-            // exceeds its bound, even transiently.
-            while self.oldest != NO_SLOT
-                && (self.resident_bytes.saturating_add(charge) > self.capacity_bytes
-                    || (self.free_slots.is_empty() && self.slots.len() >= NO_SLOT as usize))
+            // Evict before admitting so the budget never overflows even transiently.
+            while !self.entries.is_empty()
+                && self.resident_bytes.saturating_add(charge) > self.capacity_bytes
             {
-                self.evict_oldest();
+                if !self.evict_one() {
+                    break;
+                }
             }
-            let slot = match self.free_slots.pop() {
-                Some(slot) => {
-                    self.slots[slot as usize] = CacheSlot {
-                        id,
-                        payload: Some(payload),
-                        newer: NO_SLOT,
-                        older: NO_SLOT,
-                    };
-                    slot
-                }
-                None => {
-                    self.slots.push(CacheSlot {
-                        id,
-                        payload: Some(payload),
-                        newer: NO_SLOT,
-                        older: NO_SLOT,
-                    });
-                    (self.slots.len() - 1) as u32
-                }
-            };
-            self.link_newest(slot);
-            self.index.insert(id, slot);
+            let generation = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1);
+            self.entries.insert(
+                id,
+                CacheEntry {
+                    payload,
+                    charge,
+                    generation,
+                    referenced: AtomicBool::new(false),
+                },
+            );
+            self.clock.push_back((id, generation));
             self.resident_bytes += charge;
         }
         self.evict_to_budget();
@@ -501,28 +651,49 @@ impl BlockPayloadCache {
     }
 
     fn remove(&mut self, id: BlockId) {
-        if let Some(slot) = self.index.remove(&id) {
-            self.release_slot(slot);
+        self.remove_key(BlockCacheKey::Payload(id));
+    }
+
+    fn remove_key(&mut self, id: BlockCacheKey) {
+        if let Some(removed) = self.entries.remove(&id) {
+            self.resident_bytes -= removed.charge;
+            if self.entries.is_empty() {
+                self.entries = HashMap::new();
+                self.clock = VecDeque::new();
+            } else {
+                if self.clock.len() > self.entries.len().saturating_mul(2) {
+                    let entries = &self.entries;
+                    self.clock.retain(|(candidate, generation)| {
+                        entries
+                            .get(candidate)
+                            .is_some_and(|entry| entry.generation == *generation)
+                    });
+                    if self.clock.capacity() > self.clock.len().saturating_mul(2) {
+                        self.clock.shrink_to_fit();
+                    }
+                }
+                if self.entries.capacity() > self.entries.len().saturating_mul(4) {
+                    self.entries.shrink_to_fit();
+                }
+            }
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn clear(&mut self) {
-        self.index.clear();
-        self.slots.clear();
-        self.free_slots.clear();
-        self.newest = NO_SLOT;
-        self.oldest = NO_SLOT;
+        self.entries = HashMap::new();
+        self.clock = VecDeque::new();
         self.resident_bytes = 0;
     }
 
     fn set_capacity_bytes(&mut self, capacity_bytes: usize) {
         self.capacity_bytes = capacity_bytes;
         if capacity_bytes == 0 {
-            self.index = HashMap::new();
-            self.slots = Vec::new();
-            self.free_slots = Vec::new();
-            self.newest = NO_SLOT;
-            self.oldest = NO_SLOT;
+            self.entries = HashMap::new();
+            self.clock = VecDeque::new();
             self.resident_bytes = 0;
             return;
         }
@@ -530,85 +701,32 @@ impl BlockPayloadCache {
     }
 
     fn evict_to_budget(&mut self) {
-        while self.resident_bytes > self.capacity_bytes && self.oldest != NO_SLOT {
-            self.evict_oldest();
-        }
+        while self.resident_bytes > self.capacity_bytes && self.evict_one() {}
     }
 
-    fn evict_oldest(&mut self) {
-        let slot = self.oldest;
-        if slot == NO_SLOT {
-            return;
+    fn evict_one(&mut self) -> bool {
+        while let Some((candidate, generation)) = self.clock.pop_front() {
+            let Some(entry) = self
+                .entries
+                .get(&candidate)
+                .filter(|entry| entry.generation == generation)
+            else {
+                continue;
+            };
+            if entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(false, Ordering::Relaxed);
+                self.clock.push_back((candidate, generation));
+            } else if let Some(removed) = self.entries.remove(&candidate) {
+                self.resident_bytes -= removed.charge;
+                return true;
+            }
         }
-        let id = self.slots[slot as usize].id;
-        self.index.remove(&id);
-        self.release_slot(slot);
-    }
-
-    /// Unlinks an already de-indexed slot and returns it to the free list.
-    fn release_slot(&mut self, slot: u32) {
-        self.unlink(slot);
-        let released = self.slots[slot as usize].payload.take();
-        self.resident_bytes -= released.as_deref().map_or(0, cache_charge);
-        self.free_slots.push(slot);
-    }
-
-    fn unlink(&mut self, slot: u32) {
-        let (newer, older) = {
-            let entry = &self.slots[slot as usize];
-            (entry.newer, entry.older)
-        };
-        if newer == NO_SLOT {
-            self.newest = older;
-        } else {
-            self.slots[newer as usize].older = older;
-        }
-        if older == NO_SLOT {
-            self.oldest = newer;
-        } else {
-            self.slots[older as usize].newer = newer;
-        }
-        let entry = &mut self.slots[slot as usize];
-        entry.newer = NO_SLOT;
-        entry.older = NO_SLOT;
-    }
-
-    fn link_newest(&mut self, slot: u32) {
-        let previous = self.newest;
-        {
-            let entry = &mut self.slots[slot as usize];
-            entry.newer = NO_SLOT;
-            entry.older = previous;
-        }
-        if previous == NO_SLOT {
-            self.oldest = slot;
-        } else {
-            self.slots[previous as usize].newer = slot;
-        }
-        self.newest = slot;
-    }
-
-    fn move_to_newest(&mut self, slot: u32) {
-        if self.newest != slot {
-            self.unlink(slot);
-            self.link_newest(slot);
-        }
+        false
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    #[cfg(test)]
-    fn oldest_first(&self) -> Vec<BlockId> {
-        let mut order = Vec::with_capacity(self.index.len());
-        let mut slot = self.oldest;
-        while slot != NO_SLOT {
-            order.push(self.slots[slot as usize].id);
-            slot = self.slots[slot as usize].newer;
-        }
-        order
+        self.entries.len()
     }
 }
 
@@ -652,6 +770,7 @@ impl<'a> PreparedBlockSource<'a> {
 /// Content identity is bound to this immutable allocation. Shared readers
 /// can clone the Arc; mutation of a clone creates a different allocation.
 /// Only PreparedBlockSource capture methods mint a payload for publication.
+#[derive(Clone)]
 pub(crate) struct PreparedBlockPayload {
     id: BlockId,
     bytes: Arc<Vec<u8>>,
@@ -670,12 +789,17 @@ impl PreparedBlockPayload {
 
 enum DeferredBlockInput<'a> {
     Bytes(Cow<'a, [u8]>),
+    /// Identity computed by the caller from these exact immutable bytes
+    /// (batch preparation hashes each payload once; restaging must not
+    /// hash the same bytes a second time).
+    Identified(BlockId, Cow<'a, [u8]>),
     Prepared(&'a PreparedBlockPayload),
 }
 impl AsRef<[u8]> for DeferredBlockInput<'_> {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Bytes(bytes) => bytes.as_ref(),
+            Self::Identified(_, bytes) => bytes.as_ref(),
             Self::Prepared(payload) => payload.bytes.as_slice(),
         }
     }
@@ -687,12 +811,14 @@ impl DeferredBlockInput<'_> {
     fn id(&self) -> BlockId {
         match self {
             Self::Bytes(bytes) => BlockId::for_payload(bytes),
+            Self::Identified(id, _) => *id,
             Self::Prepared(payload) => payload.id,
         }
     }
     fn into_shared(self) -> Arc<Vec<u8>> {
         match self {
             Self::Bytes(bytes) => Arc::new(bytes.into_owned()),
+            Self::Identified(_, bytes) => Arc::new(bytes.into_owned()),
             Self::Prepared(payload) => payload.shared(),
         }
     }
@@ -704,6 +830,7 @@ impl DeferredBlockInput<'_> {
 struct LooseShardBatch {
     payloads: Vec<(BlockId, Arc<Vec<u8>>)>,
     sync_only: Vec<BlockId>,
+    notify_gc: bool,
 }
 
 /// WAL-backed blocks not yet owned by an ordinary file or indexed history.
@@ -719,17 +846,71 @@ struct PendingBlocks {
     /// the live map. In-flight pack plans retain their own Arc buffers.
     rotation_draining: BTreeMap<BlockId, Arc<Vec<u8>>>,
     sync_only: BTreeSet<BlockId>,
+    /// Monotonic staging sequence per block so background packing groups blocks
+    /// by temporal locality (oldest-first) instead of random cryptographic hash
+    /// order, separating cold immutable history from bursty ephemeral rewrites.
+    staged_order: std::collections::HashMap<BlockId, u64>,
+    next_stage_seq: u64,
     /// Running staged-byte total for the packer's load gate. Maintained
     /// incrementally at every mutation: rescanning the whole set per call
     /// made the gate O(pending) per pack tick on large-write workloads.
     staged_bytes: u64,
 }
 
+/// During an exclusive open no other reader can observe the pending set.
+/// Keep the final indexes here and move them into the fresh store once.
+/// Only the current record needs an undo list for an ambiguous suffix.
+#[derive(Default)]
+struct LooseReplay {
+    pending: PendingBlocks,
+    new_payloads: Vec<BlockId>,
+    loose_files: Vec<BlockId>,
+}
+
+impl LooseReplay {
+    fn stage(&mut self, id: BlockId, payload: &[u8]) {
+        let input = DeferredBlockInput::Bytes(Cow::Borrowed(payload));
+        if self.pending.insert_staged(id, input) {
+            self.new_payloads.push(id);
+        }
+    }
+
+    fn admit(&mut self) {
+        // A carried payload can also have a pre-crash loose file. Preserve
+        // that file's barrier even if the bytes were recovered from the WAL.
+        self.pending.sync_only.extend(self.new_payloads.drain(..));
+        self.pending.sync_only.extend(self.loose_files.drain(..));
+    }
+
+    fn into_admitted(mut self) -> PendingBlocks {
+        // A later missing reference can reject a whole unconfirmed record.
+        // Keep any earlier identifier-only sync mark for the same block.
+        for id in self.new_payloads {
+            self.pending.undo_replay_insert(id);
+        }
+        self.pending
+    }
+}
+
 impl PendingBlocks {
+    /// Only undo a tentative insertion. An earlier identifier-only reference
+    /// to this ID may already have an admitted sync obligation.
+    fn undo_replay_insert(&mut self, id: BlockId) -> u64 {
+        let payload = self.payloads.remove(&id).expect("newly staged payload");
+        self.staged_bytes -= payload.len() as u64;
+        self.staged_order.remove(&id);
+        self.next_stage_seq -= 1;
+        (HEADER_BYTES + payload.len() + FOOTER_BYTES) as u64
+    }
+
     /// Current staged (not-yet-durable) payload bytes, including the
     /// rotation-draining prefix. Feeds the packer's defer-under-load gate.
     fn total_staged_bytes(&self) -> u64 {
         self.staged_bytes
+    }
+
+    fn payload_count(&self) -> usize {
+        self.payloads.len() + self.rotation_draining.len()
     }
 
     fn remove(&mut self, id: BlockId) {
@@ -743,14 +924,19 @@ impl PendingBlocks {
             self.staged_bytes = self.staged_bytes.saturating_sub(removed.len() as u64);
         }
         self.sync_only.remove(&id);
+        self.staged_order.remove(&id);
     }
 
-    fn insert_staged(&mut self, id: BlockId, payload: Arc<Vec<u8>>) -> bool {
-        if self.payloads.contains_key(&id) {
+    fn insert_staged(&mut self, id: BlockId, payload: DeferredBlockInput<'_>) -> bool {
+        // The same carried content may occur in many records. Let the
+        // pending map itself deduplicate before taking ownership of bytes.
+        let std::collections::btree_map::Entry::Vacant(slot) = self.payloads.entry(id) else {
             return false;
-        }
+        };
         self.staged_bytes = self.staged_bytes.saturating_add(payload.len() as u64);
-        self.payloads.insert(id, payload);
+        slot.insert(payload.into_shared());
+        self.next_stage_seq = self.next_stage_seq.wrapping_add(1);
+        self.staged_order.entry(id).or_insert(self.next_stage_seq);
         true
     }
 
@@ -776,8 +962,13 @@ enum BackgroundPack {
         ids: BTreeSet<BlockId>,
     },
     Completed {
-        reference: PayloadSegmentReference,
+        segment_id: Uuid,
+        reference: Option<PayloadSegmentReference>,
         packed: BTreeSet<BlockId>,
+        /// Staged blocks skipped because they were already observed in the
+        /// named installed payload segment; confirmed under `&mut Engine`
+        /// (with `note_relink`) before their staged copies are retired.
+        deduplicated: BTreeMap<BlockId, Uuid>,
     },
     Publishing {
         segment_id: Uuid,
@@ -785,20 +976,32 @@ enum BackgroundPack {
     },
 }
 
+/// Completed background pack handed off to the authority for publication.
+pub(crate) struct CompletedBackgroundPack {
+    pub segment_id: Uuid,
+    pub reference: Option<PayloadSegmentReference>,
+    pub packed: BTreeSet<BlockId>,
+    pub deduplicated: BTreeMap<BlockId, Uuid>,
+}
+
 impl BackgroundPack {
-    fn ids(&self) -> Option<&BTreeSet<BlockId>> {
+    fn contains_id(&self, id: &BlockId) -> bool {
         match self {
-            Self::Creating { ids, .. } => Some(ids),
-            Self::Completed { packed, .. } => Some(packed),
-            Self::Publishing { .. } => None,
+            Self::Creating { ids, .. } => ids.contains(id),
+            Self::Completed {
+                packed,
+                deduplicated,
+                ..
+            } => packed.contains(id) || deduplicated.contains_key(id),
+            Self::Publishing { .. } => false,
         }
     }
 
     fn segment_id(&self) -> Uuid {
         match self {
-            Self::Creating { segment_id, .. } => *segment_id,
-            Self::Completed { reference, .. } => reference.segment_id,
-            Self::Publishing { segment_id, .. } => *segment_id,
+            Self::Creating { segment_id, .. }
+            | Self::Completed { segment_id, .. }
+            | Self::Publishing { segment_id, .. } => *segment_id,
         }
     }
 }
@@ -837,6 +1040,7 @@ pub(crate) struct BackgroundPackPublication<'a> {
     segment_id: Uuid,
 }
 
+#[cfg(test)]
 type BackgroundPackHandoff<'a> = (
     PayloadSegmentReference,
     BTreeSet<BlockId>,
@@ -861,6 +1065,72 @@ impl Drop for BackgroundPackerRegistration {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HistoryRead<'a> {
+    /// Foreground reads may populate the shared chunk cache.
+    Point,
+    Scan(&'a HistoryBatch),
+    /// Bulk maintenance and dedup probes preserve foreground cache residency.
+    Uncached,
+    Recovery(&'a CarriedRecoveryLookup),
+}
+
+type SiblingRanges = Vec<(BlockId, std::ops::Range<usize>)>;
+
+/// Physical hints for one leaf parent. The batch owns no payloads, handles
+/// or cache budget. A frame is consumed on its first demanded read.
+#[derive(Default)]
+pub(crate) struct HistoryBatch {
+    frames: std::cell::RefCell<HashMap<BlockCacheKey, SiblingRanges>>,
+}
+
+impl HistoryBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.borrow().is_empty()
+    }
+
+    fn admit_siblings(
+        &self,
+        requested: BlockId,
+        frame: HistoryFrame,
+        cache: &RwLock<BlockPayloadCache>,
+    ) {
+        let Some(siblings) = self.frames.borrow_mut().remove(&frame.key) else {
+            return;
+        };
+        let chunk = &frame.bytes[..frame.decoded_len];
+        for (id, range) in siblings {
+            if id == requested {
+                continue;
+            }
+            let Some(bytes) = chunk.get(range) else {
+                continue;
+            };
+            let mut input = Vec::with_capacity(BlockId::DOMAIN.len() + bytes.len());
+            input.extend_from_slice(BlockId::DOMAIN);
+            input.extend_from_slice(bytes);
+            // A failed sibling is never admitted. If demanded later it
+            // follows the normal verified lookup and alternative copies.
+            if let Some(payload) = verified_history_payload(id, input) {
+                if let Ok(mut cache) = cache.write() {
+                    cache.insert_shared(id, Arc::new(payload));
+                }
+            }
+        }
+    }
+}
+
+fn verified_history_payload(id: BlockId, mut input: Vec<u8>) -> Option<Vec<u8>> {
+    let _verify =
+        crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY);
+    if blake3::hash(&input).as_bytes() != &id.0 {
+        return None;
+    }
+    input.copy_within(BlockId::DOMAIN.len().., 0);
+    input.truncate(input.len() - BlockId::DOMAIN.len());
+    Some(input)
+}
+
 enum HistorySourceEncoding {
     Raw,
     ChunkedZstd { chunk_ends: Box<[u32]> },
@@ -874,14 +1144,27 @@ struct HistorySourceHandle {
     source_bytes: u32,
     encoding: HistorySourceEncoding,
 }
+struct HistoryFrame {
+    key: BlockCacheKey,
+    decoded_len: usize,
+    bytes: Arc<Vec<u8>>,
+}
 impl HistorySourceHandle {
-    fn read_payload_slice(&self, offset: u32, bytes: &mut [u8]) -> io::Result<()> {
+    fn read_payload_slice(
+        &self,
+        source: BlockId,
+        offset: u32,
+        bytes: &mut [u8],
+        cache: Option<&RwLock<BlockPayloadCache>>,
+        capture_frame: bool,
+    ) -> io::Result<Option<HistoryFrame>> {
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         match &self.encoding {
             HistorySourceEncoding::Raw => {
-                read_history_source_at(&self.file, HEADER_BYTES as u64 + u64::from(offset), bytes)
+                read_history_source_at(&self.file, HEADER_BYTES as u64 + u64::from(offset), bytes)?;
+                Ok(None)
             }
             HistorySourceEncoding::ChunkedZstd { chunk_ends } => {
                 let start = offset as usize;
@@ -901,6 +1184,8 @@ impl HistorySourceHandle {
                     &mut comp_buf,
                 )?;
                 let mut dest_pos = 0usize;
+                let mut frame = None;
+                let capture = capture_frame && first_chunk == last_chunk;
                 for chunk_idx in first_chunk..=last_chunk {
                     let c_start = if chunk_idx == 0 {
                         0usize
@@ -911,19 +1196,65 @@ impl HistorySourceHandle {
                     let expected_chunk_len = (self.source_bytes as usize
                         - chunk_idx * V2_CHUNK_BYTES)
                         .min(V2_CHUNK_BYTES);
-                    let chunk = decompress_block_chunk(
-                        &comp_buf[c_start - comp_start..c_end - comp_start],
-                        expected_chunk_len,
-                    )?;
+                    let compressed = &comp_buf[c_start - comp_start..c_end - comp_start];
                     let chunk_logical_start = chunk_idx * V2_CHUNK_BYTES;
                     let slice_start = start.saturating_sub(chunk_logical_start);
                     let slice_end = (end - chunk_logical_start).min(expected_chunk_len);
                     let copy_len = slice_end - slice_start;
-                    bytes[dest_pos..dest_pos + copy_len]
-                        .copy_from_slice(&chunk[slice_start..slice_end]);
+                    let target = &mut bytes[dest_pos..dest_pos + copy_len];
+                    let key = BlockCacheKey::HistoryChunk {
+                        source,
+                        source_bytes: self.source_bytes,
+                        index: chunk_idx as u32,
+                    };
+                    // An immutable ID alone cannot detect a damaged file.
+                    // Re-read every requested frame, including on hits. The
+                    // cached suffix is the exact input to the Zstd decoder.
+                    let (cached, admit) =
+                        cache
+                            .and_then(|cache| cache.read().ok())
+                            .map_or((None, false), |cache| {
+                                let charge = expected_chunk_len
+                                    + compressed.len()
+                                    + BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES;
+                                (cache.get_key(key), charge <= cache.capacity_bytes)
+                            });
+                    if let Some(chunk) =
+                        cached.filter(|chunk| chunk.get(expected_chunk_len..) == Some(compressed))
+                    {
+                        target.copy_from_slice(&chunk[slice_start..slice_end]);
+                        if capture {
+                            frame = Some(HistoryFrame {
+                                key,
+                                decoded_len: expected_chunk_len,
+                                bytes: chunk,
+                            });
+                        }
+                    } else {
+                        let mut chunk = decompress_block_chunk(compressed, expected_chunk_len)?;
+                        target.copy_from_slice(&chunk[slice_start..slice_end]);
+                        // Charge both buffers as a single allocation under
+                        // the existing shared CLOCK budget. No cache lock
+                        // spans I/O, decompression or validation.
+                        if let Some(cache) = cache.filter(|_| admit) {
+                            chunk.reserve_exact(compressed.len());
+                            chunk.extend_from_slice(compressed);
+                            let chunk = Arc::new(chunk);
+                            if capture {
+                                frame = Some(HistoryFrame {
+                                    key,
+                                    decoded_len: expected_chunk_len,
+                                    bytes: Arc::clone(&chunk),
+                                });
+                            }
+                            if let Ok(mut cache) = cache.write() {
+                                cache.insert_key(key, chunk);
+                            }
+                        }
+                    }
                     dest_pos += copy_len;
                 }
-                Ok(())
+                Ok(frame)
             }
         }
     }
@@ -948,12 +1279,14 @@ struct HistorySourceHandles {
 impl HistorySourceHandles {
     fn trim(&mut self, maximum: usize) {
         while self.entries.len() > maximum {
-            let id = self
+            let Some(id) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, (_, age))| age)
                 .map(|(id, _)| *id)
-                .unwrap();
+            else {
+                break;
+            };
             self.entries.remove(&id);
         }
     }
@@ -980,6 +1313,7 @@ pub struct BlockStore {
     history_source_handle_limit: AtomicUsize,
     payload_routing: RwLock<crate::payload_routing::PayloadRouting>,
     read_hints: RwLock<crate::payload_hints::PayloadHints>,
+    recovery_witness: RwLock<Option<crate::recovery_witness::RecoveryWitness>>,
     packed_filter: RwLock<PackedBlockFilter>,
     /// Runs once inside the next install, right before its catalog swap.
     #[cfg(test)]
@@ -993,11 +1327,14 @@ pub struct BlockStore {
     /// builds, and the maintenance worker derives each later publication's
     /// table off the authority mutex.
     catalog_locations: RwLock<Option<PublishedCatalogLocations>>,
-    /// The table the published one replaced. The next derivation writes into
-    /// it once no reader holds it, so the published table and this spare
-    /// alternate as the two allocations every derivation reuses.
-    retired_catalog_locations: Mutex<Option<Arc<CatalogLocationTable>>>,
+    /// Event-driven wakeup callback registered by the maintenance drain driver
+    /// so catalog updates trigger location derivation without idle polling.
+    catalog_location_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pending: Mutex<PendingBlocks>,
+    /// Exact count of `pending.payloads.len() + pending.rotation_draining.len()`
+    /// updated under `pending` lock (`Ordering::Release`) so concurrent readers
+    /// skip `self.pending.lock()` with one `Ordering::Acquire` load whenever empty.
+    pending_count: AtomicUsize,
     background_pack: Mutex<BackgroundPackSlots>,
     background_pack_signal: Condvar,
     background_pack_revision: AtomicU64,
@@ -1008,12 +1345,25 @@ pub struct BlockStore {
     bytes_written: AtomicU64,
     blocks_staged: AtomicU64,
     bytes_staged: AtomicU64,
+    /// Monotonic counter bumped on every physical loose/temp/manifest mutation
+    /// so online GC's O(1) persistent state-change gate detects any mutation
+    /// without scanning loose shards.
+    loose_mutation_generation: AtomicU64,
+    /// Event-driven wakeup signal registered by the online GC driver so real
+    /// mutations immediately wake a quiescent collector without periodic polls.
+    online_gc_change_signal: Mutex<Option<crate::authority_gc_online::OnlineGcStateChangeSignal>>,
     relink_fence: Mutex<RelinkFence>,
     publication_windows: Mutex<PublicationWindows>,
-    /// Hash shards (one per first content-ID byte) this store created whose
-    /// root barrier has not succeeded yet. The next writer into such a shard
-    /// repeats the barrier even though the directory already exists.
-    unpublished_shards: [AtomicBool; 256],
+    /// Pre-built payload segments created outside the authority mutex (DB-5
+    /// deferred spills and off-lock overlay merges) before catalog adoption.
+    /// Included in `protected_segment_ids()` so online GC never sweeps them.
+    external_protected_segments: Mutex<BTreeSet<Uuid>>,
+    /// A previous opener may have created a visible shard without completing
+    /// its root barrier. One successful root sync covers all inherited names.
+    inherited_shards_published: Mutex<bool>,
+    /// Serialize creation and marking within each hash shard so a competing
+    /// writer cannot observe AlreadyExists before the creator records its debt.
+    unpublished_shards: [Mutex<bool>; 256],
     /// `<store>/blocks-overflow` ([`OVERFLOW_DIRECTORY`]).
     overflow_root: PathBuf,
     /// Hash shards whose directory refused a block's name. Their new blocks go
@@ -1021,14 +1371,21 @@ pub struct BlockStore {
     /// there after the shard directory. The durable mark is the shard's
     /// directory under `overflow_root`, which open lists.
     overflowed_shards: [AtomicBool; 256],
-    /// Overflow leaves (`shard << 8 | leaf`) whose names this store made durable.
-    published_overflow_leaves: Mutex<HashSet<u16>>,
+    published_overflow: Mutex<PublishedOverflow>,
     /// Per hash shard, the overflow leaves holding renames or unlinks that no
     /// directory barrier covers yet (`sync_block_shard`, `sync_copy_shard`).
     unbarriered_overflow_leaves: [Mutex<UnbarrieredLeaves>; 256],
     /// Monotonic O(1) store-format watermark (`<data_dir>/store-format.v1`)
     /// shared with `PayloadSegmentStore`.
     store_format: Arc<crate::store_format::StoreFormatTracker>,
+}
+
+#[derive(Default)]
+struct PublishedOverflow {
+    /// A barrier on blocks-overflow has covered every shard found at open.
+    inherited_shards: bool,
+    /// Overflow leaves (`shard << 8 | leaf`) whose names this store made durable.
+    leaves: HashSet<u16>,
 }
 
 /// Overflow leaves of one hash shard awaiting a directory barrier. Each note
@@ -1125,10 +1482,7 @@ fn supported_block_version() -> u32 {
 /// predates a newer format would apply. Restores the previous value even when
 /// the specification panics.
 #[cfg(test)]
-pub(crate) fn with_supported_block_version_for_test<T>(
-    version: u32,
-    run: impl FnOnce() -> T,
-) -> T {
+pub(crate) fn with_supported_block_version_for_test<T>(version: u32, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<u32>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1145,18 +1499,19 @@ pub(crate) fn with_supported_block_version_for_test<T>(
 /// payload length) and no payload byte; the scan stops at the first newer
 /// block. Regular `blocks/<xx>/<id>.blk` and `blocks-overflow/<xx>/<yy>/<id>.blk`
 /// files are both covered. Returns how many block headers it read.
-fn scan_loose_block_headers(
+pub(crate) fn scan_legacy_loose_headers(
     data_dir: &Path,
     vfs: &dyn Vfs,
-    supported: u32,
+    manifest: &mut crate::store_format::StoreFormatManifest,
 ) -> io::Result<u64> {
+    let supported = supported_block_version();
     let mut scanned = 0_u64;
     for entry in vfs.read_directory_entries(&data_dir.join("blocks"))? {
         let kind = directory_entry_kind(vfs, &entry)?;
         if kind == FileKind::Directory {
-            scanned += scan_block_directory(vfs, &entry.path, data_dir, supported)?;
+            scanned += scan_block_directory(vfs, &entry.path, data_dir, supported, manifest)?;
         } else if kind == FileKind::File && is_block_file_name(&entry.path) {
-            scanned += scan_block_header(vfs, &entry.path, data_dir, supported)?;
+            scanned += scan_block_header(vfs, &entry.path, data_dir, supported, manifest)?;
         }
     }
     let overflow_root = data_dir.join(OVERFLOW_DIRECTORY);
@@ -1168,7 +1523,8 @@ fn scan_loose_block_headers(
                 }
                 for leaf in vfs.read_directory_entries(&shard.path)? {
                     if directory_entry_kind(vfs, &leaf)? == FileKind::Directory {
-                        scanned += scan_block_directory(vfs, &leaf.path, data_dir, supported)?;
+                        scanned +=
+                            scan_block_directory(vfs, &leaf.path, data_dir, supported, manifest)?;
                     }
                 }
             }
@@ -1198,6 +1554,7 @@ fn scan_block_directory(
     directory: &Path,
     authority: &Path,
     supported: u32,
+    manifest: &mut crate::store_format::StoreFormatManifest,
 ) -> io::Result<u64> {
     let mut scanned = 0_u64;
     for entry in vfs.read_directory_entries(directory)? {
@@ -1207,7 +1564,7 @@ fn scan_block_directory(
         if directory_entry_kind(vfs, &entry)? != FileKind::File {
             continue;
         }
-        scanned += scan_block_header(vfs, &entry.path, authority, supported)?;
+        scanned += scan_block_header(vfs, &entry.path, authority, supported, manifest)?;
     }
     Ok(scanned)
 }
@@ -1217,6 +1574,7 @@ fn scan_block_header(
     path: &Path,
     authority: &Path,
     supported: u32,
+    manifest: &mut crate::store_format::StoreFormatManifest,
 ) -> io::Result<u64> {
     let mut file = match vfs.open(
         path,
@@ -1242,7 +1600,10 @@ fn scan_block_header(
     if &header[..8] != MAGIC {
         return Ok(0);
     }
-    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let version_bytes: [u8; 4] = header[8..12]
+        .try_into()
+        .map_err(|_| invalid_data("block header version truncated"))?;
+    let version = u32::from_le_bytes(version_bytes);
     if version > supported {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1254,7 +1615,19 @@ fn scan_block_header(
             ),
         ));
     }
+    manifest.observe_loose(authority, path, version);
     Ok(1)
+}
+
+#[cfg(test)]
+fn scan_loose_block_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::Result<u64> {
+    with_supported_block_version_for_test(supported, || {
+        scan_legacy_loose_headers(
+            data_dir,
+            vfs,
+            &mut crate::store_format::StoreFormatManifest::initial(),
+        )
+    })
 }
 
 /// The kind of file that carries a newer format, so one refusal type can
@@ -1469,7 +1842,7 @@ impl TraversalReader<'_> {
     fn get_after_location_table(&self, id: BlockId) -> io::Result<Vec<u8>> {
         let blocks = self.blocks;
         if self.locations.is_none() {
-            return blocks.get_uncached_recorded(id);
+            return blocks.get_uncached_recorded(id, HistoryRead::Uncached);
         }
         // Blocks written since the catalog was captured are mostly loose;
         // reading them directly skips the catalog-wide candidate walk.
@@ -1478,7 +1851,7 @@ impl TraversalReader<'_> {
                 return Ok(payload);
             }
         }
-        blocks.get_uncached_recorded(id)
+        blocks.get_uncached_recorded(id, HistoryRead::Uncached)
     }
 
     /// [`TraversalReader::get`] for a batch of one pass, each listed block
@@ -1567,6 +1940,12 @@ impl TraversalReader<'_> {
         })
     }
 
+    pub(crate) fn location_table(&self) -> Option<&CatalogLocationTable> {
+        self.locations
+            .as_ref()
+            .map(|(_, locations)| locations.as_ref())
+    }
+
     #[cfg(test)]
     pub(crate) fn location_table_mut_for_test(&mut self) -> Option<&mut CatalogLocationTable> {
         // A private copy: the published table stays intact.
@@ -1604,6 +1983,12 @@ enum PublishedCatalogAnswer<T> {
 #[cfg(test)]
 thread_local! {
     static CATALOG_LOCATIONS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HISTORY_LOOKUP_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_history_lookup_calls_for_test() -> u64 {
+    HISTORY_LOOKUP_CALLS.with(|count| count.replace(0))
 }
 
 /// Makes this thread skip catalog location tables, a traversal reader's own
@@ -1669,7 +2054,7 @@ thread_local! {
 }
 
 fn parse_v2_seek_table(raw_table: &[u8], compressed_bytes: usize) -> io::Result<Box<[u32]>> {
-    if raw_table.is_empty() || raw_table.len() % 4 != 0 {
+    if raw_table.is_empty() || !raw_table.len().is_multiple_of(4) {
         return Err(invalid_data("compressed loose block seek table malformed"));
     }
     let chunk_count = raw_table.len() / 4;
@@ -1712,7 +2097,7 @@ fn decompress_block_chunk(compressed: &[u8], expected_len: usize) -> io::Result<
     Ok(decompressed)
 }
 
-fn try_encode_v2_seekable_block(id: BlockId, payload: &[u8]) -> Option<Vec<u8>> {
+fn try_encode_v2_seekable_block(payload: &[u8], bytes: &mut Vec<u8>) -> Option<()> {
     let should_compress = (payload.starts_with(b"TDBHIS01") && payload.len() >= 256)
         || (payload.len() >= V2_CHUNK_BYTES
             && !payload.starts_with(b"TDBHLP01")
@@ -1721,40 +2106,41 @@ fn try_encode_v2_seekable_block(id: BlockId, payload: &[u8]) -> Option<Vec<u8>> 
         return None;
     }
     let chunk_count = payload.len().div_ceil(V2_CHUNK_BYTES);
-    let mut comp_buf = Vec::with_capacity(payload.len() / 2);
+    let frame_bytes: usize = payload
+        .chunks(V2_CHUNK_BYTES)
+        .map(|chunk| zstd::zstd_safe::compress_bound(chunk.len()))
+        .sum();
+    let table_bytes = chunk_count * size_of::<u32>();
+    bytes.reserve_exact(V2_HEADER_BYTES + frame_bytes + table_bytes + FOOTER_BYTES);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(chunk_count as u32).to_le_bytes());
     let mut chunk_ends = Vec::with_capacity(chunk_count);
-    let ok = BLOCK_COMPRESSOR.with(|cell| {
+    BLOCK_COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
             *slot = zstd::bulk::Compressor::new(1).ok();
         }
         let comp = slot.as_mut()?;
         for chunk in payload.chunks(V2_CHUNK_BYTES) {
-            let compressed = comp.compress(chunk).ok()?;
-            comp_buf.extend_from_slice(&compressed);
-            chunk_ends.push(u32::try_from(comp_buf.len()).ok()?);
+            // Cursor exposes only the unfilled tail of the final file
+            // allocation, including room for a frame that expands.
+            let start = bytes.len();
+            let mut output = io::Cursor::new(&mut *bytes);
+            output.set_position(start as u64);
+            comp.compress_to_buffer(chunk, &mut output).ok()?;
+            if bytes.len() + table_bytes >= HEADER_BYTES + payload.len() {
+                return None;
+            }
+            chunk_ends.push(u32::try_from(bytes.len() - V2_HEADER_BYTES).ok()?);
         }
         Some(())
-    });
-    ok?;
-    let v2_total = V2_HEADER_BYTES + comp_buf.len() + chunk_count * 4 + FOOTER_BYTES;
-    let v1_total = HEADER_BYTES + payload.len() + FOOTER_BYTES;
-    if v2_total >= v1_total {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(v2_total);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(chunk_count as u32).to_le_bytes());
-    bytes.extend_from_slice(&comp_buf);
+    })?;
     for end in chunk_ends {
         bytes.extend_from_slice(&end.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&bytes);
-    bytes.extend_from_slice(&crc.to_le_bytes());
-    bytes.extend_from_slice(&id.0);
-    Some(bytes)
+    Some(())
 }
 
 fn encoded_block(id: BlockId, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -1764,20 +2150,21 @@ fn encoded_block(id: BlockId, payload: &[u8]) -> io::Result<Vec<u8>> {
             "block exceeds 4 MiB",
         ));
     }
-    if let Some(compressed) = try_encode_v2_seekable_block(id, payload) {
-        return Ok(compressed);
+    let mut bytes = Vec::new();
+    if try_encode_v2_seekable_block(payload, &mut bytes).is_none() {
+        // Reuse the attempted v2 allocation on expansion or encoder error.
+        bytes.clear();
+        bytes.reserve_exact(HEADER_BYTES + payload.len() + FOOTER_BYTES);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
     }
-    let mut bytes = Vec::with_capacity(HEADER_BYTES + payload.len() + FOOTER_BYTES);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(payload);
     let crc = crc32c::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes.extend_from_slice(&id.0);
     Ok(bytes)
 }
-
 /// Staged-payload snapshot for checkpoint materialization: every staged
 /// payload paired with its block ID, plus the fsync-only recovery marks.
 type PendingCheckpointSnapshot = (Vec<(BlockId, Arc<Vec<u8>>)>, Vec<BlockId>);
@@ -1900,6 +2287,7 @@ impl BlockStore {
             cache: RwLock::new(BlockPayloadCache::new(DEFAULT_BLOCK_CACHE_BYTES)),
             payload_segments: Some(payload_segments),
             read_hints: RwLock::new(read_hints),
+            recovery_witness: RwLock::new(None),
             payload_manifest: RwLock::new(None),
             history_payloads: RwLock::new(None),
             history_source_handles: Mutex::new(HistorySourceHandles::default()),
@@ -1913,8 +2301,9 @@ impl BlockStore {
             next_payload_catalog_publication: AtomicU64::new(0),
             installed_payload_catalog_publication: AtomicU64::new(0),
             catalog_locations: RwLock::new(None),
-            retired_catalog_locations: Mutex::new(None),
+            catalog_location_wake: Mutex::new(None),
             pending: Mutex::new(PendingBlocks::default()),
+            pending_count: AtomicUsize::new(0),
             background_pack: Mutex::new(BackgroundPackSlots::default()),
             background_pack_signal: Condvar::new(),
             background_pack_revision: AtomicU64::new(0),
@@ -1925,12 +2314,16 @@ impl BlockStore {
             bytes_written: AtomicU64::new(0),
             blocks_staged: AtomicU64::new(0),
             bytes_staged: AtomicU64::new(0),
+            loose_mutation_generation: AtomicU64::new(0),
+            online_gc_change_signal: Mutex::new(None),
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
-            unpublished_shards: [const { AtomicBool::new(false) }; 256],
+            external_protected_segments: Mutex::new(BTreeSet::new()),
+            inherited_shards_published: Mutex::new(true),
+            unpublished_shards: [const { Mutex::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
-            published_overflow_leaves: Mutex::new(HashSet::new()),
+            published_overflow: Mutex::new(PublishedOverflow::default()),
             unbarriered_overflow_leaves: [const { Mutex::new(UnbarrieredLeaves::new()) }; 256],
             store_format,
         })
@@ -1950,21 +2343,15 @@ impl BlockStore {
         // open + one 1024-byte read, never walking cold shards or segments),
         // and fall back to scanning loose block headers only for legacy
         // unmarked stores created before `store-format.v1`.
-        let loaded_format =
-            crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
-        match &loaded_format {
-            Some(manifest) => {
-                manifest.validate_loose_block_version(data_dir, supported_block_version())?;
-            }
-            None => {
-                scan_loose_block_headers(data_dir, vfs.as_ref(), supported_block_version())?;
-            }
+        let loaded_format = crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
+        if let Some(manifest) = &loaded_format {
+            manifest.validate_loose_block_version(data_dir, supported_block_version())?;
         }
         let store_format = crate::store_format::StoreFormatTracker::from_loaded(
             data_dir,
             Arc::clone(&vfs),
             loaded_format.clone(),
-        );
+        )?;
         let payload_segments = match vfs.metadata(&data_dir.join("payload-segments")) {
             Ok(FileKind::Directory) => Some(PayloadSegmentStore::open_with_vfs_and_format(
                 data_dir,
@@ -1976,6 +2363,10 @@ impl BlockStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
+        if loaded_format.is_none() && payload_segments.is_none() {
+            // An embedded segment store publishes the shared scan itself.
+            store_format.persist_initial_if_absent();
+        }
         let read_hints = crate::payload_hints::PayloadHints::load(
             data_dir,
             vfs.as_ref(),
@@ -1983,6 +2374,7 @@ impl BlockStore {
                 .as_ref()
                 .map_or(0, |store| store.routing_budget_bytes()),
         );
+        let recovery_witness = crate::recovery_witness::load(data_dir, vfs.as_ref());
         let overflowed_shards =
             overflowed_shards(vfs.as_ref(), &data_dir.join(OVERFLOW_DIRECTORY))?;
         Ok(Self {
@@ -1991,6 +2383,7 @@ impl BlockStore {
             cache: RwLock::new(BlockPayloadCache::new(DEFAULT_BLOCK_CACHE_BYTES)),
             payload_segments,
             read_hints: RwLock::new(read_hints),
+            recovery_witness: RwLock::new(recovery_witness),
             payload_manifest: RwLock::new(None),
             history_payloads: RwLock::new(None),
             history_source_handles: Mutex::new(HistorySourceHandles::default()),
@@ -2004,8 +2397,9 @@ impl BlockStore {
             next_payload_catalog_publication: AtomicU64::new(0),
             installed_payload_catalog_publication: AtomicU64::new(0),
             catalog_locations: RwLock::new(None),
-            retired_catalog_locations: Mutex::new(None),
+            catalog_location_wake: Mutex::new(None),
             pending: Mutex::new(PendingBlocks::default()),
+            pending_count: AtomicUsize::new(0),
             background_pack: Mutex::new(BackgroundPackSlots::default()),
             background_pack_signal: Condvar::new(),
             background_pack_revision: AtomicU64::new(0),
@@ -2016,12 +2410,16 @@ impl BlockStore {
             bytes_written: AtomicU64::new(0),
             blocks_staged: AtomicU64::new(0),
             bytes_staged: AtomicU64::new(0),
+            loose_mutation_generation: AtomicU64::new(0),
+            online_gc_change_signal: Mutex::new(None),
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
-            unpublished_shards: [const { AtomicBool::new(false) }; 256],
+            external_protected_segments: Mutex::new(BTreeSet::new()),
+            inherited_shards_published: Mutex::new(false),
+            unpublished_shards: [const { Mutex::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
-            published_overflow_leaves: Mutex::new(HashSet::new()),
+            published_overflow: Mutex::new(PublishedOverflow::default()),
             unbarriered_overflow_leaves: [const { Mutex::new(UnbarrieredLeaves::new()) }; 256],
             store_format,
         })
@@ -2094,10 +2492,15 @@ impl BlockStore {
     /// encoded length and the directory its rename named, which the caller
     /// barriers: the shard directory (the caller ensured it), or, once that
     /// refused a name, the shard's overflow leaf.
-    fn write_loose_placed(&self, id: BlockId, payload: &[u8]) -> io::Result<(u64, PathBuf)> {
+    fn write_loose_placed(
+        &self,
+        id: BlockId,
+        payload: &[u8],
+        root_published: Option<&Mutex<bool>>,
+    ) -> io::Result<(u64, PathBuf)> {
         if !self.shard_overflowed(id.0[0]) {
             let directory = self.shard_directory(id);
-            match self.write_loose_synced(id, payload, &directory, &self.path(id)) {
+            match self.write_loose_synced(id, payload, &directory, &self.path(id), root_published) {
                 Ok(encoded_len) => return Ok((encoded_len, directory)),
                 Err(LooseWriteFailure::Failed(error)) => return Err(error),
                 Err(LooseWriteFailure::NameRefused(error)) => {
@@ -2107,7 +2510,7 @@ impl BlockStore {
         }
         let leaf = self.ensure_overflow_leaf(id)?;
         let encoded_len = self
-            .write_loose_synced(id, payload, &leaf, &self.overflow_path(id))
+            .write_loose_synced(id, payload, &leaf, &self.overflow_path(id), root_published)
             .map_err(LooseWriteFailure::into_error)?;
         Ok((encoded_len, leaf))
     }
@@ -2124,6 +2527,7 @@ impl BlockStore {
         self.publish_overflow_directory(&self.overflow_root, data_dir)?;
         let shard_overflow = self.overflow_root.join(format!("{shard:02x}"));
         self.publish_overflow_directory(&shard_overflow, &self.overflow_root)?;
+        self.overflow_publication()?.inherited_shards = true;
         if !self.overflowed_shards[usize::from(shard)].swap(true, Ordering::AcqRel) {
             crate::engine_log::warn(
                 "block_store",
@@ -2153,21 +2557,26 @@ impl BlockStore {
         sync_directory_barrier(self.vfs.as_ref(), parent)
     }
 
+    fn overflow_publication(&self) -> io::Result<std::sync::MutexGuard<'_, PublishedOverflow>> {
+        self.published_overflow
+            .lock()
+            .map_err(|_| io::Error::other("block overflow publication lock poisoned"))
+    }
+
     fn ensure_overflow_leaf(&self, id: BlockId) -> io::Result<PathBuf> {
         let leaf = self.overflow_leaf(id);
         let key = u16::from_be_bytes([id.0[0], id.0[1]]);
-        let published = |leaves: &Mutex<HashSet<u16>>| {
-            leaves
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&key)
-        };
-        if !published(&self.published_overflow_leaves) {
+        let mut published = self.overflow_publication()?;
+        if !published.inherited_shards {
+            // A failed first overflow can leave <xx> visible on reopen.
+            // Publish its name before a leaf can depend on that directory.
+            sync_directory_barrier(self.vfs.as_ref(), &self.overflow_root)?;
+            published.inherited_shards = true;
+        }
+        if !published.leaves.contains(&key) {
+            drop(published);
             self.publish_overflow_directory(&leaf, leaf.parent().expect("a leaf has its shard"))?;
-            self.published_overflow_leaves
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key);
+            self.overflow_publication()?.leaves.insert(key);
         }
         Ok(leaf)
     }
@@ -2210,27 +2619,55 @@ impl BlockStore {
 
     fn ensure_shard(&self, id: BlockId) -> io::Result<PathBuf> {
         let shard = self.shard_directory(id);
-        let unpublished = &self.unpublished_shards[usize::from(id.0[0])];
-        match self.vfs.create_dir(&shard) {
-            Ok(()) => unpublished.store(true, Ordering::Release),
+        let mut created = self.prepare_shard(id.0[0], &shard)?;
+        self.publish_shard_names(*created)?;
+        *created = false;
+        Ok(shard)
+    }
+
+    /// Return the creation mark under its lock. Keep it set on every error
+    /// until a root barrier has covered this name.
+    fn prepare_shard(&self, byte: u8, shard: &Path) -> io::Result<std::sync::MutexGuard<'_, bool>> {
+        let mut needs_barrier = self.unpublished_shards[usize::from(byte)]
+            .lock()
+            .map_err(|_| io::Error::other("block shard creation lock poisoned"))?;
+        match self.vfs.create_dir(shard) {
+            Ok(()) => *needs_barrier = true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if self.vfs.metadata(&shard)? != FileKind::Directory {
+                if self.vfs.metadata(shard)? != FileKind::Directory {
                     return Err(invalid_data("block shard is not a real directory"));
-                }
-                if !unpublished.load(Ordering::Acquire) {
-                    return Ok(shard);
                 }
             }
             Err(error) => return Err(error),
         }
-        // Only a failed barrier leaves the mark, so an existing shard keeps
-        // one history-independent operation sequence.
-        sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
-        unpublished.store(false, Ordering::Release);
-        Ok(shard)
+        Ok(needs_barrier)
     }
 
-    fn note_relink(&self, id: BlockId) {
+    fn inherited_shards(&self) -> io::Result<std::sync::MutexGuard<'_, bool>> {
+        self.inherited_shards_published
+            .lock()
+            .map_err(|_| io::Error::other("block root publication lock poisoned"))
+    }
+
+    fn publish_shard_names(&self, created: bool) -> io::Result<()> {
+        if created {
+            // One sync publishes every new shard in the batch as well as
+            // all names inherited at open.
+            sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
+            *self.inherited_shards()? = true;
+        } else {
+            // Only the first writer into a preexisting shard after reopen
+            // may need this sync. Other writers share its successful result.
+            let mut published = self.inherited_shards()?;
+            if !*published {
+                sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
+                *published = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note_relink(&self, id: BlockId) {
         let mut fence = self
             .relink_fence
             .lock()
@@ -2268,6 +2705,8 @@ impl BlockStore {
         let window = windows.next;
         windows.next += 1;
         windows.open.insert(window, seed.into_iter().collect());
+        drop(windows);
+        self.note_loose_mutation();
         window
     }
 
@@ -2277,6 +2716,118 @@ impl BlockStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .open
             .remove(&window);
+        self.note_loose_mutation();
+    }
+
+    pub(crate) fn set_online_gc_change_signal(
+        &self,
+        signal: crate::authority_gc_online::OnlineGcStateChangeSignal,
+    ) {
+        *self
+            .online_gc_change_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(signal);
+    }
+
+    pub(crate) fn notify_online_gc_state_changed(&self) {
+        let signal = self
+            .online_gc_change_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(signal) = signal {
+            signal.notify();
+        }
+    }
+
+    pub(crate) fn note_loose_mutation(&self) {
+        self.loose_mutation_generation
+            .fetch_add(1, Ordering::Release);
+        self.notify_online_gc_state_changed();
+    }
+
+    /// Updates `loose_mutation_generation` for GC's own maintenance writes and
+    /// unlinks without bumping the external user-mutation signal
+    /// (`state_change_generation`) or waking a quiescent collector.
+    pub(crate) fn note_loose_mutation_quiet(&self) {
+        self.loose_mutation_generation
+            .fetch_add(1, Ordering::Release);
+    }
+
+    /// O(1) in-memory fingerprint of loose-block and staging state for online
+    /// GC's persistent state-change gate.
+    pub(crate) fn loose_block_fingerprint(&self) -> u64 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tofu-db:online-gc:loose-fp:v1\0");
+        hasher.update(
+            &self
+                .loose_mutation_generation
+                .load(Ordering::Acquire)
+                .to_le_bytes(),
+        );
+        hasher.update(&self.blocks_written.load(Ordering::Acquire).to_le_bytes());
+        hasher.update(&self.blocks_staged.load(Ordering::Acquire).to_le_bytes());
+        hasher.update(&(self.pending_count.load(Ordering::Acquire) as u64).to_le_bytes());
+        let open_windows = self
+            .publication_windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .open
+            .len() as u64;
+        hasher.update(&open_windows.to_le_bytes());
+        let hash = hasher.finalize();
+        let digest = hash.as_bytes();
+        u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ])
+    }
+
+    /// O(1) in-memory fingerprint of the installed payload catalog, protected
+    /// segments, and parked segment retirements.
+    pub(crate) fn payload_manifest_fingerprint(&self) -> io::Result<([u8; 32], usize)> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tofu-db:online-gc:payload-fp:v1\0");
+        hasher.update(
+            &self
+                .installed_payload_catalog_publication
+                .load(Ordering::Acquire)
+                .to_le_bytes(),
+        );
+        let segments_len = {
+            let manifest = self
+                .payload_manifest
+                .read()
+                .map_err(|_| io::Error::other("payload manifest lock was poisoned"))?;
+            match manifest.as_ref() {
+                Some(manifest) => {
+                    hasher.update(&(manifest.segments.len() as u64).to_le_bytes());
+                    for seg in &manifest.segments {
+                        hasher.update(seg.segment_id.as_bytes());
+                        hasher.update(&seg.file_bytes.to_le_bytes());
+                    }
+                    manifest.segments.len()
+                }
+                None => {
+                    hasher.update(&0_u64.to_le_bytes());
+                    0
+                }
+            }
+        };
+        let mut protected = self.protected_segment_ids()?;
+        protected.sort_unstable();
+        protected.dedup();
+        hasher.update(&(protected.len() as u64).to_le_bytes());
+        for seg_id in protected {
+            hasher.update(seg_id.as_bytes());
+        }
+        Ok((*hasher.finalize().as_bytes(), segments_len))
+    }
+
+    pub(crate) fn has_parked_segment_retirements(&self) -> bool {
+        self.payload_segments
+            .as_ref()
+            .and_then(|store| store.deferred_retirement_ids().ok())
+            .is_some_and(|ids| !ids.is_empty())
     }
 
     /// Every block an open publication window holds, for one online-GC
@@ -2292,13 +2843,13 @@ impl BlockStore {
         ids
     }
 
-    fn note_publication_window_write(&self, id: BlockId) {
+    fn note_publication_window_writes(&self, blocks: impl Iterator<Item = BlockId> + Clone) {
         let mut windows = self
             .publication_windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for ids in windows.open.values_mut() {
-            ids.insert(id);
+            ids.extend(blocks.clone());
         }
     }
 
@@ -2340,13 +2891,24 @@ impl BlockStore {
     }
 
     pub fn put(&self, payload: &[u8]) -> io::Result<BlockId> {
-        let id = BlockId::for_payload(payload);
+        self.put_with_id(BlockId::for_payload(payload), payload)
+    }
+
+    /// `put` with identity the caller already computed from these exact
+    /// immutable bytes (batch preparation); the durable probe and loose
+    /// publication verify content exactly as `put` does.
+    pub(crate) fn put_with_id(&self, id: BlockId, payload: &[u8]) -> io::Result<BlockId> {
         match self.get(id) {
             Ok(existing) => {
                 if existing != payload {
                     return Err(invalid_data("content-addressed block collision"));
                 }
                 self.note_relink(id);
+                // A legacy loose file may never have been fsynced; this
+                // dedupe path references it without writing, so stage the
+                // pending-sync mark (a no-op for catalogued blocks) before
+                // any checkpoint can retire the referencing WAL records.
+                self.stage_pending_sync(id)?;
                 return Ok(id);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -2390,7 +2952,7 @@ impl BlockStore {
         id: BlockId,
         payload: &[u8],
     ) -> io::Result<bool> {
-        let written = self.write_loose_placed(id, payload);
+        let written = self.write_loose_placed(id, payload, None);
         if self.shard_overflowed(id.0[0]) {
             // This rename, or the racing copy's that won it, waits for the
             // shard's next barrier, which must cover the overflow leaf.
@@ -2408,6 +2970,7 @@ impl BlockStore {
         };
         self.blocks_written.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
+        self.note_loose_mutation();
         Ok(true)
     }
 
@@ -2428,9 +2991,65 @@ impl BlockStore {
     /// segment. CONTROL catalog roots use this to avoid a lookup bootstrap
     /// cycle during reopen.
     pub(crate) fn put_loose(&self, payload: &[u8]) -> io::Result<BlockId> {
-        let id = BlockId::for_payload(payload);
+        self.put_loose_with_gc_notify(payload, true)
+    }
+
+    /// Publish physical loose copies, including blocks that already exist in
+    /// a segment. Register the entire set before any worker can rename a file.
+    /// On failure all pending copies stay available. A retry verifies any
+    /// surviving names and repeats their directory barriers.
+    pub(crate) fn put_loose_batch(&self, inputs: &[PreparedBlockPayload]) -> io::Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        // Capture binds length and hash to the same immutable allocation
+        // used by all shard workers. Existing files still need verification.
+        let mut unique = BTreeMap::new();
+        for input in inputs {
+            if unique
+                .insert(input.id, &input.bytes)
+                .is_some_and(|prior| prior != &input.bytes)
+            {
+                return Err(invalid_data("content-addressed block collision"));
+            }
+        }
+        self.note_publication_window_writes(unique.keys().copied());
+        let sync_only = {
+            let pending = self
+                .pending
+                .lock()
+                .map_err(|_| io::Error::other("pending block set poisoned"))?;
+            unique
+                .keys()
+                .copied()
+                .filter(|id| pending.sync_only.contains(id))
+                .collect()
+        };
+        self.publish_loose_selection(
+            unique
+                .into_iter()
+                .map(|(id, payload)| (id, Arc::clone(payload))),
+            sync_only,
+            None,
+            true,
+        )
+    }
+
+    pub(crate) fn put_loose_with_gc_notify(
+        &self,
+        payload: &[u8],
+        notify_gc: bool,
+    ) -> io::Result<BlockId> {
+        self.publish_loose(BlockId::for_payload(payload), payload, notify_gc)
+    }
+
+    pub(crate) fn put_prepared_loose(&self, payload: &PreparedBlockPayload) -> io::Result<BlockId> {
+        self.publish_loose(payload.id, &payload.bytes, true)
+    }
+
+    fn publish_loose(&self, id: BlockId, payload: &[u8], notify_gc: bool) -> io::Result<BlockId> {
         // Before the file can appear, so no scan lists an unregistered one.
-        self.note_publication_window_write(id);
+        self.note_publication_window_writes(std::iter::once(id));
         match self.loose_metadata(id)? {
             // An online-GC hold may unlink a redundant copy between the stat
             // and the open of a writer off the mutex: publish it again.
@@ -2440,12 +3059,32 @@ impl BlockStore {
                     if existing? != payload {
                         return Err(invalid_data("content-addressed block collision"));
                     }
-                    self.pending
+                    // The rename can outlive a failed directory barrier, even
+                    // across reopen. The temp file was synced before rename,
+                    // except for legacy copies carrying a recovery sync mark.
+                    let sync_file = self
+                        .pending
                         .lock()
                         .map_err(|_| io::Error::other("pending block set poisoned"))?
-                        .remove(id);
-                    self.note_relink(id);
-                    return Ok(id);
+                        .sync_only
+                        .contains(&id);
+                    if !sync_file || self.sync_loose_file(&destination)? {
+                        sync_directory_barrier(
+                            self.vfs.as_ref(),
+                            destination
+                                .parent()
+                                .expect("a loose file has its directory"),
+                        )?;
+                        let mut pending = self
+                            .pending
+                            .lock()
+                            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+                        pending.remove(id);
+                        self.sync_pending_count(&pending);
+                        drop(pending);
+                        self.note_relink(id);
+                        return Ok(id);
+                    }
                 }
             },
             Some((_, FileKind::Directory)) => {
@@ -2456,14 +3095,23 @@ impl BlockStore {
         if !self.shard_overflowed(id.0[0]) {
             self.ensure_shard(id)?;
         }
-        let (encoded_len, directory) = self.write_loose_placed(id, payload)?;
+        let (encoded_len, directory) = self.write_loose_placed(id, payload, None)?;
         sync_directory_barrier(self.vfs.as_ref(), &directory)?;
         self.blocks_written.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
-        self.pending
-            .lock()
-            .map_err(|_| io::Error::other("pending block set poisoned"))?
-            .remove(id);
+        if notify_gc {
+            self.note_loose_mutation();
+        } else {
+            self.note_loose_mutation_quiet();
+        }
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| io::Error::other("pending block set poisoned"))?;
+            pending.remove(id);
+            self.sync_pending_count(&pending);
+        }
         Ok(id)
     }
 
@@ -2492,6 +3140,19 @@ impl BlockStore {
         self.put_deferred_content(Cow::Borrowed(payload), false)
     }
 
+    /// `put_deferred` with identity the caller already computed from these
+    /// exact immutable bytes; staging and dedupe probes are unchanged.
+    pub(crate) fn put_deferred_with_id(
+        &self,
+        id: BlockId,
+        payload: &[u8],
+    ) -> io::Result<(BlockId, bool)> {
+        self.put_deferred_input(
+            DeferredBlockInput::Identified(id, Cow::Borrowed(payload)),
+            true,
+        )
+    }
+
     pub(crate) fn put_deferred_prepared(
         &self,
         payload: &PreparedBlockPayload,
@@ -2514,7 +3175,7 @@ impl BlockStore {
     ) -> io::Result<(BlockId, bool)> {
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_PUT_DEFERRED);
         let id = payload.id();
-        {
+        if self.pending_count.load(Ordering::Acquire) != 0 {
             let pending = self
                 .pending
                 .lock()
@@ -2564,12 +3225,16 @@ impl BlockStore {
             // bloom filter would reference a block that may not exist.
             DedupeProbe::Missing => {}
         }
-        let stage_probe = std::time::Instant::now();
-        self.stage_pending_input(id, payload)?;
-        crate::fsync_stats::note_stage_elapsed(
-            crate::fsync_stats::STAGE_PUT_STAGE,
-            stage_probe.elapsed().as_nanos() as u64,
-        );
+        if crate::request_profile::enabled() {
+            let stage_probe = std::time::Instant::now();
+            self.stage_pending_input(id, payload)?;
+            crate::fsync_stats::note_stage_elapsed(
+                crate::fsync_stats::STAGE_PUT_STAGE,
+                stage_probe.elapsed().as_nanos() as u64,
+            );
+        } else {
+            self.stage_pending_input(id, payload)?;
+        }
         Ok((id, true))
     }
 
@@ -2644,8 +3309,13 @@ impl BlockStore {
     /// step publishes a complete replacement. The WAL record that supplied
     /// the payload is already durable, so nothing is lost if the process
     /// crashes before that checkpoint.
+    #[cfg(test)]
     pub(crate) fn restore_loose(&self, payload: &[u8]) -> io::Result<BlockId> {
         let id = BlockId::for_payload(payload);
+        self.restore_loose_with_id(id, payload)
+    }
+
+    fn restore_loose_with_id(&self, id: BlockId, payload: &[u8]) -> io::Result<BlockId> {
         self.stage_pending_payload(id, Cow::Borrowed(payload))?;
         Ok(id)
     }
@@ -2654,6 +3324,7 @@ impl BlockStore {
     /// copy on every reopen. Only catalogued segments are probed; loose-file
     /// misses still stage directly from WAL, avoiding per-block loose I/O.
     /// Membership filters alone never authorize dropping the recovery copy.
+    #[cfg(test)]
     pub(crate) fn restore_carried(&self, payload: &[u8]) -> io::Result<BlockId> {
         let id = BlockId::for_payload(payload);
         match self.get_from_history(id) {
@@ -2667,6 +3338,10 @@ impl BlockStore {
                 ) => {}
             Err(error) => return Err(error),
         }
+        self.restore_carried_packed_or_loose(id, payload)
+    }
+
+    fn restore_carried_packed_or_loose(&self, id: BlockId, payload: &[u8]) -> io::Result<BlockId> {
         if self.packed_filter_may_contain(id)? {
             match self.get_from_payload_segments(id) {
                 Ok(Some(existing)) => {
@@ -2684,7 +3359,7 @@ impl BlockStore {
                 Err(error) => return Err(error),
             }
         }
-        self.restore_loose(payload)
+        self.restore_loose_with_id(id, payload)
     }
 
     fn payload_catalog_snapshot(&self) -> io::Result<(Option<PayloadManifest>, u64)> {
@@ -2713,8 +3388,11 @@ impl BlockStore {
         should_stop: &dyn Fn() -> bool,
     ) -> io::Result<CarriedRecoveryLookup> {
         let mut lookup = CarriedRecoveryLookup {
+            loose: None,
+            hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: true,
+            witnessed: false,
             history: None,
         };
         // One pass over every catalogued index builds the catalog location
@@ -2767,11 +3445,83 @@ impl BlockStore {
         Ok(lookup)
     }
 
+    /// Whether the persisted recovery witness names `manifest_block_id`:
+    /// CONTROL's current payload manifest is exactly the catalog the last
+    /// publication witnessed (recovery_witness.rs).
+    pub(crate) fn recovery_witness_matches(
+        &self,
+        manifest_block_id: BlockId,
+        durable_sequence: u64,
+    ) -> bool {
+        self.recovery_witness
+            .read()
+            .map(|witness| {
+                witness.as_ref().is_some_and(|witness| {
+                    witness.manifest_block_id == manifest_block_id
+                        // A witness claiming to cover sequences beyond the
+                        // durable WAL head is torn or stale relative to the
+                        // recovered log: fail closed to the full scan.
+                        && witness.covered_sequence <= durable_sequence
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Records the recovery witness for a catalog publication that is
+    /// already durable in both CONTROL slots. Best-effort by contract: a
+    /// failed save leaves the previous witness (or none), and the next
+    /// open falls back to the full catalog scan.
+    pub(crate) fn record_recovery_witness(
+        &self,
+        manifest_block_id: BlockId,
+        covered_sequence: u64,
+    ) -> io::Result<()> {
+        let witness = crate::recovery_witness::RecoveryWitness {
+            manifest_block_id,
+            covered_sequence,
+        };
+        let authority = self.root.parent().unwrap_or(&self.root).to_path_buf();
+        crate::recovery_witness::save(&authority, self.vfs.as_ref(), witness)?;
+        *self
+            .recovery_witness
+            .write()
+            .map_err(|_| io::Error::other("recovery witness lock poisoned"))? = Some(witness);
+        Ok(())
+    }
+
+    /// Witness-hit recovery preparation: no catalog pass at all. Carried
+    /// payloads still restage from their WAL copies during replay, and
+    /// identifier-only references trust the witness for existence; every
+    /// actual byte read keeps its ordinary verified path.
+    pub(crate) fn prepare_witnessed_carried_recovery(
+        &self,
+        ids: BTreeSet<BlockId>,
+    ) -> CarriedRecoveryLookup {
+        CarriedRecoveryLookup {
+            loose: None,
+            hash_input: Vec::new(),
+            locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
+            complete: false,
+            witnessed: true,
+            history: None,
+        }
+    }
+
     /// The history root is installed after packed-reference preparation.
     /// Bind this volatile lookup to that exact catalog for this exclusive open.
     pub(crate) fn prepare_history_recovery_until(
         &self,
         lookup: &mut CarriedRecoveryLookup,
+        should_stop: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        let ids: Vec<BlockId> = lookup.locations.keys().copied().collect();
+        self.prepare_history_recovery_for_ids_until(lookup, ids.into_iter(), should_stop)
+    }
+
+    pub(crate) fn prepare_history_recovery_for_ids_until(
+        &self,
+        lookup: &mut CarriedRecoveryLookup,
+        ids: impl Iterator<Item = BlockId>,
         should_stop: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         let catalog = self
@@ -2781,11 +3531,7 @@ impl BlockStore {
             .clone();
         lookup.history = match catalog {
             Some(catalog) => {
-                let prepared = catalog.prepare_recovery_lookup(
-                    self,
-                    lookup.locations.keys().copied(),
-                    should_stop,
-                )?;
+                let prepared = catalog.prepare_recovery_lookup(self, ids, should_stop)?;
                 Some((catalog, prepared))
             }
             None => None,
@@ -2798,7 +3544,13 @@ impl BlockStore {
         payload: &[u8],
         lookup: &mut CarriedRecoveryLookup,
     ) -> io::Result<BlockId> {
-        let id = BlockId::for_payload(payload);
+        let id = lookup.carried_id(payload);
+        if let Some(loose) = &mut lookup.loose {
+            // Compute the content ID even for repeats. The caller compares
+            // it to this slot's authenticated reference before admission.
+            loose.stage(id, payload);
+            return Ok(id);
+        }
         // This proof is scoped to the exclusive open and to content bytes,
         // including verified historical copies. Check it before consulting
         // history: that lookup can read cold routing pages and source files.
@@ -2809,7 +3561,7 @@ impl BlockStore {
         {
             return Ok(id);
         }
-        match self.get_from_history_with_lookup(id, Some(lookup)) {
+        match self.get_from_history_with_lookup(id, HistoryRead::Recovery(lookup)) {
             Ok(Some(existing)) if existing == payload => {
                 if let Some((_, verified)) = lookup.locations.get_mut(&id) {
                     *verified = true;
@@ -2826,7 +3578,7 @@ impl BlockStore {
             Err(error) => return Err(error),
         }
         let Some((location, verified)) = lookup.locations.get_mut(&id) else {
-            return self.restore_carried(payload);
+            return self.restore_carried_packed_or_loose(id, payload);
         };
         if let Some((reference, position)) = *location {
             match self.read_recovery_location(id, &reference, position) {
@@ -2845,12 +3597,12 @@ impl BlockStore {
                     ) => {}
                 Err(error) => return Err(error),
             }
-        } else if !lookup.complete {
-            let restored = self.restore_carried(payload)?;
+        } else if !lookup.complete && !lookup.witnessed {
+            let restored = self.restore_carried_packed_or_loose(id, payload)?;
             *verified = true;
             return Ok(restored);
         }
-        let restored = self.restore_loose(payload)?;
+        let restored = self.restore_loose_with_id(id, payload)?;
         *verified = true;
         Ok(restored)
     }
@@ -2914,7 +3666,7 @@ impl BlockStore {
         {
             return Ok((*payload).clone());
         }
-        let payload = self.get_uncached_with_history_lookup(id, Some(lookup))?;
+        let payload = self.get_uncached(id, HistoryRead::Recovery(lookup))?;
         self.cache
             .write()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
@@ -2922,8 +3674,107 @@ impl BlockStore {
         Ok(payload)
     }
 
+    pub(crate) fn verify_wal_reference(
+        &self,
+        id: BlockId,
+        lookup: &mut CarriedRecoveryLookup,
+    ) -> io::Result<()> {
+        // Includes a root carried in an earlier slot of the same record.
+        // Its content was already verified; there is no need to clone it.
+        if lookup
+            .loose
+            .as_ref()
+            .is_some_and(|loose| loose.pending.staged_order.contains_key(&id))
+        {
+            return Ok(());
+        }
+        self.get_for_recovery(id, lookup)?;
+        if let Some(loose) = &mut lookup.loose {
+            loose.loose_files.push(id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_recovery_references(
+        &self,
+        ids: &[BlockId],
+        root: Option<BlockId>,
+        lookup: &mut CarriedRecoveryLookup,
+    ) -> io::Result<()> {
+        if let Some(loose) = &mut lookup.loose {
+            loose.admit();
+            return Ok(());
+        }
+        for id in root.into_iter().chain(ids.iter().copied()) {
+            self.stage_pending_sync_for_recovery(id, lookup)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recovery_stage_sequence(&self) -> io::Result<u64> {
+        Ok(self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?
+            .next_stage_seq)
+    }
+
+    /// Catalogued replay can also stage carried bytes when an indexed copy
+    /// is absent. The opener is exclusive and staging is append-only. A
+    /// rejected record has no sync marks yet and its missing root (if any)
+    /// cannot itself have carried bytes, so only its ordinary slots can undo
+    /// insertions. A repeated slot or an earlier staged ID is left intact.
+    pub(crate) fn discard_recovery_record(&self, before: u64, ids: &[BlockId]) -> io::Result<()> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+        let mut bytes = 0;
+        let count = pending.next_stage_seq - before;
+        for id in ids {
+            if pending
+                .staged_order
+                .get(id)
+                .is_some_and(|seq| *seq > before)
+            {
+                bytes += pending.undo_replay_insert(*id);
+            }
+        }
+        debug_assert_eq!(pending.next_stage_seq, before);
+        self.sync_pending_count(&pending);
+        self.blocks_staged.fetch_sub(count, Ordering::Relaxed);
+        self.bytes_staged.fetch_sub(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn finish_carried_recovery(&self, lookup: CarriedRecoveryLookup) -> io::Result<()> {
+        let Some(loose) = lookup.loose else {
+            return Ok(());
+        };
+        let admitted = loose.into_admitted();
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+        debug_assert_eq!(pending.payload_count(), 0);
+        debug_assert!(pending.sync_only.is_empty());
+        let count = admitted.payloads.len() as u64;
+        let bytes = admitted.staged_bytes + count * (HEADER_BYTES + FOOTER_BYTES) as u64;
+        *pending = admitted;
+        self.sync_pending_count(&pending);
+        self.blocks_staged.fetch_add(count, Ordering::Relaxed);
+        self.bytes_staged.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn stage_pending_payload(&self, id: BlockId, payload: Cow<'_, [u8]>) -> io::Result<()> {
         self.stage_pending_input(id, DeferredBlockInput::Bytes(payload))
+    }
+
+    #[inline]
+    fn sync_pending_count(&self, pending: &PendingBlocks) {
+        self.pending_count
+            .store(pending.payload_count(), Ordering::Release);
     }
 
     fn stage_pending_input(&self, id: BlockId, payload: DeferredBlockInput<'_>) -> io::Result<()> {
@@ -2939,7 +3790,8 @@ impl BlockStore {
             return Ok(());
         }
         let payload_len = payload.len();
-        if pending.insert_staged(id, payload.into_shared()) {
+        if pending.insert_staged(id, payload) {
+            self.sync_pending_count(&pending);
             self.blocks_staged.fetch_add(1, Ordering::Relaxed);
             self.bytes_staged.fetch_add(
                 (HEADER_BYTES + payload_len + FOOTER_BYTES) as u64,
@@ -2993,6 +3845,13 @@ impl BlockStore {
                 }
             }
         }
+        if lookup.witnessed_present(id) {
+            // On a witnessed reopen, identifier-only refs are intentionally
+            // omitted from history recovery preparation to avoid opening cold
+            // routing pages; mark loose sync directly (missing loose files are
+            // skipped during checkpoint flush).
+            return self.stage_pending_loose_sync(id);
+        }
         self.stage_pending_sync(id)
     }
 
@@ -3028,6 +3887,9 @@ impl BlockStore {
         &self,
         id: BlockId,
     ) -> io::Result<Option<Arc<Vec<u8>>>> {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
         let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_PENDING_WAIT,
         );
@@ -3131,6 +3993,7 @@ impl BlockStore {
             ));
         }
         pending.rotation_draining = std::mem::take(&mut pending.payloads);
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
@@ -3144,6 +4007,7 @@ impl BlockStore {
         for (id, payload) in std::mem::take(&mut pending.rotation_draining) {
             pending.payloads.entry(id).or_insert(payload);
         }
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
@@ -3178,8 +4042,7 @@ impl BlockStore {
                     !background
                         .active
                         .as_ref()
-                        .and_then(BackgroundPack::ids)
-                        .is_some_and(|ids| ids.contains(id))
+                        .is_some_and(|pack| pack.contains_id(id))
                 })
                 .map(|(id, payload)| (*id, Arc::clone(payload)))
                 .collect(),
@@ -3241,18 +4104,36 @@ impl BlockStore {
             .map_err(|_| io::Error::other("pending block set poisoned"))?;
         let mut ids = Vec::new();
         let mut bytes = 0_u64;
-        let mut stopped_on_byte_cap = false;
-        // The covered rotation generation drains first; ordinary staged
-        // blocks follow only when no drain generation owns the batch.
-        for (id, payload) in pending
+        let mut stopped_on_cap = false;
+        // The covered rotation generation drains first; within each tier,
+        // sort by staging sequence ascending (temporal locality) rather than
+        // random cryptographic BlockId order so cold settled turns pack
+        // together and ephemeral bursts reclaim cleanly as whole segments.
+        let mut draining: Vec<(u64, BlockId, u64)> = pending
             .rotation_draining
             .iter()
-            .chain(pending.payloads.iter())
-        {
-            if ids.len() >= crate::payload_segment::MAX_SEGMENT_BLOCKS {
-                break;
-            }
-            let len = payload.len() as u64;
+            .map(|(id, payload)| {
+                (
+                    pending.staged_order.get(id).copied().unwrap_or(0),
+                    *id,
+                    payload.len() as u64,
+                )
+            })
+            .collect();
+        draining.sort_unstable_by_key(|(seq, id, _)| (*seq, *id));
+        let mut live: Vec<(u64, BlockId, u64)> = pending
+            .payloads
+            .iter()
+            .map(|(id, payload)| {
+                (
+                    pending.staged_order.get(id).copied().unwrap_or(u64::MAX),
+                    *id,
+                    payload.len() as u64,
+                )
+            })
+            .collect();
+        live.sort_unstable_by_key(|(seq, id, _)| (*seq, *id));
+        for (_, id, len) in draining.into_iter().chain(live) {
             if bytes + len > maximum_bytes {
                 if ids.is_empty() {
                     // A lone payload larger than the segment budget cannot
@@ -3262,13 +4143,19 @@ impl BlockStore {
                 // The batch is as full as the byte budget allows: that alone
                 // qualifies it, even below `minimum_bytes` — the minimum only
                 // filters out undersized *tail* batches.
-                stopped_on_byte_cap = true;
+                stopped_on_cap = true;
                 break;
             }
-            ids.push(*id);
+            ids.push(id);
             bytes += len;
+            if ids.len() >= crate::payload_segment::MAX_SEGMENT_BLOCKS {
+                // Reaching the per-segment block-count ceiling also produces a
+                // full segment even when tiny blocks sum below `minimum_bytes`.
+                stopped_on_cap = true;
+                break;
+            }
         }
-        if bytes < minimum_bytes && !stopped_on_byte_cap {
+        if bytes < minimum_bytes && !stopped_on_cap {
             return Ok(None);
         }
         let segment_id = next_id();
@@ -3285,10 +4172,25 @@ impl BlockStore {
     /// whose reservation the checkpoint drain already stole returns
     /// `Stale`: its payloads reached durable storage through the foreground,
     /// so its segment is redundant and must be discarded quietly.
+    #[cfg(test)]
     pub(crate) fn complete_background_pack(
         &self,
         segment_id: Uuid,
         reference: PayloadSegmentReference,
+    ) -> io::Result<BackgroundPackCompletion> {
+        self.complete_background_pack_with_dedup(segment_id, Some(reference), BTreeMap::new())
+    }
+
+    /// Records the durably created segment for foreground publication along
+    /// with staged blocks skipped because they were already verified in an
+    /// installed payload segment (`deduplicated`). When every reserved block
+    /// was already catalogued, `reference` is `None` and no segment file was
+    /// written.
+    pub(crate) fn complete_background_pack_with_dedup(
+        &self,
+        segment_id: Uuid,
+        reference: Option<PayloadSegmentReference>,
+        deduplicated: BTreeMap<BlockId, Uuid>,
     ) -> io::Result<BackgroundPackCompletion> {
         let mut background = self
             .background_pack
@@ -3299,8 +4201,34 @@ impl BlockStore {
                 segment_id: active,
                 ids,
             }) if *active == segment_id => {
-                let packed = ids.clone();
-                background.active = Some(BackgroundPack::Completed { reference, packed });
+                if deduplicated.keys().any(|id| !ids.contains(id)) {
+                    return Err(invalid_data(
+                        "background pack deduplicated block was not reserved",
+                    ));
+                }
+                let packed: BTreeSet<BlockId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !deduplicated.contains_key(id))
+                    .collect();
+                if reference.is_some() == packed.is_empty() {
+                    return Err(invalid_data(
+                        "background pack segment reference disagrees with packed blocks",
+                    ));
+                }
+                if let Some(reference) = reference {
+                    if reference.segment_id != segment_id {
+                        return Err(invalid_data(
+                            "background pack segment reference ID mismatch",
+                        ));
+                    }
+                }
+                background.active = Some(BackgroundPack::Completed {
+                    segment_id,
+                    reference,
+                    packed,
+                    deduplicated,
+                });
                 BackgroundPackCompletion::Published
             }
             _ if background.abandoned == Some(segment_id) => {
@@ -3361,24 +4289,33 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Hands the finished pack to the authority-locked publication path.
-    pub(crate) fn take_completed_background_pack(
+    /// Hands the finished pack (including any skipped catalogued duplicates)
+    /// to the authority-locked publication path.
+    pub(crate) fn take_completed_background_pack_with_dedup(
         &self,
-    ) -> io::Result<Option<BackgroundPackHandoff<'_>>> {
+    ) -> io::Result<Option<(CompletedBackgroundPack, BackgroundPackPublication<'_>)>> {
         let mut background = self
             .background_pack
             .lock()
             .map_err(|_| io::Error::other("background pack state poisoned"))?;
         match background.active.take() {
-            Some(BackgroundPack::Completed { reference, packed }) => {
-                let segment_id = reference.segment_id;
+            Some(BackgroundPack::Completed {
+                segment_id,
+                reference,
+                packed,
+                deduplicated,
+            }) => {
                 background.active = Some(BackgroundPack::Publishing {
                     segment_id,
                     merge_id: None,
                 });
                 Ok(Some((
-                    reference,
-                    packed,
+                    CompletedBackgroundPack {
+                        segment_id,
+                        reference,
+                        packed,
+                        deduplicated,
+                    },
                     BackgroundPackPublication {
                         store: self,
                         segment_id,
@@ -3392,17 +4329,46 @@ impl BlockStore {
         }
     }
 
+    /// Hands the finished pack to the authority-locked publication path.
+    #[cfg(test)]
+    pub(crate) fn take_completed_background_pack(
+        &self,
+    ) -> io::Result<Option<BackgroundPackHandoff<'_>>> {
+        let Some((completed, publication)) = self.take_completed_background_pack_with_dedup()?
+        else {
+            return Ok(None);
+        };
+        match completed.reference {
+            Some(reference) => Ok(Some((reference, completed.packed, publication))),
+            None => Ok(None),
+        }
+    }
+
     /// Reclaims only a completed pack that no publisher has taken. The worker
     /// calls this before releasing its registration on exit. The same handoff
     /// guard excludes concurrent publication; staged/WAL source bytes remain.
     pub(crate) fn discard_completed_background_pack(&self) -> io::Result<Option<u64>> {
-        let Some((reference, _packed, _publication)) = self.take_completed_background_pack()?
+        let Some((completed, _publication)) = self.take_completed_background_pack_with_dedup()?
         else {
             return Ok(None);
         };
-        self.payload_segment_store()?
-            .remove_segment(reference.segment_id)
-            .map(Some)
+        match completed.reference {
+            Some(reference) => self
+                .payload_segment_store()?
+                .remove_segment(reference.segment_id)
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// An embedded checkpoint needs exclusive ownership through publication.
+    pub(crate) fn background_pack_active(&self) -> io::Result<bool> {
+        Ok(self
+            .background_pack
+            .lock()
+            .map_err(|_| io::Error::other("background pack state poisoned"))?
+            .active
+            .is_some())
     }
 
     /// Test observation of a reservation still owned by an active create.
@@ -3419,6 +4385,46 @@ impl BlockStore {
 
     pub(crate) fn background_pack_revision(&self) -> u64 {
         self.background_pack_revision.load(Ordering::Acquire)
+    }
+
+    /// Whether a completed background pack is currently waiting for adoption.
+    pub(crate) fn has_completed_background_pack(&self) -> bool {
+        self.background_pack.lock().is_ok_and(|background| {
+            matches!(background.active, Some(BackgroundPack::Completed { .. }))
+        })
+    }
+
+    /// Registers an event-driven wakeup callback notified whenever a catalog
+    /// publication updates so catalog location derivation runs without idle polling.
+    pub(crate) fn set_catalog_location_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.catalog_location_wake.lock() {
+            *slot = wake;
+        }
+    }
+
+    /// Whether this store's online collector is inside an epoch. While true
+    /// maintenance coalesces catalog location derivation into one wake at
+    /// epoch end instead of deriving the whole table on every GC publication.
+    pub(crate) fn online_gc_epoch_active(&self) -> bool {
+        self.online_gc_change_signal
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|signal| signal.epoch_active()))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn notify_catalog_location_wake(&self) {
+        if self.online_gc_epoch_active() {
+            return;
+        }
+        let hook = self
+            .catalog_location_wake
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(wake) = hook {
+            wake();
+        }
     }
 
     /// Signals new history work or shutdown. The revision changes under the
@@ -3454,6 +4460,26 @@ impl BlockStore {
             .background_pack_signal
             .wait_timeout_while(background, timeout, |_| {
                 self.background_pack_revision() == observed
+            })
+            .map_err(|_| io::Error::other("background pack state poisoned"))?;
+        Ok(self.background_pack_revision() != observed)
+    }
+
+    /// Blocks event-driven until a background pack completes/changes or
+    /// `stopping` is set. Performs zero wakeups while idle.
+    pub(crate) fn wait_for_background_pack_change_until_stop(
+        &self,
+        observed: u64,
+        stopping: &AtomicBool,
+    ) -> io::Result<bool> {
+        let background = self
+            .background_pack
+            .lock()
+            .map_err(|_| io::Error::other("background pack state poisoned"))?;
+        let _background = self
+            .background_pack_signal
+            .wait_while(background, |_| {
+                !stopping.load(Ordering::Acquire) && self.background_pack_revision() == observed
             })
             .map_err(|_| io::Error::other("background pack state poisoned"))?;
         Ok(self.background_pack_revision() != observed)
@@ -3530,6 +4556,7 @@ impl BlockStore {
             .map_err(|_| io::Error::other("pending block set poisoned"))?;
         pending.retire_staged(ids);
         pending.sync_only.retain(|id| !ids.contains(id));
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
@@ -3588,19 +4615,153 @@ impl BlockStore {
                 .collect::<Vec<_>>()
         };
         self.flush_pending_selection(references, false, None)?;
+        self.cache_shared_payloads(&payloads)?;
+        Ok(())
+    }
+
+    /// Collects staged payloads and sync-only marks matching `references` so
+    /// an off-lock deferred spill can pack multi-block payloads into a single
+    /// `TDBSEG01` payload segment (DB-5 Route 2) without holding the authority
+    /// mutex.
+    pub(crate) fn collect_deferred_spill_payloads(
+        &self,
+        references: &BTreeSet<BlockId>,
+    ) -> io::Result<(Vec<(BlockId, Arc<Vec<u8>>)>, BTreeSet<BlockId>)> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+        let payloads = references
+            .iter()
+            .filter_map(|id| {
+                pending
+                    .payloads
+                    .get(id)
+                    .or_else(|| pending.rotation_draining.get(id))
+                    .map(|payload| (*id, Arc::clone(payload)))
+            })
+            .collect();
+        let sync_only = pending
+            .sync_only
+            .iter()
+            .copied()
+            .filter(|id| references.contains(id))
+            .collect();
+        Ok((payloads, sync_only))
+    }
+
+    /// Admits already-durable payloads into the shared block cache so replayed
+    /// commits hit cache, record relinks, and skip staging/carrying them.
+    pub(crate) fn cache_shared_payloads(
+        &self,
+        payloads: &[(BlockId, Arc<Vec<u8>>)],
+    ) -> io::Result<()> {
         let mut cache = self
             .cache
             .write()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?;
         for (id, payload) in payloads {
-            cache.insert_shared(id, payload);
+            cache.insert_shared(*id, Arc::clone(payload));
         }
         Ok(())
+    }
+
+    /// Packs `payloads` (>1 unique block) into bounded `TDBSEG01` payload
+    /// segment(s) completely off the authority mutex. Every created segment is
+    /// registered in `external_protected_segments` before creation so online GC
+    /// never sweeps it; dropping an unadopted batch defers segment retirement.
+    pub(crate) fn pack_payloads_into_segments(
+        self: &Arc<Self>,
+        mut payloads: Vec<(BlockId, Arc<Vec<u8>>)>,
+    ) -> io::Result<Option<PackedSegmentBatch>> {
+        if payloads.len() <= 1 {
+            return Ok(None);
+        }
+        let Ok(segment_store) = self.payload_segment_store() else {
+            return Ok(None);
+        };
+        payloads.sort_unstable_by_key(|(id, _)| *id);
+        payloads.dedup_by_key(|(id, _)| *id);
+        if payloads.len() <= 1 {
+            return Ok(None);
+        }
+        let mut lookup = HashMap::with_capacity(payloads.len());
+        for (id, bytes) in &payloads {
+            lookup.insert(*id, Arc::clone(bytes));
+        }
+        let mut batch = PackedSegmentBatch {
+            blocks: Arc::clone(self),
+            references: Vec::new(),
+            packed_ids: BTreeSet::new(),
+            payloads: Vec::new(),
+            segment_ids: Vec::new(),
+            adopted: false,
+        };
+        let mut chunk_ids: Vec<BlockId> = Vec::new();
+        let mut chunk_bytes = 0_u64;
+        let flush_chunk =
+            |batch: &mut PackedSegmentBatch, chunk_ids: &mut Vec<BlockId>| -> io::Result<()> {
+                if chunk_ids.is_empty() {
+                    return Ok(());
+                }
+                let ids = std::mem::take(chunk_ids);
+                let segment_id = Uuid::new_v4();
+                {
+                    let mut protected = self.external_protected_segments.lock().map_err(|_| {
+                        io::Error::other("external protected segments lock poisoned")
+                    })?;
+                    protected.insert(segment_id);
+                }
+                batch.segment_ids.push(segment_id);
+                let (reference, segment) =
+                    segment_store.create_verified(segment_id, ids.clone(), |block_id| {
+                        lookup.get(&block_id).cloned().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::NotFound, "missing spill block")
+                        })
+                    })?;
+                self.install_verified_payload_segment(&reference, segment)?;
+                batch.packed_ids.extend(ids);
+                batch.references.push(reference);
+                Ok(())
+            };
+        for (id, bytes) in &payloads {
+            let len = bytes.len() as u64;
+            if !chunk_ids.is_empty()
+                && (chunk_ids.len() >= MAX_SEGMENT_BLOCKS
+                    || chunk_bytes.saturating_add(len) > MAX_SEGMENT_PAYLOAD_BYTES)
+            {
+                flush_chunk(&mut batch, &mut chunk_ids)?;
+                chunk_bytes = 0;
+            }
+            chunk_ids.push(*id);
+            chunk_bytes = chunk_bytes.saturating_add(len);
+        }
+        flush_chunk(&mut batch, &mut chunk_ids)?;
+        batch.payloads = payloads;
+        Ok(Some(batch))
     }
 
     fn flush_pending_selection(
         &self,
         materialize: &BTreeSet<BlockId>,
+        include_all_sync_marks: bool,
+        stop: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        self.flush_pending_matching(|id| materialize.contains(id), include_all_sync_marks, stop)
+    }
+
+    /// Only the exclusive checkpoint caller can prove there is no concurrent
+    /// pack reservation. Avoid cloning the common case of fully covered pages.
+    pub(crate) fn flush_pending_outside_history(
+        &self,
+        indexed: &BTreeSet<BlockId>,
+    ) -> io::Result<()> {
+        self.flush_pending_matching(|id| !indexed.contains(id), true, None)
+    }
+
+    fn flush_pending_matching(
+        &self,
+        selected: impl Fn(&BlockId) -> bool,
         include_all_sync_marks: bool,
         stop: Option<&AtomicBool>,
     ) -> io::Result<()> {
@@ -3614,40 +4775,49 @@ impl BlockStore {
                     .payloads
                     .iter()
                     .chain(pending.rotation_draining.iter())
-                    .filter(|(id, _)| materialize.contains(*id))
+                    .filter(|(id, _)| selected(id))
                     .map(|(id, payload)| (*id, Arc::clone(payload)))
                     .collect::<Vec<_>>(),
                 pending
                     .sync_only
                     .iter()
                     .copied()
-                    .filter(|id| include_all_sync_marks || materialize.contains(id))
+                    .filter(|id| include_all_sync_marks || selected(id))
                     .collect::<Vec<_>>(),
             )
         };
         if payloads.is_empty() && sync_only.is_empty() {
             return Ok(());
         }
+        self.publish_loose_selection(payloads, sync_only, stop, false)
+    }
+
+    fn publish_loose_selection(
+        &self,
+        payloads: impl IntoIterator<Item = (BlockId, Arc<Vec<u8>>)>,
+        sync_only: Vec<BlockId>,
+        stop: Option<&AtomicBool>,
+        notify_gc: bool,
+    ) -> io::Result<()> {
         let mut shards: BTreeMap<PathBuf, LooseShardBatch> = BTreeMap::new();
         let mut materialized = BTreeSet::new();
         for (id, payload) in payloads {
             if materialized.insert(id) {
-                shards
-                    .entry(self.shard_directory(id))
-                    .or_default()
-                    .payloads
-                    .push((id, payload));
+                let shard = shards.entry(self.shard_directory(id)).or_default();
+                shard.notify_gc = notify_gc;
+                shard.payloads.push((id, payload));
             }
         }
-        let mut flushed = materialized.clone();
-        for id in sync_only {
-            if flushed.insert(id) {
-                shards
-                    .entry(self.shard_directory(id))
-                    .or_default()
-                    .sync_only
-                    .push(id);
-            }
+        for &id in &sync_only {
+            // A marked block that is also a payload still needs its mark
+            // synced: the payload path no longer fsyncs verified existing
+            // copies, so deduping the mark away would drop the only sync
+            // a legacy unsynced file receives.
+            shards
+                .entry(self.shard_directory(id))
+                .or_default()
+                .sync_only
+                .push(id);
         }
         self.publish_loose_shards(&shards, stop)?;
         let mut pending = self
@@ -3660,8 +4830,90 @@ impl BlockStore {
         // just because its mark was synced would lose the only copy when an
         // incremental checkpoint step defers it to a later batch.
         pending.retire_staged(&materialized);
-        pending.sync_only.retain(|id| !flushed.contains(id));
+        // PendingBlocks::remove also clears marks on the materialized IDs.
+        // A metadata batch should not walk unrelated recovery marks.
+        for id in sync_only {
+            pending.sync_only.remove(&id);
+        }
+        self.sync_pending_count(&pending);
         Ok(())
+    }
+
+    /// Create new primary directories in shard order, holding their creation
+    /// marks until one root barrier covers the set. Other batches take the
+    /// same lock order. Overflow placement has its own parent barriers.
+    fn publish_loose_shards(
+        &self,
+        shards: &BTreeMap<PathBuf, LooseShardBatch>,
+        stop: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        let mut created = Vec::new();
+        let mut primary = false;
+        for (directory, batch) in shards {
+            let Some((id, _)) = batch.payloads.first() else {
+                continue;
+            };
+            if self.shard_overflowed(id.0[0]) {
+                continue;
+            }
+            if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "loose batch stopped before shard creation",
+                ));
+            }
+            primary = true;
+            let mark = self.prepare_shard(id.0[0], directory)?;
+            if *mark {
+                created.push(mark);
+            }
+        }
+        if !primary || (created.is_empty() && *self.inherited_shards()?) {
+            return self.publish_loose_files(shards, stop, None);
+        }
+        let publish = move || -> io::Result<()> {
+            self.publish_shard_names(!created.is_empty())?;
+            for mut mark in created {
+                *mark = false;
+            }
+            Ok(())
+        };
+        if !self.vfs.supports_concurrent_file_publication() {
+            publish()?;
+            return self.publish_loose_files(shards, stop, None);
+        }
+
+        // Only a temporary file can precede its parent barrier. Hold this
+        // guard before starting the workers and release it before joining
+        // them, including on error, so none can expose a premature rename.
+        let published = Mutex::new(false);
+        let component = crate::fsync_stats::current_component();
+        std::thread::scope(|scope| {
+            let mut ready = published
+                .lock()
+                .map_err(|_| io::Error::other("loose root barrier lock poisoned"))?;
+            let worker = std::thread::Builder::new()
+                .name("tofu-db-loose".to_owned())
+                .spawn_scoped(scope, || {
+                    crate::fsync_stats::set_current_component(component);
+                    self.publish_loose_files(shards, stop, Some(&published))
+                });
+            let root = publish();
+            *ready = root.is_ok();
+            drop(ready);
+            match worker {
+                Ok(worker) => {
+                    let files = worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    root.and(files)
+                }
+                Err(_) => {
+                    root?;
+                    self.publish_loose_files(shards, stop, None)
+                }
+            }
+        })
     }
 
     /// Hash shards are independent directories, so a VFS that admits
@@ -3669,14 +4921,15 @@ impl BlockStore {
     /// scoped thread while the caller takes the first; a refused spawn runs
     /// its shard on the caller instead. Every shard finishes before the first
     /// error in shard order is returned, and a worker panic resumes here.
-    fn publish_loose_shards(
+    fn publish_loose_files(
         &self,
         shards: &BTreeMap<PathBuf, LooseShardBatch>,
         stop: Option<&AtomicBool>,
+        root_published: Option<&Mutex<bool>>,
     ) -> io::Result<()> {
         if shards.len() < 2 || !self.vfs.supports_concurrent_file_publication() {
             return shards.iter().try_for_each(|(directory, batch)| {
-                self.publish_loose_shard(directory, batch, stop)
+                self.publish_loose_shard(directory, batch, stop, root_published)
             });
         }
         let component = crate::fsync_stats::current_component();
@@ -3689,12 +4942,13 @@ impl BlockStore {
                         .name("tofu-db-loose".to_owned())
                         .spawn_scoped(scope, move || {
                             crate::fsync_stats::set_current_component(component);
-                            self.publish_loose_shard(directory, batch, stop)
+                            self.publish_loose_shard(directory, batch, stop, root_published)
                         })
                         .map_err(|_| (directory, batch))
                 })
                 .collect::<Vec<_>>();
-            let mut outcome = self.publish_loose_shard(first_directory, first_batch, stop);
+            let mut outcome =
+                self.publish_loose_shard(first_directory, first_batch, stop, root_published);
             for worker in workers {
                 let result = match worker {
                     Ok(handle) => {
@@ -3705,7 +4959,9 @@ impl BlockStore {
                             .join()
                             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                     }
-                    Err((directory, batch)) => self.publish_loose_shard(directory, batch, stop),
+                    Err((directory, batch)) => {
+                        self.publish_loose_shard(directory, batch, stop, root_published)
+                    }
                 };
                 if outcome.is_ok() {
                     outcome = result;
@@ -3726,8 +4982,9 @@ impl BlockStore {
         directory: &Path,
         batch: &LooseShardBatch,
         stop: Option<&AtomicBool>,
+        mut root_published: Option<&Mutex<bool>>,
     ) -> io::Result<()> {
-        let mut shard_ready = false;
+        let mut synced = HashSet::new();
         let mut publish_directory = false;
         // Overflow leaves this batch renamed into or synced a file in.
         let mut publish_leaves = BTreeSet::new();
@@ -3761,33 +5018,44 @@ impl BlockStore {
             };
             match existing {
                 // A complete loose file is content-pinned by the atomic
-                // rename, so rewriting it would be wasted IO. Its name may
-                // still await the directory barrier of an interrupted batch,
-                // and an older engine published names before syncing.
+                // rename, so rewriting it would be wasted IO — and its
+                // bytes are already durable: a published name exists only
+                // after `write_loose_synced` fsynced the temp file before
+                // the rename. Files a legacy engine published before
+                // syncing carry sync_only recovery marks, which the marks
+                // loop below syncs in this same batch. The directory
+                // barrier below still runs for this shard: an interrupted
+                // earlier batch may have renamed without finishing its
+                // barrier, and this batch now relies on that name.
                 Some((existing, path)) => {
                     if existing.as_slice() != payload.as_slice() {
                         return Err(invalid_data("content-addressed block collision"));
                     }
                     self.note_relink(*id);
-                    if self.sync_loose_file(&path)? {
-                        published_in(path.parent().expect("a loose file has its directory"));
-                    }
+                    published_in(path.parent().expect("a loose file has its directory"));
                 }
                 None => {
-                    if !shard_ready {
-                        if !self.shard_overflowed(id.0[0]) {
-                            self.ensure_shard(*id)?;
-                        }
-                        shard_ready = true;
+                    let (encoded_len, written) =
+                        self.write_loose_placed(*id, payload, root_published.take())?;
+                    // Both callers group their marks from ordered block IDs.
+                    if batch.sync_only.binary_search(id).is_ok() {
+                        synced.insert(*id);
                     }
-                    let (encoded_len, written) = self.write_loose_placed(*id, payload)?;
                     self.blocks_written.fetch_add(1, Ordering::Relaxed);
                     self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
+                    if batch.notify_gc {
+                        self.note_loose_mutation();
+                    }
                     published_in(&written);
                 }
             }
         }
         for id in &batch.sync_only {
+            // A fresh write synced its creating handle before rename. Marks
+            // on verified pre-existing files still require their own sync.
+            if synced.contains(id) {
+                continue;
+            }
             let path = match self.loose_metadata(*id)? {
                 Some((path, FileKind::File)) => path,
                 Some((_, FileKind::Directory)) => {
@@ -3800,10 +5068,24 @@ impl BlockStore {
             }
         }
         if publish_directory {
+            // A worker reusing only existing files never waited at a rename.
+            Self::wait_for_shard_root(root_published)?;
             sync_directory_barrier(self.vfs.as_ref(), directory)?;
         }
         for leaf in &publish_leaves {
             sync_directory_barrier(self.vfs.as_ref(), leaf)?;
+        }
+        Ok(())
+    }
+
+    fn wait_for_shard_root(root_published: Option<&Mutex<bool>>) -> io::Result<()> {
+        if let Some(published) = root_published {
+            let ready = published
+                .lock()
+                .map_err(|_| io::Error::other("loose root barrier lock poisoned"))?;
+            if !*ready {
+                return Err(io::Error::other("loose root publication failed"));
+            }
         }
         Ok(())
     }
@@ -3818,10 +5100,14 @@ impl BlockStore {
         payload: &[u8],
         directory: &Path,
         destination: &Path,
+        root_published: Option<&Mutex<bool>>,
     ) -> Result<u64, LooseWriteFailure> {
         let temporary = new_temporary_block_path(directory);
         let encoded = encoded_block(id, payload).map_err(LooseWriteFailure::Failed)?;
-        let block_version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+        let block_version_bytes: [u8; 4] = encoded[8..12].try_into().map_err(|_| {
+            LooseWriteFailure::Failed(invalid_data("encoded block version truncated"))
+        })?;
+        let block_version = u32::from_le_bytes(block_version_bytes);
         let write_result = (|| {
             let mut file = self
                 .vfs
@@ -3836,10 +5122,10 @@ impl BlockStore {
                 .map_err(LooseWriteFailure::naming)?;
             file.write_all_at(0, &encoded)
                 .map_err(LooseWriteFailure::Failed)?;
-            sync_all_barrier(file.as_mut()).map_err(LooseWriteFailure::Failed)?;
             self.store_format
-                .record_loose_block_version(block_version, destination)
+                .sync_loose_block(file.as_mut(), block_version, destination)
                 .map_err(LooseWriteFailure::Failed)?;
+            Self::wait_for_shard_root(root_published).map_err(LooseWriteFailure::Failed)?;
             self.vfs
                 .rename(&temporary, destination)
                 .map_err(LooseWriteFailure::naming)
@@ -3876,21 +5162,75 @@ impl BlockStore {
     #[inline]
     pub(crate) fn get_shared(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
         if crate::request_profile::enabled() {
-            self.get_shared_profiled(id)
+            self.get_shared_profiled(id, HistoryRead::Point)
         } else {
-            self.get_shared_measured::<false>(id)
+            self.get_shared_measured::<false>(id, HistoryRead::Point)
+        }
+    }
+
+    pub(crate) fn history_batch(&self, ids: impl IntoIterator<Item = BlockId>) -> HistoryBatch {
+        let mut batch = HistoryBatch::default();
+        let Some(catalog) = self
+            .history_payloads
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+        else {
+            return batch;
+        };
+        for id in ids {
+            let Some(location) = catalog.verified_location(id) else {
+                continue;
+            };
+            let offset = location.offset as usize;
+            let start = offset % V2_CHUNK_BYTES;
+            let end = start + location.length as usize;
+            if end > V2_CHUNK_BYTES {
+                continue;
+            }
+            let key = BlockCacheKey::HistoryChunk {
+                source: location.source,
+                source_bytes: location.source_bytes,
+                index: (offset / V2_CHUNK_BYTES) as u32,
+            };
+            batch
+                .frames
+                .get_mut()
+                .entry(key)
+                .or_default()
+                .push((id, start..end));
+        }
+        batch
+    }
+
+    pub(crate) fn get_shared_scan(
+        &self,
+        id: BlockId,
+        batch: &HistoryBatch,
+    ) -> io::Result<Arc<Vec<u8>>> {
+        if batch.is_empty() {
+            return self.get_shared(id);
+        }
+        if crate::request_profile::enabled() {
+            self.get_shared_profiled(id, HistoryRead::Scan(batch))
+        } else {
+            self.get_shared_measured::<false>(id, HistoryRead::Scan(batch))
         }
     }
 
     // Keep measured timer frames out of callers on the ordinary read path.
     #[cold]
     #[inline(never)]
-    fn get_shared_profiled(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
-        self.get_shared_measured::<true>(id)
+    fn get_shared_profiled(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Arc<Vec<u8>>> {
+        self.get_shared_measured::<true>(id, read)
     }
 
     #[inline(always)]
-    fn get_shared_measured<const MEASURE: bool>(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
+    fn get_shared_measured<const MEASURE: bool>(
+        &self,
+        id: BlockId,
+        read: HistoryRead<'_>,
+    ) -> io::Result<Arc<Vec<u8>>> {
         let _read = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_SHARED_READ,
         );
@@ -3907,9 +5247,9 @@ impl BlockStore {
             let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
                 crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
             );
-            let mut cache = self
+            let cache = self
                 .cache
-                .write()
+                .read()
                 .map_err(|_| io::Error::other("block cache lock was poisoned"))?;
             drop(waiting);
             let _access = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
@@ -3919,7 +5259,7 @@ impl BlockStore {
                 return Ok(payload);
             }
         }
-        let payload = self.get_uncached(id)?;
+        let payload = self.get_uncached(id, read)?;
         let shared = Arc::new(payload);
         let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
@@ -3975,9 +5315,9 @@ impl BlockStore {
             let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
                 crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
             );
-            let mut cache = self
+            let cache = self
                 .cache
-                .write()
+                .read()
                 .map_err(|_| io::Error::other("block cache lock was poisoned"))?;
             drop(waiting);
             let _access = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
@@ -4053,7 +5393,7 @@ impl BlockStore {
             if !catalog.sources.contains(&location.source) {
                 return Ok(false);
             }
-            match self.read_history_location(id, location) {
+            match self.read_history_location_for(id, location, HistoryRead::Uncached) {
                 Ok(payload) => {
                     found = Some(payload);
                     Ok(true)
@@ -4149,18 +5489,21 @@ impl BlockStore {
         for id in ids {
             pending.remove(*id);
         }
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
     fn get_from_history(&self, id: BlockId) -> io::Result<Option<Vec<u8>>> {
-        self.get_from_history_with_lookup(id, None)
+        self.get_from_history_with_lookup(id, HistoryRead::Uncached)
     }
 
     fn get_from_history_with_lookup(
         &self,
         id: BlockId,
-        lookup: Option<&CarriedRecoveryLookup>,
+        read: HistoryRead<'_>,
     ) -> io::Result<Option<Vec<u8>>> {
+        #[cfg(test)]
+        HISTORY_LOOKUP_CALLS.with(|count| count.set(count.get() + 1));
         let _resolve = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_BLOCK_HISTORY_RESOLVE,
         );
@@ -4175,7 +5518,7 @@ impl BlockStore {
         let mut found = None;
         let mut copy_error = None;
         let mut visit = |location: crate::history_payload::PayloadLocation| match self
-            .read_history_location(id, location)
+            .read_history_location_for(id, location, read)
         {
             Ok(payload) => {
                 found = Some(payload);
@@ -4192,9 +5535,11 @@ impl BlockStore {
             }
             Err(error) => Err(error),
         };
-        let prepared = lookup
-            .and_then(|lookup| lookup.history.as_ref())
-            .filter(|(captured, _)| Arc::ptr_eq(captured, &catalog));
+        let prepared = match read {
+            HistoryRead::Recovery(lookup) => lookup.history.as_ref(),
+            _ => None,
+        }
+        .filter(|(captured, _)| Arc::ptr_eq(captured, &catalog));
         match prepared.and_then(|(_, prepared)| prepared.visit_locations(id, &mut visit)) {
             Some(result) => result?,
             None => catalog.visit_locations(self, id, &mut visit)?,
@@ -4229,21 +5574,22 @@ impl BlockStore {
         // Opening and framing I/O never hold the cache mutex. Racing opens may
         // share the winner's verified handle; unused descriptors drop here.
         let primary_path = self.path(source);
-        let (file, source_path) = match crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &primary_path) {
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    && self.shard_overflowed(source.0[0]) =>
-            {
-                let overflow_path = self.overflow_path(source);
-                (
-                    crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &overflow_path)?,
-                    overflow_path,
-                )
-            }
-            opened => (opened?, primary_path),
-        };
+        let (file, source_path) =
+            match crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &primary_path) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && self.shard_overflowed(source.0[0]) =>
+                {
+                    let overflow_path = self.overflow_path(source);
+                    (
+                        crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &overflow_path)?,
+                        overflow_path,
+                    )
+                }
+                opened => (opened?, primary_path),
+            };
         let file_len = file.len()?;
-        if file_len < MIN_BLOCK_FILE_BYTES || file_len > MAX_BLOCK_FILE_BYTES {
+        if !(MIN_BLOCK_FILE_BYTES..=MAX_BLOCK_FILE_BYTES).contains(&file_len) {
             return Err(invalid_data("history payload source size mismatch"));
         }
         let mut header = [0_u8; HEADER_BYTES];
@@ -4251,7 +5597,10 @@ impl BlockStore {
         if &header[..8] != MAGIC {
             return Err(invalid_data("history payload source witness mismatch"));
         }
-        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let version_bytes: [u8; 4] = header[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("history payload source version truncated"))?;
+        let version = u32::from_le_bytes(version_bytes);
         let supported = supported_block_version();
         if version > supported {
             let authority = self.root.parent().unwrap_or(&self.root).to_path_buf();
@@ -4260,7 +5609,10 @@ impl BlockStore {
                 UnsupportedBlockFormat::loose_block(authority, source_path, version, supported),
             ));
         }
-        if u32::from_le_bytes(header[12..16].try_into().unwrap()) != source_bytes {
+        let header_len_bytes: [u8; 4] = header[12..16]
+            .try_into()
+            .map_err(|_| invalid_data("history payload source length truncated"))?;
+        if u32::from_le_bytes(header_len_bytes) != source_bytes {
             return Err(invalid_data("history payload source witness mismatch"));
         }
         let mut source_id = [0_u8; 32];
@@ -4270,8 +5622,7 @@ impl BlockStore {
         }
         let encoding = match version {
             FORMAT_VERSION => {
-                let expected =
-                    HEADER_BYTES as u64 + u64::from(source_bytes) + FOOTER_BYTES as u64;
+                let expected = HEADER_BYTES as u64 + u64::from(source_bytes) + FOOTER_BYTES as u64;
                 if file_len != expected {
                     return Err(invalid_data("history payload source size mismatch"));
                 }
@@ -4327,10 +5678,38 @@ impl BlockStore {
         Ok(handle)
     }
 
+    fn invalidate_history_source(&self, source: BlockId, source_bytes: u32) -> io::Result<()> {
+        self.history_source_handles
+            .lock()
+            .map_err(|_| io::Error::other("history source cache lock poisoned"))?
+            .entries
+            .remove(&source);
+        if let Ok(mut cache) = self.cache.write() {
+            for index in 0..(source_bytes as usize).div_ceil(V2_CHUNK_BYTES) {
+                cache.remove_key(BlockCacheKey::HistoryChunk {
+                    source,
+                    source_bytes,
+                    index: index as u32,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn read_history_location(
         &self,
         id: BlockId,
         location: crate::history_payload::PayloadLocation,
+    ) -> io::Result<Vec<u8>> {
+        self.read_history_location_for(id, location, HistoryRead::Point)
+    }
+
+    fn read_history_location_for(
+        &self,
+        id: BlockId,
+        location: crate::history_payload::PayloadLocation,
+        read: HistoryRead<'_>,
     ) -> io::Result<Vec<u8>> {
         if location
             .offset
@@ -4339,28 +5718,37 @@ impl BlockStore {
         {
             return Err(invalid_data("history payload location exceeds its source"));
         }
-        let mut payload = vec![0; location.length as usize];
+        // Give BLAKE3 the whole domain-separated input in one call. Sending
+        // the short domain first forces a scalar first chunk for every page.
+        let prefix = BlockId::DOMAIN.len();
+        let mut input = vec![0; prefix + location.length as usize];
+        let (domain, payload) = input.split_at_mut(prefix);
+        domain.copy_from_slice(BlockId::DOMAIN);
         let opened = {
             let _open = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_BLOCK_HISTORY_SOURCE_OPEN,
             );
             self.open_history_source(location.source, location.source_bytes)
         };
-        match opened {
+        let frame = match opened {
             Ok(handle) => {
-                let result = handle.read_payload_slice(location.offset, &mut payload);
+                let result = handle.read_payload_slice(
+                    location.source,
+                    location.offset,
+                    payload,
+                    matches!(read, HistoryRead::Point | HistoryRead::Scan(_))
+                        .then_some(&self.cache),
+                    matches!(read, HistoryRead::Scan(_)),
+                );
                 if let Err(error) = result {
-                    self.history_source_handles
-                        .lock()
-                        .map_err(|_| io::Error::other("history source cache lock poisoned"))?
-                        .entries
-                        .remove(&location.source);
+                    self.invalidate_history_source(location.source, location.source_bytes)?;
                     return Err(if error.kind() == io::ErrorKind::UnexpectedEof {
                         invalid_data("history payload source was truncated")
                     } else {
                         error
                     });
                 }
+                result?
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let source = self.get_materialized_shared(location.source)?;
@@ -4370,21 +5758,19 @@ impl BlockStore {
                 payload.copy_from_slice(
                     &source[location.offset as usize..(location.offset + location.length) as usize],
                 );
+                None
             }
             Err(error) => return Err(error),
+        };
+        if let Some(payload) = verified_history_payload(id, input) {
+            if let (HistoryRead::Scan(batch), Some(frame)) = (read, frame) {
+                batch.admit_siblings(id, frame, &self.cache);
+            }
+            Ok(payload)
+        } else {
+            self.invalidate_history_source(location.source, location.source_bytes)?;
+            Err(invalid_data("history payload content hash mismatch"))
         }
-        let _verify = crate::fsync_stats::StageTimer::diagnostic(
-            crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
-        );
-        if BlockId::for_payload(&payload) != id {
-            self.history_source_handles
-                .lock()
-                .map_err(|_| io::Error::other("history source cache lock poisoned"))?
-                .entries
-                .remove(&location.source);
-            return Err(invalid_data("history payload content hash mismatch"));
-        }
-        Ok(payload)
     }
 
     pub fn get(&self, id: BlockId) -> io::Result<Vec<u8>> {
@@ -4392,31 +5778,27 @@ impl BlockStore {
         // Staged payloads are the freshest copy of a not-yet-materialized
         // block; content addressing pins them to the same identifier the
         // durable paths below would resolve.
-        let pending_probe = std::time::Instant::now();
-        let pending_hit = self.pending_payload(id)?;
-        crate::fsync_stats::note_stage_elapsed(
-            crate::fsync_stats::STAGE_GET_PENDING,
-            pending_probe.elapsed().as_nanos() as u64,
-        );
+        let pending_hit = {
+            let _pending =
+                crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_GET_PENDING);
+            self.pending_payload(id)?
+        };
         if let Some(payload) = pending_hit {
             return Ok((*payload).clone());
         }
-        let cache_probe = std::time::Instant::now();
         let cache_hit = {
-            let mut cache = self
+            let _cache =
+                crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_GET_CACHE);
+            let cache = self
                 .cache
-                .write()
+                .read()
                 .map_err(|_| io::Error::other("block cache lock was poisoned"))?;
             cache.get(id)
         };
-        crate::fsync_stats::note_stage_elapsed(
-            crate::fsync_stats::STAGE_GET_CACHE,
-            cache_probe.elapsed().as_nanos() as u64,
-        );
         if let Some(payload) = cache_hit {
             return Ok((*payload).clone());
         }
-        let payload = self.get_uncached_recorded(id)?;
+        let payload = self.get_uncached_recorded(id, HistoryRead::Point)?;
         self.cache
             .write()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
@@ -4443,7 +5825,7 @@ impl BlockStore {
         if let Some(payload) = cached {
             return Ok((*payload).clone());
         }
-        self.get_uncached_recorded(id)
+        self.get_uncached_recorded(id, HistoryRead::Uncached)
     }
 
     #[cfg(test)]
@@ -4558,6 +5940,14 @@ impl BlockStore {
             .load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn payload_routing_resident_bytes_for_test(&self) -> usize {
+        self.payload_routing
+            .read()
+            .map(|routing| routing.resident_bytes())
+            .unwrap_or(0)
+    }
+
     /// (built, negative answers cover the installed catalog).
     #[cfg(test)]
     pub(crate) fn packed_filter_state_for_test(&self) -> (bool, bool) {
@@ -4637,14 +6027,16 @@ impl BlockStore {
             live_segments: vec![true; table.segments().len()].into(),
         });
         drop(published);
-        if let Some(replaced) = replaced {
-            let previous_spare = self
-                .retired_catalog_locations
-                .lock()
-                .ok()
-                .and_then(|mut retired| retired.replace(replaced.table));
-            // Released outside the lock: it may be the last handle.
-            drop(previous_spare);
+        // Drop the replaced location table immediately outside the catalog
+        // lock and return freed arena pages to the OS instead of leaving a
+        // superseded table parked in RAM.
+        let had_replaced = replaced.is_some();
+        drop(replaced);
+        if had_replaced {
+            crate::reclaim_allocator_memory();
+        }
+        if publication != installed {
+            self.notify_catalog_location_wake();
         }
         crate::engine_log::info(
             "catalog_locations",
@@ -4713,15 +6105,7 @@ impl BlockStore {
         let catalog = manifest
             .as_ref()
             .map_or(&[][..], |manifest| manifest.segments.as_slice());
-        // A spare a reader still holds is left to that reader, which frees
-        // it; this derivation then allocates.
-        let spare = self
-            .retired_catalog_locations
-            .lock()
-            .ok()
-            .and_then(|mut retired| retired.take())
-            .and_then(|table| Arc::try_unwrap(table).ok());
-        let derived = Arc::new(store.derive_location_table(&previous, catalog, spare)?);
+        let derived = Arc::new(store.derive_location_table(&previous, catalog, None)?);
         drop(previous);
         self.publish_catalog_locations(captured, &derived, "derive", started);
         Ok(true)
@@ -4813,9 +6197,9 @@ impl BlockStore {
         PublishedCatalogAnswer::Absent(published.publication)
     }
 
-    fn get_uncached_recorded(&self, id: BlockId) -> io::Result<Vec<u8>> {
+    fn get_uncached_recorded(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
         let uncached_probe = std::time::Instant::now();
-        let uncached = self.get_uncached(id);
+        let uncached = self.get_uncached(id, read);
         let uncached_nanos = uncached_probe.elapsed().as_nanos() as u64;
         match &uncached {
             Ok(_) => crate::fsync_stats::note_stage_elapsed(
@@ -4842,16 +6226,114 @@ impl BlockStore {
     /// probe as well. Content addressing makes the segment and loose
     /// copies interchangeable — both paths verify the payload hash on
     /// read.
-    fn get_uncached(&self, id: BlockId) -> io::Result<Vec<u8>> {
-        self.get_uncached_with_history_lookup(id, None)
+    fn has_published_catalog_locations(&self) -> bool {
+        !catalog_locations_disabled()
+            && self
+                .catalog_locations
+                .read()
+                .ok()
+                .is_some_and(|published| published.is_some())
     }
 
-    fn get_uncached_with_history_lookup(
-        &self,
-        id: BlockId,
-        lookup: Option<&CarriedRecoveryLookup>,
-    ) -> io::Result<Vec<u8>> {
-        match self.get_from_history_with_lookup(id, lookup) {
+    fn try_read_loose_block(&self, id: BlockId) -> io::Result<Option<Vec<u8>>> {
+        match self.loose_metadata(id)? {
+            Some((path, FileKind::File)) => match self.read_loose_block(id, &path) {
+                Ok(payload) => Ok(Some(payload)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            },
+            Some((_, FileKind::Directory)) => Ok(None), // The packed copy may still be valid.
+            None => Ok(None),
+        }
+    }
+
+    /// Reads `id` strictly via bounded O(1)/indexed copies (pending, cache,
+    /// published `CatalogLocationTable`, read hint, loose file, or history
+    /// only when `CatalogLocationTable` is already resident), returning
+    /// `NotFound` rather than scanning unindexed payload segments. Used on
+    /// shutdown to trace boot-critical B+Tree paths for hint seeding.
+    pub(crate) fn get_without_catalog_scan(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
+        if let Some(payload) = self.pending_payload(id)? {
+            return Ok(payload);
+        }
+        if let Some(payload) = self
+            .cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.peek_shared(id))
+        {
+            return Ok(payload);
+        }
+        if let PublishedCatalogAnswer::Held(payload) = self.locate_in_published_catalog(id) {
+            return Ok(Arc::new(payload));
+        }
+        if let Some(payload) = self.get_from_read_hint(id) {
+            return Ok(Arc::new(payload));
+        }
+        if let Some(payload) = self.try_read_loose_block(id)? {
+            return Ok(Arc::new(payload));
+        }
+        if self.has_published_catalog_locations() {
+            if let Some(payload) = self.get_from_history_with_lookup(id, HistoryRead::Uncached)? {
+                return Ok(Arc::new(payload));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "content block {} is not located without catalog scan",
+                id.to_hex()
+            ),
+        ))
+    }
+
+    fn get_uncached(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
+        let mut hint_checked = false;
+        let mut cold_loose_checked = false;
+        if matches!(read, HistoryRead::Point | HistoryRead::Scan(_))
+            && !self.has_published_catalog_locations()
+        {
+            let has_history = self
+                .history_payloads
+                .read()
+                .ok()
+                .is_some_and(|catalog| catalog.is_some());
+            if has_history {
+                // Before the published catalog location table is built, probing
+                // a verified read hint (and, while the packed filter is unbuilt,
+                // a verified loose copy) avoids loading multi-MiB cold history
+                // routing pages for blocks already located locally. Every copy
+                // is immutable and verified against `id`.
+                hint_checked = true;
+                if let Some(payload) = self.get_from_read_hint(id) {
+                    return Ok(payload);
+                }
+                let filter_built = self
+                    .packed_filter
+                    .read()
+                    .map_err(|_| io::Error::other("packed block filter lock was poisoned"))?
+                    .built;
+                if !filter_built {
+                    match self.try_read_loose_block(id) {
+                        Ok(Some(payload)) => return Ok(payload),
+                        Ok(None) => cold_loose_checked = true,
+                        // Defer non-missing/non-corrupt loose errors so a
+                        // readable history copy still answers and
+                        // `get_uncached_materialized_inner` reports them only
+                        // if no copy succeeds.
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        match self.get_from_history_with_lookup(id, read) {
             Ok(Some(payload)) => return Ok(payload),
             Ok(None) => {}
             Err(error)
@@ -4860,14 +6342,25 @@ impl BlockStore {
                     io::ErrorKind::NotFound | io::ErrorKind::InvalidData
                 ) =>
             {
-                return self.get_uncached_materialized(id).or(Err(error));
+                return self
+                    .get_uncached_materialized_inner(id, hint_checked, cold_loose_checked)
+                    .or(Err(error));
             }
             Err(error) => return Err(error),
         }
-        self.get_uncached_materialized(id)
+        self.get_uncached_materialized_inner(id, hint_checked, cold_loose_checked)
     }
 
     fn get_uncached_materialized(&self, id: BlockId) -> io::Result<Vec<u8>> {
+        self.get_uncached_materialized_inner(id, false, false)
+    }
+
+    fn get_uncached_materialized_inner(
+        &self,
+        id: BlockId,
+        hint_checked: bool,
+        cold_loose_checked: bool,
+    ) -> io::Result<Vec<u8>> {
         let _resolve = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_BLOCK_MATERIALIZED_RESOLVE,
         );
@@ -4878,31 +6371,25 @@ impl BlockStore {
             }
             PublishedCatalogAnswer::Unknown => {}
         }
-        if let Some(payload) = self.get_from_read_hint(id) {
-            return Ok(payload);
+        if !hint_checked {
+            if let Some(payload) = self.get_from_read_hint(id) {
+                return Ok(payload);
+            }
         }
         // A clean open has not traversed the packed catalog. Recent roots and
         // checkpoint manifests are usually loose; resolve them directly before
         // considering a segment scan. A corrupt loose duplicate still falls
         // through to the existing verified packed-copy path.
-        let filter_built = self
-            .packed_filter
-            .read()
-            .map_err(|_| io::Error::other("packed block filter lock was poisoned"))?
-            .built;
-        if !filter_built {
-            match self.loose_metadata(id)? {
-                Some((path, FileKind::File)) => match self.read_loose_block(id, &path) {
-                    Ok(payload) => return Ok(payload),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::InvalidData | io::ErrorKind::NotFound
-                        ) => {}
-                    Err(error) => return Err(error),
-                },
-                Some((_, FileKind::Directory)) => {} // The packed copy may still be valid.
-                None => {}
+        if !cold_loose_checked {
+            let filter_built = self
+                .packed_filter
+                .read()
+                .map_err(|_| io::Error::other("packed block filter lock was poisoned"))?
+                .built;
+            if !filter_built {
+                if let Some(payload) = self.try_read_loose_block(id)? {
+                    return Ok(payload);
+                }
             }
         }
         let excluded_at = self.packed_filter_excludes(id)?;
@@ -5046,6 +6533,28 @@ impl BlockStore {
     /// Overrides the payload cache byte budget. Capacity zero disables
     /// caching entirely; embedders with tighter memory budgets lower this
     /// before serving traffic.
+    /// Evict a single block from the raw payload cache (used after a decoded
+    /// entity B+Tree page is admitted to `DecodedPageCache` so hot pages are
+    /// not double-cached in both raw and decoded form).
+    pub(crate) fn evict_cached_block(&self, id: BlockId) {
+        if let Ok(mut cache) = self.cache.write() {
+            cache.remove(id);
+            cache.note_decoded_entity_page(id);
+        }
+    }
+
+    /// Records boot-critical block IDs (such as authority roots and
+    /// `trash_migration_check` descent pages) so `save_read_hints` resolves
+    /// and writes them at the newest end of `payload-read-hints.cache`.
+    pub(crate) fn note_boot_priority_blocks(&self, ids: &[BlockId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.cache.write() {
+            cache.note_boot_priority_pages(ids);
+        }
+    }
+
     pub fn set_cache_capacity_bytes(&self, capacity_bytes: usize) -> io::Result<()> {
         self.cache
             .write()
@@ -5080,18 +6589,25 @@ impl BlockStore {
                 .read()
                 .map_err(|_| io::Error::other("payload manifest lock was poisoned"))?;
             if let Some(manifest) = manifest.as_ref() {
+                let routing_budget = store.routing_budget_bytes();
                 let mut routing = self
                     .payload_routing
                     .write()
                     .map_err(|_| io::Error::other("payload routing lock was poisoned"))?;
-                *routing = crate::payload_routing::PayloadRouting::build(
-                    manifest,
-                    Some(store),
-                    &routing,
-                    &Default::default(),
-                    store.routing_budget_bytes(),
-                    false,
-                );
+                // With `read_indexes = false`, no fallback segment can be
+                // promoted; if every catalog segment is already accounted for
+                // and the current routes fit inside the new budget, rebuilding
+                // would allocate an identical duplicate table for nothing.
+                if !routing.covers_manifest(manifest) || routing.routed_bytes() > routing_budget {
+                    *routing = crate::payload_routing::PayloadRouting::build(
+                        manifest,
+                        Some(store),
+                        &routing,
+                        &Default::default(),
+                        routing_budget,
+                        false,
+                    );
+                }
             }
         }
         Ok(())
@@ -5105,7 +6621,7 @@ impl BlockStore {
         }
         Ok(self
             .cache
-            .write()
+            .read()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
             .get(id))
     }
@@ -5187,7 +6703,17 @@ impl BlockStore {
         if &bytes[..8] != MAGIC {
             return Err(invalid_data("block magic mismatch"));
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let arr4 = |slice: &[u8]| -> io::Result<[u8; 4]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("block header field truncated"))
+        };
+        let arr32 = |slice: &[u8]| -> io::Result<[u8; 32]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("block footer hash truncated"))
+        };
+        let version = u32::from_le_bytes(arr4(&bytes[8..12])?);
         let supported = supported_block_version();
         if version > supported {
             let authority = self.root.parent().unwrap_or(&self.root).to_path_buf();
@@ -5201,22 +6727,21 @@ impl BlockStore {
                 ),
             ));
         }
-        let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let payload_len = u32::from_le_bytes(arr4(&bytes[12..16])?) as usize;
         match version {
             FORMAT_VERSION => {
                 if HEADER_BYTES + payload_len + FOOTER_BYTES != bytes.len() {
                     return Err(invalid_data("block version or length mismatch"));
                 }
                 let crc_offset = HEADER_BYTES + payload_len;
-                let stored_crc =
-                    u32::from_le_bytes(bytes[crc_offset..crc_offset + 4].try_into().unwrap());
+                let stored_crc = u32::from_le_bytes(arr4(&bytes[crc_offset..crc_offset + 4])?);
                 let _verify = crate::fsync_stats::StageTimer::diagnostic(
                     crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
                 );
                 if crc32c::crc32c(&bytes[..crc_offset]) != stored_crc {
                     return Err(invalid_data("block CRC32C mismatch"));
                 }
-                let stored_id = BlockId(bytes[crc_offset + 4..].try_into().unwrap());
+                let stored_id = BlockId(arr32(&bytes[crc_offset + 4..])?);
                 let payload = &bytes[HEADER_BYTES..crc_offset];
                 if stored_id != id || BlockId::for_payload(payload) != id {
                     return Err(invalid_data("block content hash mismatch"));
@@ -5233,20 +6758,19 @@ impl BlockStore {
                 if bytes.len() <= min_v2 {
                     return Err(invalid_data("block version or length mismatch"));
                 }
-                let chunk_count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+                let chunk_count = u32::from_le_bytes(arr4(&bytes[16..20])?) as usize;
                 if chunk_count != expected_chunks {
                     return Err(invalid_data("block version or length mismatch"));
                 }
                 let crc_offset = bytes.len() - FOOTER_BYTES;
-                let stored_crc =
-                    u32::from_le_bytes(bytes[crc_offset..crc_offset + 4].try_into().unwrap());
+                let stored_crc = u32::from_le_bytes(arr4(&bytes[crc_offset..crc_offset + 4])?);
                 let _verify = crate::fsync_stats::StageTimer::diagnostic(
                     crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
                 );
                 if crc32c::crc32c(&bytes[..crc_offset]) != stored_crc {
                     return Err(invalid_data("block CRC32C mismatch"));
                 }
-                let stored_id = BlockId(bytes[crc_offset + 4..].try_into().unwrap());
+                let stored_id = BlockId(arr32(&bytes[crc_offset + 4..])?);
                 if stored_id != id {
                     return Err(invalid_data("block content hash mismatch"));
                 }
@@ -5486,10 +7010,13 @@ impl BlockStore {
             if publication != 0 && built.covers_catalog(&current) {
                 built.covered_catalog_publication = publication;
             }
-            *self
-                .payload_routing
-                .write()
-                .map_err(|_| io::Error::other("payload routing lock was poisoned"))? = routing;
+            let replaced_routing = {
+                let mut routing_guard = self
+                    .payload_routing
+                    .write()
+                    .map_err(|_| io::Error::other("payload routing lock was poisoned"))?;
+                std::mem::replace(&mut *routing_guard, routing)
+            };
             let replaced = std::mem::replace(&mut *filter, built);
             let (blocks, covered) = (
                 filter.insertions,
@@ -5497,8 +7024,15 @@ impl BlockStore {
             );
             drop(installed);
             drop(filter);
-            // A replaced filter can be a gigabyte; free it outside the locks.
+            // A replaced filter can be a gigabyte (and the replaced routing
+            // table may also be large); free both outside every lock and return
+            // freed arena pages to the OS when a non-empty filter was replaced.
+            let had_non_empty_filter = !replaced.words.is_empty();
+            drop(replaced_routing);
             drop(replaced);
+            if had_non_empty_filter {
+                crate::reclaim_allocator_memory();
+            }
             crate::engine_log::info("packed_filter", &format!(
                 "step=built publication={publication} segments={} blocks={blocks} covered={covered} \
                  unreadable_segments={} elapsed_ms={}",
@@ -5718,6 +7252,82 @@ impl BlockStore {
         Ok(segment)
     }
 
+    /// Exact catalog membership probe for pack deduplication. Returns
+    /// `Ok(None)` without scanning unindexed segment files when neither
+    /// `CatalogLocationTable` nor `packed_filter` is built yet (preventing a
+    /// full-catalog index scan before the read path warms up). Any `Some`
+    /// result is verified against the exact 32-byte `BlockId` in a segment of
+    /// the installed manifest (never a Bloom-only hit); a concurrent catalog
+    /// publication during the probe fails safe to `Ok(None)`.
+    pub(crate) fn catalogued_payload_segment_if_indexed(
+        &self,
+        id: BlockId,
+    ) -> io::Result<Option<Uuid>> {
+        let publication = self
+            .installed_payload_catalog_publication
+            .load(Ordering::Acquire);
+        if publication == 0 {
+            return Ok(None);
+        }
+        if !self.packed_filter_may_contain(id)? {
+            return Ok(None);
+        }
+        match self.resolve_in_published_catalog(id, |store, reference, position| {
+            Ok(store
+                .located_entry_names(reference, position, id)?
+                .then_some(reference.segment_id))
+        }) {
+            PublishedCatalogAnswer::Held(segment_id) => return Ok(Some(segment_id)),
+            PublishedCatalogAnswer::Absent(_) => return Ok(None),
+            PublishedCatalogAnswer::Unknown => {}
+        }
+        let filter_hit = {
+            let filter = self
+                .packed_filter
+                .read()
+                .map_err(|_| io::Error::other("packed block filter lock was poisoned"))?;
+            filter.built && filter.may_contain(id)
+        };
+        if !filter_hit {
+            return Ok(None);
+        }
+        let candidates = self.payload_segment_candidates(id)?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let store = self.payload_segments.as_ref().ok_or_else(|| {
+            invalid_data("CONTROL payload manifest has no payload segment directory")
+        })?;
+        let may_contain = match store.segments_that_may_contain(&candidates, id) {
+            Ok(list) => list,
+            Err(_)
+                if self
+                    .installed_payload_catalog_publication
+                    .load(Ordering::Acquire)
+                    != publication =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        for reference in may_contain.iter().rev() {
+            match self.open_catalogued_payload_segment(reference) {
+                Ok(segment) if segment.contains(id) => return Ok(Some(reference.segment_id)),
+                Ok(_) => {}
+                Err(_)
+                    if self
+                        .installed_payload_catalog_publication
+                        .load(Ordering::Acquire)
+                        != publication =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
     /// Exact membership for maintenance planning. A negative filter result
     /// avoids segment I/O; positive results still require a validated index.
     /// Reuses the bounded index cache without materializing block payloads or
@@ -5769,6 +7379,21 @@ impl BlockStore {
         id: BlockId,
         references: &[PayloadSegmentReference],
     ) -> io::Result<Option<Vec<u8>>> {
+        let Some((segment_id, payload)) = self.read_payload_segment_references(id, references)?
+        else {
+            return Ok(None);
+        };
+        if let Ok(mut hints) = self.read_hints.write() {
+            hints.remember(id, segment_id);
+        }
+        Ok(Some(payload))
+    }
+
+    fn read_payload_segment_references(
+        &self,
+        id: BlockId,
+        references: &[PayloadSegmentReference],
+    ) -> io::Result<Option<(Uuid, Vec<u8>)>> {
         if references.is_empty() {
             return Ok(None);
         }
@@ -5782,10 +7407,7 @@ impl BlockStore {
         {
             let segment = self.open_catalogued_payload_segment(reference)?;
             if let Some(payload) = store.get_with_handle(&segment, id)? {
-                if let Ok(mut hints) = self.read_hints.write() {
-                    hints.remember(id, reference.segment_id);
-                }
-                return Ok(Some(payload));
+                return Ok(Some((reference.segment_id, payload)));
             }
         }
         Ok(None)
@@ -5801,23 +7423,199 @@ impl BlockStore {
         };
         // A stale/corrupt hint only loses its fast path. The ordinary read
         // below remains responsible for the final integrity/error verdict.
-        self.get_from_payload_segment_references(id, &[reference])
+        // This location was already learned. Re-admitting it would take a
+        // write lock and could overwrite a newer hint published during I/O.
+        self.read_payload_segment_references(id, &[reference])
             .ok()
             .flatten()
+            .map(|(_, payload)| payload)
+    }
+
+    fn resolve_hint_segment_in_catalog(
+        store: Option<&PayloadSegmentStore>,
+        published: Option<&PublishedCatalogLocations>,
+        live_segments: &HashSet<Uuid>,
+        id: BlockId,
+        verify_single_candidate: bool,
+    ) -> Option<Uuid> {
+        let (store, published) = (store?, published?);
+        let mut first: Option<(&PayloadSegmentReference, u32)> = None;
+        let mut multiple = false;
+        let mut verified = None;
+        for (_ordinal, reference, position) in published.table.candidates(id) {
+            if !live_segments.contains(&reference.segment_id) || !reference.may_contain(id) {
+                continue;
+            }
+            if verify_single_candidate {
+                if matches!(store.located_entry_names(reference, position, id), Ok(true)) {
+                    return Some(reference.segment_id);
+                }
+                continue;
+            }
+            match first {
+                None => first = Some((reference, position)),
+                Some((prev_ref, prev_pos)) => {
+                    if !multiple {
+                        multiple = true;
+                        if matches!(store.located_entry_names(prev_ref, prev_pos, id), Ok(true)) {
+                            verified = Some(prev_ref.segment_id);
+                            break;
+                        }
+                    }
+                    if matches!(store.located_entry_names(reference, position, id), Ok(true)) {
+                        verified = Some(reference.segment_id);
+                        break;
+                    }
+                }
+            }
+        }
+        if multiple {
+            verified
+        } else {
+            first.map(|(reference, _)| reference.segment_id)
+        }
+    }
+
+    /// Resolves boot-priority, recently decoded entity-page, cached payload,
+    /// and stale existing hint IDs against the live manifest and resident
+    /// `CatalogLocationTable` without holding two store locks simultaneously.
+    /// Places highest-priority entries at the newest (trailing) end of
+    /// `read_hints` so they survive narrow initial-open loads and FIFO eviction.
+    fn seed_read_hints_before_save(&self) {
+        let Some((capacity, existing_ordered)) = self
+            .read_hints
+            .read()
+            .ok()
+            .map(|hints| (hints.capacity(), hints.snapshot_ordered()))
+        else {
+            return;
+        };
+        if capacity == 0 {
+            return;
+        }
+        let Ok((Some(manifest), captured_publication)) = self.payload_catalog_snapshot() else {
+            return;
+        };
+        if captured_publication == 0 {
+            return;
+        }
+        let live_segments: HashSet<Uuid> = manifest
+            .segments
+            .iter()
+            .map(|reference| reference.segment_id)
+            .collect();
+        let published = self
+            .catalog_locations
+            .read()
+            .ok()
+            .and_then(|published| published.clone());
+        let (boot_priority, decoded_pages, cached_payloads) = self
+            .cache
+            .read()
+            .map(|cache| cache.snapshot_hint_candidates(capacity))
+            .unwrap_or_default();
+        let existing_live: HashMap<BlockId, Uuid> = existing_ordered
+            .iter()
+            .copied()
+            .filter(|(_, segment_id)| live_segments.contains(segment_id))
+            .collect();
+        let reserve = boot_priority
+            .len()
+            .saturating_add(decoded_pages.len())
+            .saturating_add(cached_payloads.len())
+            .saturating_add(existing_ordered.len())
+            .min(capacity);
+        let mut selected = Vec::with_capacity(reserve);
+        let mut seen = HashSet::with_capacity(reserve);
+        let store = self.payload_segments.as_ref();
+        let mut admit = |id: BlockId, verify_single: bool| -> bool {
+            if selected.len() >= capacity {
+                return false;
+            }
+            if !seen.insert(id) {
+                return true;
+            }
+            let resolved = if verify_single && published.is_some() {
+                Self::resolve_hint_segment_in_catalog(
+                    store,
+                    published.as_ref(),
+                    &live_segments,
+                    id,
+                    true,
+                )
+                .or_else(|| existing_live.get(&id).copied())
+            } else {
+                existing_live.get(&id).copied().or_else(|| {
+                    Self::resolve_hint_segment_in_catalog(
+                        store,
+                        published.as_ref(),
+                        &live_segments,
+                        id,
+                        verify_single,
+                    )
+                })
+            };
+            if let Some(segment_id) = resolved {
+                selected.push((id, segment_id));
+            }
+            selected.len() < capacity
+        };
+        for id in boot_priority {
+            if !admit(id, true) {
+                break;
+            }
+        }
+        for id in decoded_pages {
+            if !admit(id, false) {
+                break;
+            }
+        }
+        for id in cached_payloads {
+            if !admit(id, false) {
+                break;
+            }
+        }
+        for (id, _) in existing_ordered.into_iter().rev() {
+            if !admit(id, false) {
+                break;
+            }
+        }
+        selected.reverse();
+        if self
+            .installed_payload_catalog_publication
+            .load(Ordering::Acquire)
+            != captured_publication
+        {
+            return;
+        }
+        if let Ok(mut hints) = self.read_hints.write() {
+            hints.replace_ordered(selected);
+        }
     }
 
     pub(crate) fn save_read_hints(&self) -> io::Result<()> {
+        let authority_root = self.root.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "blocks root has no authority parent",
+            )
+        })?;
+        self.seed_read_hints_before_save();
         if let Ok(mut hints) = self.read_hints.write() {
-            hints.save(
-                self.root.parent().expect("blocks have an authority parent"),
-                self.vfs.as_ref(),
-            )?;
+            hints.save(authority_root, self.vfs.as_ref())?;
         }
         Ok(())
     }
 
     pub(crate) fn install_payload_manifest(&self, manifest: PayloadManifest) -> io::Result<()> {
-        self.install_payload_manifest_inner(manifest, false)
+        self.install_payload_manifest_inner(manifest, false, true)
+    }
+
+    pub(crate) fn install_payload_manifest_from_online_gc(
+        &self,
+        manifest: PayloadManifest,
+    ) -> io::Result<()> {
+        self.install_payload_manifest_inner(manifest, false, false)
     }
 
     /// Currently installed payload catalog, cloned under the read lock. The
@@ -5835,13 +7633,14 @@ impl BlockStore {
         &self,
         manifest: PayloadManifest,
     ) -> io::Result<()> {
-        self.install_payload_manifest_inner(manifest, true)
+        self.install_payload_manifest_inner(manifest, true, false)
     }
 
     fn install_payload_manifest_inner(
         &self,
         manifest: PayloadManifest,
         defer_filter: bool,
+        notify_gc: bool,
     ) -> io::Result<()> {
         if !manifest.segments.is_empty() && self.payload_segments.is_none() {
             return Err(invalid_data(
@@ -5955,6 +7754,10 @@ impl BlockStore {
                     published.live_publication = publication;
                 }
             }
+            self.notify_catalog_location_wake();
+            if notify_gc {
+                self.notify_online_gc_state_changed();
+            }
         }
         // Coverage bookkeeping only; a poisoned lock fails every later probe.
         let replaced_meanwhile = match self.packed_filter.write() {
@@ -5989,15 +7792,41 @@ impl BlockStore {
         // evicts only IDs that no segment added by the same catalog holds: a
         // full-catalog adoption merge re-homes every block of the segment it
         // replaces. Any uncertainty keeps the original whole-cache clear.
-        if !dropped_segments.is_empty()
-            && self
-                .evict_payloads_of_dropped_segments(&dropped_segments, &added_segments)
+        if !dropped_segments.is_empty() {
+            let dropped_ids: HashSet<Uuid> = dropped_segments
+                .iter()
+                .map(|reference| reference.segment_id)
+                .collect();
+            let mut hinted_dropped = if added_segments.is_empty() {
+                HashSet::new()
+            } else {
+                self.read_hints
+                    .read()
+                    .map(|hints| hints.ids_in_segments(&dropped_ids))
+                    .unwrap_or_default()
+            };
+            let mut remapped_hints = Vec::new();
+            if self
+                .evict_payloads_of_dropped_segments(
+                    &dropped_segments,
+                    &added_segments,
+                    &mut hinted_dropped,
+                    &mut remapped_hints,
+                )
                 .is_err()
-        {
-            self.cache
-                .write()
-                .map_err(|_| io::Error::other("block cache lock was poisoned"))?
-                .clear();
+            {
+                self.cache
+                    .write()
+                    .map_err(|_| io::Error::other("block cache lock was poisoned"))?
+                    .clear();
+            }
+            if !remapped_hints.is_empty() {
+                if let Ok(mut hints) = self.read_hints.write() {
+                    for (id, segment_id) in remapped_hints {
+                        hints.remap_existing_from(id, &dropped_ids, segment_id);
+                    }
+                }
+            }
         }
         if let Some(store) = self.payload_segments.as_ref() {
             store.retain_read_handles(&referenced_segments);
@@ -6008,30 +7837,76 @@ impl BlockStore {
     }
 
     /// Evicts every cached payload of the dropped segments that is absent from
-    /// all added segments. Both sides use verified indexes and exact
-    /// membership; dropped files are still present because retirement parks
-    /// them only after installation.
+    /// all added segments, and remaps any `read_hints` entries still naming a
+    /// dropped segment onto the added segment that now holds them. Both sides
+    /// use verified indexes without admitting segments into `OpenSegmentCache`
+    /// or building throwaway Bloom filters; dropped files are still present
+    /// because retirement parks them only after installation.
     fn evict_payloads_of_dropped_segments(
         &self,
         dropped: &[PayloadSegmentReference],
         added: &[PayloadSegmentReference],
+        hinted_dropped: &mut HashSet<BlockId>,
+        remapped_hints: &mut Vec<(BlockId, Uuid)>,
     ) -> io::Result<()> {
+        let cache_empty = self
+            .cache
+            .read()
+            .map_err(|_| io::Error::other("block cache lock was poisoned"))?
+            .is_empty();
+        if cache_empty {
+            if hinted_dropped.is_empty() || added.is_empty() {
+                return Ok(());
+            }
+            let Some(store) = self.payload_segments.as_ref() else {
+                return Ok(());
+            };
+            let Some(min_hint) = hinted_dropped.iter().copied().min() else {
+                return Ok(());
+            };
+            let Some(max_hint) = hinted_dropped.iter().copied().max() else {
+                return Ok(());
+            };
+            for reference in added {
+                if hinted_dropped.is_empty() {
+                    break;
+                }
+                if reference.last_block_id < min_hint || reference.first_block_id > max_hint {
+                    continue;
+                }
+                // Optional hint remapping never fails an install on a read fault.
+                let _ = store.visit_verified_index_block_ids(reference, |block_id| {
+                    if hinted_dropped.remove(&block_id) {
+                        remapped_hints.push((block_id, reference.segment_id));
+                    }
+                });
+            }
+            return Ok(());
+        }
         let store = self.payload_segment_store()?;
-        let mut survivors = Vec::with_capacity(added.len());
+        let survivor_capacity: usize = added
+            .iter()
+            .map(|reference| reference.block_count as usize)
+            .sum();
+        let mut survivors = HashSet::with_capacity(survivor_capacity);
         for reference in added {
-            let segment = store.open_segment_cached(reference.segment_id)?;
-            validate_open_segment(&segment, reference)?;
-            survivors.push(segment);
+            store.visit_verified_index_block_ids(reference, |block_id| {
+                survivors.insert(block_id);
+                if !hinted_dropped.is_empty() && hinted_dropped.remove(&block_id) {
+                    remapped_hints.push((block_id, reference.segment_id));
+                }
+            })?;
         }
         let mut evicted = Vec::new();
         for reference in dropped {
-            let segment = store.open_segment(reference.segment_id)?;
-            validate_open_segment(&segment, reference)?;
-            evicted.extend(
-                segment
-                    .block_ids()
-                    .filter(|id| !survivors.iter().any(|survivor| survivor.contains(*id))),
-            );
+            store.visit_verified_index_block_ids(reference, |block_id| {
+                if !survivors.contains(&block_id) {
+                    evicted.push(block_id);
+                }
+            })?;
+        }
+        if evicted.is_empty() {
+            return Ok(());
         }
         let mut cache = self
             .cache
@@ -6044,9 +7919,17 @@ impl BlockStore {
     }
 
     /// Segment files no manifest references that must still survive orphan
-    /// reclamation: unpublished background builds plus deferred retirements.
+    /// reclamation: unpublished background builds, external pre-packed batches,
+    /// plus deferred retirements.
     pub(crate) fn protected_segment_ids(&self) -> io::Result<Vec<Uuid>> {
         let mut ids = self.unpublished_background_segment_ids()?;
+        {
+            let external = self
+                .external_protected_segments
+                .lock()
+                .map_err(|_| io::Error::other("external protected segments lock poisoned"))?;
+            ids.extend(external.iter().copied());
+        }
         if let Some(store) = self.payload_segments.as_ref() {
             ids.extend(store.deferred_retirement_ids()?);
         }
@@ -6073,6 +7956,33 @@ impl BlockStore {
         self.verify_covering_payload_segment(reference, None)
     }
 
+    /// Installs an already post-fsync read-back verified segment (returned by
+    /// `PayloadSegmentStore::create_verified`) without repeating `open_segment`
+    /// (full index read + CRC32C + BLAKE3 + bloom build).
+    pub(crate) fn install_verified_payload_segment(
+        &self,
+        reference: &PayloadSegmentReference,
+        segment: Arc<PayloadSegment>,
+    ) -> io::Result<()> {
+        self.install_covering_payload_segment(reference, &segment, None)
+    }
+
+    /// `install_verified_payload_segment` for a full-catalog merge's output.
+    pub(crate) fn install_verified_merged_payload_segment(
+        &self,
+        reference: &PayloadSegmentReference,
+        segment: Arc<PayloadSegment>,
+        base_reference: &PayloadSegmentReference,
+        base: &PayloadSegment,
+        added: &[BlockId],
+    ) -> io::Result<()> {
+        self.install_covering_payload_segment(
+            reference,
+            &segment,
+            Some((base_reference, base, added)),
+        )
+    }
+
     /// `verify_payload_segment` for a full-catalog merge's output, which holds
     /// exactly the blocks of `base` (the segment it replaces) plus `added`.
     /// While the filter covers `base`, its IDs are already in the bits, so only
@@ -6081,6 +7991,7 @@ impl BlockStore {
     /// random bit-sets each). One sequential pass over the three sorted ID
     /// lists confirms the merged index is exactly that union; any other
     /// content, or an uncovered `base`, is covered whole.
+    #[allow(dead_code)]
     pub(crate) fn verify_merged_payload_segment(
         &self,
         reference: &PayloadSegmentReference,
@@ -6100,10 +8011,22 @@ impl BlockStore {
             invalid_data("payload segment directory is unavailable for compaction")
         })?;
         let segment = store.open_segment(reference.segment_id)?;
-        validate_open_segment(&segment, reference)?;
+        self.install_covering_payload_segment(reference, &segment, merged_from)
+    }
+
+    fn install_covering_payload_segment(
+        &self,
+        reference: &PayloadSegmentReference,
+        segment: &PayloadSegment,
+        merged_from: Option<(&PayloadSegmentReference, &PayloadSegment, &[BlockId])>,
+    ) -> io::Result<()> {
+        let store = self.payload_segments.as_ref().ok_or_else(|| {
+            invalid_data("payload segment directory is unavailable for compaction")
+        })?;
+        validate_open_segment(segment, reference)?;
         // The verified index also yields the negative witness that keeps cold
         // reads of other blocks from re-reading this index.
-        let _ = store.remember_segment_membership(&segment);
+        let _ = store.remember_segment_membership(segment);
         // Every publisher verifies each segment it adds, so the install that
         // publishes it finds it covered and keeps negative answers current.
         // A poisoned lock only leaves the segment for that install to read.
@@ -6120,12 +8043,24 @@ impl BlockStore {
             }
         }
         drop(_timer);
-        // Publication already verifies this newly packed index. Retain its
-        // positive locations now so the first post-checkpoint open does not
-        // have to rediscover pages that were previously only WAL-staged.
+        // Publication already verifies this newly packed index. For an exact
+        // union merge, remap existing hints of the merged-away base segment in
+        // place so unrelated hints are not evicted, and seed only the newly
+        // added chunk; otherwise retain the segment's newly packed IDs so the
+        // first post-checkpoint open avoids rediscovering them.
         if let Ok(mut hints) = self.read_hints.write() {
-            for id in segment.block_ids() {
-                hints.remember(id, reference.segment_id);
+            match extension {
+                Some((base_reference, _, added)) => {
+                    hints.remap_segment(base_reference.segment_id, reference.segment_id);
+                    for &id in added {
+                        hints.remember(id, reference.segment_id);
+                    }
+                }
+                None => {
+                    for id in segment.block_ids() {
+                        hints.remember(id, reference.segment_id);
+                    }
+                }
             }
         }
         Ok(())
@@ -6394,6 +8329,7 @@ impl BlockStore {
             self.vfs.as_ref(),
             candidate.path.parent().expect("validated shard parent"),
         )?;
+        self.note_loose_mutation();
         Ok(file_bytes)
     }
 
@@ -6434,6 +8370,7 @@ impl BlockStore {
             for block_id in block_ids {
                 pending.remove(*block_id);
             }
+            self.sync_pending_count(&pending);
         }
         let mut by_shard: BTreeMap<u8, Vec<BlockId>> = BTreeMap::new();
         for block_id in block_ids {
@@ -6461,6 +8398,7 @@ impl BlockStore {
             }
             if removed_file {
                 self.sync_block_shard(ids[0])?;
+                self.note_loose_mutation();
             }
         }
         Ok(metrics)
@@ -6480,11 +8418,19 @@ impl BlockStore {
         id: BlockId,
         absent: &mut Vec<BlockId>,
     ) -> io::Result<LooseRemoval> {
-        self.pending
-            .lock()
-            .map_err(|_| io::Error::other("pending block set poisoned"))?
-            .remove(id);
-        self.unlink_loose_noting_absent(id, absent)
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| io::Error::other("pending block set poisoned"))?;
+            pending.remove(id);
+            self.sync_pending_count(&pending);
+        }
+        let removed = self.unlink_loose_noting_absent(id, absent)?;
+        if !matches!(removed, LooseRemoval::Kept) {
+            self.note_loose_mutation_quiet();
+        }
+        Ok(removed)
     }
 
     /// Makes the unlinks in `id`'s shard directory, and in the overflow leaves
@@ -6571,6 +8517,42 @@ impl BlockStore {
             return Ok((HEADER_BYTES + payload.len() + FOOTER_BYTES) as u64);
         }
         self.open_loose_file(block_id)?.len()
+    }
+}
+
+/// Off-lock pre-built `TDBSEG01` payload segment batch awaiting 3-phase
+/// catalog adoption (DB-5 deferred spill and off-lock overlay merge). Protected
+/// against online GC for its full lifetime; dropping an unadopted batch defers
+/// segment retirement so zero orphan segment files accumulate.
+pub(crate) struct PackedSegmentBatch {
+    blocks: Arc<BlockStore>,
+    pub(crate) references: Vec<PayloadSegmentReference>,
+    pub(crate) packed_ids: BTreeSet<BlockId>,
+    pub(crate) payloads: Vec<(BlockId, Arc<Vec<u8>>)>,
+    segment_ids: Vec<Uuid>,
+    adopted: bool,
+}
+
+impl PackedSegmentBatch {
+    pub(crate) fn mark_adopted(&mut self) {
+        self.adopted = true;
+    }
+}
+
+impl Drop for PackedSegmentBatch {
+    fn drop(&mut self) {
+        if !self.adopted {
+            if let Ok(store) = self.blocks.payload_segment_store() {
+                for segment_id in &self.segment_ids {
+                    let _ = store.defer_segment_retirement(*segment_id);
+                }
+            }
+        }
+        if let Ok(mut protected) = self.blocks.external_protected_segments.lock() {
+            for segment_id in &self.segment_ids {
+                protected.remove(segment_id);
+            }
+        }
     }
 }
 
@@ -6672,5256 +8654,7 @@ mod packed_filter_tests;
 mod overflow_tests;
 
 #[cfg(test)]
-mod tests {
-    struct PausingHistoryReader {
-        inner: Arc<dyn VfsPositionedReader>,
-        entered: std::sync::mpsc::Sender<()>,
-        release: Arc<(Mutex<bool>, Condvar)>,
-    }
-    impl VfsPositionedReader for PausingHistoryReader {
-        fn len(&self) -> io::Result<u64> {
-            self.inner.len()
-        }
-        fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-            self.entered
-                .send(())
-                .map_err(|_| io::Error::other("read probe receiver closed"))?;
-            let (lock, wake) = &*self.release;
-            let mut released = lock.lock().unwrap();
-            while !*released {
-                let (next, result) = wake.wait_timeout(released, Duration::from_secs(5)).unwrap();
-                released = next;
-                if result.timed_out() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "read probe release elapsed",
-                    ));
-                }
-            }
-            self.inner.read_exact_at(offset, bytes)
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn same_history_source_allows_two_actual_reads_before_either_completes() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(BlockStore::initialize(directory.path()).unwrap());
-        let mut source = vec![17; 4096];
-        source.extend_from_slice(&vec![29; 4096]);
-        let source_id = store.put(&source).unwrap();
-        let original = store
-            .open_history_source(source_id, source.len() as u32)
-            .unwrap();
-        let crate::vfs::SharedReadFile::Positioned(reader) = &original.file else {
-            panic!("plain Unix source must use positioned reads")
-        };
-        let (entered, receive) = std::sync::mpsc::channel();
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        // Ordinary open checked framing. Pause only the real read operation;
-        // cache/source witnesses and per-payload content checks still run.
-        let handle = Arc::new(HistorySourceHandle {
-            source_bytes: source.len() as u32,
-            file: crate::vfs::SharedReadFile::Positioned(Arc::new(PausingHistoryReader {
-                inner: Arc::clone(reader),
-                entered,
-                release: Arc::clone(&release),
-            })),
-            encoding: HistorySourceEncoding::Raw,
-        });
-        store
-            .history_source_handles
-            .lock()
-            .unwrap()
-            .entries
-            .insert(source_id, (handle, 0));
-        let workers = [17, 29]
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let store = Arc::clone(&store);
-                std::thread::spawn(move || {
-                    let expected = vec![value; 4096];
-                    let location = crate::history_payload::PayloadLocation {
-                        source: source_id,
-                        source_bytes: 8192,
-                        offset: (index * 4096) as u32,
-                        length: 4096,
-                    };
-                    let read =
-                        store.read_history_location(BlockId::for_payload(&expected), location)?;
-                    assert_eq!(read, expected);
-                    Ok::<_, io::Error>(())
-                })
-            })
-            .collect::<Vec<_>>();
-        let first = receive.recv_timeout(Duration::from_secs(2));
-        let second = receive.recv_timeout(Duration::from_secs(2));
-        *release.0.lock().unwrap() = true;
-        release.1.notify_all();
-        for worker in workers {
-            worker.join().unwrap().unwrap();
-        }
-        assert!(
-            first.is_ok() && second.is_ok(),
-            "both reads must enter I/O without serial source ownership"
-        );
-    }
-
-    #[test]
-    fn seekable_v2_loose_block_compresses_history_source_and_supports_random_access() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let mut source = Vec::with_capacity(200 * 1024);
-        source.extend_from_slice(b"TDBHIS01");
-        let chunk_pattern = b"{\"role\":\"assistant\",\"content\":\"structured agent transcript turn with repeated metadata keys\"}\n";
-        while source.len() < 200 * 1024 {
-            let take = (200 * 1024 - source.len()).min(chunk_pattern.len());
-            source.extend_from_slice(&chunk_pattern[..take]);
-        }
-        let source_len = source.len() as u32;
-        let source_id = store.put_loose(&source).unwrap();
-        let path = store.path(source_id);
-        let on_disk_len = std::fs::metadata(&path).unwrap().len();
-        assert!(
-            on_disk_len < (source.len() as u64) / 4,
-            "expected >=4x compression on seekable v2 history block, got {on_disk_len} vs {}",
-            source.len()
-        );
-
-        // Cold reopen verifies full-block v2 decode and CRC32C + BlockId checks.
-        let reopened = BlockStore::open(directory.path()).unwrap();
-        assert_eq!(reopened.get(source_id).unwrap(), source);
-
-        // Random-access slices: single chunk, cross-boundary, multi-chunk, and final partial chunk.
-        let slices: &[(u32, u32)] = &[
-            (16, 4096),
-            (65_000, 2_048),
-            (60_000, 75_000),
-            (source_len - 4_096, 4_096),
-        ];
-        for &(offset, length) in slices {
-            let expected = &source[offset as usize..(offset + length) as usize];
-            let loc = crate::history_payload::PayloadLocation {
-                source: source_id,
-                source_bytes: source_len,
-                offset,
-                length,
-            };
-            let actual = reopened
-                .read_history_location(BlockId::for_payload(expected), loc)
-                .unwrap();
-            assert_eq!(actual, expected);
-        }
-        assert_eq!(
-            reopened.history_source_handles.lock().unwrap().entries.len(),
-            1,
-            "history source handle should be reused across slices"
-        );
-
-        // Corrupting a compressed byte fails closed on both whole-block and slice reads.
-        let mut corrupted = std::fs::read(&path).unwrap();
-        corrupted[V2_HEADER_BYTES + 2] ^= 0x5a;
-        std::fs::write(&path, &corrupted).unwrap();
-        let loc0 = crate::history_payload::PayloadLocation {
-            source: source_id,
-            source_bytes: source_len,
-            offset: 16,
-            length: 4096,
-        };
-        let err = reopened
-            .read_history_location(BlockId::for_payload(&source[16..4112]), loc0)
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(
-            reopened.history_source_handles.lock().unwrap().entries.is_empty(),
-            "corrupted handle must be evicted on read failure"
-        );
-        let cold = BlockStore::open(directory.path()).unwrap();
-        assert_eq!(
-            cold.get(source_id).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        // Truncating the v2 file fails closed on both open_history_source and whole-block read.
-        std::fs::write(&path, &corrupted[..V2_HEADER_BYTES + 8]).unwrap();
-        assert_eq!(
-            cold.open_history_source(source_id, source_len)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert_eq!(
-            cold.get(source_id).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn positioned_source_read_fault_corruption_and_truncation_fail_closed() {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        let store = BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        let payload = vec![19; 4096];
-        let source_id = store.put(&payload).unwrap();
-        let location = crate::history_payload::PayloadLocation {
-            source: source_id,
-            source_bytes: 4096,
-            offset: 0,
-            length: 4096,
-        };
-        let id = BlockId::for_payload(&payload);
-        assert_eq!(store.read_history_location(id, location).unwrap(), payload);
-        vfs.arm_fault(Some(FaultRule {
-            operation_number: 1,
-            action: FaultAction::ErrorBefore(io::ErrorKind::Other),
-        }))
-        .unwrap();
-        assert_eq!(
-            store
-                .read_history_location(id, location)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Other
-        );
-        assert!(store
-            .history_source_handles
-            .lock()
-            .unwrap()
-            .entries
-            .is_empty());
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(store.read_history_location(id, location).unwrap(), payload);
-        let mut file = vfs
-            .open(
-                &store.path(source_id),
-                OpenRequest {
-                    write: true,
-                    ..OpenRequest::default()
-                },
-            )
-            .unwrap();
-        file.write_all_at(HEADER_BYTES as u64, &[27]).unwrap();
-        assert_eq!(
-            store
-                .read_history_location(id, location)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(store
-            .history_source_handles
-            .lock()
-            .unwrap()
-            .entries
-            .is_empty());
-        file.write_all_at(HEADER_BYTES as u64, &[19]).unwrap();
-        assert_eq!(store.read_history_location(id, location).unwrap(), payload);
-        file.set_len(HEADER_BYTES as u64 + 1024).unwrap();
-        assert_eq!(
-            store
-                .read_history_location(id, location)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn staged_byte_counter_tracks_stage_flush_and_retire_exactly() {
-        let vfs = Arc::new(crate::vfs::DeterministicVfs::new(None));
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        let store = BlockStore::initialize_with_vfs(Path::new("/data"), vfs).unwrap();
-        let payload_a = b"staged-a".to_vec();
-        let payload_b = b"staged-bb".to_vec();
-        let (id_a, _) = store.put_deferred(&payload_a).unwrap();
-        let (id_b, _) = store.put_deferred(&payload_b).unwrap();
-        assert_eq!(
-            store.pending_staged_bytes().unwrap(),
-            (payload_a.len() + payload_b.len()) as u64
-        );
-        let mut flush = std::collections::BTreeSet::new();
-        flush.insert(id_a);
-        store.flush_pending_subset(&flush).unwrap();
-        assert_eq!(
-            store.pending_staged_bytes().unwrap(),
-            payload_b.len() as u64
-        );
-        let mut retire = std::collections::BTreeSet::new();
-        retire.insert(id_b);
-        store.retire_staged_payloads(&retire).unwrap();
-        assert_eq!(store.pending_staged_bytes().unwrap(), 0);
-    }
-
-    use super::*;
-    use crate::vfs::{DeterministicVfs, FaultAction, FaultRule, Operation};
-    use std::fs::OpenOptions;
-    use std::io::{Seek, SeekFrom, Write};
-
-    const ENTRY: usize = BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES;
-
-    fn loose_block_path(data_dir: &Path, id: BlockId) -> PathBuf {
-        let hexadecimal = id.to_hex();
-        data_dir
-            .join("blocks")
-            .join(&hexadecimal[..2])
-            .join(format!("{hexadecimal}.blk"))
-    }
-
-    /// The guard must not widen or narrow what this engine reads: a v1 store
-    /// opens and serves its blocks, and the newest writable format (v2) is
-    /// still accepted.
-    #[test]
-    fn an_authority_with_v1_blocks_opens_and_serves_them() {
-        let directory = tempfile::tempdir().unwrap();
-        let authority =
-            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
-        let payload = b"a v1 loose block".to_vec();
-        let id = authority.block_store_shared().put(&payload).unwrap();
-        drop(authority);
-        let path = loose_block_path(directory.path(), id);
-        let encoded = std::fs::read(&path).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
-            FORMAT_VERSION
-        );
-
-        let reopened = crate::authority::AuthorityDatabase::open(directory.path()).unwrap();
-        assert_eq!(reopened.read_block_for_test(id).unwrap(), payload);
-    }
-
-    /// A store with a v2 block, opened as an engine that predates the v2
-    /// format, must answer one typed refusal before any payload is read. The
-    /// compressed payload is corrupted so a payload read would fail its CRC;
-    /// the guard's answer can only come from the 16-byte header.
-    #[test]
-    fn an_engine_that_predates_the_block_format_refuses_at_open_before_reading_payload() {
-        let directory = tempfile::tempdir().unwrap();
-        let authority =
-            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
-        let payload = vec![b'a'; 128 * 1024];
-        let id = authority.block_store_shared().put(&payload).unwrap();
-        drop(authority);
-        let path = loose_block_path(directory.path(), id);
-        let mut encoded = std::fs::read(&path).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
-            COMPRESSED_BLOCK_VERSION
-        );
-        encoded[V2_HEADER_BYTES] ^= 0x5a;
-        std::fs::write(&path, &encoded).unwrap();
-
-        let error = with_supported_block_version_for_test(1, || {
-            crate::authority::AuthorityDatabase::open(directory.path())
-        })
-        .err()
-        .expect("the older engine refuses the v2 store");
-        let refusal = unsupported_block_format(&error).expect("typed open refusal");
-        assert_eq!(refusal.code(), UnsupportedBlockFormat::CODE);
-        assert_eq!(refusal.found_version(), COMPRESSED_BLOCK_VERSION);
-        assert_eq!(refusal.supported_version(), 1);
-        assert_eq!(refusal.authority(), directory.path());
-        assert_eq!(refusal.block_path(), path.as_path());
-        let message = error.to_string();
-        assert!(message.contains("upgrade the engine"), "{message}");
-        assert!(
-            message.contains("restore the authority from a backup"),
-            "{message}"
-        );
-    }
-
-    /// A refused open holds no lease, cache or partial reader: the same
-    /// authority opens at its real supported version and serves the block.
-    #[test]
-    fn a_refused_open_leaves_no_partial_authority_behind() {
-        let directory = tempfile::tempdir().unwrap();
-        let authority =
-            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
-        let payload = vec![b'r'; 128 * 1024];
-        let id = authority.block_store_shared().put(&payload).unwrap();
-        drop(authority);
-
-        let error = with_supported_block_version_for_test(1, || {
-            crate::authority::AuthorityDatabase::open(directory.path())
-        })
-        .err()
-        .expect("the older engine refuses the v2 store");
-        assert!(unsupported_block_format(&error).is_some(), "{error}");
-
-        let reopened = crate::authority::AuthorityDatabase::open(directory.path()).unwrap();
-        assert_eq!(reopened.read_block_for_test(id).unwrap(), payload);
-    }
-
-    /// The current engine still refuses a format newer than the one it reads:
-    /// 1. At open in O(1) when `store-format.v1` records the newer version;
-    /// 2. At open via header-scan fallback for legacy unmarked stores without
-    ///    `store-format.v1`;
-    /// 3. At read time with the same typed `UnsupportedBlockFormat` error if a
-    ///    synthetic future `.blk` file bypasses `store-format.v1`.
-    #[test]
-    fn the_open_guard_refuses_a_block_format_newer_than_this_engine() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let id = store.put_loose(b"a block from the future").unwrap();
-        let path = store.path(id);
-        drop(store);
-        let future = MAX_SUPPORTED_BLOCK_VERSION + 1;
-        let mut encoded = std::fs::read(&path).unwrap();
-        encoded[8..12].copy_from_slice(&future.to_le_bytes());
-        std::fs::write(&path, &encoded).unwrap();
-
-        // Synthetic future block injected behind an older store-format.v1 is
-        // still refused with typed UnsupportedBlockFormat on read.
-        let reopened = BlockStore::open(directory.path()).unwrap();
-        reopened.set_cache_capacity_bytes(0).unwrap();
-        let read_error = reopened.get(id).unwrap_err();
-        let read_refusal = unsupported_block_format(&read_error).expect("typed read refusal");
-        assert_eq!(read_refusal.found_version(), future);
-        assert_eq!(read_refusal.supported_version(), MAX_SUPPORTED_BLOCK_VERSION);
-        drop(reopened);
-
-        // When a future engine writes `store-format.v1`, open refuses in O(1).
-        let witness = path
-            .strip_prefix(directory.path())
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned();
-        crate::store_format::write_manifest_for_test(
-            directory.path(),
-            &RealVfs,
-            &crate::store_format::StoreFormatManifest {
-                generation: 2,
-                max_loose_block_version: future,
-                max_segment_version: FORMAT_VERSION,
-                witness_block_path: witness,
-                witness_segment_path: String::new(),
-            },
-        )
-        .unwrap();
-        let error = BlockStore::open(directory.path())
-            .err()
-            .expect("the current engine refuses a newer format via store-format.v1");
-        let refusal = unsupported_block_format(&error).expect("typed open refusal");
-        assert_eq!(refusal.found_version(), future);
-        assert_eq!(refusal.supported_version(), MAX_SUPPORTED_BLOCK_VERSION);
-        assert_eq!(refusal.block_path(), path.as_path());
-
-        // Legacy unmarked store (without store-format.v1) falls back to header
-        // scan and refuses at open too.
-        std::fs::remove_file(directory.path().join(crate::store_format::STORE_FORMAT_FILE))
-            .unwrap();
-        let error = BlockStore::open(directory.path())
-            .err()
-            .expect("the current engine refuses an unmarked newer format");
-        let refusal = unsupported_block_format(&error).expect("typed open refusal");
-        assert_eq!(refusal.found_version(), future);
-        assert_eq!(refusal.supported_version(), MAX_SUPPORTED_BLOCK_VERSION);
-    }
-
-    /// The scan pays one 16-byte header read per loose block and reads no
-    /// payload: nine blocks cost exactly nine Open/Read operations.
-    #[test]
-    fn the_open_guard_reads_one_header_per_loose_block_and_no_payload() {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        let root = Path::new("/data");
-        vfs.create_dir(root).unwrap();
-        let store = BlockStore::initialize_with_vfs(root, vfs.clone()).unwrap();
-        for value in 0..8_u8 {
-            store.put(&[value; 40]).unwrap();
-        }
-        let v2_payload = vec![b'q'; 128 * 1024];
-        store.put(&v2_payload).unwrap();
-        drop(store);
-
-        let before = vfs.trace().unwrap().len();
-        let scanned =
-            scan_loose_block_headers(root, vfs.as_ref(), MAX_SUPPORTED_BLOCK_VERSION).unwrap();
-        let trace = vfs.trace().unwrap();
-        let operations = &trace[before..];
-        assert_eq!(scanned, 9);
-        assert_eq!(
-            operations.iter().filter(|op| **op == Operation::Open).count(),
-            9
-        );
-        assert_eq!(
-            operations.iter().filter(|op| **op == Operation::Read).count(),
-            9
-        );
-
-        let error = scan_loose_block_headers(root, vfs.as_ref(), 1).unwrap_err();
-        assert_eq!(
-            unsupported_block_format(&error).unwrap().found_version(),
-            COMPRESSED_BLOCK_VERSION
-        );
-    }
-
-    /// A shard whose directory overflowed keeps its blocks under
-    /// `blocks-overflow/<xx>/<yy>/`; the open guard scans those too.
-    #[test]
-    fn the_open_guard_scans_overflow_blocks_too() {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        let root = Path::new("/data");
-        vfs.create_dir(root).unwrap();
-        vfs.create_dir(&root.join("blocks")).unwrap();
-        let overflow_shard = root.join(OVERFLOW_DIRECTORY).join("ab");
-        let overflow_leaf = overflow_shard.join("cd");
-        vfs.create_dir(&root.join(OVERFLOW_DIRECTORY)).unwrap();
-        vfs.create_dir(&overflow_shard).unwrap();
-        vfs.create_dir(&overflow_leaf).unwrap();
-        let name = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899.blk";
-        let path = overflow_leaf.join(name);
-        let mut file = vfs
-            .open(
-                &path,
-                OpenRequest {
-                    write: true,
-                    create_new: true,
-                    ..OpenRequest::default()
-                },
-            )
-            .unwrap();
-        let mut header = [0_u8; HEADER_BYTES];
-        header[..8].copy_from_slice(MAGIC);
-        header[8..12].copy_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
-        file.write_all_at(0, &header).unwrap();
-        drop(file);
-
-        let error = scan_loose_block_headers(root, vfs.as_ref(), 1).unwrap_err();
-        let refusal = unsupported_block_format(&error).expect("typed overflow refusal");
-        assert_eq!(refusal.found_version(), COMPRESSED_BLOCK_VERSION);
-        assert_eq!(refusal.block_path(), path.as_path());
-    }
-
-    fn numbered_id(value: u64) -> BlockId {
-        let mut id = [0_u8; 32];
-        id[..8].copy_from_slice(&value.to_le_bytes());
-        BlockId(id)
-    }
-
-    #[test]
-    fn verified_payload_cache_hits_keep_metadata_constant_and_preserve_lru() {
-        let first = BlockId::for_payload(b"aaaa");
-        let second = BlockId::for_payload(b"bbbb");
-        let third = BlockId::for_payload(b"cccc");
-        let mut cache = BlockPayloadCache::new(2 * (4 + ENTRY));
-        cache.insert(first, b"aaaa");
-        cache.insert(second, b"bbbb");
-        for _ in 0..100_000 {
-            assert_eq!(cache.get(first).unwrap().as_slice(), b"aaaa");
-        }
-        assert_eq!(cache.slots.len(), 2, "hits never allocate recency metadata");
-        assert_eq!(cache.oldest_first(), vec![second, first]);
-        cache.insert(third, b"cccc");
-        assert!(cache.get(second).is_none());
-        assert_eq!(cache.get(first).unwrap().as_slice(), b"aaaa");
-        cache.set_capacity_bytes(4 + ENTRY);
-        assert!(cache.get(third).is_none());
-        assert_eq!(cache.get(first).unwrap().as_slice(), b"aaaa");
-        cache.remove(first);
-        assert!(cache.get(first).is_none());
-        assert_eq!(cache.resident_bytes, 0);
-        assert_eq!(cache.len(), 0);
-    }
-
-    #[test]
-    fn payload_cache_metadata_is_bounded_even_without_payload_bytes() {
-        // Cache policy is independent of content verification, which belongs
-        // to the caller. Zero-byte entries are bounded by the per-entry charge.
-        let mut cache = BlockPayloadCache::new(100 * ENTRY);
-        for value in 0..1_000 {
-            cache.insert_shared(numbered_id(value), Arc::new(Vec::new()));
-        }
-        assert_eq!(cache.len(), 100);
-        assert_eq!(cache.resident_bytes, 100 * ENTRY);
-        assert_eq!(
-            cache.slots.len(),
-            100,
-            "evicted slots are reused, not appended"
-        );
-        assert!(cache.get(numbered_id(899)).is_none());
-        assert!(cache.get(numbered_id(900)).is_some());
-        cache.set_capacity_bytes(0);
-        assert_eq!(cache.index.capacity(), 0);
-        assert_eq!(cache.slots.capacity(), 0);
-        assert_eq!(cache.free_slots.capacity(), 0);
-        cache.insert(BlockId([7; 32]), b"");
-        cache.insert_shared(BlockId([8; 32]), Arc::new(Vec::new()));
-        assert_eq!(cache.len(), 0);
-        assert!(cache.slots.is_empty());
-    }
-
-    #[test]
-    fn shared_payload_cache_charges_capacity_and_releases_evicted_handles() {
-        let mut payload = Vec::with_capacity(1024);
-        payload.extend_from_slice(b"short");
-        let id = BlockId::for_payload(&payload);
-        let payload = Arc::new(payload);
-        let mut cache = BlockPayloadCache::new(1024);
-        cache.insert_shared(id, Arc::clone(&payload));
-        assert!(
-            cache.get(id).is_none(),
-            "allocated capacity plus overhead exceeds the budget"
-        );
-        assert_eq!(Arc::strong_count(&payload), 1);
-        cache.set_capacity_bytes(payload.capacity() + ENTRY);
-        cache.insert_shared(id, Arc::clone(&payload));
-        assert_eq!(cache.resident_bytes, payload.capacity() + ENTRY);
-        assert_eq!(Arc::strong_count(&payload), 2);
-        cache.insert(BlockId::for_payload(b"x"), b"x");
-        assert!(cache.get(id).is_none());
-        assert_eq!(Arc::strong_count(&payload), 1);
-        assert_eq!(cache.resident_bytes, 1 + ENTRY);
-    }
-
-    #[test]
-    fn byte_budget_admits_small_blocks_beyond_the_former_count_cap() {
-        // 2026-10-27: live loose blocks were p50 2,120 B, and the former
-        // 65,536-entry cap held ~1-2% of an 11.5 GB budget.
-        let blocks = 200_000_u64;
-        let mut cache = BlockPayloadCache::new(blocks as usize * (64 + ENTRY));
-        for value in 0..blocks {
-            cache.insert_shared(numbered_id(value), Arc::new(vec![0_u8; 64]));
-        }
-        assert_eq!(cache.len(), blocks as usize);
-        assert!(
-            cache.get(numbered_id(0)).is_some(),
-            "the oldest small block is still resident"
-        );
-        cache.insert_shared(numbered_id(blocks), Arc::new(vec![0_u8; 64]));
-        assert!(
-            cache.get(numbered_id(1)).is_none(),
-            "the byte budget evicts the least recent block"
-        );
-        assert_eq!(cache.resident_bytes, blocks as usize * (64 + ENTRY));
-    }
-
-    #[test]
-    fn payload_cache_matches_a_reference_lru_under_mixed_operations() {
-        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let capacity = 6 * (48 + ENTRY);
-        let mut cache = BlockPayloadCache::new(capacity);
-        // Reference: oldest-first order with byte accounting.
-        let mut model: Vec<(BlockId, usize)> = Vec::new();
-        let charge = |length: usize| length + ENTRY;
-        for _ in 0..20_000 {
-            let id = numbered_id(next() % 24);
-            match next() % 5 {
-                0 | 1 => {
-                    let length = (next() % 96) as usize;
-                    cache.insert_shared(id, Arc::new(vec![1_u8; length]));
-                    if charge(length) <= capacity {
-                        model.retain(|(existing, _)| *existing != id);
-                        model.push((id, length));
-                        while model.iter().map(|(_, bytes)| charge(*bytes)).sum::<usize>()
-                            > capacity
-                        {
-                            model.remove(0);
-                        }
-                    }
-                }
-                2 => {
-                    let hit = cache.get(id).map(|payload| payload.len());
-                    let position = model.iter().position(|(existing, _)| *existing == id);
-                    assert_eq!(hit, position.map(|index| model[index].1));
-                    if let Some(index) = position {
-                        let entry = model.remove(index);
-                        model.push(entry);
-                    }
-                }
-                3 => {
-                    let peeked = cache.peek_shared(id).map(|payload| payload.len());
-                    assert_eq!(
-                        peeked,
-                        model
-                            .iter()
-                            .find(|(existing, _)| *existing == id)
-                            .map(|(_, bytes)| *bytes)
-                    );
-                }
-                _ => {
-                    cache.remove(id);
-                    model.retain(|(existing, _)| *existing != id);
-                }
-            }
-            assert_eq!(
-                cache.oldest_first(),
-                model.iter().map(|(id, _)| *id).collect::<Vec<_>>()
-            );
-            assert_eq!(
-                cache.resident_bytes,
-                model.iter().map(|(_, bytes)| charge(*bytes)).sum::<usize>()
-            );
-        }
-    }
-
-    #[test]
-    fn catalog_addition_keeps_cached_payloads_but_dropping_a_segment_clears_them() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let segments = store.payload_segment_store().unwrap();
-        let mut references = Vec::new();
-        let mut ids = Vec::new();
-        for index in 0..2_u8 {
-            let payload = format!("catalog-cache-{index}").into_bytes();
-            let id = BlockId::for_payload(&payload);
-            let segment = segments
-                .create(Uuid::from_bytes([index + 60; 16]), vec![id], |_| {
-                    Ok(payload.clone())
-                })
-                .unwrap();
-            references.push(
-                PayloadSegmentReference::new(
-                    segment.metadata(),
-                    segment.first_block_id(),
-                    segment.last_block_id(),
-                )
-                .unwrap(),
-            );
-            ids.push(id);
-        }
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![references[0]]).unwrap())
-            .unwrap();
-        store.get(ids[0]).unwrap();
-        let cached = |store: &BlockStore| store.cache.read().unwrap().peek_shared(ids[0]).is_some();
-        assert!(cached(&store));
-        store
-            .install_payload_manifest(
-                PayloadManifest::new(vec![references[0], references[1]]).unwrap(),
-            )
-            .unwrap();
-        assert!(
-            cached(&store),
-            "a pure catalog addition keeps verified payloads warm"
-        );
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![references[1]]).unwrap())
-            .unwrap();
-        assert!(
-            !cached(&store),
-            "a dropped segment may have held the last durable copy dedup would trust"
-        );
-    }
-
-    /// A full catalog adopts each background pack by merging it into an
-    /// existing segment, which the replacement catalog drops. Every block of
-    /// the dropped segment lives on in the merged one, so clearing the whole
-    /// payload cache on that drop (2026-10-28: once per adoption) only forced
-    /// cold reads. A block whose last catalogued copy really is dropped still
-    /// leaves the cache and stops proving existence to dedup.
-    #[test]
-    fn dropping_a_segment_evicts_only_payloads_without_a_surviving_added_copy() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let segments = store.payload_segment_store().unwrap();
-        let payload = |name: &str| name.as_bytes().to_vec();
-        let make = |seed: u8, names: &[&str]| {
-            let payloads: std::collections::BTreeMap<BlockId, Vec<u8>> = names
-                .iter()
-                .map(|name| (BlockId::for_payload(name.as_bytes()), payload(name)))
-                .collect();
-            let segment = segments
-                .create(
-                    Uuid::from_bytes([seed; 16]),
-                    payloads.keys().copied().collect(),
-                    |id| Ok(payloads[&id].clone()),
-                )
-                .unwrap();
-            PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )
-            .unwrap()
-        };
-        let merged_away = make(81, &["re-homed", "retired"]);
-        let untouched = make(82, &["untouched"]);
-        let merged = make(83, &["re-homed", "incoming"]);
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![merged_away, untouched]).unwrap())
-            .unwrap();
-        for name in ["re-homed", "retired", "untouched"] {
-            assert_eq!(
-                store.get(BlockId::for_payload(name.as_bytes())).unwrap(),
-                payload(name)
-            );
-        }
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![merged, untouched]).unwrap())
-            .unwrap();
-        let cached = |name: &str| {
-            store
-                .cache
-                .read()
-                .unwrap()
-                .peek_shared(BlockId::for_payload(name.as_bytes()))
-                .is_some()
-        };
-        assert!(
-            cached("re-homed"),
-            "a block the added segment holds stays warm across the drop"
-        );
-        assert!(
-            cached("untouched"),
-            "blocks of unchanged segments stay warm"
-        );
-        assert!(
-            !cached("retired"),
-            "a block whose last catalogued copy was dropped leaves the cache"
-        );
-        assert_eq!(
-            store.put_deferred(b"retired").unwrap(),
-            (BlockId::for_payload(b"retired"), true),
-            "dedup must restage content whose only copy was dropped"
-        );
-        assert_eq!(
-            store.put_deferred(b"re-homed").unwrap(),
-            (BlockId::for_payload(b"re-homed"), false)
-        );
-    }
-
-    /// Builds `segments` catalogued segments whose content IDs, like every
-    /// production pack/merge output, span the whole ID space, so neither the
-    /// first/last range nor 16-bit prefix routing can exclude any of them.
-    /// Returns one probe ID per segment, ordered by segment.
-    fn full_range_catalog(
-        store: &BlockStore,
-        segments: usize,
-        blocks: usize,
-    ) -> (Vec<PayloadSegmentReference>, Vec<BlockId>) {
-        let segment_store = store.payload_segment_store().unwrap();
-        let mut references = Vec::with_capacity(segments);
-        let mut probes = Vec::with_capacity(segments);
-        for segment_number in 0..segments {
-            let payloads: std::collections::BTreeMap<BlockId, Vec<u8>> = (0..blocks)
-                .map(|block_number| {
-                    let bytes = format!("catalog-{segment_number}-{block_number}").into_bytes();
-                    (BlockId::for_payload(&bytes), bytes)
-                })
-                .collect();
-            let mut segment_id = [0xc5_u8; 16];
-            segment_id[..8].copy_from_slice(&(segment_number as u64).to_be_bytes());
-            let segment = segment_store
-                .create(
-                    Uuid::from_bytes(segment_id),
-                    payloads.keys().copied().collect(),
-                    |id| Ok(payloads[&id].clone()),
-                )
-                .unwrap();
-            references.push(
-                PayloadSegmentReference::new(
-                    segment.metadata(),
-                    segment.first_block_id(),
-                    segment.last_block_id(),
-                )
-                .unwrap(),
-            );
-            probes.push(*payloads.keys().nth(blocks / 2).unwrap());
-        }
-        (references, probes)
-    }
-
-    /// Production shape on 2026-10-28: a full catalog of full-range segments
-    /// and an index/filter budget that holds the membership filters of only
-    /// part of it. A cold packed read verified the index of every candidate
-    /// segment without a retained filter, so one miss read gigabytes of
-    /// indexes. Retained negative filters for the whole installed catalog keep
-    /// a cold read to its owning segment plus rare filter false positives.
-    #[test]
-    fn cold_packed_reads_verify_a_bounded_number_of_segment_indexes() {
-        const SEGMENTS: usize = 128;
-        const BLOCKS: usize = 512;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (references, probes) = full_range_catalog(&store, SEGMENTS, BLOCKS);
-        // 512 blocks x 16 bits = 1 KiB per filter: a 128 KiB index/filter
-        // budget keeps the filters of 32 of the 128 segments under the
-        // previous one-quarter membership share.
-        store.set_segment_index_cache_bytes(128 * 1024).unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        let reads = |vfs: &DeterministicVfs| {
-            vfs.trace()
-                .unwrap()
-                .iter()
-                .filter(|operation| **operation == Operation::Read)
-                .count()
-        };
-        let before = reads(&vfs);
-        for id in &probes {
-            assert!(store.get(*id).unwrap().starts_with(b"catalog-"));
-        }
-        let per_cold_read = (reads(&vfs) - before) as f64 / probes.len() as f64;
-        // One owning segment costs three framing reads plus the payload read.
-        assert!(
-            per_cold_read <= 8.0,
-            "cold packed read verified {per_cold_read:.1} reads per block across {SEGMENTS} segments"
-        );
-    }
-
-    /// Production shape on 2026-10-30: the routing share of the index budget
-    /// indexes a few dozen of 4,091 full-range segments, and every catalog
-    /// publication re-verified the index of each remaining segment only to
-    /// recompute a route that still could not fit (about 5.4 GB per install).
-    #[test]
-    fn catalog_install_reads_only_segments_whose_route_is_unknown() {
-        const SEGMENTS: usize = 48;
-        const BLOCKS: usize = 512;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (mut references, probes) = full_range_catalog(&store, SEGMENTS + 1, BLOCKS);
-        let added = references.pop().unwrap();
-        // About 510 distinct prefixes per segment cost ~128 KiB of route budget:
-        // a 2 MiB index budget routes two segments and leaves the 256-byte
-        // minimum for every other one, which therefore stays fallback.
-        store
-            .set_segment_index_cache_bytes(2 * 1024 * 1024)
-            .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        let reads = |vfs: &DeterministicVfs| {
-            vfs.trace()
-                .unwrap()
-                .iter()
-                .filter(|operation| **operation == Operation::Read)
-                .count()
-        };
-        let before = reads(&vfs);
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        assert_eq!(
-            reads(&vfs) - before,
-            0,
-            "an unchanged catalog re-read segment indexes"
-        );
-        references.push(added);
-        let before = reads(&vfs);
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        // Header, trailer and index of the one added segment.
-        assert_eq!(
-            reads(&vfs) - before,
-            3,
-            "a one-segment publication re-read other segment indexes"
-        );
-        assert!(
-            store.filter_covers_installed_catalog(&store.packed_filter.read().unwrap()),
-            "the same index read covers the packed filter"
-        );
-        for id in &probes {
-            assert!(store.get(*id).unwrap().starts_with(b"catalog-"));
-        }
-    }
-
-    /// A negative filter answer is exact only for its own publication. Loose
-    /// compaction packs a block, installs the catalog, then removes the loose
-    /// file; a lookup whose negative answer predates that install and whose
-    /// loose probe follows the removal must still find the packed block.
-    #[test]
-    fn negative_answer_rechecks_a_catalog_published_after_it() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (mut catalog, _) = full_range_catalog(&store, 4, 16);
-        store
-            .install_payload_manifest(PayloadManifest::new(catalog.clone()).unwrap())
-            .unwrap();
-        let payload = b"loose until compaction packs it".to_vec();
-        let id = store.put(&payload).unwrap();
-        let excluded_at = store.packed_filter_excludes(id).unwrap();
-        assert!(
-            excluded_at.is_some(),
-            "a covering filter excludes a loose block"
-        );
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(catalog_segment_id(9), vec![id], |_| Ok(payload.clone()))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store.verify_payload_segment(&reference).unwrap();
-        catalog.push(reference);
-        store
-            .install_payload_manifest(PayloadManifest::new(catalog).unwrap())
-            .unwrap();
-        store.remove_blocks(&[id]).unwrap();
-        assert_eq!(
-            store.get_loose_after_catalog(id, excluded_at).unwrap(),
-            payload
-        );
-        // Under an unchanged catalog the answer stays exact and touches no segment.
-        let missing = BlockId::for_payload(b"never written");
-        let current = store.packed_filter_excludes(missing).unwrap();
-        assert!(current.is_some());
-        crate::payload_segment::read_path_counters::take();
-        assert_eq!(
-            store
-                .get_loose_after_catalog(missing, current)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::NotFound
-        );
-        assert_eq!(crate::payload_segment::read_path_counters::take().0, 0);
-    }
-
-    type RaceHook = Box<dyn FnOnce() + Send>;
-
-    /// Runs a hook right before the next stat or open of one armed path: an
-    /// online-GC hold that publishes or unlinks between two steps of a reader
-    /// or writer running off the authority mutex.
-    struct LooseRaceVfs {
-        inner: DeterministicVfs,
-        before_metadata: Mutex<Option<(PathBuf, RaceHook)>>,
-        before_open: Mutex<Option<(PathBuf, RaceHook)>>,
-    }
-
-    impl LooseRaceVfs {
-        fn new() -> Arc<Self> {
-            let inner = DeterministicVfs::new(None);
-            inner.create_dir(Path::new("/data")).unwrap();
-            inner.sync_directory(Path::new("/")).unwrap();
-            Arc::new(Self {
-                inner,
-                before_metadata: Mutex::new(None),
-                before_open: Mutex::new(None),
-            })
-        }
-
-        fn arm_before_metadata(&self, path: PathBuf, hook: impl FnOnce() + Send + 'static) {
-            *self.before_metadata.lock().unwrap() = Some((path, Box::new(hook)));
-        }
-
-        fn arm_before_open(&self, path: PathBuf, hook: impl FnOnce() + Send + 'static) {
-            *self.before_open.lock().unwrap() = Some((path, Box::new(hook)));
-        }
-
-        /// The unlink of an online-GC hold right before the next open of `path`.
-        fn unlink_before_open(&self, path: PathBuf) {
-            let inner = self.inner.clone();
-            self.arm_before_open(path.clone(), move || inner.remove_file(&path).unwrap());
-        }
-
-        fn fire(armed: &Mutex<Option<(PathBuf, RaceHook)>>, path: &Path) {
-            let hook = {
-                let mut armed = armed.lock().unwrap();
-                match armed.take() {
-                    Some((armed_path, hook)) if armed_path == path => Some(hook),
-                    other => {
-                        *armed = other;
-                        None
-                    }
-                }
-            };
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-    }
-
-    impl Vfs for LooseRaceVfs {
-        fn supports_buffered_wal_writes(&self) -> bool {
-            self.inner.supports_buffered_wal_writes()
-        }
-        fn filesystem_capacity(&self, path: &Path) -> io::Result<crate::vfs::FilesystemCapacity> {
-            self.inner.filesystem_capacity(path)
-        }
-        fn open(&self, path: &Path, request: OpenRequest) -> io::Result<Box<dyn VfsFile>> {
-            Self::fire(&self.before_open, path);
-            self.inner.open(path, request)
-        }
-        fn open_positioned_reader(
-            &self,
-            path: &Path,
-        ) -> io::Result<Option<Arc<dyn VfsPositionedReader>>> {
-            self.inner.open_positioned_reader(path)
-        }
-        fn create_dir(&self, path: &Path) -> io::Result<()> {
-            self.inner.create_dir(path)
-        }
-        fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
-            self.inner.rename(source, destination)
-        }
-        fn remove_file(&self, path: &Path) -> io::Result<()> {
-            self.inner.remove_file(path)
-        }
-        fn metadata(&self, path: &Path) -> io::Result<FileKind> {
-            Self::fire(&self.before_metadata, path);
-            self.inner.metadata(path)
-        }
-        fn read_directory(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-            self.inner.read_directory(path)
-        }
-        fn read_directory_entries(
-            &self,
-            path: &Path,
-        ) -> io::Result<Vec<crate::vfs::DirectoryEntry>> {
-            self.inner.read_directory_entries(path)
-        }
-        fn read_directory_bounded(
-            &self,
-            path: &Path,
-            maximum: usize,
-        ) -> io::Result<crate::vfs::BoundedDirectoryEntries> {
-            self.inner.read_directory_bounded(path, maximum)
-        }
-        fn match_directory_prefix_bounded(
-            &self,
-            path: &Path,
-            prefix: &str,
-            maximum: usize,
-            matches: usize,
-        ) -> io::Result<crate::vfs::BoundedDirectoryMatches> {
-            self.inner
-                .match_directory_prefix_bounded(path, prefix, maximum, matches)
-        }
-        fn sync_directory(&self, path: &Path) -> io::Result<()> {
-            self.inner.sync_directory(path)
-        }
-    }
-
-    /// A store whose every read reaches the disk paths under test.
-    fn race_store() -> (Arc<LooseRaceVfs>, Arc<BlockStore>) {
-        let vfs = LooseRaceVfs::new();
-        let store =
-            Arc::new(BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap());
-        store.set_cache_capacity_bytes(0).unwrap();
-        (vfs, store)
-    }
-
-    /// A verified, unpublished segment holding exactly `payload`.
-    fn segment_holding(
-        store: &BlockStore,
-        segment_number: usize,
-        payload: &[u8],
-    ) -> PayloadSegmentReference {
-        let id = BlockId::for_payload(payload);
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(catalog_segment_id(segment_number), vec![id], |_| {
-                Ok(payload.to_vec())
-            })
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store.verify_payload_segment(&reference).unwrap();
-        reference
-    }
-
-    /// Read order for a block that is both loose and packed while the catalog
-    /// holding it stays installed (docs/TOFUDB_ONLINE_GC.md, "Redundant loose
-    /// copies of catalogued blocks"). Under a covering filter every read path
-    /// resolves the segment and never opens the loose file. Before the filter
-    /// is built (a clean open) `get` tries the loose file first, and a copy
-    /// unlinked between that stat and its open falls through to the same
-    /// segment. No path reports the block missing.
-    #[test]
-    fn a_catalogued_block_reads_through_its_segment_whatever_happens_to_its_loose_copy() {
-        let (vfs, store) = race_store();
-        let (mut catalog, _) = full_range_catalog(&store, 4, 16);
-        let payload = b"both loose and packed".to_vec();
-        let id = store.put_loose(&payload).unwrap();
-        let path = store.path(id);
-        catalog.push(segment_holding(&store, 9, &payload));
-        let manifest = PayloadManifest::new(catalog).unwrap();
-        store.install_payload_manifest(manifest.clone()).unwrap();
-        let loose_opened = Arc::new(AtomicBool::new(false));
-        let arm_unlink = |opened: &Arc<AtomicBool>| {
-            let inner = vfs.inner.clone();
-            let opened = Arc::clone(opened);
-            let unlinked = path.clone();
-            vfs.arm_before_open(path.clone(), move || {
-                opened.store(true, Ordering::SeqCst);
-                inner.remove_file(&unlinked).unwrap();
-            });
-        };
-        arm_unlink(&loose_opened);
-        assert_eq!(store.get(id).unwrap(), payload);
-        assert_eq!(store.get_traversal(id).unwrap(), payload);
-        assert_eq!(*store.get_shared(id).unwrap(), payload);
-        assert_eq!(*store.get_materialized_shared(id).unwrap(), payload);
-        assert_eq!(
-            store.traversal_reader(|| Ok(())).unwrap().get(id).unwrap(),
-            payload
-        );
-        assert!(
-            !loose_opened.load(Ordering::SeqCst),
-            "a covering filter never sends a catalogued block to its loose copy"
-        );
-
-        let reopened = BlockStore::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        reopened.set_cache_capacity_bytes(0).unwrap();
-        reopened
-            .install_recovery_payload_manifest(manifest)
-            .unwrap();
-        assert!(
-            !reopened.packed_filter.read().unwrap().built,
-            "fixture: a clean open builds no filter"
-        );
-        assert_eq!(reopened.get(id).unwrap(), payload);
-        assert!(
-            loose_opened.load(Ordering::SeqCst),
-            "an unbuilt filter tries the loose copy first"
-        );
-        assert_eq!(
-            vfs.inner.metadata(&path).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        assert_eq!(reopened.get(id).unwrap(), payload);
-        assert_eq!(reopened.get_traversal(id).unwrap(), payload);
-        assert_eq!(
-            reopened
-                .traversal_reader(|| Ok(()))
-                .unwrap()
-                .get(id)
-                .unwrap(),
-            payload
-        );
-    }
-
-    /// A reader whose catalog view predates the publication that packed a
-    /// block can find the block's loose copy at its stat and lose it before
-    /// its open: loose compaction removes each copy right after it publishes,
-    /// and the online collector removes every loose copy of a catalogued
-    /// block. Such a miss consults the installed catalog like a missing file
-    /// does. Before the fix the open's NotFound reached the reader.
-    #[test]
-    fn a_loose_copy_unlinked_between_a_readers_stat_and_open_resolves_through_the_new_catalog() {
-        let (vfs, store) = race_store();
-        let (mut catalog, _) = full_range_catalog(&store, 4, 16);
-        store
-            .install_payload_manifest(PayloadManifest::new(catalog.clone()).unwrap())
-            .unwrap();
-        let payload = b"loose until a publication packs it".to_vec();
-        let id = store.put_loose(&payload).unwrap();
-        assert!(
-            store.packed_filter_excludes(id).unwrap().is_some(),
-            "fixture: a covering filter excludes it"
-        );
-        let path = store.path(id);
-        {
-            let store = Arc::clone(&store);
-            let inner = vfs.inner.clone();
-            let payload = payload.clone();
-            let unlinked = path.clone();
-            vfs.arm_before_open(path.clone(), move || {
-                catalog.push(segment_holding(&store, 9, &payload));
-                store
-                    .install_payload_manifest(PayloadManifest::new(catalog).unwrap())
-                    .unwrap();
-                inner.remove_file(&unlinked).unwrap();
-            });
-        }
-        assert_eq!(store.get(id).unwrap(), payload);
-        assert_eq!(
-            vfs.inner.metadata(&path).unwrap_err().kind(),
-            io::ErrorKind::NotFound,
-            "the copy went after the stat"
-        );
-    }
-
-    /// The same race when the filter cannot exclude the block (stale bits of
-    /// retired segments, or a false positive) and no catalogued segment was a
-    /// candidate, so the packed path probed nothing: a publication that packs
-    /// the block and unlinks its copy before the reader's stat must still be
-    /// consulted. Before the fix an empty candidate list made the miss final.
-    #[test]
-    fn a_loose_miss_with_no_catalog_candidate_rechecks_a_later_publication() {
-        let (vfs, store) = race_store();
-        let (mut catalog, _) = full_range_catalog(&store, 4, 16);
-        store
-            .install_payload_manifest(PayloadManifest::new(catalog.clone()).unwrap())
-            .unwrap();
-        let payload = b"loose behind a filter false positive".to_vec();
-        let id = store.put_loose(&payload).unwrap();
-        store.note_packed(&[id]).unwrap();
-        assert_eq!(
-            store.packed_filter_excludes(id).unwrap(),
-            None,
-            "fixture: the filter cannot exclude it"
-        );
-        assert!(
-            store.payload_segment_candidates(id).unwrap().is_empty(),
-            "fixture: no segment is a candidate"
-        );
-        let path = store.path(id);
-        {
-            let store = Arc::clone(&store);
-            let inner = vfs.inner.clone();
-            let payload = payload.clone();
-            let unlinked = path.clone();
-            vfs.arm_before_metadata(path.clone(), move || {
-                catalog.push(segment_holding(&store, 9, &payload));
-                store
-                    .install_payload_manifest(PayloadManifest::new(catalog).unwrap())
-                    .unwrap();
-                inner.remove_file(&unlinked).unwrap();
-            });
-        }
-        assert_eq!(store.get(id).unwrap(), payload);
-    }
-
-    /// Writers off the authority mutex (a rotation's encode, a pack adoption's
-    /// publication, history promotion's loose fallback) stat a loose file and
-    /// then open it, while an online-GC hold may unlink a redundant copy
-    /// between the two. `put_loose` then publishes the file like a missing
-    /// one. Before the fix the open's NotFound failed the writer.
-    #[test]
-    fn put_loose_publishes_again_a_copy_unlinked_after_its_stat() {
-        let (vfs, store) = race_store();
-        let payload = b"republished by an off-mutex writer".to_vec();
-        let id = store.put_loose(&payload).unwrap();
-        vfs.unlink_before_open(store.path(id));
-        assert_eq!(store.put_loose(&payload).unwrap(), id);
-        drop(store);
-        vfs.inner.crash().unwrap();
-        let reopened =
-            BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.inner.clone())).unwrap();
-        assert_eq!(reopened.get(id).unwrap(), payload);
-    }
-
-    /// A staged block's materialization takes the missing-file path when its
-    /// loose copy goes between the stat and the open.
-    #[test]
-    fn flushing_a_staged_block_materializes_a_copy_unlinked_after_its_stat() {
-        let (vfs, store) = race_store();
-        let payload = b"staged over an existing loose copy".to_vec();
-        let id = store.put_loose(&payload).unwrap();
-        assert_eq!(store.put_deferred_fresh(&payload).unwrap(), (id, true));
-        vfs.unlink_before_open(store.path(id));
-        store.flush_pending_subset(&BTreeSet::from([id])).unwrap();
-        assert!(store.pending_payload(id).unwrap().is_none());
-        drop(store);
-        vfs.inner.crash().unwrap();
-        let reopened =
-            BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.inner.clone())).unwrap();
-        assert_eq!(reopened.get(id).unwrap(), payload);
-    }
-
-    /// An fsync-only mark skips a copy that goes between the stat and the
-    /// open, exactly as it skips one the stat already finds missing.
-    #[test]
-    fn flushing_a_sync_mark_skips_a_copy_unlinked_after_its_stat() {
-        let (vfs, store) = race_store();
-        let id = store
-            .put_loose(b"synced while an online-GC hold unlinks it")
-            .unwrap();
-        store.stage_pending_sync(id).unwrap();
-        assert!(store.pending.lock().unwrap().sync_only.contains(&id));
-        vfs.unlink_before_open(store.path(id));
-        store.flush_pending_subset(&BTreeSet::new()).unwrap();
-        assert!(!store.pending.lock().unwrap().sync_only.contains(&id));
-    }
-    /// An install that cannot read a segment the filter does not cover leaves
-    /// its publication uncovered: lookups keep the exact catalog path and stay
-    /// correct, and the next publication reads the segment and covers again.
-    #[test]
-    fn unreadable_uncovered_segment_leaves_its_publication_on_exact_probes() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (mut catalog, _) = full_range_catalog(&store, 4, 16);
-        store
-            .install_payload_manifest(PayloadManifest::new(catalog.clone()).unwrap())
-            .unwrap();
-        // A segment this store never verified, like one whose coverage record
-        // a saturation rebuild dropped.
-        let payload = b"published while its index was unreadable".to_vec();
-        let id = BlockId::for_payload(&payload);
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(catalog_segment_id(9), vec![id], |_| Ok(payload.clone()))
-            .unwrap();
-        catalog.push(
-            PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )
-            .unwrap(),
-        );
-        let covered = |store: &BlockStore| {
-            store.filter_covers_installed_catalog(&store.packed_filter.read().unwrap())
-        };
-        vfs.arm_fault(Some(FaultRule {
-            operation_number: 1,
-            action: FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
-        }))
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(catalog.clone()).unwrap())
-            .unwrap();
-        assert_eq!(
-            vfs.trace().unwrap().first(),
-            Some(&Operation::Metadata),
-            "the fault must hit the cover read"
-        );
-        assert!(!covered(&store));
-        let missing = BlockId::for_payload(b"never written");
-        assert!(
-            store.packed_filter_may_contain(missing).unwrap(),
-            "an uncovered publication excludes nothing"
-        );
-        assert_eq!(
-            store.get(missing).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        assert_eq!(store.get(id).unwrap(), payload);
-        store
-            .install_payload_manifest(PayloadManifest::new(catalog).unwrap())
-            .unwrap();
-        assert!(covered(&store));
-        assert!(!store.packed_filter_may_contain(missing).unwrap());
-        assert!(store.packed_filter_may_contain(id).unwrap());
-    }
-
-    /// Live shape on 2026-10-31: about 4,091 full-range catalogued segments and
-    /// a payload catalog publication every few seconds (checkpoint packs,
-    /// adoption merges, GC rewrites and drops, history promotion batches).
-    /// Negative packed-filter answers covered only the first publication, so
-    /// after any later one every cold read of a loose block, every lookup of a
-    /// missing block and every dedupe probe of new content checked one witness
-    /// per catalogued segment and verified the whole index of each witness
-    /// false positive into the verified-index cache. Every publication now
-    /// keeps the filter covering the catalog it installs: those lookups touch
-    /// no segment, while every catalogued block still passes the filter.
-    #[test]
-    fn cold_loose_reads_skip_the_catalog_after_successive_publications() {
-        const SEGMENTS: usize = 256;
-        const BLOCKS: usize = 64;
-        const LOOKUPS: usize = 32;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (mut catalog, packed_probes) = full_range_catalog(&store, SEGMENTS, BLOCKS);
-        // Full indexes of about ten segments fit; witnesses cover the catalog.
-        store.set_segment_index_cache_bytes(32 * 1024).unwrap();
-        let segment_store = store.payload_segment_store().unwrap();
-        let create = |seed: usize, payloads: &BTreeMap<BlockId, Vec<u8>>| {
-            let segment = segment_store
-                .create(
-                    catalog_segment_id(seed),
-                    payloads.keys().copied().collect(),
-                    |id| Ok(payloads[&id].clone()),
-                )
-                .unwrap();
-            PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )
-            .unwrap()
-        };
-        let fresh = |label: &str, count: usize| -> BTreeMap<BlockId, Vec<u8>> {
-            (0..count)
-                .map(|number| {
-                    let bytes = format!("{label}-{number}").into_bytes();
-                    (BlockId::for_payload(&bytes), bytes)
-                })
-                .collect()
-        };
-        let contents = |reference: &PayloadSegmentReference| -> BTreeMap<BlockId, Vec<u8>> {
-            let segment = segment_store.open_segment(reference.segment_id).unwrap();
-            segment
-                .block_ids()
-                .map(|id| (id, segment.get(id).unwrap().unwrap()))
-                .collect()
-        };
-        let publish = |catalog: &[PayloadSegmentReference]| {
-            store
-                .install_payload_manifest(PayloadManifest::new(catalog.to_vec()).unwrap())
-                .unwrap();
-            store.filter_covers_installed_catalog(&store.packed_filter.read().unwrap())
-        };
-        let mut coverage = vec![("initial", publish(&catalog))];
-        // Checkpoint pack: a fresh segment verified and noted before publication.
-        let checkpoint = fresh("checkpoint-pack", BLOCKS);
-        catalog.push(create(SEGMENTS, &checkpoint));
-        store
-            .verify_payload_segment(catalog.last().unwrap())
-            .unwrap();
-        store
-            .note_packed(&checkpoint.keys().copied().collect::<Vec<_>>())
-            .unwrap();
-        coverage.push(("checkpoint pack", publish(&catalog)));
-        // Full-catalog adoption: the packer verified and noted its pack; the
-        // merged copy that replaces the smallest segment is only verified.
-        let incoming = fresh("adopted-pack", 8);
-        store
-            .verify_payload_segment(&create(SEGMENTS + 1, &incoming))
-            .unwrap();
-        store
-            .note_packed(&incoming.keys().copied().collect::<Vec<_>>())
-            .unwrap();
-        let mut merged = contents(&catalog[0]);
-        merged.extend(incoming);
-        catalog[0] = create(SEGMENTS + 2, &merged);
-        store.verify_payload_segment(&catalog[0]).unwrap();
-        coverage.push(("adoption merge", publish(&catalog)));
-        // GC rewrite: a verified subset replaces a segment.
-        let mut survivors = contents(&catalog[1]);
-        let dead: Vec<BlockId> = survivors.keys().copied().step_by(2).collect();
-        for id in &dead {
-            survivors.remove(id);
-        }
-        catalog[1] = create(SEGMENTS + 3, &survivors);
-        store.verify_payload_segment(&catalog[1]).unwrap();
-        coverage.push(("gc rewrite", publish(&catalog)));
-        // GC consolidation that drops a segment without a replacement.
-        catalog.remove(2);
-        coverage.push(("gc drop", publish(&catalog)));
-        // History promotion: a verified and noted batch published together.
-        for (seed, label) in [(SEGMENTS + 4, "history-a"), (SEGMENTS + 5, "history-b")] {
-            let batch = fresh(label, BLOCKS);
-            catalog.push(create(seed, &batch));
-            store
-                .verify_payload_segment(catalog.last().unwrap())
-                .unwrap();
-            store
-                .note_packed(&batch.keys().copied().collect::<Vec<_>>())
-                .unwrap();
-        }
-        coverage.push(("history promotion", publish(&catalog)));
-
-        let loose: Vec<(BlockId, Vec<u8>)> = (0..LOOKUPS)
-            .map(|number| {
-                let payload = format!("loose-after-publications-{number}").into_bytes();
-                (store.put(&payload).unwrap(), payload)
-            })
-            .collect();
-        // One block of each of the last original segments, which no
-        // publication touched and no read hint names.
-        let packed: Vec<(BlockId, Vec<u8>)> = (SEGMENTS - LOOKUPS..SEGMENTS)
-            .map(|segment_number| {
-                let id = packed_probes[segment_number];
-                (id, catalog_layout(segment_number, BLOCKS, id).2)
-            })
-            .collect();
-        store.cache.write().unwrap().clear();
-        // [witness checks, whole indexes read, their bytes, verified-index
-        // cache admissions, VFS opens, VFS reads]
-        let work = |run: &mut dyn FnMut()| -> [u64; 6] {
-            crate::payload_segment::read_path_counters::take();
-            crate::payload_segment::read_path_counters::take_index_work();
-            vfs.arm_fault(None).unwrap();
-            run();
-            let (witness_checks, _) = crate::payload_segment::read_path_counters::take();
-            let (index_reads, index_bytes, admissions) =
-                crate::payload_segment::read_path_counters::take_index_work();
-            let trace = vfs.trace().unwrap();
-            let count = |kind: Operation| {
-                trace.iter().filter(|operation| **operation == kind).count() as u64
-            };
-            [
-                witness_checks,
-                index_reads,
-                index_bytes,
-                admissions,
-                count(Operation::Open),
-                count(Operation::Read),
-            ]
-        };
-        let loose_work = work(&mut || {
-            for (id, payload) in &loose {
-                assert_eq!(&store.get(*id).unwrap(), payload);
-            }
-        });
-        let missing_work = work(&mut || {
-            for number in 0..LOOKUPS {
-                let id = BlockId::for_payload(format!("never-written-{number}").as_bytes());
-                assert_eq!(store.get(id).unwrap_err().kind(), io::ErrorKind::NotFound);
-            }
-        });
-        let dedupe_work = work(&mut || {
-            for number in 0..LOOKUPS {
-                assert!(
-                    store
-                        .put_deferred(format!("fresh-dedupe-{number}").as_bytes())
-                        .unwrap()
-                        .1
-                );
-            }
-        });
-        let packed_work = work(&mut || {
-            for (id, payload) in &packed {
-                assert_eq!(&store.get(*id).unwrap(), payload);
-            }
-        });
-        let per_lookup = |work: [u64; 6]| {
-            let lookups = LOOKUPS as f64;
-            format!(
-                "witness_checks={:.1} index_reads={:.2} index_bytes={:.0} index_admissions={:.2} opens={:.2} reads={:.2}",
-                work[0] as f64 / lookups, work[1] as f64 / lookups, work[2] as f64 / lookups,
-                work[3] as f64 / lookups, work[4] as f64 / lookups, work[5] as f64 / lookups,
-            )
-        };
-        eprintln!(
-            "cold_reads_after_publications segments={} coverage={coverage:?}\n  loose: {}\n  missing: {}\n  dedupe: {}\n  packed: {}",
-            catalog.len(), per_lookup(loose_work), per_lookup(missing_work), per_lookup(dedupe_work),
-            per_lookup(packed_work),
-        );
-        for reference in &catalog {
-            for id in segment_store
-                .open_segment(reference.segment_id)
-                .unwrap()
-                .block_ids()
-            {
-                assert!(
-                    store.packed_filter_may_contain(id).unwrap(),
-                    "a catalogued block failed the packed filter"
-                );
-            }
-        }
-        assert!(
-            coverage.iter().all(|(_, covered)| *covered),
-            "a publication left the filter stale: {coverage:?}"
-        );
-        for (label, work) in [
-            ("loose", loose_work),
-            ("missing", missing_work),
-            ("dedupe", dedupe_work),
-        ] {
-            assert_eq!(work[0], 0, "{label} lookups checked segment witnesses");
-            assert_eq!(
-                (work[1], work[3]),
-                (0, 0),
-                "{label} lookups read or admitted segment indexes"
-            );
-        }
-        // A loose read opens and reads only its own file; misses and dedupe
-        // probes of new content open nothing.
-        assert_eq!(
-            (loose_work[4], loose_work[5]),
-            (LOOKUPS as u64, LOOKUPS as u64)
-        );
-        assert_eq!((missing_work[4], missing_work[5]), (0, 0));
-        assert_eq!((dedupe_work[4], dedupe_work[5]), (0, 0));
-    }
-
-    fn catalog_segment_id(segment_number: usize) -> Uuid {
-        let mut segment_id = [0xc5_u8; 16];
-        segment_id[..8].copy_from_slice(&(segment_number as u64).to_be_bytes());
-        Uuid::from_bytes(segment_id)
-    }
-
-    /// (index position, payload offset, payload) of `id` in segment
-    /// `segment_number` of a `full_range_catalog` of `blocks`-block segments.
-    fn catalog_layout(segment_number: usize, blocks: usize, id: BlockId) -> (u64, u64, Vec<u8>) {
-        let mut payloads: Vec<_> = (0..blocks)
-            .map(|block_number| {
-                let bytes = format!("catalog-{segment_number}-{block_number}").into_bytes();
-                (BlockId::for_payload(&bytes), bytes)
-            })
-            .collect();
-        payloads.sort_by_key(|(candidate, _)| *candidate);
-        let mut offset = 48_u64;
-        for (position, (candidate, bytes)) in payloads.into_iter().enumerate() {
-            if candidate == id {
-                return (position as u64, offset, bytes);
-            }
-            offset += bytes.len() as u64;
-        }
-        panic!("block is not in catalog segment {segment_number}");
-    }
-
-    fn flip_segment_byte(vfs: &DeterministicVfs, segment_id: Uuid, offset: u64) {
-        let path =
-            Path::new("/data/payload-segments").join(format!("{}.pseg", segment_id.simple()));
-        let mut file = vfs
-            .open(
-                &path,
-                OpenRequest {
-                    read: true,
-                    write: true,
-                    ..OpenRequest::default()
-                },
-            )
-            .unwrap();
-        let mut byte = [0_u8; 1];
-        file.read_exact_at(offset, &mut byte).unwrap();
-        file.write_all_at(offset, &[byte[0] ^ 0x5a]).unwrap();
-        sync_all_barrier(file.as_mut()).unwrap();
-    }
-
-    /// Live shape on 2026-10-31 (docs/TOFUDB_BLOCK_READ_PATH.md, "Catalog
-    /// location table for whole-store passes"): each lookup of the exact
-    /// catalog path checks one witness per catalogued segment and verifies the
-    /// owning segment's whole index on every verified-index cache miss. A
-    /// traversal reader reads each index once, then resolves a block with one
-    /// table candidate, one index-entry read and one payload read, and admits
-    /// nothing to the verified-index or payload caches.
-    #[test]
-    fn traversal_reader_resolves_catalogued_blocks_with_one_candidate_and_two_reads() {
-        const SEGMENTS: usize = 48;
-        const BLOCKS: usize = 512;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (references, probes) = full_range_catalog(&store, SEGMENTS, BLOCKS);
-        store.set_segment_index_cache_bytes(128 * 1024).unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        let reads = |vfs: &DeterministicVfs| {
-            vfs.trace()
-                .unwrap()
-                .iter()
-                .filter(|operation| **operation == Operation::Read)
-                .count()
-        };
-        let before = reads(&vfs);
-        let reader = store.traversal_reader(|| Ok(())).unwrap();
-        assert_eq!(
-            reads(&vfs) - before,
-            3 * SEGMENTS,
-            "header, trailer and index of each segment, once"
-        );
-        let (located, unindexed, resident_bytes) = reader.location_table_shape();
-        assert_eq!((located, unindexed), (SEGMENTS * BLOCKS, 0));
-        assert!(resident_bytes >= 8 * SEGMENTS * BLOCKS);
-        crate::payload_segment::read_path_counters::take();
-        let before = reads(&vfs);
-        for id in &probes {
-            assert!(reader.get(*id).unwrap().starts_with(b"catalog-"));
-        }
-        let located_reads = reads(&vfs) - before;
-        assert_eq!(
-            located_reads,
-            2 * probes.len(),
-            "one index entry and one payload read per block"
-        );
-        assert_eq!(
-            crate::payload_segment::read_path_counters::take(),
-            (0, probes.len() as u64)
-        );
-        assert!(store
-            .payload_segment_store()
-            .unwrap()
-            .resident_index_ids_for_test()
-            .is_empty());
-        assert!(probes.iter().all(|id| !store.cache_contains_for_test(*id)));
-        drop(reader);
-        set_catalog_locations_disabled_for_test(true);
-        let before = reads(&vfs);
-        for id in &probes {
-            assert!(store.get_traversal(*id).unwrap().starts_with(b"catalog-"));
-        }
-        let exact_reads = reads(&vfs) - before;
-        set_catalog_locations_disabled_for_test(false);
-        let (witness_checks, _) = crate::payload_segment::read_path_counters::take();
-        assert!(witness_checks >= (SEGMENTS * probes.len()) as u64);
-        assert!(
-            exact_reads >= 4 * probes.len(),
-            "a whole verified index per cold block"
-        );
-        println!(
-            "traversal_reader located_reads={located_reads} exact_reads={exact_reads} \
-            exact_witness_checks={witness_checks} table_bytes={resident_bytes} blocks={}",
-            probes.len()
-        );
-    }
-
-    /// Damage after a reader learned a position never yields other bytes and
-    /// never hides a block: a corrupt payload or index entry ends in the exact
-    /// path's typed integrity error, a misplaced table entry still resolves
-    /// through the exact path, and a segment whose index fails verification
-    /// while the table is built is left to the exact path, which reports it.
-    #[test]
-    fn traversal_reader_damage_never_yields_other_bytes_or_drops_a_block() {
-        const SEGMENTS: usize = 8;
-        const BLOCKS: usize = 64;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (references, probes) = full_range_catalog(&store, SEGMENTS, BLOCKS);
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        let index_offset = |segment_number: usize| {
-            let reference = references
-                .iter()
-                .find(|reference| reference.segment_id == catalog_segment_id(segment_number))
-                .unwrap();
-            48 + reference.payload_bytes
-        };
-        // Byte 33 of an entry is inside its payload offset: the ID still matches.
-        let (position, _, _) = catalog_layout(0, BLOCKS, probes[0]);
-        flip_segment_byte(
-            &vfs,
-            catalog_segment_id(0),
-            index_offset(0) + position * 48 + 33,
-        );
-        let mut reader = store.traversal_reader(|| Ok(())).unwrap();
-        // The reader's fallbacks below must be the exact path, not the table
-        // this reader just published.
-        set_catalog_locations_disabled_for_test(true);
-        assert_eq!(
-            reader.location_table_shape().1,
-            1,
-            "the unverifiable index stays out of the table"
-        );
-        assert_eq!(
-            reader.get(probes[0]).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        let (_, payload_offset, _) = catalog_layout(1, BLOCKS, probes[1]);
-        flip_segment_byte(&vfs, catalog_segment_id(1), payload_offset);
-        assert_eq!(
-            reader.get(probes[1]).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        let (position, _, _) = catalog_layout(2, BLOCKS, probes[2]);
-        flip_segment_byte(
-            &vfs,
-            catalog_segment_id(2),
-            index_offset(2) + position * 48 + 33,
-        );
-        assert_eq!(
-            reader.get(probes[2]).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        let (_, _, expected) = catalog_layout(3, BLOCKS, probes[3]);
-        assert_eq!(
-            reader
-                .location_table_mut_for_test()
-                .unwrap()
-                .misplace_for_test(probes[3]),
-            1
-        );
-        crate::payload_segment::read_path_counters::take();
-        assert_eq!(reader.get(probes[3]).unwrap(), expected);
-        let (witness_checks, candidates) = crate::payload_segment::read_path_counters::take();
-        assert_eq!(candidates, 1);
-        assert!(
-            witness_checks > 0,
-            "the exact path resolved the misplaced block"
-        );
-
-        for (segment_number, id) in probes.iter().enumerate().skip(4) {
-            assert_eq!(
-                reader.get(*id).unwrap(),
-                catalog_layout(segment_number, BLOCKS, *id).2
-            );
-        }
-        set_catalog_locations_disabled_for_test(false);
-    }
-
-    /// Blocks written or re-homed after the reader's table was built resolve
-    /// through the loose file or the exact catalog path; only that path
-    /// reports a block missing.
-    #[test]
-    fn traversal_reader_follows_blocks_published_or_moved_after_its_table() {
-        const BLOCKS: usize = 32;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (references, probes) = full_range_catalog(&store, 2, BLOCKS);
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        let reader = store.traversal_reader(|| Ok(())).unwrap();
-        let segment_store = store.payload_segment_store().unwrap();
-
-        let loose = store.put_loose(b"written-after-the-table").unwrap();
-        assert_eq!(reader.get(loose).unwrap(), b"written-after-the-table");
-
-        let packed_payload = b"packed-after-the-table".to_vec();
-        let packed = BlockId::for_payload(&packed_payload);
-        let added = segment_store
-            .create(catalog_segment_id(7), vec![packed], |_| {
-                Ok(packed_payload.clone())
-            })
-            .unwrap();
-        let added = PayloadSegmentReference::new(
-            added.metadata(),
-            added.first_block_id(),
-            added.last_block_id(),
-        )
-        .unwrap();
-        let moved_payloads: BTreeMap<BlockId, Vec<u8>> = (0..BLOCKS)
-            .map(|block_number| {
-                let bytes = format!("catalog-0-{block_number}").into_bytes();
-                (BlockId::for_payload(&bytes), bytes)
-            })
-            .collect();
-        let moved = segment_store
-            .create(
-                catalog_segment_id(8),
-                moved_payloads.keys().copied().collect(),
-                |id| Ok(moved_payloads[&id].clone()),
-            )
-            .unwrap();
-        let moved = PayloadSegmentReference::new(
-            moved.metadata(),
-            moved.first_block_id(),
-            moved.last_block_id(),
-        )
-        .unwrap();
-        let retained = *references
-            .iter()
-            .find(|reference| reference.segment_id == catalog_segment_id(1))
-            .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![retained, added, moved]).unwrap())
-            .unwrap();
-        segment_store.remove_segment(catalog_segment_id(0)).unwrap();
-
-        assert_eq!(reader.get(packed).unwrap(), packed_payload);
-        assert_eq!(reader.get(probes[0]).unwrap(), moved_payloads[&probes[0]]);
-        assert!(reader.get(probes[1]).unwrap().starts_with(b"catalog-1-"));
-        let missing = BlockId::for_payload(b"never written");
-        assert_eq!(
-            reader.get(missing).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-    }
-
-    fn segment_reads(vfs: &DeterministicVfs) -> usize {
-        vfs.trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Read)
-            .count()
-    }
-
-    /// Live shape on 2026-11-06 (docs/TOFUDB_BLOCK_READ_PATH.md, "Published
-    /// catalog location table"): a foreground cold read of a packed block
-    /// copied and sorted one candidate per catalogued segment, checked every
-    /// segment witness and verified the whole index of its owner and of each
-    /// witness false positive missing from the verified-index cache. With the
-    /// published table it costs one candidate, one index-entry read and one
-    /// payload read; no witness is checked and no index is read or admitted.
-    #[test]
-    fn foreground_cold_packed_reads_resolve_through_the_published_location_table() {
-        const SEGMENTS: usize = 48;
-        const BLOCKS: usize = 512;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (references, probes) = full_range_catalog(&store, SEGMENTS, BLOCKS);
-        store.set_segment_index_cache_bytes(128 * 1024).unwrap();
-        store.set_cache_capacity_bytes(0).unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        let (published, table) = store.published_catalog_locations_for_test().unwrap();
-        assert_eq!(published, store.installed_catalog_publication_for_test());
-        assert_eq!(table.located_blocks(), SEGMENTS * BLOCKS);
-
-        crate::payload_segment::read_path_counters::take();
-        crate::payload_segment::read_path_counters::take_index_work();
-        let before = segment_reads(&vfs);
-        for id in &probes {
-            assert!(store.get(*id).unwrap().starts_with(b"catalog-"));
-        }
-        let located_reads = segment_reads(&vfs) - before;
-        assert_eq!(
-            located_reads,
-            2 * probes.len(),
-            "one index entry and one payload read per block"
-        );
-        assert_eq!(
-            crate::payload_segment::read_path_counters::take(),
-            (0, probes.len() as u64)
-        );
-        assert_eq!(
-            crate::payload_segment::read_path_counters::take_index_work(),
-            (0, 0, 0)
-        );
-        assert!(store
-            .payload_segment_store()
-            .unwrap()
-            .resident_index_ids_for_test()
-            .is_empty());
-
-        set_catalog_locations_disabled_for_test(true);
-        let before = segment_reads(&vfs);
-        for id in &probes {
-            assert!(store.get(*id).unwrap().starts_with(b"catalog-"));
-        }
-        let exact_reads = segment_reads(&vfs) - before;
-        set_catalog_locations_disabled_for_test(false);
-        let (witness_checks, _) = crate::payload_segment::read_path_counters::take();
-        let (index_reads, index_bytes, _) =
-            crate::payload_segment::read_path_counters::take_index_work();
-        assert!(witness_checks >= (SEGMENTS * probes.len()) as u64);
-        assert!(
-            index_reads >= probes.len() as u64,
-            "a whole verified index per cold block"
-        );
-        println!(
-            "foreground located_reads={located_reads} exact_reads={exact_reads} \
-            exact_witness_checks={witness_checks} exact_index_reads={index_reads} \
-            exact_index_bytes={index_bytes} blocks={}",
-            probes.len()
-        );
-    }
-
-    /// A current table proves a block absent from the installed catalog: the
-    /// read goes straight to the loose copy and a missing block is reported
-    /// without a witness walk or an index read, also before the packed filter
-    /// is built (a clean open).
-    #[test]
-    fn a_current_location_table_sends_uncatalogued_blocks_to_their_loose_copy() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (references, _) = full_range_catalog(&store, 8, 64);
-        let manifest = PayloadManifest::new(references).unwrap();
-        let loose = store.put_loose(b"loose beside the catalog").unwrap();
-        drop(store);
-        let reopened =
-            BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
-        reopened.set_cache_capacity_bytes(0).unwrap();
-        reopened
-            .install_recovery_payload_manifest(manifest)
-            .unwrap();
-        assert!(
-            !reopened.packed_filter.read().unwrap().built,
-            "fixture: a clean open builds no filter"
-        );
-        let missing = BlockId::for_payload(b"never written");
-        crate::payload_segment::read_path_counters::take();
-        assert_eq!(
-            reopened.get(missing).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        assert!(
-            crate::payload_segment::read_path_counters::take().0 >= 8,
-            "without a table a miss walks every witness"
-        );
-
-        drop(reopened.traversal_reader(|| Ok(())).unwrap());
-        crate::payload_segment::read_path_counters::take_index_work();
-        assert_eq!(reopened.get(loose).unwrap(), b"loose beside the catalog");
-        assert_eq!(
-            reopened.get(missing).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        assert_eq!(crate::payload_segment::read_path_counters::take(), (0, 0));
-        assert_eq!(
-            crate::payload_segment::read_path_counters::take_index_work().0,
-            0
-        );
-    }
-
-    /// docs/TOFUDB_BLOCK_READ_PATH.md, "Published catalog location table": a
-    /// derivation writes into the table the published one replaced, once no
-    /// reader holds it, so the published table and its spare alternate
-    /// between two allocations instead of mapping a fresh one per
-    /// publication. Before the change every derivation allocated exactly its
-    /// entries; here the catalog that shrinks at the third derivation keeps
-    /// the larger allocation of the first. A table a reader still holds, as a
-    /// whole-store pass holds its table for its whole mark, is never written:
-    /// that derivation allocates.
-    #[test]
-    fn derivations_write_into_the_retired_table_once_no_reader_holds_it() {
-        const BLOCKS: usize = 32;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        store.set_cache_capacity_bytes(0).unwrap();
-        let (references, _) = full_range_catalog(&store, 6, BLOCKS);
-        let derive = |segments: usize| {
-            store
-                .install_payload_manifest(
-                    PayloadManifest::new(references[..segments].to_vec()).unwrap(),
-                )
-                .unwrap();
-            assert!(store.advance_catalog_locations().unwrap());
-            let (_, table) = store.published_catalog_locations_for_test().unwrap();
-            let fresh = store
-                .payload_segment_store()
-                .unwrap()
-                .build_location_table(&references[..segments], || Ok(()))
-                .unwrap();
-            assert_eq!(
-                table.located_entries_for_test(),
-                fresh.located_entries_for_test()
-            );
-            table
-        };
-        store
-            .install_payload_manifest(PayloadManifest::new(references[..4].to_vec()).unwrap())
-            .unwrap();
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        let first = derive(5);
-        let (first_allocation, first_capacity) = (
-            first.entries_allocation_for_test(),
-            first.entries_capacity_for_test(),
-        );
-        assert_eq!(
-            first_capacity,
-            5 * BLOCKS,
-            "no spare yet: the first derivation allocates its entries"
-        );
-        drop(first);
-        drop(derive(6));
-        let third = derive(3);
-        assert_eq!(
-            (
-                third.entries_allocation_for_test(),
-                third.entries_capacity_for_test()
-            ),
-            (first_allocation, first_capacity),
-            "the third derivation writes into the first one's allocation"
-        );
-        let held_entries = third.located_entries_for_test();
-        drop(derive(4));
-        let fifth = derive(2);
-        assert_ne!(
-            fifth.entries_allocation_for_test(),
-            third.entries_allocation_for_test()
-        );
-        assert_eq!(
-            third.located_entries_for_test(),
-            held_entries,
-            "a table a reader holds is never written"
-        );
-    }
-
-    /// Each publication's table is derived from the previous one: kept
-    /// segments' entries are renumbered, a dropped segment's entries leave and
-    /// only segments the old table did not index are read. The result locates
-    /// exactly what a fresh build of the installed catalog locates. Until it
-    /// is derived the stale table answers nothing, so no read can resolve
-    /// through a segment the installed catalog no longer names.
-    #[test]
-    fn derived_catalog_locations_equal_a_fresh_build_of_each_publication() {
-        const BLOCKS: usize = 64;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        store.set_cache_capacity_bytes(0).unwrap();
-        let (references, probes) = full_range_catalog(&store, 4, BLOCKS);
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        assert!(
-            !store.advance_catalog_locations().unwrap(),
-            "nothing to derive from before a pass publishes"
-        );
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        assert!(
-            !store.advance_catalog_locations().unwrap(),
-            "a current table needs no derivation"
-        );
-
-        // An adoption-style merge re-homes segment 0 into segment 8, and
-        // segment 7 adds new content.
-        let segment_store = store.payload_segment_store().unwrap();
-        let added_payload = b"packed-after-the-table".to_vec();
-        let added = segment_holding(&store, 7, &added_payload);
-        let moved_payloads: BTreeMap<BlockId, Vec<u8>> = (0..BLOCKS)
-            .map(|block_number| {
-                let bytes = format!("catalog-0-{block_number}").into_bytes();
-                (BlockId::for_payload(&bytes), bytes)
-            })
-            .collect();
-        let moved = segment_store
-            .create(
-                catalog_segment_id(8),
-                moved_payloads.keys().copied().collect(),
-                |id| Ok(moved_payloads[&id].clone()),
-            )
-            .unwrap();
-        let moved = PayloadSegmentReference::new(
-            moved.metadata(),
-            moved.first_block_id(),
-            moved.last_block_id(),
-        )
-        .unwrap();
-        let mut catalog = references[1..].to_vec();
-        catalog.extend([added, moved]);
-        store
-            .install_payload_manifest(PayloadManifest::new(catalog.clone()).unwrap())
-            .unwrap();
-        segment_store.remove_segment(catalog_segment_id(0)).unwrap();
-
-        crate::payload_segment::read_path_counters::take();
-        assert_eq!(store.get(probes[0]).unwrap(), moved_payloads[&probes[0]]);
-        let (witness_checks, candidates) = crate::payload_segment::read_path_counters::take();
-        assert!(
-            witness_checks > 0 && candidates == 0,
-            "a segment the installed catalog dropped never answers"
-        );
-
-        crate::payload_segment::read_path_counters::take_index_work();
-        assert!(store.advance_catalog_locations().unwrap());
-        let (index_reads, _, _) = crate::payload_segment::read_path_counters::take_index_work();
-        assert!(
-            index_reads <= 2,
-            "only the two added segments' indexes may be read, not {index_reads}"
-        );
-        let (derived_publication, derived) = store.published_catalog_locations_for_test().unwrap();
-        assert_eq!(
-            derived_publication,
-            store.installed_catalog_publication_for_test()
-        );
-        let fresh = segment_store
-            .build_location_table(&catalog, || Ok(()))
-            .unwrap();
-        assert_eq!(
-            derived.located_entries_for_test(),
-            fresh.located_entries_for_test()
-        );
-        assert_eq!(
-            (derived.located_blocks(), derived.unindexed_segments()),
-            (4 * BLOCKS + 1, 0)
-        );
-
-        crate::payload_segment::read_path_counters::take();
-        assert_eq!(store.get(probes[0]).unwrap(), moved_payloads[&probes[0]]);
-        assert_eq!(
-            store.get(BlockId::for_payload(&added_payload)).unwrap(),
-            added_payload
-        );
-        assert!(store.get(probes[1]).unwrap().starts_with(b"catalog-1-"));
-        assert_eq!(crate::payload_segment::read_path_counters::take(), (0, 3));
-
-        // Dropping the rest derives an empty table that still proves absence.
-        store
-            .install_payload_manifest(PayloadManifest::new(Vec::new()).unwrap())
-            .unwrap();
-        assert!(store.advance_catalog_locations().unwrap());
-        let (_, empty) = store.published_catalog_locations_for_test().unwrap();
-        assert_eq!((empty.located_blocks(), empty.unindexed_segments()), (0, 0));
-    }
-
-    /// A table a later catalog made stale still locates the blocks of the
-    /// segments that catalog kept, through reads and membership probes. The
-    /// segment it dropped never answers, so dedupe restages content whose only
-    /// copy it held, and only the derived table proves a block absent.
-    #[test]
-    fn stale_location_tables_locate_kept_segments_and_never_prove_absence() {
-        const BLOCKS: usize = 32;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        store.set_cache_capacity_bytes(0).unwrap();
-        let (references, probes) = full_range_catalog(&store, 3, BLOCKS);
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        let (built_for, _) = store.published_catalog_locations_for_test().unwrap();
-        let added_payload = b"added-after-the-table".to_vec();
-        let added_id = BlockId::for_payload(&added_payload);
-        let added = segment_holding(&store, 7, &added_payload);
-        store
-            .install_payload_manifest(
-                PayloadManifest::new(vec![references[1], references[2], added]).unwrap(),
-            )
-            .unwrap();
-        assert_ne!(
-            built_for,
-            store.installed_catalog_publication_for_test(),
-            "fixture: the table is stale"
-        );
-
-        assert_eq!(store.published_catalog_answer_for_test(probes[1]), "held");
-        crate::payload_segment::read_path_counters::take();
-        assert!(store.get(probes[1]).unwrap().starts_with(b"catalog-1-"));
-        assert_eq!(
-            store.catalogued_payload_segment(probes[2]).unwrap(),
-            Some(catalog_segment_id(2))
-        );
-        assert_eq!(
-            crate::payload_segment::read_path_counters::take(),
-            (0, 2),
-            "no catalog walk"
-        );
-        let missing = BlockId::for_payload(b"never written");
-        for id in [probes[0], added_id, missing] {
-            assert_eq!(store.published_catalog_answer_for_test(id), "unknown");
-        }
-        assert_eq!(store.get(added_id).unwrap(), added_payload);
-        assert_eq!(
-            store.get(probes[0]).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        let (_, _, dropped_only_copy) = catalog_layout(0, BLOCKS, probes[0]);
-        assert_eq!(
-            store.put_deferred(&dropped_only_copy).unwrap(),
-            (probes[0], true),
-            "dedupe restages content whose only segment the installed catalog dropped"
-        );
-
-        assert!(store.advance_catalog_locations().unwrap());
-        assert_eq!(store.published_catalog_answer_for_test(added_id), "held");
-        for id in [probes[0], missing] {
-            assert_eq!(store.published_catalog_answer_for_test(id), "absent");
-        }
-    }
-
-    /// Writers probe dedupe under the authority mutex, and every online-GC
-    /// scan probes the membership of each live loose block. Both resolve a
-    /// catalogued block through the published table: one candidate each, no
-    /// witness walk, no whole-index read. The exact catalog path, the control
-    /// below, walks every witness per probe and verifies whole indexes.
-    #[test]
-    fn dedupe_and_membership_probes_resolve_through_the_published_table() {
-        const SEGMENTS: usize = 16;
-        const BLOCKS: usize = 64;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        store.set_cache_capacity_bytes(0).unwrap();
-        let (references, probes) = full_range_catalog(&store, SEGMENTS, BLOCKS);
-        store.set_segment_index_cache_bytes(16 * 1024).unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        let probe_all = |store: &BlockStore| {
-            for (segment_number, id) in probes.iter().enumerate() {
-                assert_eq!(
-                    store.catalogued_payload_segment(*id).unwrap(),
-                    Some(catalog_segment_id(segment_number))
-                );
-                let (_, _, bytes) = catalog_layout(segment_number, BLOCKS, *id);
-                assert_eq!(
-                    store.put_deferred(&bytes).unwrap(),
-                    (*id, false),
-                    "a packed copy dedupes"
-                );
-            }
-        };
-        crate::payload_segment::read_path_counters::take();
-        crate::payload_segment::read_path_counters::take_index_work();
-        probe_all(&store);
-        assert_eq!(
-            crate::payload_segment::read_path_counters::take(),
-            (0, 2 * SEGMENTS as u64)
-        );
-        assert_eq!(
-            crate::payload_segment::read_path_counters::take_index_work(),
-            (0, 0, 0)
-        );
-        let fresh = b"content no segment holds".to_vec();
-        assert_eq!(
-            store.put_deferred(&fresh).unwrap(),
-            (BlockId::for_payload(&fresh), true)
-        );
-
-        set_catalog_locations_disabled_for_test(true);
-        probe_all(&store);
-        set_catalog_locations_disabled_for_test(false);
-        let (witness_checks, _) = crate::payload_segment::read_path_counters::take();
-        let (index_reads, index_bytes, _) =
-            crate::payload_segment::read_path_counters::take_index_work();
-        assert!(
-            witness_checks >= 2 * (SEGMENTS * SEGMENTS) as u64,
-            "{witness_checks}"
-        );
-        assert!(index_reads > 0);
-        println!(
-            "probes={} located_candidates={} exact_witness_checks={witness_checks} \
-            exact_index_reads={index_reads} exact_index_bytes={index_bytes}",
-            2 * SEGMENTS,
-            2 * SEGMENTS
-        );
-    }
-
-    /// The first table is built once, from every index of the installed
-    /// catalog; any published table, even a stale one, is derived from
-    /// instead of rebuilt.
-    #[test]
-    fn the_first_catalog_location_table_is_built_once() {
-        const SEGMENTS: usize = 4;
-        const BLOCKS: usize = 16;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        assert!(
-            !store.publish_first_catalog_locations(|| Ok(())).unwrap(),
-            "no catalog, no table"
-        );
-        let (references, _) = full_range_catalog(&store, SEGMENTS, BLOCKS);
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        assert!(store.publish_first_catalog_locations(|| Ok(())).unwrap());
-        let (publication, table) = store.published_catalog_locations_for_test().unwrap();
-        assert_eq!(publication, store.installed_catalog_publication_for_test());
-        assert_eq!(table.located_blocks(), SEGMENTS * BLOCKS);
-        store
-            .install_payload_manifest(PayloadManifest::new(references[1..].to_vec()).unwrap())
-            .unwrap();
-        let before = segment_reads(&vfs);
-        assert!(!store.publish_first_catalog_locations(|| Ok(())).unwrap());
-        assert_eq!(
-            segment_reads(&vfs) - before,
-            0,
-            "a stale table is never rebuilt"
-        );
-    }
-
-    /// A whole-store pass reuses the published table while it describes the
-    /// installed catalog, derives a stale one, and builds, then publishes, a
-    /// table only when none was published.
-    #[test]
-    fn traversal_readers_share_the_current_published_location_table() {
-        const SEGMENTS: usize = 6;
-        const BLOCKS: usize = 32;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let (references, _) = full_range_catalog(&store, SEGMENTS, BLOCKS);
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        let before = segment_reads(&vfs);
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        assert_eq!(segment_reads(&vfs) - before, 3 * SEGMENTS);
-        let before = segment_reads(&vfs);
-        let reader = store.traversal_reader(|| Ok(())).unwrap();
-        assert_eq!(
-            segment_reads(&vfs) - before,
-            0,
-            "the current published table is reused"
-        );
-        assert_eq!(reader.location_table_shape().0, SEGMENTS * BLOCKS);
-        drop(reader);
-
-        store
-            .install_payload_manifest(PayloadManifest::new(references[1..].to_vec()).unwrap())
-            .unwrap();
-        let before = segment_reads(&vfs);
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        assert_eq!(
-            segment_reads(&vfs) - before,
-            0,
-            "a stale table is derived: a drop reads no index"
-        );
-        let (published, table) = store.published_catalog_locations_for_test().unwrap();
-        assert_eq!(published, store.installed_catalog_publication_for_test());
-        assert_eq!(table.located_blocks(), (SEGMENTS - 1) * BLOCKS);
-    }
-
-    /// Paired cold-read measurement for full-range catalogs on a real volume
-    /// (docs/TOFUDB_BLOCK_READ_PATH.md, "Catalog-wide negative witnesses").
-    /// `TOFU_DB_COLD_READ_BENCH_DIR` selects the volume; the defaults keep the
-    /// 2026-10-28 production ratios: membership filters of under a third of
-    /// the catalog fit the old quarter budget and full indexes of about 3%.
-    /// It reports per-read wall time plus this process's `rchar`/`syscr`
-    /// deltas for cold reads, warm reads, reads after only the payload cache
-    /// is cleared, and reads after a catalog replaces one segment with a
-    /// merged copy.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore]
-    fn cold_packed_read_measurement() {
-        let Some(root) = std::env::var_os("TOFU_DB_COLD_READ_BENCH_DIR") else {
-            return;
-        };
-        let env = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(default)
-        };
-        let segments = env("TOFU_DB_COLD_READ_BENCH_SEGMENTS", 512);
-        let blocks = env("TOFU_DB_COLD_READ_BENCH_BLOCKS", 8_192);
-        let reads = env("TOFU_DB_COLD_READ_BENCH_READS", 200);
-        let filter_bytes = (blocks * 16).next_power_of_two() / 8;
-        let budget = env(
-            "TOFU_DB_COLD_READ_BENCH_BUDGET",
-            4 * filter_bytes * segments * 29 / 100,
-        );
-        let directory =
-            std::path::PathBuf::from(root).join(format!("cold-read-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let (references, probes) = {
-            let store = BlockStore::initialize(&directory).unwrap();
-            full_range_catalog(&store, segments, blocks)
-        };
-        let io = || {
-            let text = std::fs::read_to_string("/proc/self/io").unwrap();
-            let field = |name: &str| {
-                text.lines()
-                    .find_map(|line| line.strip_prefix(name))
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-                    .unwrap()
-            };
-            (field("rchar:"), field("syscr:"))
-        };
-        let store = BlockStore::open(&directory).unwrap();
-        store.set_cache_capacity_bytes(1 << 30).unwrap();
-        store.set_segment_index_cache_bytes(budget).unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        // Distinct segments in a fixed pseudo-random order: no cold read can
-        // reuse a payload or index another cold read already brought in.
-        let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        let mut chosen = probes.clone();
-        for index in (1..chosen.len()).rev() {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            chosen.swap(index, (state % (index as u64 + 1)) as usize);
-        }
-        chosen.truncate(reads);
-        let reads = chosen.len();
-        let pass = |label: &str| {
-            let (rchar, syscr) = io();
-            let started = std::time::Instant::now();
-            for id in &chosen {
-                assert!(store.get(*id).unwrap().starts_with(b"catalog-"));
-            }
-            let elapsed = started.elapsed();
-            let (rchar_after, syscr_after) = io();
-            eprintln!(
-                "cold_packed_read {label} segments={segments} blocks={blocks} reads={reads} budget={budget} \
-                 us_per_read={:.1} read_bytes_per_read={} read_calls_per_read={:.1}",
-                elapsed.as_secs_f64() * 1e6 / reads as f64,
-                (rchar_after - rchar) / reads as u64,
-                (syscr_after - syscr) as f64 / reads as f64,
-            );
-        };
-        pass("cold");
-        pass("warm");
-        // Engine caches cold, operating-system page cache warm: the state a
-        // long-running daemon reaches after its payload cache loses a block.
-        store.cache.write().unwrap().clear();
-        pass("engine_cold_os_warm");
-        // A full catalog adopts a pack by merging it into its smallest segment.
-        let segment_store = store.payload_segment_store().unwrap();
-        let victim = references[0];
-        let source = segment_store.open_segment(victim.segment_id).unwrap();
-        let mut merged_ids: Vec<_> = source.block_ids().collect();
-        let incoming = b"cold-read-incoming".to_vec();
-        merged_ids.push(BlockId::for_payload(&incoming));
-        merged_ids.sort_unstable();
-        let merged = segment_store
-            .create(Uuid::new_v4(), merged_ids, |id| {
-                if id == BlockId::for_payload(&incoming) {
-                    Ok(incoming.clone())
-                } else {
-                    Ok(segment_store.get_with_handle(&source, id).unwrap().unwrap())
-                }
-            })
-            .unwrap();
-        let mut replacement = references.clone();
-        replacement[0] = PayloadSegmentReference::new(
-            merged.metadata(),
-            merged.first_block_id(),
-            merged.last_block_id(),
-        )
-        .unwrap();
-        store.verify_payload_segment(&replacement[0]).unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(replacement).unwrap())
-            .unwrap();
-        pass("after_merge_drop");
-        drop(store);
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    /// Paired real-volume measurement of foreground cold reads through the
-    /// published catalog location table versus the exact catalog path
-    /// (docs/TOFUDB_BLOCK_READ_PATH.md, "Published catalog location table").
-    /// `TOFU_DB_COLD_READ_BENCH_DIR` selects the volume. The verified-index
-    /// cache holds 29% of the index bytes, the live 2026-11-06 ratio (3.2 GB
-    /// of about 11 GB). Each pass reads one distinct block per segment in a
-    /// fixed pseudo-random order, and the two passes read disjoint blocks, so
-    /// neither warms the other's payload pages; the exact pass runs second
-    /// and so inherits any page-cache warmth of the shared indexes.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore]
-    fn published_location_table_cold_read_measurement() {
-        let Some(root) = std::env::var_os("TOFU_DB_COLD_READ_BENCH_DIR") else {
-            return;
-        };
-        let env = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(default)
-        };
-        let segments = env("TOFU_DB_COLD_READ_BENCH_SEGMENTS", 1_024);
-        let blocks = env("TOFU_DB_COLD_READ_BENCH_BLOCKS", 8_192);
-        let reads = env("TOFU_DB_COLD_READ_BENCH_READS", 200).min(segments);
-        let directory = std::path::PathBuf::from(root)
-            .join(format!("located-read-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let built = std::time::Instant::now();
-        let references = {
-            let store = BlockStore::initialize(&directory).unwrap();
-            full_range_catalog(&store, segments, blocks).0
-        };
-        let catalog_seconds = built.elapsed().as_secs_f64();
-        let index_bytes: usize = references
-            .iter()
-            .map(|reference| reference.block_count as usize * 48)
-            .sum();
-        let store = BlockStore::open(&directory).unwrap();
-        store.set_cache_capacity_bytes(0).unwrap();
-        store
-            .set_segment_index_cache_bytes(index_bytes * 29 / 100)
-            .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        let started = std::time::Instant::now();
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        let table_build = started.elapsed();
-        let (_, table) = store.published_catalog_locations_for_test().unwrap();
-        let mut order: Vec<usize> = (0..segments).collect();
-        let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        for index in (1..order.len()).rev() {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            order.swap(index, (state % (index as u64 + 1)) as usize);
-        }
-        order.truncate(reads);
-        let io = || {
-            let text = std::fs::read_to_string("/proc/self/io").unwrap();
-            let field = |name: &str| {
-                text.lines()
-                    .find_map(|line| line.strip_prefix(name))
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-                    .unwrap()
-            };
-            (field("rchar:"), field("syscr:"))
-        };
-        let pass = |label: &str, block_number: usize, exact: bool| {
-            set_catalog_locations_disabled_for_test(exact);
-            crate::payload_segment::read_path_counters::take();
-            let (rchar, syscr) = io();
-            let started = std::time::Instant::now();
-            for segment_number in &order {
-                let bytes = format!("catalog-{segment_number}-{block_number}").into_bytes();
-                assert_eq!(store.get(BlockId::for_payload(&bytes)).unwrap(), bytes);
-            }
-            let elapsed = started.elapsed();
-            let (rchar_after, syscr_after) = io();
-            let (witness_checks, _) = crate::payload_segment::read_path_counters::take();
-            set_catalog_locations_disabled_for_test(false);
-            eprintln!(
-                "located_read {label} segments={segments} blocks={blocks} reads={reads} \
-                 us_per_read={:.1} read_bytes_per_read={} read_calls_per_read={:.1} witness_checks_per_read={:.1}",
-                elapsed.as_secs_f64() * 1e6 / reads as f64,
-                (rchar_after - rchar) / reads as u64,
-                (syscr_after - syscr) as f64 / reads as f64,
-                witness_checks as f64 / reads as f64,
-            );
-        };
-        eprintln!(
-            "located_read setup segments={segments} blocks={blocks} catalog_build_s={catalog_seconds:.1} \
-             table_build_ms={} table_bytes={} index_bytes={index_bytes}",
-            table_build.as_millis(), table.resident_bytes(),
-        );
-        pass("located", 1, false);
-        pass("exact", 2, true);
-        pass("located_again", 3, false);
-        drop(table);
-        drop(store);
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    /// Paired real-volume measurement of concurrent cold packed reads
-    /// (docs/TOFUDB_BLOCK_READ_PATH.md, "Shared segment read handles"). With
-    /// the payload cache disabled and a published location table, every read
-    /// is a located read of a few hot segments by many threads at once, the
-    /// shape that queued live connection threads on the read-handle cache.
-    /// Reports throughput and this process's CPU time and context switches
-    /// (`getrusage`, terminated threads included) per pass.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore]
-    fn concurrent_packed_read_measurement() {
-        let Some(root) = std::env::var_os("TOFU_DB_COLD_READ_BENCH_DIR") else {
-            return;
-        };
-        let env = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(default)
-        };
-        let segments = env("TOFU_DB_COLD_READ_BENCH_SEGMENTS", 256);
-        let blocks = env("TOFU_DB_COLD_READ_BENCH_BLOCKS", 4_096);
-        let hot = env("TOFU_DB_CONCURRENT_READ_BENCH_HOT_SEGMENTS", 16).clamp(1, segments);
-        let threads = env("TOFU_DB_CONCURRENT_READ_BENCH_THREADS", 64);
-        let reads = env("TOFU_DB_CONCURRENT_READ_BENCH_READS", 2_000);
-        let directory = std::path::PathBuf::from(root)
-            .join(format!("concurrent-read-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let references = {
-            let store = BlockStore::initialize(&directory).unwrap();
-            full_range_catalog(&store, segments, blocks).0
-        };
-        let index_bytes: usize = references
-            .iter()
-            .map(|reference| reference.block_count as usize * 48)
-            .sum();
-        let store = BlockStore::open(&directory).unwrap();
-        store.set_cache_capacity_bytes(0).unwrap();
-        store
-            .set_segment_index_cache_bytes(index_bytes * 29 / 100)
-            .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        drop(store.traversal_reader(|| Ok(())).unwrap());
-        let usage = || {
-            // SAFETY: getrusage fills the caller-owned structure.
-            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
-            let micros = |time: libc::timeval| time.tv_sec * 1_000_000 + time.tv_usec;
-            (
-                micros(usage.ru_utime) + micros(usage.ru_stime),
-                usage.ru_nvcsw as i64,
-                usage.ru_nivcsw as i64,
-            )
-        };
-        let pass = |label: &str| {
-            let (cpu, voluntary, involuntary) = usage();
-            let started = std::time::Instant::now();
-            std::thread::scope(|scope| {
-                for thread in 0..threads {
-                    let store = &store;
-                    scope.spawn(move || {
-                        let mut state = 0x9e37_79b9_7f4a_7c15_u64
-                            ^ (thread as u64 + 1).wrapping_mul(0x2545_f491_4f6c_dd1d);
-                        for _ in 0..reads {
-                            state ^= state << 13;
-                            state ^= state >> 7;
-                            state ^= state << 17;
-                            let segment_number = (state % hot as u64) as usize;
-                            let block_number = ((state >> 32) % blocks as u64) as usize;
-                            let bytes =
-                                format!("catalog-{segment_number}-{block_number}").into_bytes();
-                            assert_eq!(store.get(BlockId::for_payload(&bytes)).unwrap(), bytes);
-                        }
-                    });
-                }
-            });
-            let elapsed = started.elapsed().as_secs_f64();
-            let (cpu_after, voluntary_after, involuntary_after) = usage();
-            let total = (threads * reads) as f64;
-            eprintln!(
-                "concurrent_packed_read {label} segments={segments} blocks={blocks} hot={hot} threads={threads} \
-                 reads={} reads_per_s={:.0} cpu_us_per_read={:.1} voluntary_switches_per_read={:.2} \
-                 involuntary_switches_per_read={:.2}",
-                threads * reads,
-                total / elapsed,
-                (cpu_after - cpu) as f64 / total,
-                (voluntary_after - voluntary) as f64 / total,
-                (involuntary_after - involuntary) as f64 / total,
-            );
-        };
-        pass("first");
-        pass("second");
-        drop(store);
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    /// Real-volume cold lookups after a later catalog publication
-    /// (docs/TOFUDB_BLOCK_READ_PATH.md, "Packed filter across publications").
-    /// On a full-range catalog under `TOFU_DB_COLD_READ_BENCH_DIR`, installed
-    /// and then extended by one verified checkpoint pack, it reports per lookup
-    /// the wall time, this process's `rchar`/`syscr` deltas and the segment
-    /// witness checks of cold loose reads, missing-block lookups and dedupe
-    /// probes of new content. The index budget keeps the 2026-10-28 production
-    /// ratio of `cold_packed_read_measurement`.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore]
-    fn cold_loose_lookup_after_publication_measurement() {
-        let Some(root) = std::env::var_os("TOFU_DB_COLD_READ_BENCH_DIR") else {
-            return;
-        };
-        let env = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(default)
-        };
-        // The live catalog on 2026-10-31; one more segment still fits the bound.
-        let segments = env("TOFU_DB_COLD_READ_BENCH_SEGMENTS", 4_091);
-        let blocks = env("TOFU_DB_COLD_READ_BENCH_BLOCKS", 1_024);
-        let lookups = env("TOFU_DB_COLD_READ_BENCH_READS", 200);
-        let filter_bytes = (blocks * 16).next_power_of_two() / 8;
-        let budget = env(
-            "TOFU_DB_COLD_READ_BENCH_BUDGET",
-            4 * filter_bytes * segments * 29 / 100,
-        );
-        let directory =
-            std::path::PathBuf::from(root).join(format!("cold-loose-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let (mut references, _) = {
-            let store = BlockStore::initialize(&directory).unwrap();
-            full_range_catalog(&store, segments, blocks)
-        };
-        let io = || {
-            let text = std::fs::read_to_string("/proc/self/io").unwrap();
-            let field = |name: &str| {
-                text.lines()
-                    .find_map(|line| line.strip_prefix(name))
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-                    .unwrap()
-            };
-            (field("rchar:"), field("syscr:"))
-        };
-        let store = BlockStore::open(&directory).unwrap();
-        store.set_cache_capacity_bytes(1 << 30).unwrap();
-        store.set_segment_index_cache_bytes(budget).unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        let segment_store = store.payload_segment_store().unwrap();
-        let packed: BTreeMap<BlockId, Vec<u8>> = (0..blocks)
-            .map(|number| {
-                let bytes = format!("bench-checkpoint-{number}").into_bytes();
-                (BlockId::for_payload(&bytes), bytes)
-            })
-            .collect();
-        let segment = segment_store
-            .create(Uuid::new_v4(), packed.keys().copied().collect(), |id| {
-                Ok(packed[&id].clone())
-            })
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store.verify_payload_segment(&reference).unwrap();
-        store
-            .note_packed(&packed.keys().copied().collect::<Vec<_>>())
-            .unwrap();
-        references.push(reference);
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        let loose: Vec<BlockId> = (0..lookups)
-            .map(|number| {
-                store
-                    .put(format!("bench-loose-{number}").as_bytes())
-                    .unwrap()
-            })
-            .collect();
-        store.cache.write().unwrap().clear();
-        let pass = |label: &str, run: &mut dyn FnMut()| {
-            crate::payload_segment::read_path_counters::take();
-            let (rchar, syscr) = io();
-            let started = std::time::Instant::now();
-            run();
-            let elapsed = started.elapsed();
-            let (rchar_after, syscr_after) = io();
-            let (witness_checks, _) = crate::payload_segment::read_path_counters::take();
-            eprintln!(
-                "cold_loose_lookup {label} segments={} blocks={blocks} lookups={lookups} budget={budget} \
-                 us_per_lookup={:.1} read_bytes_per_lookup={} read_calls_per_lookup={:.1} witness_checks_per_lookup={:.1}",
-                segments + 1,
-                elapsed.as_secs_f64() * 1e6 / lookups as f64,
-                (rchar_after - rchar) / lookups as u64,
-                (syscr_after - syscr) as f64 / lookups as f64,
-                witness_checks as f64 / lookups as f64,
-            );
-        };
-        pass("loose_cold", &mut || {
-            for id in &loose {
-                assert!(store.get(*id).unwrap().starts_with(b"bench-loose-"));
-            }
-        });
-        pass("missing", &mut || {
-            for number in 0..lookups {
-                let id = BlockId::for_payload(format!("bench-missing-{number}").as_bytes());
-                assert_eq!(store.get(id).unwrap_err().kind(), io::ErrorKind::NotFound);
-            }
-        });
-        pass("dedupe_new", &mut || {
-            for number in 0..lookups {
-                assert!(
-                    store
-                        .put_deferred(format!("bench-dedupe-{number}").as_bytes())
-                        .unwrap()
-                        .1
-                );
-            }
-        });
-        drop(store);
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    /// Real-volume measurement for the traversal reader (docs/TOFUDB_BLOCK_READ_PATH.md,
-    /// "Catalog location table for whole-store passes"). On a full-range
-    /// catalog under `TOFU_DB_TRAVERSAL_BENCH_DIR` it reports, per block and
-    /// with this process's `rchar`/`syscr`: cold exact-path reads of one block
-    /// per segment, the location-table build, and cold located reads of other
-    /// blocks of the same segments. The index cache budget keeps the 2026-10-28
-    /// production ratio of `cold_packed_read_measurement`.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore]
-    fn traversal_reader_measurement() {
-        let Some(root) = std::env::var_os("TOFU_DB_TRAVERSAL_BENCH_DIR") else {
-            return;
-        };
-        let env = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(default)
-        };
-        let segments = env("TOFU_DB_TRAVERSAL_BENCH_SEGMENTS", 256);
-        let blocks = env("TOFU_DB_TRAVERSAL_BENCH_BLOCKS", 8_192);
-        let filter_bytes = (blocks * 16).next_power_of_two() / 8;
-        let budget = 4 * filter_bytes * segments * 29 / 100;
-        let directory =
-            std::path::PathBuf::from(root).join(format!("traversal-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let (references, _) = {
-            let store = BlockStore::initialize(&directory).unwrap();
-            full_range_catalog(&store, segments, blocks)
-        };
-        let io = || {
-            let text = std::fs::read_to_string("/proc/self/io").unwrap();
-            let field = |name: &str| {
-                text.lines()
-                    .find_map(|line| line.strip_prefix(name))
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-                    .unwrap()
-            };
-            (field("rchar:"), field("syscr:"))
-        };
-        let store = BlockStore::open(&directory).unwrap();
-        store.set_cache_capacity_bytes(0).unwrap();
-        store.set_segment_index_cache_bytes(budget).unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        let probes = |block_number: usize| -> Vec<BlockId> {
-            (0..segments)
-                .map(|segment_number| {
-                    BlockId::for_payload(
-                        format!("catalog-{segment_number}-{block_number}").as_bytes(),
-                    )
-                })
-                .collect()
-        };
-        let report = |label: &str, count: usize, run: &mut dyn FnMut()| {
-            let (rchar, syscr) = io();
-            let started = std::time::Instant::now();
-            run();
-            let elapsed = started.elapsed();
-            let (rchar_after, syscr_after) = io();
-            eprintln!(
-                "traversal_reader {label} segments={segments} blocks={blocks} count={count} budget={budget} \
-                 us_per_item={:.1} read_bytes_per_item={} read_calls_per_item={:.1}",
-                elapsed.as_secs_f64() * 1e6 / count as f64,
-                (rchar_after - rchar) / count as u64,
-                (syscr_after - syscr) as f64 / count as f64,
-            );
-        };
-        let exact = probes(blocks / 4);
-        report("exact_cold_block", exact.len(), &mut || {
-            for id in &exact {
-                assert!(store.get_traversal(*id).unwrap().starts_with(b"catalog-"));
-            }
-        });
-        let mut reader = None;
-        report("table_build_segment", segments, &mut || {
-            reader = Some(store.traversal_reader(|| Ok(())).unwrap());
-        });
-        let reader = reader.unwrap();
-        let located = probes(3 * blocks / 4);
-        report("located_cold_block", located.len(), &mut || {
-            for id in &located {
-                assert!(reader.get(*id).unwrap().starts_with(b"catalog-"));
-            }
-        });
-        report("located_repeat_block", located.len(), &mut || {
-            for id in &located {
-                assert!(reader.get(*id).unwrap().starts_with(b"catalog-"));
-            }
-        });
-        eprintln!(
-            "traversal_reader table_bytes={}",
-            reader.location_table_shape().2
-        );
-        drop(reader);
-        drop(store);
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    /// Paired measurement for the block payload cache budget and catalog
-    /// invalidation (docs/TOFUDB_BLOCK_READ_PATH.md). Deterministic VFS:
-    /// a miss is exactly one payload read reaching the filesystem layer.
-    #[test]
-    #[ignore]
-    fn block_cache_working_set_measurement() {
-        let segments_total = 160_u8;
-        let blocks_per_segment = 1_024_usize;
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let segment_store = store.payload_segment_store().unwrap();
-        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let mut references = Vec::new();
-        let mut catalog_ids = Vec::new();
-        for segment_number in 0..segments_total {
-            let payloads: std::collections::BTreeMap<BlockId, Vec<u8>> = (0..blocks_per_segment)
-                .map(|block_number| {
-                    let mut bytes = vec![0_u8; 2_048];
-                    for chunk in bytes.chunks_mut(8) {
-                        chunk.copy_from_slice(&next().to_le_bytes()[..chunk.len()]);
-                    }
-                    bytes[..8].copy_from_slice(
-                        &((segment_number as u64) << 32 | block_number as u64).to_le_bytes(),
-                    );
-                    (BlockId::for_payload(&bytes), bytes)
-                })
-                .collect();
-            let mut segment_id = [0_u8; 16];
-            segment_id[0] = 0xb0;
-            segment_id[15] = segment_number;
-            let segment = segment_store
-                .create(
-                    Uuid::from_bytes(segment_id),
-                    payloads.keys().copied().collect(),
-                    |id| Ok(payloads[&id].clone()),
-                )
-                .unwrap();
-            references.push(
-                PayloadSegmentReference::new(
-                    segment.metadata(),
-                    segment.first_block_id(),
-                    segment.last_block_id(),
-                )
-                .unwrap(),
-            );
-            if segment_number + 1 < segments_total {
-                catalog_ids.extend(payloads.keys().copied());
-            }
-        }
-        let initial = references[..references.len() - 1].to_vec();
-        store
-            .install_payload_manifest(PayloadManifest::new(initial).unwrap())
-            .unwrap();
-        store.set_cache_capacity_bytes(1 << 30).unwrap();
-        let payload_reads = |vfs: &DeterministicVfs| {
-            vfs.trace()
-                .unwrap()
-                .iter()
-                .filter(|operation| **operation == Operation::Read)
-                .count()
-        };
-        let mut pass = |store: &BlockStore, reads: usize| -> (usize, std::time::Duration) {
-            vfs.arm_fault(None).unwrap();
-            let started = std::time::Instant::now();
-            for _ in 0..reads {
-                let id = catalog_ids[(next() % catalog_ids.len() as u64) as usize];
-                assert_eq!(store.get(id).unwrap().len(), 2_048);
-            }
-            (payload_reads(&vfs), started.elapsed())
-        };
-        let (warm_misses, _) = pass(&store, catalog_ids.len());
-        let (steady_misses, steady_elapsed) = pass(&store, 200_000);
-        store
-            .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
-            .unwrap();
-        let (after_addition_misses, after_elapsed) = pass(&store, 200_000);
-        eprintln!(
-            "block_cache_working_set blocks={} warm_reads={} warm_misses={} steady_reads=200000 steady_misses={} \
-             steady_us_per_read={:.2} after_catalog_addition_misses={} after_us_per_read={:.2}",
-            catalog_ids.len(),
-            catalog_ids.len(),
-            warm_misses,
-            steady_misses,
-            steady_elapsed.as_secs_f64() * 1e6 / 200_000.0,
-            after_addition_misses,
-            after_elapsed.as_secs_f64() * 1e6 / 200_000.0,
-        );
-    }
-
-    #[test]
-    fn packed_filter_rebuild_before_batch_publication_cannot_hide_durable_blocks() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let make = |payload: &[u8]| {
-            let id = BlockId::for_payload(payload);
-            let segment = store
-                .payload_segment_store()
-                .unwrap()
-                .create(Uuid::new_v4(), vec![id], |_| Ok(payload.to_vec()))
-                .unwrap();
-            let reference = PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )
-            .unwrap();
-            (id, reference)
-        };
-        let (base_id, base) = make(b"published base");
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![base]).unwrap())
-            .unwrap();
-        let (future_id, future) = make(b"durable batch awaiting catalog publication");
-        // History promotion builds several segments before its atomic publish.
-        // A saturation rebuild sees only the old catalog, losing early hints.
-        store.verify_payload_segment(&future).unwrap();
-        store.note_packed(&[future_id]).unwrap();
-        let mut filler = 0_u64;
-        while !store.packed_filter.read().unwrap().saturated() {
-            filler += 1;
-            store
-                .note_packed(&[BlockId::for_payload(&filler.to_le_bytes())])
-                .unwrap();
-        }
-        // Callers note packed IDs inside their authority hold: a saturated
-        // filter is rebuilt by `build_packed_filter`, off the mutex, never here.
-        crate::payload_segment::read_path_counters::take_index_work();
-        store.note_packed(&[base_id]).unwrap();
-        assert_eq!(
-            crate::payload_segment::read_path_counters::take_index_work().0,
-            0,
-            "note_packed rescanned the catalog"
-        );
-        assert!(
-            store.build_packed_filter(|| Ok(())).unwrap(),
-            "a saturated filter is rebuilt"
-        );
-        assert!(
-            !store.packed_filter.read().unwrap().may_contain(future_id),
-            "the regression needs a dropped unpublished hint"
-        );
-        assert!(
-            !store.packed_filter.read().unwrap().covers_segment(&future),
-            "the rebuild must forget what it dropped"
-        );
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![base, future]).unwrap())
-            .unwrap();
-        assert!(
-            store.has_catalogued_payload_block(future_id).unwrap(),
-            "a stale filter must never disprove membership in a new catalog"
-        );
-        assert_eq!(
-            store.get(future_id).unwrap(),
-            b"durable batch awaiting catalog publication"
-        );
-        // The install re-read the one segment the rebuild dropped, so negative
-        // answers cover the new catalog again.
-        assert!(store.filter_covers_installed_catalog(&store.packed_filter.read().unwrap()));
-        assert!(store.packed_filter.read().unwrap().may_contain(future_id));
-    }
-
-    #[test]
-    fn packed_filter_has_no_false_negatives_and_bounded_false_positives() {
-        let mut filter = PackedBlockFilter::with_capacity(1_000);
-        let mut packed = Vec::new();
-        for index in 0..1_000_u64 {
-            let id = BlockId::for_payload(format!("packed-{index}").as_bytes());
-            filter.insert(id);
-            packed.push(id);
-        }
-        for id in &packed {
-            assert!(filter.may_contain(*id));
-        }
-        let mut false_positives = 0;
-        for index in 0..10_000_u64 {
-            let id = BlockId::for_payload(format!("fresh-{index}").as_bytes());
-            if filter.may_contain(id) {
-                false_positives += 1;
-            }
-        }
-        assert!(
-            false_positives < 100,
-            "false-positive rate above 1%: {false_positives}"
-        );
-    }
-
-    /// Saturation counts distinct blocks, so every publication can re-insert
-    /// the whole segments it adds (merged copies re-home blocks the filter
-    /// already holds) without triggering early full-catalog rebuilds.
-    #[test]
-    fn packed_filter_reports_saturation_only_at_capacity() {
-        let mut filter = PackedBlockFilter::with_capacity(0);
-        assert!(!filter.saturated());
-        let capacity = filter.capacity_blocks as u64;
-        assert!(capacity as usize >= PACKED_FILTER_MIN_BITS / PACKED_FILTER_BITS_PER_BLOCK);
-        let id = |index: u64| BlockId::for_payload(&index.to_le_bytes());
-        for index in 0..capacity - 1 {
-            filter.insert(id(index));
-        }
-        for index in 0..capacity - 1 {
-            filter.insert(id(index));
-        }
-        assert!(!filter.saturated(), "re-inserting held blocks added load");
-        let mut next = capacity - 1;
-        while !filter.saturated() {
-            filter.insert(id(next));
-            next += 1;
-        }
-        // Only distinct blocks whose bits were all set already (filter false
-        // positives, rare at this load) leave the count unchanged.
-        assert!(
-            next - capacity < capacity / 1000,
-            "{} distinct inserts did not count",
-            next - capacity
-        );
-    }
-
-    #[test]
-    fn packed_filter_coverage_records_are_bounded_by_one_catalog() {
-        let mut filter = PackedBlockFilter::with_capacity(0);
-        let reference = |number: usize| {
-            let mut segment_id = [0x7e_u8; 16];
-            segment_id[..8].copy_from_slice(&(number as u64).to_be_bytes());
-            let id = BlockId::for_payload(format!("coverage-{number}").as_bytes());
-            (
-                PayloadSegmentReference {
-                    segment_id: Uuid::from_bytes(segment_id),
-                    shard: 0,
-                    block_count: 1,
-                    payload_bytes: 1,
-                    file_bytes: 1,
-                    first_block_id: id,
-                    last_block_id: id,
-                },
-                id,
-            )
-        };
-        let bound = crate::payload_manifest::MAX_PAYLOAD_SEGMENTS;
-        for number in 0..bound + 3 {
-            let (reference, id) = reference(number);
-            filter.cover_segment(&reference, std::iter::once(id));
-        }
-        assert_eq!(filter.uncatalogued_segments.len(), bound);
-        assert_eq!(filter.covered_segments.len(), bound);
-        let (forgotten, forgotten_id) = reference(0);
-        assert!(
-            !filter.covers_segment(&forgotten),
-            "the oldest unpublished record is forgotten"
-        );
-        assert!(
-            filter.may_contain(forgotten_id),
-            "forgetting a record never removes its bits"
-        );
-        // Installing a catalog keeps its records, drops the records of
-        // segments it no longer references and keeps pending ones.
-        let installed: HashSet<Uuid> = (3..=4)
-            .map(|number| reference(number).0.segment_id)
-            .collect();
-        filter.retain_catalog(&installed);
-        assert!(filter.covers_segment(&reference(3).0) && filter.covers_segment(&reference(4).0));
-        assert_eq!(
-            (
-                filter.uncatalogued_segments.len(),
-                filter.covered_segments.len()
-            ),
-            (bound - 2, bound)
-        );
-        filter.retain_catalog(&HashSet::from([reference(5).0.segment_id]));
-        assert!(
-            !filter.covers_segment(&reference(3).0),
-            "a dropped segment keeps no coverage record"
-        );
-        assert!(
-            filter.covers_segment(&reference(bound + 2).0),
-            "a pending segment keeps its record"
-        );
-        assert_eq!(
-            (
-                filter.uncatalogued_segments.len(),
-                filter.covered_segments.len()
-            ),
-            (bound - 3, bound - 2)
-        );
-        // An unbuilt filter records nothing: it holds no bits yet.
-        let mut unbuilt = PackedBlockFilter::empty();
-        let (reference, id) = reference(7);
-        unbuilt.cover_segment(&reference, std::iter::once(id));
-        assert!(unbuilt.covered_segments.is_empty() && !unbuilt.covers_segment(&reference));
-    }
-
-    #[test]
-    fn packed_membership_checks_exact_indexes_after_filter_hits() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let mut payloads = [
-            b"membership-a".to_vec(),
-            b"membership-b".to_vec(),
-            b"membership-c".to_vec(),
-        ];
-        payloads.sort_by_key(|payload| BlockId::for_payload(payload));
-        let ids = payloads
-            .iter()
-            .map(|payload| store.put(payload).unwrap())
-            .collect::<Vec<_>>();
-        let packed_ids = vec![ids[0], ids[2]];
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), packed_ids.clone(), |id| store.get(id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
-            .unwrap();
-        store.remove_blocks(&packed_ids).unwrap();
-        assert!(store.has_catalogued_payload_block(ids[0]).unwrap());
-        assert!(store.has_catalogued_payload_block(ids[2]).unwrap());
-        // A filter may retain bits from a publication that did not become
-        // current. The loose middle ID also lies inside the catalog range.
-        store.note_packed(&[ids[1]]).unwrap();
-        assert!(store.packed_filter_may_contain(ids[1]).unwrap());
-        assert!(!store.has_catalogued_payload_block(ids[1]).unwrap());
-        assert_eq!(store.get(ids[1]).unwrap(), payloads[1]);
-        let missing = BlockId::for_payload(b"membership-never-written");
-        assert!(!store.packed_filter_may_contain(missing).unwrap());
-        vfs.arm_fault(None).unwrap();
-        assert!(!store.has_catalogued_payload_block(missing).unwrap());
-        assert!(vfs.trace().unwrap().is_empty());
-    }
-
-    #[test]
-    fn blob_staging_avoids_loose_miss_io_and_reuses_verified_packed_content() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payload = b"blob content carried by WAL";
-        vfs.arm_fault(None).unwrap();
-        let (id, carried) = store.put_deferred_blob(payload).unwrap();
-        assert!(carried);
-        assert!(vfs.trace().unwrap().is_empty());
-        store.flush_pending().unwrap();
-        store.set_cache_capacity_bytes(0).unwrap();
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(store.put_deferred_blob(payload).unwrap(), (id, true));
-        assert!(vfs.trace().unwrap().is_empty());
-        store.flush_pending().unwrap();
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![id], |id| store.get(id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
-            .unwrap();
-        store.remove_blocks(&[id]).unwrap();
-        assert_eq!(store.put_deferred_blob(payload).unwrap(), (id, false));
-        assert!(store.pending_payload(id).unwrap().is_none());
-        assert_eq!(store.get(id).unwrap(), payload);
-    }
-
-    #[test]
-    fn dedupe_probe_stages_on_unconfirmed_filter_hit() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let packed_payload = b"packed-for-filter-hit".to_vec();
-        let packed_id = store.put(&packed_payload).unwrap();
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![packed_id], |id| store.get(id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
-            .unwrap();
-        store.remove_blocks(&[packed_id]).unwrap();
-        // A stale filter bit (or plain bloom false positive) claims a block
-        // that no segment index and no loose file actually holds. The write
-        // path must not trust that claim: staging is idempotent, a missing
-        // block is not.
-        let fresh_payload = b"fresh-filter-misclaim".to_vec();
-        let fresh_id = BlockId::for_payload(&fresh_payload);
-        store.note_packed(&[fresh_id]).unwrap();
-        assert!(store.packed_filter_definitely_contains(fresh_id).unwrap());
-        assert!(matches!(
-            store.probe_dedupe(fresh_id).unwrap(),
-            DedupeProbe::Missing
-        ));
-        let (staged_id, staged) = store.put_deferred(&fresh_payload).unwrap();
-        assert_eq!(staged_id, fresh_id);
-        assert!(staged, "unconfirmed filter hit must restage the payload");
-        store.flush_pending().unwrap();
-        assert_eq!(store.get(fresh_id).unwrap(), fresh_payload);
-    }
-
-    #[test]
-    fn stale_candidate_snapshot_converges_after_segment_retirement() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payload = b"stale-snapshot-converges".to_vec();
-        let id = store.put(&payload).unwrap();
-        // Pack the block into the first catalog generation.
-        let first = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![id], |block_id| store.get(block_id))
-            .unwrap();
-        let first_reference = PayloadSegmentReference::new(
-            first.metadata(),
-            first.first_block_id(),
-            first.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![first_reference]).unwrap())
-            .unwrap();
-        store.remove_blocks(&[id]).unwrap();
-        // The reader copies its candidate snapshot here.
-        let snapshot = store.payload_segment_candidates(id).unwrap();
-        assert_eq!(snapshot, vec![first_reference]);
-        // A publication replaces the segment and retires the snapshot's
-        // source before the reader's open: exactly the pack-adoption and
-        // segment-GC ordering (install first, reclaim second).
-        let second = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![id], |block_id| store.get(block_id))
-            .unwrap();
-        let second_reference = PayloadSegmentReference::new(
-            second.metadata(),
-            second.first_block_id(),
-            second.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![second_reference]).unwrap())
-            .unwrap();
-        store
-            .payload_segment_store()
-            .unwrap()
-            .remove_segment(first_reference.segment_id)
-            .unwrap();
-        // Probing the stale snapshot converges through the fresh view
-        // instead of surfacing the transient race as durable corruption.
-        assert_eq!(
-            store.get_from_snapshot_candidates(id, &snapshot).unwrap(),
-            Some(payload.clone())
-        );
-        // Both first-probe call sites share the convergence, and the plain
-        // read path is unaffected.
-        assert!(matches!(
-            store.probe_dedupe(id).unwrap(),
-            DedupeProbe::Present(_)
-        ));
-        assert_eq!(store.get(id).unwrap(), payload);
-    }
-
-    #[test]
-    fn stale_candidate_snapshot_converges_to_a_later_segment() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payload = b"joins-after-snapshot".to_vec();
-        let id = store.put(&payload).unwrap();
-        // Snapshot before any catalog names the block.
-        let snapshot = store.payload_segment_candidates(id).unwrap();
-        assert!(snapshot.is_empty());
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![id], |block_id| store.get(block_id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
-            .unwrap();
-        store.remove_blocks(&[id]).unwrap();
-        // A block that joined the catalog after the snapshot resolves
-        // through the fresh view instead of reading as missing.
-        assert_eq!(
-            store.get_from_snapshot_candidates(id, &snapshot).unwrap(),
-            Some(payload)
-        );
-    }
-
-    #[test]
-    fn unchanged_catalog_keeps_missing_segment_corruption() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payload = b"missing-segment-stays-corruption".to_vec();
-        let id = store.put(&payload).unwrap();
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![id], |block_id| store.get(block_id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
-            .unwrap();
-        store.remove_blocks(&[id]).unwrap();
-        let snapshot = store.payload_segment_candidates(id).unwrap();
-        // The catalog still names the segment when its file disappears:
-        // durable corruption, not a publication race — the integrity fence
-        // must not soften.
-        store
-            .payload_segment_store()
-            .unwrap()
-            .remove_segment(reference.segment_id)
-            .unwrap();
-        let error = store
-            .get_from_snapshot_candidates(id, &snapshot)
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("missing segment"));
-        assert_eq!(
-            store.get(id).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn deferred_retirement_keeps_stale_snapshots_resolvable_until_sweep() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payload = b"parked-segment-stays-readable".to_vec();
-        let id = store.put(&payload).unwrap();
-        let first = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![id], |block_id| store.get(block_id))
-            .unwrap();
-        let first_reference = PayloadSegmentReference::new(
-            first.metadata(),
-            first.first_block_id(),
-            first.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![first_reference]).unwrap())
-            .unwrap();
-        store.remove_blocks(&[id]).unwrap();
-        // The reader's pre-publication snapshot.
-        let snapshot = store.payload_segment_candidates(id).unwrap();
-        assert_eq!(snapshot, vec![first_reference]);
-        // Publish the replacement, then park the retired source.
-        let second = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![id], |block_id| store.get(block_id))
-            .unwrap();
-        let second_reference = PayloadSegmentReference::new(
-            second.metadata(),
-            second.first_block_id(),
-            second.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![second_reference]).unwrap())
-            .unwrap();
-        let parked_bytes = store
-            .payload_segment_store()
-            .unwrap()
-            .defer_segment_retirement(first_reference.segment_id)
-            .unwrap();
-        assert_eq!(parked_bytes, first_reference.file_bytes);
-        // The stale snapshot resolves against the parked file directly —
-        // no changed-view retry, no integrity fence.
-        assert_eq!(
-            store
-                .get_from_payload_segment_references(id, &snapshot)
-                .unwrap(),
-            Some(payload.clone())
-        );
-        assert!(store
-            .protected_segment_ids()
-            .unwrap()
-            .contains(&first_reference.segment_id));
-        // The time floor holds the park; an unexpired floor reclaims nothing.
-        let reclaimed = store
-            .payload_segment_store()
-            .unwrap()
-            .sweep_deferred_retirement_with(std::time::Duration::from_secs(3600))
-            .unwrap();
-        assert_eq!(reclaimed, 0);
-        assert_eq!(
-            store
-                .get_from_payload_segment_references(id, &snapshot)
-                .unwrap(),
-            Some(payload.clone())
-        );
-        // Once the floor expires the sweep unlinks; the stale snapshot then
-        // converges through the changed-view retry (the 2026-09-21 fix),
-        // so reads never fence either way.
-        let reclaimed = store
-            .payload_segment_store()
-            .unwrap()
-            .sweep_deferred_retirement_with(std::time::Duration::ZERO)
-            .unwrap();
-        assert_eq!(reclaimed, parked_bytes);
-        assert!(store
-            .payload_segment_store()
-            .unwrap()
-            .deferred_retirement_ids()
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            store.get_from_snapshot_candidates(id, &snapshot).unwrap(),
-            Some(payload)
-        );
-    }
-
-    #[test]
-    fn deferred_retirement_overflow_reclaims_oldest_immediately() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let segment_store = store.payload_segment_store().unwrap();
-        let mut ids = Vec::new();
-        for index in 0..(crate::payload_segment::MAX_DEFERRED_RETIREMENTS + 1) {
-            let payload = format!("overflow-park-{index}").into_bytes();
-            let block_id = store.put(&payload).unwrap();
-            let segment = segment_store
-                .create(Uuid::new_v4(), vec![block_id], |id| store.get(id))
-                .unwrap();
-            segment_store
-                .defer_segment_retirement(segment.metadata().segment_id)
-                .unwrap();
-            ids.push((segment.metadata().segment_id, segment.metadata().file_bytes));
-        }
-        // The bound holds: the oldest park was physically reclaimed, the
-        // remaining entries stay parked.
-        let parked = segment_store.deferred_retirement_ids().unwrap();
-        assert_eq!(
-            parked.len(),
-            crate::payload_segment::MAX_DEFERRED_RETIREMENTS
-        );
-        assert!(!parked.contains(&ids[0].0));
-        assert_eq!(
-            segment_store.remove_segment(ids[0].0).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        // Everything still parked sweeps cleanly.
-        let reclaimed = segment_store
-            .sweep_deferred_retirement_with(std::time::Duration::ZERO)
-            .unwrap();
-        let expected: u64 = ids[1..].iter().map(|(_, bytes)| *bytes).sum();
-        assert_eq!(reclaimed, expected);
-        assert!(segment_store.deferred_retirement_ids().unwrap().is_empty());
-    }
-
-    #[test]
-    fn carried_recovery_reuses_verified_packs_but_not_filter_false_positives() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payload = b"durable-packed-recovery";
-        let id = store.put(payload).unwrap();
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![id], |id| store.get(id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
-            .unwrap();
-        store.remove_blocks(&[id]).unwrap();
-        assert_eq!(store.restore_carried(payload).unwrap(), id);
-        assert!(store.pending_payload(id).unwrap().is_none());
-        let missing = b"carried-only-recovery";
-        let missing_id = BlockId::for_payload(missing);
-        store.note_packed(&[missing_id]).unwrap();
-        assert_eq!(store.restore_carried(missing).unwrap(), missing_id);
-        assert_eq!(
-            store
-                .pending_payload(missing_id)
-                .unwrap()
-                .unwrap()
-                .as_slice(),
-            missing
-        );
-    }
-
-    #[test]
-    fn carried_recovery_lookup_repairs_invalid_files_but_propagates_io_errors() {
-        for kind in [
-            io::ErrorKind::InvalidData,
-            io::ErrorKind::NotFound,
-            io::ErrorKind::Interrupted,
-        ] {
-            let vfs = DeterministicVfs::new(None);
-            let store = simulated_store(&vfs);
-            let payload = b"WAL remains the repair authority";
-            let id = BlockId::for_payload(payload);
-            let segment = store
-                .payload_segment_store()
-                .unwrap()
-                .create(Uuid::new_v4(), vec![id], |_| Ok(payload.to_vec()))
-                .unwrap();
-            let reference = PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )
-            .unwrap();
-            store
-                .install_recovery_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
-                .unwrap();
-            let mut lookup = store
-                .prepare_carried_recovery(BTreeSet::from([id]))
-                .unwrap();
-            assert!(lookup.complete);
-            assert_eq!(
-                lookup.locations[&id].0.map(|(located, _)| located),
-                Some(reference)
-            );
-            vfs.arm_fault(Some(FaultRule {
-                operation_number: 1,
-                action: FaultAction::ErrorBefore(kind),
-            }))
-            .unwrap();
-            let result = store.restore_carried_with_lookup(payload, &mut lookup);
-            assert!(
-                !vfs.trace().unwrap().is_empty(),
-                "fault must actually be reached"
-            );
-            if kind == io::ErrorKind::Interrupted {
-                assert_eq!(result.unwrap_err().kind(), kind);
-                assert!(!lookup.locations[&id].1);
-                assert!(store.pending_payload(id).unwrap().is_none());
-            } else {
-                assert_eq!(result.unwrap(), id);
-                assert_eq!(
-                    store.pending_payload(id).unwrap().unwrap().as_slice(),
-                    payload
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn carried_recovery_covers_every_wal_reference_beyond_the_old_location_cap() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let ids: BTreeSet<_> = (0_usize..=65_536)
-            .map(|i| BlockId::for_payload(&i.to_le_bytes()))
-            .collect();
-        let lookup = store.prepare_carried_recovery(ids.clone()).unwrap();
-        assert_eq!(
-            lookup.locations.keys().copied().collect::<BTreeSet<_>>(),
-            ids
-        );
-    }
-
-    #[test]
-    fn overlapping_segment_catalog_skips_verified_negative_indexes() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let mut references = Vec::new();
-        let mut target = None;
-        for segment_number in 0..64 {
-            let payloads: std::collections::BTreeMap<_, _> = (0..32)
-                .map(|block_number| {
-                    let bytes = format!("catalog-{segment_number}-{block_number}").into_bytes();
-                    (BlockId::for_payload(&bytes), bytes)
-                })
-                .collect();
-            if segment_number == 0 {
-                let (id, bytes) = payloads.iter().nth(16).unwrap();
-                target = Some((*id, bytes.clone()));
-            }
-            let segment = store
-                .payload_segment_store()
-                .unwrap()
-                .create(Uuid::new_v4(), payloads.keys().copied().collect(), |id| {
-                    Ok(payloads[&id].clone())
-                })
-                .unwrap();
-            references.push(
-                PayloadSegmentReference::new(
-                    segment.metadata(),
-                    segment.first_block_id(),
-                    segment.last_block_id(),
-                )
-                .unwrap(),
-            );
-        }
-        let manifest = PayloadManifest::new(references).unwrap();
-        store.install_payload_manifest(manifest.clone()).unwrap();
-        let (id, bytes) = target.unwrap();
-        // A freshly published segment has never served a payload read. Its
-        // already-required verification must seed the next launch's hints.
-        let reference = manifest
-            .segments
-            .iter()
-            .find(|reference| {
-                store
-                    .payload_segment_store()
-                    .unwrap()
-                    .open_segment(reference.segment_id)
-                    .unwrap()
-                    .contains(id)
-            })
-            .unwrap();
-        store.verify_payload_segment(reference).unwrap();
-        store.save_read_hints().unwrap();
-        let first_open =
-            BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
-        first_open
-            .install_recovery_payload_manifest(manifest.clone())
-            .unwrap();
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(first_open.get(id).unwrap(), bytes);
-        let publication_opens = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|op| **op == Operation::Open)
-            .count();
-        assert!(
-            publication_opens <= 2,
-            "new pack required {publication_opens} opens before its first read"
-        );
-        assert!(store.payload_segment_candidates(id).unwrap().len() <= 2);
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(
-            store.get_from_payload_segments(id).unwrap(),
-            Some(bytes.clone())
-        );
-        let opens = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Open)
-            .count();
-        assert!(opens < 12, "negative segment probes reopened {opens} files");
-        store.save_read_hints().unwrap();
-        let reopened =
-            BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
-        reopened
-            .install_recovery_payload_manifest(manifest.clone())
-            .unwrap();
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(reopened.get(id).unwrap(), bytes);
-        let opens = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Open)
-            .count();
-        assert!(
-            opens <= 2,
-            "persisted point-read hint reopened {opens} segments"
-        );
-        // A validly encoded hint that names a wrong but current segment must
-        // fall back to the actual payload, not claim absence or return bytes.
-        let wrong = manifest
-            .segments
-            .iter()
-            .find(|reference| {
-                reference.may_contain(id)
-                    && reopened
-                        .payload_segment_store()
-                        .unwrap()
-                        .open_segment(reference.segment_id)
-                        .unwrap()
-                        .get(id)
-                        .unwrap()
-                        .is_none()
-            })
-            .unwrap();
-        reopened
-            .read_hints
-            .write()
-            .unwrap()
-            .remember(id, wrong.segment_id);
-        reopened.cache.write().unwrap().clear();
-        assert_eq!(reopened.get(id).unwrap(), bytes);
-        store.set_segment_index_cache_bytes(0).unwrap();
-        assert!(store.payload_segment_candidates(id).unwrap().len() > 50);
-        assert_eq!(
-            store.get_from_payload_segments(id).unwrap(),
-            Some(bytes.clone())
-        );
-        let missing_payload = b"WAL-only block";
-        let missing_id = BlockId::for_payload(missing_payload);
-        vfs.arm_fault(None).unwrap();
-        let mut lookup = store
-            .prepare_carried_recovery(BTreeSet::from([id, missing_id]))
-            .unwrap();
-        let catalog_opens = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Open)
-            .count();
-        // Segments read earlier keep idle handles, so recovery may open fewer.
-        assert!(
-            catalog_opens <= 64,
-            "recovery must read each verified segment index only once"
-        );
-        assert!(lookup.complete);
-        assert!(lookup.locations[&id].0.is_some());
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(store.get_for_recovery(id, &lookup).unwrap(), bytes);
-        let recovery_opens = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Open)
-            .count();
-        assert!(
-            recovery_opens <= 2,
-            "known recovery location reopened {recovery_opens} segments"
-        );
-        assert!(lookup.locations[&missing_id].0.is_none());
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(
-            store
-                .restore_carried_with_lookup(&bytes, &mut lookup)
-                .unwrap(),
-            id
-        );
-        assert!(store.pending_payload(id).unwrap().is_none());
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(
-            store
-                .restore_carried_with_lookup(&bytes, &mut lookup)
-                .unwrap(),
-            id
-        );
-        assert_eq!(
-            store
-                .restore_carried_with_lookup(missing_payload, &mut lookup)
-                .unwrap(),
-            missing_id
-        );
-        assert!(
-            vfs.trace().unwrap().is_empty(),
-            "verified and WAL-only blocks must not rescan the catalog"
-        );
-    }
-
-    #[test]
-    fn packed_filter_gates_segment_scans_without_hiding_packed_blocks() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let pack = |store: &BlockStore, payload: &[u8]| {
-            let id = BlockId::for_payload(payload);
-            store
-                .stage_pending_payload(id, Cow::Borrowed(payload))
-                .unwrap();
-            let segment = store
-                .payload_segment_store()
-                .unwrap()
-                .create(Uuid::new_v4(), vec![id], |block_id| store.get(block_id))
-                .unwrap();
-            store.retire_staged_payloads(&BTreeSet::from([id])).unwrap();
-            let reference = PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )
-            .unwrap();
-            (id, reference)
-        };
-        let (first_id, first_reference) = pack(&store, b"packed payload one");
-        store
-            .install_payload_manifest(PayloadManifest::new(vec![first_reference]).unwrap())
-            .unwrap();
-
-        // A fresh probe with a built filter provably misses every segment:
-        // no segment file may be opened for it.
-        let opens_before = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Open)
-            .count();
-        let missing = BlockId::for_payload(b"never written");
-        assert_eq!(
-            store.get(missing).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        let opens_after = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Open)
-            .count();
-        assert_eq!(opens_before, opens_after);
-
-        // The packed block itself keeps no loose file; it must resolve
-        // through the filter-hit path.
-        assert_eq!(store.get(first_id).unwrap(), b"packed payload one");
-
-        // Blocks packed after the first install rely on note_packed
-        // registration; without it the gate would hide them entirely.
-        let (second_id, second_reference) = pack(&store, b"packed payload two");
-        store.note_packed(&[second_id]).unwrap();
-        store
-            .install_payload_manifest(
-                PayloadManifest::new(vec![first_reference, second_reference]).unwrap(),
-            )
-            .unwrap();
-        assert_eq!(store.get(second_id).unwrap(), b"packed payload two");
-    }
-
-    #[test]
-    fn owned_staging_reuses_exact_allocations_and_bounds_retained_capacity() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let payload = vec![23; 4096];
-        let allocation = payload.as_ptr();
-        let (id, pending) = store.put_deferred_fresh_owned(payload).unwrap();
-        assert!(pending);
-        let retained = store.pending_payload(id).unwrap().unwrap();
-        assert_eq!(retained.as_ptr(), allocation);
-        assert_eq!(retained.capacity(), retained.len());
-        let mut excess_capacity = Vec::with_capacity(64 * 1024);
-        excess_capacity.extend_from_slice(&vec![24; 4096]);
-        let (second, _) = store.put_deferred_fresh_owned(excess_capacity).unwrap();
-        let second_payload = store.pending_payload(second).unwrap().unwrap();
-        assert_eq!(second_payload.capacity(), second_payload.len());
-        assert_eq!(
-            store.put_deferred_fresh_owned(vec![23; 4096]).unwrap(),
-            (id, true)
-        );
-        assert_eq!(
-            store.pending_payload(id).unwrap().unwrap().as_ptr(),
-            allocation
-        );
-        assert_eq!(store.blocks_staged.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            store
-                .put_deferred_fresh_owned(vec![0; MAX_BLOCK_BYTES + 1])
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(store.blocks_staged.load(Ordering::Relaxed), 2);
-        store.flush_pending().unwrap();
-        assert_eq!(store.put_deferred(&vec![23; 4096]).unwrap(), (id, false));
-        assert!(store.pending_payload(id).unwrap().is_none());
-    }
-
-    #[test]
-    fn prepared_publication_keeps_identity_and_allocation_through_rotation_and_dedup() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let mut original = vec![37; 128 * 1024];
-        let prepared = PreparedBlockSource::new(&original).unwrap().capture();
-        let identity = BlockId::for_payload(&original);
-        let allocation = prepared.shared();
-        original[0] = 99;
-        let mut changed_reader = prepared.shared();
-        Arc::make_mut(&mut changed_reader)[1] = 98;
-        assert_ne!(changed_reader.as_ptr(), allocation.as_ptr());
-        assert_eq!(
-            store.put_deferred_prepared(&prepared).unwrap(),
-            (identity, true)
-        );
-        assert!(Arc::ptr_eq(
-            &store.pending_payload(identity).unwrap().unwrap(),
-            &allocation
-        ));
-        assert_eq!(store.get(identity).unwrap(), vec![37; 128 * 1024]);
-        store.rotate_pending_for_rotation().unwrap();
-        assert_eq!(
-            store.put_deferred_prepared(&prepared).unwrap(),
-            (identity, true)
-        );
-        assert!(Arc::ptr_eq(
-            &store.pending_payload(identity).unwrap().unwrap(),
-            &allocation
-        ));
-        assert_eq!(store.blocks_staged.load(Ordering::Relaxed), 1);
-        store.restore_rotation_pending().unwrap();
-        store.flush_pending().unwrap();
-        // Blob publication deliberately carries an optional loose duplicate
-        // again; only a verified cached/packed copy suppresses WAL carrying.
-        assert_eq!(
-            store.put_deferred_prepared(&prepared).unwrap(),
-            (identity, true)
-        );
-        assert!(Arc::ptr_eq(
-            &store.pending_payload(identity).unwrap().unwrap(),
-            &allocation
-        ));
-        store.flush_pending().unwrap();
-        store.set_cache_capacity_bytes(256 * 1024).unwrap();
-        assert_eq!(store.get(identity).unwrap(), vec![37; 128 * 1024]);
-        assert_eq!(
-            store.put_deferred_prepared(&prepared).unwrap(),
-            (identity, false)
-        );
-        assert!(store.pending_payload(identity).unwrap().is_none());
-        assert_eq!(store.get(identity).unwrap(), vec![37; 128 * 1024]);
-        assert!(
-            matches!(PreparedBlockSource::new(&vec![0; MAX_BLOCK_BYTES + 1]), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
-        );
-    }
-
-    #[test]
-    fn fresh_prepared_publication_keeps_the_captured_arc_and_fresh_semantics() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let original = Arc::new(vec![37; 4096]);
-        let expected = BlockId::for_payload(&original);
-        let captured = PreparedBlockSource::capture_shared(Arc::clone(&original)).unwrap();
-        assert!(Arc::ptr_eq(&captured.shared(), &original));
-        let mut changed = Arc::clone(&original);
-        Arc::make_mut(&mut changed)[0] = 99;
-        assert_ne!(BlockId::for_payload(&changed), expected);
-        assert_eq!(
-            store.put_deferred_fresh_prepared(&captured).unwrap(),
-            (expected, true)
-        );
-        assert!(Arc::ptr_eq(
-            &store.pending_payload(expected).unwrap().unwrap(),
-            &original
-        ));
-        store.rotate_pending_for_rotation().unwrap();
-        store.put_deferred_fresh_prepared(&captured).unwrap();
-        assert_eq!(store.blocks_staged.load(Ordering::Relaxed), 1);
-        store.restore_rotation_pending().unwrap();
-        store.flush_pending().unwrap();
-        store.set_cache_capacity_bytes(65536).unwrap();
-        assert_eq!(store.get(expected).unwrap(), *original);
-        // Fresh pages deliberately stage even if a verified durable copy exists.
-        assert_eq!(
-            store.put_deferred_fresh_prepared(&captured).unwrap(),
-            (expected, true)
-        );
-        assert!(Arc::ptr_eq(
-            &store.pending_payload(expected).unwrap().unwrap(),
-            &original
-        ));
-        assert!(
-            matches!(PreparedBlockSource::capture_shared(Arc::new(vec![0; MAX_BLOCK_BYTES + 1])),
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput)
-        );
-    }
-
-    #[test]
-    fn checkpoint_history_staging_retains_the_encoder_allocation() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let payload = vec![17; MAX_BLOCK_BYTES];
-        let allocation = payload.as_ptr();
-        let id = store.stage_checkpoint_history(payload).unwrap();
-        let retained = store.pending_payload(id).unwrap().unwrap();
-        assert_eq!(retained.as_ptr(), allocation);
-        assert_eq!(retained.len(), MAX_BLOCK_BYTES);
-        // Repeated content does not replace the first allocation or charge
-        // another staged segment against the authority's residency budget.
-        assert_eq!(
-            store
-                .stage_checkpoint_history(vec![17; MAX_BLOCK_BYTES])
-                .unwrap(),
-            id
-        );
-        assert_eq!(
-            store.pending_payload(id).unwrap().unwrap().as_ptr(),
-            allocation
-        );
-        assert_eq!(store.blocks_staged.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            store
-                .stage_checkpoint_history(vec![0; MAX_BLOCK_BYTES + 1])
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[test]
-    fn background_pack_wake_before_wait_preserves_the_notification() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let before = store.background_pack_revision();
-        store.wake_background_packer().unwrap();
-        assert!(store
-            .wait_for_background_pack_change(before, Duration::ZERO)
-            .unwrap());
-        let unchanged = store.background_pack_revision();
-        assert!(!store
-            .wait_for_background_pack_change(unchanged, Duration::ZERO)
-            .unwrap());
-        store.stage_checkpoint_history(b"history".to_vec()).unwrap();
-        assert!(store
-            .wait_for_background_pack_change(unchanged, Duration::ZERO)
-            .unwrap());
-        let (id, _) = store
-            .begin_background_pack(1, MAX_BLOCK_BYTES as u64)
-            .unwrap()
-            .unwrap();
-        let reserved = store.background_pack_revision();
-        store.fail_background_pack(id).unwrap();
-        assert!(store
-            .wait_for_background_pack_change(reserved, Duration::ZERO)
-            .unwrap());
-    }
-
-    #[test]
-    fn checkpoint_wait_observes_completion_or_failure_before_sleep() {
-        for completed in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let store = Arc::new(BlockStore::initialize(directory.path()).unwrap());
-            store.put_deferred(b"waiting payload").unwrap();
-            let (segment_id, ids) = store.begin_background_pack(1, 1024).unwrap().unwrap();
-            if completed {
-                let segment = store
-                    .payload_segment_store()
-                    .unwrap()
-                    .create(segment_id, ids.clone(), |id| store.get(id))
-                    .unwrap();
-                let reference = PayloadSegmentReference::new(
-                    segment.metadata(),
-                    segment.first_block_id(),
-                    segment.last_block_id(),
-                )
-                .unwrap();
-                store.note_packed(&ids).unwrap();
-                store
-                    .complete_background_pack(segment_id, reference)
-                    .unwrap();
-            } else {
-                store.fail_background_pack(segment_id).unwrap();
-            }
-            // Both states still own unpublished payloads. Neither has an active
-            // create to wait for, even if the notification preceded this call.
-            assert!(store.has_pending_payloads().unwrap());
-            let waiting_store = Arc::clone(&store);
-            let (sender, receiver) = std::sync::mpsc::channel();
-            let waiter = std::thread::spawn(move || {
-                let result = waiting_store.wait_for_background_pack(Duration::from_secs(30));
-                sender.send(result).unwrap();
-            });
-            let result = receiver.recv_timeout(Duration::from_secs(2));
-            // Release and join even on regression, before asserting the result.
-            store.wake_background_packer().unwrap();
-            waiter.join().unwrap();
-            result
-                .expect("finished reservation must not enter a timed wait")
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn background_pack_reservation_is_exclusive_and_recoverable() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let first = store.put_deferred(b"alpha").unwrap().0;
-        let second = store.put_deferred(b"beta").unwrap().0;
-
-        // Too small to reserve: the foreground keeps sub-threshold batches.
-        assert!(store.begin_background_pack(1024, 2048).unwrap().is_none());
-
-        let (segment_id, reserved) = store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .expect("staged batch is reservable");
-        assert_eq!(
-            reserved.iter().copied().collect::<BTreeSet<_>>(),
-            [first, second].into_iter().collect::<BTreeSet<_>>()
-        );
-        // One pack at a time, and the reserved blocks leave the foreground
-        // snapshot so no second segment duplicates them.
-        assert!(store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .is_none());
-        assert!(store.pending_checkpoint_snapshot().unwrap().0.is_empty());
-        assert!(store.background_pack_creating().unwrap());
-
-        // Failure releases the same payloads for the next attempt.
-        store.fail_background_pack(segment_id).unwrap();
-        assert!(!store.background_pack_creating().unwrap());
-        let (segment_id, reserved) = store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .unwrap();
-        assert_eq!(reserved.len(), 2);
-
-        // Completion hands the batch to foreground publication exactly once.
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(segment_id, reserved.clone(), |id| store.get(id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        store.note_packed(&reserved).unwrap();
-        store
-            .complete_background_pack(segment_id, reference)
-            .unwrap();
-        assert!(store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .is_none());
-        assert!(store.pending_checkpoint_snapshot().unwrap().0.is_empty());
-        let (published_reference, packed, publication) = store
-            .take_completed_background_pack()
-            .unwrap()
-            .expect("finished pack awaits publication");
-        assert_eq!(published_reference.segment_id, segment_id);
-        assert_eq!(packed, reserved.iter().copied().collect::<BTreeSet<_>>());
-        assert!(store.take_completed_background_pack().unwrap().is_none());
-        assert!(store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            store.unpublished_background_segment_ids().unwrap(),
-            vec![segment_id]
-        );
-        assert_eq!(
-            store.pending_checkpoint_snapshot().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        // A failed publication releases admission but leaves every source
-        // payload available for retry; no durable state was retired.
-        drop(publication);
-        assert!(store
-            .unpublished_background_segment_ids()
-            .unwrap()
-            .is_empty());
-        let (_, retry_ids) = store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .unwrap();
-        assert_eq!(retry_ids, reserved);
-    }
-
-    #[test]
-    fn stolen_pack_completion_is_stale_not_a_hard_mismatch() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let first = store.put_deferred(&vec![3_u8; 1024]).unwrap().0;
-        let second = store.put_deferred(&vec![4_u8; 1024]).unwrap().0;
-
-        let (segment_id, reserved) = store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .unwrap();
-        // The worker is mid-create when the checkpoint drain's wait budget
-        // runs out: the drain steals the payloads and packs them in the
-        // foreground.
-        store.fail_active_background_pack().unwrap();
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(segment_id, reserved.clone(), |id| store.get(id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        // The late completion is a quiet stale verdict, never the hard
-        // mismatch that used to surface as a failed round.
-        assert_eq!(
-            store
-                .complete_background_pack(segment_id, reference)
-                .unwrap(),
-            BackgroundPackCompletion::Stale
-        );
-        // Its redundant segment file is reclaimable and no payload is lost.
-        assert!(
-            store
-                .payload_segment_store()
-                .unwrap()
-                .remove_segment(segment_id)
-                .unwrap()
-                > 0
-        );
-        assert_eq!(store.get(first).unwrap(), vec![3_u8; 1024]);
-        assert_eq!(store.get(second).unwrap(), vec![4_u8; 1024]);
-        // The reservation slot is free again immediately — no backoff state
-        // survives to delay the next pack.
-        let (_, retry_ids) = store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .unwrap();
-        assert_eq!(retry_ids, reserved);
-    }
-
-    #[test]
-    fn unknown_pack_completion_remains_a_hard_mismatch() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        store.put_deferred(&vec![5_u8; 1024]).unwrap();
-        let (_, reserved) = store
-            .begin_background_pack(1, 1024 * 1024)
-            .unwrap()
-            .unwrap();
-        let segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), reserved.clone(), |id| store.get(id))
-            .unwrap();
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )
-        .unwrap();
-        // A completion that was never reserved and never stolen stays a
-        // contract violation — the stale path must not swallow real bugs.
-        let error = store
-            .complete_background_pack(reference.segment_id, reference)
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn background_pack_byte_cap_still_qualifies_below_minimum() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let first = store.put_deferred(&vec![1_u8; 5 * 1024 * 1024]).unwrap().0;
-        let second = store.put_deferred(&vec![2_u8; 5 * 1024 * 1024]).unwrap().0;
-
-        // 5 MiB + 5 MiB cannot both fit the 8 MiB budget: the batch stops
-        // on the byte cap and qualifies without reaching the minimum.
-        let (_, reserved) = store
-            .begin_background_pack(8 * 1024 * 1024, 8 * 1024 * 1024)
-            .unwrap()
-            .expect("byte-capped batch is a full batch");
-        assert_eq!(reserved.len(), 1);
-        assert!(reserved.contains(&first) || reserved.contains(&second));
-    }
-
-    #[test]
-    fn background_pack_skips_oversized_lone_payloads() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let oversized = store.put_deferred(&vec![7_u8; 10 * 1024 * 1024]).unwrap().0;
-        let small_a = store.put_deferred(&vec![8_u8; 1024 * 1024]).unwrap().0;
-        let small_b = store.put_deferred(&vec![9_u8; 1024 * 1024]).unwrap().0;
-
-        let (_, reserved) = store
-            .begin_background_pack(1024 * 1024, 8 * 1024 * 1024)
-            .unwrap()
-            .expect("small payloads form a reservable batch");
-        assert!(!reserved.is_empty());
-        assert!(!reserved.contains(&oversized));
-        let reserved_set: BTreeSet<_> = reserved.iter().copied().collect();
-        assert!(reserved_set.is_subset(&[small_a, small_b].into_iter().collect()));
-        // The oversized payload stays staged for the foreground loose path.
-        assert!(store
-            .pending_checkpoint_snapshot()
-            .unwrap()
-            .0
-            .iter()
-            .any(|(id, _)| *id == oversized));
-    }
-    #[test]
-    fn repeated_payload_reuses_one_verified_block() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let first = store.put(b"large tool result").unwrap();
-        let second = store.put(b"large tool result").unwrap();
-        assert_eq!(first, second);
-        assert_eq!(store.get(first).unwrap(), b"large tool result");
-    }
-
-    #[test]
-    fn corrupted_block_fails_closed() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let id = store.put(b"durable").unwrap();
-        let path = store.path(id);
-        let mut file = OpenOptions::new().write(true).open(path).unwrap();
-        file.seek(SeekFrom::Start(HEADER_BYTES as u64)).unwrap();
-        file.write_all(b"X").unwrap();
-        file.sync_all().unwrap();
-        assert_eq!(
-            store.get(id).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    /// Only names an engine writer mints are collectable; every other `.new-*`
-    /// entry, near-miss spellings of a UUID included, fails closed.
-    #[test]
-    fn malformed_temporary_block_names_fail_closed() {
-        let identifier = Uuid::from_bytes([0x3c; 16]);
-        let hyphenated = identifier.hyphenated().to_string();
-        for name in [
-            ".new-not-a-uuid".to_owned(),
-            format!(".new-{}", identifier.simple()),
-            format!(".new-{}", hyphenated.to_uppercase()),
-            format!(".new-{}", identifier.braced()),
-            format!(".new-{hyphenated}.blk"),
-            format!(".new-ren-{}", identifier.simple()),
-            format!(".new-witness-{hyphenated}"),
-        ] {
-            let vfs = DeterministicVfs::new(None);
-            let store = simulated_store(&vfs);
-            let block_id = store.put(b"temporary-name-shard").unwrap();
-            create_simulated_file(&vfs, &store.root.join(&block_id.to_hex()[..2]).join(&name));
-            let error = store.plan_temporary_file().unwrap_err();
-            assert_eq!(
-                (error.kind(), error.to_string()),
-                (
-                    io::ErrorKind::InvalidData,
-                    "temporary block filename is malformed".to_owned()
-                ),
-                "{name}"
-            );
-        }
-    }
-
-    /// Fails the first rename of `write` and then the writer's cleanup unlink,
-    /// leaving the exact staging file a crash between staging and rename
-    /// leaves. A no-fault run on an identically built store numbers the rename.
-    fn leave_writer_staging_file(
-        open: impl Fn(&DeterministicVfs) -> BlockStore,
-        write: impl Fn(&BlockStore) -> io::Result<()>,
-    ) -> (DeterministicVfs, BlockStore) {
-        let rename = {
-            let vfs = DeterministicVfs::new(None);
-            let store = open(&vfs);
-            vfs.arm_fault(None).unwrap();
-            write(&store).unwrap();
-            let trace = vfs.trace().unwrap();
-            trace
-                .iter()
-                .position(|operation| *operation == Operation::Rename)
-                .unwrap()
-                + 1
-        };
-        let vfs = DeterministicVfs::new(None);
-        let store = open(&vfs);
-        let failure = FaultAction::ErrorBefore(io::ErrorKind::Other);
-        vfs.arm_faults(&[
-            FaultRule {
-                operation_number: rename as u64,
-                action: failure,
-            },
-            FaultRule {
-                operation_number: rename as u64 + 1,
-                action: failure,
-            },
-        ])
-        .unwrap();
-        write(&store).unwrap_err();
-        let trace = vfs.trace().unwrap();
-        assert_eq!(trace.get(rename - 1), Some(&Operation::Rename));
-        assert_eq!(
-            trace.get(rename),
-            Some(&Operation::RemoveFile),
-            "the cleanup unlink must fail too"
-        );
-        vfs.arm_fault(None).unwrap();
-        (vfs, store)
-    }
-
-    fn assert_staging_file_is_collected(store: &BlockStore, payload: &[u8], name_prefix: &str) {
-        let shard = store
-            .root
-            .join(&BlockId::for_payload(payload).to_hex()[..2]);
-        let candidate = store
-            .plan_temporary_file()
-            .unwrap()
-            .candidate
-            .expect("the writer's staging file is a collection candidate");
-        assert_eq!(candidate.path.parent(), Some(shard.as_path()));
-        let name = candidate.path.file_name().unwrap().to_str().unwrap();
-        assert!(name.starts_with(name_prefix), "{name}");
-        assert_eq!(
-            store.remove_temporary_file(&candidate).unwrap(),
-            candidate.file_bytes
-        );
-        assert!(store.plan_temporary_file().unwrap().candidate.is_none());
-    }
-
-    /// Both loose writers stage under a name the collectors accept, so a
-    /// staging file an interrupted write leaves never stops collection.
-    #[test]
-    fn staging_files_left_by_the_loose_writers_are_collected() {
-        let payload = b"interrupted between staging and rename".to_vec();
-        let (_vfs, store) =
-            leave_writer_staging_file(simulated_store, |store| store.put_loose(&payload).map(drop));
-        assert_staging_file_is_collected(&store, &payload, ".new-");
-
-        let (_vfs, store) = leave_writer_staging_file(simulated_store, |store| {
-            let (id, staged) = store.put_deferred_fresh(&payload)?;
-            assert!(staged);
-            store.flush_pending_subset(&BTreeSet::from([id]))
-        });
-        assert_staging_file_is_collected(&store, &payload, ".new-");
-    }
-
-    /// With v2 at-rest encryption, renaming `.new-<uuid>` -> `<id>.blk` does
-    /// zero re-encryption so an interrupted encrypted write leaves only the
-    /// loose writer's `.new-<uuid>` staging file; any legacy v1 `.new-ren-<uuid>`
-    /// staging file left beside a shard is also still collected.
-    #[test]
-    fn staging_files_left_by_the_at_rest_rename_are_collected() {
-        let encrypted_store = |vfs: &DeterministicVfs| {
-            vfs.create_dir(Path::new("/data")).unwrap();
-            vfs.sync_directory(Path::new("/")).unwrap();
-            let encrypting = crate::at_rest::EncryptingVfs::new(
-                Arc::new(vfs.clone()),
-                Path::new("/data"),
-                crate::at_rest::AtRestKey::from_key([0x5e; 32]),
-            );
-            BlockStore::initialize_with_vfs(Path::new("/data"), Arc::new(encrypting)).unwrap()
-        };
-        let payload = b"interrupted inside the at-rest rename".to_vec();
-        let (vfs, store) =
-            leave_writer_staging_file(encrypted_store, |store| store.put_loose(&payload).map(drop));
-        assert_staging_file_is_collected(&store, &payload, ".new-");
-
-        // Legacy v1 `.new-ren-<hyphenated uuid>` staging files remain collectible.
-        let shard = store
-            .root
-            .join(&BlockId::for_payload(&payload).to_hex()[..2]);
-        let legacy_staging = shard.join(crate::vfs::hyphenated_temporary_name(
-            ".new-ren-",
-            Uuid::new_v4(),
-        ));
-        let mut legacy = vfs
-            .open(
-                &legacy_staging,
-                OpenRequest {
-                    write: true,
-                    create_new: true,
-                    ..OpenRequest::default()
-                },
-            )
-            .unwrap();
-        legacy.write_all_at(0, b"legacy-reencrypt-temp").unwrap();
-        drop(legacy);
-        assert_staging_file_is_collected(&store, &payload, ".new-ren-");
-    }
-
-    /// Payloads whose content-addressed blocks all land in `shard`.
-    fn payloads_in_shard(shard: u8, count: usize) -> Vec<Vec<u8>> {
-        (0_u32..)
-            .map(|value| format!("loose-listing-{shard:02x}-{value}").into_bytes())
-            .filter(|payload| BlockId::for_payload(payload).0[0] == shard)
-            .take(count)
-            .collect()
-    }
-
-    fn create_simulated_file(vfs: &DeterministicVfs, path: &Path) {
-        let mut file = vfs
-            .open(
-                path,
-                OpenRequest {
-                    write: true,
-                    create_new: true,
-                    ..OpenRequest::default()
-                },
-            )
-            .unwrap();
-        file.write_all_at(0, b"loose-listing-entry").unwrap();
-    }
-
-    /// The retired 20,000,000-entry store-wide listing total at test scale;
-    /// these fixtures list more entries than it, which used to fail closed.
-    const RETIRED_LISTING_TOTAL_AT_TEST_SCALE: usize = 16;
-
-    #[test]
-    fn block_listing_holds_one_shard_at_a_time_past_any_store_wide_total() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let mut expected = BTreeMap::<u8, Vec<BlockId>>::new();
-        for shard in [0x00, 0x5a, 0xa5, 0xff] {
-            for payload in payloads_in_shard(shard, 10) {
-                expected
-                    .entry(shard)
-                    .or_default()
-                    .push(store.put_loose(&payload).unwrap());
-            }
-        }
-        expected.values_mut().for_each(|ids| ids.sort_unstable());
-        let mut visited = BTreeMap::new();
-        store
-            .visit_block_shards(|shard, block_ids| {
-                assert!(visited.insert(shard, block_ids).is_none());
-                Ok(())
-            })
-            .unwrap();
-        // Each callback held its own shard's 10 IDs, never the store's 40.
-        assert_eq!(visited, expected);
-        assert!(
-            visited.values().map(Vec::len).sum::<usize>() > RETIRED_LISTING_TOTAL_AT_TEST_SCALE
-        );
-    }
-
-    #[test]
-    fn block_listing_takes_entry_kinds_from_the_directory_without_a_stat_per_file() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payloads = payloads_in_shard(0x3c, 12);
-        let mut expected: Vec<_> = payloads
-            .iter()
-            .map(|payload| store.put_loose(payload).unwrap())
-            .collect();
-        expected.sort_unstable();
-        create_simulated_file(&vfs, &store.root.join("3c").join(".new-in-progress"));
-        vfs.arm_fault(None).unwrap();
-        assert_eq!(store.list_block_ids(expected.len()).unwrap(), expected);
-        let metadata_calls = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Metadata)
-            .count();
-        // Only the shard root's entry is classified by a metadata call; the
-        // 12 block files and the skipped temporary are not.
-        assert_eq!(metadata_calls, 1);
-    }
-
-    #[test]
-    fn block_listing_refuses_or_skips_odd_entries_exactly() {
-        let shard = 0x6e;
-        let payloads = payloads_in_shard(shard, 2);
-        let named = BlockId::for_payload(&payloads[1]).to_hex();
-        let foreign = BlockId::for_payload(&payloads_in_shard(shard ^ 1, 1)[0]).to_hex();
-        let listing = |prepare: &dyn Fn(&DeterministicVfs, &Path)| {
-            let vfs = DeterministicVfs::new(None);
-            let store = simulated_store(&vfs);
-            let listed = store.put_loose(&payloads[0]).unwrap();
-            prepare(&vfs, &store.root.join(format!("{shard:02x}")));
-            store
-                .list_block_ids(1)
-                .map(|ids| assert_eq!(ids, vec![listed]))
-                .map_err(|error| (error.kind(), error.to_string()))
-        };
-        let refused = |message: &str| Err((io::ErrorKind::InvalidData, message.to_owned()));
-        assert_eq!(
-            listing(&|vfs, shard_path| create_simulated_file(vfs, &shard_path.join(".new-torn"))),
-            Ok(())
-        );
-        assert_eq!(
-            listing(&|vfs, shard_path| {
-                create_simulated_file(vfs, &shard_path.join(format!("{named}.tmp")))
-            }),
-            refused("block filename suffix is invalid")
-        );
-        assert_eq!(
-            listing(&|vfs, shard_path| {
-                create_simulated_file(vfs, &shard_path.join(format!("{}.blk", &named[..63])))
-            }),
-            refused("block filename hash length mismatch")
-        );
-        assert_eq!(
-            listing(&|vfs, shard_path| {
-                create_simulated_file(vfs, &shard_path.join(format!("{foreign}.blk")))
-            }),
-            refused("block path does not match its identifier")
-        );
-        assert_eq!(
-            listing(&|vfs, shard_path| {
-                vfs.create_dir(&shard_path.join(format!("{named}.blk")))
-                    .unwrap()
-            }),
-            refused("block path does not match its identifier")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn block_listing_refuses_a_symbolic_link_named_like_a_block() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let payloads = payloads_in_shard(0x81, 2);
-        let target = store.path(store.put(&payloads[0]).unwrap());
-        let link = store.path(BlockId::for_payload(&payloads[1]));
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let error = store.list_block_ids(2).unwrap_err();
-        assert_eq!(
-            (error.kind(), error.to_string()),
-            (
-                io::ErrorKind::InvalidData,
-                "VFS path may not be a symbolic link".to_owned()
-            )
-        );
-    }
-
-    #[test]
-    fn temporary_file_scan_reaches_a_candidate_past_any_store_wide_total() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        for payload in payloads_in_shard(0x00, 2 * RETIRED_LISTING_TOTAL_AT_TEST_SCALE) {
-            store.put_loose(&payload).unwrap();
-        }
-        store.put_loose(&payloads_in_shard(0xff, 1)[0]).unwrap();
-        let temporary = store
-            .root
-            .join("ff")
-            .join(temporary_block_file_name(Uuid::from_bytes([0x3c; 16])));
-        create_simulated_file(&vfs, &temporary);
-        let plan = store.plan_temporary_file().unwrap();
-        assert_eq!(
-            plan.candidate.map(|candidate| candidate.path),
-            Some(temporary)
-        );
-        // Shard 00's 32 entries, then the temporary, which sorts first in ff.
-        assert_eq!(
-            plan.scanned_entries,
-            2 * RETIRED_LISTING_TOTAL_AT_TEST_SCALE as u64 + 1
-        );
-    }
-
-    #[test]
-    fn staged_reference_flush_rejects_corrupt_duplicate_without_retiring_valid_payloads() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payload = b"complete carried source";
-        let id = store.put_loose(payload).unwrap();
-        store.set_cache_capacity_bytes(0).unwrap();
-        let mut file = vfs
-            .open(
-                &store.path(id),
-                OpenRequest {
-                    write: true,
-                    ..OpenRequest::default()
-                },
-            )
-            .unwrap();
-        file.write_all_at(HEADER_BYTES as u64, b"X").unwrap();
-        file.sync_all().unwrap();
-        assert_eq!(store.put_deferred_blob(payload).unwrap(), (id, true));
-        assert_eq!(
-            store
-                .flush_pending_references(&BTreeSet::from([id]))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert_eq!(
-            store.pending_payload(id).unwrap().unwrap().as_slice(),
-            payload
-        );
-        assert_eq!(
-            store
-                .read_loose_block(id, &store.path(id))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        // The caller must repair explicitly; failure did not silently rewrite.
-        file.write_all_at(HEADER_BYTES as u64, &payload[..1])
-            .unwrap();
-        file.sync_all().unwrap();
-        store.begin_relink_observation();
-        store
-            .flush_pending_references(&BTreeSet::from([id]))
-            .unwrap();
-        assert!(store.pending_payload(id).unwrap().is_none());
-        assert!(store.any_relinked([id]).unwrap());
-        drop(store);
-        vfs.crash().unwrap();
-        let reopened = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs)).unwrap();
-        assert_eq!(reopened.get(id).unwrap(), payload);
-    }
-
-    #[test]
-    fn staged_reference_flush_directory_and_sync_failures_keep_all_payloads() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let candidates: [&[u8]; 2] = [
-            b"duplicate source survives sync failure",
-            b"directory collision has no complete-copy witness",
-        ];
-        let (payload, directory_payload) =
-            if BlockId::for_payload(candidates[0]) < BlockId::for_payload(candidates[1]) {
-                (candidates[0], candidates[1])
-            } else {
-                (candidates[1], candidates[0])
-            };
-        let id = store.put_loose(payload).unwrap();
-        store.set_cache_capacity_bytes(0).unwrap();
-        assert_eq!(store.put_deferred_blob(payload).unwrap(), (id, true));
-        vfs.arm_operation_fault(
-            Operation::SyncAll,
-            1,
-            FaultAction::ErrorBefore(io::ErrorKind::Other),
-        )
-        .unwrap();
-        assert!(store
-            .flush_pending_references(&BTreeSet::from([id]))
-            .is_err());
-        assert!(vfs.operation_fault_fired().unwrap());
-        assert_eq!(
-            store.pending_payload(id).unwrap().unwrap().as_slice(),
-            payload
-        );
-        vfs.arm_fault(None).unwrap();
-        let directory_id = BlockId::for_payload(directory_payload);
-        assert!(
-            id < directory_id,
-            "valid duplicate must be processed before the failing directory"
-        );
-        let shard = store.ensure_shard(directory_id).unwrap();
-        vfs.create_dir(&store.path(directory_id)).unwrap();
-        vfs.sync_directory(&shard).unwrap();
-        assert_eq!(
-            store.put_deferred_blob(directory_payload).unwrap(),
-            (directory_id, true)
-        );
-        store.begin_relink_observation();
-        assert_eq!(
-            store
-                .flush_pending_references(&BTreeSet::from([id, directory_id]))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(store.pending_payload(id).unwrap().is_some());
-        assert!(store.pending_payload(directory_id).unwrap().is_some());
-        assert!(
-            store.any_relinked([id]).unwrap(),
-            "first duplicate completed fresh verification before the batch failed"
-        );
-    }
-
-    #[test]
-    fn rotation_staged_reference_flush_survives_power_loss() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let payload = b"reference-only commit during rotation";
-        let id = store.put_deferred(payload).unwrap().0;
-        store.rotate_pending_for_rotation().unwrap();
-        store
-            .flush_pending_references(&BTreeSet::from([id]))
-            .unwrap();
-        drop(store);
-        vfs.crash().unwrap();
-        let reopened = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs)).unwrap();
-        assert_eq!(reopened.get(id).unwrap(), payload);
-    }
-
-    fn simulated_store(vfs: &DeterministicVfs) -> BlockStore {
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        BlockStore::initialize_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap()
-    }
-
-    #[test]
-    fn repeated_reads_serve_from_payload_cache() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let id = store.put(b"cached payload").unwrap();
-        let reads_after_put = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Read)
-            .count();
-        assert_eq!(store.get(id).unwrap(), b"cached payload");
-        assert_eq!(store.get(id).unwrap(), b"cached payload");
-        assert_eq!(store.get(id).unwrap(), b"cached payload");
-        let reads_after_gets = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Read)
-            .count();
-        assert_eq!(reads_after_gets, reads_after_put + 1);
-    }
-
-    #[test]
-    fn cache_evicts_oldest_payloads_within_byte_budget() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        // Room for exactly one ten-byte payload and its entry overhead.
-        store
-            .set_cache_capacity_bytes(16 + BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES)
-            .unwrap();
-        let first = store.put(b"0123456789").unwrap();
-        let second = store.put(b"abcdefghij").unwrap();
-        assert_eq!(store.get(first).unwrap(), b"0123456789");
-        assert_eq!(store.get(second).unwrap(), b"abcdefghij");
-        let reads_before = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Read)
-            .count();
-        // `first` was evicted when `second` landed; reading it again must go
-        // back to disk, while `second` stays cached.
-        assert_eq!(store.get(second).unwrap(), b"abcdefghij");
-        assert_eq!(store.get(first).unwrap(), b"0123456789");
-        let reads_after = vfs
-            .trace()
-            .unwrap()
-            .iter()
-            .filter(|operation| **operation == Operation::Read)
-            .count();
-        assert_eq!(reads_after, reads_before + 1);
-    }
-
-    #[test]
-    fn traversal_reads_reuse_cached_payloads_without_admission_or_recency() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        // Room for exactly two ten-byte payloads and their entry overhead.
-        store
-            .set_cache_capacity_bytes(2 * (16 + BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES))
-            .unwrap();
-        let ids = [b"0123456789", b"abcdefghij", b"klmnopqrst", b"uvwxyz0123"]
-            .map(|payload| store.put(payload).unwrap());
-        let disk_reads = || {
-            vfs.trace()
-                .unwrap()
-                .iter()
-                .filter(|operation| **operation == Operation::Read)
-                .count()
-        };
-        let cached = |id| store.cache.read().unwrap().peek_shared(id).is_some();
-        assert_eq!(store.get(ids[0]).unwrap(), b"0123456789");
-        assert_eq!(store.get(ids[1]).unwrap(), b"abcdefghij");
-        let reads = disk_reads();
-        // A cached copy serves the traversal without another disk read.
-        assert_eq!(store.get_traversal(ids[0]).unwrap(), b"0123456789");
-        assert_eq!(disk_reads(), reads);
-        // Verified disk reads are returned but never admitted.
-        assert_eq!(store.get_traversal(ids[2]).unwrap(), b"klmnopqrst");
-        assert_eq!(store.get_traversal(ids[2]).unwrap(), b"klmnopqrst");
-        assert_eq!(disk_reads(), reads + 2);
-        assert!(cached(ids[0]) && cached(ids[1]) && !cached(ids[2]));
-        // The traversal hit left `ids[0]` least recently used.
-        assert_eq!(store.get(ids[3]).unwrap(), b"uvwxyz0123");
-        assert!(!cached(ids[0]) && cached(ids[1]) && cached(ids[3]));
-        let (staged, pending) = store.put_deferred(b"staged-only").unwrap();
-        assert!(pending);
-        let reads = disk_reads();
-        assert_eq!(store.get_traversal(staged).unwrap(), b"staged-only");
-        assert_eq!(disk_reads(), reads);
-        assert!(!cached(staged));
-    }
-
-    #[test]
-    fn removed_blocks_leave_the_payload_cache() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = BlockStore::initialize(directory.path()).unwrap();
-        let id = store.put(b"reclaimable").unwrap();
-        assert_eq!(store.get(id).unwrap(), b"reclaimable");
-        store.remove_blocks(&[id]).unwrap();
-        assert_eq!(store.get(id).unwrap_err().kind(), io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn every_block_publish_operation_fails_to_absent_or_complete() -> io::Result<()> {
-        let baseline_vfs = DeterministicVfs::new(None);
-        let baseline_store = simulated_store(&baseline_vfs);
-        baseline_vfs.arm_fault(None).unwrap();
-        let id = baseline_store.put(b"referenced payload").unwrap();
-        let trace = baseline_vfs.trace().unwrap();
-        assert!(trace.contains(&Operation::Write));
-        assert!(trace.contains(&Operation::SyncAll));
-        assert!(trace.contains(&Operation::Rename));
-        assert!(trace.contains(&Operation::SyncDirectory));
-
-        for operation_number in 1..=trace.len() as u64 {
-            let vfs = DeterministicVfs::new(None);
-            let store = simulated_store(&vfs);
-            vfs.arm_fault(Some(FaultRule {
-                operation_number,
-                action: FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
-            }))
-            .unwrap();
-            let _ = store.put(b"referenced payload");
-            vfs.crash().unwrap();
-            let recovered = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone()))?;
-            match recovered.get(id) {
-                Ok(payload) => assert_eq!(payload, b"referenced payload"),
-                Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
-            }
-        }
-
-        for (index, operation) in trace.iter().enumerate() {
-            let action = match operation {
-                Operation::Write => Some(FaultAction::ShortWrite(7)),
-                Operation::SyncAll | Operation::SyncDirectory => Some(FaultAction::DropSync),
-                _ => None,
-            };
-            let Some(action) = action else {
-                continue;
-            };
-            let vfs = DeterministicVfs::new(None);
-            let store = simulated_store(&vfs);
-            vfs.arm_fault(Some(FaultRule {
-                operation_number: index as u64 + 1,
-                action,
-            }))?;
-            let _ = store.put(b"referenced payload");
-            vfs.crash()?;
-            let recovered = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone()))?;
-            if matches!(action, FaultAction::DropSync) {
-                assert_eq!(recovered.get(id)?, b"referenced payload");
-            } else {
-                assert_eq!(
-                    recovered.get(id).unwrap_err().kind(),
-                    io::ErrorKind::NotFound
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// A duplicate packed beyond the 16-candidate dedupe window is still
-    /// recognized as catalogued (never restaged), while full reads keep
-    /// resolving the deep original.
-    #[test]
-    fn deep_duplicate_restages_but_full_reads_stay_complete() {
-        let vfs = DeterministicVfs::new(None);
-        let store = simulated_store(&vfs);
-        let shared = b"deep-duplicate-payload".to_vec();
-        let shared_id = BlockId::for_payload(&shared);
-        // Seventeen wide-range segments whose [first,last] windows all contain
-        // the shared id; the shared block itself sits in the segment with the
-        // lowest canonical key, beyond the window's hash-wise end.
-        let mut straddlers: Vec<(BlockId, BlockId, Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut nonce = 0_u32;
-        while straddlers.len() < 17 {
-            nonce += 1;
-            let low_payload = format!("dedupe-window-low-{nonce}").into_bytes();
-            let high_payload = format!("dedupe-window-high-{nonce}").into_bytes();
-            let low = BlockId::for_payload(&low_payload);
-            let high = BlockId::for_payload(&high_payload);
-            if low < shared_id && shared_id < high {
-                straddlers.push((low, high, low_payload, high_payload));
-            }
-        }
-        let mut references = Vec::new();
-        let mut packed_ids = vec![shared_id];
-        // Give the original segment the smallest first_block_id of all
-        // candidates, so it sorts beyond the 16-candidate hash-wise window.
-        let mut floor_nonce = 0_u32;
-        let floor_payload = loop {
-            floor_nonce += 1;
-            let candidate = format!("dedupe-window-floor-{floor_nonce}").into_bytes();
-            let candidate_id = BlockId::for_payload(&candidate);
-            if straddlers.iter().all(|(low, _, _, _)| candidate_id < *low) {
-                break candidate;
-            }
-        };
-        let floor_id = BlockId::for_payload(&floor_payload);
-        packed_ids.push(floor_id);
-        // The shared block exists only inside the packed segment — never as a
-        // loose copy — so the windowed probe genuinely cannot reach it.
-        let mut offline: std::collections::HashMap<BlockId, Vec<u8>> =
-            std::collections::HashMap::new();
-        offline.insert(floor_id, floor_payload);
-        offline.insert(shared_id, shared.clone());
-        let original_segment = store
-            .payload_segment_store()
-            .unwrap()
-            .create(Uuid::new_v4(), vec![floor_id, shared_id], |key| {
-                offline
-                    .get(&key)
-                    .cloned()
-                    .ok_or_else(|| invalid_data("offline payload missing"))
-            })
-            .unwrap();
-        references.push(
-            PayloadSegmentReference::new(
-                original_segment.metadata(),
-                original_segment.first_block_id(),
-                original_segment.last_block_id(),
-            )
-            .unwrap(),
-        );
-        for (low, high, low_payload, high_payload) in &straddlers {
-            store.put(low_payload).unwrap();
-            store.put(high_payload).unwrap();
-            packed_ids.push(*low);
-            packed_ids.push(*high);
-            let segment = store
-                .payload_segment_store()
-                .unwrap()
-                .create(Uuid::new_v4(), vec![*low, *high], |key| store.get(key))
-                .unwrap();
-            references.push(
-                PayloadSegmentReference::new(
-                    segment.metadata(),
-                    segment.first_block_id(),
-                    segment.last_block_id(),
-                )
-                .unwrap(),
-            );
-        }
-        store
-            .install_payload_manifest(PayloadManifest::new(references).unwrap())
-            .unwrap();
-        store.note_packed(&packed_ids).unwrap();
-        // The bounded probe window must not sweep, but it also must not
-        // restage: the packed filter proves the deep duplicate is already
-        // catalogued, so the put reports existing without a byte re-read.
-        // Staged chunks stay disjoint from published segments (the invariant
-        // the checkpoint pack merge relies on).
-        assert_eq!(
-            store
-                .put_deferred_content(std::borrow::Cow::Borrowed(&shared), true)
-                .unwrap(),
-            (shared_id, false)
-        );
-        // Full reads keep complete coverage and resolve the deep original.
-        assert_eq!(store.get(shared_id).unwrap(), shared);
-        // Repeat probes answer the same way and never restage.
-        assert_eq!(
-            store
-                .put_deferred_content(std::borrow::Cow::Borrowed(&shared), true)
-                .unwrap(),
-            (shared_id, false)
-        );
-    }
-}
+mod tests;
 
 /// Immutable metadata-source selection copied only from the selected manifest.
 /// It never enumerates another currently installed root or proves existence.

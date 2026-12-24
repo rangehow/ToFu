@@ -5,10 +5,12 @@
  * No execution, transport or durable state. Disclosure/focus preservation
  * belongs to rich-card-reconciliation; evidence belongs to its typed selector.
  */
+import '../../styles/application/08-program-execution.css';
 import { normalizeProgramPresentation, safeProgramPreview } from '../presentation/program-gateway-presentation';
 import { toolFailureText } from '../presentation/tool-failure-presentation';
 import { programByteSize, programExecutionPresentation } from '../presentation/program-execution-presentation';
 import { programCardOpensItself } from '../presentation/program-batch-presentation';
+import { isActiveToolStatus } from '../presentation/tool-execution-groups';
 
 import { boundedProgramDisplay, programActivityMembers, retainedInputDirectoryCounts, retainedProgramValueBytes } from '../presentation/program-activity';
 
@@ -49,7 +51,7 @@ export function programExecutionCardHtml(
   const evidence = programExecutionPresentation(row);
   // A call queued behind sibling programs has neither run nor requested tools.
   const waiting = row.programStatus === 'waiting';
-  const running = !waiting && (row.status === 'searching' || row.programStatus === 'running');
+  const running = !waiting && (isActiveToolStatus(row.status) || row.programStatus === 'running');
   const failed = !running && row.programStatus === 'error';
   const needsModel = evidence.needsModel && !running;
   const status = waiting ? text('ptc.status.waiting', 'Waiting to start')
@@ -107,9 +109,15 @@ export function programExecutionCardHtml(
   const resultValue = needsModel && row.programResult !== null && typeof row.programResult === 'object'
     ? (row.programResult as Record<string, unknown>).data : row.programResult;
   // A running program has no settled result; in-flight placeholders are not evidence.
+  const snapshotPreview = !gateway && row._snapshotToolResult && typeof row._snapshotToolResult === 'object'
+    && typeof (row._snapshotToolResult as Record<string, unknown>).preview === 'string'
+    ? (row._snapshotToolResult as Record<string, unknown>).preview as string
+    : undefined;
   const result = running || waiting ? ''
     : resultValue === null ? 'null'
-      : resultValue === '' ? '""' : boundedProgramDisplay(gateway ? row._programRawResult : resultValue);
+      : resultValue === '' ? '""'
+        : resultValue === undefined && snapshotPreview !== undefined ? boundedProgramDisplay(snapshotPreview)
+          : boundedProgramDisplay(gateway ? row._programRawResult : resultValue);
   const source = String(row.programCode ?? '');
   const code = source.slice(0, 32_768) + (source.length > 32_768 ? '\n// … [source display truncated]' : '');
   const inputDirectory = row._programResultComplete !== false && activityMembers.includes('inputs') ? retainedInputDirectoryCounts(resultValue) : null;
@@ -135,9 +143,10 @@ export function programExecutionCardHtml(
     : row.programStatus === 'completed' || row.programStatus === 'returned' ? 'completed' : 'incomplete';
   const actionable = programCardOpensItself(attention, batched);
   // Expanding a quiet completed card asks for its outcome, so settled evidence
-  // opens first. Gateway history stays closed until its lazy body is requested.
-  const resultOpen = !running && !gateway;
-  const resultBlock = result ? `<details data-rich-key="result:${running ? 'running' : needsModel ? 'observation' : failed ? 'error' : 'result'}" class="ptc-detail ptc-result${failed ? ' ptc-result-error' : ''}"${gateway && row._snapshotToolResult ? ' data-lazy-tool-result' : ''}${resultOpen ? ' open' : ''}>${disclosureToggleHtml(escapeCodeText(text(needsModel ? 'ptc.observation' : 'ptc.result', needsModel ? 'Evidence for judgment' : 'Program result')))}<div class="ptool-result-body"><pre>${escapeCodeText(result)}</pre></div></details>` : '';
+  // opens first. Deferred snapshot history stays closed until its lazy body is requested.
+  const hasLazySnapshot = Boolean(row._snapshotToolResult);
+  const resultOpen = !running && !gateway && !hasLazySnapshot;
+  const resultBlock = result ? `<details data-rich-key="result:${running ? 'running' : needsModel ? 'observation' : failed ? 'error' : 'result'}" class="ptc-detail ptc-result${failed ? ' ptc-result-error' : ''}"${hasLazySnapshot ? ' data-lazy-tool-result' : ''}${resultOpen ? ' open' : ''}>${disclosureToggleHtml(escapeCodeText(text(needsModel ? 'ptc.observation' : 'ptc.result', needsModel ? 'Evidence for judgment' : 'Program result')))}<div class="ptool-result-body"><pre>${escapeCodeText(result)}</pre></div></details>` : '';
   const codeBlock = code ? `<details data-rich-key="source" class="ptc-detail ptc-code">${disclosureToggleHtml(escapeCodeText(text('ptc.code', 'Model-generated execution code')))}<pre><code class="language-${language}">${highlightCodeToHtml(code, language)}</code></pre></details>` : '';
   // Source stays a separate disclosure so observing evidence never opens code.
   // All attribute values below are fixed, or escaped just like visible text.

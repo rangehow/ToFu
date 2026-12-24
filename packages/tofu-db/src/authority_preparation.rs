@@ -158,6 +158,28 @@ impl AuthorityDatabase {
     }
 
     /// Gives a lock-free published replica the private blob staging of a
+    /// preparation replica (retaining `resident_projections` for live Turn
+    /// reads, unlike `into_rehearsal_replica`) so parallel-safe commands like
+    /// `turn.event.record` capture their preparation snapshot without taking
+    /// the global authority mutex.
+    pub(super) fn into_preparation_replica(
+        mut self,
+        encoder: Arc<ChunkEncoder>,
+    ) -> io::Result<Self> {
+        let memory = self.entities.preparation_memory_lease()?;
+        self.preparation = Some(Arc::new(PreparedBlobStore {
+            blocks: self.entities.block_store_shared(),
+            restart_required: self.entities.restart_flag(),
+            encoder,
+            state: Mutex::new(PreparedBlobState {
+                payloads: BTreeMap::new(),
+                memory,
+            }),
+        }));
+        Ok(self)
+    }
+
+    /// Gives a lock-free published replica the private blob staging of a
     /// preparation replica, so a command can rehearse its reads before it
     /// queues for the writer. Its transactions are dropped, never committed;
     /// private bytes stay charged to the replica's own pin. It reads no

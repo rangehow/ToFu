@@ -1,6 +1,6 @@
 //! Process execution: `desktop_run_command` and the streamed command runner
-//! that `project_run_command` shares (port of `lib/desktop_agent/_exec.py`
-//! and its supervisor `lib/paper/builds/process_worker.py`).
+//! that `project_run_command` shares (port of `packages/tofu-node/src`
+//! and its supervisor `packages/tofu-paper/src`).
 //!
 //! Every command runs under a supervisor: this same binary re-executed as
 //! `tofu node __supervise`, in its own session. The node holds the write end
@@ -24,6 +24,7 @@
 //!
 //! Every command uses its own threads; nothing here is sized by hardware.
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -48,6 +49,9 @@ const WINDOWS_COMMAND_LINE_LIMIT: usize = 32767;
 
 /// Pipe read size of the Python node's reader (`os.read(fd, 4096)`).
 const READ_BYTES: usize = 4096;
+
+/// Upper bound on a single supervisor frame payload before allocating.
+const MAX_SUPERVISED_FRAME_BYTES: usize = 1024 * 1024;
 
 /// The Python waiter's polling slice for cancellation.
 const CANCEL_POLL: Duration = Duration::from_millis(200);
@@ -307,17 +311,8 @@ fn find_program(name: &str) -> Option<PathBuf> {
     })
 }
 
-#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
+    tofu_bytes_util::is_executable_file(path)
 }
 
 /// A POSIX `sh` usable on Windows (PATH, or beside Git for Windows' git.exe).
@@ -379,21 +374,7 @@ fn list2cmdline(args: &[String]) -> String {
 }
 
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for group in bytes.chunks(3) {
-        let n = (group[0] as u32) << 16
-            | (*group.get(1).unwrap_or(&0) as u32) << 8
-            | *group.get(2).unwrap_or(&0) as u32;
-        for (index, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
-            out.push(if index <= group.len() {
-                ALPHABET[(n >> shift & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// `lib.compat.powershell_args`: the argv that runs `command` as one
@@ -540,10 +521,39 @@ pub fn start_streamed_command(
     on_exit: ExitSink,
     cancel: Stop,
 ) -> Result<(), String> {
+    start_streamed_command_with_cancel(
+        command,
+        cwd,
+        timeout,
+        shell,
+        &[],
+        on_chunk,
+        on_exit,
+        move || cancel.is_set(),
+    )
+}
+
+pub(crate) fn start_streamed_command_with_cancel(
+    command: &str,
+    cwd: &Path,
+    timeout: Option<f64>,
+    shell: Option<&str>,
+    envs: &[(String, String)],
+    on_chunk: ChunkSink,
+    on_exit: ExitSink,
+    cancelled: impl Fn() -> bool + Send + 'static,
+) -> Result<(), String> {
     let shell = command_shell(shell)?;
-    if timeout.is_some_and(|t| !t.is_finite() || t < 0.0) {
-        return Err(TIMEOUT_ERROR.into());
-    }
+    let timeout_duration = match timeout {
+        Some(t) => {
+            let dur = Duration::try_from_secs_f64(t).map_err(|_| TIMEOUT_ERROR.to_owned())?;
+            if Instant::now().checked_add(dur).is_none() {
+                return Err(TIMEOUT_ERROR.into());
+            }
+            Some(dur)
+        }
+        None => None,
+    };
     let launch = match build_args(command, shell) {
         Ok(launch) => launch,
         Err(error) => {
@@ -559,14 +569,18 @@ pub fn start_streamed_command(
             .map_err(|e| e.to_string())?
             .join(cwd)
     };
-    match spawn_supervisor(&launch, &cwd, &[]) {
+    match spawn_supervisor(&launch, &cwd, envs) {
         Ok(child) => {
-            let deadline = timeout.map(|t| Instant::now() + Duration::from_secs_f64(t));
-            std::thread::spawn(move || watch(child, deadline, on_chunk, on_exit, cancel));
+            let deadline = timeout_duration.and_then(|d| Instant::now().checked_add(d));
+            std::thread::spawn(move || watch(child, deadline, on_chunk, on_exit, cancelled));
         }
         Err(error) => on_exit(json!({"error": error.to_string()})),
     }
     Ok(())
+}
+
+pub(crate) fn has_terminal_receipt(result: &Value) -> bool {
+    result["error"].as_str() != Some(MISSING_STATUS)
 }
 
 /// Spawn `argv` (no shell) under the supervisor with `envs` added to the
@@ -718,14 +732,24 @@ fn valid_status(status: &Value) -> bool {
 /// Read a supervisor's frames until it exits: `on_output(0 stdout | 1 stderr,
 /// bytes)` per output frame; returns its valid completion record, if any.
 pub(crate) fn read_supervised(
-    mut pipe: ChildStdout,
+    pipe: ChildStdout,
+    on_output: impl FnMut(usize, &[u8]),
+) -> Option<Value> {
+    read_supervised_reader(pipe, on_output)
+}
+
+fn read_supervised_reader(
+    mut pipe: impl Read,
     mut on_output: impl FnMut(usize, &[u8]),
 ) -> Option<Value> {
     let mut status = None;
     let mut header = [0u8; 5];
     while pipe.read_exact(&mut header).is_ok() {
-        let mut payload =
-            vec![0u8; u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize];
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        if len > MAX_SUPERVISED_FRAME_BYTES {
+            break;
+        }
+        let mut payload = vec![0u8; len];
         if pipe.read_exact(&mut payload).is_err() {
             break;
         }
@@ -786,7 +810,7 @@ fn watch(
     deadline: Option<Instant>,
     on_chunk: ChunkSink,
     on_exit: ExitSink,
-    cancel: Stop,
+    cancel: impl Fn() -> bool,
 ) {
     let finished = Stop::new();
     let pipe = child.stdout.take();
@@ -799,7 +823,7 @@ fn watch(
     let mut liveness = child.stdin.take();
     let (mut timed_out, mut cancelled, mut killed_tree) = (false, false, false);
     while !finished.is_set() {
-        cancelled = cancel.is_set();
+        cancelled = cancel();
         timed_out = deadline.is_some_and(|d| Instant::now() >= d);
         if cancelled || timed_out {
             // EOF on its stdin is the supervisor's stop request.
@@ -957,14 +981,33 @@ pub fn supervise_main(args: &[OsString]) -> u8 {
     };
     tree.track(&child);
     let streams = (child.stdout.take(), child.stderr.take());
-    let pump = platform::Pump::start(streams, frames.clone());
+    let pump = match platform::Pump::start(streams, frames.clone()) {
+        Ok(pump) => pump,
+        Err(error) => {
+            tree.stop();
+            let _ = platform::wait_leader(&mut child, &tree);
+            tree.retire();
+            report(125, Some(spawn_error(&error, program)), false);
+            return 125;
+        }
+    };
     let watcher_tree = tree.clone();
-    std::thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        // Any byte, EOF or error: the node asked to stop or died.
-        let _ = io::stdin().read(&mut byte);
-        watcher_tree.stop();
-    });
+    if let Err(error) = std::thread::Builder::new()
+        .name("tofu-exec-stdin".into())
+        .spawn(move || {
+            let mut byte = [0u8; 1];
+            // Any byte, EOF or error: the node asked to stop or died.
+            let _ = io::stdin().read(&mut byte);
+            watcher_tree.stop();
+        })
+    {
+        tree.stop();
+        let _ = platform::wait_leader(&mut child, &tree);
+        tree.retire();
+        pump.finish();
+        report(125, Some(spawn_error(&error, program)), false);
+        return 125;
+    }
     let waited = platform::wait_leader(&mut child, &tree);
     tree.retire();
     pump.finish();
@@ -1294,10 +1337,12 @@ mod platform {
         pub fn start(
             streams: (Option<ChildStdout>, Option<ChildStderr>),
             frames: Arc<Frames>,
-        ) -> Pump {
-            let (wake, woken) = UnixStream::pair().expect("socketpair");
-            let thread = std::thread::spawn(move || pump(streams, woken, &frames));
-            Pump { wake, thread }
+        ) -> io::Result<Pump> {
+            let (wake, woken) = UnixStream::pair()?;
+            let thread = std::thread::Builder::new()
+                .name("tofu-exec-pump".into())
+                .spawn(move || pump(streams, woken, &frames))?;
+            Ok(Pump { wake, thread })
         }
 
         pub fn finish(mut self) {
@@ -1540,7 +1585,7 @@ mod platform {
         pub fn start(
             streams: (Option<ChildStdout>, Option<ChildStderr>),
             frames: Arc<Frames>,
-        ) -> Pump {
+        ) -> io::Result<Pump> {
             let mut readers: Vec<(Box<dyn Read + Send>, u8)> = Vec::new();
             if let Some(out) = streams.0 {
                 readers.push((Box::new(out), FRAME_STDOUT));
@@ -1548,23 +1593,23 @@ mod platform {
             if let Some(err) = streams.1 {
                 readers.push((Box::new(err), FRAME_STDERR));
             }
-            Pump(
-                readers
-                    .into_iter()
-                    .map(|(mut reader, tag)| {
-                        let frames = frames.clone();
-                        std::thread::spawn(move || {
-                            let mut buffer = vec![0u8; READ_BYTES];
-                            while let Ok(n) = reader.read(&mut buffer) {
-                                if n == 0 {
-                                    break;
-                                }
-                                frames.send(tag, &buffer[..n]);
+            let mut handles = Vec::with_capacity(readers.len());
+            for (mut reader, tag) in readers {
+                let frames = frames.clone();
+                let handle = std::thread::Builder::new()
+                    .name("tofu-exec-pump".into())
+                    .spawn(move || {
+                        let mut buffer = vec![0u8; READ_BYTES];
+                        while let Ok(n) = reader.read(&mut buffer) {
+                            if n == 0 {
+                                break;
                             }
-                        })
-                    })
-                    .collect(),
-            )
+                            frames.send(tag, &buffer[..n]);
+                        }
+                    })?;
+                handles.push(handle);
+            }
+            Ok(Pump(handles))
         }
 
         pub fn finish(self) {
@@ -1585,7 +1630,7 @@ mod tests {
 
     #[test]
     fn literal_simple_command_matches_python() {
-        // Expected values produced by lib/desktop_agent/_exec.py.
+        // Expected values produced by packages/tofu-node/src.
         assert_eq!(literal_simple_command("ls -la"), words(&["ls", "-la"]));
         assert_eq!(literal_simple_command("echo hi"), None);
         assert_eq!(literal_simple_command("a=b ls"), None);
@@ -1713,6 +1758,23 @@ mod tests {
         );
         assert_eq!(command_timeout(Some(&json!("2.5"))), Ok(Some(2.5)));
         assert_eq!(command_timeout(Some(&json!(0))), Ok(Some(0.0)));
+        assert_eq!(
+            refuse(json!({"command": "ls", "timeout": 1e300})),
+            TIMEOUT_ERROR
+        );
+    }
+
+    #[test]
+    fn read_supervised_refuses_oversized_frame_header_without_allocating() {
+        let mut bad_frame = Vec::new();
+        bad_frame.push(FRAME_STDOUT);
+        bad_frame.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut called = false;
+        let status = read_supervised_reader(std::io::Cursor::new(bad_frame), |_, _| {
+            called = true;
+        });
+        assert!(status.is_none());
+        assert!(!called);
     }
 
     #[cfg(unix)]

@@ -1,5 +1,5 @@
 //! Upstream version checks and one-click updates for MCP servers: the port
-//! of `lib/mcp/updates.py`.
+//! of `packages/tofu-mcp/src`.
 //!
 //! Launch-spec parsing (`parse_package_ref`, npx/uvx, npm tokens, PEP 508-ish
 //! `--from` specs), the tolerant version order (`compare_versions`), the
@@ -813,5 +813,447 @@ pub async fn host_call(
         _ => Err(CallError::Invalid(format!(
             "unknown host method updates.{op}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{Connected, Connector, NoHooks, Session};
+    use crate::callback::NoBinding;
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Spawn a loopback HTTP server answering scripted `(status, body)` responses
+    /// keyed by request path, and counting hits per path.
+    async fn start_fake_registry(
+        routes: HashMap<String, (u16, String)>,
+    ) -> (u16, Arc<Mutex<HashMap<String, usize>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake registry");
+        let port = listener.local_addr().expect("registry addr").port();
+        let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let routes = routes.clone();
+                let hits_bg = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    *hits_bg.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                    let (status, body) = routes
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or((404, r#"{"error":"not found"}"#.into()));
+                    let reason = if status == 200 { "OK" } else { "Error" };
+                    let reply = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(reply.as_bytes()).await.is_ok() {
+                        stream.flush().await.ok();
+                    }
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    fn loopback_registry(port: u16) -> Registry {
+        Registry {
+            pypi: format!("http://127.0.0.1:{port}/pypi/{{package}}/json"),
+            npm: format!("http://127.0.0.1:{port}/npm/{{package}}/latest"),
+        }
+    }
+
+    struct StubSession;
+
+    #[async_trait]
+    impl Session for StubSession {
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: Map<String, Value>,
+            _meta: Option<Map<String, Value>>,
+            _timeout: Option<Duration>,
+        ) -> Result<Value, CallError> {
+            Ok(json!({"content": []}))
+        }
+        async fn close(&self) {}
+    }
+
+    struct StubConnector {
+        connects: AtomicUsize,
+        last_args: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl Connector for StubConnector {
+        async fn connect(
+            &self,
+            _name: &str,
+            config: &Value,
+            _owner: Option<u64>,
+        ) -> Result<Connected, String> {
+            self.connects.fetch_add(1, AtomicOrdering::SeqCst);
+            self.last_args
+                .lock()
+                .unwrap()
+                .push(config.get("args").cloned().unwrap_or(Value::Null));
+            Ok(Connected {
+                session: Arc::new(StubSession),
+                tools: vec![json!({"name": "ping", "inputSchema": {"type": "object"}})],
+                catalog_version: String::new(),
+                server_name: "stub".into(),
+                server_version: "1.0.0".into(),
+                protocol_version: "2025-06-18".into(),
+            })
+        }
+    }
+
+    struct ConfigBinding {
+        rows: Mutex<Map<String, Value>>,
+        patches: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl ConfigBinding {
+        fn new(rows: Value) -> Arc<Self> {
+            Arc::new(Self {
+                rows: Mutex::new(rows.as_object().cloned().unwrap_or_default()),
+                patches: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl BindingCalls for ConfigBinding {
+        async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError> {
+            match method {
+                "mcp.config_rows" => Ok(Value::Object(self.rows.lock().unwrap().clone())),
+                "mcp.patch_server" => {
+                    let name = params["name"].as_str().unwrap_or("").to_owned();
+                    let changes = params["changes"].clone();
+                    self.patches
+                        .lock()
+                        .unwrap()
+                        .push((name.clone(), changes.clone()));
+                    let mut rows = self.rows.lock().unwrap();
+                    let Some(row) = rows.get_mut(&name).and_then(Value::as_object_mut) else {
+                        return Ok(Value::Null);
+                    };
+                    if let Some(map) = changes.as_object() {
+                        for (k, v) in map {
+                            row.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Ok(Value::Object(row.clone()))
+                }
+                "mcp.registry_catalog" => Ok(json!([])),
+                other => Err(CallError::Unavailable(format!("unhandled {other}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_package_ref_and_build_updated_args_handle_npm_pypi_and_refusals() {
+        // Scoped npm pinned package with value flag skipped.
+        let npm_cfg = json!({
+            "command": "/usr/bin/npx",
+            "args": ["-y", "-p", "helper", "@scope/mcp-srv@1.2.3", "--stdio"]
+        });
+        let npm_ref = parse_package_ref(&npm_cfg).expect("npm ref parses");
+        assert_eq!(npm_ref.source, "npm");
+        assert_eq!(npm_ref.package, "@scope/mcp-srv");
+        assert_eq!(npm_ref.current, "1.2.3");
+        assert!(npm_ref.pinned);
+        assert_eq!(npm_ref.arg_index, 3);
+        assert_eq!(
+            build_updated_args(&npm_cfg, &npm_ref, "2.0.0"),
+            vec!["-y", "-p", "helper", "@scope/mcp-srv@2.0.0", "--stdio"]
+        );
+
+        // npm dist-tag (`@latest`) is unpinned.
+        let npm_tag = json!({"command": "npx", "args": ["-y", "plain-pkg@latest"]});
+        let tag_ref = parse_package_ref(&npm_tag).expect("npm dist-tag parses");
+        assert_eq!(tag_ref.package, "plain-pkg");
+        assert_eq!(tag_ref.current, "");
+        assert!(!tag_ref.pinned);
+
+        // uvx `--from` with extras and `--exclude-newer` dropped on rewrite.
+        let uvx_cfg = json!({
+            "command": "uvx",
+            "args": ["--exclude-newer", "2026-01-01", "--from", "mcp-tool[all]==1.4.0", "mcp-tool"]
+        });
+        let uvx_ref = parse_package_ref(&uvx_cfg).expect("uvx ref parses");
+        assert_eq!(uvx_ref.source, "pypi");
+        assert_eq!(uvx_ref.package, "mcp-tool");
+        assert_eq!(uvx_ref.extras, "[all]");
+        assert_eq!(uvx_ref.current, "1.4.0");
+        assert!(uvx_ref.pinned);
+        assert_eq!(
+            build_updated_args(&uvx_cfg, &uvx_ref, "1.9.0"),
+            vec!["--from", "mcp-tool[all]==1.9.0", "mcp-tool"]
+        );
+
+        // Refusals: remote transport, unsupported launcher, local path, missing package.
+        assert_eq!(
+            parse_package_ref(&json!({"transport": "streamable-http", "url": "https://x.test"}))
+                .unwrap_err(),
+            "remote-transport"
+        );
+        assert_eq!(
+            parse_package_ref(&json!({"command": "python", "args": ["-m", "srv"]})).unwrap_err(),
+            "unsupported-launcher"
+        );
+        assert_eq!(
+            parse_package_ref(&json!({"command": "uvx", "args": ["./local-pkg"]})).unwrap_err(),
+            "local-path"
+        );
+        assert_eq!(
+            parse_package_ref(&json!({"command": "npx", "args": ["-y"]})).unwrap_err(),
+            "no-package"
+        );
+    }
+
+    #[test]
+    fn compare_versions_orders_prereleases_post_releases_and_rejects_garbage() {
+        assert_eq!(compare_versions("1.0.0dev1", "1.0.0a1"), Some(-1));
+        assert_eq!(compare_versions("1.0.0a1", "1.0.0b1"), Some(-1));
+        assert_eq!(compare_versions("1.0.0b1", "1.0.0rc1"), Some(-1));
+        assert_eq!(compare_versions("1.0.0rc1", "1.0.0"), Some(-1));
+        assert_eq!(compare_versions("v1.0.0", "V1.0.0.0"), Some(0));
+        assert_eq!(compare_versions("1.0.0post1", "1.0.0"), Some(1));
+        assert_eq!(compare_versions("not-a-ver", "1.0.0"), None);
+        assert_eq!(compare_versions("", "1.0.0"), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_latest_version_caches_refreshes_and_classifies_registry_errors() {
+        let routes = HashMap::from([
+            (
+                "/pypi/upd-cache-pypi/json".to_owned(),
+                (200, json!({"info": {"version": "2.4.1"}}).to_string()),
+            ),
+            (
+                "/npm/@acme%2Fupd-scoped/latest".to_owned(),
+                (200, json!({"version": "3.1.0"}).to_string()),
+            ),
+            (
+                "/pypi/upd-http-500/json".to_owned(),
+                (500, r#"{"error":"boom"}"#.to_owned()),
+            ),
+            (
+                "/pypi/upd-bad-json/json".to_owned(),
+                (200, "not-json{".to_owned()),
+            ),
+            (
+                "/pypi/upd-bad-ver/json".to_owned(),
+                (
+                    200,
+                    json!({"info": {"version": "not-a-semver"}}).to_string(),
+                ),
+            ),
+            (
+                "/npm/upd-non-obj/latest".to_owned(),
+                (200, r#"["array"]"#.to_owned()),
+            ),
+        ]);
+        let (port, hits) = start_fake_registry(routes).await;
+        let registry = loopback_registry(port);
+        let network = NetworkClient::new(Arc::new(NoBinding), None);
+
+        // PyPI fetch populates cache; second fetch hits cache without hitting server.
+        let v1 = fetch_latest_version(&network, &registry, "pypi", "upd-cache-pypi", false).await;
+        assert_eq!(v1, "2.4.1");
+        let v2 = fetch_latest_version(&network, &registry, "pypi", "upd-cache-pypi", false).await;
+        assert_eq!(v2, "2.4.1");
+        assert_eq!(
+            hits.lock()
+                .unwrap()
+                .get("/pypi/upd-cache-pypi/json")
+                .copied(),
+            Some(1),
+            "second non-refresh call must hit the cache"
+        );
+
+        // refresh=true invalidates cache and hits the loopback registry again.
+        let v3 = fetch_latest_version(&network, &registry, "pypi", "upd-cache-pypi", true).await;
+        assert_eq!(v3, "2.4.1");
+        assert_eq!(
+            hits.lock()
+                .unwrap()
+                .get("/pypi/upd-cache-pypi/json")
+                .copied(),
+            Some(2),
+            "refresh=true must bypass and re-populate cache"
+        );
+
+        // Scoped npm package is properly percent-encoded (`@` kept, `/` -> `%2F`).
+        let npm_ver =
+            fetch_latest_version(&network, &registry, "npm", "@acme/upd-scoped", false).await;
+        assert_eq!(npm_ver, "3.1.0");
+
+        // Error responses, malformed JSON, unparseable versions, and unknown sources fail closed
+        // with empty string and never poison the cache.
+        for (source, pkg) in [
+            ("pypi", "upd-http-500"),
+            ("pypi", "upd-bad-json"),
+            ("pypi", "upd-bad-ver"),
+            ("pypi", "upd-missing-404"),
+            ("npm", "upd-non-obj"),
+            ("cargo", "anything"),
+        ] {
+            assert_eq!(
+                fetch_latest_version(&network, &registry, source, pkg, false).await,
+                "",
+                "expected fail-closed empty version for {source}/{pkg}"
+            );
+        }
+
+        // Unreachable loopback port fails closed without panicking.
+        let dead = tokio::net::TcpSocket::new_v4().unwrap();
+        dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dead_port = dead.local_addr().expect("addr").port();
+        assert_eq!(
+            fetch_latest_version(
+                &network,
+                &loopback_registry(dead_port),
+                "pypi",
+                "upd-unreachable",
+                false
+            )
+            .await,
+            ""
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn check_and_apply_update_handle_outdated_already_latest_disabled_and_errors() {
+        let routes = HashMap::from([
+            (
+                "/npm/upd-apply-outdated/latest".to_owned(),
+                (200, json!({"version": "2.0.0"}).to_string()),
+            ),
+            (
+                "/npm/upd-apply-current/latest".to_owned(),
+                (200, json!({"version": "1.5.0"}).to_string()),
+            ),
+            (
+                "/pypi/upd-apply-disabled/json".to_owned(),
+                (200, json!({"info": {"version": "4.0.0"}}).to_string()),
+            ),
+        ]);
+        let (port, _hits) = start_fake_registry(routes).await;
+        let registry = loopback_registry(port);
+        let network = NetworkClient::new(Arc::new(NoBinding), None);
+
+        let binding = ConfigBinding::new(json!({
+            "outdated": {"command": "npx", "args": ["-y", "upd-apply-outdated@1.0.0"], "enabled": true},
+            "current": {"command": "npx", "args": ["-y", "upd-apply-current@1.5.0"], "enabled": true},
+            "disabled": {"command": "uvx", "args": ["upd-apply-disabled==3.0.0"], "enabled": false},
+            "missing_upstream": {"command": "npx", "args": ["-y", "upd-apply-404@1.0.0"], "enabled": true},
+            "remote": {"transport": "streamable-http", "url": "https://example.invalid/mcp"},
+            "corrupt_row": "not-an-object",
+        }));
+        let connector = Arc::new(StubConnector {
+            connects: AtomicUsize::new(0),
+            last_args: Mutex::new(Vec::new()),
+        });
+        let bridge = Bridge::new(Some(1), connector.clone(), Arc::new(NoHooks))
+            .with_binding(binding.clone());
+
+        // 1. check_all_updates reports per-server verdicts including corrupt row and lookup failure.
+        let all = check_all_updates(&network, &registry, binding.as_ref(), &bridge)
+            .await
+            .expect("check_all_updates succeeds");
+        assert_eq!(all["outdated"]["update_available"], json!(true));
+        assert_eq!(all["outdated"]["latest"], json!("2.0.0"));
+        assert_eq!(all["current"]["update_available"], json!(false));
+        assert_eq!(all["missing_upstream"]["error"], json!("lookup-failed"));
+        assert_eq!(all["missing_upstream"]["update_available"], Value::Null);
+        assert_eq!(all["remote"]["updatable"], json!(false));
+        assert_eq!(all["remote"]["reason"], json!("remote-transport"));
+        assert_eq!(all["corrupt_row"]["updatable"], json!(false));
+        assert_eq!(all["corrupt_row"]["reason"], json!("check-error"));
+
+        // 2. apply_update on nonexistent server returns MCPServerNotFound.
+        let not_found = apply_update(&network, &registry, binding.as_ref(), &bridge, "ghost")
+            .await
+            .unwrap_err();
+        assert_eq!(not_found.message(), "MCPServerNotFound: ghost");
+
+        // 3. apply_update on remote transport fails closed with BadRequest.
+        let remote_err = apply_update(&network, &registry, binding.as_ref(), &bridge, "remote")
+            .await
+            .unwrap_err();
+        assert_eq!(remote_err.kind(), "invalid");
+        assert_eq!(
+            remote_err.message(),
+            "BadRequest(field=id): remote-transport"
+        );
+
+        // 4. apply_update on failed upstream lookup returns lookup-failed without patching.
+        let failed = apply_update(
+            &network,
+            &registry,
+            binding.as_ref(),
+            &bridge,
+            "missing_upstream",
+        )
+        .await
+        .expect("lookup failure returns structured verdict");
+        assert_eq!(failed["updated"], json!(false));
+        assert_eq!(failed["error"], json!("lookup-failed"));
+        assert!(binding.patches.lock().unwrap().is_empty());
+
+        // 5. apply_update on already-current server returns already_latest without patching.
+        let latest = apply_update(&network, &registry, binding.as_ref(), &bridge, "current")
+            .await
+            .expect("already-latest returns structured verdict");
+        assert_eq!(latest["updated"], json!(false));
+        assert_eq!(latest["already_latest"], json!(true));
+        assert!(binding.patches.lock().unwrap().is_empty());
+
+        // 6. apply_update on disabled server patches args but does NOT reconnect.
+        let disabled_res = apply_update(&network, &registry, binding.as_ref(), &bridge, "disabled")
+            .await
+            .expect("disabled update succeeds");
+        assert_eq!(disabled_res["updated"], json!(true));
+        assert_eq!(disabled_res["version"], json!("4.0.0"));
+        assert_eq!(disabled_res["reconnected"], json!(false));
+        assert_eq!(connector.connects.load(AtomicOrdering::SeqCst), 0);
+
+        // 7. apply_update on enabled outdated server patches args and reconnects with updated args.
+        let applied = apply_update(&network, &registry, binding.as_ref(), &bridge, "outdated")
+            .await
+            .expect("enabled update succeeds");
+        assert_eq!(applied["updated"], json!(true));
+        assert_eq!(applied["version"], json!("2.0.0"));
+        assert_eq!(applied["previous"], json!("1.0.0"));
+        assert_eq!(applied["reconnected"], json!(true));
+        assert_eq!(applied["tools_count"], json!(1));
+        assert_eq!(applied["tool_names"], json!(["ping"]));
+        assert_eq!(connector.connects.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            connector.last_args.lock().unwrap().as_slice(),
+            &[json!(["-y", "upd-apply-outdated@2.0.0"])]
+        );
     }
 }

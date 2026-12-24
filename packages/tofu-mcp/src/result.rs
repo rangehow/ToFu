@@ -1,5 +1,5 @@
 //! Tool-result projection (`MCPBridge._async_call_tool` after the SDK call,
-//! `lib/mcp/result_content.py` and `lib/mcp/documents.py`, the Python oracles).
+//! `packages/tofu-mcp/src` and `packages/tofu-mcp/src`, the Python oracles).
 //!
 //! Input is the wire `CallToolResult` object (`content`, `structuredContent`,
 //! `isError`). Display text is bounded and truncated; the canonical document,

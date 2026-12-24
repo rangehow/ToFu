@@ -6,7 +6,9 @@ use crate::authority::AuthorityDatabase;
 use crate::entity::EntityKey;
 use crate::generated_tofudb_ir::LEGACY_RECEIPT_OWNER_ID;
 use crate::generated_tofudb_ir::{MAX_LEGACY_RECEIPT_ROWS, MAX_LEGACY_RECEIPT_STORED_BYTES};
-use crate::receipt::{command_receipt_key, ReceiptSnapshot};
+use crate::receipt::command_receipt_key;
+#[cfg(test)]
+use crate::receipt::ReceiptSnapshot;
 use std::io;
 use uuid::Uuid;
 
@@ -33,8 +35,14 @@ fn decode_metadata(raw: &[u8]) -> io::Result<(Uuid, u64, u64)> {
     }
     let source =
         Uuid::from_slice(&raw[8..24]).map_err(|_| invalid("invalid legacy receipt source UUID"))?;
-    let count = u64::from_le_bytes(raw[24..32].try_into().unwrap());
-    let bytes = u64::from_le_bytes(raw[32..40].try_into().unwrap());
+    let count_bytes: [u8; 8] = raw[24..32]
+        .try_into()
+        .map_err(|_| invalid("invalid legacy receipt source metadata"))?;
+    let bytes_arr: [u8; 8] = raw[32..40]
+        .try_into()
+        .map_err(|_| invalid("invalid legacy receipt source metadata"))?;
+    let count = u64::from_le_bytes(count_bytes);
+    let bytes = u64::from_le_bytes(bytes_arr);
     if source.is_nil()
         || count == 0
         || count > MAX_LEGACY_RECEIPT_ROWS
@@ -45,6 +53,7 @@ fn decode_metadata(raw: &[u8]) -> io::Result<(Uuid, u64, u64)> {
     Ok((source, count, bytes))
 }
 
+#[cfg(test)]
 pub(crate) fn restore(
     database: &mut AuthorityDatabase,
     tenant: u64,
@@ -125,8 +134,6 @@ pub(crate) fn lookup(
     }
     database.receipt_lookup(&mut tx, command_id, operation, request_digest)
 }
-
-pub(crate) mod migration;
 
 #[cfg(test)]
 mod tests;

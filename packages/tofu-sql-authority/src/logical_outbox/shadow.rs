@@ -1,8 +1,6 @@
 //! Checksummed Python-compatible shadow segments, exclusive writer ownership and crash-tail recovery.
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -10,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::{canonical, now_ms, LogicalOutboxPolicy};
 use crate::error::{Failure, OpResult, StorageError};
+use crate::platform;
 
 const MAGIC: &[u8] = b"TOFU-LSHADOW\0\x01\n";
 fn corrupt(message: &str) -> Failure {
@@ -121,42 +120,48 @@ fn private(path: &Path, directory: bool, group: bool) -> OpResult<()> {
     if metadata.file_type().is_symlink() || (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
         return Err(corrupt("logical shadow path type is invalid"));
     }
-    let mode = metadata.permissions().mode() & 0o777;
-    let required = if directory {
-        if group {
-            0o770
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        let required = if directory {
+            if group {
+                0o770
+            } else {
+                0o700
+            }
+        } else if group {
+            0o660
         } else {
-            0o700
+            0o600
+        };
+        if mode & 0o007 != 0 || mode & required != required || (!group && mode & 0o077 != 0) {
+            return Err(
+                StorageError::new("database_forbidden", "logical shadow violates its declared access mode").into()
+            );
         }
-    } else if group {
-        0o660
-    } else {
-        0o600
-    };
-    if mode & 0o007 != 0 || mode & required != required || (!group && mode & 0o077 != 0) {
-        return Err(StorageError::new("database_forbidden", "logical shadow violates its declared access mode").into());
     }
+    #[cfg(not(unix))]
+    let _ = group;
     Ok(())
 }
 
 impl Shadow {
     fn sync_directory(&self) -> OpResult<()> {
-        File::open(&self.root).and_then(|file| file.sync_all()).map_err(io)
+        platform::sync_directory(&self.root).map_err(io)
     }
     fn create(root: &Path, stream: &str, start: u64, group: bool) -> OpResult<(File, String, u64)> {
         let name = format!("segment-{start:020}.open");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .read(true)
-            .create_new(true)
-            .mode(if group { 0o660 } else { 0o600 })
-            .open(root.join(&name))
-            .map_err(io)?;
-        file.set_permissions(fs::Permissions::from_mode(if group { 0o660 } else { 0o600 })).map_err(io)?;
+        let mode = if group { 0o660 } else { 0o600 };
+        let mut opts = OpenOptions::new();
+        opts.write(true).read(true).create_new(true);
+        platform::set_open_mode(&mut opts, mode);
+        let mut file = opts.open(root.join(&name)).map_err(io)?;
+        platform::set_file_mode(&file, mode).map_err(io)?;
         let mut header = MAGIC.to_vec();
         header.extend(frame(&canonical(&json!({"created_at_ms":now_ms(),"format":"tofu.logical-shadow.v1","start_sequence":start,"stream_id":stream})))?);
         file.write_all(&header).and_then(|()| file.sync_all()).map_err(io)?;
-        File::open(root).and_then(|file| file.sync_all()).map_err(io)?;
+        platform::sync_directory(root).map_err(io)?;
         Ok((file, name, header.len() as u64))
     }
 
@@ -222,28 +227,32 @@ impl Shadow {
         let group = policy.access_mode == "group";
         if !root.exists() {
             fs::create_dir_all(&root).map_err(io)?;
-            fs::set_permissions(&root, fs::Permissions::from_mode(if group { 0o2770 } else { 0o700 })).map_err(io)?;
+            platform::set_path_mode(&root, if group { 0o2770 } else { 0o700 }).map_err(io)?;
         }
         private(&root, true, group)?;
         let lock_path = root.join(".writer.lock");
-        let lock = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(if group { 0o660 } else { 0o600 })
-            .open(&lock_path)
-        {
+        let mode = if group { 0o660 } else { 0o600 };
+        let mut create_opts = OpenOptions::new();
+        create_opts.read(true).write(true).create_new(true);
+        platform::set_open_mode(&mut create_opts, mode);
+        let lock = match create_opts.open(&lock_path) {
             Ok(file) => {
-                file.set_permissions(fs::Permissions::from_mode(if group { 0o660 } else { 0o600 })).map_err(io)?;
+                platform::set_file_mode(&file, mode).map_err(io)?;
                 file
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(&lock_path).map_err(io)?
+                if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    return Err(corrupt("logical shadow path type is invalid"));
+                }
+                let mut open_opts = OpenOptions::new();
+                open_opts.read(true).write(true);
+                platform::set_open_nofollow(&mut open_opts, false);
+                open_opts.open(&lock_path).map_err(io)?
             }
             Err(error) => return Err(io(error)),
         };
         private(&lock_path, false, group)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if platform::try_lock_exclusive(&lock).is_err() {
             return Err(StorageError::new("database_busy", "another publisher owns the sink writer lock").into());
         }
         let mut inventory = Vec::new();
@@ -294,7 +303,12 @@ impl Shadow {
         let (active, active_name, active_start) = if let Some((path, start)) = opened {
             let mut file = OpenOptions::new().read(true).write(true).open(&path).map_err(io)?;
             file.seek(SeekFrom::End(0)).map_err(io)?;
-            (file, path.file_name().expect("segment name").to_string_lossy().into_owned(), start)
+            let name = path
+                .file_name()
+                .ok_or_else(|| corrupt("logical segment path has no file name"))?
+                .to_string_lossy()
+                .into_owned();
+            (file, name, start)
         } else {
             let (file, name, size) = Self::create(&root, stream, expected, group)?;
             bytes_used += size;

@@ -45,7 +45,7 @@ body:
       render: json
       placeholder: |
         {
-          "system": {"python_version": "...", "platform": "..."},
+          "system": {"version": "...", "platform": "..."},
           "recent_errors": [...],
           ...
         }
@@ -69,12 +69,6 @@ body:
         - Other
     validations:
       required: true
-
-  - type: input
-    id: python-version
-    attributes:
-      label: Python Version
-      placeholder: "3.12.0"
 
   - type: input
     id: browser

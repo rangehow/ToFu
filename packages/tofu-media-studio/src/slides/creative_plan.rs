@@ -1,4 +1,4 @@
-//! Deck-level creative contract (`lib/slides/_creative_plan.py`).
+//! Deck-level creative contract (`packages/tofu-media-studio/src`).
 
 use std::sync::OnceLock;
 
@@ -45,7 +45,7 @@ pub const VISUAL_MODALITIES: [&str; 12] = [
 
 fn number_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:\d[\d,.]*\s*%|\d+(?:\.\d+)?)").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?:\d[\d,.]*\s*%|\d+(?:\.\d+)?)").expect("valid regex"))
 }
 
 fn layout_modality(layout: &str) -> &'static str {
@@ -192,7 +192,7 @@ fn asset_prompt(title: &str, page: &Map<String, Value>, layout: &str) -> String 
     full.chars().take(1200).collect()
 }
 
-/// Shared `lib/production/contracts.py:normalise_narrative_core` logic.
+/// Shared `packages/tofu-media-studio/src` logic.
 pub fn normalise_narrative_core(
     unit: &mut Map<String, Value>,
     allowed_roles: &[&str],
@@ -454,4 +454,68 @@ pub fn page_packet(brief: &Value, page_index: usize, total: usize, deck_title: &
         - This page must advance the neighbouring messages; do not restate the narration or duplicate the previous layout.\n",
         page_index + 1
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalise_narrative_core_and_deck_plan_dedup_layouts_and_wire_continuity() {
+        let mut unit = Map::new();
+        unit.insert("narrative_role".into(), json!("INVALID"));
+        unit.insert("narrative_why".into(), json!("   "));
+        normalise_narrative_core(
+            &mut unit,
+            &NARRATIVE_ROLES,
+            "evidence",
+            "Prove   recall  gain",
+        );
+        assert_eq!(unit["narrative_role"], json!("evidence"));
+        assert_eq!(unit["narrative_why"], json!("Prove recall gain"));
+
+        let outline = json!({
+            "title": "Sparse Attention Study",
+            "scenario": "academic-research",
+            "pages": [
+                {"pageType": "cover", "key_message": "Opening claim"},
+                {"pageType": "content", "key_message": "First result", "layout_archetype": "split-editorial", "visual_modality": "hero-image"},
+                {"pageType": "content", "key_message": "Second result", "layout_archetype": "split-editorial", "visual_modality": "native-chart"},
+                {"pageType": "final", "key_message": "Closing verdict"}
+            ]
+        });
+        let plan = normalise_deck_plan(&outline);
+        let pages = plan["pages"].as_array().expect("pages");
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[0]["layout_archetype"], json!("full-bleed-hero"));
+        assert_eq!(pages[3]["layout_archetype"], json!("closing-resolve"));
+        // Consecutive duplicate content layout is broken automatically.
+        assert_ne!(pages[1]["layout_archetype"], pages[2]["layout_archetype"]);
+        // Academic research content slide demotes unprovided hero-image to native-diagram.
+        assert_eq!(pages[1]["visual_modality"], json!("native-diagram"));
+        // Continuity links neighbouring key_messages.
+        assert_eq!(
+            pages[1]["continuity"]["previous_message"],
+            json!("Opening claim")
+        );
+        assert_eq!(
+            pages[1]["continuity"]["next_message"],
+            json!("Second result")
+        );
+
+        let packet = page_packet(&pages[0], 0, 4, "Sparse Attention Study");
+        assert!(
+            packet.contains("- deck: Sparse Attention Study"),
+            "{packet}"
+        );
+        assert!(
+            packet.contains("- previous page message: (opening)"),
+            "{packet}"
+        );
+        assert!(
+            packet.contains("- next page message: First result"),
+            "{packet}"
+        );
+        assert!(packet.contains("- page position: 1/4"), "{packet}");
+    }
 }

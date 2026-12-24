@@ -8,9 +8,9 @@
 The event vocabulary is a **single, declared, versioned contract**. Its
 machine-readable authority is [`contracts/events_v1.json`](../../contracts/events_v1.json)
 (events, phases, push frames, field schemas and envelopes). The emission
-registry in [`lib/agent_core/events.py`](../../lib/agent_core/events.py) is the
+registry in `packages/tofu-core-rs/src/engine/` is the
 Python implementation of that contract and the ONE way to construct an event;
-`python3 scripts/gen_event_contract.py` fails when an event, phase,
+The contract generator fails when an event, phase,
 push frame or field exists on one side only. Add or change an event in the
 contract first, then in the registry. This guide is the rule set that keeps it
 that way.
@@ -33,7 +33,7 @@ observer captures it before dispatch. References from another task or round
 retain the legacy phase fallback. Alternative rejected: joining only by round
 number can attribute restarted or delegated calls to the wrong invocation.
 
-`lib/tasks_pkg/round_evidence.py` builds both root and child evidence. Finalized
+`packages/tofu-tasks/` builds both root and child evidence. Finalized
 request messages are projected directly; a failed request-body reconstruction
 is labeled `degradedReason=request-build-fallback`. Post-tool state is recorded
 after ordered model-visible results append, with the same reference. Child
@@ -65,7 +65,7 @@ The following recovery phase restores `stream.phase.waitingForModel`.
 
 `swarm_message_receipt` is an owner-scoped projection of a committed exact-run
 mailbox transition, not a consumption acknowledgement by itself. Its schema is
-registered in `lib/agent_core/events.py`; semantics and bounds are owned by
+registered in `packages/tofu-core-rs/src/engine/`; semantics and bounds are owned by
 `contracts/swarm_messages_v1.json` and [retained agents](../RETAINED_AGENTS.md).
 Exact run/agent/message identity reaches task replay and conversation Swarm push.
 Existing per-agent spawn snapshots carry receipt rows plus mailbox revision for
@@ -82,7 +82,7 @@ telemetry/logs and do not grant authority or create another poller.
 **Problem:** Tool producers already stamp `attemptId` before publishing their
 round, while field validation must also accept that identity before delivery.
 **Decision:** Optional string `attemptId` belongs to the shared task-event
-envelope, declared once in `lib/agent_core/events.py`; generated event clients
+envelope, declared once in `packages/tofu-core-rs/src/engine/`; generated event clients
 inherit it. It preserves the producer's identity and never grants authority or
 permits a consumer to infer a different attempt. **Alternative considered:**
 stripping the producer stamp would lose scope on replay and allow rounds with
@@ -110,7 +110,7 @@ insertion order. The conversion changes the *construction site*, never the
 wire output. So there is no behavioural cost to following the rule, only the
 benefit that every emission references the declared vocabulary. It is also the
 write-side gate: constructing an UNREGISTERED type raises
-`EventContractError` under pytest (`TOFU_EVENT_SCHEMA=strict`) and warns in
+`EventContractError` under the test suite (`TOFU_EVENT_SCHEMA=strict`) and warns in
 production, and `append_event` refuses an unregistered frame in every mode —
 see §Versioning.
 
@@ -232,10 +232,10 @@ one. See [resource control](../RESOURCE_CONTROL.md#latest-value-push-frames).
 
 Owner-scoped push-hub frames outside the shared chat vocabulary are declared
 in the same authority file as stream events: the `PUSH_FRAME_SPECS` registry
-in `lib/agent_core/events.py` holds each frame's channel, task-id semantics,
+in `packages/tofu-core-rs/src/engine/` holds each frame's channel, task-id semantics,
 prose fields, and machine-readable `FieldSpec` schema. Emitters construct
 frames through `build_push_frame` (the same construction gate as
-`build_event`: strict under pytest, warn in production), and
+`build_event`: strict under the test suite, warn in production), and
 `make contracts` (`tofu-xtask contracts`) mirrors the contract into
 `frontend/src/api/event-contract.generated.ts` (`ContractedPushFrame`), where
 `frontend/src/core/frame-identity.ts` narrows unknown payloads to the
@@ -429,7 +429,7 @@ rejected frame carries the stale-attempt message; later frames meet the revoked
 delivery lane, and `TaskRuntime` now classifies them by type, withholding the
 push at DEBUG instead of ERROR. Matching a second message suffix was rejected:
 message matching is what missed the lane case. Specs:
-`tests/tasks_pkg/test_manager_task_readopt.py`, `tests/tasks_pkg/test_task_runtime.py`.
+the owning crate's test suite.
 
 ### Model request timing boundaries
 
@@ -471,11 +471,11 @@ These diagnostic boundaries do not change Turn settlement or slot ownership.
 
 
 Public conversation snapshot settings omit `_mcpWireDeclarations`. Client settings replay cannot reset or replace that private declaration slot; trusted owner-scoped freeze/reset CAS remains its only mutation boundary.
-`round_usage.tokensIn` uses `lib/cost.py:split_input_tokens`: OpenAI prompt totals already include cache, whereas Anthropic residual input adds reported cache read/write. Zero is a measurement, not missing data. `request_span_id` / `request_dispatch_seq` survive usage normalization and identify the provider dispatch, including charged failed attempts.
+`round_usage.tokensIn` uses packages/tofu-core-utils/src/cost_engine.rs: OpenAI prompt totals already include cache, whereas Anthropic residual input adds reported cache read/write. Zero is a measurement, not missing data. `request_span_id` / `request_dispatch_seq` survive usage normalization and identify the provider dispatch, including charged failed attempts.
 
 Problem: worker reuse and overlapping child calls selected unrelated previous reads. Decision: cache tracking binds explicit owner/conversation/task lifecycle and freezes the completed same-lane predecessor before detection updates state; detector and breakdown share it. Child/inline/transient invocations neither borrow nor publish root baselines. Retain one completed snapshot plus active invocations (100 sequential-turn regression), not one entry per task. Cold-start siblings await baseline initialization outside the global lock; same-task recursive retries share outer lifecycle ownership, while later executions use distinct identities. Every release path detaches pending L2 ROI exactly once and emits `no_following_round` outside the state lock. Reject thread identity as turn identity. The legacy durable conversation read slot remains a best-effort cold-process fallback without cross-process task lineage; it is not proof of a particular predecessor or provider cause.
 
-Persisted `cacheBreak.reasons[]` keeps simultaneous changes as `{code, detail, evidence}`. Evidence is `wire_verified`, `source_only`, `provider_usage`, or `inferred`; read-drop facts additionally carry `prevRead`, `read`, `readDrop`. Matching local hashes cannot prove server eviction. `writeBreakdown` marks `allocation: "estimated"`, `totalsSource: "provider_usage"`, `envelopeMaxTokens`, `prevRead` and `read`: totals are provider reports, body/envelope attribution is a bounded allocation, not measured token ranges. Verify with `tests/cache/test_cache_accounting_lifecycle.py`, `tests/tasks_pkg/test_write_breakdown.py` and `tests/tasks_pkg/test_round_usage_live_projection.py`.
+Persisted `cacheBreak.reasons[]` keeps simultaneous changes as `{code, detail, evidence}`. Evidence is `wire_verified`, `source_only`, `provider_usage`, or `inferred`; read-drop facts additionally carry `prevRead`, `read`, `readDrop`. Matching local hashes cannot prove server eviction. `writeBreakdown` marks `allocation: "estimated"`, `totalsSource: "provider_usage"`, `envelopeMaxTokens`, `prevRead` and `read`: totals are provider reports, body/envelope attribution is a bounded allocation, not measured token ranges. Verify with the owning crate's test suite and the owning crate's test suite.
 
 ### Activity timeline projection
 
@@ -485,7 +485,7 @@ one cumulative Turn sidecar as presentation. Tool lifecycle,
 error status), the `compaction` → `compaction_done` archive/receipt pair,
 `model_fallback`, failed/aborted
 `model_request_complete`, and terminal errors are folded by
-`lib/turn_activity_timeline.py` into `projection.activityTimeline`. The fold is durable-before-visible through the ordered
+packages/tofu-core-utils/src/turn_timeline.rs into `projection.activityTimeline`. The fold is durable-before-visible through the ordered
 `record_task_event` writer. In-flight diagnostics can appear first through task-memory
 SSE replay; after successful provider-boundary convergence, reconnect/cold
 snapshot catches up from the cumulative projection without a second task-SSE
@@ -493,7 +493,15 @@ consumer.
 
 The compaction pair becomes one inspectable Turn row keyed by `archiveId`; its
 settled form carries the estimated token/message counts before and after plus
-the reduction percentage. The transient `phase=compacting` beat remains
+the reduction percentage.
+Ledger-internal markers (`ledger_sync_fallback`, `context_overflow_ledger`) use
+the synthetic `ledger-synthetic:` archive-id prefix with `snapshotKind: "none"`;
+they are never persisted or listed as archives and normalization/UI must not
+expose an open-snapshot action for them (nor for legacy failure/synthetic
+prefixes). The sync-fallback marker has unmeasured counts: its schema-required
+zero fields use `tokenCountKind: "synthetic_zero"`, `reductionPct: 0.0` is a
+placeholder rather than an observed reduction, and its receipt status is
+`fallback`. The transient `phase=compacting` beat remains
 progress text and is replaced by that receipt row rather than rendered twice.
 A producer has at most one in-flight start: an earlier start still open behind
 a later compaction fact is re-paired with the unwitnessed receipt directly
@@ -515,9 +523,9 @@ remain. Rejected: a second `compaction_done`, because consumers treat it as
 the single settlement; restoring context inside the compactor, because the
 persisted candidate must stay the compactor result and callers own
 restoration; provider-billed input, because it arrives only after the next
-stream completes. Specs: `tests/compaction/test_compaction_request_size.py`
+stream completes. Specs: the owning crate's test suite
 and `rebuilt_request_size` in
-`tests/turn_lifecycle/test_turn_activity_timeline.py`.
+the owning crate's test suite.
 Problem: archive-less preflight refusals appeared at the conversation start.
 Decision: `compaction_done` may carry producer-scoped `anchorBlockId` and
 `anchorPosition` captured before planning. The fold reuses this witness when
@@ -540,9 +548,9 @@ an already superseded row keeps its first cause. Rejected: deleting the row
 (hides real, billed work), inferring the outcome from a later compaction (a
 resume may not compact again, and a restored archive may itself be compacted
 further), and marking every other producer (relayed producers keep their own
-context). Specs: `tests/turn_lifecycle/test_turn_activity_timeline.py`
+context). Specs: the owning crate's test suite
 (`resume_marks_only`, `resume_report_persists`) and
-`tests/compaction/test_dispatch_context_recovery.py`.
+the owning crate's test suite.
 
 Each entry carries a 0-based `llmRound` display anchor — its own 1-based
 `R{n}` request-tag round minus one when present, else the last model-request
@@ -670,8 +678,8 @@ not a historical attempt retained on a regenerated Turn.
 **Alternatives rejected:** a frontend-only alias would leave exact subscriptions
 misrouted; dropping the producer id would corrupt execution provenance; changing
 all task events' `taskId` to a conversation would weaken attempt/run fences.
-Executable coverage: `tests/agent_core/test_push_fanout.py`,
-`tests/swarm_panel_authority.test.cjs`, and `tests/visual/test_visual_swarm_activity.py`.
+Executable coverage: the owning crate's test suite,
+`tests/swarm_panel_authority.test.cjs`, and the owning crate's test suite.
 
 ### The PHASE event has its own typed pair — use it
 
@@ -679,7 +687,7 @@ The `phase` event is the stream's **status-text channel** ("Retrying…",
 "Sent to kimi-k3…", "Compressing context…") — the pushes a user actually
 reads while a turn runs. Its `phase` field is a declared sub-vocabulary with
 its own registry (the `Phase` constants + `PhaseSpec` catalogue in
-`lib/agent_core/events.py`) and its own constructors:
+`packages/tofu-core-rs/src/engine/`) and its own constructors:
 
 ```python
 from lib.agent_core.events import Phase, emit_phase
@@ -731,6 +739,15 @@ attempt's partial text with `delta_reset(discard=true)`, then emits `retrying`
 model retries the round. Settlement semantics live in
 [TURN_SETTLEMENT.md](TURN_SETTLEMENT.md#content-filter-outcomes).
 
+When unified supply failover (`contracts/supply_resilience_v1.schema.json`) must
+pause briefly for an upstream rate-limit or rolling quota reset, the engine
+emits `supply_wait` (`reason`, `waitMs`, `wakeAtMs`, `resumingModel`,
+`resumingProvider`, `triedRoutes`). `LiveProjection` projects `supply_wait` into
+`livePhase` (`phase="retrying"`, `wakeAtMs`, `waitMs`, `statusCode=429`) without
+discarding already-streamed content; the next `delta` or `round_start` clears
+the phase. `model_fallback` additionally carries optional `fromProvider`,
+`toProvider`, `failureClass`, and `resetAtMs` metadata for route transitions.
+
 * `emit_phase(task, Phase.X, **fields)` = `build_phase(Phase.X, **fields)` +
   `append_event` — byte-identical to the old literal, same as `build_event`.
 * Delivering through a NON-manager append seam (a production channel's
@@ -763,7 +780,7 @@ For model streaming, the three progress phases have non-overlapping meaning:
   valid tool progress has paused.
 - `llm_thinking` with `detailKey=stream.phase.preparingToolCall` is the model
   writing a tool call's arguments: the provider stream's latest output
-  channel is a tool call (`StreamProgress` in `lib/llm/_transport.py`).
+  channel is a tool call (`StreamProgress` in `packages/tofu-core-rs/`).
   Each newly opened call is announced at once through the attempt's
   wait-status port with `detailArgs {model, tool, elapsed}` and the call's
   `toolCallId`; announcements bypass the per-round wait sampler, later
@@ -820,7 +837,7 @@ infer success from non-empty content or from a compatibility `finishReason=stop`
 ## Tool progress is a presentation side channel
 
 `tool_progress` uses its declared, versioned payload in
-`lib/agent_core/events.py`. A frame identifies `taskId`, model/tool round,
+`packages/tofu-core-rs/src/engine/`. A frame identifies `taskId`, model/tool round,
 `toolCallId`, and a monotonically increasing per-call `seq`; it may carry an
 ordered stream delta or a bounded replacement preview, observed byte/character
 counts, spooling/truncation state, and an optional terminal reason.
@@ -857,8 +874,8 @@ result-bearing nonterminal row is not completed merely because it has cards;
 the task-end sweep checks the preview marker before promoting a row to done.
 The alternative of waiting for the entire model stream and then reporting
 five apparently hung searches was rejected because it hid real completion.
-Specifications: `tests/tasks_pkg/test_prefetch_presentation.py` and
-`tests/frontend/test_frontend_segment_timeline_owner.py`.
+Specifications: the owning crate's test suite and
+the owning crate's test suite.
 
 Cancellation may project `cancelling` before the exactly-once terminal
 `cancelled` outcome. A cancelled result may reference retained partial output;
@@ -884,7 +901,7 @@ Declare it in the contract, then implement it in the registry:
    the retired chat task-SSE reducer.
 4. **Emit it** via `build_event(EventType.NEW_THING, ...)`.
 
-No capabilities-endpoint edit is needed. `gen_event_contract.py`
+No capabilities-endpoint edit is needed. `gen_event_contract`
 fails until contract and registry agree exactly, and the drift guard (below)
 confirms you didn't miss a step.
 
@@ -914,7 +931,7 @@ type or adding a new *optional* field is additive — do **not** bump.
 Unknown-vocabulary policy (required-on-read):
 
 * **Emitting** — `build_event` rejects an unregistered type (raises
-  `EventContractError` under pytest / `TOFU_EVENT_SCHEMA=strict`; warns once
+  `EventContractError` under the test suite / `TOFU_EVENT_SCHEMA=strict`; warns once
   per signature in production). Forward compatibility is achieved by
   REGISTERING the type (additive), never by emitting an undeclared one.
 * **Delivering** — `append_event`, the seam every governed task frame
@@ -948,7 +965,7 @@ Unknown-vocabulary policy (required-on-read):
   reconstruction may need; removing such a type is breaking for any retained
   log that may still contain it and must wait out the log's retention.
   `'informational'` marks transient presentation/transport events (the pinned
-  set in `tests/events/test_event_registry.py`: `phase`, `tool_progress`,
+  set in the owning crate's test suite: `phase`, `tool_progress`,
   `presence`, `sse_timeout`, `ping`) whose loss cannot affect reconstruction.
 * **Sync v3 envelope** — the conversation-sync contract is required-on-read
   by construction (closed enums + `additionalProperties: false`): an unknown
@@ -966,7 +983,7 @@ Unknown-vocabulary policy (required-on-read):
 
 ### Event-log invariants (durable reconstruction)
 
-`lib/tasks_pkg/event_invariants.py` folds the persisted log and returns
+`packages/tofu-tasks/` folds the persisted log and returns
 violations of the relationships every reconstruction path relies on:
 `seq` monotonicity, `round_start`/`round_end` pairing, `tool_start` →
 `tool_complete` settlement (a settle without a start is tolerated — replay
@@ -976,7 +993,7 @@ every `roundNum` carrying a `model_request_start` must also carry a
 `messages_snapshot(kind='request')` for that round, or the exact outbound
 request is not reconstructible. The checker is pure and returns violations
 instead of raising: tests assert it directly
-(`tests/events/test_event_log_invariants.py`), and the opt-in runtime audit
+(the owning crate's test suite), and the opt-in runtime audit
 (`TOFU_EVENT_INVARIANTS=1`, wired at the terminal finalize seam) logs
 violations at ERROR without failing a turn — aborted tasks are checked with
 `allow_open_tail=True` because they legitimately end mid-round.
@@ -1019,20 +1036,20 @@ event as object results; clients must not treat a falsy result as absent.
 
 | Test | Enforces |
 |------|----------|
-| `tests/events/test_event_registry.py` | Every event the backend emits — whether written as a `'type': 'x'` literal **or** `EventType.X` — is registered. Every `ev.type === "..."` the frontend handles is registered. No orphan specs. Every spec's `read_policy` is from the closed set; the informational class is pinned exactly; durable-read whitelists (`STRUCTURAL_EVENT_TYPES`) stay registered. Every terminal replay type `task_terminal_event_type()` can stamp (`done`, `error`, `aborted`) is a registered terminal spec: the type is computed from the task status, so the emitter scan cannot see it, and the write gate would otherwise refuse every task ending in that status. |
-| `tests/events/test_event_read_policy.py` | Required-on-write: `build_event` rejects unregistered types; `append_event` refuses an unregistered or untyped frame in every mode before sequencing it. Required-on-read: `assert_registered_event_types` names consumer + unknown types; `fold_cold_state` refuses an unknown-type log (loud checkpoint fallback). |
-| `tests/events/test_event_emit.py` | `build_event` is byte-identical to the literal (incl. key order); `emit` delivers through `append_event`; a real converted orchestrator helper still emits the exact pre-conversion dict. |
-| `tests/agent_core/test_phase_registry.py` | The PHASE sub-vocabulary: every `phase='x'` in `lib/` is registered (or a documented out-of-channel carve-out), every `.phase === "x"` the frontend branches on is registered, **zero raw `{'type': 'phase'` literals** outside the registry module (the unified-interface ratchet), no dead phase vocabulary, and `build_phase` byte-identity. |
+| the owning crate's test suite | Every event the backend emits — whether written as a `'type': 'x'` literal **or** `EventType.X` — is registered. Every `ev.type === "..."` the frontend handles is registered. No orphan specs. Every spec's `read_policy` is from the closed set; the informational class is pinned exactly; durable-read whitelists (`STRUCTURAL_EVENT_TYPES`) stay registered. Every terminal replay type `task_terminal_event_type()` can stamp (`done`, `error`, `aborted`) is a registered terminal spec: the type is computed from the task status, so the emitter scan cannot see it, and the write gate would otherwise refuse every task ending in that status. |
+| the owning crate's test suite | Required-on-write: `build_event` rejects unregistered types; `append_event` refuses an unregistered or untyped frame in every mode before sequencing it. Required-on-read: `assert_registered_event_types` names consumer + unknown types; `fold_cold_state` refuses an unknown-type log (loud checkpoint fallback). |
+| the owning crate's test suite | `build_event` is byte-identical to the literal (incl. key order); `emit` delivers through `append_event`; a real converted orchestrator helper still emits the exact pre-conversion dict. |
+| the owning crate's test suite | The PHASE sub-vocabulary: every `phase='x'` in `lib/` is registered (or a documented out-of-channel carve-out), every `.phase === "x"` the frontend branches on is registered, **zero raw `{'type': 'phase'` literals** outside the registry module (the unified-interface ratchet), no dead phase vocabulary, and `build_phase` byte-identity. |
 
-The backend scan derives its emitters: every module under `lib/`, `routes/`
-and `tofu_agent/` that imports the delivery seam (`append_event` or the
+The backend scan derives its emitters: every module under `lib/`, `packages/tofu-front-rs/host/src/routes/`
+and `packages/tofu-agent-runtime/` that imports the delivery seam (`append_event` or the
 manager's `_events` module, `emit`, `emit_phase`) is scanned, so a new emitter
 file needs no list edit. `_BACKEND_FILES` in
-`tests/events/test_event_registry.py` names only emitters that reach the seam
+the owning crate's test suite names only emitters that reach the seam
 through a callback or sink without importing it.
 
 Problem: the scan read a hand-kept file list that missed
-`lib/tools/tool_env.py` and `lib/tasks_pkg/handlers`, so an unregistered
+`packages/tofu-core-rs/src/tools_catalog/` and `packages/tofu-tasks/`, so an unregistered
 `custom_tool_call` was emitted while the guard stayed green. Decision: derive
 the directly emitting modules from their imports of the seam; a seam name that
 stops resolving fails `test_scan_targets_all_resolve`. Alternatives
@@ -1052,10 +1069,10 @@ enforce it:
 
 | Gate | Catches |
 |------|--------|
-| `build_event` construction validation | An **undeclared field**, a **missing required field**, or a **type mismatch** raises `EventContractError` at the emitting line under pytest (default) or `TOFU_EVENT_SCHEMA=strict`; production defaults to `warn` (logged once per signature, never fails a turn); `off` disables. |
+| `build_event` construction validation | An **undeclared field**, a **missing required field**, or a **type mismatch** raises `EventContractError` at the emitting line under the test suite (default) or `TOFU_EVENT_SCHEMA=strict`; production defaults to `warn` (logged once per signature, never fails a turn); `off` disables. |
 | `append_event` delivery-seam `check_event` | Fields stamped by **post-construction mutation** (the pipeline adds `status` / `rejection` / compaction fields after building `tool_complete`) — validated on the final frame that actually reaches the wire. |
-| `tests/events/test_event_schema.py` | Schema ↔ prose **exact key sync** (a field declared in one but not the other fails), closed kind vocabulary, plus a REAL scripted `execute_tool_pipeline` round whose every emitted frame must conform. |
-| `tests/events/test_event_emitter_conformance.py` | **Build-then-mutate emitters** whose unit tests capture frames at the emitter's own sink, before the delivery seam: the swarm worker's `swarm_agent_progress` / `swarm_agent_tool_call` frames, the swarm driver's terminal `swarm_phase` frames and the `done` checkpoint file merge. Each REAL emitter's final frames must conform. |
+| the owning crate's test suite | Schema ↔ prose **exact key sync** (a field declared in one but not the other fails), closed kind vocabulary, plus a REAL scripted `execute_tool_pipeline` round whose every emitted frame must conform. |
+| the owning crate's test suite | **Build-then-mutate emitters** whose unit tests capture frames at the emitter's own sink, before the delivery seam: the swarm worker's `swarm_agent_progress` / `swarm_agent_tool_call` frames, the swarm driver's terminal `swarm_phase` frames and the `done` checkpoint file merge. Each REAL emitter's final frames must conform. |
 
 **Problem:** those emitters stamp their fields after construction, so drift
 surfaced only as a production delivery-seam warning: worker `model`, tool-call
@@ -1094,7 +1111,7 @@ and no frame/result is retained. **Alternatives rejected:** caching validation
 results or skipping delivery checks would miss post-construction mutations;
 an independent global schema cache would need another ownership lifecycle.
 
-`benchmarks/event_schema.py --baseline-ref 7d0f5ff8a` compares the actual pinned
+benchmarks/ --baseline-ref 7d0f5ff8a (retired to git history) compares the actual pinned
 and current validators, checks valid/invalid frames and generated contract
 parity, and retains nine alternating samples per workload. Python 3.12.13 local
 medians for representative sparse frames (microseconds per validation):
@@ -1110,7 +1127,7 @@ The complete `build_event → identity mutation → check_event` workload measur
 15.11 → 6.16 µs. First use pays compilation once per spec; warming all 74
 registered specs retained about 159 KiB of compiled indexes under tracemalloc.
 These are component observations, not task or provider latency claims.
-`tests/events/test_event_schema_compilation.py` pins kind unions, unknown-kind
+the owning crate's test suite pins kind unions, unknown-kind
 refusal, post-construction mutation, replacement identity, concurrent first
 reads, and the removal of repeated union parsing.
 
@@ -1123,12 +1140,12 @@ a frontend read of an undeclared field is a *typecheck* error, so the two
 sides cannot drift in either direction. Schema'd events also export their
 `schema` in the `/api/v4/capabilities` `events` block.
 
-Golden-wire fixtures: `scripts/gen_wire_fixtures.py` renders one JSON
+Golden-wire fixtures: `scripts/` renders one JSON
 frame per schema'd event and push frame into `contracts/fixtures/`
 (deterministic minimal payloads built through the real construction
 gates). `make contracts-check` fails on corpus drift;
-`tests/conversation_sync/test_wire_fixtures.py` re-validates and rebuilds every frame, and
-`tests/frontend/test_wire_fixtures_frontend.py` proves the generated TS mirror and
+the owning crate's test suite re-validates and rebuilds every frame, and
+the owning crate's test suite proves the generated TS mirror and
 the push narrowing guards accept exactly the corpus.
 
 Migration is event-by-event (`tool_complete` is the pilot): un-schema'd
@@ -1143,7 +1160,7 @@ literal string `'type': 'foo'` from the source file.** Any test that does a
 *static source scan* for that literal will break — not because behaviour
 changed, but because the substring it greps for is gone.
 
-**Before converting an emitter, grep `tests/` for the event's literal type
+**Before converting an emitter, grep the owning crate's test suite for the event's literal type
 string:**
 
 ```bash
@@ -1155,7 +1172,7 @@ If a test matches, update its assertion to also accept the typed form
 emitted from `_archive`") is still valid; only its string-matching needs to
 recognize the new construction.
 
-**Precedent:** `tests/compaction/test_compaction_invariants.py::test_compaction_event_emit_sites_are_audited`
+**Precedent:** `tests/::test_compaction_event_emit_sites_are_audited`
 hard-matched `'type': 'compaction'`; the 2026-06 conversion broke it until the
 assertion was widened to `... or 'EventType.COMPACTION' in all_src`.
 

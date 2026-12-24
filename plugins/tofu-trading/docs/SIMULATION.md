@@ -1,6 +1,59 @@
 # Historical simulation
 
-`tofu_trading/trading/llm_simulator.py::run_simulation` coordinates one run with
+## Native replay
+
+The Rust `market` module validates immutable bar inputs and indexes them by
+symbol and date. `replay::Replay` stages the next trading day. It settles
+previously admitted orders at that day's open, updates valuations from that
+day's close, and queues fixed or adaptive risk exits on decision days. New
+decisions can then be evaluated against the staged cash and positions. A missing
+open produces a rejection on the next symbol bar. The replay records the
+decision and execution dates separately and calculates redemption fee tiers
+from the actual dates of the fills.
+
+A caller may drop a staged day without changing cash, holdings, pending orders
+or the replay date. `session::ReplaySession` atomically stores the accepted day
+receipt and next checkpoint under the authenticated owner. A retry for an
+accepted date and request returns the original receipt. Cancellation fences
+subsequent settlement through the run record's version. A restarted caller must
+supply the same market and configuration fingerprint before it can resume the
+pending opens. The checkpoint's numeric state retains its exact encoding across
+the storage transport.
+
+The replay API also accepts `provider_assets` for listed securities. The
+server resolves the exact stock, ETF or bond in the exchange catalogue, then
+fetches its unadjusted open and close for the configured dates. It stores both
+prices and the catalogue-backed fee class
+in the owner's replay job before returning acceptance. Decisions and per-asset
+fees refer to qualified symbols such as `SH.600000`. A retry of an accepted job
+uses the stored prices even if the market provider changes or becomes unavailable.
+Index values are excluded by the catalogue. Fund NAV lacks an exchange opening
+print and is outside this acquisition mode.
+
+For prices reused across scenarios, `POST /api/v4/trading/sim/fetch-data`
+stores an owner-scoped UUID, the exact asset list and the inclusive dates
+before contacting the same price provider. Each validated series and its
+small progress receipt commit together. `GET /api/v4/trading/sim/fetch-progress/{snapshot_id}`
+returns the committed counts. Repeating the POST with the original selection
+fetches only missing series. A concurrent retry cannot replace data that has
+already committed. A replay can reference a ready snapshot using
+`price_snapshot_id` with the same dates. The browser's reusable price option
+uses the uploaded scenario's `run_id` as its snapshot ID. Replay acceptance
+freezes the bars and catalogue-backed fees independently of later provider
+availability. Existing prices, indices, macro data and intelligence from the
+historical import continue to use the retained archive.
+
+Each snapshot stores one plan and two records per listed asset. In the
+two-symbol integration fixture, a progress receipt is 89 JSON bytes before
+the storage envelope. Progress loads these receipts without reading daily bars.
+
+Final liquidation uses the last available mark. `make test-trading` proves
+these boundaries with fixed local bars and with both storage authorities,
+including an overnight gap that reverses the stop or target outcome, a restored
+pending fill, a racing cancellation and a failed atomic batch. The following
+sections document the retired runtime and its remaining composition contracts.
+
+`tofu_trading/trading/llm_simulator::run_simulation` coordinates one run with
 an explicit owner identity and its owner-bound `TradingConnection`. Model output
 proposes decisions; deterministic admission, fill resolution and fee rules decide
 which virtual trades execute. This engine does not place live orders.
@@ -28,7 +81,7 @@ schedules, provenance and holding-period rules.
 Alternative considered: classify wins by the stop/target label. Rejected because
 that label describes an earlier price observation, not the executed outcome.
 
-Verification starts with `tests/test_simulator_accounting.py`, then the existing
+Verification starts with `packages/tofu-server/tests`, then the existing
 execution-timing, adaptive-stop, end-to-end and fee suites. Synthetic fixed bars
 and scripted model decisions must exercise real fills and the owner-bound storage
 adapter without market or model network requests.
@@ -39,14 +92,14 @@ Problem: each exit path repeated cash, fee and win arithmetic, while live-event
 and journal presentation was embedded in the decision loop. A long run also
 rescanned its entire trade history for every step summary.
 
-Decision: `trading/simulation_ledger.py::SimulationLedger` owns cash, charged
+Decision: `trading/simulation_ledger::SimulationLedger` owns cash, charged
 fees, closed-trade counts and valuation arithmetic for one invocation. Each buy
 or sell receives the current `FeeBook` explicitly, preserving configuration
 changes between steps. The engine retains position admission/removal and fill
-resolution; `simulation_persistence.py` stages the required records and settles
+resolution; `simulation_persistence` stages the required records and settles
 them through the existing owner-bound transaction seam.
 
-`trading/simulation_reporting.py::project_step_summary` owns the shared action,
+`trading/simulation_reporting::project_step_summary` owns the shared action,
 summary and reasoning projection consumed by both live events and journal
 replay. Decision dates are unique in the generated schedule. The engine captures
 the trade-log offset before each step and supplies that step's new entries;
@@ -80,13 +133,13 @@ Problem: model instructions and buy/sell admission were embedded in the phase
 coordinator alongside acquisition, rollback and publication. This obscured the
 boundary between proposed intentions and authorized virtual execution.
 
-Decision: `simulation_prompt.py::build_decision_prompt` renders the existing
+Decision: `simulation_prompt::build_decision_prompt` renders the existing
 system/user instructions from explicitly supplied context and live ledger/config
 references. It performs no I/O. The coordinator still loads strategy/journal
 context, invokes the shared model dispatcher with the existing request policy,
 and parses the response within the same failure boundaries.
 
-`simulation_execution.py::SimulationDecisionExecution` handles one step's
+`simulation_execution::SimulationDecisionExecution` handles one step's
 ordered model intentions. It owns hold/confidence checks and the buy/sell policy,
 using explicit market/fill callbacks, the owner-bound connection, the live ledger
 and the same `SimulationSettlement`. It preserves dynamic symbol registration,
@@ -147,7 +200,7 @@ a required write failed would recreate contradictory state. Staging until the
 short settlement boundary avoids all three without introducing a second storage,
 task-state, fee or execution authority.
 
-Verification: `tests/test_simulator_settlement.py` injects SQL, repository commit,
+Verification: `packages/tofu-server/tests` injects SQL, repository commit,
 rollback and marker faults, checks the shared task error outcome, and opens fresh
 owner-bound connections from event callbacks. The frontend settlement suite
 executes the shipped simulator UI against failed/running/completed history.

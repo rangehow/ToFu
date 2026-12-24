@@ -16,6 +16,7 @@ import type {
   RecordPerceptionRequest,
 } from '../api/conversation-sync.generated';
 import { scheduleAnimationFrame } from '../conversation/ui/animation-frame-scheduler';
+import { asRecord as record } from './value-guards';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -64,11 +65,6 @@ const MAX_PENDING_PAINTS = 64;
 const MAX_TRACKED_PHASES = 128;
 const MAX_SEND_ATTEMPTS = 5;
 const MAX_RETRY_DELAY_MS = 15_000;
-
-function record(value: unknown): UnknownRecord | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : null;
-}
 
 function text(value: unknown, maximum: number): string {
   return typeof value === 'string' ? value.slice(0, maximum) : '';

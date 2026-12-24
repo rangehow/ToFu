@@ -34,7 +34,7 @@ TOFU_REDIS_URL_FILE=/run/secrets/tofu/redis-url
 TOFU_REPLICA_ID=<stable-pod-id>
 ```
 
-The process role maps to owners in `lib/process_roles.py`:
+The process role maps to owners in packages/tofu-core-utils/src:
 
 | Role | Owned work |
 |---|---|
@@ -72,12 +72,12 @@ acceptance gates in this runbook plus an explicit release change.
 ## Rollout sequence
 
 1. Render and validate `deploy/helm/tofu` with both image digests. The chart
-   must pass `helm lint` and `scripts/check_helm_render.py`; it deliberately
+   must pass `helm lint` and `scripts/`; it deliberately
    refuses an omitted digest and never creates the external-services Secret.
 2. Build both digest-pinned, non-root image targets. Verify the `api` image has
    no Playwright, compiler, or PostgreSQL server binaries; verify the `worker`
    image contains the declared browser runtime.
-3. Run `python -m lib.storage_authority_sql.migrate` as the chart's one-shot hook Job. The Job takes
+3. Run `tofu-sql-authority pg-migrate --dsn-file <path>` as the chart's one-shot hook Job. The Job takes
    the PostgreSQL advisory migration lock and advances the schema. Application
    Pods only validate the exact schema version and execute no startup DDL.
 4. Start the default one API replica, one worker, and one scheduler with the
@@ -105,7 +105,7 @@ acceptance gates in this runbook plus an explicit release change.
 The importer is plan-only by default and does not connect to PostgreSQL:
 
 ```bash
-python scripts/migrate_sqlite_to_postgres.py \
+cargo run --locked --offline -p tofu-xtask -- \
   --source data/tofu.db \
   --postgres-dsn-file /run/secrets/tofu/postgres-dsn \
   --report data/sqlite-to-postgres.report.json
@@ -115,7 +115,7 @@ Run the copy only inside the approved stop-write window, after the Sidecar and
 Web process are stopped:
 
 ```bash
-python scripts/migrate_sqlite_to_postgres.py \
+cargo run --locked --offline -p tofu-xtask -- \
   --source data/tofu.db \
   --postgres-dsn-file /run/secrets/tofu/postgres-dsn \
   --report data/sqlite-to-postgres.report.json \

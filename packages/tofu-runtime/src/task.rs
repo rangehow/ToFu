@@ -100,6 +100,20 @@ struct TerminalCapture {
     execution: Option<Value>,
     retain_non_success_result: bool,
 }
+struct TerminalizingGuard<'a> {
+    state: &'a Mutex<State>,
+    disarmed: bool,
+}
+impl Drop for TerminalizingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .terminalizing = false;
+        }
+    }
+}
 pub struct Task {
     identity: TaskIdentity,
     session: Arc<ExecutionSession>,
@@ -135,10 +149,6 @@ impl Task {
             persistence,
             publisher,
         })
-    }
-    pub(crate) fn execution_session(&self, owner: u64) -> Result<Arc<ExecutionSession>, TaskError> {
-        self.authorize(owner)?;
-        Ok(self.session.clone())
     }
     fn authorize(&self, owner: u64) -> Result<(), TaskError> {
         if owner != self.identity.owner_user_id {
@@ -276,6 +286,10 @@ impl Task {
             state.terminalizing = true;
             (state.candidate.clone(), state.aborted, state.persisted)
         };
+        let mut guard = TerminalizingGuard {
+            state: &self.state,
+            disarmed: false,
+        };
         let attempt = self.finish_owned(
             candidate,
             aborted,
@@ -287,10 +301,15 @@ impl Task {
                 retain_non_success_result: retain_aborted_result,
             },
         );
-        self.state
+        let clear = self
+            .state
             .lock()
-            .map_err(|_| TaskError::StatePoisoned)?
-            .terminalizing = false;
+            .map(|mut state| {
+                state.terminalizing = false;
+            })
+            .map_err(|_| TaskError::StatePoisoned);
+        guard.disarmed = true;
+        clear?;
         attempt
     }
     fn finish_owned(
@@ -396,5 +415,37 @@ impl Task {
             .map_err(|_| TaskError::StatePoisoned)?
             .delivered = true;
         Ok(candidate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminalizing_guard_clears_flag_on_unwind() {
+        let state = Mutex::new(State {
+            status: TaskStatus::Running,
+            aborted: false,
+            executing: false,
+            terminalizing: true,
+            candidate: None,
+            persisted: false,
+            delivered: false,
+        });
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = TerminalizingGuard {
+                state: &state,
+                disarmed: false,
+            };
+            panic!("simulated terminalization unwind");
+        }));
+        assert!(unwound.is_err());
+        assert!(
+            !state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .terminalizing
+        );
     }
 }

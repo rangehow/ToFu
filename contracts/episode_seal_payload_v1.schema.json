@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.episode-seal-payload/v1",
+  "title": "ToFu Immutable Episode Seal Payload v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "covered_seq_start",
+    "covered_seq_end",
+    "objective_narrative",
+    "pinned_decisions",
+    "rejected_alternatives",
+    "touched_files_and_symbols",
+    "unresolved_threads",
+    "anchor_terms"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "tofu.episode-seal/v1" },
+    "covered_seq_start": { "type": "integer", "minimum": 1 },
+    "covered_seq_end": { "type": "integer", "minimum": 1 },
+    "objective_narrative": { "type": "string", "minLength": 1, "maxLength": 3200 },
+    "pinned_decisions": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "type": "string", "minLength": 1, "maxLength": 400 }
+    },
+    "rejected_alternatives": {
+      "type": "array",
+      "maxItems": 12,
+      "items": { "type": "string", "minLength": 1, "maxLength": 400 }
+    },
+    "touched_files_and_symbols": {
+      "type": "array",
+      "maxItems": 32,
+      "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+    },
+    "unresolved_threads": {
+      "type": "array",
+      "maxItems": 12,
+      "items": { "type": "string", "minLength": 1, "maxLength": 400 }
+    },
+    "anchor_terms": {
+      "type": "array",
+      "maxItems": 40,
+      "items": { "type": "string", "minLength": 2, "maxLength": 80 }
+    }
+  }
+}

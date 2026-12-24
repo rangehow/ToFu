@@ -113,5 +113,52 @@ export function readerWidthCycle(): void {
   applyReaderPreferences(prefs);
 }
 
+let popoverDismissAbort: AbortController | null = null;
+
+function closeAllPaperToolbarPopovers(exceptId?: string): void {
+  document.querySelectorAll<HTMLElement>('.paper-toolbar-popover.open').forEach((pop) => {
+    if (exceptId && pop.id === exceptId) return;
+    pop.classList.remove('open');
+    const trigger = document.querySelector<HTMLElement>(`[aria-controls="${pop.id}"]`);
+    trigger?.setAttribute('aria-expanded', 'false');
+  });
+}
+
+function bindPopoverDismiss(): void {
+  if (popoverDismissAbort && !popoverDismissAbort.signal.aborted) return;
+  const AbortCtor = document.defaultView?.AbortController ?? AbortController;
+  popoverDismissAbort = new AbortCtor();
+  const { signal } = popoverDismissAbort;
+  document.addEventListener('click', (event) => {
+    const target = event.target as Element | null;
+    if (target?.closest('.paper-toolbar-popover-wrap')) return;
+    closeAllPaperToolbarPopovers();
+  }, { signal });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeAllPaperToolbarPopovers();
+  }, { signal });
+}
+
+/** Detach toolbar popover dismiss listeners when leaving a Paper session. */
+export function destroyReaderPrefsDismiss(): void {
+  popoverDismissAbort?.abort();
+  popoverDismissAbort = null;
+  if (typeof document !== 'undefined') closeAllPaperToolbarPopovers();
+}
+
+/** Toggle a Paper Report/Review toolbar Display & Actions popover. */
+export function togglePaperToolbarPopover(event: Event | undefined, popoverId: string): void {
+  event?.stopPropagation();
+  bindPopoverDismiss();
+  const popover = document.getElementById(popoverId);
+  if (!popover) return;
+  const opening = !popover.classList.contains('open');
+  closeAllPaperToolbarPopovers(opening ? popoverId : undefined);
+  popover.classList.toggle('open', opening);
+  const trigger = document.querySelector<HTMLElement>(`[aria-controls="${popoverId}"]`);
+  trigger?.setAttribute('aria-expanded', opening ? 'true' : 'false');
+}
+
 registerAction('_readerFontStep', readerFontStep as (...args: unknown[]) => unknown);
 registerAction('_readerWidthCycle', readerWidthCycle as (...args: unknown[]) => unknown);
+registerAction('_togglePaperToolbarPopover', togglePaperToolbarPopover as (...args: unknown[]) => unknown);

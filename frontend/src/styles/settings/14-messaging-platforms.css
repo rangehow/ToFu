@@ -10,19 +10,30 @@
 
 .msg-platform {
   border: var(--s-border);
-  border-radius: var(--s-radius);
+  border-radius: var(--s-radius-lg);
   background: var(--s-white);
+  box-shadow: var(--s-shadow-xs);
+  overflow: hidden;
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+}
+.msg-platform:hover {
+  border-color: var(--s-line-strong);
+  box-shadow: var(--s-shadow-sm);
 }
 
 .msg-platform-summary {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  min-height: var(--control-h-md);
+  min-height: var(--control-h-lg);
   padding: var(--space-2) var(--space-4);
   color: var(--s-ink);
   cursor: pointer;
   list-style: none;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+.msg-platform-summary:hover {
+  background: var(--s-card-hover);
 }
 
 .msg-platform-summary::-webkit-details-marker {

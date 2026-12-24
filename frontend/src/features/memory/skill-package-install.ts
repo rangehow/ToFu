@@ -1,4 +1,5 @@
 /** Memory-modal presentation for the shared bounded skill-package installer. */
+import { errorMessage } from '../../api/errors';
 import { chooseSkillDestination } from '../skills/library';
 import { featureRegistry } from '../../feature-registry';
 import type { I18nKey } from '../../i18n';
@@ -35,10 +36,6 @@ function translate(
   values?: Record<string, unknown>,
 ): string {
   return bindings().t?.(key, values) || key;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error || '');
 }
 
 function showMemoryInstallToast(message: string, isError = false): void {

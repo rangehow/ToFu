@@ -1,10 +1,10 @@
 # Project toolchains: persistent, declared, automatic
 
-Owner: `lib/project_mod/toolchains.py`. Applied by
-`lib/project_mod/run_command.py::_get_cmd_env` next to the shared tool paths
+Owner: `packages/tofu-project/`. Applied by
+`packages/tofu-project/::_get_cmd_env` next to the shared tool paths
 (`process_environment.apply_tool_paths`), after `bind_runtime_base`.
-Specifications: `tests/project_mod/test_project_toolchains.py` and
-`test_verification_toolchains.py`.
+Specifications: the owning crate's test suite and
+`test_verification_toolchains`.
 
 Isolated `make test` / landing verification applies the **frozen checkout's**
 registry in its canonical environment too. It never inherits the launcher's
@@ -73,8 +73,8 @@ same PATH without knowing the project. Example (the knowledge project's
 - `provides` — executable names a complete install has, reported by `status`.
 - `install` — the shell recipe that recreates `location`. It runs with
   `sh -ec`, `$TOOLCHAIN_LOCATION` set. Run it through `run_command`
-  (`python3 -m lib.project_mod.toolchains install <name>`, or run the recipe
-  yourself) so approval, Stop and output bounds apply; nothing is installed at
+  (via the recorded install recipe parsed by `packages/tofu-project/src/toolchains_core.rs`
+  and `tofu-project-cli toolchain-parse`) so approval, Stop and output bounds apply; nothing is installed at
   environment-build time or at startup.
 
 Every command of the project — the lead's and every Worker's, from any working
@@ -95,7 +95,7 @@ A malformed registry is **not** skipped: the command fails before starting with
 `Error starting command: <file>: <reason> … Fix tofu.toolchains.json`. Silently
 running a different binary than the project declared is worse than stopping.
 
-`python3 -m lib.project_mod.toolchains --project <root> status` reports each
+`tofu-project-cli toolchain-parse` (`packages/tofu-project/src/toolchains_core.rs`) validates each
 declared toolchain, whether its location exists, and where its `provides`
 programs resolve inside its own directories (credential-free, read-only).
 
@@ -125,15 +125,13 @@ their names because `paper/*/Makefile` passes them; new commands simply use
 
 The root registry's `misans-test-fixture` entry exposes `TOFU_MISANS_FIXTURE`.
 It contains only the three SHA-256-addressed MiSans OTF assets pinned by
-`get_font('misans').sources`; files are read-only. Provision explicitly with
-`python3 -m lib.project_mod.toolchains install misans-test-fixture`.
-The helper uses the shared HTTP transport only during that explicit install.
-For offline provisioning from an existing verified cache, use
-`python3 -m tests.support.misans_fixture <persistent-location> --cached <misans-cache>`.
+`get_font('misans').sources`; files are read-only. Provision explicitly using the `misans-test-fixture` recipe in `tofu.toolchains.json`
+(parsed by `packages/tofu-project/src/toolchains_core.rs`), or stage verified cached
+assets directly into the persistent fixture location.
 No test downloads or repairs the persistent fixture. Missing or corrupt assets
 fail rather than disabling embedding checks.
 
-`tests/slides/conftest.py` verifies all pins and copies bytes (never hardlinks)
+the owning crate's test suite verifies all pins and copies bytes (never hardlinks)
 into a disposable per-session cache, then redirects the font cache owner for
 slide tests. Production cache paths are neither read nor written by tests.
 This keeps real MiSans embedding/rendering checks without vendoring 19.5 MB
@@ -143,7 +141,7 @@ pins remain the single authority; a pin change requires explicit provisioning.
 ## Document TeX dependencies: additive, signed local-mirror install
 
 The root `texlive2026` entry owns the existing persistent prefix. Its explicit
-install action runs `scripts/install_document_tex_packages.py --location
+install action runs `packages/tofu-xtask/src --location
 "$TOOLCHAIN_LOCATION"`. It adds `latexmk natbib pgfplots geometry lipsum xetex
 ctex` and their TeX Live dependencies. It does **not** update, downgrade, remove,
 or reinstall already-installed packages. No apt/dpkg operation is needed.
@@ -160,15 +158,8 @@ an excuse to install into the task's TMPDIR.
 
 Portable use from a checkout with its declared Python dependencies:
 
-```sh
-# Set the registry's location to this host's existing persistent TeX Live prefix.
-PYTHONPATH="$PWD" .venv/bin/python3 -m lib.project_mod.toolchains install texlive2026
-# Or target that same persistent prefix explicitly:
-PYTHONPATH="$PWD" .venv/bin/python3 scripts/install_document_tex_packages.py \
-  --location /your/persistent/toolchains/texlive2026
-PYTHONPATH="$PWD" .venv/bin/python3 -m pytest -q -rs \
-  tests/paper/test_latex_layout.py tests/project_mod/test_document_tex_install.py
-```
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 
 For a genuinely new host, bootstrap TeX Live once using the already-provisioned
 persistent `src/install-tl-*` installer and `src/tl.profile` (with `TEXDIR` set to
@@ -181,7 +172,7 @@ not require or pretend to install proprietary Windows SimSun/KaiTi fonts.
 
 The production launcher's model-free slide integration fixture also copies the
 same verified MiSans assets to its own test cache. This covers isolated launcher
-verification as well as tests under `tests/slides/`.
+verification as well as tests under the owning crate's test suite.
 
 Measured provisioning footprint (2026-11-18): the three MiSans fixture files
 occupy 19,530,468 bytes; the 51 staged CTAN package archives occupy 96,916,264

@@ -30,6 +30,7 @@ pub const CLOCK_STAMPED_TYPES: &[&str] = &[
     "model_fallback",
     "model_request_complete",
     "model_request_start",
+    "supply_wait",
     "tool_complete",
     "tool_progress",
     "tool_result",
@@ -168,6 +169,15 @@ pub static EVENTS: &[EventMetadata] = &[
         terminal: false,
         requires_response: false,
         read_policy: ReadPolicy::Durable,
+        since: 1,
+        contracted: true,
+    },
+    EventMetadata {
+        event_type: "supply_wait",
+        category: "lifecycle",
+        terminal: false,
+        requires_response: false,
+        read_policy: ReadPolicy::Informational,
         since: 1,
         contracted: true,
     },
@@ -900,6 +910,13 @@ pub static PUSH_FRAMES: &[PushFrameMetadata] = &[
         contracted: true,
     },
     PushFrameMetadata {
+        frame_type: "attention.changed",
+        channel: "notify",
+        task: "__attention__",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
         frame_type: "codex.reset_offer.updated",
         channel: "oauth",
         task: "codex-reset",
@@ -910,6 +927,230 @@ pub static PUSH_FRAMES: &[PushFrameMetadata] = &[
         frame_type: "office.fact",
         channel: "office",
         task: "__office__",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "conversation.invalidated",
+        channel: "notify",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "swarm_autocontinue_started",
+        channel: "swarm",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "swarm_started",
+        channel: "swarm",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "swarm_complete",
+        channel: "swarm",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "summary_start",
+        channel: "compaction",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "summary_delta",
+        channel: "compaction",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "summary_done",
+        channel: "compaction",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "summary_failed",
+        channel: "compaction",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "project_brain_changed",
+        channel: "project",
+        task: "project-key",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "path_overlap",
+        channel: "project",
+        task: "project-key",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "integration",
+        channel: "project",
+        task: "project-key",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "timer_changed",
+        channel: "timer",
+        task: "*",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "running",
+        channel: "translate",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "done",
+        channel: "translate",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "error",
+        channel: "translate",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "aborted",
+        channel: "translate",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "stage",
+        channel: "update",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "update.done",
+        channel: "update",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "command_output",
+        channel: "command_output",
+        task: "command-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "flow_start",
+        channel: "orchestration",
+        task: "run-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "step_start",
+        channel: "orchestration",
+        task: "run-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "loop_iteration",
+        channel: "orchestration",
+        task: "run-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "fanout_complete",
+        channel: "orchestration",
+        task: "run-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "flow_complete",
+        channel: "orchestration",
+        task: "run-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "orchestration.terminal",
+        channel: "orchestration",
+        task: "run-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "scene_done",
+        channel: "motion",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "final",
+        channel: "motion",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "motion.settled",
+        channel: "motion",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "progress",
+        channel: "paper",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "paper.settled",
+        channel: "paper",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "media_generation.updated",
+        channel: "media_generation",
+        task: "generation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "media_generation.settled",
+        channel: "media_generation",
+        task: "generation-id",
         since: 1,
         contracted: true,
     },
@@ -2338,6 +2579,131 @@ pub struct ModelFallbackEvent {
     /// human-readable reason (kind: detail, capped at 300 chars)
     #[serde(rename = "fallbackReason")]
     pub fallback_reason: String,
+    /// optional upstream provider id the turn fell back FROM
+    #[serde(
+        rename = "fromProvider",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub from_provider: Option<String>,
+    /// optional upstream provider id the turn fell back TO
+    #[serde(
+        rename = "toProvider",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to_provider: Option<String>,
+    /// optional canonical supply_resilience_v1 FailureClass string
+    #[serde(
+        rename = "failureClass",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub failure_class: Option<String>,
+    /// optional upstream reset epoch ms when known
+    #[serde(rename = "resetAtMs", default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+    /// epoch ms when the backend handed this frame to the event chokepoint
+    #[serde(rename = "emittedAt", default, skip_serializing_if = "Option::is_none")]
+    pub emitted_at: Option<f64>,
+    /// Server monotonic execution timestamp anchored at acceptance; captured before observers.
+    #[serde(
+        rename = "executionAtMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_at_ms: Option<i64>,
+    /// Epoch anchor for the producing task execution clock.
+    #[serde(
+        rename = "executionOriginAtMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_origin_at_ms: Option<i64>,
+    /// Identity of the producing task monotonic clock; never a client clock.
+    #[serde(
+        rename = "executionClockId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_clock_id: Option<String>,
+    /// Owning executor task id, stamped by delivery.
+    #[serde(rename = "taskId", default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Owning conversation identity, stamped by task delivery and preserved by push mirrors.
+    #[serde(
+        rename = "conversationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+    /// Producing execution attempt identity; preserves scope through tool dispatch and replay.
+    #[serde(rename = "attemptId", default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    /// Optional request correlation id, stamped by delivery.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Task-local event sequence, assigned by the runtime.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional scheduler presentation policy; not execution authority.
+    #[serde(
+        rename = "flowProjection",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub flow_projection: Option<String>,
+    /// Optional role of the invocation producing this visible Turn.
+    #[serde(rename = "turnRole", default, skip_serializing_if = "Option::is_none")]
+    pub turn_role: Option<String>,
+    /// Optional declared presentation side of the invocation.
+    #[serde(rename = "emits", default, skip_serializing_if = "Option::is_none")]
+    pub emits: Option<String>,
+    /// Optional virtual-user presentation identity.
+    #[serde(rename = "vuMsgId", default, skip_serializing_if = "Option::is_none")]
+    pub vu_msg_id: Option<String>,
+    /// Optional owning Goal run identity.
+    #[serde(
+        rename = "autopilotRunId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub autopilot_run_id: Option<String>,
+}
+
+/// All eligible supply routes are temporarily cooling down and the harness has entered a cancellable, preemptible wait until the earliest known recovery instant before automatically resuming the round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupplyWaitEvent {
+    /// epoch ms when the earliest eligible supply route is expected to reopen
+    #[serde(rename = "wakeAtMs")]
+    pub wake_at_ms: i64,
+    /// wait duration in ms from emission until wakeAtMs
+    #[serde(rename = "waitMs")]
+    pub wait_ms: i64,
+    /// human-readable summary of why the harness is waiting
+    #[serde(rename = "reason")]
+    pub reason: String,
+    /// optional logical model that will resume when the wait ends
+    #[serde(
+        rename = "resumingModel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resuming_model: Option<String>,
+    /// optional provider id that will resume when the wait ends
+    #[serde(
+        rename = "resumingProvider",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resuming_provider: Option<String>,
+    /// list of TriedRouteReceipt summaries attempted before waiting
+    #[serde(
+        rename = "triedRoutes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tried_routes: Option<Vec<serde_json::Value>>,
     /// epoch ms when the backend handed this frame to the event chokepoint
     #[serde(rename = "emittedAt", default, skip_serializing_if = "Option::is_none")]
     pub emitted_at: Option<f64>,
@@ -3236,6 +3602,13 @@ pub struct ToolResultEvent {
     /// list of {toolName,title,snippet,source}
     #[serde(rename = "results")]
     pub results: Vec<serde_json::Value>,
+    /// (optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools
+    #[serde(
+        rename = "evidenceLedger",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evidence_ledger: Option<serde_json::Map<String, serde_json::Value>>,
     /// display string
     #[serde(rename = "query")]
     pub query: String,
@@ -3499,6 +3872,13 @@ pub struct ToolCompleteEvent {
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_result_evidence: Option<serde_json::Map<String, serde_json::Value>>,
+    /// (optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools
+    #[serde(
+        rename = "evidenceLedger",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evidence_ledger: Option<serde_json::Map<String, serde_json::Value>>,
     /// bool
     #[serde(rename = "isError", default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
@@ -4654,10 +5034,10 @@ pub struct MessagesSnapshotEvent {
     pub autopilot_run_id: Option<String>,
 }
 
-/// A pre-compaction transcript snapshot was archived.
+/// A compaction boundary was reported: a pre-compaction transcript archive or a ledger-internal synthetic marker with no persisted snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactionEvent {
-    /// owner-scoped archive id
+    /// owner-scoped archive id, or ledger-synthetic:<convId>:<...> for a ledger-internal compaction with no persisted archive (never openable)
     #[serde(rename = "archiveId")]
     pub archive_id: serde_json::Value,
     /// conversation id
@@ -4669,19 +5049,19 @@ pub struct CompactionEvent {
     /// zero-based producer round number
     #[serde(rename = "roundNum")]
     pub round_num: i64,
-    /// estimated pre-compaction input tokens
+    /// estimated pre-compaction input tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "tokensBefore")]
     pub tokens_before: i64,
-    /// estimated post tokens; zero until complete
+    /// estimated post tokens; zero until complete or when tokenCountKind=synthetic_zero
     #[serde(rename = "tokensAfter")]
     pub tokens_after: i64,
-    /// estimated
+    /// estimated for heuristic counts; exact when measured; synthetic_zero marks unmeasured zero placeholders on a ledger-internal synthetic compaction
     #[serde(rename = "tokenCountKind")]
     pub token_count_kind: String,
-    /// pre-compaction message count
+    /// pre-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "msgsBefore")]
     pub msgs_before: i64,
-    /// post-compaction count; zero until complete
+    /// post-compaction count; zero until complete or when tokenCountKind=synthetic_zero
     #[serde(rename = "msgsAfter")]
     pub msgs_after: i64,
     /// task model id, not summary-model attribution
@@ -4690,7 +5070,7 @@ pub struct CompactionEvent {
     /// bounded trigger explanation
     #[serde(rename = "reason")]
     pub reason: String,
-    /// pre_compaction_transcript
+    /// pre_compaction_transcript for a persisted archive; none for a ledger-internal synthetic compaction with no stored transcript
     #[serde(rename = "snapshotKind")]
     pub snapshot_kind: String,
     /// explicit parent task model id
@@ -4767,10 +5147,10 @@ pub struct CompactionEvent {
     pub autopilot_run_id: Option<String>,
 }
 
-/// A compaction archive received its final estimated counts.
+/// A compaction boundary received its final counts, or a ledger-internal synthetic marker settled without measured counts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactionDoneEvent {
-    /// owner-scoped archive id
+    /// owner-scoped archive id, or ledger-synthetic:<convId>:<...> for a ledger-internal compaction with no persisted archive (never openable)
     #[serde(rename = "archiveId")]
     pub archive_id: String,
     /// conversation id
@@ -4779,28 +5159,28 @@ pub struct CompactionDoneEvent {
     /// working_set|window|force|reactive|manual
     #[serde(rename = "trigger")]
     pub trigger: String,
-    /// estimated pre-compaction input tokens
+    /// estimated pre-compaction input tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "tokensBefore")]
     pub tokens_before: i64,
-    /// estimated complete post-compaction tokens
+    /// estimated complete post-compaction tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "tokensAfter")]
     pub tokens_after: i64,
-    /// estimated
+    /// estimated for heuristic counts; exact when measured; synthetic_zero marks unmeasured zero placeholders on a ledger-internal synthetic compaction
     #[serde(rename = "tokenCountKind")]
     pub token_count_kind: String,
-    /// pre-compaction message count
+    /// pre-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "msgsBefore")]
     pub msgs_before: i64,
-    /// complete post-compaction message count
+    /// complete post-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero
     #[serde(rename = "msgsAfter")]
     pub msgs_after: i64,
-    /// estimated percentage token reduction
+    /// estimated percentage token reduction; 0.0 is an unmeasured placeholder when tokenCountKind=synthetic_zero, not an observed reduction
     #[serde(rename = "reductionPct")]
     pub reduction_pct: f64,
     /// zero-based producer round number
     #[serde(rename = "roundNum")]
     pub round_num: i64,
-    /// bounded tofu.compaction-receipt/v1 result
+    /// bounded tofu.compaction-receipt/v1 result; status=fallback for a ledger-internal synthetic fallback marker
     #[serde(rename = "receipt")]
     pub receipt: serde_json::Map<String, serde_json::Value>,
     /// at most 16 observed _dispatch model/provider identities; absent means unknown
@@ -8485,6 +8865,8 @@ pub enum ContractedEvent {
     ModelRequestComplete(ModelRequestCompleteEvent),
     #[serde(rename = "model_fallback")]
     ModelFallback(ModelFallbackEvent),
+    #[serde(rename = "supply_wait")]
+    SupplyWait(SupplyWaitEvent),
     #[serde(rename = "delta")]
     Delta(DeltaEvent),
     #[serde(rename = "delta_reset")]
@@ -8669,6 +9051,17 @@ pub struct DevicesChangedPushFrame {
     pub rev: Option<i64>,
 }
 
+/// Wake hint: an owner attention item (blocking live gate, owner decision, board owner action, lifecycle approval, outbox draft, DAG redline, unread delivery/blocked report, or durable owner-attention record) opened, changed, or settled. Clients reconcile exclusively through GET /api/v4/attention (ETag/304), so a lost or duplicated hint never loses state. (push channel `notify`, task `__attention__`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionChangedPushFrame {
+    /// Owner user id; the browser frame-ownership check is mandatory.
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    /// Optional short producer category hint (e.g. ask_human, owner_question, board, lifecycle_approval, outbox, report).
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Passive completion receipt: the bounded earned-reset daemon settled. reset_offer is byte-compatible with the projection on GET /api/v1/oauth/status (length-bounded, no token or raw account id). Never durable authority: consumers keep a bounded HTTP reconciliation path and must never redeem a credit from the frame. (push channel `oauth`, task `codex-reset`)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodexResetOfferUpdatedPushFrame {
@@ -8771,6 +9164,857 @@ pub struct OfficeFactPushFrame {
     pub blocking: Option<bool>,
 }
 
+/// Ordering wake hint emitted by ConversationWakeBroker when a conversation commits a newer sequence (contracts/conversation_sync_v3.yaml ConversationInvalidation). Carries no lineage and never resumes replay; clients reconcile through Conversation Sync v3. (push channel `notify`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConversationInvalidatedPushFrame {
+    /// Always 'tofu.conversation-sync.invalidation/v1'.
+    #[serde(rename = "contract")]
+    pub contract: String,
+    /// Invalidated conversation id.
+    #[serde(rename = "conversationId")]
+    pub conversation_id: String,
+    /// Opaque committed-sequence hint used only to suppress redundant reads.
+    #[serde(rename = "cursorHint")]
+    pub cursor_hint: String,
+    /// Owner user id; the browser frame-ownership check is mandatory.
+    #[serde(rename = "userId")]
+    pub user_id: serde_json::Value,
+}
+
+/// Swarm auto-continue dispatched a follow-up task for the owning conversation; browser attaches runtime observation. (push channel `swarm`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwarmAutocontinueStartedPushFrame {
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Newly dispatched follow-up task id.
+    #[serde(rename = "newTaskId")]
+    pub new_task_id: String,
+}
+
+/// Lifecycle wake hint: a swarm run started for a conversation; triggers background-activity refresh. (push channel `swarm`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwarmStartedPushFrame {
+    /// Swarm run or session task id.
+    #[serde(rename = "swarmId", default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<String>,
+    /// Owning conversation id (legacy alias).
+    #[serde(rename = "convId", default, skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
+    /// Canonical owning conversation id.
+    #[serde(
+        rename = "conversationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+}
+
+/// Lifecycle wake hint: a swarm run completed for a conversation; triggers background-activity refresh. (push channel `swarm`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwarmCompletePushFrame {
+    /// Swarm run or session task id.
+    #[serde(rename = "swarmId", default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<String>,
+    /// Owning conversation id (legacy alias).
+    #[serde(rename = "convId", default, skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
+    /// Canonical owning conversation id.
+    #[serde(
+        rename = "conversationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+    /// Terminal swarm status.
+    #[serde(rename = "status", default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Manual compaction started streaming a live summary preview for the conversation. (push channel `compaction`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryStartPushFrame {
+    /// Optional compaction archive id allocated for this run.
+    #[serde(
+        rename = "archiveId",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archive_id: Option<serde_json::Value>,
+}
+
+/// Incremental text chunk of a manual compaction summary preview. (push channel `compaction`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryDeltaPushFrame {
+    /// Incremental summary text chunk.
+    #[serde(rename = "text")]
+    pub text: String,
+    /// Optional compaction archive id allocated for this run.
+    #[serde(
+        rename = "archiveId",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archive_id: Option<serde_json::Value>,
+}
+
+/// Manual compaction finished and committed its summary archive; authoritative hydration happens over HTTP. (push channel `compaction`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryDonePushFrame {
+    /// Committed compaction archive id.
+    #[serde(
+        rename = "archiveId",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archive_id: Option<serde_json::Value>,
+    /// Estimated token count before compaction.
+    #[serde(
+        rename = "tokensBefore",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tokens_before: Option<i64>,
+    /// Estimated token count after compaction.
+    #[serde(
+        rename = "tokensAfter",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tokens_after: Option<i64>,
+    /// Token accounting method label (e.g. 'estimated').
+    #[serde(
+        rename = "tokenCountKind",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub token_count_kind: Option<String>,
+    /// Message count before compaction.
+    #[serde(
+        rename = "msgsBefore",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub msgs_before: Option<i64>,
+    /// Message count after compaction.
+    #[serde(rename = "msgsAfter", default, skip_serializing_if = "Option::is_none")]
+    pub msgs_after: Option<i64>,
+    /// Percentage token reduction achieved.
+    #[serde(
+        rename = "reductionPct",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reduction_pct: Option<serde_json::Number>,
+    /// Structured compaction receipt object.
+    #[serde(rename = "receipt", default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Manual compaction failed or aborted before committing; conversation remains intact. (push channel `compaction`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryFailedPushFrame {
+    /// Optional compaction archive id.
+    #[serde(
+        rename = "archiveId",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archive_id: Option<serde_json::Value>,
+    /// Machine-readable failure or abort outcome reason.
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Structured failure/abort compaction receipt.
+    #[serde(rename = "receipt", default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Project Brain committed a new event sequence for a project; clients refresh project brain and coordination projections over HTTP. (push channel `project`, task `project-key`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectBrainChangedPushFrame {
+    /// Committed monotonic Project Brain sequence number.
+    #[serde(rename = "projectSequence")]
+    pub project_sequence: i64,
+    /// Normalized project key.
+    #[serde(
+        rename = "projectKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_key: Option<String>,
+}
+
+/// Advisory wake hint that concurrent project activity touched overlapping file paths. (push channel `project`, task `project-key`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathOverlapPushFrame {
+    /// Normalized project key.
+    #[serde(
+        rename = "projectKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_key: Option<String>,
+    /// Overlapping repository-relative paths.
+    #[serde(rename = "paths", default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<serde_json::Value>>,
+    /// Conversation that triggered the overlap hint.
+    #[serde(
+        rename = "conversationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+}
+
+/// Project integration workspace state changed; clients re-read integration status over HTTP. (push channel `project`, task `project-key`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntegrationPushFrame {
+    /// Normalized root path of the affected project.
+    #[serde(rename = "projectPath")]
+    pub project_path: String,
+    /// Optional normalized project key.
+    #[serde(
+        rename = "projectKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_key: Option<String>,
+}
+
+/// Wake hint: an owner timer was created, updated, progressed, fired, or cancelled; clients refresh timer lists over HTTP. (push channel `timer`, task `*`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerChangedPushFrame {
+    /// Kind of timer mutation (e.g. created, updated, progress, fired, cancelled).
+    #[serde(rename = "change", default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+}
+
+/// In-progress translation preview update for a turn or thinking segment. (push channel `translate`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunningPushFrame {
+    /// Always 'running'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Target turn id.
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    /// Target message id.
+    #[serde(rename = "msgId", default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    /// Translated field name (e.g. 'translatedContent').
+    #[serde(rename = "field", default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Progress indicator kind (e.g. 'in_progress').
+    #[serde(
+        rename = "statusKind",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_kind: Option<String>,
+    /// Partial translated text keyed by segment/round key.
+    #[serde(
+        rename = "partialByRound",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub partial_by_round: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Translation task completed or settled as a no-op; clients hydrate the durable translated turn over HTTP. (push channel `translate`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DonePushFrame {
+    /// Always 'done'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Target turn id.
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    /// Target message id.
+    #[serde(rename = "msgId", default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    /// Translated field name (e.g. 'translatedContent').
+    #[serde(rename = "field", default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Translation model id (or 'skipped' on no-op).
+    #[serde(
+        rename = "model",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<Option<String>>,
+    /// True when source text was already in the target language.
+    #[serde(rename = "noop", default, skip_serializing_if = "Option::is_none")]
+    pub noop: Option<bool>,
+    /// Optional no-op reason (e.g. 'already_target').
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Translation task failed; clients clear active translation progress and surface the failure. (push channel `translate`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorPushFrame {
+    /// Always 'error'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Target turn id.
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    /// Target message id.
+    #[serde(rename = "msgId", default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    /// Translated field name.
+    #[serde(rename = "field", default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Failure summary string or structured error envelope.
+    #[serde(
+        rename = "error",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error: Option<serde_json::Value>,
+    /// Optional human-readable error message.
+    #[serde(rename = "message", default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Translation task was aborted/cancelled before completion. (push channel `translate`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbortedPushFrame {
+    /// Always 'aborted'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Target turn id.
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    /// Target message id.
+    #[serde(rename = "msgId", default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    /// Translated field name.
+    #[serde(rename = "field", default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+/// Per-stage progress update for a running self-update apply task. (push channel `update`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StagePushFrame {
+    /// Update stepper stage name.
+    #[serde(rename = "stage")]
+    pub stage: String,
+    /// Stage status ('active', 'done', or 'error').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Optional stage detail text.
+    #[serde(rename = "detail", default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Optional determinate completion percentage (0-100).
+    #[serde(
+        rename = "pct",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pct: Option<Option<serde_json::Number>>,
+    /// Optional bytes or items completed.
+    #[serde(
+        rename = "loaded",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub loaded: Option<Option<i64>>,
+    /// Optional total bytes or items.
+    #[serde(
+        rename = "total",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total: Option<Option<i64>>,
+    /// Optional formatted transfer speed.
+    #[serde(
+        rename = "speed",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub speed: Option<Option<String>>,
+}
+
+/// Terminal completion receipt emitted by POST /api/v4/update/apply background runner (routes/update.rs) and consumed by frontend/src/runtime/sections/update.js. On the wire, routes/update.rs sends type='done' on channel 'update' and reports both success (ok=true) and failure (ok=false, error) on this single frame; 'update.done' is the globally unique ContractedPushFrame tag because 'translate' owns bare 'done'. (push channel `update`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateDonePushFrame {
+    /// True when the update succeeded; false when apply failed (replacing the retired update.error frame).
+    #[serde(rename = "ok")]
+    pub ok: bool,
+    /// True when a new revision or release slot was applied.
+    #[serde(rename = "changed")]
+    pub changed: bool,
+    /// True when a server restart is required to activate the updated binaries.
+    #[serde(rename = "needs_restart")]
+    pub needs_restart: bool,
+    /// True when a UI-only delta update hot-swapped static assets in place.
+    #[serde(rename = "hot_reloaded")]
+    pub hot_reloaded: bool,
+    /// True when the release slot was staged without activation.
+    #[serde(rename = "staged_only")]
+    pub staged_only: bool,
+    /// Optional update strategy name ('git', 'full_release', 'frontend_delta', 'rollback').
+    #[serde(
+        rename = "strategy",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub strategy: Option<Option<String>>,
+    /// Optional signing key id verified for signed release manifests.
+    #[serde(
+        rename = "verified_key_id",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verified_key_id: Option<Option<String>>,
+    /// Optional pre-upgrade TofuDB backup path when storage engine changed.
+    #[serde(
+        rename = "storage_backup",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub storage_backup: Option<Option<String>>,
+    /// Target or resulting Tofu version string.
+    #[serde(rename = "new_version")]
+    pub new_version: String,
+    /// Previous Tofu version string before apply.
+    #[serde(rename = "old_version")]
+    pub old_version: String,
+    /// Git commit SHA before apply (empty for non-git releases).
+    #[serde(rename = "old_commit")]
+    pub old_commit: String,
+    /// Git commit SHA after apply (empty for non-git releases).
+    #[serde(rename = "new_commit")]
+    pub new_commit: String,
+    /// Git commit SHA of the currently running server process.
+    #[serde(rename = "running_commit")]
+    pub running_commit: String,
+    /// True when dependency manifests changed.
+    #[serde(rename = "deps_changed")]
+    pub deps_changed: bool,
+    /// True when dependency installation succeeded.
+    #[serde(rename = "deps_installed")]
+    pub deps_installed: bool,
+    /// Optional failure summary string when ok is false.
+    #[serde(
+        rename = "error",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error: Option<Option<String>>,
+    /// Optional diagnostic or git/release output text.
+    #[serde(rename = "detail", default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Optional legacy terminal status string ('done' or 'error').
+    #[serde(rename = "status", default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Demand-driven live terminal output frame emitted by CommandOutputHub (push/command_output.rs) while a subscriber has a command row expanded. On the wire, 'kind' ('append' | 'replace') discriminates pure tail appends from full rolling screen snapshots. (push channel `command_output`, task `command-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandOutputPushFrame {
+    /// Frame mode: 'append' for pure tail chunks or 'replace' for full rolling screen snapshots (carriage-return rewrites, truncation, or terminal finish).
+    #[serde(rename = "kind")]
+    pub kind: String,
+    /// UTF-8 output chunk (for 'append') or full bounded terminal tail (for 'replace').
+    #[serde(rename = "text")]
+    pub text: String,
+    /// True when earlier lines were evicted to stay inside the WebSocket tail budget.
+    #[serde(rename = "truncated")]
+    pub truncated: bool,
+    /// True while the command is still running; false on the terminal finish replace frame.
+    #[serde(rename = "running")]
+    pub running: bool,
+}
+
+/// Orchestration graph run started (routes/orchestrations_ext/live_replay.rs + tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowStartPushFrame {
+    /// Optional human-readable orchestration definition name.
+    #[serde(
+        rename = "name",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<Option<String>>,
+    /// Number of nodes in the orchestration graph.
+    #[serde(rename = "nodes")]
+    pub nodes: i64,
+    /// Optional run-local sequence index stamped by live_replay.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional originating HTTP request correlation id.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Orchestration graph step entered during execution (tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepStartPushFrame {
+    /// Graph node identifier being entered.
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+    /// Optional role name for role nodes.
+    #[serde(rename = "role", default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Optional display name of the step.
+    #[serde(
+        rename = "name",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<Option<String>>,
+    /// Optional declared output symbol(s) emitted by the step.
+    #[serde(
+        rename = "emits",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub emits: Option<serde_json::Value>,
+    /// Optional execution/workspace isolation mode.
+    #[serde(
+        rename = "isolation",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub isolation: Option<Option<String>>,
+    /// Optional run-local sequence index stamped by live_replay.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional originating HTTP request correlation id.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Orchestration loop node entered an iteration (tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopIterationPushFrame {
+    /// Loop node identifier.
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+    /// One-based current loop iteration.
+    #[serde(rename = "iteration")]
+    pub iteration: i64,
+    /// Optional configured iteration cap when bounded.
+    #[serde(
+        rename = "max",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max: Option<Option<i64>>,
+    /// Optional run-local sequence index stamped by live_replay.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional originating HTTP request correlation id.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Orchestration parallel fanout/join node completed (tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FanoutCompletePushFrame {
+    /// Fanout/join node identifier.
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+    /// Parallel execution scope identifier.
+    #[serde(rename = "execution_id")]
+    pub execution_id: String,
+    /// Joined branch output preview.
+    #[serde(rename = "output")]
+    pub output: String,
+    /// Completion status (e.g. 'completed').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Optional run-local sequence index stamped by live_replay.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional originating HTTP request correlation id.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Orchestration graph run finished with a structured terminal outcome (tofu-orchestration/src/engine_runtime.rs). (push channel `orchestration`, task `run-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowCompletePushFrame {
+    /// Engine terminal status (e.g. 'completed', 'failed').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Count of role steps executed.
+    #[serde(rename = "agents_run")]
+    pub agents_run: i64,
+    /// Elapsed wall-clock seconds rounded to 0.1s.
+    #[serde(rename = "elapsed")]
+    pub elapsed: serde_json::Number,
+    /// True when the run succeeded.
+    #[serde(rename = "ok")]
+    pub ok: bool,
+    /// Terminal stop reason code.
+    #[serde(rename = "stop_reason")]
+    pub stop_reason: String,
+    /// Lifecycle terminal status ('done', 'error', 'aborted').
+    #[serde(rename = "lifecycle_status")]
+    pub lifecycle_status: String,
+    /// Terminal outcome category (e.g. 'success', 'failure').
+    #[serde(rename = "outcome_category")]
+    pub outcome_category: String,
+    /// Terminal finish reason.
+    #[serde(rename = "finish_reason")]
+    pub finish_reason: String,
+    /// Structured TerminalOutcome wire object.
+    #[serde(rename = "outcome")]
+    pub outcome: serde_json::Map<String, serde_json::Value>,
+    /// Optional run-local sequence index stamped by live_replay.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional originating HTTP request correlation id.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Terminal replay settlement frame emitted by live_replay::publish (routes/orchestrations_ext/live_replay.rs). On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'orchestration.terminal' is the unique ContractedPushFrame tag. (push channel `orchestration`, task `run-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrchestrationTerminalPushFrame {
+    /// Terminal lifecycle status ('done', 'error', or 'aborted').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Always false on settlement.
+    #[serde(rename = "workerActive")]
+    pub worker_active: bool,
+    /// Complete orchestration result payload.
+    #[serde(rename = "result")]
+    pub result: serde_json::Map<String, serde_json::Value>,
+    /// Optional run-local sequence index stamped by live_replay.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional originating HTTP request correlation id.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Per-scene render completion progress emitted during motion film generation (tofu-server/src/motion_film_owner.rs). (push channel `motion`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneDonePushFrame {
+    /// Completed motion film scene identifier.
+    #[serde(rename = "scene_id")]
+    pub scene_id: String,
+    /// Always true when the scene clip finished rendering.
+    #[serde(rename = "ok")]
+    pub ok: bool,
+}
+
+/// Rendered motion film or subtitle/scene revision artifact receipt emitted on settlement (tofu-server/src/motion_subtitles.rs). (push channel `motion`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinalPushFrame {
+    /// Relative path to the rendered video artifact (e.g. 'final.mp4').
+    #[serde(rename = "final_path")]
+    pub final_path: String,
+    /// Optional rendered video duration in seconds.
+    #[serde(rename = "duration", default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<serde_json::Number>,
+    /// Optional owning motion task id (initial film render).
+    #[serde(rename = "task_id", default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Optional rendered scene count or scene list.
+    #[serde(
+        rename = "scenes",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scenes: Option<serde_json::Value>,
+    /// Optional true flag when a subtitle or scene revision was applied.
+    #[serde(rename = "applied", default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<bool>,
+    /// Optional parent motion job id for subtitle revisions.
+    #[serde(rename = "edit_of", default, skip_serializing_if = "Option::is_none")]
+    pub edit_of: Option<String>,
+    /// Optional revised scene id for single-scene revisions.
+    #[serde(rename = "scene_id", default, skip_serializing_if = "Option::is_none")]
+    pub scene_id: Option<String>,
+    /// Optional revision operation name (e.g. 'set_subtitle_style').
+    #[serde(rename = "op", default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    /// Optional applied subtitle style override object.
+    #[serde(rename = "style", default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Optional published revision version number.
+    #[serde(rename = "version", default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    /// Optional task-local sequence index.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional originating HTTP request correlation id.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Terminal motion task settlement frame emitted by MotionSubtitles (tofu-server/src/motion_subtitles.rs). On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'motion.settled' is the unique ContractedPushFrame tag. (push channel `motion`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionSettledPushFrame {
+    /// Terminal motion task status ('done', 'error', or 'aborted').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Always false on settlement.
+    #[serde(rename = "workerActive")]
+    pub worker_active: bool,
+    /// Optional settled motion result payload when status is 'done'.
+    #[serde(
+        rename = "result",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub result: Option<Option<serde_json::Map<String, serde_json::Value>>>,
+    /// Optional structured error ({kind, message}) when status is 'error'.
+    #[serde(
+        rename = "error",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error: Option<Option<serde_json::Map<String, serde_json::Value>>>,
+    /// Optional task-local sequence index.
+    #[serde(rename = "seq", default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    /// Optional originating HTTP request correlation id.
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Progress update emitted for background paper pipeline tasks on channel 'paper' and its topic sub-channels (paper_translate, paper_report, paper_qa, paper_deepen, paper_video, paper_recommend; routes/paper_pipeline.rs). (push channel `paper`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressPushFrame {
+    /// Current paper pipeline stage label (e.g. 'running').
+    #[serde(rename = "stage")]
+    pub stage: String,
+    /// Fractional completion progress in [0.0, 1.0].
+    #[serde(rename = "progress")]
+    pub progress: serde_json::Number,
+}
+
+/// Terminal completion frame emitted by finish_paper_task (routes/paper_pipeline.rs) on channel 'paper' and its topic sub-channels. On the wire, 'type' equals 'status' ('done' | 'error' | 'aborted'); 'paper.settled' is the unique ContractedPushFrame tag. (push channel `paper`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaperSettledPushFrame {
+    /// Terminal paper task status ('done', 'error', or 'aborted').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Optional completion fraction (1.0 when status is 'done').
+    #[serde(rename = "progress", default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<serde_json::Number>,
+    /// Optional paper task result payload (content, text, model, paper_hash) when status is 'done'.
+    #[serde(rename = "result", default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Optional failure diagnostic string when status is 'error'.
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Live state and progress update emitted whenever a unified multimodal generation job advances through queued/submitting/rendering/downloading (routes/media_generations.rs). (push channel `media_generation`, task `generation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaGenerationUpdatedPushFrame {
+    /// Durable multimodal generation job identifier.
+    #[serde(rename = "generationId")]
+    pub generation_id: String,
+    /// Generation modality ('image', 'video', 'music', or 'speech').
+    #[serde(rename = "modality")]
+    pub modality: String,
+    /// Current persistent state-machine status.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Optional completion percentage in [0, 100].
+    #[serde(
+        rename = "progressPercent",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub progress_percent: Option<i64>,
+    /// Optional human-readable stage detail.
+    #[serde(
+        rename = "stageMessage",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stage_message: Option<String>,
+    /// Selected provider identifier.
+    #[serde(
+        rename = "providerId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_id: Option<String>,
+    /// Selected model identifier.
+    #[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Monotonic server update timestamp in milliseconds.
+    #[serde(rename = "updatedAtMs")]
+    pub updated_at_ms: i64,
+}
+
+/// Terminal completion frame emitted when a unified multimodal generation job reaches ready, failed, or cancelled (routes/media_generations.rs). (push channel `media_generation`, task `generation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaGenerationSettledPushFrame {
+    /// Durable multimodal generation job identifier.
+    #[serde(rename = "generationId")]
+    pub generation_id: String,
+    /// Generation modality ('image', 'video', 'music', or 'speech').
+    #[serde(rename = "modality")]
+    pub modality: String,
+    /// Terminal status ('ready', 'failed', or 'cancelled').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Optional list of persisted MediaAsset summaries when status is 'ready'.
+    #[serde(rename = "assets", default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Vec<serde_json::Value>>,
+    /// Optional settled cost in USD.
+    #[serde(
+        rename = "actualCostUsd",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub actual_cost_usd: Option<serde_json::Number>,
+    /// Optional failure diagnostic message when status is 'failed'.
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Optional machine-readable failure code.
+    #[serde(rename = "errorCode", default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Terminal timestamp in milliseconds.
+    #[serde(rename = "finishedAtMs")]
+    pub finished_at_ms: i64,
+}
+
 /// A declared owner-scoped push-hub frame, tagged by `type`.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8786,8 +10030,74 @@ pub enum ContractedPushFrame {
     ModelRoutingChanged(ModelRoutingChangedPushFrame),
     #[serde(rename = "devices.changed")]
     DevicesChanged(DevicesChangedPushFrame),
+    #[serde(rename = "attention.changed")]
+    AttentionChanged(AttentionChangedPushFrame),
     #[serde(rename = "codex.reset_offer.updated")]
     CodexResetOfferUpdated(CodexResetOfferUpdatedPushFrame),
     #[serde(rename = "office.fact")]
     OfficeFact(OfficeFactPushFrame),
+    #[serde(rename = "conversation.invalidated")]
+    ConversationInvalidated(ConversationInvalidatedPushFrame),
+    #[serde(rename = "swarm_autocontinue_started")]
+    SwarmAutocontinueStarted(SwarmAutocontinueStartedPushFrame),
+    #[serde(rename = "swarm_started")]
+    SwarmStarted(SwarmStartedPushFrame),
+    #[serde(rename = "swarm_complete")]
+    SwarmComplete(SwarmCompletePushFrame),
+    #[serde(rename = "summary_start")]
+    SummaryStart(SummaryStartPushFrame),
+    #[serde(rename = "summary_delta")]
+    SummaryDelta(SummaryDeltaPushFrame),
+    #[serde(rename = "summary_done")]
+    SummaryDone(SummaryDonePushFrame),
+    #[serde(rename = "summary_failed")]
+    SummaryFailed(SummaryFailedPushFrame),
+    #[serde(rename = "project_brain_changed")]
+    ProjectBrainChanged(ProjectBrainChangedPushFrame),
+    #[serde(rename = "path_overlap")]
+    PathOverlap(PathOverlapPushFrame),
+    #[serde(rename = "integration")]
+    Integration(IntegrationPushFrame),
+    #[serde(rename = "timer_changed")]
+    TimerChanged(TimerChangedPushFrame),
+    #[serde(rename = "running")]
+    Running(RunningPushFrame),
+    #[serde(rename = "done")]
+    Done(DonePushFrame),
+    #[serde(rename = "error")]
+    Error(ErrorPushFrame),
+    #[serde(rename = "aborted")]
+    Aborted(AbortedPushFrame),
+    #[serde(rename = "stage")]
+    Stage(StagePushFrame),
+    #[serde(rename = "update.done")]
+    UpdateDone(UpdateDonePushFrame),
+    #[serde(rename = "command_output")]
+    CommandOutput(CommandOutputPushFrame),
+    #[serde(rename = "flow_start")]
+    FlowStart(FlowStartPushFrame),
+    #[serde(rename = "step_start")]
+    StepStart(StepStartPushFrame),
+    #[serde(rename = "loop_iteration")]
+    LoopIteration(LoopIterationPushFrame),
+    #[serde(rename = "fanout_complete")]
+    FanoutComplete(FanoutCompletePushFrame),
+    #[serde(rename = "flow_complete")]
+    FlowComplete(FlowCompletePushFrame),
+    #[serde(rename = "orchestration.terminal")]
+    OrchestrationTerminal(OrchestrationTerminalPushFrame),
+    #[serde(rename = "scene_done")]
+    SceneDone(SceneDonePushFrame),
+    #[serde(rename = "final")]
+    Final(FinalPushFrame),
+    #[serde(rename = "motion.settled")]
+    MotionSettled(MotionSettledPushFrame),
+    #[serde(rename = "progress")]
+    Progress(ProgressPushFrame),
+    #[serde(rename = "paper.settled")]
+    PaperSettled(PaperSettledPushFrame),
+    #[serde(rename = "media_generation.updated")]
+    MediaGenerationUpdated(MediaGenerationUpdatedPushFrame),
+    #[serde(rename = "media_generation.settled")]
+    MediaGenerationSettled(MediaGenerationSettledPushFrame),
 }

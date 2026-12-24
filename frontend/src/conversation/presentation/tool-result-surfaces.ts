@@ -3,6 +3,7 @@
  * transport, second result copy or status inference. Dependencies: generated
  * contract; all raw fields remain on the authoritative Turn projection.
  */
+import { asRecordOrEmpty as record } from '../../core/value-guards';
 import { TOOL_RESULT_SURFACES } from './tool-result-surfaces.generated';
 
 type RecordValue = Readonly<Record<string, unknown>>;
@@ -10,11 +11,6 @@ export type ToolResultText = Readonly<{
   source: 'toolContent' | 'roundResult';
   text: string;
 }>;
-
-function record(value: unknown): RecordValue {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as RecordValue : {};
-}
 
 function serialized(value: unknown): string {
   if (typeof value === 'string') return value;

@@ -3,94 +3,29 @@
  * Entries: createThinkingDepthSlider, and effectiveThinkingDepth — the one rule
  * for the rung a turn submits. Dependencies: DOM, localization, commit port. */
 // Rolling-upgrade fallback only. Current backends supply the complete ladder.
-import type { ReasoningControls } from '../api/api-v1-model-routing.generated';
-export const THINKING_DEPTH_LEVELS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-export type ThinkingDepth = string;
-export const THINKING_DEPTH_LABELS: Record<string, string> = { default: 'Default', off: 'Off', enabled: 'On', lowest: 'Lowest', low: 'Low', medium: 'Med', high: 'High', xhigh: 'xHigh', max: 'Max', ultra: 'Ultra' };
-export type ReasoningControl = ReasoningControls;
-export interface DepthOptions { levels: readonly ThinkingDepth[]; visible?: boolean; defaultDepth?: string | null; available?: boolean; notice?: string; restoration?: ReasoningControls['restoration'] }
-/** Server facts only: confirmed identity uses exact Creator + Model + Provider;
- * pending identity uses exact Provider + Offering. Undefined means old backend. */
-export function projectReasoningControl(rows: readonly ReasoningControl[] | undefined,
-  ref: { creator_id?: string; model_id?: string; provider_id?: string; offering_id?: string } | null | undefined,
-  providerId: string = '', displayedModelId: string = ''): DepthOptions | undefined {
-  if (rows === undefined) return undefined;
-  const matches = rows.filter(row => ref?.offering_id
-    ? row.provider_id === ref.provider_id && row.offering_id === ref.offering_id
-    : !!ref?.creator_id && !!ref.model_id && row.creator_id === ref.creator_id
-      && row.model_id === ref.model_id && row.provider_id === providerId && !row.offering_id);
-  let row = matches.length === 1 ? matches[0] : undefined;
-  /* The composer can paint a model with no confirmed v2 ref (a provisional
-   * server default, or a conversation that never stored modelRef). The
-   * displayed model id IS the intent, so resolve it to its unique confirmed
-   * identity instead of reporting the route as unconfigured. Only a unique
-   * model_id resolves: model ids are unique across creators in the v2
-   * picker, and an ambiguous id must not silently bind one creator. */
-  if (!row && !ref?.offering_id && !ref?.model_id && displayedModelId) {
-    const byModel = rows.filter(candidate => candidate.model_id === displayedModelId
-      && candidate.creator_id && candidate.provider_id === providerId && !candidate.offering_id);
-    row = byModel.length === 1 ? byModel[0] : undefined;
-  }
-  /* A persisted provider pin may outlive the provider (renamed/removed). The
-   * exact key then matches nothing and the composer would report the route as
-   * unconfigured. Fall back to the model-level auto row, which the compiler
-   * always emits for an installed model. */
-  if (!row && !ref?.offering_id && providerId && !!ref?.creator_id && !!ref.model_id) {
-    const automatic = rows.filter(candidate => candidate.creator_id === ref.creator_id
-      && candidate.model_id === ref.model_id && !candidate.provider_id && !candidate.offering_id);
-    row = automatic.length === 1 ? automatic[0] : undefined;
-  }
-  const levels = row?.support === 'supported'
-    ? row.depths.filter(depth => depth !== 'off' || row.can_disable === true) : [];
-  const notice = row?.availability === 'no_route' ? 'mobile.depthNoRoute'
-    : !row || row.support === 'unknown' ? 'mobile.depthUnconfigured'
-    : row.support === 'supported' && levels.every(d => d === 'default') ? 'mobile.depthNoCommon'
-    : levels.filter(d => d !== 'default').length === 1 ? 'mobile.depthFixed' : '';
-  return { levels: [...new Set<ThinkingDepth>(['default', ...levels])],
-    /* Visible when a route was resolved — by exact ref, or by the unique
-     * model-id fallback above (a resolved row proves the displayed model is
-     * a known identity, so its controls should show). */
-    visible: row?.support !== 'unsupported' && !!(ref?.model_id || ref?.offering_id || row),
-    restoration: row?.restoration, defaultDepth: row?.default_depth, available: row?.support === 'supported' && row.availability !== 'no_route', notice };
-}
-export function displayThinkingDepth(depth: string | null | undefined): ThinkingDepth {
-  if (depth === 'ultra') return 'ultra';
-  return (THINKING_DEPTH_LEVELS as readonly string[]).includes(depth as string) ? depth as ThinkingDepth : 'medium';
-}
-/* A stored depth the current ladder cannot select stays committed verbatim
- * (persistence is gesture-only), but the slider paints the server's mapped
- * replacement rung instead of manufacturing an unusable flagged one. The
- * replacement was clamped against the final route intersection, so the
- * painted position is exactly what the wire would execute. */
-function restoredDepth(depth: string, selectable: readonly string[], restoration: DepthOptions['restoration'] | undefined): string {
-  if (depth === 'default' || selectable.includes(depth)) return depth;
-  const replacement = restoration?.replacements?.[depth] ?? restoration?.fallback;
-  return replacement && selectable.includes(replacement) ? replacement : depth;
-}
-/* Slider positions are native rungs; 'default' remains the only position when
- * the route declares no native rung at all. */
-function selectableLevels(levels: readonly string[]): readonly string[] {
-  const native = levels.filter(depth => depth !== 'default');
-  return native.length ? native : ['default'];
-}
-/* The rung painted for a saved depth: a saved 'default' sits on the declared
- * default rung and stays the provider default only when no declared default
- * is selectable; an unavailable saved depth parks on its replacement. */
-function paintedRung(depth: string, selectable: readonly string[],
-  defaultDepth: string | null | undefined, restoration: DepthOptions['restoration'] | undefined): string {
-  if (depth === 'default') return defaultDepth && selectable.includes(defaultDepth) ? defaultDepth : 'default';
-  return restoredDepth(depth, selectable, restoration);
-}
-/** The depth a turn submits for a saved depth: exactly the rung the slider
- * paints for it on this route (`capable` is what `sync` receives), so the wire
- * never carries the follow-the-model token while a concrete rung is shown.
- * Unknown capabilities and unmapped tokens pass through verbatim. */
-export function effectiveThinkingDepth(depth: string | null | undefined,
-  capable: boolean | DepthOptions): string | null | undefined {
-  if (typeof capable === 'boolean') return capable ? displayThinkingDepth(depth) : depth;
-  return paintedRung(depth || 'default', selectableLevels([...new Set(capable.levels)]),
-    capable.defaultDepth, capable.restoration);
-}
+import {
+  THINKING_DEPTH_LEVELS,
+  THINKING_DEPTH_LABELS,
+  projectReasoningControl,
+  displayThinkingDepth,
+  effectiveThinkingDepth,
+  paintedRung,
+  restoredDepth,
+  selectableLevels,
+  type ThinkingDepth,
+  type ReasoningControl,
+  type DepthOptions,
+} from './thinking-depth-policy';
+export {
+  THINKING_DEPTH_LEVELS,
+  THINKING_DEPTH_LABELS,
+  projectReasoningControl,
+  displayThinkingDepth,
+  effectiveThinkingDepth,
+  type ThinkingDepth,
+  type ReasoningControl,
+  type DepthOptions,
+};
 export function createThinkingDepthSlider(ports: {
   document: Document;
   translate: (key: string) => string;
@@ -107,6 +42,8 @@ export function createThinkingDepthSlider(ports: {
     paintedRung(committed, selectable, defaultDepth, restoration)));
   let position = 2;
   let enabled = false;
+  let canPersist = false;
+  let persistent = false;
   let drag: {
     input: HTMLInputElement; pointerId: number; cancelled: boolean;
     left: number; span: number; grabOffset: number; coordinateDriven: boolean;
@@ -121,18 +58,20 @@ export function createThinkingDepthSlider(ports: {
   function paint(value: number, source?: HTMLInputElement) {
     position = clamp(value);
     const depth = depthAt(position);
-    const restored = restoredDepth(committed, selectable, restoration);
-    const parked = !drag && restored !== committed && depth === restored;
-    const displayDepth = parked ? committed
-      : !drag && position === committedIndex()
-        && paintedRung(committed, selectable, defaultDepth, restoration) === 'default' ? 'default' : depth;
-    /* The parked thumb still marks the saved intent as unavailable, even
-     * though its painted rung is selectable — the rung is the mapped
-     * replacement, not the stored choice. */
-    const available = !parked && selectable.includes(depth);
+    const resolved = paintedRung(committed, selectable, defaultDepth, restoration);
+    const mapped = !drag && committed !== 'default' && !selectable.includes(committed)
+      && selectable.includes(resolved) && depth === resolved;
+    const displayDepth = mapped ? resolved
+      : !drag && position === committedIndex() && resolved === 'default' ? 'default' : depth;
+    /* When the server restoration table maps a cross-model depth (e.g. Max →
+     * xHigh on Gemini 4 Neon) onto a concrete selectable rung of this route,
+     * show that active executable rung honestly as available instead of
+     * flagging it "Unavailable", while still keeping `committed` intact so
+     * switching back to a wider ladder restores the original preference. */
+    const available = mapped || selectable.includes(depth);
     // The declared default is a marked rung, not a separate choice.
     const defaultIndex = defaultDepth && selectable.includes(defaultDepth) ? levels.indexOf(defaultDepth) : -1;
-    const marker = available && depth === defaultDepth && defaultIndex >= 0
+    const marker = available && displayDepth === defaultDepth && defaultIndex >= 0
       ? ` · ${ports.translate('mobile.default')}` : '';
     const display = (THINKING_DEPTH_LABELS[displayDepth] || displayDepth) + marker;
     const label = (THINKING_DEPTH_LABELS[displayDepth] ? ports.translate(`mobile.${displayDepth}`) : displayDepth)
@@ -140,6 +79,23 @@ export function createThinkingDepthSlider(ports: {
     for (const control of controls()) {
       const input = control.querySelector<HTMLInputElement>('input[type="range"]');
       if (!input) continue;
+      let toggle = control.querySelector<HTMLButtonElement>('[data-depth-persistent]');
+      if (canPersist && !toggle) {
+        toggle = ports.document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'depth-persistent';
+        toggle.dataset.depthPersistent = '';
+        toggle.append(ports.document.createElement('span'), ports.document.createElement('small'));
+        control.append(toggle);
+      }
+      if (toggle) {
+        toggle.hidden = !canPersist;
+        toggle.setAttribute('aria-pressed', String(persistent));
+        const title = ports.translate('mobile.persistent');
+        const hint = ports.translate('mobile.persistentHint');
+        if (toggle.firstElementChild?.textContent !== title) toggle.firstElementChild!.textContent = title;
+        if (toggle.lastElementChild?.textContent !== hint) toggle.lastElementChild!.textContent = hint;
+      }
       const valueEl = control.querySelector<HTMLElement>('[data-depth-value]');
       let note = control.querySelector<HTMLElement>('[data-depth-notice]');
       if (!note) {
@@ -160,7 +116,7 @@ export function createThinkingDepthSlider(ports: {
         }
         Array.from(dots.children).forEach((dot, index) => dot.toggleAttribute('data-default', index === defaultIndex));
       }
-      const visibleValue = available ? display : `${display} — ${ports.translate('mobile.depthUnavailable')}`;
+      const visibleValue = persistent ? THINKING_DEPTH_LABELS.persistent : available ? display : `${display} — ${ports.translate('mobile.depthUnavailable')}`;
       if (valueEl && valueEl.textContent !== visibleValue) valueEl.textContent = visibleValue;
       input.max = String(Math.max(0, levels.length - 1));
       control.dataset.depthAvailable = String(available);
@@ -169,7 +125,7 @@ export function createThinkingDepthSlider(ports: {
       // Fractional pointer position drives the native thumb, fill and the
       // rounded effort label together; native input events keep their value.
       if (input !== source && input.value !== String(position)) input.value = String(position);
-      if (input.disabled === enabled) input.disabled = !enabled;
+      input.disabled = persistent || !enabled;
       if (input.getAttribute('aria-valuetext') !== label) input.setAttribute('aria-valuetext', label);
       control.style.setProperty('--depth-fraction', String(position / maxIndex()));
     }
@@ -183,7 +139,7 @@ export function createThinkingDepthSlider(ports: {
   }
   function begin(event: PointerEvent) {
     const input = target(event);
-    if (!input || !enabled || event.button !== 0 || event.isPrimary === false) return;
+    if (!input || persistent || !enabled || event.button !== 0 || event.isPrimary === false) return;
     if (drag && !drag.cancelled) return;
 
     input.focus({ preventScroll: true });
@@ -220,7 +176,7 @@ export function createThinkingDepthSlider(ports: {
   }
   function preview(event: Event) {
     const input = target(event);
-    if (!input || !enabled) return;
+    if (!input || persistent || !enabled) return;
     if (dragging(event) && drag?.coordinateDriven) {
       // Touch engines may also emit a native input after pointermove. Keep
       // the captured position authoritative for both native thumb and fill.
@@ -244,7 +200,7 @@ export function createThinkingDepthSlider(ports: {
     const value = active && !cancelled && input === active.input ? position : Number(input.value);
     drag = null;
     if (active) releaseCapture(active.input, active.pointerId);
-    if (cancelled || !enabled) { paint(committedIndex()); return; }
+    if (cancelled || persistent || !enabled) { paint(committedIndex()); return; }
     const depth = depthAt(value);
     if (!selectable.includes(depth) || depth === committed) { paint(committedIndex()); return; }
     committed = depth;
@@ -288,6 +244,13 @@ export function createThinkingDepthSlider(ports: {
       restore();
     }
   }
+  function togglePersistent(event: MouseEvent) {
+    if (!canPersist || !(event.target as Element)?.closest?.('[data-depth-persistent]')) return;
+    persistent = !persistent;
+    restore();
+    ports.commit(persistent ? 'persistent' : committed);
+  }
+  ports.document.addEventListener('click', togglePersistent);
   ports.document.defaultView?.addEventListener('tofu:language-change', localize);
   ports.document.defaultView?.addEventListener('blur', cancel);
   ports.document.addEventListener('pointerdown', begin);
@@ -304,17 +267,26 @@ export function createThinkingDepthSlider(ports: {
   return {
     sync(depth: string | null | undefined, capable: boolean | DepthOptions) {
       const legacy = typeof capable === 'boolean';
-      const nextCommitted = legacy ? displayThinkingDepth(depth) : depth || 'default';
+      const nextCanPersist = !legacy && capable.persistent === true;
+      const nextPersistent = nextCanPersist && depth === 'persistent';
+      // Keep the prior fixed choice only for a live toggle on the same ladder.
+      // Reloading a saved Persistent turn uses the route default on switch-off.
+      const unchangedMode = persistent === nextPersistent && canPersist === nextCanPersist;
       defaultDepth = legacy ? undefined : capable.defaultDepth;
       notice = legacy ? '' : capable.notice ?? '';
       const offered = legacy ? THINKING_DEPTH_LEVELS : [...new Set(capable.levels)];
       const nextSelectable = selectableLevels(offered);
+      const sameLadder = selectable.length === nextSelectable.length
+        && selectable.every((value, index) => value === nextSelectable[index]);
+      const nextCommitted = depth === 'persistent'
+        ? nextPersistent && persistent && sameLadder ? committed : 'default'
+        : legacy ? displayThinkingDepth(depth) : depth || 'default';
+      canPersist = nextCanPersist;
+      persistent = nextPersistent;
       const nextEnabled = legacy ? capable : capable.available !== false && nextSelectable.length > 1;
       // Background toolbar refreshes often re-project identical state. They
       // must not cancel pointer capture or snap an in-progress gesture back.
-      const unchanged = committed === nextCommitted && enabled === nextEnabled
-        && selectable.length === nextSelectable.length
-        && selectable.every((value, index) => value === nextSelectable[index]);
+      const unchanged = unchangedMode && sameLadder && committed === nextCommitted && enabled === nextEnabled;
       if (unchanged && drag && !drag.cancelled) return;
       if (drag) drag.cancelled = true;
       releaseCapture(drag?.input ?? null, drag?.pointerId ?? -1);
@@ -329,14 +301,16 @@ export function createThinkingDepthSlider(ports: {
       // represent it.
       committed = nextCommitted;
       restoration = legacy ? undefined : capable.restoration;
+      const resolved = paintedRung(committed, selectable, defaultDepth, restoration);
+      const hasMappedRung = committed !== 'default' && !selectable.includes(committed) && selectable.includes(resolved);
       /* levels drive the native range's indices. The native ladder excludes
        * the non-positional 'default' intent (it paints on the declared
-       * default rung), so a parked replacement's index aligns with the
+       * default rung), so a mapped replacement's index aligns with the
        * physical thumb. */
       levels = committed === 'default' || selectable.includes(committed)
-        || restoredDepth(committed, selectable, restoration) !== committed
+        || hasMappedRung
         ? selectable : [...selectable, committed];
-      const unavailable = !selectable.includes(committed);
+      const unavailable = committed !== 'default' && !selectable.includes(committed) && !hasMappedRung;
       const visible = legacy ? capable : capable.visible !== false || unavailable;
       enabled = nextEnabled;
       for (const id of ['thinkingDepthSection', 'mobileDepthSection']) {
@@ -351,6 +325,7 @@ export function createThinkingDepthSlider(ports: {
       paint(committedIndex());
       ports.document.defaultView?.removeEventListener('tofu:language-change', localize);
       ports.document.defaultView?.removeEventListener('blur', cancel);
+      ports.document.removeEventListener('click', togglePersistent);
       ports.document.removeEventListener('pointerdown', begin);
 
       ports.document.removeEventListener('pointermove', move);

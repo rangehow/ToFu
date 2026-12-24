@@ -5,6 +5,8 @@
  * (features/project/workspace-rail); they read, create and delete server
  * directories and stage roots but never bind an active project. Delete this
  * retained-runtime seam when sidebar composition becomes typed. */
+import '../../styles/application/31-folder-settings.css';
+import { errorMessage } from '../../api/errors';
 import { createButton, createDialog, createField, createIconButton, setFieldError } from '../../ui';
 import { createProjectBrowseCoordinator } from '../../core/project-browse-coordinator';
 import { createFolderBrowser } from '../../features/project/folder-browser';
@@ -53,9 +55,6 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', tex
   el.className = className;
   el.textContent = text;
   return el;
-}
-function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message ? error.message : fallback;
 }
 function requireAcknowledgement(result: unknown, message: string): void {
   if (result == null || result === false) throw new Error(message);
@@ -340,13 +339,13 @@ export function openFolderSettings(ports: FolderSettingsPorts, initial?: FolderS
     footer.querySelectorAll<HTMLButtonElement>('button').forEach(button => { if (button !== cancel) button.disabled = true; });
     form.setAttribute('aria-busy', 'true');
     save.textContent = t('folder.settings.saving');
-    // A directory delete in flight may still restore a root it unstaged.
-    if (browser.busy()) await browser.settled();
-    if (disposed) return;
-    const values: FolderSettingsValues = { name, color: (colorField.control as HTMLSelectElement).value,
-      projectPaths: [...paths], readOnlyPaths: paths.filter(path => readOnly.has(path)),
-      ...(initial ? { expectedRevision } : {}) };
     try {
+      // A directory delete in flight may still restore a root it unstaged.
+      if (browser.busy()) await browser.settled();
+      if (disposed) return;
+      const values: FolderSettingsValues = { name, color: (colorField.control as HTMLSelectElement).value,
+        projectPaths: [...paths], readOnlyPaths: paths.filter(path => readOnly.has(path)),
+        ...(initial ? { expectedRevision } : {}) };
       const result = initial ? await ports.update(initial.id, values) : await ports.create(values);
       requireAcknowledgement(result, t('folder.settings.saveFailed'));
       if (!disposed) { ports.onSaved?.(result); dispose(); }

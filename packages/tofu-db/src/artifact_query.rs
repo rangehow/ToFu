@@ -140,11 +140,11 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
     let object = v.as_object().ok_or_else(fail)?;
     let fields = CONTRACT["manifestRequired"]
         .as_array()
-        .expect("required manifest fields");
+        .ok_or_else(|| invalid_data("Invalid tool-result query contract"))?;
     if object.len() != fields.len()
         || fields
             .iter()
-            .any(|key| !object.contains_key(key.as_str().unwrap()))
+            .any(|key| key.as_str().is_none_or(|k| !object.contains_key(k)))
     {
         return Err(fail());
     }
@@ -154,7 +154,7 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
     }
     if !CONTRACT["executionStatuses"]
         .as_array()
-        .unwrap()
+        .ok_or_else(|| invalid_data("Invalid tool-result query contract"))?
         .contains(&v["executionStatus"])
     {
         return Err(fail());
@@ -192,7 +192,7 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
             }
             if !CONTRACT["manifestOptionalPartFields"]
                 .as_array()
-                .unwrap()
+                .ok_or_else(|| invalid_data("Invalid tool-result query contract"))?
                 .contains(&json!(k))
             {
                 return Err(fail());
@@ -214,20 +214,31 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
                 return Err(fail());
             }
         }
-        match part["kind"].as_str().unwrap() {
+        match part.get("kind").and_then(Value::as_str).ok_or_else(fail)? {
             "json" => {
-                serde_json::from_str::<Value>(part["text"].as_str().unwrap())
-                    .map_err(|_| fail())?;
+                let text = part.get("text").and_then(Value::as_str).ok_or_else(fail)?;
+                serde_json::from_str::<Value>(text).map_err(|_| fail())?;
             }
             "artifact" => {
-                parse_artifact_ref(part["artifactRef"].as_str().unwrap())?;
+                let artifact_ref = part
+                    .get("artifactRef")
+                    .and_then(Value::as_str)
+                    .ok_or_else(fail)?;
+                parse_artifact_ref(artifact_ref)?;
             }
             "media" => {
-                let reference = part["reference"].as_str().unwrap();
+                let reference = part
+                    .get("reference")
+                    .and_then(Value::as_str)
+                    .ok_or_else(fail)?;
+                let mime_type = part
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .ok_or_else(fail)?;
                 if (reference.is_empty()
                     && part.get("status").and_then(Value::as_str) != Some("unavailable"))
                     || reference.chars().count() > 2048
-                    || part["mimeType"].as_str().unwrap().chars().count() > 128
+                    || mime_type.chars().count() > 128
                 {
                     return Err(fail());
                 }
@@ -244,12 +255,19 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
         {
             return Err(fail());
         }
-        if child["name"].as_str().unwrap().chars().count() > 200
-            || child["callId"].as_str().unwrap().chars().count() > 200
-        {
+        let name = child.get("name").and_then(Value::as_str).ok_or_else(fail)?;
+        let call_id = child
+            .get("callId")
+            .and_then(Value::as_str)
+            .ok_or_else(fail)?;
+        let artifact_ref = child
+            .get("artifactRef")
+            .and_then(Value::as_str)
+            .ok_or_else(fail)?;
+        if name.chars().count() > 200 || call_id.chars().count() > 200 {
             return Err(fail());
         }
-        parse_artifact_ref(child["artifactRef"].as_str().unwrap())?;
+        parse_artifact_ref(artifact_ref)?;
     }
     Ok(v)
 }
@@ -265,26 +283,25 @@ struct Position {
     expiry: u64,
     partial: bool,
 }
-fn position_bytes(position: &Position) -> Vec<u8> {
+fn position_bytes(position: &Position) -> io::Result<Vec<u8>> {
+    let contract_err = || invalid_data("Invalid tool-result query contract");
     let policy = &CONTRACT["cursor"]["positionEncoding"];
+    let byte_offset_flag = policy["byteOffsetFlag"].as_u64().ok_or_else(contract_err)?;
+    let partial_flag = policy["partialFlag"].as_u64().ok_or_else(contract_err)?;
     let mut values = vec![
-        policy["byteOffsetFlag"].as_u64().unwrap()
-            | if position.partial {
-                policy["partialFlag"].as_u64().unwrap()
-            } else {
-                0
-            },
+        byte_offset_flag | if position.partial { partial_flag } else { 0 },
         position.r.len() as u64,
     ];
     values.extend(position.r.iter().map(|n| *n as u64));
-    for field in policy["fields"].as_array().unwrap() {
-        values.push(match field.as_str().unwrap() {
+    let fields = policy["fields"].as_array().ok_or_else(contract_err)?;
+    for field in fields {
+        values.push(match field.as_str().ok_or_else(contract_err)? {
             "p" => position.p as u64,
             "b" => position.b as u64,
             "o" => position.o as u64,
             "skip" => position.skip as u64,
             "expiry" => position.expiry,
-            _ => unreachable!("declared position field"),
+            _ => return Err(contract_err()),
         });
     }
     let mut bytes = Vec::with_capacity(values.len());
@@ -295,11 +312,12 @@ fn position_bytes(position: &Position) -> Vec<u8> {
         }
         bytes.push(value as u8);
     }
-    bytes
+    Ok(bytes)
 }
 
 fn position_from_bytes(bytes: &[u8]) -> io::Result<Position> {
     let fail = || query_failure("invalid_cursor", "Invalid continuation cursor");
+    let contract_err = || invalid_data("Invalid tool-result query contract");
     let mut offset = 0;
     let mut integer = || -> io::Result<u64> {
         let mut value = 0;
@@ -317,8 +335,8 @@ fn position_from_bytes(bytes: &[u8]) -> io::Result<Position> {
         Err(fail())
     };
     let policy = &CONTRACT["cursor"]["positionEncoding"];
-    let partial = policy["partialFlag"].as_u64().unwrap();
-    let byte_offset = policy["byteOffsetFlag"].as_u64().unwrap();
+    let partial = policy["partialFlag"].as_u64().ok_or_else(contract_err)?;
+    let byte_offset = policy["byteOffsetFlag"].as_u64().ok_or_else(contract_err)?;
     let flags = integer()?;
     let count = usize::try_from(integer()?).map_err(|_| fail())?;
     if flags & !(partial | byte_offset) != 0
@@ -336,19 +354,20 @@ fn position_from_bytes(bytes: &[u8]) -> io::Result<Position> {
             .r
             .push(usize::try_from(integer()?).map_err(|_| fail())?);
     }
-    for field in policy["fields"].as_array().unwrap() {
+    let fields = policy["fields"].as_array().ok_or_else(contract_err)?;
+    for field in fields {
         let value = integer()?;
         if field == "expiry" {
             position.expiry = value;
             continue;
         }
         let value = usize::try_from(value).map_err(|_| fail())?;
-        match field.as_str().unwrap() {
+        match field.as_str().ok_or_else(contract_err)? {
             "p" => position.p = value,
             "b" => position.b = value,
             "o" => position.o = value,
             "skip" => position.skip = value,
-            _ => unreachable!("declared position field"),
+            _ => return Err(contract_err()),
         }
     }
     if offset != bytes.len() {
@@ -377,7 +396,7 @@ fn scoped_mac(
     Ok(mac)
 }
 fn sign(key: &[u8], binding: &Value, position: &Position) -> io::Result<String> {
-    let bytes = position_bytes(position);
+    let bytes = position_bytes(position)?;
     let signature = scoped_mac(key, binding, &bytes, false)?
         .finalize()
         .into_bytes();
@@ -448,13 +467,7 @@ fn decode(
                 position_from_bytes(&bytes)?
             }
         } else if Some(prefix) == CONTRACT["cursor"]["legacyPrefix"].as_str() {
-            if signature.len() != 64 || !signature.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(fail());
-            }
-            let signature: Vec<u8> = (0..64)
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&signature[i..i + 2], 16).map_err(|_| fail()))
-                .collect::<io::Result<_>>()?;
+            let signature: [u8; 32] = hex::FromHex::from_hex(signature).map_err(|_| fail())?;
             let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| fail())?;
             mac.update(&bytes);
             mac.verify_slice(&signature).map_err(|_| fail())?;
@@ -497,6 +510,14 @@ struct Resolved {
     path: Vec<Value>,
     frames: Vec<usize>,
 }
+/// One open sequential blob reader plus its current decoded chunk —
+/// raw scans consume documents front-to-back, so each chunk decodes once.
+struct ChunkWindow<'a> {
+    reader: crate::blob::BlobReader<'a>,
+    buffer: std::sync::Arc<Vec<u8>>,
+    start: u64,
+}
+
 struct Walker<'a> {
     database: &'a AuthorityDatabase,
     transaction: &'a mut AuthorityTransaction,
@@ -504,6 +525,11 @@ struct Walker<'a> {
     root: &'a str,
     state: Position,
     cache: HashMap<String, Option<Node>>,
+    /// Open blob readers by manifest id: a multi-piece raw scan reuses one
+    /// verified manifest open and one decoded chunk at a time instead of
+    /// paying manifest read+verify and whole-chunk decode per 64 KiB piece
+    /// (the shared decode cache may hold nothing onlean hosts).
+    readers: HashMap<[u8; 32], ChunkWindow<'a>>,
     scanned: usize,
     nodes: usize,
     issues: Vec<Value>,
@@ -607,8 +633,14 @@ impl Walker<'_> {
                     self.issue(&path, key);
                 }
             }
-            let parts = manifest["parts"].as_array().unwrap();
-            let children = manifest["children"].as_array().unwrap();
+            let parts = manifest
+                .get("parts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_data("Invalid result manifest"))?;
+            let children = manifest
+                .get("children")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_data("Invalid result manifest"))?;
             if self.state.r.len() <= depth {
                 self.state.r.push(0);
             }
@@ -638,11 +670,19 @@ impl Walker<'_> {
                         frames,
                     });
                 }
-                reference = parts[index]["artifactRef"].as_str().unwrap().to_owned();
+                reference = parts[index]
+                    .get("artifactRef")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_data("Invalid result manifest"))?
+                    .to_owned();
             } else {
                 let child = &children[index - parts.len()];
                 path.push(json!({"name":child["name"], "callId":child["callId"]}));
-                reference = child["artifactRef"].as_str().unwrap().to_owned();
+                reference = child
+                    .get("artifactRef")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_data("Invalid result manifest"))?
+                    .to_owned();
             }
             depth += 1;
         }
@@ -652,7 +692,9 @@ impl Walker<'_> {
         self.state.b = 0;
         while let Some(size) = frames.pop() {
             self.state.r.truncate(frames.len() + 1);
-            let last = self.state.r.last_mut().unwrap();
+            let Some(last) = self.state.r.last_mut() else {
+                break;
+            };
             *last += 1;
             if *last < size {
                 return false;
@@ -661,7 +703,7 @@ impl Walker<'_> {
         self.state.r.clear();
         true
     }
-    fn raw_window(&self, document: &ToolResultDocument) -> io::Result<(String, bool)> {
+    fn raw_window(&mut self, document: &ToolResultDocument) -> io::Result<(String, bool)> {
         let offset = self.state.b as u64;
         if offset > document.size_bytes {
             return Err(query_failure(
@@ -669,14 +711,52 @@ impl Walker<'_> {
                 "Continuation segment unavailable",
             ));
         }
-        let reader = self.database.blob_reader(
-            self.transaction.tenant_id(),
-            self.transaction.owner_user_id(),
-            document.content.into(),
-        )?;
-        let bytes =
-            reader.read_range(offset, (document.size_bytes - offset).min(65536) as usize)?;
-        let length = match std::str::from_utf8(&bytes) {
+        if !self
+            .readers
+            .contains_key(&document.content.manifest_block_id)
+        {
+            let reader = self.database.blob_reader(
+                self.transaction.tenant_id(),
+                self.transaction.owner_user_id(),
+                document.content.into(),
+            )?;
+            self.readers.insert(
+                document.content.manifest_block_id,
+                ChunkWindow {
+                    reader,
+                    buffer: std::sync::Arc::new(Vec::new()),
+                    start: 0,
+                },
+            );
+        }
+        let window = self
+            .readers
+            .get_mut(&document.content.manifest_block_id)
+            .expect("reader inserted above");
+        if offset < window.start {
+            // Backward seek (new segment or resumed cursor): reopen and
+            // stream forward from the first chunk.
+            window.reader = self.database.blob_reader(
+                self.transaction.tenant_id(),
+                self.transaction.owner_user_id(),
+                document.content.into(),
+            )?;
+            window.buffer = std::sync::Arc::new(Vec::new());
+            window.start = 0;
+        }
+        while offset >= window.start + window.buffer.len() as u64 {
+            match window.reader.next_chunk()? {
+                Some(chunk) => {
+                    window.start += window.buffer.len() as u64;
+                    window.buffer = std::sync::Arc::new(chunk);
+                }
+                None => break,
+            }
+        }
+        let inner = (offset - window.start) as usize;
+        let take = (window.buffer.len() - inner).min(65536);
+        let bytes = &window.buffer[inner..inner + take];
+        let length = match std::str::from_utf8(bytes) {
             Ok(_) => bytes.len(),
             Err(error)
                 if error.error_len().is_none()
@@ -686,10 +766,64 @@ impl Walker<'_> {
             }
             Err(_) => return Err(invalid_data("Tool-result content is not UTF-8")),
         };
+        let chunk = std::str::from_utf8(&bytes[..length])
+            .map_err(|_| invalid_data("Tool-result content is not UTF-8"))?;
         Ok((
-            std::str::from_utf8(&bytes[..length]).unwrap().to_owned(),
+            chunk.to_owned(),
             offset + length as u64 == document.size_bytes,
         ))
+    }
+    /// Seek a raw document to the first char boundary at or after
+    /// `state.b + state.skip` without decoding the skipped span: the
+    /// shared decode cache may hold nothing on lean hosts, so streaming
+    /// skipped megabytes piece-by-piece re-decodes every 1 MiB chunk and
+    /// exhausts the scan deadline before reaching the requested tail.
+    /// `state.p` is left at its segment-relative value (raw resume keys
+    /// on byte offsets `b`/`o`; `advance` resets `p` per segment).
+    fn seek_raw_skip(&mut self, document: &ToolResultDocument) -> io::Result<()> {
+        let target = (self.state.b + self.state.skip).min(document.size_bytes as usize);
+        if target == self.state.b {
+            self.state.skip = 0;
+            return Ok(());
+        }
+        if !self
+            .readers
+            .contains_key(&document.content.manifest_block_id)
+        {
+            let reader = self.database.blob_reader(
+                self.transaction.tenant_id(),
+                self.transaction.owner_user_id(),
+                document.content.into(),
+            )?;
+            self.readers.insert(
+                document.content.manifest_block_id,
+                ChunkWindow {
+                    reader,
+                    buffer: std::sync::Arc::new(Vec::new()),
+                    start: 0,
+                },
+            );
+        }
+        let window = self
+            .readers
+            .get_mut(&document.content.manifest_block_id)
+            .expect("reader inserted above");
+        let remaining = (document.size_bytes - target as u64) as usize;
+        let mut boundary = target;
+        if remaining > 0 {
+            let probe = window
+                .reader
+                .read_range(target as u64, remaining.min(65536))?;
+            let trim = probe
+                .iter()
+                .position(|byte| byte & 0xC0 != 0x80)
+                .unwrap_or(probe.len());
+            boundary += trim;
+        }
+        self.state.b = boundary;
+        self.state.o = boundary;
+        self.state.skip = 0;
+        Ok(())
     }
     fn budget_exhausted(&self) -> bool {
         self.nodes >= bound("scanNodes")
@@ -777,12 +911,15 @@ pub(crate) fn run(
         root,
         state: initial.clone(),
         cache: HashMap::new(),
+        readers: HashMap::new(),
         scanned: 0,
         nodes: 0,
         issues: Vec::new(),
         deadline: Instant::now() + Duration::from_secs(bound("scanSeconds") as u64),
     };
-    let first = walker.load(root)?.unwrap();
+    let first = walker.load(root)?.ok_or_else(|| {
+        query_failure("continuation_unavailable", "Continuation root unavailable")
+    })?;
     let mut result = json!({"artifactRef":root});
     if let Some(manifest) = first.manifest {
         for key in [
@@ -820,6 +957,9 @@ pub(crate) fn run(
             }
             Segment::Raw(document) => {
                 if selector.is_empty() {
+                    if walker.state.skip > 0 {
+                        walker.seek_raw_skip(&document)?;
+                    }
                     walker.raw_window(&document)?
                 } else {
                     let bytes = materialize_blob(
@@ -841,7 +981,10 @@ pub(crate) fn run(
             }
             Segment::Part(manifest, index) => {
                 let part = &manifest["parts"][index];
-                let kind = part["kind"].as_str().unwrap();
+                let kind = part
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_data("Invalid result manifest"))?;
                 if kind == "media" {
                     if query.is_none() {
                         let mut descriptor = part.clone();
@@ -857,7 +1000,11 @@ pub(crate) fn run(
                     finished = walker.advance(resolved.frames);
                     continue;
                 }
-                let Some(text) = selected(part["text"].as_str().unwrap(), selector) else {
+                let raw_text = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_data("Invalid result manifest"))?;
+                let Some(text) = selected(raw_text, selector) else {
                     walker.issue(&resolved.path, "selector_unavailable");
                     finished = walker.advance(resolved.frames);
                     continue;
@@ -881,7 +1028,9 @@ pub(crate) fn run(
                 end -= 1;
             }
             if end == skip && skip < piece.len() && content.is_empty() {
-                end += piece[skip..].chars().next().unwrap().len_utf8();
+                if let Some(ch) = piece[skip..].chars().next() {
+                    end += ch.len_utf8();
+                }
             }
             // A partially filled page may have less than one codepoint left.
             // Yield immediately; rescanning that segment wastes the scan budget.
@@ -892,7 +1041,15 @@ pub(crate) fn run(
                 content.push_str(&piece[skip..end]);
                 provenance.push(json!({"artifactRef":resolved.reference,"path":resolved.path,"segment":walker.state.r,"start":walker.state.o+skip,"end":walker.state.o+end}));
             }
-            walker.state.p += piece[..end].chars().count();
+            // Char-position advance: ASCII pieces count bytes directly
+            // instead of iterating every scalar (the scan budget is in
+            // wall-clock seconds, so debug-profile char iteration over
+            // skipped megabytes must not dominate the walk).
+            walker.state.p += if piece[..end].is_ascii() {
+                end
+            } else {
+                piece[..end].chars().count()
+            };
             walker.state.b += end;
             walker.state.o += end;
             if end == piece.len() && eof {
@@ -1134,7 +1291,7 @@ mod tests {
                 partial: true,
             };
             assert_eq!(
-                position_from_bytes(&position_bytes(&position)).unwrap(),
+                position_from_bytes(&position_bytes(&position).unwrap()).unwrap(),
                 position
             );
         }

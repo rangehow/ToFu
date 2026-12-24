@@ -1,8 +1,8 @@
 //! Coordinator task history identity, folding, transcript replay, pagination
-//! (`lib/conversations/coordinator_task_history.py`), and report links
-//! (`lib/conversations/coordinator_report_links.py`).
+//! (`packages/tofu-front-rs/host/src/routes/conversations.rs`), and report links
+//! (`packages/tofu-front-rs/host/src/routes/conversations.rs`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::commitments::due_ms;
 use crate::error::RpcError;
-use crate::progress::{board_from_plan, board_from_update};
+use crate::progress::{board_from_plan, board_from_update, same_task_except_title};
 use crate::text::{collapse_ws, is_truthy, py_json_dumps, sha256_hex, strict_i64};
 
 const OPEN_STATUSES: &[&str] = &["pending", "in_progress"];
@@ -36,6 +36,14 @@ pub fn unique_key(title: &str, revision: i64, index: usize) -> String {
         Value::from(index as i64),
     ])[..32]
         .to_owned()
+}
+
+/// Per-page limit of the existing record.list authority.
+pub const HISTORY_RECORD_PAGE_SIZE: usize = 1000;
+
+pub fn progress_head_key(owner: u64, project_path: &str) -> String {
+    let path = py_json_dumps(&json!(project_path), false, false, false);
+    format!("{owner}:{}", sha256_hex(path.as_bytes()))
 }
 
 pub fn scope_prefix(scope: &Value) -> String {
@@ -198,6 +206,15 @@ pub fn returning_key(
     None
 }
 
+fn positions_by_title(tasks: &[Value]) -> HashMap<&str, VecDeque<usize>> {
+    let mut positions = HashMap::<_, VecDeque<_>>::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        positions.entry(title).or_default().push_back(idx);
+    }
+    positions
+}
+
 /// Phase 1 of `plan_transition`: exact title match + SequenceMatcher single-edit rename match.
 /// Returns `Vec<Option<String>>` of matched keys in board order.
 pub fn plan_transition_match_existing(
@@ -205,42 +222,110 @@ pub fn plan_transition_match_existing(
     previous_keys: &[String],
     board: &Value,
 ) -> Vec<Option<String>> {
-    let old: Vec<&Value> = previous
+    let old = previous
         .get("tasks")
         .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default();
-    let new: Vec<&Value> = board
+        .map_or(&[][..], Vec::as_slice);
+    let new = board
         .get("tasks")
         .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default();
+        .map_or(&[][..], Vec::as_slice);
     let mut keys: Vec<Option<String>> = vec![None; new.len()];
-    let mut slots: HashMap<&str, VecDeque<usize>> = HashMap::new();
-    for (idx, task) in old.iter().enumerate() {
-        let t = task.get("title").and_then(Value::as_str).unwrap_or("");
-        slots.entry(t).or_default().push_back(idx);
-    }
-    for (idx, task) in new.iter().enumerate() {
-        let t = task.get("title").and_then(Value::as_str).unwrap_or("");
-        if let Some(q) = slots.get_mut(t) {
-            if let Some(old_idx) = q.pop_front() {
-                if let Some(k) = previous_keys.get(old_idx) {
-                    keys[idx] = Some(k.clone());
+    let mut matched_old = vec![false; old.len()];
+    let mut old_titles = positions_by_title(old);
+    let new_titles = positions_by_title(new);
+    for (title, positions) in &new_titles {
+        let Some(slots) = old_titles.get_mut(title) else {
+            continue;
+        };
+        // Reserve unchanged rows first so pruning a namesake cannot transfer
+        // its key and Worker history to a surviving task.
+        if slots.len() > 1 || positions.len() > 1 {
+            let mut exact = HashMap::<&Value, VecDeque<usize>>::new();
+            for &idx in positions {
+                exact.entry(&new[idx]).or_default().push_back(idx);
+            }
+            slots.retain(|&old_idx| {
+                let Some(idx) = exact.get_mut(&old[old_idx]).and_then(VecDeque::pop_front) else {
+                    return true;
+                };
+                keys[idx] = previous_keys.get(old_idx).cloned();
+                matched_old[old_idx] = true;
+                false
+            });
+        }
+        for &idx in positions {
+            if keys[idx].is_none() {
+                if let Some(old_idx) = slots.pop_front() {
+                    matched_old[old_idx] = true;
+                    keys[idx] = previous_keys.get(old_idx).cloned();
                 }
             }
         }
     }
-    let old_titles: HashSet<&str> = old
-        .iter()
-        .map(|t| t.get("title").and_then(Value::as_str).unwrap_or(""))
-        .collect();
-    let new_titles: HashSet<&str> = new
-        .iter()
-        .map(|t| t.get("title").and_then(Value::as_str).unwrap_or(""))
-        .collect();
-    let has_removed = old_titles.iter().any(|t| !new_titles.contains(t));
-    let has_added = new_titles.iter().any(|t| !old_titles.contains(t));
+    // Content-preserving renames: an unmatched open old row and an unmatched
+    // open new row with a different title whose non-title fields are identical
+    // keep the same history key. This covers duplicate-title open rows renamed
+    // to a distinct title while a namesake keeps the old title. Terminal rows
+    // are deliberately excluded so unrelated finished tasks never merge history
+    // (terminal renames keep the existing single-edit SequenceMatcher rule);
+    // pair only when the match is unambiguous (equal candidate groups), never a
+    // 2-to-1 guess.
+    let is_open = |row: &Value| {
+        OPEN_STATUSES.contains(&row.get("status").and_then(Value::as_str).unwrap_or(""))
+    };
+    for old_idx in 0..old.len() {
+        if matched_old[old_idx] || !is_open(&old[old_idx]) {
+            continue;
+        }
+        let old_title = old[old_idx]
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(old_key) = previous_keys.get(old_idx) else {
+            continue;
+        };
+        let candidates: Vec<usize> = (0..new.len())
+            .filter(|&new_idx| {
+                keys[new_idx].is_none()
+                    && is_open(&new[new_idx])
+                    && old_title
+                        != new[new_idx]
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                    && same_task_except_title(&old[old_idx], &new[new_idx])
+            })
+            .collect();
+        let Some(&first_candidate) = candidates.first() else {
+            continue;
+        };
+        let unambiguous = candidates.iter().all(|&new_idx| {
+            let new_title = new[new_idx]
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let reciprocal = (0..old.len())
+                .filter(|&other| {
+                    !matched_old[other]
+                        && is_open(&old[other])
+                        && old[other]
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            != new_title
+                        && same_task_except_title(&old[other], &new[new_idx])
+                })
+                .count();
+            reciprocal == candidates.len()
+        });
+        if unambiguous {
+            keys[first_candidate] = Some(old_key.clone());
+            matched_old[old_idx] = true;
+        }
+    }
+    let has_removed = old_titles.keys().any(|t| !new_titles.contains_key(t));
+    let has_added = new_titles.keys().any(|t| !old_titles.contains_key(t));
     if has_removed && has_added {
         let a: Vec<&str> = old
             .iter()
@@ -255,12 +340,15 @@ pub fn plan_transition_match_existing(
                 continue;
             }
             let removed: Vec<usize> = (i1..i2)
-                .filter(|&idx| !new_titles.contains(a[idx]))
+                .filter(|&idx| !new_titles.contains_key(a[idx]))
                 .collect();
             let added: Vec<usize> = (j1..j2)
-                .filter(|&idx| !old_titles.contains(b[idx]))
+                .filter(|&idx| !old_titles.contains_key(b[idx]))
                 .collect();
             if removed.len() != 1 || added.len() != 1 {
+                continue;
+            }
+            if keys[added[0]].is_some() || matched_old[removed[0]] {
                 continue;
             }
             let before_status = old[removed[0]]
@@ -779,6 +867,61 @@ pub fn is_indexed(row: Option<&Value>, committed: &Value) -> bool {
     strip(row) == strip(committed)
 }
 
+/// Reconcile the indexed history with one committed board head.
+pub fn committed_history_records<'a>(
+    head: &'a Map<String, Value>,
+    mut indexed: BTreeMap<String, Value>,
+    board_keys: Option<&[Value]>,
+) -> Vec<(Value, Option<&'a Value>)> {
+    let Some(board) = head.get("board") else {
+        return Vec::new();
+    };
+    let board_revision = board["revision"].as_i64().unwrap_or(0);
+    indexed.retain(|_, record| record["changedRevision"].as_i64().unwrap_or(0) <= board_revision);
+    if let Some(delta) = head.get("historyDelta").and_then(Value::as_array) {
+        for record in delta {
+            if let Some(key) = record["key"].as_str() {
+                if !is_indexed(indexed.get(key), record) {
+                    indexed.insert(key.to_owned(), record.clone());
+                }
+            }
+        }
+    }
+    let planned_keys: Vec<Value>;
+    let keys = if let Some(keys) = board_keys.or_else(|| {
+        head.get("taskKeys")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    }) {
+        keys
+    } else {
+        planned_keys = plan_transition_in_memory(&Value::Null, &[], board, &Map::new(), false)
+            .into_iter()
+            .map(Value::String)
+            .collect();
+        &planned_keys
+    };
+    let board_tasks = board["tasks"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut on_board: BTreeMap<_, _> = keys
+        .iter()
+        .zip(board_tasks)
+        .filter_map(|(key, task)| key.as_str().map(|key| (key.to_owned(), task)))
+        .collect();
+    let updated_at = board["updatedAt"].as_i64().unwrap_or(0);
+    let mut records: Vec<_> = indexed
+        .into_iter()
+        .map(|(key, record)| (record, on_board.remove(&key)))
+        .collect();
+    for (key, task) in on_board {
+        let first_seen = json!({
+            "key":key,"title":task["title"],"status":task["status"],
+            "firstSeenAt":updated_at,"lastSeenAt":updated_at,"changedAt":updated_at,
+        });
+        records.push((first_seen, Some(task)));
+    }
+    records
+}
+
 pub fn due_outcome(entry: &Value, now_ms: i64) -> Option<&'static str> {
     let due_at = entry.get("dueAt").and_then(strict_i64)?;
     let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
@@ -853,16 +996,13 @@ pub fn build_history_entry(
         "dropped".to_owned(),
         Value::Bool(task.is_none() && OPEN_STATUSES.contains(&status)),
     );
-    let val_tmp = Value::Object(entry);
-    let outcome = due_outcome(&val_tmp, now_ms);
-    let mut entry = match val_tmp {
-        Value::Object(m) => m,
-        _ => unreachable!(),
-    };
-    if let Some(o) = outcome {
-        entry.insert("dueOutcome".to_owned(), Value::String(o.to_owned()));
+    let mut val_tmp = Value::Object(entry);
+    if let Some(o) = due_outcome(&val_tmp, now_ms) {
+        if let Value::Object(ref mut m) = val_tmp {
+            m.insert("dueOutcome".to_owned(), Value::String(o.to_owned()));
+        }
     }
-    Ok(Value::Object(entry))
+    Ok(val_tmp)
 }
 
 fn entry_group(entry: &Value) -> &str {
@@ -895,29 +1035,29 @@ pub fn validate_history_query(
 ) -> Result<Value, RpcError> {
     if let Some(g) = group {
         if !groups.iter().any(|x| x == g) {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "group must be one of {}",
                 groups.join(", ")
             )));
         }
     }
     let Some(q_str) = query.as_str() else {
-        return Err(RpcError::value("q must be text"));
+        return Err(crate::error::value("q must be text"));
     };
     let needle = collapse_ws(q_str).to_lowercase();
     let after = if is_truthy(cursor) {
         let Some(cur_str) = cursor.as_str() else {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "cursor does not belong to this history query",
             ));
         };
         let Some(caps) = re_history_cursor().captures(cur_str) else {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "cursor does not belong to this history query",
             ));
         };
         if caps[4] != history_fingerprint(group, &needle) {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "cursor does not belong to this history query",
             ));
         }
@@ -934,7 +1074,6 @@ pub fn validate_history_query(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_history_page(
     groups: &[String],
     page_size: usize,
@@ -1085,7 +1224,7 @@ pub fn build_history_page(
     Value::Object(page)
 }
 
-// ── coordinator_report_links.py pure helpers ──────────────────────────────
+// ── coordinator_report_links pure helpers ──────────────────────────────
 
 pub fn report_links_prefix(owner: i64, project_path: &str, coordinator_id: &str) -> String {
     let d = digest_parts(&[
@@ -1171,33 +1310,403 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sequence_matcher_rename_preserves_identity() {
+    fn committed_history_keeps_legacy_board_task_identity_and_reconciles_deltas() {
+        let head = json!({
+            "board": {
+                "revision": 2,
+                "updatedAt": 17,
+                "tasks": [{"title": "Legacy board title", "status": "completed"}]
+            },
+            "historyDelta": [
+                {"key": "k_old", "title": "Old", "status": "cancelled", "changedRevision": 2}
+            ]
+        });
+        let mut indexed = BTreeMap::new();
+        indexed.insert(
+            "k_future".to_owned(),
+            json!({"key": "k_future", "title": "Future", "changedRevision": 99}),
+        );
+        let records = committed_history_records(head.as_object().unwrap(), indexed, None);
+        // k_future (> board_revision) is dropped; k_old from historyDelta + legacy on-board task kept.
+        assert_eq!(records.len(), 2);
+        let delta_row = records.iter().find(|(r, _)| r["key"] == "k_old").unwrap();
+        assert!(delta_row.1.is_none());
+        let legacy_row = records
+            .iter()
+            .find(|(r, _)| r["key"] == title_key("Legacy board title"))
+            .unwrap();
+        assert_eq!(legacy_row.0["title"], "Legacy board title");
+        assert_eq!(legacy_row.1.unwrap()["status"], "completed");
+        assert_eq!(legacy_row.0["changedAt"], 17);
+
+        // is_indexed ignores translation-only differences and honors higher changedRevision.
+        let committed = json!({"key": "k1", "title": "A", "changedRevision": 3});
+        assert!(!is_indexed(None, &committed));
+        assert!(is_indexed(
+            Some(
+                &json!({"key": "k1", "title": "A", "changedRevision": 3, "translation": {"target": "zh"}})
+            ),
+            &committed
+        ));
+        assert!(is_indexed(
+            Some(&json!({"key": "k1", "changedRevision": 4})),
+            &committed
+        ));
+        assert!(!is_indexed(
+            Some(&json!({"key": "k1", "changedRevision": 2})),
+            &committed
+        ));
+    }
+
+    #[test]
+    fn pruning_orphan_preserves_the_live_same_title_task_key() {
         let scope =
             json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        let before = json!({
+            "revision": 1, "updatedAt": 1000, "summary": "Verify builds",
+            "tasks": [
+                {"title": "Build", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "failed"}},
+                {"title": "Build", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "live"}}
+            ]
+        });
+        let (mut after, summary) = crate::progress::board_from_update_with_orphans(
+            &before,
+            &json!({"prune_orphaned_dispatches": true}),
+            Some(&HashSet::from(["failed".to_owned()])),
+        )
+        .unwrap();
+        assert_eq!(summary.cancelled_orphaned, 1);
+        // The orphan becomes an accountable cancelled row with a generated
+        // reason on this board; it does not silently leave as a dropped row.
+        let failed_row = after["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["status"] == "cancelled")
+            .unwrap();
+        assert!(failed_row["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("orphaned dispatch failed")));
+        after["revision"] = json!(2);
+        after["updatedAt"] = json!(2000);
+
+        let live_key = unique_key("Build", 1, 1);
+        let (mut records, keys) = fold_boards(&scope, &[before.clone(), after.clone()]).unwrap();
+        let failed_before_prune = &records[&title_key("Build")];
+        assert_eq!(failed_before_prune["status"], "cancelled");
+        assert!(failed_before_prune.get("departedRevision").is_none());
+        assert_eq!(
+            keys.clone().unwrap(),
+            [title_key("Build"), live_key.clone()]
+        );
+
+        // The next update may prune the now-terminal cancelled row; task_history
+        // records a cancelled departure carrying the generated reason, never a
+        // dropped open row and never an empty reason.
+        let (mut after_prune, prune_summary) = crate::progress::board_from_update_with_orphans(
+            &after,
+            &json!({"prune_terminal": true}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prune_summary.pruned_terminal, 1);
+        after_prune["revision"] = json!(3);
+        after_prune["updatedAt"] = json!(3000);
+        let (folded, final_keys) =
+            fold_boards(&scope, &[before, after, after_prune.clone()]).unwrap();
+        records = folded;
+        let failed = &records[&title_key("Build")];
+        let live = &records[&live_key];
+        assert_eq!(final_keys.unwrap(), vec![live_key.clone()]);
+        assert_eq!(failed["departedRevision"], 3);
+        assert_eq!(failed["status"], "cancelled");
+        assert_eq!(failed["lastAssignmentId"], "failed");
+        assert!(
+            failed["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("orphaned dispatch failed")),
+            "departed cancelled record must keep its reason: {failed}"
+        );
+        let failed_entry = build_history_entry(failed, None, None, 4000).unwrap();
+        assert_eq!(failed_entry["onBoard"], false);
+        assert_eq!(failed_entry["dropped"], false);
+        assert!(failed_entry["reason"]
+            .as_str()
+            .is_some_and(|r| !r.trim().is_empty()));
+        assert!(live.get("departedRevision").is_none());
+        assert_eq!(live["lastAssignmentId"], "live");
+    }
+
+    #[test]
+    fn unchanged_namesakes_keep_their_keys_before_edited_rows_are_matched() {
+        let running = json!({"title": "Build", "status": "in_progress"});
+        let completed = json!({"title": "Build", "status": "completed"});
+        let before = json!({"tasks": [running, running, completed]});
+        let after = json!({"tasks": [
+            {"title": "Build", "status": "cancelled", "reason": "Obsolete"},
+            running, running
+        ]});
+        let keys = ["first", "second", "third"].map(String::from);
+        assert_eq!(
+            plan_transition_match_existing(&before, &keys, &after),
+            ["third", "first", "second"].map(|key| Some(key.to_owned()))
+        );
+    }
+
+    #[test]
+    fn sequence_matcher_rename_departure_and_returning_recreation_preserve_identity() {
+        let scope =
+            json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        assert!(progress_head_key(1, "/p").starts_with("1:"));
+        assert!(scope_prefix(&scope).starts_with("1:"));
+
         let b1 = json!({
             "revision": 1,
             "updatedAt": 1000,
             "summary": "S",
             "tasks": [
                 {"title": "Keep A", "status": "completed"},
-                {"title": "Draft report", "status": "in_progress"},
-                {"title": "Keep C", "status": "pending"}
+                {"title": "Draft report", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+                {"title": "Keep C", "status": "pending"},
+                {"title": "Temp task", "status": "cancelled", "reason": "paused"}
             ]
         });
+        // Revision 2 renames "Draft report" -> "Finalize report" (bounded by Keep A & Keep C)
+        // and removes "Temp task" cleanly after Keep C.
         let b2 = json!({
             "revision": 2,
             "updatedAt": 2000,
             "summary": "S",
             "tasks": [
                 {"title": "Keep A", "status": "completed"},
-                {"title": "Finalize report", "status": "in_progress"},
+                {"title": "Finalize report", "status": "completed", "due": "2026-12-01T00:00:00Z"},
                 {"title": "Keep C", "status": "pending"}
             ]
         });
-        let (records, keys) = fold_boards(&scope, &[b1, b2]).unwrap();
+        // Revision 3 recreates "Temp task" -> returning_key restores its departed identity!
+        let b3 = json!({
+            "revision": 3,
+            "updatedAt": 3000,
+            "summary": "S",
+            "tasks": [
+                {"title": "Keep A", "status": "completed"},
+                {"title": "Finalize report", "status": "completed"},
+                {"title": "Keep C", "status": "pending"},
+                {"title": "Temp task", "status": "pending"}
+            ]
+        });
+        let (records, keys) = fold_boards(&scope, &[b1, b2, b3]).unwrap();
         let keys = keys.unwrap();
         assert_eq!(keys[1], title_key("Draft report"));
         assert_eq!(records[&keys[1]]["title"], "Finalize report");
         assert_eq!(records[&keys[1]]["formerTitles"], json!(["Draft report"]));
+        assert_eq!(records[&keys[1]]["lastAssignmentId"], "a1");
+        assert_eq!(records[&keys[1]]["completedAt"], 2000);
+        // Returned task reuses original key and clears departedAt/departedRevision.
+        assert_eq!(keys[3], title_key("Temp task"));
+        assert!(records[&keys[3]].get("departedAt").is_none());
+        assert_eq!(records[&keys[3]]["status"], "pending");
+
+        // Ambiguous 2-to-1 contiguous replacement must NOT guess which old task was renamed.
+        let amb_prev = json!({
+            "revision": 1,
+            "tasks": [
+                {"title": "Old1", "status": "in_progress"},
+                {"title": "Old2", "status": "in_progress"}
+            ]
+        });
+        let amb_next = json!({
+            "revision": 2,
+            "tasks": [{"title": "Combined", "status": "in_progress"}]
+        });
+        let amb_matched = plan_transition_match_existing(
+            &amb_prev,
+            &[title_key("Old1"), title_key("Old2")],
+            &amb_next,
+        );
+        assert_eq!(amb_matched, vec![None]);
+
+        // Duplicate identical titles get distinct keys (first gets title_key, second gets unique_key).
+        let dup_board = json!({
+            "revision": 1,
+            "updatedAt": 100,
+            "summary": "S",
+            "tasks": [
+                {"title": "Repeat", "status": "pending"},
+                {"title": "Repeat", "status": "pending"}
+            ]
+        });
+        let (_, dup_keys) = fold_boards(&scope, &[dup_board]).unwrap();
+        let dup_keys = dup_keys.unwrap();
+        assert_eq!(dup_keys[0], title_key("Repeat"));
+        assert_eq!(dup_keys[1], unique_key("Repeat", 1, 1));
+        assert_ne!(dup_keys[0], dup_keys[1]);
+    }
+
+    #[test]
+    fn boards_from_rounds_translations_due_outcome_history_page_and_report_links() {
+        // Replay update_task_progress + todo_write + reset on rev==1 + post-commit committed error.
+        let rounds = vec![
+            json!({
+                "toolName": "update_task_progress",
+                "tEnd": 100,
+                "toolArgs": {"summary": "S1", "tasks": [{"title": "T1", "status": "pending"}]},
+                "toolContent": {"changed": true, "revision": 1}
+            }),
+            json!({
+                "toolName": "update_task_progress",
+                "tEnd": 200,
+                "toolArgs": {"changes": [{"title": "T1", "status": "in_progress"}]},
+                "toolContent": {"code": "task_board_post_commit_failure", "details": {"committed": true}},
+                "results": [{"coordinatorProgress": {"revision": 2}}]
+            }),
+            json!({
+                "toolName": "todo_write",
+                "tEnd": 300,
+                "toolArgs": {"todos": [{"content": "T1", "status": "completed"}], "explanation": "done"},
+                "results": [{"coordinatorProgress": {"revision": 3}}]
+            }),
+        ];
+        let replayed = boards_from_rounds_candidates(&rounds);
+        assert_eq!(replayed.len(), 3);
+        assert_eq!(replayed[1]["tasks"][0]["status"], "in_progress");
+        assert_eq!(replayed[2]["tasks"][0]["status"], "completed");
+
+        // carry_translation merges stored + board translations and clears when target absent.
+        let mut rec = json!({"title": "Build", "progress": "Half", "reason": "Wait"});
+        assert_eq!(task_texts(&rec), vec!["Build", "Half", "Wait"]);
+        carry_translation(
+            &mut rec,
+            Some(&json!({"target": "zh", "texts": [{"source": "Build", "text": "构建"}]})),
+            Some(&json!({"target": "zh", "texts": [{"source": "Half", "text": "一半"}]})),
+            Some("zh"),
+        );
+        assert_eq!(rec["translation"]["texts"].as_array().unwrap().len(), 2);
+
+        // due_outcome covers met, missed, withdrawn, open.
+        assert_eq!(
+            due_outcome(&json!({"dueAt": 100, "status": "cancelled"}), 200),
+            Some("withdrawn")
+        );
+        assert_eq!(
+            due_outcome(
+                &json!({"dueAt": 100, "status": "completed", "completedAt": 90}),
+                200
+            ),
+            Some("met")
+        );
+        assert_eq!(
+            due_outcome(
+                &json!({"dueAt": 100, "status": "completed", "completedAt": 110}),
+                200
+            ),
+            Some("missed")
+        );
+        assert_eq!(
+            due_outcome(&json!({"dueAt": 100, "status": "pending"}), 50),
+            Some("open")
+        );
+        assert_eq!(
+            due_outcome(&json!({"dueAt": 100, "status": "pending"}), 150),
+            Some("missed")
+        );
+
+        // build_history_entry, validate_history_query, and paginated build_history_page.
+        let k1 = title_key("Alpha");
+        let k2 = title_key("Beta");
+        let e1 = build_history_entry(
+            &json!({"key": k1, "title": "Alpha", "status": "in_progress", "changedAt": 200, "dueAt": 500}),
+            Some(&json!({"updatedAt": 250})),
+            Some(&json!({"title": "Alpha", "status": "in_progress", "progress": "working"})),
+            300,
+        )
+        .unwrap();
+        assert_eq!(e1["onBoard"], true);
+        assert_eq!(e1["dropped"], false);
+        assert_eq!(e1["dueOutcome"], "open");
+
+        let e2 = build_history_entry(
+            &json!({"key": k2, "title": "Beta", "formerTitles": ["Old Beta"], "status": "pending", "changedAt": 100}),
+            None,
+            None,
+            300,
+        )
+        .unwrap();
+        assert_eq!(e2["onBoard"], false);
+        assert_eq!(e2["dropped"], true);
+
+        let groups = vec!["in_progress".to_owned(), "dropped".to_owned()];
+        assert_eq!(
+            validate_history_query(&groups, Some("bogus"), &json!(""), &Value::Null),
+            Err(crate::error::value(
+                "group must be one of in_progress, dropped"
+            ))
+        );
+        assert_eq!(
+            validate_history_query(&groups, None, &json!(123), &Value::Null),
+            Err(crate::error::value("q must be text"))
+        );
+
+        let page1 = build_history_page(
+            &groups,
+            1,
+            "/repo",
+            &json!("c1"),
+            &json!(1),
+            true,
+            None,
+            vec![e1.clone(), e2.clone()],
+            None,
+            "",
+            None,
+        );
+        assert_eq!(page1["coverage"], "page");
+        assert_eq!(page1["counts"], json!({"in_progress": 1, "dropped": 1}));
+        let cur = page1["nextCursor"].as_str().unwrap();
+        let validated = validate_history_query(&groups, None, &json!(""), &json!(cur)).unwrap();
+        let after_arr = validated["after"].as_array().unwrap();
+        let after_tuple = (
+            after_arr[0].as_i64().unwrap(),
+            after_arr[1].as_i64().unwrap(),
+            after_arr[2].as_str().unwrap().to_owned(),
+        );
+        let page2 = build_history_page(
+            &groups,
+            1,
+            "/repo",
+            &json!("c1"),
+            &json!(1),
+            true,
+            None,
+            vec![e1.clone(), e2.clone()],
+            None,
+            "",
+            Some(after_tuple),
+        );
+        assert_eq!(page2["coverage"], "complete");
+        assert_eq!(page2["tasks"][0]["title"], "Beta");
+
+        // Cursor for a different query needle is rejected.
+        assert_eq!(
+            validate_history_query(&groups, None, &json!("beta"), &json!(cur)),
+            Err(crate::error::value(
+                "cursor does not belong to this history query"
+            ))
+        );
+
+        // report_links_prefix & resolve_report_tasks_pure matches current, former, case/ws-normalized, and reports missing.
+        assert!(report_links_prefix(1, "/p", "c1").starts_with("1:"));
+        let (found, missing) = resolve_report_tasks_pure(
+            &[e1, e2],
+            &[
+                "alpha".to_owned(),
+                "old  beta".to_owned(),
+                "Nonexistent".to_owned(),
+            ],
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0]["title"], "Alpha");
+        assert_eq!(found[1]["title"], "Beta");
+        assert_eq!(missing, vec!["Nonexistent".to_owned()]);
     }
 }

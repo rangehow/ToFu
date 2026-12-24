@@ -1,5 +1,5 @@
 //! Egress executor: `egress_http`, `egress_http_stream`, `egress_cancel`.
-//! Port of `lib/desktop_agent/_egress.py`.
+//! Port of `packages/tofu-node/src`.
 //!
 //! Executes an HTTP request from the user's machine (which has the working
 //! proxy/VPN) for the Tofu server, whose own egress may be geo-blocked. Only
@@ -34,7 +34,7 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Agent-side whitelist; deliberately a second copy of `lib/desktop/egress.py`'s
+/// Agent-side whitelist; deliberately a second copy of `packages/tofu-front-rs/host/src/desktop_domain`'s
 /// so a compromised server cannot widen it.
 const ALLOWED_HOSTS: &[&str] = &[
     "api.anthropic.com",
@@ -126,7 +126,7 @@ pub fn windows_proxy_from(enable: bool, server: &str) -> String {
     }
 }
 
-/// The system proxy in `scutil --proxy` output (HTTPS preferred).
+/// The system proxy in `scutil --proxy` output (HTTPS -> HTTP -> SOCKS5h).
 pub fn scutil_proxy_from(output: &str) -> String {
     let mut kv = HashMap::new();
     for line in output.lines() {
@@ -145,6 +145,12 @@ pub fn scutil_proxy_from(output: &str) -> String {
                 .map(String::as_str)
                 .unwrap_or("8080");
             return format!("http://{host}:{port}");
+        }
+    }
+    if kv.get("SOCKSEnable").map(String::as_str) == Some("1") {
+        if let Some(host) = kv.get("SOCKSProxy").filter(|h| !h.is_empty()) {
+            let port = kv.get("SOCKSPort").map(String::as_str).unwrap_or("1080");
+            return format!("socks5h://{host}:{port}");
         }
     }
     String::new()
@@ -216,42 +222,103 @@ fn os_proxy_url() -> String {
 
 #[cfg(target_os = "macos")]
 fn os_proxy_url() -> String {
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    let Ok(mut child) = Command::new("scutil")
-        .arg("--proxy")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return String::new();
-    };
-    let mut stdout = child.stdout.take();
-    let (send, receive) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(out) = stdout.as_mut() {
-            let _ = out.read_to_string(&mut text);
-        }
-        let _ = send.send(text);
-    });
-    // `_egress.py` gives scutil five seconds.
-    match receive.recv_timeout(Duration::from_secs(5)) {
-        Ok(text) => match child.wait() {
-            Ok(status) if status.success() => scutil_proxy_from(&text),
-            _ => String::new(),
-        },
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            String::new()
-        }
+    let mut cmd = std::process::Command::new("scutil");
+    cmd.arg("--proxy");
+    match crate::util::run_short_probe(cmd) {
+        Ok(out) if out.success() => scutil_proxy_from(&String::from_utf8_lossy(&out.stdout)),
+        _ => String::new(),
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
+fn run_short_output(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    let output = crate::util::run_short_probe(cmd).ok()?;
+    output
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn os_proxy_url() -> String {
+    // 1. Ambient `ALL_PROXY` / `all_proxy` (upgrade `socks5://` -> `socks5h://`).
+    for key in ["ALL_PROXY", "all_proxy"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return if trimmed.starts_with("socks5://") {
+                    trimmed.replacen("socks5://", "socks5h://", 1)
+                } else {
+                    trimmed.to_owned()
+                };
+            }
+        }
+    }
+    // 2. GNOME `gsettings` manual proxy (HTTPS -> HTTP -> SOCKS5h).
+    if let Some(mode) = run_short_output("gsettings", &["get", "org.gnome.system.proxy", "mode"]) {
+        if mode.trim_matches('\'') == "manual" {
+            for (schema, scheme) in [
+                ("org.gnome.system.proxy.https", "http"),
+                ("org.gnome.system.proxy.http", "http"),
+                ("org.gnome.system.proxy.socks", "socks5h"),
+            ] {
+                if let (Some(host_raw), Some(port_raw)) = (
+                    run_short_output("gsettings", &["get", schema, "host"]),
+                    run_short_output("gsettings", &["get", schema, "port"]),
+                ) {
+                    let host = host_raw.trim_matches('\'').trim();
+                    let port: u16 = port_raw.trim().parse().unwrap_or(0);
+                    if !host.is_empty() && port > 0 {
+                        return format!("{scheme}://{host}:{port}");
+                    }
+                }
+            }
+        }
+    }
+    // 3. KDE `kreadconfig6` / `kreadconfig5` (`kioslaverc`).
+    for tool in ["kreadconfig6", "kreadconfig5"] {
+        if let Some(ptype) = run_short_output(
+            tool,
+            &[
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "ProxyType",
+            ],
+        ) {
+            if ptype.trim() == "1" {
+                for (key, default_scheme) in [
+                    ("httpsProxy", "http"),
+                    ("httpProxy", "http"),
+                    ("socksProxy", "socks5h"),
+                ] {
+                    if let Some(val) = run_short_output(
+                        tool,
+                        &[
+                            "--file",
+                            "kioslaverc",
+                            "--group",
+                            "Proxy Settings",
+                            "--key",
+                            key,
+                        ],
+                    ) {
+                        let cleaned = val.trim().replace(' ', ":");
+                        if !cleaned.is_empty() {
+                            return if cleaned.contains("://") {
+                                cleaned.replacen("socks5://", "socks5h://", 1)
+                            } else {
+                                format!("{default_scheme}://{cleaned}")
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
     String::new()
 }
 
@@ -402,9 +469,268 @@ fn do_request(
     }))
 }
 
-/// One HTTP request for the server. Network failures come back as `status: 0`
-/// plus `error`; refusals as `error` alone.
+/// Read the adapter's account inventory through the local configured port.
+/// A bridge request cannot supply a host, method or path.
+pub(super) fn adapter_auth_files(
+    port: u16,
+    management_secret: &str,
+    timeout: Duration,
+) -> Result<Value, wire::Error> {
+    let url = wire::parse_url(&format!("http://127.0.0.1:{port}/v0/management/auth-files"))
+        .map_err(wire::Error::Invalid)?;
+    let headers = header_list(
+        json!({"Authorization":format!("Bearer {management_secret}")})
+            .as_object()
+            .expect("management headers"),
+    )?;
+    do_request(
+        &Request {
+            method: "GET",
+            url: &url,
+            headers: &headers,
+            body: &[],
+        },
+        timeout,
+        None,
+    )
+}
+
+enum WebOpenError {
+    ConnectionUnavailable,
+    Refused(String),
+}
+
+impl WebOpenError {
+    fn for_request(error: crate::http::PublicPageFailure, message: &str) -> Self {
+        match error {
+            crate::http::PublicPageFailure::ConnectionUnavailable => Self::ConnectionUnavailable,
+            crate::http::PublicPageFailure::RequestFailed => Self::Refused(message.into()),
+        }
+    }
+}
+
+/// Read one node-local webpage export with the node's ordinary route.
+fn open_public_page(
+    params: &Value,
+    scope: tofu_resource_fabric::network::public_page::PublicWebScope,
+    stream: bool,
+    delegated: bool,
+) -> Result<ureq::Response, WebOpenError> {
+    use tofu_resource_fabric::network::public_page::{
+        PublicPage, PublicWebShare, PAGE_REQUEST_TIMEOUT,
+    };
+
+    if params["method"] != "GET" {
+        return Err(WebOpenError::Refused(
+            "Webpage exports only support GET".into(),
+        ));
+    }
+    let Some(page) = params["url"].as_str().and_then(PublicPage::parse) else {
+        return Err(WebOpenError::Refused("Invalid public webpage".into()));
+    };
+    let share = PublicWebShare::for_request(page.clone(), scope);
+    if !share.is_some_and(|share| {
+        delegated
+            || crate::inventory::network::public_web_exports(&crate::config::load())
+                .contains(&share)
+    }) {
+        return Err(WebOpenError::Refused(
+            "This webpage is not shared by the node at the requested scope".into(),
+        ));
+    }
+    let timeout = if stream {
+        PAGE_REQUEST_TIMEOUT
+    } else {
+        Duration::from_secs_f64(
+            timeout_seconds(params, PAGE_REQUEST_TIMEOUT.as_millis() as i64, 1.0, 60.0)
+                .map_err(WebOpenError::Refused)?,
+        )
+    };
+    crate::http::try_public_page(&page, timeout, stream).map_err(|error| {
+        WebOpenError::for_request(error, "The node could not read the shared webpage")
+    })
+}
+
+fn public_page_request(
+    params: &Value,
+    scope: tofu_resource_fabric::network::public_page::PublicWebScope,
+    delegated: bool,
+) -> Value {
+    use tofu_resource_fabric::network::public_page::WebRouteFailure;
+    match open_public_page(params, scope, false, delegated) {
+        Ok(response) => public_page_response(response).map_or_else(
+            || json!({"error": "The node could not read the shared webpage"}),
+            |reply| json!(reply),
+        ),
+        Err(WebOpenError::ConnectionUnavailable) => json!(WebRouteFailure::ConnectionUnavailable),
+        Err(WebOpenError::Refused(error)) => json!({"error": error}),
+    }
+}
+
+pub(crate) fn delegated_web_read(params: &Value) -> Value {
+    use tofu_resource_fabric::network::public_page::{PublicWebScope, FEATURE, SITE_FEATURE};
+    let scope = match params["target"].as_str() {
+        Some(FEATURE) => PublicWebScope::Page,
+        Some(SITE_FEATURE) => PublicWebScope::Site,
+        _ => return json!({"error": "Invalid public web share scope."}),
+    };
+    public_page_request(params, scope, true)
+}
+
+pub(crate) fn probe_delegated_web_share(params: &Value) -> Result<Value, String> {
+    use tofu_resource_fabric::network::public_page::PublicWebShare;
+    let share = params["target"]
+        .as_str()
+        .and_then(PublicWebShare::from_target)
+        .ok_or("Choose one public page or site to probe.")?;
+    let response = crate::http::request_public_page(
+        share.page(),
+        "HEAD",
+        crate::inventory::network::PROBE_TIMEOUT,
+    )
+    .map_err(|_| "The paired node could not probe this public web address.")?;
+    Ok(json!({"status": response.status()}))
+}
+
+#[cfg(unix)]
+pub(crate) fn stream_public_page(
+    id: &str,
+    base: &str,
+    credential: &str,
+    params: &Value,
+    delegated: bool,
+) -> Result<Value, String> {
+    use std::io::{Cursor, Read};
+    use tofu_resource_fabric::{
+        native_workspace::{valid_transfer_id, STREAM_PREFIX},
+        network::public_page::{
+            PublicWebScope, WebRouteFailure, FEATURE, PAGE_REQUEST_TIMEOUT, SITE_FEATURE,
+        },
+    };
+
+    if !valid_transfer_id(id) || credential.is_empty() {
+        return Err("The paired link could not authorize the webpage stream.".into());
+    }
+    use tofu_resource_fabric::network::http_service;
+    let service = params["target"] == http_service::FEATURE;
+    let response = if service {
+        let offer = params["url"]
+            .as_str()
+            .and_then(http_service::HttpService::from_target)
+            .filter(|offer| {
+                params["method"] == "GET"
+                    && crate::inventory::network::http_services(&crate::config::load())
+                        .contains(offer)
+            })
+            .ok_or("The node does not offer this HTTP endpoint.")?;
+        crate::http::open_http_service_stream(&offer, PAGE_REQUEST_TIMEOUT).map_err(|error| {
+            WebOpenError::for_request(error, "The node could not read the HTTP service.")
+        })
+    } else {
+        let scope = match params["target"].as_str() {
+            Some(FEATURE) => PublicWebScope::Page,
+            Some(SITE_FEATURE) => PublicWebScope::Site,
+            _ => return Err("Invalid webpage share scope.".into()),
+        };
+        open_public_page(params, scope, true, delegated)
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(WebOpenError::ConnectionUnavailable) => {
+            return Ok(json!(WebRouteFailure::ConnectionUnavailable))
+        }
+        Err(WebOpenError::Refused(error)) => return Err(error),
+    };
+    let mut head = public_page_head(&response).ok_or("Invalid public webpage response headers.")?;
+    if service {
+        head.location = None;
+    }
+    let prefix = head
+        .encode()
+        .map_err(|_| "Invalid public webpage response headers.")?;
+    let url = format!("{base}{STREAM_PREFIX}{id}");
+    crate::http::put_paired_stream(
+        &url,
+        credential,
+        Cursor::new(prefix).chain(response.into_reader()),
+        Some(PAGE_REQUEST_TIMEOUT),
+    )?;
+    Ok(json!({"complete": true}))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stream_public_page(
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &Value,
+    _: bool,
+) -> Result<Value, String> {
+    Err("Streaming public webpage reads require a POSIX node.".into())
+}
+
+pub(crate) fn public_page_head(
+    response: &ureq::Response,
+) -> Option<tofu_resource_fabric::network::public_page::PublicPageHead> {
+    if response
+        .header("Content-Encoding")
+        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"))
+    {
+        return None;
+    }
+    Some(tofu_resource_fabric::network::public_page::PublicPageHead {
+        status: response.status(),
+        content_type: response.header("Content-Type").unwrap_or_default().into(),
+        location: response.header("Location").map(str::to_owned),
+        content_length: response
+            .header("Content-Length")
+            .and_then(|value| value.parse().ok()),
+    })
+}
+
+pub(crate) fn public_page_response(
+    response: ureq::Response,
+) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
+    let head = public_page_head(&response)?;
+    read_page_response(head, response.into_reader())
+}
+
+pub(crate) fn read_page_response(
+    head: tofu_resource_fabric::network::public_page::PublicPageHead,
+    reader: impl Read,
+) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
+    use tofu_resource_fabric::network::public_page::PublicPageReply;
+    let mut reply = PublicPageReply {
+        status: head.status,
+        content_type: head.content_type,
+        location: head.location,
+        body_b64: String::new(),
+        truncated: false,
+    };
+    // Reuse the desktop result envelope, including the space consumed by
+    // serialized metadata and base64 framing.
+    let overhead = serde_json::to_vec(&reply).ok()?.len();
+    let body_capacity = crate::poll::RESULT_TRANSPORT_BYTES.checked_sub(overhead)? / 4 * 3;
+    let mut body = Vec::new();
+    reader
+        .take(body_capacity as u64 + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    reply.truncated = body.len() > body_capacity;
+    body.truncate(body_capacity);
+    reply.body_b64 = base64::engine::general_purpose::STANDARD.encode(body);
+    Some(reply)
+}
+
+/// One HTTP request for the server. Transport failures report status zero.
 pub fn egress_http(params: &Value) -> Value {
+    use tofu_resource_fabric::network::public_page::{PublicWebScope, FEATURE, SITE_FEATURE};
+
+    match params["target"].as_str() {
+        Some(FEATURE) => return public_page_request(params, PublicWebScope::Page, false),
+        Some(SITE_FEATURE) => return public_page_request(params, PublicWebScope::Site, false),
+        _ => {}
+    }
     let url = text(params, "url", "");
     let target = text(params, "target", "subscription");
     if !host_allowed(&url, &target) {
@@ -768,8 +1094,21 @@ mod tests {
             1.0
         );
         assert_eq!(decode_body(&params).unwrap(), b"hi");
-        assert!(decode_body(&json!({"body_b64": "aGk"})).is_err());
-        assert!(timeout_seconds(&json!({"timeout_ms": "x"}), 1, 1.0, 2.0).is_err());
+        let bad_b64 =
+            decode_body(&json!({"body_b64": "aGk"})).expect_err("unpadded base64 must be rejected");
+        assert!(
+            bad_b64.contains("Invalid padding") || bad_b64.contains("length"),
+            "unexpected base64 error: {bad_b64}"
+        );
+        assert_eq!(
+            decode_body(&json!({"body_b64": 123})).expect_err("non-string body_b64 must fail"),
+            "argument should be a bytes-like object or ASCII string"
+        );
+        assert_eq!(
+            timeout_seconds(&json!({"timeout_ms": "x"}), 1, 1.0, 2.0)
+                .expect_err("non-integer timeout_ms must fail"),
+            "invalid literal for int() with base 10: \"x\""
+        );
     }
 
     #[test]
@@ -833,16 +1172,24 @@ mod tests {
 
     #[test]
     fn a_blocked_read_is_aborted_by_cancel() {
-        // A raw upstream that sends headers and one chunk, then hangs.
+        // A raw upstream that sends headers and one chunk, then holds the socket
+        // open until released by the test (no wall-clock sleep).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
+        let (chunk_sent_tx, chunk_sent_rx) = std::sync::mpsc::channel();
+        let (release_server_tx, release_server_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
+            let mut req_buf = [0u8; 4096];
+            let req_len = sock.read(&mut req_buf).expect("read request from client");
+            assert!(req_len > 0, "expected HTTP request bytes");
             sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
                 .unwrap();
-            std::thread::sleep(Duration::from_secs(30));
+            sock.flush().unwrap();
+            chunk_sent_tx.send(()).unwrap();
+            release_server_rx
+                .recv()
+                .expect("test signals server shutdown");
         });
         let url = wire::parse_url(&format!("http://127.0.0.1:{port}/s")).unwrap();
         let options = wire::Options {
@@ -859,14 +1206,41 @@ mod tests {
         let response = wire::send("GET", &url, &[], b"", &options, &mut register).unwrap();
         let mut body = response.into_body();
         let mut buf = [0u8; 16];
-        assert_eq!(body.read(&mut buf).unwrap(), 5);
+        let first_len = body.read(&mut buf).unwrap();
+        assert_eq!(&buf[..first_len], b"hello");
+        chunk_sent_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server sent first chunk and is holding connection");
+
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let canceller_ready = ready.clone();
         let started = Instant::now();
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(cancel_inflight("blocked-read"));
+        let canceller = std::thread::spawn(move || {
+            canceller_ready.wait();
+            assert!(cancel_inflight(id));
         });
-        assert!(body.read(&mut buf).is_err() || body.read(&mut buf).unwrap_or(0) == 0);
+        ready.wait();
+        let err = body
+            .read(&mut buf)
+            .expect_err("cancelled chunked read must abort with an I/O error");
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            "unexpected cancellation error: {err:?}"
+        );
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            assert_eq!(err.to_string(), "IncompleteRead: chunked body ended early");
+        }
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(!cancel_inflight("blocked-read"));
+        canceller.join().expect("canceller thread completed");
+        assert!(!cancel_inflight(id));
+        assert!(settled(id));
+        release_server_tx.send(()).unwrap();
+        server.join().expect("server thread completed");
     }
 }

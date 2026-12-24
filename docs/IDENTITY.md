@@ -17,6 +17,18 @@ numeric owner from a transactionally locked Sidecar sequence. An account ID is
 never parsed into a number and an owner ID is never exposed as the account
 subject.
 
+The Rust login route verifies PBKDF2 and existing bcrypt password records.
+SQLite reads the verifier for the service's configured owner. A signed
+session command binds successful verification to the account's current
+password record and role. The Sidecar checks both and records the new
+credential and login time in one transaction. The plaintext session key
+appears only in the HTTP login response and cookie.
+
+SQLite's administrator account creation uses the same account allocator and
+unique email check as the existing identity transaction. The signed command
+ties the request to the authenticated administrator whose credential is
+checked again before the account is created.
+
 ### Exact owner normalization
 
 Problem: generic `int(value)` silently truncated fractional IDs and accepted
@@ -38,7 +50,7 @@ requires migration; previously tolerated non-identity representations are now
 rejected. Alternatives rejected: testing only for a fractional part still admits
 floating-point IDs whose precision may already be lost; validating independently
 in each caller permits drift; parsing through a float changes large exact IDs.
-Verify `tests/identity/test_owner_id_boundary.py` and the neighboring request,
+Verify the owning crate's test suite and the neighboring request,
 task, credential, repository and native ownership contracts.
 
 ### Absent tenant scope
@@ -65,9 +77,38 @@ and repository that keys on it; rewriting the registry or recovery carriers to
 one representation leaves already-persisted rows and records unreadable;
 dropping the tenant check removes a real isolation fence; stripping or
 case-folding named tenants would widen the fence beyond absence. Verify
-`tests/identity/test_principal_context.py`,
-`tests/swarm/test_swarm_absent_tenant_scope.py` and
-`tests/compaction/test_summary_routing.py`.
+the owning crate's test suite and
+the owning crate's test suite.
+
+### Personal owner browser password
+
+Problem: a personal instance has owner `1` but deliberately no `tenant_users`
+row. The relay email/password login therefore cannot authenticate that owner;
+the only browser path was a bearer token or private link, which forced normal
+users to find a key file or run `tofu ctl login-url`.
+
+Decision: `config/owner_auth.json` stores one PBKDF2 verifier for the personal
+owner with mode `0600`. `GET /api/v4/auth/mode` advertises whether that verifier
+exists and whether first-run setup is still open. `POST /api/v4/users/signup`
+creates it only while the file is absent, the instance is in personal `open`
+mode, and the browser request is same-origin. `POST /api/v4/users/login` verifies
+it and mints an ordinary owner-scoped administrator credential, installed in the
+`tofu_session` cookie; no new credential transport or client-side secret store
+exists. Once the file exists, setup is closed even when its content is invalid,
+so a damaged verifier fails closed instead of allowing account takeover.
+
+The first-run page is a public browser route because no credential exists yet.
+Do not expose an unconfigured instance to an untrusted network: the first
+same-origin visitor can claim it. Complete setup immediately after start, or use
+`private` mode with the one-shot `login-url` credential.
+
+Alternatives rejected: creating a tenant user allocates a different owner and
+loses the personal owner's data; keeping token-only access preserves the CLI/key
+file UX; reopening setup when the file is corrupt permits takeover; storing a
+reversible password or a plaintext session key violates the credential boundary.
+
+Verify owner setup/login route tests, the auth-mode projection, file mode and
+fail-closed parsing tests, and the graphical login page test.
 
 ## Request flow
 
@@ -80,7 +121,7 @@ Bearer/cookie/device credential
   -> owner-scoped service/repository operation
 ```
 
-`routes/api_v1/auth.py` is the only HTTP authentication boundary. Missing or
+`packages/tofu-front-rs/host/src/routes/` is the only HTTP authentication boundary. Missing or
 invalid ownership is denied there. Lower layers receive `PrincipalContext` or
 an explicit positive owner and never consult a current-user global.
 
@@ -89,6 +130,22 @@ authentication succeeds only while that account exists, is active, and maps
 to the credential's owner. Suspending an account therefore invalidates all of
 its bound credentials without a cache-invalidation race.
 
+### Administrator account updates
+
+The native administrator account PATCH validates every supplied role and
+status before it accesses the identity authority. An invalid field returns
+HTTP 400 and leaves both account fields unchanged. A valid change binds the
+target account and numeric owner to one identity command and one durable
+receipt. The authority updates only the supplied fields, including any
+status index changes, in one transaction. Replaying the same command returns
+its original receipt.
+
+The authority checks the administrator credential's live scope, active
+account and owner. The SQLite transport signs the command and receipt ID
+with the existing private storage connection token. It accepts the
+configured owner in the default tenant and requires a credential. TofuDB
+also preserves the existing authenticated personal open-mode authority.
+
 ### Trusted front door peer
 
 Problem: the open-mode synthetic local admin is granted from the **direct
@@ -96,21 +153,30 @@ socket peer**, deliberately ignoring raw `X-Forwarded-For`. A same-host front
 door (nginx/cloudflared, or the Rust Phase 1 host) makes every remote client
 look loopback, which would turn open mode into unauthenticated admin.
 
-Decision: `lib/trusted_proxy.py` defines one signed peer claim. The front door
+Decision: packages/tofu-front-rs/host/src/auth.rs defines one signed peer claim. The front door
 sends `X-Tofu-Proxy-Peer`, `X-Tofu-Proxy-Peer-Ts` and
 `X-Tofu-Proxy-Peer-Proof`, where the proof is
 `hex(HMAC-SHA256(secret, "peer|timestamp"))`. When
-`TOFU_BEHIND_TRUSTED_PROXY=1`, `routes/api_v1/auth.py` uses that claim for
+`TOFU_BEHIND_TRUSTED_PROXY=1`, `packages/tofu-front-rs/host/src/routes/` uses that claim for
 loopback/open-mode decisions and returns an empty peer for a missing, stale
 (±60 s), forged or non-loopback-signed claim; it never falls back to the
 loopback socket peer. The front door strips any client-supplied claim headers
-before signing its own. The Rust signer is
-`packages/tofu-front-rs/host/src/proxy_identity.rs`.
+before signing its own. The legacy Python reverse-proxy signer was removed
+with the Python backend; native auth lives in `packages/tofu-front-rs/host/src/auth.rs`
+and `packages/tofu-front-rs/host/src/authz.rs`.
 
 Alternatives considered: trusting `X-Forwarded-For` (spoofable), installing a
 generic ProxyFix (same problem), or hardcoding the front door's address (breaks
 when it changes). Default-off preserves every direct deployment; enabling it
 without the matching `TOFU_FRONT_PROXY_SECRET` fails closed.
+
+### Administrator account details
+
+`GET /api/v4/users/{user_id}` requires administrator scope and resolves the
+specified opaque account ID through the selected TofuDB or SQLite authority.
+A missing ID returns `404`. SQLite binds this directory read to the authenticated
+administrator and its configured owner. Self-profile and wallet reads use their
+existing account ownership check.
 
 ## Credential lifecycle
 
@@ -126,13 +192,20 @@ expired, revoked, unknown, and suspended-account credentials fail closed.
 Admin privilege is a credential tier: updating scopes cannot promote a live
 credential to admin or demote an admin credential accidentally.
 
+SQLite routes ordinary API-key creation and updates through the signed,
+owner-scoped administrator credential. The credential transaction checks that
+the administrator remains active, binds a new key to the administrator's
+account, and preserves an existing key's administrator tier during scope edits.
+Personal open mode continues to use SQLite's existing bridge-only issuance
+allowlist.
+
 ### Credential transport and request resolution
 
 Problem: HTTP and WebSocket maintained separate precedence rules, diagnostic
 source detection reparsed the same headers, and an open-mode refusal could
 validate its token again while falling through to the credential-required gate.
 
-Decision: `lib/api_keys/transport.py` selects one untrusted candidate and source
+Decision: `packages/tofu-front-rs/host/` selects one untrusted candidate and source
 from supplied transport values. Explicit Bearer wins, even with an unrecognized
 prefix; only the existing Tofu prefixes are eligible in x-api-key, session cookie
 and query transports. HTTP supplies the optional query transport for first-link
@@ -202,7 +275,7 @@ credential and refresh authority; Tofu borrows only a currently valid access
 token. Alternative rejected: importing `auth.json` into an independently
 refreshing Tofu OAuth store. See [Codex authentication](https://learn.chatgpt.com/docs/auth).
 
-`lib/oauth/codex_command_login.py` automatically starts the installed system
+`packages/tofu-oauth/` automatically starts the installed system
 Codex through the OS user's interactive shell on POSIX, then obtains the actual
 `codexHome` from app-server `initialize` and managed restrictions through
 `config/read` / `configRequirements/read`. It does not require users to set an
@@ -251,7 +324,7 @@ policy/source rejection keep their original attribution; immediately before
 alternate-source discovery, confirmed explicit-home absence independently refuses
 desktop borrowing even when another cause is preserved. Native identity/configuration
 validation and storage-full attribution remain separate; the Windows file-only seam
-is unchanged. Tests: `tests/oauth/test_codex_home_migration.py`.
+is unchanged. Tests: the owning crate's test suite.
 Assumption: an explicit home denotes an operator-provisioned native login source,
 not permission for Tofu to initialize a replacement. Remove this preflight only
 when native Codex supplies equally distinct, non-mutating home availability
@@ -315,7 +388,7 @@ discovery failure cache alone leaves recovery and renewal re-paying the
 ceiling. Bounds and host measurements live in
 [RESOURCE_CONTROL.md](RESOURCE_CONTROL.md#native-codex-cold-startup-budget).
 
-`codex_local_login.py` reads an access-only snapshot from that native-selected
+`codex_local_login` reads an access-only snapshot from that native-selected
 home, bounded to 1 MiB. Command-confirmed symlink files resolve to their real
 owned regular targets; other-user ownership, writable files, malformed JWT
 expiry and account changes fail closed. An absent Codex command (including the
@@ -352,7 +425,7 @@ Explicit reuse returns a redacted `auth_issue`; paths and bearer data never
 reach the browser. Process/cache bounds and measurements live in
 [RESOURCE_CONTROL.md](RESOURCE_CONTROL.md#native-codex-login-discovery).
 
-`lib/oauth/codex_shared_login.py` binds one explicit owner, account and source.
+`packages/tofu-oauth/` binds one explicit owner, account and source.
 Existing Tofu logins take precedence. Discovery runs in personal-mode provider
 reconciliation; distributed deployments never borrow the server OS identity.
 `TOFU_CODEX_SHARED_LOGIN=0` disables discovery/use. A remote personal server can
@@ -374,17 +447,25 @@ use. Logout serializes with discovery, clears snapshots, and records a durable
 opt-out without modifying Codex. Explicit Login can reconnect without browser
 authorization. Account changes fail closed rather than silently rebinding.
 Source outages preserve ProviderAccess configuration. Tests use synthetic
-credentials and isolate the real Codex home: `tests/oauth/test_codex_shared_login.py`.
+credentials and isolate the real Codex home: the owning crate's test suite.
 
 ## Kimi Code sign-in
 
-Problem: Kimi Code issues membership tokens only through its own CLI's public
-device grant, and its documentation treats a tampered client identifier as a
-violation that may suspend the account. Decision: Tofu runs that device grant
-itself (`lib/oauth/kimi.py`) and owns the resulting login and its refresh in the
-common token store. Every device, token, refresh and model request names Tofu
+Kimi's [membership guide](https://www.kimi.com/en/help/kimi-code/membership-guide#api-access)
+directs third-party development tools to use a Kimi Code API key. A future
+Tofu-owned device grant needs a provider-authorized client identity and a
+protected enrollment in the common token store. Starting Kimi device
+authorization currently returns `device_login_unavailable` from the native
+OAuth API. The subscription directory exposes plan keys for new enrollment and
+marks OAuth enrollment as planned. Settings opens the Kimi Code key console
+and accepts keys in the Kimi Code account panel. Requests using a retained
+OAuth grant identify the client as Tofu
 (`User-Agent: Tofu/<version>`, `X-Msh-Platform: tofu`), with device headers that
-describe this host and a per-login device id stored with the token. The device
+describe this host and a per-login device id stored with the token.
+The Rust engine uses the shared OAuth identity builder for both refresh and
+model requests made from an existing sealed Kimi token. The saved device id
+survives token rotation and a configured header cannot substitute a different
+device id. The refresh transport sends one explicit Tofu user agent. The device
 code stays server-side; status exposes only the user code and verification URL,
 and nothing logs a token, device code or upstream body. Alternatives rejected:
 presenting as the official CLI (client-identifier tampering); borrowing the
@@ -424,10 +505,10 @@ but retains the hash tombstone needed by recovery-only identify.
 
 | Change | First files | Required guard |
 |---|---|---|
-| Account fields or allocation | `lib/billing/users.py`, `operations_pkg/_tenant.py` | `tests/billing/test_identity_http_contract.py` |
-| Request principal | `lib/api_keys/_context.py`, `lib/identity.py`, `routes/api_v1/auth.py` | `tests/identity/test_principal_context.py` |
-| Credential lifecycle | `lib/api_keys/`, `operations_pkg/_credentials.py` | `tests/api/test_api_keys.py`, `tests/storage/test_storage_authority_sql_contract.py` |
-| Device authentication | `lib/bridge_auth.py`, `routes/_bridge_caller.py` | `tests/browser/test_bridge_auth.py` |
+| Account fields or allocation | `packages/tofu-business-domains/`, `operations_pkg/_tenant` | the owning crate's test suite |
+| Request principal | `packages/tofu-front-rs/host/`, `packages/tofu-front-rs/host/`, `packages/tofu-front-rs/host/src/routes/` | the owning crate's test suite |
+| Credential lifecycle | `packages/tofu-front-rs/host/`, `operations_pkg/_credentials` | the owning crate's test suite |
+| Device authentication | packages/tofu-front-rs/host/src/auth.rs, `packages/tofu-front-rs/host/src/routes/` | the owning crate's test suite |
 
 Any new identity field starts in the machine contract, is carried explicitly
 through `AuthContext` and `PrincipalContext`, and is tested for wrong-owner and
@@ -460,7 +541,7 @@ for actionable inline guidance instead of a generic transport message.
 Alternative rejected: an ordinary login retry can initiate authorization;
 discarding the HTTP 400 diagnosis hides the source recovery step.
 Verification: shared-login
-route tests and `tests/visual/test_visual_codex_shared_login.py`.
+route tests and the owning crate's test suite.
 
 Subscription sign-in failures offer a shared-kit button that opens Settings →
 Subscription sign-in through the existing `jumpToSetting('oauth')` action.

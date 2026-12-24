@@ -23,7 +23,7 @@ with `stop_details`, or an OpenAI-compatible filter — is a model refusal. A
 provider 5xx whose normalized error message starts with `user sensitive words
 detected:` is the same deterministic refusal: it skips same-model/key retries
 and takes the configured fallback immediately; other 5xx classifications stay
-unchanged. The fallback layer (`lib/tasks_pkg/llm_fallback/_refusal.py`) bills the attempt as
+unchanged. The fallback layer (`packages/tofu-tasks/`) bills the attempt as
 a non-authoring `R<n>-REFUSED` round, retires its partial text and early tool
 work (`delta_reset(discard=true)`), and retries the round once on the
 configured fallback model.
@@ -34,7 +34,7 @@ settles typed on the model that actually answered, and a refused reactive
 overflow retry (`R<n>-REACTIVE-REFUSED`) hands the round to the ordinary
 configured-fallback policy. Neither adopts the empty answer as a successful
 round, and neither attributes the provider's `stop_details` to the requested
-model — `orchestrator/_finalize.py::_settle_unstamped_content_filter` remains
+model — `orchestrator/_finalize::_settle_unstamped_content_filter` remains
 only the backstop for attempts no fallback layer classified. Prior tool
 results and the turn's checkpoint stay intact, so the fallback resumes from
 them rather than re-executing side effects. A content-policy refusal is a
@@ -129,12 +129,8 @@ fences; they are not a claim that the provider will accept an unchanged request.
 Alternatives rejected:
 replaying arbitrary 400s, treating every `invalid_prompt` as a policy verdict,
 and discarding the entire turn. Coverage includes
-`tests/llm/test_stream_protocol_tolerance.py`,
-`tests/llm_errors/test_plain_input_policy_recovery.py`,
-`tests/tasks_pkg/test_model_refusal_fallback.py`,
-`tests/tasks_pkg/test_pool_rescue_fallback.py`,
-`tests/swarm/test_swarm_invocation.py` and
-`tests/turn_lifecycle/test_checkpoint_resume_after_402.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 These settle `truncated`, cause `model_refusal` (model) or `content_filter`
 (provider input/gateway), evidence `provider_limit`, and `settlement.error` carries the typed
@@ -229,7 +225,7 @@ post-loop finish reason with its error envelope, and the model-request activity
 row. Each kept its own copy of the reason sets, one tested a bare literal, and
 a reason none of them listed read as a person's Stop at all four.
 
-Decision: `lib/turn_verdict.ABORT_CAUSES` maps every reason Tofu stamps to an
+Decision: `packages/tofu-core-rs/` maps every reason Tofu stamps to an
 `AbortCause`. It names who stopped the work (`AbortInitiator`: a person, a server
 restart, a project lead's hold (`lead_hold`, a resumable pause: see
 `docs/PROJECT_COORDINATION.md` "A lead holds a Worker without losing it"),
@@ -242,11 +238,11 @@ that fails the Turn. Four readers resolve a stamp through `abort_cause`:
 `DISPATCH_AUTHORITY_ABORT_REASONS` and `RESTART_ABORT_REASONS` are views of the
 table. An unregistered reason keeps the historic reading of a person's Stop,
 because a rehydrated task result can carry an earlier build's reason. It is
-logged at ERROR once per process. `tests/turn_lifecycle/test_abort_cause_table.py`
+logged at ERROR once per process. the owning crate's test suite
 pins each reason's answer at all four readers.
 
 That test also requires the table to match the code, both ways. It scans
-`lib/`, `routes/` and `tofu_agent/` for every string that reaches
+`lib/`, `packages/tofu-front-rs/host/src/routes/` and `packages/tofu-agent-runtime/` for every string that reaches
 `_abort_reason`, directly or through a function that passes its caller's
 reason on. A stamped reason without a row fails, a row no code stamps fails,
 and any other write whose value only a caller decides must be on its short
@@ -266,7 +262,7 @@ Registering forced a decision on two reasons that read as a person's Stop:
   `failed/generation_error`.
 
 `awaiting_user_action` is a third guard. The user-action guard
-(`lib/tasks_pkg/user_action_guard.py`) plants it after a round that kept a
+(`packages/tofu-tasks/`) plants it after a round that kept a
 call from its tool, because a typed error earlier in the Turn requires the user
 (`TOOL_EXECUTION_POLICY.md`, "Errors that need the user"). The Turn settles
 `failed/generation_error`. Finalization keeps the guard's own non-retryable
@@ -281,7 +277,7 @@ Alternatives rejected:
 - Failing a Turn on an unregistered reason. A historical value would turn a
   resumable stop into a failure.
 
-The native engine's `visible_settlement` (`packages/tofu-db/src/turn.rs`) still
+The native engine's `visible_settlement` (`packages/tofu-db/src/turn/mutations.rs`) still
 has its own list of four fence reasons for legacy rows that it derives without
 this table.
 
@@ -289,12 +285,12 @@ An `interrupted/user_abort` verdict is reserved for stops the user (or a
 superseding task) actually requested. Internal storage/attempt fences —
 `_abort_reason` in `INTERNAL_FENCE_ABORT_REASONS` (`storage_authority_integrity`,
 `storage_frame_overflow`, `turn_attempt_stale_fence`,
-`conversation_attempt_stale_fence`, planted by `lib/turn_lifecycle` /
-`lib/tasks_pkg/manager/_events.py` when the authority deterministically
+`conversation_attempt_stale_fence`, planted by `packages/tofu-turn-lifecycle/` /
+`packages/tofu-tasks/` when the authority deterministically
 rejects this turn's writes, e.g. `database_integrity`, or refuses to grow a
 Turn into its settleable reserve, which also stamps the `storage_fence`
 envelope before the producer unwinds; see `docs/TASK_EVENT_DELIVERY.md`; and
-`worker_lease_lost`, planted by `lib/conversation_sync/worker_recovery.py` only
+`worker_lease_lost`, planted by `packages/tofu-conversation-sync/` only
 when a takeover joins a worker whose claim authority ended while its job was
 being cancelled, with a non-retryable `storage_fence` envelope; a claim that
 storage fenced for any other reason is a restart interruption, see the worker
@@ -321,7 +317,7 @@ rewriting the verdict after restart would replace an already committed fact.
 The full production shutdown test keeps a real native provider request and SSE
 consumer active, verifies joined exit and the reopened verdict, and rejects a
 new dispatch while the original usage is unknown, even if request config claims
-it is complete (`tests/server/test_native_production_shutdown.py`).
+it is complete (the owning crate's test suite).
 
 The `server_shutdown` quiesce also closes turn admission for its process.
 Problem (2026-11-06): the quiesce aborted existing tasks but refused nothing
@@ -340,7 +336,7 @@ rejected: a new conflict code makes the queue retire linked pairs
 permanently and needs handling at every producer; fencing the executor
 refuses after the Turn exists, which is the failure cascade itself;
 per-producer shutdown checks miss the next producer. Verify
-`tests/tasks_pkg/test_shutdown_quiesce.py`.
+the owning crate's test suite.
 
 Invocation guards stamp `_invocationStopReason` (`stalled` / `deadline`) and an
 internal error envelope before signaling physical abort. They settle as
@@ -394,7 +390,7 @@ decision record lives in `docs/PROJECT_COORDINATION.md` ("Dispatch authority
 stop causes").
 
 Admission judges only calls that can execute. Project-dispatch batch admission
-(`tool_dispatch/_pipeline.py`) admits every such call of a response before any
+(`tool_dispatch/_pipeline`) admits every such call of a response before any
 of them runs, so a refusal still precedes all sibling effects. A call that parse
 or its tool contract already rejected never executes: it is not admitted, and
 its existing rejection with the next_action is its result. Problem: admitting
@@ -402,12 +398,12 @@ those calls failed the whole Worker for an argument mistake (`read_files` with
 neither `path` nor `reads`) or an ungranted tool name, hiding the next_action.
 Alternatives rejected: returning admission refusals as tool results (above),
 and admitting rejected calls under a relaxed scope (a second admission policy).
-Specification: `tests/project_mod/test_project_dispatch_tool_contract_rejection.py`.
+Specification: the owning crate's test suite.
 
 The file scope's argument shape is contract-class, not authority. The shared
 `read_files` rule is at-least-one of `path`/`reads` (the canonical tool ignores
 `path` beside `reads`), so the dispatch copy's "exactly one", nonempty batch,
-ordered range and exact entry fields are checked by `project_dispatch/scope.py`
+ordered range and exact entry fields are checked by `project_dispatch/scope`
 `_paths`. `admit_tool` types those refusals as `ToolContractError` (still a
 `ValueError`; for `read_files` with the shared rule's next_action), and batch
 admission turns them into that call's ordinary contract rejection. Path
@@ -482,6 +478,46 @@ unverified tool arguments) is regenerated. Live retries leave `messages`
 untouched, so the resend is byte-identical and reuses the provider prompt cache
 written by the interrupted request. A resume (Continue, checkpoint resume,
 guidance answer) restores the interrupted attempt's checkpointed working view,
+
+### Unified terminal `resumeOptions` and failed-Turn checkpoint continuation (2026-12-22)
+
+Problem: `LiveProjection::prepare` in `packages/tofu-core-rs/src/engine/serve/adapters.rs`
+diverged from `build_settlement_payload` and hardcoded `resumeOptions = [regenerate]`
+for every `status == "failed"` Turn, even though `session.rs::settle_failed` and
+completed tool rounds had already committed a verified `ckpt-{attempt_id}` archive.
+In parallel, both storage authorities (`tofu-db` and `tofu-sql-authority`) restricted
+attended checkpoint admission (`attended_recovery_checkpoint`) to `status == "interrupted"`
+and `source.operation == "generate"`, `attended_checkpoint_usage_checked` rejected a
+cleanly settled unbilled pre-response trailing `round_end(reason="error")`,
+`execute_job.rs` stripped persisted `toolRounds` metadata (`toolArgs`, `query`, `results`)
+on adoption, and `turn-chrome.ts` rendered the `resume` ▶ play glyph even when the
+advertised operation was `regenerate`.
+
+Decision:
+1. Extract one pure authority in `packages/tofu-contracts/src/turn_settlement_resume.rs`
+   (`recovery_replay_prefix`, `build_terminal_resume_options`,
+   `build_terminal_resume_options_from_rounds`, `is_usage_unconfirmed_error`) consumed
+   by `tofu-turn-lifecycle`, `tofu-db`, and `tofu-core-rs::LiveProjection::prepare`.
+2. Propagate durable checkpoint commit truth (`checkpointCommitted` from `session.rs`
+   plus `StorageProjection::record_checkpoint_committed` from `StorageV2DurableStore`)
+   so failed Turns with committed checkpoints, replayable tool rounds, and confirmed
+   usage advertise `continue` / `checkpoint_resume` ahead of `regenerate`, while
+   unproduced, uncheckpointed, `usageComplete: false`, or `budget_exceeded` failures
+   stand down to `regenerate` alone.
+3. Admit `failed` sources and multi-hop resumed sources identically in both `tofu-db`
+   and `tofu-sql-authority` `attended_recovery_checkpoint`; accept cleanly settled
+   unbilled pre-response trailing error rounds in `attended_checkpoint_usage_checked`
+   while still refusing crashed, partial-delta, `premature_close`, `timeout`,
+   `abnormal_stop`, and `delivery_unknown` tails; reconstruct full rich `toolRounds`
+   rows in `AdoptedRecoveryView` across single- and multi-hop resumes.
+4. Derive the visual action kind in `frontend/src/conversation/ui/renderers/turn-chrome.ts`
+   via `effectiveTurnAction` so a `regenerate`-only recovery button displays the
+   regenerate icon rather than the Continue play glyph.
+
+Alternatives rejected: keeping separate `resumeOptions` builders per crate (caused
+the failed-Turn divergence), or advertising `continue` unconditionally on `failed`
+Turns without checkpoint/progress verification (would fabricate checkpoints for
+round-1 failures).
 rewound to the same boundary, before any context is composed, so the resent
 request keeps every context carrier, steer and tool result in place and only
 genuinely changed context is appended at the resume point; the retained rounds
@@ -500,10 +536,10 @@ flags (DeepSeek/Mistral `prefix`, Kimi/Qwen `partial`, vLLM
 `continue_final_message`) — they would have to be selected per dispatched
 slot, and a retry may land on a slot without them; add them only with a
 route-level capability and the same rollback as the fallback. Specs:
-`tests/tasks_pkg/test_stream_truncation_guards.py` (G2),
-`tests/llm/test_llm_replay_scenarios.py::test_partial_stream_cut_resends_the_identical_request`
+the owning crate's test suite (G2),
+`tests/::test_partial_stream_cut_resends_the_identical_request`
 (equal recorded request digests for the cut attempt and its retry),
-`tests/tasks_pkg/test_resume_executor_config.py`.
+the owning crate's test suite.
 
 For a tool-bearing stream, parseable argument JSON proves only a complete
 prefix. Problem: the legacy recovery classifier admitted that prefix while
@@ -598,7 +634,7 @@ Accepted event debt still drains before terminal persistence; cancellation does
 not replay model work or discard accepted evidence. **Alternatives rejected:**
 relabeling `server_busy` in the browser hides genuine durability failures;
 treating every physically aborted task as cancellation hides guard/fence faults.
-Specs: `tests/tasks_pkg/test_internal_delivery_error_attribution.py`.
+Specs: the owning crate's test suite.
 
 ## Delivery dependencies
 
@@ -615,8 +651,8 @@ settle, subject to cancellation, identity and budget fences. See
 
 ## Single producer
 
-`lib/turn_lifecycle.py::_settlement` derives the document from the terminal
-executor evidence through the pure `lib/turn_verdict/__init__.py` state matrix.
+`packages/tofu-turn-lifecycle/::_settlement` derives the document from the terminal
+executor evidence through the pure `packages/tofu-core-rs/` state matrix.
 `turn.event.record` applies a revision-checked projection patch and commits the
 resulting projection, attempt event, turn status, settlement, conversation
 revision, and any carried task event in one Sidecar transaction.
@@ -649,7 +685,7 @@ a terminal phase fails. A conflicting batch rolls back its earlier mutations.
 Alternatives rejected: completing all phases, fixing projections only at restart,
 or adding a separate caller-supplied verdict beside message evidence.
 Specs: `packages/tofu-db/src/turn_visible_settlement_tests.rs` and
-`tests/storage_authority_sql/test_turns_delta_sync.py`.
+the owning crate's test suite.
 
 Visible tool segments use the public constructor's metadata rules on both
 authorities: retain exact nonnegative JavaScript-safe `roundNum`, preserve
@@ -705,7 +741,7 @@ and must preserve accumulated usage and committed child evidence.
 A normal parent settlement detaches its swarm even if the last child finished
 between the final inbox drain and the parent's `done` commit. Natural completion
 must neither call child cancellation nor delete unread result/inbox evidence.
-After a successful terminal commit, `lib/swarm/turn_handoff.py` rechecks the same
+After a successful terminal commit, `packages/tofu-front-rs/host/src/routes/swarm/` rechecks the same
 session settle hook; the continuation policy, rather than the finalizer, owns
 batch eligibility, Stop, deduplication and retry limits. A failed terminal commit
 cannot authorize a successor. Explicit Stop signals the workers and clears only
@@ -754,7 +790,7 @@ second cause field beside `_abort_reason`; reclassifying `EventDeliveryRevoked`
 globally (the class alone cannot say who revoked the lane); mapping the
 conversation-wide `superseded_by_new_task` stamp, which the HTTP
 abort-by-conversation route also plants for a real Stop. Guards:
-`tests/tasks_pkg/test_system_abort_cause.py` and the SQL restart-recovery
+the owning crate's test suite and the SQL restart-recovery
 contract test.
 
 The same rule holds when a project-dispatch gate inside the running call
@@ -784,9 +820,8 @@ their Turns without another call, although none of the calls had started.
 Alternatives rejected: restoring a grant or recovery path that was never lost;
 hiding the refusal (the call must still stop); the rationale for the
 repeatable type is in [RUN_CONTINUITY.md](../RUN_CONTINUITY.md#a-call-the-restart-stopped-before-it-ran-is-repeatable).
-Guards: `tests/project_mod/test_project_dispatch_restart_interruption.py`,
-`tests/project_mod/test_project_dispatch_restart_admission.py` and
-`tests/tasks_pkg/test_tool_exception_recovery.py`.
+Guards: the owning crate's test suite and
+the owning crate's test suite.
 
 Problem: the settlement drain of an attempt interrupted by that shutdown ran
 project-dispatch recovery and queued/background dispatch at once, so the
@@ -809,7 +844,7 @@ which closes admission before it stamps; a bare `server_shutdown` stamp models
 the serving-process settlement above, whose drain continues the Worker at once.
 Guards: `test_only_a_stopping_process_leaves_successors_to_startup_recovery`,
 `test_the_serving_process_runs_dispatch_recovery_for_an_attempt_a_dead_process_left`,
-and the restart cases of `tests/conversation/test_worker_attempt_real_start.py`.
+and the restart cases of the owning crate's test suite.
 
 A dead execution owner's Attempt, a live owner's Attempt whose claim
 storage fenced (a storage restart changes the claim epoch; an outage outlives
@@ -817,7 +852,7 @@ the lease), and a live owner's Attempt whose holder explicitly released the
 claim after its handler and heartbeat joined (a newer claim token over its
 immutable entry witness proves it while that holder is alive) are settled by
 durable worker recovery
-(`conversation_sync/worker_recovery.py`): `interrupted`, cause
+(`conversation_sync/worker_recovery`): `interrupted`, cause
 `server_restart`, abort reason `restart_recovery` when a serving process
 records it (`server_shutdown` only while the recovering process stops). A
 storage outage alone never settles a Turn failed. Its
@@ -839,10 +874,10 @@ Workers whose execution host had died settled with a blanket "unknown external
 outcome" and a manual retry policy, one with only `fetch_url` in flight, and
 none was continued. Alternatives rejected: continuing every interruption (it
 can repeat a write whose first execution landed); a blanket review (it strands
-read-only work). Specs: `tests/conversation/test_worker_exit_recovery.py`
+read-only work). Specs: the owning crate's test suite
 (`test_a_dead_worker_needs_review_only_for_a_call_cut_off_mid_effect`),
-`tests/project_mod/test_coordinator_restart_recovery.py` and
-`tests/conversation/test_restart_resume.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 No boot pass lists an Attempt that recovery settles in a serving process, so
 its settlement drain resumes it: after queued input had its turn and before
@@ -860,7 +895,7 @@ refused as a stale fence, and nothing resumed them. Production hit the same on
 settled failed and was not continued, and its failure attribution blamed a
 review call that had failed hours earlier. A terminal's attribution now names
 only the newest model batch's call, its unanswered call first, else its failed
-one (`lib/tasks_pkg/failure_attribution.py`). Alternatives rejected: keeping a
+one (`packages/tofu-tasks/`). Alternatives rejected: keeping a
 fenced claim alive across the storage restart (a storage contract change in
 both authorities, and the epoch fence is what protects every writer from a
 previous claim); a failed settlement with a manual Continue (it strands
@@ -868,7 +903,7 @@ read-only work, which a resume repeats safely). Specs:
 `test_takeover_names_the_lost_lease_of_a_joined_worker`,
 `test_takeover_settles_the_result_a_lost_lease_left_unsaved`,
 `test_a_turn_recovery_settles_in_a_serving_process_resumes_without_a_boot_pass`
-and `tests/turn_lifecycle/test_failure_attribution.py`.
+and the owning crate's test suite.
 
 Problem: the shutdown quiesce also kills a paused lane's handed-off commands,
 and each completion woke its conversation in the stopping process (2026-11-06
@@ -890,7 +925,7 @@ the execution host's commands nor its carriers. Alternatives rejected: waiting
 inside the wake for the previous carrier blocks a command thread without a
 bound; treating the executor's refusal as a deferral still leaves an accepted
 attempt that has to be unwound; a process-wide shutdown flag (as above).
-Guard: `tests/background/test_restart_duplicate_start.py`.
+Guard: the owning crate's test suite.
 
 For a Project-dispatch Worker, the already-authorized grant is the resume
 authority: startup recovery accepts an existing execution only when its attempt
@@ -966,13 +1001,8 @@ Continue rebinds the current principal, ModelRef and narrowed tool catalog, not
 expired provider slots. Isolated children retain their original checkout and
 acknowledged root labels; current removed roots refuse recovery, and readonly
 downgrades veto writes. New parent checkout/delivery ownership is not inherited.
-Specs: `tests/swarm/test_swarm_turn_handoff.py`,
-`tests/swarm/test_swarm_rehydrate_cancellation.py`,
-`tests/swarm/test_swarm_restart_continue.py`, `tests/swarm/test_swarm_invocation.py`,
-`tests/swarm/test_swarm_restart_authority_storage.py` (real SQL/native acceptance),
-`tests/swarm/test_swarm_restart_dependencies.py`,
-`tests/swarm/test_swarm_recovery_activation_fence.py`,
-`tests/swarm/test_swarm_recovery_registry.py`.
+Specs: the owning crate's test suite (real SQL/native acceptance),
+the owning crate's test suite.
 
 A background command completion first commits one durable passive receipt row;
 the inbox twin only accelerates delivery to a still-running turn. One receipt
@@ -1021,7 +1051,7 @@ a guess and keeps the refused-drain churn; a cross-process liveness channel or
 executor ownership on every Attempt is a storage-contract change for a fact the
 lane fence already owns; waking only from the process that launched the
 commands fails once a later turn runs in the other process. Specs:
-`tests/background/test_background_batch_dispatch.py`.
+the owning crate's test suite.
 
 Regression tests must separately observe signal acceptance, wait release, child
 exit, and authoritative terminal settlement. A fast HTTP response or a released
@@ -1042,7 +1072,7 @@ not blind retries. Durable continuation receipts enforce that failure allowance
 and the total unattended-chain ceiling across restart. Cancelled/unknown evidence
 alone, Stop/interruption, unavailable authority, or exhausted budgets do not
 authorize continuation; results remain inspectable. Failed dispatch does not spend
-the recovery allowance. Specs: `tests/swarm/test_swarm_failure_continuation.py`,
+the recovery allowance. Specs: the owning crate's test suite,
 `frontend/unit/swarm-failure.test.cjs`.
 
 ## Resume options
@@ -1090,11 +1120,11 @@ Recovery is explicit. Each entry has an `operation` and a durable `anchor`.
   size is pinned in each persisted execution-frame witness
   (`recovery_bytes`), so the rule change advanced the witness to v4
   (`docs/TOFUDB_EXECUTION_FRAMES.md`, "Unproduced restart resume"). Specs:
-  `tests/turn_lifecycle/test_turn_lifecycle.py::test_a_restart_interruption_that_produced_nothing_offers_continue`,
-  `tests/conversation/test_restart_resume.py::test_a_restart_interruption_that_produced_nothing_resumes_from_its_input`,
-  `tests/turn_lifecycle/test_turn_lifecycle.py::test_a_restart_interruption_holding_a_cut_call_keeps_its_held_options`,
-  `tests/conversation/test_restart_resume.py::test_a_restart_interruption_holding_a_cut_call_is_never_continued`,
-  `tests/conversation/test_worker_exit_recovery.py::test_a_dead_worker_whose_first_call_was_cut_keeps_it_held`.
+  `tests/::test_a_restart_interruption_that_produced_nothing_offers_continue`,
+  `tests/::test_a_restart_interruption_that_produced_nothing_resumes_from_its_input`,
+  `tests/::test_a_restart_interruption_holding_a_cut_call_keeps_its_held_options`,
+  `tests/::test_a_restart_interruption_holding_a_cut_call_is_never_continued`,
+  `tests/::test_a_dead_worker_whose_first_call_was_cut_keeps_it_held`.
 - `checkpoint_resume`: completed tool rounds or a prose tail. The anchor
   retains every pre-gap round, display/progress carriers included, and
   amputates the result-less in-flight tail; only explicitly superseded
@@ -1120,8 +1150,7 @@ rejected the 221-round turn. Decision: a typed unknown outcome, never an
 invented one. Alternatives rejected: amputating the whole batch erases its
 completed siblings' known effects; dropping the call from the native content
 hides from the model that it issued a possibly side-effecting call. Specs:
-`tests/tasks_pkg/test_resume_executor_config.py`,
-`tests/llm/test_anthropic_signed_thinking_replay.py`.
+the owning crate's test suite.
 
 The anchor's `retainedToolRoundPositions` is a **derived index** of that
 retention selection, not an independent choice: it is exactly the positions
@@ -1137,7 +1166,7 @@ replays the same Attempt and no round is gained or lost. The stored list is
 substituted, never re-derived from the projection: the legacy no-positions
 fallback keeps `rounds[:keptToolRounds]`, superseded provider attempts
 included, so re-deriving would silently retain transport noise. Specs:
-`tests/conversation/test_coordinator_session_control.py` (SQL and native),
+the owning crate's test suite (SQL and native),
 `packages/tofu-db/src/turn_tests.rs`
 (`checkpoint_resume_admits_the_shorthand_anchor_that_omits_derived_positions`).
 
@@ -1210,10 +1239,7 @@ related turn ids so its live stream exposes the complete orchestration shape.
 - startup failure leaves no pending/running orphan;
 - terminal queue drain dispatches at most one successor.
 
-Primary suites: `tests/turn_lifecycle/test_turn_lifecycle.py`,
-`tests/turn_lifecycle/test_turn_event_carried_task_event.py`,
-`tests/translate/test_translation_turn_authority.py`, and
-`tests/frontend/test_frontend_conversation_surface_vite.py`.
+Primary suites: the owning crate's test suite.
 
 Usage aggregation uses `lib.cost.accumulate_usage_into`: public numeric counters
 and fixed-depth reasoning/cache detail counters sum across authoring and discarded
@@ -1236,7 +1262,7 @@ and cold snapshots could reject otherwise valid retried turns.
 Decision: `TurnSettlement.retryChain` is optional and contains at most eight
 typed `TurnRetryReceipt` entries (`attempt`, `kind`, `backoff_s`, `at`, optional
 bounded `detail` and `failureAttribution`). The producer in
-`lib/tasks_pkg/failure_attribution.py` remains the authority; snapshot and
+`packages/tofu-tasks/` remains the authority; snapshot and
 attempt-event decoders accept the same durable receipts. Strict settlement
 and receipt field validation remains enabled.
 
@@ -1250,7 +1276,7 @@ consumers; only the public diagnostic boundary performs the conversion.
 
 Alternatives rejected: dropping retry evidence hides why another attempt ran;
 allowing undeclared settlement fields removes the protocol safety boundary.
-`tests/turn_lifecycle/test_failure_attribution.py` covers produced receipts in
+the owning crate's test suite covers produced receipts in
 both transport envelopes, the bound, and rejection of undeclared fields.
 
 ## Retrying a failed terminal commit
@@ -1277,9 +1303,9 @@ commit, retained partial output, and the diagnostic-write ordering.
 ## Registered workspace delivery is not Turn completion
 
 Problem: terminal model/task success and candidate integration can precede
-canonical publication. Decision: `lib/tasks_pkg/workspace_delivery.py` derives
+canonical publication. Decision: `packages/tofu-tasks/` derives
 publication eligibility from the canonical verdict, while
-`lib/project_mod/delivery.py` owns the separate durable `origin.delivery` receipt.
+`packages/tofu-project/` owns the separate durable `origin.delivery` receipt.
 Only terminal success plus a completed verdict authorizes publication. Missing
 finish evidence, truncation and internal fences fail closed; failed/cancelled/
 stopped outcomes preserve checkpoints without automatic submission or adoption.
@@ -1343,8 +1369,8 @@ invocation owners run each admitted attempt with one terminal settlement.
 Alternatives rejected:
 changing error taxonomy hides the provider cause; raising inner budgets does
 not repair outer-policy drift; a separate retry loop forks lifecycle ownership.
-Verify `test_upstream_auto_recovery.py` and the real invocation/dispatch/storage
-scenarios in `tests/llm/test_upstream_turn_replay.py`.
+Verify `test_upstream_auto_recovery` and the real invocation/dispatch/storage
+scenarios in the owning crate's test suite.
 
 Announced model rounds must close before outer recovery or terminal failure.
 Problem: dispatch exceptions bypassed normal round settlement, leaving an open
@@ -1356,7 +1382,7 @@ replay. Successful dispatch keeps normal settlement ownership. Alternatives
 rejected: treating `retry_reset` as an implicit close weakens durable event
 pairing and leaves non-retried failures open; a second retry loop or persistent
 round-state flag duplicates lifecycle ownership. Verify
-`tests/tasks_pkg/test_model_round_failure_boundary.py` and the replay scenarios
+the owning crate's test suite and the replay scenarios
 above, including explicit retry opt-out.
 
 Build-specific verification: `tofudb_native_parity_20261001.json`.

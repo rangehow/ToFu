@@ -1,5 +1,10 @@
 //! Native Rust handlers for config-backed and control-surface API v4 routes:
 //! - `GET` / `HEAD` `/api/v4/private-hosts` (`data/config/private_hosts.json`)
+//! - `POST` `/api/v4/private-hosts` (upsert)
+//! - `POST` `/api/v4/private-hosts/{host}/toggle` (enable/disable)
+//! - `DELETE` `/api/v4/private-hosts/{host}` (remove)
+//! - `GET` / `HEAD` `/api/v4/features` (`data/config/features.json` + env defaults)
+//! - `POST` `/api/v4/features` (admin: merge into `features.json`)
 //! - `POST` `/api/v4/database/preferences` (`data/config/database_panel.json`, admin + personal)
 //! - `GET` / `HEAD` `/api/v4/database/migration` (personal + admin; disk checkpoint or idle `null`)
 //! - `POST` `/api/v4/database/migration/cancel` (personal + admin; idle `409 no_migration`, live/checkpoint falls through)
@@ -7,19 +12,17 @@
 //! - `GET` / `HEAD` `/api/v4/update/lifecycle-approvals` (`data/lifecycle_approvals.json`, admin)
 //! - `GET` / `HEAD` `/api/v4/update/lifecycle-approvals/{approval_id}` (admin)
 //! - `POST` `/api/v4/update/lifecycle-approvals/{approval_id}/decide` (admin + human-UI provenance)
-//! - `GET` / `HEAD` `/api/v4/audio/capabilities` (`model_routing.get` empty/no-offering fast-path;
-//!   populated model-routing offerings fall through cleanly to Python's `RouteCandidateCompiler`)
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST`/`DELETE /api/v4/private-hosts*` (load-once Python `_cache` + `sync_search_config_if_loaded`)
-//! - `PUT /api/v4/auth/mode` (Python `lib.auth_mode._cached` has no mtime invalidation).
+//! - `GET` / `HEAD` `/api/v4/audio/capabilities` (resolves the owner's
+//!   transcription-capable provider target, mirroring the transcribe POST)
 
 use crate::auth::AuthContext;
+use crate::routes::capabilities::read_features_flags_async;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
     tenant_id_str, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
     v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_problem_with_code, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -37,6 +40,11 @@ const MIGRATION_SOURCE_COPY_NAME: &str = "tofudb-migration-source.sqlite3";
 
 enum ConfigSurfaceRoute {
     PrivateHostsList,
+    PrivateHostsUpsert,
+    PrivateHostToggle(String),
+    PrivateHostDelete(String),
+    FeaturesGet,
+    FeaturesPost,
     DatabasePreferencesPost,
     DatabaseMigrationGet,
     DatabaseMigrationCancelPost,
@@ -52,6 +60,9 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
         (&Method::GET | &Method::HEAD, "/api/v4/private-hosts") => {
             Some(ConfigSurfaceRoute::PrivateHostsList)
         }
+        (&Method::POST, "/api/v4/private-hosts") => Some(ConfigSurfaceRoute::PrivateHostsUpsert),
+        (&Method::GET | &Method::HEAD, "/api/v4/features") => Some(ConfigSurfaceRoute::FeaturesGet),
+        (&Method::POST, "/api/v4/features") => Some(ConfigSurfaceRoute::FeaturesPost),
         (&Method::POST, "/api/v4/database/preferences") => {
             Some(ConfigSurfaceRoute::DatabasePreferencesPost)
         }
@@ -71,6 +82,19 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
             Some(ConfigSurfaceRoute::AudioCapabilities)
         }
         _ => {
+            if let Some(rest) = path.strip_prefix("/api/v4/private-hosts/") {
+                if *method == Method::POST {
+                    if let Some(raw_host) = rest.strip_suffix("/toggle") {
+                        if !raw_host.is_empty() && !raw_host.contains('/') {
+                            let host = percent_decode_segment(raw_host)?;
+                            return Some(ConfigSurfaceRoute::PrivateHostToggle(host));
+                        }
+                    }
+                } else if *method == Method::DELETE && !rest.is_empty() && !rest.contains('/') {
+                    let host = percent_decode_segment(rest)?;
+                    return Some(ConfigSurfaceRoute::PrivateHostDelete(host));
+                }
+            }
             if let Some(rest) = path.strip_prefix("/api/v4/update/lifecycle-approvals/") {
                 if *method == Method::POST {
                     if let Some(raw_id) = rest.strip_suffix("/decide") {
@@ -93,29 +117,36 @@ fn match_route(method: &Method, path: &str) -> Option<ConfigSurfaceRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::POST
-        && (path == "/api/v4/database/preferences"
-            || path == "/api/v4/database/migration/cancel"
-            || matches!(
-                match_route(method, path),
-                Some(ConfigSurfaceRoute::LifecycleApprovalDecide(_))
-            ))
+    matches!(
+        match_route(method, path),
+        Some(
+            ConfigSurfaceRoute::PrivateHostsUpsert
+                | ConfigSurfaceRoute::PrivateHostToggle(_)
+                | ConfigSurfaceRoute::PrivateHostDelete(_)
+                | ConfigSurfaceRoute::FeaturesPost
+                | ConfigSurfaceRoute::DatabasePreferencesPost
+                | ConfigSurfaceRoute::DatabaseMigrationCancelPost
+                | ConfigSurfaceRoute::LifecycleApprovalDecide(_)
+        )
+    )
 }
 
-/// Mirror `lib/private_hosts.py:normalize_host` (returns `None` on unusable entry).
-fn normalize_private_host(value: &str) -> Option<String> {
+/// Mirror `packages/tofu-core-utils/src/network_auth` with exact error strings.
+fn normalize_private_host_checked(value: &str) -> Result<String, String> {
     let mut raw = value.trim().to_owned();
     if raw.is_empty() {
-        return None;
+        return Err("host is required".to_owned());
     }
     if raw.contains("://") {
-        let parsed = url::Url::parse(&raw).ok()?;
-        let host = parsed.host_str()?;
-        raw = if let Some(port) = parsed.port() {
-            format!("{host}:{port}")
-        } else {
-            host.to_owned()
-        };
+        let parsed = url::Url::parse(&raw).ok();
+        raw = parsed
+            .and_then(|u| {
+                u.host_str().map(|host| match u.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                })
+            })
+            .unwrap_or_default();
     }
     raw = raw.split('/').next().unwrap_or("").to_owned();
     if let Some((_, after_at)) = raw.rsplit_once('@') {
@@ -129,15 +160,56 @@ fn normalize_private_host(value: &str) -> Option<String> {
     }
     raw = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     if raw.is_empty() {
-        return None;
+        return Err("host is required".to_owned());
     }
     if raw.parse::<IpAddr>().is_ok() {
-        return None;
+        return Err(
+            "bare IP addresses are not accepted — allowlist the HOSTNAME instead. Internal load balancers rotate their address between lookups, so an IP entry silently stops matching."
+                .to_owned(),
+        );
     }
     if !raw.contains('.') && raw != "localhost" {
-        return None;
+        return Err(format!(
+            "'{raw}' is not a qualified hostname (expected e.g. host.example.com)"
+        ));
     }
-    Some(raw)
+    Ok(raw)
+}
+
+/// Mirror `packages/tofu-core-utils/src/network_auth` (returns `None` on unusable entry).
+fn normalize_private_host(value: &str) -> Option<String> {
+    normalize_private_host_checked(value).ok()
+}
+
+fn load_normalized_private_host_rows(doc: &Value) -> Vec<Value> {
+    let Some(Value::Array(raw_hosts)) = doc.as_object().and_then(|m| m.get("hosts")) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for item in raw_hosts {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(raw_host) = obj.get("host").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(host) = normalize_private_host(raw_host) else {
+            continue;
+        };
+        let label = match obj.get("label").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => s.chars().take(80).collect::<String>(),
+            _ => host.clone(),
+        };
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let updated_at = obj.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0);
+        rows.push(json!({
+            "host": host,
+            "label": label,
+            "enabled": enabled,
+            "updated_at": updated_at,
+        }));
+    }
+    rows
 }
 
 fn deployment_mode() -> String {
@@ -236,6 +308,15 @@ fn sweep_expired_records(records: &mut [Value], now: f64) -> bool {
 
 type SweptApprovals = (Vec<Value>, Option<Value>);
 
+pub(in crate::routes) fn list_pending_lifecycle_approvals(data_dir: &Path, now: f64) -> Vec<Value> {
+    let approvals_path = data_dir.join("lifecycle_approvals.json");
+    let (records, _) = load_swept_approvals(&approvals_path, now);
+    records
+        .into_iter()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("pending"))
+        .collect()
+}
+
 fn load_swept_approvals(approvals_path: &Path, now: f64) -> SweptApprovals {
     let outcome = update_json_file_atomic(
         approvals_path,
@@ -315,7 +396,9 @@ fn read_resumable_migration_job(data_dir: &Path) -> Option<Value> {
         "total": 0,
     });
     let progress_path = data_dir.join(MIGRATION_PROGRESS_NAME);
-    if let Ok(text) = std::fs::read_to_string(&progress_path) {
+    if let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&progress_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    {
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
             let index = map.get("index").and_then(Value::as_i64).unwrap_or(0).max(0);
             let domains = map
@@ -385,7 +468,9 @@ fn read_feishu_idle_state(config_dir: &Path) -> Option<Value> {
 
     // Check server_config.json for GUI-applied Feishu configuration.
     let sc_path = config_dir.join("server_config.json");
-    if let Ok(text) = std::fs::read_to_string(&sc_path) {
+    if let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&sc_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    {
         if let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) {
             if let Some(feishu) = doc.get("feishu").and_then(Value::as_object) {
                 if let Some(v) = feishu.get("app_id") {
@@ -406,11 +491,7 @@ fn read_feishu_idle_state(config_dir: &Path) -> Option<Value> {
         }
     }
 
-    // If Feishu is configured/enabled, Python owns the live long-connection state.
-    if !app_id.is_empty() && !app_secret.is_empty() {
-        return None;
-    }
-
+    let configured = !app_id.is_empty() && !app_secret.is_empty();
     let app_id_masked = if app_id.chars().count() > 4 {
         let tail: String = app_id
             .chars()
@@ -426,9 +507,16 @@ fn read_feishu_idle_state(config_dir: &Path) -> Option<Value> {
     };
 
     Some(json!({
-        "enabled": false,
+        "enabled": configured,
         "connected": false,
-        "status": {"state": "disabled", "detail": ""},
+        "status": if configured {
+            json!({
+                "state": "runtime_unavailable",
+                "detail": "Feishu native bot runtime is not enabled on this server",
+            })
+        } else {
+            json!({"state": "disabled", "detail": ""})
+        },
         "app_id_masked": app_id_masked,
         "has_secret": !app_secret.is_empty(),
         "active_users": 0,
@@ -540,7 +628,7 @@ pub(crate) fn build_human_ui_provenance(
     }))
 }
 
-/// Mirror `routes/api_v1/auth.py:request_provenance` (`_ui_provenance`).
+/// Mirror `packages/tofu-front-rs/host/src/routes` (`_ui_provenance`).
 pub(crate) fn build_request_provenance(
     headers: &HeaderMap,
     query: Option<&str>,
@@ -616,8 +704,24 @@ pub(crate) fn build_request_provenance(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    peer_ip: Option<IpAddr>,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, peer_ip, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -636,8 +740,11 @@ pub(crate) async fn handle(
     match route {
         ConfigSurfaceRoute::PrivateHostsList => {
             let file_path = routes.config_dir().join("private_hosts.json");
-            let hosts = tokio::task::spawn_blocking(move || {
-                let text = match std::fs::read_to_string(&file_path) {
+            let hosts = crate::spawn_blocking(move || {
+                let text = match read_regular_nofollow_to_string_bounded(
+                    &file_path,
+                    crate::MAX_NATIVE_JSON_BODY_BYTES,
+                ) {
                     Ok(t) => t,
                     Err(_) => return Vec::new(),
                 };
@@ -684,6 +791,310 @@ pub(crate) async fn handle(
                 &json!({"hosts": hosts}),
                 request_id,
             ))
+        }
+        ConfigSurfaceRoute::PrivateHostsUpsert => {
+            let parsed = match parse_json_body(
+                body,
+                headers,
+                false,
+                false,
+                Some(&["enabled", "host", "label"]),
+            ) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let raw_host = match parsed.get("host") {
+                Some(Value::String(s)) => s.trim().to_owned(),
+                Some(Value::Null) | None => String::new(),
+                Some(other) => other.to_string().trim().to_owned(),
+            };
+            if raw_host.is_empty() {
+                return Some(v4_bad_request(method, "host is required", path, request_id));
+            }
+            let normalized = match normalize_private_host_checked(&raw_host) {
+                Ok(h) => h,
+                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+            };
+            let label_opt: Option<String> = match parsed.get("label") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.trim().chars().take(80).collect()),
+                Some(other) => Some(other.to_string().trim().chars().take(80).collect()),
+            };
+            let enabled_opt: Option<bool> = match parsed.get("enabled") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(json_truthy(Some(v))),
+            };
+            let file_path = routes.config_dir().join("private_hosts.json");
+            let now = now_seconds();
+            let saved = crate::spawn_blocking(move || {
+                update_json_file_atomic(
+                    &file_path,
+                    json!({"version": 1, "hosts": []}),
+                    false,
+                    move |current| -> Result<(Option<Value>, Value), ()> {
+                        let mut rows = load_normalized_private_host_rows(&current);
+                        let pos = rows.iter().position(|r| {
+                            r.get("host").and_then(Value::as_str) == Some(normalized.as_str())
+                        });
+                        let mut row = match pos {
+                            Some(idx) => rows[idx].as_object().cloned().unwrap_or_default(),
+                            None => {
+                                let mut m = Map::new();
+                                m.insert("host".to_owned(), Value::String(normalized.clone()));
+                                m.insert("label".to_owned(), Value::String(normalized.clone()));
+                                m.insert("enabled".to_owned(), Value::Bool(true));
+                                m.insert("updated_at".to_owned(), Value::from(0.0));
+                                m
+                            }
+                        };
+                        if let Some(ref lbl) = label_opt {
+                            let final_lbl = if lbl.is_empty() {
+                                normalized.clone()
+                            } else {
+                                lbl.clone()
+                            };
+                            row.insert("label".to_owned(), Value::String(final_lbl));
+                        }
+                        if let Some(en) = enabled_opt {
+                            row.insert("enabled".to_owned(), Value::Bool(en));
+                        }
+                        row.insert("updated_at".to_owned(), Value::from(now));
+                        let row_val = Value::Object(row);
+                        if let Some(idx) = pos {
+                            rows[idx] = row_val.clone();
+                        } else {
+                            rows.push(row_val.clone());
+                        }
+                        let next = json!({"version": 1, "hosts": rows});
+                        Ok((Some(next), row_val))
+                    },
+                )
+            })
+            .await;
+            match saved {
+                Ok(Ok(row)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"host": row}),
+                    request_id,
+                )),
+                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
+                    Some(v4_internal_error(method, &msg, path, request_id))
+                }
+                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
+                    method,
+                    "Failed to save private host",
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        ConfigSurfaceRoute::PrivateHostToggle(raw_host) => {
+            let parsed = match parse_json_body(body, headers, false, false, Some(&["enabled"])) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let enabled = match parsed.get("enabled") {
+                None => true,
+                Some(v) => json_truthy(Some(v)),
+            };
+            let Some(normalized) = normalize_private_host(&raw_host) else {
+                return Some(v4_not_found(
+                    method,
+                    &format!("Unknown host: {raw_host}"),
+                    path,
+                    request_id,
+                ));
+            };
+            let file_path = routes.config_dir().join("private_hosts.json");
+            let now = now_seconds();
+            let toggled = crate::spawn_blocking(move || {
+                update_json_file_atomic(
+                    &file_path,
+                    json!({"version": 1, "hosts": []}),
+                    false,
+                    move |current| -> Result<(Option<Value>, bool), ()> {
+                        let mut rows = load_normalized_private_host_rows(&current);
+                        let mut found = false;
+                        for item in &mut rows {
+                            if let Some(obj) = item.as_object_mut() {
+                                if obj.get("host").and_then(Value::as_str)
+                                    == Some(normalized.as_str())
+                                {
+                                    obj.insert("enabled".to_owned(), Value::Bool(enabled));
+                                    obj.insert("updated_at".to_owned(), Value::from(now));
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if found {
+                            Ok((Some(json!({"version": 1, "hosts": rows})), true))
+                        } else {
+                            Ok((None, false))
+                        }
+                    },
+                )
+            })
+            .await;
+            match toggled {
+                Ok(Ok(true)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"host": raw_host, "enabled": enabled}),
+                    request_id,
+                )),
+                Ok(Ok(false)) => Some(v4_not_found(
+                    method,
+                    &format!("Unknown host: {raw_host}"),
+                    path,
+                    request_id,
+                )),
+                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
+                    Some(v4_internal_error(method, &msg, path, request_id))
+                }
+                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
+                    method,
+                    "Failed to update private host",
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        ConfigSurfaceRoute::PrivateHostDelete(raw_host) => {
+            let Some(normalized) = normalize_private_host(&raw_host) else {
+                return Some(v4_not_found(
+                    method,
+                    &format!("Unknown host: {raw_host}"),
+                    path,
+                    request_id,
+                ));
+            };
+            let file_path = routes.config_dir().join("private_hosts.json");
+            let deleted = crate::spawn_blocking(move || {
+                update_json_file_atomic(
+                    &file_path,
+                    json!({"version": 1, "hosts": []}),
+                    false,
+                    move |current| -> Result<(Option<Value>, bool), ()> {
+                        let mut rows = load_normalized_private_host_rows(&current);
+                        let before = rows.len();
+                        rows.retain(|item| {
+                            item.get("host").and_then(Value::as_str) != Some(normalized.as_str())
+                        });
+                        if rows.len() < before {
+                            Ok((Some(json!({"version": 1, "hosts": rows})), true))
+                        } else {
+                            Ok((None, false))
+                        }
+                    },
+                )
+            })
+            .await;
+            match deleted {
+                Ok(Ok(true)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"host": raw_host}),
+                    request_id,
+                )),
+                Ok(Ok(false)) => Some(v4_not_found(
+                    method,
+                    &format!("Unknown host: {raw_host}"),
+                    path,
+                    request_id,
+                )),
+                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
+                    Some(v4_internal_error(method, &msg, path, request_id))
+                }
+                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
+                    method,
+                    "Failed to delete private host",
+                    path,
+                    request_id,
+                )),
+            }
+        }
+        ConfigSurfaceRoute::FeaturesGet => {
+            let flags = read_features_flags_async(&routes.config_dir()).await;
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &Value::Object(flags),
+                request_id,
+            ))
+        }
+        ConfigSurfaceRoute::FeaturesPost => {
+            if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
+                return Some(v4_forbidden(
+                    method,
+                    "Admin scope required",
+                    path,
+                    request_id,
+                ));
+            }
+            let parsed = match parse_json_body(body, headers, false, false, None) {
+                Ok(m) => m,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            const MANAGED_KEYS: [&str; 3] =
+                ["pptx_translate_enabled", "cache_extended_ttl", "debug_mode"];
+            let updates: Vec<(&'static str, bool)> = MANAGED_KEYS
+                .iter()
+                .filter_map(|&k| parsed.get(k).map(|v| (k, json_truthy(Some(v)))))
+                .collect();
+            let file_path = routes.config_dir().join("features.json");
+            let saved = crate::spawn_blocking(move || {
+                type FeatureUpdate = (Option<Value>, (Map<String, Value>, Vec<String>));
+                update_json_file_atomic(
+                    &file_path,
+                    json!({}),
+                    true,
+                    move |current| -> Result<FeatureUpdate, ()> {
+                        let mut doc = match current {
+                            Value::Null => Map::new(),
+                            Value::Object(m) => m,
+                            _ => return Err(()),
+                        };
+                        let mut changed = Vec::new();
+                        for (k, new_val) in &updates {
+                            let old_val = doc.get(*k).cloned();
+                            let new_v = Value::Bool(*new_val);
+                            doc.insert((*k).to_owned(), new_v.clone());
+                            if old_val.as_ref() != Some(&new_v) {
+                                changed.push((*k).to_owned());
+                            }
+                        }
+                        let out_doc = doc.clone();
+                        let write_doc = if changed.is_empty() {
+                            None
+                        } else {
+                            Some(Value::Object(doc))
+                        };
+                        Ok((write_doc, (out_doc, changed)))
+                    },
+                )
+            })
+            .await;
+
+            match saved {
+                Ok(Ok((saved_doc, changed))) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "saved": Value::Object(saved_doc),
+                        "needs_restart": false,
+                        "changed": changed,
+                    }),
+                    request_id,
+                )),
+                _ => Some(v4_internal_error(
+                    method,
+                    "internal_error",
+                    path,
+                    request_id,
+                )),
+            }
         }
         ConfigSurfaceRoute::DatabasePreferencesPost => {
             if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
@@ -744,7 +1155,7 @@ pub(crate) async fn handle(
                 }
             };
             let file_path = routes.config_dir().join("database_panel.json");
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &file_path,
                     json!({}),
@@ -812,7 +1223,7 @@ pub(crate) async fn handle(
             let cooldown_sec = restart_cooldown_sec();
             let now = now_seconds();
 
-            let (records, cooldown_remaining) = tokio::task::spawn_blocking(move || {
+            let (records, cooldown_remaining) = crate::spawn_blocking(move || {
                 let (all_records, approval_last) = load_swept_approvals(&approvals_path, now);
                 let mut filtered: Vec<Value> = all_records
                     .into_iter()
@@ -833,10 +1244,13 @@ pub(crate) async fn handle(
                 });
                 filtered.truncate(50);
 
-                let legacy_last = std::fs::read_to_string(&state_path)
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                    .and_then(|v| v.get("last_restart_at").cloned());
+                let legacy_last = read_regular_nofollow_to_string_bounded(
+                    &state_path,
+                    crate::MAX_NATIVE_JSON_BODY_BYTES,
+                )
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("last_restart_at").cloned());
                 let rem = cooldown_remaining_for(approval_last.as_ref(), now, cooldown_sec).max(
                     cooldown_remaining_for(legacy_last.as_ref(), now, cooldown_sec),
                 );
@@ -866,7 +1280,7 @@ pub(crate) async fn handle(
             }
             let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
             let now = now_seconds();
-            let found = tokio::task::spawn_blocking(move || {
+            let found = crate::spawn_blocking(move || {
                 let (records, _) = load_swept_approvals(&approvals_path, now);
                 records
                     .into_iter()
@@ -877,12 +1291,15 @@ pub(crate) async fn handle(
             .flatten();
 
             match found {
-                Some(rec) => Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &json!({"record": rec}),
-                    request_id,
-                )),
+                Some(mut rec) => {
+                    super::lifecycle_restart::project_outcome(routes, &mut rec).await;
+                    Some(v4_conditional_read_response(
+                        method,
+                        headers,
+                        &json!({"record": rec}),
+                        request_id,
+                    ))
+                }
                 None => Some(v4_not_found(
                     method,
                     "Unknown approval id",
@@ -936,7 +1353,8 @@ pub(crate) async fn handle(
             let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
             let now = now_seconds();
             let ttl = approved_ttl_sec();
-            let result = tokio::task::spawn_blocking(move || {
+            let approval_id_for_task = approval_id.clone();
+            let result = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &approvals_path,
                     json!({"records": []}),
@@ -968,7 +1386,9 @@ pub(crate) async fn handle(
                             let Some(obj) = rec.as_object_mut() else {
                                 continue;
                             };
-                            if obj.get("id").and_then(Value::as_str) != Some(approval_id.as_str()) {
+                            if obj.get("id").and_then(Value::as_str)
+                                != Some(approval_id_for_task.as_str())
+                            {
                                 continue;
                             }
                             let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
@@ -1007,12 +1427,15 @@ pub(crate) async fn handle(
             .await;
 
             match result {
-                Ok(Ok(Some(rec))) => Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({"record": rec}),
-                    request_id,
-                )),
+                Ok(Ok(Some(rec))) => {
+                    routes.notify_attention_changed(owner_id, "lifecycle_approval");
+                    Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({"record": rec}),
+                        request_id,
+                    ))
+                }
                 Ok(Ok(None)) => Some(v4_not_found(
                     method,
                     "Unknown, expired or already-decided approval id",
@@ -1022,12 +1445,17 @@ pub(crate) async fn handle(
                 Ok(Err(JsonFileError::Mutator(msg))) => {
                     Some(v4_internal_error(method, &msg, path, request_id))
                 }
-                Ok(Err(err)) => Some(v4_internal_error(
-                    method,
-                    &format!("{err:?}"),
-                    path,
-                    request_id,
-                )),
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "[config_surface] lifecycle_approval_decide persist failed owner_id={owner_id} approval_id={approval_id} request_id={request_id} detail={err:?}"
+                    );
+                    Some(v4_internal_error(
+                        method,
+                        "Failed to persist lifecycle approval decision",
+                        path,
+                        request_id,
+                    ))
+                }
                 Err(err) => Some(v4_internal_error(
                     method,
                     &err.to_string(),
@@ -1053,11 +1481,8 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if routes.has_database_migration_mutation() {
-                return None;
-            }
             let data_dir = routes.data_dir();
-            let job = tokio::task::spawn_blocking(move || read_resumable_migration_job(&data_dir))
+            let job = crate::spawn_blocking(move || read_resumable_migration_job(&data_dir))
                 .await
                 .unwrap_or(None);
             Some(v4_conditional_read_response(
@@ -1084,14 +1509,29 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if routes.has_database_migration_mutation() {
-                return None;
-            }
             let checkpoint = routes.data_dir().join(MIGRATION_CHECKPOINT_NAME);
-            if checkpoint.is_file() {
-                // Disk checkpoint cleanup also releases the migration gate on storage;
-                // delegate to Python so cleanup & gate release run identically.
-                return None;
+            if tokio::fs::metadata(&checkpoint)
+                .await
+                .is_ok_and(|m| m.is_file())
+            {
+                match tokio::fs::remove_file(&checkpoint).await {
+                    Ok(()) => {
+                        return Some(v4_json_response(
+                            method,
+                            StatusCode::OK,
+                            &json!({"cancelled": true}),
+                            request_id,
+                        ))
+                    }
+                    Err(error) => {
+                        return Some(v4_internal_error(
+                            method,
+                            &format!("failed to clear migration checkpoint: {error}"),
+                            path,
+                            request_id,
+                        ))
+                    }
+                }
             }
             Some(v4_problem_with_code(
                 method,
@@ -1104,47 +1544,442 @@ pub(crate) async fn handle(
         }
         ConfigSurfaceRoute::FeishuStatus => {
             let config_dir = routes.config_dir();
-            let state = tokio::task::spawn_blocking(move || read_feishu_idle_state(&config_dir))
+            let Some(state) = crate::spawn_blocking(move || read_feishu_idle_state(&config_dir))
                 .await
-                .ok()??;
+                .ok()
+                .flatten()
+            else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to read Feishu status",
+                    path,
+                    request_id,
+                ));
+            };
             Some(v4_conditional_read_response(
                 method, headers, &state, request_id,
             ))
         }
         ConfigSurfaceRoute::AudioCapabilities => {
-            let mut payload = Map::new();
-            payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-            payload.insert(
-                "tenant_id".to_owned(),
-                Value::String(tenant_id_str(principal)),
-            );
-            let raw = match routes.query("model_routing.get", payload).await {
-                Ok(v) => v,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
+            // Mirror the transcribe POST's own resolution: voice input is
+            // available exactly when the owner's routing document offers a
+            // transcription-capable target. The old hard-coded "no endpoint"
+            // stub left the composer voice button permanently hidden even
+            // with a transcription offering configured.
+            let (available, models) = match require_owner_id(principal) {
+                Some(owner_id) => {
+                    let tenant = tenant_id_str(principal);
+                    match crate::routes::http_client::resolve_owner_provider_target(
+                        routes,
+                        owner_id,
+                        &tenant,
+                        None,
+                        None,
+                        "transcription",
+                    )
+                    .await
+                    {
+                        Ok(target) => (
+                            true,
+                            vec![json!({"model": target.model_id, "mode": "endpoint"})],
+                        ),
+                        Err(_) => (false, Vec::new()),
+                    }
                 }
+                None => (false, Vec::new()),
             };
-            // Check whether any offerings exist in the stored model-routing document.
-            let has_offerings = raw
-                .get("document")
-                .and_then(|d| d.get("offerings"))
-                .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty());
-            if has_offerings {
-                // Populated offerings fall through cleanly to Python's `RouteCandidateCompiler`.
-                return None;
-            }
             Some(v4_conditional_read_response(
                 method,
                 headers,
                 &json!({
-                    "available": false,
-                    "models": [],
+                    "available": available,
+                    "models": models,
                     "maxBytes": audio_byte_cap(),
                     "maxDurationS": max_audio_duration_s(),
                 }),
                 request_id,
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _cid: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_approval_decide_persist_failure_omits_debug_formatting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("lifecycle_approvals.json")).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(&data_dir);
+        let principal = crate::auth::local_admin_context();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::header::HeaderName::from_static("sec-fetch-site"),
+            http::HeaderValue::from_static("same-origin"),
+        );
+
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/update/lifecycle-approvals/appr-1/decide",
+            None,
+            &headers,
+            br#"{"approved":true}"#,
+            None,
+            Some(&principal),
+            "req-appr-err",
+        )
+        .await
+        .expect("matched lifecycle approval decide");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        let tmp_str = tmp.path().to_string_lossy();
+        assert!(!text.contains("Io("), "leaked Debug Io: {text}");
+        assert!(!text.contains("Corrupt("), "leaked Debug Corrupt: {text}");
+        assert!(!text.contains("os error"), "leaked os error: {text}");
+        assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = &self.prev {
+                std::env::set_var(self.key, prev);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    fn padded_json(prefix: &str, suffix: &str, total_len: usize) -> String {
+        let pad = "a".repeat(total_len - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    fn init_migration_markers(data_dir: &Path) {
+        std::fs::create_dir_all(data_dir.join(MIGRATION_SOURCE_COPY_DIR)).unwrap();
+        std::fs::create_dir_all(data_dir.join("tofudb-authority")).unwrap();
+        std::fs::write(data_dir.join(MIGRATION_CHECKPOINT_NAME), "{}").unwrap();
+        std::fs::write(
+            data_dir
+                .join(MIGRATION_SOURCE_COPY_DIR)
+                .join(MIGRATION_SOURCE_COPY_NAME),
+            "db",
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn unblock_fifo_reader(fifo: &Path) {
+        let _ = rustix::fs::open(
+            fifo,
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_sync_without_blocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                unblock_fifo_reader(fifo);
+                let _ = handle.join();
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_async_without_blocking<T, F>(fifo: &Path, label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                unblock_fifo_reader(fifo);
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    async fn get_json(data_dir: &Path, path: &str) -> Value {
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(data_dir);
+        let principal = crate::auth::local_admin_context();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            path,
+            None,
+            &HeaderMap::new(),
+            &[],
+            None,
+            Some(&principal),
+            "req-cs",
+        )
+        .await
+        .expect("matched route");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_config_surface_reads_reject_oversize_symlink_and_fifo() {
+        let _env = EnvVarGuard::set("TOFU_LIFECYCLE_RESTART_COOLDOWN", "600");
+        let tmp = tempfile::tempdir().unwrap();
+        let recent_ts = now_seconds();
+
+        // Missing files preserve defaults.
+        let empty_data = tmp.path().join("empty");
+        init_migration_markers(&empty_data);
+        let empty_job = read_resumable_migration_job(&empty_data).unwrap();
+        assert_eq!(empty_job["progress"]["domain"], json!(""));
+        assert_eq!(
+            read_feishu_idle_state(&empty_data.join("config")).unwrap()["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            get_json(&empty_data, "/api/v4/private-hosts").await["data"]["hosts"],
+            json!([])
+        );
+        assert_eq!(
+            get_json(&empty_data, "/api/v4/update/lifecycle-approvals").await["data"]
+                ["cooldownRemainingSec"],
+            json!(0)
+        );
+
+        // Normal regular files load cleanly.
+        let ok_data = tmp.path().join("ok");
+        let ok_cfg = ok_data.join("config");
+        init_migration_markers(&ok_data);
+        std::fs::create_dir_all(&ok_cfg).unwrap();
+        let prog_ok = ok_data.join(MIGRATION_PROGRESS_NAME);
+        let sc_ok = ok_cfg.join("server_config.json");
+        let hosts_ok = ok_cfg.join("private_hosts.json");
+        let state_ok = ok_data.join("lifecycle_state.json");
+        std::fs::write(&prog_ok, r#"{"domain":"conversations","rows":1,"total":2}"#).unwrap();
+        std::fs::write(
+            &sc_ok,
+            r#"{"feishu":{"app_id":"cli_12345","app_secret":"secret"}}"#,
+        )
+        .unwrap();
+        std::fs::write(&hosts_ok, r#"{"hosts":[{"host":"host.example.local"}]}"#).unwrap();
+        std::fs::write(&state_ok, format!(r#"{{"last_restart_at":{recent_ts}}}"#)).unwrap();
+        assert_eq!(
+            read_resumable_migration_job(&ok_data).unwrap()["progress"]["domain"],
+            json!("conversations")
+        );
+        assert_eq!(
+            read_feishu_idle_state(&ok_cfg).unwrap()["enabled"],
+            json!(true)
+        );
+        assert_eq!(
+            get_json(&ok_data, "/api/v4/private-hosts").await["data"]["hosts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            get_json(&ok_data, "/api/v4/update/lifecycle-approvals").await["data"]
+                ["cooldownRemainingSec"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) files fall back to defaults.
+        let big_len = crate::MAX_NATIVE_JSON_BODY_BYTES + 1;
+        let big_data = tmp.path().join("big");
+        let big_cfg = big_data.join("config");
+        init_migration_markers(&big_data);
+        std::fs::create_dir_all(&big_cfg).unwrap();
+        std::fs::write(
+            big_data.join(MIGRATION_PROGRESS_NAME),
+            padded_json(r#"{"domain":"conversations","pad":""#, r#""}"#, big_len),
+        )
+        .unwrap();
+        std::fs::write(
+            big_cfg.join("server_config.json"),
+            padded_json(
+                r#"{"feishu":{"app_id":"cli_12345","app_secret":"secret"},"pad":""#,
+                r#""}"#,
+                big_len,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            big_cfg.join("private_hosts.json"),
+            padded_json(
+                r#"{"hosts":[{"host":"host.example.local"}],"pad":""#,
+                r#""}"#,
+                big_len,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            big_data.join("lifecycle_state.json"),
+            padded_json(
+                &format!(r#"{{"last_restart_at":{recent_ts},"pad":""#),
+                r#""}"#,
+                big_len,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_resumable_migration_job(&big_data).unwrap()["progress"]["domain"],
+            json!("")
+        );
+        assert_eq!(
+            read_feishu_idle_state(&big_cfg).unwrap()["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            get_json(&big_data, "/api/v4/private-hosts").await["data"]["hosts"],
+            json!([])
+        );
+        assert_eq!(
+            get_json(&big_data, "/api/v4/update/lifecycle-approvals").await["data"]
+                ["cooldownRemainingSec"],
+            json!(0)
+        );
+
+        #[cfg(unix)]
+        {
+            let link_data = tmp.path().join("link");
+            let link_cfg = link_data.join("config");
+            init_migration_markers(&link_data);
+            std::fs::create_dir_all(&link_cfg).unwrap();
+            std::os::unix::fs::symlink(&prog_ok, link_data.join(MIGRATION_PROGRESS_NAME)).unwrap();
+            std::os::unix::fs::symlink(&sc_ok, link_cfg.join("server_config.json")).unwrap();
+            std::os::unix::fs::symlink(&hosts_ok, link_cfg.join("private_hosts.json")).unwrap();
+            std::os::unix::fs::symlink(&state_ok, link_data.join("lifecycle_state.json")).unwrap();
+            assert_eq!(
+                read_resumable_migration_job(&link_data).unwrap()["progress"]["domain"],
+                json!("")
+            );
+            assert_eq!(
+                read_feishu_idle_state(&link_cfg).unwrap()["enabled"],
+                json!(false)
+            );
+            assert_eq!(
+                get_json(&link_data, "/api/v4/private-hosts").await["data"]["hosts"],
+                json!([])
+            );
+            assert_eq!(
+                get_json(&link_data, "/api/v4/update/lifecycle-approvals").await["data"]
+                    ["cooldownRemainingSec"],
+                json!(0)
+            );
+
+            let fifo_data = tmp.path().join("fifo");
+            let fifo_cfg = fifo_data.join("config");
+            init_migration_markers(&fifo_data);
+            std::fs::create_dir_all(&fifo_cfg).unwrap();
+            let prog_fifo = fifo_data.join(MIGRATION_PROGRESS_NAME);
+            let sc_fifo = fifo_cfg.join("server_config.json");
+            let hosts_fifo = fifo_cfg.join("private_hosts.json");
+            let state_fifo = fifo_data.join("lifecycle_state.json");
+            make_fifo(&prog_fifo);
+            make_fifo(&sc_fifo);
+            make_fifo(&hosts_fifo);
+            make_fifo(&state_fifo);
+
+            let fifo_data_bg = fifo_data.clone();
+            assert_eq!(
+                run_sync_without_blocking(&prog_fifo, "read_resumable_migration_job", move || {
+                    read_resumable_migration_job(&fifo_data_bg).unwrap()
+                })["progress"]["domain"],
+                json!("")
+            );
+            let fifo_cfg_bg = fifo_cfg.clone();
+            assert_eq!(
+                run_sync_without_blocking(&sc_fifo, "read_feishu_idle_state", move || {
+                    read_feishu_idle_state(&fifo_cfg_bg).unwrap()
+                })["enabled"],
+                json!(false)
+            );
+            assert_eq!(
+                run_async_without_blocking(
+                    &hosts_fifo,
+                    "private_hosts.json",
+                    get_json(&fifo_data, "/api/v4/private-hosts"),
+                )
+                .await["data"]["hosts"],
+                json!([])
+            );
+            assert_eq!(
+                run_async_without_blocking(
+                    &state_fifo,
+                    "lifecycle_state.json",
+                    get_json(&fifo_data, "/api/v4/update/lifecycle-approvals"),
+                )
+                .await["data"]["cooldownRemainingSec"],
+                json!(0)
+            );
         }
     }
 }

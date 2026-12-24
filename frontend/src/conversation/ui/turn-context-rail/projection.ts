@@ -6,9 +6,11 @@
  * turnContextRootBranch, normalizeTurnContextChecklist.
  * Dependencies: contracts.
  */
+import { isSyntheticCompactionArchiveId } from '../../../features/compaction-snapshot-core';
 import type {
   TurnContextBranch,
   TurnContextChecklist,
+  TurnContextCompaction,
   TurnContextGit,
   TurnContextRailHost,
   TurnContextRailModel,
@@ -117,6 +119,37 @@ export function normalizeTurnContextChecklist(value: unknown): TurnContextCheckl
   return { items, done, total, current };
 }
 
+function normalizeCompaction(value: unknown): TurnContextCompaction | null {
+  const item = record(value);
+  if (!item) return null;
+  const rawArchiveId = text(item.archiveId);
+  const archiveId = isSyntheticCompactionArchiveId(rawArchiveId) ? '' : rawArchiveId;
+  const trigger = text(item.trigger);
+  const reasonCode = text(item.reasonCode);
+  const reason = text(item.reason);
+  const resultStatus = text(item.resultStatus ?? item.status);
+  const resultStrategy = text(item.resultStrategy ?? item.strategy);
+  const tokensBefore = Number.isFinite(Number(item.tokensBefore)) && Number(item.tokensBefore) > 0
+    ? Math.round(Number(item.tokensBefore)) : 0;
+  const tokensAfter = Number.isFinite(Number(item.tokensAfter)) && Number(item.tokensAfter) > 0
+    ? Math.round(Number(item.tokensAfter)) : 0;
+  const tokenCountKind = text(item.tokenCountKind);
+  if (!archiveId && !trigger && !reasonCode && !reason && !resultStatus && tokensBefore === 0) {
+    return null;
+  }
+  return {
+    archiveId,
+    trigger,
+    reasonCode,
+    reason,
+    resultStatus,
+    resultStrategy,
+    tokensBefore,
+    tokensAfter,
+    tokenCountKind,
+  };
+}
+
 /** Normalize one snapshot; null when it carries nothing worth a rail. */
 export function projectTurnContextRail(
   snapshot: unknown,
@@ -144,7 +177,8 @@ export function projectTurnContextRail(
     ? normalizeTurnContextGit(source.git) ?? normalizeTurnContextGit(host.currentGit?.())
     : null;
   const checklist = normalizeTurnContextChecklist(source.todos);
-  if (!modelId && !tools.length && !modes.length && !roots.length && !checklist) return null;
+  const compaction = normalizeCompaction(source.compaction);
+  if (!modelId && !tools.length && !modes.length && !roots.length && !checklist && !compaction) return null;
   return {
     modelId,
     modelLabel: modelId ? (text(host.modelLabel?.(modelId)) || modelId) : '',
@@ -154,5 +188,6 @@ export function projectTurnContextRail(
     roots: roots.map((root, index) => ({ ...root, branch: turnContextRootBranch(git, root.path, index === 0) })),
     git,
     checklist,
+    compaction,
   };
 }

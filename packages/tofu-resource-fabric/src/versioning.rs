@@ -10,6 +10,7 @@
 //! resolution would otherwise be invisible.
 
 use crate::access::AccessKind;
+use crate::domain::MAX_FILESYSTEM_ID_BYTES;
 use crate::error::{codes, FabricError, Result};
 use crate::ids::{NodeId, ResourceId};
 use crate::path::normalize_relative;
@@ -54,7 +55,7 @@ pub struct FileVersion {
 impl FileVersion {
     pub fn validate(&self) -> Result<()> {
         normalize_relative(&self.relative)?;
-        if self.filesystem_id.is_empty() || self.filesystem_id.len() > 128 {
+        if self.filesystem_id.is_empty() || self.filesystem_id.len() > MAX_FILESYSTEM_ID_BYTES {
             return Err(FabricError::new(
                 codes::INVALID,
                 "filesystem_id must be 1..=128 bytes",

@@ -1204,6 +1204,13 @@ components:
         programLimits:
           type: object
           additionalProperties: true
+        editOutcomes:
+          type: array
+          items: {$ref: '#/components/schemas/TurnToolEditOutcome'}
+          description: Authoritative per-edit outcomes parsed server-side with closed EK_* error taxonomy.
+        _swarmSnapshot:
+          $ref: '#/components/schemas/JsonObject'
+          description: Server-hydrated settled or live swarm agent snapshot for spawn_agents rounds.
         _snapshotToolResult: {$ref: '#/components/schemas/SnapshotToolResultReference'}
         _snapshotDocumentRefs:
           $ref: '#/components/schemas/SnapshotDocumentReferences'
@@ -1369,7 +1376,13 @@ components:
         input: {}
         llmRound:
           oneOf: [{type: integer, minimum: 0}, {type: 'null'}]
-        result: {$ref: '#/components/schemas/TurnToolResult'}
+        result:
+          $ref: '#/components/schemas/TurnToolResult'
+          description: >-
+            Thin by construction: producers omit `result.content` when the
+            sibling TurnToolRound carries `toolContent`; readers resolve the
+            body from that round by segment `id` (or `roundRef`) and only
+            fall back to inline content on legacy stored segments.
         roundRef:
           type: string
           description: >-
@@ -1506,6 +1519,86 @@ components:
       properties:
         id: {type: string}
         title: {type: string}
+    TurnToolEditOutcome:
+      type: object
+      additionalProperties: false
+      required: [index, ok]
+      properties:
+        index: {type: integer, minimum: 0}
+        ok: {type: boolean}
+        path: {type: string}
+        operation: {type: string, maxLength: 64}
+        kind: {type: string, maxLength: 64}
+        message: {type: string}
+        body: {type: string}
+    TurnInjectionPayload:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [swarm_update, task_notification]
+        agentId: {type: string, maxLength: 160}
+        role: {type: string, maxLength: 80}
+        status: {type: string, maxLength: 64}
+        elapsed: {type: string, maxLength: 64}
+        tokens: {type: string, maxLength: 64}
+        outputFile: {type: string, maxLength: 512}
+        error: {type: string, maxLength: 2000}
+        preview: {type: string, maxLength: 8000}
+        previewTruncated: {type: boolean}
+        running:
+          oneOf: [{type: integer, minimum: 0}, {type: 'null'}]
+        pending:
+          oneOf: [{type: integer, minimum: 0}, {type: 'null'}]
+    TurnIntentPayload:
+      type: object
+      additionalProperties: false
+      required: [intent]
+      properties:
+        intent:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[a-z][a-z0-9._-]{0,127}$'
+        params: {$ref: '#/components/schemas/JsonObject'}
+        displayLabel:
+          type: string
+          maxLength: 500
+    TurnWakeEvent:
+      type: object
+      additionalProperties: false
+      required: [kind, tone, labelKey, labelFallback]
+      properties:
+        kind:
+          type: string
+          enum:
+            - worker_settlement
+            - project_report
+            - project_question
+            - project_message
+            - watchdog_alert
+            - watchdog_resume
+            - watchdog_check
+            - watch_event
+            - system_event
+            - machine_brief
+        tone:
+          type: string
+          enum: [success, warning, danger, info, muted]
+        labelKey: {type: string, maxLength: 128}
+        labelFallback: {type: string, maxLength: 160}
+        summary: {type: string, maxLength: 1000}
+    TurnControlOutcome:
+      type: object
+      additionalProperties: false
+      properties:
+        silent: {type: boolean}
+        endTurnReason:
+          oneOf: [{type: string, maxLength: 64}, {type: 'null'}]
+        idleWait: {type: boolean}
+        displayContent: {type: string}
     TurnInjectionPreview:
       type: object
       additionalProperties: true
@@ -1517,6 +1610,7 @@ components:
           description: Exact durable delivery intent consumed by this receipt; never inferred from command text.
         commandId: {type: string}
         backgroundCommand: {$ref: '#/components/schemas/BackgroundCommandCompletion'}
+        injectionPayload: {$ref: '#/components/schemas/TurnInjectionPayload'}
         textTruncated: {type: boolean}
         text: {type: string}
         agentId: {type: string}
@@ -2304,6 +2398,56 @@ components:
         overBudgetDroppedCount: {type: integer, minimum: 0, maximum: 2147483647}
         detailCompacted: {type: boolean}
         compacted: {type: boolean}
+    TurnEvidenceSource:
+      type: object
+      additionalProperties: false
+      required: [id, url, title]
+      properties:
+        id:
+          type: string
+          pattern: '^S[1-9][0-9]{0,5}$'
+        url: {type: string, minLength: 1, maxLength: 2048}
+        domain: {type: string, maxLength: 256}
+        title: {type: string, minLength: 1, maxLength: 1000}
+        publisher: {type: string, maxLength: 256}
+        published: {type: string, maxLength: 128}
+        excerpt: {type: string, maxLength: 4000}
+        source: {type: string, maxLength: 128}
+        fetched: {type: boolean}
+        toolCallId: {type: string, maxLength: 256}
+    TurnEvidenceMedia:
+      type: object
+      additionalProperties: false
+      required: [id, kind, alt]
+      properties:
+        id:
+          type: string
+          pattern: '^M[1-9][0-9]{0,5}$'
+        kind: {type: string, enum: [image]}
+        assetId: {type: string, maxLength: 256}
+        url: {type: string, maxLength: 2048}
+        alt: {type: string, minLength: 1, maxLength: 1000}
+        caption: {type: string, maxLength: 1000}
+        mime: {type: string, maxLength: 64}
+        width: {type: integer, minimum: 1, maximum: 65536}
+        height: {type: integer, minimum: 1, maximum: 65536}
+        sourceId:
+          type: string
+          pattern: '^S[1-9][0-9]{0,5}$'
+        toolCallId: {type: string, maxLength: 256}
+    TurnEvidenceLedger:
+      type: object
+      additionalProperties: false
+      required: [version, sources, media]
+      description: Turn-scoped grounded evidence handles (S1.., M1..) emitted by tool execution for streaming citations and side-by-side media presentation without inflating model prose.
+      properties:
+        version: {const: 1}
+        sources:
+          type: array
+          items: {$ref: '#/components/schemas/TurnEvidenceSource'}
+        media:
+          type: array
+          items: {$ref: '#/components/schemas/TurnEvidenceMedia'}
     TurnProjection:
       type: object
       # This is the public backend/frontend ownership boundary. Historical
@@ -2318,6 +2462,7 @@ components:
           items: {$ref: '#/components/schemas/TurnToolRound'}
         activityTimeline: {$ref: '#/components/schemas/TurnActivityTimeline'}
         timingTrace: {$ref: '#/components/schemas/TurnTimingTrace'}
+        evidenceLedger: {$ref: '#/components/schemas/TurnEvidenceLedger'}
         segments:
           type: array
           items: {$ref: '#/components/schemas/TurnContentSegment'}
@@ -2328,7 +2473,7 @@ components:
         usageComplete: {type: boolean}
         # Authoritative settled-cost snapshot, folded by the projection
         # authority from the turn's accumulated usage with the single
-        # lib.cost formula. The finish footer / cost popover read this
+        # tofu_core_utils::cost_engine formula. The finish footer / cost popover read this
         # top-level total; apiRounds stays the per-round breakdown ledger.
         cost: {$ref: '#/components/schemas/JsonObject'}
         apiRounds:
@@ -2362,6 +2507,9 @@ components:
         imageGeneration: {$ref: '#/components/schemas/TurnImageGeneration'}
         proposedPlan: {$ref: '#/components/schemas/TurnProposedPlan'}
         planExecution: {$ref: '#/components/schemas/TurnPlanExecution'}
+        turnIntent: {$ref: '#/components/schemas/TurnIntentPayload'}
+        wakeEvent: {$ref: '#/components/schemas/TurnWakeEvent'}
+        controlOutcome: {$ref: '#/components/schemas/TurnControlOutcome'}
 
         usageRecovery:
           type: object
@@ -2572,6 +2720,14 @@ components:
             - {type: 'null'}
         providerFinishReason:
           oneOf: [{type: string}, {type: 'null'}]
+        finishReason:
+          description: Engine terminal finish reason recorded with the settlement (legacy readers).
+          x-tofu-fixture-skip: true
+          oneOf: [{type: string, maxLength: 64}, {type: 'null'}]
+        usage:
+          description: Token accounting captured with the terminal settlement.
+          x-tofu-fixture-skip: true
+          $ref: '#/components/schemas/JsonObject'
         error:
           oneOf:
             - $ref: '#/components/schemas/JsonObject'
@@ -2594,6 +2750,15 @@ components:
           propertyNames: {type: string, minLength: 1, maxLength: 256}
           additionalProperties:
             $ref: '#/components/schemas/CoordinatorWorkerObservation'
+        endTurnReason:
+          type: string
+          enum: [awaiting_human, done, blocked]
+          description: "Structured turn-close declaration parsed from [END_TURN: ...] before stripping the machine token from visible prose."
+          x-tofu-fixture-skip: true
+        silent:
+          type: boolean
+          description: "True when the assistant settled with bare [SILENT] on an internal coordination notice; visible prose stays empty."
+          x-tofu-fixture-skip: true
     AppendSettledTurnSettlement:
       type: object
       additionalProperties: false
@@ -2608,6 +2773,14 @@ components:
             - {type: 'null'}
         providerFinishReason:
           oneOf: [{type: string}, {type: 'null'}]
+        finishReason:
+          description: Engine terminal finish reason recorded with the settlement (legacy readers).
+          x-tofu-fixture-skip: true
+          oneOf: [{type: string, maxLength: 64}, {type: 'null'}]
+        usage:
+          description: Token accounting captured with the terminal settlement.
+          x-tofu-fixture-skip: true
+          $ref: '#/components/schemas/JsonObject'
         error:
           oneOf:
             - $ref: '#/components/schemas/JsonObject'
@@ -2622,6 +2795,15 @@ components:
           maxItems: 8
           items: {$ref: '#/components/schemas/TurnRetryReceipt'}
           description: Bounded durable receipts for discarded whole-turn automatic retries.
+        endTurnReason:
+          type: string
+          enum: [awaiting_human, done, blocked]
+          description: "Structured turn-close declaration parsed from [END_TURN: ...] before stripping the machine token from visible prose."
+          x-tofu-fixture-skip: true
+        silent:
+          type: boolean
+          description: "True when the assistant settled with bare [SILENT] on an internal coordination notice; visible prose stays empty."
+          x-tofu-fixture-skip: true
     ConversationQueueItem:
       type: object
       additionalProperties: false
@@ -3278,6 +3460,7 @@ components:
         commandId: {type: string, minLength: 1, maxLength: 256}
         inputTurn: {}
         message: {}
+        turnIntent: {$ref: '#/components/schemas/TurnIntentPayload'}
         config: {$ref: '#/components/schemas/JsonObject'}
         laneId: {type: string}
         parentTurnId:

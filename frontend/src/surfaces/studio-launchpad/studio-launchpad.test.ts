@@ -13,11 +13,9 @@ describe('StudioLaunchpadSurface', () => {
     document.body.appendChild(host);
 
     const onLaunchCard = vi.fn();
-    const onOpenEdition = vi.fn();
     const handle = mountStudioLaunchpadSurface(host, {
       t: key => `[${key}]`,
       onLaunchCard,
-      onOpenEdition,
       language: 'zh',
     });
 
@@ -28,14 +26,14 @@ describe('StudioLaunchpadSurface', () => {
     const cards = host.querySelectorAll<HTMLButtonElement>('.welcome-studio-card');
     expect(cards.length).toBe(4);
     expect(Array.from(cards).map(el => el.dataset.studioCard)).toEqual([
-      'office', 'paper', 'deliverables', 'subscriptions',
+      'project', 'paper', 'knowledge', 'deliverables',
     ]);
 
     cards[1].click();
     expect(onLaunchCard).toHaveBeenCalledWith('paper');
 
-    host.querySelector<HTMLButtonElement>('.welcome-studio-edition-link')!.click();
-    expect(onOpenEdition).toHaveBeenCalledTimes(1);
+    expect(cards[1].querySelector('.welcome-studio-card__title')?.textContent?.trim()).toBe('[welcome.intent.paperTitle]');
+    expect(cards[1].querySelector('.welcome-studio-card__desc')?.textContent?.trim()).toBe('[welcome.intent.paperDesc]');
 
     // Re-mounting same host patches incrementally without rebuilding card DOM identity
     const firstCardNode = cards[0];

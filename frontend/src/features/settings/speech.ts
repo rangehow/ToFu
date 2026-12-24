@@ -7,8 +7,7 @@
  * existing model-routing-authority queue and complete-response adopter.
  */
 
-import { featureRegistry } from '../../feature-registry';
-import type { I18nKey } from '../../i18n';
+import { featureGlobals, translateFeatureStrict as translate } from '../feature-context';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
 import {audioCapabilities, type AudioCapabilities} from '../voice/audio-capabilities';
 import {runModelRoutingMutation, type ModelRoutingMutationResult} from './model-routing-authority';
@@ -61,17 +60,7 @@ let panelScope: LifecycleScope | null = null;
 let statusGeneration = 0;
 
 function globals(): SpeechWindow {
-  return featureRegistry as unknown as SpeechWindow;
-}
-
-function translate(key: I18nKey, fallback: string): string {
-  try {
-    const translated = globals().t?.(key);
-    if (translated && translated !== key) return translated;
-  } catch (error: unknown) {
-    console.debug('[Speech] translation unavailable', error);
-  }
-  return fallback;
+  return featureGlobals<SpeechWindow>();
 }
 
 function routingDocument(): RoutingDocument | null {

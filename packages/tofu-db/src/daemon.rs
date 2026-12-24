@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::authority::AuthorityDatabase;
@@ -24,9 +23,7 @@ use crate::authority_gc::{
 };
 use crate::background_pack::BackgroundPacker;
 use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
-use crate::generated_storage_v2::{
-    MAX_DAEMON_AUTH_SECRET_BYTES, MIN_DAEMON_AUTH_SECRET_BYTES, PROTOCOL_VERSION,
-};
+use crate::generated_storage_v2::PROTOCOL_VERSION;
 use crate::listener::{LoopbackListenerConfig, LoopbackListenerMetrics, LoopbackServer};
 use crate::maintenance::{MaintenanceScheduler, MaintenanceSchedulerConfig, MaintenanceScope};
 use crate::resource_probe::{
@@ -37,7 +34,6 @@ use crate::semantic::AuthenticatedScope;
 use crate::server::{FrameAdmissionBudget, StorageV2Authenticator};
 use crate::turn_search_projection::TurnSearchProjection;
 
-const AUTH_TOKEN_DOMAIN: &[u8] = b"tofu.storage.v2.auth-token\0";
 const MAX_READINESS_BYTES: usize = 4_096;
 
 pub struct DaemonConfig {
@@ -222,8 +218,21 @@ pub const DEFAULT_WAL_FLUSH_INTERVAL: std::time::Duration = std::time::Duration:
 /// the packer never blocks on adoption and rotation-time backlog stays
 /// near zero. The engine's three-phase lane semantics are pinned by
 /// `engine::tests::prepared_adoption_*`; this loop is plumbing only.
+#[cfg(test)]
 pub(crate) fn run_pack_adoption_driver(
     database: Arc<Mutex<AuthorityDatabase>>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let blocks = match crate::authority_admission::lock_authority_notifying(&database) {
+        Ok(guard) => guard.block_store_shared(),
+        Err(_) => return,
+    };
+    run_pack_adoption_driver_with_blocks(database, blocks, stopping);
+}
+
+fn run_pack_adoption_driver_with_blocks(
+    database: Arc<Mutex<AuthorityDatabase>>,
+    blocks: Arc<crate::block::BlockStore>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
@@ -231,16 +240,8 @@ pub(crate) fn run_pack_adoption_driver(
     let mut hot_sample = crate::fsync_stats::foreground_hotness_sampler();
     while !stopping.load(Ordering::Acquire) {
         if crate::fsync_stats::defer_background_work(&mut hot_sample) {
-            let backlog = crate::authority_admission::lock_authority_notifying(&database)
-                .ok()
-                .and_then(|guard| {
-                    guard.writer_engine().ok().and_then(|engine| {
-                        engine
-                            .block_store()
-                            .unpublished_background_segment_ids()
-                            .ok()
-                    })
-                })
+            let backlog = blocks
+                .unpublished_background_segment_ids()
                 .map_or(0, |ids| ids.len());
             if backlog < 2 {
                 if !stopping.load(Ordering::Acquire) {
@@ -249,6 +250,10 @@ pub(crate) fn run_pack_adoption_driver(
                 continue;
             }
         }
+        // Capture the pack revision BEFORE probing under the authority lock so
+        // any completion or publication-lane release occurring after the probe
+        // advances the revision and prevents a lost wakeup.
+        let observed = blocks.background_pack_revision();
         let mut prepared = {
             let mut guard = match crate::authority_admission::lock_authority_notifying(&database) {
                 Ok(guard) => guard,
@@ -262,7 +267,8 @@ pub(crate) fn run_pack_adoption_driver(
                     drop(_hold);
                     drop(guard);
                     if !stopping.load(Ordering::Acquire) {
-                        std::thread::park_timeout(std::time::Duration::from_millis(25));
+                        let _ =
+                            blocks.wait_for_background_pack_change_until_stop(observed, &stopping);
                     }
                     continue;
                 }
@@ -307,6 +313,31 @@ pub(crate) fn run_pack_adoption_driver(
     }
 }
 
+/// Parks on the active WAL barrier off the authority mutex until the WAL is
+/// covered while authority is held, so the `rotation.prepare` hold never waits
+/// on an fsync. Bytes appended while reacquiring the authority lock restart
+/// the off-lock wait; a barrier failure returns the guard so the preparation
+/// observes and handles the latch itself.
+fn await_rotation_handover_wal_covered<'a>(
+    database: &'a Mutex<AuthorityDatabase>,
+    mut guard: crate::authority_admission::NotifyingAuthorityGuard<'a>,
+) -> Option<crate::authority_admission::NotifyingAuthorityGuard<'a>> {
+    loop {
+        let Some((barrier, target_len)) = guard.rotation_handover_unsynced_wal() else {
+            return Some(guard);
+        };
+        drop(guard);
+        let waited = barrier.wait_synced(
+            target_len,
+            std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
+        );
+        guard = crate::authority_admission::lock_authority_notifying(database).ok()?;
+        if waited.is_err() {
+            return Some(guard);
+        }
+    }
+}
+
 /// Dedicated rotation-checkpoint driver. At multi-writer rates the WAL
 /// rotation threshold is reached every few seconds, and the synchronous
 /// checkpoint writes the unprepared history tail (~58 MiB) inside the
@@ -323,7 +354,11 @@ pub(crate) fn run_rotation_driver(
     use std::sync::atomic::Ordering;
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_ROTATION_DRIVER);
     while !stopping.load(Ordering::Acquire) {
-        let prepared = {
+        // Capture generation BEFORE acquiring the authority lock so any signal
+        // emitted during or after `take_prepared_rotation()` cannot be missed
+        // before parking.
+        let since = rotation_barrier.generation();
+        let (prepared, pending_busy) = {
             // Blocking acquisition: a try_lock poll starves under writer
             // convoys (freshly arriving writers always beat the sleeping
             // driver), allowing the durable backlog to grow without catchup.
@@ -337,22 +372,85 @@ pub(crate) fn run_rotation_driver(
                 Err(_) => return,
             };
             drop(waiting);
-            let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
-            guard.take_prepared_rotation()
+            if let Some(plan) = guard.rotation_handover_prestage_plan() {
+                // Pre-stage the successor WAL file and pre-wait on the WAL sync
+                // barrier outside the authority mutex so `rotation.prepare`
+                // skips file creation, dir fsync, and bulk WAL waiting while
+                // holding the global writer lock.
+                drop(guard);
+                let prestaged = crate::engine::prestage_rotation_handover(&plan)
+                    .map_err(|error| {
+                        crate::engine_log::warn(
+                            "rotation_checkpoint",
+                            &format!(
+                                "handover WAL pre-stage failed (prepare falls back to in-hold create): {error}"
+                            ),
+                        );
+                        error
+                    })
+                    .ok();
+                let waiting_after_prestage = crate::fsync_stats::StageTimer::diagnostic(
+                    crate::fsync_stats::STAGE_ROTATION_PREPARE_WAIT,
+                );
+                let guard = match crate::authority_admission::lock_authority_notifying(&database) {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
+                drop(waiting_after_prestage);
+                // Foreground writers can append new WAL bytes while this
+                // driver waits to reacquire the authority lock, so the
+                // off-lock wait repeats until the WAL is covered at the
+                // moment authority is held: `rotation.prepare` never blocks
+                // on an fsync while holding the global writer lock.
+                let Some(mut guard) = await_rotation_handover_wal_covered(&database, guard) else {
+                    return;
+                };
+                let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
+                let taken = guard.take_prepared_rotation_with_prestaged(prestaged);
+                let busy = guard.rotation_work_pending();
+                (taken, busy)
+            } else {
+                let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
+                let taken = guard.take_prepared_rotation();
+                let busy = guard.rotation_work_pending();
+                (taken, busy)
+            }
         };
-        let Ok(Some(work)) = prepared else {
-            // Event-driven start: prepare sites signal this barrier, so the
-            // bounded park is only the liveness fallback (a missed signal
-            // costs one slice, never correctness — the probe is re-taken).
-            let since = rotation_barrier.generation();
-            rotation_barrier.park(since, std::time::Duration::from_millis(10));
-            continue;
+        let work = match prepared {
+            Ok(Some(work)) => work,
+            Ok(None) => {
+                if !stopping.load(Ordering::Acquire) {
+                    if pending_busy {
+                        // Active rotation waiting on a busy publication lane or
+                        // retired-WAL drain: wake on barrier signal or bounded retry.
+                        rotation_barrier.park(since, std::time::Duration::from_millis(10));
+                    } else {
+                        // Completely idle: pure event-driven wait with zero polling wakeups.
+                        rotation_barrier.wait(since);
+                    }
+                }
+                continue;
+            }
+            Err(_) => {
+                if !stopping.load(Ordering::Acquire) {
+                    rotation_barrier.park(since, std::time::Duration::from_millis(250));
+                }
+                continue;
+            }
         };
         let (prepared, outcome) = match work {
-            crate::engine::RotationWork::Fresh(prepared) => {
+            crate::engine::RotationWork::Fresh(mut prepared) => {
                 let _encode = crate::fsync_stats::StageTimer::diagnostic(
                     crate::fsync_stats::STAGE_ROTATION_PREFIX_ENCODE,
                 );
+                // Trim any preallocated zero-tail from the sealed predecessor
+                // WAL off-mutex (detached during `rotation.prepare`).
+                if let Err(error) = prepared.trim_sealed_predecessor_wal() {
+                    crate::engine_log::warn(
+                        "rotation_checkpoint",
+                        &format!("sealed predecessor WAL tail trim failed (non-fatal): {error}"),
+                    );
+                }
                 // Encode outside the authority mutex (the take-scope guard
                 // is already dropped): a parked `Deferred` pair skips this
                 // step entirely, which is the whole point of the slot. The
@@ -507,19 +605,30 @@ impl RotationDriver {
 /// Thread owner for [`run_pack_adoption_driver`].
 pub(crate) struct PackAdoptionDriver {
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    blocks: Arc<crate::block::BlockStore>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl PackAdoptionDriver {
     pub(crate) fn start(database: Arc<Mutex<AuthorityDatabase>>) -> io::Result<Self> {
+        let blocks = {
+            let guard = database
+                .lock()
+                .map_err(|_| io::Error::other("authority mutex poisoned"))?;
+            guard.block_store_shared()
+        };
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
+        let worker_blocks = Arc::clone(&blocks);
         let worker = std::thread::Builder::new()
             .name("tofu-db-pack-adopt".to_owned())
             .stack_size(512 * 1024)
-            .spawn(move || run_pack_adoption_driver(database, worker_stopping))?;
+            .spawn(move || {
+                run_pack_adoption_driver_with_blocks(database, worker_blocks, worker_stopping)
+            })?;
         Ok(Self {
             stopping,
+            blocks,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -527,6 +636,7 @@ impl PackAdoptionDriver {
     pub(crate) fn signal_stop(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.blocks.wake_background_packer();
         if let Ok(guard) = self.worker.lock() {
             if let Some(worker) = guard.as_ref() {
                 worker.thread().unpark();
@@ -551,19 +661,7 @@ impl PackAdoptionDriver {
     }
 }
 
-pub fn derive_auth_token(secret: &[u8]) -> io::Result<[u8; 32]> {
-    if !(MIN_DAEMON_AUTH_SECRET_BYTES..=MAX_DAEMON_AUTH_SECRET_BYTES).contains(&secret.len())
-        || !secret.is_ascii()
-    {
-        return Err(invalid_input(
-            "TOFU_STORAGE_TOKEN must contain 32..256 ASCII bytes",
-        ));
-    }
-    let mut digest = Sha256::new();
-    digest.update(AUTH_TOKEN_DOMAIN);
-    digest.update(secret);
-    Ok(digest.finalize().into())
-}
+pub use tofu_contracts::storage_protocol::derive_auth_token;
 
 /// Graceful-stop WAL retirement on both engines (main authority + search
 /// projection). The authority retires its window through the rotation
@@ -687,10 +785,150 @@ pub(crate) fn reclaim_watch(
     )))
 }
 
+#[cfg(unix)]
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_shutdown_signal(_: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+#[cfg(unix)]
+type SignalHandler = libc::sighandler_t;
+
+#[cfg(unix)]
+fn install_signal_pair(
+    install: &mut dyn FnMut(libc::c_int, SignalHandler) -> SignalHandler,
+) -> io::Result<(SignalHandler, SignalHandler)> {
+    let handler = on_shutdown_signal as *const () as SignalHandler;
+    let previous_term = install(libc::SIGTERM, handler);
+    if previous_term == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    let previous_int = install(libc::SIGINT, handler);
+    if previous_int == libc::SIG_ERR {
+        let error = io::Error::last_os_error();
+        let _ = install(libc::SIGTERM, previous_term);
+        return Err(error);
+    }
+    Ok((previous_term, previous_int))
+}
+
+#[cfg(unix)]
+struct ShutdownSignalInstallation {
+    active: usize,
+    previous_term: SignalHandler,
+    previous_int: SignalHandler,
+}
+
+#[cfg(unix)]
+static SHUTDOWN_SIGNAL_INSTALLATION: Mutex<Option<ShutdownSignalInstallation>> = Mutex::new(None);
+
+#[cfg(unix)]
+struct ShutdownSignalGuard;
+
+#[cfg(unix)]
+impl ShutdownSignalGuard {
+    fn install() -> io::Result<Self> {
+        let mut state = SHUTDOWN_SIGNAL_INSTALLATION
+            .lock()
+            .map_err(|_| io::Error::other("shutdown signal installation lock is poisoned"))?;
+        if let Some(installation) = state.as_mut() {
+            installation.active += 1;
+            return Ok(Self);
+        }
+        let (previous_term, previous_int) =
+            install_signal_pair(&mut |signum, handler| unsafe { libc::signal(signum, handler) })?;
+        *state = Some(ShutdownSignalInstallation {
+            active: 1,
+            previous_term,
+            previous_int,
+        });
+        Ok(Self)
+    }
+
+    fn requested(&self) -> bool {
+        shutdown_requested()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShutdownSignalGuard {
+    fn drop(&mut self) {
+        let Ok(mut state) = SHUTDOWN_SIGNAL_INSTALLATION.lock() else {
+            return;
+        };
+        let should_restore = {
+            let Some(installation) = state.as_mut() else {
+                return;
+            };
+            installation.active = installation.active.saturating_sub(1);
+            installation.active == 0
+        };
+        let Some(installation) = (if should_restore { state.take() } else { None }) else {
+            return;
+        };
+        drop(state);
+        unsafe {
+            libc::signal(libc::SIGTERM, installation.previous_term);
+            libc::signal(libc::SIGINT, installation.previous_int);
+        }
+    }
+}
+
+/// Non-Unix targets have no POSIX `SIGTERM`/`SIGINT` stop signal: the manager
+/// stops the daemon by closing its control pipe (EOF) and, when the exit wait
+/// expires, terminates the process. The guard stays a no-op so the startup
+/// `requested` checks keep the same shape without installing a signal handler.
+#[cfg(not(unix))]
+struct ShutdownSignalGuard;
+
+#[cfg(not(unix))]
+impl ShutdownSignalGuard {
+    fn install() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn requested(&self) -> bool {
+        false
+    }
+}
+
+fn abort_if_shutdown_requested(requested: &dyn Fn() -> bool, step: &str) -> io::Result<()> {
+    if requested() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("shutdown signal requested during startup ({step})"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
+    config: DaemonConfig,
+    parent_lease_reader: R,
+    readiness_writer: &mut W,
+) -> io::Result<LoopbackListenerMetrics> {
+    let signals = ShutdownSignalGuard::install()?;
+    #[cfg(all(test, unix))]
+    let _serial = TEST_SIGNAL_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    serve_supervised_with(config, parent_lease_reader, readiness_writer, || {
+        signals.requested()
+    })
+}
+
+fn serve_supervised_with<R: Read + Send + 'static, W: Write>(
     mut config: DaemonConfig,
     parent_lease_reader: R,
     readiness_writer: &mut W,
+    requested_shutdown: impl Fn() -> bool,
 ) -> io::Result<LoopbackListenerMetrics> {
     if config.fastpath.is_some() && std::env::var_os("TOFU_DB_DISABLE_ONLINE_BACKGROUND").is_some()
     {
@@ -714,14 +952,17 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         Some(fastpath) => match fastpath.prepare(config.at_rest_key.clone()) {
             Ok(lease) => Some(lease),
             Err(error) => {
-                let declined = config.fastpath_admission
+                let refusal = if config.fastpath_admission
                     == crate::fastpath::FastpathAdmission::Auto
                     && !crate::fastpath::relocation_is_fenced(&config.data_dir)
-                    && crate::fastpath::admission_refusal(&error).is_some();
-                if !declined {
+                {
+                    crate::fastpath::admission_refusal(&error)
+                } else {
+                    None
+                };
+                let Some(refusal) = refusal else {
                     return Err(error);
-                }
-                let refusal = crate::fastpath::admission_refusal(&error).unwrap();
+                };
                 // Bounded: the whole readiness line must stay within its cap.
                 let declined = serde_json::json!({
                     "reason": refusal.reason,
@@ -764,26 +1005,35 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         config.maintenance =
             MaintenanceSchedulerConfig::from_resource_budget(config.resource_budget);
     }
+    abort_if_shutdown_requested(&requested_shutdown, "before authority open")?;
     let at_rest_key = config.at_rest_key.clone();
     let mut authority =
         crate::engine_log::lifecycle_step("startup_timing", "authority_open", || {
             AuthorityDatabase::open_with_key(&config.data_dir, at_rest_key)
         })?;
+    abort_if_shutdown_requested(&requested_shutdown, "after authority open")?;
     // Probe-sized hot-data residency before any read traffic: the legacy
     // fixed defaults (32/16 MiB) thrash on large hosts, and every miss on a
     // network volume is a round trip (2026-09-22 incident).
-    authority.configure_hot_data_caches(
-        config.resource_budget.block_cache_bytes,
-        config.resource_budget.entity_page_cache_bytes,
-    )?;
+    crate::engine_log::lifecycle_step("startup_timing", "configure_hot_data_caches", || {
+        authority.configure_hot_data_caches(
+            config.resource_budget.block_cache_bytes,
+            config.resource_budget.entity_page_cache_bytes,
+        )
+    })?;
+    authority.configure_resident_projections_budget(
+        config.resource_budget.resident_projections_max_bytes,
+    );
     // Probe-derived write-path budgets (overlay triggers, materialization
     // step, segment index cache) before any commit traffic.
-    authority.configure_write_path_budgets(
-        config.resource_budget.overlay_budget_bytes,
-        config.resource_budget.overlay_wal_watermark_bytes,
-        config.resource_budget.checkpoint_materialize_batch_bytes,
-        config.resource_budget.payload_segment_cache_bytes,
-    )?;
+    crate::engine_log::lifecycle_step("startup_timing", "configure_write_path_budgets", || {
+        authority.configure_write_path_budgets(
+            config.resource_budget.overlay_budget_bytes,
+            config.resource_budget.overlay_wal_watermark_bytes,
+            config.resource_budget.checkpoint_materialize_batch_bytes,
+            config.resource_budget.payload_segment_cache_bytes,
+        )
+    })?;
     // Both tiers keep their acknowledgement contract while the physical WAL
     // write and the barrier move to the barrier driver's threads: every
     // connection's commits queue their frame under the authority mutex and
@@ -795,35 +1045,60 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
     if config.wal_durability == crate::wal::WalDurability::Normal {
         authority.set_wal_durability(config.wal_durability)?;
     }
-    let (wal_barrier, wal_barrier_driver) = crate::wal::WalBarrierDriver::start_buffered(
-        authority.wal_vfs()?,
-        authority.wal_path()?,
-        config.wal_durability,
-        match config.wal_durability {
-            crate::wal::WalDurability::Strict => std::time::Duration::from_millis(1),
-            crate::wal::WalDurability::Normal => config.wal_flush_interval,
-        },
-        crate::wal::WalBarrierDriver::capacity_for_headroom(
-            config.resource_budget.snapshot.memory_headroom_bytes,
-        ),
-    )?;
-    authority.attach_wal_barrier(&wal_barrier)?;
+    let (wal_barrier, wal_barrier_driver) =
+        crate::engine_log::lifecycle_step("startup_timing", "wal_barrier_start", || {
+            crate::wal::WalBarrierDriver::start_buffered(
+                authority.wal_vfs()?,
+                authority.wal_path()?,
+                config.wal_durability,
+                match config.wal_durability {
+                    crate::wal::WalDurability::Strict => std::time::Duration::from_millis(1),
+                    crate::wal::WalDurability::Normal => config.wal_flush_interval,
+                },
+                crate::wal::WalBarrierDriver::capacity_for_headroom(
+                    config.resource_budget.snapshot.memory_headroom_bytes,
+                ),
+            )
+        })?;
+    crate::engine_log::lifecycle_step("startup_timing", "attach_wal_barrier", || {
+        authority.attach_wal_barrier(&wal_barrier)
+    })?;
     if let Some(tenant) = config.scope.tenant_id {
-        crate::conversation_header::trash_migration::require_no_pending(
-            &authority,
-            tenant,
-            config.scope.owner_id,
-        )?;
+        crate::engine_log::lifecycle_step("startup_timing", "trash_migration_check", || {
+            crate::conversation_header::trash_migration::require_no_pending(
+                &authority,
+                tenant,
+                config.scope.owner_id,
+            )
+        })?;
     }
-    let authority_uuid = authority.authority_uuid();
-    authority.configure_timer_live_capacity(config.resource_budget.timer_live_capacity)?;
-
-    let foreground_admissions = authority.foreground_admissions();
-    let canonical_json_cache = Some(authority.canonical_json_cache_observer());
-    let decoded_chunk_cache = Some(authority.decoded_chunk_cache_observer());
-    authority.configure_blob_codecs(config.resource_budget.snapshot)?;
+    let (authority_uuid, foreground_admissions, canonical_json_cache, decoded_chunk_cache) =
+        crate::engine_log::lifecycle_step(
+            "startup_timing",
+            "configure_timer_live_capacity",
+            || {
+                let authority_uuid = authority.authority_uuid();
+                authority
+                    .configure_timer_live_capacity(config.resource_budget.timer_live_capacity)?;
+                let foreground_admissions = authority.foreground_admissions();
+                let canonical_json_cache = Some(authority.canonical_json_cache_observer());
+                let decoded_chunk_cache = Some(authority.decoded_chunk_cache_observer());
+                Ok((
+                    authority_uuid,
+                    foreground_admissions,
+                    canonical_json_cache,
+                    decoded_chunk_cache,
+                ))
+            },
+        )?;
+    crate::engine_log::lifecycle_step("startup_timing", "configure_blob_codecs", || {
+        authority.configure_blob_codecs(config.resource_budget.snapshot)
+    })?;
     let blob_codec_pool = Some(authority.blob_codec_pool_observer()?);
-    let published_queries = authority.enable_published_queries()?;
+    let published_queries =
+        crate::engine_log::lifecycle_step("startup_timing", "enable_published_queries", || {
+            authority.enable_published_queries()
+        })?;
     let database = Arc::new(Mutex::new(authority));
     let search_projection =
         crate::engine_log::lifecycle_step("startup_timing", "search_projection_prepare", || {
@@ -842,6 +1117,7 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
                 })
                 .transpose()
         })?;
+    abort_if_shutdown_requested(&requested_shutdown, "after search projection open")?;
     let authenticator = Arc::new(StorageV2Authenticator::new(
         &config.auth_token,
         config.scope,
@@ -850,11 +1126,32 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         config.listener,
     )?;
+    #[cfg(unix)]
+    let (listener, unix_socket_path) =
+        match unix_socket_path_for_authority(&config.data_dir, authority_uuid) {
+            Ok(candidate) => match listener.with_unix_socket(candidate.clone()) {
+                Ok(bound) => (bound, Some(candidate)),
+                Err(_) => {
+                    // Filesystems that disallow Unix sockets (e.g. some network
+                    // mounts) cleanly continue serving loopback TCP.
+                    let tcp_only = LoopbackServer::bind(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                        config.listener,
+                    )?;
+                    (tcp_only, None)
+                }
+            },
+            Err(_) => (listener, None),
+        };
+    #[cfg(not(unix))]
+    let unix_socket_path: Option<PathBuf> = None;
+    abort_if_shutdown_requested(&requested_shutdown, "before readiness")?;
     let address = listener.local_addr()?;
     let parent_lease = ParentLeaseMonitor::spawn(parent_lease_reader)?;
     write_readiness(
         readiness_writer,
         address.port(),
+        unix_socket_path.as_deref(),
         authority_uuid,
         &config,
         search_projection
@@ -1020,6 +1317,7 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
             crate::wal::WalDurability::Normal => "normal",
         }),
         wal_flush_interval_milliseconds: Some(config.wal_flush_interval.as_millis() as u64),
+        search_projection: search_projection.clone(),
         resource_budget: Some(resource_budget_json(
             &config,
             search_projection
@@ -1042,11 +1340,17 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         rotation_barrier,
         Some(published_queries),
         || {
+            if requested_shutdown() {
+                return Ok(false);
+            }
             if let Some(observer) = maintenance_observer.as_ref() {
                 observer.require_healthy()?;
             }
             if let Some(observer) = packer_observer.as_ref() {
                 observer.require_healthy()?;
+            }
+            if requested_shutdown() {
+                return Ok(false);
             }
             parent_lease.poll_alive()
         },
@@ -1147,6 +1451,19 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         &database_for_shutdown,
         search_projection_for_shutdown.as_ref(),
     );
+    if let Some(tenant) = config.scope.tenant_id {
+        let _ =
+            crate::engine_log::lifecycle_step("shutdown_timing", "trash_migration_hints", || {
+                if let Ok(guard) = database_for_shutdown.lock() {
+                    crate::conversation_header::trash_migration::record_pending_check_page_hints(
+                        &guard,
+                        tenant,
+                        config.scope.owner_id,
+                    );
+                }
+                Ok(())
+            });
+    }
     let _barrier_result = wal_barrier_driver.stop_and_join();
     if std::env::var_os("TOFU_DB_FSYNC_STATS").is_some() {
         eprintln!("fsync_stats: {}", crate::fsync_stats::report());
@@ -1217,6 +1534,7 @@ pub(crate) fn resource_budget_json(
         "wholeBlobProofCacheBytes": resource_budget.block_cache_bytes / crate::blob::decode_cache::whole_cache_budget_divisor(),
         "decodedBlobChunkCacheBytes": resource_budget.block_cache_bytes / crate::blob::decode_cache::HOT_CACHE_BUDGET_DIVISOR,
         "entityPageCacheBytes": resource_budget.entity_page_cache_bytes,
+        "residentProjectionsMaxBytes": resource_budget.resident_projections_max_bytes,
         "overlayBudgetBytes": resource_budget.overlay_budget_bytes,
         "overlayWalWatermarkBytes": resource_budget.overlay_wal_watermark_bytes,
         "checkpointMaterializeBatchBytes": resource_budget.checkpoint_materialize_batch_bytes,
@@ -1241,14 +1559,49 @@ pub(crate) fn resource_budget_json(
     })
 }
 
+// POSIX `sun_path` holds 104 bytes on macOS (108 on Linux); stay under 100 bytes.
+#[cfg(unix)]
+const UNIX_SOCKET_PATH_MAX_BYTES: usize = 100;
+
+#[cfg(unix)]
+fn prepare_unix_socket_path_in(base_dir: &Path, authority_uuid: uuid::Uuid) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // Always place the `0600` AF_UNIX socket inside a `0700` UID-verified local
+    // temp directory keyed by UID and authority UUID so: (1) there is no
+    // pre-chmod exposure window in shared temp storage, (2) `sun_path` stays
+    // under the 100-byte POSIX budget, (3) network/FUSE data_dir mounts never
+    // block socket creation, and (4) the readiness envelope never discloses the
+    // authority's `data_dir`.
+    let uid = crate::listener::current_uid()?;
+    let short_id = &authority_uuid.simple().to_string()[..16];
+    let dir = base_dir.join(format!("tofu-db-{uid}-{short_id}"));
+    let sock = dir.join("s.sock");
+    if sock.as_os_str().as_bytes().len() >= UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err(invalid_input(
+            "tofu-db unix socket path exceeds sun_path budget",
+        ));
+    }
+    crate::listener::ensure_private_unix_dir(&dir)?;
+    Ok(sock)
+}
+
+#[cfg(unix)]
+fn unix_socket_path_for_authority(
+    _data_dir: &Path,
+    authority_uuid: uuid::Uuid,
+) -> io::Result<PathBuf> {
+    prepare_unix_socket_path_in(&std::env::temp_dir(), authority_uuid)
+}
+
 fn write_readiness(
     writer: &mut impl Write,
     port: u16,
+    unix_socket: Option<&Path>,
     authority_uuid: uuid::Uuid,
     config: &DaemonConfig,
     search_projection_available: bool,
 ) -> io::Result<()> {
-    let mut encoded = serde_json::to_vec(&serde_json::json!({
+    let mut payload = serde_json::json!({
         "type": "storage.ready",
         "authorityUuid": authority_uuid.to_string(),
         "protocol": PROTOCOL_VERSION,
@@ -1264,8 +1617,15 @@ fn write_readiness(
         "resourceBudget": resource_budget_json(config, search_projection_available),
         "nativeFastpath": config.fastpath,
         "nativeFastpathDeclined": config.fastpath_declined,
-    }))
-    .map_err(|error| io::Error::other(format!("encode tofu-db readiness: {error}")))?;
+    });
+    if let (Some(sock), Some(obj)) = (unix_socket, payload.as_object_mut()) {
+        obj.insert(
+            "unixSocket".to_owned(),
+            serde_json::Value::String(sock.to_string_lossy().into_owned()),
+        );
+    }
+    let mut encoded = serde_json::to_vec(&payload)
+        .map_err(|error| io::Error::other(format!("encode tofu-db readiness: {error}")))?;
     if encoded.len() + 1 > MAX_READINESS_BYTES {
         return Err(io::Error::other("tofu-db readiness exceeded its bound"));
     }
@@ -1518,11 +1878,196 @@ pub(crate) fn pack_pace_bytes_per_second_from_env() -> Option<u64> {
     }
 }
 
+#[cfg(all(test, unix))]
+static TEST_SIGNAL_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(all(test, unix))]
+static TEST_SENTINEL_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(test, unix))]
+extern "C" fn test_sentinel_signal(_: libc::c_int) {
+    TEST_SENTINEL_SIGNAL.store(true, Ordering::SeqCst);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::generated_storage_v2::MAX_CONNECTION_REUSE_TARGET;
     use crate::resource_probe::LaunchResourceSnapshot;
+
+    #[test]
+    fn startup_stop_request_aborts_after_authority_open_before_projection_or_readiness() {
+        let directory = tempfile::tempdir().unwrap();
+        let authority = directory.path().join("authority");
+        AuthorityDatabase::initialize(&authority).unwrap();
+        let mut secret = [b'k'; 32];
+        let config = DaemonConfig::new(&authority, 11, Some(7), &mut secret).unwrap();
+
+        // The first admission check (before open) passes; the stop request
+        // arrives while the authority open is in flight and must abort after
+        // open, before any projection open or readiness publication.
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let requested = || checks.fetch_add(1, Ordering::SeqCst) > 0;
+        let mut readiness = Vec::new();
+        let error = serve_supervised_with(
+            config,
+            io::Cursor::new(Vec::new()),
+            &mut readiness,
+            requested,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            error.to_string().contains("after authority open"),
+            "{error}"
+        );
+        assert!(readiness.is_empty());
+
+        // A request already pending before startup refuses before opening.
+        let mut secret = [b'k'; 32];
+        let config = DaemonConfig::new(&authority, 11, Some(7), &mut secret).unwrap();
+        let mut readiness = Vec::new();
+        let error =
+            serve_supervised_with(config, io::Cursor::new(Vec::new()), &mut readiness, || true)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            error.to_string().contains("before authority open"),
+            "{error}"
+        );
+        assert!(readiness.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_handlers_record_signals_install_idempotently_and_restore_old_handlers() {
+        let _exclusive = TEST_SIGNAL_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        TEST_SENTINEL_SIGNAL.store(false, Ordering::SeqCst);
+        let sentinel = test_sentinel_signal as *const () as SignalHandler;
+        let prior_term = unsafe { libc::signal(libc::SIGTERM, sentinel) };
+        assert_ne!(prior_term, libc::SIG_ERR);
+
+        let first = ShutdownSignalGuard::install().unwrap();
+        assert!(!first.requested());
+        // A repeated/concurrent installer shares the handler and never clears
+        // an already-arrived request.
+        let nested = ShutdownSignalGuard::install().unwrap();
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0, "raise failed");
+        assert!(first.requested(), "SIGTERM was not recorded");
+        assert!(nested.requested());
+        let repeated = ShutdownSignalGuard::install().unwrap();
+        assert!(
+            shutdown_requested(),
+            "repeated installation cleared the pending stop request"
+        );
+        drop(repeated);
+        assert!(first.requested());
+        drop(nested);
+        assert!(first.requested(), "still-installed guard lost the request");
+        drop(first);
+
+        // Restoring the saved handler means a later SIGTERM reaches the old one.
+        assert!(!TEST_SENTINEL_SIGNAL.load(Ordering::SeqCst));
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(
+            TEST_SENTINEL_SIGNAL.load(Ordering::SeqCst),
+            "old SIGTERM handler was not restored"
+        );
+        unsafe {
+            libc::signal(libc::SIGTERM, prior_term);
+        }
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_installation_failure_is_reported_and_partial_install_is_rolled_back() {
+        let mut calls = Vec::new();
+        let mut install = |signum: libc::c_int, handler: SignalHandler| {
+            calls.push((signum, handler));
+            if signum == libc::SIGTERM {
+                7
+            } else {
+                libc::SIG_ERR
+            }
+        };
+        assert!(install_signal_pair(&mut install).is_err());
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, libc::SIGTERM);
+        assert_eq!(calls[1].0, libc::SIGINT);
+        assert_eq!(
+            calls[2],
+            (libc::SIGTERM, 7),
+            "prior SIGTERM handler restored"
+        );
+
+        let mut term_failure_calls = 0;
+        let mut install = |_: libc::c_int, _: SignalHandler| {
+            term_failure_calls += 1;
+            libc::SIG_ERR
+        };
+        assert!(install_signal_pair(&mut install).is_err());
+        assert_eq!(term_failure_calls, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_instances_share_one_signal_registration_without_clearing_each_other() {
+        let _exclusive = TEST_SIGNAL_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        let main = ShutdownSignalGuard::install().unwrap();
+        let (installed_tx, installed_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let guard = ShutdownSignalGuard::install().unwrap();
+            installed_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            guard.requested()
+        });
+        installed_rx.recv().unwrap();
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(main.requested(), "main instance did not see SIGTERM");
+        release_tx.send(()).unwrap();
+        assert!(
+            worker.join().unwrap(),
+            "concurrent instance did not see SIGTERM"
+        );
+        // Dropping one instance must not restore the old handler while the
+        // other still owns it, and must not clear the recorded request.
+        let late = ShutdownSignalGuard::install().unwrap();
+        assert!(late.requested());
+        drop(late);
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(
+            main.requested(),
+            "handler was restored despite active guard"
+        );
+        drop(main);
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_lease_eof_triggers_shutdown_without_sigkill() {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let monitor = ParentLeaseMonitor::spawn(reader).unwrap();
+        assert!(monitor.poll_alive().unwrap());
+        drop(writer); // EOF = manager closed the control pipe
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while monitor.poll_alive().unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "control-pipe EOF did not stop the parent lease monitor"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        monitor.join_if_finished().unwrap();
+    }
 
     #[test]
     fn a_graceful_stop_retires_the_wal_window_into_indexed_history_without_materializing_staged_blocks(
@@ -1688,11 +2233,12 @@ mod tests {
     #[test]
     fn supervised_serve_opens_existing_authority_and_emits_bounded_readiness() {
         let directory = tempfile::tempdir().unwrap();
-        let authority_uuid = AuthorityDatabase::initialize(directory.path())
+        let data_dir = directory.path().join("authority");
+        let authority_uuid = AuthorityDatabase::initialize(&data_dir)
             .unwrap()
             .authority_uuid();
         let mut secret = [b'y'; 32];
-        let config = DaemonConfig::new(directory.path(), 11, Some(7), &mut secret).unwrap();
+        let config = DaemonConfig::new(&data_dir, 11, Some(7), &mut secret).unwrap();
         let mut readiness = Vec::new();
         let metrics =
             serve_supervised(config, io::Cursor::new(Vec::new()), &mut readiness).unwrap();
@@ -1892,5 +2438,134 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_socket_path_uses_uid_scoped_private_subdir() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let uid = std::fs::metadata("/proc/self").unwrap().uid();
+        let authority_uuid = uuid::Uuid::new_v4();
+        let short_id = &authority_uuid.simple().to_string()[..16];
+        let sock = unix_socket_path_for_authority(Path::new("/unused"), authority_uuid).unwrap();
+        let parent = sock.parent().unwrap();
+        assert_eq!(sock.file_name().and_then(|n| n.to_str()), Some("s.sock"));
+        assert!(sock.as_os_str().as_bytes().len() < UNIX_SOCKET_PATH_MAX_BYTES);
+        assert_eq!(
+            parent.file_name().and_then(|n| n.to_str()),
+            Some(format!("tofu-db-{uid}-{short_id}").as_str())
+        );
+        let meta = std::fs::symlink_metadata(parent).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir(parent);
+
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = base.path().join(format!("tofu-db-{uid}-{short_id}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_unix_socket_path_in(base.path(), authority_uuid).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        let real = base.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        symlink(&real, &dir).unwrap();
+        assert!(prepare_unix_socket_path_in(base.path(), authority_uuid).is_err());
+
+        let too_long = base.path().join("x".repeat(90));
+        assert_eq!(
+            prepare_unix_socket_path_in(&too_long, authority_uuid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    /// A rotation driver that waits off-lock for the WAL barrier must recheck
+    /// after reacquiring authority: bytes appended while it was parked (or
+    /// while it waited to reacquire) otherwise land inside `rotation.prepare`
+    /// as an in-hold fsync wait, stalling every foreground writer and
+    /// producing `authority_hold rotation.prepare ... wal_barrier_wait` with
+    /// `deadline_elapsed` bursts behind it.
+    #[test]
+    fn rotation_handover_wal_wait_restarts_after_new_bytes_arrive_during_reacquire() {
+        use crate::entity::EntityKey;
+        use crate::vfs::{DeterministicVfs, Vfs};
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let dyn_vfs: Arc<dyn Vfs> = vfs.clone();
+        let mut database =
+            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), dyn_vfs).unwrap();
+        let barrier = crate::wal::WalBarrier::default();
+        database.attach_wal_barrier(&barrier).unwrap();
+        let database = Arc::new(Mutex::new(database));
+        let commit = |database: &Mutex<AuthorityDatabase>, label: &str| {
+            let mut guard = crate::authority_admission::lock_authority_notifying(database).unwrap();
+            let mut transaction = guard.begin(7, 11).unwrap();
+            guard
+                .entity_put(
+                    &mut transaction,
+                    EntityKey::new(7, 11, "records", label.as_bytes()).unwrap(),
+                    label.as_bytes().to_vec(),
+                )
+                .unwrap();
+            guard.commit(transaction).unwrap();
+        };
+        commit(&database, "first");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (covered_tx, covered_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let database = Arc::clone(&database);
+            std::thread::spawn(move || {
+                let guard =
+                    crate::authority_admission::lock_authority_notifying(&database).unwrap();
+                started_tx.send(()).unwrap();
+                let covered = await_rotation_handover_wal_covered(&database, guard)
+                    .is_some_and(|guard| guard.rotation_handover_unsynced_wal().is_none());
+                let _ = covered_tx.send(covered);
+            })
+        };
+        // The waiter holds authority once this fires; taking it back below
+        // waits until the waiter observed the pending WAL and dropped it.
+        started_rx.recv().unwrap();
+        {
+            let mut guard =
+                crate::authority_admission::lock_authority_notifying(&database).unwrap();
+            // Release the waiter's first witness, then append more WAL bytes
+            // while still holding authority so the reacquire finds them.
+            barrier.sync_for_test(vfs.as_ref()).unwrap();
+            let mut transaction = guard.begin(7, 11).unwrap();
+            guard
+                .entity_put(
+                    &mut transaction,
+                    EntityKey::new(7, 11, "records", b"late".as_slice()).unwrap(),
+                    b"late".to_vec(),
+                )
+                .unwrap();
+            guard.commit(transaction).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            covered_rx.try_recv().is_err(),
+            "waiter returned while newly appended WAL bytes were unsynced"
+        );
+        barrier.sync_for_test(vfs.as_ref()).unwrap();
+        let covered = covered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("waiter must finish after the barrier covers the late bytes");
+        waiter.join().unwrap();
+        assert!(covered, "waiter must return only with no unsynced WAL");
     }
 }

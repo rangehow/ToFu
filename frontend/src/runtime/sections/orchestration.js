@@ -553,8 +553,9 @@ var _orchWorkspaceController = createOrchestrationWorkspaceController({
     }
   },
   onUseDefinition: async function (id) {
-    if (!(typeof _featureFlags !== 'undefined'
-        && _featureFlags.debug_mode === true)) return false;
+    var flags = (typeof runtimeScope !== 'undefined' && runtimeScope._featureFlags)
+      || (typeof _featureFlags !== 'undefined' ? _featureFlags : null);
+    if (!(flags && flags.debug_mode === true)) return false;
     if (typeof setActiveFlow !== 'function'
         || typeof _agentInteractionChangeBlocked === 'function'
           && _agentInteractionChangeBlocked()) return false;

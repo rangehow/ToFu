@@ -1,3 +1,4 @@
+import { errorMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtmlText as escape } from '../../html-safety';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
@@ -92,10 +93,6 @@ function translate(
   return translated && translated !== key ? translated : fallback;
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function contextApi(): UserContextApi {
   const value = globals().Api?.userContext;
   if (!value) throw new Error('User-context API is not ready');
@@ -108,10 +105,14 @@ function memoryApi(): MemoryClearApi {
   return value;
 }
 
+let boundPanel: HTMLElement | null = null;
+
 function ensureLifecycle(): LifecycleScope {
-  if (lifecycle && !lifecycle.signal.aborted) return lifecycle;
-  lifecycle = createLifecycleScope();
   const panel = document.getElementById('settingsTab_preferences');
+  if (lifecycle && !lifecycle.signal.aborted && boundPanel === panel) return lifecycle;
+  lifecycle?.destroy();
+  lifecycle = createLifecycleScope();
+  boundPanel = panel;
   if (panel) {
     lifecycle.listen(panel, 'click', onClick);
     lifecycle.listen(panel, 'input', onInput);
@@ -123,6 +124,7 @@ export function destroyPreferences(): void {
   requestGeneration += 1;
   lifecycle?.destroy();
   lifecycle = null;
+  boundPanel = null;
 }
 
 function cleanItem(item: ContextItem): CleanContextItem {

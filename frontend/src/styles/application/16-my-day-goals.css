@@ -1,10 +1,205 @@
 /* ═══════════════════════════════════════════════════════════
-   My Day goals — goal cards, item states, suggestions, Worker evidence
-   and the read-only day recap, in the tofu-block language of
-   15-queue-mobile-my-day.css / 16-my-day-context-indicators.css
-   (palette: the --tf-* properties of .myday-modal).
+   My Day modal shell & goals — calm editorial dialog, goal cards, item states,
+   suggestions, Worker evidence and the read-only day recap.
    Loaded with the lazy My Day feature (frontend/src/features/myday.ts).
    ═══════════════════════════════════════════════════════════ */
+
+/* ── Palette — unified theme-aware editorial tokens across Tofu / Dark / Light ── */
+.myday-modal {
+  --tf-white:     var(--surface-elevated);
+  --tf-cream:     var(--surface-panel);
+  --tf-skin:      var(--surface-sunken);
+  --tf-board:     var(--s-board);
+  --tf-board-lit: var(--s-board-lit);
+  --tf-gold:      var(--accent);
+  --tf-gold-dim:  var(--accent-hover);
+  --tf-ink:       var(--text-primary);
+  --tf-ink-soft:  var(--text-secondary);
+  --tf-done:      var(--success-text);
+  --tf-progress:  var(--warning-text);
+  --tf-blocked:   var(--error-text);
+  --tf-shadow:    var(--shadow-modal);
+  --tf-shadow-sm: var(--shadow-card);
+  --tf-shadow-xs: none;
+  --tf-border:    1px solid var(--border);
+  --tf-border-sm: 1px solid var(--border);
+  display: flex;
+  width: 780px;
+  max-width: 96vw;
+  max-height: 88vh;
+  max-height: calc(var(--vh100, 100vh) * 0.88);
+  background: var(--tf-white);
+  border: var(--tf-border);
+  box-shadow: var(--tf-shadow);
+  border-radius: var(--s-radius-lg);
+  overflow: hidden;
+  font-family: var(--font-ui);
+  color: var(--tf-ink);
+  animation: fadeIn var(--motion-fast) var(--ease-standard) both;
+  position: relative;
+}
+.myday-modal * { box-sizing: border-box; }
+.myday-modal::before { content: none; display: none; }
+
+.myday-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  position: relative;
+  z-index: 2;
+}
+.myday-header {
+  padding: var(--space-5) var(--space-6) var(--space-4);
+  border-bottom: var(--tf-border);
+  background: var(--tf-cream);
+  position: relative;
+}
+.myday-header::after { content: none; display: none; }
+.myday-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.myday-title-area {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.myday-tofu-face {
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--tf-white);
+  border: var(--tf-border-sm);
+  border-radius: var(--radius-sm);
+  flex-shrink: 0;
+  color: var(--tf-ink);
+}
+.myday-title {
+  font-size: var(--font-size-2xl);
+  font-weight: var(--weight-bold);
+  letter-spacing: -0.02em;
+  color: var(--tf-ink);
+  line-height: 1.2;
+}
+.myday-subtitle {
+  font-size: var(--font-size-sm);
+  color: var(--tf-ink-soft);
+  margin: calc(2 * var(--control-edge-inset)) 0 0;
+  font-weight: var(--weight-medium);
+}
+.myday-header-actions {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+.myday-refresh-btn,
+.myday-close {
+  width: var(--control-h-md);
+  height: var(--control-h-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--tf-white);
+  border: var(--tf-border-sm);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--tf-shadow-xs);
+  cursor: pointer;
+  color: var(--tf-ink);
+  transition: background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+  padding: 0;
+}
+.myday-refresh-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-light);
+}
+.myday-close:hover {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.myday-refresh-btn:focus-visible,
+.myday-close:focus-visible {
+  outline: calc(2 * var(--control-edge-inset)) solid var(--accent);
+  outline-offset: calc(2 * var(--control-edge-inset));
+}
+.myday-refresh-btn.spinning svg {
+  animation: spin 0.6s linear infinite;
+}
+.myday-progress {
+  margin-top: var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 0;
+}
+.myday-progress:empty { display: none; }
+.myday-prog-track {
+  flex: 1;
+  height: 12px;
+  background: var(--tf-skin);
+  border: var(--tf-border-sm);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  position: relative;
+}
+.myday-prog-fill {
+  height: 100%;
+  width: 0;
+  background: var(--tf-done);
+  border-radius: var(--radius-pill);
+  transition: width 0.5s var(--ease-standard);
+}
+.myday-prog-label {
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-bold);
+  color: var(--tf-ink);
+  min-width: 40px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.myday-tasks-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--space-4) var(--space-5) var(--space-5);
+  scrollbar-width: thin;
+  scrollbar-color: var(--tf-skin) transparent;
+}
+.myday-section-label {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-bold);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--tf-ink-soft);
+  padding: 0 calc(2 * var(--control-edge-inset));
+  margin: var(--space-5) 0 var(--space-2);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.myday-section-label:first-child { margin-top: 0; }
+.myday-section-label .myday-accountability-bar { margin-left: var(--space-1); }
+.myday-section-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 var(--space-2);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-bold);
+  background: var(--tf-ink);
+  color: var(--tf-white);
+  border-radius: var(--radius-pill);
+  border: none;
+}
 
 .myday-modal .myday-summary {
   font-size: var(--font-size-sm);
@@ -59,7 +254,7 @@
 .myday-modal .myday-goal-edit {
   flex: 1;
   min-width: 0;
-  border-bottom: 2px solid var(--tf-ink);
+  border-bottom: 1px solid var(--accent);
 }
 .myday-modal .myday-goal-pct {
   display: flex;
@@ -131,8 +326,8 @@
 .myday-modal .myday-goal-item .myday-todo-text { min-width: 0; overflow-wrap: anywhere; }
 .myday-modal .myday-goal-item.s-in_progress { border-left: 4px solid var(--tf-progress); }
 .myday-modal .myday-goal-item.suggested {
-  border-style: dashed;
-  background: transparent;
+  border: 1px solid var(--border);
+  background: var(--surface-panel);
   box-shadow: none;
 }
 .myday-modal .myday-goal-item.cancelled { opacity: 0.45; }
@@ -142,7 +337,8 @@
   width: 18px;
   height: 18px;
   flex-shrink: 0;
-  border: 2px dashed var(--tf-ink-soft);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-xs);
 }
 
 .myday-modal .myday-goal-badge {
@@ -165,38 +361,39 @@
 .myday-modal .myday-goal-badge.worker.r-rejected,
 .myday-modal .myday-goal-badge.worker.r-rework { color: var(--tf-blocked); border-color: var(--tf-blocked); }
 
-/* ── Small tofu buttons and the in-progress chip ── */
+/* ── Calm goal buttons and in-progress chip ── */
 .myday-modal .myday-goal-btn,
 .myday-modal .myday-goal-chip {
   flex-shrink: 0;
-  height: 24px;
+  height: 26px;
   padding: 0 var(--space-2);
   font-family: inherit;
   font-size: var(--font-size-xs);
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  color: var(--tf-ink);
-  background: var(--tf-white);
-  border: var(--tf-border-sm);
-  box-shadow: 2px 2px 0 var(--tf-ink);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+  background: var(--surface-control);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-xs);
+  box-shadow: none;
   cursor: pointer;
-  transition: transform 0.1s, box-shadow 0.1s, background 0.1s;
+  transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
 }
 .myday-modal .myday-goal-btn:hover,
 .myday-modal .myday-goal-chip:hover {
-  background: var(--tf-gold);
-  transform: translate(-1px, -1px);
-  box-shadow: 3px 3px 0 var(--tf-ink);
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .myday-modal .myday-goal-btn:active,
 .myday-modal .myday-goal-chip:active {
-  transform: translate(2px, 2px);
-  box-shadow: 0 0 0 var(--tf-ink);
+  background: var(--bg-active);
 }
 .myday-modal .myday-goal-btn.ghost {
-  border: 1px dashed var(--tf-ink-soft);
+  border: 1px solid var(--border);
+  background: transparent;
   box-shadow: none;
-  color: var(--tf-ink-soft);
+  color: var(--text-secondary);
 }
 .myday-modal .myday-goal-chip { border-width: 1px; box-shadow: none; }
 .myday-modal .myday-goal-chip.on { background: var(--tf-progress); }

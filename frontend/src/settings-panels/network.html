@@ -1,0 +1,97 @@
+        <div class="settings-tab-panel" id="settingsTab_network">
+          <div class="stg-remote-access-card" id="settingsNetworkRemoteAccessCard" data-active="false">
+            <div class="stg-remote-access-copy">
+              <div class="stg-remote-access-title-row">
+                <span class="stg-remote-access-dot" id="settingsNetworkRemoteDot" aria-hidden="true"></span>
+                <span class="settings-section-title stg-remote-access-heading" data-i18n="devicesPage.remote.title">公网穿透与手机扫码连接</span>
+              </div>
+              <p class="settings-desc stg-remote-access-desc" id="settingsNetworkRemoteStatus" data-i18n="devicesPage.remote.introLead">即使服务器位于校园网、实验室或家用路由器内网，也无需申请公网 IP：通过加密出站隧道自动生成 HTTPS 公网地址，手机扫码即可直接登录。</p>
+              <div class="stg-remote-access-url" id="settingsNetworkRemoteUrlRow" hidden>
+                <div class="stg-remote-access-url-actions">
+                  <button type="button" class="auth-src-btn sm" id="settingsNetworkRemoteMagicBtn" data-i18n="settings.networkRemote.magicBtn">复制免密登录链接（推荐，打开即进）</button>
+                  <button type="button" class="auth-src-btn ghost sm" id="settingsNetworkRemoteQrBtn" data-tofu-action="openRemoteAccess()" data-i18n="settings.networkRemote.qrBtn">扫码免密登录</button>
+                </div>
+                <div class="stg-remote-access-url-line">
+                  <code id="settingsNetworkRemoteUrl" data-i18n-title="settings.networkRemote.bareUrlTitle" title="裸公网地址需要输入 ToFu 账号密码登录；推荐优先使用上方免密登录链接"></code>
+                  <button type="button" class="auth-src-btn ghost sm" id="settingsNetworkRemoteCopyBtn" data-i18n-title="settings.networkRemote.bareCopyTitle" title="裸公网地址需要输入 ToFu 账号密码登录" data-i18n="devicesPage.wizard.copy">复制</button>
+                </div>
+                <small class="settings-desc stg-remote-access-bare-hint" id="settingsNetworkRemoteBareHint" data-i18n="settings.networkRemote.bareHint">提示：直接打开上方公网地址需要输入账号密码；点「复制免密登录链接」或「扫码免密登录」可直接免密进入。</small>
+              </div>
+            </div>
+            <div class="stg-remote-access-actions">
+              <button type="button" class="auth-src-btn sm" id="settingsNetworkRemoteOpenBtn" data-tofu-action="openRemoteAccess()" data-i18n="devicesPage.hub.mobileConnectBtn">手机连接</button>
+            </div>
+          </div>
+
+          <div class="stg-remote-access-card stg-owner-auth-card" id="settingsNetworkOwnerAuthCard">
+            <div class="stg-owner-auth-head">
+              <div class="stg-remote-access-copy">
+                <div class="stg-remote-access-title-row">
+                  <span class="stg-remote-access-dot stg-owner-auth-dot" aria-hidden="true"></span>
+                  <span class="settings-section-title stg-remote-access-heading" id="settingsNetworkOwnerAuthTitle" data-i18n="settings.networkRemote.ownerAuthTitle">公网访问账号与密码</span>
+                </div>
+                <p class="settings-desc stg-remote-access-desc" id="settingsNetworkOwnerAuthSummary" data-i18n="settings.networkRemote.statusChecking">正在检查当前公网登录账号状态…</p>
+                <p class="settings-desc stg-remote-access-desc stg-owner-auth-hint" id="settingsNetworkOwnerAuthHint" data-i18n="settings.networkRemote.ownerAuthHint">本地 localhost 默认免密；通过 Cloudflare 等公网地址访问时需使用此账号密码，或直接用上方「免密登录链接 / 扫码」进入。</p>
+              </div>
+              <div class="stg-remote-access-actions">
+                <button type="button" class="auth-src-btn sm" id="settingsNetworkOwnerAuthToggleBtn" data-i18n="settings.networkRemote.changePassword">修改/重置密码</button>
+              </div>
+            </div>
+            <form id="settingsNetworkOwnerAuthForm" class="stg-owner-auth-form" hidden>
+              <div class="stg-owner-auth-fields">
+                <input type="email" id="settingsNetworkOwnerEmail" class="settings-input" autocomplete="username" data-i18n-placeholder="settings.networkRemote.emailPlaceholder" placeholder="登录邮箱（如 you@example.com）" required>
+                <input type="password" id="settingsNetworkOwnerPassword" class="settings-input" autocomplete="new-password" minlength="8" data-i18n-placeholder="settings.networkRemote.passwordPlaceholder" placeholder="新密码（至少 8 位）" required>
+                <input type="password" id="settingsNetworkOwnerConfirm" class="settings-input" autocomplete="new-password" minlength="8" data-i18n-placeholder="settings.networkRemote.confirmPlaceholder" placeholder="再次确认新密码" required>
+              </div>
+              <div class="stg-owner-auth-submit-row">
+                <button type="submit" class="auth-src-btn sm" id="settingsNetworkOwnerAuthSaveBtn" data-i18n="settings.networkRemote.saveBtn">保存登录凭据</button>
+                <button type="button" class="auth-src-btn ghost sm" id="settingsNetworkOwnerAuthCancelBtn" data-i18n="settings.cancel">取消</button>
+                <span class="settings-desc stg-owner-auth-msg" id="settingsNetworkOwnerAuthMsg" role="status"></span>
+              </div>
+            </form>
+          </div>
+
+          <div class="settings-divider"></div>
+          <div class="settings-section-title" data-i18n="settings.proxyPoolTitle">代理池</div>
+          <p class="settings-desc" data-i18n-html="settings.proxyPoolBody">粘贴完整代理链接，按顺序尝试，失败自动切换。</p>
+          <div id="proxyEnvBanner" class="settings-hint-banner" style="display:none;margin-top:0;margin-bottom:12px">
+            ℹ️ <span id="proxyEnvBannerText"></span>
+          </div>
+          <div class="settings-group proxy-pool-group">
+            <div class="proxy-pool-toolbar">
+              <span class="proxy-pool-meta">
+                <span id="proxyPoolCount" class="proxy-pool-count">0 个代理</span>
+              </span>
+              <button type="button" id="proxyPoolAddBtn" class="auth-src-btn sm"></button>
+            </div>
+            <div id="proxyPoolList"></div>
+          </div>
+
+          <div class="settings-divider"></div>
+          <details class="proxy-bypass-section">
+            <summary>
+              <span class="proxy-bypass-summary-copy">
+                <strong data-i18n="settings.proxyBypassTitle">直连规则</strong>
+                <small data-i18n-html="settings.proxyBypassBody">域名或 URL 不经过代理</small>
+              </span>
+              <span id="proxyBypassCount" class="proxy-bypass-count">0 项</span>
+            </summary>
+            <div class="proxy-bypass-card">
+              <div id="proxyBypassList" class="proxy-bypass-list"></div>
+              <div class="proxy-bypass-footer">
+                <button type="button" id="proxyBypassAddBtn" class="auth-src-btn ghost sm"></button>
+                <details class="proxy-bypass-rules-help">
+                  <summary class="ui-disclosure" data-i18n="settings.proxyBypassRules">查看匹配规则</summary>
+                  <div>
+                    <p><code>api.internal.example.com</code><span data-i18n="settings.proxyBypassExact">只匹配这个主机</span></p>
+                    <p><code>.internal.example.com</code><span data-i18n="settings.proxyBypassSuffix">匹配该域名及其子域名</span></p>
+                    <p data-i18n-html="settings.proxyBypassTipFull">也可以粘贴完整 URL，保存时会提取主机名。环境变量 <code>PROXY_BYPASS_DOMAINS</code> 会与这里合并。</p>
+                  </div>
+                </details>
+              </div>
+              <div id="proxyEnvHint" class="settings-hint-banner" style="display:none;margin-top:8px">
+                ℹ️ <span id="proxyEnvHintText"></span>
+              </div>
+            </div>
+          </details>
+        </div>

@@ -1,27 +1,32 @@
 //! Native Rust diagnostics (`tofu doctor`, `tofu ctl doctor`, `tofu ctl health`)
-//! replacing `healthcheck.py` and `serverctl.py doctor`.
+//! replacing `healthcheck` and `tofu ctl doctor`.
 //!
 //! Probes the lifecycle supervisor (`/health`, `/status`), live server
-//! (`/healthz`, `/api/health`, `/api/ready`), storage authority (`tofu-sql-authority status`
-//! and TofuDB/SQLite data roots), `.server.lock` and `.storage-sidecar-lease.json`
+//! (`/healthz`, `/api/health`, `/api/ready`), storage authority files and live health,
+//! `.server.lock` and `.storage-sidecar-lease.json`
 //! via `tofu_manager::lockstatus`, TCP listener occupancy, cgroup memory & disk
 //! snapshots, SQLite backup freshness, cron recovery state, and the compiled Rust
 //! binary inventory.
 
+use crate::bounded_exec;
 use crate::dispatch;
 use crate::http_client::{self, percent_encode};
 use crate::login_url::parse_env_boolean;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::fingerprint;
@@ -63,14 +68,13 @@ pub struct DoctorOptions {
 }
 
 fn canonical_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    tofu_manager::win32::canonical_path(path)
 }
 
 fn env_truthy(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on" | "enabled")
-    )
+    raw.is_some_and(|s| {
+        tofu_bytes_util::is_truthy_env_value(s) || s.trim().eq_ignore_ascii_case("enabled")
+    })
 }
 
 pub fn lookup_setting(ambient: &Env, dotenv: &Env, key: &str) -> Option<String> {
@@ -91,155 +95,31 @@ pub fn lookup_setting(ambient: &Env, dotenv: &Env, key: &str) -> Option<String> 
     None
 }
 
-/// Extract repeated single-value options from a forwarded argument list.
-pub fn forwarded_option_values(args: &[String], name: &str) -> Result<Vec<String>, String> {
-    let mut values = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let item = args[index].as_str();
-        if item == name {
-            if index + 1 >= args.len() || args[index + 1].starts_with("--") {
-                return Err(format!("{name} requires a value"));
-            }
-            values.push(args[index + 1].clone());
-            index += 2;
-            continue;
-        }
-        if let Some(rest) = item.strip_prefix(&format!("{name}=")) {
-            if rest.is_empty() {
-                return Err(format!("{name} requires a value"));
-            }
-            values.push(rest.to_owned());
-        }
-        index += 1;
-    }
-    if values.len() > 1 {
-        return Err(format!("{name} may be supplied only once"));
-    }
-    Ok(values)
-}
-
-/// Exact port of `serverctl.py::_forwarded_server_options_error`.
+/// Validate lifecycle options with the manager's native worker parser.
 pub fn validate_forwarded_server_options(
     project: &Path,
     args: &[String],
     server_env: &Env,
 ) -> Option<String> {
-    const VALUE_OPTIONS: &[&str] = &["--host", "--port", "--certfile", "--keyfile", "--workers"];
-    let mut seen_flags: BTreeSet<&str> = BTreeSet::new();
-    let mut index = 0;
-    while index < args.len() {
-        let item = args[index].as_str();
-        if item == "--no-tls" {
-            if !seen_flags.insert("--no-tls") {
-                return Some("--no-tls may be supplied only once".into());
-            }
-            index += 1;
-            continue;
-        }
-        if VALUE_OPTIONS.contains(&item) {
-            if index + 1 >= args.len() || args[index + 1].starts_with("--") {
-                return Some(format!("{item} requires a value"));
-            }
-            index += 2;
-            continue;
-        }
-        if let Some((opt, val)) = item.split_once('=') {
-            if VALUE_OPTIONS.contains(&opt) {
-                if val.is_empty() {
-                    return Some(format!("{opt} requires a value"));
-                }
-                index += 1;
-                continue;
-            }
-        }
-        if item.starts_with('-') {
-            return Some("unsupported server option; run `python server.py --help`".into());
-        }
-        return Some("positional server arguments are not supported".into());
+    let mut environment = resource_policy::read_project_dotenv(project);
+    environment.extend(
+        server_env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    let port = envpolicy::server_port(args, &environment);
+    if let Err(error) = tofu_manager::server_binary::worker_argv(&environment, port, args) {
+        return Some(error);
     }
-
-    let ports = match forwarded_option_values(args, "--port") {
-        Ok(v) => v,
-        Err(err) => return Some(err),
-    };
-    let raw_port = ports
-        .first()
-        .map(String::as_str)
-        .or_else(|| server_env.get("PORT").map(String::as_str));
-    if let Some(raw) = raw_port {
-        if envpolicy::valid_port(raw).is_none() {
-            let source = if !ports.is_empty() { "--port" } else { "PORT" };
-            return Some(format!(
-                "{source} must be an integer from 1 to 65535 (got {raw:?})"
-            ));
-        }
-    }
-
-    let workers = match forwarded_option_values(args, "--workers") {
-        Ok(v) => v,
-        Err(err) => return Some(err),
-    };
-    if let Some(raw_workers) = workers.first() {
-        let count = raw_workers.trim().parse::<i64>().unwrap_or(0);
-        if count != 1 {
-            return Some("--workers must be 1; scale with separate replicas".into());
-        }
-    }
-
-    let mut certs = Vec::new();
-    let mut keys = Vec::new();
-    for opt in ["--host", "--certfile", "--keyfile"] {
-        match forwarded_option_values(args, opt) {
-            Ok(vals) => {
-                if opt == "--certfile" {
-                    certs = vals;
-                } else if opt == "--keyfile" {
-                    keys = vals;
-                }
-            }
-            Err(err) => return Some(err),
-        }
-    }
-    let cert_configured = !certs.is_empty()
-        || server_env
-            .get("TLS_CERTFILE")
-            .is_some_and(|v| !v.is_empty());
-    let key_configured =
-        !keys.is_empty() || server_env.get("TLS_KEYFILE").is_some_and(|v| !v.is_empty());
-    if cert_configured != key_configured {
-        return Some("--certfile and --keyfile must be configured together".into());
-    }
-    if cert_configured && key_configured {
-        let cert_val = certs
-            .first()
-            .cloned()
-            .or_else(|| server_env.get("TLS_CERTFILE").cloned())
-            .unwrap_or_default();
-        let key_val = keys
-            .first()
-            .cloned()
-            .or_else(|| server_env.get("TLS_KEYFILE").cloned())
-            .unwrap_or_default();
-        for (label, raw_path) in [
-            ("--certfile/TLS_CERTFILE", cert_val),
-            ("--keyfile/TLS_KEYFILE", key_val),
-        ] {
-            let mut p = PathBuf::from(&raw_path);
-            if !p.is_absolute() {
-                p = project.join(p);
-            }
-            if !p.is_file() {
-                return Some(format!("{label} file does not exist: {}", p.display()));
-            }
-        }
-    }
-
-    let raw_tls = server_env.get("TOFU_TLS").map(|s| s.trim()).unwrap_or("");
+    // Preserve the CLI refusal for an unrecognized TLS setting. The native
+    // parser has already refused all recognized requests for HTTPS.
+    let raw_tls = environment
+        .get("TOFU_TLS")
+        .map(|value| value.trim())
+        .unwrap_or("");
     if !raw_tls.is_empty()
         && parse_env_boolean(raw_tls).is_none()
-        && !seen_flags.contains("--no-tls")
-        && !(cert_configured && key_configured)
+        && !args.iter().any(|arg| arg == "--no-tls")
     {
         return Some(format!(
             "unsupported TOFU_TLS={raw_tls:?}; expected 0/1, false/true, no/yes, off/on, or disabled/enabled"
@@ -249,12 +129,11 @@ pub fn validate_forwarded_server_options(
 }
 
 pub fn requested_server_port(args: &[String], server_env: &Env) -> Option<u16> {
-    let ports = forwarded_option_values(args, "--port").ok()?;
-    let raw = ports
-        .first()
-        .map(String::as_str)
-        .or_else(|| server_env.get("PORT").map(String::as_str))?;
-    envpolicy::valid_port(raw)
+    envpolicy::explicit_server_port(args).or_else(|| {
+        server_env
+            .get("PORT")
+            .and_then(|port| envpolicy::valid_port(port))
+    })
 }
 
 /// Resolve `PORT` for offline diagnostics and retain invalid-config evidence.
@@ -293,34 +172,53 @@ pub fn configured_port_snapshot(project: &Path, ambient: &Env) -> Value {
     }
 }
 
-/// Read filesystem disk usage for `path` via `libc::statvfs`.
+/// Read filesystem disk usage for `path`.
 pub fn disk_snapshot(path: &Path) -> Value {
     let target = if path.exists() {
         path
     } else {
-        path.parent().unwrap_or(Path::new("/"))
+        path.parent().unwrap_or(Path::new("."))
     };
-    let Ok(cpath) = CString::new(target.as_os_str().as_bytes()) else {
-        return json!({"error": "invalid path"});
-    };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return json!({"error": std::io::Error::last_os_error().to_string()});
+    #[cfg(unix)]
+    {
+        let Ok(cpath) = CString::new(target.as_os_str().as_bytes()) else {
+            return json!({"error": "invalid path"});
+        };
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return json!({"error": std::io::Error::last_os_error().to_string()});
+        }
+        let frsize = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        let total = (stat.f_blocks as u64).saturating_mul(frsize);
+        let free = (stat.f_bavail as u64).saturating_mul(frsize);
+        let used = total.saturating_sub((stat.f_bfree as u64).saturating_mul(frsize));
+        json!({
+            "totalBytes": total,
+            "usedBytes": used,
+            "freeBytes": free,
+        })
     }
-    let frsize = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    let total = (stat.f_blocks as u64).saturating_mul(frsize);
-    let free = (stat.f_bavail as u64).saturating_mul(frsize);
-    let used = total.saturating_sub((stat.f_bfree as u64).saturating_mul(frsize));
-    json!({
-        "totalBytes": total,
-        "usedBytes": used,
-        "freeBytes": free,
-    })
+    #[cfg(windows)]
+    {
+        match tofu_manager::win32::disk_capacity_bytes(target) {
+            (Some(total), Some(free)) => json!({
+                "totalBytes": total,
+                "usedBytes": total.saturating_sub(free),
+                "freeBytes": free,
+            }),
+            _ => json!({"error": "GetDiskFreeSpaceExW failed"}),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target;
+        json!({"error": "disk usage unsupported on this platform"})
+    }
 }
 
 fn read_first_text(paths: &[&str]) -> Option<String> {
@@ -389,6 +287,7 @@ pub fn cgroup_memory_snapshot(worker_pid: Option<i64>) -> Value {
     let oom_kills = parse_counter(events.as_deref(), "oom_kill");
     let failcnt =
         finite_bytes(read_first_text(&["/sys/fs/cgroup/memory/memory.failcnt"]).as_deref());
+    #[cfg(unix)]
     let worker_rss = worker_pid.filter(|&pid| pid > 0).and_then(|pid| {
         let text = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
         let rss_pages = text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
@@ -399,6 +298,11 @@ pub fn cgroup_memory_snapshot(worker_pid: Option<i64>) -> Value {
             None
         }
     });
+    #[cfg(not(unix))]
+    let worker_rss: Option<u64> = {
+        let _ = worker_pid;
+        None
+    };
     let usage_pct = match (usage, limit) {
         (Some(u), Some(l)) if l > 0 => Some(((u as f64) * 1000.0 / (l as f64)).round() / 10.0),
         _ => None,
@@ -443,10 +347,18 @@ pub fn classify_recovery_cron(text: &str) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn read_recovery_cron() -> (Vec<String>, Vec<String>) {
-    let Ok(output) = Command::new("crontab").arg("-l").output() else {
+    let mut cmd = Command::new("crontab");
+    cmd.arg("-l");
+    let Ok(output) = bounded_exec::run_command_output(
+        cmd,
+        Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS),
+        None,
+        bounded_exec::STREAM_LIMIT,
+        bounded_exec::OUTPUT_LIMIT,
+    ) else {
         return (Vec::new(), Vec::new());
     };
-    if !output.status.success() {
+    if !output.success() || output.stdout_truncated {
         return (Vec::new(), Vec::new());
     }
     let text = String::from_utf8_lossy(&output.stdout);
@@ -522,7 +434,10 @@ fn legacy_snapshot_inventory(data_dir: &Path) -> Value {
                 continue;
             };
             let size = meta.len();
+            #[cfg(unix)]
             let alloc = meta.blocks().saturating_mul(512);
+            #[cfg(not(unix))]
+            let alloc = size;
             if is_published {
                 published_count += 1;
                 published_bytes = published_bytes.saturating_add(size);
@@ -543,9 +458,23 @@ fn legacy_snapshot_inventory(data_dir: &Path) -> Value {
         "temporaryAllocatedBytes": temporary_alloc,
         "totalBytes": published_bytes.saturating_add(temporary_bytes),
         "totalAllocatedBytes": published_alloc.saturating_add(temporary_alloc),
-        "allocatedBytesAvailable": true,
+        "allocatedBytesAvailable": cfg!(unix),
         "scanTruncated": truncated,
     })
+}
+
+/// Howard Hinnant's civil-to-days algorithm (UTC Unix epoch seconds).
+fn utc_civil_to_epoch(year: i32, mon: i32, day: i32, hour: i32, min: i32, sec: i32) -> Option<i64> {
+    if !(1..=12).contains(&mon)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let days = tofu_bytes_util::civil::days_from_civil(year as i64, mon as u32, day as u32);
+    Some(days * 86_400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64)
 }
 
 fn parse_iso8601_utc_epoch(raw: &str) -> Option<f64> {
@@ -596,20 +525,186 @@ fn parse_iso8601_utc_epoch(raw: &str) -> Option<f64> {
         return None; // Require explicit timezone like Python's parsed.tzinfo is None check.
     };
 
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = year - 1900;
-    tm.tm_mon = mon - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = hour;
-    tm.tm_min = min;
-    tm.tm_sec = sec;
-    let base = unsafe { libc::timegm(&mut tm) } as i64;
+    let base = utc_civil_to_epoch(year, mon, day, hour, min, sec)?;
     let epoch = (base - tz_offset_secs) as f64;
     (epoch.is_finite() && epoch > 0.0).then_some(epoch)
 }
 
+/// Resolve the effective active storage backend from live health, explicit
+/// `TOFU_STORAGE_BACKEND` config, or on-disk authority detection.
+pub fn resolve_active_storage_backend(
+    storage_reported: Option<&Map<String, Value>>,
+    ambient: &Env,
+    dotenv: &Env,
+    storage_authority: &Value,
+) -> String {
+    if let Some(live_backend) = storage_reported
+        .and_then(|s| s.get("backend"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return live_backend.to_ascii_lowercase();
+    }
+    if let Some(configured) = lookup_setting(ambient, dotenv, "TOFU_STORAGE_BACKEND") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    storage_authority
+        .get("detectedBackend")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "uninitialized".into())
+}
+
+/// Inspect TofuDB online closed-store backup health across candidate backup roots.
+pub fn tofudb_backup_status(
+    project: &Path,
+    storage_data_dir: &Path,
+    ambient: &Env,
+    dotenv: &Env,
+) -> Value {
+    let raw_dir = lookup_setting(ambient, dotenv, "TOFU_SQLITE_SNAPSHOT_DIR").unwrap_or_default();
+    let mut configured_dir = if raw_dir.is_empty() {
+        project.join("data/backups")
+    } else {
+        PathBuf::from(&raw_dir)
+    };
+    if !configured_dir.is_absolute() {
+        configured_dir = project.join(configured_dir);
+    }
+    let max_age_hours = lookup_setting(ambient, dotenv, "TOFU_SQLITE_SNAPSHOT_MAX_AGE_HOURS")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(26.0)
+        .clamp(1.0, 24.0 * 30.0);
+
+    let candidate_dirs = [
+        configured_dir.join("closed"),
+        configured_dir.join("tofudb/closed"),
+        storage_data_dir.join("backups/tofudb/closed"),
+        project.join("data/backups/closed"),
+        project.join("data/backups/tofudb/closed"),
+    ];
+    let now = timing::now();
+    // Track recovery points at millisecond precision (`u64`) so filesystem
+    // sub-millisecond `mtime` nanoseconds never outrank an authoritative
+    // `LAST_EPOCH` `finished_unix_ms` recorded during the same millisecond
+    // (which would otherwise drop `durableSequence`).
+    let mut best: Option<(u64, PathBuf, Option<String>, Option<u64>, &'static str)> = None;
+    let mut seen = HashSet::new();
+    let mut snapshot_count = 0usize;
+
+    for closed_dir in candidate_dirs {
+        let canon = canonical_path(&closed_dir);
+        if !seen.insert(canon) || !closed_dir.is_dir() {
+            continue;
+        }
+        let snapshots_dir = closed_dir.join("snapshots");
+        if let Ok(entries) = fs::read_dir(&snapshots_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("snapshot-") && name.ends_with(".manifest") {
+                    let path = entry.path();
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        if meta.file_type().is_file() {
+                            snapshot_count += 1;
+                            let mtime_ms = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            if best.as_ref().is_none_or(|cur| mtime_ms > cur.0) {
+                                best = Some((
+                                    mtime_ms,
+                                    closed_dir.clone(),
+                                    Some(path.to_string_lossy().into_owned()),
+                                    None,
+                                    "snapshot-manifest-mtime",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let last_epoch_path = closed_dir.join("LAST_EPOCH");
+        if let Ok(text) = fs::read_to_string(&last_epoch_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                let outcome = parsed.get("outcome").and_then(Value::as_str).unwrap_or("");
+                let manifest = parsed
+                    .get("manifest")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let manifest_exists = manifest.as_deref().is_some_and(|p| Path::new(p).is_file());
+                if outcome == "published" && manifest_exists {
+                    let finished_ms = parsed
+                        .get("finished_unix_ms")
+                        .and_then(Value::as_u64)
+                        .filter(|&ms| ms > 0)
+                        .or_else(|| {
+                            fs::metadata(&last_epoch_path)
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as u64)
+                                .filter(|&ms| ms > 0)
+                        });
+                    if let Some(ts_ms) = finished_ms {
+                        let seq = parsed.get("durable_sequence").and_then(Value::as_u64);
+                        let same_manifest = best
+                            .as_ref()
+                            .and_then(|cur| cur.2.as_deref())
+                            .zip(manifest.as_deref())
+                            .is_some_and(|(cur_path, epoch_path)| {
+                                canonical_path(Path::new(cur_path))
+                                    == canonical_path(Path::new(epoch_path))
+                            });
+                        if best
+                            .as_ref()
+                            .is_none_or(|cur| ts_ms >= cur.0 || same_manifest)
+                        {
+                            best = Some((ts_ms, closed_dir.clone(), manifest, seq, "last-epoch"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let best_secs = best.as_ref().map(|item| item.0 as f64 / 1000.0);
+    let age_hours = best_secs.map(|ts| ((now - ts).max(0.0) / 3600.0 * 100.0).round() / 100.0);
+    json!({
+        "backend": "tofudb",
+        "snapshotCount": snapshot_count,
+        "storeDir": best.as_ref().map(|b| b.1.to_string_lossy().into_owned()),
+        "latestManifest": best.as_ref().and_then(|b| b.2.clone()),
+        "durableSequence": best.as_ref().and_then(|b| b.3),
+        "latestRecoveryPoint": best_secs,
+        "latestRecoveryPointSource": best.as_ref().map(|b| b.4),
+        "latestAgeHours": age_hours,
+        "maxAgeHours": max_age_hours,
+        "fresh": age_hours.is_some_and(|h| h <= max_age_hours),
+    })
+}
+
 /// Cheap canonical SQLite backup freshness and legacy-owner inventory.
 pub fn sqlite_snapshot_status(project: &Path, ambient: &Env, dotenv: &Env) -> Value {
+    sqlite_snapshot_status_for_backend(project, ambient, dotenv, None)
+}
+
+/// Storage-aware SQLite backup status: only marks SQLite snapshots as required
+/// when the active storage backend is actually `sqlite` (never produces false
+/// positives on `tofudb` or `postgres` deployments with a leftover `tofu.db`).
+pub fn sqlite_snapshot_status_for_backend(
+    project: &Path,
+    ambient: &Env,
+    dotenv: &Env,
+    active_backend: Option<&str>,
+) -> Value {
     let deployment_mode = lookup_setting(ambient, dotenv, "TOFU_DEPLOYMENT_MODE")
         .unwrap_or_else(|| "personal".into())
         .to_ascii_lowercase();
@@ -699,9 +794,21 @@ pub fn sqlite_snapshot_status(project: &Path, ambient: &Env, dotenv: &Env) -> Va
             .then_with(|| a.3.cmp(&b.3))
     });
     let age_hours = latest.map(|item| ((now - item.0).max(0.0) / 3600.0 * 100.0).round() / 100.0);
-    let required = deployment_mode != "distributed" && db_path.is_file();
+    let backend_requires_sqlite = match active_backend.map(str::trim) {
+        Some("sqlite") => true,
+        Some("tofudb" | "postgres" | "postgresql" | "uninitialized") => false,
+        _ => true,
+    };
+    let required = deployment_mode != "distributed" && backend_requires_sqlite && db_path.is_file();
+    let skipped_reason = if !backend_requires_sqlite {
+        active_backend.map(|b| format!("active storage backend is {b}"))
+    } else {
+        None
+    };
     json!({
+        "activeBackend": active_backend,
         "required": required,
+        "skippedReason": skipped_reason,
         "destinationConfigured": !raw_dir.is_empty(),
         "databasePath": db_path.to_string_lossy(),
         "snapshotDir": snapshot_dir.to_string_lossy(),
@@ -719,8 +826,8 @@ pub fn sqlite_snapshot_status(project: &Path, ambient: &Env, dotenv: &Env) -> Va
     })
 }
 
-/// Probe native Rust storage authority (`tofu-sql-authority status` + TofuDB/SQLite files).
-/// Never imports or shells out to Python `lib.storage_authority_sql`.
+/// Inspect local storage files and locate the SQL authority without running it.
+/// Only the serving worker can supply live SQL health.
 pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value {
     let tofudb_dir = storage_data_dir.join("tofudb-authority");
     let tofudb_present = tofudb_dir.join("CONTROL").is_file();
@@ -730,33 +837,6 @@ pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value
     let sql_auth_spec = dispatch::find_dispatched_subcommand("sql-authority");
     let sql_auth_bin =
         sql_auth_spec.and_then(|spec| dispatch::resolve_binary(spec, Some(project)).ok());
-
-    let mut sql_authority_status: Option<Value> = None;
-    let mut sql_authority_error: Option<String> = None;
-    if let Some(resolved) = &sql_auth_bin {
-        match Command::new(&resolved.path)
-            .args(["status", "--root", &project.to_string_lossy(), "--json"])
-            .output()
-        {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
-                    sql_authority_status = Some(parsed);
-                } else if !out.status.success() {
-                    sql_authority_error = Some(
-                        String::from_utf8_lossy(&out.stderr)
-                            .trim()
-                            .chars()
-                            .take(300)
-                            .collect(),
-                    );
-                }
-            }
-            Err(err) => {
-                sql_authority_error = Some(err.to_string());
-            }
-        }
-    }
 
     let detected_backend = if tofudb_present {
         "tofudb"
@@ -774,12 +854,12 @@ pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value
         "sqliteDbPath": sqlite_path.to_string_lossy(),
         "sqlitePresent": sqlite_present,
         "sqlAuthorityBinary": sql_auth_bin.as_ref().map(|r| r.path.to_string_lossy().into_owned()),
-        "sqlAuthorityStatus": sql_authority_status,
-        "sqlAuthorityError": sql_authority_error,
+        "sqlAuthorityStatus": null,
+        "sqlAuthorityError": null,
     })
 }
 
-/// Detect whether the manager's configured port disagrees with a live worker's `--port`.
+/// Detect whether the manager's configured port disagrees with a live worker's listener.
 pub fn worker_port_drift(
     manager_status: Option<&Value>,
     lock: &Map<String, Value>,
@@ -792,9 +872,7 @@ pub fn worker_port_drift(
         return None;
     }
     let args: Vec<String> = cmdline.split_whitespace().map(str::to_owned).collect();
-    let declared_port = forwarded_option_values(&args, "--port")
-        .ok()
-        .and_then(|vals| vals.first().and_then(|v| envpolicy::valid_port(v)))?;
+    let declared_port = envpolicy::explicit_server_port(&args)?;
     let manager_port = manager_status
         .and_then(|s| s.get("port"))
         .and_then(Value::as_u64)
@@ -859,17 +937,29 @@ fn parse_clf_timestamp(raw: &str) -> Option<f64> {
         b'-' => -1,
         _ => return None,
     };
+    if !tz.as_bytes()[1..5].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     let oh: i64 = tz[1..3].parse().ok()?;
     let om: i64 = tz[3..5].parse().ok()?;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = year - 1900;
-    tm.tm_mon = mon - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = hour;
-    tm.tm_min = min;
-    tm.tm_sec = sec;
-    let base = unsafe { libc::timegm(&mut tm) } as i64;
+    let base = utc_civil_to_epoch(year, mon, day, hour, min, sec)?;
     Some((base - sign * (oh * 3600 + om * 60)) as f64)
+}
+
+const ACCESS_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_access_log_tail<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+) -> std::io::Result<(u64, Vec<u8>)> {
+    let start = len.saturating_sub(ACCESS_LOG_TAIL_BYTES);
+    reader.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(ACCESS_LOG_TAIL_BYTES)
+        .read_to_end(&mut buf)?;
+    Ok((start, buf))
 }
 
 /// Detect last non-headless browser load of `/` in `logs/access.log` (up to last 2 MiB).
@@ -879,37 +969,119 @@ pub fn client_ui_load_state(project: &Path, status: Option<&Value>) -> (Option<f
         .and_then(|s| s.get("processStartedAt"))
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    let last = File::open(&access_log).ok().and_then(|mut f| {
-        let len = f.seek(SeekFrom::End(0)).ok()?;
-        let start = len.saturating_sub(2 * 1024 * 1024);
-        f.seek(SeekFrom::Start(start)).ok()?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).ok()?;
-        let text = String::from_utf8_lossy(&buf);
-        let body = if start > 0 {
-            text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text)
-        } else {
-            &text
-        };
-        for line in body.lines().rev() {
-            if !line.contains("\"GET / ") && !line.contains("\"GET /?") {
-                continue;
-            }
-            if !line.contains("Mozilla/") || line.contains("HeadlessChrome") {
-                continue;
-            }
-            let Some(lb) = line.find('[') else { continue };
-            let Some(rb) = line[lb + 1..].find(']') else {
-                continue;
+    let last = crate::companion::open_regular_nofollow(&access_log)
+        .ok()
+        .and_then(|mut f| {
+            let len = f.metadata().ok()?.len();
+            let (start, buf) = read_access_log_tail(&mut f, len).ok()?;
+            let text = String::from_utf8_lossy(&buf);
+            let body = if start > 0 {
+                text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text)
+            } else {
+                &text
             };
-            if let Some(ts) = parse_clf_timestamp(&line[lb + 1..lb + 1 + rb]) {
-                return Some(ts);
+            for line in body.lines().rev() {
+                if !line.contains("\"GET / ") && !line.contains("\"GET /?") {
+                    continue;
+                }
+                if !line.contains("Mozilla/") || line.contains("HeadlessChrome") {
+                    continue;
+                }
+                let Some(lb) = line.find('[') else { continue };
+                let Some(rb) = line[lb + 1..].find(']') else {
+                    continue;
+                };
+                if let Some(ts) = parse_clf_timestamp(&line[lb + 1..lb + 1 + rb]) {
+                    return Some(ts);
+                }
             }
-        }
-        None
-    });
+            None
+        });
     let stale = started > 0.0 && last.is_some_and(|t| t < started);
     (last, stale)
+}
+
+pub(crate) fn reported_worker_port(status: &Value) -> Option<u16> {
+    status
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+}
+
+pub(crate) fn supervisor_project_status(
+    project: &Path,
+    host: &str,
+    port: u16,
+    probe: bool,
+    timeout: f64,
+) -> Result<http_client::HttpResponse, http_client::HttpError> {
+    http_client::get_json(
+        host,
+        port,
+        &supervisor_status_query(project, probe),
+        timeout,
+    )
+}
+
+pub(crate) fn supervisor_project_status_before(
+    project: &Path,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<http_client::HttpResponse, http_client::HttpError> {
+    http_client::get_json_before(
+        host,
+        port,
+        &supervisor_status_query(project, false),
+        deadline,
+    )
+}
+
+fn supervisor_status_query(project: &Path, probe: bool) -> String {
+    format!(
+        "/status?projectPath={}&probe={}",
+        percent_encode(&project.to_string_lossy()),
+        u8::from(probe),
+    )
+}
+
+/// Only a successful status for this checkout from a loopback peer may
+/// select paths to inspect on the local filesystem.
+pub(crate) fn local_project_status<'a>(
+    project: &Path,
+    response: &'a http_client::HttpResponse,
+) -> Option<&'a Value> {
+    (response.status == 200
+        && response.json.get("ok") == Some(&Value::Bool(true))
+        && tofu_contracts::net::is_loopback_or_mapped(response.peer_addr.ip())
+        && response.json.get("projectPath").and_then(Value::as_str)
+            == Some(project.to_string_lossy().as_ref()))
+    .then_some(&response.json)
+}
+
+pub(crate) fn diagnostic_data_dir(
+    project: &Path,
+    dotenv: &Env,
+    local_status: Option<&Value>,
+) -> PathBuf {
+    if let Some(directory) = local_status
+        .and_then(|status| status.get("workerDataDir"))
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+    {
+        return directory.to_path_buf();
+    }
+    // Older managers publish their forwarded values in serverEnv.
+    let server_env = local_status
+        .and_then(|status| status.get("serverEnv"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+        .collect();
+    datapaths::worker_data_directory(project, dotenv, &server_env)
 }
 
 fn resolve_worker_port(
@@ -921,12 +1093,8 @@ fn resolve_worker_port(
     if let Some(port) = override_port {
         return port;
     }
-    if let Some(port) = manager_status
-        .and_then(|status| status.get("port"))
-        .and_then(Value::as_u64)
-        .filter(|port| (1..=65535).contains(port))
-    {
-        return port as u16;
+    if let Some(port) = manager_status.and_then(reported_worker_port) {
+        return port;
     }
     if let Some(raw) = lookup_setting(ambient, dotenv, "PORT") {
         if let Some(port) = envpolicy::valid_port(&raw) {
@@ -1063,19 +1231,444 @@ fn gib_text(bytes: Option<u64>) -> String {
     }
 }
 
+fn mib_text(bytes: u64) -> String {
+    format!("{:.1} MiB", (bytes as f64) / ((1u64 << 20) as f64))
+}
+
+fn collect_manifest_asset_refs(
+    manifest_path: &Path,
+    referenced: &mut HashSet<String>,
+) -> Result<bool, String> {
+    let text = match fs::read_to_string(manifest_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.to_string()),
+    };
+    let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("manifest root must be a JSON object".into());
+    };
+    let mut record_ref = |raw: &str| {
+        let normalized = raw.trim().trim_start_matches("./").trim_start_matches('/');
+        if !normalized.is_empty() && !normalized.contains("..") {
+            referenced.insert(normalized.to_owned());
+        }
+    };
+    for entry in obj.values() {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        if let Some(file) = entry_obj.get("file").and_then(Value::as_str) {
+            record_ref(file);
+        }
+        for key in ["css", "assets"] {
+            if let Some(items) = entry_obj.get(key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(path) = item.as_str() {
+                        record_ref(path);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn walk_asset_files(
+    dir: &Path,
+    vite_root: &Path,
+    referenced: &HashSet<String>,
+    total_files: &mut u64,
+    total_bytes: &mut u64,
+    referenced_files: &mut u64,
+    referenced_bytes: &mut u64,
+    unreferenced_files: &mut u64,
+    unreferenced_bytes: &mut u64,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".publish-") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_asset_files(
+                &path,
+                vite_root,
+                referenced,
+                total_files,
+                total_bytes,
+                referenced_files,
+                referenced_bytes,
+                unreferenced_files,
+                unreferenced_bytes,
+            );
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(vite_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let len = meta.len();
+        *total_files = total_files.saturating_add(1);
+        *total_bytes = total_bytes.saturating_add(len);
+        if referenced.contains(&rel_str) {
+            *referenced_files = referenced_files.saturating_add(1);
+            *referenced_bytes = referenced_bytes.saturating_add(len);
+        } else {
+            *unreferenced_files = unreferenced_files.saturating_add(1);
+            *unreferenced_bytes = unreferenced_bytes.saturating_add(len);
+        }
+    }
+}
+
+/// Read-only audit of `static/vite/assets/` against `manifest.json` and
+/// optional `previous-manifest.json` (zero-downtime rolling window).
+pub fn frontend_assets_hygiene_snapshot(project: &Path) -> Value {
+    let vite_root = project.join("static/vite");
+    let assets_dir = vite_root.join("assets");
+    if !assets_dir.is_dir() {
+        return json!({
+            "available": false,
+            "assetsDir": assets_dir.to_string_lossy(),
+            "manifestPresent": vite_root.join("manifest.json").is_file(),
+            "manifestValid": false,
+            "previousManifestPresent": vite_root.join("previous-manifest.json").is_file(),
+            "totalFiles": 0,
+            "totalBytes": 0,
+            "referencedFiles": 0,
+            "referencedBytes": 0,
+            "unreferencedFiles": 0,
+            "unreferencedBytes": 0,
+        });
+    }
+    let mut referenced = HashSet::new();
+    let mut manifest_error: Option<String> = None;
+    let current = collect_manifest_asset_refs(&vite_root.join("manifest.json"), &mut referenced);
+    let previous =
+        collect_manifest_asset_refs(&vite_root.join("previous-manifest.json"), &mut referenced);
+    let (manifest_present, manifest_valid) = match current {
+        Ok(true) => (true, true),
+        Ok(false) => (false, false),
+        Err(err) => {
+            manifest_error = Some(err);
+            (true, false)
+        }
+    };
+    let (previous_present, previous_valid) = match previous {
+        Ok(true) => (true, true),
+        Ok(false) => (false, true),
+        Err(err) => {
+            if manifest_error.is_none() {
+                manifest_error = Some(format!("previous-manifest.json: {err}"));
+            }
+            (true, false)
+        }
+    };
+
+    let mut total_files = 0u64;
+    let mut total_bytes = 0u64;
+    let mut referenced_files = 0u64;
+    let mut referenced_bytes = 0u64;
+    let mut unreferenced_files = 0u64;
+    let mut unreferenced_bytes = 0u64;
+    walk_asset_files(
+        &assets_dir,
+        &vite_root,
+        &referenced,
+        &mut total_files,
+        &mut total_bytes,
+        &mut referenced_files,
+        &mut referenced_bytes,
+        &mut unreferenced_files,
+        &mut unreferenced_bytes,
+    );
+    let fully_valid = manifest_valid && previous_valid;
+    json!({
+        "available": true,
+        "assetsDir": assets_dir.to_string_lossy(),
+        "manifestPresent": manifest_present,
+        "manifestValid": fully_valid,
+        "previousManifestPresent": previous_present,
+        "manifestError": manifest_error,
+        "totalFiles": total_files,
+        "totalBytes": total_bytes,
+        "referencedFiles": if fully_valid { referenced_files } else { 0 },
+        "referencedBytes": if fully_valid { referenced_bytes } else { 0 },
+        "unreferencedFiles": if fully_valid { unreferenced_files } else { 0 },
+        "unreferencedBytes": if fully_valid { unreferenced_bytes } else { 0 },
+    })
+}
+
+/// Fast read-only Git worktree hygiene snapshot (single `git worktree list` +
+/// single `git rev-list --stdin --not HEAD` ancestry batch).
+pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
+    let probe_timeout = Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS);
+    let mut wt_cmd = Command::new("git");
+    wt_cmd
+        .arg("-C")
+        .arg(project)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let wt_out = match bounded_exec::run_command_output(
+        wt_cmd,
+        probe_timeout,
+        None,
+        MAX_FRAME_BODY_BYTES,
+        bounded_exec::OUTPUT_LIMIT,
+    ) {
+        Ok(out) if out.timed_out => {
+            return json!({
+                "available": false,
+                "error": format!("git worktree list timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"),
+            });
+        }
+        Ok(out) if !out.success() => {
+            return json!({
+                "available": false,
+                "error": String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect::<String>(),
+            });
+        }
+        Ok(out) if out.stdout_truncated => {
+            return json!({
+                "available": false,
+                "error": format!("git worktree list output exceeded {MAX_FRAME_BODY_BYTES} bytes"),
+            });
+        }
+        Ok(out) => out,
+        Err(err) => {
+            return json!({
+                "available": false,
+                "error": err.to_string(),
+            });
+        }
+    };
+    let raw = String::from_utf8_lossy(&wt_out.stdout);
+    struct WtItem {
+        path: PathBuf,
+        head: Option<String>,
+        locked: bool,
+        prunable: bool,
+    }
+    let mut items: Vec<WtItem> = Vec::new();
+    let mut current: Option<WtItem> = None;
+    for token in raw.split('\0') {
+        if token.is_empty() {
+            if let Some(item) = current.take() {
+                items.push(item);
+            }
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("worktree ") {
+            if let Some(prev) = current.take() {
+                items.push(prev);
+            }
+            current = Some(WtItem {
+                path: PathBuf::from(path),
+                head: None,
+                locked: false,
+                prunable: false,
+            });
+            continue;
+        }
+        let Some(item) = current.as_mut() else {
+            continue;
+        };
+        if let Some(head) = token.strip_prefix("HEAD ") {
+            let trimmed = head.trim();
+            if !trimmed.is_empty() {
+                item.head = Some(trimmed.to_owned());
+            }
+        } else if token == "locked" || token.starts_with("locked ") {
+            item.locked = true;
+        } else if token == "prunable" || token.starts_with("prunable ") {
+            item.prunable = true;
+        }
+    }
+    if let Some(item) = current.take() {
+        items.push(item);
+    }
+
+    let total = items.len() as u64;
+    let linked = total.saturating_sub(1);
+    let main_root = items
+        .first()
+        .map(|it| canonical_path(&it.path))
+        .unwrap_or_else(|| canonical_path(project));
+    let integration_root = main_root.join("data/integration/worktrees");
+    let raw_integration_root = project.join("data/integration/worktrees");
+
+    let mut missing: u64 = 0;
+    let mut prunable: u64 = 0;
+    let mut locked: u64 = 0;
+    let mut integration: u64 = 0;
+    let mut candidate_heads: Vec<&str> = Vec::new();
+
+    for item in items.iter().skip(1) {
+        if item.locked {
+            locked += 1;
+        }
+        if item.prunable {
+            prunable += 1;
+        }
+        let exists = item.path.exists();
+        if !exists {
+            missing += 1;
+        }
+        let check_path = if exists {
+            canonical_path(&item.path)
+        } else {
+            item.path.clone()
+        };
+        if check_path.starts_with(&integration_root) || item.path.starts_with(&raw_integration_root)
+        {
+            integration += 1;
+        }
+        let is_spare = item
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(".spare-"));
+        if exists && !item.locked && !item.prunable && !is_spare {
+            if let Some(head) = item.head.as_deref() {
+                if matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    candidate_heads.push(head);
+                }
+            }
+        }
+    }
+
+    let merged_linked: u64 = if candidate_heads.is_empty() {
+        0
+    } else {
+        let mut head_cmd = Command::new("git");
+        head_cmd
+            .arg("-C")
+            .arg(&main_root)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "HEAD",
+            ])
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        let head_ok = bounded_exec::run_command_output(
+            head_cmd,
+            probe_timeout,
+            None,
+            bounded_exec::OUTPUT_LIMIT,
+            bounded_exec::OUTPUT_LIMIT,
+        )
+        .ok()
+        .is_some_and(|out| out.success());
+        if !head_ok {
+            0
+        } else {
+            let mut stdin_buf = Vec::new();
+            let mut uniq = HashSet::new();
+            for head in &candidate_heads {
+                if uniq.insert(*head) {
+                    stdin_buf.extend_from_slice(head.as_bytes());
+                    stdin_buf.push(b'\n');
+                }
+            }
+            let mut rev_cmd = Command::new("git");
+            rev_cmd
+                .arg("-C")
+                .arg(&main_root)
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "rev-list",
+                    "--stdin",
+                    "--not",
+                    "HEAD",
+                ])
+                .env("GIT_OPTIONAL_LOCKS", "0");
+            let unmerged_set: Option<HashSet<String>> = bounded_exec::run_command_output(
+                rev_cmd,
+                probe_timeout,
+                Some(&stdin_buf),
+                MAX_FRAME_BODY_BYTES,
+                bounded_exec::OUTPUT_LIMIT,
+            )
+            .ok()
+            .filter(|out| out.success() && !out.stdout_truncated)
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            });
+            match unmerged_set {
+                Some(unmerged) => candidate_heads
+                    .iter()
+                    .filter(|head| !unmerged.contains(**head))
+                    .count() as u64,
+                None => 0,
+            }
+        }
+    };
+
+    let corrupt_refs_report =
+        tofu_project::worktree_prune::inspect_or_repair_corrupt_git_refs(project, false, None).ok();
+    let corrupt_ref_count = corrupt_refs_report
+        .as_ref()
+        .map(|r| r.corrupt_refs.len() as u64)
+        .unwrap_or(0);
+    let corrupt_ref_names: Vec<String> = corrupt_refs_report
+        .as_ref()
+        .map(|r| {
+            r.corrupt_refs
+                .iter()
+                .map(|item| item.ref_name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "available": true,
+        "totalWorktrees": total,
+        "linkedWorktrees": linked,
+        "missingWorktrees": missing,
+        "prunableWorktrees": prunable,
+        "lockedWorktrees": locked,
+        "integrationWorktrees": integration,
+        "mergedLinkedWorktrees": merged_linked,
+        "corruptRefCount": corrupt_ref_count,
+        "corruptRefs": corrupt_ref_names,
+    })
+}
+
 /// Build the complete structured diagnostic report for `tofu doctor` / `tofu ctl health`.
 pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let project = canonical_path(&opts.project);
     let project_text = project.to_string_lossy().into_owned();
     let ambient = envpolicy::process_environment();
     let dotenv = resource_policy::read_project_dotenv(&project);
-    let empty_server_env = Env::new();
-
-    let worker_data_dir = datapaths::worker_data_directory(&project, &dotenv, &empty_server_env);
-    let storage_data_dir = datapaths::storage_data_directory(&project, &empty_server_env);
-
-    let lock = lockstatus::read_lock_status(&project, &worker_data_dir);
-    let storage_lease = lockstatus::read_storage_lease_status(&storage_data_dir);
     let port_config = configured_port_snapshot(&project, &ambient);
     let startup_env = crate::ctl::collect_forwarded_server_env(&project);
     let startup_err = validate_forwarded_server_options(&project, &[], &startup_env);
@@ -1099,19 +1692,23 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     .filter(|resp| resp.status == 200 && resp.json.get("ok") == Some(&Value::Bool(true)))
     .map(|resp| resp.json);
 
-    let status_query = format!(
-        "/status?projectPath={}&probe=1",
-        percent_encode(&project_text)
-    );
-    let manager_status = http_client::get_json(
+    let status_response = supervisor_project_status(
+        &project,
         &opts.supervisor_host,
         opts.supervisor_port,
-        &status_query,
+        true,
         timeout,
     )
     .ok()
-    .filter(|resp| resp.status == 200)
-    .map(|resp| resp.json);
+    .filter(|resp| resp.status == 200);
+    let local_status = status_response
+        .as_ref()
+        .and_then(|resp| local_project_status(&project, resp));
+    let worker_data_dir = diagnostic_data_dir(&project, &dotenv, local_status);
+    let storage_data_dir = &worker_data_dir;
+    let lock = lockstatus::read_lock_status(&project, &worker_data_dir);
+    let storage_lease = lockstatus::read_storage_lease_status(storage_data_dir);
+    let manager_status = status_response.map(|resp| resp.json);
 
     let manager_online = manager_status.is_some();
     let expected_fp = fingerprint::supervisor_source_fingerprint(&project);
@@ -1181,7 +1778,10 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         &lock,
     );
 
-    let guard_flag_disabled = project.join("data/.tofu_guard_disabled").exists();
+    let guard_flag_disabled = project
+        .join("data")
+        .join(datapaths::LEGACY_GUARD_DISABLED_FILE)
+        .exists();
     let guard_loops: Vec<String> =
         matching_proc_pids_and_lines("tofu_guard.sh --loop", &project_text)
             .into_iter()
@@ -1190,8 +1790,42 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let (legacy_cron, manager_cron) = read_recovery_cron();
     let memory = cgroup_memory_snapshot(lock.i64_of("pid"));
     let disk = disk_snapshot(&project);
-    let snapshot = sqlite_snapshot_status(&project, &ambient, &dotenv);
-    let storage_authority = storage_authority_probe(&project, &storage_data_dir);
+    let mut storage_authority = storage_authority_probe(&project, storage_data_dir);
+    let storage_reported_for_backup = api_health.get("storage").and_then(Value::as_object);
+    // The maintenance CLI's `status` starts a backend to probe it. Read the
+    // serving instance's observation so diagnostics cannot open a second one.
+    if let Some(storage) = storage_reported_for_backup.filter(|storage| {
+        matches!(
+            storage.get("backend").and_then(Value::as_str),
+            Some("sqlite" | "postgres" | "postgresql")
+        )
+    }) {
+        storage_authority["sqlAuthorityStatus"] = json!(storage);
+    }
+    let active_storage_backend = resolve_active_storage_backend(
+        storage_reported_for_backup,
+        &ambient,
+        &dotenv,
+        &storage_authority,
+    );
+    let snapshot = sqlite_snapshot_status_for_backend(
+        &project,
+        &ambient,
+        &dotenv,
+        Some(&active_storage_backend),
+    );
+    let tofudb_backup = if active_storage_backend == "tofudb" {
+        Some(tofudb_backup_status(
+            &project,
+            storage_data_dir,
+            &ambient,
+            &dotenv,
+        ))
+    } else {
+        None
+    };
+    let git_worktrees = git_worktree_hygiene_snapshot(&project);
+    let frontend_assets = frontend_assets_hygiene_snapshot(&project);
 
     let binaries = dispatch::binary_inventory(Some(&project));
     let binaries_found = binaries
@@ -1476,6 +2110,27 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
                     msg,
                     Some("run/repair the Database Backup schedule and verify its destination"),
                 );
+            } else if let Some(tdb) = &tofudb_backup {
+                let tofudb_present = storage_authority["tofudbPresent"]
+                    .as_bool()
+                    .unwrap_or(false);
+                if tofudb_present && !tdb["fresh"].as_bool().unwrap_or(false) {
+                    let msg = if let Some(age) = tdb["latestAgeHours"].as_f64() {
+                        format!(
+                            "TofuDB online backup is stale ({age:.1}h > {:.1}h)",
+                            tdb["maxAgeHours"].as_f64().unwrap_or(26.0)
+                        )
+                    } else {
+                        "no verified TofuDB online backup was found".into()
+                    };
+                    push_finding(
+                        &mut findings,
+                        "tofudb_backup_missing_or_stale",
+                        "warning",
+                        msg,
+                        Some("trigger/verify TofuDB online backup under data/backups/closed"),
+                    );
+                }
             }
         }
     }
@@ -1523,6 +2178,58 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
             ),
             Some("tofu ctl status"),
         );
+    }
+
+    if git_worktrees.get("available") == Some(&Value::Bool(true)) {
+        let linked = git_worktrees["linkedWorktrees"].as_u64().unwrap_or(0);
+        let missing = git_worktrees["missingWorktrees"].as_u64().unwrap_or(0);
+        let prunable = git_worktrees["prunableWorktrees"].as_u64().unwrap_or(0);
+        let integration = git_worktrees["integrationWorktrees"].as_u64().unwrap_or(0);
+        let merged = git_worktrees["mergedLinkedWorktrees"].as_u64().unwrap_or(0);
+        if missing > 0 || prunable > 0 || merged > 0 {
+            push_finding(
+                &mut findings,
+                "stale_git_worktrees",
+                "warning",
+                format!(
+                    "Git repository has {linked} linked worktree(s) ({merged} already merged into HEAD, {missing} missing, {prunable} prunable, {integration} under data/integration/worktrees)"
+                ),
+                Some("tofu project prune-worktrees --dry-run"),
+            );
+        }
+        let corrupt_refs = git_worktrees["corruptRefCount"].as_u64().unwrap_or(0);
+        if corrupt_refs > 0 {
+            push_finding(
+                &mut findings,
+                "corrupt_git_refs",
+                "warning",
+                format!(
+                    "Git repository has {corrupt_refs} corrupt/orphan Git ref(s) or reflog(s) that block `git gc` or retain stale objects"
+                ),
+                Some("tofu project prune-worktrees --apply"),
+            );
+        }
+    }
+
+    if frontend_assets.get("available") == Some(&Value::Bool(true))
+        && frontend_assets.get("manifestValid") == Some(&Value::Bool(true))
+    {
+        let unreferenced_files = frontend_assets["unreferencedFiles"].as_u64().unwrap_or(0);
+        let unreferenced_bytes = frontend_assets["unreferencedBytes"].as_u64().unwrap_or(0);
+        let total_bytes = frontend_assets["totalBytes"].as_u64().unwrap_or(0);
+        if unreferenced_files > 0 {
+            push_finding(
+                &mut findings,
+                "stale_frontend_assets",
+                "warning",
+                format!(
+                    "static/vite/assets/ contains {unreferenced_files} unreferenced hashed asset file(s) ({} redundant of {} total)",
+                    mib_text(unreferenced_bytes),
+                    mib_text(total_bytes),
+                ),
+                Some("make ship"),
+            );
+        }
     }
 
     let errors: Vec<String> = findings
@@ -1586,9 +2293,13 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         "lock": Value::Object(lock),
         "storageLease": Value::Object(storage_lease),
         "storageAuthority": storage_authority,
+        "activeStorageBackend": active_storage_backend,
         "memory": memory,
         "disk": disk,
         "snapshot": snapshot,
+        "tofudbBackup": tofudb_backup,
+        "gitWorktrees": git_worktrees,
+        "frontendAssets": frontend_assets,
         "legacyGuardDisabled": guard_flag_disabled,
         "legacyGuardLoops": guard_loops,
         "legacyGuardCron": legacy_cron,
@@ -1647,8 +2358,8 @@ pub fn print_doctor_human(report: &Value) {
         println!(
             "Gen     : {} ({} -> {})",
             if gen_current { "current" } else { "STALE" },
-            &loaded[..loaded.len().min(12)],
-            &expected[..expected.len().min(12)],
+            tofu_core_utils::bytes_util::truncate_chars_str(loaded, 12),
+            tofu_core_utils::bytes_util::truncate_chars_str(expected, 12),
         );
     }
 
@@ -1703,6 +2414,31 @@ pub fn print_doctor_human(report: &Value) {
             "Disk    : {} free / {} total",
             gib_text(Some(free)),
             gib_text(disk["totalBytes"].as_u64()),
+        );
+    }
+    let wt = &report["gitWorktrees"];
+    if wt["available"].as_bool().unwrap_or(false) {
+        println!(
+            "Worktree: {} total ({} linked, {} merged, {} missing, {} integration)",
+            wt["totalWorktrees"].as_u64().unwrap_or(0),
+            wt["linkedWorktrees"].as_u64().unwrap_or(0),
+            wt["mergedLinkedWorktrees"].as_u64().unwrap_or(0),
+            wt["missingWorktrees"].as_u64().unwrap_or(0),
+            wt["integrationWorktrees"].as_u64().unwrap_or(0),
+        );
+    }
+    let assets = &report["frontendAssets"];
+    if assets["available"].as_bool().unwrap_or(false) {
+        let total_files = assets["totalFiles"].as_u64().unwrap_or(0);
+        let total_bytes = assets["totalBytes"].as_u64().unwrap_or(0);
+        let unref_files = assets["unreferencedFiles"].as_u64().unwrap_or(0);
+        let unref_bytes = assets["unreferencedBytes"].as_u64().unwrap_or(0);
+        println!(
+            "Assets  : {} files ({}) | {} unreferenced ({})",
+            total_files,
+            mib_text(total_bytes),
+            unref_files,
+            mib_text(unref_bytes),
         );
     }
 
@@ -1772,6 +2508,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostic_paths_require_a_matching_local_project() {
+        let project = Path::new("checkout");
+        let mut response = http_client::HttpResponse {
+            status: 200,
+            json: json!({"ok": true, "projectPath": project}),
+            raw_body: String::new(),
+            peer_addr: "192.0.2.1:15001".parse().unwrap(),
+        };
+        assert!(local_project_status(project, &response).is_none());
+        response.peer_addr = "127.0.0.1:15001".parse().unwrap();
+        assert!(local_project_status(Path::new("other"), &response).is_none());
+        assert!(local_project_status(project, &response).is_some());
+        response.status = 403;
+        assert!(local_project_status(project, &response).is_none());
+    }
+
+    #[test]
     fn cron_classification_recognizes_both_serverctl_and_tofu_ctl() {
         let text = "\
 # comment
@@ -1801,11 +2554,270 @@ mod tests {
         );
         assert!(validate_forwarded_server_options(root, &["--unknown".into()], &empty).is_some());
         assert!(validate_forwarded_server_options(root, &["positional".into()], &empty).is_some());
+        let unknown_tls = Env::from([("TOFU_TLS".into(), "unrecognized".into())]);
+        assert!(validate_forwarded_server_options(root, &[], &unknown_tls)
+            .is_some_and(|error| error.starts_with("unsupported TOFU_TLS")));
+        assert!(
+            validate_forwarded_server_options(root, &["--no-tls".into()], &unknown_tls).is_none()
+        );
+        let https = Env::from([("TOFU_TLS".into(), "https".into())]);
+        assert!(
+            validate_forwarded_server_options(root, &["--no-tls".into()], &https)
+                .is_some_and(|error| error.contains("requests HTTPS"))
+        );
         assert!(validate_forwarded_server_options(
             root,
             &["--port".into(), "15000".into(), "--no-tls".into()],
             &empty
         )
         .is_none());
+    }
+
+    #[test]
+    fn frontend_assets_hygiene_detects_unreferenced_assets_and_respects_previous_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let vite = dir.path().join("static/vite");
+        let assets = vite.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        fs::write(assets.join("cur.js"), b"0123456789").unwrap();
+        fs::write(assets.join("cur.css"), b"01234").unwrap();
+        fs::write(assets.join("prev.js"), b"abcdef").unwrap();
+        fs::write(assets.join("stale.js"), vec![b'x'; 100]).unwrap();
+        fs::write(assets.join(".publish-1234-tmp"), b"temp").unwrap();
+
+        fs::write(
+            vite.join("manifest.json"),
+            r#"{"src/main.ts":{"file":"assets/cur.js","css":["assets/cur.css"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            vite.join("previous-manifest.json"),
+            r#"{"src/main.ts":{"file":"assets/prev.js"}}"#,
+        )
+        .unwrap();
+
+        let snap = frontend_assets_hygiene_snapshot(dir.path());
+        assert_eq!(snap["available"], true);
+        assert_eq!(snap["manifestValid"], true);
+        assert_eq!(snap["totalFiles"], 4);
+        assert_eq!(snap["referencedFiles"], 3);
+        assert_eq!(snap["referencedBytes"], 21);
+        assert_eq!(snap["unreferencedFiles"], 1);
+        assert_eq!(snap["unreferencedBytes"], 100);
+    }
+
+    #[test]
+    fn git_worktree_hygiene_counts_merged_missing_and_integration_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args([
+                    "-c",
+                    "user.name=Doctor Test",
+                    "-c",
+                    "user.email=doc@test.local",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run(root, &["init", "-b", "main"]);
+        fs::write(root.join("a.txt"), "hello\n").unwrap();
+        run(root, &["add", "a.txt"]);
+        run(root, &["commit", "-m", "init"]);
+        let head = run(root, &["rev-parse", "HEAD"]);
+
+        let merged_wt = root.join("data/integration/worktrees/merged-wt");
+        fs::create_dir_all(merged_wt.parent().unwrap()).unwrap();
+        run(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                merged_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+
+        let missing_wt = dir.path().join("vanished-wt");
+        run(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                missing_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        fs::remove_dir_all(&missing_wt).unwrap();
+
+        let unmerged_wt = dir.path().join("unmerged-wt");
+        run(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-unmerged",
+                unmerged_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        fs::write(unmerged_wt.join("b.txt"), "wip\n").unwrap();
+        run(&unmerged_wt, &["add", "b.txt"]);
+        run(&unmerged_wt, &["commit", "-m", "unmerged"]);
+
+        let snap = git_worktree_hygiene_snapshot(root);
+        assert_eq!(snap["available"], true, "{snap}");
+        assert_eq!(snap["totalWorktrees"], 4, "{snap}");
+        assert_eq!(snap["linkedWorktrees"], 3, "{snap}");
+        assert_eq!(snap["missingWorktrees"], 1, "{snap}");
+        assert_eq!(snap["integrationWorktrees"], 1, "{snap}");
+        assert_eq!(snap["mergedLinkedWorktrees"], 1, "{snap}");
+        assert_eq!(snap["corruptRefCount"], 0, "{snap}");
+
+        // Plant a 0-byte corrupt loose ref and verify doctor detects it.
+        let corrupt_ref = root.join(".git/refs/heads/worker/asgn-zero");
+        fs::create_dir_all(corrupt_ref.parent().unwrap()).unwrap();
+        fs::write(&corrupt_ref, b"").unwrap();
+        let snap2 = git_worktree_hygiene_snapshot(root);
+        assert_eq!(snap2["corruptRefCount"], 1, "{snap2}");
+        assert_eq!(
+            snap2["corruptRefs"],
+            json!(["refs/heads/worker/asgn-zero"]),
+            "{snap2}"
+        );
+    }
+
+    #[test]
+    fn sqlite_snapshot_status_is_storage_backend_aware_and_tracks_tofudb_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("tofudb-authority")).unwrap();
+        fs::write(data_dir.join("tofudb-authority/CONTROL"), b"ok").unwrap();
+        // Leftover legacy SQLite file from before cutover:
+        fs::write(data_dir.join("tofu.db"), b"legacy-sqlite").unwrap();
+
+        let empty = Env::new();
+        let auth = storage_authority_probe(root, &data_dir);
+        assert_eq!(auth["detectedBackend"], "tofudb");
+
+        let active = resolve_active_storage_backend(None, &empty, &empty, &auth);
+        assert_eq!(active, "tofudb");
+
+        // When tofudb is active, SQLite snapshot must NOT be required.
+        let sqlite_snap = sqlite_snapshot_status_for_backend(root, &empty, &empty, Some(&active));
+        assert_eq!(sqlite_snap["required"], false, "{sqlite_snap}");
+        assert_eq!(sqlite_snap["activeBackend"], "tofudb", "{sqlite_snap}");
+
+        // When sqlite is explicitly active, SQLite snapshot IS required.
+        let sqlite_active_snap =
+            sqlite_snapshot_status_for_backend(root, &empty, &empty, Some("sqlite"));
+        assert_eq!(sqlite_active_snap["required"], true, "{sqlite_active_snap}");
+
+        // Fresh TofuDB closed-store LAST_EPOCH + manifest reports fresh=true.
+        let closed = data_dir.join("backups/closed");
+        let snaps = closed.join("snapshots");
+        fs::create_dir_all(&snaps).unwrap();
+        let manifest_path = snaps.join("snapshot-0000000000000001-aaaa.manifest");
+        fs::write(&manifest_path, b"{}\n").unwrap();
+        let now_ms = (timing::now() * 1000.0) as u64;
+        fs::write(
+            closed.join("LAST_EPOCH"),
+            json!({
+                "outcome": "published",
+                "finished_unix_ms": now_ms,
+                "durable_sequence": 42,
+                "manifest": manifest_path.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tdb = tofudb_backup_status(root, &data_dir, &empty, &empty);
+        assert_eq!(tdb["fresh"], true, "{tdb}");
+        assert_eq!(tdb["durableSequence"], 42, "{tdb}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w28_client_ui_load_state_rejects_symlink_and_fifo_and_caps_tail() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+
+        let clf = "127.0.0.1 - - [17/Dec/2026:12:00:00 +0000] \"GET / HTTP/1.1\" 200 10 \"-\" \"Mozilla/5.0\"\n";
+
+        // 1. Symlink access.log is rejected.
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let outside = dir.path().join("outside.log");
+        fs::write(&outside, clf).unwrap();
+        symlink(&outside, logs.join("access.log")).unwrap();
+        assert_eq!(client_ui_load_state(dir.path(), None), (None, false));
+
+        // 2. FIFO access.log does not block and returns (None, false).
+        let fifo_dir = tempfile::tempdir().unwrap();
+        let fifo_logs = fifo_dir.path().join("logs");
+        fs::create_dir_all(&fifo_logs).unwrap();
+        let fifo = fifo_logs.join("access.log");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let fifo_root = fifo_dir.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(client_ui_load_state(&fifo_root, None));
+        });
+        let state = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("client_ui_load_state blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert_eq!(state, (None, false));
+
+        // 3. Regular file larger than 2 MiB only inspects the trailing 2 MiB.
+        let big_dir = tempfile::tempdir().unwrap();
+        let big_logs = big_dir.path().join("logs");
+        fs::create_dir_all(&big_logs).unwrap();
+        let mut f = fs::File::create(big_logs.join("access.log")).unwrap();
+        f.write_all(clf.as_bytes()).unwrap();
+        f.write_all(&vec![b'x'; ACCESS_LOG_TAIL_BYTES as usize + 1024])
+            .unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        assert_eq!(client_ui_load_state(big_dir.path(), None), (None, false));
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(big_logs.join("access.log"))
+            .unwrap();
+        f.write_all(clf.as_bytes()).unwrap();
+        drop(f);
+        assert!(client_ui_load_state(big_dir.path(), None).0.is_some());
+    }
+
+    #[test]
+    fn w28_read_access_log_tail_caps_growing_reader() {
+        let mut cursor = std::io::Cursor::new(vec![b'x'; ACCESS_LOG_TAIL_BYTES as usize + 512]);
+        let (start, buf) = read_access_log_tail(&mut cursor, 0).expect("read tail");
+        assert_eq!(start, 0);
+        assert_eq!(buf.len(), ACCESS_LOG_TAIL_BYTES as usize);
     }
 }

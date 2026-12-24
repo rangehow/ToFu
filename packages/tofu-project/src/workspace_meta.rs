@@ -1,7 +1,7 @@
 //! Pure-Rust workspace binding, managed repository discovery, worktree registry,
 //! verification index, file receipts, delivery acceptance, and stale residue helpers
-//! (`workspace_binding.py`, `managed_repository_discovery.py`, `worktree_registry.py`,
-//!  `verification_index.py`, `receipts.py`, `delivery_acceptance.py`, `stale_residue.py`).
+//! (`workspace_binding`, `managed_repository_discovery`, `worktree_registry`,
+//!  `verification_index`, `receipts`, `delivery_acceptance`, `stale_residue`).
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -10,17 +10,22 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 use crate::error::{ProjectError, ProjectResult};
+use crate::fs_compat::read_regular_nofollow_bounded;
 use crate::shlex_compat;
+use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+
+fn read_regular_utf8_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let bytes = read_regular_nofollow_bounded(path, max_bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 // ═══════════════════════════════════════════════════════
-//  Workspace Binding (`workspace_binding.py`)
+//  Workspace Binding (`workspace_binding`)
 // ═══════════════════════════════════════════════════════
 
 const BINDING_SCHEMA_VERSION: i64 = 1;
@@ -39,10 +44,7 @@ pub fn binding_common_dir(canonical: &str, home: Option<&str>) -> Option<String>
     if mp.is_dir() {
         return Some(shlex_compat::posix_realpath(&marker));
     }
-    if !mp.is_file() {
-        return None;
-    }
-    let text = fs::read_to_string(mp).ok()?;
+    let text = read_regular_utf8_bounded(mp, MAX_GIT_POINTER_BYTES)?;
     let trimmed = text.trim();
     let rest = trimmed.strip_prefix("gitdir:")?.trim();
     let expanded_git = shlex_compat::expanduser_env(rest, home);
@@ -52,9 +54,12 @@ pub fn binding_common_dir(canonical: &str, home: Option<&str>) -> Option<String>
         shlex_compat::posix_realpath(&shlex_compat::posix_join(&checkpoint, &expanded_git))
     };
     let common_file = shlex_compat::posix_join(&git_dir, "commondir");
-    let Ok(common_txt) = fs::read_to_string(&common_file) else {
-        return Some(git_dir);
-    };
+    let common_txt =
+        match read_regular_nofollow_bounded(Path::new(&common_file), MAX_GIT_POINTER_BYTES) {
+            Ok(bytes) => String::from_utf8(bytes).ok()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(git_dir),
+            Err(_) => return None,
+        };
     let common = common_txt.trim();
     if common.starts_with('/') {
         Some(common.to_owned())
@@ -83,17 +88,55 @@ pub fn binding_record_path(
     ))
 }
 
+/// Structural validation of one binding record.
+///
+/// Only damage is an error here: a record for another conversation or a
+/// binding whose root disappeared is a *stale* binding, which the lookup below
+/// rejects without quarantining anything.
+fn binding_parse(bytes: &[u8]) -> Result<Value, String> {
+    let payload: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let obj = payload
+        .as_object()
+        .ok_or("the workspace binding is not an object")?;
+    let version = obj
+        .get("version")
+        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() });
+    if version != Some(BINDING_SCHEMA_VERSION) {
+        return Err(format!("unsupported workspace binding version {version:?}"));
+    }
+    for key in ["conversation", "canonical", "root"] {
+        if obj.get(key).and_then(Value::as_str).is_none() {
+            return Err(format!("the workspace binding has no {key}"));
+        }
+    }
+    Ok(payload)
+}
+
+/// Read one binding record.
+///
+/// A damaged record is quarantined next to the bindings directory as
+/// `<digest>.json.corrupt-<ts>` with one structured diagnostic, then served from
+/// the last known good record. With no trustworthy copy the binding is absent,
+/// which callers already handle by creating a fresh binding.
 pub fn binding_read(canonical: &str, conversation: &str, home: Option<&str>) -> Option<Value> {
     let path = binding_record_path(canonical, conversation, home)?;
-    let text = fs::read_to_string(&path).ok()?;
-    let payload: Value = serde_json::from_str(&text).ok()?;
-    let obj = payload.as_object()?;
-    let ver = obj
-        .get("version")
-        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })?;
-    if ver != BINDING_SCHEMA_VERSION {
-        return None;
+    let loaded = crate::state_file::load_document(
+        Path::new(&path),
+        "workspace-binding",
+        binding_parse,
+        || Value::Null,
+    )
+    .ok()?;
+    if let Some(recovery) = loaded.recovery {
+        eprintln!(
+            "tofu: recovered the workspace binding from {} at {} ({})",
+            recovery.restored.as_str(),
+            recovery.store.display(),
+            recovery.detail
+        );
     }
+    let payload = loaded.value;
+    let obj = payload.as_object()?;
     if obj
         .get("conversation")
         .and_then(Value::as_str)
@@ -163,29 +206,10 @@ pub fn binding_write(
     );
     payload.insert("version".into(), json!(BINDING_SCHEMA_VERSION));
 
-    let parent = Path::new(&path)
-        .parent()
-        .ok_or_else(|| ProjectError::Value("invalid workspace binding record path".into()))?;
-    fs::create_dir_all(parent)?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = parent.join(format!(".tmp-{}-{nanos}", std::process::id()));
-    let serialized = serde_json::to_string(&Value::Object(payload))
+    let serialized = serde_json::to_vec(&Value::Object(payload))
         .map_err(|e| ProjectError::Value(e.to_string()))?;
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(serialized.as_bytes())?;
-        f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(ProjectError::from(e));
-    }
+    crate::state_file::write_document(Path::new(&path), "workspace-binding", &serialized)
+        .map_err(ProjectError::from)?;
     Ok(path)
 }
 
@@ -221,7 +245,7 @@ fn binding_files(canonical: &str, home: Option<&str>) -> Vec<std::path::PathBuf>
 pub fn binding_for_root(canonical: &str, root: &str, home: Option<&str>) -> Option<Value> {
     let target = expand_resolve(root, home);
     for p in binding_files(canonical, home) {
-        let Ok(txt) = fs::read_to_string(&p) else {
+        let Some(txt) = read_regular_utf8_bounded(&p, MAX_PAYLOAD_BYTES as u64) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -245,7 +269,7 @@ pub fn binding_for_root(canonical: &str, root: &str, home: Option<&str>) -> Opti
 pub fn binding_bound_roots(canonical: &str, excluding: &str, home: Option<&str>) -> Vec<String> {
     let mut roots: BTreeSet<String> = BTreeSet::new();
     for p in binding_files(canonical, home) {
-        let Ok(txt) = fs::read_to_string(&p) else {
+        let Some(txt) = read_regular_utf8_bounded(&p, MAX_PAYLOAD_BYTES as u64) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -271,7 +295,7 @@ pub fn binding_clear_path_bindings(canonical: &str, root: &str, home: Option<&st
     let target = expand_resolve(root, home);
     let mut removed = 0usize;
     for p in binding_files(canonical, home) {
-        let Ok(txt) = fs::read_to_string(&p) else {
+        let Some(txt) = read_regular_utf8_bounded(&p, MAX_PAYLOAD_BYTES as u64) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -289,7 +313,7 @@ pub fn binding_clear_path_bindings(canonical: &str, root: &str, home: Option<&st
 }
 
 // ═══════════════════════════════════════════════════════
-//  Worktree Registry (`worktree_registry.py`)
+//  Worktree Registry (`worktree_registry`)
 // ═══════════════════════════════════════════════════════
 
 const DOT_GIT: &str = "/.git";
@@ -326,7 +350,7 @@ fn wt_admin_dirs(common_dir: &str) -> ProjectResult<Vec<std::path::PathBuf>> {
 }
 
 fn wt_recorded_checkout(admin: &Path) -> Option<String> {
-    let bytes = fs::read(admin.join("gitdir")).ok()?;
+    let bytes = read_regular_nofollow_bounded(&admin.join("gitdir"), MAX_GIT_POINTER_BYTES).ok()?;
     let mut recorded = String::from_utf8_lossy(&bytes).trim_end().to_owned();
     if let Some(stripped) = recorded.strip_suffix(DOT_GIT) {
         recorded = stripped.to_owned();
@@ -397,8 +421,48 @@ pub fn wt_is_registered(common_dir: &str, path: &str) -> ProjectResult<bool> {
     Ok(false)
 }
 
+/// Check only HEADs in a primary checkout using Git's files backend.
+/// Other layouts and incomplete records need Git's native inventory.
+pub(crate) fn wt_branch_claimed(top: &Path, reference: &str) -> Option<bool> {
+    let common = top.join(".git");
+    if !fs::symlink_metadata(&common).ok()?.is_dir()
+        || common.join("commondir").try_exists().ok()?
+        || common.join("reftable").try_exists().ok()?
+    {
+        return None;
+    }
+    let claims = |admin: &Path| {
+        let text = read_regular_utf8_bounded(&admin.join("HEAD"), MAX_GIT_POINTER_BYTES)?;
+        let head = text.trim_end();
+        if let Some(name) = head.strip_prefix("ref:") {
+            return Some(name.trim_start() == reference);
+        }
+        (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(false)
+    };
+    if claims(&common)? {
+        return Some(true);
+    }
+    let registry = common.join("worktrees");
+    match fs::symlink_metadata(&registry) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Ok(meta) if meta.is_dir() => (),
+        _ => return None,
+    }
+    for entry in fs::read_dir(registry).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() {
+            return None;
+        }
+        if claims(&entry.path())? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn wt_symbolic_ref(head: &Path) -> Option<String> {
-    let bytes = fs::read(head).ok()?;
+    let bytes = read_regular_nofollow_bounded(head, MAX_GIT_POINTER_BYTES).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     text.strip_prefix("ref:").map(|rest| rest.trim().to_owned())
 }
@@ -412,17 +476,49 @@ pub fn wt_worktree_with_branch(
     {
         return Ok(Some(wt_main_worktree(common_dir)));
     }
-    let mut matches: Vec<String> = wt_admin_dirs(common_dir)?
-        .iter()
-        .filter(|admin| wt_symbolic_ref(&admin.join("HEAD")).as_deref() == Some(branch_ref))
-        .filter_map(|admin| wt_recorded_checkout(admin))
-        .collect();
+    let admins = wt_admin_dirs(common_dir)?;
+    let mut matches: Vec<String> = if admins.len() <= 1 {
+        admins
+            .iter()
+            .filter(|admin| wt_symbolic_ref(&admin.join("HEAD")).as_deref() == Some(branch_ref))
+            .filter_map(|admin| wt_recorded_checkout(admin))
+            .collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(admins.len());
+        let chunk_size = admins.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = admins
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> Vec<String> {
+                        chunk
+                            .iter()
+                            .filter(|admin| {
+                                wt_symbolic_ref(&admin.join("HEAD")).as_deref() == Some(branch_ref)
+                            })
+                            .filter_map(|admin| wt_recorded_checkout(admin))
+                            .collect()
+                    })
+                })
+                .collect();
+            let mut found = Vec::new();
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    found.extend(part);
+                }
+            }
+            found
+        })
+    };
     matches.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     Ok(matches.into_iter().next())
 }
 
 // ═══════════════════════════════════════════════════════
-//  Managed Repository Discovery (`managed_repository_discovery.py`)
+//  Managed Repository Discovery (`managed_repository_discovery`)
 // ═══════════════════════════════════════════════════════
 
 const DISCOVERY_KINDS: &[&str] = &[
@@ -487,27 +583,46 @@ pub fn disc_ancestors_in(path: &str, paths: &HashSet<String>) -> Vec<String> {
     out
 }
 
+/// Replay the append-only discovery journal and repair a damaged tail.
+///
+/// The journal is append-only, so its recovery source is its own valid prefix:
+/// records before the first unparsable or invalid line stay authoritative, the
+/// damaged bytes are preserved in `<journal>.corrupt-<ts>`, one structured
+/// diagnostic is written, and the journal is truncated back to the last valid
+/// record boundary. A journal whose header does not match this repository's
+/// layout belongs to another layout: it is renamed aside (quarantined) instead
+/// of deleted, and the load reports an empty journal.
 pub fn disc_journal_load(path: &str, expected_header: &Value) -> ProjectResult<Value> {
-    let Ok(data) = fs::read(path) else {
-        return Ok(json!({}));
+    let data = match read_regular_nofollow_bounded(Path::new(path), MAX_PAYLOAD_BYTES as u64) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(ProjectError::from(e)),
     };
+    // An empty journal is a fresh journal, not a damaged one.
+    if data.is_empty() {
+        return Ok(json!({}));
+    }
     let mut records = Map::new();
     let mut offset = 0usize;
     let mut header: Option<Value> = None;
+    let mut damage: Option<String> = None;
     let mut pos = 0usize;
     while pos < data.len() {
         let Some(nl) = data[pos..].iter().position(|&b| b == b'\n') else {
+            damage = Some(format!("truncated record at byte {pos}"));
             break;
         };
         let line = &data[pos..pos + nl + 1];
         pos += nl + 1;
         let Ok(val) = serde_json::from_slice::<Value>(line) else {
+            damage = Some(format!("unparsable record at byte {offset}"));
             break;
         };
         if header.is_none() {
             let matches = val == *expected_header;
             header = Some(val);
             if !matches {
+                damage = Some("the journal header belongs to another layout".into());
                 break;
             }
         } else if disc_valid_record(&val) {
@@ -515,18 +630,62 @@ pub fn disc_journal_load(path: &str, expected_header: &Value) -> ProjectResult<V
                 records.insert(d.to_owned(), val);
             }
         } else {
+            damage = Some(format!("invalid record at byte {offset}"));
             break;
         }
         offset += line.len();
     }
+    let journal = Path::new(path);
     if header.as_ref() != Some(expected_header) {
-        let _ = fs::remove_file(path);
+        let quarantine = crate::state_file::quarantine_document(journal)?;
+        if let Some(quarantine) = &quarantine {
+            eprintln!(
+                "tofu: quarantined the discovery journal {} as {} ({})",
+                journal.display(),
+                quarantine.display(),
+                damage.as_deref().unwrap_or("unexpected header")
+            );
+        }
+        crate::state_file::report(
+            "discovery-journal",
+            journal,
+            quarantine,
+            crate::state_file::Restored::Empty,
+            damage.unwrap_or_else(|| "unexpected header".into()),
+        );
         return Ok(json!({}));
     }
     if offset != data.len() {
-        if let Ok(f) = OpenOptions::new().write(true).open(path) {
-            let _ = f.set_len(offset as u64);
+        let detail = damage.unwrap_or_else(|| format!("trailing bytes after byte {offset}"));
+        let quarantine = crate::state_file::quarantine_copy(
+            journal,
+            "discovery-journal",
+            crate::state_file::Restored::ValidPrefix,
+            &format!("{detail}; keeping {} valid records", records.len()),
+        )?;
+        // Trimming the damaged tail is a repair, not a precondition for serving
+        // the records: a read-only or busy journal still reports its valid prefix.
+        let repaired = OpenOptions::new()
+            .write(true)
+            .open(journal)
+            .and_then(|file| file.set_len(offset as u64).and_then(|()| file.sync_all()));
+        if let Err(error) = repaired {
+            crate::state_file::report(
+                "discovery-journal",
+                journal,
+                quarantine.clone(),
+                crate::state_file::Restored::ValidPrefix,
+                format!("{detail}; the damaged tail could not be trimmed: {error}"),
+            );
         }
+        eprintln!(
+            "tofu: repaired the discovery journal {} at byte {offset} ({detail}); damaged bytes kept at {}",
+            journal.display(),
+            quarantine
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(unavailable)".into())
+        );
     }
     Ok(Value::Object(records))
 }
@@ -643,7 +802,7 @@ pub fn disc_project_shares(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Verification Index (`verification_index.py`)
+//  Verification Index (`verification_index`)
 // ═══════════════════════════════════════════════════════
 
 const TEST_DIRECTORY: &str = "tests";
@@ -805,13 +964,50 @@ pub fn vi_checksum(entries: &Value) -> String {
     hex::encode(h.finalize())
 }
 
+fn vi_parse_cache(bytes: &[u8]) -> Result<Value, String> {
+    let saved: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let obj = saved
+        .as_object()
+        .ok_or("the path-verification cache is not an object")?;
+    let entries = obj
+        .get("entries")
+        .ok_or("the path-verification cache has no entries")?;
+    if !entries.is_object() {
+        return Err("the path-verification cache entries are not an object".into());
+    }
+    let checksum = obj
+        .get("checksum")
+        .and_then(Value::as_str)
+        .ok_or("the path-verification cache has no checksum")?;
+    if checksum != vi_checksum(entries) {
+        return Err("the path-verification cache checksum does not match its entries".into());
+    }
+    Ok(saved)
+}
+
+/// Read the path-verification cache.
+///
+/// The cache is derived data, so a damaged file costs nothing to repair: it is
+/// quarantined with one structured diagnostic and the *last known good* cache is
+/// restored, otherwise the cache is reported empty and recomputed by the caller.
 pub fn vi_read_cache(path: &str, extractor: &str) -> Map<String, Value> {
-    let Ok(txt) = fs::read_to_string(path) else {
+    let Ok(loaded) = crate::state_file::load_document(
+        Path::new(path),
+        "path-verification-cache",
+        vi_parse_cache,
+        || Value::Null,
+    ) else {
         return Map::new();
     };
-    let Ok(saved) = serde_json::from_str::<Value>(&txt) else {
-        return Map::new();
-    };
+    if let Some(recovery) = loaded.recovery {
+        eprintln!(
+            "tofu: recovered the path-verification cache from {} at {} ({})",
+            recovery.restored.as_str(),
+            recovery.store.display(),
+            recovery.detail
+        );
+    }
+    let saved = loaded.value;
     let Some(obj) = saved.as_object() else {
         return Map::new();
     };
@@ -829,9 +1025,6 @@ pub fn vi_read_cache(path: &str, extractor: &str) -> Map<String, Value> {
     let Some(entries_obj) = entries_val.as_object() else {
         return Map::new();
     };
-    if obj.get("checksum").and_then(Value::as_str) != Some(vi_checksum(entries_val).as_str()) {
-        return Map::new();
-    }
     let mut out = Map::new();
     for (name, entry) in entries_obj {
         let Some(eo) = entry.as_object() else {
@@ -850,35 +1043,19 @@ pub fn vi_read_cache(path: &str, extractor: &str) -> Map<String, Value> {
 }
 
 pub fn vi_publish_cache(path: &str, payload: &Value) -> String {
-    let target = Path::new(path);
-    if let Some(parent) = target.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            return e.to_string();
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = parent.join(format!(".vi-tmp-{}-{nanos}", std::process::id()));
-        let s = match serde_json::to_string(payload) {
-            Ok(s) => s,
-            Err(e) => return e.to_string(),
-        };
-        let res = (|| -> std::io::Result<()> {
-            fs::write(&tmp, s.as_bytes())?;
-            fs::rename(&tmp, target)?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return e.to_string();
-        }
+    let serialized = match serde_json::to_vec(payload) {
+        Ok(serialized) => serialized,
+        Err(e) => return e.to_string(),
+    };
+    match crate::state_file::write_document(Path::new(path), "path-verification-cache", &serialized)
+    {
+        Ok(()) => String::new(),
+        Err(e) => e.to_string(),
     }
-    String::new()
 }
 
 // ═══════════════════════════════════════════════════════
-//  File Receipts (`receipts.py`)
+//  File Receipts (`receipts`)
 // ═══════════════════════════════════════════════════════
 
 fn drive_re() -> &'static Regex {
@@ -988,12 +1165,15 @@ pub fn receipt_decode_write(
         && obj.contains_key("file_receipts_version")
         && obj.contains_key("output")
         && obj.contains_key("file_changes");
-    let changes_opt = obj.get("file_changes").and_then(Value::as_array);
+    let Some(changes) = obj.get("file_changes").and_then(Value::as_array) else {
+        return Err(ProjectError::FileReceipt(
+            "Invalid project write receipt envelope".into(),
+        ));
+    };
     if !ver_ok
         || !keys_ok
-        || changes_opt.is_none()
-        || changes_opt.unwrap().len() > max_files_per_command
-        || !changes_opt.unwrap().iter().all(valid_file_commit)
+        || changes.len() > max_files_per_command
+        || !changes.iter().all(valid_file_commit)
     {
         return Err(ProjectError::FileReceipt(
             "Invalid project write receipt envelope".into(),
@@ -1004,14 +1184,19 @@ pub fn receipt_decode_write(
         requested.insert(receipt_relative_path(rp)?);
     }
     let mut files = Vec::new();
-    for entry in changes_opt.unwrap() {
+    for entry in changes {
+        let Some(entry_obj) = entry.as_object() else {
+            return Err(ProjectError::FileReceipt(
+                "Invalid project write receipt envelope".into(),
+            ));
+        };
         let path = receipt_relative_path(&entry["path"])?;
         if !requested.contains(&path) {
             return Err(ProjectError::FileReceipt(
                 "Project write receipt is outside the requested write set".into(),
             ));
         }
-        let mut obj = entry.as_object().unwrap().clone();
+        let mut obj = entry_obj.clone();
         obj.insert("path".into(), Value::String(path));
         files.push(Value::Object(obj));
     }
@@ -1081,7 +1266,7 @@ pub fn receipt_merge_file_changes(groups: &[Vec<Value>]) -> Vec<Value> {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Delivery Acceptance (`delivery_acceptance.py`)
+//  Delivery Acceptance (`delivery_acceptance`)
 // ═══════════════════════════════════════════════════════
 
 pub fn da_command_digest(command: &str) -> String {
@@ -1175,7 +1360,6 @@ pub fn da_valid_record(record: &Value) -> bool {
     check_ok(&checks[0], "builtin") && check_ok(&checks[1], "project_command")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn da_gate_record(
     base: &str,
     target: &str,
@@ -1227,22 +1411,23 @@ pub fn da_project_acceptance(row: &Value, current_command: Option<&str>) -> Valu
         .unwrap_or("");
     let (status, reason) = if rec["checkpointRevision"].as_str() != Some(checkpoint_sha) {
         ("stale", "checkpoint_changed")
-    } else if current_command.is_none() {
-        ("unverified", "current_policy_unavailable")
-    } else if rec["commandDigest"].as_str()
-        != Some(da_command_digest(current_command.unwrap()).as_str())
-    {
-        ("stale", "criteria_changed")
-    } else if rec["outcome"].as_str() != Some("passed") {
-        ("failed", "checks_failed")
-    } else if rec["scope"].as_str() != Some("configured_checks")
-        || rec["checks"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|c| c["outcome"].as_str() != Some("passed")))
-    {
-        ("unverified", "project_checks_missing")
     } else {
-        ("verified", "exact_candidate_checked")
+        match current_command {
+            None => ("unverified", "current_policy_unavailable"),
+            Some(cmd) if rec["commandDigest"].as_str() != Some(da_command_digest(cmd).as_str()) => {
+                ("stale", "criteria_changed")
+            }
+            Some(_) if rec["outcome"].as_str() != Some("passed") => ("failed", "checks_failed"),
+            Some(_)
+                if rec["scope"].as_str() != Some("configured_checks")
+                    || rec["checks"].as_array().is_some_and(|arr| {
+                        arr.iter().any(|c| c["outcome"].as_str() != Some("passed"))
+                    }) =>
+            {
+                ("unverified", "project_checks_missing")
+            }
+            Some(_) => ("verified", "exact_candidate_checked"),
+        }
     };
     json!({
         "status": status,
@@ -1252,7 +1437,7 @@ pub fn da_project_acceptance(row: &Value, current_command: Option<&str>) -> Valu
 }
 
 // ═══════════════════════════════════════════════════════
-//  Stale Residue Parsers (`stale_residue.py`)
+//  Stale Residue Parsers (`stale_residue`)
 // ═══════════════════════════════════════════════════════
 
 pub fn sr_parse_head_entry(stdout: &str, path: &str) -> Option<Value> {
@@ -1323,8 +1508,14 @@ mod tests {
     #[test]
     fn receipts_and_acceptance_validation() {
         assert_eq!(receipt_relative_path(&json!("a/b.py")).unwrap(), "a/b.py");
-        assert!(receipt_relative_path(&json!("../x")).is_err());
-        assert!(receipt_relative_path(&json!("/etc/passwd")).is_err());
+        assert_eq!(
+            receipt_relative_path(&json!("../x")).unwrap_err(),
+            ProjectError::FileReceipt("Project file receipt must be root-relative".into())
+        );
+        assert_eq!(
+            receipt_relative_path(&json!("/etc/passwd")).unwrap_err(),
+            ProjectError::FileReceipt("Project file receipt must be root-relative".into())
+        );
 
         let rec = da_gate_record(
             &"a".repeat(40),
@@ -1342,5 +1533,361 @@ mod tests {
             Some("pytest"),
         );
         assert_eq!(proj["status"], "verified");
+    }
+
+    #[test]
+    fn workspace_bindings_discovery_verification_index_and_staging_helpers() {
+        let dir = crate::tempdir_guard::TempDirGuard::new("ws-meta-").unwrap();
+        let repo = dir.path().join("repo");
+        let git_dir = repo.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let wt = dir.path().join("wt-1");
+        fs::create_dir_all(&wt).unwrap();
+
+        let repo_s = repo.to_str().unwrap();
+        let wt_s = wt.to_str().unwrap();
+        let git_s = git_dir.to_str().unwrap();
+
+        assert_eq!(wt_main_worktree(git_s), repo_s);
+        assert!(wt_has_main_checkout(git_s));
+
+        // Write, read, lookup by root, list bound roots, and clear bindings
+        let written_path =
+            binding_write(repo_s, "conv-a", wt_s, "feat/a", 1, 1_700_000_000, None).unwrap();
+        assert!(Path::new(&written_path).exists());
+        let read = binding_read(repo_s, "conv-a", None).expect("binding readable");
+        assert_eq!(read["branch"], "feat/a");
+        assert!(binding_for_root(repo_s, wt_s, None).is_some());
+        assert_eq!(binding_bound_roots(repo_s, "conv-other", None).len(), 1);
+        assert!(binding_bound_roots(repo_s, "conv-a", None).is_empty());
+        assert_eq!(binding_clear_path_bindings(repo_s, wt_s, None), 1);
+        assert!(binding_read(repo_s, "conv-a", None).is_none());
+
+        // Discovery record validation & ancestors
+        assert!(disc_relative("src/lib.rs"));
+        assert!(!disc_relative("../escape"));
+        assert!(!disc_relative("/abs"));
+        let known: HashSet<String> = ["a".into(), "a/b".into()].into_iter().collect();
+        assert_eq!(disc_ancestors_in("a/b/c/d.rs", &known), vec!["a", "a/b"]);
+
+        // Verification index path selection & checksum determinism
+        assert!(vi_is_test_root_path("tests/unit.rs"));
+        assert!(!vi_is_test_root_path("src/lib.rs"));
+        let inv = vec!["src/a.rs".into(), "src/b.rs".into(), "tests/t.rs".into()];
+        assert_eq!(
+            vi_select_paths(&inv, &["src/a.rs".into(), "src/a.rs".into()]).unwrap(),
+            vec!["src/a.rs"]
+        );
+        let c1 = vi_checksum(&json!({"a": "1", "b": "2"}));
+        let c2 = vi_checksum(&json!({"b": "2", "a": "1"}));
+        assert_eq!(c1, c2);
+
+        // Receipt write decoding accepts requested path and rejects unauthorized paths outside requested set
+        let valid_change = json!({
+            "path": "src/a.rs",
+            "changeId": "a".repeat(32),
+            "action": "written",
+            "sourceHash": "b".repeat(64),
+        });
+        let envelope = json!({
+            "file_receipts_version": 1,
+            "output": "ok",
+            "file_changes": [valid_change],
+        });
+        let decoded = receipt_decode_write(&envelope, &[json!("src/a.rs")], 10).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0]["path"], "src/a.rs");
+        let outside_err =
+            receipt_decode_write(&envelope, &[json!("src/other.rs")], 10).unwrap_err();
+        assert_eq!(
+            outside_err,
+            ProjectError::FileReceipt(
+                "Project write receipt is outside the requested write set".into()
+            )
+        );
+        let bad_ver = json!({"file_receipts_version": 2, "output": "ok", "file_changes": []});
+        assert_eq!(
+            receipt_decode_write(&bad_ver, &[], 10).unwrap_err(),
+            ProjectError::FileReceipt("Invalid project write receipt envelope".into())
+        );
+
+        // Staging / head entry parsing (NUL-terminated -z git output)
+        let head = sr_parse_head_entry(
+            "100644 blob deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\tsrc/a.rs\0",
+            "src/a.rs",
+        )
+        .expect("parses ls-tree -z head entry");
+        assert_eq!(head["mode"], "100644");
+        assert!(sr_is_staged(
+            "100644 1111111111111111111111111111111111111111 0\tsrc/a.rs\0",
+            "src/a.rs",
+            Some(&head)
+        ));
+        assert!(!sr_is_staged(
+            "100644 deadbeefdeadbeefdeadbeefdeadbeefdeadbeef 0\tsrc/a.rs\0",
+            "src/a.rs",
+            Some(&head)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_fifos_in_meta_and_journal_reads() {
+        use crate::fs_compat::make_fifo;
+        use crate::state_file::run_nonblocking_fifo;
+        use crate::tempdir_guard::TempDirGuard;
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::new("ws-meta-nf-").unwrap();
+        let common = dir.path().join("common");
+        let gitdir = common.join("worktrees/w1");
+        let standalone_gitdir = dir.path().join("standalone-git");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::create_dir_all(&standalone_gitdir).unwrap();
+
+        let standalone_co = dir.path().join("standalone-co");
+        fs::create_dir_all(&standalone_co).unwrap();
+        fs::write(
+            standalone_co.join(".git"),
+            format!("gitdir: {}\n", standalone_gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            binding_common_dir(&standalone_co.to_string_lossy(), None).as_deref(),
+            Some(standalone_gitdir.to_string_lossy().as_ref())
+        );
+
+        let real_git_ptr = dir.path().join("real-git-ptr");
+        fs::write(&real_git_ptr, format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let co_sym = dir.path().join("co-sym");
+        fs::create_dir_all(&co_sym).unwrap();
+        symlink(&real_git_ptr, co_sym.join(".git")).unwrap();
+        assert_eq!(binding_common_dir(&co_sym.to_string_lossy(), None), None);
+
+        let co_fifo = dir.path().join("co-fifo");
+        fs::create_dir_all(&co_fifo).unwrap();
+        let git_fifo = co_fifo.join(".git");
+        make_fifo(&git_fifo);
+        let cf = co_fifo.to_string_lossy().into_owned();
+        assert_eq!(
+            run_nonblocking_fifo(&git_fifo, "binding_common_dir .git", move || {
+                binding_common_dir(&cf, None)
+            }),
+            None
+        );
+
+        let co_cd = dir.path().join("co-cd");
+        fs::create_dir_all(&co_cd).unwrap();
+        fs::write(
+            co_cd.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let real_cd = dir.path().join("real-cd");
+        fs::write(&real_cd, format!("{}\n", common.display())).unwrap();
+        symlink(&real_cd, gitdir.join("commondir")).unwrap();
+        assert_eq!(binding_common_dir(&co_cd.to_string_lossy(), None), None);
+        fs::remove_file(gitdir.join("commondir")).unwrap();
+        let cd_fifo = gitdir.join("commondir");
+        make_fifo(&cd_fifo);
+        let ccd = co_cd.to_string_lossy().into_owned();
+        assert_eq!(
+            run_nonblocking_fifo(&cd_fifo, "binding_common_dir commondir", move || {
+                binding_common_dir(&ccd, None)
+            }),
+            None
+        );
+
+        // Binding record symlink and FIFO
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git/tofu-workspaces")).unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let real_bind = dir.path().join("real-bind.json");
+        let rec_path = binding_record_path(&repo_s, "conv-x", None).unwrap();
+        fs::write(
+            &real_bind,
+            json!({
+                "version": 1,
+                "conversation": "conv-x",
+                "canonical": repo_s,
+                "root": wt_s,
+                "branch": "feat/x"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        symlink(&real_bind, &rec_path).unwrap();
+        assert_eq!(binding_for_root(&repo_s, &wt_s, None), None);
+        assert!(binding_bound_roots(&repo_s, "", None).is_empty());
+        assert_eq!(binding_clear_path_bindings(&repo_s, &wt_s, None), 0);
+        assert!(fs::symlink_metadata(&rec_path).is_ok());
+        fs::remove_file(&rec_path).unwrap();
+
+        let bind_fifo = Path::new(&rec_path).to_path_buf();
+        make_fifo(&bind_fifo);
+        let (r1, w1) = (repo_s.clone(), wt_s.clone());
+        assert_eq!(
+            run_nonblocking_fifo(&bind_fifo, "binding_for_root", move || {
+                binding_for_root(&r1, &w1, None)
+            }),
+            None
+        );
+        let r2 = repo_s.clone();
+        assert!(
+            run_nonblocking_fifo(&bind_fifo, "binding_bound_roots", move || {
+                binding_bound_roots(&r2, "", None)
+            })
+            .is_empty()
+        );
+        let (r3, w3) = (repo_s.clone(), wt_s.clone());
+        assert_eq!(
+            run_nonblocking_fifo(&bind_fifo, "binding_clear_path_bindings", move || {
+                binding_clear_path_bindings(&r3, &w3, None)
+            }),
+            0
+        );
+
+        // Worktree registry gitdir & HEAD symlink/FIFO
+        let wt_admin = repo.join(".git/worktrees/w1");
+        fs::create_dir_all(&wt_admin).unwrap();
+        let real_gd = dir.path().join("real-gd");
+        fs::write(&real_gd, format!("{wt_s}/.git\n")).unwrap();
+        let real_head = dir.path().join("real-head");
+        fs::write(&real_head, "ref: refs/heads/feat\n").unwrap();
+        symlink(&real_gd, wt_admin.join("gitdir")).unwrap();
+        let git_s = repo.join(".git").to_string_lossy().into_owned();
+        assert_eq!(
+            wt_registered_worktrees(&git_s).unwrap(),
+            vec![repo_s.clone()]
+        );
+        fs::remove_file(wt_admin.join("gitdir")).unwrap();
+        let gd_fifo = wt_admin.join("gitdir");
+        make_fifo(&gd_fifo);
+        let g1 = git_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&gd_fifo, "wt_registered_worktrees", move || {
+                wt_registered_worktrees(&g1).unwrap()
+            }),
+            vec![repo_s.clone()]
+        );
+        fs::remove_file(&gd_fifo).unwrap();
+        fs::write(wt_admin.join("gitdir"), format!("{wt_s}/.git\n")).unwrap();
+        symlink(&real_head, wt_admin.join("HEAD")).unwrap();
+        assert_eq!(
+            wt_worktree_with_branch(&git_s, "refs/heads/feat").unwrap(),
+            None
+        );
+        fs::remove_file(wt_admin.join("HEAD")).unwrap();
+        let head_fifo = wt_admin.join("HEAD");
+        make_fifo(&head_fifo);
+        let g2 = git_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&head_fifo, "wt_worktree_with_branch", move || {
+                wt_worktree_with_branch(&g2, "refs/heads/feat").unwrap()
+            }),
+            None
+        );
+
+        // Discovery journal symlink and FIFO
+        let header = json!({"v": 1});
+        let real_j = dir.path().join("real.jsonl");
+        fs::write(&real_j, format!("{header}\n")).unwrap();
+        let sym_j = dir.path().join("sym.jsonl");
+        symlink(&real_j, &sym_j).unwrap();
+        assert!(disc_journal_load(&sym_j.to_string_lossy(), &header).is_err());
+        let fifo_j = dir.path().join("fifo.jsonl");
+        make_fifo(&fifo_j);
+        let fj = fifo_j.to_string_lossy().into_owned();
+        assert!(run_nonblocking_fifo(&fifo_j, "disc_journal_load", move || {
+            disc_journal_load(&fj, &json!({"v": 1}))
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_meta_and_journal_files() {
+        use crate::tempdir_guard::TempDirGuard;
+        use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+        use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+
+        let dir = TempDirGuard::new("ws-meta-sz-").unwrap();
+        let ptr_over = MAX_GIT_POINTER_BYTES as usize + 1;
+        let pay_over = MAX_PAYLOAD_BYTES + 1;
+
+        let common = dir.path().join("common");
+        let gitdir = common.join("worktrees/w1");
+        fs::create_dir_all(&gitdir).unwrap();
+        let co = dir.path().join("co");
+        fs::create_dir_all(&co).unwrap();
+
+        let mut ptr = format!("gitdir: {}", gitdir.display()).into_bytes();
+        ptr.resize(ptr_over, b' ');
+        fs::write(co.join(".git"), &ptr).unwrap();
+        assert_eq!(binding_common_dir(&co.to_string_lossy(), None), None);
+
+        fs::write(co.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let mut cd = common.to_string_lossy().as_bytes().to_vec();
+        cd.resize(ptr_over, b' ');
+        fs::write(gitdir.join("commondir"), &cd).unwrap();
+        assert_eq!(binding_common_dir(&co.to_string_lossy(), None), None);
+
+        let repo = dir.path().join("repo");
+        let wt_admin = repo.join(".git/worktrees/w1");
+        fs::create_dir_all(&wt_admin).unwrap();
+        fs::create_dir_all(repo.join(".git/tofu-workspaces")).unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let git_s = repo.join(".git").to_string_lossy().into_owned();
+
+        let mut gd = format!("{wt_s}/.git").into_bytes();
+        gd.resize(ptr_over, b' ');
+        fs::write(wt_admin.join("gitdir"), &gd).unwrap();
+        assert_eq!(
+            wt_registered_worktrees(&git_s).unwrap(),
+            vec![repo_s.clone()]
+        );
+
+        fs::write(wt_admin.join("gitdir"), format!("{wt_s}/.git\n")).unwrap();
+        let mut head = b"ref: refs/heads/feat".to_vec();
+        head.resize(ptr_over, b' ');
+        fs::write(wt_admin.join("HEAD"), &head).unwrap();
+        assert_eq!(
+            wt_worktree_with_branch(&git_s, "refs/heads/feat").unwrap(),
+            None
+        );
+
+        let rec_path = binding_record_path(&repo_s, "conv-big", None).unwrap();
+        let mut big = json!({
+            "version": 1,
+            "conversation": "conv-big",
+            "canonical": repo_s,
+            "root": wt_s,
+            "branch": "feat/big"
+        })
+        .to_string()
+        .into_bytes();
+        big.resize(pay_over, b' ');
+        fs::write(&rec_path, &big).unwrap();
+        assert_eq!(binding_for_root(&repo_s, &wt_s, None), None);
+        assert!(binding_bound_roots(&repo_s, "", None).is_empty());
+        assert_eq!(binding_clear_path_bindings(&repo_s, &wt_s, None), 0);
+
+        let header = json!({"v": 1});
+        let journal = dir.path().join("big.jsonl");
+        big.clear();
+        big.extend_from_slice(header.to_string().as_bytes());
+        big.resize(pay_over - 1, b' ');
+        big.push(b'\n');
+        fs::write(&journal, &big).unwrap();
+        assert!(disc_journal_load(&journal.to_string_lossy(), &header)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds maximum size"));
     }
 }

@@ -164,7 +164,11 @@ fn non_boolean_projection_flags_refuse_before_absent_turn_reads() {
         json!({}),
     ] {
         let error = execute(&mut database, &query(11, Some(flag.clone()))).unwrap_err();
-        assert_eq!(error, SemanticExecutionError::InvalidPayload, "flag {flag}");
+        assert_eq!(
+            error,
+            SemanticExecutionError::InvalidPayloadFence("turn.get: invalid payload".to_owned()),
+            "flag {flag}"
+        );
         assert_eq!(error.code(), "database_protocol_error");
     }
 }
@@ -259,7 +263,7 @@ fn content_preview_requires_a_metadata_read_and_a_positive_count() {
         .unwrap_err();
         assert_eq!(
             error,
-            SemanticExecutionError::InvalidPayload,
+            SemanticExecutionError::InvalidPayloadFence("turn.get: invalid payload".to_owned()),
             "{flag:?} {chars}"
         );
     }

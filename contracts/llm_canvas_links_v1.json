@@ -4,8 +4,8 @@
   "canvasPathPrefix": "/user/modelManage/experimentalTaskDetail/",
   "canvasPathPattern": "^/user/modelManage/experimentalTaskDetail/([0-9]+)(?:/[0-9]+/[0-9]+)?/?$",
   "provenance": {
-    "pathRoute": "llm-mcp/src/llm_mcp/experiment_results.py:canvas_metadata and src/llm_mcp/native/experiment_types.py",
-    "singleItemWrapper": "lib/tasks_pkg/compaction/_budget.py:_candidate_items and lib/tools/result_envelope.py:_model_projection"
+    "pathRoute": "packages/tofu-mcp/src/ canvas metadata and packages/tofu-core-rs/src/engine/tools/",
+    "singleItemWrapper": "packages/tofu-compaction/src/ and packages/tofu-core-rs/src/tools_catalog/"
   },
   "server": "llm",
   "toolPrefix": "experiment_",

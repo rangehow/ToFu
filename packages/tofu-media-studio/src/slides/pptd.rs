@@ -1,4 +1,4 @@
-use crate::common::{py_round_i64, py_str, py_str_or_empty, RpcError};
+use crate::common::{py_round_i64, py_str, py_str_or_empty, RpcError, RpcResult};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -183,6 +183,49 @@ pub fn resolve_media(deck_root: &str, src: &Value) -> Result<String, RpcError> {
     safe_rel(deck_root, src)
 }
 
+/// The editor's bounded display projection of the page's editable elements.
+pub fn page_element_inventory(page: &Value) -> RpcResult<Vec<Value>> {
+    static MARKUP: OnceLock<Regex> = OnceLock::new();
+    let markup = MARKUP.get_or_init(|| Regex::new(r"<[^>]+>").expect("valid markup pattern"));
+    let elements = super::components::expand_page_components(page)?;
+    Ok(elements
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|element| {
+            let content = element.get("content").and_then(Value::as_object);
+            let field = |key| content.and_then(|content| content.get(key));
+            let text = py_str_or_empty(field("text"));
+            let text: String = markup
+                .replace_all(&text, "")
+                .trim()
+                .chars()
+                .take(120)
+                .collect();
+            let style: Map<String, Value> =
+                ["fontSize", "color", "bold", "italic", "fontFamily", "align"]
+                    .into_iter()
+                    .filter_map(|key| {
+                        field(key)
+                            .filter(|value| !value.is_null())
+                            .map(|value| (key.to_owned(), value.clone()))
+                    })
+                    .collect();
+            let source: String = py_str_or_empty(element.get("src"))
+                .chars()
+                .take(200)
+                .collect();
+            json!({
+                "elementId": py_str_or_empty(element.get("elementId")),
+                "elementType": py_str_or_empty(element.get("elementType")),
+                "bounds": element.get("bounds"),
+                "text": text,
+                "style": style,
+                "src": (!source.is_empty()).then_some(source),
+            })
+        })
+        .collect())
+}
+
 pub fn table_rows(element: &Value) -> Vec<Vec<Value>> {
     let Some(rows) = element.get("rows").and_then(Value::as_array) else {
         return Vec::new();
@@ -296,7 +339,11 @@ pub fn text_style(content: &Value, theme: &Value) -> Map<String, Value> {
 
 pub fn relative_luminance(color: &str) -> f64 {
     let trimmed = color.trim().trim_start_matches('#');
-    let hex6 = if trimmed.len() >= 6 {
+    let hex6 = if trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.iter().all(u8::is_ascii_hexdigit))
+    {
         &trimmed[..6]
     } else {
         "000000"
@@ -665,8 +712,7 @@ pub fn valid_color(v: &Value) -> bool {
 }
 
 pub fn py_repr_str(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
-    format!("'{escaped}'")
+    tofu_bytes_util::py_str_repr(s)
 }
 
 pub fn py_repr(v: &Value) -> String {
@@ -1072,4 +1118,232 @@ pub fn validate_deck(deck: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-media-pptd-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn safe_rel_and_resolve_media_enforce_deck_confinement_and_allow_remote_urls() {
+        let dir = temp_dir("safe-rel");
+        let root = dir.to_string_lossy().to_string();
+        let media = dir.join("media");
+        std::fs::create_dir_all(&media).expect("media dir");
+        let img = media.join("hero.png");
+        std::fs::write(&img, b"png").expect("write media");
+
+        // Valid relative path resolves inside canonical deck root.
+        let resolved = safe_rel(&root, &json!("media/hero.png")).expect("valid relative");
+        assert!(resolved.ends_with("media/hero.png"), "{resolved}");
+
+        // Remote URLs pass through resolve_media unchanged.
+        assert_eq!(
+            resolve_media(&root, &json!("https://example.com/chart.png")).expect("https"),
+            "https://example.com/chart.png"
+        );
+        assert_eq!(
+            resolve_media(&root, &json!("data:image/png;base64,AAAA")).expect("data url"),
+            "data:image/png;base64,AAAA"
+        );
+
+        // Traversal, absolute, drive-letter, empty, and non-string inputs are refused with PPTDError.
+        let esc = safe_rel(&root, &json!("../outside.png")).unwrap_err();
+        assert_eq!(esc.error_type, "PPTDError");
+        assert!(
+            esc.message.contains("escapes the deck directory"),
+            "{}",
+            esc.message
+        );
+
+        let abs = safe_rel(&root, &json!("/etc/passwd")).unwrap_err();
+        assert_eq!(abs.error_type, "PPTDError");
+        assert!(
+            abs.message.contains("absolute paths are not allowed"),
+            "{}",
+            abs.message
+        );
+
+        let drive = safe_rel(&root, &json!(r"C:\Windows\win.ini")).unwrap_err();
+        assert_eq!(drive.error_type, "PPTDError");
+        assert!(
+            drive.message.contains("absolute paths are not allowed"),
+            "{}",
+            drive.message
+        );
+
+        let empty = safe_rel(&root, &json!("   ")).unwrap_err();
+        assert_eq!(empty.error_type, "PPTDError");
+        assert_eq!(empty.message, "page/media path must be a non-empty string");
+
+        // Symlink pointing outside the deck root is refused by canonicalization.
+        #[cfg(unix)]
+        {
+            let outside = temp_dir("outside");
+            let secret = outside.join("secret.png");
+            std::fs::write(&secret, b"secret").expect("secret");
+            let link = media.join("escape.png");
+            std::os::unix::fs::symlink(&secret, &link).expect("symlink");
+            let sym_err = resolve_media(&root, &json!("media/escape.png")).unwrap_err();
+            assert_eq!(sym_err.error_type, "PPTDError");
+            assert!(
+                sym_err.message.contains("escapes the deck directory"),
+                "{}",
+                sym_err.message
+            );
+            std::fs::remove_dir_all(&outside).expect("cleanup outside");
+        }
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn color_resolution_contrast_and_style_inheritance_behave_deterministically() {
+        let theme = json!({
+            "colors": {
+                "bg": "#FFFFFF",
+                "ink": "#111827",
+                "primary": "#16283C",
+                "accent": "#C0652B",
+                "muted": "#6B7280"
+            },
+            "textStyles": {
+                "title": {
+                    "fontSize": 36,
+                    "color": "$primary",
+                    "bold": true,
+                    "fontFamily": "Inter"
+                }
+            },
+            "tableStyles": {
+                "compact": {
+                    "fontSize": 14,
+                    "bodyColor": "$ink",
+                    "headerBold": true,
+                    "headerColor": "#FFFFFF",
+                    "headerFill": {"type": "solid", "color": "$primary"}
+                }
+            }
+        });
+
+        assert_eq!(resolve_color(&json!("$primary"), &theme, "#000"), "#16283C");
+        assert_eq!(
+            resolve_color(&json!("$missing"), &theme, "#ABCDEF"),
+            "#ABCDEF"
+        );
+        assert_eq!(
+            resolve_color(&json!("  #123456 "), &theme, "#000"),
+            "#123456"
+        );
+
+        // Black on white is exact 21:1; identical colors are 1:1.
+        assert!((contrast_ratio("#000000", "#FFFFFF") - 21.0).abs() < 1e-6);
+        assert!((contrast_ratio("#445566", "#445566") - 1.0).abs() < 1e-6);
+
+        // Light backdrop picks dark $ink; dark backdrop flips to light $bg and promotes low-contrast muted.
+        let (light_text, light_muted) = readable_text_colors(&theme, "#FFFFFF");
+        assert_eq!(light_text, "#111827");
+        assert_eq!(light_muted, "#6B7280");
+        let (dark_text, dark_muted) = readable_text_colors(&theme, "#111827");
+        assert_eq!(dark_text, "#FFFFFF");
+        assert_eq!(dark_muted, "#FFFFFF");
+
+        let st = text_style(&json!({"style": "$title", "italic": true}), &theme);
+        assert_eq!(st["fontSize"], json!(36));
+        assert_eq!(st["color"], json!("#16283C"));
+        assert_eq!(st["bold"], json!(true));
+        assert_eq!(st["italic"], json!(true));
+        assert_eq!(st["fontFamily"], json!("Inter"));
+
+        let ts = table_style(&json!("$compact"), &theme);
+        assert_eq!(ts["cellStyle"]["fontSize"], json!(14));
+        assert_eq!(ts["cellStyle"]["color"], json!("$ink"));
+        assert_eq!(ts["firstRowStyle"]["bold"], json!(true));
+        assert_eq!(ts["firstRowStyle"]["color"], json!("#FFFFFF"));
+    }
+
+    #[test]
+    fn validate_deck_reports_specific_schema_and_media_violations() {
+        let dir = temp_dir("validate");
+        let bad_deck = json!({
+            "size": [1280, 720],
+            "root": dir.to_string_lossy(),
+            "theme": {"colors": {"bad": "not-a-hex"}},
+            "pages": [{
+                "path": "pages/01.page",
+                "background": {"type": "solid", "color": "#FFFFFF"},
+                "elements": [
+                    {
+                        "elementId": "dup",
+                        "elementType": "text",
+                        "bounds": [40, 40, 400, 80],
+                        "content": {"text": "   ", "fontSize": 500, "fit": "warp", "style": "$ghost"}
+                    },
+                    {
+                        "elementId": "dup",
+                        "elementType": "shape",
+                        "bounds": [40, 40, -10, 50],
+                        "shapeName": "custom"
+                    },
+                    {
+                        "elementId": "missing-img",
+                        "elementType": "image",
+                        "bounds": [100, 100, 200, 200],
+                        "src": "media/absent.png"
+                    },
+                    {
+                        "elementId": "bad-chart",
+                        "elementType": "chart",
+                        "bounds": [100, 100, 300, 200],
+                        "chartType": "bar",
+                        "data": {"categories": ["A", "B"], "series": [{"name": "s1", "values": [1]}]}
+                    },
+                    {
+                        "elementId": "bad-table",
+                        "elementType": "table",
+                        "bounds": [100, 100, 300, 200],
+                        "columnWidths": [0.4, 0.4],
+                        "rowHeights": [1.0],
+                        "rows": [[{"text": "A"}], [{"text": "B"}]]
+                    }
+                ]
+            }]
+        });
+        let findings = validate_deck(&bad_deck);
+        let joined = findings.join("\n");
+        for expected in [
+            "theme.colors.bad: invalid color",
+            "duplicate elementId 'dup'",
+            "empty text",
+            "fontSize 500 out of range",
+            "text fit must be shrink|none|resize",
+            "unknown textStyle token $ghost",
+            "bounds w/h must be positive",
+            "custom shape needs viewBox + path",
+            "media file missing: media/absent.png",
+            "series 0 has 1 values for 2 categories",
+            "columnWidths must sum to 1",
+            "rowHeights must match rows and sum to 1",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "missing `{expected}` in:\n{joined}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 }

@@ -187,7 +187,8 @@ pub(super) fn object(
         loop {
             let mut key = Some(Vec::new());
             scanner.string(&mut key)?;
-            let key: String = serde_json::from_slice(&key.unwrap()).map_err(|_| corrupt())?;
+            let key_bytes = key.ok_or_else(corrupt)?;
+            let key: String = serde_json::from_slice(&key_bytes).map_err(|_| corrupt())?;
             if key.len() > 256
                 || fields.metadata.contains_key(&key)
                 || fields.skipped.contains_key(&key)

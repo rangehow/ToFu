@@ -1,5 +1,7 @@
 //! Project Brain projection load/save, event append and fold
-//! (`operations_pkg/_project_brain.py`: `_load_projection` .. `_command_result`).
+//! (`operations_pkg/_project_brain`: `_load_projection` .. `_command_result`).
+
+use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
@@ -14,7 +16,7 @@ pub const PROJECT_BRAIN_VERSION: i64 = 1;
 pub const NARRATIVE_TEXT_LIMIT_BYTES: usize = 720;
 const EVENT_CHECKPOINT_THRESHOLD: i64 = 1200;
 const EVENT_CHECKPOINT_TAIL: i64 = 600;
-/// `lib/task_replay/task_event_contract.py::PROJECT_BRAIN_STREAM_KIND`.
+/// `packages/tofu-turn-lifecycle/src`.
 const PROJECT_BRAIN_STREAM_KIND: &str = "project_brain";
 pub const WORK_TERMINAL: [&str; 4] = ["completed", "failed", "cancelled", "interrupted"];
 
@@ -67,21 +69,18 @@ pub fn first_text(values: &[&Value], default: &str) -> String {
 }
 
 pub fn empty_projection(owner_user_id: i64, project_key: &str) -> Projection {
-    let Value::Object(map) = json!({
-        "version": PROJECT_BRAIN_VERSION,
-        "ownerUserId": owner_user_id,
-        "projectKey": project_key,
-        "headSequence": 0,
-        "checkpointSequence": 0,
-        "workItems": [],
-        "narratives": [],
-        "charter": {"decisions": []},
-        "checkers": [],
-        "watch": [],
-        "cursors": {},
-    }) else {
-        unreachable!()
-    };
+    let mut map = Map::new();
+    map.insert("version".into(), json!(PROJECT_BRAIN_VERSION));
+    map.insert("ownerUserId".into(), json!(owner_user_id));
+    map.insert("projectKey".into(), json!(project_key));
+    map.insert("headSequence".into(), json!(0));
+    map.insert("checkpointSequence".into(), json!(0));
+    map.insert("workItems".into(), json!([]));
+    map.insert("narratives".into(), json!([]));
+    map.insert("charter".into(), json!({"decisions": []}));
+    map.insert("checkers".into(), json!([]));
+    map.insert("watch".into(), json!([]));
+    map.insert("cursors".into(), json!({}));
     map
 }
 
@@ -124,7 +123,7 @@ pub fn save_projection(
             project_key,
             head,
             checkpoint,
-            codec::dump_param(&Value::Object(projection.clone()))?,
+            codec::dump_map_param(projection)?,
             now_ms
         ],
     )?;
@@ -260,14 +259,65 @@ pub fn append_narrative(
     Ok(())
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum PyScalarKey {
+    Null,
+    Int(i64),
+    FloatBits(u64),
+    Str(String),
+}
+
+const EXACT_F64_INT_BOUND: i64 = 1i64 << 53;
+
+/// Canonical hash key matching `codec::py_eq` (`1 == 1.0 == True`, `0 == 0.0 == -0.0 == False`).
+/// Returns `None` only for extreme numeric magnitudes outside `±2^53` where `i64`/`f64`
+/// rounding could collide, in which case `unique` falls back to exact `codec::py_eq`.
+fn py_scalar_key(value: &Value) -> Option<PyScalarKey> {
+    match value {
+        Value::Null => Some(PyScalarKey::Null),
+        Value::Bool(flag) => Some(PyScalarKey::Int(*flag as i64)),
+        Value::String(text) => Some(PyScalarKey::Str(text.clone())),
+        Value::Number(number) => {
+            if let Some(i) = number.as_i64() {
+                if (-EXACT_F64_INT_BOUND..=EXACT_F64_INT_BOUND).contains(&i) {
+                    Some(PyScalarKey::Int(i))
+                } else {
+                    None
+                }
+            } else if number.as_u64().is_some() {
+                None
+            } else {
+                let f = number.as_f64()?;
+                let normalized = if f == 0.0 { 0.0 } else { f };
+                if normalized.fract() == 0.0
+                    && normalized >= -(EXACT_F64_INT_BOUND as f64)
+                    && normalized <= (EXACT_F64_INT_BOUND as f64)
+                {
+                    Some(PyScalarKey::Int(normalized as i64))
+                } else if normalized.abs() <= (EXACT_F64_INT_BOUND as f64) {
+                    Some(PyScalarKey::FloatBits(normalized.to_bits()))
+                } else {
+                    None
+                }
+            }
+        }
+        Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
 /// `list(dict.fromkeys(values))`.
 fn unique(values: Vec<Value>) -> OpResult<Vec<Value>> {
-    let mut result: Vec<Value> = Vec::new();
+    let mut result: Vec<Value> = Vec::with_capacity(values.len());
+    let mut seen: HashSet<PyScalarKey> = HashSet::with_capacity(values.len());
     for value in values {
         if value.is_array() || value.is_object() {
             return internal("TypeError: unhashable type");
         }
-        if !result.iter().any(|seen| codec::py_eq(seen, &value)) {
+        if let Some(key) = py_scalar_key(&value) {
+            if seen.insert(key) {
+                result.push(value);
+            }
+        } else if !result.iter().any(|seen_val| codec::py_eq(seen_val, &value)) {
             result.push(value);
         }
     }
@@ -528,7 +578,7 @@ fn insert_event(
             owner_user_id,
             project_key,
             sequence,
-            codec::dump_param(&Value::Object(event.clone()))?,
+            codec::dump_map_param(event)?,
             timestamp
         ],
     )
@@ -589,9 +639,15 @@ pub fn write_projection_checkpoint(
     snapshot.insert("headSequence".into(), Value::from(sequence));
     snapshot.insert("checkpointSequence".into(), Value::from(sequence));
     let mut payload = Map::new();
-    payload.insert("snapshot".into(), Value::Object(snapshot.clone()));
-    let event = event_document(owner_user_id, project_key, sequence, "projection_checkpoint", timestamp, payload);
+    payload.insert("snapshot".into(), Value::Object(snapshot));
+    let mut event = event_document(owner_user_id, project_key, sequence, "projection_checkpoint", timestamp, payload);
     insert_event(session, owner_user_id, project_key, sequence, "projection_checkpoint", &event, timestamp)?;
+    let Some(Value::Object(mut event_payload)) = event.shift_remove("payload") else {
+        return integrity("Project Brain checkpoint payload is missing");
+    };
+    let Some(Value::Object(snapshot)) = event_payload.shift_remove("snapshot") else {
+        return integrity("Project Brain checkpoint snapshot is missing");
+    };
     *projection = snapshot;
     save_projection(session, owner_user_id, project_key, projection, timestamp)?;
     session.execute(
@@ -634,5 +690,28 @@ mod tests {
         assert_eq!(bounded.len(), 720);
         assert_eq!(bounded_utf8(" a验", 3), "a");
         assert_eq!(bounded_utf8("  ok  ", 720), "ok");
+    }
+
+    #[test]
+    fn unique_matches_python_scalar_equality_and_order() {
+        let deduped = unique(vec![
+            json!(1),
+            json!(1.0),
+            json!(true),
+            json!("1"),
+            json!(0),
+            json!(-0.0),
+            json!(false),
+            json!(2.5),
+            json!(2.5),
+            json!(null),
+            json!(null),
+            json!("a"),
+            json!("a"),
+        ])
+        .unwrap();
+        assert_eq!(deduped, vec![json!(1), json!("1"), json!(0), json!(2.5), json!(null), json!("a")]);
+        assert!(unique(vec![json!([1])]).is_err());
+        assert!(unique(vec![json!({"a": 1})]).is_err());
     }
 }

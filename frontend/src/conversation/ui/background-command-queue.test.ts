@@ -76,12 +76,43 @@ describe('queued background command groups', () => {
       text: 'Queued instruction', priority: 90, timestamp: 1, isPeerMessage: true,
       isPeerHuman: false, fromConv: 'peer-conversation' };
     render([completion('q1', 1, 'shared'), completion('q2', 2, 'shared'), ordinary, completion('q4', 4)]);
+    // Queues above the default collapse threshold (> 3) start collapsed behind one summary header.
+    const queueHost = host.querySelector<HTMLElement>('.conversation-queue')!;
+    expect(queueHost.dataset.queueCollapsed).toBe('true');
+    expect(host.querySelectorAll('[data-queue-id]')).toHaveLength(0);
+    host.querySelector<HTMLButtonElement>('[data-conversation-queue-toggle]')!.click();
+    expect(queueHost.dataset.queueCollapsed).toBe('false');
     expect([...host.querySelectorAll('[data-queue-id]')].map(node => (node as HTMLElement).dataset.queueId))
       .toEqual(['q1', 'q2', 'human', 'q4']);
     expect(host.querySelectorAll('.bgcmd-queue-header')).toHaveLength(2);
     expect(host.querySelectorAll('.bgcmd-id')).toHaveLength(3);
     expect(host.querySelector('[data-queue-id="human"] .queue-item-number')!.textContent).toBe('#3');
     expect(host.querySelector('[data-queue-id="human"] .queue-item-src')!.textContent).toContain('peer-conversation');
+  });
+
+  it('renders an ordinary queued row as one compact line with trailing cancel ownership', () => {
+    const { host, render, row, intents } = fixture();
+    const ordinary: ConversationQueueItem = { queueId: 'watch-7', position: 7, kind: 'workflow_step',
+      text: 'Conversation Watch Event: completed\nDetails: long details stay in the title tooltip',
+      priority: 90, timestamp: 1, hasImages: true, hasPdfs: true, isPeerMessage: true,
+      isPeerHuman: false, fromConv: 'coordinator-peer' };
+    render([ordinary]);
+    const article = row('watch-7');
+    const header = article.querySelector('.conversation-queue-item__header')!;
+    const body = article.querySelector<HTMLElement>('.conversation-queue-item__body')!;
+    const attachments = article.querySelector<HTMLElement>('.queue-item-attachments')!;
+    const cancel = article.querySelector<HTMLButtonElement>('.queue-item-cancel')!;
+    expect(header.querySelector('.queue-item-number')!.textContent).toBe('#7');
+    expect(header.querySelector('.queue-item-src')!.textContent).toContain('coordinator-peer');
+    expect(header.querySelector('.queue-item-cancel')).toBeNull();
+    expect(body.textContent).toBe(ordinary.text);
+    expect(body.title).toBe(ordinary.text);
+    expect(attachments.textContent).toBe('img · pdf');
+    expect(article.lastElementChild).toBe(cancel);
+    expect(article.parentElement!.className).toBe('conversation-queue');
+    expect(host.querySelectorAll('.conversation-queue > [data-queue-id]')).toHaveLength(1);
+    cancel.click();
+    expect(intents).toEqual([{ type: 'remove-queue', conversationId: 'conversation', queueId: 'watch-7' }]);
   });
 
   it('preserves disclosure, focus, controls and unchanged selected output as a group changes', () => {
@@ -144,5 +175,49 @@ describe('queued background command groups', () => {
     expect(host.querySelectorAll('.bgcmd-queue-header, [data-queue-id]')).toHaveLength(0);
     surface.dispose(); secondCancel.click();
     expect(intents).toHaveLength(1);
+  });
+
+  it('collapses 152 queued items into 1 summary header with breakdown pills, bounded expand paging, and 1-click bulk clear', () => {
+    const { host, render, intents } = fixture();
+    const watchItems: ConversationQueueItem[] = Array.from({ length: 150 }, (_, index) => ({
+      queueId: `watch-${index + 1}`,
+      position: index + 1,
+      kind: 'workflow_step',
+      priority: 80,
+      timestamp: 1000 + index,
+      text: `Conversation Watch Event: completed #${index + 1}`,
+    }));
+    const humanItems: ConversationQueueItem[] = [
+      { queueId: 'human-1', position: 151, kind: 'real', priority: 100, timestamp: 2001, text: 'Owner msg 1' },
+      { queueId: 'human-2', position: 152, kind: 'real', priority: 100, timestamp: 2002, text: 'Owner msg 2' },
+    ];
+    render([...watchItems, ...humanItems]);
+
+    const queueHost = host.querySelector<HTMLElement>('.conversation-queue')!;
+    expect(queueHost.dataset.queueCollapsed).toBe('true');
+    // 152 items must NEVER mount 152 raw <article> nodes on default render.
+    expect(host.querySelectorAll('article[data-queue-id]')).toHaveLength(0);
+    const header = host.querySelector<HTMLElement>('.conversation-queue__header')!;
+    expect(header).not.toBeNull();
+    expect(header.querySelector('[data-queue-source="watch"]')?.textContent).toContain('× 150');
+    expect(header.querySelector('[data-queue-source="human"]')?.textContent).toContain('× 2');
+
+    // Clicking bulk-clear emits clear-pending-queue intent for the conversation.
+    header.querySelector<HTMLButtonElement>('[data-conversation-action="clear-pending-queue"]')!.click();
+    expect(intents).toEqual([{ type: 'clear-pending-queue', conversationId: 'conversation' }]);
+
+    // Expanding mounts a bounded 50-item page + "Show more" control instead of dumping all 152 rows at once.
+    header.querySelector<HTMLButtonElement>('[data-conversation-queue-toggle]')!.click();
+    expect(queueHost.dataset.queueCollapsed).toBe('false');
+    expect(host.querySelectorAll('article[data-queue-id]')).toHaveLength(50);
+    const showMore = host.querySelector<HTMLButtonElement>('[data-conversation-queue-more]')!;
+    expect(showMore).not.toBeNull();
+    showMore.click();
+    expect(host.querySelectorAll('article[data-queue-id]')).toHaveLength(100);
+
+    // Collapsing again unmounts all rows cleanly.
+    header.querySelector<HTMLButtonElement>('[data-conversation-queue-toggle]')!.click();
+    expect(queueHost.dataset.queueCollapsed).toBe('true');
+    expect(host.querySelectorAll('article[data-queue-id]')).toHaveLength(0);
   });
 });

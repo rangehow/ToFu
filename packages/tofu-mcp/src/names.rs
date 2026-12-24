@@ -1,4 +1,4 @@
-//! Namespaced MCP tool names (`lib/mcp/types.py`, the Python oracle).
+//! Namespaced MCP tool names (`packages/tofu-mcp/src`, the Python oracle).
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -18,11 +18,7 @@ fn unsafe_chars() -> &'static Regex {
 
 fn name_digest(tool_name: &str) -> String {
     let digest = Sha256::digest(tool_name.as_bytes());
-    digest
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>()[..NAME_DIGEST_CHARS]
-        .to_string()
+    hex::encode(digest)[..NAME_DIGEST_CHARS].to_string()
 }
 
 fn with_digest(head: &str, tool_part: &str, raw_tool_name: &str) -> String {

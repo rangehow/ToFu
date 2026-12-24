@@ -121,6 +121,12 @@
 .coordinator-conversations-count { color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 .coordinator-conversations-live { color: var(--accent); font-size: var(--font-size-xs); white-space: nowrap; }
 .coordinator-conversations-live:empty { display: none; }
+.coordinator-conversations-failed { color: var(--error-text); font-size: var(--font-size-xs); font-weight: var(--weight-semibold); white-space: nowrap; }
+.coordinator-conversations-failed:empty { display: none; }
+.coordinator-conversations-error {
+  color: var(--error-text); font-size: var(--font-size-xs); line-height: var(--leading-tight);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .coordinator-conversations-body {
   max-height: 40vh; overflow-y: auto; overscroll-behavior: contain;
   margin-inline-start: var(--space-3); padding-inline-start: var(--space-2);
@@ -184,6 +190,14 @@
 .coordination-graph-edges [data-edge-kind="dispatch"] { stroke-dasharray: 4 4; }
 .coordination-graph-edges [data-edge-kind="dependency"] { stroke: var(--accent); stroke-width: 2; }
 .coordination-graph-edges [data-edge-kind="rework"] { stroke: var(--warning-text); stroke-dasharray: 2 3; }
+.coordination-graph-edges path[data-edge-active="true"] {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  opacity: 1;
+}
+.coordination-graph-edges path[data-edge-dim="true"] {
+  opacity: 0.28;
+}
 .coordination-graph-node {
   --graph-x: var(--graph-x-3); --graph-y: var(--graph-y-3);
   position: absolute; left: calc(var(--graph-x) * var(--space-4)); top: calc(var(--graph-y) * var(--space-4));
@@ -195,8 +209,64 @@
 .coordination-graph-node[data-node-kind="coordinator"] { border-color: var(--accent); background: var(--accent-subtle); }
 .coordination-graph-node[data-node-kind="reference"] { border-style: dashed; }
 .coordination-graph-node[data-selected="true"] { outline: var(--control-edge-inset) solid var(--accent); }
-.coordination-graph-node button { min-width: 0; max-height: calc(4 * var(--space-4)); overflow: hidden; justify-content: flex-start; text-align: start; }
-.coordination-node-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; line-height: var(--leading-tight); }
+.coordination-graph-node[data-connected="true"] { border-color: var(--accent); }
+.coordination-graph-node button { min-width: 0; max-height: calc(3 * var(--space-4)); overflow: hidden; justify-content: flex-start; text-align: start; }
+.coordination-node-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: var(--leading-tight); }
+.coordination-node-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.coordination-node-state-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-full);
+  border: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-panel);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.coordination-node-state-pill[data-status="running"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.coordination-node-state-pill[data-status="completed"] {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+.coordination-node-state-pill[data-status="failed"] {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.coordination-node-state-pill[data-status="blocked"] {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+.coordination-node-elapsed,
+.coordination-node-deps {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+.coordination-inspector-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
 .coordination-node-signal { display: inline-flex; align-items: center; justify-content: center; min-height: var(--space-6); font-size: var(--font-size-lg); color: var(--text-secondary); }
 .coordination-graph-node[data-status="running"] .coordination-node-signal { color: var(--accent); }
 .coordination-graph-node[data-status="completed"] .coordination-node-signal { color: var(--success-text); }
@@ -285,19 +355,19 @@
  * current work shows its note; never a progress bar or a count of sessions.
  * Folded, the head is a single line (it wraps only when the pane is too narrow);
  * open, the summary takes its own line under the title. */
-.coordinator-progress { color: var(--text-primary); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary); min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
-.coordinator-progress-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); cursor: pointer; list-style: none; min-width: 0; }
+.coordinator-progress { color: var(--text-primary); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-inline-start: calc(3 * var(--control-edge-inset)) solid var(--accent); border-radius: var(--radius); background: var(--bg-secondary); min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
+.coordinator-progress-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); cursor: pointer; list-style: none; min-width: 0; }
 .coordinator-progress-head::-webkit-details-marker { display: none; }
 .coordinator-progress-title { font-weight: var(--weight-semibold); white-space: nowrap; }
-.coordinator-progress-tally { color: var(--text-secondary); font-size: var(--font-size-xs); font-weight: var(--weight-semibold); }
+.coordinator-progress-tally { display: inline-flex; align-items: center; padding: var(--space-0) var(--space-2); border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-pill); background: var(--bg-tertiary); color: var(--text-secondary); font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.6; }
 .coordinator-progress-updated { margin-inline-start: auto; color: var(--text-tertiary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.coordinator-progress-summary { flex: 1 1 8rem; min-width: 0; color: var(--text-secondary); font-size: var(--font-size-sm); line-height: var(--leading-title); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.coordinator-progress[open] .coordinator-progress-summary { order: 1; flex-basis: 100%; white-space: normal; }
+.coordinator-progress-summary { order: 1; flex: 1 0 100%; min-width: 0; color: var(--text-secondary); font-size: var(--font-size-sm); line-height: var(--leading-title); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.coordinator-progress[open] .coordinator-progress-summary { -webkit-line-clamp: unset; overflow: visible; }
 .coordinator-progress-body { display: flex; flex-direction: column; gap: var(--space-2); padding-block-start: var(--space-2); max-height: min(40vh, 26rem); overflow: auto; overscroll-behavior: contain; }
 .coordinator-progress-content { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
 .coordinator-progress-content:empty { display: none; }
 .coordinator-progress-tasks { display: flex; flex-direction: column; margin: var(--space-0); padding: var(--space-0); list-style: none; }
-.coordinator-progress-task:has(> .coordinator-progress-workers) { flex-wrap: wrap; }
+.coordinator-progress-main { display: flex; align-items: flex-start; gap: var(--space-2); flex: 1 1 0; min-width: 0; }
 /* A Worker link is a compact disclosure at the end of the task line: the summary is the phase,
  * the body holds exact receipts and open actions. A task without one draws no evidence line. */
 .coordinator-progress-workers { min-width: 0; max-width: 100%; margin-inline-start: auto; }
@@ -306,13 +376,14 @@
 .coordinator-progress-workers[open] { flex-basis: 100%; margin-inline-start: 0; }
 .coordinator-progress-worker-list { display: flex; flex-direction: column; gap: var(--space-1); padding-block-start: var(--space-1); }
 .coordinator-progress-worker-fact { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; color: var(--text-secondary); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.coordinator-progress-worker-error { color: var(--error-text); font-size: var(--font-size-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .coordinator-progress-worker-time { color: var(--text-tertiary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
 /* Evidence is a footnote to the tasks, never the first thing read. */
 .coordinator-progress-evidence-scope { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); padding-block-start: var(--space-2); border-top: 1px solid var(--border); color: var(--text-tertiary); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
 .coordinator-progress-evidence-scope code { align-self: flex-start; max-width: 100%; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--bg-tertiary); color: var(--text-tertiary); font-variant-numeric: tabular-nums; overflow-x: auto; }
 .coordinator-progress-evidence-details { min-width: 0; max-width: 100%; font-size: var(--font-size-xs); }
 .coordinator-progress-evidence-details > code { display: block; max-width: 100%; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--bg-tertiary); color: var(--text-tertiary); font-variant-numeric: tabular-nums; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: auto; }
-.coordinator-progress-task { position: relative; display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); border-radius: var(--radius); min-width: 0; font-size: var(--font-size-md); line-height: var(--leading-title); }
+.coordinator-progress-task { position: relative; display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); border-radius: var(--radius); min-width: 0; font-size: var(--font-size-md); line-height: var(--leading-title); }
 /* One first-line box tall, so the glyph centers on the title's first line. */
 .coordinator-progress-glyph { flex: none; display: inline-flex; align-items: center; height: calc(var(--font-size-md) * var(--leading-title)); color: var(--text-tertiary); }
 .coordinator-progress-glyph svg { width: 1.1em; height: 1.1em; }
@@ -330,6 +401,10 @@
 .coordinator-progress-task[data-status="completed"] .coordinator-progress-task-status { background: var(--success-bg); border-color: var(--success-border); color: var(--success-text); }
 .coordinator-progress-task[data-status="cancelled"] .coordinator-progress-task-status { color: var(--text-tertiary); }
 .coordinator-progress-task-stalled { flex: none; padding: 0 var(--space-2); border: 1px solid var(--warning-border); border-radius: var(--radius-pill); background: var(--warning-bg); color: var(--warning-text); font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.7; white-space: nowrap; }
+.coordinator-progress-task-orphaned { flex: none; padding: 0 var(--space-2); border: 1px solid var(--danger-border, var(--warning-border)); border-radius: var(--radius-pill); background: var(--danger-bg, var(--warning-bg)); color: var(--danger-text, var(--warning-text)); font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.7; white-space: nowrap; }
+.coordinator-progress-task[data-orphaned="true"] .coordinator-progress-glyph { color: var(--danger-text, var(--warning-text)); }
+.coordinator-progress-task[data-orphaned="true"] .coordinator-progress-task-status { background: var(--danger-bg, var(--warning-bg)); border-color: var(--danger-border, var(--warning-border)); color: var(--danger-text, var(--warning-text)); }
+.coordinator-progress-task[data-live="true"] .coordinator-progress-task-status { background: var(--accent-subtle); border-color: var(--accent); color: var(--accent); }
 .coordinator-progress-task[data-stalled="true"] .coordinator-progress-glyph { color: var(--warning-text); }
 .coordinator-progress-task[data-stalled="true"] .coordinator-progress-task-title { color: var(--text-secondary); }
 .coordinator-progress-task:is([data-status="waiting"], [data-status="dropped"]) .coordinator-progress-glyph { color: var(--warning-text); }
@@ -340,14 +415,259 @@
 /* The one note that asks for something: a missing precondition, not progress. */
 .coordinator-progress-task[data-status="waiting"] .coordinator-progress-task-note { color: var(--warning-text); }
 .coordinator-progress-task:is([data-status="waiting"], [data-status="pending"], [data-status="dropped"], [data-status="cancelled"]) .coordinator-progress-task-note { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+/* Explicit plain-language wait-kind pills, dangling notice, inline unblock buttons & separated external limits. */
+.coordinator-progress-wait-kind {
+  flex: none; padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg-tertiary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.65; white-space: nowrap;
+}
+.coordinator-progress-wait-kind[data-wait-kind="ready_to_dispatch"] {
+  background: var(--accent-subtle); border-color: var(--accent); color: var(--accent);
+}
+.coordinator-progress-wait-kind[data-wait-kind="owner_decision"] {
+  background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="owner_action"] {
+  background: var(--accent-subtle); border-color: var(--accent-border); color: var(--accent);
+}
+.coordinator-progress-wait-kind[data-wait-kind="dangling_decision"],
+.coordinator-progress-wait-kind[data-wait-kind="orphaned_dispatch"] {
+  background: var(--error-bg); border-color: var(--error-border); color: var(--error-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="external_resource"] {
+  background: var(--bg-tertiary); border-color: var(--warning-border); color: var(--warning-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="terminal_limit"] {
+  background: var(--bg-tertiary); border-color: var(--border); color: var(--text-tertiary);
+}
+.coordinator-progress-dangling-note {
+  color: var(--error-text); font-size: var(--font-size-xs); line-height: 1.45; white-space: normal; overflow-wrap: anywhere;
+}
+.coordinator-progress-check-details {
+  margin-top: var(--space-1); font-size: var(--font-size-xs); color: var(--text-secondary);
+}
+.coordinator-progress-check-details > summary {
+  cursor: pointer; color: var(--text-tertiary); font-weight: var(--weight-medium);
+}
+.coordinator-progress-check-details > code {
+  display: block; margin-top: var(--space-1); padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-xs); background: var(--bg-code); color: var(--text-primary);
+  font-family: var(--font-mono); font-size: var(--font-size-xs); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.coordinator-progress-row-action {
+  flex: none; margin-inline-start: auto; align-self: center; white-space: nowrap;
+}
+.coordinator-progress-row-actions {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1);
+  flex: none; margin-inline-start: auto; align-self: center;
+}
+.coordinator-progress-limits {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  margin-block-start: var(--space-1-5); padding: var(--space-2);
+  border: var(--control-edge-inset) dashed var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-secondary); min-width: 0;
+}
+.coordinator-progress-limits-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2);
+}
+.coordinator-progress-limits-title {
+  color: var(--text-tertiary); font-size: var(--font-size-xs); font-weight: var(--weight-medium);
+}
 /* Completed notes stay available without taking a second line in the archive. */
 .coordinator-progress-task[data-status="completed"] .coordinator-progress-task-note { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
 .coordinator-progress-finished > summary, .coordinator-progress-group > summary { cursor: pointer; color: var(--text-secondary); font-size: var(--font-size-xs); }
 .coordinator-progress-finished > .coordinator-progress-tasks, .coordinator-progress-group > .coordinator-progress-tasks { padding-block-start: var(--space-1); }
+
+/* Board hygiene breakdown, archive preview & instant prune feedback. */
+.coordinator-progress-hygiene {
+  display: flex; flex-direction: column; gap: var(--space-1-5);
+  margin-block-start: var(--space-1); padding: var(--space-2) var(--space-2-5);
+  border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-primary); min-width: 0;
+}
+.coordinator-progress-hygiene-chips {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1-5);
+}
+.coordinator-progress-hygiene-chip {
+  display: inline-flex; align-items: center; padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg-tertiary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums; line-height: 1.65; white-space: nowrap;
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="completed"] {
+  background: var(--success-bg); border-color: var(--success-border); color: var(--success-text);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="cancelled"] {
+  background: var(--bg-tertiary); border-color: var(--border); color: var(--text-tertiary);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="limit"] {
+  background: var(--bg-tertiary); border-color: var(--border); color: var(--text-secondary);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="orphaned"] {
+  background: var(--error-bg); border-color: var(--error-border); color: var(--error-text);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="stale"] {
+  background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning-text);
+}
+.coordinator-progress-prune-preview { min-width: 0; }
+.coordinator-progress-prune-preview > summary {
+  font-size: var(--font-size-xs); color: var(--text-secondary); cursor: pointer;
+}
+.coordinator-progress-prune-preview > summary:hover { color: var(--text-primary); }
+.coordinator-progress-prune-preview-body {
+  display: flex; flex-direction: column; gap: var(--space-1-5);
+  padding-block-start: var(--space-1-5);
+}
+.coordinator-progress-prune-preview-note {
+  margin: var(--space-0); color: var(--text-tertiary); font-size: var(--font-size-xs); line-height: 1.45;
+}
+.coordinator-progress-prune-preview-list {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  margin: var(--space-0); padding: var(--space-0); list-style: none;
+  max-height: 10rem; overflow-y: auto;
+}
+.coordinator-progress-prune-preview-item {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1-5);
+  font-size: var(--font-size-xs); line-height: 1.45; min-width: 0;
+}
+.coordinator-progress-prune-preview-kind {
+  flex: 0 0 auto; padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-pill); background: var(--bg-tertiary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium); white-space: nowrap;
+}
+.coordinator-progress-prune-preview-item[data-hygiene-kind="completed"] .coordinator-progress-prune-preview-kind {
+  background: var(--success-bg); color: var(--success-text);
+}
+.coordinator-progress-prune-preview-item[data-hygiene-kind="orphaned"] .coordinator-progress-prune-preview-kind {
+  background: var(--error-bg); color: var(--error-text);
+}
+.coordinator-progress-prune-preview-title { color: var(--text-primary); overflow-wrap: anywhere; }
+.coordinator-progress-prune-preview-detail { color: var(--text-tertiary); overflow-wrap: anywhere; }
+.coordinator-progress-prune-feedback {
+  display: inline-flex; align-items: center; gap: var(--space-1-5); align-self: flex-start;
+  padding: var(--space-0-5) var(--space-2); border-radius: var(--radius-sm);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--bg-secondary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.45;
+}
+.coordinator-progress-prune-feedback[data-tone="success"] {
+  border-color: var(--success-border); background: var(--success-bg); color: var(--success-text);
+}
+.coordinator-progress-prune-feedback[data-tone="warning"] {
+  border-color: var(--warning-border); background: var(--warning-bg); color: var(--warning-text);
+}
 /* A Router's Worker model leads the board's commands instead of taking a line
  * of its own above the board. */
 .coordinator-progress-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
 .coordinator-progress-commands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-inline-start: auto; }
 .coordinator-progress-command-slot { display: contents; }
+.coordinator-progress [data-action="prune-board"] {
+  border-color: var(--border);
+}
+.coordinator-progress [data-action="prune-board"]:hover:not(:disabled) {
+  border-color: var(--accent);
+}
 .coordinator-progress summary:focus-visible { outline: var(--control-edge-inset) solid var(--accent); box-shadow: var(--focus-ring); }
 @media (max-width: 480px) { .coordinator-progress { padding: var(--space-2); } }
+
+/* Portable repo-native Project Memory workbench inside the Coordinator workspace drawer. */
+.pm-panel { min-width: 0; color: var(--text-primary); }
+.pm-status-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: var(--space-2); padding: var(--space-3);
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary);
+}
+.pm-summary-line { font-size: var(--font-size-sm); font-weight: var(--weight-medium); }
+.pm-uid { font-family: var(--font-mono); font-size: var(--font-size-xs); color: var(--text-tertiary); }
+.pm-mode-wrap { display: inline-flex; align-items: center; gap: var(--space-1); }
+.pm-toolbar,
+.pm-subnav,
+.pm-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.pm-feedback:empty,
+.pm-composer-host:empty { display: none; }
+.pm-note { display: block; font-size: var(--font-size-sm); color: var(--text-secondary); }
+.pm-note--success { color: var(--success-text); }
+.pm-note--info { color: var(--text-secondary); }
+.pm-input,
+.pm-select,
+.pm-textarea {
+  font: inherit; font-size: var(--font-size-sm); color: var(--text-primary);
+  background: var(--bg-primary); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2); min-width: 0;
+}
+.pm-input { flex: 1 1 12rem; }
+.pm-textarea { width: 100%; box-sizing: border-box; resize: vertical; line-height: var(--leading-body); }
+.pm-input:focus-visible,
+.pm-select:focus-visible,
+.pm-textarea:focus-visible { outline: var(--control-edge-inset) solid var(--accent); box-shadow: var(--focus-ring); }
+.pm-form,
+.pm-inline-form,
+.pm-state-card,
+.pm-rules-card,
+.pm-card {
+  display: flex; flex-direction: column; gap: var(--space-2);
+  padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-primary); min-width: 0; overflow-wrap: anywhere;
+}
+.pm-inline-form { background: var(--bg-secondary); margin-block-start: var(--space-2); }
+.pm-form-row { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.pm-form-actions,
+.pm-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.pm-field-label { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--font-size-xs); color: var(--text-secondary); font-weight: var(--weight-medium); }
+.pm-card-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2); }
+.pm-card-title-wrap { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); min-width: 0; flex: 1 1 14rem; }
+.pm-badges { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.pm-badge {
+  display: inline-flex; align-items: center; padding: 0 var(--space-2);
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg-tertiary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); line-height: 1.7; white-space: nowrap;
+}
+.pm-badge--lock { border-color: var(--accent); background: var(--accent-subtle); color: var(--accent); }
+.pm-badge--pending,
+.pm-badge--warn { border-color: var(--warning-border); background: var(--warning-bg); color: var(--warning-text); }
+.pm-badge--muted { color: var(--text-tertiary); }
+.pm-pending-highlight { border-inline-start: var(--space-1) solid var(--warning-text); }
+.pm-card-body { font-size: var(--font-size-sm); line-height: var(--leading-body); white-space: pre-wrap; color: var(--text-primary); }
+.pm-meta { font-size: var(--font-size-xs); color: var(--text-tertiary); }
+.pm-muted { font-size: var(--font-size-sm); color: var(--text-secondary); }
+.pm-compaction-box {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  padding: var(--space-2); border-radius: var(--radius-sm); background: var(--bg-secondary);
+  border: 1px solid var(--border);
+}
+.pm-pre {
+  margin: var(--space-0); font-family: var(--font-mono); font-size: var(--font-size-xs);
+  white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-secondary);
+}
+.pm-rule-list { display: flex; flex-direction: column; gap: var(--space-2); }
+.pm-rule-row {
+  display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+  gap: var(--space-2); padding-block-end: var(--space-2); border-block-end: 1px solid var(--border);
+}
+.pm-rule-row:last-child { border-block-end: none; padding-block-end: var(--space-0); }
+.pm-rule-info { display: flex; flex-direction: column; gap: var(--space-1); flex: 1 1 14rem; min-width: 0; }
+.pm-rule-key { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.pm-rule-info p { font-size: var(--font-size-sm); color: var(--text-secondary); }
+
+/* All-coordinators overview: pinned owner blockers first, then remaining work by owner. */
+.coordinator-progress-overview { display: flex; flex-direction: column; gap: var(--space-4); }
+.coordinator-overview-status { color: var(--text-secondary); font-size: var(--font-size-sm); }
+.coordinator-overview-group { display: flex; flex-direction: column; gap: var(--space-2); }
+.coordinator-overview-group[data-pinned="true"] { padding-inline-start: var(--space-3); border-inline-start: var(--space-1) solid var(--accent); }
+.coordinator-overview-group-title { margin: var(--space-0); font-size: var(--font-size-sm); color: var(--text-secondary); }
+.coordinator-overview-items { display: flex; flex-direction: column; gap: var(--space-1); }
+.coordinator-overview-item {
+  display: flex; flex-direction: column; gap: var(--space-1); text-align: start;
+  padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-primary); color: var(--text-primary);
+}
+button.coordinator-overview-item { cursor: pointer; }
+button.coordinator-overview-item:hover,
+button.coordinator-overview-item:focus-visible { border-color: var(--accent); background: var(--bg-hover); }
+.coordinator-overview-item-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.coordinator-overview-item-owner { font-size: var(--font-size-sm); color: var(--text-secondary); }
+.coordinator-overview-item-title { font-weight: var(--weight-medium); }
+.coordinator-overview-item-detail { font-size: var(--font-size-sm); color: var(--text-secondary); }

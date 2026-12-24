@@ -1,4 +1,4 @@
-//! Summary failure validation & classification (`_summary_failure.py`).
+//! Summary failure validation & classification (`_summary_failure`).
 
 use serde_json::{json, Map, Value};
 
@@ -205,7 +205,6 @@ pub fn failure_matches_attempts(failure: &Value, attempts: &[Value]) -> bool {
 }
 
 /// Classify typed summary error facts extracted from Python exception instances.
-#[allow(clippy::too_many_arguments)]
 pub fn classify_summary_failure_facts(
     kind: &str,
     provider_completed: bool,

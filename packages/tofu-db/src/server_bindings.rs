@@ -77,6 +77,10 @@ impl<'stores> StorageV2Stores<'stores> {
         }
     }
 
+    pub(crate) fn into_bindings(self) -> StorageV2Bindings {
+        self.bindings.into_owned()
+    }
+
     pub(crate) fn with_worker_control(
         mut self,
         control: std::sync::Arc<crate::worker_control::WorkerControl>,
@@ -145,6 +149,43 @@ impl<'stores> StorageV2Stores<'stores> {
     ) -> Self {
         self.bindings.to_mut().authority_gc_budget = authority_gc_budget;
         self
+    }
+}
+
+pub(crate) struct OwnedStorageV2Stores {
+    authority: std::sync::Arc<Mutex<AuthorityDatabase>>,
+    search_projection: Option<std::sync::Arc<Mutex<TurnSearchProjection>>>,
+    bindings: StorageV2Bindings,
+}
+
+impl OwnedStorageV2Stores {
+    pub(crate) fn new(
+        authority: std::sync::Arc<Mutex<AuthorityDatabase>>,
+        search_projection: Option<std::sync::Arc<Mutex<TurnSearchProjection>>>,
+        bindings: StorageV2Bindings,
+    ) -> Self {
+        Self {
+            authority,
+            search_projection,
+            bindings,
+        }
+    }
+
+    pub(crate) fn as_stores(&self) -> StorageV2Stores<'_> {
+        StorageV2Stores::borrowed(
+            &self.authority,
+            self.search_projection.as_deref(),
+            &self.bindings,
+        )
+    }
+
+    pub(crate) fn worker_control(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::worker_control::WorkerControl>> {
+        self.bindings
+            .worker_control
+            .as_ref()
+            .map(|(control, _)| control)
     }
 }
 

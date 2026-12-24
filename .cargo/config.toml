@@ -1,0 +1,17 @@
+# Repository-wide Cargo build configuration.
+#
+# Use LLVM's lld linker on Linux x86_64 (`rustup` ships bundled `gcc-ld/ld.lld`
+# on Rust 1.90+, and older toolchains resolve system `ld.lld` when present).
+# Deliberately do NOT override `linker = "gcc"` so rustc preserves its bundled
+# `-B <sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld` search path.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# Static musl builds pin static CRT and static relocation so output ELFs carry
+# zero PT_INTERP / PT_DYNAMIC / GLIBC_* symbols and execute cleanly across
+# Alpine, Ubuntu 18.04–24.04, Debian, and distroless/scratch containers.
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]
+
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]

@@ -278,6 +278,21 @@
         }
       }
     },
+    "reportFilePaths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+      "description": "Existing paths inside the verified conversation workspace. All files and the report are published together."
+    },
+    "reportTaskTitles": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional titles of tasks on the project board or in its task history. Unmatched titles leave the published report unlinked from those tasks."
+    },
     "reportRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -547,11 +562,11 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "resource", "check", "ownerAction"],
-          "description": "A thing outside the project that must arrive first, named exactly with the check that proves it is present, plus the one concrete action the owner does elsewhere to obtain it.",
+          "description": "A thing outside the project that must arrive first, named exactly with the check that proves it is present, plus the one concrete action the owner does elsewhere to obtain it. The check must be an externally probeable condition the system can re-check autonomously; a choice or answer only the owner can give in this conversation is a needs_owner_decision, never this kind.",
           "properties": {
             "kind": {"const": "needs_external_resource"},
             "resource": {"$ref": "#/$defs/progressText", "description": "The exact external resource, credential, dataset or decision artifact awaited."},
-            "check": {"$ref": "#/$defs/progressText", "description": "The exact check that proves the resource is present."},
+            "check": {"$ref": "#/$defs/progressText", "description": "The exact externally probeable check that proves the resource is present (never the owner's own reply or choice, which is needs_owner_decision)."},
             "ownerAction": {"$ref": "#/$defs/progressText", "description": "One concrete thing the owner does elsewhere to obtain the resource, e.g. confirming receipt on a phone. This is an actionable wait, not a limit."}
           }
         },
@@ -572,7 +587,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "questionId", "question"],
-          "description": "The owner must decide; questionId is the ask_human card or guidance the answer arrives through, and question is the one-line question in plain language.",
+          "description": "The owner must decide; questionId is the ask_human card or guidance the answer arrives through, and question is the one-line question in plain language. Any choice or answer only the owner can give in this conversation belongs here, never in needs_external_resource.",
           "properties": {
             "kind": {"const": "needs_owner_decision"},
             "questionId": {"$ref": "#/$defs/progressBlockerRef"},
@@ -600,7 +615,8 @@
         "title": {"$ref": "#/$defs/progressText"},
         "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"]},
         "progress": {"$ref": "#/$defs/progressText"},
-        "reason": {"$ref": "#/$defs/progressText", "description": "Supplemental note. For cancelled: why work stopped. For pending: prose beside the required blocker (progressBlocker), never instead of it — a note alone never says what the task waits for. Omit for other statuses; changing status clears any old reason."},
+        "evidence": {"$ref": "#/$defs/progressText", "description": "Verification evidence for a completed task: changed files, commit SHA, or the verification/test result that proves it. When verification is not needed, state that reason explicitly as `verified-free: <reason>`. Required whenever a row moves to completed; omitted on legacy rows completed before this field existed; changing status clears any old evidence."},
+        "reason": {"$ref": "#/$defs/progressText", "description": "Supplemental note. For cancelled: why work stopped. For pending: prose beside the required blocker (progressBlocker), never instead of it — a note alone never says what the task waits for. Omit for other statuses; changing status clears any old reason. For completed: an explicit `verified-free: <reason>` here is accepted in place of evidence."},
         "blocker": {"$ref": "#/$defs/progressBlocker", "description": "Required for a new or changed pending task: the typed claim that names what it waits for, or the next action a Worker can start now. Optional for in_progress (use it when the running work waits on something specific). Omitted on an unchanged legacy row; changing status clears any old blocker."},
         "due": {"type": "string", "minLength": 16, "maxLength": 40, "pattern": "^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(:\\d{2}(\\.\\d{1,6})?)?(Z|[+-]\\d{2}:?\\d{2})?$", "description": "ISO 8601 date-time (with offset; without one it is the server's local time) by which the Coordinator committed to the owner that this task is done or reported. A task carrying it while pending or in_progress is an open commitment (docs/PROJECT_COORDINATION.md, Commitments on the task board)."}
       }
@@ -652,6 +668,7 @@
         "title": {"$ref": "#/$defs/progressTask/properties/title"},
         "status": {"$ref": "#/$defs/progressTask/properties/status"},
         "progress": {"$ref": "#/$defs/progressTask/properties/progress"},
+        "evidence": {"anyOf": [{"$ref": "#/$defs/progressTask/properties/evidence"}, {"type": "null"}], "description": "Set the completion evidence for a row moving to completed, or null to clear it. On status changes an omitted evidence never carries forward; a row moving to completed must carry concrete evidence or an explicit verified-free reason."},
         "reason": {"anyOf": [{"$ref": "#/$defs/progressTask/properties/reason"}, {"type": "null"}], "description": "Set the note for the resulting status, or null to clear it. On status changes an omitted reason never carries forward."},
         "blocker": {"anyOf": [{"$ref": "#/$defs/progressBlocker"}, {"type": "null"}], "description": "Set the typed blocker for the resulting status, or null to clear it. On status changes an omitted blocker never carries forward; a pending result needs one."},
         "due": {"$ref": "#/$defs/progressTask/properties/due"}
@@ -661,10 +678,14 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "summary": {"$ref": "#/$defs/progressRequest/properties/summary", "description": "Overall progress for the human. Required for the first board or a full replacement; omitted in a change-only update keeps it."},
-        "tasks": {"$ref": "#/$defs/progressRequest/properties/tasks", "description": "Complete replacement in display order. Use only to initialize, reorder, rename or explicitly remove rows. For an existing board, first read the complete current board in this turn; reconcile any changes before replacing it. List each intentionally omitted title in remove_titles."},
-        "remove_titles": {"type": "array", "items": {"$ref": "#/$defs/progressTask/properties/title"}, "description": "For a complete replacement only: explicitly list each task title omitted from the previously read board. Repeat a title for each omitted duplicate. Omit or use [] when no task is removed."},
-        "changes": {"type": "array", "items": {"$ref": "#/$defs/progressTaskChange"}, "description": "Only the tasks that changed, by exact title. Specify changed fields only; new titles need status and append in this order. Other tasks and fields stay unchanged. Use [] with summary for a summary-only update."},
+        "summary": {"$ref": "#/$defs/progressRequest/properties/summary", "description": "Overall progress for the human. Required for the first board or a full replacement; omitted in a patch/prune update keeps it."},
+        "tasks": {"$ref": "#/$defs/progressRequest/properties/tasks", "description": "Complete replacement in display order. Use only to initialize, reorder, or rename rows. For an existing board, first read the complete current board in this turn; reconcile any changes before replacing it. List each intentionally omitted title in remove_titles."},
+        "remove_titles": {"type": "array", "items": {"$ref": "#/$defs/progressTask/properties/title"}, "description": "Exact task titles to remove from the active board (repeat a title for each duplicate to remove). Works in patch mode (with or without changes) and in complete replacement mode (tasks), where every omitted title must be listed. Removed tasks stay preserved in durable task history."},
+        "prune_terminal": {"type": "boolean", "description": "Patch mode: when true, archive and remove all completed and cancelled rows from the active board in one call while preserving 100% of their durable task history."},
+        "prune_limits": {"type": "boolean", "description": "Patch mode: when true, turn open terminal limit rows (needs_external_resource with unavailable: true) into cancelled rows carrying a generated reason, kept on the board; a later prune_terminal/prune_statuses archives them into durable task history."},
+        "prune_statuses": {"type": "array", "uniqueItems": true, "items": {"type": "string", "enum": ["completed", "cancelled"]}, "description": "Patch mode: archive and remove rows matching the listed terminal statuses (completed, cancelled) off the active board while preserving 100% of their durable task history."},
+        "prune_orphaned_dispatches": {"type": "boolean", "description": "Patch mode: when true, turn open rows whose active_dispatch assignment is verified missing or terminal into cancelled rows carrying a generated reason, kept on the board (never touches live running workers); a later prune_terminal/prune_statuses archives them into durable task history."},
+        "changes": {"type": "array", "items": {"$ref": "#/$defs/progressTaskChange"}, "description": "Only the tasks that changed, by exact title. Specify changed fields only; new titles need status and append in this order. Other tasks and fields stay unchanged. Can be combined with remove_titles, prune_terminal, prune_limits, prune_statuses, prune_orphaned_dispatches, and/or summary. Use [] with summary for a summary-only update."},
         "read": {"type": "object", "additionalProperties": false, "properties": {
           "title": {"$ref": "#/$defs/progressTask/properties/title", "description": "Only rows with this exact title. Omit for the complete board."}
         }, "description": "Read the current board without changing it. Use {} for the complete board; a title-filtered read cannot authorize a full replacement."},
@@ -852,25 +873,75 @@
               "assignmentId": {"type": "string"},
               "conversationId": {"type": "string"},
               "taskKeys": {"type": "array", "items": {"type": "string"}},
-              "phase": {"enum": ["queued", "active", "awaiting_review", "awaiting_delivery", "delivered", "held", "ended", "unknown"]}
+              "phase": {"enum": ["queued", "active", "awaiting_review", "awaiting_delivery", "delivered", "held", "ended", "orphaned", "unknown"]}
             }
           }
         }
       }
     },
+    "progressWaitKind": {
+      "enum": [
+        "ready_to_dispatch",
+        "active_dispatch",
+        "orphaned_dispatch",
+        "dependency",
+        "owner_decision",
+        "owner_action",
+        "dangling_decision",
+        "external_resource",
+        "terminal_limit",
+        "unclassified"
+      ],
+      "description": "Structured wait classification for an open pending row (or orphaned active_dispatch row). dangling_decision flags a needs_owner_decision whose questionId matches no live open ask_human/request_user_decision question (never passive waiting); owner_decision marks a live needs_owner_decision backed by an open question; owner_action marks a needs_external_resource requiring the owner's own external step or confirmation (never autonomously revivable, explicitly recheckable by the owner); terminal_limit marks an unavailable external resource (a terminal limit, never an active wait)."
+    },
+    "progressWaitDiagnostics": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Read-time wait breakdown across open tasks on a project Coordinator task board, separating ready work, live owner decisions, owner-only external actions, dangling unlinked decisions, actionable external waits, terminal limits, and orphaned dispatches.",
+      "required": [
+        "readyToDispatch",
+        "ownerDecision",
+        "ownerAction",
+        "danglingDecision",
+        "externalResource",
+        "terminalLimit",
+        "orphanedDispatch",
+        "dependency",
+        "activeDispatch",
+        "unclassified",
+        "actionableReviveCount"
+      ],
+      "properties": {
+        "readyToDispatch": {"type": "integer", "minimum": 0},
+        "ownerDecision": {"type": "integer", "minimum": 0},
+        "ownerAction": {"type": "integer", "minimum": 0},
+        "danglingDecision": {"type": "integer", "minimum": 0},
+        "externalResource": {"type": "integer", "minimum": 0},
+        "terminalLimit": {"type": "integer", "minimum": 0},
+        "orphanedDispatch": {"type": "integer", "minimum": 0},
+        "dependency": {"type": "integer", "minimum": 0},
+        "activeDispatch": {"type": "integer", "minimum": 0},
+        "unclassified": {"type": "integer", "minimum": 0},
+        "actionableReviveCount": {"type": "integer", "minimum": 0}
+      }
+    },
     "progressEvidenceRow": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Read-time evidence for one board task (progressState.progressEvidence). lastEvidenceAt is the newest real execution event (Attempt or Turn time), never a board write. ready_to_dispatch means the row is in progress but nothing runs and its typed next action can start now; unverified means nothing links the row to a Worker and it states no typed wait, so ownership is unknown rather than idle; limit is a terminal external resource. No row status is changed for any phase.",
+      "description": "Read-time evidence for one board task (progressState.progressEvidence). lastEvidenceAt is the newest real execution event (Attempt or Turn time), never a board write. ready_to_dispatch means nothing runs and its typed next action can start now; dangling_decision means a needs_owner_decision points to a missing or already-resolved questionId rather than a live open ask_human card; unverified means nothing links the row to a Worker and it states no typed wait, so ownership is unknown rather than idle; limit is a terminal external resource. No row status is changed for any phase.",
       "required": ["taskKey", "status", "phase"],
       "properties": {
         "taskKey": {"$ref": "#/$defs/progressHistoryKey"},
         "status": {"$ref": "#/$defs/progressTask/properties/status"},
-        "phase": {"enum": ["queued", "active", "awaiting_review", "awaiting_delivery", "delivered", "held", "ended", "unknown", "ready_to_dispatch", "waiting", "limit", "idle", "unverified", "completed", "cancelled"]},
+        "phase": {"enum": ["queued", "active", "awaiting_review", "awaiting_delivery", "delivered", "held", "ended", "orphaned", "unknown", "ready_to_dispatch", "waiting", "dangling_decision", "limit", "idle", "unverified", "completed", "cancelled"]},
+        "waitKind": {"$ref": "#/$defs/progressWaitKind"},
+        "questionId": {"type": "string", "maxLength": 256, "description": "Referenced ask_human guidanceId/questionId when the row declares a needs_owner_decision blocker."},
         "assignmentId": {"type": "string"},
         "conversationId": {"type": "string"},
         "source": {"enum": ["board_key", "active_dispatch", "history"], "description": "How the linked assignment was found: the assignment's frozen request.boardTaskKeys, this row's typed active_dispatch blocker, or the task history's lastAssignmentId. Absent when no assignment is linked."},
-        "lastEvidenceAt": {"type": "integer", "minimum": 0, "description": "Epoch milliseconds of the newest Attempt/Turn event of the linked assignment; absent when no live evidence is linked."}
+        "lastEvidenceAt": {"type": "integer", "minimum": 0, "description": "Epoch milliseconds of the newest Attempt/Turn event of the linked assignment; absent when no live evidence is linked."},
+        "live": {"type": "boolean", "description": "True only when a live worker job or active turn backs this board row at read time."},
+        "failureReason": {"type": "string", "maxLength": 256, "description": "Structured failure or orphan reason (e.g. quota_exhausted, restarted, no_live_worker, assignment_not_found, question_not_found_or_resolved) when no live worker or open question backs the row."}
       }
     },
     "progressState": {
@@ -885,18 +956,203 @@
         "bindingRevision": {"type": "integer", "minimum": 0},
         "board": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/progressBoard"}]},
         "idleTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows nothing is doing: they name no active dispatch, no dependency, and no concrete next action (a generic or absent one). Derived at read time from the board and the Worker phases of this request; omitted when that evidence could not be read. Continuation marks them idle; nothing is deleted or restatused for them."},
-        "progressEvidence": {"type": "array", "items": {"$ref": "#/$defs/progressEvidenceRow"}, "description": "Read-time evidence for every board task, in board order: the linked Worker assignment and phase, and lastEvidenceAt from its Attempt/Turn events. Omitted when the board head moved during the read or the projection is unavailable. Hydrated dispatch fields (conversationId, receipt phase, lastEvidenceAt) need the same owning chat-scoped principal as workEvidence; without it a linked row keeps the link and reads phase=unknown."},
-        "stalledTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows positively proved stalled (phase ready_to_dispatch, ended, or delivered): no Worker runs and the row needs a dispatch, completion, or cancellation. They stay in_progress; unknown or unverified rows are never included."},
+        "progressEvidence": {"type": "array", "items": {"$ref": "#/$defs/progressEvidenceRow"}, "description": "Read-time evidence for every board task, in board order: the linked Worker assignment and phase, waitKind classification, and lastEvidenceAt from its Attempt/Turn events. Omitted when the board head moved during the read or the projection is unavailable. Hydrated dispatch fields (conversationId, receipt phase, lastEvidenceAt) need the same owning chat-scoped principal as workEvidence; without it a linked row keeps the link and reads phase=unknown."},
+        "stalledTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows positively proved stalled (phase ready_to_dispatch, ended, delivered, or orphaned): no live Worker runs and the row needs a dispatch, completion, or cancellation. They stay in_progress; unknown or unverified rows are never included."},
+        "orphanedTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of open rows (in_progress or pending active_dispatch) whose linked Worker assignment has no live Worker job or was lost (phase orphaned)."},
+        "danglingDecisionTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows declaring needs_owner_decision whose questionId does not match any live active openQuestions entry (missing or resolved). Actionable for Coordinator review/revival, never passive waiting."},
+        "recheckableWaitTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows declaring an actionable needs_external_resource (unavailable != true) whose externally probeable condition can be re-checked autonomously and resumed once ready; a check/ownerAction requiring the owner's reply in this conversation is an owner_decision, never recheckable."},
+        "terminalLimitTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows declaring a terminal external limit (needs_external_resource with unavailable: true), separated from active waits and archivable via prune_limits."},
+        "waitDiagnostics": {"$ref": "#/$defs/progressWaitDiagnostics"},
+        "openQuestions": {"type": "array", "items": {"$ref": "#/$defs/coordinationSummaryQuestion"}, "description": "Active open ask_human questions owned by this Coordinator conversation at read time, used to cross-check needs_owner_decision blockers and link rows directly to their live decision card."},
+        "liveWorkerCount": {"type": "integer", "minimum": 0, "description": "Count of distinct live Worker jobs currently executing work for this project."},
         "unverifiedTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows whose phase is unverified: no assignment is linked and the row states no typed wait, so nothing proves a Worker runs. Unknown ownership, not a claim that the work is idle."},
         "translation": {"$ref": "#/$defs/progressTranslation"},
         "taskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "History identity of each board task, in board order (progressHead.taskKeys; for a head written before task history, each title's first identity). The browser matches a task's deliverables by it."}
+      }
+    },
+    "progressPruneRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Owner-scoped atomic cleanup of a project's active Coordinator board while preserving 100% of durable task history. Explicit removal accepts only accountable terminal rows; open rows targeted by prune_limits, prune_orphaned_dispatches or cancel_stale_in_progress are rewritten in place to status cancelled with an explicit non-empty reason and stay on the board until a follow-up prune_cancelled archives them (never dropped as open rows).",
+      "required": ["path"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "prune_completed": {"type": "boolean", "description": "Archive all completed rows off the active board into durable task history."},
+        "prune_cancelled": {"type": "boolean", "description": "Archive all cancelled rows off the active board into durable task history. This is the follow-up archive for rows rewritten to cancelled by prune_limits, prune_orphaned_dispatches or cancel_stale_in_progress."},
+        "prune_limits": {"type": "boolean", "description": "Rewrite open terminal-limit rows (needs_external_resource with unavailable: true) in place to status cancelled with an explicit non-empty reason; an open row is never dropped into history as dropped. Converted rows stay on the board until a later prune_cancelled archives them."},
+        "prune_orphaned_dispatches": {"type": "boolean", "description": "Rewrite open rows whose active_dispatch assignment is verified missing or terminal (never a genuinely live running worker) in place to status cancelled with an explicit non-empty reason; an open row is never dropped into history as dropped. Converted rows stay on the board until a later prune_cancelled archives them."},
+        "cancel_stale_in_progress": {"type": "boolean", "description": "Rewrite stale in_progress rows without a live Worker in place to status cancelled with an explicit non-empty reason; converted rows stay on the board until a later prune_cancelled archives them."},
+        "remove_titles": {"type": "array", "items": {"$ref": "#/$defs/progressTask/properties/title"}, "description": "Exact task titles to remove from the active board (repeat a title for each duplicate). Fails closed with HTTP 400 and writes nothing if any requested row is open (pending/in_progress), completed without completion evidence or an explicit `verified-free: <reason>`, or cancelled without a non-empty reason. Only accountable terminal rows are removed; they stay preserved in durable task history."},
+        "summary": {"$ref": "#/$defs/progressText"}
+      }
+    },
+    "progressPruneResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pruned_count", "pruned_completed", "pruned_cancelled", "pruned_orphans", "remaining_count", "revision", "removed_titles"],
+      "properties": {
+        "pruned_count": {"type": "integer", "minimum": 0, "description": "Rows actually archived off the active board by this call; rows rewritten in place to cancelled are excluded."},
+        "pruned_completed": {"type": "integer", "minimum": 0},
+        "pruned_cancelled": {"type": "integer", "minimum": 0},
+        "pruned_limits": {"type": "integer", "minimum": 0, "description": "Removed-row count for prune_limits; always 0 because open terminal-limit rows are rewritten in place to cancelled and stay on the board until prune_cancelled archives them. The response carries no converted-row count; clients read the converted rows from the board."},
+        "pruned_orphans": {"type": "integer", "minimum": 0, "description": "Removed-row count for prune_orphaned_dispatches; always 0 because open orphaned rows are rewritten in place to cancelled and stay on the board until prune_cancelled archives them. The response carries no converted-row count; clients read the converted rows from the board."},
+        "remaining_count": {"type": "integer", "minimum": 0},
+        "revision": {"type": "integer", "minimum": 0},
+        "removed_titles": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "progressReviveRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Audited owner-scoped wake of an idle project Coordinator with a structured directive naming ready_to_dispatch, dangling_decision, orphaned_dispatch, recheckable external_resource, and/or explicitly owner-confirmed owner_action tasks to probe and resume.",
+      "required": ["path"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "task_keys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}},
+        "mode": {"enum": ["all", "ready_to_dispatch", "dangling_decision", "orphaned_dispatch", "external_resource", "owner_action"]},
+        "reason": {"$ref": "#/$defs/progressText"}
+      }
+    },
+    "progressReviveResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["woke", "disposition", "conversationId", "projectPath", "targetedCount", "counts", "targetedTitles"],
+      "properties": {
+        "woke": {"type": "boolean"},
+        "disposition": {"enum": ["woken", "already_running", "nothing_to_revive"]},
+        "conversationId": {"type": "string", "maxLength": 256},
+        "projectPath": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "wakeKey": {"type": "string", "maxLength": 256},
+        "targetedCount": {"type": "integer", "minimum": 0},
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["readyToDispatch", "danglingDecision", "orphanedDispatch", "externalResource"],
+          "properties": {
+            "readyToDispatch": {"type": "integer", "minimum": 0},
+            "danglingDecision": {"type": "integer", "minimum": 0},
+            "orphanedDispatch": {"type": "integer", "minimum": 0},
+            "externalResource": {"type": "integer", "minimum": 0},
+            "ownerAction": {"type": "integer", "minimum": 0}
+          }
+        },
+        "targetedTitles": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "coordinationDeskStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Lightweight seated worker desk status returned by GET /api/v4/project/coordination/summary for initial #/world floor paint.",
+      "required": ["conversationId", "title", "status", "busy", "grantRevision"],
+      "properties": {
+        "conversationId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "title": {"type": "string", "maxLength": 200},
+        "status": {"enum": ["running", "queued", "waiting", "blocked", "failed"]},
+        "busy": {"type": "boolean"},
+        "grantRevision": {"type": "integer", "minimum": 1},
+        "assignmentId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "resultRevision": {"type": "integer", "minimum": 0},
+        "turnId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "briefPreview": {"type": "string", "maxLength": 512}
+      }
+    },
+    "coordinationSummaryTrophy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assignmentId", "recipientId", "title", "resultRevision", "turnId"],
+      "properties": {
+        "assignmentId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "recipientId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "title": {"type": "string", "maxLength": 200},
+        "resultRevision": {"type": "integer", "minimum": 0},
+        "turnId": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    },
+    "coordinationSummaryQuestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["conversationId", "turnId", "ordinal", "guidanceId", "blocking", "question", "defaultText", "createdAt"],
+      "properties": {
+        "conversationId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "turnId": {"type": "string", "maxLength": 256},
+        "ordinal": {"type": "integer", "minimum": 0},
+        "guidanceId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "blocking": {"type": "boolean"},
+        "question": {"type": "string"},
+        "defaultText": {"type": "string"},
+        "recommendation": {"type": "string"},
+        "options": {"type": "array", "items": {"type": "string"}},
+        "createdAt": {"type": "integer", "minimum": 0}
+      }
+    },
+    "coordinationSummaryReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turnId", "ordinal", "title", "kind", "createdAt", "unread"],
+      "properties": {
+        "turnId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "ordinal": {"type": "integer", "minimum": 0},
+        "title": {"type": "string", "minLength": 1, "maxLength": 120},
+        "kind": {"enum": ["progress", "decision", "blocked", "delivery"]},
+        "createdAt": {"type": "integer", "minimum": 0},
+        "unread": {"type": "boolean"}
+      }
+    },
+    "coordinationSummaryProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["board"],
+      "properties": {
+        "board": {"$ref": "#/$defs/progressBoard"},
+        "commitments": {"type": "array", "items": {"$ref": "#/$defs/progressCommitment"}},
+        "translation": {"$ref": "#/$defs/progressTranslation"},
+        "taskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}},
+        "progressEvidence": {"type": "array", "items": {"$ref": "#/$defs/progressEvidenceRow"}},
+        "waitDiagnostics": {"$ref": "#/$defs/progressWaitDiagnostics"}
+      }
+    },
+    "coordinationProjectSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "coordinatorTitle", "projectPath", "conversationId", "bindingRevision", "availability", "busy", "activeWorkers", "deskStatuses", "trophies", "latestReport", "progress", "openQuestionsCount", "openQuestions"],
+      "properties": {
+        "kind": {"enum": ["router", "watchdog", "project"]},
+        "coordinatorTitle": {"anyOf": [{"type": "null"}, {"type": "string"}], "description": "Title of the bound Coordinator conversation (router home, watchdog or project), or null when the binding has no readable conversation title."},
+        "projectPath": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "conversationId": {"type": "string", "maxLength": 256},
+        "bindingRevision": {"type": "integer", "minimum": 0},
+        "availability": {"enum": ["unbound", "available", "unavailable"]},
+        "busy": {"type": "boolean"},
+        "activeWorkers": {"type": "integer", "minimum": 0},
+        "failedWorkers": {"type": "integer", "minimum": 0},
+        "queueDepth": {"type": "integer", "minimum": 0},
+        "deskStatuses": {"type": "array", "items": {"$ref": "#/$defs/coordinationDeskStatus"}},
+        "trophies": {"type": "array", "items": {"$ref": "#/$defs/coordinationSummaryTrophy"}},
+        "latestReport": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationSummaryReport"}]},
+        "progress": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationSummaryProgress"}]},
+        "waitDiagnostics": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/progressWaitDiagnostics"}]},
+        "openQuestionsCount": {"type": "integer", "minimum": 0},
+        "openQuestions": {"type": "array", "items": {"$ref": "#/$defs/coordinationSummaryQuestion"}}
+      }
+    },
+    "coordinationSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Owner-scoped batched coordination overview across Global Router, Watchdog, and every bound project.",
+      "required": ["router", "watchdog", "projects"],
+      "properties": {
+        "router": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationProjectSummary"}]},
+        "watchdog": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationProjectSummary"}]},
+        "projects": {"type": "array", "items": {"$ref": "#/$defs/coordinationProjectSummary"}}
       }
     }
   },
   "reporting": {
     "headNamespace": "project.coordinator.reports.v1",
+    "markReadFlag": "coordinator_report_read",
     "pendingNamespace": "project.coordinator.reports.pending.v1",
     "linkNamespace": "project.coordinator.report_links.v1",
+    "createLinkFlag": "coordinator_report_task_link",
     "casAttempts": 8,
     "recoveryPageSize": 32
   },

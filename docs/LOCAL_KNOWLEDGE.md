@@ -24,7 +24,7 @@ use the read-only `search_knowledge` tool.
 
 ## Ingestion pipeline
 
-`lib/knowledge/ingest.py` orchestrates parsing strategies:
+`packages/tofu-knowledge-studio/` orchestrates parsing strategies:
 
 1. Inspect bytes before trusting the filename suffix.
 2. Reject unsafe ZIP/Office packages by member count, expanded size, and
@@ -52,6 +52,9 @@ use the read-only `search_knowledge` tool.
    and deduplicated search terms as one semantic unit. Storage failure rolls
    back the unit; file candidates are cleaned without racing concurrent writers.
 
+The native OpenDocument and EPUB XML reader parses, walks, and releases nested
+elements iteratively, including when a parse error discards a partial tree.
+
 The management API retains its declared file/batch validation policy. A PDF
 keeps one execution lease across validation, text, OCR, visual/source persistence
 and atomic repository commit; the lease observes unfinished work, not a slot
@@ -72,7 +75,7 @@ actual document length, and pipeline OCR supplies no page range; caller text
 budgets and explicitly supplied OCR ranges remain authoritative. Alternatives:
 larger defaults still truncate; loading all images in RAM removes the limit
 without owning its memory cost; removing text/model budgets changes a different
-contract. Verify `test_knowledge_page_demand.py`: every one of 2,049 visual pages
+contract. Verify `test_knowledge_page_demand`: every one of 2,049 visual pages
 survives with all legacy page knobs set to 1; OCR retains page 513, while explicit
 range 2 remains range 2. Native document and spool handles close on every path.
 
@@ -132,6 +135,15 @@ reranking combines token coverage, exact compact phrases, deterministic intent
 expansion, and title/section evidence. Results are diversified across documents
 and bounded by both result count and total output characters.
 
+The HTTP search route and knowledge studio share identifier and CJK tokenization,
+ordered query expansion and ranked excerpt deduplication in
+`tofu-knowledge-studio/src/knowledge/search.rs`. Recomputing every pair of
+five-character shingle sets repeated work for each accepted result. Each
+search now retains those sets lazily for the returned excerpts only. Incoming
+full text is compared with the visible excerpt and duplicate assets join the
+first matching result. The callers keep their existing case folding and asset
+projection so that sharing the matcher preserves their distinct wire formats.
+
 Each image is represented by two deliberately separate layers:
 
 1. The original immutable pixel asset is authoritative visual evidence.
@@ -188,22 +200,55 @@ model request is bounded and honest about partial coverage:
   limits, and supported formats; accepts `page`, `page_size`, `query`,
   `category`, and `sort`
 - `GET /api/v4/knowledge/activity` — index-backed lightweight enrichment counts
-  for polling; it does not rescan or return the document catalogue
+  for polling on TofuDB and SQLite. Counts cover the current owner's library
+  and shared assets without returning the document catalogue.
 - `POST /api/v4/knowledge/settings` — independently control model retrieval and
-  consent-gated visual enrichment
+  consent-gated visual enrichment. The `enabled` retrieval setting is persisted
+  by the current user's TofuDB or SQLite authority.
 - `POST /api/v4/knowledge/documents` — upload and index one batch
-- `POST /api/v4/knowledge/search` — authenticated retrieval preview
-- `GET /api/v4/knowledge/assets/:id` — authenticated original or thumbnail image
+- `POST /api/v4/knowledge/search` — authenticated lexical retrieval preview
+  from the selected TofuDB or SQLite index. Results include the owner's library
+  and shared documents.
+- `GET /api/v4/knowledge/assets/:id` — authenticated original image. Browser
+  preview URLs with `?thumbnail=1` serve the original at its stored dimensions.
+  Both URL forms resolve the authenticated owner's asset record in TofuDB or
+  SQLite and open the stored file without following symbolic links.
 - `GET /api/v4/knowledge/documents/:id/content` — bounded parsed chunks; accepts
   `offset` and `limit`
 - `POST /api/v4/knowledge/documents/:id/reindex` — rerun the current parser
-- `DELETE /api/v4/knowledge/documents/:id` — remove index and stored source
+- `DELETE /api/v4/knowledge/documents/:id` — remove a library-only document or
+  remove the library membership of a shared document
 
 All endpoints require the normal API authentication policy.
 
 Upload, reindex, and delete return bounded metadata projections only; parsed
 body text is always read back through the bounded content endpoint. Composer
 attachment previews fetch it on demand instead of holding client-side copies.
+
+Native batch upload accepts the multipart fields `file` and `files` within
+the existing 32 MiB request limit. The response includes a metadata-only
+success or error for each file and the current library view. Repeated
+source bytes reuse the owner's existing index and original. Uploading an
+existing draft publishes it in the library. A previously submitted
+attachment becomes shared so its conversation keeps access. The original
+can be downloaded through the returned owner-scoped `sourceUrl`.
+
+A document used in an ordinary Turn becomes shared in the submission
+transaction if it already belongs to the library. Removing a shared document
+from the library preserves its source, index and Turn references. Deleting a
+library-only document checks its scope and the owner's persisted human Turn
+projections inside the deletion transaction. If an older Turn still references
+a document recorded as library-only, removal changes its scope to attachment
+and preserves the index and original. A library document with no such
+reference is deleted with its stored files. Drafts and attachment-only
+documents have no library membership to delete.
+
+Native reindex reopens the original within the selected user's source
+directory and checks the saved byte length and SHA-256 before parsing. The
+text, CSV, TSV, RTF and DOCX parsers rebuild the chunks and search terms locally.
+The storage transaction replaces the index only if the document has the
+same revision, source, and scope. A missing or changed original, an
+unsupported format, or a conflicting update preserves the existing index.
 
 ## Verification
 

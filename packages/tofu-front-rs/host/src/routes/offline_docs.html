@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ToFu API Interactive Explorer (Offline OpenAPI 3.1)</title>
+<style>
+:root{--bg:#0f1117;--panel:#161a23;--panel2:#1c212e;--border:#2a3142;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--get:#2ea043;--post:#1f6feb;--put:#d29922;--patch:#8957e5;--delete:#f85149;--radius:8px;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);display:flex;flex-direction:column;min-height:100vh}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:12px 18px;background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10}
+header h1{margin:0;font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}
+.badge{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input,select,textarea,button{font:inherit;color:var(--fg);background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:6px 10px}
+input:focus,select:focus,textarea:focus{outline:1px solid var(--accent);border-color:var(--accent)}
+button{cursor:pointer;font-weight:500}
+button.primary{background:var(--post);border-color:var(--post);color:#fff}
+button.primary:hover{filter:brightness(1.1)}
+main{display:grid;grid-template-columns:280px 1fr;flex:1;min-height:0}
+@media(max-width:860px){main{grid-template-columns:1fr}}
+aside{border-right:1px solid var(--border);padding:12px;overflow:auto;max-height:calc(100vh - 58px);background:var(--panel)}
+.tag-btn{width:100%;text-align:left;background:transparent;border:1px solid transparent;padding:6px 10px;border-radius:6px;display:flex;justify-content:space-between;align-items:center;color:var(--fg);margin-bottom:2px}
+.tag-btn:hover,.tag-btn.active{background:var(--panel2);border-color:var(--border)}
+.tag-btn .cnt{font-size:11px;color:var(--muted)}
+section{padding:16px 20px;overflow:auto;max-height:calc(100vh - 58px)}
+.op{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);margin-bottom:10px;overflow:hidden}
+.op-head{display:flex;align-items:center;gap:10px;padding:10px 14px;cursor:pointer;user-select:none}
+.op-head:hover{background:var(--panel2)}
+.method{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;padding:3px 7px;border-radius:4px;min-width:58px;text-align:center;color:#fff;text-transform:uppercase}
+.m-get{background:var(--get)}.m-post{background:var(--post)}.m-put{background:var(--put)}.m-patch{background:var(--patch)}.m-delete{background:var(--delete)}
+.path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;word-break:break-all}
+.summary{color:var(--muted);font-size:12px;margin-left:auto;text-align:right}
+.op-body{display:none;padding:14px;border-top:1px solid var(--border);background:#121620}
+.op.open .op-body{display:block}
+.desc{font-size:13px;color:var(--muted);margin:0 0 12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-bottom:10px}
+label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+textarea{width:100%;min-height:96px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+pre{background:#0b0e14;border:1px solid var(--border);border-radius:6px;padding:10px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;max-height:360px;white-space:pre-wrap;word-break:break-word}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.status-ok{color:#3fb950;font-weight:600}.status-err{color:#f85149;font-weight:600}
+.empty{padding:40px;text-align:center;color:var(--muted)}
+</style>
+</head>
+<body>
+<header>
+  <h1>ToFu API Explorer <span class="badge" id="specMeta">Loading OpenAPI 3.1…</span></h1>
+  <div class="controls">
+    <input id="searchInput" type="search" placeholder="Filter paths, tags, operationId…" style="min-width:220px">
+    <select id="methodFilter">
+      <option value="">All methods</option>
+      <option value="get">GET</option>
+      <option value="post">POST</option>
+      <option value="put">PUT</option>
+      <option value="patch">PATCH</option>
+      <option value="delete">DELETE</option>
+    </select>
+    <input id="tokenInput" type="password" placeholder="Bearer token (tofu_live_…)" style="min-width:200px">
+    <a href="/api/v4/openapi.json" target="_blank" style="color:var(--accent);font-size:12px;text-decoration:none">openapi.json</a>
+  </div>
+</header>
+<main>
+  <aside id="tagList"></aside>
+  <section id="opList"><div class="empty">Loading unified OpenAPI 3.1 specification…</div></section>
+</main>
+<script>
+(async function(){
+  const specMeta = document.getElementById('specMeta');
+  const tagList = document.getElementById('tagList');
+  const opList = document.getElementById('opList');
+  const searchInput = document.getElementById('searchInput');
+  const methodFilter = document.getElementById('methodFilter');
+  const tokenInput = document.getElementById('tokenInput');
+
+  let spec = null;
+  for (const url of ['/api/v4/openapi.json', '/api/openapi.json']) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) { spec = await res.json(); break; }
+    } catch (_) {}
+  }
+  if (!spec || !spec.paths) {
+    opList.innerHTML = '<div class="empty">Failed to load OpenAPI specification.</div>';
+    return;
+  }
+
+  const METHODS = ['get','post','put','patch','delete'];
+  const ops = [];
+  const tagCounts = new Map();
+  for (const [path, item] of Object.entries(spec.paths)) {
+    for (const m of METHODS) {
+      if (!item[m]) continue;
+      const op = item[m];
+      const tags = Array.isArray(op.tags) && op.tags.length ? op.tags : ['default'];
+      tags.forEach(t => tagCounts.set(t, (tagCounts.get(t) || 0) + 1));
+      ops.push({
+        method: m,
+        path,
+        tags,
+        summary: op.summary || '',
+        description: op.description || '',
+        operationId: op.operationId || '',
+        parameters: Array.isArray(op.parameters) ? op.parameters : [],
+        hasBody: Boolean(op.requestBody) || ['post','put','patch'].includes(m)
+      });
+    }
+  }
+  const pathCount = Object.keys(spec.paths).length;
+  specMeta.textContent = `OpenAPI ${spec.openapi || '3.1.0'} · ${pathCount} paths · ${ops.length} ops · Offline`;
+
+  let activeTag = '';
+  function renderTags() {
+    const entries = Array.from(tagCounts.entries()).sort((a,b)=>a[0].localeCompare(b[0]));
+    tagList.innerHTML = '';
+    const allBtn = document.createElement('button');
+    allBtn.className = 'tag-btn' + (activeTag === '' ? ' active' : '');
+    allBtn.innerHTML = `<span>All endpoints</span><span class="cnt">${ops.length}</span>`;
+    allBtn.onclick = () => { activeTag = ''; renderTags(); renderOps(); };
+    tagList.appendChild(allBtn);
+    for (const [tag, cnt] of entries) {
+      const b = document.createElement('button');
+      b.className = 'tag-btn' + (activeTag === tag ? ' active' : '');
+      b.innerHTML = `<span></span><span class="cnt">${cnt}</span>`;
+      b.firstChild.textContent = tag;
+      b.onclick = () => { activeTag = tag; renderTags(); renderOps(); };
+      tagList.appendChild(b);
+    }
+  }
+
+  function buildUrl(op, bodyEl) {
+    let url = op.path;
+    const qs = new URLSearchParams();
+    bodyEl.querySelectorAll('[data-param-in]').forEach(inp => {
+      const val = inp.value.trim();
+      if (!val) return;
+      if (inp.dataset.paramIn === 'path') {
+        url = url.replace('{' + inp.dataset.paramName + '}', encodeURIComponent(val));
+      } else if (inp.dataset.paramIn === 'query') {
+        qs.set(inp.dataset.paramName, val);
+      }
+    });
+    const q = qs.toString();
+    return q ? `${url}?${q}` : url;
+  }
+
+  function renderOps() {
+    const q = searchInput.value.trim().toLowerCase();
+    const mf = methodFilter.value;
+    const filtered = ops.filter(op => {
+      if (activeTag && !op.tags.includes(activeTag)) return false;
+      if (mf && op.method !== mf) return false;
+      if (!q) return true;
+      return op.path.toLowerCase().includes(q)
+        || op.summary.toLowerCase().includes(q)
+        || op.operationId.toLowerCase().includes(q)
+        || op.tags.some(t => t.toLowerCase().includes(q));
+    });
+    opList.innerHTML = '';
+    if (!filtered.length) {
+      opList.innerHTML = '<div class="empty">No operations match the current filter.</div>';
+      return;
+    }
+    const visible = filtered.slice(0, 200);
+    for (const op of visible) {
+      const card = document.createElement('div');
+      card.className = 'op';
+      const head = document.createElement('div');
+      head.className = 'op-head';
+      head.innerHTML = `<span class="method m-${op.method}">${op.method}</span><span class="path"></span><span class="summary"></span>`;
+      head.children[1].textContent = op.path;
+      head.children[2].textContent = op.summary || op.operationId;
+      const body = document.createElement('div');
+      body.className = 'op-body';
+      let populated = false;
+      head.onclick = () => {
+        card.classList.toggle('open');
+        if (!populated) {
+          populated = true;
+          if (op.description) {
+            const d = document.createElement('p');
+            d.className = 'desc';
+            d.textContent = op.description;
+            body.appendChild(d);
+          }
+          const pathParams = Array.from(op.path.matchAll(/\{([^}]+)\}/g)).map(m => ({name: m[1], in: 'path'}));
+          const merged = [...pathParams];
+          for (const p of op.parameters) {
+            if (!merged.some(x => x.name === p.name && x.in === p.in)) merged.push(p);
+          }
+          if (merged.length) {
+            const grid = document.createElement('div');
+            grid.className = 'grid';
+            for (const p of merged) {
+              const lab = document.createElement('label');
+              lab.textContent = `${p.name} (${p.in || 'query'})`;
+              const inp = document.createElement('input');
+              inp.dataset.paramName = p.name;
+              inp.dataset.paramIn = p.in || 'query';
+              inp.placeholder = p.description || p.name;
+              lab.appendChild(inp);
+              grid.appendChild(lab);
+            }
+            body.appendChild(grid);
+          }
+          let ta = null;
+          if (op.hasBody) {
+            const lab = document.createElement('label');
+            lab.textContent = 'Request JSON Body';
+            ta = document.createElement('textarea');
+            ta.value = '{}';
+            lab.appendChild(ta);
+            body.appendChild(lab);
+          }
+          const row = document.createElement('div');
+          row.className = 'row';
+          const runBtn = document.createElement('button');
+          runBtn.className = 'primary';
+          runBtn.textContent = 'Try it out';
+          const curlBtn = document.createElement('button');
+          curlBtn.textContent = 'Copy curl';
+          const statusEl = document.createElement('span');
+          row.append(runBtn, curlBtn, statusEl);
+          const pre = document.createElement('pre');
+          pre.style.display = 'none';
+          body.append(row, pre);
+
+          curlBtn.onclick = () => {
+            const url = location.origin + buildUrl(op, body);
+            const parts = [`curl -X ${op.method.toUpperCase()} '${url}'`];
+            if (tokenInput.value.trim()) parts.push(`-H 'Authorization: Bearer ${tokenInput.value.trim()}'`);
+            if (ta && ta.value.trim()) {
+              parts.push(`-H 'Content-Type: application/json'`);
+              parts.push(`-d '${ta.value.trim().replace(/'/g, "'\\''")}'`);
+            }
+            const cmd = parts.join(' \\\n  ');
+            if (navigator.clipboard) navigator.clipboard.writeText(cmd).catch(()=>{});
+            pre.style.display = 'block';
+            pre.textContent = cmd;
+          };
+
+          runBtn.onclick = async () => {
+            const url = buildUrl(op, body);
+            const headers = {};
+            if (tokenInput.value.trim()) headers['Authorization'] = 'Bearer ' + tokenInput.value.trim();
+            const init = { method: op.method.toUpperCase(), headers };
+            if (ta && op.hasBody) {
+              headers['Content-Type'] = 'application/json';
+              init.body = ta.value;
+            }
+            statusEl.textContent = 'Sending…';
+            statusEl.className = '';
+            try {
+              const res = await fetch(url, init);
+              const txt = await res.text();
+              statusEl.textContent = `HTTP ${res.status} ${res.statusText}`;
+              statusEl.className = res.ok ? 'status-ok' : 'status-err';
+              pre.style.display = 'block';
+              try { pre.textContent = JSON.stringify(JSON.parse(txt), null, 2); }
+              catch (_) { pre.textContent = txt; }
+            } catch (err) {
+              statusEl.textContent = String(err);
+              statusEl.className = 'status-err';
+            }
+          };
+        }
+      };
+      card.append(head, body);
+      opList.appendChild(card);
+    }
+    if (filtered.length > visible.length) {
+      const note = document.createElement('div');
+      note.className = 'empty';
+      note.textContent = `Showing first ${visible.length} of ${filtered.length} operations — refine search or tag filter.`;
+      opList.appendChild(note);
+    }
+  }
+
+  searchInput.addEventListener('input', renderOps);
+  methodFilter.addEventListener('change', renderOps);
+  renderTags();
+  renderOps();
+})();
+</script>
+</body>
+</html>

@@ -56,23 +56,27 @@ pub(super) fn assert_public_projection(
 }
 
 #[test]
-#[ignore = "process-wide materialization counters; run alone with --test-threads=1"]
 fn a_structural_burst_decodes_its_live_head_once() {
     let (directory, mut database, mut producer) = live_turn();
+    let initial_projection_bytes = serde_json::to_vec(&producer.committed).unwrap().len() as u64;
+    assert!(
+        initial_projection_bytes > 1_000_000,
+        "fixture must represent a multi-megabyte live projection: {initial_projection_bytes}"
+    );
     let mut decoded = Vec::new();
     for class in (0..8).flat_map(|_| [Class::ToolStart, Class::ToolResult]) {
-        let before = crate::fsync_stats::counters().projection_checkpoint_bytes;
+        let before = database.projection_checkpoint_bytes();
         assert_eq!(
             commit(&mut database, producer.request(class))["applied"],
             true,
             "{class:?}"
         );
-        decoded.push(crate::fsync_stats::counters().projection_checkpoint_bytes - before);
+        decoded.push(database.projection_checkpoint_bytes() - before);
         assert_public_projection(&database, &producer, &format!("{class:?}"));
     }
     assert!(
-        decoded[0] > 3_000_000,
-        "the first event after reopen materializes the head: {decoded:?}"
+        decoded[0] >= initial_projection_bytes,
+        "the first event after reopen materializes the full head ({initial_projection_bytes} bytes): {decoded:?}"
     );
     assert!(
         decoded[1..].iter().all(|bytes| *bytes == 0),

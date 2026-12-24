@@ -186,9 +186,33 @@ async function uploadImageToServer(imgObj) {
     debugLog("Image upload failed: " + e.message, "warn");
   }
 }
+
+async function _ensureOwnedImageAttachment(image, signal) {
+  if (!image.attachmentId) {
+    const extension = {
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+    }[image.mediaType];
+    if (!extension || !image.base64) throw new Error('Image attachment bytes are unavailable');
+    const bytes = Uint8Array.from(atob(image.base64), (character) => character.charCodeAt(0));
+    const form = new FormData();
+    form.append('file', new Blob([bytes], { type: image.mediaType }), `image.${extension}`);
+    const response = await Api.media.upload(form, { signal });
+    if (response?.attachment?.kind !== 'image' || !response.attachment.attachmentId) {
+      throw new Error('Image attachment upload failed');
+    }
+    image.attachmentId = response.attachment.attachmentId;
+  }
+  return { kind: 'image', attachmentId: image.attachmentId };
+}
+
+function _composerImageStillPending(image) {
+  return pendingImages.some((pending) =>
+    (image.attachmentId && pending?.attachmentId === image.attachmentId)
+    || (image.base64 && pending?.mediaType === image.mediaType && pending.base64 === image.base64));
+}
 /**
  * Client-side image pre-shrink. Downscales only when the image exceeds the
- * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in routes/upload.py, delivered via
+ * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in packages/tofu-front-rs/host/src/routes, delivered via
  * /api/server-config as runtimeScope._uploadShrinkPolicy). An image already
  * within the cap is sent as its exact source bytes: a canvas re-encode at the
  * same dimensions would add a lossy generation (and PNG screenshots would be
@@ -203,7 +227,7 @@ async function uploadImageToServer(imgObj) {
  */
 function compressImage(file, userMaxWidth) {
   // ── Resolve policy from server, with safe fallbacks that match the backend
-  //    defaults in routes/upload.py. If the /api/server-config request hasn't
+  //    defaults in packages/tofu-front-rs/host/src/routes. If the /api/server-config request hasn't
   //    returned yet, these fallbacks keep us consistent instead of guessing. ──
   const policy = (typeof window !== 'undefined' && runtimeScope._uploadShrinkPolicy) || {};
   const SRV_MAX_PX    = policy.max_long_side_px  || 2048;   // MAX_UPLOAD_LONG_SIDE_PX
@@ -558,7 +582,12 @@ async function _processPendingImage(f, imgObj) {
     }
     imgObj.preview = d.preview;   // canonical data URL (survives reload)
     renderImagePreviews();
-    await uploadImageToServer(imgObj);   // sets imgObj.url on success
+    const attachment = await _ensureOwnedImageAttachment(imgObj);
+    if (!_composerImageStillPending(imgObj)) {
+      void Api.media.remove(attachment.attachmentId).catch((error) => {
+        debugLog('Image attachment cleanup failed: ' + error.message, 'warn');
+      });
+    }
   } catch (e) {
     debugLog('Image processing failed: ' + e.message, 'warn');
   } finally {
@@ -591,7 +620,10 @@ async function _waitForImageProcessing() {
       try { URL.revokeObjectURL(image._objectUrl); } catch (e) { /* ignore */ }
     }
   }
-  pendingImages = ready;
+  /* `pendingImages` is shared live composer state. The lazy runtime binds it
+   * as a const alias of the resident array, so filtering must mutate that
+   * array in place rather than rebinding the name. */
+  pendingImages.splice(0, pendingImages.length, ...ready);
   if (pendingImages.length < before) {
     const message = t('upload.imageSkipped');
     if (typeof showToast === 'function') showToast(message, 'warning');
@@ -706,6 +738,11 @@ async function handleArchiveUpload(f) {
   if (!chip._removed) {
     // Primary root if none yet, else an extra root; existing roots are kept.
     try {
+      if (typeof runtimeScope._addDropDirAsRoot !== 'function'
+          && typeof window !== 'undefined'
+          && typeof window.TofuModules?.prepareFeature === 'function') {
+        await window.TofuModules.prepareFeature('openProjectModal');
+      }
       if (typeof runtimeScope._addDropDirAsRoot === 'function') await runtimeScope._addDropDirAsRoot(data.path);
       debugLog(t('archive.stored', { name: chip.name }), 'success');
     } catch (e) {
@@ -869,8 +906,9 @@ async function _waitForPendingVideos() {
     await new Promise(r => setTimeout(r, 100));
   }
   const before = pendingVideos.length;
-  pendingVideos = pendingVideos.filter(v =>
+  const readyVideos = pendingVideos.filter(v =>
     v && v.attachmentId && v._status !== 'failed');
+  pendingVideos.splice(0, pendingVideos.length, ...readyVideos);
   if (pendingVideos.length < before) {
     const msg = t('upload.videoSkipped');
     if (typeof showToast === 'function') showToast(msg, 'warning');
@@ -887,9 +925,9 @@ async function handleDocUpload(file) {
   const pEl = document.getElementById("pdfProgress"),
     pText = document.getElementById("pdfProgressText"),
     pFill = document.getElementById("pdfProgressFill");
-  pEl.style.display = "flex";
-  pText.textContent = `Parsing "${file.name}"…`;
-  pFill.style.width = "10%";
+  if (pEl) pEl.style.display = "flex";
+  if (pText) pText.textContent = `Parsing "${file.name}"…`;
+  if (pFill) pFill.style.width = "10%";
 
   // The server dispatches on the filename extension only, so ensure the
   // uploaded part carries a supported one (Android content:// names may lack
@@ -923,7 +961,7 @@ async function handleDocUpload(file) {
       void Api.media.remove(attachment.attachmentId).catch((error) => {
         debugLog('Document attachment cleanup failed: ' + error.message, 'warn');
       });
-      pEl.style.display = "none";
+      if (pEl) pEl.style.display = "none";
       return;
     }
     // Mutate in place: a send that captured the chip mid-upload holds this object.
@@ -938,14 +976,14 @@ async function handleDocUpload(file) {
     renderImagePreviews();
     _vlmSaveState();  // Persist doc upload for refresh recovery
 
-    pFill.style.width = "100%";
+    if (pFill) pFill.style.width = "100%";
     const sizeStr = docObj.textLength >= 1024
       ? `${(docObj.textLength / 1024).toFixed(1)}KB` : `${docObj.textLength} chars`;
     const parts = [sizeStr];
     if (data.warnings?.length) parts.push(`⚠️ ${data.warnings.join("; ")}`);
-    pText.textContent = `✓ ${file.name}: ${parts.join(" · ")}`;
+    if (pText) pText.textContent = `✓ ${file.name}: ${parts.join(" · ")}`;
     debugLog(`Doc parsed: ${file.name} — ${sizeStr}, method: ${data.method}`, "success");
-    setTimeout(() => { pEl.style.display = "none"; }, 2500);
+    setTimeout(() => { if (pEl) pEl.style.display = "none"; }, 2500);
   } catch (err) {
     delete docObj._uploadAbort;
     docObj.method = "failed";
@@ -953,17 +991,19 @@ async function handleDocUpload(file) {
     if (failIdx >= 0) pendingPdfTexts.splice(failIdx, 1);
     renderImagePreviews();
     if (docObj._removed) {
-      pEl.style.display = "none";
+      if (pEl) pEl.style.display = "none";
       return;
     }
     console.warn("[Doc] Parse failed:", err.message);
-    pText.textContent = `⚠️ Failed to parse "${file.name}": ${err.message}`;
-    pFill.style.width = "0%";
-    setTimeout(() => { pEl.style.display = "none"; }, 4000);
+    if (pText) pText.textContent = `⚠️ Failed to parse "${file.name}": ${err.message}`;
+    if (pFill) pFill.style.width = "0%";
+    setTimeout(() => { if (pEl) pEl.style.display = "none"; }, 4000);
   }
 }
 
 function renderImagePreviews() {
+  const removeLabel = escapeHtml(t('common.remove'));
+  const removeIcon = Icon('x', 11, 'display:block;vertical-align:0');
   let html = "";
   html += pendingPdfTexts
     .map((pdf, i) => {
@@ -993,7 +1033,7 @@ function renderImagePreviews() {
         : (pdf.method === 'parsing'
             ? t('upload.processing')
             : `${pdf.pages}p · ${sizeStr}${badge}`);
-      return `<div class="img-preview pdf-text-card${pdf._archive ? ' archive-card' : ''}" data-tofu-action="previewPendingPdfText(${i})"><div class="pdf-text-card-inner"><div class="pdf-text-icon">${docIcon}</div><div class="pdf-text-info"><div class="pdf-text-name" title="${escapeHtml(pdf.name)}">${escapeHtml(pdf.name.length > 20 ? pdf.name.slice(0, 18) + "…" : pdf.name)}</div><div class="pdf-text-meta">${archiveMeta}</div>${vlmBadge}</div></div><button class="remove-img" data-tofu-action="event.stopPropagation();removePdfText(${i})">✕</button><div class="img-size">${methodLabel}</div></div>`;
+      return `<div class="img-preview pdf-text-card${pdf._archive ? ' archive-card' : ''}" data-tofu-action="previewPendingPdfText(${i})"><div class="pdf-text-card-inner"><div class="pdf-text-icon">${docIcon}</div><div class="pdf-text-info"><div class="pdf-text-name" title="${escapeHtml(pdf.name)}">${escapeHtml(pdf.name)}</div><div class="pdf-text-meta">${archiveMeta}</div>${vlmBadge}</div></div><button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removePdfText(${i})">${removeIcon}</button><div class="img-size">${methodLabel}</div></div>`;
     })
     .join("");
   html += pendingImages
@@ -1022,7 +1062,7 @@ function renderImagePreviews() {
         ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>`
         : "";
       const dragAttr = processing ? "" : ' draggable="true"';
-      return `<div class="img-preview${isPdf ? " pdf-page" : ""}${processing ? " img-processing" : ""}"${dragAttr} data-img-idx="${i}" ${tip ? `title="${tip}"` : ""}  data-tofu-action="previewPendingImage(${i})"><img src="${img.preview}" alt="preview" draggable="false">${overlay}${srcLabel ? `<div class="pdf-badge">${srcLabel}</div>` : ""}<button class="remove-img" data-tofu-action="event.stopPropagation();removeImage(${i})">✕</button><div class="img-size">${processing ? t('upload.processing') || '…' : label}</div></div>`;
+      return `<div class="img-preview${isPdf ? " pdf-page" : ""}${processing ? " img-processing" : ""}"${dragAttr} data-img-idx="${i}" ${tip ? `title="${tip}"` : ""}  data-tofu-action="previewPendingImage(${i})"><img src="${img.preview}" alt="preview" draggable="false">${overlay}${srcLabel ? `<div class="pdf-badge">${srcLabel}</div>` : ""}<button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removeImage(${i})">${removeIcon}</button><div class="img-size">${processing ? t('upload.processing') || '…' : label}</div></div>`;
     })
     .join("");
   html += pendingVideos
@@ -1045,7 +1085,7 @@ function renderImagePreviews() {
         ? ` data-tofu-action="openVideoUrl('${String(v.video_url).replace(/'/g, "\\'")}')"` : '';
       const overlay = busy
         ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>` : '';
-      return `<div class="img-preview video-chip${failed ? ' video-failed' : ''}"${click} title="${escapeHtml(v.name)}">${thumb}${overlay}<div class="pdf-badge">VIDEO</div><button class="remove-img" data-tofu-action="event.stopPropagation();removeVideo(${i})">✕</button><div class="img-size">${escapeHtml(meta)}</div></div>`;
+      return `<div class="img-preview video-chip${failed ? ' video-failed' : ''}"${click} title="${escapeHtml(v.name)}">${thumb}${overlay}<div class="pdf-badge">VIDEO</div><button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removeVideo(${i})">${removeIcon}</button><div class="img-size">${escapeHtml(meta)}</div></div>`;
     })
     .join("");
   const targetEl = document.getElementById("imagePreviews");
@@ -1056,6 +1096,11 @@ function removeImage(i) {
   const gone = pendingImages.splice(i, 1)[0];
   if (gone && gone._objectUrl) {
     try { URL.revokeObjectURL(gone._objectUrl); } catch (e) { /* ignore */ }
+  }
+  if (gone?.attachmentId && !_composerImageStillPending(gone)) {
+    void Api.media.remove(gone.attachmentId).catch((error) => {
+      debugLog('Image attachment cleanup failed: ' + error.message, 'warn');
+    });
   }
   renderImagePreviews();
   if (typeof runtimeScope._igUpdateGenButton === 'function') {

@@ -42,17 +42,10 @@ impl Serialize for Canonical<'_> {
         match self.0 {
             Value::Object(fields) => {
                 let mut output = serializer.serialize_map(Some(fields.len()))?;
-                #[cfg(feature = "provider-json-order")]
-                {
-                    let mut keys: Vec<_> = fields.keys().collect();
-                    keys.sort_unstable();
-                    for key in keys {
-                        output.serialize_entry(key, &Canonical(&fields[key]))?;
-                    }
-                }
-                #[cfg(not(feature = "provider-json-order"))]
-                for (key, value) in fields {
-                    output.serialize_entry(key, &Canonical(value))?;
+                let mut keys: Vec<_> = fields.keys().collect();
+                keys.sort_unstable();
+                for key in keys {
+                    output.serialize_entry(key, &Canonical(&fields[key]))?;
                 }
                 output.end()
             }

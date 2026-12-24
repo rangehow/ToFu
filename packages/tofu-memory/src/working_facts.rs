@@ -2,23 +2,58 @@
 //! freshness status projection, dependency assessment, seal pruning, and consumer
 //! revision-range state machine.
 //!
-//! Pure-Rust owner replacing pure logic in `lib/memory/working_facts/`.
+//! Pure-Rust owner replacing pure logic in `packages/tofu-memory/src/working_facts/`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::frontmatter::py_json_dumps;
 
+pub mod commands;
+pub mod sources;
+
+fn schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/working_facts_v1.schema.json"
+        )))
+        .expect("working facts contract")
+    })
+}
+
+pub fn max_facts() -> usize {
+    schema()["x-limits"]["maxFacts"]
+        .as_u64()
+        .expect("working-facts population bound") as usize
+}
+
+/// Model-facing arguments derive from the same proposal accepted by HTTP.
+pub fn record_tool_schema() -> Value {
+    let mut record = schema()["$defs"]["WorkingFactRecord"].clone();
+    record["properties"]
+        .as_object_mut()
+        .expect("proposal properties")
+        .remove("action");
+    record["required"]
+        .as_array_mut()
+        .expect("required proposal properties")
+        .retain(|field| field != "action");
+    record["properties"]["sources"]["items"] = schema()["$defs"]["WorkingFactSource"].clone();
+    record
+}
+
+pub fn tool_source_page_size() -> usize {
+    schema()["x-limits"]["toolSourcePageSize"]
+        .as_u64()
+        .expect("working tool-source page size") as usize
+}
+
 pub fn canonical_digest(value: &Value) -> String {
     let compact = py_json_dumps(value, true, true);
-    let digest = Sha256::digest(compact.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
+    tofu_bytes_util::sha256_hex_str(&compact)
 }
 
 pub fn record_payload(owner: &Value, tenant: &Value, conversation_id: &str) -> Value {
@@ -31,12 +66,17 @@ pub fn record_payload(owner: &Value, tenant: &Value, conversation_id: &str) -> V
 }
 
 pub fn assert_acyclic(facts: &Map<String, Value>) -> Result<(), String> {
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut visiting: HashSet<&str> = HashSet::new();
+    validate_links(facts, true)
+}
+
+fn validate_links(facts: &Map<String, Value>, require_present: bool) -> Result<(), String> {
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
 
     fn visit<'a>(
         id: &'a str,
         facts: &'a Map<String, Value>,
+        require_present: bool,
         visited: &mut HashSet<&'a str>,
         visiting: &mut HashSet<&'a str>,
     ) -> Result<(), String> {
@@ -47,16 +87,19 @@ pub fn assert_acyclic(facts: &Map<String, Value>) -> Result<(), String> {
             return Ok(());
         }
         let Some(fact) = facts.get(id).and_then(Value::as_object) else {
+            if !require_present && !facts.contains_key(id) {
+                return Ok(());
+            }
             return Err("Working fact dependency is unavailable".into());
         };
         visiting.insert(id);
         if let Some(sources) = fact.get("sources").and_then(Value::as_array) {
-            for src in sources {
-                if let Some(obj) = src.as_object() {
-                    if obj.get("kind").and_then(Value::as_str) == Some("fact") {
-                        let dep_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-                        visit(dep_id, facts, visited, visiting)?;
-                    }
+            for source in sources {
+                if source["kind"] == "fact" {
+                    let dep = source["id"]
+                        .as_str()
+                        .ok_or("Working fact dependency is unavailable")?;
+                    visit(dep, facts, require_present, visited, visiting)?;
                 }
             }
         }
@@ -66,9 +109,76 @@ pub fn assert_acyclic(facts: &Map<String, Value>) -> Result<(), String> {
     }
 
     for id in facts.keys() {
-        visit(id.as_str(), facts, &mut visited, &mut visiting)?;
+        visit(id, facts, require_present, &mut visited, &mut visiting)?;
     }
     Ok(())
+}
+
+/// Project retained fact revisions from one owned snapshot and its acquired sources.
+/// Missing dependencies stay visible so owners can repair older evidence.
+pub fn project_graph(
+    facts: &Map<String, Value>,
+    external_state: impl Fn(&Value) -> (&'static str, &'static str),
+) -> Option<Vec<Value>> {
+    validate_links(facts, false).ok()?;
+    let mut projected = HashMap::with_capacity(facts.len());
+    for id in facts.keys() {
+        project_one(id, facts, &external_state, &mut projected)?;
+    }
+    facts
+        .keys()
+        .map(|id| projected.remove(id.as_str()).map(|(_, value)| value))
+        .collect()
+}
+
+fn project_one<'a>(
+    id: &'a str,
+    facts: &'a Map<String, Value>,
+    external_state: &impl Fn(&Value) -> (&'static str, &'static str),
+    projected: &mut HashMap<&'a str, (&'static str, Value)>,
+) -> Option<&'static str> {
+    if let Some((status, _)) = projected.get(id) {
+        return Some(*status);
+    }
+    let fact = facts.get(id)?.as_object()?;
+    let active = fact.get("active")?.as_bool()?;
+    let mut states = Vec::new();
+    let mut reasons = BTreeSet::new();
+    if active {
+        for source in fact.get("sources")?.as_array()? {
+            let (state, reason) = if source.get("kind")?.as_str()? == "fact" {
+                let dep_id = source["id"].as_str()?;
+                match facts.get(dep_id).and_then(Value::as_object) {
+                    None => ("unavailable", "dependency_unavailable"),
+                    Some(dep) if dep.get("revision") != source.get("version") => {
+                        ("stale", "dependency_version_changed")
+                    }
+                    Some(_) => {
+                        let state = project_one(dep_id, facts, external_state, projected)?;
+                        let reason = if matches!(state, "observed" | "owner_asserted") {
+                            ""
+                        } else {
+                            "dependency_not_current"
+                        };
+                        (state, reason)
+                    }
+                }
+            } else {
+                external_state(source)
+            };
+            states.push(state.to_owned());
+            if !reason.is_empty() {
+                reasons.insert(reason);
+            }
+        }
+    }
+    let status = derive_fact_status(active, fact.get("kind")?.as_str()?, &states);
+    let mut value = fact.clone();
+    value.insert("status".into(), json!(status));
+    value.insert("sourceStates".into(), json!(states));
+    value.insert("reasons".into(), json!(reasons));
+    projected.insert(id, (status, Value::Object(value)));
+    Some(status)
 }
 
 pub fn derive_fact_status(active: bool, kind: &str, source_states: &[String]) -> &'static str {
@@ -192,7 +302,6 @@ fn extend_ranges(target: &mut Map<String, Value>, refs: &Map<String, Value>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_consumer_state(
     document: Option<&Map<String, Value>>,
     version: i64,
@@ -386,17 +495,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_dependency_cycles() {
-        let mut facts = Map::new();
-        facts.insert(
+    fn detects_dependency_cycles_and_distinguishes_missing_sources() {
+        // 2-node cycle: a -> b -> a
+        let mut two_node = Map::new();
+        two_node.insert(
             "a".into(),
             json!({"sources": [{"kind": "fact", "id": "b"}]}),
         );
-        facts.insert(
+        two_node.insert(
             "b".into(),
             json!({"sources": [{"kind": "fact", "id": "a"}]}),
         );
-        assert!(assert_acyclic(&facts).is_err());
+        assert_eq!(
+            assert_acyclic(&two_node),
+            Err("Working fact dependencies must be acyclic".to_owned())
+        );
+
+        // 3-node cycle: a -> b -> c -> a
+        let mut three_node = Map::new();
+        three_node.insert(
+            "a".into(),
+            json!({"sources": [{"kind": "fact", "id": "b"}]}),
+        );
+        three_node.insert(
+            "b".into(),
+            json!({"sources": [{"kind": "fact", "id": "c"}]}),
+        );
+        three_node.insert(
+            "c".into(),
+            json!({"sources": [{"kind": "fact", "id": "a"}]}),
+        );
+        assert_eq!(
+            assert_acyclic(&three_node),
+            Err("Working fact dependencies must be acyclic".to_owned())
+        );
+
+        // Self-cycle: a -> a
+        let mut self_cycle = Map::new();
+        self_cycle.insert(
+            "a".into(),
+            json!({"sources": [{"kind": "fact", "id": "a"}]}),
+        );
+        assert_eq!(
+            assert_acyclic(&self_cycle),
+            Err("Working fact dependencies must be acyclic".to_owned())
+        );
+
+        // Missing source produces the distinct unavailable error, NOT a cycle error.
+        let mut missing_dep = Map::new();
+        missing_dep.insert(
+            "a".into(),
+            json!({"sources": [{"kind": "fact", "id": "nonexistent"}]}),
+        );
+        assert_eq!(
+            assert_acyclic(&missing_dep),
+            Err("Working fact dependency is unavailable".to_owned())
+        );
+
+        // Diamond DAG is acyclic and accepted.
+        let mut diamond = Map::new();
+        diamond.insert("root".into(), json!({"sources": []}));
+        diamond.insert(
+            "left".into(),
+            json!({"sources": [{"kind": "fact", "id": "root"}]}),
+        );
+        diamond.insert(
+            "right".into(),
+            json!({"sources": [{"kind": "fact", "id": "root"}]}),
+        );
+        diamond.insert(
+            "tip".into(),
+            json!({"sources": [
+                {"kind": "fact", "id": "left"},
+                {"kind": "fact", "id": "right"}
+            ]}),
+        );
+        assert_eq!(assert_acyclic(&diamond), Ok(()));
     }
 
     #[test]
@@ -405,5 +579,182 @@ mod tests {
         let d2 = canonical_digest(&json!({"a": 2, "b": 1}));
         assert_eq!(d1, d2);
         assert_eq!(d1.len(), 64);
+        assert!(d1
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(d1, canonical_digest(&json!({"a": 1, "b": 2})));
+    }
+
+    #[test]
+    fn consumer_state_machine_tracks_prepare_confirm_uncertain_and_revalidation() {
+        // Validate consumer reference edge cases.
+        assert_eq!(
+            validate_consumer_references(&json!([]), 10),
+            Err("Invalid working fact dependency population".to_owned())
+        );
+        assert_eq!(
+            validate_consumer_references(&json!([{"id": "f1", "revision": true}]), 10),
+            Err("Invalid working fact dependency identity".to_owned())
+        );
+        assert_eq!(
+            validate_consumer_references(&json!([{"id": "f1", "revision": 0}]), 10),
+            Err("Invalid working fact dependency identity".to_owned())
+        );
+        assert_eq!(
+            validate_consumer_references(
+                &json!([{"id": "f1", "revision": 1}, {"id": "f1", "revision": 2}]),
+                10,
+            ),
+            Err("Invalid working fact dependency identity".to_owned())
+        );
+
+        let refs_v1 =
+            validate_consumer_references(&json!([{"id": "f1", "revision": 1}]), 10).unwrap();
+        let prep1 = prepare_consumer_state(None, 0, "task-1", "turn-1", "att-1", &refs_v1, 2, 1000)
+            .unwrap();
+        assert_eq!(prep1["changed"], true);
+        let doc1 = prep1["document"].as_object().unwrap();
+
+        // Changing execution identity on an existing consumer document is a conflict.
+        assert_eq!(
+            prepare_consumer_state(
+                Some(doc1),
+                1,
+                "task-1",
+                "turn-2",
+                "att-1",
+                &refs_v1,
+                2,
+                1001,
+            ),
+            Err((
+                "conflict",
+                "Working fact consumer execution identity changed".to_owned(),
+            ))
+        );
+
+        // Confirming before preparation or with mismatched references is rejected.
+        let refs_v2 =
+            validate_consumer_references(&json!([{"id": "f1", "revision": 2}]), 10).unwrap();
+        assert_eq!(
+            confirm_consumer_state(Some(doc1), 1, &refs_v2, 1002),
+            Err("Working fact consumption was not prepared".to_owned())
+        );
+
+        // Confirming exact prepared references clears pending and records digest; repeat is idempotent.
+        let conf1 = confirm_consumer_state(Some(doc1), 1, &refs_v1, 1002).unwrap();
+        assert_eq!(conf1["changed"], true);
+        let doc_conf = conf1["document"].as_object().unwrap();
+        let conf_again = confirm_consumer_state(Some(doc_conf), 2, &refs_v1, 1003).unwrap();
+        assert_eq!(conf_again["changed"], false);
+
+        // Preparing a second set while another is pending marks the old pending set as uncertain.
+        let prep_unconfirmed = prepare_consumer_state(
+            Some(doc1),
+            1,
+            "task-1",
+            "turn-1",
+            "att-1",
+            &refs_v2,
+            2,
+            1004,
+        )
+        .unwrap();
+        let doc_uncertain = prep_unconfirmed["document"].as_object().unwrap();
+        let mut current_facts = HashMap::new();
+        current_facts.insert(
+            "f1".to_owned(),
+            json!({"id": "f1", "revision": 2, "status": "observed"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let projection = project_consumer_dependencies(doc_uncertain, &current_facts);
+        assert_eq!(projection["consumptionUncertain"], true);
+        assert_eq!(projection["requiresRevalidation"], true);
+        assert_eq!(projection["dependencies"][0]["status"], "changed");
+
+        // Capacity enforcement rejects adding a 3rd fact when max_facts == 2.
+        let overflow_refs = validate_consumer_references(
+            &json!([
+                {"id": "f2", "revision": 1},
+                {"id": "f3", "revision": 1}
+            ]),
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            prepare_consumer_state(
+                Some(doc_conf),
+                2,
+                "task-1",
+                "turn-1",
+                "att-1",
+                &overflow_refs,
+                2,
+                1005,
+            ),
+            Err((
+                "value",
+                "Working fact consumer capacity reached; existing evidence was preserved"
+                    .to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn prune_seals_retains_only_referenced_source_digests() {
+        let kept_src = json!({"kind": "file", "id": "f1", "path": "a.rs"});
+        let dropped_src = json!({"kind": "file", "id": "f2", "path": "b.rs"});
+        let kept_key = canonical_digest(&kept_src);
+        let dropped_key = canonical_digest(&dropped_src);
+
+        let mut doc = json!({
+            "facts": {
+                "fact-1": {"sources": [kept_src]}
+            },
+            "_fileSeals": {
+                kept_key.clone(): {"sha": "111"},
+                dropped_key.clone(): {"sha": "222"}
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        prune_seals(&mut doc, "file", "_fileSeals");
+        let seals = doc["_fileSeals"].as_object().unwrap();
+        assert!(seals.contains_key(&kept_key));
+        assert!(!seals.contains_key(&dropped_key));
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+
+    #[test]
+    fn graph_reads_report_missing_sources_and_propagate_their_state() {
+        let facts = json!({
+            "dependent":{"id":"dependent","revision":1,"active":true,"kind":"derived",
+                "sources":[{"kind":"fact","id":"intermediate","version":1}]},
+            "intermediate":{"id":"intermediate","revision":1,"active":true,"kind":"observation",
+                "sources":[{"kind":"fact","id":"missing","version":1}]},
+            "independent":{"id":"independent","revision":1,"active":true,"kind":"owner_assertion",
+                "sources":[]},
+        });
+        let facts = facts.as_object().unwrap();
+        assert_eq!(
+            assert_acyclic(facts),
+            Err("Working fact dependency is unavailable".to_owned())
+        );
+        let rows = project_graph(facts, |_| panic!("No external source expected")).unwrap();
+        let row = |id| rows.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row("intermediate")["status"], "unavailable");
+        assert_eq!(
+            row("intermediate")["reasons"],
+            json!(["dependency_unavailable"])
+        );
+        assert_eq!(row("dependent")["status"], "unavailable");
+        assert_eq!(row("independent")["status"], "owner_asserted");
     }
 }

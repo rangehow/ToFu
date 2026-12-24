@@ -2056,3 +2056,140 @@ fn epochs_reclaim_overflowed_garbage_and_keep_overflowed_live_blocks() {
     }
     assert_live_value(&database, &key, b"live-value");
 }
+
+#[test]
+fn idle_gc_driver_sleeps_until_deadline_and_wakes_immediately_on_expedite() {
+    let (_vfs, database) = authority();
+    let mut collector =
+        OnlineGarbageCollector::with_min_epoch_interval(test_budget(), Duration::from_millis(10));
+    collector.defer_first_epoch(Duration::from_secs(3600));
+    let handle = collector.handle();
+    let driver =
+        OnlineGarbageCollectionDriver::start_with_collector(&database, collector, false).unwrap();
+    // Stays idle during long boot grace without running an epoch.
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(driver.observer().metrics().epochs_completed, 0);
+    // Expedite doorbell unparks the sleeping driver immediately instead of waiting for any poll.
+    let signaled = Instant::now();
+    handle.request_expedited_epoch();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while driver.observer().metrics().epochs_completed == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "GC driver did not wake on expedite doorbell"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let elapsed = signaled.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expedited GC wake + epoch took unexpectedly long: {elapsed:?}"
+    );
+    driver.stop_and_join().unwrap();
+}
+
+#[test]
+fn foreground_yield_ignores_uncontended_acquisition_timing() {
+    let admission = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let mut signal = ForegroundYield::new(Some(Arc::clone(&admission)));
+    for _ in 0..1000 {
+        let permit = match admission
+            .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
+            .unwrap()
+        {
+            crate::authority_admission::Admission::Entered(permit) => permit,
+            _ => panic!("uncontended admission must enter immediately"),
+        };
+        // Zero-contention foreground acquisitions commonly run under timing
+        // wrappers (legacy `ForegroundWait`); those timings must not count.
+        let _timing = crate::fsync_stats::ForegroundWait::start();
+        drop(_timing);
+        drop(permit);
+    }
+    assert_eq!(admission.foreground_wait_nanos(), 0);
+    assert!(
+        !signal.pressure(),
+        "uncontended foreground traffic must not make the collector yield"
+    );
+}
+
+#[test]
+fn foreground_yield_follows_only_its_own_authority_contended_wait() {
+    let observed = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let other = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let mut signal = ForegroundYield::new(Some(Arc::clone(&observed)));
+    other.note_contended_foreground_wait(Duration::from_millis(5));
+    assert!(
+        !signal.pressure(),
+        "another authority's contention must not trigger this collector yield"
+    );
+    observed.note_contended_foreground_wait(Duration::from_millis(5));
+    assert!(
+        signal.pressure(),
+        "this authority's contested wait must make the collector yield"
+    );
+    assert!(
+        !signal.pressure(),
+        "one recorded wait is consumed by one boundary observation"
+    );
+}
+
+#[test]
+fn foreground_yield_observes_authority_admission_waiters() {
+    let admission = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let mut signal = ForegroundYield::new(Some(Arc::clone(&admission)));
+    let holder = match admission
+        .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
+        .unwrap()
+    {
+        crate::authority_admission::Admission::Entered(permit) => permit,
+        _ => panic!("uncontended holder must enter"),
+    };
+    assert!(
+        !signal.pressure(),
+        "a lone uncontended holder is not a queued foreground waiter"
+    );
+    let waiter = admission.queue_waiter_for_test();
+    assert!(signal.pressure());
+    drop(waiter);
+    drop(holder);
+}
+
+#[test]
+fn genuine_fifo_queueing_records_contended_wait_and_yields() {
+    let admission = Arc::new(crate::authority_admission::AuthorityAdmission::default());
+    let mut signal = ForegroundYield::new(Some(Arc::clone(&admission)));
+    let first = match admission
+        .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
+        .unwrap()
+    {
+        crate::authority_admission::Admission::Entered(permit) => permit,
+        _ => panic!("first uncontended holder must enter"),
+    };
+    let wait_admission = Arc::clone(&admission);
+    let queued = std::thread::spawn(move || {
+        let permit = match wait_admission
+            .acquire(Instant::now() + Duration::from_secs(1), &mut || true)
+            .unwrap()
+        {
+            crate::authority_admission::Admission::Entered(permit) => permit,
+            _ => panic!("queued waiter must enter once released"),
+        };
+        drop(permit);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !admission.has_waiters() {
+        assert!(Instant::now() < deadline, "foreground waiter never queued");
+        std::thread::yield_now();
+    }
+    assert!(
+        signal.pressure(),
+        "a genuinely queued foreground waiter must make the collector yield"
+    );
+    drop(first);
+    queued.join().unwrap();
+    assert!(
+        admission.foreground_wait_nanos() > 0,
+        "queueing behind a claimant must record its contended wait"
+    );
+}

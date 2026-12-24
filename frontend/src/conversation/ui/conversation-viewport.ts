@@ -2,6 +2,7 @@
  * Lifecycle-owned scroll follow/suspend and visible block anchoring. Receives
  * viewport and layout scheduling ports; no transport or rendering.
  */
+import { isHiddenByWorldWorkspace } from '../../core/world-visibility';
 import { scheduleAnimationFrame } from './animation-frame-scheduler';
 import type {
   ScrollAnchorPort,
@@ -30,6 +31,8 @@ function writeTopInstantly(viewport: HTMLElement, top: number): void {
   }
 }
 
+export { isHiddenByWorldWorkspace };
+
 /**
  * Own the user's follow/suspend latch and scoped block anchor for one scroll
  * viewport. Durable Turns remain in the store; only DOM geometry lives here.
@@ -46,25 +49,32 @@ export function createConversationViewportPort(
     queueMicrotask(() => { if (!cancelled) callback(); });
     return () => { cancelled = true; };
   });
+  const initiallyHidden = isHiddenByWorldWorkspace(viewport);
   let following = true;
-  let lastScrollTop = viewport.scrollTop;
-  let lastClientHeight = viewport.clientHeight;
+  let lastScrollTop = initiallyHidden ? 0 : viewport.scrollTop;
+  let lastClientHeight = initiallyHidden ? 0 : viewport.clientHeight;
   let touchY: number | null = null;
   let cancelScheduled: (() => void) | null = null;
+  let scheduledKind: 'follow' | 'turn' | null = null;
   let disposed = false;
   let layoutEpoch = 0;
+  let needsResizePin = false;
 
+  const nearBottomAt = (top: number, height: number, distance = threshold): boolean => (
+    viewport.scrollHeight - top - height <= distance
+  );
   const nearBottom = (distance = threshold): boolean => (
-    viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= distance
+    nearBottomAt(viewport.scrollTop, viewport.clientHeight, distance)
   );
   const cancelLayout = (): void => {
     layoutEpoch += 1;
     const cancel = cancelScheduled;
     cancelScheduled = null;
+    scheduledKind = null;
     try { cancel?.(); }
     catch (error) { console.warn('[ConversationViewport] layout cancellation failed', error); }
   };
-  const suspendFollow = (): void => { following = false; cancelLayout(); };
+  const suspendFollow = (): void => { following = false; needsResizePin = false; cancelLayout(); };
   const onWheel = (event: WheelEvent): void => {
     /* The context card scrolls itself and stays pinned beside the reading, so
      * a wheel over it is no intent to leave the transcript's end. Once the
@@ -97,11 +107,14 @@ export function createConversationViewportPort(
      * at the physical bottom, which no upward reader movement does, unless the
      * pane also shrank in that layout (chrome above it grew): then the observed
      * pane height changed, which no reader movement does either. */
-    const paneResized = viewport.clientHeight !== lastClientHeight;
-    lastClientHeight = viewport.clientHeight;
-    if (delta < -0.5 && !(following && (nearBottom(1) || paneResized))) suspendFollow();
-    else if (delta > 0.5 && nearBottom()
+    const currentHeight = viewport.clientHeight;
+    const paneResized = currentHeight !== lastClientHeight;
+    lastClientHeight = currentHeight;
+    const nearOne = delta < -0.5 && following ? nearBottomAt(nextTop, currentHeight, 1) : false;
+    if (delta < -0.5 && !(following && (nearOne || paneResized))) suspendFollow();
+    else if (delta > 0.5 && nearBottomAt(nextTop, currentHeight)
       && (options.canFollowLatest?.() ?? true)) following = true;
+    else if (delta < -0.5 && following && paneResized && !nearOne) needsResizePin = true;
     lastScrollTop = nextTop;
   };
   const onKeyDown = (event: KeyboardEvent): void => {
@@ -118,16 +131,28 @@ export function createConversationViewportPort(
   viewport.addEventListener('scroll', onScroll, { passive: true });
   viewport.addEventListener('keydown', onKeyDown);
 
-  const writeBottom = (): void => {
+  const writeBottom = (knownClientHeight?: number): void => {
     if (disposed || !following) return;
-    const target = viewport.scrollHeight;
-    const maxTop = Math.max(0, target - viewport.clientHeight);
-    if (Math.abs(viewport.scrollTop - maxTop) <= 0.5) {
-      lastScrollTop = viewport.scrollTop;
+    if (isHiddenByWorldWorkspace(viewport)) {
+      needsResizePin = true;
       return;
     }
-    writeTopInstantly(viewport, target);
-    lastScrollTop = viewport.scrollTop;
+    needsResizePin = false;
+    const scrollHeight = viewport.scrollHeight;
+    const clientHeight = typeof knownClientHeight === 'number'
+      && Number.isFinite(knownClientHeight) && knownClientHeight >= 0
+      ? knownClientHeight
+      : (lastClientHeight = viewport.clientHeight);
+    const maxTop = Math.max(0, scrollHeight - clientHeight);
+    const currentTop = viewport.scrollTop;
+    if (Math.abs(currentTop - maxTop) <= 0.5) {
+      lastScrollTop = currentTop;
+      return;
+    }
+    writeTopInstantly(viewport, maxTop);
+    // Record maxTop directly instead of reading viewport.scrollTop right after
+    // writing, which forces a synchronous layout flush on content-visibility turns.
+    lastScrollTop = maxTop;
   };
   /* Chrome around the pane (a composer notice rendered after the commit, the
    * project strip above it, the window) resizes it without a Surface write.
@@ -135,34 +160,64 @@ export function createConversationViewportPort(
    * re-pinned in the frame that first shows the new geometry; the next-frame
    * correction painted one frame with the tail clipped. Pinning here also
    * records the offset a growing pane clamps, which is not reader intent. */
+  const pinOnResize = (height: number): void => {
+    if (!following || !(options.canFollowLatest?.() ?? true)) return;
+    writeBottom(height);
+    if (!needsResizePin && cancelScheduled && scheduledKind === 'follow') cancelLayout();
+  };
   const Resize = viewport.ownerDocument.defaultView?.ResizeObserver;
   const paneResize = Resize ? new Resize((entries) => {
-    const observed = entries?.[0]?.contentRect?.height;
-    lastClientHeight = typeof observed === 'number' && Number.isFinite(observed) && observed > 0
-      ? observed : viewport.clientHeight;
-    if (following && (options.canFollowLatest?.() ?? true)) writeBottom();
+    if (disposed) return;
+    if (entries && entries.length > 0) {
+      const rawHeight = entries[0]?.contentRect?.height;
+      if (typeof rawHeight === 'number' && Number.isFinite(rawHeight)) {
+        const prevHeight = lastClientHeight;
+        if (rawHeight <= 0) {
+          lastClientHeight = 0;
+          needsResizePin = false;
+          return;
+        }
+        lastClientHeight = rawHeight;
+        if (rawHeight === prevHeight && !needsResizePin) return;
+        needsResizePin = false;
+        pinOnResize(rawHeight);
+        return;
+      }
+    }
+    const measured = viewport.clientHeight;
+    lastClientHeight = measured;
+    pinOnResize(measured);
   }) : null;
   paneResize?.observe(viewport);
-  const followLatest = (force = true): void => {
+  const followLatest = (force = true, defer = false): void => {
     if (disposed || (!force && (!following || !(options.canFollowLatest?.() ?? true)))) return;
     if (!following) cancelLayout();
     following = true;
-    writeBottom();
+    // Streaming tail follow (force = false) and deferred reset follow (defer = true)
+    // run directly after DOM writes in commitLatest; reading scrollHeight/clientHeight
+    // synchronously there forces a layout reflow. Defer to the single post-layout
+    // frame (and pre-paint paneResize), preserving immediate pinning when forced without defer.
+    if (force && !defer) writeBottom();
     // One deferred layout write per frame, regardless of stream burst size.
     if (cancelScheduled) return;
     const epoch = ++layoutEpoch;
     const cancel = scheduleAfterLayout(() => {
       if (disposed || epoch !== layoutEpoch) return;
       cancelScheduled = null;
+      scheduledKind = null;
       layoutEpoch += 1;
       writeBottom();
     });
-    if (epoch === layoutEpoch) cancelScheduled = cancel;
+    if (epoch === layoutEpoch) {
+      cancelScheduled = cancel;
+      scheduledKind = 'follow';
+    }
   };
 
   return {
     get following() { return following; },
     isNearBottom: nearBottom,
+    cachedClientHeight: () => (lastClientHeight > 0 ? lastClientHeight : null),
     scrollToTurn(root, turnId, onScroll, target) {
       if (disposed || !viewport.contains(root)) return false;
       const findTurn = (): HTMLElement | undefined => {
@@ -206,10 +261,15 @@ export function createConversationViewportPort(
         if (!target || !viewport.contains(root)) return;
         // Exact navigation must not race instant anchor corrections with a
         // native smooth animator. Only this viewport moves, never the page.
-        const nextTop = viewport.scrollTop + target.getBoundingClientRect().top
+        const rawTop = viewport.scrollTop + target.getBoundingClientRect().top
           - viewport.getBoundingClientRect().top - viewport.clientTop;
-        writeTopInstantly(viewport, nextTop);
-        lastScrollTop = viewport.scrollTop;
+        const scrollHeight = viewport.scrollHeight;
+        const clientHeight = (lastClientHeight = viewport.clientHeight);
+        const targetTop = Math.max(0, Math.min(rawTop, Math.max(0, scrollHeight - clientHeight)));
+        writeTopInstantly(viewport, targetTop);
+        // Record targetTop directly instead of reading viewport.scrollTop right after
+        // writing, which forces a synchronous layout flush on content-visibility turns.
+        lastScrollTop = targetTop;
         onScroll?.();
       };
       align();
@@ -220,17 +280,21 @@ export function createConversationViewportPort(
       const cancel = scheduleAfterLayout(() => {
         if (disposed || epoch !== layoutEpoch) return;
         cancelScheduled = null;
+        scheduledKind = null;
         layoutEpoch += 1;
         align();
       });
-      if (epoch === layoutEpoch) cancelScheduled = cancel;
+      if (epoch === layoutEpoch) {
+        cancelScheduled = cancel;
+        scheduledKind = 'turn';
+      }
       return true;
     },
     capture(root) {
       /* While following the tail, restore() always re-pins to the bottom and
        * never reads the anchor, so the visible-content geometry scan is skipped for
        * the common streaming case. */
-      if (following) return { following: true, scrollTop: viewport.scrollTop };
+      if (following) return { following: true, scrollTop: lastScrollTop };
       const viewportTop = viewport.getBoundingClientRect().top;
       let anchor: HTMLElement | undefined;
       let anchorBounds: DOMRect | undefined;
@@ -302,15 +366,30 @@ export function createConversationViewportPort(
       // this leaf by a few pixels, and any write here (even a no-op) cancels
       // in-flight smooth or momentum scrolling. Correct fully only where the
       // browser could not anchor: scroll offset 0, opted out or unsupported.
-      const nativelyAnchored = Math.abs(viewport.scrollTop - snapshot.scrollTop) > 0.5;
-      const tolerance = nativelyAnchored ? viewport.clientHeight / 2 : 0.5;
+      const currentTop = viewport.scrollTop;
+      const nativelyAnchored = Math.abs(currentTop - snapshot.scrollTop) > 0.5;
+      const readClientHeight = (): number => (
+        lastClientHeight > 0 ? lastClientHeight : (lastClientHeight = viewport.clientHeight)
+      );
+      let cachedHeight: number | undefined;
+      const tolerance = nativelyAnchored ? (cachedHeight = readClientHeight()) / 2 : 0.5;
       if (Math.abs(correction) > tolerance) {
-        writeTopInstantly(viewport, viewport.scrollTop + correction);
+        const scrollHeight = viewport.scrollHeight;
+        const clientHeight = cachedHeight ?? readClientHeight();
+        const targetTop = Math.max(
+          0,
+          Math.min(currentTop + correction, Math.max(0, scrollHeight - clientHeight)),
+        );
+        writeTopInstantly(viewport, targetTop);
+        // Record targetTop directly instead of reading viewport.scrollTop right after
+        // writing, which forces a synchronous layout flush on content-visibility turns.
+        lastScrollTop = targetTop;
+      } else {
+        lastScrollTop = currentTop;
       }
-      lastScrollTop = viewport.scrollTop;
     },
     suspendFollow,
-    followLatest(_root, intent) { followLatest(intent?.force !== false); },
+    followLatest(_root, intent) { followLatest(intent?.force !== false, intent?.defer === true); },
     dispose() {
       if (disposed) return;
       disposed = true;

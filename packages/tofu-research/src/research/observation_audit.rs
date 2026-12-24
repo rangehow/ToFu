@@ -1,5 +1,5 @@
 //! Deterministic consistency checks over reported scientific observations
-//! (ports `lib/research/observation_audit.py` and `lib/research/measurements.py`).
+//! (ports `packages/tofu-research/src/research` and `packages/tofu-research/src/research`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -8,8 +8,9 @@ use crate::json_util::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
-pub const AUDIT_VERSION: i64 = 7;
+pub const AUDIT_VERSION: i64 = 10;
 pub const FORMAT: &str = "tofu.scientific-observations/v1";
 pub const IDENTIFIED_FORMAT: &str = "tofu.scientific-observations/v2";
 pub const CHECKS: [&str; 4] = [
@@ -30,16 +31,40 @@ pub fn normalize_observation_format(value: &Value) -> ResearchResult<String> {
     Ok(IDENTIFIED_FORMAT.to_string())
 }
 
+// All signed and unsigned JSON integers, and their differences, fit in i128.
+fn integer(v: &Value) -> Option<i128> {
+    v.as_i64()
+        .map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
+}
+
+fn exact_float(i: i128) -> Option<f64> {
+    let f = i as f64;
+    (f as i128 == i).then_some(f)
+}
+
 fn value_as_finite_f64(v: &Value) -> Option<f64> {
-    if !is_finite_number(v) {
-        return None;
+    match integer(v) {
+        Some(i) => exact_float(i),
+        None => v.as_f64().filter(|f| f.is_finite()),
     }
-    let f = v.as_f64()?;
-    if f.is_finite() {
-        Some(f)
-    } else {
-        None
-    }
+}
+
+fn positive_budget(v: &Value) -> bool {
+    v.as_f64().is_some_and(|f| f.is_finite() && f > 0.0)
+}
+
+fn budgets_match(left: Option<&Value>, right: Option<&Value>) -> bool {
+    let (Some(a), Some(b)) = (left, right) else {
+        return false;
+    };
+    // Preserve equal large integers. Mixed forms such as 10 and 10.0 are
+    // equivalent only when neither operand loses precision in the comparison.
+    positive_budget(a)
+        && (a == b
+            || value_as_finite_f64(a)
+                .zip(value_as_finite_f64(b))
+                .is_some_and(|(x, y)| x == y))
 }
 
 pub fn normalize_decision_rule(rule: &Value) -> ResearchResult<Value> {
@@ -135,11 +160,7 @@ pub fn normalize_measurement_scope(scope: &Value) -> ResearchResult<Value> {
             "Invalid frozen scientific measurement scope",
         ));
     }
-    let budget = obj
-        .get("budget")
-        .and_then(value_as_finite_f64)
-        .ok_or_else(|| ResearchError::value_error("Invalid frozen scientific measurement scope"))?;
-    if budget <= 0.0 {
+    if !obj.get("budget").is_some_and(positive_budget) {
         return Err(ResearchError::value_error(
             "Invalid frozen scientific measurement scope",
         ));
@@ -326,25 +347,19 @@ pub fn paired_statistics(
             "paired statistics require equally sized finite sample lists",
         ));
     }
-    let mut m_floats = Vec::with_capacity(n);
-    let mut b_floats = Vec::with_capacity(n);
-    for (m, b) in method_values.iter().zip(baseline_values.iter()) {
-        let Some(mf) = value_as_finite_f64(m) else {
-            return Err(ResearchError::value_error(
-                "paired statistics require equally sized finite sample lists",
-            ));
-        };
-        let Some(bf) = value_as_finite_f64(b) else {
-            return Err(ResearchError::value_error(
-                "paired statistics require equally sized finite sample lists",
-            ));
-        };
-        m_floats.push(mf);
-        b_floats.push(bf);
-    }
     let mut diffs = Vec::with_capacity(n);
-    for (&m, &b) in m_floats.iter().zip(b_floats.iter()) {
-        let d = m - b;
+    for (m, b) in method_values.iter().zip(baseline_values.iter()) {
+        let d = match (integer(m), integer(b)) {
+            (Some(x), Some(y)) => exact_float(x - y),
+            _ => value_as_finite_f64(m)
+                .zip(value_as_finite_f64(b))
+                .map(|(x, y)| x - y),
+        }
+        .ok_or_else(|| {
+            ResearchError::value_error(
+                "paired statistics require equally sized finite sample lists",
+            )
+        })?;
         if !d.is_finite() {
             return Err(ResearchError::value_error(
                 "paired differences must be finite",
@@ -430,12 +445,15 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
     else {
         return checks;
     };
-    let Some(evidence) = payload_obj
-        .get("scientific_observations")
-        .and_then(Value::as_object)
-    else {
+    let Some(observation) = payload_obj.get("scientific_observations") else {
         return checks;
     };
+    let Some(evidence) = observation.as_object() else {
+        return checks;
+    };
+    if !observation_fields_valid(observation) {
+        return checks;
+    }
     let fmt = evidence.get("format").and_then(Value::as_str).unwrap_or("");
     if fmt != FORMAT && fmt != IDENTIFIED_FORMAT {
         return checks;
@@ -455,7 +473,6 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
         .and_then(|c| c.get("baseline"))
         .and_then(Value::as_object);
 
-    let mut context_valid = method.is_some() && baseline.is_some();
     let proto_dataset = protocol_obj
         .get("dataset")
         .and_then(Value::as_str)
@@ -469,9 +486,9 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    if context_valid {
-        let m = method.unwrap();
-        let b = baseline.unwrap();
+    let mut validation_split = false;
+    let mut baseline_fairness = false;
+    if let (Some(m), Some(b)) = (method, baseline) {
         let check_ctx = |ctx: &Map<String, Value>| -> bool {
             ctx.get("dataset").and_then(Value::as_str) == Some(proto_dataset)
                 && ctx.get("metric").and_then(Value::as_str) == Some(proto_metric)
@@ -482,64 +499,45 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
                     .unwrap_or(false)
                 && ctx.get("evaluation_partition").and_then(Value::as_str) == Some("test")
         };
-        context_valid = !proto_dataset.is_empty()
-            && !proto_metric.is_empty()
-            && !proto_baseline.is_empty()
-            && check_ctx(m)
-            && check_ctx(b);
-    }
-    if context_valid {
-        let m = method.unwrap();
-        let b = baseline.unwrap();
         let check_sys_digest = |ctx: &Map<String, Value>| -> bool {
             match ctx.get("system_digest") {
                 None => true,
                 Some(v) => v.as_str().map(is_hex64).unwrap_or(false),
             }
         };
-        context_valid = check_sys_digest(m) && check_sys_digest(b);
-    }
-    if context_valid {
-        let m = method.unwrap();
-        let b = baseline.unwrap();
         let non_empty_sys = |ctx: &Map<String, Value>| -> bool {
             ctx.get("system")
                 .and_then(Value::as_str)
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
         };
-        context_valid = b.get("system").and_then(Value::as_str) == Some(proto_baseline)
+        let context_valid = !proto_dataset.is_empty()
+            && !proto_metric.is_empty()
+            && !proto_baseline.is_empty()
+            && check_ctx(m)
+            && check_ctx(b)
+            && check_sys_digest(m)
+            && check_sys_digest(b)
+            && b.get("system").and_then(Value::as_str) == Some(proto_baseline)
             && non_empty_sys(m)
             && non_empty_sys(b);
-    }
 
-    let mut validation_split = false;
-    let mut baseline_fairness = false;
-    if context_valid {
-        let m = method.unwrap();
-        let b = baseline.unwrap();
-        let p_dig = partition_digest(partitions);
-        validation_split = p_valid
-            && m.get("split_digest").and_then(Value::as_str) == Some(p_dig.as_str())
-            && b.get("split_digest").and_then(Value::as_str) == Some(p_dig.as_str());
-        let unit = m.get("budget_unit").and_then(Value::as_str);
-        let m_budget = m.get("budget").and_then(value_as_finite_f64);
-        let b_budget = b.get("budget").and_then(value_as_finite_f64);
-        baseline_fairness = unit.map(|u| !u.trim().is_empty()).unwrap_or(false)
-            && m.get("dataset_digest") == b.get("dataset_digest")
-            && m.get("split_digest") == b.get("split_digest")
-            && validation_split
-            && b.get("budget_unit").and_then(Value::as_str) == unit
-            && m_budget.map(|v| v > 0.0).unwrap_or(false)
-            && b_budget.map(|v| v > 0.0).unwrap_or(false)
-            && m_budget == b_budget;
-    }
-    if let Some(raw_scope) = protocol_obj.get("measurement_scope") {
-        match normalize_measurement_scope(raw_scope) {
-            Ok(scope) => {
-                if context_valid {
-                    let m = method.unwrap();
-                    let b = baseline.unwrap();
+        if context_valid {
+            let p_dig = partition_digest(partitions);
+            validation_split = p_valid
+                && m.get("split_digest").and_then(Value::as_str) == Some(p_dig.as_str())
+                && b.get("split_digest").and_then(Value::as_str) == Some(p_dig.as_str());
+            let unit = m.get("budget_unit").and_then(Value::as_str);
+            baseline_fairness = unit.map(|u| !u.trim().is_empty()).unwrap_or(false)
+                && m.get("dataset_digest") == b.get("dataset_digest")
+                && m.get("split_digest") == b.get("split_digest")
+                && validation_split
+                && b.get("budget_unit").and_then(Value::as_str) == unit
+                && budgets_match(m.get("budget"), b.get("budget"));
+        }
+        if let Some(raw_scope) = protocol_obj.get("measurement_scope") {
+            match normalize_measurement_scope(raw_scope) {
+                Ok(scope) if context_valid => {
                     let s_ds = scope.get("dataset_digest");
                     let s_sp = scope.get("split_digest");
                     validation_split &= m.get("dataset_digest") == s_ds
@@ -547,25 +545,20 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
                         && m.get("split_digest") == s_sp
                         && b.get("split_digest") == s_sp;
                     let s_unit = scope.get("budget_unit");
-                    let s_budget = scope.get("budget").and_then(value_as_finite_f64);
                     baseline_fairness &= validation_split
                         && m.get("budget_unit") == s_unit
                         && b.get("budget_unit") == s_unit
-                        && m.get("budget").and_then(value_as_finite_f64) == s_budget
-                        && b.get("budget").and_then(value_as_finite_f64) == s_budget;
+                        && budgets_match(m.get("budget"), scope.get("budget"));
                     if scope.get("candidate_digest").is_some() {
                         baseline_fairness &= m.get("system_digest")
                             == scope.get("candidate_digest")
                             && b.get("system_digest") == scope.get("baseline_digest");
                     }
-                } else {
+                }
+                _ => {
                     validation_split = false;
                     baseline_fairness = false;
                 }
-            }
-            Err(_) => {
-                validation_split = false;
-                baseline_fairness = false;
             }
         }
     }
@@ -622,36 +615,35 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
     }
 
     let (aligned_m, aligned_b): (Vec<Value>, Vec<Value>) = if fmt == IDENTIFIED_FORMAT {
-        let mut aligned = Vec::with_capacity(2);
-        for (field, vals) in [("method_seeds", m_vals), ("baseline_seeds", b_vals)] {
-            let Some(id_arr) = samples.get(field).and_then(Value::as_array) else {
-                checks.insert("seeds".into(), Value::Bool(false));
-                return checks;
-            };
+        let align_for = |field: &str, vals: &[Value]| -> Option<Vec<Value>> {
+            let id_arr = samples.get(field).and_then(Value::as_array)?;
             if id_arr.len() != vals.len() {
-                checks.insert("seeds".into(), Value::Bool(false));
-                return checks;
+                return None;
             }
             let mut by_seed: HashMap<i64, Value> = HashMap::with_capacity(vals.len());
             for (id_val, val) in id_arr.iter().zip(vals.iter()) {
-                let Some(s) = as_exact_i64(id_val) else {
-                    checks.insert("seeds".into(), Value::Bool(false));
-                    return checks;
-                };
+                let s = as_exact_i64(id_val)?;
                 if by_seed.insert(s, val.clone()).is_some() {
-                    checks.insert("seeds".into(), Value::Bool(false));
-                    return checks;
+                    return None;
                 }
             }
             if by_seed.len() != seed_set.len() || !seed_set.iter().all(|s| by_seed.contains_key(s))
             {
-                checks.insert("seeds".into(), Value::Bool(false));
-                return checks;
+                return None;
             }
-            aligned.push(seeds.iter().map(|s| by_seed[s].clone()).collect());
-        }
-        let mut it = aligned.into_iter();
-        (it.next().unwrap(), it.next().unwrap())
+            seeds
+                .iter()
+                .map(|s| by_seed.get(s).cloned())
+                .collect::<Option<Vec<Value>>>()
+        };
+        let (Some(am), Some(ab)) = (
+            align_for("method_seeds", m_vals),
+            align_for("baseline_seeds", b_vals),
+        ) else {
+            checks.insert("seeds".into(), Value::Bool(false));
+            return checks;
+        };
+        (am, ab)
     } else if samples.contains_key("method_seeds") || samples.contains_key("baseline_seeds") {
         checks.insert("seeds".into(), Value::Bool(false));
         return checks;
@@ -806,161 +798,35 @@ pub fn observation_contract(
     Ok(contract)
 }
 
-/// Pure-Rust schema validation for `scientificObservations` matching `contracts/research_program_v1.schema.json`.
-fn validate_observation_schema(obs: &Value, protocol: &Value) -> bool {
-    let Some(obj) = obs.as_object() else {
-        return false;
-    };
-    let keys: HashSet<&str> = obj.keys().map(String::as_str).collect();
-    let expected: HashSet<&str> = ["format", "comparison", "partitions", "samples"]
-        .into_iter()
-        .collect();
-    if keys != expected {
-        return false;
-    }
-    let fmt = obj.get("format").and_then(Value::as_str).unwrap_or("");
-    if fmt != FORMAT && fmt != IDENTIFIED_FORMAT {
-        return false;
-    }
-    if let Some(req_fmt) = protocol.get("observation_format").and_then(Value::as_str) {
-        if fmt != req_fmt {
-            return false;
-        }
-    }
-    let Some(comp) = obj.get("comparison").and_then(Value::as_object) else {
-        return false;
-    };
-    if comp.len() != 2 || !comp.contains_key("method") || !comp.contains_key("baseline") {
-        return false;
-    }
-    let scope = protocol.get("measurement_scope").and_then(Value::as_object);
-    let require_sys_digest = scope
-        .map(|s| s.contains_key("candidate_digest") && s.contains_key("baseline_digest"))
-        .unwrap_or(false);
-    let allowed_ctx: HashSet<&str> = [
-        "dataset",
-        "dataset_digest",
-        "split_digest",
-        "metric",
-        "evaluation_partition",
-        "budget_unit",
-        "budget",
-        "system",
-        "system_digest",
-    ]
-    .into_iter()
-    .collect();
-    for (sys, gen_key) in [
-        ("method", "candidate_digest"),
-        ("baseline", "baseline_digest"),
-    ] {
-        let Some(c) = comp.get(sys).and_then(Value::as_object) else {
+/// Check the closed objects declared by the observation contract. Value types,
+/// array semantics and format-specific seed identities are checked by the audit.
+fn observation_fields_valid(observation: &Value) -> bool {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    let schema = SCHEMA.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!(
+            "../../../../contracts/research_program_v1.schema.json"
+        ))
+        .expect("Research program JSON schema")["$defs"]["scientificObservations"]
+            .take()
+    });
+    fn check(value: &Value, schema: &Value) -> bool {
+        let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+            return true;
+        };
+        let Some(fields) = value.as_object() else {
             return false;
         };
-        if !c.keys().all(|k| allowed_ctx.contains(k.as_str())) {
-            return false;
-        }
-        for req in [
-            "dataset",
-            "dataset_digest",
-            "split_digest",
-            "metric",
-            "evaluation_partition",
-            "budget_unit",
-            "budget",
-            "system",
-        ] {
-            if !c.contains_key(req) {
-                return false;
-            }
-        }
-        if c["dataset"].as_str().map(|s| s.is_empty()).unwrap_or(true)
-            || c["metric"].as_str().map(|s| s.is_empty()).unwrap_or(true)
-            || c["evaluation_partition"].as_str() != Some("test")
-            || !c["dataset_digest"].as_str().map(is_hex64).unwrap_or(false)
-            || !c["split_digest"].as_str().map(is_hex64).unwrap_or(false)
-            || c["budget_unit"]
-                .as_str()
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true)
-            || c["system"]
-                .as_str()
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true)
-            || !c["budget"]
-                .as_f64()
-                .map(|v| v.is_finite() && v > 0.0)
-                .unwrap_or(false)
-            || !is_finite_number(&c["budget"])
-        {
-            return false;
-        }
-        if let Some(sd) = c.get("system_digest") {
-            if !sd.as_str().map(is_hex64).unwrap_or(false) {
-                return false;
-            }
-        } else if require_sys_digest {
-            return false;
-        }
-        if let Some(sc) = scope {
-            for f in ["dataset_digest", "split_digest", "budget_unit"] {
-                if let Some(sv) = sc.get(f) {
-                    if c.get(f) != Some(sv) {
-                        return false;
-                    }
-                }
-            }
-            if let Some(sb) = sc.get("budget").and_then(value_as_finite_f64) {
-                if c.get("budget").and_then(value_as_finite_f64) != Some(sb) {
-                    return false;
-                }
-            }
-            if require_sys_digest && c.get("system_digest") != sc.get(gen_key) {
-                return false;
-            }
-        }
+        fields
+            .iter()
+            .all(|(key, member)| match properties.get(key) {
+                Some(child) => check(member, child),
+                None => schema.get("additionalProperties") != Some(&Value::Bool(false)),
+            })
     }
-    let Some(parts) = obj.get("partitions").and_then(Value::as_object) else {
-        return false;
-    };
-    let part_keys: HashSet<&str> = parts.keys().map(String::as_str).collect();
-    let expected_parts: HashSet<&str> = ["dataset_size", "train", "validation", "test"]
-        .into_iter()
-        .collect();
-    if part_keys != expected_parts || !partition_valid(&obj["partitions"]) {
-        return false;
-    }
-    let Some(samples) = obj.get("samples").and_then(Value::as_object) else {
-        return false;
-    };
-    let sample_keys: HashSet<&str> = samples.keys().map(String::as_str).collect();
-    let expected_samples: HashSet<&str> = if fmt == IDENTIFIED_FORMAT {
-        [
-            "seeds",
-            "method_values",
-            "baseline_values",
-            "mean_difference",
-            "standard_error",
-            "method_seeds",
-            "baseline_seeds",
-        ]
-        .into_iter()
-        .collect()
-    } else {
-        [
-            "seeds",
-            "method_values",
-            "baseline_values",
-            "mean_difference",
-            "standard_error",
-        ]
-        .into_iter()
-        .collect()
-    };
-    sample_keys == expected_samples
+    check(observation, schema)
 }
 
-/// Ports `lib/research/measurements.py::build_paired_observation`.
+/// Ports `packages/tofu-research/src/research`.
 pub fn build_paired_observation(
     protocol: &Value,
     comparison: &Value,
@@ -1064,7 +930,7 @@ pub fn build_paired_observation(
         "samples": Value::Object(samples),
     });
     let mut payload = Map::new();
-    payload.insert("scientific_observations".into(), obs.clone());
+    payload.insert("scientific_observations".into(), obs);
     if let Some(rule) = proto_obj.get("decision_rule") {
         // Validate decision_rule and observation_format constraints first
         let _ = normalize_decision_rule(rule)?;
@@ -1075,11 +941,6 @@ pub fn build_paired_observation(
     }
     if proto_obj.contains_key("observation_format") {
         normalize_observation_format(&proto_obj["observation_format"])?;
-    }
-    if !validate_observation_schema(&obs, protocol) {
-        return Err(ResearchError::value_error(
-            "measured observation violates its schema",
-        ));
     }
     let payload_val = Value::Object(payload);
     let checks = verify_observations(&payload_val, protocol);
@@ -1092,7 +953,100 @@ pub fn build_paired_observation(
 }
 
 #[cfg(test)]
+pub(crate) mod test_fixtures {
+    use super::*;
+
+    pub(crate) fn sample_protocol_and_observation(
+        method_vals: &[f64],
+        baseline_vals: &[f64],
+        evidence_ref: &str,
+    ) -> (Value, Value, Value) {
+        let partitions = json!({
+            "dataset_size": 100,
+            "train": [[0, 70]],
+            "validation": [[70, 85]],
+            "test": [[85, 100]],
+        });
+        let split_digest = partition_digest(&partitions);
+        let ds_digest = "a".repeat(64);
+        let seeds: Vec<i64> = (1..=(method_vals.len() as i64)).collect();
+        let protocol = json!({
+            "primary_metric": "accuracy",
+            "baseline": "BaselineNet",
+            "dataset": "heldout-bench-v1",
+            "falsifier": "Accuracy gain below 0.05 at 2*SE",
+            "random_seeds": seeds,
+            "decision_rule": {
+                "direction": "higher",
+                "minimum_effect": 0.05,
+                "uncertainty_multiplier": 2.0,
+            },
+            "measurement_scope": {
+                "dataset_digest": ds_digest,
+                "split_digest": split_digest,
+                "budget": 10.0,
+                "budget_unit": "gpu_hours",
+            },
+        });
+        let comparison = json!({
+            "method": {
+                "system": "ProposedNet",
+                "dataset": "heldout-bench-v1",
+                "metric": "accuracy",
+                "dataset_digest": ds_digest,
+                "split_digest": split_digest,
+                "evaluation_partition": "test",
+                "budget": 10.0,
+                "budget_unit": "gpu_hours",
+            },
+            "baseline": {
+                "system": "BaselineNet",
+                "dataset": "heldout-bench-v1",
+                "metric": "accuracy",
+                "dataset_digest": ds_digest,
+                "split_digest": split_digest,
+                "evaluation_partition": "test",
+                "budget": 10.0,
+                "budget_unit": "gpu_hours",
+            },
+        });
+        let m_samples: Value = seeds
+            .iter()
+            .zip(method_vals.iter())
+            .map(|(&s, &v)| json!({"seed": s, "value": v}))
+            .collect();
+        let b_samples: Value = seeds
+            .iter()
+            .zip(baseline_vals.iter())
+            .map(|(&s, &v)| json!({"seed": s, "value": v}))
+            .collect();
+        let mut obs_payload =
+            build_paired_observation(&protocol, &comparison, &partitions, &m_samples, &b_samples)
+                .expect("build valid paired observation");
+        let mut audit = Map::new();
+        for key in CHECKS {
+            audit.insert(key.to_string(), json!({"evidence_refs": [evidence_ref]}));
+        }
+        obs_payload
+            .as_object_mut()
+            .unwrap()
+            .insert("scientific_audit".into(), Value::Object(audit));
+        let receipt = json!({
+            "tool": "run_command",
+            "call_id": "call-1",
+            "source_task_id": "exp-task-1",
+            "status": "done",
+            "result_digest": "b".repeat(64),
+            "artifact_ref": evidence_ref,
+            "result_excerpt": serde_json::to_string(&obs_payload).unwrap(),
+        });
+        (protocol, obs_payload, receipt)
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_fixtures::sample_protocol_and_observation;
     use super::*;
 
     #[test]
@@ -1105,6 +1059,74 @@ mod tests {
         let rule =
             json!({"direction": "higher", "minimum_effect": 0.05, "uncertainty_multiplier": 2.0});
         assert_eq!(measured_outcome(mean, se, &rule), "supported");
+
+        // Lower-is-better direction: negative diff means improvement
+        let lower_rule =
+            json!({"direction": "lower", "minimum_effect": 0.05, "uncertainty_multiplier": 2.0});
+        assert_eq!(measured_outcome(-0.10, 0.005, &lower_rule), "supported");
+        assert_eq!(measured_outcome(0.02, 0.005, &lower_rule), "refuted");
+        // Straddling threshold or exact boundary yields inconclusive
+        assert_eq!(measured_outcome(0.06, 0.01, &rule), "inconclusive");
+        assert_eq!(measured_outcome(0.05, 0.0, &rule), "inconclusive");
+        assert_eq!(measured_outcome(f64::NAN, 0.01, &rule), "inconclusive");
+        assert_eq!(measured_outcome(0.20, -0.01, &rule), "inconclusive");
+        assert_eq!(measured_outcome(0.20, 0.01, &json!({})), "inconclusive");
+    }
+
+    #[test]
+    fn test_paired_statistics_edge_cases_reject_empty_single_mismatch_nonfinite_and_oversized() {
+        // Empty sample lists
+        let empty = paired_statistics(&[], &[]).unwrap_err();
+        assert_eq!(
+            empty.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Single sample (n=1 < SEED_MIN_ITEMS=2)
+        let single = paired_statistics(&[json!(1.0)], &[json!(0.5)]).unwrap_err();
+        assert_eq!(
+            single.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Mismatched lengths
+        let mismatch = paired_statistics(&[json!(1.0), json!(2.0)], &[json!(1.0)]).unwrap_err();
+        assert_eq!(
+            mismatch.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Exceeding SEED_MAX_ITEMS (32)
+        let over: Vec<Value> = (0..33).map(|i| json!(i as f64)).collect();
+        let over_err = paired_statistics(&over, &over).unwrap_err();
+        assert_eq!(
+            over_err.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Non-numeric / bool / null elements
+        let bool_err =
+            paired_statistics(&[json!(true), json!(1.0)], &[json!(0.0), json!(0.0)]).unwrap_err();
+        assert_eq!(
+            bool_err.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        let null_err =
+            paired_statistics(&[json!(1.0), json!(null)], &[json!(0.0), json!(0.0)]).unwrap_err();
+        assert_eq!(
+            null_err.message,
+            "paired statistics require equally sized finite sample lists"
+        );
+        // Non-finite difference (1e308 - (-1e308) = +inf)
+        let inf_diff = paired_statistics(
+            &[json!(1e308), json!(1e308)],
+            &[json!(-1e308), json!(-1e308)],
+        )
+        .unwrap_err();
+        assert_eq!(inf_diff.message, "paired differences must be finite");
+
+        // fsum / hypot_slice reject NaN and Infinity directly
+        assert_eq!(fsum(&[1.0, f64::NAN]), None);
+        assert_eq!(fsum(&[1.0, f64::INFINITY]), None);
+        assert_eq!(hypot_slice(&[3.0, 4.0]), Some(5.0));
+        assert_eq!(hypot_slice(&[0.0, 0.0]), Some(0.0));
+        assert_eq!(hypot_slice(&[f64::NAN]), None);
     }
 
     #[test]
@@ -1115,5 +1137,137 @@ mod tests {
         let (mean, se) = paired_statistics(&m, &b).unwrap();
         assert!(mean.is_finite());
         assert_eq!(se, 0.0);
+    }
+
+    #[test]
+    fn audit_v9_pairs_v2_by_identity_and_refuses_extra_split_members_even_when_rehashed() {
+        let (mut protocol, mut payload, _) =
+            sample_protocol_and_observation(&[0.9, 0.95], &[0.7, 0.75], "r1");
+        protocol["observation_format"] = json!(IDENTIFIED_FORMAT);
+        let obs = &mut payload["scientific_observations"];
+        obs["format"] = json!(IDENTIFIED_FORMAT);
+        obs["samples"]["method_seeds"] = json!([2, 1]);
+        obs["samples"]["method_values"] = json!([0.95, 0.9]);
+        obs["samples"]["baseline_seeds"] = json!([1, 2]);
+        assert!(verify_observations(&payload, &protocol)
+            .values()
+            .all(|v| v == true));
+        let obs = &mut payload["scientific_observations"];
+        obs["partitions"]["tuning"] = obs["partitions"]["test"].clone();
+        let digest = partition_digest(&obs["partitions"]);
+        protocol["measurement_scope"]["split_digest"] = json!(digest);
+        for side in ["method", "baseline"] {
+            obs["comparison"][side]["split_digest"] = json!(digest);
+        }
+        let checks = verify_observations(&payload, &protocol);
+        assert_eq!(checks["validation_split"], false);
+        assert_eq!(checks["baseline_fairness"], false);
+    }
+
+    #[test]
+    fn audit_v9_integer_pairs_are_differenced_before_binary64_rounding() {
+        let base = 1_u64 << f64::MANTISSA_DIGITS;
+        let method = [json!(base + 2), json!(u64::MAX)];
+        let baseline = [json!(base + 1), json!(u64::MAX - 1)];
+        let (mean, error) = paired_statistics(&method, &baseline).unwrap();
+        assert_eq!((mean, error), (1.0, 0.0));
+        let rule = json!({"direction":"higher","minimum_effect":1,"uncertainty_multiplier":2});
+        assert_eq!(measured_outcome(mean, error, &rule), "inconclusive");
+        let symmetric = |i| [json!(i), json!(i)];
+        let (mean, error) = paired_statistics(&symmetric(base + 2), &symmetric(base + 1)).unwrap();
+        assert_eq!(measured_outcome(mean, error, &rule), "inconclusive");
+        let mut lossy_rule = rule;
+        lossy_rule["minimum_effect"] = json!(base + 1);
+        assert!(normalize_decision_rule(&lossy_rule).is_err());
+        let mixed = [json!(1.0), json!(0.5)];
+        assert!(paired_statistics(&method, &mixed).is_err());
+    }
+
+    #[test]
+    fn audit_v9_budget_equality_preserves_integer_identity_and_numeric_equivalence() {
+        let (mut protocol, mut payload, _) =
+            sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        let base = 1_u64 << f64::MANTISSA_DIGITS;
+        for (frozen, method, baseline, expected) in [
+            (json!(10.0), json!(10), json!(10.0), true),
+            (json!(base + 1), json!(base + 1), json!(base + 1), true),
+            (json!(base), json!(base), json!(base + 1), false),
+            (json!(base + 1), json!(base), json!(base), false),
+            (json!(base as f64), json!(base + 1), json!(base + 1), false),
+            (
+                json!(u64::MAX),
+                json!(u64::MAX as f64),
+                json!(u64::MAX),
+                false,
+            ),
+        ] {
+            protocol["measurement_scope"]["budget"] = frozen;
+            let comparison = &mut payload["scientific_observations"]["comparison"];
+            comparison["method"]["budget"] = method;
+            comparison["baseline"]["budget"] = baseline;
+            let checks = verify_observations(&payload, &protocol);
+            assert_eq!(
+                checks["baseline_fairness"], expected,
+                "{}",
+                payload["scientific_observations"]["comparison"]
+            );
+        }
+    }
+
+    #[test]
+    fn test_partition_validation_and_observation_tamper_detection() {
+        assert!(partition_valid(&json!({
+            "dataset_size": 10,
+            "train": [[0, 6]],
+            "validation": [[6, 8]],
+            "test": [[8, 10]]
+        })));
+        // Overlapping splits
+        assert!(!partition_valid(&json!({
+            "dataset_size": 10,
+            "train": [[0, 7]],
+            "validation": [[6, 8]],
+            "test": [[8, 10]]
+        })));
+        // Gap between train and validation
+        assert!(!partition_valid(&json!({
+            "dataset_size": 10,
+            "train": [[0, 5]],
+            "validation": [[6, 8]],
+            "test": [[8, 10]]
+        })));
+        // Dataset too small (< 3)
+        assert!(!partition_valid(&json!({
+            "dataset_size": 2,
+            "train": [[0, 1]],
+            "validation": [[1, 2]],
+            "test": [[1, 2]]
+        })));
+
+        let (protocol, obs_payload, _) =
+            sample_protocol_and_observation(&[0.90, 0.92, 0.91], &[0.80, 0.81, 0.82], "art-1");
+        assert_eq!(obs_payload["scientific_outcome"], "supported");
+        let checks = verify_observations(&obs_payload, &protocol);
+        for key in CHECKS {
+            assert_eq!(checks[key], json!(true), "check {key} failed");
+        }
+
+        // Tamper mean_difference -> uncertainty check fails
+        let mut tampered_mean = obs_payload.clone();
+        tampered_mean["scientific_observations"]["samples"]["mean_difference"] = json!(0.5);
+        let c_mean = verify_observations(&tampered_mean, &protocol);
+        assert_eq!(c_mean["uncertainty"], json!(false));
+
+        // Tamper baseline budget -> baseline_fairness check fails
+        let mut tampered_budget = obs_payload.clone();
+        tampered_budget["scientific_observations"]["comparison"]["baseline"]["budget"] = json!(5.0);
+        let c_budget = verify_observations(&tampered_budget, &protocol);
+        assert_eq!(c_budget["baseline_fairness"], json!(false));
+
+        // Tamper seeds -> seeds check fails
+        let mut tampered_seeds = obs_payload.clone();
+        tampered_seeds["scientific_observations"]["samples"]["seeds"] = json!([1, 2, 99]);
+        let c_seeds = verify_observations(&tampered_seeds, &protocol);
+        assert_eq!(c_seeds["seeds"], json!(false));
     }
 }

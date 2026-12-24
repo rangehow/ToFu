@@ -2,8 +2,9 @@
 
 The payload and bounds are defined in
 [`working_facts_v1.schema.json`](../../contracts/working_facts_v1.schema.json).
-The domain owner is `lib/memory/working_facts/`. Routes, tools and automatic
-context are adapters to that owner, not independent stores or execution loops.
+The Rust domain owner is [tofu-memory](../../packages/tofu-memory/src/working_facts.rs).
+The HTTP route and resident tools use its proposal and graph rules and the
+shared record contract in [tofu-contracts](../../packages/tofu-contracts/src/working_facts_records.rs).
 
 ## Problem, decision and alternatives
 
@@ -30,7 +31,9 @@ quote, an artifact or ordinary assistant Turn acceptance criterion's generation 
 host-issued physical project file's SHA-256 and exact quote, a host-issued canonical
 tool result's historical execution and exact quote, or another fact's ID and revision. Bindings form an acyclic graph. Changing a source
 revision makes dependent facts stale transitively; unrelated facts remain
-usable. Missing or inaccessible sources become unavailable. Unreviewed
+usable. The Rust graph owner in tofu-memory projects the same states for
+HTTP reads, task consumers, and acceptance reviews. A surviving fact with a
+missing dependency remains visible as unavailable. Missing or inaccessible sources become unavailable. Unreviewed
 inference propagates `needs_review`. Artifact versions describe historical
 content, not the latest state of a file or the outside world.
 
@@ -38,6 +41,11 @@ Capture checks artifact bodies once. Subsequent reads check owned metadata and
 criterion generations, with request-local deduplication; they do not reread
 unchanged artifact bodies. A timeout or failed source query is not evidence of
 withdrawal or success. No missing source silently deletes durable facts.
+
+HTTP reads and resident tools use the same requirement evidence reader. It
+loads the owned artifact lineage or ordinary Turn, checks any retained original
+Attempt binding, and projects the exact criterion generation from its
+requirements record. Acquisitions keep one result per distinct target.
 
 Criterion sources default to artifact ownership. Optional `targetKind: "turn"`
 selects an ordinary main-lane assistant Turn in the same owned conversation;
@@ -48,8 +56,8 @@ separate request-local cache keys.
 
 Problem: changing a task requirement could not invalidate an accepted artifact
 whose evidence depended on that requirement. Decision: extend the existing
-criterion source and reuse `lib.acceptance.turns.read_requirements`, which checks
-ownership without recursively reading decisions or facts. An artifact review can
+criterion source through the native artifact and Turn requirement readers,
+which check ownership without recursively reading decisions or facts. An artifact review can
 bind the resulting fact revision; changing the requirement makes that evidence
 stale while retaining independent accepted outputs. Alternatives rejected: copying
 task requirements into artifact requirements creates two authorities; a separate
@@ -63,7 +71,23 @@ and conversation. Every operation validates conversation ownership. The
 repository uses `record.get`/`record.put` with expected-version CAS, never direct
 SQL, another backend, or a module-global user. Lost write acknowledgments are
 accepted only after exact revision and commit-digest readback. Otherwise callers
-must query; there is no blind retry or exactly-once claim.
+must query; there is no blind retry or exactly-once claim. The Rust HTTP handler
+checks the exact next revision on the receipt and reads the same scoped record
+once when the write acknowledgement is uncertain. The Rust record contract
+builds the scoped payload and owns document validation and receipt comparison.
+
+The SQLite transport recomputes the existing aggregate key and verifies the
+consumer cursor prefix from the configured owner and named conversation. The
+SQLite authority checks conversation ownership in the same transaction as the
+record operation. Existing keys and durable documents remain readable.
+Ordinary Turn admission records the authenticated API owner, tenant and
+conversation for subsequent resident tool calls. The database partition
+remains independently selected by the storage client.
+
+A resident proposal includes the issuing Turn and Attempt and its Worker claim.
+Both authorities recheck the live claim and current main-lane Attempt inside
+the same transaction as the aggregate revision CAS. Owner HTTP decisions use
+the existing authenticated conversation scope.
 
 `GET/POST /api/v4/conversations/{conv_id}/working-facts` uses the normal `chat`
 authority. POST accepts a proposal or an explicit owner confirm/correct/retract
@@ -92,6 +116,11 @@ replaying writes risks duplicate effects.
 Every tool result carries fact IDs/revisions; records also carry
 the producer task identity. These facts never confer execution authorization.
 
+The Rust memory domain owns proposal validation, dependency resolution, exact
+observation matching and revision construction. It reads the proposal limits
+and quoted-source bounds from the working-facts schema. The front door supplies
+its acquired source view and commits the document through the selected store.
+
 ## Context, lifecycle and bounds
 
 The existing ROOT preparation boundary refreshes facts before prompt admission,
@@ -119,7 +148,7 @@ also inherit the artifact ancestry traversal cost.
 Turn criterion resolution reads one owned Turn and one requirement record per
 distinct Turn per acquisition, regardless of the number of referenced criteria.
 The owned Turn read includes its projection; no persistent cache or worker is
-added. `test_working_turn_criteria.py` pins request-local deduplication, both-store
+added. `test_working_turn_criteria` pins request-local deduplication, both-store
 restart behavior, ownership, acquisition failure and selective invalidation.
 
 Only current fact revisions are stored; this is not an append-only review
@@ -127,7 +156,27 @@ history. Current external/network state, independent acceptance and whole-task
 verification remain outside this contract. Historical tool observations never
 certify that the external state remains unchanged.
 
+## Artifact sources
+
+The native working-facts route accepts an exact artifact version and a quote
+from the same owned conversation. It reads content only to admit a new quote
+and verifies the content digest against the artifact version. Unknown artifacts,
+artifacts from another conversation and changed versions cannot supply evidence.
+Later reads resolve each cited artifact's metadata once for the active graph.
+A replaced version makes dependent facts stale, and a removed artifact makes
+them unavailable. Corrections keep the source seals still referenced by other
+facts in the same document.
+
 ## Physical file sources
+
+Ordinary browser Turn admission captures the authenticated API owner, tenant
+and conversation for the resident. The file and fact tools use that scope and
+the task's allocated workspace. The selected authority reads the current
+main-lane Attempt and its live Worker claim inside the same transaction as the
+scoped fact CAS. The native TofuDB transaction reads the tenant-global lease
+through its identity-claim scope and verifies the lease's owner. A settled or
+superseded Attempt cannot publish a proposal. An earlier out-of-transaction
+check would leave a race between proposal verification and storage commit.
 
 Problem: an immutable artifact can remain valid after its originating file has
 changed. Decision: opt-in `read_files(bind_sources=true)` issues `{kind: file,
@@ -163,12 +212,24 @@ read race makes the source unavailable. A different digest makes it stale, inclu
 all transitive fact and recorded task dependencies. A removed execution worktree is
 not silently remapped onto another checkout.
 
+The Rust HTTP owner reads retained file and tool seals from the existing
+aggregate. It streams a file digest through the scoped workspace descriptor and
+checks the sealed root identity before reading. Historical tool quotes use the
+exact sealed descriptor from the same aggregate. The resident witness issuers
+own admission of new file and tool observations.
+
+Resident conversation tools capture local file prefixes and complete UTF-8
+digests together from the authorized descriptor. The native tool result stages
+only metadata until its exact completion event commits. A file proposal then
+checks the full version and the requested quote on the same physical root and
+seals the selected quote with the aggregate write.
+
 The witness bank uses the existing launch-probed tool-receipt capacity, retains
 metadata only, and is released by the task's terminal heavy-state owner. Overflow
 requires reacquisition; it never evicts durable facts. Each fresh query hashes a
 physical file once, with bounded streaming memory and the existing acquisition
 deadline. There is no watcher, new thread pool, polling timer or copied body archive.
-The shared descriptor reader belongs to `lib/artifacts/file_snapshot.py`; publication
+The shared descriptor reader belongs to `packages/tofu-front-rs/host/`; publication
 retains its previous cancellation/path mutation behavior through that same owner.
 
 Alternatives rejected: raw paths in the fact API would introduce a new file-read
@@ -203,6 +264,14 @@ is independent: `unknown` or `partial` coverage remains visible.
 
 `read_working_facts(include_tool_sources=true)` exposes bounded newest-first
 metadata pages. A new fact supplies an unchanged descriptor plus an exact quote.
+The native resident issues descriptors from acknowledged task-log rows.
+For inline output it checks the row's task, round, tool, call and full SHA-256.
+For native offloads it checks the same row's preview digest and the complete
+owned archive's task, conversation, call and full SHA-256. The selected store
+publishes that archive with an immutable key. The fact stores the chosen quote
+and its provenance. The tool archive retains the complete result body once. In a
+serialization probe with a 29,341-byte body, the scoped record added 192 bytes
+of metadata compared with the earlier offload record.
 For inline results, the retained existing round must still match the original
 canonical SHA-256. For spilled/composed results, the owner-scoped canonical
 artifact query verifies the quote. Read pages identify immutable segments; a
@@ -251,13 +320,13 @@ cost savings or evidence of complete source coverage.
 Problem: fact-to-fact invalidation did not identify tasks exposed to an older
 basis, and Inspector snapshots expire. Decision: retain one owner/tenant/
 conversation/task record in the existing selected-store record authority.
-The shared prompt-admission boundary records potential consumption of a complete,
-hash-matched working-fact block before dispatch. Final request observation checks
-the actual block bytes again; only the existing verified provider-return owner
-confirms that exact prepared set. Python fallback/rescue observes sealed physical
-input through the existing request lease; native context observes its owned
-admitted history. Both use the same dependency service. Suppressed, compacted-away and altered blocks cannot
-borrow a manifest's old receipt. Composer acquisition remains read-only.
+The resident selects working facts within the common prompt budget using the
+registered context composer. It checks the exact section in the sealed
+provider request before recording the prepared fact revisions. The selected
+authority binds that CAS to the active Attempt, conversation scope and Worker
+lease. The accepted provider response confirms only the section admitted to
+that exchange. When an endpoint removes or changes the section, the resident
+sends the base request. Composer acquisition remains read-only.
 
 Preparation derives the block hash from the admitted message contents. A task's
 cached hash map is not evidence: list identity and length stay unchanged when a
@@ -332,23 +401,32 @@ Task impact exposes changed, unchanged and uncertain recorded inputs separately,
 coverage limits and live page revisions. Missing records never prove a task is
 unaffected; no task is rerun, accepted or erased by this surface.
 
-Browser verification: `tests/visual/test_visual_working_facts.py` exercises the
+Browser verification: the owning crate's test suite exercises the
 actual application in three themes, Chinese/English and desktop/mobile widths,
 owner correction, transitive impact, independent inputs, unknown consumption,
 durable reload, concurrent edits and teardown. Focused request/draft boundaries
 live in `frontend/src/features/working-facts/panel.test.ts`; generated DTO drift is
-checked by `scripts/gen_working_facts_contract.py --check`.
+checked by `scripts/ --check`.
 
 ## Verification
 
-Run `tests/memory/test_working_facts*.py` for SQLite/native reload, lost ACK,
+The native resident case
+`working_facts::resident_file_tool_and_requirement_quotes_round_trip_on_both_authorities` in
+`engine_resident_serve` starts the public Turn route and real execution process
+on both TofuDB and SQLite. It checks exact UTF-8 quoting, refusal of a fabricated
+quote, independent historical tool evidence, file and requirement freshness,
+and rejection of a write after the Attempt settles.
+The `native_routes_wave3` and `native_routes_wave5` suites cover HTTP acquisition,
+decision CAS, lost acknowledgements and continued Turn requirements.
+
+Historical Python test inventory was replaced by `packages/tofu-sql-authority/tests/` and `packages/tofu-db/tests/` for SQLite/native reload, lost ACK,
 source ownership, exact quoting, targeted/transitive invalidation, owner
 protection, actual v4 requests, context budgets/cancellation, native prompt
 admission and common gateway settlement. Neighboring gates cover tool inventory,
 write-risk rendering, API/OpenAPI and the common composer. Performance evidence
 must report body reads, metadata reads, prompt tokens and acquisition latency;
 these mechanism measurements do not establish paired model task success.
-Consumer records additionally use `tests/memory/test_working_fact_consumers.py`
+Consumer records additionally use the owning crate's test suite
 for reload, exact confirmation, targeted impact, owned pagination and real v4
 authorization; native/ordinary round tests verify the shared admission and
 provider-return boundaries.

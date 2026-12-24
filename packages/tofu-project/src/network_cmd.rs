@@ -1,5 +1,5 @@
 //! Pure-Rust network command target analysis, route-policy checks, output
-//! classification, and diagnostic formatting (`lib/project_mod/network_command.py`).
+//! classification, and diagnostic formatting (`packages/tofu-project/src`).
 
 use regex::Regex;
 use serde::Serialize;
@@ -65,37 +65,53 @@ fn outcome_patterns() -> &'static Vec<(&'static str, Regex)> {
         vec![
             (
                 "dns_failure",
-                Regex::new(r"(?i)could not resolve host|temporary failure in name resolution|name or service not known").unwrap(),
+                Regex::new(r"(?i)could not resolve host|temporary failure in name resolution|name or service not known")
+                    .expect("valid static regex: dns_failure"),
             ),
             (
                 "connect_timeout",
-                Regex::new(r"(?i)connection timed out|connect(?:ion)? timeout|operation timed out").unwrap(),
+                Regex::new(r"(?i)connection timed out|connect(?:ion)? timeout|operation timed out")
+                    .expect("valid static regex: connect_timeout"),
             ),
-            ("connection_refused", Regex::new(r"(?i)connection refused").unwrap()),
-            ("network_unreachable", Regex::new(r"(?i)network is unreachable").unwrap()),
+            (
+                "connection_refused",
+                Regex::new(r"(?i)connection refused")
+                    .expect("valid static regex: connection_refused"),
+            ),
+            (
+                "network_unreachable",
+                Regex::new(r"(?i)network is unreachable")
+                    .expect("valid static regex: network_unreachable"),
+            ),
             (
                 "proxy_connect",
-                Regex::new(r"(?i)proxy connector failed|proxy error|proxy connect|could not connect to proxy|http 407|407 proxy authentication required").unwrap(),
+                Regex::new(r"(?i)proxy connector failed|proxy error|proxy connect|could not connect to proxy|http 407|407 proxy authentication required")
+                    .expect("valid static regex: proxy_connect"),
             ),
             (
                 "connection_reset",
-                Regex::new(r"(?i)connection reset by peer|remote end hung up").unwrap(),
+                Regex::new(r"(?i)connection reset by peer|remote end hung up")
+                    .expect("valid static regex: connection_reset"),
             ),
             (
                 "tls_handshake",
-                Regex::new(r"(?i)certificate verify failed|ssl certificate problem|tls handshake").unwrap(),
+                Regex::new(r"(?i)certificate verify failed|ssl certificate problem|tls handshake")
+                    .expect("valid static regex: tls_handshake"),
             ),
             (
                 "client_configuration",
-                Regex::new(r"(?i)unsupported option|bad configuration option|unknown option|host key verification failed").unwrap(),
+                Regex::new(r"(?i)unsupported option|bad configuration option|unknown option|host key verification failed")
+                    .expect("valid static regex: client_configuration"),
             ),
             (
                 "authentication_required",
-                Regex::new(r"(?i)unable to update url base from redirection|/sson/login|permission denied \(publickey|authentication failed|could not read username|terminal prompts disabled").unwrap(),
+                Regex::new(r"(?i)unable to update url base from redirection|/sson/login|permission denied \(publickey|authentication failed|could not read username|terminal prompts disabled")
+                    .expect("valid static regex: authentication_required"),
             ),
             (
                 "repository_access",
-                Regex::new(r"(?i)repository not found|does not appear to be a git repository|could not read from remote repository").unwrap(),
+                Regex::new(r"(?i)repository not found|does not appear to be a git repository|could not read from remote repository")
+                    .expect("valid static regex: repository_access"),
             ),
         ]
     })
@@ -517,7 +533,6 @@ pub fn insert_annotations(output: &str, annotations: &[String]) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn finalize_network_output(
     mode: &str,
     route_id: &str,

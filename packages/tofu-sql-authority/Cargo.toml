@@ -3,14 +3,11 @@ name = "tofu-sql-authority"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "SQL storage authority (storage.v1) ported from lib/storage_authority_sql"
+description = "Native SQL storage authority (storage.v1) for SQLite and PostgreSQL deployments."
 publish = false
 
-# Standalone like packages/tofu-db: own lock and build. tofu-db may not link
-# SQLite outside its read-only TofuSQL front (packages/tofu-db/AGENTS.md), so
-# the SQL mode lives in this crate until the single `tofu` binary composes both.
-[workspace]
-
+# SQL authority crate in the unified workspace; tofu-db never links rusqlite
+# (packages/tofu-db/AGENTS.md), so SQLite/PostgreSQL storage lives here.
 [lib]
 path = "src/lib.rs"
 
@@ -19,19 +16,32 @@ name = "tofu-sql-authority"
 path = "src/main.rs"
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-business-domains = { path = "../tofu-business-domains" }
+tofu-compaction = { path = "../tofu-compaction" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
+tofu-process-identity = { path = "../tofu-process-identity" }
+tofu-runtime = { path = "../tofu-runtime", features = ["checkpoint-storage-abi"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks"] }
-serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
-aes = "0.8.4"
-hmac = "0.12.1"
-hex = "0.4"
-flate2 = "1"
-base64 = "0.22"
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2.workspace = true
+aes.workspace = true
+hmac.workspace = true
+hex.workspace = true
+flate2.workspace = true
+base64.workspace = true
 libc = "0.2"
-uuid = { version = "1", features = ["v4"] }
-regex = "1"
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "=1.0.9"
+uuid = { workspace = true, features = ["v4", "v5"] }
+regex.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

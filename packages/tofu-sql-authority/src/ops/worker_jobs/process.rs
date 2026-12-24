@@ -1,6 +1,6 @@
-//! `lib/storage/worker_process.py`: process-bound worker identity codec and
+//! `packages/tofu-storage-client/src`: process-bound worker identity codec and
 //! local death evidence (`process_claim_protected`), with
-//! `lib/process_owner.py::{process_owner, _process_stat}` for this process.
+//! `packages/tofu-process-identity/src::{process_owner, _process_stat}` for this process.
 
 use std::sync::OnceLock;
 
@@ -72,6 +72,7 @@ fn process_stat(pid: i64) -> Option<(String, String, i64)> {
 }
 
 /// `process_owner()` for this authority process: `(boot, pid_namespace)`.
+#[cfg(target_os = "linux")]
 fn current_owner() -> Option<(String, String)> {
     use std::os::unix::fs::MetadataExt;
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -80,17 +81,24 @@ fn current_owner() -> Option<(String, String)> {
     Some((crate::ops::timers::py::py_strip(&boot).to_owned(), namespace))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn current_owner() -> Option<(String, String)> {
+    None
+}
+
 enum Probe {
     Dead,
     Unknown,
     Alive,
 }
 
+#[cfg(unix)]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-/// `os.pidfd_open` + zero-timeout poll, or `os.kill(pid, 0)` without pidfd.
+/// `os.pidfd_open` + zero-timeout poll on Linux, or `kill(pid, 0)` on other Unix targets.
+#[cfg(target_os = "linux")]
 fn probe_pid(pid: i32) -> Probe {
     // SAFETY: plain syscalls on an integer pid and a descriptor we own.
     unsafe {
@@ -116,6 +124,31 @@ fn probe_pid(pid: i32) -> Probe {
         }
         Probe::Alive
     }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn probe_pid(pid: i32) -> Probe {
+    // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+    unsafe {
+        if libc::kill(pid, 0) != 0 {
+            return if errno() == libc::ESRCH { Probe::Dead } else { Probe::Unknown };
+        }
+        Probe::Alive
+    }
+}
+
+#[cfg(windows)]
+fn probe_pid(pid: i32) -> Probe {
+    match crate::platform::probe_pid_liveness(pid) {
+        crate::platform::PidProbe::Dead => Probe::Dead,
+        crate::platform::PidProbe::Unknown => Probe::Unknown,
+        crate::platform::PidProbe::Alive => Probe::Alive,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn probe_pid(_pid: i32) -> Probe {
+    Probe::Unknown
 }
 
 /// `process_claim_protected(worker_id)`.

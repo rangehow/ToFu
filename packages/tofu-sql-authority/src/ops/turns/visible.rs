@@ -1,11 +1,12 @@
-//! `operations_pkg/_turns_read.py::_turn_visible_sync` with private ports of
-//! the pure owners it calls: `lib/orchestration/message_compat.py`,
-//! `lib/orchestration/visible_identity.py`, `lib/agent_core/output_settlement.py`,
-//! `lib/agent_verdict/_handoff.py::strip_machine_tokens` and
+//! `operations_pkg/_turns_read::_turn_visible_sync` with private ports of
+//! the pure owners it calls: `packages/tofu-orchestration/src`,
+//! `packages/tofu-orchestration/src`, `packages/tofu-core-rs/src`,
+//! `packages/tofu-core-rs/src/engine` and
 //! `lib/turn_verdict::derive_task_verdict`.
 
 use std::collections::VecDeque;
 
+use crate::error::StorageError;
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -17,70 +18,19 @@ use super::head::{advance_unchanged_revision, delete_checkpoint, projection_map}
 use super::normalize::{normalize_projection_document, py_strip};
 use super::patch::build_projection_patch;
 use super::segments::{execution_identity, execution_llm_round, projection_with_stable_segments};
-use super::worker::require_conversation_publication_claim;
 use crate::codec::{dump_param, load, py_eq};
 use crate::error::{fail, internal, OpResult};
 use crate::json::{python_str, truthy};
+use crate::ops::worker_jobs::{AfterCancel, Publication};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-// ── visible_identity.py (uuid5 over NAMESPACE_URL) ────────────────────────
-
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let mut message = data.to_vec();
-    let bit_length = (data.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_length.to_be_bytes());
-    for chunk in message.chunks(64) {
-        let mut w = [0u32; 80];
-        for (i, word) in chunk.chunks(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, word) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5A827999),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6),
-            };
-            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        for (slot, value) in h.iter_mut().zip([a, b, c, d, e]) {
-            *slot = slot.wrapping_add(value);
-        }
-    }
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
+// ── visible_identity (uuid5 over NAMESPACE_URL) ────────────────────────
 
 /// `uuid.uuid5(uuid.NAMESPACE_URL, name)`.
 fn uuid5_url(name: &str) -> String {
-    let namespace = uuid::Uuid::parse_str("6ba7b811-9dad-11d1-80b4-00c04fd430c8").expect("namespace");
-    let mut data = namespace.as_bytes().to_vec();
-    data.extend_from_slice(name.as_bytes());
-    let digest = sha1(&data);
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0F) | 0x50;
-    bytes[8] = (bytes[8] & 0x3F) | 0x80;
-    uuid::Uuid::from_bytes(bytes).to_string()
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes()).to_string()
 }
 
 fn visible_phase_identity(root_turn_id: &str, attempt_id: &str, index: i64) -> (String, String) {
@@ -93,7 +43,7 @@ fn visible_phase_identity(root_turn_id: &str, attempt_id: &str, index: i64) -> (
     )
 }
 
-// ── message_compat.py ────────────────────────────────────────────────────
+// ── message_compat ────────────────────────────────────────────────────
 
 fn normalize_flow_message(message: &Value) -> OpResult<Obj> {
     let Value::Object(message) = message else { return internal("dict() of a non-mapping message") };
@@ -298,7 +248,7 @@ fn derive_task_verdict(task: &Obj) -> (String, String) {
     verdict("failed", "completion_evidence_missing")
 }
 
-// ── output_settlement.py ─────────────────────────────────────────────────
+// ── output_settlement ─────────────────────────────────────────────────
 
 fn bget<'v>(block: &'v Value, key: &str) -> OpResult<&'v Value> {
     match block {
@@ -409,12 +359,13 @@ fn seal_rounds(mut rounds: Vec<Value>, additions: &Value) -> OpResult<Vec<Value>
         } else {
             by_id.iter().find(|(candidate, _)| *candidate == call_id).map(|(_, list)| list.clone()).unwrap_or_default()
         };
-        if index.is_none()
-            && candidates.len() == 1
-            && !matched.contains(&candidates[0])
-            && compatible_occurrence(rounds[candidates[0]].as_object().expect("mapping"), &row)?
-        {
-            index = Some(candidates[0]);
+        if index.is_none() && candidates.len() == 1 && !matched.contains(&candidates[0]) {
+            let candidate = rounds[candidates[0]]
+                .as_object()
+                .ok_or_else(|| StorageError::new("database_integrity", "Tool round entry must be an object"))?;
+            if compatible_occurrence(candidate, &row)? {
+                index = Some(candidates[0]);
+            }
         }
         if index.is_none() && call_id.is_empty() {
             let key = vec![get(&row, "roundNum").clone(), get(&row, "toolName").clone()];
@@ -426,7 +377,10 @@ fn seal_rounds(mut rounds: Vec<Value>, additions: &Value) -> OpResult<Vec<Value>
                 ordinal_queue.pop_front();
             }
             if let Some(front) = ordinal_queue.front().copied() {
-                if compatible_occurrence(rounds[front].as_object().expect("mapping"), &row)? {
+                let candidate = rounds[front]
+                    .as_object()
+                    .ok_or_else(|| StorageError::new("database_integrity", "Tool round entry must be an object"))?;
+                if compatible_occurrence(candidate, &row)? {
                     index = ordinal_queue.pop_front();
                 }
             }
@@ -435,7 +389,9 @@ fn seal_rounds(mut rounds: Vec<Value>, additions: &Value) -> OpResult<Vec<Value>
             None => rounds.push(Value::Object(row)),
             Some(index) => {
                 matched.push(index);
-                let Value::Object(target) = &mut rounds[index] else { unreachable!() };
+                let Value::Object(target) = &mut rounds[index] else {
+                    return fail("database_integrity", "Tool round entry must be an object");
+                };
                 for (key, value) in row {
                     if !target.contains_key(&key) {
                         target.insert(key, value);
@@ -479,7 +435,9 @@ fn append_completion_blocks(segments: &mut Vec<Value>, additions: &Value) -> OpR
             Some(index) => {
                 let kind = get(&block, "type");
                 hashable(kind)?;
-                let previous_block = segments[index].as_object().expect("mapping");
+                let previous_block = segments[index]
+                    .as_object()
+                    .ok_or_else(|| StorageError::new("database_integrity", "Segment entry must be an object"))?;
                 let extends = matches!(kind.as_str(), Some("text" | "thinking"))
                     && py_eq(get(previous_block, "type"), kind)
                     && match get(&block, "text") {
@@ -552,7 +510,9 @@ fn seal_output_projection(live: &Obj, completion: &Obj) -> OpResult<Obj> {
                     recorded = Some(index);
                 }
                 if recorded != Some(index) {
-                    let map = block.as_object_mut().expect("mapping");
+                    let map = block
+                        .as_object_mut()
+                        .ok_or_else(|| StorageError::new("database_integrity", "Segment entry must be an object"))?;
                     map.shift_remove("terminal");
                     map.insert("deliverable".into(), json!(false));
                 }
@@ -590,7 +550,9 @@ fn seal_output_projection(live: &Obj, completion: &Obj) -> OpResult<Obj> {
                 segments.len() - 1
             }
         };
-        let map = segments[recorded].as_object_mut().expect("mapping");
+        let map = segments[recorded]
+            .as_object_mut()
+            .ok_or_else(|| StorageError::new("database_integrity", "Segment entry must be an object"))?;
         map.insert("terminal".into(), json!(true));
         map.insert("deliverable".into(), json!(true));
         result.insert("content".into(), Value::String(final_content));
@@ -621,7 +583,7 @@ fn seal_output_projection(live: &Obj, completion: &Obj) -> OpResult<Obj> {
     Ok(result)
 }
 
-// ── _turns_read.py visible helpers ───────────────────────────────────────
+// ── _turns_read visible helpers ───────────────────────────────────────
 
 fn blank(value: &Value) -> bool {
     py_strip(&text(value)).is_empty()
@@ -744,7 +706,9 @@ fn visible_shape(
                 let mut stripped = Vec::with_capacity(blocks.len());
                 for block in blocks {
                     if bget(&block, "type")? == &json!("text") {
-                        let mut block = block.as_object().cloned().expect("mapping");
+                        let mut block = block.as_object().cloned().ok_or_else(|| {
+                            StorageError::new("database_integrity", "Segment entry must be an object")
+                        })?;
                         let Some(text_value) = block.get("text").cloned() else { return internal("KeyError: 'text'") };
                         block.insert("text".into(), strip_machine_tokens(&text_value)?);
                         stripped.push(Value::Object(block));
@@ -846,14 +810,13 @@ pub fn turn_visible_sync(session: &Session<'_>, payload: &Payload) -> OpResult<V
         return Ok(Value::Null);
     }
     let root_base = root.opt_int("projection_revision").unwrap_or(0);
-    require_conversation_publication_claim(
+    Publication::Turn.check(
         session,
         &attempt_id,
         &text(&attempt.get("task_id").to_json()?),
         user_id,
         get(payload, "worker_claim"),
-        !live,
-        true,
+        if live { AfterCancel::DrainEntered } else { AfterCancel::Settle },
     )?;
     let root_before = projection_map(session, &root)?;
     let now = now_ms();
@@ -911,7 +874,8 @@ pub fn turn_visible_sync(session: &Session<'_>, payload: &Payload) -> OpResult<V
                     return fail("database_conflict", "The visible root turn changed during synchronization.");
                 }
                 delete_checkpoint(session, &root_id)?;
-                root = fetch_turn(session, &root_id)?.expect("updated root");
+                root = fetch_turn(session, &root_id)?
+                    .ok_or_else(|| StorageError::new("database_integrity", "Updated visible root turn disappeared"))?;
                 changed = true;
             }
             upsert_turn_search_row(session, &root, None)?;
@@ -1044,13 +1008,15 @@ pub fn turn_visible_sync(session: &Session<'_>, payload: &Payload) -> OpResult<V
             }
             Some(_) => {}
         }
-        let existing = existing.expect("visible phase row");
+        let existing =
+            existing.ok_or_else(|| StorageError::new("database_integrity", "Visible phase turn row disappeared"))?;
         upsert_turn_search_row(session, &existing, None)?;
         related.push(turn_public(session, &existing)?);
         previous_id = Value::String(turn_id);
     }
     if changed {
-        root = fetch_turn(session, &root_id)?.expect("root");
+        root = fetch_turn(session, &root_id)?
+            .ok_or_else(|| StorageError::new("database_integrity", "Visible root turn disappeared"))?;
         let mut revision = root.opt_int("projection_revision").unwrap_or(0);
         let root_after: Obj = if revision == root_base {
             let mut root_public = turn_public(session, &root)?;

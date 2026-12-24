@@ -13,16 +13,30 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
+use crate::error::RoutingError;
 use crate::json_util::{as_finite_f64, as_plain_object, py_is_printable};
-use crate::rpc::RoutingError;
 
 /// Deterministic prefix for a subscription's linked companion API credit provider.
 pub const COMPANION_CREDIT_PREFIX: &str = "sub_credit_";
 
 /// OAuth-managed provider prefix in model-routing v2.
 pub const OAUTH_PROVIDER_PREFIX: &str = "oauth_";
+
+/// Local CLI external-runtime provider prefix in model-routing v2.
+pub const LOCAL_CLI_PROVIDER_PREFIX: &str = "local_cli:";
+
+pub fn is_local_cli_provider(provider_id: &str) -> bool {
+    provider_id.trim().starts_with(LOCAL_CLI_PROVIDER_PREFIX)
+}
+
+pub fn local_cli_subscription_id(provider_id: &str) -> Option<&str> {
+    provider_id
+        .trim()
+        .strip_prefix(LOCAL_CLI_PROVIDER_PREFIX)
+        .filter(|s| !s.is_empty())
+}
 
 /// Built-in OAuth/CLI subscription identifiers.
 pub const OAUTH_SUBSCRIPTIONS: &[&str] = &["codex", "claude", "kimi", "antigravity"];
@@ -39,6 +53,8 @@ pub const KNOWN_PLAN_SUBSCRIPTION_IDS: &[&str] = &[
     "ark_coding_plan",
     "bailian_coding_plan",
     "bailian_token_plan",
+    "baidu_token_plan",
+    "glm_coding_plan",
     "tencent_coding_plan",
     "minimax_mplan",
     "opencode_go",
@@ -91,34 +107,47 @@ pub struct CompanionApiPreset {
 
 impl CompanionApiPreset {
     pub fn to_json(&self) -> Value {
-        json!({
-            "subscription_id": self.subscription_id,
-            "provider_id": self.provider_id,
-            "label": self.label,
-            "default_base_url": self.default_base_url,
-            "protocol": self.protocol,
-            "discovery_protocol": self.discovery_protocol,
-            "template_key": self.template_key,
-            "key_console_url": self.key_console_url,
-            "requires_custom_base_url": self.requires_custom_base_url,
-        })
+        self.clone().into()
+    }
+}
+
+impl From<CompanionApiPreset> for Value {
+    fn from(preset: CompanionApiPreset) -> Self {
+        Value::Object(Map::from_iter([
+            ("subscription_id".into(), preset.subscription_id.into()),
+            ("provider_id".into(), preset.provider_id.into()),
+            ("label".into(), preset.label.into()),
+            ("default_base_url".into(), preset.default_base_url.into()),
+            ("protocol".into(), preset.protocol.into()),
+            (
+                "discovery_protocol".into(),
+                preset.discovery_protocol.into(),
+            ),
+            ("template_key".into(), preset.template_key.into()),
+            ("key_console_url".into(), preset.key_console_url.into()),
+            (
+                "requires_custom_base_url".into(),
+                preset.requires_custom_base_url.into(),
+            ),
+        ]))
+    }
+}
+
+fn canonical_id(mut value: &str) -> &str {
+    value = value.trim();
+    while let Some(rest) = value.strip_prefix(COMPANION_CREDIT_PREFIX) {
+        value = rest.trim_start();
+    }
+    match value {
+        "oauth_codex" => "codex",
+        "oauth_claude" => "claude",
+        "oauth_kimi" | "kimi_code" => "kimi",
+        other => other,
     }
 }
 
 pub fn canonical_subscription_id(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Some(rest) = trimmed.strip_prefix(COMPANION_CREDIT_PREFIX) {
-        return canonical_subscription_id(rest);
-    }
-    match trimmed {
-        "oauth_codex" => "codex".to_owned(),
-        "oauth_claude" => "claude".to_owned(),
-        "oauth_kimi" | "kimi_code" => "kimi".to_owned(),
-        other => other.to_owned(),
-    }
+    canonical_id(value).to_owned()
 }
 
 pub fn is_folded_plan_template(template_key: &str) -> bool {
@@ -126,158 +155,180 @@ pub fn is_folded_plan_template(template_key: &str) -> bool {
 }
 
 pub fn companion_credit_provider_id(subscription_id: &str) -> String {
-    let canonical = canonical_subscription_id(subscription_id);
-    if canonical.is_empty() {
-        return String::new();
+    match canonical_id(subscription_id) {
+        "" => String::new(),
+        id => format!("{COMPANION_CREDIT_PREFIX}{id}"),
     }
-    format!("{COMPANION_CREDIT_PREFIX}{canonical}")
+}
+
+fn credit_subscription(provider_id: &str) -> Option<&str> {
+    let rest = provider_id.trim().strip_prefix(COMPANION_CREDIT_PREFIX)?;
+    let id = canonical_id(rest);
+    (!id.is_empty()).then_some(id)
 }
 
 pub fn subscription_id_from_credit_provider(provider_id: &str) -> Option<String> {
-    let rest = provider_id.trim().strip_prefix(COMPANION_CREDIT_PREFIX)?;
-    let canonical = canonical_subscription_id(rest);
-    if canonical.is_empty() {
-        None
-    } else {
-        Some(canonical)
-    }
+    credit_subscription(provider_id).map(str::to_owned)
 }
 
 pub fn primary_provider_id_for_subscription(subscription_id: &str) -> Option<String> {
-    match canonical_subscription_id(subscription_id).as_str() {
-        "" | "antigravity" => None,
-        "codex" => Some("oauth_codex".to_owned()),
-        "claude" => Some("oauth_claude".to_owned()),
-        "kimi" => Some("oauth_kimi".to_owned()),
-        plan_id => Some(plan_id.to_owned()),
+    let provider = match canonical_id(subscription_id) {
+        "" | "antigravity" => return None,
+        "codex" => "oauth_codex",
+        "claude" => "oauth_claude",
+        "kimi" => "oauth_kimi",
+        plan_id => plan_id,
+    };
+    Some(provider.to_owned())
+}
+
+fn provider_role<'a>(
+    provider_id: &'a str,
+    plans: &BTreeSet<String>,
+) -> (ProviderRole, Option<&'a str>) {
+    let id = provider_id.trim();
+    if let Some(sub) = credit_subscription(id) {
+        return (ProviderRole::SubscriptionApiCredit, Some(sub));
     }
+    if let Some(sub) = local_cli_subscription_id(id) {
+        let linked = match sub {
+            "opencode" => "opencode_go",
+            other => canonical_id(other),
+        };
+        return (ProviderRole::SubscriptionPrimary, Some(linked));
+    }
+    if matches!(
+        id,
+        "oauth_codex" | "oauth_claude" | "oauth_kimi" | "kimi_code"
+    ) || (!id.is_empty() && plans.contains(id))
+    {
+        return (ProviderRole::SubscriptionPrimary, Some(canonical_id(id)));
+    }
+    (ProviderRole::Standalone, None)
 }
 
 pub fn classify_provider(
     provider_id: &str,
     plan_subscription_ids: &BTreeSet<String>,
 ) -> (ProviderRole, Option<String>) {
-    let trimmed = provider_id.trim();
-    if trimmed.is_empty() {
-        return (ProviderRole::Standalone, None);
+    let (role, sub) = provider_role(provider_id, plan_subscription_ids);
+    (role, sub.map(str::to_owned))
+}
+
+struct CompanionDefaults {
+    label: &'static str,
+    default_base_url: &'static str,
+    template_key: &'static str,
+    key_console_url: &'static str,
+}
+
+fn companion_defaults(canonical: &str) -> CompanionDefaults {
+    let (label, default_base_url, template_key, key_console_url) = match canonical {
+        "codex" => (
+            "OpenAI API",
+            "https://api.openai.com/v1",
+            "openai",
+            "https://platform.openai.com/api-keys",
+        ),
+        "claude" => (
+            "Anthropic API",
+            "https://api.anthropic.com/v1",
+            "",
+            "https://console.anthropic.com/settings/keys",
+        ),
+        "kimi" => (
+            "Moonshot API",
+            "https://api.moonshot.cn/v1",
+            "kimi",
+            "https://platform.moonshot.cn/console/api-keys",
+        ),
+        "antigravity" => (
+            "Google Gemini API",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini",
+            "https://aistudio.google.com/apikey",
+        ),
+        "ark_coding_plan" => (
+            "Volcengine Ark API",
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "doubao",
+            "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
+        ),
+        "bailian_coding_plan" | "bailian_token_plan" => (
+            "Alibaba DashScope API",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "qwen",
+            "https://bailian.console.aliyun.com/?apiKey=1",
+        ),
+        "tencent_coding_plan" => (
+            "Tencent Cloud API",
+            "https://api.lkeap.cloud.tencent.com/v1",
+            "",
+            "https://console.cloud.tencent.com/lkeap/api",
+        ),
+        "minimax_mplan" => (
+            "MiniMax API",
+            "https://api.minimax.cn/v1",
+            "",
+            "https://platform.minimaxi.com/user-center/basic-information/interface-key",
+        ),
+        "opencode_go" => (
+            "OpenCode Zen API",
+            "https://opencode.ai/zen/v1",
+            "",
+            "https://opencode.ai/auth",
+        ),
+        "command_code" => (
+            "Command Code API",
+            "https://api.commandcode.ai/provider/v1",
+            "command_code",
+            "https://commandcode.ai/settings/keys",
+        ),
+        "opendesign" => (
+            "Open Design API",
+            "https://amr-link.open-design.ai/v1",
+            "opendesign",
+            "https://open-design.ai/cloud/api-keys",
+        ),
+        "glm_coding_plan" => (
+            "Zhipu BigModel API",
+            "https://open.bigmodel.cn/api/paas/v4",
+            "",
+            "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys",
+        ),
+        "baidu_token_plan" => (
+            "Baidu Qianfan API",
+            "https://qianfan.baidubce.com/v2",
+            "baidu",
+            "https://console.bce.baidu.com/iam/#/iam/apikey/list",
+        ),
+        _ => ("API", "", "", ""),
+    };
+
+    CompanionDefaults {
+        label,
+        default_base_url,
+        template_key,
+        key_console_url,
     }
-    if let Some(sub_id) = subscription_id_from_credit_provider(trimmed) {
-        return (ProviderRole::SubscriptionApiCredit, Some(sub_id));
-    }
-    if matches!(trimmed, "oauth_codex" | "oauth_claude" | "oauth_kimi") {
-        return (
-            ProviderRole::SubscriptionPrimary,
-            Some(canonical_subscription_id(trimmed)),
-        );
-    }
-    if trimmed == "kimi_code" || plan_subscription_ids.contains(trimmed) {
-        return (
-            ProviderRole::SubscriptionPrimary,
-            Some(canonical_subscription_id(trimmed)),
-        );
-    }
-    (ProviderRole::Standalone, None)
 }
 
 pub fn companion_api_preset(subscription_id: &str) -> CompanionApiPreset {
-    let canonical = canonical_subscription_id(subscription_id);
-    let provider_id = companion_credit_provider_id(&canonical);
-    let (label, default_base_url, protocol, discovery_protocol, template_key, key_console_url) =
-        match canonical.as_str() {
-            "codex" => (
-                "OpenAI API",
-                "https://api.openai.com/v1",
-                "openai_chat",
-                "openai",
-                "openai",
-                "https://platform.openai.com/api-keys",
-            ),
-            "claude" => (
-                "Anthropic API",
-                "https://api.anthropic.com/v1",
-                "anthropic_messages",
-                "anthropic",
-                "",
-                "https://console.anthropic.com/settings/keys",
-            ),
-            "kimi" => (
-                "Moonshot API",
-                "https://api.moonshot.cn/v1",
-                "openai_chat",
-                "openai",
-                "kimi",
-                "https://platform.moonshot.cn/console/api-keys",
-            ),
-            "antigravity" => (
-                "Google Gemini API",
-                "https://generativelanguage.googleapis.com/v1beta/openai",
-                "openai_chat",
-                "openai",
-                "gemini",
-                "https://aistudio.google.com/apikey",
-            ),
-            "ark_coding_plan" => (
-                "Volcengine Ark API",
-                "https://ark.cn-beijing.volces.com/api/v3",
-                "openai_chat",
-                "openai",
-                "doubao",
-                "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
-            ),
-            "bailian_coding_plan" | "bailian_token_plan" => (
-                "Alibaba DashScope API",
-                "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "openai_chat",
-                "openai",
-                "qwen",
-                "https://bailian.console.aliyun.com/?apiKey=1",
-            ),
-            "tencent_coding_plan" => (
-                "Tencent Cloud API",
-                "https://api.lkeap.cloud.tencent.com/v1",
-                "openai_chat",
-                "openai",
-                "",
-                "https://console.cloud.tencent.com/lkeap/api",
-            ),
-            "minimax_mplan" => (
-                "MiniMax API",
-                "https://api.minimax.cn/v1",
-                "openai_chat",
-                "openai",
-                "",
-                "https://platform.minimaxi.com/user-center/basic-information/interface-key",
-            ),
-            "opencode_go" => (
-                "OpenCode Zen API",
-                "https://opencode.ai/zen/v1",
-                "openai_chat",
-                "openai",
-                "",
-                "https://opencode.ai/auth",
-            ),
-            "command_code" => (
-                "Command Code API",
-                "https://api.commandcode.ai/provider/v1",
-                "openai_chat",
-                "openai",
-                "command_code",
-                "https://commandcode.ai/settings/keys",
-            ),
-            "opendesign" => (
-                "Open Design API",
-                "https://amr-link.open-design.ai/v1",
-                "openai_chat",
-                "openai",
-                "opendesign",
-                "https://open-design.ai/cloud/api-keys",
-            ),
-            _ => ("API", "", "openai_chat", "openai", "", ""),
-        };
-
+    let canonical = canonical_id(subscription_id);
+    let CompanionDefaults {
+        label,
+        default_base_url,
+        template_key,
+        key_console_url,
+    } = companion_defaults(canonical);
+    let (protocol, discovery_protocol) = if canonical == "claude" {
+        ("anthropic_messages", "anthropic")
+    } else {
+        ("openai_chat", "openai")
+    };
     CompanionApiPreset {
-        subscription_id: canonical,
-        provider_id,
+        subscription_id: canonical.to_owned(),
+        provider_id: companion_credit_provider_id(canonical),
         label: label.to_owned(),
         default_base_url: default_base_url.to_owned(),
         protocol: protocol.to_owned(),
@@ -292,26 +343,41 @@ pub fn resolve_companion_base_url(
     subscription_id: &str,
     custom_base_url: Option<&str>,
 ) -> Result<String, &'static str> {
-    let preset = companion_api_preset(subscription_id);
+    resolve_companion_url(subscription_id, custom_base_url, BaseUrlLength::Bytes)
+}
+
+/// Routing measures encoded bytes. The OAuth form's existing contract counts Unicode scalars.
+pub enum BaseUrlLength {
+    Bytes,
+    Characters,
+}
+
+pub fn resolve_companion_url(
+    subscription_id: &str,
+    custom_base_url: Option<&str>,
+    length: BaseUrlLength,
+) -> Result<String, &'static str> {
     let candidate = custom_base_url
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(preset.default_base_url.as_str());
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| companion_defaults(canonical_id(subscription_id)).default_base_url);
     if candidate.is_empty() {
         return Err("base_url_required");
     }
-    if candidate.len() > 2048 || candidate.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    let len = match length {
+        BaseUrlLength::Bytes => candidate.len(),
+        BaseUrlLength::Characters => candidate.chars().count(),
+    };
+    if len > 2048 || candidate.bytes().any(|b| b.is_ascii_control()) {
         return Err("base_url_invalid");
     }
-    let lowered = candidate.to_ascii_lowercase();
-    if !(lowered.starts_with("https://") || lowered.starts_with("http://")) {
+    let Some((scheme, rest)) = candidate.split_once("://") else {
+        return Err("base_url_scheme_invalid");
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return Err("base_url_scheme_invalid");
     }
-    let after_scheme = candidate
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or("");
-    let authority = after_scheme.split('/').next().unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') {
         return Err("base_url_invalid");
     }
@@ -339,8 +405,8 @@ pub fn preferred_provider_rank(
     if preferred.is_empty() || provider_id == preferred {
         return 0;
     }
-    let (preferred_role, preferred_sub) = classify_provider(preferred, plan_subscription_ids);
-    let (candidate_role, candidate_sub) = classify_provider(provider_id, plan_subscription_ids);
+    let (preferred_role, preferred_sub) = provider_role(preferred, plan_subscription_ids);
+    let (candidate_role, candidate_sub) = provider_role(provider_id, plan_subscription_ids);
     if preferred_role == ProviderRole::SubscriptionPrimary
         && candidate_role == ProviderRole::SubscriptionApiCredit
         && preferred_sub.is_some()
@@ -351,8 +417,29 @@ pub fn preferred_provider_rank(
     2
 }
 
+pub fn preferred_provider_rank_for_protocol(
+    provider_id: &str,
+    preferred_provider_id: &str,
+    protocol: &str,
+    plan_subscription_ids: &BTreeSet<String>,
+) -> u8 {
+    let preferred = preferred_provider_id.trim();
+    if protocol == "local_cli" {
+        if !preferred.is_empty() && provider_id == preferred {
+            return 0;
+        }
+        // In auto mode, native HTTP/OAuth routes rank 0 so they always win over
+        // local_cli (rank 1); local_cli wins automatically when it is the sole route.
+        if preferred.is_empty() {
+            return 1;
+        }
+        return 3;
+    }
+    preferred_provider_rank(provider_id, preferred_provider_id, plan_subscription_ids)
+}
+
 pub fn channel_tier(provider_id: &str, plan_subscription_ids: &BTreeSet<String>) -> u8 {
-    match classify_provider(provider_id, plan_subscription_ids).0 {
+    match provider_role(provider_id, plan_subscription_ids).0 {
         ProviderRole::SubscriptionPrimary => 0,
         ProviderRole::SubscriptionApiCredit => 1,
         ProviderRole::Standalone => 2,
@@ -361,22 +448,22 @@ pub fn channel_tier(provider_id: &str, plan_subscription_ids: &BTreeSet<String>)
 
 fn provider_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").expect("static provider regex"))
 }
 
 fn account_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^oa_[0-9a-f]{32}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^oa_[0-9a-f]{32}$").expect("static account regex"))
 }
 
 fn subject_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").expect("static subject regex"))
 }
 
 fn secret_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^oauth_[0-9a-f]{32}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^oauth_[0-9a-f]{32}$").expect("static secret regex"))
 }
 
 const ACCOUNT_FIELDS: &[&str] = &[
@@ -391,7 +478,7 @@ const ACCOUNT_FIELDS: &[&str] = &[
     "subject_fingerprint",
 ];
 
-/// Validate and sort `subscription_accounts` rows (exact parity with `subscription_accounts.py`).
+/// Validate and sort `subscription_accounts` rows (exact parity with `subscription_accounts`).
 pub fn normalize_accounts(rows: &Value) -> Result<Vec<Value>, RoutingError> {
     let invalid =
         || RoutingError::routing("Invalid subscription account metadata").with_field(ACCOUNT_FIELD);
@@ -541,13 +628,13 @@ pub fn normalize_subscription_tiers(value: &Value) -> Result<Map<String, Value>,
     let Some(obj) = as_plain_object(value) else {
         return Err(invalid());
     };
-    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(obj.len());
+    let mut out = Map::with_capacity(obj.len());
     for (provider, tier) in obj {
         if !provider_re().is_match(provider) {
             return Err(invalid());
         }
         if tier.is_null() {
-            pairs.push((provider.clone(), Value::Null));
+            out.insert(provider.clone(), Value::Null);
             continue;
         }
         let Some(t) = tier.as_str() else {
@@ -556,13 +643,9 @@ pub fn normalize_subscription_tiers(value: &Value) -> Result<Map<String, Value>,
         if t.is_empty() || t.chars().count() > 128 || !py_is_printable(t) {
             return Err(invalid());
         }
-        pairs.push((provider.clone(), Value::String(t.to_owned())));
+        out.insert(provider.clone(), tier.clone());
     }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = Map::with_capacity(pairs.len());
-    for (k, v) in pairs {
-        out.insert(k, v);
-    }
+    out.sort_keys();
     Ok(out)
 }
 
@@ -576,6 +659,19 @@ mod tests {
             "bailian_coding_plan".to_owned(),
             "ark_coding_plan".to_owned(),
         ])
+    }
+
+    #[test]
+    fn companion_url_preserves_byte_limit_and_scheme_case() {
+        let url = format!("HTTP://x/{}", "界".repeat(2048 - "HTTP://x/".len()));
+        assert_eq!(
+            resolve_companion_base_url("", Some(&url)),
+            Err("base_url_invalid")
+        );
+        assert_eq!(
+            resolve_companion_base_url("custom", Some(" HTTPS://x/path/// ")).unwrap(),
+            "HTTPS://x/path"
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Source-derived evidence ledger & compacted observation provenance (`_evidence.py`).
+//! Source-derived evidence ledger & compacted observation provenance (`_evidence`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
@@ -269,7 +269,7 @@ pub fn retain_compacted_observation(
     if entries.len() != 1 {
         return None;
     }
-    let entry = entries.into_iter().next().unwrap();
+    let entry = entries.into_iter().next()?;
     let entry_val = entry
         .as_object()
         .and_then(|e| e.get("value"))

@@ -1,5 +1,5 @@
 //! Paper notes, the daily cost cache and paper podcasts
-//! (`operations_pkg/_papers.py`).
+//! (`operations_pkg/_papers`).
 
 use serde_json::{json, Map, Value};
 

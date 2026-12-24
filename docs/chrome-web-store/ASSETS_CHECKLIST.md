@@ -25,11 +25,7 @@ Unless a row says otherwise, one asset satisfies both stores.
 ## Verify the icon size
 
 ```bash
-python3 - <<'PY'
-from PIL import Image
-im = Image.open('browser_extension/icon128.png')
-print('icon128:', im.size, im.mode)  # expect (128, 128)
-PY
+Verify `browser_extension/icon128.png` is 128x128 with any image inspector.
 ```
 
 (If Pillow isn't available: `file browser_extension/icon128.png` prints the

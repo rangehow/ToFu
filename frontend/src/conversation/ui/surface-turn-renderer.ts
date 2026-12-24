@@ -7,15 +7,21 @@ import type {
   PlanDecisionViewModel,
 } from '../presentation/conversation-view-model';
 import {
-  groupedTurnLayout, interimNarrationIds, turnLayoutZone, type GroupedTurnEntry, type ToolPanelEntry,
+  groupedTurnLayout, interimNarrationIds, turnLayoutZone,
+  type GroupedTurnEntry, type ToolPanelEntry, type ToolPanelFilter,
 } from '../presentation/grouped-turn-layout';
+import {
+  summarizeTurnVerification,
+  type TurnVerificationReceipt,
+} from '../presentation/turn-verification-receipt';
 import type { ConversationSurfaceOptions, ConversationTurnRenderContext } from './surface-contracts';
 import type { ConversationSurfaceDesign, SurfaceRoundOutline } from './surface-design-contracts';
 import { moveRetainedNodeBefore } from './rich-card-reconciliation';
 import { endAnchoredScroller, setStableData } from './renderers/stable-dom';
 import { finishSurfaceCleanup, releaseSurfacePresentation } from './surface-node-lifecycle';
 import {
-  sameBlock, sameTurnAvatar, sameTurnHeader, sameTurnActions, sameTurnFooter, samePlanDecision,
+  createBlockTurnContext, sameBlock, sameTurnAvatar, sameTurnHeader, sameTurnActions,
+  sameTurnFooter, samePlanDecision,
 } from './surface-presentation-equality';
 import {
   type ManagedBlockElement, type ManagedBlocksContainerElement, type ManagedTurnAvatarElement,
@@ -34,6 +40,27 @@ export interface SurfaceTurnRenderPlan {
   planDecisionForTurn: PlanDecisionViewModel | null;
   /** Fold of the reply's narration well: reader choice, else layout default. */
   narrationOpen: boolean;
+  /** Active category/error filter on the reply's tool panel. */
+  toolPanelFilter: ToolPanelFilter;
+}
+
+/** Single owner of context rail visibility and the Turn's context-rail
+ * latch: synchronous and async rail renderers both end by calling this. */
+export function syncTurnContextRailVisibility(contextRail: HTMLElement): void {
+  const contextCard = contextRail.querySelector<HTMLElement>(
+    ':scope > [data-conversation-part="turn-context-card"]',
+  );
+  const noContext = !Array.from(contextCard?.children ?? []).some(child =>
+    !(child as HTMLElement).hidden && hasRenderableContent(child as HTMLElement));
+  if (contextRail.hidden !== noContext) contextRail.hidden = noContext;
+  const turnNode = contextRail.closest<HTMLElement>('[data-turn-id]');
+  if (!turnNode) return;
+  if (noContext) {
+    if ('hasContextRail' in turnNode.dataset) delete turnNode.dataset.hasContextRail;
+    if ('tctxInView' in turnNode.dataset) delete turnNode.dataset.tctxInView;
+  } else {
+    setStableData(turnNode, 'hasContextRail', 'true');
+  }
 }
 
 interface SurfaceTurnRendererPorts {
@@ -54,6 +81,14 @@ export function createSurfaceTurnRenderer(
   const removeRenderedNode = (node: HTMLElement): void => {
     finishSurfaceCleanup([
       () => {
+        for (const wellBody of node.querySelectorAll<HTMLElement>('[data-narration-well-body]')) {
+          endAnchoredScroller(wellBody, wellBody).dispose();
+        }
+        if (node.hasAttribute('data-narration-well-body')) {
+          endAnchoredScroller(node, node).dispose();
+        }
+      },
+      () => {
         if (!options.disposeBlock) return;
         const blocks = [...node.querySelectorAll<HTMLElement>('[data-block-id]')];
         if (node.hasAttribute('data-block-id')) blocks.unshift(node);
@@ -67,16 +102,32 @@ export function createSurfaceTurnRenderer(
     nodes.map(node => () => removeRenderedNode(node)),
   ));
   const { ensurePart, directKeyedChildren } = dom;
+  const adoptedFlatTurns = new WeakSet<HTMLElement>();
 
   /* Surface chrome, not content: renderers and the outline never see it. The
    * button is retained across repaint, so focus survives a toggle. Every commit
    * of a live Turn repaints its entries, so an unchanged value is never
    * rewritten (an equal write still queues a mutation and restyles the node). */
-  const renderToolPanel = (node: HTMLElement, panel: ToolPanelEntry): void => {
+  const resolveEffectiveToolFilter = (panel: ToolPanelEntry, requested: ToolPanelFilter): ToolPanelFilter => {
+    if (requested === 'all') return 'all';
+    if (requested === 'error') return panel.errorCount > 0 ? 'error' : 'all';
+    return panel.activity[requested] > 0 ? requested : 'all';
+  };
+
+  const renderToolPanel = (
+    node: HTMLElement,
+    panel: ToolPanelEntry,
+    requestedFilter: ToolPanelFilter,
+    verification: TurnVerificationReceipt | null,
+  ): void => {
+    const activeFilter = panel.open ? resolveEffectiveToolFilter(panel, requestedFilter) : 'all';
     setStableData(node, 'blockKind', 'tool-panel');
     setStableData(node, 'toolPanelState', panel.open ? 'open' : 'closed');
     setStableData(node, 'toolPanelActive', panel.active ? 'true' : undefined);
-    const toggle = design.toolPanelHeader(node, panel);
+    setStableData(node, 'toolPanelErrors', panel.errorCount > 0 ? 'true' : undefined);
+    setStableData(node, 'toolPanelFilter', activeFilter !== 'all' ? activeFilter : undefined);
+    setStableData(node, 'verificationStatus', !panel.active && verification ? verification.status : undefined);
+    const toggle = design.toolPanelHeader(node, panel, activeFilter, verification);
     setStableData(toggle, 'conversationToolPanel', 'toggle');
     const expanded = String(panel.open);
     if (toggle.getAttribute('aria-expanded') !== expanded) toggle.setAttribute('aria-expanded', expanded);
@@ -95,6 +146,7 @@ export function createSurfaceTurnRenderer(
     lane: ConversationLaneViewModel,
     turn: ConversationTurnViewModel,
     narrationOpen: boolean,
+    toolPanelFilter: ToolPanelFilter,
   ): void => {
     /* Entries outside every region (a grouped reply's head and trail) are
      * always mounted, so reasoning and the panel header never blink out while
@@ -119,14 +171,18 @@ export function createSurfaceTurnRenderer(
     );
     outline.update(turn, entries);
     const grouped = groupedTurnLayout(turn) !== null;
+    const blockTurnContext = createBlockTurnContext(turn);
     const renderVisibleBlock = (node: ManagedBlockElement, block: ConversationBlockViewModel): void => {
       const renderer = design.renderers.renderBlock;
+      const turnContext = blockTurnContext(block);
       if (!sameBlock(node._tofuBlock, block)
+          || node._tofuBlockTurnContext !== turnContext
           || node._tofuBlockRenderer !== renderer) {
         renderer(node, block, {
           conversationId: ports.conversationId(), lane, turn,
         });
         node._tofuBlockRenderer = renderer;
+        node._tofuBlockTurnContext = turnContext;
       }
       node._tofuBlock = block;
     };
@@ -211,13 +267,18 @@ export function createSurfaceTurnRenderer(
         design.decorate(node, 'block');
       }
       if (block.kind === 'tool-panel') {
-        renderToolPanel(node, block);
+        renderToolPanel(node, block, toolPanelFilter, summarizeTurnVerification(turn));
         place(node);
         existing.delete(block.blockId);
         return;
       }
       setStableData(node, 'blockKind', block.kind);
       setStableData(node, 'identitySource', block.identitySource);
+      const isActivityErr = (block.kind === 'activity-event'
+        && (Boolean(block.terminalError) || block.value.status === 'failed' || block.value.severity === 'error'))
+        || (block.kind === 'activity-event-group'
+          && block.items.some(item => Boolean(item.terminalError) || item.value.status === 'failed' || item.value.severity === 'error'));
+      setStableData(node, 'activityError', isActivityErr ? 'true' : undefined);
       const zone = grouped ? turnLayoutZone(block) : undefined;
       setStableData(node, 'turnZone', zone);
       setStableData(node, 'blockRegion', region?.kind);
@@ -264,7 +325,7 @@ export function createSurfaceTurnRenderer(
 
   const renderTurn = (turnNode: ManagedTurnElement, turn: ConversationTurnViewModel,
     lane: ConversationLaneViewModel, plan: SurfaceTurnRenderPlan): void => {
-    const { visibleBlocks, windows, windowSignature, planDecisionForTurn, narrationOpen } = plan;
+    const { visibleBlocks, windows, windowSignature, planDecisionForTurn, narrationOpen, toolPanelFilter } = plan;
     const activePlanDecision = planDecisionForTurn;
     const presentationId = turn.presentationId || turn.turnId;
     setStableData(turnNode, 'presentationId', presentationId);
@@ -291,30 +352,31 @@ export function createSurfaceTurnRenderer(
 
     const content = ensurePart(turnNode, 'turn-content');
     design.decorate(content, 'turn-content');
-    /* Adopt nodes created by the short-lived flat Surface schema. This makes
-     * a hot asset swap converge without duplicating one Turn's content.
-     * Collapse to a single node per part: if content already owns the part
-     * (or a prior swap left more than one flat copy), keep exactly one and
-     * drop the rest, otherwise a stray flat footer would persist beside the
-     * managed one and render the telemetry strip twice. */
-    for (const part of [
-      'turn-header', 'turn-blocks-earlier', 'turn-blocks',
-      'turn-plan-decision', 'turn-branches', 'turn-actions', 'turn-footer',
-    ]) {
-      const flatNode = directPart(turnNode, part);
-      if (flatNode) {
-        const adopted = directPart(content, part);
-        if (adopted && adopted !== flatNode) {
-          removeRenderedNode(flatNode);
-        } else {
-          content.appendChild(flatNode);
+    /* Adopt nodes created by the short-lived flat Surface schema once per
+     * Turn node. This makes a hot asset swap converge without duplicating one
+     * Turn's content, while avoiding 7× child-array allocations on every
+     * subsequent streaming commit of an already-adopted Turn. */
+    if (!adoptedFlatTurns.has(turnNode)) {
+      adoptedFlatTurns.add(turnNode);
+      for (const part of [
+        'turn-header', 'turn-blocks-earlier', 'turn-blocks',
+        'turn-plan-decision', 'turn-branches', 'turn-actions', 'turn-footer',
+      ]) {
+        const flatNode = directPart(turnNode, part);
+        if (flatNode) {
+          const adopted = directPart(content, part);
+          if (adopted && adopted !== flatNode) {
+            removeRenderedNode(flatNode);
+          } else {
+            content.appendChild(flatNode);
+          }
         }
-      }
-      let surviving: HTMLElement | null = null;
-      for (const node of Array.from(content.children) as HTMLElement[]) {
-        if (node.dataset.conversationPart !== part) continue;
-        if (surviving) removeRenderedNode(node);
-        else surviving = node;
+        let surviving: HTMLElement | null = null;
+        for (const node of Array.from(content.children) as HTMLElement[]) {
+          if (node.dataset.conversationPart !== part) continue;
+          if (surviving) removeRenderedNode(node);
+          else surviving = node;
+        }
       }
     }
     const header = ensurePart(
@@ -332,14 +394,18 @@ export function createSurfaceTurnRenderer(
     const managedBlocks = blocksContainer as ManagedBlocksContainerElement;
     if (managedBlocks._tofuBlocksSource !== visibleBlocks
         || managedBlocks._tofuOutlineStatus !== turn.status
+        || managedBlocks._tofuBlocksSettlement !== turn.source?.settlement
         || managedBlocks._tofuBlocksSignature !== windowSignature
         || managedBlocks._tofuNarrationOpen !== narrationOpen
+        || managedBlocks._tofuToolPanelFilter !== toolPanelFilter
         || managedBlocks._tofuBlocksRenderer !== design.renderers.renderBlock) {
-      renderBlocks(blocksContainer, visibleBlocks, windows, lane, turn, narrationOpen);
+      renderBlocks(blocksContainer, visibleBlocks, windows, lane, turn, narrationOpen, toolPanelFilter);
       managedBlocks._tofuBlocksSource = visibleBlocks;
       managedBlocks._tofuOutlineStatus = turn.status;
+      managedBlocks._tofuBlocksSettlement = turn.source?.settlement;
       managedBlocks._tofuBlocksSignature = windowSignature;
       managedBlocks._tofuNarrationOpen = narrationOpen;
+      managedBlocks._tofuToolPanelFilter = toolPanelFilter;
       managedBlocks._tofuBlocksRenderer = design.renderers.renderBlock;
     }
     managedBlocks._tofuBlockWindows = windows;
@@ -466,9 +532,7 @@ export function createSurfaceTurnRenderer(
     design.decorate(contextRail, 'context-rail');
     design.decorate(contextCard, 'context-card');
     design.decorate(contextContent, 'context-content');
-    const noContext = !Array.from(contextCard.children).some(child =>
-      !(child as HTMLElement).hidden && hasRenderableContent(child as HTMLElement));
-    if (contextRail.hidden !== noContext) contextRail.hidden = noContext;
+    syncTurnContextRailVisibility(contextRail);
 
     placeAt(turnNode, avatar, 0);
     placeAt(turnNode, content, 1);
@@ -478,7 +542,10 @@ export function createSurfaceTurnRenderer(
     turnNode._tofuTurnWindowSignature = windowSignature;
     turnNode._tofuTurnPlanDecision = planDecisionForTurn;
     turnNode._tofuTurnNarrationOpen = narrationOpen;
+    turnNode._tofuTurnToolPanelFilter = toolPanelFilter;
     turnNode._tofuTurnSurfaceOptions = options;
+    turnNode._tofuContextRail = contextRail;
+    turnNode._tofuBlocksLater = blocksLater;
   };
 
   return { dom, renderTurn, removeNode: removeRenderedNode };

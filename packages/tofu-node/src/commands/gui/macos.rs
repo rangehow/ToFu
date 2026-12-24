@@ -212,7 +212,23 @@ impl Desktop for MacDesktop {
         let (w, h, stride) = (shot.width(), shot.height(), shot.bytes_per_row());
         let data = shot.data();
         let bytes = data.bytes();
-        Ok(RgbImage::from_fn(w as u32, h as u32, |x, y| {
+        let row_bytes = w
+            .checked_mul(4)
+            .ok_or("screen capture dimensions overflow")?;
+        if stride < row_bytes {
+            return Err("screen capture stride smaller than row width".into());
+        }
+        let required = h
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(stride))
+            .and_then(|off| off.checked_add(row_bytes))
+            .unwrap_or(0);
+        if h > 0 && bytes.len() < required {
+            return Err("screen capture buffer shorter than image dimensions".into());
+        }
+        let w_u32 = u32::try_from(w).map_err(|_| "screen width out of range")?;
+        let h_u32 = u32::try_from(h).map_err(|_| "screen height out of range")?;
+        Ok(RgbImage::from_fn(w_u32, h_u32, |x, y| {
             let at = y as usize * stride + x as usize * 4;
             image::Rgb([bytes[at + 2], bytes[at + 1], bytes[at]])
         }))

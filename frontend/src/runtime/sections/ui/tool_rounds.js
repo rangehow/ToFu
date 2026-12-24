@@ -33,7 +33,7 @@ const _getToolDisplay = toolRoundDisplay;
  *   even if a stale `_toolRoot` field arrives. */
 function _renderToolRootPill(round, noColon) {
   if (!round || !round._toolRoot) return "";
-  const _ps = (typeof projectState !== "undefined") ? projectState : null;
+  const _ps = runtimeScope.projectState ?? null;
   const _extrasCount = (_ps && Array.isArray(_ps.extraRoots)) ? _ps.extraRoots.length : 0;
   if (_extrasCount === 0) return "";
   const _sep = noColon ? "" : ":";
@@ -74,7 +74,7 @@ function _renderExecutionLocationPill(round, noColon) {
  * Render the "auto-fixed" badge shown when the harness repaired a tool
  * call's malformed arguments before executing it (e.g. recovered truncated
  * JSON, or coerced a stringified array). `round._repaired` is
- * `{label, detail, patterns}` emitted by lib/tasks_pkg/tool_dispatch/_pipeline.py.
+ * `{label, detail, patterns}` emitted by packages/tofu-tasks/src.
  * The tooltip explains exactly what was corrected.
  */
 function _renderToolRepairedBadge(round) {
@@ -100,8 +100,14 @@ function _renderToolRepairedBadge(round) {
 
 function _toolRejectionDescriptor(round) {
   const meta = (round && Array.isArray(round.results) ? round.results : [])[0] || {};
-  return (round && (round.rejection || round._rejected))
+  const raw = (round && (round.rejection || round._rejected))
     || meta.rejection || meta.rejected || meta._rejected || {};
+  if (!raw || typeof raw !== "object") return {};
+  const kind = String(raw.kind || "");
+  if (kind === "refused_before_entry" || kind === "tool_rejected") {
+    return Object.assign({}, raw, { kind: "" });
+  }
+  return raw;
 }
 
 /* A rejected call never ran, so its ARGUMENTS are the only record of what the
@@ -148,6 +154,69 @@ function _rejectedCallArgsHtml(round, tr) {
        <pre class="ptool-reject-args">${escapeHtml(text)}</pre>${more}
      </details>`;
 }
+/* Pre-entry refusals arrive as the tool's own output: the static guards
+ * (`git_guard`, `delete_guard`) emit a JSON envelope — {kind, classification,
+ * message, diagnostics} — while a schema rejection is plain prose. Printed
+ * verbatim, an envelope's JSON-encoded "\n" collapses the whole refusal into
+ * one unreadable warning line, and no control ever offered it for copying.
+ * Project it instead: name the rule that refused, print the message the guard
+ * wrote with its real line breaks, and keep the untouched envelope one click
+ * away — reporting a refusal must never depend on a screenshot. */
+function _refusalEnvelope(rawReason) {
+  const text = String(rawReason || "").trim();
+  if (!text.startsWith("{")) return null;
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch (_) { return null; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const str = (key) => (typeof parsed[key] === "string" ? parsed[key].trim() : "");
+  if (!str("message") && !str("error")) return null;
+  return {
+    kind: str("kind"),
+    classification: str("classification"),
+    message: str("message") || str("error"),
+    nextAction: str("nextAction"),
+  };
+}
+
+/* Returns the row body plus the row tooltip. An envelope's tooltip is its
+ * first line: the whole JSON already has a Copy control, and a multi-KB title
+ * attribute is both unreadable and rebuilt on every hover. */
+function _refusalBodyHtml(rawReason, kindCode, tr) {
+  const text = String(rawReason || "").trim();
+  if (!text) return { html: "", tip: "" };
+  const envelope = _refusalEnvelope(text);
+  let chipsHtml = "";
+  let messageHtml = "";
+  let tip = text;
+  if (envelope) {
+    chipsHtml = [envelope.kind, envelope.classification]
+      .filter(Boolean)
+      .map((value) => `<code class="ptool-refusal-chip">${escapeHtml(value)}</code>`)
+      .join("");
+    messageHtml = escapeHtml(envelope.message).replace(/\n/g, "<br>");
+    if (envelope.nextAction && !envelope.message.includes(envelope.nextAction)) {
+      messageHtml += `<span class="ptool-refusal-next">${escapeHtml(envelope.nextAction)}</span>`;
+    }
+    tip = envelope.message.split("\n")[0];
+  } else {
+    /* The clipped tail ("…cursor(str…") is exactly the part that explains what
+     * to fix — render the reason whole, line breaks included. */
+    const fullReason = kindCode && kindCode !== "hallucinated" && !text.includes(kindCode)
+      ? `${text}\n${kindCode}`
+      : text;
+    messageHtml = escapeHtml(fullReason).replace(/\n/g, "<br>");
+  }
+  const label = escapeHtml(tr("msgAction.copy", "Copy"));
+  const copyTip = escapeHtml(tr("activity.copyDiagnostics", "Copy diagnostics"));
+  return {
+    tip,
+    html: `<span class="ptool-refusal">${chipsHtml}`
+      + `<button type="button" class="ptool-refusal-copy" title="${copyTip}" aria-label="${copyTip}">${label}</button>`
+      + `<span class="ptool-refusal-text">${messageHtml}</span>`
+      + `<template class="ptool-refusal-source">${escapeHtml(text)}</template></span>`,
+  };
+}
+
 /* Typed cause separates a missing tool from a valid pre-execution block. */
 function _renderRejectedToolLine(round, svg) {
   const meta = (round.results || [])[0] || {};
@@ -167,15 +236,10 @@ function _renderRejectedToolLine(round, svg) {
     : _t("tool.blockedTip", "A safety or authority check blocked this valid tool before execution.");
   const rawReason = [rej.reason, round.toolContent, meta.content, meta.reason]
     .find((value) => typeof value === "string" && value.trim()) || "";
-  /* The clipped tail ("…cursor(str…") is exactly the part that explains what
-   * to fix — render the reason whole, line breaks included. */
-  let fullReason = rawReason.trim();
   const kindCode = String(rej.kind || "").trim();
-  if (kindCode && kindCode !== "hallucinated" && !fullReason.includes(kindCode)) {
-    fullReason = fullReason ? `${fullReason}\n${kindCode}` : kindCode;
-  }
-  const reasonHtml = escapeHtml(fullReason).replace(/\n/g, "<br>");
-  const tip = escapeHtml(rawReason || fallbackTip);
+  const refusal = _refusalBodyHtml(rawReason, kindCode, _t);
+  const reasonHtml = refusal.html;
+  const tip = escapeHtml(refusal.tip || fallbackTip);
   let suggHtml = "";
   if (isHallucinated && sugg.length) {
     const chips = sugg.map((s) => `<code class="ptool-reject-sugg">${escapeHtml(s)}</code>`).join(" ");
@@ -310,7 +374,7 @@ function _recoveryRoundFallbackTitle(round, td) {
 
 function _renderUnifiedToolLine(round, isSearching) {
   // Protocol-only adapter: its real children render as ordinary tool rows.
-  if (round && round.toolName === "execute_tools") return "";
+  if (isBatchExecutionGateway(round)) return "";
   const svg = toolRoundSvg(round);
   const td = _getToolDisplay(round);
   /* Preserve real newlines in the tool-call title — batch search/fetch
@@ -607,7 +671,8 @@ function _timerRecoveryPresentation(round) {
 }
 function _renderTimerWaitingRow(round, ctx) {
   const { q } = ctx;
-  if (!(round.toolName === "timer_create" && round.status === "searching"
+  if (!(round.toolName === "timer_create"
+      && isActiveToolStatus(round.status) && String(round.status || "").toLowerCase() !== "queued"
       && !_timerRecoveryPresentation(round).polls.length)) return "";
   // Try to recover timer polls from the API if timerId is known
   if (_claimTimerPollRecovery(round._timerTimerId)) {
@@ -1057,9 +1122,9 @@ async function _recoverTimerPolls(round) {
         triggered,
       }));
 
-      if (activeConvId) {
+      if (runtimeScope.activeConvId) {
         runtimeScope.requestAuthoritativeConversationRender?.(
-          activeConvId, { force: false, forceScroll: false },
+          runtimeScope.activeConvId, { force: false, forceScroll: false },
         );
       }
       console.info(`[Timer] Recovered ${recoveredPolls.length} polls for timer ${timerId.slice(0,12)}`);
@@ -1073,7 +1138,7 @@ async function _recoverTimerPolls(round) {
  * A single LLM turn (one assistant message) can carry several tool_calls
  * that the harness runs together. The backend tags every such round with
  * the SAME `llmRound` (= orchestrator loop index, see
- * lib/tasks_pkg/tool_dispatch/_pipeline.py). Rounds with the same llmRound were
+ * packages/tofu-tasks/src). Rounds with the same llmRound were
  * therefore issued IN PARALLEL; rounds with different llmRound are
  * sequential turns. We group contiguous same-llmRound rounds into one
  * `.ptool-turn` container so the UI reflects the real parallelism instead
@@ -1094,9 +1159,10 @@ const _toolGroupPorts = {
   renderLine: (round, searching) => _renderUnifiedToolLine(round, searching),
   renderSwarm: (round, allRounds, inspectorAnchorHtml) => typeof _buildSwarmPanelHTML === 'function' ? _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) : null,
   renderProgram: (round, batched) => programExecutionCardHtml(round, (key, _fallback, values) => t(key, values), batched, _toolGroupPorts.debugEnabled()),
-  debugEnabled: () => typeof _featureFlags !== 'undefined' && !!_featureFlags.debug_mode,
+  debugEnabled: () => !!runtimeScope._featureFlags?.debug_mode,
   taskIdForRound: (round) => typeof _riTaskIdForRound === 'function' ? _riTaskIdForRound(round) : '',
-  debugLog: (message) => { if (typeof debugLog === 'function') debugLog(message, 'info'); },
+  // Hot-path inspector badge rendering must stay silent in production (no per-round console spam).
+  debugLog: undefined,
 };
 const _toolGroupPresentation = createToolGroupPresentation(_toolGroupPorts);
 function _createToolGroupRenderer(allRounds) { return _toolGroupPresentation.createSession(allRounds); }
@@ -1384,7 +1450,7 @@ function _renderTimelineBatch(batch, rounds, allRounds, idx, renderGroups = _ren
       const _segText = (s.translatedText && s.translatedText.trim()) ? s.translatedText : s.text;
       /* Strip any surviving <notranslate>/<nt> tags or ⟦NT_n⟧ placeholders
        * (incl. the mangled/localized 【NT_n】 forms cheap LLMs leave behind —
-       * see lib/translate/notranslate.py) before rendering, exactly like the
+       * see packages/tofu-core-utils/src) before rendering, exactly like the
        * translation pipeline and typed settled-turn renderer do. Without this
        * the settled tool log was the one
        * translated-content site that leaked the raw marker — a clean→dirty
@@ -1425,7 +1491,17 @@ function _renderUnifiedGroup(allRounds, segments) {
 }
 
 document.addEventListener("click", handleToolExecutionDisclosureClick);
-document.addEventListener("click", (event) => handleToolCardClick(event, (conversationId) => loadConversation(conversationId)));
+document.addEventListener("click", (event) => handleToolCardClick(
+  event,
+  (conversationId) => loadConversation(conversationId),
+  (request, isCurrent, origin, recheck) => loadLazyFeature(
+    "conversationResourceReview", () => import("../features/devices/conversation-resource-review"))
+    .then((feature) => feature.openConversationResourceReview(
+      request, () => isCurrent() && (!origin || runtimeScope.activeConvId === origin.conversation_id), origin,
+      () => isBranchModeActive() || (ImageGenerationComposerState.imageGenMode && !ImageGenerationComposerState.planMode) ? null : document.getElementById('userInput'), recheck))
+    .catch(() => {}), // Lazy loading owns its recovery prompt.
+  runtimeScope.activeConvId,
+));
 
 /* Disclosure rows may contain a nested source/copy control, so the row cannot
  * itself be a native <button>. Give the ARIA button the same Enter/Space
@@ -1449,6 +1525,7 @@ document.addEventListener("keydown", function (e) {
  * shared convFullIdById seam; an unresolved id (conversation not in the loaded
  * sidebar list) gets a toast instead of a silent no-op. */
 document.addEventListener("click", function (e) {
+  if (!(e.target instanceof Element)) return;
   const bubble = e.target.closest(".sw-peer-from-bubble[data-conv-jump]");
   if (!bubble) return;
   e.preventDefault();
@@ -1471,6 +1548,7 @@ document.addEventListener("click", function (e) {
 //   document level so it survives re-renders; the header's toggle handler
 //   explicitly ignores clicks on `.timer-id-chip` so this fires cleanly.
 document.addEventListener("click", function (e) {
+  if (!(e.target instanceof Element)) return;
   const chip = e.target.closest(".timer-id-chip");
   if (!chip) return;
   e.stopPropagation();
@@ -1495,6 +1573,36 @@ document.addEventListener("click", function (e) {
   }
 });
 
+// Refusal "Copy" → the exact pre-entry envelope (not the projection above).
+//   Delegated at the document level so it survives re-renders; the row's own
+//   handlers must not read the click as a fold.
+document.addEventListener("click", function (e) {
+  if (!(e.target instanceof Element)) return;
+  const btn = e.target.closest(".ptool-refusal-copy");
+  if (!btn) return;
+  e.stopPropagation();
+  e.preventDefault();
+  const host = btn.closest(".ptool-refusal");
+  const source = host && host.querySelector("template.ptool-refusal-source");
+  const text = source ? source.content.textContent : "";
+  if (!text) return;
+  const _t = (typeof t === "function") ? t : (k, d) => d;
+  const orig = btn.textContent;
+  const done = () => {
+    btn.classList.add("copied");
+    btn.textContent = _t("activity.diagnosticsCopied", "Copied");
+    setTimeout(() => {
+      btn.classList.remove("copied");
+      btn.textContent = orig;
+    }, 1200);
+  };
+  if (typeof _safeClipboardWrite === "function") {
+    _safeClipboardWrite(text).then(done).catch(() => {});
+  } else if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => {});
+  }
+});
+
 // Backwards compat aliases
 const _renderProjectGroup = _renderUnifiedGroup;
 const _renderBrowserGroup = _renderUnifiedGroup;
@@ -1505,7 +1613,7 @@ function _isSupersededOrphanRound(r) { return isSupersededToolOrphan(r); }
 
 function renderToolRoundsHTML(rounds, isStreaming, segments) {
   if (!rounds || rounds.length === 0) return "";
-  rounds = rounds.filter((r) => !(r && r.toolName === "execute_tools"));
+  rounds = rounds.filter((r) => !isBatchExecutionGateway(r));
   if (rounds.length === 0) return "";
   /* Drop superseded orphan rounds (FloorRetry/stream-retry duplicates left
    *   result-less and reconciled) so they never render a misleading
@@ -1565,6 +1673,50 @@ const ToolElapsedTicker = createDemandScopedPresentationTicker({
 
 function _demandToolElapsedTicker() {
   if (typeof window !== 'undefined') ToolElapsedTicker.demand();
+}
+
+// Event delegation for ptool-truncated "show all" bars (static render path)
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('click', function(e) {
+    if (!(e.target instanceof Element)) return;
+    const trunc = e.target.closest('.ptool-truncated');
+    if (!trunc) return;
+    const body = trunc.closest('.ptool-panel-body');
+    if (!body) { trunc.remove(); return; }
+    const turnEl = trunc.closest('.message[data-turn-id]');
+    if (turnEl) {
+      const conv = getActiveConv();
+      const state = conv && runtimeScope.ConversationTurnStore
+        ?.readRuntimeState?.(conv.id);
+      const turn = state?.turnsById?.[turnEl.dataset.turnId];
+      if (turn) {
+        const allRounds = turn.projection?.toolRounds || [];
+        if (allRounds.length > 0) {
+          trunc.remove();
+          if (typeof _renderToolGroupsHTML === 'function') {
+            body.innerHTML = _renderToolGroupsHTML(allRounds, allRounds);
+          } else {
+            body.innerHTML = '';
+            for (const round of allRounds) {
+              const slot = document.createElement('div');
+              slot.setAttribute('data-prn', round.roundNum);
+              const lineHtml = typeof _renderUnifiedToolLine === 'function'
+                ? _renderUnifiedToolLine(round, false)
+                : `<div class="ptool-line"><span class="ptool-text">${escapeHtml(round.toolName || round.query || '')}</span></div>`;
+              if (lineHtml.includes('hg-card') || lineHtml.includes('ptool-cmd-stdin')
+                  || lineHtml.includes('ptool-pending') || lineHtml.includes('sw-panel')) {
+                slot.setAttribute('data-prn-interactive', 'true');
+              }
+              slot.innerHTML = lineHtml;
+              body.appendChild(slot);
+            }
+          }
+          return;
+        }
+      }
+    }
+    trunc.remove();
+  });
 }
 
 /* ── Lazy thinking expand ────────────────────────────────

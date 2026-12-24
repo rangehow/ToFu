@@ -1,8 +1,12 @@
+import { ensureTemplateMounted } from '../../application-shell/template-mount';
 import { destroyPodcastRuntime } from './podcast-runtime';
 import { destroyVideoRuntime } from './video-runtime';
 import { featureRegistry } from '../../feature-registry';
 import { renderPaperWorkbench } from './workbench';
 import { destroyPaperEvidence } from './evidence';
+import { destroyReaderPrefsDismiss } from './reader-prefs';
+import { destroyMediaModelUi } from './media-model-ui';
+import { syncPageNavUI } from './pdf-viewer';
 type JsonObject = Record<string, unknown>;
 
 interface ReportView extends JsonObject {
@@ -187,6 +191,7 @@ function onWheel(event: WheelEvent): void {
 
 function installReadyBindings(generation: number): void {
   if (generation !== installGeneration) return;
+  ensureTemplateMounted('paperModeContainer');
   const state = globals();
   state._loadPaperLibrary?.();
   for (const id of ['paperPdfViewer', 'paperModeContainer', 'paperSidebarOverlay']) {
@@ -224,6 +229,8 @@ export function destroyPaperSession(): void {
   state._destroyArxivFetch?.();
   destroyPodcastRuntime();
   destroyVideoRuntime();
+  destroyReaderPrefsDismiss();
+  destroyMediaModelUi();
   state._destroyFulltextRuntime?.();
   state._destroyReportRuntime?.();
 }
@@ -238,8 +245,12 @@ export function installPaperLifecycle(): void {
   listen(document, 'mouseup', onMouseUp);
   listen(window, 'beforeunload', onBeforeUnload);
   listen(window, 'katex:loaded', onKatexLoaded);
+  listen(window, 'tofu:paper-pdf-loaded', () => {
+    if (globals().paperMode && featureRegistry._paperActiveTab === 'overview') renderPaperWorkbench();
+  });
   listen(window, 'tofu:language-change', () => {
     destroyPaperEvidence();
+    syncPageNavUI();
     if (globals().paperMode) globals()._renderPaperQA?.();
     if (globals().paperMode && featureRegistry._paperActiveTab === 'overview') renderPaperWorkbench();
   });

@@ -1,1002 +1,1695 @@
 # Infrastructure and process runtime
 
-## Entry points and owners
+> **Cutover note (2026-12-07):** this map now names the Rust owners. The Python
+> app factory, Hypercorn lifespan and `serverctl_pkg` supervisor were deleted on
+> 2026-12-04; their rationale remains in Git and in
+> [`../RUST_REWRITE_EVIDENCE.md`](../RUST_REWRITE_EVIDENCE.md).
 
-| Concern | Sole owner | Public entry point |
-|---|---|---|
-| Quart shell and base lifespan | `lib/app/app_factory.py`, `lib/app/app_lifecycle.py` | `create_base_app()` |
-| Request bytes and temporary-file overflow | `lib/http_transport/request_body.py` | `DemandRequest`, `DemandRequestBody`; owned ASGI receiver joins I/O before close |
-| HTTP assembly | `lib/app/app_assembly.py` | `create_application()`, `configure_application()` |
-| Process startup and shutdown | `lib/production_lifecycle.py` | `register_production_lifecycle()` |
-| Role-scoped background services | `lib/server/server_background_services.py` | `start_registered_background_services()`, `stop_registered_background_services()` |
-| Plugin contributions | `lib/app/plugin_registry.py` | Blueprint / task-runtime discovery and paired startup / shutdown hooks |
-| Process-role ownership | `lib/process_roles.py` | `capabilities_for_role()` |
-| Native release ownership | `lib/tasks_pkg/native_host.py` | `register_native_host()`, `NativeHost.client()`; explicit image, lazy acquisition, joined shutdown before dependencies |
-| Event-loop services | `lib/serving_loop_lifecycle.py` | `register_serving_loop_lifecycle()` |
-| Loop-watchdog helpers (fault budget, stall decisions, listener probe, heartbeat) | `lib/server/server_loop_watchdog_hooks.py` | `resolve_loop_watchdog_hooks()`, injected by `register_serving_loop_lifecycle()`; never the entry module |
-| Server composition | `server.py` | `create_app()`, `create_production_app()`, `serve_until_shutdown()` |
-| Launcher-owned local kernel (Android) | `local_kernel.py` | `start()`, `stop()`, `python local_kernel.py`; contract in [`ANDROID_LOCAL_KERNEL.md`](../ANDROID_LOCAL_KERNEL.md) |
-| Storage-free developer composition | `tofu_agent/runtime.py` | `AgentRuntime`, `AgentExecution` |
-| Lightweight sidecar and CLI | `tofu_agent/server.py`, `tofu_agent/cli.py` | `create_app()`, `tofu-agent serve` |
-| Agent public surface | `lib/agent_core/`, `lib/agent_loop/agent_core_manifest.py` | `lib.agent_core` |
-| Push delivery and residency policy | `lib/agent_core/push.py`, `lib/agent_core/push_bus.py`, `lib/agent_core/push_policy.py` | `push_event()`, `PushHub`, `resolve_push_budget()` |
-| Background task lifecycle and SSE iteration | `lib/agent_core/task_runtime.py`, `lib/observability.py`, `routes/api_v1/tasks.py` | `TaskRuntime`, `instrument_sse()`, task stream |
-| Cross-process leases and counters | `lib/runtime/runtime_state_store.py` | `get_store()` |
-| CPython buffer hashing without a per-update GIL handoff | `lib/utils.py` | `sha256_holding_gil()`, `update_holding_gil()`; byte-equivalence and chunk-bound specs in `tests/utils/test_gil_held_digest.py` |
-| Helper scripts spawned from the source their caller imported | `lib/runtime/pinned_helper_source.py` | `PinnedHelperSource.path()`; rule in [DEFENSIVE_PATTERNS.md](../DEFENSIVE_PATTERNS.md#long-running-processes-spawn-helpers-from-their-loaded-source) |
-| One-job helper children: scrubbed environment, cancellation, joined exit | `lib/runtime/owned_helper_process.py` | `run_owned_helper()`, `join_owned_process()`; adopters: VLM PDF renderer, knowledge OCR |
-| Tofu-started work as the kernel's first OOM victim | `lib/runtime/work_process_priority.py` | `work_process_argv()`; decision and adopters in [RESOURCE_CONTROL.md](../RESOURCE_CONTROL.md#tofu-started-work-is-the-kernels-first-oom-victim) |
-| Shared outbound network | `lib/network_routes.py`, `lib/http_transport/`, `lib/http_transport/proxy_rotation.py` | Managed clients, per-origin route recovery, upstream mihomo node rotation; [authority](../NETWORK.md) |
-| Production teardown; automation effects join before storage closes | `lib/server/server_shutdown.py`, `lib/automations/runtime.py` | `shutdown_production_runtime()`, `stop_workers()` |
-| Restart handoff and managed lifecycle generation | `serverctl_pkg/application_restart.py`, `lib/server/server_reexec.py`, `supervisor_protocol.py`, `supervisor.py` | `begin_server_reexec()`, `execute_pending_server_reexec()`, `refresh_supervisor()`, `/reload`, `/restart-deferred` |
-| Native storage lifetime across Web restarts | `serverctl_pkg/native_storage_service.py`, `serverctl_pkg/native_storage_host.py`, `lib/storage/supervisor.py` | [Native lifecycle contract](../NATIVE_STORAGE_LIFECYCLE.md); managed daemon reuse, v2 attachment, drained upgrades and full-stop ownership |
-| Readiness liveness contract: probe deadline, timeout run, per-probe latency | `serverctl_pkg/readiness_liveness.py`, `server_manager.py` | [Readiness liveness contract](#readiness-liveness-contract) |
-| Out-of-band outage alert | `serverctl_pkg/oob_alert.py` | [Out-of-band outage alert](../STORAGE_OPERATIONS.md#out-of-band-outage-alert): a watcher process outside the application that alerts the owner without TofuDB |
+This domain owns process assembly, lifecycle, restart, readiness, writable path
+selection and the operator surface. It does not own domain policy; each
+process composes the domain crates documented in
+[`../PACKAGE_MAP.md`](../PACKAGE_MAP.md).
 
-`lib.agent_core.push` and `lib.agent_core.task_runtime` are the only module
-paths for their capabilities. `scripts/check_architecture.py` rejects retired
-facades and imports.
+## Current owners
+
+| Concern | Owner |
+|---|---|
+| Lifecycle manager, supervisor HTTP, restart commit point | `packages/tofu-manager/src/manager/`, `restart_preparation.rs`, `resident.rs` |
+| One committed runtime generation for API, engine and SQL authority | `packages/tofu-manager/src/runtime_binaries.rs` |
+| Operator CLI, `tofu ctl`, `doctor`, `healthcheck`, bootstrap | `packages/tofu-cli/src/` |
+| Server composition and boot report | `packages/tofu-server/src/composition.rs`, `server.rs`, `lifecycle.rs` |
+| HTTP, auth, static, SSE and native routes | `packages/tofu-front-rs/host/` |
+| Task execution host | `packages/tofu-server/src/execution_host/` |
+| Native storage daemon supervision | `packages/tofu-manager/src/native_engine.rs`, `resident.rs`; `packages/tofu-db/` |
+| SQL sidecar supervision | `packages/tofu-sql-authority/` |
+| Runtime data/log path resolution | `packages/tofu-manager/src/datapaths.rs`, `envpolicy.rs` |
+| Rootless VM, desktop and distribution operations | `packages/tofu-runtime-ops/` |
+| Packaging, contract codegen and workspace checks | `packages/tofu-xtask/` |
+| Process identity proof | `packages/tofu-process-identity/` |
+
+The launch scripts are `supervisor.sh`, `scripts/release_server.sh`,
+`scripts/deploy_receipt.sh`, `scripts/supervisor_restart.sh`,
+`scripts/smoke_server.sh`, `install.sh`,
+`Dockerfile` and `docker-compose.yml`. They are thin launchers over the Rust
+binaries; they do not implement lifecycle policy.
 
 ## Assembly and lifecycle
 
-Blueprint registration has no worker-start option or lifecycle side effects.
-Embedders that need workers explicitly call the process service owner after
-storage initialization. Per-app role latches, reentrant startup protection,
-plugin-first shutdown and retained latches after incomplete joins belong to
-that owner. Catalog and plugin startup share the same readiness scheduling
-boundary; inline embedder behavior and shutdown-before-ready suppression are
-preserved. Plugin entry-point groups remain unchanged.
-
-The 大象 supervisor's lifecycle is opened before the scheduled-jobs worker
-starts. After that worker stops, channel shutdown fences new sessions and joins
-identity/configuration threads as well as adapters; incomplete joins retain the
-background-service latch, and one whose threads write storage prevents storage
-release (late background owners, below). A reused application opens
-the supervisor again only after the previous lifecycle joined. See
-[Channels C6](../CHANNELS.md#c6-大象-adapter) and
-`tests/channels/test_dx_shutdown.py`.
-
-HTTP-approved restarts and the idle auto-restart watcher call the same
-`server_reexec.perform_server_reexec()` service. HTTP authorization, cooldown
-and response flushing remain in the request boundary; frontend preparation,
-Supervisor delegation, acceptance rollback and in-place preparation are owned
-by the process lifecycle. Neither headless startup nor restart imports routes.
-
-Optional Codex catalogue discovery runs on its existing owned refresher thread.
-Problem: the startup caller repeated a local shared-login command probe before
-the worker's own authentication check, adding 3–4 seconds to route-service boot.
-Decision: arm the existing worker without that synchronous probe; its first
-refresh still checks credentials, and an unauthenticated worker exits without
-polling or upstream catalogue access. Stop and start serialize their event
-updates with the same ownership lock; a blocked probe remains owned until it
-joins. Alternatives rejected: treating login as a readiness prerequisite,
-caching an assumed authenticated result, or adding another background pool.
-Verify `tests/oauth/test_codex_catalog.py`, process-role and import-isolation tests.
-
-`create_app()` builds an independent application suitable for tests and schema tools. It owns only application-local resources: middleware, blueprints, auth, static delivery, error mapping and logging hooks. Importing it must not start a storage process, worker or network integration.
-
-`create_production_app()` adds the two process lifecycles. Quart's native lifespan is the authority for startup rollback and shutdown. Startup handlers run in registration order; shutdown handlers run in reverse order and all get a cleanup attempt even if one fails.
-
-Both server factories forward `native_image`, `native_root`, `native_token_count` and `native_html_factory` to common assembly. Token counting defaults to `False`, requires a strict boolean plus image, and loads under the joined native host. HTML defaults to `None`; its trusted factory returns a fresh owned pinned binding on first HTML use. `knowledge/html_application.py` joins close off the serving loop. Problem: outer factories must preserve explicit native selections. Decision: freeze application-owned selectors and retain lazy acquisition and joined cleanup. Alternative rejected: global activation bypasses workload admission and ownership.
-
-**Early-serving boot (2026-09-20).** Hypercorn creates its socket only after `before_serving` returns, so holding all nine phases in the lifespan kept the browser from even loading the shell for the full ~24s boot. The lifespan now runs only frontend artifact validation inline (`api`/`all`), then the `BootRunner` (`lib/production_lifecycle.py`) executes phases 2–9 in one serving-loop task, then the readiness gate opens. Rejected alternatives: binding before the lifespan (impossible in Hypercorn 0.18); a second status port (a second authority for the same truth). Truthfulness rules:
-
-- An inline frontend phase (1) failure keeps the fail-fast native rollback contract.
-- A background phase failure latches `failed` (phase, error, retry count) and
-  the process STAYS UP (owner ruling: show the failure, do not kill the
-  listener); `POST /api/boot/retry` re-runs from the failed phase only, and
-  phases are revision-idempotent, so retry never double-applies.
-- Before latching, a background phase whose typed failure classifies itself
-  retryable (`exc.retryable is True`, including storage starvation) is retried
-  with capped backoff (`_BOOT_PHASE_RETRY_BACKOFF_S`) inside a fixed 20-minute
-  window (`_BOOT_PHASE_AUTO_RETRY_WINDOW_S`). This survives multi-minute
-  pressure without an unbounded repair loop; deterministic bugs latch at once.
-- Phase 7 owns only readiness-critical workers (route schedulers, proxy state, first-boot key, integration worker). Best-effort sweeps and probes (production resumes, podcast interrupted-marking, demand-driven outbound route probes, LAN responder) and `tofu.startup` plugin hooks run after the gate (`start_deferred_background_services`, post-gate scheduled hooks): they are idempotent and invisible within seconds of ready, and under authority starvation each one re-pays the full storage round trip — serializing them ahead of the gate cost 147-190s on 2026-09-22 versus ~4s healthy.
-- `GET /api/boot` exposes the per-phase projection; `/api/health` carries a
-  compact `boot` field; `enforce_boot_gate` (`lib/http_transport/request_lifecycle.py`)
-  fences non-probe `/api/*` with a truthful 503 (`server_booting` with the
-  live phase, `server_boot_failed` with the latched error) until ready.
-  Probes, `/api/boot*`, `/api/client-error` and non-API paths stay
-  answerable; runner-less assemblies (test factories, embedders) are unfenced.
-- The browser projects `/api/v4/boot` into a compact, non-modal dock (`frontend/src/boot-splash.ts`), with expandable phase diagnostics, durations and retry errors. Reading and drafting stay available; shared composer send admission remains closed until ready, including Enter/direct image sends. Backend admission stays default-deny. Failure retains phase-local retry; post-ready storage blips stay with the storage banner. `ProductionStartupSteps.post_ready` owns idempotent reconstructible recovery after the gate; turn-settlement stays with boot recovery and the backstop. Workspace intent recovery uses configured roots and explicit owner/task registrations; the round commit owner captures file/cwd diagnostics separately. Problem: rescanning modification journals per orphaned task blocks readiness behind project writers, and legacy index duplicates replay identical work. Decision: keep required intent acknowledgment synchronous without journal reads and deduplicate acknowledged owner/project/work identities within each bounded recovery page; failed intents remain retryable. Alternative rejected: moving ownership settlement past readiness would expose unsettled work as claimable.
-- Background-command recovery splits the same way: the record scan (which gates wakes and workspace capture) stays in the readiness phase, while the collective background-batch wake, which starts model turns, runs from `_run_post_ready_deferred` for the task-recovery role and is retried by the maintenance tick. Measured 2026-10-23: the in-phase wake cost ~17 s of a 95 s recovery phase, 5 s of it a reaper self-wait on the dispatching thread's own non-reentrant `_dispatch_lock`; `dispatch_next_queued` now skips a nested entry on the owning thread immediately. The dominant remaining cost on large stores is the native Project Brain recovery snapshot (9 pages, 70.6 s holding the authority on that boot), which scales with stored history rather than active work.
-
-**Local routing before recovery and claims.** Problem: the post-ready API catalogue writer could advance the aggregate after the execution host issued a native route witness. Decision: the common production lifecycle first activates personal routing, reconciles stored OAuth provider projections and converges the world catalogue (including metadata repairs) in phase 4, before storage recovery and worker entry. Only `all` or the split primary `execution` owns these writes. Durable queue insertion does not issue a route; ordinary generation HTTP requests still require composite readiness. On-demand shards inherit the primary's completed prerequisite rather than replaying it. A failed required projection fails the routing phase and prevents recovery and claims on that host. The request process retains the Codex feed and borrowed-login discovery, but starts them only after composite API/execution readiness. The GET-capable OAuth status, device-login, adapter OAuth/status and self-healing adapter status handlers, legacy OAuth commands, and model-routing credential-hint repair also require that same verdict; genuinely read-only requests keep the local-ready fast path. Phase 7 waits for the durable worker’s initial authority-watch enrollment and executor setup. A typed setup failure reaches the boot runner; shutdown can interrupt and join enrollment. Readiness never waits for a first claim (a shard’s gate opens only after publication). Alternative rejected: accepting stale witnesses or silently reminting would weaken the revision fence; later legitimate aggregate commits must still reject stale native witnesses before credential resolution.
-
-**Workspace recovery handoff.** The readiness-critical work-item pass acknowledges durable workspace terminal intent only; the lifecycle-owned integration worker then captures checkpoints and delivers or preserves them. A slow Git scan of one old checkout cannot hold HTTP readiness. Failed intent writes retain active retry eligibility, and task completion never implies delivery. See [restart handoff](../CONTINUOUS_DELIVERY.md#decision-and-execution) and `tests/project_mod/test_startup_workspace_intent.py`.
-
-**Shell-first restart.** Problem: the full-screen splash hid the usable shell, and storage-boundary scanning/spool cleanup held the listener. Decision: keep only artifact publication before serving; prove storage exclusivity as phase 2 before acquiring authority, and clean abandoned tool spools after readiness. A phase-2 failure leaves the shell/diagnostics up and never acquires storage. The existing restart observer docks outside Settings and keeps its identity and approval checks. Completion offers explicit reload to preserve drafts. Diagnostic records come from boot/preparation snapshots, not unrestricted application logs. Alternatives rejected: opening write admission early risks incomplete recovery; a second server/status port duplicates lifecycle and auth ownership; automatic reload discards work composed during recovery. Verification: production-lifecycle slow-boundary gate, boot/composer contracts, shipped-app and responsive dock tests.
-
-An approved or idle-HEAD restart is offered to the host-local Supervisor FIRST for every launch mode (not only `TOFU_MANAGED_BY=supervisor`): the manager kills and respawns the worker from outside, so a restart never depends on the sick process replacing its own image — the root cause of the stuck-retry incident. Only when the manager cannot be reached or refuses does the worker fall back to the in-place re-exec below (that path arms the deadline and releases producers and transports; the exec gate requires a storage-release certificate or exits for new-PID recovery). When EVERY bridge refuses before the shutdown point of no return, the acceptance stamp is rolled back (`rollback_restart_stamp`, PID-guarded) so the next human-approved retry is a real retry instead of a cooldown/`restartPending` refusal against a process that will never replace itself.
-One existing Sidecar watcher uses close-on-exec pipe EOF to bind its lease to one process image; no child, live FD, or thread crosses exec. A Supervisor-owned replacement first verifies a SHA-256 generation over the standard-library manager dependency closure; a stale Supervisor re-execs itself without stopping the independent worker, then acknowledges a deferred worker restart before signalling that worker. Human-approved `application-update` and `application-restart` requests proceed after the response-flush window, using the same manager restart as the CLI. An explicit quiescence-wait override still applies; unattended deferred restarts keep the 3600s idle wait and require confirmed quiet. Cooldown 429s report `restartPending` while the accepting PID is still alive, so the UI cannot treat a still-running process as a completed bounce. This prevents a long-lived parent from injecting pre-update concurrency/RSS defaults into every new child; the in-place exec path is now only the no-manager fallback.
-
-**Approved restart latency.** Problem: the UI repeated a 15-second idle wait after human interruption approval, while the CLI immediately entered manager preparation. Independent background-loop joins also accumulated serially before storage release. Decision: remove the redundant approved idle wait and join independent producers concurrently, retaining their individual deadlines and failure policies. Task settlement, translation/browser joins, automation settlement, transport drain, counter flushes and final storage release retain their dependency order. Cancellation joins the outstanding producer cleanup before propagating. Alternatives rejected: shortening the hard deadline risks interrupted durable cleanup; increasing readiness timeouts does not make recovery faster; treating arbitrary `application-*` sources as approved expands interruption authority. Specs: supervisor deferred-restart and production-shutdown lifecycle tests.
-
-The CLI distinguishes an expired foreground wait from a failed boot. A live, identity-checked HTTP readiness response reporting `starting` is not declared stuck merely because its process is old. The command still exits nonzero until readiness is proved and directs the user to idempotent `start` to observe the existing boot. Explicit boot failure and a genuinely unresponsive old worker retain their failure diagnostics. Specs: `tests/server/test_serverctl.py`.
-
-**Scheduler bootstrap and readiness.** Problem: six serial built-in definition commands held HTTP readiness behind storage writes; a full-application profile measured 13.3s in this background-worker phase. Decision: the existing scheduler thread runs those same owner-scoped, atomic reconciliation operations before its first due-task claim. HTTP startup still resumes active timer watchers synchronously. Stop joins the same scheduler owner, skips unstarted bootstrap operations, and cannot certify route-service quiescence while an owner remains live. Production teardown preserves storage dependencies on a failed route-service join. Alternatives rejected: dropping reconciliation loses legacy adoption and configured enablement; claiming before reconciliation can execute stale built-ins; adding another startup thread creates another lifetime to settle. Specs: scheduler built-in/backup ownership, timer resume, process-role and shutdown lifecycle tests. Scheduling semantics remain in [scheduling operations](scheduling_ops.md).
-
-On 2026-10-27, full-application disposable native-daemon trials after these changes measured 3.7s and 7.2s from worker spawn to ready, with 6.9s and 15.5s of observed readiness unavailability. Request-to-ready remained 15.2s and 26.9s, including preparation while the old worker served. The scheduler phase fell to 0.1–0.4s; native PID and service identity stayed unchanged across both replacements. These measurements do **not** establish a few-second end-to-end production guarantee. Source preparation, shutdown and shared-host I/O variation remain in the complete budget; first activation and engine upgrades still need separate cold-recovery evidence.
-`lib/hypercorn_runtime.py` owns the programmatic Hypercorn transport boundary. Problem: joining a closed listener before draining active HTTP/WebSocket tasks can block the shutdown lifespan until the process hard deadline. Decision: close admission, drain/cancel connection tasks within the configured grace, then join listeners and run application cleanup. Alternatives rejected: reducing the hard deadline skips durable storage release; globally patching asyncio or installed Hypercorn hides ownership. Its live-socket tests cover unfinished streams, idle peers, short requests, and push. Hypercorn's connection drain defaults to 1s (`TOFU_GRACEFUL_TIMEOUT`): it waits for every open connection task, and a connected browser always holds a long-lived push channel, so any larger fixed window is burned in full on every shutdown before those connections are hard-closed anyway. In-flight agent work drains one layer up (task quiesce plus `TOFU_SHUTDOWN_DRAIN_SECS`), not at the transport. The shutdown bridge polls the signal event at 50ms so a requested restart enters the drain promptly, and the production shutdown stack plus the storage-boundary stop log their durations for restart-budget evidence.
-
-**Exit after the lifespan.** Problem: a request job on the loop's default executor keeps running after Hypercorn cancels its request, and search, route-probe and boot-phase work run on non-daemon demand carriers. `asyncio.run` teardown and interpreter exit joined them after every owner had stopped: the 2026-11-18 02:12:28 API host finished its lifespan in 3 s, idled 57 s, and its hard-deadline backstop exited 1. Decision: `ServingLoopRuntime.stop` hands the loop a fresh default executor and abandons the retired generation's running jobs (queued ones are cancelled); after a lifespan that stopped with no handler error, `server.py` runs the registered `atexit` handlers and exits 0 (`exit_after_completed_lifespan`). A failed lifespan keeps the interpreter joins under the hard deadline. Alternatives rejected: daemon carriers everywhere changes exit ownership for scripts that rely on joined non-daemon fan-out; a shorter hard deadline or join timeout is a tuning knob that still exits 1; cancelling each caller's blocking call cannot reach unknown future callers. The manager logs `exited cleanly` only for exit code 0, read from the unreaped zombie. Specs: `tests/chaos/test_api_host_drain.py` (real API host, orphaned probe job), `tests/server/test_server_loop_runtime.py`, `tests/server/test_shutdown_hard_deadline.py`, `tests/server/test_server_manager.py::test_terminate_reports_the_worker_exit_status_not_its_absence`.
-
-**A wedged log sink.** Problem: the 2026-11-18 07:16:34 API host completed its lifespan in 2 s, then exited 1 at the 60 s hard deadline: its log listener had been blocked on an `app.log` lock since 06:08:43 (an execution shard leaked it, [LOGGING](../LOGGING.md) "Shared rotating files"), so the lifespan's listener stop took its full 5 s and `logging.shutdown`, an exit handler, waited for that handler's lock without bound. app.log showed no shutdown step because that listener was the stuck part. Decision: a listener stop that finds its thread still alive removes each sink whose lock the thread holds from the exit flush, names it on stderr, and later stops return at once; the hard deadline dumps every thread's stack to stderr before it exits, so the next overrun names its cause in the console log. Alternatives rejected: a timeout around `logging.shutdown` is another knob and leaves the thread holding the lock; skipping every handler's exit flush loses healthy sinks' tails. Spec: `tests/chaos/test_api_host_drain.py::test_api_host_exits_cleanly_while_its_log_listener_is_wedged` (real API host whose `app.log` lock is held by a peer: exit 1 at the deadline before, exit 0 after).
-
-**Exit evidence of a stopped resident host.** Problem: `ResidentService.stop` recorded the host's exit as soon as its command line and lease were gone, but the kernel still showed the host running its last thread (state R, 1 thread), so every restart logged `exit evidence for pid … was not recorded` and a successor in another namespace could not prove that exit. Decision: `_record_exit` awaits the kernel proof within the stop's existing deadline (it arrives within about 50 ms). Specs: `tests/server/test_execution_service.py::test_exit_record_*`.
-
-**Restart observation.** Problem: a native database/search recovery took 266s, including 245s in storage, while the browser abandoned verification at 180s and enabled another restart. Decision: 180s warns once; the attempt continues observing with one in-flight health request and retains exclusive ownership until readiness or a latched boot failure. Server phase ordinals drive progress; elapsed time never advances the displayed phase. Clicking restart while a boot is already running adopts that boot without an executable restart POST. A failed boot retries `/api/v4/boot/retry` from its failed phase. Alternative rejected: raising a fixed ceiling still strands slower valid boots and hides real failures. Native stop now interrupts search rebuilding between complete source pages and projection batches, retaining unpublished work and exact dirty tokens for retry. Problem: observed shutdown exhausted its 30s child budget at `maintenance`, before either WAL checkpoint, then the next boot replayed the unretired window. Alternative rejected: increasing the kill budget does not bound a multi-page maintenance round; bypassing source/ACK integrity risks missing search content. Regression: restart-observation unit, retained-runtime and visual tests, plus native cancellation/retry and worker/maintenance neighbors.
-
-**HTTP peer reset ownership.** Problem: a disconnected response send escaped Quart's joined HTTP children and polluted framework/asyncio error logs. Decision: the owned HTTP adapter marks resets and broken pipes at its ASGI send port, joins both children, and contains only those transport failures at DEBUG. The TCP owner also contains its send-port peer failures, including nested task groups; mixed groups preserve unrelated protocol and cleanup errors. Application errors, including application-raised resets and cleanup failures, still propagate; parent cancellation still joins every owned child. That cancelled-parent join applies the same send-port classification: server stop aborts transports before cancelling request tasks, so a streaming response's final frame can find its peer gone, and that disconnect logs at DEBUG without a traceback. Every other cleanup failure, including an application-raised reset, logs `HTTP child cleanup failed` at ERROR with its traceback, because the cancellation, not the child failure, propagates. Alternative rejected: catching all connection errors hides application failures. Regression: `tests/server/test_http_request_lifecycle.py`.
-
-**Storage shutdown budget.** Problem: a fixed 5s child-stop timeout can interrupt native authority/search checkpoints, leaving WAL replay on every subsequent boot (observed: 58.6 MB search WAL and 12.2s storage startup). Decision: storage, the last runtime owner released, receives half of `TOFU_SHUTDOWN_HARD_SECS` (15s at the default 30s process deadline). The existing process hard deadline still bounds the entire drain, and storage-release certification still follows the completed stop. Alternative rejected: shortening the process deadline or skipping checkpoints hides shutdown cost by moving it into startup recovery.
-
-**In-memory counter flushes.** Problem: per-key API usage counters (`lib/usage_tracker.py`) reach disk only when a later `record()` arrives at least 30 s after the previous write, or through `flush()`, and nothing called `flush()` (its docstring also credited `/metrics`, which only reads). Every graceful shutdown therefore dropped the counters recorded since the last write, including the final requests before an idle period. Decision: production shutdown flushes them through `_shutdown_loaded_module('lib.usage_tracker', 'flush')` right after the key-health flush, once dispatch producers and client pools have stopped. Each flush has its own `try`/warning, so one failed store skips neither the other flush nor the event-storage teardown that follows; an unused owner stays unloaded. An abrupt kill still loses the unwritten interval: usage is reconstructible telemetry, not billing authority. Alternatives rejected: an `atexit` hook runs after logging teardown and is skipped when the hard deadline ends the process with `os._exit`; writing on every `record()` puts a JSON rewrite on the request path; a timer thread adds a lifecycle owner for telemetry that the shutdown flush already bounds. Spec: `tests/server/test_server_shutdown_lifecycle.py` (order, off-loop execution, either flush failing).
-
-**Slow-peer shutdown.** A cancelled connection can still await its buffered
-writer close indefinitely when the peer stops reading. After the transport
-grace, the transport owner aborts its remaining writers before cancelling and
-joining connection tasks. Short requests retain their grace to finish. The
-alternative of cancelling tasks alone reproduces a blocked shutdown with both
-plain HTTP and TLS slow readers; [proxy runtime](../PROXY_RUNTIME.md) owns stall deadlines and port recovery.
-
-**Closed-peer timer ownership.** Problem: after TLS/H2 EOF, an idle timer inside the connection task group can delay producer/connection reclamation until keepalive expiry. Decision: the read owner stops and joins that timer after latching close authority and notifying protocol disconnect, even on faults, before the task group joins. Late idle notifications cannot restart it; the transport still flushes buffered responses under its existing close policy. A real TLS/H2 regression fails with the original read method and passes with this ordering. Reject relying on GC or shortening keepalive: neither establishes quiescence. Repeated Headless H2 diagnostics expose transport residency beyond producer counts; measurement scope and remaining gates.
-
-**HTTP request child ownership.** Problem: cancelling the ASGI request parent can leave its receiver/response tasks alive, including an H2 send blocked on flow control. Decision: both application shells use the lazy shared Quart HTTP class factory in `lib/app/app_lifecycle.py`; every exit cancels/joins only that request's unfinished children, with creation rollback and existing normal error projection. SSE views explicitly close their nested event iterators. Reject GC finalization or global task cancellation: neither preserves scoped quiescence. Repeated diagnostics and scope.
-
-**Startup memory diagnostics.** The runtime self-check uses the same effective
-pressure as request admission and lifecycle doctor, retaining raw usage in logs
-and falling back conservatively when reclaim evidence is missing. Problem:
-post-verification file cache produced a 96.7% raw-use critical alarm with only
-62.4% effective pressure. Decision: subtract only observed immediately reclaimable
-file cache for this alarm. Alternative rejected: suppressing all memory warnings
-would hide real working-set pressure and missing measurement evidence.
-
-**Late background owners.** Problem (2026-11-10 04:35, and 11-09 11:06): the
-微信 session outlived its 2 s stop, and `_stop_process_background_services`
-raised past the event-delivery drain, the key-stats and usage flushes, the
-event batcher and the storage stop; the manager retired the host as unclean
-and the counters since their last flush were lost. Decision:
-`stop_registered_background_services` records each owner its stop left live as
-a `LateBackgroundOwner` (label, `writes_storage`, declared once in its owner
-table); `_stop_process_background_services` logs them and mirrors them to the
-console as one typed `BackgroundOwnersStillLive`. `shutdown_production_runtime`
-then continues every later owner, drain and flush while storage still serves.
-Only a live owner that writes storage (every owner but the browser bridge
-relay; an untyped latch or a sequence that outlived its wall deadline counts as
-one) keeps the storage boundary open: the error is raised after the flushes,
-so storage stays uncertified and the lifecycle records the unclean close by
-name. Alternatives rejected: a longer owner join is a tuned timeout; fencing
-the flushes as before loses telemetry that does not depend on the late owner;
-closing storage under a live writer would certify a release that is not true.
-The late owner itself is fixed at its source (`docs/CHANNELS.md` C12:
-stopping ends every wait of the run thread) and is asked to stop when the
-drain begins (below). Verify
-`tests/server/test_server_shutdown_lifecycle.py` and
-`tests/server/test_execution_shutdown_failure.py`.
-
-**Channel owners stop on drain.** Problem (2026-11-12 15:51): the execution
-host drained for 58 s before `_stop_process_background_services` asked the
-微信 session to stop. Its 2 s join met a run thread still in iLink's hold
-(that host predated the 214650e681 fix of `close()`), so the host closed
-unclean and its successor recovered as after a crash. The join is also shorter
-than other waits a channel session can be in when asked: a send in flight
-(never interrupted, C12), a WebSocket opening or closing handshake (websockets'
-10 s defaults), an ingest waiting on storage. Decision: an owner row in
-`_process_background_owners` may name a `begin_stopping` call that signals and
-joins nothing. `shutdown_production_runtime` makes those calls right after the
-task quiesce (`begin_stopping_registered_background_services`, loaded owners of
-the process role only), and each owner's stop still joins it at its place with
-the unchanged 2 s per owner and 10 s wall budget. The 大象, GitHub and bot
-supervisors declare one: their stopping fence (C6) goes up then, so the
-scheduler's ticks, which run until the scheduler's own stop, start nothing.
-Alternatives rejected: a longer join is a tuned timeout (constraint 5) that a
-longer drain still outlasts; interrupting a send makes its outcome unknown,
-and bot platforms keep no history to reconcile it; moving the channel owners'
-whole stop earlier still gives each only its 2 s join. Verify
-`test_bot_sessions_are_asked_to_stop_when_the_drain_begins` in
-`tests/server/test_server_shutdown_lifecycle.py` and the channel stop specs
-(`tests/channels/test_bot_channels.py`, `test_github_account.py`,
-`test_dx_shutdown.py`).
-
-**Shutdown joins use wall time.** Problem (2026-11-06): a synchronous settlement held the execution host's event loop for ~18 s while its process background services stopped in time; the `asyncio.wait_for` deadline fired on the first loop iteration afterwards and the host recorded a failed close. Decision: `shutdown_production_runtime` waits for `stop_registered_background_services` on a worker thread's clock (`_call_within_wall_deadline`), so only a genuinely late stop times out, with a `TimeoutError` that names it. Alternative rejected: lengthening the deadline adds a knob and still misfires under a longer block. Verify `tests/server/test_shutdown_wall_deadline.py`.
-
-**Push transport drain.** Problem: Hypercorn waits for connection tasks before Quart runs its shutdown handlers; an open push WebSocket can therefore keep a managed restart at the worker's hard deadline without entering the production shutdown stack. Decision: the serving-loop shutdown trigger fences new push registrations and wakes existing clients before handing control to Hypercorn. The socket handler then unregisters each client and releases its subscriptions; the ordinary lifespan remains responsible for the push bus and storage. The alternative of closing sockets in the production shutdown handler was rejected because that handler runs after the connection drain it needs to unblock. An exhausted hard deadline writes to the manager console and exits nonzero. Every materialized resource budget records a policy version and the exact automatically generated knob names. A later policy generation may replace only those attributed values; operator/.env values are never inferred from their numbers or overwritten. Runtime resolution validates and clamps a present positive value before consulting the adaptive default, so launch-materialized/operator budgets never trigger an unused filesystem/cgroup probe; missing, malformed, zero, or negative values still derive from the one cached launch observation and remain bounded. Manager status exposes a credential-free live subset, and `serverctl.py doctor` compares the loaded Supervisor generation and worker budget with the next launch before recommending a restart. Doctor memory diagnosis uses the shared `cgroup_guard.reclaimable_file_bytes` rule: subtract immediately reclaimable inactive file cache (hierarchical v1 total or v2 `inactive_file`) before the 90% critical finding, retain raw usage and OOM counters, and fall back to raw pressure when cache evidence is unavailable. Problem: a cache-heavy shared cgroup can appear full while its working set has ample headroom. Decision: report both raw usage and effective pressure. Alternative rejected: raw usage alone incorrectly reports critical pressure during large storage reads; ignoring raw usage entirely would hide uncertainty when `memory.stat` is unreadable. CLI lifecycle POSTs wait up to 1660s for the manager's bounded shutdown, lease release, and frontend preflight before interpreting the response. Problem: a 35s socket deadline reported a failed restart while the manager was still replacing the worker. Decision: cover the manager's 300s shutdown ceiling plus 1320s artifact preflight and bounded release overhead; readiness retains its separate `--wait` limit. Alternative considered: return immediately from the manager POST, but that would require a new durable operation receipt to distinguish an accepted request from a failed replacement. For a non-test checkout the lifecycle manager rejects pytest markers/data at admission, persisted-load, worker adoption, and spawn; a contaminated launch envelope is quarantined and replaced only by the clean declared environment, and an unsafe `.env` stops desired state. A test copy declares a private root under `TOFU_PYTEST_RUN_ROOT`, keeps script/project/data below it, uses a non-15000 port, and revalidates the sole listener PID before either signal. Durable Supervisors outlive their launcher; ephemeral test/dev launches may set `TOFU_SUPERVISOR_OWNER_PID`, whose disappearance stops the owned worker, releases its port, retires the Supervisor, and blocks watchdog restart.
-
-The ASGI lifespan and request path consume prebuilt frontend artifacts and
-never invoke Node. Both validate the atomic published graph (entries, recursive
-references, safe paths, files, and manifest digest); the manifest is the commit
-point, so later source edits cannot withdraw it during recovery or hard refresh.
-
-**Page tags follow manifest publications.** Problem: `GET /` revalidated the
-whole graph whenever its 5-second tag cache expired, so nearly every reload paid
-for it. Each reference ran `realpath` three times plus `isfile`: about 28,000
-network-filesystem metadata calls for 713 references (177 distinct files). Each
-call re-acquires the GIL behind busy serving threads. On a loaded worker,
-hard-refresh HTML took 3-76 s; one validation took 91 ms in an idle process and
-164 s beside two CPU-bound threads. Decision: `lib/vite_assets.py` keys page
-tags by declared entry and manifest publication (inode, mtime, size). The
-renamed manifest changes inode even when a coarse-mtime mount repeats mtime and
-size, so the next page serves a new publication and elapsed time invalidates
-nothing. One validation resolves the output root once and accepts each distinct
-direct child of the real `assets` directory with a single `lstat`, shared
-between graph validation and tag assembly; symlinks, nested names and absent
-files keep the exact `realpath`/`isfile` check. A miss now makes 196 metadata
-calls (3 ms idle, about 3 s beside two CPU-bound threads) once per publication;
-a hit makes one `stat`. Alternatives rejected: a longer TTL is a tuning knob
-that still revalidates under load; one `scandir` snapshot releases the GIL per
-directory entry (737 with retained generations, 1,474 for validation plus
-tags); dropping file checks on the request path would serve a broken graph
-instead of failing closed.
-
-Publication retains the pinned current and previous graphs plus dropped generations inside a bounded age/byte window (`scripts/vite_asset_retention.mjs`), so a long-lived tab's content-hashed chunk URLs keep resolving across rebuilds. Before a source-checkout `start`, approved `restart`, or cold manager launch, native engine preparation verifies compiled source identity (see [STORAGE_TOFUDB.md](../STORAGE_TOFUDB.md)); `serverctl.py` validates the manifest's SHA-256 over every authoring input and may rebuild once only for the owning frontend role with local Vite. Content rather than timestamps distinguishes drift, so a valid prebuilt release needs no Node; a mismatched or corrupt graph fails before a live worker is stopped. The stdlib manager invokes the same isolated `prepare-frontend` command for cold starts and automatic crash recovery. Approved restarts prepare once before shutdown for every backend, then pass that exact launch environment (including managed engine pins) through the replacement spawn. Problem: rebuilding changing source after stopping the old worker can refuse the replacement and leave no listener. Decision: consume the successful preparation within that one restart; concurrent lifecycle changes invalidate it before shutdown. The receipt is never persisted; only the retries of that same replacement reuse it (below), and every later recovery prepares afresh. Runtime artifact/pin checks remain active. Alternative rejected: repeating a repair-capable preflight after shutdown makes source edits a service outage. Real-process tests prove preparation failure preserves the old listener and successful restart needs no second build. The browser labels missing replacement responses as waiting for the server, reserving readiness wording for an actual boot phase reported by the replacement. Once nothing has answered for the existing slow window (`_RESTART_SLOW_AFTER_S`, counted from the last answer of any process), the card and a toast name the host check (`python3 serverctl.py status` shows the manager's `Problem`; `restart -y` retries) while observation continues. Problem (2026-11-06): the manager refused after stopping the worker and the card promised an automatic refresh for 42 minutes; once no process answers, nothing can relay the cause. Alternative rejected: a manager-served fallback page on the application port duplicates bind, TLS and authentication policy outside the worker. Verify `restartWaitNotice` in `frontend/src/features/settings/restart-observation.test.ts` and the unreachable scenario in `tests/frontend/test_frontend_update_restart_force.py`.
-
-**Deferred restart fence.** The Supervisor acknowledges a queued request
-before its storage and worker checks. Settings and Global Router retain
-restart precedence while following the manager outcome for that exact request.
-A refusal releases precedence and rolls back the acceptance stamp while the
-old worker stays online. If the manager disappears without settling the
-request, the reported quiescence allowance plus the existing lifecycle budget
-bounds the fence.
-
-**A restart that stopped its old server always ends serving (owner request 2026-11-06).** Problem: twice on 2026-11-06 a restart stopped the API worker, then `_ensure_resident_services` raised while replacing a resident host (14:11 `execution shutdown failed: TimeoutError:`, 22:40 `native storage shutdown failed: clean close was not confirmed`). `_spawn` latched `crashloop`, which reconciliation never retries, so nothing served until an operator restarted (42 and 69 minutes; the second boot then re-dispatched seven lanes at once). Decision: `LifecycleManager.restart` has one commit point, the stop of the old worker. Every refusal is decided before it, while the old worker serves: argument and environment validation, frontend and resident preparation, the configuration fence, the prepared environment's production admission and the resident hosts' stop/ensure refusals (`ResidentService.replacement_refusal`, the same checks `stop` and `ensure` raise). After it the manager completes the replacement. An explicit replacement retires a resident host's unconfirmed close, storage included ([native lifecycle](../NATIVE_STORAGE_LIFECYCLE.md#restart-upgrade-and-failures)), and kills a host past its existing stop budget. A replacement that still fails is a failed generation (`_replacement_failed`): it is charged to the existing windowed failure budget and reconciliation retries it with the existing backoff, reusing the restart's prepared launch (in memory) and explicitness (`replacementRetry` in the manager state); only an exhausted budget latches `crashloop`. The restart then answers `ok` with `retrying` instead of 409, so `serverctl.py restart` waits for readiness. The manager records the outcome as `lastRestart` in its state and `status` (`started`, `refused` with its stage, `retrying`, `deferred`, `spawned`, `paused`, plus `uncleanCloses`) and logs it in `server-manager.log`: `worker restart refused at <stage> stage ...; the serving worker is retained`, `explicit restart replaced a native storage host whose close was not confirmed: ...`, `worker replacement failed to start (failure k/5 ...): ...; retrying in Ns`, and `worker restart replacement spawned in Xs; recovered <service> after an unclean close`. `server_manager.read_restart_outcome` serves it to the Router's restart status ([ROUTER.md R9](../ROUTER.md#r9-the-owners-delegation-the-global-router-acts-for-the-owner-owner-decision-2026-11-06)). Alternatives rejected: a watchdog that re-drives a refused restart (a second lifecycle owner racing the manager, restarting into the same latch); retrying the start stage without retirement (the failed close refuses every retry); a new start-stage retry budget or timeout (principle 5; the worker failure budget already bounds a persistent failure). Verify `tests/server/test_restart_always_serves.py` (the real manager, API worker and resident storage host with injected stop outcomes), `test_only_an_explicit_replacement_may_retire_a_failed_storage_close` and the restart-status specs in `tests/router/test_owner_delegation.py`. Real-worker lifecycle tests retire every process under their `tmp_path` and fail when one outlives the test (`no_process_outlives_its_test`).
-
-**A full data volume refuses a restart before stop, never midway (2026-11-18).** Problem: at 11:15 the DolphinFS account quota refused file creates on `data/` (EDQUOT on `.native-storage-service.lock` and `server-manager-state.json.lock`, then EREMOTEIO on the state temp file) for about 20 s, just after a planned restart had stopped its old worker. `_replacement_failed` raised from its own `_save()`, the exception escaped `restart`, and the server came back only through the lifecycle monitor's automatic recovery (114 s after the request). Decision: the manager's state file is the restart's own durable dependency, so `restart` writes it once at the end of admission; an `OSError` there refuses at stage `state persistence` ("the server manager cannot write its state file ...") while the old worker keeps serving. After stop, failure records (`_refuse_restart`, `_replacement_failed`) persist best-effort through `_save_failure_record`: an unwritable state file is logged, the in-memory retry drives reconciliation, and its next successful save persists the state. This concerns only the manager's state file and refuses no user work (principle 3); it adds no free-space floor or setting (principle 5). Alternatives rejected: a free-bytes or inode headroom probe (the quota is per account and invisible to `statvfs` on this mount, which reports the 28 PiB pool with zero inode counts, and any threshold would be a tuning knob); making every `_save` non-raising (`stop` relies on its pre-signal save failing closed). Verify `test_an_unwritable_state_file_refuses_before_the_old_server_stops` and `test_a_quota_hit_after_stop_is_retried_instead_of_aborting_the_restart` in `tests/server/test_restart_always_serves.py`.
-
-**Settings restart uses fresh control code.** Problem: a serving worker can retain preparation and Supervisor protocol modules from before a source update. Decision: `serverctl_pkg/application_restart.py` runs preparation and deferred manager handoff in fresh interpreters rooted at the target checkout, using the same `serverctl.py` artifact owners and Supervisor generation protocol as CLI restart. The worker retains approval, task protection and HTTP presentation; preparation failure leaves it live and does not consume approval. Only changed managed engine pins return to its environment, guarded against concurrent overrides. Alternatives rejected: reloading live modules mutates serving dependencies; running blocking CLI restart inside the HTTP request can stop the caller before its response flushes. Existing bounded process supervision relays preparation phases, limits logs and joins cancelled descendants; the outer preparation budget is 2010s (native 1200s + frontend 660s + overhead), with no resident process or persistent log added. Three no-work controller round trips measured 0.90–2.30s on this loaded host, excluding builds. Manager-unavailable fallback retains the existing bounded re-exec and stamp rollback contract.
-
-**Restart callers and restart protection (owner decision 2026-11-06).** Three callers share `server_reexec`: Settings (`POST /api/v4/update/restart`, a human-approved token), `lib/auto_restart.py`, and the Global Router's `restart_server` under the owner's delegation ([ROUTER.md R9](../ROUTER.md#r9-the-owners-delegation-the-global-router-acts-for-the-owner-owner-decision-2026-11-06)), which runs the same preparation, has `lib/lifecycle_approval.accept_delegated_restart` commit the grant check, cooldown and restart stamp together, then hands off with reason `restart` (Supervisor source `application-restart`). `lifecycle_approval.decide` now accepts only the `human-ui` provenance the HTTP decide endpoint derives, and `serverctl.py` records its interactive-terminal and handoff-variable passes as their own approval records. Problem: landings and exports of the served checkout run outside conversations, so the shared restart-protection signal (`list_running_tasks`) could not see them and a restart could boot a half-landed tree. Decision: `scripts/git_land.py` (except `--check`) and `export.py` hold a marker under `<data root>/protected-steps/` for the run (`lib/runtime/protected_steps.py`); `list_running_tasks(user_id=None)` lists live markers as `protected-step:<id>` entries (a local one while its PID and start time live, another host's until removed), so Settings restart, automatic restart, `/health/quiescence` and the Router see them; owner-scoped projections (sidebar busy dots) do not. Alternatives rejected: `.git/index.lock` (held only for part of a landing, and by every Git command), conversation activity alone (misses terminal and background runs), a time-limited marker (a liveness knob). Verification: `tests/tasks_pkg/test_durable_activity_projection.py`, the protected-step spec in `tests/project_mod/test_git_land_script.py`, `tests/router/test_owner_delegation.py` and `tests/lifecycle_approval/test_operator_provenance.py`.
-
-**Managed workers take the current project `.env` (2026-10-23).** Problem: the long-lived Supervisor copied its own environment, a snapshot of whichever shell launched it, into every worker generation and overlaid only the lifecycle allowlist (`SERVER_ENV_KEYS` through `serverEnv`), while the worker's boot `.env` load never overrides an inherited name. Every other `.env` key stayed pinned to the daemon's launch shell: a corrected `CODEX_HOME` never reached restarted workers, which kept reporting `codex_home_unavailable`. Decision: `server_manager.managed_worker_environment()` is the one composition for `LifecycleManager._worker_environment` (restart preparation and every spawn) and `supervisor.do_start`: ambient copy, then every key the project's current `.env` declares (`tofu_dotenv.read_dotenv_values`, re-read per generation), then manager-owned keys (`TOFU_SERVER_WORKER`, `TOFU_MANAGED_BY`, console-log keys, `TOFU_PROJECT_PATH`, `PORT`), then validated `serverEnv`, then probed resource defaults for still-empty knobs. Keys the `.env` does not declare keep their ambient value, so deleting a line does not unset the name: the worker falls back to the Supervisor's ambient value (the launch-shell value, if it had one) until the Supervisor itself is relaunched from a clean environment; an in-place `/reload` keeps the same ambient environment. To clear a name, assign it explicitly empty (`NAME=`): the worker then receives an empty string, which the probed resource defaults and Tofu's `CODEX_HOME` readers (`lib/oauth/codex_*_login.py`) treat as unset; programs the worker launches still inherit the name, empty. Alternative rejected: remembering previously declared keys to unset them later adds hidden persistent state and cannot distinguish a deletion from an intended fallback to the launch environment. Every lifecycle read of the file (this overlay, the `SERVER_ENV_KEYS` view `project_server_env`, and the managed-pin refresh around preparation) goes through the same canonical reader (`_read_project_dotenv` over `read_dotenv_values`), so an unreadable, oversized or non-UTF-8 `.env` reads as empty everywhere: manager construction, restart preparation and `do_start` continue on the ambient composition, and the warning is logged once per distinct (path, failure) per process (at most 32 remembered, oldest evicted; a successful read clears it) rather than on every composition. The worker's own boot loader still rejects such a file (`server.py` exits 2 with `Invalid project .env`). Interpreter/loader bootstrap names (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`; `_DOTENV_EXEC_EXCLUDED_*`) are not overlaid: as before this decision, only the worker's post-start boot loader applies them from `.env`, and only when not inherited, so `.env` can steer the worker's child processes but never which code or native libraries the worker interpreter itself loads; set them in the Supervisor's launch environment to affect the worker. Alternative rejected: overlaying them would silently grant `.env` a capability the boot-loader contract never had. Native-engine and frontend preparation inherit the composed environment. `serverEnv` validation and persistence are unchanged, so an allowlisted key persisted by the last forwarding start/restart still outranks a later `.env` edit until `serverctl.py start`/`restart` forwards it again. Direct `python server.py` launches keep the shell-wins rule of `load_dotenv_file`. Alternatives rejected: making `load_dotenv_file` override globally breaks explicit shell overrides for direct launches; adding `CODEX_HOME` to `SERVER_ENV_KEYS` fixes one key and leaves the class; requiring operators to relaunch the daemon from a clean shell is an unenforced ritual that fails again at the next edit. Activation: `server_manager.py` and `supervisor.py` are in `SUPERVISOR_SOURCE_FILES`, so the next Settings restart (or `serverctl.py restart`) sees a stale generation, `/reload` re-execs the Supervisor in place (same PID and ambient environment) and the replacement worker receives the `.env` values. Verification: the `.env` composition specs in `tests/server/test_server_manager.py` and `tests/server/test_supervisor.py`.
-
-**Both restart doors apply the current `.env` (2026-11-06).** This narrows the `serverEnv` persistence described above: only recorded operator overrides still outrank a later `.env` edit. `serverEnv` keeps forwarded values, and the manager also records which of them were operator overrides (`serverEnvOverrides`: values that differed from `.env` at request time, plus an adopted live `PORT`). A restart without a forwarded environment (Settings restart, auto-restart) applies the current `.env` allowlist plus those overrides, which is what `serverctl.py restart` would forward, so an edited or deleted allowlisted `.env` key takes effect through either door. Problem: the browser door reused the stored snapshot and re-saved it, pinning every allowlisted `.env` value at the last `serverctl` run. Alternatives rejected: forwarding only shell keys from the CLI leaves the manager's own snapshot merge and older clients unchanged; dropping persistence loses explicit shell overrides across in-app restarts. State written before provenance infers it at load (a value equal to the current `.env` follows `.env`) without rewriting a file another host's manager may own. Verify `test_restart_without_forwarded_environment_applies_dotenv_like_serverctl`, `test_restart_without_forwarded_environment_keeps_the_adopted_live_port` and `test_state_without_override_provenance_infers_it_from_current_dotenv` in `tests/server/test_server_manager.py`.
-
-**Exited workers are reaped; zombies are dead (2026-10-25).** Problem: `_spawn` keeps its `Popen` only locally, so `subprocess._cleanup` reaps a dead worker at the manager's next `Popen` only within the image that spawned it. A `/reload` exec discards those objects, so a worker started before the exec and stopped after it stayed a zombie for the Supervisor's lifetime. Signal 0 still reaches a zombie and its cmdline reads empty, so `lib/server_boot/lock.py` counted a zombie lock holder as a live server and refused every replacement boot, and fault-dump pruning kept zombies' dumps. Decision: `runtime_guards.pid_is_alive` (re-exported by `server_manager`) is the one liveness rule for the manager, the instance lock and fault-dump pruning. A zombie (or dead) PID whose last thread exited is dead; a zombie leader with running threads, a PID that refuses signal 0 with `EPERM`, and an unreadable `/proc` stay alive (fail closed), and PIDs `<= 0` are never alive. `_record_planned_exit` and `_record_failure` record `proc_exit_observation` and save it, then `reap_exited_child` waits with `WNOHANG` for exactly that PID, and only when `/proc` shows a zombie whose parent is this process with the recorded start ticks. The module captures its children at import, which `supervisor.py` performs before starting any child, so after a `/reload` exec these are exactly the previous image's children. Each reconcile tick reaps those that have exited, including ones that exit later; every manager's recorded worker stays pending until that manager has observed and reaped it. Children this image starts are never candidates, so every `Popen` keeps its own exit status. Alternatives rejected: `waitpid(-1)` or a `SIGCHLD` reaper steals statuses from other `Popen` objects (preflight, `ss`); comparing child start ticks with a clock is unreliable because this container reports `CLOCK_BOOTTIME` and `/proc` start times on different bases; state-only zombie exclusion would release a lock that a still-running thread holds (see [defensive patterns](../DEFENSIVE_PATTERNS.md)); putting the sweep in `supervisor.py` was rejected because `git merge` rewrites a changed file by unlink and create, and the live Supervisor's ownership sentinel treats a missing `supervisor.py` as ownership loss and stops its worker. Activation: the next `/reload` re-exec reaps leftover zombies within one monitor tick and leaves the adopted live worker alone. Verification: `tests/server/test_supervisor_reexec_children.py` (real `/reload`-style exec), `tests/server/test_server_native_exit.py`, the zombie-holder specs in `tests/server_boot/test_instance_lock_reclaim.py` and `tests/cgroup_guard/test_loop_stall_watchdog.py`.
-
-**Supervisor ownership survives file replacement (2026-10-26).** Problem: `git merge`/`checkout` replace a changed file by `unlink()` then `open(O_CREAT|O_EXCL)` (strace, git 2.34), while the Supervisor polled `os.path.isfile(supervisor.py)` every ≤0.5 s and treated one miss as ownership loss: it persisted desired=stopped and stopped its worker, so any merge touching `supervisor.py` into the live checkout could stop the server. The declared owner (`TOFU_SUPERVISOR_OWNER_PID`) was probed with signal 0, so an exited-but-unreaped owner or a reused PID kept an ephemeral Supervisor alive. Decision: `server_manager.SupervisorOwnership` owns the rule and `ManagerHTTPServer.service_actions` only asks it. Ownership is lost when (1) `supervisor.py` stays missing for `SUPERVISOR_SOURCE_MISSING_GRACE_SECONDS` (10 s) in an intact checkout; (2) it is missing and the checkout directory is gone, or the path names a different directory than at start (`st_dev`/`st_ino`), confirmed by one more poll (`SUPERVISOR_CHECKOUT_MISSING_GRACE_SECONDS`, 0.5 s), because no git operation removes or replaces the checkout root; (3) the declared owner exited (zombie included) or its PID now has other start ticks. Only `ENOENT`/`ENOTDIR` count as missing; any other `stat` error neither confirms nor clears a miss. A miss and its end are logged (`ownership sentinel missing` / `reappeared`). Directory identity is consulted only while the file is missing, so a filesystem that renumbers inodes cannot stop a worker by itself; on this BeeGFS FUSE mount `st_ino` is stable (the git index's inode numbers equal the low 32 bits of current `st_ino` for files untouched since August). A checkout atomically replaced by another that contains `supervisor.py` is not ownership loss, as before. The watchdog's `_owner_alive` (`supervisor.sh`) applies the same zombie rule, so it does not restart a Supervisor that retired for its owner. Alternatives rejected: checking only that the checkout directory exists, because after a move the manager's next state write (`mkdir(parents=True)`) recreates the old path and a moved checkout then kept its Supervisor for the whole file grace; N consecutive misses, which depends on poll cadence when a slow FUSE rewrite spans several polls; watching the file's inode, which every merge changes. Verification: `tests/server/test_supervisor_ownership.py` (real Supervisor across a git-style rewrite, deleted checkout, moved-and-recreated checkout, zombie owner), the ownership specs in `tests/server/test_supervisor.py`, including the zombie-owner watchdog.
-
-**Worker exit status is held until retirement (2026-10-26).** Problem: `_spawn` dropped its `Popen`; CPython parks a dropped, still-running `Popen` in `subprocess._active`, and the manager's next `Popen` (the `ss` port probe in every reconcile, a preflight) reaped the exited worker before `_record_failure` read `/proc`, so 809 recorded failures carry no exit code or signal and no `exit observation` line. Decision: the manager keeps the generation's `Popen` (`_worker_process`) until it retires that generation. On Linux the status is still read from the unreaped zombie's `/proc/<pid>/stat` first, saved, and only then reaped through that `Popen`; without `/proc` the `Popen` return code supplies exit code or signal (`source: popen_returncode`; raw status and core flag unknown). Every retirement logs exactly one `worker process exit observation` line (planned exits at INFO, failures at WARNING), or `... unavailable` with the reason; a generation inherited across `/reload` keeps the inherited-child reaper above. Alternatives rejected: `waitpid(-1)` or a `SIGCHLD` handler (steals the statuses of preflight and `ss` children); recording the failure from a waiter thread (a second writer of lifecycle state racing reconcile). Verification: `test_real_worker_exit_status_survives_the_managers_own_subprocesses` (SIGKILL and stop of a real worker) in `tests/server/test_server_manager.py`.
-
-**A manager judges only workers it can observe (2026-10-26).** Problem: Supervisors on two hosts can serve one network-mounted checkout and share its `data/server-manager-state.json` and `logs/server-manager.log` (observed: the log's `worker failure 1/5 ... cause=unexpected_exit` lines, each about 6 s after a reload and followed by an `automatic-recovery` spawn that only a failing frontend preflight refused, came from a peer whose reload reaped PIDs above this kernel's `pid_max`, while the serving host's Supervisor never reloaded). The peer loads the shared state, whose worker and instance lock name the serving host, so `read_lock_status` says `running: False` (foreign lock), `_launcher_is_alive` looks the PID up in the peer's own PID namespace, and reconcile counted the absence as an exit, rewrote the shared state and tried to start a second worker against the same data directory. A peer `stop()` (for example on its own ownership loss) would also have persisted desired=stopped, which the serving host's manager loads at its next reload and enforces by stopping its worker. Decision: a worker recorded on another host, or an instance lock held by another host, puts reconcile and `status()` in `conflict` with the owning host in `lastError`; reconcile then records no failure, spawns nothing and does not write the state file, `stop()` refuses without persisting desired, and `_launcher_is_alive`/`_remembered_worker_status` never look up a foreign PID locally. Separately, a local worker that is still alive but holds no instance lock after the boot grace is `degraded`, never a failure, for the same reason a stalled loop is retained: counting it would start a second generation beside it. An explicit `start` on another host keeps its behavior, so an operator can move the service; after a host is recreated under a new hostname (this deployment's pod names have changed before), the new host's manager reports `conflict` until that explicit start, because it cannot tell a dead previous host from a live peer. Alternatives rejected: taking over once the shared state's `updatedAt` goes stale (a peer would start a second worker whenever the owner's Supervisor is down past the threshold while its worker still serves); refusing to load a state file written on another host (breaks an operator's host move and still lets a stale peer write); relying on `flock(data/.server.lock)` to stop the second worker (cross-host exclusion on the FUSE mount is unverified, and the spawn already runs preparation and storage startup first). Retiring the peer itself needs an operator on its host. Verification: `test_manager_never_judges_or_replaces_a_worker_recorded_on_another_host`, `test_foreign_instance_lock_blocks_automatic_spawn`, `test_live_generation_without_the_instance_lock_is_never_replaced` in `tests/server/test_server_manager.py`.
-
-**Liveness consumers share the zombie rule (2026-10-26).** The rule moved from `server_manager.py` to the stdlib-only `runtime_guards.py` so `lib`, the boot lock, scripts and the Supervisor import one implementation. Migrated where an exited, unreaped child or a zombie lock holder could read as alive: local model engines (`lib/local_serve/_process.py`; start drops the engine's `Popen` after readiness), fault-dump pruning (`lib/logging_pkg/log_retention.py`; run by the Supervisor, whose dead worker is its child), the storage cutover's Web lock holder (`lib/storage/storage_boundary.py`), the Supervisor's declared owner (`SupervisorOwnership`, replacing `supervisor.pid_is_alive`), the watchdog owner check (`supervisor.sh`) and the sidecar crash benchmark (`scripts/tofudb_perf_compare.py`; the killed sidecar is its own child until the runtime monitor polls it). Kept, because no zombie can be misread there: `lib/compat/_platform.py` `is_process_alive` and `supervisor._pid_is_server` (no production caller; the latter serves only the legacy `read_status`/`do_start`/`do_stop`, which the HTTP handler never calls); `lib/storage_authority_sql/offline.py` (the following flock probe already reports a lockless zombie dead); `lib/storage_authority_sql/preflight.py` (Windows-only branch; POSIX uses flock); `backup_policy.py` and `shipper.py` (temporaries' authors are sidecars, reaped by their StorageSupervisor before the reclaiming successor starts; offline CLIs are waited by their caller; orphans go to PID 1); `lib/tasks_pkg/background_commands.py` (the launching thread waits its `Popen`, recovered records are orphans PID 1 reaps, and the start time is also checked). Verification: `tests/server/test_zombie_liveness_consumers.py` and the zombie-engine spec in `tests/local_serve/test_local_serve_process.py`.
-
-Activation of the four records above: `server_manager.py`, `supervisor.py` and `runtime_guards.py` are Supervisor source files, so the next Settings restart or `serverctl.py restart` re-execs the Supervisor in place; that `/reload` also reaps the zombies the pre-2026-10-25 image left. A running watchdog keeps executing its already-open `supervisor.sh` until it is relaunched.
-
-**A scratch server never serves another live server's project (2026-11-13).** Problem: a scratch preview server followed the `tests/AGENTS.md` recipe (`TOFU_RUN_SERVER=1`, a scratch `TOFU_DATA_DIR`, a free port) but inherited `TOFU_PROJECT_PATH` from the Tofu shell that launched it, which exports the production project root. Its own data root gave it its own instance lock, so nothing stopped it from treating the production checkout as its project: the storage supervisor's project root, lifecycle approvals and command control all follow `TOFU_PROJECT_PATH`. Decision: a `TOFU_RUN_SERVER` start, once it holds its own instance lock, reads the project's server lock, `<project>/data/.server.lock` (the file `read_lock_status` and `supervisor.py` read). When another live server holds it, the start fails before application assembly with the typed `ProjectOwnedByAnotherServer` (`lib/server_boot/lock.py`), whose message names the owner as `pid@host` with its command line and says to set a scratch or workspace `TOFU_PROJECT_PATH`. Ownership follows the instance lock's own reclaim rule: a dead local pid owns nothing, while an owner on another host or one with an unreadable identity counts as live. A server whose own lock is the project's lock is that project's server, already serialized by the instance lock, and a re-exec keeps its pid; manager-launched workers (`TOFU_SERVER_WORKER`), `asgi.py` and `local_kernel.py` are not affected. No setting relaxes it: a scratch server needs its own project path. The recipe now sets `TOFU_PROJECT_PATH` explicitly. Alternatives rejected: scrubbing `TOFU_PROJECT_PATH` in `server.py` (a deliberate project path from an explicit launcher looks identical, and a server would silently move to its code checkout, the same production checkout when started from the shared tree); a second flock on a project-level file (another lock in every production start path, plus restart ordering, to stop a mistake the existing lock file already identifies); probing the owner's flock (that would contend with a restarting production server on its own lock). Verification: `tests/server_boot/test_scratch_server_project_ownership.py`, including a real `server.py` scratch start with the inherited project path, which exits with the owner named.
-
-**The instance lock also excludes on Windows (2026-11-25).** Problem: `lib/server_boot/lock.py` imported `fcntl` and, on any platform without it (every Windows desktop host), logged `[Lock] fcntl unavailable on this platform — skipping instance lock` and returned success, so two processes could claim one data root; an unopenable lock file took the same silent best-effort path. Decision: `_platform_lock_adapter()` selects one exclusive primitive per platform — POSIX `flock(LOCK_EX|LOCK_NB)`, Windows `msvcrt.locking(LK_NBLCK)` on the first byte of the same `.server.lock` — and `_acquire_instance_lock` returns `(False, None)` when no primitive or no openable file exists, which every entry point (`server.py`, `asgi.py`, `local_kernel.py`) already turns into a refusal with the existing `TOFU_SKIP_LOCK=1` escape. Windows releases byte-range locks in the kernel on process exit (crash or `TerminateProcess`) and Python file handles are non-inheritable, so a contended region always names a live owner: content-based stale reclaim stays POSIX-only, and a stale `<pid>@<host>` stamp without a live region is overwritten after acquisition. Windows liveness uses `lib.compat.is_process_alive` (`OpenProcess`), never `os.kill(pid, 0)`, which on Windows would terminate the holder. Alternatives rejected: `CreateFile` with no share mode (a second handle could not even read the owner stamp or heartbeat); keeping the platform skip behind a new opt-in switch (one contract, not another way to run unlocked); reclaiming on Windows by PID (the kernel lock already decides, and unlinking could free a live holder's inode). Verification: `tests/server_boot/test_instance_lock_windows.py` (injected fake `msvcrt`: second holder refused, same-process re-acquire refused, abnormal-exit recovery, no content reclaim, missing primitive/open failure refuse to run) plus the unchanged POSIX specs in `tests/server_boot/test_instance_lock_reclaim.py` and `test_instance_lock_wedge_reclaim.py`. The Windows branch's evidence is simulated with an injected `msvcrt`; this checkout has no Windows runner, so the CRT call itself remains unverified here.
-
-**A serverctl start never acts on another live instance (2026-11-17).** Problem: `serverctl.py` took its project from the inherited `TOFU_PROJECT_PATH`, so a start from a worktree shell deployed the engine into the live checkout and launched a second manager; the manager read its worker's lock at `<project>/data` although a worker on `TOFU_DATA_DIR` writes it under that data root; every instance stamped the one host-global heartbeat the live manager reads. Decision: `serverctl.PROJECT` is the checkout holding `serverctl.py`; instance actions (start, stop, restart, ensure, install-recovery, prepare-frontend) exit 2 with `InheritedInstanceEnvironment` under another checkout's `TOFU_PROJECT_PATH`, and `ensure_manager` raises `ManagerServesAnotherProject` instead of launching a watchdog on a manager port another project's manager answers. `server_manager.worker_data_directory` resolves the worker's data root from ambient, project `.env` and `serverEnv` (the `managed_worker_environment` precedence) for `read_lock_status`; the heartbeat defaults to one file per data directory (`runtime_path_policy.instance_heartbeat_path`), read alike by `lib/server_boot/lock.py`, the manager and `deploy/tofu_guard.sh`. Read-only commands (`status`, `doctor`, `logs`) still run anywhere. Alternatives rejected: a deny list of inherited names scrubbed by serverctl (the exported identity grows over time; the scratch-server recipe already chose an allowlist); keeping the shared heartbeat and requiring every launcher to set `TOFU_HEARTBEAT_DIR`. Activation: the manager re-execs on its next generation check (`server_manager.py` is a supervisor source); the live API host writes the per-data-root heartbeat after its next restart, which the refreshed manager reads. Verification: `tests/server/test_start_never_acts_on_another_instance.py`.
-
-**A refused restart names every bridge, and an isolated Supervisor never takes the live one's entries (2026-11-17).** Problem: the Router restart od-81d08dc3 settled `restart_bridge_refused` with only "Every restart bridge refused". In fact the manager delegation timed out: `refresh_supervisor` polled 12 s inside the delegate's 45 s child, and launched a rival `supervisor.sh daemon` into the healthy manager's slower re-exec. The in-place re-exec was then attempted in the execution host, where `server.py` never installs its shutdown bridge. Separately, a watchdog that an isolated test launched from the live checkout on another `TOFU_SUPERVISOR_PORT` had overwritten `data/supervisor.pid`.
-
-Decision:
-- `perform_server_reexec` returns a `ServerReexecOutcome` whose `refusals` name each bridge and its exact reason (`manager delegation: <delegate error>`, `in-place re-exec: <reason>`). The Router's settled record, its audit line and the Settings-restart notice carry that detail.
-- Without an installed shutdown bridge, the in-place re-exec is skipped with its reason before any storage-engine preparation (audit `self_update_inplace_reexec_skipped`).
-- The delegate child fixes one deadline when launched (`--deadline-at`); the refresh polls for everything that deadline leaves after the `/restart-deferred` acknowledgement (`DEFERRED_RESTART_REQUEST_SECONDS`), and each probe is bounded by the time remaining. An accepted reload never launches a second Supervisor.
-- `supervisor.sh` keys its PID file and launch lock per supervisor port. The default port 15001 keeps `data/supervisor.pid` and `.supervisor-launch.lock`, so a watchdog started before this change stays addressable. Any other port uses `supervisor-<port>.pid` and `.supervisor-launch-<port>.lock`. A non-numeric port exits 2.
-
-Alternatives rejected:
-- Relaying the in-place re-exec from the execution host to the API process over the loopback bridge relay. That `execv` replaces only the API: the execution host is a manager-owned resident service, replaced only when the manager spawns (`_ensure_resident_services`). The fallback, which runs exactly when the manager is unreachable or slow, would therefore leave every task, the Router and the tools on the old generation, with API/execution skew, and report a restart.
-- Keying every port, the default included, by its number. The live watchdog's existing entry would vanish from `status`/`stop`/`daemon`, and the next launch would add a rival.
-- A longer fixed refresh default, a second clock that the outer child kill can overtake.
-
-Activation: `supervisor_protocol.py` is a Supervisor source, so the next restart reloads the manager, and the fixed client performs that reload. The running watchdog keeps executing its already-open `supervisor.sh` until it is relaunched.
-
-Verification:
-- `test_every_bridge_refusing_names_each_bridge_and_its_reason_from_the_execution_host` (real `perform_server_reexec` under the delegated restart) in `tests/router/test_restart_notice.py`.
-- `test_the_restart_delegate_waits_out_a_reexec_slower_than_twelve_seconds_within_its_budget` (real delegate child against a real Supervisor that re-execs in 15 s), `test_refresh_waits_out_a_slow_accepted_reexec_without_launching_a_rival`, `test_isolated_supervisor_from_the_same_checkout_never_overwrites_the_other_pid_entry` (two real Supervisors from one checkout) and `test_the_default_supervisor_port_keeps_its_established_pid_entry` in `tests/server/test_supervisor.py`.
-
-**A scratch server never serves open auth beyond loopback (2026-11-13).** Problem: GAME-UI-2's first scratch server (10:24-10:27) bound `0.0.0.0` with open auth, in which every request is the local admin, while carrying the production `TOFU_PROJECT_PATH`. `server.py` binds every interface by default (owner decision 2026-08-04, for the desktop-agent LAN flow) and the auth mode defaults to `open`; the boot banner (`lib/server/server_boot_report.py`) only warns about the combination. Decision: a `TOFU_RUN_SERVER` start whose auth mode is `open` refuses a non-loopback bind before it listens, with the typed `UnauthenticatedNetworkBind` (`lib/server_boot/exposure.py`), whose message says to bind `127.0.0.1` or require credentials (`TOFU_AUTH_MODE=private`). Loopback is `localhost` or a loopback IP, IPv4-mapped included; `0.0.0.0`, `::`, any other address and any other host name are not. Production's own launch is unaffected, because the guard is evaluated only for `TOFU_RUN_SERVER=1`. Production serves as a manager worker (`TOFU_SERVER_WORKER=1`, `TOFU_MANAGED_BY=supervisor`, no `TOFU_RUN_SERVER`: read from `/proc/<pid>/environ` of the serving pid on 2026-11-13) that binds `0.0.0.0` in the default open mode (no `data/config/auth.json`, no `BIND_HOST`) behind its outer boundary, the case the banner's warning describes. The desktop app's `TOFU_RUN_SERVER` child pins `BIND_HOST=127.0.0.1` (`desktop/launcher.py`); bootstrap, Docker and install starts never set `TOFU_RUN_SERVER`. No setting relaxes the guard: the existing `TOFU_AUTH_MODE=private` is the only way to serve a network address. The recipe binds `127.0.0.1` and clears the conftest's inherited lifecycle variables, which now include `TOFU_PROCESS_ROLE`: GAME-UI-2's `scratch-server.sh` had to clear it too, since commands the live server runs carry its execution host's role. Alternatives rejected: refusing open auth beyond loopback for every start (production itself would refuse at its next restart); changing the bind default to loopback (reverses the owner's 2026-08-04 decision for every launch); a warning only (already exists, and nothing read it). Verification: `tests/server_boot/test_scratch_server_network_exposure.py`, including a real `server.py` scratch start on `0.0.0.0` that exits before listening.
-
-**A refused reload never signals the manager (2026-11-06).** Problem: `supervisor_protocol.refresh_supervisor` treated every non-ok `/reload` answer (409, 403, a transport timeout) as a pre-protocol Supervisor and SIGTERMed its verified PID. A running manager checks `expectedFingerprint` against disk hashed with its own loaded `SUPERVISOR_SOURCE_FILES`, so the first generation that extended that list (2026-11-05 23:38, this host's per-minute cron `serverctl.py ensure`) was refused with 409. The signalled manager's resident storage host drained with it, and the watchdog's successor left the preserved worker without storage for 1 h 40 min ([native lifecycle](../NATIVE_STORAGE_LIFECYCLE.md#restart-upgrade-and-failures)). Decision: a manager whose `/health` reports `protocolVersion` is never signalled; its refusal or a failed request is a typed `SupervisorRefreshError` carrying its message. A 409 whose `diskFingerprint` differs from the loaded `sourceFingerprint` proves the manager stale by its own definition, so the client reloads to that digest once and verifies the re-executed image with its own definition. Retirement remains only for a verified pre-protocol manager whose `/reload` answers 404. Alternatives rejected: teaching `/reload` to accept a differing request fingerprint leaves every already-running manager on the old check until it is restarted; importing the new closure into the old manager to hash it runs unloaded code in the long-lived process; restarting the manager for a closure change drains every manager-bound resident service. Activation: this change keeps `SUPERVISOR_SOURCE_FILES` unchanged, so the running manager's own check accepts it and the next `serverctl.py ensure` re-execs it in place. Verification: `test_real_supervisor_reloads_in_place_when_its_closure_definition_changes`, `test_refresh_never_signals_a_manager_that_speaks_the_reload_protocol` and `test_refresh_retires_only_a_verified_pre_protocol_manager` in `tests/server/test_supervisor.py`.
-
-**The closure definition is read from disk, never from the import (2026-11-18).** Problem: a long-lived importer (the serving worker that runs the delegated restart's refresh, and the manager itself) hashed disk with the `SUPERVISOR_SOURCE_FILES` it imported at boot. After a landing extended that list, the stale worker and the stale manager agreed on the old-list digest, the manager accepted `/reload` and re-execed in 0.4 s, then reported the new list's digest; the worker polled for its own digest until its 42 s budget expired and refused the owner's restart as `restart_supervisor_stale`, and every retry got 409 because the current manager's disk digest never equals the worker's. The timeout also reported the exec gap's socket error ("connection refused") although the manager answered healthy for 41 s. Decision: `supervisor_source_fingerprint` hashes the list that the project's `supervisor_protocol.py` declares on disk (parsed with `ast`, falling back to the imported list only when that file is unreadable or mid-write, which still changes the digest because the file is in the closure), so every process computes one definition for one disk state; a healthy `/health` answer replaces the last transport error, and the timeout names the answered and expected generations. Alternatives rejected: a longer refresh budget never converges because the digests differ permanently; trusting any re-executed manager whose `startedAt` advanced proves a restart, not that it loaded the current disk; reloading `supervisor_protocol` inside the serving worker mutates its live dependencies. Activation: the fix lives in the refreshing process, so a worker that imported the older module keeps refusing until it is replaced by a path that runs fresh code (a new `serverctl.py`/`request_deferred_worker_restart` process). Verification: `test_a_client_that_loaded_an_older_closure_list_still_proves_the_reexec` and `test_refresh_timeout_names_the_generation_the_manager_answers` in `tests/server/test_supervisor.py`.
-
-Frontend validation always runs the target checkout's verifier in a fresh interpreter, including in-app restart of the current checkout. Problem: the serving worker caches validator code and the authoring-input inventory at import time; after an update, Node can build with new rules while that worker rejects the valid graph using old rules. Decision: check the complete graph and source freshness with the target generation before and after repair. Alternatives rejected: repeated rebuilding cannot reconcile different rules; reloading modules inside the serving worker mutates its live dependencies.
-
-**Restart preparation cache.** Reuse, download and compilation run only under an operator's audited override; otherwise restarts deploy certified engines only ([engine certification gate](../NATIVE_STORAGE_LIFECYCLE.md#engine-certification-gate)). Problem: preparing a source checkout compiled from a new random directory on every attempt, invalidating Cargo's source-path and mtime evidence; already compiled matching local engines were ignored. Decision: under the existing preparation lock, reuse a matching local release or update-build artifact before downloading or compiling, retaining source, transport, disposable semantic-probe and deployment-pin checks. Builds use one owned `target/update-source-root/packages/tofu-db` snapshot, preserve unchanged file bytes/mtimes, and remove deleted inputs and empty directories. Transitive path dependencies (e.g. `tofu-runtime` and its vendored `tofu-rayon-core`) are build inputs too: they are mirrored as sibling crates beside the snapshot so their Cargo-relative locations still resolve, and the compiled source identity hashes every mirrored crate keyed by package name, so a sibling edit both invalidates the engine and stays compilable from the snapshot. This is reconstructible cache, bounded to one source tree and the existing Cargo target, never user state. Problem: staging the crate directly below `target/` made external root inputs resolve into retained source and fail the unowned-file guard. Decision: mirror the repository layout inside the owned build tree, including external inputs and ownership ledgers. Reusing source files or weakening the guard is rejected; `test_native_engine_root_inputs.py` verifies actual build composition and preservation of existing foreign files, including redirected snapshot ancestors. See [storage operations](../STORAGE_OPERATIONS.md) for optimized restart builds and actual preparation progress. Alternatives rejected: compiling the changing live checkout loses snapshot isolation; trusting a cached path without identity/semantic checks can activate an incompatible engine. Frontend build-lock acquisition waits at most 60s, reports contention and revalidates after acquisition so waiters reuse a new publication. Failure retains the serving process and approval; a first-paint size-budget violation does not refuse — automatic preparation publishes the complete validated graph and reports the overage (owner decision 2026-11-27, [first-paint ceiling](../FRONTEND_ARCHITECTURE.md)). **Source-change recovery:** source changes during engine preparation are recovered inside that same lock, with at most three attempts and a two-second settling pause, all charged to the original total deadline. A typed source-drift failure discards the stale candidate before publication and refreshes the build snapshot; incompatible artifacts without source drift, storage-configuration changes and cancellation are not replayed. The existing preparation projection reports `retrying` in English and Chinese without starting shutdown or readiness probes. Continued source churn returns an actionable refusal: the server is still running, finish the update/source edits and choose Restart again; no manual build or cache cleanup is required. Once publication has started, a source change refuses activation rather than replaying with stale pins. Problem: a successful compile could become incompatible before publication and force users to guess whether another restart would help. Alternatives rejected: weakening identity checks, endless retries, retrying after shutdown, or silently accepting changed storage selection. The conversation-search generator emits the same declared volume policy for Rust and Python, keeping fresh validation imports consistent with native bounds. Embedded candidate refusals preserve the bounded loader/subprocess error and distinguish malformed metadata, source mismatch and allocator mismatch. Problem: collapsing every attestation failure into an incompatibility message hid load errors and timeouts. Alternative rejected: accepting a library based only on file presence or binary metadata weakens pair admission. Source builders probe Node before use, skip unusable interpreter siblings and PATH candidates, and honor an explicit `TOFU_NODE` executable without fallback. In-app restart preparation captures the bounded build-output tail and includes it in the refusal message for both legacy and v4 problem responses; the browser displays the reason as text and the v4 request ID for log correlation. Problem: stderr-only build failures and discarded v4 detail left operators with an exit code and no cause. Alternative rejected: asking operators to rebuild manually before obtaining evidence. The browser describes application preparation, including the storage engine, rather than mislabeling compilation as frontend work. Live evidence on 2026-09-30: engine compilation consumed 289s, frontend rebuild/validation 48.9s; this optimization targets repeated preparation and does not claim a cold compile is instantaneous. For network/userspace checkouts, the stdlib manager routes CPython bytecode to a verified host-local private namespace keyed by project and interpreter. Its adaptive 16..64 MiB personal budget, 100,000 entries, 64 namespaces, seven-day TTL, 256 MiB reserve and manager-held lease make it disposable and race-safe; explicit Python policy wins and setup failure falls back to normal imports.
-
-HTTP assembly compresses eligible whole responses outside the serving loop. Static artifacts may use their content-addressed 48-entry/8 MiB cache ceiling; dynamic responses are never cached. Bodies below 1 MiB and every distributed response use Brotli q4/gzip 6; personal-mode bodies >=1 MiB use Brotli q2/gzip 1 to bound CPU. This topology has no per-request inference or unbounded queue; the application default executor remains the execution boundary.
-
-`lib/process_roles.py` is the sole role-to-capability table. API replicas own
-frontend/catalog/request services, workers own task recovery/execution, and
-schedulers own timed jobs and event maintenance. Personal mode is always
-`all`; distributed split roles must not infer ownership from which route or
-module happened to be imported.
-
-Outbound requests and model requests share
-`lib/http_transport/connection_setup.py` for private adapter pool classes;
-managed sessions' connections also join an owner's bound
-`RequestInterruption` (`lib/http_transport/interruption.py`, see
-[NETWORK.md](../NETWORK.md) "Owner interruption").
-Problem: urllib3 can label a stalled proxy CONNECT or TLS handshake as a
-response-read timeout after the proxy TCP connection succeeds, causing a
-long-poll consumer to silently ignore an unavailable connection. Decision:
-classify at `connect()`, before application bytes are sent. Model upload
-budgets remain an additional policy on the same adapter. A delivered request
-that times out reading its response keeps its read-timeout semantics and does
-not charge proxy health. Alternatives rejected: parsing exception messages,
-shorter timeouts, or retrying possibly delivered requests.
-
-`lib/network_routes.py` owns process-local reachability and recovery for all
-managed outbound HTTP, SDK and subscription requests. `lib/proxy.py` supplies
-eligible routes; request adapters own connect-only failover and prepared-body
-lifetime. See [NETWORK.md](../NETWORK.md). The old `netpath` polling service is
-not started; Settings retains its response shape as a projection of the common
-route manager. Idle health retention reuses the existing 64-origin/24-hour
-cache policy and never caps accepted requests or active probe work.
-
-Learned routing state is only invalidated by a real topology change.
-`set_proxy_pool` and `set_bypass_domains` compare the applied value first and
-return without clearing health/choice caches, bumping the topology epoch, or
-resetting egress/netpath measurements when it is unchanged. Problem: Settings
-Save re-POSTs the complete pool and bypass editor state on every save, so an
-unchanged save used to invalidate every learned verdict and clear each host's
-chosen path — hosts fell back to unmeasured routing, the prober re-probed them
-through ~1s proxy round-trips, and user requests took the slow evaluation path
-right after a save. Decision: idempotency at the runtime applier, not at the
-route, because pool/bypass are also applied at startup and from adapters.
-Alternatives rejected: comparing in the HTTP route would leave every other
-caller pair invalidating; keeping a "was this a no-change save" flag at the
-route cannot survive the concurrent-writer read-modify-write.
-
-The public orchestrator probes are `/health/live`, `/health/ready`, and `/health/startup`. Liveness performs no dependency I/O; readiness/startup project only lifecycle state, process role, and a storage-ready boolean (diagnostics stay authenticated). `/api/health` is the identity/liveness projection, `/api/ready` the dependency-readiness projection used by the personal UI. Readiness carries the serving PID so the manager proves locked-worker identity and dependency readiness in one request; older-generation workers fall back to `/api/health`. A live-but-unready worker is degraded. The manager logs that state at ERROR once per distinct cause and logs its end with the unready duration. When the native storage host's own record says `failed` (for example a latched restart breaker), the cause and `serverctl status` name that verdict and its remedy, an explicit restart. While storage is fenced no storage-backed alert can deliver, so server-manager.log and the manager status are the outage's evidence (2026-11-11: 92 silent minutes). Probe failure and stale heartbeats preserve the live owner for in-place recovery; see [the reliability contract](../runbooks/RELIABILITY_RUNBOOK.md).
-
-**The serving code fingerprint is frozen at boot.** Problem: `code_fingerprint()`
-was computed on first use. The API host's ready banner reads it at boot, but the
-execution host first read it when `restart_server` ran. In the 2026-11-10 restart
-33ce4175 had served since 11:06 the day before, and the checkout had moved to
-cc34c56e at 03:44. The restart notice therefore claimed
-"Code: cc34c56eb9a6 -> cc34c56eb9a6". Decision: every serving process (API host,
-asgi, execution host) calls `boot_identity.capture_code_fingerprint()` when it
-registers its lifecycle (`server_runtime_lifecycle.register_runtime_lifecycle`).
-The capture is one daemon thread, so boot never waits for `git diff HEAD`; the
-first value stored wins. The notice's old code is the accepting process's boot
-value, and its new code is the next generation's boot value. Alternatives
-rejected: computing at module import has side effects in every importer and
-test; a synchronous capture adds the multi-second FUSE `git diff` to boot; a
-re-read of the checkout at notice time describes disk, not serving code.
-Verify `tests/router/test_restart_notice.py`
-(`test_the_notice_compares_the_code_each_generation_served_after_the_checkout_moved`)
-and `tests/boot_identity/`.
-
-**Pending source changes.** Problem: `/update/check` generated a complete text
-patch even after HEAD already proved that the source differed from the frozen
-boot fingerprint. Decision: a changed short HEAD establishes `pending=true`;
-`git diff --quiet HEAD` supplies the fresh tracked-edit boolean without rendering
-the patch. A failed dirty probe reports `dirty=null`. A matching short HEAD
-still compares the complete fingerprint, including uncommitted edits and the
-full commit identity. The boot fingerprint format and health path are unchanged.
-Alternatives rejected: a TTL could hide a new edit; dropping the diff for matching
-HEAD would miss the dominant uncommitted-edit workflow. On the live Codelab
-checkout, ABBA (eight calls per leg, identical results and stable HEAD) reduced
-this changed-HEAD computation from 1744/1689 ms to 561/375 ms wall median,
-and 451/462 ms to 108/52 ms process-plus-child CPU median. These are measurements
-of the Git computation, not the whole update endpoint or the unchanged-HEAD path.
-Verify `tests/boot_identity/`, updater and health-liveness contracts.
-
-**One repository observation per update check.** Problem: each `/update/check`
-spawned `git rev-parse --git-dir` for the checkout probe and `git rev-parse HEAD`
-twice for the pending-code fingerprint; on a loaded server every child costs
-several GIL hand-offs. Decision: `observe_repository()` runs
-`git rev-parse --git-dir HEAD` once (rev-parse sets up the repository before
-parsing arguments, so the git-dir line proves discovery and HEAD resolves as
-`rev-parse HEAD` would); the update check and `pending_code_changes` both take
-that observation, and a resolved HEAD is never read again for the fingerprint.
-An unresolved HEAD is still re-read. Alternatives rejected: caching checkout
-availability or HEAD by inode/mtime is not exact for a repaired or rewritten
-repository; deriving the tracked-edit verdict from the TTL-cached `git status`
-would serve a stale or differently defined `dirty`. Cold checks remain dominated
-by `git status --porcelain`'s untracked-file walk, which the payload's
-`blocking` list requires. Against the shared checkout (8 requests per leg),
-child processes fell from 5 to 3 (cold) and 4 to 2 (warm status), and warm
-checks from 61 to 48 ms idle and 709 to 343 ms with three CPU-bound threads;
-payloads were identical. Verify `tests/self_update/test_repository_observation.py`.
-
-**Update source follows the checkout's upstream.** Problem: the updater pulled
-a hardcoded `origin`/`main` and compared against GitHub release tags, so an
-internal clone whose only branch is `master` (each push one release snapshot
-that bumps `VERSION`) could not apply (no remote ref `main`) and its check
-reported an unrelated GitHub version. Decision: `resolve_update_upstream()`
-gives check and apply one remote/branch: explicit `TOFU_UPDATE_REMOTE` /
-`TOFU_UPDATE_BRANCH`, else the current branch's `branch.<name>.remote` /
-`branch.<name>.merge`, else `origin`/`main` for a detached or untracked HEAD.
-When that remote's URL (`git ls-remote --get-url`) is `github.com/<UPDATE_REPO>`
-(https, ssh or scp-like, optional `.git`) or `TOFU_UPDATE_REPO` is set, the
-check keeps the release-tags API; otherwise it fetches the upstream and compares
-the fetched commit's `VERSION`, with the same payload (`tag` is the fetched
-commit), failure kinds, result cache and failure backoff. Non-git installs keep
-the tags check and tarball overlay. A cold git-upstream check spawns at most
-seven git children per cache period; warm checks spawn none of them.
-Alternatives rejected: seeding `TOFU_UPDATE_*` into the internal export fixes
-one channel with configuration that drifts from the clone's real upstream;
-`git ls-remote` yields a commit, not a release version; reading `VERSION`
-through one Git host's REST API ties the check to that host. Verify
-`tests/self_update/test_self_update_upstream.py`.
-
-`/api/health` additionally carries `bootProfile`: the previous boot's measured per-phase startup timings (`{phases: [{key,label,index,duration_s}], ...}`), persisted by `lib/boot_profile.py` at readiness and keyed by the same 9-phase ordinal/key catalog as `lib/startup_phases.py`. Only the readiness-owning API host writes it (`readiness_owner`); the resident execution host boots the same data root with fewer phases and must not overwrite the shape the next restart budgets from. The in-app restart progress bar (`frontend/src/runtime/sections/update.js`) budgets its phase bands from this host's own observed boot shape and eases inside a running phase's measured duration; time alone never reaches that phase's end, so only the next server phase proves completion. The field is absent on a first-ever boot (and the execution host's readiness phase has no measurement yet), where the client falls back to equal phase shares and the mean measured duration. A boot never fails over this telemetry: persist/load are best-effort and schema-gated. The bar reports three truthful stages: request preparation, a bounded drain band labelled shutdown that eases while the old process still answers, then the measured boot timeline anchored at the first failed health probe (old process gone); the changed-bootId check makes early answers from the old process harmless. A phase key the browser catalog does not know falls back to the server label or built-in copy, never to the raw `update.phase.*` key.
-
-Successful high-frequency `/api/live` and `/api/ready` probes are filtered from the durable access log; repeated failures retain their first-two, power-of-two, and five-minute checkpoints while request metrics keep the exact count. Probe cadence and fault detection are unchanged.
-
-**Startup helpers are never looked up by module name (2026-11-26).** Problem:
-the Windows desktop build (0.19.3) started, then exited 1 with
-`AttributeError: module '__main__' has no attribute '_fault_dump_limits'`
-raised from `LoopWatchdog.start`, so Hypercorn aborted the lifespan and the
-node's local link stayed unreachable. `desktop/launcher.py` self-relaunches as
-`runpy.run_module('server', run_name='__main__')`, which executes `server.py` in
-a throwaway globals dict: `sys.modules['__main__']` stays bound to the launcher
-and no `sys.modules['server']` entry is created, so `hooks=sys.modules[__name__]`
-handed the watchdog the launcher object. Storage recovery failed the same way
-in the next phase (`_start_log_aggregate_runtime_after_recovery`, resolved
-through `sys.modules.get('server') or sys.modules.get('__main__')`).
-Decision: name-based module lookup is not an ownership boundary. The watchdog's
-helpers are owned by `lib/server/server_fault_watchdog.py` and
-`lib/server_boot/lock.py`, and `lib/server/server_loop_watchdog_hooks.py` is the
-one provider composed from them; `register_serving_loop_lifecycle()` resolves
-`None` hooks through it and rejects an incomplete provider with a `TypeError`
-that names every missing helper at the composition boundary. The boot handoff
-is late-bound through the executing module's own globals
-(`lambda: _start_log_aggregate_runtime_after_recovery()`), which keeps the
-re-exec freshness `test_restart_smoke` needs without any `sys.modules` name,
-and `server_assembly.inject_runtime` refuses a non-callable handoff.
-Alternatives rejected: catching `AttributeError` at either call site (leaves the
-launcher path quietly degraded and hides the next missing helper); specializing
-`runpy` with `alter_sys=True` (production keeps a launcher-owned `__main__`, and
-the frozen bundle must not depend on that flag); looking up `'server'` first
-(the name is absent under the launcher and ambiguous under a re-exec). Verify
-`tests/server/test_loop_watchdog_hooks_provider.py`; a real scratch server
-started through the launcher's `runpy.run_module` form reaches `ready` with
-`Loop-stall watchdog armed` in `logs/app.log` and no traceback.
-
-The lightweight sidecar owns a separate, deliberately smaller ASGI assembly: it
-imports `tofu_agent.runtime`, not `server.py`, and exposes only health,
-capabilities, agent submission, process-memory task replay, abort, and custom
-tool resolution. A non-loopback bind is default-deny without a bearer token; it
-must never grow storage, accounts, billing, conversation, or frontend lifecycles.
+`tofu-manager` is the sole lifecycle authority. It owns:
+
+- `data/server-manager-state.json` and `logs/server-manager.log`;
+- the manager HTTP protocol and `tofu ctl` operations;
+- the restart commit point, failure budget and recovery slot;
+- resident storage/execution child ownership and leases;
+- source/build fingerprints and the native certification gate.
+
+`tofu-server` composes one process from the native front host, one storage.v2
+client, the in-process push hub, the resident execution host and explicit
+manager/engine/execution ports. Its lifecycle is monotonic
+`starting → ready → draining → stopped`. A named `TOFU_FRONT_UPSTREAM` is a
+typed configuration error; unclaimed paths return a local `404`, never a proxy
+to a Python process. A TLS request is refused rather than silently served as
+plaintext.
+
+The manager starts storage and the resident worker before HTTP readiness. An
+in-process `tofu manager` run and an external supervisor use the same library
+entrypoints; `TOFU_MANAGER_BINARY` is the explicit binary override and
+`TOFU_ALLOW_DEV_RELOAD=1` is the only way a dev host may re-exec a
+`target/debug` manager image on `/reload` (see "The serving image names
+itself"). The server writes `<data root>/.server.lock`; a second live holder is
+refused unless `TOFU_SKIP_LOCK=1`.
+
+During cold startup, a listener may appear between the manager's empty
+listener-PID scan and its TCP probe. A successful connection triggers a fresh
+PID scan in that case. A listener with verified identity for the launched
+worker lets startup continue until the instance lock and readiness checks
+pass. A foreign listener or one whose owner remains unknown reports a
+conflict.
+
+A repeated start before the launched worker publishes its instance lock
+reuses the recorded port and data directory. The worker's launch arguments
+and environment stay in effect while startup finishes.
+
+When starting with a different data directory, the manager checks both the
+current and requested instance locks before saving launch settings or preparing
+storage. A running worker in the requested directory or a lock belonging to
+another host causes a conflict response.
+
+A new cold start validates the final native listener, TLS settings, and server
+arguments before saving launch settings or waiting on the storage lease. The
+same checked command reaches the worker spawn. Recovery and prepared
+replacements validate stored options before preparing artifacts or resident
+services.
+
+For a managed local TofuDB launch, cold startup checks that the selected
+authority directory contains a nonempty regular `CONTROL` file before runtime
+or artifact preparation. The resident plan checks the same directory again
+when it prepares the launch. TofuDB verifies the control contents and
+performs recovery when it opens the authority.
+
+`tofu ctl start -- --listen IP:PORT` forwards the native listener to the
+manager. CLI preflight uses the manager's command validation and the same
+port precedence when reporting a listener change requested on an already
+running worker. The legacy `--workers=1` option maps to the single native
+serving process.
 
 ## Readiness liveness contract
 
-Problem: on 2026-11-18 from 15:26 to 15:29 `/api/ready` answered in 2–3.5 s,
-past the manager's 2 s probe. Each slow answer read as a failed probe: the
-manager logged `is live but not ready ... timed out`, held `degraded`, and
-the Global Router counted outages. A slow server was counted as dead
-(2026-11-13 00:22–00:35 was the same failure in the out-of-band watcher).
+`/api/health` is a pure liveness/identity endpoint. `/api/ready` (and
+`/health/ready`, `/health/startup`) returns `200` only when the application
+shell is renderable and Settings-critical native routes are wired by this
+binary:
 
-Decision: one liveness contract, defined once in
-`serverctl_pkg/readiness_liveness.py`:
+- `index.html` carries exactly one asset marker;
+- the Vite manifest resolves the main entry and its JavaScript file exists;
+- `GET`/`POST /api/v4/server-config` and `GET /api/v4/model-routing` are owned
+  by native modules;
+- `/api/v4/auth/mode` is a published operation.
 
-| Constant | Value | Meaning |
-|---|---|---|
-| `READINESS_PROBE_DEADLINE_SECONDS` | 10 s | How long one readiness probe waits for an answer, over all its requests. Any HTTP answer in time is an answer. |
-| `READINESS_TIMEOUT_RUN` | 3 | Consecutive deadline expiries after which the server counts as down. |
+Otherwise readiness returns `503` with a `checks` object naming the failed
+surface. The manager repeats the check over HTTP after readiness and reports a
+live worker as unready if the shell or a required route regresses. A health
+probe deadline, a timeout run and per-probe latency are recorded by
+`tofu-cli healthcheck` and the manager; they do not become product admission
+limits.
 
-- The server counts as down only when nothing answers. A refused or reset
-  connection is down at once. A deadline expiry is `slow`, and the standing
-  verdict holds, until `READINESS_TIMEOUT_RUN` expiries in a row. An answer
-  ends the run. A slow but answering server is never counted down.
-- A probe stops at its first deadline expiry. It does not try `/api/health`
-  or the other scheme: a server that accepted the request but did not answer
-  it cannot answer them sooner.
-- A 503 is still an answer: the worker is live but not ready (storage,
-  boot, execution host), exactly as before.
-- Detection bound: the manager probes every `DEFAULT_MONITOR_INTERVAL`
-  (5 s) after each reconcile, so a hung worker counts down within
-  `READINESS_TIMEOUT_RUN × deadline + (READINESS_TIMEOUT_RUN − 1) × interval`
-  = 40 s of its first unanswered probe starting. A dead one (refused)
-  counts down at its next probe, within one interval.
-- Counting down never restarts a worker. As before, a worker that fails
-  identity liveness is held `degraded` (a stale heartbeat only marks a
-  possible wedge); only a process exit or an explicit restart replaces it.
-  Restart logic is unchanged.
-- The deadline is longer than the slowest measured answer of a serving
-  worker (3.5 s) by a wide margin, and the bound stays under a minute.
+### Quiescence answers with a count it measured, or says it cannot
 
-Consumers:
+`GET /health/quiescence` used to serialize a constant
+`{"quiet":true,"quiescent":true,"in_flight":0}`. The front host does not own
+attempts, so that was a claim it could not make: the manager's deferred-restart
+gate releases its hold on it, and the Android local-kernel lifecycle stops the
+kernel when it reads idle, so both could act on an idle answer while the engine
+ran live attempts. A route that reports what it cannot see is a lie the whole
+system inherits.
 
-- `server_manager.probe_application_readiness` takes the deadline as its
-  default and returns `outcome` (`answered`/`timeout`/`unanswered`) and
-  `latencySeconds`. `LifecycleManager._account_readiness_probe` applies the
-  run. The monitor's probes carry the run in the state file
-  (`readinessProbe`: `at`, `pid`, `outcome`, `latencySeconds`,
-  `consecutiveTimeouts`, `verdict`, `ready`, `source`), which the manager's
-  `/status` returns. A status snapshot is judged against that
-  run but never changes it. A run belongs to one worker PID: a new worker
-  starts at zero. The run's last expiry logs one
-  `ERROR worker pid=N gave no readiness answer: ...` line to
-  `logs/server-manager.log`. Slow answers log nothing there; they never
-  produce `is live but not ready`.
-- No probe waits under the lifecycle lock. A monitor tick decides under the
-  lock, releases it, probes, and re-takes it to apply the verdict only if
-  its probe ticket is still current: no lifecycle operation ran meanwhile
-  (`start`, `stop`, `restart`, spawn and terminate each advance
-  `_lifecycle_epoch`), the desired state is still running, and the same
-  worker (PID and start time) holds the instance lock. `status` probes the
-  same way. A probe that fails the check judges nothing, not even the
-  timeout run; it is logged with `verdict: stale`, and a status snapshot
-  then reports no live verdict (`ready` null). So `status`, `stop` and
-  `restart` never wait for a probe, and a probe started before a stop or a
-  restart can never mark the new state running or degraded.
-- Every probe, monitor or status, appends one JSON line to
-  `logs/readiness-probes.jsonl`. The file holds the current local day; the
-  previous day moves to `readiness-probes.jsonl.1` at the first probe of a
-  new day. At one probe per 5 s and about 200 bytes a line that is about
-  3.5 MB a day, 7 MB retained, inside the global `logs/` budget.
-- `serverctl.py` probes the worker directly with the same deadline. Its
-  manager `/status?probe=1` read allows `deadline + 2 s` (one live probe
-  plus the read itself); `probe=0` allows 2 s, as does the watcher's.
-- The out-of-band watcher (`serverctl_pkg/oob_alert.py`) probes once a
-  minute with the same rule. It records `latencySeconds` and
-  `consecutiveTimeouts` per tick in `probes.jsonl`. An incident from a
-  timeout run opens at the run's first timeout. It runs as a standalone
-  installed copy, so it mirrors the two constants;
-  `tests/server/test_oob_alert.py::test_named_constants_match_their_owning_sources`
-  pins them to this owner.
-- Outage metrics read these records: down time is a refused probe or a
-  completed timeout run, never a `slow` probe.
+`packages/tofu-front-rs/host/src/routes/quiescence.rs` carries the manager's own rule (`FrontDoorProof` in
+`packages/tofu-manager/src/http/`): a reader may only release on a count it
+measured. The route asks the engine's live-attempt source attached to the
+front door (`NativeRoutes::with_live_attempts`, composed by
+`packages/tofu-server/src/composition.rs` from `live_attempts`):
 
-Alternatives rejected:
+- the in-process `ActiveTurnRegistry` every attempt registers into, when this
+  process runs the engine (`engine_registry`); or
+- the resident execution host's registry over the `command_control_v1` `health`
+  call on the published `data/execution-service.json` endpoint, whose
+  `activeTurns` is that registry's `active_count` (`engine_control_health`),
+  read exactly as the manager reads it and bounded to 1.5 s against the route's
+  own 2 s backstop.
 
-- Keeping the 2 s deadline and only requiring consecutive timeouts. The
-  15:26–15:27 episode was 74 s of back-to-back 2 s expiries, so it would
-  still count as down.
-- Waiting for an answer without a deadline. A worker that accepts
-  connections but never answers would never count down.
-- Cross-checking the manager's state file (the watcher's former
-  `manager_ready`). The manager itself counted slow as degraded, so the
-  check inherited the error. One rule in every consumer replaces it.
-- An env var or setting for either value. AGENTS.md rule 5: a deadline or
-  run length is a liveness contract, defined once here.
+The supervisor passes the absolute execution service record to the API worker
+when it provides the resident host. The API worker uses that record for
+resident control even when the supervisor's writable runtime directory, the
+worker's data directory and the source checkout are different. A worker keeps
+its selected path while the record is temporarily unavailable. Resolving it
+again from the project or the worker's data directory could attach to another
+host and left custom-runtime workers unable to reach their own host.
 
-Specs: the readiness liveness cases in `tests/server/test_server_manager.py`
-(a real 2.2 s and 3.4 s answer, a hung worker, a refused port, the timeout
-run in reconcile and status; a probe held open while `status`, `stop`,
-`restart` and concurrent live status probes proceed, and its stale verdict
-discarded) and `tests/server/test_oob_alert.py`.
+The body carries `state: "measured"` with `quiet`/`quiescent`/`in_flight` when a
+source answered, and `state: "unknown"` with those three `null`, a `source` and
+the `reason` when none could (no attached source, no record, a record that is
+not `ready`, a dead incarnation, a failed control call, a probe past its
+deadline). `ok` stays `true`: the process is answering, about what it measured.
+The contract is authored in `contracts/api_v1.paths.yaml`; readers must treat
+anything but a measured zero as not-idle, which is what
+`LocalKernelPolicy.keepRunning` and `HttpLocalKernelActivity` do.
 
-## Storage and identity
+For a split worker, the supervisor takes its attempt count from resident
+control. In a single-process deployment it can also use a measured
+`engine_registry` count from the worker. This requires an absent manager
+resident record and a live worker whose PID and process start match the
+verified project lock and the listening sockets. On platforms where the
+manager cannot confirm socket ownership, it keeps the existing wait.
+The restart receipt identifies a verified in-process count as
+`frontDoorProofAtRelease: "worker-registry"`. An idle registry releases
+the hold on its first sample. A positive count keeps the hold, and an
+unconfirmed registry stays unknown. This restores the standalone path
+without trusting the legacy constant or substituting the front door's
+report for a separate execution owner.
 
-The supervised storage process is the only durable storage authority. Personal
-mode defaults to SQLite and can explicitly select native Tofu-DB under the
-selection and migration contract in `docs/STORAGE.md`; distributed mode uses
-PostgreSQL. Application assembly never imports or owns a driver,
-connection, transaction, schema, or database path.
+## Restart
 
-User identity is resolved at the HTTP/auth boundary and is then an explicit
-parameter of repositories, project coordination and push delivery. A frame
-with durable or user-visible state must carry its owner; absence of an owner is
-not permission to broadcast. `PERSONAL_USER_ID` may be selected only at a
-composition boundary for the personal deployment.
+The browser registers and decides a lifecycle approval before requesting a
+restart. The front host consumes the approval once and submits the restart to
+the loopback `tofu-manager`. The manager owns preparation, replacement and
+refusal; the browser retrieves a preparation refusal through the approval
+record. Preparation leaves the current server available. The manager forwards
+the supervisor's effective loopback port (default `15001`) to the managed
+worker, so the browser door attaches even when the supervisor was started
+without an explicit `TOFU_SUPERVISOR_PORT`.
 
-## Agent-core boundary
+Before preparing binaries or draining the worker, the manager builds the
+replacement command with the same `server_binary::worker_argv` used at spawn.
+The server reads its environment before applying `--listen`, so the manager
+also rejects a named `TOFU_FRONT_UPSTREAM` and checks the environment listener.
+A nonblank `TOFU_FRONT_LISTEN` must be a socket address and takes precedence
+over `PORT`. Otherwise a nonblank `PORT` must be in the range 1–65535.
+Unsupported flags, an invalid final `--listen` address and TLS requests
+through `TOFU_TLS`, `TLS_CERTFILE` or `TLS_KEYFILE` trigger a validation
+refusal. The current launch options and failure budget stay intact
+because retrying the same invalid command cannot restore service.
 
-`tofu_agent.AgentRuntime` composes this core with an explicit principal and marks
-tasks transient before their first event; the manager's durable birth/event/result/
-project-feed/latest/supersede/affinity paths all skip such tasks. This is the only
-supported storage-free composition; adapters must not implement another agent loop
-or monkeypatch persistence after submission.
+For managed workers, the final `--listen` address takes precedence over
+legacy `--port` and `PORT`. With repeated legacy ports, the last valid port
+wins. If the resulting listener requests port zero, the manager refuses
+the restart before drain because readiness probes cannot discover the
+OS-assigned port. The manager reads the port from
+the verified worker's command line so readiness and conflict checks follow the
+actual listener. When adopting a changed port, it updates the saved listener
+for the next restart while preserving the configured bind address.
 
-`lib/agent_loop/agent_core_manifest.py` is executable documentation for the reusable
-agent base. `tests/agent_core/test_agent_core_boundary.py` walks its Python AST and
-enforces two dependency rules:
+During shutdown, the manager and worker both accept only finite, positive
+`TOFU_SHUTDOWN_HARD_SECS` values, clamped to 5–300 seconds. Both use 30 seconds
+for missing or invalid values. The manager adds its five-second margin after
+validation. Restart captures the outgoing worker's budget before staging the
+replacement environment. The stop intent persists the new settings for
+recovery while the outgoing worker keeps its full drain time.
+The manager reads the outgoing lock before changing directories and refuses
+a restart if another host or a running worker holds the destination lock.
 
-- core reaches concrete tools/providers only through
-  `lib.tools.registry` and `lib.llm_dispatch.provider_registry`;
-- core reaches persistence only through the `ConversationStore` protocol and
-  `lib.agent_core.store`, never by importing `lib.storage`,
-  `lib.storage_authority_sql`, or `lib.conversations`.
+The quiescence gate holds a restart while the serving engine reports live
+attempts, bounded by its budget. When the budget expires with a measured count
+still in flight, it releases as outcome `deadline`; a positive last count
+settles as `live_attempts_force_settled` with proceedReason
+`deadline-live-attempts-force-settled`, while an engine whose attempt count
+cannot be read holds to the deadline through the blocking door and releases as
+`deadline-unobserved`/`planned_restart_engine_unobserved` (the deferred door
+names an unreadable engine at once as
+`unobserved`/`engine_unobservable_restart_proceeded` when its budget is
+nonzero). There is no separate "cooperative-handoff" outcome: the gate never
+claims a handoff it does not own.
+The engine's stop path owns the drain — for a supervisor's planned restart it
+quiesces new admissions, waits one `HEARTBEAT_INTERVAL_MS` (20 s) cooperative
+window for in-flight attempts to settle or report a resumable boundary, then
+cancels unmarked attempts with `planned_restart` and waits up to
+`WORKER_LEASE_MS` (60 s) for cancelled and cooperatively yielding attempts to
+unregister (including when no escalation was needed), inside the 100 s
+`SUPERVISOR_STOP_CONTRACT`. Attempts at a resumable boundary are left for the
+successor (`resumableAtBoundary`); cancelled unmarked attempts are named in
+`forceSettledAttempts`/`forceSettled`; the restart requester's own attempt is
+excluded from the cooperative and unwind waits and preserved
+(`requesterPreserved`), and its background command session is spared by the
+stop's command teardown.
 
-The lazy `lib.agent_core` facade avoids orchestration imports at package import. `worker_executor.py` owns demand delivery: launch values size idle reuse, its handoff deque carries cancellation until physical entry, and proven-wedged calls retain ownership until they return without blocking new work. `InstrumentedThreadPoolExecutor` keeps asyncio's required stdlib type while delegating scheduling to that shared owner; synchronous routes have no active-count ceiling. Standard per-carrier initialization, broken-pool errors, cancellation, non-daemon interpreter-exit draining and serving-loop idle replacement remain; the facade hands its own `initializer`/`initargs` to that owner because CPython 3.14 removed the stdlib executor's private copies. Metrics expose real ownership without task payloads. Problem: a fixed default pool queued unrelated routes behind busy calls. Decision: one demand owner behind the compatibility facade. Alternatives: larger pools still queue; two schedulers can replay rejected work; daemon-only cleanup can lose a late accepted write. The 64-call asyncio rendezvous and subprocess-exit tests verify startup and teardown.
+### Self-referential restart requester (`ship` inside an active attempt)
 
-## Push and shared runtime state
+**Problem (2026-12-20 14:36–14:39).** `tofu-xtask ship` ran as a
+server-managed session's background command and called `POST /restart` through
+`scripts/supervisor_restart.sh`. The manager's quiescence gate counted the
+ship's own live attempt among the attempts in flight and held for the whole
+120 s budget, then released with `deadline-live-attempts-force-settled`. When
+the old engine drained, its background-command teardown sent `SIGTERM` to the
+ship's process group, killing the deploy before `/restart` even answered; the
+smoke gate and receipt confirmation never ran and the slot stayed
+`state=restarting`.
 
-`PushHub` owns subscriptions/local delivery; `push_bus.py` feeds its one delivery function from the in-process or Redis transport, with per-socket bounded lossy events plus bounded control/RPC lanes. Each socket's reconstructible event backlog is bounded by `TOFU_PUSH_EVENT_QUEUE_CAPACITY` (default 16,384, the envelope maximum, independent of host size and worker hints; explicit values 64..16,384); a stalled socket that fills its backlog is disconnected so it reconciles from durable state rather than growing without limit. Local fan-out serializes once per target. The browser's liveness pings may set literal `buildProbe: true`; the priority pong then carries the optional `buildId` from the startup-validated `lib.vite_assets` snapshot via one single-flight manifest refresh; filesystem validation never delays the pong, and an old peer omitting either field stays fail-quiet. Transient saturation drops oldest; after 15 seconds and 256 drops it disconnects for durable reconciliation, while half-drain or five quiet seconds resets grace. One oversized/unencodable frame disconnects immediately. Episode logs expose channel/type/task/socket and byte counters, never payload. Push receive silence expires after 180 seconds; every inbound frame renews the deadline. The browser normally sends proof-of-life every 4 seconds, or 20 in a hidden tab, leaving room for background timer clamping. Expiry joins both socket halves, closes connection-owned RPC work, and unregisters subscriptions before a replacement claims capacity. Problem: a proxy can retain a dead browser's TCP connection for hours; observed evidence showed 23 unreleased generations from one browser exhausting its 24-slot owner budget. Decision: bound receive silence at the route lifetime. Alternative rejected: raising capacity only delays the leak and keeps obsolete event queues resident. A peer's TCP `ETIMEDOUT` during writer cleanup is an ordinary disconnect; unrelated cleanup errors still surface. `runtime_state_store.py` is the sole lease/counter/heartbeat substrate for admission accounting and cross-replica subscription state. Callers never depend on Redis directly; degradation preserves process availability while authorization and owner filtering remain fail-closed. SSE routes have no per-principal connection quota; route close/teardown owns release. Conversation Sync keeps one page-generation owner per active subscription: replacement closes the old generator and releases its lease synchronously, while a 204 stop response ends native EventSource retry for a superseded stream. The broker's inactive generation history is bounded by `TOFU_BROWSER_CLIENT_REGISTRY_CAPACITY` with a 128-entry floor; it never retains events or conversation projections. A 10-second response-body start deadline also reclaims admission when a downstream disconnects before ASGI enters the generator.
+**Decision.** A restart request may name its caller process (`requesterPid`;
+`supervisor_restart.sh` and `release_server.sh` pass `$$`). The manager forwards
+that pid to the engine's existing `command_control_v1` `health` call as an
+optional `requesterPid` parameter (older engines that refuse the parameter fall
+back to the plain count, fail closed). The engine resolves the pid's isolated
+command session against the `setsid` sessions it tracks — foreground commands
+and durable background commands — and returns `activeTurns` excluding the
+requester's own active attempt plus a `restartRequester` record naming the
+session, attempt and background command. The gate records that exclusion in
+`triggerQuiesce` (and the `lastRestart` record), so only the requester's own
+attempt is excluded; every other live attempt still holds the gate and keeps
+the existing deadline/force-settle semantics. At stop, the engine reads
+`requesterPid` from the supervisor's `lastRestart.triggerQuiesce`, resolves the
+requester's session again, and the planned-restart drain neither cancels nor
+waits for that attempt (`requesterPreserved` in the drain record) and
+`shutdown_background_commands_preserving` spares that background command's
+process group so the deploy can finish smoke/probe/receipt closure after the
+restart answers.
 
-On a network/FUSE data root, `fs_keepalive.py` owns one interruptible 15-second coordinator (an Event deadline rather than half-second sleep fragments) and one serialized metadata-probe daemon. At most one stat batch may be in flight: if the mount enters uninterruptible sleep, later deadlines report that exact probe instead of accumulating abandoned threads. Shutdown retains a stuck composite owner and refuses to start a duplicate until the kernel call returns. The probe is also liveness evidence: `filesystem_unresponsive()` is true while a stat stays unanswered past `STAT_TIMEOUT_S`, and `filesystem_resumed_at()` records when such a stat returned. `lib/tasks_pkg/liveness.py` treats the first as an explained wait for every agent and never counts silence before the second.
+### Conversation stop background-command reap and causal wake suppression (`active_turns.rs`, `background_handles.rs`, `command_background_records.rs`, `command_background_wake.rs`, `supervision.rs`)
 
-## Change rules
+- **Problem**: Explicitly stopping a conversation via `tofu conv stop` (`/api/v4/conversations/{id}/intervene` `action=stop`) or UI stop cancelled active Turns but left owned background shell process groups running in `tofu-engine`. Furthermore, `supervision.rs` did not persist the durable `conversation.pending_abort.v1` stop fence, and `command_background_wake::admit` did not check that fence — so terminating or exiting a pre-stop background command triggered `"The background commands for the previous task have finished..."` (`virtual_user`) and auto-revived the explicitly stopped conversation.
+- **Decision**:
+  1. Both `conversations_ext/stop.rs` (`abort_before`) and `conversations/supervision.rs` (`InterventionAction::Stop | InterventionAction::Abort`) persist the monotonic durable `conversation.pending_abort.v1` stop fence through one shared helper (`persist_conversation_stop_fence`).
+  2. Stopping a conversation invokes the owner-scoped resident control method `abort_conversation_background_commands` (and `ActiveTurnRegistry::terminate_conversation_background_commands` in-process), which sets `suppress_wake` on every matched `BackgroundCommandHandle`, terminates their isolated process groups concurrently, discards their wake records without publishing completion wakes, and calls `command_background_records::stop_conversation_records` to signal and suppress persisted disk records under `data/background_commands/`.
+  3. `command_background_wake::admit_with_starts` reads `conversation.pending_abort.v1` and drops any command launched at or before `occurredAt` (preserving causal order beyond the 300 s send-race TTL while allowing new post-stop commands to wake normally), and passes `_dispatchRequestStartedAtMs` into `turn.create_pair` so both `tofu-db` and `tofu-sql-authority` also enforce the stop fence atomically inside the admission transaction.
+- **Alternatives rejected**: Killing background commands only when an active foreground Turn exists (orphans background commands whose launching Turn already settled); suppressing wakes via a fixed timeout window (adds an arbitrary hyperparameter and fails for long-running commands).
 
-- Add process-wide work through a named lifecycle handler with an idempotent shutdown owner; never start work during module import.
-- Route HTTP concerns to `app_assembly.py`, loop-bound concerns to `serving_loop_lifecycle.py`, and required boot phases to `ProductionStartupSteps`.
-- Do not add a second app factory, readiness gate, task registry, push hub, storage mode or error taxonomy.
-- Keep blocking filesystem/subprocess/network work off the Quart event loop.
-  Read-only imports create no directories; one launch snapshot serves every flag.
-- Put ownership keys in durable/task data before work leaves the request
-  context. Worker threads must not infer a user from globals.
-- A recovery job must be idempotent and operate through the authoritative
-  repository. Do not mask failed boot recovery with an unbounded periodic
-  repair loop.
+**Alternatives rejected.** Raising the gate timeout or draining in a separate
+process group only hides the self-deadlock (the gate would still wait for the
+requester and force-settle real work); exempting any attempt with a live
+background command would discard real user work; letting the manager guess the
+caller from `/proc`/sockets adds a racy second identity authority instead of
+the caller naming its own pid and the engine verifying it against its tracked
+sessions.
 
-## Verification ladder
+For a Git source installation, the manager selects the committed revision when
+the restart begins. A private Git index materializes that revision under
+`target/tofu-managed-server`; one Cargo invocation prepares the complete
+long-lived runtime generation — `tofu-server`, `tofu-engine`, and
+`tofu-sql-authority` — with the committed lockfile. The storage engine keeps
+its own certification gate but receives the same committed snapshot as its
+source-identity root. Every resident plan therefore carries an executable
+digest and, where the engine gate records one, the same source revision. A new
+API can never start against a resident left over from another revision.
 
-Run `python3 scripts/check_architecture.py`, then the focused suites in
-`tests/agent_core/test_agent_core_boundary.py`,
-`tests/app_assembly/`, `tests/app_lifecycle/`, `tests/app_factory/`,
-`tests/serving_loop_lifecycle/`, and `tests/agent_core/test_restart_smoke.py`.
-For live startup failures, inspect `app.extensions` lifecycle state: it records
-the current handler, completed phases, shutdown attempts and errors.
+### Restart build speed and robustness (`runtime_binaries.rs`, `deploy_local.sh`, frontend build)
+
+- **Problem**: Restart preparation and local deploys rebuilt Rust runtime
+  binaries even after docs/frontend/unrelated-crate commits or right after
+  `scripts/build_release_binaries.sh` had already produced an audited release
+  receipt; concurrent manager/prewarm builds risked clobbering `source.index.lock`
+  or partially overwriting live generation binaries; corrupted incremental
+  caches required manual cleanup; `scripts/deploy_local.sh` serialized the
+  frontend Vite build and the Cargo release build; and `scripts/frontend_bundle_canary.mjs`
+  kept a dangling 20 s launch timer open and wrote Chromium's disposable profile
+  onto network/FUSE storage.
+- **Decision**:
+  1. `packages/tofu-manager/src/runtime_binaries.rs` acquires an exclusive
+     cross-process `flock` (`target/tofu-managed-server/.build.lock`, unlocked
+     explicitly on drop and cancellation-aware), removes stale
+     `source.index.lock` files once the build lock is held, computes exact
+     transitive Git tree fingerprints (`runtimeInputDigest` over root manifests,
+     contracts, embedded assets, and transitive non-dev path dependencies of
+     `tofu-server`, `tofu-core-rs`, and `tofu-sql-authority`; plus
+     `snapshotInputDigest` including `packages/tofu-db`) so non-runtime commits
+     reuse the existing generation without re-materializing or recompiling,
+     reuses clean audited build receipts under `data/releases/` when all three
+     binaries match their recorded SHA-256 digests in parallel, stages binaries
+     atomically into immutable generation slots under
+     `target/tofu-managed-server/generations/` (pruning all slots except the
+     active and immediate previous generation), and retries once cleanly after
+     removing `target/release/incremental` on incremental-cache corruption or
+     ICE errors.
+  2. `packages/tofu-cli/src/prepare.rs` removes the duplicate
+     `frontend_artifact::validate` pass and unlocks its frontend build flock
+     explicitly on drop.
+  3. `scripts/deploy_local.sh` overlaps `build_frontend_bundle` and
+     `build_rust_runtime` when both must run (while preserving named phases,
+     exit codes `20-31`, and `assert_frontend_bundle`).
+  4. `scripts/build_frontend.mjs`, `scripts/vite_asset_publication.mjs`,
+     `scripts/compose_frontend_runtime.mjs`, `scripts/runtime_action_analysis.mjs`,
+     `scripts/check_lazy_runtime_bindings.mjs`, `scripts/check_i18n_usage.mjs`,
+     and `scripts/check_i18n_dead_keys.mjs` parallelize independent DAG stages,
+     async gzip budgeting, and content-addressed asset copies while preserving
+     the `checkBudget -> checkBoot -> copy -> manifest` publication order;
+     `scripts/frontend_bundle_canary.mjs` clears its launch timer on exit,
+     replaces 1 s polling with event-driven wakeup, and places Chromium's
+     disposable `--user-data-dir` on read-write Linux `tmpfs` (`20.07s -> 0.93s`,
+     cutting full `node scripts/build_frontend.mjs` from `48.42s` to `24.54s`).
+- **Alternatives considered**: Moving Vite's `temporaryDir` to `tmpfs`
+  (rejected because cross-mount relative paths altered `.js.map` sourcemap
+  paths); skipping SHA-256 verification on reused build receipts (rejected
+  because audited bytes must be verified before serving).
+
+Source preparation, build and executable validation run before the shutdown
+commit point. A refusal stays visible in the restart record while the old
+process serves. Once the new PID is ready and runs that digest, one recovery
+executable is retained for automatic restarts. Explicit `TOFU_SERVER_BINARY`
+pins and installed packages use their selected executable without invoking
+Cargo. The supervisor's automatic pin to `data/releases/current/tofu-server`
+is treated as a published release, not as an operator pin: the release is
+reused only when its manifest names the committed revision; otherwise the
+restart builds that revision so a pulled update is actually applied to every
+component.
+
+Restart preparation reports one `restart preparation:` log line with the
+seconds spent in runtime generation preparation (the `server` phase now builds
+the server, engine and SQL authority), storage preflight, frontend preflight,
+resident preparation, storage probe, executable verify and state persistence,
+plus one `restart drain:` line for worker shutdown. These are the authoritative
+stage timings when a restart is slow. On shutdown the front host closes push
+sockets and every conversation SSE subscription (`server_shutdown`) before the
+drain wait, so a connected page does not hold the drain open for its full
+timeout. Binary SHA-256 values are cached in
+`data/manager-binary-fingerprints.json`, keyed by canonical path and complete
+file identity; any replacement invalidates the entry.
+
+## Self-update identity and the generated working tree
+
+**Problem.** The running server is built from one committed revision, while
+`/api/v4/update/check` originally compared the checkout's current `HEAD` and its
+`VERSION`. After a merge that did not bump `VERSION`, the UI reported "up to
+date" even though the process served older code; after a frontend build rewrote
+the tracked `static/vite/` graph, the same check reported a dirty source tree
+and refused every automatic update. Both answers described the checkout, not
+the process.
+
+**Decision.** The manager passes `TOFU_SERVER_SOURCE_REVISION` into the private
+runtime build, so the serving binary embeds the exact committed revision it was
+built from (a runtime `TOFU_RUNTIME_SOURCE_REVISION` covers manager launches
+without the compile-time value). `/update/check` compares that running revision
+against the upstream commit, so `update_available`/`behind_count` are commit
+answers even when `VERSION` is unchanged. `code_pending` compares the checkout
+`HEAD` with the running revision; a manually built binary without an embedded
+revision falls back to a boot-frozen `HEAD + git diff HEAD` digest. That
+capture runs on a spawned thread during composition and never blocks the
+listener bind — bind/readiness must not wait on git against a slow checkout;
+until it lands, the digest answer is pending-unknown. The check
+reads the local tracking ref immediately and refreshes the network fetch in the
+background; `?force=1` fetches synchronously. Applying runs an explicit
+`fetch` then `merge --ff-only`, and only restores the generated tracked paths
+that the incoming revision also changes, so a live frontend build does not
+block an update or get discarded wholesale.
+
+`tofu_core_utils::runtime_layout` owns the boundary: runtime state
+(`.tofu*`, `data/`, `logs/`, `uploads/`, `outputs/`, caches), generated output
+(`static/vite/`, `static/.vite-build-*`, `static/.vite-restore-*`, and
+`static/.vite-old-*` staging/swap directories), and tracked source. The same
+classification drives the dirty check, the apply overlap restore, and overlay
+skips. A clean source tree is still required: generated output is tolerated
+because it is reproducible, never because it is disposable user data.
+
+The old process keeps serving — and the composer keeps accepting sends —
+through the whole preparation window. The browser closes its send gate only
+when the health probe confirms the old process is gone (or a new boot is
+booting), so a slow engine/build preparation is not presented as downtime.
+Generated-output publication therefore never blocks the update check, and the
+restart observer's explicit gate remains tied to the real cutover.
+
+## Background runtime prewarm
+
+**Problem.** A source checkout moves by commits while the old worker keeps
+serving. The restart path had to build the committed server, engine and SQL
+authority and certify the storage generation before the swap; on this
+workspace that is minutes of `cargo`. The operator clicked restart and waited
+through work that could have happened earlier.
+
+**Decision.** `packages/tofu-manager/src/manager/prewarm.rs` observes the committed `HEAD` from
+the existing monitor loop and, once per revision, runs the same committed
+runtime-generation preparation plus the storage-engine preflight on a named
+background thread while the current worker serves. It deliberately does not
+publish the frontend graph or start resident services, so the serving UI keeps
+matching the serving API until the real restart. The manager serializes prewarm
+and restart with the existing `restart_preparation` lock, skips a stopped
+worker, the already-serving revision, an already-attempted revision and an
+in-flight restart, and records `prewarm: {status, revision, startedAt,
+finishedAt, durationS, generation, error}` in manager state. A checkout that
+moves during a build is marked `superseded`; a watcher thread polls the
+committed `HEAD` while the build runs and trips the shared cancellation flag
+as soon as it moves, so a stale-revision build stops promptly instead of
+compiling a generation no restart will select, and the next monitor tick
+schedules the new revision. A restart joins an active prewarm that is
+building the same committed revision (reusing its cached generation instead
+of cancelling minutes of compilation and rebuilding synchronously); for any
+other revision it sets the shared cancellation flag before waiting for the
+preparation lock, and the bounded child runner stops the prewarm process
+group, so a stale background build cannot delay the restart that needs the
+current revision. `/api/v4/update/check` reads
+`target/tofu-managed-server/generation.json` and exposes `runtime_prepared` so
+the UI can say whether restarting is already warm. Frontend preflight, resident
+preparation, drain and the actual swap remain the restart path's responsibility.
+
+## Non-blocking storage health
+
+**Problem.** `/api/health` must answer inside the browser's probe deadline even
+while the storage authority is busy or a GC epoch holds it. The route had
+hard-coded `storage.ready=true`, which kept liveness responsive but made the
+storage banner depend only on observed API errors.
+
+**Decision.** `NativeRoutes` keeps the last exact storage outcome observed by
+any route call (`storage_health` plus a lock-free `storage_ready` fast path)
+and `/api/health` projects it without issuing an authority RPC. A successful
+call clears the warning; `database_unavailable` and `database_protocol_error`
+stamp `unavailable_since` and `last_error` on first observation. Per-request
+`database_timeout` and `database_busy` refusals prove the authority answered
+and never flap the storage banner. `storage-availability-monitor.ts` already
+reads exactly these fields, so the storage banner and recovery poll now see the
+truthful state while liveness stays bounded. Readiness (`/api/ready`) is
+unchanged: a transient storage outage must not make the manager replace a
+healthy worker.
+
+
+## Published server releases
+
+A checkout build output is a development artifact. For the serving binary the
+manager resolves:
+
+1. an explicit `TOFU_SERVER_BINARY` that is not the canonical release path;
+2. `<project>/data/releases/current/tofu-server` when its `manifest.json`
+   names the committed revision;
+3. the retained ready build at `target/tofu-managed-server/current`;
+4. checkout release/debug outputs;
+5. `PATH`.
+
+The published release and the resident generation are paired, never mixed: a
+release at the current revision supplies the API executable while
+`tofu-engine` (and `tofu-sql-authority`) are built from the same committed
+snapshot; a release from another revision is ignored for a source restart and
+the complete generation is rebuilt from HEAD. A packaged installation without
+a checkout uses its selected release and discovered companions unchanged.
+
+`scripts/release_server.sh` publishes one immutable directory per executable
+digest under `data/releases/<sha256>/`, records `manifest.json`, switches
+`current` atomically, restarts the managed worker, waits until `/api/health`
+reports the published digest, and runs `scripts/smoke_server.sh`. A digest
+mismatch or smoke failure switches back to the previous release. `--require-clean`
+refuses a publication from a modified checkout. `--manager <binary>` publishes
+the manager too; `supervisor.sh` prefers that published manager over
+`target/release` so a concurrent build cannot replace the lifecycle owner.
+
+## Deploy receipts: published is not verified
+
+The publish is a flip of a symlink, and it happens before the restart and
+before the smoke gate. A deploy killed in between (SIGKILL, host restart, an
+operator ^C) used to leave a release that was *live* and *unaudited* with no
+record of it at all: no exit status, no smoke result, no restart, and the only
+recovery was to reconstruct the flow from pids and journald.
+
+Every slot now carries `data/releases/<sha256>/deploy-receipt.json`
+(`scripts/deploy_receipt.sh`, schema `tofu.deploy-receipt/v2`, written
+temp-file + `fsync` + `rename` + directory `fsync` so a reader sees a complete
+document or none). The writer moves the receipt only *after* the step it names:
+
+| state | written after | trusted as verified |
+| --- | --- | --- |
+| `started` | the slot directory is being populated (`current` still old) | no |
+| `published` | `current` was switched to this slot | no |
+| `restarting` | a supervisor restart was requested for this slot | no |
+| `verified` | the live worker served this exact digest, `smoke_server.sh` passed, and any published manager is proven executing | yes |
+| `failed`, `rolled-back` | the deploy gave up / restored the previous release | no |
+
+`packages/tofu-manager/src/deploy_receipt.rs` reads the receipt of the slot
+`current` names and verifies the binding (slot name, `manifest.sha256`,
+`manifest.sourceRevision`, `finishedAt`, `smoke.ran && smoke.ok`). A slot with
+no receipt — every release published before this contract existed — reads as
+`unverified`/`no-receipt`, not as verified. The verdict is projected as
+`releaseVerification` in the manager `/status` document and inside
+`workerRuntime.releaseVerification`, the manager logs a warning when it is about
+to serve an unverified release, `supervisor.sh` warns when its release pin would
+serve one, and `scripts/deploy_local.sh --status` prints the trust line, so an
+unverified release is visible instead of silently trusted. A `published` (or
+otherwise unverified) receipt is recoverable without a restart loop:
+`releaseVerification.recovery` and the manager warning name
+`bash scripts/deploy_receipt.sh reverify --release-dir <slot>`, which re-measures
+the live gates and never restarts the worker (`deploy_receipt.sh retry` returns
+`reverify-only`, exit 4). `scripts/deploy_receipt.sh show`
+prints the same verdict from the shell (exit 0 verified, 3 unverified/absent),
+and the Rust tests drive both readers over the same trees so they cannot drift.
+A receipt may also carry a `build` block (see below): `confirm` refuses when it
+names artifacts other than the published digest, and `show` prints where the
+bytes came from — an audited build receipt, or this deploy's own compile.
+
+`release_server.sh --no-restart` leaves the slot `published` on purpose; the
+caller that performs the restart and the smoke gate (`scripts/deploy_local.sh`)
+owns the `confirm` transition. A deploy that stops there without `confirm` is
+unverified, and `scripts/deploy_local.sh` records *why* it stopped: see below.
+
+### An aborted deploy says which phase it died in
+
+"Unverified" must not read the same as "still running". On 2026-12-12 the deploy
+of `9ee38d009` published, restarted the worker onto the published binary, served
+it — and left a receipt stranded at `restarting` with `finishedAt=none`, so
+`deploy_receipt.sh show` printed `LIVE BUT UNVERIFIED (state-restarting)`: the
+same bytes a deploy that is still working leaves behind, and only the run log
+could tell the two apart. The abort was a child dying under
+`set -euo pipefail` (`scripts/smoke_server.sh` on `mktemp`) with nothing written,
+because `deploy_local.sh` had no trap at all.
+
+`scripts/deploy_local.sh` now runs every step inside a NAMED phase
+(`build-reuse`, `frontend-build`, `frontend-assert`, `rust-build`,
+`build-provenance`, `publish`,
+`receipt-build`, `manager-activation`,
+`receipt-manager`, `receipt-restarting`, `restart`, `live-digest`,
+`frontend-serve`, `smoke`, `prune`, `receipt-confirm`, `status`) and installs an `EXIT` finalizer that
+writes `failed` whenever it stops without a `verified` receipt. The `failed`
+entry names the phase, the exit status, the failing command and the child's
+stderr tail (each phase's stderr is kept in `data/scratch/deploy/<stamp>-<pid>/`,
+which the finalizer cites and removes only for a verified run), so a stranded
+slot reads `state-failed` with its reason instead of `state-restarting`. The
+finalizer never demotes a `verified` receipt, never appends a second failure
+after `die()` wrote one, and turns a signal (`HUP`/`INT`/`TERM`) into an exit so
+an operator `^C` is recorded too. Only `SIGKILL` still leaves the last state.
+
+A deploy also no longer inherits its scratch root blindly. `TMPDIR` came from
+the engine sandbox of the Worker that launched that deploy
+(`data/scratch/engine-<pid>-<n>/…`, removed at teardown), so every child that
+needed scratch died with `ENOENT`. `deploy_local.sh` now proves the inherited
+root with a real `mktemp -d`, falls back to a deploy-owned directory
+(`data/scratch/deploy/<stamp>-<pid>`) and then `/tmp`, and exports the winner
+(`Scratch root: …`) so no child picks its own. `scripts/smoke_server.sh`
+validates the same root for itself and exits `78` (`EX_CONFIG`, naming `TMPDIR`)
+when it cannot create its scratch directory — 1 stays "a check against the
+server failed", so "could not run" is never reported as "the application is
+broken". `tests/deploy_local_abort_receipt.test.sh` drives the shipped scripts
+against stubbed publish/restart/smoke steps for both defects, and runs red
+against the pre-change scripts.
+
+### A publish that already restarted is never recorded `failed`
+
+"A deploy failed" and "a deploy published but could not be verified" are different
+facts, and only one of them makes a retry harmless. `failed` says nothing shipped,
+so re-running costs nothing; `unverified` says these bytes may be the ones serving
+now, so re-running publishes and restarts a worker that is answering traffic.
+
+On 2026-12-13 a deploy published, the supervisor accepted the restart (`HTTP 200`),
+`/api/health` reported the published digest — and one second later the run ended
+`state=failed` with `smoke.ran=false`, at phase `frontend-serve`, saying
+`live manifest none (HTTP 200)`:
+
+```text
+mktemp: failed to create file via template '.../engine-976725-*/.../tofu-live-frontend.XXXXXX':
+        No such file or directory
+REFUSED (frontend-bundle-mismatch) in phase 'frontend-serve' — exit 30
+live manifest: none (HTTP 200 from http://127.0.0.1:15000/static/vite/manifest.json)
+```
+
+Three defects stacked into one false statement: the live-bundle gate hashed a
+`mktemp` scratch file under the root the RESTART had just reaped (the engine
+sandbox's `TMPDIR`), so it measured nothing; "no measurement" was reported as
+`frontend-bundle-mismatch`; and the abort was recorded `failed` although the
+published bytes were serving.
+
+What each becomes:
+
+- **The measurement needs no sink.** `live_manifest_measure` reads the body from
+  the pipe (`curl -sS -m 10 -w '%{http_code}' .../static/vite/manifest.json`, the
+  status taken from the trailing status, `sha256sum` over the body), so nothing
+  has to exist on disk for the gate to answer. It retries six times, one second
+  apart, while the answer does not match.
+- **"Could not measure" is its own named refusal**: `frontend-unmeasured` `31`,
+  printing the exact request, its HTTP status, the curl exit code and the body
+  length. `frontend-bundle-mismatch` `30` is now reserved for a body that WAS
+  measured and disagrees.
+- **The scratch root is re-proved after the restart.** `reprove_scratch_root`
+  runs immediately after the digest match — before the receipt write and every
+  child that follows — because bash writes heredocs to `$TMPDIR`, so even
+  `deploy_receipt.sh` needs a live one (the first version of this fix lost the
+  `restarted` record to `cannot create temp file for here-document`). The
+  finalizer re-proves it too, so an abort can still write the record that says
+  what happened.
+- **The receipt says which fact it is.** `publishedLive` is measured at abort time
+  (`curl /api/health` against the slot's own digest); `failed` is written only
+  when the server reports OTHER bytes. Live — or unmeasurable — ends
+  `unverified`, with `stoppedAt`, `reason` (the failing command and its exit
+  code), and `smoke.ran=false` meaning "never reached", never "said no".
+- **The retry rule is derived, not remembered.** `deploy_receipt.sh retry` (and
+  `show --json.retry`) answers a driver with one exit status:
+
+  | receipt | exit | what it permits |
+  | --- | --- | --- |
+  | no receipt, or no slot yet | 1 | nothing to judge; a normal deploy |
+  | run in flight (`started`/`publishing`/`restarting`/…) | 3 | do not start a second deploy |
+  | `failed`/`rolled-back` with `publishedLive=false` | 0 | safe to re-run (`make deploy`) |
+  | `unverified`, or `publishedLive` true/unknown | 4 | `reverify`; never re-run the deploy |
+  | `verified` | 5 | nothing to retry |
+
+  `describe` says the same in words ("do NOT re-run this deploy — it would publish
+  and restart a worker that is already serving these bytes"), and `deploy_local.sh`
+  prints the rule from the abort path itself.
+
+The deploy also records what it did between publish and smoke: `restarted` after
+the restart (`restart.httpStatus`, `acceptedAt`, `performed`), the same entry with
+`performed=false` and `skippedReason` when the worker already reported the digest
+and no restart was requested, and `smoke` with the gate's verdict before `confirm`
+— so a gate that ran and failed is visible on an aborted receipt, and
+`smoke.ran=false` only ever means the gate was never reached.
+
+`tests/deploy_local_abort_receipt.test.sh` reproduces all of it against the shipped
+scripts: case 6 has the restart stub reap the inherited `TMPDIR` (the 2026-12-13
+shape — red: exit `30` + `failed`, green: `verified`), case 7 answers the manifest
+with no body (exit `31`, `unverified`, retry `4`), case 8 fails the smoke gate
+after a real restart (`smoke.ran=true ok=false`), and case 5 keeps the one shape
+that is still `failed` (`publishedLive=false`, retry `0`).
+
+### A deploy publishes the bytes it verified, or it refuses
+
+A verified build and the binary that ships must be the same object. On
+2026-12-12 a fix audit measured the literals of a 146 s release build, then the
+deploy compiled again and published a second, unverified binary: the audit was
+true, but not about the bytes serving traffic, and no receipt could tell. So
+`scripts/build_release_binaries.sh` builds with the plan `deploy_local.sh`
+itself uses (`--print-build-plan`: same cargo argv, same artifact set) and
+writes `data/releases/build-<rev>-<sha>.json` — source revision, that argv, the
+`--locked` bit, every artifact sha256 — and `deploy_local.sh --reuse-build
+<receipt>` re-hashes those artifacts, checks the revision and a clean tracked
+tree, then skips cargo and publishes exactly those digests. Any disagreement
+refuses by name (`build-stale-source` 23, `build-artifact-mismatch` 24,
+`build-not-locked` 25, `build-provider-mismatch` 26, `build-receipt-incomplete`
+22, `build-receipt-malformed` 21, `build-receipt-missing` 20) and publishes
+nothing; a refusal never falls back to compiling inside the same command, so
+the rebuild is a different command (`--rebuild`, or no flag) that records
+`provider: deploy-inline-cargo`. `--no-build` is the third, weakest mode —
+publish what `target/release/` already holds as `provider: prebuilt-on-disk` —
+so the three ways bytes reach a slot stay three distinguishable receipts. In
+order:
+
+```sh
+scripts/build_release_binaries.sh
+scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<sha>.json
+```
+
+`tests/deploy_local_reuse_build.test.sh` drives both against stubbed publish and
+smoke steps, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
+
+#### The receipt names the tree the bytes were compiled from
+
+**Problem (measured, 2026-12-13).** A release build started at 20:28:24 from
+`be80504f6`. At 20:31:23, while cargo was still running, `e1c01141f` landed on
+`main`. The builder wrote its receipt at 20:31 and stamped `sourceRevision` with
+`git rev-parse HEAD` **at write time**, so the receipt named `e1c01141f` while
+every byte in it came from `be80504f6`. Nothing refused it: the deploy gate
+compares the receipt's revision with HEAD, and both said `e1c01141f`. The only
+signal was a literal from the newer commit (`dev-host`) probing `0` in the "new"
+binaries.
+
+**Decision.** The source identity is measured **before the compiler runs**, both
+ends are recorded, and every consumer refuses a receipt that admits movement.
+`scripts/build_release_binaries.sh` now captures `sourceRevision` (the START
+revision) and the tracked-tree status before cargo, measures HEAD again after it,
+and writes `headAtStart`, `headAtFinish` and `sourceMovedDuringBuild` next to
+`sourceRevision`; the receipt file stays keyed by the revision the bytes came
+from (`build-<rev>-<sha>.json`), so a moved build cannot even collide with the
+landing's own build. The move is also said on stderr (`SOURCE MOVED DURING THIS
+BUILD`), because the operator is the one who has to decide.
+
+Consumers, each with the check that refuses it (audited 2026-12-13):
+
+| consumer | what it refuses | where |
+| --- | --- | --- |
+| `deploy_local.sh --reuse-build` | a receipt with no `sourceMovedDuringBuild` (cannot show the tree held still) — exit `22`, naming the rebuild command; `sourceMovedDuringBuild !== false` — exit `32` `build-source-moved`, quoting both revisions; `headAtStart != sourceRevision` — exit `22` as a self-contradiction | `scripts/deploy_local.sh` lines 1006–1018 (completeness), `:1114-1120` (movement) |
+| `deploy_local.sh --reuse-build` | any revision that is not **exactly** this checkout's, including a non-ancestor and any ordinary stale checkout — exit `23` `build-stale-source` | `scripts/deploy_local.sh:1084` (`if (liveRevision !== recordedRevision)`); equality subsumes the ancestor test, so no receipt can name a tree this checkout does not literally hold |
+| `deploy_local.sh` (dirty tree) | a tracked modification outside the plan's generated paths, re-measured **now** — exit `23` | `scripts/deploy_local.sh` lines 1090–1109 |
+| `deploy_local.sh` (publish) | states `--source-revision` from the receipt/an inline build instead of letting the publisher re-read HEAD at publish time | `scripts/deploy_local.sh` lines 1630–1642; publisher default at `scripts/release_server.sh:124` |
+| `release_server.sh` | writes the slot manifest from that stated revision, never from HEAD when it is given | `scripts/release_server.sh:82` (`--source-revision`), `:124` (default), `:212` (`sourceRevision: revision \|\| null`) |
+| `deploy_receipt.sh provenance` | `sourceMovedDuringBuild === true` — exit `7` `build-source-moved`, naming both revisions; records `headAtStart`/`headAtFinish`/`sourceMovedDuringBuild` in the block | `scripts/deploy_receipt.sh` lines 1478–1486 (refusal), `:1524-1526` (recording) |
+| `deploy_receipt.sh confirm` | a slot manifest whose `sourceRevision` is not the receipt's — exit `7`, so smoke evidence can never attach to another build | `scripts/deploy_receipt.sh:1929` (`publishedRevision !== receiptRevision`) |
+| `tofu-manager` startup | reuses a release only when `manifest.sourceRevision` **equals** the checkout's `git rev-parse HEAD` and `manifest.sourceDirty` is not true; otherwise it compiles from the checkout | `packages/tofu-manager/src/runtime_binaries.rs:137` (`release_source_revision`, `:143` refuses `sourceDirty`), `:150-159` (`release_matches`: `str_of("sourceRevision") != revision`), `:426` (same equality for the canonical release root) |
+
+The manager never reads a build receipt — it reads the slot manifest — so the
+receipt's revision reaches it through `deploy_local.sh` → `release_server.sh` →
+`manifest.sourceRevision`, and the movement flag is refused before any of that
+can happen. `prewarm.rs:224`/`:340`, `spawn.rs:236` and `reconcile.rs:171` only
+**record** the revision of the running generation; they are not admission points.
+
+**Proof.** `tests/build_receipt_source_tree.test.sh` drives the shipped builder in
+a throwaway git project whose stub `cargo` lands a commit mid-compile: red before
+the fix (case 2 `sourceRevision` naming the landing, 14 of 23 assertions),
+green after (25/25), including the receipt filename staying keyed to the start
+revision and `--no-build` still reporting a still tree. In
+`tests/deploy_local_reuse_build.test.sh`, case 14 builds such a receipt, resets
+the checkout back onto the built tree (the one shape where the movement flag is
+the last line of defence) and requires exit `32`; against the pre-change deploy
+the same file publishes it and prints `Deploy complete and verified` (14/185
+red). Case 15 refuses a receipt written before the fields existed (exit `22`),
+case 16 refuses a hand-passed moved block at `provenance` (exit `7`).
+
+The compile-in-the-deploy path had the same hazard and is closed the same way:
+HEAD is read before `guard rust-build build_rust_runtime`
+(`scripts/deploy_local.sh:1610`) and again when the block is written, so
+`provider: deploy-inline-cargo` blocks carry their own two ends and
+`deploy_receipt.sh` refuses a moved one.
+
+### The bytes must prove they came from the tree
+
+**Problem.** Every check above compares DOCUMENTS — a revision, a sha256, a
+command line — and all of them can agree while the object code came from another
+tree. The 2026-12-13 audit of the 22:15 release found exactly that: `tofu-engine`
+on disk was `555a43d7` (no receipt covered it), the newest receipt named
+`23d7f2f4`, `[profile.release] incremental = true`, and a shared 373-session
+`target/release/incremental/` in which `tofu-core-rs` had been compiled at both
+22:15 and 22:35. `tofu-server` lacked the literals `e1c01141f` introduced (stale),
+`tofu-manager` carried code from a later tree, and `engine`, `sql-authority` and
+`dist/static` came from a third. "Built from this tree" was an assertion.
+
+**Decision.** The binding is measured, recorded, and re-checked at the publish
+gate; a binary without a verified receipt is not publishable.
+
+- `scripts/release_build_verify.cjs` is the ONE implementation of the question
+  and the only module both sides load (`verify`, `coverage`, `derive`). It reads
+  `-p <package> --bin <name>` out of the build plan's own argv AND resolves
+  `plan.multicallLinks` aliases (e.g. `tofu-engine` → `tofu-server`) to their
+  link source's package, so the mapping binary → package matches what the
+  compiler linked. It walks that package's history using `git show --first-parent`
+  (preventing merge-commit combined diffs `++` from bypassing comment filters)
+  and takes one prose literal per file per commit (newest first, up to three).
+  Every chosen literal must appear in the bytes. A multicall plan used to
+  repeat the same Git walk for every alias. Each invocation of `derive` or
+  `verify` now shares that walk only for identical ordered directory lists
+  at its fixed project and revision. Every artifact still has its own byte
+  check. Keeping the results local to one invocation avoids invalidation
+  across checkouts, revisions and verification scopes.
+- `packages/tofu-xtask/src/ship/publish.rs` (`make ship`) enforces the same
+  invariant: release compiles export `CARGO_INCREMENTAL=0`, run
+  `scripts/release_build_verify.cjs verify` on the exact binary tuple before
+  calling `release_server.sh`, and write the measured `verified`,
+  `literalsChecked`, and `verificationScope` into `deploy_receipt.sh provenance`.
+- Comments (including trailing `//` comments after code), attributes, `#[cfg(test)]`
+  modules, and test-only files (`tests.rs`, `*_tests.rs`, `tests_*.rs`) are
+  skipped: `"executing as pid 3683"` and `"there is nothing to do"` occur only
+  in comments/tests, so deriving them would produce false refusals.
+- The scope is the binary's **own** package (`--scope closure` exists and is not
+  the default). Measured on a real release build: `"Clear tripped circuit-breaker
+  cooldowns on free or external intelligence supply entries"` is real code in
+  `tofu-contracts/src/route_registry/devices_and_mcp.rs`, and it is NOT in
+  `tofu-sql-authority`, because that binary never reaches the item. A
+  closure-scoped check would have refused an honest build; own-package scoping
+  keeps every literal in code the binary's crate actually links.
+- Comments, attributes and `#[cfg(test)]` modules are skipped: `"executing as pid
+  3683"` occurs only in `///` prose and a test assertion in
+  `packages/tofu-manager/src/deploy_receipt.rs`, so deriving it would have
+  produced a false refusal. A literal in a test module is not in the release
+  binary by construction.
+- The manager also answers for itself: `tofu-manager source-fingerprint
+  --project <dir>` prints the `source_fingerprint()` its `build.rs` embedded, and
+  the verifier compares it with the fingerprint of the checkout. That is the only
+  per-binary binding that does not depend on history at all.
+- `CARGO_INCREMENTAL=0` is exported for the compile and `[profile.release]` no
+  longer sets `incremental = true` (the 2026-11-27 profile change assumed Cargo
+  reuses fingerprints across tree states; it does not, and the shared session dir
+  is what let one binary assemble two trees). Belt and braces: any incremental
+  session that appears in the target dir during the build makes the builder exit
+  `6` and write no receipt.
+- The builder writes `verified: true|false` plus the whole measurement under
+  `verification` (per binary: digests, `literalStatus`, the literals with their
+  introducing revision and file, scanned revisions, source fingerprint;
+  workspace-wide: `workspacePresent`). A mismatch exits `7` with the offending
+  literal, file and revision named, and still writes the receipt — the record of
+  a build that could not prove itself is worth reading, and `verified: false` is
+  what the gate refuses.
+
+Consumers, each with the check that refuses it:
+
+| consumer | what it refuses | where |
+| --- | --- | --- |
+| `deploy_local.sh --reuse-build` | a receipt with `verified !== true` — exit `34` `build-literals-unverified`, repeating the audited failure (reason + detail) | `scripts/deploy_local.sh` gate step 6 |
+| `deploy_local.sh --reuse-build` | a recorded literal that is not in the bytes it is about to publish — exit `34`, naming the literal, the file and the binary's sha256 | gate step 6 |
+| `deploy_local.sh --reuse-build` | a `verification` block that names no literal for a binary while `workspacePresent` is true (a mapping hole reading as a pass) — exit `34` | gate step 6 |
+| `deploy_local.sh` (publish, any mode) | binary bytes whose sha256 no receipt covers — exit `33` `artifact-unreceipted`, naming the sha and the near miss (a receipt that describes that sha but is unverified, or names another revision) | `release_build_verify.cjs coverage`, called by `attest_release_bytes` |
+| `deploy_local.sh` (in-deploy compile) | publishing its own `cargo` output without an attestation: after the compile the deploy runs the shipped builder in `--no-build` mode, pinned to the HEAD it measured BEFORE cargo started, then requires coverage | `attest_release_bytes inline` |
+| `deploy_local.sh --no-build` | publishing whatever is on disk with no covering receipt — exit `33` | `attest_release_bytes prebuilt` |
+| `deploy_receipt.sh provenance` | a build block without `verified === true` — exit `7` `build-literals-unverified`, so a slot receipt can never describe unproven bytes | `scripts/deploy_receipt.sh` (`supplied.verified !== true`) |
+
+`verified` is a measurement, not a policy switch: the gate re-checks the recorded
+literals against the bytes on disk instead of trusting the claim, so a receipt
+edited into agreement (or a swapped file) still refuses.
+
+**Proof.** `tests/release_build_binding.test.sh` drives the shipped builder and
+module against a throwaway git workspace whose stub `cargo` "compiles" by writing
+the prose literals of a chosen tree, so a build can be honest or stale with every
+digest, revision and command line still agreeing: case A (`verified: true`, three
+literals from three introducing commits), case B (the audit's stale shape, exit
+`7`, receipt `verified: false` naming the literal, file and revision — while the
+honest sibling binary still passes, so the refusal is precise), case C (an
+incremental session, exit `6`, no receipt), case D (derivation determinism, plus
+each role's block read at its own path — count, newest literal and introducing
+file — so scoping to the binary's own package is asserted instead of grepped for
+across the whole document, 28/28). `tests/deploy_local_reuse_build.test.sh` case 12b refuses an unverified
+receipt (`34`) and case 12c refuses a `verified: true` receipt whose recorded
+literal is not in the bytes (`34`, naming literal and file), 208/208. On the real
+workspace, a fresh `cargo build --release -p tofu-manager -p tofu-sql-authority`
+was measured against the derived literals: all six present, and the manager's
+embedded fingerprint reported `mismatch` while the tree was being edited
+mid-compile — the check catching a real tree move, not a fixture.
+
+### The frontend bundle is an artifact with a name, not a side effect
+
+**Problem.** `f021ef08c` untracked the manifest under `static/vite`, which was right
+— it is pure build output, and a tracked copy only ever recorded one machine's
+serialization of the same graph. But it was the only thing that stopped a
+checkout without a bundle from deploying: `--skip-frontend` never looked at
+`static/vite`, a full deploy printed `Frontend build (missing)` and exited 0, the
+release slot carried binaries and no assets, and the page renderer's fallback
+(`previous-manifest.json`, `packages/tofu-front-rs/host/src/routes/pages.rs`)
+made an older bundle look like a working one. The proof was in the failure
+shape: "the deploy succeeded" and "the UI has no bundle" could be the same
+receipt.
+
+**Decision.** The bundle is measured, named and refusable.
+
+- An application restart never rebuilds it. Managed lifecycle preflight
+  (`tofu-manager` -> `tofu ctl prepare-frontend` with
+  `TOFU_MANAGED_BY=supervisor-preflight`) validates the shipped graph and, when
+  the slot deploy receipt records `frontend.manifestSha256`, requires the
+  on-disk `static/vite/manifest.json` to hash to that digest. A mismatch is
+  refused by name (`frontend-bundle-mismatch`) before the old worker stops, with
+  both digests and the sanctioned `make ship` / frontend-refresh command;
+  authoring-input drift against newer checkout sources is a build question for
+  the ship, not permission for a restart to rewrite `static/vite`. Manual
+  `tofu ctl prepare-frontend` (no managed owner) and `tofu install source` keep
+  the repair build. This closes the path that left a restarted process serving a
+  freshly rebuilt manifest while the deploy receipt still named the old one.
+- `scripts/frontend_bundle_digest.mjs` is the ONE implementation of the
+  question. It emits `manifestSha256` (the name → chunk graph), `treeSha256`
+  (sha256 over `path\0sha256` lines of every file the manifest reaches), `files`,
+  `entries`, `entryChunk` and the per-file digests. It exits `28`
+  (`frontend-bundle-missing`) when that manifest file is absent or
+  unreadable, and `29` (`frontend-bundle-malformed`) when the manifest is not
+  JSON, carries no `isEntry`, or names a chunk that is not on disk. Files the
+  manifest does not reach are not part of what the page loads, so they are not
+  part of the digest either.
+- `deploy_local.sh` makes `frontend` a role of the artifact tuple
+  (`kind: tree`). `--print-build-plan` declares it with `source: checkout`, so
+  the audited build (`build_release_binaries.sh`) and the deploying build measure
+  the same tree, and a receipt cannot describe a bundle it never measured.
+
+  `source: checkout` is a claim about ANOTHER process, so it is pinned to the code
+  that decides it: `packages/tofu-server/src/config.rs`
+  (`ServerConfig::from_env`) resolves the static root as `TOFU_FRONT_STATIC` →
+  `<project_root>/static` (if a directory) → `<project_root>/current/static` →
+  `<project_root>/static`, `project_root` = `TOFU_PROJECT_PATH` or the process
+  CWD. Measured on the live host (pid 2063704,
+  `data/releases/current/tofu-server serve`): the release slot carries no
+  `static/` at all, yet `GET /static/vite/assets/application-CTIoU2KL.js` answers
+  `200` with the real 1,891,158-byte chunk and the entry graph prologue — so the
+  bytes on the wire are the checkout's, and copying the bundle into the slot
+  would encode a lie into the receipt instead of fixing anything. Every check
+  that follows therefore asks the SERVER (HTTP) rather than a directory, so it
+  cannot accidentally measure `current/static`, the stale copy a slot could
+  leave behind.
+- `assert_frontend_bundle` runs inside a named phase (`frontend-assert`)
+  wherever a bundle would be served: after `--frontend-only` or a full build, and
+  — the path the defect lived on — under `--skip-frontend`, where no build runs
+  at all. It refuses with the tool's own name and exit code and says which
+  command produces a bundle. The invariant that keeps this consistent with the
+  source checks: `static/vite` is a generated path in the build plan AND ignored
+  by `.gitignore` (`/static/vite`), so the frontend can never become a tracked
+  file that a dirty-tree check or a `git merge --ff-only` rewrites mid-deploy.
+- `--reuse-build` is audited as a whole tuple. It IMPLIES `--skip-frontend`
+  instead of demanding it: the tuple rule (the frontend digests in the receipt
+  describe the build that was audited) is enforced by comparison — a bundle
+  rebuilt after the audit is refused `frontend-bundle-mismatch` `30` with both
+  digests — so the requirement never needed to be a flag on the operator's
+  command line. Demanding it made the command `build_release_binaries.sh` prints
+  a dead end (`exit 2`, two seconds after the build said to run it);
+  `tests/deploy_local_reuse_build.test.sh` now runs that printed line verbatim.
+  Explicit rebuild requests next to `--reuse-build` stay contradictions and are
+  refused (`--rebuild`, `--no-build`, `--frontend-only`, `--status`).
+- The deploy receipt declares where the served frontend comes from.
+  `build.frontend` carries `source` (only `checkout` is accepted — there is no
+  silent third option between "audited build" and "built by this deploy"),
+  `manifestSha256`, `treeSha256`, `files`, `entries`, `entryChunk`; the tree
+  artifact repeats the same digests. `deploy_receipt.sh provenance` refuses a
+  tree artifact without a declared source (exit `2`), and `confirm` compares the
+  live manifest digest with the recorded one (`--live-frontend-manifest-sha`,
+  exit `7` naming `frontend-bundle-mismatch`).
+- After the restart, `deploy_local.sh` fetches the LIVE `/static/vite/manifest.json`
+  and compares it with the measured manifest (named phase `frontend-serve`). It
+  refuses `frontend-bundle-mismatch` `30` only for a body it actually measured,
+  and `frontend-unmeasured` `31` when the request answered without a body — the
+  measurement no longer needs a scratch file, because the restart can reap the
+  root it would have used. Either way the release reads "published but not
+  verified" (see *A publish that already restarted is never recorded `failed`*),
+  never "verified".
+- The smoke gate checks the served bundle structurally, over HTTP and never from
+  the filesystem: the page's module script must be a chunk the SERVED manifest
+  names, the manifest must resolve an entry that exists, the entry must be larger
+  than 1 KiB and must not be an HTML page, and — when the deploy exports
+  `TOFU_SMOKE_FRONTEND_MANIFEST_SHA256` — the served manifest must hash to the
+  published one. That is what turns "the host rendered the fallback shell" into a
+  failed gate instead of a passing page, and it is also what catches the opposite
+  mistake: a chunk that exists on disk while the route does not answer it.
+- The shell side deliberately adds NO fourth copy of that resolution. The rule
+  lives in `config.rs`; the two other Rust readings are for other purposes and
+  are named here so nobody mistakes them for the serving rule —
+  `packages/tofu-front-rs/host/src/lib.rs` is a different host with its own
+  simpler `TOFU_FRONT_STATIC`-or-`static` default, and
+  `packages/tofu-cli/src/bootstrap_install/native_source.rs`
+  (`is_packaged_release`) is a packaging predicate that accepts a bundle under
+  either root. `deploy_local.sh` and `smoke_server.sh` ignore
+  `TOFU_FRONT_STATIC`/`TOFU_PROJECT_PATH` on purpose: re-deriving the root in
+  bash would drift from the file silently, whereas comparing the SERVED manifest
+  to the measured one is empirical and fails by name when they disagree.
+
+Named refusals, all fail-closed and all before or at publish:
+`frontend-bundle-missing` `28`, `frontend-bundle-malformed` `29`,
+`frontend-bundle-mismatch` `30`, and (after the restart) `frontend-unmeasured`
+`31`. `tests/deploy_local_frontend_bundle.test.sh`
+drives the shipped scripts through each one (plus the happy path's recorded
+digests, the `--reuse-build` tuple rule, the live-serve refusal, and the real
+smoke gate against a fallback-shell server);
+`tests/server_smoke_gate.test.cjs` pins the bundle shapes the smoke gate rejects
+(sign-in shell, absent manifest, chunk the manifest does not name, entry under
+1 KiB, entry that is really HTML, manifest that is not the published one) and
+the shapes it must still accept — including a bundle served beside a stale
+`current/static` graph on disk, and a chunk whose file exists on disk while the
+route answers `404`.
+
+```sh
+./scripts/deploy_local.sh --frontend-only     # (re)build static/vite from this checkout
+./scripts/deploy_local.sh --skip-frontend     # asserts an existing bundle; still refuses if absent
+node scripts/frontend_bundle_digest.mjs --project . --path static/vite   # what a receipt records
+```
+
+### The served frontend names itself, between deploys too
+
+**Problem.** Everything above measures a bundle at DEPLOY time, by asking the
+server right after it restarted. Nothing measured it afterwards, and
+`packages/tofu-front-rs/host/src/routes/pages.rs` falls back to
+`/static/vite/previous-manifest.json` whenever the published manifest cannot be
+used — deliberately, so a checkout is never left with no UI. The two together
+reproduce the deploy defect inside a running process: with
+`/static/vite/manifest.json` deleted the live host answered
+`HTTP 200`, `/api/ready` answered `ready:true`, `/` rendered a December bundle,
+and the manager's own probe called that application readiness. The surface said
+fine while the real thing was missing (measured 2026-12-13 against the live
+host: manifest absent, HTTP 200, `ready:true`, a Dec-12 chunk on the wire).
+
+**Decision.** The process measures what it serves and names it in the two
+documents it already publishes.
+
+- `packages/tofu-front-rs/host/src/frontend_bundle.rs` is the one measurement. It
+  calls the renderer's own validator (`build_vite_asset_tags_from_manifest`, the
+  function that decides whether a page can render) for the published manifest,
+  then for the fallback, and reports which file won — so health and the rendered
+  page cannot disagree: the digest reported is the digest of the manifest that
+  produced the tags on the wire. It is deliberately not memoised: the verdict
+  depends on the manifest bytes AND on the assets it names existing, so a cache
+  keyed on the manifest alone keeps answering "unavailable" after the graph is
+  repaired (`native_routes_wave8` caught exactly that). The walk is the one
+  `/api/ready` already did on every probe, and the digest is one hash of a file
+  the walk already read.
+- `GET /api/health` carries a `frontend` projection next to the existing
+  `storage` one: `state` (`ready` | `fallback` | `mismatch` | `unavailable`),
+  `ready`, `degraded`, `fallback`, `code`, `manifestPath`, `manifestSha256` (what
+  is rendering the shell), `servedManifest` (the fallback, when one is used),
+  `entryChunk`, `expectedManifestSha256`, `expectedSource` and a `detail`
+  sentence that names the condition. Paths are checkout-relative; no install path
+  is exposed on an unauthenticated route.
+- The expected digest is not a hand-edited pin: it is the deploy receipt in the
+  slot `current` points at (`data/releases/current/deploy-receipt.json`;
+  `frontend.manifestSha256` → `liveFrontendManifestSha256` →
+  `build.artifacts[role=frontend].manifestSha256`). When no deploy recorded a
+  graph, `expectedSource` says `unrecorded` and `expectedDetail` names the file
+  that was not there, so the document reports what it did serve instead of
+  inventing a comparison.
+- Two verdicts, because two questions. `ready` is the lifecycle's — does the
+  graph this release published render the shell? `/api/ready` now requires it, so
+  a fallback shell is `503` `status:"degraded"` with `checks.frontend` naming the
+  fallback instead of passing as the built application. `degraded` is the
+  audit's — is what renders exactly the bundle the deploy verified? — and fires
+  on digest drift too: a frontend rebuilt after the deploy and before the next
+  one, `state:"mismatch"`, `code:"frontend-bundle-mismatch"`. Drift does not stop
+  readiness, because bouncing a process that serves a real published graph
+  repairs nothing and any rebuild puts the live host in exactly that state; the
+  drift is named, not hidden. The codes are the deploy gate's own names
+  (`frontend-bundle-missing` `28`, `frontend-bundle-malformed` `29`,
+  `frontend-bundle-mismatch` `30`), so a health reading and a deploy log speak
+  one vocabulary.
+- The fallback keeps working: this measures the renderer rather than forbidding
+  it, so a checkout is never left with no UI — only with one that says what it
+  is. `packages/tofu-front-rs/host/tests/frontend_served_manifest.rs` (`tofu-front-host`) pins the four
+  states over the native route surface: fallback (digest in use plus the expected
+  digest, `/api/ready` `503`), healthy (the real on-disk digest, `200`), mismatch
+  (named in health, readiness untouched) and no bundle at all.
+
+`curl -s localhost:<port>/api/health | jq .frontend` answers "which frontend am I
+being served, and was that the deployed one" without reading the filesystem.
+
+### The restart answer is the status, not the transport exit
+
+`POST /restart` answers and then the worker it replaced goes away, so the socket
+is torn down as part of the answer and curl reports the teardown of a response it
+already read: `23` (write error), `18` (closed with outstanding data), `56`
+(reset). The deploy therefore asks for the restart through
+`scripts/supervisor_restart.sh`, which treats a parsed `200`/`202` as the
+supervisor's answer and only an answer that says the restart did not happen as
+fatal — no parsable status (fail-closed), or any status other than
+`200`/`202`/`409`. Two earlier shapes of this call site failed a successful
+restart: `|| echo 000` landed inside the `-w` capture and printed `200000`
+(fixed in `1f940bd0c`), and on 2026-12-12 the deploy of `a358ce01f` recorded
+`state=failed` with `HTTP 200 (curl exit 23)` after the `mktemp` body sink under
+the worker's scratch directory was reaped mid-request. The gate now discards the
+body (`-o /dev/null`), so the request needs no writable path at all, and it
+captures the status and the exit code separately instead of letting one decide
+the other. A `409` is retried once, and only when `/api/health` does not already
+report the published digest. Nothing proceeds on a transport exit alone: the
+live `/api/health` digest must equal the published digest and `smoke_server.sh`
+must pass before the receipt reaches `verified`, so accepting an answered
+restart cannot make an unverified release trusted. The gate writes the answer it
+accepted into the deploy's run dir when asked (`--status-file`), so the receipt
+records `restart.httpStatus` as the supervisor's own word rather than an
+inference from the transport exit — a restart that answered `200` and a restart
+that never answered are then different rows in the receipt, and only the second
+is `performed=false` with a `skippedReason`.
+
+That answer classification is pinned offline, twice. The gate's own matrix is
+`packages/tofu-manager/tests/deploy_restart_gate.rs` (stub `curl`). The seam the
+live failure actually crossed is `tests/deploy_restart_status_capture.test.cjs`:
+it drives the shipped `deploy_local.sh` with a stub `curl` whose `/restart`
+prints `200` and then exits `7`, and requires the run to end with a `verified`
+receipt and no `200000` anywhere in it — plus a source invariant that no
+`scripts/*.sh` `-w '%{http_code}'` capture closes with an `|| echo` fallback
+inside the substitution, so the concatenating capture cannot reappear at any
+call site, including a new one.
+
+### A terminal receipt can still be re-derived from live facts
+
+`confirm` refuses a receipt that already ended `failed`/`rolled-back`: an abort
+is not a confirmation, and the caller asserting "smoke passed" must not be able
+to overwrite a recorded failure. Correct as that is, it made one class of
+mistake permanent. The 2026-12-12 deploy of `a358ce01f` published, restarted the
+worker onto the published binary and served it, then aborted on its own
+bookkeeping (`Supervisor /restart failed with HTTP 200 (curl exit 23)`) and
+stamped `failed`. The release was live and correct, the smoke gate was later run
+by hand and passed, and no verb could record that: the receipt read
+`LIVE BUT UNVERIFIED (state-failed)` forever, and the only way to an honest
+receipt was another full deploy — another restart of a release that was already
+serving.
+
+The restart call site itself is fixed (`scripts/supervisor_restart.sh`); this
+verb exists for the receipts that already carry the damage.
+`deploy_receipt.sh reverify --release-dir DIR` re-derives the verdict from live
+facts instead of re-reading the aborted run, re-running every gate itself:
+
+| gate | measured from |
+| --- | --- |
+| `release-slot` | `data/releases/current` still resolves to this slot |
+| `receipt-binding` | `sha256(tofu-server)` vs `receipt.serverSha256` and `manifest.sha256` |
+| `source-revision` | `manifest.sourceRevision` equals the receipt's — evidence is bound to a build |
+| `server-identity` | `/api/health` `codeFingerprint.digest` equals `sha256(tofu-server)` |
+| `engine-identity` | `sha256(/proc/self/exe)` *as the engine measured it* (`executableSha256` in `execution-service.json`), bound to the live `pid`/`processStartTime` that wrote the record |
+| `manager-identity` | `manager_activation.sh measure`, refusing `active` when its `evidence` is only `argv-launch-path` |
+| `smoke` | `smoke_server.sh` re-run against the live server |
+
+It writes `verified` only when every gate passes *now*; a failing gate writes
+nothing at all, names itself on stderr and exits 6, so a receipt never acquires
+a terminal state from a run that did not measure it. It never deletes or
+rewrites the earlier `history`: the `failed` entry stays byte-identical, and the
+new entry records `reverified`, each measured digest and `previousFailure`
+(the state, the abort's detail, the phase it stopped in, and the gates the run
+had left unproven). `show` reports the re-derivation in its summary and its
+`--json` verdict. Because the gates are measured rather than trusted, this is
+not a way to bless a release that failed a real check — only to record the
+evidence a bookkeeping abort never collected.
+
+### The engine proves itself from its own bytes, like the server
+
+The engine's identity used to be read from the manager's
+`plan.binarySha256` in `data/execution-service.json`. That digest is written
+before `exec` by `resident.rs::prepare_rust_execution_plan`, which hashes the
+published *path*: it names the file the manager intended to start, not the bytes
+running. Measured on this host, three failures were indistinguishable under it —
+a slot replaced after the engine started, a record left behind by an engine that
+has since died, and a pid another process now owns all keep `plan.binarySha256`
+at the published digest while different bytes execute — and `reverify` wrote
+`verified` for each.
+
+The engine now measures itself exactly as the server does
+(`packages/tofu-front-rs/host/src/routes/non_v4.rs` →
+`/api/health.codeFingerprint.digest`): it opens the
+kernel's own link to its inode, `sha256(/proc/self/exe)`, never the argv path,
+so a release slot replaced by `mv -f` cannot change what it reports
+(`engine/serve/self_image.rs`). It publishes that digest plus
+`executableMeasuredBy: proc-self-exe` in the `tofu.execution-service/v1` record
+it owns (`execution-service.json`), and the gate accepts nothing else: a record
+without `executableSha256` is a refusal, not a fallback to the plan; a record
+whose `pid`/`processStartTime` no longer name a live process is a refusal; and a
+measured digest that differs from `sha256(tofu-engine)` is a refusal that names
+both images and says the plan document claimed the published one. Nothing is
+written when a gate refuses.
+
+Why the engine and not the manager: the manager *can* hash
+`/proc/<engine_pid>/exe` today (it does, at spawn, in
+`resident.rs::verify_running_binary`), but only while it is the engine's parent
+and only at that instant — `/proc/<pid>/exe` is unreadable to an unrelated
+same-uid process on this host (any non-parent reader, not just a non-dumpable
+target), so a manager restarted onto an already-running engine could not
+re-measure it, and a stale record would be indistinguishable from a live one.
+The engine's own measurement works in every case the kernel can express, and it
+is the same measurement, from the same link, that the server already trusts.
+
+### Is the `history` append-only? Now a question with an answer
+
+"`reverify` never rewrites an earlier entry" was a promise about a writer, not
+evidence about a receipt. The 2026-12-12 audit asked whether the original
+`failed` entry (`deploy aborted: Supervisor /restart failed with HTTP 200 (curl
+exit 23)`) had been *preserved* by `reverify` and could only answer "present and
+byte-identical to the `previousFailure` snapshot" — no pre-reverify copy existed
+anywhere on disk, so any writer could have rewritten that entry and the receipt
+would still have read `verified`.
+
+Every entry written from now on carries `prevSha256`: the SHA-256 of the
+previous entry's *canonical serialization*, and `null` on the first entry of a
+`history`. Canonical means the entry object alone (no trailing newline) with
+object keys sorted by the byte order of their UTF-8 encoding, no insignificant
+whitespace, JSON-only string escapes with non-ASCII left as raw UTF-8, and
+integers only — a float is rejected rather than hashed, because `serde_json`
+writes `1.0` where JavaScript writes `1` and the two writers must produce the
+same bytes for the same content. `packages/tofu-manager/src/deploy_receipt.rs`
+owns that definition (`canonical_history_entry`, `history_entry_sha256`,
+`append_history_entry`); `deploy_receipt.sh`'s `canonicalJson`/`entrySha256`
+reproduce it, and the tests write an entry with the shell, rebuild the same
+content in Rust and compare hashes, then append with the Rust writer and require
+the shell's reader to accept it.
+
+`deploy_receipt.sh verify-chain [--release-root DIR | --release-dir DIR] [--json]`
+recomputes the trail from the entry bytes and writes nothing:
+
+| line | exit | meaning |
+| --- | --- | --- |
+| `chain: ok (N entries)` | 0 | every entry names the hash of the one before it, first is `null` |
+| `chain: unanchored-prefix (K)` | 0 | the first K entries carry no hash this document can check (written before the chain, or dropped by the 40-entry history limit): nothing about them is proven, nothing is contradicted |
+| `chain: BROKEN at index I (expected prevSha256 A, found B)` | 5 | entry I names a hash that is not the entry in front of it — rewritten, reordered or emptied |
+
+Nothing is back-filled. Every receipt already on disk, including the live one,
+has no `prevSha256` and reports `chain: unanchored-prefix (6)` — evidence nobody
+has — and `verify-chain` never rewrites a receipt it reads. The reader end is
+enforced, not advisory: a broken chain makes the receipt `unverified`
+(`history-chain-broken`) in both readers and appears as
+`historyChain.status: "broken"` in `releaseVerification`. It is checked last, so
+it can only demote a receipt that would otherwise read `verified` and never mask
+the reason the deploy recorded. The chain proves the entries it covers were not
+rewritten *after the next entry was written*; the newest entry — and a
+whole-file rewrite that recomputes every link — still needs a copy outside the
+receipt to be compared against, which is why `previousFailure` and the log line
+stay useful.
+
+### A published manager is not the executing manager
+
+`--manager` publishes `data/releases/manager/<sha256>/tofu-manager` and points
+`manager-current` at it. That flip changes no running process: the supervisor
+keeps executing the image it was last exec'd into, so a `verified` receipt can
+describe a release whose manager — the process that reads the receipt, projects
+`releaseVerification`/`workerRuntime` and logs the warning — is the previous
+build. Nothing used to test that, and identity by `argv[0]`, `ps` or mtime is
+wrong: `POST /reload` re-execs the pinned image with
+`arg0(&server.executable)` (`packages/tofu-manager/src/main.rs`), so after a
+successful reload `argv[0]` still names the slot the process was *launched*
+from. It is also actively wrong, and measured that way on 2026-12-12: published
+`226497ed…`, `/health` `binarySha256` `1c88ccd3…` (a re-exec of an unlinked
+build), while `/proc/<pid>/cmdline[0]` named a path whose bytes *were*
+`226497ed…` — so a ladder that accepted the launch path reported
+`active: true, evidence: argv-launch-path` for an image that was not the
+published one, and the receipt recorded `managerActive: true`.
+
+`scripts/manager_activation.sh` measures the executing image instead, from
+`/proc/self/exe`-derived digests only:
+
+| source | how | use |
+| --- | --- | --- |
+| `health-self-report` | `/health` `binarySha256`: the manager hashes its own `/proc/self/exe` at startup (`fingerprint::binary_sha256`), reported with `managerPid` | authoritative, and the only evidence a prover can read for this target: `/proc/<pid>/exe` is refused to any process that is not its parent |
+| `proc-exe` | `sha256(/proc/<pid>/exe)`, hashed *through* the kernel link (so it yields the image even after the launch path was replaced), used only when `/health` answered without a digest for this pid | authoritative |
+| `argv-launch-path` | `/proc/<pid>/cmdline[0]` → `sha256` | **recorded only** (`checks.argv*`, `checks.argvStale`): never evidence on any rung |
+
+`measure` reports `active` only when a digest from the first two rows equals
+`sha256sum manager-current`. Otherwise `stale` (a digest exists and differs),
+`unmeasurable` (no digest can be read: the image is unreadable, the process
+census cannot pick one manager, or the two self-`exe` sources disagree — never
+reported as active *or* stale) or `no-manager` (no pid can be named). Exit
+codes: `0` active or nothing published, `3` stale, `4` unmeasurable/no manager.
+
+Which pid is measured is itself evidence, and `discoveredBy` records it:
+`--pid`, else `/health` `managerPid`, else — when `/health` is unreachable —
+the process census, and then only when it finds exactly one `tofu-manager` for
+this project. `/health` is how the *serving* manager is named; when it is down
+the surviving process can still be measured through `/proc/<pid>/exe`, which is
+why an unreachable supervisor alone does not produce `unmeasurable`.
+
+`activate` proves first and only then tries to make it true: on a non-active
+verdict it attempts an in-place `POST /reload` with the fingerprint the
+published binary reports, re-measures with the same prover, and may bounce the
+supervisor daemon when `--no-restart` was not passed. The verdict carries
+`recovery.reloadAttempted`, `reloadAccepted`, `reloadHttpStatus`,
+`reloadCandidateSha256`, `reloaded` (true only when the *re-measured* digest is
+the published one), `beforeSha256`/`afterSha256` and a summary sentence, so a
+reload that was accepted but did not change the executing image stays
+`active: false` with both digests instead of reading as success.
+
+`release_server.sh` (before the worker restart) and `deploy_local.sh` (before
+its restart) run it and record the result with `deploy_receipt.sh manager`:
+`managerSha256`, `managerRunningSha256`, `managerRunningPid`, `managerActive`,
+`managerActivation` (`active|stale|unmeasured|pending|not-published`). Both call
+sites derive the recorded state from the prover's verdict through one
+`manager_verdict` helper: `active` requires `active === true` **and** an
+`evidence` of `health-self-report`/`proc-exe` **and** `runningSha256 ==
+publishedSha256`. A launch-path match, a missing field, or a non-zero exit is
+recorded `stale`/`unmeasured`, so `managerActive` stays false.
+
+`confirm` then refuses (exit 5) unless `managerActive` is true and
+`managerRunningSha256` still names `managerSha256`; both readers report such a
+slot as `unverified`/`manager-not-active`, and the summary sentence carries the
+measurement (`manager 4ff087bb… activation 'stale' (running 550ad8dd… pid N)`).
+A deploy that cannot prove activation ends `failed`, not `verified`. The server
+slot is *not* rolled back for that: the server binary is not the failure, so the
+slot stays live and explicitly unverified. Legacy `tofu.deploy-receipt/v1`
+receipts stay readable; one that published a manager reads as
+`unverified`/`manager-activation-unrecorded`, because that schema never asked.
+
+## The serving image names itself
+
+A digest says *some bytes*; a receipt describes *the bytes a deploy published*.
+`managerActive` was a measurement taken once, at deploy time, and every reader
+repeated it forever — so on 2026-12-13 the receipt of slot `14197e8d…` read
+`manager 16c76f0170c3 executing as pid 3683` while pid 3683 executed
+`target/debug/tofu-manager` (17.8 MB, sha `91adbd01…`), and `16c76f01…` was
+`target/release/tofu-manager` on disk. No external prover could have corrected
+that record either: `/proc/3683/exe` is EACCES to every reader that is not that
+process's parent (`manager_activation.sh` reports `procExeUnreadable: EACCES`
+on exactly this host).
+
+The mechanism was the reload ladder. `manager_reload_candidates()`
+(`packages/tofu-manager/src/http/`) lists the published `manager-current`, the
+workspace release build, and **`target/debug/tofu-manager`**;
+`Server::reload_candidate_executable()` picked the first candidate whose
+`source-fingerprint` equals the requested generation. A `/reload` for a source
+generation that only the debug build had compiled re-execs the supervisor out of
+`target/debug/`, and `execve` preserves the pid, so `ps`/`cmdline` keep showing
+the original launch (kernel start time) while the mapped image is the debug
+build. That is why a unit whose `ExecStart` names `target/release/tofu-manager`
+can end up with a debug image under its Main PID.
+
+The re-exec itself is `Command::new(image).arg0(&server.executable).exec()` in
+`packages/tofu-manager/src/main.rs` — an in-place `execve`. What systemd sees at
+that moment is **nothing** (measured on this host with a transient
+`systemd --user` unit, `Type=simple`, `ExecStart` = the first image):
+
+- the pid and the kernel start time survive (`serving: pid=2758214
+  starttime=3097721` → `re-exec: pid=2758214 starttime=3097721`), so `MainPID`,
+  `NRestarts=0` and `ExecMainStartTimestamp` are unchanged and the unit stays
+  `active (running)`. **The unit never re-runs `ExecStart` for a re-exec.**
+- `arg0` is deliberately the original executable path, so `/proc/<pid>/cmdline`
+  — what `ps` and `systemctl status` print — still names the release path after
+  the debug image is mapped (`execv` with `argv[0]=/opt/tofu/target/release/tofu-manager`
+  gives `cmdline=[/opt/tofu/target/release/tofu-manager manager …]`).
+- `ExecStart` runs again **only** if the re-exec'd image exits:
+  `Main process exited, code=exited, status=1/FAILURE` → `Scheduled restart job,
+  restart counter is at 1` → systemd re-runs `ExecStart` (the release path). With
+  `Restart=no` the unit goes `inactive` instead: the manager vanishes and nothing
+  returns.
+
+So a debug image that re-execs cleanly is indistinguishable from the release unit
+it displaced, and a unit file cannot prevent it — the refusal has to be the
+manager's own, which is what the next section is.
+
+### The ladder may not climb to a dev build (`select_reload_candidate`)
+
+`http::select_reload_candidate()` (the single decision point; the candidate list
+still comes from `manager_reload_candidates()`) applies two rules:
+
+1. **A `target/debug/…` candidate is never selectable** unless ALL of:
+   the SERVING process is itself a dev host — `SelfImage` reports a `debug`
+   profile or the `workspace-debug` path class — **and**
+   `TOFU_ALLOW_DEV_RELOAD=1` (also `true`, `yes`, `on`, trimmed) is set.
+   Unset is the safe default and refuses; a serving release host refuses even
+   with the opt-in set, so the variable's absence is never a fallback and its
+   presence is never a production bypass. The decision is made by each manager
+   for itself, from its own `/proc/self/exe`, so it cannot be influenced by the
+   caller.
+2. **No silent fallback.** If a requested generation matches no selectable
+   candidate, the manager refuses by name rather than re-execing the first
+   candidate on the ladder:
+   - `reload-refused: no published candidate for generation <id>` — nothing on
+     disk was built from that generation (every rung was probed);
+   - `reload-refused: generation <id> is built at <path> (debug build); set
+     TOFU_ALLOW_DEV_RELOAD=1 to select it on this dev host` — a dev build
+     reports the generation, on a dev host;
+   - `reload-refused: generation <id> is built at <path> (debug build); a
+     serving manager never re-execs a target/debug image` — a dev build reports
+     it, and this process is not a dev host.
+
+   Each refusal also carries `rejected[]` (`path`, `why`:
+   `debug-build-without-opt-in` or `debug-build-never-serves-a-release-host`).
+   `is built at` (not "only at") because a rung that could not be probed may
+   hide another copy, and the sentence names that rung when it happens.
+   A request for the generation this process already executes, with unchanged
+   bytes at its own path, stays the `200` no-op — but only after the ladder has
+   refused, so a freshly published candidate reporting the same generation is
+   still adopted, and **only when the refusal is an absence** (see below).
+
+3. **A probe that could not run is an unknown, never an absence.** Judging a
+   candidate means EXECUTING it (`<candidate> source-fingerprint`), and an
+   execution can fail: `execve` refused (`ETXTBSY` while a publisher still holds
+   the file open for writing, a shebang whose interpreter is gone, a lost
+   permission), a non-zero exit, or an answer that is not a generation. Each
+   probe therefore lands in one of three states (`CandidateProbe`): *reported
+   this generation* (select it), *reported another generation* or *no executable
+   file at that rung* (not a candidate here), or *unprobed*. Only the middle
+   state may count towards an absence; refusals carry `kind` plus the `unprobed[]`
+   evidence (`path`, `detail`):
+   - `kind: no-candidate` — every rung was probed and none reports the
+     generation. The ONLY kind that is an absence, and the only one the `200`
+     `reloading: false` no-op may rest on.
+   - `kind: dev-candidate-only` — a refused `target/debug` candidate reports it,
+     so the place is known; the sentence names that path, the opt-in, and any
+     rung that could not be probed.
+   - `kind: unprobed` — at least one rung could not be measured and no
+     selectable candidate answered, so whether the generation is published is
+     UNKNOWN: `reload-refused: could not probe <path> (<detail>) for generation
+     <id>, so whether it is published here is unknown`. Refused (`409`,
+     `reloading: false`), never `200`.
+
+   Measured, not assumed: with sibling threads spawning concurrently, a
+   write-then-exec round fails with `ETXTBSY` in 543 of 4000 attempts, which is
+   how a healthy publish was read as "no published candidate" and answered
+   `200 reloading: false` in 2 of ~8 full-suite runs (2026-12-14). A `409
+   kind=unprobed` naming the failure is the honest answer to both.
+
+Residual limit, stated so it is not mistaken for coverage: selection judges a
+candidate by its PATH, because the only verb a candidate manager answers is
+`source-fingerprint`. A debug build copied into
+`data/releases/manager-current/tofu-manager` is therefore selectable — it is
+published by path. That image is caught only after it serves, by
+`/health.executable.profile` and the `debug-build` `ServingRelation` above.
+Closing it would take a profile-reporting verb on the candidate.
+
+The refusal is surfaced, not just returned: `POST /reload` answers `409` with
+`message` = the full sentence and a `refusal` object (`kind`, `reason`,
+`generation`, `rejected[]`, `unprobed[]`), and the same refusal stays
+readable on `/health` (`reload.lastRefusal`, plus `reload.devHost`,
+`reload.allowDevReload`, `reload.devCandidateSelectable`, `reload.refusedAt`) and
+on `/status` (`supervisorReload`). An operator who only sees "the deploy did not
+change the serving image" can now read why.
+
+### Every live reload names its requester (`reload_request`)
+
+A refusal is not the only reload that has to explain itself. On 2026-12-13
+22:16:03 pid 3683 re-exec'd off a debug image (`77887130…`) onto
+`target/release/tofu-manager` written 25.8s earlier, and `/health` answered
+`reload.lastRefusal: null` — truthfully, because that reload was never a
+refusal, and the only record of who asked was a free-text `source` in the log of
+the process being replaced. `POST /reload` therefore carries a **closed**
+requester set and journals it before the exec:
+
+| `requestedBy` | producer |
+| --- | --- |
+| `api` | an explicit HTTP client: `tofu ctl reload`, `scripts/manager_activation.sh` |
+| `ctl_ensure` | `ensure_manager_ready()` — the implicit convergence an incidental `tofu` command performs when the serving generation is behind the checkout's |
+| `supervisor_watch` | reserved: no producer (this process has no file watcher or watch loop) |
+| `drain` | reserved: no producer (a drain-triggered restart restarts the WORKER under `POST /restart`) |
+| `unknown` | absent, unrecognised, or prose — recorded, never omitted |
+
+The free-text `source` stays for provenance and never decides attribution. The
+request is written to private `data/manager-reload-journal.json` (bounded
+history, `0600`, atomic) with `requestId`, `candidate`+`candidateSha256`,
+`candidateMtimeMs`/`candidateAgeS` and `prevPath`/`prevSha` — how old the
+promoted bytes were, and what they replaced. `Server::new` reads that journal, so
+the re-exec'd image can name the reload that created it: `/health` and `/status`
+`reload.lastRequest` carries the record, `reload.lastRequest` is `null` only when
+no reload was ever recorded, and `reload.requesters` publishes the closed set so
+a prover can validate it. `reload_request::recorded(<source_root>)` is the same
+reader for the receipt.
+
+**Can a plain build promote bytes?** Not by itself: nothing watches the
+candidate paths (the accept loop polls the listener and the ownership sentinel
+only), so the sole producer of a live reload is `POST /reload`, and every
+in-repo poster is a `tofu` command or `manager_activation.sh`. What can promote
+a fresh build is an incidental `tofu` command whose `ensure_manager_ready`
+finds the serving generation behind the checkout's — which is why that path is
+`ctl_ensure` in the journal, with its own `requestId`, announced on the
+operator's terminal and refused by nothing. Refusing it instead would strand
+every manager whose checkout moved ahead of it, since convergence after a
+landing is exactly that path (`ctl_ensure_skips_reload_without_matching_candidate_and_reloads_once_built`).
+
+A supervisor that already answers `/health` owns the supervisor port even when
+its generation is behind the checkout's; `ensure` returns that manager (and
+still promotes a matching candidate in place) instead of spawning a second
+`tofu-manager` that can only fail with `EADDRINUSE`. When `/health` does not
+answer but the port still has listeners, `ensure` waits for that owner up to
+its existing deadline and otherwise refuses naming the listener PID(s), never
+launching beside it. A refused manager bind itself names the owning PID(s) and
+exits before creating any lifecycle state.
+
+So the manager reports on itself, and every reader compares that:
+
+| surface | field | says |
+| --- | --- | --- |
+| `/health` | `image` | the RUNNING image, every fact from `fstat` of ONE descriptor opened on `/proc/self/exe` at startup (`self_image::SelfImage::current`): `path`, `exeLink`, `sha256` with `sha256Source` (`mapped-inode`, or `path` only when this process could not open its own image), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`/`mtimeMs`, `size`, `dev`, `ino`, `nlink`, `deleted`, `pid`. `deleted` is `fstat` `nlink == 0` or the kernel's ` (deleted)` on the link — the suffix is never stripped |
+| `/health` | `pathImage` | what the PATH holds NOW, re-measured on every request: `path`, `present`, `dev`, `ino`, `size`, `mtimeMs`, `sha256` (hashed only when it is not the running inode), `sameInode`, `sameBytes`, and `replacedAt`/`replacedAtMs`, when this process first saw the two differ |
+| `/health` | `identity`, `imageMatchesPath` | `running` (the path still names this inode), `path-replaced` (the path names somebody else's bytes: this process does NOT execute the file its path holds) or `path-missing` (the inode has no path any more), and the boolean form of the same answer |
+| `/health` | `executable` | the same object as `image`, under its historical name, so every existing reader keeps working; `binarySha256` stays `image.sha256` |
+| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `kind` — `no-candidate`/`dev-candidate-only`/`unprobed`, only the first an absence — its `generation`, the `rejected[]` candidates and the `unprobed[]` paths with the failure that prevented measuring them) and `refusedAt` — what this manager would select and the last image it refused — plus `lastRequest` (the journaled `requestedBy`, `requestId`, `candidate`, `prevSha`, `candidateAgeS` of the last reload, including one that created this process) and `requesters` (the closed set) |
+| `/status` | `supervisorReload` | the same object |
+| `/status` | `releaseVerification.serving` | the same `executable` object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
+| `/status` | `image`, `pathImage`, `identity`, `imageMatchesPath` | the same four, so a reader that only polls `/status` never has to guess |
+| `deploy_receipt.sh show` | `serving`, `servingRelation` | the same, re-measured by asking `${SUPERVISOR_URL}/health` — the one component that can name the image it executes |
+| `manager_activation.sh measure` | `servingImage` | the same, with `known: false` (digest only) for a manager built before the field existed |
+
+The image/path split is not decoration. On 2026-12-14 a publish (`cp` +
+`mv -f`) landed between a manager's `exec` and its first self-measurement, and
+the reply mixed two files: the digest of the inode the process had mapped
+beside the `size`, `mtime` and `pathClass` of the file that had replaced it at
+the same path, with the kernel's ` (deleted)` stripped. Re-measured afterwards
+with a real manager on this host — stopped after `exec`, its path renamed over,
+then resumed — `/health` published the running image's digest next to the
+replacement's `size` and `mtime`, and with the path removed it published
+`size: 0`, `mtime: ""` and a path naming no file. Nothing in that reply answers
+"is my fix live": hashing, stat-ing or grepping the file at the path answers
+what the PATH holds, which is the question. So the digest of record is
+`image.sha256`, the comparison is `identity`/`imageMatchesPath`, and a reader
+that wants to know whether the manager executes the published bytes compares
+`image.sha256` with the published digest — never `pathImage.sha256`, and never
+the file at the path.
+
+Both readers decide one `ServingRelation`, in the same order, with the same
+words:
+
+| relation | verdict | why |
+| --- | --- | --- |
+| `aligned` (published path, published digest) | unchanged | an honest host is not punished |
+| `same-bytes-other-path` | unchanged, plus `servingPathSwap` and "not from the published path" | the published bytes serve; the path moved |
+| `debug-build` | **`dev-host`** / `serving-debug-binary`, outranking every per-deploy detail | a development build is never a released artefact, whatever its digest claims |
+| `not-published` | `unverified` / `serving-artefact-not-published` | the record names bytes that are not serving |
+| `unmeasured` (asked, no digest) | `unverified` / `serving-artefact-unmeasured` | a failed measurement may not fall back to the record |
+
+`dev-host` is a labelled state, not a lie: `show` prints `LIVE ON A DEV HOST,
+NOT VERIFIED (serving-debug-binary)`, names the path/profile/digest/mtime/pid
+that serves, and exits `3`; the manager's `/status` projects `trusted: false`
+and logs the same warning at startup. The reader reports what it *measured* or
+what it *recorded*, never the one as the other: without a measurement the line
+says `recorded executing as pid 3683 at … (recorded at deploy time, not
+re-measured since)`, and the retry rule stops answering "nothing to retry — the
+release is verified" while a dev host serves.
+
+Scope: `show` measures only when it is asked about this project's own release
+tree, or when the caller names a supervisor (`--serving off|live|auto`), so a
+fixture tree in a test reads exactly as the Rust reader does and no test
+measures the developer's machine. A spawned manager (`--source-root` at a temp
+dir, `TOFU_SUPERVISOR_PORT` on a free port) is how
+`packages/tofu-manager/tests/serving_artefact_honesty.rs` proves the debug case
+with a real `/health` self-report.
 
 ## Writable path selection
 
-`runtime_path_policy.py` owns the data/log base policy. Runtime data and logging share one locked startup snapshot, so concurrent imports and directory creation cannot split their roots. Frozen portable-install probes use an exclusive temporary file and never truncate a fixed filename. The explicit resolver accepts an environment mapping; source/read-only resolution performs no directory creation, config path lookup uses the same snapshot without creating the data directory, and mutation boundaries create their own parents. Conversation diagnostics merge project `.env` then process overrides and use that same environment for backend, directory and fastpath discovery; a frozen read-only diagnostic needs an explicit data root instead of performing a writable probe.
+`tofu-manager/src/datapaths.rs` owns runtime data and log base policy. The
+resolver accepts an explicit project root/environment mapping; a read-only
+resolution does not create directories. A mutation boundary creates its own
+parents. Conversation diagnostics merge project `.env` then process overrides
+and use the same snapshot for backend, directory and fastpath discovery. A
+frozen read-only diagnostic needs an explicit data root instead of performing a
+writable probe.
 
-Reconstructible state derives from the same base, never from the source tree: the storage-boundary scan cache, which records the root it scanned and is reused only for that root; the tool cache root that MCP launchers and commands share (`lib/tools/process_environment.py` `tool_cache_root`: the server process's `TOFU_MCP_CACHE_DIR`, else `data/mcp-cache`); persisted oversized tool results; the desktop diagnostics inbox in the logs root; and `lib.compat.get_temp_dir`. Problem: these modules joined `data/` (or `logs/`) onto their own source location. A read-only or replaced installation, such as the Android payload, lost or failed every such write, and on a fresh source checkout, whose base is the per-user directory, one cache file populated `<checkout>/data`, so the next boot selected the checkout as its base and left the database behind. Decision: derive each path from `get_runtime_base()`. A normal server's base is the checkout, so its paths are unchanged. Alternatives considered: a launcher override per cache leaves every other host affected and keeps writing into the source tree whenever it is not set; a per-module writability probe would be a second layout policy. `tool_cache_root` reads its override from the process environment, not from a caller's mapping: `scripts/check_config_knobs.py` inventories only process-environment reads, so a mapping read kept the override working while the gate reported it gone. Rejected: an override read in every caller (the duplicate defaults this change removed) and gate support for literal mapping keys (the gate cannot tell a configuration read from a key of a child launch environment). Specs: `tests/runtime_paths/test_runtime_write_surface.py`; the override's inventory, `tests/tools/test_process_environment.py`.
+`TOFU_PROJECT_PATH` is the instance root. `TOFU_ENV_FILE` selects the
+environment document; `PORT` and `BIND_HOST` are the launcher contract, with
+`TOFU_FRONT_LISTEN` as the explicit override. A source checkout uses
+`target/` for builds; a packaged install uses `data/releases/`. Neither path is
+selected by a hardware probe.
 
-Recovery diagnostics record start and successful completion for each named readiness-critical/best-effort substep and attempt, including elapsed seconds. Retry and fail-closed behavior stay with the existing recovery owners. Native startup/stop logs emit bounded one-shot `startup_timing` / `shutdown_timing` records for engine open, overlay replay, search open, driver joins, overlay merge and authority/search checkpoints. Problem: nine broad boot phases hid multi-second substeps and a 31-second storage stop. Decision: measure existing ownership boundaries. Alternative rejected: shrinking durability or stop budgets would move recovery cost into the next boot. The client-side stop owner also records pooled-client close, owner-pipe EOF, child exit/return code, and a warning before a timeout kill. A clean parent exit therefore cannot conceal a child that exhausted its checkpoint budget.
+## Storage and identity children
 
-**Storage recovery without watchdog restart loops.** Problem: the wire catalog
-classifies `project_brain.recovery.snapshot` as maintenance even though its IR
-has no writes or receipts. It therefore held the exclusive authority while
-hydrating historical projects. On 2026-10-26, active-work recovery repeatedly
-crossed the 10-second authority watchdog threshold; the supervisor recycled
-storage at least 15 times and readiness stayed in phase 4 for over 54 minutes.
-Decision: run this certified read through the existing published-snapshot
-dispatcher shared by daemon and embedded transports. Authentication, deadlines,
-owner-bound cursors, and the maintenance wire contract stay at their existing
-boundaries. Actual work settlement remains transactional and readiness-critical.
-Recovery pages yield between projects after one second, retain the 1000-row
-ceiling, and resume after the last consumed project document even when the
-active result is empty (one document per project; see
-[project-document recovery walk](../STORAGE.md#restart-readiness-and-recovery)). One project's hydration is indivisible, so this is a cooperative
-page target, not a one-second hard I/O deadline. Log each page's duration, active
-project count and continuation state without recording user data.
-Alternatives rejected: raising/disabling the watchdog hides real wedged writers;
-declaring readiness before settlement exposes orphaned work; increasing RPC
-timeouts retains the exclusive-lock bottleneck. Verify published recovery while
-both the writer FIFO and authority mutex are held, unchanged WAL/outbox state,
-owner denial, yielded/deleted cursors, and the Python recovery/cutover neighbors.
+`tofu-manager` starts `tofu-db` or `tofu-sql-authority` as an owned child and
+records its exact incarnation. A native storage child is drained by closing the
+recorded stdin pipe (EOF), then waited for until the existing stop deadline.
+Only when that wait expires (`Ok(None)`) with the exact recorded process still
+alive and `retire_failed_close` set does the manager take the existing
+escalation path — `SIGKILL` on Unix, `terminate_pid(pid, 1)`
+(`TerminateProcess`) on Windows — and then wait up to a fresh stop timeout for
+the exit. This stop path never sends `SIGTERM` to native storage; non-native
+live services use `SIGTERM` on Unix (control-pipe close on Windows) with the
+same deadline and escalation. On Unix the daemon itself handles
+`SIGTERM`/`SIGINT` through one shared, ref-counted request flag (the prior
+handlers are restored when the last guard drops): a request recorded during
+startup aborts before readiness, and one recorded while serving ends the
+accept loop so the normal shutdown tail runs — the manager's native-storage
+stop still relies on EOF and the escalation above, not on sending `SIGTERM`.
+A nonzero exit remains a failed close on retry; an explicit replacement with
+`retire_failed_close` retires the recorded failure. The
+manager verifies the storage connection document under the service lease and
+removes it on clean shutdown. Existing process records from a previous binary
+are recognized for draining; they are never reused as a new authority.
 
-Deployment evidence (2026-10-26): the previous process reached 26 storage
-restarts and terminal fencing. With the fix, the same configured native store
-completed authority startup in 111.267s and recovery in 135.326s with zero
-storage restarts. These are cold/recovery measurements after the crash loop,
-not a warm-restart promise. The remaining history reads are observable page by
-page. Verification: 2,088 native unit tests passed (15 explicitly ignored),
-52 SQLite/native application cases and five Project Brain differential cases
-passed against the prepared binary. The subsequent optional-import failure
-was recovered by retrying phase 6, without repeating storage recovery.
+The server opens exactly one storage authority client when
+`TOFU_STORAGE_CONNECTION_FILE` is set (or the native
+`data/native-storage-connection.json` document exists). Without it, health and
+static still serve and every storage route fails closed with `503
+database_unavailable`. There is no fallback store, proxy or child process.
 
-Project Brain hydration reuses the versioned-document decoded-value reader.
-Problem: the byte-returning port parsed an entire history tree for validation,
-discarded it, and the projection reader parsed it again. Decision: validate the
-stored namespace/key before blob I/O, reuse the existing owner-bound verified
-materializer, and transfer its single strict JSON value to projection identity
-validation. Alternatives rejected: an unchecked byte port loses JSON corruption
-checks; a separate parser duplicates the format authority. Namespace/key,
-blob-owner, byte-bound, malformed Unicode, numeric and recursion checks remain
-executable specifications. This removes redundant parsing and copying; it does
-not by itself establish a minute-scale cold-start improvement.
+## Host-local caches
 
-**Optional imports and readiness.** Problem: critical-import validation loaded
-`search_bridge`, whose package facade eagerly loaded optional search providers;
-a partially initialized vertical registry then prevented boot after storage
-recovery had completed. Decision: keep the bridge behind the existing
-`ensure_search_runtime()` first-use boundary, including in actual readiness
-validation. A failed required import retains its traceback. Alternative rejected:
-catching and hiding search failures would break the first-use error contract.
-Verify cold readiness with search imports refused and normal/concurrent bridge
-activation independently; registering routes alone does not exercise this phase.
+Rust build outputs, the manager fingerprint cache, the Vite/Node dependency
+tree and the retained Python-tool bytecode cache are reconstructible. They may
+be evicted; durable user state under the data root is not. The manager's
+`bytecode_cache.rs` still leases/sweeps caches for installed Python toolchains,
+but no Python application process runs from this repository.
 
-**Concurrent tofu-search first imports.** Problem: first uses race. A task's
-tool-schema lookup may import `tofu_search.search.vertical` while another thread
-is inside the `tofu_search` facade. Vertical handlers imported siblings through
-their package, which waits for the package and, through `__import__`, for the
-facade; both eagerly import those handlers, so CPython's deadlock avoidance
-handed each thread a partially initialized module (the phase-6 failure above).
-Decision: tofu-search keeps its module-level import graph acyclic, counting those
-hidden waits; package modules bind siblings with `importlib.import_module` and
-import names only from concrete modules. CPython also holds a module's lock while
-loading its missing parent package, so each subpackage loads every child the
-facade needs and the facade enters `tofu_search.search` through the package
-(package `tests/test_import_graph.py`, `tests/test_concurrent_import.py`).
-Alternatives rejected: serializing host imports cannot cover the direct
-submodule users (paper, research, browser, citation audit, summaries); a lazy
-facade would let the `tofu_search.search` subpackage overwrite the public
-`search()` function; function-local imports would scatter the patchable HTTP
-seam. Residual: CPython can still report a deadlock when two threads start the
-same absent package within its spec lookup; no module-level change removes that.
+## Transport and hot-path invariants
 
-**Joined artifact preparation.** Problem: the manager's 1320-second timeout
-could kill a valid native-plus-frontend preparation whose inner budgets total
-1890 seconds; frontend `subprocess.run` also left compiler descendants behind
-on timeout and captured unbounded output. Decision: `serverctl_pkg/restart_budget.py`
-composes native queue/build, frontend queue/build and cleanup into the same
-2010-second preparation budget for the application and manager. The CLI's
-2370-second lifecycle request covers preparation, configured shutdown and lease
-release. Native compilation still uses the remaining shared 1200-second clock,
-reserving 30 seconds for validation/publication. Unused queue time remains
-available; no inner operation renews the clock.
+- **HTTP gzip compression & constant-RAM streaming (`packages/tofu-front-rs/host/src/static_http.rs`)**:
+  `accepts_gzip` (`q > 0`, RFC 9110 §12.5.3) and `gzip_if_smaller` form the
+  single compression authority across static assets, rendered HTML shells
+  (`packages/tofu-front-rs/host/src/routes/pages.rs`), conditional v4 read
+  responses (`packages/tofu-front-rs/host/src/routes/envelopes.rs`), and
+  conversation list responses (`packages/tofu-front-rs/host/src/routes/conversations/read_list.rs`).
+  `StaticOptions::cache_representation` defaults to `false` and is enabled only
+  for the finite UI asset bundle (`packages/tofu-front-rs/host/src/lib.rs`,
+  cached per `(dev, ino)` with exact `(size, mtime)` invalidation and distinct
+  `-gz` strong ETags). Dynamic attachment/file downloads
+  (`packages/tofu-front-rs/host/src/routes/media.rs`,
+  `packages/tofu-front-rs/host/src/routes/wire_helpers.rs`) never populate the
+  global validator/gzip caches and stream gzip on-the-fly in constant 64 KiB
+  chunks (`GzipFileStreamBody`) with chunked transfer encoding. Per-path file
+  locks in `packages/tofu-front-rs/host/src/routes/wire_helpers.rs` store `Weak`
+  references and prune dead entries on drop. SSE (`text/event-stream`),
+  `Range`/`206`, `204`/`304`, and already-compressed binary/font assets are
+  never compressed; `Vary: Accept-Encoding` is emitted and cached `HEAD`
+  responses report exact compressed `Content-Length`.
+- **Execution host scaling & zero-copy transport (`packages/tofu-server/src/execution_host/`)**:
+  `SessionLauncher::prepare` (`packages/tofu-server/src/execution_host/engine.rs`,
+  `packages/tofu-server/src/execution_host/host.rs`) validates and builds
+  provider/store ports unlocked before acquiring the admission lock, eliminating
+  cross-user admission serialization and duplicate setup; `TaskTable` maintains
+  a secondary `(owner_user_id, conversation_id)` index for owner-scoped
+  snapshots and aborts. `packages/tofu-server/src/execution_host/storage.rs`
+  shares one process-wide `OnceLock<Arc<HttpStreamingTransport>>`, isolates
+  compaction lineage under `<conversation_id>:compaction`, and wires deferred
+  tool reconciliation (`wire_extras`) onto the resilient streaming provider.
+  `packages/tofu-server/src/execution_host/task.rs` counts published events via
+  `AtomicUsize` instead of retaining cloned delta arrays; settled reports compact
+  heavy payloads once durably committed when backed by storage
+  (`packages/tofu-server/src/composition.rs`); and
+  `packages/tofu-server/src/server.rs` cancels active tokens up front and joins
+  worker threads inside `spawn_blocking`.
+- **Owner-partitioned push, wake broker & event-driven streams (`packages/tofu-front-rs/host/`)**:
+  `PushHub` (`packages/tofu-front-rs/host/src/push/hub.rs`) partitions sockets
+  and subscriptions by `owner_user_id` with zero-allocation 0–1 target fast
+  paths and gates non-socket observers behind an atomic `active_observers`
+  count (with bounded `mpsc::Sender` queues reusing
+  `TOFU_PUSH_EVENT_QUEUE_CAPACITY` and dropping overflow with structured
+  warnings/counters) so zero-subscription webhook hosts keep `deliver_lazy`
+  allocation-free. The host detaches the startup subscription read. Lifecycle
+  tests await that same task before checking unregister or invalidating an
+  owner so a second read cannot race the background load.
+  `coalesce_stream_snapshots`
+  (`packages/tofu-front-rs/host/src/push/commit_batch.rs`) runs in linear O(N)
+  time; `ConversationWakeBroker`
+  (`packages/tofu-front-rs/host/src/conversation_sse.rs`) partitions state by
+  owner, evicts inactive owners in O(1), and supports multiple scope listeners
+  so `packages/tofu-front-rs/host/src/routes/tasks/stream_and_replay.rs` wakes
+  directly on durable commits without polling full terminal payloads while
+  running. WebSocket build-ID checks (`packages/tofu-front-rs/host/src/lib.rs`)
+  refresh asynchronously off Tokio workers, blocking filesystem routes offload
+  via `spawn_blocking`, channel supervision
+  (`packages/tofu-front-rs/host/src/routes/channels/supervisor.rs`) lists keys
+  without values, retains last-known accounts on transient discovery/read
+  failures (isolated per account key) instead of stopping live sessions,
+  reloads reaped accounts (failing closed on read error) before reconciling so
+  `needs_login` / `kicked` / `logged_out` bridges are never respawned, updates
+  in-memory account state to `needs_login` immediately on
+  `SendOutcome::AuthFailed`, and preserves `errorDetail` on deferred items, live
+  translation tasks (`packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs`)
+  are never evicted by an artificial cap and route via `"cheap"` with usage
+  accounting, and OpenAI streaming calls
+  (`packages/tofu-front-rs/host/src/routes/llm_live.rs`) always request
+  `stream_options.include_usage`.
+- **Push socket teardown** (`packages/tofu-front-rs/host/src/push/socket.rs`).
+  A peer that stops reading can leave a write pending even after shutdown or
+  backlog overflow. One task polls reads, batched writes, the existing receive
+  deadline and disconnect notifications together. Accepted frames stay with
+  the WebSocket transport, so a resumed flush cannot duplicate an event.
+  The registration guard releases subscriptions and RPC work before the close
+  handshake, including on task cancellation. A writable peer receives the
+  protocol close reply or the established 1001 or 1009 server code. A blocked
+  writer gets a best-effort close and the client reconciles from durable
+  state on reconnect. Waiting for a stalled flush would hold the connection
+  open past the deadline.
+- **Exact-invalidation caches & zero-clone wire encoding**: shell HTML/manifest
+  parsing (`packages/tofu-front-rs/host/src/routes/pages.rs`, still verifying live
+  asset existence on disk), static ETag validators (`packages/tofu-front-rs/host/src/static_http.rs`,
+  keyed by `(dev, ino)`), vault Fernet keys (`packages/tofu-front-rs/host/src/routes/fernet.rs`),
+  and resident endpoint state (`packages/tofu-core-rs/src/engine/resident/endpoint_auth.rs`)
+  cache by exact file identity witness `(dev, ino, size, mtime)`. API v4 envelopes stream
+  sorted JSON directly into SHA-256 / byte buffers without deep-cloning `Value`
+  trees, authorization uses a pre-parsed segment radix trie
+  (`packages/tofu-front-rs/host/src/authz.rs`), and cached credentials short-circuit
+  inline before `spawn_blocking` (`packages/tofu-front-rs/host/src/storage_auth.rs`).
+- **Rust execution-plan recovery, hinted procfs probes & dirty-tracked state (`packages/tofu-manager/`)**:
+  `packages/tofu-manager/src/execution_plan.rs` (`source_only_change`) recognizes
+  both the 7-field Rust plan (`binarySha256`) and legacy 6-field schema for
+  `SOURCE_CHANGED_BEFORE_BOOT` recovery. On Linux,
+  `packages/tofu-manager/src/lockstatus.rs` checks `/proc/<expected_pid>/fd`
+  first when given a worker PID hint and walks `/proc` only if an unmatched
+  listening inode exists before falling back to `ss`.
+  `packages/tofu-manager/src/manager/state.rs` tracks the last-persisted
+  structural state fingerprint (excluding `updatedAt`) so idle `save_logged`
+  ticks skip redundant atomic rewrites and `fsync(2)`, while
+  `packages/tofu-manager/src/envpolicy.rs` caches parsed `.env` files by exact
+  `(dev, ino, size, mtime)` witness.
 
-Frontend, native and manager preparation use the existing bounded subprocess
-owner, with live progress or captured diagnostics, process-group teardown and
-joined children. SIGTERM unwinds the preparation CLI so nested native sessions
-also close before its parent exits. Failure leaves the old service running and
-releases the build lock. Supervisor generation identity includes this runner,
-the deadline owner and the actual stdlib worker-resource dependency closure;
-otherwise a manager can retain old control code after an update. Alternatives
-rejected: extending only one timeout repeats the mismatch at another layer;
-killing just the leader leaks compilers; skipping candidate verification risks
-activating a mismatched database engine. Verify the real descendant-timeout,
-output-budget and budget-composition cases in
-`tests/server/test_restart_preparation_safety.py`, manager/CLI process roundtrips,
-and the Supervisor re-exec test.
+- **Unified process-group isolation & durable `worker_job.defer` (`tofu-process-identity::exec`, `engine::serve::durable_wake`)**:
+  Short-lived bounded subprocesses (`trading_replay::run_bounded_command`,
+  `antigravity::worktree_porcelain_status`, and `tofu-cli::bounded_exec` via
+  `tofu_manager::process_exec`) share `packages/tofu-process-identity/src/exec.rs`,
+  which spawns children in isolated Unix process groups (`process_group(0)` /
+  `setsid`), drains stdout/stderr under hard byte bounds with Condvar join
+  protection against detached grandchildren holding pipe FDs, and reaps timed-out
+  trees via `-pgid` `SIGTERM -> SIGKILL`. Durable `worker_job.defer` calls across
+  supply recovery (`execute_job.rs`), integration retries (`integration.rs`), and
+  automation waits/clocks (`automation.rs`, `automation/clock.rs`) share
+  `packages/tofu-core-rs/src/engine/serve/durable_wake.rs`, enforcing TofuDB's
+  24-hour single-step clock-skew ceiling (`86_400_000 ms`) for non-clock defers
+  while preserving exact long-horizon cron timestamps for `automation_clock: true`.
 
-**Reusable native builds.** Problem: deriving release `codegen-units` from
-available memory changed Cargo's compilation profile between restarts. Missing
-optional `.cargo` directories in the private snapshot also made every build
-script run stale ([Cargo's documented missing-input behavior](https://doc.rust-lang.org/cargo/faq.html#why-is-cargo-rebuilding-my-code)).
-Decision: keep `opt-level=3`, Thin LTO and incremental compilation, use a fixed
-16 codegen units, and leave Cargo's jobserver and explicit operator overrides
-in control. Host observations run only when `CARGO_LOG` requests diagnostics;
-a failed observation cannot refuse compilation. Ordinary restarts do not run
-that probe. Snapshot synchronization preserves empty watched `src`/`.cargo`
-roots, directory mtimes and unchanged file bytes for every path dependency.
-New/deleted files and configuration still invalidate the same compiled source
-identity; empty directories add no identity bytes. One manifest read scope
-serves snapshot discovery, and obsolete cache candidates do not each trigger
-another full source-tree hash. Live source/configuration checks remain before
-compilation, validation and publication. Alternatives rejected: dropping
-optional-directory watches misses new inputs; skipping identity checks can
-activate stale code; reducing release optimization trades serving performance
-for restart speed. The real Cargo freshness/identity tests prove an unchanged
-snapshot reports a fresh artifact and transitive edits still rebuild.
+## Change rules
 
-Native compiler state uses `local_placement`'s `native-build` purpose under
-`native-builds/<canonical-project-sha256>`, sharing the existing runtime-cache
-mode (`TOFU_RUNTIME_REPLICA`) and `TOFU_LOCAL_DIR`/XDG placement policy. Auto mode
-requires a private executable local volume with measured benefit. Local storage
-failure or a declined placement uses the checkout cache; it never refuses
-work. Isolated certification retains its explicitly owned build root. The
-checkout's existing engine preparation lock serializes both cache locations;
-old shared candidates remain eligible for identity/semantic verification.
+- Add process-wide work through a named lifecycle handler with an idempotent
+  shutdown owner; never start work during module import.
+- Keep HTTP concerns in `tofu-front-host`, process lifetime in `tofu-manager`,
+  and domain policy in the owning crate.
+- Do not add a second app factory, readiness gate, task registry, push hub,
+  storage mode or error taxonomy.
+- Keep blocking filesystem/subprocess/network work off the async runtime.
+- Put ownership identity in durable/task data before work leaves the request
+  context. Worker threads never infer a user from a global.
+- A recovery job is idempotent and operates through the authoritative
+  repository; no unbounded periodic repair loop.
 
-This is reconstructible compiler state, separate from deployed engines and
-user databases. There is one source snapshot per checkout and Cargo caches
-per host ABI/build environment, not another directory per restart or source
-revision. Cargo owns incremental-history retention; no new background worker
-or automatic deletion is introduced. An unused project cache may be removed
-while holding that checkout's preparation lock; losing it only requires a
-rebuild. On the measured Linux host the private snapshot plus one release
-cache occupied 2,590,270,536 bytes (2.41 GiB), a measurement rather than a cap.
-Two real builds of unchanged source measured 41.876 seconds before watched-root
-normalization and 2.647 seconds after (93.7% less, including snapshot refresh).
-A new local cache took 159.035 seconds to build; disposable semantic,
-owner-scoped write/read and reclaim-boundary probes passed. These figures
-measure artifact preparation, not production shutdown/recovery latency.
-Shared Cargo registry-lock contention can still add queue time: a later
-unchanged-source sample took 25.6 seconds while waiting for that external lock,
-without recompiling the engine. The private target cache does not change the
-operator's Cargo registry/toolchain configuration.
+## Verification
 
-**Source-build compiler selection (2026-10-20).** Problem: a restart refused
-with `cc1: error: -Werror=date-time: no option -Wdate-time` after compiling
-~190 crates. Cargo applies `.cargo/config.toml` `[env]` only to variables
-absent from its environment, and the preparation child synthesized `CC` from
-the first `cc`/`gcc`/`clang` on PATH, so it silently outranked the crate's own
-devtoolset pin and the image's gcc 4.8 failed inside `libmimalloc-sys` instead
-of at preflight. Decision: the crate's declared `[env] CC` is the first
-candidate, PATH candidates follow, and a candidate is accepted only after
-compiling a one-line program with `-Wdate-time` — the flag cc-rs adds for
-libmimalloc-sys. The check runs in the build child only, on the deployment
-PATH, and never mutates the caller's environment or the tree. Alternatives
-rejected: trusting file existence and executability (what the failing image
-provided), hardcoding a devtoolset path (breaks portable launches), letting
-cargo's own use of the pin suffice (it does not, because `CC` was already
-set), and removing the `-Wno-error=date-time` workaround (upstream owns it).
-Refusal is actionable: install gcc 4.9 or newer, or provide a matching
-artifact. Verification: `tests/server/test_native_engine_update.py`
-pin-priority, unusable-pin fallback and refusal cases, plus a real isolated
-`--prepare-only` build on the affected host.
+```sh
+cargo test --locked --offline -p tofu-manager -p tofu-cli
+make test-server
+make test-api-core
+make test-execution-host
+make test-storage
+```
 
-**No tracked crate compiler pin (2026-10-24).** Problem: `packages/tofu-db/
-.cargo/config.toml` pinned `/opt/rh/devtoolset-9/root/usr/bin/gcc`; the build
-host no longer has `/opt/rh` (its system compiler is gcc 12.3), so every plain
-`cargo build/test` in the crate failed inside cc-rs before compiling, while the
-source-build preparation above already skipped the dead pin. Decision: the
-crate declares no compiler; plain cargo uses the PATH `cc`, the preparation
-child keeps its `-Wdate-time` capability probe, and a host whose default
-compiler is too old exports `CC` for plain cargo. Alternatives rejected:
-re-pinning another absolute path (one image change repeats the breakage, and a
-tracked path leaks one host's layout into every checkout) and a wrapper that
-probes before cargo (plain cargo bypasses it). Verification: plain
-`cargo test` in the crate with no `CC` exported on the affected host.
-
-**Updater Git executable admission.** Problem: the first Git on PATH may exist but fail to load on the host ABI, hiding the boot source fingerprint. Decision: the updater probes PATH candidates in order with `git --version` (3s timeout each), then Windows install locations, and caches the first runnable Git for the process lifetime. No repository operation is retried on another binary. Alternative rejected: trusting file existence preserves the ABI failure; hardcoding a host-specific Git path breaks portable launches. If no candidate runs, the ordinary Git command failure remains visible to its caller.
-
-**Late HTTP/2 body and TLS-close containment.** Problem: an early response may remove an ASGI stream before its trailing DATA arrives; upstream dispatch then raises `KeyError`, breaking other requests on that connection. Decision: an instance-owned lazy event adapter drops only dispatch to removed ASGI streams and acknowledges their bytes once. Live stream events and protocol parsing remain upstream-owned; HTTP/2 upgrades install the same guard on their next read. TLS shutdown additionally contains only `APPLICATION_DATA_AFTER_CLOSE_NOTIFY` when the writer is already closing, after upstream timer teardown. Other TLS errors propagate. Alternatives rejected: patching installed/global protocol classes loses ownership; swallowing every protocol/TLS error hides real faults; raising on late bytes breaks an otherwise valid early-response connection. Repeated real TLS cancellation and flow-credit/other-stream tests own this seam.
-
-
-**Deferred control protects active work (2026-10-09).** Problem: a request labelled `application-test` matched the broad `application-*` short-wait policy and restarted a live worker with six running tasks. Decision: only the declared `application-update` and `application-restart` actions retain the approved interruption policy. Ordinary deferred requests cancel on timeout, unknown quiescence or probe failure; only a boolean quiet observation permits shutdown. Test-labelled mutations are refused by the Supervisor outside disposable pytest projects, and the deferred-control client rejects inherited test context before refreshing a production manager, even with a supplied clean environment. Alternatives rejected: extending the timeout only postpones interruption; automatically replaying stopped tools can duplicate side effects; hiding the interrupted status would misrepresent durable execution. These controls add no resident worker or persistent state. Verification: `tests/server/test_supervisor.py`.
-
-## Worker runtime replicas on slow volumes
-
-**Problem (2026-10-25).** On network/FUSE hosts the managed worker imports
-its interpreter, standard library and site-packages through the same slow
-volume as the checkout: every import probe, stat and failed open pays a
-network round trip (median uncached lookup 327 µs on DolphinFS versus 5.6 µs
-on the local overlay). **Decision.** `serverctl_pkg/runtime_replica.py`
-keeps a verified, immutable local copy of the worker's Python environment
-(a standalone prefix such as a conda env, or a virtualenv rebased onto a
-replica of its base) under the root chosen by
-`serverctl_pkg/local_placement.py`, and the manager spawns the worker from
-it. Placement is automatic (`TOFU_RUNTIME_REPLICA=auto`): only a source the
-mount table classifies as network/userspace (or a measured lookup above
-50 µs where no mount table exists) moves, only to a private, executable
-local root at least 3x faster with the shared byte/inode reserve
-([index and cache capacity policy](../INDEX_FASTPATH.md)); the root is
-`<tmp>/tofu-<uid>-runtime-replicas` on the local scratch disk when the host
-has one (never the root overlay beside it; [RESOURCE_CONTROL.md](../RESOURCE_CONTROL.md),
-"Local scratch disk"), then `$XDG_CACHE_HOME/tofu/runtime-replicas`, then
-`~/.cache/tofu/runtime-replicas` (tools commonly redirect XDG directories
-onto shared volumes), or `$TOFU_LOCAL_DIR/runtime-replicas` alone. `on`
-skips the speed comparison; `off` disables the mechanism.
-
-Lifecycle and invariants:
-
-- Selection at spawn never copies. It describes the interpreter once,
-  compares a cheap fingerprint (directory listings of `bin`, `lib`, the
-  stdlib, site-packages and `conda-meta`, plus distribution metadata and
-  `.pth` stats; bytecode writes do not count) with the published manifest,
-  and leases the generation (shared `flock`). Measured cost here: 0.2-0.3 s.
-- A missing or stale replica runs the source interpreter; one detached,
-  `nice` builder starts only after that worker reports ready, so copying
-  never competes with boot. It copies with 16 fixed threads, hard-links
-  files unchanged since the previous generation, rewrites internal absolute
-  symlinks and prefix `.pth` entries, removes write permission, re-checks the
-  fingerprint, and verifies the copy by running it (prefix, base prefix,
-  standard modules, no mapped source files, identical package listing)
-  before an atomic `live` symlink swap. Failures back off from 30 min to
-  24 h per source fingerprint; a crashed builder counts as a failure;
-  layouts verification cannot reproduce stay unsupported until the source
-  changes; a space shortage retries once the space returns.
-- Generations are immutable under a running interpreter. Collection removes
-  only non-live generations that no lease (manager, and the worker's own
-  lifetime lease from `server_boot_env`) holds and no live process maps
-  (`/proc/*/maps`, which covers children that outlive their worker). Whole
-  registries retire after 30 idle days, when the source interpreter is gone
-  while its parent directory is visible, or to make room for a replica in
-  demand. Replicas are reconstructible caches, never install targets.
-- Installs, restarts and launchers resolve the source interpreter through
-  `runtime_replica.authoritative_interpreter`: self-update requirements,
-  the ffmpeg bootstrap, in-place re-exec, restart control children and the
-  Supervisor's `TOFU_SUPERVISOR_PYTHON`. Environment re-exec guards accept a
-  replica of the marked environment (`runs_marked_environment`).
-- A worker that fails before readiness on a replica makes that generation
-  suspect: the next spawn uses the source interpreter. Readiness there
-  rejects the generation (three rejections of one source stop rebuilding
-  it); a second failure there clears the suspicion, so an unrelated boot
-  failure never discards a good replica.
-
-Measurements on this host (conda env, 10.4 GB, 149,896 files): first build
-152 s wall, 368 MB RSS, in the background; median of five runs, source
-versus replica: interpreter startup 0.116 s vs 0.041 s, a stdlib plus
-dependency import set 1.37 s vs 0.65 s, `import lib.app.app_assembly`
-1.42 s vs 0.48 s. Disk growth is one environment copy per source plus a
-transient second generation during a rebuild, sharing unchanged files. The
-manager's bytecode cache is keyed by the source interpreter, so project
-bytecode survives a new generation; the generation's own standard library
-and packages compile into it once, and the sweep below removes the copies
-of removed generations.
-
-**Alternatives considered.** Copying the environment synchronously at
-start delayed launch by minutes. Running from the mutable `live` alias
-would mix generations inside one process during a rebuild. Copying into
-`/tmp` exposes files to age-based cleaners and slower, erratic fsync.
-Replicating whole checkouts or switching the data root weakens durability;
-the checkout stays on the data volume. Lanes and task checkouts are always
-placed on a qualifying local volume, with no switch, because Git rebuilds
-them (owner decision 2026-11-12, see [project_integration.md](project_integration.md)).
-Importing the storage
-authority's `describe_mount` into the manager would load the application
-package before its dependencies are known to work; `local_placement`
-mirrors it, and `tests/server/test_local_placement.py` keeps the two equal.
-Verification: `tests/server/test_local_placement.py`,
-`tests/server/test_runtime_replica.py` (including a real virtualenv
-replica) and `tests/server/test_runtime_replica_manager.py`. Inspect with
-`python -m serverctl_pkg.runtime_replica status` and
-`python -m serverctl_pkg.local_placement`; reclaim with
-`python -m serverctl_pkg.runtime_replica prune [--all]`.
-
-## Host-local bytecode caches
-
-**Problem (2026-10-25).** The managed worker's `PYTHONPYCACHEPREFIX`
-namespace (`serverctl_pkg/python_bytecode_cache.py`) had a 64 MiB size quota
-enforced at launch by deleting whole inactive namespaces. The commands the
-worker runs inherit the prefix, so pytest in every worktree and scratch tree
-wrote into it: measured 1.8 GiB, 61,739 live and 45,962 dead `.pyc` files.
-At every restart the quota deleted the server's own namespace, and each
-boot recompiled the whole server from the network volume. A quota cannot
-recognise dead bytecode: 722 MiB (39%) belonged to source directories that
-no longer existed.
-
-**Decision (owner, 2026-10-25): bytecode caches have no size quota.**
-Retention removes exactly what nothing can use, shared by the server cache
-and the run-command cache (`lib/project_mod/python_bytecode_cache.py`):
-
-- Bytecode whose source directory was provably removed. The prefix mirrors
-  each source directory's absolute path, so a top-down sweep removes a dead
-  subtree with one lookup and never descends into it. It runs in a detached,
-  niced process (`python -m serverctl_pkg.python_bytecode_cache sweep`),
-  requested on healthy manager passes and after run-command releases, at
-  most once per six hours per namespace. Measured on that namespace: 6,021
-  directories checked in 5.2 s cold and 1.4 s warm.
-- Namespaces unused for seven days, or whose recorded project, workspace or
-  interpreter (`.identity.json`) was provably removed.
-- While the cache volume is below the shared placement reserve (max(2 GiB,
-  5%)), other unused namespaces, oldest first; if space is still short the
-  cache is skipped for that launch or command, which never fails.
-
-"Provably" means "does not exist" seen from a reachable, non-empty parent;
-an I/O error or an unmounted volume's empty mount point never counts. The
-namespace being activated and every namespace with a live lease are never
-removed. Tool commands keep sharing the server namespace, so `cd wt &&
-pytest` never writes `__pycache__` onto the network volume, a shape the
-run-command cache cannot serve.
-
-**Alternatives considered.** A larger quota postpones the same wipe and
-still cannot tell live bytecode from dead. Pruning whole namespaces by size
-deletes the bytecode in use. Ending the inheritance would send the most
-common test shapes back to in-tree `__pycache__` on the network volume.
-Checking every `.pyc` against its source costs one network lookup per file
-(about ten times the directory sweep) for little extra reclamation. A sweep
-on the launch path delays boot by seconds. The `TOFU_RUN_PYTHON_CACHE_MAX_MIB`
-and `TOFU_SERVER_PYTHON_CACHE_MAX_MIB` launch settings and the run cache's
-file, namespace and reserve knobs were removed. Verification:
-`tests/server/test_server_python_bytecode_cache.py` and
-`tests/tasks_pkg/test_run_command_python_cache.py`.
-
-## File-backed request demand
-
-**Problem:** a raw Quart body could accumulate large multipart data in RAM; video input was refused independently by the picker, HTTP layer and scratch receiver at 512 MiB. **Decision:** the existing ASGI receiver/handler owns one request buffer that spills to an anonymous local file. Its RAM preference derives from one application startup capacity/headroom probe, scales upward and downward, and permits zero. Multipart consumers read 64 KiB transport chunks; consumed file prefixes are reclaimed when the buffer drains. RAM allocation failure follows the same disk path without dropping the prefix. Blocking file work uses the serving loop's existing executor; cancellation joins accepted I/O before closing the file. Multipart scratch streams register with their request before parsing completes, so incomplete/error paths close them too. No new queue, authority or idle worker is added. Explicit body caps still apply to complete received bytes, including consumed chunks. The default app/video source path has no private byte quota; other route and decoder policies remain separate boundaries under review. **Alternatives considered:** merely raising caps postpones refusal; removing caps without spooling risks accumulated RAM; creating another ASGI task owner would duplicate the existing receiver/handler lifecycle. A synthetic 513 MiB transport at zero RAM preference completes with exact SHA-256 and closed scratch ownership; tests cover pressure/fallback, allocation failure, consumed-byte accounting and cancellation during a blocked write. The initial observed run processed 537,919,488 bytes in 1.285 seconds on this host; this is a synthetic transport measurement, not video analysis throughput or a cross-machine claim.
-
-## HTTP source ownership
-
-Problem: inbound and outbound HTTP policy accumulated as unrelated top-level modules. Decision: `lib/http_transport/` owns these modules, with explicit assembly entry points and no eager imports. Alternatives rejected: increasing the top-level module allowance hides ownership drift; compatibility facades preserve two import paths. Existing transport, cancellation and shutdown tests retain behavior. <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
-
-
-Frontend canary browser preparation uses the same bounded subprocess owner as
-frontend builds: download output and idle heartbeats reach the lifecycle caller,
-and cancellation or deadline expiry terminates the complete owned process tree.
-Problem: capturing the browser check with `subprocess.run` hid several minutes
-of downloads and could leave its installer descendants alive after a timeout.
-Decision: reuse the preparation runner and existing frontend deadline.
-Alternative rejected: an additional timeout or retry policy would duplicate the
-existing lifecycle budget without fixing output and descendant ownership.
-
-The exclusive-storage preflight distinguishes unreadable or invalid Python source
-from a forbidden database capability. Both refuse startup; source failures name
-the affected checkout files and request host-view verification. A stale FUSE
-lookup can return file attributes while `open` fails, so database-ownership
-remediation would address the wrong problem.
-
-Environment selection preserves the active `__main__.__spec__.name` as a
-`python -m` invocation for resident hosts and other module entry points. Script
-launches retain their forwarded argv. Problem: `sys.argv[0]` is the module file,
-so replaying it as a script during interpreter selection removes the checkout
-root from the import path and breaks resident execution before readiness.
-Decision: the stdlib bootstrap environment owner supplies shared re-exec argv
-to bootstrap, server entry and application boot. Alternative rejected: adding
-`PYTHONPATH` in execution-host callers hides the broken entry contract and
-leaves other module launches exposed.
-
-CLI status retains the last failed preparation beside a different current
-ownership problem when the recorded worker exit was planned and readiness has
-not passed. An old host's lock must not hide a preparation failure that occurred
-before the replacement acquired its lock; both causes remain visible.
-
-
-### Request boot gate and execution-record I/O
-
-Problem: the async boot gate read the resident execution record on the serving
-loop before checking exemptions. A slow network-volume stat could therefore
-stall every request, including health probes and the SSE reconnects meant to
-recover the connection. Decision: exempt probes and non-API paths before any
-execution lookup; after API startup, reads and existing lifecycle recovery
-commands also bypass that lookup. Non-exempt requests offload the same current
-boot/execution projection through Quart's existing executor, preserving context
-and the fail-closed write verdict. The boot and health views retain their
-current execution verdict through their synchronous view boundary. Alternatives
-rejected: caching a ready verdict could admit writes after the execution owner
-exits; increasing health timeouts conceals the event-loop stall. Verify
-`tests/app_factory/test_boot_gate.py` and the HTTP request-lifecycle suite.
+`tofu doctor`, `tofu healthcheck --runtime` and
+`tofu ctl inspect-conversation` are the operator diagnostics. A live restart
+failure is diagnosed from `logs/server-manager.log` and the boot report, not
+from a second status authority.

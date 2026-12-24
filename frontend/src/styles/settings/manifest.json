@@ -1,7 +1,6 @@
 {
   "version": 1,
-  "responsibility": "Ordered authoring sections for the generated settings stylesheet.",
-  "output": "static/settings.css",
+  "responsibility": "Ordered authoring sections for the Vite lazy-loaded settings stylesheet.",
   "sections": [
     {
       "path": "00-status-colors.css"
@@ -53,6 +52,12 @@
     },
     {
       "path": "17-edition-license.css"
+    },
+    {
+      "path": "17b-access-clients.css"
+    },
+    {
+      "path": "18-alignment-polish.css"
     }
   ],
   "sourceEntry": "settings.generated.css",

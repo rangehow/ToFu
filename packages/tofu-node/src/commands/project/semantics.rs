@@ -1,0 +1,140 @@
+use serde_json::{json, Value};
+
+pub(super) type Outcome = Result<Value, String>;
+
+pub(super) fn guarded(outcome: Outcome) -> Value {
+    outcome.unwrap_or_else(|error| json!({ "error": error }))
+}
+
+// ── Python value semantics ──────────────────────────────────────────
+
+/// Python truthiness of a JSON value.
+pub(crate) fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// Python `repr()` of a string.
+pub(crate) fn py_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Python `repr()` of a JSON param (`None` when absent).
+pub(crate) fn py_repr_value(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "None".into(),
+        Some(Value::String(s)) => py_repr(s),
+        Some(Value::Bool(true)) => "True".into(),
+        Some(Value::Bool(false)) => "False".into(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Python `str()` of a JSON param.
+pub(super) use tofu_contracts::py_compat::py_str_scalar as py_str;
+
+/// Python `int(value)` for a JSON param.
+pub(super) fn py_int(value: &Value) -> Result<i64, String> {
+    match value {
+        Value::Bool(b) => Ok(*b as i64),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.trunc() as i64)
+            })
+            .ok_or_else(|| format!("invalid integer: {n}")),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("invalid literal for int() with base 10: {}", py_repr(s))),
+        other => Err(format!(
+            "int() argument must be a string or a number, not {other}"
+        )),
+    }
+}
+
+/// `{n:,}` of Python.
+pub(crate) fn thousands(n: i128) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+// ── Small portable primitives ───────────────────────────────────────
+
+pub(super) use tofu_bytes_util::md5_hex;
+
+/// Standard base64 with padding.
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+/// Local wall-clock `(year, month, day, hour, minute, second)` of a Unix time
+/// (Python `time.localtime`). Windows renders UTC: the platform zone API is
+/// not among this build's bindings.
+pub(crate) fn local_time(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    #[cfg(unix)]
+    {
+        let time = secs as libc::time_t;
+        // SAFETY: localtime_r only writes the caller-owned `tm`.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+            return (
+                tm.tm_year as i64 + 1900,
+                tm.tm_mon as u32 + 1,
+                tm.tm_mday as u32,
+                tm.tm_hour as u32,
+                tm.tm_min as u32,
+                tm.tm_sec as u32,
+            );
+        }
+    }
+    utc_time(secs)
+}
+
+pub(super) fn utc_time(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    tofu_bytes_util::civil::utc_ymdhms(secs)
+}

@@ -1,4 +1,4 @@
-//! `operations_pkg/_swarm_teardown.py`: SQL exact-run teardown, lifecycle
+//! `operations_pkg/_swarm_teardown`: SQL exact-run teardown, lifecycle
 //! receipts, and shared mailbox/archive fences.
 
 use serde_json::{json, Map, Value};
@@ -53,12 +53,10 @@ pub(super) fn disposition_priority(disposition: &str) -> Option<i64> {
     }
 }
 
-/// `lib/conversations/project_identity.py::normalize_project_path`.
-pub(super) fn normalize_project_path(project_path: &str) -> &str {
-    project_path.trim_end_matches(['/', '\\'])
-}
+/// `packages/tofu-front-rs/host/src/routes/conversations.rs`.
+pub(super) use tofu_bytes_util::normalize_project_path_str as normalize_project_path;
 
-/// Parse `lib/identity.py::require_user_id` into `Ok(Some(i64))` if positive and
+/// Parse `packages/tofu-front-rs/host/src/auth.rs` into `Ok(Some(i64))` if positive and
 /// fits i64, `Ok(None)` if positive integer string/u64 exceeds i64::MAX, or
 /// `Err(())` if invalid.
 pub(super) fn parse_require_user_id(value: Option<&Value>) -> Result<Option<i64>, ()> {
@@ -134,7 +132,7 @@ fn py_json_escape_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// `lib/swarm/persistence_contract.py::swarm_mailbox_key`.
+/// `packages/tofu-orchestration/src`.
 pub(super) fn swarm_mailbox_key(owner: i64, tenant: &str, conversation: &str, run: &str, agent: &str) -> String {
     let mut encoded = String::new();
     encoded.push('[');
@@ -147,14 +145,14 @@ pub(super) fn swarm_mailbox_key(owner: i64, tenant: &str, conversation: &str, ru
     hex::encode(Sha256::digest(encoded.as_bytes()))
 }
 
-/// `lib/swarm/persistence_contract.py::swarm_run_result_key`.
+/// `packages/tofu-orchestration/src`.
 pub(super) fn swarm_run_result_key(owner: i64, run: &str, agent: &str) -> String {
     let run_hex = hex::encode(Sha256::digest(run.as_bytes()));
     let agent_hex = hex::encode(Sha256::digest(agent.as_bytes()));
     format!("{owner}:{run_hex}:{agent_hex}")
 }
 
-/// `lib/swarm/persistence_contract.py::swarm_archive_result`.
+/// `packages/tofu-orchestration/src`.
 fn swarm_archive_result(result: &Map<String, Value>, rounds_used: Option<i64>) -> Value {
     let mut value = Map::new();
     for name in SWARM_RUN_RESULT_FIELDS {
@@ -345,7 +343,7 @@ pub(super) fn lifecycle_row(
     }
 }
 
-/// `swarm.session.lifecycle.get` (`_swarm_teardown.py::read_lifecycle`).
+/// `swarm.session.lifecycle.get` (`_swarm_teardown::read_lifecycle`).
 pub(super) fn read_lifecycle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if payload.len() == 2 && payload.contains_key("owner_id") && payload.contains_key("run_id") {
         let (owner, run) = run_address(payload)?;
@@ -465,7 +463,7 @@ fn mailbox_address(binding: &Map<String, Value>, identity: &SwarmIdentity) -> Op
     Ok(swarm_mailbox_key(identity.owner_id, &identity.tenant_id, &identity.conversation_id, &identity.run_id, &agent))
 }
 
-/// `_swarm_teardown.py::put_mailbox`.
+/// `_swarm_teardown::put_mailbox`.
 pub(crate) fn put_mailbox(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let value = payload.get("value").and_then(Value::as_object);
     let binding = value.and_then(|v| v.get("binding")).and_then(Value::as_object);
@@ -531,8 +529,137 @@ fn archive_address_matches(key: &str, value: Option<&Value>) -> bool {
     key == swarm_run_result_key(owner, run, agent)
 }
 
-/// `_swarm_teardown.py::put_archive`.
+/// `_swarm_teardown::put_archive`.
 pub(crate) fn put_archive(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload
+        .get("value")
+        .and_then(|value| value["swarmRunId"].as_str())
+        .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest)
+        .is_some()
+    {
+        return fail("database_conflict", "Native Swarm archive requires its fenced worker outcome");
+    }
+    put_archive_owned(session, payload)
+}
+
+pub(super) fn put_native_worker_archive(
+    session: &Session<'_>,
+    identity: &Value,
+    agent_id: &str,
+    status: &str,
+    result: &Value,
+    now_ms: i64,
+) -> OpResult<()> {
+    let owner = identity["owner_id"].as_i64().unwrap_or(0);
+    let run = identity["run_id"].as_str().unwrap_or("");
+    let swarm = identity["swarm_key"].as_str().unwrap_or("");
+    let stored = session.fetch_one(
+        "SELECT role, objective, status, rounds_used FROM swarm_agents WHERE swarm_key=? AND agent_id=?",
+        &params![swarm, agent_id],
+    )?;
+    let Some(agent) = stored.filter(|agent| agent.text("status") == status) else {
+        return fail("database_conflict", "Native Swarm archive requires its exact terminal agent");
+    };
+    let result =
+        result.as_object().ok_or_else(|| crate::error::StorageError::protocol("Invalid Swarm archive result"))?;
+    let value = json!({
+        "format":SWARM_RUN_RESULT_FORMAT,"ownerId":owner,"tenantId":identity["tenant_id"],
+        "swarmRunId":run,"swarmKey":swarm,"conversationId":identity["conversation_id"],
+        "agentId":agent_id,"role":agent.text("role"),"objective":agent.text("objective"),
+        "status":status,"result":swarm_archive_result(result,Some(agent.int("rounds_used")?)),
+    });
+    let request = json!({
+        "namespace":SWARM_RUN_RESULT_NAMESPACE,"key":swarm_run_result_key(owner,run,agent_id),
+        "user_id":owner,"value":value,"expected_version":0,"now_ms":now_ms,
+    });
+    put_archive_owned(session, request.as_object().expect("Swarm archive request object"))?;
+    if let Some(scope) = identity["conversation_id"]
+        .as_str()
+        .and_then(|conversation| tofu_contracts::swarm_result_watch::Scope::new(owner as u64, conversation, run))
+    {
+        session.hint_swarm_result(scope);
+    }
+    Ok(())
+}
+
+/// Exact archived prerequisite evidence for the native Worker release.
+pub(super) fn native_dependency_archive(session: &Session<'_>, identity: &Value, agent: &str) -> OpResult<Value> {
+    let owner = identity["owner_id"].as_i64().unwrap_or(0);
+    let run = identity["run_id"].as_str().unwrap_or("");
+    let key = swarm_run_result_key(owner, run, agent);
+    let params = json!({"namespace":SWARM_RUN_RESULT_NAMESPACE,"key":key,"user_id":owner});
+    let row = record_get_owned(session, params.as_object().expect("Swarm record read payload"))?;
+    let value = &row["value"];
+    if value["format"] != SWARM_RUN_RESULT_FORMAT
+        || value["ownerId"] != owner
+        || value["tenantId"] != identity["tenant_id"]
+        || value["swarmRunId"] != run
+        || value["conversationId"] != identity["conversation_id"]
+        || value["swarmKey"] != identity["swarm_key"]
+        || value["agentId"] != agent
+        || !value["result"].is_object()
+        || !matches!(value["status"].as_str(), Some("completed" | "failed" | "cancelled"))
+    {
+        return fail("database_conflict", "Exact Swarm dependency archive is missing or stale");
+    }
+    Ok(value.clone())
+}
+
+pub(super) fn native_live_roster(session: &Session<'_>, identity: &Value) -> OpResult<Vec<Value>> {
+    let identity = parse_identity(identity.as_object().expect("Swarm identity object"))?;
+    let header = session_header(session, &identity.swarm_key)?;
+    if !matches_header(header.as_ref(), &identity)? {
+        return fail("database_conflict", "Native Swarm has no exact roster");
+    }
+    let stored = codec::load(header.as_ref().expect("matched header").get("specs_json"))?;
+    let Some(specs) = stored.as_array() else {
+        return fail("database_integrity", "Native Swarm roster is malformed");
+    };
+    specs
+        .iter()
+        .map(|spec| {
+            let Some(agent_id) = spec["id"].as_str() else {
+                return fail("database_integrity", "Native Swarm roster agent is malformed");
+            };
+            let Some(state) = session.fetch_one(
+                "SELECT status FROM swarm_agents WHERE swarm_key=? AND agent_id=?",
+                &params![&identity.swarm_key, agent_id],
+            )?
+            else {
+                return fail("database_conflict", "Native Swarm roster agent is missing");
+            };
+            Ok(json!({"agent_id":agent_id,"role":spec["role"],"status":state.text("status")}))
+        })
+        .collect()
+}
+
+/// Advance only after the caller has settled one exact live Worker in this transaction.
+pub(super) fn finish_native_member(session: &Session<'_>, identity: &Value) -> OpResult<bool> {
+    let run = identity["run_id"].as_str().unwrap_or("");
+    let owner = identity["owner_id"].as_i64().unwrap_or(0);
+    lock_run(session, run);
+    let Some(mut receipt) = lifecycle_row(session, run, Some(owner))?.filter(|receipt| {
+        receipt.get("identity") == Some(identity) && receipt.get("disposition").is_none_or(Value::is_null)
+    }) else {
+        return fail("database_conflict", "Native Swarm has no exact active receipt");
+    };
+    let Some(expected) = receipt.get("roster").and_then(Value::as_array).map(|roster| roster.len() as u64) else {
+        return fail("database_integrity", "Native Swarm roster is malformed");
+    };
+    let Some(completed) = receipt
+        .get("native_terminal_workers")
+        .map_or(Some(0), Value::as_u64)
+        .and_then(|count| count.checked_add(1))
+        .filter(|count| *count <= expected)
+    else {
+        return fail("database_conflict", "Native Swarm terminal Worker count is inconsistent");
+    };
+    receipt.insert("native_terminal_workers".into(), json!(completed));
+    update_lifecycle(session, &receipt)?;
+    Ok(completed == expected)
+}
+
+fn put_archive_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let value = payload.get("value");
     if !archive_address_matches(&key, value)
@@ -562,7 +689,7 @@ pub(crate) fn put_archive(session: &Session<'_>, payload: &Payload) -> OpResult<
     record_put_owned(session, payload)
 }
 
-/// `_swarm_teardown.py::get_archive`.
+/// `_swarm_teardown::get_archive`.
 pub(crate) fn get_archive(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let parts: Vec<&str> = key.split(':').collect();
@@ -677,7 +804,7 @@ fn verify_archives(session: &Session<'_>, identity: &SwarmIdentity) -> OpResult<
     Ok(())
 }
 
-/// `swarm.session.delete_exact` (`_swarm_teardown.py::delete_exact`).
+/// `swarm.session.delete_exact` (`_swarm_teardown::delete_exact`).
 pub(super) fn delete_exact(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let identity = parse_identity(payload)?;
     let Some(disposition) = payload.get("disposition").and_then(Value::as_str) else {
@@ -796,7 +923,7 @@ pub(super) fn delete_exact(session: &Session<'_>, payload: &Payload) -> OpResult
     Ok(json!({"deleted": exact, "mailboxes_changed": changed}))
 }
 
-/// `_swarm_teardown.py::guard_legacy_delete`.
+/// `_swarm_teardown::guard_legacy_delete`.
 pub(super) fn guard_legacy_delete(session: &Session<'_>, swarm_key: &str) -> OpResult<()> {
     if key_has_lifecycle(session, swarm_key)? {
         return fail("database_conflict", "Swarm key requires exact-run teardown");

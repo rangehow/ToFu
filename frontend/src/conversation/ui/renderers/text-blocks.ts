@@ -1,19 +1,105 @@
 /**
- * Text, thinking, translation alternative and live-status DOM projections.
+ * Text, thinking and translation alternative DOM projections.
  * Owns deferred reasoning-body disclosure and its explicit disposal.
- * Entry points: renderBackgroundCompletion, renderTextBlock,
- * disposeThinkingBody, renderThinkingBlock, renderLiveStatusBlock.
+ * Entry points: renderBackgroundCompletion, renderTextBlock, disposeRichMarkdown,
+ * disposeThinkingBody, renderThinkingBlock.
  * Dependencies: conversation-sync.generated, conversation-view-model, ports,
  * stable-dom, icons, localized-copy.
  */
-import { renderRichMarkdown, disposeRichMarkdown } from '../../../rich-response/markdown';
-export { disposeRichMarkdown };
+import { disposeRichMarkdownIfLoaded, hasRichResponseFence } from '../../../rich-response/detect';
+import {
+  disposeTurnEvidenceIfLoaded,
+  evidenceLedgerSignature,
+  hasMutatedProseEvidenceIfLoaded,
+  isInlineEvidenceCurrentIfLoaded,
+  resolveTurnEvidence,
+} from '../../../rich-response/evidence-signature';
+
+type RichMarkdownModule = typeof import('../../../rich-response/markdown');
+let loadedRichMarkdown: RichMarkdownModule | null = null;
+let loadingRichMarkdown: Promise<RichMarkdownModule> | null = null;
+const pendingRichMarkdownMounts = new WeakMap<HTMLElement, () => void>();
+const richMarkdownMountedHosts = new WeakSet<HTMLElement>();
+
+export function disposeRichMarkdown(host: HTMLElement): void {
+  pendingRichMarkdownMounts.delete(host);
+  richMarkdownMountedHosts.delete(host);
+  disposeTextEvidence(host);
+  disposeRichMarkdownIfLoaded(host);
+}
+
+function scheduleLazyRichMarkdown(body: HTMLElement, run: (mod: RichMarkdownModule) => void): void {
+  if (loadedRichMarkdown) {
+    run(loadedRichMarkdown);
+    return;
+  }
+  pendingRichMarkdownMounts.set(body, () => {
+    if (loadedRichMarkdown && body.isConnected) run(loadedRichMarkdown);
+  });
+  if (!loadingRichMarkdown) {
+    const pending = import('../../../rich-response/markdown').then((mod) => {
+      loadedRichMarkdown = mod;
+      return mod;
+    }).catch((error: unknown) => {
+      if (loadingRichMarkdown === pending) loadingRichMarkdown = null;
+      throw error;
+    });
+    loadingRichMarkdown = pending;
+  }
+  void loadingRichMarkdown.then(() => {
+    const latest = pendingRichMarkdownMounts.get(body);
+    if (latest) {
+      pendingRichMarkdownMounts.delete(body);
+      latest();
+    }
+  }).catch(() => undefined);
+}
+
+type EvidencePresenterModule = typeof import('../../../rich-response/evidence-presenter');
+let loadedEvidencePresenter: EvidencePresenterModule | null = null;
+let loadingEvidencePresenter: Promise<EvidencePresenterModule> | null = null;
+const pendingEvidenceMounts = new WeakMap<HTMLElement, () => void>();
+
+// Plain Markdown can own citations and a document-level drawer before any
+// rich fence loads. A replay can also withdraw evidence on a connected body.
+function disposeTextEvidence(body: HTMLElement): void {
+  pendingEvidenceMounts.delete(body);
+  disposeTurnEvidenceIfLoaded(body);
+}
+
+function removeEvidenceFooter(node: HTMLElement): void {
+  directClassChild(node, 'rich-evidence-media-auto')?.remove();
+  directClassChild(node, 'rich-sources-bar')?.remove();
+}
+
+function scheduleLazyTurnEvidenceMount(body: HTMLElement, run: (mod: EvidencePresenterModule) => void): void {
+  if (loadedEvidencePresenter) {
+    pendingEvidenceMounts.delete(body);
+    run(loadedEvidencePresenter);
+    return;
+  }
+  pendingEvidenceMounts.set(body, () => {
+    if (loadedEvidencePresenter && body.isConnected) run(loadedEvidencePresenter);
+  });
+  if (!loadingEvidencePresenter) {
+    loadingEvidencePresenter = import('../../../rich-response/evidence-presenter').then((mod) => {
+      loadedEvidencePresenter = mod;
+      return mod;
+    });
+  }
+  void loadingEvidencePresenter.then(() => {
+    const latest = pendingEvidenceMounts.get(body);
+    if (latest) {
+      pendingEvidenceMounts.delete(body);
+      latest();
+    }
+  });
+}
 import type { BackgroundCommandCompletion } from '../../../api/conversation-sync.generated';
 import {
   type ConversationBlockViewModel,
   type ConversationTurnViewModel,
 } from '../../presentation/conversation-view-model';
-import type { TransientTurnPresentation } from '../../domain/transient-turn';
 import type { ClassicConversationRendererPorts } from './ports';
 import { iconHtml } from '../../../icons';
 import {
@@ -22,6 +108,9 @@ import {
   setStreamingMarkdownHtml,
   setCompletedMarkdownHtml,
   resetManagedHtml,
+  setStableAttribute,
+  setStableData,
+  setStableText,
   preserveDetailsOpen,
   endAnchoredScroller,
   type EndAnchoredScroller,
@@ -30,17 +119,14 @@ import {
   disclosureChevron,
   actionIcon,
 } from './icons';
-import { formatDuration, textFor } from './localized-copy';
+import { textFor } from './localized-copy';
 import { updateAnswerNavigation } from './answer-navigation';
 import { coordinatorReportKind } from '../../presentation/view-model/report-placement';
+import { isCoordinatorIdleWaitProse } from '../../presentation/lead-signal-classification';
 
-import {
-  configuredFallbackPhaseOffer,
-  liveStatusPhase,
-  presentLivePhaseLabel,
-} from '../../presentation/live-phase';
-import { swarmAgentPhaseLabel } from '../../presentation/swarm-agent-presentation';
-import { createButton } from '../../../ui/button';
+function setStableClass(node: HTMLElement, className: string): void {
+  if (node.className !== className) node.className = className;
+}
 
 export function renderBackgroundCompletion(
   node: HTMLElement,
@@ -91,11 +177,13 @@ export function renderTextBlock(
   ports: ClassicConversationRendererPorts,
   turn?: ConversationTurnViewModel,
 ): void {
-  node.className = 'conversation-block conversation-block--text message-body';
-  node.dataset.deliverable = String(block.deliverable);
-  node.dataset.terminal = String(block.terminal);
+  setStableClass(node, 'conversation-block conversation-block--text message-body');
+  setStableData(node, 'deliverable', String(block.deliverable));
+  setStableData(node, 'terminal', String(block.terminal));
   const completion = turn?.source.projection.backgroundCommand;
+  let body = directClassChild<HTMLElement>(node, 'md-content');
   if (completion) {
+    if (body) disposeRichMarkdown(body);
     renderBackgroundCompletion(node, completion, ports);
     let label = directClassChild<HTMLElement>(node, 'bgcmd-label');
     if (!label) {
@@ -105,10 +193,9 @@ export function renderTextBlock(
     }
     const text = textFor(ports, 'bgCommand.freshTurn',
       'Background command finished · submitted as turn input');
-    if (label.textContent !== text) label.textContent = text;
+    setStableText(label, text);
     return;
   }
-  let body = directClassChild<HTMLElement>(node, 'md-content');
   if (!body) {
     body = node.ownerDocument.createElement('div');
     node.prepend(body);
@@ -118,27 +205,109 @@ export function renderTextBlock(
     // body just to put it back would blur focused code/table controls on replay.
     node.prepend(body);
   }
-  body.className = 'md-content';
-  if (block.terminal && turn?.source.projection.translation?.skippedReason === 'coordinator_idle_wait') {
+  setStableClass(body, 'md-content');
+  if (block.terminal && isCoordinatorIdleWaitProse(block.markdown, turn)) {
+    disposeRichMarkdown(body);
+    removeEvidenceFooter(node);
+    resetManagedHtml(body);
     const status = node.ownerDocument.createElement('p');
     status.className = 'conversation-coordinator-idle-wait';
     status.textContent = textFor(ports, 'conversation.coordinatorIdleWait',
       'Waiting for Workers. It will continue automatically when a result settles, a delivery changes, or a message arrives.');
     status.title = block.markdown;
     body.replaceChildren(status);
+    directClassChild<HTMLElement>(node, 'conversation-answer-label')?.remove();
+    directClassChild<HTMLElement>(node, 'conversation-block-copy')?.remove();
     return;
   }
-  const setBodyHtml = block.terminal ? setCompletedMarkdownHtml : setStreamingMarkdownHtml;
-  if (turn?.actor === 'human') disposeRichMarkdown(body);
-  if (turn?.actor === 'human' || !renderRichMarkdown(body, block.markdown, block.terminal, ports, turn?.source.conversationId, turn?.turnId)) setBodyHtml(body, ports.renderSafeMarkdownHtml(
-    block.displayMarkdown ?? block.markdown,
-    {
-      ...(turn?.actor === 'human' ? { escapeRawHtml: true } : {}),
-      /* A non-terminal text block is the streaming hot path: skip hljs/KaTeX
-       * per frame; the terminal re-render restores both. */
-      ...(!block.terminal ? { streaming: true } : {}),
-    },
-  ));
+  const turnLive = turn?.status === 'pending' || turn?.status === 'running';
+  const terminalAnswer = Boolean(block.terminal) && !turnLive;
+  // Archived pre-tool narration segments (terminal: false) and all prose on
+  // settled turns have completed streaming and must receive full hljs + KaTeX.
+  const completedText = !turnLive || !block.terminal;
+  const setBodyHtml = completedText ? setCompletedMarkdownHtml : setStreamingMarkdownHtml;
+  const ledger = turn?.actor === 'human' ? null : resolveTurnEvidence(turn?.source.projection);
+  const evidenceSig = turn?.actor === 'human' ? '' : evidenceLedgerSignature(turn?.source.projection);
+  if (turn?.actor === 'human') {
+    disposeRichMarkdown(body);
+  }
+  const markdownSource = block.displayMarkdown ?? block.markdown;
+  const hasRichFence = turn?.actor !== 'human' && hasRichResponseFence(block.markdown);
+  let renderedRichFence = false;
+  if (hasRichFence) {
+    if (loadedRichMarkdown) {
+      pendingRichMarkdownMounts.delete(body);
+      renderedRichFence = loadedRichMarkdown.renderRichMarkdown(
+        body, block.markdown, completedText, ports, turn?.source.conversationId, turn?.turnId,
+      );
+      if (renderedRichFence) richMarkdownMountedHosts.add(body);
+    } else {
+      const convId = turn?.source.conversationId;
+      const turnId = turn?.turnId;
+      const rawMd = block.markdown;
+      scheduleLazyRichMarkdown(body, (mod) => {
+        if (mod.renderRichMarkdown(body, rawMd, completedText, ports, convId, turnId)) {
+          richMarkdownMountedHosts.add(body);
+          // The lazy mount replaced the fallback prose after the toolbar painted.
+          const toolbar = directClassChild<HTMLElement>(node, 'conversation-answer-label');
+          if (toolbar) updateAnswerNavigation(toolbar, body, ports, 'rich');
+        }
+      });
+    }
+  } else {
+    pendingRichMarkdownMounts.delete(body);
+    if (richMarkdownMountedHosts.has(body)) {
+      disposeRichMarkdown(body);
+      body.replaceChildren();
+      resetManagedHtml(body);
+    }
+  }
+  const evidenceScope = `${turn?.source.conversationId ?? ''}:${turn?.turnId ?? ''}:${block.blockId}`;
+  const proseSignature = `${markdownSource}\u0000${completedText ? '1' : '0'}\u0000${renderedRichFence ? 'R' : 'M'}`;
+  if (!renderedRichFence) {
+    const inlineAlreadyCurrent = turn?.actor !== 'human'
+      && isInlineEvidenceCurrentIfLoaded(body, evidenceScope, proseSignature, evidenceSig);
+    if (!inlineAlreadyCurrent) {
+      const html = ports.renderSafeMarkdownHtml(
+        markdownSource,
+        {
+          ...(turn?.actor === 'human' ? { escapeRawHtml: true } : {}),
+          /* Live streaming text (including text:terminal while the Turn is still
+           * running) uses the streaming hot path: skip hljs/KaTeX per frame; the
+           * terminal settlement re-render restores both. */
+          ...(!completedText ? { streaming: true } : {}),
+        },
+      );
+      if (hasMutatedProseEvidenceIfLoaded(body)) {
+        resetManagedHtml(body);
+      }
+      setBodyHtml(body, html);
+    }
+  }
+  if (turn?.actor !== 'human' && ledger) {
+    scheduleLazyTurnEvidenceMount(body, (mod) => {
+      mod.mountTurnEvidence(
+        node,
+        body,
+        ledger,
+        {
+          scope: evidenceScope,
+          proseSignature,
+          evidenceSignature: evidenceSig,
+          terminal: terminalAnswer,
+          deliverable: Boolean(block.deliverable),
+        },
+        {
+          text: (key, fallback) => ports.localizedText?.(key, fallback) ?? fallback,
+          previewImage: ports.previewImage,
+          resolveMediaUrl: ports.resolveMediaUrl,
+        },
+      );
+    });
+  } else {
+    disposeTextEvidence(body);
+    removeEvidenceFooter(node);
+  }
   renderTranslationAlternative(node, block, ports);
   let answerLabel = directClassChild<HTMLElement>(node, 'conversation-answer-label');
   // A Coordinator report is a message to the owner, not a reply's answer.
@@ -147,7 +316,7 @@ export function renderTextBlock(
       answerLabel = node.ownerDocument.createElement('div');
       answerLabel.className = 'conversation-answer-label';
     }
-    updateAnswerNavigation(answerLabel, body, ports);
+    updateAnswerNavigation(answerLabel, body, ports, renderedRichFence ? 'rich' : 'plain');
     if (answerLabel.nextElementSibling !== body) node.insertBefore(answerLabel, body);
   } else answerLabel?.remove();
   /* Assistant text blocks carry their own copy affordance: the turn-level
@@ -168,11 +337,11 @@ export function renderTextBlock(
     const icon = actionIcon(node.ownerDocument, 'copy');
     if (icon) copy.appendChild(icon);
   }
-  copy.className = 'msg-action-btn conversation-block-copy'
-    + ' conversation-action--copy-block';
+  setStableClass(copy, 'msg-action-btn conversation-block-copy'
+    + ' conversation-action--copy-block');
   const copyLabel = textFor(ports, 'msgAction.copy', 'Copy');
-  copy.title = copyLabel;
-  copy.setAttribute('aria-label', copyLabel);
+  if (copy.title !== copyLabel) copy.title = copyLabel;
+  setStableAttribute(copy, 'aria-label', copyLabel);
   if (node.lastElementChild !== copy) node.appendChild(copy);
 }
 
@@ -204,7 +373,7 @@ export function renderThinkingBlock(
   block: Extract<ConversationBlockViewModel, { kind: 'thinking' }>,
   ports: ClassicConversationRendererPorts,
 ): void {
-  node.className = 'conversation-block conversation-block--thinking';
+  setStableClass(node, 'conversation-block conversation-block--thinking');
   const document = node.ownerDocument;
   let details = directClassChild<HTMLDetailsElement>(node, 'thinking-block');
   if (!details) {
@@ -214,7 +383,7 @@ export function renderThinkingBlock(
   } else if (node.firstElementChild !== details) {
     node.prepend(details);
   }
-  details.className = 'thinking-block';
+  setStableClass(details, 'thinking-block');
   /* Streaming blocks are created open; once the reasoning closes (next round
    * starts or the turn settles) collapse them again so finished thinking
    * never towers over the answer. A grouped reply merges every round into
@@ -222,7 +391,7 @@ export function renderThinkingBlock(
    * automatic opening collapses; the reader's own toggle stays put. */
   const wasActive = details.dataset.state === 'active';
   if (block.terminal && wasActive && details.dataset.readerChoice !== 'true') details.open = false;
-  details.dataset.state = block.terminal ? 'complete' : 'active';
+  setStableData(details, 'state', block.terminal ? 'complete' : 'active');
   let summary = directClassChild<HTMLElement>(details, 'thinking-header');
   if (!summary) {
     summary = document.createElement('summary');
@@ -230,7 +399,7 @@ export function renderThinkingBlock(
     summary.addEventListener('click', () => { owner.dataset.readerChoice = 'true'; });
     details.prepend(summary);
   }
-  summary.className = 'thinking-header';
+  setStableClass(summary, 'thinking-header');
   let glyph = directClassChild<HTMLElement>(summary, 'thinking-icon');
   if (!glyph) {
     glyph = document.createElement('span');
@@ -244,13 +413,12 @@ export function renderThinkingBlock(
     label = document.createElement('span');
     summary.appendChild(label);
   }
-  label.className = 'thinking-label';
+  setStableClass(label, 'thinking-label');
   const labelText = block.terminal
     ? textFor(ports, 'stream.thinking.done', 'Thinking Process')
     : textFor(ports, 'stream.thinking.active', 'Thinking…');
-  label.textContent = labelText;
-  if (block.terminal) label.removeAttribute('aria-live');
-  else label.setAttribute('aria-live', 'polite');
+  setStableText(label, labelText);
+  setStableAttribute(label, 'aria-live', block.terminal ? null : 'polite');
   let toggle = directClassChild<HTMLElement>(summary, 'thinking-toggle');
   if (!toggle) {
     toggle = disclosureChevron(document, 'thinking-toggle');
@@ -265,18 +433,18 @@ export function renderThinkingBlock(
     content = document.createElement('div');
     details.appendChild(content);
   }
-  content.className = 'thinking-content';
+  setStableClass(content, 'thinking-content');
   // The open body is a bounded scroller; keyboard readers need to reach it.
   if (content.tabIndex !== 0) content.tabIndex = 0;
-  if (content.getAttribute('role') !== 'region') content.setAttribute('role', 'region');
-  if (content.getAttribute('aria-label') !== labelText) content.setAttribute('aria-label', labelText);
+  setStableAttribute(content, 'role', 'region');
+  setStableAttribute(content, 'aria-label', labelText);
   const scroller = content;
   let body = directClassChild<HTMLElement>(content, 'thinking-text');
   if (!body) {
     body = document.createElement('div');
     content.appendChild(body);
   }
-  body.className = 'thinking-text thinking-md md-content';
+  setStableClass(body, 'thinking-text thinking-md md-content');
   const markdown = block.displayMarkdown ?? block.markdown;
   const streaming = !block.terminal;
   let state = thinkingBodyRenderStates.get(node);
@@ -334,225 +502,6 @@ export function renderThinkingBlock(
   renderTranslationAlternative(node, block, ports);
 }
 
-/* Client-side tick for the sparse wait phases. The backend only ships a new
- * elapsed frame on power-of-two heartbeats (RetryPhaseEventBudget), so the
- * visible counter would otherwise freeze between server frames. We re-anchor
- * on every real render and advance the number locally once per second. This
- * costs no network/server work: it only rewrites one text node in place. */
-interface WaitTickState {
-  /** Server-reported elapsed seconds at anchor time. */
-  anchor: number;
-  /** Client clock (ms) when the anchor frame was rendered. */
-  at: number;
-  prefix: string;
-  suffix: string;
-}
-const waitTickStates = new WeakMap<HTMLElement, WaitTickState>();
-/* Live-status node -> backend epoch-ms start of the call it reports. */
-const elapsedTickStates = new WeakMap<HTMLElement, number>();
-let waitTickTimer: ReturnType<typeof setInterval> | null = null;
-
-function elapsedSince(startedAt: number): string {
-  return formatDuration((Date.now() - startedAt) / 1000);
-}
-
-function waitTickEligible(block: Extract<ConversationBlockViewModel, { kind: 'live-status' }>): boolean {
-  const value = block.value;
-  const providerWait = value.phase === 'waiting_model'
-    && (value.detailKey === 'stream.phase.waitingForResponse'
-      || value.detailKey === 'stream.phase.waitingForProviderResponse'
-      || value.detailKey === 'stream.phase.waitingQuotaReset'
-      || value.detailKey === 'stream.phase.waitingQuotaResetAction'
-      || value.detailKey === 'stream.phase.streamStalled');
-  const toolCallGeneration = value.phase === 'llm_thinking'
-    && value.detailKey === 'stream.phase.preparingToolCall';
-  return (providerWait || toolCallGeneration)
-    && typeof value.detailArgs?.elapsed === 'number'
-    && Number.isFinite(value.detailArgs.elapsed);
-}
-
-/* Stands in for the elapsed argument while locating it in the composed label:
- * locales that place {model} or {tool} first would otherwise let a digit in
- * that name be ticked instead of the counter. */
-const ELAPSED_MARKER = '\uE000';
-
-function ensureWaitTickTimer(): void {
-  if (waitTickTimer != null) return;
-  waitTickTimer = setInterval(() => {
-    /* The WeakMap is not iterable; scan live nodes each second. There is at
-     * most one live-status block per active turn, so this stays trivial. */
-    for (const node of Array.from(
-      document.querySelectorAll<HTMLElement>('.conversation-block--live-status'),
-    )) {
-      const startedAt = elapsedTickStates.get(node);
-      const clock = startedAt == null ? null : node.querySelector<HTMLElement>('.stream-phase-elapsed');
-      if (clock && startedAt != null) {
-        const elapsed = elapsedSince(startedAt);
-        if (clock.textContent !== elapsed) clock.textContent = elapsed;
-      }
-      const state = waitTickStates.get(node);
-      if (!state) continue;
-      const target = node.querySelector<HTMLElement>('.stream-phase-text');
-      if (!target) continue;
-      const elapsed = state.anchor + Math.floor((Date.now() - state.at) / 1000);
-      const next = state.prefix + elapsed + state.suffix;
-      if (target.textContent !== next) target.textContent = next;
-    }
-  }, 1000);
-  /* Do not keep the event loop alive just for the tick (browser no-op). */
-  (waitTickTimer as unknown as { unref?: () => void }).unref?.();
-}
-
-export function renderLiveStatusBlock(
-  node: HTMLElement,
-  block: Extract<ConversationBlockViewModel, { kind: 'live-status' }>,
-  ports: ClassicConversationRendererPorts,
-  turn?: ConversationTurnViewModel,
-): void {
-  const value = block.value;
-  node.className = 'conversation-block conversation-block--live-status';
-  node.setAttribute('role', 'status');
-  node.setAttribute('aria-live', 'polite');
-  node.setAttribute('aria-atomic', 'true');
-  const document = node.ownerDocument;
-  const phase = value.phase || 'working';
-  const goal = value.goalProgress;
-  const composeLabel = (status: TransientTurnPresentation): string => {
-    const label = presentLivePhaseLabel(liveStatusPhase(status),
-      (key, fallback, args) => textFor(ports, key, fallback, args));
-    if (!goal || phase === 'storage_wedged') return label;
-    const roleKeys: Record<string, [string, string]> = {
-      worker: ['stream.goal.role.worker', 'Worker'],
-      planner: ['stream.goal.role.planner', 'Planner'],
-      critic: ['stream.goal.role.critic', 'Critic'],
-      virtual_user: ['stream.goal.role.virtualUser', 'Virtual user'],
-    };
-    const [key, fallback] = roleKeys[goal.role] ?? ['', goal.role];
-    const role = textFor(ports, key, fallback);
-    const context = textFor(ports,
-      goal.rootSummary ? 'stream.goal.activeRoot' : 'stream.goal.activePhase',
-      goal.rootSummary ? 'Run ongoing · Iteration {iteration} · {role}' : 'Iteration {iteration} · {role}',
-      { iteration: goal.iteration, role });
-    const workers = goal.workers.map(worker =>
-      worker.text + ' · ' + swarmAgentPhaseLabel(worker,
-        (key, fallback, args) => textFor(ports, key, fallback, args))
-      + (worker.latestTool ? ' · ' + textFor(ports, 'stream.goal.latestTool',
-        'Latest tool: {tool}', { tool: worker.latestTool }) : '')
-      + (worker.toolError ? ' · ' + textFor(ports,
-        'stream.goal.toolError', 'Latest tool error: {error}', { error: worker.toolError }) : '')
-    ).join('; ');
-    return `${context}${label ? ' · ' + label : ''}${workers ? ' · ' + workers : ''}`;
-  };
-  const label = composeLabel(value);
-  if (phase === 'warming') {
-    const status = document.createElement('div');
-    status.className = 'stream-status';
-    const pulse = document.createElement('div');
-    pulse.className = 'pulse';
-    status.append(pulse, label);
-    node.replaceChildren(status);
-    return;
-  }
-
-  const row = document.createElement('div');
-  row.className = `stream-phase${
-    phase === 'retrying' ? ' stream-phase-retrying' : ''}${
-    phase === 'storage_wedged' ? ' stream-phase-wedged' : ''}${
-    phase === 'thinking_active' ? ' stream-phase-thinking' : ''}`;
-  const textNode = document.createElement('span');
-  textNode.className = 'stream-phase-text';
-  textNode.textContent = label;
-  if (waitTickEligible(block)) {
-    const elapsed = Number(value.detailArgs!.elapsed);
-    const marked = composeLabel({
-      ...value, detailArgs: { ...value.detailArgs, elapsed: ELAPSED_MARKER },
-    });
-    const at = marked.indexOf(ELAPSED_MARKER);
-    if (at >= 0) {
-      waitTickStates.set(node, {
-        anchor: elapsed,
-        at: Date.now(),
-        prefix: marked.slice(0, at),
-        suffix: marked.slice(at + ELAPSED_MARKER.length),
-      });
-      ensureWaitTickTimer();
-    } else {
-      waitTickStates.delete(node);
-    }
-  } else {
-    waitTickStates.delete(node);
-  }
-  if (phase === 'thinking_active' && value.thinkingLength != null) {
-    const counter = document.createElement('span');
-    counter.className = 'stream-phase-counter';
-    counter.textContent = textFor(
-      ports, 'stream.phase.chars', `${value.thinkingLength} chars`,
-      { n: value.thinkingLength },
-    );
-    textNode.appendChild(counter);
-  }
-  const startedAt = value.startedAt;
-  if (startedAt != null) {
-    const clock = document.createElement('span');
-    clock.className = 'stream-phase-ctx stream-phase-elapsed';
-    /* A per-second rewrite inside the polite live region would be announced
-     * every second; the phase text carries the announcement. */
-    clock.setAttribute('aria-hidden', 'true');
-    clock.textContent = elapsedSince(startedAt);
-    textNode.appendChild(clock);
-    elapsedTickStates.set(node, startedAt);
-    ensureWaitTickTimer();
-  } else {
-    elapsedTickStates.delete(node);
-  }
-  const dots = document.createElement('span');
-  dots.className = 'stream-phase-dots';
-  dots.append(
-    document.createElement('span'),
-    document.createElement('span'),
-    document.createElement('span'),
-  );
-  for (const dot of Array.from(dots.children)) dot.textContent = '.';
-  row.append(textNode, dots);
-  const offer = configuredFallbackPhaseOffer(
-    block.source, turn?.source,
-    ports.configuredFallbackTarget?.(turn?.source.conversationId || ''),
-  );
-  if (offer) {
-    const from = offer.currentProviderId
-      ? `${offer.currentModel} (${offer.currentProviderId})` : offer.currentModel;
-    const to = offer.providerName
-      ? `${offer.model} (${offer.providerName})` : offer.model;
-    const action = createButton({
-      label: textFor(ports, 'stream.useConfiguredFallback',
-        'Stop and use fallback {model}', { model: to }),
-      title: textFor(ports, 'stream.useConfiguredFallbackHint',
-        'Stop {from} and start one explicit recovery attempt with {to}', { from, to }),
-      variant: 'secondary', size: 'sm', wrap: true,
-    }, document);
-    action.dataset.conversationAction = 'use-configured-fallback';
-    action.classList.add('stream-use-fallback');
-    row.append(action);
-  } else if (turn && turn.status !== 'running' && turn.status !== 'pending') {
-    const retry = ports.explicitFallbackRetry?.(
-      turn.source.conversationId, turn.turnId,
-    );
-    if (retry) {
-      const action = createButton({
-        label: textFor(ports, 'stream.retryConfiguredFallback',
-          'Retry fallback recovery with {model}', { model: retry.model }),
-        title: textFor(ports, 'stream.retryConfiguredFallbackHint',
-          'Replay the same fallback command; do not stop or create a different Attempt'),
-        variant: 'secondary', size: 'sm', wrap: true,
-      }, document);
-      action.dataset.conversationAction = 'retry-configured-fallback';
-      action.classList.add('stream-use-fallback');
-      row.append(action);
-    }
-  }
-  node.replaceChildren(row);
-}
-
 /** Plain text only: recorded model IDs never cross the Markdown/HTML boundary. */
 function renderTranslationModel(
   parent: HTMLElement,
@@ -571,8 +520,8 @@ function renderTranslationModel(
   const label = model?.trim()
     ? textFor(ports, 'chat.translationModel', 'Translated by {model}', { model })
     : textFor(ports, 'chat.translationModelUnknown', 'Translation model not reported');
-  badge.textContent = label;
-  badge.title = label;
+  setStableText(badge, label);
+  if (badge.title !== label) badge.title = label;
 }
 
 function renderTranslationAlternative(
@@ -613,22 +562,22 @@ function renderTranslationAlternative(
     details = document.createElement('details');
     node.appendChild(details);
   }
-  details.className = `bilingual-block bilingual-${alternativeMode}`;
+  setStableClass(details, `bilingual-block bilingual-${alternativeMode}`);
   let summary = directClassChild<HTMLElement>(details, 'bilingual-header');
   if (!summary) {
     summary = document.createElement('summary');
     details.prepend(summary);
   }
-  summary.className = 'bilingual-header';
+  setStableClass(summary, 'bilingual-header');
   let label = directClassChild<HTMLElement>(summary, 'bilingual-label');
   if (!label) {
     label = document.createElement('span');
     summary.appendChild(label);
   }
-  label.className = 'bilingual-label';
-  label.textContent = alternativeMode === 'original'
+  setStableClass(label, 'bilingual-label');
+  setStableText(label, alternativeMode === 'original'
     ? textFor(ports, 'chat.bilingualOriginal', 'Original')
-    : textFor(ports, 'chat.bilingualTranslated', 'Translation');
+    : textFor(ports, 'chat.bilingualTranslated', 'Translation'));
 
   renderTranslationModel(summary, block.translationModel, ports, 'bilingual-model',
     alternativeMode === 'translated');
@@ -647,12 +596,12 @@ function renderTranslationAlternative(
     wrapper = document.createElement('div');
     details.appendChild(wrapper);
   }
-  wrapper.className = 'bilingual-body';
+  setStableClass(wrapper, 'bilingual-body');
   let body = directClassChild<HTMLElement>(wrapper, 'md-content');
   if (!body) {
     body = document.createElement('div');
     wrapper.appendChild(body);
   }
-  body.className = 'md-content';
+  setStableClass(body, 'md-content');
   setManagedHtml(body, ports.renderSafeMarkdownHtml(alternative));
 }

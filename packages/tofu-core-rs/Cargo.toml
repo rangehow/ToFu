@@ -3,32 +3,76 @@ name = "tofu-core-rs"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Evidence-only Rust prototype of Tofu's agent round (not wired into the product)"
+description = "Resident agent execution core: model rounds, tool effects, settlement, fallback, checkpoints, compaction admission, provider wire and durable replay. Hosted by tofu-server's execution_host module and run by the resident tofu-engine."
 publish = false
 
-# Standalone: the prototype keeps its own lock and build like packages/tofu-db.
-[workspace]
-
 [dependencies]
-# Storage client protocol types come from the engine crate itself; the
-# checkpoint runtime feature is not needed for framing.
-tofu-db = { path = "../tofu-db", default-features = false }
-serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
-sha1_smol = "1"
-flate2 = "1"
-base64 = "0.22"
+tempfile.workspace = true
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2.workspace = true
+flate2.workspace = true
+hex.workspace = true
+base64.workspace = true
+regex.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+indexmap = "2"
+unicode-general-category = "1"
 libc = "0.2"
+fs2 = "0.4"
+tofu-channels-router = { path = "../tofu-channels-router" }
 # Outbound HTTPS/TLS streaming provider transport (same pinned rustls/ring/webpki-roots
 # versions as packages/tofu-manager and packages/tofu-runtime).
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "=1.0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+webpki-roots = "1"
+# Already-locked workspace crates for SIMD SSE framing and outbound HTTP/2 ALPN multiplexing.
+memchr.workspace = true
+bytes = "1"
+http = "1"
+h2 = "0.4"
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Event types of the execution engine are generated from contracts/events_v1.json.
 tofu-contracts = { path = "../tofu-contracts" }
+tofu-model-routing = { path = "../tofu-model-routing" }
+tofu-knowledge-studio = { path = "../tofu-knowledge-studio" }
+tofu-media-studio = { path = "../tofu-media-studio" }
 # The single storage.v2 client (Phase 3a); the engine binds its redactor.
+tofu-resource-fabric = { path = "../tofu-resource-fabric" }
 tofu-storage-client = { path = "../tofu-storage-client" }
+tofu-project = { path = "../tofu-project" }
+tofu-process-identity = { path = "../tofu-process-identity" }
+tofu-conversation-sync = { path = "../tofu-conversation-sync" }
+tofu-core-utils = { path = "../tofu-core-utils" }
+tofu-agent-runtime = { path = "../tofu-agent-runtime" }
+tofu-oauth = { path = "../tofu-oauth" }
+tofu-turn-lifecycle = { path = "../tofu-turn-lifecycle" }
+tofu-compaction = { path = "../tofu-compaction" }
+tofu-orchestration = { path = "../tofu-orchestration" }
+tofu-research = { path = "../tofu-research" }
+tofu-paper = { path = "../tofu-paper" }
+tofu-business-domains = { path = "../tofu-business-domains" }
+tofu-scheduler = { path = "../tofu-scheduler" }
+tofu-tasks = { path = "../tofu-tasks" }
+tofu-memory = { path = "../tofu-memory" }
+tofu-harness-index = { path = "../tofu-harness-index" }
+tofu-runtime-ops = { path = "../tofu-runtime-ops" }
+tofu-browser = { path = "../tofu-browser" }
+tofu-search-native = { path = "../tofu-search/rust", default-features = false }
+url.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
-[profile.release]
-lto = false
-codegen-units = 1
-debug = 1
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event"] }
+
+[dev-dependencies]
+tofu-db = { path = "../tofu-db", default-features = false }
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

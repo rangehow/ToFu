@@ -1,4 +1,4 @@
-//! Native Rust `tofu healthcheck` command replacing `healthcheck.py`.
+//! Native Rust `tofu healthcheck` command replacing `healthcheck`.
 //!
 //! Supports two modes:
 //! - `--runtime [--port N] [--wait SEC] [--require-browser] [--json]`:
@@ -6,11 +6,11 @@
 //!   serving, `/healthz`, LLM credentials, optional browser availability).
 //! - Default (no `--runtime`):
 //!   Native Rust checkout & installation diagnostics: storage authority probe
-//!   (`tofu-sql-authority status` + TofuDB/SQLite data roots — zero Python
-//!   `lib.storage_authority_sql` import), compiled Rust binary inventory,
+//!   (live health and TofuDB/SQLite files), compiled Rust binary inventory,
 //!   static HTML asset reference checks, CDN leak detection, frontend ESM
 //!   owner checks, lock/lease inspection, and disk/memory snapshots.
 
+use crate::bounded_exec;
 use crate::dispatch;
 use crate::doctor::{self, DoctorMode, DoctorOptions, DEFAULT_PROBE_TIMEOUT_SECS};
 use crate::http_client;
@@ -20,9 +20,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use tofu_manager::datapaths;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::envpolicy::{self, Env};
-use tofu_manager::json::python_pretty;
+use tofu_manager::json::{python_pretty, Object};
 use tofu_manager::lockstatus;
 use tofu_manager::probe;
 
@@ -39,7 +39,6 @@ pub struct HealthcheckArgs {
     pub require_browser: bool,
     pub json: bool,
     pub timeout_override: Option<f64>,
-    pub python_override: Option<PathBuf>,
 }
 
 fn print_usage() {
@@ -56,10 +55,9 @@ Options:
   --front-port N           Front-door /healthz port override
   --supervisor-host HOST   Supervisor bind host (default: TOFU_SUPERVISOR_HOST or 127.0.0.1)
   --supervisor-port N      Supervisor TCP port (default: TOFU_SUPERVISOR_PORT or 15001)
-  --wait SECONDS           Wait up to this long for runtime startup (0-3600, default: 0)
+  --wait SECONDS           Wait for runtime storage readiness (0-3600, default: 0)
   --require-browser        Treat an unavailable browser engine as a runtime failure
   --project PATH           Project checkout path (default: auto-detected)
-  --python PATH            Python interpreter for the Playwright/Chromium glyph probe
   --timeout SECONDS        Per-probe HTTP timeout override
   --json                   Emit machine-readable JSON output
   -h, --help               Show this help
@@ -84,7 +82,7 @@ fn parse_wait(raw: &str) -> Result<f64, String> {
     Ok(val)
 }
 
-fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)> {
+fn default_healthcheck_args(project: PathBuf) -> HealthcheckArgs {
     let sup_host = std::env::var("TOFU_SUPERVISOR_HOST")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -95,8 +93,8 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
         .and_then(|s| envpolicy::valid_port(&s))
         .unwrap_or(15001);
 
-    let mut parsed = HealthcheckArgs {
-        project: crate::resolve_project_root(None),
+    HealthcheckArgs {
+        project,
         runtime: false,
         strict_runtime_flags: false,
         port: None,
@@ -107,9 +105,11 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
         require_browser: false,
         json: false,
         timeout_override: None,
-        python_override: None,
-    };
+    }
+}
 
+fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)> {
+    let mut parsed = default_healthcheck_args(crate::resolve_project_root(None));
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -225,17 +225,6 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
                 parsed.project = PathBuf::from(&s["--project=".len()..]);
                 i += 1;
             }
-            "--python" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err((2, "error: --python requires a path".into()));
-                };
-                parsed.python_override = Some(PathBuf::from(val));
-                i += 2;
-            }
-            s if s.starts_with("--python=") => {
-                parsed.python_override = Some(PathBuf::from(&s["--python=".len()..]));
-                i += 1;
-            }
             other => {
                 return Err((
                     2,
@@ -258,38 +247,24 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
     Ok(Some(parsed))
 }
 
-fn fetch_index_html(scheme: &str, port: u16, timeout_secs: f64) -> Option<(u16, Vec<u8>)> {
+fn fetch_page(scheme: &str, port: u16, path: &str, timeout_secs: f64) -> Option<(u16, Vec<u8>)> {
     if scheme == "http" {
-        return http_client::get_raw("127.0.0.1", port, "/", timeout_secs).ok();
+        return http_client::get_raw("127.0.0.1", port, path, timeout_secs).ok();
     }
-    // Loopback self-signed HTTPS fallback using curl if available.
-    let timeout_str = format!("{:.1}", timeout_secs.clamp(0.5, 30.0));
-    let out = Command::new("curl")
-        .args([
-            "-skS",
-            "--noproxy",
-            "*",
-            "--max-time",
-            &timeout_str,
-            "-w",
-            "\n%{http_code}",
-            &format!("https://127.0.0.1:{port}/"),
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let split = out.stdout.iter().rposition(|&b| b == b'\n')?;
-    let code = std::str::from_utf8(&out.stdout[split + 1..])
-        .ok()?
-        .trim()
-        .parse::<u16>()
-        .ok()?;
-    Some((code, out.stdout[..split].to_vec()))
+    // Loopback self-signed HTTPS via tofu_manager's native rustls probe.
+    probe::get_text_over(port, path, timeout_secs, scheme)
+        .ok()
+        .map(|(code, body)| (code, body.into_bytes()))
 }
 
-fn has_llm_credential(project: &Path, worker_data_dir: &Path, ambient: &Env, dotenv: &Env) -> bool {
+fn serves_html(body: &[u8]) -> bool {
+    let prefix_len = body.len().min(2000);
+    String::from_utf8_lossy(&body[..prefix_len])
+        .to_ascii_lowercase()
+        .contains("<html")
+}
+
+fn has_llm_credential(worker_data_dir: &Path, ambient: &Env, dotenv: &Env) -> bool {
     for key in ["LLM_API_KEY", "LLM_API_KEYS"] {
         if ambient.get(key).is_some_and(|v| !v.trim().is_empty())
             || dotenv.get(key).is_some_and(|v| !v.trim().is_empty())
@@ -297,299 +272,177 @@ fn has_llm_credential(project: &Path, worker_data_dir: &Path, ambient: &Env, dot
             return true;
         }
     }
-    let candidates = [
-        worker_data_dir.join("config/server_config.json"),
-        project.join("data/config/server_config.json"),
-    ];
-    for cfg_path in candidates {
-        let Ok(text) = fs::read_to_string(&cfg_path) else {
-            continue;
-        };
-        let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if let Some(providers) = doc.get("providers").and_then(Value::as_array) {
-            for provider in providers {
-                if provider
-                    .get("oauth")
-                    .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
-                {
-                    return true;
-                }
-                if let Some(keys) = provider.get("api_keys").and_then(Value::as_array) {
-                    for k in keys {
-                        match k {
-                            Value::String(s) if !s.trim().is_empty() => return true,
-                            Value::Object(obj)
-                                if obj
-                                    .get("key")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| !s.trim().is_empty()) =>
-                            {
-                                return true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+    let doc = tofu_core_utils::server_config::read_saved(&worker_data_dir.join("config"));
+    let Some(providers) = doc.get("providers").and_then(Value::as_array) else {
+        return false;
+    };
+    providers.iter().any(|provider| {
+        provider
+            .get("oauth")
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+            || provider
+                .get("api_keys")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|key| {
+                    key.as_str()
+                        .or_else(|| key.get("key").and_then(Value::as_str))
+                        .is_some_and(|value| !value.trim().is_empty())
+                })
+    })
 }
 
-const BROWSER_LAUNCH_PROBE_PY: &str = r#"
-import json, os, sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-if str(root) not in sys.path:
-    sys.path.append(str(root))
-
-try:
-    import playwright  # noqa: F401
-except ImportError:
-    print(json.dumps({"status": "no_playwright"}))
-    raise SystemExit(0)
-
-diag = {}
-try:
-    from playwright.sync_api import sync_playwright
-    try:
-        from chromium_env import describe_chromium_env, ensure_chromium_env
-        prefix = ""
-        try:
-            with open(root / ".tofu_env.json", encoding="utf-8") as mf:
-                prefix = json.load(mf).get("env_prefix") or ""
-        except Exception:
-            pass
-        ensure_chromium_env(env_prefix=prefix)
-        diag = describe_chromium_env(env_prefix=prefix) or {}
-    except Exception:
-        diag = {}
-
-    with sync_playwright() as pw:
-        br = pw.chromium.launch(headless=True, args=["--no-sandbox"])
-        try:
-            pg = br.new_page()
-            pg.set_content("<h1>tofu 中文</h1>")
-            widths = pg.evaluate(
-                "(()=>{const c=document.createElement('canvas')"
-                ".getContext('2d');c.font='60px sans-serif';"
-                "return [c.measureText('tofu').width,"
-                "c.measureText('中').width,"
-                "c.measureText(String.fromCodePoint(0x10ffff)).width];})()"
-            )
-            gw = widths[0] if widths else 0
-        finally:
-            br.close()
-    exe = (diag or {}).get("executable") or ""
-    if gw and gw > 0 and widths[1] != widths[2]:
-        print(json.dumps({
-            "status": "ok",
-            "glyphWidth": gw,
-            "executable": exe,
-        }))
-    elif not gw or gw <= 0:
-        print(json.dumps({
-            "status": "zero_fonts",
-            "executable": exe,
-        }))
-    else:
-        print(json.dumps({
-            "status": "missing_cjk",
-            "glyphWidth": gw,
-            "executable": exe,
-        }))
-except Exception as exc:
-    msg = str(exc).replace("\n", " ")[:200]
-    hint = "; ".join((diag or {}).get("issues") or [])
-    print(json.dumps({
-        "status": "launch_failed",
-        "error": msg,
-        "diagnosis": hint,
-    }))
+const BROWSER_PROBE_HTML: &str = r#"<!doctype html>
+<html><body><canvas id="c"></canvas><pre id="r"></pre><script>
+const c=document.getElementById('c').getContext('2d');c.font='60px sans-serif';
+const w=[c.measureText('tofu').width,c.measureText('\u4e2d').width,c.measureText(String.fromCodePoint(0x10ffff)).width];
+document.getElementById('r').textContent='tofu-probe:'+w.join(',');
+</script></body></html>
 "#;
+const BROWSER_PROBE_MARKER: &str = "tofu-probe:";
+const BROWSER_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn resolve_probe_python(project: &Path, explicit: Option<&Path>, ambient: &Env) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        if dispatch::is_executable_file(p) {
-            return Some(p.to_path_buf());
-        }
+/// Launch the discovered Chromium directly and read the glyph widths its DOM
+/// reports. No Python/Playwright process is involved.
+fn probe_browser_runtime(ambient: &Env) -> (bool, String, Option<String>) {
+    let Some(bin) = find_browser_binary(ambient) else {
+        return (
+            false,
+            "Chromium cannot launch — browser binary not found".to_owned(),
+            None,
+        );
+    };
+    let executable = bin.to_string_lossy().into_owned();
+    let suffix = if executable.contains("headless") {
+        " [headless shell]"
+    } else {
+        " [full build]"
+    };
+    static NEXT_PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let probe_dir = std::env::temp_dir().join(format!(
+        "tofu-browser-probe-{}-{nonce}-{}",
+        std::process::id(),
+        NEXT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let cleanup = || {
+        let _ = fs::remove_dir_all(&probe_dir);
+    };
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return (
+            false,
+            "Chromium probe could not create a temporary page".to_owned(),
+            None,
+        );
     }
-    if let Ok(text) = fs::read_to_string(project.join(".tofu_env.json")) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
-            if let Some(py) = doc.get("python").and_then(Value::as_str) {
-                let path = PathBuf::from(py);
-                if dispatch::is_executable_file(&path) {
-                    return Some(path);
-                }
-            }
-        }
+    let page = probe_dir.join("probe.html");
+    if fs::write(&page, BROWSER_PROBE_HTML).is_err() {
+        cleanup();
+        return (
+            false,
+            "Chromium probe could not write its temporary page".to_owned(),
+            None,
+        );
     }
-    for rel in [".venv/bin/python3", ".venv/bin/python"] {
-        let cand = project.join(rel);
-        if dispatch::is_executable_file(&cand) {
-            return Some(cand);
-        }
-    }
-    if let Some(path_env) = ambient.get("PATH") {
-        for dir in std::env::split_paths(path_env) {
-            for name in ["python3", "python"] {
-                let cand = dir.join(name);
-                if dispatch::is_executable_file(&cand) {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn probe_browser_runtime(
-    project: &Path,
-    python_override: Option<&Path>,
-    ambient: &Env,
-) -> (bool, String, Option<String>) {
-    // 6. Optional browser engine (JS-rendered page fetching)
-    // Actually launch Chromium via Playwright + chromium_env and measure both
-    // Latin and Chinese glyphs vs U+10FFFF to distinguish launch failure,
-    // zero-fonts blank screenshots, and missing CJK coverage.
-    if let Some(python) = resolve_probe_python(project, python_override, ambient) {
-        let mut child = match Command::new(&python)
-            .args(["-c", BROWSER_LAUNCH_PROBE_PY, &project.to_string_lossy()])
-            .current_dir(project)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => {
-                let browser_bin = find_browser_binary(ambient);
-                return match browser_bin {
-                    Some(bin) => (
-                        true,
-                        format!("browser binary available ({})", bin.display()),
-                        Some(bin.to_string_lossy().into_owned()),
-                    ),
-                    None => (
-                        false,
-                        "Chromium cannot launch — browser binary not found".to_owned(),
-                        None,
-                    ),
-                };
-            }
-        };
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let timed_out = loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break false,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break true;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => break true,
-            }
-        };
-
-        if timed_out {
+    let mut command = Command::new(&bin);
+    command
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--dump-dom",
+        ])
+        .arg(format!("file://{}", page.display()));
+    let output = match bounded_exec::run_command_output(
+        command,
+        BROWSER_PROBE_TIMEOUT,
+        None,
+        MAX_FRAME_BODY_BYTES,
+        MAX_FRAME_BODY_BYTES,
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            cleanup();
             return (
                 false,
-                "playwright imports but Chromium cannot launch — browser probe timed out after 30s"
-                    .to_owned(),
+                format!("Chromium is present but cannot launch — {error}"),
                 None,
             );
         }
-
-        if let Ok(output) = child.wait_with_output() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(last_line) = stdout.lines().rev().find(|l| !l.trim().is_empty()) {
-                if let Ok(doc) = serde_json::from_str::<Value>(last_line) {
-                    let status = doc.get("status").and_then(Value::as_str).unwrap_or("");
-                    let exe = doc
-                        .get("executable")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    match status {
-                        "ok" => {
-                            let gw = doc.get("glyphWidth").and_then(Value::as_f64).unwrap_or(0.0);
-                            let which = match &exe {
-                                Some(path) if path.contains("headless") => " [headless shell]",
-                                Some(_) => " [full build]",
-                                None => "",
-                            };
-                            let msg = format!(
-                                "browser engine launches and renders text (glyph width {gw:.0}px){which}"
-                            );
-                            return (true, msg, exe);
-                        }
-                        "zero_fonts" => {
-                            return (
-                                false,
-                                "Chromium launches but renders NO text (zero fonts) — screenshots will come back blank-but-styled. Install fontconfig + a font family into the env (conda install -c conda-forge fontconfig font-ttf-dejavu-sans-mono)".to_owned(),
-                                exe,
-                            );
-                        }
-                        "missing_cjk" => {
-                            return (
-                                false,
-                                "Chromium renders Latin text but Chinese is missing-glyph boxes. Install CJK coverage (conda install -c conda-forge font-ttf-noto-cjk, or apt-get install fonts-noto-cjk)".to_owned(),
-                                exe,
-                            );
-                        }
-                        "launch_failed" => {
-                            let err = doc
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown");
-                            let hint = doc.get("diagnosis").and_then(Value::as_str).unwrap_or("");
-                            let suffix = if hint.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" [diagnosis: {hint}]")
-                            };
-                            return (
-                                false,
-                                format!(
-                                    "playwright imports but Chromium cannot launch — browser screenshots unavailable: {err}{suffix}"
-                                ),
-                                None,
-                            );
-                        }
-                        "no_playwright" => {
-                            return (
-                                false,
-                                "playwright not importable — JS-rendered page fetching disabled"
-                                    .to_owned(),
-                                find_browser_binary(ambient)
-                                    .map(|p| p.to_string_lossy().into_owned()),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    let browser_bin = find_browser_binary(ambient);
-    match browser_bin {
-        Some(bin) => (
-            true,
-            format!("browser binary available ({})", bin.display()),
-            Some(bin.to_string_lossy().into_owned()),
-        ),
-        None => (
+    };
+    cleanup();
+    let Some(status) = (!output.timed_out).then_some(output.status).flatten() else {
+        return (
             false,
-            "Chromium cannot launch — Chromium binary not found".to_owned(),
+            format!(
+                "Chromium cannot launch — browser probe timed out after {}s",
+                BROWSER_PROBE_TIMEOUT.as_secs()
+            ),
             None,
-        ),
+        );
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_tail = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let widths = stdout.split(BROWSER_PROBE_MARKER).skip(1).find_map(|tail| {
+        let token: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-'))
+            .collect();
+        let values: Vec<f64> = token
+            .split(',')
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        (values.len() == 3).then_some(values)
+    });
+    let Some(widths) = widths else {
+        let detail = if stderr_tail.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status}: {stderr_tail}")
+        };
+        return (
+            false,
+            format!("Chromium is present but the glyph probe failed — {detail}"),
+            None,
+        );
+    };
+    if widths[0].partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return (
+            false,
+            "Chromium launches but renders NO text (zero fonts) — screenshots will come back blank-but-styled. Install fontconfig + a font family into the env (conda install -c conda-forge fontconfig font-ttf-dejavu-sans-mono)".to_owned(),
+            Some(executable),
+        );
     }
+    if widths[1] == widths[2] {
+        return (
+            false,
+            "Chromium renders Latin text but Chinese is missing-glyph boxes. Install CJK coverage (conda install -c conda-forge font-ttf-noto-cjk, or apt-get install fonts-noto-cjk)".to_owned(),
+            Some(executable),
+        );
+    }
+    (
+        true,
+        format!(
+            "browser engine launches and renders text (glyph width {:.0}px){suffix}",
+            widths[0]
+        ),
+        Some(executable),
+    )
 }
 
 fn find_browser_binary(ambient: &Env) -> Option<PathBuf> {
@@ -613,6 +466,7 @@ fn find_browser_binary(ambient: &Env) -> Option<PathBuf> {
                         "chrome-linux/chrome",
                         "chrome-linux64/chrome-headless-shell",
                         "chrome-linux64/chrome",
+                        "chrome-headless-shell-linux64/chrome-headless-shell",
                     ] {
                         let cand = entry.path().join(rel);
                         if dispatch::is_executable_file(&cand) {
@@ -636,8 +490,33 @@ fn find_browser_binary(ambient: &Env) -> Option<PathBuf> {
     None
 }
 
-fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
-    let project = fs::canonicalize(&args.project).unwrap_or_else(|_| args.project.clone());
+fn ready_runtime_storage(health: &Object) -> Option<&Object> {
+    health
+        .get("storage")
+        .and_then(Value::as_object)
+        .filter(|storage| storage.get("ready") == Some(&Value::Bool(true)))
+}
+
+fn supervised_runtime_pid(status: &Value) -> Option<u64> {
+    if status.get("running").and_then(Value::as_bool) != Some(true)
+        || matches!(
+            status.get("observed").and_then(Value::as_str),
+            Some("conflict" | "stopping")
+        )
+    {
+        return None;
+    }
+    status
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0)
+}
+
+fn run_runtime_mode(
+    args: &HealthcheckArgs,
+    installed_worker: Option<crate::ctl::ReadyWorker>,
+) -> i32 {
+    let project = tofu_manager::win32::canonical_path(&args.project);
     let ambient = envpolicy::process_environment();
     let mut warnings: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -649,11 +528,24 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             Env::new()
         }
     };
-    let empty = Env::new();
-    let worker_data_dir = datapaths::worker_data_directory(&project, &dotenv, &empty);
-    let storage_data_dir = datapaths::storage_data_directory(&project, &empty);
-
-    let port = if let Some(p) = args.port {
+    let probe_timeout = args.timeout_override.unwrap_or(4.0).clamp(0.2, 30.0);
+    let status_response = doctor::supervisor_project_status(
+        &project,
+        &args.supervisor_host,
+        args.supervisor_port,
+        false,
+        probe_timeout,
+    )
+    .ok();
+    let local_status = status_response
+        .as_ref()
+        .and_then(|resp| doctor::local_project_status(&project, resp));
+    let managed_port = local_status.and_then(doctor::reported_worker_port);
+    let selected_port = installed_worker
+        .map(|worker| worker.port)
+        .or(args.port)
+        .or(managed_port);
+    let port = if let Some(p) = selected_port {
         p
     } else {
         let raw_port = ambient
@@ -670,8 +562,20 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             }
         }
     };
+    let installed_pid = installed_worker.map(|worker| u64::from(worker.pid));
+    let selected_status = local_status.filter(|status| {
+        managed_port == Some(port)
+            && installed_pid.is_none_or(|pid| supervised_runtime_pid(status) == Some(pid))
+    });
+    // Older supervisors that only report a port can still supply diagnostics
+    // paths. Apply identity checks when the selected status describes a worker.
+    let check_worker_identity = installed_worker.is_some()
+        || selected_status
+            .is_some_and(|status| status.get("running").is_some() || status.get("pid").is_some());
+    let mut expected_pid =
+        installed_pid.or_else(|| selected_status.and_then(supervised_runtime_pid));
+    let mut worker_data_dir = doctor::diagnostic_data_dir(&project, &dotenv, selected_status);
     let wait_secs = args.wait_secs.unwrap_or(0.0);
-    let probe_timeout = args.timeout_override.unwrap_or(4.0).clamp(0.2, 30.0);
 
     let prefer_tls = ambient
         .get("TOFU_TLS")
@@ -684,17 +588,86 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         ["http", "https"]
     };
 
-    let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
-    let mut matched_scheme: Option<&str> = None;
-    let mut health_payload: Option<Value> = None;
+    let deadline = (wait_secs > 0.0).then(|| Instant::now() + Duration::from_secs_f64(wait_secs));
+    let mut last_health = None;
     let mut last_error = String::new();
+    let mut identity_error = None;
 
-    loop {
+    'startup: loop {
         for &scheme in &schemes {
-            match probe::get_json_over(port, "/api/health", probe_timeout, scheme) {
-                Ok((200, obj)) => {
-                    matched_scheme = Some(scheme);
-                    health_payload = Some(Value::Object(obj));
+            let timeout = deadline.map_or(probe_timeout, |deadline| {
+                probe_timeout.min(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f64(),
+                )
+            });
+            if timeout == 0.0 {
+                break 'startup;
+            }
+            match probe::get_json_over(port, "/api/health", timeout, scheme) {
+                Ok((200, health)) => {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break 'startup;
+                    }
+                    let health_pid = health
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .filter(|pid| *pid > 0);
+                    if check_worker_identity
+                        && (expected_pid.is_none() || expected_pid != health_pid)
+                    {
+                        if let Some(deadline) = deadline.filter(|_| installed_worker.is_none()) {
+                            let refresh_deadline = deadline
+                                .min(Instant::now() + Duration::from_secs_f64(probe_timeout));
+                            if let Ok(response) = doctor::supervisor_project_status_before(
+                                &project,
+                                &args.supervisor_host,
+                                args.supervisor_port,
+                                refresh_deadline,
+                            ) {
+                                if let Some(status) =
+                                    doctor::local_project_status(&project, &response)
+                                {
+                                    let selected = (doctor::reported_worker_port(status)
+                                        == Some(port))
+                                    .then_some(status);
+                                    expected_pid = selected.and_then(supervised_runtime_pid);
+                                    worker_data_dir =
+                                        doctor::diagnostic_data_dir(&project, &dotenv, selected);
+                                }
+                            }
+                        }
+                        if expected_pid.is_none() || expected_pid != health_pid {
+                            let worker = if installed_worker.is_some() {
+                                "the worker confirmed by startup"
+                            } else {
+                                "the supervisor's worker"
+                            };
+                            let detail = match expected_pid {
+                                Some(expected) => format!(
+                                    "health response PID does not match {worker} (expected {expected}, got {})",
+                                    health_pid.map_or_else(|| "no PID".to_owned(), |pid| pid.to_string())
+                                ),
+                                None => format!("the supervisor has no verified running worker on port {port}"),
+                            };
+                            last_health = None;
+                            identity_error = Some(detail);
+                            if installed_worker.is_some() {
+                                break 'startup;
+                            }
+                            break;
+                        }
+                    }
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break 'startup;
+                    }
+                    identity_error = None;
+                    let ready = ready_runtime_storage(&health).is_some();
+                    last_health = Some((scheme, health));
+                    if ready {
+                        break 'startup;
+                    }
                     break;
                 }
                 Ok((status, _)) => {
@@ -705,14 +678,17 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
                 }
             }
         }
-        if matched_scheme.is_some() || Instant::now() >= deadline {
+        let Some(deadline) = deadline else {
+            break;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(remaining.min(Duration::from_millis(250)));
     }
 
-    let Some(scheme) = matched_scheme else {
+    let Some((scheme, health)) = last_health else {
         let targets = schemes
             .iter()
             .map(|s| format!("{s}://127.0.0.1:{port}/api/health"))
@@ -723,7 +699,9 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         } else {
             String::new()
         };
-        let msg = format!("server not answering {targets}{wait_suffix}");
+        let msg = identity_error
+            .clone()
+            .unwrap_or_else(|| format!("server not answering {targets}{wait_suffix}"));
         errors.push(msg.clone());
         if args.json {
             println!(
@@ -733,7 +711,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
                     "port": port,
                     "reachable": false,
                     "healthy": false,
-                    "error": last_error,
+                    "error": identity_error.unwrap_or(last_error),
                     "errors": errors,
                     "warnings": warnings,
                 }))
@@ -741,13 +719,12 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         } else {
             println!("Runtime Probe — server on port {port}");
             println!("  [FAIL] {msg}");
-            println!("  RESULT: server unreachable");
+            println!("  RESULT: runtime probe failed");
         }
         return 1;
     };
 
     let base = format!("{scheme}://127.0.0.1:{port}");
-    let health = health_payload.unwrap_or_else(|| json!({}));
     let version = health.get("version").and_then(Value::as_str).unwrap_or("?");
     let boot_short: String = health
         .get("bootId")
@@ -761,9 +738,9 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
 
     // 2. Storage authority snapshot (strict contract: storage.ready == true)
     let storage = health.get("storage").and_then(Value::as_object);
-    let storage_ok = storage.is_some_and(|s| s.get("ready") == Some(&Value::Bool(true)));
-    let storage_msg = if storage_ok {
-        let s = storage.unwrap();
+    let storage_ready = ready_runtime_storage(&health);
+    let storage_ok = storage_ready.is_some();
+    let storage_msg = if let Some(s) = storage_ready {
         let backend = s.get("backend").and_then(Value::as_str).unwrap_or("?");
         let pid = s
             .get("pid")
@@ -787,17 +764,16 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     };
 
     // 3. Index HTML check
-    let (index_ok, index_msg) = match fetch_index_html(scheme, port, probe_timeout) {
-        Some((200, body)) => {
-            let prefix_len = body.len().min(2000);
-            let head = String::from_utf8_lossy(&body[..prefix_len]).to_ascii_lowercase();
-            if head.contains("<html") {
-                (true, "index page serves HTML".to_owned())
-            } else {
-                let m = "index page did not serve HTML (status=200)".to_owned();
-                errors.push(m.clone());
-                (false, m)
-            }
+    let (index_ok, index_msg) = match fetch_page(scheme, port, "/", probe_timeout) {
+        Some((200, body)) if serves_html(&body) => (true, "index page serves HTML".to_owned()),
+        Some((401, _))
+            if fetch_page(scheme, port, "/login", probe_timeout)
+                .is_some_and(|(status, body)| status == 200 && serves_html(&body)) =>
+        {
+            (
+                true,
+                "private workspace sign-in page serves HTML".to_owned(),
+            )
         }
         Some((code, _)) => {
             let m = format!("index page did not serve HTML (status={code})");
@@ -817,7 +793,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         doctor::probe_healthz_endpoint("127.0.0.1", hz_port, "runtime-probe", probe_timeout);
 
     // 5. LLM credential presence
-    let has_key = has_llm_credential(&project, &worker_data_dir, &ambient, &dotenv);
+    let has_key = has_llm_credential(&worker_data_dir, &ambient, &dotenv);
     let key_msg = if has_key {
         "at least one LLM credential is configured".to_owned()
     } else {
@@ -827,8 +803,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     };
 
     // 6. Browser engine check (launches Chromium & measures Latin + CJK glyphs)
-    let (browser_ok, browser_msg, browser_bin) =
-        probe_browser_runtime(&project, args.python_override.as_deref(), &ambient);
+    let (browser_ok, browser_msg, browser_bin) = probe_browser_runtime(&ambient);
     if !browser_ok {
         if args.require_browser {
             errors.push(browser_msg.clone());
@@ -838,7 +813,21 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     }
 
     let lock = lockstatus::read_lock_status(&project, &worker_data_dir);
-    let lease = lockstatus::read_storage_lease_status(&storage_data_dir);
+    let lease = lockstatus::read_storage_lease_status(&worker_data_dir);
+    let worker_changed = installed_worker.filter(|worker| {
+        worker.process_start_time.is_some_and(|expected| {
+            tofu_manager::procfs::start_ticks(i64::from(worker.pid)) != Some(expected)
+        })
+    });
+    let worker_error = worker_changed.map(|worker| {
+        format!(
+            "the worker confirmed at startup changed during runtime verification (PID {})",
+            worker.pid
+        )
+    });
+    if let Some(error) = &worker_error {
+        errors.push(error.clone());
+    }
     let healthy = errors.is_empty();
 
     if args.json {
@@ -877,6 +866,9 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             "  [{}] {index_msg}",
             if index_ok { "OK]  " } else { "FAIL]" }
         );
+        if let Some(error) = worker_error {
+            println!("  [FAIL] {error}");
+        }
         println!("  [{}] {key_msg}", if has_key { "OK]  " } else { "WARN]" });
         println!(
             "  [{}] {browser_msg}",
@@ -1098,7 +1090,7 @@ fn check_frontend_esm_owners(project: &Path) -> (bool, Vec<String>, Vec<String>)
 }
 
 fn run_checkout_healthcheck(args: &HealthcheckArgs) -> i32 {
-    let project = fs::canonicalize(&args.project).unwrap_or_else(|_| args.project.clone());
+    let project = tofu_manager::win32::canonical_path(&args.project);
     let doc_opts = DoctorOptions {
         project: project.clone(),
         supervisor_host: args.supervisor_host.clone(),
@@ -1114,14 +1106,8 @@ fn run_checkout_healthcheck(args: &HealthcheckArgs) -> i32 {
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // 1. Storage authority (via tofu-sql-authority status & TofuDB/SQLite files, NO Python import)
+    // 1. Storage authority from live health and the selected data directory
     let storage_auth = &doc_report["storageAuthority"];
-    if let Some(err) = storage_auth["sqlAuthorityError"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    {
-        warnings.push(format!("tofu-sql-authority status warning: {err}"));
-    }
 
     // 2. HTML references
     let (html_ok, html_ref_count, html_broken) = check_index_html_refs(&project);
@@ -1248,6 +1234,16 @@ fn run_checkout_healthcheck(args: &HealthcheckArgs) -> i32 {
     }
 }
 
+/// Verify the worker confirmed by the source install's startup wait.
+pub(crate) fn check_installed_worker(project: &Path, worker: crate::ctl::ReadyWorker) -> i32 {
+    let args = HealthcheckArgs {
+        runtime: true,
+        wait_secs: Some(15.0),
+        ..default_healthcheck_args(project.to_path_buf())
+    };
+    run_runtime_mode(&args, Some(worker))
+}
+
 /// Entrypoint for `tofu healthcheck ...`.
 pub fn run(args: &[String]) -> i32 {
     let parsed = match parse_args(args) {
@@ -1259,7 +1255,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     if parsed.runtime {
-        run_runtime_mode(&parsed)
+        run_runtime_mode(&parsed, None)
     } else {
         run_checkout_healthcheck(&parsed)
     }
@@ -1283,5 +1279,130 @@ mod tests {
         let err = parse_args(&args).unwrap_err();
         assert_eq!(err.0, 2);
         assert!(err.1.contains("1 to 65535"));
+    }
+
+    fn browser_probe_root(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "tofu-healthcheck-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn fake_browser(root: &Path, script: &str) -> PathBuf {
+        let dir = root.join("chromium_headless_shell-9999/chrome-headless-shell-linux64");
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("chrome-headless-shell");
+        // Author the executable in a child so another test's concurrent fork
+        // cannot inherit a writer and leave the script temporarily unexecutable.
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s\n' '#!/bin/sh' "$2" > "$1" && chmod 755 "$1""#,
+                "write-browser-fixture",
+            ])
+            .arg(&bin)
+            .arg(script)
+            .status()
+            .expect("launch fixture writer");
+        assert!(status.success(), "fixture writer exited with {status}");
+        bin
+    }
+
+    fn browser_ambient(root: &Path) -> Env {
+        let mut env = Env::new();
+        env.insert(
+            "PLAYWRIGHT_BROWSERS_PATH".into(),
+            root.to_string_lossy().into_owned(),
+        );
+        env
+    }
+
+    #[test]
+    fn browser_probe_reads_native_glyph_metrics() {
+        let root = browser_probe_root("glyphs");
+        let bin = fake_browser(
+            &root,
+            "echo '<html><body><pre>tofu-probe:100.5,60,45</pre></body></html>'",
+        );
+        assert_eq!(
+            find_browser_binary(&browser_ambient(&root)),
+            Some(bin.clone())
+        );
+        let (ok, message, executable) = probe_browser_runtime(&browser_ambient(&root));
+        assert!(ok, "{message}");
+        assert!(message.contains("glyph width 100px"), "{message}");
+        assert_eq!(executable.as_deref(), Some(bin.to_string_lossy().as_ref()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browser_probe_distinguishes_missing_cjk_and_zero_fonts() {
+        let root = browser_probe_root("fonts");
+        fake_browser(&root, "echo '<pre>tofu-probe:100.5,60,60</pre>'");
+        let (ok, message, _) = probe_browser_runtime(&browser_ambient(&root));
+        assert!(!ok);
+        assert!(message.contains("Chinese"), "{message}");
+
+        let root = browser_probe_root("zero");
+        fake_browser(&root, "echo '<pre>tofu-probe:0,60,45</pre>'");
+        let (ok, message, _) = probe_browser_runtime(&browser_ambient(&root));
+        assert!(!ok);
+        assert!(message.contains("NO text"), "{message}");
+    }
+
+    #[test]
+    fn browser_probe_reports_launch_failure_and_absence() {
+        let root = browser_probe_root("failure");
+        fake_browser(&root, "echo 'boom' >&2; exit 1");
+        let (ok, message, _) = probe_browser_runtime(&browser_ambient(&root));
+        assert!(!ok);
+        assert!(message.contains("glyph probe failed"), "{message}");
+        assert!(message.contains("boom"), "{message}");
+
+        let (ok, message, executable) = probe_browser_runtime(&Env::new());
+        assert!(!ok);
+        assert!(message.contains("not found"), "{message}");
+        assert!(executable.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w28_browser_probe_drains_large_stdout_without_deadlock() {
+        let root = browser_probe_root("large-stdout");
+        fake_browser(
+            &root,
+            r#"dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\000' 'x'; dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\000' 'e' >&2; echo '<pre>tofu-probe:100.5,60,45</pre>'"#,
+        );
+        let started = Instant::now();
+        let (ok, message, _) = probe_browser_runtime(&browser_ambient(&root));
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&root);
+        assert!(ok, "probe failed after {elapsed:?}: {message}");
+        assert!(message.contains("glyph width 100px"), "{message}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "probe took too long ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    #[ignore = "certifies the Chromium installed on this host"]
+    fn installed_chromium_renders_glyphs_through_the_native_probe() {
+        let ambient = envpolicy::process_environment();
+        if find_browser_binary(&ambient).is_none() {
+            eprintln!("no Chromium installed; certification skipped");
+            return;
+        }
+        let (ok, message, executable) = probe_browser_runtime(&ambient);
+        assert!(ok, "{message}");
+        assert!(message.contains("glyph width"), "{message}");
+        assert!(executable.is_some());
+        eprintln!("{message} [{}]", executable.unwrap());
     }
 }

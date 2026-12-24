@@ -78,6 +78,8 @@ function _doneResultFromPending(p) {
   const depsFailed = !!(p.deps_changed && !p.deps_installed);
   return { ok: !depsFailed, changed: true, needs_restart: true,
            new_version: p.new_version || '', old_version: p.old_version || '',
+           new_commit: p.new_commit || '', old_commit: p.old_commit || '',
+           running_commit: p.running_commit || '',
            deps_changed: !!p.deps_changed, deps_installed: !!p.deps_installed,
            error: p.error || '', detail: p.detail || '' };
 }
@@ -124,6 +126,7 @@ async function openUpdateDialog() {
   const modal = document.getElementById('updateModal');
   if (!modal) return;
   if (_restartActive) return;
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   modal.classList.add('open');
   if (_updateBusy) {
     _ensureUpdateScaffold();
@@ -276,7 +279,8 @@ function _renderCheckError(failure) {
 
 /** current → latest version hero card. */
 function _updateHeroHtml(r) {
-  const upToDate = !r.update_available;
+  const upToDate = !r.update_available && !r.needs_restart
+    && !(r.code_pending && r.code_pending.pending === true);
   const cur = 'v' + escapeHtml(r.current || '?');
   const latest = r.latest ? 'v' + escapeHtml(r.latest) : '—';
   const arrow = '<span class="upd-arrow"><svg width="20" height="20" viewBox="0 0 24 24" ' +
@@ -290,6 +294,62 @@ function _updateHeroHtml(r) {
     '<div class="upd-ver latest"><span class="upd-ver-label">' + escapeHtml(t('update.latest')) +
     '</span><span class="upd-ver-num">' + latest + '</span></div>' +
   '</div>';
+}
+
+/* A source checkout can move by commits without changing VERSION. Show the
+ * exact revisions so "both sides say v0.19.4" is never mistaken for "nothing
+ * changed". */
+function _shortRevision(value) {
+  const text = String(value || '').trim();
+  return /^[0-9a-f]{7,64}$/i.test(text) ? text.slice(0, 12) : '';
+}
+
+function _revisionSummary(r) {
+  const behind = Number(r.behind_count) || 0;
+  const pending = r.code_pending && r.code_pending.pending === true;
+  const running = _shortRevision(r.running_commit)
+    || _shortRevision(r.code_pending && r.code_pending.loaded_head);
+  const latest = _shortRevision(r.latest_commit);
+  const checkout = _shortRevision(r.checkout_commit || r.current_commit)
+    || _shortRevision(r.code_pending && r.code_pending.current_head);
+  const rows = [];
+  if (behind > 0) rows.push(t('update.behindCommits', { n: behind }));
+  if (running && latest && running !== latest) {
+    rows.push(t('update.commitPair', { running: running, latest: latest }));
+  } else if (pending && running && checkout && running !== checkout) {
+    rows.push(t('update.commitPending', { running: running, checkout: checkout }));
+  }
+  if (pending && r.runtime_prepared) {
+    const prewarm = r.runtime_prepared.prewarm;
+    if (prewarm && prewarm.status === 'error') {
+      rows.push(t('update.prewarmFailed', {
+        error: String(prewarm.error || '').slice(0, 240),
+      }));
+    } else {
+      rows.push(t(r.runtime_prepared.ready
+        ? 'update.prewarmReady' : 'update.prewarmPending'));
+    }
+  }
+  return rows.length
+    ? '<p class="upd-hint">' + rows.map(escapeHtml).join('<br>') + '</p>'
+    : '';
+}
+
+function _restartActionHtml(r) {
+  // A prepared generation whose revision differs from the running commit is
+  // a generation switch (server+engine+storage together), not a plain
+  // process restart — name it so the click is never a surprise.
+  const prepared = r && r.runtime_prepared;
+  const pendingSwitch = !!(prepared && prepared.ready === true && prepared.revision
+    && r.running_commit && prepared.revision !== r.running_commit);
+  const label = pendingSwitch ? t('update.runtimeRestartBtn') : t('update.restartBtn');
+  const hint = pendingSwitch ? t('update.runtimeRestartHint') : t('update.restartHint');
+  return '<button class="upd-apply-btn" id="updateRestartBtn" data-tofu-action="restartServer()">' +
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/>' +
+    '<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>' +
+    escapeHtml(label) + '</button>' +
+    '<p class="upd-hint">' + escapeHtml(hint) + '</p>';
 }
 
 /** Pre-restart "local edits will go live" banner. The /update/check payload's
@@ -362,21 +422,31 @@ function _renderUpdateDialogBody(r) {
     return;
   }
 
+  const pendingCode = !!(r.needs_restart
+    || (r.code_pending && r.code_pending.pending === true));
+  const canApply = r.can_apply !== false;
   let actionHtml = '';
-  if (!r.update_available) {
+  if (!r.update_available && !pendingCode) {
     actionHtml = '<div class="upd-badge ok"><span class="upd-badge-icon">' +
       '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
       'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
       '<polyline points="20 6 9 17 4 12"/></svg></span><span>' +
       escapeHtml(t('update.upToDate').replace(/^✅\s*/, '')) + '</span></div>';
   } else if (r.dirty) {
-    // Genuine tracked-source edits block the pull. List a few, never auto-stash.
+    // Genuine tracked-source edits block the pull. Generated frontend output is
+    // already excluded by the backend. List a few, never auto-stash.
     const sample = (r.blocking || []).slice(0, 8).map(escapeHtml).join('<br>');
     actionHtml =
       '<div class="upd-badge warn"><span class="upd-badge-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span><span>' +
       escapeHtml(t('update.dirty')) + '</span></div>' +
       (sample ? '<pre class="upd-files">' + sample + '</pre>' : '');
-  } else {
+    if (pendingCode) actionHtml += _restartActionHtml(r);
+  } else if (r.update_available && !canApply) {
+    actionHtml =
+      '<div class="upd-badge warn"><span class="upd-badge-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span><span>' +
+      escapeHtml(t(r.diverged ? 'update.diverged' : 'update.applyBlocked')) + '</span></div>';
+    if (pendingCode) actionHtml += _restartActionHtml(r);
+  } else if (r.update_available) {
     // A non-git deployment (exported copy / zip) updates via a downloaded
     // release-tarball overlay rather than git pull. Note the method so the
     // user understands the one limitation (can't delete files removed upstream).
@@ -391,10 +461,15 @@ function _renderUpdateDialogBody(r) {
       'stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/>' +
       '<polyline points="7 10 12 15 17 10"/><path d="M5 21h14"/></svg>' +
       escapeHtml(t('update.applyBtn')) + '</button>';
+  } else if (pendingCode) {
+    actionHtml =
+      '<p class="upd-ready">' + escapeHtml(t('update.restartToLoad')) + '</p>' +
+      _restartActionHtml(r);
   }
 
   body.innerHTML =
     _updateHeroHtml(r) +
+    _revisionSummary(r) +
     '<div class="upd-action" id="updateActionArea">' + _restartFailureHtml(r) + _restartRecoveryHtml(r) + _codePendingHtml(r) + actionHtml + '</div>' +
     '<div id="updateLifecycleApprovals" style="display:none"></div>';
   _renderPendingLifecycleApprovals();
@@ -499,6 +574,10 @@ function _replayUpdateStageState() {
     const fr = _updateStageState[stage];
     if (fr) _applyStageFrame(fr);
   });
+}
+
+function reloadAfterFrontendUpdate() {
+  window.location.reload();
 }
 
 /** Kick off the update. The backend runs it in a background thread and
@@ -628,6 +707,30 @@ function _onUpdateDone(r) {
     return;
   }
 
+  // Fast-path UI-only delta update: static assets already flipped atomically
+  // in the active release slot, so reloading the browser applies it immediately
+  // without restarting the server process.
+  if (r.hot_reloaded && !r.needs_restart) {
+    _updateDoneResult = null;
+    if (area) {
+      area.innerHTML =
+        '<div class="upd-badge ok"><span class="upd-badge-icon">' +
+        '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+        'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
+        '<polyline points="20 6 9 17 4 12"/></svg></span><span>' +
+        escapeHtml(t('update.pulled').replace('%s', 'v' + (r.new_version || ''))) +
+        '</span></div>' +
+        '<button class="upd-apply-btn" id="updateReloadPageBtn" data-tofu-action="reloadAfterFrontendUpdate()">' +
+        escapeHtml(t('update.retry')) + '</button>';
+    }
+    if (!_updateModalOpen()) {
+      showToast('✅', t('update.bgDoneTitle').replace('%s', 'v' + (r.new_version || '')),
+        r.detail || t('update.bgDoneBody'), 15000,
+        { onClick: function () { reloadAfterFrontendUpdate(); } });
+    }
+    return;
+  }
+
   // Pulled new code — needs an explicit restart to take effect.
   _updateDoneResult = r;
   _renderUpdateDone(r);
@@ -646,8 +749,15 @@ function _renderUpdateDone(r) {
   const depsNote = (r.deps_changed && r.deps_installed)
     ? '<p class="upd-uptodate">' + escapeHtml(t('update.depsInstalled')) + '</p>'
     : '';
+  const oldCommit = _shortRevision(r.old_commit || r.running_commit);
+  const newCommit = _shortRevision(r.new_commit);
+  const commitNote = oldCommit && newCommit && oldCommit !== newCommit
+    ? '<p class="upd-hint">' + escapeHtml(
+      t('update.commitChanged', { old: oldCommit, new: newCommit })) + '</p>'
+    : '';
   area.innerHTML =
     '<p class="upd-ready">' + escapeHtml(t('update.pulled').replace('%s', 'v' + (r.new_version || ''))) + '</p>' +
+    commitNote +
     depsNote +
     '<button class="upd-apply-btn" id="updateRestartBtn" data-tofu-action="restartServer()">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
@@ -740,14 +850,14 @@ function _renderDepsFailed(b) {
 // only animates preparation/drain and never predicts a completed boot phase.
 var _RESTART_PREPARE_FLOOR = 3;
 var _RESTART_PREPARE_CAP = 12;
-// Drain band [_RESTART_PREPARE_CAP, _RESTART_DRAIN_CAP]: after the backend
-// accepts, the OLD process is still draining (Hypercorn graceful window +
-// Quart shutdown stack + sidecar stop + lifecycle-owner respawn). The bar
-// eases through this bounded band and says so ('shutdown') instead of
-// claiming boot phases that have not started yet. Once health exposes a new
-// boot, its completed predecessor phases determine progress up to 96%.
+// Drain band [_RESTART_PREPARE_CAP, first boot phase]: after the backend
+// accepts, the OLD process is still draining. The typed restart observation
+// owner eases through the first boot phase's measured band and stays labelled
+// 'shutdown'; it never claims a later boot phase that has not started. Once
+// health exposes a new boot, its completed predecessor phases determine
+// progress up to 96%. The fallback cap covers a booting snapshot with no
+// phase projection.
 var _RESTART_DRAIN_CAP = 20;
-var _RESTART_DRAIN_SOFT_S = 6;
 // Verification cadence. The old 2.5s blind wait + 1.5s poll + 0.75s success
 // pause added ~4s of pure dead time to every restart; the bootId check makes
 // an early/frequent probe safe (the OLD process answering is never mistaken
@@ -787,12 +897,8 @@ var _restartVisibilityHandler = null;
 // declares success when health returns a DIFFERENT bootId — so the OLD process
 // still answering during the drain window is never mistaken for a done restart.
 var _restartPreBootId = null;
-// The server's codeFingerprint.digest captured BEFORE the restart. After the
-// re-exec, the fresh process recomputes it from the source it actually loaded
-// (HEAD + uncommitted tracked edits). Comparing pre vs post lets us tell the
-// operator not just "a new process answered" (bootId) but whether that process
-// loaded DIFFERENT source — i.e. whether their edits are actually live. null
-// when the server can't produce one (non-git deploy) → degrade to bootId only.
+// Compare the runtime identity before and after replacement. A changed bootId
+// alone only proves that a new process is answering.
 var _restartPreFingerprint = null;
 // True from the moment a restart is kicked off until readiness or a latched
 // failure. Single source of truth that the dialog-render paths consult so they
@@ -800,6 +906,7 @@ var _restartPreFingerprint = null;
 // or the always-live footer "Restart now" button mid-restart). Distinct from
 // _restartDone, which starts false and so can't tell "not started" from "done".
 var _restartActive = false;
+var _restartCutover = false;
 
 function _restartSetControlsBusy(busy) {
   const restartNow = document.getElementById('updateRestartNowBtn');
@@ -819,6 +926,44 @@ function _restartSetControlsBusy(busy) {
 
 var _restartPreparationStop = null;
 var _restartPreparationSnapshot = null;
+var _restartOutcomeApprovalId = null;
+var _restartManagerProgress = null;
+var _restartManagerLastEventAt = 0;
+var _restartManagerLastUpdatedAt = 0;
+
+var _RESTART_PREPARATION_PHASES = new Set([
+  'checking', 'waiting', 'downloading', 'cached', 'compiling',
+  'retrying', 'validating', 'publishing', 'frontend', 'prepared', 'failed',
+]);
+
+function _restartApplyPreparationSnapshot(snapshot) {
+  if (_restartDone || !snapshot || typeof snapshot.phase !== 'string'
+      || !_RESTART_PREPARATION_PHASES.has(snapshot.phase)) return;
+  const elapsed = Number(snapshot.elapsedSeconds);
+  const elapsedLabel = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed.toFixed(1) + 's' : '?';
+  recordRestartDiagnostic(document.getElementById('updRestartCard'),
+    'preparation=' + snapshot.phase + ' elapsed=' + elapsedLabel);
+  if (snapshot.phase === 'prepared') {
+    _restartPreparationSnapshot = null;
+    if (!_restartCardSelectionActive()) {
+      const card = document.getElementById('updRestartCard');
+      const title = document.getElementById('updRestartTitle');
+      const sub = document.getElementById('updRestartSub');
+      if (card) card.classList.remove('is-preparing');
+      if (title) _setRestartText(title, t('update.restartTitle'));
+      if (sub) _setRestartText(sub, t('update.restartSub'));
+    }
+    return;
+  }
+  _restartPreparationSnapshot = snapshot;
+  const title = document.getElementById('updRestartTitle');
+  const sub = document.getElementById('updRestartSub');
+  if (!_restartCardSelectionActive()) {
+    if (title) _setRestartText(title, t('update.preparation.' + snapshot.phase));
+    if (sub) _setRestartText(sub, t('update.preparation.' +
+      (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint'));
+  }
+}
 
 function _restartObservePreparation(approvalId) {
   if (_restartPreparationStop) _restartPreparationStop();
@@ -827,14 +972,7 @@ function _restartObservePreparation(approvalId) {
     () => Api.update.getLifecycleApproval(approvalId, { timeout: 4000 }),
     (snapshot) => {
       if (_restartDone || _restartAcceptedAt > 0) return;
-      _restartPreparationSnapshot = snapshot;
-      recordRestartDiagnostic(document.getElementById('updRestartCard'),
-        'preparation=' + snapshot.phase + ' elapsed=' + snapshot.elapsedSeconds.toFixed(1) + 's');
-      const title = document.getElementById('updRestartTitle');
-      const sub = document.getElementById('updRestartSub');
-      if (title) title.textContent = t('update.preparation.' + snapshot.phase);
-      if (sub) sub.textContent = t('update.preparation.' +
-        (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint');
+      _restartApplyPreparationSnapshot(snapshot);
     },
   );
 }
@@ -884,6 +1022,25 @@ function _restartEndAvailabilityScope(backendReachable) {
   }
 }
 
+/** The old process accepted sends for the whole build/prepare window. Close
+ *  the gate only once the cutover removes it, so a long preparation is not
+ *  mistaken for downtime. */
+function _restartBeginCutover() {
+  if (_restartCutover) return;
+  _restartCutover = true;
+  try {
+    const restartScope = runtimeScope.BackendAvailabilityRestartScope;
+    if (restartScope && typeof restartScope.cutover === 'function') {
+      restartScope.cutover();
+    }
+  } catch (error) {
+    if (typeof debugLog === 'function') {
+      debugLog('[Update] could not close the send gate for cutover: ' +
+        (error && error.message), 'warning');
+    }
+  }
+}
+
 /** Render the one restart card used from the first click through reload. */
 function _renderRestartProgress() {
   const body = document.getElementById('updateModalBody');
@@ -906,6 +1063,24 @@ function _renderRestartProgress() {
     '</div>';
 }
 
+/** True while the operator is selecting text inside the live restart card. */
+function _restartCardSelectionActive() {
+  const card = document.getElementById('updRestartCard');
+  if (!card || typeof document.getSelection !== 'function') return false;
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+  for (let index = 0; index < selection.rangeCount; index++) {
+    const range = selection.getRangeAt(index);
+    if (card.contains(range.startContainer) || card.contains(range.endContainer)) return true;
+  }
+  return false;
+}
+
+/** Assign text only when it differs; identical writes still break selection. */
+function _setRestartText(element, text) {
+  if (element && element.textContent !== text) element.textContent = text;
+}
+
 function _paintRestartProgress(progress, totalElapsed) {
   const bounded = Math.min(96, Math.max(_restartLastPct, progress.pct));
   _restartLastPct = bounded;
@@ -913,8 +1088,12 @@ function _paintRestartProgress(progress, totalElapsed) {
   const pctEl = document.getElementById('updRestartPct');
   const phaseEl = document.getElementById('updRestartPhase');
   const bar = document.getElementById('updRestartBar');
+  // The frame loop repaints several times a second; replacing text under an
+  // active selection collapses it and makes the card impossible to copy. Skip
+  // only the text writes — the bar and its accessible value stay truthful.
+  const selectionActive = _restartCardSelectionActive();
   if (fill) fill.style.width = bounded.toFixed(1) + '%';
-  if (pctEl) pctEl.textContent = _restartAcceptedAt > 0 ? Math.round(bounded) + '%' : '—';
+  if (pctEl && !selectionActive) _setRestartText(pctEl, _restartAcceptedAt > 0 ? Math.round(bounded) + '%' : '—');
   if (bar) {
     if (_restartAcceptedAt > 0) bar.setAttribute('aria-valuenow', String(Math.round(bounded)));
     else {
@@ -923,15 +1102,18 @@ function _paintRestartProgress(progress, totalElapsed) {
         (_restartPreparationSnapshot ? _restartPreparationSnapshot.phase : 'checking')));
     }
   }
-  if (phaseEl) {
+  if (phaseEl && !selectionActive) {
     const observedPhase = _restartObservedBoot && _restartObservedBoot.currentPhase;
-    const label = _restartAcceptedAt === 0 && _restartPreparationSnapshot
+    const serverLabel = progress.label
+      || (observedPhase && observedPhase.key === progress.key ? observedPhase.label : '');
+    const preparingLive = !_restartManagerProgress && _restartBootingAt === 0 && _restartPreparationSnapshot
+      && _restartPreparationSnapshot.phase && _restartPreparationSnapshot.phase !== 'prepared';
+    const label = preparingLive
       ? t('update.preparation.' + _restartPreparationSnapshot.phase)
-      : restartPhaseLabel(progress.key,
-        observedPhase && observedPhase.key === progress.key ? observedPhase.label : '');
+      : restartPhaseLabel(progress.key, serverLabel, t);
     const secs = ' · ' + t('update.restartElapsed').replace(
       '%s', String(Math.round(totalElapsed)));
-    phaseEl.textContent = label + secs;
+    _setRestartText(phaseEl, label + secs);
   }
 }
 
@@ -940,14 +1122,15 @@ function _paintRestartProgress(progress, totalElapsed) {
  *  _RESTART_DRAIN_CAP asymptotically so a slow drain looks alive yet never
  *  borrows boot phases that have not started. */
 function _restartDrainProgress(elapsed) {
-  return _RESTART_PREPARE_CAP +
-    (_RESTART_DRAIN_CAP - _RESTART_PREPARE_CAP) *
-    (1 - Math.exp(-Math.max(0, elapsed) / _RESTART_DRAIN_SOFT_S));
+  return restartDrainProgress(_restartPreBootProfile, elapsed);
 }
 
 function _restartCurrentProgress(now) {
   if (_restartAcceptedAt === 0) {
-    return { pct: _RESTART_PREPARE_FLOOR, key: 'prepare' };
+    return {
+      pct: restartPreparationProgress(Math.max(0, now - _restartT0) / 1000),
+      key: 'prepare',
+    };
   }
   if (_restartObservedBoot) {
     const current = _restartObservedBoot.currentPhase;
@@ -968,6 +1151,10 @@ function _restartCurrentProgress(now) {
         _restartPreBootProfile, Math.max(0, now - _restartBootingAt) / 1000),
       key: 'bind',
     };
+  }
+  if (_restartManagerProgress) {
+    const staged = restartManagerStageProgress(_restartManagerProgress);
+    if (staged) return staged;
   }
   return {
     pct: _restartDrainProgress(Math.max(0, now - _restartAcceptedAt) / 1000),
@@ -991,6 +1178,7 @@ function _restartBeginExperience() {
   _restartAttemptGeneration += 1;
   _restartHealthProbeActive = false;
   _restartActive = true;
+  _restartCutover = false;
   _restartDone = false;
   _restartNotice = '';
   _restartUnreachableSince = 0;
@@ -1000,6 +1188,9 @@ function _restartBeginExperience() {
   _restartPhaseSince = 0;
   _restartT0 = Date.now();
   _restartPreparationSnapshot = null;
+  _restartManagerProgress = null;
+  _restartManagerLastEventAt = 0;
+  _restartManagerLastUpdatedAt = 0;
   _restartAcceptedAt = 0;
   _restartBootingAt = 0;
   _restartLastPct = _RESTART_PREPARE_FLOOR;
@@ -1007,6 +1198,7 @@ function _restartBeginExperience() {
   // preflight can take tens of seconds and owns the modal during that time.
   _updateCheckGeneration += 1;
   const modal = document.getElementById('updateModal');
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   if (modal) modal.classList.add('open');
   _renderRestartProgress();
   dockRestartProgress(document.getElementById('updRestartCard'), t('boot.details'));
@@ -1051,8 +1243,13 @@ function _restartMarkAccepted(reason) {
   // Probe almost immediately: bootId identity makes an early answer from the
   // OLD process harmless (it just keeps the drain band on screen), and the
   // first FAILED probe is what starts the truthful boot-phase timeline.
+  if (_restartPollStartTimer) {
+    clearTimeout(_restartPollStartTimer);
+    _restartPollStartTimer = null;
+  }
   _restartPollStartTimer = setTimeout(function () {
     _restartPollStartTimer = null;
+    if (_restartPoll) clearInterval(_restartPoll);
     _restartPoll = setInterval(_restartCheckHealth, _RESTART_HEALTH_POLL_MS);
     _restartCheckHealth();
   }, _RESTART_FIRST_PROBE_DELAY_MS);
@@ -1134,6 +1331,7 @@ function _restartCancelPreparation() {
   _restartEndAvailabilityScope(true);
   _restartSetControlsBusy(false);
   document.getElementById('restart-progress-dock')?.remove();
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   if (_updateDoneResult) {
     _ensureUpdateScaffold();
     _renderDoneCard(_updateDoneResult);
@@ -1142,6 +1340,8 @@ function _restartCancelPreparation() {
   } else {
     _runUpdateCheck();
   }
+  const modal = document.getElementById('updateModal');
+  if (modal) modal.classList.add('open');
 }
 
 /** Snap to readiness and offer reload without discarding drafts. */
@@ -1151,6 +1351,8 @@ function _restartSucceed(version, info) {
   _restartActive = false;
   _restartStopTimers();
   _restartEndAvailabilityScope(true);
+  // Refresh live data even if the restart card is no longer mounted.
+  window.dispatchEvent(new Event('tofu:boot-ready'));
   _restartSetControlsBusy(false);
   const title = document.getElementById('updRestartTitle');
   const sub = document.getElementById('updRestartSub');
@@ -1181,15 +1383,30 @@ function _restartSucceed(version, info) {
   // checkout, or the diff was reverted). 'changed' confirms edits are live.
   const verdict = _restartCodeVerdict(info);
   if (verdict === 'unchanged') {
-    showToast('⚠️', t('update.codeUnchangedTitle'), t('update.codeUnchangedHint'), 8000);
-    if (typeof debugLog === 'function') debugLog('[Update] restart: new process but source unchanged (edits not applied?)', 'warning');
+    const hint = info.codeFingerprint.kind === 'executable' ? '' : t('update.codeUnchangedHint');
+    showToast('⚠️', t('update.codeUnchangedTitle'), hint, 8000);
+    if (typeof debugLog === 'function') debugLog('[Update] restart: new process with the same runtime fingerprint', 'warning');
   } else if (verdict === 'changed') {
-    if (typeof debugLog === 'function') debugLog('[Update] restart: new source loaded (edits are live)', 'success');
+    if (typeof debugLog === 'function') debugLog('[Update] restart: runtime fingerprint changed', 'success');
   }
   // A user may have drafted or attached content during recovery. Applying
   // the new browser bundle is explicit so readiness never destroys that work.
-  recordRestartDiagnostic(document.getElementById('updRestartCard'), 'ready');
-  offerRestartReload(document.getElementById('updRestartCard'), t('boot.reload'), t('boot.dismiss'));
+  recordRestartDiagnostic(card, 'ready');
+  offerRestartReload(card, t('boot.reload'), t('boot.dismiss'));
+  // A main-bundle change needs a navigation. The typed owner allows it only
+  // when the composer owns no draft/attachment and the tab is visible; a
+  // beforeunload guard from any editor still blocks it and leaves the reload
+  // button above in place.
+  try {
+    if (typeof window.__tofuRestartBundleReload === 'function') {
+      const autoReloaded = window.__tofuRestartBundleReload(info && info.bootId);
+      if (autoReloaded) {
+        debugLog('[Update] restart verified; applying the new bundle in place', 'info');
+      }
+    }
+  } catch (error) {
+    console.warn('[Update] automatic bundle reload failed:', error);
+  }
 }
 
 /** Warn without giving up observation or permitting a duplicate restart. */
@@ -1199,7 +1416,7 @@ function _restartShowNotice(notice) {
   const unreachable = notice === 'unreachable';
   const text = t(unreachable ? 'update.restartUnreachable' : 'update.restartTimeout');
   const sub = document.getElementById('updRestartSub');
-  if (sub) sub.textContent = text;
+  if (sub && !_restartCardSelectionActive()) _setRestartText(sub, text);
   showToast(unreachable ? '⚠️' : '⏳', text, '', unreachable ? 12000 : 6000);
 }
 
@@ -1225,6 +1442,7 @@ async function restartServer(opts) {
   // poll loop or reset the progress timeline.
   if (_restartActive) return;
   _restartBeginExperience();
+  _restartOutcomeApprovalId = null;
 
   // Human-approval gate (): a restart POST without an
   // approvalId only REGISTERS a pending request (202). The human's click on
@@ -1244,6 +1462,7 @@ async function restartServer(opts) {
     if (_approvalId) payload.approvalId = _approvalId;
     if (_approvalId) {
       _sentExecutableRequest = true;
+      _restartOutcomeApprovalId = _approvalId;
       _restartObservePreparation(_approvalId);
     }
     const r = await Api.update.restart(payload, { timeout: _RESTART_PREPARE_TIMEOUT_MS });
@@ -1251,6 +1470,12 @@ async function restartServer(opts) {
       _approvalId = r.pendingApproval.id;
       await Api.update.decideLifecycleApproval(_approvalId, true);
       return _requestRestart(forceFlag);
+    }
+    if (r && typeof r.previousBootId === 'string' && r.previousBootId) {
+      _restartPreBootId = r.previousBootId;
+    }
+    if (!r || (r.restartAccepted !== true && r.restarting !== true && r.acknowledgementUnknown !== true)) {
+      throw { status: 502, message: t('update.errUnknown') };
     }
     return r;
   }
@@ -1266,24 +1491,25 @@ async function restartServer(opts) {
   try {
     const pre = await Api.health.info({ timeout: 4000 });
     if (pre && pre.bootProfile) _restartPreBootProfile = pre.bootProfile;
-    if (pre && pre.boot && pre.boot.status !== 'ready') {
+    const current = projectRestartHealth(pre, null);
+    if (current.kind === 'booting' || current.kind === 'failed') {
       _restartPreBootId = null;
-      if (pre.boot.status === 'failed') {
+      if (current.kind === 'failed') {
         try {
           await Api.health.retryBoot({ timeout: 4000 });
         } catch (error) {
-          _restartFailBoot({ ...pre.boot, error: _restartErrorMessage(error).detail });
+          _restartFailBoot({ ...current.boot, error: _restartErrorMessage(error).detail });
           return;
         }
       }
-      _restartObservedBoot = pre.boot;
+      _restartObservedBoot = current.boot;
       _restartMarkAccepted('observing-current-boot');
       await _restartCheckHealth();
       return;
     }
     if (pre && pre.bootId) _restartPreBootId = pre.bootId;
     if (pre && pre.codeFingerprint && pre.codeFingerprint.digest) {
-      _restartPreFingerprint = pre.codeFingerprint.digest;
+      _restartPreFingerprint = pre.codeFingerprint;
     }
   } catch (e) {
     _restartPreBootId = null;
@@ -1298,8 +1524,8 @@ async function restartServer(opts) {
   // retry WITH force. This replaces the old blind generic pre-flight confirm
   // (so there is no double-confirm) and never silently kills sibling tasks.
   try {
-    await _requestRestart(false);
-    _restartMarkAccepted('acknowledged');
+    const receipt = await _requestRestart(false);
+    _restartMarkAccepted(receipt.acknowledgementUnknown ? 'acknowledgement-lost' : 'acknowledged');
     return;
   } catch (e) {
     if (e && e.status === 409 && e.body && e.body.needsForce) {
@@ -1316,8 +1542,9 @@ async function restartServer(opts) {
         _restartCancelPreparation();
         return;
       }
+      let receipt;
       try {
-        await _requestRestart(true);
+        receipt = await _requestRestart(true);
       } catch (e2) {
         if (e2 && Number(e2.status) > 0) {
           if (typeof debugLog === 'function') debugLog('[Update] forced restart refused: HTTP ' + e2.status + ' ' + (e2 && e2.message), 'warning');
@@ -1332,7 +1559,7 @@ async function restartServer(opts) {
         _restartMarkAccepted('acknowledgement-lost');
         return;
       }
-      _restartMarkAccepted('forced-acknowledged');
+      _restartMarkAccepted(receipt.acknowledgementUnknown ? 'acknowledgement-lost' : 'forced-acknowledged');
       return;
     }
     if (e && e.status === 503 && e.body
@@ -1480,6 +1707,69 @@ async function _lcDecide(btn, approved) {
   }
 }
 
+/** Clear a transient wait notice once live backend status resumes. */
+function _restartClearNotice(fallbackSub) {
+  if (!_restartNotice) return;
+  _restartNotice = '';
+  if (fallbackSub) {
+    const sub = document.getElementById('updRestartSub');
+    if (sub && !_restartCardSelectionActive()) _setRestartText(sub, fallbackSub);
+  }
+}
+
+/** Relay live `tofu-manager` restart stage/detail onto the restart card and
+ *  diagnostic log. Returns true when a terminal refusal/cancellation ended the
+ *  observation. */
+function _restartApplyManagerProgress(record) {
+  const card = document.getElementById('updRestartCard');
+  const progress = parseRestartManagerProgress(record);
+  if (!progress) return false;
+  if (Array.isArray(progress.recentEvents)) {
+    for (let i = 0; i < progress.recentEvents.length; i++) {
+      const ev = progress.recentEvents[i];
+      const at = Number(ev.at) || 0;
+      if (at > 0 && at < _restartManagerLastEventAt) continue;
+      if (at > _restartManagerLastEventAt) _restartManagerLastEventAt = at;
+      const line = [ev.stage, ev.detail || ev.label].filter(Boolean).join(' · ');
+      if (line) recordRestartDiagnostic(card, line);
+    }
+  }
+  const stagePrefix = progress.stageIndex && progress.stageTotal
+    ? '[' + progress.stageIndex + '/' + progress.stageTotal + '] '
+    : '';
+  const summaryLine = [
+    stagePrefix + progress.stage,
+    progress.detail || progress.stageLabel || '',
+  ].filter(Boolean).join(' · ');
+  if (summaryLine) recordRestartDiagnostic(card, summaryLine);
+  if (!progress.superseded && (progress.outcome === 'refused' || progress.outcome === 'cancelled')) {
+    const failureText = progress.message || record.restartFailure || progress.detail || t('update.errUnknown');
+    _restartFailBeforeStart({ message: failureText }, true);
+    return true;
+  }
+  _restartManagerProgress = progress;
+  if (record.preparation && typeof record.preparation === 'object') {
+    _restartPreparationSnapshot = record.preparation;
+  }
+  const updatedAt = Number(progress.updatedAt) || 0;
+  if (updatedAt > _restartManagerLastUpdatedAt) {
+    _restartManagerLastUpdatedAt = updatedAt;
+    if (_restartNotice === 'unreachable') _restartNotice = '';
+  }
+  const sub = document.getElementById('updRestartSub');
+  if (sub && !_restartCardSelectionActive()) {
+    const localizedStage = restartPhaseLabel(progress.stage, progress.stageLabel, t);
+    const liveDetail = progress.detail && progress.detail !== progress.stageLabel
+      ? progress.detail
+      : '';
+    const liveLine = liveDetail
+      ? (stagePrefix + localizedStage + ' — ' + liveDetail)
+      : (stagePrefix + localizedStage);
+    _setRestartText(sub, liveLine || t('update.restartSub'));
+  }
+  return false;
+}
+
 /** One bounded health probe. Replacement identity and boot readiness decide
  * completion; elapsed time only warns. Older health endpoints retain their
  * identity-only fallback. A boot adopted before POST intentionally has no
@@ -1491,15 +1781,44 @@ async function _restartCheckHealth() {
   const attemptGeneration = _restartAttemptGeneration;
   _restartHealthProbeActive = true;
   let info = null;
+  let transportAnswered = false;
   try {
-    info = await Api.health.info({ timeout: 4000 });
+    info = await Api.health.info({ timeout: 4000, onError: 'throw' });
+    transportAnswered = !!(info && typeof info === 'object');
+    if (_restartOutcomeApprovalId && info && (!_restartPreBootId || info.bootId === _restartPreBootId)) {
+      let status;
+      try {
+        status = await Api.update.getLifecycleApproval(_restartOutcomeApprovalId, { timeout: 4000 });
+      } catch (_e) { /* The worker can disappear while the restart is in flight. */ }
+      if (attemptGeneration === _restartAttemptGeneration && !_restartDone && status && status.record) {
+        if (!_restartPreBootId && typeof status.record.previousBootId === 'string') {
+          _restartPreBootId = status.record.previousBootId;
+        }
+        if (_restartApplyManagerProgress(status.record)) {
+          return;
+        }
+        if (status.record.restartFailure) {
+          _restartFailBeforeStart({ message: status.record.restartFailure }, true);
+          return;
+        }
+        if (status.record.preparation && typeof status.record.preparation.phase === 'string') {
+          _restartApplyPreparationSnapshot(status.record.preparation);
+        }
+      }
+    }
   } catch (e) {
     // A boot-gated 503 still carries the live phase projection in its body;
     // keep it so the card advances instead of freezing at the bind band.
     const boot = e && e.body && e.body.boot;
-    info = boot && typeof boot === 'object'
-      ? { ok: true, bootId: _restartPreBootId, boot: boot }
-      : null;
+    if (boot && typeof boot === 'object') {
+      transportAnswered = true;
+      const bodyBootId = e && e.body && typeof e.body.bootId === 'string' && e.body.bootId
+        ? e.body.bootId
+        : 'booting-503';
+      info = { ok: true, bootId: bodyBootId, boot: boot };
+    } else {
+      info = null;
+    }
   } finally {
     if (attemptGeneration === _restartAttemptGeneration) {
       _restartHealthProbeActive = false;
@@ -1507,7 +1826,10 @@ async function _restartCheckHealth() {
   }
   if (_restartDone || attemptGeneration !== _restartAttemptGeneration) return;
   const verdict = projectRestartHealth(info, _restartPreBootId);
-  if (verdict.kind === 'ready') {
+  if (verdict.kind === 'unavailable' || verdict.kind === 'booting') {
+    _restartBeginCutover();
+  }
+  if (verdict.kind === 'ready' && (!_restartOutcomeApprovalId || _restartPreBootId)) {
     _restartSucceed(info.version || '', info);
     return;
   }
@@ -1515,34 +1837,75 @@ async function _restartCheckHealth() {
     _restartFailBoot(verdict.boot);
     return;
   }
+  const card = document.getElementById('updRestartCard');
   if (verdict.kind === 'booting') {
+    if (_restartNotice === 'unreachable') _restartClearNotice('');
     _restartObservedBoot = verdict.boot;
     if (verdict.boot.bootProfile) _restartPreBootProfile = verdict.boot.bootProfile;
-    recordRestartDiagnostic(document.getElementById('updRestartCard'), verdict.boot);
+    recordRestartDiagnostic(card, verdict.boot);
     if (!_restartBootingAt) _restartBootingAt = Date.now();
-  } else if (verdict.kind === 'unavailable' && !_restartBootingAt) {
-    _restartBootingAt = Date.now();
+    const sub = document.getElementById('updRestartSub');
+    if (sub && !_restartCardSelectionActive()) {
+      const bootPhase = verdict.boot.currentPhase;
+      const bootLabel = bootPhase
+        ? restartPhaseLabel(bootPhase.key, bootPhase.label, t)
+        : '';
+      const bootErr = verdict.boot.error || '';
+      const detail = bootErr && bootLabel && bootErr !== bootLabel
+        ? (bootLabel + ' — ' + bootErr)
+        : (bootErr || bootLabel);
+      if (detail) _setRestartText(sub, detail);
+    }
+  } else if (verdict.kind === 'unavailable') {
+    if (_restartPreparationSnapshot) {
+      _restartPreparationSnapshot = null;
+      if (!_restartCardSelectionActive()) {
+        const title = document.getElementById('updRestartTitle');
+        const sub = document.getElementById('updRestartSub');
+        if (title) _setRestartText(title, t('update.restartTitle'));
+        if (sub) _setRestartText(sub, t('update.restartSub'));
+      }
+    }
+    if (!transportAnswered) {
+      if (!_restartBootingAt) {
+        _restartBootingAt = Date.now();
+        recordRestartDiagnostic(card, 'old process stopped · waiting for replacement server to listen');
+      }
+    } else {
+      // The new server answered HTTP 200 but readiness evidence (e.g. storage)
+      // is not yet affirmative; surface the real backend detail instead of
+      // mislabeling an answering server as unreachable.
+      if (!_restartBootingAt) _restartBootingAt = Date.now();
+      const storageErr = info && info.storage && typeof info.storage.last_error === 'string'
+        ? info.storage.last_error
+        : '';
+      const diag = storageErr ? ('storage waiting · ' + storageErr) : 'server answered · waiting for readiness';
+      recordRestartDiagnostic(card, diag);
+      const sub = document.getElementById('updRestartSub');
+      if (sub && !_restartCardSelectionActive() && storageErr) {
+        _setRestartText(sub, restartPhaseLabel('storage_recovery', '', t) + ' — ' + storageErr);
+      }
+    }
   }
   const now = Date.now();
-  if (verdict.kind !== 'unavailable') _restartUnreachableSince = 0;
-  else if (!_restartUnreachableSince) _restartUnreachableSince = now;
-  _restartShowNotice(restartWaitNotice(
+  if (transportAnswered) {
+    _restartUnreachableSince = 0;
+  } else if (!_restartUnreachableSince) {
+    _restartUnreachableSince = now;
+  }
+  const notice = restartWaitNotice(
     (now - waitingSince) / 1000,
     _restartUnreachableSince ? (now - _restartUnreachableSince) / 1000 : 0,
-    _RESTART_SLOW_AFTER_S));
+    _RESTART_SLOW_AFTER_S);
+  if (notice) _restartShowNotice(notice);
+  else if (_restartNotice === 'unreachable') _restartClearNotice('');
 }
 
-/** Classify whether the restarted process loaded DIFFERENT source than the
- *  pre-restart one, using the code fingerprint. Returns:
- *    'changed'   — post digest differs from pre → the operator's edits are live
- *    'unchanged' — identical digest → a new process, but same source as before
- *    null        — indeterminate (no pre/post digest; non-git deploy or old build)
- *  Only a confident 'changed'/'unchanged' is surfaced; null stays silent so we
- *  never make a claim the fingerprint can't support. */
+/** Compare fingerprints produced by the same runtime identity scheme. */
 function _restartCodeVerdict(info) {
-  const post = info && info.codeFingerprint && info.codeFingerprint.digest;
-  if (!_restartPreFingerprint || !post) return null;
-  return (post === _restartPreFingerprint) ? 'unchanged' : 'changed';
+  const post = info && info.codeFingerprint;
+  if (!_restartPreFingerprint || !post || !post.digest || post.kind !== _restartPreFingerprint.kind) return null;
+  return (post.digest === _restartPreFingerprint.digest) ? 'unchanged' : 'changed';
 }
 
 function closeUpdateModal() {

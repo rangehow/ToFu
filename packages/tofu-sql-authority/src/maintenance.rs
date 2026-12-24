@@ -1,10 +1,9 @@
 //! Offline and single-shot SQLite maintenance CLI commands
-//! (`lib/storage_authority_sql/cli.py`), reusing the Rust authority's
+//! (`packages/tofu-sql-authority/src`), reusing the Rust authority's
 //! `ProjectLease`, `Backend`, `backup`, `fastpath`, and `mount` owners.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -464,273 +463,107 @@ pub fn restore(project_root: &Path, requested_backup: &Path) -> Result<Value, St
     fs::copy(&backup_path, &candidate).map_err(io_err)?;
     map_op(backup::sync_file(&candidate), false)?;
 
-    let mut moved_current = false;
-    let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let install = (|| -> Result<(), StorageError> {
-        if sqlite_path.exists() {
-            fs::rename(&sqlite_path, &previous).map_err(io_err)?;
-            moved_current = true;
+    let state = match restore_install(&candidate, &sqlite_path, &previous, &data_dir, &backups, &mut |path| {
+        backup::sync_file(path)
+    }) {
+        Ok(state) => state,
+        Err(error) => {
+            lease.release();
+            return Err(error);
         }
-        for suffix in ["-wal", "-shm"] {
-            let active = appended(&sqlite_path, suffix);
-            let archived = appended(&previous, suffix);
-            if active.exists() {
-                fs::rename(&active, &archived).map_err(io_err)?;
-                moved_sidecars.push((active, archived));
-            }
-        }
-        fs::rename(&candidate, &sqlite_path).map_err(io_err)?;
-        map_op(backup::sync_file(&sqlite_path), false)?;
-        map_op(backup::sync_directory(&data_dir), false)?;
-        map_op(backup::sync_directory(&backups), false)?;
-        Ok(())
-    })();
-
-    if let Err(error) = install {
-        let _ = fs::remove_file(&candidate);
-        if moved_current && previous.exists() && !sqlite_path.exists() {
-            let _ = fs::rename(&previous, &sqlite_path);
-        }
-        for (active, archived) in &moved_sidecars {
-            if archived.exists() && !active.exists() {
-                let _ = fs::rename(archived, active);
-            }
-        }
-        lease.release();
-        return Err(error);
-    }
+    };
 
     lease.release();
     Ok(json!({
         "ok": true,
         "restored": relative_to_root(&backup_path, &project_root)?,
-        "previous": if moved_current { Some(relative_to_root(&previous, &project_root)?) } else { None },
+        "previous": if state.moved_current { Some(relative_to_root(&previous, &project_root)?) } else { None },
     }))
 }
 
-/// `storagectl retire-fastpath --confirm` for SQLite.
-pub fn retire_fastpath(project_root: &Path) -> Result<Value, StorageError> {
-    let (project_root, data_dir) = prepare_project_root(project_root)?;
-    let mut lease = ProjectLease::acquire_with_owner(&data_dir, None, "offline_maintenance", "Fastpath retirement")?;
+#[derive(Default)]
+struct RestoreInstallState {
+    moved_current: bool,
+    installed: bool,
+    moved_sidecars: Vec<(PathBuf, PathBuf)>,
+}
 
-    let shadow_dir = data_dir.join(fastpath::SHADOW_DIRNAME);
-    let Some(manifest) = map_op(fastpath::read_shadow_manifest(&shadow_dir), false)? else {
-        lease.release();
-        return Err(StorageError::new("database_unavailable", "no fastpath durable shadow exists to retire"));
-    };
-    let shadow_meta = fs::symlink_metadata(&shadow_dir).map_err(io_err)?;
-    if shadow_meta.file_type().is_symlink() || !shadow_meta.file_type().is_dir() {
-        lease.release();
-        return Err(StorageError::new("database_integrity", "fastpath shadow must be a real project directory"));
+fn install_restore_candidate(
+    state: &mut RestoreInstallState,
+    candidate: &Path,
+    sqlite_path: &Path,
+    previous: &Path,
+    data_dir: &Path,
+    backups: &Path,
+    sync_installed: &mut dyn FnMut(&Path) -> OpResult<()>,
+) -> Result<(), StorageError> {
+    if sqlite_path.exists() {
+        fs::rename(sqlite_path, previous).map_err(io_err)?;
+        state.moved_current = true;
     }
-    let (snapshot, shadow_wal) = map_op(fastpath::shadow_paths(&shadow_dir, &manifest), false)?;
-    if !snapshot.is_file() {
-        lease.release();
-        return Err(StorageError::new("database_integrity", "fastpath shadow snapshot is missing"));
-    }
-    let matching_fronts = map_op(fastpath::matching_local_fronts(&data_dir), false)?;
-    if matching_fronts.len() > 1 {
-        let choices = matching_fronts.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
-        lease.release();
-        return Err(StorageError::new(
-            "database_conflict",
-            format!("multiple verified fastpath fronts exist; refusing to choose: {choices}"),
-        ));
-    }
-    let (source_database, source_wal, source_kind) = if let Some(front) = matching_fronts.first() {
-        (front.clone(), appended(front, "-wal"), "verified_local_front")
-    } else {
-        (snapshot, shadow_wal, "durable_shadow")
-    };
-
-    let (stamp, _) = backup::timestamps();
-    let sqlite_path = data_dir.join("tofu.db");
-    let candidate = data_dir.join(format!(".tofu-fastpath-retire-{stamp}.new"));
-    let backups = data_dir.join("backups");
-    fs::create_dir_all(&backups).map_err(io_err)?;
-    let previous = backups.join(format!("pre-fastpath-retire-{stamp}.sqlite3"));
-    let retired_shadow = backups.join(format!("fastpath-shadow-retired-{stamp}"));
-    let restore_temporary = appended(&candidate, ".restore-tmp");
-
-    let owned_paths = [
-        candidate.clone(),
-        appended(&candidate, "-wal"),
-        appended(&candidate, "-shm"),
-        restore_temporary.clone(),
-        appended(&restore_temporary, "-wal"),
-        previous.clone(),
-        appended(&previous, "-wal"),
-        appended(&previous, "-shm"),
-        retired_shadow.clone(),
-    ];
-    let collisions: Vec<String> = owned_paths
-        .iter()
-        .filter(|path| path.exists())
-        .filter_map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .collect();
-    if !collisions.is_empty() {
-        lease.release();
-        return Err(StorageError::new(
-            "database_conflict",
-            format!("fastpath retirement artifact collision: {}", collisions.join(", ")),
-        ));
-    }
-
-    let expected_uuid = manifest["authority_uuid"].as_str().unwrap_or("").to_owned();
-    let prepare_candidate = (|| -> Result<(), StorageError> {
-        map_op(fastpath::restore_from_shadow(&candidate, &source_database, &source_wal), false)?;
-        {
-            let connection = Connection::open(&candidate).map_err(|e| map_failure(Failure::Sqlite(e), false))?;
-            connection
-                .busy_timeout(Duration::from_millis(30_000))
-                .map_err(|e| map_failure(Failure::Sqlite(e), false))?;
-            let (busy, _log, _ckpt): (i64, i64, i64) = connection
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(|e| map_failure(Failure::Sqlite(e), false))?;
-            if busy != 0 {
-                return Err(StorageError::new("database_busy", "fastpath retirement WAL checkpoint was busy"));
-            }
-            let integrity: String = connection
-                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-                .map_err(|e| map_failure(Failure::Sqlite(e), false))?;
-            if integrity != "ok" {
-                return Err(StorageError::new(
-                    "database_integrity",
-                    format!("fastpath retirement candidate failed integrity_check: {integrity}"),
-                ));
-            }
-            if !expected_uuid.is_empty() {
-                let actual: Option<String> = connection
-                    .query_row("SELECT meta_value FROM storage_meta WHERE meta_key = ?", ["authority_uuid"], |r| {
-                        r.get(0)
-                    })
-                    .ok();
-                if actual.as_deref() != Some(expected_uuid.as_str()) {
-                    return Err(StorageError::new(
-                        "database_integrity",
-                        "fastpath retirement candidate authority UUID mismatch",
-                    ));
-                }
-            }
-            connection.close().map_err(|(_, e)| map_failure(Failure::Sqlite(e), false))?;
+    for suffix in ["-wal", "-shm"] {
+        let active = appended(sqlite_path, suffix);
+        let archived = appended(previous, suffix);
+        if active.exists() {
+            fs::rename(&active, &archived).map_err(io_err)?;
+            state.moved_sidecars.push((active, archived));
         }
+    }
+    fs::rename(candidate, sqlite_path).map_err(io_err)?;
+    state.installed = true;
+    map_op(sync_installed(sqlite_path), false)?;
+    map_op(backup::sync_directory(data_dir), false)?;
+    map_op(backup::sync_directory(backups), false)?;
+    Ok(())
+}
+
+fn rollback_restore_install(
+    state: &RestoreInstallState,
+    candidate: &Path,
+    sqlite_path: &Path,
+    previous: &Path,
+    data_dir: &Path,
+    backups: &Path,
+) {
+    if state.installed {
+        // The candidate is now the live DB: remove it (and any sidecars that
+        // could have been opened with it) before putting `previous` back.
+        let _ = fs::remove_file(sqlite_path);
         for suffix in ["-wal", "-shm"] {
-            let sidecar = appended(&candidate, suffix);
-            if sidecar.exists() {
-                let size = fs::metadata(&sidecar).map_err(io_err)?.len();
-                if size > 0 {
-                    let name = sidecar.file_name().unwrap_or_default().to_string_lossy();
-                    return Err(StorageError::new(
-                        "database_integrity",
-                        format!("fastpath retirement left non-empty {name}"),
-                    ));
-                }
-                let _ = fs::remove_file(&sidecar);
-            }
+            let _ = fs::remove_file(appended(sqlite_path, suffix));
         }
-        map_op(backup::sync_file(&candidate), false)?;
-        Ok(())
-    })();
+    }
+    let _ = fs::remove_file(candidate);
+    if state.moved_current && previous.exists() && !sqlite_path.exists() {
+        let _ = fs::rename(previous, sqlite_path);
+    }
+    // Restore old sidecars only after the database file itself is restored, so
+    // a failed restore never leaves a new database beside old WAL/SHM files.
+    for (active, archived) in &state.moved_sidecars {
+        if archived.exists() && !active.exists() {
+            let _ = fs::rename(archived, active);
+        }
+    }
+    let _ = backup::sync_directory(data_dir);
+    let _ = backup::sync_directory(backups);
+}
 
-    if let Err(error) = prepare_candidate {
-        for path in [
-            &candidate,
-            &appended(&candidate, "-wal"),
-            &appended(&candidate, "-shm"),
-            &restore_temporary,
-            &appended(&restore_temporary, "-wal"),
-        ] {
-            let _ = fs::remove_file(path);
-        }
-        lease.release();
+fn restore_install(
+    candidate: &Path,
+    sqlite_path: &Path,
+    previous: &Path,
+    data_dir: &Path,
+    backups: &Path,
+    sync_installed: &mut dyn FnMut(&Path) -> OpResult<()>,
+) -> Result<RestoreInstallState, StorageError> {
+    let mut state = RestoreInstallState::default();
+    if let Err(error) =
+        install_restore_candidate(&mut state, candidate, sqlite_path, previous, data_dir, backups, sync_installed)
+    {
+        rollback_restore_install(&state, candidate, sqlite_path, previous, data_dir, backups);
         return Err(error);
     }
-
-    let mut moved_previous = false;
-    let mut installed_candidate = false;
-    let mut moved_shadow = false;
-    let mut moved_classic_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let publish = (|| -> Result<(), StorageError> {
-        if sqlite_path.exists() {
-            fs::rename(&sqlite_path, &previous).map_err(io_err)?;
-            moved_previous = true;
-        }
-        for suffix in ["-wal", "-shm"] {
-            let stale = appended(&sqlite_path, suffix);
-            if stale.exists() {
-                let archived = appended(&previous, suffix);
-                fs::rename(&stale, &archived).map_err(io_err)?;
-                moved_classic_sidecars.push((stale, archived));
-            }
-        }
-        fs::rename(&candidate, &sqlite_path).map_err(io_err)?;
-        installed_candidate = true;
-        fs::rename(&shadow_dir, &retired_shadow).map_err(io_err)?;
-        moved_shadow = true;
-        map_op(backup::sync_file(&sqlite_path), false)?;
-        map_op(backup::sync_directory(&data_dir), false)?;
-        map_op(backup::sync_directory(&backups), false)?;
-        Ok(())
-    })();
-
-    if let Err(error) = publish {
-        if moved_shadow && retired_shadow.exists() && !shadow_dir.exists() {
-            let _ = fs::rename(&retired_shadow, &shadow_dir);
-        }
-        if installed_candidate && sqlite_path.exists() {
-            let _ = fs::rename(&sqlite_path, &candidate);
-        }
-        if moved_previous && previous.exists() && !sqlite_path.exists() {
-            let _ = fs::rename(&previous, &sqlite_path);
-        }
-        for (active, archived) in &moved_classic_sidecars {
-            if archived.exists() && !active.exists() {
-                let _ = fs::rename(archived, active);
-            }
-        }
-        let _ = backup::sync_directory(&data_dir);
-        let _ = backup::sync_directory(&backups);
-        lease.release();
-        return Err(error);
-    }
-
-    let mut reclaimed_private_bytes: u64 = 0;
-    let mut reclaimed_private_files: Vec<String> = Vec::new();
-    for private_name in [
-        format!("{}.rebase-tmp", fastpath::SNAPSHOT_NAME),
-        format!("{}.rebase-state.json", fastpath::SNAPSHOT_NAME),
-        format!("{}.rebase-state.json.new", fastpath::SNAPSHOT_NAME),
-    ] {
-        let private_path = retired_shadow.join(&private_name);
-        let meta = match fs::symlink_metadata(&private_path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_err(e)),
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        fs::remove_file(&private_path).map_err(io_err)?;
-        reclaimed_private_bytes += meta.len();
-        reclaimed_private_files.push(private_name);
-    }
-    if !reclaimed_private_files.is_empty() {
-        map_op(backup::sync_directory(&retired_shadow), false)?;
-    }
-
-    lease.release();
-    Ok(json!({
-        "ok": true,
-        "authority": relative_to_root(&sqlite_path, &project_root)?,
-        "authority_uuid": expected_uuid,
-        "generation": manifest["generation"],
-        "source": source_kind,
-        "previous": if moved_previous { Some(relative_to_root(&previous, &project_root)?) } else { None },
-        "retired_shadow": relative_to_root(&retired_shadow, &project_root)?,
-        "reclaimed_private_bytes": reclaimed_private_bytes,
-        "reclaimed_private_files": reclaimed_private_files,
-        "next_step": "set TOFU_STORAGE_FASTPATH=off before starting Tofu",
-    }))
+    Ok(state)
 }
 
 fn read_small_json_object(path: &Path) -> Option<Map<String, Value>> {
@@ -769,17 +602,17 @@ fn lease_is_live(data_dir: &Path, lease: &Map<String, Value>) -> bool {
     let Some(pid) = lease_pid(lease) else {
         return false;
     };
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+    if !crate::platform::pid_signalable_alive(pid) {
         return false;
     }
     let lock_path = data_dir.join(".storage-sidecar.lock");
     let Ok(handle) = File::open(&lock_path) else {
         return false;
     };
-    if unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if crate::platform::try_lock_exclusive(&handle).is_err() {
         return true;
     }
-    unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_UN) };
+    crate::platform::unlock_file(&handle);
     false
 }
 
@@ -938,57 +771,19 @@ pub fn resolve_readonly_sqlite_authority_info(data_dir: &Path) -> Result<Resolve
 }
 
 /// Fail-closed read-only SQLite authority discovery
-/// (`lib/storage_authority_sql/offline.py::resolve_readonly_sqlite_authority`).
+/// (`packages/tofu-sql-authority/src`).
 /// Never writes and never creates any directory or database file.
 pub fn resolve_readonly_sqlite_authority(data_dir: &Path) -> Result<PathBuf, StorageError> {
     resolve_readonly_sqlite_authority_info(data_dir).map(|resolved| resolved.path)
 }
 
-/// `storagectl handoff --target-host HOST [--force --reason TEXT]` for SQLite.
-pub fn handoff(project_root: &Path, target_host: &str, force: bool, reason: &str) -> Result<Value, StorageError> {
-    let (_project_root, data_dir) = prepare_project_root(project_root)?;
-    refuse_if_fastpath_shadowed(&data_dir, "handoff")?;
-    if force && reason.trim().is_empty() {
-        return Err(StorageError::new("database_protocol_error", "forced handoff requires an audit reason"));
-    }
-    let mut lease = ProjectLease::acquire_with_owner(&data_dir, None, "offline_maintenance", "Storage handoff")?;
-    let (_, iso_at) = backup::timestamps();
-    let record = json!({
-        "at": iso_at,
-        "from_host": hostname(),
-        "target_host": target_host,
-        "backend": "sqlite",
-        "forced": force,
-        "reason": if force { reason.trim() } else { "" },
-        "actor_pid": std::process::id(),
-    });
-    let audit = data_dir.join("storage-handoff-audit.jsonl");
-    let write_outcome = (|| -> Result<(), StorageError> {
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new().create(true).append(true).open(&audit).map_err(io_err)?;
-        let encoded = crate::json::dumps(&record);
-        file.write_all(&encoded).map_err(io_err)?;
-        file.write_all(b"\n").map_err(io_err)?;
-        file.flush().map_err(io_err)?;
-        file.sync_all().map_err(io_err)?;
-        Ok(())
-    })();
-    lease.release();
-    write_outcome?;
-    Ok(json!({
-        "ok": true,
-        "handoff": record,
-    }))
-}
-
-pub use crate::maintenance_cutover::cutover_check;
 pub use crate::maintenance_deep_clean::{
     analyze as deep_clean_analyze, offline_compact as deep_clean_offline, retire_rollback as deep_clean_retire_rollback,
 };
 pub use crate::maintenance_inspect::inspect_conversation;
 
 /// Read-only `integration.status` projection from the persisted SQLite
-/// authority (`lib/project_mod/offline_integration.py::readonly_status`).
+/// authority (`packages/tofu-project/src`).
 /// Never writes, never runs migrations, and never creates a database.
 pub fn integration_status(data_dir: &Path, user_id: i64, project_root: &str) -> Result<Value, StorageError> {
     if user_id < 1 {
@@ -1040,118 +835,47 @@ pub fn init_sqlite(db_path: &Path) -> Result<Value, StorageError> {
     }
 }
 
-fn settlement_counts(connection: &Connection) -> Result<Value, StorageError> {
-    let count = |sql: &str| -> Result<i64, StorageError> {
-        connection
-            .query_row(sql, [], |row| row.get::<_, i64>(0))
-            .map_err(|error| map_failure(Failure::Sqlite(error), false))
-    };
-    Ok(json!({
-        "runningAttempts": count(
-            "SELECT COUNT(*) FROM storage_generation_attempts WHERE status IN ('pending','running')"
-        )?,
-        "runningConversationAttempts": count(
-            "SELECT COUNT(*) FROM storage_generation_attempts \
-             WHERE status IN ('pending','running') \
-             AND COALESCE(task_id,'') LIKE 'conversation-attempt:%'"
-        )?,
-        "runningTurns": count(
-            "SELECT COUNT(*) FROM storage_conversation_turns WHERE status IN ('pending','running')"
-        )?,
-        "projectionCheckpoints": count(
-            "SELECT COUNT(*) FROM storage_turn_projection_checkpoints"
-        )?,
-    }))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Settle in-flight Turns in a stopped SQLite authority before offline Tofu-DB
-/// import (`lib/storage/tofudb_migration/source_settlement.py`).
-pub fn settle_source(db_path: &Path, execute: bool, max_rows: i64) -> Result<Value, StorageError> {
-    if !db_path.is_absolute() {
-        return Err(StorageError::new("database_invalid_payload", "--db requires an absolute path"));
+    #[test]
+    fn restore_install_rolls_back_new_database_and_restores_old_sidecars_after_post_rename_sync_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let backups = data_dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let sqlite_path = data_dir.join("tofu.db");
+        let candidate = data_dir.join(".tofu-restore-test.new");
+        let previous = backups.join("pre-restore-test.sqlite3");
+        let previous_bytes = b"previous-database-bytes".to_vec();
+        let candidate_bytes = b"candidate-database-bytes".to_vec();
+        fs::write(&sqlite_path, &previous_bytes).unwrap();
+        fs::write(&candidate, &candidate_bytes).unwrap();
+        fs::write(appended(&sqlite_path, "-wal"), b"old-wal").unwrap();
+        fs::write(appended(&sqlite_path, "-shm"), b"old-shm").unwrap();
+
+        let mut injected_path = None;
+        let error = restore_install(&candidate, &sqlite_path, &previous, &data_dir, &backups, &mut |installed| {
+            assert_eq!(installed, sqlite_path.as_path());
+            // The failure is injected after the candidate rename has installed the new DB.
+            assert_eq!(fs::read(installed).unwrap(), candidate_bytes);
+            injected_path = Some(installed.to_path_buf());
+            Err(StorageError::new("database_internal", "injected post-rename sync failure").into())
+        })
+        .err()
+        .expect("post-rename sync failure must fail restore");
+
+        assert_eq!(error.code, "database_internal");
+        assert_eq!(injected_path.as_deref(), Some(sqlite_path.as_path()));
+        // Previous DB bytes are restored and the new DB is gone.
+        assert_eq!(fs::read(&sqlite_path).unwrap(), previous_bytes);
+        assert!(!candidate.exists());
+        assert!(!previous.exists());
+        // Old sidecars sit beside the restored DB, never beside the new one.
+        assert_eq!(fs::read(appended(&sqlite_path, "-wal")).unwrap(), b"old-wal");
+        assert_eq!(fs::read(appended(&sqlite_path, "-shm")).unwrap(), b"old-shm");
+        assert!(!appended(&previous, "-wal").exists());
+        assert!(!appended(&previous, "-shm").exists());
     }
-    if max_rows < 1 {
-        return Err(StorageError::new("database_invalid_payload", "--max-rows must be a positive integer"));
-    }
-    if !db_path.is_file() {
-        return Err(StorageError::new("database_not_found", format!("no SQLite authority at {}", db_path.display())));
-    }
-    if let Some(parent) = db_path.parent() {
-        let server_lock = parent.join(".server.lock");
-        if server_lock.is_file() {
-            return Err(StorageError::new(
-                "database_forbidden",
-                format!("{} exists; stop the server before settling a source", server_lock.display()),
-            ));
-        }
-    }
-    let connection = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|error| map_failure(Failure::Sqlite(error), false))?;
-    connection.busy_timeout(Duration::from_secs(2)).map_err(|error| map_failure(Failure::Sqlite(error), false))?;
-    if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE;") {
-        return Err(StorageError::new(
-            "database_unavailable",
-            format!("another writer owns {}: {error}", db_path.display()),
-        ));
-    }
-    let mut in_tx = true;
-    let outcome = (|| -> Result<Value, StorageError> {
-        let before = settlement_counts(&connection)?;
-        if !execute {
-            connection.execute_batch("ROLLBACK;").map_err(|error| map_failure(Failure::Sqlite(error), false))?;
-            in_tx = false;
-            return Ok(json!({
-                "ok": true,
-                "executed": false,
-                "before": before,
-                "after": before,
-                "settled": 0,
-            }));
-        }
-        let mut settled: i64 = 0;
-        let mut previous_remaining: Option<i64> = None;
-        loop {
-            let mut payload = crate::payload::Payload::new();
-            payload.insert("include_conversation_attempts".into(), Value::Bool(true));
-            payload.insert("max_rows".into(), Value::Number(max_rows.into()));
-            payload.insert("max_bytes".into(), Value::Number((8 * 1024 * 1024_i64).into()));
-            let result = {
-                let session = Session::new(&connection, "", None, false);
-                map_op(crate::ops::turns::recover::turn_recover(&session, &payload), false)?
-            };
-            let recovered = result.get("recovered").and_then(Value::as_i64).unwrap_or(0);
-            let remaining = result.get("remaining").and_then(Value::as_i64).unwrap_or(0);
-            connection.execute_batch("COMMIT;").map_err(|error| map_failure(Failure::Sqlite(error), false))?;
-            in_tx = false;
-            settled += recovered;
-            if remaining <= 0 {
-                break;
-            }
-            if recovered <= 0 || previous_remaining.is_some_and(|prev| remaining >= prev) {
-                return Err(StorageError::new(
-                    "database_unavailable",
-                    format!("no durable progress; {remaining} attempt(s) remain"),
-                ));
-            }
-            previous_remaining = Some(remaining);
-            connection.execute_batch("BEGIN IMMEDIATE;").map_err(|error| map_failure(Failure::Sqlite(error), false))?;
-            in_tx = true;
-        }
-        connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|error| map_failure(Failure::Sqlite(error), false))?;
-        let after = settlement_counts(&connection)?;
-        let ok = after["runningAttempts"].as_i64() == Some(0) && after["projectionCheckpoints"].as_i64() == Some(0);
-        Ok(json!({
-            "ok": ok,
-            "executed": true,
-            "before": before,
-            "after": after,
-            "settled": settled,
-        }))
-    })();
-    if outcome.is_err() && in_tx {
-        let _ = connection.execute_batch("ROLLBACK;");
-    }
-    outcome
 }

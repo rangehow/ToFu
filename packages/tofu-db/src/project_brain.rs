@@ -76,6 +76,23 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid_data(message))?
+        .try_into()
+        .map_err(|_| invalid_data(message))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_be_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u64_be(bytes: &[u8], offset: usize, message: &str) -> io::Result<u64> {
+    Ok(u64::from_be_bytes(read_array(bytes, offset, message)?))
+}
+
 fn conflict(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, message)
 }
@@ -195,22 +212,19 @@ fn stored_project_key(
 }
 
 fn empty_projection(owner_user_id: u64, project_key: &str) -> Map<String, Value> {
-    json!({
-        "version": PROJECT_BRAIN_VERSION,
-        "ownerUserId": owner_user_id,
-        "projectKey": project_key,
-        "headSequence": 0,
-        "checkpointSequence": 0,
-        "workItems": [],
-        "narratives": [],
-        "charter": {"decisions": []},
-        "checkers": [],
-        "watch": [],
-        "cursors": {},
-    })
-    .as_object()
-    .unwrap()
-    .clone()
+    let mut map = Map::new();
+    map.insert("version".to_owned(), json!(PROJECT_BRAIN_VERSION));
+    map.insert("ownerUserId".to_owned(), json!(owner_user_id));
+    map.insert("projectKey".to_owned(), json!(project_key));
+    map.insert("headSequence".to_owned(), json!(0));
+    map.insert("checkpointSequence".to_owned(), json!(0));
+    map.insert("workItems".to_owned(), json!([]));
+    map.insert("narratives".to_owned(), json!([]));
+    map.insert("charter".to_owned(), json!({"decisions": []}));
+    map.insert("checkers".to_owned(), json!([]));
+    map.insert("watch".to_owned(), json!([]));
+    map.insert("cursors".to_owned(), json!({}));
+    map
 }
 
 fn load_projection(
@@ -577,18 +591,22 @@ fn append_narrative(
     conversation_id: &str,
 ) -> io::Result<()> {
     let kind = kind.chars().take(64).collect::<String>();
-    let mut entry = json!({
-        "sequence": sequence,
-        "kind": if kind.is_empty() { "note" } else { &kind },
-        "text": bounded_utf8(text, MAX_PROJECT_BRAIN_NARRATIVE_TEXT_BYTES),
-        "timestamp": timestamp,
-    });
-    let object = entry.as_object_mut().unwrap();
+    let mut entry = Map::new();
+    entry.insert("sequence".to_owned(), json!(sequence));
+    entry.insert(
+        "kind".to_owned(),
+        json!(if kind.is_empty() { "note" } else { &kind }),
+    );
+    entry.insert(
+        "text".to_owned(),
+        json!(bounded_utf8(text, MAX_PROJECT_BRAIN_NARRATIVE_TEXT_BYTES)),
+    );
+    entry.insert("timestamp".to_owned(), json!(timestamp));
     if !work_id.is_empty() {
-        object.insert("workId".to_owned(), Value::String(work_id.to_owned()));
+        entry.insert("workId".to_owned(), Value::String(work_id.to_owned()));
     }
     if !conversation_id.is_empty() {
-        object.insert(
+        entry.insert(
             "conversationId".to_owned(),
             Value::String(conversation_id.to_owned()),
         );
@@ -597,7 +615,7 @@ fn append_narrative(
         .get_mut("narratives")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| invalid_data("Project Brain narratives are malformed"))?;
-    narratives.push(entry);
+    narratives.push(Value::Object(entry));
     Ok(())
 }
 
@@ -724,11 +742,14 @@ fn decode_event_chunks(
             "Project Brain event chunk header is malformed",
         ));
     }
-    let logical_sequence = u64::from_be_bytes(header[8..16].try_into().unwrap());
-    let first_chunk_index = u32::from_be_bytes(header[16..20].try_into().unwrap());
-    let chunk_count = u32::from_be_bytes(header[20..24].try_into().unwrap()) as usize;
-    let total_bytes = u32::from_be_bytes(header[24..28].try_into().unwrap()) as usize;
-    let digest: [u8; 32] = header[28..60].try_into().unwrap();
+    let logical_sequence = read_u64_be(header, 8, "Project Brain event chunk header is malformed")?;
+    let first_chunk_index =
+        read_u32_be(header, 16, "Project Brain event chunk header is malformed")?;
+    let chunk_count =
+        read_u32_be(header, 20, "Project Brain event chunk header is malformed")? as usize;
+    let total_bytes =
+        read_u32_be(header, 24, "Project Brain event chunk header is malformed")? as usize;
+    let digest: [u8; 32] = read_array(header, 28, "Project Brain event chunk header is malformed")?;
     if first_chunk_index != 0
         || chunk_count == 0
         || total_bytes == 0
@@ -763,10 +784,29 @@ fn decode_event_chunks(
                 || chunk.event.event_type != "semantic_event_chunk"
                 || payload.len() != EVENT_CHUNK_HEADER_BYTES + expected_bytes
                 || &payload[..8] != EVENT_CHUNK_MAGIC
-                || u64::from_be_bytes(payload[8..16].try_into().unwrap()) != logical_sequence
-                || u32::from_be_bytes(payload[16..20].try_into().unwrap()) as usize != index
-                || u32::from_be_bytes(payload[20..24].try_into().unwrap()) as usize != chunk_count
-                || u32::from_be_bytes(payload[24..28].try_into().unwrap()) as usize != total_bytes
+                || read_u64_be(
+                    payload,
+                    8,
+                    "Project Brain event chunk sequence is malformed",
+                )? != logical_sequence
+                || read_u32_be(
+                    payload,
+                    16,
+                    "Project Brain event chunk sequence is malformed",
+                )? as usize
+                    != index
+                || read_u32_be(
+                    payload,
+                    20,
+                    "Project Brain event chunk sequence is malformed",
+                )? as usize
+                    != chunk_count
+                || read_u32_be(
+                    payload,
+                    24,
+                    "Project Brain event chunk sequence is malformed",
+                )? as usize
+                    != total_bytes
                 || payload[28..60] != digest
             {
                 return Err(invalid_data(
@@ -934,23 +974,39 @@ fn continue_checkpoint_retirement(
         .get("checkpointSequence")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid_data("Project Brain checkpoint sequence is malformed"))?;
-    if checkpoint_sequence == 0 {
+    if checkpoint_sequence <= PROJECT_BRAIN_EVENT_CHECKPOINT_TAIL {
         return Ok(());
     }
-    let retain_logical_sequence = checkpoint_sequence
-        .checked_sub(PROJECT_BRAIN_EVENT_CHECKPOINT_TAIL)
-        .and_then(|value| value.checked_add(1))
-        .ok_or_else(|| invalid_data("Project Brain retained-tail sequence underflow"))?;
-    let retained_position = database
-        .entity_get(
-            transaction,
-            &event_index_key(transaction, project_key, retain_logical_sequence)?,
-        )?
-        .ok_or_else(|| invalid_data("Project Brain retained-tail position is missing"))?;
+    let retain_logical_sequence = checkpoint_sequence - PROJECT_BRAIN_EVENT_CHECKPOINT_TAIL + 1;
+    let retain_key = event_index_key(transaction, project_key, retain_logical_sequence)?;
+    let retained_position = match database.entity_get(transaction, &retain_key)? {
+        Some(position) => position,
+        None => {
+            // Merged/relinked scopes (`relink_scope`) can jump `checkpointSequence`
+            // over sparse logical sequence numbers so the exact `retain_logical_sequence`
+            // key does not exist. Fall back to the earliest retained event index key
+            // in `[retain_logical_sequence, checkpoint_sequence]` so physical stream
+            // prefix retirement still completes safely instead of bricking recovery.
+            let upper_logical = checkpoint_sequence.saturating_add(1);
+            let upper_key = event_index_key(transaction, project_key, upper_logical)?;
+            let page = database.entity_scan(transaction, &retain_key, &upper_key, 1)?;
+            let Some((_, position)) = page.into_iter().next() else {
+                return Ok(());
+            };
+            position
+        }
+    };
     if retained_position.len() != 16 {
         return Err(invalid_data("Project Brain event position is malformed"));
     }
-    let retain_physical_sequence = u64::from_be_bytes(retained_position[..8].try_into().unwrap());
+    let retain_physical_sequence = read_u64_be(
+        &retained_position,
+        0,
+        "Project Brain event position is malformed",
+    )?;
+    if retain_physical_sequence <= 1 {
+        return Ok(());
+    }
     drain_checkpointed_stream_prefix(database, transaction, project_key, retain_physical_sequence)
 }
 
@@ -1201,8 +1257,11 @@ pub(crate) fn rebuild(
                     "Project Brain checkpoint position is malformed",
                 ));
             }
-            let checkpoint_last =
-                u64::from_be_bytes(checkpoint_position[8..16].try_into().unwrap());
+            let checkpoint_last = read_u64_be(
+                &checkpoint_position,
+                8,
+                "Project Brain checkpoint position is malformed",
+            )?;
             (
                 projection,
                 checkpoint_last
@@ -1753,7 +1812,8 @@ pub(crate) fn relink_scope(
         if position.len() != 16 {
             return Err(invalid_data("Project Brain event position is malformed"));
         }
-        let mut physical_sequence = u64::from_be_bytes(position[..8].try_into().unwrap());
+        let mut physical_sequence =
+            read_u64_be(position, 0, "Project Brain event position is malformed")?;
         while physical_sequence < physical_end {
             let (event, next_physical_sequence) =
                 decode_event_chunks(database, transaction, &old_stream, physical_sequence)?;
@@ -1905,7 +1965,11 @@ fn cursor_prepare(
     };
     let mut entries = Vec::new();
     let mut spent = 0_usize;
-    for item in projection["narratives"].as_array().unwrap() {
+    let narratives = projection
+        .get("narratives")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_data("Project Brain narratives are malformed"))?;
+    for item in narratives {
         let sequence = item.get("sequence").and_then(Value::as_u64).unwrap_or(0);
         if sequence <= delivered {
             continue;
@@ -1986,7 +2050,10 @@ pub(crate) fn command(
                 .and_then(Value::as_object)
                 .ok_or_else(|| invalid_input("work_item must be an object"))?;
             let validated = validated_work_item(work_item)?;
-            let work_id = validated.get("id").and_then(Value::as_str).unwrap();
+            let work_id = validated
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_input("work_item id is missing"))?;
             if let Some(index) = work_index(&projection, work_id) {
                 let existing = &projection["workItems"][index];
                 if existing.get("taskId") != validated.get("taskId")
@@ -2110,17 +2177,22 @@ pub(crate) fn command(
                 .and_then(Value::as_object)
                 .ok_or_else(|| invalid_input("Checker definition must be an object"))?;
             let validated = validated_checker(definition)?;
-            let checker_id = validated["checkerId"].as_str().unwrap();
-            let version = validated["version"].as_u64().unwrap();
-            if let Some(existing) = projection["checkers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|item| {
-                    item.get("checkerId").and_then(Value::as_str) == Some(checker_id)
-                        && item.get("version").and_then(Value::as_u64) == Some(version)
-                })
-            {
+            let checker_id = validated
+                .get("checkerId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_input("Checker id is missing"))?;
+            let version = validated
+                .get("version")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| invalid_input("Checker version is missing"))?;
+            let checkers = projection
+                .get("checkers")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_data("Project Brain checkers are malformed"))?;
+            if let Some(existing) = checkers.iter().find(|item| {
+                item.get("checkerId").and_then(Value::as_str) == Some(checker_id)
+                    && item.get("version").and_then(Value::as_u64) == Some(version)
+            }) {
                 if existing != &validated {
                     return Err(conflict("Checker versions are immutable"));
                 }
@@ -2158,7 +2230,11 @@ pub(crate) fn command(
                     "Decision latestVerification must be null or an object",
                 ));
             }
-            let decisions = projection["charter"]["decisions"].as_array().unwrap();
+            let decisions = projection
+                .get("charter")
+                .and_then(|charter| charter.get("decisions"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_data("Project Brain charter decisions are malformed"))?;
             if let Some(existing) = decisions
                 .iter()
                 .find(|item| item.get("decisionId").and_then(Value::as_str) == Some(decision_id))
@@ -2253,7 +2329,10 @@ pub(crate) fn command(
                 .and_then(Value::as_object)
                 .ok_or_else(|| invalid_input("Watch item must be an object"))?;
             let validated = validated_watch_item(item)?;
-            let item_id = validated["id"].as_str().unwrap();
+            let item_id = validated
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_input("Watch item id is missing"))?;
             let existing = watch_index(&projection, item_id);
             if request.action == CommandAction::WatchAdd {
                 if let Some(index) = existing {
@@ -2325,7 +2404,11 @@ pub(crate) fn command(
                 }),
             )
         }
-        CommandAction::CursorPrepare => unreachable!("cursor prepare returns before transition"),
+        CommandAction::CursorPrepare => {
+            return Err(invalid_data(
+                "cursor prepare must return before event transition",
+            ));
+        }
     };
     let sequence = current_head
         .checked_add(1)
@@ -2395,7 +2478,12 @@ fn fold_event(projection: &mut Map<String, Value>, event: &Value) -> io::Result<
         "work_title_refined" => {
             let work_id = payload.get("workId").and_then(Value::as_str).unwrap_or("");
             if let Some(index) = work_index(projection, work_id) {
-                let item = projection["workItems"][index].as_object_mut().unwrap();
+                let item = projection
+                    .get_mut("workItems")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|items| items.get_mut(index))
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| invalid_data("Project Brain work item is malformed"))?;
                 let priority = payload
                     .get("titlePriority")
                     .and_then(Value::as_u64)
@@ -2417,10 +2505,25 @@ fn fold_event(projection: &mut Map<String, Value>, event: &Value) -> io::Result<
         "work_changed" => {
             let work_id = payload.get("workId").and_then(Value::as_str).unwrap_or("");
             if let Some(index) = work_index(projection, work_id) {
-                let item = projection["workItems"][index].as_object_mut().unwrap();
+                let item = projection
+                    .get_mut("workItems")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|items| items.get_mut(index))
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| invalid_data("Project Brain work item is malformed"))?;
                 if item.get("status").and_then(Value::as_str) == Some("active") {
-                    let mut paths = item["changedPaths"].as_array().unwrap().clone();
-                    for path in payload["changedPaths"].as_array().unwrap() {
+                    let mut paths = item
+                        .get("changedPaths")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| invalid_data("Project Brain changedPaths is malformed"))?
+                        .clone();
+                    let payload_paths = payload
+                        .get("changedPaths")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            invalid_data("Project Brain event changedPaths is malformed")
+                        })?;
+                    for path in payload_paths {
                         let normalized = path.as_str().unwrap_or("").trim();
                         if !normalized.is_empty()
                             && !paths.iter().any(|path| path.as_str() == Some(normalized))
@@ -2429,8 +2532,18 @@ fn fold_event(projection: &mut Map<String, Value>, event: &Value) -> io::Result<
                         }
                     }
                     item.insert("changedPaths".to_owned(), Value::Array(paths));
-                    let mut merged = item["artifacts"].as_array().unwrap().clone();
-                    for artifact in payload["artifacts"].as_array().unwrap() {
+                    let mut merged = item
+                        .get("artifacts")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| invalid_data("Project Brain artifacts is malformed"))?
+                        .clone();
+                    let payload_artifacts = payload
+                        .get("artifacts")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            invalid_data("Project Brain event artifacts is malformed")
+                        })?;
+                    for artifact in payload_artifacts {
                         let identity = artifact
                             .get("id")
                             .or_else(|| artifact.get("path"))
@@ -2458,7 +2571,12 @@ fn fold_event(projection: &mut Map<String, Value>, event: &Value) -> io::Result<
             let work_id = payload.get("workId").and_then(Value::as_str).unwrap_or("");
             if let Some(index) = work_index(projection, work_id) {
                 let (has_output, status, summary, title, conversation_id) = {
-                    let item = projection["workItems"][index].as_object_mut().unwrap();
+                    let item = projection
+                        .get_mut("workItems")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|items| items.get_mut(index))
+                        .and_then(Value::as_object_mut)
+                        .ok_or_else(|| invalid_data("Project Brain work item is malformed"))?;
                     let current = item.get("status").and_then(Value::as_str);
                     let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
                     if interruption_supersedes(current, status) {
@@ -2499,7 +2617,11 @@ fn fold_event(projection: &mut Map<String, Value>, event: &Value) -> io::Result<
                         item["conversationId"].as_str().unwrap_or("").to_owned(),
                     )
                 };
-                let ordered = ordered_work_items(projection["workItems"].as_array().unwrap());
+                let work_items = projection
+                    .get("workItems")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| invalid_data("Project Brain work items are malformed"))?;
+                let ordered = ordered_work_items(work_items);
                 projection.insert("workItems".to_owned(), Value::Array(ordered));
                 if has_output || matches!(status.as_str(), "failed" | "cancelled" | "interrupted") {
                     let narrative = if summary.is_empty() {
@@ -3857,5 +3979,45 @@ mod demand_chunk_tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn continue_checkpoint_retirement_survives_sparse_and_small_relinked_checkpoints() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+
+        // Case 1: checkpointSequence <= PROJECT_BRAIN_EVENT_CHECKPOINT_TAIL must not underflow.
+        {
+            let mut tx = database.begin(7, 11).unwrap();
+            let mut small_proj = Map::new();
+            small_proj.insert("checkpointSequence".to_owned(), Value::from(42u64));
+            continue_checkpoint_retirement(&database, &mut tx, "/relinked-small", &small_proj)
+                .expect("small checkpoint sequence must not underflow");
+        }
+
+        // Case 2: relinked scope jumps checkpointSequence > 600 leaving a gap at
+        // `checkpointSequence - 600 + 1` (e.g., index has seq 1 and seq 701, missing 102).
+        {
+            let mut setup_tx = database.begin(7, 11).unwrap();
+            let ev1 = json!({"kind": "note", "projectSequence": 1});
+            append_event(&database, &mut setup_tx, "/relinked-sparse", &ev1, 1, 1000).unwrap();
+            let ev701 = json!({"kind": "projection_checkpoint", "projectSequence": 701});
+            append_event(
+                &database,
+                &mut setup_tx,
+                "/relinked-sparse",
+                &ev701,
+                701,
+                2000,
+            )
+            .unwrap();
+            database.commit(setup_tx).unwrap();
+        }
+        let mut tx = database.begin(7, 11).unwrap();
+        let mut sparse_proj = Map::new();
+        sparse_proj.insert("checkpointSequence".to_owned(), Value::from(701u64));
+        continue_checkpoint_retirement(&database, &mut tx, "/relinked-sparse", &sparse_proj)
+            .expect("sparse relinked checkpoint must fall back to earliest retained index key");
+        database.commit(tx).unwrap();
     }
 }

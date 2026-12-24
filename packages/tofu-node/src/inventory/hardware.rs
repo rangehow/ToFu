@@ -52,12 +52,20 @@ pub fn dynamic_state(active_tasks: usize, observed_at: f64) -> Value {
     if let Some((_total, avail)) = memory_bytes() {
         obj.insert("memory_available_gib".into(), json!(gib(avail)));
     }
+    if let Some(free_vram) = free_accelerator_gib() {
+        obj.insert("accelerator_free_gib".into(), json!(free_vram));
+    }
     Value::Object(obj)
 }
 
 #[cfg(target_os = "linux")]
 fn memory_bytes() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo(&text)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
     let read_kb = |key: &str| -> Option<u64> {
         text.lines().find_map(|line| {
             line.strip_prefix(key)?
@@ -68,21 +76,20 @@ fn memory_bytes() -> Option<(u64, u64)> {
                 .ok()
         })
     };
-    let total = read_kb("MemTotal")? * 1024;
+    let total = read_kb("MemTotal")?.saturating_mul(1024);
     let avail = read_kb("MemAvailable")
         .or_else(|| read_kb("MemFree"))
         .unwrap_or(0)
-        * 1024;
+        .saturating_mul(1024);
     Some((total, avail))
 }
 
 #[cfg(target_os = "macos")]
 fn memory_bytes() -> Option<(u64, u64)> {
-    let output = Command::new("sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let mut cmd = Command::new("sysctl");
+    cmd.args(["-n", "hw.memsize"]);
+    let output = crate::util::run_short_probe(cmd).ok()?;
+    if !output.success() {
         return None;
     }
     let total = String::from_utf8_lossy(&output.stdout)
@@ -100,10 +107,27 @@ fn memory_bytes() -> Option<(u64, u64)> {
 #[cfg(target_os = "linux")]
 fn load_avg_1m() -> Option<f64> {
     let text = std::fs::read_to_string("/proc/loadavg").ok()?;
-    text.split_whitespace().next()?.parse::<f64>().ok()
+    parse_loadavg(&text)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "linux", test))]
+fn parse_loadavg(text: &str) -> Option<f64> {
+    text.split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+#[cfg(target_os = "macos")]
+fn load_avg_1m() -> Option<f64> {
+    let mut avgs = [0.0f64; 3];
+    // SAFETY: valid 3-element f64 buffer for BSD getloadavg.
+    let rc = unsafe { libc::getloadavg(avgs.as_mut_ptr(), 3) };
+    (rc >= 1 && avgs[0].is_finite()).then_some(avgs[0])
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn load_avg_1m() -> Option<f64> {
     None
 }
@@ -117,8 +141,8 @@ fn disk_bytes() -> Option<(u64, u64)> {
         return None;
     }
     let frsize = stat.f_frsize as u64;
-    let total = stat.f_blocks as u64 * frsize;
-    let free = stat.f_bavail as u64 * frsize;
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let free = (stat.f_bavail as u64).saturating_mul(frsize);
     Some((total, free))
 }
 
@@ -129,19 +153,21 @@ fn disk_bytes() -> Option<(u64, u64)> {
 
 /// Detect local NVIDIA GPUs via read-only `nvidia-smi` query when installed.
 fn detect_accelerators() -> Vec<Value> {
-    let Ok(output) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    let Ok(output) = crate::util::run_short_probe(cmd) else {
         return Vec::new();
     };
-    if !output.status.success() {
+    if !output.success() {
         return Vec::new();
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_nvidia_smi_gpus(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_nvidia_smi_gpus(stdout: &str) -> Vec<Value> {
     let mut grouped: BTreeMap<(String, u64), u32> = BTreeMap::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -153,6 +179,7 @@ fn detect_accelerators() -> Vec<Value> {
         let mem_mib = parts
             .next()
             .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|m| m.is_finite() && *m >= 0.0 && *m <= u64::MAX as f64)
             .map(|m| m.round() as u64)
             .unwrap_or(0);
         if model.is_empty() {
@@ -179,4 +206,157 @@ fn detect_accelerators() -> Vec<Value> {
             Value::Object(fact)
         })
         .collect()
+}
+
+/// Live aggregate free GPU VRAM in GiB via read-only `nvidia-smi` query.
+fn free_accelerator_gib() -> Option<f64> {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]);
+    let output = crate::util::run_short_probe(cmd).ok()?;
+    if !output.success() {
+        return None;
+    }
+    parse_nvidia_smi_free_mib(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_nvidia_smi_free_mib(stdout: &str) -> Option<f64> {
+    let mut total_mib = 0.0f64;
+    let mut count = 0usize;
+    for line in stdout.lines() {
+        if let Ok(mib) = line.trim().parse::<f64>() {
+            if mib.is_finite() && mib >= 0.0 {
+                total_mib += mib;
+                count += 1;
+            }
+        }
+    }
+    (count > 0).then(|| round1(total_mib / 1024.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounding_and_gib_conversion_are_deterministic() {
+        assert_eq!(round1(0.0), 0.0);
+        assert_eq!(round1(1.24), 1.2);
+        assert_eq!(round1(1.25), 1.3);
+        assert_eq!(gib(0), 0.0);
+        assert_eq!(gib(1024 * 1024 * 1024), 1.0);
+        assert_eq!(gib(16 * 1024 * 1024 * 1024 + 512 * 1024 * 1024), 16.5);
+    }
+
+    #[test]
+    fn parse_meminfo_prefers_available_and_falls_back_to_free() {
+        let modern = "\
+MemTotal:       33554432 kB
+MemFree:         2097152 kB
+MemAvailable:   16777216 kB
+";
+        assert_eq!(
+            parse_meminfo(modern),
+            Some((33_554_432 * 1024, 16_777_216 * 1024))
+        );
+
+        let legacy = "\
+MemTotal:       8388608 kB
+MemFree:        1048576 kB
+";
+        assert_eq!(
+            parse_meminfo(legacy),
+            Some((8_388_608 * 1024, 1_048_576 * 1024))
+        );
+
+        let total_only = "MemTotal: 4096 kB\n";
+        assert_eq!(parse_meminfo(total_only), Some((4096 * 1024, 0)));
+        assert_eq!(parse_meminfo("MemFree: 1024 kB\n"), None);
+        assert_eq!(parse_meminfo(""), None);
+    }
+
+    #[test]
+    fn parse_loadavg_extracts_one_minute_average_and_rejects_malformed() {
+        assert_eq!(parse_loadavg("1.37 0.92 0.45 2/412 12345\n"), Some(1.37));
+        assert_eq!(parse_loadavg("0.00 0.00 0.00 1/100 1"), Some(0.0));
+        assert_eq!(parse_loadavg(""), None);
+        assert_eq!(parse_loadavg("bad 0.50 0.25"), None);
+        assert_eq!(parse_loadavg("NaN 0.50 0.25"), None);
+        assert_eq!(parse_loadavg("inf 0.50 0.25"), None);
+        assert_eq!(parse_loadavg("-1.0 0.50 0.25"), None);
+    }
+
+    #[test]
+    fn parse_nvidia_smi_outputs_group_identical_gpus_and_aggregate_free_vram() {
+        let long_model = format!("GPU-{}", "X".repeat(150));
+        let csv = format!(
+            "\n\
+NVIDIA A100-SXM4-80GB, 81920\n\
+NVIDIA A100-SXM4-80GB, 81920\n\
+NVIDIA L4, 23034\n\
+, 4096\n\
+Custom GPU, N/A\n\
+{long_model}, 16384\n"
+        );
+        let gpus = parse_nvidia_smi_gpus(&csv);
+        assert_eq!(gpus.len(), 4);
+
+        let by_model: BTreeMap<&str, &Value> = gpus
+            .iter()
+            .map(|g| (g["model"].as_str().unwrap(), g))
+            .collect();
+        assert_eq!(by_model["NVIDIA A100-SXM4-80GB"]["kind"], "gpu");
+        assert_eq!(by_model["NVIDIA A100-SXM4-80GB"]["count"], 2);
+        assert_eq!(
+            by_model["NVIDIA A100-SXM4-80GB"]["memory_gib_per_device"],
+            80.0
+        );
+        assert_eq!(by_model["NVIDIA L4"]["count"], 1);
+        assert_eq!(by_model["NVIDIA L4"]["memory_gib_per_device"], 22.5);
+        assert_eq!(by_model["Custom GPU"]["count"], 1);
+        assert!(by_model["Custom GPU"]
+            .get("memory_gib_per_device")
+            .is_none());
+
+        let truncated_key = crate::util::truncate_chars(&long_model, 128);
+        assert_eq!(truncated_key.len(), 128);
+        assert_eq!(
+            by_model[truncated_key.as_str()]["memory_gib_per_device"],
+            16.0
+        );
+
+        assert_eq!(parse_nvidia_smi_gpus(""), Vec::<Value>::new());
+
+        assert_eq!(
+            parse_nvidia_smi_free_mib("10240\n5120\n-100\nNaN\ninf\nN/A\n"),
+            Some(15.0)
+        );
+        assert_eq!(parse_nvidia_smi_free_mib("0\n"), Some(0.0));
+        assert_eq!(parse_nvidia_smi_free_mib("\nN/A\n-5\nNaN\n"), None);
+    }
+
+    #[test]
+    fn live_compute_facts_disk_and_dynamic_state_emit_valid_schema_shapes() {
+        let compute = compute_facts();
+        assert!(compute["cpu_cores"].as_u64().unwrap() >= 1);
+        #[cfg(target_os = "linux")]
+        assert!(compute["memory_gib"].as_f64().unwrap() > 0.0);
+
+        let (total_gib, free_gib) = disk_gib();
+        #[cfg(unix)]
+        {
+            let total = total_gib.expect("unix root disk total GiB");
+            let free = free_gib.expect("unix root disk free GiB");
+            assert!(total > 0.0);
+            assert!(free >= 0.0 && free <= total + 0.1);
+        }
+
+        let state = dynamic_state(3, 1_700_000_000.5);
+        assert_eq!(state["observed_at"], 1_700_000_000.5);
+        assert_eq!(state["active_tasks"], 3);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(state["cpu_load_1m"].as_f64().unwrap() >= 0.0);
+            assert!(state["memory_available_gib"].as_f64().unwrap() >= 0.0);
+        }
+    }
 }

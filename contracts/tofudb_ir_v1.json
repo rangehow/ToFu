@@ -11,7 +11,7 @@
     "slotAdmission": "sparse-usize-identifiers-without-slot-count-quota",
     "literalAdmission": "checked-size-without-aggregate-byte-quota",
     "maximumLegacyDocumentBytes": 8388608,
-    "maximumExecutableOperations": 392
+    "maximumExecutableOperations": 394
   },
   "physicalBounds": {
     "maximumEntityKeyBytes": 3072,
@@ -78,6 +78,16 @@
       "maximumCatalogPageBytes": 8388608,
       "snapshot": "exact-json-bytes-version-and-timestamp;insert-or-match",
       "scope": "explicit-positive-tenant-and-owner;uuid-on-every-request",
+      "sourceBinding": {
+        "operation": "migration.source.bind",
+        "planId": "tofu-db.offline-import.v29",
+        "fields": ["sourceAuthorityUuid", "sourceSchemaVersion", "sourceSha256", "sourceBytes", "planId", "planSha256"],
+        "sourceSha256": "lowercase SHA-256 of the exact admitted offline SQLite file",
+        "planSha256": "lowercase SHA-256 of the canonical native offline migration plan",
+        "scope": "durable target-authority tenant; shared among its operator owner scopes",
+        "admission": "initial bind precedes other requests; each reopened bound session confirms the exact tuple before executing any migration operation",
+        "outcome": "insert-or-match; provenance only"
+      },
       "semanticOperations": [
         "billing.ledger.list",
         "billing.wallet.get",
@@ -286,12 +296,6 @@
         "migration.project.brain.project.scan"
       ],
       "projectBrainSnapshot": "exact-projection-json-head-checkpoint-sequences-and-timestamp;insert-or-match;atomic-updated-index;independent-key-catalog",
-      "optimizerOperations": [
-        "migration.optimizer.restore",
-        "migration.optimizer.get",
-        "migration.optimizer.scan"
-      ],
-      "optimizerSnapshot": "exact-proposal-and-action-fields;insert-or-match;atomic-created-status-proposal-applied-active-and-expiry-indexes-and-owner-counts;independent-id-catalogs",
       "logAggregateOperations": [
         "migration.log.aggregate.restore",
         "migration.log.aggregate.get",
@@ -1232,6 +1236,9 @@
       "activityCandidateStateNamespace": "conversation_activity_candidate_state_v2",
       "maximumActivityCandidateBackfillRowsPerTransaction": 256,
       "maximumActivityCandidateBackfillSourceBytesPerTransaction": 16777216,
+      "folderIndexNamespace": "conversation_folder_memberships_v1",
+      "folderIndexStateNamespace": "conversation_folder_membership_state_v1",
+      "maximumFolderIndexBackfillRowsPerTransaction": 64,
       "executionEpochNamespace": "conversation_execution_epochs",
       "trashMetadataNamespace": "conversation_trash_metadata",
       "trashAgeIndexNamespace": "conversation_trash_by_age",
@@ -2796,166 +2803,6 @@
       ]
     },
     {
-      "name": "optimizer_actions",
-      "ownerKey": "authenticated_tenant_and_owner",
-      "physicalFamily": "entity+blob",
-      "physicalNamespace": "optimizer_action_documents",
-      "appliedIndexNamespace": "optimizer_actions_by_applied_desc",
-      "activeAppliedIndexNamespace": "optimizer_active_actions_by_applied_desc",
-      "proposalIndexNamespace": "optimizer_actions_by_proposal_applied_desc",
-      "expiryIndexNamespace": "optimizer_actions_by_expiry",
-      "countNamespace": "optimizer_action_counts",
-      "lifecycle": "durable-user-state",
-      "constraints": [
-        "action identities and proposal references are scoped to the authenticated tenant and owner",
-        "record verifies the owner-scoped proposal and atomically publishes the document plus applied proposal and expiry indexes",
-        "list and latest-per-proposal use covering order indexes and honor the requested positive row count without scanning unrelated document blobs",
-        "expiry inspection is exact over complete owner history and never returns reverted or non-applied actions",
-        "outcome and revert replace one blob-backed document while preserving immutable application identity and metrics"
-      ],
-      "fields": [
-        {
-          "name": "id",
-          "type": "utf8",
-          "maximumCharacters": 128,
-          "nullable": false
-        },
-        {
-          "name": "proposal_id",
-          "type": "utf8",
-          "maximumCharacters": 128,
-          "nullable": false
-        },
-        {
-          "name": "applied_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "expires_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "pre_metric",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "outcome_metric",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "outcome_recorded_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "reverted_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "revert_reason",
-          "type": "utf8",
-          "nullable": false
-        }
-      ],
-      "rowAdmission": "owner-scoped-demand-without-count-quota",
-      "defaultListRows": 50,
-      "documentAdmission": "blob-backed-without-private-byte-quota",
-      "responseAdmission": "complete-requested-rows-without-private-byte-quota"
-    },
-    {
-      "name": "optimizer_proposals",
-      "ownerKey": "authenticated_tenant_and_owner",
-      "physicalFamily": "entity+blob",
-      "physicalNamespace": "optimizer_proposal_documents",
-      "createdIndexNamespace": "optimizer_proposals_by_created_desc",
-      "statusCreatedIndexNamespace": "optimizer_proposals_by_status_created_desc",
-      "statusNamespace": "optimizer_proposal_status",
-      "countNamespace": "optimizer_proposal_counts",
-      "lifecycle": "durable-user-state",
-      "constraints": [
-        "proposal identities are scoped to the authenticated tenant and owner and duplicate creation conflicts",
-        "large action arguments and evidence spill to immutable owner-bound blobs while the created-order index commits atomically",
-        "list walks at most 4096 compact index entries and materializes at most 500 matching documents",
-        "status filtering and updates never create an owner-crossing lookup or mutation channel",
-        "all response construction is capped at 8 MiB and rejects resource exhaustion without partial success"
-      ],
-      "fields": [
-        {
-          "name": "id",
-          "type": "utf8",
-          "maximumCharacters": 128,
-          "nullable": false
-        },
-        {
-          "name": "created_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "title",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "rationale",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "action_type",
-          "type": "utf8",
-          "maximumCharacters": 256,
-          "nullable": false
-        },
-        {
-          "name": "action_args",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "severity",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "confidence",
-          "type": "f64-bounded-0-1",
-          "nullable": false
-        },
-        {
-          "name": "evidence",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "status",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "status_reason",
-          "type": "utf8",
-          "nullable": false
-        }
-      ],
-      "rowAdmission": "owner-scoped-demand-without-count-quota",
-      "defaultListRows": 50,
-      "documentAdmission": "blob-backed-without-private-byte-quota",
-      "responseAdmission": "complete-requested-rows-without-private-byte-quota"
-    },
-    {
       "name": "model_routing",
       "ownerKey": "owner_user_id",
       "physicalFamily": "entity+blob",
@@ -4254,6 +4101,12 @@
       "receiptRequired": true
     },
     {
+      "name": "hybrid_index.search",
+      "kind": "query",
+      "table": "storage_records",
+      "receiptRequired": false
+    },
+    {
       "name": "integration.event.record",
       "kind": "command",
       "table": "integration_workspaces",
@@ -4587,66 +4440,6 @@
       "name": "model_routing.secret.put",
       "kind": "command",
       "table": "model_routing",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.action.expired",
-      "kind": "query",
-      "table": "optimizer_actions",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.action.for_proposal",
-      "kind": "query",
-      "table": "optimizer_actions",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.action.list",
-      "kind": "query",
-      "table": "optimizer_actions",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.action.outcome",
-      "kind": "command",
-      "table": "optimizer_actions",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.action.record",
-      "kind": "command",
-      "table": "optimizer_actions",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.action.revert",
-      "kind": "command",
-      "table": "optimizer_actions",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.proposal.create",
-      "kind": "command",
-      "table": "optimizer_proposals",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.proposal.get",
-      "kind": "query",
-      "table": "optimizer_proposals",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.proposal.list",
-      "kind": "query",
-      "table": "optimizer_proposals",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.proposal.update",
-      "kind": "command",
-      "table": "optimizer_proposals",
       "receiptRequired": true
     },
     {
@@ -5007,6 +4800,18 @@
       "name": "plugin.register",
       "kind": "command",
       "table": "plugin_manifests",
+      "receiptRequired": true
+    },
+    {
+      "name": "project.coordinator.report.publish",
+      "kind": "command",
+      "table": "storage_records",
+      "receiptRequired": true
+    },
+    {
+      "name": "project.coordinator.report.relay",
+      "kind": "command",
+      "table": "storage_records",
       "receiptRequired": true
     },
     {
@@ -5516,8 +5321,16 @@
     {
       "name": "swarm.agents.page",
       "snapshotCut": {
-        "selectors": ["user_id", "expected_task_id", "expected_updated_at"],
-        "activationFields": ["expected_task_id", "expected_updated_at", "snapshot_cut"],
+        "selectors": [
+          "user_id",
+          "expected_task_id",
+          "expected_updated_at"
+        ],
+        "activationFields": [
+          "expected_task_id",
+          "expected_updated_at",
+          "snapshot_cut"
+        ],
         "tokenField": "snapshot_cut",
         "tokenEncoding": "opaque authority-local lowercase SHA-256 hex",
         "continuation": "With nonempty after_agent_id, supply the first page token and repeat all selectors. Without a cursor, omit the token to capture a cut.",
@@ -5613,6 +5426,12 @@
       "receiptRequired": false
     },
     {
+      "name": "task_results.headless_replay_page",
+      "kind": "query",
+      "table": "storage_records",
+      "receiptRequired": false
+    },
+    {
       "name": "task_results.recover_running",
       "kind": "command",
       "table": "storage_records",
@@ -5659,6 +5478,12 @@
       "kind": "query",
       "table": "tenant_users",
       "receiptRequired": false
+    },
+    {
+      "name": "tenant.user.patch",
+      "kind": "command",
+      "table": "tenant_users",
+      "receiptRequired": true
     },
     {
       "name": "tenant.user.record_login",
@@ -5749,12 +5574,6 @@
       "kind": "command",
       "table": "timers",
       "receiptRequired": true
-    },
-    {
-      "name": "tofusql.query",
-      "kind": "query",
-      "table": "tofusql_catalog",
-      "receiptRequired": false
     },
     {
       "name": "tool_result_artifact.prune",
@@ -5853,6 +5672,24 @@
       "receiptRequired": true
     },
     {
+      "name": "turn.compaction.load_slice",
+      "kind": "query",
+      "table": "conversation_turns",
+      "receiptRequired": false
+    },
+    {
+      "name": "turn.compaction.seal_episode",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
+    },
+    {
+      "name": "turn.compaction.seal_era",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
+    },
+    {
       "name": "turn.context.read",
       "kind": "query",
       "table": "conversation_turns",
@@ -5901,6 +5738,12 @@
       "receiptRequired": false
     },
     {
+      "name": "turn.frame.fold",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
+    },
+    {
       "name": "turn.get",
       "kind": "query",
       "table": "conversation_turns",
@@ -5908,6 +5751,24 @@
     },
     {
       "name": "turn.image.get",
+      "kind": "query",
+      "table": "conversation_turns",
+      "receiptRequired": false
+    },
+    {
+      "name": "turn.ledger.append_group",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
+    },
+    {
+      "name": "turn.ledger.compile_view",
+      "kind": "query",
+      "table": "conversation_turns",
+      "receiptRequired": false
+    },
+    {
+      "name": "turn.ledger.recall_span",
       "kind": "query",
       "table": "conversation_turns",
       "receiptRequired": false
@@ -5977,6 +5838,12 @@
       "kind": "query",
       "table": "conversation_turns",
       "receiptRequired": false
+    },
+    {
+      "name": "turn.rule_board.mutate",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
     },
     {
       "name": "turn.search.backfill",

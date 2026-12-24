@@ -1,6 +1,6 @@
 //! Pure-Rust checkout landing parsers, lane parsers, impact selection helpers,
 //! content shadow helpers, and modifications history ordering
-//! (`checkout_landing.py`, `lanes.py`, `impact_selection.py`, `content_shadow.py`, `modifications.py`).
+//! (`checkout_landing`, `lanes`, `impact_selection`, `content_shadow`, `modifications`).
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use crate::error::{ProjectError, ProjectResult};
 
 // ═══════════════════════════════════════════════════════
-//  Checkout Landing (`checkout_landing.py`)
+//  Checkout Landing (`checkout_landing`)
 // ═══════════════════════════════════════════════════════
 
 pub fn cl_parse_changes(stdout: &str) -> Vec<Value> {
@@ -86,7 +86,7 @@ pub fn cl_check_staged(listed: &str, steps: &[Value]) -> Vec<String> {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Lanes (`lanes.py`)
+//  Lanes (`lanes`)
 // ═══════════════════════════════════════════════════════
 
 pub fn lanes_is_checkpoint_body(body: &str, trailer: &str) -> bool {
@@ -149,7 +149,7 @@ pub fn lanes_branch_slug(branch: &str) -> String {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Impact Selection (`impact_selection.py`)
+//  Impact Selection (`impact_selection`)
 // ═══════════════════════════════════════════════════════
 
 const MODULE_UNIT: &str = "<module>";
@@ -248,7 +248,7 @@ pub fn imp_conftest_chain(test: &str, known_paths: Option<&HashSet<String>>) -> 
 }
 
 // ═══════════════════════════════════════════════════════
-//  Content Shadow (`content_shadow.py`)
+//  Content Shadow (`content_shadow`)
 // ═══════════════════════════════════════════════════════
 
 pub fn cs_relative(root: &str, path: &str) -> ProjectResult<String> {
@@ -382,7 +382,7 @@ pub fn cs_rewrite_withheld(withheld: &Value, replacements: &HashMap<String, Stri
 }
 
 // ═══════════════════════════════════════════════════════
-//  Modifications (`modifications.py`)
+//  Modifications (`modifications`)
 // ═══════════════════════════════════════════════════════
 
 pub fn mod_default_live_action(mod_type: &str, existed: bool) -> String {

@@ -1,6 +1,6 @@
 //! Node links: one outbound bridge loop per joined server, plus the packaged
 //! app's optional local link to its own server
-//! (`lib/desktop_agent/links.py::NodeLinks`).
+//! (`packages/tofu-node/src`).
 //!
 //! Every link shares one permission set. A remote link gets status, route
 //! repair over its attachment's own candidates and its own browser relay
@@ -37,6 +37,8 @@ struct LinkState {
 
 struct Running {
     label: String,
+    url: String,
+    secret: String,
     stop: Stop,
     relay: Option<Arc<BrowserRelay>>,
     state: Arc<LinkState>,
@@ -133,7 +135,7 @@ impl NodeLinks {
         label: &str,
         mut options: LinkOptions,
         remote: Option<String>,
-    ) -> Running {
+    ) -> std::io::Result<Running> {
         let stop = Stop::new();
         let state = Arc::new(LinkState::default());
         state.enabled.store(true, Ordering::SeqCst);
@@ -168,28 +170,41 @@ impl NodeLinks {
             changed();
         });
         let relay = options.relay.clone();
+        let link_url = options.url.clone();
+        let link_secret = options.secret.clone();
         let agent_id = self.agent_id.clone();
         let permissions = self.permissions.clone();
         let link_stop = stop.clone();
         let done_state = state.clone();
         let done = self.on_change.clone();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("tofu-node-link-{id}"))
             .spawn(move || {
                 run_link(&agent_id, permissions, options, link_stop);
                 done_state.enabled.store(false, Ordering::SeqCst);
                 done();
             })
-            .expect("spawn link thread");
-        Running {
+        {
+            if let Some(r) = &relay {
+                r.close();
+            }
+            return Err(err);
+        }
+        Ok(Running {
             label: label.to_string(),
+            url: link_url,
+            secret: link_secret,
             stop,
             relay,
             state,
-        }
+        })
     }
 
-    fn start_attachment(&self, inner: &mut Inner, record: &Map<String, Value>) {
+    fn start_attachment(
+        &self,
+        inner: &mut Inner,
+        record: &Map<String, Value>,
+    ) -> std::io::Result<()> {
         let id = text(record, "id");
         let url = text(record, "url");
         let label = Some(text(record, "label"))
@@ -215,8 +230,9 @@ impl NodeLinks {
             })),
             relay: BrowserRelay::start(&origins).map(Arc::new),
         };
-        let running = self.spawn(&id, &label, options, Some(id.clone()));
+        let running = self.spawn(&id, &label, options, Some(id.clone()))?;
         inner.links.insert(id, running);
+        Ok(())
     }
 
     /// Start the local link (`(url, capability)`) and every active attachment.
@@ -236,7 +252,9 @@ impl NodeLinks {
                     persist_route: None,
                     relay: None,
                 };
-                let running = self.spawn(LOCAL_LINK, &url, options, None);
+                let running = self
+                    .spawn(LOCAL_LINK, &url, options, None)
+                    .map_err(|err| format!("failed to spawn local link thread: {err}"))?;
                 inner.links.insert(LOCAL_LINK.to_string(), running);
             }
         }
@@ -247,7 +265,8 @@ impl NodeLinks {
                 .unwrap_or("active")
                 == "active";
             if active && !inner.links.contains_key(&text(record, "id")) {
-                self.start_attachment(&mut inner, record);
+                self.start_attachment(&mut inner, record)
+                    .map_err(|err| format!("failed to spawn attachment link thread: {err}"))?;
             }
         }
         drop(inner);
@@ -294,11 +313,74 @@ impl NodeLinks {
             old.stop();
         }
         if inner.running {
-            self.start_attachment(&mut inner, &record);
+            if let Err(err) = self.start_attachment(&mut inner, &record) {
+                drop(inner);
+                (self.on_change)();
+                return Err(JoinError(format!(
+                    "failed to spawn attachment link thread: {err}"
+                )));
+            }
         }
         drop(inner);
         (self.on_change)();
         Ok(record)
+    }
+
+    /// Hot-reload remote attachments from `desktop_agent.json` while running:
+    /// starts newly joined or re-paired active attachments and stops removed
+    /// or deactivated ones without interrupting unchanged links.
+    pub fn sync_from_config(&self) -> Result<bool, String> {
+        let records = config::attachments()?;
+        let mut inner = self.lock();
+        if !inner.running {
+            return Ok(false);
+        }
+        let mut desired: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
+        for record in &records {
+            let active = record
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+                == "active";
+            let id = text(record, "id");
+            if active && !id.is_empty() {
+                desired.insert(id, record);
+            }
+        }
+        let mut changed = false;
+        let stale_ids: Vec<String> = inner
+            .links
+            .keys()
+            .filter(|id| id.as_str() != LOCAL_LINK && !desired.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in stale_ids {
+            if let Some(old) = inner.links.remove(&id) {
+                old.stop();
+                changed = true;
+            }
+        }
+        for (id, record) in desired {
+            let url = text(record, "url");
+            let secret = text(record, "secret");
+            let needs_start = match inner.links.get(&id) {
+                None => true,
+                Some(running) => running.url != url || running.secret != secret,
+            };
+            if needs_start {
+                if let Some(old) = inner.links.remove(&id) {
+                    old.stop();
+                }
+                self.start_attachment(&mut inner, record)
+                    .map_err(|err| format!("failed to spawn attachment link thread: {err}"))?;
+                changed = true;
+            }
+        }
+        drop(inner);
+        if changed {
+            (self.on_change)();
+        }
+        Ok(changed)
     }
 
     /// Leave a joined server: stop its link and drop its attachment.
@@ -381,7 +463,7 @@ impl NodeLinks {
 }
 
 /// Parse one `tofu-node` `Link status (<label>): <Status>` log line into
-/// `(label, status_json)` (matching `lib/desktop_agent/links.py::_parse_rust_status_line`).
+/// `(label, status_json)` (matching `packages/tofu-node/src`).
 pub fn parse_status_line(line: &str) -> Option<(String, Value)> {
     let marker = "Link status (";
     let start = line.find(marker)? + marker.len();
@@ -436,7 +518,7 @@ fn extract_quoted(raw: &str) -> Option<String> {
 }
 
 /// Build UI-facing status rows for the optional local link and every joined server
-/// (matching `lib/desktop_agent/links.py::RustNodeLinks.statuses`).
+/// (matching `packages/tofu-node/src`).
 pub fn build_status_rows(
     local_url: Option<&str>,
     running: bool,

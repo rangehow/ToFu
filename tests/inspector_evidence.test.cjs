@@ -48,3 +48,18 @@ test('empty exact evidence stays unavailable and fetch errors propagate', async 
   const failure = new Error('evidence unavailable');
   await assert.rejects(resolveInspectorView(async () => { throw failure; }, 'child', 1, 'original'), error => error === failure);
 });
+
+test('metadata-only native round receipts resolve instead of claiming expiry', async () => {
+  const calls = [];
+  const receipt = { taskId: 'conversation-attempt:a1', roundNum: 1, kind: 'request', ts: 1700000000000, metadataOnly: true };
+  const view = await resolveInspectorView(async (...args) => {
+    calls.push(args);
+    return args[3] === 'request' ? receipt : null;
+  }, 'conversation-attempt:a1', 1, '');
+  assert.equal(view.kind, 'request');
+  assert.equal(view.payload, receipt);
+  assert.deepEqual(calls, [
+    ['conversation-attempt:a1', 1, '', 'state'],
+    ['conversation-attempt:a1', 1, '', 'request'],
+  ]);
+});

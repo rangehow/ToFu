@@ -1,5 +1,5 @@
 //! Bounded GNU-order directory walk for the `run_command` `find` fast path
-//! (`lib/project_mod/shell_find.py`).
+//! (`packages/tofu-project/src`).
 
 use serde_json::{json, Value};
 use std::fs::{self, ReadDir};
@@ -16,7 +16,6 @@ fn render_path(root_display: &str, parts: &[String]) -> String {
     format!("{trimmed}/{}", parts.join("/"))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn shell_find(
     base: &str,
     root: &str,

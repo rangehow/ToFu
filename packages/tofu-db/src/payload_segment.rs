@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use uuid::Uuid;
@@ -20,9 +20,11 @@ use crate::generated_tofudb_ir::{
     MIN_PAYLOAD_SEGMENT_FILTER_BITS, PAYLOAD_SEGMENT_CACHE_BYTES,
     PAYLOAD_SEGMENT_FILTER_BITS_PER_BLOCK, PAYLOAD_SEGMENT_FILTER_HASH_ROUNDS,
 };
+#[cfg(test)]
+use crate::vfs::sync_all_barrier;
 use crate::vfs::{
-    sync_all_barrier, sync_directory_barrier, DirectoryEntry, FileKind, OpenRequest, RealVfs,
-    SharedReadFile, Vfs, VfsFile,
+    sync_directory_barrier, DirectoryEntry, FileKind, OpenRequest, RealVfs, SharedReadFile, Vfs,
+    VfsFile,
 };
 use crate::FORMAT_VERSION;
 
@@ -107,10 +109,7 @@ thread_local! {
 /// uncompressed. Every other block tries fast Zstd level 1 and stores
 /// compressed only when strictly smaller than raw.
 fn maybe_compress_segment_entry(payload: &[u8]) -> Option<Vec<u8>> {
-    if payload.len() < 128
-        || payload.starts_with(b"TDBHLP01")
-        || payload.starts_with(b"TDBSEG01")
-    {
+    if payload.len() < 128 || payload.starts_with(b"TDBHLP01") || payload.starts_with(b"TDBSEG01") {
         return None;
     }
     let compressed = SEGMENT_COMPRESSOR.with(|cell| {
@@ -131,9 +130,14 @@ fn maybe_compress_segment_entry(payload: &[u8]) -> Option<Vec<u8>> {
 
 fn decompress_segment_entry(stored: &[u8]) -> io::Result<Vec<u8>> {
     if stored.len() <= COMPRESSED_ENTRY_HEADER_BYTES {
-        return Err(invalid_data("compressed payload segment block is truncated"));
+        return Err(invalid_data(
+            "compressed payload segment block is truncated",
+        ));
     }
-    let logical_len = u32::from_le_bytes(stored[..4].try_into().unwrap()) as usize;
+    let len_bytes: [u8; 4] = stored[..4]
+        .try_into()
+        .map_err(|_| invalid_data("compressed payload segment block length truncated"))?;
+    let logical_len = u32::from_le_bytes(len_bytes) as usize;
     if logical_len > MAX_BLOCK_BYTES {
         return Err(invalid_data(
             "compressed payload segment block exceeds maximum size",
@@ -189,7 +193,17 @@ impl SegmentMembershipFilter {
 
     fn position(&self, id: BlockId, round: usize) -> usize {
         let offset = round * 8;
-        (u64::from_le_bytes(id.0[offset..offset + 8].try_into().unwrap()) as usize) & self.mask
+        let word = u64::from_le_bytes([
+            id.0[offset],
+            id.0[offset + 1],
+            id.0[offset + 2],
+            id.0[offset + 3],
+            id.0[offset + 4],
+            id.0[offset + 5],
+            id.0[offset + 6],
+            id.0[offset + 7],
+        ]);
+        (word as usize) & self.mask
     }
 
     fn may_contain(&self, id: BlockId) -> bool {
@@ -333,11 +347,18 @@ struct VerifiedSegmentMembership {
     filter: SegmentMembershipFilter,
 }
 
+struct CachedSegment {
+    segment: Arc<PayloadSegment>,
+    bytes: usize,
+    generation: u64,
+    referenced: AtomicBool,
+}
+
 struct OpenSegmentCache {
-    entries: HashMap<Uuid, (Arc<PayloadSegment>, u64)>,
-    lru: VecDeque<(Uuid, u64)>,
+    entries: HashMap<Uuid, CachedSegment>,
+    clock: VecDeque<(Uuid, u64)>,
+    next_generation: u64,
     resident_bytes: usize,
-    tick: u64,
     budget_bytes: usize,
     // Negative witnesses outlive full-index eviction and cover the whole
     // installed catalog: every packed segment spans the content-ID space, so
@@ -353,9 +374,9 @@ impl OpenSegmentCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            lru: VecDeque::new(),
+            clock: VecDeque::new(),
+            next_generation: 0,
             resident_bytes: 0,
-            tick: 0,
             budget_bytes: open_segment_cache_bytes(),
             memberships: HashMap::new(),
             membership_order: VecDeque::new(),
@@ -394,8 +415,10 @@ impl OpenSegmentCache {
         self.membership_bytes += bytes;
     }
 
-    /// Keep only witnesses of the installed catalog. Dropped segments can
-    /// never be read through the catalog again.
+    /// Keep only witnesses and cached indexes of the installed catalog.
+    /// Dropped segments can never be read through the catalog again; any
+    /// in-flight reader that already cloned an `Arc<PayloadSegment>` keeps
+    /// its own handle until it drops it.
     fn retain_memberships(&mut self, referenced: &HashSet<Uuid>) {
         self.memberships
             .retain(|segment_id, _| referenced.contains(segment_id));
@@ -406,6 +429,35 @@ impl OpenSegmentCache {
             .values()
             .map(|membership| membership.filter.allocated_bytes())
             .sum();
+        if self.memberships.is_empty() {
+            self.memberships = HashMap::new();
+            self.membership_order = VecDeque::new();
+        } else if self.memberships.capacity() > self.memberships.len().saturating_mul(4) {
+            self.memberships.shrink_to_fit();
+        }
+        let entries_before = self.entries.len();
+        self.entries
+            .retain(|segment_id, _| referenced.contains(segment_id));
+        if self.entries.len() != entries_before {
+            self.resident_bytes = self.entries.values().map(|entry| entry.bytes).sum();
+            if self.entries.is_empty() {
+                self.entries = HashMap::new();
+                self.clock = VecDeque::new();
+            } else {
+                let entries = &self.entries;
+                self.clock.retain(|(id, generation)| {
+                    entries
+                        .get(id)
+                        .is_some_and(|entry| entry.generation == *generation)
+                });
+                if self.clock.capacity() > self.clock.len().saturating_mul(2) {
+                    self.clock.shrink_to_fit();
+                }
+                if self.entries.capacity() > self.entries.len().saturating_mul(4) {
+                    self.entries.shrink_to_fit();
+                }
+            }
+        }
     }
 
     fn may_contain(
@@ -434,36 +486,20 @@ impl OpenSegmentCache {
             + segment.membership_filter.allocated_bytes()
     }
 
-    fn note_recency(&mut self, segment_id: Uuid, tick: u64) {
-        // Compact before pushing, so VecDeque never allocates beyond the
-        // declared record bound. Current ticks preserve exact LRU order.
-        if self.lru.len() >= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS {
-            self.lru.retain(|(id, previous_tick)| {
-                self.entries
-                    .get(id)
-                    .is_some_and(|(_, current_tick)| current_tick == previous_tick)
-            });
-        }
-        self.lru.push_back((segment_id, tick));
-    }
-
     /// A resident verified index without refreshing its recency: one
     /// whole-store pass must not reorder the read path's working set.
     fn peek(&self, segment_id: Uuid) -> Option<Arc<PayloadSegment>> {
         self.entries
             .get(&segment_id)
-            .map(|(segment, _)| Arc::clone(segment))
+            .map(|entry| Arc::clone(&entry.segment))
     }
 
-    fn get(&mut self, segment_id: Uuid) -> Option<Arc<PayloadSegment>> {
-        let (segment, _) = self.entries.get(&segment_id)?;
-        let segment = Arc::clone(segment);
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.entries
-            .insert(segment_id, (Arc::clone(&segment), tick));
-        self.note_recency(segment_id, tick);
-        Some(segment)
+    fn get(&self, segment_id: Uuid) -> Option<Arc<PayloadSegment>> {
+        let entry = self.entries.get(&segment_id)?;
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(Arc::clone(&entry.segment))
     }
 
     fn insert(&mut self, segment: Arc<PayloadSegment>) {
@@ -473,16 +509,37 @@ impl OpenSegmentCache {
         if bytes > self.budget_bytes {
             return;
         }
-        if let Some((existing, _)) = self.entries.remove(&segment_id) {
-            self.resident_bytes -= Self::entry_bytes(&existing);
+        if let Some(existing) = self.entries.get_mut(&segment_id) {
+            self.resident_bytes -= existing.bytes;
+            existing.segment = segment;
+            existing.bytes = bytes;
+            existing.referenced.store(true, Ordering::Relaxed);
+            self.resident_bytes += bytes;
+        } else {
+            while !self.entries.is_empty()
+                && (self.resident_bytes.saturating_add(bytes) > self.budget_bytes
+                    || self.entries.len() >= OPEN_SEGMENT_CACHE_MAX_SEGMENTS)
+            {
+                if !self.evict_one() {
+                    break;
+                }
+            }
+            let generation = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1);
+            self.resident_bytes += bytes;
+            #[cfg(test)]
+            read_path_counters::note_index_admission();
+            self.entries.insert(
+                segment_id,
+                CachedSegment {
+                    segment,
+                    bytes,
+                    generation,
+                    referenced: AtomicBool::new(false),
+                },
+            );
+            self.clock.push_back((segment_id, generation));
         }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.resident_bytes += bytes;
-        #[cfg(test)]
-        read_path_counters::note_index_admission();
-        self.entries.insert(segment_id, (segment, tick));
-        self.note_recency(segment_id, tick);
         self.evict_to_budget();
     }
 
@@ -491,27 +548,46 @@ impl OpenSegmentCache {
             self.membership_bytes -= old.filter.allocated_bytes();
             self.membership_order.retain(|id| *id != segment_id);
         }
-        if let Some((segment, _)) = self.entries.remove(&segment_id) {
-            self.resident_bytes -= Self::entry_bytes(&segment);
+        if let Some(removed) = self.entries.remove(&segment_id) {
+            self.resident_bytes -= removed.bytes;
+            if self.entries.is_empty() {
+                self.clock.clear();
+            } else if self.clock.len() > self.entries.len().saturating_mul(2) {
+                let entries = &self.entries;
+                self.clock.retain(|(id, generation)| {
+                    entries
+                        .get(id)
+                        .is_some_and(|entry| entry.generation == *generation)
+                });
+            }
         }
     }
 
-    fn evict_to_budget(&mut self) {
-        while self.resident_bytes > self.budget_bytes
-            || self.entries.len() > OPEN_SEGMENT_CACHE_MAX_SEGMENTS
-        {
-            let Some((candidate, candidate_tick)) = self.lru.pop_front() else {
-                break;
+    fn evict_one(&mut self) -> bool {
+        while let Some((candidate, generation)) = self.clock.pop_front() {
+            let Some(entry) = self
+                .entries
+                .get(&candidate)
+                .filter(|entry| entry.generation == generation)
+            else {
+                continue;
             };
-            match self.entries.get(&candidate) {
-                Some((_, tick)) if *tick == candidate_tick => {
-                    if let Some((segment, _)) = self.entries.remove(&candidate) {
-                        self.resident_bytes -= Self::entry_bytes(&segment);
-                    }
-                }
-                _ => continue,
+            if entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(false, Ordering::Relaxed);
+                self.clock.push_back((candidate, generation));
+            } else if let Some(removed) = self.entries.remove(&candidate) {
+                self.resident_bytes -= removed.bytes;
+                return true;
             }
         }
+        false
+    }
+
+    fn evict_to_budget(&mut self) {
+        while (self.resident_bytes > self.budget_bytes
+            || self.entries.len() > OPEN_SEGMENT_CACHE_MAX_SEGMENTS)
+            && self.evict_one()
+        {}
     }
 }
 
@@ -837,7 +913,12 @@ pub(crate) fn with_supported_segment_version_for_test<T>(
 /// (magic, version, identity and layout) and no payload byte; the scan stops
 /// at the first newer segment. Staging files (`.new-*`) are not segments yet
 /// and are skipped. Returns how many segment headers it read.
-fn scan_segment_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::Result<u64> {
+pub(crate) fn scan_legacy_segment_headers(
+    data_dir: &Path,
+    vfs: &dyn Vfs,
+    manifest: &mut crate::store_format::StoreFormatManifest,
+) -> io::Result<u64> {
+    let supported = supported_segment_version();
     let root = data_dir.join("payload-segments");
     let mut scanned = 0_u64;
     for entry in vfs.read_directory_entries(&root)? {
@@ -854,7 +935,7 @@ fn scan_segment_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::R
         if kind != FileKind::File {
             continue;
         }
-        scanned += scan_segment_header(vfs, &entry.path, data_dir, supported)?;
+        scanned += scan_segment_header(vfs, &entry.path, data_dir, supported, manifest)?;
     }
     Ok(scanned)
 }
@@ -864,6 +945,7 @@ fn scan_segment_header(
     path: &Path,
     authority: &Path,
     supported: u32,
+    manifest: &mut crate::store_format::StoreFormatManifest,
 ) -> io::Result<u64> {
     let mut file = match vfs.open(
         path,
@@ -889,7 +971,10 @@ fn scan_segment_header(
     if &header[..8] != HEADER_MAGIC {
         return Ok(0);
     }
-    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let version_bytes: [u8; 4] = header[8..12]
+        .try_into()
+        .map_err(|_| invalid_data("payload segment header version truncated"))?;
+    let version = u32::from_le_bytes(version_bytes);
     if version > supported {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -901,7 +986,19 @@ fn scan_segment_header(
             ),
         ));
     }
+    manifest.observe_segment(authority, path, version);
     Ok(1)
+}
+
+#[cfg(test)]
+fn scan_segment_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::Result<u64> {
+    with_supported_segment_version_for_test(supported, || {
+        scan_legacy_segment_headers(
+            data_dir,
+            vfs,
+            &mut crate::store_format::StoreFormatManifest::initial(),
+        )
+    })
 }
 
 pub struct PayloadSegmentStore {
@@ -947,13 +1044,12 @@ impl PayloadSegmentStore {
     }
 
     pub fn open_with_vfs(data_dir: &Path, vfs: Arc<dyn Vfs>) -> io::Result<Self> {
-        let loaded_format =
-            crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
+        let loaded_format = crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
         let store_format = crate::store_format::StoreFormatTracker::from_loaded(
             data_dir,
             Arc::clone(&vfs),
             loaded_format.clone(),
-        );
+        )?;
         Self::open_with_vfs_and_format(data_dir, vfs, loaded_format.as_ref(), store_format)
     }
 
@@ -976,7 +1072,8 @@ impl PayloadSegmentStore {
                 manifest.validate_segment_version(data_dir, supported_segment_version())?;
             }
             None => {
-                scan_segment_headers(data_dir, vfs.as_ref(), supported_segment_version())?;
+                // The tracker scanned both file families before returning.
+                store_format.persist_initial_if_absent();
             }
         }
         Ok(Self {
@@ -1084,14 +1181,16 @@ impl PayloadSegmentStore {
         drop(released);
     }
 
-    pub fn create<F>(
+    pub fn create<B, F>(
         &self,
         segment_id: Uuid,
         mut block_ids: Vec<BlockId>,
         mut read_payload: F,
     ) -> io::Result<PayloadSegment>
     where
-        F: FnMut(BlockId) -> io::Result<Vec<u8>>,
+        B: std::ops::Deref,
+        B::Target: AsRef<[u8]>,
+        F: FnMut(BlockId) -> io::Result<B>,
     {
         if block_ids.is_empty() || block_ids.len() > MAX_SEGMENT_BLOCKS {
             return Err(io::Error::new(
@@ -1138,15 +1237,18 @@ impl PayloadSegmentStore {
             let mut write_offset = HEADER_BYTES as u64;
             for block_id in block_ids {
                 let payload = read_payload(block_id)?;
-                if payload.len() > MAX_BLOCK_BYTES || BlockId::for_payload(&payload) != block_id {
+                let raw_slice: &[u8] = (*payload).as_ref();
+                if raw_slice.len() > MAX_BLOCK_BYTES || BlockId::for_payload(raw_slice) != block_id
+                {
                     return Err(invalid_data("payload segment source block is invalid"));
                 }
-                let (stored_bytes, compressed) = match maybe_compress_segment_entry(&payload) {
+                let compressed_buf = maybe_compress_segment_entry(raw_slice);
+                let (stored_bytes, compressed): (&[u8], bool) = match &compressed_buf {
                     Some(compressed) => {
                         any_compressed = true;
-                        (compressed, true)
+                        (compressed.as_slice(), true)
                     }
-                    None => (payload, false),
+                    None => (raw_slice, false),
                 };
                 let stored_len = stored_bytes.len() as u64;
                 payload_bytes = payload_bytes.checked_add(stored_len).ok_or_else(|| {
@@ -1166,21 +1268,21 @@ impl PayloadSegmentStore {
                         write_buffer.clear();
                     }
                     if stored_bytes.len() > SEGMENT_WRITE_BUFFER_BYTES {
-                        file.write_all_at(write_offset, &stored_bytes)?;
+                        file.write_all_at(write_offset, stored_bytes)?;
                         write_offset += stored_len;
                     } else {
-                        write_buffer.extend_from_slice(&stored_bytes);
+                        write_buffer.extend_from_slice(stored_bytes);
                     }
                 } else {
-                    write_buffer.extend_from_slice(&stored_bytes);
+                    write_buffer.extend_from_slice(stored_bytes);
                 }
-                let encoded_len = (stored_bytes.len() as u32)
-                    | if compressed { COMPRESSED_LEN_FLAG } else { 0 };
+                let encoded_len =
+                    (stored_bytes.len() as u32) | if compressed { COMPRESSED_LEN_FLAG } else { 0 };
                 entries.push(IndexEntry {
                     block_id,
                     payload_offset,
                     payload_len: encoded_len,
-                    payload_crc32c: crc32c::crc32c(&stored_bytes),
+                    payload_crc32c: crc32c::crc32c(stored_bytes),
                 });
             }
 
@@ -1199,9 +1301,8 @@ impl PayloadSegmentStore {
             file.write_all_at(index_offset, &index)?;
             let trailer = encode_trailer(&header, &index, index_offset);
             file.write_all_at(index_offset + index.len() as u64, &trailer)?;
-            sync_all_barrier(file.as_mut())?;
             self.store_format
-                .record_segment_version(version, &destination)?;
+                .sync_segment(file.as_mut(), version, &destination)?;
             self.vfs.rename(&temporary, &destination)?;
             sync_directory_barrier(self.vfs.as_ref(), &self.root)
         })();
@@ -1210,6 +1311,32 @@ impl PayloadSegmentStore {
         }
         write_result?;
         self.open_segment(segment_id)
+    }
+
+    /// Creates a segment and returns both its manifest reference and the
+    /// post-fsync read-back verified segment handle so callers can install it
+    /// directly without re-opening and re-verifying the index a second time.
+    pub(crate) fn create_verified<B, F>(
+        &self,
+        segment_id: Uuid,
+        block_ids: Vec<BlockId>,
+        read_payload: F,
+    ) -> io::Result<(
+        crate::payload_manifest::PayloadSegmentReference,
+        Arc<PayloadSegment>,
+    )>
+    where
+        B: std::ops::Deref,
+        B::Target: AsRef<[u8]>,
+        F: FnMut(BlockId) -> io::Result<B>,
+    {
+        let segment = self.create(segment_id, block_ids, read_payload)?;
+        let reference = crate::payload_manifest::PayloadSegmentReference::new(
+            segment.metadata(),
+            segment.first_block_id(),
+            segment.last_block_id(),
+        )?;
+        Ok((reference, Arc::new(segment)))
     }
 
     /// Verifying open for GC admission, compaction, packing and integrity
@@ -1298,7 +1425,10 @@ fn verify_segment_framing(
     let mut header = [0_u8; HEADER_BYTES];
     file.read_exact_at(0, &mut header)?;
     if &header[..8] == HEADER_MAGIC {
-        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let version_bytes: [u8; 4] = header[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("payload segment header version truncated"))?;
+        let version = u32::from_le_bytes(version_bytes);
         let supported = supported_segment_version();
         if version > supported {
             return Err(io::Error::new(
@@ -1321,8 +1451,14 @@ fn verify_segment_framing(
 
     let mut trailer = [0_u8; TRAILER_BYTES];
     file.read_exact_at(file_bytes - TRAILER_BYTES as u64, &mut trailer)?;
-    let index_offset = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
-    let index_bytes = u64::from_le_bytes(trailer[16..24].try_into().unwrap());
+    let index_offset_bytes: [u8; 8] = trailer[8..16]
+        .try_into()
+        .map_err(|_| invalid_data("payload segment trailer offset truncated"))?;
+    let index_bytes_arr: [u8; 8] = trailer[16..24]
+        .try_into()
+        .map_err(|_| invalid_data("payload segment trailer length truncated"))?;
+    let index_offset = u64::from_le_bytes(index_offset_bytes);
+    let index_bytes = u64::from_le_bytes(index_bytes_arr);
     let expected_index_bytes = block_count as u64 * INDEX_ENTRY_BYTES as u64;
     let expected_index_offset = (HEADER_BYTES as u64)
         .checked_add(payload_bytes)
@@ -1342,7 +1478,10 @@ fn verify_segment_framing(
     }
     let mut index = vec![0_u8; index_bytes as usize];
     file.read_exact_at(index_offset, &mut index)?;
-    let stored_crc = u32::from_le_bytes(trailer[24..28].try_into().unwrap());
+    let crc_bytes: [u8; 4] = trailer[24..28]
+        .try_into()
+        .map_err(|_| invalid_data("payload segment trailer crc truncated"))?;
+    let stored_crc = u32::from_le_bytes(crc_bytes);
     if stored_crc != crc32c::crc32c(&index)
         || trailer[28..] != trailer_digest(&header, &index, &trailer[..28])
     {
@@ -1420,17 +1559,19 @@ impl PayloadSegmentStore {
     }
 
     pub fn set_open_segment_cache_budget_bytes(&self, budget_bytes: usize) -> io::Result<()> {
-        self.open_cache
+        let mut cache = self
+            .open_cache
             .write()
-            .map_err(|_| io::Error::other("open segment cache lock was poisoned"))?
-            .budget_bytes = budget_bytes;
+            .map_err(|_| io::Error::other("open segment cache lock was poisoned"))?;
+        cache.budget_bytes = budget_bytes;
+        cache.evict_to_budget();
         Ok(())
     }
 
     pub fn open_segment_cached(&self, segment_id: Uuid) -> io::Result<Arc<PayloadSegment>> {
         if let Some(segment) = self
             .open_cache
-            .write()
+            .read()
             .map_err(|_| io::Error::other("open segment cache lock was poisoned"))?
             .get(segment_id)
         {
@@ -1583,64 +1724,105 @@ impl PayloadSegmentStore {
         Ok(reclaimed)
     }
 
+    fn inspect_orphan_entry(
+        &self,
+        path: &Path,
+        referenced_segment_ids: &BTreeSet<Uuid>,
+        skip_temporary: bool,
+        candidate: &mut Option<PayloadSegmentOrphanCandidate>,
+        more_candidates: &mut bool,
+    ) -> io::Result<()> {
+        let file_name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| invalid_data("payload segment filename is not UTF-8"))?;
+        let segment_id = parse_complete_segment_name(file_name)?;
+        let is_temporary = parse_temporary_segment_name(file_name)?;
+        if segment_id.is_none() && !is_temporary {
+            return Err(invalid_data(
+                "payload segment directory has an unknown entry",
+            ));
+        }
+        // A temporary filename is independent of its output UUID. The
+        // engine defers these candidates while a worker owns any build.
+        if is_temporary && skip_temporary {
+            *more_candidates = true;
+            return Ok(());
+        }
+        if segment_id.is_some_and(|id| referenced_segment_ids.contains(&id)) {
+            return Ok(());
+        }
+        if candidate.is_some() {
+            *more_candidates = true;
+            return Ok(());
+        }
+        if self.vfs.metadata(path)? != FileKind::File {
+            return Err(invalid_data("payload segment orphan is not a regular file"));
+        }
+        let file_bytes = open_read(self.vfs.as_ref(), path)?.len()?;
+        if file_bytes > MAX_SEGMENT_FILE_BYTES {
+            return Err(invalid_data(
+                "payload segment orphan exceeds the file bound",
+            ));
+        }
+        *candidate = Some(PayloadSegmentOrphanCandidate {
+            file_name: file_name.to_owned(),
+            segment_id,
+            file_bytes,
+        });
+        Ok(())
+    }
+
     pub(crate) fn plan_orphan_file(
         &self,
         referenced_segment_ids: &BTreeSet<Uuid>,
         skip_temporary: bool,
     ) -> io::Result<PayloadSegmentOrphanPlan> {
-        if referenced_segment_ids.len() >= MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED {
-            return Err(invalid_data(
-                "payload manifest exceeds orphan scan admission bound",
-            ));
-        }
         let bounded = self
             .vfs
             .read_directory_bounded(&self.root, MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED)?;
         let mut candidate = None;
         let mut more_candidates = bounded.has_more;
         for path in &bounded.entries {
-            let file_name = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| invalid_data("payload segment filename is not UTF-8"))?;
-            let segment_id = parse_complete_segment_name(file_name)?;
-            let is_temporary = parse_temporary_segment_name(file_name)?;
-            if segment_id.is_none() && !is_temporary {
-                return Err(invalid_data(
-                    "payload segment directory has an unknown entry",
-                ));
-            }
-            // A temporary filename is independent of its output UUID. The
-            // engine defers these candidates while a worker owns any build.
-            if is_temporary && skip_temporary {
-                more_candidates = true;
-                continue;
-            }
-            if segment_id.is_some_and(|id| referenced_segment_ids.contains(&id)) {
-                continue;
-            }
-            if self.vfs.metadata(path)? != FileKind::File {
-                return Err(invalid_data("payload segment orphan is not a regular file"));
-            }
-            let file_bytes = open_read(self.vfs.as_ref(), path)?.len()?;
-            if file_bytes > MAX_SEGMENT_FILE_BYTES {
-                return Err(invalid_data(
-                    "payload segment orphan exceeds the file bound",
-                ));
-            }
-            let next = PayloadSegmentOrphanCandidate {
-                file_name: file_name.to_owned(),
-                segment_id,
-                file_bytes,
-            };
-            if candidate.is_some() {
-                more_candidates = true;
-            } else {
-                candidate = Some(next);
+            self.inspect_orphan_entry(
+                path,
+                referenced_segment_ids,
+                skip_temporary,
+                &mut candidate,
+                &mut more_candidates,
+            )?;
+        }
+        if candidate.is_some() || !bounded.has_more {
+            return Ok(PayloadSegmentOrphanPlan {
+                scanned_files: u32::try_from(bounded.entries.len()).unwrap_or(u32::MAX),
+                candidate,
+                more_candidates,
+            });
+        }
+        // Every entry in the initial bounded slice was referenced or a skipped
+        // temporary while additional directory entries exist (e.g. a full
+        // catalog with deferred retirements exceeding 4,163 files). Stream
+        // past referenced entries without hard-failing, bounding stat/open
+        // work to the single candidate returned per round.
+        drop(bounded);
+        let entries = self.vfs.read_directory_entries(&self.root)?;
+        let mut scanned_files = 0_usize;
+        more_candidates = false;
+        for DirectoryEntry { path, .. } in &entries {
+            scanned_files += 1;
+            self.inspect_orphan_entry(
+                path,
+                referenced_segment_ids,
+                skip_temporary,
+                &mut candidate,
+                &mut more_candidates,
+            )?;
+            if candidate.is_some() && more_candidates {
+                break;
             }
         }
         Ok(PayloadSegmentOrphanPlan {
-            scanned_files: bounded.entries.len() as u32,
+            scanned_files: u32::try_from(scanned_files).unwrap_or(u32::MAX),
             candidate,
             more_candidates,
         })
@@ -1866,8 +2048,6 @@ const LOCATION_POSITION_BITS: u32 = 16;
 const LOCATION_ORDINAL_BITS: u32 = 12;
 const LOCATION_PREFIX_MASK: u64 = u64::MAX << (LOCATION_ORDINAL_BITS + LOCATION_POSITION_BITS);
 const LOCATION_ORDINAL_MASK: u64 = ((1 << LOCATION_ORDINAL_BITS) - 1) << LOCATION_POSITION_BITS;
-/// The most entries one table can hold: every ordinal at every position.
-const MAX_LOCATION_ENTRIES: usize = 1 << (LOCATION_ORDINAL_BITS + LOCATION_POSITION_BITS);
 const _: () = assert!(MAX_SEGMENT_BLOCKS <= 1 << LOCATION_POSITION_BITS);
 const _: () = assert!(crate::payload_manifest::MAX_PAYLOAD_SEGMENTS <= 1 << LOCATION_ORDINAL_BITS);
 
@@ -1881,17 +2061,108 @@ const _: () = assert!(crate::payload_manifest::MAX_PAYLOAD_SEGMENTS <= 1 << LOCA
 /// index could not be verified are absent; their blocks take the exact path.
 /// `segments` holds the indexed segments only, in ordinal order.
 #[derive(Clone)]
-pub(crate) struct CatalogLocationTable {
+struct LocationRun {
     segments: Vec<crate::payload_manifest::PayloadSegmentReference>,
     entries: Vec<u64>,
     /// Start of each leading-ID-byte run in `entries`, then the end.
     byte_starts: Vec<usize>,
+}
+
+impl LocationRun {
+    fn resident_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<u64>()
+            + self.byte_starts.capacity() * std::mem::size_of::<usize>()
+            + self.segments.capacity()
+                * std::mem::size_of::<crate::payload_manifest::PayloadSegmentReference>()
+    }
+}
+
+/// One positioned run inside [`CatalogLocationTable`].
+///
+/// Immutable `run` arrays are shared zero-copy across catalog publications via
+/// `Arc` on pure additions. Whenever a segment is dropped from a run, that run
+/// is compacted immediately to its exact live entries so repeated GC and
+/// consolidation epochs never accumulate dead tombstones in RAM.
+#[derive(Clone)]
+struct PositionedRun {
+    base_ordinal: usize,
+    run: Arc<LocationRun>,
+}
+
+/// Multi-run logarithmic (Bentley-Saxe) catalog location index.
+///
+/// - Pure segment additions share every untouched [`LocationRun`] zero-copy via
+///   `Arc` and only sort the newly added segment(s) in an exact-sized buffer.
+/// - Segment drops/replacements compact only the affected run(s) immediately to
+///   exact live capacity (zero dead tombstones retained across epochs).
+/// - Trailing runs merge when `runs[k - 1].entries.len() <= runs[k].entries.len()`
+///   (at most `ceil(log2(blocks))` runs, zero tuning hyperparameters).
+#[derive(Clone)]
+pub(crate) struct CatalogLocationTable {
+    segments: Vec<crate::payload_manifest::PayloadSegmentReference>,
+    runs: Vec<PositionedRun>,
+    located_blocks: usize,
     unindexed_segments: usize,
 }
 
 impl CatalogLocationTable {
+    fn from_single_run(
+        segments: Vec<crate::payload_manifest::PayloadSegmentReference>,
+        entries: Vec<u64>,
+        byte_starts: Vec<usize>,
+        unindexed_segments: usize,
+    ) -> Self {
+        let located_blocks = entries.len();
+        let runs = if segments.is_empty() && entries.is_empty() {
+            Vec::new()
+        } else {
+            vec![PositionedRun {
+                base_ordinal: 0,
+                run: Arc::new(LocationRun {
+                    segments: segments.clone(),
+                    entries,
+                    byte_starts,
+                }),
+            }]
+        };
+        Self {
+            segments,
+            runs,
+            located_blocks,
+            unindexed_segments,
+        }
+    }
+
+    fn from_runs(runs: Vec<Arc<LocationRun>>, unindexed_segments: usize) -> Self {
+        let total_segments: usize = runs.iter().map(|run| run.segments.len()).sum();
+        let mut segments = Vec::with_capacity(total_segments);
+        let mut positioned = Vec::with_capacity(runs.len());
+        let mut located_blocks = 0usize;
+        for run in runs {
+            located_blocks += run.entries.len();
+            let base_ordinal = segments.len();
+            segments.extend_from_slice(&run.segments);
+            positioned.push(PositionedRun { base_ordinal, run });
+        }
+        Self {
+            segments,
+            runs: positioned,
+            located_blocks,
+            unindexed_segments,
+        }
+    }
+
     fn prefix(block_id: BlockId) -> u64 {
-        u64::from_be_bytes(block_id.0[..8].try_into().unwrap()) & LOCATION_PREFIX_MASK
+        u64::from_be_bytes([
+            block_id.0[0],
+            block_id.0[1],
+            block_id.0[2],
+            block_id.0[3],
+            block_id.0[4],
+            block_id.0[5],
+            block_id.0[6],
+            block_id.0[7],
+        ]) & LOCATION_PREFIX_MASK
     }
 
     fn entry(block_id: BlockId, ordinal: usize, position: usize) -> u64 {
@@ -1916,16 +2187,19 @@ impl CatalogLocationTable {
     > + '_ {
         let prefix = Self::prefix(block_id);
         let leading = usize::from(block_id.0[0]);
-        let run = &self.entries[self.byte_starts[leading]..self.byte_starts[leading + 1]];
-        let start = run.partition_point(|entry| entry & LOCATION_PREFIX_MASK < prefix);
-        run[start..]
-            .iter()
-            .take_while(move |entry| *entry & LOCATION_PREFIX_MASK == prefix)
-            .map(|entry| {
-                let ordinal = Self::ordinal(*entry);
-                let position = (entry & ((1 << LOCATION_POSITION_BITS) - 1)) as u32;
-                (ordinal, &self.segments[ordinal], position)
-            })
+        self.runs.iter().flat_map(move |pr| {
+            let run_slice =
+                &pr.run.entries[pr.run.byte_starts[leading]..pr.run.byte_starts[leading + 1]];
+            let start = run_slice.partition_point(|entry| entry & LOCATION_PREFIX_MASK < prefix);
+            run_slice[start..]
+                .iter()
+                .take_while(move |entry| *entry & LOCATION_PREFIX_MASK == prefix)
+                .map(move |entry| {
+                    let table_ordinal = pr.base_ordinal + Self::ordinal(*entry);
+                    let position = (entry & ((1 << LOCATION_POSITION_BITS) - 1)) as u32;
+                    (table_ordinal, &self.segments[table_ordinal], position)
+                })
+        })
     }
 
     /// The indexed segments, in ordinal order.
@@ -1934,7 +2208,7 @@ impl CatalogLocationTable {
     }
 
     pub(crate) fn located_blocks(&self) -> usize {
-        self.entries.len()
+        self.located_blocks
     }
 
     pub(crate) fn unindexed_segments(&self) -> usize {
@@ -1942,35 +2216,47 @@ impl CatalogLocationTable {
     }
 
     pub(crate) fn resident_bytes(&self) -> usize {
-        self.entries.capacity() * std::mem::size_of::<u64>()
-            + self.byte_starts.capacity() * std::mem::size_of::<usize>()
+        self.runs
+            .iter()
+            .map(|pr| pr.run.resident_bytes())
+            .sum::<usize>()
             + self.segments.capacity()
                 * std::mem::size_of::<crate::payload_manifest::PayloadSegmentReference>()
     }
 
-    /// The address of the entries allocation, to tell reuse from allocation.
+    /// The address of the primary run's entries allocation, to tell reuse/sharing from allocation.
     #[cfg(test)]
     pub(crate) fn entries_allocation_for_test(&self) -> usize {
-        self.entries.as_ptr() as usize
+        self.runs
+            .first()
+            .map_or(0, |pr| pr.run.entries.as_ptr() as usize)
     }
 
     #[cfg(test)]
     pub(crate) fn entries_capacity_for_test(&self) -> usize {
-        self.entries.capacity()
+        self.runs.first().map_or(0, |pr| pr.run.entries.capacity())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_count_for_test(&self) -> usize {
+        self.runs.len()
     }
 
     /// Every entry as (ID prefix, segment, index position), independent of
     /// ordinal numbering and of entry order within one prefix.
     #[cfg(test)]
     pub(crate) fn located_entries_for_test(&self) -> BTreeSet<(u64, Uuid, u64)> {
-        self.entries
+        self.runs
             .iter()
-            .map(|entry| {
-                (
-                    entry & LOCATION_PREFIX_MASK,
-                    self.segments[Self::ordinal(*entry)].segment_id,
-                    entry & ((1 << LOCATION_POSITION_BITS) - 1),
-                )
+            .flat_map(|pr| {
+                pr.run.entries.iter().map(move |entry| {
+                    let local_ordinal = Self::ordinal(*entry);
+                    (
+                        entry & LOCATION_PREFIX_MASK,
+                        pr.run.segments[local_ordinal].segment_id,
+                        entry & ((1 << LOCATION_POSITION_BITS) - 1),
+                    )
+                })
             })
             .collect()
     }
@@ -1981,18 +2267,74 @@ impl CatalogLocationTable {
     pub(crate) fn misplace_for_test(&mut self, block_id: BlockId) -> usize {
         let prefix = Self::prefix(block_id);
         let mut misplaced = 0;
-        for entry in self
-            .entries
-            .iter_mut()
-            .filter(|entry| **entry & LOCATION_PREFIX_MASK == prefix)
-        {
-            let count = u64::from(self.segments[Self::ordinal(*entry)].block_count);
-            let position = *entry & ((1 << LOCATION_POSITION_BITS) - 1);
-            *entry = (*entry & !((1 << LOCATION_POSITION_BITS) - 1)) | ((position + 1) % count);
-            misplaced += 1;
+        for pr in &mut self.runs {
+            let run = Arc::make_mut(&mut pr.run);
+            for entry in run
+                .entries
+                .iter_mut()
+                .filter(|entry| **entry & LOCATION_PREFIX_MASK == prefix)
+            {
+                let local_ordinal = Self::ordinal(*entry);
+                let count = u64::from(run.segments[local_ordinal].block_count);
+                let position = *entry & ((1 << LOCATION_POSITION_BITS) - 1);
+                *entry = (*entry & !((1 << LOCATION_POSITION_BITS) - 1)) | ((position + 1) % count);
+                misplaced += 1;
+            }
         }
         misplaced
     }
+}
+
+fn take_spare_entries(spare_buffers: &mut Vec<Vec<u64>>, needed: usize) -> Vec<u64> {
+    if let Some(pos) = spare_buffers
+        .iter()
+        .position(|buf| buf.capacity() >= needed && buf.capacity() <= needed.saturating_mul(2))
+    {
+        let mut buf = spare_buffers.swap_remove(pos);
+        buf.clear();
+        return buf;
+    }
+    Vec::with_capacity(needed)
+}
+
+fn merge_location_runs(
+    left: &LocationRun,
+    right: &LocationRun,
+    spare_buffers: &mut Vec<Vec<u64>>,
+) -> Arc<LocationRun> {
+    let mut segments = Vec::with_capacity(left.segments.len() + right.segments.len());
+    segments.extend_from_slice(&left.segments);
+    let right_offset = left.segments.len() as u64;
+    segments.extend_from_slice(&right.segments);
+    let needed = left.entries.len() + right.entries.len();
+    let mut entries = take_spare_entries(spare_buffers, needed);
+    let left_entries = &left.entries;
+    let right_entries = &right.entries;
+    let mut li = 0usize;
+    let mut ri = 0usize;
+    let shift_right = |raw: u64| -> u64 {
+        let ord = CatalogLocationTable::ordinal(raw) as u64 + right_offset;
+        (raw & !LOCATION_ORDINAL_MASK) | (ord << LOCATION_POSITION_BITS)
+    };
+    while li < left_entries.len() && ri < right_entries.len() {
+        let le = left_entries[li];
+        let re = right_entries[ri];
+        if (le & LOCATION_PREFIX_MASK) <= (re & LOCATION_PREFIX_MASK) {
+            entries.push(le);
+            li += 1;
+        } else {
+            entries.push(shift_right(re));
+            ri += 1;
+        }
+    }
+    entries.extend_from_slice(&left_entries[li..]);
+    entries.extend(right_entries[ri..].iter().copied().map(shift_right));
+    let byte_starts = location_byte_starts(&entries);
+    Arc::new(LocationRun {
+        segments,
+        entries,
+        byte_starts,
+    })
 }
 
 impl PayloadSegmentStore {
@@ -2057,6 +2399,10 @@ impl PayloadSegmentStore {
                 }
             }
         }
+        if unindexed_segments > 0 {
+            segments.shrink_to_fit();
+            entries.shrink_to_fit();
+        }
         let byte_starts = sort_locations(&mut entries, &mut check)?;
         let located = selected
             .iter()
@@ -2070,12 +2416,12 @@ impl PayloadSegmentStore {
             })
             .collect();
         Ok((
-            CatalogLocationTable {
+            CatalogLocationTable::from_single_run(
                 segments,
                 entries,
                 byte_starts,
                 unindexed_segments,
-            },
+            ),
             located,
             unverified,
         ))
@@ -2105,77 +2451,126 @@ impl PayloadSegmentStore {
             .iter()
             .map(|reference| (reference.segment_id, reference))
             .collect();
-        let (mut segments, mut entries) = match spare {
-            Some(spare) => (spare.segments, spare.entries),
-            None => (Vec::with_capacity(catalog.len()), Vec::new()),
-        };
-        segments.clear();
-        let mut renumbered = vec![None; previous.segments.len()];
-        for (ordinal, reference) in previous.segments.iter().enumerate() {
-            if named
-                .get(&reference.segment_id)
-                .is_some_and(|current| *current == reference)
-            {
-                renumbered[ordinal] = Some(segments.len() as u64);
-                segments.push(*reference);
-            }
-        }
-        let kept_blocks: usize = segments
-            .iter()
-            .map(|reference| reference.block_count as usize)
-            .sum();
-        let kept: HashSet<Uuid> = segments
-            .iter()
-            .map(|reference| reference.segment_id)
+        // Recover unshared entry allocations from any retired spare table for
+        // run compactions or merges; untouched or COW-tombstoned runs share
+        // their immutable `Arc<LocationRun>` zero-copy.
+        let mut spare_buffers: Vec<Vec<u64>> = spare
+            .into_iter()
+            .flat_map(|table| table.runs.into_iter())
+            .filter_map(|pr| Arc::try_unwrap(pr.run).ok().map(|r| r.entries))
             .collect();
-        let mut added = Vec::new();
+        spare_buffers.sort_unstable_by_key(Vec::capacity);
+
+        let mut kept_runs: Vec<Arc<LocationRun>> = Vec::with_capacity(previous.runs.len() + 1);
+        let mut kept: HashSet<Uuid> = HashSet::with_capacity(catalog.len());
+
+        for prev_pr in &previous.runs {
+            let prev_run = &prev_pr.run;
+            let mut renumbered = vec![None::<u64>; prev_run.segments.len()];
+            let mut live_seg_count = 0usize;
+            let mut live_blocks = 0usize;
+            for (ordinal, reference) in prev_run.segments.iter().enumerate() {
+                if named
+                    .get(&reference.segment_id)
+                    .is_some_and(|current| *current == reference)
+                {
+                    renumbered[ordinal] = Some(live_seg_count as u64);
+                    live_seg_count += 1;
+                    live_blocks += reference.block_count as usize;
+                    kept.insert(reference.segment_id);
+                }
+            }
+            if live_seg_count == 0 {
+                continue;
+            }
+            if live_seg_count == prev_run.segments.len() {
+                // Pure addition / untouched run: share `Arc<LocationRun>` zero-copy.
+                kept_runs.push(Arc::clone(prev_run));
+                continue;
+            }
+            // At least one segment left this run: compact immediately into an
+            // exact-sized live run so dropped segments leave zero dead tombstones
+            // behind across repeated GC and consolidation epochs.
+            let mut segments = Vec::with_capacity(live_seg_count);
+            for (ordinal, reference) in prev_run.segments.iter().enumerate() {
+                if renumbered[ordinal].is_some() {
+                    segments.push(*reference);
+                }
+            }
+            let mut entries = take_spare_entries(&mut spare_buffers, live_blocks);
+            for entry in &prev_run.entries {
+                let Some(ordinal) = renumbered[CatalogLocationTable::ordinal(*entry)] else {
+                    continue;
+                };
+                entries
+                    .push((entry & !LOCATION_ORDINAL_MASK) | (ordinal << LOCATION_POSITION_BITS));
+            }
+            let byte_starts = location_byte_starts(&entries);
+            kept_runs.push(Arc::new(LocationRun {
+                segments,
+                entries,
+                byte_starts,
+            }));
+        }
+
+        let mut added_seg_count = 0usize;
+        let mut added_block_capacity = 0usize;
+        for reference in catalog
+            .iter()
+            .filter(|reference| !kept.contains(&reference.segment_id))
+        {
+            added_seg_count += 1;
+            added_block_capacity =
+                added_block_capacity.saturating_add(reference.block_count as usize);
+        }
+        let mut added_segments = Vec::with_capacity(added_seg_count);
+        let mut added_entries = Vec::with_capacity(added_block_capacity);
         let mut unindexed_segments = 0;
         for reference in catalog
             .iter()
             .filter(|reference| !kept.contains(&reference.segment_id))
         {
-            if self.extend_locations(reference, segments.len(), &mut added) {
-                segments.push(*reference);
+            if self.extend_locations(reference, added_segments.len(), &mut added_entries) {
+                added_segments.push(*reference);
             } else {
                 unindexed_segments += 1;
             }
         }
-        added.sort_unstable();
-        let needed = kept_blocks + added.len();
-        entries.clear();
-        if entries.capacity() < needed {
-            // `Vec`'s own amortized doubling: a slowly growing catalog
-            // reallocates only when its table doubles, and pages no fill
-            // reaches are never touched. The spare's allocation goes first,
-            // so a derivation never holds three tables, and nothing copies
-            // it as `reserve` on the cleared vector would.
-            let doubled = entries
-                .capacity()
-                .saturating_mul(2)
-                .min(MAX_LOCATION_ENTRIES);
-            drop(std::mem::take(&mut entries));
-            entries = Vec::with_capacity(needed.max(doubled));
+        if unindexed_segments > 0 {
+            added_segments.shrink_to_fit();
+            added_entries.shrink_to_fit();
         }
-        let mut fresh = added.into_iter().peekable();
-        for entry in &previous.entries {
-            let Some(ordinal) = renumbered[CatalogLocationTable::ordinal(*entry)] else {
-                continue;
-            };
-            let entry = (entry & !LOCATION_ORDINAL_MASK) | ordinal << LOCATION_POSITION_BITS;
-            while let Some(next) =
-                fresh.next_if(|next| next & LOCATION_PREFIX_MASK < entry & LOCATION_PREFIX_MASK)
+        if !added_segments.is_empty() {
+            added_entries.sort_unstable();
+            let byte_starts = location_byte_starts(&added_entries);
+            kept_runs.push(Arc::new(LocationRun {
+                segments: added_segments,
+                entries: added_entries,
+                byte_starts,
+            }));
+        }
+
+        // Maintain Bentley-Saxe strictly descending run sizes (`prev > next`),
+        // keeping lookup strictly O(log N) runs with exact capacity and zero
+        // tuning parameters.
+        kept_runs.sort_by_key(|run| std::cmp::Reverse(run.entries.len()));
+        let mut compacted: Vec<Arc<LocationRun>> = Vec::with_capacity(kept_runs.len());
+        for run in kept_runs {
+            compacted.push(run);
+            while compacted.len() >= 2
+                && compacted[compacted.len() - 2].entries.len()
+                    <= compacted[compacted.len() - 1].entries.len()
             {
-                entries.push(next);
+                let (Some(right), Some(left)) = (compacted.pop(), compacted.pop()) else {
+                    break;
+                };
+                compacted.push(merge_location_runs(&left, &right, &mut spare_buffers));
             }
-            entries.push(entry);
         }
-        entries.extend(fresh);
-        Ok(CatalogLocationTable {
-            segments,
-            byte_starts: location_byte_starts(&entries),
-            entries,
+        Ok(CatalogLocationTable::from_runs(
+            compacted,
             unindexed_segments,
-        })
+        ))
     }
 
     /// Appends one entry per block of `reference`'s verified index under
@@ -2293,6 +2688,47 @@ impl PayloadSegmentStore {
                 })
             }
         }
+    }
+
+    /// Returns the sorted `(block_ids, stored_lengths)` of `reference` using
+    /// one verified-index pass: reuses the open-segment cache when resident
+    /// (zero disk I/O, zero CRC32C/BLAKE3, zero Bloom filter) and verifies
+    /// once without constructing a throwaway Bloom filter when cold.
+    pub(crate) fn verified_index_block_ids_and_lengths(
+        &self,
+        reference: &crate::payload_manifest::PayloadSegmentReference,
+    ) -> io::Result<(Vec<BlockId>, Vec<u32>)> {
+        self.with_verified_index(reference, |index| {
+            let mut ids = Vec::with_capacity(index.len());
+            let mut lens = Vec::with_capacity(index.len());
+            for entry in index {
+                ids.push(entry.block_id);
+                lens.push(entry.stored_len() as u32);
+            }
+            (ids, lens)
+        })
+    }
+
+    /// Visits every block ID in `reference`'s verified index without admitting
+    /// the segment to `OpenSegmentCache` or constructing a Bloom filter.
+    pub(crate) fn visit_verified_index_block_ids(
+        &self,
+        reference: &crate::payload_manifest::PayloadSegmentReference,
+        mut visit: impl FnMut(BlockId),
+    ) -> io::Result<()> {
+        self.with_verified_index(reference, |index| {
+            for entry in index {
+                visit(entry.block_id);
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_segment_cache_len(&self) -> usize {
+        self.open_cache
+            .read()
+            .map(|cache| cache.entries.len())
+            .unwrap_or(0)
     }
 
     fn with_verified_index<R>(
@@ -2556,19 +2992,28 @@ fn encode_header(
 }
 
 fn decode_header(header: &[u8; HEADER_BYTES]) -> io::Result<(u32, Uuid, u32, u64)> {
-    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let header_len = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let entry_len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
     if &header[..8] != HEADER_MAGIC
         || (version != FORMAT_VERSION && version != COMPRESSED_SEGMENT_VERSION)
-        || u32::from_le_bytes(header[12..16].try_into().unwrap()) != HEADER_BYTES as u32
-        || u32::from_le_bytes(header[36..40].try_into().unwrap()) != INDEX_ENTRY_BYTES as u32
+        || header_len != HEADER_BYTES as u32
+        || entry_len != INDEX_ENTRY_BYTES as u32
     {
         return Err(invalid_data("payload segment header format mismatch"));
     }
+    let mut uuid_bytes = [0_u8; 16];
+    uuid_bytes.copy_from_slice(&header[16..32]);
+    let block_count = u32::from_le_bytes([header[32], header[33], header[34], header[35]]);
+    let payload_bytes = u64::from_le_bytes([
+        header[40], header[41], header[42], header[43], header[44], header[45], header[46],
+        header[47],
+    ]);
     Ok((
         version,
-        Uuid::from_bytes(header[16..32].try_into().unwrap()),
-        u32::from_le_bytes(header[32..36].try_into().unwrap()),
-        u64::from_le_bytes(header[40..48].try_into().unwrap()),
+        Uuid::from_bytes(uuid_bytes),
+        block_count,
+        payload_bytes,
     ))
 }
 
@@ -2584,11 +3029,22 @@ fn encode_index(entries: &[IndexEntry]) -> Vec<u8> {
 }
 
 fn decode_index_entry(encoded: &[u8; INDEX_ENTRY_BYTES]) -> IndexEntry {
+    let mut id_bytes = [0_u8; 32];
+    id_bytes.copy_from_slice(&encoded[..32]);
     IndexEntry {
-        block_id: BlockId(encoded[..32].try_into().unwrap()),
-        payload_offset: u64::from_le_bytes(encoded[32..40].try_into().unwrap()),
-        payload_len: u32::from_le_bytes(encoded[40..44].try_into().unwrap()),
-        payload_crc32c: u32::from_le_bytes(encoded[44..48].try_into().unwrap()),
+        block_id: BlockId(id_bytes),
+        payload_offset: u64::from_le_bytes([
+            encoded[32],
+            encoded[33],
+            encoded[34],
+            encoded[35],
+            encoded[36],
+            encoded[37],
+            encoded[38],
+            encoded[39],
+        ]),
+        payload_len: u32::from_le_bytes([encoded[40], encoded[41], encoded[42], encoded[43]]),
+        payload_crc32c: u32::from_le_bytes([encoded[44], encoded[45], encoded[46], encoded[47]]),
     }
 }
 
@@ -2927,11 +3383,11 @@ mod tests {
         let cache = store.open_cache.read().unwrap();
         assert_eq!(cache.entries.len(), 1);
         assert!(
-            cache.lru.len() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS,
+            cache.clock.len() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS,
             "{} recency records retained for one cached segment",
-            cache.lru.len()
+            cache.clock.len()
         );
-        assert!(cache.lru.capacity() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
+        assert!(cache.clock.capacity() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
     }
 
     #[test]
@@ -3417,8 +3873,8 @@ mod tests {
         assert!(cache.get(hot).is_some());
         assert!(cache.get(Uuid::from_u128(3)).is_some());
         assert_eq!(cache.entries.len(), OPEN_SEGMENT_CACHE_MAX_SEGMENTS);
-        assert!(cache.lru.len() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
-        assert!(cache.lru.capacity() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
+        assert!(cache.clock.len() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
+        assert!(cache.clock.capacity() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
         cache.remove(hot);
         assert!(cache.get(hot).is_none());
     }
@@ -3668,6 +4124,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn plan_orphan_file_streams_past_scan_bound_without_failing() {
+        let vfs = DeterministicVfs::new(None);
+        let store = simulated_store(&vfs);
+        let mut referenced = BTreeSet::new();
+        for index in 1..=(MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED + 1) as u128 {
+            let id = Uuid::from_u128(index);
+            referenced.insert(id);
+            let path = store.root.join(format!("{}.pseg", id.simple()));
+            let _ = vfs
+                .open(
+                    &path,
+                    OpenRequest {
+                        write: true,
+                        create_new: true,
+                        ..OpenRequest::default()
+                    },
+                )
+                .unwrap();
+        }
+        // Choose the highest UUID so it sorts strictly after the initial 4,163
+        // referenced entries on `DeterministicVfs`.
+        let orphan_id = Uuid::from_u128(u128::MAX);
+        let orphan_name = format!("{}.pseg", orphan_id.simple());
+        let orphan_path = store.root.join(&orphan_name);
+        let mut orphan_file = vfs
+            .open(
+                &orphan_path,
+                OpenRequest {
+                    write: true,
+                    create_new: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        orphan_file.write_all_at(0, b"orphan-segment").unwrap();
+        drop(orphan_file);
+
+        let plan = store.plan_orphan_file(&referenced, false).unwrap();
+        assert_eq!(
+            plan.scanned_files as usize,
+            MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED + 2
+        );
+        assert!(!plan.more_candidates);
+        let candidate = plan.candidate.expect("orphan past scan bound is found");
+        assert_eq!(candidate.segment_id, Some(orphan_id));
+        assert_eq!(candidate.file_name, orphan_name);
+        assert_eq!(candidate.file_bytes, 14);
+        assert_eq!(store.remove_orphan_file(&candidate).unwrap(), 14);
+
+        let clean = store.plan_orphan_file(&referenced, false).unwrap();
+        assert!(clean.candidate.is_none());
+        assert!(!clean.more_candidates);
+    }
+
     /// At-rest encryption publishes each segment through a re-encryption
     /// staging file beside it (`.new-ren-<hyphenated uuid>`). An interrupted
     /// one is an engine-owned temporary like the segment writer's own; a
@@ -3787,7 +4298,7 @@ mod tests {
     /// the round before derived, as the published table and its spare
     /// alternate; each round reports this process's minor page faults.
     #[test]
-    #[ignore]
+    #[ignore = "opt-in location-table derivation benchmark; run explicitly with --ignored"]
     fn location_table_derivation_measurement() {
         let env = |name: &str, default: usize| {
             std::env::var(name)
@@ -3824,21 +4335,25 @@ mod tests {
             }
         }
         entries.sort_unstable();
-        let previous = CatalogLocationTable {
-            segments: references.clone(),
-            byte_starts: location_byte_starts(&entries),
-            entries,
-            unindexed_segments: 0,
-        };
+        let byte_starts = location_byte_starts(&entries);
+        let previous =
+            CatalogLocationTable::from_single_run(references.clone(), entries, byte_starts, 0);
         let setup = started.elapsed();
         let directory = tempfile::tempdir().unwrap();
         let store = PayloadSegmentStore::initialize(directory.path()).unwrap();
         let catalog = &references[1..];
-        let minor_faults = || {
-            // SAFETY: getrusage fills the caller-owned structure.
-            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
-            usage.ru_minflt
+        let minor_faults = || -> i64 {
+            #[cfg(unix)]
+            {
+                // SAFETY: getrusage fills the caller-owned structure.
+                let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+                assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+                usage.ru_minflt as i64
+            }
+            #[cfg(not(unix))]
+            {
+                0
+            }
         };
         let mut spare = None;
         for round in 0..4 {
@@ -3902,12 +4417,12 @@ mod tests {
             prefix,
         ];
         let byte_starts = sort_locations(&mut entries, &mut || Ok(())).unwrap();
-        let table = CatalogLocationTable {
-            segments: vec![reference(&second), reference(&first)],
+        let table = CatalogLocationTable::from_single_run(
+            vec![reference(&second), reference(&first)],
             entries,
             byte_starts,
-            unindexed_segments: 0,
-        };
+            0,
+        );
         let candidates: Vec<_> = table
             .candidates(target)
             .map(|(_, reference, position)| (reference.segment_id, position))
@@ -4131,16 +4646,25 @@ mod tests {
         .unwrap();
         for (pos, (id, _)) in segment.index_entries().enumerate() {
             assert_eq!(
-                store.read_located(&reference, pos as u32, id).unwrap().unwrap(),
+                store
+                    .read_located(&reference, pos as u32, id)
+                    .unwrap()
+                    .unwrap(),
                 map[&id]
             );
             let located_off = store
                 .located_payload_offset(&reference, pos as u32, id)
                 .unwrap();
             if id == routing_id || id == random_id {
-                assert!(located_off.is_some(), "uncompressed entries keep direct offsets");
+                assert!(
+                    located_off.is_some(),
+                    "uncompressed entries keep direct offsets"
+                );
             } else {
-                assert!(located_off.is_none(), "compressed entries decline raw slice reads");
+                assert!(
+                    located_off.is_none(),
+                    "compressed entries decline raw slice reads"
+                );
             }
         }
         // Corrupting a byte inside a compressed entry fails closed.
@@ -4215,7 +4739,7 @@ mod segment_read_bench {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "opt-in segment point-read benchmark; set TOFU_DB_SEGMENT_BENCH_DIR"]
     fn segment_point_read_bench() {
         let Some(root) = std::env::var_os("TOFU_DB_SEGMENT_BENCH_DIR") else {
             return;
@@ -4292,7 +4816,7 @@ mod segment_read_bench {
     /// `--ignored --nocapture`; `TOFU_DB_SEGMENT_SCAN_BENCH_FILES` sets the
     /// file count. Figures live in `docs/TOFUDB_BLOCK_READ_PATH.md`.
     #[test]
-    #[ignore]
+    #[ignore = "opt-in 2,000-segment open header-scan benchmark; run explicitly with --ignored"]
     fn segment_open_header_scan_bench() {
         let files = env_usize("TOFU_DB_SEGMENT_SCAN_BENCH_FILES", 2_000);
         let directory = tempfile::tempdir().unwrap();

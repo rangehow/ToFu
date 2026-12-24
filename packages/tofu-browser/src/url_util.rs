@@ -458,7 +458,9 @@ pub fn html_unescape(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'&' {
-            let ch = input[i..].chars().next().unwrap();
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -656,6 +658,8 @@ pub fn normalize_domain(value: &str) -> String {
     }
     let with_scheme = if raw.contains("://") {
         raw
+    } else if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("https://[{raw}]")
     } else {
         format!("https://{raw}")
     };
@@ -701,70 +705,12 @@ pub fn matches_site_domain(url: &str, domains: &[String]) -> bool {
 
 /// Format JSON with Python's default `json.dumps(..., ensure_ascii=False)` separators (`", "`, `": "`).
 pub fn py_json_dumps(val: &Value) -> String {
-    let mut out = String::new();
-    write_py_json(val, &mut out, false);
-    out
+    tofu_contracts::py_compat::py_json_dumps(val, false, false, false)
 }
 
 /// Format JSON compactly with sorted keys (for canonical content hashing).
 pub fn canonical_json_compact(val: &Value) -> String {
-    let mut out = String::new();
-    write_py_json(val, &mut out, true);
-    out
-}
-
-fn write_py_json(val: &Value, out: &mut String, sort_compact: bool) {
-    match val {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            if let Ok(encoded) = serde_json::to_string(s) {
-                out.push_str(&encoded);
-            } else {
-                out.push_str("\"\"");
-            }
-        }
-        Value::Array(arr) => {
-            out.push('[');
-            for (i, item) in arr.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(if sort_compact { "," } else { ", " });
-                }
-                write_py_json(item, out, sort_compact);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            if sort_compact {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                for (i, k) in keys.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if let Ok(ek) = serde_json::to_string(k) {
-                        out.push_str(&ek);
-                    }
-                    out.push(':');
-                    write_py_json(&map[*k], out, true);
-                }
-            } else {
-                for (i, (k, v)) in map.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    if let Ok(ek) = serde_json::to_string(k) {
-                        out.push_str(&ek);
-                    }
-                    out.push_str(": ");
-                    write_py_json(v, out, false);
-                }
-            }
-            out.push('}');
-        }
-    }
+    tofu_contracts::py_compat::py_json_dumps(val, true, false, true)
 }
 
 /// Format JSON with `indent=2, ensure_ascii=False` matching Python's `json.dumps(..., ensure_ascii=False, indent=2)`.
@@ -788,6 +734,10 @@ mod tests {
         );
         assert_eq!(normalize_domain(""), "");
         assert_eq!(normalize_domain("http://[::1"), "");
+        assert_eq!(normalize_domain("http://[::1]:8080/x"), "::1");
+        // Idempotent for already-normalized bare IPv6 literals stored in access policies.
+        assert_eq!(normalize_domain("::1"), "::1");
+        assert_eq!(normalize_domain("2001:db8::1"), "2001:db8::1");
     }
 
     #[test]
@@ -795,15 +745,57 @@ mod tests {
         let p = PyUrlSplit::parse("https://host:8443/p?q=1#f").unwrap();
         assert_eq!(p.hostname().as_deref(), Some("host"));
         assert_eq!(p.port().unwrap(), Some(8443));
+
         let bad = PyUrlSplit::parse("https://host:notaport/p").unwrap();
-        assert!(bad.port().is_err());
+        assert_eq!(
+            bad.port().unwrap_err(),
+            "Port could not be cast to integer value as 'notaport'"
+        );
+
+        let oob = PyUrlSplit::parse("https://host:70000/p").unwrap();
+        assert_eq!(
+            oob.port().unwrap_err(),
+            "Port out of range 0-65535: '70000'"
+        );
+
+        assert_eq!(
+            PyUrlSplit::parse("http://[::1/p").unwrap_err(),
+            "Invalid IPv6 URL"
+        );
     }
 
     #[test]
-    fn test_html_unescape() {
+    fn test_html_unescape_domain_matching_and_json_canonicalization() {
         assert_eq!(
             html_unescape("https&#x3a;&#47;&#47;a.test?a=1&amp;b=2"),
             "https://a.test?a=1&b=2"
+        );
+        assert!(domain_matches("sub.example.test", "example.test"));
+        assert!(domain_matches("example.test", "example.test"));
+        assert!(!domain_matches("notexample.test", "example.test"));
+        assert!(!domain_matches("", "example.test"));
+
+        assert!(matches_site_domain(
+            "https://www.api.example.test/v1",
+            &["Example.Test".to_owned()]
+        ));
+        assert!(!matches_site_domain(
+            "https://evil-example.test/v1",
+            &["example.test".to_owned()]
+        ));
+
+        assert!(is_valid_positive_owner("42"));
+        assert!(!is_valid_positive_owner("0"));
+        assert!(!is_valid_positive_owner("-1"));
+        assert!(!is_valid_positive_owner("42a"));
+
+        assert_eq!(
+            canonical_json_compact(&serde_json::json!({"b": 1, "a": [2, 3]})),
+            r#"{"a":[2,3],"b":1}"#
+        );
+        assert_eq!(
+            py_urljoin("https://a.test/dir/page.html", "../api/v1").unwrap(),
+            "https://a.test/api/v1"
         );
     }
 }

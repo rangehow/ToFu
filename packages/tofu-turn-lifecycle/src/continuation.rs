@@ -1,7 +1,7 @@
 //! Coordinator continuation context rendering, ownership projection,
-//! subject extraction, wake replay elision (`coordinator_continuation.py`),
-//! work evidence phase derivation (`coordinator_work_evidence.py`), and
-//! progress evidence helpers (`coordinator_progress_evidence.py`).
+//! subject extraction, wake replay elision (`coordinator_continuation`),
+//! work evidence phase derivation (`coordinator_work_evidence`), and
+//! progress evidence helpers (`coordinator_progress_evidence`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -17,7 +17,7 @@ const EMPTY_BOARD: &str = "Your board has no open task. The owner's request this
 const QUESTIONS_HEADING: &str = "Your questions the owner has not answered:";
 const WORKERS_HEADING: &str =
     "Worker states that need you (settled, cancelled and delivered ones are omitted):";
-const REVIEW_LOOPS_HEADING: &str = "Pending independent reviews (visible after a restart; poll each loop_id separately to advance it; do not review its Workers yourself):";
+const REVIEW_LOOPS_HEADING: &str = "Pending independent reviews (visible after a restart; pass all pending loop_ids together in one poll or let settlement wake you; do not review its Workers yourself):";
 const UNKNOWN_HEADING: &str =
     "Open board outcomes with unknown ownership (no verified active link; do not assume unowned):";
 const ACTIVE_HEADING: &str =
@@ -38,7 +38,8 @@ const LEGACY_HEADINGS: &[&str] = &[
 
 const DEAD_WORKER_PHASES: &[&str] = &["ended", "interrupted", "settled", "cancelled"];
 const OPEN_STATUSES: &[&str] = &["pending", "in_progress"];
-const STALLED_IN_PROGRESS_PHASES: &[&str] = &["ready_to_dispatch", "ended", "delivered"];
+const STALLED_IN_PROGRESS_PHASES: &[&str] =
+    &["ready_to_dispatch", "ended", "delivered", "orphaned"];
 const SUMMARY_REFUSALS: &[&str] = &["summary_dispatch_failed", "summary_route_unavailable"];
 
 const NON_ACTION_WORDS: &[&str] = &[
@@ -468,7 +469,6 @@ fn task_key_suffix(task: &Value) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn board_task_line(
     task: &Value,
     dispatched: Option<&HashMap<String, Vec<(String, String)>>>,
@@ -515,12 +515,12 @@ pub fn board_task_line(
     } else {
         None
     };
-    let dead_dependency = if known && phases.is_some() && kind == "blocked_by_dependency" {
-        blocker_obj.and_then(|b| {
+    let dead_dependency = if known && kind == "blocked_by_dependency" {
+        phases.zip(blocker_obj).and_then(|(phases, b)| {
             dead_dependency_note(
                 b,
                 assignment_ids.unwrap_or(&empty_set),
-                phases.unwrap(),
+                phases,
                 revisions.unwrap_or(&empty_rev),
             )
         })
@@ -622,7 +622,6 @@ pub fn board_task_line(
     format!("{line} ({facts}){}", task_key_suffix(task))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn stale_in_progress_lines(
     tasks: &[Value],
     active: &Map<String, Value>,
@@ -969,22 +968,23 @@ pub fn replay_wake_inputs_apply(
         }
         let parts = plain_parts.get(idx).and_then(|p| p.as_ref());
         let following = reply.take();
-        let valid_pair = parts.is_some()
-            && following.is_some_and(|f| {
-                f.get("parentTurnId") == turn.get("turnId") && f.get("laneId") == turn.get("laneId")
-            });
-        if !valid_pair {
+        let (Some((brief, shared, workers)), Some(following)) = (parts, following) else {
+            seen_shared.clear();
+            seen_workers.clear();
+            continue;
+        };
+        if following.get("parentTurnId") != turn.get("turnId")
+            || following.get("laneId") != turn.get("laneId")
+        {
             seen_shared.clear();
             seen_workers.clear();
             continue;
         }
-        let following = following.unwrap();
         let f_tid = following.get("turnId").and_then(Value::as_str);
         if f_tid == target_turn_id || !undispatched_wake_reply(following) {
             seen_shared.clear();
             seen_workers.clear();
         }
-        let (brief, shared, workers) = parts.unwrap();
         let drop_shared = seen_shared.contains(shared);
         let drop_workers = seen_workers.contains(&(brief.clone(), workers.clone()));
         if (!shared.is_empty() && drop_shared) || (!workers.is_empty() && drop_workers) {
@@ -1014,7 +1014,7 @@ pub fn replay_wake_inputs_apply(
     json!({"edits": edits})
 }
 
-// ── coordinator_work_evidence.py & coordinator_progress_evidence.py ────────
+// ── coordinator_work_evidence & coordinator_progress_evidence ────────
 
 pub fn unknown_work_evidence() -> Value {
     json!({
@@ -1085,6 +1085,13 @@ pub fn work_evidence_phase(view: &Value) -> &'static str {
 }
 
 pub fn phase_for_unlinked(task: &Value) -> &'static str {
+    phase_for_unlinked_with_questions(task, None)
+}
+
+pub fn phase_for_unlinked_with_questions(
+    task: &Value,
+    active_question_ids: Option<&HashSet<String>>,
+) -> &'static str {
     let status = task.get("status").and_then(Value::as_str).unwrap_or("");
     if !OPEN_STATUSES.contains(&status) {
         return match status {
@@ -1106,7 +1113,15 @@ pub fn phase_for_unlinked(task: &Value) -> &'static str {
                 "waiting"
             }
         }
-        "blocked_by_dependency" | "needs_owner_decision" => "waiting",
+        "needs_owner_decision" => {
+            if let Some(active_qs) = active_question_ids {
+                if crate::progress::task_is_dangling_decision(task, active_qs) {
+                    return "dangling_decision";
+                }
+            }
+            "waiting"
+        }
+        "blocked_by_dependency" => "waiting",
         "next_action" => {
             if status == "pending" {
                 let empty_set = HashSet::new();
@@ -1150,6 +1165,100 @@ pub fn owned_assignment(
         && g.get("bindingRevision") == scope.get("bindingRevision")
 }
 
+pub fn progress_orphaned(rows: &[Value]) -> Vec<String> {
+    let mut orphaned = Vec::new();
+    for ev in rows {
+        let status = ev.get("status").and_then(Value::as_str).unwrap_or("");
+        if !OPEN_STATUSES.contains(&status) {
+            continue;
+        }
+        if ev.get("phase").and_then(Value::as_str) == Some("orphaned") {
+            if let Some(key) = ev.get("taskKey").and_then(Value::as_str) {
+                orphaned.push(key.to_owned());
+            }
+        }
+    }
+    orphaned
+}
+
+/// Partition `progressEvidence` rows into `(dangling_decision, recheckable_wait, terminal_limit)`
+/// task-key vectors so read projections expose crystal-clear wait buckets.
+pub fn progress_wait_key_buckets(rows: &[Value]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut dangling = Vec::new();
+    let mut recheckable = Vec::new();
+    let mut limits = Vec::new();
+    for ev in rows {
+        if ev.get("status").and_then(Value::as_str) != Some("pending") {
+            continue;
+        }
+        let Some(key) = ev
+            .get("taskKey")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let wait_kind = ev.get("waitKind").and_then(Value::as_str).unwrap_or("");
+        let phase = ev.get("phase").and_then(Value::as_str).unwrap_or("");
+        if wait_kind == "dangling_decision" || phase == "dangling_decision" {
+            dangling.push(key.to_owned());
+        } else if wait_kind == "external_resource" {
+            recheckable.push(key.to_owned());
+        } else if wait_kind == "terminal_limit" || phase == "limit" {
+            limits.push(key.to_owned());
+        }
+    }
+    (dangling, recheckable, limits)
+}
+
+/// Concise proactive hygiene notice emitted whenever a Coordinator wakes with
+/// orphaned `active_dispatch` rows or any finished (`completed`/`cancelled`) rows
+/// still cluttering the active board. Zero tuning hyperparameters: triggers on
+/// `orphaned_count > 0 || completed + cancelled > 0`.
+pub fn board_hygiene_notice(board: &Value, orphaned_count: usize) -> Option<String> {
+    let tasks = board.get("tasks").and_then(Value::as_array)?;
+    if tasks.is_empty() {
+        return None;
+    }
+    let mut completed = 0usize;
+    let mut cancelled = 0usize;
+    for task in tasks {
+        match task.get("status").and_then(Value::as_str) {
+            Some("completed") => completed += 1,
+            Some("cancelled") => cancelled += 1,
+            _ => {}
+        }
+    }
+    let terminal = completed + cancelled;
+    if orphaned_count == 0 && terminal == 0 {
+        return None;
+    }
+    let mut findings = Vec::new();
+    if orphaned_count > 0 {
+        findings.push(format!(
+            "{orphaned_count} orphaned active_dispatch row(s) with no live Worker"
+        ));
+    }
+    if terminal > 0 {
+        findings.push(format!(
+            "{terminal} finished row(s) ({completed} completed, {cancelled} cancelled) out of {} total",
+            tasks.len()
+        ));
+    }
+    let mut flags = Vec::new();
+    if terminal > 0 {
+        flags.push("\"prune_terminal\": true");
+    }
+    if orphaned_count > 0 {
+        flags.push("\"prune_orphaned_dispatches\": true");
+    }
+    Some(format!(
+        "[Board hygiene: {}; clean in one call with update_task_progress({{{}}}) or patch-mode remove_titles — 100% of durable task history is preserved.]",
+        findings.join("; "),
+        flags.join(", ")
+    ))
+}
+
 pub fn progress_stalled_and_unverified(rows: &[Value]) -> (Vec<String>, Vec<String>) {
     let mut stalled = Vec::new();
     let mut unverified = Vec::new();
@@ -1174,32 +1283,456 @@ mod tests {
     use super::*;
 
     #[test]
-    fn continuation_subject_extracts_task_and_worker_titles() {
+    fn source_identity_outcome_ownership_and_blocker_wait_cover_all_variants() {
+        assert_eq!(phase_line("running"), Some("running"));
+        assert_eq!(phase_line("held"), Some("delivery held"));
+        assert_eq!(phase_line("unknown_phase"), None);
+
+        // source_identity rejects ownerDelegation, multiple sub-ids, empty fields.
+        assert_eq!(
+            source_identity(
+                &json!({"ownerDelegation": true, "conversationId": "c", "turnId": "t"})
+            ),
+            None
+        );
+        assert_eq!(
+            source_identity(&json!({"conversationId": "c1", "turnId": "t1"})),
+            Some(json!(["c1", "t1", null, null]))
+        );
+        assert_eq!(
+            source_identity(&json!({"conversationId": "c1", "turnId": "t1", "excerpt": "part"})),
+            Some(json!(["c1", "t1", "excerpt", "part"]))
+        );
+        assert_eq!(
+            source_identity(
+                &json!({"conversationId": "c1", "turnId": "t1", "steerId": "s1", "excerpt": "p"})
+            ),
+            Some(json!(["c1", "t1", "steerId", "s1:p"]))
+        );
+        assert_eq!(
+            source_identity(
+                &json!({"conversationId": "c1", "turnId": "t1", "steerId": "s1", "guidanceId": "g1"})
+            ),
+            None
+        );
+
+        // outcome_ownership partitions active vs unknown vs dropped cleanly.
+        let mut active = Map::new();
+        active.insert("k1".to_owned(), json!(["a1"]));
+        active.insert("k_drop_live".to_owned(), json!(["a2"]));
+        let routed = HashSet::from(["k_routed".to_owned()]);
+        let owned = outcome_ownership(
+            &[
+                json!({"key": "k1"}),
+                json!({"key": "k_routed"}),
+                json!({"key": "k_unknown"}),
+            ],
+            &active,
+            &[
+                json!({"key": "k_drop_live"}),
+                json!({"key": "k_drop_hist", "historicalOnly": true}),
+                json!({"key": "k_drop_unowned"}),
+            ],
+            &routed,
+        );
+        assert_eq!(
+            owned["active"],
+            json!({"k1": ["a1"], "k_drop_live": ["a2"]})
+        );
+        assert_eq!(owned["unknown"], json!([{"key": "k_unknown"}]));
+        assert_eq!(owned["dropped"].as_array().unwrap().len(), 2);
+
+        // blocker_wait formats every blocker kind and returns None for unavailable limit.
+        assert_eq!(
+            blocker_wait(&json!({"kind": "active_dispatch", "assignmentId": "a1"})).as_deref(),
+            Some("Worker a1 is running")
+        );
+        assert_eq!(
+            blocker_wait(
+                &json!({"kind": "blocked_by_dependency", "assignmentId": "a1", "revision": 2})
+            )
+            .as_deref(),
+            Some("assignment a1 at revision 2")
+        );
+        assert_eq!(
+            blocker_wait(&json!({"kind": "needs_external_resource", "resource": "API", "check": "curl", "ownerAction": "set key"})).as_deref(),
+            Some("API (proved by: curl); you: set key")
+        );
+        assert_eq!(
+            blocker_wait(
+                &json!({"kind": "needs_external_resource", "resource": "GPU", "check": "smi", "unavailable": true})
+            ),
+            None
+        );
+        assert_eq!(
+            blocker_wait(
+                &json!({"kind": "needs_owner_decision", "questionId": "q1", "question": "Ship?"})
+            )
+            .as_deref(),
+            Some("your answer to q1: Ship?")
+        );
+        assert_eq!(
+            blocker_wait(&json!({"kind": "next_action", "action": "run tests"})).as_deref(),
+            Some("next action: run tests")
+        );
+    }
+
+    #[test]
+    fn board_task_line_stale_in_progress_review_loop_line_and_subject_work() {
+        let mut dispatched: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        dispatched.insert(
+            "k_dead".to_owned(),
+            vec![("a_dead".to_owned(), "ended".to_owned())],
+        );
+        let active_ids = HashSet::from(["a_live".to_owned()]);
+        let assignment_ids =
+            HashSet::from(["a_live".to_owned(), "a_dead".to_owned(), "a_dep".to_owned()]);
+        let phases = HashMap::from([
+            ("a_dead".to_owned(), "ended".to_owned()),
+            ("a_dep".to_owned(), "needs_review".to_owned()),
+        ]);
+        let revisions = HashMap::from([("a_dep".to_owned(), json!(2))]);
+        let ended_at = HashMap::from([("a_dead".to_owned(), 100)]);
+        let wakes = [50, 150, 250];
+
+        // 1. Live active_dispatch line
+        let live_line = board_task_line(
+            &json!({"title": "Build", "status": "in_progress", "due": "2026-12-01", "blocker": {"kind": "active_dispatch", "assignmentId": "a_live"}}),
+            Some(&dispatched),
+            Some(&assignment_ids),
+            Some(&active_ids),
+            Some(&wakes),
+            Some(&phases),
+            Some(&revisions),
+            Some(&ended_at),
+        );
+        assert!(live_line.contains("- [in_progress] Build (due 2026-12-01)"));
+        assert!(live_line.contains("Waiting for: Worker a_live is running"));
+        assert!(live_line.contains("dispatched: yes; open 0 continuation turns"));
+
+        // 2. Dead dependency with revision mismatch -> marked idle
+        let dead_dep = board_task_line(
+            &json!({"title": "WaitDep", "status": "pending", "blocker": {"kind": "blocked_by_dependency", "assignmentId": "a_dep", "revision": 1}}),
+            Some(&dispatched),
+            Some(&assignment_ids),
+            Some(&active_ids),
+            Some(&wakes),
+            Some(&phases),
+            Some(&revisions),
+            Some(&ended_at),
+        );
+        assert!(dead_dep.contains("not the pinned revision 1; its wait ended"));
+        assert!(dead_dep.contains("idle: dispatch or cancel"));
+
+        // 3. Limit row formats Limit note without marking idle.
+        let limit_line = board_task_line(
+            &json!({"title": "Bench", "status": "pending", "blocker": {"kind": "needs_external_resource", "resource": "H100", "unavailable": true, "limit": "unbenchmarked"}}),
+            Some(&dispatched),
+            Some(&assignment_ids),
+            Some(&active_ids),
+            Some(&wakes),
+            Some(&phases),
+            Some(&revisions),
+            Some(&ended_at),
+        );
+        assert!(limit_line.contains("- [pending, limit] Bench: Limit: H100 cannot be obtained now; stays unverified: unbenchmarked"));
+        assert!(!limit_line.contains("idle: dispatch or cancel"));
+
+        // 4. Stale in_progress line counts idle wakes since worker ended.
+        let stale = stale_in_progress_lines(
+            &[json!({"key": "k_dead", "title": "Stuck", "status": "in_progress"})],
+            &Map::new(),
+            Some(&dispatched),
+            &active_ids,
+            Some(&assignment_ids),
+            &phases,
+            Some(&wakes),
+            &ended_at,
+        );
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].contains("- [stale_in_progress] Stuck: last Worker a_dead (ended; idle 2 continuation turns since ending)"));
+
+        // 5. review_loop_line flags missing workers and stale binding.
+        let rl = review_loop_line(
+            &json!({
+                "loop_id": "review-loop-1",
+                "status": "reviewing",
+                "round": 2,
+                "workers": [{"assignment_id": "w_unknown"}],
+                "stale_binding": true,
+                "binding_revision": 4,
+                "title": "Audit\nignored line 2"
+            }),
+            Some(&assignment_ids),
+        );
+        assert!(rl.contains("review-loop-1: reviewing, round 2"));
+        assert!(rl.contains("not in this binding's assignment records"));
+        assert!(rl.contains("stale binding r4"));
+        assert!(rl.ends_with("— Audit"));
+
+        // 6. continuation_context_subject extracts tasks, questions (with default), and workers.
         let text = format!(
-            "Brief{HEADER}{BOARD_HEADING}\n- [in_progress] Build crate: Waiting for: Worker a1 is running (dispatched: yes; open 0 continuation turns without a dispatch) (task key 0123456789abcdef0123456789abcdef)\n{WORKERS_HEADING}\n- a1: running — Compile module"
+            "Brief{HEADER}{BOARD_HEADING}\n\
+             - [in_progress] Build crate: Waiting for: Worker a1 is running (dispatched: yes; open 0 continuation turns without a dispatch) (task key 0123456789abcdef0123456789abcdef)\n\
+             {QUESTIONS_HEADING}\n\
+             - Deploy now? (your default meanwhile: hold) [Turn t9]\n\
+             {WORKERS_HEADING}\n\
+             - a1: running — Compile module"
         );
         let subj = continuation_context_subject(&text).unwrap();
         assert!(subj.contains("Build crate"));
+        assert!(subj.contains("Deploy now?"));
+        assert!(subj.contains("hold"));
         assert!(subj.contains("Compile module"));
     }
 
     #[test]
-    fn work_evidence_phase_matches_contract() {
+    fn undispatched_wake_reply_split_wake_and_replay_elision_work() {
+        let local_fail_reply = json!({
+            "turnId": "r1",
+            "parentTurnId": "u1",
+            "laneId": "main",
+            "kind": "reply",
+            "actor": "assistant",
+            "status": "failed",
+            "currentAttemptId": "att-1",
+            "projection": {"segments": [{"type": "system_note", "action": "prompt"}]},
+            "settlement": {
+                "cause": "generation_error",
+                "error": {
+                    "origin": "local",
+                    "providerReached": false,
+                    "failureStage": "context_compaction",
+                    "reason": "summary_dispatch_failed",
+                    "failureAttribution": {"roundNum": 1}
+                }
+            }
+        });
+        assert!(undispatched_wake_reply(&local_fail_reply));
+
+        // Reply that already produced content is NOT undispatched.
+        let mut with_content = local_fail_reply.clone();
+        with_content["projection"]["content"] = json!("partial");
+        assert!(!undispatched_wake_reply(&with_content));
+
+        // split_wake_content splits brief/shared/workers and rejects double HEADER.
+        let wake_text = format!("Brief{HEADER}Board info\n{WORKERS_HEADING}\n- w1: running");
+        let (brief, shared, workers) = split_wake_content(&wake_text).unwrap();
+        assert_eq!(brief, "Brief");
+        assert_eq!(shared, "Board info");
+        assert!(workers.starts_with(WORKERS_HEADING));
+        assert!(split_wake_content(&format!("A{HEADER}B{HEADER}C")).is_none());
+
+        // replay_wake_inputs_apply elides identical earlier wake preceding an undispatched failure.
+        let mut reply2 = local_fail_reply.clone();
+        reply2["turnId"] = json!("r2");
+        reply2["parentTurnId"] = json!("u2");
+        let rows = vec![
+            json!({"turnId": "u1", "laneId": "main", "kind": "wake", "actor": "system"}),
+            local_fail_reply,
+            json!({"turnId": "u2", "laneId": "main", "kind": "wake", "actor": "system"}),
+            reply2,
+        ];
+        let parts = vec![
+            Some((
+                "Brief".to_owned(),
+                "Shared".to_owned(),
+                "Workers".to_owned(),
+            )),
+            None,
+            Some((
+                "Brief".to_owned(),
+                "Shared".to_owned(),
+                "Workers".to_owned(),
+            )),
+            None,
+        ];
+        let applied = replay_wake_inputs_apply(&rows, &parts, None);
+        // u1 has identical shared & workers to later u2 -> completely elided (None).
+        assert_eq!(applied["edits"], json!([[0, null]]));
+
+        // Partial overlap (same shared, different workers) keeps non-repeated workers with elision note.
+        let parts_partial = vec![
+            Some((
+                "Brief".to_owned(),
+                "Shared".to_owned(),
+                "Workers-Old".to_owned(),
+            )),
+            None,
+            Some((
+                "Brief".to_owned(),
+                "Shared".to_owned(),
+                "Workers-New".to_owned(),
+            )),
+            None,
+        ];
+        let partial = replay_wake_inputs_apply(&rows, &parts_partial, None);
+        let edited_text = partial["edits"][0][1].as_str().unwrap();
+        assert!(edited_text.contains("Repeated continuation evidence"));
+        assert!(edited_text.contains("Workers-Old"));
+        assert!(!edited_text.contains("Shared"));
+    }
+
+    #[test]
+    fn work_evidence_phase_unlinked_ownership_and_stalled_projection_match_contract() {
+        assert_eq!(unknown_work_evidence()["coverage"], "unknown");
         assert_eq!(
             work_evidence_phase(&json!({"execution": null, "review": null})),
             "unknown"
         );
         assert_eq!(
-            work_evidence_phase(
-                &json!({"execution": {"status": "running", "resultRevision": 1}, "review": null, "revoked": false})
-            ),
+            work_evidence_phase(&json!({"execution": {"status": "queued", "resultRevision": 1}})),
+            "queued"
+        );
+        assert_eq!(
+            work_evidence_phase(&json!({"execution": {"status": "running", "resultRevision": 1}})),
             "active"
         );
         assert_eq!(
-            work_evidence_phase(
-                &json!({"execution": {"status": "completed", "resultRevision": 1}, "review": null, "revoked": false})
-            ),
-            "awaiting_review"
+            work_evidence_phase(&json!({"execution": {"status": "held", "resultRevision": 1}})),
+            "held"
         );
+        assert_eq!(
+            work_evidence_phase(
+                &json!({"revoked": true, "execution": {"status": "running", "resultRevision": 1}})
+            ),
+            "ended"
+        );
+        assert_eq!(
+            work_evidence_phase(
+                &json!({"execution": {"status": "completed", "resultRevision": 1}, "review": {"resultRevision": 2}})
+            ),
+            "unknown"
+        );
+        assert_eq!(
+            work_evidence_phase(
+                &json!({"execution": {"status": "completed", "resultRevision": 1}, "review": {"resultRevision": 1, "decision": "reject"}})
+            ),
+            "ended"
+        );
+        assert_eq!(
+            work_evidence_phase(&json!({
+                "grantRevision": 1,
+                "canonicalDelivery": true,
+                "execution": {"status": "completed", "resultRevision": 1},
+                "review": {"resultRevision": 1, "decision": "accept"},
+                "publication": {"resultRevision": 1, "grantRevision": 1, "checkpointSha": "abc"},
+                "delivery": {"checkpointSha": "abc", "status": "delivered"}
+            })),
+            "delivered"
+        );
+        assert_eq!(
+            work_evidence_phase(&json!({
+                "grantRevision": 1,
+                "canonicalDelivery": false,
+                "execution": {"status": "completed", "resultRevision": 1},
+                "review": {"resultRevision": 1, "decision": "accept"},
+                "publication": {"resultRevision": 1, "grantRevision": 1, "checkpointSha": "abc"},
+                "delivery": {"checkpointSha": "abc", "status": "queued"}
+            })),
+            "awaiting_delivery"
+        );
+
+        assert_eq!(
+            phase_for_unlinked(&json!({"status": "completed"})),
+            "completed"
+        );
+        assert_eq!(
+            phase_for_unlinked(&json!({"status": "cancelled"})),
+            "cancelled"
+        );
+        assert_eq!(
+            phase_for_unlinked(
+                &json!({"status": "pending", "blocker": {"kind": "needs_external_resource", "unavailable": true}})
+            ),
+            "limit"
+        );
+        assert_eq!(
+            phase_for_unlinked(
+                &json!({"status": "pending", "blocker": {"kind": "needs_owner_decision"}})
+            ),
+            "waiting"
+        );
+        let live_qs = HashSet::from(["hg_real".to_owned()]);
+        assert_eq!(
+            phase_for_unlinked_with_questions(
+                &json!({"status": "pending", "blocker": {"kind": "needs_owner_decision", "questionId": "hg_real", "question": "Proceed?"}}),
+                Some(&live_qs)
+            ),
+            "waiting"
+        );
+        assert_eq!(
+            phase_for_unlinked_with_questions(
+                &json!({"status": "pending", "blocker": {"kind": "needs_owner_decision", "questionId": "paper3_wording", "question": "Proceed?"}}),
+                Some(&live_qs)
+            ),
+            "dangling_decision"
+        );
+        assert_eq!(
+            phase_for_unlinked(
+                &json!({"status": "pending", "blocker": {"kind": "next_action", "action": "run tests"}})
+            ),
+            "ready_to_dispatch"
+        );
+        assert_eq!(
+            phase_for_unlinked(
+                &json!({"status": "pending", "blocker": {"kind": "next_action", "action": "wait"}})
+            ),
+            "idle"
+        );
+        assert_eq!(
+            phase_for_unlinked(&json!({"status": "in_progress"})),
+            "unverified"
+        );
+
+        let scope = json!({"coordinatorId": "c1", "bindingRevision": 3});
+        let row = json!({
+            "request": {"projectPath": "/p", "coordinatorId": "c1"},
+            "grant": {"owner": 7, "tenant": "t1", "bindingRevision": 3}
+        });
+        assert!(owned_assignment(&row, 7, "/p", &scope, &json!("t1")));
+        assert!(!owned_assignment(&row, 8, "/p", &scope, &json!("t1")));
+        assert!(!owned_assignment(&row, 7, "/other", &scope, &json!("t1")));
+
+        let rows = [
+            json!({"status": "in_progress", "phase": "ended", "taskKey": "k1"}),
+            json!({"status": "in_progress", "phase": "unverified", "taskKey": "k2"}),
+            json!({"status": "pending", "phase": "ended", "taskKey": "k3"}),
+            json!({"status": "in_progress", "phase": "orphaned", "taskKey": "k4"}),
+            json!({"status": "pending", "phase": "orphaned", "waitKind": "orphaned_dispatch", "taskKey": "k5"}),
+            json!({"status": "pending", "phase": "dangling_decision", "waitKind": "dangling_decision", "taskKey": "k6"}),
+            json!({"status": "pending", "phase": "waiting", "waitKind": "external_resource", "taskKey": "k7"}),
+            json!({"status": "pending", "phase": "limit", "waitKind": "terminal_limit", "taskKey": "k8"}),
+        ];
+        let (stalled, unverified) = progress_stalled_and_unverified(&rows);
+        assert_eq!(stalled, vec!["k1".to_owned(), "k4".to_owned()]);
+        assert_eq!(unverified, vec!["k2".to_owned()]);
+        assert_eq!(
+            progress_orphaned(&rows),
+            vec!["k4".to_owned(), "k5".to_owned()]
+        );
+        assert_eq!(
+            progress_wait_key_buckets(&rows),
+            (
+                vec!["k6".to_owned()],
+                vec!["k7".to_owned()],
+                vec!["k8".to_owned()]
+            )
+        );
+
+        // board_hygiene_notice: None on clean open-only board, concise summary when terminal or orphaned rows exist.
+        let clean_board = json!({"tasks": [{"title": "Live", "status": "in_progress"}]});
+        assert_eq!(board_hygiene_notice(&clean_board, 0), None);
+        let dirty_board = json!({"tasks": [
+            {"title": "Done", "status": "completed"},
+            {"title": "Drop", "status": "cancelled"},
+            {"title": "Stuck", "status": "in_progress"}
+        ]});
+        let notice = board_hygiene_notice(&dirty_board, 1).unwrap();
+        assert!(notice.contains("1 orphaned active_dispatch"));
+        assert!(notice.contains("2 finished row(s) (1 completed, 1 cancelled)"));
+        assert!(notice.contains("\"prune_terminal\": true"));
+        assert!(notice.contains("\"prune_orphaned_dispatches\": true"));
+        assert!(notice.contains("remove_titles"));
     }
 }

@@ -13,6 +13,9 @@ import { waitingSpots, type OfficeLayout, type Point } from './layout';
 import { stableHash } from './hash';
 import type { DeskDocument, Person } from './model';
 import { pointAlong, rerouteFrom, resolve, routeBetween, routeLength, samePlace, seatAt, type Place, type Waypoint } from './routes';
+import { BEAT_MS } from '../office-game/engine/loop';
+
+export { BEAT_MS };
 
 export type Rest = { kind: 'seat' } | { kind: 'spot'; index: number } | { kind: 'gone' };
 /** walk: animate the way there; fade: appear or vanish where they rest; instant: be there now (reduced motion). */
@@ -69,8 +72,6 @@ export interface Pose {
 
 /** Walking pace in scene units per second. */
 export const WALK_SPEED = 150;
-/** The art's beat for looping cells (typing, shifting weight at the door): the office game's cadence. */
-export const BEAT_MS = 125;
 const FADE_MS = 320;
 const SCREEN_MS = 240;
 const DROP_MS = 650;

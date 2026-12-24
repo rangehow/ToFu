@@ -7,11 +7,31 @@ import {t} from '../../i18n';
 import {beginSettingsSaveFeedback} from './save-feedback';
 
 interface ImportPorts {
-  Api?: {serverConfig?: {update(payload: unknown): Promise<{json(): Promise<{ok?: boolean; error?: string}>} | null>}};
+  Api?: {serverConfig?: {update(payload: unknown): Promise<{json(): Promise<{ok?: boolean; error?: string; detail?: string; title?: string}>} | null>}};
   debugLog?: (message: string, level?: string) => void;
   _serverConfig?: unknown;
   _refreshServerConfigAfterSave?: () => Promise<void>;
   openSettings?: () => void;
+}
+
+const READONLY_EXPORT_KEYS = new Set([
+  'ok',
+  'server_info',
+  'network',
+  'feature_flags',
+  'context',
+  'upload',
+  'model_price_display',
+]);
+
+function sanitizeImportedServerConfig(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(src)) {
+    if (!READONLY_EXPORT_KEYS.has(key)) out[key] = value;
+  }
+  return out;
 }
 
 function readImportFile(file: File, signal?: AbortSignal): Promise<string | null> {
@@ -44,10 +64,18 @@ export async function importServerConfig(event: Event): Promise<void> {
     feedback.watchSubmittedForm();
     const text = await readImportFile(file, feedback.session?.scope.signal);
     if (text === null || !feedback.isCurrent()) return;
-    const imported: unknown = JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Imported configuration must be a JSON object');
+    }
+    const imported: unknown = sanitizeImportedServerConfig(parsed);
     const response = await bridge.Api?.serverConfig?.update(imported);
-    const data = response ? await response.json() : null;
-    if (!data?.ok) throw new Error(data?.error || 'server-config import returned no acknowledgement');
+    const data = response ? await response.json().catch(() => null) : null;
+    if (!data?.ok) {
+      throw new Error(
+        data?.detail || data?.error || data?.title || 'server-config import returned no acknowledgement',
+      );
+    }
     bridge.debugLog?.('[Settings] Config imported successfully', 'success');
     // Application policy follows the committed result even if its editor closed.
     void bridge._refreshServerConfigAfterSave?.().catch(error => {

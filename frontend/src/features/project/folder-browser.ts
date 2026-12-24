@@ -9,6 +9,7 @@
  * Hosts own workspace membership: this pane reports add/delete intents through
  * ports and never writes host state itself.
  */
+import '../../styles/application/10-project-browser.css';
 import type { ProjectBrowseCoordinator, ProjectBrowseData, ProjectBrowseDirectory } from '../../core/project-browse-coordinator';
 import { createButton, createIconButton, createSpinner } from '../../ui';
 import { folderIcon } from './folder-icons';

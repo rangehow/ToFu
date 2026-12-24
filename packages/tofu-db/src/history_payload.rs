@@ -14,7 +14,10 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::block::{BlockId, BlockStore, PayloadByteSource, MAX_BLOCK_BYTES};
+use crate::block::{
+    BlockId, BlockStore, PayloadByteSource, PreparedBlockPayload, PreparedBlockSource,
+    MAX_BLOCK_BYTES,
+};
 use crate::history::{
     decode_segment_views, HistorySegmentReference, SEGMENT_HEADER_BYTES, TRANSACTION_HEADER_BYTES,
 };
@@ -31,6 +34,19 @@ const VERSION: u32 = 1;
 const LAZY_ROOT_VERSION: u32 = 2;
 const INDEX_HEADER_BYTES: usize = 8 + 4 + 32 + 4 + 4;
 const INDEX_ENTRY_BYTES: usize = 32 + 4 + 4;
+/// Version 1 indexes carry only the carried-payload offset entries.
+/// Version 2 adds a referenced-count header field plus a sorted section of
+/// every block ID the segment's transaction envelopes reference (carried or
+/// identifier-only), so a GC mark can answer a segment's references from
+/// this one small block instead of reading and decoding the whole segment
+/// (docs/TOFUDB_ONLINE_GC.md, R5 carried mark). Readers accept both
+/// versions; older binaries never parse index contents on the read path
+/// (only byte-compare in verify/compaction, where a version-2 index reads
+/// as a witness mismatch and fails closed without data loss).
+const INDEX_VERSION_V1: u32 = 1;
+const INDEX_VERSION_V2: u32 = 2;
+const INDEX_HEADER_V2_BYTES: usize = INDEX_HEADER_BYTES + 4;
+const REFERENCED_ENTRY_BYTES: usize = 32;
 const PAGE_HEADER_BYTES: usize = 8 + 4 + 4;
 const LOCATION_BYTES: usize = 32 + 32 + 4 + 4 + 4;
 const PAGE_REFERENCE_BYTES: usize = 32 + 32 + 32 + 4;
@@ -40,6 +56,25 @@ const MAX_LEVELS: usize = 64;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid(message))?
+        .try_into()
+        .map_err(|_| invalid(message))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn copy_array<const N: usize>(slice: &[u8]) -> [u8; N] {
+    let mut out = [0_u8; N];
+    out.copy_from_slice(slice);
+    out
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +103,12 @@ pub(crate) struct SegmentIndex {
     pub source: BlockId,
     pub source_bytes: u32,
     pub entries: Vec<(BlockId, u32, u32)>,
+    /// Sorted union of `block_ids` over every transaction envelope in the
+    /// segment: exactly the set a GC mark inserts per segment. Complete
+    /// only in version-2 indexes; version-1 indexes decode with
+    /// `referenced_complete == false` and an empty list.
+    pub referenced_ids: Vec<BlockId>,
+    pub referenced_complete: bool,
 }
 impl SegmentIndex {
     pub(crate) fn build(encoded: &[u8], reference: &HistorySegmentReference) -> io::Result<Self> {
@@ -75,13 +116,27 @@ impl SegmentIndex {
             return Err(invalid("history payload index source hash mismatch"));
         }
         let transactions = decode_segment_views(encoded, reference)?;
+        Self::from_envelopes(
+            reference.block_id,
+            encoded.len(),
+            transactions
+                .iter()
+                .map(|transaction| transaction.encoded_envelope),
+        )
+    }
+
+    fn from_envelopes<'a>(
+        source: BlockId,
+        source_bytes: usize,
+        envelopes: impl Iterator<Item = &'a [u8]>,
+    ) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
+        let mut referenced_ids = BTreeSet::new();
         let mut envelope_offset = SEGMENT_HEADER_BYTES;
-        for transaction in transactions {
+        for encoded in envelopes {
             envelope_offset += TRANSACTION_HEADER_BYTES;
-            TransactionEnvelope::visit_carried(
-                transaction.encoded_envelope,
-                &mut |id, offset, payload| {
+            let envelope =
+                TransactionEnvelope::visit_carried(encoded, &mut |id, offset, payload| {
                     if BlockId::for_payload(payload) != id {
                         return Err(invalid(
                             "history carried payload does not match its block ID",
@@ -92,31 +147,65 @@ impl SegmentIndex {
                         .ok_or_else(|| invalid("history payload offset overflow"))?;
                     entries.insert(id, (absolute as u32, payload.len() as u32));
                     Ok(())
-                },
-            )?;
-            envelope_offset += transaction.encoded_envelope.len();
+                })?;
+            referenced_ids.extend(envelope.block_ids);
+            envelope_offset += encoded.len();
         }
-        if envelope_offset != encoded.len() {
+        if envelope_offset != source_bytes {
             return Err(invalid("history payload offsets do not reconcile"));
         }
         Ok(Self {
-            source: reference.block_id,
-            source_bytes: encoded.len() as u32,
+            source,
+            source_bytes: source_bytes as u32,
             entries: entries
                 .into_iter()
                 .map(|(id, (offset, length))| (id, offset, length))
                 .collect(),
+            referenced_ids: referenced_ids.into_iter().collect(),
+            referenced_complete: true,
         })
     }
 
+    /// Canonical encoding: version 2 when the referenced section is
+    /// complete and fits the block bound, otherwise version 1. A segment
+    /// whose references cannot fit alongside its carried entries keeps the
+    /// version-1 index and the decode fallback, never a larger block.
     pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
-        let mut out =
-            Vec::with_capacity(INDEX_HEADER_BYTES + self.entries.len() * INDEX_ENTRY_BYTES);
+        if self.referenced_complete {
+            let fits = INDEX_HEADER_V2_BYTES
+                .checked_add(self.entries.len() * INDEX_ENTRY_BYTES)
+                .and_then(|len| len.checked_add(self.referenced_ids.len() * REFERENCED_ENTRY_BYTES))
+                .is_some_and(|len| len <= MAX_BLOCK_BYTES);
+            if fits {
+                return self.encode_version(INDEX_VERSION_V2);
+            }
+        }
+        self.encode_version(INDEX_VERSION_V1)
+    }
+
+    pub(crate) fn encode_version(&self, version: u32) -> io::Result<Vec<u8>> {
+        let header = if version == INDEX_VERSION_V2 {
+            INDEX_HEADER_V2_BYTES
+        } else {
+            INDEX_HEADER_BYTES
+        };
+        let mut out = Vec::with_capacity(
+            header
+                + self.entries.len() * INDEX_ENTRY_BYTES
+                + if version == INDEX_VERSION_V2 {
+                    self.referenced_ids.len() * REFERENCED_ENTRY_BYTES
+                } else {
+                    0
+                },
+        );
         out.extend_from_slice(INDEX_MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&self.source.0);
         out.extend_from_slice(&self.source_bytes.to_le_bytes());
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        if version == INDEX_VERSION_V2 {
+            out.extend_from_slice(&(self.referenced_ids.len() as u32).to_le_bytes());
+        }
         let mut previous = None;
         for &(id, offset, length) in &self.entries {
             PayloadLocation {
@@ -134,48 +223,215 @@ impl SegmentIndex {
             out.extend_from_slice(&length.to_le_bytes());
             previous = Some(id);
         }
+        if version == INDEX_VERSION_V2 {
+            let mut previous = None;
+            for &id in &self.referenced_ids {
+                if previous.is_some_and(|previous| previous >= id) {
+                    return Err(invalid("history payload referenced IDs are not sorted"));
+                }
+                out.extend_from_slice(&id.0);
+                previous = Some(id);
+            }
+        }
         if out.len() > MAX_BLOCK_BYTES {
             return Err(invalid("history payload index exceeds block bound"));
         }
         Ok(out)
     }
 
-    #[cfg(test)]
+    /// Whether `stored` is a canonical encoding of this index in either
+    /// version: the verify/compaction witness comparison accepts indexes
+    /// persisted before the referenced section existed.
+    pub(crate) fn matches_stored(&self, stored: &[u8]) -> bool {
+        if stored == self.encode().unwrap_or_default().as_slice() {
+            return true;
+        }
+        self.encode_version(INDEX_VERSION_V1)
+            .is_ok_and(|legacy| legacy.as_slice() == stored)
+    }
+
+    /// Validates the segment-index header/length in O(1) without allocating
+    /// entry vectors and returns `source_bytes` (used by DB-4 byte-bounded
+    /// history retirement slicing before reading the full segment body).
+    pub(crate) fn decode_source_bytes(bytes: &[u8], source: BlockId) -> io::Result<u32> {
+        if bytes.len() < INDEX_HEADER_BYTES
+            || bytes.len() > MAX_BLOCK_BYTES
+            || &bytes[..8] != INDEX_MAGIC
+            || BlockId(read_array(
+                bytes,
+                12,
+                "history payload index header mismatch",
+            )?) != source
+        {
+            return Err(invalid("history payload index header mismatch"));
+        }
+        let version = read_u32_le(bytes, 8, "history payload index header mismatch")?;
+        let source_bytes = read_u32_le(bytes, 44, "history payload index header mismatch")?;
+        let count = read_u32_le(bytes, 48, "history payload index header mismatch")? as usize;
+        let (header_bytes, referenced_count) = match version {
+            INDEX_VERSION_V1 => (INDEX_HEADER_BYTES, 0_usize),
+            INDEX_VERSION_V2 => {
+                if bytes.len() < INDEX_HEADER_V2_BYTES {
+                    return Err(invalid("history payload index length mismatch"));
+                }
+                (
+                    INDEX_HEADER_V2_BYTES,
+                    read_u32_le(bytes, 52, "history payload index length mismatch")? as usize,
+                )
+            }
+            _ => return Err(invalid("history payload index header mismatch")),
+        };
+        if count
+            .checked_mul(INDEX_ENTRY_BYTES)
+            .and_then(|n| n.checked_add(header_bytes))
+            .and_then(|n| {
+                referenced_count
+                    .checked_mul(REFERENCED_ENTRY_BYTES)
+                    .and_then(|refs| n.checked_add(refs))
+            })
+            != Some(bytes.len())
+        {
+            return Err(invalid("history payload index length mismatch"));
+        }
+        Ok(source_bytes)
+    }
+
+    /// Zero-allocation binary search over a v2 `SegmentIndex`'s sorted
+    /// `referenced_ids` section (LAT-1.3 writer-persona `blob_reader` witness).
+    /// Returns `Ok(Some(false))` when any required block ID is provably absent
+    /// from every transaction in this segment, `Ok(Some(true))` when every
+    /// required ID appears somewhere in the segment (caller still verifies they
+    /// belong to one atomic transaction), and `Ok(None)` for v1 indexes.
+    pub(crate) fn contains_all_referenced(
+        bytes: &[u8],
+        source: BlockId,
+        required: &BTreeSet<BlockId>,
+    ) -> io::Result<Option<bool>> {
+        if bytes.len() < INDEX_HEADER_BYTES
+            || bytes.len() > MAX_BLOCK_BYTES
+            || &bytes[..8] != INDEX_MAGIC
+            || BlockId(read_array(
+                bytes,
+                12,
+                "history payload index header mismatch",
+            )?) != source
+        {
+            return Err(invalid("history payload index header mismatch"));
+        }
+        let version = read_u32_le(bytes, 8, "history payload index header mismatch")?;
+        let count = read_u32_le(bytes, 48, "history payload index header mismatch")? as usize;
+        let (header_bytes, referenced_count) = match version {
+            INDEX_VERSION_V1 => return Ok(None),
+            INDEX_VERSION_V2 => {
+                if bytes.len() < INDEX_HEADER_V2_BYTES {
+                    return Err(invalid("history payload index length mismatch"));
+                }
+                (
+                    INDEX_HEADER_V2_BYTES,
+                    read_u32_le(bytes, 52, "history payload index length mismatch")? as usize,
+                )
+            }
+            _ => return Err(invalid("history payload index header mismatch")),
+        };
+        let Some(entries_end) = count
+            .checked_mul(INDEX_ENTRY_BYTES)
+            .and_then(|n| n.checked_add(header_bytes))
+        else {
+            return Err(invalid("history payload index length mismatch"));
+        };
+        if referenced_count
+            .checked_mul(REFERENCED_ENTRY_BYTES)
+            .and_then(|refs| entries_end.checked_add(refs))
+            != Some(bytes.len())
+        {
+            return Err(invalid("history payload index length mismatch"));
+        }
+        let refs_section = &bytes[entries_end..];
+        let (chunks, remainder) = refs_section.as_chunks::<32>();
+        if !remainder.is_empty() || chunks.len() != referenced_count {
+            return Err(invalid("history payload index length mismatch"));
+        }
+        for id in required {
+            if chunks.binary_search(&id.0).is_err() {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+
     pub(crate) fn decode(bytes: &[u8], source: BlockId) -> io::Result<Self> {
         if bytes.len() < INDEX_HEADER_BYTES
             || bytes.len() > MAX_BLOCK_BYTES
             || &bytes[..8] != INDEX_MAGIC
-            || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
-            || BlockId(bytes[12..44].try_into().unwrap()) != source
+            || BlockId(read_array(
+                bytes,
+                12,
+                "history payload index header mismatch",
+            )?) != source
         {
             return Err(invalid("history payload index header mismatch"));
         }
-        let source_bytes = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
-        let count = u32::from_le_bytes(bytes[48..52].try_into().unwrap()) as usize;
+        let version = read_u32_le(bytes, 8, "history payload index header mismatch")?;
+        let source_bytes = read_u32_le(bytes, 44, "history payload index header mismatch")?;
+        let count = read_u32_le(bytes, 48, "history payload index header mismatch")? as usize;
+        let (header_bytes, referenced_count) = match version {
+            INDEX_VERSION_V1 => (INDEX_HEADER_BYTES, 0_usize),
+            INDEX_VERSION_V2 => {
+                if bytes.len() < INDEX_HEADER_V2_BYTES {
+                    return Err(invalid("history payload index length mismatch"));
+                }
+                (
+                    INDEX_HEADER_V2_BYTES,
+                    read_u32_le(bytes, 52, "history payload index length mismatch")? as usize,
+                )
+            }
+            _ => return Err(invalid("history payload index header mismatch")),
+        };
         if count
             .checked_mul(INDEX_ENTRY_BYTES)
-            .and_then(|n| n.checked_add(INDEX_HEADER_BYTES))
+            .and_then(|n| n.checked_add(header_bytes))
+            .and_then(|n| {
+                referenced_count
+                    .checked_mul(REFERENCED_ENTRY_BYTES)
+                    .and_then(|refs| n.checked_add(refs))
+            })
             != Some(bytes.len())
         {
             return Err(invalid("history payload index length mismatch"));
         }
         let mut entries = Vec::with_capacity(count);
-        for entry in bytes[INDEX_HEADER_BYTES..]
+        for entry in bytes[header_bytes..header_bytes + count * INDEX_ENTRY_BYTES]
             .as_chunks::<INDEX_ENTRY_BYTES>()
             .0
         {
             entries.push((
-                BlockId(entry[..32].try_into().unwrap()),
-                u32::from_le_bytes(entry[32..36].try_into().unwrap()),
-                u32::from_le_bytes(entry[36..40].try_into().unwrap()),
+                BlockId(read_array(
+                    entry,
+                    0,
+                    "history payload index entry mismatch",
+                )?),
+                read_u32_le(entry, 32, "history payload index entry mismatch")?,
+                read_u32_le(entry, 36, "history payload index entry mismatch")?,
             ));
         }
+        let referenced_ids = if version == INDEX_VERSION_V2 {
+            bytes[header_bytes + count * INDEX_ENTRY_BYTES..]
+                .as_chunks::<REFERENCED_ENTRY_BYTES>()
+                .0
+                .iter()
+                .map(|entry| BlockId(*entry))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let index = Self {
             source,
             source_bytes,
             entries,
+            referenced_ids,
+            referenced_complete: version == INDEX_VERSION_V2,
         };
-        if index.encode()? != bytes {
+        if index.encode_version(version)? != bytes {
             return Err(invalid("history payload index is not canonical"));
         }
         Ok(index)
@@ -196,19 +452,146 @@ impl SegmentIndex {
     }
 }
 
-pub(crate) fn persist_segment(
-    blocks: &BlockStore,
-    encoded: &[u8],
-    mut reference: HistorySegmentReference,
-) -> io::Result<(HistorySegmentReference, SegmentIndex)> {
-    let index = SegmentIndex::build(encoded, &reference)?;
-    blocks.put_loose(encoded)?;
-    reference.payload_index_block_id = if index.entries.is_empty() {
-        None
-    } else {
-        Some(blocks.put_loose(&index.encode()?)?)
-    };
-    Ok((reference, index))
+/// Synchronous checkpoints can publish independent files together. Keep the
+/// online rotation's streaming memory profile and reuse the existing checkpoint
+/// materialization bound when buffering, including for routing-page bytes.
+#[derive(Default)]
+pub(crate) struct HistoryWrites {
+    batch_limit: Option<u64>,
+    bytes: u64,
+    files: Vec<PreparedBlockPayload>,
+}
+
+impl HistoryWrites {
+    pub(crate) fn batched(batch_limit: u64) -> Self {
+        Self {
+            batch_limit: Some(batch_limit),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_batched(&self) -> bool {
+        self.batch_limit.is_some()
+    }
+
+    /// A single manifest page has no child pages. It can share the last
+    /// immutable file batch. Multi-page manifests keep child-first barriers.
+    pub(crate) fn publish_manifest(
+        mut self,
+        blocks: &BlockStore,
+        manifest: &mut crate::history::HistoryManifest,
+        present: &BTreeSet<BlockId>,
+    ) -> io::Result<BlockId> {
+        if self.files.is_empty() {
+            return manifest.store_skipping_present(blocks, present);
+        }
+        let mut pages = manifest.encode_pages()?;
+        if let [page] = pages.as_mut_slice() {
+            let root = self.put(blocks, std::mem::take(page))?;
+            self.flush(blocks)?;
+            return Ok(root);
+        }
+        self.flush(blocks)?;
+        crate::history::HistoryManifest::publish_pages_skipping_present(&pages, blocks, present)
+    }
+
+    pub(crate) fn put(&mut self, blocks: &BlockStore, bytes: Vec<u8>) -> io::Result<BlockId> {
+        self.put_prepared(
+            blocks,
+            PreparedBlockSource::capture_shared(Arc::new(bytes))?,
+        )
+    }
+
+    fn put_prepared(
+        &mut self,
+        blocks: &BlockStore,
+        payload: PreparedBlockPayload,
+    ) -> io::Result<BlockId> {
+        let Some(limit) = self.batch_limit else {
+            return blocks.put_prepared_loose(&payload);
+        };
+        let size = payload.byte_len() as u64;
+        if self.bytes + size > limit {
+            self.flush(blocks)?;
+        }
+        let id = payload.id();
+        self.files.push(payload);
+        self.bytes += size;
+        Ok(id)
+    }
+
+    pub(crate) fn flush(&mut self, blocks: &BlockStore) -> io::Result<()> {
+        if !self.files.is_empty() {
+            blocks.put_loose_batch(&self.files)?;
+            self.files.clear();
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+
+    /// Staged segments come from storage and must pass the full decoder.
+    pub(crate) fn persist_segment(
+        &mut self,
+        blocks: &BlockStore,
+        encoded: Vec<u8>,
+        reference: HistorySegmentReference,
+    ) -> io::Result<(HistorySegmentReference, SegmentIndex)> {
+        let index = SegmentIndex::build(&encoded, &reference)?;
+        let payload = PreparedBlockSource::capture_shared(Arc::new(encoded))?;
+        self.persist_indexed(blocks, payload, reference, index)
+    }
+
+    /// A freshly encoded segment already has a checked sequence and hash
+    /// chain. Index only the exact logged envelopes the encoder copied,
+    /// including their carried hashes, never an in-memory projection.
+    pub(crate) fn visit_fresh(
+        &mut self,
+        blocks: &BlockStore,
+        transactions: &[crate::engine::CommittedTransaction],
+        parent: [u8; 32],
+        mut visit: impl FnMut(HistorySegmentReference, SegmentIndex),
+    ) -> io::Result<()> {
+        crate::history::visit_segments_with_source(transactions, parent, |segment, source| {
+            let payload = PreparedBlockSource::capture_shared(Arc::new(segment.encoded))?;
+            let reference = HistorySegmentReference {
+                block_id: payload.id(),
+                payload_index_block_id: None,
+                first_sequence: segment.first_sequence,
+                last_sequence: segment.last_sequence,
+                parent_hash: segment.parent_hash,
+                terminal_hash: segment.terminal_hash,
+            };
+            let index = SegmentIndex::from_envelopes(
+                payload.id(),
+                payload.byte_len(),
+                source.iter().map(|tx| tx.encoded_envelope.as_slice()),
+            )?;
+            let (reference, index) = self.persist_indexed(blocks, payload, reference, index)?;
+            visit(reference, index);
+            Ok(())
+        })
+    }
+
+    fn persist_indexed(
+        &mut self,
+        blocks: &BlockStore,
+        payload: PreparedBlockPayload,
+        mut reference: HistorySegmentReference,
+        index: SegmentIndex,
+    ) -> io::Result<(HistorySegmentReference, SegmentIndex)> {
+        self.put_prepared(blocks, payload)?;
+        // An index whose carried entries are empty must not persist on its
+        // referenced section alone: a manifest naming such an index requires
+        // a routing root, and a window of identifier-only segments has no
+        // locations to build one from (`HistoryManifest::validate_chain`).
+        // Those segments keep the decode fallback in GC marks.
+        reference.payload_index_block_id = if index.entries.is_empty() {
+            None
+        } else {
+            Some(self.put(blocks, index.encode()?)?)
+        };
+        Ok((reference, index))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -217,6 +600,46 @@ struct PageReference {
     first: BlockId,
     last: BlockId,
     entries: u32,
+}
+
+/// Visits every block ID one retained history segment's transaction
+/// envelopes reference — the exact set GC marks insert per segment.
+///
+/// A complete version-2 segment index answers from its referenced section:
+/// one verified block read instead of reading, hash-chaining and decoding
+/// the whole segment (the R5 carried mark, docs/TOFUDB_ONLINE_GC.md).
+/// Authenticity chains through the manifest: CONTROL names the index block
+/// for this segment, the block read verifies its content hash, and decode
+/// binds the header source to `reference.block_id` and re-encodes
+/// canonically. Anything else — no index, a version-1 index, an unreadable
+/// or malformed index — falls back to decoding the segment itself, which
+/// yields the identical set, so the mark is never narrowed by this path.
+pub(crate) fn visit_segment_referenced_block_ids(
+    get: &mut dyn FnMut(BlockId) -> io::Result<Vec<u8>>,
+    reference: &HistorySegmentReference,
+    visitor: &mut dyn FnMut(BlockId) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(index_id) = reference.payload_index_block_id {
+        if let Ok(bytes) = get(index_id) {
+            if let Ok(index) = SegmentIndex::decode(&bytes, reference.block_id) {
+                if index.referenced_complete {
+                    SEGMENT_REFERENCE_INDEX_HITS.fetch_add(1, Ordering::Relaxed);
+                    for id in &index.referenced_ids {
+                        visitor(*id)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        SEGMENT_REFERENCE_INDEX_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    }
+    let segment_bytes = get(reference.block_id)?;
+    for transaction in decode_segment_views(&segment_bytes, reference)? {
+        for block_id in transaction.envelope.block_ids {
+            visitor(block_id)?;
+        }
+    }
+    Ok(())
 }
 
 /// The routing pages one traversal pass has validated, each against the
@@ -253,6 +676,8 @@ struct PageSlice {
 /// the page too; cleared when a slice read disagrees with it.
 type DirectorySlot = Arc<Mutex<Option<Arc<PageDirectory>>>>;
 
+static SEGMENT_REFERENCE_INDEX_HITS: AtomicU64 = AtomicU64::new(0);
+static SEGMENT_REFERENCE_INDEX_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static DIRECTORY_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DIRECTORY_PAGES: AtomicU64 = AtomicU64::new(0);
 static DIRECTORY_SLICE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -271,6 +696,8 @@ pub(crate) fn routing_metrics_snapshot() -> serde_json::Value {
         "sliceFallbacks": SLICE_FALLBACKS.load(Ordering::Relaxed),
         "wholePageReads": WHOLE_PAGE_READS.load(Ordering::Relaxed),
         "cachedPageLookups": CACHED_PAGE_LOOKUPS.load(Ordering::Relaxed),
+        "segmentReferenceIndexHits": SEGMENT_REFERENCE_INDEX_HITS.load(Ordering::Relaxed),
+        "segmentReferenceIndexFallbacks": SEGMENT_REFERENCE_INDEX_FALLBACKS.load(Ordering::Relaxed),
         "scope": "process lifetime history routing lookups; directories are resident while a published root names their page"})
 }
 
@@ -317,9 +744,9 @@ impl PageDirectory {
                 continue;
             }
             slices.push(PageSlice {
-                first_prefix: u64::from_be_bytes(
-                    bytes[start(first)..start(first) + 8].try_into().unwrap(),
-                ),
+                first_prefix: u64::from_be_bytes(copy_array(
+                    &bytes[start(first)..start(first) + 8],
+                )),
                 first_entry: first as u32,
                 crc32c: crc32c::crc32c(&bytes[start(first)..start(position)]),
             });
@@ -349,7 +776,7 @@ impl PageDirectory {
         page: &PageReference,
         id: BlockId,
     ) -> io::Result<Option<PayloadLocation>> {
-        let prefix = u64::from_be_bytes(id.0[..8].try_into().unwrap());
+        let prefix = u64::from_be_bytes(copy_array(&id.0[..8]));
         let mut slice = self
             .slices
             .partition_point(|slice| slice.first_prefix <= prefix);
@@ -429,7 +856,7 @@ pub(crate) struct Catalog {
 /// can still answer before an older broken page, while a needed I/O error is
 /// never consumed by preparation. No page bytes survive in this lookup.
 pub(crate) struct RecoveryLookup {
-    entries: BTreeMap<BlockId, Vec<RecoveryCandidate>>,
+    entries: Vec<(BlockId, Vec<RecoveryCandidate>)>,
 }
 
 enum RecoveryCandidate {
@@ -438,12 +865,20 @@ enum RecoveryCandidate {
 }
 
 impl RecoveryLookup {
+    fn candidates(&self, id: BlockId) -> Option<&[RecoveryCandidate]> {
+        let idx = self
+            .entries
+            .binary_search_by_key(&id, |(entry_id, _)| *entry_id)
+            .ok()?;
+        Some(&self.entries[idx].1)
+    }
+
     pub(crate) fn visit_locations(
         &self,
         id: BlockId,
         visit: &mut dyn FnMut(PayloadLocation) -> io::Result<bool>,
     ) -> Option<io::Result<()>> {
-        let entries = self.entries.get(&id)?;
+        let entries = self.candidates(id)?;
         Some((|| {
             for entry in entries {
                 match entry {
@@ -464,13 +899,38 @@ impl RecoveryLookup {
     /// The first location prepared for `id`, if any: a batch reads its blocks
     /// in source and offset order.
     pub(crate) fn first_location(&self, id: BlockId) -> Option<PayloadLocation> {
-        self.entries.get(&id)?.iter().find_map(|entry| match entry {
+        self.candidates(id)?.iter().find_map(|entry| match entry {
             RecoveryCandidate::Location(location) => Some(*location),
             RecoveryCandidate::PageError(_) => None,
         })
     }
 }
 impl Catalog {
+    /// A scan may group siblings only from routing pages that have already
+    /// been verified. Never open a page or skip over a cold newer run for
+    /// read-ahead. Ordinary lookups still own all misses and fallback.
+    pub(crate) fn verified_location(&self, id: BlockId) -> Option<PayloadLocation> {
+        for run in self.root.levels.iter().flatten() {
+            let position = run.pages.partition_point(|page| page.last < id);
+            let Some(page) = run.pages.get(position).filter(|page| page.first <= id) else {
+                continue;
+            };
+            let bytes = self
+                .root
+                .verified_pages
+                .lock()
+                .ok()?
+                .get(&page.id)?
+                .upgrade()?;
+            if let Some(location) = lookup_page(&bytes, page, id) {
+                if self.sources.contains(&location.source) {
+                    return Some(location);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn new(manifest: &crate::history::HistoryManifest, root: RoutingRoot) -> Self {
         Self {
             root,
@@ -546,12 +1006,12 @@ fn page_entry(bytes: &[u8], position: usize) -> (BlockId, PayloadLocation) {
 fn entry_at(entries: &[u8], position: usize) -> (BlockId, PayloadLocation) {
     let entry = &entries[position * LOCATION_BYTES..(position + 1) * LOCATION_BYTES];
     (
-        BlockId(entry[..32].try_into().unwrap()),
+        BlockId(copy_array(&entry[..32])),
         PayloadLocation {
-            source: BlockId(entry[32..64].try_into().unwrap()),
-            source_bytes: u32::from_le_bytes(entry[64..68].try_into().unwrap()),
-            offset: u32::from_le_bytes(entry[68..72].try_into().unwrap()),
-            length: u32::from_le_bytes(entry[72..76].try_into().unwrap()),
+            source: BlockId(copy_array(&entry[32..64])),
+            source_bytes: u32::from_le_bytes(copy_array(&entry[64..68])),
+            offset: u32::from_le_bytes(copy_array(&entry[68..72])),
+            length: u32::from_le_bytes(copy_array(&entry[72..76])),
         },
     )
 }
@@ -561,8 +1021,8 @@ fn validate_page(bytes: &[u8], reference: &PageReference) -> io::Result<()> {
         || bytes.len() != PAGE_HEADER_BYTES + reference.entries as usize * LOCATION_BYTES
         || bytes.len() > MAX_BLOCK_BYTES
         || &bytes[..8] != PAGE_MAGIC
-        || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
-        || u32::from_le_bytes(bytes[12..16].try_into().unwrap()) != reference.entries
+        || read_u32_le(bytes, 8, "history routing page header mismatch")? != VERSION
+        || read_u32_le(bytes, 12, "history routing page header mismatch")? != reference.entries
     {
         return Err(invalid("history routing page header mismatch"));
     }
@@ -618,6 +1078,7 @@ fn decode_page(
 
 struct RunWriter<'a> {
     blocks: &'a BlockStore,
+    writes: Option<&'a mut HistoryWrites>,
     entries: Vec<(BlockId, PayloadLocation)>,
     run: Run,
 }
@@ -625,6 +1086,7 @@ impl<'a> RunWriter<'a> {
     fn new(blocks: &'a BlockStore) -> Self {
         Self {
             blocks,
+            writes: None,
             entries: Vec::new(),
             run: Run {
                 entries: 0,
@@ -640,20 +1102,65 @@ impl<'a> RunWriter<'a> {
         Ok(())
     }
     fn flush(&mut self) -> io::Result<()> {
-        if self.entries.is_empty() {
+        let (Some(&(first, _)), Some(&(last, _))) = (self.entries.first(), self.entries.last())
+        else {
             return Ok(());
-        }
+        };
         let bytes = encode_page(&self.entries)?;
         self.run.pages.push(PageReference {
-            id: self.blocks.put_loose(&bytes)?,
-            first: self.entries.first().unwrap().0,
-            last: self.entries.last().unwrap().0,
+            id: match &mut self.writes {
+                Some(writes) => writes.put(self.blocks, bytes)?,
+                None => self.blocks.put_loose(&bytes)?,
+            },
+            first,
+            last,
             entries: self.entries.len() as u32,
         });
         self.run.entries += self.entries.len() as u64;
         self.entries.clear();
         Ok(())
     }
+    /// Inputs are newest first. The incoming map already passed retention
+    /// validation, so it can feed the merge directly without a temporary run.
+    fn merge(
+        mut self,
+        incoming: impl Iterator<Item = (BlockId, PayloadLocation)>,
+        runs: impl Iterator<Item = &'a Run>,
+        keep: &BTreeSet<BlockId>,
+    ) -> io::Result<Run> {
+        let mut cursors: Vec<_> = runs.map(|run| RunCursor::new(self.blocks, run)).collect();
+        if cursors.is_empty() {
+            for entry in incoming {
+                self.push(entry)?;
+            }
+            return self.finish();
+        }
+        let mut heads = cursors
+            .iter_mut()
+            .map(|cursor| cursor.next_retained(keep))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut incoming = incoming.peekable();
+        while let Some(&(id, location)) = incoming
+            .peek()
+            .into_iter()
+            .chain(heads.iter().flatten())
+            .min_by_key(|entry| entry.0)
+        {
+            // min_by_key picks the first equal key. Advance every copy so
+            // an older location cannot reappear on the next iteration.
+            self.push((id, location))?;
+            if incoming.peek().is_some_and(|entry| entry.0 == id) {
+                incoming.next();
+            }
+            for (cursor, head) in cursors.iter_mut().zip(heads.iter_mut()) {
+                if head.is_some_and(|(other, _)| other == id) {
+                    *head = cursor.next_retained(keep)?;
+                }
+            }
+        }
+        self.finish()
+    }
+
     fn finish(mut self) -> io::Result<Run> {
         self.flush()?;
         Ok(self.run)
@@ -759,6 +1266,72 @@ fn search_entries(entries: &[u8], count: usize, id: BlockId) -> Option<PayloadLo
     None
 }
 
+/// Advancing lower-bound galloping + binary search over sorted page entries
+/// for monotonically increasing query IDs.
+fn search_entries_from(
+    entries: &[u8],
+    count: usize,
+    id: BlockId,
+    lower_bound: &mut usize,
+) -> Option<PayloadLocation> {
+    let start = *lower_bound;
+    if start >= count {
+        return None;
+    }
+    let (first_id, first_loc) = entry_at(entries, start);
+    match first_id.cmp(&id) {
+        std::cmp::Ordering::Equal => {
+            *lower_bound = start + 1;
+            return Some(first_loc);
+        }
+        std::cmp::Ordering::Greater => return None,
+        std::cmp::Ordering::Less => {}
+    }
+    // Exponential gallop to bracket `id` in [prev_low + 1, high).
+    let mut prev_low = start;
+    let mut low = start + 1;
+    let mut step = 1usize;
+    let mut high = count;
+    while low < count {
+        let (cand, loc) = entry_at(entries, low);
+        match cand.cmp(&id) {
+            std::cmp::Ordering::Equal => {
+                *lower_bound = low + 1;
+                return Some(loc);
+            }
+            std::cmp::Ordering::Less => {
+                prev_low = low;
+                let next = low.saturating_add(step);
+                if next >= count {
+                    low += 1;
+                    break;
+                }
+                low = next;
+                step = step.saturating_mul(2);
+            }
+            std::cmp::Ordering::Greater => {
+                high = low;
+                low = prev_low + 1;
+                break;
+            }
+        }
+    }
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let (candidate, location) = entry_at(entries, middle);
+        match candidate.cmp(&id) {
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+            std::cmp::Ordering::Equal => {
+                *lower_bound = middle + 1;
+                return Some(location);
+            }
+        }
+    }
+    *lower_bound = low;
+    None
+}
+
 fn size_level(entries: u64) -> usize {
     let quotient = (entries / BASE_LEVEL_ENTRIES).max(1);
     (63 - quotient.leading_zeros()) as usize
@@ -821,8 +1394,16 @@ impl RoutingRoot {
         should_stop: &dyn Fn() -> bool,
         read_page: &mut dyn FnMut(&PageReference) -> io::Result<Arc<Vec<u8>>>,
     ) -> io::Result<RecoveryLookup> {
-        let mut entries: BTreeMap<_, Vec<_>> = ids.map(|id| (id, Vec::new())).collect();
+        let mut sorted_ids: Vec<BlockId> = ids.collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let mut entries: Vec<(BlockId, Vec<RecoveryCandidate>)> =
+            sorted_ids.into_iter().map(|id| (id, Vec::new())).collect();
+        if entries.is_empty() {
+            return Ok(RecoveryLookup { entries });
+        }
         for run in self.levels.iter().flatten() {
+            let mut id_cursor = 0usize;
             for page in &run.pages {
                 if should_stop() {
                     return Err(io::Error::new(
@@ -830,11 +1411,18 @@ impl RoutingRoot {
                         "history recovery lookup cancelled",
                     ));
                 }
-                if entries.range(page.first..=page.last).next().is_none() {
+                id_cursor += entries[id_cursor..].partition_point(|(id, _)| *id < page.first);
+                if id_cursor >= entries.len() {
+                    break;
+                }
+                let slice_len = entries[id_cursor..].partition_point(|(id, _)| *id <= page.last);
+                if slice_len == 0 {
                     continue;
                 }
+                let slice_end = id_cursor + slice_len;
                 let bytes = read_page(page).map_err(Arc::new);
-                for (id, candidates) in entries.range_mut(page.first..=page.last) {
+                let mut entry_low = 0usize;
+                for (id, candidates) in &mut entries[id_cursor..slice_end] {
                     if should_stop() {
                         return Err(io::Error::new(
                             io::ErrorKind::Interrupted,
@@ -843,8 +1431,13 @@ impl RoutingRoot {
                     }
                     match &bytes {
                         Ok(bytes) => {
-                            if let Some(location) = lookup_page(bytes, page, *id)
-                                .filter(|location| retained.contains(&location.source))
+                            if let Some(location) = search_entries_from(
+                                &bytes[PAGE_HEADER_BYTES..],
+                                page.entries as usize,
+                                *id,
+                                &mut entry_low,
+                            )
+                            .filter(|location| retained.contains(&location.source))
                             {
                                 candidates.push(RecoveryCandidate::Location(location));
                             }
@@ -854,6 +1447,7 @@ impl RoutingRoot {
                         }
                     }
                 }
+                id_cursor = slice_end;
             }
         }
         Ok(RecoveryLookup { entries })
@@ -900,6 +1494,16 @@ impl RoutingRoot {
         entries: &BTreeMap<BlockId, PayloadLocation>,
         retained: &BTreeSet<BlockId>,
     ) -> io::Result<Self> {
+        self.append_with(blocks, entries, retained, &mut HistoryWrites::default())
+    }
+
+    pub(crate) fn append_with(
+        &self,
+        blocks: &BlockStore,
+        entries: &BTreeMap<BlockId, PayloadLocation>,
+        retained: &BTreeSet<BlockId>,
+        writes: &mut HistoryWrites,
+    ) -> io::Result<Self> {
         if entries.is_empty() {
             return Ok(self.clone());
         }
@@ -912,33 +1516,60 @@ impl RoutingRoot {
                 "history routing appends a location its manifest does not retain",
             ));
         }
-        let mut writer = RunWriter::new(blocks);
-        for (&id, &location) in entries {
-            writer.push((id, location))?;
+        // Two runs sized for level L together fit L+1. Retention and
+        // deduplication can only shrink them. The binary carry therefore
+        // touches exactly the consecutive occupied levels, even when the
+        // merged result would by itself fit a smaller level.
+        let first = size_level(entries.len() as u64);
+        let mut level = first;
+        while let Some(Some(run)) = self.levels.get(level) {
+            level += 1;
+            // The decoder also accepts externally built, oversized runs.
+            // Their output size may skip levels. Resolve that carry below.
+            if size_level(run.entries) >= level {
+                break;
+            }
         }
-        let mut run = writer.finish()?;
+        if level >= MAX_LEVELS {
+            return Err(invalid("history routing level capacity exceeded"));
+        }
+        let mut writer = RunWriter::new(blocks);
+        writer.writes = Some(writes);
+        let mut run = writer.merge(
+            entries.iter().map(|(&id, &location)| (id, location)),
+            self.levels.iter().take(level).skip(first).flatten(),
+            retained,
+        )?;
         let mut result = Self {
-            levels: self.levels.clone(),
+            levels: self
+                .levels
+                .iter()
+                .enumerate()
+                .map(|(i, run)| {
+                    if (first..level).contains(&i) {
+                        None
+                    } else {
+                        run.clone()
+                    }
+                })
+                .collect(),
             verified_pages: Arc::default(),
             directories: Arc::default(),
             holds_retired: self.holds_retired,
         };
-        let mut level = size_level(run.entries);
-        loop {
-            if level >= MAX_LEVELS {
-                return Err(invalid("history routing level capacity exceeded"));
-            }
-            result
-                .levels
-                .resize_with(result.levels.len().max(level + 1), || None);
-            if let Some(older) = result.levels[level].take() {
-                run = merge_runs(blocks, &older, &run, retained)?;
-                level = (level + 1).max(size_level(run.entries));
-            } else {
-                result.levels[level] = Some(run);
-                break;
-            }
+        level = level.max(size_level(run.entries));
+        while let Some(older) = result.levels.get_mut(level).and_then(Option::take) {
+            writes.flush(blocks)?;
+            run = merge_runs(blocks, &older, &run, retained)?;
+            level = (level + 1).max(size_level(run.entries));
         }
+        if level >= MAX_LEVELS {
+            return Err(invalid("history routing level capacity exceeded"));
+        }
+        result
+            .levels
+            .resize_with(result.levels.len().max(level + 1), || None);
+        result.levels[level] = Some(run);
         result.adopt_directories(self);
         Ok(result)
     }
@@ -1159,34 +1790,8 @@ impl RoutingRoot {
         blocks: &BlockStore,
         keep: &BTreeSet<BlockId>,
     ) -> io::Result<Self> {
-        let mut cursors: Vec<RunCursor> = self
-            .levels
-            .iter()
-            .flatten()
-            .map(|run| RunCursor::new(blocks, run))
-            .collect();
-        let mut heads = cursors
-            .iter_mut()
-            .map(|cursor| cursor.next_retained(keep))
-            .collect::<io::Result<Vec<_>>>()?;
-        let mut writer = RunWriter::new(blocks);
-        loop {
-            let lowest = heads
-                .iter()
-                .enumerate()
-                .filter_map(|(level, head)| head.map(|(id, location)| (id, level, location)))
-                .min_by_key(|&(id, level, _)| (id, level));
-            let Some((id, _, location)) = lowest else {
-                break;
-            };
-            writer.push((id, location))?;
-            for (cursor, head) in cursors.iter_mut().zip(heads.iter_mut()) {
-                if head.is_some_and(|(other, _)| other == id) {
-                    *head = cursor.next_retained(keep)?;
-                }
-            }
-        }
-        let run = writer.finish()?;
+        let run =
+            RunWriter::new(blocks).merge(std::iter::empty(), self.levels.iter().flatten(), keep)?;
         if run.entries == 0 {
             return Ok(Self::default());
         }
@@ -1261,17 +1866,14 @@ impl RoutingRoot {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let version = bytes
-            .get(8..12)
-            .map(|field| u32::from_le_bytes(field.try_into().unwrap()));
-        if bytes.len() < 16
-            || bytes.len() > MAX_BLOCK_BYTES
-            || &bytes[..8] != ROOT_MAGIC
-            || !matches!(version, Some(VERSION | LAZY_ROOT_VERSION))
-        {
+        if bytes.len() < 16 || bytes.len() > MAX_BLOCK_BYTES || &bytes[..8] != ROOT_MAGIC {
             return Err(invalid("history routing root header mismatch"));
         }
-        let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let version = read_u32_le(bytes, 8, "history routing root header mismatch")?;
+        if !matches!(version, VERSION | LAZY_ROOT_VERSION) {
+            return Err(invalid("history routing root header mismatch"));
+        }
+        let count = read_u32_le(bytes, 12, "history routing root header mismatch")? as usize;
         if count > MAX_LEVELS {
             return Err(invalid("history routing root exceeds level bound"));
         }
@@ -1287,26 +1889,33 @@ impl RoutingRoot {
             *offset = end;
             Ok(result)
         }
+        fn take_array<const N: usize>(bytes: &[u8], offset: &mut usize) -> io::Result<[u8; N]> {
+            take(bytes, offset, N)?
+                .try_into()
+                .map_err(|_| invalid("history routing root is truncated"))
+        }
+        fn take_u32_le(bytes: &[u8], offset: &mut usize) -> io::Result<u32> {
+            Ok(u32::from_le_bytes(take_array(bytes, offset)?))
+        }
+        fn take_u64_le(bytes: &[u8], offset: &mut usize) -> io::Result<u64> {
+            Ok(u64::from_le_bytes(take_array(bytes, offset)?))
+        }
         for _ in 0..count {
             match take(bytes, &mut offset, 1)?[0] {
                 0 => levels.push(None),
                 1 => {
-                    let entries =
-                        u64::from_le_bytes(take(bytes, &mut offset, 8)?.try_into().unwrap());
-                    let pages = u32::from_le_bytes(take(bytes, &mut offset, 4)?.try_into().unwrap())
-                        as usize;
+                    let entries = take_u64_le(bytes, &mut offset)?;
+                    let pages = take_u32_le(bytes, &mut offset)? as usize;
                     if pages > (bytes.len() - offset) / PAGE_REFERENCE_BYTES {
                         return Err(invalid("history routing page count invalid"));
                     }
                     let mut references = Vec::with_capacity(pages);
                     for _ in 0..pages {
                         references.push(PageReference {
-                            id: BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()),
-                            first: BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()),
-                            last: BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()),
-                            entries: u32::from_le_bytes(
-                                take(bytes, &mut offset, 4)?.try_into().unwrap(),
-                            ),
+                            id: BlockId(take_array(bytes, &mut offset)?),
+                            first: BlockId(take_array(bytes, &mut offset)?),
+                            last: BlockId(take_array(bytes, &mut offset)?),
+                            entries: take_u32_le(bytes, &mut offset)?,
                         });
                     }
                     levels.push(Some(Run {
@@ -1324,7 +1933,7 @@ impl RoutingRoot {
             levels,
             verified_pages: Arc::default(),
             directories: Arc::default(),
-            holds_retired: version == Some(LAZY_ROOT_VERSION),
+            holds_retired: version == LAZY_ROOT_VERSION,
         };
         if root.encode()? != bytes {
             return Err(invalid("history routing root is not canonical"));
@@ -1669,6 +2278,40 @@ mod tests {
             .count()
     }
 
+    #[test]
+    fn cascading_append_publishes_only_the_final_pages_in_the_callers_batch() {
+        let (vfs, blocks) = counting_store();
+        let (root, keep) = layered_root(&blocks);
+        let incoming = BTreeMap::from([(
+            BlockId::for_payload(b"layered 16000"),
+            PayloadLocation {
+                source: BlockId([3; 32]),
+                source_bytes: 4096,
+                offset: 99,
+                length: 1,
+            },
+        )]);
+        let mut writes =
+            HistoryWrites::batched(crate::engine::MAX_CHECKPOINT_MATERIALIZE_BATCH_BYTES);
+        vfs.arm_fault(None).unwrap();
+        let next = root
+            .append_with(&blocks, &incoming, &keep, &mut writes)
+            .unwrap();
+        assert_eq!(files_written(&vfs), 0, "no temporary run reaches disk");
+        writes.flush(&blocks).unwrap();
+        assert_eq!(files_written(&vfs), next.page_ids().count());
+        let mut expected = RunWriter::new(&blocks);
+        for (&id, &location) in &incoming {
+            expected.push((id, location)).unwrap();
+        }
+        let mut expected = expected.finish().unwrap();
+        for older in root.levels.iter().flatten() {
+            expected = merge_runs(&blocks, older, &expected, &keep).unwrap();
+        }
+        assert_eq!(next.levels, vec![None, None, None, Some(expected)]);
+        assert_eq!(RoutingRoot::decode(&next.encode().unwrap()).unwrap(), next);
+    }
+
     /// Bulk retention merged the runs pairwise from the oldest level down and
     /// wrote every intermediate run (live 2026-11-08: 6 runs of ~11.6 GB
     /// together). One k-way pass writes the retained run once and answers
@@ -1917,6 +2560,8 @@ mod tests {
             source,
             source_bytes: 50,
             entries: vec![(BlockId([1; 32]), 40, 10)],
+            referenced_ids: Vec::new(),
+            referenced_complete: false,
         };
         let bytes = index.encode().unwrap();
         for length in 0..bytes.len() {
@@ -1940,6 +2585,261 @@ mod tests {
         for length in 0..bytes.len() {
             assert!(RoutingRoot::decode(&bytes[..length]).is_err());
         }
+    }
+
+    /// One segment whose envelopes reference carried `alpha`/`gamma` and
+    /// identifier-only `beta`, plus a reference-free transaction.
+    fn referenced_fixture() -> (Vec<u8>, HistorySegmentReference, BTreeSet<BlockId>) {
+        let alpha = BlockId::for_payload(b"alpha");
+        let beta = BlockId::for_payload(b"beta identifier only");
+        let gamma = BlockId::for_payload(b"gamma");
+        let shapes: Vec<(Vec<BlockId>, Vec<bool>)> = vec![
+            (vec![alpha, beta], vec![true, false]),
+            (vec![beta, gamma], vec![false, true]),
+            (Vec::new(), Vec::new()),
+        ];
+        let parent_hash = [7_u8; 32];
+        let mut previous = parent_hash;
+        let mut transactions = Vec::new();
+        for (index, (ids, carried_flags)) in shapes.into_iter().enumerate() {
+            let envelope = TransactionEnvelope {
+                block_ids: ids,
+                inline_payload: format!("inline {index}").into_bytes(),
+                authority_state_update: None,
+            };
+            let carried: Vec<Option<&[u8]>> = envelope
+                .block_ids
+                .iter()
+                .zip(&carried_flags)
+                .map(|(id, take)| {
+                    take.then(|| match *id {
+                        x if x == alpha => b"alpha".as_slice(),
+                        x if x == gamma => b"gamma".as_slice(),
+                        _ => unreachable!("only alpha and gamma are carried"),
+                    })
+                })
+                .collect();
+            let encoded_envelope = if carried.iter().any(Option::is_some) {
+                envelope.encode_with_carried(&carried, None).unwrap()
+            } else {
+                envelope.encode().unwrap()
+            };
+            let sequence = index as u64 + 1;
+            let record_hash =
+                crate::wal::calculate_record_hash(sequence, previous, &encoded_envelope).unwrap();
+            previous = record_hash;
+            transactions.push(crate::engine::CommittedTransaction {
+                sequence,
+                record_hash,
+                envelope,
+                encoded_envelope,
+            });
+        }
+        let mut segments = crate::history::build_segments(&transactions, parent_hash).unwrap();
+        assert_eq!(segments.len(), 1);
+        let segment = segments.remove(0);
+        let reference = HistorySegmentReference {
+            block_id: BlockId::for_payload(&segment.encoded),
+            payload_index_block_id: None,
+            first_sequence: segment.first_sequence,
+            last_sequence: segment.last_sequence,
+            parent_hash: segment.parent_hash,
+            terminal_hash: segment.terminal_hash,
+        };
+        (
+            segment.encoded,
+            reference,
+            BTreeSet::from([alpha, beta, gamma]),
+        )
+    }
+
+    #[test]
+    fn referenced_index_v2_round_trips_and_v1_stays_compatible() {
+        let (encoded, reference, expected) = referenced_fixture();
+        let index = SegmentIndex::build(&encoded, &reference).unwrap();
+        let expected_sorted: Vec<BlockId> = expected.iter().copied().collect();
+        assert_eq!(index.referenced_ids, expected_sorted);
+        assert!(index.referenced_complete);
+        assert_eq!(
+            index
+                .entries
+                .iter()
+                .map(|entry| entry.0)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                BlockId::for_payload(b"alpha"),
+                BlockId::for_payload(b"gamma")
+            ])
+        );
+        let v2 = index.encode().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(v2[8..12].try_into().unwrap()),
+            INDEX_VERSION_V2
+        );
+        let decoded = SegmentIndex::decode(&v2, reference.block_id).unwrap();
+        assert_eq!(decoded.referenced_ids, expected_sorted);
+        assert!(decoded.referenced_complete);
+        assert_eq!(decoded.entries, index.entries);
+        assert!(index.matches_stored(&v2));
+        let v1 = index.encode_version(INDEX_VERSION_V1).unwrap();
+        let legacy = SegmentIndex::decode(&v1, reference.block_id).unwrap();
+        assert!(!legacy.referenced_complete && legacy.referenced_ids.is_empty());
+        assert_eq!(legacy.entries, index.entries);
+        assert!(index.matches_stored(&v1));
+        assert!(!index.matches_stored(&v2[..v2.len() - 1]));
+        // An unsorted referenced section is not canonical.
+        let mut tampered = v2.clone();
+        let refs_at = INDEX_HEADER_V2_BYTES + index.entries.len() * INDEX_ENTRY_BYTES;
+        tampered[refs_at..refs_at + 32].copy_from_slice(&expected_sorted[1].0);
+        tampered[refs_at + 32..refs_at + 64].copy_from_slice(&expected_sorted[0].0);
+        assert!(SegmentIndex::decode(&tampered, reference.block_id).is_err());
+        for length in 0..v2.len() {
+            assert!(SegmentIndex::decode(&v2[..length], reference.block_id).is_err());
+        }
+    }
+
+    #[test]
+    fn visit_segment_references_skips_the_segment_body_only_for_a_complete_index() {
+        let (encoded, mut reference, expected) = referenced_fixture();
+        let index = SegmentIndex::build(&encoded, &reference).unwrap();
+        let v2_bytes = index.encode().unwrap();
+        let v1_bytes = index.encode_version(INDEX_VERSION_V1).unwrap();
+        let index_id = BlockId::for_payload(&v2_bytes);
+        let legacy_id = BlockId::for_payload(&v1_bytes);
+        let mut contents: BTreeMap<BlockId, Vec<u8>> = BTreeMap::from([
+            (reference.block_id, encoded),
+            (index_id, v2_bytes),
+            (legacy_id, v1_bytes),
+        ]);
+        let collect = |contents: &BTreeMap<BlockId, Vec<u8>>,
+                       reference: &HistorySegmentReference| {
+            let requested = std::cell::RefCell::new(Vec::new());
+            let mut found = BTreeSet::new();
+            visit_segment_referenced_block_ids(
+                &mut |id| {
+                    requested.borrow_mut().push(id);
+                    contents
+                        .get(&id)
+                        .cloned()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "fixture"))
+                },
+                reference,
+                &mut |id| {
+                    found.insert(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            (found, requested.into_inner())
+        };
+        reference.payload_index_block_id = Some(index_id);
+        let (found, requested) = collect(&contents, &reference);
+        assert_eq!(found, expected);
+        assert_eq!(
+            requested,
+            vec![index_id],
+            "a complete index must not read the segment body"
+        );
+        reference.payload_index_block_id = Some(legacy_id);
+        let (found, requested) = collect(&contents, &reference);
+        assert_eq!(found, expected);
+        assert!(
+            requested.contains(&reference.block_id),
+            "a version-1 index falls back to the segment decode"
+        );
+        contents.insert(index_id, b"garbage".to_vec());
+        reference.payload_index_block_id = Some(index_id);
+        let (found, _) = collect(&contents, &reference);
+        assert_eq!(found, expected);
+        reference.payload_index_block_id = None;
+        let (found, _) = collect(&contents, &reference);
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn identifier_only_segments_persist_no_index_but_mixed_segments_do() {
+        let blocks = store();
+        // Mixed carried + identifier-only references: the index persists
+        // (with its complete referenced section) because carried entries
+        // exist.
+        let (encoded, reference, expected) = referenced_fixture();
+        let (reference, index) = HistoryWrites::default()
+            .persist_segment(&blocks, encoded, reference)
+            .unwrap();
+        assert!(index.referenced_complete);
+        assert_eq!(
+            index.referenced_ids,
+            expected.iter().copied().collect::<Vec<_>>()
+        );
+        let index_id = reference
+            .payload_index_block_id
+            .expect("mixed segment indexes");
+        let decoded =
+            SegmentIndex::decode(&blocks.get(index_id).unwrap(), reference.block_id).unwrap();
+        assert!(decoded.referenced_complete);
+        assert_eq!(decoded.referenced_ids, index.referenced_ids);
+
+        // Identifier-only references: no carried entries, so no index
+        // block — a manifest naming one would require a routing root this
+        // window cannot build. GC marks fall back to the segment decode.
+        let beta = BlockId::for_payload(b"beta identifier only");
+        let envelope = TransactionEnvelope {
+            block_ids: vec![beta],
+            inline_payload: b"reference only".to_vec(),
+            authority_state_update: None,
+        };
+        let encoded_envelope = envelope.encode().unwrap();
+        let parent_hash = [9_u8; 32];
+        let record_hash =
+            crate::wal::calculate_record_hash(1, parent_hash, &encoded_envelope).unwrap();
+        let transactions = vec![crate::engine::CommittedTransaction {
+            sequence: 1,
+            record_hash,
+            envelope,
+            encoded_envelope,
+        }];
+        let mut segments = crate::history::build_segments(&transactions, parent_hash).unwrap();
+        assert_eq!(segments.len(), 1);
+        let segment = segments.remove(0);
+        let reference = HistorySegmentReference {
+            block_id: BlockId::for_payload(&segment.encoded),
+            payload_index_block_id: None,
+            first_sequence: segment.first_sequence,
+            last_sequence: segment.last_sequence,
+            parent_hash: segment.parent_hash,
+            terminal_hash: segment.terminal_hash,
+        };
+        let (reference, index) = HistoryWrites::default()
+            .persist_segment(&blocks, segment.encoded, reference)
+            .unwrap();
+        assert!(index.entries.is_empty());
+        assert_eq!(index.referenced_ids, vec![beta]);
+        assert_eq!(reference.payload_index_block_id, None);
+    }
+
+    #[test]
+    fn referenced_index_falls_back_to_v1_past_the_block_bound() {
+        let referenced_ids: Vec<BlockId> = (0..200_000_u32)
+            .map(|i| {
+                let mut bytes = [0_u8; 32];
+                bytes[28..].copy_from_slice(&(i + 1).to_be_bytes());
+                BlockId(bytes)
+            })
+            .collect();
+        let index = SegmentIndex {
+            source: BlockId([9; 32]),
+            source_bytes: 50,
+            entries: vec![(BlockId([1; 32]), 40, 10)],
+            referenced_ids,
+            referenced_complete: true,
+        };
+        let encoded = index.encode().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            INDEX_VERSION_V1
+        );
+        assert_eq!(encoded.len(), INDEX_HEADER_BYTES + INDEX_ENTRY_BYTES);
+        assert!(index.encode_version(INDEX_VERSION_V2).is_err());
     }
 
     /// Every read of a loose block file: its name, offset and length.
@@ -2431,6 +3331,7 @@ mod tests {
                 parent_hash: [0; 32],
                 terminal_hash: [0; 32],
             }],
+            page_cache: Default::default(),
         };
         fixture.blocks.set_cache_capacity_bytes(0).unwrap();
         fixture
@@ -3071,7 +3972,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "opt-in differential soak over 10,000 random payload pages; run explicitly with --ignored"]
     fn slice_lookups_equal_whole_page_lookups_on_10000_random_pages() {
         slice_differential(0..10_000);
     }
@@ -3101,7 +4002,7 @@ mod tests {
     /// root (`root.bin`) and about 1,000 present locations per level
     /// (`present.bin`, one encoded routing page).
     #[test]
-    #[ignore]
+    #[ignore = "opt-in routing benchmark fixture builder; set TOFU_DB_ROUTING_BENCH_DIR"]
     fn build_routing_bench_store() {
         let directory = bench_directory();
         let pages: Vec<usize> = std::env::var("TOFU_DB_ROUTING_BENCH_PAGES")
@@ -3171,7 +4072,7 @@ mod tests {
     /// `/proc/self/io` deltas and per-lookup wall time percentiles; then the
     /// resident-memory growth and `system.metrics.historyRouting`.
     #[test]
-    #[ignore]
+    #[ignore = "opt-in routing lookup benchmark; set TOFU_DB_ROUTING_BENCH_DIR and TOFU_DB_ROUTING_BENCH_ARM"]
     fn measure_routing_lookup_arm() {
         let directory = bench_directory();
         let arm = std::env::var("TOFU_DB_ROUTING_BENCH_ARM").expect("TOFU_DB_ROUTING_BENCH_ARM");

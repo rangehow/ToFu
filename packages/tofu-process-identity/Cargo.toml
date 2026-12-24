@@ -1,0 +1,22 @@
+[package]
+name = "tofu-process-identity"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared kernel process-identity proof for durable writer recovery"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

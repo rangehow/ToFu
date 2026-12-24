@@ -140,7 +140,7 @@ impl<'a> Parser<'a> {
         }
         match root {
             Value::Object(map) => Ok(map),
-            _ => unreachable!(),
+            _ => Err("TOML document root must be a table".to_owned()),
         }
     }
 
@@ -591,8 +591,6 @@ mod tests {
         for rel in [
             "packages/tofu-db/Cargo.toml",
             "packages/tofu-runtime/Cargo.toml",
-            "packages/tofu-runtime/vendor/rayon-core/Cargo.toml",
-            "packages/vendor/reqwest/Cargo.toml",
         ] {
             let text = std::fs::read_to_string(repo.join(rel)).unwrap();
             let parsed = parse(&text).unwrap_or_else(|e| panic!("{rel}: {e}"));

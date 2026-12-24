@@ -5,11 +5,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 /// Compute lowercase hex SHA-256 of UTF-8 text.
-pub fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
-}
+pub use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 /// Compute lowercase hex SHA-256 of raw bytes.
 pub fn sha256_bytes_hex(input: &[u8]) -> String {
@@ -282,16 +278,7 @@ pub fn py_str_or_empty(val: Option<&Value>) -> String {
 }
 
 /// Exact Python `str(val)` for JSON scalar values (0 -> "0", False -> "False", None -> "None").
-pub fn py_str(val: &Value) -> String {
-    match val {
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
+pub use tofu_contracts::py_compat::py_str_scalar as py_str;
 
 /// Extract optional integer (rejecting booleans when `strict_bool` is true).
 pub fn as_i64_strict(val: Option<&Value>) -> Option<i64> {
@@ -321,9 +308,7 @@ pub fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
 }
 
 /// Truncate a string by Unicode scalar count (matching Python `s[:max_chars]`).
-pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+pub use tofu_bytes_util::truncate_chars;
 
 /// Parse an ISO-8601 datetime string (aware or naive local) into epoch milliseconds,
 /// matching Python `int(datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp() * 1000)`.

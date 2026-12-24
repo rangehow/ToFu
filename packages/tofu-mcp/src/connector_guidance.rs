@@ -1,5 +1,5 @@
 //! Setup guidance for curated MCP connectors an owner cannot use yet
-//! (`lib/mcp/connector_guidance.py`, the Python oracle).
+//! (`packages/tofu-mcp/src`, the Python oracle).
 //!
 //! `connector_search_availability` explains a Tool Search that names a
 //! curated connector (its catalog id as the namespace, or one of its

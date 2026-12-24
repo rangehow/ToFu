@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Rust lifecycle manager (Phase 2 of docs/RUST_REWRITE_EVIDENCE.md): the supervisor HTTP door, restart commit point, resident-service ownership and engine certification gate"
+description = "Lifecycle supervisor: manager HTTP protocol, restart commit point, resident-service ownership and engine certification gate."
 
 [[bin]]
 name = "tofu-manager"
@@ -14,9 +14,27 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
-serde_json = { version = "=1.0.151" }
+hex.workspace = true
+serde_json = { workspace = true }
 libc = "0.2"
-sha2 = "0.10"
+sha2.workspace = true
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
+tofu-process-identity = { path = "../tofu-process-identity" }
+tofu-storage-client = { path = "../tofu-storage-client" }
 # Loopback readiness of a worker served over TLS (TOFU_TLS=1); ring keeps the
 # build free of a C toolchain dependency beyond what the workspace already locks.
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[build-dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

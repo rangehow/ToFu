@@ -169,12 +169,10 @@ pub(super) fn chunk(
             if stored.as_ref() != plan.checkpoint.as_ref() {
                 return Ok(None);
             }
-            let source = Source::open(
-                database,
-                tx,
-                stored.as_ref().unwrap(),
-                PROJECTION_HEAD_DOCUMENT_IDENTITY,
-            )?;
+            let Some(stored) = stored.as_deref() else {
+                return Ok(None);
+            };
+            let source = Source::open(database, tx, stored, PROJECTION_HEAD_DOCUMENT_IDENTITY)?;
             encode_chunk(&source, &plan.span, request, revision, &plan.token)?
         } else {
             let source = Source::open(database, tx, stored_turn, DOCUMENT_IDENTITY)?;

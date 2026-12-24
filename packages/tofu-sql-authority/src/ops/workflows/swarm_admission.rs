@@ -1,4 +1,4 @@
-//! `operations_pkg/_swarm_admission.py`: linearize a live Swarm handoff with
+//! `operations_pkg/_swarm_admission`: linearize a live Swarm handoff with
 //! durable Turn Stop, exact teardown, and Continue rebind.
 
 use serde_json::{json, Map, Value};
@@ -108,7 +108,7 @@ fn continue_authority(
     Ok(config_map.get("_resumeSource").cloned().unwrap_or(Value::Null))
 }
 
-/// `_swarm_admission.py::admit`.
+/// `_swarm_admission::admit`.
 pub(super) fn admit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let identity = parse_identity(payload)?;
     let caller = required_text(payload, "caller_task_id", 4096)?;
@@ -203,7 +203,7 @@ pub(super) fn admit(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     Ok(json!({"admitted": true}))
 }
 
-/// `_swarm_admission.py::rebind_continue`.
+/// `_swarm_admission::rebind_continue`.
 pub(super) fn rebind_continue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let identity = parse_identity(payload)?;
     let parent = caller_parent(payload)?;

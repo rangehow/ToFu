@@ -30,6 +30,11 @@ impl ChunkBytes {
         }
     }
 }
+impl From<Vec<u8>> for ChunkBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+}
 
 const CHUNK_MAGIC: &[u8; 8] = b"TDBCHN01";
 const MANIFEST_MAGIC: &[u8; 8] = b"TDBBLB01";
@@ -88,7 +93,7 @@ pub struct BlobReader<'a> {
 }
 
 /// Scope-bound identity minted only after a complete blob content check.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
 pub(crate) struct VerifiedBlobIdentity {
     tenant_id: u64,
     owner_user_id: u64,
@@ -97,21 +102,28 @@ pub(crate) struct VerifiedBlobIdentity {
 }
 
 /// Immutable bytes bound to the completed reader's actual verified identity.
-/// Consuming into a mutable Vec discards this witness; callers cannot attach it
-/// to another buffer or mint it from a persisted BlobReference.
+/// Holds `ChunkBytes` (`Owned` or `Shared`) so cached single-chunk blob reads
+/// are zero-copy. Consuming into a mutable Vec discards this witness; callers
+/// cannot attach it to another buffer or mint it from a persisted BlobReference.
 pub(crate) struct VerifiedBlobBytes {
-    bytes: Vec<u8>,
+    bytes: ChunkBytes,
     identity: VerifiedBlobIdentity,
+}
+impl std::ops::Deref for VerifiedBlobBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
 }
 impl VerifiedBlobBytes {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
     pub(crate) fn identity(&self) -> VerifiedBlobIdentity {
         self.identity
     }
     pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+        self.bytes.into_vec()
     }
 }
 
@@ -150,6 +162,15 @@ pub use crate::blob_codec::BlobCodecPoolObserver;
 pub(crate) use crate::blob_codec::ChunkEncoder;
 
 pub(crate) fn encode_compressed_chunk(raw: &[u8], compressed: &[u8]) -> io::Result<Vec<u8>> {
+    let raw_hash = *blake3::hash(raw).as_bytes();
+    encode_compressed_chunk_with_hash(raw, &raw_hash, compressed)
+}
+
+pub(crate) fn encode_compressed_chunk_with_hash(
+    raw: &[u8],
+    raw_hash: &[u8; 32],
+    compressed: &[u8],
+) -> io::Result<Vec<u8>> {
     let (codec, payload) = if compressed.len() + COMPRESSION_MINIMUM_SAVING_BYTES < raw.len() {
         (CODEC_ZSTD, compressed)
     } else {
@@ -164,21 +185,37 @@ pub(crate) fn encode_compressed_chunk(raw: &[u8], compressed: &[u8]) -> io::Resu
     encoded.extend_from_slice(&[0; 3]);
     encoded.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     encoded.extend_from_slice(&payload_len.to_le_bytes());
-    encoded.extend_from_slice(blake3::hash(raw).as_bytes());
+    encoded.extend_from_slice(raw_hash);
     encoded.extend_from_slice(payload);
     Ok(encoded)
+}
+
+thread_local! {
+    static BLOB_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn decode_chunk(encoded: &[u8], expected_logical_bytes: u32) -> io::Result<Vec<u8>> {
     if encoded.len() < CHUNK_HEADER_BYTES || &encoded[..8] != CHUNK_MAGIC {
         return Err(invalid_data("blob chunk magic mismatch"));
     }
-    let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+    let version_bytes: [u8; 4] = encoded[8..12]
+        .try_into()
+        .map_err(|_| invalid_data("blob chunk version truncated"))?;
+    let logical_bytes_arr: [u8; 4] = encoded[16..20]
+        .try_into()
+        .map_err(|_| invalid_data("blob chunk logical_bytes truncated"))?;
+    let payload_bytes_arr: [u8; 4] = encoded[20..24]
+        .try_into()
+        .map_err(|_| invalid_data("blob chunk payload_bytes truncated"))?;
+    let expected_hash: [u8; 32] = encoded[24..56]
+        .try_into()
+        .map_err(|_| invalid_data("blob chunk hash truncated"))?;
+    let version = u32::from_le_bytes(version_bytes);
     let codec = encoded[12];
     let reserved = &encoded[13..16];
-    let logical_bytes = u32::from_le_bytes(encoded[16..20].try_into().unwrap());
-    let payload_bytes = u32::from_le_bytes(encoded[20..24].try_into().unwrap()) as usize;
-    let expected_hash: [u8; 32] = encoded[24..56].try_into().unwrap();
+    let logical_bytes = u32::from_le_bytes(logical_bytes_arr);
+    let payload_bytes = u32::from_le_bytes(payload_bytes_arr) as usize;
     if version != VERSION
         || reserved != [0, 0, 0]
         || logical_bytes != expected_logical_bytes
@@ -193,7 +230,17 @@ fn decode_chunk(encoded: &[u8], expected_logical_bytes: u32) -> io::Result<Vec<u
         crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_BLOB_CHUNK_DECODE);
     let raw = match codec {
         CODEC_RAW if payload.len() == logical_bytes as usize => payload.to_vec(),
-        CODEC_ZSTD => zstd::bulk::decompress(payload, logical_bytes as usize)
+        CODEC_ZSTD => BLOB_DECOMPRESSOR
+            .with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = zstd::bulk::Decompressor::new().ok();
+                }
+                match slot.as_mut() {
+                    Some(decomp) => decomp.decompress(payload, logical_bytes as usize),
+                    None => zstd::bulk::decompress(payload, logical_bytes as usize),
+                }
+            })
             .map_err(|_| invalid_data("blob chunk decompression failed"))?,
         _ => return Err(invalid_data("unsupported blob chunk codec")),
     };
@@ -239,12 +286,30 @@ impl Manifest {
         if encoded.len() < MANIFEST_HEADER_BYTES || &encoded[..8] != MANIFEST_MAGIC {
             return Err(invalid_data("blob manifest magic mismatch"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-        let tenant_id = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-        let owner_user_id = u64::from_le_bytes(encoded[20..28].try_into().unwrap());
-        let logical_bytes = u64::from_le_bytes(encoded[28..36].try_into().unwrap());
-        let chunk_count = u32::from_le_bytes(encoded[36..40].try_into().unwrap()) as usize;
-        let blob_id = BlobId(encoded[40..72].try_into().unwrap());
+        let version_bytes: [u8; 4] = encoded[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest version truncated"))?;
+        let tenant_bytes: [u8; 8] = encoded[12..20]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest tenant_id truncated"))?;
+        let owner_bytes: [u8; 8] = encoded[20..28]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest owner_user_id truncated"))?;
+        let logical_bytes_arr: [u8; 8] = encoded[28..36]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest logical_bytes truncated"))?;
+        let chunk_count_bytes: [u8; 4] = encoded[36..40]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest chunk_count truncated"))?;
+        let blob_id_bytes: [u8; 32] = encoded[40..72]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest blob_id truncated"))?;
+        let version = u32::from_le_bytes(version_bytes);
+        let tenant_id = u64::from_le_bytes(tenant_bytes);
+        let owner_user_id = u64::from_le_bytes(owner_bytes);
+        let logical_bytes = u64::from_le_bytes(logical_bytes_arr);
+        let chunk_count = u32::from_le_bytes(chunk_count_bytes) as usize;
+        let blob_id = BlobId(blob_id_bytes);
         let expected_len = chunk_count
             .checked_mul(MANIFEST_ENTRY_BYTES)
             .and_then(|length| MANIFEST_HEADER_BYTES.checked_add(length))
@@ -262,9 +327,14 @@ impl Manifest {
         let mut offset = MANIFEST_HEADER_BYTES;
         let mut summed_bytes = 0_u64;
         for index in 0..chunk_count {
-            let block_id = BlockId(encoded[offset..offset + 32].try_into().unwrap());
-            let chunk_bytes =
-                u32::from_le_bytes(encoded[offset + 32..offset + 36].try_into().unwrap());
+            let block_id_bytes: [u8; 32] = encoded[offset..offset + 32]
+                .try_into()
+                .map_err(|_| invalid_data("blob manifest chunk block_id truncated"))?;
+            let chunk_bytes_arr: [u8; 4] = encoded[offset + 32..offset + 36]
+                .try_into()
+                .map_err(|_| invalid_data("blob manifest chunk length truncated"))?;
+            let block_id = BlockId(block_id_bytes);
+            let chunk_bytes = u32::from_le_bytes(chunk_bytes_arr);
             if chunk_bytes == 0
                 || chunk_bytes as usize > BLOB_CHUNK_BYTES
                 || (index + 1 < chunk_count && chunk_bytes as usize != BLOB_CHUNK_BYTES)
@@ -443,17 +513,31 @@ pub(crate) fn stage_blob_with_backend<R: Read>(
     let mut chunks = Vec::new();
     let mut unique_block_ids = BTreeSet::new();
     let mut logical_bytes = 0_u64;
+    // Reuse one read buffer across chunks with geometric growth from one page
+    // up to the remaining admitted bytes (+1 for overflow detection) capped at
+    // BLOB_CHUNK_BYTES, avoiding per-blob 1 MiB zero-fills for small blobs.
+    let mut raw = Vec::new();
     loop {
-        // A small document needs its remaining admitted bytes plus one byte
-        // to detect overflow, not a zero-filled 1 MiB allocation per read.
-        let capacity = (maximum_bytes - logical_bytes)
+        let target = (maximum_bytes - logical_bytes)
             .saturating_add(1)
             .min(BLOB_CHUNK_BYTES as u64) as usize;
-        let mut raw = vec![0; capacity];
         let mut used = 0;
-        while used < raw.len() {
-            match reader.read(&mut raw[used..]) {
-                Ok(0) => break,
+        let mut reached_eof = false;
+        while used < target {
+            if raw.len() == used {
+                let next_len = if raw.is_empty() {
+                    target.min(4096)
+                } else {
+                    raw.len().saturating_mul(2).min(target)
+                };
+                raw.resize(next_len, 0);
+            }
+            let limit = raw.len().min(target);
+            match reader.read(&mut raw[used..limit]) {
+                Ok(0) => {
+                    reached_eof = true;
+                    break;
+                }
                 Ok(count) => used += count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -462,16 +546,15 @@ pub(crate) fn stage_blob_with_backend<R: Read>(
         if used == 0 {
             break;
         }
-        let reached_eof = used < raw.len();
-        raw.truncate(used);
         logical_bytes = logical_bytes
             .checked_add(used as u64)
             .ok_or_else(|| invalid_input("blob length overflow"))?;
         if logical_bytes > maximum_bytes {
             return Err(invalid_input("blob exceeds its request admission bound"));
         }
-        hasher.update(&raw);
-        let block_id = backend.stage_block(&backend.encode_chunk(&raw)?)?;
+        let chunk = &raw[..used];
+        hasher.update(chunk);
+        let block_id = backend.stage_block(&backend.encode_chunk(chunk)?)?;
         unique_block_ids.insert(block_id);
         chunks.push(ChunkReference {
             block_id,
@@ -579,11 +662,11 @@ impl<'a> BlobReader<'a> {
         let mut sources = charge
             .filter(|&n| n <= allowance)
             .map(|_| Vec::with_capacity(self.manifest.chunks.len()));
-        let mut bytes = Vec::with_capacity(self.manifest.logical_bytes as usize);
-        for (index, chunk) in self.manifest.chunks.iter().enumerate() {
+        let bytes: ChunkBytes = if self.manifest.chunks.len() == 1 {
+            let chunk = &self.manifest.chunks[0];
             let encoded = self.read_current_chunk(chunk)?;
             let raw = self.decode_current_source(chunk, &encoded)?;
-            if bytes.len().saturating_add(raw.as_slice().len()) > maximum_bytes {
+            if raw.as_slice().len() > maximum_bytes {
                 return Err(bound_error());
             }
             {
@@ -592,7 +675,7 @@ impl<'a> BlobReader<'a> {
                 );
                 matched &= certificate
                     .as_ref()
-                    .is_some_and(|c| c.matches_chunk(index, &encoded));
+                    .is_some_and(|c| c.matches_chunk(0, &encoded));
                 charge = charge.and_then(|n| n.checked_add(encoded.capacity()));
                 if charge.is_some_and(|n| n <= allowance) {
                     if let Some(sources) = &mut sources {
@@ -602,16 +685,47 @@ impl<'a> BlobReader<'a> {
                     sources = None;
                 }
             }
-            let _collect = crate::fsync_stats::StageTimer::diagnostic(
-                crate::fsync_stats::STAGE_BLOB_BUFFER_COLLECT,
-            );
-            bytes.extend_from_slice(raw.as_slice());
             crate::request_profile::work(
                 crate::request_profile::Work::BlobCollectedBytes,
                 raw.as_slice().len() as u64,
             );
-        }
-        if bytes.len() as u64 != self.manifest.logical_bytes {
+            raw
+        } else {
+            let mut bytes = Vec::with_capacity(self.manifest.logical_bytes as usize);
+            for (index, chunk) in self.manifest.chunks.iter().enumerate() {
+                let encoded = self.read_current_chunk(chunk)?;
+                let raw = self.decode_current_source(chunk, &encoded)?;
+                if bytes.len().saturating_add(raw.as_slice().len()) > maximum_bytes {
+                    return Err(bound_error());
+                }
+                {
+                    let _dependencies = crate::fsync_stats::StageTimer::diagnostic(
+                        crate::fsync_stats::STAGE_BLOB_WHOLE_PROOF_DEPENDENCIES,
+                    );
+                    matched &= certificate
+                        .as_ref()
+                        .is_some_and(|c| c.matches_chunk(index, &encoded));
+                    charge = charge.and_then(|n| n.checked_add(encoded.capacity()));
+                    if charge.is_some_and(|n| n <= allowance) {
+                        if let Some(sources) = &mut sources {
+                            sources.push(encoded);
+                        }
+                    } else {
+                        sources = None;
+                    }
+                }
+                let _collect = crate::fsync_stats::StageTimer::diagnostic(
+                    crate::fsync_stats::STAGE_BLOB_BUFFER_COLLECT,
+                );
+                bytes.extend_from_slice(raw.as_slice());
+                crate::request_profile::work(
+                    crate::request_profile::Work::BlobCollectedBytes,
+                    raw.as_slice().len() as u64,
+                );
+            }
+            ChunkBytes::Owned(bytes)
+        };
+        if bytes.as_slice().len() as u64 != self.manifest.logical_bytes {
             return Err(invalid_data("blob logical content witness mismatch"));
         }
         if !matched {
@@ -620,10 +734,10 @@ impl<'a> BlobReader<'a> {
                 crate::fsync_stats::STAGE_BLOB_CONTENT_HASH,
             );
             let mut hasher = content_hasher(self.manifest.tenant_id, self.manifest.owner_user_id);
-            hasher.update(&bytes);
+            hasher.update(bytes.as_slice());
             crate::request_profile::work(
                 crate::request_profile::Work::BlobContentHashBytes,
-                bytes.len() as u64,
+                bytes.as_slice().len() as u64,
             );
             if BlobId(*hasher.finalize().as_bytes()) != self.manifest.blob_id {
                 return Err(invalid_data("blob logical content witness mismatch"));
@@ -667,6 +781,37 @@ impl<'a> BlobReader<'a> {
                 return self.materialize_with_whole_cache(cache, maximum_bytes, &bound_error);
             }
         }
+        if self.next_chunk == 0 && self.logical_bytes_read == 0 && self.manifest.chunks.len() == 1 {
+            let Some(chunk) = self.next_chunk_bytes()? else {
+                return Err(invalid_data(
+                    "blob materialization is not a complete verified body",
+                ));
+            };
+            if chunk.as_slice().len() > maximum_bytes {
+                return Err(bound_error());
+            }
+            crate::request_profile::work(
+                crate::request_profile::Work::BlobCollectedBytes,
+                chunk.as_slice().len() as u64,
+            );
+            if self.next_chunk_bytes()?.is_some()
+                || !self.verified
+                || chunk.as_slice().len() as u64 != self.manifest.logical_bytes
+            {
+                return Err(invalid_data(
+                    "blob materialization is not a complete verified body",
+                ));
+            }
+            return Ok(VerifiedBlobBytes {
+                bytes: chunk,
+                identity: VerifiedBlobIdentity {
+                    tenant_id: self.manifest.tenant_id,
+                    owner_user_id: self.manifest.owner_user_id,
+                    content_hash: self.manifest.blob_id.0,
+                    logical_bytes: self.manifest.logical_bytes,
+                },
+            });
+        }
         let mut bytes = Vec::with_capacity(self.manifest.logical_bytes as usize);
         while let Some(chunk) = self.next_chunk_bytes()? {
             if bytes.len().saturating_add(chunk.as_slice().len()) > maximum_bytes {
@@ -689,7 +834,7 @@ impl<'a> BlobReader<'a> {
             ));
         }
         Ok(VerifiedBlobBytes {
-            bytes,
+            bytes: ChunkBytes::Owned(bytes),
             identity: VerifiedBlobIdentity {
                 tenant_id: self.manifest.tenant_id,
                 owner_user_id: self.manifest.owner_user_id,
@@ -709,7 +854,26 @@ impl<'a> BlobReader<'a> {
         owner_user_id: u64,
         reference: BlobReference,
     ) -> io::Result<Self> {
-        Self::open_with_commit_validation(backend, witness, tenant_id, owner_user_id, reference)
+        Self::open_with_witness_check(
+            backend,
+            |required| {
+                let Some(transactions) = witness else {
+                    return Ok(None);
+                };
+                let committed = transactions.iter().rev().any(|transaction| {
+                    if transaction.envelope.block_ids.len() < required.len() {
+                        return false;
+                    }
+                    let referenced: BTreeSet<_> =
+                        transaction.envelope.block_ids.iter().copied().collect();
+                    required.is_subset(&referenced)
+                });
+                Ok(Some(committed))
+            },
+            tenant_id,
+            owner_user_id,
+            reference,
+        )
     }
 
     pub(crate) fn open_reachable(
@@ -718,12 +882,15 @@ impl<'a> BlobReader<'a> {
         owner_user_id: u64,
         reference: BlobReference,
     ) -> io::Result<Self> {
-        Self::open_with_commit_validation(backend, None, tenant_id, owner_user_id, reference)
+        Self::open_with_witness_check(backend, |_| Ok(None), tenant_id, owner_user_id, reference)
     }
 
-    fn open_with_commit_validation(
+    /// Streaming atomic-commit witness variant (LAT-1.3): `check_committed`
+    /// returns `Ok(None)` on read replicas (reachable-open semantics) or
+    /// `Ok(Some(found))` on writers via reverse zero-clone streaming lookup.
+    pub(crate) fn open_with_witness_check(
         backend: &'a dyn crate::entity::EntityBlockIo,
-        witness: Option<Vec<crate::engine::CommittedTransaction>>,
+        check_committed: impl FnOnce(&BTreeSet<BlockId>) -> io::Result<Option<bool>>,
         tenant_id: u64,
         owner_user_id: u64,
         reference: BlobReference,
@@ -748,18 +915,13 @@ impl<'a> BlobReader<'a> {
         {
             return Err(invalid_data("blob reference does not match its manifest"));
         }
-        if let Some(transactions) = witness {
-            let required: BTreeSet<_> = manifest
-                .chunks
-                .iter()
-                .map(|chunk| chunk.block_id)
-                .chain(std::iter::once(reference.manifest_block_id))
-                .collect();
-            let committed = transactions.iter().any(|transaction| {
-                let referenced: BTreeSet<_> =
-                    transaction.envelope.block_ids.iter().copied().collect();
-                required.is_subset(&referenced)
-            });
+        let required: BTreeSet<_> = manifest
+            .chunks
+            .iter()
+            .map(|chunk| chunk.block_id)
+            .chain(std::iter::once(reference.manifest_block_id))
+            .collect();
+        if let Some(committed) = check_committed(&required)? {
             if !committed {
                 return Err(invalid_data(
                     "blob manifest and chunks are not atomically committed",
@@ -820,6 +982,11 @@ impl<'a> BlobReader<'a> {
             .map(|chunk| chunk.map(ChunkBytes::into_vec))
     }
 
+    #[cfg(test)]
+    pub(crate) fn logical_bytes_for_test(&self) -> u64 {
+        self.manifest.logical_bytes
+    }
+
     fn next_chunk_bytes(&mut self) -> io::Result<Option<ChunkBytes>> {
         if self.next_chunk == self.manifest.chunks.len() {
             if !self.verified {
@@ -855,6 +1022,15 @@ impl<'a> BlobReader<'a> {
         self.next_chunk += 1;
         Ok(Some(raw))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn chunk_ids_from_manifest_for_test(encoded: &[u8]) -> io::Result<Vec<BlockId>> {
+    Ok(Manifest::decode(encoded)?
+        .chunks
+        .into_iter()
+        .map(|chunk| chunk.block_id)
+        .collect())
 }
 
 #[cfg(test)]
@@ -1389,5 +1565,187 @@ mod tests {
             decode_chunk(&encoded, BLOB_CHUNK_BYTES as u32).unwrap(),
             raw
         );
+    }
+
+    #[test]
+    #[ignore = "Wave P3 release benchmark"]
+    fn bench_p3_blob_decode_stage_and_caches() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        // 1. Cold Zstd decode_chunk x 1,000 (32 KiB compressible chunks)
+        let mut raw_32k = Vec::with_capacity(32_768);
+        while raw_32k.len() < 32_768 {
+            raw_32k.extend_from_slice(b"The quick brown fox jumps over the lazy dog. 0123456789\n");
+        }
+        raw_32k.truncate(32_768);
+        let encoded_32k = encode_chunk(&raw_32k).unwrap();
+        let started = Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..1_000 {
+            let dec = decode_chunk(&encoded_32k, 32_768).unwrap();
+            acc = acc.wrapping_add(dec[0] as usize);
+        }
+        std::hint::black_box(acc);
+        let decode_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        println!(
+            "P3_BENCH_BLOB_COLD_DECODE iters=1000 total_ms={decode_ms:.3} us_per_op={:.3}",
+            decode_ms * 1_000.0 / 1_000.0
+        );
+
+        // 2. stage_blob x 5,000 (1 KiB blobs with MAX_BLOB_BYTES bound)
+        struct NoopStaging;
+        impl BlobStagingIo for NoopStaging {
+            fn encode_chunk(&self, raw: &[u8]) -> io::Result<Vec<u8>> {
+                Ok(raw.to_vec())
+            }
+            fn stage_block(&self, encoded: &[u8]) -> io::Result<BlockId> {
+                Ok(BlockId::for_payload(encoded))
+            }
+        }
+        let small_1k = vec![b's'; 1024];
+        let started = Instant::now();
+        for _ in 0..5_000 {
+            let staged = stage_blob_with_backend(
+                &NoopStaging,
+                1,
+                1,
+                &mut Cursor::new(&small_1k),
+                MAX_BLOB_BYTES,
+            )
+            .unwrap();
+            std::hint::black_box(staged.reference.blob_id);
+        }
+        let stage_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        println!(
+            "P3_BENCH_BLOB_STAGE_1K iters=5000 total_ms={stage_ms:.3} us_per_op={:.3}",
+            stage_ms * 1_000.0 / 5_000.0
+        );
+
+        // 3. Cached single-chunk BlobReader::materialize_verified x 5,000 (128 KiB)
+        use crate::vfs::Vfs;
+        let vfs = Arc::new(crate::vfs::DeterministicVfs::new(None));
+        vfs.create_dir(std::path::Path::new("/data")).unwrap();
+        let mut engine = Engine::initialize_with_vfs(std::path::Path::new("/data"), vfs).unwrap();
+        let body_128k = vec![b'm'; 128 * 1024];
+        let reference = stage_blob(
+            &engine,
+            7,
+            11,
+            &mut Cursor::new(&body_128k),
+            body_128k.len() as u64,
+        )
+        .unwrap()
+        .commit(&mut engine, b"bench-materialize")
+        .unwrap();
+        let decode_cache = Arc::new(decode_cache::DecodedChunkCache::default());
+        decode_cache.configure_capacity(32 * 1024 * 1024);
+        // Warm cache
+        let warmed = BlobReader::open_reachable(&engine, 7, 11, reference)
+            .unwrap()
+            .with_decode_cache(&decode_cache)
+            .materialize_verified(body_128k.len(), || invalid_data("bound"))
+            .unwrap();
+        assert_eq!(warmed.bytes().len(), body_128k.len());
+        let started = Instant::now();
+        for _ in 0..5_000 {
+            let v = BlobReader::open_reachable(&engine, 7, 11, reference)
+                .unwrap()
+                .with_decode_cache(&decode_cache)
+                .materialize_verified(body_128k.len(), || invalid_data("bound"))
+                .unwrap();
+            std::hint::black_box(v.bytes()[0]);
+        }
+        let mat_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        println!(
+            "P3_BENCH_BLOB_MATERIALIZE_128K iters=5000 total_ms={mat_ms:.3} us_per_op={:.3}",
+            mat_ms * 1_000.0 / 5_000.0
+        );
+
+        // 4. Multi-threaded DecodedChunkCache + WholeBlobCache concurrent hit throughput
+        let mt_cache = Arc::new(decode_cache::DecodedChunkCache::default());
+        mt_cache.configure_capacity(64 * 1024 * 1024);
+        let mut chunks = Vec::with_capacity(64);
+        let mut manifests = Vec::with_capacity(64);
+        for i in 0..64u8 {
+            let enc = Arc::new(encode_chunk(&vec![i; 32_768]).unwrap());
+            let id = BlockId::for_payload(&enc);
+            let _ = mt_cache.decode(id, &enc, 32_768).unwrap();
+            let man = Arc::new(vec![i; 128]);
+            let mid = BlockId::for_payload(&man);
+            let ident = VerifiedBlobIdentity {
+                tenant_id: 7,
+                owner_user_id: 11,
+                content_hash: [i; 32],
+                logical_bytes: 32_768,
+            };
+            let v = VerifiedBlobBytes {
+                bytes: vec![i; 32_768].into(),
+                identity: ident,
+            };
+            mt_cache
+                .whole
+                .remember(mid, &man, vec![Arc::clone(&enc)], &v);
+            chunks.push((id, enc));
+            manifests.push((mid, man, ident));
+        }
+        let chunks = Arc::new(chunks);
+        let manifests = Arc::new(manifests);
+        const OPS: usize = 200_000;
+        for threads in [1usize, 4, 8, 16] {
+            let barrier = Arc::new(Barrier::new(threads));
+            let started = Instant::now();
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let cache = Arc::clone(&mt_cache);
+                    let chunks = Arc::clone(&chunks);
+                    let barrier = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        let mut sum = 0usize;
+                        for i in 0..OPS {
+                            let (id, enc) = &chunks[(i + t * 7) & 63];
+                            let d = cache.decode(*id, enc, 32_768).unwrap();
+                            sum = sum.wrapping_add(d.as_slice()[0] as usize);
+                        }
+                        std::hint::black_box(sum);
+                    });
+                }
+            });
+            let elapsed = started.elapsed().as_secs_f64();
+            let mops = (threads * OPS) as f64 / elapsed / 1_000_000.0;
+            println!(
+                "P3_BENCH_DECODE_CACHE_HIT threads={threads} ops={} ms={:.3} mops_s={mops:.3}",
+                threads * OPS,
+                elapsed * 1_000.0
+            );
+
+            let barrier = Arc::new(Barrier::new(threads));
+            let started = Instant::now();
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let cache = Arc::clone(&mt_cache);
+                    let manifests = Arc::clone(&manifests);
+                    let barrier = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        let mut sum = 0usize;
+                        for i in 0..OPS {
+                            let (mid, man, ident) = &manifests[(i + t * 7) & 63];
+                            let cert = cache.whole.lookup(*mid, man, *ident).unwrap();
+                            sum = sum.wrapping_add(usize::from(cert.matches_count(1)));
+                        }
+                        std::hint::black_box(sum);
+                    });
+                }
+            });
+            let elapsed = started.elapsed().as_secs_f64();
+            let mops = (threads * OPS) as f64 / elapsed / 1_000_000.0;
+            println!(
+                "P3_BENCH_WHOLE_CACHE_HIT threads={threads} ops={} ms={:.3} mops_s={mops:.3}",
+                threads * OPS,
+                elapsed * 1_000.0
+            );
+        }
     }
 }

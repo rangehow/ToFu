@@ -11,6 +11,7 @@
 import type { MyDayReport } from './model';
 
 import { resolveBrowserIndexedDb } from '../../core/browser-storage';
+import { asRecord as record } from '../../core/value-guards';
 
 export const MYDAY_CACHE_MAX_REPORTS = 96;
 export const MYDAY_CACHE_MAX_MONTHS = 24;
@@ -94,12 +95,6 @@ export interface MyDayReportRepositoryPorts {
 interface MyDayPersistentCachePorts {
   readonly storage?: MyDayCacheStorage;
   readonly now?: () => number;
-}
-
-function record(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 }
 
 function validOwnerId(ownerId: number): boolean {

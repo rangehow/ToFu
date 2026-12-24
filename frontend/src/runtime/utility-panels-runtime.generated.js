@@ -5,7 +5,8 @@ import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
 import { watchRestartPreparation } from '../features/settings/restart-preparation';
 import { dockRestartProgress, recordRestartDiagnostic, offerRestartReload } from '../features/settings/restart-progress-dock';
-import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartBindProgress, restartWaitNotice } from '../features/settings/restart-observation';
+import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartBindProgress, restartPreparationProgress, restartDrainProgress, restartWaitNotice, parseRestartManagerProgress, restartManagerStageProgress } from '../features/settings/restart-observation';
+import { ensureTemplateMounted } from '../application-shell/template-mount';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('utility-panels runtime dependency is unavailable: Api');
@@ -37,329 +38,6 @@ const showPrompt = runtimeScope.showPrompt;
 if (typeof showPrompt !== 'function') throw new Error('utility-panels runtime dependency is unavailable: showPrompt');
 const showToast = runtimeScope.showToast;
 if (typeof showToast !== 'function') throw new Error('utility-panels runtime dependency is unavailable: showToast');
-/* ===== migrated source: optimizer.js ===== */
-/* ═══════════════════════════════════════════
-   optimizer.js — Daily Optimizer panel
-   Shows today's optimizer proposals, applied changes, and reverts.
-   Mirrors the scheduler badge / panel UX.
-   ═══════════════════════════════════════════ */
-
-let _optimizerPanelOpen = false;
-let _optimizerPollTimer = null;
-let _optimizerLastRefresh = 0;
-
-function toggleOptimizerPanel(e) {
-  const panel = document.getElementById("optimizerPanel");
-  if (!panel) return;
-  // The panel is a DOM descendant of the badge, so clicks anywhere inside
-  // the panel bubble up here. Without this guard, clicking a row, button,
-  // or the "older proposals" header would flip _optimizerPanelOpen back to
-  // false and close the popup.
-  if (e && panel.contains(/** @type {Node} */ (e.target))) return;
-  if (e) e.stopPropagation();
-  _optimizerPanelOpen = !_optimizerPanelOpen;
-  panel.classList.toggle("visible", _optimizerPanelOpen);
-  if (_optimizerPanelOpen) _refreshOptimizerPanel();
-}
-
-function _optFmtTime(iso) {
-  if (!iso) return "—";
-  try {
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return iso.slice(0, 16);
-    const now = new Date();
-    const sameDay = d.toDateString() === now.toDateString();
-    return sameDay ? d.toLocaleTimeString() : d.toLocaleString();
-  } catch (e) {
-    return iso.slice(0, 16);
-  }
-}
-
-function _optStatusIcon(status) {
-  switch (status) {
-    case "applied": return IconDot('green');
-    case "pending_review": return IconDot('yellow');
-    case "rejected": return IconDot('red');
-    case "expired": return IconDot('grey');
-    case "reverted": return Icon('refresh', 12);
-    default: return IconDot('grey');
-  }
-}
-
-function _optSeverityColor(sev) {
-  if (sev === "high") return "#f87171";
-  if (sev === "med") return "#fbbf24";
-  return "#60a5fa";
-}
-
-// Map the backend's English status_reason strings (from
-// lib/optimizer/applier.py and routes/optimizer.py) to translated text.
-// Falls back to the raw string for unrecognised reasons.
-function _optStatusReasonText(reason) {
-  if (!reason) return "";
-  if (reason === "not in auto-apply whitelist") return t('optimizer.reason.notInWhitelist');
-  if (reason === "dry_run") return t('optimizer.reason.dryRun');
-  if (reason.indexOf("unknown action_type:") === 0) {
-    const type = reason.slice("unknown action_type:".length).trim();
-    return t('optimizer.reason.unknownAction', { type: type });
-  }
-  if (reason.indexOf("manual approve blocked") === 0) {
-    return t('optimizer.reason.manualApproveBlocked');
-  }
-  return reason;
-}
-
-function _optRenderAction(p) {
-  const args = p.action_args || {};
-  const type = p.action_type || "other";
-  if (type === "block_search_domain" && args.domain) {
-    const ttl = args.ttl_days ? ` · ${args.ttl_days}d TTL` : "";
-    return `${t('optimizer.blockSearchDomain')} <b>${escapeHtml(args.domain)}</b>${ttl}`;
-  }
-  if (type === "other") {
-    return `${Icon('lightbulb', 13)} ${escapeHtml(p.title || t('optimizer.untitled'))}`;
-  }
-  // Fall-through: show type + first arg
-  const firstArg = Object.keys(args).slice(0, 2).map(k => `${k}=${JSON.stringify(args[k]).slice(0, 30)}`).join(", ");
-  return `${Icon('cog', 13)} ${escapeHtml(type)}${firstArg ? " <span style='color:var(--text-secondary)'>" + escapeHtml(firstArg) + "</span>" : ""}`;
-}
-
-function _optimizerFeatureEnabled() {
-  var flags = runtimeScope._featureFlags;
-  if (!flags) return true; // optimistic pre-load
-  return flags.optimizer_enabled !== false;
-}
-
-async function _refreshOptimizerPanel() {
-  try {
-    if (!_optimizerFeatureEnabled()) {
-      const countEl = document.getElementById("optimizerCount");
-      if (countEl) countEl.style.display = "none";
-      const badgeEl = document.getElementById("optimizerBadge");
-      if (badgeEl) badgeEl.style.display = "none";
-      const content = document.getElementById("optimizerPanelContent");
-      if (content) content.innerHTML = '<div class="optimizer-panel-empty">' + t('optimizer.disabled') + '</div>';
-      return;
-    }
-    const data = await Api.optimizer.proposals(60);
-    if (!data || !data.ok) return;
-    _optimizerLastRefresh = Date.now();
-
-    const proposals = data.proposals || [];
-
-    // Filter to "today" (server-local TZ matches client TZ closely enough for a badge count)
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todays = proposals.filter(p => {
-      try { return new Date(p.created_at) >= todayStart; } catch (e) { return false; }
-    });
-
-    const appliedToday = todays.filter(p => p.status === "applied");
-    const pendingToday = todays.filter(p => p.status === "pending_review");
-    const revertedToday = todays.filter(p => p.status === "reverted" || p.status === "expired");
-
-    // Badge count = today's applied + pending (anything that changed behaviour today)
-    const countEl = document.getElementById("optimizerCount");
-    // The badge's display is driven by the feature flag (set on initial
-    // feature-flags fetch + the Settings toggle).  Don't override it here.
-    if (countEl) {
-      const n = appliedToday.length + pendingToday.length;
-      if (n > 0) {
-        countEl.textContent = n;
-        countEl.style.display = "inline-flex";
-      } else {
-        countEl.style.display = "none";
-      }
-    }
-
-    const content = document.getElementById("optimizerPanelContent");
-    if (!content) return;
-
-    if (proposals.length === 0) {
-      content.innerHTML = '<div class="optimizer-panel-empty">' + t('optimizer.empty') + '</div>' +
-        '<div style="margin-top:10px;text-align:center"><button class="opt-run-btn" data-tofu-action="_optimizerRunNow()">' + t('optimizer.runNow') + '</button></div>';
-      return;
-    }
-
-    // Group by section
-    const sections = [
-      { key: "applied", label: t('optimizer.appliedToday'), items: appliedToday },
-      { key: "pending", label: t('optimizer.pendingReview'), items: pendingToday },
-      { key: "reverted", label: t('optimizer.revertedToday'), items: revertedToday },
-    ];
-    let html = "";
-
-    // Header: last run time + manual-run button
-    html += `<div class="opt-toolbar">
-      <span class="opt-toolbar-info">${t('optimizer.lastRefresh')}${new Date(_optimizerLastRefresh).toLocaleTimeString()}</span>
-      <button class="opt-run-btn" data-tofu-action="_optimizerRunNow()" title="${t('optimizer.runNowTitle')}">${t('optimizer.runNow')}</button>
-    </div>`;
-
-    for (const sec of sections) {
-      if (!sec.items.length) continue;
-      html += `<div class="opt-section-title">${sec.label} <span class="opt-count">${sec.items.length}</span></div>`;
-      for (const p of sec.items) {
-        html += _renderOptimizerRow(p);
-      }
-    }
-
-    // History — everything else (older than today)
-    const older = proposals.filter(p => !todays.includes(p));
-    if (older.length > 0) {
-      html += `<div id="optHistoryToggle" class="opt-section-title opt-history-header ui-disclosure" aria-expanded="false" data-tofu-action="_optToggleHistory()">
-        ${t('optimizer.olderProposals')} <span class="opt-count">${older.length}</span>
-      </div>`;
-      html += '<div id="optHistoryBody" style="display:none">';
-      for (const p of older.slice(0, 40)) {
-        html += _renderOptimizerRow(p);
-      }
-      html += '</div>';
-    }
-
-    content.innerHTML = html;
-  } catch (e) {
-    console.warn("[Optimizer] Panel refresh failed:", e);
-  }
-}
-
-function _optToggleHistory() {
-  const body = document.getElementById("optHistoryBody");
-  const toggle = document.getElementById("optHistoryToggle");
-  if (!body) return;
-  const open = body.style.display !== "none";
-  body.style.display = open ? "none" : "block";
-  if (toggle) toggle.setAttribute("aria-expanded", open ? "false" : "true");
-}
-
-function _renderOptimizerRow(p) {
-  const sev = p.severity || "low";
-  const conf = typeof p.confidence === "number" ? Math.round(p.confidence * 100) : 50;
-  const rationale = (p.rationale || "").slice(0, 260);
-  const reasonText = _optStatusReasonText((p.status_reason || "").slice(0, 200));
-  const reason = reasonText ? `<div class="opt-row-reason">${escapeHtml(reasonText)}</div>` : "";
-
-  let actions = "";
-  if (p.status === "pending_review") {
-    actions = `
-      <button class="opt-btn opt-btn-approve" data-tofu-action="_optApprove('${p.id}')" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>
-      <button class="opt-btn opt-btn-reject" data-tofu-action="_optReject('${p.id}')" title="${t('optimizer.rejectTitle')}">${t('optimizer.reject')}</button>
-    `;
-  } else if (p.status === "applied") {
-    actions = `<button class="opt-btn opt-btn-revert" data-tofu-action="_optRevert('${p.id}')" title="${t('optimizer.revertTitle')}">${t('optimizer.revert')}</button>`;
-  }
-
-  return `<div class="opt-row opt-status-${p.status || 'unknown'}">
-    <div class="opt-row-head">
-      <span class="opt-status-icon">${_optStatusIcon(p.status)}</span>
-      <span class="opt-action-summary">${_optRenderAction(p)}</span>
-      <span class="opt-row-conf" style="color:${_optSeverityColor(sev)}" title="severity=${sev}, confidence=${conf}%">${sev.toUpperCase()} · ${conf}%</span>
-    </div>
-    <div class="opt-row-meta">
-      <span>${_optFmtTime(p.created_at)}</span>
-      ${p.title ? `· <span class="opt-row-title">${escapeHtml(p.title.slice(0, 90))}</span>` : ""}
-    </div>
-    ${rationale ? `<div class="opt-row-rationale">${escapeHtml(rationale)}${(p.rationale || "").length > 260 ? "…" : ""}</div>` : ""}
-    ${reason}
-    ${actions ? `<div class="opt-row-actions">${actions}</div>` : ""}
-  </div>`;
-}
-
-async function _optApprove(id) {
-  try {
-    const data = await Api.optimizer.approve(id);
-    if (data && data.ok) {
-      debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} approved & applied`, "success");
-    } else {
-      debugLog(`🧭 Approve failed: ${(data && data.error) || "unknown"}`, "error");
-    }
-  } catch (e) {
-    debugLog(`🧭 Approve error: ${e.message}`, "error");
-  }
-  _refreshOptimizerPanel();
-}
-
-async function _optReject(id) {
-  const reason = await showPrompt(t('optimizer.rejectPrompt'), { defaultValue: "" });
-  try {
-    const data = await Api.optimizer.reject(id, reason || "");
-    if (data && data.ok) debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} rejected`, "info");
-    else debugLog(`🧭 Reject failed: ${(data && data.error) || "unknown"}`, "error");
-  } catch (e) {
-    debugLog(`🧭 Reject error: ${e.message}`, "error");
-  }
-  _refreshOptimizerPanel();
-}
-
-async function _optRevert(id) {
-  if (!await showConfirm(t('optimizer.revertConfirm'), { danger: true })) return;
-  try {
-    const data = await Api.optimizer.revert(id);
-    if (data && data.ok) debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} reverted`, "success");
-    else debugLog(`🧭 Revert failed: ${(data && data.error) || "unknown"}`, "error");
-  } catch (e) {
-    debugLog(`🧭 Revert error: ${e.message}`, "error");
-  }
-  _refreshOptimizerPanel();
-}
-
-async function _optimizerRunNow() {
-  const btn = event && event.target;
-  if (btn) { btn.disabled = true; btn.textContent = t('optimizer.running'); }
-  try {
-    const data = await Api.optimizer.runNow({ dry_run: false, window_hours: 24 });
-    if (data && data.ok) {
-      const s = data.summary || {};
-      debugLog(
-        `🧭 Optimizer: produced=${(s.proposals || []).length} applied=${(s.applied || []).length} pending=${(s.pending_review || []).length} reverts=${(s.reverts || []).length}`,
-        "success"
-      );
-    } else {
-      debugLog(`🧭 Run failed: ${(data && data.error) || "unknown"}`, "error");
-    }
-  } catch (e) {
-    debugLog(`🧭 Run error: ${e.message}`, "error");
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = t('optimizer.runNow'); }
-    _refreshOptimizerPanel();
-  }
-}
-
-// Auto-refresh while panel is open (and once on load to populate the badge)
-function _startOptimizerPolling() {
-  if (_optimizerPollTimer) return;
-  _optimizerPollTimer = setInterval(() => {
-    // Skip while hidden: the 5-minute badge clock keeps aging, and the first
-    // tick after visibility returns fires the catch-up refresh then.
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-    // Refresh badge in background even when panel is closed (every 5 min)
-    if (_optimizerPanelOpen || (Date.now() - _optimizerLastRefresh) > 5 * 60 * 1000) {
-      _refreshOptimizerPanel();
-    }
-  }, 60000);
-  // Initial fetch so the badge count is accurate a moment after boot
-  setTimeout(_refreshOptimizerPanel, 2500);
-}
-_startOptimizerPolling();
-
-// Allow mobile_panels.js to keep the open-flag in sync when it portals the
-// panel to <body> as a bottom sheet.
-if (typeof window !== "undefined") {
-  runtimeScope._setOptimizerPanelOpen = function (v) { _optimizerPanelOpen = !!v; };
-}
-
-// Close panel when clicking outside
-document.addEventListener("click", (e) => {
-  if (!_optimizerPanelOpen) return;
-  const panel = document.getElementById("optimizerPanel");
-  // On mobile the panel is portaled out of the badge into <body>; its own
-  // backdrop (mobile_panels.js) owns closing, so skip the badge-based check.
-  if (panel && panel.classList.contains("mobile-panel-portaled")) return;
-  const badge = document.getElementById("optimizerBadge");
-  if (badge && !badge.contains(/** @type {Node} */ (e.target))) {
-    _optimizerPanelOpen = false;
-    if (panel) panel.classList.remove("visible");
-  }
-});
 /* ===== migrated source: update.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
    update.js — Self-update topbar button
@@ -440,6 +118,8 @@ function _doneResultFromPending(p) {
   const depsFailed = !!(p.deps_changed && !p.deps_installed);
   return { ok: !depsFailed, changed: true, needs_restart: true,
            new_version: p.new_version || '', old_version: p.old_version || '',
+           new_commit: p.new_commit || '', old_commit: p.old_commit || '',
+           running_commit: p.running_commit || '',
            deps_changed: !!p.deps_changed, deps_installed: !!p.deps_installed,
            error: p.error || '', detail: p.detail || '' };
 }
@@ -486,6 +166,7 @@ async function openUpdateDialog() {
   const modal = document.getElementById('updateModal');
   if (!modal) return;
   if (_restartActive) return;
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   modal.classList.add('open');
   if (_updateBusy) {
     _ensureUpdateScaffold();
@@ -638,7 +319,8 @@ function _renderCheckError(failure) {
 
 /** current → latest version hero card. */
 function _updateHeroHtml(r) {
-  const upToDate = !r.update_available;
+  const upToDate = !r.update_available && !r.needs_restart
+    && !(r.code_pending && r.code_pending.pending === true);
   const cur = 'v' + escapeHtml(r.current || '?');
   const latest = r.latest ? 'v' + escapeHtml(r.latest) : '—';
   const arrow = '<span class="upd-arrow"><svg width="20" height="20" viewBox="0 0 24 24" ' +
@@ -652,6 +334,62 @@ function _updateHeroHtml(r) {
     '<div class="upd-ver latest"><span class="upd-ver-label">' + escapeHtml(t('update.latest')) +
     '</span><span class="upd-ver-num">' + latest + '</span></div>' +
   '</div>';
+}
+
+/* A source checkout can move by commits without changing VERSION. Show the
+ * exact revisions so "both sides say v0.19.4" is never mistaken for "nothing
+ * changed". */
+function _shortRevision(value) {
+  const text = String(value || '').trim();
+  return /^[0-9a-f]{7,64}$/i.test(text) ? text.slice(0, 12) : '';
+}
+
+function _revisionSummary(r) {
+  const behind = Number(r.behind_count) || 0;
+  const pending = r.code_pending && r.code_pending.pending === true;
+  const running = _shortRevision(r.running_commit)
+    || _shortRevision(r.code_pending && r.code_pending.loaded_head);
+  const latest = _shortRevision(r.latest_commit);
+  const checkout = _shortRevision(r.checkout_commit || r.current_commit)
+    || _shortRevision(r.code_pending && r.code_pending.current_head);
+  const rows = [];
+  if (behind > 0) rows.push(t('update.behindCommits', { n: behind }));
+  if (running && latest && running !== latest) {
+    rows.push(t('update.commitPair', { running: running, latest: latest }));
+  } else if (pending && running && checkout && running !== checkout) {
+    rows.push(t('update.commitPending', { running: running, checkout: checkout }));
+  }
+  if (pending && r.runtime_prepared) {
+    const prewarm = r.runtime_prepared.prewarm;
+    if (prewarm && prewarm.status === 'error') {
+      rows.push(t('update.prewarmFailed', {
+        error: String(prewarm.error || '').slice(0, 240),
+      }));
+    } else {
+      rows.push(t(r.runtime_prepared.ready
+        ? 'update.prewarmReady' : 'update.prewarmPending'));
+    }
+  }
+  return rows.length
+    ? '<p class="upd-hint">' + rows.map(escapeHtml).join('<br>') + '</p>'
+    : '';
+}
+
+function _restartActionHtml(r) {
+  // A prepared generation whose revision differs from the running commit is
+  // a generation switch (server+engine+storage together), not a plain
+  // process restart — name it so the click is never a surprise.
+  const prepared = r && r.runtime_prepared;
+  const pendingSwitch = !!(prepared && prepared.ready === true && prepared.revision
+    && r.running_commit && prepared.revision !== r.running_commit);
+  const label = pendingSwitch ? t('update.runtimeRestartBtn') : t('update.restartBtn');
+  const hint = pendingSwitch ? t('update.runtimeRestartHint') : t('update.restartHint');
+  return '<button class="upd-apply-btn" id="updateRestartBtn" data-tofu-action="restartServer()">' +
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/>' +
+    '<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>' +
+    escapeHtml(label) + '</button>' +
+    '<p class="upd-hint">' + escapeHtml(hint) + '</p>';
 }
 
 /** Pre-restart "local edits will go live" banner. The /update/check payload's
@@ -724,21 +462,31 @@ function _renderUpdateDialogBody(r) {
     return;
   }
 
+  const pendingCode = !!(r.needs_restart
+    || (r.code_pending && r.code_pending.pending === true));
+  const canApply = r.can_apply !== false;
   let actionHtml = '';
-  if (!r.update_available) {
+  if (!r.update_available && !pendingCode) {
     actionHtml = '<div class="upd-badge ok"><span class="upd-badge-icon">' +
       '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
       'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
       '<polyline points="20 6 9 17 4 12"/></svg></span><span>' +
       escapeHtml(t('update.upToDate').replace(/^✅\s*/, '')) + '</span></div>';
   } else if (r.dirty) {
-    // Genuine tracked-source edits block the pull. List a few, never auto-stash.
+    // Genuine tracked-source edits block the pull. Generated frontend output is
+    // already excluded by the backend. List a few, never auto-stash.
     const sample = (r.blocking || []).slice(0, 8).map(escapeHtml).join('<br>');
     actionHtml =
       '<div class="upd-badge warn"><span class="upd-badge-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span><span>' +
       escapeHtml(t('update.dirty')) + '</span></div>' +
       (sample ? '<pre class="upd-files">' + sample + '</pre>' : '');
-  } else {
+    if (pendingCode) actionHtml += _restartActionHtml(r);
+  } else if (r.update_available && !canApply) {
+    actionHtml =
+      '<div class="upd-badge warn"><span class="upd-badge-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span><span>' +
+      escapeHtml(t(r.diverged ? 'update.diverged' : 'update.applyBlocked')) + '</span></div>';
+    if (pendingCode) actionHtml += _restartActionHtml(r);
+  } else if (r.update_available) {
     // A non-git deployment (exported copy / zip) updates via a downloaded
     // release-tarball overlay rather than git pull. Note the method so the
     // user understands the one limitation (can't delete files removed upstream).
@@ -753,10 +501,15 @@ function _renderUpdateDialogBody(r) {
       'stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/>' +
       '<polyline points="7 10 12 15 17 10"/><path d="M5 21h14"/></svg>' +
       escapeHtml(t('update.applyBtn')) + '</button>';
+  } else if (pendingCode) {
+    actionHtml =
+      '<p class="upd-ready">' + escapeHtml(t('update.restartToLoad')) + '</p>' +
+      _restartActionHtml(r);
   }
 
   body.innerHTML =
     _updateHeroHtml(r) +
+    _revisionSummary(r) +
     '<div class="upd-action" id="updateActionArea">' + _restartFailureHtml(r) + _restartRecoveryHtml(r) + _codePendingHtml(r) + actionHtml + '</div>' +
     '<div id="updateLifecycleApprovals" style="display:none"></div>';
   _renderPendingLifecycleApprovals();
@@ -861,6 +614,10 @@ function _replayUpdateStageState() {
     const fr = _updateStageState[stage];
     if (fr) _applyStageFrame(fr);
   });
+}
+
+function reloadAfterFrontendUpdate() {
+  window.location.reload();
 }
 
 /** Kick off the update. The backend runs it in a background thread and
@@ -990,6 +747,30 @@ function _onUpdateDone(r) {
     return;
   }
 
+  // Fast-path UI-only delta update: static assets already flipped atomically
+  // in the active release slot, so reloading the browser applies it immediately
+  // without restarting the server process.
+  if (r.hot_reloaded && !r.needs_restart) {
+    _updateDoneResult = null;
+    if (area) {
+      area.innerHTML =
+        '<div class="upd-badge ok"><span class="upd-badge-icon">' +
+        '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+        'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
+        '<polyline points="20 6 9 17 4 12"/></svg></span><span>' +
+        escapeHtml(t('update.pulled').replace('%s', 'v' + (r.new_version || ''))) +
+        '</span></div>' +
+        '<button class="upd-apply-btn" id="updateReloadPageBtn" data-tofu-action="reloadAfterFrontendUpdate()">' +
+        escapeHtml(t('update.retry')) + '</button>';
+    }
+    if (!_updateModalOpen()) {
+      showToast('✅', t('update.bgDoneTitle').replace('%s', 'v' + (r.new_version || '')),
+        r.detail || t('update.bgDoneBody'), 15000,
+        { onClick: function () { reloadAfterFrontendUpdate(); } });
+    }
+    return;
+  }
+
   // Pulled new code — needs an explicit restart to take effect.
   _updateDoneResult = r;
   _renderUpdateDone(r);
@@ -1008,8 +789,15 @@ function _renderUpdateDone(r) {
   const depsNote = (r.deps_changed && r.deps_installed)
     ? '<p class="upd-uptodate">' + escapeHtml(t('update.depsInstalled')) + '</p>'
     : '';
+  const oldCommit = _shortRevision(r.old_commit || r.running_commit);
+  const newCommit = _shortRevision(r.new_commit);
+  const commitNote = oldCommit && newCommit && oldCommit !== newCommit
+    ? '<p class="upd-hint">' + escapeHtml(
+      t('update.commitChanged', { old: oldCommit, new: newCommit })) + '</p>'
+    : '';
   area.innerHTML =
     '<p class="upd-ready">' + escapeHtml(t('update.pulled').replace('%s', 'v' + (r.new_version || ''))) + '</p>' +
+    commitNote +
     depsNote +
     '<button class="upd-apply-btn" id="updateRestartBtn" data-tofu-action="restartServer()">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
@@ -1102,14 +890,14 @@ function _renderDepsFailed(b) {
 // only animates preparation/drain and never predicts a completed boot phase.
 var _RESTART_PREPARE_FLOOR = 3;
 var _RESTART_PREPARE_CAP = 12;
-// Drain band [_RESTART_PREPARE_CAP, _RESTART_DRAIN_CAP]: after the backend
-// accepts, the OLD process is still draining (Hypercorn graceful window +
-// Quart shutdown stack + sidecar stop + lifecycle-owner respawn). The bar
-// eases through this bounded band and says so ('shutdown') instead of
-// claiming boot phases that have not started yet. Once health exposes a new
-// boot, its completed predecessor phases determine progress up to 96%.
+// Drain band [_RESTART_PREPARE_CAP, first boot phase]: after the backend
+// accepts, the OLD process is still draining. The typed restart observation
+// owner eases through the first boot phase's measured band and stays labelled
+// 'shutdown'; it never claims a later boot phase that has not started. Once
+// health exposes a new boot, its completed predecessor phases determine
+// progress up to 96%. The fallback cap covers a booting snapshot with no
+// phase projection.
 var _RESTART_DRAIN_CAP = 20;
-var _RESTART_DRAIN_SOFT_S = 6;
 // Verification cadence. The old 2.5s blind wait + 1.5s poll + 0.75s success
 // pause added ~4s of pure dead time to every restart; the bootId check makes
 // an early/frequent probe safe (the OLD process answering is never mistaken
@@ -1149,12 +937,8 @@ var _restartVisibilityHandler = null;
 // declares success when health returns a DIFFERENT bootId — so the OLD process
 // still answering during the drain window is never mistaken for a done restart.
 var _restartPreBootId = null;
-// The server's codeFingerprint.digest captured BEFORE the restart. After the
-// re-exec, the fresh process recomputes it from the source it actually loaded
-// (HEAD + uncommitted tracked edits). Comparing pre vs post lets us tell the
-// operator not just "a new process answered" (bootId) but whether that process
-// loaded DIFFERENT source — i.e. whether their edits are actually live. null
-// when the server can't produce one (non-git deploy) → degrade to bootId only.
+// Compare the runtime identity before and after replacement. A changed bootId
+// alone only proves that a new process is answering.
 var _restartPreFingerprint = null;
 // True from the moment a restart is kicked off until readiness or a latched
 // failure. Single source of truth that the dialog-render paths consult so they
@@ -1162,6 +946,7 @@ var _restartPreFingerprint = null;
 // or the always-live footer "Restart now" button mid-restart). Distinct from
 // _restartDone, which starts false and so can't tell "not started" from "done".
 var _restartActive = false;
+var _restartCutover = false;
 
 function _restartSetControlsBusy(busy) {
   const restartNow = document.getElementById('updateRestartNowBtn');
@@ -1181,6 +966,44 @@ function _restartSetControlsBusy(busy) {
 
 var _restartPreparationStop = null;
 var _restartPreparationSnapshot = null;
+var _restartOutcomeApprovalId = null;
+var _restartManagerProgress = null;
+var _restartManagerLastEventAt = 0;
+var _restartManagerLastUpdatedAt = 0;
+
+var _RESTART_PREPARATION_PHASES = new Set([
+  'checking', 'waiting', 'downloading', 'cached', 'compiling',
+  'retrying', 'validating', 'publishing', 'frontend', 'prepared', 'failed',
+]);
+
+function _restartApplyPreparationSnapshot(snapshot) {
+  if (_restartDone || !snapshot || typeof snapshot.phase !== 'string'
+      || !_RESTART_PREPARATION_PHASES.has(snapshot.phase)) return;
+  const elapsed = Number(snapshot.elapsedSeconds);
+  const elapsedLabel = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed.toFixed(1) + 's' : '?';
+  recordRestartDiagnostic(document.getElementById('updRestartCard'),
+    'preparation=' + snapshot.phase + ' elapsed=' + elapsedLabel);
+  if (snapshot.phase === 'prepared') {
+    _restartPreparationSnapshot = null;
+    if (!_restartCardSelectionActive()) {
+      const card = document.getElementById('updRestartCard');
+      const title = document.getElementById('updRestartTitle');
+      const sub = document.getElementById('updRestartSub');
+      if (card) card.classList.remove('is-preparing');
+      if (title) _setRestartText(title, t('update.restartTitle'));
+      if (sub) _setRestartText(sub, t('update.restartSub'));
+    }
+    return;
+  }
+  _restartPreparationSnapshot = snapshot;
+  const title = document.getElementById('updRestartTitle');
+  const sub = document.getElementById('updRestartSub');
+  if (!_restartCardSelectionActive()) {
+    if (title) _setRestartText(title, t('update.preparation.' + snapshot.phase));
+    if (sub) _setRestartText(sub, t('update.preparation.' +
+      (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint'));
+  }
+}
 
 function _restartObservePreparation(approvalId) {
   if (_restartPreparationStop) _restartPreparationStop();
@@ -1189,14 +1012,7 @@ function _restartObservePreparation(approvalId) {
     () => Api.update.getLifecycleApproval(approvalId, { timeout: 4000 }),
     (snapshot) => {
       if (_restartDone || _restartAcceptedAt > 0) return;
-      _restartPreparationSnapshot = snapshot;
-      recordRestartDiagnostic(document.getElementById('updRestartCard'),
-        'preparation=' + snapshot.phase + ' elapsed=' + snapshot.elapsedSeconds.toFixed(1) + 's');
-      const title = document.getElementById('updRestartTitle');
-      const sub = document.getElementById('updRestartSub');
-      if (title) title.textContent = t('update.preparation.' + snapshot.phase);
-      if (sub) sub.textContent = t('update.preparation.' +
-        (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint');
+      _restartApplyPreparationSnapshot(snapshot);
     },
   );
 }
@@ -1246,6 +1062,25 @@ function _restartEndAvailabilityScope(backendReachable) {
   }
 }
 
+/** The old process accepted sends for the whole build/prepare window. Close
+ *  the gate only once the cutover removes it, so a long preparation is not
+ *  mistaken for downtime. */
+function _restartBeginCutover() {
+  if (_restartCutover) return;
+  _restartCutover = true;
+  try {
+    const restartScope = runtimeScope.BackendAvailabilityRestartScope;
+    if (restartScope && typeof restartScope.cutover === 'function') {
+      restartScope.cutover();
+    }
+  } catch (error) {
+    if (typeof debugLog === 'function') {
+      debugLog('[Update] could not close the send gate for cutover: ' +
+        (error && error.message), 'warning');
+    }
+  }
+}
+
 /** Render the one restart card used from the first click through reload. */
 function _renderRestartProgress() {
   const body = document.getElementById('updateModalBody');
@@ -1268,6 +1103,24 @@ function _renderRestartProgress() {
     '</div>';
 }
 
+/** True while the operator is selecting text inside the live restart card. */
+function _restartCardSelectionActive() {
+  const card = document.getElementById('updRestartCard');
+  if (!card || typeof document.getSelection !== 'function') return false;
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+  for (let index = 0; index < selection.rangeCount; index++) {
+    const range = selection.getRangeAt(index);
+    if (card.contains(range.startContainer) || card.contains(range.endContainer)) return true;
+  }
+  return false;
+}
+
+/** Assign text only when it differs; identical writes still break selection. */
+function _setRestartText(element, text) {
+  if (element && element.textContent !== text) element.textContent = text;
+}
+
 function _paintRestartProgress(progress, totalElapsed) {
   const bounded = Math.min(96, Math.max(_restartLastPct, progress.pct));
   _restartLastPct = bounded;
@@ -1275,8 +1128,12 @@ function _paintRestartProgress(progress, totalElapsed) {
   const pctEl = document.getElementById('updRestartPct');
   const phaseEl = document.getElementById('updRestartPhase');
   const bar = document.getElementById('updRestartBar');
+  // The frame loop repaints several times a second; replacing text under an
+  // active selection collapses it and makes the card impossible to copy. Skip
+  // only the text writes — the bar and its accessible value stay truthful.
+  const selectionActive = _restartCardSelectionActive();
   if (fill) fill.style.width = bounded.toFixed(1) + '%';
-  if (pctEl) pctEl.textContent = _restartAcceptedAt > 0 ? Math.round(bounded) + '%' : '—';
+  if (pctEl && !selectionActive) _setRestartText(pctEl, _restartAcceptedAt > 0 ? Math.round(bounded) + '%' : '—');
   if (bar) {
     if (_restartAcceptedAt > 0) bar.setAttribute('aria-valuenow', String(Math.round(bounded)));
     else {
@@ -1285,15 +1142,18 @@ function _paintRestartProgress(progress, totalElapsed) {
         (_restartPreparationSnapshot ? _restartPreparationSnapshot.phase : 'checking')));
     }
   }
-  if (phaseEl) {
+  if (phaseEl && !selectionActive) {
     const observedPhase = _restartObservedBoot && _restartObservedBoot.currentPhase;
-    const label = _restartAcceptedAt === 0 && _restartPreparationSnapshot
+    const serverLabel = progress.label
+      || (observedPhase && observedPhase.key === progress.key ? observedPhase.label : '');
+    const preparingLive = !_restartManagerProgress && _restartBootingAt === 0 && _restartPreparationSnapshot
+      && _restartPreparationSnapshot.phase && _restartPreparationSnapshot.phase !== 'prepared';
+    const label = preparingLive
       ? t('update.preparation.' + _restartPreparationSnapshot.phase)
-      : restartPhaseLabel(progress.key,
-        observedPhase && observedPhase.key === progress.key ? observedPhase.label : '');
+      : restartPhaseLabel(progress.key, serverLabel, t);
     const secs = ' · ' + t('update.restartElapsed').replace(
       '%s', String(Math.round(totalElapsed)));
-    phaseEl.textContent = label + secs;
+    _setRestartText(phaseEl, label + secs);
   }
 }
 
@@ -1302,14 +1162,15 @@ function _paintRestartProgress(progress, totalElapsed) {
  *  _RESTART_DRAIN_CAP asymptotically so a slow drain looks alive yet never
  *  borrows boot phases that have not started. */
 function _restartDrainProgress(elapsed) {
-  return _RESTART_PREPARE_CAP +
-    (_RESTART_DRAIN_CAP - _RESTART_PREPARE_CAP) *
-    (1 - Math.exp(-Math.max(0, elapsed) / _RESTART_DRAIN_SOFT_S));
+  return restartDrainProgress(_restartPreBootProfile, elapsed);
 }
 
 function _restartCurrentProgress(now) {
   if (_restartAcceptedAt === 0) {
-    return { pct: _RESTART_PREPARE_FLOOR, key: 'prepare' };
+    return {
+      pct: restartPreparationProgress(Math.max(0, now - _restartT0) / 1000),
+      key: 'prepare',
+    };
   }
   if (_restartObservedBoot) {
     const current = _restartObservedBoot.currentPhase;
@@ -1330,6 +1191,10 @@ function _restartCurrentProgress(now) {
         _restartPreBootProfile, Math.max(0, now - _restartBootingAt) / 1000),
       key: 'bind',
     };
+  }
+  if (_restartManagerProgress) {
+    const staged = restartManagerStageProgress(_restartManagerProgress);
+    if (staged) return staged;
   }
   return {
     pct: _restartDrainProgress(Math.max(0, now - _restartAcceptedAt) / 1000),
@@ -1353,6 +1218,7 @@ function _restartBeginExperience() {
   _restartAttemptGeneration += 1;
   _restartHealthProbeActive = false;
   _restartActive = true;
+  _restartCutover = false;
   _restartDone = false;
   _restartNotice = '';
   _restartUnreachableSince = 0;
@@ -1362,6 +1228,9 @@ function _restartBeginExperience() {
   _restartPhaseSince = 0;
   _restartT0 = Date.now();
   _restartPreparationSnapshot = null;
+  _restartManagerProgress = null;
+  _restartManagerLastEventAt = 0;
+  _restartManagerLastUpdatedAt = 0;
   _restartAcceptedAt = 0;
   _restartBootingAt = 0;
   _restartLastPct = _RESTART_PREPARE_FLOOR;
@@ -1369,6 +1238,7 @@ function _restartBeginExperience() {
   // preflight can take tens of seconds and owns the modal during that time.
   _updateCheckGeneration += 1;
   const modal = document.getElementById('updateModal');
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   if (modal) modal.classList.add('open');
   _renderRestartProgress();
   dockRestartProgress(document.getElementById('updRestartCard'), t('boot.details'));
@@ -1413,8 +1283,13 @@ function _restartMarkAccepted(reason) {
   // Probe almost immediately: bootId identity makes an early answer from the
   // OLD process harmless (it just keeps the drain band on screen), and the
   // first FAILED probe is what starts the truthful boot-phase timeline.
+  if (_restartPollStartTimer) {
+    clearTimeout(_restartPollStartTimer);
+    _restartPollStartTimer = null;
+  }
   _restartPollStartTimer = setTimeout(function () {
     _restartPollStartTimer = null;
+    if (_restartPoll) clearInterval(_restartPoll);
     _restartPoll = setInterval(_restartCheckHealth, _RESTART_HEALTH_POLL_MS);
     _restartCheckHealth();
   }, _RESTART_FIRST_PROBE_DELAY_MS);
@@ -1496,6 +1371,7 @@ function _restartCancelPreparation() {
   _restartEndAvailabilityScope(true);
   _restartSetControlsBusy(false);
   document.getElementById('restart-progress-dock')?.remove();
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   if (_updateDoneResult) {
     _ensureUpdateScaffold();
     _renderDoneCard(_updateDoneResult);
@@ -1504,6 +1380,8 @@ function _restartCancelPreparation() {
   } else {
     _runUpdateCheck();
   }
+  const modal = document.getElementById('updateModal');
+  if (modal) modal.classList.add('open');
 }
 
 /** Snap to readiness and offer reload without discarding drafts. */
@@ -1513,6 +1391,8 @@ function _restartSucceed(version, info) {
   _restartActive = false;
   _restartStopTimers();
   _restartEndAvailabilityScope(true);
+  // Refresh live data even if the restart card is no longer mounted.
+  window.dispatchEvent(new Event('tofu:boot-ready'));
   _restartSetControlsBusy(false);
   const title = document.getElementById('updRestartTitle');
   const sub = document.getElementById('updRestartSub');
@@ -1543,15 +1423,30 @@ function _restartSucceed(version, info) {
   // checkout, or the diff was reverted). 'changed' confirms edits are live.
   const verdict = _restartCodeVerdict(info);
   if (verdict === 'unchanged') {
-    showToast('⚠️', t('update.codeUnchangedTitle'), t('update.codeUnchangedHint'), 8000);
-    if (typeof debugLog === 'function') debugLog('[Update] restart: new process but source unchanged (edits not applied?)', 'warning');
+    const hint = info.codeFingerprint.kind === 'executable' ? '' : t('update.codeUnchangedHint');
+    showToast('⚠️', t('update.codeUnchangedTitle'), hint, 8000);
+    if (typeof debugLog === 'function') debugLog('[Update] restart: new process with the same runtime fingerprint', 'warning');
   } else if (verdict === 'changed') {
-    if (typeof debugLog === 'function') debugLog('[Update] restart: new source loaded (edits are live)', 'success');
+    if (typeof debugLog === 'function') debugLog('[Update] restart: runtime fingerprint changed', 'success');
   }
   // A user may have drafted or attached content during recovery. Applying
   // the new browser bundle is explicit so readiness never destroys that work.
-  recordRestartDiagnostic(document.getElementById('updRestartCard'), 'ready');
-  offerRestartReload(document.getElementById('updRestartCard'), t('boot.reload'), t('boot.dismiss'));
+  recordRestartDiagnostic(card, 'ready');
+  offerRestartReload(card, t('boot.reload'), t('boot.dismiss'));
+  // A main-bundle change needs a navigation. The typed owner allows it only
+  // when the composer owns no draft/attachment and the tab is visible; a
+  // beforeunload guard from any editor still blocks it and leaves the reload
+  // button above in place.
+  try {
+    if (typeof window.__tofuRestartBundleReload === 'function') {
+      const autoReloaded = window.__tofuRestartBundleReload(info && info.bootId);
+      if (autoReloaded) {
+        debugLog('[Update] restart verified; applying the new bundle in place', 'info');
+      }
+    }
+  } catch (error) {
+    console.warn('[Update] automatic bundle reload failed:', error);
+  }
 }
 
 /** Warn without giving up observation or permitting a duplicate restart. */
@@ -1561,7 +1456,7 @@ function _restartShowNotice(notice) {
   const unreachable = notice === 'unreachable';
   const text = t(unreachable ? 'update.restartUnreachable' : 'update.restartTimeout');
   const sub = document.getElementById('updRestartSub');
-  if (sub) sub.textContent = text;
+  if (sub && !_restartCardSelectionActive()) _setRestartText(sub, text);
   showToast(unreachable ? '⚠️' : '⏳', text, '', unreachable ? 12000 : 6000);
 }
 
@@ -1587,6 +1482,7 @@ async function restartServer(opts) {
   // poll loop or reset the progress timeline.
   if (_restartActive) return;
   _restartBeginExperience();
+  _restartOutcomeApprovalId = null;
 
   // Human-approval gate (): a restart POST without an
   // approvalId only REGISTERS a pending request (202). The human's click on
@@ -1606,6 +1502,7 @@ async function restartServer(opts) {
     if (_approvalId) payload.approvalId = _approvalId;
     if (_approvalId) {
       _sentExecutableRequest = true;
+      _restartOutcomeApprovalId = _approvalId;
       _restartObservePreparation(_approvalId);
     }
     const r = await Api.update.restart(payload, { timeout: _RESTART_PREPARE_TIMEOUT_MS });
@@ -1613,6 +1510,12 @@ async function restartServer(opts) {
       _approvalId = r.pendingApproval.id;
       await Api.update.decideLifecycleApproval(_approvalId, true);
       return _requestRestart(forceFlag);
+    }
+    if (r && typeof r.previousBootId === 'string' && r.previousBootId) {
+      _restartPreBootId = r.previousBootId;
+    }
+    if (!r || (r.restartAccepted !== true && r.restarting !== true && r.acknowledgementUnknown !== true)) {
+      throw { status: 502, message: t('update.errUnknown') };
     }
     return r;
   }
@@ -1628,24 +1531,25 @@ async function restartServer(opts) {
   try {
     const pre = await Api.health.info({ timeout: 4000 });
     if (pre && pre.bootProfile) _restartPreBootProfile = pre.bootProfile;
-    if (pre && pre.boot && pre.boot.status !== 'ready') {
+    const current = projectRestartHealth(pre, null);
+    if (current.kind === 'booting' || current.kind === 'failed') {
       _restartPreBootId = null;
-      if (pre.boot.status === 'failed') {
+      if (current.kind === 'failed') {
         try {
           await Api.health.retryBoot({ timeout: 4000 });
         } catch (error) {
-          _restartFailBoot({ ...pre.boot, error: _restartErrorMessage(error).detail });
+          _restartFailBoot({ ...current.boot, error: _restartErrorMessage(error).detail });
           return;
         }
       }
-      _restartObservedBoot = pre.boot;
+      _restartObservedBoot = current.boot;
       _restartMarkAccepted('observing-current-boot');
       await _restartCheckHealth();
       return;
     }
     if (pre && pre.bootId) _restartPreBootId = pre.bootId;
     if (pre && pre.codeFingerprint && pre.codeFingerprint.digest) {
-      _restartPreFingerprint = pre.codeFingerprint.digest;
+      _restartPreFingerprint = pre.codeFingerprint;
     }
   } catch (e) {
     _restartPreBootId = null;
@@ -1660,8 +1564,8 @@ async function restartServer(opts) {
   // retry WITH force. This replaces the old blind generic pre-flight confirm
   // (so there is no double-confirm) and never silently kills sibling tasks.
   try {
-    await _requestRestart(false);
-    _restartMarkAccepted('acknowledged');
+    const receipt = await _requestRestart(false);
+    _restartMarkAccepted(receipt.acknowledgementUnknown ? 'acknowledgement-lost' : 'acknowledged');
     return;
   } catch (e) {
     if (e && e.status === 409 && e.body && e.body.needsForce) {
@@ -1678,8 +1582,9 @@ async function restartServer(opts) {
         _restartCancelPreparation();
         return;
       }
+      let receipt;
       try {
-        await _requestRestart(true);
+        receipt = await _requestRestart(true);
       } catch (e2) {
         if (e2 && Number(e2.status) > 0) {
           if (typeof debugLog === 'function') debugLog('[Update] forced restart refused: HTTP ' + e2.status + ' ' + (e2 && e2.message), 'warning');
@@ -1694,7 +1599,7 @@ async function restartServer(opts) {
         _restartMarkAccepted('acknowledgement-lost');
         return;
       }
-      _restartMarkAccepted('forced-acknowledged');
+      _restartMarkAccepted(receipt.acknowledgementUnknown ? 'acknowledgement-lost' : 'forced-acknowledged');
       return;
     }
     if (e && e.status === 503 && e.body
@@ -1842,6 +1747,69 @@ async function _lcDecide(btn, approved) {
   }
 }
 
+/** Clear a transient wait notice once live backend status resumes. */
+function _restartClearNotice(fallbackSub) {
+  if (!_restartNotice) return;
+  _restartNotice = '';
+  if (fallbackSub) {
+    const sub = document.getElementById('updRestartSub');
+    if (sub && !_restartCardSelectionActive()) _setRestartText(sub, fallbackSub);
+  }
+}
+
+/** Relay live `tofu-manager` restart stage/detail onto the restart card and
+ *  diagnostic log. Returns true when a terminal refusal/cancellation ended the
+ *  observation. */
+function _restartApplyManagerProgress(record) {
+  const card = document.getElementById('updRestartCard');
+  const progress = parseRestartManagerProgress(record);
+  if (!progress) return false;
+  if (Array.isArray(progress.recentEvents)) {
+    for (let i = 0; i < progress.recentEvents.length; i++) {
+      const ev = progress.recentEvents[i];
+      const at = Number(ev.at) || 0;
+      if (at > 0 && at < _restartManagerLastEventAt) continue;
+      if (at > _restartManagerLastEventAt) _restartManagerLastEventAt = at;
+      const line = [ev.stage, ev.detail || ev.label].filter(Boolean).join(' · ');
+      if (line) recordRestartDiagnostic(card, line);
+    }
+  }
+  const stagePrefix = progress.stageIndex && progress.stageTotal
+    ? '[' + progress.stageIndex + '/' + progress.stageTotal + '] '
+    : '';
+  const summaryLine = [
+    stagePrefix + progress.stage,
+    progress.detail || progress.stageLabel || '',
+  ].filter(Boolean).join(' · ');
+  if (summaryLine) recordRestartDiagnostic(card, summaryLine);
+  if (!progress.superseded && (progress.outcome === 'refused' || progress.outcome === 'cancelled')) {
+    const failureText = progress.message || record.restartFailure || progress.detail || t('update.errUnknown');
+    _restartFailBeforeStart({ message: failureText }, true);
+    return true;
+  }
+  _restartManagerProgress = progress;
+  if (record.preparation && typeof record.preparation === 'object') {
+    _restartPreparationSnapshot = record.preparation;
+  }
+  const updatedAt = Number(progress.updatedAt) || 0;
+  if (updatedAt > _restartManagerLastUpdatedAt) {
+    _restartManagerLastUpdatedAt = updatedAt;
+    if (_restartNotice === 'unreachable') _restartNotice = '';
+  }
+  const sub = document.getElementById('updRestartSub');
+  if (sub && !_restartCardSelectionActive()) {
+    const localizedStage = restartPhaseLabel(progress.stage, progress.stageLabel, t);
+    const liveDetail = progress.detail && progress.detail !== progress.stageLabel
+      ? progress.detail
+      : '';
+    const liveLine = liveDetail
+      ? (stagePrefix + localizedStage + ' — ' + liveDetail)
+      : (stagePrefix + localizedStage);
+    _setRestartText(sub, liveLine || t('update.restartSub'));
+  }
+  return false;
+}
+
 /** One bounded health probe. Replacement identity and boot readiness decide
  * completion; elapsed time only warns. Older health endpoints retain their
  * identity-only fallback. A boot adopted before POST intentionally has no
@@ -1853,15 +1821,44 @@ async function _restartCheckHealth() {
   const attemptGeneration = _restartAttemptGeneration;
   _restartHealthProbeActive = true;
   let info = null;
+  let transportAnswered = false;
   try {
-    info = await Api.health.info({ timeout: 4000 });
+    info = await Api.health.info({ timeout: 4000, onError: 'throw' });
+    transportAnswered = !!(info && typeof info === 'object');
+    if (_restartOutcomeApprovalId && info && (!_restartPreBootId || info.bootId === _restartPreBootId)) {
+      let status;
+      try {
+        status = await Api.update.getLifecycleApproval(_restartOutcomeApprovalId, { timeout: 4000 });
+      } catch (_e) { /* The worker can disappear while the restart is in flight. */ }
+      if (attemptGeneration === _restartAttemptGeneration && !_restartDone && status && status.record) {
+        if (!_restartPreBootId && typeof status.record.previousBootId === 'string') {
+          _restartPreBootId = status.record.previousBootId;
+        }
+        if (_restartApplyManagerProgress(status.record)) {
+          return;
+        }
+        if (status.record.restartFailure) {
+          _restartFailBeforeStart({ message: status.record.restartFailure }, true);
+          return;
+        }
+        if (status.record.preparation && typeof status.record.preparation.phase === 'string') {
+          _restartApplyPreparationSnapshot(status.record.preparation);
+        }
+      }
+    }
   } catch (e) {
     // A boot-gated 503 still carries the live phase projection in its body;
     // keep it so the card advances instead of freezing at the bind band.
     const boot = e && e.body && e.body.boot;
-    info = boot && typeof boot === 'object'
-      ? { ok: true, bootId: _restartPreBootId, boot: boot }
-      : null;
+    if (boot && typeof boot === 'object') {
+      transportAnswered = true;
+      const bodyBootId = e && e.body && typeof e.body.bootId === 'string' && e.body.bootId
+        ? e.body.bootId
+        : 'booting-503';
+      info = { ok: true, bootId: bodyBootId, boot: boot };
+    } else {
+      info = null;
+    }
   } finally {
     if (attemptGeneration === _restartAttemptGeneration) {
       _restartHealthProbeActive = false;
@@ -1869,7 +1866,10 @@ async function _restartCheckHealth() {
   }
   if (_restartDone || attemptGeneration !== _restartAttemptGeneration) return;
   const verdict = projectRestartHealth(info, _restartPreBootId);
-  if (verdict.kind === 'ready') {
+  if (verdict.kind === 'unavailable' || verdict.kind === 'booting') {
+    _restartBeginCutover();
+  }
+  if (verdict.kind === 'ready' && (!_restartOutcomeApprovalId || _restartPreBootId)) {
     _restartSucceed(info.version || '', info);
     return;
   }
@@ -1877,34 +1877,75 @@ async function _restartCheckHealth() {
     _restartFailBoot(verdict.boot);
     return;
   }
+  const card = document.getElementById('updRestartCard');
   if (verdict.kind === 'booting') {
+    if (_restartNotice === 'unreachable') _restartClearNotice('');
     _restartObservedBoot = verdict.boot;
     if (verdict.boot.bootProfile) _restartPreBootProfile = verdict.boot.bootProfile;
-    recordRestartDiagnostic(document.getElementById('updRestartCard'), verdict.boot);
+    recordRestartDiagnostic(card, verdict.boot);
     if (!_restartBootingAt) _restartBootingAt = Date.now();
-  } else if (verdict.kind === 'unavailable' && !_restartBootingAt) {
-    _restartBootingAt = Date.now();
+    const sub = document.getElementById('updRestartSub');
+    if (sub && !_restartCardSelectionActive()) {
+      const bootPhase = verdict.boot.currentPhase;
+      const bootLabel = bootPhase
+        ? restartPhaseLabel(bootPhase.key, bootPhase.label, t)
+        : '';
+      const bootErr = verdict.boot.error || '';
+      const detail = bootErr && bootLabel && bootErr !== bootLabel
+        ? (bootLabel + ' — ' + bootErr)
+        : (bootErr || bootLabel);
+      if (detail) _setRestartText(sub, detail);
+    }
+  } else if (verdict.kind === 'unavailable') {
+    if (_restartPreparationSnapshot) {
+      _restartPreparationSnapshot = null;
+      if (!_restartCardSelectionActive()) {
+        const title = document.getElementById('updRestartTitle');
+        const sub = document.getElementById('updRestartSub');
+        if (title) _setRestartText(title, t('update.restartTitle'));
+        if (sub) _setRestartText(sub, t('update.restartSub'));
+      }
+    }
+    if (!transportAnswered) {
+      if (!_restartBootingAt) {
+        _restartBootingAt = Date.now();
+        recordRestartDiagnostic(card, 'old process stopped · waiting for replacement server to listen');
+      }
+    } else {
+      // The new server answered HTTP 200 but readiness evidence (e.g. storage)
+      // is not yet affirmative; surface the real backend detail instead of
+      // mislabeling an answering server as unreachable.
+      if (!_restartBootingAt) _restartBootingAt = Date.now();
+      const storageErr = info && info.storage && typeof info.storage.last_error === 'string'
+        ? info.storage.last_error
+        : '';
+      const diag = storageErr ? ('storage waiting · ' + storageErr) : 'server answered · waiting for readiness';
+      recordRestartDiagnostic(card, diag);
+      const sub = document.getElementById('updRestartSub');
+      if (sub && !_restartCardSelectionActive() && storageErr) {
+        _setRestartText(sub, restartPhaseLabel('storage_recovery', '', t) + ' — ' + storageErr);
+      }
+    }
   }
   const now = Date.now();
-  if (verdict.kind !== 'unavailable') _restartUnreachableSince = 0;
-  else if (!_restartUnreachableSince) _restartUnreachableSince = now;
-  _restartShowNotice(restartWaitNotice(
+  if (transportAnswered) {
+    _restartUnreachableSince = 0;
+  } else if (!_restartUnreachableSince) {
+    _restartUnreachableSince = now;
+  }
+  const notice = restartWaitNotice(
     (now - waitingSince) / 1000,
     _restartUnreachableSince ? (now - _restartUnreachableSince) / 1000 : 0,
-    _RESTART_SLOW_AFTER_S));
+    _RESTART_SLOW_AFTER_S);
+  if (notice) _restartShowNotice(notice);
+  else if (_restartNotice === 'unreachable') _restartClearNotice('');
 }
 
-/** Classify whether the restarted process loaded DIFFERENT source than the
- *  pre-restart one, using the code fingerprint. Returns:
- *    'changed'   — post digest differs from pre → the operator's edits are live
- *    'unchanged' — identical digest → a new process, but same source as before
- *    null        — indeterminate (no pre/post digest; non-git deploy or old build)
- *  Only a confident 'changed'/'unchanged' is surfaced; null stays silent so we
- *  never make a claim the fingerprint can't support. */
+/** Compare fingerprints produced by the same runtime identity scheme. */
 function _restartCodeVerdict(info) {
-  const post = info && info.codeFingerprint && info.codeFingerprint.digest;
-  if (!_restartPreFingerprint || !post) return null;
-  return (post === _restartPreFingerprint) ? 'unchanged' : 'changed';
+  const post = info && info.codeFingerprint;
+  if (!_restartPreFingerprint || !post || !post.digest || post.kind !== _restartPreFingerprint.kind) return null;
+  return (post.digest === _restartPreFingerprint.digest) ? 'unchanged' : 'changed';
 }
 
 function closeUpdateModal() {
@@ -1941,7 +1982,16 @@ let _timerPanelOpen = false;
 let _timerPollInterval = null;
 let _timerListInFlight = null;
 let _timerPushWired = false;
+let _timerUnsubscribeReconnect = null;
 let _timerRefreshTimer = null;
+let _timerInitBadgeTimer = null;
+let _timerUnsubscribeWake = null;
+let _timerOutsideClickAttached = false;
+let _timerPageHideAttached = false;
+let _timerCleanupRegistered = false;
+let _timerInitialized = false;
+let _timerDisposed = false;
+let _timerLogClose = null;
 let _timerRefreshAfterFlight = false;
 /* In-flight row operations (): timerId →
  *   'cancelling' | 'checking' | 'triggering'. Consulted by _renderTimerList so the busy
@@ -1982,7 +2032,7 @@ function _fetchTimerList(summaryOnly = false) {
     _timerListInFlight = null;
     if (_timerRefreshAfterFlight) {
       _timerRefreshAfterFlight = false;
-      _scheduleTimerRefresh();
+      if (!_timerDisposed) _scheduleTimerRefresh();
     }
   };
   request.then(settled, settled);
@@ -2034,7 +2084,7 @@ async function _refreshTimerPanel(afterMutation = false) {
       await _timerListInFlight.request.catch(() => null);
     }
     const data = await _fetchTimerList(false);
-    if (!data || !data.ok) return;
+    if (_timerDisposed || !data || !data.ok) return;
 
     const timers = data.timers || [];
     const content = document.getElementById("timerPanelContent");
@@ -2367,11 +2417,16 @@ async function _viewTimerLog(timerId) {
     if (typeof showToast === "function") showToast(t('timer.logError'), "error");
     return;
   }
+  if (_timerDisposed) return;
   const entries = (data && data.ok && Array.isArray(data.poll_log)) ? data.poll_log : [];
 
-  // Remove any existing log dialog before opening a new one.
-  const existing = document.getElementById("_timerLogDialog");
-  if (existing) existing.remove();
+  // Close any existing log dialog (and remove its Escape listener) before opening a new one.
+  if (_timerLogClose) {
+    _timerLogClose();
+  } else {
+    const existing = document.getElementById("_timerLogDialog");
+    if (existing) existing.remove();
+  }
 
   let rowsHtml;
   if (entries.length === 0) {
@@ -2409,15 +2464,20 @@ async function _viewTimerLog(timerId) {
     <div class="timer-log-card" role="dialog" aria-modal="true">
       <div class="timer-log-head">
         <span class="timer-log-title">${Icon('clipboard', 15, 'vertical-align:-2px')} ${escapeHtml(t('timer.logTitle'))} <code>${escapeHtml(timerId)}</code></span>
-        <button class="timer-log-close" id="_timerLogClose" aria-label="close">${Icon('x', 14)}</button>
+        <button class="timer-log-close" id="_timerLogClose" aria-label="${escapeHtml(t('common.close'))}" data-i18n-aria-label="common.close">${Icon('x', 14)}</button>
       </div>
       <div class="timer-log-body">${rowsHtml}</div>
     </div>`;
   document.body.appendChild(overlay);
 
-  function _close() { overlay.remove(); document.removeEventListener("keydown", _onKey); }
+  function _close() {
+    if (_timerLogClose === _close) _timerLogClose = null;
+    overlay.remove();
+    document.removeEventListener("keydown", _onKey);
+  }
   function _onKey(ev) { if (ev.key === "Escape") _close(); }
-  document.getElementById("_timerLogClose").addEventListener("click", _close);
+  _timerLogClose = _close;
+  document.getElementById("_timerLogClose")?.addEventListener("click", _close);
   overlay.addEventListener("click", (ev) => { if (ev.target === overlay) _close(); });
   document.addEventListener("keydown", _onKey);
 }
@@ -2437,6 +2497,7 @@ function _refreshVisibleTimerUi() {
 }
 
 function _scheduleTimerRefresh() {
+  if (_timerDisposed) return;
   if (_timerListInFlight) {
     _timerRefreshAfterFlight = true;
     return;
@@ -2444,29 +2505,31 @@ function _scheduleTimerRefresh() {
   if (_timerRefreshTimer) return;
   _timerRefreshTimer = setTimeout(() => {
     _timerRefreshTimer = null;
-    _refreshVisibleTimerUi();
+    if (!_timerDisposed) _refreshVisibleTimerUi();
   }, 100);
+}
+
+function _onTimerPushFrame(frame) {
+  if (!frame || frame.type !== "timer_changed") return;
+  if (frame.change === "progress" && !_timerPanelOpen) return;
+  _scheduleTimerRefresh();
 }
 
 /* Normal path: one lightweight invalidation over the already-open push socket.
  * `progress` changes cannot alter a closed panel's badge, so they cause no DB
  * read until the panel is visible. Terminal/create changes refresh the badge. */
 function _wireTimerPush() {
-  if (_timerPushWired || typeof pushSubscribe !== "function") return;
+  if (_timerDisposed || _timerPushWired || typeof pushSubscribe !== "function") return;
   _timerPushWired = true;
-  pushSubscribe("timer", "*", (frame) => {
-    if (!frame || frame.type !== "timer_changed") return;
-    if (frame.change === "progress" && !_timerPanelOpen) return;
-    _scheduleTimerRefresh();
-  });
-  if (typeof pushOnReconnect === "function") {
-    pushOnReconnect(_scheduleTimerRefresh);
+  pushSubscribe("timer", "*", _onTimerPushFrame);
+  if (!_timerUnsubscribeReconnect && typeof pushOnReconnect === "function") {
+    _timerUnsubscribeReconnect = pushOnReconnect(_scheduleTimerRefresh) || null;
   }
 }
 
 // ── Push-first refresh with visibility-aware polling fallback ──
 function _startTimerPolling() {
-  if (_timerPollInterval) return;
+  if (_timerDisposed || _timerPollInterval) return;
   _timerPollInterval = setInterval(() => {
     if ((typeof document !== "undefined" && document.visibilityState === "hidden")
         || _timerShellHidden()) return;
@@ -2484,21 +2547,14 @@ async function _refreshTimerBadge() {
   // whenever any timer exists, no per-conversation toggle gate.
   try {
     const data = await _fetchTimerList(true);
-    if (!data || !data.ok) return;
+    if (_timerDisposed || !data || !data.ok) return;
     _updateTimerBadge(data);
   } catch (e) {
     // silent — badge refresh is best-effort
   }
 }
 
-// Allow mobile_panels.js to keep the open-flag in sync when it portals the
-// panel to <body> as a bottom sheet.
-if (typeof window !== "undefined") {
-  runtimeScope._setTimerPanelOpen = function (v) { _timerPanelOpen = !!v; };
-}
-
-// Close panel on outside click
-document.addEventListener("click", (e) => {
+function _onTimerOutsideClick(e) {
   if (!_timerPanelOpen) return;
   const panel = document.getElementById("timerPanel");
   // On mobile the panel is portaled out of the badge into <body>; its own
@@ -2513,23 +2569,119 @@ document.addEventListener("click", (e) => {
     _timerPanelOpen = false;
     if (panel) panel.classList.remove("visible");
   }
-});
+}
 
-// Start polling on load
-_wireTimerPush();
-_startTimerPolling();
-// Initial badge check
-setTimeout(_refreshTimerBadge, 3000);
-
-document.addEventListener("visibilitychange", () => {
+function _onTimerWake() {
   if (document.visibilityState === "visible" && !_timerShellHidden()) {
     _scheduleTimerRefresh();
   }
-});
+}
+
+function _onTimerPageHide(event) {
+  if (!event || !event.persisted) _disposeTimerPanel();
+}
+
+function _disposeTimerPanel() {
+  if (_timerDisposed && !_timerInitialized) return;
+  _timerDisposed = true;
+  _timerInitialized = false;
+  _timerCleanupRegistered = false;
+  _timerRefreshAfterFlight = false;
+  if (_timerPollInterval != null) {
+    clearInterval(_timerPollInterval);
+    _timerPollInterval = null;
+  }
+  if (_timerRefreshTimer != null) {
+    clearTimeout(_timerRefreshTimer);
+    _timerRefreshTimer = null;
+  }
+  if (_timerInitBadgeTimer != null) {
+    clearTimeout(_timerInitBadgeTimer);
+    _timerInitBadgeTimer = null;
+  }
+  if (_timerPushWired) {
+    _timerPushWired = false;
+    if (typeof pushUnsubscribe === "function") {
+      pushUnsubscribe("timer", "*", _onTimerPushFrame);
+    }
+  }
+  if (typeof _timerUnsubscribeReconnect === "function") {
+    _timerUnsubscribeReconnect();
+  }
+  _timerUnsubscribeReconnect = null;
+  if (typeof _timerUnsubscribeWake === "function") {
+    _timerUnsubscribeWake();
+  }
+  _timerUnsubscribeWake = null;
+  if (_timerOutsideClickAttached && typeof document !== "undefined") {
+    document.removeEventListener("click", _onTimerOutsideClick);
+    _timerOutsideClickAttached = false;
+  }
+  if (_timerPageHideAttached && typeof window !== "undefined") {
+    window.removeEventListener("pagehide", _onTimerPageHide);
+    _timerPageHideAttached = false;
+  }
+  if (typeof _timerLogClose === "function") {
+    _timerLogClose();
+  }
+}
+
+function _initTimerRuntime() {
+  if (_timerInitialized) return;
+  _timerInitialized = true;
+  _timerDisposed = false;
+
+  // Close panel on outside click
+  if (!_timerOutsideClickAttached && typeof document !== "undefined") {
+    document.addEventListener("click", _onTimerOutsideClick);
+    _timerOutsideClickAttached = true;
+  }
+
+  // Start push subscription and visibility-aware polling fallback
+  _wireTimerPush();
+  _startTimerPolling();
+
+  // Initial badge check
+  if (_timerInitBadgeTimer == null) {
+    _timerInitBadgeTimer = setTimeout(() => {
+      _timerInitBadgeTimer = null;
+      if (!_timerDisposed) _refreshTimerBadge();
+    }, 3000);
+  }
+
+  if (!_timerUnsubscribeWake) {
+    if (runtimeScope.PageWakeCoordinator?.onWake) {
+      _timerUnsubscribeWake = runtimeScope.PageWakeCoordinator.onWake(_onTimerWake) || null;
+    } else if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", _onTimerWake);
+      _timerUnsubscribeWake = () => document.removeEventListener("visibilitychange", _onTimerWake);
+    }
+  }
+
+  if (!_timerCleanupRegistered && typeof runtimeScope !== "undefined"
+      && typeof runtimeScope._registerCompositionCleanup === "function") {
+    _timerCleanupRegistered = true;
+    runtimeScope._registerCompositionCleanup(_disposeTimerPanel);
+  } else if (!_timerCleanupRegistered && !_timerPageHideAttached
+      && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", _onTimerPageHide);
+    _timerPageHideAttached = true;
+  }
+}
+
+// Allow mobile_panels.js to keep the open-flag in sync when it portals the
+// panel to <body> as a bottom sheet, and expose explicit teardown for runtime cleanup.
+if (typeof window !== "undefined") {
+  runtimeScope._setTimerPanelOpen = function (v) { _timerPanelOpen = !!v; };
+}
+if (typeof runtimeScope !== "undefined" && runtimeScope) {
+  runtimeScope._disposeTimerPanel = _disposeTimerPanel;
+}
+
+_initTimerRuntime();
 
 
 // BEGIN GENERATED LAZY RUNTIME PORTS — utility-panels
-runtimeScope._refreshOptimizerPanel = _refreshOptimizerPanel;
 runtimeScope._refreshTimerPanel = _refreshTimerPanel;
 runtimeScope._renderSettingsUpdatePill = _renderSettingsUpdatePill;
 // END GENERATED LAZY RUNTIME PORTS
@@ -2539,19 +2691,14 @@ runtimeScope._checkTimer = _checkTimer;
 runtimeScope._copyUpdateLog = _copyUpdateLog;
 runtimeScope._jumpToTimerConv = _jumpToTimerConv;
 runtimeScope._lcDecide = _lcDecide;
-runtimeScope._optApprove = _optApprove;
-runtimeScope._optimizerRunNow = _optimizerRunNow;
-runtimeScope._optReject = _optReject;
-runtimeScope._optRevert = _optRevert;
-runtimeScope._optToggleHistory = _optToggleHistory;
 runtimeScope._runUpdateCheck = _runUpdateCheck;
 runtimeScope._triggerTimer = _triggerTimer;
 runtimeScope._viewTimerLog = _viewTimerLog;
 runtimeScope.applyUpdate = applyUpdate;
 runtimeScope.closeUpdateModal = closeUpdateModal;
 runtimeScope.openUpdateDialog = openUpdateDialog;
+runtimeScope.reloadAfterFrontendUpdate = reloadAfterFrontendUpdate;
 runtimeScope.restartServer = restartServer;
 runtimeScope.shutdownServer = shutdownServer;
-runtimeScope.toggleOptimizerPanel = toggleOptimizerPanel;
 runtimeScope.toggleTimerPanel = toggleTimerPanel;
 // END GENERATED LAZY RUNTIME ACTIONS

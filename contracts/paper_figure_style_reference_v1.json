@@ -1,0 +1,2613 @@
+{
+  "schema": "tofu.paper.figure_style_reference/v1",
+  "version": 1,
+  "snapshot_date": "2026-12-20",
+  "authority_doc": "docs/PAPER_FIGURE_STYLE_REFERENCE.md",
+  "scope": {
+    "purpose": "Machine-readable reference for figure style evidence and generation constraints drawn from accessible high-scoring ICML, NeurIPS, ACL and CHI paper LaTeX sources/figures.",
+    "paper_count": 12,
+    "venues": [
+      "ICML 2025",
+      "NeurIPS 2025",
+      "ACL 2025",
+      "CHI 2025"
+    ],
+    "units": "1 paper = 3 award/high-scoring papers per venue; figures = active figure/figure* floats with image assets; main-body metrics exclude appendix floats.",
+    "no_bulk_sources": "No copyrighted LaTeX source trees, PDFs or figure assets are committed; records cite links and measured summaries only."
+  },
+  "method": {
+    "snapshot_date": "2026-12-20",
+    "source_access": "arXiv e-print LaTeX archives and arXiv PDFs; official venue award pages and ACL Anthology / ACM DOI records",
+    "caption_words": "Whitespace tokens containing a letter after stripping TeX comments, math, cite/ref/label arguments, control sequences, punctuation and a leading Figure N prefix.",
+    "in_figure_words": "For PDF assets, alphanumeric tokens from extracted PDF text spans; for raster assets without extractable text, OCR word tokens (RapidOCR) are reported separately and combined only as an estimate.",
+    "effective_font": "Asset text font size (char-weighted median and 10th percentile) multiplied by printed_width_pt / asset_page_width_pt, where printed width comes from the includegraphics width/height option and measured document column/text width.",
+    "margins": "Fraction of asset page width/height outside the union bbox of text, drawings and images, ignoring near-white full-page background rectangles; content_area_fraction = bbox area / page area.",
+    "palette": "Chromatic colours (chroma > 18, not near-black/near-white) clustered in RGB distance < 35; raster images are sampled via median-cut quantization; weights are descriptive, not measured ink area for photos.",
+    "medium": "vector = PDF with raster area fraction < 0.05; mixed = 5-60% raster area or mixed asset formats; raster = raster file or PDF with >=0.60 raster area.",
+    "panel_class": "Parsed from subfigure/subfloat/subcaptionbox/minipage environments, multiple includegraphics occurrences, (a)/(b) labels in asset text/caption, or tcolorbox prompt floats.",
+    "float_span": "figure* -> double_column_full when occupied width >= 0.85 else double_column_inset; figure -> single_column_full when >= 0.85 else single_column_partial; occupied width = min(1, sum of panel printed-width fractions).",
+    "tools": "Direct LaTeX source parsing, PyMuPDF geometry/text/font/colour extraction, PIL image statistics, RapidOCR for raster text; all analysis ran on scratch downloads outside the repository."
+  },
+  "sample": {
+    "selection": "Three award-recognized papers per venue from official 2025 award lists, selected to cover conceptual diagrams, empirical plots, theory sketches, visualization-heavy and HCI photo/UI-heavy styles; purposive, not a probability sample.",
+    "award_sources": {
+      "ICML2025": {
+        "venue": "ICML 2025",
+        "award": "Outstanding Paper",
+        "url": "https://icml.cc/virtual/2025/awards_detail"
+      },
+      "NeurIPS2025": {
+        "venue": "NeurIPS 2025",
+        "award": "Best Paper",
+        "url": "https://blog.neurips.cc/2025/11/26/announcing-the-neurips-2025-best-paper-awards/"
+      },
+      "ACL2025": {
+        "venue": "ACL 2025",
+        "award": "Best Paper / Outstanding Paper",
+        "url": "https://2025.aclweb.org/program/awards/"
+      },
+      "CHI2025": {
+        "venue": "CHI 2025",
+        "award": "Best Paper Award",
+        "url": "https://chi2025.acm.org/best-paper-and-honorable-mention-awards-at-chi-2025/"
+      }
+    },
+    "retrieval": {
+      "date": "2026-12-20",
+      "all_12_arxiv_sources_and_pdfs_accessible": true,
+      "source_url_pattern": "https://arxiv.org/e-print/<arxiv_id>",
+      "pdf_url_pattern": "https://arxiv.org/pdf/<arxiv_id>"
+    },
+    "papers": [
+      {
+        "id": "2502.00640",
+        "title": "CollabLLM: From Passive Responders to Active Collaborators",
+        "venue": "ICML 2025",
+        "venue_key": "ICML2025",
+        "award": "Outstanding Paper",
+        "authors": [
+          "Shirley Wu",
+          "Michel Galley",
+          "Baolin Peng",
+          "Hao Cheng",
+          "Gavin Li",
+          "Yao Dou",
+          "Weixin Cai",
+          "James Zou",
+          "Jure Leskovec",
+          "Jianfeng Gao"
+        ],
+        "citation": "Shirley Wu et al.. CollabLLM: From Passive Responders to Active Collaborators. ICML 2025 (Outstanding Paper). arXiv:2502.00640v3.",
+        "arxiv_id": "2502.00640",
+        "arxiv_versioned_id": "2502.00640v3",
+        "published_date": "2025-02-02",
+        "primary_category": "cs.AI",
+        "urls": {
+          "award": "https://icml.cc/virtual/2025/awards_detail",
+          "arxiv_abs": "https://arxiv.org/abs/2502.00640",
+          "arxiv_pdf": "https://arxiv.org/pdf/2502.00640",
+          "arxiv_source": "https://arxiv.org/e-print/2502.00640"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 2,
+          "body_font_pt": 10.0,
+          "text_width_pt": 486.0,
+          "column_width_pt": 234.0,
+          "pages": 24
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 12,
+          "graphic_figures_total": 12,
+          "graphic_figures_main": 7,
+          "graphic_figures_appendix": 5,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 6,
+          "single_column_float_count": 1,
+          "figure_star_share": 0.857
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "single_column_full": 1,
+              "double_column_full": 6
+            },
+            "double_column_float_count": 6,
+            "single_column_float_count": 1,
+            "figure_star_share": 0.857
+          },
+          "width": {
+            "median_occupied_width_fraction": 1.0
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.0,
+              "top": 0.0,
+              "right": 0.0,
+              "bottom": 0.0
+            },
+            "median_content_area_fraction": 1.0
+          },
+          "panels": {
+            "panel_class_counts": {
+              "single_panel": 4,
+              "precomposed_multi_panel": 2,
+              "minipage_multi": 1
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 5.23,
+            "median_effective_font_p10_pt": 4.49,
+            "median_effective_font_min_pt": 3.53,
+            "median_ocr_printed_line_height_pt": null,
+            "body_font_pt": 10.0,
+            "figure_to_body_font_ratio": 0.52
+          },
+          "words": {
+            "median_caption_words": 40.0,
+            "median_in_figure_words": 62.0,
+            "median_in_figure_words_vector": 62.0,
+            "median_in_figure_words_ocr": null
+          },
+          "palette": {
+            "class": "peach_mauve_blue_cards",
+            "top_hex": [
+              "#fddab6",
+              "#b36d8c",
+              "#4472c4",
+              "#ffb89b",
+              "#f00201"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#fddab6",
+                "weight_share": 0.17,
+                "sat": 0.281
+              },
+              {
+                "hex": "#b36d8c",
+                "weight_share": 0.124,
+                "sat": 0.391
+              },
+              {
+                "hex": "#4472c4",
+                "weight_share": 0.116,
+                "sat": 0.653
+              },
+              {
+                "hex": "#ffb89b",
+                "weight_share": 0.103,
+                "sat": 0.392
+              },
+              {
+                "hex": "#c0cfda",
+                "weight_share": 0.083,
+                "sat": 0.119
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "mixed": 3,
+              "vector": 3,
+              "raster": 1
+            },
+            "format_counts": {
+              "pdf": 7
+            },
+            "vector_share_of_main_figures": 0.429,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "single_panel",
+              "medium": "mixed",
+              "caption_excerpt": "Framework Given a context the model generates a response to maximize long-term collaboration gains termed Multiturn-aware Rewards MR During ",
+              "caption_words": 40,
+              "in_figure_words": 62,
+              "words_source": "vector",
+              "effective_font_median_pt": 3.34,
+              "effective_font_p10_pt": 1.96,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Numbered loop context -> response -> collaborative simulation -> multiturn-aware reward is visible.",
+                "needs_caption_for": "What Multiturn-aware Rewards optimize and that fine-tuning follows the loop.",
+                "basis": "vector text + source layout",
+                "confidence": "medium"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "precomposed_multi_panel",
+              "medium": "mixed",
+              "caption_excerpt": "Real examples from and non-collaborative LLM fine-tuing a Non-collaborative LLM fine-tuing relies single-turn rewards on immediate responses",
+              "caption_words": 67,
+              "in_figure_words": 223,
+              "words_source": "vector",
+              "effective_font_median_pt": 4.49,
+              "effective_font_p10_pt": 4.49,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Side-by-side (a)/(b) dialogue cards contrast a passive assistant with the proposed assistant.",
+                "needs_caption_for": "Single-turn reward baseline details and the proposed fine-tuning setup.",
+                "basis": "vector text + source layout",
+                "confidence": "medium"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2502.06768",
+        "title": "Train for the Worst, Plan for the Best: Understanding Token Ordering in Masked Diffusions",
+        "venue": "ICML 2025",
+        "venue_key": "ICML2025",
+        "award": "Outstanding Paper",
+        "authors": [
+          "Jaeyeon Kim",
+          "Kulin Shah",
+          "Vasilis Kontonis",
+          "Sham Kakade",
+          "Sitan Chen"
+        ],
+        "citation": "Jaeyeon Kim et al.. Train for the Worst, Plan for the Best: Understanding Token Ordering in Masked Diffusions. ICML 2025 (Outstanding Paper). arXiv:2502.06768v3.",
+        "arxiv_id": "2502.06768",
+        "arxiv_versioned_id": "2502.06768v3",
+        "published_date": "2025-02-10",
+        "primary_category": "cs.LG",
+        "urls": {
+          "award": "https://icml.cc/virtual/2025/awards_detail",
+          "arxiv_abs": "https://arxiv.org/abs/2502.06768",
+          "arxiv_pdf": "https://arxiv.org/pdf/2502.06768",
+          "arxiv_source": "https://arxiv.org/e-print/2502.06768"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 2,
+          "body_font_pt": 10.1,
+          "text_width_pt": 488.0,
+          "column_width_pt": 236.0,
+          "pages": 21
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 4,
+          "graphic_figures_total": 4,
+          "graphic_figures_main": 3,
+          "graphic_figures_appendix": 1,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 1,
+          "single_column_float_count": 2,
+          "figure_star_share": 0.333
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "single_column_full": 2,
+              "double_column_inset": 1
+            },
+            "double_column_float_count": 1,
+            "single_column_float_count": 2,
+            "figure_star_share": 0.333
+          },
+          "width": {
+            "median_occupied_width_fraction": 0.9
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.02,
+              "top": 0.02,
+              "right": 0.03,
+              "bottom": 0.03
+            },
+            "median_content_area_fraction": 0.92
+          },
+          "panels": {
+            "panel_class_counts": {
+              "multi_asset_composite": 1,
+              "single_panel": 2
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": null,
+            "median_effective_font_p10_pt": null,
+            "median_effective_font_min_pt": null,
+            "median_ocr_printed_line_height_pt": 3.85,
+            "body_font_pt": 10.1,
+            "figure_to_body_font_ratio": null
+          },
+          "words": {
+            "median_caption_words": 46.0,
+            "median_in_figure_words": 68.0,
+            "median_in_figure_words_vector": null,
+            "median_in_figure_words_ocr": 68.0
+          },
+          "palette": {
+            "class": "two_tone_pastel_pink_blue",
+            "top_hex": [
+              "#f6e3e1",
+              "#cedff0"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#f6e3e1",
+                "weight_share": 0.543,
+                "sat": 0.085
+              },
+              {
+                "hex": "#cedff0",
+                "weight_share": 0.457,
+                "sat": 0.142
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "raster": 3
+            },
+            "format_counts": {
+              "png": 4
+            },
+            "vector_share_of_main_figures": 0.0,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "multi_asset_composite",
+              "medium": "raster",
+              "caption_excerpt": "Top MDM training can be seen as learning multiple masked prediction problems where some are harder to learn leading to performance imbalance",
+              "caption_words": 36,
+              "in_figure_words": 72,
+              "words_source": "ocr",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": 5.32,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "Panels labelled MDM training and MDM inferences show masked token grids.",
+                "needs_caption_for": "Why some masked prediction tasks are harder and how adaptive inference avoids them.",
+                "basis": "OCR text + source layout",
+                "confidence": "low"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_inset",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "Left MDMs train on hard problems Section x-axis and y-axis correspond to and respectively MDM blue Blue is worse than ARM orange Orange in l",
+              "caption_words": 95,
+              "in_figure_words": 68,
+              "words_source": "ocr",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": 3.85,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Scatter panels expose -log(Likelihood), prediction error and validation-loss axes with AR/MDM legends.",
+                "needs_caption_for": "Task acronyms and the colour-to-model mapping supplied by the caption.",
+                "basis": "OCR text + source layout",
+                "confidence": "low"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2502.13228",
+        "title": "Conformal Prediction as Bayesian Quadrature",
+        "venue": "ICML 2025",
+        "venue_key": "ICML2025",
+        "award": "Outstanding Paper",
+        "authors": [
+          "Jake C. Snell",
+          "Thomas L. Griffiths"
+        ],
+        "citation": "Jake C. Snell et al.. Conformal Prediction as Bayesian Quadrature. ICML 2025 (Outstanding Paper). arXiv:2502.13228v2.",
+        "arxiv_id": "2502.13228",
+        "arxiv_versioned_id": "2502.13228v2",
+        "published_date": "2025-02-18",
+        "primary_category": "cs.LG",
+        "urls": {
+          "award": "https://icml.cc/virtual/2025/awards_detail",
+          "arxiv_abs": "https://arxiv.org/abs/2502.13228",
+          "arxiv_pdf": "https://arxiv.org/pdf/2502.13228",
+          "arxiv_source": "https://arxiv.org/e-print/2502.13228"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 2,
+          "body_font_pt": 10.0,
+          "text_width_pt": 488.0,
+          "column_width_pt": 236.0,
+          "pages": 16
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 4,
+          "graphic_figures_total": 4,
+          "graphic_figures_main": 4,
+          "graphic_figures_appendix": 0,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 3,
+          "single_column_float_count": 1,
+          "figure_star_share": 0.75
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "double_column_full": 3,
+              "single_column_full": 1
+            },
+            "double_column_float_count": 3,
+            "single_column_float_count": 1,
+            "figure_star_share": 0.75
+          },
+          "width": {
+            "median_occupied_width_fraction": 1.0
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.01,
+              "top": 0.02,
+              "right": 0.02,
+              "bottom": 0.04
+            },
+            "median_content_area_fraction": 0.91
+          },
+          "panels": {
+            "panel_class_counts": {
+              "single_panel": 4
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": null,
+            "median_effective_font_p10_pt": null,
+            "median_effective_font_min_pt": null,
+            "median_ocr_printed_line_height_pt": 6.15,
+            "body_font_pt": 10.0,
+            "figure_to_body_font_ratio": null
+          },
+          "words": {
+            "median_caption_words": 71.5,
+            "median_in_figure_words": 39.0,
+            "median_in_figure_words_vector": null,
+            "median_in_figure_words_ocr": 39.0
+          },
+          "palette": {
+            "class": "soft_pastel_blue_pink_green",
+            "top_hex": [
+              "#c6d9e7",
+              "#ffcccc",
+              "#7fb0d3",
+              "#92cd93",
+              "#247ab6"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#c6d9e7",
+                "weight_share": 0.245,
+                "sat": 0.143
+              },
+              {
+                "hex": "#ffcccc",
+                "weight_share": 0.189,
+                "sat": 0.2
+              },
+              {
+                "hex": "#7fb0d3",
+                "weight_share": 0.116,
+                "sat": 0.398
+              },
+              {
+                "hex": "#92cd93",
+                "weight_share": 0.104,
+                "sat": 0.288
+              },
+              {
+                "hex": "#5693c0",
+                "weight_share": 0.097,
+                "sat": 0.552
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "raster": 4
+            },
+            "format_counts": {
+              "png": 4
+            },
+            "vector_share_of_main_figures": 0.0,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "Overview of our approach Left Standard Bayesian quadrature places a prior over the quantile function of the loss distribution The posterior ",
+              "caption_words": 117,
+              "in_figure_words": 37,
+              "words_source": "ocr",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": 2.79,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "Three conceptual panels show density, loss and quantile-level sketches.",
+                "needs_caption_for": "Which panel is the prior, which is the proposed bound, and why quantile levels are unobserved.",
+                "basis": "OCR text + source layout",
+                "confidence": "low"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "Our Bayesian approach to conformal prediction accounts for the variability in quantile levels better than previous approaches Left Conformal",
+              "caption_words": 96,
+              "in_figure_words": 49,
+              "words_source": "ocr",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": 4.5,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "Two simulation panels show quantile-level and expected-loss curves.",
+                "needs_caption_for": "Which procedure each panel compares and the risk-underestimation consequence.",
+                "basis": "OCR text + source layout",
+                "confidence": "low"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2505.06708",
+        "title": "Gated Attention for Large Language Models: Non-linearity, Sparsity, and Attention-Sink-Free",
+        "venue": "NeurIPS 2025",
+        "venue_key": "NeurIPS2025",
+        "award": "Best Paper",
+        "authors": [
+          "Zihan Qiu",
+          "Zekun Wang",
+          "Bo Zheng",
+          "Zeyu Huang",
+          "Kaiyue Wen",
+          "Songlin Yang",
+          "Rui Men",
+          "Le Yu",
+          "Fei Huang",
+          "Suozhi Huang",
+          "Dayiheng Liu",
+          "Jingren Zhou",
+          "Junyang Lin"
+        ],
+        "citation": "Zihan Qiu et al.. Gated Attention for Large Language Models: Non-linearity, Sparsity, and Attention-Sink-Free. NeurIPS 2025 (Best Paper). arXiv:2505.06708v1.",
+        "arxiv_id": "2505.06708",
+        "arxiv_versioned_id": "2505.06708v1",
+        "published_date": "2025-05-10",
+        "primary_category": "cs.CL",
+        "urls": {
+          "award": "https://blog.neurips.cc/2025/11/26/announcing-the-neurips-2025-best-paper-awards/",
+          "arxiv_abs": "https://arxiv.org/abs/2505.06708",
+          "arxiv_pdf": "https://arxiv.org/pdf/2505.06708",
+          "arxiv_source": "https://arxiv.org/e-print/2505.06708"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 1,
+          "body_font_pt": 10.0,
+          "text_width_pt": 455.6,
+          "column_width_pt": 455.6,
+          "pages": 17
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 7,
+          "graphic_figures_total": 7,
+          "graphic_figures_main": 3,
+          "graphic_figures_appendix": 4,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 3,
+          "single_column_float_count": 0,
+          "figure_star_share": 1.0
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "double_column_full": 3
+            },
+            "double_column_float_count": 3,
+            "single_column_float_count": 0,
+            "figure_star_share": 1.0
+          },
+          "width": {
+            "median_occupied_width_fraction": 1.0
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.0,
+              "top": 0.0,
+              "right": 0.0,
+              "bottom": 0.0
+            },
+            "median_content_area_fraction": 1.0
+          },
+          "panels": {
+            "panel_class_counts": {
+              "single_panel": 2,
+              "multi_asset_composite": 1
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 6.44,
+            "median_effective_font_p10_pt": 5.42,
+            "median_effective_font_min_pt": 5.42,
+            "median_ocr_printed_line_height_pt": null,
+            "body_font_pt": 10.0,
+            "figure_to_body_font_ratio": 0.64
+          },
+          "words": {
+            "median_caption_words": 89.0,
+            "median_in_figure_words": 26.0,
+            "median_in_figure_words_vector": 26.0,
+            "median_in_figure_words_ocr": null
+          },
+          "palette": {
+            "class": "seaborn_blue_viridis",
+            "top_hex": [
+              "#4c72b0",
+              "#440154",
+              "#55a868",
+              "#8da0cb",
+              "#e78ac3"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#4c72b0",
+                "weight_share": 0.461,
+                "sat": 0.568
+              },
+              {
+                "hex": "#440154",
+                "weight_share": 0.321,
+                "sat": 0.988
+              },
+              {
+                "hex": "#55a868",
+                "weight_share": 0.078,
+                "sat": 0.494
+              },
+              {
+                "hex": "#8da0cb",
+                "weight_share": 0.039,
+                "sat": 0.305
+              },
+              {
+                "hex": "#e78ac3",
+                "weight_share": 0.035,
+                "sat": 0.403
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "vector": 2,
+              "mixed": 1
+            },
+            "format_counts": {
+              "pdf": 5
+            },
+            "vector_share_of_main_figures": 0.667,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "vector",
+              "caption_excerpt": "Left Investigated positions for applying gating operations Middle Performance comparison Test PPL and MMLU of B MoE models with gating appli",
+              "caption_words": 89,
+              "in_figure_words": 26,
+              "words_source": "vector",
+              "effective_font_median_pt": 8.15,
+              "effective_font_p10_pt": 6.11,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Gate placement diagram names SDPA/query/key/value/dense layers and marks SDPA as most effective.",
+                "needs_caption_for": "PPL/MMLU measurements and loss curves summarised in the caption.",
+                "basis": "vector text + source layout",
+                "confidence": "medium"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "mixed",
+              "caption_excerpt": "Left Proportion of attention allocated to the initial token per layer test perplexity dataset The baseline model suffers from a significant ",
+              "caption_words": 98,
+              "in_figure_words": 0,
+              "words_source": "vector",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "Attention-sink heatmap/plot panels are present, but raster-in-PDF text was not extractable.",
+                "needs_caption_for": "Layer/head axes and what the sink reduction means.",
+                "basis": "caption + source layout; raster-in-PDF text unextractable",
+                "confidence": "low"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2510.22954",
+        "title": "Artificial Hivemind: The Open-Ended Homogeneity of Language Models (and Beyond)",
+        "venue": "NeurIPS 2025",
+        "venue_key": "NeurIPS2025",
+        "award": "Best Paper",
+        "authors": [
+          "Liwei Jiang",
+          "Yuanjun Chai",
+          "Margaret Li",
+          "Mickel Liu",
+          "Raymond Fok",
+          "Nouha Dziri",
+          "Yulia Tsvetkov",
+          "Maarten Sap",
+          "Alon Albalak",
+          "Yejin Choi"
+        ],
+        "citation": "Liwei Jiang et al.. Artificial Hivemind: The Open-Ended Homogeneity of Language Models (and Beyond). NeurIPS 2025 (Best Paper). arXiv:2510.22954v2.",
+        "arxiv_id": "2510.22954",
+        "arxiv_versioned_id": "2510.22954v2",
+        "published_date": "2025-10-27",
+        "primary_category": "cs.CL",
+        "urls": {
+          "award": "https://blog.neurips.cc/2025/11/26/announcing-the-neurips-2025-best-paper-awards/",
+          "arxiv_abs": "https://arxiv.org/abs/2510.22954",
+          "arxiv_pdf": "https://arxiv.org/pdf/2510.22954",
+          "arxiv_source": "https://arxiv.org/e-print/2510.22954"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 1,
+          "body_font_pt": 10.1,
+          "text_width_pt": 398.0,
+          "column_width_pt": 398.0,
+          "pages": 70
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 21,
+          "graphic_figures_total": 16,
+          "graphic_figures_main": 8,
+          "graphic_figures_appendix": 8,
+          "text_prompt_boxes": 5,
+          "double_column_float_count": 8,
+          "single_column_float_count": 0,
+          "figure_star_share": 1.0
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "double_column_full": 8
+            },
+            "double_column_float_count": 8,
+            "single_column_float_count": 0,
+            "figure_star_share": 1.0
+          },
+          "width": {
+            "median_occupied_width_fraction": 1.0
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.0,
+              "top": 0.0,
+              "right": 0.0,
+              "bottom": 0.0
+            },
+            "median_content_area_fraction": 1.0
+          },
+          "panels": {
+            "panel_class_counts": {
+              "single_panel": 6,
+              "precomposed_multi_panel": 2
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 5.81,
+            "median_effective_font_p10_pt": 5.81,
+            "median_effective_font_min_pt": 5.81,
+            "median_ocr_printed_line_height_pt": 1.39,
+            "body_font_pt": 10.1,
+            "figure_to_body_font_ratio": 0.58
+          },
+          "words": {
+            "median_caption_words": 72.0,
+            "median_in_figure_words": 183.5,
+            "median_in_figure_words_vector": 180.0,
+            "median_in_figure_words_ocr": 568.0
+          },
+          "palette": {
+            "class": "purple_cream_teal_mixed_raster",
+            "top_hex": [
+              "#635ade",
+              "#dacba5",
+              "#cbc377",
+              "#8194e0",
+              "#96dffa"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#635ade",
+                "weight_share": 0.162,
+                "sat": 0.595
+              },
+              {
+                "hex": "#dacba5",
+                "weight_share": 0.113,
+                "sat": 0.243
+              },
+              {
+                "hex": "#cbc377",
+                "weight_share": 0.096,
+                "sat": 0.414
+              },
+              {
+                "hex": "#8194e0",
+                "weight_share": 0.093,
+                "sat": 0.424
+              },
+              {
+                "hex": "#ffffcf",
+                "weight_share": 0.087,
+                "sat": 0.188
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "raster": 6,
+              "vector": 1,
+              "mixed": 1
+            },
+            "format_counts": {
+              "pdf": 7,
+              "png": 1
+            },
+            "vector_share_of_main_figures": 0.125,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "Responses to the query Write a metaphor about time'' clustered by applying PCA to reduce sentence embeddings to two dimensions Each of the m",
+              "caption_words": 81,
+              "in_figure_words": 291,
+              "words_source": "vector",
+              "effective_font_median_pt": 4.76,
+              "effective_font_p10_pt": 4.76,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "The plot embeds example responses and model names, but the two claimed clusters are not self-explanatory without the caption.",
+                "needs_caption_for": "That the example illustrates recurrence into two dominant answer clusters.",
+                "basis": "vector text + source layout",
+                "confidence": "medium"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "vector",
+              "caption_excerpt": "A taxonomy of real-world open-ended queries that invite diverse model responses that are mined from in-the-wild user-chatbot interactions ca",
+              "caption_words": 29,
+              "in_figure_words": 415,
+              "words_source": "vector",
+              "effective_font_median_pt": 4.75,
+              "effective_font_p10_pt": 4.75,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Taxonomy tree labels top-level and fine-grained query categories with percentages.",
+                "needs_caption_for": "That categories were mined from in-the-wild user-chatbot interactions.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2505.17638",
+        "title": "Why Diffusion Models Don't Memorize: The Role of Implicit Dynamical Regularization in Training",
+        "venue": "NeurIPS 2025",
+        "venue_key": "NeurIPS2025",
+        "award": "Best Paper",
+        "authors": [
+          "Tony Bonnaire",
+          "Rapha\u00ebl Urfin",
+          "Giulio Biroli",
+          "Marc M\u00e9zard"
+        ],
+        "citation": "Tony Bonnaire et al.. Why Diffusion Models Don't Memorize: The Role of Implicit Dynamical Regularization in Training. NeurIPS 2025 (Best Paper). arXiv:2505.17638v2.",
+        "arxiv_id": "2505.17638",
+        "arxiv_versioned_id": "2505.17638v2",
+        "published_date": "2025-05-23",
+        "primary_category": "cs.LG",
+        "urls": {
+          "award": "https://blog.neurips.cc/2025/11/26/announcing-the-neurips-2025-best-paper-awards/",
+          "arxiv_abs": "https://arxiv.org/abs/2505.17638",
+          "arxiv_pdf": "https://arxiv.org/pdf/2505.17638",
+          "arxiv_source": "https://arxiv.org/e-print/2505.17638"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 1,
+          "body_font_pt": 10.0,
+          "text_width_pt": 397.6,
+          "column_width_pt": 397.6,
+          "pages": 40
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 15,
+          "graphic_figures_total": 15,
+          "graphic_figures_main": 5,
+          "graphic_figures_appendix": 10,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 0,
+          "single_column_float_count": 5,
+          "figure_star_share": 0.0
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "single_column_full": 5
+            },
+            "double_column_float_count": 0,
+            "single_column_float_count": 5,
+            "figure_star_share": 0.0
+          },
+          "width": {
+            "median_occupied_width_fraction": 0.98
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.0,
+              "top": 0.01,
+              "right": 0.01,
+              "bottom": 0.01
+            },
+            "median_content_area_fraction": 0.96
+          },
+          "panels": {
+            "panel_class_counts": {
+              "multi_asset_composite": 4,
+              "subfigure_multi": 1
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 6.93,
+            "median_effective_font_p10_pt": 5.46,
+            "median_effective_font_min_pt": 4.11,
+            "median_ocr_printed_line_height_pt": null,
+            "body_font_pt": 10.0,
+            "figure_to_body_font_ratio": 0.69
+          },
+          "words": {
+            "median_caption_words": 83.0,
+            "median_in_figure_words": 35.0,
+            "median_in_figure_words_vector": 35.0,
+            "median_in_figure_words_ocr": null
+          },
+          "palette": {
+            "class": "dark2_purple_green_orange_teal",
+            "top_hex": [
+              "#7570b3",
+              "#90ee90",
+              "#d95f02",
+              "#1b9e77",
+              "#e7298a"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#7570b3",
+                "weight_share": 0.241,
+                "sat": 0.374
+              },
+              {
+                "hex": "#90ee90",
+                "weight_share": 0.236,
+                "sat": 0.395
+              },
+              {
+                "hex": "#d95f02",
+                "weight_share": 0.119,
+                "sat": 0.991
+              },
+              {
+                "hex": "#1b9e77",
+                "weight_share": 0.118,
+                "sat": 0.829
+              },
+              {
+                "hex": "#e7298a",
+                "weight_share": 0.074,
+                "sat": 0.823
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "vector": 3,
+              "mixed": 2
+            },
+            "format_counts": {
+              "pdf": 13
+            },
+            "vector_share_of_main_figures": 0.6,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "multi_asset_composite",
+              "medium": "vector",
+              "caption_excerpt": "Qualitative summary of our contributions Left Illustration of the training dynamics of a diffusion model Depending on the training time we i",
+              "caption_words": 153,
+              "in_figure_words": 35,
+              "words_source": "vector",
+              "effective_font_median_pt": 8.8,
+              "effective_font_p10_pt": 5.87,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 3,
+                "level": "self_contained",
+                "without_caption": "In-figure labels name training time, inverse quality, generalization/memorization regimes, data/parameter axes and tau_mem = tau_gen.",
+                "needs_caption_for": "Formal definitions of the empirical score and exact regime curves.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "multi_asset_composite",
+              "medium": "mixed",
+              "caption_excerpt": "Memorization transition as a function of the training set size for U-Net score models on CelebA Left FID solid lines left axis and memorizat",
+              "caption_words": 90,
+              "in_figure_words": 107,
+              "words_source": "vector",
+              "effective_font_median_pt": 6.9,
+              "effective_font_p10_pt": 4.39,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Multi-panel FID, memorization-fraction, train/test-loss plots and generated/nearest-neighbour grids carry axes and series labels.",
+                "needs_caption_for": "Panel roles, fixed diffusion time and error-bar explanation.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2502.11089",
+        "title": "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention",
+        "venue": "ACL 2025",
+        "venue_key": "ACL2025",
+        "award": "Best Paper",
+        "authors": [
+          "Jingyang Yuan",
+          "Huazuo Gao",
+          "Damai Dai",
+          "Junyu Luo",
+          "Liang Zhao",
+          "Zhengyan Zhang",
+          "Zhenda Xie",
+          "Y. X. Wei",
+          "Lean Wang",
+          "Zhiping Xiao",
+          "Yuqing Wang",
+          "Chong Ruan",
+          "Ming Zhang",
+          "Wenfeng Liang",
+          "Wangding Zeng"
+        ],
+        "citation": "Jingyang Yuan et al.. Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention. ACL 2025 (Best Paper). arXiv:2502.11089v2.",
+        "arxiv_id": "2502.11089",
+        "arxiv_versioned_id": "2502.11089v2",
+        "published_date": "2025-02-16",
+        "primary_category": "cs.CL",
+        "urls": {
+          "award": "https://2025.aclweb.org/program/awards/",
+          "arxiv_abs": "https://arxiv.org/abs/2502.11089",
+          "arxiv_pdf": "https://arxiv.org/pdf/2502.11089",
+          "arxiv_source": "https://arxiv.org/e-print/2502.11089",
+          "anthology_url": "https://aclanthology.org/2025.acl-long.1126/"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 1,
+          "body_font_pt": 11.0,
+          "text_width_pt": 455.7,
+          "column_width_pt": 455.7,
+          "pages": 25
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 7,
+          "graphic_figures_total": 7,
+          "graphic_figures_main": 7,
+          "graphic_figures_appendix": 0,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 1,
+          "single_column_float_count": 6,
+          "figure_star_share": 0.143
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "single_column_partial": 5,
+              "double_column_full": 1,
+              "single_column_full": 1
+            },
+            "double_column_float_count": 1,
+            "single_column_float_count": 6,
+            "figure_star_share": 0.143
+          },
+          "width": {
+            "median_occupied_width_fraction": 0.7
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.01,
+              "top": 0.0,
+              "right": 0.01,
+              "bottom": 0.0
+            },
+            "median_content_area_fraction": 0.97
+          },
+          "panels": {
+            "panel_class_counts": {
+              "single_panel": 6,
+              "minipage_multi": 1
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 6.6,
+            "median_effective_font_p10_pt": 6.34,
+            "median_effective_font_min_pt": 6.34,
+            "median_ocr_printed_line_height_pt": null,
+            "body_font_pt": 11.0,
+            "figure_to_body_font_ratio": 0.6
+          },
+          "words": {
+            "median_caption_words": 27.0,
+            "median_in_figure_words": 36.0,
+            "median_in_figure_words_vector": 36.0,
+            "median_in_figure_words_ocr": null
+          },
+          "palette": {
+            "class": "tab10_like_blue_orange_green",
+            "top_hex": [
+              "#1f77b4",
+              "#27a700",
+              "#11d7a3",
+              "#fa7f6f",
+              "#ff7f0e"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#1f77b4",
+                "weight_share": 0.207,
+                "sat": 0.828
+              },
+              {
+                "hex": "#27a700",
+                "weight_share": 0.152,
+                "sat": 1.0
+              },
+              {
+                "hex": "#11d7a3",
+                "weight_share": 0.135,
+                "sat": 0.921
+              },
+              {
+                "hex": "#fa7f6f",
+                "weight_share": 0.1,
+                "sat": 0.556
+              },
+              {
+                "hex": "#4a90e2",
+                "weight_share": 0.1,
+                "sat": 0.673
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "vector": 4,
+              "mixed": 3
+            },
+            "format_counts": {
+              "pdf": 8
+            },
+            "vector_share_of_main_figures": 0.571,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure",
+              "float_span": "single_column_partial",
+              "panel_class": "single_panel",
+              "medium": "vector",
+              "caption_excerpt": "Comparison of performance and efficiency between Full Attention model and our Left Despite being sparse surpasses Full Attention baseline on",
+              "caption_words": 51,
+              "in_figure_words": 34,
+              "words_source": "vector",
+              "effective_font_median_pt": 8.06,
+              "effective_font_p10_pt": 8.06,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 3,
+                "level": "self_contained",
+                "without_caption": "Two titled panels (Performance on Benchmarks, Speed on Stages) carry category names, scores, Full Attention/NSA legends and 11.6x/9.0x/6.0x annotations.",
+                "needs_caption_for": "Model sizes and measurement protocol behind the speedups.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "mixed",
+              "caption_excerpt": "Overview of s architecture Left The framework processes input sequences through three parallel attention branches For a given query precedin",
+              "caption_words": 73,
+              "in_figure_words": 45,
+              "words_source": "vector",
+              "effective_font_median_pt": 4.02,
+              "effective_font_p10_pt": 3.58,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Compressed/selected/sliding branch diagram names the attention branches, masks and selection blocks.",
+                "needs_caption_for": "The text explains the green/white mask-coding legend and coarse/local branch roles.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2502.16173",
+        "title": "Mapping 1,000+ Language Models via the Log-Likelihood Vector",
+        "venue": "ACL 2025",
+        "venue_key": "ACL2025",
+        "award": "Outstanding Paper",
+        "authors": [
+          "Momose Oyama",
+          "Hiroaki Yamagiwa",
+          "Yusuke Takase",
+          "Hidetoshi Shimodaira"
+        ],
+        "citation": "Momose Oyama et al.. Mapping 1,000+ Language Models via the Log-Likelihood Vector. ACL 2025 (Outstanding Paper). arXiv:2502.16173v2.",
+        "arxiv_id": "2502.16173",
+        "arxiv_versioned_id": "2502.16173v2",
+        "published_date": "2025-02-22",
+        "primary_category": "cs.CL",
+        "urls": {
+          "award": "https://2025.aclweb.org/program/awards/",
+          "arxiv_abs": "https://arxiv.org/abs/2502.16173",
+          "arxiv_pdf": "https://arxiv.org/pdf/2502.16173",
+          "arxiv_source": "https://arxiv.org/e-print/2502.16173",
+          "anthology_url": "https://aclanthology.org/2025.acl-long.1584/"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 2,
+          "body_font_pt": 11.0,
+          "text_width_pt": 455.7,
+          "column_width_pt": 220.6,
+          "pages": 56
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 20,
+          "graphic_figures_total": 20,
+          "graphic_figures_main": 10,
+          "graphic_figures_appendix": 10,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 2,
+          "single_column_float_count": 8,
+          "figure_star_share": 0.2
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "single_column_full": 7,
+              "double_column_full": 2,
+              "single_column_partial": 1
+            },
+            "double_column_float_count": 2,
+            "single_column_float_count": 8,
+            "figure_star_share": 0.2
+          },
+          "width": {
+            "median_occupied_width_fraction": 1.0
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.0,
+              "top": 0.0,
+              "right": 0.01,
+              "bottom": 0.0
+            },
+            "median_content_area_fraction": 0.99
+          },
+          "panels": {
+            "panel_class_counts": {
+              "single_panel": 10
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 5.62,
+            "median_effective_font_p10_pt": 4.37,
+            "median_effective_font_min_pt": 3.91,
+            "median_ocr_printed_line_height_pt": null,
+            "body_font_pt": 11.0,
+            "figure_to_body_font_ratio": 0.51
+          },
+          "words": {
+            "median_caption_words": 35.5,
+            "median_in_figure_words": 46.0,
+            "median_in_figure_words_vector": 46.0,
+            "median_in_figure_words_ocr": null
+          },
+          "palette": {
+            "class": "dense_categorical_tab10",
+            "top_hex": [
+              "#ff7f0e",
+              "#1f77b4",
+              "#d62728",
+              "#b72300",
+              "#8c3173"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#ff7f0e",
+                "weight_share": 0.069,
+                "sat": 0.945
+              },
+              {
+                "hex": "#1f77b4",
+                "weight_share": 0.065,
+                "sat": 0.828
+              },
+              {
+                "hex": "#d62728",
+                "weight_share": 0.064,
+                "sat": 0.818
+              },
+              {
+                "hex": "#fce9ec",
+                "weight_share": 0.058,
+                "sat": 0.075
+              },
+              {
+                "hex": "#c3e0ff",
+                "weight_share": 0.056,
+                "sat": 0.235
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "vector": 6,
+              "raster": 2,
+              "mixed": 2
+            },
+            "format_counts": {
+              "pdf": 10
+            },
+            "vector_share_of_main_figures": 0.6,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "single_panel",
+              "medium": "vector",
+              "caption_excerpt": "Map of language models Their log-likelihood vectors are visualized using t-SNE Top Colors indicate model types Bottom Colors indicate the mo",
+              "caption_words": 43,
+              "in_figure_words": 79,
+              "words_source": "vector",
+              "effective_font_median_pt": 6.81,
+              "effective_font_p10_pt": 5.53,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "t-SNE map carries a model-type legend and embedded model names, but the two-panel colour encoding is not self-explanatory.",
+                "needs_caption_for": "What top and bottom panels encode (model type vs primary text category).",
+                "basis": "vector text + source layout",
+                "confidence": "medium"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "Text embeddings for texts in dataset computed via simcse-roberta-large and visualized with t-SNE Colors indicate text categories",
+              "caption_words": 17,
+              "in_figure_words": 47,
+              "words_source": "vector",
+              "effective_font_median_pt": 6.13,
+              "effective_font_p10_pt": 6.13,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "t-SNE text-embedding scatter has a title and Text Category legend with 17 named categories.",
+                "needs_caption_for": "The text dataset and embedding model details.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2412.09871",
+        "title": "Byte Latent Transformer: Patches Scale Better Than Tokens",
+        "venue": "ACL 2025",
+        "venue_key": "ACL2025",
+        "award": "Outstanding Paper",
+        "authors": [
+          "Artidoro Pagnoni",
+          "Ram Pasunuru",
+          "Pedro Rodriguez",
+          "John Nguyen",
+          "Benjamin Muller",
+          "Margaret Li",
+          "Chunting Zhou",
+          "Lili Yu",
+          "Jason Weston",
+          "Luke Zettlemoyer",
+          "Gargi Ghosh",
+          "Mike Lewis",
+          "Ari Holtzman",
+          "Srinivasan Iyer"
+        ],
+        "citation": "Artidoro Pagnoni et al.. Byte Latent Transformer: Patches Scale Better Than Tokens. ACL 2025 (Outstanding Paper). arXiv:2412.09871v1.",
+        "arxiv_id": "2412.09871",
+        "arxiv_versioned_id": "2412.09871v1",
+        "published_date": "2024-12-13",
+        "primary_category": "cs.CL",
+        "urls": {
+          "award": "https://2025.aclweb.org/program/awards/",
+          "arxiv_abs": "https://arxiv.org/abs/2412.09871",
+          "arxiv_pdf": "https://arxiv.org/pdf/2412.09871",
+          "arxiv_source": "https://arxiv.org/e-print/2412.09871",
+          "anthology_url": "https://aclanthology.org/2025.acl-long.453/"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 1,
+          "body_font_pt": 9.9,
+          "text_width_pt": 471.8,
+          "column_width_pt": 471.8,
+          "pages": 27
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 9,
+          "graphic_figures_total": 8,
+          "graphic_figures_main": 8,
+          "graphic_figures_appendix": 0,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 0,
+          "single_column_float_count": 8,
+          "figure_star_share": 0.0
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "single_column_full": 7,
+              "single_column_partial": 1
+            },
+            "double_column_float_count": 0,
+            "single_column_float_count": 8,
+            "figure_star_share": 0.0
+          },
+          "width": {
+            "median_occupied_width_fraction": 1.0
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.0,
+              "top": 0.0,
+              "right": 0.01,
+              "bottom": 0.0
+            },
+            "median_content_area_fraction": 0.99
+          },
+          "panels": {
+            "panel_class_counts": {
+              "minipage_multi": 1,
+              "single_panel": 5,
+              "precomposed_multi_panel": 1,
+              "subfigure_multi": 1
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 6.04,
+            "median_effective_font_p10_pt": 5.78,
+            "median_effective_font_min_pt": 4.38,
+            "median_ocr_printed_line_height_pt": 4.17,
+            "body_font_pt": 9.9,
+            "figure_to_body_font_ratio": 0.61
+          },
+          "words": {
+            "median_caption_words": 73.0,
+            "median_in_figure_words": 76.5,
+            "median_in_figure_words_vector": 71.5,
+            "median_in_figure_words_ocr": 127.0
+          },
+          "palette": {
+            "class": "pastel_fill_with_warm_categorical",
+            "top_hex": [
+              "#fff2cc",
+              "#ff0000",
+              "#ff5733",
+              "#d9d2e9",
+              "#1f77b4"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#fff2cc",
+                "weight_share": 0.184,
+                "sat": 0.2
+              },
+              {
+                "hex": "#ff0000",
+                "weight_share": 0.15,
+                "sat": 1.0
+              },
+              {
+                "hex": "#ff5733",
+                "weight_share": 0.144,
+                "sat": 0.8
+              },
+              {
+                "hex": "#d9d2e9",
+                "weight_share": 0.143,
+                "sat": 0.099
+              },
+              {
+                "hex": "#1f77b4",
+                "weight_share": 0.111,
+                "sat": 0.828
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "vector": 6,
+              "raster": 2
+            },
+            "format_counts": {
+              "pdf": 8,
+              "png": 2
+            },
+            "vector_share_of_main_figures": 0.75,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "minipage_multi",
+              "medium": "vector",
+              "caption_excerpt": "Scaling trends for fixed inference models fully trained with varying training budgets In token-based models a fixed inference budget determi",
+              "caption_words": 87,
+              "in_figure_words": 85,
+              "words_source": "vector",
+              "effective_font_median_pt": 5.42,
+              "effective_font_p10_pt": 5.42,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Two scatter panels carry axis labels, BPB vs Training Bytes titles and BLT/LLaMA legend entries.",
+                "needs_caption_for": "Fixed-inference-budget framing and what the patch-size models are.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "single_panel",
+              "medium": "vector",
+              "caption_excerpt": "comprises three modules a lightweight Local Encoder that encodes input bytes into patch representations a computationally expensive Latent T",
+              "caption_words": 68,
+              "in_figure_words": 72,
+              "words_source": "vector",
+              "effective_font_median_pt": 9.26,
+              "effective_font_p10_pt": 6.18,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Architecture diagram labels Local Encoder, Latent Transformer, Local Decoder and numbered next-byte prediction steps.",
+                "needs_caption_for": "The three modules role names and byte-gram embeddings.",
+                "basis": "vector text + source layout",
+                "confidence": "medium"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2402.17721",
+        "title": "Prototyping with Prompts: Emerging Approaches and Challenges in Generative AI Design for Collaborative Software Teams",
+        "venue": "CHI 2025",
+        "venue_key": "CHI2025",
+        "award": "Best Paper Award",
+        "authors": [
+          "Hari Subramonyam",
+          "Divy Thakkar",
+          "Andrew Ku",
+          "J\u00fcrgen Dieber",
+          "Anoop Sinha"
+        ],
+        "citation": "Hari Subramonyam et al.. Prototyping with Prompts: Emerging Approaches and Challenges in Generative AI Design for Collaborative Software Teams. CHI 2025 (Best Paper Award). arXiv:2402.17721v2.",
+        "arxiv_id": "2402.17721",
+        "arxiv_versioned_id": "2402.17721v2",
+        "published_date": "2024-02-27",
+        "primary_category": "cs.HC",
+        "urls": {
+          "award": "https://chi2025.acm.org/best-paper-and-honorable-mention-awards-at-chi-2025/",
+          "arxiv_abs": "https://arxiv.org/abs/2402.17721",
+          "arxiv_pdf": "https://arxiv.org/pdf/2402.17721",
+          "arxiv_source": "https://arxiv.org/e-print/2402.17721",
+          "doi_url": "https://dl.acm.org/doi/10.1145/3706598.3713166"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 2,
+          "body_font_pt": 8.9,
+          "text_width_pt": 505.9,
+          "column_width_pt": 241.9,
+          "pages": 22
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 10,
+          "graphic_figures_total": 10,
+          "graphic_figures_main": 4,
+          "graphic_figures_appendix": 6,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 4,
+          "single_column_float_count": 0,
+          "figure_star_share": 1.0
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "double_column_full": 4
+            },
+            "double_column_float_count": 4,
+            "single_column_float_count": 0,
+            "figure_star_share": 1.0
+          },
+          "width": {
+            "median_occupied_width_fraction": 0.95
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.0,
+              "top": 0.01,
+              "right": 0.01,
+              "bottom": 0.01
+            },
+            "median_content_area_fraction": 0.96
+          },
+          "panels": {
+            "panel_class_counts": {
+              "single_panel": 4
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 9.5,
+            "median_effective_font_p10_pt": 8.14,
+            "median_effective_font_min_pt": 8.14,
+            "median_ocr_printed_line_height_pt": 4.42,
+            "body_font_pt": 8.9,
+            "figure_to_body_font_ratio": 1.07
+          },
+          "words": {
+            "median_caption_words": 33.0,
+            "median_in_figure_words": 51.5,
+            "median_in_figure_words_vector": 6.5,
+            "median_in_figure_words_ocr": 111.5
+          },
+          "palette": {
+            "class": "sage_green_on_slate",
+            "top_hex": [
+              "#3a4e48",
+              "#cce8d7",
+              "#5ab790",
+              "#a9c5b4"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#3a4e48",
+                "weight_share": 0.531,
+                "sat": 0.256
+              },
+              {
+                "hex": "#cce8d7",
+                "weight_share": 0.287,
+                "sat": 0.121
+              },
+              {
+                "hex": "#5ab790",
+                "weight_share": 0.136,
+                "sat": 0.508
+              },
+              {
+                "hex": "#a9c5b4",
+                "weight_share": 0.046,
+                "sat": 0.142
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "raster": 4
+            },
+            "format_counts": {
+              "png": 2,
+              "pdf": 2
+            },
+            "vector_share_of_main_figures": 0.0,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "Change in Collaborative Prototyping Process with Generative AI Before Expertise UX PM SWE was siloed for application design decisions simula",
+              "caption_words": 90,
+              "in_figure_words": 90,
+              "words_source": "ocr",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": 4.35,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Before/After process diagram names roles and workflow activities so the shift from siloed UX/PM/Eng work is visible.",
+                "needs_caption_for": "The study setting (collaborative prototyping with generative AI) and that labels summarise interviews.",
+                "basis": "OCR text + source layout",
+                "confidence": "medium"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "AI Studio provides text output only it does not generate user interface screens or source code However it includes a Get Code'' feature whic",
+              "caption_words": 58,
+              "in_figure_words": 133,
+              "words_source": "ocr",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": 4.49,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "A product screenshot shows prompt controls (Get Code, System Instructions, Run settings).",
+                "needs_caption_for": "The study point that the tool returns text only and not UI screens or source code.",
+                "basis": "OCR text + source layout",
+                "confidence": "medium"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2404.15150",
+        "title": "Lost in Magnitudes: Exploring Visualization Designs for Large Value Ranges",
+        "venue": "CHI 2025",
+        "venue_key": "CHI2025",
+        "award": "Best Paper Award",
+        "authors": [
+          "Katerina Batziakoudi",
+          "Florent Cabric",
+          "St\u00e9phanie Rey",
+          "Jean-Daniel Fekete"
+        ],
+        "citation": "Katerina Batziakoudi et al.. Lost in Magnitudes: Exploring Visualization Designs for Large Value Ranges. CHI 2025 (Best Paper Award). arXiv:2404.15150v2.",
+        "arxiv_id": "2404.15150",
+        "arxiv_versioned_id": "2404.15150v2",
+        "published_date": "2024-04-23",
+        "primary_category": "cs.HC",
+        "urls": {
+          "award": "https://chi2025.acm.org/best-paper-and-honorable-mention-awards-at-chi-2025/",
+          "arxiv_abs": "https://arxiv.org/abs/2404.15150",
+          "arxiv_pdf": "https://arxiv.org/pdf/2404.15150",
+          "arxiv_source": "https://arxiv.org/e-print/2404.15150",
+          "doi_url": "https://dl.acm.org/doi/10.1145/3706598.3713487"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 2,
+          "body_font_pt": 8.9,
+          "text_width_pt": 506.2,
+          "column_width_pt": 242.0,
+          "pages": 18
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 11,
+          "graphic_figures_total": 11,
+          "graphic_figures_main": 11,
+          "graphic_figures_appendix": 0,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 9,
+          "single_column_float_count": 2,
+          "figure_star_share": 0.818
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "single_column_full": 1,
+              "double_column_full": 7,
+              "single_column_partial": 1,
+              "double_column_inset": 2
+            },
+            "double_column_float_count": 9,
+            "single_column_float_count": 2,
+            "figure_star_share": 0.818
+          },
+          "width": {
+            "median_occupied_width_fraction": 0.9
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.02,
+              "top": 0.0,
+              "right": 0.02,
+              "bottom": 0.01
+            },
+            "median_content_area_fraction": 0.94
+          },
+          "panels": {
+            "panel_class_counts": {
+              "multi_asset_composite": 2,
+              "single_panel": 8,
+              "subfigure_multi": 1
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": 3.65,
+            "median_effective_font_p10_pt": 2.73,
+            "median_effective_font_min_pt": 2.61,
+            "median_ocr_printed_line_height_pt": null,
+            "body_font_pt": 8.9,
+            "figure_to_body_font_ratio": 0.41
+          },
+          "words": {
+            "median_caption_words": 35.0,
+            "median_in_figure_words": 78.0,
+            "median_in_figure_words_vector": 78.0,
+            "median_in_figure_words_ocr": null
+          },
+          "palette": {
+            "class": "navy_indigo_with_coral_blue_yellow",
+            "top_hex": [
+              "#1c1e53",
+              "#bdaea7",
+              "#ef476f",
+              "#118ab2",
+              "#f1e065"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#1c1e53",
+                "weight_share": 0.289,
+                "sat": 0.663
+              },
+              {
+                "hex": "#323464",
+                "weight_share": 0.201,
+                "sat": 0.5
+              },
+              {
+                "hex": "#bdaea7",
+                "weight_share": 0.181,
+                "sat": 0.116
+              },
+              {
+                "hex": "#ef476f",
+                "weight_share": 0.048,
+                "sat": 0.703
+              },
+              {
+                "hex": "#118ab2",
+                "weight_share": 0.045,
+                "sat": 0.904
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "vector": 9,
+              "mixed": 1,
+              "raster": 1
+            },
+            "format_counts": {
+              "pdf": 16
+            },
+            "vector_share_of_main_figures": 0.818,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure",
+              "float_span": "single_column_full",
+              "panel_class": "multi_asset_composite",
+              "medium": "vector",
+              "caption_excerpt": "Linear bar chart left and logarithmic bar chart right illustrating a sample of the French government's budget allocations showcasing order-o",
+              "caption_words": 21,
+              "in_figure_words": 46,
+              "words_source": "vector",
+              "effective_font_median_pt": 3.79,
+              "effective_font_p10_pt": 3.79,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "Two bar charts show numeric axes and category letters A-E.",
+                "needs_caption_for": "That the comparison is linear vs logarithmic and illustrates order-of-magnitude differences.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "mixed",
+              "caption_excerpt": "Mantissa-exponent visualizations fig SSB Scale-Stacked Bar Charts fig WSB Width-Scale Bar Charts fig OMM Order of Magnitude Markers fig OML ",
+              "caption_words": 34,
+              "in_figure_words": 110,
+              "words_source": "vector",
+              "effective_font_median_pt": 3.08,
+              "effective_font_p10_pt": 2.07,
+              "ocr_printed_line_height_pt": null,
+              "comprehension": {
+                "score": 1,
+                "level": "caption_dependent",
+                "without_caption": "Five-panel mantissa/exponent chart uses abbreviations SSB, WSB, OMM, OML, OMH and numeric examples.",
+                "needs_caption_for": "Expansion of technique abbreviations and what the panels compare.",
+                "basis": "vector text + source layout",
+                "confidence": "high"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "2409.08895",
+        "title": "Synthetic Human Memories: AI-Edited Images and Videos Can Implant False Memories and Distort Recollection",
+        "venue": "CHI 2025",
+        "venue_key": "CHI2025",
+        "award": "Best Paper Award",
+        "authors": [
+          "Pat Pataranutaporn",
+          "Chayapatr Archiwaranguprok",
+          "Samantha W. T. Chan",
+          "Elizabeth Loftus",
+          "Pattie Maes"
+        ],
+        "citation": "Pat Pataranutaporn et al.. Synthetic Human Memories: AI-Edited Images and Videos Can Implant False Memories and Distort Recollection. CHI 2025 (Best Paper Award). arXiv:2409.08895v1.",
+        "arxiv_id": "2409.08895",
+        "arxiv_versioned_id": "2409.08895v1",
+        "published_date": "2024-09-13",
+        "primary_category": "cs.HC",
+        "urls": {
+          "award": "https://chi2025.acm.org/best-paper-and-honorable-mention-awards-at-chi-2025/",
+          "arxiv_abs": "https://arxiv.org/abs/2409.08895",
+          "arxiv_pdf": "https://arxiv.org/pdf/2409.08895",
+          "arxiv_source": "https://arxiv.org/e-print/2409.08895",
+          "doi_url": "https://dl.acm.org/doi/10.1145/3706598.3713697"
+        },
+        "layout": {
+          "measured_from": "arXiv PDF",
+          "columns": 2,
+          "body_font_pt": 8.9,
+          "text_width_pt": 506.2,
+          "column_width_pt": 242.0,
+          "pages": 22
+        },
+        "figure_counts": {
+          "figure_floats_active_total": 10,
+          "graphic_figures_total": 10,
+          "graphic_figures_main": 10,
+          "graphic_figures_appendix": 0,
+          "text_prompt_boxes": 0,
+          "double_column_float_count": 8,
+          "single_column_float_count": 2,
+          "figure_star_share": 0.8
+        },
+        "figure_style": {
+          "columns": {
+            "float_span_counts": {
+              "double_column_full": 8,
+              "single_column_full": 2
+            },
+            "double_column_float_count": 8,
+            "single_column_float_count": 2,
+            "figure_star_share": 0.8
+          },
+          "width": {
+            "median_occupied_width_fraction": 1.0
+          },
+          "margins": {
+            "median_margins": {
+              "left": 0.01,
+              "top": 0.01,
+              "right": 0.0,
+              "bottom": 0.01
+            },
+            "median_content_area_fraction": 0.97
+          },
+          "panels": {
+            "panel_class_counts": {
+              "single_panel": 10
+            }
+          },
+          "typography": {
+            "median_effective_font_median_pt": null,
+            "median_effective_font_p10_pt": null,
+            "median_effective_font_min_pt": null,
+            "median_ocr_printed_line_height_pt": 3.65,
+            "body_font_pt": 8.9,
+            "figure_to_body_font_ratio": null
+          },
+          "words": {
+            "median_caption_words": 44.0,
+            "median_in_figure_words": 58.0,
+            "median_in_figure_words_vector": null,
+            "median_in_figure_words_ocr": 58.0
+          },
+          "palette": {
+            "class": "photographic_teal_red",
+            "top_hex": [
+              "#9acbc8",
+              "#997d74",
+              "#941824",
+              "#88e3dc"
+            ],
+            "pooled_top": [
+              {
+                "hex": "#9acbc8",
+                "weight_share": 0.136,
+                "sat": 0.241
+              },
+              {
+                "hex": "#997d74",
+                "weight_share": 0.119,
+                "sat": 0.242
+              },
+              {
+                "hex": "#624e4f",
+                "weight_share": 0.115,
+                "sat": 0.204
+              },
+              {
+                "hex": "#73908e",
+                "weight_share": 0.101,
+                "sat": 0.201
+              },
+              {
+                "hex": "#941824",
+                "weight_share": 0.066,
+                "sat": 0.838
+              }
+            ]
+          },
+          "medium": {
+            "medium_counts": {
+              "raster": 10
+            },
+            "format_counts": {
+              "jpg": 4,
+              "png": 6
+            },
+            "vector_share_of_main_figures": 0.0,
+            "html_or_svg_generated_observed": false,
+            "tikz_picture_environments_in_source": 0
+          },
+          "standalone_comprehension": {
+            "hero": {
+              "role": "hero",
+              "figure_index": 1,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "The figure illustrates how AI-generated content can potentially create false memories particularly through AI-altered videos on social media",
+              "caption_words": 61,
+              "in_figure_words": 4,
+              "words_source": "ocr",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": 12.89,
+              "comprehension": {
+                "score": 0,
+                "level": "unintelligible_without_caption",
+                "without_caption": "The figure is a social-media/photo composite with almost no in-figure explanatory text (OCR: OldPhoto, AIVideo, Alivevideo).",
+                "needs_caption_for": "The false-memory phenomenon and how AI-altered video connects to it.",
+                "basis": "OCR text + source layout",
+                "confidence": "medium"
+              }
+            },
+            "result": {
+              "role": "result",
+              "figure_index": 2,
+              "env": "figure*",
+              "float_span": "double_column_full",
+              "panel_class": "single_panel",
+              "medium": "raster",
+              "caption_excerpt": "This figure illustrates the study procedure for our experiment examining how AI-generated images and videos can induce false memories Partic",
+              "caption_words": 77,
+              "in_figure_words": 41,
+              "words_source": "ocr",
+              "effective_font_median_pt": null,
+              "effective_font_p10_pt": null,
+              "ocr_printed_line_height_pt": 3.95,
+              "comprehension": {
+                "score": 2,
+                "level": "mostly_self_contained",
+                "without_caption": "Experimental flow diagram labels conditions, sample counts, memory-test and questionnaire steps.",
+                "needs_caption_for": "The exact sequence of filler task and AI-modified exposure.",
+                "basis": "OCR text + source layout",
+                "confidence": "medium"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "aggregate": {
+      "overall": {
+        "papers": 12,
+        "main_figures": 80,
+        "median_figs": 7.0,
+        "star_share": 0.78,
+        "width": 1.0,
+        "capw": 45.0,
+        "infw": 54.75,
+        "font": 6.04,
+        "font_p10": 5.46,
+        "ocr_lh": 4.01,
+        "area": 0.97,
+        "panel": {
+          "single_panel": 61,
+          "precomposed_multi_panel": 5,
+          "minipage_multi": 3,
+          "multi_asset_composite": 8,
+          "subfigure_multi": 3
+        },
+        "medium": {
+          "mixed": 13,
+          "vector": 34,
+          "raster": 33
+        },
+        "span": {
+          "single_column_full": 27,
+          "double_column_full": 42,
+          "double_column_inset": 3,
+          "single_column_partial": 8
+        }
+      },
+      "by_venue": {
+        "ICML2025": {
+          "papers": 3,
+          "main_figures": 14,
+          "median_figs": 4.0,
+          "star_share": 0.75,
+          "width": 1.0,
+          "capw": 46.0,
+          "infw": 62.0,
+          "font": 5.23,
+          "font_p10": 4.49,
+          "ocr_lh": 5.0,
+          "area": 0.92,
+          "panel": {
+            "single_panel": 10,
+            "precomposed_multi_panel": 2,
+            "minipage_multi": 1,
+            "multi_asset_composite": 1
+          },
+          "medium": {
+            "mixed": 3,
+            "vector": 3,
+            "raster": 8
+          },
+          "span": {
+            "single_column_full": 4,
+            "double_column_full": 9,
+            "double_column_inset": 1
+          }
+        },
+        "NeurIPS2025": {
+          "papers": 3,
+          "main_figures": 16,
+          "median_figs": 5.0,
+          "star_share": 1.0,
+          "width": 1.0,
+          "capw": 83.0,
+          "infw": 35.0,
+          "font": 6.44,
+          "font_p10": 5.46,
+          "ocr_lh": 1.39,
+          "area": 1.0,
+          "panel": {
+            "single_panel": 8,
+            "multi_asset_composite": 5,
+            "precomposed_multi_panel": 2,
+            "subfigure_multi": 1
+          },
+          "medium": {
+            "vector": 6,
+            "mixed": 4,
+            "raster": 6
+          },
+          "span": {
+            "double_column_full": 11,
+            "single_column_full": 5
+          }
+        },
+        "ACL2025": {
+          "papers": 3,
+          "main_figures": 25,
+          "median_figs": 8.0,
+          "star_share": 0.14,
+          "width": 1.0,
+          "capw": 35.5,
+          "infw": 46.0,
+          "font": 6.04,
+          "font_p10": 5.78,
+          "ocr_lh": 4.17,
+          "area": 0.99,
+          "panel": {
+            "single_panel": 21,
+            "minipage_multi": 2,
+            "precomposed_multi_panel": 1,
+            "subfigure_multi": 1
+          },
+          "medium": {
+            "vector": 16,
+            "mixed": 5,
+            "raster": 4
+          },
+          "span": {
+            "single_column_partial": 7,
+            "double_column_full": 3,
+            "single_column_full": 15
+          }
+        },
+        "CHI2025": {
+          "papers": 3,
+          "main_figures": 25,
+          "median_figs": 10.0,
+          "star_share": 0.82,
+          "width": 0.95,
+          "capw": 35.0,
+          "infw": 58.0,
+          "font": 6.58,
+          "font_p10": 5.44,
+          "ocr_lh": 4.04,
+          "area": 0.96,
+          "panel": {
+            "single_panel": 22,
+            "multi_asset_composite": 2,
+            "subfigure_multi": 1
+          },
+          "medium": {
+            "raster": 15,
+            "vector": 9,
+            "mixed": 1
+          },
+          "span": {
+            "double_column_full": 19,
+            "single_column_full": 3,
+            "single_column_partial": 1,
+            "double_column_inset": 2
+          }
+        }
+      },
+      "comprehension_scores": {
+        "histogram": {
+          "mostly_self_contained": 12,
+          "caption_dependent": 9,
+          "self_contained": 2,
+          "unintelligible_without_caption": 1
+        },
+        "total_scored_figures": 24,
+        "scoring_note": "Two representative figures per paper; scores are structured annotations, not a human reader study."
+      }
+    }
+  },
+  "classification_taxonomy": {
+    "float_span": {
+      "double_column_full": "figure* spanning both columns with >=85% occupied width (42/80 main-body figures)",
+      "double_column_inset": "figure* with explicit width below 85% of text width (3/80)",
+      "single_column_full": "figure filling >=85% of its column (27/80)",
+      "single_column_partial": "figure narrower than 85% of its column (8/80)"
+    },
+    "panel_class": {
+      "single_panel": "one image asset, no multi-panel labels detected",
+      "multi_asset_composite": "multiple includegraphics occurrences or stacked assets in one float",
+      "precomposed_multi_panel": "single asset containing multiple (a)/(b)/... panels",
+      "subfigure_multi": "two or more subfigure/subfloat/subcaptionbox environments",
+      "minipage_multi": "two or more minipage panels",
+      "text_prompt_box": "tcolorbox prompt float without an image asset"
+    },
+    "medium": {
+      "vector": "PDF asset with raster area fraction <0.05 and vector drawings/text",
+      "mixed": "asset mixes vector content and raster imagery (5-60% raster area or mixed formats)",
+      "raster": "raster image file or PDF with >=60% raster area",
+      "classification_note": "figure medium = vector if all assets vector, raster if all raster, else mixed"
+    },
+    "palette_class": "Descriptive label derived from chromatic colour clustering (RGB distance <35 merged); top_hex lists pooled chromatic colours, not a formal brand specification.",
+    "comprehension_levels": {
+      "unintelligible_without_caption": {
+        "score": 0,
+        "definition": "raw visual(s) with no self-describing title, labels or legend"
+      },
+      "caption_dependent": {
+        "score": 1,
+        "definition": "content visible but panel/condition mapping or takeaway requires the caption"
+      },
+      "mostly_self_contained": {
+        "score": 2,
+        "definition": "title/axes/legends/panels identify the comparison; caption supplies setup or definitions"
+      },
+      "self_contained": {
+        "score": 3,
+        "definition": "in-figure labels, axes, legends and annotations recover the main comparison/mechanism without the caption"
+      }
+    },
+    "annotation_basis": "Two representative figures per paper (first and second main-body graphic figures) were scored by the worker from extractable vector text, OCR text of raster assets, caption text and source layout. Scores are structured annotations, not a human-subject comprehension study."
+  },
+  "actionable_constraints": [
+    {
+      "id": "C1-vector-text",
+      "constraint": "Export charts and plots as vector PDF with live text labels; rasterize only photographs, UI captures or genuinely raster imagery.",
+      "evidence": "Across 80 main-body figures: 34 pure vector, 13 mixed, 33 raster. Text was machine-extractable from 58/80 figures (PDF assets, including raster-in-PDF with live labels); 22 raster-file figures needed OCR.",
+      "enforcement_hint": "Prefer the repository figure archetypes in packages/tofu-research/src/research/figures.rs (TikZ/pgfplots vector outputs) for charts; do not wrap a PNG chart in a PDF."
+    },
+    {
+      "id": "C2-printed-font-size",
+      "constraint": "Size text against the final printed width, not the asset canvas. Compute printed_width = width_fraction x column_text_width and multiply asset font sizes by printed_width/asset_page_width before judging legibility.",
+      "evidence": "Effective printed figure fonts: paper medians 6.04 pt (median), p10 5.46 pt overall; several plots fall to 2.0-4.5 pt (e.g. 2502.16173 fig 4 at 1.99 pt, 2404.15150 figs 4-7 at 2.05-3.03 pt). Raster OCR text line height median is 4.01 pt; 2510.22954 dense map text is ~1.39 pt. These are legibility failures to avoid, not targets.",
+      "enforcement_hint": "Check effective size from source width and asset page width; keep figure labels at or above the venue template smallest legible text size rather than exporting a large canvas and shrinking it."
+    },
+    {
+      "id": "C3-full-width-multipanel",
+      "constraint": "Use figure* for wide multi-panel comparisons/grids and a single-column figure for one compact panel; fill the chosen column/text width instead of leaving a narrow plot.",
+      "evidence": "Per-paper median figure* share is 0.78; 42/80 double_column_full and 27/80 single_column_full; 69/80 figures occupy at least 85% of their chosen float width. 19/80 main figures are multi-panel (precomposed 5, multi-asset 8, minipage 3, subfigure 3).",
+      "enforcement_hint": "Choose float class from panel arrangement; make occupied width explicit via width=\\textwidth/\\columnwidth or subfigure widths."
+    },
+    {
+      "id": "C4-tight-asset-margins",
+      "constraint": "Trim exported asset whitespace so the visual fills the float; keep only deliberate internal spacing between axes/panels.",
+      "evidence": "Median asset content-area fraction 0.973; overall median margins are 0.003-0.005 of page width/height (per-paper medians 0.00-0.02).",
+      "enforcement_hint": "Crop PDF/PNG bounding boxes before inclusion; do not add large blank canvas padding that shrinks content at fixed width."
+    },
+    {
+      "id": "C5-explicit-panels",
+      "constraint": "Label every multi-panel figure inside the graphic with (a)/(b)/... or short panel titles and name the condition/model in each panel.",
+      "evidence": "19/80 main figures are multi-panel; captions repeatedly spell out \"(Left)/(Middle)/(Right)\" or \"(a)/(b)\" roles, and standalone scores drop when the mapping exists only in the caption.",
+      "enforcement_hint": "Use subcaption/subfigure or panel titles; ensure each panel has a direct in-figure label."
+    },
+    {
+      "id": "C6-caption-takeaway",
+      "constraint": "Write captions that state the takeaway and setup in full sentences; keep the caption complementary to, not a substitute for, in-figure labels.",
+      "evidence": "Median caption length 45 words (ICML 46, NeurIPS 83, ACL 35.5, CHI 35); long captions up to 153 words appear on conceptual summaries, while terse captions (5-17 words) rely heavily on in-figure labels.",
+      "enforcement_hint": "Start with a takeaway sentence, then define panels/setup; keep panel identities visible in the graphic."
+    },
+    {
+      "id": "C7-deliberate-text-budget",
+      "constraint": "Budget in-figure text deliberately: concise axis/legend/condition labels and a small number of callouts; move prose and long numeric tables out of the graphic.",
+      "evidence": "Median of per-paper medians is 54.75 in-figure words (ICML 62, NeurIPS 35, ACL 46, CHI 58); the clearest figures stay compact (e.g. 26-45 words), while dense maps/taxonomies carry 180-415+ words and depend on caption/zoom.",
+      "enforcement_hint": "Prefer short condition/model labels over sentences; keep technical prose in the caption or body."
+    },
+    {
+      "id": "C8-semantic-palette",
+      "constraint": "Use a constrained, semantic palette: one accent for the proposed method/condition, neutral grays/desaturated blues for context, and consistent colour roles across panels; avoid default rainbow assignments.",
+      "evidence": "Palette clustering separates editorial muted palettes (navy/coral/blue, sage/slate, pastel blue/pink/green, peach/mauve/blue) from tab10/seaborn defaults and photographic/screenshot palettes; saturated multi-hue maps appear where categories are the data.",
+      "enforcement_hint": "Reuse a named palette preset; assign the accent to \"ours\"/key condition; check grayscale contrast."
+    },
+    {
+      "id": "C9-static-vector-not-html",
+      "constraint": "Ship figures as static vector or high-resolution raster assets, not embedded HTML/JS; if a figure is generated from HTML/CSS tooling, export a deterministic PDF or high-res image after all labels are final.",
+      "evidence": "All 12 source trees use static includegraphics assets (PDF/PNG/JPG); no TikZ picture environment or HTML/SVG figure asset appears in any sampled main-body float. 15/25 CHI main figures are raster UI/photo captures and depend on annotations.",
+      "enforcement_hint": "Keep PDF figure assets deterministic and inspectable; never paste unlabelled browser screenshots as the only explanation."
+    },
+    {
+      "id": "C10-standalone-comprehension",
+      "constraint": "Every hero/result figure must name what is plotted, the conditions/models involved, and the key comparison inside the graphic (title or axis/panel labels + legend + callout) so a reader can state the takeaway without the caption.",
+      "evidence": "Of 24 scored representative figures, in-figure labels recover the comparison in the self-contained examples (e.g. 2502.11089 Figure 1, 2505.17638 Figure 1), while caption-only mappings and unannotated photo/screenshot panels score 0-1.",
+      "enforcement_hint": "Apply a cover-the-caption check and ensure axes/legend/panel labels name conditions; include an in-figure takeaway callout for conceptual diagrams."
+    }
+  ],
+  "do_dont_recipes": [
+    {
+      "id": "R1-chart-medium",
+      "do": "Export plots as vector PDF with live text; verify text extracts from the PDF.",
+      "dont": "Export a large PNG canvas and downscale it into the column.",
+      "why": "34/80 sample figures are pure vector; 21 wholly raster figures required OCR and lose searchable labels."
+    },
+    {
+      "id": "R2-font-scaling",
+      "do": "Compute printed font size = asset font pt x (printed width / asset page width); adjust label sizes until readable at final width.",
+      "dont": "Judge legibility on the un-scaled asset or set labels to 8-10 pt on a 2000 pt canvas.",
+      "why": "Median effective printed font is 6.04 pt; several sample figures shrink to 2-5 pt and become unreadable."
+    },
+    {
+      "id": "R3-panel-layout",
+      "do": "Use figure* with labelled (a)-(d) panels for multi-panel comparisons; align axes and use equal panel widths.",
+      "dont": "Squeeze a 3-4 panel comparison into a narrow single column or rely on the caption for panel order.",
+      "why": "42/80 main floats are full double-column spans; 19/80 are multi-panel; panel labels are repeatedly needed for standalone comprehension."
+    },
+    {
+      "id": "R4-whitespace",
+      "do": "Crop asset bounding boxes tightly and fill the float width; reserve compact internal margins for tick labels.",
+      "dont": "Ship a large empty canvas that shrinks the plot or a skinny centred table/plot with wide blank sides.",
+      "why": "Sample content-area fraction median 0.97 and side margins 0.00-0.02; tight assets keep text larger at fixed width."
+    },
+    {
+      "id": "R5-caption",
+      "do": "Start with a one-sentence takeaway, then define setup/panels; keep ~25-50 words unless a conceptual summary needs more.",
+      "dont": "Use captions like \"Results.\" or dump a paragraph that repeats the body while the figure has no labels.",
+      "why": "Median caption is 45 words; long captions (up to 153) accompany conceptual summaries, short ones rely on strong in-figure labels."
+    },
+    {
+      "id": "R6-in-figure-text",
+      "do": "Name axes, conditions and model variants directly inside the figure; add at most a few concise callouts.",
+      "dont": "Place long sentences, dense numeric tables or unexplained abbreviations inside the plot.",
+      "why": "Median in-figure words are ~55; the strongest hero panels carry 26-45 labels, while 180-415+ token figures require zoom/caption."
+    },
+    {
+      "id": "R7-palette",
+      "do": "Use a semantic palette with one accent for the proposed condition and neutral context; keep colour roles consistent across panels.",
+      "dont": "Assign arbitrary tab10/rainbow colours per panel or rely on colour alone without labels/legend.",
+      "why": "Editorial muted palettes dominate conceptual figures; dense categorical maps only justify multiple hues when categories are the data."
+    },
+    {
+      "id": "R8-standalone-check",
+      "do": "Cover the caption and ask whether the figure alone names the comparison and shows the takeaway; add a title/legend/panel labels if not.",
+      "dont": "Treat the caption as the figure legend for panel identity or condition mapping.",
+      "why": "24 representative figures range 0-3 on caption-free comprehension; failures concentrate in screenshot/photo grids and caption-only panel mappings."
+    },
+    {
+      "id": "R9-raster-and-html",
+      "do": "Keep charts vector; annotate photographs/UI captures with vector arrows/labels, and if HTML/DOM figures are generated, export a deterministic PDF/high-res static asset.",
+      "dont": "Paste unlabelled browser screenshots or embed interactive HTML/JS as the only explanation.",
+      "why": "No sampled main-body figure is HTML/TikZ; CHI papers with many raster UI/photo figures rely on caption text and score lower without it."
+    },
+    {
+      "id": "R10-float-class",
+      "do": "Use single-column figure for one panel; promote to figure* when panels, legend or labels need width.",
+      "dont": "Place a wide figure in a single column and scale all text down, or use figure* for a tiny 2-panel chart with large empty sides.",
+      "why": "78% median figure* share; full-width and full-column floats dominate while only 11/80 are sub-85% partial/inset floats."
+    }
+  ],
+  "limitations": [
+    "Sample size is 12 papers (3 each from ICML 2025, NeurIPS 2025, ACL 2025 and CHI 2025 award lists), 80 main-body graphic figures and 44 additional active graphic figures in appendices/prompt boxes. It is purposive, not random or venue-probability weighted; award winners are not representative of all accepted papers.",
+    "Layout and figure metrics come from the accessible arXiv e-print LaTeX source trees and arXiv PDFs captured 2026-12-20. arXiv versions can differ in layout, column count, figure numbering and camera-ready content from official venue proceedings; column count is the measured PDF layout, not an assumption from the venue name.",
+    "All 12 arXiv e-print archives and PDFs downloaded successfully; no bulk source assets or PDFs are committed to this repository (only metrics, short citations/URLs and brief identifiers). ACL award links use the official 2025 award page and ACL Anthology; CHI award confirmation uses the CHI 2025 award program list and ACM DOI records.",
+    "Raster/photo figures have no machine-extractable text; word counts and panel labels for 23 raster assets use OCR (RapidOCR) and are approximate. OCR error may inflate/deflate word counts and miss non-Latin symbols or math. Raster-in-PDF plots with no text spans were not OCRed in this pass.",
+    "Effective font size is estimated as asset text size x (printed width / asset page width). Subfigure/minipage width contexts and height-specified assets were approximated; for raster figures the reported text height is OCR line-box height scaled to printed width, not a true font point size.",
+    "Margins/whitespace measure the content bounding box (text, drawings, images) against the asset page rectangle after ignoring full-page white backgrounds; it does not measure the final page layout whitespace around a float.",
+    "Palette clusters are derived from vector fills/strokes/text colours and raster pixel quantization; JPEG/photo colours are image content, not necessarily an author palette. Palette class labels are descriptive, not brand specifications.",
+    "Standalone-comprehension scores (0-3) are worker-coded annotations for two representative figures per paper from extracted text, OCR, captions and layout, not a human reader study. Raster captions could not always be verified visually; confidence is recorded per annotation.",
+    "The sample contains no TikZ picture environments and no HTML/SVG/JS figure assets in main-body floats; this does not prove authors did not use such tooling internally, only that shipped figures are static PDF/PNG/JPG inclusions."
+  ]
+}

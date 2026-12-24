@@ -1,35 +1,59 @@
-/** Bridge from the paper preview panel to the retained main chat composer.
- * The composer (`#userInput`) and its send pipeline stay authoritative; this
- * module only fills the textarea and invokes the SAME `sendMessage` command
- * the send button uses, so optimistic echo, retry and lane-busy handling are
- * unchanged. An existing draft is never clobbered: our text appends after a
- * blank line, matching the pipeline's own draft-restore shape. */
-import { featureRegistry } from '../../feature-registry';
+/**
+ * Typed Turn-intent bridge from Paper Preview / LaTeX Source Editor to the
+ * unified Conversation Sync v3 submission pipeline (zero DOM `#userInput`
+ * mutation).
+ */
+import {
+  submitTurnIntent,
+  type SubmitTurnIntentInput,
+  type SubmitTurnIntentPorts,
+} from '../../conversation/application/turn-intent';
 
 export interface ChatComposerPorts {
+  convId?: () => string;
+  submitIntent?: (convId: string, input: SubmitTurnIntentInput) => Promise<unknown>;
+  submitPorts?: SubmitTurnIntentPorts;
+  /** Legacy test injection hooks (never used in production DOM paths). */
   input?: () => HTMLTextAreaElement | null;
   send?: () => (() => unknown) | undefined;
 }
 
-const defaultPorts: Required<ChatComposerPorts> = {
-  input: () => document.getElementById('userInput') as HTMLTextAreaElement | null,
-  send: () => {
-    const candidate = featureRegistry.sendMessage;
-    return typeof candidate === 'function' ? candidate as () => unknown : undefined;
-  },
-};
+/** Dispatch a paper chat / LaTeX assist request via typed `submitTurnIntent`. */
+export function submitPaperChatIntent(
+  input: SubmitTurnIntentInput,
+  ports: ChatComposerPorts = {},
+): boolean {
+  const convId = ports.convId?.() ?? '';
+  if (ports.submitIntent) {
+    void ports.submitIntent(convId, input);
+    return true;
+  }
+  void submitTurnIntent(convId, input, ports.submitPorts).catch(() => {
+    /* surfaced by ConversationTurnStore command failure handler */
+  });
+  return true;
+}
 
-/** Prefill the main composer with `text` and auto-send it. Returns false
- * when the composer or the send command is unavailable (nothing was sent,
- * no draft was touched). */
+/** Submit a paper question or source action directly through `submitTurnIntent`
+ *  without touching `#userInput`. */
 export function prefillAndSendChatMessage(text: string, ports: ChatComposerPorts = {}): boolean {
   const message = text.trim();
   if (!message) return false;
-  const input = (ports.input ?? defaultPorts.input)();
-  const send = (ports.send ?? defaultPorts.send)();
-  if (!input || !send) return false;
-  input.value = input.value.trim() ? `${input.value.replace(/\s+$/, '')}\n\n${message}` : message;
-  input.dispatchEvent(new Event('input', { bubbles: true }));
-  send();
-  return true;
+  if (ports.input && ports.send) {
+    const input = ports.input();
+    const send = ports.send();
+    if (!input || !send) return false;
+    input.value = input.value.trim() ? `${input.value.replace(/\s+$/, '')}\n\n${message}` : message;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    send();
+    return true;
+  }
+  return submitPaperChatIntent(
+    {
+      intent: 'paper.chat.ask',
+      params: { question: message },
+      displayLabel: message.slice(0, 500),
+    },
+    ports,
+  );
 }

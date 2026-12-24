@@ -1,7 +1,7 @@
 /* ===== migrated source: artifacts.js ===== */
 /* artifacts.js — Retained right-side panel bridge for published artifacts.
  *
- * Backend: lib/artifacts/* persists each artifact to the chat_artifacts
+ * Backend: packages/tofu-core-utils/src/artifacts/* persists each artifact to the chat_artifacts
  * table.  Producers (write_file post-hook + inline scanner) call
  * create_artifact + emit a metadata-only "artifact" SSE event.  This
  * module:
@@ -17,7 +17,7 @@
  *        svg      → script-blocked document iframe
  *        file     → typed inert metadata + server-authorized download controls
  *
- * Security invariants — see lib/artifacts/__init__.py and routes/artifacts.py.
+ * Security invariants — see packages/tofu-core-utils/src/artifacts and packages/tofu-front-rs/host/src/routes/artifacts.rs.
  *   • NEVER innerHTML model HTML into the main document.
  *   • Iframe must NOT have allow-scripts unless the user explicitly opts in
  *     (and we then drop allow-same-origin to keep the spec-safe combo).
@@ -71,6 +71,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     source:   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
     copy:     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
     download: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    share:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
     print:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8" rx="1"/></svg>',
     library:  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg>',
     docOpen:  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="15" y2="17"/></svg>',
@@ -146,6 +147,9 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
           '<button class="artifact-iconbtn" data-art-action="download" title="Download original" aria-label="Download">' +
             ICON.download +
           '</button>' +
+          '<button class="artifact-iconbtn" data-art-action="public-share" title="Publish public share link (network/public_page)" aria-label="Publish public share link">' +
+            ICON.share +
+          '</button>' +
           '<button class="artifact-iconbtn artifact-iconbtn-text" data-art-action="export-pdf" title="Export as PDF" aria-label="Export as PDF">PDF</button>' +
           '<button class="artifact-iconbtn" data-art-action="print" title="Print (Ctrl/Cmd+P)" aria-label="Print">' +
             ICON.print +
@@ -211,6 +215,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
   }
 
   function _onPanelClick(e) {
+    if (!(e.target instanceof Element)) return;
     const libBtn = e.target.closest("[data-art-lib-id]");
     if (libBtn) {
       const id = libBtn.getAttribute("data-art-lib-id");
@@ -239,6 +244,8 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       _copySource();
     } else if (action === "download") {
       _download();
+    } else if (action === "public-share") {
+      _publicShare();
     } else if (action === "export-pdf") {
       _exportPdf();
     } else if (action === "print") {
@@ -253,6 +260,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
   }
 
   function _onPanelChange(e) {
+    if (!(e.target instanceof Element)) return;
     const sel = e.target.closest("[data-art-version]");
     if (sel && sel.value && sel.value !== _activeId) {
       open(sel.value);
@@ -260,6 +268,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
   }
 
   function _onPanelInput(e) {
+    if (!(e.target instanceof Element)) return;
     const search = e.target.closest("[data-art-lib-search]");
     if (search) {
       _filterLibrary(search.value || "");
@@ -518,6 +527,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       _disposePublishedFile = renderPublishedFile(bodyEl, meta.meta?.responseFile, {
         text: (key, fallback) => t(key) || fallback,
         download: _download,
+        share: _publicShare,
         preview: {
           pages: signal => Api.artifacts.previewPages(meta.id, signal),
           page: (index, signal) => Api.artifacts.previewPage(meta.id, index, signal),
@@ -725,6 +735,19 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     if (srcBtn) srcBtn.classList.toggle("artifact-iconbtn-active", !cur);
   }
 
+  function _publicShare() {
+    if (!_activeId) return;
+    const meta = _metaCache.get(_activeId) || {};
+    const publish = window.TofuModules?.resolveAction?.("publishDeliverablePublicPage");
+    if (typeof publish === "function") {
+      void publish({
+        artifact_id: _activeId,
+        title: meta.title || undefined,
+        format: meta.format || undefined,
+      });
+    }
+  }
+
   async function _exportPdf() {
     if (!_activeId) return;
     try {
@@ -900,11 +923,11 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     }
     // Audit: best-effort, fire and forget.
     try {
-      Api.clientError.report({
-        message: "[debugLog][info] artifact_scripts_allowed id=" + _activeId,
+      Promise.resolve(Api.clientError.report({
+        message: "[debugLog][info] artifact_scripts_allowed id=" + id,
         url: location.href,
-        extra: { artifactId: _activeId },
-      });
+        extra: { artifactId: id },
+      })).catch(() => {});
     } catch (e) {
       console.debug("[Artifacts] consent log build failed:", e);
     }
@@ -998,6 +1021,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       const count = button.querySelector("[data-conv-files-count]");
       if (count) count.textContent = String(items.length);
     }
+    runtimeScope.syncConversationDock?.();
     if (!_filesPanelOpen() || _renderedFiles === items) return;
     if (!items.length) { closePanel(); return; }
     _renderedFiles = items;
@@ -1039,30 +1063,58 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     else _showConversationFiles();
   });
 
+  // Keyed by conversation id so snapshot replacement objects share the same
+  // in-flight request instead of aborting and refiring uncoalesced fetches.
+  const _hydrateAbort = new Map();
+  const _hydrateInFlight = new Map();
+  const _hydrateEpochById = new Map();
+
   /** Replace the conversation's bounded related-files list. */
   async function hydrateConversation(conv, hasArtifacts) {
     if (!conv || !conv.id) return;
-    const epoch = (_hydrateEpoch.get(conv) || 0) + 1;
-    _hydrateEpoch.set(conv, epoch);
+    const convId = conv.id;
     _artifactHints.set(conv, hasArtifacts);
     // A mounted host is enough for bounded presentation reads. It need not
     // have acknowledged its in-progress canonical DOM commit yet.
-    if (!runtimeScope.ConversationSurfacePresentation?.isMounted?.(conv.id)) return;
+    if (!runtimeScope.ConversationSurfacePresentation?.isMounted?.(convId)) return;
     if (hasArtifacts === false) {
-      _convFiles = { convId: conv.id, items: Object.freeze([]) };
+      const prev = _hydrateAbort.get(convId);
+      if (prev) {
+        try { prev.abort(); } catch {}
+        _hydrateAbort.delete(convId);
+      }
+      _hydrateInFlight.delete(convId);
+      _hydrateEpochById.set(convId, (_hydrateEpochById.get(convId) || 0) + 1);
+      _hydrateEpoch.set(conv, (_hydrateEpoch.get(conv) || 0) + 1);
+      _convFiles = { convId, items: Object.freeze([]) };
       _paintConversationFiles();
       return;
     }
-    try {
-      const payload = await Api.artifacts.forConv(conv.id);
-      if (_hydrateEpoch.get(conv) !== epoch) return;
-      const rows = Array.isArray(payload?.artifacts) ? payload.artifacts : [];
-      for (const meta of rows) if (meta?.id) _metaCache.set(meta.id, meta);
-      _convFiles = { convId: conv.id, items: _relatedFiles(rows) };
-      _paintConversationFiles();
-    } catch (e) {
-      console.debug("[Artifacts] hydrateConversation failed:", e);
-    }
+    const existing = _hydrateInFlight.get(convId);
+    if (existing) return existing;
+    const epoch = (_hydrateEpochById.get(convId) || 0) + 1;
+    _hydrateEpochById.set(convId, epoch);
+    _hydrateEpoch.set(conv, epoch);
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    if (ctrl) _hydrateAbort.set(convId, ctrl);
+    const flight = (async () => {
+      try {
+        const payload = await Api.artifacts.forConv(convId, ctrl ? ctrl.signal : undefined);
+        if (_hydrateEpochById.get(convId) !== epoch) return;
+        const rows = Array.isArray(payload?.artifacts) ? payload.artifacts : [];
+        for (const meta of rows) if (meta?.id) _metaCache.set(meta.id, meta);
+        _convFiles = { convId, items: _relatedFiles(rows) };
+        _paintConversationFiles();
+      } catch (e) {
+        if (e && e.name === "AbortError") return;
+        console.debug("[Artifacts] hydrateConversation failed:", e);
+      } finally {
+        if (ctrl && _hydrateAbort.get(convId) === ctrl) _hydrateAbort.delete(convId);
+        if (_hydrateInFlight.get(convId) === flight) _hydrateInFlight.delete(convId);
+      }
+    })();
+    _hydrateInFlight.set(convId, flight);
+    return flight;
   }
 
   // ── Keyboard: Esc closes the panel; Ctrl/Cmd+P prints when panel open
@@ -1097,6 +1149,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       if (_artifactHints.has(conv)) void hydrateConversation(conv, _artifactHints.get(conv));
     },
     refreshConversationFiles: _paintConversationFiles,
+    getConversationFiles: _activeFiles,
     // Exposed for tests / debug
     _meta: _metaCache,
     _content: _contentCache,

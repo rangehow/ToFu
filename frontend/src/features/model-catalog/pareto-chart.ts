@@ -23,6 +23,8 @@ export interface ParetoPoint {
   brand: string;
   rawCost: number;
   quality: number;
+  /** Reasoning effort of one AA depth-variant point, when named. */
+  effort?: string | null;
   onFrontier: boolean;
 }
 
@@ -83,9 +85,23 @@ function modelRawCost(
   model: ModelCatalogRow,
   toUsd: (value: number, currency: string) => number,
 ): number | null {
-  const blended = blendedModelCost(model.pricing);
+  // The chart is Artificial Analysis' own cost × index view; when AA
+  // publishes official pricing for its matched row, prefer that price book
+  // (it includes the cache-hit rate AA's 7:2:1 blend uses) and fall back to
+  // the catalog's maintained official list price.
+  const aaPricing = model.aa?.pricing;
+  const pricing = aaPricing && aaPricing.input != null && aaPricing.output != null
+    ? {
+      input: aaPricing.input,
+      output: aaPricing.output,
+      cache_read: aaPricing.cache_read,
+      currency: 'USD',
+      unit: 'per_million_tokens',
+    }
+    : model.pricing;
+  const blended = blendedModelCost(pricing);
   if (blended === null) return null;
-  const currency = String(model.pricing?.currency || 'USD').toUpperCase();
+  const currency = String(pricing?.currency || 'USD').toUpperCase();
   const rawCost = toUsd(blended, currency);
   return Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : null;
 }
@@ -93,7 +109,7 @@ function modelRawCost(
 interface PlotCandidate {
   model: ModelCatalogRow;
   vendorLabel: string;
-  intelligence: number;
+  intelligence: number | null;
   rawCost: number | null;
 }
 
@@ -142,8 +158,11 @@ function collectPlotCandidates(
   for (const group of groups) {
     for (const model of group.models) {
       if (model.kind && model.kind !== 'chat') continue;
-      const intelligence = model.aa?.intelligence;
-      if (intelligence === null || intelligence === undefined) continue;
+      const intelligence = model.aa?.intelligence ?? null;
+      const variants = (model.aa?.variants ?? []).filter(
+        (variant) => variant.intelligence !== null && variant.intelligence !== undefined,
+      );
+      if (intelligence === null && variants.length === 0) continue;
       const candidate: PlotCandidate = {
         model,
         vendorLabel: group.label,
@@ -169,13 +188,47 @@ export function buildParetoPoints(
   const points: ParetoPoint[] = [];
   for (const candidate of collectPlotCandidates(groups, toUsd)) {
     if (candidate.rawCost === null) continue;
+    const modelId = `${candidate.model.creatorId}/${candidate.model.modelId}`;
+    const variants = (candidate.model.aa?.variants ?? [])
+      .filter((variant) => variant.intelligence !== null && variant.intelligence !== undefined);
+    if (variants.length > 1) {
+      for (const variant of variants) {
+        points.push({
+          modelId,
+          label: variant.aa_name || candidate.model.displayName,
+          vendorLabel: candidate.vendorLabel,
+          brand: candidate.model.brand,
+          rawCost: candidate.rawCost,
+          quality: variant.intelligence as number,
+          effort: variant.effort,
+          onFrontier: false,
+        });
+      }
+      continue;
+    }
+    if (variants.length === 1 && candidate.intelligence === null) {
+      const variant = variants[0];
+      points.push({
+        modelId,
+        label: variant.aa_name || candidate.model.displayName,
+        vendorLabel: candidate.vendorLabel,
+        brand: candidate.model.brand,
+        rawCost: candidate.rawCost,
+        quality: variant.intelligence as number,
+        effort: variant.effort,
+        onFrontier: false,
+      });
+      continue;
+    }
+    if (candidate.intelligence === null) continue;
     points.push({
-      modelId: `${candidate.model.creatorId}/${candidate.model.modelId}`,
+      modelId,
       label: candidate.model.displayName,
       vendorLabel: candidate.vendorLabel,
       brand: candidate.model.brand,
       rawCost: candidate.rawCost,
       quality: candidate.intelligence,
+      effort: candidate.model.aa?.effort ?? null,
       onFrontier: false,
     });
   }
@@ -223,10 +276,18 @@ export function buildParetoExclusions(
   const excluded: ParetoExclusion[] = [];
   for (const candidate of collectPlotCandidates(groups, toUsd)) {
     if (candidate.rawCost !== null) continue;
+    const bestVariant = Math.max(
+      ...(candidate.model.aa?.variants ?? [])
+        .map((variant) => variant.intelligence)
+        .filter((value): value is number => value !== null && value !== undefined),
+      -Infinity,
+    );
+    const quality = candidate.intelligence
+      ?? (Number.isFinite(bestVariant) ? bestVariant : 0);
     excluded.push({
       modelId: `${candidate.model.creatorId}/${candidate.model.modelId}`,
       label: candidate.model.displayName,
-      quality: candidate.intelligence,
+      quality,
     });
   }
   return excluded.sort(
@@ -633,8 +694,8 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
     x: String(MARGIN.left + plotWidth / 2), y: String(height - 14),
     class: 'stg-mc-pareto-axis-label', 'text-anchor': 'middle',
   }, hasFree
-    ? '3:1 输入/输出混合成本 · USD / 1M tokens（log；左列为官方价 $0）'
-    : '3:1 输入/输出混合成本 · USD / 1M tokens（log）'));
+    ? '7:2:1 缓存/输入/输出混合价 · USD / 1M tokens（log；左列为官方价 $0）'
+    : '7:2:1 缓存/输入/输出混合价 · USD / 1M tokens（log）'));
   svg.appendChild(svgElement('text', {
     class: 'stg-mc-pareto-axis-label', 'text-anchor': 'middle',
     transform: `translate(20 ${MARGIN.top + plotHeight / 2}) rotate(-90)`,
@@ -772,7 +833,7 @@ export function openParetoDialog(
   const head = document.createElement('header');
   head.className = 'stg-mc-pareto-head';
   head.innerHTML = `<div><strong>成本 × AA Index${aaIndexVersionSuffix(options.indexVersion)}</strong>`
-    + `<span>${points.length} 个同时具备质量分和价格的模型</span></div>`;
+    + `<span>${points.length} 个同时具备质量分和价格的模型 / 思考档位</span></div>`;
   const closeButton = document.createElement('button');
   closeButton.type = 'button';
   closeButton.className = 'stg-mc-pareto-close';
@@ -786,7 +847,7 @@ export function openParetoDialog(
   body.appendChild(renderChart(points));
   const note = document.createElement('p');
   note.className = 'stg-mc-pareto-note';
-  note.textContent = '红线是 Pareto 前沿：在同等或更低成本下，没有更高质量分的模型。价格取登记的 list_pricing，缺省时回退官方定价表。';
+  note.textContent = '红线是 Pareto 前沿：在同等或更低成本下，没有更高质量分的模型。价格优先取 AA 官方定价，缺省时回退登记的 list_pricing / 官方定价表；混合价按 AA 7:2:1（缓存命中/输入/输出）。';
   const exclusions = buildParetoExclusions(groups, options);
   if (exclusions.length) {
     const names = exclusions.slice(0, 5)

@@ -10,7 +10,8 @@ import {
   type ConversationTurnViewModel,
   type TranslationActivity,
 } from '../../presentation/conversation-view-model';
-import { renderTurnFooter } from './turn-chrome';
+import { actionIcon } from './icons';
+import { effectiveTurnAction, renderTurnActions, renderTurnFooter } from './turn-chrome';
 import type { ClassicConversationRendererPorts } from './ports';
 
 const CAUSE = 'Upstream rate-limit attempt budget exhausted (8/8)';
@@ -119,5 +120,60 @@ describe('translation failure footer tag', () => {
 
   it('keeps a human input footer hidden without a translation verdict', () => {
     expect(render(footerTurn({}, { actor: 'human' }), ports('en')).hidden).toBe(true);
+  });
+});
+
+describe('turn resume vs regenerate action chrome', () => {
+  function settledTurn(resumeOptions: TurnRecord['settlement']['resumeOptions']): ConversationTurnViewModel {
+    const turn: TurnRecord = {
+      turnId: 'failed-reply',
+      presentationId: 'failed-reply',
+      conversationId: 'conv-resume-icon',
+      laneId: 'main',
+      ordinal: 1,
+      actor: 'assistant',
+      kind: 'reply',
+      runId: '',
+      status: 'failed',
+      currentAttemptId: 'att-1',
+      createdAt: 1000,
+      updatedAt: 2000,
+      projectionRevision: 2,
+      settlement: { outcome: 'failed', resumeOptions },
+      projection: { content: '', segments: [] },
+    };
+    const state = createTurnState(turn.conversationId);
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+    return selectConversationViewModel(state, {}, {}).mainLane.turns[0];
+  }
+
+  it('renders the regenerate icon when resume slot carries regenerate', () => {
+    const turn = settledTurn([{ operation: 'regenerate', anchor: { type: 'turn_start' } }]);
+    const node = document.createElement('div');
+    renderTurnActions(node, turn, ports('zh'));
+    const button = node.querySelector<HTMLButtonElement>('button[data-conversation-action="resume"]');
+    expect(button?.dataset.operation).toBe('regenerate');
+    expect(effectiveTurnAction({ action: 'resume', operation: 'regenerate' })).toBe('regenerate');
+    const renderedPaths = [...(button?.querySelectorAll('svg path') ?? [])].map(p => p.getAttribute('d'));
+    const regenPaths = [...(actionIcon(document, 'regenerate')?.querySelectorAll('path') ?? [])].map(p => p.getAttribute('d'));
+    expect(renderedPaths).toEqual(regenPaths);
+    expect(button?.getAttribute('aria-label')).toBe('Regenerate');
+  });
+
+  it('renders the resume play icon when resume slot carries continue or checkpoint_resume', () => {
+    for (const operation of ['continue', 'checkpoint_resume'] as const) {
+      const turn = settledTurn([
+        { operation, anchor: {} },
+        { operation: 'regenerate', anchor: { type: 'turn_start' } },
+      ]);
+      const node = document.createElement('div');
+      renderTurnActions(node, turn, ports('zh'));
+      const button = node.querySelector<HTMLButtonElement>('button[data-conversation-action="resume"]');
+      expect(button?.dataset.operation).toBe(operation);
+      const renderedPaths = [...(button?.querySelectorAll('svg path') ?? [])].map(p => p.getAttribute('d'));
+      const resumePaths = [...(actionIcon(document, 'resume')?.querySelectorAll('path') ?? [])].map(p => p.getAttribute('d'));
+      expect(renderedPaths).toEqual(resumePaths);
+    }
   });
 });

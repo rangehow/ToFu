@@ -19,13 +19,18 @@ tofu node --tray [--join …]                             # system tray (src/tra
 TOFU_DESKTOP_AGENT_TOKEN=… tofu node --local-server URL # packaged app's local link
 ```
 
+For a public site shared with the paired network, Unix nodes can run
+`tofu node forward https://example.com/path` and give a local HTTP client the
+loopback URL it prints. See [shared webpage reads](../../docs/modules/resource_fabric.md#shared-public-webpage-reads)
+for access and route behavior.
+
 The tray (`tofu node --tray`) lists every joined server with its link verdict
 (connected, through the browser, pending + fingerprint, revoked, unreachable,
 proxy), joins a server through a native input dialog (zenity/kdialog,
 osascript, PowerShell), leaves one, switches Computer Control and the
 write/exec/gui/egress/codex_login tiers (in place, persisted in the config's
 `computer_control` blob like the Python launcher) and opens a server's
-`#tofu-agent-relay` page. Its strings are `desktop/_tk_theme.py` STRINGS,
+`#tofu-agent-relay` page. Its strings are `desktop/_tk_theme` STRINGS,
 embedded by build.rs. Linux: StatusNotifierItem + dbusmenu over D-Bus (`ksni`,
 pure Rust); macOS/Windows: `tray-icon` (compile-checked only).
 
@@ -55,7 +60,7 @@ take over a host and twins can share one file.
   the pairing. The local link (`--local-server`) has no relay and keeps
   retrying on refusal. Home relaying is later work.
 - At-most-once side effects: non-read commands are journaled before they run
-  (`src/journal.rs`). Codex-login and egress completions retain only a
+  (`src/journal.rs`). Desktop step, Codex-login and egress completions retain only a
   `sensitive_done` tombstone, not results/errors: retries explicitly refuse
   rather than reveal the old result or silently execute again. The Python
   journal uses the same format. Legacy sensitive records are redacted on
@@ -81,9 +86,23 @@ to the Home exactly when the node's switch allows it.
 
 ## GUI
 
+`desktop_step` (`src/commands/gui/step.rs`) negotiates version 1 on each poll.
+Both the local GUI switch and an explicit Home GUI grant are required. Use
+`{"action":"observe"}` for an initial JPEG. Pass its `frame_id` with one click,
+double-click, move, drag, scroll, key combination or text entry, using coordinates
+in that JPEG. The node serializes display input across its Home links and checks
+the original pixels, display geometry and pointer against the supplied SHA-256
+fingerprint. A changed frame returns a fresh JPEG with `stale:true` and
+`applied:false` without injecting input. The corner fail-safe remains active.
+
+Successful input returns the next capture in the same reply, immediately after
+flushing events. This only confirms event delivery. An application may still
+be updating, and even a blinking caret may invalidate a frame. Observe again
+to inspect uncertain results. Never repeat input to recover a lost image.
+
 `desktop_screenshot`, `desktop_gui_action` and `desktop_clipboard`
-(`src/commands/gui.rs`) are the port of `lib/desktop_agent/_gui.py` and
-`_scaling.py`: same params and result fields, XGA downscale, pyautogui's
+(`src/commands/gui.rs`) are the port of `packages/tofu-node/src` and
+`_scaling`: same params and result fields, XGA downscale, pyautogui's
 tween, fail-safe and pause. Linux uses X11 in pure Rust (x11rb: `GetImage`,
 XTEST; Wayland only through XWayland), macOS Core Graphics, Windows GDI and
 `SendInput`; the clipboard is arboard, whose X11 owner thread serves the
@@ -97,23 +116,23 @@ key events on macOS/Windows); a Windows scroll click is one wheel notch.
 ## Egress, adapter, Codex login
 
 `egress_http`, `egress_http_stream` and `egress_cancel`
-(`src/commands/egress.rs`, `egress/wire.rs`) port `lib/desktop_agent/_egress.py`:
+(`src/commands/egress.rs`, `egress/wire.rs`) port `packages/tofu-node/src`:
 the node's own host whitelist, the loopback class limited to its adapter's
 port, body/response caps, GET/POST, proxy discovery (env, Windows registry,
 `scutil --proxy`, direct; never for loopback), frames meta → base64 body
 (64 KiB) → error and one outcome. It uses its own HTTP/1.1 client so a cancel
 aborts even a silent upstream, and never follows redirects. `adapter_*`
 (`src/commands/adapter.rs`) supervise the CLIProxyAPI sidecar like
-`_adapter.py` and resume it with an egress-enabled link. `codex_login_read`
-(`src/commands/codex_login.rs`) ports `lib/oauth/codex_local_login.py`
+`_adapter` and resume it with an egress-enabled link. `codex_login_read`
+(`src/commands/codex_login.rs`) ports `packages/tofu-oauth/src`
 (native `codex app-server` read, renewal, `CODEX_HOME` file fallback; no
 refresh token in results; one-shot, no warm app-server).
 
 ## Paper builds
 
 `paper_resolve`, `paper_build` and `paper_build_cancel`
-(`src/commands/paper.rs`, `paper/`) port `lib/desktop_agent/_paper.py` and
-the device side of `lib/paper/builds` (contract `paper_build_v1` embedded;
+(`src/commands/paper.rs`, `paper/`) port `packages/tofu-node/src` and
+the device side of `packages/tofu-paper/src/builds` (contract `paper_build_v1` embedded;
 source snapshot, toolchain probe, latexmk under the supervisor, diagnostics,
 citation audit, SyncTeX location, manifest bytes as Python's `json.dumps`).
 The engine comes from `TOFU_TEX_ROOT` or PATH. The node checks only the PDF
@@ -127,11 +146,11 @@ cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check
 cargo check --target x86_64-pc-windows-gnu && cargo check --target x86_64-apple-darwin
 ```
 
-Against the Python Home (builds the binary through `tests/support/tofu_node.py`):
-`pytest -m slow tests/desktop/test_rust_node_interop.py
-tests/desktop/test_rust_node_browser_relay.py tests/desktop/test_rust_node_tray.py
-tests/desktop/test_device_routing_faults_slow.py tests/desktop/test_rust_node_gui.py
-tests/desktop/test_rust_node_egress.py tests/desktop/test_rust_node_codex_login.py
-tests/desktop/test_rust_node_paper.py` (GUI needs Xvfb, the real-engine paper case
+Against the Python Home (builds the binary through `packages/tofu-server/tests`):
+`pytest -m slow packages/tofu-node/src
+packages/tofu-node/src packages/tofu-node/src
+packages/tofu-node/src packages/tofu-node/src
+packages/tofu-node/src packages/tofu-node/src
+packages/tofu-node/src` (GUI needs Xvfb, the real-engine paper case
 TinyTeX, the tray test dbus-daemon; each docstring says how to provision it) and `make test-chaos`
-(`tests/chaos/test_chaos_nodes.py` runs every fault for both node programs).
+(`packages/tofu-server/tests` runs every fault for both node programs).

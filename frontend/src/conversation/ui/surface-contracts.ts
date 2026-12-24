@@ -10,6 +10,7 @@ import type {
   ConversationViewModel,
   PlanDecisionViewModel,
 } from '../presentation/conversation-view-model';
+import type { FileChangesCommandRequest } from '../../api/conversation-sync.generated';
 import type { RoundOutlineTranslator } from './round-outline';
 
 export interface ConversationIntent {
@@ -20,6 +21,7 @@ export interface ConversationIntent {
   laneId?: string;
   queueId?: string;
   operation?: string;
+  fileChangesRequest?: FileChangesCommandRequest;
   beforeOrdinal?: number;
   limit?: number;
   /** Direct source for Markdown/injection images without a positional index. */
@@ -104,11 +106,13 @@ export interface ScrollAnchorPort<Snapshot = unknown> {
   readonly following?: boolean;
   capture(root: HTMLElement): Snapshot;
   restore(root: HTMLElement, snapshot: Snapshot): void;
-  followLatest?(root: HTMLElement, options?: { force?: boolean }): void;
+  followLatest?(root: HTMLElement, options?: { force?: boolean; defer?: boolean }): void;
   /** Exact navigation shares follow/layout cancellation and scoped geometry. A target narrows the
    * alignment to one block of the Turn (an ask_human question) and highlights it. */
   scrollToTurn?(root: HTMLElement, turnId: string, onScroll?: () => void, target?: RevealTarget): boolean;
   isNearBottom?(threshold?: number): boolean;
+  /** Last positive viewport height observed without forcing layout, or null when hidden/unknown. */
+  cachedClientHeight?(): number | null;
 
   suspendFollow?(): void;
   dispose?(): void;

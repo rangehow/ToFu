@@ -8,9 +8,12 @@ import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { commandCardContextHtml, commandCardDescriptionHtml, commandCardFoldChipHtml } from './command-card-chrome';
 import type { ToolCommandExecutionInteraction } from './tool-command-execution-presentation';
+import { isActiveToolStatus } from './tool-execution-groups';
+import {
+  field, stringField, boundedSliceText as boundedText,
+  type BoundedText,
+} from './tool-payload-values';
 
-type UnknownRecord = Readonly<Record<string, unknown>>;
-type BoundedText = Readonly<{ value: string; truncated: boolean }>;
 type BrowserExecutionArguments = Readonly<{
   code: BoundedText;
   description: BoundedText;
@@ -51,7 +54,6 @@ export type ToolBrowserExecutionPresentationDependencies = Readonly<{
   translate: Translator;
 }>;
 
-const EMPTY_RECORD: UnknownRecord = {};
 const EMPTY_TEXT: BoundedText = { value: '', truncated: false };
 const EMPTY_ARGUMENTS: BrowserExecutionArguments = {
   code: EMPTY_TEXT, description: EMPTY_TEXT, serializedArgumentsExceeded: false,
@@ -60,21 +62,6 @@ const CLOSED_INTERACTION: ToolCommandExecutionInteraction = {
   bodyExpanded: false, outputExpanded: false,
 };
 
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : EMPTY_RECORD;
-}
-function field(value: unknown, name: string): unknown {
-  try { return record(value)[name]; } catch { return undefined; }
-}
-function stringField(value: unknown, name: string): string {
-  const candidate = field(value, name);
-  return typeof candidate === 'string' ? candidate : '';
-}
-function boundedText(value: unknown, limit: number): BoundedText {
-  const text = typeof value === 'string' ? value : '';
-  return { value: text.slice(0, limit), truncated: text.length > limit };
-}
 function projectArguments(value: unknown): BrowserExecutionArguments {
   let candidate = value;
   if (typeof candidate === 'string') {
@@ -84,7 +71,7 @@ function projectArguments(value: unknown): BrowserExecutionArguments {
     try { candidate = JSON.parse(candidate); } catch { return EMPTY_ARGUMENTS; }
   }
   return {
-    code: boundedText(field(candidate, 'code'), CODE_UNITS),
+    code: boundedText(field(candidate, 'code') ?? field(candidate, 'expression'), CODE_UNITS),
     description: boundedText(field(candidate, 'description'), DESCRIPTION_UNITS),
     serializedArgumentsExceeded: false,
   };
@@ -117,7 +104,8 @@ export function createToolBrowserExecutionPresentation(
   ): string {
     if (stringField(round, 'toolName') !== 'browser_execute_js') return '';
     const args = projectArguments(field(round, 'toolArgs'));
-    const running = stringField(round, 'status') === 'searching';
+    const statusText = stringField(round, 'status');
+    const running = isActiveToolStatus(statusText) && statusText.toLowerCase() !== 'queued';
     const error = stringField(round, 'status') === 'error'
       || stringField(metadata, 'badge') === 'error';
     const result = running ? EMPTY_TEXT : boundedText(field(round, 'toolContent'), RESULT_UNITS);

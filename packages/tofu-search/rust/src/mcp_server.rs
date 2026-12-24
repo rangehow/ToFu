@@ -46,7 +46,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "web_search",
-            "description": "Search the web across configured engines (SearXNG, DuckDuckGo, Bing, Brave, Marginalia, BYOK/gateway APIs) in parallel, fetch and clean top pages in pure Rust, and return ranked query-focused excerpts.",
+            "description": "Search the web across configured engines (SearXNG, DuckDuckGo, Bing, Brave, Mwmbl, Marginalia, BYOK/gateway APIs) in parallel, fetch and clean top pages in pure Rust, and return ranked query-focused excerpts.",
             "annotations": read_only_annotations(),
             "inputSchema": {
                 "type": "object",
@@ -316,10 +316,10 @@ pub async fn handle_rpc_request(runtime: &SearchRuntime, req: &Value) -> Option<
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     // Notifications (no `id`) receive no response.
-    if id.is_none() || method.starts_with("notifications/") {
+    if method.starts_with("notifications/") {
         return None;
     }
-    let id_val = id.unwrap();
+    let id_val = id?;
 
     match method {
         "initialize" => {
@@ -548,5 +548,94 @@ mod tests {
         assert_eq!(lines[3]["id"], 4);
         let health_text = lines[3]["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(health_text.contains("\"runtime\":\"rust\""));
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_malformed_json_unknown_methods_tools_resources_and_ssrf_fetch() {
+        let rt = Arc::new(SearchRuntime::new(RuntimeConfig::default()).unwrap());
+        let input = [
+            "{not valid json".to_string(),
+            json!({"jsonrpc":"2.0","id":10,"method":"ping"}).to_string(),
+            json!({"jsonrpc":"2.0","id":11,"method":"resources/list"}).to_string(),
+            json!({"jsonrpc":"2.0","id":12,"method":"unknown/method"}).to_string(),
+            json!({"jsonrpc":"2.0","id":13,"method":"resources/read","params":{"uri":"health://nonexistent"}}).to_string(),
+            json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"does_not_exist","arguments":{}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"web_fetch","arguments":{"url":"http://127.0.0.1:9/secret"}}}).to_string(),
+            // Notification without id produces no response
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled"}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut output: Vec<u8> = Vec::new();
+        serve_streams(rt, BufReader::new(input.as_bytes()), &mut output)
+            .await
+            .unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 7);
+
+        // 0: JSON parse error (-32700)
+        assert_eq!(lines[0]["id"], Value::Null);
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert!(lines[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Parse error:"));
+
+        // 1: ping -> empty result object
+        assert_eq!(lines[1]["id"], 10);
+        assert_eq!(lines[1]["result"], json!({}));
+
+        // 2: resources/list advertises health://status
+        assert_eq!(lines[2]["id"], 11);
+        assert!(lines[2]["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == "health://status"));
+
+        // 3: unknown method -> -32601
+        assert_eq!(lines[3]["id"], 12);
+        assert_eq!(lines[3]["error"]["code"], -32601);
+        assert_eq!(
+            lines[3]["error"]["message"],
+            "Method not found: unknown/method"
+        );
+
+        // 4: unknown resource URI -> -32602
+        assert_eq!(lines[4]["id"], 13);
+        assert_eq!(lines[4]["error"]["code"], -32602);
+        assert_eq!(
+            lines[4]["error"]["message"],
+            "Unknown resource URI: health://nonexistent"
+        );
+
+        // 5: unknown tool returns structured MCP tool error with isError: true
+        assert_eq!(lines[5]["id"], 14);
+        assert_eq!(lines[5]["result"]["isError"], true);
+        assert_eq!(
+            lines[5]["result"]["content"][0]["text"],
+            "Unknown tool: does_not_exist"
+        );
+
+        // 6: SSRF-blocked loopback fetch under default safety config refuses read with explanatory failure note
+        assert_eq!(lines[6]["id"], 15);
+        assert_eq!(lines[6]["result"]["isError"], false);
+        let ssrf_text = lines[6]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            ssrf_text.contains("Could not read http://127.0.0.1:9/secret"),
+            "unexpected SSRF refusal text: {ssrf_text}"
+        );
+        assert!(
+            ssrf_text.to_lowercase().contains("private")
+                || ssrf_text.to_lowercase().contains("blocked")
+                || ssrf_text.to_lowercase().contains("loopback")
+                || ssrf_text.to_lowercase().contains("ssrf"),
+            "missing SSRF cause detail in refusal text: {ssrf_text}"
+        );
     }
 }

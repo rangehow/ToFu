@@ -20,6 +20,11 @@ role working set); historical receipts keep their original values. Manual compac
 reactive recovery, source preservation and complete-summary requirements remain.
 No task-age, token-spend or total-round limit is introduced.
 
+The resident restart tests for SQLite and TofuDB use a model window that
+admits the current tool definitions and forces compaction of settled history.
+A separate pair of tests covers refusal before provider dispatch when the
+tool definitions alone exceed the input ceiling.
+
 **Coordinator working-set policy (2026-11-27, owner decision; continuation fix 2026-11-30).** A
 dispatch-only Coordinator's transcript is evidence, not authority: its
 actionable state is the task board, open owner questions, pending Worker
@@ -73,7 +78,7 @@ policy.
 
 **Final-admission tier enforcement (2026-12-01).** The per-round gate runs
 before the round inbox, per-turn attachments and the final tool surface are
-injected (`_round_message_hygiene.py`), so the complete request can grow past
+injected (`_round_message_hygiene`), so the complete request can grow past
 the tier after that gate already admitted the working view. Measured evidence:
 a `gpt-6.1-terra` round with prompt 299,279, cached 3,012 (1.0%) and completion
 22,333 cost $0.7603 at the `>272K` 2x tier. `enforce_dispatch_prompt_limit` now
@@ -144,7 +149,7 @@ The previous corrections were tuned knobs that ignored the serving model: a
 round (cold for every task, so for every restart and resumed attempt), and a
 1.5x slack on a down-only provider anchor.
 
-**Decision.** `lib/token_counter/serving_units.py` measures every request in
+**Decision.** `packages/tofu-compaction/src/` estimates and budgets every request in
 the serving model's units, and every window comparison uses that measurement:
 
 - `provider_count`: the provider-reported prompt tokens of the owner's previous
@@ -167,8 +172,8 @@ reported reserve for it is added under either bound.
 
 The ratios are maintained facts in `lib/model_info/token_unit_facts.json`
 (range, samples, members, conversations and window per family), derived by
-`scripts/measure_token_units.py` from persisted rounds and validated by
-`lib/model_info/token_units.py`. There is no environment or configuration
+`scripts/` from persisted rounds and validated by
+`lib/model_info/`. There is no environment or configuration
 override; a provider count outside the range logs a request to regenerate them.
 A maximum measured from a sample bounds only the content it saw: on
 2026-11-13 per-request pairs in four conversations reached 2.22x, above the
@@ -215,17 +220,17 @@ under-counted by up to 26.7%. Persisting request ledgers so counts survive a
 restart would change the Turn projection contract; it is left until restart
 cold starts are measured to matter.
 
-Specifications: `tests/compaction/test_serving_token_units.py` (provider count
+Specifications: the owning crate's test suite (provider count
 above the ceiling compacts first, previous-round provider count, cold bound,
 model switch, compaction gate, cross-turn anchoring, full-prompt settlement,
 the 2026-11-13 resumed request switched to Claude with no count or only
-Kimi's), `tests/llm_dispatch/test_fallback_token_units.py` (the exact
+Kimi's), the owning crate's test suite (the exact
 1,075,092 pool rescue and 1,016,533 resumed request, a smaller-window
 fallback, same-model reuse),
-`tests/token_counter/test_serving_units.py` (arithmetic, retention, opaque
-reserve), `tests/token_counter/test_token_measurement_scope.py` (edits,
+the owning crate's test suite (arithmetic, retention, opaque
+reserve), the owning crate's test suite (edits,
 reconstruction and other models never reuse a count) and
-`tests/model_routing/test_token_unit_facts_generator.py`.
+the owning crate's test suite.
 
 ## Native route scope
 
@@ -249,7 +254,7 @@ was incorrectly treated as if it bounded all messages despite cache protection
 and reasoning replay.
 
 **Decision.** Both pooled and request-scoped Slots carry the smaller declared
-Model/Offering window. `lib/llm_dispatch/context_policy.py` resolves only within
+Model/Offering window. `packages/tofu-model-routing/` resolves only within
 an execution pin or explicit owner, conservatively intersecting matching route
 candidates; the selected slot remains authoritative on retry/fallback. Learned
 provider/wire shrink can reduce the declared window, never expand an Offering
@@ -282,8 +287,8 @@ preparation remains cancellation.
 already-compacted input and a second failure could mask the loop's real cause.
 **Alternatives rejected:** raising the model window or truncating original
 history hides the stale-source bug; retrying after terminal failure bypasses
-the existing recovery policy. Specs: `test_post_loop_fallback_admission.py` and
-`test_noprose_fallback_evidence.py`.
+the existing recovery policy. Specs: `test_post_loop_fallback_admission` and
+`test_noprose_fallback_evidence`.
 
 **Problem.** Folding only tool spans retained every intervening assistant row
 in a long single turn. A preservation budget therefore did not bound the
@@ -307,8 +312,8 @@ by the preservation budget's bit length and use pass-local projections; no
 worker or retained cache is added.
 **Alternatives rejected.** Repeated summary calls add latency and cost;
 post-summary head deletion loses evidence; raising admission ceilings conceals
-incorrect accounting. Specs: `test_dispatch_compaction_plan.py` and
-`test_compaction_history_wire.py`.
+incorrect accounting. Specs: `test_dispatch_compaction_plan` and
+`test_compaction_history_wire`.
 
 **Problem.** Append-only project-rule updates and consumed agent inboxes can
 accumulate inside a single Turn. Keeping every snapshot and notification in
@@ -330,7 +335,7 @@ same live-task policy used by L2 and reactive recovery.
 **Alternatives rejected.** Keeping all superseded snapshots makes the floor grow
 without bound; rewriting every round breaks cache reuse; treating agent evidence
 as human instruction creates false authority. Specs:
-`test_compaction_accumulated_context.py`, `test_context_snapshot_compaction.py`.
+`test_compaction_accumulated_context`, `test_context_snapshot_compaction`.
 
 ## Output cap versus bound reservation
 
@@ -388,7 +393,7 @@ ordinary caps as strict native reservations creates false refusals; reclamping
 native reservations violates their issued accounting ownership. Reimplementing
 the completion margin in compaction would create drifting budget authorities.
 
-Verification: `tests/compaction/test_admission_output_policy.py` exercises real
+Verification: the owning crate's test suite exercises real
 admission/body construction with controlled complete counter results, initial
 and later rounds, changing input, output floors, route/learned caps, native
 isolation and strict reservation refusal, and mandatory compaction failure.
@@ -443,7 +448,7 @@ rechecking strict model presence. Endpoint admission is unchanged. The rejected 
 happens to be visible and treating every failed main join as permission to spend.
 A request-local exact witness exclusion affects only that revision's route;
 credential-source exclusions remain separate and can cover credential aliases.
-Specs: `tests/compaction/test_global_auxiliary_candidates.py`.
+Specs: the owning crate's test suite.
 
 The auxiliary transport allowance is bounded by the existing shared output
 clamp and remaining learned context, but never below the priced summary target;
@@ -452,6 +457,9 @@ reserve the larger allowance conservatively. Legacy API compatibility preserves
 its historical default behavior.
 The existing `cached_routing_scores` authority excludes stale, ambiguous and
 unmatched score evidence, not otherwise usable routes, without fetching inline.
+Routing reads fresh exact AA Intelligence evidence from the same bounded
+24-hour `aa_index/models.json` cache that feeds the Settings projection;
+creator-mismatched, ambiguous, expired and variant-prefix rows never rank.
 Missing AA is unknown, not zero;
 zero is a valid known score. Ordinal quality/roles/auto-selectability are not
 summary-specific AA thresholds. This compression policy does not change their
@@ -492,7 +500,7 @@ Dispatch still revalidates stable identity, quote and resource policy before
 optional spending; route drift or a higher quote refuses and keeps source.
 Decision: preflight and dispatch price one pure composition of the summary
 request (`compose_summary_input` in
-`lib/tasks_pkg/compaction/_layer2/_summary_input.py`, archived prior receipt and
+`packages/tofu-compaction/`, archived prior receipt and
 evidence-ledger policy included), so an unchanged route re-quotes exactly; only
 dispatch logs that input and records the ledger on the task. Problem: an
 approximated preflight (fixed ledger reserve, no archived receipt) under-quoted
@@ -500,7 +508,7 @@ the sent request after a cold rebuild, and revalidation then refused the route
 preflight had chosen (`summary_route_revalidation_failed`). Alternatives
 rejected: a re-quote tolerance lets dispatch exceed its authorized quote; handing
 the preflight prompt to dispatch adds a second request authority across
-blocking route selection. `test_summary_routing.py` pins the equal quotes.
+blocking route selection. `test_summary_routing` pins the equal quotes.
 Capture task principal/owner/tenant, parent pins and compaction/fallback policy
 before the first discovery wait, then compare after discovery and immediately
 before and after credential materialization. Initial and replacement candidates
@@ -510,7 +518,7 @@ in canonical form: the owner read's identical compatibility stamp on an older
 task is not drift, while a changed owner or tenant still refuses. This control assumes task
 policy can change during blocking discovery/materialization; remove it only
 when those operations consume one immutable authorized invocation snapshot.
-`test_summary_credential_resilience.py` covers initial and replacement drift.
+`test_summary_credential_resilience` covers initial and replacement drift.
 Receipts optionally record bounded `summary.route.selectionBasis` (score,
 exact-match source, timestamp, ranking and eligible-route count) separately
 from price evidence. The canonical knob/qualification contract is
@@ -530,8 +538,8 @@ valid authorization is not suppressed by the old failure. No candidate, retry,
 price or time setting is added. Rejected: global slot walks, replacing issuance
 with a fresh profile revision, checking only the chosen credential or price, and
 reusing a failed request identity after its authorization changed. Specifications:
-`tests/compaction/test_issued_parent_summary_route.py` and
-`tests/compaction/test_summary_request_identity.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 **Paid APIs before owner resources (owner decision 2026-11-02).** Problem:
 subscription/local resources ranked first, so summaries spent the owner's
@@ -542,7 +550,7 @@ first (spends personal quota while organization-billed routes exist); requiring
 subscription-main paid alternates to beat the subscription model's list price
 (hands summaries back to the owner's quota whenever every organization-billed
 route is pricier); a per-owner billing-preference setting (a knob without a
-second consumer). Specs: `tests/compaction/test_auxiliary_summary_integration.py`
+second consumer). Specs: the owning crate's test suite
 (`test_paid_main_that_fits_never_borrows_owner_subscription`).
 
 **Model price fallback and no summary cost ceiling (owner decision
@@ -562,11 +570,11 @@ routes unpriced until a rate card is seeded (the subscription keeps serving whil
 settlement already uses the model price); any fixed or configurable dollar
 ceiling (wrong as context grows, and a tuning knob); paid alternates for a
 fitting main whose price stays unknown (nothing would bound them). Specs:
-`tests/compaction/test_auxiliary_summary_integration.py`
+the owning crate's test suite
 (`test_offerings_without_rate_cards_are_priced_and_billed_at_model_price`),
-`tests/compaction/test_global_auxiliary_candidates.py`
+the owning crate's test suite
 (`test_retired_cost_ceiling_never_blocks_a_long_context_paid_summary`),
-`tests/compaction/test_summary_cost_economics.py`
+the owning crate's test suite
 (`test_summary_call_without_provider_rate_card_uses_model_price`).
 
 **Limits and rejected alternatives.** AA is an accepted general-intelligence
@@ -650,8 +658,8 @@ final admission would re-raise a false availability cause); treating it as a
 permanent binding failure that refuses requalification (a login nobody chose for
 summaries then blocks every compaction); leaving it unlearned (the signed-out login
 stayed ranked first, so every later compaction and every proactive quote retried
-it). Specs: `tests/compaction/test_summary_credential_resilience.py`
-(`test_sign_in_required_*`) and `tests/compaction/test_summary_credential_health.py`.
+it). Specs: the owning crate's test suite
+(`test_sign_in_required_*`) and the owning crate's test suite.
 
 **Learned credential outages (2026-10-23).** Problem: request-local exclusions
 end with the summary, so every later compaction ranked the same broken Codex
@@ -660,7 +668,7 @@ unsent outage. Decision: dispatch's credential-outage routing learns the
 proven-unsent `SubscriptionCredentialUnavailableError` or
 `SubscriptionLoginRequiredError` as
 `credential_source_unavailable` in the owner/tenant `owner_health_registry`
-(`lib/model_routing/health.py`, `docs/modules/llm_io.md`); the summary only
+(`packages/tofu-model-routing/`, `docs/modules/llm_io.md`); the summary only
 consumes that fact. One outage is one failure: observations while the
 credential still cools (the three same-source recovery attempts, each
 re-admitting the demoted slot, or concurrent requests) neither escalate nor
@@ -710,7 +718,7 @@ re-try a dead account every cooldown and ignore an explicit re-enable); a
 per-summary 402 retry/fallback ladder (each later compaction would still pay
 one failed attempt first); reading key-stats again at mint (the same race the
 cooldown record rejects, now covered by strict dispatch admission). Spec:
-`tests/compaction/test_summary_billing_stop.py`.
+the owning crate's test suite.
 
 These controls assume host-local source availability can change after discovery;
 remove them only when the common auxiliary dispatch owner provides equivalent
@@ -718,15 +726,7 @@ whole-attempt ingress, exact-source, quote and joined-cleanup guarantees. All
 unavailable routes still preserve live/transient source and refuse overfull main
 dispatch; recovery is not permission to drop history. No live paid-model
 speed/fidelity result is implied. Specs:
-`tests/compaction/test_summary_credential_resilience.py`,
-`tests/compaction/test_summary_credential_health.py`,
-`tests/compaction/test_auxiliary_summary_integration.py`,
-`tests/compaction/test_global_auxiliary_candidates.py`,
-`tests/compaction/test_auxiliary_offering_cost.py`,
-`tests/compaction/test_summary_routing.py`,
-`tests/compaction/test_summary_completion_policy.py`,
-`tests/compaction/test_summary_billing_stop.py`,
-`tests/compaction/test_compaction_receipt_contract.py`.
+the owning crate's test suite.
 
 ## Route-budget model knowledge
 **Astra capacity and pricing (2026-09-30).** The official [Astra model specification](https://developers.openai.com/api/docs/models/gpt-6-astra)
@@ -738,7 +738,7 @@ registered Offering or learned provider ceiling still wins runtime admission;
 no existing registrations are automatically expanded. Generic model knowledge
 alone does not prove a live subscription route accepts the public API maximum.
 The economic target can request a rewrite but cannot force one. Before local
-L2, `_pressure.py` may evaluate one detached L1 candidate using the same target.
+L2, `_pressure` may evaluate one detached L1 candidate using the same target.
 It may fold a warm tool/image prefix, keeps the newest complete tool batch and
 all reasoning, and derives the hot tool budget from one quarter of the available
 target (capped by the normal 48K tool budget). Adoption requires that the complete
@@ -759,7 +759,7 @@ The dominant early break remains inherent: removing cold tool results starts at
 the first cold result, so most of a long replayed-reasoning prompt is written
 once. Avoiding that break means not compacting above the security target, which
 is the owner-signed `_SUMMARY_TRIGGER_RATIO` policy, not a layout choice.
-Specs: `tests/compaction/test_compaction_pressure_policy.py`.
+Specs: the owning crate's test suite.
 Optional adoption skips the payback test only when the warm prefix is empty.
 Problem (2026-10-22/23): warmth was judged by the previous round's cache read
 alone, so every economic Claude pass that followed a cold full write (76 of 76)
@@ -817,7 +817,7 @@ bounded to eight records. Budget audits include window source, effective window,
 economic target and safety ceiling, separating estimates from provider usage.
 
 **Legacy model-name knowledge (the remaining name-based half).**
-`lib/model_info/_context.py` still resolves windows for models no configured
+`lib/model_info/` still resolves windows for models no configured
 route declares, and the Context Health Bar reads it through
 `per_model`/`resolve_model_context_profile`. Its matching contract is now
 explicit and shared:
@@ -841,7 +841,7 @@ max-output table (`_max_output._deepseek_max_output`) rides the same parser.
 
 Known bound: `per_model` prefers this knowledge over an Offering's declared
 ceiling, so a route whose declared window differs from knowledge can still
-display the knowledge value (pinned by `test_context_profile_contract.py`,
+display the knowledge value (pinned by `test_context_profile_contract`,
 2026-09-04: a discovery claim must not shrink a verified vendor window). The
 gate and the gauge agree for every model whose declared window matches its
 line's knowledge — the failure mode this contract removes is the silent
@@ -856,10 +856,10 @@ all host limits would break the personal-computer resource budget. None fixes
 the conflicting economic and mandatory authorities, so those alternatives are
 not used.
 
-Verification: `test_route_context_budget.py`, `test_compaction_pressure_policy.py`,
-`test_prompt_admission.py`, `test_wire_input_admission.py`,
-`test_context_profile_contract.py` (line rules, separator folding, shipped
-spellings), `test_claude_line_version.py` (both generation parsers), and the
+Verification: `test_route_context_budget`, `test_compaction_pressure_policy`,
+`test_prompt_admission`, `test_wire_input_admission`,
+`test_context_profile_contract` (line rules, separator folding, shipped
+spellings), `test_claude_line_version` (both generation parsers), and the
 existing compaction invariant/pairing/recovery suites. Offline tests verify
 decisions and boundaries, not actual provider cache hit rates, TTFT, or
 task-quality gains.
@@ -914,7 +914,7 @@ preview (lossy, a second transcript authority).
 Media does not suppress the witness. Image references in the snapshot
 (`/api/images/`, `tofu-media:`, remote URLs) are resolved again at dispatch;
 captured bytes restore only when `retained_images_reproducible`
-(`lib/tasks_pkg/model_images.py`) proves each payload equals one in the fresh
+(`packages/tofu-tasks/`) proves each payload equals one in the fresh
 authoritative projection or the bytes a source recorded on the same message
 resolves to now for this owner. A deleted or replaced source refuses as
 `media_unavailable`; unprojected attachment refs and provider-native media
@@ -943,7 +943,7 @@ unconsumed observations. Replaying and summarizing the entire transcript on
 every Continue repeats expensive work; a second resume database would duplicate
 authority. Checked reuse of the existing archive avoids those changes.
 
-Verification: `tests/compaction/test_dispatch_context_recovery.py`, serving-unit
+Verification: the owning crate's test suite, serving-unit
 token/admission tests, archive receipt contracts, Continue wire-parity tests,
 and existing compaction pairing/cancellation/model-replay suites.
 
@@ -974,8 +974,8 @@ variable recovery records. A second truncation pass risks losing original
 evidence and repeating storage writes. Irreducible required metadata remains
 subject to complete-prompt admission rather than being silently discarded.
 
-Verify `tests/tools/test_final_result_budget_facts.py` and
-`tests/tools/test_final_result_budget_backends.py`: exact token boundaries,
+Verify the owning crate's test suite and
+the owning crate's test suite: exact token boundaries,
 failed file identities, original recovery/program references, persistence
 failure, real pipeline delivery and original-source readback after SQLite and
 TofuDB restart.
@@ -999,7 +999,7 @@ adding the readers to every role regardless of assembly (does not cover the
 catalog drop itself); falling back to source recovery for effectful tools
 (asking again can repeat an effect); dropping retention without a reader (a
 later round that has the reader could no longer read it). Spec:
-`tests/tools/test_partial_result_names_callable_tools.py`.
+the owning crate's test suite.
 
 **Canonical verdict handoff.** Problem: an already-budgeted envelope could
 return its earlier success view after host settlement had rejected, cancelled
@@ -1015,8 +1015,8 @@ An unchanged envelope keeps its bytes and identity without storage acquisition.
 Alternatives rejected: patching only the model message leaves replay evidence
 inconsistent; mutating the original manifest rewrites history; synthesizing an
 error code or source retry invents recovery policy. Verify
-`tests/tools/test_canonical_envelope_verdict.py` and
-`tests/tools/test_canonical_envelope_verdict_backends.py`, including failed
+the owning crate's test suite and
+the owning crate's test suite, including failed
 publication, actual dispatch/cache recovery and both storage authorities.
 
 **Problem.** A second reduction under aggregate pressure can erase a typed
@@ -1040,8 +1040,8 @@ repairing it; dropping failure identities makes unchanged failures appear
 recoverable; replaying the source can repeat effects and cannot recover historical
 evidence. Application JSON never gains authority from resembling an error record.
 
-Verify `tests/tools/test_aggregate_result_recovery.py`, the single-result typed
-error budgets, and `tests/tasks_pkg/test_gateway_failure_recovery.py`. The latter
+Verify the owning crate's test suite, the single-result typed
+error budgets, and the owning crate's test suite. The latter
 drives the real outer tool pipeline and shared root loop under aggregate pressure,
 including changed arguments, successful correction and unchanged-failure stopping.
 
@@ -1073,7 +1073,7 @@ views use 1,740–1,800 tokens, versus 45–148 for the prior notices; warm medi
 fitting is 3.4–12.7 ms and transient Python peak stays below 0.8 MB in these
 inputs. Publication counts are unchanged. These local measurements exclude
 storage latency, provider invoices and whole-task quality.
-Verify `test_aggregate_evidence_preview.py` and `test_partial_text_backends.py`
+Verify `test_aggregate_evidence_preview` and `test_partial_text_backends`
 alongside the round recovery tests: both SQLite and TofuDB preserve original
 sources, program references and owner checks after restart, and raw UTF-8
 preview plus cursor continuation reconstructs the exact original text.
@@ -1083,7 +1083,7 @@ search restored the larger layout and discarded every body despite available
 space. Decision: preview fitting uses the admitted identity layout, including
 its path/detail limits. Alternatives rejected: dropping file identities hides
 observations; expanding the budget bypasses admission. Verify
-`test_file_read_preview_layout.py` through single-result and aggregate fitting.
+`test_file_read_preview_layout` through single-result and aggregate fitting.
 
 Problem: mixed summary/item results stopped after the initial half-budget
 summary allowance, even when their small structured facts left usable space.
@@ -1094,7 +1094,7 @@ canonical sources, explicit recovery and one-shot retention keep their owners.
 Alternatives rejected: raising the cap hides unused context; reallocating items
 inside the search changes already-admitted evidence; a caller-side text filler
 would bypass shared framing and final metadata accounting. Verify
-`test_mixed_result_budget_utilization.py` across source/artifact policies,
+`test_mixed_result_budget_utilization` across source/artifact policies,
 success/error results and single/aggregate stages.
 
 In a controlled 24k round containing one typed failure and two source reads,
@@ -1127,7 +1127,7 @@ to 19.3–82.1 ms as larger views are counted; traced transient Python peaks inc
 from 0.31–1.77 MB to 0.58–3.38 MB. No extra source query or artifact publication
 occurs. An ordinary-result control is byte-identical. These are bounded local
 projection costs, not full-task latency or invoice savings. Verify
-`test_source_round_budget.py` and `test_source_round_budget_backends.py` for
+`test_source_round_budget` and `test_source_round_budget_backends` for
 policy overrides, file identities, failure/cancellation, actual parallel dispatch
 and original program-input recovery after SQLite/TofuDB restart.
 
@@ -1171,7 +1171,7 @@ batches may need to retain more distinct results once more are reduced. Each
 occurrence still prepares once; there are no source queries. This is local
 projection evidence, excluding storage latency and provider cost.
 
-Verify `test_round_evidence_allocation.py` for mixed policies, metadata floors,
+Verify `test_round_evidence_allocation` for mixed policies, metadata floors,
 atomic items, completion order and failed publication. The backend suite runs
 the real shared root loop, tool parsing and parallel pipeline with a scripted
 provider: its next round receives all four observations without corrective
@@ -1197,3 +1197,169 @@ projection. Alternatives rejected: interpreting arbitrary nested JSON as authori
 misclassifies successful documents; replacing decoded query JSON with a display
 wrapper breaks program callers. Verify artifact-failure-policy/recovery, decoded
 results, model budgets, and gateway failure recovery.
+
+## Context Cleanliness, Layer-1 Immutability, & 1M Flat-Model Unblocking (2026-12-16)
+
+**Problem.** Empirical Turn-1 cold-overhead auditing measured default coding
+Turn-1 wire overhead at **~48.8–56.3 KB (~12,200–14,300 tokens)** — ~10× higher
+than minimalist coding agents (`pi` ~1.2–1.5K tokens) — driven by five root
+causes:
+1. Unconditional injection of 60 deliverable tools (`cinema_*`, `slides_*`,
+   `paper_*`) forced `search_gateway_active = true` and pushed `search_tools`,
+   `execute` (with an eager 1,450 B JS PTC manual), plus 31 tools (21.4 KB,
+   including 3× pasted `web_search.depth` prose and duplicated `resource_brief`).
+2. Layer-1 `Role::System` embedded per-turn volatile `coordination_request_lines`
+   (`Turn {tid}`, `steer_id={sid}`), live paired-node online status, and mutable
+   `.tofu/memory/INDEX.md`, destroying cross-turn KV-cache prefix reuse (0% hit
+   rate on Router L0 / Coordinators).
+3. Layer-4 `<system_turn_context>` (`Role::User { is_meta: true }`, 3–6 KB per
+   turn, stamping a 436 B passive notice up to 5× = ~2 KB) leaked permanently
+   into `turn.ledger.append_group` because `SpanRecord` lacked `is_meta` and
+   auto-tombstoning.
+4. `run_command` head-truncated at 512 KiB (discarding tail compiler/test
+   errors), echoed `$ {command}\n`, appended noisy `[exit code: 0]` / raw JSON
+   `[outcome: {...}]`, and L1 tool-output offloading directed models to
+   `read_artifact` (absent from wire tools).
+5. `packages/tofu-core-rs/src/engine/compaction.rs` and `ledger_runtime.rs`
+   hard-clamped *every* `>272K` context window to 272K (effective ~200K safety
+   line), mis-locking flat-priced 1M models (`deepseek-v4.1-flash`, etc.).
+
+**Decision.**
+- **Explicit `ToolProfile` policy port** (`packages/tofu-core-rs/src/engine/tools/surface.rs`):
+  - `ToolProfile::MinimalCoding` (`tofu run` / headless coding default): strictly
+    4 core primitives (`read_file`, `write_file`, `edit_file`, `run_command`
+    without the 383 B `workspace_candidates` multi-node schema) = **1,689 B
+    (~422 tok)** + `659 B (~164 tok)` minimal coding prompt = **2,348 B (~587
+    tok)** total Turn-1 cold overhead.
+  - `ToolProfile::CodingWithSearch`: 6 tools (`+ glob`, `grep_search`) =
+    **2,566 B (~641 tok)** tools / **3,225 B (~806 tok)** total.
+  - `ToolProfile::Full`: stops unconditionally injecting 60 deliverable tools
+    on ordinary coding turns, defers secondary tools (`spawn_agents`,
+    `manage_agents`, `poll`, `conversations_*`, `web_search`, `web_fetch`,
+    `resource_brief`), activates `search_tools` + `execute` only when deferred/MCP
+    tools exist, discloses the JS PTC manual on demand via `search_tools`, uses
+    `BTreeMap` for deterministic wire ordering, deduplicates `web_search.depth`
+    and `resource_brief`, and reduces attended workspace Turn-1 tools from 31
+    (~21.4 KB) to 17 (**6,704 B / ~1,676 tok**).
+- **Strictly immutable Layer-1 `Role::System` & ordered-prefix `<system_turn_context>`**:
+  - Volatile `coordination_request_lines` move to Layer-4 `tail_notes`
+    (`compose_coordination_turn_note`); the note resolves the owner request
+    source in provenance order — a pending or delivered human steer on the
+    reply, an executed human Turn itself, otherwise the reply Turn's
+    `parentTurnId` (a human input Turn) — omits itself on wakes/nonhuman
+    notices, never names the assistant reply Turn as `source_turn_id`, and
+    never offers a forwarded input as a router
+    `route_to_project(source_turn_id=...)` target.
+  - Layer-1 static context is frozen once per `(owner, conversation_id,
+    profile)` in `session_layer1_prefix_v1` (removing live node online-state
+    flapping) and reused verbatim across compaction (only history spans are
+    rewritten; the stable system/tools header is preserved) and consolidated
+    into ONE canonical `Role::System` message (`consolidate_system_messages`)
+    across both ledger and non-ledger paths. The canonical snapshot key is
+    compaction-invariant; legacy `:ep{compaction_epoch}:` keys are read-only
+    fallbacks. No durable writer advances `_compactionEpoch` today (turn paths
+    only read it, always `0`), so durable snapshots are already epoch-stable;
+    the standalone `AgentRunner` ledger-generation path is the live compaction
+    trigger, and `compact_history` preserves the frozen Layer-1 snapshot while
+    explicit `/clear` `/rewind` `/tree` `/fork` resets refresh it.
+  - `<system_turn_context>` is an ordered `Role::User { is_meta: true }` prefix
+    message: inserted once before the turn's opening user message and retained
+    verbatim in durable history and `turn.ledger.append_group`, so every later
+    turn extends the exact previously sent provider prefix (cross-turn KV-cache
+    continuity). `tofu-compaction` keeps `SpanRecord.is_meta` out of term
+    indexing, passive recall, and fallback episode narrative while retaining the
+    meta span in the L0 prefix until ordinary compaction seals/archives the turn
+    group (new spans use `LineageKey::None`; legacy persisted
+    `LineageKey::TurnContext` spans and their pinned tombstones keep the
+    pre-upgrade 0-byte compiled omission; no per-turn auto-tombstoning of new
+    spans, which would rewrite a sent prefix).
+  - The 5× repeated 436 B passive disclaimer collapses to ONE outer 1-line
+    `PASSIVE_BACKGROUND_NOTICE` (162 B).
+- **Clean tool outputs, scratch `read_file` offload, parallel read-only MCP, & Gemini cache memoization**:
+  - `run_command` uses a tail-preserving `VecDeque<u8>` ring buffer (`MAX_CAPTURE_BYTES`)
+    with lazy spill-to-scratch file readable via `read_file`, drops `$ cmd` echo
+    and exit-0 footers, and emits semantic exit/timeout/guard lines instead of
+    raw JSON.
+  - L1 tool-output offloading (`ScratchArtifactOffloader` /
+    `StorageArtifactOffloader::with_scratch_dir`) spills to the session scratch
+    dir (authorized in `ProductionToolPort::read_root_for_path`) and directs the
+    model to hot `read_file`.
+  - `read_file` uses consistent 1-based line numbers + `[Showing lines X-Y of Z]`
+    footer, omits internal `call_id` from unchanged dedup receipts, and shares
+    session-scoped `read_before_edit` state across Turn 2+.
+  - `McpLiveCatalogToolPort::effect_class` honors MCP `annotations.readOnlyHint == true`
+    (fail-closed `Mutating` when absent/false) so consecutive read-only MCP calls
+    coalesce into parallel execution waves; Gemini `cachedContents` POST failures
+    are single-flight and memoized by `(endpoint, model, prefix_key)`.
+- **Exact pricing-cliff resolution in Rust**:
+  - `tofu_core_utils::pricing::first_pricing_increase_boundary(model_id, provider_id)`
+    drives `AdmissionBudget::resolve_for_model` and
+    `LedgerStorageConfig::select_for_model` directly from the authoritative
+    pricing table — unblocking flat-priced 1M models (`deepseek-v4.1-flash`,
+    etc.) to their full ~1M budget while keeping real pricing cliffs
+    (`gpt-6.1-terra` 272K, `muse-ember-1.0` 200K) guarded with zero magic
+    hyperparameters.
+
+**Alternatives rejected.** Keeping an unconditional 272K clamp penalizes flat
+1M models without economic justification; relying on `read_artifact` when it is
+absent from minimal/coding wire toolsets creates a dead pointer. Retaining
+`<system_turn_context>` in the ordered prefix is bounded by ordinary context
+compaction (which seals/archives old turn groups as an explicit prefix epoch)
+rather than by per-turn stripping, which rewrites an already sent provider
+prefix on every turn.
+Verified by `packages/tofu-core-rs/tests/context_cleanliness_headless.rs`,
+`packages/tofu-compaction/tests/context_ledger_behavior.rs`, and
+`packages/tofu-server/src/native_execution/headless_test.rs`.
+
+## Cross-Turn Layer-4 `<system_turn_context>` Prefix Stability (2026-12-20)
+
+**Problem.** Empirical 7-day usage (2026-12-15..2026-12-21: 33,801 apiRounds,
+4,126,532,114 cache-read tokens vs 203,592,395 uncached, 95.30% hit, $64.31)
+showed missing per-round cache attribution and a structural cross-turn prefix
+break: `agent_runner::insert_layer4_turn_context` places `<system_turn_context>`
+before the turn's last non-meta user message, `session` extracted it into a
+request-time-only block, and durable history/ledger dropped it before the next
+turn. The next turn's prompt therefore put the previous turn's user message at
+the position where the previous turn's Layer-4 block had been sent, invalidating
+the cached prefix from that point onward (the whole previous turn's rounds).
+
+**Decision.** Treat `<system_turn_context>` as append-only ordered history: keep
+the message (`Role::User { is_meta: true }`) in `Session` history and the
+Context Ledger at the exact position it was sent, and append each new turn's
+fresh block before that turn's opening user message. `AgentRunner` no longer
+strips the meta message from `outcome.messages`, and headless `tofu chat`
+persists the inserted meta block once in its JSONL session without duplicating
+the already-recorded user message. `tofu-compaction` keeps meta spans out of
+term indexing / passive recall / fallback episode narrative but no longer
+auto-tombstones or omits superseded turn contexts (new spans use
+`LineageKey::None`, while legacy persisted `LineageKey::TurnContext` spans and
+their pinned tombstones keep the pre-upgrade 0-byte compiled omission); ordinary
+compaction seals and archives them together with the rest of an old turn group.
+`tofu run --session` and `tofu chat` persist each turn with the
+`<system_turn_context>` meta block before its user message and the remaining
+turn messages after it, so resumed JSONL sessions replay the same ordered
+prefix. Verified coverage: `tofu run --session` with a turn containing an
+assistant tool-call + tool-result tail and a resumed Turn 2
+(`headless_run_session_persists_layer4_meta_before_user_without_duplicating_user_and_resumes_prefix`),
+and plain-text `tofu chat` turns before/after `--resume`
+(`tofu_chat_persists_layer4_meta_before_user_in_wire_order_and_resume_keeps_prefix`);
+multi-message steer/recovery tails share the same post-user tail ordering
+helper but have no dedicated headless integration test. Legacy upgraded
+`LineageKey::TurnContext` tombstones are additionally asserted to compile out
+entirely with no `[SupersededReceipt seq=1` placeholder and an exact
+`[system,u1,a1,meta2,u2]` wire sequence.
+Verified by
+`session::streaming_delta_tests::system_turn_context_is_retained_as_ordered_meta_prefix_across_turns`,
+`agent_runner::tests::agent_runner_multi_turn_wire_prefix_stays_byte_identical_with_fresh_layer4_context`,
+`turn_context_meta_spans_stay_in_the_l0_prefix_for_kv_cache_continuity`,
+`legacy_turn_context_tombstones_stay_omitted_after_upgrade_and_new_contexts_stay_verbatim`,
+`headless_run_session_persists_layer4_meta_before_user_without_duplicating_user_and_resumes_prefix`,
+and `tofu_chat_persists_layer4_meta_before_user_in_wire_order_and_resume_keeps_prefix`.
+
+**Alternatives rejected.** Stripping Layer-4 before durable history keeps token
+counts slightly lower but breaks the sent prefix every turn (all previous-turn
+tokens re-sent uncached); auto-tombstoning superseded contexts compiles them to
+0 bytes and causes the same break; embedding Layer-4 into the user message
+mutates user-turn content and loses the `is_meta` non-indexing boundary. All
+previously sent messages must stay byte-identical; compaction is the only
+sanctioned prefix rewrite.

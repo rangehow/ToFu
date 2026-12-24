@@ -12,9 +12,11 @@ import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { safeImageSource } from './image-source-policy';
 import { commandCardContextHtml, commandCardDescriptionHtml, commandCardFoldChipHtml } from './command-card-chrome';
+import {
+  record, field, stringField, boundedCommandText as boundedText,
+  type UnknownRecord, type BoundedTextSlice as BoundedText,
+} from './tool-payload-values';
 import { plainToolStatus } from './tool-round-presentation';
-
-type UnknownRecord = Readonly<Record<string, unknown>>;
 
 
 /** Values are the latest backend sample; rendering never advances a clock. */
@@ -30,12 +32,6 @@ export function commandExecutionTiming(round: UnknownRecord): {
     ? deadlineRemainingMs : null;
   return { sampledAtMs: execTimingAtMs, elapsedMs: execElapsedMs, remainingMs };
 }
-
-type BoundedText = Readonly<{
-  value: string;
-  truncated: boolean;
-  omittedUnits: number;
-}>;
 
 type CommandArgumentsProjection = Readonly<{
   command: BoundedText;
@@ -128,36 +124,8 @@ const EMPTY_ARGUMENTS: CommandArgumentsProjection = {
   serializedArgumentsExceeded: false,
 };
 
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
-
-function field(value: unknown, name: string): unknown {
-  try {
-    return record(value)[name];
-  } catch {
-    return undefined;
-  }
-}
-
 function stringValue(value: unknown): string {
   return typeof value === 'string' ? value : '';
-}
-
-function stringField(value: unknown, name: string): string {
-  return stringValue(field(value, name));
-}
-
-function boundedText(value: unknown, limit: number, tail = false): BoundedText {
-  const text = stringValue(value);
-  const truncated = text.length > limit;
-  return {
-    value: tail && truncated ? text.slice(-limit) : text.slice(0, limit),
-    truncated,
-    omittedUnits: truncated ? text.length - limit : 0,
-  };
 }
 
 function projectArguments(value: unknown): CommandArgumentsProjection {
@@ -311,8 +279,8 @@ export function createToolCommandExecutionPresentation(
    * path on every row and pushes the actual work past the clamped line. */
   function intentHtml(description: BoundedText, command: BoundedText): string {
     if (description.value) return commandCardDescriptionHtml(description.value);
-    const text = command.value.trim();
-    const firstLine = (text.replace(LEADING_CD_SETUP, '') || text).split('\n', 1)[0];
+    const raw = command.value.trim().replace(/^\$\s+/, '');
+    const firstLine = (raw.replace(LEADING_CD_SETUP, '') || raw).split('\n', 1)[0];
     if (!firstLine) return '';
     return `<span class="ptool-cmd-desc-inline ptool-cmd-desc-command">${escapeHtmlText(firstLine)}</span>`;
   }
@@ -374,7 +342,11 @@ export function createToolCommandExecutionPresentation(
   ): string {
     if (!commandRound(round)) return '';
     const argumentsProjection = projectArguments(field(round, 'toolArgs'));
-    const command = boundedText(stringField(round, 'query'), COMMAND_UNITS);
+    const rawQuery = stringField(round, 'query').replace(/^\$\s+/, '');
+    const command = boundedText(
+      argumentsProjection.command.value || rawQuery,
+      COMMAND_UNITS,
+    );
     const description = argumentsProjection.description;
     const key = interactionKey(round);
     const collapsible = Boolean(key && command.value) || commandIsCollapsible(command, description);

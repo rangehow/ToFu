@@ -1,30 +1,35 @@
 //! Native Rust handlers for API v4 channel reads and thread configuration
-//! mutations (mirrors `routes/api_v1/channels.py` + `lib/channels/*`):
+//! mutations (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-channels-router/src/channels/*`):
 //! - `GET` / `HEAD` `/api/v4/channels/github`
-//! - `GET` / `HEAD` `/api/v4/channels/{wecom,qq,wechat}` (falls through to
-//!   Python when WeChat has a pending `login.state == "waiting"` QR payload)
+//! - `GET` / `HEAD` `/api/v4/channels/{wecom,qq,wechat}` (a waiting WeChat
+//!   login renders its QR payload as a native PNG data URI)
 //! - `GET` / `HEAD` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads`
 //! - `PUT` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads/{thread_key}`
 //!   (multi-segment `<path:thread_key>` for GitHub `owner/repo#number`)
 //! - `GET` / `HEAD` `/api/v4/channels/outbox`
-//! - `POST` `/api/v4/channels/outbox/{item_id}/discard`
+//! - `GET` / `HEAD` `/api/v4/channels/outbox/{id}/attachments/{idx}` for published
+//!   originals and workspace originals with verified registration.
+//! - `POST` `/api/v4/channels/outbox/{item_id}/{approve,discard}`
 //! - `GET` / `HEAD` `/api/v4/channels/audit`
 //!
-//! Intentionally kept proxied to Python:
+//! Unavailable out-of-tree adapter:
 //! - `GET`/`PUT /api/v4/channels/dx` and `POST /api/v4/channels/dx/command-chat`
-//!   (out-of-tree Meituan dx adapter).
-//! - `PUT /api/v4/channels/{github,wecom,qq,wechat}` (live GitHub/QQ/WeChat
-//!   network probes, encrypted vault writes, and supervisor session notifications).
-//! - `POST /api/v4/channels/outbox/{id}/approve` (wakes resident channel outbox
-//!   executors) and `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
+//!   return `409 channel_unavailable` natively.
+//! - Enabling or live-probing 企业微信/QQ requires the resident platform
+//!   runtime. 微信 QR login start, redirect/status polling and token storage
+//!   are native here.
+//!
+//! GitHub Settings updates use the authenticated resident execution port.
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::router::global_router_conversation_id;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_path, percent_decode_segment, query_param,
     random_hex, require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_json_response, v4_problem_with_code, v4_problem_with_headers,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
+    v4_problem_with_headers, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    RouteStore,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -35,6 +40,30 @@ use http::header::{
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use tofu_channels_router::channels::{
+    attachments, model as channel_model, outbox, platforms, registry,
+};
+
+pub mod bridge_common;
+pub mod egress;
+pub mod feishu_bridge;
+pub mod inbound_delivery;
+mod outbox_approval;
+pub mod owner_progress;
+pub mod protocol_bridge;
+pub mod qq_bridge;
+#[cfg(unix)]
+mod registered_workspace;
+pub mod supervisor;
+#[cfg(test)]
+#[path = "channels/tests.rs"]
+mod supervisor_tests;
+pub mod telegram_bridge;
+pub mod webhook_bridge;
+pub mod wechat;
+pub mod wechat_bridge;
+pub mod wecom_bridge;
 
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -45,33 +74,50 @@ const OWNER_NOTE_MAX_CHARS: usize = 2000;
 const APPROVAL_CODE_LEN: usize = 6;
 const DEFAULT_REPLY_POLICY: &str = "notify";
 
-const ALL_CHANNELS: [&str; 5] = ["dx", "github", "wecom", "qq", "wechat"];
-const BOT_CHANNELS: [&str; 3] = ["wecom", "qq", "wechat"];
 const CONFIGURABLE_MODES: [&str; 3] = ["watch", "mentions", "ignore"];
 const REPLY_POLICIES: [&str; 4] = ["auto", "draft", "notify", "never"];
 
 #[derive(Debug)]
 enum ChannelRoute {
+    Registry,
+    DxAccount,
+    DxCommandChat,
     GitHubAccount,
-    BotAccount(&'static str),
-    Threads(&'static str),
-    UpdateThread(&'static str, String),
+    BotAccount(String),
+    FeishuInbound,
+    WebhookInbound,
+    Threads(String),
+    UpdateThread(String, String),
     Outbox,
     OutboxApprove(String),
     OutboxDiscard(String),
+    OutboxRetry(String),
     OutboxAttachment(String, usize),
     Audit,
 }
 
-fn match_channel_name(raw: &str) -> Option<&'static str> {
-    ALL_CHANNELS.iter().copied().find(|ch| *ch == raw)
+fn match_channel_name(raw: &str) -> Option<String> {
+    registry::lookup(raw).map(|spec| spec.channel)
 }
 
-fn match_bot_channel(raw: &str) -> Option<&'static str> {
-    BOT_CHANNELS.iter().copied().find(|ch| *ch == raw)
+fn match_bot_channel(raw: &str) -> Option<String> {
+    registry::lookup(raw)
+        .filter(|spec| spec.bot_channel && !spec.retired)
+        .map(|spec| spec.channel)
+}
+
+fn known_channels_error_text() -> String {
+    let names: Vec<String> = registry::all_channels()
+        .into_iter()
+        .map(|spec| format!("'{}'", spec.channel))
+        .collect();
+    format!("channel must be one of [{}]", names.join(", "))
 }
 
 fn match_route(path: &str) -> Option<ChannelRoute> {
+    if path == "/api/v4/channels/registry" {
+        return Some(ChannelRoute::Registry);
+    }
     if path == "/api/v4/channels/outbox" {
         return Some(ChannelRoute::Outbox);
     }
@@ -86,6 +132,13 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
         if let Some(raw_item_id) = rest.strip_suffix("/discard") {
             if !raw_item_id.is_empty() && !raw_item_id.contains('/') {
                 return Some(ChannelRoute::OutboxDiscard(percent_decode_segment(
+                    raw_item_id,
+                )?));
+            }
+        }
+        if let Some(raw_item_id) = rest.strip_suffix("/retry") {
+            if !raw_item_id.is_empty() && !raw_item_id.contains('/') {
+                return Some(ChannelRoute::OutboxRetry(percent_decode_segment(
                     raw_item_id,
                 )?));
             }
@@ -111,6 +164,18 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
     let rest = path.strip_prefix("/api/v4/channels/")?;
     if rest.is_empty() {
         return None;
+    }
+    if rest == "dx" {
+        return Some(ChannelRoute::DxAccount);
+    }
+    if rest == "dx/command-chat" {
+        return Some(ChannelRoute::DxCommandChat);
+    }
+    if rest == "feishu/inbound" {
+        return Some(ChannelRoute::FeishuInbound);
+    }
+    if rest == "webhook/inbound" {
+        return Some(ChannelRoute::WebhookInbound);
     }
     if rest == "github" {
         return Some(ChannelRoute::GitHubAccount);
@@ -140,17 +205,39 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
-        Some(ChannelRoute::GitHubAccount | ChannelRoute::BotAccount(_)) => *method == Method::PUT,
+        Some(
+            ChannelRoute::DxAccount | ChannelRoute::GitHubAccount | ChannelRoute::BotAccount(_),
+        ) => *method == Method::PUT,
+        Some(
+            ChannelRoute::DxCommandChat
+            | ChannelRoute::FeishuInbound
+            | ChannelRoute::WebhookInbound
+            | ChannelRoute::OutboxApprove(_)
+            | ChannelRoute::OutboxDiscard(_)
+            | ChannelRoute::OutboxRetry(_),
+        ) => *method == Method::POST,
         Some(ChannelRoute::UpdateThread(_, _)) => *method == Method::PUT,
-        Some(ChannelRoute::OutboxApprove(_) | ChannelRoute::OutboxDiscard(_)) => {
-            *method == Method::POST
-        }
         _ => false,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -161,6 +248,120 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
+        ChannelRoute::Registry => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let Some(ctx) = principal else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if !ctx.has_scope("conversations") {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: conversations",
+                    path,
+                    request_id,
+                ));
+            }
+            let include_retired = query_param(query, "include_retired").as_deref() == Some("true");
+            let data = registry::registry_view_json(include_retired);
+            Some(v4_conditional_read_response(
+                method, headers, &data, request_id,
+            ))
+        }
+        ChannelRoute::DxAccount => match *method {
+            Method::GET | Method::HEAD => {
+                let Some(ctx) = principal else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                if require_owner_id(principal).is_none() {
+                    return Some(v4_unauthorized(method, path, request_id));
+                }
+                if !ctx.has_scope("conversations") {
+                    return Some(v4_forbidden(
+                        method,
+                        "Missing required scope: conversations",
+                        path,
+                        request_id,
+                    ));
+                }
+                Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "channel_unavailable",
+                    "The dx channel is not installed on this server",
+                    path,
+                    request_id,
+                ))
+            }
+            Method::PUT => {
+                let Some(ctx) = principal else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                if require_owner_id(principal).is_none() {
+                    return Some(v4_unauthorized(method, path, request_id));
+                }
+                if !ctx.has_scope("admin") {
+                    return Some(v4_forbidden(
+                        method,
+                        "Missing required scope: admin",
+                        path,
+                        request_id,
+                    ));
+                }
+                if let Err(detail) = parse_json_body(
+                    body,
+                    headers,
+                    true,
+                    false,
+                    Some(&["assistantNote", "commandChat", "enabled", "mis", "robot"]),
+                ) {
+                    return Some(v4_bad_request(method, &detail, path, request_id));
+                }
+                Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "channel_unavailable",
+                    "The dx channel is not installed on this server",
+                    path,
+                    request_id,
+                ))
+            }
+            _ => None,
+        },
+        ChannelRoute::DxCommandChat => {
+            if *method != Method::POST {
+                return None;
+            }
+            let Some(ctx) = principal else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if !ctx.has_scope("admin") {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: admin",
+                    path,
+                    request_id,
+                ));
+            }
+            if let Err(detail) = parse_json_body(body, headers, true, false, Some(&[])) {
+                return Some(v4_bad_request(method, &detail, path, request_id));
+            }
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "channel_unavailable",
+                "The dx channel is not installed on this server",
+                path,
+                request_id,
+            ))
+        }
         ChannelRoute::GitHubAccount => match *method {
             Method::GET | Method::HEAD => Some(
                 handle_github_account(routes, method, path, headers, principal, request_id).await,
@@ -176,25 +377,47 @@ pub(crate) async fn handle(
         ChannelRoute::BotAccount(channel) => match *method {
             Method::GET | Method::HEAD => {
                 handle_bot_account(
-                    routes, channel, method, path, headers, principal, request_id,
+                    routes, &channel, method, path, headers, principal, request_id,
                 )
                 .await
             }
             Method::PUT => {
                 handle_bot_account_update(
-                    routes, channel, method, path, headers, body, principal, request_id,
+                    routes, &channel, method, path, headers, body, principal, request_id,
                 )
                 .await
             }
             _ => None,
         },
+        ChannelRoute::FeishuInbound => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_feishu_inbound(
+                    routes, method, path, query, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
+        ChannelRoute::WebhookInbound => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_webhook_inbound(
+                    routes, method, path, query, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
         ChannelRoute::Threads(channel) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
             Some(
                 handle_thread_page(
-                    routes, channel, method, path, query, headers, principal, request_id,
+                    routes, &channel, method, path, query, headers, principal, request_id,
                 )
                 .await,
             )
@@ -206,7 +429,7 @@ pub(crate) async fn handle(
             Some(
                 handle_update_thread(
                     routes,
-                    channel,
+                    &channel,
                     &thread_key,
                     method,
                     path,
@@ -228,6 +451,12 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
+            if routes.task_execution().is_some() {
+                return Some(
+                    outbox_approval::approve(routes, &item_id, method, path, principal, request_id)
+                        .await,
+                );
+            }
             handle_approve_outbox(routes, &item_id, method, path, principal, request_id).await
         }
         ChannelRoute::OutboxDiscard(item_id) => {
@@ -235,6 +464,12 @@ pub(crate) async fn handle(
                 return None;
             }
             Some(handle_discard_outbox(routes, &item_id, method, path, principal, request_id).await)
+        }
+        ChannelRoute::OutboxRetry(item_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_retry_outbox(routes, &item_id, method, path, principal, request_id).await)
         }
         ChannelRoute::OutboxAttachment(item_id, index) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -252,7 +487,7 @@ pub(crate) async fn handle(
     }
 }
 
-// ── Channel error responses (mirrors routes/api_v1/channels.py) ───────
+// ── Channel error responses (mirrors packages/tofu-front-rs/host/src/routes) ───────
 
 fn channel_error(
     method: &Method,
@@ -306,6 +541,8 @@ fn channel_error(
             | "rate_limited"
             | "qq_unavailable"
             | "wechat_unavailable"
+            | "feishu_unavailable"
+            | "telegram_unavailable"
     ) {
         return v4_problem_with_headers(
             method,
@@ -325,101 +562,22 @@ fn channel_error(
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ThreadKey {
-    channel: &'static str,
-    kind: &'static str,
+    channel: String,
+    kind: String,
     canonical: String,
 }
 
 const INVALID_THREAD_KEY_DETAIL: &str =
-    "Thread key must look like dx:gid:<digits> or github:<owner>/<repo>#<number>";
+    "Thread key must look like wecom:uid:<id>, feishu:uid:<id>, or github:<owner>/<repo>#<number>";
 
 fn parse_thread_key(raw: &str) -> Result<ThreadKey, &'static str> {
-    let trimmed = raw.trim();
-    // Fold `github:` prefix case-insensitively to lowercase (mirrors ThreadKey.parse).
-    let normalized = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("github:") {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_owned()
-    };
-
-    if let Some(rest) = normalized.strip_prefix("dx:") {
-        let (kind_raw, id) = rest.split_once(':').ok_or(INVALID_THREAD_KEY_DETAIL)?;
-        let kind = match kind_raw {
-            "gid" => "gid",
-            "uid" => "uid",
-            "pid" => "pid",
-            _ => return Err(INVALID_THREAD_KEY_DETAIL),
-        };
-        if (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(ThreadKey {
-                channel: "dx",
-                kind,
-                canonical: format!("dx:{kind}:{id}"),
-            });
-        }
-        return Err(INVALID_THREAD_KEY_DETAIL);
-    }
-
-    if let Some(rest) = normalized.strip_prefix("github:") {
-        let (owner_repo, num) = rest.split_once('#').ok_or(INVALID_THREAD_KEY_DETAIL)?;
-        let (owner, repo) = owner_repo
-            .split_once('/')
-            .ok_or(INVALID_THREAD_KEY_DETAIL)?;
-        let valid_owner = (1..=39).contains(&owner.len())
-            && owner
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            && owner
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        let valid_repo = (1..=100).contains(&repo.len())
-            && repo != "."
-            && repo != ".."
-            && repo.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-            });
-        let valid_num = (1..=10).contains(&num.len())
-            && num
-                .as_bytes()
-                .first()
-                .is_some_and(|b| (b'1'..=b'9').contains(b))
-            && num.bytes().all(|b| b.is_ascii_digit());
-        if valid_owner && valid_repo && valid_num {
-            return Ok(ThreadKey {
-                channel: "github",
-                kind: "issue",
-                canonical: format!("github:{owner}/{repo}#{num}"),
-            });
-        }
-        return Err(INVALID_THREAD_KEY_DETAIL);
-    }
-
-    for bot in BOT_CHANNELS {
-        let prefix = format!("{bot}:");
-        if let Some(rest) = normalized.strip_prefix(&prefix) {
-            let (kind_raw, id) = rest.split_once(':').ok_or(INVALID_THREAD_KEY_DETAIL)?;
-            let kind = match kind_raw {
-                "uid" => "uid",
-                "gid" => "gid",
-                _ => return Err(INVALID_THREAD_KEY_DETAIL),
-            };
-            let valid_id = (1..=128).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b));
-            if valid_id {
-                return Ok(ThreadKey {
-                    channel: bot,
-                    kind,
-                    canonical: format!("{bot}:{kind}:{id}"),
-                });
-            }
-            return Err(INVALID_THREAD_KEY_DETAIL);
-        }
-    }
-
-    Err(INVALID_THREAD_KEY_DETAIL)
+    let parsed = channel_model::ThreadKey::parse(raw).map_err(|_| INVALID_THREAD_KEY_DETAIL)?;
+    let canonical = parsed.as_str_repr();
+    Ok(ThreadKey {
+        channel: parsed.channel,
+        kind: parsed.kind,
+        canonical,
+    })
 }
 
 fn default_mode_for_kind(kind: &str) -> &'static str {
@@ -434,6 +592,21 @@ fn is_command_chat(thread: &ThreadKey, account: Option<&Map<String, Value>>) -> 
         .and_then(|a| a.get("commandChat"))
         .and_then(Value::as_str)
         == Some(thread.canonical.as_str())
+}
+
+fn github_repo_rule<'a>(
+    thread: &ThreadKey,
+    account: Option<&'a Map<String, Value>>,
+) -> Option<&'a Value> {
+    if thread.channel != "github" {
+        return None;
+    }
+    let repo = thread.canonical.strip_prefix("github:")?.split_once('#')?.0;
+    account?.get("repoRules")?.as_array()?.iter().find(|rule| {
+        rule.get("repo")
+            .and_then(Value::as_str)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(repo))
+    })
 }
 
 fn effective_mode(
@@ -451,16 +624,43 @@ fn effective_mode(
     {
         return override_mode.to_owned();
     }
-    default_mode_for_kind(thread.kind).to_owned()
+    if let Some(repo_mode) = github_repo_rule(thread, account)
+        .and_then(|rule| rule.get("mode"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return repo_mode.to_owned();
+    }
+    default_mode_for_kind(&thread.kind).to_owned()
 }
 
-fn effective_reply_policy(record: Option<&Map<String, Value>>) -> String {
-    record
+fn effective_reply_policy(
+    thread: &ThreadKey,
+    record: Option<&Map<String, Value>>,
+    account: Option<&Map<String, Value>>,
+) -> String {
+    if let Some(policy) = record
         .and_then(|r| r.get("replyPolicy"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_REPLY_POLICY)
-        .to_owned()
+    {
+        return policy.to_owned();
+    }
+    if let Some(repo_policy) = github_repo_rule(thread, account)
+        .and_then(|rule| rule.get("replyPolicy"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return repo_policy.to_owned();
+    }
+    DEFAULT_REPLY_POLICY.to_owned()
+}
+
+fn github_repo_rules_view(account: &Map<String, Value>) -> Vec<Value> {
+    account
+        .get("repoRules")
+        .and_then(|raw| tofu_channels_router::channels::github::normalize_repo_rules(raw).ok())
+        .unwrap_or_default()
 }
 
 fn thread_view(
@@ -502,7 +702,7 @@ fn thread_view(
         "title": title,
         "mode": effective_mode(&thread, Some(record), account),
         "modeOverride": mode_override,
-        "replyPolicy": effective_reply_policy(Some(record)),
+        "replyPolicy": effective_reply_policy(&thread, Some(record), account),
         "replyPolicyOverride": reply_override,
         "isCommandChat": is_command_chat(&thread, account),
         "subscribers": subscribers,
@@ -518,13 +718,28 @@ async fn store_get(
     routes: &NativeRoutes,
     key: &str,
 ) -> Result<(Option<Map<String, Value>>, i64), RouteStorageError> {
+    store_get_with(&routes.store, key).await
+}
+
+async fn store_get_with(
+    store: &RouteStore,
+    key: &str,
+) -> Result<(Option<Map<String, Value>>, i64), RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
         "namespace".to_owned(),
         Value::String(CHANNELS_NAMESPACE.to_owned()),
     );
     payload.insert("key".to_owned(), Value::String(key.to_owned()));
-    let row = routes.query("record.get", payload).await?;
+    if let Some(uid) = key
+        .strip_prefix('u')
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(raw_uid, _)| raw_uid.parse::<i64>().ok())
+        .filter(|&id| id > 0)
+    {
+        payload.insert("user_id".to_owned(), Value::from(uid));
+    }
+    let row = store.query("record.get", payload).await?;
     let Some(obj) = row.as_object() else {
         return Ok((None, 0));
     };
@@ -535,6 +750,15 @@ async fn store_get(
 
 async fn store_put(
     routes: &NativeRoutes,
+    key: &str,
+    value: Map<String, Value>,
+    expected_version: i64,
+) -> Result<i64, RouteStorageError> {
+    store_put_with(&routes.store, key, value, expected_version).await
+}
+
+async fn store_put_with(
+    store: &RouteStore,
     key: &str,
     value: Map<String, Value>,
     expected_version: i64,
@@ -550,14 +774,21 @@ async fn store_put(
     payload.insert("key".to_owned(), Value::String(key.to_owned()));
     payload.insert("value".to_owned(), Value::Object(value));
     payload.insert("expected_version".to_owned(), Value::from(expected_version));
-    let receipt = routes
+    let receipt = store
         .command("record.put", payload, Some(format!("channels:{suffix}")))
         .await?;
-    Ok(receipt
-        .as_object()
-        .and_then(|o| o.get("version"))
-        .and_then(Value::as_i64)
-        .unwrap_or(expected_version + 1))
+    receipt["version"]
+        .as_i64()
+        .filter(|version| Some(*version) == expected_version.checked_add(1))
+        .ok_or_else(|| {
+            RouteStorageError::new(
+                "database_integrity",
+                "Channel update returned an invalid version receipt",
+                false,
+                None,
+                None,
+            )
+        })
 }
 
 async fn store_list(
@@ -567,6 +798,17 @@ async fn store_list(
     before: &str,
     limit: usize,
 ) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    store_list_with(&routes.store, prefix, after, before, limit).await
+}
+
+async fn store_list_with_options(
+    store: &RouteStore,
+    prefix: &str,
+    after: &str,
+    before: &str,
+    limit: usize,
+    include_value: bool,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
         "namespace".to_owned(),
@@ -574,28 +816,74 @@ async fn store_list(
     );
     payload.insert("prefix".to_owned(), Value::String(prefix.to_owned()));
     payload.insert("limit".to_owned(), Value::from(limit as i64));
-    payload.insert("include_value".to_owned(), Value::Bool(true));
+    payload.insert("include_value".to_owned(), Value::Bool(include_value));
     if !after.is_empty() {
         payload.insert("after_key".to_owned(), Value::String(after.to_owned()));
     }
     if !before.is_empty() {
         payload.insert("before_key".to_owned(), Value::String(before.to_owned()));
     }
-    let result = routes.query("record.list", payload).await?;
+    let result = store.query("record.list", payload).await?;
     let Some(rows) = result.as_array() else {
         return Ok(Vec::new());
     };
     Ok(rows.iter().filter_map(|r| r.as_object().cloned()).collect())
 }
 
+async fn store_list_with(
+    store: &RouteStore,
+    prefix: &str,
+    after: &str,
+    before: &str,
+    limit: usize,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    store_list_with_options(store, prefix, after, before, limit, true).await
+}
+
+async fn store_scan_keys_with(
+    store: &RouteStore,
+    prefix: &str,
+) -> Result<Vec<String>, RouteStorageError> {
+    let mut keys = Vec::new();
+    let mut after = String::new();
+    loop {
+        let rows =
+            store_list_with_options(store, prefix, &after, "", RECORD_LIST_MAX, false).await?;
+        let count = rows.len();
+        let last_key = rows
+            .last()
+            .and_then(|r| r.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        for row in rows {
+            if let Some(key) = row.get("key").and_then(Value::as_str) {
+                keys.push(key.to_owned());
+            }
+        }
+        if count < RECORD_LIST_MAX || last_key.is_empty() || last_key == after {
+            break;
+        }
+        after = last_key;
+    }
+    Ok(keys)
+}
+
 async fn store_scan(
     routes: &NativeRoutes,
+    prefix: &str,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    store_scan_with(&routes.store, prefix).await
+}
+
+async fn store_scan_with(
+    store: &RouteStore,
     prefix: &str,
 ) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
     let mut all = Vec::new();
     let mut after = String::new();
     loop {
-        let rows = store_list(routes, prefix, &after, "", RECORD_LIST_MAX).await?;
+        let rows = store_list_with(store, prefix, &after, "", RECORD_LIST_MAX).await?;
         let count = rows.len();
         let last_key = rows
             .last()
@@ -612,9 +900,13 @@ async fn store_scan(
     Ok(all)
 }
 
-fn read_vault_hint(routes: &NativeRoutes, name: &str) -> String {
+async fn read_vault_hint(routes: &NativeRoutes, name: &str) -> String {
     let vault_path = routes.config_dir().join("credentials_vault.json");
-    let Ok(text) = std::fs::read_to_string(vault_path) else {
+    let Ok(Ok(text)) = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&vault_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    else {
         return String::new();
     };
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
@@ -678,19 +970,19 @@ async fn handle_github_account(
         .get("poll")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let credential = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .map(|c| {
+    let credential = match account.get("credential").and_then(Value::as_object) {
+        Some(c) => {
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let hint = read_vault_hint(routes, &name);
+            let hint = read_vault_hint(routes, &name).await;
             let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            json!({"name": name, "hint": hint, "managed": managed})
-        });
+            Some(json!({"name": name, "hint": hint, "managed": managed}))
+        }
+        None => None,
+    };
     let api_base = account
         .get("apiBaseUrl")
         .and_then(Value::as_str)
@@ -721,15 +1013,26 @@ async fn handle_github_account(
             "lastPollAtMs": poll.get("lastAtMs").cloned().unwrap_or(Value::Null),
             "nextPollAtMs": poll.get("nextAtMs").cloned().unwrap_or(Value::Null),
         },
+        "repoRules": github_repo_rules_view(&account),
         "routerConversationId": router_id,
     });
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn channel_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "channel_runtime_unavailable",
+        "This channel operation needs the resident channel runtime",
+        path,
+        request_id,
+    )
+}
+
 async fn handle_bot_account(
     routes: &NativeRoutes,
-    channel: &'static str,
+    channel: &str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -745,7 +1048,6 @@ async fn handle_bot_account(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
 
-    // WeChat waiting login needs `lib.qr.qr_png_data_uri` rendering in Python.
     let login_view = match account.get("login").and_then(Value::as_object) {
         None => Value::Null,
         Some(login) if login.is_empty() => Value::Null,
@@ -755,16 +1057,20 @@ async fn handle_bot_account(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("failed");
-            let has_content = login
-                .get("content")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if state == "waiting" && has_content {
-                return None;
-            }
+            let qr_data_uri = if state == "waiting" {
+                login
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .and_then(crate::routes::mobile::qr_png_data_uri)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
             json!({
                 "state": state,
-                "qrDataUri": Value::Null,
+                "qrDataUri": qr_data_uri,
                 "detail": login.get("detail").and_then(Value::as_str).unwrap_or(""),
             })
         }
@@ -775,19 +1081,19 @@ async fn handle_bot_account(
         .get("status")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let credential = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .map(|c| {
+    let credential = match account.get("credential").and_then(Value::as_object) {
+        Some(c) => {
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let hint = read_vault_hint(routes, &name);
+            let hint = read_vault_hint(routes, &name).await;
             let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            json!({"name": name, "hint": hint, "managed": managed})
-        });
+            Some(json!({"name": name, "hint": hint, "managed": managed}))
+        }
+        None => None,
+    };
     let identity = account
         .get("identity")
         .and_then(Value::as_object)
@@ -852,10 +1158,9 @@ async fn handle_bot_account(
 
 // ── Thread list & thread config write ─────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_thread_page(
     routes: &NativeRoutes,
-    channel: &'static str,
+    channel: &str,
     method: &Method,
     path: &str,
     query: Option<&str>,
@@ -932,10 +1237,9 @@ async fn handle_thread_page(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_thread(
     routes: &NativeRoutes,
-    channel: &'static str,
+    channel: &str,
     raw_thread_key: &str,
     method: &Method,
     path: &str,
@@ -1319,6 +1623,25 @@ async fn hydrate_thread_titles(
     Ok(titles)
 }
 
+fn sqlite_outbox_read_scope(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    (routes.store.bound_sqlite_owner().is_some()
+        && principal.is_some_and(|actor| actor.tenant_id.is_some()))
+    .then(|| {
+        v4_forbidden(
+            method,
+            "SQLite channel outbox reads require the default tenant",
+            path,
+            request_id,
+        )
+    })
+}
+
 async fn handle_outbox(
     routes: &NativeRoutes,
     method: &Method,
@@ -1331,6 +1654,9 @@ async fn handle_outbox(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return refusal;
+    }
     let raw_channel = query_param(query, "channel").unwrap_or_default();
     let trimmed_channel = raw_channel.trim();
     let channel_filter = if trimmed_channel.is_empty() {
@@ -1342,7 +1668,7 @@ async fn handle_outbox(
                 return channel_error(
                     method,
                     "invalid_channel",
-                    "channel must be one of ['dx', 'github', 'wecom', 'qq', 'wechat']",
+                    &known_channels_error_text(),
                     path,
                     request_id,
                 );
@@ -1524,6 +1850,214 @@ async fn handle_discard_outbox(
     }
 }
 
+/// P4 explicit owner-confirmed retry of an `unknown` or `failed` outbox item
+/// (`POST /api/v4/channels/outbox/{item_id}/retry`).
+async fn handle_retry_outbox(
+    routes: &NativeRoutes,
+    item_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !ctx.has_scope("conversations") {
+        return v4_forbidden(
+            method,
+            "Missing required scope: conversations",
+            path,
+            request_id,
+        );
+    }
+    let outbox_key = format!("u{owner_id}/outbox/{item_id}");
+    let updated_item = loop {
+        let (item_opt, version) = match store_get(routes, &outbox_key).await {
+            Ok(pair) => pair,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        let Some(item) = item_opt else {
+            return channel_error(
+                method,
+                "not_found",
+                "Outbox item not found",
+                path,
+                request_id,
+            );
+        };
+        let now = now_millis();
+        match outbox::transition_retry_unknown(&Value::Object(item.clone()), now, "owner_settings")
+        {
+            Ok(None) => break item,
+            Ok(Some(next)) => match store_put(routes, &outbox_key, next.clone(), version).await {
+                Ok(_) => break next,
+                Err(error) if error.code == "database_conflict" => continue,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            },
+            Err(err) => {
+                let code = err
+                    .code()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("invalid_state");
+                return channel_error(method, code, &err.message, path, request_id);
+            }
+        }
+    };
+
+    // Ensure the active index entry exists so the supervisor picks it up immediately.
+    if let Some(thread) = updated_item.get("thread").and_then(Value::as_str) {
+        let seq = updated_item
+            .get("queueSeq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let active_key = format!("u{owner_id}/outbox-active/{thread}/{seq:020}-{item_id}");
+        let mut idx = Map::new();
+        idx.insert("itemId".to_owned(), Value::String(item_id.to_owned()));
+        let _ = store_put(routes, &active_key, idx, 0).await;
+    }
+    routes.channel_outbox_wake().notify_one();
+
+    let titles =
+        match hydrate_thread_titles(routes, owner_id, std::slice::from_ref(&updated_item)).await {
+            Ok(t) => t,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+    let thread_str = updated_item
+        .get("thread")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let title = titles.get(thread_str).map(String::as_str).unwrap_or("");
+    match outbox_item_view(&updated_item, title) {
+        Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
+        Err(msg) => channel_error(method, "invalid_outbox_item", msg, path, request_id),
+    }
+}
+
+fn resolve_inbound_owner_hint(
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+) -> Result<Option<i64>, &'static str> {
+    if let Some(raw) = query_param(query, "owner_id").or_else(|| {
+        headers
+            .get("x-tofu-owner-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    }) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Some)
+                .ok_or("owner_id must be a positive integer");
+        }
+    }
+    Ok(require_owner_id(principal))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_feishu_inbound(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner_hint = match resolve_inbound_owner_hint(query, headers, principal) {
+        Ok(hint) => hint,
+        Err(msg) => return v4_bad_request(method, msg, path, request_id),
+    };
+    match feishu_bridge::handle_inbound_event(routes, owner_hint, headers, body).await {
+        Ok(Some(challenge)) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"challenge": challenge}),
+            request_id,
+        ),
+        Ok(None) => v4_json_response(method, StatusCode::OK, &json!({"ok": true}), request_id),
+        Err((400, msg)) => v4_bad_request(method, &msg, path, request_id),
+        Err((401, msg)) => v4_problem_with_code(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "auth_failed",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err((403, msg)) => v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "channel_inbound_auth_unconfigured",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err((status, msg)) => {
+            eprintln!(
+                "[channels] inbound_event_failed channel=feishu status={status} request_id={request_id} owner_hint={owner_hint:?} detail={msg}"
+            );
+            v4_internal_error(method, "Inbound event processing failed", path, request_id)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_webhook_inbound(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner_hint = match resolve_inbound_owner_hint(query, headers, principal) {
+        Ok(hint) => hint,
+        Err(msg) => return v4_bad_request(method, msg, path, request_id),
+    };
+    match webhook_bridge::handle_inbound_event(routes, owner_hint, headers, body).await {
+        Ok(ingested) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"ok": true, "ingested": ingested}),
+            request_id,
+        ),
+        Err((400, msg)) => v4_bad_request(method, &msg, path, request_id),
+        Err((401, msg)) => v4_problem_with_code(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "auth_failed",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err((403, msg)) => v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "channel_inbound_auth_unconfigured",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err((status, msg)) => {
+            eprintln!(
+                "[channels] inbound_event_failed channel=webhook status={status} request_id={request_id} owner_hint={owner_hint:?} detail={msg}"
+            );
+            v4_internal_error(method, "Inbound event processing failed", path, request_id)
+        }
+    }
+}
+
 fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
     let mut vals = Vec::with_capacity(input.len());
     for b in input.bytes() {
@@ -1557,6 +2091,125 @@ fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn attachment_bytes_response(method: &Method, bytes: Vec<u8>, mime: &str) -> Response<BoxBody> {
+    let len = bytes.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(val) = HeaderValue::from_str(mime) {
+        resp.headers_mut().insert(CONTENT_TYPE, val);
+    }
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp.headers_mut()
+        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    resp.headers_mut().insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+/// Read one queued workspace attachment without following the final symlink.
+/// The canonical file must stay under the project or data root and remain
+/// strictly below the shared channel attachment size limit.
+fn read_workspace_attachment(file: &Path, roots: &[PathBuf]) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let limit = u64::try_from(attachments::size_below_bytes())
+        .ok()?
+        .checked_sub(1)?;
+    let max_usize = usize::try_from(limit).ok()?;
+    let opened = open_workspace_attachment(file, roots, limit)?;
+    let mut bytes = Vec::new();
+    opened
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_usize {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(unix)]
+fn open_workspace_attachment(file: &Path, roots: &[PathBuf], limit: u64) -> Option<std::fs::File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let opened = std::fs::File::from(open(file, file_flags, Mode::empty()).ok()?);
+    let meta = opened.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let canonical = file.canonicalize().ok()?;
+    let (canon_root, rel) = roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .find_map(|root| {
+            Some((
+                root.clone(),
+                canonical.strip_prefix(&root).ok()?.to_path_buf(),
+            ))
+        })?;
+    let segments: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .map(|comp| match comp {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (leaf, parents) = segments.split_last()?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur = std::fs::File::from(open(&canon_root, dir_flags, Mode::empty()).ok()?);
+    for seg in parents {
+        cur = std::fs::File::from(openat(&cur, *seg, dir_flags, Mode::empty()).ok()?);
+    }
+    let verified = std::fs::File::from(openat(&cur, *leaf, file_flags, Mode::empty()).ok()?);
+    let verified_meta = verified.metadata().ok()?;
+    if !verified_meta.is_file()
+        || verified_meta.dev() != meta.dev()
+        || verified_meta.ino() != meta.ino()
+    {
+        return None;
+    }
+    Some(opened)
+}
+
+#[cfg(not(unix))]
+fn open_workspace_attachment(file: &Path, roots: &[PathBuf], limit: u64) -> Option<std::fs::File> {
+    let metadata = std::fs::symlink_metadata(file).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > limit {
+        return None;
+    }
+    let canonical = file.canonicalize().ok()?;
+    if !roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| canonical.starts_with(root))
+    {
+        return None;
+    }
+    let opened = std::fs::File::open(&canonical).ok()?;
+    let meta = opened.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    Some(opened)
+}
+
 async fn handle_outbox_attachment(
     routes: &NativeRoutes,
     item_id: &str,
@@ -1569,6 +2222,9 @@ async fn handle_outbox_attachment(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return Some(refusal);
+    }
     let outbox_key = format!("u{owner_id}/outbox/{item_id}");
     let item = match store_get(routes, &outbox_key).await {
         Ok((Some(val), _)) => val,
@@ -1620,9 +2276,94 @@ async fn handle_outbox_attachment(
             request_id,
         ));
     };
-    // Workspace-path attachments require Python's no-follow file_snapshot verification.
-    if source.contains_key("path") {
-        return None;
+    #[cfg(unix)]
+    if source.contains_key("path")
+        && (source.contains_key("worker")
+            || source.contains_key("project")
+            || registered_workspace::is_conversation_source(&item["origin"], source))
+    {
+        let worker = source.contains_key("worker");
+        let personal = principal.is_some_and(|actor| actor.tenant_id.is_none());
+        let explicit_project = source.contains_key("project");
+        let result = match (worker, explicit_project, personal) {
+            (true, _, true) => {
+                registered_workspace::read_worker(routes, owner_id, &item["origin"], source, record)
+                    .await
+            }
+            (true, _, false) => Err(registered_workspace::UNKNOWN_WORKER),
+            (false, true, true) => {
+                registered_workspace::read(routes, owner_id, source, record).await
+            }
+            (false, false, true) => {
+                registered_workspace::read_conversation(
+                    routes,
+                    owner_id,
+                    &item["origin"],
+                    source,
+                    record,
+                )
+                .await
+            }
+            (false, _, false) => Err("attachment_project_unknown"),
+        };
+        return Some(match result {
+            Ok((bytes, mime)) => attachment_bytes_response(method, bytes, &mime),
+            Err(code) => {
+                let name = record.get("name").and_then(Value::as_str).unwrap_or("");
+                let detail = match code {
+                    registered_workspace::UNKNOWN_WORKER => {
+                        "The attachment's Worker checkout is no longer registered to its Coordinator".to_owned()
+                    }
+                    "attachment_project_unknown" => {
+                        "The attachment's project is not registered under this owner".to_owned()
+                    }
+                    "attachment_changed" => {
+                        format!("{name} changed after it was queued; send it again")
+                    }
+                    _ => format!("{name} is not a readable registered workspace file"),
+                };
+                channel_error(method, code, &detail, path, request_id)
+            }
+        });
+    }
+    if let Some(raw_path) = source.get("path").and_then(Value::as_str) {
+        let file = PathBuf::from(raw_path);
+        let roots = vec![routes.project_root(), routes.data_dir()];
+        let bytes =
+            match crate::spawn_blocking(move || read_workspace_attachment(&file, &roots)).await {
+                Ok(Some(bytes)) => bytes,
+                _ => {
+                    return Some(channel_error(
+                        method,
+                        "attachment_unavailable",
+                        &format!(
+                            "{} is not a readable workspace file",
+                            record.get("name").and_then(Value::as_str).unwrap_or("")
+                        ),
+                        path,
+                        request_id,
+                    ))
+                }
+            };
+        let expected_sha = record.get("sha256").and_then(Value::as_str).unwrap_or("");
+        if !expected_sha.is_empty() && sha256_hex(&bytes) != expected_sha {
+            return Some(channel_error(
+                method,
+                "attachment_changed",
+                &format!(
+                    "{} changed after it was queued; send it again",
+                    record.get("name").and_then(Value::as_str).unwrap_or("")
+                ),
+                path,
+                request_id,
+            ));
+        }
+        let mime = record
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("application/octet-stream");
+        return Some(attachment_bytes_response(method, bytes, mime));
     }
     let Some(artifact_id) = source.get("artifact").and_then(Value::as_str) else {
         return Some(channel_error(
@@ -1640,63 +2381,93 @@ async fn handle_outbox_attachment(
         .get("conversationId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let mut art_payload = Map::new();
-    art_payload.insert(
-        "artifact_id".to_owned(),
-        Value::String(artifact_id.to_owned()),
-    );
-    art_payload.insert("include_content".to_owned(), Value::Bool(true));
-    let art_row = match routes.query("artifact.get", art_payload).await {
-        Ok(Value::Object(obj)) => obj,
-        Ok(_) => {
-            return Some(channel_error(
-                method,
-                "attachment_not_found",
-                &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
-                path,
-                request_id,
-            ));
-        }
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
-    };
-    let art_conv = art_row.get("conv_id").and_then(Value::as_str).unwrap_or("");
-    if art_conv.is_empty() || (!expected_conv.is_empty() && art_conv != expected_conv) {
-        return Some(channel_error(
+    let missing_artifact = || {
+        channel_error(
             method,
             "attachment_not_found",
             &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
             path,
             request_id,
-        ));
+        )
+    };
+    let mut art_payload = Map::new();
+    art_payload.insert(
+        "artifact_id".to_owned(),
+        Value::String(artifact_id.to_owned()),
+    );
+    art_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    art_payload.insert("include_content".to_owned(), Value::Bool(true));
+    let art_row = match routes.query("artifact.get", art_payload).await {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => return Some(missing_artifact()),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let art_conv = art_row.get("conv_id").and_then(Value::as_str).unwrap_or("");
+    if art_conv.is_empty() || (!expected_conv.is_empty() && art_conv != expected_conv) {
+        return Some(missing_artifact());
     }
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(art_conv.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", conv_payload).await {
         Ok(Value::Object(_)) => {}
-        Ok(_) => {
+        Ok(_) => return Some(missing_artifact()),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+    let (bytes, actual_sha) = if source.get("store").and_then(Value::as_str) == Some("asset") {
+        let Some(mime @ ("image/png" | "image/jpeg" | "image/gif")) =
+            record.get("type").and_then(Value::as_str)
+        else {
+            return Some(missing_artifact());
+        };
+        let max_bytes = if mime == "image/gif" {
+            let bound = tofu_channels_router::channels::attachments::size_below_bytes();
+            let Ok(limit) = usize::try_from(bound.saturating_sub(1)) else {
+                return Some(missing_artifact());
+            };
+            Some(limit)
+        } else {
+            None
+        };
+        let mime = mime.to_owned();
+        let expected_conv = expected_conv.to_owned();
+        let result = crate::spawn_blocking(move || {
+            tofu_core_utils::artifacts::decode_published_image(
+                &Value::Object(art_row),
+                owner_id,
+                &expected_conv,
+                &mime,
+                max_bytes,
+            )
+        })
+        .await;
+        let Ok(Ok(image)) = result else {
+            return Some(missing_artifact());
+        };
+        (image.bytes, image.sha256)
+    } else {
+        let raw_content = art_row.get("content").and_then(Value::as_str).unwrap_or("");
+        let b64 = raw_content
+            .split_once(";base64,")
+            .map_or(raw_content, |(_, rest)| rest);
+        let Some(bytes) = decode_base64_bytes(b64) else {
             return Some(channel_error(
                 method,
-                "attachment_not_found",
-                &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
+                "attachment_unavailable",
+                &format!(
+                    "{} uses an unsupported artifact encoding",
+                    record.get("name").and_then(Value::as_str).unwrap_or("")
+                ),
                 path,
                 request_id,
             ));
-        }
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
-    }
-    let raw_content = art_row.get("content").and_then(Value::as_str).unwrap_or("");
-    let b64 = match raw_content.split_once(";base64,") {
-        Some((_, rest)) => rest,
-        None => raw_content,
-    };
-    let Some(bytes) = decode_base64_bytes(b64) else {
-        // Non-base64 / complex artifact encoding falls through cleanly to Python.
-        return None;
+        };
+        let sha256 = sha256_hex(&bytes);
+        (bytes, sha256)
     };
     let expected_sha = record.get("sha256").and_then(Value::as_str).unwrap_or("");
-    if sha256_hex(&bytes) != expected_sha {
+    if actual_sha != expected_sha {
         return Some(channel_error(
             method,
             "attachment_changed",
@@ -1713,32 +2484,7 @@ async fn handle_outbox_attachment(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
-    let len = bytes.len();
-    let body = if *method == Method::HEAD {
-        full_body(Bytes::new())
-    } else {
-        full_body(Bytes::from(bytes))
-    };
-    let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::OK;
-    if let Ok(val) = HeaderValue::from_str(mime) {
-        resp.headers_mut().insert(CONTENT_TYPE, val);
-    }
-    resp.headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(len));
-    resp.headers_mut().insert(
-        HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    resp.headers_mut()
-        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
-    resp.headers_mut().insert(
-        HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
-    );
-    Some(resp)
+    Some(attachment_bytes_response(method, bytes, mime))
 }
 
 async fn handle_audit(
@@ -1753,12 +2499,15 @@ async fn handle_audit(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return refusal;
+    }
     let raw_channel = query_param(query, "channel").unwrap_or_default();
     let Some(channel) = match_channel_name(raw_channel.trim()) else {
         return channel_error(
             method,
             "invalid_channel",
-            "channel must be one of ['dx', 'github', 'wecom', 'qq', 'wechat']",
+            &known_channels_error_text(),
             path,
             request_id,
         );
@@ -1834,13 +2583,10 @@ async fn handle_audit(
 
 // ── Wave 6 Channel Account Writes & Outbox Approve ────────────────────
 
-fn channel_label(channel: &str) -> &'static str {
-    match channel {
-        "wecom" => "企业微信",
-        "qq" => "QQ",
-        "wechat" => "微信",
-        _ => "",
-    }
+fn channel_label(channel: &str) -> String {
+    registry::lookup(channel)
+        .map(|spec| spec.label)
+        .unwrap_or_else(|| channel.to_owned())
 }
 
 fn bot_vault_entry_name(owner_id: i64, channel: &str) -> String {
@@ -1923,19 +2669,19 @@ async fn render_bot_account_view(
         .get("status")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let credential = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .map(|c| {
+    let credential = match account.get("credential").and_then(Value::as_object) {
+        Some(c) => {
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let hint = read_vault_hint(routes, &name);
+            let hint = read_vault_hint(routes, &name).await;
             let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            json!({"name": name, "hint": hint, "managed": managed})
-        });
+            Some(json!({"name": name, "hint": hint, "managed": managed}))
+        }
+        None => None,
+    };
     let identity = account
         .get("identity")
         .and_then(Value::as_object)
@@ -1954,9 +2700,20 @@ async fn render_bot_account_view(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("failed");
+            let qr_data_uri = if state == "waiting" {
+                login
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .and_then(crate::routes::mobile::qr_png_data_uri)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
             json!({
                 "state": state,
-                "qrDataUri": Value::Null,
+                "qrDataUri": qr_data_uri,
                 "detail": login.get("detail").and_then(Value::as_str).unwrap_or(""),
             })
         }
@@ -2003,19 +2760,19 @@ async fn render_github_account_view(
         .get("poll")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let credential = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .map(|c| {
+    let credential = match account.get("credential").and_then(Value::as_object) {
+        Some(c) => {
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let hint = read_vault_hint(routes, &name);
+            let hint = read_vault_hint(routes, &name).await;
             let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            json!({"name": name, "hint": hint, "managed": managed})
-        });
+            Some(json!({"name": name, "hint": hint, "managed": managed}))
+        }
+        None => None,
+    };
     let api_base = account
         .get("apiBaseUrl")
         .and_then(Value::as_str)
@@ -2046,6 +2803,7 @@ async fn render_github_account_view(
             "lastPollAtMs": poll.get("lastAtMs").cloned().unwrap_or(Value::Null),
             "nextPollAtMs": poll.get("nextAtMs").cloned().unwrap_or(Value::Null),
         },
+        "repoRules": github_repo_rules_view(account),
         "routerConversationId": router_id,
     })
 }
@@ -2077,8 +2835,8 @@ async fn handle_approve_outbox(
     };
     let state = item.get("state").and_then(Value::as_str).unwrap_or("");
     match state {
-        // A live draft approval enqueues and kicks Python's resident outbox executor.
-        "draft" => None,
+        // A draft approval needs the resident channel outbox executor.
+        "draft" => Some(channel_runtime_unavailable(method, path, request_id)),
         "queued" | "sending" | "unknown" | "sent" => {
             // If the owning channel account is enabled, let Python kick() if needed for non-sent states.
             if state != "sent" {
@@ -2091,7 +2849,7 @@ async fn handle_approve_outbox(
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false)
                             {
-                                return None;
+                                return Some(channel_runtime_unavailable(method, path, request_id));
                             }
                         }
                     }
@@ -2127,10 +2885,9 @@ async fn handle_approve_outbox(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_bot_account_update(
     routes: &NativeRoutes,
-    channel: &'static str,
+    channel: &str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -2215,7 +2972,6 @@ async fn handle_bot_account_update(
     }
 
     let enabled_opt = parsed.get("enabled").and_then(Value::as_bool);
-    let pair_opt = parsed.get("pair").and_then(Value::as_bool);
     let login_opt = parsed.get("login").and_then(Value::as_bool);
 
     let key = format!("u{owner_id}/account/{channel}");
@@ -2244,8 +3000,43 @@ async fn handle_bot_account_update(
                 request_id,
             ));
         }
-        match validate_channel_text_field(&parsed, "appId", 128) {
-            Ok(v) => app_id = Some(v),
+        let app_id_limit = if channel == "webhook" { 512 } else { 128 };
+        match validate_channel_text_field(&parsed, "appId", app_id_limit) {
+            Ok(v) => {
+                if channel == "webhook" {
+                    let allow_loopback_for_test =
+                        cfg!(test) && routes.test_webhook_loopback_allowed();
+                    if let Err(err) =
+                        platforms::webhook_validate_target_url(&v, allow_loopback_for_test)
+                    {
+                        return Some(channel_error(
+                            method,
+                            "invalid_update",
+                            &err.message,
+                            path,
+                            request_id,
+                        ));
+                    }
+                    if !allow_loopback_for_test {
+                        if let Err(detail) =
+                            crate::routes::http_client::validate_public_fetch_url_async(
+                                &v,
+                                Some("TOFU_WEBHOOK_ALLOW_HOSTS"),
+                            )
+                            .await
+                        {
+                            return Some(channel_error(
+                                method,
+                                "invalid_update",
+                                &detail,
+                                path,
+                                request_id,
+                            ));
+                        }
+                    }
+                }
+                app_id = Some(v);
+            }
             Err(msg) => {
                 return Some(channel_error(
                     method,
@@ -2312,7 +3103,7 @@ async fn handle_bot_account_update(
             }
             let cfg = routes.config_dir();
             let entry_clone = entry.clone();
-            let secret_opt = tokio::task::spawn_blocking(move || {
+            let secret_opt = crate::spawn_blocking(move || {
                 crate::routes::fernet::vault_get_entry(&cfg, &entry_clone)
             })
             .await
@@ -2343,7 +3134,7 @@ async fn handle_bot_account_update(
         Some(opt) => opt.is_some(),
     };
     if enabled_opt == Some(true) && login_opt != Some(true) {
-        if channel != "wechat" && app_id.is_none() {
+        if !matches!(channel, "wechat" | "telegram") && app_id.is_none() {
             return Some(channel_error(
                 method,
                 "invalid_update",
@@ -2352,7 +3143,7 @@ async fn handle_bot_account_update(
                 request_id,
             ));
         }
-        if !has_credential {
+        if channel != "webhook" && !has_credential {
             return Some(channel_error(
                 method,
                 "credential_missing",
@@ -2363,108 +3154,153 @@ async fn handle_bot_account_update(
         }
     }
 
-    // Dynamic fallthroughs for live probes, QR login, or active/enabling supervisor sessions.
-    if channel == "qq" && resolved_secret.is_some() && app_id.is_some() {
-        return None;
-    }
-    if login_opt == Some(true) {
-        return None;
-    }
-    if was_enabled || enabled_opt == Some(true) {
-        return None;
+    if channel == "wechat" {
+        if login_opt == Some(false) {
+            wechat::cancel_login(routes, owner_id);
+        }
+        if login_opt == Some(true) {
+            return Some(wechat::start_login(routes, method, path, request_id, owner_id).await);
+        }
     }
 
-    // Safe disabled -> disabled update (supervisor notify_account_changed is a guaranteed no-op).
+    // Verify platform credentials with one live probe before persisting to
+    // the vault or account record (C12/C14).
     let config_dir = routes.config_dir();
+    if channel == "qq" {
+        if let (Some(sec), Some(aid)) = (resolved_secret.as_deref(), app_id.as_deref()) {
+            let endpoints = routes.qq_endpoints_override();
+            if let Err(err) =
+                qq_bridge::probe_credentials(aid, sec, Some(&config_dir), endpoints.as_ref()).await
+            {
+                let (code, detail) = match err {
+                    qq_bridge::QQProbeError::AuthFailed(detail) => ("auth_failed", detail),
+                    qq_bridge::QQProbeError::Unavailable(detail) => ("qq_unavailable", detail),
+                };
+                return Some(channel_error(method, code, &detail, path, request_id));
+            }
+        }
+    } else if channel == "feishu" {
+        if let (Some(sec), Some(aid)) = (resolved_secret.as_deref(), app_id.as_deref()) {
+            let endpoints = routes.feishu_endpoints_override();
+            if let Err(err) =
+                feishu_bridge::probe_credentials(aid, sec, Some(&config_dir), endpoints.as_ref())
+                    .await
+            {
+                let (code, detail) = match err {
+                    feishu_bridge::FeishuProbeError::AuthFailed(detail) => ("auth_failed", detail),
+                    feishu_bridge::FeishuProbeError::Unavailable(detail) => {
+                        ("feishu_unavailable", detail)
+                    }
+                };
+                return Some(channel_error(method, code, &detail, path, request_id));
+            }
+        }
+    } else if channel == "telegram" {
+        if let Some(sec) = resolved_secret.as_deref() {
+            let endpoints = routes.telegram_endpoints_override();
+            match telegram_bridge::probe_credentials(sec, Some(&config_dir), endpoints.as_ref())
+                .await
+            {
+                Ok(handle) => {
+                    if app_id.is_none() {
+                        app_id = Some(handle);
+                    }
+                }
+                Err(err) => {
+                    let (code, detail) = match err {
+                        telegram_bridge::TelegramProbeError::AuthFailed(detail) => {
+                            ("auth_failed", detail)
+                        }
+                        telegram_bridge::TelegramProbeError::Unavailable(detail) => {
+                            ("telegram_unavailable", detail)
+                        }
+                    };
+                    return Some(channel_error(method, code, &detail, path, request_id));
+                }
+            }
+        }
+    }
+
     if let Some(sec) = pasted_secret {
         let cfg = config_dir.clone();
         let name = own_vault_name.clone();
         let note = format!("{label} bot channel secret (Tofu owner {owner_id})");
-        let save_res = tokio::task::spawn_blocking(move || {
+        let save_res = crate::spawn_blocking(move || {
             crate::routes::fernet::vault_set_entry(&cfg, &name, &sec, Some(&note))
         })
         .await;
         if !matches!(save_res, Ok(Ok(_))) {
-            return None;
+            return Some(v4_internal_error(
+                method,
+                "Failed to store the channel secret",
+                path,
+                request_id,
+            ));
         }
     }
 
     let moment = now_millis();
-    let mut saved_account = Map::new();
+    let credential = cred_update
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|(name, managed)| json!({"name":name,"managed":managed}));
+    let pairing_code = if parsed.get("pair").and_then(Value::as_bool) == Some(true)
+        || resolved_secret.is_some()
+        || enabled_opt == Some(true)
+    {
+        new_pairing_code()
+    } else {
+        String::new()
+    };
+    let mut saved_account = None;
     for _ in 0..4 {
         let (cur_opt, version) = match store_get(routes, &key).await {
             Ok(pair) => pair,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         };
-        let mut next = cur_opt.unwrap_or_default();
-        if next
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        if parsed.contains_key("appId") {
-            if let Some(ref aid) = app_id {
-                next.insert("appId".to_owned(), Value::String(aid.clone()));
-            }
-        }
-        if let Some(ref cu) = cred_update {
-            match cu {
-                None => {
-                    next.insert("credential".to_owned(), Value::Null);
-                }
-                Some((name, managed)) => {
-                    next.insert(
-                        "credential".to_owned(),
-                        json!({"name": name, "managed": managed}),
-                    );
-                }
-            }
-        }
-        if pair_opt == Some(false) {
-            next.insert("pairing".to_owned(), Value::Null);
-        } else if channel != "wechat"
-            && (pair_opt == Some(true)
-                || (next.get("identity").is_none_or(Value::is_null)
-                    && next.get("pairing").is_none_or(Value::is_null)
-                    && resolved_secret.is_some()))
-        {
-            next.insert(
-                "pairing".to_owned(),
-                json!({"code": new_pairing_code(), "createdAtMs": moment}),
-            );
-        }
-        if login_opt == Some(false) {
-            next.insert("login".to_owned(), Value::Null);
-        }
-        let has_cred_after = next
-            .get("credential")
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("name"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if enabled_opt == Some(false) || (login_opt == Some(false) && !has_cred_after) {
-            next.insert("enabled".to_owned(), Value::Bool(false));
-            next.insert(
-                "status".to_owned(),
-                json!({
-                    "state": "disabled",
-                    "detail": "",
-                    "updatedAtMs": moment,
-                    "connectedAtMs": Value::Null,
-                }),
-            );
-        }
+        let current = cur_opt.unwrap_or_default();
+        let plan = tofu_channels_router::channels::platforms::bots_apply_update(&json!({
+            "current": current,
+            "channel": channel,
+            "update": parsed,
+            "app_id": app_id,
+            "has_credential": cred_update.is_some(),
+            "credential": credential,
+            "has_secret": resolved_secret.is_some(),
+            "pairing_code": pairing_code,
+            "moment_ms": moment,
+        }));
+        let Some(next) = plan
+            .ok()
+            .and_then(|plan| plan["account"].as_object().cloned())
+        else {
+            return Some(v4_internal_error(
+                method,
+                "Invalid bot account update",
+                path,
+                request_id,
+            ));
+        };
         match store_put(routes, &key, next.clone(), version).await {
             Ok(_) => {
-                saved_account = next;
+                saved_account = Some(next);
                 break;
             }
             Err(err) if err.code == "database_conflict" => continue,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
     }
+    let Some(saved_account) = saved_account else {
+        let error = RouteStorageError::new(
+            "database_conflict",
+            "The channel account changed during this update",
+            false,
+            None,
+            None,
+        );
+        return Some(v4_storage_problem(method, &error, path, request_id, false));
+    };
+    routes.channel_supervisor_wake().notify_one();
 
     if let (Some(cu), Some(prev)) = (&cred_update, current_cred) {
         let prev_managed = prev
@@ -2479,7 +3315,7 @@ async fn handle_bot_account_update(
         if prev_managed && !prev_name.is_empty() && changed_or_cleared {
             let cfg = config_dir;
             let del_name = prev_name.to_owned();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 let _ = crate::routes::fernet::vault_delete_entry(&cfg, &del_name);
             })
             .await;
@@ -2490,7 +3326,6 @@ async fn handle_bot_account_update(
     Some(v4_json_response(method, StatusCode::OK, &view, request_id))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_github_account_update(
     routes: &NativeRoutes,
     method: &Method,
@@ -2514,10 +3349,33 @@ async fn handle_github_account_update(
             request_id,
         ));
     }
-    const GH_FIELDS: &[&str] = &["enabled", "token", "credentialName", "apiBaseUrl"];
+    const GH_FIELDS: &[&str] = &[
+        "enabled",
+        "token",
+        "credentialName",
+        "apiBaseUrl",
+        "repoRules",
+    ];
     let parsed = match parse_json_body(body, headers, false, true, Some(GH_FIELDS)) {
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let repo_rules_update = match parsed.get("repoRules") {
+        None => None,
+        Some(raw_rules) => {
+            match tofu_channels_router::channels::github::normalize_repo_rules(raw_rules) {
+                Ok(rules) => Some(rules),
+                Err(err) => {
+                    return Some(channel_error(
+                        method,
+                        "invalid_update",
+                        &err.message,
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+        }
     };
     let enabled_opt = match parsed.get("enabled") {
         None | Some(Value::Null) => None,
@@ -2534,7 +3392,7 @@ async fn handle_github_account_update(
     };
 
     let key = format!("u{owner_id}/account/github");
-    let (account_opt, _) = match store_get(routes, &key).await {
+    let (account_opt, account_version) = match store_get(routes, &key).await {
         Ok(pair) => pair,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
@@ -2550,6 +3408,7 @@ async fn handle_github_account_update(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_GITHUB_API_BASE)
         .to_owned();
+    let previous_api_base = api_base.clone();
     if let Some(raw_base) = parsed.get("apiBaseUrl") {
         if was_enabled && enabled_opt != Some(false) {
             return Some(channel_error(
@@ -2622,6 +3481,11 @@ async fn handle_github_account_update(
             };
             if (entry.starts_with("skill.") || entry.starts_with("channel."))
                 && entry != own_vault_name
+                && !(github_managed_entry(&own_vault_name, &entry)
+                    && account
+                        .get("credential")
+                        .and_then(|credential| credential["name"].as_str())
+                        == Some(entry.as_str()))
             {
                 return Some(channel_error(
                     method,
@@ -2631,16 +3495,7 @@ async fn handle_github_account_update(
                     request_id,
                 ));
             }
-            let cfg = routes.config_dir();
-            let entry_clone = entry.clone();
-            let tok_opt = tokio::task::spawn_blocking(move || {
-                crate::routes::fernet::vault_get_entry(&cfg, &entry_clone)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
-            let Some(t) = tok_opt.filter(|s| !s.is_empty()) else {
+            let Some(t) = read_github_credential(routes, &entry).await else {
                 return Some(channel_error(
                     method,
                     "credential_missing",
@@ -2650,7 +3505,7 @@ async fn handle_github_account_update(
                 ));
             };
             token = Some(t);
-            let managed = entry == own_vault_name;
+            let managed = github_managed_entry(&own_vault_name, &entry);
             cred_update = Some(Some((entry, managed)));
         }
     }
@@ -2666,25 +3521,76 @@ async fn handle_github_account_update(
     }
 
     let current_cred = account.get("credential").and_then(Value::as_object);
+    let current_name = current_cred
+        .and_then(|credential| credential.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    if let Some(execution) = routes.task_execution().cloned() {
+        let changed_base = api_base != previous_api_base;
+        if changed_base && cred_update.is_none() {
+            if enabled_opt == Some(true) {
+                return Some(channel_error(
+                    method,
+                    "credential_missing",
+                    "Select a credential for the new GitHub API URL",
+                    path,
+                    request_id,
+                ));
+            }
+            // A stored token was verified for the previous API URL.
+            cred_update = Some(None);
+        }
+        if token.is_none() && enabled_opt == Some(true) {
+            if let Some(name) = current_name {
+                token = read_github_credential(routes, name).await;
+            }
+            if token.is_none() {
+                return Some(channel_error(
+                    method,
+                    "credential_missing",
+                    "Add a GitHub token before enabling the account",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        if enabled_opt.is_none()
+            && !changed_base
+            && cred_update.is_none()
+            && repo_rules_update.is_none()
+        {
+            let view = render_github_account_view(routes, owner_id, &account).await;
+            return Some(v4_json_response(method, StatusCode::OK, &view, request_id));
+        }
+        return Some(
+            commit_github_account_update(
+                routes,
+                method,
+                path,
+                request_id,
+                owner_id,
+                &key,
+                account_version,
+                account,
+                enabled_opt,
+                changed_base,
+                parsed.contains_key("token"),
+                api_base,
+                cred_update,
+                repo_rules_update,
+                token,
+                execution,
+            )
+            .await,
+        );
+    }
+
     if token.is_none()
         && (enabled_opt == Some(true) || parsed.contains_key("apiBaseUrl"))
         && cred_update.is_none()
     {
-        if let Some(cur_name) = current_cred
-            .and_then(|c| c.get("name"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            let cfg = routes.config_dir();
-            let cur_owned = cur_name.to_owned();
-            token = tokio::task::spawn_blocking(move || {
-                crate::routes::fernet::vault_get_entry(&cfg, &cur_owned)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .filter(|s| !s.is_empty());
+        if let Some(cur_name) = current_name {
+            token = read_github_credential(routes, cur_name).await;
         }
         if enabled_opt == Some(true) && token.is_none() {
             return Some(channel_error(
@@ -2697,12 +3603,22 @@ async fn handle_github_account_update(
         }
     }
 
-    // Any token probe or active/enabling supervisor transition falls through cleanly to Python.
-    if token.is_some() || was_enabled || enabled_opt == Some(true) {
-        return None;
+    let pure_repo_rules = repo_rules_update.is_some()
+        && token.is_none()
+        && enabled_opt.is_none()
+        && !parsed.contains_key("apiBaseUrl")
+        && cred_update.is_none();
+    if token.is_some() || (!pure_repo_rules && (was_enabled || enabled_opt == Some(true))) {
+        return Some(channel_error(
+            method,
+            "github_unavailable",
+            "Token probing and supervisor sessions require the native channel runtime",
+            path,
+            request_id,
+        ));
     }
 
-    // Safe disabled -> disabled update with no GitHub network probe.
+    // Safe disabled -> disabled update (or pure repoRules update) with no GitHub network probe.
     let moment = now_millis();
     let mut saved_account = Map::new();
     for _ in 0..4 {
@@ -2711,12 +3627,13 @@ async fn handle_github_account_update(
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         };
         let mut next = cur_opt.unwrap_or_default();
-        if next
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+        if !pure_repo_rules
+            && next
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         {
-            return None;
+            return Some(channel_runtime_unavailable(method, path, request_id));
         }
         if parsed.contains_key("apiBaseUrl") {
             let stored = if api_base == DEFAULT_GITHUB_API_BASE {
@@ -2725,6 +3642,9 @@ async fn handle_github_account_update(
                 Value::String(api_base.clone())
             };
             next.insert("apiBaseUrl".to_owned(), stored);
+        }
+        if let Some(ref rules) = repo_rules_update {
+            next.insert("repoRules".to_owned(), Value::Array(rules.clone()));
         }
         if let Some(ref cu) = cred_update {
             match cu {
@@ -2774,7 +3694,7 @@ async fn handle_github_account_update(
         if prev_managed && !prev_name.is_empty() && changed_or_cleared {
             let cfg = routes.config_dir();
             let del_name = prev_name.to_owned();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 let _ = crate::routes::fernet::vault_delete_entry(&cfg, &del_name);
             })
             .await;
@@ -2783,6 +3703,257 @@ async fn handle_github_account_update(
 
     let view = render_github_account_view(routes, owner_id, &saved_account).await;
     Some(v4_json_response(method, StatusCode::OK, &view, request_id))
+}
+
+async fn read_github_credential(routes: &NativeRoutes, name: &str) -> Option<String> {
+    let config_dir = routes.config_dir();
+    let name = name.to_owned();
+    crate::spawn_blocking(move || crate::routes::fernet::vault_get_entry(&config_dir, &name))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .filter(|token| !token.is_empty())
+}
+
+fn github_managed_entry(base: &str, name: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|version| {
+                version.len() == 24
+                    && version
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_github_account_update(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    key: &str,
+    version: i64,
+    account: Map<String, Value>,
+    enabled: Option<bool>,
+    change_base: bool,
+    pasted: bool,
+    base: String,
+    credential_update: Option<Option<(String, bool)>>,
+    repo_rules_update: Option<Vec<Value>>,
+    token: Option<String>,
+    execution: crate::routes::execution::SharedTaskExecutionPort,
+) -> Response<BoxBody> {
+    let unavailable = || {
+        channel_error(
+            method,
+            "github_unavailable",
+            "The GitHub account update could not be verified or committed",
+            path,
+            request_id,
+        )
+    };
+    let mut account = account;
+    let previous = account.get("credential").cloned().unwrap_or(Value::Null);
+    if change_base {
+        account.remove("identity");
+        account.remove("frontierAtMs");
+        account.remove("poll");
+    }
+    let previous_name = previous["name"].as_str().unwrap_or("");
+    let managed_base = github_vault_entry_name(owner);
+    let staged = if pasted {
+        let Ok(suffix) = random_hex(12) else {
+            return unavailable();
+        };
+        Some(format!("{managed_base}.{suffix}"))
+    } else {
+        None
+    };
+    let credential = if let Some(staged) = staged.as_ref() {
+        json!({"name": staged, "managed": true})
+    } else if let Some(update) = credential_update.as_ref() {
+        match update {
+            Some((name, managed)) => {
+                // A reserved managed entry can only be selected while it is
+                // the current account pointer. After rotation it can be retired safely.
+                if *managed && name != previous_name {
+                    return channel_error(
+                        method,
+                        "invalid_update",
+                        "That credential vault entry is reserved",
+                        path,
+                        request_id,
+                    );
+                }
+                json!({"name": name, "managed": managed})
+            }
+            None => Value::Null,
+        }
+    } else {
+        previous.clone()
+    };
+    let moment = now_millis();
+    let must_write_credential = credential_update.is_some();
+    let next = if let Some(token) = token.as_ref() {
+        let mut update = Map::new();
+        if let Some(enabled) = enabled {
+            update.insert("enabled".into(), json!(enabled));
+        }
+        if change_base {
+            update.insert("apiBaseUrl".into(), Value::Null);
+        }
+        if let Some(rules) = repo_rules_update.as_ref() {
+            update.insert("repoRules".into(), Value::Array(rules.clone()));
+        }
+        let active_identity = account
+            .get("identity")
+            .and_then(|identity| identity["uid"].as_str())
+            .filter(|_| {
+                account.get("enabled").and_then(Value::as_bool) == Some(true)
+                    && enabled != Some(false)
+            })
+            .map(str::to_owned);
+        let plan = json!({
+            "current": account, "update": update, "api_base": base,
+            "has_credential": true, "credential": credential, "moment_ms": moment,
+        });
+        let probe_token = token.clone();
+        let verified = crate::spawn_blocking(move || {
+            execution.prepare_github_account(owner, &probe_token, &plan)
+        })
+        .await;
+        let Ok(Ok(value)) = verified else {
+            return unavailable();
+        };
+        if let Some(code) = value["error"].as_str() {
+            let detail = match code {
+                "auth_failed" => "GitHub rejected the token",
+                "token_unsupported" => "GitHub notifications require a personal access token (classic) with repo or notifications scope",
+                "identity_unavailable" => "GitHub GET /user did not return an account identity",
+                "rate_limited" => "GitHub rate limited the account verification",
+                "invalid_update" => "The GitHub account update is invalid",
+                _ => return unavailable(),
+            };
+            return channel_error(method, code, detail, path, request_id);
+        }
+        let Some(next) = value["account"].as_object().cloned() else {
+            return unavailable();
+        };
+        let identity = next
+            .get("identity")
+            .and_then(|identity| identity["uid"].as_str());
+        if identity.is_none_or(str::is_empty) {
+            return unavailable();
+        }
+        if active_identity.is_some() && active_identity.as_deref() != identity {
+            return channel_error(
+                method,
+                "invalid_update",
+                "Disable the GitHub account before changing its identity",
+                path,
+                request_id,
+            );
+        }
+        let verified = next.get("credential").unwrap_or(&Value::Null);
+        if verified["name"] != credential["name"]
+            || verified["managed"] != credential["managed"]
+            || verified["verifiedFingerprint"] != sha256_hex(token.as_bytes())
+        {
+            return unavailable();
+        }
+        if let Some(staged) = staged.as_ref() {
+            let cfg = routes.config_dir();
+            let staged = staged.clone();
+            let token = token.clone();
+            let created = crate::spawn_blocking(move || {
+                crate::routes::fernet::vault_create_entry_unique(
+                    &cfg,
+                    &staged,
+                    &token,
+                    Some("GitHub channel token"),
+                )
+            })
+            .await;
+            if !matches!(created, Ok(Ok(_))) {
+                return unavailable();
+            }
+        }
+        next
+    } else {
+        // Disabling and clearing need no credential verification and work even
+        // while the provider is offline.
+        let mut next = account;
+        if change_base {
+            next.insert(
+                "apiBaseUrl".into(),
+                if base == DEFAULT_GITHUB_API_BASE {
+                    Value::Null
+                } else {
+                    json!(base)
+                },
+            );
+        }
+        if must_write_credential {
+            next.insert("credential".into(), credential);
+        }
+        if let Some(rules) = repo_rules_update {
+            next.insert("repoRules".into(), Value::Array(rules));
+        }
+        if enabled == Some(false) || (must_write_credential && next["credential"].is_null()) {
+            next.insert("enabled".into(), json!(false));
+            next.insert(
+                "status".into(),
+                json!({"state":"disabled","detail":"",
+                "updatedAtMs":moment,"connectedAtMs":null}),
+            );
+        }
+        next
+    };
+    let put = store_put(routes, key, next.clone(), version).await;
+    if let Err(error) = put {
+        if error.code == "database_conflict" {
+            if let Some(staged) = staged {
+                retire_github_credential(routes, staged).await;
+            }
+            return v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "database_conflict",
+                "GitHub settings changed while this update was being verified",
+                path,
+                request_id,
+            );
+        }
+        // A lost response can hide a successful CAS. Keep the uniquely staged
+        // credential available until a later update proves it is retired.
+        return v4_storage_problem(method, &error, path, request_id, false);
+    }
+    if previous["managed"] == true
+        && github_managed_entry(&managed_base, previous_name)
+        && next
+            .get("credential")
+            .and_then(|credential| credential["name"].as_str())
+            != Some(previous_name)
+    {
+        retire_github_credential(routes, previous_name.into()).await;
+    }
+    routes.channel_supervisor_wake().notify_one();
+    if let Some(execution) = routes.task_execution().cloned() {
+        let _ = crate::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
+    }
+    let view = render_github_account_view(routes, owner, &next).await;
+    v4_json_response(method, StatusCode::OK, &view, request_id)
+}
+
+async fn retire_github_credential(routes: &NativeRoutes, name: String) {
+    let cfg = routes.config_dir();
+    let _ =
+        crate::spawn_blocking(move || crate::routes::fernet::vault_delete_entry(&cfg, &name)).await;
 }
 
 #[cfg(test)]
@@ -2809,5 +3980,198 @@ mod tests {
         assert_eq!(wc.kind, "uid");
         assert!(parse_thread_key("wecom:uid:UPPER").is_err());
         assert!(parse_thread_key("wecom:uid:0189").is_err());
+    }
+
+    #[tokio::test]
+    async fn inbound_500_returns_generic_detail_without_leaking_internal_message() {
+        use crate::routes::ApiStoragePort;
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+
+        const LEAK_SENTINEL: &str = "internal-sqlite-dsn://admin:s3cr3t@127.0.0.1/channels";
+
+        struct FailingStore;
+        impl ApiStoragePort for FailingStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Err(RouteStorageError::new(
+                    "database_internal",
+                    LEAK_SENTINEL,
+                    false,
+                    None,
+                    None,
+                ))
+            }
+
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Err(RouteStorageError::new(
+                    "database_internal",
+                    LEAK_SENTINEL,
+                    false,
+                    None,
+                    None,
+                ))
+            }
+        }
+
+        let routes = NativeRoutes::with_store(Arc::new(FailingStore));
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        for (path, body, req_id) in [
+            (
+                "/api/v4/channels/feishu/inbound",
+                br#"{"type":"event_callback"}"#.as_slice(),
+                "req-feishu-500",
+            ),
+            (
+                "/api/v4/channels/webhook/inbound",
+                br#"{"text":"hello"}"#.as_slice(),
+                "req-webhook-500",
+            ),
+        ] {
+            let resp = handle(
+                &routes,
+                &Method::POST,
+                path,
+                None,
+                &headers,
+                body,
+                None,
+                req_id,
+            )
+            .await
+            .expect("inbound route handled");
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+            let raw_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            assert!(
+                !raw_text.contains(LEAK_SENTINEL) && !raw_text.contains("s3cr3t"),
+                "{path} leaked internal error in body: {raw_text}"
+            );
+            let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
+            assert_eq!(parsed["code"], json!("internal_error"), "{path}");
+            assert_eq!(
+                parsed["detail"],
+                json!("Inbound event processing failed"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_workspace_attachment_rejects_symlink_and_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let valid = root.join("ok.png");
+        std::fs::write(&valid, b"png-bytes").unwrap();
+        assert_eq!(
+            read_workspace_attachment(&valid, std::slice::from_ref(&root)),
+            Some(b"png-bytes".to_vec())
+        );
+
+        let limit =
+            u64::try_from(tofu_channels_router::channels::attachments::size_below_bytes()).unwrap();
+        let oversized = root.join("oversized.png");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(limit)
+            .unwrap();
+        assert!(read_workspace_attachment(&oversized, std::slice::from_ref(&root)).is_none());
+
+        #[cfg(unix)]
+        {
+            let link_inside = root.join("link.png");
+            std::os::unix::fs::symlink(&valid, &link_inside).unwrap();
+            assert_eq!(
+                read_workspace_attachment(&link_inside, std::slice::from_ref(&root)),
+                None
+            );
+
+            let secret = outside.join("secret.png");
+            std::fs::write(&secret, b"secret").unwrap();
+            let escape_dir = root.join("escape");
+            std::os::unix::fs::symlink(&outside, &escape_dir).unwrap();
+            assert_eq!(
+                read_workspace_attachment(&escape_dir.join("secret.png"), &[root]),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_vault_hint_rejects_symlink_fifo_and_oversize() {
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+        use std::sync::Arc;
+
+        struct NoopStore;
+        impl ApiStoragePort for NoopStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cfg_dir = data_dir.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(NoopStore)).with_data_dir(&data_dir);
+        let vault = cfg_dir.join("credentials_vault.json");
+
+        assert_eq!(read_vault_hint(&routes, "tok").await, "");
+        std::fs::write(&vault, r#"{"entries":{"tok":{"hint":"sk-***9"}}}"#).unwrap();
+        assert_eq!(read_vault_hint(&routes, "tok").await, "sk-***9");
+
+        let prefix = r#"{"entries":{"tok":{"hint":"sk-***9"}},"pad":""#;
+        let suffix = r#""}"#;
+        std::fs::write(
+            &vault,
+            format!(
+                "{prefix}{}{suffix}",
+                "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len())
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_vault_hint(&routes, "tok").await, "");
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside_vault.json");
+            std::fs::write(&outside, r#"{"entries":{"tok":{"hint":"leak"}}}"#).unwrap();
+            std::fs::remove_file(&vault).unwrap();
+            std::os::unix::fs::symlink(&outside, &vault).unwrap();
+            assert_eq!(read_vault_hint(&routes, "tok").await, "");
+
+            std::fs::remove_file(&vault).unwrap();
+            crate::test_fs_helpers::make_fifo(&vault);
+            let got = crate::test_fs_helpers::run_async_no_fifo_block(
+                &vault,
+                false,
+                "read_vault_hint FIFO",
+                read_vault_hint(&routes, "tok"),
+            )
+            .await;
+            assert_eq!(got, "");
+        }
     }
 }

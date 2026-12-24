@@ -1,148 +1,707 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<title>Tofu Relay — Sign In</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>登录 · Tofu</title>
 <style>
   :root {
-    --bg: #0e1117; --panel: #1a1f2c; --panel-2: #232a3a;
-    --border: #2a3142; --text: #e6e8eb; --text-dim: #9aa3af;
-    --accent: #5cb38a; --accent-2: #7ab8e8; --danger: #e25;
+    --paper: #f6f1e6;
+    --paper-deep: #efe7d6;
+    --card: #fffdf7;
+    --ink: #1c1820;
+    --muted: #716778;
+    --line: #e3d9c8;
+    --accent: #d9573b;
+    --accent-deep: #bd452c;
+    --accent-soft: #f8e2d9;
+    --green: #2f6f5e;
+    --green-soft: #e2efe9;
+    --danger: #b83232;
+    --danger-soft: #fbe6e3;
+    --shadow: 0 24px 70px rgba(45, 31, 20, .14), 0 2px 8px rgba(45, 31, 20, .06);
+    color-scheme: light;
   }
   * { box-sizing: border-box; }
-  html, body { margin:0; height:100vh; background:var(--bg); color:var(--text);
-    font:14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display:flex; align-items:center; justify-content:center; }
-  .card { background:var(--panel); border:1px solid var(--border);
-    border-radius:8px; padding:32px; width:360px; box-shadow:0 8px 32px rgba(0,0,0,0.5); }
-  h1 { margin:0 0 4px; font-size:22px; text-align:center; }
-  .subtitle { text-align:center; color:var(--text-dim); margin-bottom:24px; font-size:13px; }
-  label { display:block; color:var(--text-dim); margin:12px 0 4px; font-size:12px; }
-  input { width:100%; background:var(--bg); border:1px solid var(--border);
-    color:var(--text); padding:9px 12px; border-radius:6px; font-size:14px; font-family:inherit; }
-  input:focus { outline:none; border-color:var(--accent); }
-  .btn { width:100%; margin-top:18px; background:var(--accent); color:#061712;
-    border:0; padding:10px; border-radius:6px; font-weight:600; font-size:14px;
-    cursor:pointer; }
-  .btn:hover { filter:brightness(1.1); }
-  .switch { text-align:center; margin-top:18px; color:var(--text-dim);
-    font-size:13px; }
-  .switch a { color:var(--accent-2); cursor:pointer; }
-  .err { background:rgba(238,34,85,0.12); border-left:3px solid var(--danger);
-    padding:8px 10px; margin-top:14px; font-size:13px; border-radius:4px;
-    display:none; }
-  .err.visible { display:block; }
-  .ok { background:rgba(80,180,160,0.12); border-left:3px solid var(--accent);
-    padding:8px 10px; margin-top:14px; font-size:13px; border-radius:4px;
-    display:none; }
-  .ok.visible { display:block; }
+  html, body { min-height: 100%; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 18px;
+    background:
+      radial-gradient(1100px 700px at 8% -10%, #fff8e8 0%, transparent 58%),
+      radial-gradient(900px 600px at 108% 112%, #f4dfd3 0%, transparent 52%),
+      linear-gradient(160deg, var(--paper) 0%, var(--paper-deep) 100%);
+    color: var(--ink);
+    font: 14px/1.55 "Plus Jakarta Sans", "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    opacity: .38;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.72' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='.16'/%3E%3C/svg%3E");
+    mix-blend-mode: multiply;
+  }
+  .wrap { position: relative; width: 100%; max-width: 430px; }
+  .brand { display: flex; align-items: center; gap: 13px; margin: 0 4px 20px; }
+  .brand img { width: 48px; height: 48px; filter: drop-shadow(0 8px 16px rgba(90, 60, 30, .16)); }
+  .brand-name { font-size: 25px; font-weight: 800; letter-spacing: -.03em; line-height: 1; }
+  .brand-tag { margin-top: 5px; color: var(--muted); font-size: 12px; letter-spacing: .04em; }
+  .card {
+    position: relative;
+    background: var(--card);
+    border: 1px solid rgba(198, 181, 155, .62);
+    border-radius: 22px;
+    padding: 30px 30px 24px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .card::after {
+    content: "";
+    position: absolute;
+    top: -90px;
+    right: -70px;
+    width: 190px;
+    height: 190px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(217, 87, 59, .12), transparent 68%);
+    pointer-events: none;
+  }
+  .mode-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  .mode-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 10px; border-radius: 999px;
+    background: var(--green-soft); color: var(--green);
+    font-size: 11px; font-weight: 700; letter-spacing: .04em;
+  }
+  .mode-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .mode-pill.private { background: var(--accent-soft); color: var(--accent-deep); }
+  .server { color: var(--muted); font-size: 11px; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  h1 { margin: 0; font-size: 24px; line-height: 1.22; letter-spacing: -.025em; }
+  .sub { margin: 7px 0 22px; color: var(--muted); font-size: 13px; }
+  .pane { animation: rise .24s ease-out; }
+  @keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  .hidden { display: none !important; }
+  label { display: block; margin: 13px 0 6px; color: #4d4454; font-size: 12px; font-weight: 700; letter-spacing: .02em; }
+  .field { position: relative; }
+  input {
+    width: 100%;
+    height: 44px;
+    padding: 0 13px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    background: #fffefa;
+    color: var(--ink);
+    font: inherit;
+    font-size: 14px;
+    outline: none;
+    transition: border-color .16s, box-shadow .16s, background .16s;
+  }
+  input::placeholder { color: #a69baa; }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(217, 87, 59, .13); background: #fff; }
+  .field input { padding-right: 62px; }
+  .reveal {
+    position: absolute; right: 7px; top: 7px; height: 30px;
+    padding: 0 9px; border: 0; border-radius: 7px;
+    background: transparent; color: var(--muted);
+    font: inherit; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .reveal:hover { background: var(--paper); color: var(--ink); }
+  .btn {
+    width: 100%; height: 46px; margin-top: 20px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+    border: 0; border-radius: 12px;
+    background: linear-gradient(180deg, #e36346, var(--accent));
+    color: #fff; font: inherit; font-size: 14px; font-weight: 800; letter-spacing: .015em;
+    cursor: pointer;
+    box-shadow: 0 9px 20px rgba(217, 87, 59, .24);
+    transition: transform .14s, box-shadow .14s, filter .14s;
+  }
+  .btn:hover { filter: brightness(1.04); box-shadow: 0 11px 24px rgba(217, 87, 59, .3); }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .62; cursor: wait; box-shadow: none; }
+  .btn.secondary {
+    margin-top: 10px;
+    background: transparent; color: var(--ink);
+    border: 1px solid var(--line); box-shadow: none;
+  }
+  .btn.secondary:hover { background: var(--paper); filter: none; }
+  .spinner {
+    width: 15px; height: 15px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.42); border-top-color: #fff;
+    animation: spin .7s linear infinite;
+  }
+  .btn.secondary .spinner { border-color: rgba(28,24,32,.2); border-top-color: var(--ink); }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .msg {
+    display: none; margin-top: 14px; padding: 10px 12px;
+    border-radius: 10px; font-size: 12.5px; line-height: 1.45;
+  }
+  .msg.show { display: block; }
+  .msg.error { background: var(--danger-soft); color: var(--danger); border: 1px solid #f2c9c3; }
+  .msg.ok { background: var(--green-soft); color: var(--green); border: 1px solid #c9e2d6; }
+  .msg.warn { background: #fbf3dd; color: #7a5a16; border: 1px solid #ebd9a8; }
+  .switch { margin-top: 17px; text-align: center; color: var(--muted); font-size: 12.5px; }
+  .switch button {
+    border: 0; background: transparent; padding: 0 2px;
+    color: var(--accent-deep); font: inherit; font-weight: 700; cursor: pointer;
+  }
+  .switch button:hover { text-decoration: underline; }
+  details.advanced { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 15px; }
+  details.advanced summary {
+    cursor: pointer; color: var(--muted); font-size: 12px; font-weight: 700;
+    list-style: none; display: flex; align-items: center; gap: 6px;
+  }
+  details.advanced summary::-webkit-details-marker { display: none; }
+  details.advanced summary::before { content: "+"; font-size: 15px; line-height: 1; color: var(--accent); }
+  details.advanced[open] summary::before { content: "−"; }
+  details.advanced p { margin: 9px 0 0; color: var(--muted); font-size: 11.5px; }
+  .token-row { display: flex; gap: 8px; margin-top: 10px; }
+  .token-row input { height: 40px; font-size: 12px; }
+  .token-row .btn { width: auto; margin: 0; height: 40px; padding: 0 14px; flex: 0 0 auto; font-size: 12px; border-radius: 10px; box-shadow: none; }
+  .foot { margin: 17px 4px 0; text-align: center; color: #877c8d; font-size: 11px; }
+  .foot code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; }
+  .secure-note { display: flex; gap: 8px; align-items: flex-start; margin-top: 16px; padding: 10px 11px; border-radius: 10px; background: #f7f2e6; color: var(--muted); font-size: 11.5px; }
+  .secure-note svg { flex: 0 0 auto; margin-top: 1px; }
+  @media (max-width: 460px) {
+    body { padding: 18px 12px; align-items: flex-start; }
+    .brand { margin-top: 4px; }
+    .card { padding: 24px 20px 20px; border-radius: 18px; }
+    h1 { font-size: 22px; }
+    .server { display: none; }
+  }
 </style>
 </head>
 <body>
-<div class="card">
-  <h1><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-3px" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><circle cx="16" cy="8" r="3.5"/><circle cx="18.5" cy="17" r="2"/></svg> Tofu Relay</h1>
-  <div class="subtitle" id="subtitle">登录以管理 API 密钥与余额</div>
-
-  <div id="loginPane">
-    <label>邮箱</label>
-    <input type="email" id="loginEmail" autocomplete="username">
-    <label>密码</label>
-    <input type="password" id="loginPassword" autocomplete="current-password" onkeypress="if(event.key==='Enter')doLogin()">
-    <button class="btn" onclick="doLogin()">登录</button>
-    <div class="switch">还没有账号? <a onclick="showSignup()">注册</a></div>
+<main class="wrap">
+  <div class="brand">
+    <img src="static/icons/tofu-welcome.svg" alt="" width="48" height="48">
+    <div>
+      <div class="brand-name">Tofu</div>
+      <div class="brand-tag">你的本地 AI 工作台</div>
+    </div>
   </div>
 
-  <div id="signupPane" style="display:none">
-    <label>邮箱</label>
-    <input type="email" id="signupEmail" autocomplete="username">
-    <label>密码 (≥ 8 字符)</label>
-    <input type="password" id="signupPassword" autocomplete="new-password">
-    <label>显示名 (可选)</label>
-    <input type="text" id="signupDisplayName">
-    <button class="btn" onclick="doSignup()">注册</button>
-    <div class="switch">已有账号? <a onclick="showLogin()">登录</a></div>
-  </div>
+  <section class="card" aria-labelledby="authTitle">
+    <div class="mode-row">
+      <span id="modePill" class="mode-pill">本地实例</span>
+      <span id="serverLabel" class="server" title=""></span>
+    </div>
 
-  <div class="err" id="err"></div>
-  <div class="ok" id="ok"></div>
-</div>
+    <h1 id="authTitle">登录到 Tofu</h1>
+    <p id="authSubtitle" class="sub">使用你的账号继续。</p>
+
+    <div id="setupPane" class="pane hidden">
+      <form id="setupForm" autocomplete="on" novalidate>
+        <label for="setupEmail" data-i18n="email">邮箱</label>
+        <input id="setupEmail" name="email" type="email" inputmode="email" autocomplete="username" placeholder="you@example.com" required>
+        <label for="setupPassword" data-i18n="password">密码</label>
+        <div class="field">
+          <input id="setupPassword" name="password" type="password" autocomplete="new-password" placeholder="至少 8 个字符" minlength="8" required>
+          <button class="reveal" type="button" data-reveal="setupPassword" aria-label="显示密码">显示</button>
+        </div>
+        <label for="setupConfirm" data-i18n="confirm">确认密码</label>
+        <div class="field">
+          <input id="setupConfirm" name="confirm" type="password" autocomplete="new-password" placeholder="再输入一次" minlength="8" required>
+          <button class="reveal" type="button" data-reveal="setupConfirm" aria-label="显示密码">显示</button>
+        </div>
+        <label for="setupName"><span data-i18n="displayName">显示名称</span> <span style="font-weight:400;color:var(--muted)" data-i18n="optional">（可选）</span></label>
+        <input id="setupName" name="display_name" type="text" autocomplete="name" maxlength="80" placeholder="Owner">
+        <button id="setupSubmit" class="btn" type="submit"><span class="label">创建管理员账号</span></button>
+      </form>
+      <div id="setupMsg" class="msg" role="alert"></div>
+      <div class="secure-note">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+        <span>首次设置会创建这个实例唯一的管理员账号。完成后，其他设备必须使用该账号登录。</span>
+      </div>
+    </div>
+
+    <div id="loginPane" class="pane hidden">
+      <form id="loginForm" autocomplete="on" novalidate>
+        <label for="loginEmail" data-i18n="email">邮箱</label>
+        <input id="loginEmail" name="email" type="email" inputmode="email" autocomplete="username" placeholder="you@example.com" required>
+        <label for="loginPassword" data-i18n="password">密码</label>
+        <div class="field">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required>
+          <button class="reveal" type="button" data-reveal="loginPassword" aria-label="显示密码">显示</button>
+        </div>
+        <button id="loginSubmit" class="btn" type="submit"><span class="label">登录</span></button>
+      </form>
+      <div id="loginMsg" class="msg" role="alert"></div>
+      <div id="toSetup" class="switch hidden">还没有账号？<button type="button" data-pane="setup">创建管理员账号</button></div>
+    </div>
+
+    <div id="tokenPane" class="pane hidden">
+      <p class="sub" style="margin-top:0">这台实例需要私有访问链接或令牌。粘贴后即可在当前浏览器登录。</p>
+      <label for="tokenInput" data-i18n="tokenLabel">私有登录链接或令牌</label>
+      <input id="tokenInput" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴完整链接，或 tofu_admin_…">
+      <button id="tokenSubmit" class="btn" type="button"><span class="label">使用链接登录</span></button>
+      <div id="tokenMsg" class="msg" role="alert"></div>
+    </div>
+
+    <details id="loginHelp" class="advanced">
+      <summary><span data-i18n="helpSummary">不知道账号密码在哪里？</span></summary>
+      <div id="loginHelpBody" style="margin-top:9px;color:var(--muted);font-size:12px;line-height:1.6">
+        <p style="margin:0 0 6px">本地打开 <code>localhost</code> 时默认免密进入，通过公网链接访问时需要账号密码或免密登录链接：</p>
+        <ol style="margin:0;padding-left:18px">
+          <li style="margin-bottom:5px">在运行 ToFu 的电脑打开 <strong>设置 → 网络 → 公网访问</strong>，即可查看当前登录账号、直接重置密码，或一键复制<strong>免密登录链接 / 手机扫码</strong>。</li>
+          <li>或在服务器终端执行 <code>tofu ctl login-url</code> 生成一条免密登录链接，直接打开或粘贴到下方「使用私有访问链接」即可进入。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details id="advanced" class="advanced">
+      <summary><span data-i18n="advanced">使用私有访问链接</span></summary>
+      <p>如果你收到的是带有 <code>?token=…</code> 的登录链接，可以在这里粘贴。令牌只会写入当前浏览器的安全 Cookie。</p>
+      <div class="token-row">
+        <input id="advancedToken" type="text" autocomplete="off" spellcheck="false" placeholder="https://…/?token=…">
+        <button id="advancedTokenSubmit" class="btn" type="button">使用</button>
+      </div>
+      <div id="advancedMsg" class="msg" role="alert"></div>
+    </details>
+  </section>
+
+  <div class="foot">
+    <span data-i18n="address">地址</span> <code id="originLabel"></code> · Tofu <span id="versionLabel"></span>
+  </div>
+</main>
 
 <script>
-'use strict';
+(function () {
+  'use strict';
 
-function showLogin() {
-  document.getElementById('loginPane').style.display = '';
-  document.getElementById('signupPane').style.display = 'none';
-  document.getElementById('subtitle').textContent = '登录以管理 API 密钥与余额';
-  hideMsgs();
-}
-function showSignup() {
-  document.getElementById('loginPane').style.display = 'none';
-  document.getElementById('signupPane').style.display = '';
-  document.getElementById('subtitle').textContent = '注册一个新账号开始使用';
-  hideMsgs();
-}
-function showErr(msg) {
-  const el = document.getElementById('err');
-  el.textContent = msg; el.classList.add('visible');
-  document.getElementById('ok').classList.remove('visible');
-}
-function showOk(msg) {
-  const el = document.getElementById('ok');
-  el.textContent = msg; el.classList.add('visible');
-  document.getElementById('err').classList.remove('visible');
-}
-function hideMsgs() {
-  document.getElementById('err').classList.remove('visible');
-  document.getElementById('ok').classList.remove('visible');
-}
-
-async function api(path, body) {
-  const r = await fetch(path, {
-    method: 'POST', credentials: 'same-origin',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(body),
-  });
-  let data = null;
-  try { data = await r.json(); } catch (_) {}
-  if (!r.ok) {
-    const msg = (data && (data.error || data.message)) || ('HTTP ' + r.status);
-    throw new Error(msg);
-  }
-  return data;
-}
-
-async function doLogin() {
-  const email = document.getElementById('loginEmail').value.trim();
-  const password = document.getElementById('loginPassword').value;
-  if (!email || !password) { showErr('请填写邮箱和密码'); return; }
-  try {
-    await api('/api/v1/users/login', {email, password});
-    location.href = '/dashboard';
-  } catch (e) { showErr(e.message); }
-}
-
-async function doSignup() {
-  const email = document.getElementById('signupEmail').value.trim();
-  const password = document.getElementById('signupPassword').value;
-  const display_name = document.getElementById('signupDisplayName').value.trim();
-  if (!email || password.length < 8) {
-    showErr('邮箱必填,密码至少 8 字符'); return;
-  }
-  try {
-    const r = await api('/api/v1/users/signup', {email, password, display_name});
-    if (r.welcome_credit_micro > 0) {
-      showOk(`注册成功!赠送 ${(r.welcome_credit_micro / 1_000_000).toFixed(2)} 试用 credits。跳转中…`);
-    } else {
-      showOk('注册成功!跳转中…');
+  var COPY = {
+    zh: {
+      brandTag: '你的本地 AI 工作台',
+      loginTitle: '登录到 Tofu',
+      loginSub: '使用你的账号继续。',
+      setupTitle: '创建管理员账号',
+      setupSub: '这是首次设置。创建后，这个实例就由你管理。',
+      privateTitle: '需要访问令牌',
+      privateSub: '这台实例处于私有模式，请使用登录链接或令牌。',
+      email: '邮箱',
+      password: '密码',
+      confirm: '确认密码',
+      displayName: '显示名称',
+      optional: '（可选）',
+      helpSummary: '不知道账号密码在哪里？',
+      helpIntro: '本地打开 localhost 时默认免密进入，通过公网链接访问时需要账号密码或免密登录链接：',
+      helpStep1Prefix: '在运行 ToFu 的电脑打开 ',
+      helpStep1Bold: '设置 → 网络 → 公网访问',
+      helpStep1Mid: '，即可查看当前登录账号、直接重置密码，或一键复制',
+      helpStep1Strong2: '免密登录链接 / 手机扫码',
+      helpStep1Suffix: '。',
+      helpStep2Prefix: '或在服务器终端执行 ',
+      helpStep2Suffix: ' 生成免密登录链接，直接打开或粘贴到下方「使用私有访问链接」即可进入。',
+      advanced: '使用私有访问链接',
+      tokenLabel: '私有登录链接或令牌',
+      address: '地址',
+      setupButton: '创建管理员账号',
+      loginButton: '登录',
+      tokenButton: '使用链接登录',
+      toSetup: '还没有账号？',
+      createAccount: '创建管理员账号',
+      noAccount: '还没有账号？',
+      haveAccount: '已有账号？',
+      backToLogin: '返回登录',
+      show: '显示',
+      hide: '隐藏',
+      setupMsg: '首次设置会创建这个实例唯一的管理员账号。完成后，其他设备必须使用该账号登录。',
+      tokenHelp: '如果你收到的是带有 ?token=… 的登录链接，可以在这里粘贴。令牌只会写入当前浏览器的安全 Cookie。',
+      tokenPlaceholder: '粘贴完整链接，或 tofu_admin_…',
+      invalidToken: '没有在输入内容中找到有效的访问令牌。',
+      missingFields: '请填写邮箱和密码。',
+      passwordShort: '密码至少需要 8 个字符。',
+      passwordMismatch: '两次输入的密码不一致。',
+      invalidEmail: '请输入有效的邮箱地址。',
+      loginFailed: '登录失败，请检查邮箱和密码。',
+      setupFailed: '创建账号失败',
+      tokenFailed: '链接登录失败',
+      network: '无法连接服务器，请稍后重试。',
+      statusUnknown: '无法读取实例状态，仍可尝试登录。',
+      ownerInvalid: '管理员密码记录损坏。请从备份恢复，或删除数据目录中的 config/owner_auth.json 后重新设置。',
+      setupUnavailable: '这台实例当前不允许在网页上创建管理员账号。请使用私有登录链接，或在运行 Tofu 的机器上打开 localhost。',
+      modeOpen: '开放模式',
+      modePrivate: '私有模式',
+      modeMulti: '多用户模式',
+      server: '本地单用户实例'
+    },
+    en: {
+      brandTag: 'Your local AI workspace',
+      loginTitle: 'Sign in to Tofu',
+      loginSub: 'Use your account to continue.',
+      setupTitle: 'Create the owner account',
+      setupSub: 'First-run setup. After this, you manage this instance.',
+      privateTitle: 'Access token required',
+      privateSub: 'This instance is private. Use your login link or token.',
+      email: 'Email',
+      password: 'Password',
+      confirm: 'Confirm password',
+      displayName: 'Display name',
+      optional: '(optional)',
+      helpSummary: 'Where is my Tofu account or password?',
+      helpIntro: 'Local localhost access signs you in automatically, while public links (such as Cloudflare Tunnel) require sign-in:',
+      helpStep1Prefix: 'On the machine running Tofu, open ',
+      helpStep1Bold: 'Settings → Network → Public Access',
+      helpStep1Mid: ' to view your configured email, reset your password directly, or copy a ',
+      helpStep1Strong2: '1-click passwordless login link / QR code',
+      helpStep1Suffix: '.',
+      helpStep2Prefix: 'Or run ',
+      helpStep2Suffix: ' in the server terminal to generate a passwordless login link, then open it or paste it under "Use a private access link" below.',
+      advanced: 'Use a private access link',
+      tokenLabel: 'Private login link or token',
+      address: 'Address',
+      setupButton: 'Create owner account',
+      loginButton: 'Sign in',
+      tokenButton: 'Use link',
+      toSetup: 'No account yet?',
+      createAccount: 'Create owner account',
+      noAccount: 'No account yet?',
+      haveAccount: 'Already have an account?',
+      backToLogin: 'Back to sign in',
+      show: 'Show',
+      hide: 'Hide',
+      setupMsg: 'First-run setup creates the only owner account for this instance. Other devices must sign in with it afterwards.',
+      tokenHelp: 'Paste a login link containing ?token=… here. The token is stored only in this browser’s secure cookie.',
+      tokenPlaceholder: 'Paste a full link, or tofu_admin_…',
+      invalidToken: 'No valid access token was found in the input.',
+      missingFields: 'Enter your email and password.',
+      passwordShort: 'The password must be at least 8 characters.',
+      passwordMismatch: 'The passwords do not match.',
+      invalidEmail: 'Enter a valid email address.',
+      loginFailed: 'Sign-in failed. Check your email and password.',
+      setupFailed: 'Could not create the account',
+      tokenFailed: 'Link sign-in failed',
+      network: 'Cannot reach the server. Try again shortly.',
+      statusUnknown: 'Could not read the instance state. You can still try signing in.',
+      ownerInvalid: 'The owner password record is damaged. Restore it from a backup, or delete config/owner_auth.json in the data directory and set it up again.',
+      setupUnavailable: 'This instance does not allow creating the owner account from the web right now. Use a private login link, or open localhost on the machine running Tofu.',
+      modeOpen: 'Open mode',
+      modePrivate: 'Private mode',
+      modeMulti: 'Multi-user mode',
+      server: 'Local single-user instance'
     }
-    setTimeout(() => { location.href = '/dashboard'; }, 800);
-  } catch (e) { showErr(e.message); }
-}
+  };
 
-// Auto-route by hash
-if (location.hash === '#signup') showSignup();
+  var lang = (navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en';
+  function t(key) { return (COPY[lang] && COPY[lang][key]) || COPY.en[key] || key; }
+  function $(id) { return document.getElementById(id); }
+  function unwrapV4(payload) {
+    if (payload && typeof payload === 'object' && payload.data && payload.meta) return payload.data;
+    return payload;
+  }
+  function problemDetail(payload, status) {
+    if (payload && typeof payload === 'object') {
+      var detail = payload.detail || payload.error || payload.message || payload.title;
+      if (typeof detail === 'string' && detail.trim()) return detail.trim();
+    }
+    return 'HTTP ' + status;
+  }
+  function nextPath() {
+    try {
+      var value = new URLSearchParams(location.search).get('next') || '/';
+      if (value.charAt(0) !== '/' || value.charAt(1) === '/' || value.indexOf('\\') !== -1) return '/';
+      return value;
+    } catch (_) { return '/'; }
+  }
+  function showPane(name) {
+    ['setupPane', 'loginPane', 'tokenPane'].forEach(function (id) { $(id).classList.toggle('hidden', id !== name + 'Pane'); });
+    if (name === 'setup') {
+      $('authTitle').textContent = t('setupTitle');
+      $('authSubtitle').textContent = t('setupSub');
+      $('setupEmail').focus();
+    } else if (name === 'login') {
+      $('authTitle').textContent = t('loginTitle');
+      $('authSubtitle').textContent = t('loginSub');
+      $('loginEmail').focus();
+    } else {
+      $('authTitle').textContent = t('privateTitle');
+      $('authSubtitle').textContent = t('privateSub');
+      $('tokenInput').focus();
+    }
+  }
+  function setMsg(id, text, kind) {
+    var el = $(id);
+    el.textContent = text || '';
+    el.className = 'msg' + (text ? ' show ' + (kind || 'error') : '');
+  }
+  function setBusy(button, busy, label) {
+    if (!button) return;
+    button.disabled = busy;
+    var labelEl = button.querySelector('.label');
+    if (busy) {
+      button.dataset.label = labelEl ? labelEl.textContent : '';
+      if (labelEl) labelEl.textContent = label || '…';
+      if (!button.querySelector('.spinner')) {
+        var spinner = document.createElement('span');
+        spinner.className = 'spinner';
+        button.insertBefore(spinner, labelEl || null);
+      }
+    } else {
+      if (labelEl && button.dataset.label) labelEl.textContent = button.dataset.label;
+      var spinner = button.querySelector('.spinner');
+      if (spinner) spinner.remove();
+    }
+  }
+  function parseToken(raw) {
+    var value = String(raw || '').trim();
+    if (!value) return '';
+    try {
+      var url = new URL(value, location.origin);
+      var token = url.searchParams.get('token') || '';
+      if (token) return token;
+    } catch (_) {}
+    var match = value.match(/(?:^|[?&#])token=([^&#\s]+)/);
+    if (match) {
+      try { return decodeURIComponent(match[1]); } catch (_) { return match[1]; }
+    }
+    if (/^tofu_(admin|live)_[A-Za-z0-9_-]+$/.test(value)) return value;
+    return '';
+  }
+  function useToken(raw) {
+    var token = parseToken(raw);
+    if (!token) { setMsg('advancedMsg', t('invalidToken'), 'error'); return; }
+    location.replace('/?token=' + encodeURIComponent(token));
+  }
+  function applyCopy() {
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    document.querySelectorAll('[data-i18n]').forEach(function (node) {
+      node.textContent = t(node.getAttribute('data-i18n'));
+    });
+    document.querySelector('.brand-tag').textContent = t('brandTag');
+    $('authTitle').textContent = $('setupPane').classList.contains('hidden') ? t('loginTitle') : t('setupTitle');
+    $('authSubtitle').textContent = t('loginSub');
+    $('setupSubmit').querySelector('.label').textContent = t('setupButton');
+    $('loginSubmit').querySelector('.label').textContent = t('loginButton');
+    $('tokenSubmit').querySelector('.label').textContent = t('tokenButton');
+    $('toSetup').firstChild.textContent = t('noAccount');
+    $('toSetup').querySelector('button').textContent = t('createAccount');
+    $('tokenInput').placeholder = t('tokenPlaceholder');
+    $('advancedToken').placeholder = t('tokenPlaceholder');
+    $('advanced').querySelector('p').textContent = t('tokenHelp');
+    renderLoginHelp();
+    $('setupPane').querySelector('.secure-note span').textContent = t('setupMsg');
+    document.querySelectorAll('[data-reveal]').forEach(function (button) {
+      button.textContent = t('show');
+    });
+  }
+
+  function renderLoginHelp() {
+    var box = $('loginHelpBody');
+    if (!box) return;
+    box.textContent = '';
+    var intro = document.createElement('p');
+    intro.style.margin = '0 0 6px';
+    intro.textContent = t('helpIntro');
+    var list = document.createElement('ol');
+    list.style.margin = '0';
+    list.style.paddingLeft = '18px';
+    var li1 = document.createElement('li');
+    li1.style.marginBottom = '5px';
+    li1.appendChild(document.createTextNode(t('helpStep1Prefix')));
+    var b1 = document.createElement('strong');
+    b1.textContent = t('helpStep1Bold');
+    li1.appendChild(b1);
+    li1.appendChild(document.createTextNode(t('helpStep1Mid')));
+    var b2 = document.createElement('strong');
+    b2.textContent = t('helpStep1Strong2');
+    li1.appendChild(b2);
+    li1.appendChild(document.createTextNode(t('helpStep1Suffix')));
+    var li2 = document.createElement('li');
+    li2.appendChild(document.createTextNode(t('helpStep2Prefix')));
+    var cmd = document.createElement('code');
+    cmd.textContent = 'tofu ctl login-url';
+    li2.appendChild(cmd);
+    li2.appendChild(document.createTextNode(t('helpStep2Suffix')));
+    list.appendChild(li1);
+    list.appendChild(li2);
+    box.appendChild(intro);
+    box.appendChild(list);
+  }
+
+  function modeLabel(mode) {
+    if (mode === 'private') return t('modePrivate');
+    if (mode === 'multi-user') return t('modeMulti');
+    return t('modeOpen');
+  }
+
+  function loadState() {
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, 8000);
+    return fetch('/api/v4/auth/mode', {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'Accept': 'application/json' },
+      signal: controller.signal
+    }).then(function (response) {
+      clearTimeout(timer);
+      return response.json().then(function (payload) {
+        if (!response.ok) throw new Error(problemDetail(payload, response.status));
+        return unwrapV4(payload) || {};
+      });
+    }).catch(function (error) {
+      clearTimeout(timer);
+      throw error;
+    });
+  }
+
+  function alreadySignedIn() {
+    return fetch('/api/v4/users/me', {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'Accept': 'application/json' }
+    }).then(function (response) {
+      if (!response.ok) return false;
+      return response.json().then(function (payload) {
+        var data = unwrapV4(payload) || {};
+        return data.authenticated === true;
+      });
+    }).catch(function () { return false; });
+  }
+
+  function initialize() {
+    var origin = location.origin;
+    $('originLabel').textContent = origin;
+    $('serverLabel').textContent = t('server');
+    $('serverLabel').title = origin;
+    $('modePill').textContent = t('modeOpen');
+    applyCopy();
+
+    // A private link arriving as ?token=… is exchanged by the shell gate; if
+    // JavaScript sees one here, use the same endpoint rather than inventing a
+    // second cookie path.
+    var queryToken = new URLSearchParams(location.search).get('token');
+    if (queryToken) { location.replace('/?token=' + encodeURIComponent(queryToken)); return; }
+
+    alreadySignedIn().then(function (signedIn) {
+      if (signedIn) { location.replace(nextPath()); return; }
+      loadState().then(function (state) {
+        var mode = state.mode || 'open';
+        var configured = state.owner_password_configured === true;
+        var invalid = state.owner_password_invalid === true;
+        var setupAvailable = state.owner_setup_available === true;
+        $('modePill').textContent = modeLabel(mode);
+        $('modePill').classList.toggle('private', mode !== 'open');
+        if (invalid) {
+          showPane('login');
+          $('authTitle').textContent = t('loginTitle');
+          $('authSubtitle').textContent = t('ownerInvalid');
+          setMsg('loginMsg', t('ownerInvalid'), 'error');
+          return;
+        }
+        if (!configured && setupAvailable) {
+          showPane('setup');
+          $('authTitle').textContent = t('setupTitle');
+          $('authSubtitle').textContent = t('setupSub');
+          return;
+        }
+        if (mode === 'private' && !configured) {
+          showPane('token');
+          $('authTitle').textContent = t('privateTitle');
+          $('authSubtitle').textContent = t('privateSub');
+          return;
+        }
+        showPane('login');
+        $('authTitle').textContent = t('loginTitle');
+        $('authSubtitle').textContent = t('loginSub');
+        $('toSetup').classList.toggle('hidden', configured || !setupAvailable);
+      }).catch(function () {
+        showPane('login');
+        $('authTitle').textContent = t('loginTitle');
+        $('authSubtitle').textContent = t('loginSub');
+        setMsg('loginMsg', t('statusUnknown'), 'warn');
+      });
+    });
+  }
+
+  document.querySelectorAll('[data-reveal]').forEach(function (button) {
+    button.addEventListener('click', function () {
+      var input = $(button.getAttribute('data-reveal'));
+      var show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      button.textContent = show ? t('hide') : t('show');
+    });
+  });
+  document.querySelectorAll('[data-pane]').forEach(function (button) {
+    button.addEventListener('click', function () { showPane(button.getAttribute('data-pane')); });
+  });
+
+  $('loginForm').addEventListener('submit', function (event) {
+    event.preventDefault();
+    var email = $('loginEmail').value.trim();
+    var password = $('loginPassword').value;
+    if (!email || !password) { setMsg('loginMsg', t('missingFields'), 'error'); return; }
+    setMsg('loginMsg', '', '');
+    var button = $('loginSubmit');
+    setBusy(button, true, t('loginButton'));
+    fetch('/api/v4/users/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ email: email, password: password })
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (payload) {
+        if (!response.ok) throw new Error(problemDetail(payload, response.status));
+        return payload;
+      });
+    }).then(function () {
+      location.replace(nextPath());
+    }).catch(function (error) {
+      setMsg('loginMsg', error && error.message ? error.message : t('loginFailed'), 'error');
+      setBusy(button, false);
+    });
+  });
+
+  $('setupForm').addEventListener('submit', function (event) {
+    event.preventDefault();
+    var email = $('setupEmail').value.trim();
+    var password = $('setupPassword').value;
+    var confirm = $('setupConfirm').value;
+    var displayName = $('setupName').value.trim();
+    if (!email || !password) { setMsg('setupMsg', t('missingFields'), 'error'); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setMsg('setupMsg', t('invalidEmail'), 'error'); return; }
+    if (password.length < 8) { setMsg('setupMsg', t('passwordShort'), 'error'); return; }
+    if (password !== confirm) { setMsg('setupMsg', t('passwordMismatch'), 'error'); return; }
+    setMsg('setupMsg', '', '');
+    var button = $('setupSubmit');
+    setBusy(button, true, t('setupButton'));
+    fetch('/api/v4/users/signup', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ email: email, password: password, display_name: displayName })
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (payload) {
+        if (!response.ok) throw new Error(problemDetail(payload, response.status));
+        return payload;
+      });
+    }).then(function () {
+      location.replace(nextPath());
+    }).catch(function (error) {
+      var message = error && error.message ? error.message : t('setupFailed');
+      if (/disabled|first-run|open mode|owner account/i.test(message)) message = t('setupUnavailable') + ' ' + message;
+      setMsg('setupMsg', message, 'error');
+      setBusy(button, false);
+    });
+  });
+
+  $('tokenSubmit').addEventListener('click', function () { useToken($('tokenInput').value); });
+  $('advancedTokenSubmit').addEventListener('click', function () { useToken($('advancedToken').value); });
+  $('advancedToken').addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') { event.preventDefault(); useToken($('advancedToken').value); }
+  });
+
+  initialize();
+})();
 </script>
 </body>
 </html>

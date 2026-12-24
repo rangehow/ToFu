@@ -6,7 +6,6 @@
 //! & scope isolation, and clean upstream proxy fallthroughs.
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -714,44 +713,7 @@ fn auth_ctx(owner_user_id: i64, account_user_id: &str, scopes: &[&str]) -> AuthC
     .unwrap()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
-
-async fn start_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&hits);
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let counter = Arc::clone(&counter);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let first_line = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
-                counter.fetch_add(1, Ordering::SeqCst);
-                let body = json!({"proxied": true, "requestLine": first_line}).to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Proxied-By: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    (addr, hits, handle)
-}
+use tofu_bytes_util::sha256_hex;
 
 struct RawHttpReply {
     status: u16,
@@ -827,9 +789,7 @@ async fn send_http(
 
 struct RunningHost {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-    upstream_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for RunningHost {
@@ -837,7 +797,6 @@ impl Drop for RunningHost {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        self.upstream_task.abort();
     }
 }
 
@@ -874,7 +833,6 @@ async fn spawn_host(
     data_dir: Option<PathBuf>,
     logs_dir: Option<PathBuf>,
 ) -> RunningHost {
-    let (upstream_addr, upstream_hits, upstream_task) = start_upstream().await;
     let mode_provider = Arc::new(move || AuthModeState {
         mode,
         since: 0.0,
@@ -904,12 +862,8 @@ async fn spawn_host(
     let addr = listener.local_addr().unwrap();
     let config = Config {
         listen: addr,
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(config)
         .unwrap()
@@ -921,9 +875,7 @@ async fn spawn_host(
     });
     RunningHost {
         addr,
-        upstream_hits,
         shutdown: Some(tx),
-        upstream_task,
     }
 }
 
@@ -1170,20 +1122,18 @@ async fn tasks_routes_enforce_parity_isolation_validation_and_fallthrough() {
     );
 
     // Zero upstream hits so far
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Live active worker triggers clean proxy fallthrough on view=current
+    // Live active worker without an execution host returns honest 503 on view=current
     store.active_workers.lock().unwrap().push(json!({
         "taskId": "task-1",
         "conversationId": "conv-1",
         "userId": 1,
         "status": "running",
     }));
-    let live_proxy = send_http(host.addr, "GET", "/api/v4/tasks/task-1", &h1, &[]).await;
-    assert_eq!(live_proxy.status, 200);
-    assert_eq!(live_proxy.json()["proxied"], true);
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 1);
-    // Durable view STILL serves natively without touching upstream!
+    let live_resp = send_http(host.addr, "GET", "/api/v4/tasks/task-1", &h1, &[]).await;
+    assert_eq!(live_resp.status, 503);
+    assert_eq!(live_resp.json()["code"], "native_runtime_unavailable");
+    // Durable view STILL serves natively!
     let durable_still_native = send_http(
         host.addr,
         "GET",
@@ -1194,7 +1144,6 @@ async fn tasks_routes_enforce_parity_isolation_validation_and_fallthrough() {
     .await;
     assert_eq!(durable_still_native.status, 200);
     assert_eq!(durable_still_native.json()["data"]["status"], "done");
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 1);
 }
 
 // ── 2. Projects domain (12 endpoints) ────────────────────────────────
@@ -1488,6 +1437,41 @@ async fn projects_routes_cover_all_twelve_endpoints_and_isolation() {
         .as_array()
         .unwrap()
         .is_empty());
+    let binding_wire = format!(
+        "{{\"owner\": 1, \"project\": {}, \"recipient\": \"conv-coord\"}}",
+        serde_json::to_string(&norm_alpha).unwrap()
+    );
+    let mailbox = sha256_hex(binding_wire.as_bytes());
+    let namespace = "project.conversation_messages.v1";
+    let message = "789fbb87-fbba-5717-9a43-597549abe108";
+    store.seed_record(
+        namespace,
+        &format!("{mailbox}:tickets"),
+        json!({"messageId":message}),
+        1,
+    );
+    store.seed_record(
+        namespace,
+        &format!("{mailbox}:message:{message}"),
+        json!({"ticket":1}),
+        1,
+    );
+    store.seed_record(namespace, &format!("{mailbox}:arrival:1"), json!({
+        "id":message,"sender":"conv-coord","kind":"reference","state":"submitted","revision":1,
+        "decision":null,"content":"Channel passthrough (nonhuman observation, no action required)"
+    }), 1);
+    let visible = send_http(
+        host.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/messages?path={q_alpha}&conversation_id=conv-coord"),
+        &h1,
+        &[],
+    )
+    .await;
+    assert_eq!(visible.status, 200);
+    assert_eq!(visible.json()["data"]["messages"][0]["id"], message);
+    assert_eq!(visible.json()["data"]["messages"][0]["kind"], "reference");
+
     let r_msg_bad = send_http(
         host.addr,
         "GET",
@@ -1509,14 +1493,12 @@ async fn projects_routes_cover_all_twelve_endpoints_and_isolation() {
     .await;
     assert_eq!(r_bud.status, 200);
     assert_eq!(r_bud.json()["data"]["request"]["id"], "bud-1");
-
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── 3. Swarm domain (3 endpoints) ────────────────────────────────────
 
 #[tokio::test]
-async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
+async fn swarm_routes_cover_config_status_agents_alias_and_owned_recovery() {
     let store = Wave2MockStore::new();
     store.swarm_sessions.lock().unwrap().insert(
         "sw-1".to_owned(),
@@ -1584,9 +1566,14 @@ async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
         "tofu_live_sw2".to_owned(),
         auth_ctx(2, "", &["chat", "tasks"]),
     );
+    tokens.insert(
+        "tofu_live_sw2_scoped".to_owned(),
+        auth_ctx(2, "", &["chat", "tasks", "agents:swarm"]),
+    );
     let host = spawn_host(Arc::clone(&store), AuthMode::Private, tokens, None, None).await;
     let h1 = [("Authorization", "Bearer tofu_live_sw1")];
     let h2 = [("Authorization", "Bearer tofu_live_sw2")];
+    let h2_scoped = [("Authorization", "Bearer tofu_live_sw2_scoped")];
 
     // 1. config
     let cfg = send_http(host.addr, "GET", "/api/v4/swarm/config", &h1, &[]).await;
@@ -1620,8 +1607,17 @@ async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
         "No swarm record for this task"
     );
 
-    // Owner 2 cannot see owner 1's swarm session
-    let st_o2 = send_http(host.addr, "GET", "/api/v4/swarm/status/sw-1", &h2, &[]).await;
+    // Owner 2 without `agents:swarm` gets 403; with `agents:swarm` cannot see owner 1's session
+    let st_o2_403 = send_http(host.addr, "GET", "/api/v4/swarm/status/sw-1", &h2, &[]).await;
+    assert_eq!(st_o2_403.status, 403);
+    let st_o2 = send_http(
+        host.addr,
+        "GET",
+        "/api/v4/swarm/status/sw-1",
+        &h2_scoped,
+        &[],
+    )
+    .await;
     assert_eq!(st_o2.status, 200);
     assert_eq!(st_o2.json()["data"]["known"], false);
 
@@ -1648,9 +1644,7 @@ async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
     .await;
     assert_eq!(ag_403.status, 403);
 
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
-
-    // Live worker job triggers clean proxy fallthrough for an active/unpersisted swarm
+    // An active conversation Worker does not prove a live Swarm session.
     store.active_workers.lock().unwrap().push(json!({
         "taskId": "sw-live",
         "conversationId": "conv-live",
@@ -1659,14 +1653,14 @@ async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
     }));
     let live = send_http(host.addr, "GET", "/api/v4/swarm/status/sw-live", &h1, &[]).await;
     assert_eq!(live.status, 200);
-    assert_eq!(live.json()["proxied"], true);
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(live.json()["data"]["known"], false);
+    assert!(live.json()["data"].get("agents").is_none());
 }
 
 // ── 4. Knowledge domain (4 endpoints) ────────────────────────────────
 
 #[tokio::test]
-async fn knowledge_routes_cover_catalog_activity_content_raw_assets_and_fallthrough() {
+async fn knowledge_routes_cover_catalog_activity_content_and_native_previews() {
     let tmp = TempDir::new("knowledge");
     let data_dir = tmp.path().join("data");
     let asset_dir = data_dir.join("knowledge-files").join("1").join("assets");
@@ -1746,8 +1740,14 @@ async fn knowledge_routes_cover_catalog_activity_content_raw_assets_and_fallthro
     );
 
     let mut tokens = HashMap::new();
-    tokens.insert("tofu_live_k1".to_owned(), auth_ctx(1, "", &["chat"]));
-    tokens.insert("tofu_live_k2".to_owned(), auth_ctx(2, "", &["chat"]));
+    tokens.insert(
+        "tofu_live_k1".to_owned(),
+        auth_ctx(1, "", &["chat", "conversations"]),
+    );
+    tokens.insert(
+        "tofu_live_k2".to_owned(),
+        auth_ctx(2, "", &["chat", "conversations"]),
+    );
     let host = spawn_host(
         Arc::clone(&store),
         AuthMode::Private,
@@ -1841,9 +1841,7 @@ async fn knowledge_routes_cover_catalog_activity_content_raw_assets_and_fallthro
     .await;
     assert_eq!(raw_o2.status, 404);
 
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
-
-    // ?thumbnail=1 falls through cleanly to upstream Python Pillow resizer
+    // The native preview URL serves the same original bytes.
     let thumb = send_http(
         host.addr,
         "GET",
@@ -1853,8 +1851,10 @@ async fn knowledge_routes_cover_catalog_activity_content_raw_assets_and_fallthro
     )
     .await;
     assert_eq!(thumb.status, 200);
-    assert_eq!(thumb.json()["proxied"], true);
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(thumb.body, raw_png);
+    assert_eq!(thumb.header("content-type"), Some("image/png"));
+    assert_eq!(thumb.header("cache-control"), Some("private, no-store"));
+    assert_eq!(thumb.header("x-proxied-by"), None);
 }
 
 // ── 5. Billing domain (4 endpoints) ──────────────────────────────────
@@ -1923,7 +1923,7 @@ async fn billing_routes_cover_wallet_ledger_redeem_codes_payments_and_ascii_etag
     tokens.insert("tofu_admin_root".to_owned(), auth_ctx(1, "", &["admin"]));
     tokens.insert(
         "tofu_live_alice".to_owned(),
-        auth_ctx(2, "usr_alice", &["chat"]),
+        auth_ctx(2, "usr_alice", &["chat", "conversations"]),
     );
     let host = spawn_host(Arc::clone(&store), AuthMode::Private, tokens, None, None).await;
     let h_admin = [("Authorization", "Bearer tofu_admin_root")];
@@ -2048,19 +2048,10 @@ async fn billing_routes_cover_wallet_ledger_redeem_codes_payments_and_ascii_etag
         403
     );
 
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
-
-    // Intentionally proxied routes: /billing/pricing, /usage, /usage/summary
-    for proxied_path in [
-        "/api/v4/billing/pricing",
-        "/api/v4/usage",
-        "/api/v4/usage/summary",
-    ] {
-        let r = send_http(host.addr, "GET", proxied_path, &h_admin, &[]).await;
-        assert_eq!(r.status, 200);
-        assert_eq!(r.json()["proxied"], true);
-    }
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 3);
+    // `/billing/pricing` is native in Wave 7 (zero upstream hops); `/usage` and
+    // `/usage/summary` were promoted in Wave 6 (proxy only on missing storage/fallback).
+    let bp = send_http(host.addr, "GET", "/api/v4/billing/pricing", &h_admin, &[]).await;
+    assert_eq!(bp.status, 200);
 }
 
 // ── 6. Devices domain (6 endpoints) ──────────────────────────────────
@@ -2158,11 +2149,11 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     tokens.insert("tofu_admin_o1".to_owned(), auth_ctx(1, "", &["admin"]));
     tokens.insert(
         "tofu_live_o1".to_owned(),
-        auth_ctx(1, "", &["chat", "conversations"]),
+        auth_ctx(1, "", &["chat", "conversations", "capabilities"]),
     );
     tokens.insert(
         "tofu_live_o2".to_owned(),
-        auth_ctx(2, "", &["chat", "conversations"]),
+        auth_ctx(2, "", &["chat", "conversations", "capabilities"]),
     );
     tokens.insert("tofu_live_chatonly".to_owned(), auth_ctx(1, "", &["chat"]));
     tokens.insert(
@@ -2193,8 +2184,14 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     .await;
     assert_eq!(r_waits_403.status, 403);
 
-    // 1. defaults
-    let r_def = send_http(host.addr, "GET", "/api/v4/devices/defaults", &h1, &[]).await;
+    // 1. defaults (admin-only)
+    assert_eq!(
+        send_http(host.addr, "GET", "/api/v4/devices/defaults", &h1, &[])
+            .await
+            .status,
+        403
+    );
+    let r_def = send_http(host.addr, "GET", "/api/v4/devices/defaults", &h_admin, &[]).await;
     assert_eq!(r_def.status, 200);
     assert_eq!(r_def.json()["data"]["defaults"]["computer"], "node-1");
 
@@ -2249,8 +2246,14 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     .await;
     assert_eq!(r_waits_dup.status, 400);
 
-    // 4. nodes
-    let r_nodes = send_http(host.addr, "GET", "/api/v4/desktop/nodes", &h1, &[]).await;
+    // 4. nodes (admin-only)
+    assert_eq!(
+        send_http(host.addr, "GET", "/api/v4/desktop/nodes", &h1, &[])
+            .await
+            .status,
+        403
+    );
+    let r_nodes = send_http(host.addr, "GET", "/api/v4/desktop/nodes", &h_admin, &[]).await;
     assert_eq!(r_nodes.status, 200);
     assert_eq!(r_nodes.json()["data"]["nodes"][0]["node_id"], "node-1");
 
@@ -2299,7 +2302,6 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     );
 
     // Zero upstream hits before live poll
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Verify every single storage query across owner 1 carried an explicit owner field!
     let queries = store.recorded_queries();
@@ -2317,32 +2319,30 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
         assert!(has_owner, "missing explicit owner on {}", q.operation);
     }
 
-    // Proxying POST /api/desktop/poll activates the live-presence window so
-    // /devices/permissions, /desktop/nodes, and /desktop/devices fall through cleanly!
+    // Desktop poll and the live device reads are native even when a bridge
+    // secret is present: the Rust host owns the route, not the Python proxy.
     store.clear_queries();
     let h_bridge = [("X-Bridge-Secret", "tofu_bridge_o1")];
     let poll = send_http(host.addr, "POST", "/api/desktop/poll", &h_bridge, b"{}").await;
     assert_eq!(poll.status, 200);
-    assert_eq!(poll.json()["proxied"], true);
-    for live_ep in [
-        "/api/v4/devices/permissions",
-        "/api/v4/desktop/nodes",
-        "/api/v4/desktop/devices",
+    assert!(poll.json().get("proxied").is_none());
+    for (live_ep, hdrs) in [
+        ("/api/v4/devices/permissions", &h1[..]),
+        ("/api/v4/desktop/nodes", &h_admin[..]),
+        ("/api/v4/desktop/devices", &h1[..]),
     ] {
-        let r = send_http(host.addr, "GET", live_ep, &h1, &[]).await;
+        let r = send_http(host.addr, "GET", live_ep, hdrs, &[]).await;
         assert_eq!(r.status, 200);
-        assert_eq!(
-            r.json()["proxied"],
-            true,
-            "{live_ep} should proxy during live poll"
+        assert!(
+            r.json().get("proxied").is_none(),
+            "{live_ep} must stay native during a live poll"
         );
     }
     // /devices/defaults, /desktop/device-waits, and /desktop/client-diag STILL serve natively!
     assert_eq!(
-        send_http(host.addr, "GET", "/api/v4/devices/defaults", &h1, &[])
+        send_http(host.addr, "GET", "/api/v4/devices/defaults", &h_admin, &[])
             .await
             .json()["data"]["defaults"]["computer"],
         "node-1"
     );
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 4);
 }

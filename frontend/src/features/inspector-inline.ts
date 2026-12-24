@@ -6,13 +6,15 @@
 import type {InspectorRef} from './inspector-evidence';
 import {inspectorTailMessages, type InspectorPayload} from './inspector-payloads';
 import {createInspectorInlinePanel, setInspectorInlineStatus, renderInspectorInlineEvidence,
-  type InlineTranslate, type InlineMessages, type InlineMessageRenderer} from './inspector-inline-view';
+  renderInspectorInlineMetadata, type InlineTranslate, type InlineMessages,
+  type InlineMessageRenderer} from './inspector-inline-view';
 
 interface Ports extends InlineMessageRenderer {
   round(task: string, round: number, turn: string): Promise<{kind: string; payload: InspectorPayload} | null>;
   increment(task: string, round: number, kind: string, messages: InlineMessages, turn: string): Promise<InlineMessages | null>;
   detached(task: string, round: number, turn: string): Promise<void>;
   translate: InlineTranslate;
+  absoluteTime(time?: number): string;
   failed(error: unknown): void;
 }
 interface MountedPanel {
@@ -103,6 +105,11 @@ class InspectorInline {
     const node = this.node(mounted);
     if (node) renderInspectorInlineEvidence(node, mounted.ref, kind, payload, shown, this.ports.translate, this.ports);
   }
+  private publishMetadata(mounted: MountedPanel, kind: string, payload: InspectorPayload): void {
+    const node = this.node(mounted);
+    if (node) renderInspectorInlineMetadata(node, mounted.ref, kind, payload,
+      this.ports.translate, this.ports.absoluteTime);
+  }
   private async load(mounted: MountedPanel): Promise<void> {
     const read = {};
     mounted.read = read;
@@ -113,6 +120,7 @@ class InspectorInline {
       if (!this.current(mounted, read)) return;
       if (!view) { this.status(mounted, 'ri.stateEmpty'); return; }
       const {kind, payload} = view;
+      if (payload.metadataOnly === true) { this.publishMetadata(mounted, kind, payload); return; }
       const scoped = typeof payload.foldPrefix === 'number' && payload.foldPrefix > 0
         ? payload.messages.slice(payload.foldPrefix)
         : await this.ports.increment(taskId, roundNum, kind, payload.messages, turn);

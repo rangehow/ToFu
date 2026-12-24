@@ -1,10 +1,10 @@
 //! Outbound HTTP through Tofu's shared network authority (`docs/NETWORK.md`).
 //!
 //! The route plan and route health stay with the Python authority
-//! (`lib/proxy.py` `network_route_candidates` / `report_network_route`); this
+//! (`packages/tofu-core-utils/src/network_auth` `network_route_candidates` / `report_network_route`); this
 //! module asks the binding for them (`callback.rs`) and never selects a route
 //! itself. Per request it mirrors `RoutingAsyncTransport.handle_async_request`
-//! (`lib/http_transport/outbound_async.py`): routes are tried once each in plan
+//! (`packages/tofu-core-utils/src`): routes are tried once each in plan
 //! order, only a proven connection-setup failure (reqwest `is_connect`: DNS,
 //! TCP, TLS or proxy CONNECT before any request byte was written) is reported
 //! as a failure and advances to the next route, any delivered response is
@@ -23,6 +23,19 @@
 //! SDKs ... receive policy through explicit composition ports": the composition
 //! port here is the binding). Any other binding failure fails the request
 //! closed rather than bypassing the authority's proxy policy.
+
+#[cfg(feature = "native-network")]
+pub(crate) mod channel_observation;
+#[cfg(feature = "native-network")]
+pub(crate) mod github_account;
+#[cfg(feature = "native-network")]
+pub(crate) mod github_outbox;
+#[cfg(feature = "native-network")]
+pub mod native;
+#[cfg(feature = "provider-streaming")]
+pub mod provider_streaming;
+#[cfg(all(feature = "native-network", target_os = "linux"))]
+pub(crate) mod skill_archive;
 
 use crate::callback::BindingCalls;
 use crate::errors::CallError;
@@ -155,17 +168,47 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-fn build_client(proxy_url: Option<&str>) -> Result<reqwest::Client, reqwest::Error> {
-    // `trust_env=False`: the route plan, not the environment, chooses the proxy.
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(MCP_DEFAULT_TIMEOUT)
-        .read_timeout(MCP_DEFAULT_SSE_READ_TIMEOUT)
-        .redirect(same_origin_redirect_policy());
-    if let Some(proxy) = proxy_url {
-        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+fn sanitize_builder_error(err: reqwest::Error) -> reqwest::Error {
+    let err = err.without_url();
+    // `reqwest::Proxy::all` wraps `url_bad_scheme(url)` inside an outer builder
+    // error, so `without_url()` alone leaves the credentialed URL on `source()`.
+    let has_nested_url = std::iter::successors(std::error::Error::source(&err), |s| s.source())
+        .any(|s| {
+            s.downcast_ref::<reqwest::Error>()
+                .is_some_and(|inner| inner.url().is_some())
+        });
+    if has_nested_url {
+        if let Err(clean) = reqwest::Proxy::all("http://") {
+            return clean.without_url();
+        }
     }
-    builder.build()
+    err
+}
+
+fn client_builder(proxy_url: Option<&str>) -> Result<reqwest::ClientBuilder, reqwest::Error> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // The authority selected the exact route. Do not re-read proxy environment here.
+    let builder = reqwest::Client::builder().no_proxy();
+    match proxy_url {
+        Some(proxy) => {
+            Ok(builder.proxy(reqwest::Proxy::all(proxy).map_err(sanitize_builder_error)?))
+        }
+        None => Ok(builder),
+    }
+}
+
+fn build_client(proxy_url: Option<&str>, exact: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = client_builder(proxy_url)?
+        .connect_timeout(MCP_DEFAULT_TIMEOUT)
+        .read_timeout(MCP_DEFAULT_SSE_READ_TIMEOUT);
+    builder = if exact {
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+    } else {
+        builder.redirect(same_origin_redirect_policy())
+    };
+    builder.build().map_err(sanitize_builder_error)
 }
 
 fn route_from(value: &Value) -> Option<Route> {
@@ -186,6 +229,7 @@ fn route_from(value: &Value) -> Option<Route> {
 pub struct NetworkClient {
     binding: Arc<dyn BindingCalls>,
     scope: Option<String>,
+    exact: bool,
     pools: Mutex<HashMap<Option<String>, reqwest::Client>>,
 }
 
@@ -200,7 +244,17 @@ impl NetworkClient {
         NetworkClient {
             binding,
             scope,
+            exact: false,
             pools: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The shared authority is mandatory. Return redirects to the caller
+    /// and leave any replay decision with the shared attempt loop.
+    pub fn exact(binding: Arc<dyn BindingCalls>, scope: Option<String>) -> Self {
+        Self {
+            exact: true,
+            ..Self::new(binding, scope)
         }
     }
 
@@ -210,7 +264,7 @@ impl NetworkClient {
         if let Some(client) = pools.get(&key) {
             return Ok(client.clone());
         }
-        let client = build_client(proxy_url).map_err(NetworkError::Http)?;
+        let client = build_client(proxy_url, self.exact).map_err(NetworkError::Http)?;
         pools.insert(key, client.clone());
         Ok(client)
     }
@@ -224,13 +278,43 @@ impl NetworkClient {
             )
             .await;
         match answer {
+            Ok(Value::Array(rows)) if self.exact => {
+                let routes = rows
+                    .iter()
+                    .map(|row| {
+                        let route = route_from(row)?;
+                        match (
+                            row.get("mode").and_then(Value::as_str),
+                            row.get("proxy_url"),
+                        ) {
+                            (Some("direct"), Some(Value::Null)) if route.proxy_url.is_none() => {
+                                Some(route)
+                            }
+                            (Some("proxy"), Some(Value::String(url)))
+                                if route.proxy_url.is_some()
+                                    && reqwest::Url::parse(url)
+                                        .ok()
+                                        .is_some_and(|url| url.host_str().is_some()) =>
+                            {
+                                Some(route)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| NetworkError::Authority("invalid exact route plan".into()))?;
+                Ok(Plan::Routes(routes))
+            }
             Ok(Value::Array(rows)) => {
                 Ok(Plan::Routes(rows.iter().filter_map(route_from).collect()))
             }
+            Ok(_) if self.exact => Err(NetworkError::Authority(
+                "exact route plan is not a list".into(),
+            )),
             Ok(other) => Err(NetworkError::Authority(format!(
                 "route plan is not a list: {other}"
             ))),
-            Err(CallError::Unavailable(_)) => Ok(Plan::Standalone),
+            Err(CallError::Unavailable(_)) if !self.exact => Ok(Plan::Standalone),
             Err(error) => Err(NetworkError::Authority(error.message().to_string())),
         }
     }
@@ -314,11 +398,56 @@ impl NetworkClient {
         url: &str,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, NetworkError> {
+        self.send_authorized(
+            url,
+            || std::future::ready(Ok(())),
+            |client, ()| build(client),
+        )
+        .await
+    }
+
+    /// Authorize after shared route admission, immediately before each transport attempt.
+    pub async fn send_authorized<T, F>(
+        &self,
+        url: &str,
+        authorize: impl Fn() -> F,
+        build: impl Fn(&reqwest::Client, T) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, NetworkError>
+    where
+        F: Future<Output = Result<T, NetworkError>>,
+    {
+        let expected = self
+            .exact
+            .then(|| reqwest::Url::parse(url))
+            .transpose()
+            .map_err(|_| NetworkError::Authority("invalid exact request URL".into()))?;
         self.attempt(
             url,
             |client| {
-                let request = build(&client);
-                async move { request.send().await.map_err(NetworkError::Http) }
+                let authorized = authorize();
+                let expected = expected.as_ref();
+                let build = &build;
+                async move {
+                    let request = build(&client, authorized.await?);
+                    if let Some(expected) = expected {
+                        let request = request
+                            .build()
+                            .map_err(|e| NetworkError::Http(e.without_url()))?;
+                        if request.url() != expected {
+                            return Err(NetworkError::Authority(
+                                "request URL differs from admitted URL".into(),
+                            ));
+                        }
+                        return client
+                            .execute(request)
+                            .await
+                            .map_err(|e| NetworkError::Http(e.without_url()));
+                    }
+                    request
+                        .send()
+                        .await
+                        .map_err(|e| NetworkError::Http(e.without_url()))
+                }
             },
             |error| match error {
                 NetworkError::Http(e) => reqwest_delivery(e),
@@ -372,7 +501,7 @@ pub async fn host_get(binding: Arc<dyn BindingCalls>, params: &Value) -> Result<
     let status = response.status().as_u16();
     match response.text().await {
         Ok(body) => Ok(json!({"status": status, "body": body})),
-        Err(error) => Ok(json!({"status": status, "error": scrub(&error)})),
+        Err(error) => Ok(json!({"status": status, "error": scrub(&error.without_url())})),
     }
 }
 
@@ -389,7 +518,7 @@ fn lift_error(error: StreamableHttpError<reqwest::Error>) -> StreamableHttpError
     match error {
         E::Sse(e) => E::Sse(e),
         E::Io(e) => E::Io(e),
-        E::Client(e) => E::Client(NetworkError::Http(e)),
+        E::Client(e) => E::Client(NetworkError::Http(e.without_url())),
         E::HttpStatus(e) => E::HttpStatus(e),
         E::UnexpectedEndOfStream => E::UnexpectedEndOfStream,
         E::UnexpectedServerResponse(m) => E::UnexpectedServerResponse(m),
@@ -602,5 +731,45 @@ impl StreamableHttpClient for RoutedHttpClient {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_builder_errors_strip_credentials_and_urls() {
+        for bad_proxy in [
+            "http://proxyuser:s3cr3t-pass@127.0.0.1:99999",
+            "http://proxyuser:s3cr3t-pass@",
+            "mailto:proxyuser:s3cr3t-pass@",
+            "data:proxyuser:s3cr3t-pass:bad",
+        ] {
+            let err = build_client(Some(bad_proxy), false).unwrap_err();
+            assert!(err.is_builder(), "expected builder error for {bad_proxy}");
+            assert!(
+                err.url().is_none(),
+                "expected stripped url for {bad_proxy}, got {:?}",
+                err.url()
+            );
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            assert!(
+                !display.contains("s3cr3t-pass") && !display.contains("proxyuser"),
+                "Display leaked credentials for {bad_proxy}: {display}"
+            );
+            assert!(
+                !debug.contains("s3cr3t-pass") && !debug.contains("proxyuser"),
+                "Debug leaked credentials for {bad_proxy}: {debug}"
+            );
+            for src in std::iter::successors(std::error::Error::source(&err), |s| s.source()) {
+                let s = src.to_string();
+                assert!(
+                    !s.contains("s3cr3t-pass") && !s.contains("proxyuser"),
+                    "source leaked credentials for {bad_proxy}: {s}"
+                );
+            }
+        }
     }
 }

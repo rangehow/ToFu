@@ -407,8 +407,7 @@ impl ShardBarriers {
         let (ticket, should_spawn) = {
             let mut state = self.state(shard);
             state.requested += 1;
-            let should_spawn =
-                self.threaded && scope.is_some() && !state.spawned && !state.closed;
+            let should_spawn = self.threaded && scope.is_some() && !state.spawned && !state.closed;
             if should_spawn {
                 state.spawned = true;
             }
@@ -495,9 +494,17 @@ impl ShardBarriers {
                 return;
             }
             if state.requested == state.durable {
-                state = signal
-                    .wait(state)
+                let (next, waited) = signal
+                    .wait_timeout(state, STOP_POLL)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+                if state.closed || state.failure.is_some() {
+                    return;
+                }
+                if state.requested == state.durable && waited.timed_out() {
+                    state.spawned = false;
+                    return;
+                }
                 continue;
             }
             let target = state.requested;
@@ -608,6 +615,28 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(&id);
         Ok((true, in_flight))
+    }
+
+    /// Shutdown hook: a stop can end the copy between a block's rename and
+    /// its shard barrier, leaving names visible but not yet durable. Sync
+    /// every shard holding one so the blocks this copy finished survive the
+    /// restart and the next epoch reuses them as present subgraphs. Best
+    /// effort: nothing published above them relies on their presence yet,
+    /// and the next open's destination policy syncs every shard again before
+    /// trusting presence.
+    fn checkpoint_unbarriered(&self) {
+        for (shard, ids) in self.unbarriered.iter().enumerate() {
+            let pending = !ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+            if pending {
+                let _ = self
+                    .copy
+                    .destination
+                    .sync_copy_shard(BlockId([shard as u8; 32]));
+            }
+        }
     }
 
     /// Makes every rename finished so far in `shards` durable: requests all
@@ -1057,6 +1086,10 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
                         if schedule.finished() {
                             break None;
                         }
+                        if !watches_stop && schedule.workers > self.worker_limit() {
+                            schedule.workers -= 1;
+                            return;
+                        }
                         if let Some(key) = schedule.publish.pop() {
                             let payload = schedule.active.get_mut(&key).and_then(|active| {
                                 match std::mem::replace(&mut active.state, State::Publishing) {
@@ -1214,6 +1247,9 @@ pub(crate) fn copy_graph<G: CopyGraph>(
             Ok(())
         })()
     };
+    if copy.stop.load(Ordering::Acquire) {
+        shared.checkpoint_unbarriered();
+    }
     result?;
     let peak_open_nodes = shared.lock().metrics.peak_open_nodes;
     let metrics = shared.metrics(peak_open_nodes);

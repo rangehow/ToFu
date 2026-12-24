@@ -10,27 +10,16 @@
  * keeping the single-source-of-truth invariant across both render surfaces.
  */
 
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readNotePresentationContract } from './note_presentation_registry.mjs';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const runtimePath = path.join(repositoryRoot, 'frontend/src/runtime/sections/ui/tool_rounds.js');
 
-const REGISTRY_READER = String.raw`
-import json
-from lib.tasks_pkg.context_composer.registry import note_presentations
-print(json.dumps({
-    reason: {'labelKey': p.label_key, 'tone': p.tone}
-    for reason, p in note_presentations().items()
-}, sort_keys=True))
-`;
-
 function readRegistry() {
-  const stdout = execFileSync('python3', ['-B', '-c', REGISTRY_READER],
-    { cwd: repositoryRoot, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
-  return JSON.parse(stdout);
+  return readNotePresentationContract(repositoryRoot).presentations;
 }
 
 function renderEmbed(registry) {

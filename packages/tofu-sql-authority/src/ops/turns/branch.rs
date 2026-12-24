@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_branch.py`: branch lane create/delete.
+//! `operations_pkg/_turns_branch`: branch lane create/delete.
 
 use serde_json::{json, Value};
 
@@ -7,7 +7,7 @@ use super::head::{delete_checkpoint, projection_map};
 use super::lifecycle::{delete_turn_row_set, turn_deletion_closure, turn_row_is_live};
 use super::read::prune_turn_tombstones;
 use crate::codec::dump_param;
-use crate::error::{fail, internal, OpResult};
+use crate::error::{fail, internal, OpResult, StorageError};
 use crate::json::truthy;
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
@@ -79,7 +79,7 @@ pub fn turn_branch_create(session: &Session<'_>, payload: &Payload) -> OpResult<
     )?;
     let updated = session
         .fetch_one("SELECT * FROM storage_conversation_turns WHERE turn_id=?", &params![parent_id.clone()])?
-        .expect("updated parent");
+        .ok_or_else(|| StorageError::new("database_integrity", "Updated branch parent turn disappeared"))?;
     upsert_turn_search_row(session, &updated, None)?;
     let conversation = session
         .fetch_one("SELECT rev FROM storage_conversations WHERE id=? AND user_id=?", &params![conv_id, user_id])?;
@@ -143,7 +143,7 @@ pub fn turn_branch_delete(session: &Session<'_>, payload: &Payload) -> OpResult<
     )?;
     let updated = session
         .fetch_one("SELECT * FROM storage_conversation_turns WHERE turn_id=?", &params![parent_id.clone()])?
-        .expect("updated parent");
+        .ok_or_else(|| StorageError::new("database_integrity", "Updated branch parent turn disappeared"))?;
     upsert_turn_search_row(session, &updated, None)?;
     let conversation = session
         .fetch_one("SELECT rev FROM storage_conversations WHERE id=? AND user_id=?", &params![conv_id, user_id])?;

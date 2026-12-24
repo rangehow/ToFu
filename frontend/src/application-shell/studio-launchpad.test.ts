@@ -1,55 +1,48 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest';
-import { t } from '../i18n';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  STUDIO_LAUNCHPAD_CARDS,
-  launchStudioCard,
-  renderStudioLaunchpadHtml,
-} from './studio-launchpad';
+  clearPendingComposerIntent,
+  peekPendingComposerIntent,
+} from '../conversation/application/turn-intent';
+import { t } from '../i18n';
+import { launchStudioCard } from './studio-launchpad';
 
 describe('studio-launchpad', () => {
-  it('renders all four flagship studio launchpad cards with i18n keys and actions', () => {
-    const html = renderStudioLaunchpadHtml(t);
-    const host = document.createElement('div');
-    host.innerHTML = html;
-    const buttons = [...host.querySelectorAll<HTMLButtonElement>('[data-studio-card]')];
-    expect(buttons.map(b => b.dataset.studioCard)).toEqual(
-      STUDIO_LAUNCHPAD_CARDS.map(card => card.id),
-    );
-    for (const button of buttons) {
-      const id = button.dataset.studioCard;
-      expect(button.getAttribute('data-tofu-action')).toBe(`launchStudioCard('${id}')`);
-      expect(button.querySelector('[data-i18n]')?.textContent?.trim()).toBeTruthy();
-    }
+  afterEach(() => {
+    clearPendingComposerIntent(document);
+    document.body.innerHTML = '';
   });
 
-  it('routes office, paper, subscriptions, and prefills deliverables prompt', () => {
+  it('routes project, paper, knowledge, and attaches typed deliverables intent without mutating #userInput', () => {
     const goToWorkspace = vi.fn();
-    const jumpToSetting = vi.fn();
-    const textarea = document.createElement('textarea');
-    const onInput = vi.fn();
-    textarea.addEventListener('input', onInput);
+    const openProjectModal = vi.fn();
+    document.body.innerHTML = '<div class="input-box"><textarea id="userInput"></textarea></div>';
+    const textarea = document.getElementById('userInput') as HTMLTextAreaElement;
 
-    expect(launchStudioCard('office', { goToWorkspace, jumpToSetting })).toBe(true);
-    expect(goToWorkspace).toHaveBeenCalledWith('world');
+    expect(launchStudioCard('project', { goToWorkspace, openProjectModal })).toBe(true);
+    expect(openProjectModal).toHaveBeenCalledTimes(1);
 
-    expect(launchStudioCard('paper', { goToWorkspace, jumpToSetting })).toBe(true);
+    expect(launchStudioCard('paper', { goToWorkspace, openProjectModal })).toBe(true);
     expect(goToWorkspace).toHaveBeenCalledWith('paper');
 
-    expect(launchStudioCard('subscriptions', { goToWorkspace, jumpToSetting })).toBe(true);
-    expect(jumpToSetting).toHaveBeenCalledWith('oauth');
+    expect(launchStudioCard('knowledge', { goToWorkspace, openProjectModal })).toBe(true);
+    expect(goToWorkspace).toHaveBeenCalledWith('knowledge');
 
     expect(
       launchStudioCard('deliverables', {
         goToWorkspace,
-        jumpToSetting,
+        openProjectModal,
         getComposer: () => textarea,
         translate: t,
       }),
     ).toBe(true);
-    expect(textarea.value).toBe(t('welcome.studio.deliverablePrompt'));
-    expect(onInput).toHaveBeenCalledTimes(1);
+    expect(textarea.value).toBe('');
+    expect(peekPendingComposerIntent()?.intent).toBe('deliverables.start');
 
-    expect(launchStudioCard('unknown', { goToWorkspace, jumpToSetting })).toBe(false);
+    textarea.value = 'Existing draft';
+    expect(launchStudioCard('deliverables', { getComposer: () => textarea })).toBe(true);
+    expect(textarea.value).toBe('Existing draft');
+
+    expect(launchStudioCard('unknown', { goToWorkspace, openProjectModal })).toBe(false);
   });
 });

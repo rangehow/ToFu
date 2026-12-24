@@ -1,15 +1,15 @@
 # Outbound network authority
 
 Tofu-owned outbound requests enter the shared network policy automatically.
-Application code uses `lib/http_transport/client.py`; libraries that need a
-session use the managed client factories in `lib/http_transport/`. Provider
+Application code uses `packages/tofu-front-rs/host/src/routes/http_client.rs`; libraries that need a
+session use the managed client factories in `packages/tofu-front-rs/host/src/routes/http_client.rs`. Provider
 selection, credentials, message retries and business authorization remain with
 their domain owners.
 
 ## Routing and delivery
 
-`lib/proxy.py` owns configured proxies, bypass rules and eligible route
-construction. `lib/network_routes.py` owns reachability, concurrent probe sharing,
+packages/tofu-core-utils/src/network_auth owns configured proxies, bypass rules and eligible route
+construction. `packages/tofu-core-utils/src/network_auth.rs` owns reachability, concurrent probe sharing,
 preferred routes and recovery. Health belongs to an origin (scheme, host,
 effective port) and one concrete route, never to every destination behind a
 proxy. An enabled global proxy serves any external origin. Subscription scope
@@ -25,6 +25,15 @@ forwards application credentials or invokes an arbitrary business POST.
 Generic HTTP probes use HEAD on the credential-free origin; the documented
 subscription health probe retains its provider-specific policy.
 
+Native model calls and token refreshes explicitly request `subscription`
+scope. Previously a fast direct probe could win even when an operator supplied
+a proxy, sending a model POST over a different egress path. After bypass
+checks, an eligible pool, Settings or environment proxy excludes direct
+access for this scope, including from a warm cache. If all such routes fail,
+admission fails. With no configured proxy, direct remains available. Adding
+provider names to the legacy host list would still leave direct in the race.
+Generic requests keep their adaptive routing.
+
 Cold routes share a concurrent probe race and return the first usable path.
 Healthy cached routes return immediately while due alternatives recover.
 Configuration changes invalidate measurements; unchanged settings preserve
@@ -39,6 +48,211 @@ timeout, write failure and ambiguous disconnect never replay the request.
 Each route is attempted once in that request's route plan; existing domain
 retry contracts remain outside this layer.
 
+The front host's curl-based HTTPS adapter passes request headers through a
+private file for both buffered and streaming requests. On Linux the file is
+anonymous and memory-backed. Curl receives a reference to that file, while
+the payload continues through standard input. The adapter disables curl's
+automatic user configuration load so local curl settings cannot enable
+credential-bearing traces or change redirect behavior.
+Cancellable provider POSTs use the same Hyper and curl routes. For HTTPS
+the adapter retains the curl child through cancellation and waits for it
+to exit before returning a local Stop acknowledgement.
+
+The Rust route specification owner is
+`tofu_core_lib::network_auth::route_specs`. It reads the Settings-owned
+`server_config.json`, takes a process environment snapshot and the registered
+direct hosts, and resolves eligible proxy credentials through the vault port.
+An explicit request proxy pins the route. Otherwise local hosts and configured
+bypasses go direct, and the origin's allowed proxy pool and environment routes
+feed the shared health ranker. A missing or unreadable settings file fails the
+policy read. `tofu_core_lib::network_auth::route_health` owns the native
+probe claims, healthy route ranking, backoff, and per-origin observations.
+A cold managed plan yields probe work and no attemptable candidate until a
+route responds. A superseded probe cannot replace a newer request result or
+survive a topology change. When admission has no candidate, the callback
+returns a typed `RouteUnavailableReason`: `NotConfigured` when no route is
+configured or the settings policy is unavailable, and `AllUnhealthy` when
+configured candidates are all unhealthy or quota-exhausted. Policy failures
+remain distinct typed `Policy` errors. The engine maps these pre-dispatch
+failures to a typed retryable `RouteUnavailable` transport/provider outcome,
+never an ambiguous post-write transport failure, within the route layer itself.
+The provider retry owner never reissues a complete model request after a lost
+response head: a request that finished writing (or sent its full body) and then
+lost the connection before any response head is
+`TransportFailure::DeliveryUnknown`, which the delivery policy below settles
+terminally. Only a provably `TransportFailure::NotDelivered` failure is
+eligible for replay under that policy.
+`tofu_core_lib::network_auth::route_service`
+composes these owners for authenticated host callbacks `network.route_candidates` and
+`network.report`. It races probes through an injected transport and binds a
+report to the admitted origin, route and one-use ticket.
+`tofu_mcp::network::native::NativeNetworkBinding` supplies the Rust reqwest
+probe transport and read-only proxy vault when built with `native-network`.
+Probe I/O runs as a task on the binding owner's runtime. Runtime shutdown
+cancels that task and releases the probe worker waiting for its outcome.
+For proxied origins, local TCP to the proxy is instant while upstream
+`CONNECT`/SOCKS5 tunnel setup, remote DNS/TCP, and end-to-end TLS handshake
+span both `reqwest`'s `connect_timeout` and `read_timeout`, so proxied probes
+apply the shared total probe budget (`connect_timeout + read_timeout`) across
+those sub-phases while direct probes keep `(connect_timeout, read_timeout)` and
+`.timeout(connect_timeout + read_timeout)` preserves the existing total probe
+ceiling.
+A Rust host can initialize it with `NativeNetworkBinding::for_process` using its
+authenticated owner, Settings directory and runtime. The binding captures the
+process proxy environment and creates its own report authentication key.
+The exact request client requires an admitted route, validates the requested
+URL against the route query, and returns redirects to its caller. The
+resident execution host passes its authenticated storage owner and settings
+directory when launching `tofu-mcp-host`. The child installs the native
+binding for outbound callbacks, rejects a different owner on its private
+control pipe, and continues to forward unrelated callbacks over that pipe.
+Trading catalogue and provider-history requests use the authenticated
+owner’s exact resource network client. The API accepts search terms, markets,
+security codes and dates. The market adapter owns the fixed Eastmoney origins,
+read-only request format and source-page validation.
+The admin OAuth reachability check uses the same authenticated owner route
+authority with subscription scope. Its four fixed OAuth targets carry no
+credentials, preserve redirect status for region-block detection, and use
+the existing eight-second request timeout and 64 KiB response-body limit.
+The proxy connectivity diagnostic (`POST /api/v4/network/proxy-test`) requires
+the `admin` scope (both in `tofu-api-contracts` and defensively inside
+`packages/tofu-front-rs/host/src/routes/server_config.rs`), never accepts a
+caller-supplied target URL, and probes only one of three fixed public HTTPS
+targets selected by `scope` (`subscription` -> `https://api.openai.com/`,
+`global` -> `https://connectivitycheck.gstatic.com/generate_204`, `search` ->
+`https://www.bing.com/robots.txt`) with redirects and retries disabled. Proxy
+URLs are restricted to `http`, `https`, `socks5` (upgraded to `socks5h` so DNS
+resolves at the proxy), and `socks5h`, with no path/query/fragment and a
+non-zero port. Loopback proxies (`localhost`, `*.localhost`, `127.0.0.0/8`,
+`::1`, such as a local `mihomo` listener on `127.0.0.1:17890`) are permitted
+only for a host-level personal administrator (`tenant_id` absent) in `open` or
+`private` mode; all other non-public addresses (RFC 1918, link-local / cloud
+metadata `169.254.0.0/16` / `fe80::/10`, unspecified, CGNAT, ULA, multicast,
+broadcast) and `.local` / `.internal` / `.home.arpa` suffixes are rejected with
+HTTP 400 (`proxy_host_blocked`), and public proxy hostnames are resolved and
+pinned before connecting. Embedded proxy credentials are stripped from the
+echoed `proxy` field, and probe failures emit closed `error_code` values and
+static messages instead of raw transport error strings.
+
+The resident replies to unbound network callbacks from older binaries with
+a handled error so they cannot silently fall back to direct egress.
+The same child uses the exact transport for the owner's GitHub outbox.
+Resident `web_search` also sends the common `tofu-search` provider requests
+through the owner-bound child's exact client when no explicit search endpoint
+was selected. Every query uses the current Settings search blocklist.
+The standalone API composes the same child for each authenticated owner.
+Managed search requests retain their URL and reject cross-origin redirects.
+An operator-configured SearXNG origin can be on a private address. Search tool
+arguments select the query and leave the service origin with the operator.
+Candidate-page reading uses the separate public or paired-browser read tool.
+When the public reader cannot extract a source, the same owner may retry it
+through the paired browser extension and then a public Internet Archive
+snapshot; a typed `Refused` destination never enters either fallback. These
+fallbacks keep the same owner, read grants and cancellation boundary.
+On Linux Home, the native public page reader can use the Resource Fabric
+route authority after a DNS or TCP failure. It dispatches a credential-free
+GET to a connected provider with a bidirectionally authorized page or site
+scope. Site scope binds the scheme, host, and port. Each redirect re-enters
+destination admission. An explicit DNS or TCP connection failure from the
+serving node admits another authorized provider. Home rechecks live grants
+and paired identity between attempts. An HTTP response or streamed bytes
+settle placement. The provider uses its existing outbound proxy policy.
+Paired-node clients can also borrow an explicitly shared route from their
+Home after a DNS or TCP failure.
+The node operator can delegate public web reads to a specific saved pairing.
+An exact public page or site review can cover current and future delegating
+providers. The node uses its ordinary outbound route on the first read.
+Fixed-provider reviews probe the exact target during confirmation. Reads
+check the current delegation and the Home grant on every request.
+The default `tofu node fetch` streams the full public response to stdout.
+Home uses the same placement and authorization check for previews and
+streams. The paired data plane carries transfer bytes and the desktop
+command returns a completion receipt. Older providers and JSON clients
+use the bounded response. The native `download_file` tool uses the same
+authorized shared stream on a DNS or TCP failure and stages the complete
+response before publishing to the requested workspace.
+A reviewed `tofu://service/<id>` address selects an exact HTTP endpoint on a
+paired provider, including private addresses declared locally on that node.
+Named reads use the same paired transfer and pre-response connection
+failover, restrict the request to GET without caller credentials, and leave
+redirects unfollowed. Before streaming a new named HTTP service, Home can
+offer an endpoint-pinned review for the requested logical address. Named HTTP
+reads check the current grant without using public archive recovery.
+For public and named reads, Home also selects another
+currently authorized provider after withdrawing a command that no node
+claimed. The desktop queue uses the existing node liveness and command
+deadlines to verify the withdrawal. No extra probe or durable state is
+required.
+See [public webpage reads](modules/resource_fabric.md#shared-public-webpage-reads)
+and [named HTTP services](modules/resource_fabric.md#named-http-services).
+Explicitly declared TCP destinations use the provider's native TCP route.
+The paired byte plane offers two credential-bound directions per paired
+participant. An approved command on Home or on a paired workspace node
+uses a command-lifetime loopback listener. Placement follows the stable
+service address and checks the current execution node's approved audience,
+including after workspace migration. See
+[named TCP services](modules/resource_fabric.md#named-tcp-services).
+The opt-in `provider-streaming` adapter exposes the same exact client through
+the Rust provider streaming port. A blocking provider worker receives headers
+and reads SSE incrementally from the owning async runtime. Cancellation drops
+the outstanding network operation, and the provider retry layer preserves the
+outcome of a delivered HTTP error without reopening the POST. Proxy credentials
+come from route admission. The adapter is ready for individual provider owners
+to compose, including operations with their own billing settlement.
+The resident `tofu-engine` (`packages/tofu-core-rs/src/engine/serve.rs`) also attaches `OutboundRouteService` directly to `HttpStreamingTransport` and `RoutedOAuthRefreshTransport` when no explicit `--proxy-url` override is supplied, supporting authenticated HTTP `CONNECT` and `SOCKS5h` proxies while keeping loopback and `NO_PROXY` / `proxy_bypass_domains` destinations direct and only failing over on pre-write connection-setup failures.
+
+Model calls made inside the server used to share a direct client across owners.
+The server now binds each connection pool to its owner and policy directory.
+Normal rounds and lazy compaction in one factory share that pool. Compaction
+OAuth refresh also uses the same routing service. The resident engine and
+the live Paper Studio test construct the same binding with `OwnerProviderNetwork`.
+The server's headless text path (including the paper pipeline) and manual
+compaction also request subscription routing on the native HTTP client.
+Configured embeddings and standalone turns bind their actual owner and
+policy directory. A zero owner previously disabled embedding admission.
+For standalone requests without a settings root, the shared environment
+resolver applies per-destination proxy and bypass rules.
+The engine reports the signed route, route ID and original URL together so
+the authority can validate each observation. Proxy authentication failures
+count against the route. HTTP/1.1 and HTTP/2 pools include the proxy scheme
+and credentials in their hashed identity.
+
+An HTTP/1.1 peer can close an idle connection after a complete response.
+Before writing the next POST, the engine checks the pooled TCP or TLS stream
+with a nonblocking read. It reuses the stream only on `WouldBlock`. On EOF,
+other errors or unsolicited bytes, it discards the stream and obtains another
+connection on the same admitted route.
+
+An HTTP/2 peer can finalize its response before consuming the full request
+body, for example an early 413 or 429 while a large upload is still streaming.
+The engine polls the response head while sending request-body capacity waits,
+so that received HTTP response wins over the peer's required
+`RST_STREAM(NO_ERROR)` for the unfinished upload. The response enters normal
+provider policy without replaying the POST.
+
+A request can finish writing (HTTP/1.1) or send its full body (HTTP/2) and
+still lose the connection before any response head arrives. Delivery is then
+`TransportFailure::DeliveryUnknown`: the upstream may have accepted and billed
+the request, so neither the transport nor the resilient provider reissues it.
+The lost pooled connection is evicted, the provider result carries the
+`provider_delivery_unknown` structured detail marker, and session/fallback
+policy settles it as a terminal `delivery_unknown` failure (`Dropped`, never
+`Resend`, `RetryTurn`, or `RetryOnFallback`). Only a provably
+`TransportFailure::NotDelivered` failure (no request byte reached the
+provider, or the request body/END_STREAM was not completed) is eligible for
+replay. Once a response status/headers arrive, received HTTP responses keep
+the provider's domain policy; streamed output is never replayed, and a
+response-stream read failure after delivery carries the same
+delivery-unknown marker. Connection-setup failures remain eligible for
+failover. An HTTP 403 carrying the structured provider code `RegionError` ends
+the current dispatch before credential rotation or connection recovery. An
+ordinary account-level rejection retains its existing failover behavior.
+
+Machine-egress listener registration remains a separate lifecycle operation.
+The callback and transport tests use only loopback TCP.
+Run the Rust test suite with
+`cargo test --locked --offline -p tofu-core-utils`.
+
 Problem: only known subscription endpoints received route selection and
 connection failover, while generic and async requests could repeatedly select
 an unavailable proxy. Decision: common route admission at the HTTP transport
@@ -49,7 +263,7 @@ global monkeypatching of requests/httpx; treating every timeout as replay-safe.
 ## Upstream proxy node rotation
 
 A configured proxy can be healthy while the node it selected is not.
-`lib/http_transport/proxy_rotation.py` is an action on the proxy layer, not
+`packages/tofu-front-rs/host/src/routes/http_client.rs` is an action on the proxy layer, not
 another route selector: it repairs the node *behind* the configured proxy, so
 every existing route heals without a per-destination decision.
 
@@ -79,17 +293,17 @@ Alternatives rejected: a second domain-local route selector; replaying the
 business request against each node; writing `config.yaml`; treating a TCP
 connect as proof that a node works; switching to a node whose probe failed.
 
+Proxy rotation logic (probing candidate nodes, applying the first passing node, and verifying end-to-end) is owned by `packages/tofu-core-utils/src/network_auth/proxy_control.rs`:
+
 ```sh
-# Dry-run (default): probe the current node and its siblings, report only.
-python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/
-# Apply the first node that passes the probe, then verify end to end.
-python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/ --apply
+# Verify proxy-control probe, selection, apply, and rollback logic:
+cargo test --locked --offline -p tofu-core-utils proxy_control
 ```
 
 The delay endpoint's `timeout` field is the provider's probe budget (named
 `MIHOMO_DELAY_TIMEOUT_MS`, not a product knob); the controller client's read
 bound is derived from it. Verification:
-`tests/proxy/test_proxy_node_rotation.py` covers probe, choice, apply,
+the owning crate's test suite covers probe, choice, apply,
 post-switch verification, rollback, all-candidates-failed, dry-run, rule-based
 group discovery, loopback/secret constraints, and a real loopback HTTP
 controller exercising the actual PUT/DELAY client.
@@ -101,7 +315,7 @@ the local rule sends it `DIRECT` while the machine's direct path is down, or
 the rule selects a group whose node is dead. The shared route layer sees one
 `environment proxy` route and cannot see the decision inside the proxy.
 
-`lib/http_transport/local_proxy.py` explains and repairs that layer without
+`packages/tofu-front-rs/host/src/routes/http_client.rs` explains and repairs that layer without
 writing the proxy configuration file:
 
 - **Explain.** It discovers the loopback mihomo controller, matches the target's
@@ -131,7 +345,7 @@ writing the proxy configuration file:
   delivery. The failed request stays failed; the next request or the channel
   supervisor's next tick uses the repaired plan. Business requests are never
   replayed.
-- **WebSockets.** `lib/http_transport/websocket.py` gives `wss` transports the
+- **WebSockets.** `packages/tofu-front-rs/host/src/routes/http_client.rs` gives `wss` transports the
   same plan: one attempt per route, `proxy=` only for proxy routes, and health
   reported through the shared manager. `probe_route` maps `ws`/`wss` to
   `http`/`https`, so a WebSocket origin is probed over its TLS origin.
@@ -157,18 +371,40 @@ read `max_bytes + 1` bytes so an oversized response raises an explicit
 streaming partial JSON (loses late `Match` rules) or removing the cap entirely
 (unbounded memory on a misbehaving loopback service).
 
-Verification: `tests/proxy/test_machine_egress.py` (rule/group explanation,
+Problem (2026-12-15): Automatic background hooks (`tofu-mcp` route exhaustion,
+`tofu-engine` exhaustion/geo-block hooks, and `channels/egress.rs`) called
+`mihomo_healer::heal_origin(..., |_| true)` directly, which (a) silently mutated
+the host-wide Mihomo `Selector` behind the user's back on transient failures,
+(b) truncated candidate probing to the first 12 list entries without excluding
+download-only/free/low-multiplier/subscription-info nodes (rotating the whole
+host onto broken `下载专用 | x0.01` nodes), (c) skipped probing the current node
+first, and (d) sent repeated `PUT /configs?force=true` full reloads every 60s
+when `openws.work.weixin.qq.com` hit a `DIRECT` timeout even while
+`tofu-egress` (`127.0.0.1:17895`) was already listening. Decision: enforce
+`SelectorMutationPolicy::ReadOnlySelector` across all automatic background
+hooks (`heal_discovered_controller_for_url`,
+`heal_geo_blocked_controller_for_url`, and `channels/egress.rs`), make
+`tofu-egress` injection idempotent by checking whether the loopback listener is
+already active before calling `PUT /configs?force=true`, and harden explicit
+controller-bound rotation (`heal_origin` / `heal_geo_blocked_origin`) to probe
+the current node first, filter unsuitable download/free/low-multiplier/info
+node labels, and concurrently probe all eligible candidates without an
+arbitrary prefix cap. Alternatives rejected: throttling selector mutation with
+a cooldown knob (still hijacks the host proxy and violates Principle 5);
+hardcoding vendor-specific node allowlists (fragile across subscriptions).
+
+Verification: the owning crate's test suite (rule/group explanation,
 runtime-payload provisioning, file immutability, selection restore, opaque-rule
 safety, exhaustion coalescing, route-plan membership),
-`tests/proxy/test_proxy_node_rotation.py` (including >1 MiB `/rules` tables and
-explicit overflow refusal), and `tests/proxy/test_websocket_routing.py`
+the owning crate's test suite (including >1 MiB `/rules` tables and
+explicit overflow refusal), and the owning crate's test suite
 (connect-only failover, non-replay of a server refusal, explicit proxy, `wss`
 probe mapping).
 
 ## Provider pacing
 
 A provider that limits requests per window states the limit only in its
-responses. `lib/http_transport/provider_pacing.py` turns those signals into
+responses. `packages/tofu-front-rs/host/src/routes/http_client.rs` turns those signals into
 first-in, first-out send admission for one quota lane: an opaque, non-secret
 identity the request owner names (model dispatch uses `Slot.quota_lane()`:
 routed provider, credential ID, wire model) with the window the provider counts
@@ -207,7 +443,7 @@ constant; nothing is configured.
   abortable, metered wait, binds the transport call with `paced_send`, and
   reports the provider's refusal or answer. Model dispatch paces after the
   shared-contention gate and before transport
-  (`lib/llm_dispatch/_api_contention.py`); immediate-only callers yield with
+  (`packages/tofu-model-routing/`); immediate-only callers yield with
   the lane's delay instead of waiting.
 - **Choosing a lane.** `ProviderPacer.admission_delay` says how long a request
   would wait on a lane, without joining it. Model dispatch prefers, among the
@@ -247,25 +483,25 @@ loopback spec when an older, larger request reached the provider later).
 
 ## Verification
 
-The executable contract is `tests/proxy/test_unified_network.py`, plus route,
+The executable contract is the owning crate's test suite, plus route,
 proxy, HTTP-client, subscription-stream and channel suites. Fault injection
 covers unavailable routes, one delivered body, multipart preparation, ambiguous
 delivery, bypass rules, origin isolation and both async response modes.
-`tests/proxy/test_search_route_recovery_boundary.py` also exercises the actual
+the owning crate's test suite also exercises the actual
 search host transport with a controlled loopback origin and proxy: origin
 isolation, route and engine recovery, concurrent probe sharing, partial search
 results, and source-ban admission. It does not measure Internet availability.
-Provider pacing is specified by `tests/proxy/test_provider_pacing.py` (fake
-clock), `tests/llm_dispatch/test_provider_pacing_admission.py` (dispatch
+Provider pacing is specified by the owning crate's test suite (fake
+clock), the owning crate's test suite (dispatch
 admission and lane choice) and
-`tests/llm_dispatch/test_provider_pacing_loopback.py`: a loopback provider
+the owning crate's test suite: a loopback provider
 enforcing a per-minute limit per key, driven through real dispatch and both
 managed transports on a scaled clock.
 
 
 ## Integration and lifecycle
 
-OAuth helpers in `lib/oauth/http.py` and model request preparation carry explicit
+OAuth helpers in `packages/tofu-oauth/` and model request preparation carry explicit
 subscription scope, including future provider hosts. The public
 `lib.http_transport` facade serves optional plugins. The search package exposes prepared-Requests, HTTPX-client and
 anonymous-browser proxy ports; its host binding uses this same authority,
@@ -319,7 +555,7 @@ ownership. A cancelled synchronous model attempt cannot send after route probing
 
 **Owner interruption.** A synchronous owner that must stop a request in
 flight binds a `RequestInterruption` around it
-(`outbound.network_interruption`, `lib/http_transport/interruption.py`).
+(`outbound.network_interruption`, `packages/tofu-front-rs/host/src/routes/http_client.rs`).
 Every managed connection the binding thread's requests use, new or pooled,
 joins the handle; `interrupt()` is final and shuts those sockets down, so
 connection setup or a response wait (a long poll the server holds) fails at
@@ -347,3 +583,19 @@ projects the common route health. A controlled 1,000-origin replay retained
 64 origins / 77,888 traced bytes versus 1,000 / 411,898 before the cache bound.
 1,000 warm route selections issued zero probes (median 6.187 microseconds on
 this host). These measurements cover routing overhead, not Internet latency.
+
+### Shared HTTP retry policy & async job polling (`tofu-core-utils::resilient_http`)
+
+- **Problem**: `packages/tofu-front-rs/host/src/webhooks_engine.rs`,
+  `packages/tofu-front-rs/host/src/routes/media_generations.rs`, and
+  `packages/tofu-front-rs/host/src/routes/skills/catalog.rs` each maintained
+  separate RFC 9110 `Retry-After` header wrappers and ad-hoc backoff helpers.
+- **Decision**: Centralize zero-hyperparameter HTTP retry status classification,
+  RFC 9110 §10.2.3 `Retry-After` parsing (`parse_retry_after_header`,
+  `parse_retry_after_from_map`), shared-ladder backoff (`SHARED_BACKOFF_LADDER_MS`),
+  and the runtime-agnostic cancellation-aware async poll driver
+  (`poll_external_job_async`, redacting failure details via `tofu-bytes-util`) in
+  `packages/tofu-core-utils/src/resilient_http.rs`.
+- **Alternatives rejected**: Adding a `tokio`-bound wrapper crate (rejected:
+  `tofu-core-utils` remains runtime-agnostic and zero-`Cargo.lock`-churn so sync
+  tests and async hosts share the exact same policy).

@@ -2,16 +2,16 @@
 //! protocol-valid boundary and resend byte-identically.
 //!
 //! Replaces, for the engine loop:
-//! - `lib/tasks_pkg/compaction/_resume_projection.py`
+//! - `packages/tofu-compaction/src`
 //!   (`_closed_working_view` :272, `_without_repeatable_cut_batch` :320,
 //!   `preserve_suspended_working_view` :366 and its `_not_saved` reasons,
 //!   `compaction_resume_witness` :58, `resume_execution_digest` :53),
-//! - `lib/tasks_pkg/compaction/_handoff.py::has_open_tool_batch` (:162) with
-//!   `lib/tool_results/tool_history_pairing.py::adjacent_tool_call_result_pairs`
-//!   and `_layer2/_anchor.py::_apiform_tool_rounds` (:278),
-//! - `lib/tasks_pkg/orchestrator/_round_checkpoint.py` (a checkpoint at every
+//! - `packages/tofu-compaction/src` (:162) with
+//!   `packages/tofu-core-rs/src/tools_catalog`
+//!   and `_layer2/_anchor::_apiform_tool_rounds` (:278),
+//! - `packages/tofu-core-rs/src/engine` (a checkpoint at every
 //!   round boundary, failure non-fatal),
-//! - `lib/conversations/restart_resume.py::resume_conversation` (:428) and
+//! - `packages/tofu-front-rs/host/src/routes/conversations.rs` (:428) and
 //!   `lane_tail_verdict` (:103): a quiesced Turn resumes once, under command id
 //!   `restart-resume:<interrupted Attempt>`.
 //!
@@ -42,30 +42,30 @@ use sha2::{Digest, Sha256};
 
 use super::abort::is_pause;
 use super::types::{Message, Role};
-use crate::pyjson::{compact_string, dumps_spaced};
+use crate::pyjson::{byte_len_spaced, compact_string};
 
-/// `CHECKPOINT_IMPLEMENTATION` (`_resume_projection.py`).
+/// `CHECKPOINT_IMPLEMENTATION` (`_resume_projection`).
 pub const CHECKPOINT_IMPLEMENTATION: &str = "suspended_working_context";
-/// `lib/agent_core/model_context_limits.py::MAX_MESSAGES`.
+/// `packages/tofu-core-rs/src`.
 pub const MAX_CHECKPOINT_MESSAGES: usize = 16384;
-/// `lib/agent_core/model_context_limits.py::MAX_ENTRY_BYTES` (the 8 MiB
+/// `packages/tofu-core-rs/src` (the 8 MiB
 /// continuation bound).
 pub const MAX_CHECKPOINT_VIEW_BYTES: usize = 8 * 1024 * 1024;
-/// `restart_resume.py` command-id prefix of an automatic restart resume.
+/// `restart_resume` command-id prefix of an automatic restart resume.
 pub const RESTART_RESUME_COMMAND_PREFIX: &str = "restart-resume:";
 /// `restart_resume.RESUME_OPERATIONS`, in preference order.
 pub const RESUME_OPERATIONS: [&str; 2] = ["continue", "checkpoint_resume"];
 
 /// `_apiform_tool_rounds`: half-open spans of an assistant message carrying
 /// tool calls plus every immediately following tool message.
-pub fn tool_round_spans(messages: &[Message]) -> Vec<(usize, usize)> {
+pub fn tool_round_spans<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut index = 0;
     while index < messages.len() {
-        let message = &messages[index];
+        let message = messages[index].borrow();
         if message.role == Role::Assistant && !message.tool_calls.is_empty() {
             let mut end = index + 1;
-            while end < messages.len() && messages[end].role == Role::Tool {
+            while end < messages.len() && messages[end].borrow().role == Role::Tool {
                 end += 1;
             }
             spans.push((index, end));
@@ -80,15 +80,20 @@ pub fn tool_round_spans(messages: &[Message]) -> Vec<(usize, usize)> {
 /// `adjacent_tool_call_result_pairs` restricted to one span: how many calls
 /// of `messages[start]` have a result in the contiguous tool run after it.
 /// Duplicate ids pair by occurrence; blank ids never pair.
-fn paired_calls(messages: &[Message], start: usize, end: usize) -> usize {
+fn paired_calls<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
+    start: usize,
+    end: usize,
+) -> usize {
     let mut results: HashMap<&str, VecDeque<usize>> = HashMap::new();
     for (position, result) in messages.iter().enumerate().take(end).skip(start + 1) {
-        let id = result.tool_call_id.as_deref().unwrap_or("").trim();
+        let id = result.borrow().tool_call_id.as_deref().unwrap_or("").trim();
         if !id.is_empty() {
             results.entry(id).or_default().push_back(position);
         }
     }
     messages[start]
+        .borrow()
         .tool_calls
         .iter()
         .filter(|call| {
@@ -103,21 +108,25 @@ fn paired_calls(messages: &[Message], start: usize, end: usize) -> usize {
 
 /// `has_open_tool_batch`: some batch lacks a result for one of its calls, or
 /// a tool message stands outside every closed batch.
-pub fn has_open_tool_batch(messages: &[Message]) -> bool {
+pub fn has_open_tool_batch<M: std::borrow::Borrow<Message>>(messages: &[M]) -> bool {
     let mut closed_results = 0;
     for (start, end) in tool_round_spans(messages) {
-        let calls = messages[start].tool_calls.len();
+        let calls = messages[start].borrow().tool_calls.len();
         if !(paired_calls(messages, start, end) == calls && calls == end - start - 1) {
             return true;
         }
         closed_results += end - start - 1;
     }
-    closed_results != messages.iter().filter(|m| m.role == Role::Tool).count()
+    closed_results
+        != messages
+            .iter()
+            .filter(|m| m.borrow().role == Role::Tool)
+            .count()
 }
 
 /// A protocol-valid boundary: no assistant tool call without its result and
 /// no orphan result. A checkpoint is taken only here.
-pub fn is_protocol_valid_boundary(messages: &[Message]) -> bool {
+pub fn is_protocol_valid_boundary<M: std::borrow::Borrow<Message>>(messages: &[M]) -> bool {
     !messages.is_empty() && !has_open_tool_batch(messages)
 }
 
@@ -130,33 +139,43 @@ pub struct Rewound {
     pub dropped_call_ids: Vec<String>,
 }
 
-/// The message part of `_closed_working_view`: rewind to the last
-/// protocol-valid boundary (the user message or the last complete tool
-/// result). A trailing unfinished batch and its partial results are dropped;
-/// nothing is appended. `None` when no such boundary exists (an open batch
-/// that is not the last span, or one left open after the rewind).
-pub fn rewind(messages: &[Message]) -> Option<Rewound> {
+/// Borrow-only variant of [`rewind`] returning the protocol-valid prefix
+/// slice without deep-cloning every `Message` in the working history.
+pub fn rewind_slice<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
+) -> Option<(&[M], Vec<String>)> {
     if !has_open_tool_batch(messages) {
-        return Some(Rewound {
-            messages: messages.to_vec(),
-            dropped_call_ids: Vec::new(),
-        });
+        return Some((messages, Vec::new()));
     }
     let &(start, end) = tool_round_spans(messages).last()?;
     if end != messages.len() {
         return None;
     }
-    let view = messages[..start].to_vec();
-    if has_open_tool_batch(&view) {
+    let view = &messages[..start];
+    if has_open_tool_batch(view) {
         return None;
     }
-    Some(Rewound {
-        messages: view,
-        dropped_call_ids: messages[start]
+    Some((
+        view,
+        messages[start]
+            .borrow()
             .tool_calls
             .iter()
             .map(|call| call.id.clone())
             .collect(),
+    ))
+}
+
+/// The message part of `_closed_working_view`: rewind to the last
+/// protocol-valid boundary (the user message or the last complete tool
+/// result). A trailing unfinished batch and its partial results are dropped;
+/// nothing is appended. `None` when no such boundary exists (an open batch
+/// that is not the last span, or one left open after the rewind).
+pub fn rewind<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Option<Rewound> {
+    let (view, dropped_call_ids) = rewind_slice(messages)?;
+    Some(Rewound {
+        messages: view.iter().map(|m| m.borrow().clone()).collect(),
+        dropped_call_ids,
     })
 }
 
@@ -188,11 +207,11 @@ impl NotSaved {
 
 /// What the loop knows when it checkpoints.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CheckpointInput<'a> {
+pub struct CheckpointInput<'a, M = Message> {
     pub turn_id: &'a str,
     pub attempt_id: &'a str,
     /// The working messages, including this run's rounds.
-    pub messages: &'a [Message],
+    pub messages: &'a [M],
     /// False while `messages` are still only the Turn's input.
     pub includes_current_run: bool,
     /// An inbox carrier (steer, peer, background) was appended after the
@@ -211,11 +230,7 @@ pub struct CheckpointInput<'a> {
 /// Turn's text lanes (`ensure_ascii=False`).
 pub fn resume_execution_digest(content: &str, thinking: &str) -> String {
     let lanes = json!({"content": content, "thinking": thinking});
-    hex(&Sha256::digest(compact_string(&lanes).as_bytes()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(Sha256::digest(compact_string(&lanes).as_bytes()))
 }
 
 /// The api-form JSON of one message (the shape the archive stores).
@@ -223,6 +238,29 @@ pub fn message_json(message: &Message) -> Value {
     let mut object = Map::new();
     object.insert("role".into(), Value::from(message.role.as_str()));
     object.insert("content".into(), Value::from(message.content.as_str()));
+    if let Some(carrier) =
+        tofu_compaction::history::make_history_carrier(&message.retained_user_history, true)
+    {
+        if carrier["content"].as_str() == Some(message.content.as_str()) {
+            return carrier;
+        }
+    }
+    if !message.images.is_empty() {
+        let references = message
+            .images
+            .iter()
+            .map(|image| image.reference().checkpoint_entry())
+            .collect();
+        object.insert("_ownedImageRefs".into(), Value::Array(references));
+    }
+    if !message.videos.is_empty() {
+        let references = message
+            .videos
+            .iter()
+            .map(|video| video.reference().checkpoint_entry())
+            .collect();
+        object.insert("_ownedVideoRefs".into(), Value::Array(references));
+    }
     if !message.tool_calls.is_empty() {
         let calls = message
             .tool_calls
@@ -237,15 +275,112 @@ pub fn message_json(message: &Message) -> Value {
     if let Some(id) = &message.tool_call_id {
         object.insert("tool_call_id".into(), Value::from(id.as_str()));
     }
+    if !message.reasoning_blocks.is_empty() {
+        let blocks: Vec<Value> = message
+            .reasoning_blocks
+            .iter()
+            .filter_map(|block| {
+                let mut entry = Map::new();
+                if let Some(text) = block.text.as_deref().filter(|s| !s.is_empty()) {
+                    entry.insert("text".into(), Value::from(text));
+                }
+                if let Some(signature) = block.signature.as_deref().filter(|s| !s.is_empty()) {
+                    entry.insert("signature".into(), Value::from(signature));
+                }
+                if let Some(redacted) = block.redacted_data.as_deref().filter(|s| !s.is_empty()) {
+                    entry.insert("redacted_data".into(), Value::from(redacted));
+                }
+                if let Some(hint) = block.provider_hint.as_deref().filter(|s| !s.is_empty()) {
+                    entry.insert("provider_hint".into(), Value::from(hint));
+                }
+                (!entry.is_empty()).then_some(Value::Object(entry))
+            })
+            .collect();
+        if !blocks.is_empty() {
+            object.insert("reasoning_blocks".into(), Value::Array(blocks));
+        }
+    }
     Value::Object(object)
 }
 
-/// `preserve_suspended_working_view` for an uncompacted view: the payload
-/// for `DurableStore::save_checkpoint`, or why none is saved.
-/// `abort_reason` is the cancel reason (`None` while running).
-pub fn build_checkpoint(
-    input: &CheckpointInput,
+/// Incremental per-message serialized JSON and spaced byte-length cache for
+/// round checkpoints.
+///
+/// Keyed by `Arc<Message>` pointer identity (immune to ABA and in-place
+/// mutation because the cache holds an `Arc<Message>` reference to every cached
+/// entry) so round `k` only serializes newly appended messages and verifies
+/// `MAX_CHECKPOINT_VIEW_BYTES` in O(delta).
+#[derive(Debug, Default)]
+pub struct CheckpointMessageCache {
+    entries: Vec<(std::sync::Arc<Message>, Value, usize)>,
+    items_byte_sum: usize,
+    serialized_count: usize,
+}
+
+impl CheckpointMessageCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Total number of individual messages serialized across all calls to this
+    /// cache (monotonically incremented only for newly serialized messages).
+    pub fn serialized_count(&self) -> usize {
+        self.serialized_count
+    }
+
+    pub fn cached_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Synchronize the cached prefix with `view` by `Arc::ptr_eq`, serializing
+    /// only new/changed suffix messages and returning the exact
+    /// `byte_len_spaced` of `Value::Array(post_messages)`.
+    pub fn sync_prefix(&mut self, view: &[std::sync::Arc<Message>]) -> usize {
+        let common = self
+            .entries
+            .iter()
+            .zip(view.iter())
+            .take_while(|((cached, _, _), current)| std::sync::Arc::ptr_eq(cached, current))
+            .count();
+        if common < self.entries.len() {
+            for (_, _, len) in self.entries.drain(common..) {
+                self.items_byte_sum = self.items_byte_sum.saturating_sub(len);
+            }
+        }
+        for message in &view[common..] {
+            let encoded = message_json(message);
+            let len = byte_len_spaced(&encoded);
+            self.items_byte_sum = self.items_byte_sum.saturating_add(len);
+            self.entries
+                .push((std::sync::Arc::clone(message), encoded, len));
+            self.serialized_count = self.serialized_count.saturating_add(1);
+        }
+        if self.entries.is_empty() {
+            2
+        } else {
+            2usize
+                .saturating_add(self.items_byte_sum)
+                .saturating_add(2usize.saturating_mul(self.entries.len().saturating_sub(1)))
+        }
+    }
+
+    fn materialize_post_messages(&self) -> Value {
+        Value::Array(
+            self.entries
+                .iter()
+                .map(|(_, value, _)| value.clone())
+                .collect(),
+        )
+    }
+}
+
+/// Incremental variant of [`build_checkpoint`] backed by [`CheckpointMessageCache`]
+/// so round `k` serializes only newly appended messages while returning a
+/// byte-identical checkpoint payload.
+pub fn build_checkpoint_cached(
+    input: &CheckpointInput<std::sync::Arc<Message>>,
     abort_reason: Option<&str>,
+    cache: &mut CheckpointMessageCache,
 ) -> Result<Value, NotSaved> {
     if !input.includes_current_run {
         return Err(NotSaved::InputMessagesOnly);
@@ -271,20 +406,81 @@ pub fn build_checkpoint(
         }
         messages = &messages[..start];
     }
-    let view = rewind(messages)
-        .ok_or(NotSaved::NoProtocolBoundary)?
-        .messages;
+    let (view, _) = rewind_slice(messages).ok_or(NotSaved::NoProtocolBoundary)?;
     if view.is_empty() || view.len() > MAX_CHECKPOINT_MESSAGES {
         return Err(NotSaved::MessageCountOutOfBounds);
     }
-    let post_messages = Value::Array(view.iter().map(message_json).collect());
-    if dumps_spaced(&post_messages).len() > MAX_CHECKPOINT_VIEW_BYTES {
+    let total_bytes = cache.sync_prefix(view);
+    if total_bytes > MAX_CHECKPOINT_VIEW_BYTES {
         return Err(NotSaved::OverContinuationBytes);
     }
     if input.unverified_inbox_delivery || input.turn_id.is_empty() {
         return Err(NotSaved::NoResumeWitness);
     }
     let held_rounds = view.iter().filter(|m| m.role == Role::Tool).count();
+    Ok(json!({
+        "status": "completed",
+        "implementation": CHECKPOINT_IMPLEMENTATION,
+        "trigger": "checkpoint",
+        "turnId": input.turn_id,
+        "attemptId": input.attempt_id,
+        "resumeWitness": {
+            "version": 1,
+            "turnId": input.turn_id,
+            "toolRoundCount": held_rounds,
+            "executionDigest": resume_execution_digest(input.content, input.thinking),
+        },
+        "postMessages": cache.materialize_post_messages(),
+    }))
+}
+
+/// `preserve_suspended_working_view` for an uncompacted view: the payload
+/// for `DurableStore::save_checkpoint`, or why none is saved.
+/// `abort_reason` is the cancel reason (`None` while running).
+pub fn build_checkpoint<M: std::borrow::Borrow<Message>>(
+    input: &CheckpointInput<M>,
+    abort_reason: Option<&str>,
+) -> Result<Value, NotSaved> {
+    if !input.includes_current_run {
+        return Err(NotSaved::InputMessagesOnly);
+    }
+    let mut messages = input.messages;
+    let restart_settled = abort_reason.is_some_and(is_pause);
+    if restart_settled && !input.repeatable_cut_call_ids.is_empty() {
+        let &(start, end) = tool_round_spans(messages)
+            .last()
+            .ok_or(NotSaved::RestartCutBatchNotLast)?;
+        let announced: BTreeSet<&str> = messages[start]
+            .borrow()
+            .tool_calls
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        let cut: BTreeSet<&str> = input
+            .repeatable_cut_call_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if end != messages.len() || announced != cut {
+            return Err(NotSaved::RestartCutBatchNotLast);
+        }
+        messages = &messages[..start];
+    }
+    let (view, _) = rewind_slice(messages).ok_or(NotSaved::NoProtocolBoundary)?;
+    if view.is_empty() || view.len() > MAX_CHECKPOINT_MESSAGES {
+        return Err(NotSaved::MessageCountOutOfBounds);
+    }
+    let post_messages = Value::Array(view.iter().map(|m| message_json(m.borrow())).collect());
+    if byte_len_spaced(&post_messages) > MAX_CHECKPOINT_VIEW_BYTES {
+        return Err(NotSaved::OverContinuationBytes);
+    }
+    if input.unverified_inbox_delivery || input.turn_id.is_empty() {
+        return Err(NotSaved::NoResumeWitness);
+    }
+    let held_rounds = view
+        .iter()
+        .filter(|m| m.borrow().role == Role::Tool)
+        .count();
     Ok(json!({
         "status": "completed",
         "implementation": CHECKPOINT_IMPLEMENTATION,
@@ -446,10 +642,14 @@ mod tests {
 
     fn assistant_calls(ids: &[&str]) -> Message {
         Message {
+            retained_user_history: Vec::new(),
+            images: Vec::new(),
+            videos: Vec::new(),
             role: Role::Assistant,
             content: String::new(),
             tool_calls: ids.iter().map(|id| call(id)).collect(),
             tool_call_id: None,
+            ..Message::default()
         }
     }
 
@@ -477,9 +677,9 @@ mod tests {
 
     /// Row "Interruption recovery rewinds to the last protocol-valid boundary
     /// and resends byte-identically: no prefill, no synthetic continue"
-    /// (TURN_SETTLEMENT.md); pins `tests/llm/test_upstream_turn_replay.py::
+    /// (TURN_SETTLEMENT.md); pins `packages/tofu-core-rs/tests::
     /// test_upstream_outage_recovers_in_the_real_invocation` and
-    /// `test_llm_replay_scenarios.py::test_partial_stream_cut_resends_the_identical_request`
+    /// `test_llm_replay_scenarios::test_partial_stream_cut_resends_the_identical_request`
     /// (the cut attempt and its retry share one request).
     #[test]
     fn a_cut_round_resends_the_identical_request_without_prefill_or_continue() {
@@ -497,9 +697,9 @@ mod tests {
     }
 
     /// Row "rewinds to the last protocol-valid boundary"; pins
-    /// `tests/compaction/test_suspended_working_view.py` (an unfinished
+    /// `packages/tofu-compaction/tests` (an unfinished
     /// trailing tool batch and its partial results are dropped) and
-    /// `tests/llm/test_upstream_turn_replay.py::
+    /// `packages/tofu-core-rs/tests::
     /// test_explicit_retry_opt_out_still_closes_the_failed_model_round`.
     #[test]
     fn rewind_drops_the_unfinished_trailing_batch_and_its_partial_results() {
@@ -601,7 +801,7 @@ mod tests {
     /// sorted compact JSON with `ensure_ascii=False`.
     #[test]
     fn the_execution_digest_matches_python_canonical_json() {
-        let expected = hex(&Sha256::digest(
+        let expected = hex::encode(Sha256::digest(
             "{\"content\":\"é\\n\",\"thinking\":\"t\"}".as_bytes(),
         ));
         assert_eq!(resume_execution_digest("é\n", "t"), expected);
@@ -612,7 +812,7 @@ mod tests {
     /// themselves"); pins the self-drain fix in CONTEXT_COMPACTION.md ("A Turn
     /// that restarts the server through `execute_tools`": the lead keeps its
     /// checkpoint instead of re-compressing) and
-    /// `tests/compaction/test_suspended_working_view.py::
+    /// `packages/tofu-compaction/tests::
     /// test_turn_that_restarted_the_server_through_execute_tools_resumes_its_view`.
     #[test]
     fn a_drain_or_restart_stop_saves_its_checkpoint_before_settling_paused() {
@@ -677,7 +877,7 @@ mod tests {
     }
 
     /// Row "Quiesced Turns resume exactly once from their checkpoint"; pins
-    /// `tests/conversation/test_restart_resume.py::
+    /// `packages/tofu-front-rs/host/tests::
     /// test_interrupted_chats_resume_from_their_checkpoint_once` and
     /// `test_the_restart_resume_pass_and_project_dispatch_resume_one_interruption_once`.
     #[test]
@@ -705,7 +905,7 @@ mod tests {
         ));
     }
 
-    /// Pins `test_restart_resume.py::
+    /// Pins `test_restart_resume::
     /// test_a_turn_with_a_call_cut_off_mid_effect_waits_for_its_owner`,
     /// `test_a_long_turn_a_queued_input_took_over_is_reported_superseded_and_nothing_is_deleted`,
     /// `test_a_conversation_the_owner_moved_on_from_is_not_resumed` and
@@ -733,5 +933,116 @@ mod tests {
                 ResumeDecision::Skip { .. }
             ));
         }
+    }
+
+    #[test]
+    fn incremental_checkpoint_cache_only_serializes_new_messages_and_matches_exact_payload() {
+        let mut history: Vec<std::sync::Arc<Message>> =
+            base().into_iter().map(std::sync::Arc::new).collect();
+        let mut cache = CheckpointMessageCache::new();
+
+        fn make_input<'a>(
+            msgs: &'a [std::sync::Arc<Message>],
+        ) -> CheckpointInput<'a, std::sync::Arc<Message>> {
+            CheckpointInput {
+                turn_id: "turn-inc",
+                attempt_id: "att-inc",
+                messages: msgs,
+                includes_current_run: true,
+                unverified_inbox_delivery: false,
+                repeatable_cut_call_ids: &[],
+                content: "partial",
+                thinking: "",
+            }
+        }
+
+        // Round 1: initial 4 messages serialized.
+        let c1 = build_checkpoint_cached(&make_input(&history), None, &mut cache).unwrap();
+        let ref1 = build_checkpoint(&make_input(&history), None).unwrap();
+        assert_eq!(c1, ref1);
+        assert_eq!(cache.serialized_count(), 4);
+
+        // Round 2..=10: appending 2 messages per round serializes ONLY the 2 new messages each round!
+        for r in 2..=10u32 {
+            let cid = format!("c{r}");
+            history.push(std::sync::Arc::new(assistant_calls(&[cid.as_str()])));
+            history.push(std::sync::Arc::new(Message::tool_result(
+                &cid,
+                format!("body {r}"),
+            )));
+            let ck = build_checkpoint_cached(&make_input(&history), None, &mut cache).unwrap();
+            let refk = build_checkpoint(&make_input(&history), None).unwrap();
+            assert_eq!(
+                ck, refk,
+                "round {r} cached checkpoint must match exact reference"
+            );
+            assert_eq!(
+                cache.serialized_count(),
+                history.len(),
+                "round {r} must serialize only newly appended messages"
+            );
+        }
+
+        // Prefix invalidation on compaction/replacement re-serializes only replaced tail.
+        let replaced = std::sync::Arc::new(Message::text(Role::User, "compacted summary"));
+        let mut compacted = vec![history[0].clone(), replaced];
+        compacted.push(history[history.len() - 2].clone());
+        compacted.push(history[history.len() - 1].clone());
+        let before_count = cache.serialized_count();
+        let cc = build_checkpoint_cached(&make_input(&compacted), None, &mut cache).unwrap();
+        let refc = build_checkpoint(&make_input(&compacted), None).unwrap();
+        assert_eq!(cc, refc);
+        assert_eq!(
+            cache.serialized_count(),
+            before_count + 3,
+            "prefix element 0 stays cached while 3 diverged suffix elements serialize"
+        );
+    }
+
+    #[test]
+    fn checkpoint_message_json_round_trips_gemini_reasoning_signatures() {
+        use crate::engine::recovery::parse_checkpoint_messages;
+        use crate::engine::types::ReasoningBlock;
+
+        let mut assistant = assistant_calls(&["call_g1"]);
+        assistant.reasoning_blocks = vec![
+            ReasoningBlock {
+                text: Some("Inspect file first".into()),
+                signature: Some("CiQB-gemini-sig-1".into()),
+                redacted_data: None,
+                provider_hint: Some("gemini".into()),
+            },
+            ReasoningBlock {
+                text: None,
+                signature: None,
+                redacted_data: Some(
+                    r#"{"google":{"thought_signature":"CiQB-gemini-sig-1"}}"#.into(),
+                ),
+                provider_hint: Some("tool-call-extra:call_g1".into()),
+            },
+        ];
+        let msgs = vec![
+            Message::text(Role::User, "check file"),
+            assistant.clone(),
+            Message::tool_result("call_g1", "ok"),
+        ];
+        let ck = build_checkpoint(
+            &CheckpointInput {
+                turn_id: "turn-sig",
+                attempt_id: "att-sig",
+                messages: &msgs,
+                includes_current_run: true,
+                unverified_inbox_delivery: false,
+                repeatable_cut_call_ids: &[],
+                content: "",
+                thinking: "",
+            },
+            None,
+        )
+        .expect("checkpoint should serialize cleanly");
+        let restored =
+            parse_checkpoint_messages(&ck["postMessages"]).expect("checkpoint must parse cleanly");
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[1].reasoning_blocks, assistant.reasoning_blocks);
     }
 }

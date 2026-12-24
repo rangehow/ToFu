@@ -131,7 +131,7 @@ fn inspect_state(store: &NativeCheckpointStore, request: &Value) -> Value {
 }
 fn fixture() -> Case {
     let directory = tempfile::tempdir().unwrap();
-    let database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let database = AuthorityDatabase::initialize(&directory.path().join("authority")).unwrap();
     fixture_with_database(directory, database)
 }
 fn fixture_with_database(directory: tempfile::TempDir, database: AuthorityDatabase) -> Case {
@@ -754,7 +754,7 @@ fn lost_response_reopen_returns_same_receipt_without_second_debit() {
         writer,
     } = case;
     drop(store);
-    let database = AuthorityDatabase::open(directory.path()).unwrap();
+    let database = AuthorityDatabase::open(&directory.path().join("authority")).unwrap();
     let reopened =
         NativeCheckpointStore::new(Arc::new(Mutex::new(database)), 3, 7, 4096, 1048576).unwrap();
     let case = Case {

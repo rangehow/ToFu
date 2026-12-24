@@ -6,6 +6,16 @@ import { parseSSE } from './streaming.js';
 import { TasksAPI } from './tasks.js';
 import { AgentsAPI } from './agents.js';
 import { KeysAPI, WebhooksAPI } from './accounts.js';
+import { ProjectDispatchAPI } from './project-dispatch.js';
+import {
+  ConversationsAPI,
+  KnowledgeAPI,
+  McpAPI,
+  ModelRoutingAPI,
+  OfficeAPI,
+  ResearchAPI,
+  SkillsAPI,
+} from './domains.js';
 
 export class Tofu extends FetchTransport {
 
@@ -13,6 +23,14 @@ export class Tofu extends FetchTransport {
   readonly agents: AgentsAPI;
   readonly keys: KeysAPI;
   readonly webhooks: WebhooksAPI;
+  readonly projectDispatch: ProjectDispatchAPI;
+  readonly conversations: ConversationsAPI;
+  readonly knowledge: KnowledgeAPI;
+  readonly research: ResearchAPI;
+  readonly office: OfficeAPI;
+  readonly skills: SkillsAPI;
+  readonly mcp: McpAPI;
+  readonly modelRouting: ModelRoutingAPI;
 
   constructor(opts: TofuOptions) {
     super(opts);
@@ -20,27 +38,35 @@ export class Tofu extends FetchTransport {
     this.agents = new AgentsAPI(this);
     this.keys = new KeysAPI(this);
     this.webhooks = new WebhooksAPI(this);
+    this.projectDispatch = new ProjectDispatchAPI(this);
+    this.conversations = new ConversationsAPI(this);
+    this.knowledge = new KnowledgeAPI(this);
+    this.research = new ResearchAPI(this);
+    this.office = new OfficeAPI(this);
+    this.skills = new SkillsAPI(this);
+    this.mcp = new McpAPI(this);
+    this.modelRouting = new ModelRoutingAPI(this);
   }
 
 
   // ── Capabilities ──────────────────────────────────────────────
 
   capabilities(): Promise<Record<string, unknown>> {
-    return this._json('GET', '/api/v1/capabilities');
+    return this._json('GET', '/api/v4/capabilities');
   }
 
   // ── Chat ──────────────────────────────────────────────────────
 
   chat(req: ChatRequest): Promise<ChatCompletion> {
     return this._json<ChatCompletion>(
-      'POST', '/api/v1/chat/completions', {
+      'POST', '/api/v4/chat/completions', {
         json: nativeRequest(req, { modelRequired: true }),
       });
   }
 
   /** Stream chat completion as parsed SSE events. */
   async *stream(req: ChatRequest): AsyncIterable<Record<string, unknown>> {
-    const resp = await this._request('POST', '/api/v1/chat/completions', {
+    const resp = await this._request('POST', '/api/v4/chat/completions', {
       json: {
         ...nativeRequest(req, { modelRequired: true }),
         stream: true,

@@ -11,7 +11,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::{AuthMode, AuthModeState};
@@ -21,6 +20,9 @@ use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
 use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+#[path = "native_routes/scheduled_agent.rs"]
+mod scheduled_agent;
 
 const EPOCH_A: &str = "0123456789abcdef";
 const DIGEST_5: &str = "0000000000000005";
@@ -278,6 +280,15 @@ impl ApiStoragePort for MockApiStore {
                 }))
             }
             "conversation.get" => {
+                if payload.contains_key("include_messages") {
+                    return Err(RouteStorageError::new(
+                        "database_protocol_error",
+                        "conversation.get: does not accept include_messages; use derive_messages",
+                        false,
+                        None,
+                        Some("conversation.get".to_owned()),
+                    ));
+                }
                 let user_id = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
                 let conv_id = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
                 let Some(doc) = self
@@ -467,13 +478,17 @@ impl ApiStoragePort for MockApiStore {
             "scheduler.task.get" => {
                 let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
                 let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
-                Ok(self
+                let task = self
                     .scheduled_tasks
                     .lock()
                     .unwrap()
                     .get(&(owner, tid.to_owned()))
                     .cloned()
-                    .unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null);
+                if payload.contains_key(tofu_contracts::scheduler_run_history::HISTORY_LIMIT) {
+                    return Ok(json!({"task":task,"history":[]}));
+                }
+                Ok(task)
             }
             "scheduler.poll.log" => {
                 let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
@@ -644,30 +659,22 @@ impl ApiStoragePort for MockApiStore {
                 records.insert((ns, key), (value, next_ver));
                 Ok(json!({"version": next_ver}))
             }
-            "tenant.user.set_role" => {
-                let uid = payload.get("user_id").and_then(Value::as_str).unwrap_or("");
-                let role = payload
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("user");
+            tofu_contracts::account_patch::ADMIN_USER_PATCH => {
+                use tofu_contracts::account_patch::AccountPatch;
+                let patch: AccountPatch =
+                    serde_json::from_value(Value::Object(payload.clone())).unwrap();
+                assert!(patch.valid());
                 let mut users = self.tenant_users.lock().unwrap();
-                let Some(row) = users.get_mut(uid) else {
+                let Some(row) = users.get_mut(&patch.user_id) else {
                     return Ok(Value::Null);
                 };
-                row["role"] = Value::String(role.to_owned());
-                Ok(row.clone())
-            }
-            "tenant.user.set_status" => {
-                let uid = payload.get("user_id").and_then(Value::as_str).unwrap_or("");
-                let status = payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("active");
-                let mut users = self.tenant_users.lock().unwrap();
-                let Some(row) = users.get_mut(uid) else {
-                    return Ok(Value::Null);
-                };
-                row["status"] = Value::String(status.to_owned());
+                assert_eq!(row["owner_user_id"], patch.target_owner_user_id);
+                if let Some(role) = patch.role {
+                    row["role"] = Value::String(role);
+                }
+                if let Some(status) = patch.status {
+                    row["status"] = Value::String(status);
+                }
                 Ok(row.clone())
             }
             "credential.create" => {
@@ -775,6 +782,12 @@ impl ApiStoragePort for MockApiStore {
                     return Ok(json!({"changed": false}));
                 };
                 if let Some(obj) = row.as_object_mut() {
+                    if let Some(control) =
+                        tofu_contracts::scheduler_owner_control::OwnerControl::parse(payload)
+                    {
+                        obj.extend(control.updates(obj));
+                        return Ok(json!({"changed": true}));
+                    }
                     for (k, v) in payload {
                         if k != "task_id" && k != "user_id" {
                             obj.insert(k.clone(), v.clone());
@@ -783,6 +796,7 @@ impl ApiStoragePort for MockApiStore {
                 }
                 Ok(json!({"changed": true}))
             }
+            "timer.cancel" => Ok(json!({"changed": true})),
             "scheduler.task.delete" => {
                 let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
                 let tid = payload
@@ -797,6 +811,20 @@ impl ApiStoragePort for MockApiStore {
                     .remove(&(owner, tid))
                     .is_some();
                 Ok(json!({"deleted": deleted}))
+            }
+            "artifact.create" => {
+                let aid = payload
+                    .get("artifact_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut row = payload.clone();
+                row.insert("id".to_owned(), Value::String(aid));
+                if let Some(cid) = payload.get("conv_id").cloned() {
+                    row.entry("conversationId".to_owned()).or_insert(cid);
+                }
+                row.entry("version".to_owned()).or_insert(json!(1));
+                Ok(json!({ "artifact": Value::Object(row) }))
             }
             other => Err(RouteStorageError::new(
                 "unknown_operation",
@@ -835,45 +863,9 @@ fn auth_ctx(owner_user_id: i64, scopes: &[&str]) -> AuthContext {
     .unwrap()
 }
 
-async fn start_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&hits);
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let counter = Arc::clone(&counter);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let first_line = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
-                counter.fetch_add(1, Ordering::SeqCst);
-                let body = json!({"proxied": true, "requestLine": first_line}).to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Proxied-By: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (addr, hits, handle)
-}
-
 struct TestServer {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     _shutdown: tokio::sync::oneshot::Sender<()>,
-    _upstream: tokio::task::JoinHandle<()>,
 }
 
 async fn spawn_host(
@@ -891,15 +883,10 @@ async fn spawn_host_with_dirs(
     data_dir: Option<PathBuf>,
     project_root: Option<PathBuf>,
 ) -> TestServer {
-    let (upstream_addr, upstream_hits, upstream_handle) = start_upstream().await;
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let validator = Arc::new(TokenMapValidator { tokens });
     let gate = Arc::new(AuthGate::with_policy(validator, mode, false));
@@ -937,9 +924,7 @@ async fn spawn_host_with_dirs(
     });
     TestServer {
         addr,
-        upstream_hits,
         _shutdown: shutdown_tx,
-        _upstream: upstream_handle,
     }
 }
 
@@ -1149,7 +1134,6 @@ async fn meta_and_auth_mode_serve_natively_with_exact_contract_and_conditional_3
     assert_eq!(err_resp.json()["code"], "storage_unavailable");
 
     // Zero hits reached upstream Python!
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1416,11 +1400,10 @@ async fn conversations_list_and_get_enforce_owner_isolation_pagination_etag_and_
     );
 
     // All of the above served natively with ZERO upstream hits!
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_routes_proxy() {
+async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() {
     let store = MockApiStore::new();
     store.seed_turn(
         1,
@@ -1457,13 +1440,13 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
             "projectionRevision": 1,
             "projection": {
                 "content": "legacy",
-                "_legacyOverlayKey": "must-proxy-to-python"
+                "_legacyOverlayKey": "legacy-overlay"
             }
         }),
     );
     // Round directory: first response stale at head 6, second succeeds at head 6.
     // Storage omits `ok`, which the HTTP handler synthesizes (`ok: true`) to
-    // match `lib/api_response.py:api_prevalidated_payload`.
+    // match `packages/tofu-front-rs/host/src/routes/envelopes.rs`.
     store.push_round_directory(
         1,
         "conv-1",
@@ -1490,31 +1473,29 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
             "entries": [{"turnId": "turn-1", "actor": "human", "ordinal": 0, "roundNumber": 1}]
         })),
     );
-    // Turn history page.
-    store.push_turn_page(
-        1,
-        "conv-1",
-        Ok(json!({
-            "conversationRevision": 3,
-            "syncSequence": 6,
-            "authorityEpoch": EPOCH_A,
-            "headDigest": DIGEST_6,
-            "anchorDigest": DIGEST_5,
-            "laneId": "main",
-            "beforeOrdinal": 1,
-            "nextBeforeOrdinal": null,
-            "hasMore": false,
-            "totalTurns": 1,
-            "turns": [{
-                "turnId": "turn-1",
-                "actor": "human",
-                "status": "completed",
-                "projectionRevision": 1,
-                "projection": {"content": "hello world"}
-            }],
-            "attempts": []
-        })),
-    );
+    // Both representations must agree on the authority's page and lineage.
+    let page = json!({
+        "conversationRevision": 3,
+        "syncSequence": 6,
+        "authorityEpoch": EPOCH_A,
+        "headDigest": DIGEST_6,
+        "anchorDigest": DIGEST_5,
+        "laneId": "main",
+        "beforeOrdinal": 1,
+        "nextBeforeOrdinal": null,
+        "hasMore": false,
+        "totalTurns": 1,
+        "turns": [{
+            "turnId": "turn-1",
+            "actor": "human",
+            "status": "completed",
+            "projectionRevision": 1,
+            "projection": {"content": "hello world"}
+        }],
+        "attempts": []
+    });
+    store.push_turn_page(1, "conv-1", Ok(page.clone()));
+    store.push_turn_page(1, "conv-1", Ok(page));
 
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -1583,6 +1564,10 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     )
     .await;
     assert_eq!(rounds.status, 200);
+    assert_eq!(
+        rounds.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
     assert_eq!(rounds.json()["ok"], true);
     assert_eq!(rounds.json()["syncSeq"], 6);
     assert_eq!(rounds.json()["entries"][0]["turnId"], "turn-1");
@@ -1608,6 +1593,10 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     )
     .await;
     assert_eq!(history.status, 200);
+    assert_eq!(
+        history.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
     let hb = history.json();
     assert_eq!(hb["contract"], "tofu.conversation-sync.turn-page/v1");
     assert_eq!(hb["syncSeq"], 6);
@@ -1616,6 +1605,28 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
         "text:terminal"
     );
     assert!(hb["cursor"].as_str().unwrap().starts_with("c2."));
+    let reference_history = send(
+        server.addr,
+        "GET",
+        &format!(
+            "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=5&cursor={cursor}&segmentPayload=refs&toolPayload=lazy&providerReplayPayload=none"
+        ),
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(reference_history.status, 200);
+    assert_eq!(
+        reference_history
+            .headers
+            .get("cache-control")
+            .map(String::as_str),
+        Some("private, no-store")
+    );
+    assert_eq!(reference_history.json()["cursor"], hb["cursor"]);
+    assert_eq!(
+        reference_history.json()["turns"][0]["projection"]["content"],
+        hb["turns"][0]["projection"]["content"]
+    );
 
     // 4. GET /api/v4/conversations/conv-1/turns is 405 (only POST exists in contract).
     let method_405 = send(
@@ -1628,35 +1639,27 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     assert_eq!(method_405.status, 405);
     assert_eq!(method_405.json()["code"], "method_not_allowed");
 
-    // Zero upstream hits before testing explicit proxy fall-throughs!
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
-
-    // 5. Reserved static single-segment routes, DELETE, refs, and legacy turn proxy cleanly!
-    for (method, path) in [
-        ("GET", "/api/v4/conversations/pending-resume"),
-        ("GET", "/api/v4/conversations/conv-1/export?format=text"),
-        ("POST", "/api/v4/conversations/conv-1/generate-title"),
-        (
-            "GET",
-            "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=5&segmentPayload=refs",
-        ),
-        ("GET", "/api/v4/conversations/conv-1/turns/turn-legacy"),
-    ] {
-        let resp = send(
-            server.addr,
-            method,
-            path,
-            &[("Authorization", "Bearer tofu_live_owner1")],
-        )
-        .await;
-        assert_eq!(resp.status, 200, "{method} {path}");
-        assert_eq!(
-            resp.headers.get("x-proxied-by").map(String::as_str),
-            Some("upstream"),
-            "{method} {path} should have proxied"
-        );
-    }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 5);
+    // 5. The single-Turn route normalizes retained legacy projections in Rust.
+    let legacy = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/turns/turn-legacy",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(legacy.status, 200);
+    assert_eq!(legacy.headers.get("x-proxied-by"), None);
+    let legacy_body = legacy.json();
+    assert_eq!(
+        legacy_body["contract"],
+        "tofu.conversation-sync.turn-read/v1"
+    );
+    assert_eq!(legacy_body["turn"]["presentationId"], "turn-legacy");
+    assert_eq!(legacy_body["turn"]["projection"]["content"], "legacy");
+    assert_eq!(
+        legacy_body["turn"]["projection"]["segments"][0]["blockId"],
+        "text:terminal"
+    );
 
     // Verify every storage query carried an explicit owner_user_id.
     let queries = store.recorded_queries();
@@ -1671,6 +1674,96 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
             assert!(uid > 0, "missing explicit user_id on {}", q.operation);
         }
     }
+}
+
+#[tokio::test]
+async fn conversation_sync_snapshot_emits_private_no_store_cache_control() {
+    let store = MockApiStore::new();
+    store.push_override(
+        "turn.sync.snapshot",
+        Ok(json!({
+            "conversation": {
+                "id": "conv-1",
+                "title": "Private transcript",
+                "settings": {}
+            },
+            "settings": {},
+            "syncSequence": 6,
+            "authorityEpoch": EPOCH_A,
+            "headDigest": DIGEST_6,
+            "turns": [],
+            "lanes": [{"laneId": "main", "label": "Main"}],
+            "queuedMessages": [],
+            "hasMoreTurns": false,
+            "totalTurns": 0
+        })),
+    );
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations", "chat"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+
+    let sync = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/sync",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(sync.status, 200);
+    assert_eq!(
+        sync.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
+    assert_eq!(sync.json()["heartbeatIntervalMs"], 15000);
+}
+
+#[tokio::test]
+async fn conversation_error_responses_emit_private_no_store_cache_control() {
+    let store = MockApiStore::new();
+    store.push_turn_page(
+        1,
+        "conv-1",
+        Ok(json!({
+            "stale": true,
+            "syncSequence": 5
+        })),
+    );
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations", "chat"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+    let auth = &[("Authorization", "Bearer tofu_live_owner1")];
+
+    for path in [
+        "/api/v4/conversations/conv-1/turns/history",
+        "/api/v4/conversations/conv-1/turns/rounds",
+    ] {
+        let bad = send(server.addr, "GET", path, auth).await;
+        assert_eq!(bad.status, 400, "path={path}");
+        assert_eq!(
+            bad.headers.get("cache-control").map(String::as_str),
+            Some("private, no-store"),
+            "path={path}"
+        );
+    }
+
+    let stale = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=10",
+        auth,
+    )
+    .await;
+    assert_eq!(stale.status, 409);
+    assert_eq!(
+        stale.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
 }
 
 fn unique_scratch_dir(label: &str) -> PathBuf {
@@ -1960,8 +2053,6 @@ async fn users_and_ui_language_routes_enforce_cas_validation_and_isolation() {
     assert_eq!(patch_ok.json()["data"]["role"], "admin");
     assert_eq!(patch_ok.json()["data"]["status"], "suspended");
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
-
     // 5. Login/signup/logout/create-user are now native in Wave 6 (`users.rs` 12/12);
     // verify `POST /api/v4/users/login` validates natively without touching upstream.
     let login_native = send_body(
@@ -1973,7 +2064,6 @@ async fn users_and_ui_language_routes_enforce_cas_validation_and_isolation() {
     )
     .await;
     assert_eq!(login_native.status, 400);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2184,7 +2274,6 @@ async fn credentials_api_keys_full_crud_and_owner_isolation() {
     )
     .await;
     assert_eq!(del2.status, 404);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // 6. Local Fernet credential vault writes (`POST /api/v4/credentials`) are now
     // native in Wave 6 and validate required fields without hitting upstream.
@@ -2200,7 +2289,70 @@ async fn credentials_api_keys_full_crud_and_owner_isolation() {
     )
     .await;
     assert_eq!(vault_native.status, 400);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn vault_list_reads_encrypted_entries_with_legacy_files_present() {
+    let root = unique_scratch_dir("legacy-vault");
+    let data_dir = root.join("checkout").join("data");
+    let secrets = root.join(".secrets");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&secrets).unwrap();
+    let github = "github-fixture-token-for-legacy-import";
+    let pypi = "pypi-fixture-token-for-legacy-import";
+    std::fs::write(secrets.join("github_token"), format!("  {github}\n")).unwrap();
+    std::fs::write(
+        secrets.join("pypirc"),
+        format!("[pypi]\npassword = {pypi}\n"),
+    )
+    .unwrap();
+    let tokens = HashMap::from([("tofu_admin_owner1".into(), auth_ctx(1, &["admin"]))]);
+    let server = spawn_host_with_dirs(
+        MockApiStore::new(),
+        AuthMode::Private,
+        tokens,
+        Some(data_dir.clone()),
+        None,
+    )
+    .await;
+    let headers = [("Authorization", "Bearer tofu_admin_owner1")];
+    let listed = send(server.addr, "GET", "/api/v4/credentials", &headers).await;
+    assert_eq!(listed.status, 200);
+    assert_eq!(listed.json()["data"]["credentials"], json!([]));
+    let vault = data_dir.join("config").join("credentials_vault.json");
+    assert!(!vault.exists());
+    let explicit = "github-fixture-token-saved-explicitly";
+    let request = json!({"name":"github_token","value":explicit}).to_string();
+    let saved = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/credentials",
+        &[headers[0], ("Content-Type", "application/json")],
+        request.as_bytes(),
+    )
+    .await;
+    assert_eq!(saved.status, 200);
+    let stored = std::fs::read_to_string(&vault).unwrap();
+    assert!(!stored.contains(explicit));
+    std::fs::write(secrets.join("github_token"), "new-source-value").unwrap();
+    let repeated = send(server.addr, "GET", "/api/v4/credentials", &headers).await;
+    assert_eq!(repeated.status, 200);
+    let list = repeated.json();
+    let entries = list["data"]["credentials"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "github_token");
+    assert!(!list.to_string().contains(explicit));
+    assert_eq!(std::fs::read_to_string(vault).unwrap(), stored);
+    let revealed = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/credentials/github_token/reveal",
+        &headers,
+        b"",
+    )
+    .await;
+    assert_eq!(revealed.status, 200);
+    assert_eq!(revealed.json()["data"]["value"], explicit);
 }
 
 #[tokio::test]
@@ -2319,41 +2471,97 @@ async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
     let items2 = res2.json()["data"]["items"].as_array().unwrap().clone();
     assert_eq!(items2.len(), 1);
     assert_eq!(items2[0]["id"], "f_owner2");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Folder mutations with non-empty projectPath fall through to Python
-    // (`ProjectLifecycle._ensure_project_router`); plain folder mutations are
-    // handled natively in Wave 6D (see `tests/native_routes_wave3.rs`).
-    for (method, path, payload) in [
-        (
-            "POST",
-            "/api/v4/folders",
-            br#"{"name":"Proj","projectPath":"/tmp/proj-a"}"#.as_slice(),
-        ),
-        (
-            "PUT",
-            "/api/v4/folders/f_owner1",
-            br#"{"projectPath":"/tmp/proj-b"}"#.as_slice(),
-        ),
-    ] {
-        let resp = send_body(
-            server.addr,
-            method,
-            path,
-            &[
-                ("Authorization", "Bearer tofu_live_owner1"),
-                ("Content-Type", "application/json"),
-            ],
-            payload,
-        )
-        .await;
-        assert_eq!(resp.status, 200, "{method} {path}");
-        assert_eq!(
-            resp.headers.get("x-proxied-by").map(String::as_str),
-            Some("upstream")
-        );
-    }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+    // Folder mutations with a non-empty projectPath are native; the router is
+    // provisioned separately by the project lifecycle.
+    let created = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/folders",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"name":"Proj","projectPath":"/tmp/proj-a"}"#,
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        201,
+        "POST /api/v4/folders: {}",
+        String::from_utf8_lossy(&created.body)
+    );
+    assert_eq!(created.headers.get("x-proxied-by"), None);
+    let created_data = created.json()["data"].clone();
+    let created_id = created_data["id"]
+        .as_str()
+        .expect("created folder id")
+        .to_owned();
+    assert!(created_id.starts_with("f_"), "id={created_id}");
+    assert_eq!(created_data["name"], "Proj");
+    assert_eq!(created_data["projectPath"], "/tmp/proj-a");
+    assert_eq!(created_data["projectPaths"], json!(["/tmp/proj-a"]));
+    assert_eq!(created_data["revision"], 1);
+
+    let updated = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/folders/f_owner1",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"projectPath":"/tmp/proj-b"}"#,
+    )
+    .await;
+    assert_eq!(
+        updated.status,
+        200,
+        "PUT /api/v4/folders/f_owner1: {}",
+        String::from_utf8_lossy(&updated.body)
+    );
+    assert_eq!(updated.headers.get("x-proxied-by"), None);
+    let updated_data = updated.json()["data"].clone();
+    assert_eq!(updated_data["id"], "f_owner1");
+    assert_eq!(updated_data["projectPath"], "/tmp/proj-b");
+    assert_eq!(updated_data["projectPaths"], json!(["/tmp/proj-b"]));
+
+    // Subsequent GET read-back verifies both mutations persisted and Owner 2 stays isolated.
+    let after1 = send(
+        server.addr,
+        "GET",
+        "/api/v4/folders",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(after1.status, 200);
+    let after_items1 = after1.json()["data"]["items"].as_array().unwrap().clone();
+    assert_eq!(after_items1.len(), 3);
+    let persisted_new = after_items1
+        .iter()
+        .find(|f| f["id"] == created_id)
+        .expect("created folder must persist in GET /api/v4/folders");
+    assert_eq!(persisted_new["name"], "Proj");
+    assert_eq!(persisted_new["projectPath"], "/tmp/proj-a");
+    assert_eq!(persisted_new["projectPaths"], json!(["/tmp/proj-a"]));
+    let persisted_updated = after_items1
+        .iter()
+        .find(|f| f["id"] == "f_owner1")
+        .expect("updated folder must persist in GET /api/v4/folders");
+    assert_eq!(persisted_updated["projectPath"], "/tmp/proj-b");
+    assert_eq!(persisted_updated["projectPaths"], json!(["/tmp/proj-b"]));
+
+    let after2 = send(
+        server.addr,
+        "GET",
+        "/api/v4/folders",
+        &[("Authorization", "Bearer tofu_live_owner2")],
+    )
+    .await;
+    assert_eq!(after2.status, 200);
+    let after_items2 = after2.json()["data"]["items"].as_array().unwrap().clone();
+    assert_eq!(after_items2.len(), 1);
+    assert_eq!(after_items2[0]["id"], "f_owner2");
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -2383,8 +2591,14 @@ async fn memory_reads_and_working_facts_enforce_parity_and_isolation() {
     );
 
     let mut tokens = HashMap::new();
-    tokens.insert("tofu_live_owner1".to_owned(), auth_ctx(1, &["chat"]));
-    tokens.insert("tofu_live_owner2".to_owned(), auth_ctx(2, &["chat"]));
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["chat", "agents:memory"]),
+    );
+    tokens.insert(
+        "tofu_live_owner2".to_owned(),
+        auth_ctx(2, &["chat", "agents:memory"]),
+    );
     let server = spawn_host_with_dirs(
         Arc::clone(&store),
         AuthMode::Private,
@@ -2526,21 +2740,52 @@ async fn memory_reads_and_working_facts_enforce_parity_and_isolation() {
     assert_eq!(wf2["status"], "needs_review");
     assert_eq!(wf2["sourceStates"], json!(["owner_asserted"]));
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
-
-    // 4. Turn-provenance owner-memory lookup (`?conversation_id=`) falls through cleanly.
-    let post_mem = send(
+    // 4. Turn-provenance owner-memory lookup: missing item -> RFC 7807 404; present item -> 200.
+    let missing_mem = send(
         server.addr,
         "GET",
         "/api/v4/owner-memory/any_item?conversation_id=conv-1",
         &[("Authorization", "Bearer tofu_live_owner1")],
     )
     .await;
-    assert_eq!(post_mem.status, 200);
     assert_eq!(
-        post_mem.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
+        missing_mem.status,
+        404,
+        "body={}",
+        String::from_utf8_lossy(&missing_mem.body)
     );
+    assert_eq!(missing_mem.headers.get("x-proxied-by"), None);
+    assert_eq!(
+        missing_mem.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+    let missing_body = missing_mem.json();
+    assert_eq!(missing_body["status"], 404);
+    assert_eq!(missing_body["code"], "not_found");
+    assert_eq!(missing_body["detail"], "Owner-memory item not found");
+    assert!(missing_body["requestId"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    let present_mem = send(
+        server.addr,
+        "GET",
+        "/api/v4/owner-memory/global_note?conversation_id=conv-1",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(
+        present_mem.status,
+        200,
+        "body={}",
+        String::from_utf8_lossy(&present_mem.body)
+    );
+    assert_eq!(present_mem.headers.get("x-proxied-by"), None);
+    let present_data = present_mem.json()["data"].clone();
+    assert_eq!(present_data["item"]["id"], "global_note");
+    assert_eq!(present_data["item"]["kind"], "lesson");
+    assert_eq!(present_data["chain"], json!([]));
+    assert_eq!(present_data["supersedes"], json!([]));
 
     let _ = std::fs::remove_dir_all(&data_dir);
     let _ = std::fs::remove_dir_all(&project_root);
@@ -2612,7 +2857,19 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     store.seed_timer(
         1,
         "tmr_1",
-        json!({"id": "tmr_1", "user_id": 1, "status": "active", "conv_id": "conv-1"}),
+        json!({"id": "tmr_1", "user_id": 1, "status": "active", "conv_id": "conv-1", "tools_config": {"model": "ignored-timer-model"}}),
+    );
+    store.seed_conversation(
+        1,
+        "conv-1",
+        json!({"metadata": {"rev": 42, "settings": {
+            "model": "gpt-4.1", "planMode": true
+        }}}),
+    );
+    store.push_override("timer.update", Ok(json!({"outcome": "busy"})));
+    store.push_override(
+        "timer.update",
+        Ok(json!({"outcome": "started", "execution_task_id": "timer-job"})),
     );
     store.seed_timer_poll_log(1, "tmr_1", vec![json!({"decision": "wait"})]);
 
@@ -2620,9 +2877,23 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     tokens.insert("tofu_admin_owner1".to_owned(), auth_ctx(1, &["admin"]));
     tokens.insert(
         "tofu_live_owner2".to_owned(),
-        auth_ctx(2, &["conversations"]),
+        auth_ctx(2, &["conversations", "tasks"]),
     );
-    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+    let data_dir = unique_scratch_dir("timer-default");
+    std::fs::create_dir(data_dir.join("config")).unwrap();
+    std::fs::write(
+        data_dir.join("config/server_config.json"),
+        r#"{"model_defaults":{"default_model":"configured-default"}}"#,
+    )
+    .unwrap();
+    let server = spawn_host_with_dirs(
+        Arc::clone(&store),
+        AuthMode::Private,
+        tokens,
+        Some(data_dir.clone()),
+        None,
+    )
+    .await;
 
     // 1. List enabled-only vs include_disabled=true.
     let list_en = send(
@@ -2784,36 +3055,88 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     )
     .await;
     assert_eq!(tstat_other.status, 404);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 6. History (in-process log), trigger, and timer cancel stay proxied.
-    for (method, path) in [
-        ("GET", "/api/v4/scheduler/tasks/task_agent/history"),
-        ("POST", "/api/v4/scheduler/tasks/task_agent/trigger"),
-        ("POST", "/api/v4/timer/tmr_1/cancel"),
-    ] {
-        let resp = send(
+    let history = send(
+        server.addr,
+        "GET",
+        "/api/v4/scheduler/tasks/task_agent/history",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(history.status, 200);
+    assert_eq!(history.headers.get("x-proxied-by"), None);
+    assert_eq!(
+        history.json()["data"]["history"][0]["execution_task_id"],
+        "exec-99"
+    );
+    let trigger = send(
+        server.addr,
+        "POST",
+        "/api/v4/scheduler/tasks/task_agent/trigger",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(trigger.status, 409);
+    assert_eq!(trigger.json()["code"], "scheduler_trigger_unavailable");
+    for (status, task) in [(409, Value::Null), (200, json!("timer-job"))] {
+        if status == 200 {
+            store.seed_conversation(
+                1,
+                "conv-1",
+                json!({"metadata": {"rev": 43, "settings": {}}}),
+            );
+        }
+        let triggered = send(
             server.addr,
-            method,
-            path,
+            "POST",
+            "/api/v4/timer/tmr_1/trigger",
             &[("Authorization", "Bearer tofu_admin_owner1")],
         )
         .await;
-        assert_eq!(resp.status, 200, "{method} {path}");
-        assert_eq!(
-            resp.headers.get("x-proxied-by").map(String::as_str),
-            Some("upstream")
-        );
+        assert_eq!(triggered.status, status, "{}", triggered.json());
+        assert_eq!(triggered.headers.get("x-proxied-by"), None);
+        if status == 409 {
+            assert_eq!(triggered.json()["code"], "timer_delivery_retry");
+        } else {
+            assert_eq!(triggered.json()["data"]["execution_task_id"], task);
+        }
     }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 3);
+    let commands = store.recorded_commands();
+    let delivery = commands
+        .iter()
+        .find(|command| command.operation == "timer.update")
+        .unwrap();
+    assert_eq!(delivery.payload["user_id"], 1);
+    assert_eq!(delivery.payload["delivery"]["config"]["model"], "gpt-4.1");
+    assert_eq!(delivery.payload["delivery"]["config"]["planMode"], true);
+    assert_eq!(delivery.payload["delivery"]["expected_revision"], 42);
+    let fallback = commands
+        .iter()
+        .filter(|command| command.operation == "timer.update")
+        .nth(1)
+        .unwrap();
+    assert_eq!(
+        fallback.payload["delivery"]["config"]["model"],
+        "configured-default"
+    );
+    assert_eq!(fallback.payload["delivery"]["expected_revision"], 43);
+    let cancelled = send(
+        server.addr,
+        "POST",
+        "/api/v4/timer/tmr_1/cancel",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(cancelled.status, 200);
+    assert_eq!(cancelled.headers.get("x-proxied-by"), None);
+    std::fs::remove_dir_all(data_dir).unwrap();
 }
 
 #[tokio::test]
 async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_isolation() {
     let store = MockApiStore::new();
-    // Owner 1 has a seeded model-routing aggregate with providers (and models,
-    // so `/api/v4/providers` and `/api/v4/providers/{id}` serve natively while
-    // `/api/v4/model-routing` falls back for populated model enrichment!).
+    // Owner 1 has a seeded model-routing aggregate with providers and models;
+    // every read (including the populated authority projection) is native.
     store.seed_model_routing(
         1,
         "",
@@ -2972,33 +3295,864 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
     assert_eq!(diag_503.status, 503);
     assert_eq!(diag_503.json()["code"], "diagnostic_upgrade_required");
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+    // 4. Populated `/api/v4/model-routing` is projected natively;
+    // `/providers/templates` is native too. No route reaches the upstream.
+    let templates = send(
+        server.addr,
+        "GET",
+        "/api/v4/providers/templates",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(templates.status, 200);
+    assert_eq!(templates.headers.get("x-proxied-by"), None);
 
-    // 4. Populated `/api/v4/model-routing`, `/api/v4/providers/templates`,
-    //    `PUT /api/v4/model-routing`, and `PATCH /api/v4/conversations/{id}/settings` proxy cleanly.
-    for (method, path) in [
-        ("GET", "/api/v4/model-routing"),
-        ("GET", "/api/v4/providers/templates"),
-        ("PUT", "/api/v4/model-routing"),
-        ("POST", "/api/v4/providers"),
-    ] {
-        let resp = send_body(
-            server.addr,
-            method,
-            path,
-            &[
-                ("Authorization", "Bearer tofu_live_owner1"),
-                ("Content-Type", "application/json"),
-            ],
-            b"{}",
+    let resp = send_body(
+        server.addr,
+        "GET",
+        "/api/v4/model-routing",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.headers.get("x-proxied-by"),
+        None,
+        "GET /api/v4/model-routing must be native"
+    );
+    assert_eq!(resp.json()["data"]["revision"], 4);
+    assert_eq!(
+        resp.json()["data"]["model_routing"]["models"][0]["model_id"],
+        "gpt-5"
+    );
+    assert!(resp.json()["data"]["reasoning_controls"].is_array());
+    assert_eq!(
+        resp.json()["data"]["model_routing"].get("subscription_accounts"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn personal_owner_signup_creates_the_password_login_and_locks_setup() {
+    let store = MockApiStore::new();
+    let data = tempfile::tempdir().unwrap();
+    let server = spawn_host_with_dirs(
+        Arc::clone(&store),
+        AuthMode::Open,
+        HashMap::new(),
+        Some(data.path().to_path_buf()),
+        None,
+    )
+    .await;
+
+    let before = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("Accept", "application/json")],
+    )
+    .await;
+    assert_eq!(before.status, 200);
+    assert_eq!(before.json()["data"]["owner_password_configured"], false);
+    assert_eq!(before.json()["data"]["owner_setup_available"], true);
+
+    let signup = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/signup",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        br#"{"email":"owner@example.com","password":"correct horse","display_name":"Owner"}"#,
+    )
+    .await;
+    assert_eq!(
+        signup.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&signup.body)
+    );
+    assert!(signup.json()["data"]["token"]
+        .as_str()
+        .unwrap()
+        .starts_with("tofu_admin_"));
+    let cookie = signup.headers.get("set-cookie").expect("session cookie");
+    assert!(cookie.starts_with("tofu_session=tofu_admin_"));
+    assert!(cookie.contains("HttpOnly"));
+
+    let config = data.path().join("config/owner_auth.json");
+    assert!(config.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains("pbkdf2$"));
+    assert!(!saved.contains("correct horse"));
+
+    let after = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("Accept", "application/json")],
+    )
+    .await;
+    assert_eq!(after.json()["data"]["owner_password_configured"], true);
+    assert_eq!(after.json()["data"]["owner_setup_available"], false);
+
+    let denied = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        br#"{"email":"owner@example.com","password":"wrong password"}"#,
+    )
+    .await;
+    assert_eq!(denied.status, 401);
+
+    let login = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        br#"{"email":"OWNER@example.com","password":"correct horse"}"#,
+    )
+    .await;
+    assert_eq!(
+        login.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&login.body)
+    );
+    assert!(login
+        .headers
+        .get("set-cookie")
+        .unwrap()
+        .starts_with("tofu_session=tofu_admin_"));
+
+    let second_setup = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/signup",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        br#"{"email":"other@example.com","password":"correct horse"}"#,
+    )
+    .await;
+    assert_eq!(second_setup.status, 403);
+}
+
+#[tokio::test]
+async fn owner_credentials_endpoint_exposes_email_to_owner_only_and_supports_reset_with_fail_closed_authz(
+) {
+    let store = MockApiStore::new();
+    let data = tempfile::tempdir().unwrap();
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_admin_owner1".to_owned(),
+        AuthContext {
+            key_id: "k_owner1".to_owned(),
+            name: "owner-admin".to_owned(),
+            scopes: ["admin".to_owned(), "chat".to_owned()]
+                .into_iter()
+                .collect(),
+            owner_user_id: Some(1),
+            tenant_id: Some(String::new()),
+            account_user_id: String::new(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+        },
+    );
+    tokens.insert(
+        "tofu_live_chatonly".to_owned(),
+        AuthContext {
+            key_id: "k_chat".to_owned(),
+            name: "chat-only".to_owned(),
+            scopes: ["chat".to_owned()].into_iter().collect(),
+            owner_user_id: Some(1),
+            tenant_id: Some(String::new()),
+            account_user_id: String::new(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+        },
+    );
+    tokens.insert(
+        "tofu_admin_other_user".to_owned(),
+        AuthContext {
+            key_id: "k_other".to_owned(),
+            name: "other-owner".to_owned(),
+            scopes: ["admin".to_owned()].into_iter().collect(),
+            owner_user_id: Some(2),
+            tenant_id: Some("tenant-2".to_owned()),
+            account_user_id: "u_2".to_owned(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+        },
+    );
+    let server = spawn_host_with_dirs(
+        Arc::clone(&store),
+        AuthMode::Private,
+        tokens,
+        Some(data.path().to_path_buf()),
+        None,
+    )
+    .await;
+
+    // 1. Unauthenticated callers fail closed (401) on POST /api/v4/auth/owner-credentials
+    //    and never see owner_email on GET /api/v4/auth/mode.
+    let unauth_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"attacker@evil.example","password":"password1234"}"#,
+    )
+    .await;
+    assert_eq!(unauth_post.status, 401);
+
+    let chat_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[
+            ("Authorization", "Bearer tofu_live_chatonly"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"email":"chat@example.com","password":"password1234"}"#,
+    )
+    .await;
+    assert_eq!(chat_post.status, 403);
+
+    let foreign_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[
+            ("Authorization", "Bearer tofu_admin_other_user"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"email":"foreign@example.com","password":"password1234"}"#,
+    )
+    .await;
+    assert_eq!(foreign_post.status, 403);
+
+    // 2. Authenticated owner sets credentials in 1 step (mode 0600, PBKDF2-SHA256, never returns password_hash).
+    let set_resp = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"email":"Owner@Tofu.Local","password":"initial-secret-1"}"#,
+    )
+    .await;
+    assert_eq!(
+        set_resp.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&set_resp.body)
+    );
+    let set_json = set_resp.json();
+    assert_eq!(set_json["data"]["owner_email"], "owner@tofu.local");
+    assert_eq!(set_json["data"]["owner_password_configured"], true);
+    assert_eq!(set_json["data"]["owner_password_invalid"], false);
+    assert!(!serde_json::to_string(&set_json)
+        .unwrap()
+        .contains("pbkdf2$"));
+    assert!(!serde_json::to_string(&set_json)
+        .unwrap()
+        .contains("initial-secret-1"));
+
+    let config_path = data.path().join("config/owner_auth.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 3. Authenticated owner reads owner_email (never password_hash); unauthenticated caller does NOT.
+    let auth_mode = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(auth_mode.status, 200);
+    let auth_mode_json = auth_mode.json();
+    assert_eq!(auth_mode_json["data"]["owner_email"], "owner@tofu.local");
+    assert_eq!(auth_mode_json["data"]["owner_password_configured"], true);
+    assert_eq!(auth_mode_json["data"]["owner_credentials_manageable"], true);
+    assert!(!serde_json::to_string(&auth_mode_json)
+        .unwrap()
+        .contains("pbkdf2$"));
+
+    let unauth_mode = send(server.addr, "GET", "/api/v4/auth/mode", &[]).await;
+    assert_eq!(unauth_mode.status, 200);
+    let unauth_mode_json = unauth_mode.json();
+    assert_eq!(unauth_mode_json["data"]["owner_password_configured"], true);
+    assert!(unauth_mode_json["data"].get("owner_email").is_none());
+
+    // 4. Resetting password alone reuses existing owner_email; login works with new password & rejects old.
+    let reset_resp = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"password":"rotated-secret-2"}"#,
+    )
+    .await;
+    assert_eq!(reset_resp.status, 200);
+    assert_eq!(reset_resp.json()["data"]["owner_email"], "owner@tofu.local");
+
+    let old_login = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"owner@tofu.local","password":"initial-secret-1"}"#,
+    )
+    .await;
+    assert_eq!(old_login.status, 401);
+
+    let new_login = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"owner@tofu.local","password":"rotated-secret-2"}"#,
+    )
+    .await;
+    assert_eq!(
+        new_login.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&new_login.body)
+    );
+    assert!(new_login
+        .headers
+        .get("set-cookie")
+        .unwrap()
+        .starts_with("tofu_session=tofu_admin_"));
+}
+
+#[tokio::test]
+async fn cloudflare_tunnel_magic_login_link_redeems_into_authenticated_session() {
+    struct StoreBackedValidator {
+        store: Arc<MockApiStore>,
+    }
+    impl CredentialValidator for StoreBackedValidator {
+        fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+            let expected_hash = tofu_bytes_util::sha256_hex(token.trim().as_bytes());
+            let cmds = self.store.recorded_commands();
+            for cmd in cmds.iter().rev() {
+                if cmd.operation == "credential.create"
+                    && cmd.payload.get("secret_hash").and_then(Value::as_str)
+                        == Some(expected_hash.as_str())
+                {
+                    let scopes = cmd
+                        .payload
+                        .get("scopes")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Ok(Some(AuthContext {
+                        key_id: cmd
+                            .payload
+                            .get("credential_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("k_magic")
+                            .to_owned(),
+                        name: cmd
+                            .payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("magic")
+                            .to_owned(),
+                        scopes,
+                        owner_user_id: cmd.payload.get("owner_user_id").and_then(Value::as_i64),
+                        tenant_id: Some(
+                            cmd.payload
+                                .get("tenant_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        ),
+                        account_user_id: cmd
+                            .payload
+                            .get("account_user_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        rate_limit_rpm: 0,
+                        rate_limit_tpd: 0,
+                        via_open_mode: false,
+                    }));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    async fn send_with_host(
+        addr: SocketAddr,
+        method: &str,
+        target: &str,
+        host: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> HttpReply {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut raw =
+            format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() {
+            raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        raw.push_str("\r\n");
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        if !body.is_empty() {
+            stream.write_all(body).await.unwrap();
+        }
+        let mut bytes = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut bytes),
         )
-        .await;
-        assert_eq!(resp.status, 200, "{method} {path}");
-        assert_eq!(
-            resp.headers.get("x-proxied-by").map(String::as_str),
-            Some("upstream"),
-            "{method} {path} should proxy"
+        .await
+        .expect("response timeout")
+        .unwrap();
+        let split = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("missing header separator");
+        let head = String::from_utf8_lossy(&bytes[..split]);
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut resp_headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        HttpReply {
+            status,
+            headers: resp_headers,
+            body: bytes[split + 4..].to_vec(),
+        }
+    }
+
+    let store = MockApiStore::new();
+    let data = tempfile::tempdir().unwrap();
+    let protected = tofu_front_host::storage_auth::ProtectedHosts::default();
+    let supervisor = Arc::new(
+        tofu_front_host::routes::remote_access::RemoteAccessSupervisor::new(
+            15000,
+            protected.clone(),
+        ),
+    );
+    let validator = Arc::new(StoreBackedValidator {
+        store: Arc::clone(&store),
+    });
+    let gate = Arc::new(
+        AuthGate::with_policy(validator, AuthMode::Open, false).with_protected_hosts(protected),
+    );
+    let store_port: Arc<dyn ApiStoragePort> = store.clone();
+    let routes = NativeRoutes::with_store(store_port)
+        .with_auth_mode_provider(Arc::new(|| AuthModeState {
+            mode: AuthMode::Open,
+            since: 0.0,
+            set_by: "default".to_owned(),
+            source: "default",
+        }))
+        .with_data_dir(data.path().to_path_buf())
+        .with_remote_access_supervisor(supervisor);
+    let host = FrontHost::new(Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        static_root: PathBuf::from("/nonexistent-static"),
+        index_file: PathBuf::from("/nonexistent-index.html"),
+    })
+    .unwrap()
+    .with_auth(gate)
+    .with_native_routes(routes);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve(listener, host, shutdown_rx).await;
+    });
+
+    // 1. Local owner on loopback sets credentials and mints a Cloudflare magic login link.
+    let cred = send_with_host(
+        addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        "127.0.0.1:15000",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"cf-owner@example.com","password":"cf-password-123"}"#,
+    )
+    .await;
+    assert_eq!(cred.status, 200);
+
+    let configured = send_with_host(
+        addr,
+        "PUT",
+        "/api/v4/resources/remote-access/config",
+        "127.0.0.1:15000",
+        &[("Content-Type", "application/json")],
+        br#"{"custom_public_url":"https://demo-tunnel.trycloudflare.com"}"#,
+    )
+    .await;
+    assert_eq!(configured.status, 200);
+
+    let minted = send_with_host(
+        addr,
+        "POST",
+        "/api/v4/resources/remote-access/mobile-link",
+        "127.0.0.1:15000",
+        &[("Content-Type", "application/json")],
+        br#"{"url":"https://demo-tunnel.trycloudflare.com","label":"Laptop"}"#,
+    )
+    .await;
+    assert_eq!(
+        minted.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&minted.body)
+    );
+    let login_url = minted.json()["data"]["login_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token_query = login_url
+        .strip_prefix("https://demo-tunnel.trycloudflare.com")
+        .expect("magic login link prefix");
+    assert!(token_query.starts_with("/?token=tofu_admin_"));
+
+    // 2. Unauthenticated public Cloudflare visitor cannot access owner_email or reset credentials.
+    let cf_headers = [
+        ("CF-Connecting-IP", "203.0.113.42"),
+        ("X-Forwarded-Proto", "https"),
+    ];
+    let cf_mode_unauth = send_with_host(
+        addr,
+        "GET",
+        "/api/v4/auth/mode",
+        "demo-tunnel.trycloudflare.com",
+        &cf_headers,
+        b"",
+    )
+    .await;
+    assert_eq!(cf_mode_unauth.status, 200);
+    assert!(cf_mode_unauth.json()["data"].get("owner_email").is_none());
+
+    let cf_cred_unauth = send_with_host(
+        addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        "demo-tunnel.trycloudflare.com",
+        &[
+            ("CF-Connecting-IP", "203.0.113.42"),
+            ("X-Forwarded-Proto", "https"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"email":"evil@example.com","password":"password1234"}"#,
+    )
+    .await;
+    assert_eq!(cf_cred_unauth.status, 401);
+
+    // 3. Redeeming the Cloudflare magic login link sets the session cookie and redirects to `/`.
+    let redeem = send_with_host(
+        addr,
+        "GET",
+        token_query,
+        "demo-tunnel.trycloudflare.com",
+        &cf_headers,
+        b"",
+    )
+    .await;
+    assert_eq!(redeem.status, 303);
+    assert_eq!(
+        redeem.headers.get("location").map(String::as_str),
+        Some("/")
+    );
+    let set_cookie = redeem
+        .headers
+        .get("set-cookie")
+        .expect("magic link sets session cookie");
+    assert!(set_cookie.starts_with("tofu_session=tofu_admin_"));
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_owned();
+
+    // 4. Subsequent Cloudflare request carrying the redeemed session cookie is fully authenticated!
+    let cf_authed_mode = send_with_host(
+        addr,
+        "GET",
+        "/api/v4/auth/mode",
+        "demo-tunnel.trycloudflare.com",
+        &[
+            ("CF-Connecting-IP", "203.0.113.42"),
+            ("X-Forwarded-Proto", "https"),
+            ("Cookie", &cookie_pair),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(cf_authed_mode.status, 200);
+    assert_eq!(
+        cf_authed_mode.json()["data"]["owner_email"],
+        "cf-owner@example.com"
+    );
+
+    let cf_remote_status = send_with_host(
+        addr,
+        "GET",
+        "/api/v4/resources/remote-access",
+        "demo-tunnel.trycloudflare.com",
+        &[
+            ("CF-Connecting-IP", "203.0.113.42"),
+            ("X-Forwarded-Proto", "https"),
+            ("Cookie", &cookie_pair),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(cf_remote_status.status, 200);
+    assert_eq!(
+        cf_remote_status.json()["data"]["owner_email"],
+        "cf-owner@example.com"
+    );
+    assert_eq!(
+        cf_remote_status.json()["data"]["owner_password_configured"],
+        true
+    );
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn conversations_preview_artifacts_and_complete_get_use_bounded_windowed_reads() {
+    let store = MockApiStore::new();
+    store.seed_conversation(
+        1,
+        "c-small",
+        json!({
+            "metadata": {"id": "c-small", "title": "Small", "msg_count": 3, "created_at": 1, "updated_at": 2, "rev": 1, "settings": {}},
+            "messages": [
+                {"role": "user", "content": "m0"},
+                {"role": "assistant", "content": "m1"},
+                {"role": "user", "content": "m2"},
+            ]
+        }),
+    );
+    store.seed_conversation(
+        1,
+        "c-empty",
+        json!({
+            "metadata": {"id": "c-empty", "title": "Empty", "msg_count": 0, "created_at": 1, "updated_at": 2, "rev": 1, "settings": {}},
+            "messages": []
+        }),
+    );
+    let mut large_msgs = Vec::with_capacity(505);
+    large_msgs.push(json!({"role": "assistant", "content": "greeting"}));
+    large_msgs.push(json!({"role": "user", "content": "hello first"}));
+    for i in 2..505 {
+        large_msgs.push(json!({"role": "assistant", "content": format!("msg-{i}")}));
+    }
+    store.seed_conversation(
+        1,
+        "c-large",
+        json!({
+            "metadata": {"id": "c-large", "title": "Large", "msg_count": 505, "created_at": 1, "updated_at": 2, "rev": 4, "settings": {}},
+            "messages": large_msgs
+        }),
+    );
+    let html_filler = "<p>Bounded artifact scan paragraph.</p>\n".repeat(70);
+    store.seed_conversation(
+        1,
+        "c-art",
+        json!({
+            "metadata": {"id": "c-art", "title": "Art", "msg_count": 2, "created_at": 1, "updated_at": 2, "rev": 2, "settings": {}},
+            "messages": [
+                {"role": "user", "content": "make report"},
+                {
+                    "role": "assistant",
+                    "_msgId": "m-art",
+                    "content": format!("```html\n<!DOCTYPE html><html><head><title>Report</title></head><body><h1>Hi</h1>\n{html_filler}</body></html>\n```")
+                }
+            ]
+        }),
+    );
+
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations", "chat", "artifacts"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+    let auth = &[("Authorization", "Bearer tofu_live_owner1")];
+
+    // 1. Small complete read: 1 bounded RPC with message_window=500, no `windowed: true`.
+    let small = send(server.addr, "GET", "/api/v4/conversations/c-small", auth).await;
+    assert_eq!(small.status, 200);
+    let small_json = small.json();
+    assert_eq!(small_json["data"]["messages"].as_array().unwrap().len(), 3);
+    assert!(small_json["data"].get("windowed").is_none());
+    let q_small: Vec<_> = store
+        .recorded_queries()
+        .into_iter()
+        .filter(|q| q.operation == "conversation.get" && q.payload["conv_id"] == "c-small")
+        .collect();
+    assert_eq!(q_small.len(), 1);
+    assert_eq!(q_small[0].payload["message_window"], 500);
+
+    // 2. Large complete read (>500): stitches 500 then 5, never unwindowed.
+    let large = send(server.addr, "GET", "/api/v4/conversations/c-large", auth).await;
+    assert_eq!(large.status, 200);
+    let large_msgs = large.json()["data"]["messages"].as_array().unwrap().clone();
+    assert_eq!(large_msgs.len(), 505);
+    assert_eq!(large_msgs[0]["content"], "greeting");
+    assert_eq!(large_msgs[504]["content"], "msg-504");
+    let q_large: Vec<_> = store
+        .recorded_queries()
+        .into_iter()
+        .filter(|q| q.operation == "conversation.get" && q.payload["conv_id"] == "c-large")
+        .collect();
+    assert_eq!(q_large.len(), 2);
+    assert_eq!(q_large[0].payload["message_window"], 500);
+    assert_eq!(q_large[1].payload["message_window"], 5);
+    assert_eq!(q_large[1].payload["before_sequence"], 5);
+
+    // 3. Preview scans only the head (window=1 then window=2), returning total_count=505.
+    let before_preview = store.recorded_queries().len();
+    let prev = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/c-large/preview",
+        auth,
+    )
+    .await;
+    assert_eq!(prev.status, 200);
+    let prev_data = prev.json()["data"].clone();
+    assert_eq!(prev_data["firstUserMessage"], "hello first");
+    assert_eq!(prev_data["msgCount"], 505);
+    let q_prev: Vec<_> = store.recorded_queries()[before_preview..]
+        .iter()
+        .filter(|q| q.operation == "conversation.get")
+        .cloned()
+        .collect();
+    assert_eq!(q_prev.len(), 2);
+    assert_eq!(q_prev[0].payload["message_window"], 1);
+    assert_eq!(q_prev[0].payload["before_sequence"], 1);
+    assert_eq!(q_prev[1].payload["message_window"], 2);
+    assert_eq!(q_prev[1].payload["before_sequence"], 3);
+
+    // Empty conversation preview completes in 1 bounded RPC.
+    let empty_prev = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/c-empty/preview",
+        auth,
+    )
+    .await;
+    assert_eq!(empty_prev.status, 200);
+    assert_eq!(empty_prev.json()["data"]["firstUserMessage"], "");
+    assert_eq!(empty_prev.json()["data"]["msgCount"], 0);
+
+    // 4. Artifacts scan uses bounded `get_document` and recovers from resource_bound refusal.
+    store.push_override(
+        "conversation.get",
+        Err(RouteStorageError::new(
+            "database_resource_exhausted",
+            "turn list exceeds its bounded streamed payload",
+            false,
+            None,
+            Some("conversation.get".to_owned()),
+        )),
+    );
+    let scan = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/artifacts/scan",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"conv_id":"c-art"}"#,
+    )
+    .await;
+    assert_eq!(
+        scan.status,
+        200,
+        "scan failed: {}",
+        String::from_utf8_lossy(&scan.body)
+    );
+    assert_eq!(scan.json()["data"]["scanned"], 1);
+    assert_eq!(scan.json()["data"]["created"], 1);
+
+    // Every single `conversation.get` emitted above carried no `include_messages`
+    // and either `derive_messages: false` or `message_window > 0`.
+    for q in store
+        .recorded_queries()
+        .into_iter()
+        .filter(|q| q.operation == "conversation.get")
+    {
+        assert!(
+            q.payload.get("include_messages").is_none(),
+            "{:?}",
+            q.payload
+        );
+        let meta_only = q.payload.get("derive_messages") == Some(&json!(false));
+        let windowed = q
+            .payload
+            .get("message_window")
+            .and_then(Value::as_i64)
+            .is_some_and(|w| w > 0);
+        assert!(
+            meta_only || windowed,
+            "unbounded conversation.get: {:?}",
+            q.payload
         );
     }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 4);
 }

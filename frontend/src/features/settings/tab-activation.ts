@@ -6,18 +6,23 @@ import {featureRegistry} from '../../feature-registry';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 
 const panels: Readonly<Record<string, {populate: string; destroy?: string; refreshOnVisit?: boolean}>> = {
+  access: {populate: '_populateAccessTab', destroy: '_destroyAccessTab', refreshOnVisit: true},
+  clients: {populate: '_populateClientsTab', destroy: '_destroyClientsTab', refreshOnVisit: true},
   mcp: {populate: '_populateMcpTab'},
   skills: {populate: '_populateSkillsTab', destroy: '_destroySkills'},
   tools: {populate: 'populateToolsInventory', destroy: '_destroyToolsInventory'},
+  integrations: {populate: '_populateIntegrationsTab', destroy: '_destroyIntegrationsTab', refreshOnVisit: true},
   knowledge: {populate: '_populateKnowledgeTab', destroy: '_destroyKnowledgeTab', refreshOnVisit: true},
   preferences: {populate: '_populatePreferencesTab', destroy: '_destroyPreferences'},
   database: {populate: '_populateDatabaseTab', destroy: '_destroyDatabaseTab', refreshOnVisit: true},
   edition: {populate: '_populateEditionTab', destroy: '_destroyEditionTab', refreshOnVisit: true},
-  dx: {populate: '_populateDxTab', destroy: '_destroyDxTab', refreshOnVisit: true},
+  feishu: {populate: '_populateFeishuTab', destroy: '_destroyFeishuTab', refreshOnVisit: true},
   github: {populate: '_populateGitHubTab', destroy: '_destroyGitHubTab', refreshOnVisit: true},
   wecom: {populate: '_populateWecomTab', destroy: '_destroyWecomTab', refreshOnVisit: true},
   qq: {populate: '_populateQqTab', destroy: '_destroyQqTab', refreshOnVisit: true},
   wechat: {populate: '_populateWechatTab', destroy: '_destroyWechatTab', refreshOnVisit: true},
+  telegram: {populate: '_populateTelegramTab', destroy: '_destroyTelegramTab', refreshOnVisit: true},
+  webhook: {populate: '_populateWebhookTab', destroy: '_destroyWebhookTab', refreshOnVisit: true},
   messaging: {populate: '_populateMessagingTab', refreshOnVisit: true},
   devices: {populate: '_populateDevicesTab', destroy: '_destroyDevicesTab', refreshOnVisit: true},
 };

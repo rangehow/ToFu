@@ -1,10 +1,8 @@
 //! Shared pure-Rust helpers (Python-exact banker's rounding, path realpath,
-//! byte payload decoding, Unicode scalar slicing, SHA-256 hex).
+//! Unicode scalar slicing, SHA-256 hex).
 
 use crate::error::{StudioError, StudioResult};
-use base64::Engine as _;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -34,12 +32,8 @@ pub fn py_fmt_fixed(value: f64, digits: usize) -> String {
     format!("{r:.digits$}")
 }
 
-/// Compute lowercase hex SHA-256 of bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+/// Compute lowercase hex SHA-256 of bytes (shared implementation).
+pub use tofu_bytes_util::sha256_hex;
 
 /// Slice a string by Unicode scalar indices (like Python `s[start:end]`).
 pub fn char_slice(s: &str, start: usize, end: Option<usize>) -> &str {
@@ -141,11 +135,15 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
                     out.push("..");
                 }
-            }
+            },
             Component::Normal(part) => out.push(part),
         }
     }
@@ -154,25 +152,6 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     } else {
         out
     }
-}
-
-/// Load binary input from either a `"path"` (temp file handoff for large payloads)
-/// or `"bytes_b64"` field in an RPC payload.
-pub fn load_payload_bytes(payload: &Value, path_key: &str, b64_key: &str) -> StudioResult<Vec<u8>> {
-    if let Some(p) = payload.get(path_key).and_then(Value::as_str) {
-        if !p.is_empty() {
-            return fs::read(p)
-                .map_err(|e| StudioError::os_error(format!("failed to read {p}: {e}")));
-        }
-    }
-    if let Some(b64) = payload.get(b64_key).and_then(Value::as_str) {
-        return base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| StudioError::value_error(format!("invalid base64 in {b64_key}: {e}")));
-    }
-    Err(StudioError::value_error(format!(
-        "missing required {path_key} or {b64_key}"
-    )))
 }
 
 /// Helper to read a required string field from JSON payload.
@@ -193,26 +172,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_py_round_half_to_even() {
+    fn test_py_round_half_to_even_and_non_finite() {
         assert_eq!(py_round(0.5, 0), 0.0);
         assert_eq!(py_round(1.5, 0), 2.0);
         assert_eq!(py_round(2.5, 0), 2.0);
         assert_eq!(py_round(3.5, 0), 4.0);
+        assert_eq!(py_round(-0.5, 0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(py_round(125.0, -1), 120.0);
+        assert_eq!(py_round(135.0, -1), 140.0);
+        assert!(py_round(f64::NAN, 2).is_nan());
+        assert_eq!(py_round(f64::INFINITY, 2), f64::INFINITY);
         assert_eq!(py_fmt_fixed(2.5, 0), "2");
         assert_eq!(py_fmt_fixed(3.5, 0), "4");
+        assert_eq!(py_fmt_fixed(1.235, 2), "1.24");
     }
 
     #[test]
-    fn test_char_slice_and_prefix() {
+    fn test_char_slice_prefix_and_suffix_boundaries() {
         let s = "你好世界abc";
+        assert_eq!(char_prefix(s, 0), "");
         assert_eq!(char_prefix(s, 2), "你好");
+        assert_eq!(char_prefix(s, 99), s);
+        assert_eq!(char_suffix(s, 0), "");
         assert_eq!(char_suffix(s, 4), "界abc");
+        assert_eq!(char_suffix(s, 99), s);
         assert_eq!(char_slice(s, 1, Some(5)), "好世界a");
+        assert_eq!(char_slice(s, 4, None), "abc");
+        assert_eq!(char_slice(s, 5, Some(2)), "");
+        assert_eq!(char_slice(s, 20, None), "");
     }
 
     #[test]
-    fn test_realpath_lenient_nonexistent() {
+    fn test_normalize_lexical_and_realpath_lenient_resolve_parent_and_symlinks() {
+        assert_eq!(normalize_lexical(Path::new("")), PathBuf::from("."));
+        assert_eq!(
+            normalize_lexical(Path::new("./a/./b/../c")),
+            PathBuf::from("a/c")
+        );
+        // Regression: repeated leading `..` must preserve both parent hops instead of popping `..`.
+        assert_eq!(
+            normalize_lexical(Path::new("../../a")),
+            PathBuf::from("../../a")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        // Regression: `..` at filesystem root must clamp at `/`, never emit `/..`.
+        assert_eq!(
+            normalize_lexical(Path::new("/a/../../b")),
+            PathBuf::from("/b")
+        );
+        assert_eq!(normalize_lexical(Path::new("/..")), PathBuf::from("/"));
+
         let p = realpath_lenient(Path::new("/nonexistent_xyz_root/a/b/../c"));
-        assert!(p.ends_with("nonexistent_xyz_root/a/c"));
+        assert_eq!(p, PathBuf::from("/nonexistent_xyz_root/a/c"));
+
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("tofu-util-test-{}", uuid::Uuid::new_v4().simple()));
+            let real_dir = tmp.join("real");
+            let link_dir = tmp.join("link");
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let resolved = realpath_lenient(&link_dir.join("future/sub/../file.txt"));
+            assert_eq!(resolved, real_dir.join("future/file.txt"));
+            fs::remove_dir_all(&tmp).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_req_str_and_opt_str_error_contracts() {
+        let obj_str = serde_json::json!({"k": "v"});
+        assert_eq!(req_str(&obj_str, "k").unwrap(), "v");
+        let obj_num = serde_json::json!({"k": 42});
+        let req_err = req_str(&obj_num, "k").unwrap_err();
+        assert_eq!(req_err.error_type, "ValueError");
+        assert_eq!(req_err.message, "missing string field 'k'");
+        assert_eq!(opt_str(&obj_str, "k"), Some("v"));
+        assert_eq!(opt_str(&obj_num, "k"), None);
     }
 }

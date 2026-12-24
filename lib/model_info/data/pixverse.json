@@ -1,0 +1,54 @@
+{
+  "brand": "pixverse",
+  "recipe_version": "tofu.provider-offering-recipe/v1",
+  "key": "pixverse",
+  "category": "official",
+  "name": "PixVerse",
+  "base_url": "https://app-api.pixverse.ai",
+  "offering_recipes": [
+    {
+      "model_id": "v6-max",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "PixVerse V6 Max"
+    },
+    {
+      "model_id": "c1",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "PixVerse C1"
+    },
+    {
+      "model_id": "v6",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "PixVerse V6"
+    },
+    {
+      "model_id": "v5.6",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "PixVerse V5.6"
+    },
+    {
+      "model_id": "v5",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "PixVerse V5"
+    }
+  ],
+  "catalog_source": {
+    "url": "https://docs.platform.pixverse.ai/model-capability-map-2394982m0.md",
+    "checked_at": "2026-12-10"
+  }
+}

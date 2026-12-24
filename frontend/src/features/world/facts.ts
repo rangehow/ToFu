@@ -86,6 +86,14 @@ export function busyConversations(view: FactsView | null): ReadonlySet<string> |
   return busy;
 }
 
+/** Count of open Watchdog alarm facts from the authoritative Office facts view. */
+export function alarmCount(view: FactsView | null): number {
+  if (!view) return 0;
+  let total = 0;
+  for (const fact of view.facts.values()) if (fact.fact === 'alarm') total += 1;
+  return total;
+}
+
 /** A lead's open owner questions from decision facts (the whole owner-question index, no Turn window). Text
  * comes from the lead's tail read when it holds the same card; otherwise it stays empty for the panel to
  * fill, and the identifiers still open the exact Turn. */
@@ -94,11 +102,16 @@ export function factQuestions(view: FactsView | null, leadId: string, known: Rea
   const text = new Map((known || []).map(question => [question.guidanceId, question]));
   const open: OpenQuestion[] = [];
   for (const fact of view.facts.values()) {
-    if (fact.fact !== 'decision' || fact.conversationId !== leadId || !fact.guidanceId || !fact.turnId) continue;
+    if (fact.fact !== 'decision' || fact.conversationId !== leadId || !fact.guidanceId) continue;
     const card = text.get(fact.guidanceId);
     open.push({
-      conversationId: leadId, turnId: fact.turnId, ordinal: fact.ordinal ?? card?.ordinal ?? 0, guidanceId: fact.guidanceId,
-      blocking: fact.blocking ?? card?.blocking ?? true, question: card?.question || '', defaultText: card?.defaultText || '',
+      conversationId: leadId,
+      turnId: fact.turnId || card?.turnId || '',
+      ordinal: fact.ordinal ?? card?.ordinal ?? 0,
+      guidanceId: fact.guidanceId,
+      blocking: fact.blocking ?? card?.blocking ?? true,
+      question: card?.question || '',
+      defaultText: card?.defaultText || '',
       createdAt: card?.createdAt || 0,
     });
   }

@@ -3,7 +3,7 @@
 //! domain modules (`webhooks`, `browser`, `oauth`, `slides`, `motion`, `media`,
 //! `mobile`, `config_surface`, `research`, `logs`, `skills`) and 12 expanded
 //! Wave 1–3 modules (`memory`, `billing`, `knowledge`, `devices`, `channels`,
-//! `optimizer`, `myday`, `orchestrations`, `paper`, `router`, `conversations`,
+//! `myday`, `orchestrations`, `paper`, `router`, `conversations`,
 //! `projects`, `automations`, `tasks`):
 //! - Full CRUD read/write lifecycles with zero upstream hits
 //! - Multi-owner isolation & fail-closed AuthGate/admin scope refusal (401/403)
@@ -14,7 +14,6 @@
 //!   worker job conversation/task mutations, skills PUT env).
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -45,7 +44,6 @@ struct Wave4MockStore {
     knowledge_settings: Mutex<HashMap<i64, Value>>,
     billing_wallets: Mutex<HashMap<i64, i64>>,
     redeem_codes: Mutex<HashMap<String, i64>>,
-    optimizer_proposals: Mutex<HashMap<(i64, String), Value>>,
     log_aggregates: Mutex<Vec<Value>>,
     recent_projects: Mutex<HashMap<i64, Vec<Value>>>,
     project_brains: Mutex<HashMap<(i64, String), Value>>,
@@ -86,6 +84,12 @@ impl ApiStoragePort for Wave4MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         match operation {
+            "research.directions.list" if owner == 1 => Ok(json!([{
+                "direction":"transformers","lang":"en","created_at":1700000000,
+                "accepted":1,"rejected":0,"gate_reached":"","degraded":false,
+                "has_survey":true,"has_ideas":false,
+            }])),
+            "research.directions.list" => Ok(json!([])),
             "record.get" => {
                 let ns = payload
                     .get("namespace")
@@ -254,7 +258,10 @@ impl ApiStoragePort for Wave4MockStore {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
-            "model_routing.get" => Ok(json!({"document": {"offerings": []}})),
+            "model_routing.get" => Ok(json!({"document": {
+                "offerings": [],
+                "models": [{"creator_id": "anthropic", "model_id": "claude-sonnet-4-5"}],
+            }})),
             "billing.wallet.get" => {
                 let uid_str = payload
                     .get("user_id")
@@ -365,20 +372,6 @@ impl ApiStoragePort for Wave4MockStore {
                 .get(&owner)
                 .cloned()
                 .unwrap_or_else(|| json!({"enabled": true}))),
-            "optimizer.proposal.get" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(self
-                    .optimizer_proposals
-                    .lock()
-                    .unwrap()
-                    .get(&(owner, pid))
-                    .cloned()
-                    .unwrap_or(Value::Null))
-            }
             "log_aggregate.query" => {
                 let items = self.log_aggregates.lock().unwrap().clone();
                 let total_rows = items.len();
@@ -647,7 +640,16 @@ impl ApiStoragePort for Wave4MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let removed = self.knowledge_docs.lock().unwrap().remove(&(owner, doc_id));
+                let key = (owner, doc_id);
+                let mut documents = self.knowledge_docs.lock().unwrap();
+                if let (Some(expected), Some(document)) =
+                    (payload.get("expected_scope"), documents.get(&key))
+                {
+                    if document["scope"] != *expected {
+                        return Ok(json!({"deleted":false,"scope_mismatch":true}));
+                    }
+                }
+                let removed = documents.remove(&key);
                 match removed {
                     Some(doc) => Ok(json!({"deleted": true, "document": doc})),
                     None => Ok(json!({"deleted": false, "document": Value::Null})),
@@ -676,26 +678,6 @@ impl ApiStoragePort for Wave4MockStore {
                     .unwrap()
                     .push(Value::Object(row.clone()));
                 Ok(Value::Object(row))
-            }
-            "optimizer.proposal.update" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let status = payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("rejected")
-                    .to_owned();
-                let mut guard = self.optimizer_proposals.lock().unwrap();
-                let Some(entry) = guard.get_mut(&(owner, pid)) else {
-                    return Ok(Value::Null);
-                };
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("status".to_owned(), Value::String(status));
-                }
-                Ok(entry.clone())
             }
             "conversation.settings.update" => {
                 let conv_id = payload
@@ -1198,6 +1180,10 @@ impl MockValidator {
                 tenant_id: None,
             },
         );
+        let mut other_admin = tokens["tofu_admin_root"].clone();
+        other_admin.owner_user_id = Some(2);
+        other_admin.account_user_id = "usr_2".to_owned();
+        tokens.insert("tofu_admin_other".to_owned(), other_admin);
         Arc::new(Self { tokens })
     }
 }
@@ -1210,7 +1196,6 @@ impl CredentialValidator for MockValidator {
 
 struct TestServer {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     _base_dir: PathBuf,
 }
@@ -1224,24 +1209,23 @@ impl Drop for TestServer {
     }
 }
 
-async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf, PathBuf) {
-    let upstream_hits = Arc::new(AtomicUsize::new(0));
-    let hits_clone = Arc::clone(&upstream_hits);
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_addr = upstream_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = upstream_listener.accept().await {
-            let hits = Arc::clone(&hits_clone);
-            tokio::spawn(async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"data\":{\"proxied\":1}}";
-                let _ = stream.write_all(resp).await;
-            });
-        }
-    });
+struct Wave4BrowserPresence;
 
+impl tofu_browser::bridge::BridgePort for Wave4BrowserPresence {
+    fn poll(&self, _owner: u64, _body: &Value) -> Result<Value, tofu_browser::bridge::PollError> {
+        panic!("this fixture supplies already connected browser status");
+    }
+
+    fn status(&self, owner: u64) -> Result<Value, tofu_browser::bridge::PollError> {
+        let clients = match owner {
+            1 => json!([{"client_id": "client-1", "profile": "test-profile"}]),
+            _ => json!([]),
+        };
+        Ok(json!({"clients": clients, "pendingCommands": 0}))
+    }
+}
+
+async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf, PathBuf) {
     static SEQ: AtomicUsize = AtomicUsize::new(1);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let base_dir = std::env::temp_dir().join(format!("tofu-wave4-test-{}-{n}", std::process::id()));
@@ -1264,18 +1248,15 @@ async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf,
     ));
     let routes = NativeRoutes::with_store(store)
         .with_auth_mode_provider(mode_provider)
-        .with_data_dir(&data_dir);
+        .with_data_dir(&data_dir)
+        .with_browser_bridge(Arc::new(Wave4BrowserPresence));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let host = FrontHost::new(Config {
         listen: addr,
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(auth_gate)
@@ -1289,7 +1270,6 @@ async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf,
     (
         TestServer {
             addr,
-            upstream_hits,
             shutdown: Some(tx),
             _base_dir: base_dir.clone(),
         },
@@ -1364,11 +1344,7 @@ async fn send_req(
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 // ── Test 1: Webhooks + Browser Access + OAuth Egress Agent ──────────
 
@@ -1428,8 +1404,22 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     let del2 = send_req(server.addr, "DELETE", "/api/v4/webhooks/sub_a", auth1, b"").await;
     assert_eq!(del2.status, 404);
 
-    // Browser access GET + PUT native (non-grant) + ETag 304.
-    let ba_get = send_req(server.addr, "GET", "/api/v4/browser/access", auth1, b"").await;
+    // Browser access GET + PUT native (non-grant) + ETag 304 (admin-only).
+    let admin1 = &[
+        ("Authorization", "Bearer tofu_admin_root"),
+        ("Content-Type", "application/json"),
+    ];
+    let admin2 = &[
+        ("Authorization", "Bearer tofu_admin_other"),
+        ("Content-Type", "application/json"),
+    ];
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/browser/access", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let ba_get = send_req(server.addr, "GET", "/api/v4/browser/access", admin1, b"").await;
     assert_eq!(ba_get.status, 200);
     let etag = ba_get.headers.get("etag").cloned().unwrap();
     let ba_304 = send_req(
@@ -1437,7 +1427,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         "GET",
         "/api/v4/browser/access",
         &[
-            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Authorization", "Bearer tofu_admin_root"),
             ("If-None-Match", &etag),
         ],
         b"",
@@ -1449,7 +1439,7 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         server.addr,
         "PUT",
         "/api/v4/browser/access",
-        auth1,
+        admin1,
         br#"{"readDeniedDomains":["blocked.example.com"]}"#,
     )
     .await;
@@ -1459,14 +1449,27 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         json!(["blocked.example.com"])
     );
 
-    // OAuth egress-agent GET + POST native (offline non-empty -> 400, empty clears -> 200).
-    let oa_get = send_req(server.addr, "GET", "/api/v4/oauth/egress-agent", auth1, b"").await;
+    // OAuth egress-agent GET + POST native (admin-only; offline non-empty -> 400, empty clears -> 200).
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/oauth/egress-agent", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let oa_get = send_req(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/egress-agent",
+        admin1,
+        b"",
+    )
+    .await;
     assert_eq!(oa_get.status, 200);
     let oa_offline = send_req(
         server.addr,
         "POST",
         "/api/v4/oauth/egress-agent",
-        auth1,
+        admin1,
         br#"{"agent_id":"node-1"}"#,
     )
     .await;
@@ -1475,36 +1478,51 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
         server.addr,
         "POST",
         "/api/v4/oauth/egress-agent",
-        auth1,
+        admin1,
         br#"{"agent_id":""}"#,
     )
     .await;
     assert_eq!(oa_clear.status, 200);
     assert_eq!(oa_clear.json()["data"]["pinned"], "");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Dynamic fallthrough: POST /api/v4/webhooks & browser access with `grant`.
-    let wh_post = send_req(
+    let grant_request =
+        br#"{"grant":{"host":"example.com","client_id":"client-1","profile":"test-profile"}}"#;
+    let foreign = send_req(
         server.addr,
-        "POST",
-        "/api/v4/webhooks",
-        auth1,
-        br#"{"url":"https://x.test","events":["task.done"]}"#,
+        "PUT",
+        "/api/v4/browser/access",
+        admin2,
+        grant_request,
     )
     .await;
-    assert_eq!(wh_post.status, 200);
-    assert_eq!(wh_post.json()["data"]["proxied"], 1);
+    assert_eq!(foreign.status, 400);
+    let disconnected = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/browser/access",
+        admin1,
+        br#"{"grant":{"host":"example.com","client_id":"client-1","profile":"stale-profile"}}"#,
+    )
+    .await;
+    assert_eq!(disconnected.status, 400);
     let ba_grant = send_req(
         server.addr,
         "PUT",
         "/api/v4/browser/access",
-        auth1,
-        br#"{"grant":{"host":"example.com"}}"#,
+        admin1,
+        grant_request,
     )
     .await;
     assert_eq!(ba_grant.status, 200);
-    assert_eq!(ba_grant.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+    let grant_view = ba_grant.json();
+    let grant = &grant_view["data"]["write_grants"][0];
+    assert_eq!(grant["domain"], "example.com");
+    assert_eq!(grant["client_id"], "client-1");
+    assert_eq!(grant["profile"], "test-profile");
+    let persisted = send_req(server.addr, "GET", "/api/v4/browser/access", admin1, b"").await;
+    assert_eq!(persisted.json()["data"]["write_grants"][0], *grant);
+    let isolated = send_req(server.addr, "GET", "/api/v4/browser/access", admin2, b"").await;
+    assert_eq!(isolated.json()["data"]["write_grants"], json!([]));
 }
 
 // ── Test 2: Slides, Motion, Media Attachments & Videos + Range 206 ───
@@ -1601,7 +1619,7 @@ async fn slides_motion_media_and_videos_serve_conditional_and_range_natively() {
             "document_id": "att_1",
             "id": "att_1",
             "owner_user_id": 1,
-            "scope": "chat",
+            "scope": "attachment",
             "filename": "clip.txt",
             "source": "att_1.bin",
             "stored_name": "att_1.bin",
@@ -1638,8 +1656,9 @@ async fn slides_motion_media_and_videos_serve_conditional_and_range_natively() {
     )
     .await;
     assert_eq!(m_del.status, 200);
-
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(m_del.json()["data"]["deleted"], true);
+    assert_eq!(m_del.json()["data"]["attachmentId"], "att_1");
+    assert!(!media_file.exists());
 }
 
 // ── Test 3: Mobile & Config Surface Routes ──────────────────────────
@@ -1653,15 +1672,25 @@ async fn mobile_and_config_surface_routes_handle_natively() {
         ("Content-Type", "application/json"),
     ];
 
-    let android = send_req(server.addr, "GET", "/api/v4/mobile/android", auth1, b"").await;
+    let admin = &[
+        ("Authorization", "Bearer tofu_admin_root"),
+        ("Content-Type", "application/json"),
+    ];
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/mobile/android", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let android = send_req(server.addr, "GET", "/api/v4/mobile/android", admin, b"").await;
     assert_eq!(android.status, 200);
-    let connect = send_req(server.addr, "GET", "/api/v4/mobile/connect", auth1, b"").await;
+    let connect = send_req(server.addr, "GET", "/api/v4/mobile/connect", admin, b"").await;
     assert_eq!(connect.status, 200);
     let post_rep = send_req(
         server.addr,
         "POST",
         "/api/v4/mobile/client-report",
-        auth1,
+        admin,
         br#"{"note":"Android diagnostic","app":{"version":"1.2.3"}}"#,
     )
     .await;
@@ -1670,20 +1699,22 @@ async fn mobile_and_config_surface_routes_handle_natively() {
         server.addr,
         "GET",
         "/api/v4/mobile/client-report",
-        auth1,
+        admin,
         b"",
     )
     .await;
     assert_eq!(get_rep.status, 200);
 
-    let ph = send_req(server.addr, "GET", "/api/v4/private-hosts", auth1, b"").await;
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/private-hosts", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let ph = send_req(server.addr, "GET", "/api/v4/private-hosts", admin, b"").await;
     assert_eq!(ph.status, 200);
     let audio = send_req(server.addr, "GET", "/api/v4/audio/capabilities", auth1, b"").await;
     assert_eq!(audio.status, 200);
-    let admin = &[
-        ("Authorization", "Bearer tofu_admin_root"),
-        ("Content-Type", "application/json"),
-    ];
     let db_pref_denied = send_req(
         server.addr,
         "POST",
@@ -1729,8 +1760,6 @@ async fn mobile_and_config_surface_routes_handle_natively() {
     )
     .await;
     assert_eq!(missing_app.status, 404);
-
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 4: Research (11 reads), Logs (5 routes), Skills (8 routes) + Memory Clear ──
@@ -1758,6 +1787,11 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     // Research reads
     let r_list = send_req(server.addr, "GET", "/api/v4/research/list", auth1, b"").await;
     assert_eq!(r_list.status, 200);
+    assert_eq!(r_list.json()["data"]["total"], 1);
+    assert_eq!(
+        r_list.json()["data"]["items"][0]["direction"],
+        "transformers"
+    );
     let r_recs = send_req(server.addr, "GET", "/api/v4/research/records", auth1, b"").await;
     assert_eq!(r_recs.status, 200);
     let r_unf = send_req(
@@ -1813,15 +1847,25 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     )
     .unwrap();
 
+    let admin = &[
+        ("Authorization", "Bearer tofu_admin_root"),
+        ("Content-Type", "application/json"),
+    ];
     let sk_list = send_req(server.addr, "GET", "/api/v4/skills", auth1, b"").await;
     assert_eq!(sk_list.status, 200);
-    let sk_cat = send_req(server.addr, "GET", "/api/v4/skills/catalog", auth1, b"").await;
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/skills/catalog", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let sk_cat = send_req(server.addr, "GET", "/api/v4/skills/catalog", admin, b"").await;
     assert_eq!(sk_cat.status, 200);
     let sk_files = send_req(
         server.addr,
         "GET",
         "/api/v4/skills/demo-skill/files",
-        auth1,
+        admin,
         b"",
     )
     .await;
@@ -1830,7 +1874,7 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
         server.addr,
         "POST",
         "/api/v4/skills/demo-skill/toggle",
-        auth1,
+        admin,
         br#"{"enabled":false}"#,
     )
     .await;
@@ -1839,7 +1883,7 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
         server.addr,
         "GET",
         "/api/v4/skills/demo-skill/env",
-        auth1,
+        admin,
         b"",
     )
     .await;
@@ -1848,7 +1892,7 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
         server.addr,
         "DELETE",
         "/api/v4/skills/demo-skill",
-        auth1,
+        admin,
         b"",
     )
     .await;
@@ -1864,14 +1908,12 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     )
     .await;
     assert_eq!(mem_clear.status, 200);
-
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
-// ── Test 5: Billing Writes + Admin Pricing Gate + Knowledge + Devices + Channels + Optimizer + MyDay ──
+// ── Test 5: Billing Writes + Admin Pricing Gate + Knowledge + Devices + Channels + MyDay ──
 
 #[tokio::test]
-async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
+async fn billing_knowledge_devices_channels_and_myday_expansions() {
     let store = Wave4MockStore::new();
     store
         .redeem_codes
@@ -1911,16 +1953,6 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
         }),
         1,
     );
-    store.optimizer_proposals.lock().unwrap().insert(
-        (1, "prop_1".to_owned()),
-        json!({
-            "id": "prop_1",
-            "owner_user_id": 1,
-            "status": "pending",
-            "title": "Tune prompt",
-        }),
-    );
-
     let (server, _data_dir, _) = start_wave4_server(Arc::clone(&store)).await;
     let auth1 = &[
         ("Authorization", "Bearer tofu_live_owner1"),
@@ -2006,14 +2038,32 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
     .await;
     assert_eq!(ks_del.status, 200);
 
-    // Desktop build + token + client-diag + channels outbox discard + myday requests.
-    let build = send_req(server.addr, "GET", "/api/v4/desktop/build", auth1, b"").await;
+    // Desktop build + token (admin-only) + client-diag + channels outbox discard + myday requests.
+    assert_eq!(
+        send_req(server.addr, "GET", "/api/v4/desktop/build", auth1, b"")
+            .await
+            .status,
+        403
+    );
+    let build = send_req(server.addr, "GET", "/api/v4/desktop/build", admin, b"").await;
     assert_eq!(build.status, 200);
+    assert_eq!(
+        send_req(
+            server.addr,
+            "POST",
+            "/api/v4/desktop/token",
+            auth1,
+            br#"{"name":"My Laptop"}"#,
+        )
+        .await
+        .status,
+        403
+    );
     let tok = send_req(
         server.addr,
         "POST",
         "/api/v4/desktop/token",
-        auth1,
+        admin,
         br#"{"name":"My Laptop"}"#,
     )
     .await;
@@ -2043,21 +2093,7 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
     let myday_req = send_req(server.addr, "GET", "/api/v4/myday/requests", auth1, b"").await;
     assert_eq!(myday_req.status, 200);
 
-    // Optimizer proposal reject: non-admin -> 403, admin -> 200 (or 403 if feature flag disabled).
-    let opt_non_admin = send_req(
-        server.addr,
-        "POST",
-        "/api/v4/optimizer/proposals/prop_1/reject",
-        auth1,
-        b"{}",
-    )
-    .await;
-    assert_eq!(opt_non_admin.status, 403);
-
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
-
-    // Knowledge visual_enrichment dynamically falls through.
-    let ks_ft = send_req(
+    let enable_vision = send_req(
         server.addr,
         "POST",
         "/api/v4/knowledge/settings",
@@ -2065,9 +2101,11 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
         br#"{"visual_enrichment":true}"#,
     )
     .await;
-    assert_eq!(ks_ft.status, 200);
-    assert_eq!(ks_ft.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(enable_vision.status, 501);
+    assert_eq!(
+        enable_vision.json()["code"],
+        "visual_enrichment_unavailable"
+    );
 }
 
 // ── Test 6: Orchestrations, Paper, Router & Conversations Wave 4 ─────
@@ -2279,26 +2317,41 @@ async fn orchestrations_paper_router_and_conversations_wave4() {
     assert_eq!(cancel_q.status, 200);
     assert_eq!(cancel_q.json()["cancelled"], true);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
-
-    // Non-null workerModel dynamically falls through to Python model admission.
-    let wm_ft = send_req(
+    // Non-null workerModel is validated against owner catalog and persisted natively (zero Python fallthrough).
+    let wm_set = send_req(
         server.addr,
         "POST",
         "/api/v4/router/worker-model",
         &[
             ("Authorization", "Bearer tofu_live_owner1"),
             ("Content-Type", "application/json"),
-            ("Idempotency-Key", "wm-ft-1"),
+            ("Idempotency-Key", "wm-set-1"),
         ],
         json!({"path": proj, "workerModel": "claude-sonnet-4-5"})
             .to_string()
             .as_bytes(),
     )
     .await;
-    assert_eq!(wm_ft.status, 200);
-    assert_eq!(wm_ft.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(wm_set.status, 200);
+    assert_eq!(wm_set.headers.get("x-proxied-by"), None);
+    assert_eq!(wm_set.json()["data"]["workerModel"], "claude-sonnet-4-5");
+
+    // Unknown model is rejected cleanly with 400 natively.
+    let wm_bad = send_req(
+        server.addr,
+        "POST",
+        "/api/v4/router/worker-model",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "wm-bad-1"),
+        ],
+        json!({"path": proj, "workerModel": "nonexistent-model-xyz"})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(wm_bad.status, 400);
 }
 
 // ── Test 7: Projects (11 writes), Automations (4 writes) & Tasks (2 reads) ──
@@ -2726,6 +2779,4 @@ async fn projects_automations_and_tasks_wave4_expansions() {
     assert!(store
         .get_record("automation.definitions.v1", &format!("{prefix}auto_1"))
         .is_some());
-
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

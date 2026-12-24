@@ -1,9 +1,10 @@
-//! Storage engine certification records (`serverctl_pkg/engine_certification.py`).
+//! Storage engine certification records: read and verify them.
 //!
 //! A record certifies one engine source identity against one storage contract
-//! identity: its exact binary (and embedded library) bytes passed every
-//! required check of the engine gate. `scripts/engine_certify.py` is the only
-//! writer; reading never changes a record or a deployment. Contract:
+//! identity: its exact binary bytes passed every required check of the engine
+//! gate. Records from the retired certification runner remain readable and are
+//! the only thing that can certify a deployment; restart preparation never
+//! writes one. Reading never changes a record or a deployment. Contract:
 //! docs/NATIVE_STORAGE_LIFECYCLE.md, "Engine certification gate".
 
 use crate::child::{self, Spec};
@@ -11,13 +12,15 @@ use crate::envpolicy::process_environment;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 pub const RECORD_FORMAT: &str = "tofu.engine-certification.v1";
 pub const RECORD_FILE: &str = "certification.json";
 pub const BINARY_NAME: &str = "tofu-db";
-pub const LIBRARY_NAME: &str = "libtofu_db.so";
 pub const REQUIRED_CHECKS: [&str; 8] = [
     "build",
     "certify",
@@ -36,7 +39,6 @@ pub struct CertificationRecord {
     pub source_sha256: String,
     pub binary: PathBuf,
     pub binary_sha256: String,
-    pub library_sha256: Option<String>,
     pub storage_contract_sha256: String,
     pub commit: String,
     pub certified_utc: String,
@@ -46,9 +48,10 @@ pub struct CertificationRecord {
 impl CertificationRecord {
     pub fn summary(&self) -> String {
         let commit: String = self.commit.chars().take(10).collect();
+        let source_short: String = self.source_sha256.chars().take(12).collect();
         format!(
             "certified engine {} (commit {}, certified {} by {})",
-            &self.source_sha256[..12],
+            source_short,
             if commit.is_empty() {
                 "unknown".into()
             } else {
@@ -76,7 +79,7 @@ pub fn is_sha256(value: &str) -> bool {
 }
 
 pub fn certifications_root(root: &Path) -> PathBuf {
-    root.join("packages/tofu-db/target/engine-certifications")
+    root.join("target/engine-certifications")
 }
 
 pub fn record_directory(root: &Path, source: &str, contract: &str) -> Result<PathBuf, String> {
@@ -89,21 +92,35 @@ pub fn record_directory(root: &Path, source: &str, contract: &str) -> Result<Pat
 }
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut file = fs::File::open(path)?;
+    sha256_descriptor(&fs::File::open(path)?)
+}
+
+/// SHA-256 of the bytes behind an ALREADY OPEN descriptor.
+///
+/// The path is irrelevant here, and that is the point: a descriptor keeps
+/// naming its inode after the file has been renamed over, replaced or
+/// unlinked, so this is the digest of the image this process actually maps
+/// rather than of whatever the path holds by the time somebody looks.
+///
+/// Reads are `pread`s at explicit offsets, so the digest neither disturbs nor
+/// depends on the descriptor's shared offset: several threads may hash one
+/// retained descriptor at the same time and each gets the whole image.
+pub fn sha256_descriptor(file: &fs::File) -> std::io::Result<String> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut offset: u64 = 0;
     loop {
-        let read = file.read(&mut buffer)?;
+        #[cfg(unix)]
+        let read = file.read_at(&mut buffer, offset)?;
+        #[cfg(windows)]
+        let read = file.seek_read(&mut buffer, offset)?;
         if read == 0 {
             break;
         }
         digest.update(&buffer[..read]);
+        offset += read as u64;
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex::encode(digest.finalize()))
 }
 
 /// `native_engine.build_identity`: the engine's own `--build-info` source identity.
@@ -111,13 +128,17 @@ pub fn build_source_identity(binary: &Path) -> Result<String, String> {
     let environment = process_environment();
     let output = child::run(Spec {
         argv: vec![binary.to_string_lossy().into_owned(), "--build-info".into()],
-        cwd: binary.parent().unwrap_or(Path::new("/")),
+        cwd: binary
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("/")),
         environment: &environment,
         timeout: BUILD_INFO_SECONDS,
         progress: None,
         termination_grace: 5.0,
         failure_subject: "Storage engine preparation",
         stdin: None,
+        cancel: None,
     })?;
     let info: Value = serde_json::from_str(&output.stdout).map_err(|_| {
         "Storage engine has no verifiable source identity; an engine update is required.".to_owned()
@@ -139,14 +160,14 @@ pub fn build_source_identity(binary: &Path) -> Result<String, String> {
 /// Verify one record against its own bytes (`read_record`); `Err` says why it does not certify.
 pub fn read_record(directory: &Path) -> Result<CertificationRecord, String> {
     let file = directory.join(RECORD_FILE);
-    let text = match fs::read_to_string(&file) {
-        Ok(text) => text,
+    let bytes = match crate::json::read_regular_nofollow_bounded(&file, child::MAX_LOG_BYTES) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!("it has no {RECORD_FILE}"))
         }
         Err(error) => return Err(format!("its {RECORD_FILE} is unreadable: {error}")),
     };
-    let document: Value = serde_json::from_str(&text)
+    let document: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("its {RECORD_FILE} is unreadable: {error}"))?;
     let Some(document) = document
         .as_object()
@@ -213,25 +234,9 @@ pub fn read_record(directory: &Path) -> Result<CertificationRecord, String> {
         ));
     }
     let binary = directory.join(BINARY_NAME);
-    let library = directory.join(LIBRARY_NAME);
-    let library_sha256 = document
-        .get("library_sha256")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     let read_failure = |error: std::io::Error| format!("its engine could not be read: {error}");
     if sha256_file(&binary).map_err(read_failure)? != text_of("binary_sha256") {
         return Err("its engine binary does not match the recorded SHA-256".into());
-    }
-    match &library_sha256 {
-        Some(expected) => {
-            if !library.is_file() || &sha256_file(&library).map_err(read_failure)? != expected {
-                return Err("its embedded library does not match the recorded SHA-256".into());
-            }
-        }
-        None if library.exists() => {
-            return Err("it holds an embedded library the record does not declare".into())
-        }
-        None => {}
     }
     match build_source_identity(&binary) {
         Ok(identity) if identity == source => {}
@@ -247,7 +252,6 @@ pub fn read_record(directory: &Path) -> Result<CertificationRecord, String> {
         source_sha256: source,
         binary,
         binary_sha256: text_of("binary_sha256"),
-        library_sha256,
         storage_contract_sha256: contract,
         commit: text_of_value(document.get("commit")),
         certified_utc: text_of_value(document.get("certified_utc")),
@@ -321,8 +325,12 @@ pub fn record_for_binary(
     record_directories(root, Some(contract))
         .into_iter()
         .find_map(|directory| {
-            let text = fs::read_to_string(directory.join(RECORD_FILE)).ok()?;
-            let document: Value = serde_json::from_str(&text).ok()?;
+            let bytes = crate::json::read_regular_nofollow_bounded(
+                &directory.join(RECORD_FILE),
+                child::MAX_LOG_BYTES,
+            )
+            .ok()?;
+            let document: Value = serde_json::from_slice(&bytes).ok()?;
             if document.get("binary_sha256").and_then(Value::as_str) != Some(binary_sha256) {
                 return None;
             }
@@ -367,7 +375,7 @@ pub fn parse_engine_override(payload: &Value) -> Result<Value, String> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -449,14 +457,8 @@ mod tests {
     }
 
     #[test]
-    fn altered_bytes_missing_checks_and_undeclared_libraries_do_not_certify() {
+    fn altered_bytes_and_missing_checks_do_not_certify() {
         let (root, directory) = fixture("defects", SOURCE);
-        fs::write(directory.join(LIBRARY_NAME), b"lib").unwrap();
-        assert!(read_record(&directory)
-            .err()
-            .unwrap()
-            .contains("embedded library the record does not declare"));
-        fs::remove_file(directory.join(LIBRARY_NAME)).unwrap();
         let mut record: Value =
             serde_json::from_str(&fs::read_to_string(directory.join(RECORD_FILE)).unwrap())
                 .unwrap();
@@ -483,6 +485,53 @@ mod tests {
             missing,
             "no certification record exists for it with storage contract dddddddddddd"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_record_and_record_for_binary_reject_symlink_and_oversized_and_preserve_missing() {
+        let (root, directory) = fixture("hardening", SOURCE);
+        let record_path = directory.join(RECORD_FILE);
+        let original = fs::read(&record_path).unwrap();
+        let binary_sha = sha256_file(&directory.join(BINARY_NAME)).unwrap();
+
+        // Missing certification.json preserves exact NotFound message.
+        fs::remove_file(&record_path).unwrap();
+        assert_eq!(
+            read_record(&directory).unwrap_err(),
+            format!("it has no {RECORD_FILE}")
+        );
+        assert!(record_for_binary(&root, &binary_sha, CONTRACT).is_none());
+
+        // Symlinked certification.json is rejected by both readers.
+        let relocated = root.join("outside-cert.json");
+        fs::write(&relocated, &original).unwrap();
+        std::os::unix::fs::symlink(&relocated, &record_path).unwrap();
+        let symlink_err = read_record(&directory).unwrap_err();
+        assert!(
+            symlink_err.starts_with(&format!("its {RECORD_FILE} is unreadable: ")),
+            "{symlink_err}"
+        );
+        assert!(record_for_binary(&root, &binary_sha, CONTRACT).is_none());
+        fs::remove_file(&record_path).unwrap();
+
+        // Oversized (> MAX_LOG_BYTES) valid JSON is rejected by both readers.
+        let mut oversized = vec![b' '; (child::MAX_LOG_BYTES as usize) + 1 - original.len()];
+        oversized.extend_from_slice(&original);
+        fs::write(&record_path, &oversized).unwrap();
+        let size_err = read_record(&directory).unwrap_err();
+        assert!(
+            size_err.starts_with(&format!("its {RECORD_FILE} is unreadable: "))
+                && size_err.contains("exceeds maximum size"),
+            "{size_err}"
+        );
+        assert!(record_for_binary(&root, &binary_sha, CONTRACT).is_none());
+
+        // Normal file still succeeds.
+        fs::write(&record_path, &original).unwrap();
+        assert!(read_record(&directory).is_ok());
+        assert!(record_for_binary(&root, &binary_sha, CONTRACT).is_some());
+
         let _ = fs::remove_dir_all(root);
     }
 }

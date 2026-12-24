@@ -6,36 +6,20 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
-pub mod adapters_workflows;
-pub mod advanced;
-pub mod authenticated_read;
-pub mod availability;
+pub mod bridge;
+pub mod cdp_backend;
+pub mod cdp_commands;
+pub mod cdp_pipe;
 pub mod content;
 pub mod content_contract;
-pub mod cookie_capture;
-pub mod data_islands;
-pub mod devtools;
 pub mod dispatch;
-pub mod display;
-pub mod download_target;
-pub mod element_receipt;
 pub mod error;
-pub mod fetch;
-pub mod file_transfer;
-pub mod handlers;
-pub mod log_safety;
-pub mod media;
+pub mod generated_command_timeouts;
 pub mod network_evidence;
-pub mod presentation;
-pub mod preview;
+pub mod page;
+pub mod pdf_print;
 pub mod protocol;
-pub mod read_pipeline;
-pub mod research;
-pub mod resolve;
-pub mod rpc;
-pub mod site_observations;
 pub mod stateful_ops;
-pub mod tab_titles;
 pub mod url_util;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

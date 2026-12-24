@@ -6,7 +6,7 @@
 //! - Declared public root files (`/`, `/index.html`, `/sw.js`, `/manifest.json`,
 //!   `/favicon.ico`, `/favicon.svg`, `/robots.txt`, `/login`, `/signup`,
 //!   `/dashboard`)
-//! - Exact Cache-Control contract matching `compat_middleware.py` and commit
+//! - Exact Cache-Control contract matching `compat_middleware` and commit
 //!   `f4fe7c6f`: `public, max-age=31536000, immutable` ONLY for 200 OK hashed
 //!   `/static/vite/assets/*` and `/vendor/*`; `no-store` for HTML, Vite
 //!   manifest, and ALL 404/error responses; `no-cache` for `/sw.js`
@@ -39,42 +39,11 @@ fn temp_static_dir(label: &str) -> PathBuf {
     dir
 }
 
-async fn dummy_upstream() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nupstream",
-                    )
-                    .await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (address, handle)
-}
-
-async fn start_host(
-    upstream: std::net::SocketAddr,
-    static_root: PathBuf,
-    index_file: PathBuf,
-) -> std::net::SocketAddr {
+async fn start_host(static_root: PathBuf, index_file: PathBuf) -> std::net::SocketAddr {
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream: format!("http://{upstream}").parse().unwrap(),
         static_root,
         index_file,
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(config).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -84,7 +53,6 @@ async fn start_host(
         let _ = serve(listener, host, receiver).await;
         drop(shutdown);
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     address
 }
 
@@ -141,7 +109,6 @@ async fn send_with_headers(
 
 #[tokio::test]
 async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes() {
-    let (upstream, server) = dummy_upstream().await;
     let root = temp_static_dir("full");
     std::fs::create_dir_all(root.join("vite/assets")).unwrap();
     std::fs::create_dir_all(root.join("vendor/katex")).unwrap();
@@ -176,7 +143,7 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
     std::fs::write(root.join("page.html"), page_html_bytes).unwrap();
     std::fs::write(root.join("fonts/inter.woff2"), font_bytes).unwrap();
 
-    let address = start_host(upstream, root.clone(), index_file).await;
+    let address = start_host(root.clone(), index_file).await;
 
     let cases: &[(&str, &[u8], &str, &str)] = &[
         ("/", index_bytes, "text/html; charset=utf-8", "no-store"),
@@ -190,25 +157,25 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
             "/login",
             login_bytes,
             "text/html; charset=utf-8",
-            "public, max-age=43200",
+            "no-store",
         ),
         (
             "/login/",
             login_bytes,
             "text/html; charset=utf-8",
-            "public, max-age=43200",
+            "no-store",
         ),
         (
             "/signup",
             login_bytes,
             "text/html; charset=utf-8",
-            "public, max-age=43200",
+            "no-store",
         ),
         (
             "/signup/",
             login_bytes,
             "text/html; charset=utf-8",
-            "public, max-age=43200",
+            "no-store",
         ),
         (
             "/dashboard",
@@ -330,33 +297,77 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
         );
     }
 
-    // Embedded SVG favicon parity when no disk favicon exists.
-    for path in ["/favicon.ico", "/favicon.svg"] {
-        let get = send(address, "GET", path).await;
-        assert_eq!(get.status, 200, "GET {path}");
-        assert_eq!(
-            get.headers.get("content-type").map(String::as_str),
-            Some("image/svg+xml; charset=utf-8"),
-            "{path}"
-        );
-        assert_eq!(
-            get.headers.get("cache-control").map(String::as_str),
-            Some("public, max-age=86400"),
-            "{path}"
-        );
-        assert!(
-            String::from_utf8_lossy(&get.body).starts_with("<svg "),
-            "{path}"
-        );
+    // Favicon fallbacks match the app-shell logo: direct document tabs
+    // (PDFs, images) have no HTML <link rel="icon"> and fall back to these
+    // routes, so `/favicon.ico` must be a real multi-size ICO rather than the
+    // old padded 32x32 SVG.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    let expected_ico = std::fs::read(repo_root.join("static/icons/tofu.ico")).unwrap();
+    let expected_svg = std::fs::read(repo_root.join("static/icons/tofu-welcome.svg")).unwrap();
 
-        let head = send(address, "HEAD", path).await;
-        assert_eq!(head.status, 200, "HEAD {path}");
-        assert!(head.body.is_empty(), "HEAD body empty for {path}");
-        assert_eq!(
-            head.headers.get("content-length"),
-            get.headers.get("content-length")
-        );
-    }
+    let ico = send(address, "GET", "/favicon.ico").await;
+    assert_eq!(ico.status, 200, "GET /favicon.ico");
+    assert_eq!(
+        ico.headers.get("content-type").map(String::as_str),
+        Some("image/x-icon"),
+        "/favicon.ico"
+    );
+    assert_eq!(
+        ico.headers.get("cache-control").map(String::as_str),
+        Some("public, max-age=86400"),
+        "/favicon.ico"
+    );
+    assert_eq!(ico.body, expected_ico, "/favicon.ico body");
+    assert_eq!(&ico.body[..4], b"\x00\x00\x01\x00");
+
+    let ico_head = send(address, "HEAD", "/favicon.ico").await;
+    assert_eq!(ico_head.status, 200, "HEAD /favicon.ico");
+    assert!(ico_head.body.is_empty(), "HEAD /favicon.ico body empty");
+    assert_eq!(
+        ico_head.headers.get("content-type"),
+        ico.headers.get("content-type"),
+        "HEAD content-type parity /favicon.ico"
+    );
+    assert_eq!(
+        ico_head.headers.get("content-length"),
+        ico.headers.get("content-length"),
+        "HEAD content-length parity /favicon.ico"
+    );
+
+    let svg = send(address, "GET", "/favicon.svg").await;
+    assert_eq!(svg.status, 200, "GET /favicon.svg");
+    assert_eq!(
+        svg.headers.get("content-type").map(String::as_str),
+        Some("image/svg+xml; charset=utf-8"),
+        "/favicon.svg"
+    );
+    assert_eq!(
+        svg.headers.get("cache-control").map(String::as_str),
+        Some("public, max-age=86400"),
+        "/favicon.svg"
+    );
+    assert_eq!(svg.body, expected_svg, "/favicon.svg body");
+    assert!(
+        String::from_utf8_lossy(&svg.body).contains("viewBox=\"47 33 166 188\""),
+        "/favicon.svg must stay tightly cropped to the app logo artwork"
+    );
+
+    let svg_head = send(address, "HEAD", "/favicon.svg").await;
+    assert_eq!(svg_head.status, 200, "HEAD /favicon.svg");
+    assert!(svg_head.body.is_empty(), "HEAD /favicon.svg body empty");
+    assert_eq!(
+        svg_head.headers.get("content-type"),
+        svg.headers.get("content-type"),
+        "HEAD content-type parity /favicon.svg"
+    );
+    assert_eq!(
+        svg_head.headers.get("content-length"),
+        svg.headers.get("content-length"),
+        "HEAD content-length parity /favicon.svg"
+    );
 
     // Public fonts carry anonymous CORS; JS does not.
     let font = send(address, "GET", "/static/fonts/inter.woff2").await;
@@ -387,17 +398,15 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
     );
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }
 
 #[tokio::test]
 async fn static_404_and_traversal_never_receive_immutable_cache_or_asset_mime() {
-    let (upstream, server) = dummy_upstream().await;
     let root = temp_static_dir("errors");
     std::fs::create_dir_all(root.join("vite/assets")).unwrap();
     std::fs::write(root.join("vite/assets/exists.js"), b"ok").unwrap();
 
-    let address = start_host(upstream, root.clone(), root.join("index.html")).await;
+    let address = start_host(root.clone(), root.join("index.html")).await;
 
     let not_found_paths = [
         "/static/vite/assets/missing-deadbeef.js",
@@ -447,12 +456,10 @@ async fn static_404_and_traversal_never_receive_immutable_cache_or_asset_mime() 
     }
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }
 
 #[tokio::test]
 async fn conditional_etag_last_modified_and_304_preserve_cache_and_font_cors() {
-    let (upstream, server) = dummy_upstream().await;
     let root = temp_static_dir("conditional");
     std::fs::create_dir_all(root.join("vite/assets")).unwrap();
     std::fs::create_dir_all(root.join("fonts")).unwrap();
@@ -462,7 +469,7 @@ async fn conditional_etag_last_modified_and_304_preserve_cache_and_font_cors() {
     std::fs::write(root.join("vite/assets/main-deadbeef.js"), asset_bytes).unwrap();
     std::fs::write(root.join("fonts/inter.woff2"), font_bytes).unwrap();
 
-    let address = start_host(upstream, root.clone(), root.join("index.html")).await;
+    let address = start_host(root.clone(), root.join("index.html")).await;
 
     let path = "/static/vite/assets/main-deadbeef.js";
     let get = send_with_headers(address, "GET", path, &[("X-Request-ID", "static-cond-1")]).await;
@@ -580,12 +587,10 @@ async fn conditional_etag_last_modified_and_304_preserve_cache_and_font_cors() {
     );
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }
 
 #[tokio::test]
 async fn byte_ranges_if_range_and_416_enforce_rfc9110_and_no_store_on_error() {
-    let (upstream, server) = dummy_upstream().await;
     let root = temp_static_dir("ranges");
     std::fs::create_dir_all(root.join("vite/assets")).unwrap();
     std::fs::create_dir_all(root.join("fonts")).unwrap();
@@ -595,7 +600,7 @@ async fn byte_ranges_if_range_and_416_enforce_rfc9110_and_no_store_on_error() {
     std::fs::write(root.join("vite/assets/empty.js"), b"").unwrap();
     std::fs::write(root.join("fonts/glyphs.woff2"), payload).unwrap();
 
-    let address = start_host(upstream, root.clone(), root.join("index.html")).await;
+    let address = start_host(root.clone(), root.join("index.html")).await;
     let path = "/static/vite/assets/chunk-1234.js";
 
     let full = send(address, "GET", path).await;
@@ -792,12 +797,10 @@ async fn byte_ranges_if_range_and_416_enforce_rfc9110_and_no_store_on_error() {
     }
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }
 
 #[tokio::test]
-async fn unrendered_index_template_proxies_to_upstream() {
-    let (upstream, server) = dummy_upstream().await;
+async fn unrendered_index_template_returns_not_found_without_native_routes() {
     let root = temp_static_dir("index-template");
     let index_file = root.join("index.html");
     std::fs::write(
@@ -806,11 +809,269 @@ async fn unrendered_index_template_proxies_to_upstream() {
     )
     .unwrap();
 
-    let address = start_host(upstream, root.clone(), index_file).await;
+    let address = start_host(root.clone(), index_file).await;
     let reply = send(address, "GET", "/").await;
-    assert_eq!(reply.status, 201);
-    assert_eq!(reply.body.as_slice(), b"upstream");
+    assert_eq!(reply.status, 404);
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
+}
+
+/// The strong-validator cache must serve repeat conditional requests without
+/// changing semantics: unchanged bytes keep the same ETag (304), and a
+/// same-size rewrite with a newer mtime invalidates to the new ETag (200).
+/// Range requests after the validator is cached stream the exact slice.
+#[tokio::test]
+async fn validator_cache_revalidates_and_invalidates_on_mtime_change() {
+    let root = temp_static_dir("validator-cache");
+    std::fs::create_dir_all(root.join("vite/assets")).unwrap();
+    let index_file = root.join("index.html");
+    std::fs::write(&index_file, b"<!doctype html><title>x</title>").unwrap();
+    let asset = root.join("vite/assets/main-cachetest.js");
+    // 4 KiB payload so the streaming body crosses chunk boundaries.
+    let payload_v1 = vec![b'a'; 4096];
+    std::fs::write(&asset, &payload_v1).unwrap();
+
+    let address = start_host(root.clone(), index_file).await;
+    let path = "/static/vite/assets/main-cachetest.js";
+
+    let first = send(address, "GET", path).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(first.body, payload_v1);
+    let etag_v1 = first.headers.get("etag").expect("etag").clone();
+
+    // Repeat conditional request: same identity, still 304.
+    let second = send_with_headers(address, "GET", path, &[("If-None-Match", &etag_v1)]).await;
+    assert_eq!(second.status, 304);
+    assert!(second.body.is_empty());
+
+    // Range after caching: exact streamed slice.
+    let ranged = send_with_headers(address, "GET", path, &[("Range", "bytes=10-19")]).await;
+    assert_eq!(ranged.status, 206);
+    assert_eq!(ranged.body, vec![b'a'; 10]);
+    assert_eq!(
+        ranged.headers.get("content-range").map(String::as_str),
+        Some("bytes 10-19/4096")
+    );
+
+    // Same-size rewrite with a strictly newer mtime: validator must change.
+    let payload_v2 = vec![b'b'; 4096];
+    std::fs::write(&asset, &payload_v2).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::open(&asset)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+
+    let stale = send_with_headers(address, "GET", path, &[("If-None-Match", &etag_v1)]).await;
+    assert_eq!(stale.status, 200);
+    assert_eq!(stale.body, payload_v2);
+    let etag_v2 = stale.headers.get("etag").expect("etag").clone();
+    assert_ne!(etag_v1, etag_v2);
+
+    let fresh = send_with_headers(address, "GET", path, &[("If-None-Match", &etag_v2)]).await;
+    assert_eq!(fresh.status, 304);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn gzip_negotiation_caches_compressed_assets_preserves_range_and_skips_fonts() {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+
+    let root = temp_static_dir("gzip");
+    std::fs::create_dir_all(root.join("vite/assets")).unwrap();
+    std::fs::create_dir_all(root.join("fonts")).unwrap();
+    let index_file = root.join("index.html");
+    std::fs::write(&index_file, b"<!doctype html><title>x</title>").unwrap();
+
+    let js_payload = "export const tofu = '数据不出本地，交付逐项可溯源';\n".repeat(120);
+    let font_payload = vec![0x5a_u8; 4096];
+    std::fs::write(
+        root.join("vite/assets/app-gztest.js"),
+        js_payload.as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(root.join("fonts/inter.woff2"), &font_payload).unwrap();
+
+    let address = start_host(root.clone(), index_file).await;
+    let js_path = "/static/vite/assets/app-gztest.js";
+
+    // 1. Gzip request compresses JS dramatically, emits Vary + distinct -gz ETag, and decodes identically.
+    let gz = send_with_headers(address, "GET", js_path, &[("Accept-Encoding", "gzip, br")]).await;
+    assert_eq!(gz.status, 200);
+    assert_eq!(
+        gz.headers.get("content-encoding").map(String::as_str),
+        Some("gzip")
+    );
+    assert_eq!(
+        gz.headers.get("vary").map(String::as_str),
+        Some("Accept-Encoding")
+    );
+    assert!(
+        gz.body.len() * 5 < js_payload.len(),
+        "expected >5x gzip compression on JS"
+    );
+    let gz_etag = gz.headers.get("etag").expect("gz etag").clone();
+    assert!(gz_etag.ends_with("-gz\""), "gz_etag={gz_etag}");
+
+    let mut decoded = String::new();
+    GzDecoder::new(&gz.body[..])
+        .read_to_string(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, js_payload);
+
+    // 2. HEAD parity with Accept-Encoding: gzip matches exact compressed Content-Length and -gz ETag.
+    let gz_head = send_with_headers(address, "HEAD", js_path, &[("Accept-Encoding", "gzip")]).await;
+    assert_eq!(gz_head.status, 200);
+    assert!(gz_head.body.is_empty());
+    assert_eq!(
+        gz_head.headers.get("content-encoding").map(String::as_str),
+        Some("gzip")
+    );
+    assert_eq!(
+        gz_head.headers.get("content-length"),
+        gz.headers.get("content-length")
+    );
+    assert_eq!(gz_head.headers.get("etag"), Some(&gz_etag));
+
+    // 3. Conditional 304 matches the -gz ETag immediately.
+    let gz_304 = send_with_headers(
+        address,
+        "GET",
+        js_path,
+        &[("Accept-Encoding", "gzip"), ("If-None-Match", &gz_etag)],
+    )
+    .await;
+    assert_eq!(gz_304.status, 304);
+    assert!(gz_304.body.is_empty());
+
+    // 4. Explicit gzip;q=0 refuses compression and serves raw bytes.
+    let refused =
+        send_with_headers(address, "GET", js_path, &[("Accept-Encoding", "gzip;q=0")]).await;
+    assert_eq!(refused.status, 200);
+    assert!(!refused.headers.contains_key("content-encoding"));
+    assert_eq!(refused.body, js_payload.as_bytes());
+
+    // 5. Range request with Accept-Encoding: gzip always serves exact raw byte slice (206).
+    let ranged = send_with_headers(
+        address,
+        "GET",
+        js_path,
+        &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-15")],
+    )
+    .await;
+    assert_eq!(ranged.status, 206);
+    assert!(!ranged.headers.contains_key("content-encoding"));
+    assert_eq!(ranged.body.as_slice(), &js_payload.as_bytes()[..16]);
+
+    // 6. Already-compressed WOFF2 font is never re-compressed.
+    let font = send_with_headers(
+        address,
+        "GET",
+        "/static/fonts/inter.woff2",
+        &[("Accept-Encoding", "gzip")],
+    )
+    .await;
+    assert_eq!(font.status, 200);
+    assert!(!font.headers.contains_key("content-encoding"));
+    assert_eq!(font.body, font_payload);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn apple_touch_icon_routes_never_404_with_or_without_png_and_repo_robots_exists() {
+    let root = temp_static_dir("apple-touch-icon");
+    std::fs::create_dir_all(root.join("icons")).unwrap();
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-pwa-192";
+    std::fs::write(root.join("icons/pwa-192.png"), png_bytes).unwrap();
+    let address = start_host(root.clone(), root.join("index.html")).await;
+
+    for path in ["/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"] {
+        let reply = send(address, "GET", path).await;
+        assert_eq!(reply.status, 200, "GET {path}");
+        assert_eq!(
+            reply.headers.get("content-type").map(String::as_str),
+            Some("image/png"),
+            "GET {path}"
+        );
+        assert_eq!(reply.body.as_slice(), png_bytes, "GET {path}");
+
+        let head = send(address, "HEAD", path).await;
+        assert_eq!(head.status, 200, "HEAD {path}");
+        assert!(head.body.is_empty(), "HEAD {path}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+
+    // Without pwa-192.png on disk, falls back to embedded SVG instead of 404.
+    let empty_root = temp_static_dir("apple-touch-icon-fallback");
+    let fallback_addr = start_host(empty_root.clone(), empty_root.join("index.html")).await;
+    for path in ["/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"] {
+        let reply = send(fallback_addr, "GET", path).await;
+        assert_eq!(reply.status, 200, "fallback GET {path}");
+        assert_eq!(
+            reply.headers.get("content-type").map(String::as_str),
+            Some("image/svg+xml; charset=utf-8"),
+            "fallback GET {path}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(empty_root);
+
+    // Repository static/robots.txt exists so live deployments serve /robots.txt with 200.
+    let repo_robots = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join("static/robots.txt");
+    assert!(
+        repo_robots.is_file(),
+        "expected static/robots.txt to exist at {}",
+        repo_robots.display()
+    );
+}
+
+#[tokio::test]
+async fn favicon_routes_prefer_static_overrides_then_icons_dir() {
+    let root = temp_static_dir("favicons-icons");
+    std::fs::create_dir_all(root.join("icons")).unwrap();
+    let ico = b"\x00\x00\x01\x00preferred-ico";
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"/>";
+    std::fs::write(root.join("icons/tofu.ico"), ico).unwrap();
+    std::fs::write(root.join("icons/tofu-welcome.svg"), svg).unwrap();
+    let address = start_host(root.clone(), root.join("index.html")).await;
+
+    let served_ico = send(address, "GET", "/favicon.ico").await;
+    assert_eq!(served_ico.status, 200);
+    assert_eq!(
+        served_ico.headers.get("content-type").map(String::as_str),
+        Some("image/x-icon")
+    );
+    assert_eq!(served_ico.body.as_slice(), ico);
+
+    let served_svg = send(address, "GET", "/favicon.svg").await;
+    assert_eq!(served_svg.status, 200);
+    assert_eq!(
+        served_svg.headers.get("content-type").map(String::as_str),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert_eq!(served_svg.body.as_slice(), svg);
+    let _ = std::fs::remove_dir_all(root);
+
+    let override_root = temp_static_dir("favicons-override");
+    std::fs::create_dir_all(override_root.join("icons")).unwrap();
+    let override_ico = b"\x00\x00\x01\x00override-ico";
+    let override_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"/>";
+    std::fs::write(override_root.join("favicon.ico"), override_ico).unwrap();
+    std::fs::write(override_root.join("favicon.svg"), override_svg).unwrap();
+    std::fs::write(override_root.join("icons/tofu.ico"), ico).unwrap();
+    std::fs::write(override_root.join("icons/tofu-welcome.svg"), svg).unwrap();
+    let override_address =
+        start_host(override_root.clone(), override_root.join("index.html")).await;
+
+    let served_override_ico = send(override_address, "GET", "/favicon.ico").await;
+    assert_eq!(served_override_ico.status, 200);
+    assert_eq!(served_override_ico.body.as_slice(), override_ico);
+    let served_override_svg = send(override_address, "GET", "/favicon.svg").await;
+    assert_eq!(served_override_svg.status, 200);
+    assert_eq!(served_override_svg.body.as_slice(), override_svg);
+    let _ = std::fs::remove_dir_all(override_root);
 }

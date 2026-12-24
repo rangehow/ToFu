@@ -3,7 +3,9 @@
  * Dependencies: native UI factories. No path resolution, markup or network IO;
  * only panel-owned published-ID endpoints/actions can initiate delivery.
  */
+import '../styles/application/18-artifact-file-card.css';
 import type { ArtifactPreviewLink, ArtifactPreviewPage, ArtifactPreviewPages } from '../api/endpoint-registry/artifacts';
+import { formatBytes } from '../core/format';
 import { createButton, createDialog, createDisclosureSummary } from '../ui';
 
 const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
@@ -17,17 +19,12 @@ export interface ArtifactPagePreviewPorts {
 export interface ArtifactDeliveryPorts {
   text?(key: string, fallback: string): string;
   download(): void;
+  share?(): void;
   preview?: ArtifactPagePreviewPorts;
 }
 
 function formatSize(bytes: unknown): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB'];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
-  return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+  return formatBytes(bytes, { roundAbove: 10, fallback: '' });
 }
 
 function extensionOf(filename: string): string {
@@ -69,7 +66,20 @@ export function renderPublishedFile(host: HTMLElement, value: unknown, ports: Ar
   const download = createButton({ label: text('delivery.download', 'Download original'), variant: 'primary', wrap: true,
     onClick: ports.download }, doc);
   download.classList.add('artifact-file-card-download');
-  head.append(badge, identity, download);
+  if (ports.share) {
+    const shareBtn = createButton({
+      label: text('publicShare.btnLabel', 'Share Public Link'),
+      title: text('publicShare.btnTitle', 'Publish public share link (network/public_page)'),
+      variant: 'secondary',
+      wrap: true,
+      onClick: ports.share,
+    }, doc);
+    shareBtn.classList.add('artifact-file-card-share');
+    shareBtn.dataset.artifactAction = 'public-share';
+    head.append(badge, identity, shareBtn, download);
+  } else {
+    head.append(badge, identity, download);
+  }
 
   const note = doc.createElement('p');
   note.className = 'artifact-file-card-note';

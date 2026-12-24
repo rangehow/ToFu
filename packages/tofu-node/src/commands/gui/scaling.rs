@@ -1,5 +1,5 @@
 //! Screenshot downscaling and coordinate remapping: the port of
-//! `lib/desktop_agent/_scaling.py`.
+//! `packages/tofu-node/src`.
 //!
 //! Vision models ground clicks best on an XGA-sized image (Anthropic Computer
 //! Use guidance), so the screenshot is shrunk to fit 1024x768 and the model's

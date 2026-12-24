@@ -144,3 +144,78 @@ pub fn verify_asset_refs(html: &str, scene_dir: &str) -> Vec<String> {
     }
     findings
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-media-assets-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn ext_of_and_verify_asset_refs_enforce_allowlist_and_scene_dir_confinement() {
+        assert_eq!(ext_of("hero.PNG").unwrap(), ".png");
+        assert_eq!(ext_of("woff2").unwrap(), ".woff2");
+
+        let no_ext = ext_of("   ").unwrap_err();
+        assert_eq!(no_ext.error_type, "AssetError");
+        assert_eq!(no_ext.message, "refusing an asset with no extension");
+
+        let bad_ext = ext_of("payload.sh").unwrap_err();
+        assert_eq!(bad_ext.error_type, "AssetError");
+        assert!(bad_ext
+            .message
+            .contains("refusing asset with extension '.sh'"));
+
+        let dir = temp_dir("refs");
+        std::fs::create_dir_all(dir.join("assets")).expect("assets");
+        std::fs::write(dir.join("assets/ok.png"), b"png").expect("ok");
+
+        let html = r#"
+            <img src="https://example.com/remote.png"/>
+            <img src="data:image/png;base64,AA=="/>
+            <img src="assets/ok.png?v=1"/>
+            <img src="/etc/passwd"/>
+            <img src="../escape.png"/>
+            <div style="background:url('assets/missing.webp')"></div>
+        "#;
+        let refs = extract_local_refs(html);
+        assert_eq!(
+            refs,
+            vec![
+                "assets/ok.png?v=1",
+                "/etc/passwd",
+                "../escape.png",
+                "assets/missing.webp"
+            ]
+        );
+
+        let findings = verify_asset_refs(html, dir.to_str().unwrap());
+        assert_eq!(findings.len(), 3);
+        assert!(findings[0].contains("ABSOLUTE path"), "{}", findings[0]);
+        assert!(
+            findings[1].contains("escapes the project root"),
+            "{}",
+            findings[1]
+        );
+        assert!(
+            findings[2].contains("does not exist in the scene directory"),
+            "{}",
+            findings[2]
+        );
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}

@@ -1,11 +1,12 @@
-//! Auth mode and open-mode peer policy, ported from `lib/auth_mode.py` and
-//! `routes/api_v1/auth.py`.
+//! Auth mode and open-mode peer policy, ported from `packages/tofu-front-rs/host/src/auth_mode.rs` and
+//! `packages/tofu-front-rs/host/src/routes`.
 //!
 //! The gate must follow the running application's mode, not a host-local
 //! default: `open` synthesizes a local-admin principal for loopback peers,
 //! `private`/`multi-user` require a credential, and cross-site unsafe requests
 //! never receive the open-mode grant.
 
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use http::HeaderMap;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
@@ -18,7 +19,7 @@ pub enum AuthMode {
     MultiUser,
 }
 
-/// Resolved auth-mode state, matching `lib/auth_mode.py:AuthModeState`.
+/// Resolved auth-mode state, matching `packages/tofu-front-rs/host/src/auth_mode.rs`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuthModeState {
     pub mode: AuthMode,
@@ -52,7 +53,7 @@ impl AuthMode {
         Self::current_state().mode
     }
 
-    /// Resolve the full auth-mode state (`lib/auth_mode.py:_resolve`).
+    /// Resolve the full auth-mode state (`packages/tofu-front-rs/host/src/auth_mode.rs`).
     pub fn current_state() -> AuthModeState {
         if let Ok(value) = std::env::var("TOFU_AUTH_MODE") {
             if let Some(mode) = Self::parse(&value) {
@@ -81,8 +82,12 @@ impl AuthMode {
 }
 
 fn read_file_state() -> Option<AuthModeState> {
-    let path = auth_config_path();
-    let text = std::fs::read_to_string(path).ok()?;
+    read_file_state_from_path(&auth_config_path())
+}
+
+fn read_file_state_from_path(path: &std::path::Path) -> Option<AuthModeState> {
+    let text =
+        read_regular_nofollow_to_string_bounded(path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()?;
     let document: Value = serde_json::from_str(&text).ok()?;
     let obj = document.as_object()?;
     let mode = obj
@@ -115,12 +120,16 @@ fn dir_is_populated(path: &std::path::Path) -> bool {
         .is_some()
 }
 
-/// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/runtime/runtime_paths.py:data_root`.
-pub(crate) fn data_dir() -> PathBuf {
+/// Mirror `runtime_path_policy:resolve_runtime_base` + `packages/tofu-runtime/src`.
+/// The one runtime data root: `TOFU_DATA_DIR`, then the populated in-tree
+/// `data/`, then the platform per-user root (`%LOCALAPPDATA%\Tofu\data` on
+/// Windows, `$XDG_DATA_HOME/Tofu/data` on Unix). Shared with the composition
+/// binary so the instance lock, auth-mode document and storage connection agree.
+pub fn data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_DATA_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
+            let path = tofu_manager::win32::normalize_path(PathBuf::from(trimmed));
             return if path.file_name().is_some_and(|name| name == "data") {
                 path
             } else {
@@ -136,6 +145,28 @@ pub(crate) fn data_dir() -> PathBuf {
     if layout == "intree" || (layout != "xdg" && dir_is_populated(&intree)) {
         return intree;
     }
+    per_user_data_dir_for(cfg!(windows))
+}
+
+fn per_user_data_dir_for(is_windows: bool) -> PathBuf {
+    if is_windows {
+        let base = std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("TofuLocalAppData"));
+        return tofu_manager::win32::normalize_path(base)
+            .join("Tofu")
+            .join("data");
+    }
     let xdg_base = std::env::var("XDG_DATA_HOME")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -147,25 +178,18 @@ pub(crate) fn data_dir() -> PathBuf {
     xdg_base.join("Tofu").join("data")
 }
 
-/// Mirror `lib/config_dir.py:CONFIG_DIR`.
+/// Mirror `packages/tofu-core-utils/src`.
 pub(crate) fn config_dir() -> PathBuf {
     data_dir().join("config")
 }
 
-/// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/config_dir.py:CONFIG_DIR`.
+/// Mirror `runtime_path_policy:resolve_runtime_base` + `packages/tofu-core-utils/src`.
 pub(crate) fn auth_config_path() -> PathBuf {
     config_dir().join("auth.json")
 }
 
 pub fn open_mode_allows_remote() -> bool {
-    std::env::var("TOFU_OPEN_MODE_ALLOW_REMOTE")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    tofu_bytes_util::env_truthy("TOFU_OPEN_MODE_ALLOW_REMOTE")
 }
 
 pub fn address_is_loopback(peer: SocketAddr) -> bool {
@@ -173,15 +197,7 @@ pub fn address_is_loopback(peer: SocketAddr) -> bool {
 }
 
 pub fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(value) => value.is_loopback(),
-        IpAddr::V6(value) => {
-            value.is_loopback()
-                || value
-                    .to_ipv4_mapped()
-                    .is_some_and(|mapped| mapped.is_loopback())
-        }
-    }
+    tofu_contracts::net::is_loopback_or_mapped(ip)
 }
 
 const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
@@ -238,7 +254,11 @@ mod tests {
         assert_eq!(AuthMode::parse("unknown"), None);
         assert!(is_loopback_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(is_loopback_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_ip("::ffff:127.255.255.254".parse().unwrap()));
         assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))));
+        assert!(!is_loopback_ip("::ffff:1.1.1.1".parse().unwrap()));
+        assert!(!is_loopback_ip("::ffff:10.0.0.1".parse().unwrap()));
     }
 
     #[test]
@@ -259,5 +279,91 @@ mod tests {
             HeaderValue::from_static("http://example.test"),
         );
         assert!(!browser_request_is_cross_site(&headers, "example.test"));
+    }
+
+    #[test]
+    fn read_file_state_rejects_symlink_and_oversized_and_preserves_normal() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_file_state_from_path(&tmp.path().join("missing.json")),
+            None
+        );
+
+        let normal = tmp.path().join("auth.json");
+        std::fs::write(
+            &normal,
+            r#"{"mode":"private","since":42.5,"set_by":"owner"}"#,
+        )
+        .unwrap();
+        let loaded = read_file_state_from_path(&normal).expect("regular auth.json loads");
+        assert_eq!(loaded.mode, AuthMode::Private);
+        assert_eq!(loaded.source, "file");
+        assert_eq!(loaded.set_by, "owner");
+
+        let oversized = tmp.path().join("oversized.json");
+        let prefix = r#"{"mode":"private","pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&oversized, format!("{prefix}{pad}{suffix}")).unwrap();
+        assert_eq!(
+            read_file_state_from_path(&oversized),
+            None,
+            "oversized auth.json must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("auth-link.json");
+            std::os::unix::fs::symlink(&normal, &link).unwrap();
+            assert_eq!(
+                read_file_state_from_path(&link),
+                None,
+                "symlinked auth.json must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_per_user_data_dir_resolves_to_tofu_data_leaf() {
+        let dir = per_user_data_dir_for(true);
+        assert_eq!(dir.file_name().and_then(|v| v.to_str()), Some("data"));
+        assert_eq!(
+            dir.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|v| v.to_str()),
+            Some("Tofu")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_state_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("auth.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_file_state_from_path(&fifo_bg).is_none());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(is_none) => assert!(is_none, "FIFO auth.json must be rejected"),
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                panic!("read_file_state_from_path blocked on FIFO");
+            }
+        }
     }
 }

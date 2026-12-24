@@ -7,6 +7,141 @@ worker, queue, durability mode or configurable resource cap is introduced.
 Online generation handover uses an explicit version-3 CONTROL descriptor;
 WAL framing and transaction codecs remain unchanged.
 
+## Embedded checkpoints
+
+An embedded writer that drains the overlay and calls the raw
+`Engine::checkpoint()` pays twice for carried tree pages. It publishes them
+in an independent block store and again in immutable transaction history.
+Opening a store without a checkpoint instead has to replay its active WAL.
+
+`EntityDatabase::checkpoint()` drains the overlay under exclusive ownership,
+then uses the rotation encoder and installer. It returns the covered sequence.
+With no new committed suffix and no overlay work it returns the current
+checkpoint without filesystem work. A live rotation, packer, publication or
+drain owner makes the call return `WouldBlock` before draining. Existing
+reader pins survive publication. Closing a handle retains its usual behavior.
+
+Each segment index witnesses the exact carried bytes through the transaction
+decoder. Pending blocks outside that coverage and recovery sync marks still
+require materialization. The raw engine entry point retains its independent
+store guarantee. The embedded path groups loose source, index and routing
+files under the existing checkpoint materialization budget. A single
+manifest page can join the final batch. Multi-page manifests retain
+child-before-parent publication.
+
+On a VFS that supports concurrent publication, creating the empty successor
+overlaps the last batch. Both operations finish before CONTROL can switch
+generations. An existing successor must be empty and is synced again.
+Directory barriers cover existing names inherited after failed publication.
+If a process died after writing a complete CONTROL slot and the predecessor
+still exists, recovery confirms an uncertain rotation with a file barrier
+before admitting writes. Otherwise a later power loss could select the
+predecessor after new commits reached the successor.
+
+### Publishing the previous WAL deletion with the successor
+
+After reopen, the retirement slot names the generation before the active
+WAL. A missing file can mean a process died between unlink and directory
+sync. Previously this path synced the database directory immediately, then
+synced it again when the empty successor was ready.
+
+For an unsealed manual rotation without a retirement worker, preparation
+unlinks the exact predecessor before taking the committed prefix. It keeps
+the slot occupied even when the name was already missing. Successful
+publication of the immutable files and the empty successor proves that
+the same directory was synced after the unlink. The installer checks the
+successor generation and path before releasing the slot and publishing
+CONTROL. A failed publication leaves the slot available for a retry on
+reopen. Both a newly created successor and an existing empty one require
+the file and directory barriers.
+
+Skipping the barrier on a missing name alone would rely on volatile
+filesystem state. Sealed installations keep their existing active WAL,
+so they still drain independently. Retirement workers retain their own
+barriers. The just-checkpointed WAL can be removed only after durable
+CONTROL publication and still requires a separate directory sync.
+
+[Rotation fault tests](../packages/tofu-db/src/engine_tests.rs) exercise
+both present and already unlinked predecessors on a simulated crash image.
+[Process tests](../packages/tofu-db/tests/checkpoint_process.rs) interrupt
+a second checkpoint after block rename, before the successor directory
+barrier and on both sides of WAL removal.
+
+### Verification
+
+[Checkpoint tests](../packages/tofu-db/src/entity_checkpoint_tests.rs)
+exercise the durable image after injected errors and short writes, a live
+reopen and retry followed by power loss, process death after a later commit,
+both durability modes, history compaction and incremental restore. The
+[comparison procedure](STORAGE_PERFORMANCE_CHARTER.md#embedded-binary-keys)
+counts drain, checkpoint, reopen, reads, scan, close and retained bytes.
+
+## Indexing fresh history and merging routing pages
+
+Problem. Rotation used to parse newly encoded segments again, including a
+second transaction-chain check. A collision in the routing directory then
+forced each intermediate run to disk before the next pairwise merge read it.
+An append carrying through three occupied levels could write four runs.
+
+Decision. The segment encoder checks sequence continuity and each record hash
+as it copies the exact logged envelopes. It passes the corresponding immutable
+source slice to the indexer, which runs the canonical envelope parser, checks
+each carried block hash and reconciles offsets with the segment length.
+The prepared block binds its ID to the same immutable bytes used by the
+publication workers. A previously staged segment still passes the complete
+history decoder. Existing loose files still pass the content comparison and
+all publication barriers before CONTROL can name them.
+
+Routing now feeds sorted incoming locations and the consecutive occupied
+levels into the same streaming merge as bulk retention. It reads one page
+per input run at a time. Retired sources are skipped before resolving ties.
+The incoming location wins, then the lowest retained level. Two runs whose
+sizes fit level L fit level L+1 together. Removing duplicates or retired
+locations only shrinks the result, so the binary carry through those levels
+can be determined before writing any pages. Oversized runs from other
+producers retain the size-dependent carry after the first such level.
+The final pages share the caller's existing batch.
+
+Alternatives considered. Deriving the index from the projected in-memory
+transaction would lose carried offsets. Keeping all intermediate routing
+pages in memory would grow with retained history. The cascading append test
+compares the output with a pairwise merge and measures file publications.
+The checkpoint tests compare stored indexes with a full rebuild after
+publishing fresh history.
+
+## Publishing a checkpoint with a lagging CONTROL slot
+
+Problem. Deferred commits can leave the selected slot behind the in-memory
+head. Publishing that head separately before installing a checkpoint required
+two sequential CONTROL barriers, even with all durable witnesses available.
+
+Decision. The installer supplies the exact WAL-covered tip to
+`ControlFile::publish_checkpoint`. It must match the selected generation,
+authority, WAL ownership, old checkpoint and both physical catalogs. Only the
+logical sequence, hash and authority root can advance. The new slot preserves
+that tip and must pass the existing complete-prefix rotation or exact sealed
+predecessor completion checks. An idle or unrelated catalog publication cannot
+use this transition. The fallback slot cache retains the actual older slot.
+Until the final slot reaches stable storage, recovery still has its WALs.
+The WAL barrier, publication failure fence and subsequent retirement barrier
+are unchanged. Ordinary callers of `ControlFile::publish` still cannot combine
+a head advance and rotation.
+
+For a sealed predecessor the terminal hash and sequence cannot change. The
+driver, graceful stop and recovery therefore batch immutable history files
+under the existing materialization budget and finish the manifest before
+reserving CONTROL. The rotation GC window covers these writes through a
+deferred retry. Successor commits remain independent. Installation takes a
+WAL cover of the captured successor head, writes one slot, then reconciles
+newer commits. The published manifest moves into the active catalog without
+cloning its segment list under authority.
+
+Alternatives considered. Publishing CONTROL before finishing the immutable
+files could select an incomplete image after a crash. Requiring another
+control slot solely to describe the already synchronized WAL adds a serial
+write. The deterministic fault matrix includes the immutable file writes,
+renames and the final slot, plus successor recovery after a torn write.
+
 ## Problem
 
 The old driver encoded the covered prefix outside authority, then encoded and
@@ -133,6 +268,15 @@ verifies all 65 MiB plus a partial final region after reopen. Four actual
 SIGKILL scenarios cover prefix encoding, CONTROL publication, barrier-covered
 Normal mode and Strict grouped commits; each recovers all 41 acknowledged
 records, including a successor larger than the former quota.
+
+The prefix-fsync SIGKILL test runs its child with the serial Rust test
+harness. Its first event begins on a fresh line because the harness can
+leave the test name on stdout without a line ending. The parent still
+requires both exact events in order before killing and reaping the child.
+The background-drain test checks the initial backlog while holding the
+writer lock, observes progress during the blocked scope round, then joins
+the driver before taking over the remainder. Inspecting the initial queue
+after unlocking would race a successful drain.
 
 Application workload observations use source-attested baseline `d141cd66f` and
 candidate `091a9d115`, the production application adapter, Strict durability,
@@ -324,9 +468,9 @@ benchmarks determine product performance; sampled runs explain placement.
 | `rotation_install_wait` | Each catch-up/install authority acquisition |
 | `rotation_window_capture` | Byte accounting and immutable ownership capture under authority |
 | `rotation_window_encode` | Legacy/manual window persistence under authority |
-| `rotation_install_dirty_control` | Flush the original generation's dirty CONTROL |
+| `rotation_install_dirty_control` | Historical counter retained for compatibility. The checkpoint now publishes the covered tip in its final slot. |
 | `rotation_install_window` | Remaining legacy/offline window persistence under authority |
-| `rotation_install_manifest` | History manifest creation |
+| `rotation_install_manifest` | History manifest creation and final batch, inside prefix preparation for a sealed predecessor |
 | `rotation_install_wal` | Legacy complete-prefix successor initialization/open |
 | `rotation_install_control` | Structural CONTROL publication |
 | `rotation_install_release` | State/catalog handoff, pending release, retirement and wake |

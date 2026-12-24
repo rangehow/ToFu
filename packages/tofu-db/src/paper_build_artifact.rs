@@ -434,21 +434,6 @@ fn metadata(
         .transpose()
 }
 
-/// Reserved bytes the live budget accounts for one retained artifact, derived
-/// from the stored receipt exactly as `prepare` accounted it. The migration
-/// adapter cross-validates every restored reservation against this value.
-pub(crate) fn migration_reserved_bytes(
-    db: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-    key: &str,
-) -> io::Result<Option<u64>> {
-    let Some(meta) = metadata(db, tx, key)? else {
-        return Ok(None);
-    };
-    let reserved =
-        receipt::validate(&meta.receipt).map_err(|_| corrupt("invalid stored artifact receipt"))?;
-    Ok(Some(reserved as u64))
-}
 fn upload(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -532,8 +517,16 @@ pub(crate) fn usage(
     match raw {
         None => Ok((0, 0)),
         Some(raw) if raw.len() == 16 => {
-            let count = u64::from_be_bytes(raw[..8].try_into().unwrap());
-            let bytes = u64::from_be_bytes(raw[8..].try_into().unwrap());
+            let count = u64::from_be_bytes(
+                raw[..8]
+                    .try_into()
+                    .map_err(|_| corrupt("invalid artifact budget ledger"))?,
+            );
+            let bytes = u64::from_be_bytes(
+                raw[8..]
+                    .try_into()
+                    .map_err(|_| corrupt("invalid artifact budget ledger"))?,
+            );
             Ok((count, bytes))
         }
         _ => Err(corrupt("invalid artifact budget ledger")),

@@ -123,6 +123,7 @@ pub struct AdmittedRequest<'request> {
 /// Queue-owned admission receipt. Private fields prevent mutation of the
 /// validated request or operation metadata while an execution carrier is free.
 /// Construction uses the same default-deny boundary as synchronous dispatch.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct OwnedAdmittedRequest {
     request: Request,
@@ -135,10 +136,8 @@ pub(crate) struct OwnedAdmittedRequest {
     remaining_millis: u64,
 }
 
+#[cfg(test)]
 impl OwnedAdmittedRequest {
-    pub(crate) fn into_request(self) -> Request {
-        self.request
-    }
     pub(crate) fn as_borrowed(&self) -> AdmittedRequest<'_> {
         AdmittedRequest {
             request: &self.request,
@@ -173,6 +172,7 @@ pub(crate) fn admit_owned_request(
     .map_err(|refused| refused.0)
 }
 
+#[cfg(test)]
 pub(crate) fn admit_owned_request_preserving_request(
     request: Request,
     negotiated: NegotiatedProtocol,
@@ -212,52 +212,6 @@ pub(crate) fn admit_owned_request_preserving_request(
 pub struct AuthenticatedScope {
     pub owner_id: u64,
     pub tenant_id: Option<u64>,
-}
-
-/// Zero-allocation admission check for borrowed single-frame queries (cache hits
-/// and non-blocking inline published reads). Mirrors `admit_request` exactly.
-pub(crate) fn admit_borrowed_query<'a>(
-    owner_id: u64,
-    tenant_id: Option<u64>,
-    schema_id: u32,
-    operation: &'a str,
-    payload_len: usize,
-    deadline_unix_ms: u64,
-    negotiated: NegotiatedProtocol,
-    authenticated_scope: AuthenticatedScope,
-    now_unix_ms: u64,
-) -> Option<(AdmittedOperation<'a>, u64)> {
-    if operation.is_empty()
-        || operation.len() > crate::protocol::MAX_OPERATION_BYTES
-        || payload_len > crate::protocol::MAX_PAYLOAD_BYTES
-    {
-        return None;
-    }
-    if negotiated.protocol_version != PROTOCOL_VERSION
-        || schema_id != negotiated.schema_id
-        || schema_id != STORAGE_SCHEMA_VERSION
-        || owner_id != authenticated_scope.owner_id
-        || tenant_id != authenticated_scope.tenant_id
-    {
-        return None;
-    }
-    let mut remaining_millis = deadline_unix_ms
-        .checked_sub(now_unix_ms)
-        .filter(|remaining| *remaining > 0)?;
-    let admitted_op = match storage_operation(operation) {
-        Some(metadata) => AdmittedOperation::catalog(metadata),
-        None if is_plugin_row_operation(operation) => {
-            AdmittedOperation::synthetic_plugin(operation, false)
-        }
-        None => return None,
-    };
-    if admitted_op.kind != StorageOperationKind::Query {
-        return None;
-    }
-    if let Some(timeout_millis) = admitted_op.transaction_timeout_millis {
-        remaining_millis = remaining_millis.min(timeout_millis);
-    }
-    Some((admitted_op, remaining_millis))
 }
 
 pub fn admit_request<'request>(
@@ -381,7 +335,8 @@ pub(crate) fn admit_streamed_request<'request>(
 mod tests {
     use super::*;
     use crate::generated_storage_operations::{
-        StorageOperationKind, STORAGE_OPERATIONS, STORAGE_OPERATION_COUNT,
+        StorageOperationKind, STORAGE_OPERATIONS, STORAGE_OPERATIONS_SHA256,
+        STORAGE_OPERATION_COUNT,
     };
 
     fn request(operation: &str, command_id: Option<&str>) -> Request {
@@ -413,6 +368,9 @@ mod tests {
 
     #[test]
     fn generated_catalog_is_sorted_complete_and_classified() {
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeMap;
+
         assert_eq!(STORAGE_OPERATIONS.len(), STORAGE_OPERATION_COUNT);
         assert!(STORAGE_OPERATIONS
             .windows(2)
@@ -423,6 +381,23 @@ mod tests {
         .unwrap();
         let operations = catalog["operations"].as_array().unwrap();
         assert_eq!(operations.len(), STORAGE_OPERATION_COUNT);
+        let canonical: Vec<BTreeMap<&str, &serde_json::Value>> = operations
+            .iter()
+            .map(|operation| {
+                operation
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value))
+                    .collect()
+            })
+            .collect();
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&canonical).unwrap())
+        );
+        assert_eq!(catalog["operationsSha256"], digest);
+        assert_eq!(STORAGE_OPERATIONS_SHA256, digest);
         for (actual, expected) in STORAGE_OPERATIONS.iter().zip(operations) {
             assert_eq!(actual.name, expected["name"].as_str().unwrap());
             assert_eq!(actual.domain, expected["domain"].as_str().unwrap());
@@ -436,6 +411,12 @@ mod tests {
                 actual.receipt_required,
                 expected["receiptRequired"].as_bool().unwrap(),
                 "{}",
+                actual.name
+            );
+            assert_eq!(
+                actual.receipt_when_true,
+                expected["receiptWhenTrue"].as_str(),
+                "{} conditional receipt",
                 actual.name
             );
         }
@@ -615,6 +596,15 @@ mod tests {
         assert!(matches!(
             admit_owned_request(
                 request("unknown.operation", None),
+                negotiated(),
+                authenticated_scope(),
+                100_000
+            ),
+            Err(AdmissionError::UnknownOperation)
+        ));
+        assert!(matches!(
+            admit_owned_request(
+                request("tofusql.query", None),
                 negotiated(),
                 authenticated_scope(),
                 100_000

@@ -2,11 +2,10 @@
  * its manifest. Entry: publishViteGeneration. Dependencies: explicit graph
  * validator, budget and browser checks, filesystem; no retention decisions.
  */
-import { copyFile, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 async function atomicCopy(source, destination) {
-  await mkdir(dirname(destination), { recursive: true });
   try {
     await open(destination, 'r').then(handle => handle.close());
     return;
@@ -30,14 +29,16 @@ export async function publishViteGeneration({
   const assets = await validator.validateCandidate(manifest, artifactDir);
   await checkBudget(manifest, artifactDir);
   await checkBoot(artifactDir);
-  for (const asset of assets) {
-    await atomicCopy(join(artifactDir, asset), join(liveDir, asset));
-  }
+  const dirs = new Set([...assets].map(asset => dirname(join(liveDir, asset))));
+  await Promise.all([...dirs].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([...assets].map(asset => atomicCopy(join(artifactDir, asset), join(liveDir, asset))));
   if (previousManifest) {
     await publishManifest(join(liveDir, 'previous-manifest.json'), previousManifest);
-  } else {
-    await rm(join(liveDir, 'previous-manifest.json'), { force: true });
   }
+  // A null previousManifest means the previous graph could not be read
+  // (e.g. one pruned asset failed whole-graph validation). Deleting the
+  // fallback here would destroy the only serving fallback exactly when
+  // the new primary might be unloadable, so leave it untouched.
   // Every referenced byte is present before the atomic serving commit.
   await publishManifest(join(liveDir, 'manifest.json'), manifest);
   return assets;

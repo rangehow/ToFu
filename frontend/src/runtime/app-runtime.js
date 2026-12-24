@@ -1,78 +1,36 @@
 // @ts-check
 
-// Temporary selection/composer port; remove with retained popup composition.
-import { createSelectionPopup, renderReplyQuotePreviews } from '../selection-popup';
-import { createSelectionBranch } from '../selection-branch';
-
-
-import { renderRichResponse, disposeRichResponse } from '../rich-response/renderer';
-
 // Temporary toolbar seam; delete with retained model action composition.
-import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker';
+import { projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker/catalog';
+import { createLazyModelPicker } from '../application-shell/model-picker/lazy';
 
 // Temporary boot seam; remove when retained application initialization migrates.
 import { installApplicationInteractions, installViewportHeightGuard } from '../application-shell/interactions';
 
-// Temporary receipt ports; remove with retained tool dispatch.
-import { renderChecklistCard } from '../conversation/ui/checklist-card';
-import { renderTimerCard } from '../conversation/ui/timer-card';
-// Context rail bridge (info-rail.js); remove when the Surface port takes the rail host directly.
-import {
-  renderTurnContextRailHtml,
-  renderTurnContextRootBranchHtml,
-  renderTurnContextChecklistRowHtml,
-} from '../conversation/ui/turn-context-rail';
-import { refreshTimerCountdowns, toggleTimerWatcher, toggleTimerInstruction, toggleTimerPoll } from '../conversation/ui/timer-card/interactions';
-
-// Temporary multimedia receipt port; remove with retained tool dispatch.
-import { renderProjectReceipt } from '../conversation/ui/project-receipt';
-import { renderMotionCard } from '../conversation/ui/motion-card';
-import { createWorkUnitTracker } from '../conversation/ui/work-unit/tracker';
+// Lazy-loaded receipt/card presenters (zero first-paint cost until such a tool round renders).
+const loadWorkUnitTrackerModule = () => loadLazyFeature(
+  'workUnitTracker', () => import('../conversation/ui/work-unit/tracker'));
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
-import { observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
-
-import { inspectorReference } from '../features/inspector-evidence';
-
-import { isContextInjectionNote, contextNoteDisplayKind, sameContextNoteScope } from '../conversation/presentation/context-note-grouping';
-import { contextNoteFacet, contextNoteTextRuns } from '../conversation/presentation/context-note-presentation';
+import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
 
 // Temporary lexical port; remove with the retained finish-info renderer.
 import { normalizeTokenUsage } from '../token-usage';
-import { createPaperPreviewChanges } from '../features/paper/preview-changes';
 import { featureRegistry } from '../feature-registry';
 /* Generated once during the classic-to-ESM migration. Vite owns this module. */
-import { _applyI18n, _i18nLang, _onLanguageChange, setLanguage, t } from '../i18n';
-import { iconHtml, statusDotIconHtml, welcomePillsHtml } from '../icons';
+import { _applyI18n, _i18nLang, _onLanguageChange, clearFailedI18nDomains, setLanguage, t } from '../i18n';
+import { iconHtml, statusDotIconHtml } from '../icons';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
 import { createDialogServices } from '../lazy-dialog-controller';
-import { recoverFeatureLoad } from '../core/feature-load-recovery';
-import { createComposerOptionsSheet } from '../composer-options-sheet';
-
-// Temporary lexical bridge; remove when the sidebar presentation migrates to TypeScript.
-import { createBackgroundActivityController } from '../background-activity-controller';
-
-import { createAgentSidebarDock, backgroundAgentContextHost } from '../agent-sidebar-dock';
-
-import { agentDockProjection } from '../agent-sidebar-dock-projection';
-import { coordinatorWorkerStatus } from '../features/coordinator-worker-status';
-
-import { swarmMessagesProjection } from '../conversation/presentation/swarm-messages-projection';
-import { createBackgroundActivityEvidenceObserver } from '../conversation/presentation/background-command-completion';
+import { offerFeatureLoadRecovery } from '../core/feature-load-recovery';
 import { createSidebarSearchController } from '../sidebar-search-controller';
 import { createBackendAvailabilityMonitor } from '../backend-availability-monitor';
 import { createNetworkIndicator } from '../network-indicator';
 import { createAvailabilityHealthProbeCoordinator } from '../availability-health-probe';
 import { createFeatureFlagsLoader } from '../core/feature-flags-loader';
 import { createModelPickerStartup } from '../features/model-catalog/model-picker-startup';
-// Temporary voice boot/action ports; remove with retained application composition.
-import { initVoiceInput, toggleVoiceInput, destroyVoiceInput } from '../features/voice-input';
-import { audioCapabilities } from '../features/voice/audio-capabilities';
-import { createImageViewerActionsController } from '../image-viewer-actions';
-
-import { showAttachmentPreview, closeAttachmentPreview } from '../attachment-preview-lifecycle';
-import { installMarkdownPolicy } from '../markdown-policy';
 import { createMarkdownRenderer } from '../markdown';
 import { createStorageAvailabilityMonitor } from '../storage-availability-monitor';
+import { installRestartBundleReload } from '../features/settings/restart-bundle-reload';
 import {
   createErrorEnvelopePresentation,
   distillFallbackDetail,
@@ -84,6 +42,7 @@ import {
 } from '../api/errors';
 import { apiTransport as requiredApiTransport } from '../api/transport';
 import { createEndpointRegistry } from '../api/endpoint-registry/index';
+import { startWorkspaceBootstrap } from '../core/bootstrap-hydration';
 import {
   CONVERSATION_SYNC_STREAM_POLICY,
   conversationSyncApi,
@@ -102,7 +61,6 @@ import {
 import {
   createLazyConversationMetadataCache,
 } from '../core/conversation-metadata-cache-lazy';
-import { createCompactionHistoryState } from '../core/compaction-history-state';
 import { HTTP_RESULT } from '../core/http-result';
 import { createCurrentUserIdentityController } from '../core/current-user';
 import { createConversationCatalogAvailability } from '../conversation/application/conversation-catalog-availability';
@@ -119,27 +77,19 @@ import {
   createModelBrandResolver,
   detectModelBrand,
 } from '../core/model-brand-detection';
-import { brandIconHtml } from '../core/model-brand-icons';
+import { lazyBrandIconHtml } from '../core/model-brand-icons-lazy';
 import { createModelDisplayNames } from '../core/model-display-names';
 import { createModelGroupPolicy } from '../core/model-group';
 import { modelDisplayUnits } from '../core/model-display-fold';
 import { createRecentModelsController } from '../core/recent-models';
 import { createRoleAvatarIcons } from '../core/role-avatar-icons';
-import { createCookieCaptureConsentController } from '../core/cookie-capture-consent';
 import { createBuildWatchController } from '../core/build-watch-controller';
+import { toast as showUiToast } from '../ui';
 import {
   NATIVE_BRIDGE_POLICY,
   createNativeVisibility,
 } from '../core/native-bridge';
 import { clientLogFlushBaseDelayMs, createClientLogFlushScheduler } from '../core/client-log-flush-scheduler';
-import { responsivenessContext, startBrowserResponsivenessMonitor } from '../core/browser-responsiveness-monitor';
-import {
-  crashContext, crashEnvironment, freezeEvidenceFromReport, installPageCrashInputs,
-  newPageInstanceId, startPageCrashJournal,
-} from '../core/page-crash-journal';
-import { browserSessionId } from '../core/page-crash-origin';
-import { createBrowserInteractionContext } from '../core/browser-interaction-context';
-import { createDebugRuntimeOwner } from '../core/debug-runtime-owner';
 import { TRANSLATION_CLAIMS } from '../core/translation-claim-registry';
 import {
   buildTurnSubmissionExtra,
@@ -151,26 +101,16 @@ import { createTurnMountTracker } from '../conversation/application/turn-mount-t
 import { createConversationRefresh } from '../conversation/application/conversation-refresh';
 import { createConversationWakeRecovery } from '../conversation/application/conversation-wake-recovery';
 import { createSendPreparationOverlayController } from '../conversation/application/send-preparation-overlay';
-import { createExplicitFallbackRecovery } from '../conversation/application/explicit-fallback-recovery';
 import { configuredFallbackPhaseOffer } from '../conversation/presentation/live-phase';
 
 import { createComposerTranslationStatus } from '../conversation/application/composer-translation-status';
-import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
-import { createGlobalRouterEntry } from '../features/global-router';
-import { createRouterWatchdogEntry } from '../features/router-watchdog';
-import { createSameTaskReadJoin } from '../features/project-coordination-read-join';
-import { createCoordinatorConversationGroups } from '../features/coordinator-conversation-group';
 
 import { createProjectConversationNavigation } from '../features/project-conversation-navigation';
 
 
-/* A failed lazy import is cached for the document's lifetime, so only the boot
- * recovery authority can heal a tab whose build generation has been pruned.
- * Direct section imports must hand the failure over instead of showing it. */
+/* Direct section imports share the shell's offer to recover failed assets. */
 const loadLazyFeature = (feature, load) => load().catch(error => {
-  if (recoverFeatureLoad(feature, error)) {
-    return new Promise(() => {});
-  }
+  offerFeatureLoadRecovery(feature, error);
   throw error;
 });
 
@@ -201,38 +141,43 @@ import { createConversationCatalogRevisionGate } from '../conversation/applicati
 
 import { createFolderPresetMutations, folderPresetWorkspace } from '../conversation/application/folder-presets';
 
-// Project settings load with their folder browser and workspace rail when they first open.
-const loadFolderSettingsDialog = () => loadLazyFeature(
-  'folderSettings', () => import('../conversation/ui/folder-settings'));
-import { createAutomationManagementClient } from '../api/automations';
+import { createDesktopControl } from '../conversation/ui/desktop-control';
 import { holdComposerModelNotice, renderComposerModelNotice } from '../conversation/ui/composer-model-notice';
 
 // Temporary shell badge port; remove with the retained new-chat presentation.
 import { paintNewChatFolderBadges } from '../conversation/ui/new-chat-folder-badges';
 import { paintOptionalProjectAttachment } from '../conversation/ui/optional-project-attachment';
-import { createTurnReviewPresentation } from '../features/turn-review/presentation';
-import { createConversationSurfaceController } from '../conversation/application/conversation-surface-controller';
+import { createConversationSurfaceControllerCore } from '../conversation/application/conversation-surface-controller-core';
+import { createConversationSurfaceDesignCore } from '../conversation/ui/surface-design-core';
+import { createConversationSurfaceEngine } from '../conversation/ui/surface-engine';
 import { createAnimationFrameScheduler, createCoalescedRender } from '../conversation/ui/animation-frame-scheduler';
 import { entityRecordValues, entityRecordKeys, isPublishedEntityRecord } from '../core/entity-record';
 import { createConversationStartup } from '../conversation/application/conversation-startup';
-import {
-  createPendingResumePrompter,
-  pickPendingResumeTurn,
-} from '../conversation/application/pending-resume';
-import {
-  laterTurnsDiscardCommandId,
-  laterTurnsRefusal,
-  reviewLaterTurnsDiscard,
-} from '../conversation/application/later-turns-discard';
+const loadPendingResumeModule = () => import('../conversation/application/pending-resume');
+const loadLaterTurnsDiscardModule = () => import('../conversation/application/later-turns-discard');
+let _loadedLaterTurnsDiscard = null;
+async function ensureLaterTurnsDiscardModule() {
+  if (!_loadedLaterTurnsDiscard) _loadedLaterTurnsDiscard = await loadLaterTurnsDiscardModule();
+  return _loadedLaterTurnsDiscard;
+}
+async function reviewLaterTurnsDiscard(...args) {
+  const mod = await ensureLaterTurnsDiscardModule();
+  return mod.reviewLaterTurnsDiscard(...args);
+}
+function laterTurnsDiscardCommandId(...args) {
+  return _loadedLaterTurnsDiscard?.laterTurnsDiscardCommandId?.(...args) ?? createTurnCommandId();
+}
+async function laterTurnsRefusal(...args) {
+  const mod = await ensureLaterTurnsDiscardModule();
+  return mod.laterTurnsRefusal(...args);
+}
+async function pickPendingResumeTurn(...args) {
+  const mod = await loadPendingResumeModule();
+  return mod.pickPendingResumeTurn(...args);
+}
 import { createConversationProjectController, captureConversationProject, captureProjectStatus, projectStatusMatchesWorkspace, noteConversationProjectChoice, protectHydratingProjectSettings, withProjectHydration } from '../conversation/application/conversation-project';
-import { createThinkingDepthSlider, effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-slider';
+import { effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-policy';
 
-import { createProjectContext } from '../features/conversation-bar/project-context';
-import { createContextMeter } from '../features/conversation-bar/context-meter';
-import {
-  cancelledCompactionNotice, createScheduledCompactions, readCancelledCompaction, scheduledCompactionNotice,
-} from '../features/conversation-bar/scheduled-compaction';
-import { createTurnNavigation } from '../features/conversation-bar/turn-navigation';
 import { createConversationModelController, captureComposerModel, commitComposerModel } from '../conversation/application/conversation-model';
 import { createBranchComposerSession } from '../conversation/application/branch-composer';
 import {
@@ -250,29 +195,6 @@ import {
   orderedConversationTurns,
 } from '../conversation/application/conversation-read-model';
 import { createTransientTurnOverlay } from '../conversation/application/transient-turn-overlay';
-import { createSwarmPushRuntime } from '../conversation/application/swarm-presentation-overlay';
-
-import { projectAgentTimeline } from '../conversation/presentation/agent-message-receipts';
-import { swarmOutcomeStatus, swarmFailureReason, swarmAgentFailureCard } from '../conversation/presentation/swarm-failure-presentation';
-import {
-  backgroundActivityByConversation, backgroundActivityLabel, backgroundActivitySummary,
-  changedBackgroundActivityConversations, renderBackgroundActivityAgent,
-  sidebarBackgroundActivity, summarizeBackgroundActivity,
-} from '../background-activity-presentation';
-import {
-  mergeSwarmAgent, mergeSwarmAgentCards, normalizeSwarmAgent,
-  swarmRoundAgentIds, swarmStatusAgents, swarmFrameMatchesExecution, swarmFrameExecutionTaskId,
-  swarmLaunchSelection, swarmLaunchFailure, swarmRoundRunId, swarmRoundExplicitRunId, swarmAgentLogId,
-  swarmAgentPhaseLabel, swarmAgentBrief,
-  swarmRoundIsActive, swarmRoundNeedsRecovery, swarmStatusFingerprint,
-} from '../conversation/presentation/swarm-agent-presentation';
-import {
-  createSwarmReconciliationScheduler,
-  SWARM_RECONCILIATION_POLICY,
-} from '../conversation/application/swarm-reconciliation-scheduler';
-import {
-  createDemandScopedPresentationTicker,
-} from '../conversation/application/demand-scoped-presentation-ticker';
 import { createTransientStatusTurn } from '../conversation/application/transient-status-turn';
 import {
   createOptimisticTurnPair,
@@ -280,129 +202,49 @@ import {
 } from '../conversation/application/optimistic-user-turn';
 import { createHumanGuidancePresentationStore } from '../conversation/application/human-guidance-presentation';
 
-import { createAuthenticatedChoiceInteractionPorts } from '../conversation/application/choice-interaction';
-import { findQuestionFocus } from '../conversation/application/question-focus';
 
 import { createTurnCommandId } from '../core/turn-command';
 import {
-  createClassicConversationRenderers,
-} from '../conversation/ui/classic-conversation-renderers';
-import {
-  createHumanGuidanceActions,
-} from '../conversation/ui/human-guidance-actions';
+  createLazyClassicConversationRenderers,
+} from '../conversation/ui/classic-conversation-renderers-lazy';
 import { isBootSendBlocked, setBootSendBlocked, subscribeBootReadiness } from '../boot-readiness';
 import { updateComposerSendControls } from '../conversation/ui/composer-send-controls';
-import {
-  openTurnInlineEditor,
-  reconcileTurnInlineEditors,
-} from '../conversation/ui/turn-inline-editor';
+let _loadedTurnInlineEditor = null;
+async function openTurnInlineEditor(options) {
+  if (!_loadedTurnInlineEditor) {
+    _loadedTurnInlineEditor = await loadLazyFeature('turn-inline-editor', () => import('../conversation/ui/turn-inline-editor'));
+  }
+  return _loadedTurnInlineEditor.openTurnInlineEditor(options);
+}
+function reconcileTurnInlineEditors() {
+  _loadedTurnInlineEditor?.reconcileTurnInlineEditors?.();
+}
 
 import { presentConversationActivity } from '../conversation/presentation/conversation-activity';
 import { createConversationReviewTracker, isReviewedReply } from '../conversation-review';
+import { isBatchExecutionGateway } from '../conversation/presentation/execution-gateway';
 import {
-  computeExecutionBatches,
-  computeToolBatches,
-  presentToolExecutionPanel,
-  siblingTitleDiscriminators,
-  shouldCollapseToolBatch,
-  summarizeToolAttention,
-  toolGroupRoundDisplay,
-  toolGroupRoundNumber,
-  toolGroupRoundTitle,
-  toolExecutionLlmRound,
-} from '../conversation/presentation/tool-execution-groups';
-import { projectChecklistHistory, isSupersededToolOrphan, renderToolSegmentTimeline } from '../conversation/ui/segment-timeline/index';
-import { createToolGroupPresentation } from '../conversation/ui/tool-groups/index';
+  renderInlineMarkdown,
+} from '../conversation/presentation/turn-provenance-inline';
 import {
-  handleToolExecutionDisclosureClick,
-} from '../conversation/ui/tool-execution-disclosure';
-import {
-  EXPLICIT_TOOL_ROUND_DISPLAY_NAMES,
-  explicitToolRoundDisplay,
-  imageGenerationMode,
-  isBrowserToolRound,
-  isCodeExecutionToolRound,
-  isConversationMetadataToolRound,
-  isFetchToolRound,
-  isMotionToolRound,
-  isProgramToolRound,
-  isProjectToolRound,
-  isSearchToolRound,
-  isSwarmToolRound,
-  isToolSearchRound,
-  programDisplayValue,
-  toolRoundDisplay,
-  toolRoundIconKey,
-} from '../conversation/presentation/tool-round-presentation';
-import {
-  programExecutionCardHtml,
-} from '../conversation/ui/program-execution-card';
-import {
-  TOOL_ROUND_CHEVRON_RIGHT_SVG,
-  toolRoundSvg,
-} from '../conversation/presentation/tool-round-icons';
-import {
-  createTurnProvenancePresentation,
-} from '../conversation/presentation/turn-provenance';
-import {
-  agentApiRoundCount,
-  latestAgentApiRoundUsage,
   resolveTurnServingRoute,
 
   presentTurnReasoningMapping,
 } from '../conversation/presentation/turn-serving-route';
 import { presentTurnExecutionTiming } from '../conversation/presentation/turn-finish';
-
-import { renderMcpResourceLinks } from '../conversation/presentation/mcp-resource-links';
-import {
-  createToolHeaderPresentation,
-} from '../conversation/presentation/tool-header-presentation';
-import {
-  createToolResultPresentation,
-} from '../conversation/presentation/tool-result-presentation';
-// Temporary tool-card port; remove with retained tool dispatch.
-import { createToolCardPresentation, handleToolCardClick } from '../conversation/ui/tool-cards';
-import { paperDocumentsApi } from '../api/paper-documents';
-import { installPaperProposalObserver } from '../features/paper/proposal-card';
-import { nudgePreviewRebuild } from '../features/paper/preview-rebuild';
-import {
-  createToolSearchPresentation,
-} from '../conversation/presentation/tool-search-presentation';
-import {
-  createToolImagePresentation,
-} from '../conversation/presentation/tool-image-presentation';
-import {
-  createToolBrowserExecutionPresentation,
-} from '../conversation/presentation/tool-browser-execution-presentation';
-import {
-  createToolCommandExecutionPresentation,
-  commandExecutionTiming,
-} from '../conversation/presentation/tool-command-execution-presentation';
-import {
-  createToolApprovalPresentation,
-} from '../conversation/presentation/tool-approval-presentation';
-import {
-  createToolInjectionPresentation,
-} from '../conversation/presentation/tool-injection-presentation';
-import {
-  createToolHumanGuidancePresentation,
-} from '../conversation/presentation/tool-human-guidance-presentation';
-import {
-  createWriteGateRefusalPresentation,
-} from '../conversation/presentation/write-gate-refusal';
+import { summarizeTurnVerification } from '../conversation/presentation/turn-verification-receipt';
 import {
   conversationDisplayTitle,
   conversationTimestampLabels,
   stripNoTranslateTags,
 } from '../conversation/presentation/shell-localization';
-import { mountFolderConfigControls, installFolderConfigInteractions, makeFolderContextMenuAccessible } from '../conversation/ui/folder-config-control';
-import { createPlanDecisionBar } from '../conversation/ui/plan-decision-bar';
+import { mountFolderConfigControls, installFolderConfigInteractions } from '../conversation/ui/folder-config-control';
 import {
   createSendStartupLease, createComposerSubmissionGate, awaitSendPreparation, retryTransientSendStartup,
 } from '../core/send-startup';
 import { sendFailureToastDetail } from '../conversation/presentation/send-failure-message';
 import {
-  DOMPurify, canEnsureHljsLanguage, ensureHljsLanguage, hljs, loadHtml2Canvas, loadKatex, marked,
+  canEnsureHljsLanguage, ensureHljsLanguage, ensureMarkdownVendors, getLoadedDOMPurify, getLoadedMarked, highlightCodeInWorker, hljs, loadHtml2Canvas, loadKatex,
 } from '../vendor-runtime';
 // The retained service registry is infrastructure, not a feature initialized
 // in manifest order. Declare it before any eager composition so adding a new
@@ -413,129 +255,34 @@ runtimeScope.t = t;
 // Settings publishes the typed owner after its static presenter import has
 // evaluated. Resolve it on click rather than capturing an unavailable service.
 runtimeScope.getManualMatrixProbe = () => runtimeScope.manualMatrixProbe;
-installMarkdownPolicy(marked);
+runtimeScope.ensureMarkdownVendors = ensureMarkdownVendors;
 // Temporary lexical names consumed by retained sections. The typed icon owner
 // remains module-private; only `Icon` is injected into declared lazy features.
 const Icon = iconHtml;
 const _conversationDisplayTitle = (title, localizedDefaultTitle) =>
   conversationDisplayTitle(title, localizedDefaultTitle, t);
-const turnProvenancePresentation = createTurnProvenancePresentation({
-  translate: t,
-  iconHtml,
-});
-const {
-  inlineMarkdown: _tpInlineMd,
-  renderMcpLoginHintHtml,
-  renderTurnProvenanceHtml,
-  contextProvenanceFacts,
-  renderContextProvenanceHtml,
-  renderPreferenceLearnedHtml,
-} = turnProvenancePresentation;
-const writeGateRefusalPresentation = createWriteGateRefusalPresentation({
-  translate: t,
-  iconHtml,
-});
-const {
-  queryText: toolHeaderQueryText,
-  artifactHeaderHtml: renderToolArtifactHeaderHtml,
-  repoMapHeaderHtml: renderRepoMapHeaderHtml,
-  renderBadgeHtml: renderToolHeaderBadgeHtml,
-} = createToolHeaderPresentation({ translate: t, writeGateRefusal: writeGateRefusalPresentation });
-const toolResultPresentation = createToolResultPresentation({
-  renderMarkdown: source => renderMarkdown(source),
-  translate: t,
-  writeGateRefusal: writeGateRefusalPresentation,
-});
-const toolCardPresentation = createToolCardPresentation({
-  translate: t,
-  markdown: source => renderMarkdown(source),
-  // '' (not the untitled label) when the catalog does not name it, so the card can look further.
-  conversationTitle: conversationId => queryConversationTitleById(conversations, conversationId, ''),
-  debugEnabled: () => typeof _featureFlags !== 'undefined' && !!_featureFlags.debug_mode,
-  /* A review/cancel receipt older than its conversation_id field names only the
-   * assignment; its durable record names the Worker conversation. */
-  async assignmentConversation(assignmentId) {
-    const conv = conversations.find(item => item?.id === activeConvId);
-    const projectPath = String(conv?.projectPath || '').trim();
-    if (!projectPath) return '';
-    const page = await Api.project.coordinationAssignments(projectPath, undefined, { assignmentId });
-    const row = (page?.assignments || []).find(item => item?.assignmentId === assignmentId);
-    return String(row?.request?.recipientId || '');
-  },
-  // The catalog holds only loaded pages of Worker conversations.
-  async lookupConversationTitle(conversationId) {
-    const preview = await Api.conversations.preview(conversationId);
-    return String(preview?.title || '');
-  },
-  // Model-authored card text follows the conversation's translation setting, like its messages.
-  translationTarget: () => {
-    const conv = conversations.find(item => item?.id === activeConvId);
-    return conv && convAutoTranslate(conv) && typeof _uiTranslateTarget === 'function'
-      ? _uiTranslateTarget() : '';
-  },
-  async translateText(source, target) {
-    if (await _isAlreadyInTarget(source, target)) return source;
-    return _callTranslateAPI(source, target);
-  },
-});
-// Settings (a lazy bundle) repaints tool cards when debug mode changes.
-runtimeScope.refreshToolCards = () => toolCardPresentation.refresh();
-const {
-  renderCompactionLabelHtml: renderToolResultCompactionLabelHtml,
-  renderWriteResultHtml: renderWriteToolResultHtml,
-  renderGenericResultHtml: renderGenericToolResultHtml,
-} = toolResultPresentation;
-/* Track B: hydrate `paper_propose_edits` review cards as their skeletons
- * mount in the chat timeline. The observer owns no conversation state; the
- * card updates itself through the typed proposals API, and a successful
- * accept nudges the preview rebuild through the panel's registered hook. */
-installPaperProposalObserver({
-  api: paperDocumentsApi,
-  tr: t,
-  onApplied: () => nudgePreviewRebuild(),
-});
-const toolSearchPresentation = createToolSearchPresentation({
-  translate: t,
-  iconHtml,
-});
-const { renderSearchHtml: renderToolSearchHtml } = toolSearchPresentation;
-const toolImagePresentation = createToolImagePresentation({
-  translate: t,
-  iconHtml,
-});
-const { renderImageHtml: renderToolImageHtml } = toolImagePresentation;
-const toolBrowserExecutionPresentation = createToolBrowserExecutionPresentation({
-  translate: t,
-});
-const {
-  renderBrowserExecutionHtml: renderToolBrowserExecutionHtml,
-} = toolBrowserExecutionPresentation;
-const toolCommandExecutionPresentation = createToolCommandExecutionPresentation({
-  translate: t,
-});
-const {
-  renderRunningCommandHtml: renderRunningToolCommandHtml,
-  renderSettledCommandHtml: renderSettledToolCommandHtml,
-} = toolCommandExecutionPresentation;
-const toolApprovalPresentation = createToolApprovalPresentation({
-  translate: t,
-});
-const { renderApprovalHtml: renderToolApprovalHtml } = toolApprovalPresentation;
-const toolInjectionPresentation = createToolInjectionPresentation({
-  translate: t,
-  renderMarkdown: (source) => renderMarkdown(source),
-  iconHtml,
-  resolveConversationTitle: (conversationId) => convTitleById(conversationId),
-  resolveMediaUrl: (url) => (url.startsWith('/') ? apiUrl(url) : url),
-});
-const { renderInjectionHtml: renderToolInjectionHtml } =
-  toolInjectionPresentation;
-const toolHumanGuidancePresentation = createToolHumanGuidancePresentation({
-  translate: t,
-  renderMarkdown: (source) => renderMarkdown(source),
-});
-const { renderGuidanceHtml: renderToolHumanGuidanceHtml } =
-  toolHumanGuidancePresentation;
+const _tpInlineMd = renderInlineMarkdown;
+let _turnProvenancePorts = null;
+let _turnProvenancePortsPromise = null;
+function _loadTurnProvenancePorts() {
+  if (_turnProvenancePorts) return Promise.resolve(_turnProvenancePorts);
+  if (!_turnProvenancePortsPromise) {
+    _turnProvenancePortsPromise = loadLazyFeature(
+      'turn-provenance',
+      () => import('../conversation/presentation/turn-provenance'),
+    ).then(({ createTurnProvenanceRendererPorts }) => {
+      _turnProvenancePorts = createTurnProvenanceRendererPorts({
+        translate: t,
+        iconHtml,
+      });
+      return _turnProvenancePorts;
+    }).catch((error) => {
+      _turnProvenancePortsPromise = null;
+      throw error;
+    });
+  }
+  return _turnProvenancePortsPromise;
+}
 const humanGuidancePresentationState =
   createHumanGuidancePresentationStore();
 const humanGuidancePresentation = Object.freeze({
@@ -611,89 +358,125 @@ async function replyToGuidanceInChat({ conversationId, quote, responseText }) {
   input.focus();
   return 'drafted';
 }
-const humanGuidanceActions = createHumanGuidanceActions({
-  translate: t,
-  activeConversation: () => {
-    const conversation = typeof getActiveConv === 'function'
-      ? getActiveConv()
-      : null;
-    const conversationId = typeof conversation?.id === 'string'
-      ? conversation.id
-      : '';
-    return conversationId
-      ? {
-        conversationId,
-        autoTranslate: typeof convAutoTranslate === 'function'
-          ? Boolean(convAutoTranslate(conversation))
-          : false,
-      }
-      : null;
-  },
-  translateResponse: (source) =>
-    _callTranslateAPI(source, 'English', 'Chinese'),
-  submitResponse: ({ conversationId, guidanceId, responseText }) =>
-    Api.chat.humanResponse(guidanceId, responseText, conversationId),
-  submitLateAnswer: ({ conversationId, turnId, responseText }) => {
-    const conversation = typeof getActiveConv === 'function'
-      ? getActiveConv()
-      : null;
-    if (
-      !conversation
-      || conversation.id !== conversationId
-      || typeof runtimeScope.answerHumanGuidanceLate !== 'function'
-    ) {
-      return Promise.reject(new Error('Conversation is not active.'));
-    }
-    return runtimeScope.answerHumanGuidanceLate(
-      conversation,
-      turnId,
-      responseText,
-    );
-  },
-  replyInChat: (request) => replyToGuidanceInChat(request),
-  markSubmitted: (conversationId, guidanceId, originalResponse) => {
-    humanGuidancePresentation.patch(
-      conversationId,
-      guidanceId,
-      { submittedResponse: originalResponse },
-    );
-  },
-  requestExpiredRender: (conversationId) => {
-    runtimeScope.requestAuthoritativeConversationRender?.(
-      conversationId,
-      { force: true, forceScroll: false },
-    );
-  },
-  renderConversationList: () => {
-    if (typeof renderConversationList === 'function') {
-      renderConversationList();
-    }
-  },
-  showToast: (message, kind) => {
-    if (typeof showToast === 'function') showToast(message, kind);
-  },
-  log: (level, message) => {
-    if (typeof debugLog === 'function') debugLog(message, level);
-  },
-  schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
-});
+let _humanGuidanceActions = null;
+let _humanGuidanceActionsPromise = null;
+function ensureHumanGuidanceActions() {
+  if (_humanGuidanceActions) return Promise.resolve(_humanGuidanceActions);
+  if (!_humanGuidanceActionsPromise) {
+    _humanGuidanceActionsPromise = loadLazyFeature(
+      'human-guidance-actions',
+      () => import('../conversation/ui/human-guidance-actions'),
+    ).then((mod) => {
+      _humanGuidanceActions = mod.createHumanGuidanceActions({
+        translate: t,
+        activeConversation: () => {
+          const conversation = typeof getActiveConv === 'function'
+            ? getActiveConv()
+            : null;
+          const conversationId = typeof conversation?.id === 'string'
+            ? conversation.id
+            : '';
+          return conversationId
+            ? {
+              conversationId,
+              autoTranslate: typeof convAutoTranslate === 'function'
+                ? Boolean(convAutoTranslate(conversation))
+                : false,
+            }
+            : null;
+        },
+        translateResponse: (source) =>
+          _callTranslateAPI(source, 'English', 'Chinese'),
+        submitResponse: ({ conversationId, guidanceId, responseText }) =>
+          Api.chat.humanResponse(guidanceId, responseText, conversationId),
+        submitLateAnswer: ({ conversationId, turnId, responseText }) => {
+          const conversation = typeof getActiveConv === 'function'
+            ? getActiveConv()
+            : null;
+          if (
+            !conversation
+            || conversation.id !== conversationId
+            || typeof runtimeScope.answerHumanGuidanceLate !== 'function'
+          ) {
+            return Promise.reject(new Error('Conversation is not active.'));
+          }
+          return runtimeScope.answerHumanGuidanceLate(
+            conversation,
+            turnId,
+            responseText,
+          );
+        },
+        replyInChat: (request) => replyToGuidanceInChat(request),
+        markSubmitted: (conversationId, guidanceId, originalResponse) => {
+          humanGuidancePresentation.patch(
+            conversationId,
+            guidanceId,
+            { submittedResponse: originalResponse },
+          );
+        },
+        requestExpiredRender: (conversationId) => {
+          runtimeScope.requestAuthoritativeConversationRender?.(
+            conversationId,
+            { force: true, forceScroll: false },
+          );
+        },
+        renderConversationList: () => {
+          if (typeof renderConversationList === 'function') {
+            renderConversationList();
+          }
+        },
+        showToast: (message, kind) => {
+          if (typeof showToast === 'function') showToast(message, kind);
+        },
+        log: (level, message) => {
+          if (typeof debugLog === 'function') debugLog(message, level);
+        },
+        schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
+      });
+      return _humanGuidanceActions;
+    }).catch((error) => {
+      _humanGuidanceActionsPromise = null;
+      throw error;
+    });
+  }
+  return _humanGuidanceActionsPromise;
+}
 function submitHumanGuidanceChoice(element) {
-  return humanGuidanceActions.submitChoice(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitChoice(element));
 }
 
 function submitHumanGuidanceFreeText(element) {
-  return humanGuidanceActions.submitFreeText(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitFreeText(element));
 }
 
 function selectBatchChoice(element) {
-  return humanGuidanceActions.selectBatchChoice(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.selectBatchChoice(element));
 }
 
 function submitBatchAnswers(element) {
-  return humanGuidanceActions.submitBatch(element);
+  return ensureHumanGuidanceActions().then((actions) => actions.submitBatch(element));
 }
 
-const imageViewerActions = createImageViewerActionsController({ document });
+// Retained media-URL normalizer for injection receipts (kept in _prelude.js to preserve API inventory ownership).
+const _resolveInjectionMediaUrl = (url) => (url.startsWith('/') ? apiUrl(url) : url);
+
+let _imageViewerActions = null;
+let _imageViewerActionsPromise = null;
+function _ensureImageViewerActions() {
+  if (_imageViewerActions) return Promise.resolve(_imageViewerActions);
+  if (!_imageViewerActionsPromise) {
+    _imageViewerActionsPromise = loadLazyFeature(
+      'imageViewerActions', () => import('../image-viewer-actions'),
+    ).then(({ createImageViewerActionsController }) => {
+      _imageViewerActions = createImageViewerActionsController({ document });
+      return _imageViewerActions;
+    }).catch((error) => {
+      _imageViewerActionsPromise = null;
+      throw error;
+    });
+  }
+  return _imageViewerActionsPromise;
+}
 const retainedCompositionLifecycle = createLifecycleScope();
 
 const composerTranslationStatus = createComposerTranslationStatus({
@@ -701,12 +484,37 @@ const composerTranslationStatus = createComposerTranslationStatus({
   now: () => performance.now(), label: key => t(key),
 });
 retainedCompositionLifecycle.add(() => composerTranslationStatus.destroy());
-const composerOptionsSheet = createComposerOptionsSheet({
-  document, refresh: () => updateMobileSheet(), label: () => t('toolbar.moreOptionsTooltip'),
+let _composerOptionsSheetImpl = null;
+let _composerOptionsSheetPromise = null;
+const composerOptionsSheet = Object.freeze({
+  toggle() {
+    if (_composerOptionsSheetImpl) { _composerOptionsSheetImpl.toggle(); return; }
+    if (!_composerOptionsSheetPromise) {
+      _composerOptionsSheetPromise = loadLazyFeature(
+        'composerOptionsSheet', () => import('../composer-options-sheet'),
+      ).then(({ createComposerOptionsSheet }) => {
+        _composerOptionsSheetImpl = createComposerOptionsSheet({
+          document, refresh: () => refreshMobileSheetOnOpen(), label: () => t('toolbar.moreOptionsTooltip'),
+        });
+        return _composerOptionsSheetImpl;
+      }).catch((error) => {
+        _composerOptionsSheetPromise = null;
+        throw error;
+      });
+    }
+    void _composerOptionsSheetPromise.then((sheet) => sheet.toggle()).catch(() => {});
+  },
+  close() {
+    _composerOptionsSheetImpl?.close();
+  },
+  destroy() {
+    _composerOptionsSheetImpl?.destroy();
+  },
 });
 retainedCompositionLifecycle.add(() => composerOptionsSheet.destroy());
-retainedCompositionLifecycle.add(() => imageViewerActions.destroy());
-retainedCompositionLifecycle.add(() => humanGuidanceActions.destroy());
+retainedCompositionLifecycle.add(() => _imageViewerActions?.destroy());
+retainedCompositionLifecycle.add(() => _humanGuidanceActions?.destroy());
+let buildUpdateNotice = null;
 const buildWatchController = createBuildWatchController({
   subscribeBuildId: (listener) => (
     typeof pushOnBuildId === 'function' ? pushOnBuildId(listener) : () => {}
@@ -714,25 +522,21 @@ const buildWatchController = createBuildWatchController({
   loadedBuildId: () => (
     typeof _loadedBuildId === 'function' ? _loadedBuildId() : null
   ),
-  isBusy: () => (
-    typeof _buildWatchBusy === 'function' ? _buildWatchBusy() : true
-  ),
-  now: () => Date.now(),
-  readReloadGuard: (key) => sessionStorage.getItem(key),
-  writeReloadGuard: (key, buildId) => sessionStorage.setItem(key, buildId),
-  showPendingNotice: () => {
-    if (typeof showToast === 'function') {
-      showToast('', t('buildWatch.title'), t('buildWatch.body'), 8000);
-    }
-  },
-  reload: () => {
-    if (typeof _reloadPage === 'function') _reloadPage();
+  showUpdateNotice: (buildId) => {
+    buildUpdateNotice?.dismiss();
+    buildUpdateNotice = buildId ? showUiToast(t('buildWatch.title'), {
+      duration: 0,
+      action: { label: t('boot.reload'), onClick: () => window.location.reload() },
+    }) : null;
   },
   onError: (error) => console.debug(
     '[BuildWatch] lifecycle error:', error?.message || error,
   ),
 });
-retainedCompositionLifecycle.add(() => buildWatchController.destroy());
+retainedCompositionLifecycle.add(() => {
+  buildWatchController.destroy();
+  buildUpdateNotice?.dismiss();
+});
 /* Page teardown waits for a non-persisted pagehide. beforeunload also fires
  * for navigations that never unload (a cancelled leave prompt, a link that
  * answers with a download); destroying there left a live page whose dialogs
@@ -776,6 +580,7 @@ const availabilityHealthProbe = createAvailabilityHealthProbeCoordinator({
   request: (timeoutMs) => Api.health.check({
     signal: AbortSignal.timeout(timeoutMs),
   }),
+  schedule: backendAvailabilitySchedule,
 });
 
 // Android native shell bridge: a WebView keeps document.visibilityState
@@ -804,6 +609,23 @@ nativeVisibility.subscribe(() => {
     console.warn('[native-bridge] visibilitychange relay failed:', error);
   }
 });
+window.__tofuEffectiveHidden = () => nativeVisibility.isEffectivelyHidden();
+// A verified restart changes the main bundle, which only a navigation can
+// load. This owner refuses while the composer owns a draft/attachment (or the
+// tab is hidden), so the explicit reload offer remains the fallback.
+const restartBundleReload = installRestartBundleReload({
+  hasComposerDraft: () => (
+    typeof _hasProjectComposerDraft === 'function'
+      ? _hasProjectComposerDraft()
+      : true
+  ),
+  isVisible: () => !nativeVisibility.isEffectivelyHidden(),
+  readValue: (key) => window.sessionStorage.getItem(key),
+  writeValue: (key, value) => window.sessionStorage.setItem(key, value),
+  reload: () => window.location.reload(),
+  log: console,
+});
+window.__tofuRestartBundleReload = (bootId) => restartBundleReload.maybeReload(bootId);
 const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
   document,
   browserEvents: window,
@@ -853,6 +675,7 @@ const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
       'conn.backendOfflineElapsed', { t: duration },
     ),
     retryNow: () => t('conn.backendRetryNow'),
+    reloadPage: () => t('conn.reloadPage'),
     snooze: () => t('conn.backendSnooze'),
     restoredTitle: () => t('conn.backendRestored'),
     restoredDescription: () => t('conn.backendRestoredDesc'),
@@ -865,15 +688,26 @@ const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
 // scope to the typed monitor or duplicate its liveness state.
 const backendAvailabilityRestartScope = Object.freeze({
   begin: () => {
-    setBootSendBlocked('restart', true);
     backendAvailabilityMonitor.beginPlannedInterruption();
   },
+  // The old process keeps serving (and accepting sends) for the whole
+  // preparation window. Close the send gate only when the cutover actually
+  // removes it.
+  cutover: () => setBootSendBlocked('restart', true),
   end: (backendReachable) => {
     setBootSendBlocked('restart', false);
     backendAvailabilityMonitor.endPlannedInterruption(backendReachable);
   },
 });
 retainedCompositionLifecycle.add(subscribeBootReadiness(() => updateSendButton()));
+let _lastBackendAvailabilityPhase = backendAvailabilityMonitor.snapshot().phase;
+retainedCompositionLifecycle.add(backendAvailabilityMonitor.subscribe((phase) => {
+  const recovered = _lastBackendAvailabilityPhase !== 'online' && phase === 'online';
+  _lastBackendAvailabilityPhase = phase;
+  if (recovered && clearFailedI18nDomains()) {
+    _applyI18n();
+  }
+}));
 const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
   document,
   schedule: backendAvailabilitySchedule,
@@ -896,20 +730,33 @@ const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
     dismiss: () => t('conn.dismiss'),
   },
 });
-// A fence that begins after startup is first seen as a failed request.
-observeStorageUnavailable(() => { void storageAvailabilityMonitor.check(); });
+// A fence that begins after startup is first seen as a failed 503 request.
+// Surface the warning immediately (do not wait on liveness-only /api/health
+// which always returns ready:true while avoiding blocking on a fenced RPC).
+observeStorageUnavailable(() => { storageAvailabilityMonitor.reportUnavailable(); });
 retainedCompositionLifecycle.add(() => observeStorageUnavailable(null));
+// Confirmed-offline verdict gates the shared transport: while the monitor
+// owns its single health-probe loop, other callers fail fast locally instead
+// of each minting a browser connection-refused line. The monitor's recovery
+// callbacks refire the revalidation reads on reconnect.
+observeBackendUnavailable(
+  () => backendAvailabilityMonitor.snapshot().phase === 'offline',
+);
+retainedCompositionLifecycle.add(() => observeBackendUnavailable(null));
 retainedCompositionLifecycle.add(() => backendAvailabilityMonitor.destroy());
 retainedCompositionLifecycle.add(() => storageAvailabilityMonitor.destroy());
 
 /** @param {unknown} source */
 function _openImageFullscreen(source) {
-  imageViewerActions.openImageFullscreen(String(source ?? ''));
+  const src = String(source ?? '');
+  if (_imageViewerActions) { _imageViewerActions.openImageFullscreen(src); return; }
+  void _ensureImageViewerActions().then((ctrl) => ctrl.openImageFullscreen(src)).catch(() => {});
 }
 
 /** @param {Element|null} button */
 function _downloadGenImage(button) {
-  imageViewerActions.downloadGeneratedImage(button);
+  if (_imageViewerActions) { _imageViewerActions.downloadGeneratedImage(button); return; }
+  void _ensureImageViewerActions().then((ctrl) => ctrl.downloadGeneratedImage(button)).catch(() => {});
 }
 
 const sendPreparationOverlay = createSendPreparationOverlayController({
@@ -1024,7 +871,6 @@ const IconDot = statusDotIconHtml;
 // Temporary short alias consumed by retained presentation helpers. The
 // escaping policy itself remains module-private and typed.
 const _esc = escapeHtml;
-const _welcomePillsHtml = () => welcomePillsHtml(t);
 const moduleTranslate = t;
 const errorEnvelopePresentation = createErrorEnvelopePresentation({
   translate: t,
@@ -1069,43 +915,55 @@ const cookieCaptureConsentLifecycle = createLifecycleScope();
 cookieCaptureConsentLifecycle.listen(window, 'pagehide', (event) => {
   if (!event.persisted) cookieCaptureConsentLifecycle.destroy();
 });
-queueMicrotask(() => {
+// Post-paint lazy subscription for cookie-capture consent push prompts so boot pays zero bytes.
+const _startCookieCaptureConsent = () => {
   if (cookieCaptureConsentLifecycle.signal.aborted) return;
-  const controller = createCookieCaptureConsentController({
-    subscribe: (channel, taskId, handler) =>
-      pushSubscribe(channel, taskId, handler),
-    unsubscribe: (channel, taskId, handler) =>
-      pushUnsubscribe(channel, taskId, handler),
-    showToast: (message, kind) => showToast(message, kind),
-    translate: (key) => t(key),
-  });
-  cookieCaptureConsentLifecycle.add(() => controller.destroy());
-});
-// The saved-Flow picker is part of the startup toolbar, but the Studio and
-// Task Mode controller graphs are user-triggered. Keep only this small typed
-// presentation seam eager; frontend/src/features/orchestration.ts owns the
-// complete Orchestration registry and retained runtime.
-import {
-  createOrchestrationFlowCatalog,
-} from '../features/orchestration/flow-catalog';
-import {
-  installOrchestrationApiClient,
-  resolveOrchestrationApiClient,
-} from '../features/orchestration/api-client';
-import {
-  orchestrationFlowPickerDisplayName,
-  orchestrationFlowPickerIcon,
-  projectOrchestrationFlowPickerItems,
-  reconcileOrchestrationFlowSelection,
-  renderOrchestrationFlowCatalogNotice,
-  wireOrchestrationFlowPicker,
-} from '../features/orchestration/flow-picker';
+  void import('../core/cookie-capture-consent').then(({ createCookieCaptureConsentController }) => {
+    if (cookieCaptureConsentLifecycle.signal.aborted) return;
+    const controller = createCookieCaptureConsentController({
+      subscribe: (channel, taskId, handler) =>
+        pushSubscribe(channel, taskId, handler),
+      unsubscribe: (channel, taskId, handler) =>
+        pushUnsubscribe(channel, taskId, handler),
+      showToast: (message, kind) => showToast(message, kind),
+      translate: (key) => t(key),
+    });
+    cookieCaptureConsentLifecycle.add(() => controller.destroy());
+  }).catch(() => {});
+};
+if (typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(_startCookieCaptureConsent);
+} else {
+  queueMicrotask(_startCookieCaptureConsent);
+}
+// Demand-loaded saved-Flow picker & catalogue: zero first-paint bytes until
+// the user opens the Flow menu or resumes a conversation with a custom Flow.
+let _loadedOrchestrationFlowPicker = null;
+let _orchestrationFlowPickerPromise = null;
+function _ensureOrchestrationFlowPicker() {
+  if (_loadedOrchestrationFlowPicker) return Promise.resolve(_loadedOrchestrationFlowPicker);
+  if (!_orchestrationFlowPickerPromise) {
+    _orchestrationFlowPickerPromise = loadLazyFeature(
+      'orchestrationFlowPicker',
+      () => import('../features/orchestration/flow-picker-bundle'),
+    ).then((bundle) => {
+      _loadedOrchestrationFlowPicker = bundle;
+      if (typeof Api !== 'undefined') bundle.installOrchestrationApiClient(Api);
+      runtimeScope.resolveOrchestrationApiClient = bundle.resolveOrchestrationApiClient;
+      return bundle;
+    }).catch((error) => {
+      _orchestrationFlowPickerPromise = null;
+      throw error;
+    });
+  }
+  return _orchestrationFlowPickerPromise;
+}
 
 // Retained sections still use these lexical names while their DOM owners are
 // migrated. The policy and asset registries are typed, module-private, and
 // composed once; no compatibility name is published to `window`.
 const _detectBrand = detectModelBrand;
-const _brandSvg = brandIconHtml;
+const _brandSvg = lazyBrandIconHtml;
 // The one brand-resolution interface for every model surface: explicit
 // Creator identity wins, the registered-models catalog covers id-only
 // callers, and name-pattern detection remains as the fallback for ids the
@@ -1148,6 +1006,16 @@ const {
 // The ESM entry exposes only selected functions through TofuModules v3.
 runtimeScope.nativeVisibility = nativeVisibility;
 runtimeScope.BackendAvailabilityRestartScope = backendAvailabilityRestartScope;
+// Narrow offline predicate for the retained push section: while the monitor
+// holds a confirmed-offline verdict, push reconnect attempts only mint
+// browser-refused WebSocket lines. Recovery nudges pushConnect() after the
+// phase is already back online, so the gate cannot strand the socket.
+runtimeScope.BackendAvailabilityGate = Object.freeze({
+  isOffline: () => backendAvailabilityMonitor.snapshot().phase === 'offline',
+});
+retainedCompositionLifecycle.add(() => {
+  delete runtimeScope.BackendAvailabilityGate;
+});
 retainedCompositionLifecycle.add(() => {
   if (runtimeScope.BackendAvailabilityRestartScope ===
       backendAvailabilityRestartScope) {
@@ -1184,52 +1052,150 @@ const conversationWakeRecovery = createConversationWakeRecovery({
 });
 const _probeAllStuckStreamsOnWake = () => conversationWakeRecovery.probe();
 conversationWakeRecovery.start(window);
-const swarmPushRuntime = createSwarmPushRuntime({
+// Demand-loaded Swarm push & presentation overlay: ordinary non-swarm sessions
+// pay zero bytes for swarm-presentation-overlay.ts / swarm-agent-presentation.ts;
+// the first swarm push frame or swarm-bearing conversation loads and replays cleanly.
+let _swarmOverlayImpl = null;
+let _swarmOverlayPromise = null;
+let _swarmOverlayDestroyed = false;
+const _swarmOverlayPendingFrames = [];
+let _swarmOverlayProxyHandler = null;
 
-  translate: (key, vars) => t(key, vars),
-  notifyFailure: ({ conversationId, title, detail, hint }) => {
-    showToast('❌', escapeHtml(title), escapeHtml(detail), 10000, { convId: conversationId, hint });
-  },
-  findConversation: (conversationId) => (
-    conversations.find((item) => item?.id === conversationId) || null
-  ),
-  readTurnState: (conversationId) => (
-    runtimeScope.ConversationTurnStore
-      ?.ensureRuntimeStore?.(conversationId)?.getState?.() || null
-  ),
-  readOverlay: (conversationId, turnId) => (
-    runtimeScope.ConversationTransientTurns?.get?.(
-      conversationId, turnId,
-    ) || null
-  ),
-  upsertOverlay: (conversation, turn) => {
-    runtimeScope.ConversationTransientTurns?.upsert?.(conversation, turn);
-  },
-  removeOverlay: (conversation, turnId) => {
-    runtimeScope.ConversationTransientTurns?.remove?.(conversation, turnId);
-  },
-  hydrateConversation: (conversation) => {
-    const service = runtimeScope.ConversationTurnStore;
-    return service?.hydrateConversation
-      ? service.hydrateConversation(conversation) : null;
-  },
-  attachAutoContinue: (conversationId) => {
-    if (conversations.some((item) => item?.id === conversationId)) {
-      void refreshConversationRuntime(conversationId).catch(() => {});
+function _convHasSwarmCandidate(conv) {
+  if (!conv) return false;
+  const state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(conv.id);
+  if (!state?.turnsById) return false;
+  for (const turn of Object.values(state.turnsById)) {
+    const rounds = turn?.projection?.toolRounds;
+    if (!Array.isArray(rounds)) continue;
+    for (const r of rounds) {
+      if (r && (r.isSwarm || r._swarm || r._swarmKey || r._swarmRunId || r._swarmSnapshot
+          || r.toolName === 'spawn_agents' || r.toolName === 'spawn_swarm')) {
+        return true;
+      }
     }
+  }
+  return false;
+}
+
+function _ensureSwarmOverlayRuntime() {
+  if (_swarmOverlayDestroyed) return Promise.resolve(null);
+  if (_swarmOverlayImpl) return Promise.resolve(_swarmOverlayImpl);
+  if (!_swarmOverlayPromise) {
+    _swarmOverlayPromise = loadLazyFeature(
+      'swarmPresentationOverlay',
+      () => import('../conversation/application/swarm-presentation-overlay'),
+    ).then(({ createSwarmPushRuntime }) => {
+      if (_swarmOverlayDestroyed) return null;
+      if (_swarmOverlayProxyHandler && typeof pushUnsubscribe === 'function') {
+        pushUnsubscribe('swarm', '*', _swarmOverlayProxyHandler);
+        _swarmOverlayProxyHandler = null;
+      }
+      const instance = createSwarmPushRuntime({
+        translate: (key, vars) => t(key, vars),
+        notifyFailure: ({ conversationId, title, detail, hint }) => {
+          showToast('❌', escapeHtml(title), escapeHtml(detail), 10000, { convId: conversationId, hint });
+        },
+        findConversation: (conversationId) => (
+          conversations.find((item) => item?.id === conversationId) || null
+        ),
+        readTurnState: (conversationId) => (
+          runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId) || null
+        ),
+        readOverlay: (conversationId, turnId) => (
+          runtimeScope.ConversationTransientTurns?.get?.(
+            conversationId, turnId,
+          ) || null
+        ),
+        upsertOverlay: (conversation, turn) => {
+          runtimeScope.ConversationTransientTurns?.upsert?.(conversation, turn);
+        },
+        removeOverlay: (conversation, turnId) => {
+          runtimeScope.ConversationTransientTurns?.remove?.(conversation, turnId);
+        },
+        hydrateConversation: (conversation) => {
+          const service = runtimeScope.ConversationTurnStore;
+          return service?.hydrateConversation
+            ? service.hydrateConversation(conversation) : null;
+        },
+        attachAutoContinue: (conversationId) => {
+          if (conversations.some((item) => item?.id === conversationId)) {
+            void refreshConversationRuntime(conversationId).catch(() => {});
+          }
+        },
+        reducePhase: _handleSwarmPhase,
+        reduceAgent: _handleSwarmAgent,
+        debug: (message, detail) => { console.debug(message, detail); },
+        warn: (message, detail) => { console.warn(message, detail); },
+        subscribe: (handler) => { pushSubscribe('swarm', '*', handler); },
+        unsubscribe: (handler) => { pushUnsubscribe('swarm', '*', handler); },
+      });
+      _swarmOverlayImpl = instance;
+      runtimeScope.ConversationSwarmPresentation = instance.presentation;
+      instance.start();
+      const queued = _swarmOverlayPendingFrames.splice(0, _swarmOverlayPendingFrames.length);
+      for (const frame of queued) {
+        try { instance.handleFrame?.(frame); } catch (err) { console.warn('[SwarmOverlay] replay failed:', err); }
+      }
+      runtimeScope._refreshSwarmDock?.();
+      if (typeof activeConvId === 'string' && activeConvId) {
+        runtimeScope.requestAuthoritativeConversationRender?.(activeConvId, { forceScroll: false });
+      }
+      return instance;
+    }).catch((error) => {
+      _swarmOverlayPromise = null;
+      console.warn('[SwarmOverlay] lazy load failed:', error);
+      return null;
+    });
+  }
+  return _swarmOverlayPromise;
+}
+
+runtimeScope.ConversationSwarmPresentation = Object.freeze({
+  candidates(conv) {
+    if (_swarmOverlayImpl) return _swarmOverlayImpl.presentation.candidates(conv);
+    if (_convHasSwarmCandidate(conv)) void _ensureSwarmOverlayRuntime();
+    return [];
   },
-  reducePhase: _handleSwarmPhase,
-  reduceAgent: _handleSwarmAgent,
-  debug: (message, detail) => { console.debug(message, detail); },
-  warn: (message, detail) => { console.warn(message, detail); },
-  subscribe: (handler) => { pushSubscribe('swarm', '*', handler); },
-  unsubscribe: (handler) => { pushUnsubscribe('swarm', '*', handler); },
+  overlaidTurnIds(state) {
+    return _swarmOverlayImpl ? _swarmOverlayImpl.presentation.overlaidTurnIds(state) : [];
+  },
+  compose(conv, state, transientState) {
+    if (_swarmOverlayImpl) return _swarmOverlayImpl.presentation.compose(conv, state, transientState);
+    if (_convHasSwarmCandidate(conv)) void _ensureSwarmOverlayRuntime();
+    return transientState;
+  },
+  applySnapshot(conv, turnId, roundIdentity, snapshot) {
+    if (_swarmOverlayImpl) return _swarmOverlayImpl.presentation.applySnapshot(conv, turnId, roundIdentity, snapshot);
+    void _ensureSwarmOverlayRuntime().then((inst) => inst?.presentation?.applySnapshot?.(conv, turnId, roundIdentity, snapshot));
+    return false;
+  },
+  clearConversation(convId) {
+    _swarmOverlayImpl?.presentation?.clearConversation?.(convId);
+  },
 });
-runtimeScope.ConversationSwarmPresentation = swarmPushRuntime.presentation;
 window.addEventListener('pagehide', (event) => {
-  if (!event.persisted) swarmPushRuntime.destroy();
+  if (!event.persisted) {
+    _swarmOverlayDestroyed = true;
+    if (_swarmOverlayProxyHandler && typeof pushUnsubscribe === 'function') {
+      pushUnsubscribe('swarm', '*', _swarmOverlayProxyHandler);
+      _swarmOverlayProxyHandler = null;
+    }
+    _swarmOverlayImpl?.destroy();
+  }
 });
-queueMicrotask(swarmPushRuntime.start);
+queueMicrotask(() => {
+  if (_swarmOverlayDestroyed || _swarmOverlayImpl || typeof pushSubscribe !== 'function') return;
+  _swarmOverlayProxyHandler = (frame) => {
+    if (_swarmOverlayImpl) {
+      _swarmOverlayImpl.handleFrame?.(frame);
+      return;
+    }
+    if (_swarmOverlayPendingFrames.length < 256) _swarmOverlayPendingFrames.push(frame);
+    void _ensureSwarmOverlayRuntime();
+  };
+  pushSubscribe('swarm', '*', _swarmOverlayProxyHandler);
+});
 const conversationStartup = createConversationStartup({
   loadConversationCatalog,
   loadFolders,
@@ -1257,42 +1223,51 @@ const conversationStartup = createConversationStartup({
   },
 });
 const initActiveTasks = () => conversationStartup.initialize();
-/* Restart batch-resume prompt (pending-resume.ts owns the policy; this is the
- * retained bridge): after a server stop interrupted in-flight generations,
- * offer one dialog to resume them instead of per-conversation "继续" clicks.
- * Copy resolves through literal t('…') keys so check_i18n_usage sees them. */
-const pendingResumePrompter = createPendingResumePrompter({
-  loadPending: async () => {
-    const data = await Api.conversations.pendingResume();
-    return data && typeof data === 'object' ? data : null;
-  },
-  dismiss: (conversationIds) => (
-    Api.conversations.dismissPendingResume(conversationIds)
-  ),
-  showChoice: (config) => showChoice(config),
-  resumeConversation: (conversationId) => (
-    _resumeInterruptedConversationById(conversationId)
-  ),
-  openConversation: (conversationId) => {
-    if (typeof loadConversation === 'function') loadConversation(conversationId);
-  },
-  notify: (message) => {
-    if (typeof showToast === 'function') showToast(message, 'success');
-  },
-  copy: {
-    title: () => t('pendingResume.title'),
-    message: (count) => t('pendingResume.message', { count }),
-    resumeAll: (count) => t('pendingResume.resumeAll', { count }),
-    later: () => t('pendingResume.later'),
-    resumedToast: (count) => t('pendingResume.resumedToast', { count }),
-    conversationLabel: (conversation) => (
-      String(conversation?.title || '').trim() || t('toast.untitledConv')
-    ),
-  },
-  warn: (message, error) => { console.warn(message, error); },
-});
+/* Restart batch-resume prompt (pending-resume.ts owns the policy; loaded lazily
+ * only when maybeShow() runs after boot, paying zero initial bundle bytes). */
+let _pendingResumePrompterPromise = null;
+function _ensurePendingResumePrompter() {
+  if (!_pendingResumePrompterPromise) {
+    _pendingResumePrompterPromise = loadPendingResumeModule().then(({ createPendingResumePrompter }) => (
+      createPendingResumePrompter({
+        loadPending: async () => {
+          const data = await Api.conversations.pendingResume();
+          return data && typeof data === 'object' ? data : null;
+        },
+        dismiss: (conversationIds) => (
+          Api.conversations.dismissPendingResume(conversationIds)
+        ),
+        showChoice: (config) => showChoice(config),
+        resumeConversation: (conversationId) => (
+          _resumeInterruptedConversationById(conversationId)
+        ),
+        openConversation: (conversationId) => {
+          if (typeof loadConversation === 'function') loadConversation(conversationId);
+        },
+        notify: (message) => {
+          if (typeof showToast === 'function') showToast(message, 'success');
+        },
+        copy: {
+          title: () => t('pendingResume.title'),
+          message: (count) => t('pendingResume.message', { count }),
+          resumeAll: (count) => t('pendingResume.resumeAll', { count }),
+          later: () => t('pendingResume.later'),
+          resumedToast: (count) => t('pendingResume.resumedToast', { count }),
+          conversationLabel: (conversation) => (
+            String(conversation?.title || '').trim() || t('toast.untitledConv')
+          ),
+        },
+        warn: (message, error) => { console.warn(message, error); },
+      })
+    )).catch((error) => {
+      _pendingResumePrompterPromise = null;
+      throw error;
+    });
+  }
+  return _pendingResumePrompterPromise;
+}
 runtimeScope.PendingResume = Object.freeze({
-  maybeShow: () => pendingResumePrompter.maybeShow(),
+  maybeShow: () => _ensurePendingResumePrompter().then((prompter) => prompter.maybeShow()),
 });
 const modelCapabilityTaxonomy = createModelCapabilityTaxonomy();
 const {
@@ -1381,6 +1356,22 @@ const _frameIsOurs = (frameOwnerId) => frameBelongsToOwner(
 );
 runtimeScope._frameIsOurs = _frameIsOurs;
 
+/** True while the full-viewport `#/world` office hides classic chat chrome
+ *  (no docked chat open). Used to defer hidden classic sidebar/presence/voice
+ *  and conversation-restore network work until the user actually enters chat. */
+function _worldHidesClassicChrome() {
+  if (typeof document === 'undefined') return false;
+  if (document.body?.dataset?.conversationDock === 'chat') return false;
+  const ws = document.body?.dataset?.workspace;
+  if (ws) return ws === 'world';
+  if (document.documentElement?.dataset?.landing === 'world') return true;
+  const hash = typeof location === 'object' && typeof location.hash === 'string'
+    ? location.hash
+    : '';
+  return hash === '#/world' || hash.startsWith('#/world/');
+}
+runtimeScope._worldHidesClassicChrome = _worldHidesClassicChrome;
+
 let katex;
 let html2canvas;
 let _featureFlags = {};
@@ -1422,7 +1413,7 @@ function apiUrl(path) {
  * (`@media(max-width:768px){ … OVERFLOW CONTAINMENT … }`) and the tablet-drawer
  * predicate (`@media(max-width:768px),(max-width:1024px) and (pointer:coarse)`).
  * If you change a number here, change it there too (guarded by
- * tests/agent_core/test_breakpoint_coordination.py).
+ * packages/tofu-core-rs/tests).
  *
  * `mobile` (768px, width-only) governs the phone compact layout + bottom sheet.
  * `tablet` (1024px, PAIRED WITH pointer:coarse) governs the portrait-tablet /
@@ -1510,7 +1501,10 @@ let _foldersLoaded = false;  // true after first loadFolders() completes
 
 /* ── (folders.js extracted here) ── */
 
-let activeConvId = sessionStorage.getItem('tofu_activeConvId') || null,
+let activeConvId = (() => {
+    try { return sessionStorage.getItem('tofu_activeConvId') || null; }
+    catch (_) { return null; }
+  })(),
   pendingImages = [],
   pdfProcessing = 0;  // counter: # of in-flight PDF text-parses (see upload.js)
 Object.defineProperties(runtimeScope, {
@@ -1544,7 +1538,7 @@ let fetchEnabled = true,
   searchMode = "multi",
   /* Two-tier capability dial (chat/studio). The ONE user-facing toolbar
    * control; setChatMode() expands it into the atomic tool flags above
-   * (mirrors the backend lib/tasks_pkg/chat_mode). 'studio' ⟺ a project is
+   * (mirrors the backend packages/tofu-tasks/src/chat_mode). 'studio' ⟺ a project is
    * attached, so the derived state stays truthful. Default 'chat' matches the
    * everyday all-rounder + DEFAULT_CHAT_MODE on the backend. (The old lean
    * 'air' tier merged into 'chat'; legacy air/pro normalise forward.) */
@@ -1552,11 +1546,11 @@ let fetchEnabled = true,
   /* Plan Mode — orthogonal read-only planning toggle (Codex plan.md
    * analogue). Composes with the chatMode dial instead of being a third
    * tier: planning WITH a project's read-only tools attached is the primary
-   * case. Backend authority: lib/tasks_pkg/plan_mode.py (assembly wire
+   * case. Backend authority: packages/tofu-tasks/src (assembly wire
    * filter + dispatch rejection lane + prompt contract). */
   planMode = false,
   /* Delegate Mode — the root agent only orchestrates; spawn_agents workers do
-   * all tool work. Backend authority: lib/tasks_pkg/delegate_mode.py. */
+   * all tool work. Backend authority: packages/tofu-tasks/src. */
   delegateMode = false,
   /* Per-conversation disabled tool rules (exact tool names, mcp__<server>__*,
    * or namespace:<ns>). Enforced authoritatively on backend with soft wire
@@ -1576,8 +1570,12 @@ function _safeJsonParse(raw, fallback) {
   try { return JSON.parse(raw); } catch (_) { return fallback; }
 }
 let serverModel = "aws.claude-opus-4.8";
+let serverProvider = "";
 let config = _safeJsonParse(
-  localStorage.getItem("claude_client_config"),
+  (() => {
+    try { return localStorage.getItem("claude_client_config"); }
+    catch (_) { return null; }
+  })(),
   {
     temperature: 1,
     maxTokens: 128000,
@@ -1619,7 +1617,7 @@ function generateId() {
 /* Client-side stable message id (Step 1 of unified chatInner rendering).
  *
  * The server backfills every persisted message with a UUID `_msgId` via
- * lib/tasks_pkg/manager.py:_assign_message_ids.  But a freshly created
+ * packages/tofu-tasks/src.  But a freshly created
  * client-side message (optimistic user push, streaming assistant
  * placeholder, image-gen result, …) is rendered into the DOM *before*
  * persistence — so the DOM has no stable handle for it yet.
@@ -1661,7 +1659,8 @@ function isNearBottom(threshold) {
 }
 function scrollToBottom(force) {
   runtimeScope.ConversationSurfacePresentation?.followLatest?.({ force: Boolean(force) });
-  _updateScrollToBottomBtn();
+  if (force) _updateScrollToBottomBtn();
+  else _scheduleScrollToBottomBtnUpdate();
 }
 function scrollChatToBottom() {
   runtimeScope.ConversationSurfacePresentation?.followLatest?.();
@@ -1670,17 +1669,31 @@ function scrollChatToBottom() {
 function _updateScrollToBottomBtn() {
   document.getElementById("scrollToBottomBtn")?.classList.toggle("visible", !isNearBottom(120));
 }
+let _scrollToBottomBtnFrame = 0;
+function _scheduleScrollToBottomBtnUpdate() {
+  if (typeof requestAnimationFrame !== "function") {
+    _updateScrollToBottomBtn();
+    return;
+  }
+  if (_scrollToBottomBtnFrame) return;
+  _scrollToBottomBtnFrame = requestAnimationFrame(() => {
+    _scrollToBottomBtnFrame = 0;
+    _updateScrollToBottomBtn();
+  });
+}
 if (typeof window !== "undefined") {
   runtimeScope.scrollChatToBottom = scrollChatToBottom;
   runtimeScope._updateScrollToBottomBtn = _updateScrollToBottomBtn;
+  runtimeScope._scheduleScrollToBottomBtnUpdate = _scheduleScrollToBottomBtnUpdate;
 }
 
 function getToolRoundsFromMsg(msg) {
-  // execute_tools is a wire/protocol adapter, not user-visible work. Keep the
+  // Batch execution gateways (legacy execute_tools and unified JSON-batch
+  // execute) are wire/protocol adapters, not user-visible work. Keep the
   // persisted round intact for replay and diagnostics, but project only its
   // real child tools into every chat renderer.
   const visible = (rounds) => (rounds || []).filter(
-    (r) => !(r && r.toolName === "execute_tools"));
+    (r) => !isBatchExecutionGateway(r));
   // The inject sidecars must be rehydrated onto REAL rounds too, not only
   // onto the empty base — after a reload or turn-projection refresh a
   // turn normally has both. Returning `msg.toolRounds` directly here dropped
@@ -1808,12 +1821,14 @@ function _rehydrateInjectRows(msg, base) {
   for (const s of steer) {
     if (s.deliveryState === 'queued') continue; // now owns a queued human Turn
     const rnd = s.round || 0;
-    if (_has(r => r._userSteerInject && r._steerKey === "steer:" + rnd)) continue;
+    const steerKey = String(s.commandId || s.blockId || ("steer:" + rnd));
+    if (_has(r => r._userSteerInject && r._steerKey === steerKey)) continue;
+    const steerOrdinal = out.filter(r => r && r._userSteerInject).length;
     _spliceInjectRow(out, {
-      roundNum: _INJECT_ROUND_BASE.steer + rnd,
+      roundNum: _INJECT_ROUND_BASE.steer + rnd * 1000 + steerOrdinal,
       status: "done",
       _userSteerInject: true,
-      _steerKey: "steer:" + rnd,
+      _steerKey: steerKey,
       steerRound: rnd,
       steerCount: s.count || 0,
       steerPreviews: Array.isArray(s.previews) ? s.previews : [],
@@ -1886,24 +1901,54 @@ if (typeof window !== "undefined") {
     catch (e) { return true; }
   }
 
-  function _push(lv, args) {
-    var parts = [];
-    for (var i = 0; i < args.length; i++) {
-      var a = args[i];
-      if (typeof a === 'string') { parts.push(a); continue; }
-      if (a && typeof a === 'object' && typeof a.message === 'string') {
-        parts.push(String(a.stack || ((a.name || 'Error') + ': ' + a.message)));
-        continue;
-      }
-      try {
-        var encoded = JSON.stringify(a);
-        parts.push(encoded === undefined ? String(a) : encoded);
-      }
-      catch (e) { parts.push(String(a)); }
+  function _formatArg(a) {
+    if (typeof a === 'string') return a;
+    if (a && typeof a === 'object' && typeof a.message === 'string') {
+      return String(a.stack || ((a.name || 'Error') + ': ' + a.message));
     }
-    var msg = parts.join(' ');
+    try {
+      var encoded = JSON.stringify(a);
+      return encoded === undefined ? String(a) : encoded;
+    } catch (e) {
+      return String(a);
+    }
+  }
+
+  function _formatArgs(args) {
+    if (!args.length) return '';
+    var parts = [];
+    var start = 0;
+    if (typeof args[0] === 'string' && args.length > 1) {
+      var idx = 1;
+      parts.push(args[0].replace(/%([%sdifoOc])/g, function (match, spec) {
+        if (spec === '%') return '%';
+        if (idx >= args.length) return match;
+        var val = args[idx++];
+        if (spec === 'c') return '';
+        if (spec === 'd' || spec === 'i') {
+          if (typeof val === 'bigint') return String(val);
+          return typeof val === 'symbol' ? 'NaN' : String(parseInt(String(val), 10));
+        }
+        if (spec === 'f') {
+          return typeof val === 'symbol' ? 'NaN' : String(parseFloat(String(val)));
+        }
+        return _formatArg(val);
+      }));
+      start = idx;
+    }
+    for (var i = start; i < args.length; i++) {
+      parts.push(_formatArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function _push(lv, args) {
+    var msg = _formatArgs(args);
     if (!msg) return;
-    if (msg.indexOf('/api/v4/logs/client') >= 0) return;   // recursion guard
+    // Recursion guard: transport.ts logs onError:'null' failures without the URL,
+    // so filter both the endpoint path and the server's relay failure message.
+    if (msg.indexOf('/api/v4/logs/client') >= 0
+        || msg.indexOf('browser log batch could not be durably stored') >= 0) return;
     if (msg.length > MAX_MSG) msg = msg.slice(0, MAX_MSG) + '…';
     var last = buf[buf.length - 1];
     if (last && last.lv === lv && last.msg === msg) {      // spam fold
@@ -1966,7 +2011,7 @@ if (typeof window !== "undefined") {
     }
     flushing = true;
     // Route through the ONE frontend→backend seam (the api.js isolation rule,
-    // tests/frontend/test_frontend_api_isolation.py): Api.logs.clientRelay carries
+    // frontend/src): Api.logs.clientRelay carries
     // keepalive + silent-drop itself. Api absent = the bundle has not finished
     // evaluating (early pagehide) — drop the batch rather than hand-roll a
     // second channel (the never-amplify doctrine).
@@ -2193,7 +2238,8 @@ async function loadFolderMembers(id) {
   try {
     const env = typeof Api !== 'undefined' && Api.conversations && Api.conversations.listByFolder
       ? await Api.conversations.listByFolder(id) : null;
-    const rows = env && Array.isArray(env.items) ? env.items : [];
+    const rows = env && Array.isArray(env.items)
+      ? env.items.map(row => ({ ...row, busy: row?.busy === true })) : [];
     if (typeof mergeConversationCatalogRows === 'function') {
       mergeConversationCatalogRows(rows);
     }
@@ -2323,7 +2369,7 @@ if (['medium','high','xhigh','max'].includes(config.preset) && !config.thinkingD
 }
 delete config.effort; // clean up legacy key
 delete config.preset; // clean up — no longer used
-if (!config.defaultThinkingDepth) config.defaultThinkingDepth = 'medium';  // always set — no downstream || 'medium' needed
+if (!config.defaultThinkingDepth) config.defaultThinkingDepth = 'high';  // CLI-grade default depth — no downstream || 'high' needed
 if (!config.thinkingDepth) config.thinkingDepth = config.defaultThinkingDepth;
 // Migrate legacy hardcoded imageMaxWidth=1024 (the bug behind the "uploaded
 // images are blurry" complaint). Old default was 1024+JPEG q=0.85, more
@@ -2336,7 +2382,11 @@ if (config.imageMaxWidth === 1024) config.imageMaxWidth = 0;
 // lib.conv_config.AUTO_TRANSLATE_DEFAULT so the toolbar toggle display and
 // every trigger path agree (the historical three-way default split).
 let autoTranslate = _safeJsonParse(
-  localStorage.getItem("claude_auto_translate"), false,
+  (() => {
+    try { return localStorage.getItem("claude_auto_translate"); }
+    catch (_) { return null; }
+  })(),
+  false,
 );
 
 let projectState = {
@@ -2364,25 +2414,25 @@ let autoApplyWrites = true;
 // NOTE: the old client-side `pricingData` + `loadPricing()` pair was removed
 // (2026-06) — it fetched /api/v4/pricing into a write-only variable and called
 // a `_updatePricingDisplay()` that no longer exists. Cost math is now
-// server-authoritative (lib/cost.py + lib/pricing.py via calcCostCny), and the
+// server-authoritative (packages/tofu-core-utils/src/cost_engine.rs + packages/tofu-core-utils/src/pricing via calcCostCny), and the
 // settings model-picker reads `_modelPricingCache` (from /api/server-config),
 // not this. Nothing consumed `pricingData`.
 
 /* ── Pricing tables (server-side authoritative) ───────────────────────
- * Cost-from-usage math now lives in lib/cost.py (port of the old
+ * Cost-from-usage math now lives in packages/tofu-core-utils/src/cost_engine.rs (port of the old
  * calcCostCny). The ONLY pricing data we still keep client-side is the
  * { model_id → {input, output} } map used by settings.js to render the
  * pricing column in the model picker — settings UI is display-only.
  *
  * The per-provider override map (`_providerPricingCache`) and the
  * per-tier Qwen / Gemini / MiniMax / Doubao tables that previously
- * lived here have all moved server-side (lib/pricing.py).  Removing
+ * lived here have all moved server-side (packages/tofu-core-utils/src/pricing).  Removing
  * them dropped ~70 lines of duplicate state out of the bundle.
  */
 let _modelPricingCache = null;  // populated from /api/server-config (settings.js display)
 // ── Cost calculation (server-authoritative) ──
 //
-// Pricing policy lives in lib/cost.py + lib/pricing.py. The browser uses only:
+// Pricing policy lives in packages/tofu-core-utils/src/cost_engine.rs + packages/tofu-core-utils/src/pricing. The browser uses only:
 //   POST /api/v4/messages/cost/batch  → one batch for synchronous render misses
 //
 // Render paths call calcCostCny(usage, model, provider) synchronously.
@@ -2402,18 +2452,32 @@ const _COST_CACHE_MAX = 512;
 const _COST_BATCH_MAX = 512;
 let _costBatchScheduled = false;
 
+function _usageCountsForCost(usage) {
+  if (!usage || typeof usage !== 'object') return { inp: 0, out: 0, cw: 0, cr: 0, thk: 0 };
+  if (typeof normalizeTokenUsage === 'function') {
+    const n = normalizeTokenUsage(usage);
+    return {
+      inp: n.totalInputTokens ?? n.inputTokens ?? 0,
+      out: n.outputTokens ?? 0,
+      cw: n.cacheWriteTokens ?? 0,
+      cr: n.cacheReadTokens ?? 0,
+      thk: n.thinkingTokens ?? 0,
+    };
+  }
+  return {
+    inp: usage.prompt_tokens || usage.input_tokens || usage.inputTokens || 0,
+    out: usage.completion_tokens || usage.output_tokens || usage.outputTokens || 0,
+    cw: usage.cache_write_tokens || usage.cache_creation_input_tokens || 0,
+    cr: usage.cache_read_tokens || usage.cache_read_input_tokens || 0,
+    thk: usage.reasoning_tokens || usage.thinking_tokens || 0,
+  };
+}
+
 function _costFingerprint(usage, modelId, providerId) {
   if (!usage) return '';
+  const { inp, out, cw, cr, thk } = _usageCountsForCost(usage);
   // Order-stable, compact key. Token counts uniquely identify the math.
-  return [
-    modelId || '',
-    providerId || '',
-    usage.prompt_tokens || usage.input_tokens || 0,
-    usage.completion_tokens || usage.output_tokens || 0,
-    usage.cache_write_tokens || usage.cache_creation_input_tokens || 0,
-    usage.cache_read_tokens || usage.cache_read_input_tokens || 0,
-    usage.reasoning_tokens || usage.thinking_tokens || 0,
-  ].join('|');
+  return [modelId || '', providerId || '', inp, out, cw, cr, thk].join('|');
 }
 
 function _resolveModelId(modelOrPreset) {
@@ -2499,11 +2563,7 @@ function _queueCostLookup(fp, usage, modelId, providerId) {
 function calcCostCny(usage, modelOrPreset, providerId) {
   if (!usage) return null;
   // Trivial-zero short-circuit (avoid even a fetch round-trip).
-  const inp = usage.prompt_tokens || usage.input_tokens || 0;
-  const out = usage.completion_tokens || usage.output_tokens || 0;
-  const cw  = usage.cache_write_tokens || usage.cache_creation_input_tokens || 0;
-  const cr  = usage.cache_read_tokens || usage.cache_read_input_tokens || 0;
-  const thk = usage.reasoning_tokens || usage.thinking_tokens || 0;
+  const { inp, out, cw, cr, thk } = _usageCountsForCost(usage);
   if (inp === 0 && out === 0 && cw === 0 && cr === 0 && thk === 0) return null;
 
   const modelId = _resolveModelId(modelOrPreset);
@@ -2519,122 +2579,209 @@ function formatCny(val) {
   return "¥" + val.toFixed(4);
 }
 /* ===== migrated source: core/debug_state.js ===== */
-/* Thin compatibility port; collection, bounds, and lifecycle are typed. */
-const _debugRuntimeOwner = createDebugRuntimeOwner({
-  now: () => Date.now(),
-  writeConsole: (level, message) => console.log(`[${level}]`, message),
-  warnConsole: (message, error) => console.warn(message, error),
-  currentUrl: () => location.href,
-  userAgent: () => navigator.userAgent,
-  conversationCount: () => conversations?.length || 0,
-  report: (payload) => Api.clientError.report(payload),
-  subscribeError: (listener) => {
-    window.addEventListener('error', listener);
-    return () => window.removeEventListener('error', listener);
-  },
-  subscribeUnhandledRejection: (listener) => {
-    window.addEventListener('unhandledrejection', listener);
-    return () => window.removeEventListener('unhandledrejection', listener);
-  },
-  resolveClipboardWrite: () => {
-    const clipboard = navigator.clipboard;
-    return clipboard?.writeText ? (text) => clipboard.writeText(text) : null;
-  },
-  createClipboardTextarea: () => document.createElement('textarea'),
-  appendClipboardTextarea: (textarea) => document.body.appendChild(textarea),
-  removeClipboardTextarea: (textarea) => textarea.remove(),
-  executeClipboardCopy: () => { document.execCommand('copy'); },
-  activeConversationId: () => activeConvId,
-  conversations: () => conversations,
-  config: () => config,
-  visible: () => Boolean(debugVisible),
-  setVisible: (value) => { debugVisible = value; },
-  readTurnState: (conversationId) =>
-    runtimeScope.ConversationTurnRead?.state?.(conversationId),
-});
-_debugRuntimeOwner.start();
-retainedCompositionLifecycle.add(() => _debugRuntimeOwner.dispose());
-const debugLog = _debugRuntimeOwner.debugLog;
-const _reportClientError = _debugRuntimeOwner.reportClientError;
-function _safeClipboardWrite(text) {
-  return _debugRuntimeOwner.safeClipboardWrite(text);
-}
-const _riTaskIdForRound = _debugRuntimeOwner.taskIdForRound;
-const DebugShellState = _debugRuntimeOwner.shellState;
-runtimeScope.__tofuDiagRing = _debugRuntimeOwner.diagnosticRing;
+/* Lean cold-boot diagnostics proxy; owner + crash journal + responsiveness
+ * monitor wiring live in lazy `diag-boot-runtime.generated.js` (`core/debug_boot.js`)
+ * loaded post-boot or on first client error. */
+let _debugRuntimeOwner = null;
+let _debugBootPromise = null;
+let _debugRuntimeDisposed = false;
+let _bootReadySeen = false;
+const _earlyDiagRing = [];
+const _pendingClientErrors = [];
+const _pendingDebugSnapshots = [];
+const _earlyDebugCache = Object.create(null);
+const _earlyDebugRequests = Object.create(null);
+runtimeScope.__tofuDiagRing = _earlyDiagRing;
 
-// Crash breadcrumbs live in this tab's sessionStorage so they survive a
-// renderer crash; the next page instance reports them once boot is ready.
-// A visible page also publishes an origin record, so that any later tab of the
-// same owner and browser session reports it if the page's tab was closed instead.
-const _pageCrashJournal = startPageCrashJournal({
-  storage: window.sessionStorage,
-  lifecycle: window,
-  wasDiscarded: () => Boolean(document.wasDiscarded),
-  hasOpener: () => Boolean(window.opener),
-  navigationType: () => performance.getEntriesByType?.('navigation')?.[0]?.type || '',
-  now: () => Date.now(),
-  newInstanceId: () => newPageInstanceId(crypto),
-  environment: () => crashEnvironment(navigator, document),
-  context: () => crashContext(location.hash, activeConvId,
-    runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
-  crashReport: window.crashReport || null,
-  originStorage: resolveBrowserLocalStorage() ?? null,
-  locks: navigator.locks ?? null,
-  browserSession: () => browserSessionId(document, () => newPageInstanceId(crypto),
-    location.protocol === 'https:'),
-  visibility: document,
-});
-const _disposePageCrashInputs = installPageCrashInputs(_pageCrashJournal, window, console);
-const _sendPendingPageCrashes = () => {
-  // Another tab's record is reported only to its own owner.
-  void initCurrentUserId()
-    .then((ownerId) => _pageCrashJournal.noteOwner(ownerId))
-    .then(() => _pageCrashJournal.sendPending((report) => Api.clientCrash.report(report).catch((error) => {
-      // The server refused the report itself; resending it cannot succeed.
-      if (error?.status === 400 || error?.status === 413) return null;
-      throw error;
-    })));
+const _onEarlyWindowError = (event) => {
+  if (_debugRuntimeOwner) return;
+  _reportClientError(`[uncaught] ${String(event?.message ?? '')}`, {
+    source: event?.filename,
+    line: event?.lineno,
+    col: event?.colno,
+    stack: String(event?.error?.stack ?? '').slice(0, 1000),
+  });
 };
-window.addEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-// The composition is destroyed by an earlier-registered final-pagehide
-// listener; the journal itself stays installed so that pagehide still clears
-// the alive marker (otherwise every clean reload would read as a crash).
+const _onEarlyUnhandledRejection = (event) => {
+  if (_debugRuntimeOwner) return;
+  const reason = event?.reason;
+  _reportClientError(`[unhandledRejection] ${String(reason?.message ?? reason ?? 'unknown')}`, {
+    stack: String(reason?.stack ?? '').slice(0, 1000),
+  });
+};
+
+const _debugBootBridge = {
+  attached: false,
+  getOwner: () => _debugRuntimeOwner,
+  isDisposed: () => _debugRuntimeDisposed,
+  bootReadySeen: () => _bootReadySeen,
+  getVisible: () => Boolean(debugVisible),
+  setVisible: (value) => { debugVisible = Boolean(value); },
+  ensureDebugRuntimeOwner: null,
+  startResponsiveness: null,
+  onBootReady: null,
+  noteContext: null,
+  disposeResponsiveness: null,
+  installOwner(owner) {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('error', _onEarlyWindowError);
+      window.removeEventListener('unhandledrejection', _onEarlyUnhandledRejection);
+    }
+    if (_earlyDiagRing.length) {
+      owner.diagnosticRing.push(..._earlyDiagRing);
+      if (owner.diagnosticRing.length > 80) {
+        owner.diagnosticRing.splice(0, owner.diagnosticRing.length - 80);
+      }
+    }
+    runtimeScope.__tofuDiagRing = owner.diagnosticRing;
+    Object.assign(owner.shellState.cache, _earlyDebugCache);
+    Object.assign(owner.shellState.requests, _earlyDebugRequests);
+    _debugRuntimeOwner = owner;
+    while (_pendingDebugSnapshots.length) {
+      const [taskId, snapshot] = _pendingDebugSnapshots.shift();
+      owner.shellState.recordSnapshot(taskId, snapshot);
+    }
+    while (_pendingClientErrors.length) {
+      const [msg, extra] = _pendingClientErrors.shift();
+      owner.reportClientError(msg, extra);
+    }
+  },
+};
+runtimeScope._debugBootBridge = _debugBootBridge;
+
+function _ensureDiagBoot() {
+  if (_debugRuntimeDisposed) return Promise.resolve(null);
+  if (_debugBootBridge.attached) return Promise.resolve(_debugBootBridge);
+  if (!_debugBootPromise) {
+    const loader = runtimeScope._loadDiagBootRuntime;
+    if (typeof loader !== 'function') return Promise.resolve(null);
+    const pending = Promise.resolve(loader()).then(() => _debugBootBridge).catch((error) => {
+      if (_debugBootPromise === pending) _debugBootPromise = null;
+      console.warn('[DebugBoot] lazy load failed:', error);
+      return null;
+    });
+    _debugBootPromise = pending;
+  }
+  return _debugBootPromise;
+}
+
+function _ensureDebugRuntimeOwner() {
+  if (_debugRuntimeOwner) return Promise.resolve(_debugRuntimeOwner);
+  return _ensureDiagBoot().then((bridge) => (
+    bridge && typeof bridge.ensureDebugRuntimeOwner === 'function'
+      ? bridge.ensureDebugRuntimeOwner()
+      : null
+  ));
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('error', _onEarlyWindowError);
+  window.addEventListener('unhandledrejection', _onEarlyUnhandledRejection);
+}
+
+const _onBootReadyForCrashes = () => {
+  _bootReadySeen = true;
+  _debugBootBridge.onBootReady?.();
+};
+window.addEventListener('tofu:boot-ready', _onBootReadyForCrashes);
+
 retainedCompositionLifecycle.add(() => {
-  window.removeEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-  _disposePageCrashInputs();
+  _debugRuntimeDisposed = true;
+  window.removeEventListener('tofu:boot-ready', _onBootReadyForCrashes);
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('error', _onEarlyWindowError);
+    window.removeEventListener('unhandledrejection', _onEarlyUnhandledRejection);
+  }
+  _debugBootBridge.disposeResponsiveness?.();
+  _debugRuntimeOwner?.dispose();
+  _debugRuntimeOwner = null;
 });
 
-// Passive diagnostics use the canonical read service and the existing relay.
-const _responsivenessInteractions = createBrowserInteractionContext(document, () => performance.now());
-retainedCompositionLifecycle.add(() => _responsivenessInteractions.dispose());
-const _responsivenessMonitor = startBrowserResponsivenessMonitor({
-  now: () => performance.now(),
-  wallNow: () => Date.now(),
-  schedule: window,
-  lifecycle: window,
-  interactionContext: (startMs, endMs) => _responsivenessInteractions.context(startMs, endMs),
-  timeOriginMs: performance.timeOrigin,
-  visibility: document,
-  observe: (type, receive) => {
-    if (typeof PerformanceObserver === 'undefined'
-        || !PerformanceObserver.supportedEntryTypes.includes(type)) return null;
-    const observer = new PerformanceObserver((list) => receive(list.getEntries()));
-    observer.observe({ type, buffered: false });
-    return { disconnect: () => observer.disconnect(), takeRecords: () => observer.takeRecords() };
+function debugLog(message, level = 'INFO') {
+  if (_debugRuntimeOwner) {
+    _debugRuntimeOwner.debugLog(message, level);
+    return;
+  }
+  console.log(`[${level}]`, message);
+  const line = `[${new Date().toISOString()}] [${level}] ${String(message ?? '').slice(0, 4000)}`;
+  _earlyDiagRing.push(line);
+  if (_earlyDiagRing.length > 80) _earlyDiagRing.shift();
+}
+
+function _reportClientError(message, extra) {
+  if (_debugRuntimeOwner) {
+    _debugRuntimeOwner.reportClientError(message, extra);
+    return;
+  }
+  _pendingClientErrors.push([message, extra]);
+  void _ensureDebugRuntimeOwner();
+}
+
+function _safeClipboardWrite(text) {
+  if (_debugRuntimeOwner) return _debugRuntimeOwner.safeClipboardWrite(text);
+  const value = String(text ?? '');
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null;
+  if (clipboard?.writeText) {
+    return clipboard.writeText(value).catch(() =>
+      _ensureDebugRuntimeOwner().then((owner) => owner?.safeClipboardWrite(value)));
+  }
+  return _ensureDebugRuntimeOwner().then((owner) => owner?.safeClipboardWrite(value));
+}
+
+function _riTaskIdForRound(round) {
+  if (_debugRuntimeOwner) return _debugRuntimeOwner.taskIdForRound(round);
+  if (round && typeof round === 'object') {
+    const direct = round.taskId ?? round._taskId;
+    if (direct) return String(direct);
+  }
+  return '';
+}
+
+const DebugShellState = Object.freeze({
+  get activeConversationId() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.activeConversationId : activeConvId;
   },
-  context: () => responsivenessContext(activeConvId,
-    runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
-  memory: () => performance.memory ?? null,
-  domElementCount: () => document.getElementsByTagName('*').length,
-  report: (message) => {
-    console.warn(message);
-    const evidence = freezeEvidenceFromReport(message);
-    if (evidence) _pageCrashJournal.recordFreeze(evidence);
-    runtimeScope.__clientLogRelay?.flush({ urgent: true });
+  get conversations() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.conversations : conversations;
   },
+  get config() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.config : config;
+  },
+  get visible() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.visible : Boolean(debugVisible);
+  },
+  set visible(value) {
+    if (_debugRuntimeOwner) _debugRuntimeOwner.shellState.visible = Boolean(value);
+    else debugVisible = Boolean(value);
+  },
+  get cache() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.cache : _earlyDebugCache;
+  },
+  get requests() {
+    return _debugRuntimeOwner ? _debugRuntimeOwner.shellState.requests : _earlyDebugRequests;
+  },
+  recordSnapshot(taskId, snapshot) {
+    if (_debugRuntimeOwner) {
+      _debugRuntimeOwner.shellState.recordSnapshot(taskId, snapshot);
+      return;
+    }
+    _pendingDebugSnapshots.push([taskId, snapshot]);
+    void _ensureDebugRuntimeOwner();
+  },
+  reportError: _reportClientError,
 });
-retainedCompositionLifecycle.add(() => _responsivenessMonitor.dispose());
+
+const _schedulePostBootDiag = () => {
+  if (_debugRuntimeDisposed) return;
+  void _ensureDiagBoot().then((bridge) => {
+    if (!_debugRuntimeDisposed) bridge?.startResponsiveness?.();
+  });
+};
+if (typeof window !== 'undefined' && typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(_schedulePostBootDiag);
+} else {
+  queueMicrotask(_schedulePostBootDiag);
+}
 /* ===== migrated source: core/brand_logo.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
    core/brand_logo.js — THE single source of the brand mascot URL
@@ -2660,7 +2807,7 @@ retainedCompositionLifecycle.add(() => _responsivenessMonitor.dispose());
    So: do NOT reintroduce a skin list, a Settings picker, or a localStorage
    preference here. Judging brand art still requires seeing it in place — but
    the way to do that is to swap the shipped asset behind a bumped LOGO_VER
-   on a branch, not to ship a wardrobe to users. tests/mcp_protocol/test_brand_mascot_single.py
+   on a branch, not to ship a wardrobe to users. packages/tofu-mcp/tests
    holds this as a ratchet: the module must resolve exactly one URL.
 
    Every render site MUST go through brandLogoImgAttrs() (or, for the two
@@ -2675,7 +2822,7 @@ retainedCompositionLifecycle.add(() => _responsivenessMonitor.dispose());
 (function () {
   /* Bump on every change to the mascot art (defeats the 24h icon cache).
    * index.html's two static tags carry this same token — keep them in sync;
-   * tests/mcp_protocol/test_brand_mascot_single.py asserts they match. */
+   * packages/tofu-mcp/tests asserts they match. */
   var LOGO_VER = '20260729a';
 
   /* The one shipped mascot. */
@@ -2732,6 +2879,9 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
   if (settings.externalRuntime !== undefined)
     conv.externalRuntime = settings.externalRuntime && typeof settings.externalRuntime === 'object'
       ? Object.assign({}, settings.externalRuntime) : null;
+  if (settings.workerRuntime !== undefined)
+    conv.workerRuntime = settings.workerRuntime && typeof settings.workerRuntime === 'object'
+      ? Object.assign({}, settings.workerRuntime) : null;
   for (const key of ['provider_id', 'thinkingDepth', 'searchMode', 'imageGenModel', 'source', 'clonedFrom']) {
     if (settings[key]) conv[key] = settings[key];
   }
@@ -2745,12 +2895,23 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
   ]) {
     if (settings[key] !== undefined) conv[key] = settings[key];
   }
+  if (projection === 'full' || settings.desktopControlEnabled !== undefined)
+    conv.desktopControlEnabled = settings.desktopControlEnabled ?? null;
   if (settings.planMode !== undefined) conv.planMode = settings.planMode === true;
   if (settings.delegateMode !== undefined) conv.delegateMode = settings.delegateMode === true;
   if (settings.disabledTools !== undefined) {
     conv.disabledTools = Array.isArray(settings.disabledTools)
       ? settings.disabledTools.filter(item => typeof item === 'string' && item.trim())
       : [];
+  }
+  if (settings.toolProfile !== undefined) {
+    const rawProfile = typeof settings.toolProfile === 'string'
+      ? settings.toolProfile.trim().toLowerCase() : '';
+    conv.toolProfile = (rawProfile === 'minimal' || rawProfile === 'minimal_coding' || rawProfile === 'minimal-coding')
+      ? 'minimal'
+      : (rawProfile === 'coding' || rawProfile === 'coding_with_search' || rawProfile === 'coding-with-search')
+        ? 'coding'
+        : 'full';
   }
   if (settings.autoApply !== undefined) conv.autoApply = settings.autoApply !== false;
   if (settings.imageGenProviderId !== undefined) conv.imageGenProviderId = settings.imageGenProviderId || '';
@@ -2833,6 +2994,7 @@ function _newCatalogShell(row) {
     createdAt,
     updatedAt: row.updatedAt || row.updated_at || row.cachedAt || createdAt,
   };
+  if (row.busy === true) shell._serverBusy = true;
   const revision = _catalogRevision(row);
   if (revision !== null) shell._serverRev = revision;
   if (typeof _applySettingsToConv === 'function') {
@@ -2868,6 +3030,9 @@ function _mergeCatalogRow(local, row) {
       _applySettingsToConv(local, row.settings || {});
     }
   }
+  // Catalog responses carry an authoritative boolean busy flag; local-only
+  // merges omit it and must not clear the server's live-job projection.
+  if (!revisionOlder && typeof row.busy === 'boolean') local._serverBusy = row.busy;
   /* A catalog response can arrive after a fresher Turn snapshot. Never let an
    * older revision rewind the count or re-arm hydration from stale metadata. */
   if (!revisionOlder) local._serverTurnCount = count;
@@ -2894,9 +3059,16 @@ function _mergeCatalogRow(local, row) {
  * in-flight set is per conversation so a wake for one page never swallows
  * another page's busy rows. */
 const _serverBusyWakesInFlight = new Set();
+const _deferredBusyWakeIds = new Set();
 function _wakeServerBusyConversations(rows) {
   const turnStore = runtimeScope.ConversationTurnStore;
   if (!turnStore?.wakeConversation) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+    for (const row of rows || []) {
+      if (row?.busy && row.id) _deferredBusyWakeIds.add(row.id);
+    }
+    return;
+  }
   const targets = [];
   for (const row of rows || []) {
     if (!row?.busy || !row.id || _serverBusyWakesInFlight.has(row.id)) continue;
@@ -2921,6 +3093,13 @@ function _wakeServerBusyConversations(rows) {
     for (const conv of targets) _serverBusyWakesInFlight.delete(conv.id);
   });
 }
+runtimeScope.flushDeferredBusyWakes = () => {
+  if (!_deferredBusyWakeIds.size) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+  const pending = [..._deferredBusyWakeIds].map((id) => ({ id, busy: true }));
+  _deferredBusyWakeIds.clear();
+  _wakeServerBusyConversations(pending);
+};
 
 /** Merge any folder/pagination/catalog rows through the same shell rules. */
 function mergeConversationCatalogRows(rows) {
@@ -2982,7 +3161,9 @@ async function hydrateConversationCatalogFromCache() {
 }
 
 function _applyAuthoritativeConversationCatalogRows(rows, totalCount) {
-  const serverRows = rows.filter((row) => typeof row?.id === 'string' && row.id.length > 0);
+  const serverRows = rows
+    .filter((row) => typeof row?.id === 'string' && row.id.length > 0)
+    .map((row) => ({ ...row, busy: row.busy === true }));
   const serverIds = new Set(serverRows.map((row) => row.id));
   mergeConversationCatalogRows(serverRows);
 
@@ -3075,8 +3256,8 @@ const markdownRenderer = createMarkdownRenderer({
   maximumCacheEntries: 300,
   getEnvironment: () => ({
     document: typeof document === 'undefined' ? null : document,
-    parser: typeof marked === 'undefined' ? null : marked,
-    sanitizer: typeof DOMPurify === 'undefined' ? null : DOMPurify,
+    parser: typeof getLoadedMarked === 'function' ? getLoadedMarked() : null,
+    sanitizer: typeof getLoadedDOMPurify === 'function' ? getLoadedDOMPurify() : null,
     highlighter: typeof hljs === 'undefined' ? null : hljs,
     mathRenderer: typeof katex === 'undefined' ? null : katex,
     basePath: typeof BASE_PATH === 'undefined' ? '' : BASE_PATH,
@@ -3088,8 +3269,66 @@ const markdownRenderer = createMarkdownRenderer({
   ensureMath: () => typeof _ensureKatex === 'function' ? _ensureKatex() : undefined,
   ensureHighlightLanguage: typeof ensureHljsLanguage === 'function' ? ensureHljsLanguage : undefined,
   canEnsureHighlightLanguage: typeof canEnsureHljsLanguage === 'function' ? canEnsureHljsLanguage : undefined,
+  highlightCodeAsync: typeof highlightCodeInWorker === 'function' ? highlightCodeInWorker : undefined,
 });
+let _markdownVendorLoadPending = null;
+const _markdownVendorPendingConvs = new Set();
+function _activeMarkdownConversationId() {
+  if (typeof activeConvId === 'string' && activeConvId) return activeConvId;
+  if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.activeConvId === 'string' && runtimeScope.activeConvId) {
+    return runtimeScope.activeConvId;
+  }
+  return '';
+}
+function _requestMarkdownVendorLoad() {
+  const convId = _activeMarkdownConversationId();
+  if (convId) _markdownVendorPendingConvs.add(convId);
+  if (_markdownVendorLoadPending || typeof ensureMarkdownVendors !== 'function') return;
+  let loadPromise;
+  try {
+    loadPromise = ensureMarkdownVendors();
+  } catch (error) {
+    _markdownVendorPendingConvs.clear();
+    console.warn('[Markdown] lazy vendor load failed:', error);
+    return;
+  }
+  const pending = Promise.resolve(loadPromise)
+    .then(() => {
+      if (_markdownVendorLoadPending === pending) _markdownVendorLoadPending = null;
+      const pendingConvs = [..._markdownVendorPendingConvs];
+      _markdownVendorPendingConvs.clear();
+      if (typeof markdownRenderer !== 'undefined') markdownRenderer.clearCache();
+      if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+      const activeId = _activeMarkdownConversationId();
+      if (!activeId || !pendingConvs.includes(activeId)) return;
+      if (typeof runtimeScope !== 'undefined'
+          && typeof runtimeScope.requestAuthoritativeConversationRender === 'function') {
+        // ConversationSurface memoizes turns/blocks/thinking bodies by source text
+        // (not parser readiness); dispose the mounted fallback surface so every
+        // block that painted escaped `<pre>` rebuilds with marked + DOMPurify.
+        if (typeof _conversationSurfaceController !== 'undefined'
+            && _conversationSurfaceController?.isMounted?.(activeId)) {
+          _conversationSurfaceController.disposeConversation(activeId);
+        }
+        runtimeScope.requestAuthoritativeConversationRender(
+          activeId,
+          { force: true, forceScroll: false, hydrate: false },
+        );
+      }
+    })
+    .catch((error) => {
+      if (_markdownVendorLoadPending === pending) _markdownVendorLoadPending = null;
+      _markdownVendorPendingConvs.clear();
+      console.warn('[Markdown] lazy vendor load failed:', error);
+    });
+  _markdownVendorLoadPending = pending;
+}
 function renderMarkdown(text, options) {
+  if (text
+      && (typeof getLoadedMarked !== 'function' || !getLoadedMarked()
+          || typeof getLoadedDOMPurify !== 'function' || !getLoadedDOMPurify())) {
+    _requestMarkdownVendorLoad();
+  }
   return markdownRenderer.render(text, options);
 }
 function toggleCodeBlock(btn) {
@@ -3148,28 +3387,15 @@ function copyTableMarkdown(btn) {
 }
 /* ===== migrated source: core/toast.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
-   core/toast.js — extracted from core.js (split 2026-05-28)
+   core/toast.js — compatibility adapter over the single accessible
+   toast authority (`frontend/src/ui/toast.ts`).
 
-   Toast notifications.
-
-   This file is concatenated by Vite's module graph AFTER the slim
-   core.js shell — symbols share `window` scope so no exports needed.
+   Preserves all legacy `showToast` call forms (simple, UI-kit options,
+   4-arg detail, and 5-arg background/async options with convId/convTitle
+   click-to-jump-to-conversation) while emitting into the ONE `.ui-toast-region`
+   stack so two toast systems never compete or overlap.
    ═══════════════════════════════════════════════════════════════════ */
 
-/* ── Toast Notifications ── */
-/* Inline SVG icons (Lucide-style, 16px stroke) — NO emoji/text glyphs. */
-const _SVG = {
-  success: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
-  error:   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
-  warning: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
-  info:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
-};
-const _CLOSE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-
-/* Strip emoji/pictographs from displayed text — status is conveyed by the
-   typed SVG icon circle, so caller-supplied emoji prefixes (✅ 📝 ⚠️ …) are
-   redundant noise. Removes emoji + variation selectors, then trims leftover
-   leading separators/whitespace. */
 function _stripEmoji(s) {
   if (!s) return '';
   if (typeof s !== 'string') {
@@ -3185,184 +3411,85 @@ function _stripEmoji(s) {
 }
 
 const _toastTypes = {
-  success: { icon: _SVG.success, cls: 't-success', dur: 3000 },
-  error:   { icon: _SVG.error,   cls: 't-error',   dur: 6000 },
-  warning: { icon: _SVG.warning, cls: 't-warning', dur: 5000 },
-  warn:    { icon: _SVG.warning, cls: 't-warning', dur: 5000 },
-  info:    { icon: _SVG.info,    cls: 't-info',    dur: 3500 },
+  success: { variant: 'success', dur: 3000 },
+  error:   { variant: 'error',   dur: 6000 },
+  warning: { variant: 'warning', dur: 5000 },
+  warn:    { variant: 'warning', dur: 5000 },
+  info:    { variant: 'info',    dur: 3500 },
 };
 
-/* Chat-bubble glyph for the "which conversation triggered this" source badge. */
-const _CONV_SRC_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>';
-
 /**
- * showToast — flexible API:
- *   showToast("消息文本", "success")           ← simple (message + type)
- *   showToast("✅", "Title", "detail", 5000)   ← full   (icon, title, detail, ms)
- *
- * Optional 5th arg `opts` enriches a background/async notification so the user
- * knows WHERE it came from and WHAT to do:
- *   {
- *     convId, convTitle  → renders a clickable "from «title»" source badge;
- *                          clicking it (or the toast body) jumps to that
- *                          conversation via loadConversation(convId).
- *     hint               → a quieter guidance line ("what can you do?") shown
- *                          under the detail.
- *     onClick            → custom whole-toast click handler (overrides the
- *                          default jump-to-conversation).
- *   }
- * All opts fields are user-data-safe (escaped). Passing no opts is byte-
- * identical to the pre-existing behaviour.
+ * showToast — flexible API delegated to `ui/toast.ts`:
+ *   showToast("消息文本", "success")                 ← simple (message + type)
+ *   showToast("消息文本", "info", "detail", 5000)    ← typed with detail
+ *   showToast("✅", "Title", "detail", 5000, opts)   ← full (icon, title, detail, ms, opts)
  */
 function showToast(iconOrMsg, titleOrType, detail, durationMs, opts) {
-  const c = document.getElementById('toastContainer');
-  if (!c) return;
-
-  /* Typed owners may pass a UI-kit options object as the second argument.
-     It is a variant selector, never a full-form title: keep the message and
-     honor the variant instead of stringifying the object into the toast. */
+  let explicitDuration;
   if (titleOrType && typeof titleOrType === 'object') {
     const variant = titleOrType.variant;
+    if (typeof titleOrType.duration === 'number') explicitDuration = titleOrType.duration;
     titleOrType = typeof variant === 'string' && variant in _toastTypes
       ? variant : 'info';
   }
 
-  /* ── Detect which API form ── */
   const isSimple = !titleOrType || (typeof titleOrType === 'string' && titleOrType in _toastTypes);
-  let title, type, dur;
+  let title;
+  let type;
+  let dur;
 
   if (isSimple) {
-    type  = (titleOrType && titleOrType in _toastTypes) ? titleOrType : 'info';
+    type = (titleOrType && titleOrType in _toastTypes) ? titleOrType : 'info';
     title = iconOrMsg || '';
-    detail = null;
-    dur   = _toastTypes[type].dur;
+    dur = explicitDuration !== undefined
+      ? explicitDuration
+      : (typeof durationMs === 'number' ? durationMs : _toastTypes[type].dur);
   } else {
-    // Full form: showToast(icon, title, detail?, dur?)
-    // We fold icon into the title since the new design uses a typed icon circle
-    title  = titleOrType || '';
-    dur    = durationMs || 4000;
-    // Infer type from the icon/title text
-    if (/✅|✓|💡|saved|success/i.test(iconOrMsg + title)) type = 'success';
-    else if (/❌|✕|fail|error/i.test(iconOrMsg + title)) type = 'error';
-    else if (/⚠|warn/i.test(iconOrMsg + title)) type = 'warning';
+    title = titleOrType || '';
+    dur = typeof durationMs === 'number' ? durationMs : 4000;
+    if (/✅|✓|💡|saved|success/i.test(String(iconOrMsg) + String(title))) type = 'success';
+    else if (/❌|✕|fail|error/i.test(String(iconOrMsg) + String(title))) type = 'error';
+    else if (/⚠|warn/i.test(String(iconOrMsg) + String(title))) type = 'warning';
     else type = 'info';
   }
 
   const info = _toastTypes[type] || _toastTypes.info;
-  opts = opts || {};
+  const extra = opts && typeof opts === 'object' ? opts : {};
 
-  /* Type is already inferred above — now drop emoji from the visible text. */
-  title = _stripEmoji(title);
-  detail = _stripEmoji(detail);
-
-  /* ── Optional enrichments (escaped — these can carry user data) ──
-   * NOTE: `t()` is the global i18n fn; we deliberately do NOT shadow it with
-   * a local `t` (the toast element is `el` below) so `t()` stays reachable. */
-  const _esc = (typeof escapeHtml === 'function') ? escapeHtml : (s => String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;'));
+  const cleanTitle = _stripEmoji(title);
+  const cleanDetail = _stripEmoji(detail);
   const _tt = (typeof t === 'function') ? t : null;
-  let srcHtml = '';
-  const convId = opts.convId || '';
-  if (opts.convTitle) {
-    const fromLabel = _tt ? _tt('toast.fromConv') : 'from';
-    srcHtml =
-      `<span class="toast-conv-src">` +
-        _CONV_SRC_SVG +
-        `<span class="toast-conv-src-label">${_esc(fromLabel)}</span>` +
-        `<span class="toast-conv-src-title">${_esc(opts.convTitle)}</span>` +
-      `</span>`;
+  const convId = extra.convId || '';
+  const source = extra.convTitle
+    ? { label: _tt ? _tt('toast.fromConv') : 'from', title: String(extra.convTitle) }
+    : undefined;
+  const onClick = typeof extra.onClick === 'function'
+    ? extra.onClick
+    : (convId && typeof loadConversation === 'function'
+      ? () => loadConversation(convId)
+      : undefined);
+
+  const uiToast = typeof runtimeScope !== 'undefined' && typeof runtimeScope._uiToast === 'function'
+    ? runtimeScope._uiToast
+    : null;
+  if (uiToast) {
+    return uiToast(cleanDetail ? '' : cleanTitle, {
+      variant: info.variant,
+      title: cleanDetail ? cleanTitle : undefined,
+      detail: cleanDetail || undefined,
+      hint: extra.hint ? String(extra.hint) : undefined,
+      source,
+      duration: dur,
+      onClick,
+    });
   }
-  const hintHtml = opts.hint
-    ? `<span class="toast-hint">${_esc(opts.hint)}</span>` : '';
-
-  /* ── Build DOM ── */
-  const el = document.createElement('div');
-  el.className = 'toast ' + info.cls;
-  const _navigable = !!(convId && typeof loadConversation === 'function') || typeof opts.onClick === 'function';
-  if (_navigable) el.classList.add('toast-clickable');
-  el.innerHTML =
-    `<div class="toast-icon-wrap ${info.cls}">${info.icon}</div>` +
-    `<div class="toast-body">` +
-      srcHtml +
-      `<span class="toast-title">${_esc(title)}</span>` +
-      (detail ? `<span class="toast-detail">${_esc(detail)}</span>` : '') +
-      hintHtml +
-    `</div>` +
-    `<button class="toast-close" aria-label="close">${_CLOSE_SVG}</button>` +
-    `<div class="toast-progress ${info.cls}" style="width:100%;animation:toastTimer ${dur}ms linear forwards"></div>`;
-
-  /* ── Dismiss logic ── */
-  let timer, paused = false;
-  const dismiss = () => {
-    if (el._dismissed) return;
-    el._dismissed = true;
-    el.classList.add('removing');
-    setTimeout(() => el.remove(), 300);
-  };
-  el.querySelector('.toast-close').onclick = (e) => { e.stopPropagation(); dismiss(); };
-
-  /* ── Click-to-act: jump to the source conversation (or a custom action) ──
-   * A background/async toast is only useful if the user can act on it. The
-   * default action navigates to the conversation that triggered the event;
-   * opts.onClick overrides it. Clicking the close button is exempted above. */
-  if (_navigable) {
-    const act = (e) => {
-      if (e && e.target && e.target.closest && e.target.closest('.toast-close')) return;
-      try {
-        if (typeof opts.onClick === 'function') opts.onClick();
-        else if (convId && typeof loadConversation === 'function') loadConversation(convId);
-      } catch (err) { console.warn('[toast] click action failed', err); }
-      dismiss();
-    };
-    el.addEventListener('click', act);
-    const actionTarget = el.querySelector('.toast-body');
-    if (actionTarget) {
-      actionTarget.setAttribute('role', 'button');
-      actionTarget.setAttribute('tabindex', '0');
-      actionTarget.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          act(e);
-        }
-      });
-    }
-  }
-
-  c.appendChild(el);
-  timer = setTimeout(dismiss, dur);
-
-  /* Pause on hover */
-  const prog = el.querySelector('.toast-progress');
-  el.addEventListener('mouseenter', () => {
-    paused = true;
-    clearTimeout(timer);
-    if (prog) prog.style.animationPlayState = 'paused';
-  });
-  el.addEventListener('mouseleave', () => {
-    paused = false;
-    if (prog) prog.style.animationPlayState = 'running';
-    timer = setTimeout(dismiss, 1500);
-  });
+  return undefined;
 }
 
 
 /**
  * _ephemeralToast — a minimal "append a styled div to a scoped parent, fade it
- * out after N ms" toast. This is the shared skeleton behind the bespoke
- * scoped install toasts in the typed Memory/Skills feature chunks that
- * deliberately do NOT use the rich global showToast() —
- * they need their OWN parent + CSS class (in-modal placement, distinct
- * styling). De-dups the create/append/fade-remove plumbing while leaving each
- * caller its parent, class and duration.
- *
- * @param {Element} parent    node to append the toast to
- * @param {string}  className  full class string for the toast element
- * @param {string}  text       textContent (NOT html — safe by construction)
- * @param {number}  [ms=3500]  visible duration before fade-out
- * @param {boolean} [replace=true] remove existing toasts of the same class first
- * @returns {Element|null} the toast element (or null if parent missing)
+ * out after N ms" toast for modal-local install confirmations.
  */
 function _ephemeralToast(parent, className, text, ms, replace) {
   if (!parent) return null;
@@ -3391,11 +3518,29 @@ if (typeof window !== 'undefined') {
 runtimeScope.Api = createEndpointRegistry(requiredApiTransport, () =>
   typeof _i18nLang !== 'undefined' ? _i18nLang : 'zh');
 const Api = runtimeScope.Api;
+// Collapse the cold-boot waterfall (identity, language, config, routing,
+// folders, conversation catalog, pending resume) into one round-trip before
+// retained runtime sections fire their initial reads.
+if (typeof startWorkspaceBootstrap === 'function' && Api.bootstrap && typeof Api.bootstrap.get === 'function') {
+  const _setupRequested = typeof location === 'object' && typeof location.search === 'string'
+    && new URLSearchParams(location.search).get('setup') === '1';
+  const _bootstrapExclude = !_setupRequested
+    && typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()
+    ? ['modelRouting']
+    : undefined;
+  runtimeScope._workspaceBootstrapPromise = startWorkspaceBootstrap(
+    () => Api.bootstrap.get(_bootstrapExclude
+      ? { onError: 'null', timeout: 15000, exclude: _bootstrapExclude }
+      : { onError: 'null', timeout: 15000 }),
+    _bootstrapExclude ? { exclude: _bootstrapExclude } : undefined,
+  );
+}
 /* ===== migrated source: push.js ===== */
 /* Responsibility: multiplex non-conversation events over one /api/push socket.
    Entries: pushSubscribe, pushUnsubscribe, pushOnReconnect, pushOnBuildId,
    pushRpcRequest.
-   Dependencies: WebSocket, page visibility, apiUrl, and bounded timers.
+   Dependencies: WebSocket, page visibility, apiUrl, bounded timers, and
+   the backend-availability offline gate (runtimeScope bridge).
    Conversation turns retain resumable SSE; handlers receive wire events. */
 
 const _push = (() => {
@@ -3409,6 +3554,8 @@ const _push = (() => {
   let _everConnected = false;      // true once the FIRST onopen fired — distinguishes a genuine RECONNECT from the initial connect
   let _policyRefused = false;      // passive browser wake cannot bypass a 1008 refusal
   let _reconnectListeners = new Set();  // fn() called after a genuine reconnect (not the first connect)
+  let _statusListeners = new Set();     // fn(connected: boolean) called on connected edge transitions
+  let _lastPublishedConnected = false;
   let _pendingSends = [];          // control messages queued while disconnected ()
   // Correlated requests never use _pendingSends: replaying an RPC after a
   // reconnect would give an old request a new socket lifetime. The endpoint
@@ -3440,6 +3587,20 @@ const _push = (() => {
     return _pageHidden() ? Math.max(PING_HIDDEN_TIMEOUT_MS, foreground) : foreground;
   }
 
+  // While the availability monitor holds a confirmed-offline verdict, a
+  // reconnect attempt can only mint a browser connection-refused line; the
+  // monitor's single health-probe loop owns detection and its recovery path
+  // nudges pushConnect() once the phase is online again. Fail open when the
+  // bridge is absent (boot order, isolated tests).
+  function _backendOffline() {
+    try {
+      return typeof runtimeScope !== 'undefined'
+        && runtimeScope.BackendAvailabilityGate?.isOffline() === true;
+    } catch (error) {
+      return false;
+    }
+  }
+
   function _pageHidden() {
     // The Android WebView reports visible while backgrounded; the shell's
     // nativeVisibility bridge is the only reliable pocket signal there.
@@ -3453,6 +3614,10 @@ const _push = (() => {
   }
   let _pingTimer = null;
   let _pingTimeoutTimer = null;    // per-ping watchdog emits before the next tick
+  // A hidden tab releases its WebSocket so several open Tofu tabs cannot
+  // exhaust the browser's per-origin connection pool for foreground requests.
+  // Resuming reconnects and replays subscriptions; the server owns the work.
+  let _suspendedForHidden = false;
   // A socket that never opens is as dead as a silent open one: a client-side
   // forwarder can accept TCP while its tunnel carries no bytes, leaving the
   // browser's WebSocket in CONNECTING forever with no open/error/close event.
@@ -3476,7 +3641,7 @@ const _push = (() => {
     if (typeof value !== 'string' || value.length > 180 ||
         !/^main-[A-Za-z0-9_-]+\.js$/.test(value) || value === _lastBuildId) return;
     _lastBuildId = value;
-    for (const fn of _buildIdListeners) {
+    for (const fn of [..._buildIdListeners]) {
       try { fn(value); }
       catch (e) { console.error('[Push] build-id listener error:', e); }
     }
@@ -3485,9 +3650,16 @@ const _push = (() => {
   function _emitLatency() {
     // Stamp each reading for diagnostics and late-subscriber presentation.
     const reading = getLatency();
-    for (const fn of _latencyListeners) {
+    for (const fn of [..._latencyListeners]) {
       try { fn(reading); }
       catch (e) { console.error('[Push] latency listener error:', e); }
+    }
+    if (_connected !== _lastPublishedConnected) {
+      _lastPublishedConnected = _connected;
+      for (const fn of [..._statusListeners]) {
+        try { fn(_connected); }
+        catch (e) { console.error('[Push] status listener error:', e); }
+      }
     }
   }
 
@@ -3565,7 +3737,7 @@ const _push = (() => {
       return Promise.reject(signal.reason || _rpcError('Request aborted', 'aborted'));
     }
     if (!_socketIsOpen()) {
-      connect();
+      connect({ passive: true });
       return Promise.reject(_rpcError(
         'Control socket is unavailable', 'rpc_unavailable'));
     }
@@ -3604,6 +3776,7 @@ const _push = (() => {
   }
 
   function _sendPing() {
+    if (_suspendedForHidden) return;
     if (!_socketIsOpen()) return;
     // A still-outstanding ping older than the timeout means the pong never
     // came back AND no other frame arrived either (any inbound frame resets
@@ -3664,9 +3837,10 @@ const _push = (() => {
       _reconnectAttempt = 0;
     }
     if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-    _downReason = _policyRefused ? 'refused'
-      : latencyState === 'timeout' ? 'timeout'
-        : _connected ? 'dropped' : 'handshake';
+    _downReason = _suspendedForHidden ? 'suspended'
+      : _policyRefused ? 'refused'
+        : latencyState === 'timeout' ? 'timeout'
+          : _connected ? 'dropped' : 'handshake';
     _connected = false;
     _connectedAt = 0;
     _ws = null;
@@ -3711,7 +3885,29 @@ const _push = (() => {
     _pingTimer = setInterval(_sendPing, _pingIntervalMs());
   }
 
+  function _suspendForHidden() {
+    if (_suspendedForHidden) return;
+    _suspendedForHidden = true;
+    if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
+    const socket = _ws;
+    if (!socket) { _stopPinging(); return; }
+    _retireSocket(socket);
+    try { socket.close(); }
+    catch (e) { console.debug('[Push] hidden-tab close failed:', e); }
+  }
+
+  function _resumeFromHidden() {
+    if (!_suspendedForHidden) return;
+    _suspendedForHidden = false;
+    connect();
+  }
+
   function _refreshPingCadence() {
+    if (_pageHidden()) {
+      _suspendForHidden();
+      return;
+    }
+    _resumeFromHidden();
     if (!_connected) {
       // Activation is fresh demand even after a clean proxy close. Consume a
       // throttled retry now; connect() coalesces repeated browser wake signals.
@@ -3752,11 +3948,17 @@ const _push = (() => {
     _emitLatency();
   }
 
-  if (typeof document !== 'undefined' && document.addEventListener) {
-    document.addEventListener('visibilitychange', _refreshPingCadence);
+  if (runtimeScope.PageWakeCoordinator?.subscribe) {
+    runtimeScope.PageWakeCoordinator.subscribe(_refreshPingCadence);
+  } else {
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('visibilitychange', _refreshPingCadence);
+    }
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('online', _refreshPingCadence);
+    }
   }
   if (typeof window !== 'undefined' && window.addEventListener) {
-    window.addEventListener('online', _refreshPingCadence);
     window.addEventListener('pageshow', _refreshPingCadence);
   }
 
@@ -3765,7 +3967,7 @@ const _push = (() => {
   /* Per-socket correlation id, minted once per connect attempt.
    *
    * A browser `WebSocket` cannot set custom headers, so the id rides a QUERY
-   * PARAM instead of `X-Request-ID` (server.py::_resolve_inbound_rid honors
+   * PARAM instead of `X-Request-ID` (tofu-server::_resolve_inbound_rid honors
    * both channels, so it is one id space across transports). Reconnects mint
    * a FRESH id on purpose: each socket is its own session in the log, and
    * reusing one id across reconnects would merge unrelated lifetimes.
@@ -3822,7 +4024,14 @@ const _push = (() => {
       ? ['tofu.push.v1', 'tofu.origin-proof.' + proof] : [];
   }
 
-  function connect() {
+  function connect(options) {
+    const passive = Boolean(options && options.passive);
+    if (_pageHidden()) {
+      _suspendForHidden();
+      return;
+    }
+    if (_suspendedForHidden) return;
+    if (_backendOffline()) return;
     if (_ws && (_ws.readyState === WebSocket.OPEN || _ws.readyState === WebSocket.CONNECTING)) {
       // Already connected/connecting. If the socket is OPEN, onopen has
       // already fired (and won't fire again), so a late caller — e.g. the
@@ -3830,6 +4039,13 @@ const _push = (() => {
       // socket — would never get pinging started. Kick it off here; it's
       // idempotent (guarded by _pingTimer).
       if (_ws.readyState === WebSocket.OPEN && _connected) _startPinging();
+      return;
+    }
+
+    // Passive callers (pushSubscribe, send, rpc) must NEVER cancel an active
+    // exponential-backoff timer or bypass a 1008 policy refusal: resetting the
+    // retry schedule on every subscription caused 403/502 reconnect storms.
+    if (passive && (_reconnectTimer || _policyRefused)) {
       return;
     }
 
@@ -3899,7 +4115,7 @@ const _push = (() => {
        *   device's change), so a reconnect must trigger an immediate
        *   reconciliation — this is the third "回来即新" resume trigger. */
       if (_everConnected) {
-        for (const fn of _reconnectListeners) {
+        for (const fn of [..._reconnectListeners]) {
           try { fn(); } catch (e) { console.error('[Push] reconnect listener error:', e); }
         }
       }
@@ -3942,7 +4158,7 @@ const _push = (() => {
       const key = _key(channel, taskId);
       const handlers = _handlers.get(key);
       if (handlers) {
-        for (const fn of handlers) {
+        for (const fn of [...handlers]) {
           try { fn(frame); } catch (e) { console.error('[Push] Handler error:', e); }
         }
       }
@@ -3955,7 +4171,7 @@ const _push = (() => {
       if (globalKey !== key) {
         const globalHandlers = _handlers.get(globalKey);
         if (globalHandlers) {
-          for (const fn of globalHandlers) {
+          for (const fn of [...globalHandlers]) {
             try { fn(frame); } catch (e) { console.error('[Push] Global handler error:', e); }
           }
         }
@@ -3978,27 +4194,28 @@ const _push = (() => {
       // burn CPU reconnecting in a tight loop — onopen alone is not a
       // sufficient signal that the server is healthy.
       if (!_retireSocket(socket)) return;
-      if (e.code === 1000) return;                  // normal close
       // Policy refusal is terminal. RFC 6455's 1011 is an unexpected server
       // condition, not an authorization denial; it must recover like 1006.
       if (e.code === 1008) {
         console.warn(`[Push] Server closed with permanent code ${e.code} — not reconnecting`);
+        try {
+          window.dispatchEvent(new CustomEvent('tofu:push-policy-refused', { detail: { code: e.code } }));
+        } catch (_e) { /* ignore */ }
         return;
       }
-      // A latency observer may already own a replacement. The retired
-      // lifetime cannot schedule a retry behind that connection's verdict.
+      // Proxy idle timeouts and graceful server restarts send code 1000 on live
+      // tabs; reconnect cleanly instead of leaving push silently dead.
       if (!_ws) _scheduleReconnect();
     };
   }
 
   function _scheduleReconnect() {
-    if (_reconnectTimer) return;
-    // Full jitter (decorrelated): pick a random delay in [0, base], where
-    // base grows exponentially up to 30 s. Jitter is essential when many
-    // tabs / windows reconnect after the server bounces — without it they
-    // stampede in lockstep, hammer the server, and re-trigger the bounce.
+    if (_suspendedForHidden || _reconnectTimer || _backendOffline()) return;
+    // Equal jitter: pick a random delay in [0.5 * base, base], where base grows
+    // exponentially from 1 s up to 30 s. Keeps a strict non-zero floor (never
+    // 0–50ms spin storms on handshake refusal) while still desynchronizing tabs.
     const baseDelay = Math.min(1000 * Math.pow(1.5, _reconnectAttempt), 30000);
-    const delay = Math.random() * baseDelay;
+    const delay = Math.round(baseDelay * (0.5 + Math.random() * 0.5));
     _reconnectAttempt++;
     _reconnectTimer = setTimeout(() => {
       _reconnectTimer = null;
@@ -4024,7 +4241,7 @@ const _push = (() => {
     } else {
       // _handlers is the durable subscription source. onopen replays each
       // unique key exactly once; a second pending queue sent every key twice.
-      connect();
+      connect({ passive: true });
     }
   }
 
@@ -4065,7 +4282,7 @@ const _push = (() => {
         console.warn('[Push] send queue full — dropped oldest queued message');
       }
       _pendingSends.push(msg);
-      connect();   // ensure a reconnect is in flight so the queue drains
+      connect({ passive: true });   // ensure a reconnect is in flight without breaking backoff
     }
   }
 
@@ -4074,7 +4291,15 @@ const _push = (() => {
   function getLatency() {
     // lastInboundAt doubles as the proof-of-life ledger's public readout —
     // diagnostics can tell "socket silent for N ms" apart from "closed".
-    return { ms: _latencyMs, state: _latencyState, connected: _connected, downReason: _connected ? null : _downReason, at: Date.now(), lastInboundAt: _lastInboundAt };
+    return {
+      ms: _latencyMs,
+      state: _latencyState,
+      connected: _connected,
+      everConnected: _everConnected,
+      downReason: _connected ? null : _downReason,
+      at: Date.now(),
+      lastInboundAt: _lastInboundAt,
+    };
   }
 
   function onLatency(fn) {
@@ -4111,7 +4336,13 @@ const _push = (() => {
     return () => _buildIdListeners.delete(fn);
   }
 
-  return { connect, subscribe, unsubscribe, send, request, isConnected, getLatency, onLatency, onReconnect, onBuildId, socketRequestId };
+  function onStatusChange(fn) {
+    if (typeof fn !== 'function') return () => {};
+    _statusListeners.add(fn);
+    return () => _statusListeners.delete(fn);
+  }
+
+  return { connect, subscribe, unsubscribe, send, request, isConnected, getLatency, onLatency, onReconnect, onStatusChange, onBuildId, socketRequestId };
 })();
 
 // Public API
@@ -4122,6 +4353,7 @@ function pushIsConnected() { return _push.isConnected(); }
 function pushGetLatency() { return _push.getLatency(); }
 function pushOnLatency(fn) { return _push.onLatency(fn); }
 function pushOnReconnect(fn) { return _push.onReconnect(fn); }
+function pushOnStatusChange(fn) { return _push.onStatusChange(fn); }
 function pushOnBuildId(fn) { return _push.onBuildId(fn); }
 function pushRpcRequest(method, params, options) { return _push.request(method, params, options); }
 
@@ -4133,6 +4365,7 @@ runtimeScope.pushSubscribe = pushSubscribe;
 runtimeScope.pushUnsubscribe = pushUnsubscribe;
 runtimeScope.pushIsConnected = pushIsConnected;
 runtimeScope.pushOnReconnect = pushOnReconnect;
+runtimeScope.pushOnStatusChange = pushOnStatusChange;
 runtimeScope.pushOnLatency = pushOnLatency;
 runtimeScope.pushRpcRequest = pushRpcRequest;
 /* ===== migrated source: feature-bridge.js ===== */
@@ -4162,27 +4395,6 @@ function _featureLoadError(name, error) {
   } catch (_) { /* the console error remains authoritative */ }
 }
 
-/* One bounded self-heal for a module graph that never became ready: a failed
- * chunk fetch is cached by the browser module map for the document's whole
- * lifetime, so only a reload can clear it. Guard interval and storage keys
- * mirror frontend/src/core/feature-load-recovery.ts (parity pinned by
- * tests/test_frontend_feature_load_recovery.py); this classic bridge cannot
- * import that typed owner because the failed ESM graph is exactly what it
- * must survive. */
-function _attemptModuleGraphRecovery(name) {
-  try {
-    var now = Date.now();
-    var last = Number(window.sessionStorage.getItem('tofu:feature-load-reload') || 0);
-    if (Number.isFinite(last) && last > 0 && now - last < 60000) return false;
-    window.sessionStorage.setItem('tofu:feature-load-reload', String(now));
-    window.sessionStorage.setItem('tofu:feature-load-pending', name);
-    window.location.reload();
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
 function _invokeFeatureOwner(name, args, stub) {
   var bridge = window.TofuModules;
   if (!bridge || typeof bridge.invokeFeature !== 'function') return false;
@@ -4209,7 +4421,6 @@ function _installFeatureStub(name) {
       window.clearTimeout(timer);
       window.removeEventListener('tofu:modules-ready', finish);
       if (!_invokeFeatureOwner(name, args, stub)) {
-        if (_attemptModuleGraphRecovery(name)) return;
         _featureLoadError(name, new Error('Vite module graph did not become ready'));
       }
     };
@@ -4223,8 +4434,7 @@ const _FEATURE_ENTRY_POINTS = [
   'openOrchestration', 'togglePaperMode',
   '_paperPreviewReceipts', '_paperPreviewDiscover', '_paperPreviewOpen',
   'enterImageGenMode', 'exitImageGenMode', 'generateImageDirect',
-  'selectIgAspect', 'selectIgCount', 'selectIgModel', 'selectIgResolution',
-  'toggleIgModelDropdown', '_igCancelGeneration', '_igRetryGenerationTurn',
+  '_igCancelGeneration', '_igRetryGenerationTurn',
   'openProjectBrain', 'toggleProjectBrain',
   '_wireConvSyncPush',
   'openDailyReport', 'closeDailyReport',
@@ -4240,7 +4450,7 @@ const _FEATURE_ENTRY_POINTS = [
   'selectBatchChoice', 'submitBatchAnswers',
   'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
   '_toggleCostPopover',
-  'openUpdateDialog', 'toggleTimerPanel', 'toggleOptimizerPanel',
+  'openUpdateDialog', 'restartServer', 'shutdownServer', 'toggleTimerPanel',
   'toggleMemory', 'openMemoryModal', 'closeMemoryModal',
   'toggleMemoryAddForm', 'toggleMemoryFromModal',
   'installSkillFromFileInput', '_openSkillsStoreFromMemory',
@@ -4262,7 +4472,7 @@ const ExportImages = (() => {
     return {
       getActiveConv: () => (typeof getActiveConv === 'function' ? getActiveConv() : null),
       getTurn: (convId, turnId) => runtimeScope.ConversationTurnStore
-        ?.ensureRuntimeStore?.(convId)?.getState?.().turnsById?.[turnId],
+        ?.readRuntimeState?.(convId)?.turnsById?.[turnId],
       icon: (name, size) => (typeof Icon === 'function' ? Icon(name, size) : ''),
       showToast: (iconOrMsg, title, detail) => {
         if (typeof showToast === 'function') showToast(iconOrMsg, title, detail);
@@ -4351,6 +4561,10 @@ const ExportImages = (() => {
     refreshConversationFiles: function () {
       _hideFilesButton();
     },
+    getConversationFiles: function () {
+      return _loaded && typeof _loaded.getConversationFiles === "function"
+        ? _loaded.getConversationFiles() : [];
+    },
   };
 })();
 /* ===== migrated source: ui/conversation_list.js ===== */
@@ -4399,10 +4613,22 @@ function _convGroupRank(c) {
   return r === undefined ? _CONV_GROUP_RANK.older : r;
 }
 
+let _cachedStartTodayMs = 0;
+let _cachedTomorrowStartMs = 0;
+function _startOfTodayMs() {
+  const nowMs = Date.now();
+  if (nowMs >= _cachedStartTodayMs && nowMs < _cachedTomorrowStartMs) {
+    return _cachedStartTodayMs;
+  }
+  const now = new Date(nowMs);
+  _cachedStartTodayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  _cachedTomorrowStartMs = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+  return _cachedStartTodayMs;
+}
+
 function _convDateGroupKey(ts) {
   if (!ts) return 'older';
-  const now = new Date();
-  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startToday = _startOfTodayMs();
   const dayMs = 86400000;
   if (ts >= startToday) return 'today';
   if (ts >= startToday - dayMs) return 'yesterday';
@@ -4439,6 +4665,58 @@ function _toggleConvGroup(key) {
 let _lastConvListHash = "";
 let _lastConvStructHash = "";        // struct part of the split hash (row identity/order/title/date/folder)
 let _lastRenderedSearchQuery = "";   // guard: skip background re-renders in search mode
+let _convListRenderDirty = false;
+let _convListVisibilityObserver = null;
+let _convListVisibilityWatching = false;
+
+/** True while the sidebar holding `#convList` is hidden (e.g. full-viewport `#/world`). */
+function _isConvListHidden() {
+  if (typeof document === 'undefined') return false;
+  const ws = document.body?.dataset?.workspace;
+  if (ws) return ws === 'world';
+  if (document.documentElement?.dataset?.landing === 'world') return true;
+  const hash = typeof location === 'object' && typeof location.hash === 'string'
+    ? location.hash : '';
+  if (hash === '#/world' || hash.startsWith('#/world/')) return true;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar && (sidebar.hidden || sidebar.style.display === 'none')) return true;
+  return false;
+}
+
+function _unwatchConvListVisibility() {
+  if (_convListVisibilityObserver) {
+    try { _convListVisibilityObserver.disconnect(); } catch (_e) { /* ignore */ }
+    _convListVisibilityObserver = null;
+  }
+  if (_convListVisibilityWatching && typeof window !== 'undefined') {
+    window.removeEventListener('hashchange', _flushDeferredConvListRender);
+    window.removeEventListener('popstate', _flushDeferredConvListRender);
+    _convListVisibilityWatching = false;
+  }
+}
+
+function _flushDeferredConvListRender() {
+  if (!_convListRenderDirty || _isConvListHidden()) return;
+  _convListRenderDirty = false;
+  _unwatchConvListVisibility();
+  renderConversationList();
+}
+runtimeScope.flushDeferredConversationList = _flushDeferredConvListRender;
+
+function _watchConvListVisibility() {
+  if (_convListVisibilityWatching || typeof window === 'undefined' || typeof document === 'undefined') return;
+  _convListVisibilityWatching = true;
+  window.addEventListener('hashchange', _flushDeferredConvListRender);
+  window.addEventListener('popstate', _flushDeferredConvListRender);
+  if (typeof MutationObserver === 'function') {
+    const obs = new MutationObserver(() => _flushDeferredConvListRender());
+    if (document.body) obs.observe(document.body, { attributes: true, attributeFilter: ['data-workspace'] });
+    if (document.documentElement) obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-landing'] });
+    const sidebar = document.getElementById('sidebar');
+    if (sidebar) obs.observe(sidebar, { attributes: true, attributeFilter: ['hidden', 'style'] });
+    _convListVisibilityObserver = obs;
+  }
+}
 
 /* Streamed Turn projections of every bound conversation (mostly background
  * Workers, many per second) only request the list: one render per display
@@ -4529,8 +4807,12 @@ window.addEventListener('tofu:language-change', function () {
   _lastFolderTabsHash = '';
   _lastFolderTabsContentHash = '';
   _lastFolderTabsStructHash = '';
+  _sharedConvActionsLang = '';
   if (typeof renderConversationList === 'function') renderConversationList();
-  if (typeof paperMode === 'undefined' || !paperMode) {
+  if (_sharedConvActionsRow && _sharedConvActionsRow.isConnected) {
+    _attachSharedConvActions(_sharedConvActionsRow);
+  }
+  if (!runtimeScope.paperMode) {
     const active = conversations.find(item => item.id === activeConvId);
     const topbar = document.getElementById('topbarTitle');
     const shown = active ? _conversationDisplayTitle(active.title, t('chat.newConversation')) : '';
@@ -4658,38 +4940,34 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
   }
   tabsEl.style.display = '';
 
-  // Compute counts per folder + uncategorized
+  // Single linear pass: compute per-folder counts, uncategorized count,
+  // latest activity time, and active streaming flags together.
   const folderIds = new Set(safeFolders.map(f => f.id));
   const countMap = {};
+  const lastActiveMap = {};
+  const streamingFolderIds = new Set();
   let uncategorizedCount = 0;
   // Router chats open from the main coordinator's card, never as rows; a count must match the rows.
   const routerIds = new Set(runtimeScope.routerConversationIds?.() || []);
   for (const c of safeConvs) {
-    if (routerIds.has(c.id)) continue;
-    if (c.folderId && folderIds.has(c.folderId)) {
-      countMap[c.folderId] = (countMap[c.folderId] || 0) + 1;
-    } else {
-      uncategorizedCount++;
-    }
-  }
-
-  // Compute latest activity time per folder for sorting
-  const lastActiveMap = {};
-  for (const c of safeConvs) {
-    if (c.folderId && folderIds.has(c.folderId)) {
-      const ts = c.updatedAt || c.createdAt || 0;
-      if (!lastActiveMap[c.folderId] || ts > lastActiveMap[c.folderId]) {
-        lastActiveMap[c.folderId] = ts;
+    const fid = c.folderId;
+    const inKnownFolder = Boolean(fid && folderIds.has(fid));
+    if (!routerIds.has(c.id)) {
+      if (inKnownFolder) {
+        countMap[fid] = (countMap[fid] || 0) + 1;
+      } else {
+        uncategorizedCount++;
       }
     }
-  }
-
-  // Detect which folders have actively streaming/generating conversations
-  const streamingFolderIds = new Set();
-  for (const c of safeConvs) {
-    if (!c.folderId || !folderIds.has(c.folderId)) continue;
-    const isStreaming = convIsBusy(c) || c._translating || c._memoryPrefetching;
-    if (isStreaming) streamingFolderIds.add(c.folderId);
+    if (inKnownFolder) {
+      const ts = c.updatedAt || c.createdAt || 0;
+      if (!lastActiveMap[fid] || ts > lastActiveMap[fid]) {
+        lastActiveMap[fid] = ts;
+      }
+      if (!streamingFolderIds.has(fid) && (convIsBusy(c) || c._translating || c._memoryPrefetching)) {
+        streamingFolderIds.add(fid);
+      }
+    }
   }
 
   /* Reflect the persisted collapsed/expanded choice on the sidebar every
@@ -4700,8 +4978,9 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
 
   // Split hash: content hash (folders/counts/names) vs active-tab hash
   // When only the active tab changes, skip full DOM rebuild and just swap .active class
+  const _joinPaths = (val) => (Array.isArray(val) ? val.join('\u001f') : (val ? String(val) : ''));
   const streamKey = [...streamingFolderIds].sort().join(',');
-  const structHash = `U${uncategorizedCount}|${safeFolders.map(f=>`${f.id}|${f.name}|${f.color||''}|${JSON.stringify(f.projectPaths || f.projectPath || [])}|${JSON.stringify(f.readOnlyPaths || [])}|${lastActiveMap[f.id]||0}|${countMap[f.id]||0}`).join(',')}`;
+  const structHash = `U${uncategorizedCount}|${safeFolders.map(f=>`${f.id}|${f.name}|${f.color||''}|${_joinPaths(f.projectPaths || f.projectPath)}|${_joinPaths(f.readOnlyPaths)}|${lastActiveMap[f.id]||0}|${countMap[f.id]||0}`).join(',')}`;
   const contentHash = `${structHash}|S${streamKey}`;
   const fullHash = `${activeFolderId||''}|${contentHash}`;
   if (fullHash === _lastFolderTabsHash) return;
@@ -4807,13 +5086,17 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
  * ═══════════════════════════════════════════════════════════════════ */
 const _CONV_WINDOW_PAGE = 50;          // rows rendered per page
 const _CONV_WINDOW_PREFETCH_PX = 600;  // append the next page this far before the sentinel is reached
-let _convVirtual = { observer: null, sentinel: null };
+let _convVirtual = { observer: null, sentinel: null, loadMoreObserver: null };
 
-/** Disconnect any active windowing observer and drop the sentinel ref. */
+/** Disconnect any active windowing/load-more observers and drop the sentinel ref. */
 function _teardownConvVirtual() {
   if (_convVirtual.observer) {
     try { _convVirtual.observer.disconnect(); } catch (_e) { /* ignore */ }
     _convVirtual.observer = null;
+  }
+  if (_convVirtual.loadMoreObserver) {
+    try { _convVirtual.loadMoreObserver.disconnect(); } catch (_e) { /* ignore */ }
+    _convVirtual.loadMoreObserver = null;
   }
   _convVirtual.sentinel = null;
 }
@@ -4912,7 +5195,7 @@ function _renderConvWindow(listEl, filtered) {
   for (let i = 0; i < firstEnd; i++) {
     html += _planItemHtml(plan[i]);
   }
-  listEl.innerHTML = html;
+  _withPreservedConvActions(listEl, () => { listEl.innerHTML = html; });
 
   /* Everything fits in the first window — no sentinel/observer needed. */
   if (firstEnd >= plan.length) return;
@@ -4927,6 +5210,7 @@ function _renderConvWindow(listEl, filtered) {
   const obs = new IntersectionObserver((entries) => {
     /* Ignore stale callbacks from a sentinel that's been torn down. */
     if (_convVirtual.sentinel !== sentinel) return;
+    if (_isConvListHidden()) return;
     if (!entries.some(e => e.isIntersecting)) return;
 
     const end = Math.min(cursor + _CONV_WINDOW_PAGE, plan.length);
@@ -5012,11 +5296,18 @@ function _appendLoadMoreAffordance(listEl) {
    * click). The window sentinel pages IN-MEMORY rows; this pages the SERVER
    * once the in-memory rows run out. */
   if (typeof IntersectionObserver === 'function') {
+    if (_convVirtual.loadMoreObserver) {
+      try { _convVirtual.loadMoreObserver.disconnect(); } catch (_e) { /* ignore */ }
+      _convVirtual.loadMoreObserver = null;
+    }
     const obs = new IntersectionObserver((entries) => {
+      if (_isConvListHidden()) return;
       if (!entries.some(e => e.isIntersecting)) return;
       obs.disconnect();
+      if (_convVirtual.loadMoreObserver === obs) _convVirtual.loadMoreObserver = null;
       loadMoreGlobalConvs();
     }, { root: listEl, rootMargin: '0px 0px 200px 0px' });
+    _convVirtual.loadMoreObserver = obs;
     obs.observe(btn);
   }
 }
@@ -5029,7 +5320,8 @@ async function loadMoreGlobalConvs() {
     const boundary = _globalConvPageBoundary || _oldestGlobalConvBoundary(conversations);
     if (!boundary) return;
     const data = await Api.conversations.listPage(boundary.ts, boundary.id, 200);
-    const rows = (data && (data.conversations || data.items)) || [];
+    const rows = ((data && (data.conversations || data.items)) || [])
+      .map(row => ({ ...row, busy: row?.busy === true }));
     if (rows.length && typeof mergeConversationCatalogRows === 'function') {
       const added = mergeConversationCatalogRows(rows);
 
@@ -5043,22 +5335,83 @@ async function loadMoreGlobalConvs() {
   }
 }
 
+let _sidebarMissionFilter = 'all';
+function _setSidebarMissionFilter(mode) {
+  const next = (mode === 'live' || mode === 'attention') ? mode : 'all';
+  if (_sidebarMissionFilter === next) return;
+  _sidebarMissionFilter = next;
+  _lastConvListHash = "";
+  renderConversationList();
+}
+if (typeof window !== 'undefined') runtimeScope._setSidebarMissionFilter = _setSidebarMissionFilter;
+
+function _renderSidebarMissionFilter(candidates) {
+  const host = document.getElementById('sidebarMissionFilter');
+  if (!host) return;
+  let liveCount = 0;
+  let attentionCount = 0;
+  for (const c of candidates) {
+    const f = _convStatusFlags(c);
+    if (f.streaming || f.translating || f.waiting || f.memoryPrefetching) liveCount += 1;
+    if (f.awaitingHuman || f.errored || f.needsReview || f.rateLimited) attentionCount += 1;
+  }
+  const hasSignals = liveCount > 0 || attentionCount > 0;
+  if (!hasSignals && _sidebarMissionFilter !== 'all') {
+    _sidebarMissionFilter = 'all';
+  }
+  host.hidden = !hasSignals;
+  if (!hasSignals) {
+    if (host.innerHTML) host.innerHTML = '';
+    return;
+  }
+  const isZh = document.documentElement.lang?.startsWith('zh');
+  const sig = `${_sidebarMissionFilter}|${candidates.length}|${liveCount}|${attentionCount}|${isZh ? 'zh' : 'en'}`;
+  if (host.dataset.missionSig === sig) return;
+  host.dataset.missionSig = sig;
+  const pill = (id, label, count, tone) =>
+    `<button type="button" class="smf-pill${tone ? ` smf-pill--${tone}` : ''}" data-mission-filter="${id}" aria-pressed="${_sidebarMissionFilter === id ? 'true' : 'false'}" data-tofu-action="_setSidebarMissionFilter('${id}')">` +
+    `<span>${label}</span>${count > 0 ? `<span class="smf-count">${count}</span>` : ''}</button>`;
+  host.innerHTML =
+    pill('all', isZh ? '全部' : 'All', 0, '') +
+    (liveCount > 0 ? pill('live', isZh ? '运行中' : 'Live', liveCount, 'live') : '') +
+    (attentionCount > 0 ? pill('attention', isZh ? '待处理' : 'Attention', attentionCount, 'warn') : '');
+}
+
 function renderConversationList() {
+  const prevFlags = _renderPassStatusFlags;
+  _renderPassStatusFlags = new Map();
+  try {
+    _renderConversationListInner();
+  } finally {
+    _renderPassStatusFlags = prevFlags;
+  }
+}
+
+function _renderConversationListInner() {
   _conversationListRender.settle();
   // The list view (not search) reconciles the Coordinator groups itself below.
   runtimeScope.presenceRefresh?.({ withoutGroups: !sidebarSearchQuery });
+  if (_isConvListHidden()) {
+    _convListRenderDirty = true;
+    _watchConvListVisibility();
+    return;
+  }
+  _convListRenderDirty = false;
+  _unwatchConvListVisibility();
   const listEl = document.getElementById("convList"),
     statsEl = document.getElementById("sidebarSearchStats");
+  if (!listEl) return;
+  _ensureSharedConvActionsBound(listEl);
   if (!sidebarSearchQuery) {
     const _wasSearching = !!_lastRenderedSearchQuery;
 
     _sidebarSearchController.clear();
     _lastRenderedSearchQuery = "";   // reset when exiting search mode
     // Runs on every projected Turn change of any conversation.
-    if (statsEl.classList.contains("visible")) statsEl.classList.remove("visible");
+    if (statsEl && statsEl.classList.contains("visible")) statsEl.classList.remove("visible");
     const all = conversations.filter((c) =>
-      (runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0) > 0
-      || (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired || Number.isInteger(c._serverRev));
+      (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired || Number.isInteger(c._serverRev)
+      || (runtimeScope.ConversationTurnRead?.state?.(c)?.laneOrder?.main?.length || 0) > 0);
 
     const folders = typeof getFolders === 'function' ? getFolders() : [];
     const _activeFolderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : null;
@@ -5110,6 +5463,19 @@ function renderConversationList() {
     filtered = filtered.filter(c => c.id !== coordinatorId && !c._coordinatorSource
       && !coordinatorGroups?.hasHistoryRow(c.id));
 
+    _renderSidebarMissionFilter(filtered);
+    if (_sidebarMissionFilter === 'live') {
+      filtered = filtered.filter(c => {
+        const f = _convStatusFlags(c);
+        return Boolean(f.streaming || f.translating || f.waiting || f.memoryPrefetching);
+      });
+    } else if (_sidebarMissionFilter === 'attention') {
+      filtered = filtered.filter(c => {
+        const f = _convStatusFlags(c);
+        return Boolean(f.awaitingHuman || f.errored || f.needsReview || f.rateLimited);
+      });
+    }
+
     /* ── Split hash: struct (row identity/order/title/date/folder) vs status
      *    (active / streaming / translating / memory-prefetch / awaiting-human).
      *    When only status changed we patch each row's .active class + dot +
@@ -5120,7 +5486,7 @@ function renderConversationList() {
      * by _buildConvItemHTML under the debug flag — include it in the struct
      * hash or toggling debug mode in Settings early-returns here and the
      * buttons only appear on the next full page load. */
-    const _structHash = `AF${_activeFolderId||''}|FL${foldersReady?1:0}|DBG${(typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode)?1:0}|CG${[..._collapsedConvGroups].sort().join('.')}|VC${viewHasConversations?1:0}|F${folderHash}|` +
+    const _structHash = `MF${_sidebarMissionFilter}|AF${_activeFolderId||''}|FL${foldersReady?1:0}|DBG${(typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode)?1:0}|CG${[..._collapsedConvGroups].sort().join('.')}|VC${viewHasConversations?1:0}|F${folderHash}|` +
       filtered.map(c => `${c.id}|${c.title}|${c.updatedAt||""}|${c.folderId||""}|${(c.projectSummary && c.projectSummary.text) ? "S" : ""}`).join("\n");
     const _statusHash = filtered.map(c => {
       const f = _convStatusFlags(c);
@@ -5139,8 +5505,13 @@ function renderConversationList() {
     /* ── Fast path: only status changed → patch existing rows in place. ── */
     if (!_structChanged && filtered.length > 0 &&
         listEl.firstElementChild && !listEl.querySelector('.folder-view-empty')) {
+      const rowsById = new Map();
+      for (const item of listEl.querySelectorAll('.conv-item[data-conv-id]')) {
+        const id = item.getAttribute('data-conv-id');
+        if (id) rowsById.set(id, item);
+      }
       for (const c of filtered) {
-        const row = listEl.querySelector(`.conv-item[data-conv-id="${CSS.escape(c.id)}"]`);
+        const row = rowsById.get(c.id);
         /* Windowed rows not yet scrolled into view aren't in the DOM — skip
          * them (they pick up live status when appended) rather than bailing
          * to a full rebuild on every status tick. Struct-hash equality
@@ -5178,7 +5549,7 @@ function renderConversationList() {
      *    many thousands of conversations exist. ── */
     if (listHtml !== null) {
       _teardownConvVirtual();
-      listEl.innerHTML = listHtml;
+      _withPreservedConvActions(listEl, () => { listEl.innerHTML = listHtml; });
     } else {
       _renderConvWindow(listEl, filtered);
       /* C3/C4: global list only — hang the keyset "load earlier" affordance
@@ -5207,6 +5578,12 @@ function renderConversationList() {
 }
 
 function _renderSearchResults(results, query, listEl, statsEl, isPartial) {
+  if (_isConvListHidden()) {
+    _convListRenderDirty = true;
+    _watchConvListVisibility();
+    return;
+  }
+  _ensureSharedConvActionsBound(listEl);
   /* Search replaces the whole list DOM — stop any list-mode windowing
    * observer so it can't append conv rows into the search results. */
   _teardownConvVirtual();
@@ -5215,6 +5592,7 @@ function _renderSearchResults(results, query, listEl, statsEl, isPartial) {
   const countText = t(results.length !== 1 ? "sidebar.searchResults" : "sidebar.searchResult", { n: results.length });
   statsEl.innerHTML = `${escapeHtml(countText)}${suffix}`;
   if (results.length === 0 && isPartial) {
+    _detachSharedConvActions();
     listEl.innerHTML = `<div class="sidebar-search-empty"><div class="sidebar-search-empty-icon"></div>${escapeHtml(t("sidebar.searching"))}</div>`;
     _lastConvListHash = "";
     return;
@@ -5225,6 +5603,7 @@ function _renderSearchResults(results, query, listEl, statsEl, isPartial) {
     const noMatch = escapeHtml(t("sidebar.searchNoMatches"))
       .split("{q}")
       .join(`<strong>${escapeHtml(query)}</strong>`);
+    _detachSharedConvActions();
     listEl.innerHTML = `<div class="sidebar-search-empty"><div class="sidebar-search-empty-icon"></div>${noMatch}</div>`;
     _lastConvListHash = "";
     return;
@@ -5258,7 +5637,7 @@ function _renderSearchResults(results, query, listEl, statsEl, isPartial) {
   const newHtml = items.join("");
   if (newHtml === _lastConvListHash) return;
   _lastConvListHash = newHtml;
-  listEl.innerHTML = newHtml;
+  _withPreservedConvActions(listEl, () => { listEl.innerHTML = newHtml; });
 }
 
 /* PERF: static action-button SVGs hoisted to module scope — these never
@@ -5270,6 +5649,231 @@ const _CONV_DUP_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="non
 const _CONV_EXPORT_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
 const _CONV_FOLDER_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
 const _CONV_RENAME_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>`;
+
+/* PERF: Single shared floating `.conv-actions` bar moved into whichever
+ * `.conv-item` is hovered or focused, eliminating 23+ hover-only DOM/SVG nodes
+ * per sidebar row while keeping all existing CSS and delegated click/keyboard
+ * contracts (`application-shell/interactions/sidebar.ts`) unchanged. */
+const _CONV_ACTION_BTN_CLASSES = [
+  'conv-copy-id', 'conv-rename', 'conv-ref', 'conv-folder-assign',
+  'conv-export', 'conv-dup', 'conv-delete',
+];
+let _sharedConvActionsBar = null;
+let _sharedConvActionsBtns = null;
+let _sharedConvActionsHost = null;
+let _sharedConvActionsCleanup = null;
+let _sharedConvActionsRow = null;
+let _sharedConvActionsId = '';
+let _sharedConvActionsTitle = '';
+let _sharedConvActionsDebug = null;
+let _sharedConvActionsCopyOnly = null;
+let _sharedConvActionsLang = '';
+
+function _createSharedConvActionsBar() {
+  const bar = document.createElement('div');
+  bar.className = 'conv-actions';
+  const makeBtn = (cls, html) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `conv-action-btn ${cls}`;
+    btn.innerHTML = html;
+    return btn;
+  };
+  _sharedConvActionsBtns = {
+    copyId: makeBtn('conv-copy-id', _CONV_CP_SVG),
+    rename: makeBtn('conv-rename', _CONV_RENAME_SVG),
+    ref: makeBtn('conv-ref', '@'),
+    folder: makeBtn('conv-folder-assign', _CONV_FOLDER_SVG),
+    exportTx: makeBtn('conv-export', _CONV_EXPORT_SVG),
+    dup: makeBtn('conv-dup', _CONV_DUP_SVG),
+    del: makeBtn('conv-delete', _CONV_DEL_SVG),
+  };
+  _sharedConvActionsBar = bar;
+  _sharedConvActionsDebug = null;
+  _sharedConvActionsCopyOnly = null;
+  _sharedConvActionsLang = '';
+  return bar;
+}
+
+function _detachSharedConvActions() {
+  if (_sharedConvActionsBar && _sharedConvActionsBar.parentNode) {
+    _sharedConvActionsBar.remove();
+  }
+  _sharedConvActionsRow = null;
+  _sharedConvActionsId = '';
+}
+
+function _attachSharedConvActions(row) {
+  if (!row || !row.isConnected) {
+    _detachSharedConvActions();
+    return;
+  }
+  const id = row.getAttribute('data-conv-id');
+  if (!id) {
+    _detachSharedConvActions();
+    return;
+  }
+  const isDebug = typeof _featureFlags !== 'undefined' && Boolean(_featureFlags.debug_mode);
+  const copyOnly = Boolean(
+    typeof row.closest === 'function'
+    && row.closest('.coordinator-conversations-body, .coordinator-history-entry'),
+  );
+  if (copyOnly && !isDebug) {
+    _detachSharedConvActions();
+    return;
+  }
+  const bar = _sharedConvActionsBar || _createSharedConvActionsBar();
+  const btns = _sharedConvActionsBtns;
+  const rawTitle = row.getAttribute('data-conv-title');
+  const title = rawTitle !== null
+    ? (rawTitle || 'Untitled')
+    : ((Array.isArray(conversations) && conversations.find(c => c && c.id === id)?.title) || 'Untitled');
+  const lang = `${document.documentElement?.lang || ''}|${t('sidebar.renameConv')}`;
+  if (_sharedConvActionsLang !== lang) {
+    const setLabel = (btn, key) => {
+      const label = t(key);
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+    };
+    setLabel(btns.copyId, 'sidebar.copyConvId');
+    setLabel(btns.rename, 'sidebar.renameConv');
+    setLabel(btns.ref, 'sidebar.refConv');
+    setLabel(btns.folder, 'sidebar.moveToFolder');
+    setLabel(btns.exportTx, 'sidebar.exportTranscript');
+    setLabel(btns.dup, 'sidebar.duplicate');
+    setLabel(btns.del, 'sidebar.deleteConv');
+    _sharedConvActionsLang = lang;
+  }
+  if (_sharedConvActionsDebug !== isDebug || _sharedConvActionsCopyOnly !== copyOnly) {
+    const active = [];
+    if (isDebug) active.push(btns.copyId);
+    if (!copyOnly) active.push(btns.rename, btns.ref, btns.folder, btns.exportTx, btns.dup, btns.del);
+    bar.replaceChildren(...active);
+    _sharedConvActionsDebug = isDebug;
+    _sharedConvActionsCopyOnly = copyOnly;
+  }
+  if (_sharedConvActionsId !== id) {
+    if (btns.copyId.textContent === '✓') {
+      btns.copyId.innerHTML = _CONV_CP_SVG;
+      btns.copyId.style.removeProperty('color');
+    }
+    btns.copyId.dataset.convId = id;
+    btns.rename.dataset.convId = id;
+    btns.ref.dataset.convId = id;
+    btns.folder.dataset.convId = id;
+    btns.exportTx.dataset.convId = id;
+    btns.dup.dataset.convId = id;
+    btns.del.dataset.convId = id;
+    _sharedConvActionsId = id;
+  }
+  if (_sharedConvActionsTitle !== title || btns.ref.dataset.convTitle !== title) {
+    btns.ref.dataset.convTitle = title;
+    _sharedConvActionsTitle = title;
+  }
+  if (bar.parentElement !== row) {
+    row.appendChild(bar);
+  }
+  _sharedConvActionsRow = row;
+}
+
+function _unbindSharedConvActions() {
+  if (_sharedConvActionsCleanup) {
+    _sharedConvActionsCleanup();
+    _sharedConvActionsCleanup = null;
+  }
+  _sharedConvActionsHost = null;
+  _detachSharedConvActions();
+}
+
+function _ensureSharedConvActionsBound(listEl) {
+  if (typeof document === 'undefined' || !listEl) return;
+  const host = document.getElementById('sidebarBody')
+    || (typeof listEl.closest === 'function' ? listEl.closest('.coordination-conversation-column') : null)
+    || listEl;
+  if (_sharedConvActionsHost === host) return;
+  _unbindSharedConvActions();
+  const rowFromEvent = (event) => {
+    const el = event?.target;
+    if (!el || el.nodeType !== 1 || typeof el.closest !== 'function') return null;
+    const row = el.closest('.conv-item[data-conv-id]');
+    return row && host.contains(row) ? row : null;
+  };
+  const onEnter = (event) => {
+    const row = rowFromEvent(event);
+    if (row) {
+      _attachSharedConvActions(row);
+    } else if (!_sharedConvActionsBar || !_sharedConvActionsBar.contains(document.activeElement)) {
+      _detachSharedConvActions();
+    }
+  };
+  const onFocusIn = (event) => {
+    const row = rowFromEvent(event);
+    if (row) _attachSharedConvActions(row);
+  };
+  const onLeave = () => {
+    if (!_sharedConvActionsBar || !_sharedConvActionsBar.contains(document.activeElement)) {
+      _detachSharedConvActions();
+    }
+  };
+  const onFocusOut = (event) => {
+    const next = event?.relatedTarget;
+    if (next && host.contains(next)) return;
+    if (_sharedConvActionsRow && typeof _sharedConvActionsRow.matches === 'function') {
+      try { if (_sharedConvActionsRow.matches(':hover')) return; } catch (_e) { /* ignore */ }
+    }
+    _detachSharedConvActions();
+  };
+  const onKeyDown = (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const el = event?.target;
+    if (!el || el.nodeType !== 1 || typeof el.matches !== 'function' || !el.matches('.conv-item[data-conv-id]')) return;
+    if (el.closest('.coordinator-conversations-body, .coordinator-history-entry')) return;
+    event.preventDefault();
+    el.click();
+  };
+  host.addEventListener('pointerover', onEnter);
+  host.addEventListener('mouseover', onEnter);
+  host.addEventListener('focusin', onFocusIn);
+  host.addEventListener('pointerleave', onLeave);
+  host.addEventListener('mouseleave', onLeave);
+  host.addEventListener('focusout', onFocusOut);
+  host.addEventListener('keydown', onKeyDown);
+  _sharedConvActionsHost = host;
+  _sharedConvActionsCleanup = () => {
+    host.removeEventListener('pointerover', onEnter);
+    host.removeEventListener('mouseover', onEnter);
+    host.removeEventListener('focusin', onFocusIn);
+    host.removeEventListener('pointerleave', onLeave);
+    host.removeEventListener('mouseleave', onLeave);
+    host.removeEventListener('focusout', onFocusOut);
+    host.removeEventListener('keydown', onKeyDown);
+  };
+}
+
+function _withPreservedConvActions(listEl, mutate) {
+  const hadBar = Boolean(_sharedConvActionsBar && listEl.contains(_sharedConvActionsBar));
+  const prevId = hadBar ? _sharedConvActionsId : '';
+  const activeEl = hadBar ? document.activeElement : null;
+  const focusedBtnCls = activeEl && _sharedConvActionsBar.contains(activeEl)
+    ? _CONV_ACTION_BTN_CLASSES.find(cls => activeEl.classList?.contains(cls)) || ''
+    : '';
+  if (hadBar) _detachSharedConvActions();
+  mutate();
+  if (!prevId) return;
+  const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(prevId) : prevId;
+  const nextRow = listEl.querySelector(`.conv-item[data-conv-id="${esc}"]`);
+  if (!nextRow) return;
+  let hovered = false;
+  if (typeof nextRow.matches === 'function') {
+    try { hovered = nextRow.matches(':hover'); } catch (_e) { /* ignore */ }
+  }
+  if (focusedBtnCls || hovered) {
+    _attachSharedConvActions(nextRow);
+    if (focusedBtnCls && _sharedConvActionsBar) {
+      _sharedConvActionsBar.querySelector(`.${focusedBtnCls}`)?.focus?.({ preventScroll: true });
+    }
+  }
+}
 
 /**
  * Compute the four mutually-relevant status flags for a conversation row.
@@ -5308,24 +5912,61 @@ function convIsBusy(conv) {
   return busy;
 }
 
+// Synchronous per-render-pass memo for `_convStatusFlags` (strictly scoped to
+// one `renderConversationList()` execution so coordinator groups, mission
+// filters, status hashes, and row patching share one Turn scan per conversation
+// with zero cross-frame staleness).
+let _renderPassStatusFlags = null;
+
 function _convStatusFlags(c) {
-  const background = typeof backgroundConversationActivity === 'undefined' ? null
-    : sidebarBackgroundActivity(backgroundConversationActivity.get(c.id), (key, _fallback, vars) => t(key, vars));
-  return {
+  if (_renderPassStatusFlags && c && typeof c === 'object') {
+    const cached = _renderPassStatusFlags.get(c);
+    if (cached !== undefined) return cached;
+  }
+  const background = runtimeScope.sidebarBackgroundActivityFor?.(c.id) || null;
+  const state = runtimeScope.ConversationTurnRead?.state?.(c);
+  const turns = state ? (runtimeScope.ConversationTurnRead?.ordered?.(c) || []) : [];
+  const flags = {
     ...presentConversationActivity({
-      turns: runtimeScope.ConversationTurnRead?.ordered?.(c) || [],
+      turns,
       streaming: convIsBusy(c),
-      livePhase: runtimeScope.ConversationTurnRead?.state?.(c)?.livePhase,
+      livePhase: state?.livePhase,
       syncHealth: c._conversationSyncHealth?.state,
       autopilotSummaries: c.autopilotSummaries,
       catalog: c,
     }),
     background, translating: !!c._translating, memoryPrefetching: !!c._memoryPrefetching,
     needsReview: typeof conversationReview !== 'undefined' && conversationReview.observe(
-      c.id, runtimeScope.ConversationTurnRead?.ordered?.(c) || [],
+      c.id, turns,
     ),
   };
+  if (_renderPassStatusFlags && c && typeof c === 'object') {
+    _renderPassStatusFlags.set(c, flags);
+  }
+  return flags;
 }
+
+runtimeScope.conversationLiveActivity = function (convId) {
+  if (!convId || !Array.isArray(conversations)) return null;
+  const conv = conversations.find((item) => item && item.id === convId);
+  if (!conv) return null;
+  const flags = _convStatusFlags(conv);
+  if (flags.streaming) {
+    return {
+      label: flags.liveActivity?.label || t('sidebar.answering'),
+      title: flags.liveActivity?.title || flags.liveActivity?.label || t('sidebar.answering'),
+      streaming: true,
+    };
+  }
+  if (flags.background?.label) {
+    return {
+      label: flags.background.label,
+      title: flags.background.title || flags.background.label,
+      streaming: !flags.background.queuedOnly,
+    };
+  }
+  return null;
+};
 
 /**
  * Build the dot + status-tag HTML for a row given its status flags.
@@ -5363,11 +6004,13 @@ function _convStatusHtml(f) {
   } else if (f.memoryPrefetching) {
     statusTag = `<span class="conv-status-tag conv-status-memprefetch">${t('sidebar.memoryPrefetchTag')}</span>`;
   } else if (f.streaming) {
+    const liveLabel = f.liveActivity?.label;
+    const liveTitle = f.liveActivity?.title || liveLabel || t('sidebar.answering');
     statusTag = f.unconfirmed
-      ? `<span class="conv-status-tag conv-state-unconfirmed" title="${t('sidebar.stateUnconfirmed')}">${t('sidebar.syncingTag')}</span>`
+      ? `<span class="conv-status-tag conv-state-unconfirmed" title="${escapeHtml(liveTitle || t('sidebar.stateUnconfirmed'))}">${t('sidebar.syncingTag')}</span>`
       : f.rateLimited
-        ? `<span class="conv-status-tag conv-status-ratelimit" title="${t('sidebar.rateLimited')}">${t('sidebar.rateLimitedTag')}</span>`
-        : `<span class="conv-status-tag conv-status-streaming">${t('sidebar.answering')}</span>`;
+        ? `<span class="conv-status-tag conv-status-ratelimit" title="${escapeHtml(liveTitle || t('sidebar.rateLimited'))}">${t('sidebar.rateLimitedTag')}</span>`
+        : `<span class="conv-status-tag conv-status-streaming" title="${escapeHtml(liveTitle)}">${escapeHtml(liveLabel || t('sidebar.answering'))}</span>`;
   } else if (f.errored) {
     statusTag = `<span class="conv-status-tag conv-status-error" title="${t('sidebar.errorState')}">${t('sidebar.errorTag')}</span>`;
   } else if (f.waiting && !f.background) {
@@ -5420,6 +6063,11 @@ function _applyConvItemStatus(row, c) {
 /** Thin activity adapter: status-only paint, including server-only search hits.
  * No catalog invalidation, Turn hydration, search request, or list rebuild. */
 function refreshBackgroundConversationStatuses(conversationIds) {
+  if (_isConvListHidden()) {
+    _convListRenderDirty = true;
+    _watchConvListVisibility();
+    return;
+  }
   const list = document.getElementById('convList');
   if (!list) return;
   const changed = new Set(conversationIds);
@@ -5443,6 +6091,7 @@ function _buildConvItemHTML(c, titleHtml, snippetHtml, matchTurn = null) {
   const f = _convStatusFlags(c);
   const { dotHtml, statusTag } = _convStatusHtml(f);
   const eid = escapeHtml(c.id);
+  const etitle = escapeHtml(c.title || 'Untitled');
   const turnAttrs = matchTurn
     ? ` data-match-turn-id="${escapeHtml(matchTurn.turnId)}" data-match-turn-ordinal="${matchTurn.ordinal}"`
     : '';
@@ -5453,10 +6102,8 @@ function _buildConvItemHTML(c, titleHtml, snippetHtml, matchTurn = null) {
   // Sidebar conversation summaries are paused: backend generation is disabled,
   // so the row intentionally has no dormant presentation/action surface.
   const summaryBadge = '';
-  const _isDebug = typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode;
-  const copyIdBtn = _isDebug ? `<button class="conv-action-btn conv-copy-id" data-conv-id="${eid}" title="${t('sidebar.copyConvId')}">${_CONV_CP_SVG}</button>` : '';
   const folderClass = c.folderId ? ' in-folder' : '';
-  return `<div class="conv-item${isActive}${folderClass}" data-conv-id="${eid}"${turnAttrs} draggable="true" title="ID: ${eid}">${dotHtml}<div class="conv-text"><div class="conv-title">${feishuBadge}${summaryBadge}${titleHtml}</div>${snippetHtml || ""}<div class="conv-date">${formatConvTime(c.updatedAt || c.createdAt)}${copyBadge}${coordinatorBadge}${statusTag}</div></div><div class="conv-actions">${copyIdBtn}<button class="conv-action-btn conv-rename" data-conv-id="${eid}" title="${t('sidebar.renameConv')}">${_CONV_RENAME_SVG}</button><button class="conv-action-btn conv-ref" data-conv-id="${eid}" data-conv-title="${escapeHtml(c.title || 'Untitled')}" title="${t('sidebar.refConv')}">@</button><button class="conv-action-btn conv-folder-assign" data-conv-id="${eid}" title="${t('sidebar.moveToFolder')}">${_CONV_FOLDER_SVG}</button><button class="conv-action-btn conv-export" data-conv-id="${eid}" title="${t('sidebar.exportTranscript')}">${_CONV_EXPORT_SVG}</button><button class="conv-action-btn conv-dup" data-conv-id="${eid}" title="${t('sidebar.duplicate')}">${_CONV_DUP_SVG}</button><button class="conv-action-btn conv-delete" data-conv-id="${eid}" title="${t('sidebar.deleteConv')}">${_CONV_DEL_SVG}</button></div></div>`;
+  return `<div class="conv-item${isActive}${folderClass}" data-conv-id="${eid}" data-conv-title="${etitle}"${turnAttrs} draggable="true" tabindex="0" title="ID: ${eid}">${dotHtml}<div class="conv-text"><div class="conv-title">${feishuBadge}${summaryBadge}${titleHtml}</div>${snippetHtml || ""}<div class="conv-date">${formatConvTime(c.updatedAt || c.createdAt)}${copyBadge}${coordinatorBadge}${statusTag}</div></div></div>`;
 }
 
 function highlightMatch(text, query) {
@@ -5531,7 +6178,11 @@ const _sidebarSearchController = createSidebarSearchController({
     if (more) addButton('sidebar.searchLoadMore', () => _sidebarSearchController.loadMore());
   },
 });
-retainedCompositionLifecycle.add(() => _sidebarSearchController.destroy());
+retainedCompositionLifecycle.add(() => {
+  _sidebarSearchController.destroy();
+  _unbindSharedConvActions();
+  _unwatchConvListVisibility();
+});
 // Search hits intentionally omit settings. Do not merge them into the catalog:
 // loadConversation's shared resolveMissing owner fetches exact owned metadata
 // on selection, before navigation. Otherwise an empty worker loses its project
@@ -5675,3407 +6326,501 @@ function _applyDisarmResponse(convId, resp) {
     console.warn('[Autopilot] apply disarm response failed:', e && e.message);
   }
 }
-/* ===== migrated source: ui/popups.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   popups — extracted from ui.js (split 2026-05-28)
+/* ===== migrated source: ui/popups_turn_nav_proxy.js ===== */
+/* Demand-loaded proxy for `chat-popups-nav-runtime.generated.js` (`ui/popups.js`
+ * + `ui/turn_nav.js`, ~20 KiB raw with `question-focus.ts`). Keeps selection
+ * popups, reply quotes, @-mention chips, and turn navigation off cold boot
+ * until a conversation has turns or the user interacts with quotes/refs. */
+let _chatPopupsNavLoaded = false;
+let _chatPopupsNavLoading = null;
+let _turnNavLatestConv = null;
 
-   Selection popup, reply quotes, conversation references.
-
-   This file is concatenated by Vite's module graph — symbols share
-   the same window scope as every other frontend/src/runtime/*.js file. No
-   exports / imports needed.
-   ═══════════════════════════════════════════════════════════════════ */
-
-// Temporary composition bridge; delete when composer orchestration migrates.
-let _selectionPopup = null;
-let _pendingReplyQuotes = [];
+function _ensureChatPopupsNav() {
+  if (_chatPopupsNavLoaded) return Promise.resolve();
+  if (!_chatPopupsNavLoading) {
+    const loader = runtimeScope._loadChatPopupsNavRuntime;
+    if (typeof loader !== 'function') return Promise.resolve();
+    const pending = Promise.resolve(loader()).then(() => {
+      _chatPopupsNavLoaded = true;
+    }).catch((error) => {
+      if (_chatPopupsNavLoading === pending) _chatPopupsNavLoading = null;
+      console.warn('[ChatPopupsNav] lazy load failed:', error);
+    });
+    _chatPopupsNavLoading = pending;
+  }
+  return _chatPopupsNavLoading;
+}
 
 function _initSelectionPopup() {
-  _selectionPopup?.destroy();
-  _selectionPopup = createSelectionPopup({
-    t,
-    conversationId: () => getActiveConv()?.id || null,
-    quote: ({ text }) => {
-      _addReplyQuote(text);
-      document.getElementById('userInput')?.focus();
-    },
-    branch: ({ conversationId, turnId, text }) => {
-      if (getActiveConv()?.id !== conversationId) return Promise.resolve(false);
-      const title = Array.from(text.replace(/\s+/g, ' ')).slice(0, 40).join('');
-      return promptNewBranch(turnId, title, text);
-    },
+  if (typeof document === 'undefined') return;
+  const onSelectCandidate = () => {
+    if (_chatPopupsNavLoaded) return;
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
+    const anchor = sel.anchorNode;
+    const host = anchor?.nodeType === 1 ? anchor : anchor?.parentElement;
+    if (!host?.closest?.('.chat-container')) return;
+    document.removeEventListener('mouseup', onSelectCandidate);
+    document.removeEventListener('touchend', onSelectCandidate);
+    document.removeEventListener('keyup', onSelectCandidate);
+    void _ensureChatPopupsNav().then(() => {
+      runtimeScope._initSelectionPopupImpl?.();
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+  };
+  document.addEventListener('mouseup', onSelectCandidate, { passive: true });
+  document.addEventListener('touchend', onSelectCandidate, { passive: true });
+  document.addEventListener('keyup', onSelectCandidate, { passive: true });
+  retainedCompositionLifecycle.add(() => {
+    document.removeEventListener('mouseup', onSelectCandidate);
+    document.removeEventListener('touchend', onSelectCandidate);
+    document.removeEventListener('keyup', onSelectCandidate);
   });
-  if (typeof retainedCompositionLifecycle !== 'undefined') {
-    retainedCompositionLifecycle.add(_selectionPopup.destroy);
-  }
 }
 
-// ── Reply quotes: existing send/ACK/rollback owner retains the state. ──
 function _addReplyQuote(text) {
-  if (!text?.trim() || _pendingReplyQuotes.includes(text)) return;
-  _pendingReplyQuotes.push(text);
-  _renderReplyQuoteChips();
-}
-
-function _renderReplyQuoteChips() {
-  let container = document.getElementById('reply-quote-container');
-  if (!container) {
-    if (!_pendingReplyQuotes.length) return;
-    const inputActions = document.querySelector('.input-box .input-actions');
-    if (!inputActions) return;
-    container = document.createElement('div');
-    container.id = 'reply-quote-container';
-    container.className = 'reply-quote-container';
-    inputActions.parentElement.insertBefore(container, inputActions);
-  }
-  renderReplyQuotePreviews(container, _pendingReplyQuotes, t, _removeReplyQuote);
-}
-
-window.addEventListener('tofu:language-change', _renderReplyQuoteChips);
-
-function _removeReplyQuote(idx) {
-  _pendingReplyQuotes.splice(idx, 1);
-  _renderReplyQuoteChips();
+  if (_chatPopupsNavLoaded) { runtimeScope._addReplyQuoteImpl?.(text); return; }
+  void _ensureChatPopupsNav().then(() => runtimeScope._addReplyQuoteImpl?.(text));
 }
 
 function clearReplyQuote() {
-  _pendingReplyQuotes = [];
-  _renderReplyQuoteChips();
+  if (_chatPopupsNavLoaded) runtimeScope._clearReplyQuoteImpl?.();
 }
 
-/** Remove only quotes carried by an acknowledged composer submission. */
 function consumePendingReplyQuotes(consumedQuotes) {
-  for (const quote of consumedQuotes || []) {
-    const index = _pendingReplyQuotes.indexOf(quote);
-    if (index >= 0) _pendingReplyQuotes.splice(index, 1);
-  }
-  _renderReplyQuoteChips();
+  if (_chatPopupsNavLoaded) runtimeScope._consumePendingReplyQuotesImpl?.(consumedQuotes);
 }
 
 function getPendingReplyQuotes() {
-  return _pendingReplyQuotes.length > 0 ? [..._pendingReplyQuotes] : null;
-}
-/** Re-queue quotes from an uncommitted composer submission (send rollback). */
-function restorePendingReplyQuotes(quotes) {
-  const missing = (quotes || []).filter(
-    (quote) => !_pendingReplyQuotes.includes(quote),
-  );
-  if (missing.length > 0) _pendingReplyQuotes.unshift(...missing);
-  _renderReplyQuoteChips();
+  return _chatPopupsNavLoaded ? (runtimeScope._getPendingReplyQuotesImpl?.() ?? null) : null;
 }
 
-// ══════════════════════════════════════════════════════
-// Conversation Reference Chips (@-mention)
-// ══════════════════════════════════════════════════════
-const _pendingConvRefs = [];  // [{id, title}]
+function restorePendingReplyQuotes(quotes) {
+  if (!quotes || !quotes.length) return;
+  if (_chatPopupsNavLoaded) { runtimeScope._restorePendingReplyQuotesImpl?.(quotes); return; }
+  void _ensureChatPopupsNav().then(() => runtimeScope._restorePendingReplyQuotesImpl?.(quotes));
+}
 
 function addConvRef(convId, convTitle) {
-  // Don't add duplicates or self-references
-  const activeConv = getActiveConv();
-  if (activeConv && activeConv.id === convId) {
-    showToast?.(t('convRef.cannotRef'), "warning");
-    return;
-  }
-  if (_pendingConvRefs.some(r => r.id === convId)) {
-    showToast?.(t('convRef.alreadyRef'), "info");
-    return;
-  }
-  _pendingConvRefs.push({ id: convId, title: convTitle || "Untitled" });
-  _renderConvRefChips();
-  // Focus the input and show confirmation
-  document.getElementById("userInput")?.focus();
-  const shortTitle = (convTitle || "Untitled").slice(0, 30) + (convTitle && convTitle.length > 30 ? "…" : "");
-  showToast?.(t('convRef.referencedToast', { title: shortTitle }), "success");
+  if (_chatPopupsNavLoaded) { runtimeScope._addConvRefImpl?.(convId, convTitle); return; }
+  void _ensureChatPopupsNav().then(() => runtimeScope._addConvRefImpl?.(convId, convTitle));
 }
 
-function removeConvRef(index) {
-  _pendingConvRefs.splice(index, 1);
-  _renderConvRefChips();
-}
-
-/** Remove only references carried by an acknowledged composer submission. */
 function consumePendingConvRefs(consumedRefs) {
-  for (const consumed of consumedRefs || []) {
-    const index = _pendingConvRefs.findIndex((candidate) =>
-      candidate.id === consumed.id && candidate.title === consumed.title);
-    if (index >= 0) _pendingConvRefs.splice(index, 1);
-  }
-  _renderConvRefChips();
+  if (_chatPopupsNavLoaded) runtimeScope._consumePendingConvRefsImpl?.(consumedRefs);
 }
 
 function getPendingConvRefs() {
-  return _pendingConvRefs.length > 0 ? _pendingConvRefs.map(r => ({...r})) : null;
+  return _chatPopupsNavLoaded ? (runtimeScope._getPendingConvRefsImpl?.() ?? null) : null;
 }
-/** Re-queue references from an uncommitted composer submission (rollback). */
+
 function restorePendingConvRefs(refs) {
-  const missing = (refs || []).filter((ref) => ref
-    && !_pendingConvRefs.some((candidate) =>
-      candidate.id === ref.id && candidate.title === ref.title));
-  if (missing.length > 0) _pendingConvRefs.unshift(...missing);
-  _renderConvRefChips();
+  if (!refs || !refs.length) return;
+  if (_chatPopupsNavLoaded) { runtimeScope._restorePendingConvRefsImpl?.(refs); return; }
+  void _ensureChatPopupsNav().then(() => runtimeScope._restorePendingConvRefsImpl?.(refs));
 }
 
-function _renderConvRefChips() {
-  let container = document.getElementById("conv-ref-container");
-  if (!container) {
-    if (!_pendingConvRefs.length) {
-      const refBtn = document.getElementById("convRefBtn");
-      if (refBtn) refBtn.classList.remove("has-refs");
-      return;
-    }
-    container = document.createElement("div");
-    container.id = "conv-ref-container";
-    container.className = "conv-ref-container";
-    // Place inside .input-box, just above .input-actions toolbar
-    const inputActions = document.querySelector(".input-box .input-actions");
-    if (inputActions) inputActions.parentElement.insertBefore(container, inputActions);
+async function openConversationAtTurn(conversationId, turn) {
+  await _ensureChatPopupsNav();
+  return runtimeScope.openConversationAtTurn?.(conversationId, turn);
+}
+runtimeScope.openConversationAtTurn = openConversationAtTurn;
+
+async function openConversationAtQuestion(conversationId, question) {
+  await _ensureChatPopupsNav();
+  return runtimeScope.openConversationAtQuestion?.(conversationId, question);
+}
+runtimeScope.openConversationAtQuestion = openConversationAtQuestion;
+
+function buildTurnNav(conv) {
+  _turnNavLatestConv = conv;
+  if (_chatPopupsNavLoaded) { runtimeScope._buildTurnNavImpl?.(conv); return; }
+  const nav = typeof document !== 'undefined' ? document.getElementById('turnNav') : null;
+  if (!nav) return;
+  const conversationId = conv?._localOnly ? '' : conv?.id || '';
+  const state = conversationId
+    ? runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId)
+    : null;
+  const hasTurns = Boolean(
+    conversationId && ((state?.laneOrder?.main?.length || 0) > 0 || (conv?._serverTurnCount || 0) > 0),
+  );
+  if (!hasTurns) {
+    nav.dataset.empty = 'true';
+    return;
   }
-  const items = _pendingConvRefs.map((ref) => {
-    const localConv = (typeof conversations !== "undefined" ? conversations : []).find(c => c.id === ref.id);
-    const msgCount = localConv
-      ? (runtimeScope.ConversationTurnRead?.ordered?.(localConv)?.length
-        || localConv._serverTurnCount || 0)
-      : 0;
-    return {
-      id: ref.id,
-      title: ref.title || "Untitled",
-      subtitle: msgCount > 0 ? t('convRef.messagesCount', { n: msgCount }) : t('convRef.convRef'),
-    };
+  void _ensureChatPopupsNav().then(() => {
+    runtimeScope._buildTurnNavImpl?.(_turnNavLatestConv);
   });
-  if (typeof runtimeScope.renderConvRefChipsSurface === "function") {
-    runtimeScope.renderConvRefChipsSurface(container, items, t('convRef.removeRef'), removeConvRef);
-  } else {
-    container.textContent = "";
-    items.forEach((item, i) => {
-      const chip = document.createElement("div");
-      chip.className = "conv-ref-chip";
-      chip.dataset.index = String(i);
-      const icon = document.createElement("span");
-      icon.className = "conv-ref-chip-icon";
-      icon.textContent = "@";
-      const info = document.createElement("span");
-      info.className = "conv-ref-chip-info";
-      const titleEl = document.createElement("span");
-      titleEl.className = "conv-ref-chip-title";
-      titleEl.textContent = item.title.length > 45 ? item.title.slice(0, 42) + "…" : item.title;
-      const subEl = document.createElement("span");
-      subEl.className = "conv-ref-chip-id";
-      subEl.textContent = item.subtitle;
-      info.append(titleEl, subEl);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "conv-ref-chip-remove";
-      btn.dataset.index = String(i);
-      btn.title = t('convRef.removeRef');
-      btn.textContent = "×";
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        removeConvRef(i);
-      });
-      chip.append(icon, info, btn);
-      container.append(chip);
-    });
-  }
-  // Update toolbar @ button active state
-  const refBtn = document.getElementById("convRefBtn");
-  if (refBtn) refBtn.classList.toggle("has-refs", _pendingConvRefs.length > 0);
-}
-/* ===== migrated source: ui/finish_info.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   finish info — extracted from ui.js (split 2026-05-28)
-
-   renderFinishInfo (usage/cost) + file-changes bar.
-
-   This file is concatenated by Vite's module graph — symbols share
-   the same window scope as every other frontend/src/runtime/*.js file. No
-   exports / imports needed.
-   ═══════════════════════════════════════════════════════════════════ */
-
-// ═══════════════════════════════════════════════════════════════════
-// Cost popover — a styled, click-to-open breakdown panel that replaces
-//   the old raw `title=""` browser tooltip. Shows per-round token/cost,
-//   the API key that served each round, and the cache-invalidation reason.
-// ═══════════════════════════════════════════════════════════════════
-
-// Known cache-break reason keys stamped by the backend
-// (lib/tasks_pkg/cache_tracking.detect_cache_break). The human-readable label
-// for each resolves at render time via t('finishInfo.cb.<key>') so it follows
-// the current UI language (zh/en). Membership in this Set is the "is this a
-// known flag key?" predicate used by _cacheBreakReason. server_side /
-// no_cache_reuse / prefix_mutation carry a descriptive backend value that we
-// render verbatim (translated) instead of a fixed label.
-const _CACHE_BREAK_KEYS = new Set([
-  'system_prompt', 'tools', 'model', 'message_count',
-  'server_side', 'no_cache_reuse', 'prefix_mutation',
-]);
-
-// The backend's free-form `cause_str` (server_side / no_cache_reuse value) is
-// English — translate the known fragments to Chinese so the popover reads
-// naturally. Order matters: longer / more specific phrases first.
-const _CACHE_CAUSE_PHRASES = [
-
-  ['Provider reported less prefix reuse (an upstream cache miss); captured wire-prefix hashes were identical. This is evidence about observed request fields, not proof of server causality, TTL expiry, or unobserved upstream transformations.',
-   '供应商报告前缀复用减少（上游缓存未命中）；已捕获的发送前缀哈希一致。这仅是已观测请求字段的证据，不证明服务端因果、TTL 过期或未观测的上游转换。'],
-  ['Captured routing hashes were identical (key + anthropic-beta + endpoint).',
-   '已捕获的路由哈希一致（密钥 + anthropic-beta + 端点）。'],
-  ['Possible TTL expiry (>5min gap); server cause not established',
-   '可能 TTL 过期（间隔 >5 分钟）；服务端原因未确认'],
-  ['Cache read decreased with partial prefix reuse; local fingerprints cannot establish the upstream cause.',
-   '缓存读取减少，部分前缀仍被复用；本地指纹不能确认上游原因。'],
-  ['Prefix not reused; matching local fingerprints alone cannot establish a server cause or TTL expiry.',
-   '前缀未被复用；仅凭本地指纹一致不能确认服务端原因或 TTL 过期。'],
-  // ⚠ ORDER MATTERS: longer / more-specific phrases MUST precede any phrase
-  // that is a SUBSTRING of them, otherwise the short alias matches first and
-  // leaves the remainder untranslated (e.g. the bare 'stochastic server-side
-  // cache miss' alias would eat the prefix of the full sentence). Each block
-  // below is sorted full-sentence → clause → short alias.
-  // ── CURRENT verdict wording ACTUALLY emitted today by
-  //    _detect.py:_resolve_break_cause (2026-07). These MUST stay at the TOP
-  //    of the array: several contain the word "endpoint", and the namespace
-  //    block below adds a bare ['endpoint', …] clause — a full sentence has to
-  //    match BEFORE that short alias can mangle it. The legacy "most likely …
-  //    shared cache pool" rows further down are kept only for old persisted
-  //    rounds. FULL sentences precede their shorter substrings. Guarded by
-  //    tests/frontend/test_frontend_cache_verdict_render.py, which DERIVES these
-  //    strings from the backend fn so any future drift turns the test red. ──
-  // ── Inline-built verdicts (detect_cache_break returns these keys DIRECTLY,
-  //    not via _resolve_break_cause, so they were previously missing from the
-  //    table and rendered as raw English on the zh UI). Fully-static prose
-  //    (no dynamic numbers) — keep the longer compaction variant FIRST. ──
-  ['zero read-back on a substantial write, but no break gate could fire because this round followed a compaction, which is structurally exempt from every break predicate. The spend is real and counted here; the CAUSE is unresolved — this round is NOT evidence of a healthy cache.',
-   '一次可观的写入零读回，但没有任何断点闸门被触发，因为本轮紧随一次压缩之后——压缩在结构上被所有断点判定豁免。这笔花费是真实的并已计入；但原因未解——本轮不能作为缓存健康的证据。'],
-  ['zero read-back on a substantial write, but no break gate could fire. The spend is real and counted here; the CAUSE is unresolved — this round is NOT evidence of a healthy cache.',
-   '一次可观的写入零读回，但没有任何断点闸门被触发。这笔花费是真实的并已计入；但原因未解——本轮不能作为缓存健康的证据。'],
-  ['mid-history cache anchor drifted past Anthropic\'s ~20-block cache lookback window behind the rolling tail — the tail could not extend the prior cache entry, so the whole prefix past the mid anchor was re-billed uncached even though the body bytes were identical. A client-side breakpoint-layout miss (the stepping-stone trail/step params), NOT a server-side or gateway fault.',
-   '历史中间的缓存锚点漂移到了 Anthropic 约 20 块缓存回看窗口之后——尾部无法延续先前的缓存条目，因此即使正文字节完全相同，中间锚点之后的整段前缀仍被按未命中重新计费。这是一次客户端断点布局失误（步进锚点的 trail/step 参数），不是服务端或网关故障。'],
-  ['The routing was also identical (key + anthropic-beta + endpoint all match last round), so this is not a client cache-namespace switch either.',
-   '本轮的路由也完全相同（key、anthropic-beta 头、endpoint 均与上一轮一致），因此也不是客户端切换了缓存命名空间。'],
-  ['The cached prefix was not reused upstream: an upstream cache miss (a per-request gateway miss or a TTL boundary).',
-   '缓存前缀未在上游被复用：一次上游缓存未命中（网关偶发的单次未命中，或 TTL 边界）。'],
-  ['The whole cached prefix was not reused upstream: an upstream cache miss (a per-request gateway miss or a TTL boundary).',
-   '整段缓存前缀未在上游被复用：一次上游缓存未命中（网关偶发的单次未命中，或 TTL 边界）。'],
-  ['Only the body past the static prefix was not read back.',
-   '仅静态前缀之后的正文未被读回。'],
-  ['an upstream cache miss (a per-request gateway miss or a TTL boundary)',
-   '一次上游缓存未命中（网关偶发的单次未命中，或 TTL 边界）'],
-  // ── Breakpoint-lost / byte-divergence / backend-history-rewrite verdicts
-  //    (client-side culprits — also emitted today, previously untranslated). ──
-  ['cache breakpoint lost between turns (a cache_control marker the client placed did not survive to the wire — e.g. dropped in the tool_result translation) — the body past the last surviving marker was re-billed uncached',
-   '缓存断点在轮次间丢失（客户端放置的某个 cache_control 标记没能送到线上——例如在 tool_result 转换中被丢掉）——最后一个存活标记之后的正文按未命中重新计费'],
-  ['provider-bound system/tools structure changed between turns — the client changed cache-key bytes in the hoisted prefix, so the cached prefix was re-billed uncached',
-   '发往模型的 system/tools 结构在轮次间发生了变化——客户端改动了被上提前缀中的缓存键字节，因此缓存前缀按未命中重新计费'],
-  ['hoisted system/tools bytes changed between turns while the lossy system fingerprint matched — a canonical-invisible change in the per-turn-injected system prefix (block reorder, wrapping flip, re-serialization, or tool-param key reorder) altered the exact bytes the gateway caches on → the cached prefix was re-billed uncached',
-   '被上提的 system/tools 段字节在轮次间发生变化，而有损的 system 指纹却仍显示一致——每轮注入的 system 前缀里发生了一个规范化不可见的改动（块重排、包裹翻转、重新序列化，或工具参数键重排），改变了网关据以缓存的确切字节 → 缓存前缀按未命中重新计费'],
-  ['wire bytes changed between turns while the lossy content fingerprint matched — a canonical-invisible change (reasoning_details rebuild, consecutive same-role merge, JSON field reorder, or an OpenAI↔Anthropic envelope/endpoint switch) altered the exact bytes the gateway caches on → the affected prefix was re-billed uncached',
-   '线上字节在轮次间发生变化，而有损的内容指纹却仍显示一致——一个规范化不可见的改动（reasoning_details 重建、相邻同角色合并、JSON 字段重排，或 OpenAI↔Anthropic 信封/endpoint 切换）改变了网关据以缓存的确切字节 → 受影响的前缀按未命中重新计费'],
-  ['backend history rewrite (reconcile / committed-dict projection) edited or deleted a cached message — the prefix was re-billed uncached',
-   '后端历史重写（reconcile / committed-dict 投影）改写或删除了一条已缓存的消息——前缀按未命中重新计费'],
-  ['the body past the last surviving marker was re-billed uncached', '最后一个存活标记之后的正文按未命中重新计费'],
-  ['altered the exact bytes the gateway caches on', '改变了网关据以缓存的确切字节'],
-  ['the affected prefix was re-billed uncached', '受影响的前缀按未命中重新计费'],
-  ['the cached prefix was re-billed uncached', '缓存前缀按未命中重新计费'],
-  ['the prefix was re-billed uncached', '前缀按未命中重新计费'],
-  // ── Cache-NAMESPACE switch (2026-07: byte-identical body, routing flipped —
-  //    upstream key / anthropic-beta / endpoint. A CLIENT-side cold-namespace
-  //    miss, NOT a server fault. See _detect.py:_resolve_break_cause. FULL
-  //    sentence first, then the flipped-attribute sub-names as clauses.) ──
-  ['same prefix bytes routed to a different cache namespace — the ',
-   '相同的前缀字节被路由到了不同的缓存命名空间——'],
-  ['changed between turns (a client-side dispatch rebind on cooldown/429, or a per-task TTL-latch flip), so the byte-identical prefix landed on a COLD gateway cache and was re-billed uncached. NOT a server-side miss.',
-   '在轮次间发生了变化（客户端在冷却/429 时重新选路，或 per-task 的 TTL 锁存翻转），于是逐字节相同的前缀落到了一个冷的网关缓存上、按未命中重新计费。这不是服务端未命中。'],
-  ['anthropic-beta header (e.g. extended-cache-ttl)', 'anthropic-beta 头（如 extended-cache-ttl）'],
-  ['upstream API key', '上游 API key'],
-  ['endpoint', 'endpoint（服务端点）'],
-  // ── Byte-identical upstream-miss verdict (2026-07: byte-identical prefix NOT
-  //    read back — see lib/tasks_pkg/cache_tracking/_detect.py). Byte-identity
-  //    proves the miss is NOT a client prefix change THIS round; it does NOT
-  //    assert a confident cause (an ordinary gateway miss, a TTL boundary, or
-  //    shared-pool contention are all possible). Most misses in this system
-  //    are instead CLIENT-side (bytes re-serialized across turns) and are
-  //    named per-field elsewhere. FULL sentences precede clauses. ──
-  ['prefix not read back though the wire bytes were byte-identical to the previous round — so this round is NOT a client-side prefix change. The cached prefix was not reused upstream: most likely an upstream cache miss (a per-request gateway miss, a TTL boundary, or contention in this key\'s shared cache pool when several large prefixes are active at once). Only the body past the static prefix was not read back. (Most misses in this system are instead client-side and are named per-field above; this is not that class.)',
-   '前缀未被读回，尽管本轮发出的字节与上一轮逐字节相同——因此本轮不是客户端的前缀改动。缓存前缀未在上游被复用：很可能是一次上游缓存未命中（网关偶发的单次未命中、TTL 边界，或该 key 的共享缓存池在多个大前缀同时活跃时的争抢）。仅静态前缀之后的正文未被读回。（本系统里大多数未命中其实是客户端引起的，并已在上方逐字段点名；本条不属于那一类。）'],
-  ['prefix not read back though the wire bytes were byte-identical to the previous round — so this round is NOT a client-side prefix change. The whole cached prefix was not reused upstream: most likely an upstream cache miss (a per-request gateway miss, a TTL boundary, or contention in this key\'s shared cache pool when several large prefixes are active at once). (Most misses in this system are instead client-side and are named per-field above; this is not that class.)',
-   '前缀未被读回，尽管本轮发出的字节与上一轮逐字节相同——因此本轮不是客户端的前缀改动。整段缓存前缀未在上游被复用：很可能是一次上游缓存未命中（网关偶发的单次未命中、TTL 边界，或该 key 的共享缓存池在多个大前缀同时活跃时的争抢）。（本系统里大多数未命中其实是客户端引起的，并已在上方逐字段点名；本条不属于那一类。）'],
-  ['prefix not read back though the wire bytes were byte-identical to the previous round', '前缀未被读回，尽管本轮发出的字节与上一轮逐字节相同'],
-  ['most likely an upstream cache miss (a per-request gateway miss, a TTL boundary, or contention in this key\'s shared cache pool when several large prefixes are active at once)', '很可能是一次上游缓存未命中（网关偶发的单次未命中、TTL 边界，或该 key 的共享缓存池在多个大前缀同时活跃时的争抢）'],
-  ['Most misses in this system are instead client-side and are named per-field above; this is not that class.', '本系统里大多数未命中其实是客户端引起的，并已在上方逐字段点名；本条不属于那一类。'],
-  ['so this round is NOT a client-side prefix change', '因此本轮不是客户端的前缀改动'],
-  // ── Legacy byte-identical eviction verdicts (older persisted rounds said
-  //    "upstream cache eviction …"; kept so historical messages still translate). ──
-  ['upstream cache eviction — bytes were byte-identical to the previous round, so this is NOT a client change and NOT a random server failure: the cached prefix was evicted from the shared cache pool on this key before read (concurrent large prefixes on the same key LRU-evict one another; a prefix below the admission-gate threshold is not held resident). Only the body past the static prefix was not read back',
-   '上游缓存被驱逐——本轮字节与上一轮逐字节相同，因此这既不是客户端改动、也不是服务端随机失败：缓存前缀在被读回前，就被同一 key 上的共享缓存池挤出了（同一 key 上多个大前缀并发时会互相 LRU 驱逐；低于准入门槛的前缀不会被驻留保护）。仅静态前缀之后的正文未被读回'],
-  ['upstream cache eviction — bytes were byte-identical to the previous round, so this is NOT a client change and NOT a random server failure: the whole cached prefix was evicted from the shared cache pool on this key before read (concurrent large prefixes on the same key LRU-evict one another; a prefix below the admission-gate threshold is not held resident)',
-   '上游缓存被驱逐——本轮字节与上一轮逐字节相同，因此这既不是客户端改动、也不是服务端随机失败：整段缓存前缀在被读回前，就被同一 key 上的共享缓存池挤出了（同一 key 上多个大前缀并发时会互相 LRU 驱逐；低于准入门槛的前缀不会被驻留保护）'],
-  ['upstream cache eviction — bytes were byte-identical to the previous round', '上游缓存被驱逐——本轮字节与上一轮逐字节相同'],
-  ['concurrent large prefixes on the same key LRU-evict one another; a prefix below the admission-gate threshold is not held resident', '同一 key 上多个大前缀并发时会互相 LRU 驱逐；低于准入门槛的前缀不会被驻留保护'],
-  ['the cached prefix was evicted from the shared cache pool on this key before read', '缓存前缀在被读回前，就被同一 key 上的共享缓存池挤出了'],
-  // ── Legacy wire-fingerprint verdicts (older persisted rounds said
-  //    "server-side — PROVEN"; kept so historical messages still translate). ──
-  ['server-side cache miss — PROVEN: the wire bytes were byte-identical to the previous round (only the body past the static prefix was not read back)',
-   '服务端缓存未命中——已实证：本轮发出的字节与上一轮逐字节相同（仅静态前缀之后的正文未被读回）'],
-  ['server-side cache miss — PROVEN: the wire bytes were byte-identical to the previous round (whole prefix not reused)',
-   '服务端缓存未命中——已实证：本轮发出的字节与上一轮逐字节相同（整段前缀未被复用）'],
-  ['likely server-side cache miss (UNPROVEN — no wire fingerprint; body re-billed, static prefix still cached)',
-   '疑似服务端缓存未命中（未证实——无线上指纹；正文重新计费，静态前缀仍命中）'],
-  // ── TTL-latch-bypass verdict (2026-07): the stable system/tools
-  //    cache_control ttl flipped ("1h" ↔ default) between rounds — a
-  //    body rebuild lost the per-task TTL latch → different cache key →
-  //    full prefix miss. CLIENT-caused, not server-side. ──
-  ['cache TTL marker flipped between turns (the stable system/tools cache_control ttl changed, e.g. "1h" ↔ default — a body rebuild lost the per-task TTL latch and read the live global) — the whole prefix was re-billed under a new cache key',
-   '缓存 TTL 标记在轮次间翻转（稳定的 system/tools 段 cache_control 的 ttl 发生变化，如 "1h" ↔ 默认——某次请求体重建丢失了 per-task 的 TTL 锁存、改读了实时全局值）——整段前缀在新的缓存键下被重新计费'],
-  ['prefix not reused — likely server-side miss or TTL expiry (UNPROVEN — no wire fingerprint)',
-   '前缀未被复用——疑似服务端未命中或 TTL 过期（未证实——无线上指纹）'],
-  ['prefix not reused — likely server-side miss, TTL expiry, or a silent prefix byte change (UNPROVEN — no wire fingerprint)',
-   '前缀未被复用——疑似服务端未命中、TTL 过期，或前缀字节被静默改动（未证实——无线上指纹）'],
-  // clauses / short aliases (after the full sentences above)
-  ['the wire bytes were byte-identical to the previous round', '本轮发出的字节与上一轮逐字节相同'],
-  ['only the body past the static prefix was not read back', '仅静态前缀之后的正文未被读回'],
-  ['whole prefix not reused', '整段前缀未被复用'],
-  ['UNPROVEN — no wire fingerprint', '未证实——无线上指纹'],
-  ['server-side cache miss — PROVEN', '服务端缓存未命中——已实证'],
-  ['likely server-side miss or TTL expiry', '疑似服务端未命中或 TTL 过期'],
-  ['likely server-side miss, TTL expiry, or a silent prefix byte change', '疑似服务端未命中、TTL 过期，或前缀字节被静默改动'],
-  ['likely server-side cache miss', '疑似服务端缓存未命中'],
-  ['UNPROVEN', '未证实'],
-  ['PROVEN', '已实证'],
-  // The named-culprit suffix appended to prefix_mutation causes:
-  //   "… [changed: user:abc.content, tool_result(c1).tool_result]"
-  ['likely cause of the miss', '很可能就是本次未命中的原因'],
-  ['changed: ', '改动: '],
-  // ── Current cause strings (2026-06-23: stochastic server miss, verified
-  //    by identical-prompt live replay — see lib/tasks_pkg/cache_tracking.py) ──
-  ['stochastic server-side cache miss (body re-billed; static prefix still cached) — a per-request gateway miss reproduced at <5min gaps with identical input',
-   '服务端随机性缓存未命中（正文重新计费，静态前缀仍命中）——网关偶发的单次请求未命中，相同输入在 <5 分钟内复现'],
-  ['prefix not reused — stochastic server-side cache miss or TTL expiry (prefix bytes unchanged)',
-   '前缀未被复用——服务端随机性缓存未命中或 TTL 过期（前缀字节未变）'],
-  ['prefix not reused — stochastic server-side cache miss, TTL expiry, or a silent prefix byte change',
-   '前缀未被复用——服务端随机性缓存未命中、TTL 过期，或前缀字节被静默改动'],
-  ['a per-request gateway miss reproduced at <5min gaps with identical input', '网关偶发的单次请求未命中，相同输入在 <5 分钟内复现'],
-  ['body re-billed; static prefix still cached', '正文重新计费，静态前缀仍命中'],
-  ['stochastic server-side cache miss', '服务端随机性缓存未命中'],
-  // ── TTL / gap fragments (specific gap clauses before the generic ones) ──
-  ['TTL expiry (>5min gap, prompt unchanged)', 'TTL 过期（两次调用间隔 >5 分钟，上下文未变）'],
-  ['TTL expiry', 'TTL 过期'],
-  ['>5min gap, prompt unchanged', '间隔 >5 分钟，上下文未变'],
-  ['<5min gaps with identical input', '<5 分钟、相同输入'],
-  ['<5min gap', '间隔 <5 分钟'],
-  // ── Legacy cause strings (older persisted rounds) ──
-  ['breakpoint advancement (BP4 tail marker moved; the conversation body past it was not read back) — server-side eviction unlikely (static prefix still cached)',
-   '缓存断点前移（尾部 BP4 标记移动，其后的会话正文未被读回）——服务端驱逐可能性低（静态前缀仍命中缓存）'],
-  ['prefix not reused — breakpoint advancement or server-side eviction (prefix bytes unchanged)',
-   '前缀未被复用——缓存断点前移或服务端驱逐（前缀字节未变）'],
-  ['server-side eviction unlikely (static prefix still cached)', '服务端驱逐可能性低（静态前缀仍命中缓存）'],
-  ['the conversation body past it was not read back', '其后的会话正文未被读回'],
-  ['BP4 tail marker moved', '尾部 BP4 标记移动'],
-  ['breakpoint advancement or server-side eviction', '缓存断点前移或服务端驱逐'],
-  ['prefix bytes unchanged', '前缀字节未变'],
-  ['breakpoint advancement', '缓存断点前移'],
-  ['server-side eviction', '服务端缓存被驱逐'],
-  // ── Prefix-mutation verdict. Its billing clause comes from the round's
-  //    provider usage (_policy.py:_resolve_break_cause), so token counts sit
-  //    BETWEEN these fragments. The fixed "whole body" sentence first is the
-  //    wording of rounds persisted before that change. ──
-  ['cached prefix bytes changed between turns (non-idempotent history edit) — the whole body was re-billed uncached',
-   '两轮之间缓存前缀的字节被改写（历史被非幂等编辑）——整段上下文按未命中重新计费'],
-  ['cached prefix bytes changed between turns (non-idempotent history edit) — ',
-   '两轮之间缓存前缀的字节被改写（历史被非幂等编辑）——'],
-  ['the whole prompt was re-billed uncached', '整段提示按未命中重新计费'],
-  [' tokens were still read from cache; the rest of the prompt was billed as uncached input (no cache write reported)',
-   ' 个 token 仍从缓存读取；其余提示按未缓存输入计费（未报告缓存写入）'],
-  [' tokens were still read from cache and ', ' 个 token 仍从缓存读取，'],
-  [' tokens from the last cache point before the change onward were written to cache',
-   ' 个 token（自改动前最后一个缓存点起）被写入缓存'],
-  ['cached prefix bytes changed between turns', '两轮之间缓存前缀字节被改写'],
-  ['non-idempotent history edit', '历史被非幂等编辑'],
-  ['the whole body was re-billed uncached', '整段上下文按未命中重新计费'],
-  ['a silent prefix byte change', '前缀字节被静默改动'],
-  ['silent prefix byte change', '前缀字节被静默改动'],
-  ['prefix not reused', '前缀未被复用'],
-];
-
-/** Resolve a backend cause string to the CURRENT UI language.
- *
- * The backend (lib/tasks_pkg/cache_tracking) emits the cause as free-form
- * ENGLISH. On an English UI we therefore return it verbatim; on a Chinese UI
- * we substring-rewrite the known English fragments to their Chinese
- * equivalents (_CACHE_CAUSE_PHRASES). The phrase map is the 'zh' side of the
- * translation — it is applied ONLY on the zh path so an English string is
- * never wrongly Sinicized. */
-function _translateCacheCause(s) {
-  let out = String(s || '');
-  // typeof-guarded: in pack mode the core bundle excludes i18n.js, so a failed
-  // pack load leaves _i18nLang undefined and a BARE read throws here — the
-  // exact ReferenceError that killed boot in production. 'zh' matches i18n.js's
-  // own default, so the guarded path is behaviour-identical when the pack is
-  // present. Enforced by tests/test_i18n_pack_boot_floor.py.
-  const lang = (typeof _i18nLang !== 'undefined' && _i18nLang) ? _i18nLang : 'zh';
-  if (lang !== 'zh') return out;  // English UI: backend string is already English
-  for (const [en, zh] of _CACHE_CAUSE_PHRASES) {
-    if (out.includes(en)) out = out.split(en).join(zh);
-  }
-  return out;
 }
 
-// SVG glyphs (no emoji — see CLAUDE.md §3.4): key icon for the API-key slot,
-// warning triangle for the cache-invalidation line.
-const _CP_KEY_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2"/><path d="m16 6 3 3"/><path d="m13 9 3 3"/></svg>';
+function updateActiveTurn() {
+  if (_chatPopupsNavLoaded) runtimeScope._updateActiveTurnImpl?.();
+}
+/* ===== migrated source: ui/finish_info_proxy.js ===== */
+/* Demand-loaded proxy for `finish-info-runtime.generated.js` (~39 KiB raw).
+ * Retains the tiny `_costCtxByTurnId` map and `clearFinishInfoPresentation`
+ * synchronously for `cost-popover` and turn teardown while deferring the full
+ * finish-bar/quota/waiting-on renderer until a conversation actually has turns. */
 const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
-
-/** Render the human-readable cache-break reason for one round, or ''.
- *
- * Display-only: the backend (lib/tasks_pkg/cache_tracking) is the single
- * source of truth for the CAUSE. For keys that carry a descriptive value
- * (server_side / no_cache_reuse / prefix_mutation) we render that backend
- * cause VERBATIM (translated word-for-word) and do NOT prepend a fixed
- * Chinese label — a hard label like '服务端缓存失效' used to CONTRADICT a
- * cause string that says eviction is unlikely. Flag-only keys
- * (system_prompt / tools / model / message_count) keep their concrete
- * label since the backend sends no free-form text for them. */
-function _cacheBreakReason(cb) {
-  if (!cb || typeof cb !== 'object') return '';
-  const bits = [];
-  const covered = new Set();
-  for (const reason of (Array.isArray(cb.reasons) ? cb.reasons : [])) {
-    if (!reason || typeof reason !== 'object') continue;
-    const detail = typeof reason.detail === 'string' ? reason.detail : '';
-    if (!detail) continue;
-    const evidence = ['wire_verified', 'source_only', 'provider_usage', 'inferred'].includes(reason.evidence)
-      ? reason.evidence : 'inferred';
-    bits.push(escapeHtml(t('finishInfo.reasonEvidence', {
-      detail: _translateCacheCause(detail), evidence: t('finishInfo.evidence.' + evidence),
-    })));
-    covered.add(reason.code);
-  }
-  // Structured sibling fields the backend attaches next to the two
-  // parameterized verdicts below. They are INPUT to the t() templates, not
-  // standalone display lines — skipping them keeps a raw "262000" from leaking
-  // into the popover as its own bullet.
-  const _meta = new Set(['prev_read', 'read', 'gap_s', 'cold_gap_s']);
-  const _num = (v) => {
-    const n = Number(v);
-    return Number.isFinite(n) ? String(n) : '';
-  };
-  for (const k of Object.keys(cb)) {
-    const val = cb[k];
-    if (_meta.has(k) || k === 'reasons' || covered.has(k)) continue;
-    if (k === 'server_side' || k === 'no_cache_reuse' || k === 'prefix_mutation') {
-      // Render the backend's own cause string verbatim (translated). No
-      // fixed label that could contradict it.
-      if (val) bits.push(escapeHtml(_translateCacheCause(val)));
-    } else if (k === 'turn_boundary_rebill') {
-      // Parameterized i18n when the backend attached structured fields; the
-      // free-form string cause is the back-compat fallback for OLD persisted
-      // rows that carry only the plain string.
-      if (cb.prev_read !== undefined && cb.read !== undefined) {
-        bits.push(t('finishInfo.cb.turnBoundaryRebill', {
-          prev: _num(cb.prev_read), read: _num(cb.read), gap: _num(cb.gap_s),
-        }));
-      } else if (val) {
-        bits.push(escapeHtml(_translateCacheCause(val)));
-      }
-    } else if (k === 'cache_write_unsettled') {
-      if (cb.cold_gap_s !== undefined) {
-        bits.push(t('finishInfo.cb.cacheWriteUnsettled', {
-          coldGap: _num(cb.cold_gap_s), gap: _num(cb.gap_s),
-        }));
-      } else if (val) {
-        bits.push(escapeHtml(_translateCacheCause(val)));
-      }
-    } else if (k === 'codex_cache' && val && typeof val === 'object') {
-      // Provider-specific Codex responses-endpoint verdict (stamped by
-      // cache_settle via _cache_round_accounting). It is a STRUCTURED dict,
-      // not a free-form cause string, so the old "unknown dict key" path
-      // silently DROPPED it. Render a label from the status + measured drop.
-      if (val.status === 'implicit_breakpoint_fallback') {
-        const _drop = Number(val.drop_tokens) || 0;
-        bits.push(t('finishInfo.cb.codexCacheFallback', { drop: String(_drop) }));
-      } else {
-        bits.push(t('finishInfo.cb.codexCacheMiss'));
-      }
-    } else if (k === 'model' || k === 'message_count') {
-      bits.push(t('finishInfo.cbWithVal', { label: t('finishInfo.cb.' + k), val: escapeHtml(String(val)) }));
-    } else if (k === 'tools' && typeof val === 'string' && val.includes('changed:')) {
-      bits.push(`${t('finishInfo.cb.tools')}: ${escapeHtml(val.replace('changed:', '').trim())}`);
-    } else if (_CACHE_BREAK_KEYS.has(k)) {
-      bits.push(t('finishInfo.cb.' + k));
-    } else if (typeof val === 'string' && val) {
-      // Unknown/future key: show the backend value verbatim rather than
-      // fabricating a label from the raw dict key.
-      bits.push(escapeHtml(_translateCacheCause(val)));
-    }
-    // Unknown key with no descriptive value → omit (don't invent a cause).
-  }
-  return bits.join(t('finishInfo.listSep'));
-}
-
-/** Classify cache-break evidence for presentation. Concrete client mutations
- * are culprits; byte-identical proven misses are upstream/legacy eviction;
- * absent wire evidence stays unproven. Keep keys aligned with
- * _cacheBreakReason. */
-function _cacheBreakState(cb) {
-  if (!cb || typeof cb !== 'object') return '';
-  const keys = Object.keys(cb);
-  if (!keys.length) return '';
-
-  // Observed client differences / usage changes are not provider causality.
-  if (Array.isArray(cb.reasons) && cb.reasons.length) return 'unproven';
-  // A named prefix mutation, or any concrete client-side change, is OUR fault.
-  if ('prefix_mutation' in cb) return 'culprit';
-  if (keys.some(k => k === 'system_prompt' || k === 'tools'
-                  || k === 'model' || k === 'message_count')) return 'culprit';
-  // Cache-namespace switch (byte-identical body, routing flipped: upstream
-  //   key / anthropic-beta / endpoint). A CLIENT-side cold-namespace miss (a
-  //   dispatch rebind on cooldown/429, or a per-task TTL-latch flip) — NOT a
-  //   server fault. Its own state so the popover shows the actionable routing
-  //   switch instead of no badge (the backend already returns the key +
-  //   verbatim cause; this just classifies it). Keyed on the dict key, which
-  //   is stable regardless of the free-form cause wording.
-  if ('cache_namespace_switch' in cb) return 'namespace';
-  // Round-1 (new-turn) boundary re-bill (backend detect_cache_break, 2026-07):
-  //   the FIRST round of a new user turn read back far less than the previous
-  //   turn's warm cached prefix — the prefix was not reused across the turn
-  //   boundary and got re-billed. That round is invisible to the detector's
-  //   other predicates (they gate on call_count>0), so it used to show NO badge
-  //   and look benign — the user-facing half of "too optimistic". Its own state
-  //   so the popover surfaces it as a real, client-visible miss (likely a
-  //   tail-TTL window boundary; see the tail-TTL ticket). Keyed on the dict key.
-  if ('turn_boundary_rebill' in cb) return 'boundary';
-  // Codex responses-endpoint verdict: wire-proven provider behaviour
-  // (wire_append_only) — NOT our client change → 'proven' (server-side).
-  if ('codex_cache' in cb) return 'proven';
-  // Cache-write-settle race (SDK #1451) and mid-anchor-out-of-window are
-  // CLIENT-side causes (fast tool loop / breakpoint-layout params) → culprit.
-  if ('cache_write_unsettled' in cb) return 'culprit';
-  if ('cache_mid_out_of_window' in cb) return 'culprit';
-  // Indeterminate: the detector reached NO conclusion (often a compaction
-  // zero-read rebuild) — honest 'unproven', not a reassuring no-badge.
-  if ('indeterminate' in cb) return 'unproven';
-  // Otherwise inspect the server_side / no_cache_reuse cause text.
-  const txt = String(cb.server_side || cb.no_cache_reuse || '');
-  // LEGACY persisted rows: the old 'upstream cache eviction' verdict + the
-  // older 'server-side … PROVEN' wording fold into 'eviction' so history
-  // renders consistently (never the reassuring teal).
-  if (txt.includes('upstream cache eviction')
-      || (txt.includes('PROVEN') && !txt.includes('UNPROVEN'))) return 'eviction';
-  // CURRENT wire-fingerprint verdict (the DOMINANT real-traffic case): the
-  //   post-translation wire bytes were byte-identical to the previous round,
-  //   so we PROVED this miss is NOT a client-side prefix change. That is a
-  //   POSITIVE proof about our own side — it must NOT be laundered into the
-  //   apologetic 'unproven' badge (that read as a cache-miss "excuse"). Give
-  //   it its own state: an upstream non-reuse we have cleared ourselves of.
-  //   Keep this AFTER the legacy 'upstream cache eviction' check, whose text
-  //   ALSO contains "byte-identical to the previous round".
-  if (txt.includes('byte-identical to the previous round')
-      && txt.includes('NOT a client-side prefix change')) return 'upstream';
-  // Only a genuine no-wire-fingerprint fallback (non-Claude / capture failure)
-  // remains a true guess.
-  if (txt.includes('UNPROVEN')) return 'unproven';
-  // A cause we can't classify (legacy string) → treat as unproven guess.
-  return txt ? 'unproven' : '';
-}
-
-/** Extract the named culprit list from a prefix_mutation cause, or ''.
- * Backend appends "[changed: key.field, …]" — pull it out so the popover can
- * show WHICH message broke cache, front-and-center, not buried in the sentence.
- */
-function _cacheBreakCulprits(cb) {
-  if (!cb || typeof cb !== 'object') return '';
-  const txt = String(cb.prefix_mutation || cb.no_cache_reuse || cb.server_side || '');
-  const m = txt.match(/\[changed:\s*([^\]]+)\]/);
-  return m ? m[1].trim() : '';
-}
-
-/**
- * Build the inner HTML of the cost popover for one assistant message.
- * Returns an HTML string (already escaped where needed).
- */
-
-/* ── cost-popover family MOVED to ui/finish_info_rich.js (the migrated lazy-module graph, Epic-E  sub-8, 2026-08-01) — the popover builds lazily on first open from the _costCtxByMsg stash; _toggleCostPopover is a feature-bridge entry point. ── */
-
-
-// ── Scroll branch panel to bottom ──
-/* Lazily built cost-popover input keyed by stable Turn identity. The renderer
- * receives this id explicitly; it never re-resolves a positional message. */
 var _costCtxByTurnId = new Map();
-const _COST_CONTEXT_LIMIT = 500;
-
-function _rememberCostContext(turnId, context) {
-  if (!turnId) return;
-  // Refresh insertion order for active Turns and keep this presentation cache
-  // bounded even when the tab visits thousands of historical conversations.
-  _costCtxByTurnId.delete(turnId);
-  _costCtxByTurnId.set(turnId, context);
-  while (_costCtxByTurnId.size > _COST_CONTEXT_LIMIT) {
-    const oldestTurnId = _costCtxByTurnId.keys().next().value;
-    if (!oldestTurnId) break;
-    _costCtxByTurnId.delete(oldestTurnId);
-  }
-}
 
 function clearFinishInfoPresentation(turnIds) {
   for (const turnId of turnIds || []) _costCtxByTurnId.delete(turnId);
 }
 
-function _quotaPct(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return '';
-  return (Math.round(n * 10) / 10).toFixed(1).replace(/\.0$/, '');
-}
+let _finishInfoLoaded = false;
+let _finishInfoLoading = null;
+const _finishInfoPendingConvs = new Set();
 
-function _quotaWindowLabel(minutes) {
-  const n = Number(minutes || 0);
-  if (n === 300) return t('quota.window5h');
-  if (n === 10080) return t('quota.window7d');
-  if (n > 0 && n % 1440 === 0) return t('quota.windowDays', { n: n / 1440 });
-  if (n > 0 && n % 60 === 0) return t('quota.windowHours', { n: n / 60 });
-  if (n > 0) return t('quota.windowMinutes', { n });
-  return t('quota.windowUnknown');
-}
-
-function _quotaUsageTokens(usage) {
-  if (!usage || typeof usage !== 'object') return 0;
-  const total = Number(usage.total_tokens);
-  if (Number.isFinite(total) && total >= 0) return total;
-  const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
-  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
-  return (Number.isFinite(input) && input > 0 ? input : 0)
-    + (Number.isFinite(output) && output > 0 ? output : 0);
-}
-
-/** Latest account-wide Codex quota snapshot + observed deltas for this turn.
- *
- * Only calls whose upstream returned quota headers carry a snapshot, and one
- * turn can mix routes: a metered API-key main model plus an internal
- * compaction call on a ChatGPT subscription. Tokens are therefore summed over
- * snapshot-bearing calls only; when other token-bearing calls exist the turn
- * is mixed and `sources` names the calls behind the readings. A snapshot kept
- * only on the turn usage cannot be split by call, so it keeps the whole-turn
- * total. Summed adjacent-snapshot differences remain account-wide (concurrent
- * conversations may move the same counter), so the UI calls them "observed"
- * rather than exact cost.
- */
-function _subscriptionQuotaForMessage(msg) {
-  const rounds = msg.apiRounds || [];
-  const snapshots = [];
-  const sources = [];
-  let turnTokens = 0;
-  let otherCalls = 0;
-  for (const rd of rounds) {
-    const tokens = _quotaUsageTokens(rd && rd.usage);
-    const q = rd && rd.usage && rd.usage._subscription_quota;
-    if (!q) {
-      if (tokens > 0) otherCalls += 1;
-      continue;
-    }
-    snapshots.push(q);
-    turnTokens += tokens;
-    const model = String(rd.usage._dispatch?.model || rd.model || '').trim()
-      || t('finishInfo.unknownValue');
-    const source = rd.kind === 'compaction'
-      ? t('finishInfo.quotaSourceCompaction', { model }) : model;
-    if (!sources.includes(source)) sources.push(source);
+function _ensureFinishInfoRuntime() {
+  if (_finishInfoLoaded) return Promise.resolve();
+  if (!_finishInfoLoading) {
+    const loader = runtimeScope._loadFinishInfoRuntime;
+    if (typeof loader !== 'function') return Promise.resolve();
+    const pending = Promise.resolve(loader()).then(() => {
+      _finishInfoLoaded = true;
+      const toRender = [..._finishInfoPendingConvs];
+      _finishInfoPendingConvs.clear();
+      const activeId = runtimeScope.activeConvId;
+      if (activeId && toRender.includes(activeId)
+          && typeof runtimeScope.requestAuthoritativeConversationRender === 'function') {
+        runtimeScope.requestAuthoritativeConversationRender(activeId, { force: true, forceScroll: false });
+      }
+    }).catch((error) => {
+      if (_finishInfoLoading === pending) _finishInfoLoading = null;
+      console.warn('[FinishInfo] lazy load failed:', error);
+    });
+    _finishInfoLoading = pending;
   }
-  const quotaCalls = snapshots.length;
-  if (!quotaCalls) {
-    if (!(msg.usage && msg.usage._subscription_quota)) return null;
-    snapshots.push(msg.usage._subscription_quota);
-    turnTokens = rounds.reduce(
-      (sum, rd) => sum + _quotaUsageTokens(rd && rd.usage), 0,
-    ) || _quotaUsageTokens(msg.usage);
-    otherCalls = 0;
-  }
-  const latest = snapshots[snapshots.length - 1];
-  const deltas = { primary: 0, secondary: 0 };
-  const baselines = { primary: false, secondary: false };
-  for (const snap of snapshots) {
-    for (const name of ['primary', 'secondary']) {
-      const win = snap && snap[name];
-      if (!win || !win.has_previous_snapshot) continue;
-      baselines[name] = true;
-      const delta = Number(win.observed_delta_percent);
-      if (Number.isFinite(delta) && delta > 0) deltas[name] += delta;
-    }
-  }
-  return {
-    latest, deltas, baselines, turnTokens, quotaCalls, otherCalls, sources,
-  };
+  return _finishInfoLoading;
 }
 
-/** Wall-clock turn duration: 8.4s → "8.4s", 65s → "1m05s", 75m → "1h15m". */
-function _formatTurnDuration(ms) {
-  const totalSeconds = Math.max(0, Number(ms) || 0) / 1000;
-  if (totalSeconds < 10) {
-    return `${(Math.round(totalSeconds * 10) / 10).toFixed(1)}s`;
-  }
-  const seconds = Math.round(totalSeconds);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remSeconds = seconds % 60;
-  if (minutes < 60) return `${minutes}m${String(remSeconds).padStart(2, '0')}s`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours}h${String(minutes % 60).padStart(2, '0')}m`;
-}
-
-
-
-
-/* WeakMap keyed on the details node: a node removed while closed is collected
- * instead of pinning its poll entry forever. The toggle handler is the only
- * writer, and _stopWaitingBlockPoll still runs on toggle/terminal/disconnect,
- * so no poll outlives an open, mounted block. */
-const _waitingBlockPolls = new WeakMap();
-function _waitText(key, fallback, values) {
-  const value = typeof t === 'function' ? t(key, values) : '';
-  return value && value !== key ? value : fallback;
-}
-function _waitingAgentChips(agents) {
-  return (Array.isArray(agents) ? agents : []).map((agent) =>
-    `<span class="wait-block-agent-chip"><b>${escapeHtml(String(agent?.role || '?'))}</b> ${escapeHtml(String(agent?.status || '?'))}</span>`).join('');
-}
-function renderWaitingOnBlock(waitingOn, context) {
-  if (!waitingOn || waitingOn.kind !== 'swarm' || !waitingOn.swarmKey) return '';
-  const note = waitingOn.autoResume
-    ? _waitText('waitBlock.autoResume', 'Will continue automatically when the blocker settles.')
-    : _waitText('waitBlock.manualResume', 'Resume manually when the blocker settles.');
-  const key = String(waitingOn.swarmKey);
-  return `<details class="wait-block" data-wait-swarm-key="${escapeHtml(key)}" data-wait-conv-id="${escapeHtml(context?.conversationId || '')}"><summary><span class="wait-block-icon">${Icon('hourglass', 14)}</span><span class="wait-block-title">${escapeHtml(_waitText('waitBlock.title', 'Waiting on background work'))}</span><span class="wait-block-note">${escapeHtml(note)}</span><span class="wait-block-snapshot">${_waitingAgentChips(waitingOn.agents)}</span></summary><div class="wait-block-body"><div class="wait-block-live">${escapeHtml(_waitText('waitBlock.viewStatus', 'View live status'))}</div></div></details>`;
-}
-function _stopWaitingBlockPoll(details) {
-  const timer = _waitingBlockPolls.get(details);
-  if (timer != null) clearInterval(timer);
-  _waitingBlockPolls.delete(details);
-}
-function _renderWaitingBlockStatus(details, status) {
-  const body = details.querySelector('.wait-block-body');
-  if (!body) return;
-  const rows = (Array.isArray(status?.agents) ? status.agents : []).map((agent) => `<div class="wait-block-agent-row"><code>${escapeHtml(String(agent?.id || '?'))}</code><span>${escapeHtml(String(agent?.role || '?'))}</span><span>${escapeHtml(String(agent?.status || '?'))}${agent?.rounds != null ? ` · ${escapeHtml(String(agent.rounds))} rounds` : ''}</span></div>`).join('');
-  body.innerHTML = rows || `<div class="wait-block-live">${escapeHtml(_waitText('waitBlock.agentStatus', 'No live agent status yet.'))}</div>`;
-}
-async function _pollWaitingBlock(details) {
-  if (!details.isConnected || !details.open) {
-    _stopWaitingBlockPoll(details);
-    return;
-  }
-  /* Visibility-gated like the Swarm reconciliation scheduler: a hidden tab
-   * does not poll, and the interval self-prunes on the next tick. */
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-  if (typeof Api === 'undefined' || !Api.swarm?.status) return;
-  try {
-    const status = await Api.swarm.status(details.getAttribute('data-wait-swarm-key'));
-    if (!details.isConnected || !details.open) return;
-    _renderWaitingBlockStatus(details, status);
-    if (status?.terminated || (status?.known === true && status?.active === false)) {
-      const body = details.querySelector('.wait-block-body');
-      if (body) body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
-      _stopWaitingBlockPoll(details);
-    }
-  } catch (_ignored) {}
-}
-function _startWaitingBlockPoll(details) {
-  _stopWaitingBlockPoll(details);
-  _pollWaitingBlock(details);
-  _waitingBlockPolls.set(details, setInterval(() => _pollWaitingBlock(details), 3000));
-}
-/* Feature-detect, not existence-detect (the push.js pattern): bare-node
- * harnesses stub `document = {}` without addEventListener, and an existence
- * check alone crashes module evaluation there. */
-if (typeof document !== 'undefined' && document.addEventListener) document.addEventListener('toggle', (event) => {
-  const details = event.target;
-  if (!details?.classList?.contains('wait-block')) return;
-  if (details.open) _startWaitingBlockPoll(details);
-  else _stopWaitingBlockPoll(details);
-}, true);
+runtimeScope._ensureFinishInfoRuntime = _ensureFinishInfoRuntime;
 
 function renderFinishInfo(msg, turnId) {
-  // A recovery command is pending locally but the authoritative ACK has not
-  // arrived yet. Keep the same bubble visibly active and never flash its old
-  // terminal settlement during that window.
-  if (msg._commandPending) return "";
-  const _turnStatus = msg._turnStatus || '';
-  const _turnTerminal = ['completed', 'interrupted', 'truncated', 'failed']
-    .includes(_turnStatus);
-  if (!_turnTerminal) return "";
-  const parts = [];
-  const _mid = msg.model || msg.preset || msg.effort || "";
-  const _pid = msg.provider_id || msg.providerId || "";
-  const u = msg.usage || {};
-  const fmt = (n) => (n >= 1000000 ? (n / 1000000).toFixed(1) + "m" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : n.toString());
-  const thk = u.reasoning_tokens || u.thinking_tokens || 0;
-
-  // Model tag — auto-detect brand from model_id
-  // The typed owner reads the canonical response-authoring round. It may use
-  // a bounded main-round compatibility scan for old projections, but internal
-  // compaction and discarded billing rows can never become the finish route.
-  const _route = typeof resolveTurnServingRoute === 'function'
-    ? resolveTurnServingRoute(msg)
-    : { model: _mid, providerId: _pid, keyName: '', keyTail: '' };
-  const _realModel = _route.model || _mid;
-  const _realProvider = _route.providerId || _pid;
-  // Friendly key display: prefer the last 4 chars of the real API key
-  //   (rendered as ••1234), else fall back to the raw slot name.
-  const _keyTail = _route.keyTail;
-  const _keyDisplay = _keyTail ? ('••' + _keyTail) : _route.keyName || "";
-
-  if (_realModel) {
-    const _brandModel = _route.brandModel || _realModel;
-    const _brand = typeof _modelBrand === 'function'
-      ? _modelBrand(_brandModel, _route.brandCreatorId)
-      : (typeof _detectBrand === 'function' ? _detectBrand(_brandModel) : 'generic');
-    const icon = (typeof _brandSvg === 'function') ? _brandSvg(_brand, 12) : Icon('star', 12);
-    // Show the actual model id (e.g. "aws.claude-opus-4.8"), not the
-    // friendly short name — the user wants the real upstream model here.
-    const displayName = _realModel;
-    // Runtime mapping is evidence-only; model metadata cannot supply an actual rung.
-    const depth = typeof presentTurnReasoningMapping === 'function'
-      ? presentTurnReasoningMapping(msg) : '';
-    const depthStr = depth ? ` ${escapeHtml(depth)}` : '';
-    parts.push(
-      `<span class="finish-tag preset" data-preset="${_brand}" title="Model: ${escapeHtml(_realModel)}${depth ? ' · Depth: ' + escapeHtml(depth) : ''}">${icon} ${escapeHtml(displayName)}${depthStr}</span>`,
-    );
+  if (_finishInfoLoaded && typeof runtimeScope.renderFinishInfo === 'function') {
+    return runtimeScope.renderFinishInfo(msg, turnId);
   }
-
-  const _modelRoute = msg.orchestration?.modelRoute;
-  if (_modelRoute?.selectedModel && _modelRoute.resolvedModel
-      && _modelRoute.selectedModel !== _modelRoute.resolvedModel) {
-    const _modelRouteLabel = t('finishInfo.modelRouteTag', {
-      from: _modelRoute.selectedModel,
-      to: _modelRoute.resolvedModel,
-    });
-    const _modelRouteTip = t('finishInfo.modelRouteTip', {
-      from: _modelRoute.selectedModel,
-      to: _modelRoute.resolvedModel,
-      role: _modelRoute.role || '?',
-      tier: _modelRoute.tier || '?',
-    });
-    parts.push(
-      `<span class="finish-tag warn model-route" title="${escapeHtml(_modelRouteTip)}">${escapeHtml(_modelRouteLabel)}</span>`,
-    );
-  }
-
-  // Route tag — the actual provider + API-key slot that served this turn.
-  if (_realProvider || _keyDisplay) {
-    const _provName = (typeof _providerDisplayName === 'function')
-      ? _providerDisplayName(_realProvider) : (_realProvider || "");
-    const _routeBits = [];
-    if (_provName) _routeBits.push(escapeHtml(_provName));
-    if (_keyDisplay) _routeBits.push(escapeHtml(_keyDisplay));
-    if (_routeBits.length) {
-      const _routeTip = [
-        _realProvider ? `Provider: ${escapeHtml(_realProvider)}` : "",
-        _keyDisplay ? `Key: ${escapeHtml(_keyDisplay)}` : "",
-        _realModel ? `Actual model: ${escapeHtml(_realModel)}` : "",
-      ].filter(Boolean).join("\n");
-      parts.push(`<span class="finish-tag route" title="${_routeTip}">${_routeBits.join(" · ")}</span>`);
-    }
-  }
-
-  // Sticky experiment arm — persisted with the real usage/cost snapshot so
-  // live completion and reload show the same assignment.
-  const _costExperiment = msg.costExperiment;
-  if (_costExperiment && _costExperiment.status === 'assigned' && _costExperiment.arm) {
-    const _arm = _costExperiment.arm;
-    const _armLabel = _arm === 'optimized'
-      ? t('settings.costExperimentArmOptimized')
-      : t('settings.costExperimentArmControl');
-    const _expTip = `${t('settings.costExperiment')}: ${_costExperiment.experiment_id || ''}`;
-    parts.push(`<span class="finish-tag cost-experiment ${escapeHtml(_arm)}" title="${escapeHtml(_expTip)}">A/B · ${escapeHtml(_armLabel)}</span>`);
-  }
-
-  const _presentation = (typeof runtimeScope.ConversationTurnStore !== 'undefined')
-    ? runtimeScope.ConversationTurnStore.finishPresentation({
-        status: _turnStatus, settlement: msg._turnSettlement || {},
-      }) : null;
-  const _terminalError = (msg._turnSettlement || {}).error || msg.error;
-  const _terminalEnv = (typeof normalizeErrorEnvelope === 'function')
-    ? normalizeErrorEnvelope(_terminalError) : null;
-  const _kindLabel = (typeof errorEnvelopeKindLabel === 'function')
-    ? errorEnvelopeKindLabel(_terminalError) : '';
-  const _detail = _presentation?.detail;
-  const _presentationDetail = (typeof _detail === 'string')
-    ? _detail : (_detail ? JSON.stringify(_detail) : '');
-  const _detailText = _terminalEnv && typeof errorEnvelopeMessage === 'function'
-    ? errorEnvelopeMessage(_terminalEnv)
-    : (_presentationDetail
-       || (typeof _terminalError === 'string' ? _terminalError : ''));
-  /* A goal-mode/flow worker step can fail inside a turn that later
-   * completes: its durable message carries msg.error. Render the error tag
-   * on THAT message instead of a ✓ over the failure text. */
-  if (_turnStatus === 'completed' && !_terminalError) {
-    const _completedLabel = _presentation?.label || 'Completed';
-    parts.push(`<span class="finish-tag ok" title="${escapeHtml(_completedLabel)}" aria-label="${escapeHtml(_completedLabel)}">${Icon('check', 12)}</span>`);
-  } else if (_turnStatus === 'failed' || _terminalError) {
-    const _failedTone = (_terminalEnv?.severity === 'warning'
-      || _presentation?.tone === 'warning') ? 'warn' : 'err';
-    const _failedLabel = (_presentation?.label === 'Refused' ? t('finishInfo.reasonRefused') : '')
-      || _kindLabel || t('finishInfo.reasonFailed');
-    const _failedTip = _detailText || t('finishInfo.reasonFailedTip');
-    const _failedIcon = _failedTone === 'warn'
-      ? Icon('alertTriangle', 12) : Icon('x', 12);
-    const _kindAttr = _terminalEnv?.kind
-      ? ` data-error-kind="${escapeHtml(_terminalEnv.kind)}"` : '';
-    parts.push(`<span class="finish-tag ${_failedTone} terminal-failure"${_kindAttr} title="${escapeHtml(_failedTip)}">${_failedIcon}${escapeHtml(_failedLabel)}</span>`);
-  } else {
-    const _warnLabel = _presentation?.label === 'Refused'
-      ? t('finishInfo.reasonRefused') : (_presentation?.label || _turnStatus);
-    parts.push(`<span class="finish-tag warn" title="${escapeHtml(_detailText)}">${escapeHtml(_warnLabel)}</span>`);
-  }
-  /* The typed presenter selects the server's proven execution duration. */
-  const _timing = typeof presentTurnExecutionTiming === 'function'
-    ? presentTurnExecutionTiming(
-      msg.timingTrace, Number(msg._turnUpdatedAt) || 0, msg._taskId || undefined,
-    ) : { settledAtMs: Number(msg._turnUpdatedAt) || 0, durationMs: null };
-  const _tSettled = _timing.settledAtMs;
-  if (_tSettled > 0) {
-    const _settledDate = new Date(_tSettled);
-    if (!Number.isNaN(_settledDate.getTime())) {
-      const _clockText = _settledDate.toLocaleTimeString([], {
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-      });
-      const _hasDuration = _timing.durationMs !== null
-        && (typeof _formatTurnDuration === 'function');
-      const _durationText = _hasDuration
-        ? _formatTurnDuration(_timing.durationMs) : '';
-      const _fullStamp = _settledDate.toLocaleString([], {
-        year: 'numeric', month: '2-digit', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-      });
-      const _timingTip = _hasDuration
-        ? t('finishInfo.timingTip', { time: _fullStamp, duration: _durationText })
-        : t('finishInfo.timingTipNoDuration', { time: _fullStamp });
-      const _timingLabel = _durationText
-        ? `${_clockText} · ${_durationText}` : _clockText;
-      parts.push(
-        `<span class="finish-tag timing" title="${escapeHtml(_timingTip)}">` +
-        `${Icon('clock', 12)} ${escapeHtml(_timingLabel)}</span>`,
-      );
-    }
-  }
-  if (u) {
-    const inp = u.prompt_tokens || u.input_tokens || 0;
-    const out = u.completion_tokens || u.output_tokens || 0;
-    // API rounds info
-    const rounds = msg.apiRounds || [];
-    const numRounds = rounds.length;
-    const _settledCost = msg.cost || null;
-    const _tokens = normalizeTokenUsage(u, _settledCost);
-    const _tokenText = value => value === null ? t('finishInfo.unknownValue') : fmt(value);
-    if (Object.values(_tokens).some(value => value !== null)) {
-      // Equal total input/output can have radically different prices when one
-      // request reuses a warm prefix and another re-bills it uncached. Keep
-      // the collapsed footer honest by showing the backend's convention-safe
-      // split at a glance; the rich popover remains the per-round drill-down.
-      let tokText = escapeHtml(t('finishInfo.inputSplit', {
-        total: _tokenText(_tokens.totalInputTokens),
-        uncached: _tokenText(_tokens.inputTokens),
-        cache: _tokenText(_tokens.cacheReadTokens),
-        output: _tokenText(_tokens.outputTokens),
-      }));
-      if (thk > 0)
-        tokText += ` <span style="color:#a78bfa;opacity:0.8">(${fmt(thk)}${t('msg.thinking')})</span>`;
-      parts.push(`<span class="token-tag">${tokText}</span>`);
-    }
-    // typeof-guarded for the repository's isolated-function harnesses and
-    // script-tag degraded mode, which can load renderFinishInfo without the
-    // helper prefix.  The production bundle always provides the helper.
-    const _quota = (typeof _subscriptionQuotaForMessage === 'function')
-      ? _subscriptionQuotaForMessage(msg) : null;
-    if (_quota) {
-      const _labels = [];
-      const _tips = [];
-      let _delta = 0;
-      let _hasBaseline = false;
-      for (const name of ['primary', 'secondary']) {
-        const win = _quota.latest && _quota.latest[name];
-        if (!win || !Number.isFinite(Number(win.remaining_percent))) continue;
-        const wl = _quotaWindowLabel(win.window_minutes);
-        const remain = _quotaPct(win.remaining_percent);
-        const used = _quotaPct(win.used_percent);
-        _labels.push(t('finishInfo.quotaRemainingShort', { window: wl, remaining: remain }));
-        _tips.push(t('finishInfo.quotaWindowDetail', {
-          window: wl, used, remaining: remain,
-        }));
-        _delta = Math.max(_delta, Number(_quota.deltas[name]) || 0);
-        _hasBaseline = _hasBaseline || _quota.baselines[name];
-      }
-      if (_labels.length) {
-        let observed = '';
-        if (_delta > 0) {
-          observed = t('finishInfo.quotaObservedDelta', { delta: _quotaPct(_delta) });
-          _tips.push(observed);
-        } else if (_hasBaseline) {
-          observed = t('finishInfo.quotaObservedNoTick');
-          _tips.push(observed);
-        }
-        const _mixedTurn = _quota.otherCalls > 0;
-        const _sources = _quota.sources.join(t('finishInfo.listSepDot'));
-        let exactTokens = '';
-        if (_quota.turnTokens > 0) {
-          exactTokens = _mixedTurn
-            ? t('finishInfo.quotaSubscriptionTokens', { tokens: fmt(_quota.turnTokens) })
-            : t('finishInfo.quotaTurnTokens', { tokens: fmt(_quota.turnTokens) });
-        }
-        if (_mixedTurn) {
-          _tips.unshift(t('finishInfo.quotaMixedTurnDetail', {
-            calls: _quota.quotaCalls, other: _quota.otherCalls, source: _sources,
-          }));
-        } else if (exactTokens) {
-          _tips.push(t('finishInfo.quotaTurnTokensDetail', {
-            tokens: fmt(_quota.turnTokens),
-          }));
-        }
-        _tips.push(t('finishInfo.quotaCaveat'));
-        /* One flex item per fact, never one monolithic joined blob: the
-         * finish row's flex-wrap can only break BETWEEN items, and every
-         * tag is white-space:nowrap, so a single joined quota string
-         * (~half the row wide) dropped whole to the next line whenever it
-         * missed the remaining space by a pixel — stranding half of line 1
-         * empty. Split facts pack greedily and wrap one by one. The group
-         * prefix rides on the first fact; every fact keeps the full detail
-         * tooltip so hover anywhere in the group shows the same breakdown. */
-        const _facts = _labels.slice();
-        if (exactTokens) _facts.push(exactTokens);
-        if (observed) _facts.push(observed);
-        const _prefix = _mixedTurn
-          ? t('finishInfo.quotaPrefixWithSource', { source: _sources })
-          : t('finishInfo.quotaPrefix');
-        _facts[0] = `${_prefix} · ${_facts[0]}`;
-        const _quotaTip = escapeHtml(_tips.join('\n'));
-        for (const _fact of _facts) {
-          parts.push(`<span class="subscription-quota-tag" title="${_quotaTip}">${escapeHtml(_fact)}</span>`);
-        }
-      }
-    }
-    const cw = u.cache_write_tokens || u.cache_creation_input_tokens || 0;
-    const cr = u.cache_read_tokens || u.cache_read_input_tokens || 0;
-    // Enhanced cost display with per-round breakdown.
-    // Prefer cost from the authoritative settled-turn projection. Fall back
-    // to lazy calculation while the live terminal projection is arriving.
-    const costInfo = _settledCost || calcCostCny(u, _mid, _pid);
-    if (costInfo && costInfo.costCny > 0) {
-      /* Epic-E sub-8: the popover builds LAZILY on first open — the
-       * builder lives in ui/finish_info_rich.js and the feature bridge
-       * prepares its lazy ESM domain before dispatching _toggleCostPopover.
-       * Stash the build context by stable Turn identity; embed nothing. */
-      if (turnId) _rememberCostContext(turnId, {
-        costInfo, rounds, numRounds, u, inp, out, cw, cr, thk,
-        mid: _mid, pid: _pid, taskId: msg._taskId || '',
-        toolRounds: msg.toolRounds || [],
-      });
-      let savingsHtml = "";
-      if (costInfo.cacheSavingsCny > 0)
-        savingsHtml = ` <span class="cost-savings">↓${(costInfo.cacheSavingsCny >= 0.01 ? "¥" + costInfo.cacheSavingsCny.toFixed(3) : "¥" + costInfo.cacheSavingsCny.toFixed(4))}</span>`;
-      // At-a-glance cache-miss marker: if any round had a cache break,
-      //   surface a small warning glyph on the COLLAPSED tag so the user
-      //   notices without opening the popover. The full reason is inside.
-      let breakHtml = "";
-      const _brokenRounds = rounds.filter(rd => rd.cacheBreak);
-      if (_brokenRounds.length) {
-        const _reasons = _brokenRounds
-          .map(rd => _cacheBreakReason(rd.cacheBreak)).filter(Boolean);
-        // Only assert a cause when the backend actually supplied one. If
-        // every broken round came back with an empty reason, state the
-        // round count plainly instead of inventing '未复用缓存'.
-        const _tip = _reasons.length
-          ? t('finishInfo.cacheBreakSummary', { n: _brokenRounds.length, reasons: _reasons.join(t('finishInfo.listSepSemi')) })
-          : t('finishInfo.cacheBreakSummaryPlain', { n: _brokenRounds.length });
-        breakHtml = ` <span class="cost-cache-warn" title="${escapeHtml(_tip)}">${_CP_WARN_SVG}</span>`;
-      }
-      parts.push(
-        `<span class="cost-tag cost-tag-detail${_brokenRounds.length ? ' cost-tag-warn' : ''}" tabindex="0" role="button" ` +
-        `data-tofu-action="_toggleCostPopover(event,this)">` +
-        `${formatCny(costInfo.costCny)}${savingsHtml}${breakHtml}` +
-        `<span class="cost-popover-data" hidden></span>` +
-        `</span>`,
-      );
-    }
-  }
-  // Clickable trace tag — click to copy full trace_id (debug mode only)
-  if (typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode) {
-    const _allTraces = (msg.apiRounds || []).map(rd => (rd.usage || {}).trace_id).filter(Boolean);
-    const _lastTrace = _allTraces.length ? _allTraces[_allTraces.length - 1] : ((msg.usage || {}).trace_id || '');
-    if (_lastTrace) {
-      const _allStr = _allTraces.length > 1 ? _allTraces.join('\n') : _lastTrace;
-      // Escape for safe embedding inside inline onclick JS string literal (single-quoted)
-      const _jsSafe = _allStr.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
-      parts.push(
-        `<span class="finish-tag" style="cursor:pointer;opacity:0.6;font-size:0.8em" title="${escapeHtml(t('finishInfo.traceCopyTip', { ids: _allStr }))}" data-tofu-action="_safeClipboardWrite('${_jsSafe}');this.textContent='copied'">${escapeHtml(_lastTrace.slice(0,8))}</span>`
-      );
-    }
-  }
-  if (msg.fallbackModel) {
-    /* The cause is rendered as VISIBLE text, not only in the hover title.
-     *   A tooltip is unreachable on touch and easy to miss on desktop, so a
-     *   settled fallback used to read as "回退 → kimi-k3" with no cause at
-     *   all — the reason (often an entire upstream HTML error page) was
-     *   locked inside `title`. Formatting comes from the shared
-     *   typed error-presentation owner so this tag and the live streaming
-     *   banner can never name the same failure differently. */
-    const _fb = (typeof fallbackCauseParts === 'function')
-      ? fallbackCauseParts(msg)
-      /* The composition prelude binds the typed presentation owner before this
-       * retained adapter. The guard is for isolated JSDOM harnesses that load
-       * finish_info.js alone; degrade to the verbatim cause rather than
-       * throwing and killing the whole finish bar. */
-      : { kindLabel: '', detail: String(msg.fallbackReason || msg.fallbackKind || ''),
-          shown: '', hasCause: false };
-    const _reasonLine = _fb.detail || _fb.kindLabel
-      ? t('finishInfo.fallbackReason', { reason: _fb.detail || _fb.kindLabel })
-      : "";
-    const _tip = t('finishInfo.fallbackTip', { from: msg.fallbackFrom || "?", to: msg.fallbackModel, reason: _reasonLine });
-    parts.push(
-      `<span class="finish-tag warn" title="${escapeHtml(_tip)}">${escapeHtml(t('finishInfo.fallbackTag'))} → ${escapeHtml(msg.fallbackModel)}</span>`,
-    );
-    if (_fb.hasCause) {
-      parts.push(
-        `<span class="finish-tag warn fb-cause" title="${escapeHtml(_fb.detail || _fb.kindLabel)}">` +
-        (_fb.kindLabel ? `<span class="fb-cause-kind">${escapeHtml(_fb.kindLabel)}</span>` : '') +
-        (_fb.shown ? `<span class="fb-cause-detail">${escapeHtml(_fb.shown)}</span>` : '') +
-        `</span>`,
-      );
-    }
-  }
-  const waitingBlock = renderWaitingOnBlock(msg.waitingOn, {
-    conversationId: msg._conversationId,
-  });
-  if (waitingBlock) parts.push(waitingBlock);
-  if (parts.length === 0) return "";
-  return `<div class="message-finish">${parts.join("")}</div>`;
+  const cid = (msg && msg._conversationId) || runtimeScope.activeConvId;
+  if (cid) _finishInfoPendingConvs.add(cid);
+  void _ensureFinishInfoRuntime();
+  return '';
 }
-/* ===== migrated source: ui/tool_rounds.js ===== */
-/* Tool-round rendering for search, code, project, browser, media, and swarm.
- * Runtime composition concatenates this file into the shared browser scope. */
-
-/* Command-output toggles must also render in the isolated degraded harness,
- * where the global icon registry is intentionally absent. */
-const _PT_CHEVRON_DOWN_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="m5 6.5 3 3 3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-const _PT_CHEVRON_RIGHT_SVG = TOOL_ROUND_CHEVRON_RIGHT_SVG;
-
-/* Temporary SVG adapter for the two retained sibling renderers. Labels,
- * colors, and icon selection belong to the pure typed presentation owner. */
-const _TOOL_DISPLAY = Object.freeze(Object.fromEntries(
-  EXPLICIT_TOOL_ROUND_DISPLAY_NAMES.map((name) => {
-    const display = explicitToolRoundDisplay(name);
-    if (!display) throw new Error(`missing tool display contract: ${name}`);
-    return [name, Object.freeze({
-      icon: display.iconName ? Icon(display.iconName) : "",
-      label: display.label,
-      color: display.color,
-    })];
-  }),
-));
-const _getToolDisplay = toolRoundDisplay;
-// ═══════════════════════════════════════════
-//  Unified Tool Activity Panel
-// ═══════════════════════════════════════════
-
-/* ── Multi-root: small pill that prefixes a filesystem tool line with
- *   the workspace-root name the call targets (e.g. "tofu:" / "hope-mcp:").
- *   Backend attaches `_toolRoot` to the round only when (a) the tool is a
- *   filesystem tool and (b) the workspace has more than one root.  We
- *   add an extra frontend guard so single-root sessions stay unprefixed
- *   even if a stale `_toolRoot` field arrives. */
-function _renderToolRootPill(round, noColon) {
-  if (!round || !round._toolRoot) return "";
-  const _ps = (typeof projectState !== "undefined") ? projectState : null;
-  const _extrasCount = (_ps && Array.isArray(_ps.extraRoots)) ? _ps.extraRoots.length : 0;
-  if (_extrasCount === 0) return "";
-  const _sep = noColon ? "" : ":";
-  return `<span class="ptool-root" title="Workspace root">${escapeHtml(round._toolRoot)}${_sep}</span>`;
-}
-
-/* Native Responses multi-agent attribution. Local Swarm already owns a rich
- * agent dashboard; native workers return ordinary tool rounds with
- * caller={type:'multi_agent',agent_name}. Keep that identity on every row so
- * a real delegated execution is visible instead of looking like a root call. */
-function _renderNativeAgentPill(round, noColon) {
-  const caller = round && round.caller;
-  if (!caller || caller.type !== "multi_agent") return "";
-  const full = String(caller.agent_name || "");
-  if (!full || full === "/root") return "";
-  const label = full.split("/").filter(Boolean).pop() || full;
-  const sep = noColon ? "" : ":";
-  return `<span class="ptool-root" title="Native multi-agent worker: ${escapeHtml(full)}">agent ${escapeHtml(label)}${sep}</span>`;
-}
-
-/* Resource Fabric execution-location pill: surfaces which node and access path
- * (e.g. "Server B · ssh") actually executed a distributed-workspace tool call. */
-function _renderExecutionLocationPill(round, noColon) {
-  const results = round && Array.isArray(round.results) ? round.results : [];
-  const meta = results[0] || {};
-  const loc = meta && meta.executionLocation;
-  if (!loc || typeof loc !== "object") return "";
-  const node = String(loc.nodeName || loc.nodeId || "").trim();
-  if (!node) return "";
-  const access = String(loc.accessKind || "").trim();
-  const label = access ? `${node} · ${access}` : node;
-  const sep = noColon ? "" : ":";
-  return `<span class="ptool-root ptool-exec-loc" title="Execution node: ${escapeHtml(label)}">${escapeHtml(label)}${sep}</span>`;
-}
-
-
-/**
- * Render the "auto-fixed" badge shown when the harness repaired a tool
- * call's malformed arguments before executing it (e.g. recovered truncated
- * JSON, or coerced a stringified array). `round._repaired` is
- * `{label, detail, patterns}` emitted by lib/tasks_pkg/tool_dispatch/_pipeline.py.
- * The tooltip explains exactly what was corrected.
- */
-function _renderToolRepairedBadge(round) {
-  const rep = round && round._repaired;
-  if (!rep) return "";
-  /* The repair changed the call's SHAPE, but that doesn't guarantee the
-   * call then SUCCEEDED. When the executed tool still failed (write tools
-   * set meta.writeOk === false), claiming "auto-fixed" is misleading — the
-   * coercion produced a still-broken call. Downgrade to "fix attempted"
-   * (amber) so the badge matches the red failure badge next to it. */
-  const meta = (round.results || [])[0] || {};
-  const stillFailed = meta.writeOk === false;
-  const label = escapeHtml(stillFailed ? "fix attempted" : (rep.label || "auto-fixed"));
-  const tip = escapeHtml(
-    (stillFailed
-      ? "Harness coerced this call's malformed arguments, but the call still failed"
-      : "Harness auto-corrected this call's arguments before running it") +
-    (rep.detail ? ":\n" + rep.detail : ".")
-  );
-  const cls = stillFailed ? "ptool-badge-warn" : "ptool-badge-repaired";
-  return `<span class="ptool-badge ${cls}" title="${tip}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em;vertical-align:-2px"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"/></svg> ${label}</span>${toolResultPresentation.renderRepairKindsHtml(round)}`;
-}
-
-function _toolRejectionDescriptor(round) {
-  const meta = (round && Array.isArray(round.results) ? round.results : [])[0] || {};
-  return (round && (round.rejection || round._rejected))
-    || meta.rejection || meta.rejected || meta._rejected || {};
-}
-
-/* A rejected call never ran, so its ARGUMENTS are the only record of what the
- * model actually sent — the reason names the rule it broke, not the payload
- * that broke it (a blank `edits[0].path` reads identically whether the model
- * omitted the file or the harness dropped it). Show the attempt under the
- * reason: inline when it is short enough to read at a glance, one click (with
- * its size) when it carries whole file bodies. */
-const REJECTED_ARGS_INLINE_CHARS = 600;
-const REJECTED_ARGS_VIEW_CHARS = 4000;
-
-function _rejectedCallArgsHtml(round, tr) {
-  const raw = round ? round.toolArgs : null;
-  let text = "";
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return "";
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (!parsed || typeof parsed !== "object") return "";
-      if (!Array.isArray(parsed) && !Object.keys(parsed).length) return "";
-      text = JSON.stringify(parsed, null, 2);
-    } catch (_) { text = trimmed; }
-  } else if (raw && typeof raw === "object" && !Array.isArray(raw)
-             && Object.keys(raw).length) {
-    try { text = JSON.stringify(raw, null, 2); } catch (_) { return ""; }
-  }
-  if (!text) return "";
-  const clipped = text.length > REJECTED_ARGS_VIEW_CHARS;
-  if (clipped) text = text.slice(0, REJECTED_ARGS_VIEW_CHARS);
-  const label = escapeHtml(tr("tool.requestParams"));
-  const open = text.length <= REJECTED_ARGS_INLINE_CHARS ? " open" : "";
-  const size = Math.ceil(text.length / 1024);
-  const more = clipped
-    ? `<span class="ptool-reject-args-more">${escapeHtml(tr("tool.requestParamsTruncated", {
-        size: Math.round(REJECTED_ARGS_VIEW_CHARS / 1024),
-      }))}</span>`
-    : "";
-  const count = open
-    ? ""
-    : `<span class="ptool-rejected-params-size">${size} KB</span>`;
-  return `<details class="ptool-rejected-params"${open}>
-       <summary>${label}${count}</summary>
-       <pre class="ptool-reject-args">${escapeHtml(text)}</pre>${more}
-     </details>`;
-}
-/* Typed cause separates a missing tool from a valid pre-execution block. */
-function _renderRejectedToolLine(round, svg) {
-  const meta = (round.results || [])[0] || {};
-  const rej = _toolRejectionDescriptor(round);
-  const kind = String(rej.kind || "");
-  const isHallucinated = kind === "hallucinated";
-  const attempted = isHallucinated
-    ? (rej.attempted || round.toolName || "?")
-    : (round.query || rej.tool || rej.attempted || round.toolName || "?");
-  const sugg = Array.isArray(rej.suggestions) ? rej.suggestions.filter(Boolean) : [];
-  const _t = (typeof t === "function") ? t : (k, d) => d;
-  const badgeLabel = escapeHtml(isHallucinated
-    ? _t("tool.hallucinated", "not a real tool")
-    : _t("tool.blocked", "blocked"));
-  const fallbackTip = isHallucinated
-    ? _t("tool.hallucinatedTip", "The model called a tool that doesn't exist this turn — it was rejected and never run.")
-    : _t("tool.blockedTip", "A safety or authority check blocked this valid tool before execution.");
-  const rawReason = [rej.reason, round.toolContent, meta.content, meta.reason]
-    .find((value) => typeof value === "string" && value.trim()) || "";
-  /* The clipped tail ("…cursor(str…") is exactly the part that explains what
-   * to fix — render the reason whole, line breaks included. */
-  let fullReason = rawReason.trim();
-  const kindCode = String(rej.kind || "").trim();
-  if (kindCode && kindCode !== "hallucinated" && !fullReason.includes(kindCode)) {
-    fullReason = fullReason ? `${fullReason}\n${kindCode}` : kindCode;
-  }
-  const reasonHtml = escapeHtml(fullReason).replace(/\n/g, "<br>");
-  const tip = escapeHtml(rawReason || fallbackTip);
-  let suggHtml = "";
-  if (isHallucinated && sugg.length) {
-    const chips = sugg.map((s) => `<code class="ptool-reject-sugg">${escapeHtml(s)}</code>`).join(" ");
-    const did = escapeHtml(_t("tool.didYouMean", "did you mean"));
-    suggHtml = `<span class="ptool-reject-hint">${did} ${chips}?</span>`;
-  }
-  /* SVG glyph (§3.4 — no emoji): a circle-slash "forbidden" mark. */
-  const banSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em;vertical-align:-2px"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>`;
-  const argsHtml = _rejectedCallArgsHtml(round, _t);
-  return `<div class="ptool-line ptool-rejected" title="${tip}">
-       <span class="ptool-icon">${svg}</span>
-       <span class="ptool-text${isHallucinated ? " ptool-reject-name" : ""}">${escapeHtml(attempted)}</span>
-       <span class="ptool-badge ptool-badge-reject">${banSvg} ${badgeLabel}</span>
-       ${suggHtml}
-       ${reasonHtml ? `<span class="ptool-error-reason">${reasonHtml}</span>` : ""}${argsHtml ? `\n       ${argsHtml}` : ""}
-     </div>`;
-}
-
-/* Synthetic context-injection presentation lives in the typed owner. */
-/* Memory preview card — create_memory / update_memory / merge_memories.
- *   Always collapsible (even a partial name/tags-only update), with a
- *   dedicated themed card: a memory name, metadata chips (scope / id /
- *   source-count / tags), the description as a muted lead-in, and the
- *   Markdown-rendered body. Returns null when toolArgs can't be parsed so
- *   the caller falls through to the plain tool row. */
-function _renderMemoryBlock(round, svg, q, compactionLabelHtml, rootPill, badgeHtml) {
-  let pe = null;
-  try { pe = typeof round.toolArgs === 'string' ? JSON.parse(round.toolArgs) : round.toolArgs; } catch (_) {}
-  if (!pe || typeof pe !== 'object') return null;
-
-  const name = typeof pe.name === 'string' ? pe.name.trim() : '';
-  const desc = typeof pe.description === 'string' ? pe.description.trim() : '';
-  const body = typeof pe.body === 'string' ? pe.body : '';
-  const scope = typeof pe.scope === 'string' ? pe.scope.trim() : '';
-  const tags = Array.isArray(pe.tags) ? pe.tags.filter((t) => typeof t === 'string' && t.trim()) : [];
-  const memId = typeof pe.memory_id === 'string' ? pe.memory_id.trim() : '';
-  const mergeIds = Array.isArray(pe.memory_ids) ? pe.memory_ids.filter(Boolean) : [];
-
-  const chips = [];
-  if (scope) chips.push(`<span class="ptool-memory-chip ptool-memory-chip-scope">${escapeHtml(scope)}</span>`);
-  if (memId) chips.push(`<span class="ptool-memory-chip ptool-memory-chip-id" title="memory id">${escapeHtml(memId)}</span>`);
-  if (mergeIds.length) chips.push(`<span class="ptool-memory-chip">${mergeIds.length} source${mergeIds.length !== 1 ? 's' : ''}</span>`);
-  tags.forEach((t) => chips.push(`<span class="ptool-memory-chip ptool-memory-chip-tag">#${escapeHtml(t.trim())}</span>`));
-
-  let inner = '';
-  if (name) inner += `<div class="ptool-memory-name">${escapeHtml(name)}</div>`;
-  if (chips.length) inner += `<div class="ptool-memory-chips">${chips.join('')}</div>`;
-  if (desc) inner += `<div class="ptool-memory-desc">${escapeHtml(desc)}</div>`;
-  if (body.trim()) inner += `<div class="ptool-memory-content md-content">${renderMarkdown(body)}</div>`;
-  if (!inner) inner = `<div class="ptool-memory-empty">No additional preview for this update.</div>`;
-
-  return `<details class="ptool-memory-block" data-rn="${round.roundNum}">
-       <summary class="ptool-line ptool-memory-header">
-         <span class="ptool-icon">${svg}</span>
-         ${compactionLabelHtml}
-         ${rootPill}
-         <span class="ptool-text">${q}</span>
-         ${badgeHtml}
-         ${_rowRightControls(round)}
-       </summary>
-       <div class="ptool-memory-body">${inner}</div>
-     </details>`;
-}
-
-/* Checklist history is a pure typed projection. The retained dispatcher only
- * coordinates the context rail; typed checklist-card owns each audit card. */
-function _projectTodoRoundsForDisplay(rounds) {
-  return projectChecklistHistory(Array.isArray(rounds) ? rounds : []);
-}
-
-/* Rich conv-meta, checklist, motion, and Timer Watcher renderers live in the
- * immediately following retained section, ui/tool_rounds_rich.js. The
- * typeof guards preserve a safe core-only test/evolution seam. */
-
-/* ── MCP resource linkifier ───────────────────────────────────────────
- * The backend attaches `round._mcpLinks` = {label → href} for any MCP
- * tool call whose resource resolves to a URL (e.g. an Overleaf project).
- * The label is the EXACT substring `_mcp_arg_suffix` rendered on the
- * title line — a human-readable project name when cached, else the
- * `6a1e7…a668` short-id. We wrap that substring in an <a> so users can
- * jump straight to the project instead of staring at an unreadable id.
- *
- * `text` is ALREADY HTML-escaped; labels are escaped the same way before
- * matching so a name with special chars still lines up. We only replace
- * the first occurrence and skip if the label is empty or already inside
- * an anchor (defensive). */
-function _linkifyMcpLabels(text, round) {
-  return renderMcpResourceLinks(text, round);
-}
-
-/* Recovery-rebuilt rounds can carry NO `query` at all: boot crash recovery
- * rebuilds toolRounds from the persisted segments (a wire-replay view — only
- * toolCallId/toolName/toolArgs/toolContent/status/llmRound) and, for history
- * written before the display projection landed, persisted them as-is. The
- * generic line below interpolates `q` as the whole title, so a query-less
- * round rendered as an EMPTY card (an icon and nothing else —
- * the ms1auj3n restart symptom). Never render blank: fall back to the tool
- * label plus a short first-string-arg summary so the row still says what ran. */
-function _recoveryRoundFallbackTitle(round, td) {
-  const base = (td && td.label) || round.toolName || 'tool';
-  let summary = '';
-  try {
-    const args = typeof round.toolArgs === 'string' ? JSON.parse(round.toolArgs) : round.toolArgs;
-    if (args && typeof args === 'object') {
-      /* Semantic key shapes beat a raw first-string fragment: a recovery row
-       * should say WHAT ran ('$ npm test', '"timeout"', 'src/app.ts'), not
-       * dump an arbitrary argument slice. */
-      const keys = Object.keys(args);
-      const firstString = (k) => {
-        const v = args[k];
-        return (typeof v === 'string' && v.trim()) ? v.trim().split('\n')[0].slice(0, 80) : '';
-      };
-      for (const k of keys) {
-        const v = firstString(k);
-        if (!v) continue;
-        const lk = k.toLowerCase();
-        if (lk === 'command' || lk === 'cmd') { summary = '$ ' + v; break; }
-        if (lk === 'query' || lk === 'pattern' || lk === 'q') { summary = '"' + v + '"'; break; }
-        if (lk === 'path' || lk === 'file' || lk === 'filepath' || lk === 'file_path'
-            || lk === 'workdir' || lk === 'cwd') { summary = v; break; }
-      }
-      if (!summary) {
-        for (const k of keys) {
-          const v = firstString(k);
-          if (v) { summary = v; break; }
-        }
-      }
-    }
-  } catch (e) { /* malformed toolArgs — the label alone still beats a blank row */ }
-  return escapeHtml(summary ? base + ' — ' + summary : base);
-}
-
-function _renderUnifiedToolLine(round, isSearching) {
-  // Protocol-only adapter: its real children render as ordinary tool rows.
-  if (round && round.toolName === "execute_tools") return "";
-  const svg = toolRoundSvg(round);
-  const td = _getToolDisplay(round);
-  /* Preserve real newlines in the tool-call title — batch search/fetch
-   * displays render one item per line so users can see every candidate
-   * without elision. escapeHtml first (HTML-safe), THEN substitute
-   * \n → <br> so the browser actually breaks the line. */
-  const query = toolHeaderQueryText(round);
-  // A registered tool card names the call itself (localized title + summary).
-  const q = toolCardPresentation.headerHtml(round)
-    || renderRepoMapHeaderHtml(round) || renderToolArtifactHeaderHtml(round)
-    || (query ? _linkifyMcpLabels(escapeHtml(query).replace(/\n/g, '<br>'), round)
-      : _recoveryRoundFallbackTitle(round, td));
-  const results = round.results || [];
-  const meta = results[0] || {};
-  const rootPill = _renderNativeAgentPill(round)
-    + _renderExecutionLocationPill(round)
-    + _renderToolRootPill(round);
-  /* run_command / code_exec render the root prefix inline on the title
-   * line (alongside the description), where a trailing colon reads as if
-   * it introduces the description — so the command-header variant drops it. */
-  const cmdRootPill = _renderNativeAgentPill(round, true)
-    + _renderExecutionLocationPill(round, true)
-    + _renderToolRootPill(round, true);
-  /* Harness self-repair badge — the backend auto-corrected this call's
-   *   malformed arguments (truncated/invalid JSON, or schema-shape coercion).
-   *   Surfacing it tells the user the displayed/executed args differ from
-   *   the model's raw (broken) output. */
-  const repairedBadge = _renderToolRepairedBadge(round);
-  /* Shared locals handed to the per-branch renderer helpers below — built
-   * once; each helper destructures only what it needs so the moved code
-   * stays byte-identical to the pre-split inline branches. */
-  const ctx = { svg, td, q, results, meta, rootPill, cmdRootPill, repairedBadge, isSearching };
-
-  // Synthetic context-injection lanes share one pure typed presentation
-  // owner. Retained code owns chronology and dispatch order only.
-  const injectionHtml = renderToolInjectionHtml(round);
-  if (injectionHtml) return injectionHtml;
-
-  // The typed cause, never status alone, selects the rejection presentation.
-  if (round.status === "rejected" && _toolRejectionDescriptor(round).kind) {
-    return _renderRejectedToolLine(round, svg);
-  }
-
-  // Human Guidance normalization, state priority, bounds, and action strings
-  // belong to one pure typed owner. Retained code supplies trusted chrome.
-  const guidanceHtml = renderToolHumanGuidanceHtml(round, {
-    iconHtml: svg,
-    toolDisplayLabel: td && td.label,
-  });
-  if (guidanceHtml) return guidanceHtml;
-
-  // Pending approval state — show approve/reject buttons
-  const approvalHtml = renderToolApprovalHtml(round, {
-    iconHtml: svg,
-    queryHtml: q,
-  });
-  if (approvalHtml) return approvalHtml;
-
-  // Timer Watcher: render collapsible poll checks from the adjacent rich
-  // section. A core-only materialization falls through to the generic line.
-  const recoveredTimer = _timerRecoveryPresentation(round);
-  if (((recoveredTimer.polls && recoveredTimer.polls.length > 0) || round._timerSkipCount
-        || (round.toolName === "timer_create" && round.results?.some(result => result.timerReceipt)))
-      && typeof _renderTimerWatcherBlock === 'function') {
-    return _renderTimerWatcherBlock(round, svg);
-  }
-  // Timer tool with "searching" status but no polls yet — show initial waiting
-  // After reconnection, backend now includes _timerPolls in state snapshots,
-  // so this state should be brief (only before the first poll fires).
-  const timerWaitHtml = _renderTimerWaitingRow(round, ctx);
-  if (timerWaitHtml) return timerWaitHtml;
-
-  // Interactive stdin: subprocess is waiting for user keyboard input
-  const stdinHtml = _renderStdinBlock(round, ctx);
-  if (stdinHtml) return stdinHtml;
-
-  // Result-less aborted rounds are terminal and must never retain a spinner.
-  const abortedHtml = _renderAbortedRow(round, ctx);
-  if (abortedHtml) return abortedHtml;
-
-  // Probe error before searching/done so a failed tool cannot look successful.
-  const errorHtml = _renderErrorRow(round, ctx);
-  if (errorHtml) return errorHtml;
-
-  const queuedHtml = _renderQueuedRow(round, ctx);
-  if (queuedHtml) return queuedHtml;
-
-  const searchingHtml = _renderSearchingRow(round, ctx);
-  if (searchingHtml) return searchingHtml;
-
-  const commandInteraction = {
-    bodyExpanded: Boolean(round.toolCallId
-      && _cmdBodyExpanded.has(_cmdInteractionKey(round))),
-    outputExpanded: Boolean(round.toolCallId
-      && _cmdOutputExpanded.has(_cmdInteractionKey(round))),
-  };
-  const commandHeader = {
-    iconHtml: svg,
-    rootPillHtml: cmdRootPill,
-    timerHtml: '',
-    interruptHtml: '',
-    rightControlsHtml: _rowRightControls(round),
-  };
-  const cmdDoneHtml = renderSettledToolCommandHtml(
-    round,
-    meta,
-    commandHeader,
-    commandInteraction,
-  );
-  if (cmdDoneHtml) return cmdDoneHtml;
-
-  const browserExecutionHtml = renderToolBrowserExecutionHtml(round, meta, {
-    iconHtml: svg,
-    rootPillHtml: cmdRootPill,
-    rightControlsHtml: _rowRightControls(round),
-  }, commandInteraction);
-  if (browserExecutionHtml) return browserExecutionHtml;
-
-  const toolSearchHtml = renderToolSearchHtml(round, results, {
-    iconHtml: svg,
-    queryHtml: q,
-    rightControlsHtml: _rowRightControls(round),
-  });
-  if (toolSearchHtml) return toolSearchHtml;
-
-  const toolImageHtml = renderToolImageHtml(round, meta, {
-    iconHtml: svg,
-    queryHtml: q,
-    rightControlsHtml: _rowRightControls(round),
-  });
-  if (toolImageHtml) return toolImageHtml;
-
-  // Header policy is shared by fresh and historical rounds in the typed owner.
-  const badgeHtml = renderToolHeaderBadgeHtml(round, meta);
-
-  const compactionLabelHtml = renderToolResultCompactionLabelHtml(round);
-  // create_memory / update_memory / merge_memories — collapsible,
-  //   Markdown-rendered preview of the saved memory body itself (mirrors the
-  //   apply_diff expand block). The opaque description-snippet "Preview" was
-  //   useless to users; expanding now shows the actual memory text, well-
-  //   rendered. The full body lives in round.toolArgs.body. update_memory may
-  //   omit body on a partial (name/tags-only) update — the body.trim() guard
-  //   below falls through to the normal row in that case.
-  if ((round.toolName === "create_memory" || round.toolName === "update_memory" || round.toolName === "merge_memories") && round.toolArgs) {
-    const memHtml = _renderMemoryBlock(round, svg, q, compactionLabelHtml, rootPill, badgeHtml);
-    if (memHtml) return memHtml;
-  }
-
-  /* Progress side channel: a Coordinator's task board is its checklist, so each
-   * todo_write / update_task_progress round drives both live views from its
-   * meta: the rail's checklist row and the pinned board, whose project push
-   * never reaches this page when the execution host wrote it. A rejected or
-   * no-op round carries the accepted list too, so neither view regresses. */
-  if (round.toolName === "todo_write" || round.toolName === "update_task_progress") {
-    try {
-      const todos = Array.isArray(meta.todos) ? meta.todos : (Array.isArray(round.todos) ? round.todos : null);
-      if (todos) runtimeScope.updateTurnCtxTodos?.(todos);
-      if (meta.coordinatorProgress) runtimeScope.observeCoordinatorProgress?.(meta.coordinatorProgress);
-    } catch (_e) { /* live views must never break the tool render */ }
-  }
-  // todo_write — collapsible checklist progress card (state glyphs + a slim
-  //   progress bar), rendered off the structured meta.todos the backend
-  //   attaches. Falls through to the generic line only if the list is absent.
-  if (round.toolName === "todo_write") {
-    const todoHtml = (typeof _renderTodoBlock === "function")
-      ? _renderTodoBlock(round, svg, q, badgeHtml) : "";
-    if (todoHtml) return todoHtml;
-  }
-
-  const toolCardHtml = toolCardPresentation.renderCardHtml(round, {
-    iconHtml: svg,
-    rootPillHtml: rootPill,
-    compactionLabelHtml,
-    badgeHtml,
-    rightControlsHtml: _rowRightControls(round),
-  });
-  if (toolCardHtml) return toolCardHtml;
-
-  // The typed result owner selects write_file, single-diff, and batch-edit
-  // presentation from the exact projected round + first result metadata.
-  const writeResultHtml = renderWriteToolResultHtml(round, meta, {
-    iconHtml: svg,
-    queryHtml: q,
-    rootPillHtml: rootPill,
-    badgeHtml,
-  });
-  if (writeResultHtml) return writeResultHtml;
-
-  // Motion-video / produce tools — structured result card (per-scene
-  //   narration table, probe specs, gate errors, mux duration, …) instead of
-  //   the bare name+badge line that hid everything the pipeline reported.
-  //   Core-only materializations degrade through the typeof guard.
-  if (isMotionToolRound(round) && round.status === "done") {
-    const motionHtml = (typeof _renderMotionVideoBlock === 'function')
-      ? _renderMotionVideoBlock(round, svg, q, badgeHtml) : "";
-    if (motionHtml) return motionHtml;
-  }
-
-  // Project-brain / conversation-meta tools — render their full prose
-  //   output in a collapsible Markdown card instead of the bare generic line
-  //   (which hid all the content). Only when the round has settled (done);
-  //   the in-flight "searching…" state is handled by the generic active
-  //   branch above.
-  // A historical-conversation read must stay on the generic authoritative
-  // result path. Older snapshots may carry a `convDigest` built by a second DB
-  // read; using it as the body can show a different page/revision than the
-  // settled `toolContent` (the observed repeated-card failure).
-  if (isConversationMetadataToolRound(round)
-      && round.toolName !== "get_conversation"
-      && round.status !== "rejected") {
-    // A core-only materialization degrades through this typeof guard.
-    const convMetaHtml = (typeof _renderConvMetaBlock === 'function')
-      ? _renderConvMetaBlock(round, svg, q, badgeHtml) : "";
-    if (convMetaHtml) return convMetaHtml;
-  }
-
-  // Catch-all: any other settled round with a real result body (read_files,
-  //   grep_search, find_files, list_dir, browser reads, MCP tools, …) renders
-  //   as an expandable result viewer instead of the bare line below.
-  const genericCardHtml = toolCardPresentation.renderGenericCardHtml(round, {
-    iconHtml: svg,
-    rootPillHtml: rootPill,
-    compactionLabelHtml,
-    badgeHtml: repairedBadge + badgeHtml,
-    rightControlsHtml: _rowRightControls(round),
-    titleHtml: q,
-  });
-  if (genericCardHtml) return genericCardHtml;
-  const genericResultHtml = renderGenericToolResultHtml(round, meta, {
-    iconHtml: svg,
-    queryHtml: q,
-    rootPillHtml: rootPill,
-    badgeHtml,
-    repairedBadgeHtml: repairedBadge,
-    rightControlsHtml: _rowRightControls(round),
-    toolDisplayLabel: td && td.label,
-  });
-  if (genericResultHtml) return genericResultHtml;
-
-  /* Minimal settle chip for the bare-line catch-all: a round that "did
-   * something" without a result body used to render as a dead label. A
-   * solid-glyph state chip (never opacity) says how it ended. */
-  const _bareStatus = String(round.status || "");
-  const _bareChip = isSearching || !_bareStatus ? ""
-    : (_bareStatus === "done"
-      ? '<span class="ptool-line-status ptool-line-status--ok" title="done">✓</span>'
-      : `<span class="ptool-line-status ptool-line-status--err" title="${escapeHtml(_bareStatus)}">${escapeHtml(_bareStatus)}</span>`);
-
-  return `<div class="ptool-line">
-       <span class="ptool-icon">${svg}</span>
-       ${compactionLabelHtml}
-       ${rootPill}
-       <span class="ptool-text">${q}</span>
-       ${repairedBadge}
-       ${badgeHtml}
-       ${_bareChip}
-       ${_rowRightControls(round)}
-     </div>`;
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Per-branch renderers for _renderUnifiedToolLine. Each helper guards on its
- * own trigger condition and returns "" when the branch does not apply, so the
- * dispatcher stays a flat ordered list of `if (html) return html;` probes —
- * the probe ORDER is the render priority and must not change.
- * ══════════════════════════════════════════════════════════════════════════ */
-
-// Timer tool with "searching" status but no polls yet — show initial waiting
-// After reconnection, backend now includes _timerPolls in state snapshots,
-// so this state should be brief (only before the first poll fires).
-const _timerPollRecoveryById = new Map();
-const _timerPollRecoveryAttempted = new Set();
-const _TIMER_POLL_RECOVERY_LIMIT = 256;
-
-function _claimTimerPollRecovery(timerId) {
-  if (!timerId || _timerPollRecoveryAttempted.has(timerId)) return false;
-  while (_timerPollRecoveryAttempted.size >= _TIMER_POLL_RECOVERY_LIMIT) {
-    const oldestTimerId = _timerPollRecoveryAttempted.values().next().value;
-    if (!oldestTimerId) break;
-    _timerPollRecoveryAttempted.delete(oldestTimerId);
-    _timerPollRecoveryById.delete(oldestTimerId);
-  }
-  _timerPollRecoveryAttempted.add(timerId);
-  return true;
-}
-
-function _timerRecoveryPresentation(round) {
-  const recovered = round?._timerTimerId
-    ? _timerPollRecoveryById.get(round._timerTimerId) : null;
-  return {
-    polls: round?._timerPolls || recovered?.polls || [],
-    triggered: Boolean(round?._timerTriggered || recovered?.triggered),
-  };
-}
-function _renderTimerWaitingRow(round, ctx) {
-  const { q } = ctx;
-  if (!(round.toolName === "timer_create" && round.status === "searching"
-      && !_timerRecoveryPresentation(round).polls.length)) return "";
-  // Try to recover timer polls from the API if timerId is known
-  if (_claimTimerPollRecovery(round._timerTimerId)) {
-    _recoverTimerPolls(round);
-  }
-  return `<div class="ptool-line ptool-active">
-         <span class="ptool-icon">${Icon('timer')}</span>
-         <span class="ptool-text">${q || escapeHtml(t('timerBlock.watcherTitle'))}</span>
-         <span class="ptool-badge ptool-badge-warn">${escapeHtml(t('timerBlock.waitingFirstPoll'))}</span>
-         <span class="ptool-spinner"></span>
-       </div>`;
-}
-
-// Interactive stdin: subprocess is waiting for user keyboard input
-function _renderStdinBlock(round, ctx) {
-  const { svg, rootPill } = ctx;
-  if (!(round.status === "awaiting_stdin" && round.stdinId)) return "";
-  const cmdText = escapeHtml(round.query || round.stdinCommand || "");
-  const promptText = escapeHtml(round.stdinPrompt || "");
-  const sid = escapeHtml(round.stdinId);
-  return `<div class="ptool-cmd-block ptool-cmd-stdin" data-rn="${round.roundNum}">
-         <div class="ptool-cmd-header">
-           <span class="ptool-cmd-icon">${svg}</span>
-           ${rootPill}
-           <span class="ptool-cmd-label">Waiting for input...</span>
-           <span class="stdin-pulse"></span>
-         </div>
-         <pre class="ptool-cmd-code"><code>$ ${cmdText}</code></pre>
-         ${promptText ? `<pre class="stdin-prompt-output"><code>${promptText}</code></pre>` : ''}
-         <div class="stdin-input-area">
-           <div class="stdin-input-row">
-             <span class="stdin-caret">›</span>
-             <input type="text" class="stdin-input" id="stdin-${sid}"
-                    placeholder="Type your input here..."
-                    data-tofu-action-keydown="if(event.key==='Enter'){event.preventDefault();submitStdinInput('${sid}',this.value)}" />
-             <button class="stdin-submit-btn" data-tofu-action="submitStdinInput('${sid}', document.getElementById('stdin-${sid}').value)"
-                     title="Send input">
-               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-             </button>
-             <button class="stdin-eof-btn" data-tofu-action="submitStdinEof('${sid}')" title="Send EOF (close stdin)">
-               EOF
-             </button>
-           </div>
-         </div>
-       </div>`;
-}
-
-// Interrupted — the task was aborted (Stop) while this tool round was
-//   still in-flight. The backend dangling-round sweep
-//   (orchestrator._finalize_dangling_tool_rounds) stamps status='aborted'
-//   on rounds the abort short-circuit left in 'searching'. Render a static
-//   "interrupted" affordance — NO spinner — so it never shows "Running…"
-//   live or after reload. Real results (if any) fall through to the normal
-//   done renderers below, since the sweep only marks result-less rounds.
-function _renderAbortedRow(round, ctx) {
-  const { svg, td, meta, rootPill } = ctx;
-  if (!(round.status === "aborted" && !(round.results && round.results.length && !meta.interrupted))) return "";
-  const cmdText = renderRepoMapHeaderHtml(round)
-    || escapeHtml(round.query || meta.title || td.label || round.toolName || "");
-  return `<div class="ptool-line ptool-interrupted" data-rn="${round.roundNum}">
-         <span class="ptool-icon">${svg}</span>
-         ${rootPill}
-         <span class="ptool-text">${cmdText}</span>
-         <span class="ptool-badge ptool-badge-interrupted">interrupted</span>
-       </div>`;
-}
-
-/* Batch-edit tools whose failed verdict renders as the typed owner's compact
- * outcome card (per-edit rows + per-kind chips) instead of the raw log dump
- * below. Mirrors EDIT_FAILURE_TOOL_NAMES in tool-result-presentation.ts. */
-const _EDIT_FAILURE_TOOL_NAMES = new Set([
-  "edit_file", "apply_diff", "apply_diffs", "insert_content", "insert_contents",
-]);
-
-/* Terminal tool errors show the first model-visible reason inline, with no
- * spinner or success badge. */
-function _renderErrorRow(round, ctx) {
-  const { svg, td, meta, rootPill, q } = ctx;
-  if (round.status !== "error") return "";
-
-  const browserHtml = renderToolBrowserExecutionHtml(round, meta, {
-    iconHtml: svg, rootPillHtml: ctx.cmdRootPill,
-    rightControlsHtml: _rowRightControls(round),
-  }, {
-    bodyExpanded: Boolean(round.toolCallId && _cmdBodyExpanded.has(_cmdInteractionKey(round))),
-    outputExpanded: Boolean(round.toolCallId && _cmdOutputExpanded.has(_cmdInteractionKey(round))),
-  });
-  if (browserHtml) return browserHtml;
-  // Artifact errors keep the same sole disclosure and visible failure verdict.
-  if (renderToolArtifactHeaderHtml(round)) {
-    const artifactHtml = renderGenericToolResultHtml(round, meta, {
-      iconHtml: svg, queryHtml: q, rootPillHtml: rootPill,
-      badgeHtml: renderToolHeaderBadgeHtml(round, meta),
-      repairedBadgeHtml: ctx.repairedBadge, rightControlsHtml: _rowRightControls(round),
-      toolDisplayLabel: td && td.label,
-    });
-    if (artifactHtml) return artifactHtml;
-  }
-  /* Same linkify as the done lane: a failed read_doc still renders its doc
-   * title as a clickable link — failure must not strip navigation. */
-  const cmdText = q || _linkifyMcpLabels(
-    escapeHtml(toolHeaderQueryText(round) || meta.title || td.label || round.toolName || "").replace(/\n/g, "<br>"),
-    round);
-  // Keep failure disclosure in the typed write owner. Remove this bridge
-  // with the classic error renderer when tool rows finish migrating.
-  if (round.toolName === "write_file" || _EDIT_FAILURE_TOOL_NAMES.has(round.toolName)) {
-    const writeCardHtml = renderWriteToolResultHtml(round, meta, {
-      iconHtml: svg, queryHtml: cmdText, rootPillHtml: rootPill,
-      badgeHtml: renderToolHeaderBadgeHtml(round, meta),
-    });
-    if (writeCardHtml) return writeCardHtml;
-  }
-  // Compatibility bridge only: typed result presentation owns send-message
-  // content/errors. Delete with this legacy error-row dispatcher migration.
-  if (round.toolName === "send_agent_message") {
-    const sentMessageHtml = renderGenericToolResultHtml(round, meta, {
-      iconHtml: svg, queryHtml: q, rootPillHtml: rootPill, badgeHtml: "",
-      repairedBadgeHtml: ctx.repairedBadge,
-      rightControlsHtml: _rowRightControls(round),
-    });
-    if (sentMessageHtml) return sentMessageHtml;
-  }
-  // One authoritative/deferred disclosure, with bounded safe header copy.
-  // Delete this bridge with the classic dispatcher; never replay the tool.
-  return renderGenericToolResultHtml(round, meta, {
-    iconHtml: svg, queryHtml: cmdText, rootPillHtml: rootPill,
-    badgeHtml: renderToolHeaderBadgeHtml(round, meta),
-    repairedBadgeHtml: ctx.repairedBadge, rightControlsHtml: _rowRightControls(round),
-    toolDisplayLabel: td && td.label,
-    failureText: toolCardPresentation.failureText(round),
-  });
-}
-
-/* Command timing is the latest backend progress sample. Reconnect restores
- * that sample; rendering never advances it with a client clock. Older rounds
- * without proven samples keep their ordinary running status and no timer. */
-/* Compact duration: 45s / 3m12s / 1h04m. */
-function _fmtDur(ms) {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return s + 's';
-  const m = Math.floor(s / 60), rs = s % 60;
-  if (m < 60) return m + 'm' + String(rs).padStart(2, '0') + 's';
-  return Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') + 'm';
-}
-
-/* Format the latest proven backend sample; no local timer or extrapolation. */
-function _cmdTimerState(round) {
-  const timing = typeof commandExecutionTiming === 'function'
-    ? commandExecutionTiming(round) : null;
-  if (!timing) return null;
-  const _tf = (typeof t === 'function') ? t : (k, d) => d;
-  if (timing.remainingMs !== null) {
-    if (timing.remainingMs === 0) {
-      return { txt: _tf('toolTimer.terminating', 'terminating…'), cls: ' ptool-cmd-timer-over' };
-    }
-    return {
-      txt: _tf('toolTimer.countdown', '{n} left').replace('{n}', _fmtDur(timing.remainingMs)),
-      cls: timing.remainingMs <= 10000 ? ' ptool-cmd-timer-soon' : '',
-    };
-  }
-  return { txt: _fmtDur(timing.elapsedMs), cls: '' };
-}
-
-function _renderCmdTimerChip(round) {
-  const st = _cmdTimerState(round);
-  if (!st) return '';
-  const title = t('toolTimer.reported');
-  return `<span class="ptool-cmd-timer${st.cls}" title="${escapeHtml(title)}">${escapeHtml(st.txt)}</span>`;
-}
-
-/* ── Per-command interrupt button () ──────────────────────────
- * The whole-task Stop button kills the TURN; this kills only the command.
- * The server plants task._cmd_interrupt, the run_command read loop consumes
- * it within ~0.2s, kills the process tree, and the partial output + the
- * interruption marker go back to the model as an ordinary tool result — the
- * turn CONTINUES. Rendered only while the round is searching (a settled
- * round has nothing to interrupt) and only when we can name the task — an
- * interrupt that cannot resolve its taskId is worse than no button. */
-function _renderCmdInterruptBtn(round) {
-  /* run_command AND code_exec: since  the standalone code_exec
-   * path forwards task= into tool_run_command, so the subprocess registers
-   * and the interrupt endpoint works for it identically. */
-  if (!round || (round.toolName !== 'run_command' && round.toolName !== 'code_exec')) return '';
-  const taskId = round._taskId || (typeof _riTaskIdForRound === 'function'
-    ? _riTaskIdForRound(round) : '');
-  if (!taskId) return '';
-  const _tf = (typeof t === 'function') ? t : (k, d) => d;
-  return `<button type="button" class="ptool-cmd-interrupt"`
-    + ` data-cmd-task="${escapeHtml(String(taskId))}"`
-    + ` title="${escapeHtml(_tf('toolCmd.interruptTip', 'Stop this command only — the task continues with the partial output'))}"`
-    + ` data-tofu-action="_cmdInterruptClick(this,event)">${escapeHtml(_tf('toolCmd.interrupt', 'Interrupt'))}</button>`;
-}
-
-/* Explicit handoff leaves the subprocess and its output reader alive. The
- * request names this exact round, so a delayed click cannot detach a later
- * command of the same turn; the server owns the final eligibility decision. */
-function _renderCmdBackgroundBtn(round) {
-  if (!round || (round.toolName !== 'run_command' && round.toolName !== 'code_exec')) return '';
-  const taskId = round._taskId || (typeof _riTaskIdForRound === 'function'
-    ? _riTaskIdForRound(round) : '');
-  const roundNum = Number(round.roundNum);
-  const toolCallId = String(round.toolCallId || '');
-  if (!taskId || !Number.isSafeInteger(roundNum) || roundNum < 1 || !toolCallId) return '';
-  const _tf = (typeof t === 'function') ? t : (k, d) => d;
-  return `<button type="button" class="ptool-cmd-handoff"`
-    + ` data-cmd-task="${escapeHtml(String(taskId))}"`
-    + ` data-cmd-round="${roundNum}" data-cmd-call="${escapeHtml(toolCallId)}"`
-    + ` title="${escapeHtml(_tf('toolCmd.backgroundTip', 'Keep this command running in the background'))}"`
-    + ` data-tofu-action="_cmdBackgroundClick(this,event)">${escapeHtml(_tf('toolCmd.background', 'Move to background'))}</button>`;
-}
-
-async function _cmdBackgroundClick(btn, ev) {
-  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-  if (!btn || btn.disabled) return;
-  const taskId = btn.getAttribute('data-cmd-task') || '';
-  const roundNum = Number(btn.getAttribute('data-cmd-round'));
-  const toolCallId = btn.getAttribute('data-cmd-call') || '';
-  if (!taskId || !Number.isSafeInteger(roundNum) || roundNum < 1 || !toolCallId) return;
-  const _tf = (typeof t === 'function') ? t : (k, d) => d;
-  btn.disabled = true;
-  btn.textContent = _tf('toolCmd.backgrounding', 'Moving…');
-  let result = null;
-  try {
-    result = (typeof Api !== 'undefined' && Api.chat)
-      ? await Api.chat.backgroundCommand(taskId, roundNum, toolCallId) : null;
-  } catch (_e) { result = null; }
-  if (result && result.backgrounded === true) return; // round settlement owns the result
-  btn.disabled = false;
-  btn.textContent = _tf('toolCmd.background', 'Move to background');
-  if (typeof showToast === 'function') {
-    showToast(_tf(result && result.reason === 'awaiting_stdin'
-      ? 'toolCmd.backgroundStdin'
-      : result && result.reason === 'capacity'
-        ? 'toolCmd.backgroundCapacity' : 'toolCmd.backgroundUnavailable',
-      'Cannot move this command to the background right now'));
-  }
-}
-
-/* Click → POST the interrupt, optimistically paint "interrupting…". The row
- * settles itself when the tool_result SSE lands (the same event that would
- * have landed on a natural exit), so the success path leaves the button
- * disabled — the re-render removes it. Only a refusal (nothing to interrupt)
- * or a network failure restores it. */
-async function _cmdInterruptClick(btn, ev) {
-  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-  if (!btn || btn.disabled) return;
-  const taskId = btn.getAttribute('data-cmd-task') || '';
-  if (!taskId) return;
-  const _tf = (typeof t === 'function') ? t : (k, d) => d;
-  btn.disabled = true;
-  btn.textContent = _tf('toolCmd.interrupting', 'Interrupting…');
-  let r = null;
-  try {
-    r = (typeof Api !== 'undefined' && Api.chat)
-      ? await Api.chat.interruptCommand(taskId) : null;
-  } catch (_e) { r = null; }
-  if (r && r.interrupted === true) return;   /* terminal frame on its way */
-  btn.disabled = false;
-  btn.textContent = _tf('toolCmd.interrupt', 'Interrupt');
-  if (typeof showToast === 'function') {
-    showToast(_tf('toolCmd.interruptNone',
-      'Nothing to interrupt — the command already finished'));
-  }
-}
-
-// Announced while the model streams but not executing yet: no spinner, and no
-// command timer or interrupt control, until the backend enters its handler.
-function _renderQueuedRow(round, ctx) {
-  const { svg, q, rootPill, repairedBadge } = ctx;
-  if (round.status !== "queued") return "";
-  const label = escapeHtml(t('toolPanel.queued'));
-  return `<div class="ptool-line ptool-queued" data-rn="${round.roundNum}">
-         <span class="ptool-icon">${svg}</span>
-         ${rootPill}
-         <span class="ptool-text">${q}</span>
-         ${repairedBadge}
-         <span class="ptool-badge ptool-badge-queued">${label}</span>
-       </div>`;
-}
-
-// In-flight ("searching") states: running command with live output, search
-// orbit animation, or the generic active row.
-function _renderSearchingRow(round, ctx) {
-  const { svg, q, rootPill, cmdRootPill, repairedBadge, isSearching } = ctx;
-  if (!isSearching) return "";
-  const runningCommandHtml = renderRunningToolCommandHtml(round, {
-    iconHtml: svg,
-    rootPillHtml: cmdRootPill,
-    timerHtml: _renderCmdTimerChip(round),
-    interruptHtml: _renderCmdBackgroundBtn(round) + _renderCmdInterruptBtn(round),
-    rightControlsHtml: '',
-  }, {
-    bodyExpanded: Boolean(round.toolCallId
-      && _cmdBodyExpanded.has(_cmdInteractionKey(round))),
-    outputExpanded: false,
-  });
-  if (runningCommandHtml) return runningCommandHtml;
-
-  const runningBrowserHtml = renderToolBrowserExecutionHtml(round, ctx.meta, {
-    iconHtml: svg,
-    rootPillHtml: cmdRootPill,
-    rightControlsHtml: '',
-    timerHtml: _renderCmdTimerChip(round),
-  }, {
-    bodyExpanded: Boolean(round.toolCallId
-      && _cmdBodyExpanded.has(_cmdInteractionKey(round))),
-    outputExpanded: false,
-  });
-  if (runningBrowserHtml) return runningBrowserHtml;
-  // Web search: show orbit animation
-  if (isSearchToolRound(round)) {
-    return `<div class="ptool-line ptool-active ptool-search-line">
-           <span class="ptool-icon"><div class="search-orbit-container" style="width:16px;height:16px"><div class="search-orbit-center" style="inset:4px"></div><div class="search-orbit-dot" style="width:3px;height:3px;margin:-1.5px"></div><div class="search-orbit-dot" style="width:3px;height:3px;margin:-1.5px"></div><div class="search-orbit-dot" style="width:3px;height:3px;margin:-1.5px"></div></div></span>
-           <span class="ptool-text">${q}</span>${_renderBatchProgress(round)}
-           <span class="ptool-spinner"></span>
-         </div>`;
-  }
-  return `<div class="ptool-line ptool-active">
-         <span class="ptool-icon">${svg}</span>
-         ${rootPill}
-         <span class="ptool-text">${q}</span>
-         ${repairedBadge}${_renderBatchProgress(round)}
-         <span class="ptool-spinner"></span>
-       </div>`;
-}
-
-/* Batch per-item progress pill ().
- *
- * A batch call — web_search(queries=[a,b,c]) / fetch_url(urls=[…]) — is ONE
- * tool round, so before this the row showed "3 searches" + a spinner and
- * nothing else until ALL of them returned. A 2s query sitting beside a 40s one
- * was indistinguishable from three slow ones, which is precisely the "I can't
- * tell where the lag is" complaint.
- *
- * Renders nothing for a non-batch call, so the single-query path (the
- * overwhelmingly common one) is visually unchanged. */
-function _renderBatchProgress(round) {
-  if (!round || round._batchTotal == null) return "";
-  const total = Number(round._batchTotal) || 0;
-  if (total <= 1) return "";           // a 1-item "batch" adds no information
-  const done = Number(round._batchDone) || 0;
-  const failed = Number(round._batchFailed) || 0;
-  // Paper folds only observed unsuccessful receipts: push/replay can omit an
-  // earlier frame, and an unsuccessful occurrence may be invalid or cancelled.
-  // Other surfaces keep their existing failure copy.
-  const lowerBound = round._batchFailureLowerBound === true;
-  const count = lowerBound ? `≥${failed}` : String(failed);
-  const failureLabel = lowerBound
-    ? (typeof t === "function"
-      ? t("ptc.calls.unsuccessful", { n: count })
-      : `${count} did not complete successfully`)
-    : `${count} failed`;
-  const failHtml = failed
-    ? `<span class="ptool-batch-failed" title="${escapeHtml(failureLabel)}">${escapeHtml(failureLabel)}</span>`
-    : "";
-  return `<span class="ptool-batch-progress" role="status" aria-live="polite" aria-atomic="true" title="${escapeHtml(String(done))}/${escapeHtml(String(total))}">${escapeHtml(String(done))}/${escapeHtml(String(total))}${failHtml}</span>`;
-}
-
-/* Command interaction state remains lifecycle-owned. The typed presenter
- * receives boolean snapshots and emits only the established data keys/actions. */
-/* The typed presenter truncates interaction keys to 512 code units
-   (INTERACTION_KEY_UNITS); the lifecycle Sets must hash the same truncated
-   value or expand/collapse persistence silently breaks for long toolCallIds. */
-function _cmdInteractionKey(round) {
-  const raw = round && typeof round.toolCallId === 'string'
-    ? round.toolCallId : '';
-  return raw.length > 512 ? raw.slice(0, 512) : raw;
-}
-const _cmdBodyExpanded = new Set();
-
-function _cmdBodyToggle(el, ev) {
-  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-  const block = el && el.closest ? el.closest('.ptool-cmd-block') : null;
-  if (!block) return;
-  const open = !block.classList.contains('cmd-open');
-  block.classList.toggle('cmd-open', open);
-  if (el.setAttribute) el.setAttribute('aria-expanded', String(open));
-  const key = block.getAttribute('data-cmd-key') || '';
-  if (key) {
-    if (open) _cmdBodyExpanded.add(key);
-    else _cmdBodyExpanded.delete(key);
-  }
-}
-
-/* Done-block output expansion keyed by toolCallId — a user-opened output
- * pane survives per-progress re-renders and timeline syncs, same contract
- * as _cmdBodyExpanded above. */
-const _cmdOutputExpanded = new Set();
-
-/* The output fold chip is the only output disclosure — the header row
- * itself is inert, so no nested-control guard is needed here. */
-function _cmdOutputOpenToggle(el, ev) {
-  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-  const block = el && el.closest ? el.closest('.ptool-cmd-block') : null;
-  if (!block || !block.classList.contains('ptool-cmd-hasoutput')) return;
-  const open = !block.classList.contains('output-open');
-  block.classList.toggle('output-open', open);
-  if (el.setAttribute) el.setAttribute('aria-expanded', String(open));
-  const lazyOutput = block.querySelector(':scope > details[data-lazy-tool-result]');
-  if (lazyOutput) lazyOutput.open = open;
-  const key = block.getAttribute('data-output-key') || '';
-  if (key) {
-    if (open) _cmdOutputExpanded.add(key);
-    else _cmdOutputExpanded.delete(key);
-  }
-}
-
-function _openExternalAsset(button) {
-  const url = button && button.dataset ? button.dataset.url : '';
-  if (url) window.open(url, '_blank', 'noopener,noreferrer');
-}
-
-// Backwards compat alias
-const _renderProjectToolLine = _renderUnifiedToolLine;
-
-/* ── Timer poll recovery: fetch poll log from API when _timerPolls is missing ──
-   This handles edge cases where the state snapshot doesn't include polls
-   (e.g. old server version, or server restarted and lost in-memory state). */
-async function _recoverTimerPolls(round) {
-  const timerId = round._timerTimerId;
-  if (!timerId) return;
-  try {
-    const data = await Api.timer.status(timerId, 50);
-    if (!data) return;
-    const polls = data.poll_log || [];
-    if (polls.length > 0) {
-      // poll_log is newest-first from the API, reverse for chronological order
-      const chronological = [...polls].reverse();
-      const recoveredPolls = chronological.map((p, idx) => ({
-        pollNum: p.poll_num || p.pollNum || (idx + 1),
-        pollId: p.poll_id || p.pollId || '',
-        decision: p.decision || 'wait',
-        reason: (p.reason || '').slice(0, 200),
-        rawContent: p.raw_output || p.rawContent || '',
-        tokensUsed: p.tokens_used || 0,
-        timerId: timerId,
-        model: p.model || '',
-        cmdOutput: p.check_output || '',
-        parseError: p.decision === 'parse_error',
-        toolTrace: [],  // not persisted per-poll; live trace only
-        ts: p.poll_time ? new Date(p.poll_time).getTime() : Date.now(),
-      }));
-      const triggered = chronological.some(p => p.decision === 'ready');
-
-      _timerPollRecoveryById.set(timerId, Object.freeze({
-        polls: Object.freeze(recoveredPolls),
-        triggered,
-      }));
-
-      if (activeConvId) {
-        runtimeScope.requestAuthoritativeConversationRender?.(
-          activeConvId, { force: false, forceScroll: false },
-        );
-      }
-      console.info(`[Timer] Recovered ${recoveredPolls.length} polls for timer ${timerId.slice(0,12)}`);
-    }
-  } catch (e) {
-    console.debug('[Timer] Poll recovery failed:', e.message);
-  }
-}
-
-/* ── Parallel-batch grouping ──────────────────────────────────────────
- * A single LLM turn (one assistant message) can carry several tool_calls
- * that the harness runs together. The backend tags every such round with
- * the SAME `llmRound` (= orchestrator loop index, see
- * lib/tasks_pkg/tool_dispatch/_pipeline.py). Rounds with the same llmRound were
- * therefore issued IN PARALLEL; rounds with different llmRound are
- * sequential turns. We group contiguous same-llmRound rounds into one
- * `.ptool-turn` container so the UI reflects the real parallelism instead
- * of a flat list.
- *
- * Accuracy guard: we ONLY group on real `llmRound` data. Legacy rounds
- * without it are each their own (solo) group — the old roundNum-gap
- * heuristic is too unreliable to *claim* parallelism visually.
- * Attempt-aware grouping is the pure typed owner in
- * conversation/presentation/tool-execution-groups.ts; this adapter owns HTML. */
-
-/* Typed grouping UI owns batch chrome, rich-slot routing, narration and inspector anchors.
- * Retained ports own individual tool families, Swarm state and task lookup. */
-const _toolGroupPorts = {
-  text: (...args) => t(...args), icon: (name, size) => Icon(name, size),
-  markdown: (content) => renderMarkdown(content),
-  cleanTranslation: (content) => typeof stripNoTranslateTags === 'function' ? stripNoTranslateTags(content) : content,
-  renderLine: (round, searching) => _renderUnifiedToolLine(round, searching),
-  renderSwarm: (round, allRounds, inspectorAnchorHtml) => typeof _buildSwarmPanelHTML === 'function' ? _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) : null,
-  renderProgram: (round, batched) => programExecutionCardHtml(round, (key, _fallback, values) => t(key, values), batched, _toolGroupPorts.debugEnabled()),
-  debugEnabled: () => typeof _featureFlags !== 'undefined' && !!_featureFlags.debug_mode,
-  taskIdForRound: (round) => typeof _riTaskIdForRound === 'function' ? _riTaskIdForRound(round) : '',
-  debugLog: (message) => { if (typeof debugLog === 'function') debugLog(message, 'info'); },
-};
-const _toolGroupPresentation = createToolGroupPresentation(_toolGroupPorts);
-function _createToolGroupRenderer(allRounds) { return _toolGroupPresentation.createSession(allRounds); }
-function _renderToolSlot(round, allRounds) { return _toolGroupPresentation.renderSlot(round, allRounds || [round]); }
-function _renderDebugEntry(round) { return _toolGroupPresentation.renderInspector(round); }
-function _rowRightControls(round) { return `<span class="ptool-row-ctl">${_renderDebugEntry(round)}</span>`; }
-function _renderToolGroupsHTML(rounds, allRounds, narration) {
-  return _createToolGroupRenderer(allRounds || rounds).renderGroups(rounds, narration);
-}
-
-/* Ordered segments own prose placement; full toolRounds remain the authority
- * for rich bodies. Missing inputs fall back to the grouped renderer. */
-
-/* Engine-authored intervention notes (SEG_SYSTEM_NOTE). Inline SVGs per
- * §3.4; the stall lane reuses the chip family's redo glyph so the note and
- * the legacy chip read as the same event. */
-const _NOTE_STALL_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M3 2v6h6"/><path d="M3 8a9 9 0 1 0 3-5.7L3 8"/></svg>';
-const _NOTE_TODO_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>';
-const _NOTE_CONTEXT_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M12 5v14"/><path d="M5 12h14"/></svg>';
-const _NOTE_SESSION_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
-const _NOTE_MODIFIED_FILES_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
-
-/* Data-driven noteKind presentation, parity with the typed surface's
- * SYSTEM_NOTE_PRESENTATION (classic-conversation-renderers.ts): every
- * engine-authored injection is its own injection round and must never fall
- * back to a stall label it is not. Unknown kinds keep the generic
- * intervention entry, so a newer backend never breaks an older client. */
-const _SEG_NOTE_KIND_PRESENTATION = {
-  'intent-stall': { icon: _NOTE_STALL_ICON_SVG, labelKey: 'systemNote.intentStallLabel' },
-  'todo-continuation': { icon: _NOTE_TODO_ICON_SVG, labelKey: 'systemNote.todoContinuationLabel' },
-  'system-intervention': { icon: _NOTE_STALL_ICON_SVG, labelKey: 'systemNote.interventionLabel' },
-  'context-injection': { icon: _NOTE_CONTEXT_ICON_SVG, labelKey: 'systemNote.contextInjectionLabel' },
-  'session-context': { icon: _NOTE_SESSION_ICON_SVG, labelKey: 'systemNote.sessionContextLabel' },
-  'deliberate-silence': { icon: _NOTE_TODO_ICON_SVG, labelKey: 'systemNote.deliberateSilenceLabel' },
-};
-/* The noteKind alone cannot tell one generic context-injection from another;
- * the durable `reason` (registry id) distinguishes the active-checklist
- * snapshot so it gets its own first-class title + task-list icon instead of
- * hiding behind the card's buried "原因: active_checklist" line. */
-const _SEG_NOTE_REASON_PRESENTATION = {
-  active_checklist: { icon: _NOTE_TODO_ICON_SVG, labelKey: 'systemNote.activeChecklistLabel' },
-  modified_files: { icon: _NOTE_MODIFIED_FILES_ICON_SVG, labelKey: 'systemNote.modifiedFilesLabel' },
-};
-/* Reasons that specialize a context-injection note into a first-class
- * intervention (own title/icon). These keep their own row and never join the
- * anonymous context-injection group. Parity with the typed surface's
- * SYSTEM_NOTE_REASON_INTERVENTIONS (conversation-view-model.ts). */
-const _SEG_NOTE_REASON_INTERVENTIONS = { active_checklist: true, modified_files: true };
-
-/* GENERATED MIRROR of the backend registry's InjectionSpec.presentation —
- * the single source of truth (scripts/gen_system_note_presentation.mjs writes
- * the typed contract; the parity gate scripts/check_note_presentation_parity.mjs
- * fails if this embed drifts). Per-reason title chip shown INSIDE the
- * ptool-text title line (the reason no longer lives in the card head). Each
- * known registry reason gets a translated label and a tone class so its
- * category is scannable at a glance; unknown reasons keep a neutral chip with
- * the raw id so a newer backend never renders blank.
- * BEGIN GENERATED (registry note_presentations) */
-const _SEG_NOTE_REASON_CHIP = {
-  active_checklist: { labelKey: 'systemNote.reasonActiveChecklist', tone: 'ok' },
-  branch_context: { labelKey: 'systemNote.reasonBranch', tone: 'info' },
-  credential_vault: { labelKey: 'systemNote.reasonCredentialVault', tone: 'info' },
-  current_date: { labelKey: 'systemNote.reasonCurrentDate', tone: 'info' },
-  deferred_capabilities: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
-  delegate_mode: { labelKey: 'systemNote.reasonDelegateMode', tone: 'info' },
-  disclosed_tools: { labelKey: 'systemNote.reasonDisclosedTools', tone: 'info' },
-  environment: { labelKey: 'systemNote.reasonEnvironment', tone: 'info' },
-  execution_allowance: { labelKey: 'systemNote.reasonExecutionAllowance', tone: 'info' },
-  fallback_synthesis: { labelKey: 'systemNote.reasonFallback', tone: 'info' },
-  goal_objective: { labelKey: 'systemNote.reasonGoalObjective', tone: 'info' },
-  goal_worker_directive: { labelKey: 'systemNote.reasonGoalDirective', tone: 'info' },
-  goal_worker_review: { labelKey: 'systemNote.reasonGoalReview', tone: 'info' },
-  inbox_delivery: { labelKey: 'systemNote.reasonInboxDelivery', tone: 'info' },
-  intent_stall: { labelKey: 'systemNote.reasonIntentStall', tone: 'warn' },
-  intermediate_response: { labelKey: 'systemNote.reasonIntermediate', tone: 'info' },
-  lifecycle_recovery: { labelKey: 'systemNote.reasonLifecycle', tone: 'warn' },
-  mcp_tools_delta: { labelKey: 'systemNote.reasonMcpTools', tone: 'info' },
-  memory_guidance: { labelKey: 'systemNote.reasonMemoryGuidance', tone: 'info' },
-  modified_files: { labelKey: 'systemNote.reasonModifiedFiles', tone: 'warn' },
-  output_contract: { labelKey: 'systemNote.reasonOutputContract', tone: 'warn' },
-  output_limit_recovery: { labelKey: 'systemNote.reasonTerminalRecovery', tone: 'info' },
-  paper_length_continuation: { labelKey: 'systemNote.reasonTerminalRecovery', tone: 'info' },
-  paper_output_repair: { labelKey: 'systemNote.reasonOutputContract', tone: 'warn' },
-  paper_section_repair: { labelKey: 'systemNote.reasonOutputContract', tone: 'warn' },
-  paper_tool_guidance: { labelKey: 'systemNote.reasonPaperTools', tone: 'info' },
-  parallel_execution: { labelKey: 'systemNote.reasonParallelExecution', tone: 'info' },
-  partial_stream_retry: { labelKey: 'systemNote.reasonStreamRetry', tone: 'info' },
-  plan_mode: { labelKey: 'systemNote.reasonPlanMode', tone: 'info' },
-  platform_static: { labelKey: 'systemNote.reasonPlatformStatic', tone: 'info' },
-  programmatic_execution: { labelKey: 'systemNote.reasonProgrammaticExecution', tone: 'info' },
-  programmatic_inputs: { labelKey: 'systemNote.reasonProgrammaticInputs', tone: 'info' },
-  project_context: { labelKey: 'systemNote.reasonProjectContext', tone: 'info' },
-  project_coordinator: { labelKey: 'systemNote.reasonProjectCoordinator', tone: 'info' },
-  project_path_change: { labelKey: 'systemNote.reasonPathChange', tone: 'info' },
-  project_presence: { labelKey: 'systemNote.reasonProjectPresence', tone: 'info' },
-  project_rules: { labelKey: 'systemNote.reasonProjectRules', tone: 'info' },
-  project_scoped_rules: { labelKey: 'systemNote.reasonProjectScopedRules', tone: 'info' },
-  relevant_memories: { labelKey: 'systemNote.reasonRelevantMemories', tone: 'info' },
-  role_directive: { labelKey: 'systemNote.reasonRoleDirective', tone: 'info' },
-  selected_skills: { labelKey: 'systemNote.reasonSelectedSkills', tone: 'info' },
-  session_context_committed: { labelKey: 'systemNote.reasonSessionContext', tone: 'info' },
-  skills_index: { labelKey: 'systemNote.reasonSkillsIndex', tone: 'info' },
-  task_state_v1: { labelKey: 'systemNote.reasonTaskState', tone: 'info' },
-  terminal_recovery: { labelKey: 'systemNote.reasonTerminalRecovery', tone: 'info' },
-  todo_incomplete: { labelKey: 'systemNote.reasonTodoIncomplete', tone: 'ok' },
-  tool_catalog_delta: { labelKey: 'systemNote.reasonToolCatalogDelta', tone: 'info' },
-  tool_progress: { labelKey: 'systemNote.reasonToolProgress', tone: 'warn' },
-  tool_repeat_reminder: { labelKey: 'systemNote.reasonToolRepeat', tone: 'warn' },
-  tool_stagnation: { labelKey: 'systemNote.reasonToolStagnation', tone: 'err' },
-  turn_requirements: { labelKey: 'systemNote.reasonTurnRequirements', tone: 'info' },
-  ui_nav_directory: { labelKey: 'systemNote.reasonUiNavDirectory', tone: 'info' },
-  url_prefetch: { labelKey: 'systemNote.reasonUrlPrefetch', tone: 'info' },
-  user_context: { labelKey: 'systemNote.reasonUserContext', tone: 'info' },
-  virtual_user_directive: { labelKey: 'systemNote.reasonVirtualUser', tone: 'info' },
-  worker_artifacts: { labelKey: 'systemNote.reasonWorkerArtifacts', tone: 'info' },
-  worker_dependencies: { labelKey: 'systemNote.reasonWorkerDeps', tone: 'info' },
-  worker_team: { labelKey: 'systemNote.reasonWorkerTeam', tone: 'info' },
-  worker_wrapup: { labelKey: 'systemNote.reasonWorkerWrapup', tone: 'warn' },
-  working_facts: { labelKey: 'systemNote.reasonWorkingFacts', tone: 'info' },
-};
-/* END GENERATED */
-function _segNoteReasonChipHtml(reason) {
-  if (!reason) return '';
-  const chip = Object.prototype.hasOwnProperty.call(_SEG_NOTE_REASON_CHIP, reason)
-    ? _SEG_NOTE_REASON_CHIP[reason] : undefined;
-  const label = chip ? t(chip.labelKey) : reason;
-  const tone = chip ? chip.tone : 'info';
-  return `<span class="sw-note-reason sw-note-reason-${tone}" title="${escapeHtml(t('systemNote.reasonLabel'))}: ${escapeHtml(reason)}">${escapeHtml(label)}</span>`;
-}
-const _SEG_NOTE_ACTION_BADGE_KEY = {
-  prompt: 'systemNote.actionPrompt',
-  stop: 'systemNote.actionStop',
-  'tool-policy': 'systemNote.actionToolPolicy',
-  continue: 'systemNote.actionContinue',
-};
-
-/* One engine-authored injection (stall nudge / todo reminder / appended
- * context) as its own timeline block — its own injection round, at the
- * exact wire position. Collapsed by default: visible, not noisy. The body
- * is the verbatim text the model was sent (escaped, never markdown) so the
- * render cannot drift from the wire. */
-function _renderSegSystemNoteHTML(s) {
-  if (isContextInjectionNote(s)) return _renderSegContextNoteHTML(s);
-  const noteKind = contextNoteDisplayKind(s);
-  const reason = (typeof s.reason === 'string') ? s.reason : '';
-  const presentation = (Object.prototype.hasOwnProperty.call(_SEG_NOTE_REASON_PRESENTATION, reason) && _SEG_NOTE_REASON_PRESENTATION[reason])
-    || (Object.prototype.hasOwnProperty.call(_SEG_NOTE_KIND_PRESENTATION, noteKind) && _SEG_NOTE_KIND_PRESENTATION[noteKind])
-    || _SEG_NOTE_KIND_PRESENTATION['system-intervention'];
-  const action = (typeof s.action === 'string') ? s.action : 'prompt';
-  const badgeKey = Object.prototype.hasOwnProperty.call(_SEG_NOTE_ACTION_BADGE_KEY, action)
-    ? _SEG_NOTE_ACTION_BADGE_KEY[action] : _SEG_NOTE_ACTION_BADGE_KEY.prompt;
-  const text = (typeof s.text === 'string') ? s.text : '';
-  const reasonChip = _segNoteReasonChipHtml(reason);
-  return `<details class="sw-inbox-row sw-system-note-row" data-note-kind="${escapeHtml(noteKind)}"${reason ? ` data-reason="${escapeHtml(reason)}"` : ''}>` +
-    `<summary class="ptool-line sw-inbox-row-header">` +
-    `<span class="ptool-icon">${presentation.icon}</span>` +
-    `<span class="ptool-text">${escapeHtml(t(presentation.labelKey))}</span>` +
-    reasonChip +
-    `<span class="ptool-badge ptool-badge-info">${escapeHtml(t(badgeKey))}</span>` +
-    `</summary>` +
-    `<div class="sw-inbox-row-body">` +
-    `<div class="sw-card sw-stall-card-item"><div class="sw-card-head"><span class="sw-card-role">${escapeHtml(t('systemNote.detailsLabel'))}</span></div><pre class="sw-card-raw-pre">${escapeHtml(text)}</pre></div>` +
-    `</div></details>`;
-}
-/* Context notes, parity with the typed surface (system-note-blocks.ts): one
- * row per note — an authority-tinted glyph sticker, the registry label, a
- * quiet line count and a one-line glimpse — instead of a repeated kind title,
- * raw reason id and "appended" badge. The verbatim text keeps its exact bytes;
- * only whole-line wrapper tags and headings are wrapped for styling. */
-function _segContextNoteLabel(facet) {
-  return facet.labelKey ? t(facet.labelKey) : facet.fallbackLabel;
-}
-function _segContextNoteTextHtml(text, inline) {
-  const runs = contextNoteTextRuns(text).map(run => (run.kind === 'text'
-    ? escapeHtml(run.text)
-    : `<span class="sw-note-text-${run.kind}">${escapeHtml(run.text)}</span>`)).join('');
-  return `<pre class="sw-note-text${inline ? ' sw-note-text--inline' : ''}">${runs}</pre>`;
-}
-function _segContextSummaryHTML(names, count) {
-  return `<summary class="ptool-line sw-inbox-row-header">` +
-    `<span class="ptool-icon">${Icon('layers', 14)}</span>` +
-    `<span class="ptool-text">${escapeHtml(t('systemNote.groupLabel'))}</span>` +
-    `<span class="sw-note-group-names">${escapeHtml(names.join(' · '))}</span>` +
-    (count === null ? '' : `<span class="sw-note-group-count">${escapeHtml(t('systemNote.groupItemsTitle', { n: count }))}</span>`) +
-    `</summary>`;
-}
-/* One note row. Multi-line text opens in place when `collapsible`; a single
- * line is shown whole and needs no disclosure. */
-function _renderSegSystemNoteItemHTML(s, collapsible) {
-  const facet = contextNoteFacet(s);
-  const noteKind = contextNoteDisplayKind(s);
-  const text = (typeof s.text === 'string') ? s.text : '';
-  const multiline = facet.readableLines > 1;
-  const disclosure = multiline && collapsible;
-  const tag = disclosure ? 'details' : 'div';
-  const head = disclosure ? 'summary' : 'div';
-  const title = facet.reason
-    ? ` title="${escapeHtml(t('systemNote.reasonLabel'))}: ${escapeHtml(facet.reason)}"` : '';
-  const body = multiline
-    ? `<div class="sw-note-item-body">${_segContextNoteTextHtml(text, false)}</div>` : '';
-  return `<${tag} class="sw-note-group-item" data-note-kind="${escapeHtml(noteKind)}" data-glyph="${escapeHtml(facet.glyph)}"` +
-    (facet.reason ? ` data-reason="${escapeHtml(facet.reason)}"` : '') +
-    (facet.authority ? ` data-authority="${escapeHtml(facet.authority)}"` : '') + '>' +
-    `<${head} class="sw-note-item-head">` +
-    `<span class="sw-note-sticker" data-glyph="${escapeHtml(facet.glyph)}" aria-hidden="true">${Icon(facet.glyph, 14)}</span>` +
-    `<span class="sw-note-item-title"${title}>${escapeHtml(_segContextNoteLabel(facet))}</span>` +
-    (multiline ? `<span class="sw-note-item-meta">${escapeHtml(t('systemNote.lineCount', { n: facet.readableLines }))}</span>` : '') +
-    (disclosure && facet.peek ? `<span class="sw-note-item-peek">${escapeHtml(facet.peek)}</span>` : '') +
-    (!multiline && text ? _segContextNoteTextHtml(text, true) : '') +
-    `</${head}>` + body + `</${tag}>`;
-}
-/* A lone context note keeps the context fold's summary; its one row is
- * already open inside it, so one click reads the text. */
-function _renderSegContextNoteHTML(s) {
-  const reason = (typeof s.reason === 'string') ? s.reason : '';
-  return `<details class="sw-inbox-row sw-system-note-row sw-note-solo" data-note-kind="${escapeHtml(contextNoteDisplayKind(s))}" data-context-note="true"${reason ? ` data-reason="${escapeHtml(reason)}"` : ''}>` +
-    _segContextSummaryHTML([_segContextNoteLabel(contextNoteFacet(s))], null) +
-    `<div class="sw-inbox-row-body sw-note-group-body"><div class="sw-note-list">${_renderSegSystemNoteItemHTML(s, false)}</div></div>` +
-    `</details>`;
-}
-/* A maximal run of adjacent context-injection notes (the session-start
- * context stack, or several injected together mid-turn) merged into ONE
- * disclosure row whose summary names what was injected, with a per-item list
- * inside. Positions are unchanged — the group still sits at the exact wire
- * slot of its first note; only the count of sibling rows shrinks. */
-function _renderSegSystemNoteGroupHTML(notes) {
-  const items = notes.map(s => _renderSegSystemNoteItemHTML(s, true)).join('');
-  const names = notes.map(s => _segContextNoteLabel(contextNoteFacet(s)));
-  return `<details class="sw-inbox-row sw-system-note-row sw-note-group" data-note-group="context-injection">` +
-    _segContextSummaryHTML(names, notes.length) +
-    `<div class="sw-inbox-row-body sw-note-group-body"><div class="sw-note-list">${items}</div></div>` +
-    `</details>`;
-}
-/* Display-only regrouping of one batch's segments: merge each maximal run of
- * >=2 adjacent context-injection notes into a single {_noteGroup} pseudo-
- * segment carrying its members in wire order. Positions, batch keys, and
- * attempt ordinals are untouched — this runs only inside the HTML builder,
- * after computeExecutionBatches has fixed the timeline. */
-function _groupSegContextNotes(segs) {
-  const out = [];
-  let run = null;
-  const flush = () => {
-    if (!run) return;
-    if (run.length > 1) out.push({ _noteGroup: true, notes: run });
-    else out.push(run[0]);
-    run = null;
-  };
-  for (const s of segs) {
-    if (s && s.type === 'system_note' && s.text
-        && isContextInjectionNote(s)) {
-      if (run && !sameContextNoteScope(run[0], s)) flush();
-      (run = run || []).push(s);
-    } else {
-      flush();
-      out.push(s);
-    }
-  }
-  flush();
-  return out;
-}
-/* Render one llmRound's prose before its resolved rich tool rows. */
-function _renderTimelineBatch(batch, rounds, allRounds, idx, renderGroups = _renderToolGroupsHTML) {
-  let html = "";
-  // Prose first (thinking, then narration text) — the order the model
-  // produced it before it called the tools. Non-deliverable text only;
-  // the deliverable answer is rendered by the caller AFTER the timeline.
-  for (const s of _groupSegContextNotes(batch)) {
-    if (s.type === "thinking" && s.text) {
-      // Segment-local settled text cannot use msg.thinking's lazy loader.
-      // Prefer the stamped per-segment translation (retro/on-open path keys
-      // reasoning by blockId) exactly like the narration branch below.
-      const _thinkSrc = (s.translatedText && s.translatedText.trim()) ? s.translatedText : s.text;
-      const _thinkClean = (typeof stripNoTranslateTags === 'function') ? stripNoTranslateTags(_thinkSrc) : _thinkSrc;
-      html += `<details class="thinking-block seg-thinking" data-state="complete"><summary class="thinking-header"><span class="thinking-state-dot" aria-hidden="true"></span><span class="thinking-label">${escapeHtml(t('stream.thinking.done'))}</span><span class="thinking-toggle conversation-disclosure-chevron" aria-hidden="true">${Icon('chevronDown', 16)}</span></summary><div class="thinking-content"><div class="thinking-text thinking-md">${renderMarkdown(_thinkClean)}</div></div></details>`;
-    } else if (s.type === "text" && !s.deliverable && s.text) {
-      /* Inter-round narration ("Let me check the files.") rendered as its
-       * own quiet content block, adjacent to the tools it preceded.
-       * When auto-translate committed a per-round Chinese projection onto
-       *   this segment (seg.translatedText, stamped by the incremental
-       *   translator via _commit_translation_to_db → _stamp_segment_translations),
-       *   render THAT so the settled timeline stays interleaved exactly like
-       *   the streaming preview — no de-interleaved snap-back at finalize. The
-       *   bilingual 原文/译文 toggle still gives English on demand. Falls back
-       *   to English when the field is absent (auto-translate off / pre-v36). */
-      const _segText = (s.translatedText && s.translatedText.trim()) ? s.translatedText : s.text;
-      /* Strip any surviving <notranslate>/<nt> tags or ⟦NT_n⟧ placeholders
-       * (incl. the mangled/localized 【NT_n】 forms cheap LLMs leave behind —
-       * see lib/translate/notranslate.py) before rendering, exactly like the
-       * translation pipeline and typed settled-turn renderer do. Without this
-       * the settled tool log was the one
-       * translated-content site that leaked the raw marker — a clean→dirty
-       * snap at finalize. */
-      const _segClean = (typeof stripNoTranslateTags === 'function') ? stripNoTranslateTags(_segText) : _segText;
-      /* data-seg-round: surgical-update key for the unified per-round translate
-       * painter (see _renderSegNarrationHTML). */
-      const _rk = (s.llmRound != null) ? ` data-seg-round="L${escapeHtml(String(s.llmRound))}"` : '';
-      html += `<div class="md-content seg-narration"${_rk}>${renderMarkdown(_segClean)}</div>`;
-    } else if (s._noteGroup) {
-      html += _renderSegSystemNoteGroupHTML(s.notes);
-    } else if (s.type === "system_note" && s.text) {
-      html += _renderSegSystemNoteHTML(s);
-    }
-  }
-  // Then the tool rows for this batch (rich bodies from toolRounds).
-  if (rounds.length > 0) {
-    html += renderGroups(rounds, allRounds);
-  }
-  return html;
-}
-
-/* Render the interleaved per-tool timeline for a finished message.
- * Returns HTML, or "" when the segment path can't apply (caller falls
- * back to the legacy grouped render). Pure — no DOM mutation. */
-function renderSegmentTimelineHTML(segments, msg, idx) {
-  return renderToolSegmentTimeline(segments, getToolRoundsFromMsg(msg) || [], {
-    groupSegments: (values, hasLlm) => computeExecutionBatches(values, hasLlm),
-    isSuperseded: (round) => _isSupersededOrphanRound(round),
-    createSession: _createToolGroupRenderer,
-    renderBatch: (batch, rounds, allRounds, renderGroups) => _renderTimelineBatch(batch, rounds, allRounds, idx, renderGroups),
-    panel: (rounds, allRounds, active) => presentToolExecutionPanel(rounds, allRounds, active, t, escapeHtml, Icon('chevronDown', 16)),
-  });
-}
-
-function _renderUnifiedGroup(allRounds, segments) {
-  return _toolGroupPresentation.renderPanel(_projectTodoRoundsForDisplay(allRounds), segments);
-}
-
-document.addEventListener("click", handleToolExecutionDisclosureClick);
-document.addEventListener("click", (event) => handleToolCardClick(event, (conversationId) => loadConversation(conversationId)));
-
-/* Disclosure rows may contain a nested source/copy control, so the row cannot
- * itself be a native <button>. Give the ARIA button the same Enter/Space
- * contract without stealing keyboard events from those nested controls. */
-document.addEventListener("keydown", function (e) {
-  if (e.key !== "Enter" && e.key !== " ") return;
-  const target = e.target;
-  if (!target || typeof target.closest !== "function") return;
-  const disclosure = target.closest(
-    '.ptool-results-header[role="button"],.timer-watcher-header[role="button"]',
-  );
-  if (!disclosure || target !== disclosure) return;
-  e.preventDefault();
-  disclosure.click();
-});
-
-/* Peer-sender bubble → jump to the source conversation. Delegated at the
- * document level so it survives re-renders; preventDefault/stopPropagation
- * keep the surrounding <details>/<summary> from toggling on the same click.
- * The id may be the 8-char display form — resolved to the full id through the
- * shared convFullIdById seam; an unresolved id (conversation not in the loaded
- * sidebar list) gets a toast instead of a silent no-op. */
-document.addEventListener("click", function (e) {
-  const bubble = e.target.closest(".sw-peer-from-bubble[data-conv-jump]");
-  if (!bubble) return;
-  e.preventDefault();
-  e.stopPropagation();
-  const cid = bubble.getAttribute("data-conv-jump") || "";
-  if (!cid) return;
-  const fullId = (typeof convFullIdById === "function") ? convFullIdById(cid) : "";
-  if (fullId && typeof loadConversation === "function") {
-    loadConversation(fullId);
+/* ===== migrated source: ui/tool_rounds_proxy.js ===== */
+/* Demand-loaded proxy for `tool-rounds-runtime.generated.js` (`ui/tool_rounds.js`
+ * + `ui/tool_rounds_rich.js` + all specialty tool presenters, ~415 KiB raw).
+ * Prose-only / Welcome / Office sessions download zero bytes of tool-round
+ * code; the first tool-bearing turn loads the bundle once and hydrates pending
+ * tool blocks seamlessly in place. */
+let _toolRoundsLoaded = false;
+let _toolRoundsLoadPromise = null;
+let _toolRoundsPendingSeq = 0;
+const _toolRoundsPendingNodes = new Map();
+const _toolCardProxyListeners = new Set();
+let _toolCardUnsubscribeReal = null;
+
+function _hydratePendingToolRounds() {
+  if (typeof document === 'undefined') {
+    _toolRoundsPendingNodes.clear();
     return;
   }
-  if (typeof showToast === "function") {
-    const _t = (typeof t === "function") ? t : (k, d) => d;
-    showToast("", _t("peer.convNotFoundTitle", "Conversation not found"),
-              _t("peer.convNotFound", "It may have been deleted, or it is not in the current list."), 4000);
+  const nodes = document.querySelectorAll('[data-tool-rounds-pending]');
+  for (const el of nodes) {
+    const id = el.getAttribute('data-tool-rounds-pending');
+    const entry = id ? _toolRoundsPendingNodes.get(id) : null;
+    if (!entry) continue;
+    _toolRoundsPendingNodes.delete(id);
+    const html = entry.render();
+    if (!html) continue;
+    const blockHost = el.closest('.conversation-block');
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    el.replaceWith(tpl.content);
+    if (blockHost && '_tofuRenderedHtml' in blockHost) {
+      delete blockHost._tofuRenderedHtml;
+    }
   }
-});
+  _toolRoundsPendingNodes.clear();
+}
 
-// Timer-id chip → copy the full timer id to the clipboard. Delegated at the
-//   document level so it survives re-renders; the header's toggle handler
-//   explicitly ignores clicks on `.timer-id-chip` so this fires cleanly.
-document.addEventListener("click", function (e) {
-  const chip = e.target.closest(".timer-id-chip");
-  if (!chip) return;
-  e.stopPropagation();
-  e.preventDefault();
-  const id = chip.dataset.timerId || "";
-  if (!id) return;
-  const done = () => {
-    chip.classList.add("copied");
-    const txt = chip.querySelector(".timer-id-txt");
-    const _t = (typeof t === "function") ? t : (k, d) => d;
-    const orig = txt ? txt.textContent : "";
-    if (txt) txt.textContent = _t("timerBlock.idCopied", "Copied!");
-    setTimeout(() => {
-      chip.classList.remove("copied");
-      if (txt) txt.textContent = orig;
-    }, 1200);
-  };
-  if (typeof _safeClipboardWrite === "function") {
-    _safeClipboardWrite(id).then(done).catch(() => {});
-  } else if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(id).then(done).catch(() => {});
+function _ensureToolRoundsLoaded() {
+  if (_toolRoundsLoaded) return Promise.resolve();
+  if (!_toolRoundsLoadPromise) {
+    const loader = runtimeScope._loadToolRoundsRuntime;
+    if (typeof loader !== 'function') {
+      return Promise.reject(new Error('Tool rounds runtime loader unavailable'));
+    }
+    const pending = Promise.resolve(loader()).then(() => {
+      _toolRoundsLoaded = true;
+      const realCard = runtimeScope._toolCardPresentationImpl;
+      if (realCard && !_toolCardUnsubscribeReal && typeof realCard.subscribe === 'function') {
+        _toolCardUnsubscribeReal = realCard.subscribe(() => {
+          // Snapshot before iterating: repaint listeners (renderProgramBlock /
+          // renderToolBlock) unsubscribe and re-subscribe a new closure, which
+          // would otherwise cause an infinite live-Set iteration loop.
+          for (const listener of [..._toolCardProxyListeners]) {
+            try { listener(); } catch (error) { console.warn('[ToolCards] listener error:', error); }
+          }
+        });
+      }
+      _hydratePendingToolRounds();
+      for (const listener of [..._toolCardProxyListeners]) {
+        try { listener(); } catch (error) { console.warn('[ToolCards] hydration listener error:', error); }
+      }
+      if (typeof activeConvId === 'string' && activeConvId) {
+        runtimeScope.requestAuthoritativeConversationRender?.(activeConvId, { forceScroll: false });
+      }
+    }).catch((error) => {
+      if (_toolRoundsLoadPromise === pending) _toolRoundsLoadPromise = null;
+      throw error;
+    });
+    _toolRoundsLoadPromise = pending;
   }
+  return _toolRoundsLoadPromise;
+}
+
+const toolCardPresentation = Object.freeze({
+  subscribe(listener) {
+    if (typeof listener !== 'function') return () => {};
+    _toolCardProxyListeners.add(listener);
+    return () => { _toolCardProxyListeners.delete(listener); };
+  },
+  refresh() {
+    runtimeScope._toolCardPresentationImpl?.refresh?.();
+  },
+  renderCardHtml(round, chrome) {
+    return runtimeScope._toolCardPresentationImpl?.renderCardHtml?.(round, chrome) ?? '';
+  },
+  renderGenericCardHtml(round, chrome) {
+    return runtimeScope._toolCardPresentationImpl?.renderGenericCardHtml?.(round, chrome) ?? '';
+  },
+  failureText(round) {
+    return runtimeScope._toolCardPresentationImpl?.failureText?.(round) ?? '';
+  },
 });
+runtimeScope.refreshToolCards = () => toolCardPresentation.refresh();
 
-// Backwards compat aliases
-const _renderProjectGroup = _renderUnifiedGroup;
-const _renderBrowserGroup = _renderUnifiedGroup;
+function _queuePendingToolRound(label, render) {
+  const id = String(++_toolRoundsPendingSeq);
+  _toolRoundsPendingNodes.set(id, { render });
+  void _ensureToolRoundsLoaded().catch(() => undefined);
+  return `<div class="ptool-line" data-tool-rounds-pending="${id}"><span class="ptool-text">${escapeHtml(label || '')}</span></div>`;
+}
 
-/* The shared predicate keys on authoritative superseded/result-less metadata,
- * independently of live/reloaded status. Genuine user interruptions stay visible. */
-function _isSupersededOrphanRound(r) { return isSupersededToolOrphan(r); }
+function _renderToolSlot(round, allRounds) {
+  if (_toolRoundsLoaded && typeof runtimeScope._renderToolSlotImpl === 'function') {
+    return runtimeScope._renderToolSlotImpl(round, allRounds);
+  }
+  const label = String(round?.query || round?.toolName || '');
+  return _queuePendingToolRound(label, () => (
+    typeof runtimeScope._renderToolSlotImpl === 'function'
+      ? runtimeScope._renderToolSlotImpl(round, allRounds) : ''
+  ));
+}
 
 function renderToolRoundsHTML(rounds, isStreaming, segments) {
-  if (!rounds || rounds.length === 0) return "";
-  rounds = rounds.filter((r) => !(r && r.toolName === "execute_tools"));
-  if (rounds.length === 0) return "";
-  /* Drop superseded orphan rounds (FloorRetry/stream-retry duplicates left
-   *   result-less and reconciled) so they never render a misleading
-   *   "interrupted" chip. The user's real call is the adopted/recovered twin.
-   *   Genuine user-Stop interruptions (badge='interrupted') are kept. */
-  rounds = rounds.filter((r) => !_isSupersededOrphanRound(r));
-  if (rounds.length === 0) return "";
-  /* UNIFIED: every round — tool calls AND swarm panels — goes into
-   *   the single ptool-panel in chronological order. Swarm rounds
-   *   render the full agent dashboard inline as a "row" so the user
-   *   sees the order in which the main agent issued spawn_agents,
-   *   await_agents, get_agent_result, and any other tools, all in
-   *   one timeline.
-   *   `segments` (optional): when the settled assistant message carries the
-   *   backend segment list, the grouped panel renders each round's narration
-   *   (translated-in-place) adjacent to its tools — so a translated turn does
-   *   NOT clump its narration into one tail block when the segment-timeline
-   *   toggle is OFF (or the timeline path fell back to grouped). */
-  /* Overleaf live preview: a newly settled mcp__overleaf__ edit round in a
-   * live stream recompiles the remote paper and scrolls the side panel to
-   * the edit. Pure scan; the lazy chunk loads only on a real candidate. */
-  return _renderUnifiedGroup(rounds, segments);
-}
-
-function _toolElapsedDocumentHidden() {
-  return typeof document !== 'undefined'
-    && (document.hidden === true || document.visibilityState === 'hidden'
-      || runtimeScope.nativeVisibility?.isHidden() === true);
-}
-
-function _subscribeToolElapsedVisibility(listener) {
-  if (typeof document === 'undefined'
-      || typeof document.addEventListener !== 'function') return () => {};
-  document.addEventListener('visibilitychange', listener);
-  return () => document.removeEventListener?.('visibilitychange', listener);
-}
-
-function _tickToolElapsedTimers() {
-  const watcherTimerActive = typeof _tickTimerCountdowns === 'function'
-    ? _tickTimerCountdowns() : false;
-  return watcherTimerActive;
-}
-
-const ToolElapsedTicker = createDemandScopedPresentationTicker({
-  schedule: {
-    setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
-    clearTimeout: (handle) => globalThis.clearTimeout(handle),
-  },
-  visibility: {
-    isHidden: _toolElapsedDocumentHidden,
-    subscribe: _subscribeToolElapsedVisibility,
-  },
-  tick: _tickToolElapsedTimers,
-  onError: (error) => console.warn('[ToolTimers] tick failed: ' +
-    (error?.message || error)),
-});
-
-function _demandToolElapsedTicker() {
-  if (typeof window !== 'undefined') ToolElapsedTicker.demand();
-}
-
-/* ── Lazy thinking expand ────────────────────────────────
-   Don't dump 30-100k+ chars of thinking text into the DOM
-   on every render — inject it only when the user expands.
-   This prevents DevTools / Elements tab from choking.      */
-/* ===== migrated source: ui/tool_rounds_rich.js ===== */
-/* Retained rich-card composition only. Delete these adapters with core dispatch migration.
- * Typed owners own markup and interaction; core owns authoritative recovery and the shared clock. */
-const _checklistCardText = (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback;
-function _renderTodoBlock(round, svg, q, badgeHtml) {
-  return renderChecklistCard(round, svg, () => _rowRightControls(round), _checklistCardText);
-}
-const _timerCardPorts = Object.freeze({
-  text: (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback,
-  now: () => Date.now(),
-  icon: (name, size) => Icon(name, size),
-  markdown: content => typeof renderMarkdown === 'function' ? renderMarkdown(content) : escapeHtml(content),
-  toolIcon: name => typeof _TOOL_DISPLAY !== 'undefined' ? _TOOL_DISPLAY[name]?.icon : undefined,
-  formatTime: timestamp => new Date(timestamp).toLocaleTimeString(),
-  demandCountdown: () => { if (typeof _demandToolElapsedTicker === 'function') _demandToolElapsedTicker(); },
-});
-function _renderTimerWatcherBlock(round, svg) {
-  return renderTimerCard(round, _timerRecoveryPresentation(round), _rowRightControls(round), _timerCardPorts);
-}
-function _tickTimerCountdowns() {
-  return refreshTimerCountdowns(document, _timerCardPorts);
-}
-function _timerWatcherToggle(el, ev) {
-  toggleTimerWatcher(el, ev, _timerCardPorts.demandCountdown);
-}
-function _timerInstructionToggle(el, ev) {
-  toggleTimerInstruction(el, ev);
-}
-function _timerPollToggle(el, ev) {
-  toggleTimerPoll(el, ev);
-}
-
-/* Project receipt presentation is owned by typed modules. Delete this bridge
- * with core dispatch migration; it owns no metadata, state or lifecycle. */
-const _projectReceiptPorts = Object.freeze({
-  text: (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback,
-  markdown: content => renderMarkdown(content),
-  icon: (name, size) => typeof Icon === 'function' ? Icon(name, size) : undefined,
-  inlineMarkup: content => typeof _tpInlineMd === 'function' ? _tpInlineMd(content) : undefined,
-  conversationTitle: id => typeof convTitleById === 'function' ? convTitleById(id) : undefined,
-  now: () => Date.now(),
-});
-function _renderConvMetaBlock(round, svg, q, badgeHtml) {
-  return renderProjectReceipt(round, svg, badgeHtml, _projectReceiptPorts);
-}
-
-/* Multimedia receipts live in typed motion-card owners; remove this bridge
- * when core dispatch moves to the typed conversation renderer. */
-const _motionCardPorts = Object.freeze({
-  text: (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback,
-  scanWorkUnits: () => { if (typeof _wuScanSoon === 'function') _wuScanSoon(); },
-});
-function _renderMotionVideoBlock(round, svg, q, badgeHtml) {
-  return renderMotionCard(round, svg, badgeHtml, _motionCardPorts);
-}
-/* ===== migrated source: ui/workunit_tracker.js ===== */
-/* Explicit composition ports only. Delete with retained multimedia dispatch;
- * conversation/ui/work-unit owns rendering, requests and mounted lifecycles. */
-let _workUnitCards = null;
-function _wuScanSoon() {
-  if (!_workUnitCards) {
-    _workUnitCards = createWorkUnitTracker({
-      document,
-      text: (key, fallback) => t(key, fallback),
-      ownerId: () => runtimeScope._currentUserId,
-      getSnapshot: id => Api.tasks.workUnitSnapshot(id),
-      humanResponse: (id, response) => Api.chat.humanResponse(id, response),
-      abort: id => Api.tasks.abort(id),
-      scenes: id => Api.motion.scenes(id),
-      regenerate: (id, scene) => Api.motion.regenScene(id, scene),
-      resolveUrl: path => resolveWorkUnitResourceUrl(path),
-      sceneFileUrl: (id, scene) => Api.motion.sceneFileUrl(id, scene),
-      openSlides: (id, page, total) => openSlidesEditor(id, page, total),
-      prefill: message => _wuFillComposer(message),
-      notify: (title, body) => { if (typeof showToast === 'function') showToast('', title, body, 2600); },
-    });
-    retainedCompositionLifecycle.add(() => _workUnitCards?.dispose());
+  if (!rounds || rounds.length === 0) return '';
+  if (_toolRoundsLoaded && typeof runtimeScope._renderToolRoundsHTMLImpl === 'function') {
+    return runtimeScope._renderToolRoundsHTMLImpl(rounds, isStreaming, segments);
   }
-  _workUnitCards.demand();
+  const label = String(rounds[0]?.query || rounds[0]?.toolName || '');
+  return _queuePendingToolRound(label, () => (
+    typeof runtimeScope._renderToolRoundsHTMLImpl === 'function'
+      ? runtimeScope._renderToolRoundsHTMLImpl(rounds, isStreaming, segments) : ''
+  ));
+}
+
+function renderSegmentTimelineHTML(segments, msg, idx) {
+  if (_toolRoundsLoaded && typeof runtimeScope._renderSegmentTimelineHTMLImpl === 'function') {
+    return runtimeScope._renderSegmentTimelineHTMLImpl(segments, msg, idx);
+  }
+  return _queuePendingToolRound('', () => (
+    typeof runtimeScope._renderSegmentTimelineHTMLImpl === 'function'
+      ? runtimeScope._renderSegmentTimelineHTMLImpl(segments, msg, idx) : ''
+  ));
+}
+
+function _dispatchToolRoundsAction(name, args) {
+  const fn = runtimeScope[name];
+  if (_toolRoundsLoaded && typeof fn === 'function') return fn.apply(null, args);
+  return _ensureToolRoundsLoaded().then(() => {
+    const loaded = runtimeScope[name];
+    return typeof loaded === 'function' ? loaded.apply(null, args) : undefined;
+  }).catch(() => undefined);
+}
+
+function _cmdBackgroundClick() { return _dispatchToolRoundsAction('_cmdBackgroundClickImpl', arguments); }
+function _cmdInterruptClick() { return _dispatchToolRoundsAction('_cmdInterruptClickImpl', arguments); }
+function _cmdBodyToggle() { return _dispatchToolRoundsAction('_cmdBodyToggleImpl', arguments); }
+function _cmdOutputOpenToggle() { return _dispatchToolRoundsAction('_cmdOutputOpenToggleImpl', arguments); }
+function _openExternalAsset() { return _dispatchToolRoundsAction('_openExternalAssetImpl', arguments); }
+function _timerWatcherToggle() { return _dispatchToolRoundsAction('_timerWatcherToggleImpl', arguments); }
+function _timerInstructionToggle() { return _dispatchToolRoundsAction('_timerInstructionToggleImpl', arguments); }
+function _timerPollToggle() { return _dispatchToolRoundsAction('_timerPollToggleImpl', arguments); }
+/* ===== migrated source: ui/workunit_tracker.js ===== */
+/* Explicit composition ports only. Work-unit tracker loads on demand when a
+ * `.ptool-work-card` actually mounts in the conversation. */
+let _workUnitCards = null;
+let _workUnitTrackerPromise = null;
+function _wuScanSoon() {
+  if (_workUnitCards) {
+    _workUnitCards.demand();
+    return;
+  }
+  if (!_workUnitTrackerPromise) {
+    const pending = Promise.resolve(loadWorkUnitTrackerModule()).then(({ createWorkUnitTracker }) => {
+      if (!_workUnitCards) {
+        _workUnitCards = createWorkUnitTracker({
+          document,
+          text: (key, fallback) => t(key, fallback),
+          ownerId: () => runtimeScope._currentUserId,
+          getSnapshot: id => Api.tasks.workUnitSnapshot(id),
+          humanResponse: (id, response) => Api.chat.humanResponse(id, response),
+          abort: id => Api.tasks.abort(id),
+          scenes: id => Api.motion.scenes(id),
+          regenerate: (id, scene) => Api.motion.regenScene(id, scene),
+          resolveUrl: path => resolveWorkUnitResourceUrl(path),
+          sceneFileUrl: (id, scene) => Api.motion.sceneFileUrl(id, scene),
+          openSlides: (id, page, total) => runtimeScope.openSlidesEditor?.(id, page, total),
+          prefill: message => _wuFillComposer(message),
+          notify: (title, body) => { if (typeof showToast === 'function') showToast('', title, body, 2600); },
+        });
+        retainedCompositionLifecycle.add(() => _workUnitCards?.dispose());
+      }
+      _workUnitCards.demand();
+    }).catch((error) => {
+      if (_workUnitTrackerPromise === pending) _workUnitTrackerPromise = null;
+      throw error;
+    });
+    _workUnitTrackerPromise = pending;
+  }
 }
 function _wuFillComposer(message) {
   prefillWorkUnitComposer(document, message, () => updateSendButton());
 }
 runtimeScope.TofuComposerPrefill = _wuFillComposer;
-/* ===== migrated source: ui/turn_nav.js ===== */
-/* TurnStore/Surface bridge only; compact UI is owned by turn-navigation.ts. */
-let _turnNavigation = null;
-let _turnNavigationHost = null;
-let _turnNavigationConvId = '';
-let _turnJumpEpoch = 0;
+/* ===== migrated source: ui/swarm_proxy.js ===== */
+/* Demand-loaded proxy for `swarm-runtime.generated.js` (`streaming_swarm_panel.js`
+ * + `swarm_live_projection.js`, ~88 KiB raw). Non-swarm conversations pay zero
+ * download cost on startup; the first swarm tool round, dock launch, or swarm
+ * SSE frame loads the bundle once and replays/hydrates seamlessly in place. */
+const _SW_RECONCILE_FAST_MS = 2500;
+let _swarmLoaded = false;
+let _swarmLoadPromise = null;
+let _swarmPendingSeq = 0;
+const _swarmPendingPanels = new Map();
+const _swarmPendingFrames = [];
 
-function scrollToTurn(turnId, target) {
-  const stableTurnId = typeof turnId === 'string' ? turnId : '';
-  if (!stableTurnId) return;
-  const epoch = ++_turnJumpEpoch;
-  const conversationId = typeof getActiveConv === 'function' ? getActiveConv()?.id : '';
-  if (typeof conversationId !== 'string' || !conversationId) return;
-  const reveal = runtimeScope.ConversationSurfacePresentation?.revealTurn;
-  if (reveal?.(conversationId, stableTurnId, target)) return;
-  runtimeScope.requestAuthoritativeConversationRender(conversationId, { forceScroll: false });
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      if (epoch !== _turnJumpEpoch || typeof getActiveConv !== 'function'
-        || getActiveConv()?.id !== conversationId) return;
-      if (!runtimeScope.ConversationSurfacePresentation?.revealTurn?.(conversationId, stableTurnId, target)) {
-        console.warn('[turnNav] Turn node unavailable after convergence:', stableTurnId);
-      }
-    }));
-  }
+function _swarmPresentationRoundKey(round, index) {
+  return String(
+    round?.toolCallId || round?._swarmKey || round?._swarmRunId || round?.taskId
+    || (round?.roundNum != null ? `rn:${round.roundNum}` : `idx:${index}`),
+  );
 }
 
-/* Open a conversation at one Turn (a sidebar search body hit): select it,
- * page the Turn in by its lane ordinal, then reveal it. A Turn that no longer
- * exists leaves the conversation open at its ordinary position. */
-async function openConversationAtTurn(conversationId, turn) {
-  const epoch = ++_turnJumpEpoch;
-  await loadConversation(conversationId);
-  const active = () => (epoch === _turnJumpEpoch && typeof getActiveConv === 'function'
-    && getActiveConv()?.id === conversationId ? getActiveConv() : null);
-  const conv = active();
-  if (!conv) return;
-  try {
-    await runtimeScope.ConversationTurnStore.hydrateConversationRound(
-      conv, 'main', { turnId: turn.turnId, ordinal: turn.ordinal });
-  } catch (error) {
-    console.warn('[turnNav] search match Turn unavailable:', error?.message || error);
+function _hydratePendingSwarmPanels() {
+  if (typeof document === 'undefined') {
+    _swarmPendingPanels.clear();
     return;
   }
-  if (active()) scrollToTurn(turn.turnId);
-}
-/* The office world's "show in the conversation" (features/world.ts) uses this same owner. */
-runtimeScope.openConversationAtTurn = openConversationAtTurn;
-
-/* "Answer in conversation" (the studio question card, a '?' lead in the sidebar's lead office): open the
- * conversation scrolled to the question's own card, highlighted, with the composer replying to it (a
- * removable reply-quote chip that carries the question id, so the sent message answers that question).
- * `question` names one ({ turnId, ordinal, guidanceId }); without it the newest open question is used.
- * Pure selection lives in conversation/application/question-focus.ts. */
-async function openConversationAtQuestion(conversationId, question) {
-  const epoch = ++_turnJumpEpoch;
-  await loadConversation(conversationId);
-  const active = () => (epoch === _turnJumpEpoch && typeof getActiveConv === 'function'
-    && getActiveConv()?.id === conversationId ? getActiveConv() : null);
-  const conv = active();
-  if (!conv) return false;
-  const guidanceId = typeof question?.guidanceId === 'string' ? question.guidanceId : '';
-  if (question?.turnId && Number.isInteger(question.ordinal) && question.ordinal > 0) {
-    try {
-      await runtimeScope.ConversationTurnStore.hydrateConversationRound(
-        conv, 'main', { turnId: question.turnId, ordinal: question.ordinal });
-    } catch (error) {
-      // The loaded tail may still hold it; the lookup below decides.
-      console.warn('[turnNav] question Turn unavailable:', error?.message || error);
+  const nodes = document.querySelectorAll('[data-swarm-pending]');
+  for (const el of nodes) {
+    const id = el.getAttribute('data-swarm-pending');
+    const entry = id ? _swarmPendingPanels.get(id) : null;
+    if (!entry) continue;
+    _swarmPendingPanels.delete(id);
+    const html = runtimeScope._buildSwarmPanelHTML?.(entry.round, entry.allRounds, entry.inspectorAnchorHtml);
+    if (!html) continue;
+    const blockHost = el.closest('.conversation-block');
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    el.replaceWith(tpl.content);
+    if (blockHost && '_tofuRenderedHtml' in blockHost) {
+      delete blockHost._tofuRenderedHtml;
     }
   }
-  if (!active()) return false;
-  const focus = findQuestionFocus(runtimeScope.ConversationTurnRead?.ordered?.(conv) || [], guidanceId);
-  if (!focus) {
-    if (question?.turnId) scrollToTurn(question.turnId);
-    return false;
+  _swarmPendingPanels.clear();
+}
+
+function _ensureSwarmRuntime() {
+  if (_swarmLoaded) return Promise.resolve();
+  if (!_swarmLoadPromise) {
+    const loader = runtimeScope._loadSwarmRuntime;
+    if (typeof loader !== 'function') {
+      return Promise.reject(new Error('Swarm runtime loader is unavailable'));
+    }
+    _swarmLoadPromise = Promise.resolve(loader()).then(() => {
+      _swarmLoaded = true;
+      const queued = _swarmPendingFrames.splice(0, _swarmPendingFrames.length);
+      for (const frame of queued) {
+        if (frame.kind === 'phase') runtimeScope._handleSwarmPhase?.(frame.ev, frame.c);
+        else runtimeScope._handleSwarmAgent?.(frame.ev, frame.c);
+      }
+      _hydratePendingSwarmPanels();
+      runtimeScope._refreshSwarmDock?.();
+    }, (error) => {
+      _swarmLoadPromise = null;
+      throw error;
+    });
   }
-  scrollToTurn(focus.turnId, { guidanceId: focus.guidanceId });
-  if (typeof _addReplyQuote === 'function') _addReplyQuote(focus.quote);
-  document.getElementById('userInput')?.focus({ preventScroll: true });
-  return true;
+  return _swarmLoadPromise;
 }
-runtimeScope.openConversationAtQuestion = openConversationAtQuestion;
 
-function buildTurnNav(conv) {
-  const nav = document.getElementById('turnNav');
-  const conversationId = conv?._localOnly ? '' : conv?.id || '';
-  if (conversationId !== _turnNavigationConvId || nav !== _turnNavigationHost) _turnJumpEpoch++;
-  _turnNavigationConvId = conversationId;
-  if (nav !== _turnNavigationHost) {
-    _turnNavigation?.destroy();
-    _turnNavigationHost = nav;
-    _turnNavigation = nav ? createTurnNavigation({
-      host: nav,
-      translate: (key, params) => t(key, params),
-      scrollToTurn,
-      directoryKey: (id) => runtimeScope.ConversationTurnStore.roundDirectoryKey(id),
-      directory: async (id, offset, limit, anchor) => {
-        const active = typeof getActiveConv === 'function' ? getActiveConv() : null;
-        if (!active || active.id !== id) throw new Error('Conversation changed');
-        return runtimeScope.ConversationTurnStore.loadConversationRoundDirectory(active, 'main', offset, limit, anchor);
-      },
-      hydrateRound: async (id, entry) => {
-        const active = typeof getActiveConv === 'function' ? getActiveConv() : null;
-        if (!active || active.id !== id) throw new Error('Conversation changed');
-        await runtimeScope.ConversationTurnStore.hydrateConversationRound(active, 'main', entry);
-      },
-
-      loadEarlier: async (conversationId, beforeOrdinal) => {
-        const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-        if (!conv || conv.id !== conversationId) return;
-        await runtimeScope.ConversationTurnStore.loadConversationTurnPage(conv, 'main', beforeOrdinal, 64);
-      },
-    }) : null;
+function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
+  if (_swarmLoaded && typeof runtimeScope._buildSwarmPanelHTML === 'function') {
+    return runtimeScope._buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml);
   }
-  const state = conversationId
-    ? runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conversationId)?.getState?.()
-    : null;
-  _turnNavigation?.update(conversationId, state || null);
+  const id = String(++_swarmPendingSeq);
+  _swarmPendingPanels.set(id, { round, allRounds, inspectorAnchorHtml });
+  void _ensureSwarmRuntime().catch(() => undefined);
+  return `<div class="sw-panel sw-panel-pending" data-swarm-pending="${id}"></div>`;
 }
 
-function updateActiveTurn() {
-  const container = typeof _getChatContainer === 'function'
-    ? _getChatContainer() : document.getElementById('chatContainer');
-  const inner = document.getElementById('chatInner');
-  if (container && inner) _turnNavigation?.updateActive(container, inner);
-}
-/* ===== migrated source: ui/swarm_live_projection.js ===== */
-/* Ephemeral swarm progress projection for conversation-scoped push frames. */
-
-
-function _swarmFrameMatchesRound(ev, round) {
-  if (!round || round._swarmSnapshot?.settled || round._swarmEndTime
-      || !swarmFrameMatchesExecution(ev, round)) return false;
-  const swarmId = ev.swarmId || ev.swarm_id;
-  const roundId = swarmRoundRunId(round);
-  return !swarmId || !roundId || swarmId === roundId;
+function _recoverSwarmAgents(round, allRounds) {
+  if (_swarmLoaded && typeof runtimeScope._recoverSwarmAgents === 'function') {
+    return runtimeScope._recoverSwarmAgents(round, allRounds);
+  }
+  void _ensureSwarmRuntime().catch(() => undefined);
+  return [];
 }
 
 function _handleSwarmPhase(ev, c) {
-  const convId = c.convId, taskId = c.taskId;
-  const assistantProjection = c.assistantProjection;
-      /* Master-level swarm lifecycle: planning → spawning → wave_start → complete */
-      if (!assistantProjection.toolRounds) assistantProjection.toolRounds = [];
-      /* The push adapter has already selected the owning Turn. Post-reload,
-         target its most recent UNSETTLED swarm round
-         (no _swarmEndTime). A live event is positive evidence that panel is
-         its addressee — the persisted round lost both the live flags and
-         (usually) the _swarmRoundNum hint, so without this fallback every
-         push-mirrored event was silently dropped and the panel sat
-         "Unconfirmed" for the swarm's whole lifetime. A conversation runs
-         one swarm wave at a time and settled rounds are excluded, so a
-         finished wave can't steal a new wave's events. */
-      const _mostRecentUnsettled = (m) => {
-        const rounds = (m && m.toolRounds) || [];
-        for (let i = rounds.length - 1; i >= 0; i--) {
-          if (_swarmFrameMatchesRound(ev, rounds[i]) && (rounds[i]._swarm || rounds[i].toolName === "spawn_agents") && !rounds[i]._swarmEndTime) return rounds[i];
-        }
-        return null;
-      };
-      const _findSwarmRound = () => {
-        const rn = assistantProjection._swarmRoundNum;
-        /* When _swarmRoundNum is known, match it exactly. When it is NOT
-           known, fall back to an ACTIVE panel only — never the first
-           `_swarm` round, which could be a stale/empty (ghost) spawn round
-           and would steal this swarm's events. */
-        const inCurrent = (assistantProjection.toolRounds || []).find(
-          r => _swarmFrameMatchesRound(ev, r) && !r._swarmEndTime && r._swarm && (rn ? r.roundNum === rn : (r._swarmActive || r._asyncRunning)));
-        if (inCurrent) return inCurrent;
-        return _mostRecentUnsettled(assistantProjection);
-      };
-      if (ev.phase === "spawning" || ev.phase === "planning" || ev.phase === "spawn_more") {
-        /* Upgrade the existing tool_start round into a swarm panel */
-        const launch = swarmLaunchSelection(assistantProjection.toolRounds, ev);
-        if (launch.kind === 'ambiguous' || launch.kind === 'ended') return;
-        let sr = launch.kind === 'matched' ? launch.round : undefined;
-        const agentData = (ev.agents || []).map((a, i) => ({
-          id: a.agentId || a.id || `agent-${i}`,
-          role: a.role || "general",
-          model: a.model || "",
-          objective: a.objective || "",
-          context: a.context || "",
-          dependsOn: a.depends_on || a.dependsOn || [],
-          status: "pending",
-          phase: "waiting",
-          preview: "",
-          tools: [],
-        }));
-        if (sr) {
-          sr.query = "Agent Swarm";
-
-          sr._swarm = true;
-          if (ev.swarmId || ev.swarm_id) sr._swarmRunId = ev.swarmId || ev.swarm_id;
-          sr._swarmActive = true;
-          sr._swarmStartTime = sr._swarmStartTime || Date.now();
-          /* Backend-authoritative session key (conv-scoped). The reconciler
-             probes /api/v4/swarm/status with THIS — never a guessed task id,
-             whose alias may not exist (false-settle root cause). */
-          if (ev.swarmKey) sr._swarmKey = ev.swarmKey;
-          if (ev.phase === "spawn_more" && agentData.length) {
-            /* Append new agents from spawn_more — don't replace existing ones */
-            if (!sr._swarmAgents) sr._swarmAgents = [];
-            const existingIds = new Set(sr._swarmAgents.map(a => a.id));
-            for (const ad of agentData) {
-              if (!existingIds.has(ad.id)) sr._swarmAgents.push(ad);
-            }
-          } else if (agentData.length) {
-            sr._swarmAgents = agentData.map(ad => {
-              const existing = (sr._swarmAgents || []).find(a => a.id === ad.id);
-              return existing ? mergeSwarmAgent(ad, existing) : ad;
-            });
-          }
-        } else {
-          sr = {
-            roundNum: (assistantProjection.toolRounds.length + 1),
-            query: "Agent Swarm",
-            results: null,
-            status: "searching",
-            toolName: "spawn_agents",
-
-            // A legacy mirror may carry only conversation routing and a run ID.
-            // Leave its producer unknown until the durable launch supplies it;
-            // inventing taskId=runId prevents scoped reconciliation to that row.
-            taskId: swarmFrameExecutionTaskId(ev) || undefined,
-            attemptId: ev.attemptId || undefined,
-            _swarmRunId: ev.swarmId || ev.swarm_id || undefined,
-            _swarm: true,
-            _swarmActive: true,
-            _swarmStartTime: Date.now(),
-            _swarmKey: ev.swarmKey || undefined,
-            _swarmAgents: agentData,
-          };
-          assistantProjection.toolRounds.push(sr);
-          assistantProjection._swarmRoundNum = sr.roundNum;
-        }
-      } else if (ev.phase === "error") {
-        /* Driver-level crash (backend swarm_phase:error). This is THE error
-           transparency path: settle the panel as Failed-with-reason instead
-           of letting it drift into the Unconfirmed limbo. The terminal
-           swarm_phase:complete frame follows right behind (it carries the
-           same error field) and must not re-promote agents to a false done. */
-        const sr = _findSwarmRound();
-        if (sr) {
-          sr._swarmError = ev.error || ev.content || "Swarm driver error";
-          sr._swarmActive = false;
-          sr._asyncRunning = false;
-          if (!sr._swarmEndTime) {
-            sr._swarmEndTime = Date.now();
-            if (sr._swarmStartTime) {
-              sr._elapsed = ((sr._swarmEndTime - sr._swarmStartTime) / 1000).toFixed(1) + "s";
-            }
-          }
-          for (const a of (sr._swarmAgents || [])) {
-            if (a.status === "pending" || a.status === "running"
-                || a.status === "thinking" || !a.status) {
-              /* The driver died mid-flight: no result was ever reported for
-                 this agent — honest 'unknown' (无结果), not a fabricated done. */
-              a.status = "unknown";
-              a.phase = "unknown";
-            }
-          }
-        }
-      } else if (ev.phase === 'interrupted') {
-        const sr = _findSwarmRound();
-        if (sr) {
-
-          if (!Array.isArray(sr._swarmAgents) || !sr._swarmAgents.length) {
-            sr._swarmAgents = _recoverSwarmAgents(sr, assistantProjection.toolRounds);
-          }
-          sr._swarmActive = false;
-          sr._asyncRunning = false;
-          for (const agent of sr._swarmAgents || []) {
-            if (['pending', 'running', 'thinking'].includes(agent.status)) {
-              Object.assign(agent, mergeSwarmAgent(agent, {status: 'interrupted', phase: 'interrupted'}));
-            }
-          }
-        }
-      } else if (ev.phase === "complete") {
-        /* Swarm finished — every agent terminated. Drop the async-
-           running badge so the panel reads as truly complete.       */
-        const sr = _findSwarmRound();
-        if (sr) {
-          sr.status = "done";
-          sr._swarmActive = false;
-          sr._asyncRunning = false;
-          /* A driver error rides the terminal frame too (backend emits
-             swarm_phase:error first, then complete with the same field). */
-          if (ev.error) sr._swarmError = ev.error;
-          // Freeze the wall-clock end so _buildSwarmPanelHTML doesn't keep
-          // sliding the header timer forward via Date.now() on later re-renders.
-          sr._swarmEndTime = Date.now();
-          const elapsed = sr._swarmStartTime ? ((sr._swarmEndTime - sr._swarmStartTime) / 1000).toFixed(1) + "s" : "";
-          sr._elapsed = elapsed;
-          sr._swarmStats = {
-            totalTokens: ev.totalTokens || 0,
-            totalCostUsd: ev.totalCost || 0,
-            agentCount: ev.agentCount || 0,
-            failedCount: ev.failedCount || 0,
-          };
-          /* Update agent data from final results */
-          if (ev.agents && sr._swarmAgents) {
-            for (const ea of ev.agents) {
-              const agent = sr._swarmAgents.find(a => a.id === ea.agentId || a.id === ea.id);
-              if (agent) {
-                agent.status = ea.status === "completed" ? "done" : (ea.status || "done");
-                if (ea.model) agent.model = ea.model;
-                if (ea.preview || ea.summary) agent.preview = ea.preview || ea.summary;
-                if (ea.elapsed) agent.elapsed = ea.elapsed;
-                if (ea.tokens) agent.tokens = ea.tokens;
-              }
-            }
-          }
-          for (const a of (sr._swarmAgents || [])) {
-            /* After a driver error, an unreported agent stays 'unknown' —
-               promoting it to done would be a false green over crashed work. */
-            if (a.status === "pending" || a.status === "running") {
-              a.status = "unknown";
-              if (a.status === "unknown") a.phase = "unknown";
-            }
-            /* Advance phase in lockstep with status — otherwise an agent
-               whose per-agent events were routed elsewhere stays frozen at
-               its spawn-time phase ("waiting") and renders a "waiting" pill
-               next to a done checkmark (status/phase desync). */
-            if (a.status === "done" &&
-                (a.phase === "waiting" || a.phase === "starting" ||
-                 a.phase === "pending" || a.phase === "running" ||
-                 a.phase === "thinking" || a.phase === "tool_use" || !a.phase)) {
-              a.phase = "done";
-            }
-          }
-        }
-      }
+  if (_swarmLoaded && typeof runtimeScope._handleSwarmPhase === 'function') {
+    return runtimeScope._handleSwarmPhase(ev, c);
+  }
+  _swarmPendingFrames.push({ kind: 'phase', ev, c });
+  void _ensureSwarmRuntime().catch(() => undefined);
 }
 
 function _handleSwarmAgent(ev, c) {
-  const convId = c.convId, taskId = c.taskId;
-  const assistantProjection = c.assistantProjection;
-      /* The push adapter selects the owning Turn before invoking this reducer. */
-      let _findOwningSwarmRound = () => {
-        /* Strict ownership match: the panel must contain this agent_id.
-           Returning a panel that does NOT own the agent would silently
-           graft the agent onto the wrong panel (B11). Scan ALL `_swarm`
-           rounds, not just the first: a multi-wave turn (spawn_agents
-           called again in the same assistant turn — e.g. after a continued
-           generation) has several swarm panels, and checking only the first
-           one failed ownership for every later-wave agent. tool_call and
-           progress events have no fallback below, so they were silently
-           dropped — the panel showed agent cards but never the tool
-           timeline. */
-        const rounds = (assistantProjection.toolRounds || []).filter(r => _swarmFrameMatchesRound(ev, r) && !r._swarmEndTime);
-        const owner = rounds.find(
-          r => (r._swarmActive || r._swarm || r.toolName === 'spawn_agents')
-            && swarmRoundAgentIds(r).includes(ev.agentId)
-            && (r._swarmAgents || []).some(a => a.id === ev.agentId),
-        );
-        if (owner) return owner;
-        /* Post-reload hydration: `_swarmAgents` is live-only, so after a
-           page reload the durable spawn round has an empty roster while its
-           persisted `_swarmSnapshot` still names every agent. Rebuild the
-           missing cards from THIS round's own snapshot (never another
-           round's — that would be the B11 cross-panel graft) so live
-           tool_call/progress events reattach to real cards instead of
-           vanishing until the agent's next phase event. */
-        if (ev.agentId && typeof _recoverSwarmAgents === "function") {
-          for (const r of rounds) {
-            if (!r || !(r._swarmActive || r._swarm || r.toolName === 'spawn_agents')) continue;
-            if (!swarmRoundAgentIds(r).includes(ev.agentId)) continue;
-            const recovered = _recoverSwarmAgents(r, rounds);
-            const have = new Set((r._swarmAgents || []).map(a => a.id));
-            const missing = recovered.filter(a => a.id && !have.has(a.id));
-            if (!missing.length) continue;
-            r._swarmAgents = (r._swarmAgents || []).concat(missing);
-            return r;
-          }
-        }
-        /* Genuinely new agent (e.g. its phase event raced ahead of the
-           spawning event) — only the swarm_agent_phase handler creates new
-           agent cards. Pick the ACTIVE panel; if none is active yet (the
-           spawning event hasn't landed), fall back to the LAST `_swarm`
-           round — the most recent spawn, i.e. the one this wave belongs to.
-           NEVER the first `_swarm` round, which may be a stale/empty (ghost)
-           spawn round left over from a prior errored spawn_agents — grafting
-           onto it splits one swarm across two panels. progress / complete /
-           error events return null and become no-ops, preventing accidental
-           cross-panel writes. */
-        /* #6: terminal/phase events for an agent whose card doesn't exist yet
-           (its start/phase event raced behind this one) resolve to the ACTIVE
-           panel so the handler can CREATE the card rather than drop the event.
-           progress stays no-op (it only refines an existing card). NEVER the
-           first `_swarm` round — that may be a stale ghost spawn; prefer the
-           active panel, else the most recent spawn (this wave). */
-        if (_swarm_evtype === "swarm_agent_phase"
-            || _swarm_evtype === "swarm_agent_complete"
-            || _swarm_evtype === "swarm_agent_error") {
-          const active = rounds.find(r => r._swarm && (r._swarmActive || r._asyncRunning));
-          if (active) return active;
-          for (let i = rounds.length - 1; i >= 0; i--) {
-            if (rounds[i]._swarm) return rounds[i];
-          }
-          return null;
-        }
-        return null;
-      };
-      const _swarm_evtype = ev.type;
-      /* A live per-agent event is positive liveness evidence: resurrect the
-         panel's active flag so the pill leaves the "Unconfirmed" limbo the
-         moment the first event lands — no waiting for the 20s reconciler
-         sweep. Terminal events (complete/error) don't resurrect; the
-         swarm_phase:complete frame owns the settle. */
-      const _findOwningSwarmRoundLive = _findOwningSwarmRound;
-      _findOwningSwarmRound = () => {
-        const sr = _findOwningSwarmRoundLive();
-        if (sr && !sr._swarmEndTime && !sr._swarmActive
-            && _swarm_evtype !== "swarm_agent_complete"
-            && _swarm_evtype !== "swarm_agent_error") {
-          sr._swarmActive = true;
-        }
-        return sr;
-      };
+  if (_swarmLoaded && typeof runtimeScope._handleSwarmAgent === 'function') {
+    return runtimeScope._handleSwarmAgent(ev, c);
+  }
+  _swarmPendingFrames.push({ kind: 'agent', ev, c });
+  void _ensureSwarmRuntime().catch(() => undefined);
+}
 
-      if (_swarm_evtype === "swarm_agent_phase") {
-      /* An individual agent changed phase (starting, thinking, tool_use, done, error) */
-      const sr = _findOwningSwarmRound();
-      if (sr) {
-        if (!sr._swarmAgents) sr._swarmAgents = [];
-        let agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        if (!agent && ev.agentId) {
-          /* ID not found — check if there's an existing agent with the same
-             objective that hasn't been matched yet (stale from spawning event).
-             This happens when the spawning event uses placeholder IDs that
-             differ from the actual agent IDs assigned by the scheduler. */
-          if (ev.objective) {
-            const objNorm = ev.objective.trim().toLowerCase();
-            agent = sr._swarmAgents.find(a =>
-              a.id !== ev.agentId &&
-              !a._idConfirmed &&
-              (a.status === "pending" || a.status === "running" || a.phase === "starting" || a.phase === "queued" || !a.phase) &&
-              a.objective && (a.objective.trim().toLowerCase().startsWith(objNorm) || objNorm.startsWith(a.objective.trim().toLowerCase()))
-            );
-          }
-          if (agent) {
-            /* Re-map: update the stale placeholder ID to the real agent ID */
-            agent.id = ev.agentId;
-            agent._idConfirmed = true;
-          } else {
-            /* Genuinely new agent (e.g. from spawn_more) — add dynamically */
-            agent = { id: ev.agentId, role: ev.role || "agent", model: ev.model || "", objective: ev.objective || "",
-                      status: "running", phase: "starting", preview: "", tools: [], _idConfirmed: true };
-            sr._swarmAgents.push(agent);
-          }
-        }
-        if (agent) agent._idConfirmed = true;
-        if (agent) {
-          Object.assign(agent, mergeSwarmAgent(agent, {
-            status: ev.status, phase: ev.phase, round: ev.roundNum, waitReason: ev.waitReason,
-          }));
-          if (ev.model) agent.model = ev.model;
-          if (ev.preview || ev.summary) agent.preview = ev.preview || ev.summary;
-          if (ev.objective) agent.objective = ev.objective;
-          if (ev.error) agent.preview = errorEnvelopeMessage(ev.error) || (typeof ev.error === 'string' ? ev.error : '');
-          if (ev.elapsed) agent.elapsed = ev.elapsed;
-          if (ev.tokens) agent.tokens = ev.tokens;
-          /* Stamp a frontend-side start time on first transition to a
-           * running phase so the agent card can show a live ticking
-           * timer (the backend only sends `elapsed` on completion). */
-          if (!agent._startedAt && (agent.status === "running" || agent.status === "thinking")) {
-            agent._startedAt = Date.now();
-          }
-        }
-      }
-      } else if (_swarm_evtype === "swarm_agent_progress") {
-      /* Agent progress: tool usage, partial results, etc. */
-      const sr = _findOwningSwarmRound();
-      if (sr && sr._swarmAgents) {
-        const agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        if (agent) {
-          Object.assign(agent, mergeSwarmAgent(agent, {
-            status: ev.status || 'running', phase: ev.phase, round: ev.roundNum,
-          }));
-          if (ev.preview) agent.preview = ev.preview;
-          if (ev.toolNames) {
-            agent.phase = "tool_use";
-            if (!agent.tools) agent.tools = [];
-            for (const tn of ev.toolNames) {
-              if (!agent.tools.includes(tn)) agent.tools.push(tn);
-            }
-            agent.preview = `Using ${ev.toolNames.join(", ")}`;
-          }
-        }
-      }
-      } else if (_swarm_evtype === "swarm_agent_complete") {
-      /* Individual agent finished */
-      const sr = _findOwningSwarmRound();
-      if (sr) {
-        if (!sr._swarmAgents) sr._swarmAgents = [];
-        let agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        /* Fallback: match by objective if ID doesn't match (ID remap) */
-        if (!agent && ev.objective) {
-          const objNorm = ev.objective.trim().toLowerCase();
-          agent = sr._swarmAgents.find(a =>
-            a.objective && (a.objective.trim().toLowerCase().startsWith(objNorm) || objNorm.startsWith(a.objective.trim().toLowerCase())) &&
-            a.status !== "done" && a.status !== "failed"
-          );
-          if (agent) agent.id = ev.agentId;
-        }
-        /* #6: out-of-order SSE — `complete` arrived before any `start`/`phase`
-           event created this agent's card. Don't drop the terminal result;
-           create the card now so the agent shows its real outcome instead of
-           vanishing until the swarm_phase:complete sweep. Keyed by agentId. */
-        if (!agent && ev.agentId) {
-          agent = { id: ev.agentId, role: ev.role || "agent", model: ev.model || "",
-                    objective: ev.objective || "", status: "running", phase: "running",
-                    preview: "", tools: [], _idConfirmed: true };
-          sr._swarmAgents.push(agent);
-        }
-        if (agent) {
-          agent.status = swarmOutcomeStatus({ ...ev, status: ev.status || 'done' });
-          agent.phase = agent.status === 'failed' ? 'error' : agent.status;
-          if (ev.error) {
-            agent.error = swarmFailureReason(ev.error);
-            agent.failure = ev.error;
-          }
-          if (ev.model) agent.model = ev.model;
-          if (ev.preview || ev.summary) agent.preview = ev.preview || ev.summary;
-          if (ev.elapsed) agent.elapsed = ev.elapsed;
-          if (ev.tokens) agent.tokens = ev.tokens;
-          if (typeof ev.modifiedFiles === "number") agent.modifiedFiles = ev.modifiedFiles;
-          if (ev.error) agent.preview = errorEnvelopeMessage(ev.error) || (typeof ev.error === 'string' ? ev.error : '');
-        }
-      }
-      } else if (_swarm_evtype === "swarm_agent_error") {
-      const sr = _findOwningSwarmRound();
-      if (sr) {
-        if (!sr._swarmAgents) sr._swarmAgents = [];
-        let agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        /* #6: terminal error raced ahead of start/phase — create the card so
-           the failure is shown, not dropped. */
-        if (!agent && ev.agentId) {
-          agent = { id: ev.agentId, role: ev.role || "agent", model: ev.model || "",
-                    objective: ev.objective || "", status: "failed", phase: "error",
-                    preview: "", tools: [], _idConfirmed: true };
-          sr._swarmAgents.push(agent);
-        }
-        if (agent) {
-          agent.status = "failed";
-          agent.phase = "error";
-          agent.error = swarmFailureReason(ev.error || ev.content);
+function _swDemandReconciliation(delayMs) {
+  if (_swarmLoaded && typeof runtimeScope._swDemandReconciliation === 'function') {
+    return runtimeScope._swDemandReconciliation(delayMs);
+  }
+  void _ensureSwarmRuntime().then(() => {
+    runtimeScope._swDemandReconciliation?.(delayMs);
+  }).catch(() => undefined);
+}
 
-          agent.failure = ev.error || ev.content;
-          agent.preview = agent.error || t('swarm.phase.failed');
-        }
-      }
-      } else if (_swarm_evtype === "swarm_agent_tool_call") {
-      /* Per-tool-call timeline entry from a sub-agent.
-       * callStatus: 'running' (start) | 'done' | 'failed'
-       * Keyed by callId so the start event creates the row and the
-       * finish event updates the same row in place. */
-      const sr = _findOwningSwarmRound();
-      if (sr && sr._swarmAgents && ev.callId) {
-        const agent = sr._swarmAgents.find(a => a.id === ev.agentId);
-        if (agent) {
-          const previous = (agent._toolCalls || []).find(call => call.callId === ev.callId);
-          Object.assign(agent, mergeSwarmAgent(agent, {
-            status: ev.status || "running", phase: "tool_use", model: ev.model, round: ev.roundNum,
-            _toolCalls: [{
-              callId: ev.callId, toolName: ev.toolName || previous?.toolName || "?",
-              argsBrief: ev.argsBrief, status: ev.callStatus || "running",
-              startedAt: previous?.startedAt || Date.now(), elapsed: ev.callElapsed,
-              preview: ev.preview, error: ev.error,
-              previewTruncated: ev.previewTruncated, previewFullChars: ev.previewFullChars,
-              errorTruncated: ev.errorTruncated, errorFullChars: ev.errorFullChars,
-            }],
-          }));
-        }
-      }
-      }  /* end inner _swarm_evtype dispatch */
+function _swarmToggleClass(el, selector, cls) {
+  if (_swarmLoaded && typeof runtimeScope._swarmToggleClass === 'function') {
+    return runtimeScope._swarmToggleClass(el, selector, cls);
+  }
+  void _ensureSwarmRuntime().then(() => {
+    runtimeScope._swarmToggleClass?.(el, selector, cls);
+  }).catch(() => undefined);
+}
 
+async function _swarmCopyAgentId(el, evt) {
+  await _ensureSwarmRuntime();
+  return runtimeScope._swarmCopyAgentId?.(el, evt);
 }
 /* ===== migrated source: ui/send_button.js ===== */
 /* Composer send/stop control derived from authoritative turn state. */
@@ -9116,6 +6861,7 @@ function _stopGenerationStartup(conv) {
 }
 
 function updateSendButton() {
+  if (typeof desktopControl !== 'undefined') desktopControl.paint();
   const conv = getActiveConv();
   const translating = Boolean(conv?._translating);
   const startupConnecting = Boolean(conv?._genStartCtrl);
@@ -9159,6 +6905,7 @@ function updateSendButton() {
     requestRefresh: updateSendButton,
   });
   if (typeof _setAgentModeLocked === 'function') _setAgentModeLocked(state.busy);
+  runtimeScope.syncTurnActionBar?.();
 }
 /* ===== migrated source: ui/stream_lifecycle.js ===== */
 /* ═══════════════════════════════════════════════════════════════
@@ -9550,6 +7297,12 @@ async function processImageFile(file) {
   return runtimeScope.processImageFile?.(file);
 }
 
+async function _ensureOwnedImageAttachment(image, signal) {
+  if (image.attachmentId) return { kind: 'image', attachmentId: image.attachmentId };
+  await _ensureUploadRuntime();
+  return runtimeScope._ensureOwnedImageAttachment(image, signal);
+}
+
 async function openVideoUrl(url) {
   await _ensureUploadRuntime();
   return runtimeScope.openVideoUrl?.(url);
@@ -9577,224 +7330,132 @@ runtimeScope._vlmParseEntry = async function (...args) {
   await _ensureUploadRuntime();
   return runtimeScope._vlmParseEntry?.(...args);
 };
-/* ===== migrated source: upload_preview.js ===== */
-/* ════════════════════════════════════
-   upload_preview.js — attachment preview modals
-   Extracted from upload.js (2026-07). The preview/modal DOM layer:
-   previewPendingImage/PdfText, openImagePreview,
-   openTextPreview, closePreview + the truncation-bar click delegation.
-   (The per-tool-row "model view" button + its delegations were removed on
-   2026-07-28 per owner directive — the round-scoped debug panel covers it.)
-   Plain window-scope concatenation (NOT an
-   IIFE) — called at runtime from action handlers, the composer, and typed
-   ConversationSurface adapters;
-   load order is free (before main.js). Uses global escapeHtml / getActiveConv /
-   getToolRoundsFromMsg / _getToolDisplay / _renderToolGroupsHTML / Icon.
-   ════════════════════════════════════ */
 
-// ══════════════════════════════════════════════════════
-//  Preview functions
-// ══════════════════════════════════════════════════════
-function previewPendingImage(i) {
-  const img = pendingImages[i];
-  if (!img || !img.preview) return;
-  openImagePreview(img.preview);
+async function previewPendingImage(i) {
+  await _ensureUploadRuntime();
+  return runtimeScope.previewPendingImage?.(i);
 }
-// Preview text stays server-side after the unified attachment ingest; fetch
-// the parsed chunks on demand instead of relying on a client-side copy.
-const _PREVIEW_TEXT_CAP = 200000;
+
 async function previewPendingPdfText(i) {
-  const pdf = pendingPdfTexts[i];
-  if (!pdf) return;
-  const _t = (typeof t === "function") ? t : (k, d) => d;
-  // An archive chip has no extracted-text body to preview — its value is the
-  // on-disk tree. Open the project browser at the extracted folder instead.
-  if (pdf._archive) {
-    if (pdf._path && typeof browseDirectory === 'function') {
-      try { browseDirectory(pdf._path); } catch (_e) { /* best-effort */ }
-    }
-    return;
-  }
-  const sizeStr =
-    pdf.textLength >= 1024
-      ? `${(pdf.textLength / 1024).toFixed(1)}KB`
-      : `${pdf.textLength} chars`;
-  const title = `📄 ${pdf.name}`;
-  const meta = `${pdf.pages} pages · ${sizeStr}`;
-  let text = pdf.text || "";
-  if (String(text).trim() || !pdf.attachmentId ||
-      !(typeof Api !== "undefined" && Api.knowledge && Api.knowledge.content)) {
-    openTextPreview(title, meta, text);
-    return;
-  }
-  openTextPreview(title, meta, _t("knowledge.contentLoading", "Loading…"));
-  try {
-    const data = await Api.knowledge.content(pdf.attachmentId, 0, 200);
-    const chunks = (data && data.chunks) || [];
-    text = chunks
-      .map((c) => {
-        const section = String((c && c.section) || "").trim();
-        const content = String((c && c.content) || "");
-        return section ? `[${section}]\n${content}` : content;
-      })
-      .filter((part) => part.trim())
-      .join("\n\n");
-    if (text.length > _PREVIEW_TEXT_CAP)
-      text = `${text.slice(0, _PREVIEW_TEXT_CAP)}\n[preview truncated]`;
-  } catch (e) {
-    console.warn("[Preview] content fetch failed:", e && e.message);
-    text = "";
-  }
-  openTextPreview(title, meta, text);
+  await _ensureUploadRuntime();
+  return runtimeScope.previewPendingPdfText?.(i);
 }
 
-/* The overlay is a viewer, not a poster. Fitting the whole bitmap into the
- * viewport made a tall page render SMALLER than the same image in the message
- * body, so "enlarge" read as a zoom-out and there was no way back to 1:1. Two
- * explicit modes now exist:
- *   natural — as wide as the viewport allows, never upscaled above 1:1; a
- *             taller-than-viewport bitmap scrolls instead of shrinking.
- *   whole   — the entire bitmap inside the viewport, for an overview.
- * Click/Enter toggles between them, so the clicked image is always at least
- * as large as the inline render and 1:1 is always reachable. */
-function _previewImageViewport() {
-  return {
-    width: Math.max(120, Math.round((window.innerWidth || 1200) * 0.92)),
-    height: Math.max(120, Math.round((window.innerHeight || 900) * 0.86)),
-  };
-}
-function _previewImageResize(image, scale) {
-  image.style.width = `${Math.round((image.naturalWidth || 0) * scale)}px`;
-  image.style.height = `${Math.round((image.naturalHeight || 0) * scale)}px`;
-}
-function _previewImageNatural(image) {
-  const naturalWidth = image.naturalWidth || 0;
-  if (!naturalWidth || !(image.naturalHeight || 0)) return;
-  const viewport = _previewImageViewport();
-  _previewImageResize(image, Math.min(1, viewport.width / naturalWidth));
-  image.classList.remove("preview-image--whole");
-}
-function _previewImageWhole(image) {
-  const naturalWidth = image.naturalWidth || 0;
-  const naturalHeight = image.naturalHeight || 0;
-  if (!naturalWidth || !naturalHeight) return;
-  const viewport = _previewImageViewport();
-  _previewImageResize(image, Math.min(
-    1, viewport.width / naturalWidth, viewport.height / naturalHeight,
-  ));
-  image.classList.add("preview-image--whole");
-}
-function togglePreviewImageZoom(image) {
-  if (image.classList.contains("preview-image--whole")) _previewImageNatural(image);
-  else _previewImageWhole(image);
-}
 function openImagePreview(src) {
   if (!src) return;
-  const body = document.getElementById("previewBody");
-  const modal = document.getElementById("previewModal");
-  if (!body || !modal) return;
-  /* Reuse the close button across opens. Rebuilding it would remove the
-   * currently focused node, and the browser's focus fixup then lands on the
-   * now-focusable preview image instead of on the close control. */
-  let close = body.querySelector(".preview-close-btn");
-  if (!close) {
-    close = document.createElement("button");
-    close.type = "button";
-    close.className = "preview-close-btn";
-    close.dataset.tofuAction = "closePreview()";
-    close.setAttribute("aria-label", typeof t === 'function' ? t('common.close') : 'Close');
-    close.textContent = "✕";
+  if (_uploadLoaded && typeof runtimeScope.openImagePreview === 'function') {
+    return runtimeScope.openImagePreview(src);
   }
-  const image = document.createElement("img");
-  image.src = String(src);
-  image.alt = "Preview";
-  image.className = "preview-image";
-  image.tabIndex = 0;
-  image.setAttribute("role", "button");
-  image.title = typeof t === 'function' ? t('markdown.previewImage') : 'Enlarge image';
-  _previewImageNatural(image);
-  image.addEventListener("load", () => {
-    if (image.isConnected && !image.classList.contains("preview-image--whole")) {
-      _previewImageNatural(image);
-    }
-  }, { once: true });
-  image.addEventListener("click", () => togglePreviewImageZoom(image));
-  image.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" && event.key !== " ") return;
-    event.preventDefault();
-    togglePreviewImageZoom(image);
-  });
-  for (const child of Array.from(body.children)) {
-    if (child !== close) child.remove();
-  }
-  if (close.parentElement !== body) body.prepend(close);
-  body.append(image);
-  showAttachmentPreview(document, typeof t === 'function' ? t('markdown.previewTitle') : 'Attachment preview');
-}
-function openTextPreview(title, meta, text) {
-  // Last-line-of-defence: an empty / whitespace-only body would render an
-  //   empty <pre>, collapsing the flex panel to just its header — the "single
-  //   bar" popup bug. ANY caller passing empty text (e.g. an inject row whose
-  //   previews resolved to "") must still show a visible, localized note so the
-  //   modal never degenerates. Row-agnostic on purpose.
-  const _t = (typeof t === "function") ? t : (k, d) => d;
-  const body = (text != null && String(text).trim())
-    ? escapeHtml(text)
-    : `<span class="preview-text-empty">${escapeHtml(_t("tool.noContent", "No content returned."))}</span>`;
-  document.getElementById("previewBody").innerHTML =
-    `<button class="preview-close-btn" data-tofu-action="closePreview()" aria-label="Close">✕</button><div class="preview-text-panel"><div class="preview-text-header"><span class="preview-text-title">${escapeHtml(title)}</span><span class="preview-text-meta">${escapeHtml(meta)}</span></div><pre class="preview-text-body">${body}</pre></div>`;
-  showAttachmentPreview(document, typeof t === 'function' ? t('markdown.previewTitle') : 'Attachment preview');
-}
-function closePreview() {
-  closeAttachmentPreview(document);
+  void _ensureUploadRuntime().then(() => runtimeScope.openImagePreview?.(src));
 }
 
-// Event delegation for ptool-truncated "show all" bars (static render path)
-document.addEventListener('click', function(e) {
-  const trunc = e.target.closest('.ptool-truncated');
-  if (!trunc) return;
-  const body = trunc.closest('.ptool-panel-body');
-  if (!body) { trunc.remove(); return; }
-  // Resolve the owning Turn by its stable contract identity.
-  const turnEl = trunc.closest('.message[data-turn-id]');
-  if (turnEl) {
-    const conv = getActiveConv();
-    const state = conv && runtimeScope.ConversationTurnStore
-      ?.ensureRuntimeStore?.(conv.id)?.getState?.();
-    const turn = state?.turnsById?.[turnEl.dataset.turnId];
-    if (turn) {
-      const allRounds = turn.projection?.toolRounds || [];
-      if (allRounds.length > 0) {
-        trunc.remove();
-        /* Render the full grouped structure (parallel-batch .ptool-turn
-         * containers) in one shot via the shared helper so the expanded
-         * view matches the streaming/static layout exactly. */
-        if (typeof _renderToolGroupsHTML === 'function') {
-          body.innerHTML = _renderToolGroupsHTML(allRounds, allRounds);
-        } else {
-          body.innerHTML = '';
-          for (const round of allRounds) {
-            const slot = document.createElement('div');
-            slot.setAttribute('data-prn', round.roundNum);
-            slot.innerHTML = typeof _renderUnifiedToolLine === 'function'
-              ? _renderUnifiedToolLine(round, false)
-              : `<div class="ptool-line"><span class="ptool-text">${escapeHtml(round.toolName || round.query || '')}</span></div>`;
-            body.appendChild(slot);
-          }
-        }
-        return;
-      }
-    }
+function openTextPreview(title, meta, text) {
+  if (_uploadLoaded && typeof runtimeScope.openTextPreview === 'function') {
+    return runtimeScope.openTextPreview(title, meta, text);
   }
-  // Fallback: just remove the truncation bar
-  trunc.remove();
-});
+  void _ensureUploadRuntime().then(() => runtimeScope.openTextPreview?.(title, meta, text));
+}
+
+function closePreview() {
+  if (_uploadLoaded && typeof runtimeScope.closePreview === 'function') {
+    return runtimeScope.closePreview();
+  }
+}
 /* ===== migrated source: voice.js ===== */
-/* Voice boot/action bridge. Behavior and disposal live in features/voice-input.
- * Delete this section when retained boot/action composition migrates. */
-runtimeScope.initVoiceInput = initVoiceInput;
-runtimeScope.toggleVoiceInput = toggleVoiceInput;
-retainedCompositionLifecycle.add(destroyVoiceInput);
+/* Demand-loaded voice boot/action bridge. Behavior and disposal live in
+ * `features/voice-input.ts` and `features/voice/audio-capabilities.ts`, kept
+ * off the first-paint startup bundle and loaded post-boot / on click. */
+let _voiceModule = null;
+let _voiceModulePromise = null;
+let _voiceDestroyed = false;
+let _voiceDeferred = false;
+let _pendingAudioRoutingRevision = null;
+
+function _ensureVoiceModule() {
+  if (_voiceDestroyed) return Promise.resolve(null);
+  if (_voiceModule) return Promise.resolve(_voiceModule);
+  if (!_voiceModulePromise) {
+    _voiceModulePromise = Promise.all([
+      loadLazyFeature('voiceInput', () => import('../features/voice-input')),
+      import('../features/voice/audio-capabilities'),
+    ]).then(([voiceMod, audioMod]) => {
+      if (_voiceDestroyed) return null;
+      _voiceModule = { voice: voiceMod, audio: audioMod };
+      if (_pendingAudioRoutingRevision !== null) {
+        const rev = _pendingAudioRoutingRevision;
+        _pendingAudioRoutingRevision = null;
+        void audioMod.audioCapabilities.routingAccepted(rev);
+      }
+      return _voiceModule;
+    }).catch((error) => {
+      _voiceModulePromise = null;
+      console.warn('[Voice] lazy load failed:', error);
+      return null;
+    });
+  }
+  return _voiceModulePromise;
+}
+
+runtimeScope.initVoiceInput = () => {
+  if (_voiceDestroyed) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+    _voiceDeferred = true;
+    return;
+  }
+  _voiceDeferred = false;
+  const run = () => {
+    if (_voiceDestroyed) return;
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _voiceDeferred = true;
+      return;
+    }
+    // Wait for initial bootstrap/model-routing settlement so applyRouting's
+    // _audioCapabilitiesRoutingAccepted(rev) coalesces into the single initial
+    // /api/v4/audio/capabilities read instead of triggering a second fetch.
+    const settleRouting = runtimeScope._initialModelRoutingPromise
+      || runtimeScope._workspaceBootstrapPromise
+      || Promise.resolve();
+    void Promise.resolve(settleRouting).catch(() => null).then(() => {
+      if (_voiceDestroyed) return null;
+      if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+        _voiceDeferred = true;
+        return null;
+      }
+      return _ensureVoiceModule();
+    }).then((bundle) => {
+      if (!_voiceDestroyed) bundle?.voice?.initVoiceInput?.();
+    });
+  };
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(run, { timeout: 2500 });
+  } else {
+    setTimeout(run, 600);
+  }
+};
+runtimeScope.flushDeferredVoice = () => {
+  if (_voiceDeferred && !_voiceDestroyed
+      && !(typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome())) {
+    runtimeScope.initVoiceInput();
+  }
+};
+runtimeScope.toggleVoiceInput = () => {
+  void _ensureVoiceModule().then((bundle) => {
+    if (_voiceDestroyed || !bundle) return;
+    bundle.voice.initVoiceInput();
+    bundle.voice.toggleVoiceInput();
+  });
+};
+runtimeScope._audioCapabilitiesRoutingAccepted = (revision) => {
+  if (_voiceModule) {
+    void _voiceModule.audio.audioCapabilities.routingAccepted(revision);
+    return;
+  }
+  _pendingAudioRoutingRevision = revision;
+};
+retainedCompositionLifecycle.add(() => {
+  _voiceDestroyed = true;
+  _voiceModule?.voice?.destroyVoiceInput?.();
+});
 /* ===== migrated source: project_state.js ===== */
 /* project_state.js — the project STATE subset (CORE bundle), split out of
  * project.js 2026-08-01 (Epic-E  sub-7).
@@ -9816,34 +7477,57 @@ retainedCompositionLifecycle.add(destroyVoiceInput);
  */
 
 function toggleAutoApply() {
-  autoApplyWrites = !autoApplyWrites;
+  const curTier = typeof runtimeScope.readWorkspacePermissionTier === 'function'
+    ? runtimeScope.readWorkspacePermissionTier(autoApplyWrites)
+    : (autoApplyWrites ? 'auto_edit' : 'supervised');
+  const nextTier = typeof runtimeScope.nextWorkspacePermissionTier === 'function'
+    ? runtimeScope.nextWorkspacePermissionTier(curTier)
+    : (autoApplyWrites ? 'supervised' : 'auto_edit');
+  if (typeof runtimeScope.writeWorkspacePermissionTier === 'function') {
+    runtimeScope.writeWorkspacePermissionTier(nextTier);
+  }
+  autoApplyWrites = typeof runtimeScope.permissionTierToAutoApply === 'function'
+    ? runtimeScope.permissionTierToAutoApply(nextTier)
+    : (nextTier !== 'supervised');
   _updateAutoApplyUI();
-  /* Per-conversation override (2026-08-21 policy: default Auto; Manual only
-   * when the user explicitly switches THIS conversation). Stamp the conv and
-   * persist through the standard conversation-settings seam (local capture +
-   * debounced
-   * server PATCH), so the choice survives reloads and conv switches. */
   const conv = getActiveConv();
   if (conv) {
     conv.autoApply = autoApplyWrites;
+    conv.permissionTier = nextTier;
     captureActiveConversationSettings();
   }
-  debugLog(
-    "Write mode: " +
-      (autoApplyWrites ? "Auto (no confirmation)" : "Manual (confirm each)"),
-    "success",
-  );
+  debugLog("Workspace permission mode: " + nextTier, "success");
 }
 
 function _updateAutoApplyUI() {
   const btn = document.getElementById("autoApplyToggle");
   if (!btn) return;
+  const tier = typeof runtimeScope.readWorkspacePermissionTier === 'function'
+    ? runtimeScope.readWorkspacePermissionTier(autoApplyWrites)
+    : (autoApplyWrites ? 'auto_edit' : 'supervised');
+  const isZh = (typeof _i18nLang === 'string' && _i18nLang === 'zh')
+    || document.documentElement.lang?.startsWith('zh');
   btn.classList.toggle("auto-mode", autoApplyWrites);
-  btn.querySelector(".autoapply-label").textContent = t(autoApplyWrites
-    ? 'conversationBar.auto' : 'conversationBar.manual');
-  btn.title = t(autoApplyWrites ? 'conversationBar.autoHint' : 'conversationBar.manualHint');
-  btn.setAttribute('aria-label', btn.title);
+  btn.dataset.permissionTier = tier;
+  const labelEl = btn.querySelector(".autoapply-label");
+  if (labelEl) {
+    if (tier === 'full_access') {
+      labelEl.textContent = isZh ? '完全自主' : 'Full Access';
+    } else if (tier === 'auto_edit') {
+      labelEl.textContent = isZh ? '自动写入' : 'Auto-Edit';
+    } else {
+      labelEl.textContent = isZh ? '人工审批' : 'Supervised';
+    }
+  }
+  const hint = tier === 'full_access'
+    ? (isZh ? '完全自主模式 — 自动应用修改并执行工作区命令（点击切换）' : 'Full Access — auto-apply edits & workspace commands (click to cycle)')
+    : tier === 'auto_edit'
+      ? (isZh ? '自动写入模式 — 自动应用文件编辑（点击切换）' : 'Auto-Edit — auto-apply file edits (click to cycle)')
+      : (isZh ? '人工审批模式 — 写入前需确认（点击切换）' : 'Supervised — require approval before writes (click to cycle)');
+  btn.title = hint;
+  btn.setAttribute('aria-label', hint);
   btn.setAttribute('aria-pressed', String(autoApplyWrites));
+  runtimeScope.syncTurnActionBar?.();
 }
 
 // Per-conversation project path helpers
@@ -9917,7 +7601,18 @@ function _hasProjectComposerDraft() {
 const _conversationProjectController = createConversationProjectController({
   activeId: () => activeConvId,
   exists: id => conversations.some(conv => conv && conv.id === id),
-  apply: data => { projectState = data; _updateProjectUI(); },
+  apply: data => {
+    if (projectState && typeof projectState === 'object'
+        && data && typeof data === 'object' && data !== projectState) {
+      for (const k of Object.keys(projectState)) {
+        if (!Object.prototype.hasOwnProperty.call(data, k)) delete projectState[k];
+      }
+      Object.assign(projectState, data);
+    } else {
+      projectState = data;
+    }
+    _updateProjectUI();
+  },
 });
 function _restoreConvProject(conv, eligible) {
   const restored = _conversationProjectController.restore(conv, eligible);
@@ -9937,7 +7632,7 @@ function _enrichConvProjectContext(conv, eligible) {
   if (!id || activeConvId !== id || !conversations.some(x => x && x.id === id)
       || (eligible && !eligible())) return;
   const primaryPath = typeof _getConvProjectPath === 'function' ? _getConvProjectPath(conv) : (conv.projectPath || '');
-  const extraPaths = typeof _getConvExtraProjectPaths === 'function' ? _getConvExtraProjectPaths(conv) : (conv.extraProjectPaths || []);
+  const extraPaths = conv.extraProjectPaths || [];
   const pathsKey = JSON.stringify([primaryPath, extraPaths]);
   const last = _enrichConvProjectContext._last;
   if (eligible && last && last.eligible === eligible && last.id === id && last.pathsKey === pathsKey) {
@@ -9951,10 +7646,22 @@ function _enrichConvProjectContext(conv, eligible) {
   Promise.resolve(Api.project.status(id))
     .then((data) => {
       if (!data || !stillCurrent()) return;
-      if (typeof runtimeScope.applyProjectGitState === 'function'
-          && (Object.prototype.hasOwnProperty.call(data, 'gitBranch')
-              || Object.prototype.hasOwnProperty.call(data, 'gitBranches'))) {
-        runtimeScope.applyProjectGitState(data);
+      const hasGit = Object.prototype.hasOwnProperty.call(data, 'gitBranch')
+        || Object.prototype.hasOwnProperty.call(data, 'gitBranches');
+      if (hasGit) {
+        if (projectState && typeof projectState === 'object') {
+          if (typeof data.gitBranch === 'string') projectState.gitBranch = data.gitBranch;
+          else if (Array.isArray(data.gitBranches) && data.gitBranches.length) {
+            projectState.gitBranch = data.gitBranches[0].branch || '';
+          } else if (Object.prototype.hasOwnProperty.call(data, 'gitBranch')) {
+            projectState.gitBranch = '';
+          }
+          if (Array.isArray(data.gitBranches)) projectState.gitBranches = data.gitBranches;
+        }
+        if (typeof runtimeScope.applyProjectGitState === 'function') {
+          runtimeScope.applyProjectGitState(data);
+        }
+        _updateProjectUI();
       }
     })
     .catch(() => { /* branch context is optional enrichment */ });
@@ -9964,15 +7671,114 @@ function _enrichConvProjectContext(conv, eligible) {
 let _projectBarFolders = [];
 
 let _projectContextView = null;
+let _projectContextHost = null;
+let _projectContextModule = null;
+let _projectContextPromise = null;
+let _projectContextTrigger = null;
+let _projectContextLatest = { roots: [], status: '' };
+let _projectContextSeq = 0;
+
+function _onProjectBarTriggerClick() {
+  if (!_projectContextView && !projectState?.active) {
+    runtimeScope.openProjectModal?.();
+  }
+}
+
+function _detachProjectBarTrigger() {
+  if (_projectContextTrigger) {
+    _projectContextTrigger.removeEventListener('click', _onProjectBarTriggerClick);
+    _projectContextTrigger = null;
+  }
+}
+
+function _syncProjectBarTrigger(bar) {
+  const trigger = (!_projectContextView && bar)
+    ? bar.querySelector('#projectBarFolders') : null;
+  if (trigger === _projectContextTrigger) return;
+  _detachProjectBarTrigger();
+  if (trigger) {
+    trigger.addEventListener('click', _onProjectBarTriggerClick);
+    _projectContextTrigger = trigger;
+  }
+}
+
+function _applyProjectContextView(bar) {
+  if (!bar) {
+    if (_projectContextView) {
+      _projectContextView.destroy();
+      _projectContextView = null;
+      _projectContextHost = null;
+    }
+    _detachProjectBarTrigger();
+    return;
+  }
+  if (_projectContextView && _projectContextHost !== bar) {
+    _projectContextView.destroy();
+    _projectContextView = null;
+    _projectContextHost = null;
+  }
+  if (_projectContextView) {
+    _projectContextView.update(_projectContextLatest);
+    return;
+  }
+  if (!projectState?.active) {
+    bar.dataset.active = 'false';
+    const auto = bar.querySelector('#autoApplyToggle');
+    if (auto instanceof HTMLElement) auto.hidden = true;
+    _syncProjectBarTrigger(bar);
+    return;
+  }
+  if (_projectContextModule) {
+    _detachProjectBarTrigger();
+    _projectContextHost = bar;
+    _projectContextView = _projectContextModule.createProjectContext({
+      bar, t,
+      manage: () => runtimeScope.openProjectModal(),
+      openPaper: () => { if (activeConvId) runtimeScope._paperPreviewOpen(activeConvId); },
+      clear: () => { void clearProject(); },
+      toggleReadOnly: index => { void toggleProjectBarReadOnly(index); },
+    });
+    _projectContextView.update(_projectContextLatest);
+    return;
+  }
+  _syncProjectBarTrigger(bar);
+  if (!_projectContextPromise) {
+    const loadSeq = _projectContextSeq;
+    _projectContextPromise = loadLazyFeature(
+      'projectContext', () => import('../features/conversation-bar/project-context'),
+    ).then((mod) => {
+      _projectContextModule = mod;
+      _projectContextPromise = null;
+      const currentBar = document.getElementById('projectBar');
+      if (loadSeq !== _projectContextSeq && !projectState?.active) {
+        _syncProjectBarTrigger(currentBar);
+        return mod;
+      }
+      _applyProjectContextView(currentBar);
+      return mod;
+    }).catch((error) => {
+      _projectContextPromise = null;
+      console.warn('[projectContext] lazy load failed:', error);
+    });
+  }
+}
 
 async function clearProject() {
   // Detach this conversation locally; do not clear another worker's registry.
   _saveConvProjectPath("");
-  projectState = {
+  const clearedProjectState = {
     active: false, path: "", fileCount: 0, dirCount: 0, totalSize: 0,
     languages: {}, scanning: false, scanProgress: "", scanDetail: "",
-    scannedAt: 0, extraRoots: [], readOnly: false,
+    scannedAt: 0, extraRoots: [], readOnly: false, gitBranch: "", gitBranches: [],
   };
+  if (projectState && typeof projectState === 'object') {
+    for (const k of Object.keys(projectState)) {
+      if (!Object.prototype.hasOwnProperty.call(clearedProjectState, k)) delete projectState[k];
+    }
+    Object.assign(projectState, clearedProjectState);
+  } else {
+    projectState = clearedProjectState;
+  }
   _updateProjectUI();
   const projectModalPresentation = runtimeScope.ProjectModalPresentation;
   if (projectModalPresentation
@@ -9987,7 +7793,7 @@ async function clearProject() {
 function _applyProjectData(data) {
   // Unscoped server/SSE status is enrichment only, not workspace authority.
   if (!projectStatusMatchesWorkspace(data, projectState)) return;
-  projectState = {
+  const nextProjectState = {
     ...projectState,
     active: true,
     path: data.path || projectState.path,
@@ -9999,7 +7805,25 @@ function _applyProjectData(data) {
     scanProgress: data.scanProgress || "",
     scanDetail: data.scanDetail || "",
     scannedAt: data.scannedAt ?? projectState.scannedAt,
+    gitBranch: Object.prototype.hasOwnProperty.call(data, 'gitBranch')
+      ? (typeof data.gitBranch === 'string'
+        ? data.gitBranch
+        : (Array.isArray(data.gitBranches) && data.gitBranches.length
+          ? (data.gitBranches[0].branch || '')
+          : ''))
+      : (projectState.gitBranch || ''),
+    gitBranches: Array.isArray(data.gitBranches)
+      ? data.gitBranches
+      : (Array.isArray(projectState.gitBranches) ? projectState.gitBranches : []),
   };
+  if (projectState && typeof projectState === 'object') {
+    for (const k of Object.keys(projectState)) {
+      if (!Object.prototype.hasOwnProperty.call(nextProjectState, k)) delete projectState[k];
+    }
+    Object.assign(projectState, nextProjectState);
+  } else {
+    projectState = nextProjectState;
+  }
   // Merge in extra roots — backend always sends extraRoots[] in get_state()
   if (Array.isArray(data.extraRoots)) {
     projectState.extraRoots = projectState.extraRoots.map((root, index) => ({
@@ -10044,16 +7868,6 @@ function _updateProjectUI() {
   const toggle = document.getElementById("projectToggle");
   badge?.classList.toggle('visible', !!projectState.active);
   toggle?.classList.toggle('active', !!projectState.active);
-  if (bar && !_projectContextView) {
-    _projectContextView = createProjectContext({
-      bar, t,
-      manage: () => runtimeScope.openProjectModal(),
-
-      openPaper: () => { if (activeConvId) runtimeScope._paperPreviewOpen(activeConvId); },
-      clear: () => { void clearProject(); },
-      toggleReadOnly: index => { void toggleProjectBarReadOnly(index); },
-    });
-  }
 
   // ── Render folder badges ──
   // BUG FIX: Build badge list directly from projectState instead of
@@ -10077,11 +7891,17 @@ function _updateProjectUI() {
   }
   _projectBarFolders = _barFolders;
   const dc = projectState.active && projectState.crossDC;
-  _projectContextView?.update({
+  const activeBranch = projectState.active
+    ? String(projectState.gitBranch || projectState.gitBranches?.[0]?.branch || '').trim()
+    : '';
+  _projectContextSeq += 1;
+  _projectContextLatest = {
     roots: _barFolders,
     status: dc && dc.latencyClass !== 'local'
       ? t('conversationBar.remoteStatus', { cluster: dc.cluster || '', latency: dc.latencyMs || '?' }) : '',
-  });
+    ...(activeBranch ? { branch: activeBranch } : {}),
+  };
+  _applyProjectContextView(bar);
   _updateAutoApplyUI();
 }
 
@@ -10234,86 +8054,116 @@ function _nativeRegenerateInputOptions(resolved, inputEdit) {
 }
 
 /* Recovery never creates a durable browser flag. A page reload leaves the
- * ordinary settled Stop/Continue/Regenerate controls as the only continuation. */
-const _explicitFallbackRecovery = createExplicitFallbackRecovery({
-  hydrate(conversationId) {
-    return runtimeScope.ConversationTurnStore.hydrateConversation({ id: conversationId });
+ * ordinary settled Stop/Continue/Regenerate controls as the only continuation.
+ * Demand-loaded on first 429 fallback click so startup pays zero bytes. */
+let _explicitFallbackRecoveryReal = null;
+let _explicitFallbackRecoveryLoading = null;
+function _ensureExplicitFallbackRecovery() {
+  if (_explicitFallbackRecoveryReal) return Promise.resolve(_explicitFallbackRecoveryReal);
+  if (!_explicitFallbackRecoveryLoading) {
+    _explicitFallbackRecoveryLoading = loadLazyFeature(
+      'explicitFallbackRecovery',
+      () => import('../conversation/application/explicit-fallback-recovery'),
+    ).then(({ createExplicitFallbackRecovery }) => {
+      if (_explicitFallbackRecoveryReal) return _explicitFallbackRecoveryReal;
+      _explicitFallbackRecoveryReal = createExplicitFallbackRecovery({
+        hydrate(conversationId) {
+          return runtimeScope.ConversationTurnStore.hydrateConversation({ id: conversationId });
+        },
+        subscribe(conversationId, changed) {
+          const store = runtimeScope.ConversationTurnStore.ensureRuntimeStore(conversationId);
+          return store.subscribe(changed);
+        },
+        readState(conversationId) {
+          return runtimeScope.ConversationTurnStore.readRuntimeState(conversationId);
+        },
+        async prepareTarget(offer, state, signal) {
+          const conv = (typeof conversations !== 'undefined'
+            ? conversations.find(item => item?.id === offer.conversationId) : null)
+            || { id: offer.conversationId };
+          const phase = state.livePhase;
+          const turn = state.turnsById[offer.turnId];
+          const active = state.activeAttemptPhase?.attemptId
+            ? state.activeAttemptPhase.attemptId === offer.attemptId
+            : turn?.currentAttemptId === offer.attemptId;
+          if (!active || !configuredFallbackPhaseOffer(
+              phase, turn, _registeredFallbackRoute(offer.conversationId))
+              || state.commandPending[offer.turnId]
+              || turn.projectionRevision !== offer.projectionRevision
+              || turn.currentAttemptId !== offer.attemptId
+              || turn.projection?.model && turn.projection.model !== offer.currentModel) {
+            throw new Error('The 429 wait or fallback route changed; no Attempt was stopped.');
+          }
+          const previous = _captureFallbackSelectionEffects();
+          try {
+            const row = _registeredModels.find(item => item.model_id === offer.model);
+            if (!row || selectModelRoute(row) !== true
+                || config.model !== offer.model) {
+              throw new Error('The configured fallback is not an available chat route.');
+            }
+            const resolved = await _buildConvConfig(conv);
+            /* The read resolved the fallback route explicitly selected above. Do
+             * not let its conv_settings write-back silently switch it later. */
+            if (signal.aborted) throw new DOMException('Recovery superseded', 'AbortError');
+            if (resolved.disableModelFallback === true) {
+              throw new Error('This execution disables model fallback.');
+            }
+            for (const key of ['autopilot', 'activeFlow', 'flowDefinition', 'flowBuiltin', 'flowId', '_projectDispatchAdmission']) {
+              if (resolved[key]) throw new Error('Explicit fallback is limited to ordinary main-lane chat.');
+            }
+            return { config: resolved };
+          } finally {
+            _restoreFallbackSelectionEffects(previous);
+          }
+        },
+        contextInputUpdate(turn, state) {
+          return _nativeResumeCtxOptions({ turn, state }, 'checkpoint_resume');
+        },
+        regenerateInputUpdate(turn, state) {
+          return _nativeRegenerateInputOptions({ turn, state });
+        },
+        abortAttempt(attemptId) {
+          return runtimeScope.ConversationTurnStore.abortAttempt(attemptId);
+        },
+        operateAttempt(command) {
+          return runtimeScope.ConversationTurnStore.operateConversation(
+            { id: command.conversationId }, command.turnId, command.operation, command.config, {
+              commandId: command.commandId,
+              ...(command.resumeAnchor ? { resumeAnchor: command.resumeAnchor } : {}),
+              ...(command.inputUpdate ? { inputUpdate: command.inputUpdate } : {}),
+              ...(command.expectedInputProjectionRevision !== undefined
+                ? { expectedInputProjectionRevision: command.expectedInputProjectionRevision } : {}),
+            },
+          );
+        },
+        hasAuthoritativeCommand(conversationId, commandId) {
+          return runtimeScope.ConversationTurnStore.hasAuthoritativeCommand(conversationId, commandId);
+        },
+        reportError(error) {
+          if (typeof showToast === 'function') {
+            showToast(error?.message || 'Explicit fallback recovery failed', 'error');
+          }
+        },
+        commandId: createTurnCommandId,
+      });
+      return _explicitFallbackRecoveryReal;
+    }).catch((error) => {
+      _explicitFallbackRecoveryLoading = null;
+      throw error;
+    });
+  }
+  return _explicitFallbackRecoveryLoading;
+}
+const _explicitFallbackRecovery = Object.freeze({
+  retryOffer() {
+    return _explicitFallbackRecoveryReal ? _explicitFallbackRecoveryReal.retryOffer() : null;
   },
-  subscribe(conversationId, changed) {
-    const store = runtimeScope.ConversationTurnStore.ensureRuntimeStore(conversationId);
-    return store.subscribe(changed);
+  use(offer) {
+    return _ensureExplicitFallbackRecovery().then((owner) => owner.use(offer));
   },
-  readState(conversationId) {
-    return runtimeScope.ConversationTurnStore.readRuntimeState(conversationId);
+  retry() {
+    return _explicitFallbackRecoveryReal ? _explicitFallbackRecoveryReal.retry() : Promise.resolve();
   },
-  async prepareTarget(offer, state, signal) {
-    const conv = (typeof conversations !== 'undefined'
-      ? conversations.find(item => item?.id === offer.conversationId) : null)
-      || { id: offer.conversationId };
-    const phase = state.livePhase;
-    const turn = state.turnsById[offer.turnId];
-    const active = state.activeAttemptPhase?.attemptId
-      ? state.activeAttemptPhase.attemptId === offer.attemptId
-      : turn?.currentAttemptId === offer.attemptId;
-    if (!active || !configuredFallbackPhaseOffer(
-        phase, turn, _registeredFallbackRoute(offer.conversationId))
-        || state.commandPending[offer.turnId]
-        || turn.projectionRevision !== offer.projectionRevision
-        || turn.currentAttemptId !== offer.attemptId
-        || turn.projection?.model && turn.projection.model !== offer.currentModel) {
-      throw new Error('The 429 wait or fallback route changed; no Attempt was stopped.');
-    }
-    const previous = _captureFallbackSelectionEffects();
-    try {
-      const row = _registeredModels.find(item => item.model_id === offer.model);
-      if (!row || selectModelRoute(row) !== true
-          || config.model !== offer.model) {
-        throw new Error('The configured fallback is not an available chat route.');
-      }
-      const resolved = await _buildConvConfig(conv);
-      /* The read resolved the fallback route explicitly selected above. Do
-       * not let its conv_settings write-back silently switch it later. */
-      if (signal.aborted) throw new DOMException('Recovery superseded', 'AbortError');
-      if (resolved.disableModelFallback === true) {
-        throw new Error('This execution disables model fallback.');
-      }
-      for (const key of ['autopilot', 'activeFlow', 'flowDefinition', 'flowBuiltin', 'flowId', '_projectDispatchAdmission']) {
-        if (resolved[key]) throw new Error('Explicit fallback is limited to ordinary main-lane chat.');
-      }
-      return { config: resolved };
-    } finally {
-      _restoreFallbackSelectionEffects(previous);
-    }
-  },
-  contextInputUpdate(turn, state) {
-    return _nativeResumeCtxOptions({ turn, state }, 'checkpoint_resume');
-  },
-  regenerateInputUpdate(turn, state) {
-    return _nativeRegenerateInputOptions({ turn, state });
-  },
-  abortAttempt(attemptId) {
-    return runtimeScope.ConversationTurnStore.abortAttempt(attemptId);
-  },
-  operateAttempt(command) {
-    return runtimeScope.ConversationTurnStore.operateConversation(
-      { id: command.conversationId }, command.turnId, command.operation, command.config, {
-        commandId: command.commandId,
-        ...(command.resumeAnchor ? { resumeAnchor: command.resumeAnchor } : {}),
-        ...(command.inputUpdate ? { inputUpdate: command.inputUpdate } : {}),
-        ...(command.expectedInputProjectionRevision !== undefined
-          ? { expectedInputProjectionRevision: command.expectedInputProjectionRevision } : {}),
-      },
-    );
-  },
-  hasAuthoritativeCommand(conversationId, commandId) {
-    return runtimeScope.ConversationTurnStore.hasAuthoritativeCommand(conversationId, commandId);
-  },
-  reportError(error) {
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Explicit fallback recovery failed', 'error');
-    }
-  },
-  commandId: createTurnCommandId,
 });
 
 /* Resume operations that reopen an interrupted attempt on the same lane.
@@ -10361,7 +8211,7 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
         conv, turnId, operation, cfg, current,
       );
     } catch (error) {
-      const refusal = laterTurnsRefusal(error);
+      const refusal = await laterTurnsRefusal(error);
       if (!refusal) throw error;
       if (refusal.closure.count === 0 && !retriedEmptyClosure) {
         /* The Turns the owner agreed to discard are already gone: nothing
@@ -10371,6 +8221,7 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
           ...current,
           commandId: laterTurnsDiscardCommandId(options.commandId, []),
           discardLaterTurnIds: undefined,
+          discardLaterTurnsReviewRevision: undefined,
         };
         continue;
       }
@@ -10380,10 +8231,22 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
       if (!acknowledged) return null;
       current = {
         ...current,
-        commandId: laterTurnsDiscardCommandId(options.commandId, acknowledged),
+        commandId: laterTurnsDiscardCommandId(options.commandId, acknowledged, refusal.reviewRevision),
         discardLaterTurnIds: acknowledged,
+        discardLaterTurnsReviewRevision: refusal.reviewRevision,
       };
     }
+  }
+}
+
+async function _recoverAfterTurnMutationError(conv, error, fallbackMessage) {
+  try {
+    await runtimeScope.ConversationTurnStore.hydrateConversation(conv);
+  } catch (hydrateError) {
+    console.warn('[ConversationTurnStore] recovery hydrate failed after mutation error:', hydrateError);
+  }
+  if (typeof showToast === 'function') {
+    showToast(error?.message || fallbackMessage, 'error');
   }
 }
 
@@ -10410,11 +8273,7 @@ async function _operateNativeTurn(conv, turnId, operation, inputEdit) {
     );
     return response !== null;
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || `${operation} failed`, 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, `${operation} failed`);
     return false;
   }
 }
@@ -10435,7 +8294,7 @@ async function _resumeInterruptedConversationById(conversationId) {
     console.warn('[PendingResume] hydrate failed for', conversationId, error);
     return false;
   }
-  const pick = pickPendingResumeTurn(
+  const pick = await pickPendingResumeTurn(
     runtimeScope.ConversationTurnRead?.ordered?.(conv) || [],
   );
   if (!pick) return false;
@@ -10492,11 +8351,7 @@ async function _commitNativeTurnEdit(conv, turnId, projection, content) {
     );
     return true;
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Edit failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Edit failed');
     return false;
   }
 }
@@ -10587,14 +8442,18 @@ function _blobToBase64(blob) {
  * itself bumps. Writing it back verbatim would leave a turn image that can
  * never load again and that the model cannot see. Re-home those bytes as an
  * uploaded image so the edited projection references a durable URL. */
-async function _durableEditedImages(images) {
+async function _durableEditedImages(images, resend) {
   return Promise.all((images || []).map(async (image) => {
-    if (!_isLazyTurnImagePreview(image)) return image;
+    if (!_isLazyTurnImagePreview(image)) {
+      return resend ? _ensureOwnedImageAttachment(image) : image;
+    }
     const response = await Api.images.readTurnImage(image.preview);
     if (!response?.ok) throw new Error(`Image reload failed (${response.status})`);
     const blob = await response.blob();
     const mediaType = blob.type || image.mediaType || 'image/png';
-    const uploaded = await Api.images.upload({ base64: await _blobToBase64(blob), mediaType });
+    const base64 = await _blobToBase64(blob);
+    if (resend) return _ensureOwnedImageAttachment({ base64, mediaType });
+    const uploaded = await Api.images.upload({ base64, mediaType });
     if (!uploaded?.url) throw new Error('Image upload failed');
     return { ...image, mediaType, url: uploaded.url, preview: uploaded.url };
   }));
@@ -10612,7 +8471,7 @@ async function _editNativeTurn(conv, turnId) {
       || projection.pdfTexts?.length || projection.attachments?.length,
   );
   if (typeof openTurnInlineEditor === 'function') {
-    const session = openTurnInlineEditor({
+    const session = await openTurnInlineEditor({
       conversationId: conv.id,
       turnId,
       text: currentText,
@@ -10651,7 +8510,7 @@ async function _editNativeTurn(conv, turnId) {
       async onSubmit({ text, resend, images: editedImages }) {
         let images;
         try {
-          images = editedImages && await _durableEditedImages(editedImages);
+          images = editedImages && await _durableEditedImages(editedImages, resend);
         } catch (error) {
           if (typeof showToast === 'function') {
             showToast(error?.message || 'Edit failed', 'error');
@@ -10711,11 +8570,7 @@ async function _deleteNativeTurn(conv, turnId) {
   try {
     await runtimeScope.ConversationTurnStore.deleteConversationTurns(conv, turnIds);
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Delete failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Delete failed');
   }
 }
 
@@ -10815,6 +8670,9 @@ async function _createNativeBranchFromSelection(
 ) {
   if (!conv || !parentTurnId || !title?.trim()
       || typeof runtimeScope.ConversationTurnStore === 'undefined') return false;
+  const { createSelectionBranch } = await loadLazyFeature(
+    'selectionBranch', () => import('../selection-branch'),
+  );
   return createSelectionBranch({
     create: () => runtimeScope.ConversationTurnStore.createBranchLane(
       conv, parentTurnId, {
@@ -10936,9 +8794,15 @@ async function sendBranchMessage(text, images) {
     replyQuotes = getPendingReplyQuotes() || [];
     if (replyQuotes.length) clearReplyQuote();
   }
+  const rawImages = Array.isArray(images) ? images : [];
+  let normalizedImages = rawImages;
+  if (rawImages.length && typeof _ensureOwnedImageAttachment === 'function') {
+    normalizedImages = await Promise.all(rawImages.map((image) =>
+      _ensureOwnedImageAttachment(image)));
+  }
   const payload = {
     text: String(text || ''),
-    images: images || [],
+    images: normalizedImages,
     ...(replyQuotes.length ? { replyQuotes } : {}),
   };
   try {
@@ -10960,11 +8824,7 @@ async function sendBranchMessage(text, images) {
       },
     );
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* best-effort recovery */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Branch send failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Branch send failed');
   }
 }
 
@@ -10998,8 +8858,7 @@ async function _deleteNativeBranch(conv, parentTurnId, laneId) {
       conv, parentTurnId, laneId,
     );
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); } catch (_e) { /* best effort */ }
-    if (typeof showToast === 'function') showToast('Branch delete failed', 'error');
+    await _recoverAfterTurnMutationError(conv, error, 'Branch delete failed');
   }
 }
 
@@ -11048,13 +8907,13 @@ async function _removeNativeQueueItem(conv, queueId) {
   }
 }
 
-async function _mutateNativeTurnFiles(conv, turnId, operation) {
+async function _mutateNativeTurnFiles(conv, turnId, operation, resumeRequest) {
   const service = runtimeScope.ConversationTurnStore;
   if (!conv || !turnId || !service?.mutateConversationFileChanges) return;
   const current = service.ensureRuntimeStore(conv.id)
     .getState().turnsById[turnId];
   const count = current?.projection?.fileChanges?.count || 0;
-  if (operation === 'undo' && typeof showConfirm === 'function') {
+  if (operation === 'undo' && !resumeRequest && typeof showConfirm === 'function') {
     const confirmed = await showConfirm(
       typeof t === 'function'
         ? t('project.undoTurnConfirm', { count })
@@ -11065,7 +8924,7 @@ async function _mutateNativeTurnFiles(conv, turnId, operation) {
   }
   try {
     const response = await service.mutateConversationFileChanges(
-      conv, turnId, operation,
+      conv, turnId, operation, resumeRequest,
     );
     const effect = response?.effect || {};
     if (typeof showToast === 'function') {
@@ -11092,7 +8951,7 @@ async function _mutateNativeTurnFiles(conv, turnId, operation) {
   }
 }
 
-const _nativeTurnRenderers = createClassicConversationRenderers({
+const _nativeTurnRenderers = createLazyClassicConversationRenderers({
 
   configuredFallbackTarget: _registeredFallbackRoute,
   explicitFallbackRetry(conversationId, turnId) {
@@ -11168,6 +9027,13 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       : null;
   },
   renderToolBlockHtml(block, turn) {
+    /* A settled turn can never receive a human-guidance answer again — the
+     * backend pending-request map is process-local and the blocked handler
+     * either finalized the round itself (user Stop) or died with the process
+     * (server restart, which leaves the persisted round at awaiting_human
+     * forever). The renderer downgrades those leftovers to an expired,
+     * non-interactive card off this flag. */
+    const turnSettled = !(turn.status === 'pending' || turn.status === 'running');
     const sourceRound = block.round || {
       attemptId: block.source?.attemptId,
       taskId: block.source?.taskId,
@@ -11179,15 +9045,8 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       toolArgs: block.input,
       toolContent: block.result?.content,
       result: block.result,
-      status: block.result?.status,
+      status: block.result?.status ?? (!turnSettled ? 'searching' : undefined),
     };
-    /* A settled turn can never receive a human-guidance answer again — the
-     * backend pending-request map is process-local and the blocked handler
-     * either finalized the round itself (user Stop) or died with the process
-     * (server restart, which leaves the persisted round at awaiting_human
-     * forever). The renderer downgrades those leftovers to an expired,
-     * non-interactive card off this flag. */
-    const turnSettled = !(turn.status === 'pending' || turn.status === 'running');
     /* A settled turn that died inside ask_human keeps the persisted question
      * round at awaiting_human forever. When its settlement offers the
      * answer_guidance resume option for THIS question, the expired card
@@ -11266,9 +9125,15 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
      * back through the positional compatibility message array: that would
      * make an otherwise keyed render depend on array order and a second
      * projection snapshot. */
+    const conv = typeof getConvById === 'function'
+      ? getConvById(turn.source.conversationId) : null;
+    const _verification = typeof summarizeTurnVerification === 'function'
+      ? summarizeTurnVerification(turn) : null;
     const finishProjection = {
       ...turn.source.projection,
       _conversationId: turn.source.conversationId,
+      _conversationModel: conv?.model || conv?.settings?.model || '',
+      _conversationProviderId: conv?.provider_id || conv?.settings?.preferredProviderId || '',
       ...(turn.taskId ? { _taskId: turn.taskId } : {}),
       _turnStatus: turn.status,
       _turnSettlement: turn.source.settlement || {},
@@ -11277,12 +9142,24 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       _turnUpdatedAt: Number(turn.source.updatedAt) || 0,
       _commandPending: turn.commandPending || null,
       waitingOn: turn.source.projection.waitingOn,
+      ...(_verification ? { _verification } : {}),
     };
     if (turn.metadata.fallbackInTimeline) {
       delete finishProjection.fallbackModel;
       delete finishProjection.fallbackFrom;
       delete finishProjection.fallbackReason;
       delete finishProjection.fallbackKind;
+    } else if (!finishProjection.fallbackModel && turn.metadata.fallback?.model) {
+      finishProjection.fallbackModel = turn.metadata.fallback.model;
+      if (turn.metadata.fallback.from) {
+        finishProjection.fallbackFrom = turn.metadata.fallback.from;
+      }
+      if (turn.metadata.fallback.reason) {
+        finishProjection.fallbackReason = turn.metadata.fallback.reason;
+      }
+      if (turn.metadata.fallback.kind) {
+        finishProjection.fallbackKind = turn.metadata.fallback.kind;
+      }
     }
     const html = renderFinishInfo(finishProjection, turn.turnId);
     if (!html) return '';
@@ -11291,21 +9168,7 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
     const finish = holder.firstElementChild;
     return finish?.classList.contains('message-finish') ? finish.innerHTML : html;
   },
-  renderContextProvenanceHtml,
-  contextProvenanceFacts,
-  renderProvenanceBlockHtml(block) {
-    const value = block.value || {};
-    const passive = { ...value };
-    const awaiting = !value.mcpLoginHint?.phase || value.mcpLoginHint.phase === 'awaiting_approval';
-    if (awaiting) delete passive.mcpLoginHint;
-    if (Array.isArray(passive.preferencesLearned)) {
-      passive.preferencesLearned = passive.preferencesLearned.filter(item => !item.pending);
-      if (!passive.preferencesLearned.length) delete passive.preferencesLearned;
-    }
-    return (awaiting ? renderMcpLoginHintHtml(value.mcpLoginHint) : '')
-      + renderTurnProvenanceHtml(passive)
-      + renderPreferenceLearnedHtml(value.preferencesLearned);
-  },
+  loadProvenancePorts: _loadTurnProvenancePorts,
   resolveMediaUrl(url) {
     return typeof apiUrl === 'function' && String(url || '').startsWith('/')
       ? apiUrl(url) : String(url || '');
@@ -11343,7 +9206,11 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       .catch(() => null);
   },
   async resumeGoalRun(runId) {
-    const { createOrchestrationTaskRequestClient } = await import('../features/orchestration/task-request');
+    const [{ createOrchestrationTaskRequestClient }, { installOrchestrationApiClient, resolveOrchestrationApiClient }] = await Promise.all([
+      import('../features/orchestration/task-request'),
+      import('../features/orchestration/api-client'),
+    ]);
+    installOrchestrationApiClient(Api);
     const result = await createOrchestrationTaskRequestClient({
       api: resolveOrchestrationApiClient(Api),
     }).resume(runId);
@@ -11351,27 +9218,43 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       runId: String(result.runId || ''), error: String(result.error || '') };
   },
   roleLabel(turn) {
+    const translate = (key, fallback) => {
+      const translated = typeof t === 'function' ? t(key) : '';
+      return translated && translated !== key ? translated : fallback;
+    };
     const initiator = turn?.metadata?.origin?.initiator;
     const originLabels = {
-      autopilot: ['initiator.autopilot', 'Autopilot'],
-      proactive: ['initiator.proactive', 'Proactive Agent'],
+      autopilot: ['initiator.autopilot', 'Autonomous'],
+      proactive: ['initiator.proactive', 'Scheduled check'],
       timer: ['initiator.timer', 'Timer'],
-      brain: ['initiator.brain', 'Project Brain'],
-      peer: ['peer.senderLabel', 'Peer'],
+      brain: ['initiator.brain', 'Lead dispatch'],
+      peer: ['peer.senderLabel', 'Coordination'],
       operator: ['peer.operatorLabel', 'Operator'],
       swarm: ['initiator.swarm', 'Auto-continued'],
     };
     if (originLabels[initiator]) {
       const [key, fallback] = originLabels[initiator];
-      const translated = typeof t === 'function' ? t(key) : '';
-      return translated && translated !== key ? translated : fallback;
+      return translate(key, fallback);
     }
     if (turn.actor === 'human') {
-      return typeof t === 'function' ? t('role.you') : 'You';
+      return translate('role.you', 'You');
+    }
+    if (turn.actor === 'virtual_user') {
+      return translate('initiator.leadSchedule', 'System sync');
+    }
+    if (turn.actor === 'assistant') {
+      const convId = turn?.source?.conversationId || '';
+      const coordRole = typeof runtimeScope !== 'undefined'
+        ? runtimeScope.coordinatorRoleForConversation?.(convId) : null;
+      if (coordRole === 'router') return translate('world.role.router', 'Global Router');
+      if (coordRole === 'watchdog') return translate('world.role.watchdog', 'Watchdog');
+      if (coordRole === 'lead' || convId.startsWith('coordinator-')) {
+        return translate('coordinator.roleLead', 'Project Lead');
+      }
+      return 'Agent';
     }
     return {
-      assistant: 'Agent', planner: 'Planner', critic: 'Critic',
-      virtual_user: 'Autopilot',
+      planner: 'Planner', critic: 'Critic',
     }[turn.actor] || turn.actor;
   },
   actionLabel(action, turn, actionView) {
@@ -11410,7 +9293,10 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
   },
 });
 
-const _planDecisionBar = createPlanDecisionBar({
+let _planDecisionBarImpl = null;
+let _planDecisionBarPromise = null;
+let _planDecisionActiveConvId = null;
+const _planDecisionBarOptions = {
   translate(key) {
     return typeof t === 'function' ? t(key) : '';
   },
@@ -11468,24 +9354,114 @@ const _planDecisionBar = createPlanDecisionBar({
       );
     }
   },
-});
+};
+const _planDecisionBar = {
+  activateConversation(conversationId) {
+    _planDecisionActiveConvId = conversationId || null;
+    _planDecisionBarImpl?.activateConversation(_planDecisionActiveConvId);
+  },
+  render(node, conversationId, decision) {
+    if (_planDecisionBarImpl) {
+      _planDecisionBarImpl.render(node, conversationId, decision);
+      return;
+    }
+    if (!_planDecisionBarPromise) {
+      _planDecisionBarPromise = loadLazyFeature(
+        'planDecisionBar', () => import('../conversation/ui/plan-decision-bar'),
+      ).then(({ createPlanDecisionBar }) => {
+        _planDecisionBarImpl = createPlanDecisionBar(_planDecisionBarOptions);
+        _planDecisionBarImpl.activateConversation(_planDecisionActiveConvId);
+        return _planDecisionBarImpl;
+      }).catch((error) => {
+        _planDecisionBarPromise = null;
+        throw error;
+      });
+    }
+    void _planDecisionBarPromise.then((bar) => {
+      if (node.isConnected) bar.render(node, conversationId, decision);
+    }).catch(() => {});
+  },
+};
 
-runtimeScope.PaperPreviewPresentation = createPaperPreviewChanges({
-  changed(changes) {
-    const entry = runtimeScope._paperPreviewReceipts;
-    if (typeof entry === 'function') void Promise.resolve(entry(changes)).catch((error) => {
-      console.warn('[PaperPreview] feature unavailable:', error);
+let _paperPreviewChangesImpl = null;
+let _paperPreviewChangesPromise = null;
+function _ensurePaperPreviewChanges() {
+  if (_paperPreviewChangesImpl) return Promise.resolve(_paperPreviewChangesImpl);
+  if (!_paperPreviewChangesPromise) {
+    _paperPreviewChangesPromise = loadLazyFeature(
+      'paperPreviewChanges', () => import('../features/paper/preview-changes'),
+    ).then(({ createPaperPreviewChanges }) => {
+      _paperPreviewChangesImpl = createPaperPreviewChanges({
+        changed(changes) {
+          const entry = runtimeScope._paperPreviewReceipts;
+          if (typeof entry === 'function') void Promise.resolve(entry(changes)).catch((error) => {
+            console.warn('[PaperPreview] feature unavailable:', error);
+          });
+        },
+        discover(conversationId, hint) {
+          runtimeScope._paperPreviewDiscover(conversationId, hint);
+        },
+        activated(conversationId) {
+          const entry = featureRegistry._paperPreviewActivate;
+          if (typeof entry === 'function') entry(conversationId);
+          const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
+          if (conv?.paperDocument) runtimeScope._paperPreviewDiscover(conversationId);
+        },
+      });
+      return _paperPreviewChangesImpl;
+    }).catch((error) => {
+      _paperPreviewChangesPromise = null;
+      throw error;
     });
-  },
-  discover(conversationId, hint) {
-    runtimeScope._paperPreviewDiscover(conversationId, hint);
-  },
-  activated(conversationId) {
-    const entry = featureRegistry._paperPreviewActivate;
-    if (typeof entry === 'function') entry(conversationId);
-
+  }
+  return _paperPreviewChangesPromise;
+}
+function _stateHasPaperPreviewSignal(conversationId, state) {
+  const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
+  if (conv?.paperDocument || typeof featureRegistry._paperPreviewActivate === 'function') return true;
+  const turns = state?.turnsById ? Object.values(state.turnsById) : [];
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const proj = turns[i]?.projection;
+    if (!proj) continue;
+    const files = proj.fileChanges?.files || proj.modifiedFileList;
+    if (Array.isArray(files)) {
+      for (const f of files) {
+        if (f?.source === 'overleaf' || (typeof f?.path === 'string' && /\.(?:tex|ltx|bib|cls|sty|bst)$/i.test(f.path))) {
+          return true;
+        }
+      }
+    }
+    const rounds = proj.toolRounds;
+    if (Array.isArray(rounds)) {
+      for (const r of rounds) {
+        const tn = typeof r?.toolName === 'string' ? r.toolName : '';
+        if (tn.startsWith('mcp__overleaf__') || tn.startsWith('paper_')) return true;
+      }
+    }
+  }
+  return false;
+}
+runtimeScope.PaperPreviewPresentation = Object.freeze({
+  activateConversation(conversationId) {
+    if (_paperPreviewChangesImpl) {
+      _paperPreviewChangesImpl.activateConversation(conversationId);
+      return;
+    }
+    if (!conversationId) return;
     const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
-    if (conv?.paperDocument) runtimeScope._paperPreviewDiscover(conversationId);
+    if (!conv?.paperDocument && typeof featureRegistry._paperPreviewActivate !== 'function') return;
+    void _ensurePaperPreviewChanges().then((impl) => impl.activateConversation(conversationId)).catch(() => {});
+  },
+  observe(conversationId, state, update) {
+    if (_paperPreviewChangesImpl) {
+      _paperPreviewChangesImpl.observe(conversationId, state, update);
+      return;
+    }
+    if (!_stateHasPaperPreviewSignal(conversationId, state)) return;
+    void _ensurePaperPreviewChanges().then((impl) => {
+      impl.activateConversation(activeConvId === conversationId ? conversationId : null);
+      impl.observe(conversationId, state, update);
+    }).catch(() => {});
   },
 });
 
@@ -11495,30 +9471,102 @@ runtimeScope.PlanDecisionPresentation = Object.freeze({
   },
 });
 
-const _automationTimeClient = createAutomationManagementClient();
-// Temporary retained bridge: remove with the shell migration; the typed owner
-// holds the only dialog lifetime and borrows existing conversation lifecycle.
-const _turnReviewPresentation = createTurnReviewPresentation({
-  activeConversationId: () => typeof getActiveConv === 'function' ? getActiveConv()?.id || null : null,
-  load: (convId, turnId, signal) => Api.conversations.turnReview(convId, turnId, signal),
-  save: (convId, turnId, command, signal) => Api.conversations.saveTurnReview(convId, turnId, command, signal),
-  facts: (convId, signal) => Api.conversations.workingFacts(convId, signal),
-  outputs: async (convId, signal) => {
-    const value = await Api.artifacts.forConv(convId, signal);
-    if (!Array.isArray(value?.artifacts)) throw new Error(t('turnReview.outputsError'));
-    return value.artifacts.map(item => ({ id: String(item.id), title: String(item.title || '') }));
+let _automationTimeClient = null;
+function _loadAutomationTimeClient() {
+  if (_automationTimeClient) return Promise.resolve(_automationTimeClient);
+  return import('../api/automations').then(({ createAutomationManagementClient }) => {
+    if (!_automationTimeClient) _automationTimeClient = createAutomationManagementClient();
+    return _automationTimeClient;
+  });
+}
+
+// Demand-loaded turn review dialog: startup pays zero bytes until opened.
+let _turnReviewReal = null;
+let _turnReviewLoading = null;
+let _turnReviewActiveConvId = null;
+function _ensureTurnReviewPresentation() {
+  if (_turnReviewReal) return Promise.resolve(_turnReviewReal);
+  if (!_turnReviewLoading) {
+    _turnReviewLoading = loadLazyFeature(
+      'turnReview',
+      () => import('../features/turn-review/presentation'),
+    ).then(({ createTurnReviewPresentation }) => {
+      if (_turnReviewReal) return _turnReviewReal;
+      _turnReviewReal = createTurnReviewPresentation({
+        activeConversationId: () => typeof getActiveConv === 'function' ? getActiveConv()?.id || null : null,
+        load: (convId, turnId, signal) => Api.conversations.turnReview(convId, turnId, signal),
+        save: (convId, turnId, command, signal) => Api.conversations.saveTurnReview(convId, turnId, command, signal),
+        facts: (convId, signal) => Api.conversations.workingFacts(convId, signal),
+        outputs: async (convId, signal) => {
+          const value = await Api.artifacts.forConv(convId, signal);
+          if (!Array.isArray(value?.artifacts)) throw new Error(t('turnReview.outputsError'));
+          return value.artifacts.map(item => ({ id: String(item.id), title: String(item.title || '') }));
+        },
+        openOutput: id => window.open(Api.artifacts.viewUrl(id), '_blank', 'noopener'),
+        text: (key, fallback) => { const value = t(key); return value && value !== key ? value : fallback; },
+        reportError: message => { if (typeof showToast === 'function') showToast(message, 'error'); },
+      });
+      if (_turnReviewActiveConvId) _turnReviewReal.activate(_turnReviewActiveConvId);
+      return _turnReviewReal;
+    }).catch((error) => {
+      _turnReviewLoading = null;
+      throw error;
+    });
+  }
+  return _turnReviewLoading;
+}
+const _turnReviewPresentation = Object.freeze({
+  open(convId, turnId) {
+    return _ensureTurnReviewPresentation().then((owner) => owner.open(convId, turnId));
   },
-  openOutput: id => window.open(Api.artifacts.viewUrl(id), '_blank', 'noopener'),
-  text: (key, fallback) => { const value = t(key); return value && value !== key ? value : fallback; },
-  reportError: message => { if (typeof showToast === 'function') showToast(message, 'error'); },
+  activate(convId) {
+    _turnReviewActiveConvId = convId || null;
+    _turnReviewReal?.activate(convId);
+  },
+  observe(convId, turnsById) {
+    _turnReviewReal?.observe(convId, turnsById);
+  },
+  disposeConversation(convId) {
+    _turnReviewReal?.disposeConversation(convId);
+  },
+  destroy() {
+    _turnReviewReal?.destroy();
+    _turnReviewReal = null;
+  },
 });
 if (typeof retainedCompositionLifecycle !== 'undefined') {
   retainedCompositionLifecycle.add(() => _turnReviewPresentation.destroy());
 }
 
-const _conversationSurfaceController = createConversationSurfaceController({
+let _postCommitReadFrame = 0;
+function _schedulePostCommitReadPhase() {
+  if (typeof requestAnimationFrame !== 'function') {
+    runtimeScope.renderBackgroundAgents?.();
+    _updateScrollToBottomBtn();
+    runtimeScope.scheduleRailTracks?.();
+    return;
+  }
+  if (_postCommitReadFrame) return;
+  _postCommitReadFrame = requestAnimationFrame(() => {
+    _postCommitReadFrame = 0;
+    runtimeScope.renderBackgroundAgents?.();
+    _updateScrollToBottomBtn();
+    runtimeScope.scheduleRailTracks?.();
+    runtimeScope.cleanupDetachedWaitBlocks?.();
+  });
+}
+
+const _conversationSurfaceRenderers = {
+  ..._nativeTurnRenderers,
+  renderPlanDecision(node, decision, context) {
+    _planDecisionBar.activateConversation(context.conversationId);
+    _planDecisionBar.render(node, context.conversationId, decision);
+  },
+};
+
+const _conversationSurfaceController = createConversationSurfaceControllerCore({
   loadTaskTimePresentations(conversationId, attemptId, signal) {
-    return _automationTimeClient.presentations(conversationId, attemptId, { signal });
+    return _loadAutomationTimeClient().then((client) => client.presentations(conversationId, attemptId, { signal }));
   },
   taskTimePresentationError(error) {
     debugLog(`[automation-time] ${error?.message || error}`);
@@ -11530,13 +9578,7 @@ const _conversationSurfaceController = createConversationSurfaceController({
     return document.getElementById('chatInner');
   },
   schedule: createAnimationFrameScheduler(globalThis).schedule,
-  nativeRenderers: {
-    ..._nativeTurnRenderers,
-    renderPlanDecision(node, decision, context) {
-      _planDecisionBar.activateConversation(context.conversationId);
-      _planDecisionBar.render(node, context.conversationId, decision);
-    },
-  },
+  nativeRenderers: _conversationSurfaceRenderers,
   requestInspectorEnabled() {
     return Boolean(
       typeof _featureFlags !== 'undefined' && _featureFlags?.debug_mode,
@@ -11550,28 +9592,44 @@ const _conversationSurfaceController = createConversationSurfaceController({
    * appears. The signature makes the fill visible to that compare. Cache
    * misses return null and simply rejoin the already-queued batch — no extra
    * requests. */
-  costSignatureSnapshot(state) {
-    const signatures = new Map();
-    if (typeof calcCostCny !== 'function') return signatures;
-    const turnsById = state?.turnsById || {};
-    for (const turnId of entityRecordKeys(turnsById)) {
-      const turn = turnsById[turnId];
-      if (!turn || turn.actor !== 'assistant') continue;
-      if (!['completed', 'interrupted', 'truncated', 'failed']
-          .includes(turn.status)) continue;
-      const projection = turn.projection || {};
-      if (projection.cost || !projection.usage) continue;
-      const cost = calcCostCny(
-        projection.usage,
-        projection.model || '',
-        projection.providerId || projection.provider_id || '',
-      );
-      if (cost && cost.costCny > 0) {
-        signatures.set(turnId, String(cost.costCny));
+  costSignatureSnapshot: (() => {
+    const SETTLED = new Set(['completed', 'interrupted', 'truncated', 'failed']);
+    const unpriced = new WeakMap();
+    const priced = new WeakMap();
+    return function costSignatureSnapshot(state) {
+      const signatures = new Map();
+      const turnsById = typeof calcCostCny === 'function' ? state?.turnsById : null;
+      if (!turnsById) return signatures;
+      let list = unpriced.get(turnsById);
+      if (!list) {
+        list = entityRecordKeys(turnsById).flatMap((id) => {
+          const turn = turnsById[id];
+          return turn && turn.actor === 'assistant' && SETTLED.has(turn.status)
+            && turn.projection && !turn.projection.cost && turn.projection.usage ? [[id, turn]] : [];
+        });
+        if (isPublishedEntityRecord(turnsById)) unpriced.set(turnsById, list);
       }
-    }
-    return signatures;
-  },
+      const conv = typeof getConvById === 'function'
+        ? getConvById(state?.conversationId || (typeof activeConvId !== 'undefined' ? activeConvId : null))
+        : null;
+      const fallbackModel = conv?.model || conv?.settings?.model || '';
+      const fallbackProvider = conv?.provider_id || conv?.settings?.preferredProviderId || '';
+      for (const [id, turn] of list) {
+        let value = priced.get(turn);
+        if (value === undefined) {
+          const p = turn.projection;
+          const cost = calcCostCny(
+            p.usage,
+            p.model || fallbackModel,
+            p.providerId || p.provider_id || fallbackProvider,
+          );
+          if (cost && cost.costCny > 0) priced.set(turn, value = String(cost.costCny));
+        }
+        if (value !== undefined) signatures.set(id, value);
+      }
+      return signatures;
+    };
+  })(),
   getScrollViewport() {
     return document.getElementById('chatContainer');
   },
@@ -11625,6 +9683,10 @@ const _conversationSurfaceController = createConversationSurfaceController({
       void _removeNativeQueueItem(conv, intent.queueId);
       return;
     }
+    if (intent.type === 'clear-pending-queue') {
+      void runtimeScope.clearPendingQueue?.(conv.id);
+      return;
+    }
     if (intent.type === 'open-project-brain') {
         if (typeof runtimeScope.openProjectBrain === 'function') {
           runtimeScope.openProjectBrain();
@@ -11672,6 +9734,46 @@ const _conversationSurfaceController = createConversationSurfaceController({
       return;
     }
     if (!intent.turnId) return;
+    if (intent.type === 'open-diff-drawer') {
+      runtimeScope.openDiffReviewDrawer?.({ turnId: intent.turnId });
+      return;
+    }
+    if (intent.type === 'verify-turn-edits') {
+      const targetTurn = _nativeTurnState(conv, intent.turnId)?.turn
+        || runtimeScope.ConversationTransientTurns?.get?.(conv.id, intent.turnId);
+      const fileSet = new Set();
+      const rawFiles = Array.isArray(targetTurn?.projection?.fileChanges?.files)
+        ? targetTurn.projection.fileChanges.files
+        : [];
+      for (const item of rawFiles) {
+        if (item && typeof item.path === 'string' && item.path.trim()) {
+          fileSet.add(item.path.trim());
+        }
+      }
+      const files = Array.from(fileSet);
+      const prompt = files.length > 0
+        ? (typeof t === 'function'
+            ? t('verification.verifyPromptFiles', { files: files.join(', ') })
+            : `Run the narrowest relevant build/test verification for the edited files (${files.join(', ')}) and report the exact command and exit output.`)
+        : (typeof t === 'function'
+            ? t('verification.verifyPrompt')
+            : 'Run the narrowest relevant build/test verification for the recent edits and report the exact command and exit output.');
+      prefillWorkUnitComposer(document, prompt, () => {
+        if (typeof updateSendButton === 'function') updateSendButton();
+      });
+      return;
+    }
+    if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {
+      if (intent.fileChangesRequest) {
+        void _mutateNativeTurnFiles(
+          conv,
+          intent.turnId,
+          intent.type === 'resume-file-undo' ? 'undo' : 'redo',
+          intent.fileChangesRequest,
+        );
+      }
+      return;
+    }
     if (intent.type === 'undo-turn-files' || intent.type === 'redo-turn-files') {
       void _mutateNativeTurnFiles(
         conv,
@@ -11731,14 +9833,16 @@ const _conversationSurfaceController = createConversationSurfaceController({
       const mediaAttachment = projection.attachments?.find(
         (item) => item?.attachmentId === intent.operation,
       );
-      const isImage = /^image\//i.test(String(mediaAttachment?.mimeType || ''));
+      const isImage = mediaAttachment?.kind === 'image'
+        || /^image\//i.test(String(mediaAttachment?.mimeType || ''));
       const source = safeAttachmentUrl(mediaAttachment?.sourceUrl, isImage);
       if (source && isImage && typeof openImagePreview === 'function') openImagePreview(source);
       else if (source && typeof openVideoUrl === 'function') openVideoUrl(source);
     }
     else if (intent.type === 'open-video' && Number.isInteger(attachmentIndex)) {
+      const videoEntry = projection.videos?.[attachmentIndex];
       const source = safeAttachmentUrl(
-        projection.videos?.[attachmentIndex]?.video_url, false,
+        videoEntry?.sourceUrl || videoEntry?.video_url, false,
       );
       if (source && typeof openVideoUrl === 'function') openVideoUrl(source);
     }
@@ -11849,7 +9953,6 @@ const _conversationSurfaceController = createConversationSurfaceController({
     if (conversationReview.viewed(conv.id,
       runtimeScope.ConversationTurnRead.ordered(conv),
       mountedTurnIds)) renderConversationList();
-    runtimeScope.renderBackgroundAgents?.();
     /* A cold selection commits its empty state before the snapshot lands.
      * Its served model is still unknown there, so the notice the selection
      * held keeps the composer still until a commit with Turns replaces it. */
@@ -11867,22 +9970,33 @@ const _conversationSurfaceController = createConversationSurfaceController({
       conv.id, state,
       mountedTurnIds,
     );
-    /* Running and terminal revisions reconcile into the same data-turn-id
-     * node; this adapter never creates an alternate message identity. */
-    _updateScrollToBottomBtn();
+    /* Defer layout-reading post-commit work (scroll-to-bottom button,
+     * background agent dock mount, and context-rail track geometry) into a
+     * single coalesced rAF read phase so DOM writes never trigger synchronous
+     * forced reflow inside the same commit task. */
+    _schedulePostCommitReadPhase();
     if (typeof buildTurnNav === 'function') buildTurnNav(conv);
     if (typeof _cvRefreshContextGauge === 'function') _cvRefreshContextGauge();
     if (typeof reconcileTurnInlineEditors === 'function') {
       reconcileTurnInlineEditors();
     }
+    runtimeScope.syncConversationDock?.();
   },
-});
+}, (container, options) => createConversationSurfaceEngine(
+  container,
+  options,
+  createConversationSurfaceDesignCore(options, _conversationSurfaceRenderers),
+));
 
 const _conversationTransientTurnOverlay = createTransientTurnOverlay();
 
 runtimeScope.ConversationSurfacePresentation = Object.freeze({
   activateConversation(conversationId) {
     _turnReviewPresentation.activate(conversationId || null);
+    // A new draft replaces #chatInner with the welcome shell without a
+    // conversation render. Release the old Surface now so its rail-track
+    // latch (and observers) never remain on the reused chat hosts.
+    if (!conversationId) _conversationSurfaceController.clearActive();
   },
   isMounted(conversationId) {
     return _conversationSurfaceController.isMounted(conversationId);
@@ -11921,14 +10035,42 @@ function _conversationReadState(conversationOrId) {
  * the classic card answers in the open conversation; a card outside it (the studio person panel) first
  * opens that conversation so the quoted chat reply leaves through the same composer and send pipeline. */
 function _guidanceAnswerPorts(conversationId, turnId, replyInChat, options = {}) {
-  return createAuthenticatedChoiceInteractionPorts({
-    conversationId, turnId,
-    commandId: createTurnCommandId,
-    text: (key, fallback) => { const value = typeof t === 'function' ? t(key) : ''; return value && value !== key ? value : fallback; },
-    replyInChat,
-    displayTranslation: (request) => _guidanceDisplayTranslation(request),
-    deferDisplayTranslation: Boolean(options.deferDisplayTranslation),
-  });
+  const commandId = createTurnCommandId;
+  const text = (key, fallback) => {
+    const value = typeof t === 'function' ? t(key) : '';
+    return value && value !== key ? value : fallback;
+  };
+  const deferDisplayTranslation = Boolean(options.deferDisplayTranslation);
+  let portsPromise = null;
+  const ensurePorts = () => {
+    if (!portsPromise) {
+      portsPromise = loadLazyFeature(
+        'choiceInteraction', () => import('../conversation/application/choice-interaction'),
+      ).then(({ createAuthenticatedChoiceInteractionPorts }) => createAuthenticatedChoiceInteractionPorts({
+        conversationId, turnId, commandId, text, replyInChat,
+        displayTranslation: (request) => _guidanceDisplayTranslation(request),
+        deferDisplayTranslation,
+      })).catch((error) => {
+        portsPromise = null;
+        throw error;
+      });
+    }
+    return portsPromise;
+  };
+  return {
+    commandId,
+    text,
+    async load(interactionId, signal) {
+      return (await ensurePorts()).load(interactionId, signal);
+    },
+    async display(interactionId, signal) {
+      const ports = await ensurePorts();
+      return ports.display ? ports.display(interactionId, signal) : null;
+    },
+    async submit(interactionId, response, submitCommandId, signal) {
+      return (await ensurePorts()).submit(interactionId, response, submitCommandId, signal);
+    },
+  };
 }
 runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanceAnswerPorts(
   conversationId, turnId, async (request) => {
@@ -11941,6 +10083,11 @@ runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanc
  * overlay uses, cached in its presentation store); null leaves them as written. */
 const _GUIDANCE_TRANSLATION_SEPARATOR = '\n‖‖‖\n';
 async function _guidanceDisplayTranslation({ conversationId, guidanceId, question, options, descriptions }) {
+  if (typeof document !== 'undefined'
+      && document.body?.dataset?.workspace === 'world'
+      && (!document.body?.dataset?.conversationDock || document.body?.dataset?.conversationDock === 'closed')) {
+    return null;
+  }
   const conv = conversations.find(item => item?.id === conversationId);
   if (!conv || !convAutoTranslate(conv)) return null;
   const project = (state) => state?.translatedQuestion ? {
@@ -11995,9 +10142,30 @@ runtimeScope.ConversationTurnRead = Object.freeze({
   },
 });
 
-const _backgroundActivityEvidenceChanged = createBackgroundActivityEvidenceObserver();
+const _backgroundActivityEvidenceChanged = (state, update) => (
+  runtimeScope._backgroundActivityEvidenceChangedImpl
+    ? runtimeScope._backgroundActivityEvidenceChangedImpl(state, update)
+    : false
+);
+let _lastSurfaceComp = null;
+function _bridgeComposedUpdate(conv, state, transientState, presentationState, repaint) {
+  const prev = _lastSurfaceComp;
+  const ids = runtimeScope.ConversationSwarmPresentation?.overlaidTurnIds?.(presentationState) || [];
+  _lastSurfaceComp = conv?.id ? { convId: conv.id, state, presentationState, plain: transientState === state, ids } : null;
+  const u = repaint?.update;
+  if (!u || presentationState === state || !prev || prev.convId !== conv?.id || u.previousState !== prev.state
+      || !u.changes || u.changes.reset || transientState !== state || !prev.plain || ids.length !== prev.ids.length) {
+    return repaint || {};
+  }
+  const dirty = new Set(u.changes.turnIds);
+  const prevSet = new Set(prev.ids);
+  if (!ids.every((id) => prevSet.has(id) && (dirty.has(id) || presentationState.turnsById[id] === prev.presentationState.turnsById[id]))) {
+    return repaint || {};
+  }
+  return { ...repaint, update: { ...u, previousState: prev.presentationState } };
+}
 function _renderConversationSurfaceState(conv, state, repaint) {
-  _pageCrashJournal.noteContext();
+  _debugBootBridge.noteContext?.();
 
   // The reducer receipt (store-driven renders only) lets both observers skip
   // Turns a transition did not write.
@@ -12012,10 +10180,13 @@ function _renderConversationSurfaceState(conv, state, repaint) {
   const presentationState = runtimeScope.ConversationSwarmPresentation?.compose?.(
     conv, state, transientState,
   ) || transientState;
+  const effectiveRepaint = _bridgeComposedUpdate(
+    conv, state, transientState, presentationState, repaint,
+  );
   return _conversationSurfaceController.render(
     conv,
     presentationState,
-    repaint || {},
+    effectiveRepaint,
   );
 }
 
@@ -12070,8 +10241,11 @@ runtimeScope.renderAuthoritativeConversationSurface = function (conversationId, 
 runtimeScope.requestAuthoritativeConversationRender = function (
   conversationId, repaint,
 ) {
+  const skipHydrate = repaint?.hydrate === false;
+  const surfaceRepaint = skipHydrate ? { ...repaint } : (repaint || {});
+  if (skipHydrate) delete surfaceRepaint.hydrate;
   if (runtimeScope.renderAuthoritativeConversationSurface(
-    conversationId, repaint || {},
+    conversationId, surfaceRepaint,
   )) return true;
   const service = runtimeScope.ConversationTurnStore;
   const conv = service?.findConversation?.(conversationId)
@@ -12081,8 +10255,8 @@ runtimeScope.requestAuthoritativeConversationRender = function (
   const store = service.ensureRuntimeStore(conversationId);
   const state = store?.getState?.();
   const rendered = state
-    ? _renderConversationSurfaceState(conv, state, repaint || {}) : false;
-  if (store?._snapshotLoaded || conv._localOnly) return Boolean(rendered);
+    ? _renderConversationSurfaceState(conv, state, surfaceRepaint) : false;
+  if (skipHydrate || store?._snapshotLoaded || conv._localOnly) return Boolean(rendered);
   if (!service.hydrateConversation) return Boolean(rendered);
   Promise.resolve(service.hydrateConversation(conv)).catch((error) => {
     console.warn(
@@ -12095,17 +10269,66 @@ runtimeScope.requestAuthoritativeConversationRender = function (
 
 (function installConversationTurnStore(global) {
   'use strict';
+  const _mountedTurnNodeById = new Map();
+  let _mountedTurnCacheConvId = '';
+  function _findMountedTurnNode(conversationId, turnId) {
+    if (activeConvId !== conversationId) return null;
+    const chatInner = document.getElementById('chatInner');
+    if (!chatInner) return null;
+    if (_mountedTurnCacheConvId !== conversationId) {
+      _mountedTurnNodeById.clear();
+      _mountedTurnCacheConvId = conversationId;
+    }
+    const cached = _mountedTurnNodeById.get(turnId);
+    if (cached && cached.isConnected
+        && cached.getAttribute('data-turn-id') === turnId
+        && chatInner.contains(cached)) {
+      return cached;
+    }
+    const found = chatInner.querySelector(`[data-turn-id="${CSS.escape(turnId)}"]`) || null;
+    if (found) _mountedTurnNodeById.set(turnId, found);
+    else _mountedTurnNodeById.delete(turnId);
+    return found;
+  }
   runtimeScope.ConversationTurnStore = createConversationTurnRuntime({
     api: conversationSyncApi,
     streamClientId: requiredApiTransport.pageRequestId(),
 
-    snapshotViewport() {
-      const pane = document.getElementById('chatContainer');
-      return {
-        width: pane?.clientWidth || window.innerWidth,
-        height: pane?.clientHeight || window.innerHeight,
+    snapshotViewport: (() => {
+      let cachedWidth = 0;
+      let cachedHeight = 0;
+      let observedPane = null;
+      let resizeObserver = null;
+      const ensureObserved = (pane) => {
+        if (!pane || pane === observedPane) return;
+        observedPane = pane;
+        if (typeof ResizeObserver === 'function') {
+          if (!resizeObserver) {
+            resizeObserver = new ResizeObserver((entries) => {
+              const box = entries?.[0]?.contentRect;
+              if (box) {
+                cachedWidth = box.width > 0 ? Math.round(box.width) : 0;
+                cachedHeight = box.height > 0 ? Math.round(box.height) : 0;
+              }
+            });
+            if (typeof retainedCompositionLifecycle !== 'undefined') {
+              retainedCompositionLifecycle.add(() => { resizeObserver?.disconnect(); resizeObserver = null; observedPane = null; });
+            }
+          } else {
+            resizeObserver.disconnect();
+          }
+          resizeObserver.observe(pane);
+        }
       };
-    },
+      return function snapshotViewport() {
+        const pane = document.getElementById('chatContainer');
+        ensureObserved(pane);
+        return {
+          width: cachedWidth || window.innerWidth,
+          height: cachedHeight || window.innerHeight,
+        };
+      };
+    })(),
     findConversation(conversationId) {
       if (typeof conversations === 'undefined' || !Array.isArray(conversations)) return null;
       return conversations.find(item => item?.id === conversationId) || null;
@@ -12150,6 +10373,7 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     applySettings(conv, settings, projection) {
       const previousPaper = JSON.stringify(conv.paperDocument || null);
       if (typeof _applySettingsToConv === 'function') _applySettingsToConv(conv, settings, projection);
+      if (activeConvId === conv.id) desktopControl.paint();
       if (activeConvId === conv.id && previousPaper !== JSON.stringify(conv.paperDocument || null)) {
         runtimeScope._paperPreviewDiscover(conv.id);
       }
@@ -12169,14 +10393,11 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     },
     getTurnMountToken: (() => {
       const tracker = createTurnMountTracker({
-        root: typeof document === 'undefined' ? undefined : document,
+        root: typeof document === 'undefined'
+          ? undefined
+          : (document.getElementById('chatContainer') || document),
         observer: typeof MutationObserver === 'function' ? MutationObserver : undefined,
-        findTurn(conversationId, turnId) {
-          return activeConvId === conversationId
-            ? document.getElementById('chatInner')?.querySelector(
-              `[data-turn-id="${CSS.escape(turnId)}"]`,
-            ) || null : null;
-        },
+        findTurn: _findMountedTurnNode,
       });
       if (typeof retainedCompositionLifecycle !== 'undefined') {
         retainedCompositionLifecycle.add(() => tracker.destroy());
@@ -12184,13 +10405,25 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       return tracker.getToken;
     })(),
     isTurnMounted(conversationId, turnId) {
-      const node = activeConvId === conversationId && document.getElementById('chatInner')?.querySelector(
-        `[data-turn-id="${CSS.escape(turnId)}"]`,
-      );
-      // The office keeps the chat column mounted but hidden: a hidden turn has no paint opportunity.
-      return Boolean(node) && node.checkVisibility?.() !== false;
+      const node = _findMountedTurnNode(conversationId, turnId);
+      if (!node || !node.isConnected || node.hidden) return false;
+      // O(1) visibility check matching 01-workspace-dock.css / 38-devices-pill.css
+      // without invoking node.checkVisibility() (which forces synchronous Blink style recalc).
+      const body = document.body;
+      const ws = body?.dataset?.workspace;
+      if ((ws === 'world' && body?.dataset?.conversationDock !== 'chat')
+          || ws === 'devices'
+          || (!ws && document.documentElement?.dataset?.landing === 'world')) {
+        return false;
+      }
+      return !node.closest('[hidden]');
     },
     disposeRenderedState(conversationId) {
+      if (_mountedTurnCacheConvId === conversationId) {
+        _mountedTurnNodeById.clear();
+        _mountedTurnCacheConvId = '';
+      }
+      if (_lastSurfaceComp?.convId === conversationId) _lastSurfaceComp = null;
       _turnReviewPresentation.disposeConversation(conversationId);
       const modelNotice = document.getElementById('composerModelNotice');
       if (modelNotice?.dataset.conversationId === conversationId) {
@@ -12212,6 +10445,10 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       if (typeof showToast === 'function') showToast('停止请求未确认，请重试', 'warning');
     },
     buildNavigation(conv) {
+      // When a Surface paint is already pending, afterConversationCommit will
+      // update the scroll-to-bottom button and turn nav immediately after the
+      // DOM commits — avoiding a duplicate pre-rAF synchronous layout read.
+      if (conv?.id && !_conversationSurfaceController.ownsConversation(conv.id)) return;
       _updateScrollToBottomBtn();
       if (typeof buildTurnNav === 'function') buildTurnNav(conv);
     },
@@ -12229,11 +10466,16 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       console.warn('[ConversationSync] snapshot recovery failed for turn',
                    turnId, error?.message || error);
     },
-    onHealth(conversationId) {
-      if (typeof renderConversationList === 'function') renderConversationList();
+    onHealth(conversationId, health) {
+      if (typeof requestConversationListRender === 'function') requestConversationListRender();
       if (conversationId === activeConvId) {
+        const state = health?.state;
+        const passiveHealth = state === 'recovering' || state === 'offline' || state === 'connecting';
         runtimeScope.requestAuthoritativeConversationRender?.(
-          conversationId, { force: false, forceScroll: false },
+          conversationId,
+          passiveHealth
+            ? { force: false, forceScroll: false, hydrate: false }
+            : { force: false, forceScroll: false },
         );
       }
     },
@@ -12278,6 +10520,46 @@ function _conversationLoadFailureText(error) {
     ? `${withDetail}\nRequest ID: ${requestId}` : withDetail;
 }
 
+// A stale last-active id (deleted conversation, owner switch, cleared server
+// state) is normal boot input, not a user-visible failure. Only the explicit
+// navigation path may toast a missing conversation.
+function _conversationNotFound(error) {
+  const status = Number(
+    (error && (error.status || (error.problem && error.problem.status))) || 0,
+  );
+  return status === 404
+    || /conversation not found/i.test(String((error && error.message) || ''));
+}
+
+function _forgetRestoredConversation(id) {
+  conversations = conversations.filter(conversation => conversation.id !== id);
+  try { ConvCache.remove(id); } catch (_) { /* cache is best-effort */ }
+  try {
+    if (sessionStorage.getItem('tofu_activeConvId') === id) {
+      sessionStorage.removeItem('tofu_activeConvId');
+    }
+  } catch (_) { /* storage disabled */ }
+  try {
+    if (localStorage.getItem('tofu_lastActiveConvId') === id) {
+      localStorage.removeItem('tofu_lastActiveConvId');
+    }
+  } catch (_) { /* storage disabled */ }
+  renderConversationList();
+}
+
+function _recoverRestoredConversation(id) {
+  // The user may have chosen another conversation while the exact fetch was
+  // in flight; never yank them back to the boot fallback.
+  if (activeConvId && activeConvId !== id) return;
+  _forgetRestoredConversation(id);
+  if (activeConvId === id) activeConvId = null;
+  if (!activeConvId && conversations.length > 0) {
+    loadConversation(conversations[0].id, { restore: true });
+    return;
+  }
+  if (!activeConvId && typeof newChat === 'function') newChat();
+}
+
 // Fence authoritative link resolution against subsequent navigation (including drafts).
 const _projectConversationNavigation = createProjectConversationNavigation();
 
@@ -12300,7 +10582,7 @@ function newChat() {
     prevConv.imageGenEnabled = !!imageGenEnabled;
     prevConv.imageGenMode = !!imageGenMode;
     if (imageGenMode) {
-      prevConv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+      prevConv.imageGenModel = _igSelectedModel || '';
       prevConv.imageGenProviderId = _igSelectedProviderId || '';
       prevConv.imageGenCount = _igSelectedCount || 1;
       prevConv.imageGenAspect = _igSelectedAspect || '1:1';
@@ -12317,7 +10599,7 @@ function newChat() {
   composerTranslationStatus.refresh();
   renderComposerModelNotice(document.getElementById('composerModelNotice'), null);
   runtimeScope.updateBackgroundActivity?.({ refresh: false });
-  sessionStorage.removeItem('tofu_activeConvId');
+  try { sessionStorage.removeItem('tofu_activeConvId'); } catch (_) {}
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id,
   );
@@ -12325,6 +10607,7 @@ function newChat() {
   runtimeScope.PaperPreviewPresentation?.activateConversation(null);
   runtimeScope.Artifacts?.refreshConversationFiles?.();
   runtimeScope.activateTurnCtxConversation?.(null);
+  if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.refresh?.('');
   /* Show folder context in topbar when creating a new chat from folder view */
   const selectedFolderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : null;
   // New draft identity owns confirmed folder defaults once, even with text.
@@ -12340,25 +10623,21 @@ function newChat() {
   const topbarEl = document.getElementById("topbarTitle");
   const _newChatLabel = _conversationDisplayTitle(
     'New Chat', t('chat.newConversation'));
-  topbarEl.removeAttribute('data-i18n');
-  topbarEl.removeAttribute('data-i18n-once');
-  topbarEl.textContent = _newChatLabel;
+  if (topbarEl) {
+    topbarEl.removeAttribute('data-i18n');
+    topbarEl.removeAttribute('data-i18n-once');
+    topbarEl.textContent = _newChatLabel;
+  }
   renderConversationList();
   runtimeScope.DebugPresentationState?.clear();
-  /* The same first-class install CTA as the static shell markup. The devices store hides it once a browser
-     client is connected, including after this welcome screen is rebuilt by a new chat. */
-  const _welcomeBrowserInstallHtml = () =>
-    `<div class="welcome-browser-install" id="welcomeBrowserInstall">` +
-      `<div class="welcome-browser-install__copy">` +
-        `<strong data-i18n="welcome.installBrowserTitle">${escapeHtml(t('welcome.installBrowserTitle'))}</strong>` +
-        `<span data-i18n="welcome.installBrowserBody">${escapeHtml(t('welcome.installBrowserBody'))}</span>` +
-      `</div>` +
-      `<button type="button" class="ui-btn ui-btn--primary welcome-browser-install__action" data-i18n="welcome.installBrowserAction" data-tofu-action="openBrowserExtensionModal()">${escapeHtml(t('welcome.installBrowserAction'))}</button>` +
-    `</div>`;
-  /* Welcome screen: show folder indicator when new chat will be assigned to a folder */
-  document.getElementById("chatInner").innerHTML =
-    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div><div id="welcomeStudioLaunchpadHost"></div>${_welcomeBrowserInstallHtml()}</div>`;
-  runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
+  const chatInnerEl = document.getElementById("chatInner");
+  if (chatInnerEl) {
+    chatInnerEl.innerHTML =
+      `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2></div>`;
+  }
+  if (!(typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome())) {
+    runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
+  }
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
   renderPendingQueueUI(null);
@@ -12368,19 +10647,26 @@ function newChat() {
   // Project-Brain surfaces re-resolve through the local _updateProjectUI funnel.
   if (typeof runtimeScope.updateContextBar === 'function') runtimeScope.updateContextBar();
 }
-function loadConversation(id) {
+function loadConversation(id, options = {}) {
+  const restore = options && options.restore === true;
 
   // Delete this bridge with retained navigation; the typed owner resolves links
   // outside the loaded catalog without bypassing TurnStore transcript hydration.
   const missing = _projectConversationNavigation.resolveMissing(id, {
     contains: (key) => conversations.some((conversation) => conversation.id === key),
-    fetch: (key) => Api.conversations.get(key, { onError: 'throw' }),
+    fetch: (key) => Api.conversations.get(key, { query: { window: 1 }, onError: 'throw' }),
     merge: (row) => {
       _globalConvPageBoundary ||= _oldestGlobalConvBoundary(conversations);
       mergeConversationCatalogRows([row]);
     },
     navigate: loadConversation,
-    error: (error) => { if (typeof showToast === 'function') showToast(_conversationLoadFailureText(error), 'error'); },
+    error: (error) => {
+      if (restore && _conversationNotFound(error)) {
+        _recoverRestoredConversation(id);
+        return;
+      }
+      if (typeof showToast === 'function') showToast(_conversationLoadFailureText(error), 'error');
+    },
   });
   if (missing) return missing;
   let projectRestoreEligible = _conversationProjectController.begin();
@@ -12413,9 +10699,10 @@ function loadConversation(id) {
       imageGenMode: !!imageGenMode,
       humanGuidanceEnabled: !!humanGuidanceEnabled,
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
+      toolProfile: typeof getConversationToolProfile === 'function' ? getConversationToolProfile() : 'full',
     };
     if (imageGenMode) {
-      outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+      outgoingSettings.imageGenModel = _igSelectedModel || '';
       outgoingSettings.imageGenProviderId = _igSelectedProviderId || '';
       outgoingSettings.imageGenCount = _igSelectedCount || 1;
       outgoingSettings.imageGenAspect = _igSelectedAspect || '1:1';
@@ -12449,7 +10736,7 @@ function loadConversation(id) {
     _restoreCapturedComposerDraft(draft);
   }
   runtimeScope.updateBackgroundActivity?.({ refresh: false });
-  sessionStorage.setItem('tofu_activeConvId', id);
+  try { sessionStorage.setItem('tofu_activeConvId', id); } catch (_) {}
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id, id,
   );
@@ -12457,6 +10744,7 @@ function loadConversation(id) {
   runtimeScope.PaperPreviewPresentation?.activateConversation(id);
   runtimeScope.Artifacts?.refreshConversationFiles?.();
   runtimeScope.activateTurnCtxConversation?.(id);
+  if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.refresh?.(id);
   /* If loading a conv that doesn't belong to the active folder view, exit it */
   if (typeof getActiveFolderId === 'function' && getActiveFolderId()) {
     const _loadedConv = conversations.find(c => c.id === id);
@@ -12474,8 +10762,11 @@ function loadConversation(id) {
    * visit identity; a cold hydration restore reuses it. */
   projectRestoreEligible = _conversationProjectController.begin();
   _restoreConvProject(c, projectRestoreEligible);
-  document.getElementById("topbarTitle").textContent =
-    _conversationDisplayTitle(c.title, t('chat.newConversation'));
+  const topbarTitleEl = document.getElementById("topbarTitle");
+  if (topbarTitleEl) {
+    topbarTitleEl.textContent =
+      _conversationDisplayTitle(c.title, t('chat.newConversation'));
+  }
   /* PERF: Use fast-path O(1) active-class swap instead of O(N) full sidebar rebuild.
    * Full renderConversationList() is only needed when the conv isn't in the DOM yet
    * (e.g. newly created conversation). The fast path just moves the CSS .active class
@@ -12509,6 +10800,10 @@ function loadConversation(id) {
         }
         _resumePendingTranslations(id);
       } catch (error) {
+        if (restore && _conversationNotFound(error)) {
+          _recoverRestoredConversation(id);
+          return;
+        }
         c._turnSnapshotRequired = true;
         // The Surface's recovery banner reads the same typed failure so the
         // owner sees the server's own reason, not a generic spinner.
@@ -13018,6 +11313,7 @@ function _buildToolbarOverrides() {
     activeFlow: activeFlow || '',
     chatMode: (typeof chatMode !== 'undefined' ? chatMode : 'chat'),
     planMode: (typeof planMode !== 'undefined' ? !!planMode : false),
+    toolProfile: typeof getConversationToolProfile === 'function' ? getConversationToolProfile() : 'full',
     autoTranslate: !!autoTranslate,
     // OUTPUT-side translate target: the UI language the reply is rendered into
     // (model → human). The backend maps this code to a language name and
@@ -13038,6 +11334,7 @@ function _buildToolbarOverrides() {
     responses: Object.assign({}, config.responses || {}),
     compaction: Object.assign({}, config.compaction || {}),
     serverModel,
+    serverProvider: typeof serverProvider !== 'undefined' ? serverProvider : '',
   };
 }
 
@@ -13069,7 +11366,10 @@ function _buildConvConfigInputs(conv) {
   return {
     conv_settings: convSettings,
     overrides,
-    server_defaults: { serverModel },
+    server_defaults: {
+      serverModel,
+      serverProvider: typeof serverProvider !== 'undefined' ? serverProvider : '',
+    },
     is_active: isActive,
   };
 }
@@ -13428,7 +11728,21 @@ function _sendAbortError() {
   }
 }
 
-async function sendMessage() {
+function _resolveBusySendMode(convId, opts) {
+  if (typeof runtimeScope.resolveBusyDeliveryForSend === 'function') {
+    return runtimeScope.resolveBusyDeliveryForSend({
+      isCoordinator: Boolean(runtimeScope.isCoordinatorConversation?.(convId)),
+      explicitOverride: opts?.deliveryModeOverride ?? null,
+      invertDefault: Boolean(opts?.invertBusyDelivery),
+    });
+  }
+  if (runtimeScope.isCoordinatorConversation?.(convId)) {
+    return opts?.invertBusyDelivery ? 'queue' : 'steer';
+  }
+  return opts?.invertBusyDelivery ? 'steer' : 'queue';
+}
+
+async function sendMessage(sendOpts) {
   if (isBootSendBlocked()) {
     showToast(t('boot.sendPaused'), 'info');
     return;
@@ -13471,6 +11785,10 @@ async function sendMessage() {
       return;
     }
   }
+  if (typeof desktopControl !== 'undefined' && desktopControl.blocksSend(activeConvId)) {
+    showToast(t('toolbar.desktopPending'), 'info');
+    return;
+  }
   const selectionAtSend = activeConvId;
   const lane = String(selectionAtSend || _NEW_CONVERSATION_SUBMISSION_LANE);
   const pending = _composerSubmissionGate.isPending(lane);
@@ -13490,7 +11808,7 @@ async function sendMessage() {
   try {
     await _composerSubmissionGate.run(lane, async () => {
       if (activeConvId !== selectionAtSend) return false;
-      return Boolean(await _submitComposerDraft());
+      return Boolean(await _submitComposerDraft(sendOpts));
     });
   } catch (error) {
     // Preparation is before the optimistic-draft transaction. Its failures
@@ -13504,18 +11822,18 @@ async function sendMessage() {
   }
 }
 
-async function _submitComposerDraft() {
+async function _submitComposerDraft(sendOpts) {
   const selectionBeforePreparation = activeConvId;
   const input = document.getElementById('userInput');
   if (!input) return;
   const initialText = input.value.trim();
-  if (!initialText && pendingImages.length === 0 && pendingPdfTexts.length === 0
-      && pendingVideos.length === 0) {
+  const hasPendingIntent = Boolean(runtimeScope.peekPendingComposerIntent?.());
+  if (!initialText && !hasPendingIntent && pendingImages.length === 0
+      && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
     return;
   }
 
-  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean)
-    || (typeof _pendingLogClean !== 'undefined' ? _pendingLogClean : null);
+  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean) || null;
   if (pendingLogClean) {
     const cleanup = pendingLogClean;
     const descriptions = cleanup.ops.map((operation) => operation.desc).join('、');
@@ -13537,8 +11855,6 @@ async function _submitComposerDraft() {
     }
     if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.hideLogCleanBanner === 'function') {
       runtimeScope.hideLogCleanBanner();
-    } else if (typeof hideLogCleanBanner === 'function') {
-      hideLogCleanBanner();
     }
   }
 
@@ -13559,8 +11875,8 @@ async function _submitComposerDraft() {
   }
   if (activeConvId !== selectionBeforePreparation) return;
   const finalText = input.value.trim();
-  if (!finalText && pendingImages.length === 0 && pendingPdfTexts.length === 0
-      && pendingVideos.length === 0) {
+  if (!finalText && !hasPendingIntent && pendingImages.length === 0
+      && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
     return;
   }
 
@@ -13605,7 +11921,7 @@ async function _submitComposerDraft() {
     // The minted conversation now owns this submission; a slow ACK must not
     // block sending from the next empty new-chat composer.
     _composerSubmissionGate.rekey(_NEW_CONVERSATION_SUBMISSION_LANE, conv.id);
-    sessionStorage.setItem('tofu_activeConvId', conv.id);
+    try { sessionStorage.setItem('tofu_activeConvId', conv.id); } catch (_) {}
     captureActiveConversationSettings();
     renderConversationList();
   }
@@ -13633,7 +11949,7 @@ async function _submitComposerDraft() {
   };
   let injectMode;
   if (runtimeScope.ConversationTurnRead?.activeMainAttemptId?.(conv)) {
-    injectMode = await _promptInjectMode(convId);
+    injectMode = _resolveBusySendMode(convId, sendOpts);
     if (injectMode === 'cancel') return false;
   }
   draft.commandId = _composerCommandId(draft);
@@ -13660,11 +11976,15 @@ async function _submitComposerDraft() {
   const readyLegacyVideos = draft.videos.filter(
     (video) => video && !video.attachmentId && !video._status,
   );
+  const capturedTurnIntent = typeof runtimeScope.consumePendingComposerIntent === 'function'
+    ? runtimeScope.consumePendingComposerIntent() : null;
+  const visibleText = finalText || capturedTurnIntent?.displayLabel || '';
   const msgPayload = {
-    text: finalText,
+    text: visibleText,
     images: [...draft.images],
     timestamp: Date.now(),
     _msgId: draft.commandId,
+    ...(capturedTurnIntent ? { turnIntent: capturedTurnIntent } : {}),
   };
   const mediaAttachments = [
     ...referencedDocuments.map((documentAttachment) =>
@@ -13690,7 +12010,7 @@ async function _submitComposerDraft() {
 
   const draftProjection = {
     role: 'user',
-    content: finalText,
+    content: visibleText,
     images: msgPayload.images,
     timestamp: msgPayload.timestamp,
     _msgId: msgPayload._msgId,
@@ -13836,8 +12156,14 @@ async function _submitComposerDraft() {
     }
     let acknowledgement;
     let selectedInjectMode = injectMode;
+    let ownedImagePayload;
     for (let submissionAttempt = 0; submissionAttempt < 2; submissionAttempt += 1) {
       try {
+        if (!ownedImagePayload && draft.images.length) {
+          const images = await Promise.all(draft.images.map((image) =>
+            _ensureOwnedImageAttachment(image, sendStart.signal)));
+          ownedImagePayload = { ...msgPayload, images };
+        }
         /* Every repeat sends the same frozen request and command identity,
          * so a commit whose ACK was lost replays instead of duplicating.
          * A Stop never aborts the request already sent: its answer (aborted
@@ -13848,13 +12174,17 @@ async function _submitComposerDraft() {
           signal: sendStart.signal,
           inFlightOnCancel: 'settle',
           run: (signal) => runtimeScope.ConversationTurnStore.submitConversation(
-            conv, msgPayload, sendConfig, buildTurnSubmissionExtra({
-              commandId: draft.commandId,
-              settings: sendSettings,
-              config: sendConfig,
-              signal,
-              injectMode: selectedInjectMode,
-            })),
+            conv, (ownedImagePayload || msgPayload),
+            sendConfig, {
+              ...buildTurnSubmissionExtra({
+                commandId: draft.commandId,
+                settings: sendSettings,
+                config: sendConfig,
+                signal,
+                injectMode: selectedInjectMode,
+              }),
+              ...(capturedTurnIntent ? { turnIntent: capturedTurnIntent } : {}),
+            }),
           onRetry: announceAutomaticRetry,
         });
         break;
@@ -13868,7 +12198,7 @@ async function _submitComposerDraft() {
          * authority; retry then reuses the same idempotency command identity. */
         clearOptimisticEcho();
         _restoreCapturedComposerDraft(draft);
-        const racedChoice = await _promptInjectMode(convId);
+        const racedChoice = _resolveBusySendMode(convId, sendOpts);
         if (racedChoice === 'cancel') {
           _forgetComposerCommand(draft.commandId);
           return false;
@@ -14041,7 +12371,7 @@ async function _submitComposerDraft() {
 /**
  * Count of DISPATCHABLE queued messages for a conversation.
  *
- * Mirrors the backend's `_get_queue_depth` (lib/message_queue.py), which
+ * Mirrors the backend's `_get_queue_depth` (packages/tofu-server/src/execution_host), which
  * excludes the legacy autopilot marker (kind='autopilot'). That compatibility
  * row is not dispatchable; the new ``goal_continuation`` command is. Every frontend
  * gate that means "is there pending work the backend will start next?" MUST
@@ -14058,9 +12388,8 @@ if (typeof window !== 'undefined') runtimeScope._dispatchableQueueCount = _dispa
 /** Read the queue from the same immutable store that projects the transcript. */
 function _queueItemsForConversation(convId) {
   if (!convId || !runtimeScope.ConversationTurnStore) return [];
-  const state = runtimeScope.ConversationTurnStore
-    .ensureRuntimeStore(convId).getState();
-  return Array.isArray(state.queueItems) ? state.queueItems : [];
+  const state = runtimeScope.ConversationTurnStore.readRuntimeState?.(convId);
+  return Array.isArray(state?.queueItems) ? state.queueItems : [];
 }
 
 async function _waitForVlmParsing(userMsg, convId, signal) {
@@ -14164,19 +12493,15 @@ const _QUEUE_ICON_X = `<svg width="10" height="10" viewBox="0 0 24 24" fill="non
 function renderPendingQueueUI(convId) {
   const _isActive = (typeof activeConvId !== 'undefined') && convId === activeConvId;
   let container = document.getElementById("pendingQueueBar");
+  // Ordinary pending turns are owned exclusively by ConversationSurface's
+  // collapsible queue drawer (.conversation-queue). This composer bar only
+  // renders the retired legacy autopilot sentinel when present, and removes
+  // itself synchronously when absent so it never collides with the drawer.
   const sentinels = _queueItemsForConversation(convId)
     .filter((item) => item && item.kind === 'autopilot');
   if (sentinels.length === 0) {
     if (container && _isActive) {
-      container.classList.add('queue-removing');
-      setTimeout(() => {
-        /* Idempotent: only remove if nothing repainted since. A later
-         * ``renderPendingQueueUI(activeConvId)`` clears ``queue-removing`` when
-         * it repopulates the same container. */
-        if (container && container.parentNode && container.classList.contains('queue-removing')) {
-          container.remove();
-        }
-      }, 200);
+      container.remove();
     }
     return;
   }
@@ -14190,9 +12515,9 @@ function renderPendingQueueUI(convId) {
   }
   container.classList.remove('queue-removing');
   /* Cancel on the sentinel row = DISARM (not just queue-remove). */
-  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autopilot will take over';
-  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autopilot';
-  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autopilot armed';
+  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autonomous continuation queued';
+  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autonomous continuation';
+  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autonomous mode armed';
   const rows = sentinels.map(() => `<div class="pending-queue-item pending-queue-autopilot">
     <span class="queue-item-number queue-item-autopilot-icon">${_QUEUE_ICON_AUTOPILOT}</span>
     <span class="queue-item-text">${escapeHtml(apLabel)}</span>
@@ -14202,6 +12527,35 @@ function renderPendingQueueUI(convId) {
     <span class="queue-header-label">${escapeHtml(headerLabel)}</span>
   </div><div class="queue-items">${rows}</div>`;
 }
+
+/**
+ * Bulk-clear all non-running pending queued turns for `convId` via
+ * `DELETE /api/v4/chat/queue/{conv_id}?scope=pending` (leaving any active
+ * running attempt untouched), then re-hydrate the authoritative TurnStore.
+ */
+async function _clearPendingQueue(convId) {
+  if (!convId || typeof Api === 'undefined' || !Api.chat?.queueClearPending) return null;
+  try {
+    const resp = await Api.chat.queueClearPending(convId);
+    const removed = Number(resp?.removedCount ?? 0);
+    if (typeof showToast === 'function') {
+      const msg = (typeof t === 'function')
+        ? t('queue.clearedToast', { count: removed })
+        : `Cleared ${removed} pending queued message(s)`;
+      showToast(msg, 'success');
+    }
+    await _refreshServerQueue(convId);
+    return resp;
+  } catch (err) {
+    console.warn('[Queue] clear pending queue failed:', err);
+    if (typeof showToast === 'function') {
+      const msg = (typeof t === 'function') ? t('queue.clearFailed') : 'Failed to clear pending queue';
+      showToast(msg, 'error');
+    }
+    return null;
+  }
+}
+if (typeof window !== 'undefined') runtimeScope.clearPendingQueue = _clearPendingQueue;
 
 /**
  * Cancel a legacy autopilot marker from the queue bar. The disarm endpoint
@@ -14262,7 +12616,7 @@ function _warnModelCapsMissing() {
 if (typeof window !== 'undefined') runtimeScope._warnModelCapsMissing = _warnModelCapsMissing;
 
 // Everyday chat capabilities; aliases air/pro/studio normalize to chat.
-// Keep this wire-default table in parity with lib/tasks_pkg/chat_mode.py.
+// Keep this wire-default table in parity with packages/tofu-tasks/src.
 const _CHAT_MODE_DEFAULTS = {
   chat: {
     searchMode: 'multi',
@@ -14456,14 +12810,16 @@ if (typeof window !== 'undefined') runtimeScope._deriveChatModeFromFlags = _deri
  * search and popup resources belong to one typed owner; persistence stays here. */
 let _modelPickerUi = null;
 let _extRuntimes = [];
-let _extWarmed = false;
+const _extWarmedSubs = new Set();
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
-  _modelPickerUi = createModelPicker({
+  _modelPickerUi = createLazyModelPicker({
     window, document, list,
     selection: () => ({
       modelId: config.model || serverModel,
-      preferredProviderId: config.preferredProviderId || '',
+      preferredProviderId: config._modelIsProvisional
+        ? (typeof serverProvider !== 'undefined' ? serverProvider : '')
+        : (config.preferredProviderId || ''),
       modelRef: config.modelRef,
       externalRuntime: config.externalRuntime || null,
     }),
@@ -14486,13 +12842,54 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
     },
     icon: (brand, size) => typeof _brandSvg === 'function' ? _brandSvg(brand, size) : '', text: t,
     select: model => (model.external_runtime || model.routing_v2) ? selectModelRoute(model) : selectModel(model.model_id),
-    openSettings: () => { if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings(); if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('preset'); },
+    restartRuntime: () => { runtimeScope.restartServer?.(); },
+    isCoordinatorConversation: () => {
+      const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
+      const id = conv?.id || '';
+      return Boolean(id && (runtimeScope.isCoordinatorConversation?.(id) || conv?._coordinatorSource || String(id).startsWith('coordinator-')));
+    },
+    openSettings: target => {
+      if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings();
+      if (typeof runtimeScope.switchSettingsTab === 'function') {
+        runtimeScope.switchSettingsTab(target === 'providers' ? 'api' : 'preset');
+      }
+    },
   });
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => _modelPickerUi?.destroy());
   return _modelPickerUi;
 }
 function _modelRoutingDropdownModels(doc) {
-  return (doc ? projectModelPickerCatalog(doc, _reasoningControls) : []).concat(projectExternalRuntimeCatalog(_extRuntimes));
+  const covered = new Set((doc?.providers || []).map(p => p.provider_id));
+  return (doc ? projectModelPickerCatalog(doc, _reasoningControls, _modelPickerHealth) : [])
+    .concat(projectExternalRuntimeCatalog(_extRuntimes, covered));
+}
+let _modelPickerHealth = null;
+let _modelPickerHealthDigest = '';
+let _modelPickerHealthInFlight = null;
+function _refreshModelPickerHealth() {
+  if (_modelPickerHealthInFlight || !Api?.dispatch?.modelHealth) return;
+  _modelPickerHealthInFlight = Promise.resolve(Api.dispatch.modelHealth())
+    .then(resp => {
+      if (!resp || typeof resp !== 'object') return;
+      const digest = JSON.stringify(resp);
+      if (digest === _modelPickerHealthDigest) return;
+      _modelPickerHealthDigest = digest;
+      _modelPickerHealth = resp;
+      if (_modelPickerLastRouting) {
+        _populateModelDropdown(_modelRoutingDropdownModels(_modelPickerLastRouting), true);
+      }
+    })
+    .catch(() => {})
+    .finally(() => { _modelPickerHealthInFlight = null; });
+}
+function _routingDeferredByWorld() {
+  if (typeof _worldHidesClassicChrome !== 'function' || !_worldHidesClassicChrome()) return false;
+  return !(typeof location === 'object' && typeof location.search === 'string'
+    && new URLSearchParams(location.search).get('setup') === '1');
+}
+function _refreshExtRouting() {
+  if (_routingDeferredByWorld() && !_modelPickerLastRouting) return;
+  Api?.modelRouting?.get?.({ timeout: 15000 }).then(r => { if (r) _adoptModelRoutingResponse(r); }).catch(() => {});
 }
 function _setExtRuntime(entry) {
   if (!entry?.subscription) return;
@@ -14501,9 +12898,10 @@ function _setExtRuntime(entry) {
   const rows = _modelRoutingDropdownModels(_modelPickerLastRouting);
   _populateModelDropdown(rows, Boolean(_modelPickerLastRouting || rows.length));
   _applyModelUI(config._modelIsProvisional ? null : config.model);
+  if (entry.connected && entry.models?.length) _refreshExtRouting();
 }
 if (typeof window !== 'undefined') {
-  const onExt = e => e?.detail?.subscription ? _setExtRuntime(e.detail) : _refreshServerConfigAfterSave?.();
+  const onExt = () => { _refreshServerConfigAfterSave?.(); _refreshExtRouting(); };
   window.addEventListener('tofu:ext-models', onExt);
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => window.removeEventListener('tofu:ext-models', onExt));
 }
@@ -14517,7 +12915,10 @@ function _populateModelDropdown(models, authoritative = true) {
   if (!dropdown || !Array.isArray(models)) return;
   _registeredModels = models;
   if (authoritative) _registeredModelsLoaded = true;
-  _getModelPickerUi(dropdown).populate(models);
+  _getModelPickerUi(dropdown).populate(models, {
+    loading: !authoritative,
+    routingDocument: _modelPickerLastRouting,
+  });
   if (typeof _applyImageGenAvailability === 'function') _applyImageGenAvailability();
 }
 
@@ -14554,6 +12955,7 @@ function _adoptModelRoutingResponse(response) {
 }
 let _modelPickerLastRouting = null;
 let _configuredFallbackModelId = '';
+let _configuredFallbackProviderId = '';
 function _registeredFallbackRoute(conversationId) {
   const conv = typeof conversations !== 'undefined'
     ? conversations.find(item => item?.id === conversationId) : null;
@@ -14562,15 +12964,25 @@ function _registeredFallbackRoute(conversationId) {
   const row = _registeredModels.find(model => model.model_id === _configuredFallbackModelId);
   if (!row || (typeof runtimeScope.isChatModel === 'function'
       && !runtimeScope.isChatModel(row))) return null;
+  const preferredId = _configuredFallbackProviderId || row.provider_id || '';
+  const preferredOption = preferredId && Array.isArray(row.provider_options)
+    ? row.provider_options.find(opt => opt.provider_id === preferredId) : null;
+  const preferredName = preferredOption?.provider_name || row.provider_name || '';
   return {
     model: row.model_id,
-    ...(row.provider_id ? { providerId: row.provider_id } : {}),
-    ...(row.provider_name ? { providerName: row.provider_name } : {}),
+    ...(preferredId ? { providerId: preferredId } : {}),
+    ...(preferredName ? { providerName: preferredName } : {}),
   };
 }
 const _modelPickerStartup = createModelPickerStartup({
   loadConfig: signal => Api.serverConfig.get({ signal, timeout: 15000 }),
-  loadRouting: signal => Api.modelRouting.get({ signal, timeout: 15000 }),
+  loadRouting: signal => {
+    const pending = Api.modelRouting.get({ signal, timeout: 15000 });
+    if (!_modelPickerLastRouting) {
+      runtimeScope._initialModelRoutingPromise = Promise.resolve(pending).catch(() => {});
+    }
+    return pending;
+  },
   routingRevision: response => response?.revision ?? response?.model_routing?.revision,
   onBootReady: callback => {
     window.addEventListener('tofu:boot-ready', callback);
@@ -14581,6 +12993,43 @@ const _modelPickerStartup = createModelPickerStartup({
   onActivityChange: callback => {
     document.addEventListener('visibilitychange', callback);
     return () => document.removeEventListener('visibilitychange', callback);
+  },
+  isRoutingActive: () => !_routingDeferredByWorld(),
+  onRoutingActivityChange: callback => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
+    let lastActive = !_routingDeferredByWorld();
+    const notify = () => {
+      const nextActive = !_routingDeferredByWorld();
+      if (nextActive === lastActive) return;
+      lastActive = nextActive;
+      callback();
+    };
+    window.addEventListener('hashchange', notify);
+    window.addEventListener('popstate', notify);
+    let observer = null;
+    if (typeof MutationObserver === 'function') {
+      observer = new MutationObserver(notify);
+      if (document.body) {
+        observer.observe(document.body, {
+          attributes: true,
+          attributeFilter: ['data-workspace', 'data-conversation-dock'],
+        });
+      }
+      if (document.documentElement) {
+        observer.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-landing'],
+        });
+      }
+    }
+    return () => {
+      window.removeEventListener('hashchange', notify);
+      window.removeEventListener('popstate', notify);
+      if (observer) {
+        try { observer.disconnect(); } catch (_) { /* ignore */ }
+        observer = null;
+      }
+    };
   },
   probeBootReady: async () => {
     const boot = await Api.get('/api/v4/boot', { onError: 'throw', timeout: 5000 });
@@ -14610,13 +13059,17 @@ const _modelPickerStartup = createModelPickerStartup({
       runtimeScope._loadIgModels?.();
       const cfgDefault = data.model_defaults?.default_model;
       if (cfgDefault) serverModel = cfgDefault;
+      if (typeof serverProvider !== 'undefined') serverProvider = String(data.model_defaults?.default_provider_id || '').trim();
       _configuredFallbackModelId = String(data.model_defaults?.fallback_model || '').trim();
+      _configuredFallbackProviderId = String(data.model_defaults?.fallback_provider_id || '').trim();
       if (Array.isArray(data.external_runtimes)) {
         _extRuntimes = data.external_runtimes;
-        const p = !_extWarmed && _extRuntimes.find(e => e?.subscription === 'antigravity' && e.connected && e.refreshing && !e.models?.length);
-        if (p && Api?.oauth?.antigravityStatus) {
-          _extWarmed = true;
-          Api.oauth.antigravityStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...p, refreshing: false, models: r.models })).catch(() => {});
+        for (const [sub, fn] of [['antigravity', Api?.oauth?.antigravityStatus], ['opencode', Api?.oauth?.opencodeStatus]]) {
+          const item = !_extWarmedSubs.has(sub) && _extRuntimes.find(e => e?.subscription === sub && e.connected && e.availability !== 'no_route' && e.refreshing && !e.models?.length);
+          if (item && fn) {
+            _extWarmedSubs.add(sub);
+            fn({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...item, refreshing: false, models: r.models })).catch(() => {});
+          }
         }
       }
       const _configModels = _modelRoutingDropdownModels(_modelPickerLastRouting);
@@ -14632,21 +13085,14 @@ const _modelPickerStartup = createModelPickerStartup({
         if (!routingDocument) throw new Error('Model routing unavailable');
         _modelPickerLastRouting = routingDocument;
         // Accepted routing is a wake hint; the audio API owns callability.
-        void audioCapabilities.routingAccepted(routingResponse.revision ?? routingDocument.revision);
+        runtimeScope._audioCapabilitiesRoutingAccepted?.(routingResponse.revision ?? routingDocument.revision);
         _reasoningControls = Array.isArray(routingResponse?.reasoning_controls)
           ? routingResponse.reasoning_controls : undefined;
         const v2Models = _modelRoutingDropdownModels(
           routingDocument);
         /* A successful empty authority is authoritative too: never fabricate
          * a selectable model from the provisional server default. */
-        _populateModelDropdown(v2Models);
-        if (!v2Models.length) {
-          const row = document.querySelector('#presetDropdownList .ps-dd-loading');
-          if (row) {
-            row.dataset.i18n = 'toolbar.noModelsAvailable';
-            row.textContent = t('toolbar.noModelsAvailable');
-          }
-        }
+        _populateModelDropdown(v2Models, true);
         if (v2Models.length) {
           const selectedRef = config.modelRef;
           const selected = v2Models.find(row => {
@@ -14669,30 +13115,30 @@ const _modelPickerStartup = createModelPickerStartup({
         }
         _applyModelUI(config._modelIsProvisional ? null : config.model);
         _maybeAutoOpenSettings(routingDocument);
+        _refreshModelPickerHealth();
   },
   showFailure: error => {
     console.warn('[model picker] owner catalog load failed:', error?.message || error);
     /* Never turn a transport failure into a fake one-model authority. */
     const dropdown = document.getElementById('presetDropdownList');
     if (dropdown) {
-      if (_modelPickerLastRouting && ![401, 403].includes(error?.status)) {
+      const keepCatalog = Boolean(_modelPickerLastRouting && ![401, 403].includes(error?.status));
+      if (keepCatalog) {
         _populateModelDropdown(_modelRoutingDropdownModels(_modelPickerLastRouting));
       } else {
         _modelPickerLastRouting = null;
         _registeredModels = [];
-        dropdown.innerHTML = '';
       }
-      dropdown.querySelectorAll('.ps-dd-loading').forEach(row => row.remove());
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.className = 'ps-dd-loading';
-      retry.dataset.i18n = 'toolbar.retryLoadingModels';
-      retry.textContent = t('toolbar.retryLoadingModels');
-      retry.addEventListener('click', () => {
-        if (!_modelPickerLastRouting) _populateModelDropdown([], false);
-        void _modelPickerStartup.load();
-      }, { once: true });
-      dropdown.appendChild(retry);
+      _getModelPickerUi(dropdown).showFailure({
+        keepCatalog,
+        label: t('toolbar.retryLoadingModels'),
+        onRetry: () => {
+          if (!_modelPickerLastRouting) _populateModelDropdown([], false);
+          void (_routingDeferredByWorld()
+            ? _modelPickerStartup.ensureRouting()
+            : _modelPickerStartup.load());
+        },
+      });
     }
     void loadFeatureFlags();
   },
@@ -14705,7 +13151,7 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   const fromBootstrap = params.get('setup') === '1';
   const accesses = modelRoutingDocument?.provider_accesses || [];
   const credentials = modelRoutingDocument?.credentials || [];
-  const noKeys = !_extRuntimes.some(e => e?.connected)
+  const noKeys = !_extRuntimes.some(e => e?.connected && e.availability !== 'no_route')
     && (!accesses.some(a => a.enabled) || !credentials.some(c => c.enabled));
 
   if (fromBootstrap || noKeys) {
@@ -14749,7 +13195,11 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   }
 }
 
-function togglePresetDropdown(event) { _getModelPickerUi().toggle(event); }
+function togglePresetDropdown(event) {
+  void _modelPickerStartup.ensureRouting();
+  _refreshModelPickerHealth();
+  _getModelPickerUi().toggle(event);
+}
 function _commitSelectedModel(modelId, logLine) {
   _applyModelUI(modelId);
   _refreshModelPickerSelection();
@@ -14821,15 +13271,17 @@ function toggleAutoTranslate() {
   captureActiveConversationSettings();
   toolCardPresentation.refresh();
   debugLog(`Auto-Translate: ${autoTranslate ? "ON" : "OFF"}`, "success");
-  if (autoTranslate && !localStorage.getItem("claude_translate_hint_shown")) {
-    localStorage.setItem("claude_translate_hint_shown", "1");
+  let translateHintShown = null;
+  try { translateHintShown = localStorage.getItem("claude_translate_hint_shown"); } catch (_) {}
+  if (autoTranslate && !translateHintShown) {
+    try { localStorage.setItem("claude_translate_hint_shown", "1"); } catch (_) {}
     showToast("", "Translation Tip", "Select text and press Ctrl+J to wrap it in &lt;notranslate&gt; — that part won't be translated.", 8000);
   }
 }
 function _applyAutoTranslateUI(enabled) {
   if (enabled !== undefined) {
     autoTranslate = !!enabled;
-    localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate));
+    try { localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate)); } catch (_) {}
   }
   document.getElementById("translateToggle")?.classList.toggle("active", autoTranslate);
   const badge = document.getElementById("translateBadge");
@@ -14854,9 +13306,45 @@ function toggleSubmenu(id) {
     if (tr) { tr.classList.add("open"); tr.setAttribute('aria-expanded', 'true'); }
   }
 }
-document.addEventListener("click", e => { if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus(); });
+document.addEventListener("click", e => {
+  if (!(e.target instanceof Element)) return;
+  if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus();
+});
+
+// Remove this adapter with retained composer actions. The typed control owns
+// consent and the settings PATCH, while the catalog owns the selected shell.
+const desktopControl = createDesktopControl({
+  document, current: () => getActiveConv(), t: (key) => t(key),
+  checkpoint: () => _projectConversationNavigation.checkpoint(),
+  eligible: () => !isBootSendBlocked() && !imageGenMode && !activeFlow
+    && resolveAgentMode(planMode, autopilotEnabled, delegateMode) === 'standard'
+    && !runtimeScope.isCoordinatorConversation?.(activeConvId)
+    && !(_agentInteractionChangeBlocked() || (activeConvId && !getActiveConv()))
+    && !_composerSubmissionGate.isPending(activeConvId || _NEW_CONVERSATION_SUBMISSION_LANE),
+  confirm: () => showConfirm(t('toolbar.desktopConfirm'), { okText: t('toolbar.desktopAllow') }),
+  create: () => Api.conversations.createEmptyChat(),
+  adopt: (id) => {
+    const conv = getConvById(id) || _newCatalogShell({ id, title: 'New Chat' });
+    Object.assign(conv, _conversationProjectController.captureDraftIdentity());
+    if (!getConvById(id)) conversations.unshift(conv);
+    activeConvId = id;
+    try { sessionStorage.setItem('tofu_activeConvId', id); } catch (_) {}
+    captureActiveConversationSettings();
+    renderConversationList();
+    return conv;
+  },
+  patch: (id, updates) => Api.conversations.patchSettings(id, updates),
+  warn: () => showToast(t('toolbar.desktopFailed'), 'error'),
+  changed: () => updateSubmenuCounts(),
+});
+function toggleDesktopControl() {
+  _closeToolbarSubmenus();
+  closeMobileSheet();
+  return desktopControl.toggle();
+}
 
 function updateSubmenuCounts() {
+  desktopControl.paint();
   /* Track whether any count pill's VISIBILITY flipped (display:none ↔
    * inline-block).  That pill is the only thing here that changes the
    * toolbar's natural content width — when it appears, the box must be
@@ -14881,7 +13369,7 @@ function updateSubmenuCounts() {
   // (Scheduler, Swarm and Browser are default tools — no toggles — so they
   // don't count.)
   const extrasCount = (autoTranslate ? 1 : 0) + (humanGuidanceEnabled ? 1 : 0)
-    + (imageGenEnabled ? 1 : 0);
+    + (imageGenEnabled ? 1 : 0) + (desktopControl.granted(getActiveConv()) ? 1 : 0);
   _setCount(document.getElementById("submenuExtrasCount"), extrasCount);
   const extrasTrigger = document.querySelector("#submenuExtras .submenu-trigger");
   if (extrasTrigger) extrasTrigger.classList.toggle("has-active", extrasCount > 0);
@@ -14900,17 +13388,25 @@ function _hasImageGenModel() {
   const models = (typeof _registeredModels !== 'undefined' && _registeredModels) || [];
   for (const m of models) {
     const caps = (m && m.capabilities) || [];
-    for (let i = 0; i < caps.length; i++) if (caps[i] === 'image_gen') return true;
+    for (let i = 0; i < caps.length; i++) {
+      if (caps[i] === 'image_gen' || caps[i] === 'video_gen'
+          || caps[i] === 'music_gen' || caps[i] === 'speech_gen') {
+        return true;
+      }
+    }
   }
   return false;
 }
 if (typeof window !== 'undefined') runtimeScope._hasImageGenModel = _hasImageGenModel;
 
 function _applyImageGenAvailability() {
-  const models = (typeof _registeredModels !== 'undefined' && _registeredModels) || [];
   if (!_registeredModelsLoaded) return;
   const ok = _hasImageGenModel();
-  const ids = ['imageGenToggle', 'imageGenModeBtn', 'mobileImageGenToggle', 'mobileImageGenModeBtn'];
+  // Keep #imageGenModeBtn & #mobileImageGenModeBtn (first-class 4-modality
+  // Creation Studio entry) always visible — Creation Studio renders the Asset
+  // Gallery and a 1-click subscription unlock CTA when no media route is bound.
+  // Only hide the agent-chat image-tool toggle when no media model exists.
+  const ids = ['imageGenToggle', 'mobileImageGenToggle'];
   for (const id of ids) {
     const el = document.getElementById(id);
     if (el) el.style.display = ok ? '' : 'none';
@@ -15051,8 +13547,9 @@ function _applyFlowUI(flowVal) {
 }
 
 function _reconcileActiveFlowCatalog(custom) {
-  if (typeof reconcileOrchestrationFlowSelection !== 'function') return false;
-  const next = reconcileOrchestrationFlowSelection(activeFlow, custom, true);
+  const picker = _loadedOrchestrationFlowPicker;
+  if (!picker || typeof picker.reconcileOrchestrationFlowSelection !== 'function') return false;
+  const next = picker.reconcileOrchestrationFlowSelection(activeFlow, custom, true);
   if (next === activeFlow) return false;
   _applyFlowUI(next);
   const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
@@ -15070,10 +13567,15 @@ function _reconcileActiveFlowCatalog(custom) {
 }
 
 function _flowDisplayName(flowVal) {
-  return typeof orchestrationFlowPickerDisplayName === 'function'
-    ? orchestrationFlowPickerDisplayName(
-      flowVal, _flowCatalogSnapshot(), t)
-    : String(flowVal || '');
+  const picker = _loadedOrchestrationFlowPicker;
+  if (picker && typeof picker.orchestrationFlowPickerDisplayName === 'function') {
+    return picker.orchestrationFlowPickerDisplayName(
+      flowVal, _flowCatalogSnapshot(), t);
+  }
+  if (flowVal) {
+    void _ensureOrchestrationFlowPicker().then(() => _syncActiveFlowLabel()).catch(() => {});
+  }
+  return String(flowVal || '');
 }
 
 function _syncActiveFlowLabel() {
@@ -15177,15 +13679,12 @@ let _flowMenuRenderGeneration = 0;
 function openOrchestrationFromAgentMode() {
   _closeAgentModeMenu();
   if (typeof closeMobileSheet === 'function') closeMobileSheet();
-  /* The Studio stylesheet lives in the lazy features/orchestration chunk.
-   * Only the feature-bridge stub on runtimeScope loads that chunk; calling
-   * the lexical openOrchestration directly mounts the shell unstyled. */
-  const lexical = typeof openOrchestration === 'function' ? openOrchestration : null;
-  const routed = (typeof runtimeScope !== 'undefined'
-      && typeof runtimeScope.openOrchestration === 'function'
-      && runtimeScope.openOrchestration !== lexical)
+  /* The Studio stylesheet lives in the lazy features/orchestration chunk;
+   * route through the feature-bridge stub on runtimeScope so it loads styled. */
+  const routed = typeof runtimeScope !== 'undefined'
+    && typeof runtimeScope.openOrchestration === 'function'
     ? runtimeScope.openOrchestration
-    : lexical;
+    : null;
   if (!routed) return false;
   routed();
   return true;
@@ -15193,7 +13692,8 @@ function openOrchestrationFromAgentMode() {
 
 function _renderFlowMenu(custom) {
   const list = document.getElementById("flowMenuList");
-  if (!list || typeof projectOrchestrationFlowPickerItems !== 'function') {
+  const picker = _loadedOrchestrationFlowPicker;
+  if (!list || !picker || typeof picker.projectOrchestrationFlowPickerItems !== 'function') {
     return false;
   }
   const focused = list.contains(document.activeElement)
@@ -15201,22 +13701,22 @@ function _renderFlowMenu(custom) {
   const catalog = typeof _orchestrationFlowCatalog !== 'undefined'
     ? _orchestrationFlowCatalog : null;
   let catalogNoticeVisible = false;
-  if (typeof renderOrchestrationFlowCatalogNotice === 'function') {
-    catalogNoticeVisible = renderOrchestrationFlowCatalogNotice(
+  if (typeof picker.renderOrchestrationFlowCatalogNotice === 'function') {
+    catalogNoticeVisible = picker.renderOrchestrationFlowCatalogNotice(
       document.getElementById('flowMenuStatus'), catalog, t);
   }
-  const items = projectOrchestrationFlowPickerItems(custom, t, {
+  const items = picker.projectOrchestrationFlowPickerItems(custom, t, {
     includeNone: false, includeBuiltins: false,
   });
   list.innerHTML = items.length ? items.map(it => {
     const sel = it.flow === activeFlow;
     const on = sel ? 'true' : 'false';
-    return `<button type="button" class="flow-menu-item${sel ? ' selected' : ''}" role="radio" aria-checked="${on}" aria-selected="${on}" data-flow="${escapeHtml(it.flow)}"><span class="flow-menu-icon">${orchestrationFlowPickerIcon(it.flow)}</span><span class="flow-menu-text"><span class="flow-menu-name">${escapeHtml(it.name)}</span><span class="flow-menu-desc">${escapeHtml(it.desc)}</span></span><span class="flow-menu-check">✓</span></button>`;
+    return `<button type="button" class="flow-menu-item${sel ? ' selected' : ''}" role="radio" aria-checked="${on}" aria-selected="${on}" data-flow="${escapeHtml(it.flow)}"><span class="flow-menu-icon">${picker.orchestrationFlowPickerIcon(it.flow)}</span><span class="flow-menu-text"><span class="flow-menu-name">${escapeHtml(it.name)}</span><span class="flow-menu-desc">${escapeHtml(it.desc)}</span></span><span class="flow-menu-check">✓</span></button>`;
   }).join('') : (catalogNoticeVisible ? ''
     : `<div class="agent-workflow-empty">${escapeHtml(t('toolbar.noSavedWorkflows'))}</div>`);
-  if (typeof wireOrchestrationFlowPicker === 'function') {
+  if (typeof picker.wireOrchestrationFlowPicker === 'function') {
     const focusTrigger = () => document.getElementById('agentModeToggle')?.focus();
-    wireOrchestrationFlowPicker(list, {
+    picker.wireOrchestrationFlowPicker(list, {
       onSelect(flow) { setActiveFlow(flow); focusTrigger(); },
       onEscape() { if (_closeAgentModeMenu()) focusTrigger(); },
     });
@@ -15234,9 +13734,9 @@ function _renderFlowMenu(custom) {
 async function _populateFlowMenu() {
   const list = document.getElementById("flowMenuList");
   if (!list) return;
-  // One shared catalogue owns custom-workflow transport, projection,
-  // freshness and failure fallback for desktop and mobile.
   const owner = ++_flowMenuRenderGeneration;
+  await _ensureOrchestrationFlowPicker();
+  if (owner !== _flowMenuRenderGeneration) return false;
   const catalog = typeof _orchestrationFlowCatalog !== 'undefined'
       && _orchestrationFlowCatalog ? _orchestrationFlowCatalog : null;
   const request = catalog ? catalog.load() : Promise.resolve([]);
@@ -15249,162 +13749,71 @@ async function _populateFlowMenu() {
 /* ═══ Folder management UI ═══ */
 /* ===== migrated source: main/main_folders_mobile.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
-   main folders mobile — extracted from main.js (split 2026-05-28)
-
-   Folder picker / tabs / drag-drop + sidebar + mobile sheet + mobile backend section.
-
-   This file is concatenated by Vite's module graph BEFORE main.js so
-   the boot IIFE can reference these symbols. Symbols share `window`
-   scope — no imports / exports needed.
+   main folders mobile — lean boot-critical rail/sidebar/composer shell.
+   Folder picker, project settings ports, and tab context menus lazy-load via
+   `folder-actions-runtime.generated.js`; touch swipe gestures live in
+   `mobile-panels-runtime.generated.js`.
    ═══════════════════════════════════════════════════════════════════ */
 
-/** Show a dropdown under the folder-assign button to pick or create a folder */
+let _folderActionsLoaded = false;
+let _folderActionsLoading = null;
+let _folderActionsImpl = null;
+
+function _ensureFolderActionsRuntime() {
+  if (_folderActionsLoaded) return Promise.resolve(_folderActionsImpl);
+  if (!_folderActionsLoading) {
+    const loader = runtimeScope._loadFolderActionsRuntime;
+    if (typeof loader !== 'function') return Promise.resolve(null);
+    const pending = Promise.resolve(loader()).then(() => {
+      _folderActionsImpl = {
+        showFolderPicker: runtimeScope._showFolderPickerImpl,
+        promptCreateFolder: runtimeScope._promptCreateFolderImpl,
+        promptRenameFolder: runtimeScope._promptRenameFolderImpl,
+        confirmDeleteFolder: runtimeScope._confirmDeleteFolderImpl,
+        showFolderTabMenu: runtimeScope._showFolderTabMenuImpl,
+      };
+      _folderActionsLoaded = true;
+      return _folderActionsImpl;
+    }).catch((error) => {
+      if (_folderActionsLoading === pending) _folderActionsLoading = null;
+      console.warn('[FolderActions] lazy load failed:', error);
+      return null;
+    });
+    _folderActionsLoading = pending;
+  }
+  return _folderActionsLoading;
+}
+
 function _showFolderPicker(convId, anchorEl) {
-  // Remove any existing picker
-  _closeFolderPicker();
-  const conv = conversations.find(c => c.id === convId);
-  if (!conv) return;
-
-  const folders = typeof getFolders === 'function' ? getFolders() : [];
-  const picker = document.createElement('div');
-  picker.className = 'folder-picker';
-  picker.id = '_folderPicker';
-
-  let html = `<div class="folder-picker-title">${t('folder.moveToFolder')}</div>`;
-  // "Remove from folder" option if currently in a folder
-  if (conv.folderId) {
-    html += `<div class="folder-picker-item folder-picker-remove" data-folder-id="">` +
-      `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>` +
-      `${t('folder.removeFromFolder')}</div>`;
+  if (_folderActionsImpl?.showFolderPicker) {
+    _folderActionsImpl.showFolderPicker(convId, anchorEl);
+    return;
   }
-  // Existing folders
-  for (const f of folders) {
-    const active = conv.folderId === f.id ? ' active' : '';
-    const dot = f.color ? `<span class="folder-color-dot" style="background:${escapeHtml(f.color)}"></span>` : '';
-    html += `<div class="folder-picker-item${active}" data-folder-id="${escapeHtml(f.id)}">${dot}${escapeHtml(f.name)}</div>`;
-  }
-  // "New folder" option
-  html += `<div class="folder-picker-divider"></div>`;
-  html += `<div class="folder-picker-item folder-picker-new">` +
-    `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>` +
-    `${t('folder.newFolder')}</div>`;
-
-  picker.innerHTML = html;
-
-  // Position near the anchor button
-  document.body.appendChild(picker);
-  const rect = anchorEl.getBoundingClientRect();
-  picker.style.top = Math.min(rect.bottom + 4, window.innerHeight - picker.offsetHeight - 8) + 'px';
-  picker.style.left = Math.min(rect.left, window.innerWidth - picker.offsetWidth - 8) + 'px';
-
-  // Handle clicks
-  picker.addEventListener('click', async (ev) => {
-    ev.stopPropagation();
-    const item = ev.target.closest('.folder-picker-item');
-    if (!item) return;
-
-    if (item.classList.contains('folder-picker-new')) {
-      _closeFolderPicker();
-      _promptCreateFolder(convId);
-      return;
-    }
-    const folderId = item.dataset.folderId;
-    setConversationFolder(convId, folderId || null);
-    _closeFolderPicker();
-    if (folderId) {
-      const f = getFolderById(folderId);
-      if (typeof showToast === 'function') showToast('', t('folder.movedToFolder'), f ? f.name : '', 2000);
-    } else {
-      if (typeof showToast === 'function') showToast('', t('folder.removedFromFolder'), '', 2000);
-    }
-  });
-
-  // Close on outside click
-  setTimeout(() => {
-    document.addEventListener('click', _closeFolderPicker, { once: true });
-  }, 0);
+  void _ensureFolderActionsRuntime().then((impl) => impl?.showFolderPicker?.(convId, anchorEl));
 }
 
-function _closeFolderPicker() {
-  const p = document.getElementById('_folderPicker');
-  if (p) p.remove();
-}
-
-/* Temporary folder-dialog ports: all editor/browser behavior lives in the typed
- * owner. Remove this seam when the retained sidebar composition migrates. */
-let _folderSettingsDialog = null;
-let _folderSettingsRequest = 0;
-
-/** Replace the open project dialog; only the latest request opens once its owner has loaded. */
-function _openFolderSettingsDialog(open) {
-  if (_folderSettingsDialog) _folderSettingsDialog.dispose();
-  _folderSettingsDialog = null;
-  const request = ++_folderSettingsRequest;
-  loadFolderSettingsDialog().then(module => {
-    if (request === _folderSettingsRequest) _folderSettingsDialog = open(module);
-  }).catch(error => {
-    if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
-  });
-}
-
-function _folderSettingsPorts(assignConvId) {
-  return {
-    t,
-    create: async values => {
-      const folder = await createFolder(values.name, values.color, values.projectPaths, values.readOnlyPaths);
-      if (!folder) throw new Error(t('folder.createFailed'));
-      return folder;
-    },
-    onSaved: folder => {
-      if (assignConvId) setConversationFolder(assignConvId, folder.id);
-      renderConversationList();
-    },
-    update: async (id, values) => {
-      const folder = await updateFolder(id, values);
-      if (!folder) throw new Error(t('folder.settings.saveFailed'));
-      renderConversationList();
-      return folder;
-    },
-    reload: async id => {
-      await loadFolders();
-      const folder = getFolderById(id);
-      if (!folder) throw new Error(t('folder.settings.reloadFailed'));
-      return folder;
-    },
-    browse: (path, showHidden, signal) => Api.project.browse(path, showHidden, { onError: 'throw', signal }),
-    mkdir: (parent, name) => Api.project.mkdir(parent, name),
-    rmdir: path => Api.project.rmdir(path),
-    browseStorage: () => window.sessionStorage,
-    recent: () => Api.project.recentList(),
-    recentClear: () => Api.project.recentClear(),
-    remove: async id => {
-      const result = await deleteFolder(id);
-      if (!result) throw new Error(t('folder.deleteFailed'));
-      if (getActiveFolderId() === id) setActiveFolderId(null);
-      renderConversationList();
-      return result;
-    },
-  };
-}
-
-/** Create with a name alone, optionally assigning the captured conversation. */
 function _promptCreateFolder(assignConvId) {
-  const ports = _folderSettingsPorts(assignConvId);
-  if (!assignConvId) ports.onSaved = folder => { setActiveFolderId(folder.id); renderConversationList(); };
-  _openFolderSettingsDialog(module => module.openFolderSettings(ports));
+  if (_folderActionsImpl?.promptCreateFolder) {
+    _folderActionsImpl.promptCreateFolder(assignConvId);
+    return;
+  }
+  void _ensureFolderActionsRuntime().then((impl) => impl?.promptCreateFolder?.(assignConvId));
 }
 
-/** Kept action name for registry compatibility; this is Project settings. */
 function _promptRenameFolder(folderId) {
-  const folder = getFolderById(folderId);
-  if (!folder) return;
-  _openFolderSettingsDialog(module => module.openFolderSettings(_folderSettingsPorts(), folder));
+  if (_folderActionsImpl?.promptRenameFolder) {
+    _folderActionsImpl.promptRenameFolder(folderId);
+    return;
+  }
+  void _ensureFolderActionsRuntime().then((impl) => impl?.promptRenameFolder?.(folderId));
 }
 
-function _confirmDeleteFolder(folderId) {
-  const folder = getFolderById(folderId);
-  if (!folder) return;
-  _openFolderSettingsDialog(module => module.openFolderDeleteConfirmation(t, folder, _folderSettingsPorts().remove));
+function _showFolderTabMenu(folderId, x, y) {
+  if (_folderActionsImpl?.showFolderTabMenu) {
+    _folderActionsImpl.showFolderTabMenu(folderId, x, y);
+    return;
+  }
+  void _ensureFolderActionsRuntime().then((impl) => impl?.showFolderTabMenu?.(folderId, x, y));
 }
 
 /** Toggle the vertical project rail between labeled and icon-only, persisting
@@ -15417,14 +13826,11 @@ function _toggleProjectRail() {
   sidebar.classList.toggle('rail-collapsed', collapsed);
   try { localStorage.setItem(_RAIL_COLLAPSE_KEY, collapsed ? '1' : '0'); }
   catch (e) { console.warn('[rail] persist collapse failed: %s', e); }
-  // Keep the pre-paint html[data-rail] hint in sync so the NEXT load paints at
-  // the matching (full vs collapsed) rail width — zero CLS across the toggle.
   try {
     if (document.documentElement.hasAttribute('data-rail')) {
       document.documentElement.setAttribute('data-rail', collapsed ? 'collapsed' : 'full');
     }
   } catch (e) { /* non-DOM context */ }
-  // Refresh the collapse button's tooltip to match the new state.
   const btn = document.querySelector('.project-rail-collapse');
   if (btn) {
     const tip = collapsed ? t('sidebar.expandRail') : t('sidebar.collapseRail');
@@ -15438,7 +13844,6 @@ function _initFolderTabs() {
   const tabsEl = document.getElementById('folderTabs');
   if (!tabsEl) return;
 
-  // ── Quick "+ New folder" entry point (shown when 0 folders exist) ──
   const quickAdd = document.getElementById('folderQuickAdd');
   if (quickAdd) {
     quickAdd.addEventListener('click', (e) => {
@@ -15446,8 +13851,6 @@ function _initFolderTabs() {
       _promptCreateFolder(null);
     });
   }
-
-  // Click: rail collapse toggle, new-folder footer, or switch project.
 
   const disposeConfigInteractions = installFolderConfigInteractions(tabsEl, {
     settings: _promptRenameFolder,
@@ -15457,6 +13860,7 @@ function _initFolderTabs() {
     if (!event.persisted) disposeConfigInteractions();
   });
   tabsEl.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
     const collapseBtn = e.target.closest('.project-rail-collapse');
     if (collapseBtn) { e.stopPropagation(); _toggleProjectRail(); return; }
     const settingsBtn = e.target.closest('.folder-tab-settings');
@@ -15476,8 +13880,8 @@ function _initFolderTabs() {
     setActiveFolderId(folderId || null);
   });
 
-  // Right-click / context menu on folder tabs (rename/delete)
   tabsEl.addEventListener('contextmenu', (e) => {
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add') || !tab.dataset.folderId) return;
     e.preventDefault();
@@ -15485,16 +13889,12 @@ function _initFolderTabs() {
     _showFolderTabMenu(tab.dataset.folderId, e.clientX, e.clientY);
   });
 
-  /* Touch long-press → rename/delete menu. Mobile browsers don't reliably
-   * fire `contextmenu` on a long-press, so on touch devices that menu was
-   * unreachable. A 500ms hold (cancelled by movement or an early release)
-   * opens the same _showFolderTabMenu. `_lpFired` suppresses the click that
-   * a tap-release would otherwise deliver (which switches folders). */
   if ("ontouchstart" in window) {
     let _lpTimer = null, _lpFired = false, _lpX = 0, _lpY = 0;
     const _lpCancel = () => { if (_lpTimer) { clearTimeout(_lpTimer); _lpTimer = null; } };
     tabsEl.addEventListener('touchstart', (e) => {
       _lpFired = false;
+      if (!(e.target instanceof Element)) return;
       const touch = e.touches[0];
       const tab = touch && e.target.closest('.folder-tab');
       if (!tab || tab.classList.contains('folder-tab-add') || !tab.dataset.folderId) return;
@@ -15512,15 +13912,14 @@ function _initFolderTabs() {
     }, { passive: true });
     tabsEl.addEventListener('touchend', _lpCancel, { passive: true });
     tabsEl.addEventListener('touchcancel', _lpCancel, { passive: true });
-    // Swallow the click that follows a long-press so the folder isn't switched.
     tabsEl.addEventListener('click', (e) => {
       if (_lpFired) { _lpFired = false; e.stopPropagation(); e.preventDefault(); }
     }, true);
   }
 
-  // Drag-and-drop: allow dragging conversations onto folder tabs
   tabsEl.addEventListener('dragover', (e) => {
     if (!_dragConvId) return;
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add')) return;
     e.preventDefault();
@@ -15530,6 +13929,7 @@ function _initFolderTabs() {
   });
 
   tabsEl.addEventListener('dragleave', (e) => {
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (tab) tab.classList.remove('folder-tab-drop');
   });
@@ -15538,6 +13938,7 @@ function _initFolderTabs() {
     e.preventDefault();
     const convId = _dragConvId || e.dataTransfer.getData('text/plain');
     if (!convId) return;
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add')) return;
     const folderId = tab.dataset.folderId || null;
@@ -15552,68 +13953,19 @@ function _initFolderTabs() {
   });
 }
 
-/** Show context menu for a folder tab (rename/delete) */
-function _showFolderTabMenu(folderId, x, y) {
-  // Remove existing
-  const old = document.getElementById('_folderTabMenu');
-  if (old) old.remove();
-
-  const f = getFolderById(folderId);
-  if (!f) return;
-
-  const menu = document.createElement('div');
-  menu.id = '_folderTabMenu';
-  menu.className = 'folder-tab-menu';
-  menu.innerHTML = `
-    <div class="folder-tab-menu-item" data-action="rename">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
-      ${t('folder.settings.title')}
-    </div>
-    <div class="folder-tab-menu-item folder-tab-menu-delete" data-action="delete">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-      ${t('folder.deleteAction')}
-    </div>
-  `;
-  document.body.appendChild(menu);
-
-  // Position
-  const mw = menu.offsetWidth, mh = menu.offsetHeight;
-  menu.style.left = Math.min(x, window.innerWidth - mw - 8) + 'px';
-  menu.style.top = Math.min(y, window.innerHeight - mh - 8) + 'px';
-
-  makeFolderContextMenuAccessible(menu);
-
-  menu.addEventListener('click', (e) => {
-    const item = e.target.closest('.folder-tab-menu-item');
-    if (!item) return;
-    menu.remove();
-    if (item.dataset.action === 'rename') _promptRenameFolder(folderId);
-    else if (item.dataset.action === 'delete') _confirmDeleteFolder(folderId);
-  });
-
-  // Close on outside click
-  setTimeout(() => {
-    document.addEventListener('click', function _close() {
-      menu.remove();
-      document.removeEventListener('click', _close);
-    }, { once: true });
-  }, 0);
-}
-
-/* ── Drag-and-drop conversations — drag from convList, drop on folder tabs ── */
 let _dragConvId = null;
 function _initFolderDragDrop() {
   const convList = document.getElementById('convList');
   if (!convList) return;
 
   function _onDragStart(e) {
+    if (!(e.target instanceof Element)) return;
     const item = e.target.closest('.conv-item');
     if (!item || !item.dataset.convId) return;
     _dragConvId = item.dataset.convId;
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', item.dataset.convId);
     item.classList.add('conv-dragging');
-    // Highlight folder tabs as drop targets
     setTimeout(() => {
       const tabsEl = document.getElementById('folderTabs');
       if (tabsEl) tabsEl.classList.add('folder-tabs-drop-active');
@@ -15634,22 +13986,18 @@ function _initFolderDragDrop() {
   convList.addEventListener('dragend', _onDragEnd);
 }
 
-
 function toggleSidebar() {
   const sidebar = document.getElementById("sidebar");
   const backdrop = document.getElementById("sidebarBackdrop");
   sidebar.classList.toggle("collapsed");
-  // Mobile only: show/hide backdrop overlay
   if (backdrop) {
     const isDrawer = isDrawerViewport();
     const isOpen = !sidebar.classList.contains("collapsed");
     backdrop.classList.toggle("visible", isDrawer && isOpen);
   }
-  /* Sidebar width change affects available space for toolbar */
-  setTimeout(_scheduleReflow, 250);  /* after sidebar transition finishes */
+  setTimeout(_scheduleReflow, 250);
 }
 
-/* ── Mobile: auto-collapse sidebar on load ── */
 (function initMobileLayout() {
   if (isDrawerViewport()) {
     const sidebar = document.getElementById("sidebar");
@@ -15659,18 +14007,28 @@ function toggleSidebar() {
   }
 })();
 
-/* ═══ Mobile "More" Bottom Sheet ═══
- * Mirrors the state of the desktop toolbar toggles (codeExec, memory,
- * translate, browser, imageGen, humanGuidance, swarm, and Agent Mode).
- * Each item reads the live state from the existing toggle elements. */
-
-// Remove these action-name bridges when the shell binds directly to the typed owner.
 function toggleMobileSheet() {
   composerOptionsSheet.toggle();
 }
 
 function closeMobileSheet() {
   composerOptionsSheet.close();
+}
+
+function refreshMobileSheetOnOpen() {
+  updateMobileSheet();
+  const debugVisible = Boolean(runtimeScope._featureFlags?.debug_mode);
+  for (const id of ['mobileStudio', 'mobileWorkflowSection']) {
+    const element = document.getElementById(id);
+    if (element) element.style.display = debugVisible ? '' : 'none';
+  }
+  const locked = Boolean(document.getElementById('agentModeToggle')?.disabled);
+  document.querySelectorAll('.mobile-agent-mode-item, #mobileFlow').forEach((item) => {
+    if (item.disabled !== locked) item.disabled = locked;
+  });
+  if (typeof desktopControl !== 'undefined' && typeof desktopControl.paint === 'function') {
+    desktopControl.paint();
+  }
 }
 
 function updateMobileSheet() {
@@ -15696,38 +14054,28 @@ function updateMobileSheet() {
     }
   }
 
-  /* Sync each mobile sheet item's .active class with the desktop toggle state.
-   * codeExec / memory are gone — the capability mode owns them now. */
   const map = {
-    mobileTranslate:   "translateToggle",
-    mobileImageGen:    "imageGenToggle",
-    mobileHumanGuidance: "humanGuidanceToggle"
+    mobileTranslate: "translateToggle",
+    mobileImageGen: "imageGenToggle",
+    mobileHumanGuidance: "humanGuidanceToggle",
+    mobileDesktop: "desktopToggle",
   };
   let activeCount = agentMode === 'standard' && !activeFlow ? 0 : 1;
   for (const [mobileId, desktopId] of Object.entries(map)) {
     const mobileEl = document.getElementById(mobileId);
     const desktopEl = document.getElementById(desktopId);
-    if (!mobileEl || !desktopEl) continue;
+    if (!desktopEl) continue;
     const isActive = desktopEl.classList.contains("active");
-    mobileEl.classList.toggle("active", isActive);
+    if (mobileEl) mobileEl.classList.toggle("active", isActive);
     if (isActive) activeCount++;
   }
-  /* Update the "more" button to show if any toggles are active */
   const moreBtn = document.getElementById("mobileMoreBtn");
   if (moreBtn) moreBtn.classList.toggle("has-active", activeCount > 0);
-  /* Also update desktop submenu counts (they still exist in DOM) */
   if (typeof updateSubmenuCounts === "function") updateSubmenuCounts();
-  /* Sync mobile depth section visibility + active state */
   updateMobileDepth();
-  /* Sync the Context section — the compaction entry point (the desktop
-   * context sphere is display:none below 900px, so this is the only mobile
-   * access). Reflect live usage % + disable "compact now" while a task runs
-   * (mirrors the desktop popover's busy guard), and hide "view history" when
-   * this conversation has no compaction snapshots. */
   updateMobileContext();
 }
 
-/** Sync the mobile bottom-sheet Context section with live usage + state. */
 function updateMobileContext() {
   const section = document.getElementById("mobileContextSection");
   if (!section) return;
@@ -15735,8 +14083,6 @@ function updateMobileContext() {
   const summary = (typeof runtimeScope.contextUsageSummary === "function")
     ? runtimeScope.contextUsageSummary() : null;
 
-  /* "Compact now" — while a task is live the server schedules it for the
-   * running reply's next model call instead of rewriting mid-turn. */
   const compactItem = document.getElementById("mobileCompactNow");
   const desc = document.getElementById("mobileCompactDesc");
   const busy = Boolean(conv && typeof convIsBusy === 'function' && convIsBusy(conv));
@@ -15747,7 +14093,6 @@ function updateMobileContext() {
         desc.textContent = (typeof t === "function")
           ? t("compactNow.schedule") : "Compact at the next model call";
       } else if (summary && summary.hasUsage) {
-        /* Show the live percentage so the user sees WHY they'd compact. */
         desc.textContent = (typeof t === "function")
           ? t("mobile.compactUsage", { pct: summary.pct }) : (summary.pct + "% used");
       } else {
@@ -15757,7 +14102,6 @@ function updateMobileContext() {
     }
   }
 
-  /* "View history" — only meaningful when snapshots exist. */
   const histItem = document.getElementById("mobileCompactHistory");
   if (histItem) {
     const hasHistory = !!(summary && summary.compactions > 0);
@@ -15766,9 +14110,6 @@ function updateMobileContext() {
 }
 if (typeof window !== "undefined") runtimeScope.updateMobileContext = updateMobileContext;
 
-/** Run manual compaction from the mobile sheet, then close it. Delegates to
- * the same closure the desktop context sphere uses (reload + re-render +
- * gauge drop + toast), so behaviour is identical across surfaces. */
 function _mobileCompactNow() {
   const item = document.getElementById("mobileCompactNow");
   if (item && item.classList.contains("disabled")) return;
@@ -15783,40 +14124,26 @@ function _mobileCompactNow() {
 }
 if (typeof window !== "undefined") runtimeScope._mobileCompactNow = _mobileCompactNow;
 
-/**
- * Sync the mobile bottom sheet depth bar with the desktop depth bar.
- * Shows/hides the section based on whether the model supports thinking depth.
- */
 function updateMobileDepth() {
   _updateDepthButtons(_composerDepthIntent(config.thinkingDepth));
 }
 
-/* ── Reflow toolbar on window resize / orientation change ── */
-window.addEventListener('resize', (function() {
+window.addEventListener('resize', (function () {
   let tid;
-  /* Remember the last drawer-vs-desktop state so we only act on a CROSSING
-   * (a tablet rotating portrait↔landscape, or a resize past the breakpoint) —
-   * not on every keyboard-driven resize event within the same layout class. */
   let _wasDrawer = (typeof isDrawerViewport === 'function') && isDrawerViewport();
-  return function() {
+  return function () {
     clearTimeout(tid);
-    tid = setTimeout(function() {
+    tid = setTimeout(function () {
       _scheduleReflow();
       const nowDrawer = isDrawerViewport();
       const sidebar = document.getElementById("sidebar");
       const bd = document.getElementById('sidebarBackdrop');
       if (nowDrawer && !_wasDrawer) {
-        /* Crossed INTO the drawer viewport (e.g. landscape→portrait tablet):
-         * the CSS just turned .sidebar into a fixed slide-over. If it was left
-         * expanded from the desktop split it would now cover the chat with no
-         * backdrop, so collapse it — same guard as initMobileLayout on load. */
         if (sidebar && !sidebar.classList.contains("collapsed")) {
           sidebar.classList.add("collapsed");
         }
         if (bd) bd.classList.remove('visible');
       } else if (!nowDrawer && _wasDrawer) {
-        /* Crossed OUT to the pinned two-pane layout: drop the drawer backdrop
-         * (and un-collapse so the desktop sidebar is visible again). */
         if (bd) bd.classList.remove('visible');
         if (sidebar) sidebar.classList.remove("collapsed");
       }
@@ -15825,119 +14152,13 @@ window.addEventListener('resize', (function() {
   };
 })());
 
-/* ── Mobile: swipe-to-open sidebar + swipe-to-close ── */
-(function initMobileGestures() {
-  if (!("ontouchstart" in window)) return;
-
-  let touchStartX = 0, touchStartY = 0, touchDelta = 0, tracking = false, direction = null;
-  const EDGE_WIDTH = 30;       // px from left edge to start tracking
-  const SWIPE_THRESHOLD = 60;  // px to confirm a swipe
-
-  /* A bottom sheet / portaled panel is a modal surface: a horizontal swipe on
-   * it must NOT reach the sidebar-drawer gesture, otherwise the drawer opens
-   * BEHIND the sheet. Covers #mobileSheet, #mobileFlowSheet, the portaled
-   * timer/optimizer panels, and their shared backdrops. */
-  function _isMobileOverlayOpen() {
-    return !!document.querySelector(
-      ".mobile-bottom-sheet.open, .mobile-panel-portaled.visible, " +
-      ".mobile-panel-backdrop.open, .mobile-bottom-sheet-backdrop.open");
-  }
-
-  document.addEventListener("touchstart", function(e) {
-    if (_isMobileOverlayOpen()) { tracking = false; return; }
-    const t = e.touches[0];
-    touchStartX = t.clientX;
-    touchStartY = t.clientY;
-    touchDelta = 0;
-    direction = null;
-    const sidebar = document.getElementById("sidebar");
-    const isCollapsed = sidebar.classList.contains("collapsed");
-    // Track: swipe from left edge to open, or swipe on open sidebar/backdrop to close
-    if (isCollapsed && touchStartX < EDGE_WIDTH) {
-      tracking = true;
-    } else if (!isCollapsed) {
-      tracking = true;
-    }
-  }, { passive: true });
-
-  document.addEventListener("touchmove", function(e) {
-    if (!tracking) return;
-    const t = e.touches[0];
-    const dx = t.clientX - touchStartX;
-    const dy = t.clientY - touchStartY;
-    // Lock direction on first significant move
-    if (!direction) {
-      if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
-        direction = Math.abs(dx) > Math.abs(dy) ? "horizontal" : "vertical";
-      }
-    }
-    if (direction === "horizontal") {
-      touchDelta = dx;
-    }
-  }, { passive: true });
-
-  document.addEventListener("touchend", function(e) {
-    if (!tracking || direction !== "horizontal") {
-      tracking = false;
-      return;
-    }
-    const sidebar = document.getElementById("sidebar");
-    const isCollapsed = sidebar.classList.contains("collapsed");
-    if (isCollapsed && touchDelta > SWIPE_THRESHOLD) {
-      // Swipe right from edge → open
-      toggleSidebar();
-    } else if (!isCollapsed && touchDelta < -SWIPE_THRESHOLD) {
-      // Swipe left → close
-      toggleSidebar();
-    }
-    tracking = false;
-  }, { passive: true });
-
-  // Mobile: close submenus/dropdowns when tapping outside
-  document.addEventListener("click", function(e) {
-    if (!isMobileViewport()) return;
-    // Close open toolbar submenus
-    document.querySelectorAll(".toolbar-submenu.open").forEach(sub => {
-      if (!sub.contains(/** @type {Node} */ (e.target))) sub.classList.remove("open");
-    });
-    // Close preset dropdown
-    const pw = document.querySelector(".preset-toggle-wrapper.open");
-    if (pw && !pw.contains(/** @type {Node} */ (e.target))) pw.classList.remove("open");
-  });
-})();
-
-/* ── Mobile: auto-collapse sidebar on conversation select ── */
-(function patchMobileConvSelect() {
-  // After the page loads, intercept conversation clicks
-  document.addEventListener("click", function(e) {
-    if (!isDrawerViewport()) return;
-    const convItem = e.target.closest(".conv-item");
-    if (convItem) {
-      // Let the real click handler fire first, then close sidebar
-      setTimeout(() => {
-        const sidebar = document.getElementById("sidebar");
-        if (sidebar && !sidebar.classList.contains("collapsed")) {
-          toggleSidebar();
-        }
-      }, 150);
-    }
-  });
-})();
-
-// Paperclip (Lucide) SVG used inline in the input-send hint where the
-// {clip} token appears. 13px so it sits on the text baseline.
 const _CLIP_SVG = '<svg class="input-hint-clip" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/></svg>';
 
-// Turn a hint template containing the literal `{clip}` token into safe HTML:
-// every non-token segment is HTML-escaped, the token becomes the inline SVG.
 function _renderHintHtml(tmpl) {
   return String(tmpl).split('{clip}').map(escapeHtml).join(_CLIP_SVG);
 }
 
 function _inputSendHintText() {
-  // Returns the footer hint TEMPLATE for the normal (non-image-gen) input mode,
-  // honoring config.inputSendMode and the current i18n language. The returned
-  // string contains a `{clip}` token; render via _renderHintHtml() into innerHTML.
   const m = (typeof config !== 'undefined' && config && config.inputSendMode) === 'ctrl_enter'
     ? 'ctrl_enter' : 'enter';
   try {
@@ -15951,7 +14172,6 @@ function _inputSendHintText() {
 }
 
 function refreshInputSendHint() {
-  // Update the #inputHint footer if we are not in image-gen mode.
   try {
     if (typeof imageGenMode !== 'undefined' && imageGenMode) return;
     const hint = document.getElementById('inputHint');
@@ -15970,21 +14190,12 @@ function _insertNewlineAtCursor(ta) {
 }
 
 function _getSendMode() {
-  // 'enter' (default) — Enter sends, Ctrl+Enter newline
-  // 'ctrl_enter'      — Ctrl+Enter sends, Enter newline
-  // Shift+Enter always inserts a newline regardless of mode.
   const m = (typeof config !== 'undefined' && config && config.inputSendMode) || 'enter';
   return m === 'ctrl_enter' ? 'ctrl_enter' : 'enter';
 }
 
-function _doSendOrGenerate() {
+function _doSendOrGenerate(sendOpts) {
   if (imageGenMode) { runtimeScope.generateImageDirect?.(); return; }
-  /* Empty-send while streaming = "take over from here" arm gesture.
-   * During streaming the composer button IS the Stop button, so pressing
-   * Enter on an empty input is a free, non-conflicting gesture. If autopilot
-   * is on we queue a Goal continuation behind the current accepted turn. A
-   * non-empty send still queues a real message
-   * (which takes priority over autopilot), so this only fires when empty. */
   const _inp = document.getElementById("userInput");
   const _empty = !(_inp && _inp.value.trim())
     && (typeof pendingImages === 'undefined' || pendingImages.length === 0)
@@ -15994,18 +14205,12 @@ function _doSendOrGenerate() {
     const _streaming = _conv && typeof convIsBusy === 'function'
       && convIsBusy(_conv);
     if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) {
-      /* Empty-send = the explicit "hand it over" gesture. ARM creates a
-       * cancellable durable continuation when a turn is currently live. */
       if (typeof _maybeArmAutopilot === 'function') _maybeArmAutopilot();
-      /* If the conversation has already finished (no live task), also KICK so
-       * the VU starts composing the next reply now — there is no end-of-turn
-       * hook to fire otherwise. While streaming, queue settlement dispatches
-       * the explicit continuation through the normal turn lane. */
       if (!_streaming && typeof _kickAutopilot === 'function') _kickAutopilot();
     }
-    return;  // never call sendMessage() with empty input
+    return;
   }
-  sendMessage();
+  sendMessage(sendOpts);
 }
 /* ===== migrated source: main/main_input_handling.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
@@ -16039,6 +14244,15 @@ function handleKeyDown(e) {
   if (e.key === "Enter" && e.shiftKey && !e.ctrlKey) {
     return;
   }
+  // While streaming, Mod+Enter (Cmd+Enter / Ctrl+Enter) sends immediately with
+  // the opposite busy delivery mode (Steer when default is Queue, or vice versa).
+  const _activeConvForKey = typeof getActiveConv === 'function' ? getActiveConv() : null;
+  const _isBusyForKey = Boolean(_activeConvForKey && typeof convIsBusy === 'function' && convIsBusy(_activeConvForKey));
+  if (_isBusyForKey && e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
+    e.preventDefault();
+    _doSendOrGenerate({ invertBusyDelivery: true });
+    return;
+  }
   const mode = _getSendMode();
   if (mode === 'ctrl_enter') {
     // Ctrl+Enter → send; plain Enter → newline (default behavior, don't prevent).
@@ -16050,7 +14264,7 @@ function handleKeyDown(e) {
     // plain Enter — let the textarea insert a newline naturally.
   } else {
     // Default 'enter' mode: Enter → send; Ctrl+Enter → newline.
-    if (e.key === "Enter" && !e.ctrlKey && !e.shiftKey) {
+    if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       e.preventDefault();
       _doSendOrGenerate();
       return;
@@ -16126,13 +14340,17 @@ function _wrapSelectionNoTranslate(textarea) {
 const _THEMES = ["dark", "light", "tofu"];
 
 function _getCurrentTheme() {
-  return localStorage.getItem("claude_ui_theme") || "tofu";
+  try { return localStorage.getItem("claude_ui_theme") || "tofu"; }
+  catch (_) { return "tofu"; }
 }
 function applyTheme(theme) {
   if (!_THEMES.includes(theme)) theme = "tofu";
   /* Always set data-theme attribute — no special "no-attribute" default */
   document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("claude_ui_theme", theme);
+  try { localStorage.setItem("claude_ui_theme", theme); } catch (_) {}
+  if (typeof window.__tofuSyncChromeTheme === "function") {
+    window.__tofuSyncChromeTheme();
+  }
   // Update picker in settings modal
   document.querySelectorAll(".theme-option").forEach((el) => {
     el.classList.toggle("active", el.dataset.theme === theme);
@@ -16179,7 +14397,8 @@ function toggleSidebarSearch() {
     closeSidebarSearch();
   } else {
     wrapper.style.display = "";
-    if (toggle) toggle.classList.add("active");
+    toggle?.classList.add("active");
+    toggle?.setAttribute("aria-expanded", "true");
     const input = document.getElementById("sidebarSearchInput");
     if (input) { input.focus(); input.select(); }
   }
@@ -16190,155 +14409,42 @@ function closeSidebarSearch() {
   const wrapper = document.getElementById("sidebarSearchWrapper");
   const toggle = document.getElementById("sidebarSearchToggle");
   const input = document.getElementById("sidebarSearchInput");
+  const restoreFocus = wrapper?.contains(document.activeElement);
   if (input) input.value = "";
   sidebarSearchQuery = "";
   document.getElementById("sidebarSearchStats")?.classList.remove("visible");
   if (wrapper) wrapper.style.display = "none";
-  if (toggle) toggle.classList.remove("active");
+  toggle?.classList.remove("active");
+  toggle?.setAttribute("aria-expanded", "false");
+  if (restoreFocus) toggle?.focus();
   renderConversationList();
 }
-/* ===== migrated source: diag_collect.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   diag_collect.js — one-click diagnostics collector
-
-   Exposes runtimeScope.__tofuCollectDiagnostics(): a Promise<string> resolving to a
-   JSON blob describing the client's current state. The Android WebView shell's
-   "Copy diagnostics" FAB (tofu-android WebScreen.kt) calls this via
-   evaluateJavascript() and writes the result to the NATIVE clipboard, so a user
-   can hand the maintainer exactly the evidence needed when the SPA is wedged.
-
-   HARD RULE: this must NEVER throw and NEVER depend on app state being healthy.
-   Every field is guarded; a partial blob is more useful than an exception. It
-   is strictly read-only and never creates a second transcript request.
-   ═══════════════════════════════════════════════════════════════════ */
-
-(function () {
-  'use strict';
-
-  function _safe(fn, dflt) {
-    try { return fn(); } catch (_) { return dflt; }
-  }
-
-  /* Snapshot the catalog shell and its authoritative TurnState read model. */
-  function _activeConvSnapshot() {
-    return _safe(function () {
-      var id = (typeof activeConvId !== 'undefined') ? activeConvId : null;
-      if (!id || typeof conversations === 'undefined') return { activeConvId: id };
-      var c = conversations.find(function (x) { return x && x.id === id; });
-      if (!c) return { activeConvId: id, found: false };
-      var state = runtimeScope.ConversationTurnRead?.state?.(c);
-      return {
-        activeConvId: id,
-        found: true,
-        turnSnapshotRequired: !!c._turnSnapshotRequired,
-        inMemoryTurnCount: runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0,
-        serverTurnCount: c._serverTurnCount || 0,
-        revision: state?.conversationRevision || 0,
-        transport: state?.transport || 'unavailable',
-        activeAttemptCount:
-          runtimeScope.ConversationTurnRead?.activeAttemptIds?.(c)?.length || 0,
-        livePhase: state?.livePhase || null,
-      };
-    }, { error: 'activeConv snapshot failed' });
-  }
-
-  function _surfaceSnapshot() {
-    return _safe(function () {
-      var surface = document.querySelector(
-        '[data-conversation-surface="turn-store"]',
-      );
-      if (!surface) return null;
-      return {
-        conversationId: surface.dataset.conversationId || null,
-        revision: Number(surface.dataset.conversationRevision || 0),
-        transport: surface.dataset.transport || null,
-        turnNodeCount: surface.querySelectorAll('[data-turn-id]').length,
-      };
-    }, null);
-  }
-
-  function _conversationSyncConfig() {
-    return {
-      protocol: 'conversation-sync-v3',
-      authority: 'sidecar-turn-store',
-      browserTranscriptCache: 'none',
-    };
-  }
-
-  function _liveStateProbe() {
-    return _safe(function () {
-      var id = (typeof activeConvId !== 'undefined') ? activeConvId : null;
-      if (!id) return { skipped: 'no active conversation' };
-      var state = runtimeScope.ConversationTurnRead?.state?.(id);
-      if (!state) return {
-        protocol: 'conversation-sync-v3',
-        conversationId: id,
-        skipped: 'TurnStore state unavailable',
-      };
-      return {
-        protocol: 'conversation-sync-v3',
-        conversationId: id,
-        revision: state.conversationRevision || 0,
-        transport: state.transport || 'unavailable',
-        turnCount: runtimeScope.ConversationTurnRead?.ordered?.(id)?.length || 0,
-        activeAttemptCount:
-          runtimeScope.ConversationTurnRead?.activeAttemptIds?.(id)?.length || 0,
-        livePhase: state.livePhase || null,
-      };
-    }, { error: 'live TurnStore probe failed' });
-  }
-
-  function _collectDiagnosticsLegacy() {
-    var blob = {
-      collectedAt: new Date().toISOString(),
-      note: 'Tofu client diagnostics — paste this to the maintainer.',
-      location: _safe(function () { return location.href; }, null),
-      userAgent: _safe(function () { return navigator.userAgent; }, null),
-      viewport: _safe(function () {
-        return {
-          innerWidth: window.innerWidth,
-          innerHeight: window.innerHeight,
-          dpr: window.devicePixelRatio,
-          vh100: document.documentElement.style.getPropertyValue('--vh100') || '(unset)',
-        };
-      }, null),
-      bundle: _safe(function () {
-        var s = document.querySelector('script[src*="bundle-"]');
-        return s ? (s.getAttribute('src') || '').replace(/^.*\//, '') : '(dev, unbundled)';
-      }, null),
-      conversationCount: _safe(function () {
-        return (typeof conversations !== 'undefined') ? conversations.length : null;
-      }, null),
-      conversationSync: _conversationSyncConfig(),
-      surface: _surfaceSnapshot(),
-      activeConv: _activeConvSnapshot(),
-      recentLog: _safe(function () { return (runtimeScope.__tofuDiagRing || []).slice(-60); }, []),
-    };
-    blob.liveStateProbe = _liveStateProbe();
-    return Promise.resolve(JSON.stringify(blob, null, 2));
-  }
-
-  /* Prefer the typed, independently cached Vite chunk when it is available.
-   * Keep the full collector above as rollback authority: stale manifests,
-   * blocked module requests, and older Android WebViews must still produce the
-   * diagnostic blob precisely when the rest of the SPA is unhealthy. */
-  runtimeScope.__tofuCollectDiagnostics = function () {
-    var modern = _safe(function () {
-      return window.TofuModules && window.TofuModules.collectDiagnostics;
-    }, null);
-    if (typeof modern === 'function') {
-      try {
-        return Promise.resolve(modern.call(window.TofuModules)).then(
-          function (value) { return value; },
-          function () { return _collectDiagnosticsLegacy(); }
-        );
-      } catch (_) {
-        return _collectDiagnosticsLegacy();
-      }
+/* ===== migrated source: diag_collect_proxy.js ===== */
+/* Demand-loaded proxy for `diag_collect.js` inside `diag-boot-runtime.generated.js`.
+ * Always prefers `window.TofuModules.collectDiagnostics()` first and falls back
+ * to the lazy legacy collector only when needed. */
+runtimeScope.__tofuCollectDiagnostics = function () {
+  const modern = window.TofuModules && window.TofuModules.collectDiagnostics;
+  const fallback = () => {
+    const load = runtimeScope._loadDiagBootRuntime;
+    if (typeof load === 'function') {
+      return Promise.resolve(load()).then(() => (
+        typeof runtimeScope._collectDiagnosticsLegacyImpl === 'function'
+          ? runtimeScope._collectDiagnosticsLegacyImpl()
+          : JSON.stringify({ collectedAt: new Date().toISOString(), error: 'legacy collector unavailable' })
+      ));
     }
-    return _collectDiagnosticsLegacy();
+    return Promise.resolve(JSON.stringify({ collectedAt: new Date().toISOString(), error: 'diagnostics loader unavailable' }));
   };
-})();
+  if (typeof modern === 'function') {
+    try {
+      return Promise.resolve(modern.call(window.TofuModules)).catch(fallback);
+    } catch (_) {
+      return fallback();
+    }
+  }
+  return fallback();
+};
 /* ===== migrated source: main.js ===== */
 /* ═══════════════════════════════════════════
    main.js — Chat Core, Toolbar, Init
@@ -16364,9 +14470,16 @@ function _purgeEmptyConvs() {
      *   conversation AND its project bar state (2026-08-21 report: "switching
      *   conversations loses the project bar's per-conv state"; frontend.log
      *   showed the user re-attaching via mpApplyFolders 4× in 7 minutes). */
+    /* Only purge purely client-local unsaved drafts. Server-backed shells are
+     *   marked `_localOnly = false` when adopted from catalog/coordination
+     *   endpoints; endpoints whose contract omits `rev` (such as
+     *   `CoordinatorConversationPage` in presence.js for `worker-*` rows, and
+     *   `createEmptyChat` in main_toolbar_ui.js) yield 0-turn shells without
+     *   `_serverRev`. Dropping them here caused coordinator groups to re-fetch
+     *   and re-adopt the exact same rows on every conversation switch. */
     const turnCount = runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0;
     const keep = turnCount > 0 || c.id === activeConvId || (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired
-      || !!c.projectPath || Number.isInteger(c._serverRev);
+      || !!c.projectPath || Number.isInteger(c._serverRev) || c._localOnly === false;
     if (!keep) purged.push(`${c.id.slice(0,8)}(turns=${turnCount},srv=${c._serverTurnCount||0},snapshotRequired=${!!c._turnSnapshotRequired})`);
     return keep;
   });
@@ -16396,7 +14509,7 @@ function _reasoningOptionsFor(selection) {
   const ref = selection.modelRef;
   return projectReasoningControl(_reasoningControls,
     ref?.model_id && ref.model_id !== selection.model ? null : ref,
-    selection.preferredProviderId || '',
+    selection.preferredProviderId || (selection._modelIsProvisional && typeof serverProvider !== 'undefined' ? serverProvider : '') || '',
     /* The composer can display a model with no confirmed v2 ref yet: a
      * provisional server default painted before modelRef is resolved, or a
      * fresh conversation that never stored one. A null ref would project
@@ -16485,27 +14598,42 @@ function _applyModelUI(modelId) {
   const _extRuntime = !_provisional && config.externalRuntime && typeof config.externalRuntime === 'object'
     ? config.externalRuntime : null;
   const _matchedRow = _registeredModels.find(m => m.model_id === modelId
-    && Boolean(m.external_runtime) === Boolean(_extRuntime));
+    && Boolean(m.external_runtime) === Boolean(_extRuntime))
+    || _registeredModels.find(m => m.model_id === modelId);
   const brand = _extRuntime
     ? (_matchedRow?.brand || _extRuntime.subscription || 'antigravity')
     : (typeof _modelBrand === 'function'
-      ? _modelBrand(modelId)
+      ? _modelBrand(modelId, _matchedRow?.creator_id)
       : (typeof _detectBrand === 'function' ? _detectBrand(modelId) : 'generic'));
   const shortName = (_matchedRow && _matchedRow.display_name && _matchedRow.display_name !== _matchedRow.model_id)
     ? _matchedRow.display_name
     : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
-  const depth = _composerDepthIntent(config.thinkingDepth);
+  const depthIntent = config.thinkingDepth === 'persistent'
+    ? _routeThinkingDepth(config.thinkingDepth) : _composerDepthIntent(config.thinkingDepth);
+  const effectiveDepth = _routeThinkingDepth(config.thinkingDepth);
+  const badgeDepth = effectiveDepth && effectiveDepth !== 'default' ? effectiveDepth : depthIntent;
   const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
   const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
-    if (!modelBadge) return;
-    if (isThinking && depth !== 'off') {
-      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-    } else modelBadge.textContent = shortName;
+    if (modelBadge) {
+      if (isThinking && badgeDepth !== 'off') {
+        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[badgeDepth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[badgeDepth] || badgeDepth}`;
+      } else modelBadge.textContent = shortName;
+    }
+    const effortBadge = document.getElementById("presetEffortBadge");
+    if (effortBadge) {
+      if (isThinking && badgeDepth && badgeDepth !== 'off') {
+        effortBadge.textContent = THINKING_DEPTH_LABELS[badgeDepth] || badgeDepth;
+        effortBadge.hidden = false;
+      } else {
+        effortBadge.textContent = '';
+        effortBadge.hidden = true;
+      }
+    }
   };
   if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
-    _updateDepthButtons(depth);
+    _updateDepthButtons(depthIntent);
     paintBadge();
     if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
     return;
@@ -16530,7 +14658,7 @@ function _applyModelUI(modelId) {
       if (brand !== 'generic' && typeof _brandSvg === 'function') {
         iconEl.innerHTML = _brandSvg(brand, 12);
       } else if (isThinking) {
-        iconEl.innerHTML = _DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK;
+        iconEl.innerHTML = _DEPTH_ICONS[badgeDepth] || _DEPTH_ICON_FALLBACK;
       } else {
         iconEl.textContent = '';
       }
@@ -16538,7 +14666,7 @@ function _applyModelUI(modelId) {
   }
 
   if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
-  _updateDepthButtons(depth);
+  _updateDepthButtons(depthIntent);
 
   /* Show/hide the thinking-depth section. It now lives INSIDE the model
    * dropdown (folded out of the toolbar row), so its visibility no longer
@@ -16555,12 +14683,37 @@ function _applyModelUI(modelId) {
    * so the same token count maps to a different fill % and zone. */
   if (typeof runtimeScope.updateContextBar === 'function') runtimeScope.updateContextBar();
 }
+/** Zero-layout visibility check for the composer so hidden workspaces and
+ *  paper reading mode never force synchronous layout via `offsetParent` or
+ *  `getComputedStyle`. */
+function _isComposerHidden() {
+  if (typeof document === 'undefined') return true;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return true;
+  const ws = document.body?.dataset?.workspace;
+  if (ws === 'devices' || ws === 'knowledge' || ws === 'paper') return true;
+  const area = document.querySelector('.input-area');
+  if (area) {
+    if (area.hidden || area.style.display === 'none') return true;
+    const wrapper = area.closest('.chat-wrapper');
+    if (wrapper && (wrapper.hidden || wrapper.style.display === 'none')) return true;
+    if (area.closest('.paper-preview-open[data-paper-preview-reading="true"]')) return true;
+  } else if (document.querySelector('.paper-preview-open[data-paper-preview-reading="true"]')) {
+    return true;
+  }
+  return false;
+}
+
 /* _scheduleReflow: coalesce multiple _reflowToolbar requests into a single
  * rAF callback.  Without this, rapid UI changes (e.g. _resetToolsToDefaults
  * calling _applyModelUI + _applyImageGenUI) would each schedule their own
  * _reflowToolbar, causing 2-3× redundant forced-layout cycles per frame. */
 let _reflowPending = false;
+let _reflowDeferredWhileHidden = false;
 function _scheduleReflow() {
+  if (_isComposerHidden()) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
   if (_reflowPending) return;
   _reflowPending = true;
   requestAnimationFrame(() => {
@@ -16581,54 +14734,27 @@ function _scheduleReflow() {
  *   4. (Removed) --chat-w is no longer synced — chat area is decoupled.
  */
 let _lastToolbarReflowSig = '';
+let _lastToolbarReflowAtFloor = false;
+let _cachedToolbarViewportWidth = 0;
+/* Matches the widest `@container composer-box (max-width:880px)` rule in
+ * frontend/src/styles/application/05-paper-report-media.css; above this
+ * content-box width, blowing `--toolbar-w` out to 9999px cannot alter
+ * container-query visibility, gap, or padding. */
+const _COMPOSER_BOX_CQ_MAX_WIDTH = 880;
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('resize', () => {
+    _cachedToolbarViewportWidth = 0;
+  }, { passive: true });
+}
 
-function _reflowToolbar() {
-  const inputBox = document.querySelector('.input-box');
-  const isIgMode = inputBox && inputBox.classList.contains('ig-active');
-  const bar = document.querySelector(isIgMode ? '.ig-toolbar' : '.input-actions');
-  if (!bar) return;
-  const inputInner = document.querySelector('.input-inner');
-  if (!inputInner) return;
-
-  /* Bail if the input area is hidden (e.g. Paper Reading Mode sets
-   * .input-area display:none). While hidden, every child's
-   * getBoundingClientRect() returns width 0, so the measured sum collapses
-   * and we'd write the Math.max(480) floor → a scrunched toolbar that
-   * persists after returning to chat. Skip entirely; exitPaperMode()
-   * re-runs the reflow once the area is visible again. */
-  if (inputInner.offsetParent === null) return;
-
-  /* Skip the 9999px blow-out + forced synchronous layout when neither the
-   * toolbar's visible child structure/labels nor viewport/theme/font status
-   * changed since the last settled measurement. */
-  const vw = document.documentElement.clientWidth;
-  const theme = document.documentElement.getAttribute('data-theme') || '';
-  const fontStatus = (document.fonts && document.fonts.status) || '';
-  let sig = (isIgMode ? '1' : '0') + '|' + vw + '|' + theme + '|' + fontStatus;
-  for (const ch of bar.children) {
-    if (ch.classList.contains('ig-flex')) continue;
-    sig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
-      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+function _hasInlineHiddenAncestor(el) {
+  for (let node = el; node; node = node.parentElement) {
+    if (node.hidden || (node.style && node.style.display === 'none')) return true;
   }
-  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w');
-  if (existingToolbarW && sig === _lastToolbarReflowSig) return;
+  return false;
+}
 
-  /* 1. Blow out max-width so toolbar lays out naturally */
-  inputInner.style.transition = 'none';
-  inputInner.style.setProperty('--toolbar-w', '9999px');
-
-  /* 2. Measure children's natural width using getBoundingClientRect for
-   *    sub-pixel accuracy (offsetWidth rounds to integer, losing ~0.5px
-   *    per child — with 10+ children this can undercount by 5-8px,
-   *    causing the model name to be truncated).
-   *    Skip .ig-flex spacer — it has flex:1 so at 9999px it expands
-   *    to fill all available space, inflating the sum enormously.
-   *    Include horizontal margins — they sit outside the border box
-   *    but consume space in flex layout on top of gap.
-   *    IMPORTANT: Skip margin-left/right = 'auto' — getComputedStyle
-   *    resolves auto margins to the USED value (the pixel amount of
-   *    distributed free space). At --toolbar-w: 9999px, an auto margin
-   *    resolves to thousands of px, grossly inflating the measurement. */
+function _measureToolbarContentWidth(bar, barStyle) {
   let w = 0;
   let visibleKids = 0;
   for (const ch of bar.children) {
@@ -16649,18 +14775,84 @@ function _reflowToolbar() {
     w += rect.width + ml + mr;
     visibleKids++;
   }
-  const style = getComputedStyle(bar);
+  const style = barStyle || getComputedStyle(bar);
   const gap = parseFloat(style.gap) || parseFloat(style.columnGap) || 0;
   const padL = parseFloat(style.paddingLeft) || 0;
   const padR = parseFloat(style.paddingRight) || 0;
-  w += gap * Math.max(0, visibleKids - 1) + padL + padR;
+  return w + gap * Math.max(0, visibleKids - 1) + padL + padR;
+}
 
-  /* 3. Clamp to viewport and apply.
-   *    Round up (ceil) so sub-pixel fractions don't cause compression.
-   *    Add 1px safety margin to absorb any remaining rounding in
-   *    browser's gap/margin computation that getBoundingClientRect
-   *    might not perfectly capture. */
-  w = Math.ceil(w) + 1;
+function _writeToolbarWidth(inputInner, nextToolbarW, currentToolbarW) {
+  if (nextToolbarW === currentToolbarW) return;
+  inputInner.style.transition = 'none';
+  inputInner.style.setProperty('--toolbar-w', nextToolbarW);
+  /* Re-enable transition after a frame so the initial set is instant */
+  requestAnimationFrame(() => {
+    inputInner.style.transition = '';
+  });
+}
+
+function _reflowToolbar() {
+  if (_isComposerHidden()) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
+  const inputBox = document.querySelector('.input-box');
+  const isIgMode = inputBox && inputBox.classList.contains('ig-active');
+  const bar = document.querySelector(isIgMode ? '.ig-toolbar' : '.input-actions');
+  if (!bar) return;
+  const inputInner = document.querySelector('.input-inner');
+  if (!inputInner) return;
+
+  /* Zero-layout visibility guard for detached or inline-hidden nodes so
+   * hidden states never trigger offsetParent layout before the signature check. */
+  if (inputInner.isConnected === false || bar.isConnected === false
+      || _hasInlineHiddenAncestor(inputInner) || _hasInlineHiddenAncestor(bar)) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
+
+  /* Check the pure-DOM/state signature BEFORE any layout read (offsetParent,
+   * documentElement.clientWidth, scrollWidth, getComputedStyle, or
+   * getBoundingClientRect) so repeated calls when neither the toolbar nor the
+   * viewport changed perform 0 layout reads and 0 style writes. */
+  const theme = document.documentElement.getAttribute('data-theme') || '';
+  const fontStatus = (document.fonts && document.fonts.status) || '';
+  let domSig = (isIgMode ? '1' : '0') + '|' + theme + '|' + fontStatus;
+  for (const ch of bar.children) {
+    if (ch.classList.contains('ig-flex')) continue;
+    domSig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
+      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+  }
+  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w').trim();
+  if (_cachedToolbarViewportWidth > 0) {
+    const cachedSig = _cachedToolbarViewportWidth + '|' + domSig;
+    if (cachedSig === _lastToolbarReflowSig && (existingToolbarW || _lastToolbarReflowAtFloor)) {
+      _reflowDeferredWhileHidden = false;
+      return;
+    }
+  }
+
+  /* Bail if the input area is still hidden by CSS (e.g. narrow-viewport
+   * media queries). Checked only on signature miss / after resize so unchanged
+   * repeated calls never force synchronous layout. While hidden, every child's
+   * getBoundingClientRect() returns width 0, so the measured sum collapses
+   * and we'd write the floor → a scrunched toolbar that persists after
+   * returning to chat. Skip entirely; becoming visible again re-runs the
+   * reflow via _mirrorRailGeometry() / exitPaperMode(). */
+  if (inputInner.offsetParent === null) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
+  _reflowDeferredWhileHidden = false;
+
+  const vw = _cachedToolbarViewportWidth > 0
+    ? _cachedToolbarViewportWidth
+    : document.documentElement.clientWidth;
+  if (vw > 0) _cachedToolbarViewportWidth = vw;
+  const sig = vw + '|' + domSig;
+  if (sig === _lastToolbarReflowSig && (existingToolbarW || _lastToolbarReflowAtFloor)) return;
+
   const maxW = vw - 48; /* 24px padding each side */
   /* Floor the composer to the chat reading column so the input box lines up
    * with the Turns above it, instead of collapsing to the (now much
@@ -16678,7 +14870,7 @@ function _reflowToolbar() {
    * composer at ~1178px under an 820px message column, i.e. an input box
    * visibly wider than the text it belongs to. Measured desync in every
    * roomy state before this changed; guarded by the composer-alignment
-   * assertion in tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+   * assertion in packages/tofu-turn-lifecycle/tests. */
   let readingFloor = 820;
   const chatInner = document.querySelector('.chat-inner');
   if (chatInner) {
@@ -16686,16 +14878,92 @@ function _reflowToolbar() {
       getComputedStyle(chatInner).getPropertyValue('--msg-measure'));
     if (mw && isFinite(mw)) readingFloor = mw;
   }
-  w = Math.min(Math.max(w, readingFloor), maxW);
   /* Add border width of .input-box (varies by theme: 1.5px default, 2.5px tofu) */
-  const boxBorder = inputBox
-    ? (parseFloat(getComputedStyle(inputBox).borderLeftWidth) || 0)
-      + (parseFloat(getComputedStyle(inputBox).borderRightWidth) || 0)
+  const boxCs = inputBox ? getComputedStyle(inputBox) : null;
+  const boxBorder = boxCs
+    ? (parseFloat(boxCs.borderLeftWidth) || 0)
+      + (parseFloat(boxCs.borderRightWidth) || 0)
     : 3;
-  w += boxBorder;
+  const clampedFloor = (Math.min(readingFloor, maxW) + boxBorder) + 'px';
+  const barClientW = bar.clientWidth;
+  const barScrollW = bar.scrollWidth;
+  /* Fast path: when the toolbar already fits at the reading floor (either
+   * using CSS's default fallback or already pinned to `clampedFloor`), skip
+   * the 9999px write-read-write blow-out completely. An existing oversized
+   * `--toolbar-w` (`existingToolbarW !== '' && existingToolbarW !== clampedFloor`)
+   * still runs measurement so removing or shrinking a button can collapse it. */
+  if (barClientW > 0 && barScrollW <= barClientW
+      && (!existingToolbarW || existingToolbarW === clampedFloor)) {
+    _lastToolbarReflowSig = sig;
+    _lastToolbarReflowAtFloor = !existingToolbarW;
+    return;
+  }
+  /* When the viewport cap is already at or below the reading floor, the final
+   * clamped width is unconditionally `clampedFloor` regardless of child width. */
+  if (readingFloor >= maxW) {
+    _lastToolbarReflowSig = sig;
+    _lastToolbarReflowAtFloor = false;
+    _writeToolbarWidth(inputInner, clampedFloor, existingToolbarW);
+    return;
+  }
+  /* When an expanded single-row toolbar already fits without overflow above the
+   * widest composer-box container query breakpoint, measure in place inside the
+   * same read phase (0 writes). If slack remains (no flex-shrink compression),
+   * skip the 9999px blow-out and skip writing `--toolbar-w` when unchanged. */
+  if (!isIgMode && inputBox && boxCs && barClientW > 0 && barScrollW <= barClientW) {
+    const boxContentW = inputBox.clientWidth
+      - (parseFloat(boxCs.paddingLeft) || 0)
+      - (parseFloat(boxCs.paddingRight) || 0);
+    if (boxContentW > _COMPOSER_BOX_CQ_MAX_WIDTH) {
+      const barStyle = getComputedStyle(bar);
+      const isSingleRow = (barStyle.flexDirection === 'row' || barStyle.flexDirection === 'row-reverse')
+        && barStyle.flexWrap === 'nowrap';
+      if (isSingleRow) {
+        const barBorderX = (parseFloat(barStyle.borderLeftWidth) || 0)
+          + (parseFloat(barStyle.borderRightWidth) || 0);
+        const barInnerW = bar.getBoundingClientRect().width - barBorderX;
+        const naturalInPlace = Math.ceil(_measureToolbarContentWidth(bar, barStyle)) + 1;
+        if (naturalInPlace <= barInnerW) {
+          const nextToolbarW = (Math.min(Math.max(naturalInPlace, readingFloor), maxW) + boxBorder) + 'px';
+          _lastToolbarReflowSig = sig;
+          _lastToolbarReflowAtFloor = false;
+          _writeToolbarWidth(inputInner, nextToolbarW, existingToolbarW);
+          return;
+        }
+      }
+    }
+  }
+
+  /* 1. Blow out max-width so a constrained, overflowing, wrapped, or IG-mode
+   *    toolbar lays out naturally */
+  inputInner.style.transition = 'none';
+  inputInner.style.setProperty('--toolbar-w', '9999px');
+
+  /* 2. Measure children's natural width using getBoundingClientRect for
+   *    sub-pixel accuracy (offsetWidth rounds to integer, losing ~0.5px
+   *    per child — with 10+ children this can undercount by 5-8px,
+   *    causing the model name to be truncated).
+   *    Skip .ig-flex spacer — it has flex:1 so at 9999px it expands
+   *    to fill all available space, inflating the sum enormously.
+   *    Include horizontal margins — they sit outside the border box
+   *    but consume space in flex layout on top of gap. */
+  const measured = _measureToolbarContentWidth(bar);
+
+  /* 3. Clamp to viewport and apply.
+   *    Round up (ceil) so sub-pixel fractions don't cause compression.
+   *    Add 1px safety margin to absorb any remaining rounding in
+   *    browser's gap/margin computation that getBoundingClientRect
+   *    might not perfectly capture.
+   *    Always restore the resolved value unless it is literally `9999px`,
+   *    because step 1 temporarily overwrote `--toolbar-w` with `9999px`. */
+  const w = Math.min(Math.max(Math.ceil(measured) + 1, readingFloor), maxW) + boxBorder;
+  const nextToolbarW = w + 'px';
 
   _lastToolbarReflowSig = sig;
-  inputInner.style.setProperty('--toolbar-w', w + 'px');
+  _lastToolbarReflowAtFloor = false;
+  if (nextToolbarW !== '9999px') {
+    inputInner.style.setProperty('--toolbar-w', nextToolbarW);
+  }
 
   /* Re-enable transition after a frame so the initial set is instant */
   requestAnimationFrame(() => {
@@ -16709,18 +14977,14 @@ function _reflowToolbar() {
  * may need more space. */
 if (document.fonts && document.fonts.ready) {
   document.fonts.ready.then(() => {
-    /* Suppress the .input-inner max-width .4s transition for THIS re-snap.
-     * With preload the metrics usually already match (no-op), but on a cold
-     * cache the glyph widths still change here — without this guard the width
-     * delta animates as a visible 0.4s "settle". Restore the transition on the
-     * next frame so genuine user-driven width changes still animate. */
-    const inner = document.querySelector('.input-inner');
-    const prev = inner ? inner.style.transition : null;
-    if (inner) inner.style.transition = 'none';
-    _reflowToolbar();
-    if (inner) {
-      requestAnimationFrame(() => { inner.style.transition = prev || ''; });
+    if (_isComposerHidden()) {
+      _reflowDeferredWhileHidden = true;
+      return;
     }
+    /* Route through _scheduleReflow() so hidden boots never mutate
+     * .input-inner transition or force layout synchronously; _reflowToolbar()
+     * suppresses and restores the transition whenever it re-measures. */
+    _scheduleReflow();
   });
 }
 /* _mirrorRailGeometry: copy the rail grant (--rail-w/--rail-gap) from
@@ -16738,7 +15002,7 @@ if (document.fonts && document.fonts.ready) {
  * every pixel beyond measure+avatar+gap up to a cap, and squeezes below its
  * 232px floor before the text measure may drop under its 700px floor. The
  * constants mirror the .chat-inner grant comment in 01-shell-navigation.css
- * and the derived floor in tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+ * and the derived floor in packages/tofu-turn-lifecycle/tests. */
 const _RAIL_MIN_PANE = 1056;
 const _RAIL_GAP = 24;
 const _RAIL_CAP = 480;
@@ -16761,11 +15025,51 @@ function _adaptiveRailWidth(paneW, msgMeasure) {
   return Math.min(Math.max(floor, surplus), _RAIL_CAP);
 }
 
-function _mirrorRailGeometry() {
+let _lastRailPaneWidth = 0;
+let _railMirrorRaf = null;
+let _railMirrorToken = 0;
+function _cancelRailMirrorFrame() {
+  _railMirrorToken += 1;
+  if (_railMirrorRaf !== null) {
+    const id = _railMirrorRaf;
+    _railMirrorRaf = null;
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
+  }
+}
+function _mirrorRailGeometry(entries) {
+  const hasEntry = Array.isArray(entries) && entries.length > 0;
+  /* Cancel any pending coalesced RO write before proceeding so a newer RO
+   * update or a synchronous call (e.g. syncConvDockLayout) cannot be
+   * overwritten by a stale frame. */
+  _cancelRailMirrorFrame();
+  if (!hasEntry && _isComposerHidden()) {
+    _lastRailPaneWidth = 0;
+    return;
+  }
   const chatInner = document.querySelector('.chat-inner');
   const inputInner = document.querySelector('.input-inner');
-  const cont = document.querySelector('.chat-container');
   if (!chatInner || !inputInner) return;
+  /* Skip the write when unchanged — a no-op setProperty still invalidates
+   * style, and the RO fires per frame during the drawer/sidebar animation.
+   * 02-composer-geometry.css already defaults .input-inner's --rail-w and
+   * --rail-gap to 0px, so remove inline properties when granted === 0 instead
+   * of writing '0px' onto .input-inner right before sibling ROs run. */
+  const syncVar = (el, name, value) => {
+    if (el.style.getPropertyValue(name) === value) return;
+    if (value) el.style.setProperty(name, value);
+    else el.style.removeProperty(name);
+  };
+  const applyVars = (rw, rg) => {
+    syncVar(chatInner, '--rail-w', rw);
+    syncVar(chatInner, '--rail-gap', rg);
+    syncVar(inputInner, '--rail-w', rw);
+    syncVar(inputInner, '--rail-gap', rg);
+  };
+  const dockOpen = Boolean(document.body?.classList.contains('conv-dock-open'));
+  if (!hasEntry && dockOpen) {
+    applyVars('', '');
+    return;
+  }
   /* Compute the grant HERE from .chat-container's inline size — the exact
    * pane (viewport − sidebar − drawer), the same width the `chatpane`
    * container query keys on. A percentage or cqw inside the CSS grid-track
@@ -16776,31 +15080,78 @@ function _mirrorRailGeometry() {
    * SAME drawer margin-right, so the two bands always share one width and
    * one grant). .chat-inner's inline value overrides the stylesheet's 232px
    * fallback; clearing it (no rail) restores the stylesheet default. */
-  const paneW = cont ? cont.clientWidth : 0;
-  const msgMeasure = parseFloat(
-    getComputedStyle(chatInner).getPropertyValue('--msg-measure')) || 820;
-  const granted = _adaptiveRailWidth(paneW, msgMeasure);
+  const entryWidth = hasEntry ? entries[0]?.contentRect?.width : undefined;
+  const cont = Number.isFinite(entryWidth) ? null : document.querySelector('.chat-container');
+  const paneW = Number.isFinite(entryWidth) ? entryWidth : (cont ? cont.clientWidth : 0);
+  if (paneW <= 0) {
+    _lastRailPaneWidth = 0;
+    return;
+  }
+  const wasHidden = _lastRailPaneWidth === 0;
+  _lastRailPaneWidth = paneW;
+  let granted = 0;
+  if (!dockOpen && paneW >= _RAIL_MIN_PANE) {
+    const msgMeasure = parseFloat(
+      getComputedStyle(chatInner).getPropertyValue('--msg-measure')) || 820;
+    granted = _adaptiveRailWidth(paneW, msgMeasure);
+  }
   const rw = granted > 0 ? granted + 'px' : '';
   const rg = granted > 0 ? _RAIL_GAP + 'px' : '';
-  /* Skip the write when unchanged — a no-op setProperty still invalidates
-   * style, and the RO fires per frame during the drawer/sidebar animation. */
-  if (chatInner.style.getPropertyValue('--rail-w') !== rw)
-    chatInner.style.setProperty('--rail-w', rw);
-  if (chatInner.style.getPropertyValue('--rail-gap') !== rg)
-    chatInner.style.setProperty('--rail-gap', rg);
-  const outRW = granted > 0 ? granted + 'px' : '0px';
-  const outRG = granted > 0 ? _RAIL_GAP + 'px' : '0px';
-  if (inputInner.style.getPropertyValue('--rail-w') !== outRW)
-    inputInner.style.setProperty('--rail-w', outRW);
-  if (inputInner.style.getPropertyValue('--rail-gap') !== outRG)
-    inputInner.style.setProperty('--rail-gap', outRG);
+  const changed = chatInner.style.getPropertyValue('--rail-w') !== rw
+    || chatInner.style.getPropertyValue('--rail-gap') !== rg
+    || inputInner.style.getPropertyValue('--rail-w') !== rw
+    || inputInner.style.getPropertyValue('--rail-gap') !== rg;
+  if (changed) {
+    if (hasEntry && typeof requestAnimationFrame === 'function') {
+      /* Defer RO custom-property writes into a single rAF so sibling
+       * ResizeObserver callbacks (e.g. paneResize) read clean post-layout
+       * geometry without write-before-read style invalidation. */
+      const token = ++_railMirrorToken;
+      const id = requestAnimationFrame(() => {
+        if (token !== _railMirrorToken) return;
+        _railMirrorRaf = null;
+        _railMirrorToken += 1;
+        applyVars(rw, rg);
+      });
+      if (token === _railMirrorToken) _railMirrorRaf = id;
+    } else {
+      applyVars(rw, rg);
+    }
+  }
+  if (wasHidden && _reflowDeferredWhileHidden) {
+    _reflowDeferredWhileHidden = false;
+    _scheduleReflow();
+  }
 }
 function _installRailGeometryMirror() {
-  _mirrorRailGeometry();
+  const hidden = _isComposerHidden();
+  if (hidden) {
+    _lastRailPaneWidth = 0;
+    _reflowDeferredWhileHidden = true;
+  }
   const cont = document.querySelector('.chat-container');
   if (cont && typeof ResizeObserver === 'function') {
-    try { new ResizeObserver(_mirrorRailGeometry).observe(cont); }
-    catch (err) { console.warn('rail-geometry mirror ResizeObserver failed:', err); }
+    /* Rely on ResizeObserver's initial delivery instead of forcing a
+     * synchronous clientWidth layout flush during boot. */
+    let observer = null;
+    try {
+      observer = new ResizeObserver(_mirrorRailGeometry);
+      observer.observe(cont);
+      if (typeof retainedCompositionLifecycle !== 'undefined') {
+        retainedCompositionLifecycle.add(() => {
+          observer?.disconnect();
+          observer = null;
+          _cancelRailMirrorFrame();
+        });
+      }
+    } catch (err) {
+      observer?.disconnect();
+      observer = null;
+      console.warn('rail-geometry mirror ResizeObserver failed:', err);
+      if (!hidden) _mirrorRailGeometry();
+    }
+  } else if (!hidden && typeof ResizeObserver !== 'function') {
+    _mirrorRailGeometry();
   }
 }
 
@@ -16808,7 +15159,7 @@ function _installRailGeometryMirror() {
 function selectThinkingDepth(depth) {
 
   const controls = _composerReasoningOptions();
-  if (controls && !controls.levels.includes(depth)) return;
+  if (depth === 'persistent' ? !controls?.persistent : controls && !controls.levels.includes(depth)) return;
   config.thinkingDepth = depth;
   /* The legacy compatibility toggle is server-derived from thinkingDepth at
    * submission; no client-side enabled mirror is kept. */
@@ -16827,6 +15178,16 @@ function selectThinkingDepth(depth) {
       modelBadge.textContent = shortName;
     } else {
       modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+    }
+  }
+  const effortBadge = document.getElementById("presetEffortBadge");
+  if (effortBadge) {
+    if (depth && depth !== 'off') {
+      effortBadge.textContent = THINKING_DEPTH_LABELS[depth] || depth;
+      effortBadge.hidden = false;
+    } else {
+      effortBadge.textContent = '';
+      effortBadge.hidden = true;
     }
   }
   const toggle = document.getElementById("presetToggle");
@@ -16852,14 +15213,63 @@ function selectThinkingDepth(depth) {
 
   catch (e) { debugLog(`[selectThinkingDepth] localStorage save failed: ${e.message}`, 'error'); }
 }
+runtimeScope.selectThinkingDepth = selectThinkingDepth;
 
-// Narrow retained adapter; remove with the remaining composer model UI migration.
-const _thinkingDepthSlider = createThinkingDepthSlider({
-  document, translate: (key) => t(key), commit: (depth) => selectThinkingDepth(depth),
+// Demand-loaded interactive slider widget; pure depth policy lives in thinking-depth-policy.ts.
+let _thinkingDepthSliderImpl = null;
+let _thinkingDepthSliderPromise = null;
+let _thinkingDepthSliderDestroyed = false;
+let _thinkingDepthSliderLastSync = null;
+function _ensureThinkingDepthSlider() {
+  if (_thinkingDepthSliderDestroyed) return Promise.resolve(null);
+  if (_thinkingDepthSliderImpl) return Promise.resolve(_thinkingDepthSliderImpl);
+  if (!_thinkingDepthSliderPromise) {
+    _thinkingDepthSliderPromise = loadLazyFeature(
+      'thinkingDepthSlider', () => import('../features/thinking-depth-slider'),
+    ).then(({ createThinkingDepthSlider }) => {
+      if (_thinkingDepthSliderDestroyed) return null;
+      _thinkingDepthSliderImpl = createThinkingDepthSlider({
+        document, translate: (key) => t(key), commit: (depth) => selectThinkingDepth(depth),
+      });
+      if (_thinkingDepthSliderLastSync) {
+        _thinkingDepthSliderImpl.sync(_thinkingDepthSliderLastSync[0], _thinkingDepthSliderLastSync[1]);
+      }
+      return _thinkingDepthSliderImpl;
+    }).catch((error) => {
+      _thinkingDepthSliderPromise = null;
+      console.warn('[ThinkingDepthSlider] lazy load failed:', error);
+      return null;
+    });
+  }
+  return _thinkingDepthSliderPromise;
+}
+if (typeof document !== 'undefined') {
+  const _wakeThinkingSlider = (event) => {
+    const target = event?.target;
+    if (target instanceof Element && target.closest('[data-thinking-depth-slider], #modelPickerTrigger, #modelDropdown')) {
+      void _ensureThinkingDepthSlider();
+    }
+  };
+  document.addEventListener('pointerdown', _wakeThinkingSlider, { capture: true, passive: true });
+  document.addEventListener('focusin', _wakeThinkingSlider, { capture: true, passive: true });
+  retainedCompositionLifecycle.add(() => {
+    document.removeEventListener('pointerdown', _wakeThinkingSlider, true);
+    document.removeEventListener('focusin', _wakeThinkingSlider, true);
+  });
+}
+retainedCompositionLifecycle.add(() => {
+  _thinkingDepthSliderDestroyed = true;
+  _thinkingDepthSliderImpl?.destroy();
 });
-retainedCompositionLifecycle.add(() => _thinkingDepthSlider.destroy());
 function _updateDepthButtons(activeDepth) {
-  _thinkingDepthSlider.sync(activeDepth, _composerReasoningOptions() ?? _isThinkingCapable(config.model));
+  const options = _composerReasoningOptions() ?? _isThinkingCapable(config.model);
+  _thinkingDepthSliderLastSync = [activeDepth, options];
+  if (_thinkingDepthSliderImpl) {
+    _thinkingDepthSliderImpl.sync(activeDepth, options);
+  } else if (typeof window !== 'undefined' && typeof requestAnimationFrame === 'function') {
+    // Load asynchronously after first paint so visible slider tracks sync cleanly without taxing startup.
+    requestAnimationFrame(() => { void _ensureThinkingDepthSlider(); });
+  }
 }
 function _applySearchModeUI(mode) {
   // 'single' is a retired mode — fold legacy values into 'multi'.
@@ -16876,6 +15286,7 @@ function _applySearchModeUI(mode) {
   const toggle = document.getElementById("searchModeToggle");
   if (toggle) {
     toggle.setAttribute("data-mode", searchMode);
+    toggle.setAttribute("aria-pressed", String(searchMode !== "off"));
     toggle.querySelector(".sm-label").textContent = titles[searchMode];
     toggle.querySelector(".sm-mode-pill").textContent = labels[searchMode];
   }
@@ -16940,7 +15351,7 @@ function _applyMemoryUI(enabled) {
   /* memory.js is DEFERRED (Epic-E sub-9): the modal button painter is
    * absent until the lazy ESM domain lands — gate, or the composer-settings
    * application path throws ReferenceError. */
-  if (typeof _updateMemoryModalBtn === 'function') _updateMemoryModalBtn();
+  runtimeScope._updateMemoryModalBtn?.();
 }
 function _applyImageGenToolUI(enabled) {
   imageGenEnabled = !!enabled;
@@ -16955,6 +15366,34 @@ function toggleImageGenTool() {
   debugLog(`Image Gen Tool: ${imageGenEnabled ? 'ON' : 'OFF'}`, imageGenEnabled ? 'success' : 'info');
 }
 const _GATEWAY_TOOLS = new Set(['search_tools', 'execute', 'execute_tools', 'execute_program']);
+let toolProfile = 'full';
+function _normalizeToolProfile(raw) {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (clean === 'minimal' || clean === 'minimal_coding' || clean === 'minimal-coding') return 'minimal';
+  if (clean === 'coding' || clean === 'coding_with_search' || clean === 'coding-with-search') return 'coding';
+  return 'full';
+}
+function _applyToolProfileUI(profile) {
+  toolProfile = _normalizeToolProfile(profile);
+  document.getElementById('convToolsTrigger')?.classList.toggle(
+    'has-active',
+    disabledTools.length > 0 || toolProfile !== 'full',
+  );
+  runtimeScope._onConversationToolProfileChanged?.(toolProfile);
+}
+function getConversationToolProfile() { return toolProfile; }
+function setConversationToolProfile(nextProfile) {
+  const clean = _normalizeToolProfile(nextProfile);
+  if (clean === toolProfile) return false;
+  _applyToolProfileUI(clean);
+  const conv = getActiveConv();
+  if (conv) {
+    conv.toolProfile = clean;
+    reconcileConversationCatalogMetadata(null);
+    scheduleConversationSettingsPersist(conv, 150);
+  }
+  return true;
+}
 function _normalizeDisabledToolRules(raw) {
   if (!Array.isArray(raw)) return [];
   const seen = new Set();
@@ -16969,7 +15408,10 @@ function _normalizeDisabledToolRules(raw) {
 function _applyDisabledToolsUI(list) {
   disabledTools = _normalizeDisabledToolRules(list);
   const count = disabledTools.length;
-  document.getElementById('convToolsTrigger')?.classList.toggle('has-active', count > 0);
+  document.getElementById('convToolsTrigger')?.classList.toggle(
+    'has-active',
+    count > 0 || (typeof toolProfile !== 'undefined' && toolProfile !== 'full'),
+  );
   const badge = document.getElementById('convToolsDisabledBadge');
   if (badge) {
     badge.textContent = count > 0 ? `-${count}` : '';
@@ -17038,11 +15480,14 @@ function restoreAllConversationTools() {
 if (typeof window !== 'undefined') {
   Object.assign(runtimeScope, {
     _applyDisabledToolsUI,
+    _applyToolProfileUI,
     _getActiveConvId: () => getActiveConv()?.id || '',
     getConversationDisabledTools,
     setConversationToolDisabled,
     toggleConversationToolDisabled,
     restoreAllConversationTools,
+    getConversationToolProfile,
+    setConversationToolProfile,
   });
 }
 function _applyHumanGuidanceUI(enabled) {
@@ -17090,6 +15535,112 @@ function _applyImageGenUI(enabled) {
     _scheduleReflow();
   }
 }
+
+const _cinemaDirectorController = (() => {
+  let instance = null;
+  let loading = null;
+  let installedDoc = null;
+  const ports = {
+    getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
+    getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
+    submitIntent: (intentPayload) => {
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, intentPayload);
+    },
+    sendPrompt: (promptText) => {
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, {
+        intent: 'cinema.action',
+        params: { action: 'custom', detail: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 500),
+      });
+    },
+    fillPrompt: (promptText) => {
+      runtimeScope.attachPendingComposerIntent?.({
+        intent: 'deliverables.start',
+        params: { topic: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 200),
+      });
+    },
+    showToast: (msg, type) => {
+      if (typeof showToast === 'function') showToast(msg, type);
+    },
+    onVisibilityChange: () => {
+      if (typeof _scheduleReflow === 'function') _scheduleReflow();
+    },
+    onSnapshotChange: () => {
+      runtimeScope.syncConversationDock?.();
+    },
+  };
+  const ensure = () => {
+    if (instance) return Promise.resolve(instance);
+    if (!loading) {
+      const load = runtimeScope._loadCinemaDirector;
+      if (typeof load !== 'function') return Promise.resolve(null);
+      loading = Promise.resolve(load()).then((mod) => {
+        instance = mod.createCinemaDirectorController(ports);
+        if (installedDoc) instance.install(installedDoc);
+        return instance;
+      }).catch((error) => {
+        loading = null;
+        console.warn('[cinema-director] lazy load failed:', error);
+        return null;
+      });
+    }
+    return loading;
+  };
+  return {
+    install(doc) {
+      if (installedDoc) return;
+      installedDoc = doc;
+      if (instance) { instance.install(doc); return; }
+      doc.addEventListener('click', (ev) => {
+        if (instance) return;
+        const target = ev.target?.closest?.('[data-cinema-action]');
+        if (!target) return;
+        ev.preventDefault();
+        void ensure().then((ctrl) => { if (ctrl) target.click(); });
+      }, true);
+    },
+    refresh(convId) {
+      if (!convId) {
+        if (instance) instance.refresh('');
+        else if (installedDoc) {
+          installedDoc.querySelector('.input-box')?.classList.remove('deliverables-active');
+        }
+        return;
+      }
+      if (instance) { instance.refresh(convId); return; }
+      void ensure().then((ctrl) => ctrl?.refresh(convId));
+    },
+    scheduleRefresh() {
+      if (instance) { instance.scheduleRefresh(); return; }
+      void ensure().then((ctrl) => ctrl?.scheduleRefresh());
+    },
+    closeDrawer() {
+      instance?.closeDrawer();
+    },
+    getSnapshot() {
+      return instance ? instance.getSnapshot?.() ?? null : null;
+    },
+    openSlideStudio(deckPath, convId, page) {
+      if (instance) { instance.openSlideStudio?.(deckPath, convId, page); return; }
+      void ensure().then((ctrl) => ctrl?.openSlideStudio?.(deckPath, convId, page));
+    },
+    openVideoTheater(src, caption, opts) {
+      if (instance) { instance.openVideoTheater?.(src, caption, opts); return; }
+      void ensure().then((ctrl) => ctrl?.openVideoTheater?.(src, caption, opts));
+    },
+    previewImage(src, caption) {
+      if (instance) { instance.previewImage?.(src, caption); return; }
+      void ensure().then((ctrl) => ctrl?.previewImage?.(src, caption));
+    },
+  };
+})();
+if (typeof document !== 'undefined') {
+  _cinemaDirectorController.install(document);
+}
+
 function captureActiveConversationSettings() {
   const conv = getActiveConv();
   if (!conv) return;
@@ -17105,7 +15656,7 @@ function captureActiveConversationSettings() {
    * conversations accurately record which model was actually used, without
    * polluting the chat model field (which _applyModelUI reads on restore). */
   if (imageGenMode) {
-    conv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+    conv.imageGenModel = _igSelectedModel || '';
     conv.imageGenProviderId = _igSelectedProviderId || '';
     conv.imageGenCount = _igSelectedCount || 1;
     conv.imageGenAspect = _igSelectedAspect || '1:1';
@@ -17115,8 +15666,7 @@ function captureActiveConversationSettings() {
   conv.fetchEnabled = !!fetchEnabled;
   conv.codeExecEnabled = !!codeExecEnabled;
   conv.browserEnabled = !!browserEnabled;
-  /* Device tools are the Home's decision (Devices page: Home ceiling ∩ device switch;
-   * lib/conv_config/_resolve.py), never a per-conversation browser switch. */
+  // desktopEnabled is written only by explicit consent in the desktop control.
   conv.memoryEnabled = !!memoryEnabled;
   conv.schedulerEnabled = !!schedulerEnabled;
   conv.autopilotEnabled = !!autopilotEnabled;
@@ -17128,6 +15678,9 @@ function captureActiveConversationSettings() {
   conv.planMode = !!planMode;
   conv.delegateMode = !!delegateMode;
   conv.disabledTools = _normalizeDisabledToolRules(disabledTools);
+  conv.toolProfile = typeof _normalizeToolProfile === 'function'
+    ? _normalizeToolProfile(typeof toolProfile !== 'undefined' ? toolProfile : 'full')
+    : 'full';
   /* Tool/settings capture is not a project selection. A draft may deliberately
    * carry a different composer project across conversation navigation. */
   /* Do not overwrite autoTranslate on a conversation with an active Turn.
@@ -17209,33 +15762,18 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
+  if (typeof _applyToolProfileUI === 'function') _applyToolProfileUI(conv.toolProfile || 'full');
   /* Per-conv write-mode override; absent means the global default (Auto). */
   autoApplyWrites = conv.autoApply !== undefined ? !!conv.autoApply : true;
   _updateAutoApplyUI();
   // Project attachment is independent from everyday capabilities and Flow.
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  /* Restore the image gen model + batch count + aspect + resolution from conv settings */
+  /* Restore the image gen model + parameters from conv settings */
   if (conv.imageGenModel) _igSelectedModel = conv.imageGenModel;
   _igSelectedProviderId = conv.imageGenProviderId || '';
-  if (conv.imageGenCount) {
-    _igSelectedCount = conv.imageGenCount;
-    document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', parseInt(b.dataset.count) === _igSelectedCount));
-    const genText = document.querySelector('.ig-gen-text');
-    if (genText) genText.textContent = _igSelectedCount > 1 ? t('main.igBatchGo', { n: _igSelectedCount }) : t('main.igGenerate');
-  }
-  /* Restore aspect ratio selection */
-  if (conv.imageGenAspect) {
-    _igSelectedAspect = conv.imageGenAspect;
-    document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.ar === _igSelectedAspect));
-  }
-  /* Restore resolution selection */
-  if (conv.imageGenResolution) {
-    _igSelectedResolution = conv.imageGenResolution;
-    document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.res === _igSelectedResolution));
-  }
+  if (conv.imageGenCount) _igSelectedCount = conv.imageGenCount;
+  if (conv.imageGenAspect) _igSelectedAspect = conv.imageGenAspect;
+  if (conv.imageGenResolution) _igSelectedResolution = conv.imageGenResolution;
   /* Auto-translate toggle: restore the per-conv frozen value, BUT never pull
    *   a live global-ON down to a conv that was frozen OFF — otherwise opening
    *   an old conversation silently turns the user's global "auto-translate on"
@@ -17284,25 +15822,18 @@ function _resetToolsToDefaults() {
    * class of bug as the Desktop flag above: reset it to the default OFF. */
   _applyHumanGuidanceUI(false);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI([]);
+  if (typeof _applyToolProfileUI === 'function') _applyToolProfileUI('full');
   /* New chat defaults to the Chat tier (everyday all-rounder). This runs the
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  if (typeof paperMode !== 'undefined' && paperMode && typeof exitPaperMode === 'function') exitPaperMode();
+  if (runtimeScope.paperMode && typeof runtimeScope.exitPaperMode === 'function') runtimeScope.exitPaperMode();
   _applyAutoTranslateUI(convAutoTranslate(null));
   /* Reset image gen creative mode settings to defaults */
   _igSelectedAspect = '1:1';
   _igSelectedResolution = '1K';
   _igSelectedCount = 1;
   _igSelectedProviderId = '';
-  document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.ar === '1:1'));
-  document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.res === '1K'));
-  document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', parseInt(b.dataset.count) === 1));
-  const genText = document.querySelector('.ig-gen-text');
-  if (genText) genText.textContent = t('toolbar.generate');
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   /* Reflow toolbar after resetting tools (toolbar width may differ). */
   _scheduleReflow();
@@ -17325,21 +15856,6 @@ function _installViewportHeightGuard() {
   }));
 }
 
-/* Build watch — the long-lived-tab handshake. A tab keeps running the
- * bundle it was loaded with indefinitely: the vite:preloadError reload only
- * fires when a lazy chunk 404s, so a rebuilt frontend never reaches an old
- * tab that stays on already-loaded code (the "bug fixed hours ago but the
- * user still sees it" class — e.g. the sidebar 今天→昨天→今天 date-group
- * interleave, whose fix only reached tabs that happened to reload).
- * The existing push ping/pong carries the served entry-bundle basename on a
- * 5-minute / visibility-resume probe; hard-reload when it differs from ours.
- * This adds no HTTP poll, timer, or visibility listener. Reloads are
- * IDLE-GATED (no active streams, empty composer) so an
- * in-flight generation or a half-typed draft is never yanked, and
- * LOOP-GUARDED (one attempt per build id per tab session) so a stale-cached
- * index.html upstream can never spin the tab into a reload loop. The typed
- * build-watch controller owns bounded busy-defer and session-guard state. */
-
 function _loadedBuildId() {
   /* The boot graph's own entry script tag carries the content hash:
    * <script type="module" src="static/vite/assets/main-<hash>.js">. */
@@ -17349,17 +15865,6 @@ function _loadedBuildId() {
   const m = src.match(/assets\/(main-[^/?#]+\.js)/);
   return m ? m[1] : null;
 }
-
-function _buildWatchBusy() {
-  if (typeof conversations !== 'undefined' && Array.isArray(conversations) &&
-      conversations.some(c => typeof convIsBusy === 'function' && convIsBusy(c))) return true;
-  const ta = document.getElementById('userInput');
-  return !!(ta && ta.value && ta.value.trim());
-}
-
-/* Test seam: the page-reload primitive, indirect so jsdom harnesses can spy
- * on navigation (jsdom's location.reload is unimplemented). */
-function _reloadPage() { window.location.reload(); }
 
 function _startBuildWatch() {
   if (typeof buildWatchController !== 'undefined') buildWatchController.start();
@@ -17388,14 +15893,14 @@ function _startBuildWatch() {
   // ── Init model toggle from config ──
   (function initModelToggle() {
     _applyModelUI(config.model);
-    _loadServerConfigAndPopulate();
+    runtimeScope._initialModelRoutingPromise = Promise.resolve(_loadServerConfigAndPopulate()).catch(() => {});
   })();
   // Apply stored input-send-mode hint text on load
   try { refreshInputSendHint(); } catch (_) {}
-  /* Composer left-edge lock: mirror the rail grant onto .input-inner now
-   * (first paint) and on every .chat-container resize (sidebar/drawer/
-   * window). Without the boot call the composer renders one frame with the
-   * no-rail defaults and then snaps. */
+  /* Composer left-edge lock: mirror the rail grant onto .input-inner via
+   * ResizeObserver's initial delivery (or synchronously when unavailable) and
+   * on every .chat-container resize (sidebar/drawer/window), avoiding a forced
+   * synchronous layout flush at boot. */
   try { _installRailGeometryMirror(); } catch (e) { console.warn('rail mirror install failed:', e); }
   // fetchToggle / fetchBadge removed — fetch is always on
   document
@@ -17411,7 +15916,6 @@ function _startBuildWatch() {
     .getElementById("memoryBadge")
     ?.classList.toggle("visible", memoryEnabled);
   if (typeof updateSubmenuCounts === "function") updateSubmenuCounts();
-  renderConversationList();
   const reportInteractionFailure = error => {
     console.warn('[ApplicationInteraction]', error);
     showToast(error instanceof Error ? error.message : String(error), 'error');
@@ -17459,7 +15963,22 @@ function _startBuildWatch() {
       reportFailure: error => console.warn('[InputAreaGeometry]', error) },
     shortcuts: {
       toggleSearch: toggleSidebarSearch, closeSearch: closeSidebarSearch,
+      openCommandPalette: () => runtimeScope.openCommandPalette?.(),
+      openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
+      openDiffReviewDrawer: () => runtimeScope.openDiffReviewDrawer?.(),
+      openFilePicker: () => runtimeScope.openWorkspaceExplorer?.({ initialTab: 'files' }),
+      openWorkspaceSearch: () => runtimeScope.openWorkspaceExplorer?.({ initialTab: 'search' }),
+      toggleTerminal: () => runtimeScope.toggleWorkspaceTerminal?.(),
+      toggleLivePreview: () => runtimeScope.toggleLivePreview?.(),
+      openSettings: () => runtimeScope.openSettings?.(),
+      toggleSidebar: () => toggleSidebar(),
+      toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),
+      toggleAttentionCenter: () => runtimeScope.toggleAttentionCenter?.(),
       closeApply: closeApplyModal, closePreview,
+      closeMemory: () => runtimeScope.closeMemoryModal?.(),
+      closeUpdate: () => runtimeScope.closeUpdateModal?.(),
+      closeSysPrompt: () => runtimeScope.closeSysPromptModal?.(),
+      closeProjectBrain: () => runtimeScope.closeProjectBrain?.(),
       closeSettings: () => runtimeScope.closeSettings(), closeProject: () => runtimeScope.closeProjectModal(),
       closeBrowserExtension: () => runtimeScope.closeBrowserExtensionModal(), closeDailyReport: () => runtimeScope.closeDailyReport(),
     },
@@ -17494,7 +16013,40 @@ function _startBuildWatch() {
    * neither owner can block catalog/folder initialization. */
   backendAvailabilityMonitor.start();
   networkIndicator.start();
-  void storageAvailabilityMonitor.check();
+  // Coalesce cold-boot storage readiness check with GET /api/v4/bootstrap
+  // (which embeds ready.ok + ready.storageReady) so a healthy cold boot never
+  // fires a duplicate /api/health probe alongside bootstrap. Any non-ready or
+  // failed bootstrap immediately runs storageAvailabilityMonitor.check().
+  const _bootPromiseForStorage = runtimeScope._workspaceBootstrapPromise;
+  if (_bootPromiseForStorage && typeof _bootPromiseForStorage.then === 'function') {
+    void _bootPromiseForStorage.then((payload) => {
+      if (payload?.ready?.ok === true && payload.ready.storageReady === true) return;
+      return storageAvailabilityMonitor.check();
+    }, () => storageAvailabilityMonitor.check());
+  } else {
+    void storageAvailabilityMonitor.check();
+  }
+
+  let _bootCatalogSettled = false;
+  let _bootRestoreDeferred = false;
+  runtimeScope.flushDeferredBootRestore = () => {
+    if (!_bootRestoreDeferred) return;
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+    _bootRestoreDeferred = false;
+    if (activeConvId || typeof loadConversation !== 'function') return;
+    if (_bootCatalogSettled) {
+      _bootRestoreActiveConv(_restoredConvId);
+      if (activeConvId) _resumePendingTranslations(activeConvId);
+    } else {
+      let _target = null;
+      if (_restoredConvId && conversations.find(c => c.id === _restoredConvId)) {
+        _target = _restoredConvId;
+      } else if (!_restoredConvId && conversations.length > 0) {
+        _target = conversations[0].id;
+      }
+      if (_target) loadConversation(_target, { restore: true });
+    }
+  };
 
   // ── Restore PDF/VLM state from sessionStorage (survives page refresh) ──
   if (typeof _vlmRestoreState === 'function') {
@@ -17525,6 +16077,10 @@ function _startBuildWatch() {
        *   server reconcile is a surgical in-place
        *   refresh, not a re-open. */
       if (!activeConvId && typeof loadConversation === 'function') {
+        if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+          _bootRestoreDeferred = true;
+          return;
+        }
         let _target = null;
         if (_restoredConvId && conversations.find(c => c.id === _restoredConvId)) {
           /* Specific last-active conv IS in the cache → transfer its Surface
@@ -17545,7 +16101,7 @@ function _startBuildWatch() {
          *   conversations[0] would strand the user on the wrong conv (the
          *   post-server _bootRestoreActiveConv opens the real id once the
          *   authoritative server list confirms it). */
-        if (_target) loadConversation(_target);
+        if (_target) loadConversation(_target, { restore: true });
       }
     }).catch(e => debugLog(`cache hydrate: ${e.message}`, 'warn'));
   }
@@ -17562,7 +16118,7 @@ function _startBuildWatch() {
     catch (_e) { /* storage disabled — no-op */ }
   };
   window.addEventListener('pagehide', _persistLastActiveConv);
-  document.addEventListener('visibilitychange', () => {
+  const _onHidePersist = () => {
     // The Android shell-hide flip arrives as a synthetic visibilitychange
     // with document.visibilityState still 'visible' — persist on it too, so
     // a backgrounded-then-killed app still restores the last conversation.
@@ -17570,7 +16126,12 @@ function _startBuildWatch() {
         || runtimeScope.nativeVisibility?.isHidden() === true) {
       _persistLastActiveConv();
     }
-  });
+  };
+  if (runtimeScope.PageWakeCoordinator?.subscribe) {
+    runtimeScope.PageWakeCoordinator.subscribe(_onHidePersist);
+  } else {
+    document.addEventListener('visibilitychange', _onHidePersist);
+  }
 
   /* Resolve this tab's storage owner before any push subscriber is wired.
    * Conversation and folder invalidations compare
@@ -17594,11 +16155,7 @@ function _startBuildWatch() {
      *   reconciles in real time. */
     if (typeof _wireConvSyncPush === 'function') _wireConvSyncPush();
 
-    /* Long-lived-tab handshake (see _startBuildWatch above): reload the
-     * tab when a push pong reports a NEWER frontend build than the bundle
-     * this page is running — the root fix for "already-fixed sidebar bugs
-     * (今天→昨天→今天) still visible in a days-old tab". Idle-gated and
-     * loop-guarded; inert when the server predates pong buildId. */
+    // Offer the updated bundle when push reports a different build identity.
     if (typeof _startBuildWatch === 'function') _startBuildWatch();
   });
 
@@ -17616,8 +16173,13 @@ function _startBuildWatch() {
     } else {
       _clearBootReconnectBanner();
     }
+    _bootCatalogSettled = true;
     renderConversationList();
-    _bootRestoreActiveConv(_restoredConvId);
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _bootRestoreDeferred = true;
+    } else {
+      _bootRestoreActiveConv(_restoredConvId);
+    }
     /* Restart batch-resume prompt: offer to continue conversations the boot
      * recovery settled as interrupted. Runs once per page load; failures are
      * swallowed inside (a null payload simply shows nothing). */
@@ -17641,18 +16203,25 @@ function _startBuildWatch() {
   /* Conversation Sync v3 owns resume and periodic revalidation in
    * core/conversation_invalidation.js. */
   // ── Tab visibility: resume pending translations when user switches back ──
-  document.addEventListener('visibilitychange', () => {
+  let _translateResumeTimer = null;
+  const _onTranslateVisible = () => {
     if (document.visibilityState === 'visible'
         && runtimeScope.nativeVisibility?.isHidden() !== true && activeConvId) {
-      // Small delay to let the page settle after tab switch
-      setTimeout(() => {
+      // Small delay to let the page settle after tab switch; coalesce repeated wakes.
+      if (_translateResumeTimer) clearTimeout(_translateResumeTimer);
+      _translateResumeTimer = setTimeout(() => {
+        _translateResumeTimer = null;
         if (activeConvId) {
-          console.log(`%c[Translate] 👁 Tab visible — checking pending translations for conv=${activeConvId.slice(0,8)}`, 'color:#8b5cf6');
           _resumePendingTranslations(activeConvId);
         }
       }, 500);
     }
-  });
+  };
+  if (runtimeScope.PageWakeCoordinator?.onWake) {
+    runtimeScope.PageWakeCoordinator.onWake(_onTranslateVisible);
+  } else {
+    document.addEventListener('visibilitychange', _onTranslateVisible);
+  }
 
   // ── Theme init ──
   applyTheme(_getCurrentTheme());
@@ -17701,13 +16270,13 @@ function _startBuildWatch() {
     if (activeConvId) return;  // user already navigated during the load — leave them be
     // Catalog omission is not deletion; navigation resolves and fences the exact ID.
     if (restoredId) {
-      loadConversation(restoredId);
+      loadConversation(restoredId, { restore: true });
       return;
     }
     if (conversations.length > 0) {
-      const input = document.getElementById('messageInput');
+      const input = document.getElementById('userInput');
       const hasInput = input && input.value.trim().length > 0;
-      if (!hasInput) loadConversation(conversations[0].id);
+      if (!hasInput) loadConversation(conversations[0].id, { restore: true });
     }
   }
 
@@ -17808,16 +16377,57 @@ function _startBuildWatch() {
   }
 })();
 /* ===== migrated source: compaction-viewer-state.js ===== */
-/* Responsibility: compose typed bounded compaction-history state with the
- * retained endpoint and context-bar ports. Policy lives in
- * frontend/src/core/compaction-history-state.ts. */
+/* Demand-loaded proxy for `core/compaction-history-state.ts`; startup pays zero
+ * bytes until a conversation carries compaction archives or requests history. */
+const _EMPTY_COMPACTION_HISTORY = Object.freeze([]);
+let _compactionHistoryReal = null;
+let _compactionHistoryLoading = null;
 
-const CompactionHistoryState = createCompactionHistoryState({
-  list: (conversationId) => Api.compactions.list(conversationId),
-  onRefresh: () => {
-    if (typeof runtimeScope.updateContextBar === 'function') {
-      runtimeScope.updateContextBar();
+function _ensureCompactionHistoryState() {
+  if (_compactionHistoryReal) return Promise.resolve(_compactionHistoryReal);
+  if (!_compactionHistoryLoading) {
+    _compactionHistoryLoading = import('../core/compaction-history-state')
+      .then(({ createCompactionHistoryState }) => {
+        if (!_compactionHistoryReal) {
+          _compactionHistoryReal = createCompactionHistoryState({
+            list: (conversationId) => Api.compactions.list(conversationId),
+            onRefresh: () => {
+              if (typeof runtimeScope.updateContextBar === 'function') {
+                runtimeScope.updateContextBar();
+              }
+            },
+          });
+        }
+        return _compactionHistoryReal;
+      })
+      .catch((error) => {
+        _compactionHistoryLoading = null;
+        throw error;
+      });
+  }
+  return _compactionHistoryLoading;
+}
+
+const CompactionHistoryState = Object.freeze({
+  count(conversationId) {
+    return _compactionHistoryReal ? _compactionHistoryReal.count(conversationId) : null;
+  },
+  get(conversationId) {
+    return _compactionHistoryReal ? _compactionHistoryReal.get(conversationId) : _EMPTY_COMPACTION_HISTORY;
+  },
+  list(conversationId, options) {
+    return _ensureCompactionHistoryState().then((state) => state.list(conversationId, options));
+  },
+  refresh(conversationId) {
+    return _ensureCompactionHistoryState().then((state) => state.refresh(conversationId));
+  },
+  observe(conversationId, archiveIds) {
+    if (_compactionHistoryReal) {
+      _compactionHistoryReal.observe(conversationId, archiveIds);
+      return;
     }
+    if (!Array.isArray(archiveIds) || archiveIds.length === 0) return;
+    void _ensureCompactionHistoryState().then((state) => state.observe(conversationId, archiveIds)).catch(() => {});
   },
 });
 
@@ -17828,65 +16438,40 @@ function getCompactionHistory(conversationId) {
 function loadCompactionHistory(conversationId) {
   return CompactionHistoryState.refresh(conversationId);
 }
-/* ===== migrated source: context-bar.js ===== */
-/* Context policy/accounting and manual compaction adapter. Presentation is owned by context-meter.ts. */
+/* ===== migrated source: context_bar_proxy.js ===== */
+/* Demand-loaded proxy for `context-bar-runtime.generated.js` (~54 KiB raw with
+ * `context-meter.ts` and `scheduled-compaction.ts`). Keeps `#/world` and empty
+ * welcome sessions from downloading context-gauge/compaction UI until a
+ * conversation with turns activates or manual compaction is invoked. */
 (function () {
   'use strict';
 
-  /* ── Context-window policy.  The authoritative limits + compaction
-   *    thresholds live in Python (lib/tasks_pkg/compaction) and are served
-   *    via /api/v4/server-config → cached on `runtimeScope._contextPolicy` by
-   *    _loadServerConfigAndPopulate().  We DO NOT re-derive them here — a
-   *    hard-coded copy silently drifted (the JS threshold was stuck at 0.82
-   *    vs the real 0.90, and the regex limit table missed learned overrides).
-   *
-   *    Policy shape (see build_context_policy()):
-   *      { default_limit, output_reserve, compaction_reserve,
-   *        summary_trigger_ratio, working_set_tokens,
-   *        per_model: { <model_id>: <limit> } }
-   *
-   *    `_FALLBACK_LIMIT` is used only before the config has loaded (or if the
-   *    fetch failed) — it must never be the primary source of truth. */
-  const _CRIT_THRESHOLD = 0.95;
+  let _loaded = false;
+  let _loading = null;
 
-  function _policy() {
-    return (typeof window !== 'undefined' && runtimeScope._contextPolicy) || null;
-  }
+  const _EXPORTED_NAMES = [
+    'updateContextBar',
+    'flashGaugeForArchive',
+    '_resolveContextLimit',
+    '_resolveContextProfile',
+    'runManualCompaction',
+    'contextUsageSummary',
+  ];
 
-  /* Fraction of the FULL context window at which the server force-compacts.
-   * The server triggers on the lower of `usable * summary_trigger_ratio` and
-   * `working_set_tokens` (when non-zero), where
-   * `usable = limit - output_reserve - compaction_reserve`, so the
-   * full-window fraction is model-dependent. Compute it exactly from the
-   * policy for the given limit; fall back to a conservative 0.82 only until
-   * the policy loads. */
-  function _compactThreshold(limit) {
-    const p = _policy();
-    if (!p || !limit) return 0.82;
-    /* Mirror lib/tasks_pkg/compaction/_tokens.py::_usable_context — a fixed
-     * output_reserve can exceed a small window, so usable is floored at
-     * min_usable_ratio of the limit.  Keep this in lock-step with the server
-     * or the "hot" zone won't line up with the real auto-compact trigger. */
-    const raw = limit - (p.output_reserve || 0) - (p.compaction_reserve || 0);
-    const usable = Math.max(raw, limit * (p.min_usable_ratio || 0.5));
-    if (usable <= 0) return 0.82;
-    const ratio = (p.summary_trigger_ratio || 0.9);
-    const windowTrigger = usable * ratio;
-    const workingSet = Number(p.working_set_tokens || 0);
-    const effectiveTrigger = workingSet > 0
-      ? Math.min(windowTrigger, workingSet)
-      : windowTrigger;
-    return Math.min(0.99, effectiveTrigger / limit);
+  function _publishGlobals() {
+    const target = /** @type {Record<string, unknown>} */ (globalThis);
+    for (const name of _EXPORTED_NAMES) {
+      if (typeof runtimeScope[name] === 'function') target[name] = runtimeScope[name];
+    }
   }
 
   function _resolveContextProfile(modelId, providerId) {
-    const p = _policy();
+    const p = runtimeScope._contextPolicy || null;
     const unknown = { window: null, source: 'unknown', exact: false };
     if (!p || !modelId || !p.per_model) return unknown;
     const key = (providerId || '') + '::' + modelId;
     const value = p.per_model[key] != null ? p.per_model[key] : p.per_model[modelId];
     if (value && typeof value === 'object') return value;
-    /* Compatibility with an older server that returned bare integer entries. */
     if (Number(value) > 0) return { window: Number(value), source: 'legacy', exact: false };
     if (Number(p.default_limit) > 0) {
       return { window: Number(p.default_limit), source: 'legacy_default', exact: false };
@@ -17898,2517 +16483,610 @@ function loadCompactionHistory(conversationId) {
     return _resolveContextProfile(modelId, providerId).window;
   }
 
-  function _activeConv() {
-    return getConvById(typeof activeConvId !== 'undefined' ? activeConvId : null);
-  }
-
-  function _activeModel(conv) {
-    if (conv && conv.model) return conv.model;
-    if (typeof config !== 'undefined' && config && config.model) return config.model;
-    if (typeof serverModel !== 'undefined' && serverModel) return serverModel;
-    return '';
-  }
-
-  function _activeProvider(conv) {
-    if (conv && conv.provider_id) return conv.provider_id;
-    if (typeof config !== 'undefined' && config) return config.provider_id || '';
-    return '';
-  }
-
-  /* Reduce a single usage dict (one API round) to "total prompt tokens
-   * sent on that round".  Anthropic convention: prompt_tokens is the
-   * uncached residual only — when cache_* are non-zero and the residual
-   * is <= cache, the real total is inp + cw + cr.  Otherwise (OpenAI
-   * convention) prompt_tokens already includes cache. Mirrors ui.js:1853. */
-  function _promptTokensFromUsage(u) {
-    if (!u) return 0;
-    const inp = u.prompt_tokens || u.input_tokens || 0;
-    const cw  = u.cache_write_tokens || u.cache_creation_input_tokens || 0;
-    const cr  = u.cache_read_tokens  || u.cache_read_input_tokens  || 0;
-    if ((cw > 0 || cr > 0) && inp <= cw + cr) return inp + cw + cr;
-    return inp;
-  }
-
-  /* Estimate the size of the prompt the model JUST received — the
-   * closest available proxy for what the NEXT request will look like.
-   * Source priority (most → least live):
-   *
-   *   1. `projection._liveLastRoundUsage.tokensIn` — populated by the
-   *      `round_usage` SSE event (lib/tasks_pkg/llm_fallback.py
-   *      :_emit_round_usage) the moment each LLM round lands.  This is
-   *      what makes the gauge move between tool rounds, BEFORE the
-   *      `done` event arrives.  Server-side already normalized
-   *      Anthropic-vs-OpenAI cache convention into a single number.
-   *   1b. `projection.lastRoundUsage.tokensIn` — the durable equivalent of
-   *      (1): the round_usage frame's reading folded into the durable turn
-   *      projection (lib/turn_lifecycle.py::_task_projection). This is the
-   *      ONLY live source under turn-native protocol, where the v1 SSE lane
-   *      (and its round_usage handler) never runs.
-   *   2. `projection.apiRounds[-1].usage` — populated at settlement.
-   *      Used for completed Turns on reload
-   *      (when `_liveLastRoundUsage` is gone) and at the moment a
-   *      task transitions from streaming to done.
-   *   3. `projection.usage / N` — last-ditch average, ONLY when N is known
-   *      from a non-empty `apiRounds` (e.g. every round's usage read
-   *      zero on stream-anomaly rounds).  `msg.usage` is the
-   *      per-message ACCUMULATED sum across all rounds (see
-   *      lib/tasks_pkg/llm_fallback.py:144) — tokens BILLED, not
-   *      tokens currently in the prompt — so with N unknown it must
-   *      not be presented as a prompt size. Projections with no apiRounds
-   *      show no reading rather
-   *      than a fabricated one.
-   *
-   * Walks assistant Turns newest-first and returns the first usable
-   * reading. Skips zero readings so an in-flight bubble with no usage
-   * yet doesn't shadow the previous turn's number. */
-  function _lastUsageTokens(conv) {
-    if (!conv) return 0;
-    const state = runtimeScope.ConversationTurnRead?.state?.(conv);
-    const turns = runtimeScope.ConversationTurnRead?.ordered?.(conv) || [];
-
-    /* ── Gauge scheme B, correctly ordered by RECENCY (the "ball never drops
-     *    after /compact" bug). A manual compaction rewrites the conversation to
-     *      [system] + [anchor?] + [summary] + [preserved reserve turns...]
-     *    The preserved reserve assistants sit AFTER the summary in ARRAY order
-     *    but ran BEFORE it, so they still carry their PRE-compaction usage (the
-     *    huge old prompt size). A naive newest-by-INDEX walk reads that stale
-     *    number first and the liquid never falls. The summary carries the true
-     *    post-compaction size in `_estimatedPromptTokens` and, being minted at
-     *    compaction time, has the NEWEST timestamp — so if it is at least as
-     *    recent as every real-usage assistant, it must win. A genuinely newer
-     *    real turn (typed after the compaction) naturally supersedes it. */
-    let summaryEst = 0, summaryTs = -1;
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const turn = turns[i];
-      const projection = turn.projection || {};
-      if (turn.actor === 'assistant' && projection._isCompactionSummary
-          && projection._estimatedPromptTokens > 0) {
-        summaryEst = projection._estimatedPromptTokens;
-        summaryTs = projection.timestamp || turn.updatedAt || 0;
-        break;                                   // newest summary by index
-      }
+  function _ensureContextBar() {
+    if (_loaded) return Promise.resolve();
+    if (!_loading) {
+      const loader = runtimeScope._loadContextBarRuntime;
+      if (typeof loader !== 'function') return Promise.resolve();
+      const pending = Promise.resolve(loader()).then(() => {
+        _loaded = true;
+        _publishGlobals();
+      }).catch((error) => {
+        if (_loading === pending) _loading = null;
+        console.warn('[ContextBar] lazy load failed:', error);
+      });
+      _loading = pending;
     }
+    return _loading;
+  }
 
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const turn = turns[i];
-      const m = turn.projection || {};
-      if (turn.actor !== 'assistant') continue;
-      /* A real-usage reading only supersedes the summary estimate when its
-       * message is strictly NEWER than the summary — otherwise it is a
-       * preserved reserve turn that ran before the compaction and carries a
-       * stale (pre-compaction) prompt size. */
-      if (summaryEst > 0 && (m.timestamp || turn.updatedAt || 0) <= summaryTs) continue;
-      // 1. Live in-flight reading from the round_usage SSE event.
-      const liveUsage = state?.liveRoundUsageByTurn?.[turn.turnId];
-      if (liveUsage && liveUsage.tokensIn > 0) {
-        return liveUsage.tokensIn;
-      }
-      // 1b. turn-native turn lane: the same per-round reading, folded into the
-      //     durable turn projection by lib/turn_lifecycle.py::_task_projection
-      //     (stashed as task._lastRoundUsage by llm_fallback._emit_round_usage
-      //     on every response-authoring round, so it is fresh BETWEEN tool
-      //     rounds — apiRounds only lands at finalize). Riding the projection means it survives
-      //     projection rebuilds, reconnect tail-hydration and slim-delta
-      //     windows, none of which session-only SSE state could. Compaction
-      //     and discarded billing calls remain accounting-only apiRounds.
-      if (m.lastRoundUsage && m.lastRoundUsage.tokensIn > 0) {
-        return m.lastRoundUsage.tokensIn;
-      }
-      // 2. Final apiRounds breakdown (post-done event).
-      if (Array.isArray(m.apiRounds) && m.apiRounds.length) {
-        const authoritativeUsage = typeof latestAgentApiRoundUsage === 'function'
-          ? latestAgentApiRoundUsage(m.apiRounds) : null;
-        if (authoritativeUsage) {
-          const tokens = _promptTokensFromUsage(authoritativeUsage);
-          if (tokens > 0) return tokens;
-        }
-        // Compatibility for isolated retained-section harnesses. Production
-        // composes the typed selector above; this path still excludes both
-        // historical auxiliary row shapes.
-        for (let j = m.apiRounds.length - 1; j >= 0; j--) {
-          const round = m.apiRounds[j] || {};
-          if (round.kind === 'compaction'
-              || /(?:^|[-_])(?:discarded|compaction)(?:$|[-_])/i
-                .test(round.tag || '')) continue;
-          const t = _promptTokensFromUsage(round.usage);
-          if (t > 0) return t;
-        }
-      }
-      // 3. Last-ditch average over the KNOWN round count. The divisor
-      //    comes from apiRounds; a genuinely LEGACY message (pre-turn
-      //    protocol, no `_turnId`) may still fall back to ÷1 — its usage
-      //    IS the whole turn's bill, which for the single-round turns of
-      //    that era equals the prompt. A TURN-NATIVE message missing
-      //    apiRounds is the dropped-projection shape (2026-08-20: the turn-native
-      //    turn projection stripped apiRounds, so every reloaded message
-      //    fell through to ÷1 and presented a 35-round 1.3M bill as one
-      //    prompt — fake "1.3M / 1.1M = 100%" on a real ~170k prompt).
-      //    For those, no reading beats a fabricated one.
-      if (m.usage) {
-        const t = _promptTokensFromUsage(m.usage);
-        const n = typeof agentApiRoundCount === 'function'
-          ? agentApiRoundCount(m.apiRounds)
-          : (Array.isArray(m.apiRounds) && m.apiRounds.length) || 0;
-        if (t > 0 && n > 0) return n > 1 ? Math.round(t / n) : t;
-      }
+  function _activeConvHasActivity() {
+    const cid = runtimeScope.activeConvId;
+    if (!cid || typeof getConvById !== 'function') return false;
+    const conv = getConvById(cid);
+    if (!conv || conv._localOnly) return false;
+    const ordered = runtimeScope.ConversationTurnRead?.ordered?.(conv);
+    if (Array.isArray(ordered) && ordered.length > 0) return true;
+    if (Number(conv._serverTurnCount || 0) > 0) return true;
+    const hist = typeof getCompactionHistory === 'function' ? getCompactionHistory(cid) : null;
+    return Array.isArray(hist) && hist.length > 0;
+  }
+
+  runtimeScope._resolveContextProfile = _resolveContextProfile;
+  runtimeScope._resolveContextLimit = _resolveContextLimit;
+
+  runtimeScope.updateContextBar = function () {
+    if (!_activeConvHasActivity()) {
+      const bar = typeof document !== 'undefined' ? document.getElementById('contextHealthBar') : null;
+      if (bar) bar.hidden = true;
+      return;
     }
-    // 4. No real-usage reading newer than the compaction summary — fall back to
-    //    the server-computed post-compaction estimate (scheme B). This is what
-    //    makes the liquid drop immediately after a /compact even though the
-    //    preserved reserve turns still carry their old usage. Server fact, not
-    //    a client inference.
-    return summaryEst;
-  }
-
-  /* Read compaction history from its endpoint-backed presentation cache.
-   * Transcript Turns carry only the compaction summary block they own. */
-  function _collectCompactions(conv) {
-    if (!conv) return [];
-    return [...(runtimeScope.getCompactionHistory?.(conv.id) || [])];
-  }
-
-  /* Listed archive count, or null while no listing has settled. */
-  function _countCompactions(conv) {
-    const count = conv ? runtimeScope.CompactionHistoryState?.count?.(conv.id) : null;
-    return Number.isFinite(count) ? Math.max(0, count) : null;
-  }
-
-  let _state = null;
-
-  // One manual request per page. It may finish offscreen, but only its own
-  // conversation can display progress; repeated clicks never duplicate POSTs.
-  let _manualCompactionId = null;
-  // Protected or busy conversations answer with a server-held working-view
-  // request; at most one cancellation is in flight per page.
-  const _scheduledCompactions = createScheduledCompactions();
-  let _cancellingCompactionId = null;
-
-  function _turnCount(conv) {
-    return conv ? (runtimeScope.ConversationTurnRead?.ordered?.(conv) || []).length : 0;
-  }
-
-  function _tt(key, fallback, vars) {
-    return (typeof t === 'function') ? t(key, vars) : fallback;
-  }
-
-  function _convHasLiveTask(conv) {
-    return Boolean(conv && typeof convIsBusy === 'function' && convIsBusy(conv));
-  }
-
-  function _meterSnapshot() {
-    const conv = _activeConv();
-    const busy = _convHasLiveTask(conv);
-    const convId = conv ? conv.id : null;
-    const scheduled = _scheduledCompactions.pending(convId, { busy, turns: _turnCount(conv) });
-    const request = scheduled ? _scheduledCompactions.current(convId) : null;
-    return Object.assign({}, contextUsageSummary(), {
-      convId,
-      busy,
-      compactionScheduled: scheduled,
-      compactionAppliesAt: request ? request.appliesAt : null,
-      compactionCancelPending: !!convId && _cancellingCompactionId === convId,
-
-      compacting: !!_manualCompactionId && _manualCompactionId === conv?.id,
-      compactionPending: !!_manualCompactionId,
-      hasHistory: _collectCompactions(conv).length > 0,
+    void _ensureContextBar().then(() => {
+      if (_loaded && typeof runtimeScope.updateContextBar === 'function') {
+        runtimeScope.updateContextBar();
+      }
     });
-  }
+  };
 
-  function _ensureBar() {
-    if (_state && _state.el.isConnected) return _state;
-    const host = document.getElementById('convStatusStrip');
-    if (!host) return null;
-    if (_state) _state.destroy();
-    _state = createContextMeter({
-      host,
-      translate: _tt,
-      read: _meterSnapshot,
-      onCompact: _runManualCompaction,
-      onCancelScheduled: _cancelScheduledCompaction,
-      onHistory: (convId) => runtimeScope.openCompactionViewer?.(convId),
-      workingFacts: {
-        load: (id, signal) => Api.conversations.workingFacts(id, signal),
-        save: (id, command, signal) => Api.conversations.saveWorkingFact(id, command, signal),
-        consumers: (id, cursor, signal) => Api.conversations.workingFactConsumers(id, cursor, signal),
-      },
+  runtimeScope.flashGaugeForArchive = function (archiveId) {
+    if (archiveId == null) return;
+    void _ensureContextBar().then(() => {
+      if (_loaded && typeof runtimeScope.flashGaugeForArchive === 'function') {
+        runtimeScope.flashGaugeForArchive(archiveId);
+      }
     });
-    return _state;
-  }
+  };
 
-  function _openLiveSummaryCard(convId) { _state?.openLiveSummary(convId); }
-  function _appendLiveSummary(convId, chunk) { _state?.appendLiveSummary(convId, chunk); }
-  function _closeLiveSummaryCard() { _state?.closeLiveSummary(); }
-
-  /* Push handler for the ('compaction', convId) channel. Grows the overlay on
-   * each delta; the terminal states (done/failed) are handled by the POST
-   * closure (which reloads the real card), so here they only stop the stream. */
-  function _onCompactionPush(convId, ev) {
-    if (!ev || (ev.taskId && ev.taskId !== convId)
-        || _manualCompactionId !== convId || _activeConv()?.id !== convId) return;
-    if (ev.type === 'summary_start') {
-      _openLiveSummaryCard(convId);
-    } else if (ev.type === 'summary_delta') {
-      _appendLiveSummary(convId, ev.text || '');
-    }
-    // summary_done / summary_failed: the POST closure takes over (authoritative
-    // hydration + Surface commit or terminal toast), so it owns teardown.
-  }
-
-  /* ── The full success CLOSURE: POST → hydrate Turns → re-render the
-   *    boundary card → refresh context usage (scheme B). Without
-   *    the reload+re-render the user would click and see nothing change
-   *    (the durable Turn graph was rewritten server-side).
-   *
-   * TOAST CONTRACT (do not regress): AT MOST ONE toast per invocation, and it
-   * is always a TERMINAL toast (success / nothing / failed / busy). There is
-   * NO optimistic "starting" toast — the context control conveys in-progress. So
-   * "正在压缩" and "无需压缩" can never appear together. */
-  async function _runManualCompaction(convId) {
-    if (!convId || _manualCompactionId) return;
-    /* A running task never blocks the request: the server schedules a
-     * working-view compaction for its next model call instead. */
-
-    /* Resolve to a single {msg, level} terminal outcome, THEN toast once. */
-    let outcome = null;
-    _manualCompactionId = convId;
-    _doUpdate();
-    /* B: subscribe to the live-summary push channel BEFORE the POST so we don't
-     * miss the summary_start the backend emits as soon as summarization begins.
-     * Best-effort — pushSubscribe may be unavailable (older bundle / no socket);
-     * the POST + reload closure works regardless. */
-    let _pushHandler = null;
-    if (typeof pushSubscribe === 'function') {
-      _pushHandler = (ev) => _onCompactionPush(convId, ev);
-      try { pushSubscribe('compaction', convId, _pushHandler); }
-      catch (e) { console.debug('[compactNow] push subscribe failed', e); _pushHandler = null; }
-    }
-    try {
-      let res;
-      try {
-        res = await Api.compactions.compactNow(convId, {});
-      } catch (err) {
-        const code = err && err.code;
-        if (code === 'nothing_to_compact') {
-          // Not a failure — a neutral, informative note (context already lean).
-          outcome = { msg: _tt('compactNow.nothing', '上下文已很精简，暂无需压缩'), level: 'info' };
-        } else {
-          outcome = { msg: _tt('compactNow.failed', '压缩失败'), level: 'error' };
-        }
-        return;
+  runtimeScope.runManualCompaction = function (convId) {
+    return _ensureContextBar().then(() => {
+      if (_loaded && typeof runtimeScope.runManualCompaction === 'function') {
+        return runtimeScope.runManualCompaction(convId);
       }
-      if (!res || !res.ok) {
-        // Non-throwing client: map the same codes so behavior is identical.
-        const code = res && res.code;
-        if (code === 'nothing_to_compact') {
-          outcome = { msg: _tt('compactNow.nothing', '上下文已很精简，暂无需压缩'), level: 'info' };
-        } else {
-          outcome = { msg: _tt('compactNow.failed', '压缩失败'), level: 'error' };
-        }
-        return;
-      }
-
-      /* Scheduled (protected or busy conversation): nothing was rewritten,
-       * so there is nothing to reload; a model call compacts the working view. */
-      const scheduledConv = getConvById(convId);
-      const scheduled = _scheduledCompactions.accept(convId, res, {
-        busy: _convHasLiveTask(scheduledConv), turns: _turnCount(scheduledConv) });
-      if (scheduled) {
-        outcome = { msg: scheduledCompactionNotice(scheduled, _tt), level: 'info' };
-        return;
-      }
-
-      /* ── CLOSURE: make the rewrite visible ── */
-      try {
-        if (typeof ConvCache !== 'undefined' && ConvCache && ConvCache.remove) {
-          await ConvCache.remove(convId);       // drop stale IDB copy
-        }
-      } catch (e) { console.warn('[compactNow] cache invalidate failed', e); }
-      const c = getConvById(convId);
-      if (c) {
-        c._turnSnapshotRequired = true;                     // force a server re-fetch
-        try {
-          if (typeof hydrateConversationRuntime === 'function') {
-            await hydrateConversationRuntime(convId);
-          }
-        } catch (e) { console.warn('[compactNow] reload failed', e); }
-        if (convId === activeConvId) {
-          runtimeScope.requestAuthoritativeConversationRender(
-            c.id, { forceScroll: false },
-          ); // re-render → boundary card shows
-        }
-      }
-      updateContextBar();                        // gauge scheme B drops the level
-      if (res.archiveId != null && typeof flashGaugeForArchive === 'function') {
-        flashGaugeForArchive(res.archiveId);     // refresh compaction count
-      }
-      const tb = res.tokensBefore || 0, ta = res.tokensAfter || 0;
-      const fmt = (n) => n >= 1000 ? (n / 1000).toFixed(0) + 'k' : String(n);
-      const tokenPrefix = res.tokenCountKind === 'estimated' ? '≈' : '';
-      outcome = {
-        msg: _tt('compactNow.done', '已压缩：{before} → {after} tokens（-{pct}%）',
-                 { before: tokenPrefix + fmt(tb), after: tokenPrefix + fmt(ta),
-                   pct: res.reductionPct != null ? res.reductionPct : 0 }),
-        level: 'success',
-      };
-    } finally {
-      _manualCompactionId = null;
-      _doUpdate();
-      // B: tear down the live-summary stream — the settled boundary card from
-      // the authoritative Surface commit, or the terminal toast, now stands in.
-      if (_pushHandler && typeof pushUnsubscribe === 'function') {
-        try { pushUnsubscribe('compaction', convId, _pushHandler); }
-        catch (e) { console.debug('[compactNow] push unsubscribe failed', e); }
-      }
-      _closeLiveSummaryCard();
-      if (outcome && typeof showToast === 'function') {
-        showToast(outcome.msg, outcome.level);
-      }
-    }
-  }
-
-  /* Withdraw the acknowledged scheduled request; one terminal toast. */
-  async function _cancelScheduledCompaction(convId) {
-    const request = _scheduledCompactions.current(convId);
-    if (!convId || !request || _cancellingCompactionId) return;
-    _cancellingCompactionId = convId;
-    _doUpdate();
-    let outcome = null;
-    try {
-      const result = readCancelledCompaction(
-        await Api.compactions.cancelScheduled(convId, request.requestId));
-      if (!result) throw new Error('Malformed cancellation reply');
-      _scheduledCompactions.forget(convId);
-      outcome = cancelledCompactionNotice(result, _tt);
-    } catch (err) {
-      console.warn('[compactNow] cancel failed', err);
-      outcome = { msg: _tt('compactNow.cancelFailed', 'Could not cancel the scheduled compaction'),
-                  level: 'error' };
-    } finally {
-      _cancellingCompactionId = null;
-      _doUpdate();
-      if (outcome && typeof showToast === 'function') showToast(outcome.msg, outcome.level);
-    }
-  }
-
-  let _scheduled = false;
-
-  function updateContextBar() {
-    if (_scheduled) return;
-    _scheduled = true;
-    requestAnimationFrame(() => {
-      _scheduled = false;
-      _doUpdate();
     });
-  }
+  };
 
-  function _doUpdate() {
-    const s = _ensureBar();
-    if (s) s.update(_meterSnapshot());
-  }
-
-  /* Existing event entry point retained; compactions update quietly. */
-  function flashGaugeForArchive(archiveId) {
-    if (archiveId != null) updateContextBar();
-  }
-
-  /* Read-only accounting snapshot shared with other conversation surfaces. */
-  function contextUsageSummary() {
-    const conv  = _activeConv();
-    const model = _activeModel(conv);
-    const profile = _resolveContextProfile(model, _activeProvider(conv));
+  runtimeScope.contextUsageSummary = function () {
+    const cid = runtimeScope.activeConvId;
+    const conv = cid && typeof getConvById === 'function' ? getConvById(cid) : null;
+    const model = (conv && conv.model) || (config && config.model) || serverModel || '';
+    const provider = (conv && conv.provider_id) || (config && config.provider_id) || '';
+    const profile = _resolveContextProfile(model, provider);
     const limit = profile.window;
-    const used = _lastUsageTokens(conv);
     const known = Number(limit) > 0;
-    const pctRaw = known ? Math.min(1, used / limit) : 0;
-    let zone = known ? 'ok' : 'unknown';
-    if (known && pctRaw >= _CRIT_THRESHOLD)          zone = 'crit';
-    else if (known && pctRaw >= _compactThreshold(limit)) zone = 'hot';
-    else if (known && pctRaw >= 0.60)                     zone = 'warn';
+    if (_activeConvHasActivity()) void _ensureContextBar();
     return {
-      used, limit, zone, pctRaw,
-      pct: known ? Math.round(pctRaw * 100) : null,
+      used: 0,
+      limit,
+      zone: known ? 'ok' : 'unknown',
+      pctRaw: 0,
+      pct: known ? 0 : null,
       source: profile.source || 'unknown',
       exact: profile.exact === true,
       known,
-      hasUsage: used > 0,
-      compactions: _countCompactions(conv),
+      hasUsage: false,
+      compactions: 0,
+      systemTokens: null,
+      cachedTokens: null,
+      historyTokens: null,
+      headroomTokens: null,
+      tokensPerSec: null,
+      sessionCostUsd: null,
     };
-  }
-
-  runtimeScope.updateContextBar = updateContextBar;
-  runtimeScope.flashGaugeForArchive = flashGaugeForArchive;
-  runtimeScope._resolveContextLimit = _resolveContextLimit;
-  runtimeScope._resolveContextProfile = _resolveContextProfile;
-  runtimeScope.runManualCompaction = _runManualCompaction;
-  runtimeScope.contextUsageSummary = contextUsageSummary;
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', updateContextBar, { once: true });
-  } else {
-    updateContextBar();
-  }
+  };
 })();
-/* ===== migrated source: background-activity.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   background-activity.js — "still working" chip in the convStatusStrip
+/* ===== migrated source: background_activity_proxy.js ===== */
+/* Demand-loaded proxy for `background-activity-runtime.generated.js` (~37 KiB raw).
+ * Loaded post-boot in `preloadIdleFeatures()` or immediately on demand when
+ * background agents/commands or swarm activity appear. */
+let _bgActivityLoaded = false;
+let _bgActivityLoadPromise = null;
+let _bgActivityDeferred = false;
+let _bgActivityDeferredOptions;
 
-   Answers the question a settled foreground turn leaves behind: are any
-   sub-agents (spawn_agents swarms) or detached background commands still
-   executing right now? The spawning turn has usually ENDED by the time
-   this matters — swarm results arrive later as auto-dispatched inbox
-   injects. This chip filters by the active conversation's conv_id while it
-   polls the owner-scoped snapshot `GET /api/v4/activity/background`
-   and lives in the conversation-status strip directly above the composer
-   (same in-flow host as the context gauge, inserted before #turnNav).
+function _bgActivityHidesClassicChrome() {
+  return typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome();
+}
 
-   Contract: docs/contracts/API_CONTRACT.md §2.19 + routes/api_v1/activity.py. Both
-   lists are empty in the steady state — the chip is display:none then
-   and the poll backs off to a slow idle cadence.
+function _flushDeferredBackgroundActivity() {
+  if (!_bgActivityDeferred || !_bgActivityLoaded || _bgActivityHidesClassicChrome()) return;
+  const options = _bgActivityDeferredOptions;
+  _bgActivityDeferred = false;
+  _bgActivityDeferredOptions = undefined;
+  if (typeof runtimeScope._updateBackgroundActivityImpl === 'function') {
+    runtimeScope._updateBackgroundActivityImpl(options);
+  }
+}
 
-   Anti-flicker invariants (same discipline as context-bar.js):
-   1. The chip node is CREATED ONCE in `_ensureChip()`; steady-state
-      updates only set textContent / title / visibility.
-   2. The popover list is rebuilt ONLY when its data signature changes —
-      a live poll must never collapse a row the user is reading. Command
-      rows are <details> disclosures (one ellipsized line → the whole
-      command, wrapped and selectable); a rebuild reopens the rows that
-      were expanded, keyed by command_id.
-   3. ONE chained-setTimeout poll loop (never setInterval): ~3s while
-      anything is active, ~10s idle, ticks skipped while the tab is
-      hidden (no pending timeout), and an immediate tick on visibility return.
+function _ensureBackgroundActivityLoaded() {
+  if (_bgActivityLoaded) {
+    _flushDeferredBackgroundActivity();
+    return Promise.resolve();
+  }
+  if (_bgActivityHidesClassicChrome()) return Promise.resolve();
+  if (!_bgActivityLoadPromise) {
+    const loader = runtimeScope._loadBackgroundActivityRuntime;
+    if (typeof loader !== 'function') return Promise.resolve();
+    const pending = Promise.resolve(loader()).then(() => {
+      _bgActivityLoaded = true;
+      _flushDeferredBackgroundActivity();
+    }).catch((error) => {
+      if (_bgActivityLoadPromise === pending) _bgActivityLoadPromise = null;
+      console.warn('[BackgroundActivity] lazy load failed:', error);
+    });
+    _bgActivityLoadPromise = pending;
+  }
+  return _bgActivityLoadPromise;
+}
 
-   Public API:
-     runtimeScope.updateBackgroundActivity() — force one snapshot tick.
-     runtimeScope.backgroundActivitySwarms() — the last snapshot's live swarm rows.
-   ═══════════════════════════════════════════════════════════════════ */
-// One snapshot-derived index shared with the retained sidebar adapter. Deleted
-// with this adapter when background chrome is composed as a typed surface.
-let backgroundConversationActivity = new Map();
+runtimeScope.ensureBackgroundActivityRuntime = _ensureBackgroundActivityLoaded;
+runtimeScope.updateBackgroundActivity = (options) => {
+  if (_bgActivityLoaded) return;
+  if (options && options.refresh === false) return;
+  if (_bgActivityHidesClassicChrome()) {
+    _bgActivityDeferred = true;
+    _bgActivityDeferredOptions = options;
+    return;
+  }
+  _bgActivityDeferred = false;
+  _bgActivityDeferredOptions = undefined;
+  void _ensureBackgroundActivityLoaded().then(() => {
+    if (!_bgActivityLoaded) return;
+    if (_bgActivityHidesClassicChrome()) {
+      _bgActivityDeferred = true;
+      _bgActivityDeferredOptions = options;
+      return;
+    }
+    if (runtimeScope._updateBackgroundActivityImpl) {
+      runtimeScope._updateBackgroundActivityImpl(options);
+    }
+  });
+};
+runtimeScope.backgroundActivitySwarms = () => [];
+runtimeScope.readDockAgentItems = () => [];
+runtimeScope.readDockBackgroundCommands = () => [];
+runtimeScope.renderBackgroundAgents = () => {};
+runtimeScope.mountBackgroundAgents = () => {};
+runtimeScope.sidebarBackgroundActivityFor = () => null;
+/* ===== migrated source: presence_proxy.js ===== */
+/* Thin startup proxy for the lazy `presence` runtime bundle (`presence.js` +
+ * project-coordination-surface, global-router, router-watchdog,
+ * coordinator-conversation-group). Keeps ~114 KiB of coordination/router UI
+ * out of the critical startup bundle while hydrating immediately on first
+ * presence refresh or coordination interaction. */
+let _presenceRuntimePromise = null;
+let _presenceProxyDeferred = false;
+let _presenceProxyRecoverDeferred = false;
+const _presenceProxyPendingProgress = new Map();
+let _presenceProxyObserve = null;
+let _presenceProxyRecover = null;
+let _presenceProxyFlush = null;
+let _presenceProxyWiredFlush = null;
+let _presenceProxyWrappedFlush = null;
+
+function _presenceProxyHidesClassicChrome() {
+  return typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome();
+}
+
+function _hasPendingPresenceProxyWork() {
+  return _presenceProxyRecoverDeferred || _presenceProxyPendingProgress.size > 0;
+}
+
+function _deferPresenceProxyDrain() {
+  _presenceProxyDeferred = true;
+  if (!_hasPendingPresenceProxyWork() || !_presenceProxyWrappedFlush) return;
+  const currentFlush = runtimeScope.flushDeferredPresence;
+  if (typeof currentFlush === 'function'
+      && currentFlush !== _presenceProxyFlush
+      && currentFlush !== _presenceProxyWrappedFlush) {
+    _presenceProxyWiredFlush = currentFlush;
+    runtimeScope.flushDeferredPresence = _presenceProxyWrappedFlush;
+  }
+}
+
+function _drainOrDeferPresenceProxy() {
+  if (_presenceProxyHidesClassicChrome()) {
+    _deferPresenceProxyDrain();
+    return;
+  }
+  _drainPresenceProxy();
+}
+
+function _presenceProxyProgressKey(progress) {
+  if (!progress || typeof progress !== 'object') return '__latest__';
+  const project = typeof progress.projectPath === 'string'
+    ? progress.projectPath.replace(/[/\\]+$/, '')
+    : '';
+  const conv = typeof progress.conversationId === 'string' ? progress.conversationId : '';
+  const binding = Number.isInteger(progress.bindingRevision) ? String(progress.bindingRevision) : '';
+  return (project || conv || binding) ? `${project}\0${conv}\0${binding}` : '__latest__';
+}
+
+function _recordPresenceProxyProgress(progress) {
+  if (!progress) return;
+  const key = _presenceProxyProgressKey(progress);
+  const existing = _presenceProxyPendingProgress.get(key);
+  if (existing && Number.isInteger(existing.revision) && Number.isInteger(progress.revision)
+      && progress.revision < existing.revision) {
+    return;
+  }
+  _presenceProxyPendingProgress.set(key, progress);
+}
+
+function _drainPresenceProxy() {
+  const pendingProgress = _presenceProxyPendingProgress.size > 0
+    ? Array.from(_presenceProxyPendingProgress.values())
+    : [];
+  const shouldRecover = _presenceProxyRecoverDeferred;
+  _presenceProxyDeferred = false;
+  _presenceProxyRecoverDeferred = false;
+  _presenceProxyPendingProgress.clear();
+  const observe = runtimeScope.observeCoordinatorProgress;
+  if (typeof observe === 'function' && observe !== _presenceProxyObserve) {
+    for (let i = 0; i < pendingProgress.length; i += 1) {
+      observe(pendingProgress[i]);
+    }
+  }
+  const recover = runtimeScope.recoverProjectCoordination;
+  if (shouldRecover && typeof recover === 'function' && recover !== _presenceProxyRecover) {
+    recover();
+  }
+}
+
+function _ensurePresenceRuntime() {
+  if (runtimeScope.__presenceWired) {
+    _drainOrDeferPresenceProxy();
+    return Promise.resolve();
+  }
+  if (!_presenceRuntimePromise) {
+    const loader = runtimeScope._loadPresenceRuntime;
+    if (typeof loader !== 'function') return Promise.resolve();
+    _presenceRuntimePromise = Promise.resolve()
+      .then(() => loader())
+      .then(
+        () => {
+          if (runtimeScope.__presenceWired) _drainOrDeferPresenceProxy();
+        },
+        (error) => {
+          _presenceRuntimePromise = null;
+          if (_hasPendingPresenceProxyWork()) {
+            _presenceProxyDeferred = true;
+          }
+          console.warn('[presence] lazy runtime load failed:', error);
+        },
+      );
+  }
+  return _presenceRuntimePromise;
+}
+
+if (!runtimeScope.__presenceWired) {
+  runtimeScope.isCoordinatorConversation = () => false;
+  runtimeScope.coordinatorRoleForConversation = (id) => (
+    typeof id === 'string' && id.startsWith('coordinator-') ? 'lead' : null
+  );
+  runtimeScope.routerConversationIds = () => [];
+  runtimeScope.presenceRefresh = () => {
+    // Keep the ~114 KiB presence bundle and its eager /router, /watchdog, and
+    // paginated /coordination/conversations reads idle while `#/world` hides
+    // classic chat chrome. Leaving `#/world` or opening docked chat flushes it.
+    if (_presenceProxyHidesClassicChrome()) {
+      _presenceProxyDeferred = true;
+      return;
+    }
+    void _ensurePresenceRuntime();
+  };
+  _presenceProxyFlush = () => {
+    if (_presenceProxyHidesClassicChrome()) return;
+    runtimeScope.flushDeferredVoice?.();
+    runtimeScope.flushDeferredBusyWakes?.();
+    if (typeof runtimeScope.ensureBackgroundActivityRuntime === 'function') {
+      void runtimeScope.ensureBackgroundActivityRuntime();
+    }
+    if (_presenceProxyDeferred || _hasPendingPresenceProxyWork()) {
+      void _ensurePresenceRuntime();
+    }
+  };
+  _presenceProxyWrappedFlush = () => {
+    if (_presenceProxyHidesClassicChrome()) return;
+    const wiredFlush = _presenceProxyWiredFlush;
+    _presenceProxyWiredFlush = null;
+    if (runtimeScope.flushDeferredPresence === _presenceProxyWrappedFlush && typeof wiredFlush === 'function') {
+      runtimeScope.flushDeferredPresence = wiredFlush;
+    }
+    if (_hasPendingPresenceProxyWork()) {
+      if (typeof wiredFlush === 'function') {
+        // Stage buffered proxy items into the wired presence runtime while
+        // reporting classic chrome hidden so `presence.js` coalesces them with
+        // any post-load items and flushes refresh/observe/recover under a single
+        // `resetProjectReadEpoch` in `wiredFlush()`. Wired stubs that ignore
+        // `_worldHidesClassicChrome` execute immediately.
+        const hadOwn = Object.prototype.hasOwnProperty.call(runtimeScope, '_worldHidesClassicChrome');
+        const prevDesc = hadOwn
+          ? Object.getOwnPropertyDescriptor(runtimeScope, '_worldHidesClassicChrome')
+          : undefined;
+        const canStage = !prevDesc || prevDesc.configurable
+          || (prevDesc.writable && !prevDesc.get && !prevDesc.set);
+        if (canStage) {
+          try {
+            runtimeScope._worldHidesClassicChrome = () => true;
+            _drainPresenceProxy();
+          } finally {
+            if (hadOwn && prevDesc) {
+              Object.defineProperty(runtimeScope, '_worldHidesClassicChrome', prevDesc);
+            } else {
+              delete runtimeScope._worldHidesClassicChrome;
+            }
+          }
+        } else {
+          _drainPresenceProxy();
+        }
+      } else {
+        _drainPresenceProxy();
+      }
+    } else {
+      _presenceProxyDeferred = false;
+    }
+    if (typeof wiredFlush === 'function') wiredFlush();
+  };
+  runtimeScope.flushDeferredPresence = _presenceProxyFlush;
+  _presenceProxyObserve = (progress) => {
+    if (runtimeScope.__presenceWired) {
+      if (typeof runtimeScope.observeCoordinatorProgress === 'function'
+          && runtimeScope.observeCoordinatorProgress !== _presenceProxyObserve) {
+        runtimeScope.observeCoordinatorProgress(progress);
+      }
+      return;
+    }
+    if (!progress) return;
+    _recordPresenceProxyProgress(progress);
+    if (_presenceProxyHidesClassicChrome()) {
+      _presenceProxyDeferred = true;
+      return;
+    }
+    void _ensurePresenceRuntime();
+  };
+  _presenceProxyRecover = () => {
+    if (runtimeScope.__presenceWired) {
+      if (typeof runtimeScope.recoverProjectCoordination === 'function'
+          && runtimeScope.recoverProjectCoordination !== _presenceProxyRecover) {
+        runtimeScope.recoverProjectCoordination();
+      }
+      return;
+    }
+    _presenceProxyRecoverDeferred = true;
+    if (_presenceProxyHidesClassicChrome()) {
+      _presenceProxyDeferred = true;
+      return;
+    }
+    void _ensurePresenceRuntime();
+  };
+  runtimeScope.observeCoordinatorProgress = _presenceProxyObserve;
+  runtimeScope.recoverProjectCoordination = _presenceProxyRecover;
+  runtimeScope.ensureRouterWatchdogConversation = () => (
+    _ensurePresenceRuntime().then(() => (
+      runtimeScope.__presenceWired ? runtimeScope.ensureRouterWatchdogConversation?.() : undefined
+    ))
+  );
+}
+/* ===== migrated source: info_rail_proxy.js ===== */
+/* Demand-loaded proxy for `info-rail-runtime.generated.js` (~68 KiB raw with
+ * `turn-context-rail`). Keeps `#/world` and empty welcome boots from paying
+ * for per-turn context-rail layout/markup until a conversation renders turns
+ * or the user focuses the composer. */
 (function () {
   'use strict';
 
-  /* _state: cached chip nodes (see context-bar.js for the pattern). */
-  let _state = null;
+  let _loaded = false;
+  let _loading = null;
+  let _pendingMcp = null;
+  let _hasPendingMcp = false;
+  let _pendingConvId = undefined;
+  let _pendingGit = null;
+  let _pendingTodos = null;
+  let _pendingTodosOpts = null;
+  let _pendingReconciles = [];
+  let _needsRerender = false;
+  let _needsTrackSchedule = false;
 
-  let _dock = null;
+  const _EXPORTED_NAMES = [
+    'buildTurnCtxSnapshot',
+    'renderTurnCtxNote',
+    'reconcileTurnCtxCapsule',
+    'applyMcpToolSummary',
+    'applyProjectGitState',
+    'updateTurnCtxTodos',
+    'activateTurnCtxConversation',
+    'readLiveTurnCtxTodos',
+    'scheduleRailTracks',
+  ];
 
-  function _mountDock() {
-    if (_disposed) return;
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
-    const input = runtimeScope.ConversationTurnRead?.latest?.(
-      convId, turn => ['human', 'critic', 'virtual_user'].includes(turn.actor), 'main',
-    );
-    const host = backgroundAgentContextHost(document.getElementById('chatInner'), convId, input?.turnId);
-    if (!_dock && host) _dock = createAgentSidebarDock({ host, translate: _tt });
-    _dock?.mount(host);
-  }
-
-  function _updateDock() {
-    if (_disposed) return;
-    _mountDock();
-    if (!_dock) return;
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
-    const conv = getConvById(convId);
-    // Temporary retained rendering ports; remove when swarm cards migrate.
-    const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
-    const swarms = summarizeBackgroundActivity(_last, convId).swarms;
-    _dock.update(convId || '', agentDockProjection({
-      turns,
-      swarms,
-      recover: (...args) => _recoverSwarmAgents(...args),
-      renderPanel: (...args) => _buildSwarmPanelHTML(...args),
-      renderActivity: agent => renderBackgroundActivityAgent(document, agent, _tt),
-      openConversation: loadConversation,
-      stopAgent: _stopAgent,
-      translate: _tt,
-    }), swarmMessagesProjection(turns, swarms));
-    _demandDockReconciliation(convId || '', turns);
-  }
-
-  /* The dock lists launches whose panels may never render (older Turns), so
-     it starts the status reconciliation their panels would, once per launch;
-     the reconciler then schedules its own follow-ups until each settles. */
-  let _dockReconcileConversation = '';
-  const _dockReconcileDemanded = new Set();
-  function _demandDockReconciliation(convId, turns) {
-    if (convId !== _dockReconcileConversation) {
-      _dockReconcileConversation = convId;
-      _dockReconcileDemanded.clear();
-    }
-    for (const turn of turns) {
-      (turn.projection?.toolRounds || []).forEach((round, index) => {
-        if (!round || !swarmRoundNeedsRecovery(round)) return;
-        const key = JSON.stringify([turn.turnId, _swarmPresentationRoundKey(round, index)]);
-        if (_dockReconcileDemanded.has(key)) return;
-        _dockReconcileDemanded.add(key);
-        _swDemandReconciliation(_SW_RECONCILE_FAST_MS);
-      });
+  function _publishGlobals() {
+    const target = /** @type {Record<string, unknown>} */ (globalThis);
+    for (const name of _EXPORTED_NAMES) {
+      if (typeof runtimeScope[name] === 'function') target[name] = runtimeScope[name];
     }
   }
 
-  // The route's own answers: the agent settled or its run left the registry, so
-  // nothing is left to stop and the refresh reconciles the row. Any other failure,
-  // including a server without the route, is reported.
-  const _STOP_SETTLED_CODES = ['swarm_agent_not_found', 'swarm_agent_not_running'];
-
-  function _stopAgent(swarmId, agentId) {
-    return Api.swarm.stopAgent(swarmId, agentId).then(() => true, error => {
-      if (!_STOP_SETTLED_CODES.includes(error?.code) && typeof showToast === 'function') {
-        showToast(_tt('agentDock.stopFailed', 'Could not stop the agent: {error}',
-          { error: error?.message || String(error) }), 'error');
-      }
-      return false;
-    }).finally(() => controller.refresh());
-  }
-
-  let _disposed = false;
-  /* Last applied snapshot + its repaint signature. */
-  let _last = { swarms: [], backgroundCommands: [] };
-  let _lastSig = '';
-  let _popover = null;   // { el, bodyNode, sig }
-
-  function _tt(key, fallback, vars) {
-    if (typeof t === 'function') return t(key, vars);
-    if (!vars) return fallback;
-    return String(fallback).replace(/\{(\w+)\}/g,
-      (m, name) => (name in vars ? String(vars[name]) : m));
-  }
-
-  function _ensureChip() {
-    if (_state && _state.el && _state.el.isConnected) return _state;
-    const host = document.getElementById('convStatusStrip');
-    if (!host) return null;
-    const existing = document.getElementById('bgActivityChip');
-    const el = existing || document.createElement('aside');
-    if (!existing) {
-      el.id = 'bgActivityChip';
-      el.setAttribute('role', 'button');
-      el.tabIndex = 0;
-      el.setAttribute('aria-expanded', 'false');
-      el.setAttribute('aria-controls', 'bgActivityPopover');
-      el.addEventListener('keydown', _onChipKeydown);
-      el.className = 'bg-activity-chip';
-      el.setAttribute('aria-live', 'polite');
-      /* Left-to-right strip order: context gauge (prepended), this chip,
-       * then the turn-nav right cell. */
-      host.insertBefore(el, document.getElementById('turnNav') || null);
-    }
-    if (!el.querySelector('.bg-act-dot')) {
-      const dot = document.createElement('span');
-      dot.className = 'bg-act-dot';
-      dot.setAttribute('aria-hidden', 'true');
-      const label = document.createElement('span');
-      label.className = 'bg-act-label';
-      el.appendChild(dot);
-      el.appendChild(label);
-    }
-    el.style.display = 'none';
-    _state = {
-      el,
-      labelNode: el.querySelector('.bg-act-label'),
-      lastLabel: '',
-      lastTitle: '',
-      visible: null,
-    };
-    el.addEventListener('click', _onChipClick);
-    return _state;
-  }
-
-  /* ── Snapshot → chip ──────────────────────────────────────────── */
-
-  function _summarize(data) {
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : null;
-    // Agents live in the right dock; the composer retains command visibility.
-    const summary = summarizeBackgroundActivity(data, convId);
-    return { ...summary, swarms: [], agentsActive: 0, agentsRunning: 0, agentsQueued: 0 };
-  }
-
-  function _chipLabel(sum) {
-    return backgroundActivityLabel(sum, _tt);
-  }
-
-  function _chipTitle(sum) {
-    const lines = [_tt('bgActivity.title', 'Background activity')];
-    for (const c of sum.commands) {
-      lines.push('· $ ' + (c.command || '').slice(0, 200));
-    }
-    return lines.join('\n');
-  }
-
-  function _apply(sum) {
-
-    _updateDock();
-    const s = _ensureChip();
-    if (!s) return;
-    const active = sum.agentsActive > 0 || sum.commandsActive > 0;
-    if (s.visible !== active) {
-      s.el.style.display = active ? '' : 'none';
-      s.visible = active;
-    }
-    if (!active) {
-      _closePopover();
-      return;
-    }
-    const label = _chipLabel(sum);
-    if (s.lastLabel !== label) {
-      s.labelNode.textContent = label;
-      s.lastLabel = label;
-    }
-    const tip = _chipTitle(sum);
-    if (s.lastTitle !== tip) {
-      s.el.title = tip;
-      s.lastTitle = tip;
-    }
-    if (_popover) _renderPopoverBody(sum);
-  }
-
-  /* ── Popover ──────────────────────────────────────────────────── */
-
-  function _fmtElapsed(totalSeconds) {
-    const sec = Math.max(0, Math.round(Number(totalSeconds) || 0));
-    if (sec < 60) return sec + 's';
-    const m = Math.floor(sec / 60);
-    const r = sec % 60;
-    if (m < 60) return m + 'm ' + String(r).padStart(2, '0') + 's';
-    return Math.floor(m / 60) + 'h ' + String(m % 60).padStart(2, '0') + 'm';
-  }
-
-  function _sigOf(sum) {
-    /* Only fields that affect the popover body — chip text follows the
-     * same signature cheaply via label/title guards. */
-    return JSON.stringify([
-      sum.commands.map(c => [c.command_id, c.command, c.status]),
-    ]);
-  }
-
-  function _closePopover() {
-    _state?.el.setAttribute('aria-expanded', 'false');
-    if (_popover && _popover.el) {
-      try { _popover.el.remove(); } catch (e) { /* detached */ }
-    }
-    _popover = null;
-    document.removeEventListener('click', _onDocClick, true);
-  }
-
-  function _onDocClick(e) {
-    if (_popover && _popover.el && !_popover.el.contains(e.target)
-        && _state && _state.el && !_state.el.contains(e.target)) {
-      _closePopover();
-    }
-  }
-
-  function _onChipKeydown(e) {
-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _togglePopover(); }
-    else if (e.key === 'Escape') _closePopover();
-  }
-
-  function _onChipClick(e) {
-    e.stopPropagation();
-    _togglePopover();
-  }
-
-  function _togglePopover() {
-    if (_popover) { _closePopover(); return; }
-    const s = _ensureChip();
-    if (!s || !s.visible) return;
-    const el = document.createElement('div');
-    el.id = 'bgActivityPopover';
-    el.className = 'bg-act-popover';
-    const head = document.createElement('div');
-    head.className = 'bg-act-pop-head';
-    head.textContent = _tt('bgActivity.title', 'Background activity');
-    const body = document.createElement('div');
-    body.className = 'bg-act-pop-body';
-    el.appendChild(head);
-    el.appendChild(body);
-    document.body.appendChild(el);
-    const r = s.el.getBoundingClientRect();
-    el.style.position = 'fixed';
-    el.style.left = Math.round(r.left) + 'px';
-    /* Opens UPWARD — the strip sits directly above the composer. */
-    el.style.bottom = Math.round(window.innerHeight - r.top + 6) + 'px';
-    _popover = { el, bodyNode: body, sig: '', commandClocks: [] };
-
-    s.el.setAttribute('aria-expanded', 'true');
-    _renderPopoverBody(_summarize(_last), true);
-    document.addEventListener('click', _onDocClick, true);
-  }
-
-  function _renderPopoverBody(sum, force) {
-    if (!_popover) return;
-    const sig = _sigOf(sum);
-    if (!force && sig === _popover.sig) {
-      // Update only clock leaves: preserve open rows, selection and scroll.
-      _popover.commandClocks.forEach((node, index) => {
-        const text = _fmtElapsed(sum.commands[index].elapsed_s);
-        if (node.textContent !== text) node.textContent = text;
-      });
-      return;
-    }
-    _popover.commandClocks = [];
-    _popover.sig = sig;
-    const body = _popover.bodyNode;
-    const expanded = new Set(Array.from(body.querySelectorAll('.bg-act-cmd[open]'),
-      row => row.dataset.commandId));
-    body.textContent = '';
-
-    if (sum.commands.length) {
-      const secTitle = document.createElement('div');
-      secTitle.className = 'bg-act-pop-section';
-      secTitle.textContent = _tt('bgActivity.sectionCommands', 'Background commands');
-      body.appendChild(secTitle);
-      for (const cmd of sum.commands) {
-        const row = _commandRow(cmd, expanded.has(cmd.command_id || ''));
-        _popover.commandClocks.push(row.querySelector('.bg-act-elapsed'));
-        body.appendChild(row);
-      }
-    }
-  }
-
-  function _keepSelectionOpen(e) {
-    // Drag-selecting the expanded command to copy it must not fold the row.
-    const selection = document.getSelection();
-    if (selection && !selection.isCollapsed && e.currentTarget.contains(selection.anchorNode)) {
-      e.preventDefault();
-    }
-  }
-
-  function _commandRow(cmd, expanded) {
-    const row = document.createElement('details');
-    row.className = 'bg-act-cmd';
-    row.dataset.commandId = cmd.command_id || '';
-    row.open = expanded;
-    const head = document.createElement('summary');
-    head.className = 'bg-act-cmd-head';
-    head.addEventListener('click', _keepSelectionOpen);
-    const text = document.createElement('code');
-    text.className = 'bg-act-cmd-text';
-    text.textContent = cmd.command || '';
-    head.appendChild(text);
-    const elapsed = document.createElement('span');
-    elapsed.className = 'bg-act-elapsed';
-    elapsed.textContent = _fmtElapsed(cmd.elapsed_s);
-    head.appendChild(elapsed);
-    row.appendChild(head);
-    return row;
-  }
-
-  /* ── Poll loop ────────────────────────────────────────────────── */
-  let _fetched = false;
-
-  const controller = createBackgroundActivityController({
-    hidden: () => document.hidden || runtimeScope.nativeVisibility?.isHidden() === true,
-    read: () => Promise.resolve().then(() =>
-      typeof Api !== 'undefined' && Api?.activity ? Api.activity.background() : null),
-    apply(data) {
-        _fetched = true;
-        _last = data;
-        const next = backgroundActivityByConversation(data);
-        const changedIds = changedBackgroundActivityConversations(backgroundConversationActivity, next);
-        backgroundConversationActivity = next;
-        if (changedIds.length && typeof refreshBackgroundConversationStatuses === 'function') {
-          refreshBackgroundConversationStatuses(changedIds);
+  function _ensureInfoRail() {
+    if (_loaded) return Promise.resolve();
+    if (!_loading) {
+      const loader = runtimeScope._loadInfoRailRuntime;
+      if (typeof loader !== 'function') return Promise.resolve();
+      const pending = Promise.resolve(loader()).then(() => {
+        _loaded = true;
+        _publishGlobals();
+        if (_hasPendingMcp && typeof runtimeScope.applyMcpToolSummary === 'function') {
+          const mcp = _pendingMcp;
+          _pendingMcp = null;
+          _hasPendingMcp = false;
+          runtimeScope.applyMcpToolSummary(mcp);
         }
-        const sum = _summarize(data);
-
-        _updateDock();
-        const sig = _sigOf(sum);
-        const active = sum.agentsActive > 0 || sum.commandsActive > 0;
-        if (sig !== _lastSig) {
-          _lastSig = sig;
-          _apply(sum);
-        } else if (active) {
-          /* Elapsed strings age even when the set is unchanged. */
-          _apply(sum);
+        if (_pendingConvId !== undefined && typeof runtimeScope.activateTurnCtxConversation === 'function') {
+          const cid = _pendingConvId;
+          _pendingConvId = undefined;
+          runtimeScope.activateTurnCtxConversation(cid);
         }
-        const ownerSummary = summarizeBackgroundActivity(data);
-        return !!(ownerSummary.agentsActive || ownerSummary.commandsActive);
-    },
-  });
-  runtimeScope.refreshBackgroundActivity = () => controller.refresh();
-
-
-  function _activityHint(frame) {
-    // Token/progress and generic Turn invalidations are deliberately excluded.
-    if (['conv_changed', 'conv_deleted', 'swarm_agent_complete',
-      'swarm_agent_error', 'swarm_started', 'swarm_complete'].includes(frame?.type)) {
-      controller.refresh();
+        if (_pendingGit && typeof runtimeScope.applyProjectGitState === 'function') {
+          const git = _pendingGit;
+          _pendingGit = null;
+          runtimeScope.applyProjectGitState(git);
+        }
+        if (_pendingTodos && typeof runtimeScope.updateTurnCtxTodos === 'function') {
+          const todos = _pendingTodos;
+          const opts = _pendingTodosOpts;
+          _pendingTodos = null;
+          _pendingTodosOpts = null;
+          runtimeScope.updateTurnCtxTodos(todos, opts);
+        }
+        if (_pendingReconciles.length && typeof runtimeScope.reconcileTurnCtxCapsule === 'function') {
+          const items = _pendingReconciles.splice(0);
+          for (const [snap, fact] of items) runtimeScope.reconcileTurnCtxCapsule(snap, fact);
+        }
+        if (_needsRerender) {
+          _needsRerender = false;
+          const cid = runtimeScope.activeConvId;
+          if (cid && typeof runtimeScope.requestAuthoritativeConversationRender === 'function') {
+            runtimeScope.requestAuthoritativeConversationRender(cid, { force: true, forceScroll: false });
+          }
+        }
+        if (_needsTrackSchedule && typeof runtimeScope.scheduleRailTracks === 'function') {
+          _needsTrackSchedule = false;
+          runtimeScope.scheduleRailTracks();
+        }
+      }).catch((error) => {
+        if (_loading === pending) _loading = null;
+        console.warn('[InfoRail] lazy load failed:', error);
+      });
+      _loading = pending;
     }
+    return _loading;
   }
-  if (typeof pushSubscribe === 'function') {
-    pushSubscribe('notify', '*', _activityHint);
-    pushSubscribe('swarm', '*', _activityHint);
-  }
-  const _unsubscribeReconnect = typeof pushOnReconnect === 'function'
-    ? pushOnReconnect(() => controller.refresh(true)) : null;
-  const _unsubscribeNativeVisibility = runtimeScope.nativeVisibility?.subscribe?.(
-    () => controller.visibilityChanged());
 
-  function updateBackgroundActivity(options) {
+  runtimeScope._ensureInfoRailRuntime = _ensureInfoRail;
 
-    if (_disposed) return;
-    _closePopover();
-    const sum = _summarize(_last);
-    _lastSig = _sigOf(sum);
-    _updateDock();
-    _apply(sum);
-    if (!options || options.refresh !== false || !_fetched) {
-      controller.refresh(true);
+  runtimeScope.buildTurnCtxSnapshot = function () {
+    void _ensureInfoRail();
+    return null;
+  };
+  runtimeScope.renderTurnCtxNote = function (snap) {
+    if (!snap) return '';
+    _needsRerender = true;
+    void _ensureInfoRail();
+    return { fold: '', rail: '' };
+  };
+  runtimeScope.reconcileTurnCtxCapsule = function (snap, fact) {
+    if (snap && fact) _pendingReconciles.push([snap, fact]);
+    void _ensureInfoRail();
+    return false;
+  };
+  runtimeScope.applyMcpToolSummary = function (summary) {
+    _pendingMcp = summary;
+    _hasPendingMcp = true;
+  };
+  runtimeScope.applyProjectGitState = function (data) {
+    _pendingGit = data;
+    if (data && (data.gitBranch || (Array.isArray(data.gitBranches) && data.gitBranches.length))) {
+      void _ensureInfoRail();
     }
-  }
-
-  runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
-  runtimeScope.backgroundActivitySwarms = () => _last.swarms || [];
-
-  // Render/mount only: commits and the rail track pass never start reads.
-  runtimeScope.renderBackgroundAgents = _updateDock;
-  runtimeScope.mountBackgroundAgents = _mountDock;
-
-  function _onVisibilityChange() {
-    controller.visibilityChanged();
-  }
-
-  function _onReady() { controller.refresh(true); }
-
-  function _dispose() {
-    if (_disposed) return;
-    _disposed = true;
-    controller.dispose();
-
-    _dock?.dispose();
-    _dock = null;
-
-    _unsubscribeReconnect?.();
-    _unsubscribeNativeVisibility?.();
-    if (typeof pushUnsubscribe === 'function') {
-      pushUnsubscribe('notify', '*', _activityHint);
-      pushUnsubscribe('swarm', '*', _activityHint);
+  };
+  runtimeScope.updateTurnCtxTodos = function (raw, opts) {
+    _pendingTodos = raw;
+    _pendingTodosOpts = opts;
+    if (raw && ((Array.isArray(raw) && raw.length) || (Array.isArray(raw.todos) && raw.todos.length))) {
+      void _ensureInfoRail();
     }
-    _closePopover();
-    document.removeEventListener('visibilitychange', _onVisibilityChange);
-    document.removeEventListener('DOMContentLoaded', _onReady);
-    if (_state) {
-      _state.el.removeEventListener('click', _onChipClick);
-
-      _state.el.removeEventListener('keydown', _onChipKeydown);
-      _state.el.remove();
+    return false;
+  };
+  runtimeScope.activateTurnCtxConversation = function (convId) {
+    _pendingConvId = convId;
+    _pendingTodos = null;
+    _pendingTodosOpts = null;
+    if (convId) void _ensureInfoRail();
+  };
+  runtimeScope.readLiveTurnCtxTodos = function () {
+    return [];
+  };
+  runtimeScope.scheduleRailTracks = function () {
+    if (typeof document !== 'undefined' && document.querySelector('.turn-ctx')) {
+      _needsTrackSchedule = true;
+      void _ensureInfoRail();
     }
-    _state = null;
-    _fetched = false;
-    _last = { swarms: [], backgroundCommands: [] };
-    backgroundConversationActivity = new Map();
-  }
+  };
 
-  if (typeof retainedCompositionLifecycle !== 'undefined') {
-    retainedCompositionLifecycle.add(_dispose);
-  }
+  // Warm the context-rail chunk when the user focuses the composer so the
+  // very first send captures a full send-time context snapshot synchronously.
   if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', _onVisibilityChange);
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', _onReady, { once: true });
-    } else {
-      _onReady();
+    const warmOnFocus = (ev) => {
+      if (ev.target && ev.target.id === 'userInput') {
+        document.removeEventListener('focusin', warmOnFocus, true);
+        void _ensureInfoRail();
+      }
+    };
+    document.addEventListener('focusin', warmOnFocus, true);
+    if (typeof retainedCompositionLifecycle !== 'undefined') {
+      retainedCompositionLifecycle.add(() => document.removeEventListener('focusin', warmOnFocus, true));
     }
   }
 })();
-/* ===== migrated source: presence.js ===== */
-/* Narrow retained adapter for the typed conversation-first project surface.
- * Delete with retained project/catalog navigation; no presentation state here. */
-(function wireProjectProjectionBar() {
-  if (runtimeScope.__presenceWired) return;
-  runtimeScope.__presenceWired = true;
-  function norm(value) { return String(value || '').replace(/[/\\]+$/, ''); }
-  function projectPath() {
-    try {
-      var conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-      var path = conv
-        ? (typeof _getConvProjectPath === 'function'
-          ? _getConvProjectPath(conv) : conv.projectPath)
-        : '';
-      if (!path && typeof projectState !== 'undefined' && projectState?.active) {
-        path = projectState.path || '';
-      }
-      return norm(path);
-    } catch (_error) { return ''; }
-  }
-
-  function sidebarFolder() {
-    return typeof getFolders === 'function' && typeof getActiveFolderId === 'function'
-      ? getFolders().find(function (item) { return item.id === getActiveFolderId(); }) : null;
-  }
-  function sidebarPath() {
-    var folder = sidebarFolder();
-    if (folder) return norm(folder.projectPaths?.[0] || folder.projectPath || '');
-    // The uncategorized view lists only chats outside every folder: an open
-    // chat filed in a project folder must not claim the slot of its card.
-    var conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-    var filed = !!conv?.folderId && typeof getFolders === 'function'
-      && getFolders().some(function (item) { return item.id === conv.folderId; });
-    return filed ? '' : projectPath();
-  }
-  function scope(sidebarOnly) {
-    var resolvePath = sidebarOnly ? sidebarPath : projectPath;
-    var root = resolvePath();
-    // The router home and the Watchdog location are not projects: the main
-    // coordinator's card stands in that slot instead of a project Coordinator row.
-    if (sidebarOnly && isRouterManaged(root)) return null;
-    return projectScope(root, resolvePath, sidebarOnly);
-  }
-  function projectScope(root, resolvePath, sidebarOnly) {
-    var conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-    if (root !== projectPath()) conv = null;
-    var api = typeof Api !== 'undefined' ? Api.project : null;
-    if (!root || !api) return null;
-    // Every surface reads through one join: identical reads in one task share a request.
-    // While subscribed to project push invalidations at the same epoch, non-Coordinator
-    // conversation switches inside the same project reuse settled project-level facts
-    // without repeating coordination/reports/progress requests on every click.
-    function sharedRead(endpoint, args, signal) {
-      if (signal && signal.aborted) return Promise.reject(signal.reason);
-      var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
-      var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
-      var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
-      var cacheKey = cacheable ? JSON.stringify([projectReadEpoch, endpoint].concat(args)) : '';
-      if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
-        return Promise.resolve(epochReadCache.get(cacheKey));
-      }
-      var epoch = projectReadEpoch;
-      var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
-        return api[endpoint].apply(api, args.concat([shared]));
-      }, projectReadRecovery);
-      if (!cacheable) return flight;
-      return flight.then(function (value) {
-        if (epoch === projectReadEpoch && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
-        return value;
-      });
-    }
-    return {
-          path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,
-
-          currentConversation: function () { return root === projectPath() ? (getActiveConv()?.id || '') : ''; },
-          conversations: function () {
-            return conversations.filter(function (item) {
-              return !item._localOnly && !item.archived && !item.readOnly
-                && norm(typeof _getConvProjectPath === 'function' ? _getConvProjectPath(item) : item.projectPath) === root;
-            }).map(function (item) { return { id: item.id, title: item.title || item.id,
-              turnCount: item._serverTurnCount ?? runtimeScope.ConversationTurnRead?.ordered?.(item)?.length ?? null,
-              coordinatorId: item._coordinatorSource || null }; });
-          },
-          subscribe: function (refresh) {
-            wireProjectReadOwner();
-            projectReadListeners.add(refresh);
-            return function () { projectReadListeners.delete(refresh); };
-          },
-          binding: function (path, signal) { return sharedRead('coordination', [path], signal); },
-
-          workerConversations: function (path, cursor, signal) { return sharedRead('workerConversations', [path, cursor], signal); },
-          dispatch: {
-            recipients: function () {
-              return conversations.filter(function (item) {
-                return !item._localOnly && !item.archived && !item.readOnly && item.id !== conv?.id
-                  && norm(typeof _getConvProjectPath === 'function' ? _getConvProjectPath(item) : item.projectPath) === root;
-              }).map(function (item) { return { id: item.id, title: item.title || item.id }; });
-            },
-            humanTurns: function () {
-              // Coordinator settings open the workspace from the sidebar, where no conversation of
-              // this project may be open: there is then no human Turn to cite, and the store refuses no id.
-              if (!conv?.id) return [];
-              var state = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conv.id)?.getState?.();
-              return entityRecordValues(state?.turnsById || {}).filter(function (turn) {
-                return turn?.actor === 'human' && turn.projectionRevision > 0;
-              }).map(function (turn) {
-                return { actor: 'human', turnId: turn.turnId, projectionRevision: turn.projectionRevision,
-                  promptPreview: typeof turn.projection?.content === 'string' ? turn.projection.content.slice(0, 120) : '' };
-              });
-            },
-            commandId: function () { return api.newAssignmentCommandId(); },
-            list: function (path, commandId, options, signal) { return sharedRead('coordinationAssignments', [path, commandId, options], signal); },
-            grant: function (request, commandId) { return api.grantAssignment(request, commandId); },
-            dispatch: function (request) { return api.dispatchAssignment(request); },
-            revoke: function (request) { return api.revokeAssignment(request); },
-            review: function (request) { return api.reviewAssignment(request); },
-
-            publish: function (request) { return api.publishAssignment(request); },
-          },
-
-          scopeChanges: {
-            list: async function (path) { return (await api.coordinationScopeChanges(path)).scopeChanges; },
-            apply: function (body, key) { return api.applyScopeChange(body, key); },
-            retry: function (body, key) { return api.retryScopeChange(body, key); },
-          },
-          responsibilities: {
-            list: async function (path) { return (await api.coordinationResponsibilities(path)).responsibilities; },
-            create: function (body, key) { return api.createResponsibility(body, key); },
-            pause: function (body, key) { return api.pauseResponsibility(body, key); },
-            cancel: function (body, key) { return api.cancelResponsibility(body, key); },
-            reconcile: function (body, key) { return api.reconcileResponsibility(body, key); },
-          },
-          sharedFiles: {
-            list: function (path, cursor) { return api.coordinationSharedFiles(path, cursor); },
-            read: function (_path, body) { return api.readSharedFile(body, api.newAssignmentCommandId()); },
-
-            register: function (body, key) { return api.registerSharedFile(body, key); },
-            refresh: function (body, key) { return api.refreshSharedFile(body, key); },
-          },
-
-          reports: {
-            read: function (path, signal) { return sharedRead('coordinatorReports', [path], signal); },
-            markRead: function (body) { return Promise.resolve(api.markCoordinatorReportRead(body)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
-          },
-          budget: {
-            read: function (path, signal) { return sharedRead('coordinatorBudget', [path], signal); },
-          },
-          // The router home's control lives in the main coordinator's header instead;
-          // the Watchdog never delegates, so it has no Worker model and no task board.
-          workerModel: sidebarOnly || isRouterManaged(root) ? undefined : routerWorkerModelPorts,
-          progress: isRouterWatchdog(root) ? undefined : {
-            read: function (path, signal) { return sharedRead('coordinatorProgress', [path], signal); },
-          },
-          // The task board expands each task to its reports and files (Lead deliverables).
-          deliverables: isRouterWatchdog(root) ? undefined : {
-            read: function (id, path, query, signal) { return api.leadDeliverables(id, path, query, signal); },
-            subscribe: function (changed) {
-              pushSubscribe('project', '*', changed);
-              var stopReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () { changed({}); }) : null;
-              return function () { pushUnsubscribe('project', '*', changed); stopReconnect?.(); };
-            },
-          },
-          messages: function (path, id, beforeId) { return api.coordinationMessages(path, id, beforeId); },
-          board: function (path, signal) { return sharedRead('board', [path], signal); },
-          bind: function (path, id, revision) { return Promise.resolve(api.bindCoordinator(path, id, revision)).then(function (r) { resetProjectReadEpoch(false); return r; }); },
-
-          create: function (path, revision) {
-            var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
-            return Promise.resolve(api.createCoordinator(path, folderId, revision)).then(function (r) { resetProjectReadEpoch(false); return r; });
-          },
-          navigate: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },
-
-          diagnose: function (id) {
-            var prepared = _projectConversationNavigation.prepareDraft(
-              t('projectCoordination.diagnosePrompt', { id: id, path: root }), {
-                hasDraft: _hasProjectComposerDraft,
-                startDraft: function () { newChat(); _saveConvProjectPath(root, [], [root]); },
-                writeText: function (text) {
-                  var input = document.getElementById('userInput');
-                  input.value = text;
-                  input.dispatchEvent(new Event('input', { bubbles: true }));
-                  input.focus();
-                },
-              });
-            if (!prepared) showToast(t('projectCoordination.diagnoseDraftConflict'), 'warning');
-          },
-          openEvidence: function () { runtimeScope.openProjectBrain?.({ tab: 'integration' }); },
-
-    };
-  }
-  // A conversation is the Global Router when its project is the router home
-  // the Global Router owner last read; the binding there is the identity.
-  function isRouterHome(path) {
-    var home = globalRouter.home();
-    return !!home && norm(home) === norm(path);
-  }
-  function isRouterWatchdog(path) {
-    var location = routerWatchdog.location();
-    return !!location && norm(location) === norm(path);
-  }
-  function isRouterManaged(path) { return isRouterHome(path) || isRouterWatchdog(path); }
-  // Worker model choices are the composer model picker's catalog and policy.
-  var routerWorkerModelPorts = {
-    read: function (path, signal) { return Api.project.routerWorkerModel(path, signal); },
-    write: function (path, model) { return Api.project.setRouterWorkerModel(path, model); },
-    catalog: {
-      models: function () { return (typeof _registeredModels !== 'undefined' && _registeredModels) || []; },
-      visible: function (model) {
-        if (typeof _hiddenModels !== 'undefined' && _hiddenModels.has(model.model_id)) return false;
-        return typeof runtimeScope.isChatModel !== 'function' || runtimeScope.isChatModel(model);
-      },
-      compare: function (left, right) {
-        return typeof _compareModelsByDisplayName === 'function' ? _compareModelsByDisplayName(left, right) : 0;
-      },
-      label: function (id) { return typeof _modelShortName === 'function' ? _modelShortName(id) : id; },
-    },
-  };
-  var host = document.getElementById('presenceStrip');
-  var list = document.getElementById('convList');
-  if (!host || !list) return;
-  var joinRead = createSameTaskReadJoin();
-  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true };
-  var epochReadCache = new Map();
-  var projectReadEpoch = 0;
-  var projectReadRecovery = false;
-  var projectReadListeners = new Set();
-  var projectReadOwnerWired = false;
-  var projectReadPushHandler = null;
-  var stopProjectReadPush = null, stopProjectReadReconnect = null;
-  function resetProjectReadEpoch(recovery) {
-    projectReadEpoch++;
-    projectReadRecovery = !!recovery;
-    epochReadCache.clear();
-    joinRead.beginEpoch();
-  }
-  function wireProjectReadOwner() {
-    if (projectReadOwnerWired) return;
-    projectReadOwnerWired = true;
-    projectReadPushHandler = function (frame) {
-      // A frame is newer than every read it precedes; do not let a read from
-      // before the frame satisfy one started after it.
-      resetProjectReadEpoch(false);
-      for (var listener of Array.from(projectReadListeners)) listener('frame');
-    };
-    var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
-    stopProjectReadPush = typeof subscribed === 'function' ? subscribed : function () {
-      if (typeof pushUnsubscribe === 'function' && projectReadPushHandler) {
-        pushUnsubscribe('project', '*', projectReadPushHandler);
-      }
-      projectReadPushHandler = null;
-    };
-    stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
-      // One connection generation for both surfaces: stale joined reads are
-      // retired here, before either surface's synchronous reconnect refresh.
-      resetProjectReadEpoch(true);
-      for (var listener of Array.from(projectReadListeners)) listener('reconnect');
-    }) : null;
-  }
-  var sidebar = document.createElement('div');
-  sidebar.id = 'projectCoordinatorEntry';
-  var column = document.createElement('div');
-  column.className = 'coordination-conversation-column';
-  list.before(column);
-  column.append(sidebar, list);
-  host.hidden = false;
-  function createSurface(sidebarOnly) {
-    return createProjectCoordinationSurface({
-    sidebar: sidebarOnly ? sidebar : document.createElement('div'),
-    canvas: sidebarOnly ? document.createElement('div') : host,
-    mode: sidebarOnly ? 'sidebar' : 'canvas',
-    scope: function () { return scope(sidebarOnly); }, sidebarPath: sidebarPath,
-    // A selected folder that names no directory has no project to bind yet;
-    // its Coordinator row opens that folder's settings, where one is added.
-    folderSetup: sidebarOnly ? function () {
-      var folder = sidebarFolder();
-      if (!folder || sidebarPath()) return null;
-      return function () { if (typeof _promptRenameFolder === 'function') _promptRenameFolder(folder.id); };
-    } : undefined,
-
-    changed: function () { if (typeof renderConversationList === 'function') renderConversationList(); },
-    canCreate: function () { return typeof getActiveFolderId === 'function' && !!getActiveFolderId(); },
-    create: async function (ports, binding) {
-      var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
-
-      var navigationCurrent = _projectConversationNavigation.checkpoint();
-      var created = await Api.project.createCoordinator(ports.path, folderId || '', binding.revision);
-      if (!navigationCurrent() || folderId !== getActiveFolderId()
-          || norm(ports.currentPath()) !== norm(ports.path)) return;
-      if (created.availability === 'available') ports.navigate(created.conversationId);
-    },
-    details: function (ports) {
-      openProjectCoordinationWorkspace(ports).then(function () { resetProjectReadEpoch(false); surface.refresh(true); sidebarSurface.refresh(true); }).catch(function (error) {
-        if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
-      });
-    },
-    history: function (ports, changes) {
-      openCoordinatorTaskHistory({
-        read: function (query, signal) { return Api.project.coordinatorProgressHistory(ports.path, query, signal); },
-        subscribe: changes.subscribe,
-      }).catch(function (error) {
-        if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
-      });
-    },
-  });
-  }
-  var surface = createSurface(false);
-  var sidebarSurface = createSurface(true);
-  // Narrow bridge to the typed Global Router and Watchdog owners
-  // (features/global-router.ts, features/router-watchdog.ts); delete with the
-  // retained sidebar and conversation navigation. The main coordinator's card
-  // takes the leader slot wherever the list has no project of its own.
-  var routerEntryHost = document.createElement('div');
-  routerEntryHost.id = 'globalRouterEntry';
-  column.insertBefore(routerEntryHost, sidebar);
-  var routerHeaderHost = document.createElement('div');
-  var watchdogHeaderHost = document.createElement('div');
-  host.before(routerHeaderHost, watchdogHeaderHost);
-  function openRouterConversation(id) { if (typeof loadConversation === 'function') loadConversation(id); }
-  function activeRouterConversationId() {
-    return String((typeof getActiveConv === 'function' && getActiveConv()?.id)
-      || (typeof activeConvId !== 'undefined' ? activeConvId : '') || '');
-  }
-  function notifyRouterError(message) { if (typeof showToast === 'function') showToast(message, 'error'); }
-  // A new router identity changes which rows the list hides; the list render refreshes presence.
-  function routerIdentityChanged() {
-    if (typeof renderConversationList === 'function') renderConversationList();
-    else runtimeScope.presenceRefresh?.();
-  }
-  var routerWatchdog = createRouterWatchdogEntry({
-    read: function (signal) { return Api.project.routerWatchdog(signal); },
-    ensure: function () { return Api.project.ensureRouterWatchdog(); },
-    open: openRouterConversation,
-    back: function () { if (globalRouter.conversationId()) openRouterConversation(globalRouter.conversationId()); },
-    activeConversationId: activeRouterConversationId,
-    notifyError: notifyRouterError,
-    changed: routerIdentityChanged,
-  }, { header: watchdogHeaderHost });
-  var globalRouter = createGlobalRouterEntry({
-    read: function (signal) { return Api.project.globalRouter(signal); },
-    ensure: function () { return Api.project.ensureGlobalRouter(); },
-    open: openRouterConversation,
-    activeConversationId: activeRouterConversationId,
-    notifyError: notifyRouterError,
-    changed: routerIdentityChanged,
-    // Ensuring the main coordinator also turns its health checks on (docs/ROUTER.md R7).
-    ensured: function () { routerWatchdog.reload(); },
-    workerModel: routerWorkerModelPorts,
-    instructions: {
-      list: function (cursor, signal) { return Api.project.routerInstructions(cursor, signal); },
-      pause: function (id) { return Api.project.pauseRouterInstruction(id); },
-      resume: function (id) { return Api.project.resumeRouterInstruction(id); },
-      cancel: function (id) { return Api.project.cancelRouterInstruction(id); },
-    },
-  }, { sidebar: routerEntryHost, header: routerHeaderHost,
-    controls: [routerWatchdog.settings] });
-  // Other surfaces (the studio's compute-stall dialog) ensure the Watchdog through its
-  // owner, so the header and composer steering adopt the binding they open.
-  runtimeScope.ensureRouterWatchdogConversation = function () { return routerWatchdog.ensure(); };
-  // A selected folder is a project before it names a directory: its own
-  // Coordinator row, not the main coordinator's card, takes the slot.
-  function sidebarHasProject() {
-    var root = sidebarPath();
-    return root ? !isRouterManaged(root) : !!sidebarFolder();
-  }
-  /* A bound Coordinator's composer steers its live reply without asking
-   * (_promptInjectMode). Each owner names one from a server binding: the open
-   * chat's project, the browsed folder's project, the Global Router and the
-   * Watchdog, so browsing another folder never changes the answer. */
-  runtimeScope.isCoordinatorConversation = function (id) {
-    return !!id && (id === surface.coordinatorId() || id === sidebarSurface.coordinatorId()
-      || id === globalRouter.conversationId() || id === routerWatchdog.conversationId());
-  };
-  // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
-  runtimeScope.observeCoordinatorProgress = function (progress) {
-    resetProjectReadEpoch(false);
-    surface.observeProgress(progress); sidebarSurface.observeProgress(progress);
-  };
-  // The shared revalidation (core/conversation_invalidation.js) retries failed binding reads.
-  runtimeScope.recoverProjectCoordination = function () {
-    resetProjectReadEpoch(false);
-    surface.recover(); sidebarSurface.recover();
-  };
-  // Reached from the main coordinator's card and settings, never as list rows.
-  runtimeScope.routerConversationIds = function () {
-    return [globalRouter.conversationId(), routerWatchdog.conversationId()].filter(Boolean);
-  };
-  runtimeScope.presenceRefresh = function () {
-    // Every sidebar render reaches here; re-hiding still rewrites the attribute.
-    var routerEntryHidden = sidebarHasProject();
-    if (routerEntryHost.hidden !== routerEntryHidden) routerEntryHost.hidden = routerEntryHidden;
-    // The router home and the Watchdog location are internal coordination
-    // homes, not projects the owner attaches, detaches or edits.
-    var projectBar = document.getElementById('projectBar');
-    var projectBarHidden = isRouterManaged(projectPath());
-    if (projectBar && projectBar.hidden !== projectBarHidden) projectBar.hidden = projectBarHidden;
-    surface.refresh(); sidebarSurface.refresh(); globalRouter.refresh(); routerWatchdog.refresh();
-  };
-  // Remove with the retained catalog bridge; grouping policy, rendering and
-  // provenance live in the typed group and existing conversation owners.
-  var coordinatorConversationGroups = createCoordinatorConversationGroups({
-    listHost: list,
-    pinned: function () {
-      var pins = [];
-      // Each group follows its lead's sidebar entry.
-      var project = sidebar.querySelector('[data-coordinator-id]')?.dataset.coordinatorId;
-      if (project) pins.push({ id: project, path: sidebarPath(), host: sidebar });
-      // Both router conversations stay reserved, so neither becomes a replaced
-      // Coordinator's row. Only the main coordinator groups its work, and only
-      // beneath its card while the card is shown; the Watchdog never delegates.
-      if (globalRouter.conversationId()) pins.push({
-        id: globalRouter.conversationId(), path: routerEntryHost.hidden ? '' : globalRouter.home() || '', host: routerEntryHost,
-      });
-      if (routerWatchdog.conversationId()) pins.push({ id: routerWatchdog.conversationId(), path: '', host: routerEntryHost });
-      return pins;
-    },
-    historySettled: function () { return !sidebar.querySelector('.coordination-leader[aria-busy="true"]'); },
-    projectPath: function (c) { return _getConvProjectPath(c); },
-    rows: function () { return conversations; },
-    readPage: function (path, cursor, signal) { return Api.project.workerConversations(path, cursor, signal); },
-    adoptCoordinator: function (id, path) {
-      if (!id || !path) return;
-      mergeConversationCatalogRows([{ id: id, settings: { projectPath: path } }]);
-    },
-    adoptPage: function (page) {
-      for (const item of page.conversations) {
-        mergeConversationCatalogRows([{
-          id: item.conversationId, title: item.title, msgCount: item.turnCount,
-          createdAt: item.createdAt, updatedAt: item.updatedAt, busy: item.busy === true,
-          settings: { _coordinatorSource: item.coordinatorId, folderId: item.folderId },
-        }]);
-        var local = conversations.find(function (row) { return row.id === item.conversationId; });
-        if (local) local._localOnly = false;
-      }
-    },
-    open: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },
-    renderRow: function (c) {
-      return _buildConvItemHTML(c, escapeHtml(_conversationDisplayTitle(c.title, t('chat.newConversation'))), '');
-    },
-    activeConversationId: activeRouterConversationId,
-    // The sidebar list's existing row-window bound: a project can have
-    // thousands of Workers, and this group must not render them all.
-    pageSize: typeof _CONV_WINDOW_PAGE === 'number' ? _CONV_WINDOW_PAGE : undefined,
-    pagePrefetchPx: typeof _CONV_WINDOW_PREFETCH_PX === 'number' ? _CONV_WINDOW_PREFETCH_PX : undefined,
-    refresh: function () { renderConversationList(); },
-    refreshActive: function () {
-      if (_swapActiveConvItem(activeRouterConversationId())) renderConversationList();
-    },
-    isRunning: function (c) {
-      var flags = _convStatusFlags(c);
-      return flags.streaming || flags.waiting || Boolean(flags.background && !flags.background.queuedOnly);
-    },
-    status: function (c) {
-      return coordinatorWorkerStatus(_convStatusFlags(c),
-        !!(runtimeScope.ConversationTurnRead?.ordered?.(c) || []).length);
-    },
-  });
-  runtimeScope.coordinatorConversationGroups = coordinatorConversationGroups;
-  const refreshPresence = runtimeScope.presenceRefresh;
-  /* The list render reconciles the groups against its current view right
-   * after its presence refresh; reconciling them first against the previous
-   * view doubled that work on every render. */
-  runtimeScope.presenceRefresh = function (options) {
-    refreshPresence();
-    if (!options || !options.withoutGroups) coordinatorConversationGroups.refresh();
-  };
-  window.addEventListener('pagehide', function (event) {
-    if (!event.persisted) {
-      delete runtimeScope.recoverProjectCoordination;
-      stopProjectReadReconnect?.(); stopProjectReadPush?.();
-      epochReadCache.clear();
-      projectReadListeners.clear();
-      surface.destroy(); sidebarSurface.destroy(); globalRouter.destroy(); routerWatchdog.destroy();
-      coordinatorConversationGroups.destroy();
-    }
-  });
-  runtimeScope.presenceRefresh();
-})();
-/* ===== migrated source: info-rail.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   info-rail.js — Per-turn context note (a fact card, not a UI snapshot)
-
-   Each USER turn carries a small note in the right gutter describing what
-   the turn ACTUALLY ran with. Two-phase lifecycle:
-
-     • SEND (client) — `buildTurnCtxSnapshot()` captures the LIVE toolbar
-       state (workspace roots, tools, modes, model, depth, git branch) and
-       freezes it onto `userMsg._ctx`. This is a best-effort SNAPSHOT and
-       may drift from truth for up to a few seconds — the user can pause in
-       the composer and switch preset / toggle a mode between send and the
-       stream actually starting.
-     • DONE (server-authoritative) — the DONE SSE frame ships the FACT
-       card (`actualModel` / `actualDepth` / `actualModes`).
-       `reconcileTurnCtxCapsule()` OVERWRITES the snapshot
-       fields with those facts, so the note settles as the truth: which
-       model actually answered (after any dispatcher fallback), which
-       thinking depth actually applied, and which run-mode set was live
-       server-side.
-
-   Between SEND and DONE the note may briefly display the send-time
-   snapshot — that is the honest "fact-not-yet-in" state, not a bug.
-
-   ── Live state (branch + checklist) ──
-   Two rows are deliberately LIVE, not frozen: the workspace git branch and
-   the running turn's checklist. A turn is long-lived — the agent can
-   `git checkout` mid-run, and every `todo_write` rewrites the plan — so a
-   send-time snapshot would lie for most of the turn. The rail therefore
-   re-renders those rows from the CURRENT live state on every
-   branch/checklist change, and re-reconciles the persisted snapshot for
-   the ACTIVE turn so a mid-turn reload still paints the latest state.
-   The frozen send-time values stay on the snapshot (`snap.git` as
-   captured at send) for history; the live patch path overwrites them.
-
-   ── Public API ──
-     runtimeScope.buildTurnCtxSnapshot()               — capture current context (or null).
-     runtimeScope.renderTurnCtxNote(snapshot)          — snapshot → { fold, rail } HTML
-        strings (two surfaces with DIFFERENT DOM homes — see renderTurnCtxNote).
-        A bridge: the markup is owned by the typed module
-        frontend/src/conversation/ui/turn-context-rail (see its AGENTS.md);
-        this section only supplies the retained catalog/branch services.
-        Deletion path: the Surface port takes those services directly.
-     runtimeScope.reconcileTurnCtxCapsule(snap, fact)  — overwrite snap in place
-        with facts from the done event; `fact` fields are ALL optional:
-          { actualModel?, actualDepth?, actualModes? }. Returns true when
-          anything changed. Called from sse_pipeline.js on every done frame.
-     runtimeScope.applyProjectGitState(projectData)    — ingest a project
-        status payload ({gitBranch, gitBranches}) into the live branch
-        state; re-renders live rails + notifies on a real switch.
-     runtimeScope.updateTurnCtxTodos(todos, opts)      — ingest a checklist
-        state (todo_write round / done todoState); re-renders live rails.
-     runtimeScope.activateTurnCtxConversation(convId)   — bind the live rows
-        (git + checklist) to a newly-active conversation and CLEAR any
-        previous chat's live state, so a running turn's rows never leak
-        across conversations. Called on conversation open / new-chat.
-   ═══════════════════════════════════════════════════════════════════ */
-(function () {
-  'use strict';
-
-  /* NOTE on global access: the toolbar state (searchMode, browserEnabled,
-   * …) and `config`/`serverModel` are declared with `let` in core.js. Such
-   * top-level `let`/`const` bindings live in the shared SCRIPT lexical scope
-   * — readable as bare identifiers by every classic script (bundled or dev)
-   * — but they are NOT properties of `window`. So we reference them directly,
-   * each guarded by `typeof` against load-order races. Do NOT switch to
-   * `window[name]`: it would always be undefined. */
-
-  function _short(p) {
-    const parts = String(p).split('/').filter(Boolean);
-    if (parts.length <= 2) return p;
-    return parts.slice(-2).join('/');
-  }
-
-  /* ── Collect workspace roots from projectState ───────────────────
-   * Returns [{path, short, readOnly}], primary first. */
-  function _collectRoots() {
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
-    if (!ps || !ps.active || !ps.path) return [];
-    const out = [];
-    out.push({ path: ps.path, short: _short(ps.path), readOnly: !!ps.readOnly });
-    if (Array.isArray(ps.extraRoots)) {
-      for (const r of ps.extraRoots) {
-        const p = typeof r === 'string' ? r : (r && r.path);
-        if (!p || out.some((o) => o.path === p)) continue;
-        const ro = (typeof r === 'object' && r) ? !!r.readOnly : false;
-        out.push({ path: p, short: _short(p), readOnly: ro });
-      }
-    }
-    return out;
-  }
-
-  /* ── MCP rail state ──────────────────────────────────────────────
-   * MCP tools are NOT a composer toggle — they come from connected MCP
-   * servers (lib/mcp). The already-required server-config response carries
-   * a compact server/count projection for first paint; Settings carries the
-   * same projection on catalog and per-tool mutation responses. The rail
-   * therefore owns no request, timer, or schema-sized cache. Shape:
-   *   { servers: [{name, count}], total: <enabledToolCount> }. */
-  const _MCP_RAIL_MAX_SERVERS = 64;
-  const _MCP_RAIL_MAX_NAME_CHARS = 120;
-  const _MCP_RAIL_MAX_TOOL_COUNT = 100000;
-  let _mcpRail = { servers: [], total: 0 };
-
-  function applyMcpToolSummary(summary) {
-    const rows = summary && Array.isArray(summary.servers) ? summary.servers : [];
-    const counts = new Map();
-    for (const row of rows) {
-      if (counts.size >= _MCP_RAIL_MAX_SERVERS) break;
-      const name = typeof row?.name === 'string'
-        ? row.name.trim().slice(0, _MCP_RAIL_MAX_NAME_CHARS) : '';
-      const numericCount = Number(row?.count);
-      const count = Number.isFinite(numericCount)
-        ? Math.min(_MCP_RAIL_MAX_TOOL_COUNT, Math.max(0, Math.floor(numericCount))) : 0;
-      if (!name || count < 1 || counts.has(name)) continue;
-      counts.set(name, count);
-    }
-    const servers = Array.from(counts, ([name, count]) => ({ name, count }))
-      .sort((left, right) => left.name.localeCompare(right.name));
-    _mcpRail = {
-      servers,
-      total: servers.reduce((sum, row) => sum + row.count, 0),
-    };
-  }
-
-  /* ── Collect the active-tool set ─────────────────────────────────
-   * Returns [{label, tone}]. Only ENABLED tools are listed (plus the
-   * search mode, which is shown whenever it's not "off", and each
-   * connected MCP server). */
-  function _collectTools() {
-    const out = [];
-    const sm = (typeof searchMode !== 'undefined') ? searchMode : 'off';
-    if (sm && sm !== 'off') {
-      out.push({ label: sm === 'single' ? 'Search' : 'Search ×N', tone: 'search' });
-    }
-    if (typeof fetchEnabled !== 'undefined' && fetchEnabled) out.push({ label: 'Fetch', tone: 'net' });
-    if (typeof codeExecEnabled !== 'undefined' && codeExecEnabled) out.push({ label: 'Code Exec', tone: 'code' });
-    if (typeof memoryEnabled !== 'undefined' && memoryEnabled) out.push({ label: 'Memory', tone: 'ai' });
-    // Scheduler and Browser are default tools (always on, no toggle) — like
-    // read_files / todo they are intentionally NOT shown as per-turn chips
-    // (would be constant noise). The reconcile rule below still maps the
-    // scheduler fn names defensively.
-    if (typeof imageGenEnabled !== 'undefined' && imageGenEnabled) out.push({ label: 'Image Gen', tone: 'ai' });
-    if (typeof humanGuidanceEnabled !== 'undefined' && humanGuidanceEnabled) out.push({ label: 'Ask User', tone: 'ai' });
-    if (typeof autoTranslate !== 'undefined' && autoTranslate) out.push({ label: 'Translate', tone: 'ai' });
-    // MCP: one chip per connected server, labeled "MCP: <server> ×N".
-    // MCP is on by default (no composer toggle); a server being connected
-    // means its tools are live for the turn.
-    for (const srv of (_mcpRail.servers || [])) {
-      const cnt = srv.count > 1 ? ' ×' + srv.count : '';
-      out.push({ label: 'MCP: ' + srv.name + cnt, tone: 'mcp' });
-    }
-    return out;
-  }
-
-  /* ── Collect the active orchestration mode(s) ────────────────────
-   * Modes (Autopilot / Swarm / a named flow) are distinct
-   * from tools: they change HOW the turn runs, not which capability it
-   * can reach. They get their own always-visible badge on the collapsed
-   * bar. A flow supersedes the Autopilot toggle. Returns
-   * [{label, tone:'mode'}]. */
-  function _collectModes() {
-    const out = [];
-    const flow = (typeof activeFlow !== 'undefined') ? activeFlow : '';
-    if (flow) {
-      const name = (typeof _flowDisplayName === 'function') ? _flowDisplayName(flow) : 'Flow';
-      out.push({ label: name, tone: 'mode' });
-    } else {
-      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) out.push({ label: 'Autopilot', tone: 'mode' });
-    }
-    return out;
-  }
-
-  /* ── Collect the git branch state ────────────────────────────────
-   * projectState.gitBranch / gitBranches are kept live by
-   * applyProjectGitState (fed by every project status payload). The
-   * snapshot records the primary branch and each root's own branch, so
-   * every workspace line of the rail reads `root:branch`.
-   * Returns { branch, branches: [{path, branch}] } or null. */
-  function _collectGit() {
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
-    if (!ps) return null;
-    const branches = [];
-    const seen = new Set();
-    const rows = Array.isArray(ps.gitBranches) ? ps.gitBranches : [];
-    for (const row of rows) {
-      const path = typeof row?.path === 'string' ? row.path : '';
-      const branch = typeof row?.branch === 'string' ? row.branch.trim() : '';
-      if (!path || !branch || seen.has(path)) continue;
-      seen.add(path);
-      branches.push({ path, branch: branch.slice(0, 80) });
-    }
-    let branch = typeof ps.gitBranch === 'string' ? ps.gitBranch.trim() : '';
-    if (!branch && branches.length) branch = branches[0].branch;
-    if (!branch) return null;
-    /* A status payload without per-root probes names the primary's branch. */
-    return { branch, branches: branches.length ? branches : [{ path: ps.path || '', branch }] };
-  }
-
-  function _resolveModel() {
-    if (typeof config !== 'undefined' && config && config.model) return config.model;
-    if (typeof serverModel !== 'undefined' && serverModel) return serverModel;
-    return '';
-  }
-  /**
-   * Capture the current context as a plain serializable snapshot.
-   * Returns null when there's nothing worth recording.
-   */
-  function buildTurnCtxSnapshot() {
-    const modelId = _resolveModel();
-    const savedDepth = (typeof config !== 'undefined' && config && config.thinkingDepth) || '';
-    /* The note is a FACT card: it names the depth this turn submits — the
-     * rung the slider paints (_routeThinkingDepth) — never a catalog guess. */
-    const depthRaw = (typeof _routeThinkingDepth === 'function'
-      ? _routeThinkingDepth(savedDepth) : savedDepth) || '';
-    const _isThink = (typeof _isThinkingCapable === 'function') ? _isThinkingCapable(modelId) : false;
-    const snap = {
-      roots: _collectRoots().map((r) => ({ short: r.short, path: r.path, ro: r.readOnly })),
-      tools: _collectTools(),
-      modes: _collectModes(),
-      model: modelId,
-      depth: _isThink ? depthRaw : '',
-      git: _collectGit(),
-      /* The live checklist is attached by the patch path, not here: at
-       * send time there is no list yet (the model writes it DURING the
-       * turn), so a send-time snapshot of `_liveTodos` would be empty
-       * noise. History turns read their final list back off the
-       * persisted snapshot the patch path froze. */
-    };
-    if (!snap.roots.length && !snap.tools.length && !snap.modes.length
-        && !snap.model && !snap.git) return null;
-    return snap;
-  }
-
-  /* Retained services of the typed rail renderer
-   * (frontend/src/conversation/ui/turn-context-rail, the single owner of the
-   * rail's markup): the catalog's model names, the brand marks the model
-   * picker paints, and the branch the workspace is on now. */
-  const _railHost = {
-    text(key, fallback, values) {
-      const localized = t(key, values);
-      if (localized && localized !== key) return localized;
-      return String(fallback).replace(/\{(\w+)\}/g, (token, name) => (
-        values && Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : token));
-    },
-    modelLabel(modelId) {
-      return (typeof _modelShortName === 'function') ? _modelShortName(modelId) : modelId;
-    },
-    brandIconHtml(modelId) {
-      if (typeof _brandSvg !== 'function') return '';
-      if (typeof _modelBrand === 'function') return _brandSvg(_modelBrand(modelId), 16);
-      if (typeof _detectBrand === 'function') return _brandSvg(_detectBrand(modelId), 16);
-      return '';
-    },
-    currentGit: _collectGit,
-  };
-
-  /**
-   * Render a captured or persisted snapshot into the per-turn context
-   * surfaces: `{fold, rail}` HTML strings, or '' when there is nothing to
-   * show. The two have DIFFERENT DOM homes: the rail (`.turn-ctx`) is a
-   * direct child of the Turn, absolutely positioned into the rail column the
-   * pane owns and stretched into the track its sticky card travels (see
-   * "Rail tracks" below); the fold (`.tctx-fold`)
-   * sits inside `.message-content` and shows exactly when the pane cannot
-   * grant the track. Keep them separate: spliced as one string, the fold
-   * auto-placed into the zero-width rail track and painted nothing.
-   */
-  function renderTurnCtxNote(snap) {
-    return renderTurnContextRailHtml(snap, _railHost) || '';
-  }
-
-  /* "+N" toggle + rail click guard. Delegated at document level so it
-   * survives every re-render of the message list without per-node listener
-   * bookkeeping. Expanding grows the card IN FLOW — no overlay, no paint
-   * containment to escape; the card's CSS height bound absorbs the growth
-   * and the track is unchanged. The card is hit-testable (it scrolls, paths
-   * have hover titles), but a click ANYWHERE inside the rail must never be
-   * seen by a message-level delegated handler — so every rail click is
-   * swallowed here, toggle or not. */
-  function _onTctxClick(ev) {
-    const rail = (ev.target && ev.target.closest)
-      ? ev.target.closest('.turn-ctx') : null;
-    if (!rail) return;
-    const btn = ev.target.closest('[data-tctx-more]');
-    if (btn) {
-      /* The toggle sits on its section heading and gates the hidden
-       * .tctx-overflow group of the same row. Search the toggle's parent
-       * first, then the row, so a differently-shaped row (checklist) still
-       * resolves its own overflow. */
-      const scope = btn.parentNode;
-      const row = btn.closest('.tctx-row');
-      const hidden = (scope && scope.querySelector('.tctx-overflow'))
-        || (row && row.querySelector('.tctx-overflow'));
-      if (hidden) {
-        const opening = hidden.hasAttribute('hidden');
-        if (opening) hidden.removeAttribute('hidden');
-        else hidden.setAttribute('hidden', '');
-        btn.setAttribute('aria-expanded', opening ? 'true' : 'false');
-        btn.textContent = opening ? t('turnCtx.showLess') : t('turnCtx.showMore', {count: hidden.children.length});
-      }
-    }
-    ev.stopPropagation();
-  }
-
-  /* ── Rail tracks ─────────────────────────────────────────────────
-   * The rail root (`.turn-ctx`) is absolutely positioned at the TOP of its
-   * own turn's box (out of flow so it never inflates the row). That box is
-   * short — an input turn is often one line — while the round's reply fills
-   * screens below it, and the context must move along with the reading
-   * until the next round arrives (2026-09-08 owner report).
-   *
-   * Each rail root is therefore a TRACK: stretched from its host's top down
-   * to the host of the next visible rail in the same lane, or to the end of
-   * the transcript. Its card (`.tctx-card`) is `position: sticky` inside it
-   * (23-reading-context-rail.css), so the browser does the travel — pinned
-   * under the pane's top edge inside its round, pushed out exactly as the
-   * next round's card arrives, in one continuous motion, in the same frame
-   * as the scroll. The card is bounded by its track and by the pane height
-   * published here, so a card with more facts than fit scrolls within itself
-   * and its last section is reachable from anywhere in the round.
-   *
-   * This replaced a follower that translated each card from a scroll
-   * listener and sized it to the free track below it: the card trailed the
-   * compositor's scroll by a frame or more (worst while a stream kept the
-   * main thread busy), and a card taller than the pane hung below its edge,
-   * unreachable until the reader scrolled to the round's end (2026-11-01
-   * owner report).
-   *
-   * Assistant turns can also carry context; treating only human turns as
-   * boundaries stacks two cards. An input persisted without a context
-   * snapshot is not a boundary: the preceding card keeps its seat beside
-   * that round instead of leaving the gutter empty.
-   *
-   * Script measures LAYOUT only. A track's length is a difference of host
-   * positions, which scrolling never changes; it changes when content inside
-   * or above a round changes size (streaming, disclosures, re-renders, a
-   * rail appearing). The pane height changes with the window and composer.
-   * Resizes are measured before the frame paints; structure changes take a
-   * pass coalesced to the next frame; nothing runs on scroll. */
-  let _railTracksScheduled = false;
-  let _railTracksObserved = [];
-  let _railTracksRO = null;
-  let _railTracksMO = null;
-  /* The length last written per track: a fractional px value does not
-   * round-trip through the CSSOM serializer, so compare with the write. */
-  const _railTrackLength = new WeakMap();
-
-  function _setRailTrack(rail, length) {
-    if (_railTrackLength.get(rail) === length) return;
-    _railTrackLength.set(rail, length);
-    rail.style.height = length === null ? '' : length + 'px';
-  }
-
-  /* Writes only track lengths, the pane height and paint state, none of
-   * which resizes an observed box, so it is safe inside a resize callback.
-   * Strict two-phase read-then-write: reading offsetParent / rects / computed
-   * style after setting --tctx-pane-h or rail.style.height forces a full-tree
-   * style recalc + layout on every container and rail. */
-  function _measureRailTracks() {
-    const containers = document.querySelectorAll('.chat-container');
-    if (!containers.length) return;
-    const plan = [];
-    for (const cont of containers) {
-      const paneClientH = cont.clientHeight;
-      const paneHeight = paneClientH + 'px';
-      const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
-      const hidden = [];
-      const live = [];
-      for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
-        else live.push(rail);
-      }
-      const transcript = live.length ? cont.querySelector('.chat-inner') : null;
-      let tracks = null;
-      if (live.length && transcript) {
-        const contR = cont.getBoundingClientRect();
-        /* The last track ends with the transcript's in-flow content, or at the
-         * pane's bottom while the transcript is shorter than the pane. Never
-         * the scroll height, which a track's own extent could feed. */
-        const end = Math.max(transcript.getBoundingClientRect().bottom,
-          contR.top + cont.clientTop + paneClientH - cont.scrollTop);
-        const railedHosts = new Set(live.map((rail) => rail.parentElement));
-        /* Every .tctx-card inside one container shares the same padding/border
-         * tokens, so read computed insets once per container instead of per rail. */
-        let sharedInsets = null;
-        tracks = live.map((rail) => {
-          const host = rail.parentElement;
-          let nextTop = end;
-          /* The next visible card, a new round's or a railed assistant's,
-           * ends this one. Sibling hosts keep independent lanes from
-           * constraining each other. Hidden/empty rails never reserve a
-           * boundary. */
-          for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
-            if (railedHosts.has(el)) {
-              nextTop = el.getBoundingClientRect().top;
-              break;
-            }
-          }
-          const card = rail.querySelector(':scope > .tctx-card');
-          let insets = 0;
-          if (card) {
-            if (sharedInsets === null) {
-              const style = getComputedStyle(card);
-              sharedInsets = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
-                + (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
-            }
-            insets = sharedInsets;
-          }
-          /* From the track's own top: its grid placement inside the host may
-           * start below the host's border edge, and its top never depends on
-           * the length written below. */
-          return { rail, insets,
-            length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
-        });
-      }
-      plan.push({ cont, paneHeight, writePaneH, hidden, tracks });
-    }
-    for (const item of plan) {
-      if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
-      for (const rail of item.hidden) {
-        /* Fold mode / empty rail: drop its track so a re-granted rail
-         * never resurrects a stale length. toggle(false) leaves an absent
-         * class untouched; remove() rewrites the class attribute. */
-        _setRailTrack(rail, null);
-        rail.classList.toggle('tctx-no-space', false);
-      }
-      if (!item.tracks) continue;
-      for (const { rail, length, insets } of item.tracks) {
-        _setRailTrack(rail, length);
-        /* A card cannot shrink below its padding, so a shorter track would
-         * paint a sliver of it over the next card. Suppress it without
-         * display:none/hidden, which would drop this rail from the next pass
-         * and prevent recovery when space returns. */
-        rail.classList.toggle('tctx-no-space', length <= insets);
-      }
-    }
-  }
-
-  function _railTrackPass() {
-    /* Partial-DOM guard: bare-node harnesses and SSR shims stub `document`
-     * with only readyState/addEventListener. Bailing here keeps those loads
-     * inert without changing the real-browser path (where querySelectorAll
-     * always exists). */
-    if (typeof document === 'undefined'
-        || typeof document.querySelectorAll !== 'function') return;
-    runtimeScope.mountBackgroundAgents?.();
-    _measureRailTracks();
-    _observeRailTrackLayout();
-  }
-
-  /* Lengthen the tracks before this frame paints. A stream grows the
-   * transcript and follows its end in one frame; a pass a frame later let
-   * the last card paint pushed up by that growth, then snap back. A pane
-   * resize can also move the agent section between card and fold, which
-   * mounts in-flow content and so stays on the coalesced pass. */
-  function _onRailTrackResize(entries) {
-    _measureRailTracks();
-    if (entries.some((entry) => entry.target.classList.contains('chat-container'))) {
-      _scheduleRailTracks();
-    }
-  }
-
-  /* chat-inner's box changes with streaming growth and every content resize;
-   * the chat container's with the window, sidebar, drawer and composer (the
-   * pane height). Track writes never change these observed boxes, so the
-   * observer cannot self-feed. */
-  function _observeRailTrackLayout() {
-    if (typeof ResizeObserver === 'undefined') return;
-    const nodes = [];
-    document.querySelectorAll('.chat-container').forEach((c) => {
-      nodes.push(c);
-      const inner = c.querySelector('.chat-inner');
-      if (inner) nodes.push(inner);
-    });
-    const same = nodes.length === _railTracksObserved.length
-      && nodes.every((n, i) => n === _railTracksObserved[i]);
-    if (same) return;
-    if (_railTracksRO) _railTracksRO.disconnect();
-    else _railTracksRO = new ResizeObserver(_onRailTrackResize);
-    _railTracksObserved = nodes;
-    nodes.forEach((n) => _railTracksRO.observe(n));
-    /* A new absolute rail (or a hidden rail becoming populated) need not
-     * resize chat-inner. Watch structure/visibility, never our own style or
-     * class writes, so reconciliation also gets one coalesced pass. The
-     * observer shares the resize observer's rebinding lifecycle. */
-    if (typeof MutationObserver !== 'undefined') {
-      if (_railTracksMO) _railTracksMO.disconnect();
-      else _railTracksMO = new MutationObserver(_scheduleRailTracks);
-      nodes.filter((n) => n.classList.contains('chat-container')).forEach((n) => {
-        _railTracksMO.observe(n, { childList: true, subtree: true,
-          attributes: true, attributeFilter: ['hidden', 'open'] });
-      });
-    }
-  }
-
-  function _scheduleRailTracks() {
-    if (_railTracksScheduled) return;
-    _railTracksScheduled = true;
-    if (typeof requestAnimationFrame !== 'function') {
-      _railTracksScheduled = false;
-      _railTrackPass();
-      return;
-    }
-    requestAnimationFrame(() => {
-      _railTracksScheduled = false;
-      _railTrackPass();
-    });
-  }
-
-  /* Fact-card fields on the done frame the reconcile MAY overwrite. Kept as
-   * a named list so a test / audit can enumerate what "settles" at done. */
-  const _CTX_FACT_FIELDS = ['actualModel', 'actualDepth', 'actualModes'];
-
-  /**
-   * Reconcile a captured/persisted turn-ctx snapshot against the done
-   * frame's authoritative fact card. Mutates `snap` in place; returns true
-   * when anything changed. `fact.actualModel` / `fact.actualDepth` /
-   *      `fact.actualModes` are the server-authoritative record of what
-   *      the turn actually ran with. When present they OVERWRITE
-   *      `snap.model` / `snap.depth` / `snap.modes` verbatim so the note
-   *      settles as the truth after a dispatcher fallback or a preset
-   *      switched in the pause between send and stream-start. See the
-   *      file-header contract at the top for the send-vs-done lifecycle.
-   *
-   * @param {object} snap — a captured/persisted turn-ctx snapshot (msg._ctx).
-   * @param {object} fact — done-event projection; ALL fields optional:
-   *   { actualModel?, actualDepth?, actualModes? }
-   */
-  function reconcileTurnCtxCapsule(snap, fact) {
-    if (!snap || typeof snap !== 'object' || !fact || typeof fact !== 'object') return false;
-    let modes = Array.isArray(snap.modes) ? snap.modes.slice() : [];
-    let changed = false;
-    if (typeof fact.actualModel === 'string' && fact.actualModel
-        && snap.model !== fact.actualModel) {
-      snap.model = fact.actualModel;
-      changed = true;
-    }
-    if (Object.prototype.hasOwnProperty.call(fact, 'actualDepth')) {
-      /* The server echoes the depth the turn ran with. Composer turns submit
-       * the painted rung, so a 'default' echo means the turn really ran on
-       * the destination's default and is shown as such, not as a guess. */
-      const _newDepth = typeof fact.actualDepth === 'string' ? fact.actualDepth : '';
-      if ((snap.depth || '') !== _newDepth) {
-        snap.depth = _newDepth;
-        changed = true;
-      }
-    }
-    if (Array.isArray(fact.actualModes)) {
-      // Full replacement so a mode that was live at send-time but not
-      // actually on the run (or vice versa) reflects truth. Preserve the
-      // {label, tone:'mode'} shape the renderer expects.
-      const _newModes = fact.actualModes
-        .filter((m) => m && typeof m.label === 'string' && m.label)
-        .map((m) => ({ label: m.label, tone: 'mode' }));
-      const _sameLen = _newModes.length === modes.length;
-      const _sameLabels = _sameLen && _newModes.every(
-        (m, i) => modes[i] && modes[i].label === m.label);
-      if (!_sameLabels) {
-        snap.modes = _newModes;
-        changed = true;
-      }
-    }
-    return changed;
-  }
-  reconcileTurnCtxCapsule._FACT_FIELDS = _CTX_FACT_FIELDS;
-
-  /* ═══════════════ Live branch + checklist state ═══════════════
-   * The two rows that must move DURING a turn: the workspace git branch
-   * (the agent can `git checkout` mid-run) and the checklist (every
-   * todo_write rewrites it). Everything else on the card is a frozen
-   * send-time snapshot.
-   *
-   * CONVERSATION SCOPING (2026-09-21 cross-chat leak fix): the live state
-   * below belongs to the ACTIVE conversation's IN-FLIGHT turn ONLY. It used
-   * to be applied to EVERY `.turn-ctx` on the page and NEVER reset on a
-   * conversation switch, so one chat's running checklist/branch bled into
-   * every other open conversation — and even overwrote settled turns' own
-   * frozen rows. Now each settled rail keeps the rows frozen into its OWN
-   * snapshot (rendered by renderTurnCtxNote), and the live patch only
-   * rewrites the active conversation's in-flight rail. Switching
-   * conversations clears the live state (see activateTurnCtxConversation)
-   * so nothing carries across chats. */
-  let _liveGit = null;           // { branch, branches:[{path,short,branch}] } | null
-  let _liveTodos = [];           // [{content,status},…] from the latest todo_write
-  let _liveConvId = null;        // active conversation these live rows belong to
-  let _patchScheduled = false;
-
-  function _snapshotLiveState() {
-    return { git: _liveGit, todos: _liveTodos.slice() };
-  }
-
-  /* Reset / re-bind the live rows to a newly-active conversation. Called on
-   * every conversation open / new-chat so a previous chat's running
-   * checklist or branch never leaks into this one. The freshly-rendered
-   * rails show their own per-turn frozen snapshots; live updates resume on
-   * the next git / todo_write event for THIS conversation. */
-  function activateTurnCtxConversation(convId) {
-    const next = (convId == null) ? null : String(convId);
-    if (next === _liveConvId) return;
-    _liveConvId = next;
-    _liveGit = null;
-    _liveTodos = [];
-    _scheduleCtxPatch();
-  }
-
-  /* Ingest a project status payload's git fields into the live branch
-   * state. Detects a real branch SWITCH and surfaces it (debug toast) so
-   * a mid-run `git checkout` is visible even off the rail. Returns true
-   * when the primary branch changed. */
-  function applyProjectGitState(data) {
-    if (!data || typeof data !== 'object') return false;
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
-    if (ps) {
-      if (typeof data.gitBranch === 'string') ps.gitBranch = data.gitBranch;
-      else if (Array.isArray(data.gitBranches) && data.gitBranches.length) {
-        ps.gitBranch = data.gitBranches[0].branch || '';
-      } else if (Object.prototype.hasOwnProperty.call(data, 'gitBranch')) {
-        ps.gitBranch = data.gitBranch;
-      }
-      if (Array.isArray(data.gitBranches)) ps.gitBranches = data.gitBranches;
-    }
-    const next = _collectGit();
-    const prevBranch = _liveGit && _liveGit.branch;
-    const nextBranch = next && next.branch;
-    const changed = prevBranch !== nextBranch;
-    const sameShape = JSON.stringify(_liveGit) === JSON.stringify(next);
-    _liveGit = next;
-    if (!sameShape) {
-      _scheduleCtxPatch();
-      _repaintRailsMissingBranch();
-    }
-    if (changed && nextBranch) {
-      /* A real switch mid-turn: the rail re-renders via the patch above;
-       * this log line is the off-rail signal so the change isn't silent
-       * when the rail track is folded away. */
-      if (typeof debugLog === 'function') {
-        debugLog(
-          (typeof t === 'function'
-            ? t('turnCtx.branchSwitched', { branch: nextBranch })
-            : 'Branch → ' + nextBranch),
-          'info',
-        );
-      }
-    }
-    return changed;
-  }
-
-  /* Turns sent BEFORE the workspace's branch was known froze a snapshot with
-   * no `git` — an engine restart clears the scoped root registry, so the branch
-   * only arrives with the enrichment fetch that follows the saved project
-   * path. Their rails were already painted from those snapshots, so ask the
-   * authoritative surface to repaint; the render path then falls back to the
-   * live branch (`renderTurnCtxNote`) without writing into the frozen record.
-   * Only a conversation that actually has a branch-less human turn with
-   * workspace roots (a root-less turn shows no branch) triggers the repaint,
-   * so this cannot loop. */
-  function _repaintRailsMissingBranch() {
-    const conv = (typeof getActiveConv === 'function') ? getActiveConv() : null;
-    if (!conv || !conv.id) return;
-    const read = runtimeScope.ConversationTurnRead;
-    if (!read || typeof read.ordered !== 'function') return;
-    const missing = (read.ordered(conv) || []).some((turn) => {
-      if (!turn || turn.actor !== 'human') return false;
-      const snap = _turnCtxSnapshot(turn);
-      return !!snap && !snap.git && Array.isArray(snap.roots) && snap.roots.length > 0;
-    });
-    if (!missing) return;
-    if (typeof runtimeScope.requestAuthoritativeConversationRender === 'function') {
-      runtimeScope.requestAuthoritativeConversationRender(conv.id);
-    }
-  }
-
-  /* Ingest a checklist state — from a live todo_write round (results[0]
-   * .todos / round.todos), the done frame's todoState, or a persisted
-   * turn's todoState. Normalizes to the renderer's {content,status}
-   * shape. Re-renders the live rails on change. */
-  function updateTurnCtxTodos(raw, opts) {
-    const list = Array.isArray(raw) ? raw
-      : (raw && Array.isArray(raw.todos) ? raw.todos : null);
-    if (!list) return false;
-    const next = [];
-    for (const item of list) {
-      if (!item || typeof item !== 'object') continue;
-      const content = String(item.content || '').trim();
-      if (!content) continue;
-      next.push({
-        content: content.slice(0, 240),
-        status: (item.status === 'completed' || item.status === 'in_progress'
-          || item.status === 'blocked') ? item.status : 'pending',
-      });
-    }
-    const same = next.length === _liveTodos.length
-      && next.every((x, i) => _liveTodos[i]
-        && _liveTodos[i].content === x.content && _liveTodos[i].status === x.status);
-    if (same) return false;
-    _liveTodos = next;
-    _scheduleCtxPatch();
-    return true;
-  }
-
-  /* Resolve the turn's context snapshot object. The single wire/projection
-   * representation is `projection.contextSnapshot.snapshot` (nested); the
-   * legacy flat `projection._ctx` is deleted on rebind and never present on
-   * an authoritative turn. Returns the nested snapshot so reads AND writes
-   * land where renderTurnCtxNote actually looks (block.value.snapshot). */
-  function _turnCtxSnapshot(turn) {
-    const proj = turn && turn.projection;
-    if (!proj || typeof proj !== 'object') return null;
-    const cs = proj.contextSnapshot;
-    if (cs && typeof cs === 'object' && cs.snapshot && typeof cs.snapshot === 'object') {
-      return cs.snapshot;
-    }
-    return (proj._ctx && typeof proj._ctx === 'object') ? proj._ctx : null;
-  }
-
-  /* Rebuild the branch + checklist rows of the ACTIVE conversation's
-   * IN-FLIGHT rail, in place, from the live state — one rAF batch per
-   * change burst so a rapid todo_write stream never thrashes layout.
-   *
-   * SCOPE: the in-flight turn is TRANSIENT (excluded from
-   * ConversationTurnRead.ordered()) and renders as the LAST human-input
-   * rail in the conversation, so the DOM patch targets that last rail.
-   * Settled turns — in this chat and every other — keep the rows frozen
-   * into their OWN snapshots, which is what kills the cross-chat leak: a
-   * global live state is never broadcast to every rail on the page. The
-   * running turn's authoritative contextSnapshot.snapshot is reconciled
-   * too, so the authoritative re-render and a mid-turn reload keep the
-   * latest branch/list. */
-  function _patchLiveCtxRails() {
-    _patchScheduled = false;
-    if (typeof document === 'undefined'
-        || typeof document.querySelectorAll !== 'function') return;
-    const live = _snapshotLiveState();
-    try {
-      const conv = (typeof getActiveConv === 'function') ? getActiveConv() : null;
-      /* Ignore live state left over from a different conversation. */
-      if (!conv || (_liveConvId !== null && String(conv.id) !== _liveConvId)) return;
-      /* The in-flight turn is TRANSIENT (excluded from ConversationTurnRead
-       * .ordered()) and is always rendered as the LAST human-input rail in
-       * the conversation. Patch that rail's rows in place. Settled turns —
-       * in this chat and every other — keep the rows frozen into their OWN
-       * snapshots, which is what kills the cross-chat leak.
-       *
-       * SCOPE the selector to HUMAN turns (.user-msg). Every turn — human
-       * AND assistant — carries data-turn-id (conversation-surface.ts sets it
-       * unconditionally), and a streaming assistant turn ALSO renders a rail,
-       * one that has NO tctx-head / tools / workspace. Selecting the bare
-       * `[data-turn-id] > .turn-ctx` last-match landed the patch on that
-       * assistant rail during a stream and appended branch+checklist rows
-       * into it — the head-less, rows-piled-on-each-other overlap reported
-       * 2026-09-23. The live branch/checklist belong ONLY on the in-flight
-       * human turn's rail, which always has the full head+tools+workspace. */
-      const rails = document.querySelectorAll('.chat-container .user-msg[data-turn-id] > .turn-ctx');
-      const rail = rails.length ? rails[rails.length - 1] : null;
-      if (rail) {
-        const facts = rail.querySelector('[data-conversation-part="turn-context-content"]') || rail;
-        /* Each workspace line ends with its root's branch (`root:branch`):
-         * rebuild (or remove) that suffix in place. Prefer the live branch
-         * (it moves on a mid-turn `git checkout`); fall back to the branch
-         * derivable from projectState so a gap in the live state never
-         * blanks a branch the workspace is still on. Lines keep snapshot
-         * order, so the first is the primary root. */
-        const gitForRow = live.git || _collectGit();
-        rail.querySelectorAll('[data-tctx-root]').forEach((line, index) => {
-          const html = renderTurnContextRootBranchHtml(gitForRow, line.dataset.tctxRoot, index === 0);
-          const suffix = line.querySelector('[data-tctx-git]');
-          if (suffix) suffix.outerHTML = html;
-          else if (html) line.querySelector('.tctx-path-text')?.insertAdjacentHTML('beforeend', html);
-        });
-        /* Checklist row: rebuild (or remove) in place. */
-        const todoRow = rail.querySelector('[data-tctx-todo]');
-        const todoHtml = renderTurnContextChecklistRowHtml(live.todos, _railHost);
-        if (todoHtml) {
-          if (todoRow) todoRow.outerHTML = todoHtml;
-          else facts.insertAdjacentHTML('beforeend', todoHtml);
-        } else if (todoRow) todoRow.remove();
-      }
-      /* Reconcile the in-flight turn's persisted snapshot so the authoritative
-       * re-render (and a mid-turn reload) keeps the latest branch/list. Find
-       * the running assistant turn's parent human turn and write into its
-       * contextSnapshot.snapshot — the same object the rail renders from. */
-      const read = runtimeScope.ConversationTurnRead;
-      if (read && typeof read.ordered === 'function') {
-        const turns = read.ordered(conv) || [];
-        for (let i = turns.length - 1; i >= 0; i--) {
-          const turn = turns[i];
-          if (!turn || turn.actor !== 'assistant') continue;
-          if (!(turn.status === 'pending' || turn.status === 'running')) break;
-          for (let j = i - 1; j >= 0; j--) {
-            const ut = turns[j];
-            if (!ut || ut.actor !== 'human') break;
-            const snap = _turnCtxSnapshot(ut);
-            if (snap) {
-              if (live.git) snap.git = live.git;
-              snap.todos = live.todos.slice();
-            }
-            break;
-          }
-          break;
-        }
-      }
-    } catch (_e) { /* best-effort reconcile; settled rails already correct */ }
-  }
-
-  function _scheduleCtxPatch() {
-    if (_patchScheduled) return;
-    _patchScheduled = true;
-    if (typeof requestAnimationFrame !== 'function') {
-      _patchLiveCtxRails();
-      return;
-    }
-    requestAnimationFrame(_patchLiveCtxRails);
-  }
-
-  runtimeScope.buildTurnCtxSnapshot = buildTurnCtxSnapshot;
-  runtimeScope.renderTurnCtxNote = renderTurnCtxNote;
-  runtimeScope.reconcileTurnCtxCapsule = reconcileTurnCtxCapsule;
-  runtimeScope.applyMcpToolSummary = applyMcpToolSummary;
-  runtimeScope.applyProjectGitState = applyProjectGitState;
-  runtimeScope.updateTurnCtxTodos = updateTurnCtxTodos;
-  runtimeScope.activateTurnCtxConversation = activateTurnCtxConversation;
-
-  /* Browser lifecycle: clicks (delegated), one boot pass, and the resize /
-   * mutation observers (re)bound by every pass for layout changes. Scrolling
-   * runs no script: the sticky card travels on its own. MCP state arrives
-   * through existing responses and installs no hook. */
-  if (typeof document !== 'undefined') {
-    document.addEventListener('click', _onTctxClick);
-    _scheduleRailTracks();
-  }
-})();
-/* ===== migrated source: mobile_panels.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   mobile_panels.js — make desktop-anchored popovers usable on phones.
-
-   Two problems this solves on mobile (≤768px):
-
-   1. The Timer (#timerPanel) and Optimizer (#optimizerPanel) panels are
-      DOM CHILDREN of their topbar badges (#timerBadge / #optimizerBadge),
-      which are `display:none` on mobile. A child of a display:none parent
-      never renders, so toggling `.visible` showed NOTHING. We PORTAL the
-      panel element to <body> and present it as a bottom sheet with a
-      backdrop. The panels' refresh-by-id logic (_refreshTimerPanel /
-      _refreshOptimizerPanel look the content up by id) is untouched, so
-      data still loads correctly wherever the panel lives.
-
-   2. The Orchestration Flow selector (#flowToggle → #flowMenu radio list)
-      is hidden inside the Mode submenu on mobile. We expose a mobile flow
-      picker that reuses the SAME item set as the desktop _populateFlowMenu
-      and the SAME setActiveFlow() state machine — no duplicated logic.
-
-   Loaded after timer.js / optimizer.js / main_toolbar_ui.js (it wraps
-   their globals); registered in Vite's module graph the migrated module graph.
-   ═══════════════════════════════════════════════════════════════════ */
-
+/* ===== migrated source: mobile_panels_proxy.js ===== */
+/* Demand-loaded proxy for `mobile-panels-runtime.generated.js`.
+ * Desktop sessions never download mobile sheet/portal wiring; phones load it
+ * on startup or when the viewport crosses into mobile width. */
 (function () {
   "use strict";
 
-  /* Mobile-view predicate: delegate to the shared core.js source of truth
-   * (runtimeScope.isMobileViewport / TOFU_BP.mobile) so this file no longer carries
-   * its own 768 constant. Fallback keeps it self-contained if core is absent. */
-  function _isMobileView() {
-    return (typeof runtimeScope.isMobileViewport === 'function')
-      ? runtimeScope.isMobileViewport()
-      : window.innerWidth <= 768;
-  }
+  let _mobilePanelsPromise = null;
+  let _mobilePanelsLoaded = false;
 
-  // ── Shared backdrop for portaled panels ────────────────────────────
-  function _ensureBackdrop() {
-    var bd = document.getElementById("mobilePanelBackdrop");
-    if (!bd) {
-      bd = document.createElement("div");
-      bd.id = "mobilePanelBackdrop";
-      bd.className = "mobile-panel-backdrop";
-      bd.addEventListener("click", _closeAllMobilePanels);
-      document.body.appendChild(bd);
-    }
-    return bd;
-  }
-
-  /* Remember where a portaled panel came from so we can put it back when
-   * the viewport returns to desktop (resize) — keeps the desktop popover
-   * behaviour intact after a phone rotate / devtools resize. */
-  var _portaled = {};  // panelId → { parent, nextSibling }
-  var _flowPickerGeneration = 0;
-
-  function _portalToBody(panelId) {
-    var panel = document.getElementById(panelId);
-    if (!panel) return null;
-    if (!_portaled[panelId] && panel.parentNode && panel.parentNode.id !== "body-portal-host") {
-      _portaled[panelId] = { parent: panel.parentNode, next: panel.nextSibling };
-    }
-    if (panel.parentNode !== document.body) {
-      document.body.appendChild(panel);
-    }
-    panel.classList.add("mobile-panel-portaled");
-    return panel;
-  }
-
-  function _restoreFromBody(panelId) {
-    var rec = _portaled[panelId];
-    var panel = document.getElementById(panelId);
-    if (!panel) return;
-    panel.classList.remove("mobile-panel-portaled", "visible");
-    if (rec && rec.parent) {
-      try {
-        if (rec.next && rec.next.parentNode === rec.parent) {
-          rec.parent.insertBefore(panel, rec.next);
-        } else {
-          rec.parent.appendChild(panel);
-        }
-      } catch (e) {
-        console.warn("[mobile_panels] restore failed for %s: %s", panelId, e && e.message);
+  function _ensureMobilePanelsRuntime() {
+    if (_mobilePanelsLoaded) return Promise.resolve();
+    if (!_mobilePanelsPromise) {
+      const loader = runtimeScope._loadMobilePanelsRuntime;
+      if (typeof loader !== "function") {
+        return Promise.reject(new Error("Mobile panels runtime loader is unavailable"));
       }
-    }
-    delete _portaled[panelId];
-  }
-
-  function _anyMobilePanelOpen() {
-    return document.querySelector(".mobile-panel-portaled.visible")
-      || document.querySelector("#mobileFlowSheet.open");
-  }
-
-  function _closeAllMobilePanels() {
-    _flowPickerGeneration++;
-    // Timer / optimizer portaled panels
-    var t = document.getElementById("timerPanel");
-    if (t && t.classList.contains("mobile-panel-portaled")) {
-      t.classList.remove("visible");
-      if (typeof runtimeScope._setTimerPanelOpen === "function") runtimeScope._setTimerPanelOpen(false);
-    }
-    var o = document.getElementById("optimizerPanel");
-    if (o && o.classList.contains("mobile-panel-portaled")) {
-      o.classList.remove("visible");
-      if (typeof runtimeScope._setOptimizerPanelOpen === "function") runtimeScope._setOptimizerPanelOpen(false);
-    }
-    // Flow sheet
-    var fs = document.getElementById("mobileFlowSheet");
-    if (fs) fs.classList.remove("open");
-    var bd = document.getElementById("mobilePanelBackdrop");
-    if (bd) bd.classList.remove("open");
-  }
-
-  // ── Generic "open a portaled panel as a bottom sheet" ───────────────
-  function _openPortaledPanel(panelId, refreshFn) {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    var panel = _portalToBody(panelId);
-    if (!panel) return;
-    _ensureBackdrop().classList.add("open");
-    panel.classList.add("visible");
-    if (typeof refreshFn === "function") {
-      try { refreshFn(); } catch (e) { console.warn("[mobile_panels] refresh failed:", e && e.message); }
-    }
-  }
-
-  // ── Timer/Optimizer: wrap the panel toggles for mobile ─────────────
-  /* The wrap is re-runnable and identity-tracked: timer.js / optimizer.js are
-   * retained runtime islands, so at boot the runtime service is the bridge stub.
-   * The domain-loaded event re-captures the real implementation after its
-   * explicit Vite owner has prepared the island. */
-  var _capturedImpl = {};
-  var _installedWrap = {};
-
-  function _wrapOne(name, panelId, refreshName, setOpenName) {
-    var cur = runtimeScope[name];
-    if (typeof cur !== "function") return;
-    if (_capturedImpl[name] === cur || _installedWrap[name] === cur) return;
-    _capturedImpl[name] = cur;
-    var wrapped = function (e) {
-      if (!_isMobileView()) return _capturedImpl[name].call(this, e);
-      if (e && e.stopPropagation) e.stopPropagation();
-      var panel = document.getElementById(panelId);
-      if (!panel) return;
-      var isOpen = panel.classList.contains("visible") && panel.classList.contains("mobile-panel-portaled");
-      if (isOpen) {
-        _closeAllMobilePanels();
-      } else {
-        _openPortaledPanel(panelId,
-          typeof runtimeScope[refreshName] === "function" ? runtimeScope[refreshName] : null);
-        // @ts-expect-error -- string-keyed dynamic window wrap (typeof-guarded above)
-        if (typeof runtimeScope[setOpenName] === "function") runtimeScope[setOpenName](true);
-        // The panel is a required classic island. Ask the Vite bridge to
-        // prepare its explicit owner; there is no all-feature rollback.
-        if (typeof runtimeScope[refreshName] !== "function" && window.TofuModules &&
-            typeof window.TofuModules.prepareFeature === "function") {
-          window.TofuModules.prepareFeature(name).then(function () {
-            // @ts-expect-error -- string-keyed dynamic window wrap (typeof-guarded)
-            if (typeof runtimeScope[refreshName] === "function") runtimeScope[refreshName]();
-          }).catch(function (err) {
-            console.error('[mobile_panels] failed to prepare ' + name + ':', err);
-          });
-        }
-      }
-    };
-    _installedWrap[name] = wrapped;
-    runtimeScope[name] = wrapped;
-  }
-
-  function _wrapPanelToggles() {
-    _wrapOne("toggleTimerPanel", "timerPanel", "_refreshTimerPanel", "_setTimerPanelOpen");
-    _wrapOne("toggleOptimizerPanel", "optimizerPanel", "_refreshOptimizerPanel", "_setOptimizerPanelOpen");
-  }
-  _wrapPanelToggles();
-  document.addEventListener("tofu:feature-domain-loaded", _wrapPanelToggles);
-
-  // ── Mobile entry points (called from the #mobileSheet items) ────────
-  runtimeScope.openMobileTimer = function () {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    runtimeScope.toggleTimerPanel();
-  };
-  runtimeScope.openMobileOptimizer = function () {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    runtimeScope.toggleOptimizerPanel();
-  };
-
-  // ── Mobile saved-workflow picker (Debug-only) ───────────────────────
-  // Reuses the shared item/icon presentation + setActiveFlow() state machine.
-  // Standard / Goal / Autopilot live in the parent Agent Mode sheet, so the
-  // nested picker deliberately contains custom Studio definitions only.
-
-  function _ensureFlowSheet() {
-    var sheet = document.getElementById("mobileFlowSheet");
-    if (!sheet) {
-      sheet = document.createElement("div");
-      sheet.id = "mobileFlowSheet";
-      sheet.className = "mobile-bottom-sheet mobile-flow-sheet";
-      sheet.innerHTML =
-        '<div class="mobile-sheet-header" id="mobileFlowSheetTitle">' + escapeHtml(t("toolbar.savedWorkflows")) + "</div>" +
-        '<div class="flow-catalog-notice" id="mobileFlowSheetStatus" role="status" aria-live="polite" aria-atomic="true" hidden></div>' +
-        '<div class="mobile-sheet-section" id="mobileFlowSheetList" role="radiogroup" aria-labelledby="mobileFlowSheetTitle"></div>' +
-        '<button type="button" class="mobile-workflow-manage" id="mobileManageWorkflows">' + escapeHtml(t("toolbar.manageWorkflows")) + '</button>';
-      document.body.appendChild(sheet);
-      sheet.querySelector('#mobileManageWorkflows').addEventListener(
-        'click', function () {
-          _closeAllMobilePanels();
-          if (typeof openOrchestrationFromAgentMode === 'function') {
-            openOrchestrationFromAgentMode();
-          }
-        });
-    }
-    return sheet;
-  }
-
-  function _renderMobileFlowItems(list, custom, current) {
-    if (!list || typeof projectOrchestrationFlowPickerItems !== "function") {
-      return false;
-    }
-    var catalog = typeof _orchestrationFlowCatalog !== "undefined"
-      ? _orchestrationFlowCatalog : null;
-    var catalogNoticeVisible = false;
-    if (typeof renderOrchestrationFlowCatalogNotice === "function") {
-      catalogNoticeVisible = renderOrchestrationFlowCatalogNotice(
-        document.getElementById("mobileFlowSheetStatus"), catalog, t);
-    }
-    var items = typeof projectOrchestrationFlowPickerItems === 'function'
-      ? projectOrchestrationFlowPickerItems(custom, t, {
-        includeNone: false,
-        includeBuiltins: false,
-      }) : [];
-    list.innerHTML = items.length ? items.map(function (it) {
-      var sel = (it.flow === current) ? " active" : "";
-      var flowAttr = escapeHtml(it.flow);
-      return '<button type="button" class="mobile-sheet-item' + sel + '" role="radio" aria-checked="' + (it.flow === current ? "true" : "false") + '" aria-selected="' + (it.flow === current ? "true" : "false") + '" data-flow="' + flowAttr + '">' +
-        '<span class="mobile-sheet-item-icon">' + orchestrationFlowPickerIcon(it.flow) + '</span>' +
-        '<span class="mobile-sheet-item-text">' +
-        '<span class="mobile-sheet-item-name">' + escapeHtml(it.name) + "</span>" +
-        '<span class="mobile-sheet-item-desc">' + escapeHtml(it.desc) + "</span>" +
-        "</span>" +
-        '<span class="mobile-sheet-item-check">✓</span>' +
-        "</button>";
-    }).join("") : (catalogNoticeVisible ? ''
-      : '<div class="mobile-workflow-empty">' +
-        escapeHtml(t("toolbar.noSavedWorkflows")) + '</div>');
-    if (typeof wireOrchestrationFlowPicker === "function") {
-      wireOrchestrationFlowPicker(list, {
-        onSelect: function (flow) {
-          if (typeof setActiveFlow === "function") setActiveFlow(flow);
-          if (typeof updateMobileSheet === "function") updateMobileSheet();
-          _closeAllMobilePanels();
-        },
-        onEscape: _closeAllMobilePanels,
+      _mobilePanelsPromise = Promise.resolve(loader()).then(function () {
+        _mobilePanelsLoaded = true;
+      }, function (err) {
+        _mobilePanelsPromise = null;
+        throw err;
       });
     }
-    return true;
+    return _mobilePanelsPromise;
   }
 
-  runtimeScope.openMobileFlowPicker = async function () {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    var sheet = _ensureFlowSheet();
-    var list = document.getElementById("mobileFlowSheetList");
-    var cur = (typeof activeFlow !== "undefined" && activeFlow) ? activeFlow : "";
-    var owner = ++_flowPickerGeneration;
-    var catalog = typeof _orchestrationFlowCatalog !== "undefined"
-        && _orchestrationFlowCatalog ? _orchestrationFlowCatalog : null;
-    var request = catalog ? catalog.load() : Promise.resolve([]);
-    _renderMobileFlowItems(list, catalog ? catalog.snapshot() : [], cur);
-    _ensureBackdrop().classList.add("open");
-    sheet.classList.add("open");
-    var custom = await request;
-    if (owner !== _flowPickerGeneration
-        || !sheet.classList.contains("open")) return false;
-    cur = (typeof activeFlow !== "undefined" && activeFlow) ? activeFlow : "";
-    return _renderMobileFlowItems(list, custom, cur);
+  runtimeScope.openMobileTimer = function () {
+    return _ensureMobilePanelsRuntime().then(function () {
+      if (typeof runtimeScope.openMobileTimer === "function" && _mobilePanelsLoaded) {
+        return runtimeScope.openMobileTimer();
+      }
+    });
   };
 
-  // ── Keep desktop behaviour after a resize back to wide ──────────────
-  window.addEventListener("resize", function () {
-    if (_isMobileView()) return;
-    // Returned to desktop — close any mobile presentation and restore the
-    // portaled panels to their original badge parents so the desktop
-    // popover positioning works again.
-    _closeAllMobilePanels();
-    _restoreFromBody("timerPanel");
-    _restoreFromBody("optimizerPanel");
-  });
+  runtimeScope.openMobileFlowPicker = async function () {
+    await _ensureMobilePanelsRuntime();
+    if (typeof runtimeScope.openMobileFlowPicker === "function" && _mobilePanelsLoaded) {
+      return runtimeScope.openMobileFlowPicker();
+    }
+    return false;
+  };
 
-  // ── Escape closes the topmost mobile panel ──────────────────────────
-  document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && _anyMobilePanelOpen()) _closeAllMobilePanels();
-  });
+  function _isMobileNow() {
+    return typeof runtimeScope.isMobileViewport === "function"
+      ? runtimeScope.isMobileViewport()
+      : (typeof window !== "undefined" && window.innerWidth <= 768);
+  }
+
+  if (_isMobileNow()) {
+    void _ensureMobilePanelsRuntime().catch(function () {});
+  } else if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    const mq = window.matchMedia("(max-width: 768px)");
+    const onChange = function (e) {
+      if (!e.matches) return;
+      mq.removeEventListener?.("change", onChange);
+      void _ensureMobilePanelsRuntime().catch(function () {});
+    };
+    mq.addEventListener?.("change", onChange);
+  }
 })();
 /* ===== migrated source: core/conversation_invalidation.js ===== */
 /* Cross-tab and cross-device invalidation for Conversation Sync v3.
@@ -20606,7 +17284,9 @@ function _activeConversationWake() {
 
 function _revalidateOnResume(trigger) {
 
-  _modelPickerStartup.recover();
+  _modelPickerStartup.recover({
+    refreshIfLoaded: trigger !== 'visibilitychange' && trigger !== 'periodic',
+  });
   const refreshCatalog = _acquireBootLoad();
   const identityRefresh = typeof initCurrentUserId === 'function'
     ? initCurrentUserId() : Promise.resolve(null);
@@ -20626,14 +17306,20 @@ function _revalidateOnResume(trigger) {
 }
 runtimeScope._revalidateOnResume = _revalidateOnResume;
 
-document.addEventListener('visibilitychange', () => {
-  if (_effectiveHidden()) return;
-  _revalidateOnResume('visibilitychange');
-});
-
-window.addEventListener('online', () => {
-  _revalidateOnResume('online');
-});
+if (runtimeScope.PageWakeCoordinator?.onWake) {
+  runtimeScope.PageWakeCoordinator.onWake((ev) => {
+    if (_effectiveHidden()) return;
+    _revalidateOnResume(ev.reasons.has('online') ? 'online' : 'visibilitychange');
+  });
+} else {
+  document.addEventListener('visibilitychange', () => {
+    if (_effectiveHidden()) return;
+    _revalidateOnResume('visibilitychange');
+  });
+  window.addEventListener('online', () => {
+    _revalidateOnResume('online');
+  });
+}
 
 async function _recoverOfflineConversations() {
   const targets = conversations.filter((conversation) =>
@@ -20705,1268 +17391,6 @@ function _wireConvSyncPush() {
   }
 }
 runtimeScope._wireConvSyncPush = _wireConvSyncPush;
-/* ===== migrated source: ui/streaming_swarm_panel.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   ui/streaming_swarm_panel.js — swarm panel presentation helpers
-
-   Swarm "Parallel Execution" panel rendering + the stuck-panel reconciler.
-   This is a self-contained LEAF cluster: it produces panel HTML and runs a
-   demand-scoped self-healing reconciler. Its public builders are consumed by
-   ui/tool_rounds.js and the typed ConversationSurface adapter.
-
-   Contents:
-     _SW_SVG, _SW_FILE_WRITE_TOOLS,
-     _swAgentModifiedCount, _SW_STATUS_SVG, _SW_STALE_MS, _swStatusIcon,
-     _swElapsedText, _swTokenText,
-     _swarmResultsByAgent, _recoverSwarmAgents, _buildSwarmPanelHTML,
-     _swarmRoundTaskId, _settleStuckSwarmRound,
-     _reconcileStuckSwarmPanelsOnce, _tickSwarmTimers (+ typed scheduler).
-
-   Concatenated through the runtime manifest; symbols share runtime scope.
-   ═══════════════════════════════════════════════════════════════════ */
-
-/* Inline SVG icon set for the swarm panel — no emoji (CLAUDE.md §3.4).
-   `currentColor` lets each icon inherit the surrounding text/status color. */
-const _SW_SVG = {
-  /* hub-and-spoke: one parent forking into parallel agents */
-  hub: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.1"/><circle cx="5" cy="19" r="2.1"/><circle cx="19" cy="19" r="2.1"/><path d="M12 7.1v3.4M12 10.5L6 16.9M12 10.5l6 6.4"/></svg>',
-  /* speech bubble — a message delivered into an agent's input */
-  message: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
-  /* pencil — marks an agent that modified files on disk */
-  pencil: '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
-  chevron: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4.5 6 3.5 3.5L11.5 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-};
-/* Tool names that mutate files on disk — mirrors lib/swarm/master.py
-   _FILE_WRITE_TOOLS. Used to flag sub-agents that edited the workspace. */
-const _SW_FILE_WRITE_TOOLS = new Set([
-  "write_file", "edit_file", "apply_diff", "apply_diffs", "insert_content", "insert_contents",
-]);
-
-/* How many file-mutating actions did this sub-agent take?
-   Prefers the backend-supplied `modifiedFiles` count (survives reload);
-   falls back to counting write-tool calls in the live `_toolCalls` timeline
-   or the aggregate `tools` name list. Returns 0 when the agent touched no
-   files (the common case — most agents only read). */
-function _swAgentModifiedCount(a) {
-  if (!a) return 0;
-  if (typeof a.modifiedFiles === "number") return a.modifiedFiles;
-  if (Array.isArray(a._toolCalls)) {
-    const n = a._toolCalls.filter(c => _SW_FILE_WRITE_TOOLS.has(c.toolName)).length;
-    if (n > 0) return n;
-  }
-  if (Array.isArray(a.tools)) {
-    return a.tools.filter(t => _SW_FILE_WRITE_TOOLS.has(t)).length;
-  }
-  return 0;
-}
-const _SW_STATUS_SVG = {
-  done: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
-  failed: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
-  running: '<svg viewBox="0 0 24 24" width="9" height="9" fill="currentColor"><circle cx="12" cy="12" r="7"/></svg>',
-  pending: '<svg viewBox="0 0 24 24" width="9" height="9" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="7"/></svg>',
-  stale: '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
-};
-/* Offline fallback for an unsettled panel that lost its terminal push. */
-const _SW_STALE_MS = 30 * 60 * 1000;
-/* Fresh backend truth suppresses the age guess across several slow checks. */
-const _SW_ACTIVE_CONFIRM_TTL_MS = 90 * 1000;
-function _swStatusIcon(status) {
-  if (status === 'done' || status === 'completed') return _SW_STATUS_SVG.done;
-  if (status === 'failed' || status === 'error') return _SW_STATUS_SVG.failed;
-  if (status === 'running' || status === 'thinking') return _SW_STATUS_SVG.running;
-  return _SW_STATUS_SVG.pending;
-}
-/* One clock format for the run header, live agent rows and the 1Hz ticker. */
-function _swElapsedText(seconds) {
-  const sec = Math.max(0, seconds);
-  return sec >= 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec}s`;
-}
-function _swTokenText(tokens) {
-  return tokens >= 1000000 ? (tokens / 1000000).toFixed(1) + "m"
-    : tokens > 1000 ? (tokens / 1000).toFixed(1) + "k" : String(tokens);
-}
-
-/* After a page reload the live-only `_swarmAgents` array is gone (it is
-   synthesized from swarm_* SSE events and never persisted). Rebuild agent
-   stubs from the persisted `spawn_agents` handle JSON stored in
-   `round.toolContent` so the completed panel's body isn't empty when the
-   user expands it. Returns [] when no handle is recoverable. */
-/* Persisted swarm results are bare (legacy), a full tool-result/v2 envelope,
-   or the sparse {summary, items} model projection — _model_projection in
-   lib/tools/result_envelope.py intentionally drops contractVersion from that
-   projection, so the marker alone cannot gate unwrapping (conv mtgvz7gyrf3pg2:
-   the spawn handle WAS persisted, but marker-gated recovery found no agents
-   and the reloaded panel rendered 子智能体明细未被持久化). */
-function _swarmUnwrapResultPayload(parsed) {
-  if (!parsed || typeof parsed !== "object") return parsed;
-  /* A bare payload carries its own fields at the top level — never unwrap it. */
-  const barePayload = parsed.agent_id
-    || ["agents", "completed", "results"].some(key => Array.isArray(parsed[key]));
-  const items = !barePayload && Array.isArray(parsed.items)
-    && (parsed.contractVersion === "tofu.tool-result/v2"
-        || (parsed.contractVersion === undefined
-            && typeof parsed.summary === "string"))
-    ? parsed.items : null;
-  if (!items) return parsed;
-  const payload = items.find(item => item && typeof item === "object" && (
-    item.agent_id || ["agents", "completed", "results"].some(
-      key => Array.isArray(item[key])
-    )
-  ));
-  return payload || items.find(item => item && typeof item === "object") || parsed;
-}
-function _swarmResultsByAgent(allRounds) {
-  const map = {};
-  if (!Array.isArray(allRounds)) return map;
-  const _merge = (id, patch) => {
-    if (!id) return;
-    const cur = map[id] || {};
-    for (const k in patch) {
-      // Don't overwrite an existing non-empty value with an empty one.
-      if (patch[k] === "" || patch[k] === undefined || patch[k] === null) continue;
-      cur[k] = patch[k];
-    }
-    map[id] = cur;
-  };
-  for (const r of allRounds) {
-    const tn = r && r.toolName;
-    if (tn !== "await_agents" && tn !== "get_agent_result") continue;
-    let payload;
-    try { payload = _swarmUnwrapResultPayload(JSON.parse(r.toolContent)); } catch (e) { continue; }
-    if (!payload || typeof payload !== "object") continue;
-    if (Array.isArray(payload.completed)) {
-      for (const c of payload.completed) {
-        _merge(c.agent_id, {
-          role: c.role, objective: c.objective, status: c.status,
-          elapsed: c.elapsed, tokens: c.tokens, preview: c.preview,
-          error: c.error,
-        });
-      }
-    }
-    // get_agent_result: single mode carries the agent fields at top level;
-    // batch mode (agent_ids[]) carries a `results` array of the same shape.
-    // Normalise both to a flat list of per-agent entries.
-    const gaEntries = Array.isArray(payload.results)
-      ? payload.results
-      : (payload.agent_id ? [payload] : []);
-    for (const ent of gaEntries) {
-      if (!ent || !ent.agent_id || !(ent.final_answer || ent.found)) continue;
-      // `status:'ok'` is the wrapper status, not the agent status — derive the
-      // agent status from error/final_answer presence.
-      const agentStatus = ent.error
-        ? "failed"
-        : (ent.final_answer ? "completed" : ent.status);
-      _merge(ent.agent_id, {
-        role: ent.role, objective: ent.objective, status: agentStatus,
-        elapsed: ent.elapsed, tokens: ent.tokens,
-        preview: ent.final_answer || "", error: ent.error,
-        toolCallCount: ent.tool_calls,
-      });
-    }
-  }
-  return map;
-}
-
-/* Collect every agentId proven complete by a persisted inbox-inject row.
-   `_handleSwarmInboxInject` (sse_handlers_lifecycle.js) pushes a synthetic
-   `_inboxInject` tool round carrying `inboxAgentIds` into the message's
-   toolRounds — and unlike the live-only `_swarmAgents` map, those rows are
-   persisted (survive reload). An inbox-inject for agent X means the model
-   RECEIVED X's `<swarm-update>` result, so X is definitively done. Returns a
-   Set of such agentIds. */
-function _swarmInjectedAgentIds(allRounds) {
-  const ids = new Set();
-  if (!Array.isArray(allRounds)) return ids;
-  for (const r of allRounds) {
-    if (!r || !r._inboxInject) continue;
-    const list = Array.isArray(r.inboxAgentIds) ? r.inboxAgentIds : [];
-    for (const id of list) if (id) ids.add(id);
-  }
-  return ids;
-}
-
-function _recoverSwarmAgents(round, allRounds) {
-  /* Durable snapshot (root-cause fix) — preferred source after reload.
-     The backend writes `round._swarmSnapshot` onto the spawn round when the
-     swarm settles (and incrementally per agent), carrying each agent's REAL
-     status/preview/tokens/elapsed/modifiedFiles. Unlike the handle + sibling
-     recovery below, it works even when `await_agents` was NEVER called (the
-     fire-and-forget case) — so those agents render with their true outcome,
-     not `unknown` stubs. See lib/swarm/snapshot.py. */
-  const snap = round && round._swarmSnapshot;
-  if (snap && Array.isArray(snap.agents) && (snap.settled || snap.agents.length > 0)) {
-    return snap.agents.map((a) => {
-      const status = a.status || "unknown";
-      /* Restore the tool timeline the backend persisted (see
-         master._snapshot_tool_timeline). Without this the reloaded card
-         showed no tools/timeline even though the agent used them live. */
-      const tools = Array.isArray(a.tools) ? a.tools : [];
-      /* The dock sends normalized snapshot agents back through this adapter;
-         their wire aliases have already become `_toolCalls`/`_toolCallsOmitted`. */
-      const toolCalls = Array.isArray(a.toolCalls) ? a.toolCalls
-        : (Array.isArray(a._toolCalls) ? a._toolCalls : []);
-      const toolCallsOmitted = typeof a.toolCallsOmitted === "number"
-        ? a.toolCallsOmitted : a._toolCallsOmitted;
-      /* Restore the live stopwatch's anchor (backend `startedAt`, epoch ms
-         — see master._build_agent_snapshot). The per-agent timer renders only
-         while the agent is running AND has a `_startedAt`; that field used to
-         be minted client-side from Date.now() and was never persisted, so a
-         reload rebuilt stubs WITHOUT it and the timer node disappeared for an
-         agent that was still working. The `else if (a.elapsed)` fallback
-         cannot cover that case: `elapsed` only exists once the agent has
-         finished. Range-checked so a wrong-magnitude value (epoch seconds, or
-         a double-converted ms) is dropped rather than rendered as a ~50-year
-         / year-58000 elapsed — both fail silently, which is worse than the
-         missing timer this restores. */
-      let startedAt = 0;
-      const rawStart = Number(a.startedAt);
-      /* The server mints startedAt from ITS clock; a client running behind
-         (VM drift, sleep/resume) would see it as "in the future" and the old
-         `<= Date.now()` check dropped the anchor — the running agent's timer
-         disappeared. Within a bounded skew window, clamp to local now so the
-         timer starts at ~0s and counts; only true wrong-magnitude values
-         (epoch seconds, double-converted ms) are still dropped. */
-      const SWARM_START_SKEW_MS = 5 * 60 * 1000;
-      if (Number.isFinite(rawStart) && rawStart > 1e12 &&
-          rawStart <= Date.now() + SWARM_START_SKEW_MS) {
-        startedAt = Math.min(rawStart, Date.now());
-      } else if (a.startedAt != null && a.startedAt !== "") {
-        console.warn("[Swarm] implausible startedAt for agent", a.id,
-          "=", a.startedAt, "— timer anchor dropped");
-      }
-      return {
-        id: a.id || "",
-        executionTaskId: a.executionTaskId,
-        conversationId: a.conversationId,
-        role: a.role || "agent",
-        model: a.model || "",
-        objective: a.objective || "",
-        status,
-        phase: status,
-        waitReason: a.waitReason,
-        dependsOn: a.dependsOn,
-        preview: a.preview || "",
-        elapsed: (a.elapsed === 0 || a.elapsed) ? a.elapsed : "",
-        tokens: (a.tokens === 0 || a.tokens) ? a.tokens : "",
-        /* Model rounds run so far; the background-agent row shows the count. */
-        round: a.round,
-        modifiedFiles: typeof a.modifiedFiles === "number" ? a.modifiedFiles : 0,
-        error: swarmFailureReason(a.error),
-        failure: a.failure || a.error,
-
-        messageReceipts: a.messageReceipts,
-        messageReceiptsVersion: a.messageReceiptsVersion,
-        tools,
-        _toolCalls: toolCalls,
-        _toolCallsOmitted: (typeof toolCallsOmitted === "number" && toolCallsOmitted > 0)
-          ? toolCallsOmitted : 0,
-        _startedAt: startedAt || undefined,
-        /* Stall evidence persisted by the backend (master._build_agent_snapshot)
-           — without carrying it here a reloaded stalled card loses its
-           「静默 Ns」 label and falls back to the bare phase text. */
-        stallSilentSeconds: (a.stallSilentSeconds === 0 || a.stallSilentSeconds)
-          ? a.stallSilentSeconds : undefined,
-        stallNote: a.stallNote || "",
-      };
-    });
-  }
-
-  /* Model receipts omit repeated objectives. Full native launch receipts ride
-     frontend metadata; old persisted rounds keep their toolContent fallback. */
-  const launchMeta = Array.isArray(round?.results)
-    ? round.results.find((item) => item?.swarmLaunchReceipt?.status === "async_launched") : null;
-  let handle = launchMeta?.swarmLaunchReceipt;
-  if (!handle) {
-    const tc = round && round.toolContent;
-    if (!tc || typeof tc !== "string") return [];
-    try {
-      handle = _swarmUnwrapResultPayload(JSON.parse(tc));
-    } catch (e) {
-      return [];  /* tool result wasn't the JSON handle — nothing to recover */
-    }
-  }
-  const list = (handle && Array.isArray(handle.agents)) ? handle.agents : [];
-  /* The live `_swarmAgents` array (synthesized from swarm_* SSE events) is
-     gone after a reload, but the agent RESULTS were persisted on sibling
-     await_agents / get_agent_result rounds. Cross-reference them so the
-     recovered panel shows real status + result, not objective-only stubs. */
-  const results = _swarmResultsByAgent(allRounds);
-  const enriched = Object.keys(results).length > 0;
-  /* Inbox-inject completion proof (root-cause fix — conv mr2ysg473scxv8).
-     A `<swarm-update>` drained into the model's context is DEFINITIVE proof
-     that agent X finished — and unlike the live `_swarmAgents` map it SURVIVES
-     reload, persisted as synthetic `_inboxInject` tool rows (see
-     sse_handlers_lifecycle.js `_handleSwarmInboxInject`, which stamps
-     `inboxAgentIds` onto rounds pushed into `toolRounds`). Without this, a
-     fire-and-forget swarm (no await_agents/get_agent_result sibling rounds,
-     no _swarmSnapshot) recovered every agent as `unknown` → the panel showed
-     0/N + "Unconfirmed" + 无结果 even though the chips proved the agents
-     finished and were injected. Treat an injected agentId as authoritative
-     `done` when no stronger sibling-result status exists. */
-  const injectedDone = _swarmInjectedAgentIds(allRounds);
-  if (list.length === 0) {
-    console.warn("[Swarm] _recoverSwarmAgents: spawn handle had no agents[] — panel body will be empty (round", round && round.roundNum, ")");
-  } else {
-    console.warn("[Swarm] _recoverSwarmAgents: rebuilt", list.length,
-      "agent(s) from persisted handle (results cross-referenced from sibling rounds:", enriched,
-      "; inbox-injected done:", injectedDone.size, "; round",
-      round && round.roundNum, ")");
-  }
-  return list.map((a) => {
-    const id = a.id || "";
-    const res = results[id] || {};
-    // Precedence: an explicit sibling-round result (await/get_agent_result)
-    // wins; else an inbox-inject for this id is authoritative `done`; else it
-    // never reported back → keep it visibly unfinished rather than faking a
-    // green "done".
-    const status = res.status || (injectedDone.has(id) ? "done" : "unknown");
-    return {
-      id,
-      role: res.role || a.role || "agent",
-      ...normalizeSwarmAgent(a),
-      model: res.model || a.model || "",
-      objective: res.objective || a.objective || "",
-      status,
-      phase: status,
-      preview: res.preview || "",
-      elapsed: res.elapsed || "",
-      tokens: res.tokens || "",
-      error: res.error || "",
-      tools: [],
-    };
-  });
-}
-
-/* Build the live swarm panel HTML (used during streaming) */
-/* The action-registry DSL cannot express a method call chained into a
-   property + another method (`this.closest(sel).classList.toggle(cls)`):
-   the receiver `…closest(sel).classList` never resolves, so the click is
-   refused with a console error and the panel never toggles. Route the
-   swarm panel's collapse/expand through this named action instead. */
-function _swarmToggleClass(el, selector, cls) {
-  const target = el && typeof el.closest === "function" ? el.closest(selector) : null;
-  if (target) {
-    /* The debug anchor lives inside the swarm header; a click on it must open
-     * the inspector, not collapse the panel. */
-    if (cls === 'sw-collapsed'
-        && typeof event !== 'undefined' && event && event.target
-        && typeof event.target.closest === 'function'
-        && event.target.closest('.ri-tool-anchor')) return;
-    const open = target.classList.toggle(cls);
-    if (cls === 'sw-a-open') target.setAttribute('data-sw-reader-open', String(open));
-  }
-}
-
-/* Agent-ID chip copy — the inline form needed a parenthesised compound and
-   setTimeout, both refused by the action DSL, so the chip silently did
-   nothing. Named action keeps stopPropagation + clipboard + feedback. */
-async function _swarmCopyAgentId(el, evt) {
-  if (evt && typeof evt.stopPropagation === 'function') evt.stopPropagation();
-  const token = el?.dataset?.grep;
-  if (!el || !token) return;
-  try {
-    await navigator.clipboard.writeText(token);
-    el.classList.add('sw-a-id-copied');
-    el.title = t('timerBlock.idCopied');
-  } catch {
-    el.classList.remove('sw-a-id-copied');
-    el.title = t('convLifecycle.copyFailed');
-  }
-}
-function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
-  /* Live path: `_swarmAgents` is populated from swarm_* SSE events.
-     Reload path: that field is gone, so recover agents from the persisted
-     handle JSON + sibling result rounds — otherwise the completed panel
-     renders an empty body. */
-  const agents = mergeSwarmAgentCards(round, _recoverSwarmAgents(round, allRounds));
-  /* Rendering is a pure read. Derive reload/settlement presentation on a
-     local value rather than stamping the TurnStore projection object. */
-  const launchFailure = swarmLaunchFailure(round);
-  round = { ...round, _swarmAgents: agents, ...(launchFailure ? {
-    _swarmError: launchFailure, _swarmActive: false, _asyncRunning: false,
-    _swarmEndTime: round._swarmEndTime || round._swarmStartTime || Date.now(),
-  } : {}) };
-  /* #9: a durable snapshot marked settled:true is the authoritative "this
-     swarm is over" signal. Stamp the round as settled on reload so the
-     staleness guard and the 1Hz ticker can NEVER mis-fire on it (a round
-     saved mid-flight with _swarmActive:true but a settled snapshot must read
-     as Complete, not tick "Running" toward Stale). Idempotent. */
-  if (round._swarmSnapshot && round._swarmSnapshot.settled
-      && (round._swarmActive || round._asyncRunning || round.status === "searching"
-          || !round._swarmEndTime)) {
-    round._swarmActive = false;
-    round._asyncRunning = false;
-    if (round.status === "searching") round.status = "done";
-    if (!round._swarmEndTime) {
-      round._swarmEndTime = round._swarmStartTime || Date.now();
-    }
-  }
-  /* Wall-clock age is an offline fallback, never settlement authority. A fresh
-     backend `active:true` confirmation suppresses it, so a legitimate long
-     swarm cannot be mislabeled Stale; an unreachable zombie still converges. */
-  const _swStartedAt = round._swarmStartTime || 0;
-  const _backendConfirmedActive = !!round._swActiveConfirmedAt
-    && (Date.now() - round._swActiveConfirmedAt) < _SW_ACTIVE_CONFIRM_TTL_MS;
-  const isStale = !round._swarmEndTime
-    && (round._swarmActive || round._asyncRunning)
-    && _swStartedAt > 0
-    && (Date.now() - _swStartedAt) > _SW_STALE_MS
-    && !_backendConfirmedActive;
-  const isActive = !isStale && swarmRoundIsActive(round, agents);
-  const total = agents.length;
-  const running = agents.filter(a => a.status === "running" || a.status === "thinking").length;
-  const done = agents.filter(a => a.status === "done" || a.status === "completed").length;
-  const failed = agents.filter(a => a.status === "failed" || a.status === "error").length;
-  const aborted = agents.filter(a => ["aborted", "cancelled", "canceled"].includes(a.status)).length;
-
-  const interrupted = agents.filter(a => a.status === 'interrupted').length;
-  const stalled = agents.filter(a => a.status === "stalled").length;
-  const pending = agents.filter(a => ['pending', 'queued', 'waiting'].includes(a.status)).length;
-  const unknown = total - done - failed - aborted - interrupted - stalled - running - pending;
-  const finished = done + failed + aborted;
-
-  /* ── Elapsed timer ── */
-  let elapsed = "";
-  if (round._swarmStartTime && !isStale) {
-    elapsed = _swElapsedText(Math.floor(((round._swarmEndTime || Date.now()) - round._swarmStartTime) / 1000));
-  }
-  /* When the panel is still active, expose the start timestamp so a
-   * 1Hz ticker can update the elapsed text in place without going
-   * through the fingerprint gate (which only fires on real state
-   * changes — see _syncToolRoundsDOM). */
-  const tickerAttr = (isActive && round._swarmStartTime)
-    ? ` data-sw-start="${round._swarmStartTime}"` : "";
-  const hasLiveAgentTimer = agents.some((agent) => agent
-    && (agent.status === "running" || agent.status === "thinking")
-    && agent._startedAt);
-  if (tickerAttr || hasLiveAgentTimer) _swEnsureTicker();
-  /* Rendering is the demand boundary: conversations outside the active
-     surface incur no reconciliation clock. Live/reloaded unresolved panels
-     keep a visibility-aware check armed until backend truth settles them. */
-  if (isActive || round._swarmActive || round._asyncRunning) {
-    _swDemandReconciliation(_SW_RECONCILE_INTERVAL_MS);
-  }
-
-  /* ── Header counts: the run's only quantitative summary (zero buckets
-     omitted). The verdict chip and completion bar carry the rest, so no
-     other line restates progress, totals or elapsed time. ── */
-  let headerSubtitle = "";
-  if (total > 0) {
-    const parts = [];
-    if (isActive && running > 0) parts.push(`<span class="sw-cnt-running">${escapeHtml(t('bgActivity.summaryRunning', { count: running }))}</span>`);
-    if (done > 0) parts.push(`<span class="sw-cnt-done">${escapeHtml(t('swarm.summary.done', { count: done }))}</span>`);
-    if (failed > 0) parts.push(`<span class="sw-cnt-failed">${escapeHtml(t('swarm.summary.failed', { count: failed }))}</span>`);
-    if (aborted > 0) parts.push(escapeHtml(t('swarm.summary.aborted', { count: aborted })));
-
-    if (interrupted > 0) parts.push(escapeHtml(t('swarm.summary.interrupted', { count: interrupted })));
-    if (stalled > 0) parts.push(escapeHtml(t('swarm.summary.stalled', { count: stalled })));
-    if (pending > 0 && isActive) parts.push(escapeHtml(t('bgActivity.summaryWaiting', { count: pending })));
-    if (unknown > 0) parts.push(escapeHtml(t('swarm.summary.unknown', { count: unknown })));
-    headerSubtitle = `<span class="sw-header-subtitle">${parts.join(" · ")}</span>`;
-  }
-
-  /* ── Verdict: ONE chip for the whole run, as [tone, label, tooltip]. The
-     tone also tints the header glyph (data-sw-tone). Async outranks Complete
-     while background agents remain unresolved. ── */
-  const stillRunningAsync = !isStale && !!round._asyncRunning && (running > 0 || pending > 0);
-  let verdict;
-  if (launchFailure) {
-    verdict = ["error", t('swarm.launchFailed')];
-  } else if (failed > 0 && running === 0 && pending === 0 && finished === total) {
-    verdict = ["error", t(done === 0 ? 'swarm.phase.failed' : 'swarm.failure.mixed')];
-  } else if (interrupted > 0 && running === 0 && pending === 0) {
-    verdict = ["stale", t('swarm.phase.interrupted'), t('swarm.restart.continueHint')];
-  } else if (isStale) {
-    verdict = ["stale", t('swarm.status.stale'), t('swarm.status.staleHint')];
-  } else if (total === 0 && isActive) {
-    verdict = ["planning", t('swarm.status.planning')];
-  } else if (isActive && running === 0 && pending > 0 && unknown === 0) {
-    verdict = ["queued", t('swarm.phase.queued')];
-  } else if (isActive && running === 0 && unknown > 0) {
-    verdict = ["stale", t('swarm.status.unconfirmed')];
-  } else if (isActive) {
-    verdict = ["running", t('swarm.phase.running')];
-  } else if (stillRunningAsync) {
-    verdict = ["async", t('swarm.status.background', { count: running + pending }), t('swarm.status.backgroundHint')];
-  } else if (round._swarmError) {
-    /* Explicit driver failure outranks inferred agent counts. */
-    verdict = ["error", t('swarm.phase.failed'), round._swarmError];
-  } else if (aborted > 0) {
-    verdict = ["error", t(aborted === total ? 'swarm.phase.aborted' : 'swarm.status.partlyCancelled')];
-  } else if (stalled > 0) {
-    verdict = ["stale", t('swarm.phase.stalled')];
-  } else if (failed > 0) {
-    verdict = ["error", t(done === 0 ? 'swarm.phase.failed' : 'swarm.failure.mixed')];
-  } else if (finished < total || (total === 0 && !round._swarmSnapshot?.settled)) {
-    /* No terminal agent or settled snapshot is never Complete. Deliberately
-       ignore `_swarmEndTime`: reconciliation freezes it even when truth for
-       every agent remains unknown. */
-    _swScheduleUnconfirmedProbe(round);
-    verdict = ["stale", t('swarm.status.unconfirmed'), t('swarm.status.unconfirmedHint')];
-  } else {
-    verdict = ["done", t('swarm.phase.complete')];
-  }
-  const [tone, verdictLabel, verdictHint] = verdict;
-  const verdictGlyph = (tone === "running" || tone === "planning") ? '<span class="sw-spinner"></span>'
-    : tone === "async" ? '<span class="sw-async-dot"></span>'
-    : tone === "done" ? _SW_STATUS_SVG.done
-    : tone === "error" ? _SW_STATUS_SVG.failed
-    : tone === "queued" ? _SW_STATUS_SVG.pending
-    : _SW_STATUS_SVG.stale;
-  const statusPill = `<span class="sw-status-pill sw-pill-${tone}"`
-    + (verdictHint ? ` title="${escapeHtml(verdictHint)}"` : "")
-    + `>${verdictGlyph} ${escapeHtml(verdictLabel)}</span>`;
-
-  /* ── Completion bar (only when agents exist) ── */
-  let progressBar = "";
-  if (total > 0) {
-    /* Completion matches the label, not admission: running and unresolved
-       agents contribute no fill. Do not round unfinished rosters to 100%.
-       The success color occupies its fraction of the finished portion.
-       The header counts are the visible summary; the bar names its exact
-       fraction to assistive technology instead of repeating it in text. */
-    const hasErrors = failed + aborted > 0;
-    const fillClass = hasErrors ? " has-errors" : "";
-    const fillStyle = `width:${(finished / total) * 100}%;` +
-      (hasErrors ? `--ok-pct:${(done / finished) * 100}%;` : "");
-    const progressLabel = escapeHtml(t('swarm.summary.finished', { finished, total }));
-    progressBar = `<div class="sw-progress" role="progressbar" aria-valuemin="0"` +
-      ` aria-valuemax="${total}" aria-valuenow="${finished}" aria-label="${progressLabel}">` +
-      `<div class="sw-progress-track">` +
-        `<div class="sw-progress-fill${fillClass}" style="${fillStyle}"></div>` +
-      `</div>` +
-    `</div>`;
-  }
-
-  /* ── Agent cards (collapsible) ── */
-  let agentCards = "";
-  if (agents.length > 0) {
-    agentCards = agents.map((a, i) => {
-      const sIcon = _swStatusIcon(a.status);
-      const taskNum = `#${i + 1}`;
-      const objective = escapeHtml(a.objective || "");
-      /* FULL answer — the panel is a debugging surface, so the sub-agent's
-         result is never clipped. The durable snapshot carries the complete
-         text and CSS owns the visual bounding (scroll), not a JS slice. */
-      const preview = a.preview || a.error || "";
-      /* Backend log token — matches `[Agent:%s]` in lib/swarm/agent.py
-         (self.agent_id = f'agent-{role}-{spec.id}') so a user copying
-         the chip can grep server logs directly. */
-      const role = (a.role || "general");
-      const canonicalId = (a.id || "");
-      const grepToken = swarmAgentLogId(a);
-      const roleLabel = escapeHtml(role);
-      const idChip = canonicalId
-        ? `<button type="button" class="sw-a-id" title="${escapeHtml(t('swarm.copyAgentId'))}" data-grep="${escapeHtml(grepToken)}" data-tofu-action="_swarmCopyAgentId(this,event)">${escapeHtml(grepToken)}</button>`
-        : "";
-      /* Concrete model this agent runs on (spec override → role tier →
-         parent default), resolved server-side and sent on spawn / start /
-         complete events. */
-      const modelChip = a.model
-        ? `<span class="sw-a-model" title="${escapeHtml(a.model)}">${escapeHtml(a.model)}</span>`
-        : "";
-
-      /* ── Status class ── */
-      let sClass;
-      if (a.status === "done" || a.status === "completed") sClass = "sw-a-done";
-      else if (a.status === "failed" || a.status === "error") sClass = "sw-a-failed";
-      else if (['aborted', 'cancelled', 'canceled'].includes(a.status)) sClass = 'sw-a-failed';
-      else if (a.status === "stalled") sClass = "sw-a-stalled";
-      else if (a.status === "running" || a.status === "thinking") sClass = "sw-a-running";
-      else sClass = "sw-a-pending";
-
-      /* ── Phase pill: one word per state, whichever event vocabulary
-         delivered it (policy in swarm-agent-presentation.ts). ── */
-      const phaseLabel = swarmAgentPhaseLabel(a, (key, _fallback, args) => t(key, args));
-
-      /* ── Agent elapsed ── */
-      let agentTimer = "";
-      const aRunning = a.status === "running" || a.status === "thinking";
-      if (aRunning && a._startedAt) {
-        // Live-ticking timer driven by the 1Hz updater (data-sw-start).
-        const txt = _swElapsedText(Math.floor((Date.now() - a._startedAt) / 1000));
-        agentTimer = `<span class="sw-a-timer" data-sw-start="${a._startedAt}">${txt}</span>`;
-      } else if (Number(a.elapsed) > 0) {
-        agentTimer = `<span class="sw-a-timer">${_swElapsedText(Math.round(Number(a.elapsed)))}</span>`;
-      }
-
-      /* ── Agent body, in reading order: brief → work → result ── */
-      let bodyContent = "";
-
-      /* The brief stays one quiet line (its opening sentence) until the
-         reader opens it; the full instructions are never clipped. */
-      if (objective) {
-        const brief = escapeHtml(swarmAgentBrief(a.objective));
-        bodyContent += `<details class="sw-a-task"><summary>` +
-          `<span class="sw-a-task-label">${escapeHtml(t('swarm.taskInstructions'))}</span>` +
-          `<span class="sw-a-task-brief">${brief}</span></summary>` +
-          `<div class="sw-a-objective">${objective}</div></details>`;
-      }
-
-      /* Prerequisites use the same #N ordinals as the agent rows. */
-      if (a.dependsOn && a.dependsOn.length > 0) {
-        const depHTML = a.dependsOn.map(depId => {
-          const depIndex = agents.findIndex(x => x.id === depId);
-          const depAgent = agents[depIndex];
-          const depLabel = depAgent ? `#${depIndex + 1}` : depId;
-          const depDone = depAgent && (depAgent.status === "done" || depAgent.status === "completed");
-          return `<span class="sw-dep-tag${depDone ? ' sw-dep-done' : ''}">${depDone ? _SW_STATUS_SVG.done + ' ' : ''}${escapeHtml(depLabel)}</span>`;
-        }).join("");
-        bodyContent += `<div class="sw-a-deps"><span class="sw-a-deps-label">${escapeHtml(t('swarm.dependsOn'))}</span>${depHTML}</div>`;
-      }
-
-      /* Per-call timeline in the parent tool panel's glyph language: one
-         tool glyph per row, tinted by the call's state. Earlier calls fold
-         above the latest one, so the body reads chronologically. */
-      const projectedCalls = projectAgentTimeline(a, t);
-      const timelineCalls = projectedCalls.filter(call => call.entryKind !== 'message_receipt');
-      const messageCalls = projectedCalls.filter(call => call.entryKind === 'message_receipt');
-      const omittedToolCalls = Number(a._toolCallsOmitted || 0);
-
-      /* Tool names alone are evidence only when no per-call record exists. */
-      if (timelineCalls.length === 0 && omittedToolCalls === 0 && a.tools && a.tools.length > 0) {
-        const toolHTML = a.tools.slice(-6).map(name => {
-          const td = _TOOL_DISPLAY[name];
-          const label = td ? (td.label || name) : name;
-          return `<span class="sw-a-tool-tag" title="${escapeHtml(name)}">${toolRoundSvg({ toolName: name })}${escapeHtml(label)}</span>`;
-        }).join("");
-        const more = a.tools.length > 6 ? `<span class="sw-a-tool-tag">+${a.tools.length - 6}</span>` : "";
-        bodyContent += `<div class="sw-a-tools">${toolHTML}${more}</div>`;
-      }
-
-      if (timelineCalls.length > 0 || messageCalls.length > 0 || omittedToolCalls > 0) {
-        const renderCall = (c, index) => {
-          const glyph = c.entryKind === 'message_receipt'
-            ? _SW_SVG.message : toolRoundSvg({ toolName: c.toolName });
-          const elapsedStr = (typeof c.elapsed === "number") ? `${c.elapsed.toFixed(1)}s` : "";
-          const detailIsError = !!c.error || !!c.errorTruncated
-            || Number(c.errorFullChars || 0) > 0;
-          const detail = detailIsError ? (c.error || "") : (c.preview || "");
-          const detailTruncated = detailIsError
-            ? !!c.errorTruncated : !!c.previewTruncated;
-          const fullChars = Number(detailIsError
-            ? c.errorFullChars : c.previewFullChars) || detail.length;
-          const omittedChars = Math.max(0, fullChars - detail.length);
-          const truncationNote = detailTruncated
-            ? `<div class="sw-tl-truncated">${escapeHtml(t("swarm.toolPreviewTruncated", { count: omittedChars.toLocaleString() }))}</div>`
-            : "";
-          const expandable = !!detail || detailTruncated;
-          const latest = c.entryKind !== 'message_receipt' && index === timelineCalls.length - 1;
-          const toggle = expandable && (!latest || c.entryKind === 'message_receipt');
-          const rowTag = toggle ? 'details' : 'div';
-          const lineTag = toggle ? 'summary' : 'div';
-          const row = `<${rowTag} class="sw-tl-row sw-tl-${escapeHtml(c.entryKind === 'message_receipt' ? 'receipt' : c.status || 'unknown')}${toggle ? ' sw-tl-expandable' : ''}" data-call-id="${escapeHtml(c.callId || '')}">` +
-              `<${lineTag} class="sw-tl-line">` +
-                `<span class="sw-tl-icon">${glyph}</span>` +
-                `<span class="sw-tl-name">${escapeHtml(c.toolName || "?")}</span>` +
-                (c.argsBrief ? `<span class="sw-tl-args" title="${escapeHtml(c.argsBrief)}">${escapeHtml(c.argsBrief)}</span>` : "") +
-                (elapsedStr ? `<span class="sw-tl-elapsed">${elapsedStr}</span>` : "") +
-                (toggle ? `<span class="sw-tl-chev">${_SW_SVG.chevron}</span>` : "") +
-              `</${lineTag}>` +
-              (expandable
-                ? `<div class="sw-tl-detail${detailIsError ? ' sw-tl-detail-error' : ''}">${escapeHtml(detail)}${truncationNote}</div>`
-                : "") +
-            `</${rowTag}>`;
-          return latest ? `<div class="sw-a-latest"><div class="sw-a-activity-label">${escapeHtml(c.entryKind === 'message_receipt' ? t('tool.agentMessageReceived') : t('swarm.latestTool'))}</div>${row}</div>` : row;
-        };
-        const rowsHTML = timelineCalls.map(renderCall);
-        const messageHTML = messageCalls.length
-          ? `<details class="sw-a-messages"><summary>${escapeHtml(t('swarm.messagesTitle'))} · ${messageCalls.length}</summary>${messageCalls.map(renderCall).join('')}</details>` : '';
-        const omittedHTML = omittedToolCalls > 0
-          ? `<div class="sw-tl-omitted">${escapeHtml(t("swarm.toolCallsOmitted", { count: omittedToolCalls.toLocaleString() }))}</div>`
-          : "";
-        const latestHTML = rowsHTML.pop() || '';
-        const historyHTML = rowsHTML.length || omittedToolCalls > 0
-          ? `<details class="sw-a-tool-history"><summary>${escapeHtml(t('swarm.recentTools', { count: rowsHTML.length + omittedToolCalls }))}</summary>${omittedHTML}${rowsHTML.join('')}</details>` : '';
-        bodyContent += `<div class="sw-a-timeline">${historyHTML}${latestHTML}${messageHTML}</div>`;
-      } else if (aRunning) {
-        bodyContent += `<div class="sw-a-activity-empty">${escapeHtml(t('swarm.awaitingTools'))}</div>`;
-      }
-
-      // Preview — live stream with typing cursor
-      if (preview && (a.status === "running" || a.status === "thinking")) {
-        bodyContent += `<div class="sw-a-preview sw-a-preview-live">${escapeHtml(preview)}<span class="sw-typing-cursor">▍</span></div>`;
-      } else if (preview && (a.status === "done" || a.status === "completed")) {
-        bodyContent += `<div class="sw-a-preview">${escapeHtml(preview)}</div>`;
-      } else if (a.status === "failed" || a.status === "error") {
-        const failure = swarmAgentFailureCard(a.failure || a.error, preview,
-          _swAgentModifiedCount(a), (key) => t(key));
-        bodyContent += `<div class="sw-a-err" role="note">` +
-          `<div class="sw-a-err-title">${escapeHtml(failure.title)}</div>` +
-          `<div>${escapeHtml(failure.recovery)}</div>` +
-          `<details class="sw-a-err-details"><summary>${escapeHtml(t('swarm.failure.details'))}</summary>` +
-          `<div class="sw-a-err-reason">${escapeHtml(failure.detail)}</div></details></div>`;
-
-        if (a.preview && a.preview !== a.error && a.preview !== failure.detail) {
-          bodyContent += `<div class="sw-a-preview">${escapeHtml(a.preview)}</div>`;
-        }
-      }
-
-      /* Elapsed already sits on the agent row; only usage remains. */
-      if (a.tokens) {
-        bodyContent += `<div class="sw-a-meta">${_swTokenText(a.tokens)} tok</div>`;
-      }
-
-      /* Auto-open running agents, collapse done ones */
-      const autoOpen = ["running", "thinking", "failed", "error"].includes(a.status) ? " sw-a-open" : "";
-
-      /* File-modification flag — agents that wrote/edited files warrant
-         closer review, so mark them with a pencil pill + the edit count. */
-      const editCount = _swAgentModifiedCount(a);
-      const editPill = editCount > 0
-        ? `<span class="sw-a-edited" title="${escapeHtml(t('swarm.editedFiles', { count: editCount }))}">${_SW_SVG.pencil}${editCount}</span>`
-        : "";
-
-      return `<div class="sw-agent ${sClass}${autoOpen}" data-agent-id="${escapeHtml(a.id || '')}" data-sw-agent-status="${escapeHtml(a.status || '')}">` +
-        `<div class="sw-a-header" data-tofu-action="_swarmToggleClass(this,'.sw-agent','sw-a-open')">` +
-          `<span class="sw-a-status-icon">${sIcon}</span>` +
-          `<span class="sw-a-num">${taskNum}</span>` +
-          `<span class="sw-a-ident"><span class="sw-a-role-tag">${roleLabel}</span>` +
-            ((idChip || modelChip) ? `<span class="sw-a-ids">${idChip}${modelChip}</span>` : "") +
-          `</span>` +
-          editPill +
-          `<span class="sw-a-phase-pill">${escapeHtml(phaseLabel)}</span>` +
-          agentTimer +
-          `<span class="sw-a-chevron">${_SW_SVG.chevron}</span>` +
-        `</div>` +
-        (bodyContent ? `<div class="sw-a-body">${bodyContent}</div>` : "") +
-      `</div>`;
-    }).join("");
-  }
-
-  /* ── Empty-body note ──
-     A settled panel whose roster is unrecoverable (no durable snapshot and
-     the persisted spawn handle gone or unparseable) used to render
-     header-only: the collapse toggle then hid zero elements and the click
-     read as dead. Render an honest note so the header always has something
-     to expand. */
-  let emptyNote = "";
-  if (agents.length === 0 && !isActive) {
-    emptyNote = launchFailure
-      ? `<div class="sw-agent-grid"><div class="sw-a-err" role="note"><div class="sw-a-err-title">${escapeHtml(t('swarm.launchFailed'))}</div><div>${escapeHtml(t('swarm.launchFailedHint'))}</div><details class="sw-a-err-details"><summary>${escapeHtml(t('swarm.failure.details'))}</summary><pre class="sw-a-err-reason">${escapeHtml(launchFailure)}</pre></details></div></div>`
-      : `<div class="sw-agent-grid"><div class="sw-empty">${escapeHtml(t("swarm.panelEmpty"))}</div></div>`;
-  }
-  /* ── Usage footer: run totals only (count and elapsed live in the header) ── */
-  let statsFooter = "";
-  const stats = round._swarmStats;
-  if (stats && (stats.totalTokens || stats.totalCostUsd)) {
-    const footerParts = [];
-    if (stats.totalTokens) footerParts.push(`${_swTokenText(stats.totalTokens)} tok`);
-    if (stats.totalCostUsd) footerParts.push(`$${stats.totalCostUsd.toFixed(4)}`);
-    statsFooter = `<div class="sw-footer">${footerParts.join('<span class="sw-footer-sep">·</span>')}</div>`;
-  }
-
-  return `<div class="sw-panel${isActive ? ' sw-active' : ' sw-complete'}" data-sw-tone="${tone}">` +
-    `<div class="sw-header" data-tofu-action="_swarmToggleClass(this,'.sw-panel','sw-collapsed')">` +
-      `<div class="sw-header-left">` +
-        `<span class="sw-header-icon" aria-hidden="true">${_SW_SVG.hub}</span>` +
-        `<div class="sw-header-info">` +
-          `<span class="sw-header-title">${escapeHtml(t('swarm.title'))}</span>` +
-          headerSubtitle +
-        `</div>` +
-      `</div>` +
-      `<div class="sw-header-right">` +
-        /* The debug anchor leads the cluster: it is hover-only chrome in the
-           reading surface, so at rest it must not hold a gap before the caret. */
-        (inspectorAnchorHtml || "") +
-        statusPill +
-        (elapsed ? `<span class="sw-header-timer"${tickerAttr}>${elapsed}</span>` : "") +
-        `<span class="sw-chevron">${_SW_SVG.chevron}</span>` +
-      `</div>` +
-    `</div>` +
-    progressBar +
-    (agentCards ? `<div class="sw-agent-grid">${agentCards}</div>` : emptyNote) +
-    statsFooter +
-  `</div>`;
-}
-
-/* ── Stuck swarm-panel reconciler (Option 2) ──
- * The live `_swarmActive` / `_asyncRunning` flags are cleared ONLY by a
- * terminal `swarm_phase:complete` SSE event (sse_handlers_swarm.js) or an
- * inbox-inject that observes all agents terminal (sse_handlers_lifecycle.js).
- * If the server restarts (or the SSE stream drops) after the swarm finished
- * but before that event reaches an open tab, the panel is stuck "Running"
- * forever with no poll loop running to fix it — the exact zombie the user
- * reported. The staleness guard above hides the symptom after _SW_STALE_MS;
- * this reconciler fixes the root state sooner by asking the backend whether
- * the swarm is actually still alive, and settling the panel if not.
- *
- * Runs on a slow, backed-off interval (not per-second) and only while the
- * visible surface has demand. Both live and reloaded unresolved rosters
- * recover through the same bounded merge; parent liveness is not proof that
- * child pushes arrived. Settled snapshots always win over late responses. */
-function _swarmRoundTaskId(msg, conv, round) {
-  /* Probe-key precedence, most-authoritative first:
-     1. ``round._swarmKey`` — the backend-stamped session key (conv-scoped),
-        carried on the spawning event. ALWAYS resolves to the session.
-     2. ``conv.id`` — IS the swarm key for every conv-scoped session
-        (``swarm_key_for`` prefers convId). Covers panels persisted before
-        the _swarmKey stamp existed.
-     3. the SPAWNING task id (``msg._taskId``) — resolves via the server-side
-        alias table. ONLY a fallback: probing with a LATER turn's task id
-        misses the alias table and the route answers active:false for a LIVE
-        swarm — the false-settle
-        that froze panels into Unconfirmed with every agent 无结果. */
-  return (round && round._swarmKey) || (conv && conv.id)
-      || (msg && msg._taskId) || null;
-}
-
-function _applyBackendSwarmAgents(round, backendAgents, beforeProbeFingerprint) {
-  /* Apply the /api/v4/swarm/status per-agent rows onto the panel roster.
-     Shared by the settle path (_settleStuckSwarmRound) and the resurrect
-     path (reconciler active===true): the backend vocabulary maps
-     'completed'→'done' and carries the failure reason, so a panel that
-     re-attaches to a LIVE swarm shows real per-agent progress instead of
-     frozen spawn-time stubs. Agents the panel never heard of (a spawn_more
-     wave launched while this tab was detached) are grafted on. Returns the
-     Set of roster ids that had a backend row (matched + grafted), so the
-     settle path can tell "no authoritative row" apart from "backend row". */
-  backendAgents = swarmStatusAgents(round, backendAgents || []);
-  round._swarmAgents = mergeSwarmAgentCards(round, _recoverSwarmAgents(round, []));
-  // A pending/running response sampled before a push cannot undo that newer
-  // admission transition. Terminal evidence still wins. The baseline exists
-  // only for this bounded probe, never as another agent-state registry.
-  if (beforeProbeFingerprint !== undefined
-      && beforeProbeFingerprint !== swarmStatusFingerprint(round._swarmAgents)) {
-    backendAgents = backendAgents.filter(agent => ['completed', 'done', 'failed',
-      'error', 'aborted', 'cancelled', 'canceled', 'stalled'].includes(agent.status));
-  }
-  const byId = {};
-  for (const ba of (backendAgents || [])) {
-    const id = ba && (ba.id || ba.agentId);
-    if (id) byId[id] = ba;
-  }
-  if (!Array.isArray(round._swarmAgents)) round._swarmAgents = [];
-  const answered = new Set();
-  for (const a of round._swarmAgents) {
-    const ba = a && a.id ? byId[a.id] : null;
-    if (!ba) continue;
-    answered.add(a.id);
-    /* Shared merge below owns all status precedence, including cancellation
-       and stale pending replies; never mutate the base verdict before merging. */
-    /* Error transparency: the backend status carries the failure reason
-       (in-memory get_status AND the durable persisted row) — show WHY, not
-       just THAT. */
-    if (ba.error) {
-      a.failure = ba.error;
-      a.error = swarmFailureReason(ba.error);
-      if (!a.preview) a.preview = a.error;
-    }
-    if (ba.role && !a.role) a.role = ba.role;
-    if (ba.objective && !a.objective) a.objective = ba.objective;
-    Object.assign(a, mergeSwarmAgent(a, ba));
-  }
-  /* Graft agents the panel never heard of (spawn_more while detached). */
-  for (const ba of (backendAgents || [])) {
-    const id = ba && (ba.id || ba.agentId);
-    if (!id || answered.has(id)) continue;
-    if (round._swarmAgents.some(a => a && a.id === id)) continue;
-    const ns = ba.status === "completed" ? "done" : (ba.status || "pending");
-    round._swarmAgents.push({
-      ...normalizeSwarmAgent(ba),
-      id,
-      role: ba.role || "general",
-      objective: ba.objective || "",
-      status: ns,
-      phase: ns === "done" ? "done" : ns === "failed" ? "error" : ns,
-      preview: ba.preview || swarmFailureReason(ba.error),
-      error: swarmFailureReason(ba.error),
-      failure: ba.error,
-      tools: ba.tools || [],
-    });
-    answered.add(id);
-  }
-  return answered;
-}
-
-function _settleStuckSwarmRound(round, backendAgents) {
-  /* Apply backend truth; preserve missing per-agent outcomes as unknown. */
-  round._swarmActive = false;
-  round._asyncRunning = false;
-  if (round.status !== "done") round.status = "done";
-  if (!round._swarmEndTime) {
-    round._swarmEndTime = Date.now();
-    if (round._swarmStartTime) {
-      round._elapsed = ((round._swarmEndTime - round._swarmStartTime) / 1000).toFixed(1) + "s";
-    }
-  }
-  const answered = _applyBackendSwarmAgents(round, backendAgents);
-  for (const a of (round._swarmAgents || [])) {
-    if (a && a.id && answered.has(a.id)) continue;
-    if (a.status === "running" || a.status === "thinking"
-        || a.status === "pending" || !a.status) {
-      /* The swarm ended, but this agent's outcome is not known. */
-      a.status = "unknown";
-      a.phase = "unknown";
-    }
-  }
-}
-
-const _SW_RECONCILE_INTERVAL_MS = SWARM_RECONCILIATION_POLICY.intervalMs;
-const _SW_RECONCILE_FAST_MS = SWARM_RECONCILIATION_POLICY.fastMs;
-const _swFastProbeAtByRoundKey = new Map();
-
-function _swarmPresentationRoundKey(round, index) {
-  /* Provider call ids and model rounds repeat after continue/regenerate.
-     Recovery owns one scoped launch, never an array position or bare call id.
-     A changed roster/run invalidates an in-flight response; fresh discovery
-     will probe that new owner instead of grafting the old reply onto it. */
-  const callId = String(round?.toolCallId || round?.id || '');
-  return JSON.stringify([
-    String(round?.attemptId || ''), String(round?.taskId || ''),
-    swarmRoundRunId(round || {}), callId,
-    round?.llmRound ?? null, round?.roundNum ?? null,
-    swarmRoundAgentIds(round || {}).slice().sort(),
-    callId ? null : round?._swarmStartTime ?? null,
-    callId ? null : index ?? null,
-  ]);
-}
-
-function _swScheduleUnconfirmedProbe(round) {
-  /* First-truth fast path: rendering an Unconfirmed pill advances the shared
-     demand scheduler instead of creating a second, untracked timer class. */
-  const now = Date.now();
-  const key = _swarmPresentationRoundKey(round);
-  const previous = _swFastProbeAtByRoundKey.get(key) || 0;
-  if (now - previous < 15000) return;
-  _swFastProbeAtByRoundKey.set(key, now);
-  if (_swFastProbeAtByRoundKey.size > 256) {
-    for (const [candidate, timestamp] of _swFastProbeAtByRoundKey) {
-      if (now - timestamp > 60000) _swFastProbeAtByRoundKey.delete(candidate);
-    }
-  }
-  _swDemandReconciliation(_SW_RECONCILE_FAST_MS);
-}
-
-const _swReconcileStateByRound = new Map();
-
-function _swReconcileStateKey(convId, turnId, round, index) {
-  return JSON.stringify([convId, turnId, _swarmPresentationRoundKey(round, index)]);
-}
-
-function _swReconcileStateFor(key) {
-  const now = Date.now();
-  let state = _swReconcileStateByRound.get(key);
-  if (!state) {
-    state = {
-      checked: false,
-      unknowns: 0,
-      unchangedActivePolls: 0,
-      activeFingerprint: '',
-      nextProbeAt: 0,
-      at: now,
-    };
-    _swReconcileStateByRound.set(key, state);
-  } else {
-    state.at = now;
-  }
-  /* Mirror _swFastProbeAtByRoundKey's self-pruning so per-round reconcile
-     state cannot grow unbounded once a round settles and stops being swept. */
-  if (_swReconcileStateByRound.size > 256) {
-    for (const [candidate, candidateState] of _swReconcileStateByRound) {
-      if (now - candidateState.at > 60000) {
-        _swReconcileStateByRound.delete(candidate);
-      }
-    }
-  }
-  return state;
-}
-
-function _swFindPresentationRound(projection, identity) {
-  const rounds = Array.isArray(projection?.toolRounds)
-    ? projection.toolRounds : [];
-  const matches = rounds.filter((round, index) =>
-    _swarmPresentationRoundKey(round, index) === identity);
-  /* Absent or ambiguous identity is not permission to mutate a nearby launch. */
-  return matches.length === 1 && swarmRoundNeedsRecovery(matches[0])
-    ? matches[0] : null;
-}
-
-function _swUpdateReconciledRound(entry, updateRound) {
-  const owner = runtimeScope.ConversationSwarmPresentation;
-  return owner?.update?.(entry.conv, entry.turnId, (projection) => {
-    const round = _swFindPresentationRound(
-      projection, entry.roundIdentity,
-    );
-    if (!round) return false;
-    if ((!Array.isArray(round._swarmAgents) || round._swarmAgents.length === 0)
-        && typeof _recoverSwarmAgents === 'function') {
-      const recovered = _recoverSwarmAgents(round, projection.toolRounds || []);
-      if (recovered.length) round._swarmAgents = recovered;
-    }
-    updateRound(round);
-    return true;
-  });
-}
-
-/* The owner's live activity feed lists this run with an unfinished roster
-   agent. A status probe that answers unknown cannot outvote that evidence. */
-function _swLiveActivityHoldsRun(taskId, runId, agentIds) {
-  const swarms = runtimeScope.backgroundActivitySwarms?.() || [];
-  return swarms.some((frame) => {
-    const frameRun = String(frame?.swarm_id || frame?.swarm_run_id || '');
-    if (runId ? frameRun !== runId : frame?.swarm_key !== taskId) return false;
-    return (frame.agents || []).some((agent) => agent
-      && (!agentIds.size || agentIds.has(String(agent.id)))
-      && ['pending', 'running', 'retrying', 'thinking', 'waiting', 'queued']
-        .includes(agent.status));
-  });
-}
-
-async function _reconcileStuckSwarmPanelsOnce() {
-  if (typeof Api === "undefined" || !Api.swarm || !Api.swarm.status) return null;
-  if (typeof conversations === "undefined" || !Array.isArray(conversations)) return null;
-  const owner = runtimeScope.ConversationSwarmPresentation;
-  if (!owner?.candidates || !owner?.update) return null;
-  let nextDelayMs = null;
-  const requestFollowup = (delayMs = _SW_RECONCILE_INTERVAL_MS) => {
-    const boundedDelay = Math.max(0, Number(delayMs) || 0);
-    nextDelayMs = nextDelayMs == null
-      ? boundedDelay : Math.min(nextDelayMs, boundedDelay);
-  };
-  /* Discover immutable Turn identities; probe each backend task once. */
-  const probes = new Map();
-  for (const conv of conversations) {
-    if (!conv?.id) continue;
-    for (const turn of owner.candidates(conv)) {
-      const projection = turn?.projection || {};
-      const rounds = Array.isArray(projection.toolRounds)
-        ? projection.toolRounds : [];
-      const messageView = {
-        ...projection, role: 'assistant', _turnId: turn.turnId,
-      };
-      rounds.forEach((round, roundIndex) => {
-        if (!round || !swarmRoundNeedsRecovery(round)) return;
-        const stateKey = _swReconcileStateKey(
-          conv.id, turn.turnId, round, roundIndex,
-        );
-        const reconcileState = _swReconcileStateFor(stateKey);
-        if (reconcileState.checked) return;
-        const now = Date.now();
-        if (now < Number(reconcileState.nextProbeAt || 0)) {
-          requestFollowup(reconcileState.nextProbeAt - now);
-          return;
-        }
-        /* Parent liveness does not prove child telemetry arrived. The same
-           bounded, monotonic recovery merge heals missed pushes on live Turns. */
-        const agents = mergeSwarmAgentCards(round, _recoverSwarmAgents(round, rounds));
-        if (!(round._swarmActive || round._asyncRunning)) {
-          const settledSnapshot = Boolean(
-            round._swarmSnapshot?.settled,
-          );
-          const unresolved = agents.some((agent) => !agent || !agent.status
-            || ['pending', 'running', 'thinking', 'unknown', 'stalled',
-              'waiting', 'queued'].includes(agent.status));
-          if (settledSnapshot || !agents.length || !unresolved) return;
-        }
-        const taskId = _swarmRoundTaskId(messageView, conv, round);
-        if (!taskId) return;
-        const entry = {
-          conv,
-          turnId: turn.turnId,
-          roundIdentity: _swarmPresentationRoundKey(round, roundIndex),
-          roundIndex,
-          roundNum: round.roundNum,
-          startedAt: Number(round._swarmStartTime || 0),
-          stateKey,
-          agentFingerprint: swarmStatusFingerprint(agents),
-        };
-        /* One probe per run: the conversation's later wave never answers for
-           this launch, and an ended run's roster is answered from its durable
-           run results. A launch without run evidence keeps the session probe. */
-        const runId = swarmRoundExplicitRunId(round);
-        const probeKey = JSON.stringify([taskId, runId]);
-        if (!probes.has(probeKey)) {
-          probes.set(probeKey, { taskId, runId, agentIds: new Set(), entries: [] });
-        }
-        const probe = probes.get(probeKey);
-        for (const agentId of swarmRoundAgentIds(round)) probe.agentIds.add(agentId);
-        probe.entries.push(entry);
-      });
-    }
-  }
-  for (const { taskId, runId, agentIds, entries } of probes.values()) {
-    let status;
-    try {
-      status = await Api.swarm.status(taskId,
-        runId ? { run: runId, agents: [...agentIds] } : undefined);
-    } catch (error) {
-      console.warn('[Swarm] reconcile probe failed task=' +
-        String(taskId).slice(0, 8) + ': ' + (error?.message || error));
-      requestFollowup();
-      continue;
-    }
-    if (!status) {
-      requestFollowup();
-      continue;
-    }
-    if (status.awaitingContinue === true && status.known === true) {
-      for (const entry of entries) {
-        _swUpdateReconciledRound(entry, (round) => {
-          _applyBackendSwarmAgents(round, status.agents, entry.agentFingerprint);
-          round._swarmActive = false;
-          round._asyncRunning = false;
-        });
-      }
-      continue;
-    }
-    if (status.active === false && status.known !== false) {
-      for (const entry of entries) {
-        console.warn('[Swarm] backend reports task=' +
-          String(taskId).slice(0, 8) + ' inactive; settling round ' +
-          String(entry.roundNum || ''));
-        _swUpdateReconciledRound(entry, (round) => {
-          _settleStuckSwarmRound(round, status.agents);
-        });
-        _swReconcileStateFor(entry.stateKey).checked = true;
-      }
-      continue;
-    }
-    if (status.active !== true && _swLiveActivityHoldsRun(taskId, runId, agentIds)) {
-      requestFollowup();
-      continue;
-    }
-    if (status.active !== true) {
-      const now = Date.now();
-      for (const entry of entries) {
-        const reconcileState = _swReconcileStateFor(entry.stateKey);
-        reconcileState.unchangedActivePolls = 0;
-        reconcileState.activeFingerprint = '';
-        reconcileState.nextProbeAt = 0;
-        reconcileState.unknowns += 1;
-        const age = entry.startedAt ? now - entry.startedAt : Infinity;
-        if (reconcileState.unknowns < 3 || age <= 60000) {
-          requestFollowup();
-          continue;
-        }
-        const terminalAgents = (status.agents || []).filter((agent) => agent
-          && ['completed', 'failed', 'done', 'cancelled', 'aborted']
-            .includes(agent.status));
-        _swUpdateReconciledRound(entry, (round) => {
-          _settleStuckSwarmRound(round, terminalAgents);
-        });
-        reconcileState.checked = true;
-      }
-      continue;
-    }
-    const now = Date.now();
-    for (const entry of entries) {
-      const reconcileState = _swReconcileStateFor(entry.stateKey);
-      reconcileState.unknowns = 0;
-      const fingerprint = swarmStatusFingerprint(status.agents || []);
-      if (fingerprint === reconcileState.activeFingerprint) {
-        reconcileState.unchangedActivePolls += 1;
-      } else {
-        reconcileState.activeFingerprint = fingerprint;
-        reconcileState.unchangedActivePolls = 0;
-      }
-      /* A detached live swarm has no SSE owner, so retain status recovery but
-         back off when successive probes report the same facts. The scheduler
-         sleeps directly to the earliest due probe; 20→40→80→120s bounds both
-         browser wakeups, request noise, and terminal-detection delay. */
-      const backoffMs = Math.min(
-        120000,
-        _SW_RECONCILE_INTERVAL_MS
-          * (2 ** Math.min(reconcileState.unchangedActivePolls, 3)),
-      );
-      reconcileState.nextProbeAt = now + backoffMs;
-      requestFollowup(backoffMs);
-      _swUpdateReconciledRound(entry, (round) => {
-        round._swActiveConfirmedAt = now;
-        round._swarmActive = true;
-        if (!round._swarmStartTime && status.created_at) {
-          const createdMs = Number(status.created_at) * 1000;
-          if (Number.isFinite(createdMs) && createdMs > 1e12
-              && createdMs <= now) round._swarmStartTime = createdMs;
-        }
-        _applyBackendSwarmAgents(round, status.agents, entry.agentFingerprint);
-      });
-      if (status.error) {
-        console.warn('[Swarm] reconcile status error task=' +
-          String(taskId).slice(0, 8) + ': ' + status.error);
-      }
-    }
-  }
-  return nextDelayMs;
-}
-
-function _swReconcileDocumentHidden() {
-  return typeof document !== 'undefined'
-    && (document.hidden === true || document.visibilityState === 'hidden'
-      || runtimeScope.nativeVisibility?.isHidden() === true);
-}
-
-function _swResumeTimerTicker() {
-  if (typeof document !== 'undefined'
-      && typeof document.querySelector === 'function'
-      && document.querySelector('.sw-panel [data-sw-start]')) {
-    _swEnsureTicker();
-  }
-}
-
-function _swSubscribeReconcileVisibility(listener) {
-  if (typeof document === 'undefined'
-      || typeof document.addEventListener !== 'function') return () => {};
-  document.addEventListener('visibilitychange', listener);
-  return () => document.removeEventListener('visibilitychange', listener);
-}
-
-const _swReconciliationScheduler = createSwarmReconciliationScheduler({
-  schedule: {
-    now: Date.now,
-    setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
-    clearTimeout: (handle) => globalThis.clearTimeout(handle),
-  },
-  visibility: {
-    isHidden: _swReconcileDocumentHidden,
-    subscribe: _swSubscribeReconcileVisibility,
-  },
-  reconcile: _reconcileStuckSwarmPanelsOnce,
-  onHidden: _swStopTimerTicker,
-  onVisible: _swResumeTimerTicker,
-  onError: (error) => console.warn('[Swarm] reconcile cycle failed: ' +
-    (error?.message || error)),
-});
-
-function _swDemandReconciliation(delayMs = _SW_RECONCILE_INTERVAL_MS) {
-  if (typeof window === 'undefined') return;
-  _swReconciliationScheduler.demand(delayMs);
-}
-
-/* Update elapsed nodes in place without defeating the render fingerprint. */
-function _tickSwarmTimers() {
-  const els = document.querySelectorAll('.sw-panel [data-sw-start]');
-  if (!els.length) {
-    /* A future live render re-arms, so an empty tick stops immediately. */
-    _swStopTimerTicker();
-    return;
-  }
-  const now = Date.now();
-  for (const el of els) {
-    const start = +el.getAttribute('data-sw-start');
-    if (!start) continue;
-    /* Freeze zombie elapsed text at the same offline-staleness boundary. */
-    if (now - start > _SW_STALE_MS) continue;
-    const txt = _swElapsedText(Math.floor((now - start) / 1000));
-    if (el.textContent !== txt) el.textContent = txt;
-  }
-}
-/* Lazy 1Hz ticker: armed only when rendering a live elapsed-time node and
-   stopped on its first empty DOM tick. */
-function _swStopTimerTicker() {
-  if (runtimeScope._swTimerTicker != null
-      && typeof clearInterval === 'function') {
-    clearInterval(runtimeScope._swTimerTicker);
-  }
-  runtimeScope._swTimerTicker = null;
-}
-function _swEnsureTicker() {
-  if (typeof window !== 'undefined' && !_swReconcileDocumentHidden()
-      && runtimeScope._swTimerTicker == null
-      && typeof setInterval === 'function') {
-    runtimeScope._swTimerTicker = setInterval(_tickSwarmTimers, 1000);
-  }
-}
 /* ===== migrated source: execution-interactions.js ===== */
 /* Responsibility: lightweight coding-task interaction presenters.
    Entries: write approvals, subprocess stdin, and apply-code confirmation.
@@ -22046,17 +17470,22 @@ async function submitStdinEof(stdinId) {
 let _applyPendingCode = "";
 
 function openApplyModal(btn) {
-  if (!projectState.active) {
+  if (!projectState?.active) {
     debugLog("No project set — cannot apply code", "warn");
     return;
   }
-  var pre = btn.closest("pre");
+  var pre = btn && typeof btn.closest === "function" ? btn.closest("pre") : null;
+  if (!pre) return;
   var code = pre.querySelector("code");
   if (!code) return;
-  _applyPendingCode = code.textContent;
+  _applyPendingCode = code.textContent || "";
 
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._ensureApplyCodeDialog === "function") {
+    runtimeScope._ensureApplyCodeDialog(closeApplyModal);
+  }
   var detectedPath = _detectFilePath(pre, code);
-  document.getElementById("applyFilePath").value = detectedPath || "";
+  var pathInput = document.getElementById("applyFilePath");
+  if (pathInput) pathInput.value = detectedPath || "";
 
   var lines = _applyPendingCode.split("\n");
   var preview =
@@ -22067,27 +17496,43 @@ function openApplyModal(btn) {
         " more lines) …\n" +
         lines.slice(-10).join("\n")
       : _applyPendingCode;
-  document.getElementById("applyPreview").innerHTML =
-    '<div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px">' +
-    lines.length +
-    " lines · " +
-    _applyPendingCode.length.toLocaleString() +
-    " chars</div>" +
-    '<pre style="max-height:300px;overflow:auto;font-size:12px;padding:8px;background:var(--bg-primary);border-radius:6px;margin:0"><code>' +
-    escapeHtml(preview) +
-    "</code></pre>";
+  var previewEl = document.getElementById("applyPreview");
+  if (previewEl) {
+    previewEl.innerHTML =
+      '<div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px">' +
+      lines.length +
+      " lines · " +
+      _applyPendingCode.length.toLocaleString() +
+      " chars</div>" +
+      '<pre style="max-height:300px;overflow:auto;font-size:12px;padding:8px;background:var(--bg-primary);border-radius:6px;margin:0"><code>' +
+      escapeHtml(preview) +
+      "</code></pre>";
+  }
 
-  document.getElementById("applyStatus").innerHTML = "";
-  document.getElementById("applyConfirmBtn").disabled = false;
-  document.getElementById("applyConfirmBtn").textContent = "Write File";
-  document.getElementById("applyModal").classList.add("open");
+  var statusEl = document.getElementById("applyStatus");
+  if (statusEl) statusEl.innerHTML = "";
+  var confirmBtn = document.getElementById("applyConfirmBtn");
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = typeof t === "function" ? t("applyCode.writeBtn") : "Write File";
+  }
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._openApplyCodeDialog === "function") {
+    runtimeScope._openApplyCodeDialog(closeApplyModal);
+  } else {
+    var modalEl = document.getElementById("applyModal");
+    if (modalEl) modalEl.classList.add("open");
+  }
   setTimeout(function () {
-    document.getElementById("applyFilePath").focus();
+    document.getElementById("applyFilePath")?.focus();
   }, 100);
 }
 
 function closeApplyModal() {
-  document.getElementById("applyModal").classList.remove("open");
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._closeApplyCodeDialog === "function") {
+    runtimeScope._closeApplyCodeDialog();
+  } else {
+    document.getElementById("applyModal")?.classList.remove("open");
+  }
   _applyPendingCode = "";
 }
 
@@ -22117,31 +17562,40 @@ function _detectFilePath(preEl, codeEl) {
 }
 
 async function confirmApplyCode() {
-  var path = document.getElementById("applyFilePath").value.trim();
+  var pathEl = document.getElementById("applyFilePath");
+  var statusEl = document.getElementById("applyStatus");
+  var path = (pathEl && pathEl.value ? pathEl.value : "").trim();
   if (!path) {
-    document.getElementById("applyStatus").innerHTML =
-      '<div style="color:var(--error-text);font-size:12px;margin-top:8px">Please enter a file path</div>';
+    if (statusEl) {
+      var reqMsg = typeof t === "function" ? t("applyCode.pathRequired") : "Please enter a file path";
+      statusEl.innerHTML =
+        '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' + escapeHtml(reqMsg) + '</div>';
+    }
     return;
   }
   if (!_applyPendingCode) return;
 
   var btn = document.getElementById("applyConfirmBtn");
-  btn.disabled = true;
-  btn.textContent = "Writing…";
-  document.getElementById("applyStatus").innerHTML = "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = typeof t === "function" ? t("applyCode.writing") : "Writing…";
+  }
+  if (statusEl) statusEl.innerHTML = "";
 
   try {
     var data = await Api.project.write(path, _applyPendingCode);
     if (data && data.ok) {
       var action = data.created ? "Created" : "Updated";
-      document.getElementById("applyStatus").innerHTML =
-        '<div style="color:#34d399;font-size:12px;margin-top:8px">' +
-        action +
-        ": " +
-        escapeHtml(data.path) +
-        " (" +
-        data.lines +
-        " lines)</div>";
+      if (statusEl) {
+        statusEl.innerHTML =
+          '<div style="color:#34d399;font-size:12px;margin-top:8px">' +
+          action +
+          ": " +
+          escapeHtml(data.path) +
+          " (" +
+          data.lines +
+          " lines)</div>";
+      }
       debugLog(
         "Applied code to " +
           data.path +
@@ -22156,41 +17610,68 @@ async function confirmApplyCode() {
         closeApplyModal();
       }, 1200);
     } else {
-      throw new Error(data.error || "Write failed");
+      throw new Error((data && data.error) || "Write failed");
     }
   } catch (e) {
-    document.getElementById("applyStatus").innerHTML =
-      '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' +
-      escapeHtml(e.message) +
-      "</div>";
-    btn.disabled = false;
-    btn.textContent = "Write File";
+    if (statusEl) {
+      statusEl.innerHTML =
+        '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' +
+        escapeHtml(e.message) +
+        "</div>";
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = typeof t === "function" ? t("applyCode.writeBtn") : "Write File";
+    }
   }
 }
-// Install the generated typed endpoint catalogue only after the retained Api
-// facade has created its stable `orchestrations` placeholder. The lightweight
-// saved-Flow catalogue remains available without loading Studio or Task Mode.
-installOrchestrationApiClient(Api);
-const _orchestrationFlowCatalog = createOrchestrationFlowCatalog({
-  api: resolveOrchestrationApiClient,
-  onError: (error) => {
-    console.warn('[Flow catalog] list failed:', error?.message ?? error);
-  },
-  onChange: (items) => {
-    if (typeof _reconcileActiveFlowCatalog === 'function') {
-      _reconcileActiveFlowCatalog(items);
+// Lazy saved-Flow catalogue facade: instantiates the real catalog only when
+// the Flow menu opens or Studio refreshes flows.
+let _orchestrationFlowCatalogImpl = null;
+function _ensureOrchestrationFlowCatalogImpl() {
+  if (_orchestrationFlowCatalogImpl) return Promise.resolve(_orchestrationFlowCatalogImpl);
+  return _ensureOrchestrationFlowPicker().then((bundle) => {
+    if (!_orchestrationFlowCatalogImpl) {
+      _orchestrationFlowCatalogImpl = bundle.createOrchestrationFlowCatalog({
+        api: bundle.resolveOrchestrationApiClient,
+        onError: (error) => {
+          console.warn('[Flow catalog] list failed:', error?.message ?? error);
+        },
+        onChange: (items) => {
+          if (typeof _reconcileActiveFlowCatalog === 'function') {
+            _reconcileActiveFlowCatalog(items);
+          }
+          if (typeof _syncActiveFlowLabel === 'function') _syncActiveFlowLabel();
+        },
+        onObserverError: (error) => {
+          console.error('[Flow catalog] change observer failed:', error);
+        },
+      });
     }
-    if (typeof _syncActiveFlowLabel === 'function') _syncActiveFlowLabel();
-  },
-  onObserverError: (error) => {
-    console.error('[Flow catalog] change observer failed:', error);
-  },
+    return _orchestrationFlowCatalogImpl;
+  });
+}
+const _orchestrationFlowCatalog = Object.freeze({
+  load: () => _ensureOrchestrationFlowCatalogImpl().then((c) => c.load()),
+  refresh: () => _ensureOrchestrationFlowCatalogImpl().then((c) => c.refresh()),
+  snapshot: () => (_orchestrationFlowCatalogImpl ? _orchestrationFlowCatalogImpl.snapshot() : []),
+  status: () => (_orchestrationFlowCatalogImpl
+    ? _orchestrationFlowCatalogImpl.status()
+    : Object.freeze({ state: 'idle', hasSnapshot: false, failure: null })),
+  invalidate: () => (_orchestrationFlowCatalogImpl ? _orchestrationFlowCatalogImpl.invalidate() : 0),
 });
 
 function _commitFeatureFlags(nextFlags) {
-  _featureFlags = nextFlags;
-  const badge = document.getElementById('optimizerBadge');
-  if (badge) badge.style.display = _featureFlags.optimizer_enabled === false ? 'none' : 'inline-flex';
+  if (_featureFlags && typeof _featureFlags === 'object'
+      && nextFlags && typeof nextFlags === 'object'
+      && nextFlags !== _featureFlags) {
+    for (const k of Object.keys(_featureFlags)) {
+      if (!Object.prototype.hasOwnProperty.call(nextFlags, k)) delete _featureFlags[k];
+    }
+    Object.assign(_featureFlags, nextFlags);
+  } else {
+    _featureFlags = nextFlags;
+  }
   runtimeScope._applyDebugModeVisibility?.();
   runtimeScope._applyTradingVisibility?.();
   if (typeof renderConversationList === 'function') renderConversationList();
@@ -22223,6 +17704,7 @@ const runtimeActions = Object.freeze({
   _openImageFullscreen,
   _recoverOfflineConversations,
   _safeClipboardWrite,
+  _setSidebarMissionFilter,
   _swarmCopyAgentId,
   _swarmToggleClass,
   _timerInstructionToggle,
@@ -22273,6 +17755,7 @@ const runtimeActions = Object.freeze({
   toggleChatModeMenu,
   toggleCodeBlock,
   toggleConversationToolDisabled,
+  toggleDesktopControl,
   toggleHumanGuidance,
   toggleImageGenTool,
   toggleMobileSheet,
@@ -22337,12 +17820,37 @@ const ProjectPresentationShellState = Object.freeze({
   get conversations() { return conversations; },
   get projectState() { return projectState; },
   set projectState(value) {
-    if (value && typeof value === 'object') projectState = value;
+    if (value && typeof value === 'object') {
+      if (projectState && typeof projectState === 'object' && value !== projectState) {
+        for (const k of Object.keys(projectState)) {
+          if (!Object.prototype.hasOwnProperty.call(value, k)) delete projectState[k];
+        }
+        Object.assign(projectState, value);
+      } else {
+        projectState = value;
+      }
+    }
   },
   get sessionStorage() {
     try { return globalThis.sessionStorage || null; }
     catch (_error) { return null; }
   },
+});
+
+// Live toolbar/project snapshot port for the demand-loaded info-rail runtime.
+const InfoRailShellState = Object.freeze({
+  get searchMode() { return searchMode; },
+  get fetchEnabled() { return fetchEnabled; },
+  get codeExecEnabled() { return codeExecEnabled; },
+  get memoryEnabled() { return memoryEnabled; },
+  get imageGenEnabled() { return imageGenEnabled; },
+  get humanGuidanceEnabled() { return humanGuidanceEnabled; },
+  get autoTranslate() { return autoTranslate; },
+  get activeFlow() { return activeFlow; },
+  get autopilotEnabled() { return autopilotEnabled; },
+  get serverModel() { return serverModel; },
+  get config() { return config; },
+  get projectState() { return projectState; },
 });
 
 Object.assign(runtimeScope, {
@@ -22356,9 +17864,53 @@ Object.assign(runtimeScope, {
   IconDot,
   CompactionHistoryState,
   ImageGenerationComposerState,
+  InfoRailShellState,
   DebugShellState,
   ProjectPresentationShellState,
+  _flowDisplayName,
+  _getChatContainer,
+  _isThinkingCapable,
+  _routeThinkingDepth,
+  createFolder,
+  deleteFolder,
+  errorEnvelopeKindLabel,
+  getFolderById,
+  hydrateConversationRuntime,
+  initCurrentUserId,
+  isDrawerViewport,
+  isMobileViewport,
+  loadFolders,
+  promptNewBranch,
+  resolveBrowserLocalStorage,
+  setActiveFolderId,
+  setConversationFolder,
+  toggleSidebar,
+  updateFolder,
   _applyProjectData,
+  _buildSwarmPanelHTML,
+  _callTranslateAPI,
+  _isAlreadyInTarget,
+  _recoverSwarmAgents,
+  _registerCompositionCleanup: (fn) => retainedCompositionLifecycle.add(fn),
+  _resolveInjectionMediaUrl,
+  _riTaskIdForRound,
+  _SW_RECONCILE_FAST_MS,
+  _swDemandReconciliation,
+  _swarmPresentationRoundKey,
+  _tpInlineMd,
+  _uiTranslateTarget,
+  _wuScanSoon,
+  closeMobileSheet,
+  convAutoTranslate,
+  convFullIdById,
+  convTitleById,
+  getConvById,
+  getToolRoundsFromMsg,
+  isBranchModeActive,
+  loadLazyFeature,
+  openOrchestrationFromAgentMode,
+  refreshBackgroundConversationStatuses,
+  updateMobileSheet,
   _applyBrowserUI,
   _applyCodeExecUI,
   _applyFetchEnabledUI,
@@ -22379,9 +17931,20 @@ Object.assign(runtimeScope, {
   _modelBrand,
   _modelRoutingDropdownModels,
   _modelShortName,
+  _mirrorRailGeometry,
+  _providerDisplayName,
+  convIsBusy,
+  resolveTurnServingRoute,
+  presentTurnReasoningMapping,
+  presentTurnExecutionTiming,
+  readProjectState: () => projectState,
+  readMemoryEnabled: () => (typeof memoryEnabled !== 'undefined' && Boolean(memoryEnabled)),
+  cinemaDirectorController: _cinemaDirectorController,
   _orchestrationFlowCatalog,
   _paperModelPickerState,
   _populateModelDropdown,
+  selectModel,
+  selectModelRoute,
   _sortModelEntriesByDisplayName,
   _sortModelsByDisplayName,
   _sortedBrandKeys,
@@ -22403,15 +17966,25 @@ Object.assign(runtimeScope, {
   // call a compatibility endpoint of its own.
   _applyImageGenUI,
   _applyMemoryUI,
+  _buildConvItemHTML,
   _buildConvSettings,
-  _cacheBreakCulprits,
-  _cacheBreakReason,
-  _cacheBreakState,
+  _CONV_WINDOW_PAGE,
+  _CONV_WINDOW_PREFETCH_PX,
+  _conversationDisplayTitle,
+  _convStatusFlags,
   _costCtxByTurnId,
-  _CP_KEY_SVG,
   _CP_WARN_SVG,
+  _hasProjectComposerDraft,
+  _projectConversationNavigation,
+  _promptRenameFolder,
   _scheduleReflow,
+  _swapActiveConvItem,
   _waitForImageProcessing,
+  areFoldersLoaded,
+  getFolders,
+  mergeConversationCatalogRows,
+  openCoordinatorTaskHistory,
+  openProjectCoordinationWorkspace,
   brandLogoImgAttrs,
   calcCostCny,
   captureActiveConversationSettings,
@@ -22450,7 +18023,6 @@ Object.assign(runtimeScope, {
   TRANSLATION_CLAIMS,
   reconcileConversationCatalogMetadata,
   refreshInputSendHint,
-  resolveOrchestrationApiClient,
   renderConversationList,
   renderImagePreviews,
   renderMarkdown,
@@ -22500,7 +18072,16 @@ Object.defineProperties(runtimeScope, {
     enumerable: false,
     get: () => _featureFlags,
     set: (value) => {
-      if (value && typeof value === 'object') _featureFlags = value;
+      if (value && typeof value === 'object') {
+        if (_featureFlags && typeof _featureFlags === 'object' && value !== _featureFlags) {
+          for (const k of Object.keys(_featureFlags)) {
+            if (!Object.prototype.hasOwnProperty.call(value, k)) delete _featureFlags[k];
+          }
+          Object.assign(_featureFlags, value);
+        } else {
+          _featureFlags = value;
+        }
+      }
     },
   },
   _hiddenIgModels: {
@@ -22524,12 +18105,26 @@ Object.defineProperties(runtimeScope, {
     get: () => _registeredModels,
     set: (value) => { if (Array.isArray(value)) _registeredModels = value; },
   },
+  serverModel: {
+    configurable: false,
+    enumerable: false,
+    get: () => serverModel,
+  },
   projectState: {
     configurable: false,
     enumerable: false,
     get: () => projectState,
     set: (value) => {
-      if (value && typeof value === 'object') projectState = value;
+      if (value && typeof value === 'object') {
+        if (projectState && typeof projectState === 'object' && value !== projectState) {
+          for (const k of Object.keys(projectState)) {
+            if (!Object.prototype.hasOwnProperty.call(value, k)) delete projectState[k];
+          }
+          Object.assign(projectState, value);
+        } else {
+          projectState = value;
+        }
+      }
     },
   },
 });
@@ -22561,9 +18156,9 @@ export function setRuntimeService(name, value) {
  * member once here, after all sections have evaluated; browser/node
  * built-ins win (`in` skip). setRuntimeService() re-publishes so late
  * feature-owner registrations keep the invariant. Section-based jsdom
- * tests are structurally blind to this seam (tests/_runtime_sections.py
+ * tests are structurally blind to this seam (packages/tofu-server/tests
  * rebinds runtimeScope to window in the test view) — the honest check is
- * the real-bundle suite: tests/frontend/test_frontend_runtime_scope_global_bridge.py. */
+ * the real-bundle suite: frontend/src. */
 const _globalPublishTarget = /** @type {Record<string, unknown>} */ (globalThis);
 /* Mutable state used by retained classic-script probes/tests must stay live
  * across the ESM boundary.  Publishing a getter's current value would leave

@@ -71,8 +71,11 @@ fn decompress_overlay_delta(payload: &[u8]) -> io::Result<Vec<u8>> {
     if payload.len() <= COMPRESSED_DELTA_HEADER_BYTES {
         return Err(invalid_data("compressed entity overlay delta is truncated"));
     }
-    let logical_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-    if logical_len < 4 || logical_len > crate::transaction::MAX_INLINE_BYTES {
+    let len_bytes: [u8; 4] = payload[4..8]
+        .try_into()
+        .map_err(|_| invalid_data("compressed entity overlay delta length truncated"))?;
+    let logical_len = u32::from_le_bytes(len_bytes) as usize;
+    if !(4..=crate::transaction::MAX_INLINE_BYTES).contains(&logical_len) {
         return Err(invalid_data(
             "compressed entity overlay delta logical length is outside its bound",
         ));
@@ -94,7 +97,10 @@ fn decompress_overlay_delta(payload: &[u8]) -> io::Result<Vec<u8>> {
             "compressed entity overlay delta decompressed length mismatch",
         ));
     }
-    if u32::from_le_bytes(decompressed[0..4].try_into().unwrap()) == COMPRESSED_DELTA_SENTINEL {
+    let magic_bytes: [u8; 4] = decompressed[0..4]
+        .try_into()
+        .map_err(|_| invalid_data("decompressed entity overlay delta header truncated"))?;
+    if u32::from_le_bytes(magic_bytes) == COMPRESSED_DELTA_SENTINEL {
         return Err(invalid_data(
             "compressed entity overlay delta cannot nest compression headers",
         ));
@@ -111,6 +117,13 @@ pub(crate) fn encode_overlay_delta(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) 
             .iter()
             .map(|(key, value)| 8 + key.len() + value.as_ref().map_or(0, Vec::len))
             .sum::<usize>();
+    finish_overlay_delta(raw_overlay_delta(writes, total_bytes))
+}
+
+pub(crate) fn raw_overlay_delta(
+    writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    total_bytes: usize,
+) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(total_bytes);
     encoded.extend_from_slice(&(writes.len() as u32).to_le_bytes());
     for (key, value) in writes {
@@ -124,7 +137,60 @@ pub(crate) fn encode_overlay_delta(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) 
             None => encoded.extend_from_slice(&u32::MAX.to_le_bytes()),
         }
     }
-    compress_overlay_delta(&encoded).unwrap_or(encoded)
+    debug_assert_eq!(encoded.len(), total_bytes);
+    encoded
+}
+
+pub(crate) fn finish_overlay_delta(raw: Vec<u8>) -> Vec<u8> {
+    compress_overlay_delta(&raw).unwrap_or(raw)
+}
+
+/// Prove that even the compressed delta is too large. False means that
+/// we must run the ordinary encoder. This relies on dictionary-free Zstd
+/// (RFC 8878 sections 3.1.1 and 4.2), as used by DELTA_COMPRESSOR.
+///
+/// Every match has length >= 3. If both adjacent byte pairs are new, the
+/// middle byte must be a literal, even with overlapping match copies.
+/// Collect distinct required literals in input order. A group of n distinct
+/// Huffman symbols costs >= n log2(n) bits by the prefix-code inequality.
+/// Raw blocks cost more and RLE can only supply one distinct symbol.
+///
+/// Splitting that group across two codebooks can save at most n bits
+/// (one bit per symbol could select the codebook). Each boundary splits
+/// at most one group and has a three-byte header, so a group no larger
+/// than the header in bits preserves the bound across arbitrary blocks.
+pub(crate) fn compressed_delta_exceeds(raw: &[u8], limit: usize) -> bool {
+    const BLOCK_HEADER_BYTES: usize = 3;
+    const GROUP: usize = BLOCK_HEADER_BYTES * u8::BITS as usize;
+    const GROUP_BYTES: usize = GROUP * GROUP.ilog2() as usize / u8::BITS as usize;
+    let mut needed = limit / GROUP_BYTES + 1;
+    if raw.len() / GROUP < needed {
+        return false;
+    }
+    let mut seen = vec![0u8; usize::from(u16::MAX) + 1];
+    let mut previous_new = 0u8;
+    let mut symbols = 0u64;
+    let mut count = 0usize;
+    for pair in raw.windows(2) {
+        let index = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+        let fresh = 1 - std::mem::replace(&mut seen[index], 1);
+        let literal = previous_new & fresh;
+        previous_new = fresh;
+        // Bit collisions only discard evidence. Keep the per-byte work
+        // branchless except for completing a group.
+        let mask = 1u64.wrapping_shl(u32::from(pair[0]));
+        count += usize::from(literal & u8::from(symbols & mask == 0));
+        symbols |= mask * u64::from(literal);
+        if count == GROUP {
+            needed -= 1;
+            if needed == 0 {
+                return true;
+            }
+            count = 0;
+            symbols = 0;
+        }
+    }
+    false
 }
 
 pub(crate) fn visit_overlay_delta(
@@ -134,7 +200,10 @@ pub(crate) fn visit_overlay_delta(
     if payload.len() < 4 {
         return Err(invalid_data("entity overlay delta header is truncated"));
     }
-    if u32::from_le_bytes(payload[0..4].try_into().unwrap()) == COMPRESSED_DELTA_SENTINEL {
+    let header_bytes: [u8; 4] = payload[0..4]
+        .try_into()
+        .map_err(|_| invalid_data("entity overlay delta header is truncated"))?;
+    if u32::from_le_bytes(header_bytes) == COMPRESSED_DELTA_SENTINEL {
         let decompressed = decompress_overlay_delta(payload)?;
         return visit_raw_overlay_delta(&decompressed, visit);
     }
@@ -148,7 +217,10 @@ fn visit_raw_overlay_delta(
     if payload.len() < 4 {
         return Err(invalid_data("entity overlay delta header is truncated"));
     }
-    let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let count_bytes: [u8; 4] = payload[0..4]
+        .try_into()
+        .map_err(|_| invalid_data("entity overlay delta header is truncated"))?;
+    let count = u32::from_le_bytes(count_bytes) as usize;
     // Every row needs key-length and value-length words before any bytes.
     // Reject impossible counts from the actual payload before iterating.
     if count > (payload.len() - 4) / 8 {
@@ -193,11 +265,13 @@ pub(crate) fn decode_overlay_delta(
 }
 
 fn read_u32(payload: &[u8], offset: &mut usize) -> io::Result<u32> {
-    let bytes = payload
+    let bytes: [u8; 4] = payload
         .get(*offset..*offset + 4)
-        .ok_or_else(|| invalid_data("entity overlay delta is truncated"))?;
+        .ok_or_else(|| invalid_data("entity overlay delta is truncated"))?
+        .try_into()
+        .map_err(|_| invalid_data("entity overlay delta is truncated"))?;
     *offset += 4;
-    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+    Ok(u32::from_le_bytes(bytes))
 }
 
 fn take<'a>(payload: &'a [u8], offset: &mut usize, len: usize) -> io::Result<&'a [u8]> {
@@ -364,7 +438,9 @@ impl<'a> OverlayCursor<'a> {
             }
             let mut visible = (first.sequence <= self.max_sequence).then_some(first.as_ref());
             while self.cursor.peek().is_some_and(|next| next.key == first.key) {
-                let next = self.cursor.next().unwrap();
+                let Some(next) = self.cursor.next() else {
+                    break;
+                };
                 if next.sequence <= self.max_sequence && (!self.reverse || visible.is_none()) {
                     visible = Some(next.as_ref());
                 }
@@ -502,6 +578,19 @@ impl EntityOverlay {
 
     /// Drop the records `position` covers; returns the newest one's sequence.
     fn retire_covered(&mut self, position: OverlayPosition) -> u64 {
+        // When the prefix covers both roots, release our handles directly.
+        // Older readers own their paths and keep their original byte charges.
+        if let Some(last) = self.by_commit.floor(|_| true) {
+            if position.covers(last.sequence, &last.key) {
+                let newest = last.sequence;
+                self.by_key = Index::default();
+                self.by_commit = Index::default();
+                self.entries = 0;
+                self.bytes = 0;
+                self.position = position;
+                return newest;
+            }
+        }
         let covered: Vec<_> = self
             .by_commit
             .cursor(false, |_| true)
@@ -517,6 +606,31 @@ impl EntityOverlay {
         }
         self.position = position;
         newest
+    }
+
+    /// The whole key span can be considered for an exclusive drain when
+    /// even the uncompressed keys and values fit in the carried payload.
+    /// The writer still checks the encoded pages before committing.
+    pub(crate) fn drain_span(&self, budget: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.bytes - self.entries * Record::FIXED_BYTES > budget {
+            return None;
+        }
+        let first = self.by_key.cursor(false, |_| true).next()?;
+        let last = self.by_key.floor(|_| true)?;
+        Some((first.key.clone(), last.key.clone()))
+    }
+
+    pub(crate) fn complete_chunk(&self) -> OverlayMergeChunk {
+        let entries = self.view(self.last_sequence).materialization_batch();
+        OverlayMergeChunk {
+            position: OverlayPosition {
+                sequence: self.last_sequence,
+                key: None,
+            },
+            consumed_positions: self.entries,
+            superseded_positions: self.entries - entries.len(),
+            entries,
+        }
     }
 
     /// Consume a bounded exact prefix in commit order, writing only versions
@@ -594,13 +708,27 @@ pub(crate) const BACKGROUND_SOFT_ENTRIES: usize = 4_096;
 /// watermark, and the driver drains that window's backlog off the mutex, in
 /// one pass per window. Without a live driver (no maintenance scheduler, or
 /// a stopped one) the commit-path backstop merges as before.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct OverlayDrainSignal {
     driver_alive: AtomicBool,
     /// One past the newest active-WAL generation a commit saw past the merge
     /// watermark; zero before the first.
     pressure_window: AtomicU64,
     pressure_pass: Mutex<PressurePass>,
+    /// Event-driven wakeup callback registered by the maintenance drain driver
+    /// so overlay soft-threshold crossings and new WAL pressure windows wake
+    /// the driver without idle polling.
+    wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for OverlayDrainSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayDrainSignal")
+            .field("driver_alive", &self.driver_alive)
+            .field("pressure_window", &self.pressure_window)
+            .field("pressure_pass", &self.pressure_pass)
+            .finish()
+    }
 }
 
 /// The one drain pass a WAL window under pressure owes. It covers the deltas
@@ -626,10 +754,26 @@ impl OverlayDrainSignal {
         self.driver_alive.store(alive, Ordering::Release);
     }
 
+    pub(crate) fn set_wake_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.wake_hook.lock() {
+            *slot = hook;
+        }
+    }
+
+    pub(crate) fn notify_drain_needed(&self) {
+        let hook = self.wake_hook.lock().ok().and_then(|slot| slot.clone());
+        if let Some(wake) = hook {
+            wake();
+        }
+    }
+
     /// A commit saw the active WAL of `generation` past its merge watermark.
     pub(crate) fn note_wal_pressure(&self, generation: u64) {
-        self.pressure_window
-            .fetch_max(generation.saturating_add(1), Ordering::AcqRel);
+        let next = generation.saturating_add(1);
+        let prev = self.pressure_window.fetch_max(next, Ordering::AcqRel);
+        if prev < next {
+            self.notify_drain_needed();
+        }
     }
 
     /// Whether any commit has reported WAL pressure.
@@ -719,8 +863,34 @@ impl EntityOverlaySoftTrigger {
 }
 
 #[cfg(test)]
+pub(crate) fn take_compressor_for_test() -> bool {
+    DELTA_COMPRESSOR.with(|cell| cell.take().is_some())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_bound_cannot_bypass_a_delta_that_fits() {
+        let page = crate::generated_tofudb_ir::ENTITY_PAGE_TARGET_BYTES;
+        let mut noise = vec![0; crate::transaction::MAX_INLINE_BYTES];
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        assert!(compressed_delta_exceeds(&noise, page));
+        assert!(!compressed_delta_exceeds(&vec![0; noise.len()], page));
+        // Include multiple Zstd blocks, short overlapping matches, RLE
+        // runs, repeated prefixes, and the delta's exact encoded length.
+        for len in [page - 1, page, page + 1, page * 4, noise.len()] {
+            for period in [1, 2, 3, 255, page, page * 2, len] {
+                let raw: Vec<u8> = (0..len).map(|i| noise[i % period]).collect();
+                let encoded = finish_overlay_delta(raw.clone());
+                assert!(!compressed_delta_exceeds(&raw, encoded.len()));
+                if compressed_delta_exceeds(&raw, page) {
+                    assert!(encoded.len() > page);
+                }
+            }
+        }
+    }
 
     #[test]
     fn merge_batches_coalesce_repeated_keys_without_skipping_prefix_positions() {

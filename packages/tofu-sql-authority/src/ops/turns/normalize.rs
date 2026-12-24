@@ -1,64 +1,21 @@
-//! Private port of `lib/turn_projection_patch.py::normalize_projection_document`
-//! and the pure normalizers it calls (`background_command_projection.py`,
-//! `plan_contract.py`, `model_routing/route_snapshot.py::legacy_route_snapshot`,
-//! `turn_activity_timeline.py::normalize_activity_timeline`).
+//! Private port of `packages/tofu-core-utils/src/turn_projection.rs`
+//! and the pure normalizers it calls (`background_command_projection`,
+//! `plan_contract`, `model_routing/route_snapshot::legacy_route_snapshot`,
+//! `turn_activity_timeline::normalize_activity_timeline`).
 
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::turn_steer::{ORIGIN_FORWARDED_FIELDS, VALID_ORIGIN_FIELDS, VALID_ORIGIN_INITIATORS};
 
 use super::core::{text, text_or, value_in, Obj};
 use crate::error::OpResult;
-use crate::json::{python_float_repr, python_str, truthy};
+use crate::json::{python_str, truthy};
 use crate::payload::get;
 
 /// Python `json.dumps(value, ensure_ascii=False, separators=(',', ':'))`.
 pub fn py_json_dumps(value: &Value, sort_keys: bool) -> String {
-    fn write(out: &mut String, value: &Value, sort_keys: bool) {
-        match value {
-            Value::Null => out.push_str("null"),
-            Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-            Value::Number(number) => {
-                if let Some(integer) = number.as_i64() {
-                    out.push_str(&integer.to_string());
-                } else if let Some(integer) = number.as_u64() {
-                    out.push_str(&integer.to_string());
-                } else {
-                    out.push_str(&python_float_repr(number.as_f64().unwrap_or(0.0)));
-                }
-            }
-            Value::String(text) => out.push_str(&serde_json::to_string(text).unwrap_or_default()),
-            Value::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write(out, item, sort_keys);
-                }
-                out.push(']');
-            }
-            Value::Object(map) => {
-                out.push('{');
-                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-                if sort_keys {
-                    entries.sort_by(|a, b| a.0.cmp(b.0));
-                }
-                for (index, (key, item)) in entries.into_iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&serde_json::to_string(key).unwrap_or_default());
-                    out.push(':');
-                    write(out, item, sort_keys);
-                }
-                out.push('}');
-            }
-        }
-    }
-    let mut out = String::new();
-    write(&mut out, value, sort_keys);
-    out
+    tofu_contracts::py_compat::py_json_dumps(value, sort_keys, false, true)
 }
 
 /// Python `str.isspace` for one character.
@@ -95,8 +52,6 @@ fn positive_int(value: &Value) -> Option<i64> {
     }
 }
 
-const VALID_INITIATORS: &[&str] =
-    &["autopilot", "brain", "channel", "human", "operator", "peer", "proactive", "swarm", "timer"];
 const CHANNEL_ORIGIN_FIELDS: &[&str] = &["channel", "thread", "eventIds", "title"];
 const BRAIN_FIELDS: &[&str] =
     &["epicId", "epicTitle", "originatorConv", "originatorTitle", "route", "method", "answered"];
@@ -112,19 +67,6 @@ const TRANSLATION_FIELDS: &[&str] = &[
     "sendFailure",
     "skippedReason",
 ];
-const ORIGIN_FIELDS: &[&str] = &[
-    "blockId",
-    "initiator",
-    "sourceConversationId",
-    "peerHuman",
-    "brain",
-    "autopilotRunId",
-    "boardTaskId",
-    "scheduledTaskId",
-    "channel",
-    "forwardedFrom",
-];
-const FORWARDED_FROM_FIELDS: &[&str] = &["conversationId", "turnId", "steerId", "instructionId"];
 const COMPACTION_FIELDS: &[&str] = &[
     "blockId",
     "archiveId",
@@ -224,16 +166,24 @@ pub const PUBLIC_PROJECTION_FIELDS: &[&str] = &[
     "imageGeneration",
     "proposedPlan",
     "planExecution",
+    "turnIntent",
+    "wakeEvent",
+    "controlOutcome",
     "usageRecovery",
     "activityTimeline",
     "timingTrace",
+    "evidenceLedger",
     "rolledBack",
 ];
 
 fn legacy_initiator(projection: &Obj) -> OpResult<String> {
     let declared = get(projection, "_initiator");
-    if value_in(declared, VALID_INITIATORS)? {
+    if value_in(declared, &VALID_ORIGIN_INITIATORS)? {
         return Ok(python_str(declared));
+    }
+    let top_level = get(projection, "initiator");
+    if value_in(top_level, &VALID_ORIGIN_INITIATORS)? {
+        return Ok(python_str(top_level));
     }
     let flag = |key: &str| truthy(get(projection, key));
     Ok(if flag("_peerMessage") {
@@ -259,7 +209,7 @@ fn legacy_initiator(projection: &Obj) -> OpResult<String> {
 }
 
 fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
-    let mut origin = copy_named(get(projection, "origin"), ORIGIN_FIELDS);
+    let mut origin = copy_named(get(projection, "origin"), &VALID_ORIGIN_FIELDS);
     let mut brain = copy_named(get(&origin, "brain"), BRAIN_FIELDS);
     let legacy_brain = copy_named(get(projection, "_brainEpic"), BRAIN_FIELDS);
     for (key, value) in legacy_brain {
@@ -292,7 +242,7 @@ fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
     } else {
         origin.shift_remove("channel");
     }
-    let forwarded = copy_named(&origin.shift_remove("forwardedFrom").unwrap_or(Value::Null), FORWARDED_FROM_FIELDS);
+    let forwarded = copy_named(&origin.shift_remove("forwardedFrom").unwrap_or(Value::Null), &ORIGIN_FORWARDED_FIELDS);
     if forwarded.values().all(|value| matches!(value, Value::String(text) if !text.is_empty()))
         && forwarded.contains_key("conversationId")
         && forwarded.contains_key("turnId")
@@ -300,8 +250,13 @@ fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
         origin.insert("forwardedFrom".into(), Value::Object(forwarded));
     }
     let declared = get(&origin, "initiator").clone();
-    let initiator =
-        if value_in(&declared, VALID_INITIATORS)? { python_str(&declared) } else { legacy_initiator(projection)? };
+    let initiator = if value_in(&declared, &VALID_ORIGIN_INITIATORS)? {
+        python_str(&declared)
+    } else if declared.as_str().is_some_and(|raw| !raw.trim().is_empty()) {
+        tofu_contracts::turn_steer::normalize_origin_initiator(declared.as_str().unwrap_or("")).to_owned()
+    } else {
+        legacy_initiator(projection)?
+    };
     let has_legacy_origin = [
         "_initiator",
         "_peerMessage",
@@ -319,7 +274,8 @@ fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
         "boardTaskId",
     ]
     .iter()
-    .any(|key| !get(projection, key).is_null());
+    .any(|key| !get(projection, key).is_null())
+        || value_in(get(projection, "initiator"), &VALID_ORIGIN_INITIATORS)?;
     if initiator == "human" && origin.is_empty() && !has_legacy_origin {
         return Ok(None);
     }
@@ -427,9 +383,23 @@ fn normalize_compaction(projection: &Obj) -> Option<Obj> {
         ("trigger", get(&marker, "trigger").clone()),
     ];
     for (key, value) in text_fields {
+        if key == "archiveId"
+            && !value.is_null()
+            && tofu_contracts::compaction_archive::is_synthetic_archive_id(&python_str(&value))
+        {
+            compaction.shift_remove("archiveId");
+            continue;
+        }
         if !value.is_null() && value != Value::String(String::new()) {
             compaction.insert(key.into(), Value::String(python_str(&value)));
         }
+    }
+    if compaction
+        .get("archiveId")
+        .and_then(Value::as_str)
+        .is_some_and(tofu_contracts::compaction_archive::is_synthetic_archive_id)
+    {
+        compaction.shift_remove("archiveId");
     }
     let number_fields = [
         ("timestamp", get(&marker, "ts").clone()),
@@ -686,7 +656,7 @@ fn normalize_rolled_back(value: &Value) -> Option<Vec<Value>> {
     Some(normalized[start..].to_vec())
 }
 
-// ── plan_contract.py ──────────────────────────────────────────────────────
+// ── plan_contract ──────────────────────────────────────────────────────
 
 const MAX_PROPOSED_PLAN_CHARS: usize = 64_000;
 
@@ -780,7 +750,7 @@ fn plan_execution_document(value: &Value) -> Option<Value> {
     }))
 }
 
-// ── background_command_projection.py ─────────────────────────────────────
+// ── background_command_projection ─────────────────────────────────────
 
 /// `bounded_completion_preview` (both fields are bounded at 2000 chars).
 pub fn bounded_completion_preview(metadata: &Obj) -> Obj {
@@ -892,18 +862,8 @@ fn legacy_route_snapshot(model_id: &str, provider_id: &str) -> Value {
 
 /// `normalize_projection_document(raw)`.
 pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
-    let source = match raw {
-        Value::String(content) => {
-            let mut document = Obj::new();
-            document.insert("content".into(), Value::String(content.clone()));
-            return Ok(document);
-        }
-        Value::Object(map) => map.clone(),
-        _ => {
-            let mut document = Obj::new();
-            document.insert("content".into(), Value::String(String::new()));
-            return Ok(document);
-        }
+    let Value::Object(source) = raw else {
+        return Ok(Obj::from_iter([("content".into(), json!(raw.as_str().unwrap_or_default()))]));
     };
     let mut result = source.clone();
     bound_projection_completion_previews(&mut result);
@@ -936,35 +896,39 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
         let rounds = normalize_tool_rounds(&result["toolRounds"])?;
         result.insert("toolRounds".into(), rounds);
     }
-    if let Some(Value::Array(segments)) = result.get("segments") {
-        let mut normalized = Vec::with_capacity(segments.len());
+    if let Some(Value::Array(segments)) = result.get_mut("segments") {
         for segment in segments {
-            match segment {
-                Value::Object(fields) if fields.get("_round").is_some_and(Value::is_object) => {
-                    let round = normalize_tool_rounds(&Value::Array(vec![fields["_round"].clone()]))?;
-                    let mut fields = fields.clone();
-                    fields.insert("_round".into(), round[0].clone());
-                    normalized.push(Value::Object(fields));
+            if let Some(round) = segment.get_mut("_round") {
+                if let Value::Object(fields) = round {
+                    *round = public_tool_round(fields)?;
                 }
-                other => normalized.push(other.clone()),
             }
         }
-        result.insert("segments".into(), Value::Array(normalized));
     }
-    let origin = normalize_origin(&source)?;
-    let translation = normalize_translation(&source)?;
-    let context_snapshot = normalize_context(&source);
-    let compaction = normalize_compaction(&source);
-    let image_generation = normalize_image_generation(&source)?;
-    let activity_timeline = normalize_activity_timeline(get(&source, "activityTimeline"));
+    let origin = normalize_origin(source)?;
+    let translation = normalize_translation(source)?;
+    let context_snapshot = normalize_context(source);
+    let compaction = normalize_compaction(source);
+    let image_generation = normalize_image_generation(source)?;
+    let activity_timeline = normalize_activity_timeline(get(source, "activityTimeline"));
     let proposed_plan = match source.get("proposedPlan") {
-        Some(Value::Object(plan)) => proposed_plan_document(plan, get(&source, "content")),
+        Some(Value::Object(plan)) => proposed_plan_document(plan, get(source, "content")),
         _ => None,
     };
-    let plan_execution = plan_execution_document(get(&source, "planExecution"));
+    let plan_execution = plan_execution_document(get(source, "planExecution"));
     if let Some(origin) = origin {
         result.insert("origin".into(), Value::Object(origin));
+    } else if let Some(author_origin) = source
+        .get("author")
+        .and_then(Value::as_object)
+        .and_then(|author| author.get("origin"))
+        .filter(|v| v.is_object())
+    {
+        result.insert("origin".into(), author_origin.clone());
     }
+    // The wire contract declares `initiator` only inside `origin`; historical
+    // producers also wrote it at the projection top level.
+    result.shift_remove("initiator");
     if let Some(translation) = translation {
         result.insert("translation".into(), Value::Object(translation));
     }
@@ -1001,7 +965,7 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
             result.shift_remove("planExecution");
         }
     }
-    match normalize_rolled_back(get(&source, "rolledBack")) {
+    match normalize_rolled_back(get(source, "rolledBack")) {
         Some(rolled) => {
             result.insert("rolledBack".into(), Value::Array(rolled));
         }
@@ -1009,10 +973,13 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
             result.shift_remove("rolledBack");
         }
     }
-    Ok(result.into_iter().filter(|(key, _)| PUBLIC_PROJECTION_FIELDS.contains(&key.as_str())).collect())
+    let mut public: Obj =
+        result.into_iter().filter(|(key, _)| PUBLIC_PROJECTION_FIELDS.contains(&key.as_str())).collect();
+    tofu_contracts::turn_steer::normalize_projection_wire_hygiene(&mut public);
+    Ok(public)
 }
 
-// ── turn_activity_timeline.py::normalize_activity_timeline ───────────────
+// ── turn_activity_timeline::normalize_activity_timeline ───────────────
 
 const ACTIVITY_TIMELINE_MAX_ENTRIES: usize = 128;
 const ACTIVITY_TIMELINE_MAX_JSON_BYTES: usize = 96 * 1024;
@@ -1077,7 +1044,7 @@ fn activity_text(value: &Value, limit: usize) -> String {
     chars_prefix(&joined, limit)
 }
 
-/// `bound_text(value, max_chars)` (`log_record_values.py`).
+/// `bound_text(value, max_chars)` (`log_record_values`).
 fn bound_text(text: &str, max_chars: usize) -> String {
     let limit = max_chars.max(128);
     let length = text.chars().count();
@@ -1241,12 +1208,6 @@ fn summary_calls(value: &Value) -> Vec<Value> {
     rows.iter().take(16).filter_map(Value::as_object).map(|row| Value::Object(clean(row, 0))).collect()
 }
 
-fn is_failure_archive_bridge(value: &str) -> bool {
-    ["summary-failed:", "summary-declined:", "summary-aborted:", "summary-cancelled:", "summary-rejected:", "failed:"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
-}
-
 fn normalize_entry(raw: &Value) -> Option<Obj> {
     let Value::Object(raw) = raw else { return None };
     for key in ["taskId", "attemptId", "anchorBlockId"] {
@@ -1271,7 +1232,9 @@ fn normalize_entry(raw: &Value) -> Option<Obj> {
             continue;
         }
         if let Some(limit) = string_limit(key) {
-            if key == "archiveId" && is_failure_archive_bridge(&activity_text(value, limit)) {
+            if key == "archiveId"
+                && tofu_contracts::compaction_archive::is_synthetic_archive_id(&activity_text(value, limit))
+            {
                 continue;
             }
             let rendered = match key.as_str() {
@@ -1421,4 +1384,168 @@ pub fn normalize_activity_timeline(raw: &Value) -> Option<Value> {
     let dropped = nonnegative_int(get(raw, "droppedCount"), COUNT_MAX).unwrap_or(0);
     let (entries, dropped) = trim_entries(entries, dropped);
     Some(timeline_document(&entries, dropped))
+}
+
+#[cfg(test)]
+mod forwarded_fields_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn forwarded_origin_keeps_question_and_excerpt_provenance() {
+        let projection = json!({
+            "origin": {
+                "initiator": "human",
+                "forwardedFrom": {
+                    "conversationId": "router",
+                    "turnId": "turn-1",
+                    "steerId": "steer-1",
+                    "instructionId": "instruction-1",
+                    "questionId": "hg_abc123",
+                    "question": "Which provider?",
+                    "excerpt": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "unknown": "dropped"
+                }
+            }
+        });
+        let normalized =
+            normalize_origin(projection.as_object().expect("projection object")).expect("normalizes").expect("origin");
+        let forwarded = normalized.get("forwardedFrom").and_then(Value::as_object).expect("forwardedFrom");
+        assert_eq!(forwarded["steerId"], "steer-1");
+        assert_eq!(forwarded["instructionId"], "instruction-1");
+        assert_eq!(forwarded.get("questionId"), Some(&json!("hg_abc123")));
+        assert_eq!(forwarded.get("question"), Some(&json!("Which provider?")));
+        assert!(forwarded.contains_key("excerpt"));
+        assert!(!forwarded.contains_key("unknown"));
+    }
+
+    #[test]
+    fn top_level_initiator_is_folded_into_origin_on_read() {
+        // Historical producers wrote `initiator` at the projection top level,
+        // which the sync wire contract does not declare there.
+        let normalized = normalize_projection_document(&json!({
+            "content": "background finished",
+            "initiator": "proactive",
+            "_initiator": "proactive",
+            "_proactive": true
+        }))
+        .expect("normalizes");
+        assert!(
+            !normalized.contains_key("initiator"),
+            "top-level initiator must not leak into the wire projection: {normalized:?}"
+        );
+        assert_eq!(
+            normalized.get("origin").and_then(Value::as_object).and_then(|origin| origin.get("initiator")),
+            Some(&json!("proactive"))
+        );
+
+        let operator_only = normalize_projection_document(&json!({
+            "content": "operator repair notice",
+            "initiator": "operator",
+        }))
+        .expect("normalizes operator top-level initiator");
+        assert!(
+            !operator_only.contains_key("initiator"),
+            "top-level operator initiator must not leak: {operator_only:?}"
+        );
+        assert_eq!(operator_only.get("origin"), Some(&json!({"blockId": "origin", "initiator": "operator"})));
+    }
+
+    #[test]
+    fn projection_normalization_enforces_wire_hygiene_for_steers_rejections_and_initiators() {
+        let long_attempted = "a".repeat(320);
+        let normalized = normalize_projection_document(&json!({
+            "text": "fallback text",
+            "author": {"actor": "virtual_user", "origin": {"initiator": "coordinator_wake"}},
+            "_steerFallback": true,
+            "origin": {"blockId": "origin", "initiator": "coordinator_wake"},
+            "_userSteerInjects": [{
+                "blockId": "user-steer:cmd-1",
+                "commandId": "cmd-1",
+                "count": 1,
+                "previews": [{"text": "please stop"}],
+                "author": {"actor": "human", "origin": {"initiator": "coordinator_wake"}}
+            }],
+            "toolRounds": [{
+                "id": "r1",
+                "_rejected": {"toolName": "edit_file", "reason": "bad", "attempted": long_attempted}
+            }]
+        }))
+        .expect("normalizes");
+        assert_eq!(normalized.get("content"), Some(&json!("fallback text")));
+        assert!(!normalized.contains_key("text"));
+        assert!(!normalized.contains_key("author"));
+        assert!(!normalized.contains_key("_steerFallback"));
+        assert_eq!(normalized.get("origin").and_then(|o| o.get("initiator")), Some(&json!("proactive")));
+        let steer_author = &normalized["_userSteerInjects"][0]["author"];
+        assert_eq!(steer_author["text"], json!("please stop"));
+        assert_eq!(steer_author["origin"]["initiator"], json!("proactive"));
+        assert_eq!(
+            normalized["toolRounds"][0]["_rejected"]["attempted"].as_str().unwrap().chars().count(),
+            tofu_contracts::turn_steer::TOOL_REJECTION_ATTEMPTED_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn synthetic_ledger_archive_ids_are_filtered_from_compaction_and_activity() {
+        for archive_id in [
+            "ledger-synthetic:conv:sync:attempt:1",
+            "ledger-synthetic:conv:overflow:2:attempt",
+            "ledger-sync:conv:attempt:1",
+            "ledger-overflow:conv:2:attempt",
+            "summary-failed:legacy:3",
+        ] {
+            let projection = normalize_projection_document(&json!({
+                "content": "compacted",
+                "compaction": {"blockId": "compaction", "trigger": "reactive"},
+                "_compactions": [{"archiveId": archive_id, "trigger": "reactive", "tokensBefore": 0}],
+                "activityTimeline": {
+                    "blockId": "activity-timeline",
+                    "version": 1,
+                    "entries": [{
+                        "id": "compact-1",
+                        "spanId": "span-1",
+                        "kind": "status",
+                        "status": "succeeded",
+                        "severity": "info",
+                        "occurredAt": 1_700_000_000_000_i64,
+                        "reasonCode": "context_compaction",
+                        "archiveId": archive_id,
+                    }],
+                },
+            }))
+            .expect("normalizes");
+            assert!(
+                projection["compaction"].get("archiveId").is_none(),
+                "synthetic archive {archive_id:?} leaked into compaction: {}",
+                projection["compaction"]
+            );
+            let timeline = &projection["activityTimeline"]["entries"][0];
+            assert!(
+                timeline.get("archiveId").is_none(),
+                "synthetic archive {archive_id:?} leaked into activity: {timeline}"
+            );
+        }
+        let projection = normalize_projection_document(&json!({
+            "content": "compacted",
+            "compaction": {"blockId": "compaction", "archiveId": "arch-real", "trigger": "reactive"},
+            "activityTimeline": {
+                "blockId": "activity-timeline",
+                "version": 1,
+                "entries": [{
+                    "id": "compact-2",
+                    "spanId": "span-2",
+                    "kind": "status",
+                    "status": "succeeded",
+                    "severity": "info",
+                    "occurredAt": 1_700_000_000_000_i64,
+                    "reasonCode": "context_compaction",
+                    "archiveId": "arch-real",
+                }],
+            },
+        }))
+        .expect("normalizes");
+        assert_eq!(projection["compaction"]["archiveId"], json!("arch-real"));
+        assert_eq!(projection["activityTimeline"]["entries"][0]["archiveId"], json!("arch-real"));
+    }
 }

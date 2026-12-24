@@ -26,8 +26,26 @@ fn common_prefix(previous: &[u8], key: &[u8]) -> usize {
     // Sorted keys share long tenant/owner/namespace prefixes; comparing a word
     // at a time keeps front coding off the page-rewrite profile.
     while offset + 8 <= length {
-        let left = u64::from_le_bytes(previous[offset..offset + 8].try_into().unwrap());
-        let right = u64::from_le_bytes(key[offset..offset + 8].try_into().unwrap());
+        let left = u64::from_le_bytes([
+            previous[offset],
+            previous[offset + 1],
+            previous[offset + 2],
+            previous[offset + 3],
+            previous[offset + 4],
+            previous[offset + 5],
+            previous[offset + 6],
+            previous[offset + 7],
+        ]);
+        let right = u64::from_le_bytes([
+            key[offset],
+            key[offset + 1],
+            key[offset + 2],
+            key[offset + 3],
+            key[offset + 4],
+            key[offset + 5],
+            key[offset + 6],
+            key[offset + 7],
+        ]);
         if left != right {
             return offset + ((left ^ right).trailing_zeros() / 8) as usize;
         }
@@ -171,13 +189,19 @@ impl Page {
         if bytes.len() < HEADER_BYTES || bytes.len() > PAGE_MAX_BYTES || &bytes[..8] != PAGE_MAGIC {
             return Err(invalid_data("entity page magic mismatch"));
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let version_bytes: [u8; 4] = bytes[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("entity page version truncated"))?;
+        let version = u32::from_le_bytes(version_bytes);
         if !matches!(version, 1 | 2) {
             return Err(invalid_data("unsupported entity page version"));
         }
         let kind = bytes[12];
         let level = bytes[13];
-        let count = u16::from_le_bytes(bytes[14..16].try_into().unwrap()) as usize;
+        let count_bytes: [u8; 2] = bytes[14..16]
+            .try_into()
+            .map_err(|_| invalid_data("entity page count truncated"))?;
+        let count = u16::from_le_bytes(count_bytes) as usize;
         // Refuse impossible counts before allocating decoded buffers.
         let minimum_entry = match kind {
             0 => {
@@ -208,11 +232,12 @@ impl Page {
                 let mut prev_key_start = 0usize;
                 let mut prev_key_len = 0usize;
                 for index in 0..count {
-                    let (prefix, suffix) =
-                        key_lengths(bytes, &mut offset, prev_key_len, version)?;
+                    let (prefix, suffix) = key_lengths(bytes, &mut offset, prev_key_len, version)?;
                     let value_len = read_u16(bytes, &mut offset)?;
-                    let commit_version =
-                        u64::from_le_bytes(take(bytes, &mut offset, 8)?.try_into().unwrap());
+                    let commit_version_bytes: [u8; 8] = take(bytes, &mut offset, 8)?
+                        .try_into()
+                        .map_err(|_| invalid_data("entity leaf version truncated"))?;
+                    let commit_version = u64::from_le_bytes(commit_version_bytes);
                     let tombstone = take(bytes, &mut offset, 1)?[0];
                     if value_len > MAX_ENTITY_INLINE_VALUE_BYTES || tombstone > 1 {
                         return Err(invalid_data("unbounded entity leaf entry"));
@@ -267,13 +292,14 @@ impl Page {
                 let mut prev_key_start = 0usize;
                 let mut prev_key_len = 0usize;
                 for index in 0..count {
-                    let (prefix, suffix) =
-                        key_lengths(bytes, &mut offset, prev_key_len, version)?;
+                    let (prefix, suffix) = key_lengths(bytes, &mut offset, prev_key_len, version)?;
                     let key_len = prefix + suffix;
                     expand_size(&mut expanded, 34 + key_len)?;
                     let suffix_bytes = take(bytes, &mut offset, suffix)?;
-                    let block_id =
-                        super::BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap());
+                    let block_id_bytes: [u8; 32] = take(bytes, &mut offset, 32)?
+                        .try_into()
+                        .map_err(|_| invalid_data("entity internal block id truncated"))?;
+                    let block_id = super::BlockId(block_id_bytes);
                     let key_start = data.len();
                     if prefix > 0 {
                         data.extend_from_within(prev_key_start..prev_key_start + prefix);
@@ -321,8 +347,14 @@ pub(super) struct LeafFrame {
 
 impl LeafFrame {
     pub(super) fn new() -> Self {
+        let mut bytes = Vec::with_capacity(256);
+        bytes.extend_from_slice(PAGE_MAGIC);
+        bytes.extend_from_slice(&ENTITY_PAGE_WRITE_VERSION.to_le_bytes());
+        bytes.push(0);
+        bytes.push(0);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
         Self {
-            bytes: header(0, 0, 0, 256).expect("empty header count fits"),
+            bytes,
             entries: 0,
             first_key: Vec::new(),
             previous_key: Vec::new(),

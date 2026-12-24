@@ -9,7 +9,7 @@
 
 **Executable launch.** Problem: an extracted helper tested its own
 `__name__`, silently bypassing manager startup and letting a persisted stop
-terminate a human launch. Decision: `server.py` owns the executable guard and
+terminate a human launch. Decision: `tofu-server` owns the executable guard and
 hands normal launches to the stdlib-only `bootstrap_pkg.server_entry` before
 any `lib` import. The existing `serverctl.managed_start` automatically starts
 or joins the manager and records the new start intent before spawning a
@@ -21,11 +21,11 @@ concurrent stop requests; weakening persisted-stop recovery can resurrect a
 worker whose shutdown was interrupted. Behavioral subprocess tests exercise
 cold launch, launch after stop, option forwarding, and worker/import bypass.
 
-1. **生产服务使用独立容器/cgroup。** 不要让 Tofu 与 code-server、pytest、模型
+1. **生产服务使用独立容器/cgroup。** 不要让 Tofu 与 code-server、the test suite、模型
    推理、浏览器或构建任务共享同一个内存额度。共享 cgroup 中任一兄弟进程和页缓存
    都能触发 memcg OOM；Python 无法捕获内核的 `SIGKILL`。
 2. **必须有进程外生命周期所有者。** 源码部署执行一次
-   `python serverctl.py install-recovery`；Docker 使用仓库的 Compose 配置和
+   `tofu ctl install-recovery`；Docker 使用仓库的 Compose 配置和
    `restart: unless-stopped`。不要同时运行 manager、旧 `tofu_guard` 和
    supervisord 三套所有者。
 3. **硬件从不限制工作。** CPU 数量、内存容量/余量、进程 RSS 与 cgroup 压力
@@ -38,7 +38,7 @@ cold launch, launch after stop, option forwarding, and worker/import bypass.
    先以 4 GiB limit / 512 MiB reservation 起步。8 GiB 是整机基线，不是 Tofu 可
    独占配额。
    模型执行路由最多保留 64 个排序候选，不能先物化 Deployment×Credential 全积再截断；
-   `tests/model_routing/test_model_routing_contract.py` 用 100×200 组合验证排序等价与增量堆峰值 <512 KiB
+   the owning crate's test suite 用 100×200 组合验证排序等价与增量堆峰值 <512 KiB
    （不含已建立的权威文档索引），主模型填满候选额度时不再扫描未使用的降级模型。
 4. **状态必须持久化并异机备份。** `data/` 和 `uploads/` 不能放在容器可写层。
    SQLite 的本地验证快照不等于灾备；将 `TOFU_SQLITE_SNAPSHOT_DIR` 指向独立
@@ -46,7 +46,7 @@ cold launch, launch after stop, option forwarding, and worker/import bypass.
 5. **探针与告警不可缺。** liveness 使用 `/health/live`，启动阶段给足数据库初始化
    时间；外部监控还要检查 `storage.ready`、重启次数、cgroup 使用率、OOM 计数和磁盘空间。
 
-原生引擎重启前置准备由 `serverctl_pkg/native_engine.py` 负责。Problem：
+原生引擎重启前置准备由 `packages/tofu-manager/` 负责。Problem：
 并发准备共用一个 600 秒截止时间，等待锁约 495 秒后，实际编译只剩约 70 秒。
 Decision：排队等待最多 600 秒；获得锁后，校验、下载、编译和发布另有最多
 600 秒，整个准备最多 1200 秒。CLI 外层等待覆盖两阶段并留 30 秒回收余量；
@@ -59,9 +59,9 @@ Decision：排队等待最多 600 秒；获得锁后，校验、下载、编译�
 源码部署：
 
 ```bash
-python serverctl.py install-recovery
-python serverctl.py status
-python serverctl.py doctor
+tofu ctl install-recovery
+tofu ctl status
+tofu ctl doctor
 ```
 
 `setsid` 只隔离终端会话，不会迁出启动者的 systemd cgroup。若从 IDE 启动，
@@ -79,7 +79,7 @@ process names weakens checkout ownership. Subprocess tests launch and control
 the same checkout through both paths and verify idempotency and teardown.
 The lookup reads the watchdog's whole command line (`ps -ww`): `ps` otherwise
 cuts it at an inherited `COLUMNS`, which GNU readline exports as 80 in any
-parent that imports it without a terminal (pytest's controller does, and its
+parent that imports it without a terminal (the test suite's controller does, and its
 xdist workers inherit it), so a long checkout path had the same effect.
 Scrubbing `COLUMNS` at each caller was rejected because every other caller
 would stay exposed.
@@ -96,14 +96,14 @@ and refuses any logging from the signal callback.
 调用必须消费用户在 Tofu UI 中批准的一次性 `shutdown` / `restart` 记录。服务本来
 就未运行时，`stop` 保持幂等且不要求批准；`status`、`doctor`、`logs` 均为只读。
 界面的“批准并执行”会直接执行该操作并消费记录。CLI 登记待批准请求后，使用
-`python serverctl.py status` 观察执行结果；再次调用 `restart` / `stop` 是新的操作，
+`tofu ctl status` 观察执行结果；再次调用 `restart` / `stop` 是新的操作，
 并非领取前一次界面操作的结果。
 
 启动控制请求必须等待共享的源码产物准备窗口。此前 `start` 沿用普通查询的
 5 秒 HTTP 超时，会在 manager 仍正确准备产物时误报启动失败；现在它与
 `stop` / `restart` 使用相同的生命周期请求期限，普通查询保持短期限。
 不重发已受理的启动命令，也不把所有查询都延长。验证包含真实 CLI 往返和
-`tests/server/test_serverctl_start_deadline.py` 的延迟准备边界。
+the owning crate's test suite 的延迟准备边界。
 应用内 restart 会在停止监听前按 manifest 中的全量构建输入 SHA-256 持锁修复并重新
 验证完整 frontend artifact；内容不匹配、损坏或缺少本地 builder 时旧 worker 继续
 在线，且不消费一次性批准或 cooldown。浏览器必须在这个同步预检开始前先绘制“准备
@@ -118,14 +118,14 @@ auto-restart 线程已退出后才签发 storage-boundary release certificate；
 re-exec 携带一个可能重新取得 SQLite lease 的后台线程。
 manager 的自动 crash recovery 也会在每次 worker spawn 前调用同一个隔离的
 `prepare-frontend` 门禁；因此 manager 长期存活期间发生的源码变更不能绕过校验。
-源码 manager 还把启动它的 checkout 中 `supervisor.py` 作为生命周期所有权哨兵：
+源码 manager 还把启动它的 checkout 中 `tofu-manager` 作为生命周期所有权哨兵：
 checkout 被删除或原子移走后，HTTP manager 与 watchdog 会在有界轮询内自行退出，
 释放监听端口、继承描述符和内存；watchdog 不会对已失去所有权的路径无限自愈。
 
 重启后的恢复边界必须被值班者准确理解，避免把正常墓碑当事故、把真事故当墓碑：
 worker 重启时 `recover_stale_tasks_on_startup` 将中断回合置为 interrupted，
 同一对话点击继续会从断点恢复；启动恢复同时把本次被中断的对话列表写入
-runtime-state store 的 boot 级提示（`lib/tasks_pkg/manager/_pending_resume.py`，
+runtime-state store 的 boot 级提示（`packages/tofu-tasks/`，
 每次启动重写、 dismiss 后清除、7 天 TTL 兜底），前端加载时经
 `GET /api/v1/conversations/pending-resume` 读取并弹窗询问是否批量继续，
 继续/忽略后通过 `POST …/pending-resume/dismiss` 剪枝或清除——它只是提示，
@@ -135,9 +135,9 @@ runtime-state store 的 boot 级提示（`lib/tasks_pkg/manager/_pending_resume.
 回合内已执行的副作用工具可能重跑一次，写类工具经审批门拦截）。等待人工回答
 的提问卡片只存在于进程内存：中断或重启后旧卡片成为只读墓碑，不是数据丢失；
 继续对话会基于完整历史发出新的可交互卡片。取证第一命令是
-`python3 debug/inspect_conversation.py <conversation_id>`：只读、自动解析当前
-SQLite authority，按服务相同的投影渲染回合轨迹、压缩回执与匹配日志行。
-原生 `tofudb` 使用 `--api-url http://127.0.0.1:15000` 读取运行中的应用；
+`tofu ctl inspect-conversation <conversation_id>`：只读、自动解析当前
+SQLite authority，按服务相同的投影读取回合轨迹、压缩回执与匹配日志行。
+原生 `tofudb` 使用 `--api-url http://127.0.0.1:15000`（或默认 `PORT`）读取运行中的应用；
 私有部署通过 `--api-token-env NAME` 指定 bearer token 所在环境变量，凭证不能写在
 命令行。API 模式沿用服务授权，不接受 `--user-id` 冒充用户，不启动服务、不读
 数据库文件或无法证明归属的本地日志，也不将压缩目录窗口声称为完整存储清单。
@@ -173,7 +173,7 @@ backup API 分页复制，完成 `integrity_check`、fsync 后原子发布。夜
 `unsupported_storage_topology`。若日志仍显示这两个 operation 成为
 `held_by`，说明运行进程尚未加载新版代码，应在没有在途任务时执行一次经 UI 批准的
 受控重启。重启后观察 sidecar health 的 `turn_search_projection`；需要缩小权威库时
-先运行只读 `python3 scripts/storage_deep_clean.py --analyze`，再按
+先运行只读 `tofu-sql-authority deep-clean --analyze`，再按
 [`STORAGE.md`](../STORAGE.md) 的停服窗口执行离线压缩，绝不在服务中手工 `VACUUM`。
 
 日报只从 `data/config/daily_reports/<owner_user_id>/` 读取。缺少 owner
@@ -277,7 +277,7 @@ TOFU_SQLITE_SNAPSHOT_DIR=/mnt/remote-backup/tofu
 TOFU_SQLITE_SNAPSHOT_MAX_AGE_HOURS=26
 ```
 
-`python serverctl.py doctor` 的 `Probe`/`Budget` 行会显示本次探查输入、实际数据
+`tofu ctl doctor` 的 `Probe`/`Budget` 行会显示本次探查输入、实际数据
 路径、日志/存储余量和当前零配置预算；`unlimited` 设置显示为 `unlimited`。启动器
 把同一次快照物化进 child 环境，避免主进程与 Sidecar 因瞬时余量变化选择不同的保留
 预算；执行类默认值在所有主机上相同。显式 `.env` 值优先，并单独显示在
@@ -335,19 +335,19 @@ spec:
 
 ```bash
 date -Is
-python serverctl.py support-bundle \
+tofu ctl support-bundle \
   --output "tofu-support-$(date +%Y%m%d-%H%M%S).json"
-python serverctl.py status --json
-python serverctl.py doctor --json
-python serverctl.py logs -n 200
-python3 -m lib.logging_pkg.log_diagnostics --max-bytes 32768 --pretty
+tofu ctl status --json
+tofu ctl doctor --json
+tofu ctl logs -n 200
+# The bounded support bundle above contains the redacted log diagnostics.
 ```
 
 日志分流、脱敏、重复故障合并、保留预算和数据库无关诊断的权威契约见
 [`LOGGING.md`](../LOGGING.md)。不要先把完整 `app.log` / `error.log` 喂给模型；
 先用有界诊断报告按 fingerprint/关联 ID 缩小到一段证据。
 若已有侧边栏复制出的 conversation ID，执行
-`python serverctl.py inspect-conversation <conversation-id>` 一次性读取权威存储投影和
+`tofu ctl inspect-conversation <conversation-id>` 一次性读取权威存储投影和
 压缩归档回执及匹配日志。命令会自动识别当前 Sidecar/fastpath 写前端，不会把遗留的
 `data/tofu.db` 当成当前状态；无法唯一证明权威路径时会拒绝并给出下一步。该命令只读，
 但输出包含对话正文，分享前必须检查，必要时加 `--no-logs`。
@@ -357,7 +357,7 @@ python3 -m lib.logging_pkg.log_diagnostics --max-bytes 32768 --pretty
 应检查，严格场景使用 `--no-logs`。`doctor` 会显示 cgroup 使用量/上限、swap 上限、内核 OOM 次数、当前 worker RSS、
 Supervisor 已加载/磁盘期望的源码指纹，以及 worker 当前/下一次启动的资源预算
 （`TOFU_MAX_INFLIGHT_TASKS`、`TOFU_AGENT_WORKERS`）。`supervisor_source_stale` 只需执行
-`serverctl.py ensure`，不会停止 worker；`worker_resource_budget_stale` 必须等任务空闲后
+`tofu ctl ensure`，不会停止 worker；`worker_resource_budget_stale` 必须等任务空闲后
 执行一次获批的 managed restart，禁止为消除 warning 强杀仍在运行的对话。
 最近快照年龄和路径。manager 状态将 worker exit 分成 `workerFailureCount` 与
 `plannedExitCount`；只有前者进入滚动故障窗口。`restartCount` 是升级前后兼容的历史
@@ -387,7 +387,7 @@ manager 离线、启动卡住、端口漂移或运行态 conflict/crashloop/degr
 `oom_kill` 增长是 memcg OOM 的硬证据；只有 “Killed” 而无 traceback 通常是
 `SIGKILL`，不要误当 Python 异常处理。
 
-监听丢失由 `server_fault_watchdog.py` 的连接观察与 `server_loop_watchdog.py` 的
+监听丢失由 `server_fault_watchdog` 的连接观察与 `server_loop_watchdog` 的
 连续五次丢失判定共同负责。问题：本地临时端口、FD 或 socket 内存耗尽会让探针
 尚未发出便失败。决策：这类观察保持未知，不建立首次绑定事实，并中断丢失计数；
 真实拒绝连接或连接超时仍记录不可用，loop heartbeat 与线程栈诊断独立运行。
@@ -409,14 +409,8 @@ Alternatives：延长强杀阈值仍会中断可恢复任务；抢锁另起实�
 
 每次发布按顺序执行：
 
-```bash
-python -m pytest -q tests/cgroup_guard/test_cgroup_guard.py tests/server/test_server_manager.py \
-  tests/storage/test_storage_runtime_shutdown.py tests/lifecycle_approval/test_update_restart_guard.py \
-  tests/tasks_pkg/test_shutdown_quiesce.py tests/server/test_shutdown_hard_deadline.py \
-  tests/meta/test_hardware_never_limits_work.py
-python healthcheck.py
-python serverctl.py doctor
-```
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 
 每月至少在预发布环境演练一次：强制杀 worker 后确认 manager 在 60 秒内换 PID；
 制造 85%/90% 内存压力确认 aggregate relief 只回收缓存、任务照常受理且不被拒绝；中断数据库/网络确认错误可见且不会无限
@@ -440,7 +434,7 @@ failures cannot orphan handles or interrupt release. Disposal tries every siblin
 and remains retryable after a release failure. Execution settlement/discard owns
 release; TTL never evicts productive routes. Registration completeness, owner,
 capability, egress, credential and exact planned-witness checks remain mandatory.
-Specifications: tests/llm_dispatch/test_ephemeral_capacity.py and the model-routing
+Specifications: packages/tofu-server/tests and the model-routing
 capability/control contracts; slot materialization preserves provider isolation.
 
 ## Restart source validation latency
@@ -475,109 +469,24 @@ shutdown cannot be explained by an unconditional 30-second timer.
 
 ## 七、换主机（同一 DolphinFS checkout 迁到另一台 CodeLab）
 
-仓库、`data/`（TofuDB authority、配置、凭证保管库、上传）、`logs/`、Python
-（`.venv` → `FMG/your-username/miniforge/envs/tofu`）、Node、`node_modules`、
-Rust 工具链（`.env` 的 `CARGO_HOME`/`RUSTUP_HOME`）和已认证的存储引擎都在
-DolphinFS 上，随卷走。旧机本地盘上只有三类东西：可重建缓存（`/tmp` 的
-runtime replica、搜索 projection、测试与构建 scratch、`~/.cargo` 注册表缓存），
-Git 能重建的 checkout（Worker 任务 checkout 和 lane，未提交的改动除外），以及
-home 目录状态（`~/.codex`、`~/.tofu`、`~/.chatui`、`~/.gitconfig`、
-`~/.cache/ms-playwright`）。`scripts/migrate_host.py` 负责后两类：`--inventory`
-列出全部本地状态；`--save` 把 home 状态**复制**到 `data/host-state/home/`，并把每个
-本地 checkout 的未提交内容以私有 index 捕获成提交，挂在
-`refs/tofu/host-move/<旧主机名>/…`（不写 checkout 的 HEAD、index 和文件，
-`data/host-state/manifest.json` 记录对应关系）；`--check` 只读检查新机前提；
-`--start` 先把 home 状态补回 `~`（已存在的绝不覆盖），再跑 `--check`，全部通过才
-执行 `serverctl.py start` 并探测 `/api/ready`。
+The checkout is Rust-only. The data root, logs, configuration, credentials
+vault and the selected storage authority stay on DolphinFS and move with the
+volume.
 
-两台机器不能同时服务同一个 data root：存储 lease 和 manager 状态文件都在
-DolphinFS 上，新机的 `--start` 在旧机还在服务时直接拒绝。所以顺序是"新机
-`--check` 通过 → 停旧机 → 新机 `--start`"，而不是先起新机再停旧机。
+1. On the old host run `tofu ctl stop` and wait for the manager to record the
+   process exits. Do not destroy the container first.
+2. Attach the data root on the new host. Never serve the same data root from two
+   hosts at once; the storage lease and manager state file live on DolphinFS.
+3. On the new host verify the Rust toolchain, Node version, storage authority
+   and free port 15000, then run `tofu ctl start` and wait for `/api/ready`.
+4. If the old host was killed, the first start takes over `data/.server.lock`
+   and records the old host era in `data/process-exits/hosts/`; interrupted
+   Turns settle as restart-interrupted and can be continued. Do not hand-edit
+   the lock or the process-exit records.
+5. A worker checkout that cannot be restored is rebuilt from its registered
+   WIP/checkpoint/input ref; use an ordinary Git worktree, not the retired
+   Python lane tool.
 
-旧机要用 `serverctl.py stop` 正常停下来，不要直接关容器：停止时 manager 等执行
-进程物理退出后，把退出证明写到 `data/process-exits/`。新机只能靠这份记录确认旧机
-上未结束的 Turn 已经退出，进而把它们收尾为"重启中断"并可继续。没有这份记录
-（旧机被强杀、容器直接销毁）时，新机第一次启动接管 `data/.server.lock` 会把旧主机记为
-已退役（`data/process-exits/hosts/`），这些 Turn 同样会自动收尾，停止也能生效，无需手动处理。
-同名容器重启（主机名不变、PID 命名空间变了）时，接管锁会把旧的启动/命名空间记为已退役
-（`data/process-exits/eras/`），效果相同。
-
-1. 新 CodeLab 终端（旧机继续服务，这一步不改任何状态）：
-
-   ```bash
-   cd /mnt/your-fs
-   .venv/bin/python scripts/migrate_host.py --check
-   ```
-
-   期望除"serving host: <旧主机> still serves"这一条 INFO 外全部 PASS（DolphinFS
-   读写、Python 依赖、Node 版本、两个 GitHub 代理、模型服务商、端口 15000 空闲、
-   存储 authority 不在本地 front、引擎能在新机执行且可准入）。有 FAIL 就先修，旧机
-   不要停。`headless browser` / `CJK fonts` 是 WARN，不阻止启动：缺 Chromium 时
-   `--start` 先恢复 `~/.cache/ms-playwright`，没有副本时第一次前端构建经
-   `HTTPS_PROXY` 自动安装 headless shell（也可手动 `.venv/bin/python -m playwright
-   install --only-shell chromium`）。直接 `python server.py` / `serverctl.py start`
-   不会恢复 home 状态（`.codex` 等），换机后第一次启动请用 `--start`。每一步都先 `cd` 到上面的 checkout：`.venv/bin/python` 是相对路径，在别的
-   目录会报 No such file。
-
-   `storage engine build` 报 source identity unreadable on this host … disappeared
-   while fingerprinting <文件>：引擎指纹遍历工作区（`packages/tofu-db/src/**.rs`
-   等），目录列表里有该文件、打开却 ENOENT。若 `git -C <checkout> status --short
-   packages/tofu-db` 干净且 `ls -l <文件>` 能看到它，就是本机 DolphinFS 元数据缓存
-   还停留在另一台机器替换文件之前，文件并未被删除。若 status 不干净，是有
-   landing 正在写 checkout，等它结束再重跑。
-
-   陈旧视图不止一个文件：`git_land`（`lib/project_mod/checkout_landing.py::_apply`）
-   和编辑器都用“临时文件 + `os.replace`”写文件，名字指向新 inode、旧 inode 被删。
-   一台 bgfuse 客户端若仍缓存着旧的 名字→inode 查找和属性，`stat` 报旧大小和
-   mtime，`open()` 报 ENOENT；同样状态的 Python/Rust 源会让新机跑旧代码。所以
-   `--check` 有一项 `checkout view`（`scripts/verify_checkout_view.py`）：逐个比对
-   每个已跟踪文件在本机读到的内容（`git hash-object`）和 index（`git ls-files -s`），
-   列出每个不一致或读不了的文件，有就 FAIL，`--start` 也因此拒绝启动。本地修改
-   只有在旧机 `--record` 记录过同样字节时才放行（`data/host-state/checkout-view.json`，
-   同时记 HEAD 和 index 摘要，任一不符即 FAIL）。修复：旧机
-   `python3 scripts/verify_checkout_view.py --record`（可选 `--rematerialize --since
-   <rev>`：干净文件以相同字节、权限、mtime 换成新 inode，跳过本地修改）；新机
-   `.venv/bin/python scripts/migrate_host.py --refresh-view`：先列出出问题文件所在
-   目录（FUSE readdirplus 会替换 inode 已变的缓存项），仍不一致的再用 index 字节
-   “临时文件 + 原子 rename”重写，从不碰已记录的未提交工作；然后 `--verify-view`、
-   `--check`。
-2. 旧机终端（确认新机 `--check` 通过后才执行）：
-
-   ```bash
-   cd /mnt/your-fs
-   python3 serverctl.py stop
-   .venv/bin/python scripts/migrate_host.py --save
-   ```
-
-   `stop` 会暂停运行中的 Turn，并在暂停时把各 Worker checkout 的未提交内容存到
-   `refs/tofu/workspace-wip/…`；随后的 `--save` 刷新 home 状态副本（包括停机后
-   `~/.codex` 的最终内容）和 `refs/tofu/host-move/…` 快照。
-3. 新 CodeLab 终端：
-
-   ```bash
-   cd /mnt/your-fs
-   .venv/bin/python scripts/migrate_host.py --start
-   ```
-
-   它会打印浏览器地址：新机的 `VSCODE_PROXY_URI` 把 `{{port}}` 换成 15000，即
-   `https://<新实例 ID>-vscode-<集群>.mlp.internal.example.com/proxy/15000/`。浏览器打开
-   这个地址（新 origin 需要重新登录：`.venv/bin/python serverctl.py login-url
-   --base-url <上面的地址>`）；浏览器扩展的服务器地址改成同一个地址；桌面端在
-   本机控制里"添加电脑"重新配对（旧 gateway 的连接会失效）。若 `serverctl` 报告
-   "still starting"，重跑同一条 `--start`（幂等）。
-4. 回滚：新机起不来时，在旧机执行 `python3 serverctl.py start`；旧机的 `/tmp`
-   缓存和 checkout 都还在。确认新机稳定前不要清理旧机任何东西。
-
-迁移对进行中工作的影响：会话、Turn、任务和 Worker 派发状态都在 TofuDB 里，随
-DolphinFS 迁移。手动 `stop` 中断的普通对话 Turn 不会自动续跑（"manual shutdown"
-stand-down，`docs/RUN_CONTINUITY.md`），需要在界面点 Continue；派发的 Worker 和
-Coordinator 唤醒由 project dispatch recovery 在新机启动后继续，丢失的 Worker
-checkout 在启动绑定时按登记路径从 WIP / checkpoint / input ref 重建
-（`docs/modules/project_integration.md`，"Restoration"），lane 用
-`python3 scripts/lane.py restore <branch>` 重建。正在跑的后台命令（构建、测试）
-随旧进程结束，不会迁移；Hope 等离机作业不受影响。第一次在新机启动要重建 runtime
-replica 和搜索 projection（backfill 期间搜索覆盖不完整），比平常慢。
-
-`refs/tofu/host-move/` 只是最后一道保险：平台自己的恢复不读它。确认新机上的工作
-都已恢复后，可以用 `git for-each-ref refs/tofu/host-move` 查看并按需删除；
-`data/host-state/` 同理。
+The Python host-state tool (virtualenv, host-move script and lane restore) was
+retired on 2026-12-04. Git is the checkout-state archive; the current
+storage lifecycle is in [`../NATIVE_STORAGE_LIFECYCLE.md`](../NATIVE_STORAGE_LIFECYCLE.md).

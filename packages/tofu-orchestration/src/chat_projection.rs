@@ -1,6 +1,6 @@
 //! Pure FlowExecutor-event projections for the chat-flow wire
-//! (`chat_flow_projection.py`), chat launch message extractors (`chat_launch.py`),
-//! and chat flow entry selection (`chat_flow_selection.py`, `chat_failure.py`).
+//! (`chat_flow_projection`), chat launch message extractors (`chat_launch`),
+//! and chat flow entry selection (`chat_flow_selection`, `chat_failure`).
 
 use serde_json::{json, Map, Value};
 
@@ -18,14 +18,7 @@ fn str_or_empty(v: Option<&Value>) -> String {
 }
 
 fn is_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(v)
 }
 
 pub fn flow_emits_for_role(role: &str) -> &'static str {
@@ -574,7 +567,7 @@ pub fn unavailable_selected_flow_reference(config: &Value) -> String {
     "inline".to_string()
 }
 
-// ── Stateful FlowEventAdapter translator (chat_flow_adapter.py) ─────────
+// ── Stateful FlowEventAdapter translator (chat_flow_adapter) ─────────
 
 fn is_planner_role(role: &str) -> bool {
     role == "planner"
@@ -614,7 +607,6 @@ fn merge_map(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mark_user_side(
     msg: &mut Map<String, Value>,
     role: &str,

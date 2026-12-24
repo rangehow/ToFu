@@ -1,397 +1,74 @@
 # Repository guidance
 
-This file is the single source of repository-wide rules for every coding agent;
-read it completely before changing code. Keep task quality as the primary
-objective, then minimize model turns and raw context growth without weakening
-verification.
+Single source of repository-wide rules for every coding agent; read completely before changing code. Keep task quality first, then minimize model turns and raw context growth without weakening verification.
 
-- A platform Worker, or any task bound to its own task worktree (its start
-  directory), works and commits there and saves with `integration_checkpoint`:
-  workspace isolation refuses its writes to every other checkout, a lane
-  included, and `scripts/lane.py` new/restore/use/save refuse inside it. Before
-  editing, and again before saving, it merges the shared checkout's branch into
-  that worktree when `git merge-base --is-ancestor <branch> HEAD` fails. The
-  lane and `git_land.py` workflow below serves agents working in the shared
-  checkout; `python3 scripts/lane.py remove <branch>` deletes a lane created by
-  mistake that holds no work.
-- Use isolated worktrees for sustained changes in a shared checkout. Never
-  reset, clean, or replace the shared tree to prepare a task. When other
-  (uncommitted or in-flight) work exists in the workspace, NEVER run
-  workspace-destroying commands such as `git checkout --`, `git checkout
-  <branch>`, `git switch`, `git restore`, `git stash`, `git reset --hard`,
-  or `git clean`: they can silently discard concurrent edits. Create each worktree
-  with `python3 scripts/lane.py new <branch>`: it creates the
-  branch on a fast local disk, recycles a landed lane's checkout, and binds
-  this conversation's project tools to the lane. Relative paths, the default
-  search/find root and `run_command`'s start directory resolve there from the
-  next tool call on; the shared checkout stays a read-only extra root, so an
-  explicit absolute canonical path is mapped to the lane (use `ToFu:path` to
-  read the shared copy). `python3 scripts/lane.py release` returns to the shared
-  checkout, `lane.py use <branch>` binds an existing lane, and `lane.py status`
-  shows the binding. A landing and every `lane.py new` sweep lanes whose branch
-  is already on trunk: a clean checkout is recycled and its branch deleted;
-  unmerged commits keep their checkout and are reported; unmerged working-tree
-  bytes are saved at `refs/tofu/lanes/<branch>` and the checkout is kept for
-  its writer (only `lane.py cleanup --force` recycles it after the save).
-  `lane.py list` shows saved work and `python3 scripts/lane.py restore
-  <branch>` recovers it. `lane.py cleanup` runs the sweep explicitly; the
-  current checkout and a lane bound to a conversation are not swept
-  automatically, so an active writer is never yanked. After every task round
-  that wrote in a lane, its working tree is committed to the lane branch and
-  the shared branch is merged forward; a sync conflict leaves the checkpoint
-  and appears as a next-round `[Trunk sync]` advisory.
-  Commits made in an isolated worktree
-  never reach the current branch by themselves: the
-  executing agent (the model — never the human user) must land them itself,
-  immediately once the worktree work is finished and verified, not later and
-  never as a hand-off: run `python3 scripts/git_land.py <branch>` from the
-  shared checkout. Unlike `git merge`, it does not refuse when other writers
-  have uncommitted edits in the same files; it carries those edits forward
-  with a three-way merge, recycles a lane's clean checkout for the next lane
-  and deletes the branch. It also sweeps every other lane whose branch is
-  already on trunk (see the lane lifecycle above). Known generated outputs are rebuilt from merged
-  sources; uncommitted sources and their outputs stay uncommitted. Do not
-  reset generated files to unblock it. If it refuses, nothing was changed;
-  follow its printed instruction (merge the current branch into the worktree
-  branch to resolve a real conflict, or rerun after another writer's
-  overlapping lines are committed). Landing uses fast in-memory ORT merge +
-  sub-second structural checks + atomic delta publication (`protected_step` is
-  held only during ~50ms publication, never during test runs; owner decision
-  2026-11-30). Merged-result verification runs asynchronously in the
-  Rust-backed Green Spine (`packages/tofu-workspace` `tofu-land`,
-  `refs/tofu/verified`, inspectable via `python3 scripts/lane.py green`): it
-  batches landed commits, CAS-advances `refs/tofu/verified` when green, and on
-  a reproduced regression bisects in O(log N) over failing nodeids,
-  auto-reverts only the culprit merge (`mainline=1`) while keeping siblings and
-  live uncommitted edits intact, creates `repair/<branch>-<sha>`, and
-  dispatches one repair Turn to the culprit's owner. Pass `--verify` only when
-  explicitly requesting synchronous pre-publication verification. A retriable
-  refusal — branch or generated-output conflict, overlapping uncommitted
-  checkout bytes, index lock, or operation in progress — is recorded by the
-  durable merge queue: the command prints `Queued ...` and exits 0. The queue
-  retries when the branch or shared branch moves and sends the lane's
-  conversation one automatic repair Turn with the printed steps. A permanent
-  refusal changes nothing and exits 1.
-  A `[Concurrent change]` notice means another conversation's unlanded work
-  or a landing touches your files: read their change (the notice prints the
-  command) and merge the current branch before verifying. A task is not
-  complete until its landing is accepted by the shared checkout: merged into
-  the current branch, or durably queued (`lane.py list` / `lane.py queue`
-  shows `landed`, `queued` or `blocked`). The merge commit's first parent is the pre-integration backup; the
-  tool prints it, so record that SHA in the final answer instead of creating
-  `backup/*` branches.
-- Start unfamiliar work with one bounded discovery batch over the owning
-  modules, contracts, tests, and current changes: use `rg`/`rg --files` and
-  targeted ranges instead of repeatedly reading one file at a time. Do not
-  dump the whole dirty worktree, full diffs, generated bundles, or large logs.
-  On this host's FUSE mount, prefer `git ls-files` and `git grep` over `find`/
-  `grep -r`: deep `find` walks intermittently return empty.
-- Worktree environment: symlink `node_modules` from the shared checkout (it is
-  gitignored); never run `npm install` in a worktree or under `data/`, which
-  re-resolves the shared tree. Run Python tests with the project
-  `.venv/bin/python3` explicitly whenever another environment (e.g. conda for
-  `node`) is on `PATH`; its `python3` makes results invalid evidence. A task
-  worktree's `.venv` is a bridge that resolves the shared checkout's packages;
-  when `make test` reports missing declared `test` dependencies, run
-  `make test-deps` (installs the `pyproject.toml` `test` extra into the shared
-  environment), never an ad-hoc `pip install`. The
-  command environment exports `PYTHONPATH=<shared checkout>`, so in a worktree
-  a `/tmp` probe (or any script that does not put the worktree first on
-  `sys.path`) imports the shared `lib`: prefix `PYTHONPATH=$PWD` and print
-  `lib.__file__` before trusting the result. Put command scratch under
-  `$TMPDIR` (`mktemp -d`), never at a fixed `/tmp/<name>` or beside the
-  checkout: in a task checkout `$TMPDIR` is that checkout's own scratch,
-  removed when its assignment is delivered or discarded. Under
-  heavy host load, fixed test deadlines (test bundling, bundle canary) can
-  expire: rerun those failures serially before attributing them to a change.
-- Run Rust Cargo build/test/check/clippy locally in the owning crate. Owner
-  decision 2026-11-27: “我们Rust不要采用远端构建了，以后就本地构建就好了。”
-  This supersedes the old Hope/DolphinFS requirement and remote rerun rule.
-  Follow `docs/RUST_BUILDS.md` for offline verification, the legacy entry's
-  explicit refusals, and the still-pending source-bound post-build oracles.
-  Do not delete another user's targets or caches, and do not treat a local
-  test as deployment or provenance certification.
-- New backend runtime code is Rust. Owner decision 2026-11-30: “I want all
-  backend code added from now on to be Rust rather than Python.” Author each new
-  backend owner, module, service, route surface, or durable-state authority in
-  the existing Cargo workspace, through the phase that owns it. Do not add a new
-  Python backend module or a second implementation/state authority for an
-  existing owner. Python remains allowed for behavioral oracles, tests, fixtures
-  and generators that verify or derive a Rust path, build/release and `debug/`
-  inspection tooling, and thin glue at an already-declared boundary; name any
-  exception in the change. `docs/MONOREPO.md` owns the decision;
-  `docs/RUST_REWRITE_EVIDENCE.md` owns the phased parity gates. A big-bang
-  rewrite stays rejected.
-- Use `docs/README.md` as the first-hop map to the owning module and contract;
-  `docs/catalog.json` is the machine-readable documentation inventory. Change
-  the authority first, then derive generated clients and bundles. Edit
-  retained browser code in `frontend/src/runtime/sections/`, never the
-  generated `app-runtime.js`. Edit styles in
-  `frontend/src/styles/{application,settings}/`, never generated files under
-  `static/`.
-- Repo-root local trees that are untracked on purpose (gitignored): `promo/`
-  (marketing HTML/PNGs) and `codex/` (a local vendored Codex CLI checkout used
-  for comparison/evaluation). Neither is a runtime dependency of tracked code:
-  `lib/oauth/codex*` and `lib/skills/paths.py` spawn a `codex` binary and scan
-  `.codex/skills` by name only. Do not track or delete these trees.
-- Generated Python modules follow the package-local `generated_*.py` (or
-  `*_generated.py` where the name predates the convention) prefix, never loose
-  hand-mixed names in a package root. See CONTRIBUTING.md “Generated files”.
-- Batch independent read-only inspections with the live tools' documented
-  batching or parallel-call interface. Tool schemas, not repository examples,
-  define the available names, arguments, and execution semantics. Return only
-  evidence needed for the next judgment.
-- Background long commands with `run_command(background=true)` when useful.
-  The receipt and the tool description say whether the completion reaches you
-  automatically: only a task that owns its conversation turn is woken with it.
-  A swarm worker or other delegated run collects its handle with `poll` before
-  it finishes; a leaf worker's `poll` and `kill` reach only the `bg_*` commands
-  it started. A headless API request runs every command in the foreground. Use
-  `poll` with a bounded wait only when no useful work remains. Never busy-poll
-  or infer success from an absent session. Keep user progress updates within
-  60 seconds.
-- Add or update the smallest executable specification for the behavior, then
-  use a test ladder: smallest relevant tests first, then neighboring contracts,
-  then broad gates once the worktree is stable. Do not rerun an unchanged suite.
-  Default Python development checks use `make test TESTS="tests/<owner>/..."`
-  (or `.venv/bin/python3 scripts/verify.py run <paths>`); bare `make test` selects current changes
-  and `make test-plan` explains them. Use direct pytest for case-level debugging
-  or specialized markers; domain, coverage and release gates remain required.
-  In a clean, committed lane, run final test files through
-  `python3 -m lib.project_mod.landing_verification record <test files>` from
-  that lane; it checks the committed revision and records the runs, so later
-  verification of unchanged inputs reuses them.
-  With concurrent writers, report that a full-suite result is a moving target.
-- Update the owning current-state document with the change; delete superseded
-  plans instead of leaving an archive beside authoritative documentation.
-- Batch mechanical edits, but inspect and test semantic boundaries separately.
-  Preserve fault injection, rollback, authority, and user-visible error behavior.
-- Before finishing a tool-heavy task, run
-  `python3 audit_codex_session.py <rollout.jsonl>` when a session path is
-  available. Treat fewer calls as a win only when the same correctness checks
-  and required evidence still pass.
+The repository is **Rust-only** (Python backend, tests, oracles, reverse-proxy, and build tooling were retired; do not reintroduce Python). Every first-party Rust crate lives in **one unified root Cargo workspace** (`Cargo.toml` + single `Cargo.lock`: **42 crates** — 41 under `packages/` plus `plugins/tofu-trading`), with zero `libtofu_db.so` FFI bridge and zero transitive `tofu-db` client dependencies.
 
-# High-value entry points
+## Worktree, discovery, and build workflow
 
-- Application assembly: `lib/app/app_assembly.py`
-- HTTP blueprints: `routes/__init__.py`
-- Conversation protocol: `contracts/conversation_sync_v3.yaml`
-- API and event contracts: `docs/contracts/API_CONTRACT.md`,
-  `docs/contracts/EVENTS.md`
-- Durable state: `lib/storage/` and `lib/storage_authority_sql/`
-- Task execution: `lib/tasks_pkg/` and `lib/agent_core/`
-- Browser source: `frontend/src/`
-- Architecture: `docs/ARCHITECTURE.md`
+- **Worktrees & landing**: A task bound to its own worktree works and commits there and saves with `integration_checkpoint` (merge the shared branch in before editing and before saving when `git merge-base --is-ancestor <branch> HEAD` fails). For sustained edits in a shared checkout, use `git worktree add <dir> -b <branch>`. When other work exists, NEVER run workspace-destroying commands (`git checkout --`, `git checkout <branch>`, `git switch`, `git restore`, `git stash`, `git reset --hard`, `git clean`). The executing agent (never the user) lands finished, verified worktree commits immediately via `tofu-project-cli land <branch> --into <checkout>` (`target/release/tofu-project-cli`, built via `cargo build --locked --release -p tofu-project --bin tofu-project-cli`) and resumes interrupted runs with `tofu-project-cli recover-landing`. A `[Concurrent change]` notice requires reading that change and merging the target branch before verifying. A task that must land is complete **only** once its verified source commit is in the destination branch (`git merge-base --is-ancestor <source> <target>`). Record the merge commit's first parent as the pre-integration backup. See `docs/modules/project_integration.md` ("Landing worktree branches").
+- **Bounded discovery**: Start unfamiliar work with one bounded batch over owning modules, contracts, tests, and diffs using `rg`/`rg --files` and targeted line ranges. On this host's FUSE mount, prefer `git ls-files` and `git grep` over deep `find`/`grep -r`.
+- **Environment & scratch**: Symlink `node_modules` from the shared checkout in a worktree (never `npm install` in a worktree or under `data/`). Put scratch under `$TMPDIR` (`mktemp -d`), never a fixed `/tmp/<name>` or beside the checkout. Rerun host-load deadline failures serially before attributing them to a change. Untracked repo-root trees `promo/` and `codex/` are intentionally gitignored local inputs (`packages/tofu-agent-runtime/` only spawns `codex` / scans `.codex/skills` by name); never track or delete them.
+- **Local Rust builds** (owner decision 2026-11-27): Run `cargo build`/`test`/`check`/`clippy`/`fmt` locally in the unified root workspace (follow `docs/RUST_BUILDS.md`; never delete another user's targets or treat local tests as deployment provenance).
+- **Single authority & generated code**: Use `docs/README.md` and `docs/PACKAGE_MAP.md` as 1-hop maps; `docs/catalog.json` is the inventory. Change contracts first (`contracts/`), then run `make contracts` (`make contracts-check` verifies all 168 generated files). Generated Rust lives beside its consumer as `generated_*.rs` (or legacy `*_generated.rs`). Edit browser code in `frontend/src/` (retained runtime in `frontend/src/runtime/sections/`, never generated `app-runtime.js`) and styles in `frontend/src/styles/{application,settings}/` (never `static/`).
+- **Execution & verification ladder**: Batch independent read-only inspections; background long commands with `run_command(background=true)` (`poll`/`kill` when delegated; never busy-poll; update user within 60s). Add/update the smallest executable spec first, then climb the ladder:
+  - Focused crate test: `cargo test --locked --offline -p <crate> [<test>]`
+  - Fast core workspace: `make test` | Composed suites: `make test-api`, `make test-engine`, `make test-storage`, `make test-frontend`
+  - Whole workspace & gates: `make fmt`, `make clippy`, `make package-map-check`, `make docs-paths-check`, `make contracts-check`, `make test-full`, `make ci`
+- Batch mechanical edits, but inspect and test semantic boundaries (fault injection, rollback, authority, typed errors) separately. Update the owning current-state doc with the change and delete superseded plans instead of archiving them in `docs/`. Review tool calls before finishing; fewer calls win only when the same verification passes.
+- **The frontend bundle is an artifact, never an assumption**: `static/vite` is gitignored build output, so a checkout can be complete and still have no servable UI. `scripts/frontend_bundle_digest.mjs` is the single measurement (manifest digest + tree digest over the files the manifest reaches); `scripts/deploy_local.sh` asserts it on every path that would serve it (exit `28` missing / `29` malformed / `30` not the audited or not the served bundle), records `frontend.source: checkout` plus both digests in the deploy receipt, and `scripts/smoke_server.sh` requires the page's module script to be a chunk the served manifest names. Never reintroduce a tracked manifest file inside `static/vite`, and never add a deploy path that publishes without asserting the bundle.
+- **Agent-native live verification & shipping** (`packages/tofu-xtask/src/ship/`, `docs/RUST_BUILDS.md`): Never shelve post-restart live verification because of deploy complexity.
+  - Inside any feature worktree (zero risk to live port 15000): run `make verify-live [VERIFY_ARGS="--probe GET:/api/path:200,401 --verify-cmd '...' --json"]` to boot an isolated ephemeral `tofu-server` against the checkout's real `static/vite` bundle, run `smoke_server.sh` + probes, and verify a real `SIGTERM` restart cycle on the same data directory.
+  - After landing to `main`: run `make ship [SHIP_ARGS="--probe ... --verify-cmd '...' --json"]` (`make ship-plan` for dry-run). It computes the exact minimal build set from `cargo metadata` vs the live server (zero-downtime attested frontend refresh when no runtime crate changed; incremental targeted Rust compile reusing untouched published binaries otherwise), restarts cleanly with persistent scratch, runs post-restart smoke + probes with automatic rollback on failure, and emits a structured JSON verdict.
 
-# Registering models
+## High-value entry points (1-hop map)
 
-- Adding or changing a model must follow `docs/MODEL_REGISTRATION.md` and the
-  shared `lib/model_routing/registration.py` admission boundary. Use maintained
-  exact catalog rules first; if facts are missing, search official creator and
-  provider documentation and submit evidence, release date, prices/units,
-  context, capabilities, and explicit reasoning support/efforts/default/off
-  behavior. If evidence is unavailable, report the gap; never invent values
-  or bypass admission by writing runtime storage. Incomplete facts may be saved
-  only as a non-callable draft through the shared admission boundary.
+- **Server & HTTP/SSE/WS front**: `packages/tofu-server/` (including `src/execution_host/` and `src/native_execution/`), `packages/tofu-front-rs/host/` (O(1) prefix dispatcher, `src/routes/`, native `reqwest` client, `src/push/` PushHub, `src/licensing/`, `src/desktop_domain/`)
+- **Execution & agent loop**: `packages/tofu-server/src/execution_host/`, `packages/tofu-core-rs/` (in-process domain tools + `src/tools_catalog/`), `packages/tofu-tasks/`, `packages/tofu-runtime/` (checkpoint journal, lease control, terminal fences)
+- **Durable state & search**: `packages/tofu-db/` (personal default TofuDB with native gram-posting search projection), `packages/tofu-sql-authority/` (SQLite/PostgreSQL), `packages/tofu-storage-client/`, `packages/tofu-harness-index/` (standalone zero-unsafe BM25+HNSW library crate)
+- **Lifecycle & CLI**: `packages/tofu-manager/`, `packages/tofu-cli/` (`tofu`), `packages/tofu-xtask/`
+- **Contracts, browser & docs**: `contracts/`, `packages/tofu-contracts/`, `packages/tofu-api-contracts/` (HTTP/OpenAPI route registry), `frontend/src/`, `docs/README.md`, `docs/PACKAGE_MAP.md`, `docs/ARCHITECTURE.md`
 
-# Debugging with a conversation ID
+## Registering models
 
-When the user pastes a conversation ID (e.g. `mt18xr3wfs0rbq`, copied via the
-sidebar copy-ID button / any `data-conv-id` attribute), the FIRST step is:
+Follow `docs/MODEL_REGISTRATION.md` and `packages/tofu-model-routing/`. Use exact catalog rules first; if facts are missing, verify official creator/provider docs (release date, prices/units, context, capabilities, reasoning efforts/default/off). Never invent values or bypass admission by writing runtime storage; save incomplete facts only as a non-callable draft through the admission boundary.
 
-    python3 debug/inspect_conversation.py <conv_id>
+## Debugging with a conversation ID
 
-Do NOT hand-query sqlite or guess table names. The script is read-only and
-reports in one pass the stores referencing the ID, full metadata, the
-transcript (projected exactly like the server renders it), compaction
-summaries/receipts, and matching `logs/app.log` / `logs/access.log` lines.
-Flags: `--full`, `--raw`, `--json`, `--context`, `--logs N` / `--no-logs`,
-`--log-match REGEX`, `--db PATH`, `--user-id N`, `--api-url ORIGIN` /
-`--api-token-env NAME`, `--logs-dir PATH`, `--tools`, `--no-anomalies`.
+When given a conversation ID (e.g. `mt18xr3wfs0rbq`), ALWAYS start with:
 
-Storage has one selected authority: native TofuDB or the SQL Sidecar;
-`TOFU_STORAGE_MODE` is retired. Preserve the configured native backend; never
-switch stores to work around a failure. With no source flags the inspector
-follows the configured backend: for SQLite it resolves the live fastpath; for
-TofuDB it auto-discovers the running application's loopback API (configured
-`PORT`, default 15000) and reads through the v4 conversation endpoints. Use
-`--db` only for an explicitly verified offline SQLite override, `--api-url` to
-target a different application. Backend selection and diagnostic limits live
-in `docs/STORAGE.md`.
+```sh
+tofu inspect-conversation <conv_id>
+```
 
-Runtime facts that shortcut diagnosis:
+Never hand-query SQLite or guess table names. This read-only command reports referencing stores, metadata, projected transcript, compaction receipts, and matching logs (`--help` for flags). Storage has one selected authority (TofuDB or SQL Sidecar; `TOFU_STORAGE_MODE` is retired) — never switch stores to work around a failure. Without flags, the inspector follows the configured backend (`--db` only for verified offline SQLite, `--api-url` for another loopback port; see `docs/STORAGE.md`).
 
-- Tasks run in two processes: the API host (`server.py`) and the resident
-  execution host (`serverctl_pkg/execution_host.py`). Process-local state
-  (steers, background-command registries, idle checks, swarm sessions) does
-  not cross them; an API route that must reach it uses the private execution
-  control (`lib/tasks_pkg/command_control_runtime.py`). Locate a task's
-  process (`py-spy dump --nonblocking <pid>`) and read both processes' logs
-  before blaming a tool. Search logs with `rg -a`.
-- Logs name a shell command by `cmd_bytes`/`cmd_sha256` and its `conv=`/
-  `call=` ids, never its text (docs/LOGGING.md, "Commands are logged by
-  identity"): grep the call id, and read the text in the transcript
-  (`debug/inspect_conversation.py --tools` prints each round's `call=`).
-- Restart and lifecycle outcomes are recorded only in
-  `logs/server-manager.log`; a browser-initiated restart cannot report them.
-- A merged fix is live only after the owning process restarts; storage also
-  needs a matching engine build (`serverctl_pkg.native_engine.source_fingerprint`).
-  Compare the running build with the merged source before concluding a fix
-  failed.
+Runtime facts:
+- Tasks span two processes (`tofu-server` and the resident `tofu-engine`): the start/steer/abort owner lives in `packages/tofu-server/src/execution_host/`, and process-local state (steers, background commands, idle checks, swarms) crosses via private execution control in `packages/tofu-core-rs/src/engine/serve.rs` and `packages/tofu-server/src/execution.rs`. Read both logs with `rg -a`.
+- Shell commands are logged by `cmd_bytes`/`cmd_sha256` and `conv=`/`call=` (`docs/LOGGING.md`), never command text; read text via `tofu inspect-conversation --tools`.
+- Restart outcomes live only in `logs/server-manager.log`. A merged fix is live only after the owning process restarts with a matching build (`tofu-manager` source fingerprint + engine `--build-info`).
+- Project toolchains live in `tofu.toolchains.json` and load automatically into `run_command` and Workers (`docs/PROJECT_TOOLCHAINS.md`); never source `env.sh` or install tools per task. Delegate work needing independent auditing with `delegate_project_work`'s `review` loops (`docs/PROJECT_COORDINATION.md`).
 
-- A project's persistent toolchains (TeX Live, a Python/conda env, a CLI) live in
-  its root `tofu.toolchains.json`: location on persistent storage (never `/tmp`),
-  PATH entries, variables and the install recipe. Every `run_command` of that
-  project and every Worker gets them automatically; never source an `env.sh` or
-  install tools per task. See `docs/PROJECT_TOOLCHAINS.md`. A lead delegates work
-  whose defects a self-check misses (papers, data, claims, references) with
-  `delegate_project_work`'s `review`: independent reviewer Workers re-audit until
-  every role passes or reports an impasse, and the lead only polls the returned
-  review_loop_id. See `docs/PROJECT_COORDINATION.md`, "Review loops".
+## Tool and harness quality
 
-# Tool and harness quality
+The harness (model-facing tools, `debug/` & `scripts/`, MCP servers, tool schemas, this guide) is part of the product (`docs/AGENT_CAPABILITY_GUIDE.md`: fix the chassis, not the caller).
+- Track incidental defects (tool, invocation, expected vs observed, impact); never silently route around them. Reproduce outside task context first.
+- Fix locally (failing spec first, separate commit) when the defect can corrupt results or is local/testable without changing public contracts; fix the mechanism, not only the instance. Never encode a workaround as contract, test, or doc prose.
+- Report instead of fixing when the change crosses an authority/contract or displaces the user's task; a repeated defect becomes a project memory and must be fixed or escalated.
 
-The harness — model-facing tools, the scripts under `debug/` and `scripts/`, MCP
-servers, tool schemas and descriptions, and this guidance — is part of the
-product, not a fixed backdrop. A defect you hit while doing a task is evidence
-about that harness, and fixing it is part of the job. Same principle as
-`docs/AGENT_CAPABILITY_GUIDE.md`: fix the chassis, not the caller.
+## Standing design principles
 
-- Track incidental findings while you work: tool, exact invocation, expected vs
-  observed, and whether the task result was affected. Never silently route
-  around a defect — name the workaround and its residual risk in the final
-  answer.
-- Reproduce it without the task's context before blaming the tool. Misuse, a
-  stale assumption, or a documented limitation is not a defect; say which it
-  was and continue.
-- Fix it before finishing the task when the defect can corrupt a task result,
-  or when the fix is local, testable in the existing ladder, and changes no
-  public contract or schema. Add the failing specification first, keep the
-  harness fix as its own commit, and state the fix plus its verification in the
-  final answer.
-- Fix the mechanism, not only the instance: the missing validation, vague
-  error, misleading tool description, or absent guardrail that allowed the
-  defect to happen.
-- Never encode a workaround as the contract: no caller-side fallback for a tool
-  that should be fixed, no test asserting the buggy behavior, no document
-  sentence that makes the defect the intended API.
-- Report instead of fixing when the change crosses an authority or contract,
-  spans owners, or would displace the user's task. Give the finding, the
-  smallest proposed fix, and what you did not verify.
-- The task stays primary. Do not turn a delivery into a harness project, do not
-  "optimize" tools you merely found inelegant, and stop when a fix outgrows the
-  small-local rule above. A defect reported once and hit again is no longer
-  report-only: record it as a project memory and fix it or escalate with a
-  concrete proposal.
+Five long-term product constraints govern every change:
 
-# Design principles (standing constraints)
+1. **Single-user performance now, enterprise multi-user later.** Do not build multi-tenancy yet, but preserve evolution seams: explicit user/tenant identity passed to repositories (never globals), single default-deny authn/authz middleware boundary, swappable storage (TofuDB / SQLite / Postgres with no dialect or path leakage), stateless handlers with declared session stores. Flag any unavoidable single-user shortcut with `TODO(enterprise)`.
+2. **Code is written for language models to read, not humans.** Explicit over implicit; sharp module boundaries; single machine-readable contracts (`docs/contracts/API_CONTRACT.md`, `docs/contracts/EVENTS.md`) with generated consumers; 1-hop discoverability; non-trivial decisions record Problem, Decision, and Alternatives considered in the owning `docs/` authority; tests are executable specs; follow `docs/DEFENSIVE_PATTERNS.md` for lifecycle/concurrency/teardown; all Tofu-owned outbound networking uses the shared network authority (`docs/NETWORK.md`).
+3. **Hardware never limits work** (owner decision 2026-10-24; `docs/RESOURCE_CONTROL.md`). CPU count, affinity/cgroup quota, memory headroom, RSS, and pressure NEVER size, cap, queue, refuse, shrink, recycle, or kill user work. Every launch setting declares a class in `contracts/resource_policy_v1.json` (enforced by `packages/tofu-manager/src/resource_policy.rs`): `unlimited` (admission, concurrency, fan-out; `ResourceClass::Unlimited`), `fixed` (hardware-independent idle-reuse hints, retry budgets, deadlines), or evict-only `retention` (caches, TTLs, logs, replay windows, disk budgets). Executors start every accepted job; OOM is left to the OS; reclaim caches, never durable user state; load heavy optional capabilities lazily; measure persistent-growth changes. Changing `resource_policy_v1.json` / `resource_policy.rs` requires a new owner decision.
+4. **Find commonality before adding machinery.** Chat, Goal, and deliverables reuse the existing invocation, coordination, Turn projection, and rendering owners — vary prompts, capabilities, actor policy, and graph paths via explicit policy ports, not duplicate loops. Synthetic users never inherit human authorization except via the owner's audited, revocable standing delegation (owner decisions 2026-11-06 & 2026-11-25: leads act, never speak, for the owner; `docs/ROUTER.md` R9).
+5. **Optimizations add no tuning hyperparameters** (owner decision 2026-10-28). Win by better algorithms, data structures, batching, exact invalidation caching, lazy loading, or deleting redundant paths — NEVER by adding magic thresholds, caps, quotas, top-k limits, truncation sizes, sampling rates, cutoffs, debounce windows, extra timeouts/retries, or tuning env vars/flags. A constant is allowed only when an external protocol/provider limit or correctness/liveness contract defines it (defined once, named after that source). Removing an arbitrary knob is itself a valid optimization.
 
-Five long-term product constraints govern every change in this repo.
+Keep this file short and stable; detailed rationale lives in `docs/` (`docs/ENTERPRISE_EVOLUTION.md`).
 
-1. **Single-user performance now, enterprise multi-user later.** Do not build
-   multi-tenancy features yet, but never hardcode single-user assumptions into
-   core logic. Preserve evolution seams:
-   - Data access goes through a repository/ownership layer; user/tenant
-     identity is an explicit parameter, not a module-level global.
-   - Authn/authz decisions belong at one middleware boundary, default deny.
-   - Storage stays swappable (TofuDB / SQLite / Postgres); no SQL dialect or filesystem
-     path assumptions leak outside the storage layer.
-   - Request handlers stay stateless; session state lives in declared stores
-     with explicit lifecycles.
-   - Any new "there is exactly one user" shortcut is architecture debt: avoid
-     it, or flag it explicitly in the change with a TODO(enterprise) marker.
+## Directory guidance
 
-2. **Code is written for language models to read, not humans.**
-   - Explicit over implicit: self-describing names, no magic, no hidden
-     conventions; module boundaries stay sharp.
-   - Single source of truth: contracts and schemas are defined once and are
-     machine-readable (docs/contracts/API_CONTRACT.md, docs/contracts/EVENTS.md); everything else
-     is derived or generated.
-   - Discoverability: stable directory semantics; each module header states
-     its responsibility, entry points, and dependencies so a model can locate
-     the right context in one hop.
-   - Decisions leave traces: record the "why" in the owning authority doc
-     under `docs/`; completed work lives in Git history (see `docs/README.md`).
-     A non-trivial decision names its Problem, Decision, and Alternatives
-     considered; a record with no defeated alternative invites re-litigation.
-     Tests serve as executable specifications.
-   - Lifecycle, concurrency, subprocess, and teardown work follows
-     `docs/DEFENSIVE_PATTERNS.md`.
-   - Small, verifiable increments following the test ladder above.
-   - All Tofu-owned outbound networking uses the shared network authority
-     (`docs/NETWORK.md`). New subscriptions, SDK clients and integrations
-     inherit its proxy/bypass, route-health and recovery policy; never add
-     another domain-local route selector or blind request retry loop.
-
-3. **Hardware never limits work.** Owner decision 2026-10-24; a fixed policy,
-   not a tuning opportunity (`docs/RESOURCE_CONTROL.md`, "Hardware never
-   limits work"). CPU count, affinity/cgroup CPU quota, memory capacity or
-   headroom, process RSS and cgroup pressure never size, cap, queue, refuse,
-   shrink, recycle or kill user work. Do not reintroduce probe-derived worker
-   or task ceilings, memory-headroom or RSS refusals, worker recycling,
-   memory-driven capacity shrinking, per-profile worker formulas, or "server
-   busy / at capacity" errors for local capacity, however well-intentioned.
-   - Every launch setting declares a class in
-     `contracts/resource_policy_v1.json`: `unlimited` (admission, concurrency
-     and fan-out; always `runtime_guards.UNLIMITED`); `fixed` (idle-reuse
-     hints of demand-driven pools, retry budgets, deadlines), a
-     hardware-independent constant; only evict-only `retention` (caches, TTLs,
-     logs, replay windows, disk budgets) may follow the launch probe.
-   - Executors start every accepted job. Memory exhaustion is left to the
-     operating system; best-effort cache relief never blocks work.
-   - Durable user state is distinct from reconstructible transport/cache data;
-     reclaim the latter, never weaken durability or silently delete the former.
-   - Heavy optional capabilities load lazily or run behind a worker boundary
-     so they never tax startup or idle.
-   - A change that affects persistent growth or retention includes a
-     measurement and updates the owning operations contract.
-   - `tests/meta/test_hardware_never_limits_work.py` is the executable form of
-     this rule. Changing it requires a new explicit owner decision recorded in
-     the authority doc, never an agent's judgment.
-
-4. **Find commonality before adding machinery.** Chat, Goal and
-   specialized deliverables reuse the existing invocation, coordination, Turn
-   projection and rendering owners. Modes vary prompts, capabilities, actor
-   policy and graph paths, not model/tool loops or presentation state machines.
-   Inspect the common owner first; extend it with explicit policy ports where
-   needed, and remove redundant paths with behavioral parity tests. Synthetic
-   users never inherit human authorization, except through the owner's
-   audited, revocable, standing delegation (owner decision 2026-11-06;
-   standing form 2026-11-25: the leads act, never speak, for the owner;
-   `docs/ROUTER.md` R9), and domain-specific verification,
-   learning and durable settlement remain explicit rather than flattened away.
-
-5. **Optimizations add no tuning hyperparameters.** Owner decision
-   2026-10-28. An optimization wins by doing less or smarter work: a better
-   algorithm or data structure, batching, exact caching with explicit
-   invalidation, lazy loading, or deleting redundant paths. It never adds a
-   knob that constrains what the product does or how well it does it: no
-   magic thresholds, caps, quotas, top-k or result counts, truncation sizes,
-   sampling rates, heuristic cutoffs, batch/window/debounce intervals, extra
-   timeouts or retry counts, and no new env var, setting or feature flag
-   introduced to tune, gate or "safely" limit the change.
-   - A constant is acceptable only when something outside the optimization
-     defines it: an external protocol, provider or API limit, or a
-     correctness/liveness contract (deadline, retry budget) recorded in its
-     owning contract. Define it once, named after that source.
-   - If the gain exists only at a tuned value, it is not an optimization:
-     find the structural fix or leave the code unchanged.
-   - Removing an existing arbitrary knob is itself a valid optimization.
-
-Keep this file short and stable; detailed rationale and audit results live in
-docs/ (see docs/ENTERPRISE_EVOLUTION.md).
-
-# Directory guidance
-
-- A nested `AGENTS.md` augments this file for its subtree; the closest file is
-  the operational map for that code. Do not repeat root-level invariants in
-  child files.
-- Add or revise a child guide when a directory gains a distinct owner,
-  source-of-truth, generated boundary, or verification path. Keep durable
-  product behavior in the referenced contract or domain document, not here.
-- The canonical filename is uppercase `AGENTS.md`; do not add per-agent copies
-  such as `CLAUDE.md`.
-- Generated, vendored, runtime, and user-data trees do not receive local
-  guidance. In particular, do not add guides under `static/`, `dist/`,
-  `build/`, `uploads/`, `data/`, `logs/`, dependency caches, `.tofu*`, or
-  evaluation workdirs; edit and document their source owner instead.
+- Nested `AGENTS.md` files augment this file for their subtree without repeating root invariants; revise when a directory gains a distinct owner, source-of-truth, generated boundary, or verification path.
+- Canonical filename is uppercase `AGENTS.md` (never `CLAUDE.md`). Do not add guides under generated, vendored, runtime, or user-data trees (`static/`, `dist/`, `build/`, `uploads/`, `data/`, `logs/`, `.tofu*`).

@@ -9,17 +9,21 @@ description = "External agent runtime contracts and vendor CLI adapters"
 [lib]
 path = "src/lib.rs"
 
-[[bin]]
-name = "tofu-agent-runtime"
-path = "src/main.rs"
-
 [dependencies]
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
-sha2 = "0.10"
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "=3.27.0"
+tempfile.workspace = true
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

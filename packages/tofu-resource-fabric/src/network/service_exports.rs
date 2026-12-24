@@ -166,6 +166,16 @@ impl NetworkServiceExport {
             .is_none_or(|owner| owner == home_id)
     }
 
+    pub(crate) fn is_standing_export(&self, home: &NodeId, now: f64) -> bool {
+        self.is_active(now)
+            && self.belongs_to_home(home)
+            && self.home_allowed
+            && self.node_exported
+            && self.resource_allowed
+            && self.allows_task_scope(None)
+            && self.data_policy.allowed_environments.is_empty()
+    }
+
     pub fn allows_consumer(&self, consumer: &NodeId) -> bool {
         self.allowed_consumers.is_empty() || self.allowed_consumers.contains(consumer)
     }
@@ -256,9 +266,13 @@ pub fn evaluate_export_permission(
     let same_home = export.belongs_to_home(home_id);
     let home_allowed = export.home_allowed && active && same_home;
     let node_exported = export.node_exported && active;
-    let resource_allowed = export.resource_allowed
-        && export.allows_consumer(consumer_node_id)
-        && export.allows_task_scope(task_scope);
+    let consumer_allowed = if export.service_scope == super::tcp_service::FEATURE {
+        super::tcp_service::allows_consumer(export, consumer_node_id, home_id)
+    } else {
+        export.allows_consumer(consumer_node_id)
+    };
+    let resource_allowed =
+        export.resource_allowed && consumer_allowed && export.allows_task_scope(task_scope);
 
     // Task-scoped egress REQUIRES an explicit active TaskNetworkGrant for the task.
     // Service relay and network gateway honor an explicit task grant if present,

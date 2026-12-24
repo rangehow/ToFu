@@ -1,12 +1,11 @@
 //! Pure-Rust `lib/project_dispatch/` continuity contract expansion, scope changes,
 //! request budget accounting, and publication views:
-//! - `continuity_contract.py`
-//! - `scope_changes.py`
-//! - `request_budget.py`
-//! - `publication.py`
+//! - `continuity_contract`
+//! - `scope_changes`
+//! - `request_budget`
+//! - `publication`
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::dispatch_core::{
@@ -14,96 +13,15 @@ use crate::dispatch_core::{
 };
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
-
-/// Pure-Rust RFC 3174 SHA-1 (used solely for RFC 4122 UUIDv5 determinism in `command_identity`).
-pub(crate) fn sha1_bytes(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x67452301;
-    let mut h1: u32 = 0xEFCDAB89;
-    let mut h2: u32 = 0x98BADCFE;
-    let mut h3: u32 = 0x10325476;
-    let mut h4: u32 = 0xC3D2E1F0;
-
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, h) in [h0, h1, h2, h3, h4].iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&h.to_be_bytes());
-    }
-    out
-}
+use tofu_bytes_util::sha256_hex;
 
 pub fn uuidv5_from_bytes(namespace: &[u8; 16], name: &str) -> String {
-    let mut buf = Vec::with_capacity(16 + name.len());
-    buf.extend_from_slice(namespace);
-    buf.extend_from_slice(name.as_bytes());
-    let digest = sha1_bytes(&buf);
-    let mut b = [0u8; 16];
-    b.copy_from_slice(&digest[..16]);
-    b[6] = (b[6] & 0x0f) | 0x50;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    )
+    uuid::Uuid::new_v5(&uuid::Uuid::from_bytes(*namespace), name.as_bytes()).to_string()
 }
 
 /// RFC 4122 UUIDv5 with `uuid.NAMESPACE_URL` (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`).
 pub fn uuidv5_url(name: &str) -> String {
-    const NAMESPACE_URL: [u8; 16] = [
-        0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30,
-        0xc8,
-    ];
-    uuidv5_from_bytes(&NAMESPACE_URL, name)
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes()).to_string()
 }
 
 pub fn parse_uuid_bytes(s: &str) -> ProjectResult<[u8; 16]> {
@@ -111,15 +29,17 @@ pub fn parse_uuid_bytes(s: &str) -> ProjectResult<[u8; 16]> {
         .trim()
         .trim_start_matches("urn:uuid:")
         .trim_matches(|c| c == '{' || c == '}');
-    let hex: String = stripped.chars().filter(|&c| c != '-').collect();
-    if hex.len() != 32 {
-        return Err(ProjectError::value("badly formed hexadecimal UUID string"));
+    let bad = || ProjectError::value("badly formed hexadecimal UUID string");
+    // Validate the ASCII hex alphabet on bytes *before* slicing: a multi-byte
+    // scalar of the right total length would otherwise split mid-character.
+    let hex: Vec<u8> = stripped.bytes().filter(|byte| *byte != b'-').collect();
+    if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return Err(bad());
     }
     let mut out = [0u8; 16];
-    for i in 0..16 {
-        let byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|_| ProjectError::value("badly formed hexadecimal UUID string"))?;
-        out[i] = byte;
+    for (index, pair) in hex.chunks_exact(2).enumerate() {
+        let text = std::str::from_utf8(pair).map_err(|_| bad())?;
+        out[index] = u8::from_str_radix(text, 16).map_err(|_| bad())?;
     }
     Ok(out)
 }
@@ -162,7 +82,7 @@ fn check_positive_revision(value: &Value) -> ProjectResult<i64> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Continuity Contract (`continuity_contract.py`)
+//  Continuity Contract (`continuity_contract`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn contract_expand_schema(
@@ -262,7 +182,7 @@ pub fn contract_expand_schema(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Scope Changes (`scope_changes.py`)
+//  Scope Changes (`scope_changes`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn sc_inline_schema(contract: &Value, name: &str) -> ProjectResult<Value> {
@@ -356,7 +276,6 @@ pub fn sc_check_cancellation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn sc_append_plan(
     value: &Value,
     request: &Value,
@@ -515,6 +434,9 @@ pub fn sc_append_plan(
     notif_recipients.insert(coordinator_id.to_owned());
     for row in selected {
         let rev = row["grant"]["revision"].as_i64().unwrap_or(0);
+        let revoked_revision = rev.checked_add(1).ok_or_else(|| {
+            ProjectError::project_dispatch("Scope change grant revision is exhausted")
+        })?;
         let rec = row["request"]["recipientId"]
             .as_str()
             .unwrap_or("")
@@ -525,7 +447,7 @@ pub fn sc_append_plan(
         revocations.push(json!({
             "assignmentId": row["id"],
             "grantRevision": rev,
-            "revokedRevision": rev + 1,
+            "revokedRevision": revoked_revision,
             "recipientId": rec,
             "execution": exec,
             "cancellation": {"state": cancel_state, "status": "", "error": ""},
@@ -806,7 +728,7 @@ pub fn sc_record_outcome(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Request Budget (`request_budget.py`)
+//  Request Budget (`request_budget`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn budget_row<'a>(value: &'a Value, identity: &str) -> ProjectResult<&'a Value> {
@@ -968,7 +890,7 @@ pub fn budget_request_view(source: &Value, usage_val: &Value) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Publication (`publication.py`)
+//  Publication (`publication`)
 // ═══════════════════════════════════════════════════════════════════
 
 const UNSETTLED_RECOVERY: &str =
@@ -1177,7 +1099,6 @@ pub fn pub_held_conflict(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn pub_project_delivery_view(
     task_id: &str,
     row: &Value,
@@ -1288,7 +1209,16 @@ mod tests {
                 }
             }
         });
-        assert!(pub_require_publishable(&ws, "t-1").is_ok());
-        assert!(pub_require_publishable(&ws, "t-2").is_err());
+        pub_require_publishable(&ws, "t-1").expect("matching completed delivery is publishable");
+        let err = pub_require_publishable(&ws, "t-2")
+            .expect_err("mismatched executor task id must be refused");
+        assert!(
+            matches!(
+                err,
+                ProjectError::PublicationRefused { ref reason, .. }
+                    if reason.contains("t-1") && reason.contains("t-2")
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

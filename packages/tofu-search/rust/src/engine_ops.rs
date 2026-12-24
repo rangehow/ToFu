@@ -1,10 +1,10 @@
 //! Pure-Rust search engine, vertical registry, proxy planning, engine selection,
 //! diagnostics, and MCP description helpers.
 //!
-//! Ports pure-domain logic from `search/_common.py`, `search/engines/gateway.py`,
-//! `search/engines/searxng.py`, `search/engines/xhs.py`, `search/vertical/stock.py`,
-//! `search/vertical/registry.py`, `search/proxy_mode.py`,
-//! `search/engine_selection.py`, `search/diagnostics.py`, and `mcp_server/server.py`.
+//! Ports pure-domain logic from `search/_common`, `search/engines/gateway`,
+//! `search/engines/searxng`, `search/engines/xhs`, `search/vertical/stock`,
+//! `search/vertical/registry`, `search/proxy_mode`,
+//! `search/engine_selection`, `search/diagnostics`, and `mcp_server/server.py`.
 
 use std::collections::HashSet;
 
@@ -22,7 +22,7 @@ use crate::travel::sha256_hex;
 use crate::vertical_parsers::{decode_bing_redirect_url, parse_searxng_json};
 
 // ═══════════════════════════════════════════════════════
-//  Common text & result helpers (search/_common.py)
+//  Common text & result helpers (search/_common)
 // ═══════════════════════════════════════════════════════
 
 pub fn clean_text(s: &str) -> String {
@@ -109,7 +109,7 @@ pub fn make_result(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Stock vertical (search/vertical/stock.py)
+//  Stock vertical (search/vertical/stock)
 // ═══════════════════════════════════════════════════════
 
 const TICKER_BLOCKLIST: &[&str] = &[
@@ -311,7 +311,7 @@ pub fn parse_google_finance_html(html: &str, identifier: &str) -> Option<JsonVal
 }
 
 // ═══════════════════════════════════════════════════════
-//  Gateway engine helpers (search/engines/gateway.py)
+//  Gateway engine helpers (search/engines/gateway)
 // ═══════════════════════════════════════════════════════
 
 pub fn gateway_cooldown_key(url: &str, api_key: &str, source_id: &str) -> (String, String, String) {
@@ -415,8 +415,10 @@ pub fn parse_gateway_payload(
         status,
         None | Some(JsonValue::Null) | Some(JsonValue::Int(0))
     );
-    let data = payload.get("data");
-    if !status_ok || data.and_then(JsonValue::as_object).is_none() {
+    let Some(data) = payload
+        .get("data")
+        .filter(|d| status_ok && d.as_object().is_some())
+    else {
         let st_str = match status {
             None | Some(JsonValue::Null) => "None".to_string(),
             Some(JsonValue::Int(n)) => n.to_string(),
@@ -428,8 +430,7 @@ pub fn parse_gateway_payload(
             "gateway status {st_str}: {}",
             gateway_safe_message(msg, api_key, 160)
         ));
-    }
-    let data = data.unwrap();
+    };
     let code = data.get("code");
     if matches!(code, Some(JsonValue::Int(1029))) {
         return Ok(None);
@@ -515,7 +516,7 @@ pub fn parse_gateway_payload(
 }
 
 // ═══════════════════════════════════════════════════════
-//  SearXNG parser & outcome evaluator (search/engines/searxng.py)
+//  SearXNG parser & outcome evaluator (search/engines/searxng)
 // ═══════════════════════════════════════════════════════
 
 pub fn searxng_valid_url(url: &str) -> bool {
@@ -770,7 +771,7 @@ pub fn searxng_evaluate_outcome(
 }
 
 // ═══════════════════════════════════════════════════════
-//  XHS extraction helpers (search/engines/xhs.py)
+//  XHS extraction helpers (search/engines/xhs)
 // ═══════════════════════════════════════════════════════
 
 pub fn xhs_probed_extractor(list_extractor_js: &str) -> String {
@@ -809,7 +810,7 @@ pub fn xhs_normalize_items(items: &[JsonValue], max_results: usize) -> Vec<JsonV
 }
 
 // ═══════════════════════════════════════════════════════
-//  Proxy attempt planner (search/proxy_mode.py)
+//  Proxy attempt planner (search/proxy_mode)
 // ═══════════════════════════════════════════════════════
 
 pub fn build_proxy_attempt_plan(
@@ -868,12 +869,11 @@ pub fn fetch_host_key(url: &str) -> String {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Engine selection planner (search/engine_selection.py)
+//  Engine selection planner (search/engine_selection)
 // ═══════════════════════════════════════════════════════
 
 pub type EngineSelectionPlan = Result<(Vec<String>, Vec<String>, bool, bool), (String, String)>;
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_engine_selection(
     query: &str,
     requested: Option<&[String]>,
@@ -985,7 +985,7 @@ pub fn plan_engine_selection(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Search diagnostics builder (search/diagnostics.py)
+//  Search diagnostics builder (search/diagnostics)
 // ═══════════════════════════════════════════════════════
 
 pub fn build_search_diagnostics(payload: &JsonValue) -> JsonValue {
@@ -1446,7 +1446,7 @@ mod tests {
         assert!(rec);
         assert!(!warn);
 
-        assert!(plan_engine_selection(
+        let (err_code, err_msg) = plan_engine_selection(
             "site:x.com hello",
             Some(&["Xiaohongshu".into()]),
             "",
@@ -1454,9 +1454,11 @@ mod tests {
             &[],
             &[],
             true,
-            "fallback"
+            "fallback",
         )
-        .is_err());
+        .unwrap_err();
+        assert_eq!(err_code, "unsupported_site_query");
+        assert!(err_msg.contains("cannot enforce Web operators"));
 
         let html = r#"<article class="result"><h3><a href="https://example.org/a">Rust Guide</a></h3><p class="content">Fast systems language.</p></article>"#;
         let rows = searxng_parse_html(html, 5);

@@ -2,11 +2,47 @@
 //! The host atomically fences each attempt before effects and commits completed
 //! state after joined tools/accounting. Uncaptured inflight frontiers remain fenced.
 //! Account/deadline recovery belongs to the host; this port grants no new credit.
-use crate::{
-    agent::Budget,
-    progress::{Ledger, Limits},
-};
+use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy)]
+pub struct Budget {
+    pub rounds: Option<usize>,
+    pub tool_calls: Option<usize>,
+    pub retained_bytes: usize,
+    pub feedback_bytes: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Limits {
+    pub no_progress_rounds: usize,
+    pub nonretryable_failure_rounds: usize,
+}
+
+#[derive(Default)]
+pub struct Ledger {
+    last_calls: Option<[u8; 32]>,
+    last_world: String,
+    last_evidence: Option<[u8; 32]>,
+    last_failure: Option<[u8; 32]>,
+    pub no_progress_streak: usize,
+    pub nonretryable_failure_streak: usize,
+}
+impl Ledger {
+    pub fn snapshot(&self) -> Value {
+        json!({
+            "codec": "sha256-token-sequence/v1",
+            "last_calls": self.last_calls.map(hex::encode),
+            "last_world": self.last_world,
+            "last_evidence": self.last_evidence.map(hex::encode),
+            "last_failure": self.last_failure.map(hex::encode),
+            "no_progress_streak": self.no_progress_streak,
+            "failure_streak": self.nonretryable_failure_streak
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Identity<'a> {
@@ -89,25 +125,17 @@ impl View<'_> {
         state
     }
 }
-/// Borrow the same history with an explicit pre-tool frontier marker.
-pub struct PendingView<'a>(pub View<'a>);
-impl serde_core::Serialize for PendingView<'_> {
-    fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize_frontier(serializer, true)
-    }
-}
-impl serde_core::Serialize for View<'_> {
-    fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for View<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.serialize_frontier(serializer, false)
     }
 }
 impl View<'_> {
-    fn serialize_frontier<S: serde_core::Serializer>(
+    fn serialize_frontier<S: Serializer>(
         &self,
         serializer: S,
         pending: bool,
     ) -> Result<S::Ok, S::Error> {
-        use serde_core::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(
             14 + usize::from(pending)
                 + usize::from(self.model_account.is_some())
@@ -139,13 +167,177 @@ impl View<'_> {
         map.end()
     }
 }
-pub(crate) struct Restored {
-    pub next_round: usize,
-    pub tool_calls: usize,
-    pub messages: Vec<Value>,
-    pub usage: Vec<Value>,
-    pub progress: Ledger,
-    pub tools_pending: bool,
+
+fn field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+// Hash validated JSON tokens without materializing numeric values. Integer
+// spelling stays exact; float bits match IEEE value. Object children sort by
+// decoded keys and duplicate keys retain their last value.
+const MAX_SIGNATURE_JSON_DEPTH: usize = 128;
+struct JsonHash<'a> {
+    text: &'a str,
+    position: usize,
+}
+impl JsonHash<'_> {
+    fn whitespace(&mut self) {
+        while self
+            .text
+            .as_bytes()
+            .get(self.position)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.position += 1;
+        }
+    }
+    fn string(&mut self) -> Option<String> {
+        let start = self.position;
+        self.position += 1;
+        loop {
+            match self.text.as_bytes().get(self.position) {
+                Some(b'"') => {
+                    self.position += 1;
+                    break;
+                }
+                Some(b'\\') => self.position += 2,
+                Some(_) => self.position += 1,
+                None => return None,
+            }
+        }
+        serde_json::from_str(&self.text[start..self.position]).ok()
+    }
+    fn value(&mut self, depth: usize) -> Option<[u8; 32]> {
+        let mut hash = Sha256::new();
+        self.emit(&mut hash, depth)?;
+        Some(hash.finalize().into())
+    }
+    fn emit(&mut self, hash: &mut Sha256, depth: usize) -> Option<()> {
+        if depth > MAX_SIGNATURE_JSON_DEPTH {
+            return None;
+        }
+        self.whitespace();
+        let first = *self.text.as_bytes().get(self.position)?;
+        match first {
+            b'{' => {
+                self.position += 1;
+                self.whitespace();
+                let mut members = BTreeMap::new();
+                if self.text.as_bytes().get(self.position) != Some(&b'}') {
+                    loop {
+                        let key = self.string()?;
+                        self.whitespace();
+                        self.position += 1;
+                        let child = self.value(depth + 1)?;
+                        members.insert(key, child);
+                        self.whitespace();
+                        if self.text.as_bytes().get(self.position) == Some(&b'}') {
+                            break;
+                        }
+                        self.position += 1;
+                        self.whitespace();
+                    }
+                }
+                self.position += 1;
+                hash.update([6]);
+                hash.update((members.len() as u64).to_le_bytes());
+                for (key, value) in members {
+                    field(hash, key.as_bytes());
+                    hash.update(value);
+                }
+            }
+            b'[' => {
+                self.position += 1;
+                self.whitespace();
+                hash.update([5]);
+                if self.text.as_bytes().get(self.position) != Some(&b']') {
+                    loop {
+                        self.emit(hash, depth + 1)?;
+                        self.whitespace();
+                        if self.text.as_bytes().get(self.position) == Some(&b']') {
+                            break;
+                        }
+                        self.position += 1;
+                    }
+                }
+                self.position += 1;
+                hash.update([7]);
+            }
+            b'"' => {
+                hash.update([2]);
+                field(hash, self.string()?.as_bytes());
+            }
+            b't' => {
+                self.position += 4;
+                hash.update([1, 1]);
+            }
+            b'f' => {
+                self.position += 5;
+                hash.update([1, 0]);
+            }
+            b'N' => {
+                self.position += 3;
+                hash.update([3]);
+                hash.update(f64::NAN.to_bits().to_le_bytes());
+            }
+            b'I' => {
+                self.position += 8;
+                hash.update([3]);
+                hash.update(f64::INFINITY.to_bits().to_le_bytes());
+            }
+            b'-' if self.text[self.position..].starts_with("-Infinity") => {
+                self.position += 9;
+                hash.update([3]);
+                hash.update(f64::NEG_INFINITY.to_bits().to_le_bytes());
+            }
+            b'n' => {
+                self.position += 4;
+                hash.update([0]);
+            }
+            _ => {
+                let start = self.position;
+                while self
+                    .text
+                    .as_bytes()
+                    .get(self.position)
+                    .is_some_and(|b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+                {
+                    self.position += 1;
+                }
+                let number = &self.text[start..self.position];
+                if number.contains(['.', 'e', 'E']) {
+                    hash.update([3]);
+                    let number = number.parse::<f64>().ok()?;
+                    hash.update(number.to_bits().to_le_bytes());
+                } else {
+                    hash.update([4]);
+                    field(
+                        hash,
+                        if number == "-0" {
+                            b"0"
+                        } else {
+                            number.as_bytes()
+                        },
+                    );
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Refuse numeric-kind/value changes when validating persisted tool arguments.
+fn lossless_arguments(text: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let encoded = serde_json::to_string(&value).ok()?;
+    let original = JsonHash { text, position: 0 }.value(0)?;
+    let decoded = JsonHash {
+        text: &encoded,
+        position: 0,
+    }
+    .value(0)?;
+    (original == decoded).then_some(value)
 }
 
 /// Validate the complete saved provider batch independently of a live catalog.
@@ -159,7 +351,7 @@ pub(crate) fn pending_calls(messages: &[Value]) -> Option<&[Value]> {
     if calls.is_empty() {
         return None;
     }
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = BTreeSet::new();
     for call in calls {
         let id = call["id"].as_str().filter(|id| !id.is_empty())?;
         call["function"]["name"]
@@ -168,7 +360,7 @@ pub(crate) fn pending_calls(messages: &[Value]) -> Option<&[Value]> {
         if call["type"] != "function" || !ids.insert(id) {
             return None;
         }
-        crate::tool_policy::lossless_arguments(call["function"]["arguments"].as_str()?).ok()?;
+        lossless_arguments(call["function"]["arguments"].as_str()?)?;
     }
     Some(calls)
 }
@@ -299,75 +491,24 @@ pub(crate) fn valid(schema: &Value, value: &Value) -> bool {
 fn refused() -> Value {
     json!({"kind":"agent_checkpoint","message":"native recovery frontier refused"})
 }
-pub(crate) fn restore(
-    mut value: Value,
-    identity: Identity<'_>,
-    budget: Budget,
-    limits: Limits,
-) -> Result<Restored, Value> {
-    let schema: Value = serde_json::from_str(include_str!(
-        "../../../contracts/native_agent_checkpoint_v1.schema.json"
-    ))
-    .map_err(|_| refused())?;
-    if !valid(&schema, &value) {
-        return Err(refused());
-    }
-    if value["owner_user_id"].as_u64() != Some(identity.owner)
-        || value["task_id"] != identity.task_id
-        || value["epoch"] != identity.epoch
-        || value["binding"] != identity.binding
-        || value["round_limit"] != json!(budget.rounds)
-        || value["tool_limit"] != json!(budget.tool_calls)
-        || value["no_progress_limit"].as_u64() != Some(limits.no_progress_rounds as u64)
-        || value["failure_limit"].as_u64() != Some(limits.nonretryable_failure_rounds as u64)
-    {
-        return Err(refused());
-    }
-    let count = |key: &str| {
-        usize::try_from(value[key].as_u64().ok_or_else(refused)?).map_err(|_| refused())
-    };
-    let next_round = count("next_round")?;
-    let tool_calls = count("tool_calls")?;
-    if next_round == 0
-        || budget.rounds.is_some_and(|limit| next_round >= limit)
-        || tool_calls < next_round
-        || budget.tool_calls.is_some_and(|limit| tool_calls > limit)
-    {
-        return Err(refused());
-    }
-    let progress =
-        Ledger::restore(&value["progress"], budget.feedback_bytes, limits).ok_or_else(refused)?;
-    let object = value.as_object_mut().unwrap();
-    let take = |value: Value| match value {
-        Value::Array(values) => Ok(values),
-        _ => Err(refused()),
-    };
-    let messages = take(object.remove("messages").unwrap())?;
-    let usage = take(object.remove("usage").unwrap())?;
-    let tools_pending = value["tools_pending"] == true;
-    if messages.iter().any(|v| !v.is_object())
-        || usage.len() != next_round
-        || (if tools_pending {
-            pending_calls(&messages).is_none_or(|calls| calls.len() > tool_calls)
-        } else {
-            messages.last().and_then(|v| v["role"].as_str()) != Some("tool")
-        })
-    {
-        return Err(refused());
-    }
-    Ok(Restored {
-        next_round,
-        tool_calls,
-        messages,
-        usage,
-        progress,
-        tools_pending,
-    })
-}
 
 #[cfg(test)]
 mod deadline_schema_tests {
     use super::*;
+
+    #[test]
+    fn ledger_snapshot_keeps_leading_zeroes_and_absent_digests() {
+        let snapshot = Ledger {
+            last_calls: Some([0x0a; 32]),
+            last_failure: Some([0xff; 32]),
+            ..Default::default()
+        }
+        .snapshot();
+        assert_eq!(snapshot["last_calls"], "0a".repeat(32));
+        assert_eq!(snapshot["last_failure"], "ff".repeat(32));
+        assert_eq!(snapshot["last_evidence"], Value::Null);
+    }
+
     #[test]
     fn shared_deadline_accepts_fractional_seconds_and_rejects_invalid_bounds() {
         let schema = json!({"type":["number","null"],"minimum":0,"maximum":2000000001});

@@ -28,7 +28,7 @@
    to 48px and dropped the absolute clear button ~8px below the input's true middle
    (and its padding:10px 12px killed the 32px right padding that clears the button).
    Mirrors the .mp-add-row .mp-path-input pattern. Guarded by
-   tests/search/test_recent_search_tofu_specificity.py. */
+   frontend/src/. */
 .recent-search .recent-search-input {
   flex: 1; min-width: 0;
   padding: var(--space-1) var(--space-8) var(--space-1) var(--space-3);
@@ -48,7 +48,7 @@
 }
 .recent-search .recent-search-input::placeholder { color: var(--text-tertiary); font-family: inherit; }
 .recent-search-clear {
-  position: absolute; right: calc(var(--space-1) * 1.5);
+  position: absolute; right: var(--space-1-5);
   top: 50%; transform: translateY(-50%);
   display: inline-flex; align-items: center; justify-content: center;
   width: 20px; height: 20px; padding: 0;
@@ -83,7 +83,7 @@
   gap: var(--space-1);
   flex: 1 1 auto; overflow-y: auto; min-height: 0;
   scrollbar-width: thin;
-  margin: 0 calc(var(--space-1) * -1.5); padding: 0 calc(var(--space-1) * 1.5);
+  margin: 0 calc(-1 * var(--space-1-5)); padding: 0 var(--space-1-5);
 }
 .recent-path-item {
   display: flex; align-items: center;
@@ -117,7 +117,7 @@
 .recent-path-item.recent-path-missing { opacity: 0.75; border-style: dashed; }
 .recent-path-item.recent-path-missing:hover .recent-path-name { color: var(--error-text); }
 .recent-missing-badge {
-  margin-left: calc(var(--space-1) * 1.5); padding: 0 calc(var(--space-1) + var(--control-edge-inset)); font-size: 10px; line-height: 16px;
+  margin-left: var(--space-1-5); padding: 0 calc(var(--space-1) + var(--control-edge-inset)); font-size: 10px; line-height: 16px;
   border-radius: 4px; background: var(--error-bg);
   color: var(--error-text); vertical-align: 1px;
 }
@@ -150,7 +150,7 @@
   font-size: 9px;
   color: var(--text-tertiary);
   background: var(--bg-secondary);
-  padding: var(--control-edge-inset) calc(var(--space-1) * 1.5);
+  padding: var(--control-edge-inset) var(--space-1-5);
   border-radius: 8px;
   flex-shrink: 0;
   font-family: 'JetBrains Mono', monospace;

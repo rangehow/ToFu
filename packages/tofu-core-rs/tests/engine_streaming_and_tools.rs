@@ -8,7 +8,7 @@
 //! 3. Native Rust `web_fetch` / `fetch_url` & `web_search` built-in tool adapters
 //!    (SSRF fail-closed refusal on initial URL & redirects, HTTP & HTTPS/TLS with
 //!    rustls + gzip + 302 redirects + HTML extraction + concurrent batch + cancellation +
-//!    `tofu-search-cli jsonl` integration & pure-Rust fallback).
+//!    native `tofu_search_native` pipeline integration).
 //! 4. Owner-scoped storage-backed `memory`, `schedule`, and `subagent`/`swarm` +
 //!    artifact tool adapters tested against a real isolated `tofu-db` daemon.
 //! 5. Full end-to-end multi-turn `tofu-engine serve` integration test streaming
@@ -46,9 +46,10 @@ use tofu_core_rs::engine::provider_wire::{
 use tofu_core_rs::engine::storage_v2::{
     dispatch_attempt_worker, read_all_task_events, read_turn_record,
 };
+use tofu_core_rs::engine::tools::storage_tools::{tool_spawn_agents, StorageToolContext};
 use tofu_core_rs::engine::tools::{
-    http_fetch, is_forbidden_ip, ProductionToolPort, SearchCliClient, SearchProviderKind,
-    WebToolConfig, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE, WEB_SEARCH_MAX_QUERY_CHARS,
+    http_fetch, is_forbidden_ip, ProductionToolPort, SearchProviderKind, WebToolConfig,
+    ARTIFACT_NAMESPACE, MEMORY_NAMESPACE, WEB_SEARCH_MAX_QUERY_CHARS,
 };
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 use tofu_core_rs::wire::Protocol;
@@ -127,12 +128,28 @@ struct IsolatedTofuDb {
 
 impl IsolatedTofuDb {
     fn start(db_dir: &Path) -> Self {
+        Self::start_with_config(db_dir, false)
+    }
+
+    fn start_normal_durability(db_dir: &Path) -> Self {
+        Self::start_with_config(db_dir, true)
+    }
+
+    fn start_with_config(db_dir: &Path, normal_durability: bool) -> Self {
         if !db_dir.exists() {
             drop(Engine::initialize(db_dir).unwrap());
         }
-        let config =
+        let mut config =
             DaemonConfig::new(db_dir, OWNER_ID, Some(TENANT_ID), &mut AUTH_SECRET.to_vec())
                 .unwrap();
+        if normal_durability {
+            config = config
+                .with_wal_durability(
+                    tofu_db::wal::WalDurability::Normal,
+                    Duration::from_millis(500),
+                )
+                .unwrap();
+        }
         let (lease, reader) = UnixStream::pair().unwrap();
         let (ready, mut writer) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || {
@@ -270,15 +287,21 @@ fn make_resilient_provider(
         working_dir: "/tmp".into(),
         trace_id: "trace-w6b".into(),
         sleep_fn,
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+        owner_user_id: 0,
+        lazy_fallback_routes: None,
     }
 }
 
 fn simple_request(model: &str) -> ProviderRequest {
-    ProviderRequest {
-        model: model.to_owned(),
-        messages: vec![Message::text(Role::User, "hello")],
-        round: 1,
-    }
+    ProviderRequest::new(
+        model.to_owned(),
+        vec![Message::text(Role::User, "hello")],
+        1,
+        true,
+    )
 }
 
 // ── 1. Provider streaming parity across all 3 protocols ──────────────────────
@@ -336,6 +359,10 @@ fn openai_chat_streams_thinking_text_tool_calls_and_usage() {
             extra_headers: vec![],
             inference_profile: None,
             max_tokens: 1024,
+            provider_id: String::new(),
+            credential_id: String::new(),
+            key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         RetryBackoffConfig::default(),
         None,
@@ -439,6 +466,10 @@ fn openai_responses_streams_reasoning_text_zero_arg_tool_and_usage() {
             extra_headers: vec![],
             inference_profile: None,
             max_tokens: 1024,
+            provider_id: String::new(),
+            credential_id: String::new(),
+            key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         RetryBackoffConfig::default(),
         None,
@@ -581,6 +612,10 @@ fn anthropic_messages_streams_thinking_signature_text_tool_use_and_usage() {
             extra_headers: vec![],
             inference_profile: None,
             max_tokens: 1024,
+            provider_id: String::new(),
+            credential_id: String::new(),
+            key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         RetryBackoffConfig::default(),
         None,
@@ -677,6 +712,10 @@ fn resilient_provider_retries_429_with_retry_after_and_503_then_succeeds() {
             extra_headers: vec![],
             inference_profile: None,
             max_tokens: 1024,
+            provider_id: String::new(),
+            credential_id: String::new(),
+            key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         RetryBackoffConfig {
             max_retries_per_endpoint: 2,
@@ -934,6 +973,10 @@ fn resilient_provider_fails_over_across_ranked_endpoints_from_storage_resolver()
             extra_headers: r.extra_headers,
             inference_profile: r.inference_profile,
             max_tokens: r.max_output_tokens.unwrap_or(1024),
+            provider_id: r.provider_id,
+            credential_id: r.credential_id,
+            key_tail: String::new(),
+            ..WireEndpointTarget::default()
         })
         .collect();
 
@@ -997,6 +1040,10 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
                 extra_headers: vec![],
                 inference_profile: None,
                 max_tokens: 1024,
+                provider_id: String::new(),
+                credential_id: String::new(),
+                key_tail: String::new(),
+                ..WireEndpointTarget::default()
             }],
             RetryBackoffConfig {
                 max_retries_per_endpoint: 3,
@@ -1044,6 +1091,10 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
             extra_headers: vec![],
             inference_profile: None,
             max_tokens: 1024,
+            provider_id: String::new(),
+            credential_id: String::new(),
+            key_tail: String::new(),
+            ..WireEndpointTarget::default()
         };
         let provider = make_resilient_provider(
             "gpt-4.1",
@@ -1080,7 +1131,8 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
             )
             .unwrap();
         });
-        let provider = make_resilient_provider(
+        let (backoff_entered_tx, backoff_entered_rx) = std::sync::mpsc::channel();
+        let mut provider = make_resilient_provider(
             "gpt-4.1",
             vec![WireEndpointTarget {
                 wire_model_id: "gpt-4.1".into(),
@@ -1090,6 +1142,10 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
                 extra_headers: vec![],
                 inference_profile: None,
                 max_tokens: 1024,
+                provider_id: String::new(),
+                credential_id: String::new(),
+                key_tail: String::new(),
+                ..WireEndpointTarget::default()
             }],
             RetryBackoffConfig {
                 max_retries_per_endpoint: 2,
@@ -1097,19 +1153,32 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
                 initial_backoff: Duration::from_secs(15),
                 max_backoff: Duration::from_secs(30),
             },
-            None, // real interruptible sleep!
+            None,
+        );
+        provider.sleep_fn = Some(
+            Arc::new(move |dur: Duration, cancel: &CancelToken| -> bool {
+                let _ = backoff_entered_tx.send(dur);
+                tofu_core_rs::engine::provider_wire::interruptible_sleep(dur, cancel)
+            }) as SleepFn,
         );
         let cancel = CancelToken::new();
         let cancel_bg = cancel.clone();
         let trigger = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
+            let observed_backoff = backoff_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("provider must enter retry backoff after 503");
+            assert_eq!(observed_backoff, Duration::from_secs(15));
             cancel_bg.cancel("user_abort");
         });
         let started = Instant::now();
         let outcome = provider.stream(&simple_request("gpt-4.1"), &mut |_| {}, &cancel);
         trigger.join().unwrap();
         srv.join().unwrap();
-        assert!(matches!(outcome, ProviderOutcome::Cancelled { .. }));
+        assert!(matches!(
+            outcome,
+            ProviderOutcome::Cancelled { ref partial_text } if partial_text.is_empty()
+        ));
+        assert_eq!(cancel.reason().as_deref(), Some("user_abort"));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "backoff sleep must wake immediately on cancel"
@@ -1219,9 +1288,10 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
     // 1. Plain HTTP server serving redirect + gzip HTML + slow stall endpoint.
     let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let http_addr = http_listener.local_addr().unwrap();
+    let (slow_entered_tx, slow_entered_rx) = std::sync::mpsc::channel();
     let http_srv = thread::spawn(move || {
-        // Expect 4 connections: /redirect -> /article, batch /article, /slow
-        for _ in 0..4 {
+        // /redirect -> /article, /focused, batch /article, /slow
+        for _ in 0..5 {
             let (mut sock, _) = http_listener.accept().unwrap();
             let req = read_http_request(&mut sock);
             if req.request_line.starts_with("GET /redirect ") {
@@ -1241,10 +1311,15 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
                 );
                 sock.write_all(head.as_bytes()).unwrap();
                 sock.write_all(&gz).unwrap();
+            } else if req.request_line.starts_with("GET /focused ") {
+                let body = format!("<html><body><main><p>{}</p><h2>Reactor commissioning date</h2><p>Commissioning starts on 7 October.</p></main></body></html>",
+                    "The introduction describes how this manual is arranged. ".repeat(90));
+                write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             } else if req.request_line.starts_with("GET /slow ") {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n";
                 let _ = sock.write_all(head.as_bytes());
                 let _ = sock.flush();
+                let _ = slow_entered_tx.send(());
                 // Hold connection open until client shuts down on cancel.
                 let mut sink = [0u8; 64];
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
@@ -1278,8 +1353,8 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
         tls_config: Some(client_tls),
         ..WebToolConfig::default()
     };
-    let port = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-fetch", None, None)
-        .with_web(web_cfg, None);
+    let port =
+        ProductionToolPort::new(ws.clone(), OWNER_ID, "t-fetch", None, None).with_web(web_cfg);
 
     // Single fetch through 302 redirect + gzip + HTML extraction.
     let single = port.run(
@@ -1306,6 +1381,28 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
         }
         other => panic!("unexpected {other:?}"),
     }
+
+    let focused = port.run(
+        &ToolCall {
+            id: "focused".into(),
+            name: "web_fetch".into(),
+            arguments: json!({"url": format!("http://{http_addr}/focused"),
+                "query":"reactor commissioning date", "max_chars":512})
+            .to_string(),
+        },
+        &CancelToken::new(),
+    );
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = focused
+    else {
+        panic!("{focused:?}")
+    };
+    assert!(
+        output.contains("Commissioning starts on 7 October."),
+        "{output}"
+    );
 
     // Concurrent batch `fetch_url` across HTTP + HTTPS/TLS simultaneously!
     let batch = port.run(
@@ -1336,7 +1433,9 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
     let cancel = CancelToken::new();
     let cancel_bg = cancel.clone();
     let trigger = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
+        slow_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("/slow server must send headers before cancel");
         cancel_bg.cancel("user_abort");
     });
     let started = Instant::now();
@@ -1358,10 +1457,10 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
 }
 
 #[test]
-fn web_search_supports_search_cli_jsonl_pure_rust_fallback_batch_and_limits() {
+fn web_search_supports_native_pipeline_batch_and_limits() {
     let ws = unique_test_dir("web-search");
 
-    // Mock SearXNG HTTP JSON endpoint accepting 3 queries (1 CLI + 2 batch fallback).
+    // Mock SearXNG HTTP JSON endpoint accepting 3 queries (1 single + 2 batch).
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = thread::spawn(move || {
@@ -1398,70 +1497,40 @@ fn web_search_supports_search_cli_jsonl_pure_rust_fallback_batch_and_limits() {
         }
     });
 
-    // Mock `tofu-search-cli` speaking the `jsonl` subcommand protocol.
-    let fake_cli = ws.join("fake-tofu-search-cli.sh");
-    let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  case "$line" in
-    *'"op":"query-plan"'*)
-      printf '{"id":%s,"ok":true,"result":{"queries":["rust"]}}\n' "$id"
-      ;;
-    *'"op":"parse-provider"'*)
-      printf '{"id":%s,"ok":true,"result":[{"title":"CLI Parsed Rust","url":"https://www.rust-lang.org/","snippet":"Parsed by tofu-search-cli","engine":"searxng"}]}\n' "$id"
-      ;;
-    *'"op":"fuse-rank"'*)
-      printf '{"id":%s,"ok":true,"result":{"results":[{"title":"CLI Ranked Rust","url":"https://www.rust-lang.org/","snippet":"Ranked by tofu-search-cli","engine":"searxng"}]}}\n' "$id"
-      ;;
-    *'"op":"format-results"'*)
-      printf '{"id":%s,"ok":true,"result":"[1] CLI Formatted Rust — https://www.rust-lang.org/\\nRanked by tofu-search-cli"}\n' "$id"
-      ;;
-    *)
-      printf '{"id":%s,"ok":false,"error":"unknown op"}\n' "$id"
-      ;;
-  esac
-done
-"#;
-    fs::write(&fake_cli, script).unwrap();
-    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
-
     let web_cfg = WebToolConfig {
-        search_cli_bin: Some(fake_cli.clone()),
         search_endpoint: Some(format!("http://{addr}/search")),
         search_provider: SearchProviderKind::Searxng,
         allow_private_ips: true,
         ..WebToolConfig::default()
     };
-    let cli_client = SearchCliClient::new(fake_cli);
 
-    // 1. Single `web_search` routed through `tofu-search-cli jsonl`.
-    let port_cli = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-1", None, None)
-        .with_web(web_cfg.clone(), Some(Arc::clone(&cli_client)));
-    let cli_res = port_cli.run(
+    // 1. Single `web_search` routed through native `tofu_search_native` pipeline.
+    let port_single = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-1", None, None)
+        .with_web(web_cfg.clone());
+    let single_res = port_single.run(
         &ToolCall {
             id: "ws1".into(),
             name: "web_search".into(),
-            arguments: json!({"query": "rust"}).to_string(),
+            arguments: json!({"query": "rust", "depth": "scan"}).to_string(),
         },
         &CancelToken::new(),
     );
-    match cli_res {
+    match single_res {
         ToolRun::Finished { output, is_error } => {
-            assert!(!is_error, "CLI web_search failed: {output}");
-            assert!(output.contains("CLI Formatted Rust"), "{output}");
+            assert!(!is_error, "single web_search failed: {output}");
+            assert!(output.contains("Rust Lang"), "{output}");
         }
         other => panic!("unexpected {other:?}"),
     }
-    cli_client.close();
 
-    // 2. Concurrent batch `web_search(queries=[...])` via pure-Rust fallback (no CLI binary).
-    let port_fallback = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-2", None, None)
-        .with_web(web_cfg, None);
-    let batch_res = port_fallback.run(
+    // 2. Concurrent batch `web_search(queries=[...])` via native pipeline.
+    let port_batch =
+        ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-2", None, None).with_web(web_cfg);
+    let batch_res = port_batch.run(
         &ToolCall {
             id: "ws2".into(),
             name: "web_search".into(),
-            arguments: json!({"queries": ["rust", "tofu"]}).to_string(),
+            arguments: json!({"queries": ["rust", "tofu"], "depth": "scan"}).to_string(),
         },
         &CancelToken::new(),
     );
@@ -1476,7 +1545,7 @@ done
 
     // 3. Over-length query (> 400 chars) refused cleanly.
     let too_long = "q".repeat(WEB_SEARCH_MAX_QUERY_CHARS + 5);
-    let refused = port_fallback.run(
+    let refused = port_batch.run(
         &ToolCall {
             id: "ws3".into(),
             name: "web_search".into(),
@@ -1755,6 +1824,142 @@ fn memory_tools_full_crud_merge_and_persistence_against_real_tofudb() {
 }
 
 #[test]
+fn timer_manage_runs_through_the_native_owner_storage_port() {
+    let dir = unique_test_dir("timer-manage");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let now = "2026-12-04T09:00:00";
+    for (operation, id, payload) in [
+        (
+            "timer.create",
+            "timer-manage-desktop",
+            json!({
+                "timer_id":"managed-timer", "user_id":OWNER_ID, "conv_id":"conv-timer",
+                "check_instruction":"Check the owned fixture", "continuation_message":"Run the timer",
+                "created_at":now, "updated_at":now,
+            }),
+        ),
+        (
+            "timer.poll.commit",
+            "managed-timer-poll",
+            json!({
+                "timer_id":"managed-timer", "user_id":OWNER_ID, "poll_id":"managed-timer.p1",
+                "poll_time":now, "decision":"wait", "reason":"Owned timer evidence",
+            }),
+        ),
+    ] {
+        client
+            .command(operation, payload.as_object(), Some(id), None)
+            .unwrap();
+    }
+    let owner_config = json!({"schedulerEnabled": true});
+    let specification = tofu_contracts::timer_management::specification();
+    let cancel = CancelToken::new();
+    let cancel_call = ToolCall {
+        id: "approval-denied".into(),
+        name: "timer_manage".into(),
+        arguments: json!({"action":"cancel","timer_id":"managed-timer"}).to_string(),
+    };
+    for denied_config in [
+        json!({}),
+        json!({"schedulerEnabled": true, "planMode": true}),
+        json!({"schedulerEnabled": true, "sessionRole": "l0"}),
+        json!({"schedulerEnabled": true, "session_role": "task_worker_l2"}),
+        json!({"schedulerEnabled": true, "dagNodeId": "delegated"}),
+    ] {
+        let denied = ProductionToolPort::new(dir.clone(), OWNER_ID, "t-denied", None, None)
+            .with_storage(Arc::clone(&client), "conv-timer")
+            .with_timer_management(denied_config.as_object());
+        let attempt = denied.run(&cancel_call, &cancel);
+        assert!(
+            matches!(attempt, ToolRun::RefusedBeforeEntry { .. }),
+            "{attempt:?}"
+        );
+        let mut specs = vec![specification.clone()];
+        ProductionToolPort::project_timer_management(
+            &mut specs,
+            ProductionToolPort::permits_timer_management(denied_config.as_object()),
+        );
+        assert!(specs.is_empty(), "{denied_config}");
+    }
+    let mut specs = vec![specification.clone(), specification.clone()];
+    ProductionToolPort::project_timer_management(&mut specs, true);
+    assert_eq!(specs, vec![specification]);
+    let tools = ProductionToolPort::new(dir.clone(), OWNER_ID, "t-timer", None, None)
+        .with_storage(Arc::clone(&client), "conv-timer")
+        .with_timer_management(owner_config.as_object());
+    let run = |command: &str, action: &str| {
+        tools.run(
+            &ToolCall {
+                id: command.into(),
+                name: "timer_manage".into(),
+                arguments: json!({"action":action,"timer_id":"managed-timer","limit":1})
+                    .to_string(),
+            },
+            &cancel,
+        )
+    };
+    for (action, expected) in [
+        ("list", "managed-timer"),
+        ("status", "Status: active"),
+        ("log", "Owned timer evidence"),
+        ("cancel", "Timer managed-timer cancelled."),
+    ] {
+        let ToolRun::Finished { output, is_error } = run(action, action) else {
+            panic!("timer_manage {action} did not reach native execution");
+        };
+        assert!(!is_error, "{output}");
+        assert!(output.contains(expected), "{output}");
+    }
+    let replay = run("cancel", "cancel");
+    assert!(
+        matches!(
+            replay,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "{replay:?}"
+    );
+    let duplicate = run("cancel-again", "cancel");
+    assert!(
+        matches!(duplicate, ToolRun::Finished { is_error: true, .. }),
+        "{duplicate:?}"
+    );
+    let row = client
+        .query(
+            "timer.get",
+            json!({
+                "timer_id":"managed-timer","user_id":OWNER_ID,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(row["status"], "cancelled");
+    assert!(row["cancelled_at"]
+        .as_str()
+        .is_some_and(|time| time.ends_with('Z')));
+    let other_owner = ProductionToolPort::new(dir.clone(), 999, "t-foreign", None, None)
+        .with_storage(Arc::clone(&client), "conv-timer")
+        .with_timer_management(owner_config.as_object());
+    let attempt = other_owner.run(
+        &ToolCall {
+            id: "foreign".into(),
+            name: "timer_manage".into(),
+            arguments: json!({"action":"status","timer_id":"managed-timer"}).to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(attempt, ToolRun::RefusedBeforeEntry { .. }),
+        "{attempt:?}"
+    );
+}
+
+#[test]
 fn schedule_tools_full_lifecycle_against_real_tofudb() {
     let dir = unique_test_dir("sched-crud");
     let db = IsolatedTofuDb::start(&dir.join("db"));
@@ -1877,7 +2082,7 @@ fn schedule_tools_full_lifecycle_against_real_tofudb() {
 }
 
 #[test]
-fn subagent_swarm_and_artifact_tools_full_lifecycle_against_real_tofudb() {
+fn retained_swarm_and_artifact_tools_work_against_real_tofudb() {
     let dir = unique_test_dir("swarm-crud");
     let db = IsolatedTofuDb::start(&dir.join("db"));
     let client = db.client();
@@ -1885,21 +2090,39 @@ fn subagent_swarm_and_artifact_tools_full_lifecycle_against_real_tofudb() {
         .with_storage(Arc::clone(&client), "conv-swarm");
     let cancel = CancelToken::new();
 
-    // 1. Spawn two durable subagents in `swarm.*`.
-    let spawned: Value = match port.run(
+    let roster = json!({"agents":[
+        {"agent_id":"researcher-1","role":"researcher","objective":"Survey Rust TLS"},
+        {"agent_id":"tester-1","role":"tester","objective":"Write unit tests"},
+    ]});
+    let launch = port.run(
         &ToolCall {
-            id: "a1".into(),
+            id: "unadmitted".into(),
             name: "spawn_agents".into(),
-            arguments: json!({
-                "agents": [
-                    {"agent_id": "researcher-1", "role": "researcher", "objective": "Survey Rust TLS"},
-                    {"agent_id": "tester-1", "role": "tester", "objective": "Write unit tests"}
-                ]
-            })
-            .to_string(),
+            arguments: roster.to_string(),
         },
         &cancel,
-    ) {
+    );
+    assert!(matches!(launch, ToolRun::RefusedBeforeEntry { reason }
+        if reason.contains("requires an admitted model route")));
+    let lookup = json!({"swarm_key":format!("swarm:{OWNER_ID}:conv-swarm")});
+    assert!(client
+        .query("swarm.session.get", lookup.as_object(), None, None)
+        .unwrap()
+        .is_null());
+
+    // Seed the retained storage-only representation, then exercise its actual
+    // management and artifact tools through the current port.
+    let fixture = StorageToolContext {
+        client: &client,
+        owner_user_id: OWNER_ID,
+        conversation_id: "conv-swarm",
+        task_id: "t-swarm",
+        turn_id: "t-swarm",
+        call_id: "retained-roster",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    let spawned: Value = match tool_spawn_agents(&fixture, &roster, &cancel) {
         ToolRun::Finished { output, is_error } => {
             assert!(!is_error, "{output}");
             serde_json::from_str(&output).unwrap()
@@ -2071,6 +2294,19 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
     let stderr_path = dir.join("engine.stderr");
     db.write_storage_config(&storage_cfg);
     let client = db.client();
+    let search_host = dir.join("tofu-mcp-host");
+    fs::write(&search_host, r#"#!/bin/sh
+test "$1" = --native-network-owner && test "$2" = 7 || exit 1
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9][0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"native_web_search"'*'"owner_user_id":7'*'"query":"rust reference"'*)
+      printf '{"id":%s,"result":{"output":"Reference: https://doc.rust-lang.org/reference/","is_error":false}}\n' "$id";;
+    *) printf '{"id":%s,"result":null}\n' "$id";;
+  esac
+done
+"#).unwrap();
+    fs::set_permissions(&search_host, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Local document server that `tofu-engine serve` fetches natively via `web_fetch`.
     let doc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2095,11 +2331,18 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
     let doc_url = format!("http://{doc_addr}/spec");
 
     let llm_srv = thread::spawn(move || {
-        // Round 1: stream thinking + 3 tool_use calls (`create_memory`, `schedule_create`, `web_fetch`).
+        // Round 1: stream thinking and four built-in tool calls.
         {
             let (mut sock, _) = llm_listener.accept().unwrap();
             let req = read_http_request(&mut sock);
             assert!(req.request_line.starts_with("POST /v1/messages "));
+            let request: Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|spec| spec["name"] == "web_search"
+                    && spec["input_schema"]["properties"]["queries"].is_object()));
             let mem_args =
                 json!({"content": "Rust engine handles tools natively", "category": "fact"})
                     .to_string();
@@ -2161,6 +2404,18 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
                     json!({"type":"content_block_stop","index":3})
                 ),
                 format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    json!({"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"toolu_search","name":"web_search","input":{}}})
+                ),
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":json!({"query":"rust reference"}).to_string()}})
+                ),
+                format!(
+                    "event: content_block_stop\ndata: {}\n\n",
+                    json!({"type":"content_block_stop","index":4})
+                ),
+                format!(
                     "event: message_delta\ndata: {}\n\n",
                     json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}})
                 ),
@@ -2173,7 +2428,7 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
             write_chunked_sse(&mut sock, &refs);
         }
 
-        // Round 2: receive tool results from all 3 native tools, stream terminal thinking + final answer.
+        // Round 2: receive tool results, then stream terminal thinking and the answer.
         {
             let (mut sock, _) = llm_listener.accept().unwrap();
             let req = read_http_request(&mut sock);
@@ -2190,7 +2445,7 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
                 ),
                 format!(
                     "event: content_block_delta\ndata: {}\n\n",
-                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Verified all 3 tool outputs cleanly."}})
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Verified all four tool outputs cleanly."}})
                 ),
                 format!(
                     "event: content_block_stop\ndata: {}\n\n",
@@ -2202,7 +2457,7 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
                 ),
                 format!(
                     "event: content_block_delta\ndata: {}\n\n",
-                    json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"All 3 native Rust tools completed cleanly."}})
+                    json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"All four native Rust tools completed cleanly."}})
                 ),
                 format!(
                     "event: content_block_stop\ndata: {}\n\n",
@@ -2237,6 +2492,8 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
             &format!("http://{llm_addr}/v1"),
             "--worker-id",
             "w6b-e2e-worker",
+            "--mcp-host-bin",
+            search_host.to_str().unwrap(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2315,13 +2572,13 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
     assert!(settled_turn["projection"]["thinking"]
         .as_str()
         .unwrap_or("")
-        .contains("Verified all 3 tool outputs cleanly."));
+        .contains("Verified all four tool outputs cleanly."));
     assert_eq!(
         settled_turn["projection"]["content"].as_str(),
-        Some("All 3 native Rust tools completed cleanly.")
+        Some("All four native Rust tools completed cleanly.")
     );
 
-    // Assert Round 2 received real tool results from all 3 native tools.
+    // Assert Round 2 received results from the four native entry points.
     let r2 = round2_body_capture
         .lock()
         .unwrap()
@@ -2331,6 +2588,10 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
     assert!(
         r2_text.contains("ToFu runs natively in Rust."),
         "web_fetch output missing from round 2: {r2_text}"
+    );
+    assert!(
+        r2_text.contains("https://doc.rust-lang.org/reference/"),
+        "web_search evidence missing: {r2_text}"
     );
     assert!(
         r2_text.contains("memory_id"),
@@ -2374,8 +2635,10 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
         "missing tool_effect intent for schedule_create: {effect_intent_tools:?}"
     );
     assert!(
-        !effect_intent_tools.iter().any(|t| t == "web_fetch"),
-        "read-only web_fetch must not emit mutating tool_effect intent: {effect_intent_tools:?}"
+        !effect_intent_tools
+            .iter()
+            .any(|t| t == "web_fetch" || t == "web_search"),
+        "web reads must preserve read-only settlement: {effect_intent_tools:?}"
     );
 
     // Assert durable memory & scheduled task records exist in `IsolatedTofuDb`!
@@ -2417,6 +2680,1031 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
 
     doc_srv.join().unwrap();
     llm_srv.join().unwrap();
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
+    use std::os::unix::net::UnixListener;
+    use tofu_core_rs::engine::tools::web::HomeResourceEndpoint;
+    use tofu_resource_fabric::network::relay_socket::socket_address;
+
+    let root = unique_test_dir("web-fetch-shared-page");
+    let socket = socket_address(&root).unwrap();
+    let relay = UnixListener::bind_addr(&socket).unwrap();
+    let relay_request = relay.try_clone().unwrap();
+
+    let page = "http://pages.example/article";
+    let worker = thread::spawn(move || {
+        let (mut connection, _) = relay_request.accept().unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut header = [0; 10];
+        connection.read_exact(&mut header).unwrap();
+        assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 9);
+        let mut url = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+        connection.read_exact(&mut url).unwrap();
+        assert_eq!(url, page.as_bytes());
+        connection.write_all(br#"{"status":200,"content_type":"text/plain","location":null,"body_b64":"ZnJvbSBub2Rl","truncated":false}"#).unwrap();
+    });
+
+    let offline_proxy = tokio::net::TcpSocket::new_v4().unwrap();
+    offline_proxy.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let offline = offline_proxy.local_addr().unwrap();
+    let owner = HomeResourceEndpoint {
+        data_dir: root.clone(),
+        owner: 9,
+    };
+    let mut config = WebToolConfig {
+        proxy_url: Some(format!("http://{offline}")),
+        home_resources: Some(owner),
+        ..WebToolConfig::default()
+    };
+    let cancel = CancelToken::new();
+    let response = http_fetch(&config, "GET", page, &[], None, false, &cancel).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"from node");
+    worker.join().unwrap();
+
+    let policy_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = policy_proxy.local_addr().unwrap();
+    let denying_route = thread::spawn(move || {
+        let (mut stream, _) = policy_proxy.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    config.proxy_url = Some(format!("http://{proxy}"));
+    let response = http_fetch(&config, "GET", page, &[], None, false, &cancel).unwrap();
+    assert_eq!(response.status, 403);
+    denying_route.join().unwrap();
+    relay.set_nonblocking(true).unwrap();
+    assert_eq!(
+        relay.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+struct ScriptedStreamingStep {
+    thinking: &'static str,
+    text: &'static str,
+    calls: Vec<ToolCall>,
+    drop_after_stream: bool,
+}
+
+struct ScriptedStreamingProvider {
+    steps: Vec<ScriptedStreamingStep>,
+    cursor: AtomicUsize,
+}
+
+impl ProviderPort for ScriptedStreamingProvider {
+    fn stream(
+        &self,
+        _request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        _cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        let idx = self.cursor.fetch_add(1, Ordering::SeqCst);
+        let Some(step) = self.steps.get(idx) else {
+            return ProviderOutcome::Internal {
+                detail: format!("scripted provider exhausted at step {idx}"),
+            };
+        };
+        if !step.thinking.is_empty() {
+            on_item(StreamItem::Thinking(step.thinking.to_owned()));
+        }
+        if !step.text.is_empty() {
+            on_item(StreamItem::Text(step.text.to_owned()));
+        }
+        for call in &step.calls {
+            on_item(StreamItem::ToolCall(call.clone()));
+        }
+        if step.drop_after_stream {
+            return ProviderOutcome::Dropped {
+                partial_text: step.text.to_owned(),
+                detail: "simulated_midstream_drop".into(),
+            };
+        }
+        ProviderOutcome::Completed {
+            text: step.text.to_owned(),
+            tool_calls: step.calls.clone(),
+            finish_reason: if step.calls.is_empty() {
+                "stop".into()
+            } else {
+                "tool_calls".into()
+            },
+            usage: json!({"prompt_tokens": 20, "completion_tokens": 10}),
+            reasoning_blocks: Vec::new(),
+        }
+    }
+}
+
+struct RecordingSink {
+    events: Mutex<Vec<Value>>,
+}
+
+impl RecordingSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Value> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl tofu_core_rs::engine::ports::EventSink for RecordingSink {
+    fn publish(&self, event: &Value) {
+        self.events.lock().unwrap().push(event.clone());
+    }
+}
+
+struct TestNoopRequeue;
+
+impl tofu_core_rs::engine::storage_v2::SteerRequeue for TestNoopRequeue {
+    fn confirm(
+        &self,
+        _: &tofu_core_rs::engine::storage_v2::StorageIdentity,
+        _: &[Value],
+    ) -> Result<(), tofu_core_rs::engine::ports::StoreError> {
+        Ok(())
+    }
+
+    fn requeue(
+        &self,
+        _: &tofu_core_rs::engine::storage_v2::StorageIdentity,
+        _: &Value,
+        _: &str,
+    ) -> Result<(), tofu_core_rs::engine::ports::StoreError> {
+        Ok(())
+    }
+}
+
+fn setup_real_tofudb_session(
+    tag: &str,
+) -> (
+    PathBuf,
+    IsolatedTofuDb,
+    Arc<StorageV2Client>,
+    String,
+    String,
+    String,
+    String,
+    Arc<tofu_core_rs::engine::serve::LiveProjection>,
+    tofu_core_rs::engine::storage_v2::StorageV2DurableStore,
+) {
+    let dir = unique_test_dir(tag);
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let now = now_unix_ms();
+    let conv_id = format!("conv-{tag}");
+    let pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": conv_id,
+                "user_id": OWNER_ID,
+                "command_id": format!("pair-{tag}"),
+                "input_projection": {"content": "Run streaming test."},
+                "config": {"model": "test-model"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": tag,
+                    "createdAt": now,
+                    "settings": {},
+                },
+            })
+            .as_object(),
+            Some(&format!("pair-{tag}")),
+            None,
+        )
+        .unwrap();
+    let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let task_id = format!("test-stream-{attempt_id}");
+    client
+        .command(
+            "turn.attempt.bind",
+            json!({
+                "attempt_id": attempt_id,
+                "task_id": task_id,
+                "user_id": OWNER_ID,
+            })
+            .as_object(),
+            Some(&format!("bind-{attempt_id}")),
+            None,
+        )
+        .unwrap();
+    let head = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    let base_revision = head["projectionRevision"].as_u64().unwrap();
+    let identity = tofu_core_rs::engine::storage_v2::StorageIdentity {
+        owner_user_id: OWNER_ID,
+        conversation_id: conv_id.clone(),
+        task_id: task_id.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: attempt_id.clone(),
+    };
+    let projection = Arc::new(tofu_core_rs::engine::serve::LiveProjection::new(
+        base_revision,
+        1,
+        String::new(),
+        String::new(),
+        Vec::new(),
+    ));
+    let store = tofu_core_rs::engine::storage_v2::StorageV2DurableStore::new(
+        Arc::clone(&client),
+        identity,
+        tofu_core_rs::engine::storage_v2::CheckpointArchive {
+            archive_id: format!("ckpt-{attempt_id}"),
+            created_at_ms: now,
+        },
+        projection.clone(),
+        Arc::new(TestNoopRequeue),
+    )
+    .unwrap();
+    (
+        dir, db, client, conv_id, turn_id, attempt_id, task_id, projection, store,
+    )
+}
+
+#[test]
+fn session_streams_readonly_tools_and_preserves_narration_in_live_projection() {
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+
+    let (dir, db, client, conv_id, turn_id, attempt_id, task_id, _projection, store) =
+        setup_real_tofudb_session("readonly-narration");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("notes.txt"), "hello streaming projection").unwrap();
+
+    let tools = ProductionToolPort::new(ws, OWNER_ID, task_id.clone(), None, None);
+    let provider = ScriptedStreamingProvider {
+        steps: vec![
+            ScriptedStreamingStep {
+                thinking: "Need to inspect notes.txt and search available git tools.",
+                text: "I will read notes.txt first.",
+                calls: vec![
+                    ToolCall {
+                        id: "call-read-1".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "notes.txt"}).to_string(),
+                    },
+                    ToolCall {
+                        id: "call-search-1".into(),
+                        name: "search_tools".into(),
+                        arguments: json!({"query": "git"}).to_string(),
+                    },
+                ],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "Got the contents cleanly.",
+                text: "Done reading notes.txt.",
+                calls: Vec::new(),
+                drop_after_stream: false,
+            },
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id,
+        attempt_id: attempt_id.clone(),
+        turn_id: turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "test-model".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(Role::User, "Inspect notes")],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions {
+            enable_tool_input_repair: true,
+            ..RuntimeOptions::default()
+        },
+        &CancelToken::new(),
+    );
+    assert!(
+        outcome.terminal_committed,
+        "settlement_error={:?}, error_kind={:?}, error_detail={:?}",
+        outcome.settlement_error, outcome.error_kind, outcome.error_detail
+    );
+    for t in &outcome.tools {
+        assert!(
+            !t.is_error,
+            "unexpected tool error on {}: {}",
+            t.call.name, t.result
+        );
+    }
+    assert_eq!(outcome.content, "Done reading notes.txt.");
+
+    // Verify emitted event stream carries human-readable query, toolArgs, llmRound, non-discard reset.
+    let emitted = sink.snapshot();
+    let starts: Vec<&Value> = emitted
+        .iter()
+        .filter(|e| e["type"] == "tool_start")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["roundNum"], 1);
+    assert_eq!(starts[0]["llmRound"], 0);
+    assert_eq!(starts[0]["toolCallId"], "call-read-1");
+    assert_eq!(starts[0]["status"], "searching");
+    assert_eq!(
+        starts[0]["toolArgs"],
+        json!({"path": "notes.txt"}).to_string()
+    );
+    assert!(
+        !starts[0]["query"].as_str().unwrap().starts_with('{'),
+        "tool_start.query must be human-readable, got {:?}",
+        starts[0]["query"]
+    );
+    assert_eq!(
+        starts[0]["assistantContent"],
+        "I will read notes.txt first."
+    );
+    assert_eq!(
+        starts[0]["thinking"],
+        "Need to inspect notes.txt and search available git tools."
+    );
+    assert_eq!(starts[1]["roundNum"], 2);
+    assert_eq!(starts[1]["llmRound"], 0);
+    let reset = emitted
+        .iter()
+        .find(|e| e["type"] == "delta_reset")
+        .expect("inter-round delta_reset emitted");
+    assert_eq!(reset["discard"], false);
+
+    // Verify persisted Turn projection in real TofuDB has BOTH ReadOnly tool rounds + narration!
+    let turn = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn["projection"]["content"], "Done reading notes.txt.");
+    assert_eq!(turn["projection"]["thinking"], "Got the contents cleanly.");
+    let tool_rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+    assert_eq!(tool_rounds.len(), 2);
+    assert_eq!(tool_rounds[0]["toolCallId"], "call-read-1");
+    assert_eq!(tool_rounds[0]["status"], "done");
+    assert_eq!(tool_rounds[0]["llmRound"], 0);
+    assert_eq!(
+        tool_rounds[0]["assistantContent"],
+        "I will read notes.txt first."
+    );
+    assert_eq!(
+        tool_rounds[0]["thinking"],
+        "Need to inspect notes.txt and search available git tools."
+    );
+    assert_eq!(tool_rounds[1]["toolCallId"], "call-search-1");
+    assert_eq!(tool_rounds[1]["status"], "done");
+    assert!(tool_rounds[1]["toolSearchTotal"].as_i64().unwrap_or(0) > 0);
+    assert!(tool_rounds[1]["results"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty()));
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_execute_json_batch_streams_parallel_sequential_and_mutating_child_barriers() {
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+
+    let (dir, db, client, conv_id, turn_id, attempt_id, task_id, _projection, store) =
+        setup_real_tofudb_session("execute-batch-live");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.txt"), "alpha-body").unwrap();
+    fs::write(ws.join("b.txt"), "beta-body").unwrap();
+
+    let tools = ProductionToolPort::new(ws.clone(), OWNER_ID, task_id.clone(), None, None);
+    let batch_parallel = json!({
+        "calls": [
+            {"name": "read_file", "arguments": {"path": "a.txt"}, "call_id": "batch-read-a"},
+            {"name": "read_file", "arguments": {"path": "b.txt"}, "call_id": "batch-read-b"}
+        ]
+    });
+    let batch_mutating = json!({
+        "execution": "sequential",
+        "calls": [
+            {"name": "write_file", "arguments": {"path": "created.txt", "content": "written-via-execute"}, "call_id": "batch-write-1"}
+        ]
+    });
+
+    let provider = ScriptedStreamingProvider {
+        steps: vec![
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "",
+                calls: vec![ToolCall {
+                    id: "call-exec-par".into(),
+                    name: "execute".into(),
+                    arguments: batch_parallel.to_string(),
+                }],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "",
+                calls: vec![ToolCall {
+                    id: "call-exec-seq".into(),
+                    name: "execute".into(),
+                    arguments: batch_mutating.to_string(),
+                }],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "All batches done.",
+                calls: Vec::new(),
+                drop_after_stream: false,
+            },
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id: task_id.clone(),
+        attempt_id: attempt_id.clone(),
+        turn_id: turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "test-model".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(Role::User, "Run batches")],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions::default(),
+        &CancelToken::new(),
+    );
+    assert!(
+        outcome.terminal_committed,
+        "settlement_error={:?}, error_kind={:?}, error_detail={:?}",
+        outcome.settlement_error, outcome.error_kind, outcome.error_detail
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("created.txt")).unwrap(),
+        "written-via-execute"
+    );
+
+    // Verify mutating child committed BOTH entered & returned tool_effect barriers in real TofuDB!
+    let task_events = read_all_task_events(&client, &task_id).unwrap();
+    let write_effects: Vec<&Value> = task_events
+        .iter()
+        .map(|row| &row["event"])
+        .filter(|ev| ev["type"] == "tool_effect" && ev["toolCallId"] == "batch-write-1")
+        .collect();
+    assert!(
+        write_effects
+            .iter()
+            .any(|ev| ev["executionEffect"]["state"] == "entered"),
+        "mutating child must commit entered intent barrier: {write_effects:?}"
+    );
+    assert!(
+        write_effects
+            .iter()
+            .any(|ev| ev["executionEffect"]["state"] == "returned"),
+        "mutating child must commit returned settlement barrier: {write_effects:?}"
+    );
+
+    let turn = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+
+    // Outer execute rows carry _hiddenToolAdapter: true
+    let outer_par = rounds
+        .iter()
+        .find(|r| r["toolCallId"] == "call-exec-par")
+        .expect("outer parallel execute row");
+    assert_eq!(outer_par["_hiddenToolAdapter"], true);
+    assert_eq!(outer_par["llmRound"], 0);
+
+    // Children carry human-readable query, toolArgs, execute_calls source, and parentToolCallId
+    // pointing at their outer execute call (without programCallId, which is program-mode only).
+    for cid in ["batch-read-a", "batch-read-b"] {
+        let child = rounds
+            .iter()
+            .find(|r| r["toolCallId"] == cid)
+            .unwrap_or_else(|| panic!("missing child {cid}: {rounds:?}"));
+        assert_eq!(child["source"], "execute_calls");
+        assert_eq!(child["llmRound"], 0);
+        assert_eq!(child["status"], "done");
+        assert!(child["roundNum"].as_i64().unwrap() >= 8_700_000);
+        assert_eq!(child["parentToolCallId"], "call-exec-par");
+        assert!(child.get("programCallId").is_none());
+        assert!(!child["query"].as_str().unwrap().starts_with('{'));
+    }
+    let write_child = rounds
+        .iter()
+        .find(|r| r["toolCallId"] == "batch-write-1")
+        .expect("missing mutating child write_file");
+    assert_eq!(write_child["source"], "execute_calls");
+    assert_eq!(write_child["llmRound"], 1);
+    assert_eq!(write_child["status"], "done");
+    assert_eq!(write_child["parentToolCallId"], "call-exec-seq");
+    assert!(write_child.get("programCallId").is_none());
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_execute_js_ptc_program_streams_program_events_children_and_observe() {
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+
+    let (dir, db, client, conv_id, turn_id, attempt_id, task_id, _projection, store) =
+        setup_real_tofudb_session("execute-ptc-live");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("data.txt"), "ptc-payload-42").unwrap();
+
+    let tools = ProductionToolPort::new(ws, OWNER_ID, task_id.clone(), None, None);
+
+    let prog_return = r#"
+        const content = await tools.invoke("read_file", { path: "data.txt" });
+        return { length: content.length, has42: content.includes("42") };
+    "#;
+    let prog_observe = r#"
+        const content = await tools.invoke("read_file", { path: "data.txt" });
+        tools.observe("needs_model_check", { preview: content.slice(0, 14) });
+    "#;
+
+    let provider = ScriptedStreamingProvider {
+        steps: vec![
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "",
+                calls: vec![ToolCall {
+                    id: "call-ptc-1".into(),
+                    name: "execute".into(),
+                    arguments: json!({"input": prog_return}).to_string(),
+                }],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "",
+                calls: vec![ToolCall {
+                    id: "call-ptc-2".into(),
+                    name: "execute".into(),
+                    arguments: json!({"input": prog_observe}).to_string(),
+                }],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "PTC programs finished.",
+                calls: Vec::new(),
+                drop_after_stream: false,
+            },
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id: task_id.clone(),
+        attempt_id: attempt_id.clone(),
+        turn_id: turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "test-model".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(Role::User, "Run PTC")],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions::default(),
+        &CancelToken::new(),
+    );
+    assert!(
+        outcome.terminal_committed,
+        "settlement_error={:?}, error_kind={:?}, error_detail={:?}",
+        outcome.settlement_error, outcome.error_kind, outcome.error_detail
+    );
+
+    // Program events must NEVER carry toolCallId.
+    let emitted = sink.snapshot();
+    let program_events: Vec<&Value> = emitted
+        .iter()
+        .filter(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("program_start" | "program_progress" | "program_output")
+            )
+        })
+        .collect();
+    assert!(
+        program_events.len() >= 6,
+        "expected start/progress/output for both PTC programs, got {program_events:?}"
+    );
+    for ev in &program_events {
+        assert!(
+            ev.get("toolCallId").is_none(),
+            "program event must never carry toolCallId: {ev}"
+        );
+        assert!(ev["roundNum"].as_i64().unwrap() >= 8_800_000);
+    }
+
+    let turn = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+
+    // First PTC program row + child row linked via parentToolCallId
+    let p1 = rounds
+        .iter()
+        .find(|r| r["_programSynthetic"] == true && r["_programCallId"] == "call-ptc-1")
+        .expect("missing synthetic program 1");
+    assert_eq!(p1["llmRound"], 0);
+    assert_eq!(p1["programStatus"], "completed");
+    assert_eq!(p1["status"], "done");
+    assert_eq!(p1["programBackend"], "local_javascript");
+    assert_eq!(p1["programResult"]["has42"], true);
+    assert_eq!(p1["childToolNames"], json!(["read_file"]));
+    let p1_child_id = p1["childCallIds"][0].as_str().unwrap();
+    let p1_child = rounds
+        .iter()
+        .find(|r| r["toolCallId"] == p1_child_id)
+        .expect("missing PTC child row");
+    assert_eq!(p1_child["parentToolCallId"], "call-ptc-1");
+    assert_eq!(p1_child["_programCallId"], "call-ptc-1");
+    assert_eq!(p1_child["source"], "execute_program");
+    assert_eq!(p1_child["llmRound"], 0);
+    assert_eq!(p1_child["status"], "done");
+
+    // Second PTC program (`tools.observe`) -> needs_model + kind: "observation"
+    let p2 = rounds
+        .iter()
+        .find(|r| r["_programSynthetic"] == true && r["_programCallId"] == "call-ptc-2")
+        .expect("missing synthetic program 2");
+    assert_eq!(p2["llmRound"], 1);
+    assert_eq!(p2["programStatus"], "completed");
+    assert_eq!(p2["status"], "done");
+    assert_eq!(p2["programStats"]["outcome"], "needs_model");
+    assert_eq!(p2["programResult"]["kind"], "observation");
+    assert_eq!(p2["programResult"]["reason"], "needs_model_check");
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_drops_early_announced_tools_on_midstream_drop_without_stuck_searching_rows() {
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+
+    let (dir, db, client, conv_id, turn_id, attempt_id, task_id, _projection, store) =
+        setup_real_tofudb_session("drop-early-announce");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let tools = ProductionToolPort::new(ws, OWNER_ID, task_id.clone(), None, None);
+
+    let provider = ScriptedStreamingProvider {
+        steps: vec![
+            ScriptedStreamingStep {
+                thinking: "Partial draft thought",
+                text: "Partial draft text",
+                calls: vec![ToolCall {
+                    id: "call-dropped-1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "missing.txt"}).to_string(),
+                }],
+                drop_after_stream: true,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "Recovered clean reply.",
+                calls: Vec::new(),
+                drop_after_stream: false,
+            },
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id,
+        attempt_id,
+        turn_id: turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "test-model".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(Role::User, "Hello")],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions::default(),
+        &CancelToken::new(),
+    );
+    assert!(
+        outcome.terminal_committed,
+        "settlement_error={:?}, error_kind={:?}, error_detail={:?}",
+        outcome.settlement_error, outcome.error_kind, outcome.error_detail
+    );
+    assert_eq!(outcome.content, "Recovered clean reply.");
+
+    let turn = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn["projection"]["content"], "Recovered clean reply.");
+    let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+    assert!(
+        rounds.is_empty(),
+        "dropped early-announced tool_start must not linger as stuck searching row: {rounds:?}"
+    );
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn managed_file_write_concurrent_same_file_edits_both_succeed() {
+    use std::sync::Barrier;
+    use tofu_core_rs::engine::ports::ToolEventPublisher;
+    use tofu_core_rs::engine::storage_v2::{claim_next_worker_job, start_attempt, WorkerClaim};
+
+    let dir = unique_test_dir("managed-write-same-file");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let now = now_unix_ms();
+    let conv_id = "conv-managed-write-same-file".to_owned();
+    let pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": conv_id,
+                "user_id": OWNER_ID,
+                "command_id": "pair-managed-same-file",
+                "input_projection": {"content": "Edit shared.txt concurrently."},
+                "config": {"model": "test-model"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": "managed-write-same-file",
+                    "createdAt": now,
+                    "settings": {},
+                },
+            })
+            .as_object(),
+            Some("pair-managed-same-file"),
+            None,
+        )
+        .unwrap();
+    let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let task_id = format!("conversation-attempt:{attempt_id}");
+    dispatch_attempt_worker(
+        &client,
+        OWNER_ID,
+        &attempt_id,
+        now,
+        "dispatch-managed-same-file",
+    )
+    .unwrap();
+    let job = claim_next_worker_job(
+        &client,
+        "test-managed-write-worker",
+        &["conversation-attempt"],
+        now,
+        60_000,
+        "claim-managed-same-file",
+    )
+    .unwrap();
+    let claim = WorkerClaim::from_job_document(&job, "test-managed-write-worker").unwrap();
+    start_attempt(
+        &client,
+        OWNER_ID,
+        &attempt_id,
+        &task_id,
+        &claim,
+        None,
+        "start-managed-same-file",
+    )
+    .unwrap();
+
+    let ws = dir.join("ws");
+    let data_root = dir.join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data_root).unwrap();
+    fs::write(ws.join("shared.txt"), "line alpha\nline beta\nline gamma\n").unwrap();
+
+    let tools = Arc::new(
+        ProductionToolPort::new(ws.clone(), OWNER_ID, task_id.clone(), None, None)
+            .with_storage(Arc::clone(&client), conv_id)
+            .with_managed_file_write(data_root, turn_id, claim),
+    );
+
+    let prepared_count = Arc::new(AtomicUsize::new(0));
+    let prepared_count_hook = Arc::clone(&prepared_count);
+    let publish: ToolEventPublisher = Arc::new(move |kind, _fields| {
+        if kind == "project_file_write_prepared" {
+            prepared_count_hook.fetch_add(1, Ordering::SeqCst);
+        }
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(true);
+        Some(rx)
+    });
+
+    let barrier = Arc::new(Barrier::new(2));
+    let cancel = CancelToken::new();
+
+    let call1 = ToolCall {
+        id: "edit-alpha".into(),
+        name: "edit_file".into(),
+        arguments: json!({
+            "path": "shared.txt",
+            "old_text": "line alpha",
+            "new_text": "line ALPHA"
+        })
+        .to_string(),
+    };
+    let call2 = ToolCall {
+        id: "edit-gamma".into(),
+        name: "edit_file".into(),
+        arguments: json!({
+            "path": "shared.txt",
+            "old_text": "line gamma",
+            "new_text": "line GAMMA"
+        })
+        .to_string(),
+    };
+
+    let t1 = {
+        let tools = Arc::clone(&tools);
+        let publish = Arc::clone(&publish);
+        let barrier = Arc::clone(&barrier);
+        let cancel = cancel.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            tools.run_with_live_events(
+                &call1,
+                1,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                publish,
+                &cancel,
+            )
+        })
+    };
+    let t2 = {
+        let tools = Arc::clone(&tools);
+        let publish = Arc::clone(&publish);
+        let barrier = Arc::clone(&barrier);
+        let cancel = cancel.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            tools.run_with_live_events(
+                &call2,
+                2,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                publish,
+                &cancel,
+            )
+        })
+    };
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    match r1 {
+        ToolRun::Finished { is_error, output } => {
+            assert!(!is_error, "first concurrent managed edit failed: {output}");
+        }
+        other => panic!("unexpected r1: {other:?}"),
+    }
+    match r2 {
+        ToolRun::Finished { is_error, output } => {
+            assert!(!is_error, "second concurrent managed edit failed: {output}");
+        }
+        other => panic!("unexpected r2: {other:?}"),
+    }
+    assert_eq!(
+        prepared_count.load(Ordering::SeqCst),
+        2,
+        "both edits must commit through managed_file_write without preimage race fallback"
+    );
+    let final_body = fs::read_to_string(ws.join("shared.txt")).unwrap();
+    assert_eq!(final_body, "line ALPHA\nline beta\nline GAMMA\n");
+
+    drop(tools);
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_and_sync_owner_memories_paginates_past_1000_records() {
+    let dir = unique_test_dir("mem-paginate-1050");
+    let db = IsolatedTofuDb::start_normal_durability(&dir.join("db"));
+    let client = db.client();
+    let now = now_unix_ms();
+
+    let total = 1_050usize;
+    for i in 0..total {
+        let id = format!("mem-{i:04}");
+        let payload = json!({
+            "namespace": MEMORY_NAMESPACE,
+            "key": id,
+            "value": {
+                "id": id,
+                "owner_user_id": OWNER_ID,
+                "scope": "global",
+                "status": "active",
+                "title": format!("Lesson {i:04}"),
+                "body": format!("Paginated memory record number {i:04}"),
+                "tags": ["pagination"],
+                "created_at_ms": now,
+                "updated_at_ms": now,
+            },
+            "expected_version": 0,
+        });
+        client
+            .command(
+                "record.put",
+                payload.as_object(),
+                Some(&format!("seed-mem-{i:04}")),
+                None,
+            )
+            .unwrap();
+    }
+
+    let loaded = tofu_core_rs::engine::memory_index::load_and_sync_owner_memories(
+        &client, None, None, OWNER_ID,
+    )
+    .expect("load_and_sync_owner_memories must paginate cleanly");
+    assert_eq!(
+        loaded.len(),
+        total,
+        "must load all {total} owner memories across record.list pages"
+    );
+    let ids: std::collections::HashSet<&str> = loaded
+        .iter()
+        .filter_map(|(_, v)| v.get("id").and_then(Value::as_str))
+        .collect();
+    assert!(ids.contains("mem-0000"));
+    assert!(ids.contains("mem-0999"));
+    assert!(ids.contains("mem-1000"));
+    assert!(ids.contains("mem-1049"));
+
     drop(client);
     drop(db);
     let _ = fs::remove_dir_all(&dir);

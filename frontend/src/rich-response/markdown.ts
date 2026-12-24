@@ -2,6 +2,8 @@
 import { splitRichMarkdown, parseRichResponse } from './validation';
 import { renderRichResponse, disposeRichResponse } from './renderer';
 import { createCitationView, type CitationView, type CitationMount } from './citations';
+import { disposeTurnEvidenceIfLoaded } from './evidence-signature';
+import { registerRichMarkdownDisposer } from './detect';
 import type { ClassicConversationRendererPorts } from '../conversation/ui/renderers/ports';
 
 import type { ChoicePorts } from './choices';
@@ -10,10 +12,12 @@ interface ProseMount { identity: string; mounts: CitationMount[] }
 interface State { nodes: Map<string, HTMLElement>; citations: CitationView; prose: Map<string, ProseMount>; choices?: ChoicePorts; scope: string }
 const states = new WeakMap<HTMLElement, State>();
 export function disposeRichMarkdown(host: HTMLElement): void {
+  disposeTurnEvidenceIfLoaded(host);
   const state = states.get(host);
   if (state) { state.nodes.forEach(disposeRichResponse); state.citations.dispose(); }
   states.delete(host);
 }
+registerRichMarkdownDisposer(disposeRichMarkdown);
 function mountProseReferences(host: HTMLElement, view: CitationView): CitationMount[] {
   const doc = host.ownerDocument, mounts: CitationMount[] = [];
   const walker = doc.createTreeWalker(host, 4);
@@ -54,8 +58,8 @@ export function renderRichMarkdown(host: HTMLElement, original: string, terminal
       const previous = state!.prose.get(key);
       if (previous?.identity !== identity) {
         previous?.mounts.forEach(mount => mount.dispose());
-        // Managed-html identity must not reuse DOM mutated by inline citation mounts.
-        resetManagedHtml(el);
+        // Only reset managed-html identity when prior inline citation mounts mutated the DOM.
+        if (previous?.mounts.length) resetManagedHtml(el);
         (terminal ? setCompletedMarkdownHtml : setStreamingMarkdownHtml)(el, html);
         state!.prose.set(key, { identity, mounts: mountProseReferences(el, state!.citations) });
       }

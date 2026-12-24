@@ -4,29 +4,22 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust orchestration domain engine, rlib, and zero-libpython CLI & JSON-lines RPC daemon"
+description = "First-party in-process orchestration engine (DAG validation, graph compilation, runtime, journal)."
 publish = false
-
-# Standalone workspace: never joins the root Cargo workspace.
-[workspace]
 
 [lib]
 name = "tofu_orchestration"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-orchestration-cli"
-path = "src/bin/tofu_orchestration_cli.rs"
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-regex = "1"
-serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+regex.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
+tofu-tasks = { path = "../tofu-tasks" }
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"
+[lints]
+workspace = true

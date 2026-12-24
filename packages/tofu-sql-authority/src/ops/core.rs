@@ -1,12 +1,12 @@
-//! `operation_domains/core.py`: system, record, project-recent,
+//! `operation_domains/core`: system, record, project-recent,
 //! task-results, event and rate-limit operations.
 //!
-//! System operations live here (`operations_pkg/_common.py`); records and
+//! System operations live here (`operations_pkg/_common`); records and
 //! task results in `core/records.rs`, events and rate limits in
 //! `core/events.rs`, recent projects and relink in `core/project.rs`.
 
 pub(crate) mod codecs;
-mod events;
+pub(crate) mod events;
 mod invocations;
 mod project;
 mod py;
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::{register as add, OperationSpec, Registry};
-use crate::error::{fail, OpResult};
+use crate::error::OpResult;
 use crate::json::float_value;
 use crate::mount::requires_offline_compaction;
 use crate::params;
@@ -27,12 +27,12 @@ use crate::session::Session;
 pub fn register(registry: &mut Registry) {
     add(registry, "record.device_policy_commit", OperationSpec::command(true, records::device_policy_commit));
     add(registry, "system.schema_version", OperationSpec::query(schema_version));
-    add(registry, "tofusql.query", OperationSpec::query(tofusql_query));
     add(registry, "system.reclaim", OperationSpec::command(false, system_reclaim));
     add(registry, "record.get", OperationSpec::query(records::record_get));
     add(registry, "record.list", OperationSpec::query(records::record_list));
     add(registry, "record.put", OperationSpec::command(true, records::record_put));
     add(registry, "record.delete", OperationSpec::command(true, records::record_delete));
+    add(registry, "hybrid_index.search", OperationSpec::query(records::hybrid_index_search));
     add(registry, "project.recent.list", OperationSpec::query(project::project_recent_list));
     add(registry, "project.recent.touch", OperationSpec::command(true, project::project_recent_touch));
     add(registry, "project.recent.touch_many", OperationSpec::command(true, project::project_recent_touch_many));
@@ -44,13 +44,22 @@ pub fn register(registry: &mut Registry) {
             .with_timeout(project::PROJECT_RELINK_STORAGE_DEADLINE_SECONDS),
     );
     add(registry, "task_results.replay_get", OperationSpec::query(records::task_results_replay_get));
+    add(
+        registry,
+        tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION,
+        OperationSpec::query(records::task_results_headless_replay_page),
+    );
     add(registry, "task_results.summary_list", OperationSpec::query(records::task_results_summary_list));
     add(
         registry,
         "task_results.cost_experiment_scan",
         OperationSpec::query(records::task_results_cost_experiment_scan),
     );
-    add(registry, "task_results.checkpoint", OperationSpec::command(false, records::task_results_checkpoint));
+    add(
+        registry,
+        "task_results.checkpoint",
+        OperationSpec::command(false, records::task_results_checkpoint).with_receipt_when_true("_nativeRoleCheckpoint"),
+    );
     add(registry, "task_results.abort", OperationSpec::command(false, records::task_results_abort));
     add(registry, "task_results.abort_requested", OperationSpec::query(records::task_results_abort_requested));
     add(registry, "task_results.recovery_pending", OperationSpec::query(records::task_results_recovery_pending));
@@ -66,7 +75,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "rate_limit.record_and_check", OperationSpec::command(true, events::rate_limit_record_and_check));
 }
 
-/// `_command_receipt_prune` (`operations_pkg/_receipts.py`).
+/// `_command_receipt_prune` (`operations_pkg/_receipts`).
 fn command_receipt_prune(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let created_before = integer(payload, "created_before_ms", None, Some(1), None)?;
     let limit = integer(payload, "limit", Some(1000), Some(1), Some(20_000))?;
@@ -98,12 +107,18 @@ fn schema_version(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> 
         },
         None => 0,
     };
-    Ok(json!({"version": version}))
-}
-
-/// `_tofusql_query`: served only by the Tofu-DB engine.
-fn tofusql_query(_session: &Session<'_>, _payload: &Payload) -> OpResult<Value> {
-    fail("database_unavailable", "tofusql.query is served only by the Tofu-DB engine")
+    let consultations = u8::from(version > 0);
+    Ok(json!({
+        "version": version,
+        "projectConsultationDispatch": consultations,
+        "projectFileGrantDispatch": consultations,
+        "projectFileGrantDependencies": consultations,
+        "projectConsultationTextDependencies": consultations,
+        (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): consultations,
+        (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): consultations,
+        (tofu_contracts::project_dispatch_cutover::CAPABILITY): consultations,
+        (tofu_contracts::project_dispatch::SCOPE_WRITES_CAPABILITY): consultations
+    }))
 }
 
 fn pragma_int(session: &Session<'_>, pragma: &str) -> OpResult<Option<i64>> {

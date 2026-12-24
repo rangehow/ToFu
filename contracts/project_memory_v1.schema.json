@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tofu.local/contracts/project_memory_v1.schema.json",
+  "title": "Portable Repo-Native Project Memory v1",
+  "description": "Single-authority, host-independent, cross-agent project memory schema for .tofu/memory/ and portable export/import bundles.",
+  "$defs": {
+    "memoryKind": {
+      "type": "string",
+      "enum": ["decision", "lesson", "context", "digest"]
+    },
+    "memoryStatus": {
+      "type": "string",
+      "enum": ["active", "superseded", "disproved", "deleted"]
+    },
+    "trustClass": {
+      "type": "string",
+      "enum": ["owner-stated", "verified", "inferred", "disproved"]
+    },
+    "reviewState": {
+      "type": "string",
+      "enum": ["confirmed", "pending", "rejected"]
+    },
+    "visibility": {
+      "type": "string",
+      "enum": ["repo-shared", "owner-private"]
+    },
+    "actorClass": {
+      "type": "string",
+      "enum": ["owner", "coordinator", "compaction", "external_agent", "import"]
+    },
+    "gitMode": {
+      "type": "string",
+      "enum": ["tracked", "local_untracked", "shadow_repo"]
+    },
+    "evidenceAnchor": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "git_commit",
+            "repo_file",
+            "conversation_origin",
+            "compaction_episode",
+            "compaction_era",
+            "working_fact",
+            "decision_gate"
+          ]
+        },
+        "ref": { "type": "string", "maxLength": 256 },
+        "path": { "type": "string", "maxLength": 1024 },
+        "sha256": { "type": "string", "maxLength": 64 },
+        "conversation_id": { "type": "string", "maxLength": 256 },
+        "turn_range": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "seq_range": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "episode_id": { "type": "integer", "minimum": 0 },
+        "era_id": { "type": "integer", "minimum": 0 },
+        "note": { "type": "string", "maxLength": 512 }
+      },
+      "additionalProperties": false
+    },
+    "memoryItem": {
+      "type": "object",
+      "required": [
+        "schema",
+        "id",
+        "kind",
+        "title",
+        "status",
+        "trust",
+        "review_state",
+        "visibility",
+        "revision",
+        "owner_locked",
+        "created_at",
+        "updated_at",
+        "body"
+      ],
+      "properties": {
+        "schema": { "const": "tofu.project_memory.v1" },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 192,
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,191}$"
+        },
+        "kind": { "$ref": "#/$defs/memoryKind" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "summary": { "type": "string", "maxLength": 512 },
+        "status": { "$ref": "#/$defs/memoryStatus" },
+        "status_reason": { "type": ["string", "null"], "maxLength": 256 },
+        "trust": { "$ref": "#/$defs/trustClass" },
+        "review_state": { "$ref": "#/$defs/reviewState" },
+        "visibility": { "$ref": "#/$defs/visibility" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "owner_locked": { "type": "boolean" },
+        "created_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "updated_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "valid_from": { "type": ["string", "null"], "maxLength": 64 },
+        "invalidated_at": { "type": ["string", "null"], "maxLength": 64 },
+        "superseded_by": { "type": ["string", "null"], "maxLength": 256 },
+        "tags": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+        },
+        "related_paths": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "type": "string", "minLength": 1, "maxLength": 1024 }
+        },
+        "evidence": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/evidenceAnchor" }
+        },
+        "source_fingerprint": { "type": ["string", "null"], "maxLength": 128 },
+        "recurrence_count": { "type": "integer", "minimum": 1 },
+        "author_agent": { "type": "string", "maxLength": 128 },
+        "updated_by": { "$ref": "#/$defs/actorClass" },
+        "body": { "type": "string", "maxLength": 32768 }
+      },
+      "additionalProperties": false
+    },
+    "ruleEntry": {
+      "type": "object",
+      "required": ["key", "value", "trust", "owner_locked", "revision", "updated_by", "updated_at"],
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_.-]{1,64}$"
+        },
+        "value": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "trust": { "$ref": "#/$defs/trustClass" },
+        "owner_locked": { "type": "boolean" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "updated_by": { "$ref": "#/$defs/actorClass" },
+        "updated_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "source_conversation_id": { "type": ["string", "null"], "maxLength": 256 }
+      },
+      "additionalProperties": false
+    },
+    "stateDocument": {
+      "type": "object",
+      "required": ["revision", "updated_at", "updated_by"],
+      "properties": {
+        "revision": { "type": "integer", "minimum": 0 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "updated_by": { "$ref": "#/$defs/actorClass" },
+        "objective": { "type": "string", "maxLength": 4000 },
+        "active_focus": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 512 }
+        },
+        "open_threads": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 512 }
+        },
+        "blockers": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 512 }
+        },
+        "recent_milestones": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 512 }
+        },
+        "compaction_snapshot": { "type": "string", "maxLength": 4000 }
+      },
+      "additionalProperties": false
+    },
+    "tombstoneEntry": {
+      "type": "object",
+      "required": ["id", "kind", "deleted_by", "deleted_at", "purged"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 192 },
+        "kind": { "$ref": "#/$defs/memoryKind" },
+        "title": { "type": "string", "maxLength": 200 },
+        "source_fingerprints": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 128 }
+        },
+        "deleted_by": { "$ref": "#/$defs/actorClass" },
+        "deleted_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "reason": { "type": "string", "maxLength": 512 },
+        "purged": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "conversationSyncWatermark": {
+      "type": "object",
+      "required": ["conversation_id", "last_episode_id", "last_era_id", "last_rule_board_revision", "synced_at"],
+      "properties": {
+        "conversation_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "last_episode_id": { "type": "integer", "minimum": 0 },
+        "last_era_id": { "type": "integer", "minimum": 0 },
+        "last_rule_board_revision": { "type": "integer", "minimum": 0 },
+        "synced_at": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "additionalProperties": false
+    },
+    "manifest": {
+      "type": "object",
+      "required": ["schema", "project_uid", "git_mode", "revision", "content_digest", "created_at", "updated_at"],
+      "properties": {
+        "schema": { "const": "tofu.project_memory.manifest.v1" },
+        "project_uid": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "project_name": { "type": "string", "maxLength": 200 },
+        "git_mode": { "$ref": "#/$defs/gitMode" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "content_digest": { "type": "string", "maxLength": 64 },
+        "created_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "updated_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "synced_conversations": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/conversationSyncWatermark" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "portableBundle": {
+      "type": "object",
+      "required": ["schema", "exported_at", "project_uid", "bundle_sha256", "manifest", "state", "rules", "items", "tombstones"],
+      "properties": {
+        "schema": { "const": "tofu.project_memory_bundle.v1" },
+        "exported_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "project_uid": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "source_label": { "type": "string", "maxLength": 256 },
+        "bundle_sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "manifest": { "$ref": "#/$defs/manifest" },
+        "state": { "$ref": "#/$defs/stateDocument" },
+        "rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ruleEntry" }
+        },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/memoryItem" }
+        },
+        "tombstones": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/tombstoneEntry" }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/manifest" },
+    { "$ref": "#/$defs/memoryItem" },
+    { "$ref": "#/$defs/stateDocument" },
+    { "$ref": "#/$defs/portableBundle" }
+  ]
+}

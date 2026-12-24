@@ -187,3 +187,73 @@ test('streaming prefix reuse keeps parsed work proportional to the grown tail', 
   assert.ok(counter.characters < documentText.length * 12,
     `parsed ${counter.characters} characters; full re-render parses ${fullRenderCharacters}`);
 });
+
+test('inline code brackets, inline links, checklists, CJK headings, and math stay O(tail) and exact', t => {
+  const { renderer, counter } = countingFixture(t);
+  let documentText = '###架构说明\n\n「重点」**强调**内容与 `items[0]` 和 [文档](https://example.com/a(1))。\n\n';
+  for (let index = 0; index < 40; index++) {
+    documentText += `Step ${index}: check \`cfg[${index}]\` in [file_${index}.ts](file:///repo/file_${index}.ts) with $x_${index} + 1$.\n\n`;
+    if (index % 8 === 3) {
+      documentText += `- [x] Completed task \`t[${index}]\`\n- [ ] Pending [link](https://example.com/${index})\n\n`;
+    }
+    if (index % 10 === 7) {
+      documentText += '$$\n\\sum_{i=0}^{n} a_i\n$$\n\n';
+    }
+  }
+  const frames = chunkedFrames(documentText, 24);
+  for (const frame of frames) renderer.render(frame, { streaming: true });
+  assert.ok(counter.characters < documentText.length * 12,
+    `realistic coding/CJK/math stream should stay O(tail); parsed ${counter.characters} vs doc ${documentText.length}`);
+
+  // Exact byte-for-byte parity on tricky edge cases (loose lists, multiline display math, raw HTML).
+  const edgeDoc = [
+    '###标题',
+    '- [x] Task with `a[0]` and [link](https://example.com/p(1))',
+    '- [ ] Loose second item\n\n  continuation line',
+    '$$\nx = 1\n\ny = 2\n$$',
+    '<details>\n<summary>Raw HTML</summary>\n\nParagraph inside details.\n\n</details>',
+    '[![badge](https://example.com/b.svg)](https://example.com) and `b[1]`.',
+    'Back to plain text.',
+  ].join('\n\n');
+  const { renderer: edgeRenderer } = fixture(t);
+  for (const chunk of [1, 5, 17]) {
+    for (const frame of chunkedFrames(edgeDoc, chunk)) {
+      assert.equal(
+        withoutMathOwner(edgeRenderer.render(frame, { streaming: true })),
+        withoutMathOwner(freshStreamingRender(t, frame)),
+        `edgeDoc chunk ${chunk} diverged at:\n${frame}`,
+      );
+    }
+    edgeRenderer.clearCache();
+  }
+});
+
+test('CRLF documents and interleaved streaming/non-streaming renders preserve O(tail) prefix reuse', t => {
+  const { renderer, counter } = countingFixture(t);
+  let docA = '';
+  let docB = '';
+  for (let i = 0; i < 30; i += 1) {
+    docA += `Thinking step ${i} with **detail**.\r\n\r\n`;
+    docB += `Answer paragraph ${i} with \`code_${i}\`.\n\n`;
+  }
+  const framesA = chunkedFrames(docA, 24);
+  const framesB = chunkedFrames(docB, 24);
+  const steps = Math.max(framesA.length, framesB.length);
+  for (let s = 0; s < steps; s += 1) {
+    if (s < framesA.length) renderer.render(framesA[s], { streaming: true });
+    if (s < framesB.length) renderer.render(framesB[s], { streaming: true });
+    // Unrelated non-streaming render (e.g. tool card / note) must not wipe live prefixes.
+    renderer.render(`Tool card summary ${s}`);
+  }
+  const combined = docA.length + docB.length;
+  assert.ok(counter.characters < combined * 12,
+    `interleaved CRLF + dual-channel streams must stay O(tail); parsed ${counter.characters} vs ${combined}`);
+  assert.equal(
+    withoutMathOwner(renderer.render(docA, { streaming: true })),
+    withoutMathOwner(freshStreamingRender(t, docA)),
+  );
+  assert.equal(
+    withoutMathOwner(renderer.render(docB, { streaming: true })),
+    withoutMathOwner(freshStreamingRender(t, docB)),
+  );
+});

@@ -1,5 +1,5 @@
-//! `operation_domains/providers.py`: owner-scoped BYO providers
-//! (`operations_pkg/_providers.py`).
+//! `operation_domains/providers`: owner-scoped BYO providers
+//! (`operations_pkg/_providers`).
 
 use serde_json::{json, Map, Value};
 
@@ -39,7 +39,7 @@ fn protocol<T>(message: impl Into<String>) -> OpResult<T> {
     fail("database_protocol_error", message)
 }
 
-/// `_json_text(value)` (`_runs.py`): `_dump(value).decode()` bound as TEXT.
+/// `_json_text(value)` (`_runs`): `_dump(value).decode()` bound as TEXT.
 fn json_text(value: &Value) -> OpResult<SqlValue> {
     Ok(SqlValue::Text(String::from_utf8(codec::dump(value)?).expect("orjson output is UTF-8")))
 }

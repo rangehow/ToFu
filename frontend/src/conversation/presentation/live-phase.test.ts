@@ -4,6 +4,7 @@ import { liveAttemptPresentation } from './view-model/live-turns';
 import {
   configuredFallbackPhaseOffer,
   liveStatusPhase,
+  presentCompactLiveActivity,
   presentConversationRateLimit,
   presentLivePhaseLabel,
 } from './live-phase';
@@ -119,5 +120,72 @@ describe('shared live phase presentation', () => {
     // The queue frame is the attempt's first recorded event, which marks it running.
     expect(liveAttemptPresentation({ phase: 'executor_queued' }, 'running').phase).toBe('executor_queued');
     expect(liveAttemptPresentation({}, 'running').phase).toBe('waiting');
+  });
+  it('uses model-specific waiting copy when waiting_model carries a model name', () => {
+    const withModel = liveAttemptPresentation({ phase: 'waiting_model', model: 'gemini-3.8-flash' }, 'running');
+    expect(presentLivePhaseLabel(withModel, text)).toBe('localized:stream.phase.waitingForModel{"model":"gemini-3.8-flash"}');
+    const bare = liveAttemptPresentation({ phase: 'waiting_model' }, 'running');
+    expect(presentLivePhaseLabel(bare, text)).toBe('localized:stream.phase.waitingModel');
+  });
+  it('formats compact live activity for active tools, retries, thinking, and model waits', () => {
+    expect(presentCompactLiveActivity(null)).toBeNull();
+    expect(presentCompactLiveActivity({ phase: 'tool_exec', tools: ['run_command'], model: 'gpt-5.4' })).toEqual({
+      label: 'run_command',
+      title: 'run_command · gpt-5.4',
+    });
+    expect(presentCompactLiveActivity({ phase: 'retrying', attempt: 3, detail: 'upstream timeout' })).toEqual({
+      label: 'Retry #3',
+      title: 'upstream timeout · #3',
+    });
+    expect(presentCompactLiveActivity({ phase: 'thinking_active', model: 'deepseek-v4.1-flash' })).toEqual({
+      label: 'Thinking · deepseek-v4.1…',
+      title: 'deepseek-v4.1-flash',
+    });
+    expect(presentCompactLiveActivity({ phase: 'waiting_model', model: 'gemini-3.8-flash' })).toEqual({
+      label: 'gemini-3.8-flash',
+      title: 'gemini-3.8-flash',
+    });
+  });
+  it('humanizes internal coordinator tool names in runningTools phases while keeping generic tools exact', () => {
+    const coord = liveAttemptPresentation({
+      phase: 'tool_exec',
+      detailKey: 'stream.phase.runningTools',
+      detailArgs: { tools: 'review_project_work, project_memory, poll' },
+    }, 'running');
+    expect(presentLivePhaseLabel(coord, text)).toBe(
+      'localized:stream.phase.runningTools{"tools":"localized:leadTool.reviewWork, localized:leadTool.projectMemory, localized:leadTool.pollWorkers"}',
+    );
+    const generic = liveAttemptPresentation({
+      phase: 'tool_exec',
+      detailKey: 'stream.phase.runningTools',
+      detailArgs: { tools: 'read_file, run_command' },
+    }, 'running');
+    expect(presentLivePhaseLabel(generic, text)).toBe(
+      'localized:stream.phase.runningTools{"tools":"read_file, run_command"}',
+    );
+  });
+  it('renders supply_wait live countdowns and rate-limit chips without requiring attempt numbers', () => {
+    const nowMs = 1_900_000_000_000;
+    const raw = {
+      phase: 'retrying',
+      statusCode: 429,
+      model: 'gpt-5.4',
+      providerId: 'openai',
+      detail: 'Waiting for gpt-5.4 rate limit recovery',
+      wakeAtMs: nowMs + 15_000,
+      waitMs: 15_000,
+      detailArgs: { reasonKey: 'stream.retryReason.rateLimited', model: 'gpt-5.4' },
+    };
+    const presentation = liveAttemptPresentation(raw, 'running');
+    expect(presentation.wakeAtMs).toBe(nowMs + 15_000);
+    expect(presentation.waitMs).toBe(15_000);
+    expect(presentLivePhaseLabel(presentation, text, nowMs)).toBe(
+      'Waiting for gpt-5.4 rate limit recovery (15s)',
+    );
+    expect(presentConversationRateLimit(raw)).toEqual({ model: 'gpt-5.4', attempt: 0 });
+    expect(presentCompactLiveActivity(raw, nowMs)).toEqual({
+      label: 'Wait 15s · gpt-5.4',
+      title: 'Waiting for gpt-5.4 rate limit recovery · gpt-5.4 · 15s',
+    });
   });
 });

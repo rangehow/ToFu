@@ -20,14 +20,14 @@ replay ambiguous effects and lose cancellation/accounting authority.
 
 | Responsibility | Shared owner | Policy that remains explicit |
 |---|---|---|
-| Model/tool execution | `tasks_pkg/invocation.py`, `child_invocation.py` | Root settlement vs child evidence/cancellation ports |
-| Required storage waiting | `tasks_pkg/persistence_wait.py` | Selected repository, task deadline, cancellability of effect admission |
-| Retained launch reconciliation | `swarm/retained_launch.py` | Assign or stable-message claim; same accepted/rejected/unknown classification |
-| Whole-message input selection | `tasks_pkg/message_input_budget.py` | Eligible project or exact-run originals and existing batch limit |
-| Physical-input receipt witnesses | `tasks_pkg/message_input_receipts.py` | Current project scope or exact team invocation authority |
+| Model/tool execution | `tasks_pkg/invocation`, `child_invocation` | Root settlement vs child evidence/cancellation ports |
+| Required storage waiting | `tasks_pkg/persistence_wait` | Selected repository, task deadline, cancellability of effect admission |
+| Retained launch reconciliation | `swarm/retained_launch` | Assign or stable-message claim; same accepted/rejected/unknown classification |
+| Whole-message input selection | `tasks_pkg/message_input_budget` | Eligible project or exact-run originals and existing batch limit |
+| Physical-input receipt witnesses | `tasks_pkg/message_input_receipts` | Current project scope or exact team invocation authority |
 | Round/event and terminal persistence | Task/event/checkpoint and Turn owners | Destination and required domain result ACK |
 | Checkpoint/effect recovery | Existing task, Swarm and graph/native journal owners | Exact accepted lineage, effect proof and accounting handoff |
-| Retained discovery | `swarm/retained_repository.py` | Owner/tenant/scope; authoritative versions precede cached roster metadata |
+| Retained discovery | `swarm/retained_repository` | Owner/tenant/scope; authoritative versions precede cached roster metadata |
 
 Embedded/headless storage-free execution remains explicitly transient. Sharing
 execution machinery must not silently attach application storage to it.
@@ -35,12 +35,12 @@ execution machinery must not silently attach application storage to it.
 Terminal preparation has explicit owners. **Problem:** the root finalizer mixed
 checkpoint merging, request-cost snapshots and diagnostic observers with the
 terminal write/release sequence, and the per-round budget path imported that
-large finalizer just to project costs. **Decision:** `tasks_pkg/round_costs.py`
+large finalizer just to project costs. **Decision:** `tasks_pkg/round_costs`
 owns request snapshots and display totals using the existing pricing engine;
-`orchestrator/_completion_receipt.py` projects terminal fields and continuation
-metadata; `_completion_observers.py` retains independent best-effort experiment,
+`orchestrator/_completion_receipt` projects terminal fields and continuation
+metadata; `_completion_observers` retains independent best-effort experiment,
 metric and logging boundaries. The finalizer keeps event/persistence order,
-retry debt and entry-specific handoff; `_post_commit.py` still runs only after
+retry debt and entry-specific handoff; `_post_commit` still runs only after
 acknowledgement. **Alternatives rejected:** a generic callback pipeline hides
 authority/order, while another receipt or pricing engine duplicates existing
 state. Verify actual emitted facts, continuation totals, observer failures,
@@ -49,10 +49,10 @@ frozen native fees and the chat terminal/child accounting contracts.
 Stream recovery retains explicit policy order. **Problem:** one analyser mixed
 transport, unusable-response and tool-payload recovery, duplicated round-text
 rollback, and was imported by model-refusal fallback for that same rollback.
-**Decision:** `stream_handler/_analyse.py` sequences the existing policies;
-`_transport_recovery.py`, `_response_recovery.py` and `_tool_recovery.py` own
-their respective retry bodies. `tasks_pkg/round_retry.py` shares exact text
-rollback through the manager's existing epoch/event ports. `api.py` remains the
+**Decision:** `stream_handler/_analyse` sequences the existing policies;
+`_transport_recovery`, `_response_recovery` and `_tool_recovery` own
+their respective retry bodies. `tasks_pkg/round_retry` shares exact text
+rollback through the manager's existing epoch/event ports. `api` remains the
 typed provider-evidence boundary; normal continuation, task-wide terminal
 recovery and phase retry budgets retain their distinct scopes. **Alternatives
 rejected:** a callback registry obscures precedence and authority; separate
@@ -100,7 +100,7 @@ that a previous external effect did not occur.
   turn (`message_target_not_active`/`message_run_ended`), but the rejection named
   no way forward, so a blocked worker retried or stalled beside a runaway
   command. **Decision:** keep the rejection; its `next_action`
-  (`swarm/integration/_tools.py::_idle_coordinator_action`) says not to retry or
+  (`swarm/integration/_tools::_idle_coordinator_action`) says not to retry or
   retarget, to finish now with a final result stating the blocker, evidence and
   need (ordinary final delivery reaches the coordinator), or else to keep
   working, and, when the worker holds them, to manage its own `bg_*` commands
@@ -137,7 +137,7 @@ that a previous external effect did not occur.
   interval (a tuning knob); revalidating every carried sender (the cost being
   removed, and it refuses every later round of a lead whose already-consumed
   carrier's sender was rebound). Specs:
-  `tests/tasks_pkg/test_message_input_receipt_history.py`.
+  the owning crate's test suite.
 
 ## Recovery support is explicit, not universal
 
@@ -183,10 +183,8 @@ from a successful process restart.
   step already owns the transient schedule).
 - Tests: `swarm::tests::retained_checkpoints_beyond_one_response_stay_recoverable_in_bounded_reads`
   and `resource_exhaustion` in `packages/tofu-db/src/`,
-  `tests/swarm/test_swarm_resumable_recovery.py`,
-  `tests/storage_authority_sql/test_swarm_agent_pages.py`,
-  `tests/server/test_server_startup_recovery.py` and the swarm script in
-  `tests/tofudb/test_tofudb_differential.py`.
+  the owning crate's test suite and the swarm script in
+  the owning crate's test suite.
 
 ### Swarm results outlive their session
 
@@ -219,16 +217,21 @@ from a successful process restart.
   to TTL without naturally occurring matching run and authority evidence.
   Neither diagnostic changes admission or grants input authority.
 - Decision: the conversation-keyed rows remain resumable state. Every settled
-  outcome is also recorded by `lib/swarm/persistence.py` as a portable record
+  outcome is also recorded by `packages/tofu-front-rs/host/src/routes/swarm/` as a portable record
   keyed by owner, `swarm_run_id` and agent ID (owner, tenant, conversation,
   run, agent, role, objective, status, final answer, errors, usage and record
   time); the master records it before publishing `<swarm-update>`, which now
-  carries `<swarm-run-id>`. Teardown (`integration/_state.py`
+  carries `<swarm-run-id>`. Teardown (`integration/_state`
   `_record_results_then_delete`) records anything still unrecorded, from the
   in-memory orchestrator or, without one, from the durable rows, and deletes
   the rows only after every record is acknowledged; otherwise the rows stay.
   A new run claiming a conversation key first records and reclaims rows an
-  earlier run left there. `get_agent_result(swarm_run_id, agent_id|agent_ids)`
+  earlier run left there. The Rust conversation resident reads terminal archives
+  through the same record address and identity checks as HTTP status. An exact
+  tool read binds the owner's selected storage tenant and the current
+  conversation, and returns the archived outcome after replacement or restart.
+  An unavailable record cannot resolve to the newer run's same-named member.
+  `get_agent_result(swarm_run_id, agent_id|agent_ids)`
   admits only the named run: the live session when it is that run, then that
   run's durable rows, then its record, which must match the caller's owner
   (record key and value), conversation and tenant. Tenants compare through
@@ -243,9 +246,9 @@ from a successful process restart.
   owner-scoped documents in SQL and native TofuDB); recording only at
   teardown (an agent settling after an abort, or a crash, would be missed).
 - Growth and retention: [STORAGE_OPERATIONS.md](STORAGE_OPERATIONS.md#swarm-run-result-retention).
-  Tests: `tests/swarm/test_swarm_run_results.py` (TTL eviction, new-wave
+  Tests: the owning crate's test suite (TTL eviction, new-wave
   replacement, cross-wave fetch, owner and conversation isolation, retained
-  rows on a failed record) and `tests/swarm/test_swarm_absent_tenant_scope.py`
+  rows on a failed record) and the owning crate's test suite
   (restart recovery and pre-tenant rows for a personal owner).
 
 ### Swarm continuation is result-driven
@@ -260,7 +263,7 @@ from a successful process restart.
 - Decision: swarm continuation follows the project Coordinator, which every
   Worker settlement resumes with no count or deadline (owner decision "No
   spending ceiling", [PROJECT_COORDINATION.md](PROJECT_COORDINATION.md)).
-  `integration/_autocontinue.py` wakes for an owned settling session only with
+  `integration/_autocontinue` wakes for an owned settling session only with
   undelivered stamped (completed/failed) results of that session's own
   `swarm_run_id`; each settled delivery frontier wakes at most once (durable
   command identity) and new required work opens a new frontier whichever turn
@@ -281,17 +284,17 @@ from a successful process restart.
   autonomous flows, and differs from Coordinator continuation for no
   authority reason: continuations already carry no human authority); waking
   without new results (spurious loops with nothing to act on).
-- Tests: `tests/swarm/test_swarm_failure_continuation.py`, and
+- Tests: the owning crate's test suite, and
   `TestAutoContinueGuardrails` and `TestContinuationWaveChain` in
-  `tests/swarm/test_swarm_async.py`.
+  the owning crate's test suite.
 
 ## Verification and cost boundaries
 
 The focused launch, mailbox and roster tests inject crashes/lost replies before
-and after their durable boundaries. Existing `test_agent_persistence_parity.py`,
-`test_agent_persistence_wait.py`, `test_swarm_restart_continue.py`,
-`test_swarm_detached_restart.py`, `test_native_delegation_recovery.py` and
-`test_message_input_receipts.py` protect the shared mechanisms and refusal cases.
+and after their durable boundaries. Existing `test_agent_persistence_parity`,
+`test_agent_persistence_wait`, `test_swarm_restart_continue`,
+`test_swarm_detached_restart`, `test_native_delegation_recovery` and
+`test_message_input_receipts` protect the shared mechanisms and refusal cases.
 
 Roster enumeration merge-joins ordered authority headers with metadata-only
 index pages. Matching versions do not hydrate dialogue; missing/stale projections

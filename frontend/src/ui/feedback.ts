@@ -10,12 +10,13 @@
  *   styles from 30-ui-kit.css.
  */
 
+import { uiTranslate } from './i18n-port';
 import { createButton } from './button';
 import type { ButtonOptions } from './button';
 
 export interface SpinnerOptions {
   size?: 'sm' | 'md' | 'lg';
-  label?: string; // accessible announcement, default '加载中'
+  label?: string; // accessible announcement, defaults to localized common.loading
 }
 
 export function createSpinner(options: SpinnerOptions = {}): HTMLElement {
@@ -23,29 +24,31 @@ export function createSpinner(options: SpinnerOptions = {}): HTMLElement {
   const size = options.size ?? 'md';
   el.className = `ui-spinner${size === 'md' ? '' : ` ui-spinner--${size}`}`;
   el.setAttribute('role', 'status');
-  el.setAttribute('aria-label', options.label ?? '加载中');
+  el.setAttribute('aria-label', options.label ?? uiTranslate('common.loading', 'Loading…'));
   return el;
 }
 
 export interface SkeletonOptions {
   lines?: number; // text-line placeholders; 0 → one block of `height`
   height?: string; // e.g. '120px' — block variant only
+  className?: string;
 }
 
-export function createSkeleton(options: SkeletonOptions = {}): HTMLElement {
-  const wrap = document.createElement('div');
+export function createSkeleton(options: SkeletonOptions = {}, doc: Document = document): HTMLElement {
+  const wrap = doc.createElement('div');
+  if (options.className) wrap.className = options.className;
   wrap.setAttribute('aria-hidden', 'true');
   const lines = options.lines ?? 0;
   if (lines > 0) {
     for (let i = 0; i < lines; i += 1) {
-      const line = document.createElement('div');
+      const line = doc.createElement('div');
       line.className = 'ui-skeleton ui-skeleton--text';
       // Deterministic rhythm: the last line reads as a paragraph tail.
       if (i === lines - 1) line.style.width = '60%';
       wrap.appendChild(line);
     }
   } else {
-    const block = document.createElement('div');
+    const block = doc.createElement('div');
     block.className = 'ui-skeleton';
     block.style.height = options.height ?? '80px';
     wrap.appendChild(block);

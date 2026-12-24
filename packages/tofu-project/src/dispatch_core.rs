@@ -1,21 +1,16 @@
-//! Pure-Rust `lib/project_dispatch/` core domain modules:
-//! - `acceptance.py` (numbered acceptance checks, verdicts, counts)
-//! - `accounting.py` (conserved physical model/tool occurrence ledger & folding)
-//! - `scope.py` (canonical project-relative paths, profile validation, tool arg path extraction)
-//! - `dependencies.py` (prerequisite DAG validation, reachability, status reduction)
-//! - `history.py` & `pending_wakes.py` (history cursors, provenance, wake routing keys)
+//! Pure-Rust project dispatch core domain modules:
+//! - `acceptance` (numbered acceptance checks, verdicts, counts)
+//! - `accounting` (conserved physical model/tool occurrence ledger & folding)
+//! - `scope` (canonical project-relative paths, profile validation, tool arg path extraction)
+//! - `dependencies` (prerequisite DAG validation, reachability, status reduction)
+//! - `history` & `pending_wakes` (history cursors, provenance, wake routing keys)
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 /// Serialize a JSON value with sorted object keys and compact separators `( ",", ":" )`,
 /// matching Python's `json.dumps(v, sort_keys=True, separators=(',', ':'), ensure_ascii=False)`.
@@ -101,7 +96,7 @@ fn is_strict_int(v: &Value) -> Option<i64> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Acceptance (`acceptance.py`)
+//  Acceptance (`acceptance`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn acc_own_checks(arguments: &Value) -> ProjectResult<Vec<String>> {
@@ -247,7 +242,7 @@ pub fn acc_counts(checks_len: usize, results: &[Value]) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Accounting (`accounting.py`)
+//  Accounting (`accounting`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn acct_record_model_event(
@@ -661,7 +656,7 @@ pub fn acct_holder_consumption(holder: &Value) -> (i64, i64, bool) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Scope (`scope.py`)
+//  Scope (`scope`)
 // ═══════════════════════════════════════════════════════════════════
 
 const RUNTIME_TREES: &[&str] = &["data", "logs", "uploads"];
@@ -985,8 +980,152 @@ pub fn scope_paths(name: &str, args: &Value) -> ProjectResult<Vec<Value>> {
     Ok(targets)
 }
 
+/// Compose a dispatch profile's exact admitted tool set.
+///
+/// Python supplies the catalogs owned by other modules (the Coordinator role
+/// ceiling, the scheduler family and swarm artifact names); this planner owns
+/// the dispatch rules that add them, including the legacy execution-lane alias
+/// and the checkpoint→submit pairing.
+pub fn scope_granted_tools(
+    profile: &Value,
+    coordinator_catalog: &[String],
+    scheduler_tools: &[String],
+    artifact_tools: &[String],
+    checkpoint_tool: &str,
+    submit_tool: &str,
+) -> Value {
+    let mut tools: BTreeSet<String> = profile
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mode = profile.get("mode").and_then(Value::as_str).unwrap_or("");
+    let mcp_servers: Vec<String> = if mode == "project" {
+        let mut servers: Vec<String> = profile
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        servers.sort();
+        servers.dedup();
+        servers
+    } else {
+        Vec::new()
+    };
+    if mode == "coordinator" {
+        tools.extend(coordinator_catalog.iter().cloned());
+    } else if mode == "project" {
+        if tools.contains("execute_tools") || tools.contains("execute_program") {
+            tools.insert("execute".to_owned());
+        }
+        tools.extend(scheduler_tools.iter().cloned());
+        if tools.contains(checkpoint_tool) {
+            tools.insert(submit_tool.to_owned());
+        }
+    }
+    if tools.contains("spawn_agents") {
+        tools.extend(artifact_tools.iter().cloned());
+    }
+    json!({
+        "tools": tools.into_iter().collect::<Vec<_>>(),
+        "mcp_servers": mcp_servers,
+    })
+}
+
+/// Decide a file-grant call's targets and prefix authority before any I/O.
+///
+/// `kind` tells the Python bridge which typed refusal to raise: `shape` is the
+/// tool argument contract (`ToolContractError`), `value` a path value error,
+/// and `grant` a `ToolAdmissionRefused`. The OS descriptor work stays in
+/// Python; every path decision is made here.
+pub fn scope_file_plan(profile: &Value, name: &str, args: &Value, remote_worktree: bool) -> Value {
+    if remote_worktree {
+        return json!({
+            "ok": false,
+            "kind": "grant",
+            "error": "File dispatch cannot use a remote transport",
+        });
+    }
+    let requested = match scope_paths(name, args) {
+        Ok(paths) => paths,
+        Err(error) => {
+            return json!({"ok": false, "kind": "shape", "error": error.to_string()});
+        }
+    };
+    let mut paths = Vec::with_capacity(requested.len());
+    for raw in requested {
+        match scope_relative(&raw, false) {
+            Ok(clean) => paths.push(Value::String(clean)),
+            Err(error) => {
+                return json!({"ok": false, "kind": "value", "error": error.to_string()});
+            }
+        }
+    }
+    let read_prefixes: Vec<Value> = profile
+        .get("readPaths")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let write_prefixes: Vec<Value> = profile
+        .get("writePaths")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for path in &paths {
+        if !scope_relative_allowed(path, &read_prefixes, false)
+            || (name != "read_files" && !scope_relative_allowed(path, &write_prefixes, false))
+        {
+            return json!({
+                "ok": false,
+                "kind": "grant",
+                "error": "File target is outside its accepted read/write prefixes",
+            });
+        }
+    }
+    json!({"ok": true, "paths": paths})
+}
+
+/// Recheck one target against a `FileScope`'s exact paths and prefixes.
+pub fn scope_file_target_check(
+    path: &Value,
+    paths: &[Value],
+    read_prefixes: &[Value],
+    write_prefixes: &[Value],
+    tool: &str,
+    write: bool,
+) -> Value {
+    let clean = match scope_relative(path, false) {
+        Ok(clean) => clean,
+        Err(error) => {
+            return json!({"ok": false, "error": error.to_string()});
+        }
+    };
+    let exact = paths.iter().any(|p| p.as_str() == Some(clean.as_str()));
+    let read_ok = scope_relative_allowed(&Value::String(clean.clone()), read_prefixes, false);
+    let write_ok = !write
+        || (tool != "read_files"
+            && scope_relative_allowed(&Value::String(clean.clone()), write_prefixes, false));
+    if !exact || !read_ok || !write_ok {
+        return json!({
+            "ok": false,
+            "error": "Target is outside the exact admitted tool/path prefixes",
+        });
+    }
+    json!({"ok": true, "path": clean})
+}
+
 // ═══════════════════════════════════════════════════════════════════
-//  Dependencies (`dependencies.py`)
+//  Dependencies (`dependencies`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn dep_check_graph(assignments: &[Value], limit: usize, selected: bool) -> ProjectResult<()> {
@@ -1123,7 +1262,7 @@ pub fn dep_reachable(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  History & Pending Wakes (`history.py`, `pending_wakes.py`)
+//  History & Pending Wakes (`history`, `pending_wakes`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn hist_parse_cursor(cursor: &Value, prefix: &str) -> ProjectResult<Value> {
@@ -1196,7 +1335,7 @@ pub fn hist_provenance(request: &Value, max_id_len: usize) -> ProjectResult<Valu
 pub fn hist_page_cursors(keys: &[String], reverse: bool, after: &str, has_more: bool) -> Value {
     let older_available = if reverse { has_more } else { !after.is_empty() };
     let newer_available = if reverse { !after.is_empty() } else { has_more };
-    if keys.is_empty() {
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
         return json!({
             "olderCursor": Value::Null,
             "rowOlderCursors": [],
@@ -1206,17 +1345,17 @@ pub fn hist_page_cursors(keys: &[String], reverse: bool, after: &str, has_more: 
                 Value::Null
             },
         });
-    }
+    };
     let row_older: Vec<String> = keys.iter().map(|k| format!("older/{k}")).collect();
     json!({
         "olderCursor": if older_available {
-            Value::String(format!("older/{}", keys.last().unwrap()))
+            Value::String(format!("older/{last}"))
         } else {
             Value::Null
         },
         "rowOlderCursors": row_older,
         "newerCursor": if newer_available {
-            Value::String(format!("newer/{}", keys.first().unwrap()))
+            Value::String(format!("newer/{first}"))
         } else {
             Value::Null
         },
@@ -1283,6 +1422,171 @@ pub fn wake_key(owner: i64, project: &str) -> String {
     format!("{owner}:{}", sha256_hex(project.as_bytes()))
 }
 
+pub fn pd_svc_validate_publish_precheck(
+    view: &Value,
+    result_revision: &Value,
+    expected_checkpoint_sha: Option<&str>,
+) -> ProjectResult<bool> {
+    let execution = view.get("execution").filter(|v| !v.is_null());
+    let exec_ok = execution
+        .map(|e| {
+            e.get("status").and_then(Value::as_str) == Some("completed")
+                && e.get("resultRevision") == Some(result_revision)
+                && !e
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+        })
+        .unwrap_or(false);
+    if !exec_ok {
+        return Err(ProjectError::value(
+            "Publication requires the exact current completed executor result",
+        ));
+    }
+    let delivery = view.get("delivery").filter(|v| !v.is_null());
+    let del_ok = delivery
+        .zip(expected_checkpoint_sha.filter(|s| !s.is_empty()))
+        .map(|(d, sha)| d.get("checkpointSha").and_then(Value::as_str) == Some(sha))
+        .unwrap_or(false);
+    if !del_ok {
+        return Err(ProjectError::value(
+            "Publication checkpoint differs from the exact reviewed workspace",
+        ));
+    }
+    Ok(true)
+}
+
+pub fn pd_svc_check_review_precheck(result: &Value, result_revision: &Value) -> ProjectResult<()> {
+    let res = result.as_object();
+    if res.is_none()
+        || res.and_then(|r| r.get("status")).and_then(Value::as_str) != Some("completed")
+        || res.and_then(|r| r.get("resultRevision")) != Some(result_revision)
+    {
+        return Err(ProjectError::value(
+            "Review requires the current completed execution result",
+        ));
+    }
+    Ok(())
+}
+
+pub fn pd_hist_legacy_page(
+    assignments: &[Value],
+    prefix: &str,
+    after: &str,
+    reverse: bool,
+    page_rows: usize,
+) -> Vec<Value> {
+    let mut indexed: Vec<(String, Value)> = assignments
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| (format!("{prefix}{:020}", idx + 1), row.clone()))
+        .filter(|(k, _)| {
+            if after.is_empty() {
+                true
+            } else if reverse {
+                k.as_str() < after
+            } else {
+                k.as_str() > after
+            }
+        })
+        .collect();
+    if reverse {
+        indexed.sort_by(|a, b| b.0.cmp(&a.0));
+    } else {
+        indexed.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    indexed
+        .into_iter()
+        .take(page_rows + 1)
+        .map(|(k, row)| json!({"key": k, "row": row}))
+        .collect()
+}
+
+pub fn pd_sc_validate_attempt(
+    revocation: &Value,
+    attempt: &Value,
+    owner: i64,
+    owner_matches: bool,
+) -> ProjectResult<bool> {
+    let assoc = revocation.get("execution").unwrap_or(&Value::Null);
+    if !attempt.is_object()
+        || !owner_matches
+        || attempt.get("attemptId") != assoc.get("attemptId")
+        || attempt.get("turnId") != assoc.get("turnId")
+        || attempt.get("conversationId") != revocation.get("recipientId")
+    {
+        return Err(ProjectError::project_dispatch(
+            "Existing cancellation association is unavailable or changed",
+        ));
+    }
+    let _ = owner;
+    Ok(true)
+}
+
+pub fn pd_sc_build_view(change: &Value, evidence_by_recipient: &Map<String, Value>) -> Value {
+    let revocations = change
+        .get("revocations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let stop_confirmed = revocations.iter().all(|r| {
+        matches!(
+            r.get("cancellation")
+                .and_then(|c| c.get("state"))
+                .and_then(Value::as_str),
+            Some("unbound" | "terminal")
+        )
+    });
+    let mut notifs = change
+        .get("notifications")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for n in &mut notifs {
+        if let Some(obj) = n.as_object_mut() {
+            let mut ev = Value::Null;
+            if obj.get("state").and_then(Value::as_str) == Some("submitted") {
+                if let Some(rid) = obj.get("recipientId").and_then(Value::as_str) {
+                    if let Some(orig) = evidence_by_recipient.get(rid).and_then(Value::as_object) {
+                        ev = json!({
+                            "id": orig.get("id").cloned().unwrap_or(Value::Null),
+                            "revision": orig.get("revision").cloned().unwrap_or(Value::Null),
+                            "state": orig.get("state").cloned().unwrap_or(Value::Null),
+                            "decision": orig.get("decision").cloned().unwrap_or(Value::Null),
+                        });
+                    }
+                }
+            }
+            obj.insert("messageEvidence".into(), ev);
+        }
+    }
+    json!({
+        "changeId": change.get("changeId").cloned().unwrap_or(Value::Null),
+        "request": change.get("request").cloned().unwrap_or(Value::Null),
+        "createdAt": change.get("createdAt").cloned().unwrap_or(Value::Null),
+        "revocations": revocations,
+        "notifications": notifs,
+        "authorityRevoked": true,
+        "stopConfirmed": stop_confirmed,
+    })
+}
+
+pub fn pd_sc_notification_body(change: &Value) -> Value {
+    let cid = change.get("changeId").and_then(Value::as_str).unwrap_or("");
+    let req = change.get("request").unwrap_or(&Value::Null);
+    let kind = req.get("kind").and_then(Value::as_str).unwrap_or("");
+    let note = req.get("note").and_then(Value::as_str).unwrap_or("");
+    json!({
+        "kind": "steer",
+        "idempotency_key": format!("scope-change:{cid}"),
+        "content": format!(
+            "Scope change {cid} ({kind}). Pinned existing grants were revoked; \
+             this passive notice grants no execution authority.\n{note}"
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1308,8 +1612,18 @@ mod tests {
             scope_relative(&json!("lib/foo.py"), false).unwrap(),
             "lib/foo.py"
         );
-        assert!(scope_relative(&json!("data/db.sqlite"), true).is_err());
-        assert!(scope_relative(&json!("pkg/target/out.py"), false).is_err());
+        let runtime_err = scope_relative(&json!("data/db.sqlite"), true)
+            .expect_err("root runtime tree must be refused");
+        assert!(
+            matches!(runtime_err, ProjectError::Value(ref msg) if msg.contains("runtime tree 'data/'")),
+            "unexpected error: {runtime_err:?}"
+        );
+        let build_err = scope_relative(&json!("pkg/target/out.py"), false)
+            .expect_err("build output tree without project grant must be refused");
+        assert!(
+            matches!(build_err, ProjectError::Value(ref msg) if msg.contains("target")),
+            "unexpected error: {build_err:?}"
+        );
         assert_eq!(
             scope_relative(&json!("pkg/target/out.py"), true).unwrap(),
             "pkg/target/out.py"
@@ -1333,5 +1647,108 @@ mod tests {
             canonical_py_default_json(&v),
             r#"[3, {"a": "caf\u00e9", "b": 1}]"#
         );
+    }
+
+    #[test]
+    fn test_scope_granted_tools_composition() {
+        let project = json!({
+            "mode": "project",
+            "tools": ["execute_tools", "integration_checkpoint", "spawn_agents"],
+            "mcpServers": ["docs", "docs"],
+        });
+        let out = scope_granted_tools(
+            &project,
+            &[],
+            &["schedule_create".to_owned()],
+            &["artifact_put".to_owned()],
+            "integration_checkpoint",
+            "integration_submit",
+        );
+        let tools: HashSet<&str> = out["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tools.contains("execute"));
+        assert!(tools.contains("schedule_create"));
+        assert!(tools.contains("integration_submit"));
+        assert!(tools.contains("artifact_put"));
+        assert_eq!(out["mcp_servers"], json!(["docs"]));
+
+        let coordinator = json!({"mode": "coordinator", "tools": ["ask_human"]});
+        let out = scope_granted_tools(
+            &coordinator,
+            &["poll".to_owned(), "delegate_project_work".to_owned()],
+            &[],
+            &[],
+            "integration_checkpoint",
+            "integration_submit",
+        );
+        let tools: HashSet<&str> = out["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tools.contains("poll"));
+        assert!(tools.contains("delegate_project_work"));
+        assert!(!tools.contains("integration_submit"));
+    }
+
+    #[test]
+    fn test_scope_file_plan_and_target() {
+        let profile = json!({
+            "mode": "files",
+            "tools": ["read_files", "write_file"],
+            "readPaths": ["lib"],
+            "writePaths": ["lib/out"],
+        });
+        let plan = scope_file_plan(&profile, "read_files", &json!({"path": "lib/a.py"}), false);
+        assert_eq!(plan["ok"], true);
+        assert_eq!(plan["paths"], json!(["lib/a.py"]));
+
+        let disallowed = scope_file_plan(
+            &profile,
+            "read_files",
+            &json!({"path": "tests/a.py"}),
+            false,
+        );
+        assert_eq!(disallowed["ok"], false);
+        assert_eq!(disallowed["kind"], "grant");
+
+        let shape = scope_file_plan(
+            &profile,
+            "read_files",
+            &json!({"path": "lib/a.py", "reads": "lib/b.py"}),
+            false,
+        );
+        assert_eq!(shape["kind"], "shape");
+
+        let remote = scope_file_plan(&profile, "read_files", &json!({"path": "lib/a.py"}), true);
+        assert_eq!(remote["kind"], "grant");
+        assert!(remote["error"]
+            .as_str()
+            .unwrap()
+            .contains("remote transport"));
+
+        let allowed = scope_file_target_check(
+            &json!("lib/out/x.py"),
+            &[json!("lib/out/x.py")],
+            &[json!("lib")],
+            &[json!("lib/out")],
+            "write_file",
+            true,
+        );
+        assert_eq!(allowed["ok"], true);
+        let read_tool_writes = scope_file_target_check(
+            &json!("lib/out/x.py"),
+            &[json!("lib/out/x.py")],
+            &[json!("lib")],
+            &[json!("lib/out")],
+            "read_files",
+            true,
+        );
+        assert_eq!(read_tool_writes["ok"], false);
     }
 }

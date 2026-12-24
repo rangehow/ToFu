@@ -4,13 +4,15 @@
 //! hands each request (after reassembling an upload stream) to the script.
 
 use std::io::{BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use tofu_db::protocol::{read_frame, write_frame, Message, Request, Response, ResponseChunk};
+use tofu_contracts::storage_protocol::{
+    read_frame, write_frame, Message, Request, Response, ResponseChunk,
+};
 
 #[derive(Clone, Debug)]
 pub struct Seen {
@@ -25,9 +27,13 @@ pub enum Action {
     Ok(Value),
     /// A successful response streamed in chunks of this many bytes.
     Chunked(Value, usize),
+    /// A terminator arrives before the last chunk.
+    Unfinished,
     Error(&'static str, &'static str, bool),
     /// Close the connection without answering.
     Close,
+    /// Answer a completed request and signal after closing the write side.
+    AnswerAndClose(Value, mpsc::Sender<()>),
     /// Answer after a delay.
     Delay(Duration, Value),
 }
@@ -116,6 +122,26 @@ fn serve(stream: TcpStream, connection: usize, script: Arc<Script>, seen: Arc<Mu
                 response(&request, 503, Vec::new(), Some((code, message, retryable)))
             }
             Action::Close => return,
+            Action::AnswerAndClose(value, closed) => {
+                let message = response(&request, 0, serde_json::to_vec(&value).unwrap(), None);
+                write_frame(&mut writer, &message).unwrap();
+                writer.flush().unwrap();
+                writer.shutdown(Shutdown::Write).unwrap();
+                closed.send(()).unwrap();
+                return;
+            }
+            Action::Unfinished => {
+                let chunk = Message::ResponseChunk(ResponseChunk {
+                    correlation_id: request.correlation_id,
+                    schema_id: request.schema_id,
+                    payload: vec![b'{'],
+                    stream_id: request.correlation_id,
+                    chunk_index: 0,
+                    final_chunk: false,
+                });
+                write_frame(&mut writer, &chunk).unwrap();
+                response(&request, 0, Vec::new(), None)
+            }
             Action::Chunked(value, size) => {
                 let bytes = serde_json::to_vec(&value).unwrap();
                 let pieces: Vec<&[u8]> = bytes.chunks(size).collect();

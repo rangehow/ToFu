@@ -230,15 +230,100 @@ impl ResourceGraph {
                         from: node_entity_id.clone(),
                         to: rt_id,
                         kind: EdgeKind::Provides,
-                        authorized: node_online,
+                        authorized: false,
+                        state: None,
+                        caveat: None,
+                    });
+                }
+            }
+            if let Some(inter) = &manifest.interaction {
+                if let Some(skydive) = &inter.skydive {
+                    if skydive.supported {
+                        let sid = format!("interaction:skydive:{}", manifest.node.id);
+                        let mut tags = vec!["skydive".to_owned()];
+                        for t in &skydive.transports {
+                            tags.push(format!("transport:{t}"));
+                        }
+                        if skydive.burst {
+                            tags.push("burst".into());
+                        }
+                        if skydive.stream {
+                            tags.push("stream".into());
+                        }
+                        if skydive.ax_tree {
+                            tags.push("ax_tree".into());
+                        }
+                        if skydive.esc_abort {
+                            tags.push("esc_abort".into());
+                        }
+                        entity_map
+                            .entry(sid.clone())
+                            .or_insert_with(|| GraphEntity {
+                                id: sid.clone(),
+                                kind: EntityKind::Interaction,
+                                label: format!("Skydive GUI ({})", manifest.node.id),
+                                node_id: Some(manifest.node.id.clone()),
+                                health: Some(if node_online {
+                                    Health::Healthy
+                                } else {
+                                    Health::Offline
+                                }),
+                                tags,
+                            });
+                        push_edge(GraphEdge {
+                            from: node_entity_id.clone(),
+                            to: sid,
+                            kind: EdgeKind::Provides,
+                            authorized: false,
+                            state: None,
+                            caveat: None,
+                        });
+                    }
+                }
+                if inter.browser || inter.browser_cdp {
+                    let bid = format!("interaction:browser:{}", manifest.node.id);
+                    let mut tags = vec!["browser".to_owned()];
+                    if inter.browser_cdp {
+                        tags.push("browser_cdp".into());
+                    }
+                    entity_map
+                        .entry(bid.clone())
+                        .or_insert_with(|| GraphEntity {
+                            id: bid.clone(),
+                            kind: EntityKind::Interaction,
+                            label: format!("Browser CDP ({})", manifest.node.id),
+                            node_id: Some(manifest.node.id.clone()),
+                            health: Some(if node_online {
+                                Health::Healthy
+                            } else {
+                                Health::Offline
+                            }),
+                            tags,
+                        });
+                    push_edge(GraphEdge {
+                        from: node_entity_id.clone(),
+                        to: bid,
+                        kind: EdgeKind::Provides,
+                        authorized: false,
                         state: None,
                         caveat: None,
                     });
                 }
             }
             if let Some(compute) = &manifest.compute {
+                let mut kind_counts: BTreeMap<&str, usize> = BTreeMap::new();
                 for acc in &compute.accelerators {
-                    let acc_id = format!("compute:{}:{}", manifest.node.id, acc.kind);
+                    *kind_counts.entry(acc.kind.as_str()).or_insert(0) += 1;
+                }
+                let mut kind_seen: BTreeMap<&str, usize> = BTreeMap::new();
+                for acc in &compute.accelerators {
+                    let ordinal = *kind_seen.entry(acc.kind.as_str()).or_insert(0);
+                    *kind_seen.entry(acc.kind.as_str()).or_insert(0) += 1;
+                    let acc_id = if kind_counts.get(acc.kind.as_str()).copied().unwrap_or(0) > 1 {
+                        format!("compute:{}:{}:{}", manifest.node.id, acc.kind, ordinal)
+                    } else {
+                        format!("compute:{}:{}", manifest.node.id, acc.kind)
+                    };
                     let label = acc
                         .model
                         .clone()
@@ -261,7 +346,7 @@ impl ResourceGraph {
                         from: node_entity_id.clone(),
                         to: acc_id,
                         kind: EdgeKind::Provides,
-                        authorized: node_online,
+                        authorized: false,
                         state: None,
                         caveat: None,
                     });
@@ -455,5 +540,385 @@ impl ResourceGraph {
             .filter(|e| e.kind == EdgeKind::Reaches && e.to == target_id && e.authorized)
             .map(|e| e.from.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::AccessKind;
+    use crate::discovery::{
+        AcceleratorFact, ComputeFacts, DiscoverySource, DiscoveryState, InventoryMeta,
+        ManifestNodeKind, NodeIdentityFacts, NodeManifest, RuntimeFacts, ToolchainFact,
+    };
+    use crate::fixtures::{fixture_inventory, now};
+    use crate::ids::{GrantId, ServiceId};
+    use crate::network::reachability::{EvidenceSource, NetworkObservation, ReachabilityState};
+    use crate::network::service_exports::{
+        BridgeKind, DataPolicy, NetworkServiceExport, TaskNetworkGrant,
+    };
+    use crate::service::{Environment, ServiceEntry};
+
+    #[test]
+    fn resource_graph_projects_storage_runtimes_services_network_and_blocks_cross_home_exports() {
+        let mut inv = fixture_inventory();
+        let home = NodeId::parse("home").unwrap();
+        let backend = NodeId::parse("backend-server").unwrap();
+
+        inv.manifests.push(NodeManifest {
+            schema: "tofu.node-manifest/v1".into(),
+            protocol: None,
+            node: NodeIdentityFacts {
+                id: backend.clone(),
+                name: "Backend".into(),
+                kind: ManifestNodeKind::Server,
+                platform: "linux".into(),
+                architecture: "x86_64".into(),
+                boot_id: None,
+                home_id: Some(home.clone()),
+            },
+            inventory: InventoryMeta {
+                generation: 1,
+                discovery_state: DiscoveryState::Complete,
+                discovery_source: DiscoverySource::Native,
+                collected_at: now(),
+                ttl_seconds: 300.0,
+            },
+            compute: Some(ComputeFacts {
+                cpu_cores: Some(16),
+                memory_gib: Some(64.0),
+                accelerators: vec![AcceleratorFact {
+                    kind: "cuda".into(),
+                    model: Some("RTX 4090".into()),
+                    count: 1,
+                    memory_gib_per_device: Some(24.0),
+                }],
+            }),
+            storage: None,
+            runtime: Some(RuntimeFacts {
+                toolchains: BTreeMap::from([
+                    (
+                        "rust".into(),
+                        ToolchainFact {
+                            available: true,
+                            version: Some("1.85".into()),
+                        },
+                    ),
+                    (
+                        "unavailable_tool".into(),
+                        ToolchainFact {
+                            available: false,
+                            version: None,
+                        },
+                    ),
+                ]),
+                shells: vec!["sh".into()],
+            }),
+            network: None,
+            models: Vec::new(),
+            services: Vec::new(),
+            interaction: None,
+            dynamic_state: None,
+            capabilities: BTreeSet::new(),
+            policy: None,
+        });
+
+        inv.services.push(ServiceEntry {
+            id: ServiceId::parse("api-svc").unwrap(),
+            node_id: backend.clone(),
+            workspace_id: inv.workspaces.first().map(|w| w.id.clone()),
+            revision: None,
+            endpoint_ref: Some("http://api.internal".into()),
+            protocol: "http".into(),
+            environment: Environment::Production,
+            health: Health::Healthy,
+            dependencies: vec![ServiceId::parse("db-svc").unwrap()],
+        });
+
+        inv.network_observations.push(NetworkObservation {
+            source_node_id: backend.clone(),
+            target: "https://crates.io".into(),
+            access_kind: AccessKind::Native,
+            protocol: "https".into(),
+            state: ReachabilityState::Reachable,
+            evidence_source: EvidenceSource::RealRequest,
+            observed_at: now(),
+            ttl_seconds: 300.0,
+            revision: 1,
+            http_status: Some(200),
+            latency_ms: Some(15.0),
+            detail: None,
+        });
+
+        // Own-home export is projected; foreign-home export is NEVER projected.
+        inv.network_exports.push(NetworkServiceExport {
+            id: "own-exp".into(),
+            provider_node_id: backend.clone(),
+            owner_home_id: Some(home.clone()),
+            bridge_kind: BridgeKind::ServiceRelay,
+            target: "https://own.example.com".into(),
+            service_scope: "web".into(),
+            protocol: "https".into(),
+            home_allowed: true,
+            node_exported: true,
+            resource_allowed: true,
+            allowed_consumers: BTreeSet::new(),
+            allowed_task_scopes: BTreeSet::new(),
+            max_hops: 1,
+            data_policy: DataPolicy::default(),
+            expires_at: None,
+            revoked: false,
+        });
+        inv.network_exports.push(NetworkServiceExport {
+            id: "foreign-exp".into(),
+            provider_node_id: backend.clone(),
+            owner_home_id: Some(NodeId::parse("other-home").unwrap()),
+            bridge_kind: BridgeKind::ServiceRelay,
+            target: "https://foreign.example.com".into(),
+            service_scope: "web".into(),
+            protocol: "https".into(),
+            home_allowed: true,
+            node_exported: true,
+            resource_allowed: true,
+            allowed_consumers: BTreeSet::new(),
+            allowed_task_scopes: BTreeSet::new(),
+            max_hops: 1,
+            data_policy: DataPolicy::default(),
+            expires_at: None,
+            revoked: false,
+        });
+
+        // Active task grant projects a Task -> NetworkEndpoint UsesNetwork edge; settled grant is skipped.
+        inv.task_network_grants.push(TaskNetworkGrant {
+            id: GrantId::parse("tg-active").unwrap(),
+            task_id: "task-1".into(),
+            export_id: "own-exp".into(),
+            consumer_node_id: home.clone(),
+            provider_node_id: backend.clone(),
+            target: "https://own.example.com".into(),
+            bridge_kind: BridgeKind::ServiceRelay,
+            granted_at: now(),
+            expires_at: Some(now() + 60.0),
+            revoked: false,
+            settled: false,
+            settled_reason: None,
+            data_policy: DataPolicy::default(),
+        });
+        inv.task_network_grants.push(TaskNetworkGrant {
+            id: GrantId::parse("tg-settled").unwrap(),
+            task_id: "task-old".into(),
+            export_id: "own-exp".into(),
+            consumer_node_id: home,
+            provider_node_id: backend,
+            target: "https://own.example.com".into(),
+            bridge_kind: BridgeKind::ServiceRelay,
+            granted_at: now(),
+            expires_at: Some(now() + 60.0),
+            revoked: true,
+            settled: true,
+            settled_reason: Some("completed".into()),
+            data_policy: DataPolicy::default(),
+        });
+
+        let graph = ResourceGraph::project(&inv, now()).unwrap();
+        assert_eq!(graph.schema, RESOURCE_GRAPH_SCHEMA);
+
+        // Shared storage fs-backend links both backend and shared workspaces via BackedBy.
+        let backed_by_backend_fs: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::BackedBy && e.to == "storage:fs-backend")
+            .collect();
+        assert_eq!(backed_by_backend_fs.len(), 2);
+
+        // Available runtime & accelerator projected; unavailable_tool omitted.
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "runtime:backend-server:rust" && e.kind == EntityKind::Runtime));
+        assert!(!graph
+            .entities
+            .iter()
+            .any(|e| e.id == "runtime:backend-server:unavailable_tool"));
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "compute:backend-server:cuda" && e.label == "RTX 4090"));
+
+        // Service dependency edge projected.
+        assert!(graph.edges.iter().any(|e| {
+            e.from == "service:api-svc" && e.to == "service:db-svc" && e.kind == EdgeKind::DependsOn
+        }));
+
+        // Reaches query returns authorized reaching nodes.
+        assert_eq!(
+            graph.nodes_reaching("https://crates.io"),
+            vec!["node:backend-server".to_string()]
+        );
+
+        // Own-home export projected, foreign-home export strictly omitted.
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "network:https://own.example.com"));
+        assert!(!graph
+            .entities
+            .iter()
+            .any(|e| e.id == "network:https://foreign.example.com"));
+
+        // Active task grant projected, settled task grant omitted.
+        assert!(graph.entities.iter().any(|e| e.id == "task:task-1"));
+        assert!(!graph.entities.iter().any(|e| e.id == "task:task-old"));
+    }
+
+    #[test]
+    fn resource_graph_projects_skydive_and_browser_cdp_interaction_surfaces() {
+        use crate::discovery::{DisplayFact, InteractionFacts, SkydiveFacts};
+
+        let mut inv = fixture_inventory();
+        let home = NodeId::parse("home").unwrap();
+        let backend = NodeId::parse("backend-server").unwrap();
+
+        inv.manifests.push(NodeManifest {
+            schema: "tofu.node-manifest/v1".into(),
+            protocol: None,
+            node: NodeIdentityFacts {
+                id: backend.clone(),
+                name: "Skydive Node".into(),
+                kind: ManifestNodeKind::Computer,
+                platform: "linux".into(),
+                architecture: "x86_64".into(),
+                boot_id: None,
+                home_id: Some(home),
+            },
+            inventory: InventoryMeta {
+                generation: 2,
+                discovery_state: DiscoveryState::Complete,
+                discovery_source: DiscoverySource::Native,
+                collected_at: now(),
+                ttl_seconds: 300.0,
+            },
+            compute: None,
+            storage: None,
+            runtime: None,
+            network: None,
+            models: Vec::new(),
+            services: Vec::new(),
+            interaction: Some(InteractionFacts {
+                browser: true,
+                browser_cdp: true,
+                desktop: true,
+                terminal: true,
+                gui: true,
+                skydive: Some(SkydiveFacts {
+                    supported: true,
+                    protocol_version: Some(2),
+                    transports: vec!["ws".into(), "http_poll".into()],
+                    burst: true,
+                    stream: true,
+                    ax_tree: true,
+                    overlay: true,
+                    esc_abort: true,
+                }),
+                displays: vec![DisplayFact {
+                    id: "primary".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: Some(1.0),
+                    primary: Some(true),
+                }],
+            }),
+            dynamic_state: None,
+            capabilities: BTreeSet::from([
+                crate::capability::Capability::parse("interaction.gui").unwrap(),
+                crate::capability::Capability::parse("interaction.skydive").unwrap(),
+                crate::capability::Capability::parse("browser.control").unwrap(),
+            ]),
+            policy: None,
+        });
+
+        let graph = ResourceGraph::project(&inv, now()).unwrap();
+        let skydive = graph
+            .entities
+            .iter()
+            .find(|e| e.id == "interaction:skydive:backend-server")
+            .expect("expected projected skydive interaction surface");
+        assert!(skydive.tags.contains(&"skydive".to_string()));
+        assert!(skydive.tags.contains(&"burst".to_string()));
+        assert!(skydive.tags.contains(&"stream".to_string()));
+        assert!(skydive.tags.contains(&"ax_tree".to_string()));
+        assert!(skydive.tags.contains(&"esc_abort".to_string()));
+
+        let browser = graph
+            .entities
+            .iter()
+            .find(|e| e.id == "interaction:browser:backend-server")
+            .expect("expected projected remote browser CDP surface");
+        assert!(browser.tags.contains(&"browser".to_string()));
+        assert!(browser.tags.contains(&"browser_cdp".to_string()));
+    }
+
+    #[test]
+    fn resource_graph_disambiguates_heterogeneous_same_kind_accelerators() {
+        let mut inv = fixture_inventory();
+        let home = NodeId::parse("home").unwrap();
+        let backend = NodeId::parse("backend-server").unwrap();
+        inv.manifests.push(NodeManifest {
+            schema: "tofu.node-manifest/v1".into(),
+            protocol: None,
+            node: NodeIdentityFacts {
+                id: backend.clone(),
+                name: "Multi GPU".into(),
+                kind: ManifestNodeKind::Server,
+                platform: "linux".into(),
+                architecture: "x86_64".into(),
+                boot_id: None,
+                home_id: Some(home),
+            },
+            inventory: InventoryMeta {
+                generation: 1,
+                discovery_state: DiscoveryState::Complete,
+                discovery_source: DiscoverySource::Native,
+                collected_at: now(),
+                ttl_seconds: 300.0,
+            },
+            compute: Some(ComputeFacts {
+                cpu_cores: Some(64),
+                memory_gib: Some(256.0),
+                accelerators: vec![
+                    AcceleratorFact {
+                        kind: "gpu".into(),
+                        model: Some("NVIDIA A100".into()),
+                        count: 2,
+                        memory_gib_per_device: Some(80.0),
+                    },
+                    AcceleratorFact {
+                        kind: "gpu".into(),
+                        model: Some("NVIDIA L4".into()),
+                        count: 1,
+                        memory_gib_per_device: Some(24.0),
+                    },
+                ],
+            }),
+            storage: None,
+            runtime: None,
+            network: None,
+            models: Vec::new(),
+            services: Vec::new(),
+            interaction: None,
+            dynamic_state: None,
+            capabilities: BTreeSet::new(),
+            policy: None,
+        });
+
+        let graph = ResourceGraph::project(&inv, now()).unwrap();
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "compute:backend-server:gpu:0" && e.label == "NVIDIA A100"));
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "compute:backend-server:gpu:1" && e.label == "NVIDIA L4"));
     }
 }

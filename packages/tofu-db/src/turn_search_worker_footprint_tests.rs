@@ -383,6 +383,7 @@ fn a_settled_turn_is_indexed_once_and_never_again_by_later_events() {
             &MetadataUpdateRequest {
                 conversation_id: "conversation".into(),
                 title: Some("renamedneedle".into()),
+                expected_title: None,
                 updated_at_ms: Some(500),
                 committed_at_ms: 500,
             },

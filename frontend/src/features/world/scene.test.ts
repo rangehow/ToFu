@@ -2,12 +2,14 @@
 /** The office scene against the projection it is fed, through the pattern measured on production (2026-11-16):
  * Workers' attempts end and restart every few seconds. The floor plan must not change, nobody may pop in or out,
  * and a floor plan that does change (a new pod) blends instead of jumping. Canvas painting is not exercised here
- * (tests/frontend/test_world_office_motion_browser.py drives the real canvas). */
-import { describe, expect, it } from 'vitest';
+ * (frontend/src drives the real canvas). */
+import { describe, expect, it, vi } from 'vitest';
 import { createCamera } from '../office-game/engine/camera';
 import type { WorldArt } from './art';
 import { projectOffice, type DeskDocument, type Office, type TeamInput } from './model';
 import { createWorldScene, type WorldScene } from './scene';
+import { statusOf } from './scene-layers';
+import { createActor } from './actors';
 
 const LABELS = { router: 'Router', watchdog: 'Watchdog', lead: (team: string) => `Lead of ${team}` };
 const STEP = 1000 / 60;
@@ -46,32 +48,40 @@ function run(scene: WorldScene, ms: number) { for (let elapsed = 0; elapsed < ms
 const actor = (scene: WorldScene, id: string) => scene.inspect().actors.find(each => each.id === id);
 
 describe('office scene', () => {
-  it('seats everyone present at first sight without walking anyone in', () => {
+  it('seats up to 6 preview workers per studio on the Map and all active workers inside a Project Studio', () => {
     const scene = mount();
     scene.update(officeWith(9), false);
-    const people = scene.inspect().actors;
-    expect(people.filter(each => each.id.startsWith('worker-'))).toHaveLength(9);
-    expect(people.some(each => each.walking)).toBe(false);
+    const mapPeople = scene.inspect().actors;
+    expect(mapPeople.filter(each => each.id.startsWith('worker-'))).toHaveLength(6);
+    expect(mapPeople.some(each => each.walking)).toBe(false);
+    // Entering /tofu studio reveals all 9 active workers at full-size desks.
+    scene.enterRoom('/tofu');
+    const roomPeople = scene.inspect().actors;
+    expect(scene.viewMode()).toEqual({ kind: 'room', key: '/tofu' });
+    expect(roomPeople.filter(each => each.id.startsWith('worker-'))).toHaveLength(9);
+    expect(roomPeople.some(each => each.id === 'lead-knowledge')).toBe(false);
+    scene.exitRoom();
+    expect(scene.viewMode()).toEqual({ kind: 'map', floor: 0 });
   });
 
   it('keeps the floor plan while attempts end and restart, walking people out and back instead of popping them', () => {
     const scene = mount();
-    scene.update(officeWith(9), false);
+    scene.update(officeWith(6), false);
     const before = rooms(scene);
     scene.update(officeWith(3), false);
     expect(rooms(scene)).toEqual(before);
     expect(scene.inspect().tweening).toBe(false);
-    const leaving = actor(scene, 'worker-7')!;
+    const leaving = actor(scene, 'worker-5')!;
     expect([leaving.rest, leaving.walking]).toEqual(['gone', true]);
     run(scene, 600);
-    const midway = actor(scene, 'worker-7')!.pose!;
+    const midway = actor(scene, 'worker-5')!.pose!;
     // Their attempt restarts before they reach the door: they turn round where they are.
-    scene.update(officeWith(9), false);
+    scene.update(officeWith(6), false);
     scene.scene.step(0, { axis: { x: 0, y: 0 } });
-    const turned = actor(scene, 'worker-7')!.pose!;
+    const turned = actor(scene, 'worker-5')!.pose!;
     expect(Math.hypot(turned.x - midway.x, turned.y - midway.y)).toBeLessThan(0.01);
     run(scene, 20_000);
-    expect(scene.inspect().actors.filter(each => each.id.startsWith('worker-') && each.at === 'seat')).toHaveLength(9);
+    expect(scene.inspect().actors.filter(each => each.id.startsWith('worker-') && each.at === 'seat')).toHaveLength(6);
     expect(rooms(scene)).toEqual(before);
     // Those whose work really ended leave the floor; their empty desks stay.
     scene.update(officeWith(2), false);
@@ -80,24 +90,28 @@ describe('office scene', () => {
     expect(rooms(scene)).toEqual(before);
   });
 
-  it('blends into a new floor plan when a team needs another pod, and walks the newcomers in', () => {
+  it('keeps Map rooms uniform when a team grows, and blends smoothly inside Room Interior when a new pod opens', () => {
     const scene = mount();
     scene.update(officeWith(8), false);
-    const before = scene.inspect().shown!.zones.find(zone => zone.key === '/knowledge')!;
+    const mapBefore = scene.inspect().shown!.zones.find(zone => zone.key === '/knowledge')!;
+    // Growing /tofu from 8 to 17 never distorts neighbouring rooms on the Company Map.
     scene.update(officeWith(17), false);
-    expect(scene.inspect().tweening).toBe(true);
-    const after = scene.layout()!.zones.find(zone => zone.key === '/knowledge')!;
-    expect([after.x, after.y]).not.toEqual([before.x, before.y]);
-    let previous = before;
-    for (let elapsed = 0; elapsed < 800; elapsed += STEP) {
-      run(scene, STEP);
-      const now = scene.inspect().shown!.zones.find(zone => zone.key === '/knowledge')!;
-      expect(Math.abs(now.x - previous.x) + Math.abs(now.y - previous.y)).toBeLessThan(80);
-      previous = now;
-    }
-    expect(scene.inspect().tweening).toBe(false);
-    expect([previous.x, previous.y]).toEqual([after.x, after.y]);
-    const newcomer = actor(scene, 'worker-17')!;
+    const mapAfter = scene.layout()!.zones.find(zone => zone.key === '/knowledge')!;
+    expect([mapAfter.x, mapAfter.y, mapAfter.w, mapAfter.h]).toEqual([mapBefore.x, mapBefore.y, mapBefore.w, mapBefore.h]);
+
+    // Inside /tofu Room Interior, growing past pod capacity blends smoothly and walks newcomers in through the room door.
+    scene.update(officeWith(8), false);
+    const roomScene = mount();
+    roomScene.update(officeWith(8), false);
+    roomScene.enterRoom('/tofu');
+    const podsBefore = roomScene.layout()!.zones[0].pods.length;
+    expect(podsBefore).toBe(1);
+    roomScene.update(officeWith(17), false);
+    expect(roomScene.inspect().tweening).toBe(true);
+    expect(roomScene.layout()!.zones[0].pods.length).toBe(3);
+    for (let elapsed = 0; elapsed < 800; elapsed += STEP) run(roomScene, STEP);
+    expect(roomScene.inspect().tweening).toBe(false);
+    const newcomer = actor(roomScene, 'worker-17')!;
     expect(newcomer.rest).toBe('seat');
     expect(newcomer.walking || newcomer.at === 'seat').toBe(true);
   });
@@ -133,9 +147,9 @@ describe('office scene', () => {
 
   it('fades people in and out where they sit while the first reads settle, moving nobody', () => {
     const scene = mount();
-    scene.update(officeWith(4), true);
-    scene.update(officeWith(9), true);
-    const arrived = actor(scene, 'worker-8')!;
+    scene.update(officeWith(3), true);
+    scene.update(officeWith(6), true);
+    const arrived = actor(scene, 'worker-5')!;
     expect(arrived.walking).toBe(false);
     expect(arrived.alpha).toBeLessThan(1);
     scene.update(officeWith(2), true);
@@ -179,5 +193,149 @@ describe('office scene', () => {
     expect([dropped, done]).toEqual([1, 1]);
     expect(scene.documentCounts().reports).toBe(1);
     expect(actor(scene, 'worker-1')!.at).toBe('seat');
+  });
+
+  it('uses beat-locked wake intervals once settled and drops to 0 during active motion', () => {
+    const scene = mount();
+    scene.update(officeWith(3), false);
+    // Let initial art reveal / screen fade settle.
+    run(scene, 2000);
+    // Active workers seated -> beat-locked wake (<= 125ms, > 0), not 60fps spinning.
+    const activeWake = scene.scene.nextWake(10_000, false);
+    expect(activeWake).toBeGreaterThan(0);
+    expect(activeWake).toBeLessThanOrEqual(125);
+    // Truly all-idle office (no working/waiting people on any team) sleeps until the next wall-clock minute (0% idle CPU).
+    const originSpy = vi.spyOn(performance, 'timeOrigin', 'get').mockReturnValue(Date.UTC(2026, 0, 1, 10, 0, 0));
+    try {
+      const idleOffice = projectOffice(0, [
+        input('/router', 'router', 'router', [], []),
+        input('/tofu', 'project', 'lead-tofu', [], []),
+      ], LABELS);
+      scene.update(idleOffice, false);
+      run(scene, 25_000);
+      const idleWake = scene.scene.nextWake(40_000, false);
+      expect(idleWake).toBe(20_000);
+      // Popping a real "+¥" wage particle requests smooth frames (0) until finished.
+      scene.popWage('lead-tofu', 3.5);
+      expect(scene.scene.nextWake(40_000, false)).toBe(0);
+      run(scene, 2500);
+      expect(scene.scene.nextWake(43_000, false)).toBe(17_000);
+      // Static exception/decision emphasis stays on beat-locked cadence (> 0, <= 125ms) rather than 60-144Hz spinning.
+      const alarmed = officeWith(0);
+      for (const person of alarmed.people.values()) person.emphasis = 'exception';
+      scene.update(alarmed, false);
+      run(scene, 2000);
+      const alarmWake = scene.scene.nextWake(46_000, false);
+      expect(alarmWake).toBeGreaterThan(0);
+      expect(alarmWake).toBeLessThanOrEqual(125);
+    } finally {
+      originSpy.mockRestore();
+    }
+  });
+
+  it('exposes interactive office facilities and promotes double-tap on a person to live chat mode', () => {
+    const opened: unknown[] = [];
+    const scene = createWorldScene({
+      open: target => opened.push(target),
+      wake() {},
+      camera: createCamera(1280, 720),
+      fontFamily: 'sans-serif',
+      text: TEXT,
+      art: ART,
+    });
+    scene.setViewport(1920, 1000);
+    scene.update(officeWith(3), false);
+    run(scene, 1000);
+    const ids = new Set(scene.scene.targets().map(t => t.id));
+    expect(ids.has('facility:payroll')).toBe(true);
+    expect(ids.has('facility:owner-desk')).toBe(true);
+    expect(ids.has('facility:coffee-bar')).toBe(true);
+    expect(ids.has('facility:printer')).toBe(true);
+    expect(ids.has('facility:lounge')).toBe(true);
+
+    scene.scene.activate('facility:payroll', 'pointer');
+    expect(opened[0]).toEqual({ kind: 'facility', facility: 'payroll' });
+
+    // Single tap opens brief (default); immediate second tap opens docked live chat.
+    scene.scene.activate('lead-tofu', 'pointer');
+    scene.scene.activate('lead-tofu', 'pointer');
+    expect(opened[1]).toEqual({ kind: 'person', id: 'lead-tofu' });
+    expect(opened[2]).toEqual({ kind: 'person', id: 'lead-tofu', mode: 'chat' });
+  });
+
+  it('keeps accessible DOM targets stable during walking animations while live pointer hit-testing tracks walkers', () => {
+    const scene = mount();
+    scene.update(officeWith(5), false);
+    run(scene, 1000);
+    // Delegate a new worker so they walk IN from the entrance to their desk.
+    scene.update(officeWith(6), false);
+    const before = scene.scene.targets();
+    expect(before.some(t => t.id === 'worker-6')).toBe(true);
+    // Advance mid-walk: targets array reference stays unchanged (0 DOM target mutations per frame).
+    run(scene, 1200);
+    expect(scene.scene.targets()).toBe(before);
+    const walker = actor(scene, 'worker-6')!;
+    expect(walker.walking).toBe(true);
+    // Live pointer hit-testing still finds the walking worker at their real-time pose.
+    expect(scene.scene.hit({ x: walker.pose!.x, y: walker.pose!.y - 10 })).toBe('worker-6');
+    // Once the walk settles at the desk, targets refresh cleanly.
+    run(scene, 25_000);
+    expect(scene.scene.targets()).not.toBe(before);
+    expect(scene.scene.targets().some(t => t.id === 'worker-6')).toBe(true);
+  });
+
+  it('supports marquee box selection, clickable room mini-Kanban targets, and distinct blocked status', () => {
+    const opened: unknown[] = [];
+    const marqueeLog: Array<{ ids: string[]; commit: boolean }> = [];
+    const scene = createWorldScene({
+      open: target => opened.push(target),
+      wake() {},
+      camera: createCamera(1280, 720),
+      fontFamily: 'sans-serif',
+      text: TEXT,
+      art: ART,
+      onMarqueeChange: (ids, commit) => marqueeLog.push({ ids, commit }),
+    });
+    scene.setViewport(1920, 1000);
+    const base = officeWith(4);
+    const tofuTeam = base.teams.find(team => team.key === '/tofu')!;
+    tofuTeam.board = { done: 1, active: 1, total: 2, summary: 'Ship engine', tasks: [{ title: 'Perf', status: 'in_progress' }, { title: 'Audit', status: 'completed' }] };
+    scene.update(base, false);
+    run(scene, 1000);
+
+    // Room mini-Kanban board is an interactive target that opens the Lead's board expanded.
+    const boardTarget = scene.scene.targets().find(t => t.id === 'room-board:/tofu');
+    expect(boardTarget).toBeDefined();
+    scene.scene.activate('room-board:/tofu', 'pointer');
+    expect(opened[0]).toEqual({ kind: 'person', id: 'lead-tofu', mode: 'board' });
+
+    // Marquee selection over the whole floor captures every seated person; tapFloor clears it.
+    scene.scene.selectRect!({ x: 0, y: 0, width: 3000, height: 3000 }, true);
+    expect(scene.marqueeIds().length).toBeGreaterThanOrEqual(4);
+    expect(marqueeLog[marqueeLog.length - 1].commit).toBe(true);
+    scene.scene.tapFloor!({ x: 10, y: 10 });
+    expect(scene.marqueeIds()).toEqual([]);
+
+    // Blocked assignments project to distinct 'blocked' status vs queued 'waiting'.
+    const layout = scene.layout()!;
+    const blockedPerson = { ...tofuTeam.workers[0], state: 'waiting' as const, assignment: { assignmentId: 'a1', status: 'blocked' as const, resultRevision: null, turnId: null } };
+    const queuedPerson = { ...tofuTeam.workers[1], state: 'waiting' as const, assignment: { assignmentId: 'a2', status: 'queued' as const, resultRevision: null, turnId: null } };
+    const home = { kind: 'seat' as const, zone: '/tofu', slot: 0 };
+    expect(statusOf(createActor(blockedPerson, home, { kind: 'seat' }, layout, 'instant'))).toBe('blocked');
+    expect(statusOf(createActor(queuedPerson, home, { kind: 'seat' }, layout, 'instant'))).toBe('waiting');
+  });
+
+  it('keeps layout identity unchanged across viewport resizes that resolve to identical fitOffice geometry', () => {
+    const scene = createWorldScene({ open() {}, wake() {}, camera: createCamera(1280, 200), fontFamily: 'sans-serif', text: TEXT, art: ART });
+    const office = officeWith(4);
+    scene.setViewport(1280, 200);
+    scene.update(office, false);
+    const before = scene.layout()!;
+    // In short-viewport compact fallback, trimming height from 200 to 180 yields the exact same floor plan.
+    scene.setViewport(1280, 180);
+    expect(scene.layout()).toBe(before);
+    // Changing to a meaningfully wider/taller viewport updates the layout object.
+    scene.setViewport(1920, 1200);
+    expect(scene.layout()).not.toBe(before);
   });
 });

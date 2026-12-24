@@ -3,7 +3,7 @@ package com.tofu.client.session
 import com.tofu.client.data.AuthType
 
 /**
- * Mirror of the desktop agent's reachability probe (lib/desktop_agent/_probe.py)
+ * Mirror of the desktop node's reachability probe (tofu-node / /api/health)
  * — the contract that settles "does this URL actually reach Tofu?" at PASTE
  * time rather than after hours of silent retrying.
  *

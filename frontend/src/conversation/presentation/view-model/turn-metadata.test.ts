@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { TurnProjection, TurnRecord } from '../../../api/conversation-sync.generated';
 import { createTurnState } from '../../domain/turn-store';
 import { selectConversationViewModel } from '../conversation-view-model';
+import { actionsFor, hasRecordedTurnReview } from './turn-metadata';
 import type { TranslationActivity } from './types';
 
 /* The verdict the whole-turn worker recorded on conv mwcuhvl0800rdd. */
@@ -90,5 +91,189 @@ describe('whole-turn translation failure', () => {
       expect(translation.failed).toBe(false);
       expect(translation).not.toHaveProperty('failureDetail');
     }
+  });
+});
+
+describe('turn action decluttering (review action gating)', () => {
+  const noTranslation = {
+    completed: false,
+    available: false,
+    displayMode: 'original' as const,
+    pending: false,
+    failed: false,
+  };
+
+  it('omits review on ordinary streaming and settled assistant turns', () => {
+    const state = createTurnState('ordinary-chat');
+    const runningTurn = { ...reply(), turnId: 'running-reply', status: 'running' as const };
+    const settledTurn = reply();
+    state.turnsById[runningTurn.turnId] = runningTurn;
+    state.turnsById[settledTurn.turnId] = settledTurn;
+    state.laneOrder.main = [runningTurn.turnId, settledTurn.turnId];
+
+    const vm = selectConversationViewModel(state);
+    expect(vm.mainLane.turns[0].actions).toEqual([]);
+    expect(vm.mainLane.turns[1].actions.map((a) => a.action)).not.toContain('review');
+    expect(vm.mainLane.turns[1].actions.map((a) => a.action)).toContain('copy');
+  });
+
+  it('exposes review only when recorded review state or criteria exist on a non-background assistant turn', () => {
+    expect(hasRecordedTurnReview(null)).toBe(false);
+    expect(hasRecordedTurnReview({})).toBe(false);
+    expect(hasRecordedTurnReview({ status: 'unconfigured', criteria: [] })).toBe(false);
+    expect(hasRecordedTurnReview({ requirementsRevision: 0, decisionsRevision: 0 })).toBe(false);
+
+    expect(hasRecordedTurnReview({ status: 'pending', criteria: [] })).toBe(true);
+    expect(hasRecordedTurnReview({ status: 'accepted' })).toBe(true);
+    expect(hasRecordedTurnReview({ criteria: [{ id: 'c1', text: 'Must pass' }] })).toBe(true);
+    expect(hasRecordedTurnReview({ requirementsRevision: 1 })).toBe(true);
+
+    const withReview = actionsFor(
+      'assistant', 'main', null, null, noTranslation, 'completed', undefined, false, false, false,
+      { status: 'pending', criteria: [{ id: 'c1' }] },
+    );
+    expect(withReview.map((a) => a.action)).toContain('review');
+
+    const unconfiguredReview = actionsFor(
+      'assistant', 'main', null, null, noTranslation, 'completed', undefined, false, false, false,
+      { status: 'unconfigured', criteria: [] },
+    );
+    expect(unconfiguredReview.map((a) => a.action)).not.toContain('review');
+
+    const humanWithReview = actionsFor(
+      'human', 'main', null, null, noTranslation, 'completed', undefined, false, false, false, true,
+    );
+    expect(humanWithReview.map((a) => a.action)).not.toContain('review');
+
+    const bgInjectedWithReview = actionsFor(
+      'assistant', 'main', null, null, noTranslation, 'completed', undefined, false, true, false, true,
+    );
+    expect(bgInjectedWithReview.map((a) => a.action)).not.toContain('review');
+  });
+});
+
+describe('model fallback attribution and legacy FALLBACK round detection', () => {
+  it('surfaces persisted fallback metadata and activityTimeline switched block', () => {
+    const state = createTurnState('conv-fallback-live');
+    const turn = reply({
+      model: 'deepseek-v4.1-flash-1214',
+      providerId: 'opencode_go',
+      fallbackFrom: 'gpt-6.3-astra',
+      fallbackModel: 'deepseek-v4.1-flash-1214',
+      fallbackKind: 'quota',
+      fallbackReason: 'quota: You have no credits remaining.',
+      activityTimeline: {
+        blockId: 'activity-timeline',
+        version: 1,
+        entries: [{
+          id: 'model-fallback:att-1:1',
+          spanId: 'model-fallback:att-1:1',
+          seq: 1,
+          occurredAt: 1798000000000,
+          kind: 'model',
+          status: 'switched',
+          severity: 'warning',
+          count: 1,
+          summary: 'Model switched: gpt-6.3-astra → deepseek-v4.1-flash-1214',
+          summaryKey: 'activity.model.switched',
+          summaryArgs: { from: 'gpt-6.3-astra', to: 'deepseek-v4.1-flash-1214' },
+          detail: 'You have no credits remaining.',
+          reasonCode: 'quota',
+          action: 'fallback',
+          fromModel: 'gpt-6.3-astra',
+          toModel: 'deepseek-v4.1-flash-1214',
+          model: 'deepseek-v4.1-flash-1214',
+          providerId: 'opencode_go',
+          llmRound: 0,
+        }],
+      },
+    });
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+
+    const vm = selectConversationViewModel(state).mainLane.turns[0];
+    expect(vm.metadata.fallback).toEqual({
+      from: 'gpt-6.3-astra',
+      model: 'deepseek-v4.1-flash-1214',
+      kind: 'quota',
+      reason: 'quota: You have no credits remaining.',
+    });
+    expect(vm.metadata.fallbackInTimeline).toBe(true);
+    expect(vm.blocks.some((b) => b.kind === 'activity-event'
+      && b.value.status === 'switched'
+      && b.value.detail === 'You have no credits remaining.')).toBe(true);
+  });
+
+  it('surfaces legacy FALLBACK-tagged turns using parent requested model without fabricating a reason', () => {
+    const state = createTurnState('my0z5ldtkik5a4');
+    const userTurn: TurnRecord = {
+      turnId: 'turn-human',
+      presentationId: 'turn-human',
+      conversationId: 'my0z5ldtkik5a4',
+      laneId: 'main',
+      ordinal: 0,
+      actor: 'human',
+      kind: 'input',
+      runId: '',
+      status: 'completed',
+      currentAttemptId: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+      projectionRevision: 1,
+      settlement: {},
+      projection: {
+        content: 'check images',
+        contextSnapshot: {
+          blockId: 'turn-context',
+          snapshot: { model: 'gpt-6.3-astra' },
+        },
+      },
+    };
+    const assistantTurn: TurnRecord = {
+      ...reply({
+        model: 'deepseek-v4.1-flash-1214',
+        providerId: 'opencode_go',
+        lastRoundUsage: {
+          round: 12,
+          tag: 'FALLBACK',
+          model: 'deepseek-v4.1-flash-1214',
+          resolvedModel: 'deepseek-v4.1-flash-1214',
+          providerId: 'opencode_go',
+        },
+      }),
+      parentTurnId: 'turn-human',
+      ordinal: 1,
+    };
+    state.turnsById[userTurn.turnId] = userTurn;
+    state.turnsById[assistantTurn.turnId] = assistantTurn;
+    state.laneOrder.main = [userTurn.turnId, assistantTurn.turnId];
+
+    const vm = selectConversationViewModel(state).mainLane.turns[1];
+    expect(vm.metadata.fallback).toEqual({
+      from: 'gpt-6.3-astra',
+      model: 'deepseek-v4.1-flash-1214',
+    });
+    expect(vm.metadata.fallback?.reason).toBeUndefined();
+    expect(vm.metadata.fallbackInTimeline).toBe(false);
+  });
+
+  it('does not mark ordinary R1 turns as legacy fallback', () => {
+    const state = createTurnState('conv-normal');
+    const turn = reply({
+      model: 'gpt-6.3-astra',
+      lastRoundUsage: {
+        round: 1,
+        tag: 'R1',
+        model: 'gpt-6.3-astra',
+        resolvedModel: 'gpt-6.3-astra',
+        providerId: 'sub_credit_codex',
+      },
+    });
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+
+    const vm = selectConversationViewModel(state).mainLane.turns[0];
+    expect(vm.metadata.fallback).toBeUndefined();
+    expect(vm.metadata.fallbackInTimeline).toBe(false);
   });
 });

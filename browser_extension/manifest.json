@@ -1,28 +1,22 @@
 {
   "manifest_version": 3,
   "name": "Tofu Browser Bridge",
-  "version": "5.9.2",
+  "version": "5.10.0",
   "description": "Connect Tofu to your browser so AI can research logged-in sites, automate pages, inspect console errors, and debug JavaScript.",
 
   "permissions": [
     "tabs",
     "scripting",
-    "activeTab",
     "storage",
     "cookies",
-    "webNavigation",
-    "webRequest",
-    "downloads",
-    "clipboardRead",
-    "clipboardWrite",
-    "notifications",
-    "bookmarks",
     "history",
+    "bookmarks",
     "debugger",
-    "declarativeNetRequest",
-    "management",
+    "notifications",
     "alarms",
-    "offscreen"
+    "downloads",
+    "webRequest",
+    "webNavigation"
   ],
 
   "host_permissions": [

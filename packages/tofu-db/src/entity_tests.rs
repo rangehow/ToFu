@@ -225,6 +225,7 @@
         let directory = tempfile::tempdir().unwrap();
         let mut database = EntityDatabase::initialize(directory.path()).unwrap();
         database.set_write_overlay_enabled(false);
+        database.set_tombstone_reclaim_override_for_test(Some(false));
         let mut seed = database.begin(7, 11).unwrap();
         for index in 0..64 {
             database
@@ -1583,7 +1584,7 @@
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "opt-in differential soak over 10,000 random entity graphs; run explicitly with --ignored"]
     fn batched_walks_equal_per_page_walks_on_10000_random_graphs() {
         assert_batched_walks_equal_per_page_walks(0..10_000);
     }
@@ -1610,7 +1611,7 @@
     /// (`batched`). The peak RSS is reset after the tree is built, so the
     /// printed growth is the walk's own.
     #[test]
-    #[ignore]
+    #[ignore = "opt-in tree-walk memory benchmark; set TOFU_DB_WALK_BENCH_LEAVES"]
     fn measure_walk_memory_on_a_crafted_tree() {
         let Some(leaves) = std::env::var("TOFU_DB_WALK_BENCH_LEAVES").ok().and_then(|value| value.parse::<usize>().ok())
         else {
@@ -3229,6 +3230,7 @@
             blocks: database.writer_engine().unwrap().block_store_shared(),
             restart_required: database.writer_engine().unwrap().restart_flag(),
             cache_only: false,
+            cache_only_missed: std::sync::atomic::AtomicBool::new(false),
         };
         let backend = &replica_backend;
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -3619,6 +3621,13 @@
 
     #[test]
     fn full_overlay_drain_batches_without_inflating_foreground_slice() {
+        assert_full_drain_commits(32, 1);
+        // Even the values alone exceed the carried budget by one row.
+        let wide = crate::transaction::MAX_CARRIED_PAYLOAD_BYTES / EntityDatabase::MERGE_CHUNK_ENTRIES;
+        assert_full_drain_commits(wide, 2);
+    }
+
+    fn assert_full_drain_commits(value_bytes: usize, expected_commits: u64) {
         let vfs = Arc::new(DeterministicVfs::new(None));
         vfs.create_dir(std::path::Path::new("/data")).unwrap();
         vfs.sync_directory(std::path::Path::new("/")).unwrap();
@@ -3626,11 +3635,13 @@
             std::path::Path::new("/data"), vfs.clone()).unwrap();
         database.set_write_overlay_enabled(true);
         let count = EntityDatabase::MERGE_CHUNK_ENTRIES as u16 + 1;
-        let mut seed = database.begin(7, 11).unwrap();
-        for index in 0..count {
-            database.put(&mut seed, key(index), vec![index as u8; 32]).unwrap();
+        for start in (0..count).step_by(128) {
+            let mut seed = database.begin(7, 11).unwrap();
+            for index in start..(start + 128).min(count) {
+                database.put(&mut seed, key(index), vec![index as u8; value_bytes]).unwrap();
+            }
+            database.commit(seed).unwrap();
         }
-        database.commit(seed).unwrap();
         assert_eq!(database.overlay.read().unwrap().entries(), usize::from(count));
         // A slow foreground commit can legitimately reach one key per slice.
         // A synchronous full drain already owns the authority until empty;
@@ -3639,7 +3650,7 @@
         let before = database.writer_engine().unwrap().next_sequence().unwrap();
         database.merge_overlay_fully().unwrap();
         let commits = database.writer_engine().unwrap().next_sequence().unwrap() - before;
-        assert_eq!(commits, 2, "full drain must retain bounded bulk commits");
+        assert_eq!(commits, expected_commits, "full drain must respect the carried byte budget");
         assert_eq!(database.merge_chunk_entries_adaptive.load(std::sync::atomic::Ordering::Acquire), 1,
             "bulk throughput must not inflate the next foreground latency slice");
         assert_eq!(database.overlay.read().unwrap().entries(), 0);
@@ -3648,7 +3659,7 @@
         let reopened = EntityDatabase::open_with_vfs(std::path::Path::new("/data"), vfs).unwrap();
         let mut read = reopened.begin(7, 11).unwrap();
         for index in 0..count {
-            assert_eq!(reopened.get(&mut read, &key(index)).unwrap(), Some(vec![index as u8; 32]));
+            assert_eq!(reopened.get(&mut read, &key(index)).unwrap(), Some(vec![index as u8; value_bytes]));
         }
     }
 
@@ -3786,10 +3797,10 @@
     }
 
     #[test]
-    fn tombstone_reclaim_flag_defaults_off_and_parses_explicit_enable() {
-        assert!(!parse_tombstone_reclaim_enabled(None));
+    fn tombstone_reclaim_flag_defaults_on_and_parses_explicit_disable() {
+        assert!(parse_tombstone_reclaim_enabled(None));
         assert!(!parse_tombstone_reclaim_enabled(Some("0".to_string())));
-        assert!(!parse_tombstone_reclaim_enabled(Some("true".to_string())));
+        assert!(parse_tombstone_reclaim_enabled(Some("true".to_string())));
         assert!(parse_tombstone_reclaim_enabled(Some("1".to_string())));
     }
 
@@ -4201,4 +4212,93 @@ fn ninety_six_real_historical_roots_remain_readable_and_visible_to_gc() {
     drop(snapshots);
     assert!(database.pinned_snapshots().unwrap().is_empty());
     assert_eq!(database.snapshot_pin_metrics().unwrap().active_handles, 0);
+}
+
+#[test]
+fn corrupted_leaf_keys_return_invalid_data_and_long_encoded_keys_succeed() {
+    // Valid long key (> 3072 encoded bytes: 17 header + 16 namespace + 3072 key = 3105 bytes).
+    let long_key = EntityKey::new(7, 11, "long_namespace_1", &vec![b'k'; MAX_ENTITY_KEY_BYTES])
+        .expect("max-length key constructs");
+    assert!(long_key.encoded().len() > MAX_ENTITY_KEY_BYTES);
+    let roundtrip = EntityKey::from_encoded(long_key.encoded().to_vec())
+        .expect("valid >3072-byte encoded key must decode cleanly");
+    assert_eq!(roundtrip.tenant_id(), 7);
+    assert_eq!(roundtrip.owner_user_id(), 11);
+    assert_eq!(roundtrip.namespace(), "long_namespace_1");
+    assert_eq!(roundtrip.key_bytes().len(), MAX_ENTITY_KEY_BYTES);
+
+    // Corrupted encoded keys must return InvalidData and never panic in accessors.
+    let bad_keys: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0u8; 16], // len < 17
+        {
+            let mut b = vec![0u8; 20];
+            b[16] = 0; // ns_len == 0
+            b
+        },
+        {
+            let mut b = vec![0u8; 100];
+            b[16] = 64; // ns_len > MAX_NAMESPACE_BYTES (63)
+            b
+        },
+        {
+            let mut b = vec![0u8; 20];
+            b[16] = 10; // 17 + ns_len (27) > len (20)
+            b
+        },
+        {
+            let mut b = vec![0u8; 20];
+            b[16] = 3;
+            b[17..20].copy_from_slice(&[0xff, 0xfe, 0xfd]); // non-UTF-8 namespace
+            b
+        },
+        vec![b'a'; MAX_ENTITY_KEY_BYTES + 83], // exceeds MAX_ENTITY_KEY_BYTES + 82
+    ];
+    for raw in &bad_keys {
+        assert_eq!(
+            EntityKey::from_encoded(raw.clone()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Hardened accessors must never panic even if constructed via internal wrapper.
+        let synthetic = EntityKey(raw.clone());
+        let _ = synthetic.tenant_id();
+        let _ = synthetic.owner_user_id();
+        let _ = synthetic.namespace();
+        let _ = synthetic.key_bytes();
+    }
+
+    // Corrupted leaf page on disk must return Err(InvalidData) on scan instead of panicking.
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = EntityDatabase::initialize(directory.path()).unwrap();
+    let mut bad_leaf_key = Vec::with_capacity(24);
+    bad_leaf_key.extend_from_slice(&7u64.to_be_bytes());
+    bad_leaf_key.extend_from_slice(&11u64.to_be_bytes());
+    bad_leaf_key.push(3); // ns_len = 3
+    bad_leaf_key.extend_from_slice(&[0xff, 0xfe, 0xfd]); // invalid UTF-8 namespace
+    bad_leaf_key.extend_from_slice(b"tail");
+    let leaf_bytes = Page::Leaf(LeafPage::from_entries(vec![(
+        bad_leaf_key,
+        EntityValue {
+            version: 1,
+            value: Some(b"payload".to_vec()),
+        },
+    )]))
+    .encode()
+    .unwrap();
+    let engine = database.writer_engine_mut().unwrap();
+    let leaf_id = engine.write_block_fresh(&leaf_bytes).unwrap();
+    let record = encode_root(engine.next_sequence().unwrap(), Some(leaf_id));
+    engine
+        .commit_references_with_authority_state(&record, &[leaf_id], Some(leaf_id))
+        .unwrap();
+    drop(database);
+
+    let reopened = EntityDatabase::open(directory.path()).unwrap();
+    let mut txn = reopened.begin(7, 11).unwrap();
+    let start = EntityKey::new(7, 11, "a", b"").unwrap();
+    let end = EntityKey::new(7, 11, "aaaa", b"").unwrap();
+    let err = reopened
+        .scan(&mut txn, &start, &end, 16)
+        .expect_err("corrupted leaf key must fail with InvalidData");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }

@@ -445,6 +445,7 @@ fn acceptance_v2_06_model_api_decoupled_from_execution_node_network() {
             }),
             execution: None,
             required_runtimes: BTreeSet::new(),
+            min_accelerator_free_gib: None,
             model: Some(PlacementRequest {
                 policy: PlacementPolicy::default(),
                 operation: OperationKind::Infer,
@@ -489,6 +490,7 @@ fn acceptance_v2_06_model_api_decoupled_from_execution_node_network() {
             storage: None,
             execution: None,
             required_runtimes: BTreeSet::new(),
+            min_accelerator_free_gib: None,
             model: Some(PlacementRequest {
                 policy: PlacementPolicy::default(),
                 operation: OperationKind::Infer,

@@ -1,11 +1,14 @@
+import { errorMessage as message } from '../../api/errors';
 import { readSSEStream } from '../../core/sse-reader';
+import { asRecord, stringField } from '../../core/value-guards';
 import { featureRegistry } from '../../feature-registry';
-import { escapeHtml as escape } from '../../html-safety';
+import { t } from '../../i18n';
+import { html, safeLitRender } from './lit-render';
 type JsonObject = Record<string, unknown>;
 
 interface PaperEntry extends JsonObject { id: string }
 interface ArxivFetchApi {
-  fetchArxivStream(reference: string, paperId: string): Promise<Response | null>;
+  fetchArxivStream(reference: string, paperId: string, opts?: { signal?: AbortSignal }): Promise<Response | null>;
 }
 type ArxivFetchWindow = Window & {
   Api?: { paper?: ArxivFetchApi };
@@ -49,14 +52,6 @@ function globals(): ArxivFetchWindow {
   return featureRegistry as unknown as ArxivFetchWindow;
 }
 
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error ?? '');
-}
-
-function stringField(row: JsonObject, field: string): string {
-  return typeof row[field] === 'string' ? row[field] as string : '';
-}
-
 function isCurrent(generation: number): boolean {
   return globals()._arxivFetchGeneration === generation;
 }
@@ -68,6 +63,8 @@ function renderFetchProgress(event: JsonObject): void {
   }
   renderer(event);
 }
+
+let activeArxivAbort: AbortController | null = null;
 
 export async function fetchArxivPaper(
   directReference?: string | null,
@@ -86,6 +83,11 @@ export async function fetchArxivPaper(
     throw new Error('arXiv ingest dependencies unavailable');
   }
 
+  // Cancel any prior in-flight arXiv SSE stream so stalled sockets never leak.
+  activeArxivAbort?.abort();
+  const abortController = new AbortController();
+  activeArxivAbort = abortController;
+
   const generation = (state._arxivFetchGeneration ?? 0) + 1;
   state._arxivFetchGeneration = generation;
   state._paperLoading = true;
@@ -95,13 +97,13 @@ export async function fetchArxivPaper(
   const paperId = reuseId || newId();
 
   try {
-    const response = await api.fetchArxivStream(reference, paperId);
+    const response = await api.fetchArxivStream(reference, paperId, { signal: abortController.signal });
     if (!response?.ok || !response.body) {
       let detail = '';
       if (response) {
         try {
-          const envelope = await response.json() as JsonObject;
-          detail = stringField(envelope, 'error');
+          const envelope = asRecord(await response.json());
+          if (envelope) detail = stringField(envelope, 'error');
         } catch { /* HTTP status remains the fallback */ }
       }
       throw new Error(detail || `HTTP ${response?.status ?? '?'}`);
@@ -110,15 +112,21 @@ export async function fetchArxivPaper(
     let streamError = '';
     let currentArxivId = '';
     await readSSEStream(response, {
+      signal: abortController.signal,
       flushTail: false,
       onLine(line) {
         if (!isCurrent(generation)) return true;
         if (!line.startsWith('data: ')) return false;
         const payload = line.slice(6).trim();
         if (!payload) return false;
-        let event: JsonObject;
-        try { event = JSON.parse(payload) as JsonObject; } catch (error: unknown) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(payload); } catch (error: unknown) {
           console.warn('[Paper:arXiv] Bad SSE payload:', error, payload);
+          return false;
+        }
+        const event = asRecord(parsed);
+        if (!event) {
+          console.warn('[Paper:arXiv] Non-object SSE payload:', payload);
           return false;
         }
         const eventArxivId = stringField(event, 'arxiv_id');
@@ -140,7 +148,12 @@ export async function fetchArxivPaper(
     const rawPdfUrl = stringField(result, 'pdf_url');
     state._paperPdfUrl = state.apiUrl?.(rawPdfUrl) ?? rawPdfUrl;
     const match = /\/api\/paper\/pdf\/([^?#]+)/.exec(rawPdfUrl);
-    state._paperPdfFilename = match ? decodeURIComponent(match[1]) : '';
+    if (match) {
+      try { state._paperPdfFilename = decodeURIComponent(match[1]); }
+      catch { state._paperPdfFilename = match[1]; }
+    } else {
+      state._paperPdfFilename = '';
+    }
     state._paperArxivId = stringField(result, 'arxiv_id') || currentArxivId;
     state._paperFileName = stringField(result, 'title').trim()
       || `arXiv:${state._paperArxivId}`;
@@ -198,16 +211,27 @@ export async function fetchArxivPaper(
     state._renderPaperLibrary?.();
     const viewer = document.getElementById('paperPdfViewer');
     if (viewer) {
-      viewer.innerHTML = '<div class="paper-error">Failed: ' + escape(message(error))
-        + '<br><button data-tofu-action="_showPaperLanding()" class="paper-retry-btn">'
-        + 'Try Again</button></div>';
+      safeLitRender(
+        html`<div class="paper-error">
+          ${t('paper.fetchFailed', { error: message(error) })}<br />
+          <button
+            type="button"
+            data-tofu-action="_showPaperLanding()"
+            class="paper-retry-btn"
+          >${t('paper.retry')}</button>
+        </div>`,
+        viewer,
+      );
     }
   } finally {
+    if (activeArxivAbort === abortController) activeArxivAbort = null;
     if (isCurrent(generation)) state._paperLoading = false;
   }
 }
 
 export function destroyArxivFetch(): void {
+  activeArxivAbort?.abort();
+  activeArxivAbort = null;
   const state = globals();
   state._arxivFetchGeneration = (state._arxivFetchGeneration ?? 0) + 1;
   state._paperLoading = false;

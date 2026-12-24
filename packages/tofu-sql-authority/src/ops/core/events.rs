@@ -1,9 +1,10 @@
-//! `operations_pkg/_records.py`: the durable task-event log and the
+//! `operations_pkg/_records`: the durable task-event log and the
 //! rate-limit admission bucket.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use crate::error::StorageError;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -12,12 +13,13 @@ use super::codecs::{
     decode_task_event_payload, encode_task_event_payload, execution_event_time_ms, project_request_inspector_event,
     project_usage_container, stamp_event_format_envelope, REQUEST_INSPECTOR_PROJECTION,
 };
-use super::invocations::{require_conversation_publication_claim, starts_tool_effect, worker_root_for_event_stream};
+use super::invocations::worker_root_for_event_stream;
 use super::py::{eq_str, get, str_or_empty, truncate};
 use super::records::{column_str, now_ms};
 use crate::codec::{dump, load};
 use crate::error::{fail, Failure, OpResult};
 use crate::json::{self, truthy};
+use crate::ops::worker_jobs::{starts_tool_effect, AfterCancel, Publication};
 use crate::params;
 use crate::payload::{integer, required_text, required_text_512, Payload};
 use crate::session::{Session, SqlValue};
@@ -80,19 +82,60 @@ fn event_string_field(event: &Value, field: &str) -> String {
     }
 }
 
-/// `_append_event_row`.
-fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard: bool) -> OpResult<Value> {
+fn check_event_claim(
+    session: &Session<'_>,
+    payload: &Payload,
+    task_id: &str,
+    event_type: &str,
+    event: &Value,
+) -> OpResult<()> {
+    let worker_claim = payload.get("worker_claim").unwrap_or(&Value::Null);
+    let worker_root = worker_root_for_event_stream(session, task_id, payload.get("user_id"))?;
+    if worker_root.is_some() || !worker_claim.is_null() {
+        let owner = if !worker_claim.is_null() { integer(payload, "user_id", None, Some(1), None)? } else { 0 };
+        let root = worker_root.as_deref().unwrap_or(task_id);
+        let attempt_id = root.strip_prefix("conversation-attempt:").unwrap_or(root);
+        let after_cancel = if ["done", "error", "aborted"].contains(&event_type) {
+            AfterCancel::Settle
+        } else if starts_tool_effect(event) {
+            AfterCancel::Deny
+        } else {
+            AfterCancel::DrainEntered
+        };
+        Publication::Record.check(session, attempt_id, root, owner, worker_claim, after_cancel)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventSource {
+    Single,
+    Batch,
+    OrchestrationRole,
+    CheckedTurn,
+}
+
+/// The enclosing Turn transaction has validated both the worker claim and the carrier identity.
+pub(in crate::ops) fn append_carried_event(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    append_event_row(session, payload, EventSource::CheckedTurn)
+}
+
+fn append_event_row(session: &Session<'_>, payload: &Payload, source: EventSource) -> OpResult<Value> {
     let task_id = required_text_512(payload, "task_id")?;
+    if matches!(source, EventSource::Single | EventSource::Batch)
+        && crate::ops::workflows::text_role::is_task_id(&task_id)
+    {
+        return protocol("Orchestration role events require their durable authority");
+    }
     let sequence = match payload.get("sequence").and_then(json::as_strict_int) {
         Some(sequence) if sequence >= 0 => sequence,
         _ => return protocol("Invalid event sequence"),
     };
-    let raw_event = payload.get("event").cloned().unwrap_or(Value::Null);
-    let event = project_usage_container(&raw_event).unwrap_or(raw_event);
+    let raw_event = payload.get("event").unwrap_or(&Value::Null);
+    let event = project_usage_container(raw_event).unwrap_or_else(|| raw_event.clone());
     let event = stamp_event_format_envelope(event).map_err(crate::error::StorageError::protocol)?;
     let event_timestamp = execution_event_time_ms(&event, now_ms()).map_err(crate::error::StorageError::protocol)?;
-    let raw_encoded = dump(&event)?;
-    let encoded = encode_task_event_payload(raw_encoded.clone())?;
+    let encoded = encode_task_event_payload(dump(&event)?)?;
     let stream_value = payload.get("stream_kind").unwrap_or(&Value::Null);
     let stream_kind = if truthy(stream_value) { json::python_str(stream_value) } else { TASK_STREAM_KIND.to_owned() };
     if stream_kind != TASK_STREAM_KIND {
@@ -102,33 +145,17 @@ fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard
     }
     let event_type = event_string_field(&event, "type");
     let event_kind = event_string_field(&event, "kind");
-    let worker_claim = payload.get("worker_claim").unwrap_or(&Value::Null);
-    let fenced = (|| -> OpResult<()> {
-        let worker_root = worker_root_for_event_stream(session, &task_id, payload.get("user_id"))?;
-        if worker_root.is_some() || !worker_claim.is_null() {
-            let owner = if !worker_claim.is_null() { integer(payload, "user_id", None, Some(1), None)? } else { 0 };
-            let root = worker_root.unwrap_or_else(|| task_id.clone());
-            let attempt_id = root.strip_prefix("conversation-attempt:").unwrap_or(&root).to_owned();
-            require_conversation_publication_claim(
-                session,
-                &attempt_id,
-                &root,
-                owner,
-                worker_claim,
-                ["done", "error", "aborted"].contains(&event_type.as_str()),
-                !starts_tool_effect(&event),
-            )?;
+    if source != EventSource::CheckedTurn {
+        let fenced = check_event_claim(session, payload, &task_id, &event_type, &event);
+        match fenced {
+            Ok(()) => {}
+            Err(Failure::Storage(error)) if error.code == "database_conflict" => {
+                return Ok(
+                    json!({"inserted": false, "rejected": "worker_claim_stale", "task_id": task_id, "sequence": sequence}),
+                );
+            }
+            Err(other) => return Err(other),
         }
-        Ok(())
-    })();
-    match fenced {
-        Ok(()) => {}
-        Err(Failure::Storage(error)) if error.code == "database_conflict" => {
-            return Ok(
-                json!({"inserted": false, "rejected": "worker_claim_stale", "task_id": task_id, "sequence": sequence}),
-            );
-        }
-        Err(other) => return Err(other),
     }
     if let Some(require_live) = payload.get("require_attempts_live").filter(|value| !value.is_null()) {
         let attempts = match require_live {
@@ -180,21 +207,75 @@ fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard
                 Some(dump(&load(&SqlValue::Blob(decoded))?)?)
             }
         };
-        if existing.as_deref() != Some(raw_encoded.as_slice()) {
+        // Serialize again only on replay, avoiding a second full buffer on every new event.
+        if existing != Some(dump(&event)?) {
             return fail("database_conflict", "Event sequence has a conflicting payload");
         }
     }
-    if count > 0 && advance_read_guard {
+    if count > 0 && source != EventSource::Batch {
         advance_event_read_guard(session, &task_id, 1, 0)?;
     }
     Ok(json!({"inserted": count > 0, "task_id": task_id, "sequence": sequence}))
 }
 
+fn last_task_sequence(session: &Session<'_>, task_id: &str) -> OpResult<i64> {
+    session
+        .fetch_one(
+            "SELECT COALESCE(MAX(sequence), 0) AS last FROM storage_events WHERE task_id=? AND stream_kind='task'",
+            &params![task_id],
+        )?
+        .ok_or_else(|| StorageError::new("database_integrity", "Task event sequence aggregate is missing"))?
+        .int("last")
+}
+
+pub(super) fn require_next_chat_sequence(session: &Session<'_>, task_id: &str, sequence: i64) -> OpResult<()> {
+    if last_task_sequence(session, task_id)?.checked_add(1) != Some(sequence) {
+        return fail("database_conflict", "Streaming completion event is not the next sequence");
+    }
+    Ok(())
+}
+
 pub fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    append_event_row(session, payload, true)
+    use tofu_contracts::headless_completion_sqlite as chat;
+    if payload.contains_key(chat::DELTA_SCOPE) {
+        let task_id = required_text_512(payload, "task_id")?;
+        let owner = integer(payload, "user_id", None, Some(1), None)?;
+        if !chat::delta(payload, owner as u64) {
+            return protocol("Invalid streaming completion delta");
+        }
+        super::records::require_live_chat_stream(session, &task_id, owner)?;
+        let sequence = integer(payload, "sequence", None, Some(2), None)?;
+        require_next_chat_sequence(session, &task_id, sequence)?;
+    }
+    append_event_row(session, payload, EventSource::Single)
+}
+
+pub(crate) fn append_orchestration_role_event(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    append_event_row(session, payload, EventSource::OrchestrationRole)
 }
 
 pub fn event_append_batch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::headless_client_sqlite as client_tools;
+    let client_tail = if payload.contains_key(client_tools::EVENT_BATCH_SCOPE) {
+        let owner = payload
+            .get("events")
+            .and_then(Value::as_array)
+            .and_then(|events| events.first())
+            .and_then(|event| event["user_id"].as_u64())
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| crate::error::StorageError::protocol("Invalid headless client-tool event owner"))?;
+        let Some((task, sequence)) = client_tools::event_batch(payload, owner) else {
+            return protocol("Invalid headless client-tool event batch");
+        };
+        super::records::require_live_client_tool_task(session, task, owner)?;
+        let last = last_task_sequence(session, task)?.max(0) as u64;
+        if sequence > last.saturating_add(1) {
+            return fail("database_conflict", "Headless client-tool event sequence has a gap");
+        }
+        Some(last)
+    } else {
+        None
+    };
     let events = match payload.get("events") {
         Some(Value::Array(items)) if !items.is_empty() => items,
         _ => return protocol("Invalid event batch"),
@@ -203,7 +284,13 @@ pub fn event_append_batch(session: &Session<'_>, payload: &Payload) -> OpResult<
     let mut appended_by_task: Vec<(String, i64)> = Vec::new();
     for event in events {
         let Value::Object(item) = event else { return protocol("Invalid event batch item") };
-        let result = append_event_row(session, item, false)?;
+        let result = append_event_row(session, item, EventSource::Batch)?;
+        if client_tail.is_some_and(|tail| {
+            result.get("rejected").is_some()
+                || (result["inserted"] == true && item["sequence"].as_u64().is_some_and(|seq| seq <= tail))
+        }) {
+            return fail("database_conflict", "Headless client-tool event is fenced or has been pruned");
+        }
         if result["inserted"] == Value::Bool(true) {
             let task = result["task_id"].as_str().expect("task id").to_owned();
             match appended_by_task.iter_mut().find(|(known, _)| *known == task) {
@@ -282,12 +369,91 @@ fn stored_event(raw: &SqlValue) -> OpResult<Value> {
     load(&SqlValue::Blob(decoded))
 }
 
+/// Count distinct round entries for a task whose Attempt was already owner-scoped.
+pub(crate) fn model_round_count(session: &Session<'_>, task_id: &str) -> OpResult<usize> {
+    use tofu_contracts::conversation_task_read::{round_entry_number, ROUND_ENTRY_TYPE};
+
+    let rows = session.fetch_all(
+        "SELECT event_json FROM storage_events WHERE task_id=? AND event_type=?",
+        &params![task_id, ROUND_ENTRY_TYPE],
+    )?;
+    let mut rounds = BTreeSet::new();
+    for row in rows {
+        if let Some(round) = round_entry_number(&stored_event(row.get("event_json"))?) {
+            rounds.insert(round);
+        }
+    }
+    Ok(rounds.len())
+}
+
+fn may_read_task_stream(session: &Session<'_>, payload: &Payload, task_id: &str) -> OpResult<bool> {
+    use crate::ops::workflows::text_role;
+    if !text_role::is_task_id(task_id) {
+        return Ok(true);
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    Ok(!text_role::owned_checkpoint(session, task_id, owner)?.is_null())
+}
+
+fn conversation_wire_owns_task(session: &Session<'_>, payload: &Payload, task: &str) -> OpResult<bool> {
+    let Some(conv) = payload.get("conversation_id").and_then(Value::as_str).filter(|id| char_len(id) <= 512) else {
+        return protocol("Invalid conversation wire task scope");
+    };
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let root = task.split_once("#agent:").map_or(task, |(root, _)| root);
+    if session
+        .fetch_one(
+            "SELECT 1 FROM storage_generation_attempts a JOIN storage_conversation_turns t \
+         ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id \
+         WHERE a.task_id=? AND a.conversation_id=? AND t.user_id=?",
+            &params![root, conv, owner],
+        )?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let lookup = json!({"key": root, "user_id": owner});
+    let replay =
+        super::records::task_results_replay_get(session, lookup.as_object().expect("owned task replay lookup"))?;
+    Ok(replay["conv_id"].as_str() == Some(conv))
+}
+
 pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let projection = payload.get("payload_projection").cloned().unwrap_or(Value::from("full"));
     if !eq_str(&projection, "full") && !eq_str(&projection, REQUEST_INSPECTOR_PROJECTION) {
         return protocol("Invalid event payload_projection");
     }
+    use tofu_contracts::conversation_task_read::{
+        NATIVE_EVENTS_SCOPE, NATIVE_ROUND_RECEIPTS_SCOPE, ROUND_RECEIPT_TYPES,
+    };
     let task_id = required_text_512(payload, "task_id")?;
+    let (scope, page_fields): (&str, &[&str]) = if payload.contains_key(NATIVE_ROUND_RECEIPTS_SCOPE) {
+        if payload.get("types") != Some(&json!(ROUND_RECEIPT_TYPES)) {
+            return protocol("Native conversation Attempt round reads require exact receipt types");
+        }
+        (NATIVE_ROUND_RECEIPTS_SCOPE, &["after_sequence", "limit", "types"])
+    } else {
+        (NATIVE_EVENTS_SCOPE, &["after_sequence", "limit"])
+    };
+    let allowed = if let Some(marker) = payload.get(tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE) {
+        if marker != true
+            || payload.get("types") != Some(&json!(tofu_contracts::conversation_task_read::WIRE_SNAPSHOT_TYPES))
+            || !payload.keys().all(|field| {
+                matches!(
+                    field.as_str(),
+                    "task_id" | "conversation_id" | "user_id" | "after_sequence" | "limit" | "types"
+                ) || field == tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE
+            })
+        {
+            return protocol("Invalid native conversation wire request");
+        }
+        conversation_wire_owns_task(session, payload, &task_id)?
+    } else {
+        may_read_attempt_events(session, payload, &task_id, scope, page_fields)?
+    };
+    if !allowed {
+        return Ok(json!([]));
+    }
     let after = integer(payload, "after_sequence", Some(-1), Some(-1), None)?;
     let limit = integer(payload, "limit", Some(500), Some(1), Some(1000))?;
     let (type_clause, type_params) = event_type_filter(payload)?;
@@ -368,8 +534,60 @@ pub fn event_latest(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     Ok(json!({"sequence": row.int("sequence")?, "event": event, "created_at_ms": row.int("created_at_ms")?}))
 }
 
+fn may_read_attempt_events(
+    session: &Session<'_>,
+    payload: &Payload,
+    task_id: &str,
+    scope: &str,
+    page_fields: &[&str],
+) -> OpResult<bool> {
+    use tofu_contracts::headless_completion_sqlite as blocking_chat;
+    if let Some(marker) = payload.get(blocking_chat::EVENTS_SCOPE) {
+        if marker != true || !blocking_chat::event_read(payload, !page_fields.is_empty()) {
+            return protocol("Invalid blocking completion event read");
+        }
+        let owner = integer(payload, "user_id", None, Some(1), None)?;
+        let lookup = json!({"key":task_id, "user_id":owner, (blocking_chat::REPLAY_SCOPE):true});
+        let record =
+            super::records::task_results_replay_get(session, lookup.as_object().expect("blocking task lookup"))?;
+        return Ok(!record.is_null());
+    }
+    let Some(marker) = payload.get(scope) else {
+        return may_read_task_stream(session, payload, task_id);
+    };
+    let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) else {
+        return protocol("Native event read requires a conversation Attempt task ID");
+    };
+    if marker != true
+        || !payload.keys().all(|key| {
+            let key = key.as_str();
+            key == scope || matches!(key, "task_id" | "user_id") || page_fields.contains(&key)
+        })
+    {
+        return protocol("Invalid native conversation Attempt event read request");
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    Ok(session
+        .fetch_one(
+            "SELECT 1 FROM storage_generation_attempts a \
+         JOIN storage_conversation_turns t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id \
+         WHERE a.attempt_id=? AND a.task_id=? AND t.user_id=?",
+            &params![attempt, task_id, owner],
+        )?
+        .is_some())
+}
+
 pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text_512(payload, "task_id")?;
+    if !may_read_attempt_events(
+        session,
+        payload,
+        &task_id,
+        tofu_contracts::conversation_task_read::NATIVE_BOUNDS_SCOPE,
+        &[],
+    )? {
+        return Ok(json!({"retained_count":0,"base_cursor":0,"next_cursor":0}));
+    }
     let include_guard = match payload.get("include_read_guard") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
@@ -423,7 +641,9 @@ pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         _ => 0,
     };
     let (base_cursor, next_cursor) = if retained_count != 0 {
-        let row = row.as_ref().expect("bounds row");
+        let Some(row) = row.as_ref() else {
+            return fail("database_integrity", "Event bounds aggregate row is missing");
+        };
         let base = row.int("base_cursor")?.max(0);
         (base, base.max(row.int("latest_sequence")?) + 1)
     } else {
@@ -439,17 +659,20 @@ pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         let mut witness = if source_id.is_null() {
             json!(["legacy", result.clone()])
         } else {
-            let row = row.as_ref().expect("bounds row");
+            let Some(row) = row.as_ref() else {
+                return fail("database_integrity", "Event read guard row is missing");
+            };
             let append = row.get("append_version");
             let prune = row.get("prune_version");
-            let valid = matches!(&source_id, SqlValue::Text(id)
-                    if id.chars().count() == 32 && id.chars().all(|c| "0123456789abcdef".contains(c)))
-                && matches!(append, SqlValue::Integer(value) if *value >= 0)
-                && matches!(prune, SqlValue::Integer(value) if *value >= 0);
-            if !valid {
+            let (Some(source_id_str), Some(mut append_version), Some(prune_version)) = (
+                source_id
+                    .as_str()
+                    .filter(|id| id.chars().count() == 32 && id.chars().all(|c| "0123456789abcdef".contains(c))),
+                append.as_int().filter(|&value| value >= 0),
+                prune.as_int().filter(|&value| value >= 0),
+            ) else {
                 return fail("database_integrity", "Event read witness is invalid");
-            }
-            let mut append_version = append.as_int().expect("append version");
+            };
             if types.is_some() {
                 let whole_count = row.int("whole_count")?;
                 if whole_count < retained_count {
@@ -457,7 +680,7 @@ pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
                 }
                 append_version -= whole_count - retained_count;
             }
-            json!([source_id.as_str().expect("source id"), append_version, prune.as_int().expect("prune version")])
+            json!([source_id_str, append_version, prune_version])
         };
         if let Some(types) = &types {
             witness = json!([types, witness, result.clone()]);
@@ -486,6 +709,19 @@ pub fn event_inspector_summary(session: &Session<'_>, payload: &Payload) -> OpRe
         let mut single = Map::new();
         single.insert("task_id".into(), value.clone());
         let task_id = required_text_512(&single, "task_id")?;
+        if let Some(marker) = payload.get(tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE) {
+            if marker != true
+                || !payload.keys().all(|field| {
+                    matches!(field.as_str(), "task_ids" | "conversation_id" | "user_id")
+                        || field == tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE
+                })
+            {
+                return protocol("Invalid native conversation wire summary request");
+            }
+            if !conversation_wire_owns_task(session, payload, &task_id)? {
+                continue;
+            }
+        }
         if !task_ids.contains(&task_id) {
             task_ids.push(task_id);
         }
@@ -506,24 +742,27 @@ COUNT(*) AS event_count, MIN(created_at_ms) AS first_event_at_ms ";
         );
     }
     let type_filter = format!(" AND (event_type IN ({structural_placeholders}) OR event_type LIKE ?) GROUP BY task_id");
-    let summary_sql = format!("{select_cols}{from_where}task_id=?{type_filter}");
     let children_sql = format!("{select_cols}{children_from_where}task_id >= ? AND task_id < ?{type_filter}");
     let legacy_pattern = format!("{LEGACY_FLOW_EVENT_PREFIX}%");
-    let mut by_task: Vec<(String, crate::session::Row)> = Vec::new();
+    let mut by_task: std::collections::BTreeMap<String, crate::session::Row> = std::collections::BTreeMap::new();
     let mut absorb = |rows: Vec<crate::session::Row>| {
         for row in rows {
             let task = column_str(row.get("task_id"));
-            match by_task.iter_mut().find(|(known, _)| *known == task) {
-                Some(entry) => entry.1 = row,
-                None => by_task.push((task, row)),
-            }
+            by_task.insert(task, row);
         }
     };
-    for task_id in &task_ids {
-        let mut parameters = vec![SqlValue::from(TASK_STREAM_KIND), SqlValue::from(task_id)];
+    // Batch exact task_id lookups in chunks instead of issuing N per-task queries.
+    for chunk in task_ids.chunks(256) {
+        let task_placeholders = vec!["?"; chunk.len()].join(",");
+        let batch_sql = format!("{select_cols}{from_where}task_id IN ({task_placeholders}){type_filter}");
+        let mut parameters = Vec::with_capacity(2 + chunk.len() + STRUCTURAL_EVENT_TYPES.len());
+        parameters.push(SqlValue::from(TASK_STREAM_KIND));
+        parameters.extend(chunk.iter().map(|id| SqlValue::from(id.as_str())));
         parameters.extend(STRUCTURAL_EVENT_TYPES.iter().map(|value| SqlValue::from(*value)));
         parameters.push(SqlValue::from(&legacy_pattern));
-        absorb(session.fetch_all(&summary_sql, &parameters)?);
+        absorb(session.fetch_all(&batch_sql, &parameters)?);
+    }
+    for task_id in &task_ids {
         let mut parameters = vec![
             SqlValue::from(TASK_STREAM_KIND),
             SqlValue::from(format!("{task_id}#agent:")),
@@ -533,7 +772,6 @@ COUNT(*) AS event_count, MIN(created_at_ms) AS first_event_at_ms ";
         parameters.push(SqlValue::from(&legacy_pattern));
         absorb(session.fetch_all(&children_sql, &parameters)?);
     }
-    by_task.sort_by(|a, b| a.0.cmp(&b.0));
     let count = |row: &crate::session::Row, column: &str| -> OpResult<i64> {
         if row.get(column).truthy() {
             row.int(column)

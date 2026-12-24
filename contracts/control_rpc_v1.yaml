@@ -31,7 +31,7 @@ errors:
 
 methods:
   project.browse:
-    authority: routes/api_v1/project.py#/api/v1/project/browse
+    authority: packages/tofu-front-rs/host/src/routes/projects.rs#/api/v4/project/browse
     classification: read-only
     params:
       path:

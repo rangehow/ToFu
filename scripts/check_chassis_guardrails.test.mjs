@@ -1,0 +1,465 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  BASELINE_FORMAT,
+  evaluateGuardrails,
+  isProductionRustFile,
+  scanRustSource,
+  writeBaseline,
+} from "./check_chassis_guardrails.mjs";
+
+function makeTempWorkspace() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-guardrails-test-"));
+  fs.mkdirSync(path.join(root, "packages/sample/src"), { recursive: true });
+  fs.mkdirSync(path.join(root, "contracts"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "Cargo.toml"),
+    `[workspace]\nmembers = ["packages/sample"]\n`,
+  );
+  fs.writeFileSync(
+    path.join(root, "packages/sample/Cargo.toml"),
+    `[package]\nname = "sample"\nversion = "0.1.0"\n`,
+  );
+  fs.writeFileSync(
+    path.join(root, "contracts/resource_policy_v1.json"),
+    JSON.stringify(
+      {
+        contract_version: "tofu.resource-policy/v1",
+        process_priority: { class: "fixed" },
+        runtime_parallelism: { class: "unlimited" },
+        launch_settings: {
+          TOFU_TEST_SETTING: {
+            class: "retention",
+            policy_owner: "runtime_guards",
+            defaults: { personal: 1, distributed: 2 },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  return root;
+}
+
+test("scanRustSource catches production lock poison panics and ignores tests/comments/strings", () => {
+  const source = `
+pub fn safe(m: &std::sync::Mutex<u32>) -> u32 {
+    // m.lock().unwrap() in comment must be ignored
+    let _msg = "m.lock().expect(\\"string\\") and x.unwrap()";
+    let _raw = r#"m.read().unwrap()"#;
+    *m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub fn bad(m: &std::sync::Mutex<u32>, rw: &std::sync::RwLock<u32>) -> u32 {
+    let a = *m.lock().expect("poison panic");
+    let b = *rw
+        .write()
+        .unwrap();
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn allowed_in_tests() {
+        let m = std::sync::Mutex::new(1);
+        let _ = *m.lock().unwrap();
+        let _ = Some(1).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    fn helper() {
+        let _ = Some(2).unwrap();
+    }
+}
+`;
+  const { lockPoison, unwraps } = scanRustSource(source, "packages/sample/src/lib.rs");
+  assert.equal(lockPoison.length, 2, JSON.stringify(lockPoison));
+  assert.equal(lockPoison[0].method, "lock");
+  assert.equal(lockPoison[0].panicOp, "expect");
+  assert.equal(lockPoison[0].line, 10);
+  assert.equal(lockPoison[1].method, "write");
+  assert.equal(lockPoison[1].panicOp, "unwrap");
+  assert.equal(unwraps.length, 1, JSON.stringify(unwraps));
+});
+
+test("evaluateGuardrails blocks lock-poison, unwrap ratchet, resource-policy drift, and Python regression", () => {
+  const root = makeTempWorkspace();
+  try {
+    const srcFile = path.join(root, "packages/sample/src/lib.rs");
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+
+    fs.writeFileSync(
+      srcFile,
+      `pub fn ok(m: &std::sync::Mutex<u32>) -> u32 {\n    *m.lock().unwrap_or_else(|p| p.into_inner())\n}\n`,
+    );
+    const written = writeBaseline(root, baselinePath);
+    assert.equal(written.format, BASELINE_FORMAT);
+    assert.equal(written.lockPoison.sample, 0);
+    assert.equal(written.unwrapCounts.sample, 0);
+
+    // 1. Clean baseline passes.
+    const clean = evaluateGuardrails(root, baselinePath);
+    assert.equal(clean.ok, true, JSON.stringify(clean.errors));
+
+    // 2. Adding a production Mutex .lock().expect() fails lock-poison gate.
+    fs.writeFileSync(
+      srcFile,
+      `pub fn bad(m: &std::sync::Mutex<u32>) -> u32 {\n    *m.lock().expect("boom")\n}\n`,
+    );
+    const lockFail = evaluateGuardrails(root, baselinePath);
+    assert.equal(lockFail.ok, false);
+    assert.ok(
+      lockFail.errors.some((e) => e.includes("[lock-poison regression]")),
+      JSON.stringify(lockFail.errors),
+    );
+
+    // 3. Adding a production .unwrap() fails unwrap ratchet gate.
+    fs.writeFileSync(
+      srcFile,
+      `pub fn bad_opt(x: Option<u32>) -> u32 {\n    x.unwrap()\n}\n`,
+    );
+    const unwrapFail = evaluateGuardrails(root, baselinePath);
+    assert.equal(unwrapFail.ok, false);
+    assert.ok(
+      unwrapFail.errors.some((e) => e.includes("[unwrap-ratchet regression]")),
+      JSON.stringify(unwrapFail.errors),
+    );
+
+    // 4. Restoring clean Rust but adding an invalid resource_policy class fails.
+    fs.writeFileSync(
+      srcFile,
+      `pub fn ok(m: &std::sync::Mutex<u32>) -> u32 {\n    *m.lock().unwrap_or_else(|p| p.into_inner())\n}\n`,
+    );
+    fs.writeFileSync(
+      path.join(root, "contracts/resource_policy_v1.json"),
+      JSON.stringify({
+        contract_version: "tofu.resource-policy/v1",
+        process_priority: { class: "fixed" },
+        runtime_parallelism: { class: "fixed" },
+        launch_settings: {
+          TOFU_BAD: {
+            class: "hardware_cap",
+            policy_owner: "bad",
+            defaults: { personal: 1, distributed: 1 },
+          },
+        },
+      }),
+    );
+    const policyFail = evaluateGuardrails(root, baselinePath);
+    assert.equal(policyFail.ok, false);
+    assert.ok(
+      policyFail.errors.some((e) => e.includes("runtime_parallelism.class")),
+      JSON.stringify(policyFail.errors),
+    );
+    assert.ok(
+      policyFail.errors.some((e) => e.includes("TOFU_BAD.class")),
+      JSON.stringify(policyFail.errors),
+    );
+
+    // 5. Stray Python file fails zero-python regression gate.
+    fs.writeFileSync(path.join(root, "stray_helper.py"), "print('nope')\n");
+    const pyFail = evaluateGuardrails(root, baselinePath);
+    assert.equal(pyFail.ok, false);
+    assert.ok(
+      pyFail.errors.some((e) => e.includes("[zero-python regression]")),
+      JSON.stringify(pyFail.errors),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isProductionRustFile excludes tests_*.rs / test_*.rs / *_test_support.rs while guarding production files", () => {
+  assert.equal(
+    isProductionRustFile("packages/tofu-db/src/authority_gc_online/tests_capture.rs"),
+    false,
+  );
+  assert.equal(
+    isProductionRustFile("packages/tofu-db/src/authority_gc_online/tests_fault.rs"),
+    false,
+  );
+  assert.equal(
+    isProductionRustFile("packages/tofu-db/src/test_stop_vfs.rs"),
+    false,
+  );
+  assert.equal(
+    isProductionRustFile("packages/tofu-db/src/native_checkpoint_test_support.rs"),
+    false,
+  );
+  assert.equal(
+    isProductionRustFile("packages/tofu-core-utils/src/network_auth/route_specs.rs"),
+    true,
+  );
+  assert.equal(
+    isProductionRustFile("packages/tofu-db/src/authority_gc_online.rs"),
+    true,
+  );
+});
+
+test("evaluateGuardrails excludes tests_*.rs and cfg(test)-only modules while blocking production lock panics", () => {
+  const root = makeTempWorkspace();
+  try {
+    const srcDir = path.join(root, "packages/sample/src");
+    const subDir = path.join(srcDir, "engine");
+    fs.mkdirSync(subDir, { recursive: true });
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+
+    fs.writeFileSync(
+      path.join(srcDir, "lib.rs"),
+      [
+        "mod route_specs;",
+        "#[cfg(test)]",
+        "mod tests_capture;",
+        "#[cfg(test)]",
+        "mod test_vfs_fixture;",
+        "#[cfg(test)]",
+        '#[path = "engine/reuse_specs.rs"]',
+        "mod reuse_specs;",
+        "pub fn safe(m: &std::sync::Mutex<u32>) -> u32 {",
+        "    *m.lock().unwrap_or_else(|p| p.into_inner())",
+        "}",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(srcDir, "route_specs.rs"),
+      "pub fn ok() -> u32 { 1 }\n",
+    );
+    // Test-only files with .lock().unwrap() and .unwrap() must be ignored.
+    const testOnlyBody =
+      "pub fn helper(m: &std::sync::Mutex<u32>) -> u32 { let _ = Some(1).unwrap(); *m.lock().unwrap() }\n";
+    fs.writeFileSync(path.join(srcDir, "tests_capture.rs"), testOnlyBody);
+    fs.writeFileSync(path.join(srcDir, "test_vfs_fixture.rs"), testOnlyBody);
+    fs.writeFileSync(path.join(subDir, "reuse_specs.rs"), testOnlyBody);
+
+    const written = writeBaseline(root, baselinePath);
+    assert.equal(written.lockPoison.sample, 0);
+    assert.equal(written.unwrapCounts.sample, 0);
+
+    const clean = evaluateGuardrails(root, baselinePath);
+    assert.equal(clean.ok, true, JSON.stringify(clean.errors));
+
+    // Adding a real production .lock().unwrap() in route_specs.rs must be 100% blocked.
+    fs.writeFileSync(
+      path.join(srcDir, "route_specs.rs"),
+      "pub fn bad(m: &std::sync::Mutex<u32>) -> u32 { *m.lock().unwrap() }\n",
+    );
+    const blocked = evaluateGuardrails(root, baselinePath);
+    assert.equal(blocked.ok, false);
+    assert.ok(
+      blocked.errors.some(
+        (e) =>
+          e.includes("[lock-poison regression]") &&
+          e.includes("packages/sample/src/route_specs.rs"),
+      ),
+      JSON.stringify(blocked.errors),
+    );
+    assert.ok(
+      blocked.errors.some((e) => e.includes("[unwrap-ratchet regression]")),
+      JSON.stringify(blocked.errors),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scanRustSource catches production panic!/unreachable!/todo!/unimplemented! and ignores comments, strings, and cfg(test)", () => {
+  const source = `
+pub fn boom() -> ! {
+    // panic!("in comment")
+    let _s = "panic!(in string)";
+    let _raw = r#"unreachable!("raw")"#;
+    panic!("real {}", 1)
+}
+pub fn never() -> ! {
+    unreachable!("never")
+}
+pub fn later() {
+    todo!("later")
+}
+pub fn missing() {
+    unimplemented!()
+}
+fn my_panic_macro_caller() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        panic!("test only");
+        todo!("test only");
+    }
+}
+
+#[test]
+fn top_level_test() {
+    unreachable!("attr test only");
+}
+`;
+  const { panicMacros } = scanRustSource(source, "packages/sample/src/lib.rs");
+  assert.deepEqual(
+    panicMacros.map((m) => [m.file, m.line, m.macro]),
+    [
+      ["packages/sample/src/lib.rs", 6, "panic"],
+      ["packages/sample/src/lib.rs", 9, "unreachable"],
+      ["packages/sample/src/lib.rs", 12, "todo"],
+      ["packages/sample/src/lib.rs", 15, "unimplemented"],
+    ],
+    JSON.stringify(panicMacros),
+  );
+});
+
+test("evaluateGuardrails excludes panic macros in tests/ test_*/ *_{tests,test}.rs and cfg(test)-only modules", () => {
+  const root = makeTempWorkspace();
+  try {
+    const srcDir = path.join(root, "packages/sample/src");
+    const subDir = path.join(srcDir, "engine");
+    fs.mkdirSync(subDir, { recursive: true });
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+
+    fs.writeFileSync(
+      path.join(srcDir, "lib.rs"),
+      [
+        "mod route_specs;",
+        "#[cfg(test)]",
+        '#[path = "engine/reuse_panic.rs"]',
+        "mod reuse_panic;",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    fn helper() { panic!(\"inline test\"); }",
+        "}",
+        "pub fn ok() -> u32 { 1 }",
+      ].join("\n"),
+    );
+    fs.writeFileSync(path.join(srcDir, "route_specs.rs"), "pub fn ok() -> u32 { 1 }\n");
+    const testBody =
+      "pub fn helper() { panic!(\"test\"); todo!(\"test\"); unreachable!(\"test\"); }\n";
+    fs.writeFileSync(path.join(srcDir, "tests_panic.rs"), testBody);
+    fs.writeFileSync(path.join(srcDir, "test_panic.rs"), testBody);
+    fs.writeFileSync(path.join(srcDir, "engine_panic_tests.rs"), testBody);
+    fs.writeFileSync(path.join(srcDir, "engine_panic_test.rs"), testBody);
+    fs.writeFileSync(path.join(subDir, "reuse_panic.rs"), testBody);
+
+    const written = writeBaseline(root, baselinePath);
+    assert.equal(written.panicMacros.sample, 0);
+    assert.deepEqual(written.panicMacroFiles, {});
+
+    const clean = evaluateGuardrails(root, baselinePath);
+    assert.equal(clean.ok, true, JSON.stringify(clean.errors));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("evaluateGuardrails gates panic-macro increases with exact file:line, allows decreases, and baseline update passes", () => {
+  const root = makeTempWorkspace();
+  try {
+    // Add a plugin crate to prove plugins/**/src is scanned like packages/**/src.
+    fs.writeFileSync(
+      path.join(root, "Cargo.toml"),
+      `[workspace]\nmembers = ["packages/sample", "plugins/sample-plugin"]\n`,
+    );
+    fs.mkdirSync(path.join(root, "plugins/sample-plugin/src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, "plugins/sample-plugin/Cargo.toml"),
+      `[package]\nname = "sample-plugin"\nversion = "0.1.0"\n`,
+    );
+    fs.writeFileSync(
+      path.join(root, "plugins/sample-plugin/src/lib.rs"),
+      `pub fn plugin_boom() -> ! {\n    panic!("plugin")\n}\n`,
+    );
+
+    const srcFile = path.join(root, "packages/sample/src/lib.rs");
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+    fs.writeFileSync(
+      srcFile,
+      `pub fn a() -> ! {\n    panic!("a")\n}\npub fn b() -> ! {\n    unreachable!("b")\n}\n`,
+    );
+
+    const written = writeBaseline(root, baselinePath);
+    assert.equal(written.panicMacros.sample, 2);
+    assert.equal(written.panicMacros["sample-plugin"], 1);
+    assert.equal(written.panicMacroFiles["packages/sample/src/lib.rs"], 2);
+    assert.equal(written.panicMacroFiles["plugins/sample-plugin/src/lib.rs"], 1);
+
+    // 1. Clean baseline passes.
+    const clean = evaluateGuardrails(root, baselinePath);
+    assert.equal(clean.ok, true, JSON.stringify(clean.errors));
+    assert.equal(clean.totalProductionPanicMacros, 3);
+
+    // 2. Decrease passes and emits a tighten hint.
+    fs.writeFileSync(srcFile, `pub fn a() -> ! {\n    panic!("a")\n}\n`);
+    const decreased = evaluateGuardrails(root, baselinePath);
+    assert.equal(decreased.ok, true, JSON.stringify(decreased.errors));
+    assert.ok(
+      decreased.tightenHints.includes("panicMacros.sample: 2 -> 1"),
+      JSON.stringify(decreased.tightenHints),
+    );
+
+    // 3. Updating the baseline passes and lowers the ceiling to 1.
+    const updated = writeBaseline(root, baselinePath);
+    assert.equal(updated.panicMacros.sample, 1);
+    assert.equal(updated.panicMacroFiles["packages/sample/src/lib.rs"], 1);
+    assert.equal(evaluateGuardrails(root, baselinePath).ok, true);
+
+    // 4. Re-adding an existing-file panic fails naming the exact file:line.
+    fs.writeFileSync(
+      srcFile,
+      `pub fn a() -> ! {\n    panic!("a")\n}\npub fn b() -> ! {\n    unreachable!("b")\n}\n`,
+    );
+    const restored = evaluateGuardrails(root, baselinePath);
+    assert.equal(restored.ok, false);
+    assert.ok(
+      restored.errors.some(
+        (e) =>
+          e.includes("[panic-macro regression]") &&
+          e.includes("packages/sample/src/lib.rs:2") &&
+          e.includes("packages/sample/src/lib.rs:5"),
+      ),
+      JSON.stringify(restored.errors),
+    );
+
+    // 5. A new production file with todo! fails naming that exact new file:line.
+    fs.writeFileSync(
+      path.join(root, "packages/sample/src/extra.rs"),
+      `pub fn extra() {\n    todo!("later")\n}\n`,
+    );
+    const newFile = evaluateGuardrails(root, baselinePath);
+    assert.equal(newFile.ok, false);
+    assert.ok(
+      newFile.errors.some(
+        (e) =>
+          e.includes("[panic-macro regression]") &&
+          e.includes("packages/sample/src/extra.rs:2 (todo!())") &&
+          e.includes("in regressed file(s): packages/sample/src/extra.rs"),
+      ),
+      JSON.stringify(newFile.errors),
+    );
+
+    // 6. Plugin production source is fenced too.
+    fs.writeFileSync(
+      path.join(root, "plugins/sample-plugin/src/lib.rs"),
+      `pub fn plugin_boom() -> ! {\n    panic!("plugin")\n}\npub fn plugin_more() {\n    unimplemented!()\n}\n`,
+    );
+    const pluginFail = evaluateGuardrails(root, baselinePath);
+    assert.equal(pluginFail.ok, false);
+    assert.ok(
+      pluginFail.errors.some(
+        (e) =>
+          e.includes("[panic-macro regression]") &&
+          e.includes("crate `sample-plugin`") &&
+          e.includes("plugins/sample-plugin/src/lib.rs:5 (unimplemented!())"),
+      ),
+      JSON.stringify(pluginFail.errors),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

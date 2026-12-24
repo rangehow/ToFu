@@ -1,10 +1,9 @@
 # Office game engine
 
-The shared, data-free game stage mounted by `features/lead-office/` (the
-sidebar office beneath a lead) and `features/world/` (the office workspace),
-plus the role-to-character mapping both read. Nothing here imports a feature,
-API client or shell owner; hosts inject scenes and data, and each host owns its
-own art.
+The shared, data-free game stage mounted by `features/world/` (the office
+workspace), plus the role-to-character mapping it reads. Nothing here imports a
+feature, API client or shell owner; hosts inject scenes and data, and each host
+owns its own art.
 
 `engine/` is the game engine. `loop.ts` advances every frame by exactly its
 visible time (in steps of at most 1/60 s, so no frame drops or doubles a step and
@@ -21,13 +20,12 @@ fits the whole view, so insets (a docked panel) crop the world and the camera
 pans instead of shrinking it. `navigation: 'targets'` makes arrow keys move
 focus to the nearest target in that direction (`targets.ts`) instead of held
 movement. A scene that paints every pixel declares `opaque` and the stage skips
-its backdrop. Hosts style the stage classes themselves (`36-lead-office.css`,
-`27-world-office.css`).
+its backdrop. Hosts style the stage classes themselves (`27-world-office.css`).
 
 `office-character.ts` maps free-form roles to eight character models.
 
-`testing/vite.config.mjs` and `testing/office-runtime.html` serve the stage to
-`tests/frontend/test_lead_office_scene_browser.py`.
+`testing/vite.config.mjs` and `testing/office-runtime.html` host the local
+stage harness.
 
 Verify: `node --test frontend/src/features/office-game/testing/*.test.cjs`, the
-lead-office and world vitest suites, then `npm run typecheck`.
+world Vitest suites (`npm run test:unit`), then `npm run typecheck`.

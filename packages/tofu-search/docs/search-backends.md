@@ -42,6 +42,136 @@ documentation warns that many public instances disable JSON output; tofu-search
 therefore supports HTML fallback, but a self-host is the reproducible ChatUI
 configuration.
 
+## Hosted fast lane and Pi patterns (2026-12-05)
+
+**Problem:** the free multi-engine path is slow when compared with agents that
+use one hosted search API. The live depth cases took 22-49 s because search
+waited for slow free engines and then read pages inline. OpenCode's search feels
+much faster because it does less per call, not because it crawls better.
+
+**Observed OpenCode V2 behavior.** The `websearch` tool selects one of Exa,
+Firecrawl, Parallel, Tavily or TinyFish (or Claude Agent's model-backed search).
+The provider returns ranked results and LLM-ready excerpts/content; a separate
+`webfetch` tool reads a chosen page. Rate-limit, quota and provider errors fail
+over to another available provider and start a cooldown. No free multi-engine
+fan-out or automatic page-read pass is part of the search call.
+
+OpenCode Console additionally offers **hosted web search** to a connected
+workspace. A workspace owner enables it once; members need no search API key.
+The workspace is charged **$0.01 per successful search** (failed and rate-limited
+searches are not charged), the provider returns up to eight results with zero
+data retention, and the workspace balance/member spending limits apply. That is
+why an OpenCode client with no personal search key can still search: the
+workspace, not the individual user, is paying. The hosted provider itself is
+proprietary and cannot be self-hosted. Source:
+[Console web search](https://opencode.ai/docs/console/websearch/). Parallel's own
+Search API documents `turbo`/`fast`/`basic`/`advanced` presets, with `fast`
+targeting a one-second budget, cached index content by default, and live fetch
+as a latency-increasing opt-in. Its response is URLs plus compressed excerpts.
+Sources: [OpenCode web search](https://opencode.ai/docs/websearch/),
+[Parallel Search API](https://docs.parallel.ai/api-reference/search/search).
+
+**Observed Pi packages.** Pi Coding Agent's `pi-wsearch` runs every configured
+provider in parallel and merges by reciprocal rank fusion, displays which
+providers corroborated a result, deduplicates URL variants, limits results per
+domain, and exposes a section map for `WebFetch` so the model reads only chosen
+sections. `pi-web-access` uses an ordered provider fallback chain, optional
+`includeContent`, a bounded content cache, and a `source_check` tool that returns
+claim passages with exact offsets. Sources:
+[pi-wsearch](https://pi.dev/packages/pi-wsearch),
+[pi-web-access](https://github.com/nicobailon/pi-web-access).
+
+**Measured Pi free arm (2026-12-07).** `pi-web-access` 0.48.0's MCP server with
+no API keys answered the twelve-case v2 cohort through Exa MCP. A single
+`web_search` per case with `numResults=6` and `includeContent=true` returned
+24/24 literal facts, 11/12 authority-host hints, 0 errors, declared cost $0 and
+a mean tool time of 2,709 ms. Tofu returned 24/24 facts, 12/12 host hints, 0
+errors and $0 at **1,890 ms mean**; the v1 subset is 12/12 facts and 6/6 hosts
+at 2,116 ms versus Pi 2,714 ms. WCAG is 2.0 s at 10/10, EU 1.6 s at 8/8, and
+BOE 2.7 s at 9/9. Free engine rows observed before the content-lane winner are
+merged, so their host hints are not lost. A repeat query reuses exact archived
+evidence: EU 466 ms, PostgreSQL 46 ms. Frozen manifests live under
+`packages/tofu-core-rs/tests/fixtures/`.
+
+**Coverage-gated content race (2026-12-08).** Free discovery and keyless Exa
+MCP (`web_search_exa`) start together. The content lane wins only when its text
+covers every facet; otherwise the free/official rows are kept and the lane's
+text is merged as a supplement. Page titles and exact headings count as
+document-level coverage. Before any network call, the owner evidence archive is
+checked; a query with complete prior coverage returns the exact archived
+dossier. A latency-first hosted
+lane that becomes the primary path for deployments with a BYOK/gateway
+provider is still a decision candidate. The native wave already has the
+probe/early-settle policy. Keep the free/no-key path as the default. Do not
+adopt provider-generated answer summaries as evidence; they do not preserve
+source offsets. A section-map fetch mode is a separate cost optimization and
+must not replace exact passages in the dossier.
+
+**Alternatives rejected for now:** making a paid provider mandatory would break
+the free-search product constraint; replacing RRF with one provider's ranking
+would lose independent coverage; running one merged multi-source gateway
+request loses per-source rank evidence; trusting provider excerpts without
+provenance would collapse retrieval and evidence into one unreviewable step.
+
+## Self-hosted zero-cost stack (2026-12-06)
+
+OpenCode has two funding modes: a workspace can enable Console hosted search
+and be charged per successful search, or the operator can connect a provider
+account/API key (Claude Agent search uses the user's Claude plan). The Console
+provider and the Exa, Tavily, Parallel, Firecrawl and TinyFish indexes are
+proprietary hosted services; their indexes and ranking cannot be self-hosted.
+No adapter can reproduce their coverage from a local process.
+
+What can be self-hosted or used without a search bill:
+
+- **SearXNG** — self-hosted metasearch, already a first-class Tofu source. It
+  still depends on upstream engines and their anti-bot behavior.
+- **Mwmbl** — independent community index with a public API; open source, but
+  its coverage is smaller than commercial indexes.
+- **Marginalia** — independent small-web index with a public API; can be run by
+  its operator, but self-hosting is heavy.
+- **YaCy** — self-hosted peer-to-peer index; an adapter candidate, not a
+  drop-in replacement for a large commercial index.
+- **Common Crawl** — free URL/WARC corpus; useful for discovery and archived
+  full text, not a live search API.
+- **Internet Archive/Wayback** — acquisition fallback, already integrated.
+- **Keyless official APIs** — Wikipedia, Wikidata, OpenAlex, Crossref, PubMed
+  and the vertical domains already registered in Tofu.
+
+The zero-cost Tofu deployment should therefore be: local SearXNG + Mwmbl +
+Marginalia + Wikipedia + keyless official APIs + the owner evidence archive +
+browser / Wayback acquisition. Native engine health/probe settlement keeps this
+stack from waiting on dead public engines after the first failure. A hosted
+Excerpt API remains an optional BYOK fast lane, never a product requirement.
+
+### Self-hosted gateway binary
+
+`packages/tofu-search/rust/src/bin/tofu_search_gateway.rs` exposes that stack as
+one local HTTP endpoint:
+
+```sh
+cargo build --release --manifest-path packages/tofu-search/rust/Cargo.toml \
+  --bin tofu-search-gateway
+TOFU_SEARCH_GATEWAY_LISTEN=127.0.0.1:18080 \
+  packages/tofu-search/rust/target/release/tofu-search-gateway
+```
+
+`GET /search?q=...&max_results=6&freshness=week` returns ranked discovery rows
+(`title`, `url`, `snippet`, `source`, `published_date`); `GET /health` reports
+readiness. The process reads the same `TOFU_SEARCH_SEARXNG_URL`, proxy and
+provider environment as the library. It returns discovery rows, not quotation
+evidence: the agent still reads and verifies original pages through the common
+fetch path. A deployment can point the resident `searchEndpoint` at this local
+gateway, so users need no search key and no per-search hosted fee. The
+resident `searchEndpoint` should be the gateway's `/search` URL; an explicit
+endpoint is allowed to be loopback.
+
+**Alternatives rejected:** claiming a self-hosted clone of Exa/Tavily/Parallel
+would reproduce their index; scraping commercial result pages as a free
+replacement (fragile and often against terms); making a paid API mandatory.
+The honest zero-cost path is metasearch plus open/official sources, with lower
+coverage than a commercial index.
+
 ## Agent search patterns reviewed on 2026-10-20
 
 These are capability comparisons from upstream documentation, not measured
@@ -65,7 +195,7 @@ provenance, and report failures and coverage gaps alongside successes.
 Free search stays the default: without gateway configuration nothing below
 runs. A deployment that owns a billing key for a search gateway (one JSON
 endpoint fronting several commercial search APIs) can add those indexes as
-first-class engines. `search/engines/gateway.py` speaks the gateway's
+first-class engines. `search/engines/gateway` speaks the gateway's
 "universal-search v1" wire format: `POST {query, isFast, timeout, sources, topK}`
 with `Authorization: Bearer <key>`, answering
 `{status, data: {code, msg, results[]}}`.

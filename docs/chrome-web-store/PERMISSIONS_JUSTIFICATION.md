@@ -11,7 +11,7 @@ never calls. If you submit the original `browser_extension/manifest.json`
 instead, you will be asked to justify those too — and you cannot, because they
 are unused. **Submit the trimmed manifest.**
 
-> The trim is verified by `tests/release/test_chrome_store_manifest_parity.py`, which
+> The trim is verified by the owning crate's test suite, which
 > derives the required permission set from the extension's actual `chrome.*`
 > calls. Do not hand-edit `manifest.store.json` without running it.
 

@@ -11,8 +11,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Python `http.client` limits on one header line and the header count.
-const MAX_HEADER_LINE: usize = 65536;
-const MAX_HEADERS: usize = 100;
+use tofu_resource_fabric::network::public_page::MAX_HEADER_LINE;
+pub(crate) const MAX_HEADERS: usize = 100;
 
 /// A parsed URL with Python `urlparse` host semantics (userinfo stripped,
 /// host lowercased, brackets removed from IPv6 literals).
@@ -231,7 +231,7 @@ impl Response {
 trait Io: Read + Write + Send {}
 impl<T: Read + Write + Send> Io for T {}
 
-fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Error> {
+pub(crate) fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Error> {
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| Error::Connection(format!("failed to resolve {host}: {e}")))?
@@ -250,22 +250,7 @@ fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Error> {
 }
 
 fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(value) = u8::from_str_radix(hex, 16) {
-                out.push(value);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    tofu_bytes_util::percent_decode_lossy(text)
 }
 
 fn proxy_authorization(proxy: &Url) -> Option<String> {
@@ -420,7 +405,7 @@ fn request_head(
     method: &str,
     url: &Url,
     headers: &[(String, String)],
-    body_len: usize,
+    body_len: Option<usize>,
     via_proxy: Option<&Url>,
 ) -> Result<String, Error> {
     let target = match via_proxy {
@@ -454,8 +439,12 @@ fn request_head(
         }
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    if body_len > 0 || method == "POST" {
-        head.push_str(&format!("Content-Length: {body_len}\r\n"));
+    match body_len {
+        Some(length) if length > 0 || method == "POST" => {
+            head.push_str(&format!("Content-Length: {length}\r\n"));
+        }
+        Some(_) => {}
+        None => head.push_str("Transfer-Encoding: chunked\r\n"),
     }
     if url.scheme == "http" {
         if let Some(auth) = via_proxy.and_then(proxy_authorization) {
@@ -476,6 +465,51 @@ pub fn send(
     options: &Options,
     on_socket: &mut dyn FnMut(&TcpStream),
 ) -> Result<Response, Error> {
+    send_body(
+        method,
+        url,
+        headers,
+        RequestBody::Bytes(body),
+        options,
+        on_socket,
+    )
+}
+
+enum RequestBody<'a> {
+    Bytes(&'a [u8]),
+    #[cfg(unix)]
+    Stream(&'a mut dyn Read),
+}
+
+/// Flush each available read of an interactive upload before waiting for
+/// the next one. A stream that starts with one byte can expect a response
+/// before its socket reaches EOF.
+#[cfg(unix)]
+pub(crate) fn send_interactive(
+    url: &Url,
+    headers: &[(String, String)],
+    input: &mut dyn Read,
+    options: &Options,
+    on_socket: &mut dyn FnMut(&TcpStream),
+) -> Result<Response, Error> {
+    send_body(
+        "PUT",
+        url,
+        headers,
+        RequestBody::Stream(input),
+        options,
+        on_socket,
+    )
+}
+
+fn send_body(
+    method: &str,
+    url: &Url,
+    headers: &[(String, String)],
+    body: RequestBody<'_>,
+    options: &Options,
+    on_socket: &mut dyn FnMut(&TcpStream),
+) -> Result<Response, Error> {
     if url.scheme != "http" && url.scheme != "https" {
         return Err(Error::Invalid(format!(
             "No connection adapters were found for {:?}",
@@ -483,7 +517,12 @@ pub fn send(
         )));
     }
     let proxy = options.proxy.map(parse_proxy).transpose()?;
-    let head = request_head(method, url, headers, body.len(), proxy.as_ref())?;
+    let content_length = match &body {
+        RequestBody::Bytes(bytes) => Some(bytes.len()),
+        #[cfg(unix)]
+        RequestBody::Stream(_) => None,
+    };
+    let head = request_head(method, url, headers, content_length, proxy.as_ref())?;
     let (host, port) = match &proxy {
         Some(p) => (p.host.clone(), p.port()),
         None => (url.host.clone(), url.port()),
@@ -502,10 +541,28 @@ pub fn send(
     } else {
         Box::new(tcp)
     };
-    io.write_all(head.as_bytes())
-        .and_then(|_| io.write_all(body))
-        .and_then(|_| io.flush())
-        .map_err(Error::from_io)?;
+    io.write_all(head.as_bytes()).map_err(Error::from_io)?;
+    match body {
+        RequestBody::Bytes(bytes) => io.write_all(bytes).map_err(Error::from_io)?,
+        #[cfg(unix)]
+        RequestBody::Stream(input) => {
+            io.flush().map_err(Error::from_io)?;
+            let mut buffer = [0; 8192];
+            loop {
+                let size = input.read(&mut buffer).map_err(Error::from_io)?;
+                if size == 0 {
+                    io.write_all(b"0\r\n\r\n").map_err(Error::from_io)?;
+                    break;
+                }
+                write!(io, "{size:x}\r\n")
+                    .and_then(|()| io.write_all(&buffer[..size]))
+                    .and_then(|()| io.write_all(b"\r\n"))
+                    .and_then(|()| io.flush())
+                    .map_err(Error::from_io)?;
+            }
+        }
+    }
+    io.flush().map_err(Error::from_io)?;
     let mut reader = BufReader::new(io);
     let (status, headers) = loop {
         let (status, headers) = read_head(&mut reader)?;
@@ -523,13 +580,18 @@ pub fn send(
     let raw: Box<dyn Read + Send> =
         if method == "HEAD" || (100..200).contains(&status) || status == 204 || status == 304 {
             Box::new(io::empty())
-        } else if header("transfer-encoding").is_some_and(|te| te.ends_with("chunked")) {
-            Box::new(Chunked::new(reader))
+        } else if header("transfer-encoding")
+            .is_some_and(|te| tofu_bytes_util::http1::header_has_chunked_transfer_encoding(&te))
+        {
+            Box::new(ChunkedIncompleteReadAdapter(
+                tofu_bytes_util::http1::Http1BodyReader::chunked(reader),
+            ))
         } else if let Some(length) = header("content-length").and_then(|v| v.parse::<u64>().ok()) {
-            Box::new(Exact {
-                inner: reader,
-                remaining: length,
-            })
+            Box::new(tofu_bytes_util::http1::Http1BodyReader::from_framing(
+                reader,
+                false,
+                Some(length),
+            ))
         } else {
             Box::new(UntilClose(reader))
         };
@@ -573,26 +635,20 @@ fn decode(
     }
 }
 
-struct Exact<R> {
-    inner: R,
-    remaining: u64,
-}
+struct ChunkedIncompleteReadAdapter<R>(R);
 
-impl<R: Read> Read for Exact<R> {
+impl<R: Read> Read for ChunkedIncompleteReadAdapter<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 || buf.is_empty() {
-            return Ok(0);
-        }
-        let want = buf.len().min(self.remaining as usize);
-        let n = self.inner.read(&mut buf[..want])?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("IncompleteRead: {} bytes missing", self.remaining),
-            ));
-        }
-        self.remaining -= n as u64;
-        Ok(n)
+        self.0.read(buf).map_err(|err| {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "IncompleteRead: chunked body ended early",
+                )
+            } else {
+                err
+            }
+        })
     }
 }
 
@@ -605,69 +661,6 @@ impl<R: Read> Read for UntilClose<R> {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
             other => other,
         }
-    }
-}
-
-struct Chunked<R> {
-    inner: R,
-    remaining: u64,
-    done: bool,
-}
-
-impl<R: BufRead> Chunked<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            remaining: 0,
-            done: false,
-        }
-    }
-
-    fn line(&mut self) -> io::Result<String> {
-        let mut line = Vec::new();
-        (&mut self.inner)
-            .take(MAX_HEADER_LINE as u64 + 1)
-            .read_until(b'\n', &mut line)?;
-        if line.is_empty() || !line.ends_with(b"\n") {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "IncompleteRead: chunked body ended early",
-            ));
-        }
-        Ok(String::from_utf8_lossy(&line).trim().to_string())
-    }
-}
-
-impl<R: BufRead> Read for Chunked<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.done || buf.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let line = self.line()?;
-            let size = line.split(';').next().unwrap_or("").trim();
-            let size = u64::from_str_radix(size, 16)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk length"))?;
-            if size == 0 {
-                while !self.line()?.is_empty() {}
-                self.done = true;
-                return Ok(0);
-            }
-            self.remaining = size;
-        }
-        let want = buf.len().min(self.remaining as usize);
-        let n = self.inner.read(&mut buf[..want])?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "IncompleteRead: chunk ended early",
-            ));
-        }
-        self.remaining -= n as u64;
-        if self.remaining == 0 {
-            self.line()?;
-        }
-        Ok(n)
     }
 }
 
@@ -711,9 +704,9 @@ mod tests {
     fn header_injection_is_refused() {
         let url = parse_url("http://127.0.0.1:1/").unwrap();
         let bad = vec![("X-A".to_string(), "v\r\nInjected: 1".to_string())];
-        assert!(request_head("GET", &url, &bad, 0, None).is_err());
+        assert!(request_head("GET", &url, &bad, Some(0), None).is_err());
         let ok = vec![("user-agent".to_string(), "mine".to_string())];
-        let head = request_head("POST", &url, &ok, 0, None).unwrap();
+        let head = request_head("POST", &url, &ok, Some(0), None).unwrap();
         assert!(head.contains("user-agent: mine\r\n") && !head.contains("Tofu/"));
         assert!(head.contains("Content-Length: 0\r\n"));
     }

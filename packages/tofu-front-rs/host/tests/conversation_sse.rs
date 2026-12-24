@@ -9,7 +9,7 @@
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tofu_front_host::auth::AuthContext;
@@ -268,39 +268,7 @@ fn make_context(key_id: &str, owner_user_id: i64, scopes: &[&str]) -> AuthContex
     .unwrap()
 }
 
-async fn dummy_upstream() -> (
-    std::net::SocketAddr,
-    Arc<AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_clone = Arc::clone(&hits);
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let hits = Arc::clone(&hits_clone);
-            tokio::spawn(async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nupstream",
-                    )
-                    .await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (address, hits, handle)
-}
-
 async fn start_sse_host(
-    upstream: std::net::SocketAddr,
     mode: AuthMode,
     tokens: HashMap<String, AuthContext>,
     store: Arc<dyn ConversationSyncStore>,
@@ -308,12 +276,8 @@ async fn start_sse_host(
 ) -> (std::net::SocketAddr, Arc<ConversationSse>) {
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream: format!("http://{upstream}").parse().unwrap(),
         static_root: std::env::temp_dir().join("tofu-sse-nonexistent-static"),
         index_file: std::env::temp_dir().join("tofu-sse-nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let gate = Arc::new(AuthGate::with_policy(
         Arc::new(MultiTokenValidator { tokens }),
@@ -534,7 +498,6 @@ fn mux_path(streams: &Value, extra: &str) -> String {
 
 #[tokio::test]
 async fn multiplexed_initial_sync_resume_error_isolation_and_headers() {
-    let (upstream, hits, server) = dummy_upstream().await;
     let store = MockSyncStore::new();
     store.seed(
         1,
@@ -549,7 +512,7 @@ async fn multiplexed_initial_sync_resume_error_isolation_and_headers() {
         1,
         "alpha",
         vec![
-            // Probe (limit=1)
+            // Page 1 (combined initial ownership probe + first page load)
             Ok(Some(json!({
                 "head": 2,
                 "events": [change_event("alpha", 1, 8)],
@@ -558,20 +521,20 @@ async fn multiplexed_initial_sync_resume_error_isolation_and_headers() {
                 "headDigest": digest_for(2),
                 "changeDigests": [digest_for(1)],
             }))),
-            // Page 1
+            // Page 2 (continuation after syncSeq 1)
             Ok(Some(json!({
                 "head": 2,
-                "events": [change_event("alpha", 1, 8), change_event("alpha", 2, 8)],
+                "events": [change_event("alpha", 2, 8)],
                 "hasMore": false,
                 "authorityEpoch": EPOCH_A,
+                "anchorDigest": digest_for(1),
                 "headDigest": digest_for(2),
-                "changeDigests": [digest_for(1), digest_for(2)],
+                "changeDigests": [digest_for(2)],
             }))),
         ],
     );
 
     let (address, sse) = start_sse_host(
-        upstream,
         AuthMode::Open,
         HashMap::new(),
         store.clone(),
@@ -617,7 +580,6 @@ async fn multiplexed_initial_sync_resume_error_isolation_and_headers() {
         Some("mux-init-1")
     );
     // Upstream was never hit — served natively from storage!
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     // Wait for all three streams' frames to arrive incrementally without closing the response.
     let mut text = read_until_contains(
@@ -679,17 +641,14 @@ async fn multiplexed_initial_sync_resume_error_isolation_and_headers() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(sse.broker().active_count(), 0);
-    server.abort();
 }
 
 #[tokio::test]
 async fn streaming_delivers_first_chunk_before_second_and_wakes_incrementally() {
-    let (upstream, _hits, server) = dummy_upstream().await;
     let store = MockSyncStore::new();
     store.seed(1, "live", EPOCH_A, vec![change_event("live", 1, 4)]);
 
     let (address, sse) = start_sse_host(
-        upstream,
         AuthMode::Open,
         HashMap::new(),
         store.clone(),
@@ -741,12 +700,10 @@ async fn streaming_delivers_first_chunk_before_second_and_wakes_incrementally() 
     assert_eq!(seqs, vec![1, 2]);
 
     drop(tcp);
-    server.abort();
 }
 
 #[tokio::test]
 async fn single_endpoint_enforces_last_event_id_precedence_cursor_400_and_404() {
-    let (upstream, _hits, server) = dummy_upstream().await;
     let store = MockSyncStore::new();
     store.seed(
         1,
@@ -760,7 +717,6 @@ async fn single_endpoint_enforces_last_event_id_precedence_cursor_400_and_404() 
     );
 
     let (address, _sse) = start_sse_host(
-        upstream,
         AuthMode::Open,
         HashMap::new(),
         store.clone(),
@@ -836,12 +792,10 @@ async fn single_endpoint_enforces_last_event_id_precedence_cursor_400_and_404() 
     );
 
     drop(tcp);
-    server.abort();
 }
 
 #[tokio::test]
 async fn auth_scope_401_403_and_strict_owner_isolation() {
-    let (upstream, hits, server) = dummy_upstream().await;
     let store = MockSyncStore::new();
     store.seed(
         7,
@@ -865,7 +819,6 @@ async fn auth_scope_401_403_and_strict_owner_isolation() {
     );
 
     let (address, _sse) = start_sse_host(
-        upstream,
         AuthMode::Private,
         tokens,
         store.clone(),
@@ -938,15 +891,12 @@ async fn auth_scope_401_403_and_strict_owner_isolation() {
         .requests()
         .iter()
         .any(|r| r.user_id == 7 && r.conversation_id == "secret-conv"));
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     drop(tcp);
-    server.abort();
 }
 
 #[tokio::test]
 async fn heartbeat_degraded_wedge_recovery_and_generation_supersession() {
-    let (upstream, _hits, server) = dummy_upstream().await;
     let store = MockSyncStore::new();
     store.seed(1, "idle-conv", EPOCH_A, vec![]);
 
@@ -980,8 +930,7 @@ async fn heartbeat_degraded_wedge_recovery_and_generation_supersession() {
         ],
     );
 
-    let (address, _sse) = start_sse_host(
-        upstream,
+    let (address, sse) = start_sse_host(
         AuthMode::Open,
         HashMap::new(),
         store.clone(),
@@ -989,19 +938,59 @@ async fn heartbeat_degraded_wedge_recovery_and_generation_supersession() {
     )
     .await;
 
-    // 1. Degraded heartbeat followed by healthy heartbeat on recovery.
+    // 1. Initial empty page confirms idle subscription, then a wake hitting
+    //    transient `database_timeout` emits a degraded heartbeat followed by
+    //    a healthy heartbeat once storage recovers.
     let streams_g1 = json!([{"conversationId": "idle-conv", "streamGeneration": 2}]);
     let (mut tcp1, status1, _headers, mut body1) =
         open_sse(address, &mux_path(&streams_g1, ""), &[]).await;
     assert_eq!(status1, 200);
-    let text = read_until_contains(
+    let _ = read_until_contains(
         &mut tcp1,
         &mut body1,
         "\"degraded\":false",
         Duration::from_secs(3),
     )
     .await;
-    let frames = parse_sse_frames(&text, true);
+    sse.broker()
+        .invalidate(Some(&[(1, "idle-conv".to_owned())]));
+    let text = read_until_contains(
+        &mut tcp1,
+        &mut body1,
+        "\"degraded\":true",
+        Duration::from_secs(3),
+    )
+    .await;
+    // Wait for the post-recovery healthy heartbeat after the degraded one.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut frames = parse_sse_frames(&text, true);
+    loop {
+        let degraded_pos = frames
+            .iter()
+            .position(|f| f.event == "sync.heartbeat" && f.data["degraded"] == true);
+        let recovered = degraded_pos.is_some_and(|idx| {
+            frames[idx + 1..]
+                .iter()
+                .any(|f| f.event == "sync.heartbeat" && f.data["degraded"] == false)
+        });
+        if recovered {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected healthy heartbeat after degraded heartbeat: {frames:?}"
+        );
+        let mut chunk = [0u8; 4096];
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let read = tokio::time::timeout(rem, tcp1.read(&mut chunk))
+            .await
+            .expect("timed out waiting for recovery heartbeat")
+            .unwrap();
+        assert!(read > 0, "EOF before recovery heartbeat: {frames:?}");
+        body1.extend_from_slice(&chunk[..read]);
+        let decoded = String::from_utf8_lossy(&decode_chunked(&body1)).into_owned();
+        frames = parse_sse_frames(&decoded, true);
+    }
     assert!(
         frames
             .iter()
@@ -1010,6 +999,7 @@ async fn heartbeat_degraded_wedge_recovery_and_generation_supersession() {
     );
     let healthy = frames
         .iter()
+        .rev()
         .find(|f| f.event == "sync.heartbeat" && f.data["degraded"] == false)
         .expect("expected healthy heartbeat");
     assert_eq!(
@@ -1042,12 +1032,10 @@ async fn heartbeat_degraded_wedge_recovery_and_generation_supersession() {
 
     drop(tcp1);
     drop(tcp3);
-    server.abort();
 }
 
 #[tokio::test]
 async fn client_disconnect_immediately_releases_subscription_and_cancels_inflight_storage_read() {
-    let (upstream, _hits, server) = dummy_upstream().await;
     let store = MockSyncStore::new();
     store.seed(
         1,
@@ -1060,7 +1048,6 @@ async fn client_disconnect_immediately_releases_subscription_and_cancels_infligh
     let observed_cancel = Arc::new(AtomicBool::new(false));
 
     let (address, sse) = start_sse_host(
-        upstream,
         AuthMode::Open,
         HashMap::new(),
         store.clone(),
@@ -1122,13 +1109,10 @@ async fn client_disconnect_immediately_releases_subscription_and_cancels_infligh
         "disconnect cleanup took too long: {:?}",
         drop_started.elapsed()
     );
-
-    server.abort();
 }
 
 #[tokio::test]
 async fn catch_up_budget_lineage_resets_and_diagnostic_evidence_filtering() {
-    let (upstream, _hits, server) = dummy_upstream().await;
     let store = MockSyncStore::new();
     // Backlog exceeding 65_536 bytes.
     store.seed(
@@ -1172,7 +1156,6 @@ async fn catch_up_budget_lineage_resets_and_diagnostic_evidence_filtering() {
     );
 
     let (address, _sse) = start_sse_host(
-        upstream,
         AuthMode::Open,
         HashMap::new(),
         store.clone(),
@@ -1258,16 +1241,12 @@ async fn catch_up_budget_lineage_resets_and_diagnostic_evidence_filtering() {
     assert_eq!(f_full["event"]["type"], "messages_snapshot");
     assert!(f_full.get("eventRef").is_none());
     drop(tcp_full);
-
-    server.abort();
 }
 
 #[tokio::test]
 async fn malformed_multiplexed_requests_return_400_without_touching_storage() {
-    let (upstream, _hits, server) = dummy_upstream().await;
     let store = MockSyncStore::new();
     let (address, _sse) = start_sse_host(
-        upstream,
         AuthMode::Open,
         HashMap::new(),
         store.clone(),
@@ -1292,6 +1271,4 @@ async fn malformed_multiplexed_requests_return_400_without_touching_storage() {
         assert_eq!(doc["request_id"], "bad-mux");
     }
     assert!(store.requests().is_empty());
-
-    server.abort();
 }

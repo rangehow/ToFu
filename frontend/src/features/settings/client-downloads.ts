@@ -2,12 +2,24 @@
  * Entry points: renderSettingsDesktopCard, renderSettingsClientInfo. Read-only
  * API completions use the common Settings session; markup policy stays here.
  */
+import {resolvePath} from '../../api/transport';
+import {goToWorkspace} from '../../application-shell/page-host';
+import {createButton} from '../../ui';
+import {renderClientAccess} from './client-access';
+import {availableWebInstall, webInstallChanges} from '../../web-install';
+import {openDevicesOverlay} from '../devices/navigation';
+import {clientLink} from '../devices/client-links';
 import {featureRegistry} from '../../feature-registry';
 import {escapeHtml} from '../../html-safety';
 import {t} from '../../i18n';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 
-interface DesktopDownloadPick {
+export const DESKTOP_INSTALL_CMD_UNIX =
+  'curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh | bash';
+export const DESKTOP_INSTALL_CMD_WIN =
+  'irm https://raw.githubusercontent.com/rangehow/ToFu/main/install.ps1 | iex';
+
+export interface DesktopDownloadPick {
   url?: string;
   arch?: string;
   os?: string;
@@ -16,16 +28,39 @@ interface DesktopDownloadPick {
   size?: number;
   version?: string;
   older_than_server?: boolean;
+  format?: string;
+  runtime_kind?: string;
+  sha256?: string;
+  server_commit?: string;
+  build_fingerprint?: string;
+  source?: string;
 }
 
-interface DesktopStatus {
+export interface RejectedDesktopDownload {
+  os?: string;
+  filename?: string;
+  version?: string;
+  source?: string;
+  reason?: string;
+  legacy?: boolean;
+}
+
+export interface DesktopStatus {
   download_url?: string;
   downloads?: DesktopDownloadPick[];
+  rejected_downloads?: RejectedDesktopDownload[];
+  distribution_status?:
+    | 'ready'
+    | 'outdated'
+    | 'legacy_quarantined'
+    | 'invalid_artifacts'
+    | 'unavailable';
+  visitor_os?: string;
   server_version?: string;
   installers_refreshing?: boolean;
 }
 
-interface ClientHealth {
+export interface ClientHealth {
   version?: string;
   mobile_client_url?: string;
   mobile_client_version?: string;
@@ -33,61 +68,21 @@ interface ClientHealth {
 }
 interface ClientRuntime {
   Api?: {
-    desktop?: {status(arch?: string, options?: {signal?: AbortSignal}): Promise<DesktopStatus | null>};
+    desktop?: {status(arch?: string, options?: {signal?: AbortSignal; os?: string}): Promise<DesktopStatus | null>};
     health?: {info(options?: {signal?: AbortSignal}): Promise<ClientHealth | null>};
   };
-  apiUrl?: (path: string) => string;
-  t?: (key: string) => string;
+  closeSettings?: () => void;
+  switchSettingsTab?: (tabId: string) => void;
   _renderSettingsUpdatePill?: () => void;
 }
 const globals = () => featureRegistry as unknown as ClientRuntime;
-
-/* Generic download-link rows for an installer card (desktop full / agent
- * Rows mirror the mobile client card's `.stg-mobile-*` chrome so both cards
- * read as ONE download component. Payload contract:
- * `{download_url, downloads}` from /api/v4/desktop/status. The
- * releases page stays as the escape hatch for an unrecognised platform, a
- * release missing an asset, or an unreachable GitHub API. */
-function stgFmtDlSize(bytes: unknown): string {
-  const n = Number(bytes);
-  if (!isFinite(n) || n <= 0) return '';
-  const mb = n / 1048576;
-  return (mb >= 100 ? Math.round(mb) : Math.round(mb * 10) / 10) + ' MB';
-}
-
-/* Re-base a server-built same-origin URL onto the CURRENT proxy base path:
- * `downloads[].url` is built from request.host_url, which a path-prefixed
- * cloud-IDE proxy strips before forwarding. Strip back to the /api/ tail
- * and re-apply the live base via apiUrl(). */
-function stgResolveDlUrl(url: string): string {
-  const apiUrl = globals().apiUrl;
-  if (!url || typeof apiUrl !== 'function') return url;
-  const i = url.indexOf('/api/');
-  if (i < 0) return url;
-  return apiUrl(url.slice(i));
-}
-
-/* t() with a readable fallback — the download copy must never surface a
- * raw i18n key when the locale chunk is absent (jsdom harness, stale
- * bundle). */
-function stgDlT(key: 'settings.desktopRecommend' | 'settings.mobileDownload' | 'settings.desktopDownloadAll' |
-  'settings.desktopOlder' | 'settings.desktopOlderRefreshing', fallback: string): string {
-  // Resolve through the registry (window.t in product, the harness's locale
-  // translator in jsdom) so the download card honours the ACTIVE language;
-  // the bundled i18n t is keyed to its own initialised locale only.
-  const registryT = globals().t;
-  const translate = typeof registryT === 'function' ? registryT : t;
-  const v = translate(key);
-  if (v && v !== key) return v;
-  return fallback;
-}
 
 /* Browser architecture informs only installer presentation. macOS UA strings
  * can report Intel on Apple Silicon, so unknown stays unknown (no guessed
  * recommendation). One page-lifetime promise also coalesces pending probes. */
 let stgArch: Promise<string> | null = null;
 
-function stgResolveArch(): Promise<string> {
+export function stgResolveArch(): Promise<string> {
   if (stgArch) return stgArch;
   const browser = (typeof navigator !== 'undefined' ? navigator : null) as
     (Navigator & {userAgentData?: {getHighEntropyValues?(hints: string[]): Promise<{architecture?: string}>}}) | null;
@@ -124,129 +119,281 @@ function stgDesktopOsIcon(osKey: string | undefined): string {
     '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M9 21h6"/><path d="M12 17v4"/></svg>';
 }
 
-function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
-  const page = ((d && d.download_url) || '').trim();
-  const picks = (d && Array.isArray(d.downloads)) ? d.downloads : [];
-  const want = stgArchMatch(arch);
-  let html = '';
-  let older: DesktopDownloadPick | null = null;
-  if (picks.length) {
-    html += '<div class="stg-mobile-rows stg-desktop-downloads">';
-    for (const rawPick of picks) {
-      const p = rawPick || {};
-      if (!p.url) continue;
-      if (p.older_than_server && !older) older = p;
-      const facts = [p.version ? 'v' + p.version : '', stgFmtDlSize(p.size)]
-        .filter(Boolean).join(' · ');
-      // The recommendation matters only when there IS a choice, and is
-      // shown only when the browser itself said which chip this is — the
-      // label already names the arch, so a quiet badge replaces the old
-      // explanatory paragraph entirely.
-      const rec = picks.length > 1 && want && p.arch === want;
-      html += '<a class="stg-mobile-row stg-desktop-row" href="' +
-        escapeHtml(stgResolveDlUrl(p.url)) +
-        '" target="_blank" rel="noopener noreferrer" title="' +
-        escapeHtml(p.filename || '') + '">' +
-        '<span class="stg-mobile-platform" aria-hidden="true">' +
-          stgDesktopOsIcon(p.os) + '</span>' +
-        '<span class="stg-desktop-details">' +
-          '<span class="stg-mobile-name">' + escapeHtml(p.label || p.arch || '') + '</span>' +
-          (facts || rec
-            ? '<span class="stg-desktop-meta">' +
-              (facts ? '<span class="stg-mobile-version">' + escapeHtml(facts) + '</span>' : '') +
-              (rec ? '<span class="stg-desktop-rec">' +
-                escapeHtml(stgDlT('settings.desktopRecommend', '推荐')) + '</span>' : '') +
-              '</span>'
-            : '') +
-        '</span><span class="stg-mobile-get">' +
-          '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M6 11l6 6 6-6"/><path d="M5 21h14"/></svg>' +
-          '<span>' + escapeHtml(stgDlT('settings.mobileDownload', '下载')) +
-          '</span></span></a>';
+const platforms = {
+  windows: {name: 'Windows', formats: ['exe', 'zip']},
+  macos: {name: 'macOS', formats: ['dmg']},
+  linux: {name: 'Linux', formats: ['tar.gz', 'deb']},
+};
+type Platform = keyof typeof platforms;
+function platform(os?: string): Platform | undefined {
+  return os && Object.hasOwn(platforms, os) ? os as Platform : undefined;
+}
+
+/** Validate a GitHub Releases URL so arbitrary or unsafe download_url values
+ * can never be rendered as clickable links. */
+export function validatedReleaseUrl(raw?: string): string {
+  if (typeof raw !== 'string') return '';
+  const value = raw.trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'github.com' ||
+        parsed.username || parsed.password || parsed.search || parsed.hash) return '';
+    if (!/^\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/releases(?:\/latest|\/tag\/[A-Za-z0-9._-]+)?\/?$/.test(parsed.pathname)) {
+      return '';
     }
-    html += '</div>';
+    return parsed.href;
+  } catch {
+    return '';
   }
-  if (older) {
-    const note = d?.installers_refreshing
-      ? stgDlT('settings.desktopOlderRefreshing',
-        '⚠️ 这个安装包是 v{version}，比服务器（v{server}）旧，可能无法启动或连接。服务器正在获取新版，完成后这里会自动换成新链接。')
-      : stgDlT('settings.desktopOlder',
-        '⚠️ 这个安装包是 v{version}，比服务器（v{server}）旧，可能无法启动或连接。服务器暂时没取到新版，请稍后再打开这里，或从「查看全部下载」获取。');
-    html += '<p class="stg-desktop-older">' + escapeHtml(note
-      .replace('{version}', older.version || '?')
-      .replace('{server}', d?.server_version || '?')) + '</p>';
-  }
-  if (page) {
-    html += '<a class="stg-desktop-all" href="' +
-      escapeHtml(page) + '" target="_blank" rel="noopener noreferrer">' +
-      escapeHtml(stgDlT('settings.desktopDownloadAll', '查看全部下载 ↗')) + '</a>';
-  }
-  return html;
 }
 
-/* The full Windows/macOS desktop clients are a download, not a control —
- * they live in Settings → 关于与更新, next to the mobile client card.
- * Config-gated like the mobile card: hidden until /api/v4/desktop/status
- * answers with at least a releases page. */
+export function cliInstallCommand(os?: string): string {
+  return os === 'windows' ? DESKTOP_INSTALL_CMD_WIN : DESKTOP_INSTALL_CMD_UNIX;
+}
+
+export function distributionStatusLabel(status?: DesktopStatus['distribution_status']): string {
+  switch (status) {
+    case 'ready': return t('settings.desktopDistStatus.ready');
+    case 'outdated': return t('settings.desktopDistStatus.outdated');
+    case 'legacy_quarantined': return t('settings.desktopDistStatus.legacyQuarantined');
+    case 'invalid_artifacts': return t('settings.desktopDistStatus.invalidArtifacts');
+    case 'unavailable': return t('settings.desktopDistStatus.unavailable');
+    default: return '';
+  }
+}
+
+/** Only link the native distribution route. Never turn a rejected filename,
+ * release index, stale legacy response or arbitrary host URL into a download. */
+function downloadLink(p: DesktopDownloadPick, target: Platform): string {
+  const {format, filename, url} = p;
+  if (!url || p.os !== target || p.runtime_kind !== 'rust-native' || p.older_than_server ||
+      (p.arch !== 'arm64' && p.arch !== 'x86_64') ||
+      !format || !platforms[target].formats.includes(format) ||
+      (target === 'windows' &&
+        filename !== `Tofu-${p.version}-windows-${p.arch}.${format}` &&
+        !(p.arch === 'arm64' && filename === `Tofu-${p.version}-windows-aarch64.${format}`)) ||
+      !filename?.toLowerCase().endsWith('.' + format) || /[/\\]/.test(filename) ||
+      !/^[a-f\d]{64}$/i.test(p.sha256 || '')) return '';
+  try {
+    const parsed = new URL(url, location.href);
+    if (!/^https?:$/.test(parsed.protocol) || parsed.search || parsed.hash ||
+        decodeURIComponent(parsed.pathname) !== '/api/v4/desktop/download/' + filename) return '';
+    return resolvePath(`/api/v4/desktop/download/${encodeURIComponent(filename)}`);
+  } catch {
+    return '';
+  }
+}
+
+function downloadRow(target: Platform, p: DesktopDownloadPick, link: string, recommend: boolean): string {
+  const arm = p.arch === 'arm64';
+  const cpu = target === 'macos' ? (arm ? 'Apple Silicon' : 'Intel') : (arm ? 'ARM64' : 'x64');
+  const portableTag = target === 'windows' && p.format === 'zip'
+    ? ` <span class="stg-desktop-portable-tag">${escapeHtml(t('settings.desktopPortableZip'))}</span>`
+    : '';
+  return `<a class="stg-mobile-row stg-desktop-row" href="${escapeHtml(link)}" download>
+    <span class="stg-mobile-platform" aria-hidden="true">${stgDesktopOsIcon(target)}</span>
+    <span class="stg-mobile-name">${platforms[target].name} · ${cpu}${portableTag}
+      ${recommend ? '<span class="stg-desktop-rec">' + escapeHtml(t('settings.desktopRecommend')) + '</span>' : ''}
+    </span>
+    <span class="stg-mobile-get">${escapeHtml(t('settings.mobileDownload'))} ↓</span>
+  </a>`;
+}
+
+export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
+  if (!d) return escapeHtml(t('settings.clientReadError'));
+  const visitor = platform(d.visitor_os);
+  const want = stgArchMatch(arch);
+  const rejected = new Set(d.rejected_downloads?.map(r => r?.filename));
+  // The host already selects the newest valid build per format. Offer one
+  // download per CPU, prioritizing Windows `.exe` over `.zip` and Linux `.tar.gz` over `.deb`.
+  const picks = new Map<string, {target: Platform; p: DesktopDownloadPick; link: string; priority: number}>();
+  for (const p of d.downloads ?? []) {
+    const target = platform(p?.os);
+    if (!target || !p.version || rejected.has(p.filename)) continue;
+    const link = downloadLink(p, target);
+    if (!link) continue;
+    const key = target + '/' + p.arch;
+    const previous = picks.get(key)?.p;
+    if (previous) {
+      const order = p.version.localeCompare(previous.version ?? '', 'en', {numeric: true});
+      if (order < 0) continue;
+      if (order === 0 && (
+        (target === 'windows' && previous.format === 'exe') ||
+        (target === 'linux' && previous.format === 'tar.gz')
+      )) continue;
+    }
+    const priority = target !== visitor ? 0 : p.arch === want ? 2 : 1;
+    picks.set(key, {target, p, link, priority});
+  }
+  const sorted = [...picks.values()].sort((a, b) => b.priority - a.priority);
+  const rows = sorted.map(({target, p, link, priority}) => downloadRow(target, p, link, priority === 2));
+  const missingVisitor = Boolean(visitor && !sorted.some(item => item.target === visitor));
+  const statusLabel = distributionStatusLabel(d.distribution_status);
+  if (!rows.length || missingVisitor) {
+    const name = visitor ? platforms[visitor].name + ' · ' : '';
+    const detail = statusLabel && d.distribution_status !== 'ready'
+      ? statusLabel
+      : t('settings.desktopUnavailable');
+    const releaseHref = validatedReleaseUrl(d.download_url);
+    const cliCmd = cliInstallCommand(visitor);
+    const releaseRow = releaseHref
+      ? `<a class="stg-mobile-row stg-desktop-release-link" href="${escapeHtml(releaseHref)}" target="_blank" rel="noopener noreferrer">
+          <span class="stg-mobile-platform" aria-hidden="true">${stgDesktopOsIcon(visitor)}</span>
+          <span class="stg-mobile-name">${escapeHtml(t('settings.desktopReleaseFallback'))}</span>
+          <span class="stg-mobile-get">GitHub ↗</span>
+        </a>`
+      : '';
+    const cliRow = `<div class="stg-desktop-cli-line">
+      <span class="stg-desktop-cli-label">${escapeHtml(t('settings.desktopCliInstallLabel'))}</span>
+      <code class="stg-desktop-cli-code" dir="ltr">${escapeHtml(cliCmd)}</code>
+    </div>`;
+    rows.unshift(
+      `<div class="stg-desktop-fallback" data-distribution-status="${escapeHtml(d.distribution_status || 'unavailable')}">` +
+      `<span class="stg-desktop-empty">${escapeHtml(name + detail)}</span>` +
+      releaseRow +
+      cliRow +
+      `</div>`,
+    );
+  } else if (statusLabel && d.distribution_status && d.distribution_status !== 'ready') {
+    rows.unshift(
+      `<div class="stg-desktop-status-line" data-distribution-status="${escapeHtml(d.distribution_status)}">${escapeHtml(statusLabel)}</div>`,
+    );
+  }
+  return '<div class="stg-desktop-downloads">' + rows.join('') + '</div>';
+}
+
+function resourceButton(id: string, label: string, path: string, session: SettingsReadSession | null) {
+  const button = createButton({label, wrap: true, variant: path === 'resources/remote' ? 'secondary' : 'primary',
+    onClick: () => {
+      if (session && !session.isCurrent()) return;
+      globals().closeSettings?.();
+      if (path === 'resources') goToWorkspace(path);
+      else openDevicesOverlay(path);
+    }});
+  button.id = id;
+  return button;
+}
+
 export function renderSettingsDesktopCard(session = currentSettingsReadSession()): void {
-  const card = document.getElementById('settingsDesktopCard');
-  if (!card) return;
-  const desktop = globals().Api?.desktop;
-  if (!desktop || typeof desktop.status !== 'function') {
-    card.style.display = 'none';
-    return;
-  }
-  void Promise.all([stgResolveArch(), Promise.resolve().then(() => !session || session.isCurrent() ? desktop.status('', {signal: session?.scope.signal}) : null)])
-    .then((res) => {
-      if (session && !session.isCurrent() || document.getElementById('settingsDesktopCard') !== card) return;
-      const d = res[1];
-      if (!d || (!d.download_url && !(d.downloads || []).length)) {
-        card.style.display = 'none';
-        return;
-      }
-      const rows = document.getElementById('settingsDesktopRows');
-      if (rows) rows.innerHTML = stgDownloadLinks(d, res[0]);
-      card.style.display = '';
-    }).catch(() => {
-      if ((!session || session.isCurrent()) && document.getElementById('settingsDesktopCard') === card) card.style.display = 'none';
-    });
+  const rows = document.getElementById('settingsDesktopRows');
+  const actions = document.getElementById('settingsDesktopActions');
+  if (!rows || !actions) return;
+  const current = () => (!session || session.isCurrent()) && document.getElementById('settingsDesktopRows') === rows
+    && actions.contains(refresh);
+  const load = async () => {
+    if (!current() || refresh.disabled) return;
+    refresh.disabled = true;
+    try {
+      const [arch, d] = await Promise.all([stgResolveArch(),
+        globals().Api?.desktop?.status('', {signal: session?.scope.signal, os: 'all'})]);
+      if (current()) rows.innerHTML = stgDownloadLinks(d ?? null, arch);
+    } catch {
+      if (current()) rows.textContent = t('settings.clientReadError');
+    } finally {
+      if (current()) refresh.disabled = false;
+    }
+  };
+  const refresh = createButton({label: t('settings.clientRefresh'), size: 'sm', onClick: () => void load()});
+  refresh.id = 'settingsDesktopRefresh';
+  const openClients = createButton({
+    label: t('settings.clientsOpenCenter'),
+    variant: 'ghost',
+    size: 'sm',
+    wrap: true,
+    onClick: () => {
+      if (session && !session.isCurrent()) return;
+      globals().switchSettingsTab?.('clients');
+    },
+  });
+  openClients.id = 'settingsDesktopClientsCenter';
+  actions.replaceChildren(refresh, openClients, resourceButton('settingsDesktopPair', t('settings.desktopPair'), 'resources/add', session));
+  rows.textContent = t('settings.loading');
+  session?.scope.listen(document, 'visibilitychange', () => {
+    if (!document.hidden && rows.getClientRects().length) void load();
+  });
+  void load();
 }
 
-function projectMobileClient(data: ClientHealth | null | undefined): void {
-  const card = document.getElementById('settingsMobileCard');
-  if (!card) return;
-  const android = document.getElementById('settingsMobileAndroid');
-  if (android instanceof HTMLAnchorElement) {
-    if (data?.mobile_client_url) android.href = data.mobile_client_url;
-    else android.removeAttribute('href');
+function projectMobileClient(card: HTMLElement, data: ClientHealth | null | undefined): void {
+  const android = clientLink(data?.mobile_client_url);
+  const ios = clientLink(data?.ios_client_url);
+  for (const [key, url] of [['Android', android], ['Ios', ios]] as const) {
+    const row = card.querySelector<HTMLAnchorElement>('#settingsMobile' + key);
+    const badge = card.querySelector<HTMLElement>('#settingsMobile' + key + 'Badge');
+    if (!row || !badge) continue;
+    row.hidden = !url;
+    if (url) {
+      row.href = url;
+      row.target = '_blank';
+      row.title = t('settings.mobileClientTitle');
+    } else {
+      row.removeAttribute('href');
+      row.removeAttribute('target');
+      row.removeAttribute('title');
+    }
+    badge.className = 'stg-mobile-get';
+    badge.textContent = url ? t('settings.mobileDownload') + ' ↓' : '';
   }
-  const version = document.getElementById('settingsMobileAndroidVersion');
-  if (version) {
-    version.textContent = data?.mobile_client_version ? 'v' + data.mobile_client_version : '';
-    version.style.display = data?.mobile_client_version ? '' : 'none';
-  }
-  const ios = document.getElementById('settingsMobileIos');
-  if (ios instanceof HTMLAnchorElement) {
-    const url = data?.ios_client_url;
-    if (url) { ios.href = url; ios.target = '_blank'; }
-    else { ios.removeAttribute('href'); ios.removeAttribute('target'); }
-    ios.classList.toggle('stg-mobile-row-soon', !url);
-    const badge = document.getElementById('settingsMobileIosBadge');
-    if (badge) badge.style.display = url ? 'none' : '';
-  }
-  card.style.display = data?.mobile_client_url ? '' : 'none';
+  const rows = card.querySelector<HTMLElement>('#settingsMobileRows');
+  if (rows) rows.hidden = !android && !ios;
+  const version = card.querySelector<HTMLElement>('#settingsMobileAndroidVersion');
+  if (version) version.textContent = android && data?.mobile_client_version ? 'v' + data.mobile_client_version : '';
 }
 
 export function renderSettingsClientInfo(session: SettingsReadSession): void {
+  const card = document.getElementById('settingsMobileCard');
+  const actions = document.getElementById('settingsMobileActions');
+  const rows = document.getElementById('settingsMobileRows');
   const bridge = globals();
-  void Promise.resolve().then(() => session.isCurrent()
-    ? bridge.Api?.health?.info({signal: session.scope.signal}) : null).then(data => {
-    if (!session.isCurrent()) return;
+  const reloadAccess = renderClientAccess(session);
+  const load = async () => {
+    if (!session.isCurrent() || refresh.disabled || !actions?.contains(refresh)) return;
+    refresh.disabled = true;
+    if (rows) rows.hidden = true;
+    message.textContent = t('settings.loading');
+    let data: ClientHealth | null | undefined;
+    try { data = await bridge.Api?.health?.info({signal: session.scope.signal}); }
+    catch { data = null; }
+    if (!session.isCurrent() || !actions.contains(refresh) || document.getElementById('settingsMobileCard') !== card) return;
+    if (card) projectMobileClient(card, data);
+    refresh.disabled = false;
+    message.textContent = data ? '' : t('settings.clientReadError');
+    if (!data) return;
     const version = document.getElementById('settingsVersion');
-    if (version) version.textContent = data?.version ? 'v' + data.version : '';
+    if (version) version.textContent = data.version ? 'v' + data.version : '';
     const updateVersion = document.getElementById('settingsUpdateVersion');
-    if (updateVersion) updateVersion.textContent = data?.version
+    if (updateVersion) updateVersion.textContent = data.version
       ? t('settings.updateCurrent', {version: data.version}) : '';
     bridge._renderSettingsUpdatePill?.();
-    projectMobileClient(data);
-  }).catch(() => { /* Health is optional; preserve the last confirmed release info. */ });
+  };
+  const message = document.createElement('div');
+  message.setAttribute('role', 'status');
+  const refresh = createButton({label: t('settings.clientRefresh'), size: 'sm', onClick: () => {
+    reloadAccess?.();
+    void load();
+  }});
+  actions?.replaceChildren(refresh, resourceButton('settingsMobileConnect', t('settings.mobileConnect'), 'resources/remote', session),
+    resourceButton('settingsDesktopHub', t('settings.desktopHub'), 'resources', session));
+  const installAction = () => {
+    if (!actions?.contains(refresh) || !session.isCurrent()) return;
+    actions.querySelector('#settingsWebInstall')?.remove();
+    const prompt = availableWebInstall();
+    if (!prompt) return;
+    const button = createButton({label: t('settings.clientInstall'), wrap: true, onClick: () => {
+      if (session.isCurrent()) void prompt().catch(() => {
+        if (session.isCurrent()) message.textContent = t('settings.mobileClientDesc');
+      });
+    }});
+    button.id = 'settingsWebInstall';
+    actions.append(button);
+  };
+  session.scope.listen(webInstallChanges, 'change', installAction);
+  installAction();
+  session.scope.listen(document, 'visibilitychange', () => {
+    if (!document.hidden && card?.getClientRects().length) void load();
+  });
+  card?.querySelector('[role="status"]')?.remove();
+  card?.append(message);
+  void load();
 }

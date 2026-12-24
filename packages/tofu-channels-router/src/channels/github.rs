@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::channels::contracts::channels_contract;
 use crate::channels::model::{session_owns_status, ThreadKey};
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str, py_str_or_empty};
 
 static SUBJECT_URL_RE: OnceLock<Regex> = OnceLock::new();
@@ -29,6 +29,37 @@ fn link_header_re() -> &'static Regex {
 
 fn github_cfg() -> &'static Value {
     &channels_contract()["x-github"]
+}
+
+pub fn api_version() -> &'static str {
+    github_cfg()["apiVersion"]
+        .as_str()
+        .expect("GitHub API version")
+}
+
+pub fn account_probe_request_timeout_ms() -> u64 {
+    github_cfg()["accountProbeRequestTimeoutMs"]
+        .as_u64()
+        .expect("GitHub account probe timeout")
+}
+
+pub fn token_fingerprint(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+pub fn is_managed_credential(owner: u64, name: &str) -> bool {
+    let base = format!("channel.u{owner}.github.token");
+    name == base
+        || name
+            .strip_prefix(&base)
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|version| {
+                version.len() == 24
+                    && version
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
 }
 
 pub fn default_api_base_url() -> &'static str {
@@ -81,13 +112,12 @@ pub fn outbox_marker(body: &str) -> String {
     let mut pos = 0;
     while let Some(rel) = body[pos..].find(prefix) {
         let item_start = pos + rel + prefix.len();
-        if item_start + 34 <= body.len() {
-            let candidate = &body[item_start..item_start + 34];
-            if candidate.starts_with("ob")
-                && candidate[2..]
+        if let Some(candidate) = body.get(item_start..item_start + 34) {
+            if candidate.strip_prefix("ob").is_some_and(|suffix| {
+                suffix
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                && body[item_start + 34..].starts_with(suffix)
+            }) && body[item_start + 34..].starts_with(suffix)
             {
                 last = candidate.to_string();
                 pos = item_start + 34 + suffix.len();
@@ -171,17 +201,16 @@ fn strip_github_inline_code(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
+    while let Some(ch) = text[i..].chars().next() {
+        if ch == '`' {
             let run_start = i;
             let mut k = 0;
             while i < bytes.len() && bytes[i] == b'`' {
                 i += 1;
                 k += 1;
             }
-            if i < bytes.len() {
-                let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
-                let search_from = i + ch_len;
+            if let Some(first_after) = text[i..].chars().next() {
+                let search_from = i + first_after.len_utf8();
                 let needle = "`".repeat(k);
                 if let Some(rel) = text[search_from..].find(&needle) {
                     out.push(' ');
@@ -191,7 +220,6 @@ fn strip_github_inline_code(text: &str) -> String {
             }
             out.push_str(&text[run_start..i]);
         } else {
-            let ch = text[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -317,17 +345,17 @@ pub fn rate_limit_resume_ms(
     }
     if !retry_after.is_empty() && retry_after.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(sec) = retry_after.parse::<i64>() {
-            return Some(now + sec * 1000);
+            return Some(now.saturating_add(sec.saturating_mul(1000)));
         }
     }
     if remaining == "0" && !reset.is_empty() && reset.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(sec) = reset.parse::<i64>() {
             let base = date_ms.unwrap_or(now);
-            return Some(now + (sec * 1000 - base).max(0));
+            return Some(now.saturating_add(sec.saturating_mul(1000).saturating_sub(base).max(0)));
         }
     }
     if status == 429 || message.to_lowercase().contains("rate limit") {
-        return Some(now + secondary_rate_limit_wait_ms());
+        return Some(now.saturating_add(secondary_rate_limit_wait_ms()));
     }
     None
 }
@@ -373,6 +401,135 @@ pub fn web_base_url(api_base: &str) -> String {
         return format!("{}://{host}", parsed.scheme());
     }
     api_base.to_string()
+}
+
+/// Normalize and validate a GitHub repository identifier (`<owner>/<repo>`, lowercase).
+pub fn normalize_repo_name(raw: &str) -> Result<String, RpcError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Repository must look like owner/repo",
+        ));
+    };
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner.as_bytes()[0].is_ascii_alphanumeric()
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let repo_ok = !repo.is_empty()
+        && repo.len() <= 100
+        && repo != "."
+        && repo != ".."
+        && !repo.contains('/')
+        && repo.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if !owner_ok || !repo_ok {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Repository must look like owner/repo",
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validate, normalize, and sort GitHub repository-level default rules (`repoRules`).
+pub fn normalize_repo_rules(value: &Value) -> Result<Vec<Value>, RpcError> {
+    let Some(items) = value.as_array() else {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "repoRules must be an array of {repo, mode, replyPolicy}",
+        ));
+    };
+    let configurable: Vec<&str> = channels_contract()["$defs"]["ConfigurableThreadMode"]["enum"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let policies: Vec<&str> = channels_contract()["$defs"]["ReplyPolicy"]["enum"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized: Vec<(String, Value)> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(RpcError::channel(
+                "invalid_update",
+                "Each repository rule must be an object with repo, mode and replyPolicy",
+            ));
+        };
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "repo" | "mode" | "replyPolicy") {
+                return Err(RpcError::channel(
+                    "invalid_update",
+                    format!("Unknown field '{key}' in repository rule"),
+                ));
+            }
+        }
+        let repo_raw = obj
+            .get("repo")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::channel("invalid_update", "Repository rule requires repo"))?;
+        let repo = normalize_repo_name(repo_raw)?;
+        if !seen.insert(repo.clone()) {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Duplicate repository rule for {repo}"),
+            ));
+        }
+        let mode = obj.get("mode").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::channel(
+                "invalid_update",
+                format!("Repository rule for {repo} requires mode"),
+            )
+        })?;
+        if !configurable.contains(&mode) {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Invalid mode '{mode}' for repository {repo}"),
+            ));
+        }
+        let reply_policy = obj
+            .get("replyPolicy")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::channel(
+                    "invalid_update",
+                    format!("Repository rule for {repo} requires replyPolicy"),
+                )
+            })?;
+        if !policies.contains(&reply_policy) {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Invalid replyPolicy '{reply_policy}' for repository {repo}"),
+            ));
+        }
+        normalized.push((
+            repo.clone(),
+            json!({
+                "repo": repo,
+                "mode": mode,
+                "replyPolicy": reply_policy,
+            }),
+        ));
+    }
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(normalized.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Read validated repository rules from a stored GitHub account record for views.
+pub fn account_repo_rules(account: Option<&Value>) -> Vec<Value> {
+    let Some(raw) = account.and_then(|acc| acc.get("repoRules")) else {
+        return Vec::new();
+    };
+    normalize_repo_rules(raw).unwrap_or_default()
 }
 
 fn user_pair(val: Option<&Value>) -> (String, String) {
@@ -474,7 +631,6 @@ pub fn issue_event(issue: &Value, thread_str: &str, identity: &Value) -> Result<
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn comment_event(
     comment: &Value,
     thread_str: &str,
@@ -611,6 +767,10 @@ pub fn apply_github_account_update(payload: &Value) -> Result<Value, RpcError> {
             },
         );
     }
+    if let Some(raw_rules) = update.get("repoRules") {
+        let rules = normalize_repo_rules(raw_rules)?;
+        value.insert("repoRules".into(), Value::Array(rules));
+    }
     if has_cred {
         value.insert("credential".into(), credential.clone());
     }
@@ -631,7 +791,7 @@ pub fn apply_github_account_update(payload: &Value) -> Result<Value, RpcError> {
             .get("intervalS")
             .and_then(Value::as_i64)
             .filter(|&s| s != 0)
-            .map(|s| json!(moment + s * 1000))
+            .map(|s| json!(moment.saturating_add(s.saturating_mul(1000))))
             .unwrap_or(Value::Null);
         poll.insert("nextAtMs".into(), next_at);
         value.insert("poll".into(), Value::Object(poll));
@@ -675,6 +835,29 @@ pub fn apply_github_account_update(payload: &Value) -> Result<Value, RpcError> {
     }
 
     Ok(json!({ "account": Value::Object(value) }))
+}
+
+/// Strongly-typed GitHub thread lookback window (`(floor_ms, start_ms)`).
+pub fn thread_window(record: &Value, frontier: i64, skew: i64) -> (i64, i64) {
+    let decided =
+        py_int_or_zero(record.get("sinceMs")).max(py_int_or_zero(record.get("modeChangedAtMs")));
+    let floor = if decided != 0 {
+        (decided - skew).max(0)
+    } else {
+        0
+    };
+    let start = frontier.max(floor);
+    (floor, start)
+}
+
+/// Strongly-typed GitHub HTTP error status classification for outbox sends.
+pub fn send_error_code(status: u16) -> &'static str {
+    match status {
+        400 | 422 => "invalid_input",
+        403 => "forbidden",
+        404 | 410 => "unsupported_target",
+        _ => "unknown",
+    }
 }
 
 pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
@@ -834,24 +1017,14 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             let record = payload.get("record").unwrap_or(&Value::Null);
             let frontier = py_int_or_zero(payload.get("frontier"));
             let skew = py_int_or_zero(payload.get("skew"));
-            let decided = py_int_or_zero(record.get("sinceMs"))
-                .max(py_int_or_zero(record.get("modeChangedAtMs")));
-            let floor = if decided != 0 {
-                (decided - skew).max(0)
-            } else {
-                0
-            };
-            let start = frontier.max(floor);
+            let (floor, start) = thread_window(record, frontier, skew);
             Ok(json!({ "floor": floor, "start": start }))
         }
         "channels.github.send_error_code" => {
             let status = py_int_or_zero(payload.get("status"));
-            let code = match status {
-                400 | 422 => "invalid_input",
-                403 => "forbidden",
-                404 | 410 => "unsupported_target",
-                _ => "unknown",
-            };
+            let code = u16::try_from(status)
+                .map(send_error_code)
+                .unwrap_or("unknown");
             Ok(json!({ "code": code }))
         }
         _ => Err(RpcError::unknown_op(op)),

@@ -1,4 +1,4 @@
-//! `lib/llm/anthropic_outbound/_sse.py` `AnthropicSSETranslator`: Anthropic
+//! `packages/tofu-core-rs/src/engine` `AnthropicSSETranslator`: Anthropic
 //! Messages events → OpenAI chat chunks.
 
 use std::collections::hash_map::Entry;
@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Map, Value};
 
 use super::errors::{unsupported, Flow};
+use super::framer::{FrameRef, IncrementalFramer};
 use super::py::{self, truthy, IntError};
 use super::usage::convert_anthropic_usage;
 use super::Translated;
@@ -21,9 +22,12 @@ pub(crate) struct AnthropicTranslator {
     block_types: HashMap<i64, String>,
     block_start_identity: HashMap<i64, Value>,
     block_stopped: HashSet<i64>,
+    validated_input_blocks: HashSet<i64>,
     initial_complete_input: HashSet<i64>,
-    input_json: Vec<(i64, String)>,
+    input_json: HashMap<i64, String>,
+    input_json_order: Vec<i64>,
     usage_raw: Map<String, Value>,
+    pub response_id: Option<String>,
     pub model_refusal: Option<Value>,
 }
 
@@ -56,6 +60,187 @@ fn map_stop_reason(stop: &str) -> &str {
     }
 }
 
+/// Verified native Anthropic billing evidence captured in a single streaming pass.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VerifiedAnthropicBilling {
+    model: String,
+    stop_reason: String,
+    usage: Value,
+}
+
+impl VerifiedAnthropicBilling {
+    pub(crate) fn match_usage(&self, expected_model: &str, finish_reason: &str) -> Option<Value> {
+        (self.model == expected_model && map_stop_reason(&self.stop_reason) == finish_reason)
+            .then(|| self.usage.clone())
+    }
+}
+
+/// Incremental Anthropic Messages billing verifier matching [`verified_stream_usage`]
+/// semantics without buffering raw SSE bytes.
+#[derive(Default)]
+pub(crate) struct AnthropicBillingTracker {
+    model: Option<String>,
+    usage: Option<Map<String, Value>>,
+    terminal_reason: Option<String>,
+    terminal_output: bool,
+    stopped: bool,
+    invalid: bool,
+}
+
+impl AnthropicBillingTracker {
+    pub(crate) fn invalidate(&mut self) {
+        self.invalid = true;
+    }
+
+    pub(crate) fn observe_frame_str(&mut self, data: &str) {
+        if self.invalid || self.stopped {
+            self.invalid = true;
+            return;
+        }
+        let Ok(Value::Object(event)) = serde_json::from_str::<Value>(data) else {
+            self.invalid = true;
+            return;
+        };
+        self.observe_event(&event);
+    }
+
+    pub(crate) fn observe_event(&mut self, event: &Map<String, Value>) {
+        if self.invalid || self.stopped {
+            self.invalid = true;
+            return;
+        }
+        if self.observe_event_inner(event).is_none() {
+            self.invalid = true;
+        }
+    }
+
+    fn observe_event_inner(&mut self, event: &Map<String, Value>) -> Option<()> {
+        match event.get("type")?.as_str()? {
+            "message_start" if self.usage.is_none() => {
+                let message = event.get("message")?;
+                if message.get("role")?.as_str()? != "assistant"
+                    || message.get("id")?.as_str()?.is_empty()
+                {
+                    return None;
+                }
+                let model = message.get("model")?.as_str()?;
+                let reported = message.get("usage")?.as_object()?;
+                reported.get("input_tokens")?.as_u64()?;
+                let mut retained = Map::new();
+                update_billing_usage(&mut retained, reported)?;
+                self.model = Some(model.to_owned());
+                self.usage = Some(retained);
+                Some(())
+            }
+            "message_delta" => {
+                let retained = self.usage.as_mut()?;
+                if let Some(reason) = event
+                    .get("delta")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("stop_reason"))
+                    .filter(|v| !v.is_null())
+                {
+                    let reason = reason.as_str()?;
+                    match reason {
+                        "end_turn" | "stop_sequence" | "max_tokens" | "tool_use" => (),
+                        _ => return None,
+                    }
+                    if self
+                        .terminal_reason
+                        .as_ref()
+                        .is_some_and(|seen| seen != reason)
+                    {
+                        return None;
+                    }
+                    self.terminal_reason = Some(reason.to_owned());
+                }
+                if let Some(reported) = event.get("usage") {
+                    let reported = reported.as_object()?;
+                    update_billing_usage(retained, reported)?;
+                    self.terminal_output |=
+                        self.terminal_reason.is_some() && reported.contains_key("output_tokens");
+                }
+                Some(())
+            }
+            "message_stop" if self.terminal_output => {
+                self.stopped = true;
+                Some(())
+            }
+            "content_block_start" | "content_block_delta" | "content_block_stop"
+                if self.usage.is_some() && self.terminal_reason.is_none() =>
+            {
+                Some(())
+            }
+            "ping" => Some(()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn finalize(self) -> Option<VerifiedAnthropicBilling> {
+        if self.invalid || !self.stopped {
+            return None;
+        }
+        Some(VerifiedAnthropicBilling {
+            model: self.model?,
+            stop_reason: self.terminal_reason?,
+            usage: Value::Object(self.usage?),
+        })
+    }
+}
+
+/// Authenticated usage for one completed Messages exchange. The stream
+/// projection accepts some truncated and compatibility responses that cannot
+/// authorize a debit. Keep these counters in Anthropic's native partitions.
+pub(crate) fn verified_stream_usage(
+    body: &[u8],
+    expected_model: &str,
+    finish_reason: &str,
+) -> Option<Value> {
+    let mut framer = IncrementalFramer::new();
+    let mut tracker = AnthropicBillingTracker::default();
+    framer
+        .feed_bytes_each(body, |frame| {
+            match frame {
+                FrameRef::Event(data) => tracker.observe_frame_str(data),
+                FrameRef::Issue => tracker.invalidate(),
+            }
+            Ok(())
+        })
+        .ok()?;
+    let truncated = framer.finish_truncated().ok()?;
+    if truncated {
+        return None;
+    }
+    tracker
+        .finalize()?
+        .match_usage(expected_model, finish_reason)
+}
+
+fn update_billing_usage(
+    retained: &mut Map<String, Value>,
+    reported: &Map<String, Value>,
+) -> Option<()> {
+    for field in [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ] {
+        if let Some(value) = reported.get(field) {
+            let count = value.as_u64()?;
+            if retained
+                .get(field)
+                .and_then(Value::as_u64)
+                .is_some_and(|earlier| count < earlier)
+            {
+                return None;
+            }
+            retained.insert(field.to_owned(), value.clone());
+        }
+    }
+    Some(())
+}
+
 fn model_refusal_details(details: Option<&Value>) -> Value {
     let details = details.and_then(Value::as_object);
     let field = |name: &str, limit: usize, strip: bool| -> Value {
@@ -85,16 +270,30 @@ impl AnthropicTranslator {
     }
 
     fn input_json(&self, index: i64) -> &str {
-        self.input_json
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map_or("", |(_, raw)| raw.as_str())
+        self.input_json.get(&index).map_or("", String::as_str)
     }
 
     fn set_input_json(&mut self, index: i64, raw: String) {
-        match self.input_json.iter_mut().find(|(i, _)| *i == index) {
-            Some(slot) => slot.1 = raw,
-            None => self.input_json.push((index, raw)),
+        match self.input_json.entry(index) {
+            Entry::Occupied(mut slot) => {
+                *slot.get_mut() = raw;
+            }
+            Entry::Vacant(slot) => {
+                self.input_json_order.push(index);
+                slot.insert(raw);
+            }
+        }
+    }
+
+    fn append_input_json(&mut self, index: i64, delta: &str) {
+        match self.input_json.entry(index) {
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().push_str(delta);
+            }
+            Entry::Vacant(slot) => {
+                self.input_json_order.push(index);
+                slot.insert(delta.to_owned());
+            }
         }
     }
 
@@ -109,6 +308,15 @@ impl AnthropicTranslator {
                 let Some(message) = event.get("message").and_then(Value::as_object) else {
                     return Ok(protocol_error("message_start.message must be an object"));
                 };
+                if self.response_id.is_none() {
+                    if let Some(id) = message
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        self.response_id = Some(id.to_owned());
+                    }
+                }
                 let usage = match message.get("usage") {
                     None | Some(Value::Null) => Map::new(),
                     Some(Value::Object(usage)) => usage.clone(),
@@ -143,7 +351,8 @@ impl AnthropicTranslator {
                 if self.block_stopped.contains(&index) {
                     return Ok(Vec::new());
                 }
-                if block_type == "tool_use" || block_type == "server_tool_use" {
+                let is_tool_use = block_type == "tool_use";
+                if is_tool_use || block_type == "server_tool_use" {
                     let raw = self.input_json(index);
                     if !raw.is_empty() {
                         match parse_tool_input(raw)? {
@@ -157,16 +366,27 @@ impl AnthropicTranslator {
                                     "tool input JSON must decode to an object",
                                 ))
                             }
-                            Some(true) => {}
+                            Some(true) => {
+                                self.validated_input_blocks.insert(index);
+                            }
                         }
                     }
                 }
                 self.block_stopped.insert(index);
+                if is_tool_use {
+                    return Ok(vec![Translated::BlockClosed(index as usize)]);
+                }
                 Ok(Vec::new())
             }
             "message_delta" => self.message_delta(event),
             "message_stop" => {
-                for (index, raw) in &self.input_json {
+                for &index in &self.input_json_order {
+                    if self.validated_input_blocks.contains(&index) {
+                        continue;
+                    }
+                    let Some(raw) = self.input_json.get(&index) else {
+                        continue;
+                    };
                     if raw.is_empty() {
                         continue;
                     }
@@ -279,6 +499,17 @@ impl AnthropicTranslator {
                     initial_delta.insert("thinking_signature".into(), json!(signature));
                 }
             }
+            "redacted_thinking" => match block.get("data") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(data)) if !data.is_empty() => {
+                    initial_delta.insert("redacted_thinking".into(), json!(data));
+                }
+                Some(_) => {
+                    return Ok(protocol_error(
+                        "redacted_thinking data must be text or null",
+                    ))
+                }
+            },
             "tool_use" | "server_tool_use" => {
                 let input = match block.get("input") {
                     None | Some(Value::Null) => Map::new(),
@@ -396,11 +627,11 @@ impl AnthropicTranslator {
             "input_json_delta" => Some("partial_json"),
             _ => None,
         };
-        let mut value = String::new();
+        let mut value = "";
         if let Some(field) = field {
             match delta.get(field) {
                 None | Some(Value::Null) => {}
-                Some(Value::String(text)) => value = text.clone(),
+                Some(Value::String(text)) => value = text.as_str(),
                 Some(_) => {
                     return Ok(protocol_error(&format!(
                         "{dtype}.{field} must be text or null"
@@ -408,7 +639,11 @@ impl AnthropicTranslator {
                 }
             }
         }
-        let block_type = self.block_types.get(&index).cloned().unwrap_or_default();
+        let block_type = self
+            .block_types
+            .get(&index)
+            .map(String::as_str)
+            .unwrap_or("");
         let expected: Option<&[&str]> = match dtype {
             "text_delta" => Some(&["text"]),
             "thinking_delta" | "signature_delta" => Some(&["thinking"]),
@@ -417,7 +652,7 @@ impl AnthropicTranslator {
             _ => None,
         };
         if let Some(expected) = expected {
-            if !expected.contains(&block_type.as_str()) {
+            if !expected.contains(&block_type) {
                 return Ok(protocol_error(&format!(
                     "{dtype} is invalid for '{block_type}' block {index}"
                 )));
@@ -428,19 +663,38 @@ impl AnthropicTranslator {
                 "input_json_delta followed an already-complete initial input",
             ));
         }
+        let is_tool_use = block_type == "tool_use";
         match dtype {
-            "text_delta" => Ok(delta_chunk(json!({ "content": value }))),
-            "thinking_delta" => Ok(delta_chunk(json!({ "reasoning_content": value }))),
-            "signature_delta" => Ok(delta_chunk(json!({ "thinking_signature": value }))),
+            "text_delta" => {
+                if value.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Translated::TextDelta(value.to_owned())])
+                }
+            }
+            "thinking_delta" => {
+                if value.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Translated::ThinkingDelta(value.to_owned())])
+                }
+            }
+            "signature_delta" => {
+                if value.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Translated::SignatureDelta(value.to_owned())])
+                }
+            }
             "input_json_delta" => {
-                let raw = format!("{}{value}", self.input_json(index));
-                self.set_input_json(index, raw);
-                if block_type != "tool_use" {
+                self.append_input_json(index, value);
+                if !is_tool_use {
                     return Ok(Vec::new());
                 }
-                Ok(delta_chunk(json!({"tool_calls": [{
-                    "index": index, "function": {"arguments": value},
-                }]})))
+                Ok(vec![Translated::ToolArgDelta {
+                    index: index as usize,
+                    arguments: value.to_owned(),
+                }])
             }
             _ => Ok(Vec::new()),
         }
@@ -509,5 +763,64 @@ impl AnthropicTranslator {
             }
         }
         Ok(vec![Translated::Chunk(Value::Object(chunk))])
+    }
+}
+
+#[cfg(test)]
+mod billing_usage_tests {
+    use super::*;
+
+    const START: &str = concat!(
+        "event: message_start\r\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",",
+        "\"model\":\"wire\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1,",
+        "\"cache_read_input_tokens\":12,\"cache_creation_input_tokens\":10}}}\r\n\r\n",
+    );
+    const DELTA: &str = concat!(
+        ": keepalive\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\n",
+        "data: \"usage\":{\"output_tokens\":15}}\n\n",
+    );
+    const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[test]
+    fn verified_anthropic_usage_keeps_native_partitions_and_cumulative_output() {
+        let body = format!("{START}{DELTA}{STOP}");
+        assert_eq!(
+            verified_stream_usage(body.as_bytes(), "wire", "tool_calls"),
+            Some(json!({
+                "input_tokens": 25, "output_tokens": 15,
+                "cache_read_input_tokens": 12, "cache_creation_input_tokens": 10,
+            }))
+        );
+        assert_eq!(
+            verified_stream_usage(body.as_bytes(), "other", "tool_calls"),
+            None
+        );
+        assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "stop"), None);
+    }
+
+    #[test]
+    fn verified_anthropic_usage_rejects_truncation_conflicts_and_trailing_data() {
+        for body in [
+            format!("{START}{DELTA}"),
+            format!("{START}{DELTA}{}", STOP.trim_end()),
+            format!("{START}{DELTA}{STOP}data: garbage\n\n"),
+            format!("{START}{DELTA}{STOP}{STOP}"),
+            format!("{START}{START}{DELTA}{STOP}"),
+            format!("{START}{}{STOP}", DELTA.replace(":15", ":0")),
+            format!("{START}{}{STOP}", DELTA.replace(":15", ":null")),
+            format!("{START}{}{STOP}", DELTA.replace("\"output_tokens\":15", "")),
+            format!(
+                "{START}{DELTA}{}{STOP}",
+                DELTA.replace("tool_use", "end_turn")
+            ),
+        ] {
+            assert_eq!(
+                verified_stream_usage(body.as_bytes(), "wire", "tool_calls"),
+                None,
+                "{body:?}"
+            );
+        }
     }
 }

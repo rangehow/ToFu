@@ -1,6 +1,6 @@
 //! Model-facing file globs matching ripgrep `--iglob` / `globset` dialect.
 //!
-//! Pure-Rust port of `lib/project_mod/glob_match.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use std::collections::BTreeSet;
 
@@ -341,9 +341,9 @@ fn compile_steps(tokens: &[Token], fold: bool, tables: &mut Vec<[bool; 256]>) ->
                 {
                     let lits = compiled
                         .into_iter()
-                        .map(|mut b| match b.pop().expect("single") {
-                            Step::Literal(v) => v,
-                            _ => unreachable!(),
+                        .filter_map(|mut b| match b.pop() {
+                            Some(Step::Literal(v)) => Some(v),
+                            _ => None,
                         })
                         .collect();
                     steps.push(Step::Literals(lits));
@@ -402,7 +402,7 @@ fn spellings(tokens: &[Token], fold: bool) -> Vec<Vec<u8>> {
                     out
                 })
                 .collect(),
-            _ => unreachable!(),
+            _ => return Vec::new(),
         };
         let mut next = Vec::with_capacity(spelled.len() * options.len());
         for head in &spelled {
@@ -782,10 +782,19 @@ mod tests {
 
     #[test]
     fn glob_rejects_malformed() {
-        assert!(ProjectGlob::compile("", false).is_err());
-        assert!(ProjectGlob::compile("!*.py", false).is_err());
-        assert!(ProjectGlob::compile("*.{ts}", false).is_err());
-        assert!(ProjectGlob::compile("[z-a]", false).is_err());
+        for (pattern, expected_substr) in [
+            ("", "empty"),
+            ("!*.py", "exclude"),
+            ("*.{ts}", "brace"),
+            ("[z-a]", "range"),
+        ] {
+            let err = ProjectGlob::compile(pattern, false)
+                .expect_err(&format!("pattern {pattern:?} must be rejected"));
+            assert!(
+                matches!(err, ProjectError::GlobPattern(ref msg) if msg.to_ascii_lowercase().contains(expected_substr)),
+                "unexpected error for {pattern:?}: {err:?}"
+            );
+        }
     }
 
     #[test]

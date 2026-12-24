@@ -14,10 +14,11 @@ import {
   hasAcceptedWorkUnit, isActiveToolStatus, programChildParentCallId, toolExecutionLlmRound,
   toolRoundAttention,
 } from './tool-execution-groups';
+import { effectiveGatewayToolArgs } from './execution-gateway';
 import { isNativeProgramGateway } from './program-gateway-presentation';
 import { summarizeProgramBatch, type ProgramBatchSummary } from './program-batch-presentation';
 
-import { swarmLaunchFailure } from './swarm-agent-presentation';
+import { swarmLaunchFailure } from './swarm-launch-summary';
 
 type RecordValue = Readonly<Record<string, unknown>>;
 const record = (value: unknown): RecordValue => value !== null
@@ -146,11 +147,13 @@ export interface ProgramBatchSection {
  * flight). Null for every other block. */
 function programCardValue(block: ConversationBlockViewModel, live: boolean): unknown {
   if (block.kind === 'program') return block.round;
-  if (block.kind !== 'tool' || !isNativeProgramGateway({
-    ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
+  if (block.kind !== 'tool') return null;
+  const gatewayArgs = effectiveGatewayToolArgs(block.input, block.round?.toolArgs);
+  if (!isNativeProgramGateway({
+    ...block.round, toolName: block.name, toolArgs: gatewayArgs,
   })) return null;
   const status = block.round?.status ?? block.result?.status;
-  return { ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
+  return { ...block.round, toolName: block.name, toolArgs: gatewayArgs,
     status: live ? status ?? 'pending' : isActiveToolStatus(status) ? undefined : status,
     result: block.result };
 }
@@ -202,12 +205,19 @@ export function selectProgramBatches(turn: ConversationTurnViewModel): ReadonlyA
   return batches;
 }
 
+const roundOutlineCache = new WeakMap<ConversationTurnViewModel, RoundOutlineSection[]>();
+
 /** Linear scan, O(blocks); keeps every member in the authored segment order. */
 export function selectRoundOutline(
   turn: ConversationTurnViewModel,
   blocks: ReadonlyArray<ConversationBlockViewModel> = turn.blocks,
 ): RoundOutlineSection[] {
   if (turn.role !== 'assistant') return [];
+  const cacheable = blocks === turn.blocks;
+  if (cacheable) {
+    const cached = roundOutlineCache.get(turn);
+    if (cached) return cached;
+  }
 
   const live = turn.status === 'running' || turn.status === 'pending';
   const sections: RoundOutlineSection[] = [];
@@ -252,5 +262,6 @@ export function selectRoundOutline(
     // controlled by this disclosure; active, detached and failed tools stay visible.
     section.defaultExpanded = section.state !== 'returned';
   }
+  if (cacheable) roundOutlineCache.set(turn, sections);
   return sections;
 }

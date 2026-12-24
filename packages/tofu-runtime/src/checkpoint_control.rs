@@ -149,6 +149,13 @@ fn parse<'a>(
         || p.goal_handoff
             .as_ref()
             .is_some_and(|query| !query.valid(document_maximum_bytes))
+        || p.parameters.as_ref().is_some_and(|b| {
+            b.header_bytes == 0
+                || b.snapshot_bytes == 0
+                || b.identity_bytes == 0
+                || b.header_bytes > document_maximum_bytes
+                || b.snapshot_bytes > document_maximum_bytes
+        })
         || p.frontier.as_ref().is_some_and(|query| {
             query.owner_user_id == 0
                 || query.task_id.is_empty()
@@ -252,23 +259,16 @@ impl Registry {
                 .ok_or_else(invalid);
         }
         if let Some(b) = p.parameters {
-            if b.snapshot_bytes == 0
-                || b.header_bytes == 0
-                || b.identity_bytes == 0
-                || b.snapshot_bytes > self.document_maximum_bytes
-                || b.header_bytes > self.document_maximum_bytes
-            {
-                return Err(invalid());
-            }
             return b.snapshot_bytes.checked_add(headroom()).ok_or_else(invalid);
         }
+        let capability_id = p.capability_id.ok_or_else(invalid)?;
         let entries = self
             .entries
             .lock()
             .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))?;
         Ok(entries
             .live
-            .get(&p.capability_id.unwrap())
+            .get(&capability_id)
             .map_or(headroom(), |entry| entry.response_bytes))
     }
     pub fn execute<R: CheckpointControlRuntime>(
@@ -313,6 +313,10 @@ impl Registry {
         } else if let Some(query) = p.invoice {
             runtime.checkpoint_invoice(query.owner_user_id, &query.task_id, query.header_bytes)
         } else if let Some(b) = p.parameters {
+            let response_bytes = b
+                .snapshot_bytes
+                .checked_add(headroom())
+                .ok_or_else(invalid)?;
             let next = {
                 let mut entries = self
                     .entries
@@ -371,7 +375,7 @@ impl Registry {
                             next,
                             Arc::new(Entry {
                                 lease: Arc::new(lease),
-                                response_bytes: b.snapshot_bytes + headroom(),
+                                response_bytes,
                                 finish: Mutex::new(None),
                                 group_digest: None,
                             }),
@@ -382,12 +386,13 @@ impl Registry {
                 Err(error) => Err(error),
             }
         } else {
+            let capability_id = id.ok_or_else(invalid)?;
             let lease = {
                 let mut entries = self
                     .entries
                     .lock()
                     .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))?;
-                let entry = entries.live.get(&id.unwrap()).cloned();
+                let entry = entries.live.get(&capability_id).cloned();
                 if let Some(digest) = entry.as_ref().and_then(|entry| entry.group_digest.as_ref()) {
                     entries.groups.remove(digest.as_ref());
                 }
@@ -397,10 +402,13 @@ impl Registry {
                 None => Err(Error::Ineligible),
                 Some(entry) => match operation {
                     "load" => entry.lease.load(),
-                    "begin" => entry.lease.begin(p.round.unwrap()).map(|_| None),
+                    "begin" => entry
+                        .lease
+                        .begin(p.round.ok_or_else(invalid)?)
+                        .map(|_| None),
                     "complete" | "pending" => {
-                        let state =
-                            serde_json::from_str(p.state.unwrap().get()).map_err(|_| invalid())?;
+                        let raw_state = p.state.ok_or_else(invalid)?;
+                        let state = serde_json::from_str(raw_state.get()).map_err(|_| invalid())?;
                         if operation == "pending" {
                             entry.lease.pending(&state).map(|_| None)
                         } else {
@@ -411,13 +419,13 @@ impl Registry {
                     "release" => entry.lease.release().map(|_| None),
                     "finish" => {
                         use crate::task::TaskStatus;
-                        let status = match p.status.as_deref().unwrap() {
-                            "done" => TaskStatus::Done,
-                            "error" => TaskStatus::Error,
-                            "aborted" => TaskStatus::Aborted,
+                        let status = match p.status.as_deref() {
+                            Some("done") => TaskStatus::Done,
+                            Some("error") => TaskStatus::Error,
+                            Some("aborted") => TaskStatus::Aborted,
                             _ => return Err(invalid()),
                         };
-                        let candidate = (status, p.suspended.unwrap());
+                        let candidate = (status, p.suspended.ok_or_else(invalid)?);
                         let mut frozen = entry
                             .finish
                             .lock()
@@ -436,7 +444,7 @@ impl Registry {
                                 io::Error::other("checkpoint capability registry poisoned")
                             })?
                             .live
-                            .remove(&id.unwrap());
+                            .remove(&capability_id);
                         Ok(None)
                     }
                     _ => return Err(invalid()),
@@ -457,8 +465,14 @@ mod tests {
 
     #[test]
     fn preflight_consumes_authority_capacity_without_allocating_capabilities() {
-        assert!(Registry::new(0).is_err());
-        assert!(Registry::new(usize::MAX).is_err());
+        assert_eq!(
+            Registry::new(0).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            Registry::new(usize::MAX).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
         for maximum in [1024usize, 8 << 20] {
             let registry = Registry::new(maximum).unwrap();
             let mut request = json!({"format":"tofu.native-checkpoint-control/v1", "parameters":{
@@ -471,10 +485,53 @@ mod tests {
                 maximum + headroom()
             );
             request["parameters"]["snapshot_bytes"] = json!(maximum + 1);
-            assert!(registry
-                .response_bound("create", &serde_json::to_vec(&request).unwrap())
-                .is_err());
+            assert_eq!(
+                registry
+                    .response_bound("create", &serde_json::to_vec(&request).unwrap())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
             assert_eq!(registry.live_capabilities().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn parse_rejects_zero_and_oversize_binding_bounds_for_execute_path() {
+        let maximum = 4096usize;
+        let base = json!({
+            "format": "tofu.native-checkpoint-control/v1",
+            "parameters": {
+                "owner_user_id": 7,
+                "task_id": "task",
+                "epoch": "epoch",
+                "binding": "binding",
+                "token": "token",
+                "header_bytes": 1024,
+                "snapshot_bytes": 1024,
+                "identity_bytes": 1024
+            }
+        });
+        assert!(parse("create", &serde_json::to_vec(&base).unwrap(), maximum).is_ok());
+
+        for (field, bad_value) in [
+            ("header_bytes", 0usize),
+            ("snapshot_bytes", 0usize),
+            ("identity_bytes", 0usize),
+            ("header_bytes", maximum + 1),
+            ("snapshot_bytes", maximum + 1),
+            ("snapshot_bytes", usize::MAX),
+        ] {
+            let mut mutated = base.clone();
+            mutated["parameters"][field] = json!(bad_value);
+            let err = parse("create", &serde_json::to_vec(&mutated).unwrap(), maximum)
+                .err()
+                .expect("expected parse rejection");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "field={field} val={bad_value}"
+            );
         }
     }
 }

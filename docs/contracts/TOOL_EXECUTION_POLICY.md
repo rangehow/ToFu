@@ -23,9 +23,9 @@ URL reachable through search-result listings, browser navigation and
 which is how an evaluation arm retrieved hidden tests from a public
 repository mirror while the answer hosts themselves were refused.
 
-**Decision.** One matching rule, owned by `lib/search/url_blocklist.py` and exported
-to the standalone package as `tofu_search/generated_url_blocklist.py` by
-`scripts/gen_packaged_search_runtime.py`:
+**Decision.** One matching rule, owned by `packages/tofu-search/rust/` and exported
+to the standalone package as `tofu_search/generated_url_blocklist` by
+`scripts/`:
 
 * ``example.com`` — host rule: exact host and subdomains, any port.
 * ``example.com/private`` — URL-prefix rule: the path must start with this
@@ -72,11 +72,11 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
 * Settings and `update_search_settings` write the same operator list without
   stripping `www`, ports, path case, or single-label hosts. Unblock removes
   only the same rule scope (case and ignored scheme do not distinguish it).
-  The optimizer's separate fetch-quality list retains its own normalization.
+  The separate fetch-quality skip list retains its own normalization.
   A Settings Save of the whole Search tab preserves every saved `search`
   member its body omits: updating only `gateway` (an older client, or a
   partial save) must not silently delete `skip_domains`, its schema or the
-  optimizer-owned `fetch_skip_domains`. An omitted schema-1 list keeps its
+  fetch-quality `fetch_skip_domains` list. An omitted schema-1 list keeps its
   exact raw entries and missing schema, so its historical seeded fetch-quality
   defaults never become operator bans merely because an unrelated setting was
   saved; only an explicitly present list performs the documented schema-2
@@ -126,27 +126,33 @@ which would silently change what existing ``github.com/*/name`` entries mean.
 
 **Bans versus fetch-quality skips (2026-11-08).** *Problem:* the same list
 also carried fetch-quality skips — the nine JS/social hosts whose pages yield
-no extractable text, seeded into every saved list as defaults, and the Daily
-Optimizer's junk-domain blocks. Once the list became a ban on every surface,
+no extractable text, seeded into every saved list as defaults, and automatic
+junk-domain blocks. Once the list became a ban on every surface,
 those skips silently refused ordinary `run_command` and browser access to
 YouTube, X, TikTok and similar hosts, with a refusal claiming the operator
 chose it. *Decision:* the two intents are separate lists with separate
 enforcement. `search.skip_domains` holds operator bans only (Settings UI,
 `update_search_settings`, evaluation configs) and is empty by default.
 Fetch-quality skips are tofu-search's built-in `fetch.utils.NO_TEXT_DOMAINS`
-plus `search.fetch_skip_domains`, written only by the optimizer's
-`block_search_domain` action: the fetch gate refuses them (`reason:
+plus `search.fetch_skip_domains`: the fetch gate refuses them (`reason:
 fetch_skip`, after the reader tier and connected auth sources) and one-hop
 deepening skips them, but search listings, the browser tools and
 `run_command` still reach them. A `skip_domains` list saved before the split
 (no `skip_domains_schema`) is read without the nine seeded hosts; the next
-write stores schema 2 (`lib/search/saved_domain_lists.py`), so entries added
+write stores schema 2 (`packages/tofu-search/rust/`), so entries added
 afterwards are honoured as written. *Alternatives rejected:* dropping the nine
 hosts on every read would make a deliberate operator ban of them impossible;
-keeping the optimizer on the ban list would reproduce the same refusal for
-every domain it auto-blocks; telling a transfer from a mere mention in shell
+keeping skips on the ban list would reproduce the same refusal for
+every skipped domain; telling a transfer from a mere mention in shell
 text cannot be done reliably, so the hook refuses matching literal lowercase
 HTTP(S) URL tokens and is limited to the operator-ban list.
+
+The native public page reader snapshots the saved fetch-quality rules once per
+`web_fetch` call, including batches, and checks every target before making its
+HTTP request. A refusal on a redirect reports that the read encountered the
+rule after the first HTTP request. The rule is scoped to this reader. Explicit downloads, configured
+provider APIs, and approved named HTTP services use their own existing
+admission.
 
 For server-side anonymous fetches, every HTTP redirect target is checked by the
 same request adapter *before* shared route admission and network delivery.
@@ -159,13 +165,13 @@ retry, proxy or configuration policy. **Problem:** checking only the requested
 URL allowed an apparently permitted redirector to deliver a banned source.
 **Alternative rejected:** checking only the final response prevents publication
 but still contacts the forbidden target. Loopback and host tests:
-`packages/tofu-search/tests/test_fetch_redirect_bans.py` and
-`tests/tasks_pkg/test_fetch_redirect_policy.py`. Reader and search-vertical
+packages/tofu-search/packages/tofu-server/tests and
+the owning crate's test suite. Reader and search-vertical
 API requests through `tofu_search.http_client` apply the same matcher before
 creating the request and on every redirect hop; the browser scrape provider
 checks its requested URL before opening a tab and the final tab URL before
-extraction (`packages/tofu-search/tests/test_http_client_ban.py`,
-`tests/browser/test_browser_scrape_provider.py`).
+extraction (packages/tofu-search/packages/tofu-server/tests,
+the owning crate's test suite).
 
 ### Browser bridge containment for operator bans
 
@@ -213,8 +219,13 @@ operator policy is nonempty. A guard returning false, or raising, is a
 The host `page_preview` kind supplies its existing preview guard, so a pinned
 passive local document remains the only allowed preview under a ban while
 URL/active previews are refused. `pdf_render` remains the self-contained,
-network-aborting built-in. A guard is a code-level host declaration, not a new
-user permission; the pool cannot prove arbitrary handler code follows it.
+network-aborting built-in. In the Rust artifact route the browser owner prints
+through a private DevTools pipe in disposable Linux network and PID namespaces.
+Chromium keeps its own sandbox enabled and disables script execution before
+receiving the document. Startup failure refuses printing, and cancellation or
+the print deadline retires the browser tree and private profile. A guard is a
+code-level host declaration, not a new user permission; the pool cannot prove
+arbitrary handler code follows it.
 
 `search.skip_domains` is deployment-wide, not per-owner. The host mirrors it
 into the package-wide configuration when Settings reloads; the `SearchConfig`
@@ -245,8 +256,8 @@ relying on `page.route` or final-content filtering without proof that all
 browser traffic and state are covered. This rule concerns the pool's built-in
 fetch/search operations, not arbitrary registered host handlers, whose own
 browser owners must enforce their policy. Executable loopback Chromium and
-cleanup specifications: `packages/tofu-search/tests/test_playwright_blocklist_boundary.py`
-and `tests/search/test_playwright_pool_owner_policy.py`.
+cleanup specifications: packages/tofu-search/packages/tofu-server/tests
+and the owning crate's test suite.
 
 Enforcement and current limits by surface:
 
@@ -255,7 +266,7 @@ Enforcement and current limits by surface:
 | `fetch_url`, search page fetches, one-hop deepening | `tofu_search.fetch.core` before the cache, reader and auth tiers, and `fetch.utils._should_fetch` (`reason: skip_domain`) |
 | `web_search` listings (title/snippet/fetched excerpts) | `CandidateAccumulator.add_batch` refuses the row, so its URL and text never reach the model |
 | Browser navigation, fetch, file export, and network-affecting commands | Pre-tool URL checks plus conservative refusal at the browser queue owner while operator bans exist; no selective per-hop browser enforcement yet |
-| `run_command` (curl/wget/urlopen/git clone) | pre-tool hook in `lib/tasks_pkg/tool_hooks.py` scans literal lowercase absolute `http(s)` URL tokens in command text. This is **not** a per-request network sandbox: dynamic URLs, uppercase schemes, redirects and other forms can bypass the scan. |
+| `run_command` (curl/wget/urlopen/git clone) | pre-tool hook in `packages/tofu-tasks/` scans literal lowercase absolute `http(s)` URL tokens in command text. This is **not** a per-request network sandbox: dynamic URLs, uppercase schemes, redirects and other forms can bypass the scan. |
 
 A refusal for a matched URL names the entry and tells the model not to retry
 that URL by another transport; it is not a request for user approval. A
@@ -283,31 +294,31 @@ and require every consumer to learn both; blocking whole hosts would break
 legitimate cloning/downloads on shared hosts; a content filter on fetched
 pages would leak the URL and snippet before filtering and cost a page read.
 
-**Verification.** Package tests `packages/tofu-search/tests/test_url_blocklist.py`
+**Verification.** Package tests packages/tofu-search/packages/tofu-server/tests
 (grammar, boundary and precedence, run against the generated copy) and
-`test_url_blocklist_surfaces.py` and `test_reader_handlers.py` (bans versus
-fetch-quality skips), `tests/tasks_pkg/test_url_blocklist_hook.py` (shell and
-browser refusals), `tests/tasks_pkg/test_prehook_safety_fail_closed.py`
+`test_url_blocklist_surfaces` and `test_reader_handlers` (bans versus
+fetch-quality skips), the owning crate's test suite (shell and
+browser refusals), the owning crate's test suite
 (fault injection into the live matcher and a registered fail-closed entry;
 streaming, serial and command-queue effects; unreadable settings, cancellation,
 no error-text leakage, owner isolation, ordinary optional-hook tolerance, and a
 fail-open runner mutation that must make the new specification red),
-`tests/search/test_saved_domain_lists.py` (schema-1 read,
-import-time lists and the shell hook), `tests/search/test_search_settings.py`
-(entry normalisation), `tests/optimizer/test_optimizer.py` (the optimizer
-writes fetch-quality skips only), `tests/evaluations/test_tb_source_guard.py`
+the owning crate's test suite (schema-1 read,
+import-time lists and the shell hook), the owning crate's test suite
+(entry normalisation), the owning crate's test suite (the fetch-quality
+skip list stays out of operator bans), the owning crate's test suite
 (the evaluation projection refuses exactly the URLs the other arms refuse),
-`packages/tofu-search/tests/test_url_blocklist_canonical.py` (original,
+packages/tofu-search/packages/tofu-server/tests (original,
 Requests-prepared and WHATWG URL forms, ambiguous-path refusals, scoped
 configurations and a controlled transport),
-`packages/tofu-search/tests/test_url_blocklist_trailing_slash.py` and
-`tests/search/test_operator_ban_trailing_slash.py` (explicit separator scope,
+packages/tofu-search/packages/tofu-server/tests and
+the owning crate's test suite (explicit separator scope,
 redirects, actual scratch settings persistence and socket-prohibited fetch),
-`tests/search/test_operator_ban_roundtrip.py` (scratch Settings API and tool
-round-trip), `tests/tasks_pkg/test_operator_ban_real_tool.py` (actual search
+the owning crate's test suite (scratch Settings API and tool
+round-trip), the owning crate's test suite (actual search
 and fetch handlers, including relative redirects), and the
 in-container canary in
-`evaluations/terminal_bench/source_guard.py::guard_check_program`.
+evaluations/terminal_bench/::guard_check_program (retired to git history).
 
 ### Fetch cache provenance and owner isolation
 
@@ -370,10 +381,10 @@ call policy and the deployment policy currently visible in this process.
 As with pooled browser policy above, a settings update in a different process
 is not visible until this process reloads; in-flight sends cannot be undone.
 Verification includes real guarded fake transports in
-`packages/tofu-search/tests/test_fetch_cache_provenance.py`,
-`packages/tofu-search/tests/test_fetch_cache_transport_integrity.py` and synthetic
+packages/tofu-search/packages/tofu-server/tests,
+packages/tofu-search/packages/tofu-server/tests and synthetic
 owner/device/credential cases at the MCP and search entrypoints in
-`tests/search/test_fetch_owner_scope*.py`.
+`packages/tofu-search/rust/tests/`.
 
 Content-filter output is a different, non-HTTP cache boundary: its old key
 hashed the input but did not establish the current principal, model authority,
@@ -403,7 +414,7 @@ sum of their durations, and one pending human answer or approval held back
 every unrelated call of the round.
 
 **Decision:** `execute_tool_pipeline` admits a round without blocking (parse,
-authority and reusable-result checks), then `tool_dispatch/_execution.py`
+authority and reusable-result checks), then `tool_dispatch/_execution`
 starts every admitted call at once on the shared demand executor; its
 idle-reuse hint never caps concurrency. Approval, the post-approval Stop check,
 human-wait argument injection and pre-hooks run on the call's own worker, so a
@@ -412,7 +423,7 @@ checked there too, after those decisions, so a completed read never bypasses
 the current occurrence's admission. One invocation-local lock keeps settlement
 exactly-once while refusals settle from workers. Order survives
 only where concurrent starts would silently change what sequential calls meant
-and keeping it is cheap (`tool_dispatch/_ordering.py`):
+and keeping it is cheap (`tool_dispatch/_ordering`):
 
 - mutations of the same resolved file (`write_file`, `edit_file`,
   `apply_diff(s)`, compared after canonical rebinding and
@@ -484,7 +495,7 @@ duplicate is refused), and `_qualified_call_predecessors` adds only
 earlier-pointing waits, so ordering stays acyclic and Stop still releases a
 waiting call. This is an explicit safety/rollback selector, not a tuning knob:
 it does not cap normal overlap and it does not change the default policy.
-`tests/tools/test_parallel_dispatch_overlap.py` pins the serial rollback,
+the owning crate's test suite pins the serial rollback,
 the read-only qualification, invalid-selector refusal, per-call failure
 reporting and identical final state between the two modes.
 
@@ -496,9 +507,9 @@ still name the newest live command, not a chosen one.
 
 Measurement (`/tmp` harness through the real pipeline, executor replaced by a
 0.5 s sleep, median of three rounds): 4 writes 2.005 s → 0.506 s, 8 writes
-4.009 s → 0.514 s. `tests/tools/test_parallel_dispatch_overlap.py` pins overlap,
+4.009 s → 0.514 s. the owning crate's test suite pins overlap,
 same-target order, waits, approvals, Stop, replay order, working directories
-and the max-not-sum round time; `tests/tasks_pkg/test_run_command_background_handoff.py`
+and the max-not-sum round time; the owning crate's test suite
 pins concurrent foreground commands.
 
 ### Per-command slots on every execution path
@@ -512,14 +523,14 @@ interrupted the newest command. A stalled command beside a finished sibling
 therefore failed the whole worker task, and a chatty newest command could be
 interrupted in place of the silent one.
 
-**Decision:** `lib/project_mod/foreground_command_slots.py` owns the per-task
+**Decision:** `packages/tofu-project/` owns the per-task
 foreground-command registry. Both `run_command` runners always run against a
 `CommandTaskView` (the conversation `DetachableCommandTask` extends it with
 handoff), so every path publishes each command's PID into the registry, keeps
 the mirror on the newest live command, hides an interrupt addressed to a live
 sibling and voids it only once that pid no longer runs. Each command keeps its
 own output clock. The stall watchdog (`reap_stuck_running_tasks`, judging with
-`lib/tasks_pkg/liveness.py`) interrupts the live command whose own output has
+`packages/tofu-tasks/`) interrupts the live command whose own output has
 been silent longest past `TOFU_STUCK_TASK_MAX_SILENT_SECS`, while the dispatch
 heartbeat is stale; a sibling's output no longer hides it, and siblings keep
 running. Only an interrupt that a live command leaves unconsumed past its
@@ -541,14 +552,14 @@ from the end of that wait (`liveness.silence_origin`).
 command's own pid (a live sibling still disappears when the newest command
 exits first); keeping the task-level silence gate for the interrupt (a chatty
 sibling hides a stalled command until it exits, and the newest command is
-interrupted instead); a second registry inside `run_command.py` beside the
+interrupted instead); a second registry inside `run_command` beside the
 proxy's (two owners of one mirror); wrapping only `run_with_steer_handoff`'s
 unattended branch (misses the other direct runner callers).
-Specs: section 7 of `tests/tasks_pkg/test_run_command_interrupt.py` (real
+Specs: section 7 of the owning crate's test suite (real
 subprocesses on an unattended worker task: interrupt one, watchdog after a
 sibling exits, watchdog beside a chatty sibling, Stop, background beside a
 foreground command) and the stdin case in
-`tests/tasks_pkg/test_run_command_background_handoff.py`; the interrupt,
+the owning crate's test suite; the interrupt,
 watchdog and stdin specs fail on the previous code.
 
 ### Task counters written by concurrent calls
@@ -559,8 +570,8 @@ install budget admitted a fourth install, two identical `search_tools` calls
 both counted as the first, two searches dropped each other's disclosed
 schemas, and MCP search telemetry under-counted. **Decision:** each owner
 makes its update one step under a module-level leaf lock
-(`handlers/skills.py`, `handlers/tool_gateway.py` `_note_search_query`,
-`tools/disclosure_state.py`, `context_telemetry.record_mcp_search`), matching
+(`handlers/skills`, `handlers/tool_gateway` `_note_search_query`,
+`tools/disclosure_state`, `context_telemetry.record_mcp_search`), matching
 the existing task-local locks for execution budgets, receipts and media bytes.
 **Alternatives rejected:** serializing those tools in `_ordering` (loses their
 overlap for a microsecond update); a per-task lock dictionary on the task (state
@@ -584,7 +595,7 @@ is never held across normalization, execution or settlement. Child row
 allocation also announces those rows, so the lock is taken before the task's
 event-lane locks and never while holding one; that keeps one sibling's rows
 and events adjacent in both streams. Program parent rows and their adoption
-evidence use a per-task leaf lock in `orchestrator/_programmatic.py`. Call
+evidence use a per-task leaf lock in `orchestrator/_programmatic`. Call
 order survives through `_ordering`: the top-level pipeline (and native
 `prepare_response`, through `publish_prepared_response_siblings`) publishes
 the response's gateway occurrences in provider order (`GatewaySiblingOrder`)
@@ -640,7 +651,7 @@ read gateway call native admission refused without that refusal in Python
 would hold a later sibling's ordered child until Stop or the native deadline.
 Siblings settle concurrently, so the program authoring-failure latch counts
 failures in settlement order. Specs:
-`tests/tasks_pkg/test_gateway_sibling_concurrency.py` runs real JavaScript
+the owning crate's test suite runs real JavaScript
 programs through the real handler and pipeline: sibling programs meet on a
 barrier (a task-wide lock anywhere on the path breaks it), a duplicate receipt
 key executes once while other keys overlap, an ordered child of a later
@@ -655,7 +666,7 @@ never holds back a later write.
 ## Native application rounds (owner decision 2026-10-28)
 
 **Problem:** the native application path kept the serial lane the Python
-dispatch removed. The Rust scheduler (`packages/tofu-runtime/src/tool_scheduler.rs`)
+dispatch removed. The Rust scheduler (`packages/tofu-core-rs/src/engine/`)
 started only explicitly qualified reads on their own workers and ran every
 write, `run_command` and `todo_write` one at a time on its dispatcher thread,
 and `NativeGateway.execute` serialized the same callbacks again behind one
@@ -702,12 +713,12 @@ Measurement (`/tmp` harness through a built archive, stdio host, gateway
 default Auto approval and the canonical pipeline; handler replaced by a 0.5 s
 sleep; median of three rounds): 4 writes to different files 2.018 s → 0.502 s,
 8 writes 4.052 s → 0.507 s (peak overlap 1 → N); 4 and 8 writes to one file
-stay ordered (2.017 s and 4.046 s, peak 1). Specs: Rust `tests/tool_scheduler.rs`
-and `tests/agent_stdio.rs` (`concurrent_*`, waiting-successor Stop and deadline),
-`tests/agent_core/test_native_process.py` (settlement ACK),
-`tests/tasks_pkg/test_native_gateway_concurrent.py` (including unordered
+stay ordered (2.017 s and 4.046 s, peak 1). Specs: Rust the owning crate's test suite
+and the owning crate's test suite (`concurrent_*`, waiting-successor Stop and deadline),
+the owning crate's test suite (settlement ACK),
+the owning crate's test suite (including unordered
 commands) and the installed
-`tests/tasks_pkg/test_native_parallel_writes_installed.py` (N slow writes take
+the owning crate's test suite (N slow writes take
 about one write; writes to one file keep call order).
 
 ## Native application approval composition
@@ -776,7 +787,7 @@ application tests across disposable storage authorities.
 The orchestrator may register a task-scoped, natural-language approval policy
 through `set_approval_delegate`; a call that would reach the human
 write-approval gate is then judged first by a bounded, tool-less adjudicator
-child invocation against that policy (`lib/tasks_pkg/approval_delegate.py`).
+child invocation against that policy (`packages/tofu-tasks/`).
 The adjudicator is a third receipt authority (`agent_adjudicator`, beside
 `human` and `auto_write_mode`): an approve binds a single-use receipt to the
 exact call, a deny settles the call rejected with the reason returned to the
@@ -802,7 +813,7 @@ already-authorized child invocation tools retain their separate assembly path.
 
 Problem: reading compatibility `tools` schema arrays as settings failed before provider entry.
 Decision: use the shared flag normalizer, preserving declarations and dotted policy. Rejected alternative: dropping valid caller tools.
-Verify `test_tool_gateway_contract_assembly.py`: protocol translation, exact contracts and programmatic on/auto/off.
+Verify `test_tool_gateway_contract_assembly`: protocol translation, exact contracts and programmatic on/auto/off.
 
 **Problem:** silent filtering can remove tools required by a long experiment,
 or ignore a misspelled denial while the model continues spending. **Decision:**
@@ -829,13 +840,13 @@ consumers (Paper, Timer) audit on executor exit instead of handler presentation.
 Alternatives rejected: rewriting exception text cannot correct cached or
 persisted state; retrying automatically could duplicate an uncertain write.
 Each subsequent call still passes normal authority and recovery admission.
-Verify `tests/tasks_pkg/test_tool_outcome_finality.py` for legacy/V2 delivery,
+Verify the owning crate's test suite for legacy/V2 delivery,
 late exceptions, unknown writes, timeout attribution and successful read retry.
 
 **Exact failure text.** Problem: the common error projection re-escaped multiline
 diagnostics and already-formatted partial results inside JSON, consuming context
 again. Its observation reconstruction also omitted retained error items.
-Decision: `result_projection_text.py` owns the existing gateway's Unicode-length
+Decision: `result_projection_text` owns the existing gateway's Unicode-length
 text framing. The declared error policy may place `summary` after a compact JSON
 metadata line when the complete representation is smaller in UTF-8. Error codes,
 retryability, next actions, items, retention references and cursors remain in
@@ -850,7 +861,7 @@ dropping the error wrapper loses the admitted execution verdict. Verify
 **Completed speculative occurrences.** Problem: excluding a failed fetch from
 reusable cache discarded an already completed read, so formal dispatch issued
 the same request again, including after a server wait hint. Decision:
-`tool_dispatch/_prefetch.py` carries the domain source result in the existing
+`tool_dispatch/_prefetch` carries the domain source result in the existing
 bounded task cache under a separate occurrence key. It binds the physical task
 and announced row, principal, conversation/Turn/attempt/world, call ID, arguments,
 caller, user question, execution configuration and tool contract before IO.
@@ -900,7 +911,7 @@ Alternatives rejected: admitting failures to argument-addressed cache masks
 later recovery and conflates distinct calls; formatting a final failure before
 executor entry loses its admitted operation evidence; a second unbounded result
 registry would add retention and synchronization owners. Verify
-`test_prefetch_occurrence_handoff.py`, streaming/source-binding, call-ID repair,
+`test_prefetch_occurrence_handoff`, streaming/source-binding, call-ID repair,
 cache-generation, outcome/cancellation and installed native execution neighbors.
 The controlled root-loop fixture delivers a failed read to the next model round
 before a distinct successful retry. A local 503 with `Retry-After: 3600` now uses
@@ -922,7 +933,7 @@ partial failures. The executor's existing resource
 policy owns worker reuse and demand; the handler adds no independent count gate.
 Alternatives rejected: clipping prefetched records discards already obtained
 source evidence; adding a schema limit would restrict the advertised capability.
-Verify `test_fetch_batch_completeness.py`. The
+Verify `test_fetch_batch_completeness`. The
 controlled 13-URL fixture now makes 13 requests and retains 13 source records,
 instead of silently issuing ten. Both legacy and V2 runs reached 13 active source
 entries on the fixture host through the existing executor. This measures admitted
@@ -942,7 +953,7 @@ Alternatives rejected: preserving only the status still permits contradictory
 body text; joining an uncooperative handler removes the finite pool deadline;
 discarding its runtime context loses cancellation and cleanup ownership.
 Verify handler-entry, display-preparation and late-return races in
-`tests/tasks_pkg/test_tool_outcome_finality.py`.
+the owning crate's test suite.
 The fence lives on the active tool context, with no new worker or global
 registry. The process-local closed marker is stripped by the common storage
 projection while effect evidence stays intact. A CPython 3.12.13 allocation
@@ -966,7 +977,7 @@ repeating the handler may duplicate effects; interpreting a missing result as
 tool absence sends the model toward the wrong repair; treating all missing
 results as safely retryable invents execution authority. Recovery borrows the
 current invocation's Future/result maps and adds no pool, retained registry or
-durable metadata. Verify `tests/tasks_pkg/test_tool_result_collection.py` for
+durable metadata. Verify the owning crate's test suite for
 original success/failure, sibling ordering, search evidence and recovery policy.
 
 
@@ -1000,7 +1011,7 @@ membership facts in the refusal. **Alternatives:** unioning declarations into
 the execution allowlist revives revoked grants; admitting arbitrary `mcp__`
 names bypasses exact membership; rotating frozen wire breaks prefix stability.
 Verify assembly → refusal → recovery in
-`tests/mcp_protocol/test_mcp_declaration_lifecycle.py`.
+the owning crate's test suite.
 
 **Declaration slot encoding.** Problem: the frozen wire lives in conversation
 settings, and every catalog page, list, get and Turn settlement reads the whole
@@ -1020,7 +1031,7 @@ rejected: a separate body record outlives conversation purge on both backends
 (the lifecycle-free records already rejected for this authority); an engine
 catalog projection index needs a native format change and backfill; dropping or
 reselecting the wire breaks prefix stability. Verify
-`tests/storage/test_mcp_declarations.py` on SQLite and native lanes.
+the owning crate's test suite on SQLite and native lanes.
 
 Retries of side-effecting tools require an idempotency contract. The generic
 LLM retry loop must not replay a completed write, webhook, browser action, or
@@ -1064,7 +1075,7 @@ Ordered child codes live in `items[0].failureCodes` and participate in that
 fingerprint, so a newly observed failure cause starts a new recovery attempt.
 Missing, malformed or incomplete cause identity fails open instead of proving
 an unchanged failure; the outer error and child recovery advice still apply.
-Verify `test_gateway_failure_recovery.py` with root/native progress,
+Verify `test_gateway_failure_recovery` with root/native progress,
 delivery-budget and mixed-result neighbors.
 
 Call IDs are correlation tokens, never conversation- or process-global
@@ -1099,7 +1110,7 @@ ambiguity fails closed.
 
 **Provider occurrence preservation (2026-10-21).** Problem: the response-signature guard collapsed equal tool inputs at different positions, so two append writes became one action, native prepared siblings lost their recovery identity, and client-side stream termination discarded terminal usage. Decision: every response position remains an independent occurrence through Python/native stream assembly, final parsing, execution and durable receipts. Equal names, arguments, caller metadata or provider IDs cannot establish retransmission. Only a repeat recognized within the same stable stream slot may suppress repeated transport bytes; ambiguous IDs are reminted by the common dispatch owner. Python, native providers and gateway children share this rule. Existing argument/authority checks, declared response byte/position limits, task execution budgets, cancellation and stream-completion classification continue to apply. An interrupted response cannot become complete merely because its arguments parse. Alternatives rejected: bypassing collapse only in the native gateway leaves other paths lossy; increasing the signature threshold still changes valid actions; synthesizing duplicate results invents effects and recovery evidence.
 
-Migration: `TOFU_TOOL_CALL_FLOOD_HARD_CAP` is retired and ignored; remove it from deployment configuration. The native v1 `identical_tool_limit` field and constructor argument remain accepted with their historical validation range (2..4096, default 32), but no longer admit or reject response occurrences. Generated compatibility constants and the explicit legacy `FloodGuard` library helper remain for source compatibility; live provider parsers never invoke it. Historical `ProviderToolCallFloodError`/`ToolFlood` envelopes retain their request-scoped classification and automation fence. New responses emit neither `_flood_collapsed` nor `_flood_salvage`. Verify `test_tool_call_flood_admission.py`, `test_streaming_and_prefetch.py`, Responses translation, native `tool_policy`/`tool_assembly`/HTTP tests, and actual native file-recovery tests against both stores.
+Migration: `TOFU_TOOL_CALL_FLOOD_HARD_CAP` is retired and ignored; remove it from deployment configuration. The native v1 `identical_tool_limit` field and constructor argument remain accepted with their historical validation range (2..4096, default 32), but no longer admit or reject response occurrences. Generated compatibility constants and the explicit legacy `FloodGuard` library helper remain for source compatibility; live provider parsers never invoke it. Historical `ProviderToolCallFloodError`/`ToolFlood` envelopes retain their request-scoped classification and automation fence. New responses emit neither `_flood_collapsed` nor `_flood_salvage`. Verify `test_tool_call_flood_admission`, `test_streaming_and_prefetch`, Responses translation, native `tool_policy`/`tool_assembly`/HTTP tests, and actual native file-recovery tests against both stores.
 
 Native program parents receive a task-unique canonical ID while retaining the
 provider token as diagnostics; outputs and children bind only to one active
@@ -1114,7 +1125,7 @@ omits an internal `execute_calls` or `execute_program` child only when an
 accepted adapter container of the same attempt/task/LLM round lists it. The
 child must carry result evidence, its `toolCallId` must match the listed
 `call_id`, and a listed `resultId` must match `toolResultEvidence.resultId`.
-`gateway_result_children` (`lib/tools/gateway_result_projection.py`) reads the
+`gateway_result_children` (`packages/tofu-core-rs/src/tools_catalog/`) reads the
 container's canonical JSON and model-only length-framed result; an untruncated
 artifact `summary` can also prove coverage. Unknown scopes, unproven receipts
 and independent model calls are not suppressed. A missing parent result is
@@ -1133,8 +1144,8 @@ already misprojected sequence; the next request rebuilds from authoritative
 Turns without changing their data. Alternatives rejected: filtering by tool
 name, position or argument equality erases independent actions; ignoring a
 Responses mismatch accepts stale native state and does not repair other wires.
-Specs: `tests/tasks_pkg/test_delegated_receipt_replay.py` and
-`tests/model_routing/test_model_replay_stability.py`.
+Specs: the owning crate's test suite and
+the owning crate's test suite.
 
 The gateway remains protocol-only in durable activity. Its terminal payload is
 decoded from sparse canonical `toolContent`: validation failures project as
@@ -1145,7 +1156,7 @@ typed V2 code, message, and next action. The wrapper is not rendered twice.
 
 `project_dispatch.scope.admit_tool` is the single admission of a dispatch task in
 every executor: pipeline batch admission, the serial executor
-(`executor/_execute.py`) and streaming prefetch
+(`executor/_execute`) and streaming prefetch
 (`StreamingToolAccumulator._execute_one`). The batch validates the grant once and
 hands that `DispatchAdmission` to its calls' executors, whose gates decide from
 it; each call's tool intent then validates live before the handler
@@ -1204,7 +1215,7 @@ resumed grants keep failing, and the Worker's own ceiling grows); denying
 boundary in [PROJECT_COORDINATION.md](../PROJECT_COORDINATION.md)); exempting
 artifact calls from the ledger (unaccounted calls on a second path).
 
-Specification: `tests/project_mod/test_project_dispatch_executor_admission.py`
+Specification: the owning crate's test suite
 (each mode with the catalog removed: ungranted name, custom environment,
 removed carrier, Stop, prefetch; a Worker's swarm child running an ordinary and
 an artifact tool; child admission with and without `spawn_agents` and under an
@@ -1219,10 +1230,10 @@ PATH is its search boundary. Missing tools fail visibly rather than triggering
 installation. Built-in commands execute the platform shell from `lib.compat`,
 not the shell named in the launcher's ambient SHELL variable. Native pipelines
 remain supported; approval, authenticated-download and workspace guards remain.
-`lib/tools/process_environment.py` owns mapping validation, installed CLI discovery,
+`packages/tofu-core-rs/src/tools_catalog/` owns mapping validation, installed CLI discovery,
 persistent cache defaults and resolution against the final child PATH.
-`lib/mcp/stdio_environment.py` assembles the configured MCP mapping before
-launcher readiness checks; `lib/project_mod/run_command.py` keeps command
+`packages/tofu-mcp/` assembles the configured MCP mapping before
+launcher readiness checks; `packages/tofu-project/` keeps command
 credential admission and workspace Python selection. No caller mutates the
 server environment or evaluates login-shell startup files.
 
@@ -1271,11 +1282,11 @@ Alternatives rejected: persisting values or a reversible encryption of them (a
 second secret store beside the vault); names alone (a rotated or deleted entry
 leaves the old value unredacted); a digest of the value (offline-guessable for
 low-entropy secrets); delivering records without evidence unredacted.
-Verification: `tests/project_mod/test_run_command_credential_redaction.py`.
+Verification: the owning crate's test suite.
 
 **Known credentials are redacted at write time.**
 
-`lib/tool_results/credential_redaction.py` replaces every *known* credential value with
+packages/tofu-core-rs/src/tools_catalog replaces every *known* credential value with
 `[redacted credential: <label>]` before Tofu persists or re-shows it. The known
 set is exact: every credential-vault entry value (label: its environment
 variable, e.g. `GITHUB_TOKEN`) and every provider key in `server_config.json`
@@ -1285,7 +1296,7 @@ key of that owner (label `model-routing <credential_id>`; enabled or not; the
 `api_key` of a `tofu.credential-secret/v1` envelope or a raw `api_key` secret).
 Those keys exist only as sealed per-owner secrets (e.g. the sankuai AppIds added
 in Settings), so they are read through the model-routing owner's own decrypting
-read, `lib/model_routing/known_secrets.owner_credential_keys(boundary)`; nothing
+read, `lib/(boundary)`; nothing
 else decrypts them for redaction. The owner is always explicit: the task owner
 (`task_user_id`) at settlement, the client's bound owner in `storage.v2`, and
 the payload's own `owner_user_id`/`user_id` in the multi-owner SQL `storage.v1`
@@ -1345,7 +1356,7 @@ string scan, not source checks, lock acquisition, freezing or wire encoding.
 Alternatives rejected: cross-call memoization (stale source/authority verdicts)
 and mutable-container memoization (no immutability proof). The small local
 SQLite discriminator, previous-behavior red result and limits are retained in
-[`client-presend-small.md`](../evidence/storage-local-xfs/client-presend-small.md#nonempty-source-discriminator-and-one-call-local-improvement).
+`client-presend-small.md`.
 Measured on 16 MB of output (2026-11-18, fingerprint matcher): 10/60/600 known
 values took 147/130/135 ms without a hit and 175-196 ms with one; the shortest
 legal value (8 characters, `b` = 4) costs about 830 ms. For comparison, one
@@ -1411,11 +1422,10 @@ transport would make recovery refuse or diverge from what the provider was
 billed for. Also not covered: live progress streamed before storage, and
 model-routing header-only credentials (`extra_headers` values carry no key
 label to tell a token from an ordinary header value).
-Verification: `tests/credentials_vault/test_known_credential_redaction.py`,
-`tests/credentials_vault/test_model_routing_credential_redaction.py`.
+Verification: the owning crate's test suite.
 
 **Children Tofu starts never inherit the running server's storage handles.**
-`inherited_child_environment()` in `lib/tools/process_environment.py` is the
+`inherited_child_environment()` in `packages/tofu-core-rs/src/tools_catalog/` is the
 one place a child's environment starts from the server's own. It withholds
 `_SERVER_PRIVATE_STORAGE_ENV`: `TOFU_STORAGE_CONNECTION_FILE`,
 `TOFU_STORAGE_TOKEN`, `TOFU_STORAGE_PARENT_PID`, `TOFU_STORAGE_SERVICE_ID`,
@@ -1437,7 +1447,7 @@ credentials: the names `_SENSITIVE_ENV_SUFFIX_RE` matches (`*_TOKEN`,
 Each caller adds what its child needs: vault-selected credentials, a configured
 MCP server's `env` (vault references included), tool paths. Storage
 configuration stays inherited: backend selection, `TOFUDB_BIN`, fastpath, RPC
-budgets and `PORT` let `debug/inspect_conversation.py` follow the configured
+budgets and `PORT` let `tofu inspect-conversation` follow the configured
 backend to the application's loopback API or the read-only SQLite fastpath.
 
 Problem: with the connection file inherited, any script importing `lib.storage`
@@ -1449,8 +1459,8 @@ job, a Project Brain checker or a skill sandbox could reach live storage, and a
 scheduled command or checker received the ambient credentials a command is
 denied.
 
-Decision: one builder, enforced by `tests/meta/test_child_environment_builder.py`.
-The guard fails when application code under `lib/` or `routes/` builds a child
+Decision: one builder, enforced by the owning crate's test suite.
+The guard fails when application code under `lib/` or `packages/tofu-front-rs/host/src/routes/` builds a child
 environment from `os.environ` itself, or spawns Tofu-started work
 (`work_process_argv`) without an environment. Its declared sites state why they
 read `os.environ` directly:
@@ -1461,7 +1471,7 @@ read `os.environ` directly:
 - Git target resolution starts no process.
 
 The handle set mirrors the instance transport keys the manager excludes from its
-configuration identity (`_TRANSPORT_KEYS` in `serverctl_pkg/native_storage_host.py`),
+configuration identity (`_TRANSPORT_KEYS` in `packages/tofu-manager/`),
 and a spec fails when one is missing. Without the handles, a script's
 `StorageSupervisor()` selects a managed child, which contends for the exclusive
 project lease instead of attaching. Ambient credentials no longer reach MCP
@@ -1474,18 +1484,18 @@ Alternatives rejected:
 - an allowlisted environment: it drops ordinary configuration children rely on
   (proxies, locale, toolchain and cache paths);
 - removing the handles from the servers' own environment: they read them to
-  attach (`lib/server/server_assembly.py`), and the storage authority child needs
-  them (`lib/storage_authority_sql/native_launch.py`);
+  attach (packages/tofu-server/src), and the storage authority child needs
+  them (`packages/tofu-sql-authority/`);
 - per-script `env -u` unsets: they depend on every caller remembering them;
 - dropping every `TOFU_STORAGE_*`/`TOFUDB_*` name: it breaks backend-following
   diagnostics and engine checks;
-- the pytest scrub in `tests/conftest.py`: it covers only pytest.
+- the test scrub in the owning crate's test suite: it covers only the test suite.
 
-Verification: `tests/tools/test_spawned_children_storage_environment.py` (a real
+Verification: the owning crate's test suite (a real
 child through each Tofu-started path),
 `test_command_child_drops_live_storage_handles_but_keeps_storage_configuration`
 and `test_child_environment_withholds_every_storage_transport_key` in
-`tests/tools/test_process_environment.py`, and the guard.
+the owning crate's test suite, and the guard.
 
 The command dispatcher passes the containing authorized root explicitly.
 The nearest complete `.venv` from cwd up to that root wins; a leading literal
@@ -1496,14 +1506,14 @@ launch-time refusal. A server activation marker or an ancestor outside the
 root cannot select Python. Restricted environment symlinks are checked before
 availability handling and remain refused.
 
-Problem: eager dependency preparation turned missing Python into failure of all commands, preventing diagnosis and repair. Decision: an unavailable source venv is represented in the private task tree without changing the source; fail-closed Python launchers live in reconstructible tool cache and disappear from selection after the task venv is repaired. An existing task environment wins over a broken source. Bridge creation errors roll back only the newly created task venv under the workspace lease, so retries do not accept partial bridges. Alternatives: silently selecting server Python breaks isolation; refusing every shell command prevents recovery; reinstalling source packages mutates shared state and hides the original fault. Recovery verification: `tests/project_mod/test_workspace_python_recovery.py`. Incomplete-venv environment assembly (100 warm local calls): median 3.73 ms, p95 4.40 ms; ten cached launchers, zero child processes or per-call files. Healthy environment selection does not scan PATH or allocate these launchers. CLI directories include uv's configured bin, `~/.local/bin`, Cargo's bin and an explicit npm prefix. Installer-created bins work in the same command and later calls. Commands and MCP reuse the existing `TOFU_MCP_CACHE_DIR` root (default `data/mcp-cache`); explicit package-manager settings win. That root's `XDG_CACHE_HOME` never moves Playwright's browser registry: the child keeps the registry its environment resolved before the redirect ([tools domain map](../modules/tools_execution.md), "Children launch browsers from the installed Playwright registry"). Only MCP launchers add the supply cutoff and pin uv to the server's Python minor ([tools domain map](../modules/tools_execution.md), "MCP launcher interpreter pin"); command children keep uv's own interpreter selection. Restricted commands use workspace-local install/cache paths. Installed tool environments are user-controlled durable artifacts, never cleared as reconnect cleanup.
+Problem: eager dependency preparation turned missing Python into failure of all commands, preventing diagnosis and repair. Decision: an unavailable source venv is represented in the private task tree without changing the source; fail-closed Python launchers live in reconstructible tool cache and disappear from selection after the task venv is repaired. An existing task environment wins over a broken source. Bridge creation errors roll back only the newly created task venv under the workspace lease, so retries do not accept partial bridges. Alternatives: silently selecting server Python breaks isolation; refusing every shell command prevents recovery; reinstalling source packages mutates shared state and hides the original fault. Recovery verification: the owning crate's test suite. Incomplete-venv environment assembly (100 warm local calls): median 3.73 ms, p95 4.40 ms; ten cached launchers, zero child processes or per-call files. Healthy environment selection does not scan PATH or allocate these launchers. CLI directories include uv's configured bin, `~/.local/bin`, Cargo's bin and an explicit npm prefix. Installer-created bins work in the same command and later calls. Commands and MCP reuse the existing `TOFU_MCP_CACHE_DIR` root (default `data/mcp-cache`); explicit package-manager settings win. That root's `XDG_CACHE_HOME` never moves Playwright's browser registry: the child keeps the registry its environment resolved before the redirect ([tools domain map](../modules/tools_execution.md), "Children launch browsers from the installed Playwright registry"). Only MCP launchers add the supply cutoff and pin uv to the server's Python minor ([tools domain map](../modules/tools_execution.md), "MCP launcher interpreter pin"); command children keep uv's own interpreter selection. Restricted commands use workspace-local install/cache paths. Installed tool environments are user-controlled durable artifacts, never cleared as reconnect cleanup.
 
 Use `command -v TOOL` before reinstalling. For Python project dependencies,
 create `.venv` once at the root; use `uv tool install PACKAGE` for persistent,
 isolated CLI environments. Ordinary pipelines retain native shell semantics.
 `export` lasts for one invocation; configuration and persistent installations
 are the cross-call mechanism. The read-only diagnostic is
-`python3 scripts/check_tool_environment.py --cwd PROJECT --project-root PROJECT
+the retained tool-environment check (see `packages/tofu-core-rs/src/tools_catalog/`)
 --launcher TOOL`; add `--kind mcp --mcp-config SERVER_JSON` for one configured
 MCP server. Reports contain only path selection and executable resolution.
 
@@ -1512,7 +1522,7 @@ false missing-tool reports and repeated installs. Decision: one validated child
 mapping with explicit precedence and persistent discovery. Alternatives:
 sourcing shell rc files introduces arbitrary startup side effects; reinstalling
 on lookup failure hides PATH errors; disabling pip isolation risks the runtime.
-Focused verification: `tests/tools/test_process_environment.py` plus command and MCP suites.
+Focused verification: the owning crate's test suite plus command and MCP suites.
 
 Environment assembly measurement (100 warm local calls): median 0.36 ms,
 p95 0.40 ms, zero new files or processes without an installer. Persistent
@@ -1535,12 +1545,12 @@ launchers from their own base. Decision: `_get_cmd_env` and
 `build_stdio_environment` call `process_environment.bind_runtime_base`, which
 sets `TOFU_DATA_DIR` to the launching process's `<runtime base>/data` unless the
 mapping (an operator's MCP `env`) already names one. Landing verification keeps
-its allowlisted environment and `tests/conftest.py` pins its own data root.
+its allowlisted environment and the owning crate's test suite pins its own data root.
 Alternatives rejected: dropping the `XDG_DATA_HOME` redirect (it is what lets
 `uv` run on a read-only home); deriving a worktree's base from its Git common
 directory (it misses non-worktree children and adds Git parsing to the stdlib
 path policy); a caller-side fallback in the policy readers. Verification:
-`tests/tools/test_hope_queue_policy.py::test_tofu_child_in_a_dataless_worktree_reads_the_launchers_router_policy`.
+`tests/::test_tofu_child_in_a_dataless_worktree_reads_the_launchers_router_policy`.
 
 **Project toolchains are declared, not sourced.** `_get_cmd_env` applies the
 project's `tofu.toolchains.json` after `apply_tool_paths` and after a managed
@@ -1553,7 +1563,7 @@ with a notice on exit 127, and a malformed registry refuses the command with
 the fix. No package is installed at environment-build time. A declaration wins
 over the task's default `UV_CACHE_DIR`/`PIP_CACHE_DIR`/cache root, so a
 project that explicitly needs a persistent package or tool cache keeps it.
-Owner and contract: `lib/project_mod/toolchains.py`,
+Owner and contract: `packages/tofu-project/`,
 [PROJECT_TOOLCHAINS.md](../PROJECT_TOOLCHAINS.md); task cache policy:
 [RESOURCE_CONTROL.md](../RESOURCE_CONTROL.md), "Worker command scratch and
 package caches".
@@ -1564,7 +1574,7 @@ and discard hold on `background_commands.task_has_running_commands`, and the
 next pass after the last child exits reclaims the checkout and scratch. The
 parent's exit is not proof that the child stopped, and sibling commands share
 the task scratch. Verify
-`tests/storage/test_task_command_background_lifecycle.py`.
+the owning crate's test suite.
 
 ## Write and project boundaries
 
@@ -1672,8 +1682,8 @@ Redaction preserves a producer envelope only while its complete source remains
 that same valid envelope with the same status. Independent raw sources never
 inherit a view's envelope authority. Typed error code, retryability and recovery
 advice survive budgeting without repeating the error inside generic items.
-Verify `tests/tasks_pkg/test_tool_outcome_finality.py` and
-`tests/tools/test_canonical_tool_result_pipeline.py`.
+Verify the owning crate's test suite and
+the owning crate's test suite.
 
 Settlement splits the record once. Complete text remains text; complete structured success uses its compact JSON value; partial/error results retain only actionable non-empty fields. Constant recovery plumbing (`observation: "new"`, `historicalRecovery: false`, the single-valued `kind: "source"`) stays server-side and is re-inflated from class defaults when the sparse projection is read back; so are source-recovery arguments that would merely restate the still-adjacent tool call — only genuinely narrowed replay queries (`read_files` slices) project `recovery.arguments`, and the constant `cursor: "0"` never projects at all. The bounded `v1` sidecar carries evidence outside provider messages. Artifact-policy tools expose at most 8,000 tokens and store recoverable overflow in the owner-scoped content-addressed repository. Source-policy tools may use the otherwise-idle 24,000-token round allowance and never copy overflow into that repository; the aggregate sibling ceiling stays 24,000 tokens.
 
@@ -1758,16 +1768,14 @@ and a malformed external bound declares nothing. Alternatives rejected:
 raising the 300 s ceiling for MCP tools, which bounds nothing; hope reading
 Tofu's deadline from a new environment value, a second knob; trusting any
 external maximum as a whole-call bound, which would cut those login flows
-from 300 s to 170 s. Specs: `tests/tasks_pkg/test_tool_parallel_deadlines.py`,
-`tests/tools/test_tool_declared_timeout.py`,
-`tests/mcp_protocol/test_mcp_call_health.py`.
+from 300 s to 170 s. Specs: the owning crate's test suite.
 An expired occurrence requests its own runtime cancellation immediately and
 closes result publication; longer siblings continue and retained receipts
 stay unchanged. The collector sets that per-call cancellation and runs the
 call's registered resource callbacks on their own thread (on the collector only
 if the host refuses the thread), so a noncooperative callback cannot hold
 sibling collection or the round's return
-(`tests/tools/test_tool_pool_cancellation.py`). Worker waits and poll waits
+(the owning crate's test suite). Worker waits and poll waits
 observe the same per-call cancellation through their existing interruption
 loops and unsubscribe their notifications. This abandons only the wait: no Worker, swarm agent or
 background command is restarted or cancelled by its timeout.
@@ -1775,8 +1783,7 @@ Alternatives rejected: reducing the advertised wait would break the one-long-
 wait contract; another fixed per-tool deadline can again drift from its schema;
 one enlarged batch deadline prolongs unrelated hung tools; a human-wait
 exemption removes finite timeout and reaper safeguards. Verification:
-`tests/tasks_pkg/test_tool_parallel_deadlines.py`,
-`tests/tools/test_tool_declared_timeout.py` and the Coordinator worker suites.
+the owning crate's test suite and the Coordinator worker suites.
 `poll`'s reaper-safe wait of up to 1500 s remains below the stuck-task silence
 threshold (`reaper_safe_wait_s`, normally 300 s of margin), and returns on
 completion, waiting input or its cap ([cost decision](../LLM_COST_OPTIMIZATION.md#long-waits-and-the-conversation-tail-ttl)).
@@ -1791,7 +1798,7 @@ reported as unavailable rather than replaced by stale snapshots. Cancellation
 and pending input end the wait without stopping commands. Alternatives
 rejected: shortening the cap increases model calls while useful work runs;
 waiting serially preserves the ordering defect. The controlled-clock regression
-in `tests/tasks_pkg/test_poll_command_batch.py` changes a completed sibling's
+in the owning crate's test suite changes a completed sibling's
 delay from the requested 1500 s to 0 s, and observes a sibling finishing during
 the wait within the existing one-second slice. These are wait semantics, not
 a claim that the underlying command itself runs faster.
@@ -1835,7 +1842,7 @@ failed Turn error; stall recovery and swarm continuation consume this evidence
 as specified in `TURN_SETTLEMENT.md` rather than interpreting refusal prose.
 
 
-Decision: command progress timing uses the task execution clock: the spawn callback maps the effective timeout budget into that clock's epoch anchor; progress captures `execTimingAtMs`, `execElapsedMs` and optional `deadlineRemainingMs` before observation. These are samples, not a continuously updated stopwatch. The UI formats the latest backend sample and never advances it with its own clock. Missing samples keep ordinary running status without fabricated time. This reuses existing progress frames/coalescing and adds no polling request, thread or queue; existing event byte budgets include the extra numeric fields. Problem: browser/wall-clock jumps changed command countdown and elapsed time. Alternative rejected: correcting a client stopwatch still estimates unobserved execution and creates a second timing authority. Backend sampling keeps the actual spawn boundary, effective timeout and observer delay distinguishable. Local measurement (`benchmarks/execution_clock.py`, Python 3.12.13, 100,000 samples × five): sampling/update median 921.4 ns; all three compact numeric fields add 79 bytes to a compact progress-event JSON envelope. This is producer overhead, not a bound on model/subprocess time. The command's 1 Hz browser ticker and DOM scan are removed; watcher scheduling countdowns retain their existing owner.
+Decision: command progress timing uses the task execution clock: the spawn callback maps the effective timeout budget into that clock's epoch anchor; progress captures `execTimingAtMs`, `execElapsedMs` and optional `deadlineRemainingMs` before observation. These are samples, not a continuously updated stopwatch. The UI formats the latest backend sample and never advances it with its own clock. Missing samples keep ordinary running status without fabricated time. This reuses existing progress frames/coalescing and adds no polling request, thread or queue; existing event byte budgets include the extra numeric fields. Problem: browser/wall-clock jumps changed command countdown and elapsed time. Alternative rejected: correcting a client stopwatch still estimates unobserved execution and creates a second timing authority. Backend sampling keeps the actual spawn boundary, effective timeout and observer delay distinguishable. Local measurement (benchmarks/ (retired to git history), Python 3.12.13, 100,000 samples × five): sampling/update median 921.4 ns; all three compact numeric fields add 79 bytes to a compact progress-event JSON envelope. This is producer overhead, not a bound on model/subprocess time. The command's 1 Hz browser ticker and DOM scan are removed; watcher scheduling countdowns retain their existing owner.
 
 ## Errors that need the user
 
@@ -1850,18 +1857,18 @@ different arguments, ran between other tools and were not shell commands.
 
 Decision: the task engine honors the error's own contract.
 
-- `lib/tools/user_action.py` is the only reader of the declaration. It reads a
+- `packages/tofu-core-rs/src/tools_catalog/` is the only reader of the declaration. It reads a
   failed MCP result's `structuredContent`: `user_action_required: true`, or a
   `model_action` that asks the user (`ask_user_then_request_login`,
   `ask_user_to_approve_then_retry`). These come from the adapter's vocabulary
-  (`packages/tofu-mtsso-auth`, "错误形状"), and a parity spec keeps the two in
+  (packages/tofu-mtsso-auth, "错误形状"), and a parity spec keeps the two in
   step. Text, error codes and successful results never declare one; a status
   probe that reports `login_required` succeeds.
 - The requirement covers every call that needs the same authority: all tools of
   that MCP server, called directly or through `call_mcp_read_tool` /
   `call_mcp_write_tool`, because they share its session and identity. A
   built-in tool's requirement covers that tool.
-- `lib/tasks_pkg/user_action_guard.py` applies it for the rest of the Turn.
+- `packages/tofu-tasks/` applies it for the rest of the Turn.
   Settlement records the first requirement per scope. The model receives that
   first error unchanged, so a model that asks the user ends its Turn normally.
 - Worker-side admission keeps every later call in the scope from its tool,
@@ -1870,14 +1877,14 @@ Decision: the task engine honors the error's own contract.
   names the requirement.
 - At the end of a round that held a call back, the root loop stops the Turn as
   the user-action guard. `_abort_reason` is `awaiting_user_action`, a Tofu guard
-  in `lib/turn_verdict.ABORT_CAUSES`: the Turn settles `failed/generation_error`
+  in `packages/tofu-core-rs/`: the Turn settles `failed/generation_error`
   and never reads as a person's Stop (`TURN_SETTLEMENT.md`, "Abort causes").
 - The need surfaces once, as the Turn's error: kind `tool_call_rejected`, not
   retryable, with detail and hint naming the tool, the error code and the
   required action, and a `userAction` extension `{scope, tool, errorCode,
   requiredAction, modelAction, message}`. A person sees it on the Turn. A
   Coordinator's `poll` of the Worker returns it as `error.userAction`
-  (`lib/conversations/coordinator_workers._settled_failure`).
+  (`packages/tofu-turn-lifecycle/`).
 - New user input lifts the requirement. A new Turn starts without it, because
   it is runtime state of the live Turn and never persisted; a person's steer
   clears it at the steer-drain boundary.
@@ -1906,13 +1913,13 @@ Alternatives rejected:
 - Matching codes such as `SSO_LOGIN_NOT_APPROVED` in the engine. That is a
   second vocabulary that drifts from the producer's contract.
 
-Verification: `tests/tasks_pkg/test_user_action_guard.py` runs the incident
+Verification: the owning crate's test suite runs the incident
 shape through the real root loop, dispatch pipeline, MCP handler and bridge.
 It also covers per-document, configuration and retryable errors, retries,
 another server, the progressive wrapper and a steer. Further specs:
-`tests/tools/test_user_action_contract.py` (declaration, scope, adapter
-parity), `tests/turn_lifecycle/test_abort_cause_table.py` and
-`tests/project_mod/test_coordinator_workers.py::test_poll_hands_the_coordinator_a_worker_awaiting_user_action_as_a_typed_result`.
+the owning crate's test suite (declaration, scope, adapter
+parity), the owning crate's test suite and
+`tests/::test_poll_hands_the_coordinator_a_worker_awaiting_user_action_as_a_typed_result`.
 
 ## Repeated rejected calls: tool design or model fallback
 
@@ -1927,7 +1934,7 @@ contract defect from a model ignoring a correction it was already given.
 Decision — detection belongs at the dispatch seam, adjudication at the
 existing periodic evidence owner:
 
-- **Dispatch seam (implemented).** `lib/tool_input_repair` already owns every
+- **Dispatch seam (implemented).** lib/tool_input_repair already owns every
   pre-execution refusal and the model-facing text it returns; it is the only
   layer that sees the `(tool, refusal code, arguments)` triple at the moment
   of refusal. `record_contract_rejection` counts that triple per
@@ -1938,15 +1945,6 @@ existing periodic evidence owner:
   digest and a `diagnosis`: `model_ignored_correction` when the contract
   named a correction the model ignored, `contract_gap` when it named none
   (there was nothing the model could have done differently).
-- **Periodic adjudication (not implemented; consumer exists).**
-  `lib/optimizer/analyzer/_audit.py` already clusters `tool_error` audit
-  events by fingerprint into `recurring_issues`, and the Daily Optimizer is
-  the existing periodic reviewer. Extending that projection with
-  `tool_rejection_repeated` is the natural home for “is the tool’s design
-  wrong?”. It is deliberately not wired yet: its prompt/action whitelist is
-  budgeted, its proposals are suggest-only for tools, and the event stream
-  must first show which patterns actually recur before changing what the
-  optimizer reads.
 - **Fault patrol is not the executor.** The Router Watchdog monitors
   infrastructure faults at Turn granularity (`docs/ROUTER.md` R7): failed
   Turns, dispatch recovery, outbox/channel health, storage fences, quota
@@ -1972,7 +1970,7 @@ from legitimate activity by construction:
   receipts) are results, not refusals, and never enter this count;
 - **interleaving does not hide it** because the count is per identity, not per
   consecutive round. The whole-round digest in
-  `lib/tasks_pkg/orchestrator/_tool_loop_breaker.py` still owns the stricter
+  `packages/tofu-tasks/` still owns the stricter
   “identical rounds” case, and the model-visible repeat sentence is constant
   so that digest keeps matching after the first repeat.
 
@@ -2009,19 +2007,15 @@ Alternatives rejected:
   before validation; a refusal that survives repair is a semantic decision
   the harness must not guess.
 
-Verification (implemented part): `tests/tools/test_tool_rejection_repeat.py`
+Verification (implemented part): the owning crate's test suite
 covers the named repeat, byte-stable text across occurrences, different
 arguments and reordered keys, the single diagnosis event and its two
 `diagnosis` values, and a successful call that carries nothing. Neighboring
-suites: `tests/tools/test_tool_input_repair.py`, `tests/tool_input_repair/`,
-`tests/tools/test_tool_hallucination.py`,
-`tests/tools/test_tool_loop_breaker.py`. The periodic adjudication has no
-verification because it is not implemented; it would need optimizer evidence
-and its own spec.
+suites: the owning crate's test suite.
 
 ## Unified result surfaces and format policy
 
-**Problem:** canonical capture, model delivery and frontend metadata existed, but debugging required separate source searches. Reports were often JSON strings containing escaped newlines; a field mismatch in async completion cards could hide the report while the model received it. **Decision:** `contracts/tool_result_surfaces_v1.json` owns result source precedence, model/frontend format policy, notification report tags, and bounded audit limits. `scripts/gen_tool_result_surfaces.py` derives the Python and TypeScript policy; `npm run check:tool-result-surfaces` gates drift. Unknown built-in, custom and MCP tools retain their producer output by default. `lib/tools/result_surfaces.py` exposes `inspect_tool_round`, `inspect_swarm_notification`, and `inspect_result_document` over existing Turn projections. No parallel result log, result table, transport, or replay owner is introduced. Frontend source resolution uses the same generated contract and honors explicit empty/null results; secondary `results` metadata never becomes proof of model delivery. The observer reports renderer inputs, not mounted HTML or proof of provider consumption. Repeated call IDs retain their Turn indices; unread history, missing evidence, deferred previews and diagnostic truncation remain explicit. Artifact reads use existing owner-scoped continuation APIs.
+**Problem:** canonical capture, model delivery and frontend metadata existed, but debugging required separate source searches. Reports were often JSON strings containing escaped newlines; a field mismatch in async completion cards could hide the report while the model received it. **Decision:** `contracts/tool_result_surfaces_v1.json` owns result source precedence, model/frontend format policy, notification report tags, and bounded audit limits. `scripts/` derives the Python and TypeScript policy; `npm run check:tool-result-surfaces` gates drift. Unknown built-in, custom and MCP tools retain their producer output by default. `packages/tofu-core-rs/src/tools_catalog/` exposes `inspect_tool_round`, `inspect_swarm_notification`, and `inspect_result_document` over existing Turn projections. No parallel result log, result table, transport, or replay owner is introduced. Frontend source resolution uses the same generated contract and honors explicit empty/null results; secondary `results` metadata never becomes proof of model delivery. The observer reports renderer inputs, not mounted HTML or proof of provider consumption. Repeated call IDs retain their Turn indices; unread history, missing evidence, deferred previews and diagnostic truncation remain explicit. Artifact reads use existing owner-scoped continuation APIs.
 
 `get_agent_result` and only recognized agent-report portions of `poll` use an
 opt-in text view before ordinary budgeting. All identities, outer and agent
@@ -2049,7 +2043,7 @@ never scanned as independent poll sections; native poll headers still delimit
 one-line report receipts. Canonical retention and output-budget authority stay
 unchanged. Alternatives rejected: float/Decimal normalization changes evidence;
 dropping ambiguous fields hides source defects; formatting arbitrary nested lines
-can erase error structure. Verify `tests/tools/test_agent_report_fidelity.py`,
+can erase error structure. Verify the owning crate's test suite,
 including canonical retention and the sealed OpenAI, Anthropic and Responses
 request bodies. These are offline request-shape checks, not provider execution.
 
@@ -2068,9 +2062,7 @@ of truth. Audit findings are advisory: many or empty JSON fields require review,
 not automatic deletion. Reports embedded in JSON and leaked internal envelopes
 are independently identified. The inspector runs only on demand, scans bounded
 JSON and caps records and previews. No model call, timer or background worker is
-added. Tests: `tests/tools/test_result_surfaces.py`,
-`tests/diagnostics/test_inspect_conversation_api.py`, and
-`tests/visual/test_visual_tool_result_surfaces.py`.
+added. Tests: the owning crate's test suite.
 
 ### Local MCP file paths
 
@@ -2092,7 +2084,7 @@ Alternatives rejected: guessing path fields or following file existence changes 
 
 ## Search observation quality
 
-**Search observation decision:** Problem—wrong-topic snippets, circuit-open engines and missing article tables could look like successful research. Decision—`tofu-search` 0.11 separates fetch admission/ranking from observation quality, enforces explicit site scopes before any fetch, retains at most three uncertain snippet candidates in diagnostics, and reports failed/unavailable engines even with nonempty results. The full bounded uncertain set enters the existing result artifact, preserving follow-up recovery without flooding the preview or creating another store. Received DOM tables and omitted copy identifiers supplement article extraction. `lib/search/search_extract_contract.py::EXTRACTION_SCHEMA` owns the helper response: findings require exact inspected-source quotes, deterministic source offsets, and separate unresolved requests. The bounded single helper pass retains original source; invalid/ungrounded output returns raw evidence through the existing fail-soft handler. Full received text and exact quotes prove neither page/website completeness nor semantic entailment. Alternatives rejected: zero-overlap hard rejection loses aliases/languages; treating fetch success as relevance invents verification; another adjudicator model increases cost without recovering lost source. Package/host tests exercise degraded engines, scope violations, late facts, missing fields, false citations and raw-source fallback.
+**Search observation decision:** Problem—wrong-topic snippets, circuit-open engines and missing article tables could look like successful research. Decision—`tofu-search` 0.11 separates fetch admission/ranking from observation quality, enforces explicit site scopes before any fetch, retains at most three uncertain snippet candidates in diagnostics, and reports failed/unavailable engines even with nonempty results. The full bounded uncertain set enters the existing result artifact, preserving follow-up recovery without flooding the preview or creating another store. Received DOM tables and omitted copy identifiers supplement article extraction. `packages/tofu-search/rust/::EXTRACTION_SCHEMA` owns the helper response: findings require exact inspected-source quotes, deterministic source offsets, and separate unresolved requests. The bounded single helper pass retains original source; invalid/ungrounded output returns raw evidence through the existing fail-soft handler. Full received text and exact quotes prove neither page/website completeness nor semantic entailment. Alternatives rejected: zero-overlap hard rejection loses aliases/languages; treating fetch success as relevance invents verification; another adjudicator model increases cost without recovering lost source. Package/host tests exercise degraded engines, scope violations, late facts, missing fields, false citations and raw-source fallback.
 
 **Automatic evidence admission — Problem:** a generic one-word match could stand in for a substantive query, fetched text could silently upgrade that match, and one-hop links could escape the original site scope. **Decision:** subject terms exclude search operators; partial lexical matches remain explicitly uncertain. Reassess received article text without counting outbound link lists as subject evidence. Bounded recovery uses the original query and freshness when no useful candidates arrive, even if an engine returns unrelated rows; explicit engine selection remains authoritative. Site scopes apply to initial rows and deeper links. Deep crawling uses the remaining search deadline, and uncertain parents cannot amplify junk. Model output preserves source identity, available dates/ranks, uncertainty and coverage; snippets and page excerpts share an explicit presentation budget when one is supplied. Tofu host search automatically uses one 20,000-character content budget across the whole tool call, including batch queries; metadata and vertical results remain visible. The shared presentation owner captures complete received results, uncertain candidates, diagnostics and vertical data before selecting any preview. Serial and streaming cache paths preserve that canonical capture for artifact continuation. Direct-fetch behavior remains unchanged. **Alternatives rejected:** making Deep fetch more junk does not improve precision; strict all-keyword rejection loses valid aliases and multilingual recall; silently broadening queries breaks constraints; buying a new provider or weakening TLS/SSRF is neither necessary nor authorized. This adds no settings, cache or resident pool.
 
@@ -2153,7 +2145,7 @@ MODEL refs regardless of size. Lossless `projection_normalized` and duplicate MC
 representations retain canonical evidence separately without prompting recovery.
 Application fields grant no provenance; failed retention advertises no ref.
 Private child, owner, quota and release rules stay intact. **Alternative rejected:**
-full-source comparisons confuse formatting with omission. Tests: `tests/tools/test_hidden_source_provenance.py`.
+full-source comparisons confuse formatting with omission. Tests: the owning crate's test suite.
 ## Declared shell semantics
 
 Problem: request-owned terminal tools were classified as confirmed writes solely
@@ -2176,7 +2168,7 @@ no project is attached. A command moves only by its own `cd`, which never
 carries over to the next call. There is no `working_dir` argument and no
 sticky directory. Input repair refuses `working_dir`, `workdir` and `cwd` with
 the `cd` that expresses them instead of dropping them
-(`run_command_directory_error` in `lib/tools/project.py`).
+(`run_command_directory_error` in `packages/tofu-core-rs/src/tools_catalog/`).
 
 Judges of where a command runs follow literal `cd`: Git presence
 (`git_command_scopes`), the delete and workspace-isolation guards, scoped
@@ -2191,20 +2183,20 @@ root, the refusal names the writable start directory so the command can be
 rerun without the `cd`; a command already starting inside the root keeps the
 plain refusal.
 
-Read-only-root admission accepts one verification shape: a pytest run with
+Read-only-root admission accepts one verification shape: a test run with
 `-p no:cacheprovider`, no report, coverage or snapshot-output option and no
 output redirection. Admission injects `PYTHONDONTWRITEBYTECODE=1` into the
 command environment (it also reaches Python children) unless the command
-explicitly sets it false, so pytest's own bytecode and cache writes stay out
+explicitly sets it false, so the test suite's own bytecode and cache writes stay out
 of the root. It still executes the project's test code, so this remains a
 textual admission policy, not a filesystem boundary. Parameter expansions
 (`$VAR`, `$?`, `${VAR}`) and inert arithmetic only produce words and stay
 read-only; a command substitution, backtick or process substitution executes a
 program and keeps the command write-classified. `readonly_command_verdict`
-in `command_analysis.py` owns the admission. Human approval uses
+in `command_analysis` owns the admission. Human approval uses
 `run_command_requires_approval`, which demotes read-only commands and every
-pytest verification run in any cache form. The snapshot/index heuristic
-(`_is_destructive_command`) still treats pytest as destructive, so the project
+verification run in any cache form. The snapshot/index heuristic
+(`_is_destructive_command`) still treats a test run as destructive, so the project
 index is invalidated after a test run even though an opaque command is never
 snapshotted.
 
@@ -2224,7 +2216,7 @@ at input repair (keeps the retired surface alive); dropping it silently (the
 command, deletes included, would run where the model did not say). Known
 limit: a `cd`-prefixed write is opaque to the undo snapshot
 (`_extract_write_targets`), like any compound command. Spec:
-`tests/tools/test_run_command_start_directory.py`.
+the owning crate's test suite.
 
 
 Canonical artifact traversal, signed continuation and query lifecycle follow

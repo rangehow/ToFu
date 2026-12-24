@@ -117,6 +117,10 @@ fn conflict() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "versioned document conflict")
 }
 
+fn version_conflict() -> io::Error {
+    crate::semantic_executor::version_conflict()
+}
+
 fn push_u16(output: &mut Vec<u8>, value: usize) -> io::Result<()> {
     output.extend_from_slice(
         &u16::try_from(value)
@@ -138,7 +142,10 @@ fn take<'a>(input: &'a [u8], offset: &mut usize, count: usize) -> io::Result<&'a
 }
 
 fn read_u16(input: &[u8], offset: &mut usize) -> io::Result<usize> {
-    Ok(u16::from_le_bytes(take(input, offset, 2)?.try_into().unwrap()) as usize)
+    let bytes: [u8; 2] = take(input, offset, 2)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated versioned document"))?;
+    Ok(u16::from_le_bytes(bytes) as usize)
 }
 
 impl<'a> Document<'a> {
@@ -188,14 +195,30 @@ impl<'a> Document<'a> {
             return Err(invalid_data("versioned document magic mismatch"));
         }
         let mut offset = 8;
-        let format_version = u32::from_le_bytes(take(input, &mut offset, 4)?.try_into().unwrap());
-        let version = u64::from_le_bytes(take(input, &mut offset, 8)?.try_into().unwrap());
-        let updated_at_ms = u64::from_le_bytes(take(input, &mut offset, 8)?.try_into().unwrap());
+        let format_version = u32::from_le_bytes(
+            take(input, &mut offset, 4)?
+                .try_into()
+                .map_err(|_| invalid_data("versioned document format version is truncated"))?,
+        );
+        let version = u64::from_le_bytes(
+            take(input, &mut offset, 8)?
+                .try_into()
+                .map_err(|_| invalid_data("versioned document version is truncated"))?,
+        );
+        let updated_at_ms = u64::from_le_bytes(
+            take(input, &mut offset, 8)?
+                .try_into()
+                .map_err(|_| invalid_data("versioned document timestamp is truncated"))?,
+        );
         let namespace_bytes = read_u16(input, &mut offset)?;
         let key_bytes = read_u16(input, &mut offset)?;
         let storage = take(input, &mut offset, 1)?[0];
         let reserved = take(input, &mut offset, 3)?;
-        let logical_bytes = u64::from_le_bytes(take(input, &mut offset, 8)?.try_into().unwrap());
+        let logical_bytes = u64::from_le_bytes(
+            take(input, &mut offset, 8)?
+                .try_into()
+                .map_err(|_| invalid_data("versioned document length is truncated"))?,
+        );
         if format_version != VERSION || version == 0 || updated_at_ms == 0 || reserved != [0; 3] {
             return Err(invalid_data("invalid versioned document header"));
         }
@@ -212,8 +235,15 @@ impl<'a> Document<'a> {
                 DocumentValue::Inline(take(input, &mut offset, length)?.into())
             }
             BLOB if logical_bytes <= MAX_PHYSICAL_LOGICAL_BYTES => {
-                let blob_id = BlobId(take(input, &mut offset, 32)?.try_into().unwrap());
-                let manifest_block_id = BlockId(take(input, &mut offset, 32)?.try_into().unwrap());
+                let blob_id = BlobId(
+                    take(input, &mut offset, 32)?
+                        .try_into()
+                        .map_err(|_| invalid_data("versioned document blob id is truncated"))?,
+                );
+                let manifest_block_id =
+                    BlockId(take(input, &mut offset, 32)?.try_into().map_err(|_| {
+                        invalid_data("versioned document manifest id is truncated")
+                    })?);
                 DocumentValue::Blob(BlobReference {
                     blob_id,
                     manifest_block_id,
@@ -427,47 +457,6 @@ pub(crate) fn materialize_stored_document_value_and_bytes_bounded(
     let decoded = serde_json::from_slice::<Value>(&bytes)
         .map_err(|_| invalid_data("versioned document value is not JSON"))?;
     Ok((key, decoded, bytes))
-}
-
-/// Materialize a stored document already located by a physically scoped scan.
-/// The TofuSQL catalog decodes a row's logical key parts from the physical
-/// entity key, so the physical namespace is authoritative; the document
-/// envelope's `namespace` field is a writer-chosen domain label that varies
-/// per logical record namespace and is not a stable per-table constant. This
-/// validates only the recorded logical key against the scan's trailing key
-/// part and the value against the byte budget.
-pub(crate) fn materialize_stored_document_for_catalog(
-    database: &AuthorityDatabase,
-    tenant_id: u64,
-    owner_user_id: u64,
-    stored: &[u8],
-    logical_key: &str,
-    maximum_bytes: usize,
-) -> io::Result<Vec<u8>> {
-    let document = Document::decode(stored)?;
-    if document.key != logical_key {
-        return Err(invalid_data("versioned document identity mismatch"));
-    }
-    let value = materialize_value(
-        database,
-        tenant_id,
-        owner_user_id,
-        &document.value,
-        maximum_bytes,
-    )?;
-    serde_json::from_slice::<Value>(&value)
-        .map_err(|_| invalid_data("versioned document value is not JSON"))?;
-    Ok(value)
-}
-
-/// The TofuSQL catalog validates an envelope reached through an index
-/// namespace against the writer's recorded logical key, which is not
-/// recoverable from the physical index key alone (lane index rows record the
-/// document table's `{conversation}\u{1f}{turn}` key). This surfaces the
-/// recorded key without the per-namespace label check the hot identity path
-/// enforces.
-pub(crate) fn stored_document_logical_key_for_catalog(stored: &[u8]) -> io::Result<String> {
-    Ok(Document::decode(stored)?.key.into_owned())
 }
 
 /// Validated physical identity for owners admitting multiple explicit codecs.
@@ -785,7 +774,7 @@ pub(crate) fn put_known_version_returning_envelope(
         return Err(invalid_input("invalid versioned document mutation"));
     }
     if expected_version.is_some_and(|expected| expected != known_current_version) {
-        return Err(conflict());
+        return Err(version_conflict());
     }
     let version = known_current_version
         .checked_add(1)
@@ -2154,7 +2143,7 @@ pub(crate) fn put_with_blob_owner_bounded_returning_envelope(
         .transpose()?
         .map_or(0, |document| document.version);
     if expected_version.is_some_and(|expected| expected != actual) {
-        return Err(conflict());
+        return Err(version_conflict());
     }
     let version = actual
         .checked_add(1)
@@ -2347,6 +2336,26 @@ pub(crate) fn delete(
     logical_key: &str,
     expected_version: Option<u64>,
 ) -> io::Result<Vec<u8>> {
+    delete_matching(
+        database,
+        transaction,
+        key,
+        namespace,
+        logical_key,
+        expected_version,
+        None,
+    )
+}
+
+pub(crate) fn delete_matching(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: EntityKey,
+    namespace: &str,
+    logical_key: &str,
+    expected_version: Option<u64>,
+    expected_value_json: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
     let current = database.entity_get(transaction, &key)?;
     if let Some(raw) = current {
         let document = Document::decode(&raw)?;
@@ -2354,12 +2363,87 @@ pub(crate) fn delete(
             return Err(invalid_data("versioned document identity mismatch"));
         }
         if expected_version.is_some_and(|expected| expected != document.version) {
-            return Err(conflict());
+            return Err(version_conflict());
+        }
+        if expected_value_json.is_some()
+            || namespace == tofu_contracts::scheduled_compaction::NAMESPACE
+        {
+            let current = materialize_value(
+                database,
+                transaction.tenant_id(),
+                transaction.owner_user_id(),
+                &document.value,
+                MAX_MIGRATION_DOCUMENT_BYTES,
+            )?;
+            let current: Value = serde_json::from_slice(&current)
+                .map_err(|_| invalid_data("versioned document value is not JSON"))?;
+            if let Some(expected) = expected_value_json {
+                let expected: Value = serde_json::from_slice(expected)
+                    .map_err(|_| invalid_input("conditional delete expected value is not JSON"))?;
+                if current != expected {
+                    return Err(version_conflict());
+                }
+            }
+            if namespace == tofu_contracts::scheduled_compaction::NAMESPACE
+                && current.get("claim").is_some()
+            {
+                if expected_value_json.is_none() {
+                    return Err(invalid_input(
+                        "Claimed scheduled compaction requires an exact cancellation witness",
+                    ));
+                }
+                if scheduled_compaction_applying(database, transaction, &current)? {
+                    return Ok(br#"{"deleted":false,"applying":true}"#.to_vec());
+                }
+            }
         }
         database.entity_delete(transaction, key)?;
         Ok(br#"{"deleted":true}"#.to_vec())
     } else {
         Ok(br#"{"deleted":false}"#.to_vec())
+    }
+}
+
+pub(crate) fn scheduled_compaction_applying(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    marker: &Value,
+) -> io::Result<bool> {
+    use tofu_contracts::scheduled_compaction::LiveClaim;
+    let Some(claim) = LiveClaim::from_marker(marker).map_err(invalid_data)? else {
+        return Ok(false);
+    };
+    if claim.owner != transaction.owner_user_id() {
+        return Err(invalid_data(
+            "Scheduled compaction marker escaped the transaction owner",
+        ));
+    }
+    let task = format!("conversation-attempt:{}", claim.attempt);
+    let proof = crate::worker_job::PublicationClaim {
+        worker_id: claim.worker.to_owned(),
+        fencing_token: claim.token,
+    };
+    match crate::worker_job::require_conversation_publication_claim(
+        database,
+        transaction,
+        claim.attempt,
+        &task,
+        Some(&proof),
+        true,
+        false,
+    ) {
+        Ok(()) => Ok(crate::turn::current_main_attempt_config(
+            database,
+            transaction,
+            claim.conversation,
+            claim.turn,
+            claim.attempt,
+            &task,
+            None,
+        )?
+        .is_some()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -2445,10 +2529,13 @@ fn list_direction_bounded(
         bounds,
         reverse,
         true,
+        None,
+        None,
     )
     .map(DocumentProjection::into_bytes)
 }
 
+#[cfg(test)]
 pub(crate) fn list_direction_with_response_proof(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -2457,6 +2544,30 @@ pub(crate) fn list_direction_with_response_proof(
     namespace: &str,
     limit: usize,
     reverse: bool,
+) -> io::Result<DocumentProjection> {
+    list_direction_with_response_proof_in_updated_at_range(
+        database,
+        transaction,
+        start,
+        end,
+        namespace,
+        limit,
+        reverse,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn list_direction_with_response_proof_in_updated_at_range(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    start: &EntityKey,
+    end: &EntityKey,
+    namespace: &str,
+    limit: usize,
+    reverse: bool,
+    updated_at_gte: Option<u64>,
+    updated_at_lt: Option<u64>,
 ) -> io::Result<DocumentProjection> {
     list_direction_bounded_with_proof(
         database,
@@ -2471,11 +2582,13 @@ pub(crate) fn list_direction_with_response_proof(
         },
         reverse,
         true,
+        updated_at_gte,
+        updated_at_lt,
     )
 }
 
 /// Enumerate authority versions without fetching blob-backed values or decoding JSON.
-pub(crate) fn list_headers_direction_with_response_proof(
+pub(crate) fn list_headers_direction_with_response_proof_in_updated_at_range(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     start: &EntityKey,
@@ -2483,6 +2596,8 @@ pub(crate) fn list_headers_direction_with_response_proof(
     namespace: &str,
     limit: usize,
     reverse: bool,
+    updated_at_gte: Option<u64>,
+    updated_at_lt: Option<u64>,
 ) -> io::Result<DocumentProjection> {
     list_direction_bounded_with_proof(
         database,
@@ -2497,6 +2612,8 @@ pub(crate) fn list_headers_direction_with_response_proof(
         },
         reverse,
         false,
+        updated_at_gte,
+        updated_at_lt,
     )
 }
 
@@ -2511,12 +2628,21 @@ fn list_direction_bounded_with_proof(
     bounds: ListProjectionBounds,
     reverse: bool,
     include_value: bool,
+    updated_at_gte: Option<u64>,
+    updated_at_lt: Option<u64>,
 ) -> io::Result<DocumentProjection> {
-    let mut rows = Vec::with_capacity(limit.min(MAX_ENTITY_RANGE_ROWS));
+    let filter_active = updated_at_gte.is_some() || updated_at_lt.is_some();
+    let mut output = Vec::from(b"[".as_slice());
+    let mut maximum_container_depth = Some(1_usize);
+    let mut matched = 0usize;
     let mut page_start = start.clone();
     let mut page_end = end.clone();
-    while rows.len() < limit {
-        let page_limit = (limit - rows.len()).min(MAX_ENTITY_RANGE_ROWS);
+    while matched < limit {
+        let page_limit = if filter_active {
+            MAX_ENTITY_RANGE_ROWS
+        } else {
+            (limit - matched).min(MAX_ENTITY_RANGE_ROWS)
+        };
         let page = if reverse {
             database.entity_scan_reverse(transaction, start, &page_end, page_limit)?
         } else {
@@ -2529,8 +2655,70 @@ fn list_direction_bounded_with_proof(
             .last()
             .map(|(key, _)| key.clone().exact_range())
             .transpose()?;
-        rows.extend(page);
-        if rows.len() == limit {
+        let mut reached_limit = false;
+        for (_, raw) in page {
+            let document = Document::decode(&raw)?;
+            if document.namespace != namespace {
+                return Err(invalid_data("versioned document namespace mismatch"));
+            }
+            if updated_at_gte.is_some_and(|gte| document.updated_at_ms < gte)
+                || updated_at_lt.is_some_and(|lt| document.updated_at_ms >= lt)
+            {
+                continue;
+            }
+            let projected = if include_value {
+                project_document_with_proof(
+                    database,
+                    transaction.tenant_id(),
+                    bounds.blob_owner_user_id,
+                    &document,
+                    true,
+                    bounds.maximum_bytes,
+                )?
+            } else {
+                DocumentProjection {
+                    bytes: serde_json::to_vec(&serde_json::json!({
+                        "key": document.key,
+                        "version": document.version,
+                        "updated_at_ms": document.updated_at_ms,
+                    }))?,
+                    maximum_container_depth: Some(1),
+                }
+            };
+            maximum_container_depth = maximum_container_depth
+                .zip(projected.maximum_container_depth)
+                .map(|(current, row)| current.max(row + 1));
+            let additional = projected
+                .bytes
+                .len()
+                .checked_add(usize::from(matched > 0))
+                .and_then(|length| length.checked_add(1))
+                .ok_or_else(|| invalid_input("versioned document page length overflow"))?;
+            let next_length = output
+                .len()
+                .checked_add(additional)
+                .ok_or_else(|| invalid_input("versioned document page length overflow"))?;
+            if next_length > bounds.maximum_bytes {
+                return Err(crate::resource_exhaustion::domain_bound(
+                    "versioned document page exceeds requested projection bytes",
+                ));
+            }
+            output.try_reserve(additional).map_err(|_| {
+                crate::resource_exhaustion::reservation_failure(
+                    "cannot allocate complete versioned document page",
+                )
+            })?;
+            if matched > 0 {
+                output.push(b',');
+            }
+            output.extend_from_slice(&projected.bytes);
+            matched += 1;
+            if matched == limit {
+                reached_limit = true;
+                break;
+            }
+        }
+        if reached_limit {
             break;
         }
         let boundary =
@@ -2540,60 +2728,6 @@ fn list_direction_bounded_with_proof(
         } else {
             page_start = boundary.1;
         }
-    }
-    let mut output = Vec::from(b"[".as_slice());
-    let mut maximum_container_depth = Some(1_usize);
-    for (index, (_, raw)) in rows.into_iter().enumerate() {
-        let document = Document::decode(&raw)?;
-        if document.namespace != namespace {
-            return Err(invalid_data("versioned document namespace mismatch"));
-        }
-        let projected = if include_value {
-            project_document_with_proof(
-                database,
-                transaction.tenant_id(),
-                bounds.blob_owner_user_id,
-                &document,
-                true,
-                bounds.maximum_bytes,
-            )?
-        } else {
-            DocumentProjection {
-                bytes: serde_json::to_vec(&serde_json::json!({
-                    "key": document.key,
-                    "version": document.version,
-                    "updated_at_ms": document.updated_at_ms,
-                }))?,
-                maximum_container_depth: Some(1),
-            }
-        };
-        maximum_container_depth = maximum_container_depth
-            .zip(projected.maximum_container_depth)
-            .map(|(current, row)| current.max(row + 1));
-        let additional = projected
-            .bytes
-            .len()
-            .checked_add(usize::from(index > 0))
-            .and_then(|length| length.checked_add(1))
-            .ok_or_else(|| invalid_input("versioned document page length overflow"))?;
-        let next_length = output
-            .len()
-            .checked_add(additional)
-            .ok_or_else(|| invalid_input("versioned document page length overflow"))?;
-        if next_length > bounds.maximum_bytes {
-            return Err(crate::resource_exhaustion::domain_bound(
-                "versioned document page exceeds requested projection bytes",
-            ));
-        }
-        output.try_reserve(additional).map_err(|_| {
-            crate::resource_exhaustion::reservation_failure(
-                "cannot allocate complete versioned document page",
-            )
-        })?;
-        if index > 0 {
-            output.push(b',');
-        }
-        output.extend_from_slice(&projected.bytes);
     }
     output.push(b']');
     Ok(DocumentProjection {

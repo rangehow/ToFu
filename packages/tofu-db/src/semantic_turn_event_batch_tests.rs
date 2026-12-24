@@ -745,3 +745,89 @@ fn one_ordinary_commit_counts_the_overlay_delta_and_new_carried_blocks() {
     replica.stage_blob(&mut transaction, &mut fresh.as_slice(), 1 << 30).unwrap();
     assert!(!ordinary(&replica, &transaction));
 }
+
+#[test]
+fn turn_event_record_and_batch_rebase_seamlessly_across_concurrent_steer_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let (attempt_id, turn_id, base) = turn_event_batch_fixture(&mut database, "steer-rebase-conv");
+
+    // Commit an external `turn.steer.commit`, bumping `projectionRevision` from
+    // `base` -> `base + 1` and appending to `_userSteerInjects`.
+    execute(
+        &mut database,
+        &request(
+            "turn.steer.commit",
+            11,
+            json!({
+                "conversation_id": "steer-rebase-conv",
+                "user_id": 11,
+                "attempt_id": attempt_id,
+                "command_id": "steer-race-1",
+                "text": "Also check edge cases",
+                "author": {"actor": "human", "text": "Also check edge cases"},
+            }),
+            Some("steer-race-1-receipt"),
+        ),
+        1_950,
+    )
+    .unwrap();
+
+    // Build a 4-entry `turn.event.record_batch` prepared BEFORE the steer landed
+    // (baseRevision starts at `base`, 1 behind live `base + 1`), and execute the
+    // raw IR directly (bypassing `semantic_executor::rebase_stale_turn_event_ir`)!
+    let entries = turn_event_batch_entries(&attempt_id, base, 0);
+    let ir = compile_admitted_transaction(
+        admit_request(
+            &request(
+                "turn.event.record_batch",
+                11,
+                json!({"user_id": 11, "entries": entries}),
+                Some("steer-race-batch"),
+            ),
+            NegotiatedProtocol {
+                protocol_version: PROTOCOL_VERSION,
+                schema_id: STORAGE_SCHEMA_VERSION,
+            },
+            AuthenticatedScope {
+                owner_id: 11,
+                tenant_id: Some(7),
+            },
+            2_000,
+        )
+        .unwrap(),
+        2_000,
+    )
+    .unwrap();
+
+    let raw_bytes = crate::transaction_ir::execute_transaction_ir(&mut database, &ir).expect(
+        "steer-bumped turn.event.record_batch must rebase in-place without TurnProjectionStale",
+    );
+    let results: Value = serde_json::from_slice(&raw_bytes).unwrap();
+    let items = results.as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    for (idx, item) in items.iter().enumerate() {
+        assert_eq!(item["applied"], true);
+        assert_eq!(item["projection_revision"], base + 2 + idx as u64);
+    }
+
+    // Verify committed steer in `_userSteerInjects` is 100% preserved alongside new content!
+    let (turn_doc, _, _, _) =
+        turn_event_batch_state(&mut database, "steer-rebase-conv", &turn_id, &attempt_id);
+    assert_eq!(turn_doc["projectionRevision"], base + 5);
+    let steers = turn_doc["projection"]["_userSteerInjects"]
+        .as_array()
+        .expect("committed steer must be preserved");
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0]["commandId"], "steer-race-1");
+    assert_eq!(turn_doc["projection"]["content"], "reading done");
+
+    // Lost-ACK retry of the exact already-committed IR (sequences already exist!)
+    // MUST STILL fail with `TurnProjectionStale` so duplicate replay is impossible.
+    let retry_err = crate::transaction_ir::execute_transaction_ir(&mut database, &ir)
+        .expect_err("replayed batch with occupied sequences must still return TurnProjectionStale");
+    assert_eq!(
+        map_storage_error(retry_err),
+        SemanticExecutionError::TurnProjectionStale
+    );
+}

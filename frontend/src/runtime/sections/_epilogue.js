@@ -1,27 +1,50 @@
-// Install the generated typed endpoint catalogue only after the retained Api
-// facade has created its stable `orchestrations` placeholder. The lightweight
-// saved-Flow catalogue remains available without loading Studio or Task Mode.
-installOrchestrationApiClient(Api);
-const _orchestrationFlowCatalog = createOrchestrationFlowCatalog({
-  api: resolveOrchestrationApiClient,
-  onError: (error) => {
-    console.warn('[Flow catalog] list failed:', error?.message ?? error);
-  },
-  onChange: (items) => {
-    if (typeof _reconcileActiveFlowCatalog === 'function') {
-      _reconcileActiveFlowCatalog(items);
+// Lazy saved-Flow catalogue facade: instantiates the real catalog only when
+// the Flow menu opens or Studio refreshes flows.
+let _orchestrationFlowCatalogImpl = null;
+function _ensureOrchestrationFlowCatalogImpl() {
+  if (_orchestrationFlowCatalogImpl) return Promise.resolve(_orchestrationFlowCatalogImpl);
+  return _ensureOrchestrationFlowPicker().then((bundle) => {
+    if (!_orchestrationFlowCatalogImpl) {
+      _orchestrationFlowCatalogImpl = bundle.createOrchestrationFlowCatalog({
+        api: bundle.resolveOrchestrationApiClient,
+        onError: (error) => {
+          console.warn('[Flow catalog] list failed:', error?.message ?? error);
+        },
+        onChange: (items) => {
+          if (typeof _reconcileActiveFlowCatalog === 'function') {
+            _reconcileActiveFlowCatalog(items);
+          }
+          if (typeof _syncActiveFlowLabel === 'function') _syncActiveFlowLabel();
+        },
+        onObserverError: (error) => {
+          console.error('[Flow catalog] change observer failed:', error);
+        },
+      });
     }
-    if (typeof _syncActiveFlowLabel === 'function') _syncActiveFlowLabel();
-  },
-  onObserverError: (error) => {
-    console.error('[Flow catalog] change observer failed:', error);
-  },
+    return _orchestrationFlowCatalogImpl;
+  });
+}
+const _orchestrationFlowCatalog = Object.freeze({
+  load: () => _ensureOrchestrationFlowCatalogImpl().then((c) => c.load()),
+  refresh: () => _ensureOrchestrationFlowCatalogImpl().then((c) => c.refresh()),
+  snapshot: () => (_orchestrationFlowCatalogImpl ? _orchestrationFlowCatalogImpl.snapshot() : []),
+  status: () => (_orchestrationFlowCatalogImpl
+    ? _orchestrationFlowCatalogImpl.status()
+    : Object.freeze({ state: 'idle', hasSnapshot: false, failure: null })),
+  invalidate: () => (_orchestrationFlowCatalogImpl ? _orchestrationFlowCatalogImpl.invalidate() : 0),
 });
 
 function _commitFeatureFlags(nextFlags) {
-  _featureFlags = nextFlags;
-  const badge = document.getElementById('optimizerBadge');
-  if (badge) badge.style.display = _featureFlags.optimizer_enabled === false ? 'none' : 'inline-flex';
+  if (_featureFlags && typeof _featureFlags === 'object'
+      && nextFlags && typeof nextFlags === 'object'
+      && nextFlags !== _featureFlags) {
+    for (const k of Object.keys(_featureFlags)) {
+      if (!Object.prototype.hasOwnProperty.call(nextFlags, k)) delete _featureFlags[k];
+    }
+    Object.assign(_featureFlags, nextFlags);
+  } else {
+    _featureFlags = nextFlags;
+  }
   runtimeScope._applyDebugModeVisibility?.();
   runtimeScope._applyTradingVisibility?.();
   if (typeof renderConversationList === 'function') renderConversationList();
@@ -54,6 +77,7 @@ const runtimeActions = Object.freeze({
   _openImageFullscreen,
   _recoverOfflineConversations,
   _safeClipboardWrite,
+  _setSidebarMissionFilter,
   _swarmCopyAgentId,
   _swarmToggleClass,
   _timerInstructionToggle,
@@ -104,6 +128,7 @@ const runtimeActions = Object.freeze({
   toggleChatModeMenu,
   toggleCodeBlock,
   toggleConversationToolDisabled,
+  toggleDesktopControl,
   toggleHumanGuidance,
   toggleImageGenTool,
   toggleMobileSheet,
@@ -168,12 +193,37 @@ const ProjectPresentationShellState = Object.freeze({
   get conversations() { return conversations; },
   get projectState() { return projectState; },
   set projectState(value) {
-    if (value && typeof value === 'object') projectState = value;
+    if (value && typeof value === 'object') {
+      if (projectState && typeof projectState === 'object' && value !== projectState) {
+        for (const k of Object.keys(projectState)) {
+          if (!Object.prototype.hasOwnProperty.call(value, k)) delete projectState[k];
+        }
+        Object.assign(projectState, value);
+      } else {
+        projectState = value;
+      }
+    }
   },
   get sessionStorage() {
     try { return globalThis.sessionStorage || null; }
     catch (_error) { return null; }
   },
+});
+
+// Live toolbar/project snapshot port for the demand-loaded info-rail runtime.
+const InfoRailShellState = Object.freeze({
+  get searchMode() { return searchMode; },
+  get fetchEnabled() { return fetchEnabled; },
+  get codeExecEnabled() { return codeExecEnabled; },
+  get memoryEnabled() { return memoryEnabled; },
+  get imageGenEnabled() { return imageGenEnabled; },
+  get humanGuidanceEnabled() { return humanGuidanceEnabled; },
+  get autoTranslate() { return autoTranslate; },
+  get activeFlow() { return activeFlow; },
+  get autopilotEnabled() { return autopilotEnabled; },
+  get serverModel() { return serverModel; },
+  get config() { return config; },
+  get projectState() { return projectState; },
 });
 
 Object.assign(runtimeScope, {
@@ -187,9 +237,53 @@ Object.assign(runtimeScope, {
   IconDot,
   CompactionHistoryState,
   ImageGenerationComposerState,
+  InfoRailShellState,
   DebugShellState,
   ProjectPresentationShellState,
+  _flowDisplayName,
+  _getChatContainer,
+  _isThinkingCapable,
+  _routeThinkingDepth,
+  createFolder,
+  deleteFolder,
+  errorEnvelopeKindLabel,
+  getFolderById,
+  hydrateConversationRuntime,
+  initCurrentUserId,
+  isDrawerViewport,
+  isMobileViewport,
+  loadFolders,
+  promptNewBranch,
+  resolveBrowserLocalStorage,
+  setActiveFolderId,
+  setConversationFolder,
+  toggleSidebar,
+  updateFolder,
   _applyProjectData,
+  _buildSwarmPanelHTML,
+  _callTranslateAPI,
+  _isAlreadyInTarget,
+  _recoverSwarmAgents,
+  _registerCompositionCleanup: (fn) => retainedCompositionLifecycle.add(fn),
+  _resolveInjectionMediaUrl,
+  _riTaskIdForRound,
+  _SW_RECONCILE_FAST_MS,
+  _swDemandReconciliation,
+  _swarmPresentationRoundKey,
+  _tpInlineMd,
+  _uiTranslateTarget,
+  _wuScanSoon,
+  closeMobileSheet,
+  convAutoTranslate,
+  convFullIdById,
+  convTitleById,
+  getConvById,
+  getToolRoundsFromMsg,
+  isBranchModeActive,
+  loadLazyFeature,
+  openOrchestrationFromAgentMode,
+  refreshBackgroundConversationStatuses,
+  updateMobileSheet,
   _applyBrowserUI,
   _applyCodeExecUI,
   _applyFetchEnabledUI,
@@ -210,9 +304,20 @@ Object.assign(runtimeScope, {
   _modelBrand,
   _modelRoutingDropdownModels,
   _modelShortName,
+  _mirrorRailGeometry,
+  _providerDisplayName,
+  convIsBusy,
+  resolveTurnServingRoute,
+  presentTurnReasoningMapping,
+  presentTurnExecutionTiming,
+  readProjectState: () => projectState,
+  readMemoryEnabled: () => (typeof memoryEnabled !== 'undefined' && Boolean(memoryEnabled)),
+  cinemaDirectorController: _cinemaDirectorController,
   _orchestrationFlowCatalog,
   _paperModelPickerState,
   _populateModelDropdown,
+  selectModel,
+  selectModelRoute,
   _sortModelEntriesByDisplayName,
   _sortModelsByDisplayName,
   _sortedBrandKeys,
@@ -234,15 +339,25 @@ Object.assign(runtimeScope, {
   // call a compatibility endpoint of its own.
   _applyImageGenUI,
   _applyMemoryUI,
+  _buildConvItemHTML,
   _buildConvSettings,
-  _cacheBreakCulprits,
-  _cacheBreakReason,
-  _cacheBreakState,
+  _CONV_WINDOW_PAGE,
+  _CONV_WINDOW_PREFETCH_PX,
+  _conversationDisplayTitle,
+  _convStatusFlags,
   _costCtxByTurnId,
-  _CP_KEY_SVG,
   _CP_WARN_SVG,
+  _hasProjectComposerDraft,
+  _projectConversationNavigation,
+  _promptRenameFolder,
   _scheduleReflow,
+  _swapActiveConvItem,
   _waitForImageProcessing,
+  areFoldersLoaded,
+  getFolders,
+  mergeConversationCatalogRows,
+  openCoordinatorTaskHistory,
+  openProjectCoordinationWorkspace,
   brandLogoImgAttrs,
   calcCostCny,
   captureActiveConversationSettings,
@@ -281,7 +396,6 @@ Object.assign(runtimeScope, {
   TRANSLATION_CLAIMS,
   reconcileConversationCatalogMetadata,
   refreshInputSendHint,
-  resolveOrchestrationApiClient,
   renderConversationList,
   renderImagePreviews,
   renderMarkdown,
@@ -331,7 +445,16 @@ Object.defineProperties(runtimeScope, {
     enumerable: false,
     get: () => _featureFlags,
     set: (value) => {
-      if (value && typeof value === 'object') _featureFlags = value;
+      if (value && typeof value === 'object') {
+        if (_featureFlags && typeof _featureFlags === 'object' && value !== _featureFlags) {
+          for (const k of Object.keys(_featureFlags)) {
+            if (!Object.prototype.hasOwnProperty.call(value, k)) delete _featureFlags[k];
+          }
+          Object.assign(_featureFlags, value);
+        } else {
+          _featureFlags = value;
+        }
+      }
     },
   },
   _hiddenIgModels: {
@@ -355,12 +478,26 @@ Object.defineProperties(runtimeScope, {
     get: () => _registeredModels,
     set: (value) => { if (Array.isArray(value)) _registeredModels = value; },
   },
+  serverModel: {
+    configurable: false,
+    enumerable: false,
+    get: () => serverModel,
+  },
   projectState: {
     configurable: false,
     enumerable: false,
     get: () => projectState,
     set: (value) => {
-      if (value && typeof value === 'object') projectState = value;
+      if (value && typeof value === 'object') {
+        if (projectState && typeof projectState === 'object' && value !== projectState) {
+          for (const k of Object.keys(projectState)) {
+            if (!Object.prototype.hasOwnProperty.call(value, k)) delete projectState[k];
+          }
+          Object.assign(projectState, value);
+        } else {
+          projectState = value;
+        }
+      }
     },
   },
 });
@@ -392,9 +529,9 @@ export function setRuntimeService(name, value) {
  * member once here, after all sections have evaluated; browser/node
  * built-ins win (`in` skip). setRuntimeService() re-publishes so late
  * feature-owner registrations keep the invariant. Section-based jsdom
- * tests are structurally blind to this seam (tests/_runtime_sections.py
+ * tests are structurally blind to this seam (packages/tofu-server/tests
  * rebinds runtimeScope to window in the test view) — the honest check is
- * the real-bundle suite: tests/frontend/test_frontend_runtime_scope_global_bridge.py. */
+ * the real-bundle suite: frontend/src. */
 const _globalPublishTarget = /** @type {Record<string, unknown>} */ (globalThis);
 /* Mutable state used by retained classic-script probes/tests must stay live
  * across the ESM boundary.  Publishing a getter's current value would leave

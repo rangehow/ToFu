@@ -24,7 +24,7 @@ An empty overlay starts a new cursor at the current durable head, so old pruned
 history is not accidentally required again. Legacy complete roots keep lazy
 history reads. Regression tests reproduce an acknowledged value disappearing
 when a no-cursor root's WAL is entirely retired, then cover pending/partial/full
-merge crashes and pruning. See the [experiment record](TOFUDB_PERFORMANCE_EXPERIMENTS.md).
+merge crashes and pruning. See the experiment record.
 
 
 Each committed delta is indexed twice over shared immutable records: by
@@ -122,7 +122,7 @@ draining an unbounded overlay under authority. Operator full-drain contracts
 remain at their existing exclusive boundary.
 
 Replay coverage is `(commit_sequence, inclusive_key_prefix)`, with no key
-meaning the whole commit. A chunk consumes at most 2,048 oldest delta positions
+meaning the whole commit. An online slice consumes at most 2,048 oldest delta positions
 and targets an adaptive number of physical keys. For each consumed position,
 the key index proves whether a newer committed position dominates it. Obsolete
 positions advance coverage without rewriting tree pages. A latest version is
@@ -137,6 +137,87 @@ root/index pair. No acknowledged value depends on an uncommitted replacement.
 A chunk containing only obsolete positions still publishes coverage atomically;
 it does not confuse zero physical keys with no progress. The existing version-2
 root/WAL format remains sufficient and older readers replay the same suffix.
+
+### Embedded append batches
+
+Each put or delete uses one write-set entry to reserve the change in
+snapshot ownership, replace any staged value and update the admission
+size and delete count. The size keeps the existing extra four-byte
+allowance per delete. A failed reservation leaves those counters and the
+write set unchanged. Commit and room checks read the counters directly.
+
+For ordered, disjoint inserts an overlay delta and its later materialized
+pages can keep two copies of every value in retained history. Simply
+inserting into the current rightmost leaf also carries its existing values
+again whenever a batch ends on a partially filled page.
+
+`EntityDatabase::commit` can publish fresh leaves directly for a put-only
+batch at the current snapshot. The ordinary delta must fit its envelope
+and its encoded size after compression must exceed the entity page target.
+The batch must also split a leaf under the actual codec, including its
+expanded-size check. The writer checks that the first encoded key sorts
+strictly after the last key of the tree, including any tombstone. On an
+empty tree the first batch can start with an empty user key. The writer
+keeps the previous leaves immutable and repacks only the rightmost path
+of internal pages. Before staging new leaves it verifies the level and
+lower bound of every rightmost child against its parent, using the same
+witness check as the reachability walk. Left sibling separators are
+copied only after the batch proves it splits a leaf.
+
+The append decision can skip a trial compression when the raw delta proves
+that dictionary-free Zstd cannot fit a page. Under
+[RFC 8878](https://www.rfc-editor.org/rfc/rfc8878.html#section-3.1.1.2),
+a match needs at least three bytes. A byte whose two adjacent pairs both
+occur for the first time must be a literal. A group of 24 distinct such
+literals needs at least 96 bits with a single Huffman codebook. Splitting
+a group at a block boundary saves at most one bit per symbol because a
+one-bit prefix can select between the two codebooks. The 24-bit block
+header pays for that possible saving. Each boundary can split only one
+group. Any ambiguous input still uses the regular compressor. An overlap
+or any other reason to defer also preserves the original WAL encoding.
+
+This path requires an empty overlay, no live drain driver and no directory
+root, staged references or structural changes. Smaller encoded deltas,
+overlapping updates, deletes and stale transactions keep their existing
+validation and publication paths. The authority transaction builder is
+unchanged. Each append publishes one complete root through the existing
+atomic WAL and query publication path, with the same acknowledgement
+barrier, version stamps and block references as other tree commits.
+
+[Append tests](../packages/tofu-db/src/entity_append_tests.rs) count each
+carried key and value across internal splits and exercise empty keys,
+partial deletes, stale range witnesses, pinned readers, acknowledgement,
+WAL faults and recovery after a checkpoint.
+
+### Exclusive full drain
+
+Embedded writers can call `EntityDatabase::checkpoint()` to perform this
+drain and publish an [indexed checkpoint](TOFUDB_ROTATION_WINDOW.md#embedded-checkpoints)
+in one maintenance call. The return value is the sequence covered by the
+checkpoint. A caller that only needs a materialized tree can keep using
+`merge_overlay_fully()`, which leaves WAL rotation to its existing owner.
+The [embedded Rust example](../packages/tofu-db/examples/embedded_kv.rs)
+keeps a reader pinned across a checkpoint, then closes and reopens the store.
+
+The caller of `merge_overlay_fully` already holds the writer until the
+entire suffix has been published. Applying the online slice limit to a
+bulk load previously produced several intermediate, separately synced
+roots even when all resulting pages fit in one WAL record.
+
+When all pending key and value capacities together fit the existing
+carried-payload budget, the writer checks where the first and last key
+route in the base tree. If the tree is empty or the two keys reach one
+leaf, one ordered traversal of the key index selects the latest version
+of each key. The normal encoded-page and reference checks still apply.
+A span across multiple leaves or an oversized encoding takes the bounded
+prefix path. This avoids attempting a tree-wide copy for scattered edits.
+Using a larger fixed slice would retain the unnecessary intermediate
+publications for other value sizes.
+
+When a publication covers the last record, the writer releases both
+persistent index roots at once. Existing reader handles keep their own
+paths alive and charged until the final reference drops. Partial coverage
+continues to remove only the records through the exact replay cursor.
 
 Both the historical-position bound and the 2-MiB carried-byte bound remain.
 Indexed dominance checks cost logarithmic work per visited position; they do
@@ -200,9 +281,35 @@ retain pacing wait count/time and foreground drain unpaces, verified by
 `background_pack::tests::rotation_drain_interrupts_only_adaptive_pacing_and_stop_interrupts_both`.
 
 The maintenance soft threshold remains 4,096 pending entries or half the
-launch-probed byte budget. Without a live drain driver the foreground hard
-backstop performs one chunk per tripped commit; with one, commits merge
-nothing (below).
+launch-probed byte budget. With a live drain driver, commits only signal
+pressure. Without a driver a tripped commit stages one bounded chunk.
+
+### Foreground merge and delta publication
+
+An embedded writer previously synced a separate root record before syncing
+the caller's delta. A slow sync shrank the adaptive slice to one key, even
+when a single incoming batch added hundreds of keys. This paid two WAL
+appends per batch while the backlog grew.
+
+`EntityDatabase::stage_merge_if_needed` now prepares the older prefix
+after OCC validation. The same transaction envelope carries its page
+references, its authority root and the caller's `EntityOverlay` record.
+The root directory always retains a cursor for this path. Even when every
+previous position was consumed, the incoming delta is still pending. The
+direct and authority writers both include all referenced children. An
+abandoned preparation advances neither the root nor the durable sequence.
+After the engine commits, one query publication retires the prefix and
+installs the suffix under one overlay write lock. The pending indexes
+provide exact entry and byte totals without a second pass over the delta.
+Buffered visibility continues to follow the configured acknowledgement
+barrier. Standalone maintenance and full drains can still publish a
+complete root when no suffix remains.
+
+Deferring the entire merge until close would increase retained state
+and replay work. Relaxing sync would change the durability guarantee.
+The tests in `entity_overlay_tests.rs` cover both cursor outcomes,
+overwrites, deletes, older readers, conflicting transactions, abandoned
+preparation, torn writes and reopening across a checkpoint.
 
 Problem (2026-11-11): even with the drain polled, the commit-path backstop
 still merged inside commits: it fires at the hard levels and whenever the
@@ -268,10 +375,10 @@ shorten, not remove, the starvation. Verify
 `maintenance::tests::a_long_scope_round_never_starves_the_background_overlay_drain`.
 Targets start at 64 distinct keys and adapt between 1 and 2,048 based on
 the measured chunk latency; historical scanning separately stops at 2,048 positions.
-The backstop and the background drain keep separate targets: the backstop's
-measures its whole in-lock slice, the drain's only its publication hold, so
-slow in-lock page work no longer shrinks the off-lock slices (at 1,000 sessions
-the shared target held background slices near 356 keys). Growth also stops at
+The foreground target measures incremental staging work when sharing the
+caller’s append, and the full hold for a standalone merge. The background
+drain keeps a separate target measuring only its publication hold.
+Growth also stops at
 the entries whose measured page bytes would fill the 2 MiB carried-WAL envelope
 (`next_adaptive_merge_chunk_entries`): a slice past it is encoded, discarded and
 encoded again at half size, which was a fifth of the drain's encodes. The
@@ -660,7 +767,7 @@ in `overlay_validate_head_versions` and 3.6 s on range witnesses, and 334 of
 runs `TOFU_DB_TOMBSTONE_RECLAIM=1`, under which a range witness whose leaves a
 merge rewrote is refused even when no row in it changed, and the background
 drain publishes a merge about every 1.6 s. At 1,000 agent sessions
-(`benchmarks/agent_storage`, 291.7 of 638 durable writes/s) the tree probes
+(benchmarks/agent_storage (retired to git history), 291.7 of 638 durable writes/s) the tree probes
 cost 1.1 ms per stale commit under the authority mutex (31 s of a 90 s
 window), because merges rewrite the probed pages and every probe misses the
 decoded cache, and reclaim-refused ranges re-executed 3,853 commands serially

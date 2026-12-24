@@ -1,22 +1,25 @@
 //! Pure-Rust content classification, exclude rendering, manifest validation,
-//! shared-path linking, and policy helpers for `lib/project_mod/managed_repository.py`.
+//! shared-path linking, and policy helpers for `packages/tofu-project/src`.
 //!
 //! Zero `unsafe`, zero new crates.
 
+#[cfg(unix)]
+use rustix::fd::OwnedFd;
+#[cfg(unix)]
+use rustix::fs::{fstat, open, openat, statat, AtFlags, Mode, OFlags};
+#[cfg(unix)]
+use rustix::io::Errno;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ProjectError, ProjectResult};
 
 const SECTION_BEGIN: &str = "# BEGIN Tofu managed repository (generated; edits here are replaced)";
 const SECTION_END: &str = "# END Tofu managed repository";
 const NESTED_PROJECT_DECISIONS: [&str; 2] = ["shared", "versioned"];
-const PREPARE_SCRIPT: &str = "scripts/prepare_project_folder.py";
+const PREPARE_SCRIPT: &str = "tofu-project-cli prepare-folder";
 
 const SOURCE_SUFFIXES: &[&str] = &[
     ".py",
@@ -96,18 +99,6 @@ const SOURCE_NAMES: &[&str] = &[
     "changelog",
 ];
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn unique_suffix() -> String {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{pid}-{seq}-{nanos}")
-}
-
 fn format_u64_commas(n: u64) -> String {
     let s = n.to_string();
     let bytes = s.as_bytes();
@@ -135,9 +126,12 @@ fn format_mib(bytes: u64) -> String {
     }
 }
 
+fn ancestor_slices(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(idx, _)| &path[..idx])
+}
+
 pub fn ancestors(path: &str) -> Vec<String> {
-    let parts: Vec<&str> = path.split('/').collect();
-    (1..parts.len()).map(|i| parts[..i].join("/")).collect()
+    ancestor_slices(path).map(str::to_owned).collect()
 }
 
 pub fn outermost(paths: &[String]) -> Vec<String> {
@@ -155,7 +149,7 @@ pub fn outermost(paths: &[String]) -> Vec<String> {
     });
     let mut kept: HashSet<String> = HashSet::new();
     for path in unique {
-        if !ancestors(&path).iter().any(|a| kept.contains(a)) {
+        if !ancestor_slices(&path).any(|a| kept.contains(a)) {
             kept.insert(path);
         }
     }
@@ -261,7 +255,6 @@ pub fn safe_relative_str(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_content(
     root: &str,
     untracked: &[String],
@@ -272,9 +265,9 @@ pub fn plan_content(
     project_manifests: &HashSet<String>,
 ) -> Value {
     let tracked_files: HashSet<&str> = tracked.iter().map(String::as_str).collect();
-    let mut occupied: HashSet<String> = HashSet::new();
+    let mut occupied: HashSet<&str> = HashSet::new();
     for path in tracked {
-        for anc in ancestors(path) {
+        for anc in ancestor_slices(path) {
             occupied.insert(anc);
         }
     }
@@ -299,26 +292,25 @@ pub fn plan_content(
     }
 
     for &path in &files {
-        let parts: Vec<&str> = path.split('/').collect();
-        let env_dir = if parts.len() > 1 && *parts.last().unwrap_or(&"") == "pyvenv.cfg" {
-            Some(parts[..parts.len() - 1].join("/"))
-        } else if parts.len() > 2 {
-            parts[1..parts.len() - 1]
-                .iter()
-                .position(|&p| p == "conda-meta")
-                .map(|idx| parts[..idx + 1].join("/"))
+        let env_dir: Option<&str> = if let Some(parent) = path.strip_suffix("/pyvenv.cfg") {
+            (!parent.is_empty()).then_some(parent)
+        } else if let Some(pos) = path.find("/conda-meta/") {
+            (pos > 0).then_some(&path[..pos])
         } else {
             None
         };
         if let Some(env) = env_dir {
-            if eligible(&env) && !shared.contains_key(&env) {
-                shared.insert(env, Value::String("virtual environment".to_owned()));
+            if eligible(env) && !shared.contains_key(env) {
+                shared.insert(
+                    env.to_owned(),
+                    Value::String("virtual environment".to_owned()),
+                );
             }
         }
     }
 
     let is_covered = |shared_map: &Map<String, Value>, path: &str| -> bool {
-        shared_map.contains_key(path) || ancestors(path).iter().any(|a| shared_map.contains_key(a))
+        shared_map.contains_key(path) || ancestor_slices(path).any(|a| shared_map.contains_key(a))
     };
 
     if nested_projects == Some("shared") {
@@ -342,21 +334,20 @@ pub fn plan_content(
         .filter(|p| !is_covered(&shared, p))
         .collect();
 
-    let mut totals: HashMap<String, usize> = HashMap::new();
-    let mut sources: HashMap<String, usize> = HashMap::new();
+    let mut totals: HashMap<&str, usize> = HashMap::new();
+    let mut sources: HashMap<&str, usize> = HashMap::new();
+    let mut dir_set: HashSet<&str> = HashSet::new();
     for &path in &remaining {
         let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        *totals.entry(parent.to_owned()).or_insert(0) += 1;
+        *totals.entry(parent).or_insert(0) += 1;
         if source_file(path) {
-            *sources.entry(parent.to_owned()).or_insert(0) += 1;
+            *sources.entry(parent).or_insert(0) += 1;
+        }
+        for anc in ancestor_slices(path) {
+            dir_set.insert(anc);
         }
     }
-    let mut directories: Vec<String> = remaining
-        .iter()
-        .flat_map(|p| ancestors(p))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let mut directories: Vec<&str> = dir_set.into_iter().collect();
     directories.sort_by(|a, b| {
         b.matches('/')
             .count()
@@ -364,54 +355,166 @@ pub fn plan_content(
             .then_with(|| a.cmp(b))
     });
     for directory in directories {
-        let total = totals.get(&directory).copied().unwrap_or(0);
-        let source = sources.get(&directory).copied().unwrap_or(0);
-        if eligible(&directory) && total >= bulk_directory_files && 2 * source < total {
+        let total = totals.get(directory).copied().unwrap_or(0);
+        let source = sources.get(directory).copied().unwrap_or(0);
+        if eligible(directory) && total >= bulk_directory_files && 2 * source < total {
             shared.insert(
-                directory,
+                directory.to_owned(),
                 Value::String(format!("{} data files", format_u64_commas(total as u64))),
             );
             continue;
         }
         let parent = directory.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        *totals.entry(parent.to_owned()).or_insert(0) += total;
-        *sources.entry(parent.to_owned()).or_insert(0) += source;
+        *totals.entry(parent).or_insert(0) += total;
+        *sources.entry(parent).or_insert(0) += source;
     }
 
     let root_p = Path::new(root);
-    let mut skipped: Vec<String> = Vec::new();
-    let mut versioned: Vec<String> = Vec::new();
-    let mut versioned_bytes: u64 = 0;
+    let uncovered: Vec<&str> = remaining
+        .into_iter()
+        .filter(|path| !is_covered(&shared, path))
+        .collect();
 
-    for &path in &remaining {
-        if is_covered(&shared, path) {
-            continue;
-        }
+    enum FileOutcome<'a> {
+        Missing,
+        Skipped(&'a str),
+        SharedLarge(&'a str, u64),
+        Versioned(&'a str, u64),
+    }
+
+    fn inspect_file_fallback<'a>(
+        root_p: &Path,
+        large_file_bytes: u64,
+        path: &'a str,
+    ) -> FileOutcome<'a> {
         let target = root_p.join(path);
         let info = match fs::symlink_metadata(&target) {
             Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                skipped.push(path.to_owned());
-                continue;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return FileOutcome::Missing,
+            Err(_) => return FileOutcome::Skipped(path),
         };
-        let mode = info.mode();
+        let mode = crate::fs_compat::meta_mode(&info);
         let is_lnk = (mode & 0o170000) == 0o120000;
         let is_reg = (mode & 0o170000) == 0o100000;
+        let size = info.len();
         if is_lnk {
-            versioned.push(path.to_owned());
-            versioned_bytes += info.size();
+            FileOutcome::Versioned(path, size)
         } else if !is_reg || File::open(&target).is_err() {
-            skipped.push(path.to_owned());
-        } else if info.size() >= large_file_bytes && anchored_pattern(path).is_some() {
-            shared.insert(path.to_owned(), Value::String(format_mib(info.size())));
+            FileOutcome::Skipped(path)
+        } else if size >= large_file_bytes && anchored_pattern(path).is_some() {
+            FileOutcome::SharedLarge(path, size)
         } else {
-            versioned.push(path.to_owned());
-            versioned_bytes += info.size();
+            FileOutcome::Versioned(path, size)
         }
     }
-    skipped.retain(|p| anchored_pattern(p).is_some());
+
+    #[cfg(unix)]
+    fn inspect_at<'a>(
+        dir_fd: &OwnedFd,
+        rel: &str,
+        large_file_bytes: u64,
+        full_path: &'a str,
+    ) -> FileOutcome<'a> {
+        // Combine readability check and stat into one `openat(O_NOFOLLOW | O_NONBLOCK)`
+        // + `fstat(fd)`, avoiding a second full-path walk/FUSE lookup for every regular file.
+        match openat(
+            dir_fd,
+            rel,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let Ok(st) = fstat(&fd) else {
+                    return FileOutcome::Skipped(full_path);
+                };
+                let is_reg = (st.st_mode & 0o170000) == 0o100000;
+                if !is_reg {
+                    FileOutcome::Skipped(full_path)
+                } else {
+                    let size = u64::try_from(st.st_size).unwrap_or(0);
+                    if size >= large_file_bytes && anchored_pattern(full_path).is_some() {
+                        FileOutcome::SharedLarge(full_path, size)
+                    } else {
+                        FileOutcome::Versioned(full_path, size)
+                    }
+                }
+            }
+            Err(Errno::NOENT) => FileOutcome::Missing,
+            Err(Errno::LOOP) => match statat(dir_fd, rel, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) if (st.st_mode & 0o170000) == 0o120000 => {
+                    FileOutcome::Versioned(full_path, u64::try_from(st.st_size).unwrap_or(0))
+                }
+                Ok(_) => FileOutcome::Skipped(full_path),
+                Err(Errno::NOENT) => FileOutcome::Missing,
+                Err(_) => FileOutcome::Skipped(full_path),
+            },
+            Err(_) => FileOutcome::Skipped(full_path),
+        }
+    }
+
+    #[cfg(unix)]
+    let root_fd = open(
+        root_p,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok();
+    #[cfg(unix)]
+    let mut last_dir: Option<(&str, OwnedFd)> = None;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut versioned: Vec<String> = Vec::with_capacity(uncovered.len());
+    let mut versioned_bytes: u64 = 0;
+
+    for path in uncovered {
+        #[cfg(unix)]
+        let outcome = if let Some(ref rfd) = root_fd {
+            if let Some((parent, base)) = path.rsplit_once('/') {
+                if !parent.is_empty() && !base.is_empty() && base != "." && base != ".." {
+                    let cached_hit = last_dir
+                        .as_ref()
+                        .is_some_and(|(cached_parent, _)| *cached_parent == parent);
+                    if !cached_hit {
+                        last_dir = openat(
+                            rfd,
+                            parent,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .ok()
+                        .map(|fd| (parent, fd));
+                    }
+                    if let Some((_, ref dfd)) = last_dir {
+                        inspect_at(dfd, base, large_file_bytes, path)
+                    } else {
+                        inspect_at(rfd, path, large_file_bytes, path)
+                    }
+                } else {
+                    inspect_at(rfd, path, large_file_bytes, path)
+                }
+            } else {
+                inspect_at(rfd, path, large_file_bytes, path)
+            }
+        } else {
+            inspect_file_fallback(root_p, large_file_bytes, path)
+        };
+        #[cfg(not(unix))]
+        let outcome = inspect_file_fallback(root_p, large_file_bytes, path);
+        match outcome {
+            FileOutcome::Missing => {}
+            FileOutcome::Skipped(p) => {
+                if anchored_pattern(p).is_some() {
+                    skipped.push(p.to_owned());
+                }
+            }
+            FileOutcome::SharedLarge(p, size) => {
+                shared.insert(p.to_owned(), Value::String(format_mib(size)));
+            }
+            FileOutcome::Versioned(p, size) => {
+                versioned.push(p.to_owned());
+                versioned_bytes += size;
+            }
+        }
+    }
 
     json!({
         "shared": shared,
@@ -427,28 +530,16 @@ fn atomic_write_bytes(path: &Path, payload: &[u8]) -> ProjectResult<()> {
             return Ok(());
         }
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| ProjectError::os(format!("missing parent for {}", path.display())))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| ProjectError::os(format!("cannot create {}: {e}", parent.display())))?;
-    let tmp = parent.join(format!(".tofu-write-{}", unique_suffix()));
-    let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(payload)?;
-        f.flush()?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    if path.parent().is_none() {
+        return Err(ProjectError::os(format!(
+            "missing parent for {}",
+            path.display()
+        )));
     }
-    res.map_err(|e| ProjectError::os(format!("atomic write {} failed: {e}", path.display())))
+    tofu_bytes_util::fs_safe::write_file_atomic(path, payload)
+        .map_err(|e| ProjectError::os(format!("atomic write {} failed: {e}", path.display())))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn write_exclude(
     git_dir: &str,
     shared: &[String],
@@ -468,6 +559,27 @@ pub fn write_exclude(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(ProjectError::os(format!("read exclude: {e}"))),
     };
+    let bytes = managed_exclude_bytes(
+        &current,
+        shared,
+        skipped,
+        artifact_prefix,
+        gitignore_pattern,
+        forbidden_parts,
+        forbidden_roots,
+    );
+    atomic_write_bytes(&path, &bytes)
+}
+
+pub(crate) fn managed_exclude_bytes(
+    current: &[u8],
+    shared: &[String],
+    skipped: &[String],
+    artifact_prefix: &str,
+    gitignore_pattern: &str,
+    forbidden_parts: &[String],
+    forbidden_roots: &[String],
+) -> Vec<u8> {
     let begin_b = SECTION_BEGIN.as_bytes();
     let end_b = SECTION_END.as_bytes();
     let mut kept: Vec<u8> = Vec::new();
@@ -526,7 +638,7 @@ pub fn write_exclude(
         kept.extend_from_slice(line.as_bytes());
         kept.push(b'\n');
     }
-    atomic_write_bytes(&path, &kept)
+    kept
 }
 
 pub fn validate_manifest(data: &Value) -> bool {
@@ -611,7 +723,7 @@ pub fn hidden_candidates(
                 && !runtime_path(path, artifact_prefix, forbidden_parts, forbidden_roots)
                 && anchored_pattern(path).is_some()
                 && !known.contains(path)
-                && !ancestors(path).iter().any(|a| known.contains(a))
+                && !ancestor_slices(path).any(|a| known.contains(a))
         })
         .collect()
 }
@@ -633,7 +745,7 @@ pub fn hidden_finalize(
         }
         let full = root_p.join(path);
         let is_real_dir = fs::symlink_metadata(&full)
-            .map(|m| (m.mode() & 0o170000) == 0o040000)
+            .map(|m| (crate::fs_compat::meta_mode(&m) & 0o170000) == 0o040000)
             .unwrap_or(false);
         if is_real_dir
             && !holds_managed_path(
@@ -828,7 +940,7 @@ pub fn link_shared_paths(
                 continue;
             }
         }
-        if let Err(err) = symlink(&source, &dest) {
+        if let Err(err) = crate::fs_compat::symlink_auto(&source, &dest) {
             warnings.push(format!("{relative}: {err}"));
             continue;
         }
@@ -881,4 +993,261 @@ pub fn checkpoint_credential_patterns(
         }
     }
     patterns
+}
+
+pub fn mr_validate_repo_layout(
+    root: &str,
+    toplevel: &str,
+    common: &str,
+    has_staged_without_commits: bool,
+) -> Value {
+    if toplevel != root {
+        return json!({
+            "ok": false,
+            "reason": format!(
+                "Project root {root} is a subdirectory of the Git repository {toplevel}; Tofu \
+                 prepares only whole folders and never changes an enclosing repository."
+            ),
+            "remedy": format!("Open {toplevel} as the project, or move this folder outside {toplevel}."),
+            "remedy_zh": format!("\u{8bf7}\u{5c06} {toplevel} \u{4f5c}\u{4e3a}\u{9879}\u{76ee}\u{6253}\u{5f00}\u{ff0c}\u{6216}\u{628a}\u{8be5}\u{6587}\u{4ef6}\u{5939}\u{79fb}\u{5230} {toplevel} \u{4e4b}\u{5916}\u{3002}"),
+            "code": "inside_other_repository",
+        });
+    }
+    let git_dir = Path::new(root).join(".git");
+    let common_path = Path::new(common);
+    if common_path != git_dir {
+        if common_path.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            let parent = common_path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return json!({
+                "ok": false,
+                "reason": format!("Project root {root} is a linked Git worktree of {parent}."),
+                "remedy": format!("Open {parent} as the project."),
+                "remedy_zh": format!("\u{8bf7}\u{5c06} {parent} \u{4f5c}\u{4e3a}\u{9879}\u{76ee}\u{6253}\u{5f00}\u{3002}"),
+                "code": "linked_worktree",
+            });
+        }
+        return json!({
+            "ok": false,
+            "reason": format!("Project root {root} keeps its Git data outside the folder ({common})."),
+            "remedy": "Open a folder that keeps its own Git data as the project.",
+            "remedy_zh": "\u{8bf7}\u{5c06}\u{81ea}\u{5e26} Git \u{6570}\u{636e}\u{7684}\u{6587}\u{4ef6}\u{5939}\u{4f5c}\u{4e3a}\u{9879}\u{76ee}\u{6253}\u{5f00}\u{3002}",
+            "code": "external_git_data",
+        });
+    }
+    if has_staged_without_commits {
+        return json!({
+            "ok": false,
+            "reason": format!(
+                "The Git repository {root} has staged files but no commits; Tofu does not \
+                 commit what someone else staged."
+            ),
+            "remedy": "Commit the staged files with your Git tool, or ask the person who staged them to, then delegate the work again.",
+            "remedy_zh": "\u{8be5}\u{4ed3}\u{5e93}\u{5df2}\u{6709}\u{6682}\u{5b58}\u{7684}\u{6587}\u{4ef6}\u{4f46}\u{8fd8}\u{6ca1}\u{6709}\u{63d0}\u{4ea4}\u{ff1b}Tofu \u{4e0d}\u{4f1a}\u{66ff}\u{4ed6}\u{4eba}\u{63d0}\u{4ea4}\u{6682}\u{5b58}\u{5185}\u{5bb9}\u{3002}\u{8bf7}\u{5148}\u{63d0}\u{4ea4}\u{8fd9}\u{4e9b}\u{6682}\u{5b58}\u{6587}\u{4ef6}\u{ff0c}\u{7136}\u{540e}\u{91cd}\u{65b0}\u{59d4}\u{6d3e}\u{3002}",
+            "code": "staged_without_commits",
+        });
+    }
+    json!({"ok": true})
+}
+
+pub fn mr_build_manifest(
+    shared: &[String],
+    skipped: &[String],
+    baseline: &str,
+    large_file_bytes: i64,
+    bulk_directory_files: i64,
+    nested_projects: Option<&str>,
+    shared_folders: &[String],
+) -> Value {
+    let mut data = Map::new();
+    data.insert("version".into(), json!(1));
+    data.insert("baseline".into(), json!(baseline));
+    data.insert("shared".into(), json!(shared));
+    data.insert("skipped".into(), json!(skipped));
+    data.insert(
+        "policy".into(),
+        json!({
+            "largeFileBytes": large_file_bytes,
+            "bulkDirectoryFiles": bulk_directory_files,
+        }),
+    );
+    if let Some(np) = nested_projects {
+        data.insert("nestedProjects".into(), json!(np));
+    }
+    if !shared_folders.is_empty() {
+        data.insert("sharedFolders".into(), json!(shared_folders));
+    }
+    Value::Object(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+
+    #[test]
+    fn path_classification_ancestors_outermost_and_credential_patterns() {
+        assert_eq!(ancestors("a/b/c.rs"), vec!["a", "a/b"]);
+        assert!(ancestors("root.rs").is_empty());
+
+        let out = outermost(&[
+            "data/sub/x".into(),
+            "data".into(),
+            "data-2/file".into(),
+            "build/a".into(),
+        ]);
+        assert_eq!(out, vec!["build/a", "data", "data-2/file"]);
+
+        assert_eq!(anchored_pattern("a/b"), Some("/a/b".into()));
+        assert_eq!(anchored_pattern("a/*.rs "), Some("/a/\\*.rs\\ ".into()));
+        assert_eq!(anchored_pattern("a\nb"), None);
+        assert_eq!(anchored_pattern(""), None);
+        assert!(source_file("src/lib.rs"));
+        assert!(source_file("dir/Makefile"));
+        assert!(!source_file("weights/model.bin"));
+
+        assert!(safe_relative_str("a/b/c.txt"));
+        assert!(!safe_relative_str(""));
+        assert!(!safe_relative_str("/abs/path"));
+        assert!(!safe_relative_str("a/../b"));
+        assert!(!safe_relative_str("a/\0b"));
+
+        let forbidden_parts: HashSet<String> = ["node_modules".into()].into_iter().collect();
+        let forbidden_roots: HashSet<String> = ["logs".into()].into_iter().collect();
+        assert!(runtime_path(
+            "logs/app.log",
+            ".tofu",
+            &forbidden_parts,
+            &forbidden_roots
+        ));
+        assert!(runtime_path(
+            "web/node_modules/x",
+            ".tofu",
+            &forbidden_parts,
+            &forbidden_roots
+        ));
+        assert!(runtime_path(
+            "src/a.pyc",
+            ".tofu",
+            &forbidden_parts,
+            &forbidden_roots
+        ));
+        assert!(!runtime_path(
+            "src/main.rs",
+            ".tofu",
+            &forbidden_parts,
+            &forbidden_roots
+        ));
+
+        let creds = checkpoint_credential_patterns(
+            &[
+                ".env".into(),
+                "config/.env.local".into(),
+                ".tofu-work/.env".into(),
+                "README.md".into(),
+            ],
+            &["*.log".into()],
+            ".tofu",
+        );
+        assert_eq!(creds, vec!["*.log", "!/.env", "!/config/.env.local"]);
+    }
+
+    #[test]
+    fn manifest_repo_layout_exclude_and_shared_folder_validation_enforced() {
+        let manifest = mr_build_manifest(
+            &["datasets".into()],
+            &["big.bin".into()],
+            "deadbeef",
+            10_000_000,
+            500,
+            Some("shared"),
+            &["datasets".into()],
+        );
+        assert!(validate_manifest(&manifest));
+        let mut bad_ver = manifest.clone();
+        bad_ver["version"] = json!(2);
+        assert!(!validate_manifest(&bad_ver));
+        let mut bad_np = manifest.clone();
+        bad_np["nestedProjects"] = json!("bogus");
+        assert!(!validate_manifest(&bad_np));
+        let mut bad_path = manifest;
+        bad_path["shared"] = json!(["../escape"]);
+        assert!(!validate_manifest(&bad_path));
+
+        assert_eq!(
+            mr_validate_repo_layout("/repo/sub", "/repo", "/repo/.git", false)["code"],
+            "inside_other_repository"
+        );
+        assert_eq!(
+            mr_validate_repo_layout("/wt", "/wt", "/main/.git", false)["code"],
+            "linked_worktree"
+        );
+        assert_eq!(
+            mr_validate_repo_layout("/repo", "/repo", "/external/gitdir", false)["code"],
+            "external_git_data"
+        );
+        assert_eq!(
+            mr_validate_repo_layout("/repo", "/repo", "/repo/.git", true)["code"],
+            "staged_without_commits"
+        );
+        assert_eq!(
+            mr_validate_repo_layout("/repo", "/repo", "/repo/.git", false)["ok"],
+            true
+        );
+
+        // write_exclude replaces only the managed section and preserves user lines
+        let dir = TempDirGuard::new("managed-repo-").unwrap();
+        let git_dir = dir.path().join(".git");
+        let exclude = git_dir.join("info/exclude");
+        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        fs::write(&exclude, "# user keep\n*.tmp\n").unwrap();
+        write_exclude(
+            git_dir.to_str().unwrap(),
+            &["datasets".into()],
+            &["big.bin".into()],
+            ".tofu",
+            ".tofu*",
+            &["node_modules".into()],
+            &["logs".into()],
+        )
+        .unwrap();
+        let first = fs::read_to_string(&exclude).unwrap();
+        assert!(first.contains("# user keep"));
+        assert!(first.contains("/datasets"));
+        assert!(first.contains("/big.bin"));
+        // Updating replaces the generated section cleanly without duplicating markers
+        write_exclude(
+            git_dir.to_str().unwrap(),
+            &["models".into()],
+            &[],
+            ".tofu",
+            ".tofu*",
+            &[],
+            &[],
+        )
+        .unwrap();
+        let second = fs::read_to_string(&exclude).unwrap();
+        assert!(second.contains("# user keep"));
+        assert!(!second.contains("/datasets"));
+        assert!(second.contains("/models"));
+        assert_eq!(second.matches(SECTION_BEGIN).count(), 1);
+
+        // validate_shared_folders rejects traversal and accepts real subdirectories
+        fs::create_dir_all(dir.path().join("shared_data")).unwrap();
+        let ok_sf =
+            validate_shared_folders(dir.path().to_str().unwrap(), &["shared_data".into()]).unwrap();
+        assert_eq!(
+            ok_sf,
+            json!({"ok": true, "folders": ["shared_data"]}),
+            "{ok_sf}"
+        );
+        let bad_sf = validate_shared_folders(dir.path().to_str().unwrap(), &["../outside".into()])
+            .unwrap_err();
+        assert!(
+            matches!(bad_sf, ProjectError::Value(ref msg) if msg.contains("relative path inside the project")),
+            "unexpected error for traversal shared folder: {bad_sf:?}"
+        );
+    }
 }

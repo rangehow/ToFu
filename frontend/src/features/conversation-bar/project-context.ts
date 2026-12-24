@@ -1,6 +1,13 @@
 /** Project location presentation for the unified bar. Server/project_state owns
  * roots and write policy; this view only projects them and invokes its commands.
  */
+import { isHiddenByWorldWorkspace } from '../../core/world-visibility';
+import {
+  setStableAttribute,
+  setStableData,
+  setStableHidden,
+  setStableText,
+} from '../../conversation/ui/renderers/stable-dom';
 import { createAnchoredDisclosure } from './disclosure';
 type Root = { path: string; readOnly: boolean };
 type Translate = (key: string, vars?: Record<string, string | number>) => string;
@@ -44,6 +51,33 @@ export function createProjectContext(ports: {
   const auto = bar.querySelector<HTMLButtonElement>('#autoApplyToggle')!;
   const name = trigger.querySelector<HTMLElement>('.project-location-name')!;
   const count = trigger.querySelector<HTMLElement>('.project-location-count')!;
+  const branchBadge = doc.createElement('span');
+  branchBadge.className = 'project-branch-badge';
+  branchBadge.hidden = true;
+  const branchIcon = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  branchIcon.setAttribute('width', '11');
+  branchIcon.setAttribute('height', '11');
+  branchIcon.setAttribute('viewBox', '0 0 24 24');
+  branchIcon.setAttribute('fill', 'none');
+  branchIcon.setAttribute('stroke', 'currentColor');
+  branchIcon.setAttribute('stroke-width', '2');
+  branchIcon.setAttribute('stroke-linecap', 'round');
+  branchIcon.setAttribute('stroke-linejoin', 'round');
+  branchIcon.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of [
+    ['path', { d: 'M6 3v12' }],
+    ['circle', { cx: '6', cy: '18', r: '3' }],
+    ['circle', { cx: '18', cy: '6', r: '3' }],
+    ['path', { d: 'M18 9a9 9 0 0 1-9 9' }],
+  ] as const) {
+    const el = doc.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    branchIcon.append(el);
+  }
+  const branchName = doc.createElement('span');
+  branchName.className = 'project-branch-name';
+  branchBadge.append(branchIcon, branchName);
+  bar.insertBefore(branchBadge, auto);
   const panel = doc.createElement('section');
   panel.id = 'projectContextPanel';
   panel.className = 'conversation-bar-panel project-context-panel';
@@ -51,9 +85,13 @@ export function createProjectContext(ports: {
   const disclosure = createAnchoredDisclosure({ anchor: trigger, panel });
   let roots: readonly Root[] = [];
   let status = '';
+  let branch = '';
   let fingerprint = '';
   let disposed = false;
   let frame = 0;
+  let pendingPaint = false;
+  let revealObserver: MutationObserver | undefined;
+  let watchingReveal = false;
   const shortName = (path: string): string => path.startsWith('remote:')
     ? path.slice(7) : (path.split(/[\\/]/).filter(Boolean).pop() || path);
   function gapOf(el: HTMLElement): number {
@@ -136,32 +174,85 @@ export function createProjectContext(ports: {
     count.textContent = previous;
     return width + gap;
   }
+  function stopWatchingReveal(): void {
+    if (!watchingReveal) return;
+    watchingReveal = false;
+    revealObserver?.disconnect();
+    win?.removeEventListener('hashchange', handleRevealCheck);
+    win?.removeEventListener('popstate', handleRevealCheck);
+  }
+  function handleRevealCheck(): void {
+    if (disposed || !pendingPaint || isHiddenByWorldWorkspace(bar)) return;
+    stopWatchingReveal();
+    schedulePaint();
+  }
+  function watchReveal(): void {
+    if (disposed || watchingReveal) return;
+    watchingReveal = true;
+    win?.addEventListener('hashchange', handleRevealCheck);
+    win?.addEventListener('popstate', handleRevealCheck);
+    if (win && 'MutationObserver' in win) {
+      if (!revealObserver) revealObserver = new win.MutationObserver(handleRevealCheck);
+      if (doc.body) {
+        revealObserver.observe(doc.body, {
+          attributes: true,
+          attributeFilter: ['data-workspace', 'data-conversation-dock'],
+        });
+      }
+      if (doc.documentElement) {
+        revealObserver.observe(doc.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-landing'],
+        });
+      }
+    }
+  }
   function paintLocation(): void {
     if (disposed) return;
+    if (isHiddenByWorldWorkspace(bar)) {
+      pendingPaint = true;
+      watchReveal();
+      return;
+    }
+    pendingPaint = false;
+    stopWatchingReveal();
+    if (frame && win) { win.cancelAnimationFrame(frame); frame = 0; }
     const active = roots.length > 0;
-    bar.dataset.active = String(active);
-    auto.hidden = !active;
-    name.removeAttribute('data-i18n');
-    trigger.removeAttribute('data-i18n-aria-label');
-    trigger.dataset.readOnly = String(active && roots[0].readOnly);
-    trigger.title = active ? roots.map(root => root.path).join('\n') : t('conversationBar.attachProject');
+    const attachLabel = active ? '' : t('conversationBar.attachProject');
+    setStableData(bar, 'active', String(active));
+    setStableHidden(auto, !active);
+    const showBranch = active && branch.length > 0;
+    setStableHidden(branchBadge, !showBranch);
+    setStableText(branchName, showBranch ? branch : '');
+    if (branchBadge.title !== (showBranch ? branch : '')) {
+      branchBadge.title = showBranch ? branch : '';
+    }
+    setStableAttribute(name, 'data-i18n', null);
+    setStableAttribute(trigger, 'data-i18n-aria-label', null);
+    setStableData(trigger, 'readOnly', String(active && roots[0].readOnly));
+    const nextTitle = active ? roots.map(root => root.path).join('\n') : attachLabel;
+    if (trigger.title !== nextTitle) trigger.title = nextTitle;
     if (!active) {
-      name.textContent = t('conversationBar.attachProject');
-      count.textContent = '';
-      count.hidden = true;
-      trigger.setAttribute('aria-label', t('conversationBar.attachProject'));
+      setStableText(name, attachLabel);
+      setStableText(count, '');
+      setStableHidden(count, true);
+      setStableAttribute(trigger, 'aria-label', attachLabel);
       return;
     }
     const names = roots.map(root => shortName(root.path));
-    let fitted = fitProjectLocationNames(names, nameSlot(), measureLabel, overflowReserve);
+    // Single-root projects never overflow; avoid eager nameSlot() getBoundingClientRect
+    // and getComputedStyle reads on every ResizeObserver pass.
+    let fitted = names.length === 1
+      ? { label: names[0], overflow: 0 }
+      : fitProjectLocationNames(names, nameSlot(), measureLabel, overflowReserve);
     // Chrome the slot math cannot see (strip padding, sibling margins,
     // container-query restyles) can leave the label wider than the share flex
     // actually grants. Refit against the granted width; never let CSS ellipsize
     // a name a shorter fitted label would have shown whole.
     for (let guard = 0; guard < 3; guard += 1) {
-      name.textContent = fitted.label;
-      count.textContent = fitted.overflow ? `+${fitted.overflow}` : '';
-      count.hidden = fitted.overflow < 1;
+      setStableText(name, fitted.label);
+      setStableText(count, fitted.overflow ? `+${fitted.overflow}` : '');
+      setStableHidden(count, fitted.overflow < 1);
       if (!win || names.length < 2) break;
       const granted = name.clientWidth;
       if (name.scrollWidth <= granted + 1) break;
@@ -171,10 +262,15 @@ export function createProjectContext(ports: {
       if (next.label === fitted.label && next.overflow === fitted.overflow) break;
       fitted = next;
     }
-    trigger.setAttribute('aria-label', t('conversationBar.projectLabel', { name: names.join(PROJECT_LOCATION_SEP) }));
+    setStableAttribute(trigger, 'aria-label', t('conversationBar.projectLabel', { name: names.join(PROJECT_LOCATION_SEP) }));
   }
   function schedulePaint(): void {
     if (disposed || frame) return;
+    if (isHiddenByWorldWorkspace(bar)) {
+      pendingPaint = true;
+      watchReveal();
+      return;
+    }
     if (!win) { paintLocation(); return; }
     frame = win.requestAnimationFrame(() => { frame = 0; if (!disposed) paintLocation(); });
   }
@@ -200,6 +296,12 @@ export function createProjectContext(ports: {
       row.append(path, permission);
       panel.append(row);
     });
+    if (branch) {
+      const branchNote = doc.createElement('p');
+      branchNote.className = 'project-context-branch';
+      branchNote.textContent = `git: ${branch}`;
+      panel.append(branchNote);
+    }
     if (status) {
       const note = doc.createElement('p');
       note.className = 'project-context-status';
@@ -239,44 +341,72 @@ export function createProjectContext(ports: {
     else { renderPanel(); disclosure.open(); }
   }
   trigger.addEventListener('click', toggle);
-  const Observer = win && 'ResizeObserver' in win ? win.ResizeObserver : undefined;
-  const resizeObserver = Observer ? new Observer(schedulePaint) : undefined;
-  const row = bar.parentElement;
-  resizeObserver?.observe(bar);
-  if (row && row !== bar) {
-    resizeObserver?.observe(row);
-    for (const child of Array.from(row.children)) {
-      if (child !== bar) resizeObserver?.observe(child);
-    }
+  let resizeObserver: ResizeObserver | undefined;
+  let mutationObserver: MutationObserver | undefined;
+  let observingResize = false;
+  let observedRow: HTMLElement | null = null;
+  function disconnectResize(): void {
+    if (!observingResize) return;
+    observingResize = false;
+    observedRow = null;
+    resizeObserver?.disconnect();
+    mutationObserver?.disconnect();
   }
-  const mutationObserver = win && row && row !== bar && 'MutationObserver' in win
-    ? new win.MutationObserver((records) => {
-      for (const record of records) {
-        for (const node of Array.from(record.addedNodes)) {
-          if (node.nodeType === 1) resizeObserver?.observe(node as Element);
-        }
+  function syncResizeObservation(): void {
+    if (disposed || roots.length < 2) {
+      disconnectResize();
+      return;
+    }
+    if (!win) return;
+    const row = bar.parentElement;
+    if (observingResize && observedRow === row) return;
+    if (observingResize) disconnectResize();
+    const Observer = 'ResizeObserver' in win ? win.ResizeObserver : undefined;
+    if (!resizeObserver && Observer) resizeObserver = new Observer(schedulePaint);
+    resizeObserver?.observe(bar);
+    if (row && row !== bar) {
+      resizeObserver?.observe(row);
+      for (const child of Array.from(row.children)) {
+        if (child !== bar) resizeObserver?.observe(child);
       }
-      schedulePaint();
-    }) : undefined;
-  if (row && row !== bar) mutationObserver?.observe(row, { childList: true });
+      if (!mutationObserver && 'MutationObserver' in win) {
+        mutationObserver = new win.MutationObserver((records) => {
+          if (!observingResize || disposed) return;
+          for (const record of records) {
+            for (const node of Array.from(record.addedNodes)) {
+              if (node.nodeType === 1 && node !== bar) resizeObserver?.observe(node as Element);
+            }
+          }
+          schedulePaint();
+        });
+      }
+      mutationObserver?.observe(row, { childList: true });
+    }
+    observingResize = Boolean(resizeObserver || mutationObserver);
+    observedRow = observingResize ? row : null;
+  }
 
-  const refreshLanguage = (): void => { fingerprint = ''; view.update({ roots, status }); };
+  const refreshLanguage = (): void => { fingerprint = ''; view.update({ roots, status, branch }); };
   win?.addEventListener('tofu:language-change', refreshLanguage);
   const view = {
-    update(value: { roots: readonly Root[]; status?: string }): void {
+    update(value: { roots: readonly Root[]; status?: string; branch?: string }): void {
       if (disposed) return;
       roots = value.roots;
       status = value.status || '';
-      const next = JSON.stringify([roots, status, t('conversationBar.attachProject')]);
+      branch = typeof value.branch === 'string' ? value.branch.trim() : '';
+      const next = JSON.stringify([roots, status, branch, t('conversationBar.attachProject')]);
       if (next !== fingerprint) { disclosure.close(true); fingerprint = next; }
+      syncResizeObservation();
       paintLocation();
     },
     destroy(): void {
       disposed = true;
+      pendingPaint = false;
+      stopWatchingReveal();
       if (frame && win) win.cancelAnimationFrame(frame);
       frame = 0;
-      resizeObserver?.disconnect();
-      mutationObserver?.disconnect();
+      disconnectResize();
+      branchBadge.remove();
       disclosure.destroy(); trigger.removeEventListener('click', toggle);
       win?.removeEventListener('tofu:language-change', refreshLanguage);
     },

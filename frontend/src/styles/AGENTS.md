@@ -52,14 +52,15 @@ the composed-sheet size budgets.
 - `08-*` owners separate Swarm, injections, signals, Scheduler/Timer panels,
   previews and round cards; the three `08-timer-receipt-*` owners pass strict
   tokens. `08-app-dialogs.css` belongs to the lazy dialog controller.
-  `10-*` owners separate project selection, optimizer previews and theme rules.
+  `10-*` owners separate project selection, log cleaning and theme rules.
   Unmigrated rule copies use exact manifest hashes, never a renewed allowlist.
 - `08-tool-group-*` and `08-tool-row-*` separate batch/timeline/history and row
   intent/attribution/evidence. `08-tool-search-*` own search evidence and motion.
 - Tool presentation styles: the ordered `09-*` owners separate command status,
   controls/output, approvals/diffs, memory/results/progress, project/conversation
-  receipts, guidance, failures/activity and WorkUnits. `09-slide-editor.css`
-  belongs to the lazy Slides entry; it never rides the conversation sheet.
+  receipts, guidance, failures/activity and WorkUnits. Unified Slide Studio
+  styles belong to Cinema Director (`35-cinema-director.css`); the legacy
+  parallel `09-slide-editor.css` overlay has been retired.
 - `03-pdf-reader.css` is imported by the shared PDF core; `24-paper-preview-*`
   separates shared reader chrome from preview sources/editors/proposals. The
   manifest names each direct component importer, covering Paper, chat preview

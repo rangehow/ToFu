@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  allocateSlots, deskTagY, fitOffice, layoutOffice, SEATS_PER_POD, shelfSlots, TAG_GAP, TAG_PILL, tagUnit, waitingSpots,
-  type Rect, type TeamShape,
+  allocateSlots, deskTagY, fitOffice, layoutOffice, MAP_PREVIEW_SEATS, MAP_ROOM_H, MAP_ROOM_W, MAP_ROOMS_PER_FLOOR,
+  mapFloorCount, MIN_READABLE_SCALE, MIN_WIDTH, sceneScale, SEATS_PER_POD, shelfSlots, TAG_GAP, TAG_PILL, tagUnit,
+  waitingSpots, type Rect, type TeamShape,
 } from './layout';
 
 const TEAMS: TeamShape[] = [
@@ -16,24 +17,45 @@ const overlap = (a: Rect, b: Rect) => a.x < b.x + b.w && b.x < a.x + a.w && a.y 
 const inside = (point: { x: number; y: number }, rect: Rect) =>
   point.x >= rect.x && point.x <= rect.x + rect.w && point.y >= rect.y && point.y <= rect.y + rect.h;
 
-describe('open-plan floor', () => {
+describe('two-level office map & studio room layouts', () => {
   for (const width of [1920, 1440, 1280, 1024, 768]) {
-    it(`gives every team a zone of desks that never overlaps another zone or the owner's office at ${width}px`, () => {
+    it(`gives every team a uniform non-overlapping studio room on the Map with one Company Atrium at ${width}px`, () => {
       const layout = layoutOffice(width, TEAMS);
+      expect(layout.mode).toBe('map');
       expect(layout.zones.map(zone => zone.key)).toEqual(['/router', '/harness', '/tofu', '/parallel', '/knowledge']);
       expect(layout.watchdog).not.toBeNull();
-      const rects = [layout.owner.room, ...layout.zones];
+      expect(layout.atrium).not.toBeNull();
+      // Zero procedural filler commons tiling.
+      expect(layout.commons).toEqual([]);
+
+      const rects = [layout.owner.room, layout.atrium!, ...layout.zones];
       rects.forEach((a, i) => rects.slice(i + 1).forEach(b => expect(overlap(a, b)).toBe(false)));
+
+      // Single Company Atrium holds the ONE lounge and ONE coffee bar inside its bounds without overlapping.
+      expect(overlap(layout.lounge, layout.bar)).toBe(false);
+      for (const facility of [layout.lounge, layout.bar]) {
+        expect(facility.x).toBeGreaterThanOrEqual(layout.atrium!.x);
+        expect(facility.y).toBeGreaterThanOrEqual(layout.atrium!.y);
+        expect(facility.x + facility.w).toBeLessThanOrEqual(layout.atrium!.x + layout.atrium!.w);
+        expect(facility.y + facility.h).toBeLessThanOrEqual(layout.atrium!.y + layout.atrium!.h);
+      }
+
       for (const zone of layout.zones) {
         expect(zone.x + zone.w).toBeLessThanOrEqual(layout.width);
         for (const seat of zone.seats) expect(inside(seat, zone)).toBe(true);
       }
-      expect(layout.zones.find(zone => zone.key === '/tofu')!.seats.length).toBeGreaterThanOrEqual(18);
+      // Project studios on the Map are uniform modules capped to MAP_PREVIEW_SEATS (6) preview seats.
+      const projects = layout.zones.filter(zone => zone.key !== '/router');
+      for (const zone of projects) {
+        expect(zone.w).toBe(MAP_ROOM_W);
+        expect(zone.h).toBe(MAP_ROOM_H);
+      }
+      expect(layout.zones.find(zone => zone.key === '/tofu')!.seats).toHaveLength(MAP_PREVIEW_SEATS);
       expect(layout.zones.find(zone => zone.key === '/harness')!.seats).toHaveLength(0);
     });
   }
 
-  it('lines people with an open owner question up in front of the office, beside the door and off every zone', () => {
+  it('lines people with an open owner question up in front of the owner office, clear of every room', () => {
     for (const width of [1920, 1280, 768]) {
       const layout = layoutOffice(width, TEAMS);
       const { room, door } = layout.owner;
@@ -45,14 +67,7 @@ describe('open-plan floor', () => {
         expect(spot.x).toBeGreaterThanOrEqual(room.x);
         for (const zone of layout.zones) expect(inside(spot, zone)).toBe(false);
       }
-      // The commons in front of the office keeps the line and the walk from the door down to the corridor clear.
-      const lobby = layoutOffice(width, TEAMS, 1400, 1).commons.find(area => area.key === 'commons:owner');
-      if (lobby) {
-        expect(lobby.y).toBeGreaterThan(spots[0].y + 30);
-        expect(lobby.x + lobby.w).toBeLessThan(door.x - 20);
-      }
     }
-    expect(layoutOffice(1920, TEAMS, 1400, 1).commons.some(area => area.key === 'commons:owner')).toBe(true);
   });
 
   it('fits the whiteboard and the trophy shelf inside the owner office, clear of the desk and of each other', () => {
@@ -71,119 +86,64 @@ describe('open-plan floor', () => {
     }
   });
 
-  it('fits the whole floor to the window: a short office drawn bigger, a crowded one laid out wider, never letterboxed', () => {
-    const small: TeamShape[] = [{ key: '/router', kind: 'router', seats: 2 }, { key: '/tofu', kind: 'project', seats: 6 }];
-    const { scale, layout } = fitOffice(1920, 1036, small);
-    expect(scale).toBeGreaterThan(1);
-    expect(layout.width * scale).toBeLessThanOrEqual(1920 + 0.5);
-    expect(layout.height * scale).toBeGreaterThanOrEqual(1036 - 1);
-    const crowded = fitOffice(1920, 1036, TEAMS.concat(Array.from({ length: 12 }, (_, i) => ({ key: `/p${i}`, kind: 'project' as const, seats: 40 }))));
-    expect(crowded.scale).toBeLessThan(1);
-    expect(crowded.layout.height * crowded.scale).toBeLessThanOrEqual(1036);
-    expect(crowded.layout.width * crowded.scale).toBeCloseTo(1920, -1);
-    expect(fitOffice(768, 900, small).scale).toBeCloseTo(0.6, 5);
+  it('keeps the Company Map readable and paginates large companies (>15 projects) across floors without ant-shrinking', () => {
+    expect(mapFloorCount(8)).toBe(1);
+    expect(mapFloorCount(15)).toBe(1);
+    expect(mapFloorCount(16)).toBe(2);
+    expect(mapFloorCount(30)).toBe(3);
+
+    const many = Array.from({ length: 28 }, (_, i) => ({ key: `/p${i}`, kind: 'project' as const, seats: 24 }));
+    const floor0 = fitOffice(1920, 1036, many, { kind: 'map', floor: 0 });
+    const floor1 = fitOffice(1920, 1036, many, { kind: 'map', floor: 1 });
+    const floor2 = fitOffice(1920, 1036, many, { kind: 'map', floor: 2 });
+    expect(floor0.layout.floors).toBe(3);
+    expect(floor0.layout.zones).toHaveLength(MAP_ROOMS_PER_FLOOR);
+    expect(floor1.layout.zones).toHaveLength(MAP_ROOMS_PER_FLOOR);
+    expect(floor2.layout.zones).toHaveLength(4);
+    // Readable scale stays high even for a 28-project company.
+    expect(floor0.scale).toBeGreaterThan(0.55);
+    expect(floor0.layout.height * floor0.scale).toBeLessThanOrEqual(1036 + 1);
   });
 
-  it('lays the teams out in rows of equal-height rooms that reach the right wall, with room to spare as a commons', () => {
-    for (const width of [1920, 1440, 1024]) {
-      const layout = layoutOffice(width, TEAMS);
-      const rows = new Map<number, typeof layout.zones>();
-      for (const zone of layout.zones) rows.set(zone.row, [...(rows.get(zone.row) || []), zone]);
-      for (const [row, zones] of rows) {
-        const last = zones[zones.length - 1];
-        const area = layout.commons.find(each => each.key === `commons:${row}`);
-        expect(area ? area.x + area.w : last.x + last.w).toBeCloseTo(layout.width - 40, 5);
-        for (const zone of zones) expect(zone.h).toBe(zones[0].h);
-        if (area) {
-          expect(area.x).toBeGreaterThan(last.x + last.w);
-          expect(area.h).toBe(last.h);
-        }
-      }
+  it('builds a full-scale Level-2 Project Studio Interior with all active worker pods, Incident Board, Break Corner, and Exit Door', () => {
+    const busy = fitOffice(1920, 1032, TEAMS, { kind: 'room', key: '/tofu' });
+    expect(busy.layout.mode).toBe('room');
+    expect(busy.layout.roomKey).toBe('/tofu');
+    expect(busy.layout.zones).toHaveLength(1);
+    const zone = busy.layout.zones[0];
+    expect(zone.key).toBe('/tofu');
+    expect(zone.seats.length).toBeGreaterThanOrEqual(18);
+    expect(zone.pods).toHaveLength(3);
+    expect(busy.layout.roomExtras).not.toBeNull();
+    expect(busy.layout.roomExtras!.huddleArea).toBeNull();
+    expect(waitingSpots(busy.layout)).toEqual([]);
+    for (const seat of zone.seats) expect(inside(seat, zone)).toBe(true);
+    // All stacked pod tag bands stay clear inside the studio room.
+    const pixel = 1 / busy.scale, half = (TAG_PILL * tagUnit(pixel)) / 2, clear = TAG_GAP * pixel - 1e-6;
+    for (let i = 0; i < zone.pods.length; i += 1) {
+      const seats = zone.seats.slice(i * SEATS_PER_POD, (i + 1) * SEATS_PER_POD);
+      const front = seats.find(s => s.facing === 'down')!;
+      const back = seats.find(s => s.facing === 'up')!;
+      expect(deskTagY(front, 1, pixel) - half - clear).toBeGreaterThanOrEqual(zone.lead.desk.y + zone.lead.desk.h);
+      expect(deskTagY(back, 1, pixel) + half + clear).toBeLessThanOrEqual(zone.y + zone.h);
     }
-    // A lone small team in the last row keeps a room its desks fill; the rest of the row is the commons.
-    const layout = layoutOffice(1920, TEAMS);
-    const knowledge = layout.zones.find(zone => zone.key === '/knowledge')!;
-    const area = layout.commons.find(each => each.key === `commons:${knowledge.row}`);
-    expect(area).toBeDefined();
-    expect(knowledge.w).toBeLessThan(area!.w);
+
+    // Idle studio gets a single central Huddle Table instead of empty pods or repeated couches.
+    const idle = fitOffice(1920, 1032, TEAMS, { kind: 'room', key: '/harness' });
+    expect(idle.layout.mode).toBe('room');
+    expect(idle.layout.zones[0].pods).toHaveLength(0);
+    expect(idle.layout.roomExtras!.huddleArea).not.toBeNull();
+    expect(idle.scale).toBeGreaterThanOrEqual(1);
   });
 
-  it('furnishes each commons inside its area, clear of the rooms, with furniture keyed by its place', () => {
-    for (const width of [1920, 1440]) {
-      for (const height of [0, 1400]) {
-        const layout = layoutOffice(width, TEAMS, height, 1);
-        const rooms = [layout.owner.room, ...layout.zones];
-        for (const area of layout.commons) {
-          for (const room of rooms) expect(overlap(area, room)).toBe(false);
-          const pieces = layout.decor.filter(item => item.key.startsWith(`${area.key}:`));
-          expect(pieces.length).toBeGreaterThan(0);
-          for (const piece of pieces) {
-            const box = { x: piece.x, y: piece.y, w: piece.w ?? 0, h: piece.h ?? 0 };
-            expect(box.x).toBeGreaterThanOrEqual(area.x);
-            expect(box.y).toBeGreaterThanOrEqual(area.y);
-            expect(box.x + box.w).toBeLessThanOrEqual(area.x + area.w);
-            expect(box.y + box.h).toBeLessThanOrEqual(area.y + area.h);
-          }
-        }
-        expect(new Set(layout.decor.map(item => item.key)).size).toBe(layout.decor.length);
-      }
-    }
-  });
-
-  it('keeps two lines of desk tags clear of each other, of the head desk and of the room edge at every fit zoom', () => {
-    const teams: TeamShape[] = [
-      { key: '/router', kind: 'router', seats: 3 }, { key: '/tofu', kind: 'project', seats: 21 },
-      { key: '/parallel', kind: 'project', seats: 7 }, { key: '/knowledge', kind: 'project', seats: 5 },
-      { key: '/watchdog', kind: 'watchdog', seats: 0 },
-    ];
-    let stacked = 0;
-    for (const [width, height] of [[800, 852], [1024, 700], [1366, 720], [1440, 852], [1920, 1032], [2560, 1400]]) {
+  it('uses the same geometry for scale selection and the rendered floor', () => {
+    const teams: TeamShape[] = Array.from({ length: 12 }, (_, i) => ({
+      key: String(i), kind: i === 0 ? 'watchdog' : 'project', seats: (i % 5) * SEATS_PER_POD,
+    }));
+    for (const [width, height] of [[1280, 1], [1440, 840], [1920, 1200], [4800, 3000]]) {
       const { scale, layout } = fitOffice(width, height, teams);
-      // The camera never zooms out past the fit, so the fit zoom is where tags are biggest on the floor.
-      const pixel = 1 / scale, half = (TAG_PILL * tagUnit(pixel)) / 2, clear = TAG_GAP * pixel - 1e-6;
-      for (const zone of layout.zones) {
-        const reach = zone.pods.map((pod, index) => {
-          const seats = zone.seats.slice(index * SEATS_PER_POD, (index + 1) * SEATS_PER_POD);
-          const front = seats.find(seat => seat.facing === 'down')!, back = seats.find(seat => seat.facing === 'up')!;
-          return { pod, top: deskTagY(front, 1, pixel) - half, bottom: deskTagY(back, 1, pixel) + half };
-        });
-        for (const upper of reach) {
-          expect(upper.bottom + clear).toBeLessThanOrEqual(zone.y + zone.h);
-          const lower = reach.find(each => each.pod.x === upper.pod.x && each.pod.y > upper.pod.y);
-          if (lower) { stacked += 1; expect(upper.bottom + clear).toBeLessThanOrEqual(lower.top); }
-          else if (!reach.some(each => each.pod.x === upper.pod.x && each.pod.y < upper.pod.y)) {
-            expect(upper.top - clear).toBeGreaterThanOrEqual(zone.lead.desk.y + zone.lead.desk.h);
-          }
-        }
-        for (const first of reach.filter(each => !reach.some(other => other.pod.x === each.pod.x && other.pod.y < each.pod.y))) {
-          expect(first.top - clear).toBeGreaterThanOrEqual(zone.lead.desk.y + zone.lead.desk.h);
-        }
-      }
-    }
-    expect(stacked).toBeGreaterThan(0);
-  });
-
-  it('stacks a team\'s pods when that lets the following teams share its row', () => {
-    const teams: TeamShape[] = [
-      { key: '/router', kind: 'router', seats: 0 }, { key: '/tofu', kind: 'project', seats: 16 },
-      { key: '/parallel', kind: 'project', seats: 8 }, { key: '/knowledge', kind: 'project', seats: 8 },
-    ];
-    const layout = layoutOffice(1920, teams, 0, 1);
-    expect(new Set(layout.zones.map(zone => zone.row))).toEqual(new Set([0]));
-    const tofu = layout.zones.find(zone => zone.key === '/tofu')!;
-    expect(new Set(tofu.pods.map(pod => pod.x)).size).toBe(1);
-  });
-
-  it('gives a window taller than the plan to the rooms, not to bare floor, keeping the sign and head desk at the top', () => {
-    const short = layoutOffice(1920, TEAMS, 0, 1);
-    const tall = layoutOffice(1920, TEAMS, 1600, 1);
-    expect(tall.height).toBe(1600);
-    const bottomStrip = short.height - (short.corridors[short.corridors.length - 1] + 22);
-    expect(tall.corridors[tall.corridors.length - 1] + 22).toBeCloseTo(tall.height - bottomStrip, 5);
-    for (const zone of tall.zones) {
-      const before = short.zones.find(each => each.key === zone.key)!;
-      expect(zone.h).toBeGreaterThan(before.h);
-      expect(zone.lead.desk.y - zone.y).toBeCloseTo(before.lead.desk.y - before.y, 5);
+      expect(layout).toEqual(layoutOffice(width, teams, height, scale));
+      expect(layout.zones.map(zone => zone.key)).toEqual(teams.slice(1).map(team => team.key));
     }
   });
 
@@ -194,4 +154,38 @@ describe('open-plan floor', () => {
     expect(second.get('d')).toBe(0);
   });
 
+  it('converges deterministically with finite geometry and bounded decor across extreme short viewports (0..400px) and 1..50 teams in both Map and Room modes', () => {
+    const heights = [0, 1, 10, 50, 100, 150, 200, 300, 400];
+    const teamCounts = [1, 4, 12, 25, 50];
+
+    for (const count of teamCounts) {
+      const teams: TeamShape[] = Array.from({ length: count }, (_, i) => ({
+        key: `/team-${i}`,
+        kind: i === 0 ? 'router' : 'project',
+        seats: ((i % 4) + 1) * SEATS_PER_POD,
+      }));
+      for (const h of heights) {
+        const { scale, layout } = fitOffice(1280, h, teams);
+        expect(Number.isFinite(scale)).toBe(true);
+        expect(scale).toBeGreaterThanOrEqual(MIN_READABLE_SCALE);
+        expect(scale).toBeLessThanOrEqual(1280 / MIN_WIDTH);
+        expect(Number.isFinite(layout.width) && layout.width >= MIN_WIDTH && layout.width <= 8_192).toBe(true);
+        expect(Number.isFinite(layout.height) && layout.height > 0).toBe(true);
+        expect(layout.decor.length).toBeLessThan(100);
+        for (const zone of layout.zones) {
+          expect(Number.isFinite(zone.x) && zone.x >= 0 && zone.x + zone.w <= layout.width).toBe(true);
+          expect(Number.isFinite(zone.y) && zone.y >= 0 && zone.y + zone.h <= layout.height).toBe(true);
+        }
+        // Also stress Room Interior mode for a heavily loaded team.
+        if (count >= 4) {
+          const roomFit = fitOffice(1280, h, teams, { kind: 'room', key: '/team-3' });
+          expect(Number.isFinite(roomFit.scale)).toBe(true);
+          expect(roomFit.scale).toBeGreaterThanOrEqual(MIN_READABLE_SCALE);
+          expect(roomFit.layout.mode).toBe('room');
+          expect(roomFit.layout.decor.length).toBeLessThan(20);
+        }
+      }
+    }
+    expect(sceneScale(768)).toBeCloseTo(0.6, 5);
+  });
 });

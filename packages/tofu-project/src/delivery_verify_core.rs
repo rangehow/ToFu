@@ -1,26 +1,32 @@
 //! Pure-Rust domain & filesystem helpers for:
-//! - `portable_sandbox.py`
-//! - `git_object_maintenance.py`
-//! - `git_inspection_execution.py`
-//! - `task_spares.py`
-//! - `delivery.py`
-//! - `task_delta_delivery.py`
-//! - `landing_verification.py`
-//! - `verification.py`
-//! - `integration_radar.py`
+//! - `portable_sandbox`
+//! - `git_object_maintenance`
+//! - `git_inspection_execution`
+//! - `task_spares`
+//! - `delivery`
+//! - `task_delta_delivery`
+//! - `landing_verification`
+//! - `verification`
+//! - `integration_radar`
 //!
 //! Zero `unsafe`, zero new crates.
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 use crate::error::{ProjectError, ProjectResult};
+use crate::fs_compat::read_regular_nofollow_bounded;
+use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+
+fn read_regular_utf8_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_regular_nofollow_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Shared small utilities (POSIX shlex.quote, path norm/realpath)
@@ -118,20 +124,13 @@ fn realpath_like(p: &Path) -> PathBuf {
 }
 
 fn is_executable_file(p: &Path) -> bool {
-    let Ok(meta) = fs::metadata(p) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    crate::fs_compat::is_executable_file(p)
 }
 
-fn sha256_hex(s: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(s.as_bytes());
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  1. portable_sandbox.py
+//  1. portable_sandbox
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn ps_which(binary: &str, path_env: &str) -> Option<String> {
@@ -211,12 +210,9 @@ pub fn ps_ensure_shim_dir(workspace: &str, path_env: &str) -> Value {
         };
         let path = shim_dir.join(name);
         let body = render_shim(verb, &real);
-        let existing = fs::read_to_string(&path).ok();
+        let existing = read_regular_utf8_bounded(&path, MAX_PAYLOAD_BYTES as u64).ok();
         if existing.as_deref() != Some(body.as_str()) {
-            if let Err(e) = fs::write(&path, &body) {
-                return json!({"shim_dir": Value::Null, "error": e.to_string()});
-            }
-            if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o755)) {
+            if let Err(e) = crate::state_file::write_atomic_mode(&path, body.as_bytes(), 0o755) {
                 return json!({"shim_dir": Value::Null, "error": e.to_string()});
             }
         }
@@ -286,11 +282,22 @@ pub fn ps_wrap_bwrap(
             let cache_p = realpath_like(Path::new(raw_cache));
             let private = fs::symlink_metadata(&cache_p)
                 .map(|m| {
-                    cache_p.is_absolute()
-                        && m.file_type().is_dir()
-                        && !m.file_type().is_symlink()
-                        && m.uid() == current_uid
-                        && (m.permissions().mode() & 0o077) == 0
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        cache_p.is_absolute()
+                            && m.file_type().is_dir()
+                            && !m.file_type().is_symlink()
+                            && m.uid() == current_uid
+                            && (m.permissions().mode() & 0o077) == 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = current_uid;
+                        cache_p.is_absolute()
+                            && m.file_type().is_dir()
+                            && !m.file_type().is_symlink()
+                    }
                 })
                 .unwrap_or(false);
             if private {
@@ -319,7 +326,7 @@ pub fn ps_wrap_bwrap(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  2. git_object_maintenance.py
+//  2. git_object_maintenance
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn gom_parse_object_counts(stdout: &str) -> Map<String, Value> {
@@ -450,7 +457,7 @@ pub fn gom_format_report(
 
 pub fn gom_read_record(common_dir: &str) -> Value {
     let p = Path::new(common_dir).join("tofu-maintenance.json");
-    match fs::read_to_string(&p)
+    match read_regular_utf8_bounded(&p, MAX_PAYLOAD_BYTES as u64)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
     {
@@ -473,17 +480,15 @@ pub fn gom_record_pass(
         "packsAfter": after.get("packs").and_then(Value::as_i64).unwrap_or(0),
         "expireDays": expire_days,
     });
-    let staged = common.join(format!(".tofu-maintenance.json.{pid}"));
+    let _ = pid;
     let target = common.join("tofu-maintenance.json");
     let body = format!(
         "{}\n",
         serde_json::to_string(&record)
             .map_err(|e| ProjectError::value(format!("json encode failed: {e}")))?
     );
-    fs::write(&staged, body)
-        .map_err(|e| ProjectError::os(format!("write {}: {e}", staged.display())))?;
-    fs::rename(&staged, &target)
-        .map_err(|e| ProjectError::os(format!("rename {}: {e}", target.display())))?;
+    crate::state_file::write_atomic(&target, body.as_bytes())
+        .map_err(|e| ProjectError::os(format!("write {}: {e}", target.display())))?;
     Ok(())
 }
 
@@ -533,7 +538,7 @@ pub fn gom_due_reason(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  3. git_inspection_execution.py
+//  3. git_inspection_execution
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn gie_in_command_text(
@@ -604,7 +609,7 @@ pub fn gie_resolve_index_path(
     if marker.is_dir() {
         return Ok(Some(marker.join("index").to_string_lossy().into_owned()));
     }
-    let pointer = fs::read_to_string(&marker)
+    let pointer = read_regular_utf8_bounded(&marker, MAX_GIT_POINTER_BYTES)
         .map_err(|e| ProjectError::os(format!("Cannot resolve private Git index source: {e}")))?;
     let trimmed = pointer.trim();
     let Some(rest) = trimmed.strip_prefix("gitdir: ") else {
@@ -693,7 +698,7 @@ pub fn gie_rewrite_segments(command: &str, plans: &[Value]) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  4. task_spares.py
+//  4. task_spares
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn ts_scratch_path(
@@ -744,7 +749,7 @@ pub fn ts_list_spares(directory: &str, prefix: &str) -> Vec<String> {
 
 pub fn ts_admin_dir(checkout: &str) -> Option<String> {
     let co = Path::new(checkout);
-    let marker = fs::read_to_string(co.join(".git")).ok()?;
+    let marker = read_regular_utf8_bounded(&co.join(".git"), MAX_GIT_POINTER_BYTES).ok()?;
     let trimmed = marker.trim();
     let rest = trimmed.strip_prefix("gitdir:")?.trim();
     let p = Path::new(rest);
@@ -764,7 +769,8 @@ pub fn ts_spare_head(spare: &str) -> String {
     let Some(admin) = ts_admin_dir(spare) else {
         return String::new();
     };
-    let Ok(raw) = fs::read_to_string(Path::new(&admin).join("HEAD")) else {
+    let Ok(raw) = read_regular_utf8_bounded(&Path::new(&admin).join("HEAD"), MAX_GIT_POINTER_BYTES)
+    else {
         return String::new();
     };
     let val = raw.trim();
@@ -798,18 +804,16 @@ pub fn ts_sorted_spares_for_take(directory: &str, prefix: &str, revision: &str) 
 }
 
 pub fn ts_name_repository(directory: &str, root: &str, suffix: &str) -> ProjectResult<()> {
+    let _ = suffix;
     let dir = Path::new(directory);
     let marker = dir.join(".repository");
-    if let Ok(existing) = fs::read_to_string(&marker) {
+    if let Ok(existing) = read_regular_utf8_bounded(&marker, MAX_GIT_POINTER_BYTES) {
         if existing == root {
             return Ok(());
         }
     }
-    let staged = dir.join(format!(".repository.{suffix}"));
-    fs::write(&staged, root)
-        .map_err(|e| ProjectError::os(format!("write {}: {e}", staged.display())))?;
-    fs::rename(&staged, &marker)
-        .map_err(|e| ProjectError::os(format!("rename {}: {e}", marker.display())))?;
+    crate::state_file::write_atomic(&marker, root.as_bytes())
+        .map_err(|e| ProjectError::os(format!("write {}: {e}", marker.display())))?;
     Ok(())
 }
 
@@ -823,7 +827,8 @@ pub fn ts_discover_warm_roots(local_root: &str, marker_name: &str) -> Vec<Value>
         if !p.is_dir() {
             continue;
         }
-        let Ok(root_s) = fs::read_to_string(p.join(marker_name)) else {
+        let Ok(root_s) = read_regular_utf8_bounded(&p.join(marker_name), MAX_GIT_POINTER_BYTES)
+        else {
             continue;
         };
         if Path::new(&root_s).is_dir() {
@@ -883,7 +888,7 @@ pub fn ts_all_spares_oldest_first(local_root: &str, prefix: &str) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  5. delivery.py
+//  5. delivery
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn receipt_of(row: &Value) -> Option<&Map<String, Value>> {
@@ -1015,14 +1020,7 @@ pub fn del_canonical_delivery(origin: &Value) -> bool {
 }
 
 fn is_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(v)
 }
 
 pub fn del_legacy_receipt_flags(receipt: &Value) -> Value {
@@ -1164,16 +1162,14 @@ pub fn del_settle_precheck(row: &Value, receipt: &Value) -> Value {
 
 pub fn del_delivered_commit_fields(row: &Value) -> Value {
     let origin = row.get("origin").cloned().unwrap_or_else(|| json!({}));
-    let rec = origin.get("delivery").and_then(Value::as_object);
-    if rec
-        .and_then(|r| r.get("taskOutcome"))
-        .and_then(Value::as_str)
-        != Some("completed")
+    let Some(rec) = origin.get("delivery").and_then(Value::as_object) else {
+        return json!({"eligible": false});
+    };
+    if rec.get("taskOutcome").and_then(Value::as_str) != Some("completed")
         || !del_canonical_delivery(&origin)
     {
         return json!({"eligible": false});
     }
-    let rec = rec.unwrap();
     let (branch, commit) = if rec.get("publicationMode").and_then(Value::as_str)
         != Some("working_tree")
         || rec.get("phase").and_then(Value::as_str) == Some("no_changes")
@@ -1293,7 +1289,7 @@ pub fn del_resume_row_plan(row: &Value, before: &Value) -> &'static str {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  6. task_delta_delivery.py
+//  6. task_delta_delivery
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn tdd_retired_placeholder_walk(
@@ -1594,18 +1590,18 @@ pub fn tdd_hold_observation_stats(
                 return Err(ProjectError::os(format!("lstat {}: {e}", file.display())));
             }
             Ok(meta) => {
-                let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
-                let ctime_ns = meta.ctime() * 1_000_000_000 + meta.ctime_nsec();
+                let mtime_ns = crate::fs_compat::meta_mtime_ns(&meta);
+                let ctime_ns = crate::fs_compat::meta_ctime_ns(&meta);
                 if mtime_ns.max(ctime_ns) >= racy_from_ns {
                     return Ok(Value::Null);
                 }
                 identities.push(json!([
-                    meta.mode(),
-                    meta.size(),
+                    crate::fs_compat::meta_mode(&meta),
+                    meta.len(),
                     mtime_ns,
                     ctime_ns,
-                    meta.ino(),
-                    meta.dev(),
+                    crate::fs_compat::meta_ino(&meta),
+                    crate::fs_compat::meta_dev(&meta),
                 ]));
             }
         }
@@ -1704,7 +1700,7 @@ pub fn tdd_delivery_commit_message(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  7. landing_verification.py
+//  7. landing_verification
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn lv_bridge_deps(top: &str, root: &str) -> ProjectResult<()> {
@@ -1729,7 +1725,7 @@ pub fn lv_bridge_deps(top: &str, root: &str) -> ProjectResult<()> {
             }
         }
         if fs::symlink_metadata(&target).is_err() {
-            symlink(&source, &target).map_err(|e| {
+            crate::fs_compat::symlink_auto(&source, &target).map_err(|e| {
                 ProjectError::os(format!(
                     "symlink {} -> {}: {e}",
                     target.display(),
@@ -1836,7 +1832,7 @@ pub fn lv_read_observations(directory: &str) -> Vec<Value> {
     files.sort();
     let mut lines = Vec::new();
     for path in files {
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(text) = read_regular_utf8_bounded(&path, MAX_PAYLOAD_BYTES as u64) else {
             continue;
         };
         for line in text.lines() {
@@ -2043,7 +2039,6 @@ pub fn lv_missing_evidence(
     reasons.join("; ")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn lv_record_batch_summary(
     chosen: &[String],
     recorded_tests: &[String],
@@ -2231,7 +2226,7 @@ pub fn lv_build_base_test_env(environ_map: &Value, target_python: &str) -> Value
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  8. verification.py
+//  8. verification
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn ver_plan_select(selected: &[String], entries: &Value) -> Value {
@@ -2372,7 +2367,7 @@ pub fn ver_format_cli_output(result: &Value, command: &str) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  9. integration_radar.py
+//  9. integration_radar
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn path_within(path: &str, directory: &str) -> bool {
@@ -2419,39 +2414,48 @@ pub fn radar_find_checkout(directory: &str, ceiling_env: &str) -> Value {
         let marker = candidate.join(".git");
         let git_dir_raw = if marker.is_dir() {
             Some(marker)
-        } else if marker.is_file() {
-            let Ok(bytes) = fs::read(&marker) else {
-                return Value::Null;
-            };
-            let text = String::from_utf8_lossy(&bytes);
-            let trimmed = text.trim();
-            let Some(rest) = trimmed.strip_prefix("gitdir:") else {
-                return Value::Null;
-            };
-            let p = PathBuf::from(rest.trim());
-            Some(if p.is_absolute() {
-                p
-            } else {
-                candidate.join(p)
-            })
         } else {
-            None
+            match read_regular_nofollow_bounded(&marker, MAX_GIT_POINTER_BYTES) {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let trimmed = text.trim();
+                    let Some(rest) = trimmed.strip_prefix("gitdir:") else {
+                        return Value::Null;
+                    };
+                    let p = PathBuf::from(rest.trim());
+                    Some(if p.is_absolute() {
+                        p
+                    } else {
+                        candidate.join(p)
+                    })
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
+                Err(_) => return Value::Null,
+            }
         };
         if let Some(gd_raw) = git_dir_raw {
             let git_dir = realpath_like(&gd_raw);
             let mut common_dir = git_dir.clone();
             let commondir_file = git_dir.join("commondir");
-            if commondir_file.is_file() {
-                let Ok(val_raw) = fs::read_to_string(&commondir_file) else {
-                    return Value::Null;
-                };
-                let val = val_raw.trim();
-                let cd_raw = if Path::new(val).is_absolute() {
-                    PathBuf::from(val)
-                } else {
-                    git_dir.join(val)
-                };
-                common_dir = realpath_like(&cd_raw);
+            match read_regular_utf8_bounded(&commondir_file, MAX_GIT_POINTER_BYTES) {
+                Ok(val_raw) => {
+                    let val = val_raw.trim();
+                    let cd_raw = if Path::new(val).is_absolute() {
+                        PathBuf::from(val)
+                    } else {
+                        git_dir.join(val)
+                    };
+                    common_dir = realpath_like(&cd_raw);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Value::Null,
             }
             let root = realpath_like(candidate);
             if beyond_git_ceiling(&start, &root, ceiling_env) {
@@ -2497,45 +2501,22 @@ pub fn radar_known_paths_parse(data: &Value, checkout_root: &str, schema_version
 }
 
 pub fn radar_write_json_atomic(path_str: &str, value: &Value, nonce: &str) -> ProjectResult<()> {
+    let _ = nonce;
     let target = Path::new(path_str);
-    let parent = target
+    let _parent = target
         .parent()
         .ok_or_else(|| ProjectError::os("radar write path has no parent"))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| ProjectError::os(format!("mkdir {}: {e}", parent.display())))?;
-    let tmp = parent.join(format!(".tmp-{nonce}"));
     // Sort keys recursively to match Python `json.dump(..., sort_keys=True, ensure_ascii=False)`.
     let sorted = sort_json_value(value);
     let body = serde_json::to_string(&sorted)
         .map_err(|e| ProjectError::value(format!("json encode: {e}")))?;
-    if let Err(e) = fs::write(&tmp, body) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ProjectError::os(format!("write {}: {e}", tmp.display())));
-    }
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ProjectError::os(format!(
-            "rename {}: {e}",
-            target.display()
-        )));
-    }
+    crate::state_file::write_atomic(target, body.as_bytes())
+        .map_err(|e| ProjectError::os(format!("write {}: {e}", target.display())))?;
     Ok(())
 }
 
 fn sort_json_value(v: &Value) -> Value {
-    match v {
-        Value::Object(m) => {
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            let mut out = Map::with_capacity(m.len());
-            for k in keys {
-                out.insert(k.clone(), sort_json_value(&m[k]));
-            }
-            Value::Object(out)
-        }
-        Value::Array(a) => Value::Array(a.iter().map(sort_json_value).collect()),
-        other => other.clone(),
-    }
+    tofu_contracts::py_compat::sort_json_value(v)
 }
 
 pub fn radar_format_landing_notice(
@@ -2588,5 +2569,447 @@ mod tests {
         assert_eq!(shlex_quote("a/b-c_1.txt"), "a/b-c_1.txt");
         assert_eq!(shlex_quote("hello world"), "'hello world'");
         assert_eq!(shlex_quote("it's"), "'it'\"'\"'s'");
+    }
+
+    #[test]
+    fn gom_counts_record_and_gie_index_rules_work_end_to_end() {
+        let counts = gom_parse_object_counts(
+            "count: 120\nsize: 480\nin-pack: 5000\npacks: 3\nsize-pack: 12000\n",
+        );
+        assert_eq!(counts["count"], 120);
+        assert_eq!(counts["packs"], 3);
+        let formatted = gom_format_counts("before", &Value::Object(counts.clone()));
+        assert_eq!(
+            formatted,
+            "before: loose=120 loose_kib=480 packs=3 pack_kib=12000 garbage=0"
+        );
+
+        let dir = crate::tempdir_guard::TempDirGuard::new("gom-rec-").unwrap();
+        let common_str = dir.path().to_str().unwrap();
+        assert_eq!(gom_read_record(common_str), Value::Null);
+        gom_record_pass(
+            common_str,
+            &json!({"count": 0, "packs": 1, "in-pack": 5120}),
+            14,
+            1005.0,
+            1000,
+        )
+        .unwrap();
+        let rec = gom_read_record(common_str);
+        assert_eq!(rec["looseAfter"], 0);
+        assert_eq!(rec["packsAfter"], 1);
+        assert_eq!(rec["expireDays"], 14);
+
+        assert!(gie_observes_index("status", &[]));
+        assert!(gie_observes_index("diff", &["--cached".into()]));
+        assert!(!gie_observes_index("log", &["-n".into(), "5".into()]));
+        assert!(!gie_refreshes_despite_optional_locks("status", &[]));
+        assert!(gie_refreshes_despite_optional_locks("diff", &[]));
+        assert!(gie_refreshes_despite_optional_locks(
+            "describe",
+            &["--dirty".into()]
+        ));
+    }
+
+    #[test]
+    fn delivery_state_transitions_conflict_formatting_and_landing_notices() {
+        assert_eq!(
+            del_turn_outcome(
+                &json!({"attemptId": "a1", "status": "interrupted"}),
+                &json!({"currentAttemptId": "a1", "settlement": {"cause": "server_restart"}}),
+                "retry_after_restart",
+                &["user_abort".into()],
+            ),
+            "retry_after_restart"
+        );
+        assert_eq!(
+            del_turn_outcome(
+                &json!({"attemptId": "a1", "status": "failed"}),
+                &json!({"currentAttemptId": "a1", "settlement": {"cause": "user_abort"}}),
+                "retry_after_restart",
+                &["user_abort".into()],
+            ),
+            "cancelled"
+        );
+        assert_eq!(
+            del_turn_outcome(
+                &json!({"attemptId": "old", "status": "failed"}),
+                &json!({"currentAttemptId": "new"}),
+                "retry_after_restart",
+                &[],
+            ),
+            ""
+        );
+
+        let perm = del_classify_exception("Operation is forbidden by policy", Some("publish"));
+        assert_eq!(perm["state"], "failed");
+        assert_eq!(perm["phase"], "publish");
+        let transient = del_classify_exception("transient lock timeout", None);
+        assert_eq!(transient["state"], "blocked");
+        assert_eq!(transient["phase"], "checkpoint");
+
+        assert_eq!(
+            del_resume_row_plan(
+                &json!({"state": "completed"}),
+                &json!({"state": "delivered"})
+            ),
+            "delivered"
+        );
+        assert_eq!(
+            del_resume_row_plan(
+                &json!({"state": "running"}),
+                &json!({"state": "pending", "phase": "checkpoint"})
+            ),
+            "settle"
+        );
+        assert_eq!(
+            del_resume_row_plan(
+                &json!({"state": "completed"}),
+                &json!({"state": "blocked", "phase": "publish"})
+            ),
+            "deliver"
+        );
+        assert_eq!(
+            del_resume_row_plan(&json!({"state": "completed"}), &json!({"state": "failed"})),
+            "skip"
+        );
+
+        let msg = tdd_format_merge_conflict(
+            &["src/a.rs".into(), "static/app-runtime.js".into()],
+            &json!({"src/a.rs": "both modified"}),
+            &["static/app-runtime.js".into()],
+        );
+        assert!(msg.contains("src/a.rs (both modified)"), "{msg}");
+        assert!(msg.contains("1 generated outputs rebuild"), "{msg}");
+
+        let no_chg = tdd_delivered_without_publication(
+            Some("cp1"),
+            &json!({}),
+            "head1",
+            false,
+            "cp1",
+            false,
+            false,
+        );
+        assert_eq!(no_chg["state"], "delivered");
+        assert_eq!(no_chg["phase"], "no_changes");
+
+        let shared_notice = radar_format_landing_notice(
+            "feat/x",
+            "refs/heads/main",
+            "abcdef1234567890",
+            "Add feature",
+            &["src/lib.rs".into()],
+            true,
+        );
+        assert!(shared_notice.contains("feat/x landed on main (merge abcdef1234"));
+        assert!(shared_notice.contains("shared checkout"));
+
+        let branch_notice = radar_format_landing_notice(
+            "feat/x",
+            "refs/heads/main",
+            "abcdef1234567890",
+            "Add feature",
+            &["src/lib.rs".into()],
+            false,
+        );
+        assert!(branch_notice.contains("Merge main into your branch"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_fifos_and_writes_atomically() {
+        use crate::fs_compat::make_fifo;
+        use crate::state_file::run_nonblocking_fifo;
+        use crate::tempdir_guard::TempDirGuard;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = TempDirGuard::new("del-ver-nf-").unwrap();
+        let fake_bin = dir.path().join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let fake_rm = fake_bin.join("rm");
+        fs::write(&fake_rm, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_rm, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ws = dir.path().join("ws");
+        let shim_dir = ws.join(".tofu_sandbox/bin");
+        fs::create_dir_all(&shim_dir).unwrap();
+        let shim_rm = shim_dir.join("rm");
+
+        let victim = dir.path().join("victim-rm");
+        fs::write(&victim, b"keep-me").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&victim, &shim_rm).unwrap();
+        let res = ps_ensure_shim_dir(&ws.to_string_lossy(), &fake_bin.to_string_lossy());
+        assert_eq!(res["error"], Value::Null, "{res}");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let shim_meta = fs::symlink_metadata(&shim_rm).unwrap();
+        assert!(shim_meta.file_type().is_file());
+        assert_eq!(shim_meta.permissions().mode() & 0o777, 0o755);
+
+        let exact_body = fs::read(&shim_rm).unwrap();
+        let victim_same = dir.path().join("victim-rm-same");
+        fs::write(&victim_same, &exact_body).unwrap();
+        fs::remove_file(&shim_rm).unwrap();
+        symlink(&victim_same, &shim_rm).unwrap();
+        let res2 = ps_ensure_shim_dir(&ws.to_string_lossy(), &fake_bin.to_string_lossy());
+        assert_eq!(res2["error"], Value::Null, "{res2}");
+        assert!(fs::symlink_metadata(&shim_rm)
+            .unwrap()
+            .file_type()
+            .is_file());
+
+        fs::remove_file(&shim_rm).unwrap();
+        make_fifo(&shim_rm);
+        let (ws_s, fb_s) = (
+            ws.to_string_lossy().into_owned(),
+            fake_bin.to_string_lossy().into_owned(),
+        );
+        let res3 = run_nonblocking_fifo(&shim_rm, "ps_ensure_shim_dir", move || {
+            ps_ensure_shim_dir(&ws_s, &fb_s)
+        });
+        assert_eq!(res3["error"], Value::Null, "{res3}");
+        let shim_meta3 = fs::symlink_metadata(&shim_rm).unwrap();
+        assert!(shim_meta3.file_type().is_file());
+        assert_eq!(shim_meta3.permissions().mode() & 0o777, 0o755);
+
+        // gom_record_pass & gom_read_record
+        let gom_dir = dir.path().join("gom");
+        fs::create_dir_all(&gom_dir).unwrap();
+        let gom_s = gom_dir.to_string_lossy().into_owned();
+        let gom_vt = dir.path().join("gom-vt");
+        let gom_vs = dir.path().join("gom-vs");
+        fs::write(&gom_vt, b"keep-t").unwrap();
+        fs::write(&gom_vs, b"keep-s").unwrap();
+        symlink(&gom_vt, gom_dir.join("tofu-maintenance.json")).unwrap();
+        symlink(&gom_vs, gom_dir.join(".tofu-maintenance.json.4242")).unwrap();
+        gom_record_pass(&gom_s, &json!({"count": 1, "packs": 2}), 7, 10.0, 4242).unwrap();
+        assert_eq!(fs::read(&gom_vt).unwrap(), b"keep-t");
+        assert_eq!(fs::read(&gom_vs).unwrap(), b"keep-s");
+        assert!(fs::symlink_metadata(gom_dir.join("tofu-maintenance.json"))
+            .unwrap()
+            .file_type()
+            .is_file());
+
+        let valid_gom = dir.path().join("valid-gom.json");
+        fs::write(&valid_gom, r#"{"looseAfter":1}"#).unwrap();
+        fs::remove_file(gom_dir.join("tofu-maintenance.json")).unwrap();
+        symlink(&valid_gom, gom_dir.join("tofu-maintenance.json")).unwrap();
+        assert_eq!(gom_read_record(&gom_s), Value::Null);
+        fs::remove_file(gom_dir.join("tofu-maintenance.json")).unwrap();
+        let gom_fifo = gom_dir.join("tofu-maintenance.json");
+        make_fifo(&gom_fifo);
+        let gs = gom_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&gom_fifo, "gom_read_record", move || gom_read_record(&gs)),
+            Value::Null
+        );
+
+        // gie_resolve_index_path, ts_admin_dir, ts_spare_head, radar_find_checkout
+        let admin = dir.path().join("admin");
+        let common = dir.path().join("common");
+        fs::create_dir_all(&admin).unwrap();
+        fs::create_dir_all(&common).unwrap();
+        let co = dir.path().join("co");
+        fs::create_dir_all(&co).unwrap();
+        let co_s = co.to_string_lossy().into_owned();
+        let real_ptr = dir.path().join("real-ptr");
+        fs::write(&real_ptr, format!("gitdir: {}\n", admin.display())).unwrap();
+        symlink(&real_ptr, co.join(".git")).unwrap();
+        assert!(gie_resolve_index_path(&co_s, None, None, Some(&co_s)).is_err());
+        assert_eq!(ts_admin_dir(&co_s), None);
+        assert_eq!(radar_find_checkout(&co_s, ""), Value::Null);
+        fs::remove_file(co.join(".git")).unwrap();
+
+        let git_fifo = co.join(".git");
+        make_fifo(&git_fifo);
+        let c1 = co_s.clone();
+        assert!(
+            run_nonblocking_fifo(&git_fifo, "gie_resolve_index_path", move || {
+                gie_resolve_index_path(&c1, None, None, Some(&c1))
+            })
+            .is_err()
+        );
+        let c2 = co_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&git_fifo, "ts_admin_dir", move || ts_admin_dir(&c2)),
+            None
+        );
+        let c3 = co_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&git_fifo, "radar_find_checkout .git", move || {
+                radar_find_checkout(&c3, "")
+            }),
+            Value::Null
+        );
+
+        fs::remove_file(&git_fifo).unwrap();
+        fs::write(co.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        let real_head = dir.path().join("real-head");
+        fs::write(&real_head, format!("{}\n", "a".repeat(40))).unwrap();
+        symlink(&real_head, admin.join("HEAD")).unwrap();
+        assert_eq!(ts_spare_head(&co_s), "");
+        fs::remove_file(admin.join("HEAD")).unwrap();
+        let head_fifo = admin.join("HEAD");
+        make_fifo(&head_fifo);
+        let c4 = co_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&head_fifo, "ts_spare_head", move || ts_spare_head(&c4)),
+            ""
+        );
+
+        let real_cd = dir.path().join("real-cd");
+        fs::write(&real_cd, format!("{}\n", common.display())).unwrap();
+        symlink(&real_cd, admin.join("commondir")).unwrap();
+        assert_eq!(radar_find_checkout(&co_s, ""), Value::Null);
+        fs::remove_file(admin.join("commondir")).unwrap();
+        let cd_fifo = admin.join("commondir");
+        make_fifo(&cd_fifo);
+        let c5 = co_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&cd_fifo, "radar_find_checkout commondir", move || {
+                radar_find_checkout(&c5, "")
+            }),
+            Value::Null
+        );
+
+        // ts_name_repository & ts_discover_warm_roots
+        let warm_root = dir.path().join("warm-root");
+        let warm_entry = warm_root.join("slot-1");
+        let real_repo = dir.path().join("real-repo");
+        fs::create_dir_all(&warm_entry).unwrap();
+        fs::create_dir_all(&real_repo).unwrap();
+        let repo_s = real_repo.to_string_lossy().into_owned();
+        let repo_vt = dir.path().join("repo-vt");
+        let repo_vs = dir.path().join("repo-vs");
+        fs::write(&repo_vt, &repo_s).unwrap();
+        fs::write(&repo_vs, b"keep-s").unwrap();
+        symlink(&repo_vt, warm_entry.join(".repository")).unwrap();
+        symlink(&repo_vs, warm_entry.join(".repository.sfx")).unwrap();
+        assert!(ts_discover_warm_roots(&warm_root.to_string_lossy(), ".repository").is_empty());
+        ts_name_repository(&warm_entry.to_string_lossy(), &repo_s, "sfx").unwrap();
+        assert_eq!(fs::read(&repo_vs).unwrap(), b"keep-s");
+        assert!(fs::symlink_metadata(warm_entry.join(".repository"))
+            .unwrap()
+            .file_type()
+            .is_file());
+        fs::remove_file(warm_entry.join(".repository")).unwrap();
+        let rep_fifo = warm_entry.join(".repository");
+        make_fifo(&rep_fifo);
+        let wr_s = warm_root.to_string_lossy().into_owned();
+        assert!(
+            run_nonblocking_fifo(&rep_fifo, "ts_discover_warm_roots", move || {
+                ts_discover_warm_roots(&wr_s, ".repository")
+            })
+            .is_empty()
+        );
+        let we_s = warm_entry.to_string_lossy().into_owned();
+        let rs_clone = repo_s.clone();
+        run_nonblocking_fifo(&rep_fifo, "ts_name_repository", move || {
+            ts_name_repository(&we_s, &rs_clone, "sfx").unwrap()
+        });
+        assert!(fs::symlink_metadata(warm_entry.join(".repository"))
+            .unwrap()
+            .file_type()
+            .is_file());
+
+        // lv_read_observations
+        let obs_dir = dir.path().join("obs");
+        fs::create_dir_all(&obs_dir).unwrap();
+        let real_obs = dir.path().join("real-obs.jsonl");
+        fs::write(&real_obs, "{\"kind\":\"file\"}\n").unwrap();
+        symlink(&real_obs, obs_dir.join("a.jsonl")).unwrap();
+        assert!(lv_read_observations(&obs_dir.to_string_lossy()).is_empty());
+        fs::remove_file(obs_dir.join("a.jsonl")).unwrap();
+        let obs_fifo = obs_dir.join("a.jsonl");
+        make_fifo(&obs_fifo);
+        let od_s = obs_dir.to_string_lossy().into_owned();
+        assert!(
+            run_nonblocking_fifo(&obs_fifo, "lv_read_observations", move || {
+                lv_read_observations(&od_s)
+            })
+            .is_empty()
+        );
+
+        // radar_write_json_atomic
+        let rw_dir = dir.path().join("rw");
+        fs::create_dir_all(&rw_dir).unwrap();
+        let rw_vt = dir.path().join("rw-vt");
+        let rw_vs = dir.path().join("rw-vs");
+        fs::write(&rw_vt, b"keep-t").unwrap();
+        fs::write(&rw_vs, b"keep-s").unwrap();
+        let rw_target = rw_dir.join("writer.json");
+        symlink(&rw_vt, &rw_target).unwrap();
+        symlink(&rw_vs, rw_dir.join(".tmp-nonce1")).unwrap();
+        radar_write_json_atomic(
+            &rw_target.to_string_lossy(),
+            &json!({"b": 1, "a": 2}),
+            "nonce1",
+        )
+        .unwrap();
+        assert_eq!(fs::read(&rw_vt).unwrap(), b"keep-t");
+        assert_eq!(fs::read(&rw_vs).unwrap(), b"keep-s");
+        assert!(fs::symlink_metadata(&rw_target)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(fs::read_to_string(&rw_target).unwrap(), r#"{"a":2,"b":1}"#);
+    }
+
+    #[test]
+    fn rejects_oversized_delivery_verify_files() {
+        use crate::tempdir_guard::TempDirGuard;
+        use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+        use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+
+        let dir = TempDirGuard::new("del-ver-sz-").unwrap();
+        let ptr_over = MAX_GIT_POINTER_BYTES as usize + 1;
+        let pay_over = MAX_PAYLOAD_BYTES + 1;
+
+        let gom_dir = dir.path().join("gom");
+        fs::create_dir_all(&gom_dir).unwrap();
+        let mut big = br#"{"looseAfter":1}"#.to_vec();
+        big.resize(pay_over, b' ');
+        fs::write(gom_dir.join("tofu-maintenance.json"), &big).unwrap();
+        assert_eq!(gom_read_record(&gom_dir.to_string_lossy()), Value::Null);
+
+        let obs_dir = dir.path().join("obs");
+        fs::create_dir_all(&obs_dir).unwrap();
+        big.clear();
+        big.extend_from_slice(br#"{"kind":"file"}"#);
+        big.resize(pay_over - 1, b' ');
+        big.push(b'\n');
+        fs::write(obs_dir.join("a.jsonl"), &big).unwrap();
+        assert!(lv_read_observations(&obs_dir.to_string_lossy()).is_empty());
+
+        let admin = dir.path().join("admin");
+        let common = dir.path().join("common");
+        let co = dir.path().join("co");
+        fs::create_dir_all(&admin).unwrap();
+        fs::create_dir_all(&common).unwrap();
+        fs::create_dir_all(&co).unwrap();
+        let co_s = co.to_string_lossy().into_owned();
+
+        let mut ptr = format!("gitdir: {}", admin.display()).into_bytes();
+        ptr.resize(ptr_over, b' ');
+        fs::write(co.join(".git"), &ptr).unwrap();
+        assert!(gie_resolve_index_path(&co_s, None, None, Some(&co_s)).is_err());
+        assert_eq!(ts_admin_dir(&co_s), None);
+        assert_eq!(radar_find_checkout(&co_s, ""), Value::Null);
+
+        fs::write(co.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        let mut head = "a".repeat(40).into_bytes();
+        head.resize(ptr_over, b' ');
+        fs::write(admin.join("HEAD"), &head).unwrap();
+        assert_eq!(ts_spare_head(&co_s), "");
+
+        let mut cd = common.to_string_lossy().as_bytes().to_vec();
+        cd.resize(ptr_over, b' ');
+        fs::write(admin.join("commondir"), &cd).unwrap();
+        assert_eq!(radar_find_checkout(&co_s, ""), Value::Null);
     }
 }

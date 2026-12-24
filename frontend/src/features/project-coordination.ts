@@ -1,10 +1,11 @@
 /** Demand-only coordinator workspace. Normal conversations remain the canvas;
  * this dialog owns read demand and view state, never execution or transcript state.
  */
-import type { CoordinationCanvasState } from './project-coordination-canvas';
+import type { CoordinationCanvasElement, CoordinationCanvasState } from './project-coordination-canvas';
 import { createButton, createDialog, createAlert, createDisclosureSummary, createTabs } from '../ui';
 import '../styles/application/33-project-coordination.css';
-import { coordinationText as text, coordinationTaskDigest, createCoordinationBoard, projectCoordinationWorkGroups } from './project-coordination-board';
+import { coordinationTaskDigest, createCoordinationBoard, projectCoordinationWorkGroups } from './project-coordination-board';
+import { coordinationText as text } from './project-coordination-text';
 export { projectCoordinationWorkGroups } from './project-coordination-board';
 import { t } from '../i18n';
 import { apiFailure } from '../api/errors';
@@ -20,21 +21,38 @@ import { createProjectDispatch, type ProjectDispatchPorts } from './project-disp
 import { createProjectScopeChanges, type ProjectScopeChangePorts } from './project-scope-changes';
 import { createProjectResponsibilities, type ProjectResponsibilityPorts } from './project-responsibilities';
 import { createProjectSharedFiles, type ProjectSharedFilesPorts } from './project-shared-files';
+import { createProjectMemoryPanel, type ProjectMemoryPorts } from './project-memory';
 import { createCoordinatorBudget, type CoordinatorBudgetPorts } from './coordinator-budget';
 import type { RouterWorkerModelPorts } from './router-worker-model';
+import type { RouterResourceCharterPorts } from './router-resource-charter';
 
 export interface CoordinationWork {
   id: string; conversationId?: string; title?: string;
   status: 'active' | 'completed' | 'failed' | 'cancelled';
   resultSummary?: string; changedPaths?: string[];
 }
+import type {
+  CoordinationSummary,
+  FollowUpAction,
+  ProjectFollowUp,
+  CoordinatorProgressPruneRequest,
+  CoordinatorProgressPruneResponse,
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+} from '../api/endpoint-registry/project';
+
 export interface ProjectCoordinationPorts {
   path: string; currentConversationId: string; currentPath(): string;
   currentConversation?(): string;
+  followUp?: {
+    read(path: string): Promise<ProjectFollowUp>;
+    change(path: string, action: FollowUpAction, revision: number, reason: string): Promise<ProjectFollowUp>;
+  };
   dispatch?: ProjectDispatchPorts;
   scopeChanges?: ProjectScopeChangePorts;
   responsibilities?: ProjectResponsibilityPorts;
   sharedFiles?: ProjectSharedFilesPorts;
+  memory?: ProjectMemoryPorts;
   conversations?(): CoordinationConversation[];
   workerConversations?(path: string, cursor?: string, signal?: AbortSignal): Promise<CoordinatorConversationPage>;
   subscribe?(refresh: (reason?: 'reconnect' | 'frame') => void): () => void;
@@ -43,7 +61,14 @@ export interface ProjectCoordinationPorts {
     markRead(request: CoordinatorReportReadRequest): Promise<CoordinatorReportState> };
   budget?: CoordinatorBudgetPorts;
   workerModel?: RouterWorkerModelPorts;
-  progress?: { read(path: string, signal?: AbortSignal): Promise<CoordinatorProgressState> };
+  resourceCharter?: RouterResourceCharterPorts;
+  progress?: {
+    read(path: string, signal?: AbortSignal): Promise<CoordinatorProgressState>;
+    prune?(body: CoordinatorProgressPruneRequest): Promise<CoordinatorProgressPruneResponse>;
+    revive?(body: CoordinatorProgressReviveRequest): Promise<CoordinatorProgressReviveResponse>;
+  };
+  /** Owner-wide coordinator summary (names every coordinator and each open board). */
+  summary?(signal?: AbortSignal): Promise<CoordinationSummary>;
   /** A lead conversation's deliverables, the task board expands each task to (Lead deliverables). */
   deliverables?: {
     read(conversationId: string, path: string, query: { task?: string; cursor?: string },
@@ -84,6 +109,8 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
   let updateView: ((budget: CoordinatorUsageState | null) => void) | undefined;
   let currentBudget: CoordinatorUsageState | null = null;
   let management: ReturnType<typeof createCoordinationManagement> | undefined;
+  let memoryPanel: ReturnType<typeof createProjectMemoryPanel> | undefined;
+  let memoryLoaded = false;
   const feedback = document.createElement('div'); feedback.className = 'coordination-refresh-feedback'; feedback.setAttribute('role', 'status');
   const heldChildren = new Map<HTMLElement, { hidden: boolean; inert: boolean }>();
   let workspaceHeld = false, heldFocus: HTMLElement | null = null, viewReset = false;
@@ -128,7 +155,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
   let loadSecondary: () => Promise<void> = async () => {};
   const closed = drawer.open().then(() => {
     alive = false; generation++; flight?.abort(); flight = null; workFlight?.abort(); workFlight = null;
-    unsubscribe?.(); clearTimeout(refreshTimer); management?.destroy(); heldChildren.clear(); drawer.el.remove();
+    unsubscribe?.(); clearTimeout(refreshTimer); management?.destroy(); memoryPanel?.destroy(); heldChildren.clear(); drawer.el.remove();
     if (activeDrawer === drawer) activeDrawer = null;
   });
   root.append(text(t('projectCoordination.loading'), 'p'));
@@ -168,16 +195,19 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
     const overviewContent = document.createElement('div'); overviewContent.className = 'ui-stack'; overviewContent.tabIndex = -1;
     const team = document.createElement('div'); team.className = 'ui-stack';
     const controls = document.createElement('div'); controls.className = 'ui-stack';
+    memoryPanel = ports.memory ? createProjectMemoryPanel(ports.memory, ports.path, valid) : undefined;
     const resources = document.createElement('div'); resources.className = 'ui-stack';
     const messages = document.createElement('div'); messages.className = 'ui-stack';
     const controlForms = document.createElement('div'); controlForms.className = 'ui-stack';
     const controlFeedback = document.createElement('div'); controlFeedback.setAttribute('role', 'status');
     let controlsLoaded = false, resourcesLoaded = false, messagesLoaded = false, controlsRevision: number | undefined;
-    const tabs = createTabs({ activeId: activeTab, tabs: [
+    const tabItems = [
       { id: 'overview', label: t('projectCoordination.overview'), panel: overview },
       { id: 'team', label: t('projectCoordination.team'), panel: team },
+      ...(memoryPanel ? [{ id: 'memory', label: t('projectCoordination.memory'), panel: memoryPanel.el }] : []),
       { id: 'controls', label: t('projectCoordination.controls'), panel: controls },
-    ], onChange: id => {
+    ];
+    const tabs = createTabs({ activeId: activeTab, tabs: tabItems, onChange: id => {
       activeTab = id;
       void loadSecondary();
       if (refreshPending && !loading && id === 'overview') void load();
@@ -243,6 +273,10 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
     };
     loadSecondary = async () => {
       if (activeTab === 'team') await readSecondary('roster');
+      if (activeTab === 'memory' && memoryPanel && !memoryLoaded) {
+        memoryLoaded = true;
+        await memoryPanel.load();
+      }
       if (activeTab === 'controls') await readSecondary('budget');
     };
     updateView = budget => {
@@ -284,6 +318,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
         budgetView?.update(budget); restore(); return;
       }
       if (nextOverview !== overviewSignature) {
+        const existingCanvas = overviewContent.querySelector<CoordinationCanvasElement>('.coordination-canvas');
         overviewSignature = nextOverview; overviewContent.replaceChildren();
         const filters = document.createElement('div'); filters.className = 'coordination-work-filters'; filters.setAttribute('role', 'group');
         filters.setAttribute('aria-label', t('projectCoordination.filterLabel'));
@@ -302,7 +337,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
         if (!board) overviewContent.append(createAlert({ variant: 'warning', title: t('projectCoordination.boardUnavailable'),
           body: t('projectCoordination.boardUnavailableBody') }).el);
         overviewContent.append(createCoordinationBoard(groups, navigate, options,
-          { viewState: graphState, tasksOnly: true, filter, inspect, heading: false }));
+          { viewState: graphState, tasksOnly: true, filter, inspect, heading: false, reuseCanvas: existingCanvas }));
         if (filter === 'completed' && assignmentPage?.olderCursor) overviewContent.append(createButton({ label: t('projectCoordination.completedMore'), size: 'sm', onClick: () => {
           if (loading) return; historyCursor = assignmentPage!.olderCursor!; graphState.workPage = 0; void load();
         } }));

@@ -84,7 +84,8 @@
         let directory = PathBuf::from(path);
         let mode = std::env::var("TOFUDB_WAL_PROGRESS_CHILD_MODE").unwrap();
         let (entered_sender, entered_receiver) = std::sync::mpsc::sync_channel(1);
-        let gate = Arc::new(GenerationIoGate { entered: entered_sender,
+        let entered_sender = Arc::new(entered_sender);
+        let gate = Arc::new(GenerationIoGate { entered: Arc::downgrade(&entered_sender),
             armed: std::sync::atomic::AtomicBool::new(false), released: Mutex::new(false), wake: std::sync::Condvar::new(),
             maximum_pause: None });
         let control = mode != "strict-encode";

@@ -1,7 +1,7 @@
 //! Pure domain logic for research persistence, run records, workspaces,
 //! context projection, protocol drafting, action budgets, and action result
-//! application (ports pure logic from `persistence.py`, `records.py`,
-//! `workspace.py`, `context.py`, `draft.py`, `action_budget.py`, `action.py`).
+//! application (ports pure logic from `persistence`, `records`,
+//! `workspace`, `context`, `draft`, `action_budget`, `action`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -10,8 +10,8 @@ use crate::json_util::{
 };
 use crate::research::discovery_lit::{nonnegative_integer, scaffold_source_files};
 use crate::research::execution_observation::{
-    extract_execution_observation, iter_execution_states, normalize_execution_observation,
-    provider_scope_for_tool, reduce_execution_state,
+    command_stdout, error_body, extract_execution_observation, iter_execution_states,
+    normalize_execution_observation, provider_scope_for_tool, reduce_execution_state,
 };
 use crate::research::observation_audit::{
     decode_observation_json, normalize_decision_rule, observation_contract,
@@ -24,6 +24,9 @@ use crate::research::program::{
     PROGRAM_CONTRACT_VERSION,
 };
 use crate::research::quality_eval::aggregate_research_usage;
+use crate::research::science_reduction::{
+    failed_observation_body, failed_scientific_marker, run_has_measurement,
+};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -35,7 +38,7 @@ pub const ACTION_OUTPUT_TOKEN_CEILING: i64 = 8_000;
 const MAX_SURVEY_EXCERPT_CHARS: usize = 12_000;
 const MAX_IDEA_FIELD_CHARS: usize = 2_000;
 
-// ── Persistence helpers (`lib/research/persistence.py`) ─────────────────────
+// ── Persistence helpers (`packages/tofu-research/src/research`) ─────────────────────
 
 fn py_casefold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -281,7 +284,7 @@ pub fn fold_research_artifacts(direction: &str, lang: &str, rows: &[Value]) -> V
     Value::Object(out)
 }
 
-// ── Records helpers (`lib/research/records.py`) ─────────────────────────────
+// ── Records helpers (`packages/tofu-research/src/research`) ─────────────────────────────
 
 fn paper_field_alias(field: &str) -> &str {
     match field {
@@ -381,7 +384,9 @@ pub fn paper_projection(raw: &Value) -> Value {
 
 pub fn merge_paper(papers: &mut Vec<Value>, raw: &Value) -> ResearchResult<Option<Value>> {
     let paper = paper_projection(raw);
-    let pobj = paper.as_object().unwrap();
+    let Some(pobj) = paper.as_object() else {
+        return Ok(None);
+    };
     let has_pid = pobj
         .get("paperId")
         .and_then(Value::as_str)
@@ -411,33 +416,34 @@ pub fn merge_paper(papers: &mut Vec<Value>, raw: &Value) -> ResearchResult<Optio
         }
     }
     if let Some(idx) = prev_idx {
-        let prev = papers[idx].as_object_mut().unwrap();
-        let canonical = prev
-            .get("paperId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let status = prev
-            .get("status")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        for (k, v) in pobj {
-            if !v.is_null() && v.as_str() != Some("") {
-                prev.insert(k.clone(), v.clone());
+        if let Some(prev) = papers.get_mut(idx).and_then(Value::as_object_mut) {
+            let canonical = prev
+                .get("paperId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let status = prev
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            for (k, v) in pobj {
+                if !v.is_null() && v.as_str() != Some("") {
+                    prev.insert(k.clone(), v.clone());
+                }
             }
-        }
-        if let Some(c) = canonical.filter(|s| !s.is_empty()) {
-            prev.insert("paperId".into(), Value::String(c));
-        }
-        let new_status = pobj.get("status").and_then(Value::as_str);
-        if let Some(st) = status.filter(|s| !s.is_empty()) {
-            if st != "discovered"
-                && st != "metadata_only"
-                && matches!(new_status, Some("discovered" | "metadata_only"))
-            {
-                prev.insert("status".into(), Value::String(st));
+            if let Some(c) = canonical.filter(|s| !s.is_empty()) {
+                prev.insert("paperId".into(), Value::String(c));
             }
+            let new_status = pobj.get("status").and_then(Value::as_str);
+            if let Some(st) = status.filter(|s| !s.is_empty()) {
+                if st != "discovered"
+                    && st != "metadata_only"
+                    && matches!(new_status, Some("discovered" | "metadata_only"))
+                {
+                    prev.insert("status".into(), Value::String(st));
+                }
+            }
+            return Ok(Some(papers[idx].clone()));
         }
-        return Ok(Some(papers[idx].clone()));
     }
     if papers.len() < MAX_PAPERS {
         papers.push(paper.clone());
@@ -454,24 +460,25 @@ pub fn literature_projection(discovery: &Value) -> ResearchResult<Value> {
         for raw in raw_papers.iter().take(MAX_PAPERS) {
             if raw.is_object() {
                 let mut paper = paper_projection(raw);
-                let po = paper.as_object_mut().unwrap();
-                po.entry("year".to_string()).or_insert(Value::Null);
-                po.entry("citationCount".to_string()).or_insert(Value::Null);
-                for field in ["venue", "metadataSource", "citationCountSource"] {
-                    po.entry(field.to_string())
-                        .or_insert_with(|| Value::String(String::new()));
+                if let Some(po) = paper.as_object_mut() {
+                    po.entry("year".to_string()).or_insert(Value::Null);
+                    po.entry("citationCount".to_string()).or_insert(Value::Null);
+                    for field in ["venue", "metadataSource", "citationCountSource"] {
+                        po.entry(field.to_string())
+                            .or_insert_with(|| Value::String(String::new()));
+                    }
+                    let default_st = if po
+                        .get("arxivId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        "discovered"
+                    } else {
+                        "metadata_only"
+                    };
+                    po.entry("status".to_string())
+                        .or_insert_with(|| Value::String(default_st.to_string()));
                 }
-                let default_st = if po
-                    .get("arxivId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    "discovered"
-                } else {
-                    "metadata_only"
-                };
-                po.entry("status".to_string())
-                    .or_insert_with(|| Value::String(default_st.to_string()));
                 merge_paper(&mut papers, &paper)?;
             }
         }
@@ -624,48 +631,49 @@ pub fn recover_evidence(record: &mut Value) -> ResearchResult<()> {
         .cloned();
     if let Some(disc) = discovery.filter(|v| v.is_object()) {
         let mut projection = literature_projection(&disc)?;
-        let po = projection.as_object_mut().unwrap();
-        let discovered = po
-            .remove("papers")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let old = rec
-            .get("papers")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let has_edges = rec
-            .get("citation_edges")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let mut merged_papers = if has_edges {
-            old.into_iter().take(MAX_PAPERS).collect::<Vec<_>>()
-        } else {
-            discovered.clone()
-        };
-        let to_merge = if has_edges {
-            discovered
-        } else {
-            rec.get("papers")
+        if let Some(po) = projection.as_object_mut() {
+            let discovered = po
+                .remove("papers")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let old = rec
+                .get("papers")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .take(MAX_PAPERS)
-                .collect()
-        };
-        for paper in &to_merge {
-            merge_paper(&mut merged_papers, paper)?;
-        }
-        rec.insert("papers".into(), Value::Array(merged_papers));
-        for (k, v) in po.iter() {
-            let empty_existing = rec.get(k).is_none_or(|ev| {
-                ev.is_null()
-                    || ev.as_array().is_some_and(Vec::is_empty)
-                    || ev.as_str().is_some_and(str::is_empty)
-            });
-            if empty_existing {
-                rec.insert(k.clone(), v.clone());
+                .unwrap_or_default();
+            let has_edges = rec
+                .get("citation_edges")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let mut merged_papers = if has_edges {
+                old.into_iter().take(MAX_PAPERS).collect::<Vec<_>>()
+            } else {
+                discovered.clone()
+            };
+            let to_merge = if has_edges {
+                discovered
+            } else {
+                rec.get("papers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(MAX_PAPERS)
+                    .collect()
+            };
+            for paper in &to_merge {
+                merge_paper(&mut merged_papers, paper)?;
+            }
+            rec.insert("papers".into(), Value::Array(merged_papers));
+            for (k, v) in po.iter() {
+                let empty_existing = rec.get(k).is_none_or(|ev| {
+                    ev.is_null()
+                        || ev.as_array().is_some_and(Vec::is_empty)
+                        || ev.as_str().is_some_and(str::is_empty)
+                });
+                if empty_existing {
+                    rec.insert(k.clone(), v.clone());
+                }
             }
         }
     }
@@ -707,7 +715,7 @@ pub fn recover_evidence(record: &mut Value) -> ResearchResult<()> {
     Ok(())
 }
 
-// ── Workspace pure helpers (`lib/research/workspace.py`) ────────────────────
+// ── Workspace pure helpers (`packages/tofu-research/src/research`) ────────────────────
 
 fn text_trim_max(value: Option<&Value>, maximum: usize) -> String {
     let s = match value {
@@ -746,10 +754,10 @@ pub fn normalize_workspace(
     raw: &Value,
     revision: i64,
 ) -> ResearchResult<Value> {
-    let mut base = empty_workspace(direction, lang)
-        .as_object()
-        .cloned()
-        .unwrap();
+    let mut base = match empty_workspace(direction, lang) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     let raw_obj = raw.as_object();
     base.insert("revision".into(), json!(revision.max(0)));
     if let Some(ro) = raw_obj {
@@ -834,11 +842,9 @@ pub fn validate_workspace_save_runs(
     if pre_settlement_only {
         for obs in &prior_vec {
             let id = obs.get("id").and_then(Value::as_str).unwrap_or("");
-            if obs.get("execution_status").and_then(Value::as_str) == Some("completed")
-                && incoming_map.get(id).copied() != Some(obs)
-            {
+            if protected_observation(obs) && incoming_map.get(id).copied() != Some(obs) {
                 return Err(ResearchError::bad_request(
-                    "Completed research observations cannot be removed or rewritten; retain the original and add a new result",
+                    "Recorded research observations cannot be removed or rewritten. Retain the original and add a new result.",
                     "runs",
                 ));
             }
@@ -882,7 +888,11 @@ pub fn validate_workspace_save_runs(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
         if has_head {
-            let old = old.unwrap();
+            let Some(old) = old else {
+                return Err(ResearchError::value_error(
+                    "Research receipt history is server-owned",
+                ));
+            };
             let old_st = old
                 .get("execution_status")
                 .and_then(Value::as_str)
@@ -942,7 +952,7 @@ pub fn validate_workspace_save_runs(
     Ok(())
 }
 
-// ── Context projection (`lib/research/context.py`) ──────────────────────────
+// ── Context projection (`packages/tofu-research/src/research`) ──────────────────────────
 
 pub fn output_budget_for_window(window: i64) -> i64 {
     ACTION_OUTPUT_TOKEN_CEILING.min(512.max(window / 8))
@@ -987,7 +997,7 @@ pub fn project_workspace(workspace: &Value, action: &str) -> Value {
     Value::Object(ctx)
 }
 
-// ── Protocol draft pure helpers (`lib/research/draft.py`) ───────────────────
+// ── Protocol draft pure helpers (`packages/tofu-research/src/research`) ───────────────────
 
 pub fn find_idea(accepted: &Value, idea_id: &str) -> Option<Value> {
     let arr = accepted.as_array()?;
@@ -1040,6 +1050,10 @@ pub fn idea_packet(idea: &Value) -> Value {
         "new_invariant",
         "intervention_level",
         "core_mechanism",
+        "shared_assumption_broken",
+        "formal_claim",
+        "distinguishing_ablation",
+        "closest_neighbor",
         "novelty_claim",
         "falsifiable_prediction",
         "why_not_AB",
@@ -1073,8 +1087,8 @@ pub fn draft_messages(
     let language = if lang == "zh" { "Chinese" } else { "English" };
     let system = format!(
         "You are Tofu Research Foundry. Turn one accepted research idea into \
-the smallest decisive experiment protocol a careful reviewer would \
-accept. Ground every field in the provided survey, gap and idea — \
+a decisive experiment and a prioritized program of follow-up comparisons. \
+Ground every field in the provided survey, gap and idea — \
 never invent a paper, dataset, baseline or metric the evidence does \
 not support; when the surveyed literature establishes a standard \
 choice, name it. The falsifier is the concrete observed result that \
@@ -1086,18 +1100,28 @@ Return ONLY one JSON object, without markdown fences: \
 Propose decision_rule only when metric direction, minimum oriented effect and positive SE multiplier are grounded and explicit. \
 Use the supplied scientific_decision_rule_contract. Omit the rule when those choices are unknown; do not guess defaults from a metric name. \
 The rule is a proposal for review and freezing before execution, not a measured verdict or formal confidence interval. \
-random_seeds: 2-5 distinct integers. stop_conditions: at most 6 short lines. \
-resources: compute, wall-time and data budget in one sentence. \
+Use paired distinct random_seeds across systems. Record the supplied compute, wall-time and data allowances in resources. \
+Mark unknown resources explicitly. Never infer an allowance from hardware or a prior paper. \
 Also return matched_budget, exploratory_plan, validation_plan strings. \
 Return competing_hypotheses [{{id,statement,prediction,scope}}] and \
 discriminating_experiments [{{id,hypothesis_ids,design,decision_rule,\
 expected_information,expected_value,cost}}] in priority order. Costs and \
 expected information/value are qualitative estimates, not invented probabilities. \
-Design the minimum discriminating experiment: a strong baseline and \
+Start with the strongest comparable baseline, the proposed distinguishing_ablation and an \
 explicit falsifier with matched total budgets including detector, tool, \
-token, compute, wall-time and data costs. Separate exploratory tuning \
+token, compute, wall-time and data costs. \
+PEER-FRONTIER MODEL & DATASET CURRENCY (MANDATORY): Inspect the surveyed peer papers' \
+newest models and datasets first; select current-generation open-weight or API backbones \
+at the target parameter scale (NEVER pick superseded 2+ year-old checkpoints such as \
+Gemma-2, Qwen2.5, or Llama-3.1 merely because they already sit in a local cache when newer \
+same-size releases exist), and pair classic benchmarks with at least one contemporary \
+peer benchmark from the past 18–24 months. Name exact model versions and dataset editions \
+in `environment` and `dataset`. Separate exploratory tuning \
 from held-out validation, freeze the decision threshold before validation, \
 and specify supported/refuted/inconclusive decision rules with uncertainty. \
+Allocate remaining authorized resources by expected information to independent replications, \
+boundary cases and cost-quality curves. For each design specify the competing prediction it tests, \
+what is held fixed, cost in declared units when known and a stopping condition. Preserve null results. \
 Do not launch jobs or imply that execution completion supports a hypothesis."
     );
     let payload = json!({
@@ -1161,17 +1185,10 @@ pub fn finalize_draft_protocol(
 }
 
 fn is_truthy_json(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy(v)
 }
 
-// ── Action logical budget (`lib/research/action_budget.py`) ─────────────────
+// ── Action logical budget (`packages/tofu-research/src/research`) ─────────────────
 
 pub fn normalize_action_logical_budget(value: Option<&Value>) -> ResearchResult<Value> {
     let mut token_budget: i64 = 0;
@@ -1219,7 +1236,7 @@ pub fn normalize_action_logical_budget(value: Option<&Value>) -> ResearchResult<
     }))
 }
 
-// ── Action domain logic (`lib/research/action.py`) ──────────────────────────
+// ── Action domain logic (`packages/tofu-research/src/research`) ──────────────────────────
 
 pub fn binding_applies(action: &str, capability: &str) -> bool {
     let prefixes: &[&str] = match action {
@@ -1263,9 +1280,8 @@ contract, actual paired metric values, the frozen protocol seeds and named \
 baseline, and complete disjoint half-open dataset partition intervals. \
 Report full-precision mean differences and standard errors; the server \
 recomputes them. Consistency does not establish independent reproduction. \
-When Tofu Python modules are available, lib.research.measurements.build_paired_observation \
-aligns measured {seed,value} records and validates the payload. Supply observed \
-comparison identities and partitions; it does not discover them or certify execution. \
+Align measured {seed,value} records and validate the paired observation payload; \
+supply observed comparison identities and partitions explicitly rather than omitting them. \
 When measurement_scope freezes candidate_digest and baseline_digest, report \
 the inspected executed generations in comparison.method.system_digest and \
 comparison.baseline.system_digest. Compare them with the expected identities; \
@@ -1275,15 +1291,13 @@ Compare a baseline and a falsifier under matched budgets including \
 detector, tool, token, compute and wall-time costs. Separate exploratory \
 tuning from held-out validation; do not tune on validation results. ";
     let specific = match action {
-        "experiment" => "Execute the smallest decisive experiment allowed by the frozen \
-protocol and central hypothesis. Do not return revisions to them; a changed plan requires a new confirmed workspace revision. Return {\"summary\":str,\"run\":\
+        "experiment" => "Execute the complete authorized frozen comparison covering every paired seed and control. Use comparison_plan to reconcile per-system budgets and coverage. Report incomplete pairs, failed runs and actual costs. Never multiply the allowance by seed count or execute proposed followups without confirmation. A changed plan requires a new confirmed workspace revision. Return {\"summary\":str,\"run\":\
 {\"id\":str,\"label\":str,\"status\":\"passed|failed|inconclusive\",\
 \"metric\":str,\"baseline\":str,\"delta\":str,\"backend\":str,\
 \"remote_job_id\":str,\"artifact_refs\":[str],\"notes\":str},\
 \"claims\":[{\"id\":str,\"text\":str,\"status\":str,\
 \"evidence_refs\":[str]}]}.",
-        "analyze" => "Analyze existing run evidence, compute uncertainty/ablations when \
-possible, and design reproducible figures/tables. Return \
+        "analyze" => "Compare observed runs with comparison_plan. Identify missing controls and seed pairs. For matched data report paired effects and uncertainty, boundary failures and cost-quality tradeoffs where measured. Compare the mechanism against the strongest competing explanation. Separate estimates, null results and untested followups. Design reproducible figures and tables. Return \
 {\"summary\":str,\"claims\":[...],\"figures\":[{\"id\":str,\
 \"title\":str,\"caption\":str,\"data_ref\":str,\"script_ref\":str,\
 \"output_ref\":str,\"status\":str}],\"tables\":[same shape]}.",
@@ -1424,6 +1438,10 @@ pub fn build_action_messages(
         Value::Array(bindings.to_vec()),
     );
     if action == "experiment" || action == "analyze" {
+        payload.insert(
+            "comparison_plan".into(),
+            super::protocol_draft::comparison_plan(&workspace["protocol"]),
+        );
         if let Some(base_schema) = observation_base_schema {
             payload.insert(
                 "scientific_observation_contract".into(),
@@ -1492,27 +1510,14 @@ pub fn observed_tool_payload(
         let Some((exit_code, timed_out, interrupted)) = outcome else {
             return (None, Some("pending".to_string()));
         };
-        if exit_code != 0 || timed_out || interrupted {
+        // Keep a complete scientific report from a failed command even when
+        // it falls beyond the retained stdout preview. Exit status still wins.
+        let failed = exit_code != 0 || timed_out || interrupted;
+        command_state = Some(if failed { "error" } else { "done" }.to_string());
+        let Some(stdout) = command_stdout(content, display_command) else {
             return (None, Some("error".to_string()));
-        }
-        command_state = Some("done".to_string());
-        if let Some(disp) = display_command {
-            let header = format!("$ {disp}\n");
-            if !content.starts_with(&header) {
-                return (None, Some("error".to_string()));
-            }
-            body = &content[header.len()..];
-        } else if let Some((_, rest)) = content.split_once('\n') {
-            body = rest;
-        } else {
-            return (None, Some("error".to_string()));
-        }
-        if let Some(pos) = body.rfind("\n[exit code: ") {
-            body = &body[..pos];
-        }
-        if let Some((before_stderr, _)) = body.split_once("\n[stderr]\n") {
-            body = before_stderr;
-        }
+        };
+        body = stdout;
     }
     match decode_observation_json(body) {
         Ok(val) => (Some(val), command_state),
@@ -1596,17 +1601,7 @@ pub fn build_tool_receipts(
                         "error" | "failed" | "rejected"
                     )
             });
-        let excerpt_lower = excerpt.to_lowercase();
-        let prefix_error = [
-            "error:",
-            "error ",
-            "mcp tool error:",
-            "unknown tool:",
-            "failed:",
-            "failure:",
-        ]
-        .iter()
-        .any(|p| excerpt_lower.starts_with(p));
+        let prefix_error = error_body(&excerpt).is_some();
         let normalized_status = if status == "rejected" {
             "rejected"
         } else if command_state.as_deref() == Some("error")
@@ -1671,7 +1666,11 @@ pub fn build_tool_receipts(
         receipt.insert("result_excerpt".into(), Value::String(excerpt));
         receipt.insert("observed_at".into(), json!(observed_at));
 
-        let mut execution = structured.as_ref().and_then(extract_execution_observation);
+        let mut execution = if command_state.as_deref() == Some("error") {
+            None
+        } else {
+            structured.as_ref().and_then(extract_execution_observation)
+        };
         if execution.is_none() {
             if let Some(cs) = command_state.as_deref() {
                 let st = match cs {
@@ -1705,6 +1704,13 @@ pub fn build_tool_receipts(
                     receipt.insert("observation_incomplete".into(), json!(true));
                 }
             }
+        }
+        // Capture a damaged report before preview truncation, independently
+        // of process status. A successful exit cannot certify a JSON result.
+        if !receipt.contains_key("observation_excerpt")
+            && failed_observation_body(&content, dc).is_some_and(failed_scientific_marker)
+        {
+            receipt.insert("observation_incomplete".into(), json!(true));
         }
         receipts.push(Value::Object(receipt));
     }
@@ -1948,7 +1954,7 @@ pub fn retain_completed_run(workspace: &Value, run: &Value) -> ResearchResult<Va
         .and_then(Value::as_str)
         .unwrap_or("");
     let prior_st = prior.get("status").and_then(Value::as_str).unwrap_or("");
-    let completed = prior_exec == "completed"
+    let completed = protected_observation(prior)
         || (prior_exec.is_empty() && matches!(prior_st, "passed" | "inconclusive"));
     if !completed {
         return Ok(run.clone());
@@ -1978,59 +1984,53 @@ fn receipt_facts(row: &Value) -> Value {
     Value::Object(m)
 }
 
-pub fn completed_receipt_replay(runs: &[Value], receipts: &[Value]) -> ResearchResult<bool> {
-    if receipts.is_empty() {
-        return Ok(false);
+fn protected_observation(run: &Value) -> bool {
+    match run.get("execution_status").and_then(Value::as_str) {
+        Some("completed") => true,
+        Some("failed") => run_has_measurement(run),
+        _ => false,
     }
-    let mut consumed: HashMap<(String, String), Vec<&Value>> = HashMap::new();
-    for run in runs {
-        if run.get("execution_status").and_then(Value::as_str) != Some("completed") {
-            continue;
-        }
-        if let Some(tr) = run.get("tool_receipts").and_then(Value::as_array) {
-            for row in tr {
-                let st = row
-                    .get("source_task_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let ci = row.get("call_id").and_then(Value::as_str).unwrap_or("");
-                if !st.is_empty() && !ci.is_empty() {
-                    consumed
-                        .entry((st.to_string(), ci.to_string()))
-                        .or_default()
-                        .push(row);
-                }
+}
+
+fn explicit_source(row: &Value) -> Option<(&str, &str)> {
+    let task = row.get("source_task_id")?.as_str()?;
+    let call = row.get("call_id")?.as_str()?;
+    (!task.is_empty() && !call.is_empty()).then_some((task, call))
+}
+
+/// Consume an explicit source once. A fresh call in the same batch cannot
+/// reattach an old measurement to a new run or a different hypothesis.
+fn fresh_receipts(runs: &[Value], receipts: &[Value]) -> ResearchResult<Vec<Value>> {
+    let mut sources: HashMap<(&str, &str), Vec<&Value>> = HashMap::new();
+    for run in runs.iter().filter(|r| protected_observation(r)) {
+        for row in run["tool_receipts"].as_array().into_iter().flatten() {
+            if let Some(source) = explicit_source(row) {
+                sources.entry(source).or_default().push(row);
             }
         }
     }
-    let mut all_consumed = true;
-    for incoming in receipts {
-        let st = incoming
-            .get("source_task_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let ci = incoming
-            .get("call_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let matches = if !st.is_empty() && !ci.is_empty() {
-            consumed.get(&(st.to_string(), ci.to_string()))
-        } else {
-            None
-        };
-        match matches {
-            None => all_consumed = false,
-            Some(rows) => {
-                let inc_facts = receipt_facts(incoming);
-                if rows.iter().any(|r| receipt_facts(r) != inc_facts) {
+    let mut fresh = Vec::new();
+    for row in receipts {
+        if let Some(source) = explicit_source(row) {
+            let matches = sources.entry(source).or_default();
+            if !matches.is_empty() {
+                let facts = receipt_facts(row);
+                if matches.iter().any(|prior| receipt_facts(prior) != facts) {
                     return Err(ResearchError::value_error(
                         "Research receipt source identity conflicts with retained observation",
                     ));
                 }
+                continue;
             }
+            matches.push(row);
         }
+        fresh.push(row.clone());
     }
-    Ok(all_consumed)
+    Ok(fresh)
+}
+
+pub fn completed_receipt_replay(runs: &[Value], receipts: &[Value]) -> ResearchResult<bool> {
+    Ok(!receipts.is_empty() && fresh_receipts(runs, receipts)?.is_empty())
 }
 
 pub fn continue_pending_receipts_inline(
@@ -2194,6 +2194,13 @@ pub fn stamp_experiment_receipts(
     let mut out = Vec::with_capacity(receipts.len());
     for receipt in receipts {
         let mut r = receipt.as_object().cloned().unwrap_or_default();
+        if r.get("source_task_id")
+            .is_some_and(|v| v.as_str() != Some(task_id))
+        {
+            return Err(ResearchError::value_error(
+                "Research execution cannot replace the source task of a receipt",
+            ));
+        }
         r.insert("source_task_id".into(), Value::String(task_id.to_string()));
         if let Some(obs) = r.get("execution_observation").and_then(Value::as_object) {
             let mut obs_m = obs.clone();
@@ -2215,7 +2222,6 @@ pub fn stamp_experiment_receipts(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn apply_action_result_core(
     action: &str,
     workspace: &Value,
@@ -2274,8 +2280,14 @@ pub fn apply_action_result_core(
                         Some("planned" | "queued" | "running")
                     )
             });
+            let inline_delivery = pre_continued_receipts.is_none() && !stamped.is_empty();
+            let stamped = if inline_delivery {
+                fresh_receipts(&norm_runs, &stamped)?
+            } else {
+                stamped
+            };
             if pre_continued_receipts.is_none()
-                && (completed_receipt_replay(&norm_runs, &stamped)? || consumed_replay)
+                && (consumed_replay || (inline_delivery && stamped.is_empty()))
             {
                 let norm = normalize_program_fields(&Value::Object(draft.clone()))?;
                 if let Some(no) = norm.as_object() {
@@ -2373,33 +2385,17 @@ pub fn apply_action_result_core(
                         .map(ToString::to_string)
                 })
                 .unwrap_or_default();
-            let mut outcomes: HashSet<String> = HashSet::new();
-            for receipt in &evidence_receipts {
-                let text = receipt
-                    .get("observation_excerpt")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| receipt.get("result_excerpt").and_then(Value::as_str))
-                    .unwrap_or("");
-                if let Ok(observed) = decode_observation_json(text) {
-                    if let Some(so) = observed.get("scientific_outcome").and_then(Value::as_str) {
-                        if matches!(so, "supported" | "refuted" | "inconclusive") {
-                            outcomes.insert(so.to_string());
-                        }
-                    }
+            let mut reducer = crate::research::science_reduction::ScientificReceiptReducer::new(
+                workspace["protocol"].clone(),
+                Vec::new(),
+                false,
+            );
+            if execution_status == "completed" {
+                for (receipt, state) in &parsed_states {
+                    reducer.observe_execution(receipt, state, None);
                 }
             }
-            let mut outcome = if outcomes.len() == 1 {
-                outcomes.into_iter().next().unwrap()
-            } else {
-                "inconclusive".to_string()
-            };
-            if evidence_receipts
-                .iter()
-                .any(|r| r.get("observation_incomplete").is_some_and(is_truthy_json))
-            {
-                outcome = "inconclusive".to_string();
-            }
+            let outcome = reducer.reported_outcome();
             let deps = dependency_digests(workspace)?;
             let mut run = proposed;
             run.insert("id".into(), Value::String(run_id.clone()));
@@ -2801,4 +2797,621 @@ pub fn normalize_and_dedup_pending_receipts(
         })
         .collect();
     merge_pending_receipt_rows(prior, &filtered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_v9_failed_command_keeps_measurement_outside_the_log_preview() {
+        let content = format!(
+            "$ train\n{}\n[exit code: 1]",
+            json!({"log":"x".repeat(4100), "scientific_outcome":"refuted", "state":"completed"})
+        );
+        let receipts = build_tool_receipts(
+            &[json!({"toolName":"run_command","toolContent":content,"status":"done"})],
+            10,
+            "run_command",
+            None,
+            Some(&[json!("train")]),
+        )
+        .unwrap();
+        let receipt = &receipts[0];
+        assert_eq!(receipt["status"], "error");
+        assert_eq!(receipt["execution_observation"]["state"], "failed");
+        assert_eq!(receipt["artifact_ref"], "");
+        assert_eq!(
+            receipt["observation_excerpt"],
+            r#"{"scientific_outcome":"refuted"}"#
+        );
+    }
+
+    #[test]
+    fn audit_v9_failed_command_marks_unreadable_science_before_truncating_the_log() {
+        let content = format!(
+            "$ train\n{}\n{{\"scientific_observations\":NaN}}\n[exit code: 1]",
+            "x".repeat(4100),
+        );
+        let rows = build_tool_receipts(
+            &[json!({"toolName":"run_command","toolContent":content,"status":"done"})],
+            10,
+            "run_command",
+            None,
+            Some(&[json!("train")]),
+        )
+        .unwrap();
+        let receipt = &rows[0];
+        assert_eq!(receipt["status"], "error");
+        assert!(!receipt["result_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("scientific"));
+        assert_eq!(receipt["observation_incomplete"], true);
+    }
+
+    #[test]
+    fn audit_v9_failed_measurements_cannot_be_selected_away_by_a_successful_retry() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        use crate::research::science_reduction::reduce_scientific_receipts;
+
+        let (protocol, _, good) = sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        let (_, _, mut failed) = sample_protocol_and_observation(&[0.7, 0.72], &[0.9, 0.91], "r2");
+        failed["call_id"] = json!("call-failed");
+        failed["result_digest"] = json!("c".repeat(64));
+        let workspace = json!({"protocol":protocol,"hypothesis":"Our approach improves accuracy."});
+        let apply = |prior: Value| {
+            let result = apply_action_result_core(
+                "experiment",
+                &workspace,
+                &json!({"run":{"status":"passed","id":"run-1","label":"paired"}}),
+                &[prior, good.clone()],
+                "exp-task-1",
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+            .unwrap();
+            result["runs"][0].clone()
+        };
+        for status in ["error", "done"] {
+            failed["status"] = json!(status);
+            failed["execution_observation"] = json!({"state":"failed"});
+            let run = apply(failed.clone());
+            assert_eq!(run["execution_status"], "completed");
+            assert_eq!(run["artifact_refs"], json!(["r1"]));
+            assert_eq!(run["scientific_outcome"], "inconclusive", "{status}");
+            let replay = reduce_scientific_receipts(
+                run["tool_receipts"].as_array().unwrap(),
+                "supported",
+                protocol.clone(),
+                vec!["r1".into()],
+                None,
+            );
+            assert_eq!(replay["scientific_outcome"], "inconclusive");
+            assert_eq!(replay["outcome_consistent"], false);
+        }
+        // A failed setup command supplied no measurement to select away.
+        failed["status"] = json!("error");
+        failed["result_excerpt"] = json!("setup failed");
+        assert_eq!(apply(failed.clone())["scientific_outcome"], "supported");
+        failed["result_excerpt"] = json!(r#"unknown option "scientific_outcome""#);
+        assert_eq!(apply(failed.clone())["scientific_outcome"], "supported");
+        failed["result_excerpt"] = json!(r#"{"scientific_\u006futcome":"refuted"}"#);
+        assert_eq!(apply(failed)["scientific_outcome"], "inconclusive");
+
+        for body in [
+            r#"{"scientific_outcome":"refuted""#,
+            r#"{"scientific_outcome":"supported","scientific_outcome":"refuted"}"#,
+            "starting trial\n{\"scientific_observations\":NaN}",
+        ] {
+            let content = format!("$ train\n{body}\n[exit code: 1]");
+            let mut receipts = build_tool_receipts(
+                &[json!({"toolName":"run_command","toolContent":content,"status":"done"})],
+                10,
+                "run_command",
+                None,
+                None,
+            )
+            .unwrap();
+            let run = apply(receipts.remove(0));
+            assert_eq!(run["scientific_outcome"], "inconclusive", "{body}");
+            let replay = reduce_scientific_receipts(
+                run["tool_receipts"].as_array().unwrap(),
+                "supported",
+                protocol.clone(),
+                vec!["r1".into()],
+                None,
+            );
+            assert_eq!(replay["outcome_consistent"], false, "{body}");
+        }
+    }
+
+    #[test]
+    fn experiment_replay_preserves_measured_failures_without_turning_them_into_refutations() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        let (protocol, _, measured) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let workspace = json!({"protocol":protocol,"hypothesis":"Registered hypothesis"});
+        let apply = |workspace: &Value, task: &str, run: &str, receipts: &[Value]| {
+            apply_action_result_core(
+                "experiment",
+                workspace,
+                &json!({
+                    "run":{"id":run,"status":"passed"},
+                    "claims":[{"id":"c","status":"supported","text":"Measured improvement",
+                        "evidence_refs":["art-pos"]}]
+                }),
+                receipts,
+                task,
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+            .unwrap()
+        };
+        let failed = |body: &str| {
+            let raw = json!({"toolName":"run_command","toolCallId":"call-1","status":"done",
+                "toolContent": format!("$ train\n{body}\n[exit code: 1]")});
+            let rows = build_tool_receipts(&[raw], 10, "run_command", None, None).unwrap();
+            apply(&workspace, "old-task", "trial", &rows)
+        };
+        let failed_trial = failed(r#"{"scientific_outcome":"refuted"}"#);
+        assert_eq!(failed_trial["runs"][0]["execution_status"], "failed");
+        for run_id in ["retry", "trial"] {
+            let result = apply(
+                &failed_trial,
+                "exp-task-1",
+                run_id,
+                std::slice::from_ref(&measured),
+            );
+            assert_eq!(result["runs"].as_array().unwrap().len(), 2);
+            assert_eq!(result["runs"][0], failed_trial["runs"][0]);
+            assert_eq!(result["decision"]["status"], "inconclusive");
+            assert_eq!(result["claims"][0]["status"], "contested");
+            assert_eq!(result["manuscript_audit"]["passed"], false);
+        }
+        assert!(
+            validate_workspace_save_runs(&json!([]), &failed_trial["runs"], None, None, true)
+                .is_err()
+        );
+        let setup = failed("environment unavailable");
+        let recovered = apply(&setup, "exp-task-1", "trial", &[measured]);
+        assert_eq!(recovered["decision"]["status"], "retain");
+        assert_eq!(recovered["claims"][0]["status"], "supported");
+        assert_eq!(recovered["manuscript_audit"]["passed"], true);
+    }
+
+    #[test]
+    fn experiment_replay_never_ignores_a_damaged_scientific_report_after_the_preview() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        use crate::research::science_reduction::reduce_scientific_receipts;
+        let (protocol, _, good) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        for trailer in ["\n[exit code: 0]", ""] {
+            let raw = json!({"toolName":"run_command","toolCallId":"other","status":"done",
+                "toolContent":format!("$ trial\n{}\n{{\"scientific_observations\":NaN}}{trailer}", "x".repeat(4100))});
+            let mut rows = build_tool_receipts(&[raw], 1, "run_command", None, None).unwrap();
+            assert_eq!(rows[0]["observation_incomplete"], true);
+            rows.push(good.clone());
+            let review = reduce_scientific_receipts(
+                &rows,
+                "supported",
+                protocol.clone(),
+                vec!["art-pos".into()],
+                None,
+            );
+            assert_eq!(review["outcome_consistent"], false);
+        }
+    }
+
+    #[test]
+    fn experiment_replay_rejects_conflicting_sources_and_collapses_identical_deliveries() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        let (protocol, _, measured) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let workspace = json!({"protocol":protocol,"hypothesis":"Registered hypothesis"});
+        let apply = |workspace: &Value, receipts: &[Value]| {
+            apply_action_result_core(
+                "experiment",
+                workspace,
+                &json!({"run":{"id":"trial","status":"passed"}}),
+                receipts,
+                "exp-task-1",
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+        };
+        let mut repeated = measured.clone();
+        repeated["observed_at"] = json!(100);
+        let result = apply(&workspace, &[measured.clone(), repeated.clone()]).unwrap();
+        assert_eq!(
+            result["runs"][0]["tool_receipts"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(result["runs"][0]["scientific_outcome"], "supported");
+        let replay = apply(&result, std::slice::from_ref(&repeated)).unwrap();
+        assert_eq!(result["runs"], replay["runs"]);
+        repeated["result_digest"] = json!("c".repeat(64));
+        assert!(apply(&workspace, &[measured.clone(), repeated.clone()]).is_err());
+        assert!(apply(&result, &[repeated]).is_err());
+        assert!(stamp_experiment_receipts(&[measured], "other-task", &[]).is_err());
+    }
+
+    #[test]
+    fn experiment_replay_mixed_with_a_new_call_cannot_rebind_a_consumed_measurement() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        let (protocol, _, measured) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let workspace = json!({"protocol":protocol, "hypothesis":"Registered hypothesis"});
+        let apply = |workspace: &Value, run: &str, receipts: &[Value]| {
+            apply_action_result_core(
+                "experiment",
+                workspace,
+                &json!({"run":{"id":run,"status":"passed"}}),
+                receipts,
+                "exp-task-1",
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+            .unwrap()
+        };
+        let mut saved = apply(&workspace, "trial-1", std::slice::from_ref(&measured));
+        assert_eq!(saved["runs"][0]["scientific_outcome"], "supported");
+        saved["hypothesis"] = json!("Different hypothesis");
+        let fresh = json!({
+            "tool":"run_command", "call_id":"setup", "artifact_ref":"art-setup",
+            "status":"done","result_digest":"c".repeat(64), "result_excerpt":"ready"
+        });
+        for receipts in [[measured.clone(), fresh.clone()], [fresh, measured]] {
+            let reapplied = apply(&saved, "trial-2", &receipts);
+            let trial = &reapplied["runs"][1];
+            assert_eq!(trial["scientific_outcome"], "inconclusive");
+            assert_eq!(trial["artifact_refs"], json!(["art-setup"]));
+            assert_eq!(trial["tool_receipts"].as_array().unwrap().len(), 1);
+            assert_eq!(reapplied["decision"]["status"], "inconclusive");
+        }
+    }
+
+    #[test]
+    fn experiment_persists_only_recomputed_scientific_outcomes() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        let (protocol, obs, receipt) =
+            sample_protocol_and_observation(&[0.7, 0.71, 0.69], &[0.85, 0.86, 0.84], "art-1");
+        let workspace = json!({"protocol":protocol,"hypothesis":"Our approach improves accuracy."});
+        let persist = |receipt: Value| {
+            apply_action_result_core(
+                "experiment",
+                &workspace,
+                &json!({"run":{"status":"passed","id":"run-1","label":"paired"}}),
+                &[receipt],
+                "exp-task-1",
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+            .unwrap()
+        };
+        let negative = persist(receipt.clone());
+        assert_eq!(
+            negative["runs"][0]["scientific_outcome"], "refuted",
+            "{negative}"
+        );
+        let mut forged = receipt;
+        let mut swapped = obs;
+        swapped["scientific_outcome"] = json!("supported");
+        forged["result_excerpt"] = json!(swapped.to_string());
+        let disputed = persist(forged);
+        assert_eq!(disputed["runs"][0]["execution_status"], "completed");
+        assert_eq!(disputed["runs"][0]["scientific_outcome"], "inconclusive");
+    }
+
+    #[test]
+    fn direction_hash_is_deterministic_casefolded_and_collision_resistant() {
+        let h1 = research_direction_hash(&json!("  KV   Cache   Compression "));
+        let h2 = research_direction_hash(&json!("kv cache compression"));
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 32);
+        assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // German sharp-s casefolding matches "ss"
+        assert_eq!(
+            research_direction_hash(&json!("Straße")),
+            research_direction_hash(&json!("STRASSE"))
+        );
+
+        // Distinct topics produce distinct hashes
+        let h_other = research_direction_hash(&json!("kv cache quantization"));
+        assert_ne!(h1, h_other);
+
+        // Empty / non-string yields empty string
+        assert_eq!(research_direction_hash(&json!("   ")), "");
+        assert_eq!(research_direction_hash(&json!(null)), "");
+
+        // Percent-encoded direction yields both raw and decoded lookup candidates
+        let cands = direction_read_candidates("KV%20Cache");
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].1, "KV%20Cache");
+        assert_eq!(cands[1].1, "KV Cache");
+        assert_ne!(cands[0].0, cands[1].0);
+        assert!(direction_read_candidates("   ").is_empty());
+    }
+
+    #[test]
+    fn fold_research_artifacts_and_ideate_digest_project_stages_and_usage() {
+        let empty = fold_research_artifacts("Topic A", "en", &[]);
+        assert_eq!(empty["found"], false);
+        assert_eq!(empty["survey_md"], "");
+        assert_eq!(empty["accepted"], json!([]));
+
+        let rows = vec![
+            json!({
+                "report": "# Survey Report\nKey gaps",
+                "meta": {
+                    "kind": "survey",
+                    "open_gaps": {"gaps": [{"id": "g1", "statement": "Latency bound"}]},
+                    "usage": {"total_tokens": 120, "calls": 2},
+                    "harvest_usage": {"total_tokens": 80, "calls": 1}
+                }
+            }),
+            json!({
+                "meta": {
+                    "kind": "ideate",
+                    "accepted": [{"id": "i1", "title": "Spectral Routing", "core_mechanism": "MP threshold", "overall": 8.6}],
+                    "rejected": [{"id": "i2", "title": "Naive Prune"}],
+                    "threshold": 7.5,
+                    "gate_reached": "novelty",
+                    "degraded": 1,
+                    "degraded_reason": "rate_limit",
+                    "usage": {"total_tokens": 200, "calls": 3},
+                    "evaluation": {"score": 0.9, "usage": {"total_tokens": 50, "calls": 1}}
+                }
+            }),
+        ];
+        let folded = fold_research_artifacts("Topic A", "en", &rows);
+        assert_eq!(folded["found"], true);
+        assert_eq!(folded["survey_md"], "# Survey Report\nKey gaps");
+        assert_eq!(folded["accepted"].as_array().unwrap().len(), 1);
+        assert_eq!(folded["rejected"].as_array().unwrap().len(), 1);
+        assert_eq!(folded["threshold"], 7.5);
+        assert_eq!(folded["gate_reached"], "novelty");
+        assert_eq!(folded["degraded"], true);
+        assert_eq!(folded["degraded_reason"], "rate_limit");
+        assert_eq!(folded["evaluation"]["score"], 0.9);
+        assert!(folded["usage"].as_object().is_some_and(|u| !u.is_empty()));
+
+        let digest = ideate_digest(&folded);
+        assert!(digest.contains("# Auto-research ideas (1 accepted / 1 rejected)"));
+        assert!(digest.contains("## Spectral Routing"));
+        assert!(digest.contains("**Mechanism:** MP threshold"));
+        assert!(digest.contains("**Score:** 8.6"));
+
+        let empty_digest = ideate_digest(&json!({"accepted": [], "rejected": [{"id": "r1"}]}));
+        assert!(empty_digest.contains("_No idea cleared the gate._"));
+    }
+
+    #[test]
+    fn paper_projection_merge_and_literature_projection_preserve_status_and_filter_edges() {
+        let p = paper_projection(&json!({
+            "arxiv_id": "2501.00001",
+            "doi": "10.1000/abc",
+            "citation_count": 42,
+            "year": 2025,
+            "metadata_source": "openalex"
+        }));
+        assert_eq!(p["arxivId"], "2501.00001");
+        assert_eq!(p["paperId"], "doi:10.1000/abc");
+        assert_eq!(p["citationCount"], 42);
+        assert_eq!(p["year"], 2025);
+        assert_eq!(p["metadataSource"], "openalex");
+
+        let bad_year = paper_projection(&json!({"arxivId": "2501.00002", "year": 12000}));
+        assert_eq!(bad_year["year"], Value::Null);
+
+        let mut papers = Vec::new();
+        merge_paper(
+            &mut papers,
+            &json!({"paperId": "doi:10.1/a", "arxivId": "2501.00001", "status": "parsed", "title": "Orig"}),
+        )
+        .unwrap();
+        let merged = merge_paper(
+            &mut papers,
+            &json!({"arxivId": "2501.00001", "status": "discovered", "venue": "ICML"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(papers.len(), 1);
+        assert_eq!(merged["paperId"], "doi:10.1/a");
+        assert_eq!(merged["status"], "parsed");
+        assert_eq!(merged["venue"], "ICML");
+
+        assert_eq!(
+            merge_paper(&mut papers, &json!({"title": "No ID"})).unwrap(),
+            None
+        );
+
+        let mut full: Vec<Value> = (0..MAX_PAPERS)
+            .map(|i| json!({"paperId": format!("arxiv:2501.{i:05}"), "arxivId": format!("2501.{i:05}")}))
+            .collect();
+        let ceil_err = merge_paper(&mut full, &json!({"arxivId": "2599.99999"})).unwrap_err();
+        assert_eq!(ceil_err.message, "research paper record ceiling exceeded");
+
+        let lit = literature_projection(&json!({
+            "papers": [
+                {"arxivId": "2501.00001", "title": "P1"},
+                {"doi": "10.1/p2", "title": "P2"}
+            ],
+            "citation_edges": [
+                {"from": "arxiv:2501.00001", "to": "doi:10.1/p2", "relation": "cites"},
+                {"from": "arxiv:2501.00001", "to": "doi:10.1/p2", "relation": "cites"},
+                {"from": "arxiv:2501.00001", "to": "arxiv:2501.00001", "relation": "cites"},
+                {"from": "arxiv:2501.00001", "to": "missing", "relation": "cites"},
+                {"from": "arxiv:2501.00001", "to": "doi:10.1/p2", "relation": "mentions"}
+            ],
+            "source_statuses": [{"source": "arxiv", "status": "ok", "retrieved": -5}]
+        }))
+        .unwrap();
+        assert_eq!(lit["papers"][0]["status"], "discovered");
+        assert_eq!(lit["papers"][1]["status"], "metadata_only");
+        assert_eq!(lit["citation_edges"].as_array().unwrap().len(), 1);
+        assert_eq!(lit["source_statuses"][0]["retrieved"], 0);
+    }
+
+    #[test]
+    fn survey_failure_projection_error_text_and_recover_evidence_restore_state() {
+        let projected = survey_failure_projection(&json!([
+            {"batch": -1, "paper_ids": ["p1"], "error": "neg"},
+            {"batch": 200, "paper_ids": ["p1"], "error": "oob"},
+            {"batch": 3, "paper_ids": ["p1", 42, "p2"], "error": "timeout"},
+            {"batch": 4, "error": "missing ids"}
+        ]));
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["batch"], 3);
+        assert_eq!(projected[0]["paper_ids"], json!(["p1", "p2"]));
+        assert_eq!(projected[0]["error"], "timeout");
+
+        assert_eq!(
+            error_text(&json!({"message": "rate limited", "detail": "retry later"})),
+            "rate limited: retry later"
+        );
+        assert_eq!(
+            error_text(&json!({"message": "same", "detail": "same"})),
+            "same"
+        );
+        assert_eq!(
+            error_text(&json!({"kind": "network_error"})),
+            "network_error"
+        );
+        assert_eq!(error_text(&json!(false)), "");
+
+        let mut rec = json!({
+            "status": "error",
+            "papers": [{"arxivId": "2501.00001", "status": "parsed"}],
+            "research_progress": {"activity": "stage_failed", "stage": "survey"},
+            "checkpoint": {
+                "stages": {
+                    "harvest": {
+                        "artifact": {
+                            "discovery": {
+                                "papers": [
+                                    {"arxivId": "2501.00001", "title": "Paper One"},
+                                    {"arxivId": "2501.00002", "title": "Paper Two"}
+                                ],
+                                "citation_edges": [
+                                    {"from": "arxiv:2501.00001", "to": "arxiv:2501.00002", "relation": "cites"}
+                                ]
+                            }
+                        }
+                    },
+                    "survey": {
+                        "error": "upstream 503"
+                    }
+                }
+            }
+        });
+        recover_evidence(&mut rec).unwrap();
+        assert_eq!(rec["papers"].as_array().unwrap().len(), 2);
+        assert_eq!(rec["papers"][0]["status"], "parsed");
+        assert_eq!(rec["citation_edges"].as_array().unwrap().len(), 1);
+        assert_eq!(rec["failed_stage"], "survey");
+        assert_eq!(rec["error"], "upstream 503");
+    }
+
+    #[test]
+    fn sanitize_claims_visuals_merge_and_retain_completed_run_protect_provenance() {
+        let receipts = vec![json!({
+            "status": "done",
+            "artifact_ref": "art-from-receipt",
+            "execution_observation": {"state": "completed", "job_id": "job-77"},
+            "result_excerpt": "{\"nested\":[\"embedded-ref\"]}"
+        })];
+        let allowed: HashSet<String> = ["art-allowed".to_string()].into_iter().collect();
+
+        let claims = sanitize_claims(
+            &json!([
+                {"id": "c1", "status": "supported", "evidence_refs": ["art-from-receipt", "forged-ref", "job-77", "embedded-ref"]},
+                {"id": "c2", "status": "supported", "evidence_refs": ["forged-only"]}
+            ]),
+            &receipts,
+            &allowed,
+        );
+        assert_eq!(claims[0]["status"], "supported");
+        assert_eq!(
+            claims[0]["evidence_refs"],
+            json!(["art-from-receipt", "job-77", "embedded-ref"])
+        );
+        assert_eq!(claims[1]["status"], "draft");
+        assert_eq!(claims[1]["evidence_refs"], json!([]));
+
+        let visuals = sanitize_visuals(
+            &json!([
+                {"id": "v1", "status": "verified", "data_ref": "art-allowed", "script_ref": "forged", "output_ref": "art-from-receipt"},
+                {"id": "v2", "status": "generated", "output_ref": "forged"}
+            ]),
+            &receipts,
+            &allowed,
+        );
+        assert_eq!(visuals[0]["status"], "generated");
+        assert_eq!(visuals[0]["script_ref"], "");
+        assert_eq!(visuals[1]["status"], "planned");
+
+        let run1 = json!({
+            "id": "run-1",
+            "execution_status": "completed",
+            "scientific_outcome": "supported",
+            "tool_receipts": [{"status": "done", "result_digest": "a".repeat(64)}]
+        });
+        let run2_same_id_diff_result = json!({
+            "id": "run-1",
+            "execution_status": "completed",
+            "scientific_outcome": "refuted",
+            "tool_receipts": [{"status": "done", "result_digest": "b".repeat(64)}]
+        });
+        let ws = json!({"runs": [run1.clone()]});
+        let retained_same = retain_completed_run(&ws, &run1).unwrap();
+        assert_eq!(retained_same["id"], "run-1");
+        let retained_forked = retain_completed_run(&ws, &run2_same_id_diff_result).unwrap();
+        let forked_id = retained_forked["id"].as_str().unwrap();
+        assert!(forked_id.starts_with("run-"));
+        assert_ne!(forked_id, "run-1");
+
+        let merged = merge_by_id(
+            &json!([{"id": "c1", "text": "old"}]),
+            &json!([{"id": "c1", "text": "new"}, {"text": "unnamed"}]),
+            "claim",
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["text"], "new");
+        assert_eq!(merged[1]["id"], "claim-3");
+
+        let bound_args = merge_bound_arguments(
+            "run_exp",
+            "run_exp",
+            &json!({"epochs": 5}),
+            &[json!({"tool": "run_exp", "argument_defaults": {"epochs": 1, "seed": 42}})],
+        );
+        assert_eq!(bound_args, json!({"epochs": 5, "seed": 42}));
+    }
 }

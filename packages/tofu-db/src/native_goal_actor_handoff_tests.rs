@@ -9,8 +9,6 @@ struct Group {
     case: Case,
     authorization: Value,
 }
-#[path = "native_goal_actor_bridge_tests.rs"]
-mod bridge;
 #[path = "native_goal_actor_handoff_replay_tests.rs"]
 mod publication;
 fn prepare(mut case: Case) -> Group {

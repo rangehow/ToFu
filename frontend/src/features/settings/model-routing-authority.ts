@@ -6,6 +6,7 @@
  * API and retained state enter through the existing feature registry.
  */
 
+import { safeDeepClone } from '../../core/value-guards';
 import { featureRegistry } from '../../feature-registry';
 import type { CredentialSecretPutResponse } from '../../api/api-v1-model-routing.generated';
 
@@ -25,13 +26,18 @@ interface ModelRoutingAccessRow {
 export interface ModelRoutingModelRow {
   creator_id?: string;
   model_id: string;
+  display_name?: string;
   capabilities?: ReadonlyArray<string>;
+  registration_state?: string;
   [key: string]: unknown;
 }
 
 interface ModelRoutingOfferingRow {
   offering_id: string;
   provider_access_id: string;
+  identity_state?: string;
+  pending_model_id?: string;
+  free_tier?: boolean;
   model?: { creator_id?: string; model_id?: string };
   capabilities?: ReadonlyArray<string>;
   enabled?: boolean;
@@ -42,10 +48,10 @@ export interface ModelRoutingDocument {
   contract_version?: string;
   providers?: ReadonlyArray<ModelRoutingProviderRow>;
   provider_accesses?: ReadonlyArray<ModelRoutingAccessRow>;
-  connections?: ReadonlyArray<{ provider_access_id?: string; base_url?: string }>;
+  connections?: ReadonlyArray<{ provider_access_id?: string; base_url?: string; protocol?: string; enabled?: boolean }>;
   models?: ReadonlyArray<ModelRoutingModelRow>;
   offerings?: ReadonlyArray<ModelRoutingOfferingRow>;
-  deployments?: ReadonlyArray<{ offering_id: string }>;
+  deployments?: ReadonlyArray<{ offering_id: string; free_tier?: boolean }>;
   revision?: number;
 }
 
@@ -162,7 +168,7 @@ function adoptRoutingAuthority(
   // Composer follows committed authority. Newer editor work retains its CAS.
   if (draftChangedSince(origin, policy.keepSecrets) || (preserveDraft && !draftUnchanged(origin))
       || (policy.keepDirtyDraft && !!origin.document && origin.json !== origin.saved)) return acknowledgedRevisionHeld(policy);
-  bridge._stgModelRouting = JSON.parse(JSON.stringify(document));
+  bridge._stgModelRouting = safeDeepClone(document);
   bridge._stgModelRoutingRevision = revision;
   bridge._stgModelRoutingSavedJson = JSON.stringify(bridge._stgModelRouting);
   bridge._stgModelRoutingLoadError = '';
@@ -366,4 +372,21 @@ export function persistModelRoutingNow(): Promise<unknown> {
   const bridge = globals();
   if (!bridge._stgModelRouting) return Promise.resolve(null);
   return enqueueRoutingWrite(persistModelRoutingPass);
+}
+
+/**
+ * Notify Settings tabs and subscription pickers that external CLI / OAuth /
+ * provider supply state changed, failing soft when the Providers tab is closed.
+ */
+export function notifyModelRoutingChanged(): void {
+  const registry = featureRegistry as unknown as {
+    _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+    _refreshSubscriptionModelCatalog?: () => Promise<unknown>;
+  };
+  try {
+    void registry._loadModelRoutingAuthority?.(true);
+  } catch { /* non-fatal when Providers tab is closed */ }
+  try {
+    void registry._refreshSubscriptionModelCatalog?.();
+  } catch { /* non-fatal */ }
 }

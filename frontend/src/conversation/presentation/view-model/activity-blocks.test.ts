@@ -211,6 +211,13 @@ describe('gateway child failure ownership', () => {
         taskId: 'task-a', attemptId: 'attempt-a', status: 'error' },
     } as unknown as ConversationBlockViewModel;
     expect(visibleActivityEntries(timeline([failure]), [], [card])).toEqual([]);
+    // Empty {} segment input must not shadow hydrated round.toolArgs.
+    const shadowedCard = {
+      ...card,
+      input: {},
+      round: { ...(card as { round: Record<string, unknown> }).round, toolArgs: { input: 'return missing;' } },
+    } as unknown as ConversationBlockViewModel;
+    expect(visibleActivityEntries(timeline([failure]), [], [shadowedCard])).toEqual([]);
   });
 
   it.each(['missing', 'ambiguous'] as const)('keeps the fallback when the receipt owner is %s', scenario => {

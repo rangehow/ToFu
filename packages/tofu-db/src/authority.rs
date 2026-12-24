@@ -37,39 +37,39 @@ use crate::generated_tofudb_ir::{
     BILLING_REDEEM_COUNT_NAMESPACE, BILLING_REDEEM_CREATED_INDEX_NAMESPACE,
     BILLING_RESERVE_AGE_INDEX_NAMESPACE, BILLING_RESERVE_STATE_NAMESPACE,
     BILLING_USER_AGGREGATE_NAMESPACE, BILLING_USER_TIME_INDEX_NAMESPACE, BILLING_WALLET_NAMESPACE,
-    COMPACTION_ARCHIVE_ID_CLAIM_NAMESPACE, CONVERSATION_ID_CLAIM_NAMESPACE,
-    CREDENTIAL_CORE_NAMESPACE, CREDENTIAL_OWNER_COUNT_NAMESPACE, CREDENTIAL_OWNER_INDEX_NAMESPACE,
-    CREDENTIAL_SECRET_INDEX_NAMESPACE, CREDENTIAL_SETTINGS_NAMESPACE, CREDENTIAL_STATE_NAMESPACE,
-    INTEGRATION_ACTIVE_COUNT_NAMESPACE, INTEGRATION_EVENT_COUNT_NAMESPACE,
-    INTEGRATION_EVENT_NAMESPACE, INTEGRATION_EVENT_SEQUENCE_NAMESPACE,
-    INTEGRATION_INTEGRATING_INDEX_NAMESPACE, INTEGRATION_NATURAL_CLAIM_NAMESPACE,
-    INTEGRATION_PROJECT_ACTIVE_CLAIM_NAMESPACE, INTEGRATION_PROJECT_UPDATED_INDEX_NAMESPACE,
-    INTEGRATION_READY_INDEX_NAMESPACE, INTEGRATION_ROW_LOCATOR_NAMESPACE,
-    INTEGRATION_ROW_SEQUENCE_NAMESPACE, INTEGRATION_WORKSPACE_COUNT_NAMESPACE,
-    INTEGRATION_WORKSPACE_NAMESPACE, KNOWLEDGE_ENRICHMENT_OWNER_INDEX_NAMESPACE,
-    ORCHESTRATION_DEFINITION_DOCUMENT_NAMESPACE, ORCHESTRATION_DEFINITION_ID_CLAIM_NAMESPACE,
-    ORCHESTRATION_GOAL_ACTIVE_CLAIM_NAMESPACE, ORCHESTRATION_GOAL_CREATED_INDEX_NAMESPACE,
-    ORCHESTRATION_RUN_CORE_NAMESPACE, ORCHESTRATION_RUN_CREATED_INDEX_NAMESPACE,
-    ORCHESTRATION_RUN_EVENT_DOCUMENT_NAMESPACE, ORCHESTRATION_RUN_GLOBAL_ACTIVE_INDEX_NAMESPACE,
-    ORCHESTRATION_RUN_ID_CLAIM_NAMESPACE, ORCHESTRATION_RUN_ORCHESTRATION_CREATED_INDEX_NAMESPACE,
-    ORCHESTRATION_RUN_STATE_NAMESPACE, ORCHESTRATION_RUN_STATUS_CREATED_INDEX_NAMESPACE,
-    PROVIDER_ID_CLAIM_NAMESPACE, QUEUE_AUTOPILOT_MARKER_NAMESPACE,
-    QUEUE_GLOBAL_AUTOPILOT_INDEX_NAMESPACE, QUEUE_GLOBAL_CONVERSATION_INDEX_NAMESPACE,
-    QUEUE_GLOBAL_LEASE_INDEX_NAMESPACE, QUEUE_ITEM_CORE_NAMESPACE, QUEUE_ITEM_ID_CLAIM_NAMESPACE,
-    QUEUE_ITEM_STATE_NAMESPACE, SCHEDULER_POLL_SEQUENCE_NAMESPACE,
-    SCHEDULER_TASK_DOCUMENT_NAMESPACE, SCHEDULER_TASK_GLOBAL_CREATED_INDEX_NAMESPACE,
+    COMPACTION_ARCHIVE_ID_CLAIM_NAMESPACE, CONVERSATION_DOCUMENT_NAMESPACE,
+    CONVERSATION_ID_CLAIM_NAMESPACE, CREDENTIAL_CORE_NAMESPACE, CREDENTIAL_OWNER_COUNT_NAMESPACE,
+    CREDENTIAL_OWNER_INDEX_NAMESPACE, CREDENTIAL_SECRET_INDEX_NAMESPACE,
+    CREDENTIAL_SETTINGS_NAMESPACE, CREDENTIAL_STATE_NAMESPACE, INTEGRATION_ACTIVE_COUNT_NAMESPACE,
+    INTEGRATION_EVENT_COUNT_NAMESPACE, INTEGRATION_EVENT_NAMESPACE,
+    INTEGRATION_EVENT_SEQUENCE_NAMESPACE, INTEGRATION_INTEGRATING_INDEX_NAMESPACE,
+    INTEGRATION_NATURAL_CLAIM_NAMESPACE, INTEGRATION_PROJECT_ACTIVE_CLAIM_NAMESPACE,
+    INTEGRATION_PROJECT_UPDATED_INDEX_NAMESPACE, INTEGRATION_READY_INDEX_NAMESPACE,
+    INTEGRATION_ROW_LOCATOR_NAMESPACE, INTEGRATION_ROW_SEQUENCE_NAMESPACE,
+    INTEGRATION_WORKSPACE_COUNT_NAMESPACE, INTEGRATION_WORKSPACE_NAMESPACE,
+    KNOWLEDGE_ENRICHMENT_OWNER_INDEX_NAMESPACE, ORCHESTRATION_DEFINITION_DOCUMENT_NAMESPACE,
+    ORCHESTRATION_DEFINITION_ID_CLAIM_NAMESPACE, ORCHESTRATION_GOAL_ACTIVE_CLAIM_NAMESPACE,
+    ORCHESTRATION_GOAL_CREATED_INDEX_NAMESPACE, ORCHESTRATION_RUN_CORE_NAMESPACE,
+    ORCHESTRATION_RUN_CREATED_INDEX_NAMESPACE, ORCHESTRATION_RUN_EVENT_DOCUMENT_NAMESPACE,
+    ORCHESTRATION_RUN_GLOBAL_ACTIVE_INDEX_NAMESPACE, ORCHESTRATION_RUN_ID_CLAIM_NAMESPACE,
+    ORCHESTRATION_RUN_ORCHESTRATION_CREATED_INDEX_NAMESPACE, ORCHESTRATION_RUN_STATE_NAMESPACE,
+    ORCHESTRATION_RUN_STATUS_CREATED_INDEX_NAMESPACE, PROVIDER_ID_CLAIM_NAMESPACE,
+    QUEUE_AUTOPILOT_MARKER_NAMESPACE, QUEUE_GLOBAL_AUTOPILOT_INDEX_NAMESPACE,
+    QUEUE_GLOBAL_CONVERSATION_INDEX_NAMESPACE, QUEUE_GLOBAL_LEASE_INDEX_NAMESPACE,
+    QUEUE_ITEM_CORE_NAMESPACE, QUEUE_ITEM_ID_CLAIM_NAMESPACE, QUEUE_ITEM_STATE_NAMESPACE,
+    SCHEDULER_POLL_SEQUENCE_NAMESPACE, SCHEDULER_TASK_DOCUMENT_NAMESPACE,
+    SCHEDULER_TASK_GLOBAL_CREATED_INDEX_NAMESPACE,
     SCHEDULER_TASK_GLOBAL_ENABLED_CREATED_INDEX_NAMESPACE, SCHEDULER_TASK_ID_CLAIM_NAMESPACE,
     SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, SWARM_RUN_LIFECYCLE_NAMESPACE,
-    SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
-    SWARM_SESSION_KEY_CLAIM_NAMESPACE, TASK_RESULT_DOCUMENT_NAMESPACE,
-    TASK_RESULT_HEADER_NAMESPACE, TENANT_USER_CREATED_INDEX_NAMESPACE,
-    TENANT_USER_EMAIL_INDEX_NAMESPACE, TENANT_USER_OWNER_SEQUENCE_NAMESPACE,
-    TENANT_USER_PROFILE_NAMESPACE, TENANT_USER_STATE_NAMESPACE, TENANT_USER_STATUS_INDEX_NAMESPACE,
-    TIMER_DOCUMENT_NAMESPACE, TIMER_GLOBAL_ACTIVE_CREATED_INDEX_NAMESPACE,
-    TIMER_ID_CLAIM_NAMESPACE, TIMER_POLL_SEQUENCE_NAMESPACE, TURN_ID_CLAIM_NAMESPACE,
-    WORKER_JOB_DOCUMENT_NAMESPACE, WORKER_JOB_IDEMPOTENCY_NAMESPACE,
-    WORKER_JOB_LEASE_INDEX_NAMESPACE, WORKER_JOB_QUEUED_INDEX_NAMESPACE,
-    WORKER_JOB_QUEUED_SUMMARY_NAMESPACE,
+    SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE, SWARM_SESSION_KEY_CLAIM_NAMESPACE,
+    TASK_RESULT_DOCUMENT_NAMESPACE, TASK_RESULT_HEADER_NAMESPACE,
+    TENANT_USER_CREATED_INDEX_NAMESPACE, TENANT_USER_EMAIL_INDEX_NAMESPACE,
+    TENANT_USER_OWNER_SEQUENCE_NAMESPACE, TENANT_USER_PROFILE_NAMESPACE,
+    TENANT_USER_STATE_NAMESPACE, TENANT_USER_STATUS_INDEX_NAMESPACE, TIMER_DOCUMENT_NAMESPACE,
+    TIMER_GLOBAL_ACTIVE_CREATED_INDEX_NAMESPACE, TIMER_ID_CLAIM_NAMESPACE,
+    TIMER_POLL_SEQUENCE_NAMESPACE, TURN_ID_CLAIM_NAMESPACE, WORKER_JOB_DOCUMENT_NAMESPACE,
+    WORKER_JOB_IDEMPOTENCY_NAMESPACE, WORKER_JOB_LEASE_INDEX_NAMESPACE,
+    WORKER_JOB_QUEUED_INDEX_NAMESPACE, WORKER_JOB_QUEUED_SUMMARY_NAMESPACE,
 };
 use crate::logical_outbox::{
     encode_logical_outbox_family_record, LogicalOutboxCapture, LogicalOutboxCipher,
@@ -112,6 +112,24 @@ pub struct IntegrationCheckoutBackfillProgress {
     pub durable_sequence: u64,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StorageSlimReport {
+    pub conversations_scanned: u64,
+    pub turns_scanned: u64,
+    pub turns_slimmed: u64,
+    pub turn_bytes_before: u64,
+    pub turn_bytes_after: u64,
+    pub turn_bytes_reclaimed: u64,
+    pub archives_scanned: u64,
+    pub archives_slimmed: u64,
+    pub archive_bytes_reclaimed: u64,
+    pub ledger_frames_scanned: u64,
+    pub ledger_blobs_reclaimed: u64,
+    pub ledger_bytes_reclaimed: u64,
+    pub executed: bool,
+    pub durable_sequence: u64,
+}
+
 const LOGICAL_OUTBOX_NAMESPACE: &str = "logical_outbox";
 const OUTBOX_LAST_SEQUENCE_KEY: &[u8] = b"meta:last_sequence";
 const OUTBOX_PUBLISHED_SEQUENCE_KEY: &[u8] = b"meta:published_sequence";
@@ -123,6 +141,7 @@ struct PendingStreamAppend {
     key: StreamKey,
     expected_next_sequence: u64,
     events: Vec<StreamEvent>,
+    preencoded: Option<crate::stream::PreEncodedStreamAppend>,
 }
 
 #[path = "authority_preparation.rs"]
@@ -131,10 +150,12 @@ mod preparation;
 pub struct AuthorityTransaction {
     prepared_blobs: Option<Arc<preparation::PreparedBlobStore>>,
     conversation_notices: std::collections::BTreeMap<String, u64>,
+    conversation_watch_hints: BTreeSet<String>,
     authority_uuid: Uuid,
     tenant_id: u64,
     owner_user_id: u64,
     entity: EntityTransaction,
+    pinned_snapshot: Option<EntitySnapshot>,
     stream_appends: Vec<PendingStreamAppend>,
     stream_bytes: usize,
     staged_blob_block_ids: BTreeSet<BlockId>,
@@ -148,6 +169,7 @@ pub struct AuthorityTransaction {
     search_invalidated: bool,
     worker_queue_changed: bool,
     worker_cancelled_tasks: BTreeSet<String>,
+    swarm_result_notices: BTreeSet<crate::swarm_result_watch::Scope>,
     resident_projections: crate::turn::projection_residency::PendingResidency,
     system_task_changes: crate::scheduler::SystemTaskChanges,
 }
@@ -156,6 +178,14 @@ impl AuthorityTransaction {
     /// No staged entity mutation: reads see exactly the pinned committed snapshot.
     pub(crate) fn reads_committed_snapshot(&self) -> bool {
         self.entity.reads_committed_snapshot()
+    }
+
+    /// Committed snapshot pinned when this transaction began (or after commit-time
+    /// rebase). Returns `None` for historical persistent-snapshot transactions
+    /// whose snapshot is private to `EntityTransaction`, so pre-witness cache
+    /// callers bypass the shared read cache rather than reading live head.
+    pub(crate) fn pinned_snapshot(&self) -> Option<EntitySnapshot> {
+        self.pinned_snapshot
     }
 
     pub(crate) fn forget_resident_projection(&mut self, key: &EntityKey) {
@@ -188,8 +218,32 @@ impl AuthorityTransaction {
         self.worker_cancelled_tasks.insert(task_id.to_owned());
     }
 
+    pub(crate) fn note_swarm_result(&mut self, scope: crate::swarm_result_watch::Scope) {
+        self.swarm_result_notices.insert(scope);
+    }
+
+    pub(crate) fn note_conversation_watch_hint(&mut self, conversation_id: String) {
+        self.conversation_watch_hints.insert(conversation_id);
+    }
+
     pub(crate) fn note_search_invalidation(&mut self) {
         self.search_invalidated = true;
+    }
+
+    /// Pre-validates, frames, and BLAKE3-hashes staged stream appends off the
+    /// global authority lock so `AuthorityDatabase::commit` skips CPU-heavy
+    /// stream segment encoding while holding the writer mutex.
+    pub(crate) fn preencode_off_lock(&mut self) -> io::Result<()> {
+        for append in &mut self.stream_appends {
+            if append.preencoded.is_none() {
+                append.preencoded = Some(crate::stream::preencode_stream_append(
+                    &append.key,
+                    append.expected_next_sequence,
+                    &append.events,
+                )?);
+            }
+        }
+        Ok(())
     }
 
     /// Coalesce content-free hints while their durable sync rows are staged.
@@ -300,6 +354,7 @@ pub struct AuthorityDatabase {
     preparation: Option<Arc<preparation::PreparedBlobStore>>,
     entities: EntityDatabase,
     foreground_admissions: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    projection_checkpoint_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     authority_admission: std::sync::Arc<crate::authority_admission::AuthorityAdmission>,
     logical_outbox: Option<LogicalOutboxRuntime>,
     timer_live_capacity: usize,
@@ -344,8 +399,10 @@ fn new_sync_lineage_epoch() -> u64 {
 fn decode_counter(value: Option<Vec<u8>>, name: &str) -> io::Result<u64> {
     match value {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data(name)),
+        Some(value) => {
+            let bytes: [u8; 8] = value.try_into().map_err(|_| invalid_data(name))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -380,6 +437,17 @@ impl AuthorityDatabase {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub(crate) fn note_projection_checkpoint_bytes(&self, bytes: usize) {
+        self.projection_checkpoint_bytes
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn projection_checkpoint_bytes(&self) -> u64 {
+        self.projection_checkpoint_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn initialize(data_dir: &Path) -> io::Result<Self> {
         let entities = EntityDatabase::initialize(data_dir)?;
         Ok(Self {
@@ -389,6 +457,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -414,6 +483,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -450,6 +520,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -480,6 +551,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -505,6 +577,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -539,6 +612,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::new(crate::worker_lease_clock::WorkerLeaseClock::new()?),
             worker_control: crate::worker_control::WorkerControl::new(),
             foreground_admissions: Default::default(),
+            projection_checkpoint_bytes: Default::default(),
             authority_admission: Default::default(),
             canonical_json_cache: Default::default(),
             decoded_chunk_cache: Default::default(),
@@ -606,6 +680,7 @@ impl AuthorityDatabase {
             worker_lease_clock: Arc::clone(&self.worker_lease_clock),
             worker_control: Arc::clone(&self.worker_control),
             foreground_admissions: std::sync::Arc::clone(&self.foreground_admissions),
+            projection_checkpoint_bytes: std::sync::Arc::clone(&self.projection_checkpoint_bytes),
             authority_admission: std::sync::Arc::clone(&self.authority_admission),
             canonical_json_cache: Arc::clone(&self.canonical_json_cache),
             decoded_chunk_cache: Arc::clone(&self.decoded_chunk_cache),
@@ -669,6 +744,12 @@ impl AuthorityDatabase {
             );
         }
         Ok(())
+    }
+
+    /// Configure the byte-bounded LRU eviction budget for resident live Turn
+    /// projections (evict-only cache; never caps or rejects user work).
+    pub(crate) fn configure_resident_projections_budget(&self, max_bytes: usize) {
+        self.resident_projections.set_max_bytes(max_bytes);
     }
 
     pub(crate) fn configure_blob_codecs(
@@ -767,13 +848,11 @@ impl AuthorityDatabase {
             return Ok(None);
         }
         // This automatic publisher shares the CONTROL lane with WAL rotation.
-        // Retire only a launch-sized source slice, then release the lane so
-        // rotation can progress between rounds. Explicit operator compaction
-        // retains its complete requested suffix behavior.
-        let slice = (engine.checkpoint_materialize_batch_bytes
-            / crate::history::HISTORY_SEGMENT_MAX_BYTES as u64)
-            .max(1) as usize;
-        engine.try_prepare_history_compaction(retained.max(count.saturating_sub(slice)))
+        // Retire a byte-bounded slice sized off-mutex from the launch
+        // materialization budget and payload-segment format bounds (DB-4), then
+        // release the lane so rotation can progress between rounds. Explicit
+        // operator compaction retains its complete requested suffix behavior.
+        engine.try_prepare_automatic_history_compaction(retained)
     }
 
     pub(crate) fn finish_history_compaction(
@@ -920,11 +999,43 @@ impl AuthorityDatabase {
         Ok(())
     }
 
+    /// O(1) peek for off-mutex handover WAL pre-staging.
+    pub(crate) fn rotation_handover_prestage_plan(
+        &self,
+    ) -> Option<crate::engine::RotationHandoverPrestage> {
+        self.entities
+            .writer_engine()
+            .ok()
+            .and_then(|engine| engine.rotation_handover_prestage_plan())
+    }
+
+    pub(crate) fn rotation_handover_unsynced_wal(&self) -> Option<(crate::wal::WalBarrier, u64)> {
+        self.entities
+            .writer_engine()
+            .ok()
+            .and_then(|engine| engine.rotation_handover_unsynced_wal())
+    }
+
     /// Hands a prepared rotation (if any) to the rotation driver.
     pub(crate) fn take_prepared_rotation(
         &mut self,
     ) -> io::Result<Option<crate::engine::RotationWork>> {
         self.entities.writer_engine_mut()?.take_prepared_rotation()
+    }
+
+    pub(crate) fn take_prepared_rotation_with_prestaged(
+        &mut self,
+        prestaged: Option<crate::engine::PreStagedWal>,
+    ) -> io::Result<Option<crate::engine::RotationWork>> {
+        self.entities
+            .writer_engine_mut()?
+            .take_prepared_rotation_with_prestaged(prestaged)
+    }
+
+    pub(crate) fn rotation_work_pending(&self) -> bool {
+        self.entities
+            .writer_engine()
+            .is_ok_and(|engine| engine.rotation_work_pending())
     }
 
     /// Installs the checkpoint tail after the unlocked segment encoding.
@@ -1021,10 +1132,23 @@ impl AuthorityDatabase {
         &self,
         handle: crate::authority_gc_online::OnlineGarbageCollectionHandle,
     ) {
+        self.block_store_shared()
+            .set_online_gc_change_signal(handle.state_change_signal());
         *self
             .online_gc
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    fn notify_online_gc_state_changed(&self) {
+        let handle = self
+            .online_gc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(handle) = handle {
+            handle.notify_state_changed();
+        }
     }
 
     /// Binds the search worker's commit sequence; the latest consumer wins.
@@ -1058,6 +1182,15 @@ impl AuthorityDatabase {
 
     /// The daemon's online collector doorbell, when it runs. `system.reclaim`
     /// rings it; control operations read its metrics.
+    /// The writer engine's directory, for runtime volume sensing by the
+    /// online GC driver. `None` on read replicas, which run no driver.
+    pub(crate) fn writer_data_dir(&self) -> Option<std::path::PathBuf> {
+        self.entities
+            .writer_engine()
+            .ok()
+            .map(|engine| engine.data_dir().to_path_buf())
+    }
+
     pub fn online_garbage_collection(
         &self,
     ) -> Option<crate::authority_gc_online::OnlineGarbageCollectionHandle> {
@@ -1167,6 +1300,73 @@ impl AuthorityDatabase {
         self.entities.merge_overlay_fully()
     }
 
+    /// Computes the exact in-memory persistent state fingerprint for online
+    /// GC's O(1) idle skip gate without cloning history or opening the relink
+    /// fence. Returns `(fingerprint, catalog_segments_len, has_pinned_roots)`.
+    pub(crate) fn online_gc_state_fingerprint(
+        &self,
+    ) -> io::Result<(
+        crate::authority_gc_online::SettledStateFingerprint,
+        usize,
+        bool,
+    )> {
+        let engine = self.entities.writer_engine()?;
+        let (authority_state_root, payload_manifest_block_id, engine_history_wal_digest) =
+            engine.online_gc_engine_state_fingerprint()?;
+        let mut pinned_roots: Vec<crate::block::BlockId> = self
+            .entities
+            .pinned_snapshots()?
+            .into_iter()
+            .filter_map(|snapshot| snapshot.root)
+            .collect();
+        let anchors = self
+            .backup_anchors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        pinned_roots.extend(anchors.iter().filter_map(|(_, anchor)| anchor.root));
+        let has_pinned_roots = !pinned_roots.is_empty() || !anchors.is_empty();
+        pinned_roots.sort_unstable();
+        pinned_roots.dedup();
+        let mut pin_hasher = blake3::Hasher::new();
+        pin_hasher.update(b"tofu-db:online-gc:pins:v1\0");
+        pin_hasher.update(&(pinned_roots.len() as u64).to_le_bytes());
+        for root in &pinned_roots {
+            pin_hasher.update(&root.0);
+        }
+        let mut history_hasher = blake3::Hasher::new();
+        history_hasher.update(b"tofu-db:online-gc:history-wal-with-anchors:v1\0");
+        history_hasher.update(&engine_history_wal_digest);
+        history_hasher.update(&(anchors.len() as u64).to_le_bytes());
+        for (_, anchor) in &anchors {
+            if let Some(id) = anchor.history_manifest_block_id {
+                history_hasher.update(&id.0);
+            }
+            for seg in &anchor.history_segments {
+                history_hasher.update(&seg.block_id.0);
+            }
+            for id in &anchor.tail_block_ids {
+                history_hasher.update(&id.0);
+            }
+        }
+        let blocks = engine.block_store_shared();
+        let (payload_manifest_fingerprint, catalog_segments_len) =
+            blocks.payload_manifest_fingerprint()?;
+        let loose_block_fingerprint = blocks.loose_block_fingerprint();
+        Ok((
+            crate::authority_gc_online::SettledStateFingerprint {
+                authority_state_root,
+                pinned_roots_digest: *pin_hasher.finalize().as_bytes(),
+                history_and_wal_digest: *history_hasher.finalize().as_bytes(),
+                payload_manifest_block_id,
+                payload_manifest_fingerprint,
+                loose_block_fingerprint,
+            },
+            catalog_segments_len,
+            has_pinned_roots,
+        ))
+    }
+
     /// Captures one online-GC epoch's mark inputs under the caller's
     /// authority-mutex hold and re-arms the relink fence in the same hold
     /// (docs/TOFUDB_ONLINE_GC.md rules S2/S7/S9). Never performs file I/O.
@@ -1239,9 +1439,29 @@ impl AuthorityDatabase {
             return Ok(crate::block::LooseRemoval::Kept);
         }
         engine.require_control_slots_name_only_current_roots()?;
-        engine
+        let removal = engine
             .block_store()
-            .remove_block_noting_absent(victim, unlinked)
+            .remove_block_noting_absent(victim, unlinked)?;
+        if !matches!(removal, crate::block::LooseRemoval::Kept) {
+            self.evict_dead_cached_blocks(&[victim]);
+        }
+        Ok(removal)
+    }
+
+    fn evict_dead_cached_blocks(&self, dead_ids: &[BlockId]) {
+        if dead_ids.is_empty() {
+            return;
+        }
+        self.entities.evict_decoded_pages(dead_ids);
+        self.decoded_chunk_cache.evict_blocks(dead_ids);
+    }
+
+    /// Prunes query-cache entries bound to superseded entity snapshots that
+    /// can never match the current published snapshot.
+    pub(crate) fn online_gc_prune_stale_query_cache(&self) {
+        if let Some(cache) = &self.published_query_results {
+            cache.prune_stale_snapshot(self.entities.current_snapshot());
+        }
     }
 
     /// `online_gc_delete_loose_victim` for each of `confirmed` in one call,
@@ -1316,12 +1536,19 @@ impl AuthorityDatabase {
         retained_ids: &[BlockId],
         replacement: Option<crate::payload_manifest::PayloadSegmentReference>,
     ) -> io::Result<crate::engine::PayloadSegmentGcMetrics> {
-        self.entities.writer_engine_mut()?.finish_segment_reclaim(
-            segment_id,
-            expected,
-            retained_ids,
-            replacement,
-        )
+        let mut dead = Vec::new();
+        let metrics = self
+            .entities
+            .writer_engine_mut()?
+            .finish_segment_reclaim_collecting_dead(
+                segment_id,
+                expected,
+                retained_ids,
+                replacement,
+                &mut dead,
+            )?;
+        self.evict_dead_cached_blocks(&dead);
+        Ok(metrics)
     }
 
     /// Publishes one off-mutex-built segment consolidation under the
@@ -1332,9 +1559,18 @@ impl AuthorityDatabase {
         retained_per_victim: &[Vec<BlockId>],
         replacement: Option<crate::payload_manifest::PayloadSegmentReference>,
     ) -> io::Result<crate::engine::SegmentConsolidationMetrics> {
-        self.entities
+        let mut dead = Vec::new();
+        let metrics = self
+            .entities
             .writer_engine_mut()?
-            .finish_segment_consolidation(victims, retained_per_victim, replacement)
+            .finish_segment_consolidation_collecting_dead(
+                victims,
+                retained_per_victim,
+                replacement,
+                &mut dead,
+            )?;
+        self.evict_dead_cached_blocks(&dead);
+        Ok(metrics)
     }
 
     /// Publishes one off-mutex-built loose-block compaction under the
@@ -1462,6 +1698,11 @@ impl AuthorityDatabase {
     }
 
     #[cfg(test)]
+    pub(crate) fn decoded_page_cache_resident_bytes_for_test(&self) -> usize {
+        self.entities.decoded_page_cache_resident_bytes()
+    }
+
+    #[cfg(test)]
     pub(crate) fn create_orphan_payload_segment_for_test(
         &self,
         block_id: BlockId,
@@ -1540,44 +1781,150 @@ impl AuthorityDatabase {
         })
     }
 
-    pub(crate) fn begin_billing_migration(
+    /// Operator-only offline storage slimming: rewrites bloated historical
+    /// settled Turn projections, reclaims redundant compaction archive
+    /// transcript snapshots, and reclaims already-evicted Cold-Horizon context
+    /// ledger raw blobs while preserving all visible content, billing/usage,
+    /// summaries, receipts, and counts. Crash-safe and idempotent.
+    pub fn slim_conversation_storage(
+        &mut self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        conversation_id: Option<&str>,
+        execute: bool,
+    ) -> io::Result<StorageSlimReport> {
+        if tenant_id == 0 || owner_user_id == 0 {
+            return Err(invalid_input("storage slimming scope IDs must be positive"));
+        }
+        let target_conversations = match conversation_id {
+            Some(id) => {
+                if id.trim().is_empty() {
+                    return Err(invalid_input("conversation_id must not be empty"));
+                }
+                vec![id.to_owned()]
+            }
+            None => self.list_active_conversation_ids(tenant_id, owner_user_id)?,
+        };
+        let committed_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut report = StorageSlimReport {
+            executed: execute,
+            ..StorageSlimReport::default()
+        };
+
+        for conv_id in &target_conversations {
+            report.conversations_scanned += 1;
+            let turn_report = crate::turn::projection_slim::slim_conversation_turns(
+                self,
+                tenant_id,
+                owner_user_id,
+                conv_id,
+                execute,
+            )?;
+            report.turns_scanned = report
+                .turns_scanned
+                .saturating_add(turn_report.turns_scanned);
+            report.turns_slimmed = report
+                .turns_slimmed
+                .saturating_add(turn_report.turns_slimmed);
+            report.turn_bytes_before = report
+                .turn_bytes_before
+                .saturating_add(turn_report.bytes_before);
+            report.turn_bytes_after = report
+                .turn_bytes_after
+                .saturating_add(turn_report.bytes_after);
+            report.turn_bytes_reclaimed = report
+                .turn_bytes_reclaimed
+                .saturating_add(turn_report.bytes_reclaimed);
+
+            let mut tx = self.begin(tenant_id, owner_user_id)?;
+            let archive_report = crate::compaction_archive::slim_conversation_archives(
+                self,
+                &mut tx,
+                conv_id,
+                committed_at_ms,
+                !execute,
+            )?;
+            let ledger_report = crate::turn::ledger_ops::slim_conversation_ledger(
+                self,
+                &mut tx,
+                tenant_id,
+                owner_user_id,
+                conv_id,
+                committed_at_ms,
+                !execute,
+            )?;
+            report.archives_scanned = report
+                .archives_scanned
+                .saturating_add(archive_report.archives_scanned);
+            report.archives_slimmed = report
+                .archives_slimmed
+                .saturating_add(archive_report.archives_slimmed);
+            report.archive_bytes_reclaimed = report
+                .archive_bytes_reclaimed
+                .saturating_add(archive_report.bytes_reclaimed);
+            report.ledger_frames_scanned = report
+                .ledger_frames_scanned
+                .saturating_add(ledger_report.frames_scanned);
+            report.ledger_blobs_reclaimed = report
+                .ledger_blobs_reclaimed
+                .saturating_add(ledger_report.blobs_reclaimed);
+            report.ledger_bytes_reclaimed = report
+                .ledger_bytes_reclaimed
+                .saturating_add(ledger_report.bytes_reclaimed);
+
+            if execute && (archive_report.archives_slimmed > 0 || ledger_report.blobs_reclaimed > 0)
+            {
+                self.commit(tx)?;
+            } else {
+                drop(tx);
+            }
+        }
+
+        report.durable_sequence = self.entities.writer_engine()?.state().durable_sequence;
+        Ok(report)
+    }
+
+    fn list_active_conversation_ids(
         &self,
         tenant_id: u64,
         owner_user_id: u64,
-    ) -> io::Result<AuthorityTransaction> {
-        let prefixes = [
-            BILLING_WALLET_NAMESPACE,
-            BILLING_LEDGER_NAMESPACE,
-            BILLING_LEDGER_ID_CLAIM_NAMESPACE,
-            BILLING_IDEMPOTENCY_NAMESPACE,
-            BILLING_USER_TIME_INDEX_NAMESPACE,
-            BILLING_USER_AGGREGATE_NAMESPACE,
-            BILLING_RESERVE_STATE_NAMESPACE,
-            BILLING_RESERVE_AGE_INDEX_NAMESPACE,
-            BILLING_PAYMENT_DOCUMENT_NAMESPACE,
-            BILLING_PAYMENT_ID_CLAIM_NAMESPACE,
-            BILLING_PAYMENT_PROVIDER_CLAIM_NAMESPACE,
-            BILLING_PAYMENT_CREATED_INDEX_NAMESPACE,
-            BILLING_PAYMENT_COUNT_NAMESPACE,
-            BILLING_REDEEM_BATCH_DOCUMENT_NAMESPACE,
-            BILLING_REDEEM_CODE_LOCATOR_NAMESPACE,
-            BILLING_REDEEM_CODE_STATE_NAMESPACE,
-            BILLING_REDEEM_CREATED_INDEX_NAMESPACE,
-            BILLING_REDEEM_BATCH_CREATED_INDEX_NAMESPACE,
-            BILLING_REDEEM_COUNT_NAMESPACE,
-        ]
-        .into_iter()
-        .map(|namespace| {
-            EntityKey::new(
+    ) -> io::Result<Vec<String>> {
+        let mut tx = self.begin(tenant_id, owner_user_id)?;
+        let (mut start, end) = EntityKey::prefix_range(
+            tenant_id,
+            owner_user_id,
+            CONVERSATION_DOCUMENT_NAMESPACE,
+            b"",
+        )?;
+        let mut ids = Vec::new();
+        const PAGE_ROWS: usize = 1_000;
+        loop {
+            let rows = self.entity_scan(&mut tx, &start, &end, PAGE_ROWS)?;
+            if rows.is_empty() {
+                break;
+            }
+            for (_, raw) in &rows {
+                let id =
+                    crate::versioned_document::stored_document_logical_key(raw, "conversations")?;
+                ids.push(id);
+            }
+            if rows.len() < PAGE_ROWS {
+                break;
+            }
+            let last_key = &rows.last().expect("non-empty conversation page").0;
+            let mut next = last_key.key_bytes().to_vec();
+            next.push(0);
+            start = EntityKey::new(
                 tenant_id,
-                crate::conversation_header::TENANT_GLOBAL_OWNER_ID,
-                namespace,
-                b"",
-            )
-            .map(|key| key.encoded().to_vec())
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-        self.begin_with_entity_scopes(tenant_id, owner_user_id, prefixes)
+                owner_user_id,
+                CONVERSATION_DOCUMENT_NAMESPACE,
+                &next,
+            )?;
+        }
+        Ok(ids)
     }
 
     pub(crate) fn begin_with_identity_claim_scopes(
@@ -1727,17 +2074,23 @@ impl AuthorityDatabase {
         owner_user_id: u64,
         additional_scope_prefixes: Vec<Vec<u8>>,
     ) -> io::Result<AuthorityTransaction> {
+        let snap_before = self.entities.current_snapshot();
+        let entity = self.entities.begin_with_additional_scope_prefixes(
+            tenant_id,
+            owner_user_id,
+            additional_scope_prefixes,
+        )?;
+        let pinned_snapshot =
+            (self.entities.current_snapshot() == snap_before).then_some(snap_before);
         Ok(AuthorityTransaction {
             prepared_blobs: self.preparation.clone(),
             conversation_notices: std::collections::BTreeMap::new(),
+            conversation_watch_hints: BTreeSet::new(),
             authority_uuid: self.entities.authority_uuid(),
             tenant_id,
             owner_user_id,
-            entity: self.entities.begin_with_additional_scope_prefixes(
-                tenant_id,
-                owner_user_id,
-                additional_scope_prefixes,
-            )?,
+            entity,
+            pinned_snapshot,
             stream_appends: Vec::new(),
             stream_bytes: 0,
             staged_blob_block_ids: BTreeSet::new(),
@@ -1751,6 +2104,7 @@ impl AuthorityDatabase {
             search_invalidated: false,
             worker_queue_changed: false,
             worker_cancelled_tasks: BTreeSet::new(),
+            swarm_result_notices: BTreeSet::new(),
             resident_projections: Default::default(),
             system_task_changes: Default::default(),
         })
@@ -1828,10 +2182,12 @@ impl AuthorityDatabase {
         Ok(Some(AuthorityTransaction {
             prepared_blobs: None,
             conversation_notices: std::collections::BTreeMap::new(),
+            conversation_watch_hints: BTreeSet::new(),
             authority_uuid: self.entities.authority_uuid(),
             tenant_id,
             owner_user_id,
             entity,
+            pinned_snapshot: None,
             stream_appends: Vec::new(),
             stream_bytes: 0,
             staged_blob_block_ids: BTreeSet::new(),
@@ -1845,6 +2201,7 @@ impl AuthorityDatabase {
             search_invalidated: false,
             worker_queue_changed: false,
             worker_cancelled_tasks: BTreeSet::new(),
+            swarm_result_notices: BTreeSet::new(),
             resident_projections: Default::default(),
             system_task_changes: Default::default(),
         }))
@@ -1858,6 +2215,17 @@ impl AuthorityDatabase {
         self.entities.get(&mut transaction.entity, key)
     }
 
+    /// Project a borrowed point value while retaining the transaction's OCC witness.
+    pub fn entity_get_with<T>(
+        &self,
+        transaction: &mut AuthorityTransaction,
+        key: &EntityKey,
+        project: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> io::Result<T> {
+        self.entities
+            .get_with(&mut transaction.entity, key, project)
+    }
+
     pub(crate) fn authorize_entity_namespace_for_owner(
         &self,
         transaction: &mut AuthorityTransaction,
@@ -1867,10 +2235,6 @@ impl AuthorityDatabase {
         let prefix = EntityKey::new(transaction.tenant_id, owner_user_id, namespace, b"")?;
         self.entities
             .authorize_additional_scope_prefix(&mut transaction.entity, prefix.encoded().to_vec())
-    }
-
-    pub(crate) fn publish_first_catalog_locations(&self) -> io::Result<bool> {
-        self.entities.publish_first_catalog_locations()
     }
 
     pub fn entity_scan(
@@ -2011,6 +2375,7 @@ impl AuthorityDatabase {
                     invalid_input("pending stream event count exceeds its u32 representation")
                 })?;
             pending.events.extend(events);
+            pending.preencoded = None;
             transaction.stream_bytes = next_stream_bytes;
             transaction.has_business_mutation = true;
             return Ok(());
@@ -2019,6 +2384,7 @@ impl AuthorityDatabase {
             key,
             expected_next_sequence,
             events,
+            preencoded: None,
         });
         transaction.stream_bytes = next_stream_bytes;
         transaction.has_business_mutation = true;
@@ -2223,15 +2589,19 @@ impl AuthorityDatabase {
         self.canonical_json_cache.canonicalize_blob(blob)
     }
 
+    pub(crate) fn cache_only_missed(&self) -> bool {
+        self.entities.cache_only_missed()
+    }
+
     pub fn blob_reader(
         &self,
         tenant_id: u64,
         owner_user_id: u64,
         reference: BlobReference,
     ) -> io::Result<BlobReader<'_>> {
-        BlobReader::open(
+        BlobReader::open_with_witness_check(
             self.blob_read_backend(),
-            self.entities.commit_witness()?,
+            |required| self.entities.verify_atomic_blob_commit(required),
             tenant_id,
             owner_user_id,
             reference,
@@ -2655,6 +3025,7 @@ impl AuthorityDatabase {
 
         let mut transaction = self.begin(tenant_id, owner_user_id)?;
         let mut acknowledged = 0usize;
+        let mut touched_conversations = BTreeSet::new();
         for token in tokens {
             if token.key.tenant_id() != tenant_id
                 || token.key.owner_user_id() != owner_user_id
@@ -2670,9 +3041,45 @@ impl AuthorityDatabase {
             }
             if self.entities.get(&mut transaction.entity, &token.key)? == Some(token.value.clone())
             {
+                if let Ok(conv_id) = std::str::from_utf8(token.key.key_bytes()) {
+                    if !conv_id.is_empty() {
+                        touched_conversations.insert(conv_id.to_owned());
+                    }
+                }
                 self.entities
                     .delete(&mut transaction.entity, token.key.clone())?;
                 acknowledged += 1;
+            }
+        }
+        for conv_id in touched_conversations {
+            let turn_key = EntityKey::new(
+                tenant_id,
+                owner_user_id,
+                TURN_SEARCH_DIRTY_NAMESPACE,
+                conv_id.as_bytes(),
+            )?;
+            let conv_key = EntityKey::new(
+                tenant_id,
+                owner_user_id,
+                CONVERSATION_SEARCH_DIRTY_NAMESPACE,
+                conv_id.as_bytes(),
+            )?;
+            if self
+                .entities
+                .get(&mut transaction.entity, &turn_key)?
+                .is_none()
+                && self
+                    .entities
+                    .get(&mut transaction.entity, &conv_key)?
+                    .is_none()
+            {
+                crate::search_dirty::clear_hints_in_entities(
+                    &self.entities,
+                    &mut transaction.entity,
+                    tenant_id,
+                    owner_user_id,
+                    &conv_id,
+                )?;
             }
         }
         if acknowledged != 0 {
@@ -2764,6 +3171,7 @@ impl AuthorityDatabase {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn receipt_snapshot(
         &self,
         transaction: &mut AuthorityTransaction,
@@ -2787,6 +3195,7 @@ impl AuthorityDatabase {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn receipt_restore_snapshot(
         &self,
         transaction: &mut AuthorityTransaction,
@@ -2926,6 +3335,11 @@ impl AuthorityDatabase {
         self.entities.set_overlay_budget_for_test(bytes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_background_merge_entries_for_test(&self, entries: usize) {
+        self.entities.set_background_merge_entries_for_test(entries);
+    }
+
     /// Test switch for the commit-path WAL-pressure merge watermark.
     #[cfg(test)]
     pub(crate) fn set_overlay_wal_watermark_for_test(&mut self, bytes: u64) {
@@ -2971,6 +3385,44 @@ impl AuthorityDatabase {
         prepared: crate::entity::PreparedOverlayMerge,
     ) -> io::Result<bool> {
         self.entities.finish_overlay_merge(prepared)
+    }
+
+    pub(crate) fn entity_root_matches(
+        &self,
+        database_instance_id: uuid::Uuid,
+        root: Option<BlockId>,
+    ) -> bool {
+        self.entities.root_matches(database_instance_id, root)
+    }
+
+    pub(crate) fn can_adopt_external_segments(&self) -> bool {
+        self.entities
+            .writer_engine()
+            .is_ok_and(|engine| engine.can_adopt_external_segments())
+    }
+
+    pub(crate) fn try_prepare_external_segment_adoption(
+        &mut self,
+        batch: crate::block::PackedSegmentBatch,
+    ) -> io::Result<
+        Result<
+            Box<crate::engine::PreparedExternalSegmentAdoption>,
+            crate::block::PackedSegmentBatch,
+        >,
+    > {
+        self.entities
+            .writer_engine_mut()?
+            .try_prepare_external_segment_adoption(batch)
+    }
+
+    pub(crate) fn finish_external_segment_adoption(
+        &mut self,
+        prepared: Box<crate::engine::PreparedExternalSegmentAdoption>,
+        outcome: io::Result<()>,
+    ) -> io::Result<()> {
+        self.entities
+            .writer_engine_mut()?
+            .finish_external_segment_adoption(prepared, outcome)
     }
 
     /// Whether tombstone reclamation is enabled for this authority
@@ -3062,8 +3514,40 @@ impl AuthorityDatabase {
     /// the overlay first — a checkpoint must never publish with pending
     /// deltas. An empty committed window is reported as `InvalidInput` by
     /// the engine and means "nothing to retire", not a failure.
+    ///
+    /// Window-local liveness (R5-SP stage 2): with no live snapshot pin and no
+    /// backup anchor, superseded staged pages are dropped before the
+    /// checkpoint materializes, so retiring a window costs what its final
+    /// roots reach rather than every version the window staged. A live pin or
+    /// anchor can still read an older tree the final root no longer reaches,
+    /// so their presence subtracts nothing — correctness first. The drop is
+    /// advisory: a refused or failed walk leaves every staged payload for the
+    /// normal materialization.
     pub(crate) fn checkpoint_wal_window(&mut self) -> io::Result<u64> {
-        self.entities.writer_engine_mut()?.checkpoint()
+        let has_live_pins = !self.entities.pinned_snapshots()?.is_empty()
+            || !self
+                .backup_anchors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+        let engine = self.entities.writer_engine_mut()?;
+        if !has_live_pins {
+            match engine.drop_superseded_staged_payloads() {
+                Ok(0) => {}
+                Ok(dropped) => crate::engine_log::info(
+                    "window_liveness",
+                    &format!("step=checkpoint dropped_superseded_staged={dropped}"),
+                ),
+                Err(error) => crate::engine_log::info(
+                    "window_liveness",
+                    &format!(
+                        "step=checkpoint drop_skipped kind={:?} error={error}",
+                        error.kind()
+                    ),
+                ),
+            }
+        }
+        engine.checkpoint()
     }
 
     /// Graceful-stop retirement of the WAL window into indexed history
@@ -3121,8 +3605,11 @@ impl AuthorityDatabase {
                 // Validate business predicates before commit-owned index/counter
                 // maintenance. Independent business writes must not conflict on
                 // the physical representation of a shared secondary index.
+                let snap_before = self.entities.current_snapshot();
                 self.entities
                     .rebase_validated_for_commit(&mut transaction.entity)?;
+                transaction.pinned_snapshot =
+                    (self.entities.current_snapshot() == snap_before).then_some(snap_before);
             }
             if !transaction.deferred_indexes.is_empty() {
                 // Backfill may read a business document staged as a private
@@ -3152,6 +3639,7 @@ impl AuthorityDatabase {
         let AuthorityTransaction {
             prepared_blobs,
             conversation_notices,
+            conversation_watch_hints,
             tenant_id,
             owner_user_id,
             authority_uuid,
@@ -3166,6 +3654,7 @@ impl AuthorityDatabase {
             search_invalidated,
             worker_queue_changed,
             worker_cancelled_tasks,
+            swarm_result_notices,
             resident_projections,
             system_task_changes,
             ..
@@ -3214,13 +3703,21 @@ impl AuthorityDatabase {
         for append in stream_appends {
             let committed_event_count =
                 persisted_event_count(&self.entities, &mut entity, &append.key)?;
-            let prepared = prepare_persisted_append(
-                self.entities.writer_engine()?,
-                &append.key,
-                committed_event_count,
-                append.expected_next_sequence,
-                &append.events,
-            )?;
+            let prepared = if let Some(preencoded) = append.preencoded {
+                crate::stream::publish_preencoded_append(
+                    self.entities.writer_engine()?,
+                    committed_event_count,
+                    preencoded,
+                )?
+            } else {
+                prepare_persisted_append(
+                    self.entities.writer_engine()?,
+                    &append.key,
+                    committed_event_count,
+                    append.expected_next_sequence,
+                    &append.events,
+                )?
+            };
             prepared.stage_persisted_catalog(&self.entities, &mut entity)?;
             prepared_streams.push(prepared);
         }
@@ -3280,15 +3777,17 @@ impl AuthorityDatabase {
         // stream/receipt/outbox records (kinds 2-4) — the failure shape behind
         // the 2026-09-19 differential conversation.delete protocol error.
         if let Some(overlay_record) = prepared_entity.overlay_record() {
+            // A foreground merge shares the delta's authority-state update.
+            // Every staged child must survive loss of unsynced loose pages.
             builder.add_record(
                 FamilyRecordKind::EntityOverlay,
                 overlay_record,
-                std::iter::empty(),
+                prepared_entity.block_ids().iter().copied(),
             )?;
         }
         builder.add_block_references(staged_blob_block_ids)?;
         if prepared_entity.root_record().is_none()
-            && prepared_entity.overlay_record().is_none()
+            && !prepared_entity.defers_to_overlay()
             && prepared_streams.is_empty()
         {
             return Err(invalid_input(
@@ -3320,11 +3819,16 @@ impl AuthorityDatabase {
             .apply_committed(tenant_id, owner_user_id, system_task_changes);
         self.worker_control
             .publish(worker_queue_changed, &worker_cancelled_tasks);
+        self.worker_control.publish_conversations(
+            owner_user_id,
+            conversation_notices.keys().chain(&conversation_watch_hints),
+        );
         self.worker_control
-            .publish_conversations(owner_user_id, conversation_notices.keys());
+            .publish_swarm_results(tenant_id, swarm_result_notices);
         if search_invalidated {
             self.note_search_invalidation_commit(tenant_id, owner_user_id);
         }
+        self.notify_online_gc_state_changed();
         Ok(AuthorityCommitResult {
             conversation_notices: conversation_notices
                 .into_iter()
@@ -3341,1804 +3845,7 @@ impl AuthorityDatabase {
 }
 
 #[cfg(test)]
-mod tests {
-    /// Opt-in observer-cost check (docs/STORAGE_PERFORMANCE_CHARTER.md, same
-    /// binary off/on/on/off): every foreground commit runs inside an
-    /// attributed hold, so it pays the commit-shape observation. This times
-    /// that observation directly on an OCR-sized write set (1,600 posting-
-    /// shaped puts, just inside the overlay envelope), then whole commits
-    /// outside (off) and inside (on) an attributed hold. Run with
-    /// `cargo test --lib -- --ignored --nocapture commit_shape_observer_cost`.
-    #[test]
-    #[ignore = "opt-in observer-cost measurement"]
-    fn commit_shape_observer_cost() {
-        const WRITES: usize = 1_600;
-        const ROUNDS: usize = 40;
-        const SHAPES: usize = 2_000;
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database.set_write_overlay_for_test(true);
-        let build = |database: &AuthorityDatabase, round: usize| {
-            let mut transaction = database.begin(7, 11).unwrap();
-            for index in 0..WRITES {
-                let key = crate::entity::EntityKey::new(
-                    7,
-                    11,
-                    "knowledge_terms",
-                    format!("t{index:05}d{round:032}").as_bytes(),
-                )
-                .unwrap();
-                database
-                    .entity_put(&mut transaction, key, vec![7; 38])
-                    .unwrap();
-            }
-            transaction
-        };
-        let transaction = build(&database, 0);
-        let shape = transaction.entity.commit_shape();
-        assert!(
-            shape.fits_overlay_envelope && shape.writes == WRITES,
-            "{shape:?}"
-        );
-        let token = crate::request_profile::begin_hold().unwrap();
-        let started = std::time::Instant::now();
-        for _ in 0..SHAPES {
-            let shape = std::hint::black_box(&transaction).entity.commit_shape();
-            crate::request_profile::note_entity_commit(shape, true);
-        }
-        let shape_nanos = started.elapsed().as_nanos() as f64 / SHAPES as f64;
-        crate::request_profile::finish_hold(token, 1, false);
-        drop(transaction);
-        let mut blocks = Vec::new();
-        for (block, attributed) in [false, true, true, false].into_iter().enumerate() {
-            let mut nanos = Vec::with_capacity(ROUNDS);
-            for round in 0..ROUNDS {
-                let transaction = build(&database, 1 + block * ROUNDS + round);
-                let token = attributed.then(|| crate::request_profile::begin_hold().unwrap());
-                let started = std::time::Instant::now();
-                database.commit(transaction).unwrap();
-                nanos.push(started.elapsed().as_nanos() as u64);
-                if let Some(token) = token {
-                    crate::request_profile::finish_hold(token, 1, true);
-                }
-                database.merge_entity_overlay_fully().unwrap();
-            }
-            nanos.sort_unstable();
-            blocks.push(format!(
-                "{}:median_us={:.0},mean_us={:.0}",
-                if attributed { "on" } else { "off" },
-                nanos[ROUNDS / 2] as f64 / 1e3,
-                nanos.iter().sum::<u64>() as f64 / ROUNDS as f64 / 1e3
-            ));
-        }
-        eprintln!("commit_shape_observer_cost writes={WRITES} delta_bytes={} shape_and_note_ns={shape_nanos:.0} commits {}",
-                shape.delta_bytes, blocks.join(" "));
-    }
-
-    #[test]
-    fn authority_gc_defers_while_a_read_replica_pin_is_active() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut transaction = database.begin(7, 11).unwrap();
-        database
-            .entity_put(
-                &mut transaction,
-                crate::entity::EntityKey::new(7, 11, "conversation", b"k").unwrap(),
-                b"v".to_vec(),
-            )
-            .unwrap();
-        database.commit(transaction).unwrap();
-
-        let replica = database.build_read_replica().unwrap();
-        let error = database
-            .begin_garbage_collection(
-                crate::authority_gc::AuthorityGarbageCollectionBudget::conservative(),
-            )
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        drop(replica);
-        database
-            .begin_garbage_collection(
-                crate::authority_gc::AuthorityGarbageCollectionBudget::conservative(),
-            )
-            .unwrap()
-            .finish()
-            .unwrap();
-    }
-
-    use super::*;
-
-    #[test]
-    fn configure_write_path_budgets_applies_probe_derived_values() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database
-            .configure_write_path_budgets(
-                64 * 1024 * 1024,
-                40 * 1024 * 1024,
-                32 * 1024 * 1024,
-                256 * 1024 * 1024,
-            )
-            .unwrap();
-        assert_eq!(database.entities.overlay_budget_bytes, 64 * 1024 * 1024);
-        assert_eq!(
-            database.entities.overlay_wal_watermark_bytes,
-            40 * 1024 * 1024
-        );
-        assert_eq!(
-            database
-                .entities
-                .writer_engine()
-                .unwrap()
-                .checkpoint_materialize_batch_bytes,
-            32 * 1024 * 1024
-        );
-        // Out-of-range values keep the consumer-side validation behavior.
-        assert_eq!(
-            database
-                .configure_write_path_budgets(64 * 1024 * 1024, 40 * 1024 * 1024, 0, 0)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[test]
-    fn conversation_notice_budget_coalesces_and_rejects_excess_keys() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut transaction = database.begin(7, 11).unwrap();
-        transaction.note_conversation_commit("one", 4).unwrap();
-        transaction.note_conversation_commit("one", 2).unwrap();
-        transaction.note_conversation_commit("one", 9).unwrap();
-        assert_eq!(transaction.conversation_notices["one"], 9);
-        for index in 1..crate::generated_storage_v2::MAX_COMMIT_NOTICE_KEYS {
-            transaction
-                .note_conversation_commit(&format!("key-{index}"), 1)
-                .unwrap();
-        }
-        assert_eq!(
-            transaction
-                .note_conversation_commit("overflow", 1)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::OutOfMemory
-        );
-        transaction.note_conversation_commit("one", 10).unwrap();
-        assert_eq!(
-            transaction.conversation_notices.len(),
-            crate::generated_storage_v2::MAX_COMMIT_NOTICE_KEYS
-        );
-        assert!(transaction
-            .note_conversation_commit(
-                &"x".repeat(crate::generated_storage_v2::MAX_COMMIT_NOTICE_KEY_BYTES + 1),
-                1
-            )
-            .is_err());
-    }
-
-    use crate::logical_outbox::decode_logical_outbox_family_record;
-    use crate::transaction::decode_family_records;
-    use crate::vfs::{DeterministicVfs, FaultAction, FaultRule, OpenRequest, Operation, Vfs};
-
-    fn entity_key(name: &[u8]) -> EntityKey {
-        EntityKey::new(7, 11, "semantic", name).unwrap()
-    }
-
-    fn stream_key(name: &[u8]) -> StreamKey {
-        StreamKey::new(7, 11, "semantic", name).unwrap()
-    }
-
-    fn event(value: u8) -> StreamEvent {
-        StreamEvent::new(value as i64, "updated", vec![value; 32]).unwrap()
-    }
-
-    fn outbox_capture(payload: Vec<u8>, command_id: Option<&str>) -> LogicalOutboxCapture {
-        LogicalOutboxCapture {
-            schema_version: 57,
-            registry_version: 37,
-            operation: "artifact.create".to_owned(),
-            request_id: "request-1".to_owned(),
-            request_digest: [6; 32],
-            command_id: command_id.map(str::to_owned),
-            committed_at_ms: 4_000,
-            clear_payload: payload,
-        }
-    }
-
-    fn prepared_simulated_vfs() -> Arc<DeterministicVfs> {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        vfs.arm_fault(None).unwrap();
-        vfs
-    }
-
-    fn commit_simulated_outbox(database: &mut AuthorityDatabase) -> io::Result<()> {
-        database.configure_logical_outbox(&[31; 32], 1024 * 1024, 128 * 1024)?;
-        let mut transaction = database.begin(7, 11)?;
-        database.entity_put(
-            &mut transaction,
-            entity_key(b"artifact"),
-            b"created".to_vec(),
-        )?;
-        database.logical_outbox_capture(
-            &mut transaction,
-            outbox_capture(b"transaction IR".to_vec(), Some("command-1")),
-        )?;
-        database.commit(transaction)?;
-        Ok(())
-    }
-
-    fn assert_recovered_outbox_prefix(vfs: Arc<DeterministicVfs>) {
-        vfs.crash().unwrap();
-        vfs.arm_fault(None).unwrap();
-        let mut recovered = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs).unwrap();
-        recovered
-            .configure_logical_outbox(&[31; 32], 1024 * 1024, 128 * 1024)
-            .unwrap();
-        let sequence = recovered
-            .entities
-            .writer_engine()
-            .unwrap()
-            .state()
-            .durable_sequence;
-        assert!(sequence <= 1);
-        let mut inspect = recovered.begin(7, 11).unwrap();
-        let entity = recovered
-            .entity_get(&mut inspect, &entity_key(b"artifact"))
-            .unwrap();
-        let pending = recovered.logical_outbox_pending(7, 11, 1).unwrap();
-        match sequence {
-            0 => {
-                assert_eq!(entity, None);
-                assert!(pending.is_empty());
-            }
-            1 => {
-                assert_eq!(entity, Some(b"created".to_vec()));
-                assert_eq!(pending.len(), 1);
-                assert_eq!(pending[0].record.identity.sequence, 1);
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn simulated_database_with_pending_outbox(
-        vfs: Arc<DeterministicVfs>,
-    ) -> (AuthorityDatabase, [u8; 32]) {
-        let mut database =
-            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        vfs.arm_fault(None).unwrap();
-        commit_simulated_outbox(&mut database).unwrap();
-        let event_id = database.logical_outbox_pending(7, 11, 1).unwrap()[0]
-            .record
-            .event_id;
-        vfs.arm_fault(None).unwrap();
-        (database, event_id)
-    }
-
-    fn assert_recovered_ack_prefix(vfs: Arc<DeterministicVfs>) {
-        vfs.crash().unwrap();
-        vfs.arm_fault(None).unwrap();
-        let mut recovered = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs).unwrap();
-        recovered
-            .configure_logical_outbox(&[31; 32], 1024 * 1024, 128 * 1024)
-            .unwrap();
-        let durable_sequence = recovered
-            .entities
-            .writer_engine()
-            .unwrap()
-            .state()
-            .durable_sequence;
-        assert!((1..=2).contains(&durable_sequence));
-        let status = recovered.logical_outbox_status(7, 11).unwrap();
-        let pending = recovered.logical_outbox_pending(7, 11, 1).unwrap();
-        if durable_sequence == 1 {
-            assert_eq!(status.published_sequence, 0);
-            assert!(status.pending_bytes > 0);
-            assert_eq!(pending.len(), 1);
-        } else {
-            assert_eq!(status.published_sequence, 1);
-            assert_eq!(status.pending_bytes, 0);
-            assert!(pending.is_empty());
-        }
-    }
-
-    #[test]
-    fn stream_demand_exceeds_former_count_and_byte_quotas_and_reopens_exactly() {
-        let directory = tempfile::tempdir().unwrap();
-        let large_key = stream_key(b"large-demand");
-        let small_key = stream_key(b"small-demand");
-        {
-            let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-            let mut transaction = database.begin(7, 11).unwrap();
-            for (start, end) in [(0, 2500), (2500, 5001)] {
-                let events = (start..end)
-                    .map(|ordinal| {
-                        StreamEvent::new(ordinal, "updated", vec![(ordinal % 251) as u8; 2048])
-                            .unwrap()
-                    })
-                    .collect();
-                database
-                    .stream_append(
-                        &mut transaction,
-                        large_key.clone(),
-                        start as u64 + 1,
-                        events,
-                    )
-                    .unwrap();
-            }
-            let small = (0..5001)
-                .map(|ordinal| {
-                    StreamEvent::new(ordinal, "updated", vec![(ordinal % 251) as u8]).unwrap()
-                })
-                .collect();
-            database
-                .stream_append(&mut transaction, small_key.clone(), 1, small)
-                .unwrap();
-            let committed = database.commit(transaction).unwrap();
-            assert_eq!(committed.stream_appends.len(), 2);
-            assert!(committed
-                .stream_appends
-                .iter()
-                .all(|append| append.transaction_sequence == 1));
-        }
-        let database = AuthorityDatabase::open(directory.path()).unwrap();
-        for (key, bytes) in [(large_key, 2048), (small_key, 1)] {
-            let mut next = 1;
-            let mut count = 0;
-            loop {
-                let page = database.stream_read(7, 11, &key, next, 997).unwrap();
-                for row in &page.events {
-                    assert_eq!(row.sequence, count + 1);
-                    assert_eq!(row.event.payload, vec![(count % 251) as u8; bytes]);
-                    count += 1;
-                }
-                if page.end_of_stream {
-                    break;
-                }
-                assert!(page.next_sequence > next);
-                next = page.next_sequence;
-            }
-            assert_eq!(count, 5001);
-        }
-    }
-
-    #[test]
-    fn staged_blob_demand_exceeds_former_reference_quota_and_reopens_all_graphs() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut references = Vec::new();
-        {
-            let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-            let mut transaction = database.begin(7, 11).unwrap();
-            for ordinal in 0..2101_u64 {
-                let payload = ordinal.to_be_bytes();
-                let reference = database
-                    .stage_blob(
-                        &mut transaction,
-                        &mut payload.as_slice(),
-                        payload.len() as u64,
-                    )
-                    .unwrap();
-                // Persist every graph root in the same owning entity transaction.
-                database
-                    .entity_put(
-                        &mut transaction,
-                        entity_key(&payload),
-                        reference.manifest_block_id.0.to_vec(),
-                    )
-                    .unwrap();
-                references.push(reference);
-            }
-            assert!(transaction.staged_blob_block_ids.len() > 2048);
-            database.commit(transaction).unwrap();
-        }
-        let database = AuthorityDatabase::open(directory.path()).unwrap();
-        let mut transaction = database.begin(7, 11).unwrap();
-        for (ordinal, reference) in references.into_iter().enumerate() {
-            let payload = (ordinal as u64).to_be_bytes();
-            assert_eq!(
-                database
-                    .entity_get(&mut transaction, &entity_key(&payload))
-                    .unwrap(),
-                Some(reference.manifest_block_id.0.to_vec())
-            );
-            let mut reader = database.blob_reader(7, 11, reference).unwrap();
-            assert_eq!(reader.next_chunk().unwrap().unwrap().as_slice(), payload);
-            assert!(reader.next_chunk().unwrap().is_none());
-        }
-    }
-
-    #[test]
-    fn entity_stream_and_blob_publish_in_one_recoverable_transaction() {
-        let directory = tempfile::tempdir().unwrap();
-        let blob_payload = vec![23_u8; 1024 * 1024 + 17];
-        let blob_reference;
-        {
-            let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-            let mut transaction = database.begin(7, 11).unwrap();
-            blob_reference = database
-                .stage_blob(
-                    &mut transaction,
-                    &mut blob_payload.as_slice(),
-                    blob_payload.len() as u64,
-                )
-                .unwrap();
-            database
-                .entity_put(&mut transaction, entity_key(b"blob"), b"present".to_vec())
-                .unwrap();
-            database
-                .stream_append(&mut transaction, stream_key(b"events"), 1, vec![event(1)])
-                .unwrap();
-            let committed = database.commit(transaction).unwrap();
-            assert_eq!(committed.transaction_sequence, 1);
-            assert_eq!(committed.stream_appends.len(), 1);
-            assert_eq!(committed.stream_appends[0].transaction_sequence, 1);
-        }
-
-        let database = AuthorityDatabase::open(directory.path()).unwrap();
-        let mut transaction = database.begin(7, 11).unwrap();
-        assert_eq!(
-            database
-                .entity_get(&mut transaction, &entity_key(b"blob"))
-                .unwrap(),
-            Some(b"present".to_vec())
-        );
-        let page = database
-            .stream_read(7, 11, &stream_key(b"events"), 1, 10)
-            .unwrap();
-        assert_eq!(page.events.len(), 1);
-        let mut restored_blob = Vec::new();
-        let mut reader = database.blob_reader(7, 11, blob_reference).unwrap();
-        while let Some(chunk) = reader.next_chunk().unwrap() {
-            restored_blob.extend_from_slice(&chunk);
-        }
-        assert_eq!(restored_blob, blob_payload);
-    }
-
-    #[test]
-    fn authority_open_uses_control_root_without_reading_latest_history() {
-        let vfs = prepared_simulated_vfs();
-        let key = stream_key(b"events");
-        let latest_history;
-        {
-            let mut database =
-                AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-            // Manual mid-test checkpoints strand overlay deltas below the
-            // checkpoint boundary; this geometry test pins the legacy
-            // synchronous write path.
-            database.set_write_overlay_for_test(false);
-            let mut first = database.begin(7, 11).unwrap();
-            database
-                .stream_append(&mut first, key.clone(), 1, vec![event(1)])
-                .unwrap();
-            database.commit(first).unwrap();
-            database
-                .entities
-                .writer_engine_mut()
-                .unwrap()
-                .checkpoint()
-                .unwrap();
-            let mut second = database.begin(7, 11).unwrap();
-            database
-                .stream_append(&mut second, key.clone(), 2, vec![event(2)])
-                .unwrap();
-            database.commit(second).unwrap();
-            database
-                .entities
-                .writer_engine_mut()
-                .unwrap()
-                .checkpoint()
-                .unwrap();
-            assert_eq!(
-                database
-                    .entities
-                    .writer_engine()
-                    .unwrap()
-                    .history_segment_block_ids()
-                    .len(),
-                2
-            );
-            latest_history = database
-                .entities
-                .writer_engine()
-                .unwrap()
-                .history_segment_block_ids()[1];
-            assert_eq!(
-                database
-                    .entities
-                    .writer_engine()
-                    .unwrap()
-                    .state()
-                    .authority_state_root,
-                Some(database.entities.snapshot().root)
-            );
-        }
-
-        let hexadecimal = latest_history.to_hex();
-        let path = Path::new("/data")
-            .join("blocks")
-            .join(&hexadecimal[..2])
-            .join(format!("{hexadecimal}.blk"));
-        let mut file = vfs
-            .open(
-                &path,
-                OpenRequest {
-                    write: true,
-                    ..OpenRequest::default()
-                },
-            )
-            .unwrap();
-        file.write_all_at(16, b"X").unwrap();
-        file.sync_all().unwrap();
-
-        let mut database = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs).unwrap();
-
-        database.set_write_overlay_for_test(false);
-        assert_eq!(database.stream_next_sequence(7, 11, &key).unwrap(), 3);
-        let page = database.stream_read(7, 11, &key, 1, 10).unwrap();
-        assert_eq!(
-            page.events
-                .into_iter()
-                .map(|event| (event.sequence, event.event))
-                .collect::<Vec<_>>(),
-            vec![(1, event(1)), (2, event(2))]
-        );
-    }
-
-    #[test]
-    fn persisted_stream_reader_seeks_and_selects_across_segments() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = stream_key(b"segmented-events");
-        let expected = (1_u8..=10)
-            .map(|value| StreamEvent::new(value as i64, "large", vec![value; 250 * 1024]).unwrap())
-            .collect::<Vec<_>>();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut append = database.begin(7, 11).unwrap();
-        database
-            .stream_append(&mut append, key.clone(), 1, expected.clone())
-            .unwrap();
-        let committed = database.commit(append).unwrap();
-        assert!(committed.stream_appends[0].segment_count > 1);
-
-        let page = database.stream_read(7, 11, &key, 7, 3).unwrap();
-        assert_eq!(
-            page.events
-                .iter()
-                .map(|event| (event.sequence, event.event.created_at_ms))
-                .collect::<Vec<_>>(),
-            vec![(7, 7), (8, 8), (9, 9)]
-        );
-        assert_eq!(page.next_sequence, 10);
-        assert!(!page.end_of_stream);
-
-        let positions = BTreeSet::from([1, 8, 10]);
-        let selected = database
-            .stream_read_positions(7, 11, &key, &positions)
-            .unwrap();
-        assert_eq!(selected.get(&1), Some(&expected[0]));
-        assert_eq!(selected.get(&8), Some(&expected[7]));
-        assert_eq!(selected.get(&10), Some(&expected[9]));
-    }
-
-    #[test]
-    fn backup_restore_preserves_control_authority_root() {
-        let source = tempfile::tempdir().unwrap();
-        let backup = tempfile::tempdir().unwrap();
-        let target = tempfile::tempdir().unwrap();
-        let key = stream_key(b"backup-events");
-        let mut database = AuthorityDatabase::initialize(source.path()).unwrap();
-        database.set_write_overlay_for_test(false);
-        let mut append = database.begin(7, 11).unwrap();
-        database
-            .stream_append(&mut append, key.clone(), 1, vec![event(1), event(2)])
-            .unwrap();
-        database.commit(append).unwrap();
-        crate::backup::create_incremental_backup(
-            database.entities.writer_engine_mut().unwrap(),
-            backup.path(),
-        )
-        .unwrap();
-        let expected_root = database
-            .entities
-            .writer_engine()
-            .unwrap()
-            .state()
-            .authority_state_root;
-        drop(database);
-
-        let restored_manifest =
-            crate::backup::restore_latest_backup(backup.path(), target.path()).unwrap();
-        assert_eq!(restored_manifest.authority_state_root, expected_root);
-        let mut restored = AuthorityDatabase::open(target.path()).unwrap();
-        restored.set_write_overlay_for_test(false);
-        assert_eq!(
-            restored
-                .entities
-                .writer_engine()
-                .unwrap()
-                .state()
-                .authority_state_root,
-            expected_root
-        );
-        assert_eq!(
-            restored
-                .stream_read(7, 11, &key, 1, 10)
-                .unwrap()
-                .events
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn range_mount_consolidation_commits_as_physical_maintenance() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let key = EntityKey::new(7, 11, "conversation", b"one").unwrap();
-        let end = EntityKey::new(7, 11, "conversation", b"one\0").unwrap();
-        let mut seed = database.begin(7, 11).unwrap();
-        database
-            .entity_put(&mut seed, key.clone(), b"value".to_vec())
-            .unwrap();
-        database.commit(seed).unwrap();
-        let mut retire = database.begin(7, 11).unwrap();
-        database
-            .stage_persistent_range_snapshot_pin(
-                &mut retire,
-                b"maintenance",
-                &[(key.clone(), end.clone())],
-            )
-            .unwrap();
-        database
-            .entity_retire_range(&mut retire, &key, &end)
-            .unwrap();
-        database.commit(retire).unwrap();
-        let mut restore = database.begin(7, 11).unwrap();
-        database
-            .stage_persistent_range_snapshot_restore(
-                &mut restore,
-                b"maintenance",
-                &[(key.clone(), end)],
-            )
-            .unwrap();
-        database.commit(restore).unwrap();
-
-        let mut maintenance = database.begin(7, 11).unwrap();
-        let progress = database
-            .consolidate_one_entity_range_mount(&mut maintenance)
-            .unwrap()
-            .unwrap();
-        assert!(progress.mount_completed);
-        assert_eq!(progress.rows_materialized, 1);
-        database.commit(maintenance).unwrap();
-
-        let mut read = database.begin(7, 11).unwrap();
-        assert_eq!(
-            database.entity_get(&mut read, &key).unwrap(),
-            Some(b"value".to_vec())
-        );
-    }
-
-    #[test]
-    fn entity_only_commits_do_not_disturb_persisted_stream_catalog() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-
-        let mut first = database.begin(7, 11).unwrap();
-        database
-            .stream_append(&mut first, stream_key(b"events"), 1, vec![event(1)])
-            .unwrap();
-        assert_eq!(database.commit(first).unwrap().transaction_sequence, 1);
-
-        let mut entity_only = database.begin(7, 11).unwrap();
-        database
-            .entity_put(&mut entity_only, entity_key(b"state"), b"ready".to_vec())
-            .unwrap();
-        assert_eq!(
-            database.commit(entity_only).unwrap().transaction_sequence,
-            2
-        );
-
-        let mut second = database.begin(7, 11).unwrap();
-        database
-            .stream_append(&mut second, stream_key(b"events"), 2, vec![event(2)])
-            .unwrap();
-        assert_eq!(database.commit(second).unwrap().transaction_sequence, 3);
-        let page = database
-            .stream_read(7, 11, &stream_key(b"events"), 1, 10)
-            .unwrap();
-        assert_eq!(page.events.len(), 2);
-    }
-
-    #[test]
-    fn persisted_stream_cursor_is_atomic_and_corruption_fails_closed() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = stream_key(b"persisted-events");
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut append = database.begin(7, 11).unwrap();
-        database
-            .stream_append(&mut append, key.clone(), 1, vec![event(1), event(2)])
-            .unwrap();
-        database.commit(append).unwrap();
-        assert_eq!(database.stream_next_sequence(7, 11, &key).unwrap(), 3);
-        drop(database);
-
-        let mut database = AuthorityDatabase::open(directory.path()).unwrap();
-        assert_eq!(database.stream_next_sequence(7, 11, &key).unwrap(), 3);
-        let mut corrupt = database.entities.begin(7, 11).unwrap();
-        database
-            .entities
-            .put(
-                &mut corrupt,
-                crate::stream::catalog_metadata_key(&key).unwrap(),
-                b"not-stream-metadata".to_vec(),
-            )
-            .unwrap();
-        database.entities.commit(corrupt).unwrap();
-        assert_eq!(
-            database
-                .stream_next_sequence(7, 11, &key)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn transaction_merges_contiguous_stream_appends_and_rejects_gaps_and_empty_work() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut transaction = database.begin(7, 11).unwrap();
-        database
-            .stream_append(&mut transaction, stream_key(b"events"), 1, vec![event(1)])
-            .unwrap();
-        database
-            .stream_append(&mut transaction, stream_key(b"events"), 2, vec![event(2)])
-            .unwrap();
-        assert_eq!(
-            database
-                .stream_append(&mut transaction, stream_key(b"events"), 4, vec![event(4)])
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
-        assert_eq!(
-            database.commit(transaction).unwrap().transaction_sequence,
-            1
-        );
-        let page = database
-            .stream_read(7, 11, &stream_key(b"events"), 1, 10)
-            .unwrap();
-        assert_eq!(
-            page.events
-                .iter()
-                .map(|event| (event.sequence, event.event.clone()))
-                .collect::<Vec<_>>(),
-            vec![(1, event(1)), (2, event(2))]
-        );
-        let empty = database.begin(7, 11).unwrap();
-        assert_eq!(
-            database.commit(empty).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[test]
-    fn transaction_capability_cannot_cross_authority_uuid() {
-        let left_directory = tempfile::tempdir().unwrap();
-        let right_directory = tempfile::tempdir().unwrap();
-        let left = AuthorityDatabase::initialize(left_directory.path()).unwrap();
-        let mut right = AuthorityDatabase::initialize(right_directory.path()).unwrap();
-        let mut transaction = left.begin(7, 11).unwrap();
-        left.stream_append(&mut transaction, stream_key(b"events"), 1, vec![event(1)])
-            .unwrap();
-        assert_eq!(
-            right.commit(transaction).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn receipt_replays_after_reopen_and_rejects_command_reuse() {
-        let directory = tempfile::tempdir().unwrap();
-        let response = br#"{"created":true,"id":"artifact-1"}"#;
-        {
-            let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-            let mut transaction = database.begin(7, 11).unwrap();
-            assert_eq!(
-                database
-                    .receipt_lookup(&mut transaction, "command-1", "artifact.create", [3; 32])
-                    .unwrap(),
-                None
-            );
-            database
-                .entity_put(
-                    &mut transaction,
-                    entity_key(b"artifact-1"),
-                    b"created".to_vec(),
-                )
-                .unwrap();
-            database
-                .receipt_insert(
-                    &mut transaction,
-                    "command-1",
-                    "artifact.create",
-                    [3; 32],
-                    response,
-                    1_000,
-                )
-                .unwrap();
-            assert_eq!(
-                database.commit(transaction).unwrap().transaction_sequence,
-                1
-            );
-
-            let committed = database
-                .entities
-                .writer_engine()
-                .unwrap()
-                .committed_transactions()
-                .last()
-                .unwrap();
-            let records = decode_family_records(&committed.envelope.inline_payload)
-                .unwrap()
-                .unwrap();
-            assert!(records
-                .iter()
-                .any(|record| record.kind == FamilyRecordKind::CommandReceipt));
-        }
-
-        let database = AuthorityDatabase::open(directory.path()).unwrap();
-        let mut replay = database.begin(7, 11).unwrap();
-        assert_eq!(
-            database
-                .receipt_lookup(&mut replay, "command-1", "artifact.create", [3; 32])
-                .unwrap(),
-            Some(response.to_vec())
-        );
-        let mut conflict = database.begin(7, 11).unwrap();
-        let reused = database
-            .receipt_lookup(&mut conflict, "command-1", "artifact.create", [4; 32])
-            .unwrap_err();
-        assert_eq!(reused.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(
-            reused.to_string(),
-            crate::semantic_executor::COMMAND_ID_REUSED
-        );
-    }
-
-    #[test]
-    fn automatic_history_compaction_yields_between_launch_sized_slices() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database.set_write_overlay_for_test(false);
-        database
-            .engine_mut_for_test()
-            .set_checkpoint_materialize_batch_bytes(
-                crate::history::HISTORY_SEGMENT_MAX_BYTES as u64,
-            )
-            .unwrap();
-        for index in 0..5_u8 {
-            let mut tx = database.begin(7, 11).unwrap();
-            database
-                .entity_put(&mut tx, entity_key(&[index]), vec![index; 64])
-                .unwrap();
-            database.commit(tx).unwrap();
-            database.engine_mut_for_test().checkpoint().unwrap();
-        }
-        assert_eq!(database.engine_mut_for_test().history_segment_count(), 5);
-        for remaining in (1..5).rev() {
-            let prepared = database.try_prepare_history_compaction(1).unwrap().unwrap();
-            let encoded = crate::engine::encode_history_compaction(&prepared);
-            let progress = database
-                .finish_history_compaction(prepared, encoded)
-                .unwrap();
-            assert_eq!(progress.retired_segments, 1);
-            assert_eq!(progress.retained_segments, remaining);
-            // The physical lane is released between publications.
-            assert!(database
-                .engine_mut_for_test()
-                .require_write_admission()
-                .is_ok());
-        }
-        assert!(database
-            .try_prepare_history_compaction(1)
-            .unwrap()
-            .is_none());
-        drop(database);
-        let reopened = AuthorityDatabase::open(directory.path()).unwrap();
-        let mut tx = reopened.begin(7, 11).unwrap();
-        for index in 0..5_u8 {
-            assert_eq!(
-                reopened.entity_get(&mut tx, &entity_key(&[index])).unwrap(),
-                Some(vec![index; 64])
-            );
-        }
-    }
-
-    #[test]
-    fn indexed_history_pruning_retains_pending_and_partial_overlay_transactions() {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        let mut database =
-            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        database.set_write_overlay_for_test(true);
-        for round in 0..3_u16 {
-            let mut tx = database.begin(7, 11).unwrap();
-            for index in 0..512_u16 {
-                database
-                    .entity_put(
-                        &mut tx,
-                        entity_key(&(round * 512 + index).to_be_bytes()),
-                        vec![round as u8; 32],
-                    )
-                    .unwrap();
-            }
-            database.commit(tx).unwrap();
-            let engine = database.engine_mut_for_test();
-            engine.attach_rotation_driver();
-            let prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
-                crate::engine::RotationCheckpointPreparation::Ready(prepared) => prepared,
-                other => panic!("expected rotation, got {other:?}"),
-            };
-            let outcome = crate::engine::encode_rotation_segments(&prepared).unwrap();
-            engine
-                .finish_rotation_checkpoint(prepared, Ok(outcome))
-                .unwrap();
-        }
-        assert_eq!(database.engine_mut_for_test().history_segment_count(), 3);
-        assert!(database
-            .try_prepare_history_compaction(1)
-            .unwrap()
-            .is_none());
-        let first = database.entities.overlay_replay_first_sequence().unwrap();
-        assert!(database.entities.merge_overlay().unwrap());
-        assert_eq!(
-            database.entities.overlay_replay_first_sequence().unwrap(),
-            first,
-            "partial sequence coverage must retain its boundary transaction"
-        );
-        assert!(database
-            .try_prepare_history_compaction(1)
-            .unwrap()
-            .is_none());
-        // Crash before a full merge must recover every acknowledged value.
-        std::mem::forget(database);
-        vfs.crash().unwrap();
-        let mut database =
-            AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        let mut read = database.begin(7, 11).unwrap();
-        for round in 0..3_u16 {
-            for index in 0..512_u16 {
-                assert_eq!(
-                    database
-                        .entity_get(&mut read, &entity_key(&(round * 512 + index).to_be_bytes()))
-                        .unwrap(),
-                    Some(vec![round as u8; 32])
-                );
-            }
-        }
-        drop(read);
-        database.entities.merge_overlay_fully().unwrap();
-        let prepared = database.try_prepare_history_compaction(1).unwrap().unwrap();
-        let outcome = crate::engine::encode_history_compaction(&prepared);
-        let metrics = database
-            .finish_history_compaction(prepared, outcome)
-            .unwrap();
-        assert_eq!(metrics.retired_segments, 2);
-        std::mem::forget(database);
-        vfs.crash().unwrap();
-        let mut database =
-            AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        let mut read = database.begin(7, 11).unwrap();
-        for round in 0..3_u16 {
-            for index in 0..512_u16 {
-                assert_eq!(
-                    database
-                        .entity_get(&mut read, &entity_key(&(round * 512 + index).to_be_bytes()))
-                        .unwrap(),
-                    Some(vec![round as u8; 32])
-                );
-            }
-        }
-        drop(read);
-        let mut tx = database.begin(7, 11).unwrap();
-        database
-            .entity_put(&mut tx, entity_key(b"after-prune"), b"new epoch".to_vec())
-            .unwrap();
-        database.commit(tx).unwrap();
-        let engine = database.engine_mut_for_test();
-        engine.attach_rotation_driver();
-        let prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
-            crate::engine::RotationCheckpointPreparation::Ready(prepared) => prepared,
-            other => panic!("expected rotation, got {other:?}"),
-        };
-        let outcome = crate::engine::encode_rotation_segments(&prepared).unwrap();
-        engine
-            .finish_rotation_checkpoint(prepared, Ok(outcome))
-            .unwrap();
-        std::mem::forget(database);
-        vfs.crash().unwrap();
-        let database = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs).unwrap();
-        let mut read = database.begin(7, 11).unwrap();
-        assert_eq!(
-            database
-                .entity_get(&mut read, &entity_key(b"after-prune"))
-                .unwrap(),
-            Some(b"new epoch".to_vec())
-        );
-    }
-
-    #[test]
-    fn large_receipt_uses_an_atomically_referenced_blob() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut state = 0x1234_5678_u32;
-        let response = (0..10_000)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect::<Vec<_>>();
-        {
-            let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-            // Manual mid-test checkpoints strand overlay deltas below the
-            // checkpoint boundary; this receipt-geometry test pins the
-            // legacy synchronous write path.
-            database.set_write_overlay_for_test(false);
-            let mut transaction = database.begin(7, 11).unwrap();
-            database
-                .receipt_insert(
-                    &mut transaction,
-                    "command-large",
-                    "artifact.create",
-                    [8; 32],
-                    &response,
-                    2_000,
-                )
-                .unwrap();
-            database.commit(transaction).unwrap();
-            database
-                .entities
-                .writer_engine_mut()
-                .unwrap()
-                .checkpoint()
-                .unwrap();
-            for (name, value) in [
-                (b"later-1".as_slice(), b"one".as_slice()),
-                (b"later-2", b"two"),
-            ] {
-                let mut later = database.begin(7, 11).unwrap();
-                database
-                    .entity_put(&mut later, entity_key(name), value.to_vec())
-                    .unwrap();
-                database.commit(later).unwrap();
-                database
-                    .entities
-                    .writer_engine_mut()
-                    .unwrap()
-                    .checkpoint()
-                    .unwrap();
-            }
-            let metrics = database.compact_history(1).unwrap();
-            assert_eq!(metrics.retired_segments, 2);
-            assert_eq!(metrics.retained_first_sequence, 3);
-        }
-        let database = AuthorityDatabase::open(directory.path()).unwrap();
-        let mut inspect = database.begin(7, 11).unwrap();
-        let stored = database
-            .entity_get(
-                &mut inspect,
-                &command_receipt_entity_key(7, 11, "command-large").unwrap(),
-            )
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            CommandReceipt::decode(&stored).unwrap().response,
-            StoredReceiptResponse::Blob(_)
-        ));
-        let mut replay = database.begin(7, 11).unwrap();
-        assert_eq!(
-            database
-                .receipt_lookup(&mut replay, "command-large", "artifact.create", [8; 32],)
-                .unwrap(),
-            Some(response)
-        );
-    }
-
-    #[test]
-    fn concurrent_first_delivery_commits_business_mutation_only_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database.set_write_overlay_for_test(false);
-        let mut first = database.begin(7, 11).unwrap();
-        let mut second = database.begin(7, 11).unwrap();
-        for transaction in [&mut first, &mut second] {
-            assert!(database
-                .receipt_lookup(transaction, "same-command", "artifact.create", [5; 32],)
-                .unwrap()
-                .is_none());
-            database
-                .entity_put(transaction, entity_key(b"artifact"), b"created".to_vec())
-                .unwrap();
-            database
-                .receipt_insert(
-                    transaction,
-                    "same-command",
-                    "artifact.create",
-                    [5; 32],
-                    br#"{"created":true}"#,
-                    3_000,
-                )
-                .unwrap();
-        }
-        assert_eq!(database.commit(first).unwrap().transaction_sequence, 1);
-        assert_eq!(
-            database.commit(second).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        assert_eq!(
-            database
-                .entities
-                .writer_engine()
-                .unwrap()
-                .state()
-                .durable_sequence,
-            1
-        );
-    }
-
-    #[test]
-    fn logical_outbox_is_atomic_recoverable_and_strictly_acknowledged() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = [17; 32];
-        let clear_payload = b"canonical transaction IR".to_vec();
-        {
-            let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-            database
-                .configure_logical_outbox(&key, 1024 * 1024, 128 * 1024)
-                .unwrap();
-            let mut transaction = database.begin(7, 11).unwrap();
-            database
-                .entity_put(
-                    &mut transaction,
-                    entity_key(b"artifact"),
-                    b"created".to_vec(),
-                )
-                .unwrap();
-            assert_eq!(
-                database
-                    .logical_outbox_capture(
-                        &mut transaction,
-                        outbox_capture(clear_payload.clone(), Some("command-1")),
-                    )
-                    .unwrap(),
-                1
-            );
-            assert_eq!(
-                database.commit(transaction).unwrap().transaction_sequence,
-                1
-            );
-            let records = decode_family_records(
-                &database
-                    .entities
-                    .writer_engine()
-                    .unwrap()
-                    .committed_transactions()
-                    .last()
-                    .unwrap()
-                    .envelope
-                    .inline_payload,
-            )
-            .unwrap()
-            .unwrap();
-            let family = records
-                .iter()
-                .find(|record| record.kind == FamilyRecordKind::LogicalOutbox)
-                .unwrap();
-            let family = decode_logical_outbox_family_record(family.payload).unwrap();
-            assert_eq!(
-                (family.tenant_id, family.owner_user_id, family.sequence),
-                (7, 11, 1)
-            );
-            assert!(matches!(
-                family.stored,
-                StoredLogicalOutboxRecord::Inline(_)
-            ));
-        }
-
-        let mut database = AuthorityDatabase::open(directory.path()).unwrap();
-        database
-            .configure_logical_outbox(&key, 1024 * 1024, 128 * 1024)
-            .unwrap();
-        let pending = database.logical_outbox_pending(7, 11, 64).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(
-            database.logical_outbox_decrypt(&pending[0].record).unwrap(),
-            clear_payload
-        );
-        let event_id = pending[0].record.event_id;
-        assert_eq!(
-            database.logical_outbox_status(7, 11).unwrap(),
-            LogicalOutboxStatus {
-                last_sequence: 1,
-                published_sequence: 0,
-                pending_bytes: pending[0].record_bytes,
-            }
-        );
-        assert_eq!(
-            database
-                .logical_outbox_acknowledge(7, 11, 1, [9; 32])
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        let acknowledged = database
-            .logical_outbox_acknowledge(7, 11, 1, event_id)
-            .unwrap();
-        assert_eq!(acknowledged.published_sequence, 1);
-        assert_eq!(acknowledged.pending_bytes, 0);
-        assert!(database
-            .logical_outbox_pending(7, 11, 1)
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            database
-                .logical_outbox_acknowledge(7, 11, 1, event_id)
-                .unwrap(),
-            acknowledged
-        );
-        drop(database);
-
-        let mut reopened = AuthorityDatabase::open(directory.path()).unwrap();
-        reopened
-            .configure_logical_outbox(&key, 1024 * 1024, 128 * 1024)
-            .unwrap();
-        assert_eq!(reopened.logical_outbox_status(7, 11).unwrap(), acknowledged);
-    }
-
-    #[test]
-    fn large_outbox_uses_blob_and_retains_backlog_beyond_configured_hints() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = [18; 32];
-        let payload = (0..10_000).map(|value| value as u8).collect::<Vec<_>>();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database
-            .configure_logical_outbox(&key, 64 * 1024, 32 * 1024)
-            .unwrap();
-        let mut first = database.begin(7, 11).unwrap();
-        database
-            .entity_put(&mut first, entity_key(b"first"), b"created".to_vec())
-            .unwrap();
-        database
-            .logical_outbox_capture(&mut first, outbox_capture(payload.clone(), None))
-            .unwrap();
-        database.commit(first).unwrap();
-        let committed = database
-            .entities
-            .writer_engine()
-            .unwrap()
-            .committed_transactions()
-            .last()
-            .unwrap();
-        let records = decode_family_records(&committed.envelope.inline_payload)
-            .unwrap()
-            .unwrap();
-        let family = records
-            .iter()
-            .find(|record| record.kind == FamilyRecordKind::LogicalOutbox)
-            .unwrap();
-        assert!(matches!(
-            decode_logical_outbox_family_record(family.payload)
-                .unwrap()
-                .stored,
-            StoredLogicalOutboxRecord::Blob(_)
-        ));
-        let pending_bytes = database.logical_outbox_status(7, 11).unwrap().pending_bytes;
-        database
-            .configure_logical_outbox(&key, pending_bytes, pending_bytes as usize)
-            .unwrap();
-        let mut second = database.begin(7, 11).unwrap();
-        database
-            .entity_put(&mut second, entity_key(b"second"), b"created".to_vec())
-            .unwrap();
-        database
-            .logical_outbox_capture(&mut second, outbox_capture(payload, None))
-            .unwrap();
-        database.commit(second).unwrap();
-        assert!(database.logical_outbox_status(7, 11).unwrap().pending_bytes > pending_bytes);
-        let pending = database
-            .logical_outbox_pending_bounded(7, 11, 10, 1)
-            .unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].record.identity.sequence, 1);
-        let mut inspect = database.begin(7, 11).unwrap();
-        assert_eq!(
-            database
-                .entity_get(&mut inspect, &entity_key(b"second"))
-                .unwrap(),
-            Some(b"created".to_vec())
-        );
-    }
-
-    #[test]
-    fn large_outbox_survives_reopen_publication_retry_and_exact_ack_beyond_hints() {
-        use crate::outbox_publisher::{publish_batch, LogicalOutboxPublishBudget};
-        use crate::outbox_sink::EngineLogicalOutboxSink;
-        let directory = tempfile::tempdir().unwrap();
-        let key = [18; 32];
-        let payload = vec![37; 9 * 1024 * 1024];
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database.configure_logical_outbox(&key, 1, 1).unwrap();
-        let mut write = database.begin(7, 11).unwrap();
-        database
-            .entity_put(
-                &mut write,
-                entity_key(b"large-demand"),
-                b"committed".to_vec(),
-            )
-            .unwrap();
-        database
-            .logical_outbox_capture(
-                &mut write,
-                outbox_capture(payload.clone(), Some("large-demand")),
-            )
-            .unwrap();
-        database.commit(write).unwrap();
-        drop(database);
-        let mut database = AuthorityDatabase::open(directory.path()).unwrap();
-        database.configure_logical_outbox(&key, 0, 0).unwrap();
-        let pending = database
-            .logical_outbox_pending_bounded(7, 11, 1, 1)
-            .unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(
-            database.logical_outbox_decrypt(&pending[0].record).unwrap(),
-            payload
-        );
-        let sink_path = tempfile::tempdir().unwrap();
-        let mut sink = EngineLogicalOutboxSink::initialize(sink_path.path(), 7, 11, 1).unwrap();
-        let started = std::time::Instant::now();
-        let budget = LogicalOutboxPublishBudget::new(1, 1).unwrap();
-        let published = publish_batch(&mut sink, &pending, budget).unwrap();
-        let repeated = publish_batch(&mut sink, &pending, budget).unwrap();
-        assert_eq!(published.receipts, repeated.receipts);
-        let receipt = published.receipts[0];
-        let acknowledged = database
-            .logical_outbox_acknowledge(7, 11, receipt.sequence, receipt.event_id)
-            .unwrap();
-        assert_eq!(acknowledged.pending_bytes, 0);
-        assert_eq!(
-            database
-                .logical_outbox_acknowledge(7, 11, receipt.sequence, receipt.event_id)
-                .unwrap(),
-            acknowledged
-        );
-        let mut read = database.begin(7, 11).unwrap();
-        assert_eq!(
-            database
-                .entity_get(&mut read, &entity_key(b"large-demand"))
-                .unwrap(),
-            Some(b"committed".to_vec())
-        );
-        eprintln!("outbox_large payload_bytes={} record_bytes={} publish_retry_us={} acknowledged_pending_bytes=0",
-            payload.len(), pending[0].record_bytes, started.elapsed().as_micros());
-    }
-
-    #[test]
-    fn configured_outbox_fails_closed_and_concurrent_sequences_do_not_fork() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = [19; 32];
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database
-            .configure_logical_outbox(&key, 1024 * 1024, 128 * 1024)
-            .unwrap();
-
-        let mut missing = database.begin(7, 11).unwrap();
-        database
-            .entity_put(&mut missing, entity_key(b"missing"), b"created".to_vec())
-            .unwrap();
-        assert_eq!(
-            database.commit(missing).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        let mut outbox_only = database.begin(7, 11).unwrap();
-        database
-            .logical_outbox_capture(&mut outbox_only, outbox_capture(b"payload".to_vec(), None))
-            .unwrap();
-        assert_eq!(
-            database.commit(outbox_only).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        let mut first = database.begin(7, 11).unwrap();
-        let mut second = database.begin(7, 11).unwrap();
-        for (transaction, name) in [(&mut first, b"first".as_slice()), (&mut second, b"second")] {
-            database
-                .entity_put(transaction, entity_key(name), b"created".to_vec())
-                .unwrap();
-            assert_eq!(
-                database
-                    .logical_outbox_capture(transaction, outbox_capture(name.to_vec(), None),)
-                    .unwrap(),
-                1
-            );
-        }
-        database.commit(first).unwrap();
-        assert_eq!(
-            database.commit(second).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        let pending = database.logical_outbox_pending(7, 11, 10).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].record.identity.sequence, 1);
-    }
-
-    #[test]
-    fn reopened_outbox_rejects_a_different_encryption_key() {
-        let directory = tempfile::tempdir().unwrap();
-        {
-            let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-            database
-                .configure_logical_outbox(&[20; 32], 1024 * 1024, 128 * 1024)
-                .unwrap();
-            let mut transaction = database.begin(7, 11).unwrap();
-            database
-                .entity_put(
-                    &mut transaction,
-                    entity_key(b"artifact"),
-                    b"created".to_vec(),
-                )
-                .unwrap();
-            database
-                .logical_outbox_capture(&mut transaction, outbox_capture(b"payload".to_vec(), None))
-                .unwrap();
-            database.commit(transaction).unwrap();
-        }
-        let mut reopened = AuthorityDatabase::open(directory.path()).unwrap();
-        reopened
-            .configure_logical_outbox(&[21; 32], 1024 * 1024, 128 * 1024)
-            .unwrap();
-        assert_eq!(
-            reopened.logical_outbox_status(7, 11).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn outbox_sequences_and_pending_cursors_are_owner_scoped() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database
-            .configure_logical_outbox(&[22; 32], 1024 * 1024, 128 * 1024)
-            .unwrap();
-        for (owner_user_id, name) in [(11, b"first".as_slice()), (11, b"second"), (12, b"other")] {
-            let mut transaction = database.begin(7, owner_user_id).unwrap();
-            database
-                .entity_put(
-                    &mut transaction,
-                    EntityKey::new(7, owner_user_id, "semantic", name).unwrap(),
-                    b"created".to_vec(),
-                )
-                .unwrap();
-            let sequence = database
-                .logical_outbox_capture(
-                    &mut transaction,
-                    LogicalOutboxCapture {
-                        request_id: format!("request-{}", String::from_utf8_lossy(name)),
-                        ..outbox_capture(name.to_vec(), None)
-                    },
-                )
-                .unwrap();
-            assert_eq!(
-                sequence,
-                if owner_user_id == 11 && name == b"second" {
-                    2
-                } else {
-                    1
-                }
-            );
-            database.commit(transaction).unwrap();
-        }
-        assert_eq!(database.logical_outbox_pending(7, 11, 10).unwrap().len(), 2);
-        assert_eq!(database.logical_outbox_pending(7, 12, 10).unwrap().len(), 1);
-        let second = database.logical_outbox_pending(7, 11, 10).unwrap()[1]
-            .record
-            .clone();
-        assert_eq!(
-            database
-                .logical_outbox_acknowledge(7, 11, 2, second.event_id)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert_eq!(
-            database
-                .logical_outbox_status(7, 12)
-                .unwrap()
-                .published_sequence,
-            0
-        );
-    }
-
-    #[test]
-    fn pending_fetch_never_materializes_more_than_eight_mib() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        database
-            .configure_logical_outbox(&[23; 32], 16 * 1024 * 1024, 4 * 1024 * 1024)
-            .unwrap();
-        for index in 0..3_u8 {
-            let mut transaction = database.begin(7, 11).unwrap();
-            database
-                .entity_put(&mut transaction, entity_key(&[index]), b"created".to_vec())
-                .unwrap();
-            database
-                .logical_outbox_capture(
-                    &mut transaction,
-                    LogicalOutboxCapture {
-                        request_id: format!("large-request-{index}"),
-                        request_digest: [index; 32],
-                        clear_payload: vec![index; 3 * 1024 * 1024],
-                        ..outbox_capture(b"unused".to_vec(), None)
-                    },
-                )
-                .unwrap();
-            database.commit(transaction).unwrap();
-        }
-        let pending = database.logical_outbox_pending(7, 11, 64).unwrap();
-        assert_eq!(pending.len(), 2);
-        assert!(
-            pending
-                .iter()
-                .map(|record| record.record_bytes)
-                .sum::<u64>()
-                <= MAX_LOGICAL_OUTBOX_FETCH_BYTES as u64
-        );
-        assert_eq!(pending[0].record.identity.sequence, 1);
-        assert_eq!(pending[1].record.identity.sequence, 2);
-    }
-
-    const SPILL_ROWS: u32 = 768;
-
-    fn spill_value(row: u32) -> Vec<u8> {
-        let mut value = vec![(row % 251) as u8; 4096];
-        value[..4].copy_from_slice(&row.to_be_bytes());
-        value
-    }
-
-    fn seeded_spill_database(vfs: Arc<DeterministicVfs>) -> AuthorityDatabase {
-        let mut database = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs).unwrap();
-        database.set_write_overlay_for_test(false);
-        let mut seed = database.begin(7, 11).unwrap();
-        database
-            .entity_put(&mut seed, entity_key(b"seed"), b"seed".to_vec())
-            .unwrap();
-        database.commit(seed).unwrap();
-        database
-    }
-
-    /// One tree commit whose fresh copy-on-write pages exceed the WAL carry
-    /// ceiling, forcing the identifier-only spill.
-    fn commit_spill(database: &mut AuthorityDatabase) -> io::Result<()> {
-        let mut transaction = database.begin(7, 11)?;
-        for row in 0..SPILL_ROWS {
-            database.entity_put(
-                &mut transaction,
-                entity_key(format!("spill-{row:05}").as_bytes()),
-                spill_value(row),
-            )?;
-        }
-        database.commit(transaction).map(|_| ())
-    }
-
-    fn assert_recovered_spill_prefix(vfs: Arc<DeterministicVfs>) {
-        vfs.crash().unwrap();
-        vfs.arm_fault(None).unwrap();
-        let mut recovered = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs).unwrap();
-        let sequence = recovered
-            .entities
-            .writer_engine()
-            .unwrap()
-            .state()
-            .durable_sequence;
-        assert!((1..=2).contains(&sequence), "recovered sequence {sequence}");
-        let mut inspect = recovered.begin(7, 11).unwrap();
-        assert_eq!(
-            recovered
-                .entity_get(&mut inspect, &entity_key(b"seed"))
-                .unwrap(),
-            Some(b"seed".to_vec())
-        );
-        for row in 0..SPILL_ROWS {
-            let value = recovered
-                .entity_get(
-                    &mut inspect,
-                    &entity_key(format!("spill-{row:05}").as_bytes()),
-                )
-                .unwrap();
-            match sequence {
-                1 => assert_eq!(value, None),
-                _ => assert_eq!(value, Some(spill_value(row)), "row {row}"),
-            }
-        }
-        drop(inspect);
-        let mut after = recovered.begin(7, 11).unwrap();
-        recovered
-            .entity_put(&mut after, entity_key(b"after"), b"after".to_vec())
-            .unwrap();
-        recovered.commit(after).unwrap();
-    }
-
-    #[test]
-    fn oversized_reference_commit_spills_into_one_catalogued_segment() {
-        let vfs = prepared_simulated_vfs();
-        let mut database = seeded_spill_database(vfs.clone());
-        let segments_before = database
-            .entities
-            .writer_engine()
-            .unwrap()
-            .payload_segment_count();
-        let loose_before = database
-            .block_store_shared()
-            .list_block_ids(1 << 20)
-            .unwrap()
-            .len();
-        let spills_before = crate::fsync_stats::counters().flush_deferred;
-        vfs.arm_fault(None).unwrap();
-        commit_spill(&mut database).unwrap();
-        let trace = vfs.trace().unwrap();
-        assert!(
-            crate::fsync_stats::counters().flush_deferred > spills_before,
-            "commit did not spill"
-        );
-        assert!(
-            database
-                .entities
-                .writer_engine()
-                .unwrap()
-                .payload_segment_count()
-                > segments_before,
-            "spilled pages must be published in a payload segment"
-        );
-        let loose_after = database
-            .block_store_shared()
-            .list_block_ids(1 << 20)
-            .unwrap()
-            .len();
-        // Only the published catalog manifest may appear as a new loose file.
-        assert!(
-            loose_after <= loose_before + 1,
-            "loose {loose_before} -> {loose_after}"
-        );
-        let syncs = trace
-            .iter()
-            .filter(|operation| matches!(operation, Operation::SyncAll | Operation::SyncData))
-            .count();
-        assert!(syncs <= 16, "spill paid {syncs} file syncs");
-    }
-
-    #[test]
-    fn every_spill_commit_io_fault_recovers_only_an_atomic_prefix() {
-        let baseline_vfs = prepared_simulated_vfs();
-        let mut baseline = seeded_spill_database(baseline_vfs.clone());
-        baseline_vfs.arm_fault(None).unwrap();
-        commit_spill(&mut baseline).unwrap();
-        let trace = baseline_vfs.trace().unwrap();
-        drop(baseline);
-
-        for (index, operation) in trace.iter().enumerate() {
-            let operation_number = index as u64 + 1;
-            let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Interrupted)];
-            match operation {
-                Operation::Write => actions.push(FaultAction::ShortWrite(7)),
-                Operation::SyncAll | Operation::SyncData | Operation::SyncDirectory => {
-                    actions.push(FaultAction::DropSync)
-                }
-                _ => {}
-            }
-            for action in actions {
-                let vfs = prepared_simulated_vfs();
-                let mut database = seeded_spill_database(vfs.clone());
-                vfs.arm_fault(Some(FaultRule {
-                    operation_number,
-                    action,
-                }))
-                .unwrap();
-                let _ = commit_spill(&mut database);
-                drop(database);
-                assert_recovered_spill_prefix(vfs);
-            }
-        }
-    }
-
-    #[test]
-    fn every_outbox_commit_io_fault_recovers_only_an_atomic_prefix() {
-        let baseline_vfs = prepared_simulated_vfs();
-        let mut baseline =
-            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), baseline_vfs.clone())
-                .unwrap();
-        baseline_vfs.arm_fault(None).unwrap();
-        commit_simulated_outbox(&mut baseline).unwrap();
-        let trace = baseline_vfs.trace().unwrap();
-        drop(baseline);
-
-        for operation_number in 1..=trace.len() as u64 {
-            let vfs = prepared_simulated_vfs();
-            let mut database =
-                AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-            vfs.arm_fault(Some(FaultRule {
-                operation_number,
-                action: FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
-            }))
-            .unwrap();
-            let _ = commit_simulated_outbox(&mut database);
-            drop(database);
-            assert_recovered_outbox_prefix(vfs);
-        }
-
-        for (index, operation) in trace.iter().enumerate() {
-            if operation != &Operation::Write {
-                continue;
-            }
-            let vfs = prepared_simulated_vfs();
-            let mut database =
-                AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-            vfs.arm_fault(Some(FaultRule {
-                operation_number: index as u64 + 1,
-                action: FaultAction::ShortWrite(7),
-            }))
-            .unwrap();
-            let _ = commit_simulated_outbox(&mut database);
-            drop(database);
-            assert_recovered_outbox_prefix(vfs);
-        }
-    }
-
-    #[test]
-    fn every_outbox_ack_io_fault_recovers_only_an_atomic_prefix() {
-        let baseline_vfs = prepared_simulated_vfs();
-        let (mut baseline, event_id) = simulated_database_with_pending_outbox(baseline_vfs.clone());
-        baseline
-            .logical_outbox_acknowledge(7, 11, 1, event_id)
-            .unwrap();
-        let trace = baseline_vfs.trace().unwrap();
-        drop(baseline);
-
-        for operation_number in 1..=trace.len() as u64 {
-            let vfs = prepared_simulated_vfs();
-            let (mut database, event_id) = simulated_database_with_pending_outbox(vfs.clone());
-            vfs.arm_fault(Some(FaultRule {
-                operation_number,
-                action: FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
-            }))
-            .unwrap();
-            let _ = database.logical_outbox_acknowledge(7, 11, 1, event_id);
-            drop(database);
-            assert_recovered_ack_prefix(vfs);
-        }
-
-        for (index, operation) in trace.iter().enumerate() {
-            if operation != &Operation::Write {
-                continue;
-            }
-            let vfs = prepared_simulated_vfs();
-            let (mut database, event_id) = simulated_database_with_pending_outbox(vfs.clone());
-            vfs.arm_fault(Some(FaultRule {
-                operation_number: index as u64 + 1,
-                action: FaultAction::ShortWrite(7),
-            }))
-            .unwrap();
-            let _ = database.logical_outbox_acknowledge(7, 11, 1, event_id);
-            drop(database);
-            assert_recovered_ack_prefix(vfs);
-        }
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod shutdown_checkpoint_tests {

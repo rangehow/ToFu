@@ -7,6 +7,8 @@
  * mutable catalog state remains with the composition owner.
  */
 
+import { asRecordOrEmpty as recordValue } from './value-guards';
+
 export interface ModelDisplayNameDependencies {
   lookupModelDisplayName(modelId: string): unknown;
   lookupProviderDisplayName(providerId: string): unknown;
@@ -40,11 +42,6 @@ function modelIdFrom(value: unknown): string {
     return modelId == null ? '' : String(modelId);
   }
   return value == null ? '' : String(value);
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === 'object'
-    ? value as Record<string, unknown> : {};
 }
 
 /** Create an immutable display policy over live catalog lookup ports. */

@@ -178,6 +178,49 @@ fn take<'a>(bytes: &'a [u8], offset: &mut usize, length: usize) -> io::Result<&'
     Ok(value)
 }
 
+fn take_array<const N: usize>(bytes: &[u8], offset: &mut usize) -> io::Result<[u8; N]> {
+    take(bytes, offset, N)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated stream record"))
+}
+
+fn take_u32_le(bytes: &[u8], offset: &mut usize) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(take_array(bytes, offset)?))
+}
+
+fn take_i64_le(bytes: &[u8], offset: &mut usize) -> io::Result<i64> {
+    Ok(i64::from_le_bytes(take_array(bytes, offset)?))
+}
+
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid_data(message))?
+        .try_into()
+        .map_err(|_| invalid_data(message))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u16> {
+    Ok(u16::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u64_be(bytes: &[u8], offset: usize, message: &str) -> io::Result<u64> {
+    Ok(u64::from_be_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_i64_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<i64> {
+    Ok(i64::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
 fn ensure_scope(tenant_id: u64, owner_user_id: u64, key: &StreamKey) -> io::Result<()> {
     if tenant_id != key.tenant_id || owner_user_id != key.owner_user_id {
         return Err(io::Error::new(
@@ -256,9 +299,11 @@ fn catalog_segment_first_sequence(key: &StreamKey, entity_key: &EntityKey) -> io
     if raw.len() != expected_prefix.len() + 8 || !raw.starts_with(&expected_prefix) {
         return Err(invalid_data("persisted stream segment key is invalid"));
     }
-    Ok(u64::from_be_bytes(
-        raw[expected_prefix.len()..].try_into().unwrap(),
-    ))
+    read_u64_be(
+        raw,
+        expected_prefix.len(),
+        "persisted stream segment key is invalid",
+    )
 }
 
 fn encode_catalog_metadata(metadata: CatalogMetadata) -> io::Result<Vec<u8>> {
@@ -280,15 +325,15 @@ fn decode_catalog_metadata(encoded: &[u8]) -> io::Result<CatalogMetadata> {
     if encoded.len() < 12 || &encoded[..8] != CATALOG_META_MAGIC {
         return Err(invalid_data("invalid persisted stream metadata"));
     }
-    let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+    let version = read_u32_le(encoded, 8, "invalid persisted stream metadata")?;
     let metadata = match (version, encoded.len()) {
         (VERSION, 20) => CatalogMetadata {
             retained_from_sequence: 1,
-            end_sequence: u64::from_le_bytes(encoded[12..20].try_into().unwrap()),
+            end_sequence: read_u64_le(encoded, 12, "invalid persisted stream metadata")?,
         },
         (CATALOG_METADATA_VERSION, 28) => CatalogMetadata {
-            retained_from_sequence: u64::from_le_bytes(encoded[12..20].try_into().unwrap()),
-            end_sequence: u64::from_le_bytes(encoded[20..28].try_into().unwrap()),
+            retained_from_sequence: read_u64_le(encoded, 12, "invalid persisted stream metadata")?,
+            end_sequence: read_u64_le(encoded, 20, "invalid persisted stream metadata")?,
         },
         _ => return Err(invalid_data("invalid persisted stream metadata")),
     };
@@ -315,15 +360,15 @@ fn encode_catalog_segment(reference: &SegmentReference) -> Vec<u8> {
 fn decode_catalog_segment(encoded: &[u8]) -> io::Result<SegmentReference> {
     if encoded.len() != 64
         || &encoded[..8] != CATALOG_SEGMENT_MAGIC
-        || u32::from_le_bytes(encoded[8..12].try_into().unwrap()) != VERSION
+        || read_u32_le(encoded, 8, "invalid persisted stream segment")? != VERSION
     {
         return Err(invalid_data("invalid persisted stream segment"));
     }
     let reference = SegmentReference {
-        block_id: BlockId(encoded[12..44].try_into().unwrap()),
-        event_count: u32::from_le_bytes(encoded[44..48].try_into().unwrap()),
-        minimum_created_at_ms: i64::from_le_bytes(encoded[48..56].try_into().unwrap()),
-        maximum_created_at_ms: i64::from_le_bytes(encoded[56..64].try_into().unwrap()),
+        block_id: BlockId(read_array(encoded, 12, "invalid persisted stream segment")?),
+        event_count: read_u32_le(encoded, 44, "invalid persisted stream segment")?,
+        minimum_created_at_ms: read_i64_le(encoded, 48, "invalid persisted stream segment")?,
+        maximum_created_at_ms: read_i64_le(encoded, 56, "invalid persisted stream segment")?,
     };
     if reference.event_count == 0
         || reference.minimum_created_at_ms > reference.maximum_created_at_ms
@@ -670,6 +715,150 @@ pub(crate) fn read_persisted_positions(
     Ok(selected)
 }
 
+/// Off-lock pre-validated, pre-framed, and pre-hashed stream segments ready
+/// for O(1) publication under the global authority lock once the expected
+/// sequence fence matches `committed_event_count + 1`.
+pub(crate) struct PreEncodedStreamAppend {
+    key: StreamKey,
+    expected_next_sequence: u64,
+    segments: Vec<(SegmentReference, crate::block::PreparedBlockPayload)>,
+    commit_record: Vec<u8>,
+    block_ids: Vec<BlockId>,
+    event_count: u32,
+    last_sequence: u64,
+    segment_count: u16,
+}
+
+/// Validates, partitions, encodes, and BLAKE3-hashes all stream segments for
+/// an append completely outside the global authority mutex.
+pub(crate) fn preencode_stream_append(
+    key: &StreamKey,
+    expected_next_sequence: u64,
+    events: &[StreamEvent],
+) -> io::Result<PreEncodedStreamAppend> {
+    if expected_next_sequence == 0 {
+        return Err(invalid_data("stream sequence overflow"));
+    }
+    if events.is_empty() || u32::try_from(events.len()).is_err() {
+        return Err(invalid_input("stream append event count is invalid"));
+    }
+    let _append_bytes = events.iter().try_fold(0_usize, |total, event| {
+        event.validate()?;
+        total
+            .checked_add(event.encoded_len())
+            .ok_or_else(|| invalid_input("stream append byte count overflow"))
+    })?;
+    expected_next_sequence
+        .checked_add(events.len() as u64)
+        .ok_or_else(|| invalid_input("stream append would exhaust its cursor space"))?;
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut first_sequence = expected_next_sequence;
+    while start < events.len() {
+        let mut used = segment_header_len(key);
+        let mut end = start;
+        while end < events.len() && used + events[end].encoded_len() <= SEGMENT_TARGET_BYTES {
+            used += events[end].encoded_len();
+            end += 1;
+        }
+        if end == start {
+            return Err(invalid_input("stream event cannot fit in one segment"));
+        }
+        let segment_events = &events[start..end];
+        let encoded = {
+            let _encode =
+                crate::request_profile::Probe::new(crate::request_profile::STREAM_SEGMENT_ENCODE);
+            encode_segment(key, first_sequence, segment_events)?
+        };
+        let prepared =
+            crate::block::PreparedBlockSource::capture_shared(std::sync::Arc::new(encoded))?;
+        let block_id = prepared.id();
+        let reference = SegmentReference {
+            block_id,
+            event_count: segment_events.len() as u32,
+            minimum_created_at_ms: segment_events
+                .iter()
+                .map(|event| event.created_at_ms)
+                .min()
+                .ok_or_else(|| invalid_input("stream segment is empty"))?,
+            maximum_created_at_ms: segment_events
+                .iter()
+                .map(|event| event.created_at_ms)
+                .max()
+                .ok_or_else(|| invalid_input("stream segment is empty"))?,
+        };
+        segments.push((reference, prepared));
+        first_sequence = first_sequence
+            .checked_add(segment_events.len() as u64)
+            .ok_or_else(|| invalid_data("stream sequence overflow"))?;
+        start = end;
+    }
+    let event_count = events.len() as u32;
+    let last_sequence = expected_next_sequence
+        .checked_add(event_count as u64 - 1)
+        .ok_or_else(|| invalid_input("stream append would exhaust its cursor space"))?;
+    let segment_count = u16::try_from(segments.len())
+        .map_err(|_| invalid_input("stream append creates too many segments"))?;
+    let refs: Vec<SegmentReference> = segments.iter().map(|(r, _)| r.clone()).collect();
+    let block_ids = refs.iter().map(|segment| segment.block_id).collect();
+    let commit = StreamCommit {
+        key: key.clone(),
+        first_sequence: expected_next_sequence,
+        event_count,
+        segments: refs,
+    };
+    let commit_record = commit.encode()?;
+    Ok(PreEncodedStreamAppend {
+        key: key.clone(),
+        expected_next_sequence,
+        segments,
+        commit_record,
+        block_ids,
+        event_count,
+        last_sequence,
+        segment_count,
+    })
+}
+
+/// Publishes an already-encoded and pre-hashed stream append under the global
+/// authority mutex after checking the expected sequence fence in O(1).
+pub(crate) fn publish_preencoded_append(
+    engine: &Engine,
+    committed_event_count: u64,
+    preencoded: PreEncodedStreamAppend,
+) -> io::Result<PreparedStreamAppend> {
+    let actual_next_sequence = committed_event_count
+        .checked_add(1)
+        .ok_or_else(|| invalid_data("stream sequence overflow"))?;
+    if preencoded.expected_next_sequence != actual_next_sequence {
+        return Err(conflict("stream expected-position witness changed"));
+    }
+    let mut segment_refs = Vec::with_capacity(preencoded.segments.len());
+    for (reference, payload) in preencoded.segments {
+        let bytes = payload.byte_len();
+        {
+            let _publish = crate::request_profile::Probe::new(
+                crate::request_profile::STREAM_SEGMENT_FRESH_PUBLISH,
+            );
+            engine.write_block_fresh_prepared(&payload)?;
+        }
+        crate::request_profile::work(crate::request_profile::Work::FreshStreamSegments, 1);
+        crate::request_profile::work(crate::request_profile::Work::FreshStreamBytes, bytes as u64);
+        segment_refs.push(reference);
+    }
+    Ok(PreparedStreamAppend {
+        expected_engine_sequence: engine.state().durable_sequence,
+        key: preencoded.key,
+        first_sequence: actual_next_sequence,
+        last_sequence: preencoded.last_sequence,
+        event_count: preencoded.event_count,
+        segment_count: preencoded.segment_count,
+        segments: segment_refs,
+        block_ids: preencoded.block_ids,
+        commit_record: preencoded.commit_record,
+    })
+}
+
 pub(crate) fn prepare_persisted_append(
     engine: &Engine,
     key: &StreamKey,
@@ -733,12 +922,12 @@ pub(crate) fn prepare_persisted_append(
                 .iter()
                 .map(|event| event.created_at_ms)
                 .min()
-                .unwrap(),
+                .ok_or_else(|| invalid_input("stream segment is empty"))?,
             maximum_created_at_ms: segment_events
                 .iter()
                 .map(|event| event.created_at_ms)
                 .max()
-                .unwrap(),
+                .ok_or_else(|| invalid_input("stream segment is empty"))?,
         });
         first_sequence = first_sequence
             .checked_add(segment_events.len() as u64)
@@ -852,14 +1041,14 @@ fn decode_segment(
     {
         return Err(invalid_data("stream segment magic or size mismatch"));
     }
-    let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-    let tenant_id = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-    let owner_user_id = u64::from_le_bytes(encoded[20..28].try_into().unwrap());
+    let version = read_u32_le(encoded, 8, "stream segment magic or size mismatch")?;
+    let tenant_id = read_u64_le(encoded, 12, "stream segment magic or size mismatch")?;
+    let owner_user_id = read_u64_le(encoded, 20, "stream segment magic or size mismatch")?;
     let domain_len = encoded[28] as usize;
-    let stream_id_len = u16::from_le_bytes(encoded[29..31].try_into().unwrap()) as usize;
+    let stream_id_len = read_u16_le(encoded, 29, "stream segment magic or size mismatch")? as usize;
     let reserved = encoded[31];
-    let first_sequence = u64::from_le_bytes(encoded[32..40].try_into().unwrap());
-    let event_count = u32::from_le_bytes(encoded[40..44].try_into().unwrap()) as usize;
+    let first_sequence = read_u64_le(encoded, 32, "stream segment magic or size mismatch")?;
+    let event_count = read_u32_le(encoded, 40, "stream segment magic or size mismatch")? as usize;
     if version != VERSION
         || tenant_id != expected_key.tenant_id
         || owner_user_id != expected_key.owner_user_id
@@ -884,10 +1073,9 @@ fn decode_segment(
     }
     let mut events = Vec::with_capacity(event_count);
     for _ in 0..event_count {
-        let created_at_ms = i64::from_le_bytes(take(encoded, &mut offset, 8)?.try_into().unwrap());
+        let created_at_ms = take_i64_le(encoded, &mut offset)?;
         let event_type_len = take(encoded, &mut offset, 1)?[0] as usize;
-        let payload_len =
-            u32::from_le_bytes(take(encoded, &mut offset, 4)?.try_into().unwrap()) as usize;
+        let payload_len = take_u32_le(encoded, &mut offset)? as usize;
         if event_type_len == 0
             || event_type_len > MAX_EVENT_TYPE_BYTES
             || payload_len > MAX_STREAM_EVENT_BYTES
@@ -953,16 +1141,16 @@ impl StreamCommit {
         if encoded.len() < COMMIT_FIXED_BYTES {
             return Err(invalid_data("truncated stream commit"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-        let tenant_id = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-        let owner_user_id = u64::from_le_bytes(encoded[20..28].try_into().unwrap());
+        let version = read_u32_le(encoded, 8, "truncated stream commit")?;
+        let tenant_id = read_u64_le(encoded, 12, "truncated stream commit")?;
+        let owner_user_id = read_u64_le(encoded, 20, "truncated stream commit")?;
         let domain_len = encoded[28] as usize;
-        let stream_id_len = u16::from_le_bytes(encoded[29..31].try_into().unwrap()) as usize;
+        let stream_id_len = read_u16_le(encoded, 29, "truncated stream commit")? as usize;
         let reserved = encoded[31];
-        let first_sequence = u64::from_le_bytes(encoded[32..40].try_into().unwrap());
-        let event_count = u32::from_le_bytes(encoded[40..44].try_into().unwrap());
-        let segment_count = u16::from_le_bytes(encoded[44..46].try_into().unwrap()) as usize;
-        let reserved_tail = u16::from_le_bytes(encoded[46..48].try_into().unwrap());
+        let first_sequence = read_u64_le(encoded, 32, "truncated stream commit")?;
+        let event_count = read_u32_le(encoded, 40, "truncated stream commit")?;
+        let segment_count = read_u16_le(encoded, 44, "truncated stream commit")? as usize;
+        let reserved_tail = read_u16_le(encoded, 46, "truncated stream commit")?;
         let expected_len = COMMIT_FIXED_BYTES
             .checked_add(domain_len)
             .and_then(|length| length.checked_add(stream_id_len))
@@ -993,13 +1181,10 @@ impl StreamCommit {
         let mut segments = Vec::with_capacity(segment_count);
         let mut summed_events = 0_u64;
         for _ in 0..segment_count {
-            let block_id = BlockId(take(encoded, &mut offset, 32)?.try_into().unwrap());
-            let segment_events =
-                u32::from_le_bytes(take(encoded, &mut offset, 4)?.try_into().unwrap());
-            let minimum_created_at_ms =
-                i64::from_le_bytes(take(encoded, &mut offset, 8)?.try_into().unwrap());
-            let maximum_created_at_ms =
-                i64::from_le_bytes(take(encoded, &mut offset, 8)?.try_into().unwrap());
+            let block_id = BlockId(take_array(encoded, &mut offset)?);
+            let segment_events = take_u32_le(encoded, &mut offset)?;
+            let minimum_created_at_ms = take_i64_le(encoded, &mut offset)?;
+            let maximum_created_at_ms = take_i64_le(encoded, &mut offset)?;
             if segment_events == 0 || minimum_created_at_ms > maximum_created_at_ms {
                 return Err(invalid_data("stream commit segment metadata is invalid"));
             }
@@ -1079,12 +1264,12 @@ impl StreamCatalog {
                         .iter()
                         .map(|event| event.created_at_ms)
                         .min()
-                        .unwrap();
+                        .ok_or_else(|| invalid_data("stream segment is empty"))?;
                     let maximum = events
                         .iter()
                         .map(|event| event.created_at_ms)
                         .max()
-                        .unwrap();
+                        .ok_or_else(|| invalid_data("stream segment is empty"))?;
                     if events.len() != reference.event_count as usize
                         || minimum != reference.minimum_created_at_ms
                         || maximum != reference.maximum_created_at_ms

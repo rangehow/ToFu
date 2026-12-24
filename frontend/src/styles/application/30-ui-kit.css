@@ -78,7 +78,7 @@ pre.ui-text-block{white-space:pre-wrap;word-break:break-word}
 
 .ui-btn--secondary{
   background:var(--bg-tertiary);color:var(--text-primary);
-  border-color:var(--border);
+  border-color:var(--border-control);
 }
 .ui-btn--secondary:hover{background:var(--bg-hover);color:var(--text-primary)}
 .ui-btn--secondary:active{background:var(--bg-active)}
@@ -151,7 +151,7 @@ pre.ui-text-block{white-space:pre-wrap;word-break:break-word}
   width:100%;height:var(--control-h-md);
   padding:0 var(--space-3);
   background:var(--bg-primary);
-  border:1px solid var(--border);border-radius:var(--radius-xs);
+  border:1px solid var(--border-control);border-radius:var(--radius-xs);
   color:var(--text-primary);
   font-family:var(--font-ui);font-size:var(--font-size-md);
   line-height:var(--leading-title);
@@ -179,7 +179,7 @@ textarea.ui-input{
   padding:0 var(--space-8) 0 var(--space-3);
   appearance:none;-webkit-appearance:none;
   background:var(--bg-primary);
-  border:1px solid var(--border);border-radius:var(--radius-xs);
+  border:1px solid var(--border-control);border-radius:var(--radius-xs);
   color:var(--text-primary);
   font-family:var(--font-ui);font-size:var(--font-size-md);
   outline:none;cursor:pointer;
@@ -328,34 +328,33 @@ dialog.ui-dialog--project{
   --accent-hover:var(--project-accent-hover);
   --text-on-accent:var(--project-on-accent);
   width:min(var(--project-dialog-measure),calc(100vw - 2 * var(--space-4)));
-  border:var(--project-frame-width) solid var(--text-primary);
+  border:var(--project-frame-width) solid var(--border);
+  box-shadow:var(--shadow-modal);
   overflow:hidden;
 }
 dialog.ui-dialog--project[open]{display:flex;flex-direction:column}
 .ui-dialog--project .ui-dialog__header{
   flex-shrink:0;padding:var(--space-5) var(--space-6);
   background:var(--bg-tertiary);
-  border-bottom:var(--project-panel-width) solid var(--text-primary);
+  border-bottom:var(--project-panel-width) solid var(--border);
 }
 .ui-dialog--project .ui-dialog__title{font-size:var(--font-size-2xl);font-weight:var(--weight-bold)}
 
 .ui-dialog--project .ui-dialog__header .ui-icon-btn{
-  flex-shrink:0;border:var(--project-panel-width) solid var(--text-primary);
-  border-radius:var(--radius-pill);background:var(--bg-primary);color:var(--text-primary);
-  font-size:var(--font-size-2xl);
+  flex-shrink:0;border:var(--project-panel-width) solid var(--border);
+  border-radius:var(--radius-sm);background:var(--bg-primary);color:var(--text-secondary);
+  font-size:var(--font-size-xl);
 }
 .ui-dialog--project .ui-dialog__body{
   display:flex;flex:1;flex-direction:column;min-height:0;overflow:hidden;
   padding:var(--space-5) var(--space-6);
 }
 .ui-dialog--project .ui-input,.ui-dialog--project .ui-select>select{
-  height:var(--control-h-lg);border-color:var(--text-secondary);
+  height:var(--control-h-lg);border-color:var(--border-control);
 }
-.ui-dialog--project .ui-btn--primary,.ui-dialog--project .ui-btn--secondary{
-  border:var(--project-panel-width) solid var(--text-primary);
-}
-.ui-dialog--project .ui-btn--primary{background:var(--accent);color:var(--text-on-accent)}
+.ui-dialog--project .ui-btn--primary{border:var(--project-panel-width) solid transparent;background:var(--accent);color:var(--text-on-accent)}
 .ui-dialog--project .ui-btn--primary:hover{background:var(--accent-hover)}
+.ui-dialog--project .ui-btn--secondary{border:var(--project-panel-width) solid var(--border-control)}
 @media(max-width:600px){
   .ui-dialog--project .ui-dialog__header{padding:var(--space-4)}
   .ui-dialog--project .ui-dialog__body{padding:var(--space-4)}
@@ -379,9 +378,42 @@ dialog.ui-drawer{display:flex;flex-direction:column}
    but flex must only apply when open or the closed drawer would flash. */
 dialog.ui-drawer:not([open]){display:none}
 
+/* ── Lazy demand-mounted native <dialog> shell (Memory, My Day, Browser Ext, Apply) ── */
+dialog.ui-lazy-dialog{
+  margin:auto;padding:0;border:none;background:transparent;
+  max-width:96vw;max-height:94dvh;overflow:visible;color:inherit;
+}
+dialog.ui-lazy-dialog:not([open]){display:none}
+dialog.ui-lazy-dialog::backdrop{
+  background:var(--backdrop);
+  backdrop-filter:blur(4px);
+  -webkit-backdrop-filter:blur(4px);
+}
+@media (max-width:768px){
+  dialog.ui-lazy-dialog--memory,
+  dialog.ui-lazy-dialog--myday{
+    width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;margin:0;
+  }
+}
+
+/* ── Unified accessible native <dialog> shell for Slide Editors ── */
+dialog.ui-slide-dialog{
+  margin:auto;padding:0;border:none;background:transparent;
+  width:min(1360px,96vw);max-width:96vw;
+  height:min(860px,92dvh);max-height:92dvh;
+  overflow:visible;color:var(--text-primary);font-family:var(--font-ui);
+}
+dialog.ui-slide-dialog[open]{display:flex;align-items:center;justify-content:center}
+dialog.ui-slide-dialog:not([open]){display:none}
+dialog.ui-slide-dialog::backdrop{
+  background:var(--backdrop);
+  backdrop-filter:blur(5px);
+  -webkit-backdrop-filter:blur(5px);
+}
+
 /* ── Choice controls: checkbox / radio / switch (native inputs) ──────────
-   16px box = --space-4; check/dot glyphs are component-internal geometry
-   (like the select chevron), stated once here. */
+   16px box = --space-4; tactile recessed track + floating thumb for switches,
+   with native spring motion and subtle press elongation. */
 .ui-choice{
   display:inline-flex;align-items:center;gap:var(--space-2);
   font-family:var(--font-ui);font-size:var(--font-size-md);
@@ -391,17 +423,19 @@ dialog.ui-drawer:not([open]){display:none}
 .ui-choice>input{
   appearance:none;-webkit-appearance:none;
   width:var(--space-4);height:var(--space-4);flex-shrink:0;margin:0;
-  border:1px solid var(--border);border-radius:var(--radius-xs);
-  background:var(--bg-primary);cursor:pointer;
+  border:1px solid var(--border-control);border-radius:var(--radius-xs);
+  background:var(--surface-control);cursor:pointer;
   display:inline-flex;align-items:center;justify-content:center;
+  box-shadow:var(--switch-track-inset);
   transition:background var(--motion-fast) var(--ease-standard),
     border-color var(--motion-fast) var(--ease-standard),
-    box-shadow var(--motion-fast) var(--ease-standard);
+    box-shadow var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
 }
-.ui-choice>input:hover:not(:disabled):not(:checked){border-color:var(--text-tertiary)}
+.ui-choice>input:hover:not(:disabled):not(:checked){border-color:var(--accent);background:var(--surface-control-hover)}
 .ui-choice>input:focus-visible{outline:none;box-shadow:var(--focus-ring)}
-.ui-choice>input:checked{background:var(--accent);border-color:var(--accent)}
-.ui-choice>input:disabled{background:var(--bg-tertiary);cursor:not-allowed}
+.ui-choice>input:checked{background:var(--accent);border-color:var(--accent);box-shadow:none}
+.ui-choice>input:disabled{background:var(--bg-tertiary);cursor:not-allowed;opacity:0.5}
 .ui-choice>input:checked:disabled{opacity:0.5}
 /* Checkmark: one masked SVG through --text-on-accent, same technique as
    the select chevron. */
@@ -416,23 +450,44 @@ dialog.ui-drawer:not([open]){display:none}
   content:"";width:var(--space-2);height:var(--space-2);border-radius:50%;
   background:var(--text-on-accent);
 }
-/* Switch: 32×18 track, 14px knob — component-internal geometry. */
+/* Switch: sleek 36×20 recessed capsule + 14px luminous floating knob. */
 .ui-choice>input.ui-switch{
-  width:var(--space-8);height:18px;border-radius:999px;
-  background:var(--bg-active);border-color:var(--bg-active);
+  width:36px;height:20px;border-radius:var(--radius-pill);
+  background:var(--switch-track-off);border-color:var(--switch-track-border);
+  box-shadow:var(--switch-track-inset);
   position:relative;
   transition:background var(--motion-base) var(--ease-standard),
+    border-color var(--motion-base) var(--ease-standard),
     box-shadow var(--motion-fast) var(--ease-standard);
 }
-.ui-choice>input.ui-switch::after{
-  content:"";position:absolute;top:var(--control-edge-inset);left:var(--control-edge-inset);
-  width:14px;height:14px;border-radius:50%;
-  background:var(--text-on-accent);
-  box-shadow:var(--knob-shadow);
-  transition:transform var(--motion-base) var(--ease-standard);
+.ui-choice>input.ui-switch:hover:not(:disabled):not(:checked){
+  background:var(--switch-track-off-hover);
+  border-color:var(--switch-track-border);
 }
-.ui-choice>input.ui-switch:checked{background:var(--accent);border-color:var(--accent)}
-.ui-choice>input.ui-switch:checked::after{transform:translateX(14px)}
+.ui-choice>input.ui-switch::after{
+  content:"";position:absolute;top:var(--space-0-5);left:var(--space-0-5);
+  width:14px;height:14px;border-radius:var(--radius-pill);
+  background:var(--switch-thumb);
+  box-shadow:var(--switch-thumb-shadow);
+  transition:transform var(--motion-base) var(--ease-spring),
+    width var(--motion-fast) var(--ease-standard),
+    background var(--motion-base) var(--ease-standard);
+}
+.ui-choice>input.ui-switch:active:not(:disabled)::after{width:17px}
+.ui-choice>input.ui-switch:checked{
+  background:var(--switch-track-on);border-color:var(--switch-track-on);
+  box-shadow:none;
+}
+.ui-choice>input.ui-switch:checked:hover:not(:disabled){
+  background:var(--switch-track-on-hover);border-color:var(--switch-track-on-hover);
+}
+.ui-choice>input.ui-switch:checked::after{
+  transform:translateX(16px);
+  background:var(--switch-thumb-on);
+}
+.ui-choice>input.ui-switch:checked:active:not(:disabled)::after{
+  transform:translateX(13px);width:17px;
+}
 
 /* ── Tabs ──────────────────────────────────────────────────────────────── */
 .ui-tabs{min-width:0}
@@ -522,20 +577,24 @@ dialog.ui-drawer:not([open]){display:none}
   bottom:auto;top:calc(100% + var(--space-2));
 }
 
-/* ── Toast ─────────────────────────────────────────────────────────────── */
+/* ── Toast (single accessible toast authority) ─────────────────────────── */
 .ui-toast-region{
-  position:fixed;right:var(--space-4);bottom:var(--space-4);
-  display:flex;flex-direction:column;gap:var(--space-2);
+  position:fixed;right:var(--space-5);bottom:var(--space-5);
+  display:flex;flex-direction:column;gap:var(--space-2-5);
   z-index:var(--z-toast);
   max-width:min(380px,calc(100vw - 2 * var(--space-4)));
+  pointer-events:none;
 }
 .ui-toast{
-  display:flex;align-items:flex-start;gap:var(--space-3);
+  --ui-toast-accent:var(--toast-accent-info);
+  pointer-events:auto;
+  display:flex;align-items:center;gap:var(--space-3);
   min-width:260px;
-  padding:var(--space-3) var(--space-4);
-  background:var(--bg-secondary);
-  border:1px solid var(--border);border-left-width:3px;border-radius:var(--radius-sm);
-  box-shadow:var(--shadow);
+  padding:var(--space-3) var(--space-3-5);
+  background:var(--surface-elevated);
+  border:1px solid var(--border);border-left:3px solid var(--ui-toast-accent);
+  border-radius:var(--radius);
+  box-shadow:var(--shadow-popover);
   font-family:var(--font-ui);font-size:var(--font-size-md);
   color:var(--text-primary);line-height:var(--leading-title);
   animation:ui-toast-in var(--motion-slow) var(--ease-standard);
@@ -544,12 +603,45 @@ dialog.ui-drawer:not([open]){display:none}
   from{opacity:0;transform:translateY(var(--space-3))}
   to{opacity:1;transform:none}
 }
-.ui-toast__body{flex:1;min-width:0}
-.ui-toast__title{font-weight:var(--weight-semibold);margin-bottom:var(--space-1)}
-.ui-toast--success{border-left-color:var(--success-text)}
-.ui-toast--warning{border-left-color:var(--warning-text)}
-.ui-toast--error{border-left-color:var(--error-text)}
-.ui-toast--info{border-left-color:var(--info-text)}
+@media (prefers-reduced-motion:reduce){
+  .ui-toast{animation:none}
+}
+.ui-toast__icon{
+  width:var(--control-h-sm);height:var(--control-h-sm);border-radius:var(--radius-pill);flex-shrink:0;
+  display:inline-flex;align-items:center;justify-content:center;
+  color:var(--ui-toast-accent);
+  background:color-mix(in srgb,var(--ui-toast-accent) 14%,transparent);
+}
+.ui-toast__body{display:flex;flex-direction:column;justify-content:center;gap:var(--space-1);flex:1;min-width:0}
+.ui-toast__close{align-self:center;flex-shrink:0}
+.ui-toast__title{font-weight:var(--weight-semibold);color:var(--text-primary);word-break:break-word}
+.ui-toast__message{color:var(--text-primary);word-break:break-word}
+.ui-toast__detail{font-size:var(--font-size-sm);color:var(--text-secondary);word-break:break-word}
+.ui-toast__hint{
+  margin-top:var(--space-1);padding-top:var(--space-1);
+  border-top:1px solid var(--border-light);
+  font-size:var(--font-size-xs);color:var(--text-tertiary);
+}
+.ui-toast__source{
+  display:inline-flex;align-items:center;gap:var(--space-1);align-self:flex-start;max-width:100%;
+  padding:var(--control-edge-inset) var(--space-2);border-radius:var(--radius-pill);
+  font-size:var(--font-size-xs);color:var(--ui-toast-accent);
+  background:color-mix(in srgb,var(--ui-toast-accent) 12%,transparent);
+}
+.ui-toast__source-label{opacity:.8}
+.ui-toast__source-title{font-weight:var(--weight-semibold);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
+.ui-toast__action{margin-top:var(--space-1-5);align-self:flex-start}
+.ui-toast--clickable{cursor:pointer}
+.ui-toast--clickable .ui-toast__body:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:var(--radius-xs)}
+.ui-toast--success{--ui-toast-accent:var(--toast-accent-success);border-left-color:var(--success-text)}
+.ui-toast--warning{--ui-toast-accent:var(--toast-accent-warning);border-left-color:var(--warning-text)}
+.ui-toast--error{--ui-toast-accent:var(--toast-accent-error);border-left-color:var(--error-text)}
+.ui-toast--error .ui-toast__title,.ui-toast--error .ui-toast__message{white-space:pre-wrap;user-select:text}
+.ui-toast--info{--ui-toast-accent:var(--toast-accent-info);border-left-color:var(--info-text)}
+@media (max-width:640px){
+  .ui-toast-region{right:var(--space-3);left:var(--space-3);top:var(--space-3);bottom:auto;max-width:none}
+  .ui-toast{min-width:0}
+}
 
 /* ── Alert (inline feedback banner) ────────────────────────────────────── */
 .ui-alert{
@@ -619,6 +711,9 @@ dialog.ui-drawer:not([open]){display:none}
 @keyframes ui-shimmer{
   from{background-position:200% 0}
   to{background-position:-200% 0}
+}
+@media (prefers-reduced-motion:reduce){
+  .ui-skeleton{animation:none}
 }
 
 /* ── Progress ────────────────────────────────────────────────────────────
@@ -690,3 +785,14 @@ dialog.ui-drawer:not([open]){display:none}
 }
 details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::before,
 [aria-expanded="true"]>.ui-disclosure:first-child::before{transform:rotate(90deg)}
+
+/* ── Visibility-gated animations (ui/visible-animation.ts) ─────────────────
+   Pause infinite CSS animations when the document is hidden or an observed
+   node scrolls outside the viewport so offscreen indicators never peg GPU. */
+[data-page-hidden="true"] *,
+[data-page-hidden="true"] *::before,
+[data-page-hidden="true"] *::after{animation-play-state:paused !important}
+[data-visible-animation],
+[data-visible-animation] *,
+[data-visible-animation]::before,
+[data-visible-animation]::after{animation-play-state:var(--tofu-anim-state, running)}

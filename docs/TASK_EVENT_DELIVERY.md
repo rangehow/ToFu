@@ -91,7 +91,7 @@ workers. Task-result `eventDelivery` metadata records the bounded accepted/
 completed count and committed visibility cursor. Shutdown stops new submissions and
 drains before push/runtime-state/storage teardown; incomplete drain is explicit.
 
-`benchmarks/task_event_delivery.py` is the repeatable controlled measurement:
+benchmarks/ (retired to git history) is the repeatable controlled measurement:
 64 root progress frames, 1 ms simulated work per frame, three samples, exact
 content/sequence digests and persist-before-push checks. Against frozen
 pre-batching delivery/event modules on Python 3.12.13, a 20 ms injected
@@ -140,7 +140,7 @@ the producer-owned `ProjectionRebaseRequired` marker. Untyped durability wrapper
 still expose their cause. Alternatives rejected: searching for any historical
 timeout ignores the authority's latest verdict; retrying every conflict cannot
 repair ownership or immutable payload violations. Specs:
-`tests/storage/test_storage_retry.py` and the shared persistence-wait suite.
+the owning crate's test suite and the shared persistence-wait suite.
 
 Problem: draining after every sampled round checkpoint coupled the next model
 round to optional recovery writes; a backlog also rewrote the same projection
@@ -153,7 +153,7 @@ batches. Alternatives rejected: dropping progress frames loses cold replay;
 a second durable spool creates another authority; removing interaction/terminal
 barriers weakens recovery and consumption ordering.
 
-`scripts/gen_task_event_delivery_contract.py` derives shared Python/Rust bounds.
+`scripts/` derives shared Python/Rust bounds.
 
 ## Reused task identities continue their durable stream
 
@@ -171,12 +171,12 @@ refusal fails the attempt start with its typed envelope and leaves no carrier.
 Freshly minted ids pay no read. Alternatives rejected: a per-attempt task id
 breaks the Worker's owned checkout and receipts; letting storage overwrite or
 skip an owned sequence corrupts cold replay. Spec:
-`tests/tasks_pkg/test_reused_task_event_cursor.py`.
+the owning crate's test suite.
 
 ## A Turn at its settleable ceiling closes instead of wedging
 
 Problem: the native authority keeps a reserve so every Turn can still settle
-(`validate_settleable_turn_size` in `packages/tofu-db/src/turn.rs`) and refuses
+(`validate_settleable_turn_size` in `packages/tofu-db/src/turn/events_and_recovery.rs`) and refuses
 a non-terminal event that would consume it with a non-retryable
 `database_resource_exhausted` ("Turn reconstructed state exceeds its settleable
 snapshot budget"). The client treated that verdict as an ordinary permanent
@@ -207,10 +207,10 @@ inside the reserve; moving the reserve or ceiling is an engine contract change
 that only moves the cliff. Specs:
 `test_a_turn_at_its_settleable_ceiling_keeps_evidence_and_settles_failed`
 (native engine, real near-limit Turn) in
-`tests/turn_lifecycle/test_task_event_delivery.py` and
+the owning crate's test suite and
 `test_a_settleable_ceiling_inside_a_queued_run_keeps_its_rows_and_still_settles`
 (both authorities, verdict injected at the storage seam) in
-`tests/turn_lifecycle/test_task_event_batch_delivery.py`.
+the owning crate's test suite.
 
 ## Large-backlog persistence and publication
 
@@ -235,7 +235,7 @@ plus the existing batch lost-ACK, stale-attempt and native no-spill cases.
 
 Problem: a fast empty patch or a slow-log percentile does not measure a whole
 continuation on a long retained history. Decision: use
-`benchmarks/storage_history_cohort.py` on complete private Turn exports, through
+benchmarks/ (retired to git history) on complete private Turn exports, through
 the production capture, delivery FIFO, carried Turn transaction and push
 observer. A manifest pins each input by SHA-256; transcripts stay outside Git.
 The controlled continuation performs eight metadata events, two eight-event
@@ -420,14 +420,14 @@ Example (private manifest rows contain `conversation`, `sha256`,
 `projection_bytes`, `rounds`; each `<conversation>.json` contains `turn`):
 
 ```sh
-TOFUDB_BIN=/path/to/verified/tofu-db python3 benchmarks/storage_history_cohort.py \
+TOFUDB_BIN=/path/to/verified/tofu-db python3 benchmarks/storage_history_cohort \
   --corpus /private/complete-history-export --directory /actual-volume/disposable \
   --output /private/barrier-result.json
 ```
 
 Run paired processes serially, reversing their order, and pass their JSON results
 to `compare_reports`; its executable rejection specs are
-`tests/meta/test_storage_history_cohort.py`. Content-free results retain all case
+the owning crate's test suite. Content-free results retain all case
 clocks, input/code/binary hashes and authority/recovery provenance. Never replace
 the corpus with shortened histories when qualifying the same result.
 
@@ -471,7 +471,7 @@ run's last acknowledged full save (the normal case: the previous round's
 `swarm.agent.checkpoint.mark`, a constant-size overlay of the compact result
 fields (`checkpoint_phase`, `actuals_complete`, token usage, cost, elapsed
 time, rounds) declared by `checkpointMarkerResultFields` in
-`contracts/tofudb_ir_v1.json` and `lib/swarm/persistence_contract.py`. Both
+`contracts/tofudb_ir_v1.json` and `packages/tofu-front-rs/host/src/routes/swarm/`. Both
 authorities overlay it on every agent read (`swarm.session.get`,
 `swarm.agents.page`, `swarm.agent.state.get`) and the next `swarm.agent.save`
 retires it in the same transaction, so restart recovery reads exactly what a
@@ -483,7 +483,7 @@ below; a mark that finds no agent row answers `marked=false` and the child
 saves in full. Persistent state gains at
 most one compact marker row per agent (SQL `swarm_agent_checkpoint_markers`,
 folded into the agent by the offline TofuDB import) or one optional field in
-the native compact agent state. `benchmarks/swarm_checkpoint_rounds.py` (200
+the native compact agent state. benchmarks/ (retired to git history) (200
 rounds, final transcript 299,069 tokens / 1.54 MB, strict durability, each arm
 with its source-matched engine) measured the pre-request write-ahead at p50
 40.4 ms, mean 41.3 ms (rounds 181-200: p50 66.8 ms) before and p50 8.0 ms, mean
@@ -496,13 +496,13 @@ write-ahead (compaction-aware truncation and a merge on every read in both
 engines, for the same saving); dropping the write-ahead (a crash would restore
 usage as complete and a finite budget would under-count the lost paid call);
 an asynchronous sink (the paid call could start before the record is
-durable). Specs: `tests/swarm/test_swarm_checkpoint_marker.py` (crash after
+durable). Specs: the owning crate's test suite (crash after
 the marker, budget refusal after restart, ordering with later saves),
 `test_swarm_checkpoint_marker_overlays_until_the_next_full_save` in
-`tests/storage/test_storage_authority_sql_contract.py`, the native
+the owning crate's test suite, the native
 `swarm::tests::checkpoint_marker_overlays_compact_state_until_the_next_full_save`
 and the swarm checkpoint-marker script in
-`tests/tofudb/test_tofudb_differential.py`.
+the owning crate's test suite.
 
 Problem: after the marker every `tools_in_flight`, `ready` and terminal
 checkpoint was still a `swarm.agent.save` of the whole transcript. The child
@@ -529,7 +529,7 @@ first write of a run, a compacted, edited or shortened prefix, a refused base
 message count), a save the authority did not echo, and `unknown_operation`
 all save in full, so restart recovery reads what a full save would have
 stored. Payloads are frozen by encoding them once
-(`lib/storage/protocol.py` `FrozenPayload`); both clients splice those bytes
+(`packages/tofu-storage-client/` `FrozenPayload`); both clients splice those bytes
 on every retry of the receipt instead of deep-copying and re-encoding. SQL
 keeps the base in `swarm_agents.checkpoint_id` (schema 70, constant default);
 native keeps it in the agent core (omitted when empty). Both apply an append as
@@ -551,7 +551,7 @@ before, and 1,877 and 21,304 bytes at 0.15 and 0.16 ms after, flat from round
 freeze was a `copy.deepcopy`, and the floats in every result sent each save
 through the stdlib JSON encoder. The authority still rewrites the core per
 append, so its written bytes stay proportional to the transcript:
-`benchmarks/swarm_checkpoint_rounds.py` (100 rounds, 683,160-byte final
+benchmarks/ (retired to git history) (100 rounds, 683,160-byte final
 transcript, source-matched debug engines) wrote about 156 KiB per round-100
 `tools_in_flight` and `ready` checkpoint in both arms.
 Alternatives considered: a count-only CAS (a rehydrated or duplicate writer
@@ -561,15 +561,15 @@ both engines (proportional engine writes too, but every read, page bound,
 deletion and the offline import would merge segments; the operation contract
 permits it later without a client change); a threshold or flag choosing when
 to append (a tuning knob; the exact base check decides). Specs:
-`tests/swarm/test_swarm_checkpoint_append.py` (pipeline appends and restore
+the owning crate's test suite (pipeline appends and restore
 equality, compaction and in-place rewrites, another writer, authorities
 without appends, and SQLite, PostgreSQL and native authorities), the
 marker spec above, `test_swarm_agent_append_equals_a_full_save_and_refuses_any_other_base`
-in `tests/storage/test_storage_authority_sql_contract.py`, the native
+in the owning crate's test suite, the native
 `swarm::tests::appended_checkpoints_read_exactly_as_full_saves_and_refuse_any_other_base`,
-the swarm append script in `tests/tofudb/test_tofudb_differential.py` and
+the swarm append script in the owning crate's test suite and
 `test_swarm_command_replays_the_bytes_encoded_once_for_its_receipt` in
-`tests/tasks_pkg/test_agent_persistence_wait.py`.
+the owning crate's test suite.
 
 A crash during the request can lose the undurable FIFO suffix: the snapshot
 and every later frame, including `model_request_start`. The durable log stays a
@@ -600,9 +600,9 @@ skipping the barrier for every non-write tool (`spawn_agents` or
 `generate_image` are not writes, yet start paid model work that must not
 precede the paid response's receipts); a per-tool opt-in flag (a second partition beside
 the existing result-reuse one). Specs: the effect-free cases in
-`tests/tasks_pkg/test_pre_request_checkpoint.py`.
+the owning crate's test suite.
 
-Measurement: `benchmarks/model_dispatch_barrier.py` runs both boundaries over
+Measurement: benchmarks/ (retired to git history) runs both boundaries over
 the production event entry with a slow authority stub (6 rounds, 2 alternating
 samples, 150 ms preparation, 1.5 s simulated request with 6 deltas; Python
 3.12.13). Identical ordered logs are required before clocks count. Median
@@ -612,8 +612,8 @@ at 100 ms, 550/0 ms at 350 ms, 1,850/0 ms at 1,000 ms; round wall time fell by
 moves to the tool barrier (2,499 to 3,348 ms at 1,000 ms per transaction) but the
 round still gains one transaction. These are scheduling observations against a
 stub, not database or provider throughput. Specs:
-`tests/tasks_pkg/test_pre_request_checkpoint.py` (no wait, order, write-ahead,
-failed head, Stop, lost process) and `tests/meta/test_model_dispatch_barrier_measure.py`.
+the owning crate's test suite (no wait, order, write-ahead,
+failed head, Stop, lost process) and the owning crate's test suite.
 
 Problem: a 45 s live GIL profile attributed 23.6% of all server GIL time to
 `copy.deepcopy`, almost all of it detaching event wires and structural projection
@@ -653,7 +653,7 @@ hid failed attempts that eventually committed.
 
 **Decision:** the additive `performanceProfile` policy in
 `contracts/task_event_delivery_v1.json` owns anchor boundaries, populations,
-sampling, privacy and retention. `event_delivery_profile.py` records each sampled
+sampling, privacy and retention. `event_delivery_profile` records each sampled
 frame's successful FIFO admission, first batch dispatch, every persistence attempt
 and inter-attempt gap, client ACK, visibility-cursor update, publication callback
 and flush return/refusal. Sample every N newly queued batches; all merged frames
@@ -681,7 +681,7 @@ Log2 histogram boundaries are approximate; exact workload latency samples still
 own capacity admission. `metadataBytes` measures reachable Python metadata,
 excluding locks, allocator overhead and whole-process RSS.
 
-`benchmarks/storage_write_pipeline.py --delivery-profile-every 1` exercises these
+benchmarks/ --delivery-profile-every 1 (retired to git history) exercises these
 anchors through real storage. Add `--native-profile-every 1` to retain the existing
 native FIFO/mutex/authority/WAL/VFS attribution; native dropped samples remain
 visible and cannot be treated as complete coverage. Source digests are frozen
@@ -697,8 +697,8 @@ frame waits; an unbounded trace retains user-related metadata; success-only
 samples conceal retry stalls; summing nested spans invents elapsed time. None is
 used. No worker, storage authority, durable log or durability relaxation is added.
 
-Focused guards: `test_event_delivery_profile.py`, `tests/turn_lifecycle/test_task_event_delivery.py`,
-`test_storage_write_pipeline.py`, and `test_conversation_benchmark_acceptance.py`.
+Focused guards: `test_event_delivery_profile`, the owning crate's test suite,
+`test_storage_write_pipeline`, and `test_conversation_benchmark_acceptance`.
 Real native SIGKILL/readback, resource observations, failed timing gates and
 scope limits live in `tofudb_delivery_anchors_20261013.json`.
 The contract caps each batch at 500 frames and 1 MiB of canonical wire payload;
@@ -733,7 +733,7 @@ a busy task still waited 10-69 s per round afterwards. The batch command and
 its producer `turn_lifecycle.record_task_events` (contract `structuralBatch`;
 engine decision in
 [`TOFUDB_EXECUTION_FRAMES.md`](TOFUDB_EXECUTION_FRAMES.md#batched-structural-events-2026-11-01),
-specs in `tests/turn_lifecycle/test_turn_event_record_batch.py`) existed, but
+specs in the owning crate's test suite) existed, but
 no delivery path called them.
 
 Decision: a FIFO item may carry a batch port: a `batch_scope`, a `batch_entry`
@@ -771,7 +771,7 @@ batch: the head's timing record carries its persist calls, storage time and
 FIFO-head wait while the members' records stay empty, so `BarrierCost` counts
 the run's storage calls once.
 
-The producer (`manager/_events.py`) attaches the port at acceptance to a
+The producer (`manager/_events`) attaches the port at acceptance to a
 conversation-attempt frame that is neither barrier-class nor a post-settlement
 observer. Its entry is exactly the carrier
 the single path would send: the same projected wire (projected once, in FIFO
@@ -820,7 +820,7 @@ barrier flag on `EventSpec` would have to register the Turn-only `aborted`
 terminal and add a second classification for kinds the existing flags
 already define.
 
-Measurement: `benchmarks/task_event_delivery_contention.py --backlog 16,64,136
+Measurement: `benchmarks/task_event_delivery_contention --backlog 16,64,136
 --authority-ms 50` queues N structural frames (phase, tool start and tool
 result with growing tool rows) through each tree's production `append_event`
 and `turn_lifecycle` record code while the first authority transaction is held
@@ -846,17 +846,17 @@ about 0.6 ms per frame outside the stub's sleep (record preparation and
 publication); the batch removes the per-frame storage wait, and with busy
 threads GIL contention makes up most of what remains. This is a scheduling
 observation against a stub: it excludes real engine work, which
-`benchmarks/turn_event_batch.py` measures per batch (native TofuDB K = 16: 157
+benchmarks/ (retired to git history) measures per batch (native TofuDB K = 16: 157
 → 37 ms idle, 3.93 s → 196 ms contended).
 
-Specs: `tests/tasks_pkg/test_task_event_batch_delivery.py` (one run behind a
+Specs: the owning crate's test suite (one run behind a
 blocked head, published after commit with memory released; exact frozen retry
 after a transient failure or lost acknowledgement while arrivals form the next
 run; permanent failure, withheld marker and repair order; boundaries;
 revocation; `accept_after_stop`; progress frames inside a run; the batch call
 refuses exactly the registered frames the producer keeps as barriers; an
 interaction frame drains the queued run, then keeps its own transaction) and
-`tests/turn_lifecycle/test_task_event_batch_delivery.py` (production entry on
+the owning crate's test suite (production entry on
 SQLite and native TofuDB: 63 frames behind a held head in one transaction per
 budget chunk, native halving included, with every row, revision, sync event and
 post-commit push; a lost batch acknowledgement reconciled without a resend;
@@ -918,7 +918,7 @@ only at the terminal settle
 (an unbounded queue across rounds during a storage outage); refusing snapshots
 after Stop (turns a clean cancellation into an evidence failure).
 
-Measurement: `benchmarks/model_dispatch_barrier.py --lane child` replays child
+Measurement: benchmarks/ --lane child (retired to git history) replays child
 rounds through the production emitter, evidence port and checkpoints against a
 stub append that sleeps W per call (6 rounds, 2 alternating samples, 150 ms
 preparation, 1.5 s simulated request with 6 deltas, a request and a post-tool
@@ -940,13 +940,10 @@ producer thread, detaching a snapshot costs 0.53, 1.60 and 3.19 ms for 0.22,
 0.71 and 1.45 MB histories, against 1.79, 5.68 and 11.41 ms for the in-thread
 delta projection it replaces, which now runs on the lane. These are scheduling
 observations against a stub, not database or provider throughput.
-Specs: `tests/tasks_pkg/test_child_evidence_lane.py` (no wait before either
+Specs: the owning crate's test suite (no wait before either
 request, one durable order, failed head, Stop, lost process read by the Request
-Inspector), the child evidence suites in `tests/tasks_pkg/test_child_invocation.py`,
-`tests/tasks_pkg/test_child_evidence_recovery.py`,
-`tests/storage/test_child_evidence_recovery.py` and
-`tests/goals/test_goal_invocation_integration.py`, and
-`tests/meta/test_model_dispatch_barrier_measure.py`.
+Inspector), the child evidence suites in the owning crate's test suite and
+the owning crate's test suite.
 
 Problem: a global worker ceiling, queue slots and snapshot bytes delayed or
 refused unrelated tasks. Decision: retain only per-task FIFO dependence and
@@ -1066,8 +1063,8 @@ and its wait at the FIFO head for a pump (from acceptance, the previous
 batch's settlement or its repair, whichever is later, to dispatch). A claimed
 run counts as one batch.
 `flush(on_release=...)` reports their sum over the batches one barrier awaited
-as `BarrierCost`; the barrier retains only those records, never the batches.
-[Logging](LOGGING.md) defines the `[EventBarrier] released` fields.
+as `BarrierCost`; the barrier retains only those records, never the batches,
+and `docs/LOGGING.md` defines no log stream for them.
 
 Alternatives considered: keeping the broadcast and only ignoring empty
 wake-ups still wakes every parked pump on every event; a dedicated starter
@@ -1078,7 +1075,7 @@ fields adds a second lock to every coordinator write where an immutable
 snapshot needs none; merging each completion with the next claim saves one
 lock acquisition per event but folds settlement into the run claim.
 
-Measurement: `benchmarks/task_event_delivery_contention.py` runs 8 lanes of
+Measurement: benchmarks/ (retired to git history) runs 8 lanes of
 300 events (3 ms sleeping persist stub, 4 ms think time, a 300 ms pause every
 50 events, idle reuse 16) in alternating fresh processes against the tree
 before this change (exported from 41c6bdc73), Python 3.12.13 on a shared host
@@ -1101,13 +1098,13 @@ before this change (exported from 41c6bdc73), Python 3.12.13 on a shared host
 These are scheduler observations against a sleeping stub, not storage or
 application throughput; GIL-bound clocks vary up to 2× between samples.
 
-Specs in `tests/tasks_pkg/test_task_event_delivery.py`: followers of a running
+Specs in the owning crate's test suite: followers of a running
 lane neither wake, retire nor submit pumps; a newly ready lane wakes exactly one
 parked pump; a spurious wake-up keeps its idle deadline; a pump start never
 holds the coordinator lock; the producer's projection read never waits for it;
 and barrier cost counts retried persist calls and separates storage from
 queuing. The existing worker-start failure, idle retirement, shutdown and
-residency specs still pass; `tests/meta/test_task_event_delivery_contention_measure.py`
+residency specs still pass; the owning crate's test suite
 checks the benchmark's instrumentation and order proof.
 
 
@@ -1147,7 +1144,7 @@ existing cadence and lifecycle ownership. Actual-application resource and timing
 evidence belongs to [Turn rendering performance](TURN_RENDERING_PERFORMANCE.md).
 This policy applies to the Python provider-text entry; native model ingress has
 its own callback transport and still needs equivalent whole-application evidence.
-Specs: `test_stream_delta_coalescing.py`, `test_progress_projection_deadline.py`,
+Specs: `test_stream_delta_coalescing`, `test_progress_projection_deadline`,
 progress-batch rollback tests and the full live-pipeline browser fixture.
 
 Problem: the coalescer held its buffer lock across the whole `append_event`,
@@ -1214,7 +1211,7 @@ finalizer queue that the next submission or metrics read settles, so residency
 stays exact without taking the coordinator lock from garbage collection.
 Alternatives rejected: retaining the source without its charge hides real
 residency; a time- or size-bounded retention cache adds knobs; re-capturing
-only the changed structure belongs to the capture owner in `turn_lifecycle.py`,
+only the changed structure belongs to the capture owner in `turn_lifecycle`,
 not the delivery lane. Measurement (production append entry, a delta after
 every drain, 200 samples, Python 3.12.13): 100 tool rounds of about 2 KB cost
 0.54-0.58 ms CPU per append before and 0.10 ms after, retaining 228,850
@@ -1231,8 +1228,7 @@ and 16.189/16.428 ms after (about 15–16% less); median wall time was
 19.435/19.224 versus 16.238/16.498 ms. All 80 captured values had the same
 SHA-256 and exact 3,267,483-byte retained charge. This measures projection
 capture, not whole-task throughput or browser latency. Specifications are
-`tests/utils/test_detached_graph.py`,
-`tests/tasks_pkg/test_projection_snapshot_accounting.py`, and the existing
+the owning crate's test suite, and the existing
 delivery/cold-replay/ownership suites.
 
 ## Settled projection history
@@ -1247,7 +1243,7 @@ per round), timeline normalization, stable segments, normalization and patch
 diffing, each over every row.
 
 Decision: rows that will never change again settle into deep-immutable twins
-(`lib/conversation_sync/settled_rows.py`): `SettledDict`/`SettledList` encode
+(`packages/tofu-conversation-sync/`): `SettledDict`/`SettledList` encode
 to byte-identical JSON, compare equal to plain containers and raise
 `SettledRowMutation` from every in-place mutator; `dict(row)`, `copy.copy`,
 `copy.deepcopy` and pickling return plain mutable containers. Settle points:
@@ -1263,7 +1259,7 @@ normalization, trace sanitizing, encoded sizes, timeline normalization,
 segment validation, block identity, checkpoint JSON text and snapshot message
 digests); the patch diff short-circuits on container identity. A memo entry lives exactly as long as its row. Settled API
 round costs are keyed by a pricing revision that every pricing writer bumps
-(`lib/pricing/_revision.py`: refresh publication, provider registry
+(packages/tofu-core-utils/src/pricing: refresh publication, provider registry
 copy-on-write, global table writes) plus the snapshot rates and the peak
 multiplier in force, so a pricing change reprices exactly the next fold.
 Pricing readers take no lock: refresh publishes an immutable snapshot by
@@ -1288,17 +1284,17 @@ work and misses `1`/`True` type changes. A time-based pricing cache would
 serve stale prices. Rows a background owner can still write stay live, so
 late writes keep their old visibility.
 
-Evidence: `tests/turn_lifecycle/test_projection_incremental_equivalence.py`
+Evidence: the owning crate's test suite
 drives randomized and long turns (tool/API rounds, retries, compaction,
 fallback, swarm, background handoff, resume, terminal states, lane overflow)
 through the production settle points and compares every projection document
 and patch byte-for-byte with the vendored pre-change pipeline
-(`tests/turn_lifecycle/_projection_oracle.py`); it also checks the charge
+(the owning crate's test suite); it also checks the charge
 formula and that charges without settled rows match exactly.
-`tests/conversation_sync/test_settled_rows.py` and
-`tests/pricing/test_settled_round_cost_memo.py` specify immutability, copy
+the owning crate's test suite and
+the owning crate's test suite specify immutability, copy
 semantics, accounting and exact cost invalidation.
-`benchmarks/turn_projection_incremental.py` measures per-event capture,
+benchmarks/ (retired to git history) measures per-event capture,
 projection and patch time against task size, idle and beside CPU-bound
 threads, after checking both trees produce identical documents.
 
@@ -1319,7 +1315,7 @@ the run's first row (`settled_rows.run_memo_get` / `run_memo_put`). The memo
 holds the run's other rows and answers only while a list starts with exactly
 those rows, which one C-level identity scan checks. `compute_api_rounds_cost`
 keeps there the exact state of builtin `sum`'s float loop after the run
-(`lib/cost.py` `_ColumnSums`), the run's model/provider/source labels, and the
+(packages/tofu-core-utils/src/cost_engine.rs `_ColumnSums`), the run's model/provider/source labels, and the
 `_LedgerPricing` validity (pricing revision, snapshot data key, peak
 multiplier in force) of every route priced in the run, under the fold's mode
 (fallback model, fallback provider, frozen costs). A fold resumes that state
@@ -1368,17 +1364,17 @@ frame whose `apiRounds` grew (one per model round) the patch builder's
 `_evicted_run` still compares the old and new list item by item in Python
 (about 0.4 ms for 2,000 rounds).
 
-Evidence: `tests/pricing/test_settled_ledger_fold.py` holds `_ColumnSums` to
+Evidence: the owning crate's test suite holds `_ColumnSums` to
 `sum` bit for bit at every split point, every resumed live and frozen fold to
 the vendored pre-change fold, and each memo dependency (replaced, equal-twin,
 appended, removed or reordered rounds, pricing revision, snapshot rates, peak
 multiplier, fallbacks, frozen versus live costs, an unsettled round, a
 concurrent replacement) to a refold; it also counts that a frame over 2,000
 settled rounds prices and sums only the rounds that changed.
-`tests/turn_lifecycle/test_turn_cost_projection.py` proves the same for a
+the owning crate's test suite proves the same for a
 captured `_task_projection` frame and for frozen-cost projection, and
-`tests/tasks_pkg/test_oversized_field_persist_trim.py` for the sanitizer.
-`benchmarks/settled_cost_fold.py` measures per-frame fold, sanitize,
+the owning crate's test suite for the sanitizer.
+benchmarks/ (retired to git history) measures per-frame fold, sanitize,
 projection and whole-frame time over a 2,000-round ledger against an exported
 pre-change tree after checking both produce identical documents and patches;
 on 2026-11-13 the fold took 3.42 → 0.12 ms and `_task_projection` 4.15 →
@@ -1414,18 +1410,18 @@ invalidation; freezing a still-mutable list breaks rollback; truncating notes
 changes visible history; releasing on the terminal stamp alone loses retry
 evidence after an unknown acknowledgement.
 
-Executable retention measurement in `test_note_projection_index.py`: 128
+Executable retention measurement in `test_note_projection_index`: 128
 accepted notes held by 32 pending structural captures retain 128 unique note
 row objects, with 32 detached lists. The previous capture retained 4,096 note
 row objects. This is unique-object sharing, not a 32-fold whole-process RSS
 claim. Logical retained-byte charges still count each graph as documented
 above and remain observations, never admission gates. Tests cover mutable
 legacy rows, replacement/rollback, duplicate IDs and distinct execution scopes.
-`test_turn_event_record_batch.py` verifies frozen note history through
+`test_turn_event_record_batch` verifies frozen note history through
 unknown-ACK reconciliation against both SQL and native storage authorities.
 
 Matched-source measurement (2026-11-05): the current
-`benchmarks/turn_projection_incremental.py` driver ran three fresh alternating
+benchmarks/ (retired to git history) driver ran three fresh alternating
 comparisons of original source `b4a6e1c0068010fd6ae9142d5c7d1f1d793892a4`,
 the parallel fixed-block optimization at `79e7a4ab2cbac744510da5992e4d0eb1de12540a`,
 and their integrated runtime at `4d7c2321e240b6f1fe252194cecea96cdce831ea`, seed 7,
@@ -1441,7 +1437,7 @@ of the three per-arm medians, in milliseconds per structural event:
 
 All three sources had identical projection/patch digests. Reproduce a comparison
 against either exported reference tree with
-`python3 benchmarks/turn_projection_incremental.py --source-root BASE_TREE
+`python3 benchmarks/turn_projection_incremental --source-root BASE_TREE
 --sizes 10,100,500 --busy 0 --events 25 --seed 7 --json`; alternate source order
 when comparing repeated arms. These are component wall clocks on a shared
 host, excluding provider, storage, delivery scheduling and browser work. They
@@ -1510,7 +1506,7 @@ pointer compares at C speed, no derivation or copying). Holding the memo on
 the delivery lane would tie the capture API to the coordinator for no
 lifetime gain.
 
-Measurement (Python 3.12.13, `benchmarks/turn_projection_incremental.py
+Measurement (Python 3.12.13, `benchmarks/turn_projection_incremental
 --entry append`, seeded tasks, 6 cycles of 8 frames, fresh workers alternating
 pre-change and post-change trees ABBA, producer-thread CPU; both trees produced
 identical charge and structure digests at every size and load): with 8
@@ -1527,16 +1523,16 @@ Inspector snapshot: copy plus walk 1.76 ms, one measured copy 1.31 ms, equal
 charge. These are component observations on a shared host under load average
 60–160, not task throughput.
 
-Specs: `tests/conversation_sync/test_settled_rows.py` (a frame charge equals a
+Specs: the owning crate's test suite (a frame charge equals a
 fresh walk after root stamps and orjson serialization, each object measured
 once; derived rows under reuse, front drops, copy-on-write replacement and
 repeated rows; planned copies equal the row-by-row copy in JSON, charge,
-allocation and sharing), `tests/turn_lifecycle/test_projection_incremental_equivalence.py`
+allocation and sharing), the owning crate's test suite
 (every structural capture of the randomized, long and resumed turns equals a
 vendored row-by-row capture; randomized frames through the production append
 path are charged exactly the former walk's bytes, each container measured once;
 a capture derives only live and new rows) and
-`tests/meta/test_turn_projection_incremental_measure.py`.
+the owning crate's test suite.
 
 ## Turn events are encoded once
 
@@ -1590,16 +1586,16 @@ authorize a different prefix at rebuild; settling the round tool list for its
 content hash has no immutable owner and comparing it costs as much as hashing
 (the per-snapshot `content_hash(tools)` remains).
 
-Evidence: `tests/turn_lifecycle/test_turn_event_encode_once.py` (an encode-count
+Evidence: the owning crate's test suite (an encode-count
 instrument over the one admitted encoder, request bytes of both clients
 against the former plain requests, a snapshot delta carried once, batch
 budgets and a managed-lane run whose stored deltas equal plain-message deltas),
-`tests/tasks_pkg/test_snapshot_delta.py` (rows equal an oracle built from the
+the owning crate's test suite (rows equal an oracle built from the
 public prefix helpers, with settled and plain messages through growth,
 duplicates and an in-place rewrite; settled history encoded once; a forged
-collision still degrades), `tests/tasks_pkg/test_checkpoint_settled_row_text.py`
-and `tests/conversation_sync/test_settled_rows.py`.
-`tests/storage/test_native_frozen_batch_boundary.py` independently exercises
+collision still degrades), the owning crate's test suite
+and the owning crate's test suite.
+the owning crate's test suite independently exercises
 production `_prepare_task_event_batch_entry` (with a controlled synthetic
 projection source) → `FrozenPayload` → native request adaptation → the normal
 storage.v2 socketpair transport. Every entry carries its own owner, task,
@@ -1622,7 +1618,7 @@ unknown outcome. Engine parsing, owner/order admission and authority-stamped
 stored event encoding remain separate responsibilities. No engine change or
 claim of removing further duplicate whole-batch encoding follows from this test.
 
-`benchmarks/turn_event_persist_encode.py` (300 rounds, Python 3.12.13, identical
+benchmarks/ (retired to git history) (300 rounds, Python 3.12.13, identical
 request, row and checkpoint digests in every arm) measured calling-thread CPU
 per event, before/after on the tree that already shares settled rows in lane
 detaches: all events 4.13/2.11 ms idle and 4.69/2.69 ms beside 8 CPU-bound

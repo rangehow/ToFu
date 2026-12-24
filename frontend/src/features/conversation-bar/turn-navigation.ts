@@ -1,6 +1,8 @@
 /** Compact main-lane navigation. TurnStore remains authoritative; only selection
  * and disclosure page are local presentation state. No observers or idle work. */
 import type { TurnState } from '../../conversation/domain/turn-store';
+import { setStableAttribute, setStableData, setStableText } from '../../conversation/ui/renderers/stable-dom';
+import { isHiddenByWorldWorkspace } from '../../core/world-visibility';
 import { createAnchoredDisclosure } from './disclosure';
 import { createExactTurnNavigation, type ExactNavigationPorts } from './round-directory-navigation';
 
@@ -17,7 +19,7 @@ function entriesFrom(state: TurnState | null): Entry[] {
     const projection = turn.projection;
     if (isInput(turn.actor)) {
       const segment = projection.segments?.find(item => item.type === 'text' && item.text);
-      input = { id, preview: String(projection.content || segment?.text || '').trim().split('conversationBar.\n')[0].slice(0, 120),
+      input = { id, preview: String(projection.content || segment?.text || '').trim().split(/\r?\n/)[0].slice(0, 120),
         critic: turn.actor === 'critic', writes: false, files: new Set() };
       entries.push(input);
     } else if (input) {
@@ -25,7 +27,7 @@ function entriesFrom(state: TurnState | null): Entry[] {
         for (const file of Array.isArray(list) ? list : []) {
           const path = typeof file === 'string' ? file : file?.path;
           // Tooltips are bounded too, even for very large write batches.
-          if (path && input.files.size < 20) input.files.add(String(path).split('conversationBar./').pop() || String(path));
+          if (path && input.files.size < 20) input.files.add(String(path).split(/[/\\]/).pop() || String(path));
           if (path) input.writes = true;
         }
       }
@@ -86,23 +88,34 @@ export function createTurnNavigation(ports: ExactNavigationPorts & {
     t('conversationBar.turnPosition', { current: i + 1, total: entries.length }), entry.preview,
     entry.critic ? t('conversationBar.critic') : '', entry.writes ? t('conversationBar.writes') : '', ...entry.files,
   ].filter(Boolean).join(' · ');
+  const disable = (node: HTMLButtonElement, disabled: boolean): void => {
+    if (node.disabled !== disabled) node.disabled = disabled;
+  };
+  const titled = (node: HTMLElement, text: string): void => {
+    setStableAttribute(node, 'title', text); setStableAttribute(node, 'aria-label', text);
+  };
   function paintBar(): void {
     const current = index();
     const focused = doc.activeElement;
-    label.textContent = t('conversationBar.turns');
-    readout.textContent = `${current + 1} / ${entries.length}${hasEarlier ? '+' : ''}`;
+    setStableText(label, t('conversationBar.turns'));
+    setStableText(readout, `${current + 1} / ${entries.length}${hasEarlier ? '+' : ''}`);
     /* Slot sized to the total's digits: compact for small sessions, and the
        nav width reflows only once per order of magnitude, never per turn. */
-    readout.style.width = `${2 * String(Math.max(entries.length, 1)).length + 3 + (hasEarlier ? 1 : 0)}ch`;
-    previous.disabled = current <= 0; next.disabled = current < 0 || current >= entries.length - 1;
-    if ((focused === previous && previous.disabled) || (focused === next && next.disabled)) position.focus({ preventScroll: true });
-    previous.title = t('conversationBar.previousTurn'); previous.setAttribute('aria-label', t('conversationBar.previousTurn'));
-    next.title = t('conversationBar.nextTurn'); next.setAttribute('aria-label', t('conversationBar.nextTurn'));
-    position.disabled = !entries.length && !hasEarlier;
-    host.dataset.empty = (!entries.length && !hasEarlier) ? 'true' : 'false';
-    position.title = t('conversationBar.jumpToTurn');
-    position.setAttribute('aria-label', entries.length
-      ? `${t('conversationBar.jumpToTurn')}: ${t('conversationBar.turnPosition', { current: current + 1, total: entries.length })}` : t('conversationBar.noTurns'));
+    const width = `${2 * String(Math.max(entries.length, 1)).length + 3 + (hasEarlier ? 1 : 0)}ch`;
+    if (readout.style.width !== width) readout.style.width = width;
+    const prevDisabled = current <= 0;
+    const nextDisabled = current < 0 || current >= entries.length - 1;
+    disable(previous, prevDisabled); disable(next, nextDisabled);
+    if ((focused === previous && prevDisabled) || (focused === next && nextDisabled)) position.focus({ preventScroll: true });
+    titled(previous, t('conversationBar.previousTurn'));
+    titled(next, t('conversationBar.nextTurn'));
+    const empty = !entries.length && !hasEarlier;
+    disable(position, empty);
+    setStableData(host, 'empty', empty ? 'true' : 'false');
+    const jumpLabel = t('conversationBar.jumpToTurn');
+    setStableAttribute(position, 'title', jumpLabel);
+    setStableAttribute(position, 'aria-label', entries.length
+      ? `${jumpLabel}: ${t('conversationBar.turnPosition', { current: current + 1, total: entries.length })}` : t('conversationBar.noTurns'));
   }
   function paintPage(): void {
     older.textContent = t('conversationBar.olderTurns'); newer.textContent = t('conversationBar.newerTurns');
@@ -182,16 +195,33 @@ export function createTurnNavigation(ports: ExactNavigationPorts & {
     },
     updateActive(container, inner) {
       if (disposed || !entries.length) return;
+      if (isHiddenByWorldWorkspace(host) || isHiddenByWorldWorkspace(container)) return;
       const rect = container.getBoundingClientRect();
+      if (!(rect.height > 0)) return;
       const boundary = rect.top + rect.height * 0.3;
-      let candidate = '';
-      // Scan only mounted nodes once. Missing/windowed nodes never reset selection.
-      for (const node of inner.querySelectorAll<HTMLElement>('[data-turn-id]')) {
+      const mainLaneTurns = inner.querySelector<HTMLElement>('[data-conversation-lane="main"] > [data-conversation-part="lane-turns"]');
+      const rawNodes = mainLaneTurns
+        ? (Array.from(mainLaneTurns.children) as HTMLElement[])
+        : Array.from(inner.querySelectorAll<HTMLElement>('[data-turn-id]'));
+      const matched: Array<{ id: string; node: HTMLElement }> = [];
+      for (let i = 0; i < rawNodes.length; i += 1) {
+        const node = rawNodes[i];
         const id = node.dataset.turnId || '';
-        if (!indexById.has(id)) continue;
-        if (node.getBoundingClientRect().top <= boundary) candidate = id;
-        else break;
+        if (id && indexById.has(id)) matched.push({ id, node });
       }
+      let lo = 0;
+      let hi = matched.length - 1;
+      let best = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (matched[mid].node.getBoundingClientRect().top <= boundary) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      const candidate = best >= 0 ? matched[best].id : '';
       if (candidate && candidate !== activeId) { activeId = candidate; paintBar(); if (disclosure.isOpen()) paintPage(); }
     },
     destroy() {

@@ -241,3 +241,4 @@
 .ptool-commit-numstat { font-size: var(--font-size-xs); color: var(--text-secondary); }
 .ptool-commit-reason { font-family: var(--font-ui); font-size: var(--font-size-xs); color: var(--text-secondary); flex: 1; min-width: 0; }
 .ptool-commit-empty { font-size: var(--font-size-sm); color: var(--text-secondary); font-style: italic; }
+

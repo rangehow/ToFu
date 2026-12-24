@@ -113,16 +113,21 @@ impl PayloadManifest {
     }
 
     pub fn decode(encoded: &[u8]) -> io::Result<Self> {
+        let arr = |slice: &[u8]| -> io::Result<[u8; 4]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("payload manifest field is truncated"))
+        };
         if encoded.len() < HEADER_BYTES
             || encoded.len() > MAX_BLOCK_BYTES
             || &encoded[..8] != MAGIC
-            || u32::from_le_bytes(encoded[8..12].try_into().unwrap()) != VERSION
+            || u32::from_le_bytes(arr(&encoded[8..12])?) != VERSION
         {
             return Err(invalid_data(
                 "payload manifest magic, version, or size mismatch",
             ));
         }
-        let count = u32::from_le_bytes(encoded[12..16].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(arr(&encoded[12..16])?) as usize;
         let expected_bytes = count
             .checked_mul(ENTRY_BYTES)
             .and_then(|bytes| HEADER_BYTES.checked_add(bytes))
@@ -137,14 +142,29 @@ impl PayloadManifest {
             if entry[17..20] != [0; 3] {
                 return Err(invalid_data("payload manifest reserved bytes are nonzero"));
             }
+            let seg_bytes: [u8; 16] = entry[..16]
+                .try_into()
+                .map_err(|_| invalid_data("payload manifest segment id truncated"))?;
+            let payload_bytes: [u8; 8] = entry[24..32]
+                .try_into()
+                .map_err(|_| invalid_data("payload manifest payload_bytes truncated"))?;
+            let file_bytes: [u8; 8] = entry[32..40]
+                .try_into()
+                .map_err(|_| invalid_data("payload manifest file_bytes truncated"))?;
+            let first_id: [u8; 32] = entry[40..72]
+                .try_into()
+                .map_err(|_| invalid_data("payload manifest first_block_id truncated"))?;
+            let last_id: [u8; 32] = entry[72..104]
+                .try_into()
+                .map_err(|_| invalid_data("payload manifest last_block_id truncated"))?;
             segments.push(PayloadSegmentReference {
-                segment_id: Uuid::from_bytes(entry[..16].try_into().unwrap()),
+                segment_id: Uuid::from_bytes(seg_bytes),
                 shard: entry[16],
-                block_count: u32::from_le_bytes(entry[20..24].try_into().unwrap()),
-                payload_bytes: u64::from_le_bytes(entry[24..32].try_into().unwrap()),
-                file_bytes: u64::from_le_bytes(entry[32..40].try_into().unwrap()),
-                first_block_id: BlockId(entry[40..72].try_into().unwrap()),
-                last_block_id: BlockId(entry[72..104].try_into().unwrap()),
+                block_count: u32::from_le_bytes(arr(&entry[20..24])?),
+                payload_bytes: u64::from_le_bytes(payload_bytes),
+                file_bytes: u64::from_le_bytes(file_bytes),
+                first_block_id: BlockId(first_id),
+                last_block_id: BlockId(last_id),
             });
             offset += ENTRY_BYTES;
         }

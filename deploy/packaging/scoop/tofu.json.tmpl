@@ -1,0 +1,22 @@
+{
+  "version": "{{VERSION}}",
+  "description": "Local-first pure-Rust AI agent studio, virtual office, and research workspace",
+  "homepage": "https://github.com/rangehow/ToFu",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "{{WINDOWS_X86_64_URL}}",
+      "hash": "{{WINDOWS_X86_64_SHA256}}"
+    }
+  },
+  "bin": [
+    "bin\\tofu.exe"
+  ],
+  "persist": [
+    "data",
+    "logs"
+  ],
+  "checkver": {
+    "github": "https://github.com/rangehow/ToFu"
+  }
+}

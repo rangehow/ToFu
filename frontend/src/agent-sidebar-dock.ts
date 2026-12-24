@@ -6,11 +6,13 @@
  * swarm renderer through ports. One render at a time; at most one queued
  * demand per mounted disclosure. No timers, transport or durable state.
  */
+import './styles/application/32-agent-sidebar-dock.css';
+import './styles/application/08-swarm-messages.css';
 import { mountSwarmMessages, type SwarmMessagesSnapshot } from './conversation/ui/swarm-messages';
 import type { Translator } from './i18n';
 import { createButton } from './ui/button';
 import { iconHtml } from './icons';
-import { swarmAgentBrief } from './conversation/presentation/swarm-agent-presentation';
+import { swarmAgentBrief } from './conversation/presentation/swarm-launch-summary';
 
 import { backgroundActivitySummary } from './background-activity-presentation';
 
@@ -373,15 +375,28 @@ export function createAgentSidebarDock({ host, translate: tt }: Ports) {
     setStableHidden(history, terminal.length === 0);
     setStableHidden(more, terminal.length <= limit);
     setStableHidden(el, items.length === 0 && messages.hidden);
-
+    const ownerTurn = mountedHost?.closest<HTMLElement>('.conversation-turn') ?? null;
+    if (ownerTurn) {
+      if (!el.hidden) setStableData(ownerTurn, 'hasAgentDock', 'true');
+      else if ('hasAgentDock' in ownerTurn.dataset) delete ownerTurn.dataset.hasAgentDock;
+    }
 
     void drain();
   }
   return {
     mount(next: HTMLElement | null) {
       if (disposed || (mountedHost === next && (!next || el.parentElement === next))) return;
+      const prevTurn = mountedHost?.closest<HTMLElement>('.conversation-turn') ?? null;
       epoch++; pending.clear(); mountedHost = next;
       if (next) next.append(el); else el.remove();
+      const nextTurn = next?.closest<HTMLElement>('.conversation-turn') ?? null;
+      if (prevTurn && prevTurn !== nextTurn && 'hasAgentDock' in prevTurn.dataset) {
+        delete prevTurn.dataset.hasAgentDock;
+      }
+      if (nextTurn) {
+        if (!el.hidden) setStableData(nextTurn, 'hasAgentDock', 'true');
+        else if ('hasAgentDock' in nextTurn.dataset) delete nextTurn.dataset.hasAgentDock;
+      }
       for (const row of rows.values()) if (row.el.open && needsRender(row)) pending.add(row);
       if (next) void drain();
     },
@@ -410,6 +425,8 @@ export function createAgentSidebarDock({ host, translate: tt }: Ports) {
       paint();
     },
     dispose() {
+      const prevTurn = mountedHost?.closest<HTMLElement>('.conversation-turn') ?? null;
+      if (prevTurn && 'hasAgentDock' in prevTurn.dataset) delete prevTurn.dataset.hasAgentDock;
       for (const row of rows.values()) row.messageView?.dispose();
       disposed = true; epoch++; pending.clear(); rows.clear(); items = [];
 
@@ -438,13 +455,16 @@ export function backgroundAgentContextHost(root: HTMLElement | null, conversatio
   const inputs = Array.from(surface.querySelectorAll<HTMLElement>('.conversation-turn[data-lane-id="main"][data-turn-role="user"][data-turn-id]'));
   const input = inputTurnId ? inputs.find(node => node.dataset.turnId === inputTurnId) : inputs.at(-1);
   if (!input) return null;
-  const view = surface.ownerDocument.defaultView;
   const part = (parent: Element, name: string) => Array.from(parent.children).find(node => (node as HTMLElement).dataset.conversationPart === name) as HTMLElement | undefined;
   const contextRail = (turn: Element) => part(turn, 'turn-context-rail');
   const card = (shownRail: HTMLElement) => part(shownRail, 'turn-context-card') ?? null;
   const rail = contextRail(input);
   if (!rail) return null;
-  const shown = (node: HTMLElement) => !node.hidden && view?.getComputedStyle(node).display !== 'none';
+  // Use the explicit container width latch published by info-rail.js on resize
+  // instead of calling getComputedStyle(node) synchronously after every commit.
+  const chatContainer = surface.closest<HTMLElement>('.chat-container');
+  const containerAllowsRail = chatContainer ? chatContainer.dataset.railVisible !== 'false' : true;
+  const shown = (node: HTMLElement) => !node.hidden && containerAllowsRail && node.style.display !== 'none';
   if (shown(rail)) return card(rail);
   const fold = input.querySelector<HTMLElement>('.conversation-block--context');
   if (fold || !rail.hidden) return fold;

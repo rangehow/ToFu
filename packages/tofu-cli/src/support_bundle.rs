@@ -1,18 +1,21 @@
 //! Native Rust `tofu ctl support-bundle` implementation replacing
-//! `serverctl.py support-bundle` + `serverctl_pkg/support_bundle.py`.
+//! `tofu ctl support-bundle` + `packages/tofu-manager/src`.
 //!
 //! Builds a bounded, credential-redacted diagnostic JSON artifact without
 //! opening the application database or contacting external hosts.
 
+use crate::bounded_exec;
 use crate::ctl::CtlConfig;
 use crate::doctor::{self, DoctorMode, DoctorOptions, DEFAULT_PROBE_TIMEOUT_SECS};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
 use tofu_manager::timing;
@@ -23,36 +26,7 @@ pub const MAX_TOTAL_LOG_BYTES: usize = 512 * 1024;
 pub const MAX_ENV_BYTES: u64 = 256 * 1024;
 pub const MAX_LOG_LINES: usize = 1000;
 pub const MAX_LOG_FILES: usize = 12;
-pub const REDACTED: &str = "<redacted>";
-
-const SENSITIVE_KEY_SUFFIXES: &[&str] = &[
-    "api_key",
-    "api_keys",
-    "apikey",
-    "authorization",
-    "cookie",
-    "credential",
-    "credentials",
-    "passphrase",
-    "password",
-    "private_key",
-    "secret",
-    "session_key",
-    "token",
-];
-
-const SENSITIVE_KEY_PARTS: &[&str] = &[
-    "authorization",
-    "bearer",
-    "cookie",
-    "credential",
-    "credentials",
-    "key",
-    "passphrase",
-    "password",
-    "secret",
-    "token",
-];
+pub const REDACTED: &str = tofu_core_utils::bytes_util::redact::REDACTED_ANGLE;
 
 const OPERATIONAL_ENV_KEYS: &[&str] = &[
     "BIND_HOST",
@@ -87,385 +61,12 @@ const FIXED_LOG_NAMES: &[&str] = &[
 ];
 
 pub fn is_sensitive_key(name: &str) -> bool {
-    let mut snake = String::with_capacity(name.len() + 4);
-    let chars: Vec<char> = name.chars().collect();
-    for (idx, &ch) in chars.iter().enumerate() {
-        if idx > 0
-            && ch.is_ascii_uppercase()
-            && (chars[idx - 1].is_ascii_lowercase() || chars[idx - 1].is_ascii_digit())
-        {
-            snake.push('_');
-        }
-        if ch.is_ascii_alphanumeric() {
-            snake.push(ch.to_ascii_lowercase());
-        } else {
-            snake.push('_');
-        }
-    }
-    let normalized = snake
-        .split('_')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("_");
-    if normalized == "credentials_redacted" {
-        return false;
-    }
-    if normalized
-        .split('_')
-        .any(|part| SENSITIVE_KEY_PARTS.contains(&part))
-    {
-        return true;
-    }
-    if SENSITIVE_KEY_SUFFIXES
-        .iter()
-        .any(|suffix| normalized == *suffix || normalized.ends_with(&format!("_{suffix}")))
-    {
-        return true;
-    }
-    normalized.starts_with("authorization_")
-        || normalized.starts_with("cookie_")
-        || normalized.starts_with("set_cookie_")
-}
-
-fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
-}
-
-fn redact_pem_blocks(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    while let Some(rel_start) = input[cursor..].find("-----BEGIN ") {
-        let start = cursor + rel_start;
-        out.push_str(&input[cursor..start]);
-        let Some(header_end_rel) = input[start..].find("-----") else {
-            out.push_str(&input[start..]);
-            return out;
-        };
-        let after_first = start + header_end_rel + 5;
-        let Some(header_close_rel) = input[after_first..].find("-----") else {
-            out.push_str(&input[start..]);
-            return out;
-        };
-        let header_inner = &input[after_first..after_first + header_close_rel];
-        let upper = header_inner.to_ascii_uppercase();
-        if (upper.contains("PRIVATE KEY") || upper.contains("SECRET"))
-            && !header_inner.contains('\n')
-        {
-            let search_from = after_first + header_close_rel + 5;
-            if let Some(end_rel) = input[search_from..].find("-----END ") {
-                let end_pos = search_from + end_rel;
-                if let Some(end_tail) = input[end_pos + 9..].find("-----") {
-                    out.push_str(REDACTED);
-                    cursor = end_pos + 9 + end_tail + 5;
-                    continue;
-                }
-            }
-        }
-        out.push_str("-----BEGIN ");
-        cursor = start + 11;
-    }
-    out.push_str(&input[cursor..]);
-    out
-}
-
-fn redact_env_line(line: &str) -> String {
-    let trimmed = line.trim_start();
-    let leading_len = line.len() - trimmed.len();
-    let (prefix_extra, after_export) = if let Some(rest) = trimmed.strip_prefix("export") {
-        if rest.starts_with(char::is_whitespace) {
-            let trimmed_rest = rest.trim_start();
-            (trimmed.len() - trimmed_rest.len(), trimmed_rest)
-        } else {
-            (0, trimmed)
-        }
-    } else {
-        (0, trimmed)
-    };
-    if let Some(eq_idx) = after_export.find('=') {
-        let name = after_export[..eq_idx].trim();
-        let valid_ident = !name.is_empty()
-            && name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if valid_ident && is_sensitive_key(name) {
-            let mut prefix_end = leading_len + prefix_extra + eq_idx + 1;
-            while prefix_end < line.len() && matches!(line.as_bytes()[prefix_end], b' ' | b'\t') {
-                prefix_end += 1;
-            }
-            return format!("{}{REDACTED}", &line[..prefix_end]);
-        }
-    }
-    line.to_owned()
-}
-
-fn redact_url_passwords(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while let Some(rel) = text[cursor..].find("://") {
-        let sep = cursor + rel;
-        let after_sep = sep + 3;
-        out.push_str(&text[cursor..after_sep]);
-        // Find end of URL token (whitespace or quotes).
-        let tail = &text[after_sep..];
-        let tok_end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-            .unwrap_or(tail.len());
-        let url_rest = &tail[..tok_end];
-        let authority_end = url_rest.find('/').unwrap_or(url_rest.len());
-        let authority = &url_rest[..authority_end];
-        if let Some(at_idx) = authority.find('@') {
-            let userinfo = &authority[..at_idx];
-            if let Some(colon_idx) = userinfo.find(':') {
-                out.push_str(&userinfo[..colon_idx + 1]);
-                out.push_str(REDACTED);
-                out.push_str(&url_rest[at_idx..]);
-                cursor = after_sep + tok_end;
-                continue;
-            }
-        }
-        cursor = after_sep;
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
-fn redact_query_secrets(text: &str) -> String {
-    const PARAMS: &[&str] = &[
-        "api_key=",
-        "api-key=",
-        "access_token=",
-        "access-token=",
-        "token=",
-        "key=",
-    ];
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'?' | b'&') {
-            let rest_lower = &lower[i + 1..];
-            if let Some(param) = PARAMS.iter().find(|p| rest_lower.starts_with(**p)) {
-                let val_start = i + 1 + param.len();
-                let mut val_end = val_start;
-                while val_end < bytes.len()
-                    && !matches!(
-                        bytes[val_end],
-                        b'&' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
-                    )
-                {
-                    val_end += 1;
-                }
-                if val_end > val_start {
-                    out.push_str(&text[i..val_start]);
-                    out.push_str(REDACTED);
-                    i = val_end;
-                    continue;
-                }
-            }
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn redact_auth_headers_and_named(text: &str) -> String {
-    const NAMED: &[&str] = &[
-        "proxy-authorization",
-        "authorization",
-        "api_keys",
-        "api-keys",
-        "api_key",
-        "api-key",
-        "apikey",
-        "access_token",
-        "access-token",
-        "refresh_token",
-        "refresh-token",
-        "client_secret",
-        "client-secret",
-        "private_key",
-        "private-key",
-        "session_key",
-        "session-key",
-        "password",
-        "passphrase",
-        "cookie",
-        "credentials",
-        "tokens",
-        "token",
-    ];
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-        if at_word_start {
-            if let Some(name) = NAMED.iter().find(|n| {
-                lower[i..].starts_with(**n) && {
-                    let after = i + n.len();
-                    after >= bytes.len()
-                        || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_')
-                }
-            }) {
-                let mut j = i + name.len();
-                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                    j += 1;
-                }
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                if j < bytes.len() && matches!(bytes[j], b':' | b'=') {
-                    j += 1;
-                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                        j += 1;
-                    }
-                    // For Authorization headers, keep `Bearer ` / `Basic ` prefix.
-                    if *name == "authorization" || *name == "proxy-authorization" {
-                        for scheme in ["bearer ", "basic "] {
-                            if lower[j..].starts_with(scheme) {
-                                j += scheme.len();
-                                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                                    j += 1;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    let open_quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                        let q = bytes[j];
-                        j += 1;
-                        Some(q)
-                    } else {
-                        None
-                    };
-                    let val_start = j;
-                    let mut val_end = val_start;
-                    while val_end < bytes.len() {
-                        let b = bytes[val_end];
-                        if let Some(q) = open_quote {
-                            if b == q {
-                                break;
-                            }
-                        } else if b.is_ascii_whitespace()
-                            || matches!(b, b',' | b';' | b'}' | b']' | b'"' | b'\'')
-                        {
-                            break;
-                        }
-                        val_end += 1;
-                    }
-                    if val_end > val_start {
-                        out.push_str(&text[i..val_start]);
-                        out.push_str(REDACTED);
-                        if open_quote.is_some() && val_end < bytes.len() {
-                            out.push(bytes[val_end] as char);
-                            i = val_end + 1;
-                        } else {
-                            i = val_end;
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn redact_raw_secret_tokens(text: &str) -> String {
-    const PREFIXES: &[(&str, usize, bool)] = &[
-        ("tofu_admin_", 8, true),
-        ("github_pat_", 12, true),
-        ("sk-", 8, true),
-        ("sk_", 8, true),
-        ("ghp_", 12, true),
-        ("gho_", 12, true),
-        ("ghu_", 12, true),
-        ("ghs_", 12, true),
-        ("ghr_", 12, true),
-        ("xoxb-", 12, true),
-        ("xoxa-", 12, true),
-        ("xoxp-", 12, true),
-        ("xoxr-", 12, true),
-        ("xoxs-", 12, true),
-        ("AKIA", 16, false),
-        ("AIza", 20, false),
-        ("eyJ", 28, false),
-    ];
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let word_start = i == 0 || !is_token_byte(bytes[i - 1]);
-        if word_start {
-            let mut matched = false;
-            for &(prefix, min_tail, case_insensitive) in PREFIXES {
-                let hay = if case_insensitive {
-                    &lower[i..]
-                } else {
-                    &text[i..]
-                };
-                if hay.starts_with(prefix) {
-                    let mut end = i + prefix.len();
-                    while end < bytes.len() && is_token_byte(bytes[end]) {
-                        end += 1;
-                    }
-                    let tail = &text[i + prefix.len()..end];
-                    let valid_tail = if prefix == "eyJ" {
-                        // JWT has two dots separating base64url segments.
-                        let parts: Vec<&str> = text[i..end].split('.').collect();
-                        parts.len() == 3
-                            && parts[0].len() >= 12
-                            && parts[1].len() >= 8
-                            && parts[2].len() >= 8
-                    } else if prefix == "AKIA" {
-                        tail.len() == 16
-                            && tail
-                                .bytes()
-                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                    } else {
-                        tail.len() >= min_tail
-                    };
-                    if valid_tail {
-                        out.push_str(REDACTED);
-                        i = end;
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if matched {
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+    tofu_core_utils::bytes_util::redact::is_sensitive_key(name)
 }
 
 /// Redact common credential patterns from free-form text.
 pub fn sanitize_text(value: &str) -> String {
-    let lines_redacted = value
-        .split('\n')
-        .map(redact_env_line)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let step1 = redact_pem_blocks(&lines_redacted);
-    let step2 = redact_auth_headers_and_named(&step1);
-    let step3 = redact_query_secrets(&step2);
-    let step4 = redact_url_passwords(&step3);
-    redact_raw_secret_tokens(&step4)
+    tofu_core_utils::bytes_util::redact::redact_text_with_marker(value, REDACTED)
 }
 
 /// Recursively sanitize structured JSON data while keeping its shape.
@@ -502,35 +103,39 @@ pub fn sanitize_value(value: Value, key: &str) -> Value {
 }
 
 fn utc_iso_now() -> String {
-    let secs = timing::now() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::gmtime_r(&secs, &mut tm);
-    }
+    let Some(c) = timing::utc_civil(timing::now() as i64) else {
+        return "1970-01-01T00:00:00+00:00".to_owned();
+    };
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
+        c.year, c.month, c.day, c.hour, c.minute, c.second
     )
 }
 
 fn git_state(project: &Path) -> Value {
-    let run = |args: &[&str]| -> String {
-        Command::new("git")
+    let run = |args: &[&str]| -> Option<bounded_exec::RawCommandOutput> {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "core.fsmonitor=false"])
             .args(args)
             .current_dir(project)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            .unwrap_or_default()
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        bounded_exec::run_command_output(
+            cmd,
+            Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS),
+            None,
+            bounded_exec::OUTPUT_LIMIT,
+            bounded_exec::OUTPUT_LIMIT,
+        )
+        .ok()
+        .filter(bounded_exec::RawCommandOutput::success)
     };
-    let rev = run(&["rev-parse", "--short=12", "HEAD"]);
-    let dirty = !run(&["status", "--porcelain", "--untracked-files=no"]).is_empty();
+    let rev = run(&["rev-parse", "--short=12", "HEAD"])
+        .filter(|out| !out.stdout_truncated)
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_default();
+    let dirty = run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|out| {
+        out.stdout_truncated || !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    });
     json!({
         "revision": if rev.is_empty() { Value::Null } else { json!(rev) },
         "trackedFilesModified": dirty,
@@ -679,7 +284,7 @@ fn known_log_dirs(project: &Path, env: &Env) -> Vec<PathBuf> {
     let mut unique = Vec::new();
     let mut seen = BTreeSet::new();
     for dir in candidates {
-        let resolved = fs::canonicalize(&dir).unwrap_or(dir);
+        let resolved = tofu_manager::win32::canonical_path(&dir);
         if seen.insert(resolved.clone()) {
             unique.push(resolved);
         }
@@ -710,7 +315,7 @@ fn is_allowed_log_filename(name: &str) -> bool {
 }
 
 fn safe_log_path(path: &Path, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = tofu_manager::win32::canonical_path(path);
     let name = resolved.file_name()?.to_str()?;
     if !is_allowed_log_filename(name) {
         return None;
@@ -892,7 +497,7 @@ pub fn build_support_bundle(
     lines: usize,
     include_logs: bool,
 ) -> Value {
-    let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let root = tofu_manager::win32::canonical_path(project);
     let line_limit = lines.clamp(1, MAX_LOG_LINES);
     let env = envpolicy::process_environment();
     let logs = if include_logs {
@@ -954,11 +559,11 @@ pub fn write_support_bundle(path: &Path, bundle: &Value) -> std::io::Result<Path
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&target)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&target)?;
     let mut encoded = python_pretty(bundle);
     encoded.push('\n');
     if let Err(err) = file
@@ -968,7 +573,7 @@ pub fn write_support_bundle(path: &Path, bundle: &Value) -> std::io::Result<Path
         let _ = fs::remove_file(&target);
         return Err(err);
     }
-    Ok(fs::canonicalize(&target).unwrap_or(target))
+    Ok(tofu_manager::win32::canonical_path(&target))
 }
 
 pub fn cmd_support_bundle(config: &CtlConfig, args: &[String]) -> i32 {
@@ -1076,6 +681,7 @@ pub fn cmd_support_bundle(config: &CtlConfig, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1115,10 +721,51 @@ mod tests {
         let target = dir.join("bundle.json");
         let bundle = json!({"schema": SCHEMA, "ok": true});
         write_support_bundle(&target, &bundle).unwrap();
-        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let err = write_support_bundle(&target, &bundle).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_state_reports_non_git_clean_and_dirty_repo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert_eq!(
+            git_state(root),
+            json!({ "revision": Value::Null, "trackedFilesModified": false })
+        );
+
+        let run = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(root)
+                .args(["-c", "user.name=Test", "-c", "user.email=t@test.local"])
+                .args(args);
+            let out = bounded_exec::run_command_output(
+                cmd,
+                Duration::from_secs(5),
+                None,
+                bounded_exec::OUTPUT_LIMIT,
+                bounded_exec::OUTPUT_LIMIT,
+            )
+            .expect("git");
+            assert!(out.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(root.join("f.txt"), "one\n").expect("write");
+        run(&["add", "f.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        let clean = git_state(root);
+        assert!(clean["revision"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(clean["trackedFilesModified"], false);
+
+        fs::write(root.join("f.txt"), "two\n").expect("modify");
+        let dirty = git_state(root);
+        assert_eq!(dirty["trackedFilesModified"], true);
     }
 }

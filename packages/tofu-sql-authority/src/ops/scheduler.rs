@@ -1,7 +1,9 @@
-//! `operation_domains/scheduler.py`: scheduled task and proactive poll
-//! operations (`operations_pkg/_timers.py`, scheduler half).
+//! `operation_domains/scheduler`: scheduled task and proactive poll
+//! operations (`operations_pkg/_timers`, scheduler half).
 
 mod isoformat;
+mod manual_delivery;
+mod run_history;
 
 use serde_json::{json, Map, Value};
 
@@ -30,7 +32,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "scheduler.poll.log", OperationSpec::query(scheduler_poll_log));
 }
 
-/// `lib/scheduler/contract.py::DUE_CLAIM_INTERVAL_SECONDS`.
+/// `packages/tofu-scheduler/src`.
 const DUE_CLAIM_INTERVAL_SECONDS: i64 = 55;
 
 const SCHEDULER_COLUMNS: &[&str] = &[
@@ -133,12 +135,24 @@ fn enabled_only(payload: &Payload) -> OpResult<bool> {
     }
 }
 
-fn scheduler_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn scheduler_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::scheduler_run_history::{HISTORY_LIMIT, MAX_HISTORY_LIMIT};
+    let task_id = task_id(payload)?;
+    let user_id = owner(payload)?;
+    let history_limit = payload
+        .contains_key(HISTORY_LIMIT)
+        .then(|| integer(payload, HISTORY_LIMIT, None, Some(1), Some(MAX_HISTORY_LIMIT)))
+        .transpose()?;
     let sql = format!("SELECT {} FROM storage_scheduled_tasks WHERE id = ? AND user_id = ?", columns());
-    match session.fetch_one(&sql, &params![task_id(payload)?, owner(payload)?])? {
-        None => Ok(Value::Null),
-        Some(row) => scheduler_document(&row),
+    let Some(row) = session.fetch_one(&sql, &params![&task_id, user_id])? else {
+        return Ok(Value::Null);
+    };
+    let document = scheduler_document(&row)?;
+    if let Some(limit) = history_limit {
+        let history = run_history::list(session, user_id, &task_id, limit)?;
+        return Ok(json!({"task": document, "history": history}));
     }
+    Ok(document)
 }
 
 fn scheduler_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -219,7 +233,7 @@ fn create(session: &Session<'_>, payload: &Payload, system_key: &str) -> OpResul
     Ok(json!({"applied": true, "task": scheduler_document(&row)?}))
 }
 
-fn scheduler_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn scheduler_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     create(session, payload, "")
 }
 
@@ -276,6 +290,7 @@ fn scheduler_ensure(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         for duplicate in duplicates {
             let duplicate_id = py::column_str(duplicate.require("id")?);
             session.execute("DELETE FROM storage_proactive_poll_log WHERE task_id=?", &params![&duplicate_id])?;
+            run_history::delete(session, user_id, &duplicate_id)?;
             session.execute(
                 "DELETE FROM storage_scheduled_tasks WHERE id=? AND user_id=?",
                 &params![&duplicate_id, user_id],
@@ -334,9 +349,25 @@ fn scheduler_ensure(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     }))
 }
 
-fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key("manual_delivery") {
+        return manual_delivery::deliver(session, payload);
+    }
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
+    session.lock_key("scheduler_task", &task_id);
+    let owner_fields = if payload.contains_key(tofu_contracts::scheduler_owner_control::OWNER_CONTROL) {
+        let Some(control) = tofu_contracts::scheduler_owner_control::OwnerControl::parse(payload) else {
+            return fail("database_protocol_error", "Invalid scheduled owner control");
+        };
+        let Value::Object(row) = scheduler_get(session, payload)? else {
+            return Ok(json!({"changed":false}));
+        };
+        Some(control.updates(&row))
+    } else {
+        None
+    };
+    let payload = owner_fields.as_ref().unwrap_or(payload);
     let mut updates: Vec<(&str, SqlValue)> = Vec::new();
     let mut raw: Vec<(&str, &Value)> = Vec::new();
     for column in SCHEDULER_COLUMNS {
@@ -357,7 +388,6 @@ fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     if raw.is_empty() && tools.is_none() {
         return fail("database_protocol_error", "Empty scheduler update");
     }
-    session.lock_key("scheduler_task", &task_id);
     let has_updated_at = raw.iter().any(|(key, _)| *key == "updated_at");
     let mut integers = Vec::with_capacity(raw.len());
     for (key, value) in &raw {
@@ -390,6 +420,10 @@ fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
 }
 
 fn scheduler_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::scheduler_owner_control::{valid_owner_delete, OWNER_DELETE};
+    if payload.contains_key(OWNER_DELETE) && !valid_owner_delete(payload) {
+        return fail("database_protocol_error", "Invalid scheduled owner deletion");
+    }
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
     session.lock_key("scheduler_task", &task_id);
@@ -401,6 +435,7 @@ fn scheduler_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         return Ok(json!({"deleted": false}));
     }
     session.execute("DELETE FROM storage_proactive_poll_log WHERE task_id=?", &params![&task_id])?;
+    run_history::delete(session, user_id, &task_id)?;
     session.execute("DELETE FROM storage_scheduled_tasks WHERE id=? AND user_id=?", &params![&task_id, user_id])?;
     Ok(json!({"deleted": true}))
 }
@@ -411,13 +446,27 @@ fn scheduler_record_result(session: &Session<'_>, payload: &Payload) -> OpResult
     session.lock_key("scheduler_task", &task_id);
     let now = required_text(payload, "now", 64)?;
     let success = flag(payload, "success", false);
+    let Some(current) = session.fetch_one(
+        "SELECT id,user_id,name,run_count,last_run,last_result,last_status,system_key
+         FROM storage_scheduled_tasks WHERE id=? AND user_id=?",
+        &params![&task_id, user_id],
+    )?
+    else {
+        return Ok(json!({"changed": false}));
+    };
+    let witness = document(
+        &current,
+        &["id", "user_id", "name", "run_count", "last_run", "last_result", "last_status"],
+        &["user_id", "run_count"],
+    )?;
+    let result = text_or(payload, "result", "", Some(10000));
     let changed = session.execute(
         "UPDATE storage_scheduled_tasks SET last_run=?, last_result=?, last_status=?, \
          run_count=run_count+1, fail_count=fail_count+?, updated_at=? \
          WHERE id=? AND user_id=?",
         &params![
             &now,
-            text_or(payload, "result", "", Some(10000)),
+            &result,
             if success { "ok" } else { "failed" },
             if success { 0 } else { 1 },
             &now,
@@ -425,7 +474,11 @@ fn scheduler_record_result(session: &Session<'_>, payload: &Payload) -> OpResult
             user_id,
         ],
     )?;
-    Ok(json!({"changed": changed != 0}))
+    if changed != 1 {
+        return fail("database_conflict", "Scheduled task changed while recording its run");
+    }
+    run_history::record_result(session, &witness, &now, success, &result)?;
+    Ok(json!({"changed": true}))
 }
 
 fn scheduler_claim_due(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -539,6 +592,26 @@ fn scheduler_settle_execution(session: &Session<'_>, payload: &Payload) -> OpRes
         &params![&status, &now, owner, &execution_id],
     )?;
     Ok(json!({"changed": changed}))
+}
+
+pub(super) fn settle_worker_execution(
+    session: &Session<'_>,
+    owner: i64,
+    execution_id: &str,
+    status: &str,
+) -> OpResult<()> {
+    let statement = format!(
+        "UPDATE storage_scheduled_tasks SET last_execution_status=?
+         WHERE user_id=? AND task_type='agent' AND last_execution_task_id=?
+           AND last_execution_status='running'
+         RETURNING {}",
+        columns()
+    );
+    let settled = session.fetch_all(&statement, &params![status, owner, execution_id])?;
+    for row in settled {
+        run_history::record_completed_attempt(session, &scheduler_document(&row)?)?;
+    }
+    Ok(())
 }
 
 fn scheduler_execution_lookup(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

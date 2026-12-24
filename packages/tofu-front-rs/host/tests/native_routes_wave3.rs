@@ -2,7 +2,7 @@
 //! write mutations — covering all 92 newly migrated API v4 endpoints across 13
 //! modules (`folders`, `conversations`, `memory`, `users`, `channels`,
 //! `automations`, `orchestrations`, `router`, `artifacts`, `paper`, `myday`,
-//! `optimizer`, `daily_report`):
+//! `daily_report`):
 //! - Full CRUD read/write lifecycles with zero upstream hits
 //! - Multi-owner isolation & fail-closed AuthGate scope/role checks (401/403)
 //! - RFC 7807 error envelopes, strong vs weak ASCII-escaped ETags (`304`)
@@ -14,25 +14,40 @@
 //!   missing daily reports with inherited todos).
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::{AuthMode, AuthModeState};
 use tofu_front_host::conversation_sse::ConversationWakeBroker;
+use tofu_front_host::routes::channels::wechat::{WeChatNetwork, WeChatReply, WeChatReplyFuture};
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
 use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[derive(Clone, Copy)]
+enum BotAccountWriteFault {
+    Conflict,
+    MissingReceipt,
+}
+
+#[derive(Clone, Copy)]
+enum WorkingFactWriteFault {
+    BeforeCommit,
+    AfterCommit,
+}
+
 /// Deterministic in-memory storage backing all Wave 3 & CRUD mutation tests.
 #[derive(Default)]
 struct Wave3MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
+    bot_account_write_fault: Mutex<Option<BotAccountWriteFault>>,
+    working_fact_write_fault: Mutex<Option<WorkingFactWriteFault>>,
     conversations: Mutex<HashMap<(i64, String), Value>>,
     deleted_conversations: Mutex<HashMap<(i64, String), Value>>,
     compactions: Mutex<HashMap<(i64, String), Vec<Value>>>,
@@ -48,9 +63,8 @@ struct Wave3MockStore {
     artifacts: Mutex<HashMap<String, Value>>,
     paper_library: Mutex<HashMap<(i64, String), Value>>,
     paper_notes: Mutex<HashMap<(i64, String), Value>>,
-    optimizer_proposals: Mutex<HashMap<(i64, String), Value>>,
-    optimizer_actions: Mutex<HashMap<(i64, String), Value>>,
     activity_counts: Mutex<HashMap<i64, Vec<i64>>>,
+    record_put_notify: tokio::sync::Notify,
 }
 
 impl Wave3MockStore {
@@ -129,18 +143,50 @@ impl ApiStoragePort for Wave3MockStore {
                 Ok(Value::Array(rows))
             }
             "conversation.get" => {
+                if payload.contains_key("include_messages") {
+                    return Err(RouteStorageError::new(
+                        "database_protocol_error",
+                        "conversation.get: does not accept include_messages; use derive_messages",
+                        false,
+                        None,
+                        Some("conversation.get".to_owned()),
+                    ));
+                }
                 let conv_id = payload
                     .get("conv_id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                Ok(self
+                let Some(doc) = self
                     .conversations
                     .lock()
                     .unwrap()
                     .get(&(owner, conv_id))
                     .cloned()
-                    .unwrap_or(Value::Null))
+                else {
+                    return Ok(Value::Null);
+                };
+                if let Some(window) = payload.get("message_window").and_then(Value::as_i64) {
+                    let all_msgs = doc["messages"].as_array().cloned().unwrap_or_default();
+                    let total = all_msgs.len() as i64;
+                    let end = payload
+                        .get("before_sequence")
+                        .and_then(Value::as_i64)
+                        .map(|b| b.clamp(0, total))
+                        .unwrap_or(total);
+                    let start = (end - window).max(0);
+                    let slice = all_msgs[start as usize..end as usize].to_vec();
+                    let mut out = doc;
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("messages".to_owned(), Value::Array(slice));
+                        obj.insert(
+                            "message_page".to_owned(),
+                            json!({"start": start, "end": end, "total_count": total}),
+                        );
+                    }
+                    return Ok(out);
+                }
+                Ok(doc)
             }
             "worker_job.active.list" => {
                 let rows: Vec<Value> = self
@@ -477,52 +523,6 @@ impl ApiStoragePort for Wave3MockStore {
                     .collect();
                 Ok(Value::Array(rows))
             }
-            "optimizer.proposal.list" => {
-                let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
-                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let mut rows: Vec<Value> = self
-                    .optimizer_proposals
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|((u, _), v)| {
-                        *u == owner
-                            && (status.is_empty()
-                                || v.get("status").and_then(Value::as_str) == Some(status))
-                    })
-                    .map(|(_, v)| v.clone())
-                    .collect();
-                rows.truncate(limit);
-                Ok(Value::Array(rows))
-            }
-            "optimizer.proposal.get" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(self
-                    .optimizer_proposals
-                    .lock()
-                    .unwrap()
-                    .get(&(owner, pid))
-                    .cloned()
-                    .unwrap_or(Value::Null))
-            }
-            "optimizer.action.for_proposal" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(self
-                    .optimizer_actions
-                    .lock()
-                    .unwrap()
-                    .get(&(owner, pid))
-                    .cloned()
-                    .unwrap_or(Value::Null))
-            }
             "conversation.activity_dates" => {
                 let counts = self
                     .activity_counts
@@ -552,6 +552,45 @@ impl ApiStoragePort for Wave3MockStore {
     ) -> Result<Value, RouteStorageError> {
         let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
         match operation {
+            "record.put" if payload.contains_key("channels_approval") => {
+                let approval = &payload["channels_approval"];
+                let item = &approval["item"];
+                let thread = &approval["thread"];
+                let item_id = item["id"].as_str().unwrap();
+                let thread_id = item["thread"].as_str().unwrap();
+                let namespace = "channels.v1".to_owned();
+                let item_key = (namespace.clone(), format!("u{owner}/outbox/{item_id}"));
+                let thread_key = (namespace.clone(), format!("u{owner}/thread/{thread_id}"));
+                let index_key = |position| {
+                    (
+                        namespace.clone(),
+                        format!("u{owner}/outbox-active/{thread_id}/{position:020}-{item_id}"),
+                    )
+                };
+                let mut records = self.records.lock().unwrap();
+                let item_version = records[&item_key].1;
+                let thread_version = records.get(&thread_key).map_or(0, |(_, version)| *version);
+                let current = index_key(item["queueSeq"].as_u64().unwrap());
+                if approval["item_version"] != item_version
+                    || approval["thread_version"] != thread_version
+                    || records.contains_key(&current)
+                {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "version mismatch",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                let version = item_version + 1;
+                let receipt = json!({"key":item_key.1,"version":version});
+                records.insert(item_key, (item.clone(), version));
+                records.insert(thread_key, (thread.clone(), thread_version + 1));
+                records.insert(current, (json!({"itemId":item_id}), 1));
+                records.remove(&index_key(approval["previous_queue_seq"].as_u64().unwrap()));
+                Ok(receipt)
+            }
             "record.put" => {
                 let ns = payload
                     .get("namespace")
@@ -568,6 +607,38 @@ impl ApiStoragePort for Wave3MockStore {
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                if ns == "channels.v1" && key == "u1/account/qq" {
+                    match *self.bot_account_write_fault.lock().unwrap() {
+                        Some(BotAccountWriteFault::Conflict) => {
+                            return Err(RouteStorageError::new(
+                                "database_conflict",
+                                "version mismatch",
+                                false,
+                                None,
+                                None,
+                            ))
+                        }
+                        Some(BotAccountWriteFault::MissingReceipt) => return Ok(Value::Null),
+                        None => {}
+                    }
+                }
+                let fault = if ns == "working_facts_v1" {
+                    self.working_fact_write_fault.lock().unwrap().take()
+                } else {
+                    None
+                };
+                let unavailable = || {
+                    RouteStorageError::new(
+                        "database_timeout",
+                        "working facts fixture lost its write response",
+                        true,
+                        None,
+                        None,
+                    )
+                };
+                if matches!(fault, Some(WorkingFactWriteFault::BeforeCommit)) {
+                    return Err(unavailable());
+                }
                 let mut guard = self.records.lock().unwrap();
                 let current_ver = guard
                     .get(&(ns.clone(), key.clone()))
@@ -584,6 +655,11 @@ impl ApiStoragePort for Wave3MockStore {
                 }
                 let next_ver = current_ver + 1;
                 guard.insert((ns, key), (val, next_ver));
+                drop(guard);
+                self.record_put_notify.notify_waiters();
+                if matches!(fault, Some(WorkingFactWriteFault::AfterCommit)) {
+                    return Err(unavailable());
+                }
                 Ok(json!({"version": next_ver}))
             }
             "record.delete" => {
@@ -991,6 +1067,9 @@ impl MockValidator {
                 tenant_id: None,
             },
         );
+        let mut channel_admin = tokens["tofu_live_owner1"].clone();
+        channel_admin.scopes.insert("admin".to_owned());
+        tokens.insert("tofu_live_channel_admin".to_owned(), channel_admin);
         tokens.insert(
             "tofu_live_owner2".to_owned(),
             AuthContext {
@@ -1054,7 +1133,6 @@ impl CredentialValidator for MockValidator {
 
 struct TestServer {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     _data_dir: PathBuf,
     _base_dir: PathBuf,
@@ -1073,29 +1151,30 @@ async fn start_wave3_server(
     store: Arc<Wave3MockStore>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
 ) -> (TestServer, PathBuf, PathBuf) {
-    let upstream_hits = Arc::new(AtomicUsize::new(0));
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_addr = upstream_listener.local_addr().unwrap();
-    let hits_clone = Arc::clone(&upstream_hits);
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = upstream_listener.accept().await {
-            let hits = Arc::clone(&hits_clone);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let _ = socket.read(&mut buf).await;
-                hits.fetch_add(1, Ordering::SeqCst);
-                let body =
-                    r#"{"data":{"proxied":true},"meta":{"requestId":"up","serverTimeMs":1}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Proxied-By: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+    start_wave3_server_with_execution(store, wake_broker, None).await
+}
 
+async fn start_wave3_server_with_execution(
+    store: Arc<Wave3MockStore>,
+    wake_broker: Option<Arc<ConversationWakeBroker>>,
+    execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
+) -> (TestServer, PathBuf, PathBuf) {
+    start_wave3_server_parts(store, wake_broker, execution, None).await
+}
+
+async fn start_wave3_server_with_wechat(
+    store: Arc<Wave3MockStore>,
+    network: Arc<dyn tofu_front_host::routes::channels::wechat::WeChatNetwork>,
+) -> (TestServer, PathBuf, PathBuf) {
+    start_wave3_server_parts(store, None, None, Some(network)).await
+}
+
+async fn start_wave3_server_parts(
+    store: Arc<Wave3MockStore>,
+    wake_broker: Option<Arc<ConversationWakeBroker>>,
+    execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
+    wechat: Option<Arc<dyn tofu_front_host::routes::channels::wechat::WeChatNetwork>>,
+) -> (TestServer, PathBuf, PathBuf) {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let base_dir = std::env::temp_dir().join(format!("tofu-wave3-test-{}-{n}", std::process::id()));
@@ -1123,16 +1202,20 @@ async fn start_wave3_server(
         routes = routes.with_wake_broker(broker);
     }
 
+    if let Some(execution) = execution {
+        routes = routes.with_task_execution(execution);
+    }
+
+    if let Some(network) = wechat {
+        routes = routes.with_wechat_login_network(network);
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let host = FrontHost::new(Config {
         listen: addr,
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(auth_gate)
@@ -1146,7 +1229,6 @@ async fn start_wave3_server(
     (
         TestServer {
             addr,
-            upstream_hits,
             shutdown: Some(tx),
             _data_dir: data_dir.clone(),
             _base_dir: base_dir.clone(),
@@ -1222,11 +1304,7 @@ async fn send_req(
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 // ── Test 1: Folders CRUD + Revision CAS + Owner Isolation + Project Fallthrough
 
@@ -1335,9 +1413,8 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
     )
     .await;
     assert_eq!(del.status, 200);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Project-root create dynamically falls through to Python.
+    // Project-root create is native (201 Created) and persists on read-back with owner isolation.
     let fall = send_req(
         server.addr,
         "POST",
@@ -1346,12 +1423,37 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
         br#"{"name":"Repo","projectPath":"/tmp/my-repo"}"#,
     )
     .await;
-    assert_eq!(fall.status, 200);
     assert_eq!(
-        fall.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
+        fall.status,
+        201,
+        "POST project folder: {}",
+        String::from_utf8_lossy(&fall.body)
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fall.headers.get("x-proxied-by"), None);
+    let repo_data = fall.json()["data"].clone();
+    let repo_id = repo_data["id"].as_str().expect("repo folder id").to_owned();
+    assert!(repo_id.starts_with("f_"), "id={repo_id}");
+    assert_eq!(repo_data["name"], "Repo");
+    assert_eq!(repo_data["projectPath"], "/tmp/my-repo");
+    assert_eq!(repo_data["projectPaths"], json!(["/tmp/my-repo"]));
+    assert_eq!(repo_data["revision"], 1);
+
+    let list_after = send_req(server.addr, "GET", "/api/v4/folders", auth1, b"").await;
+    assert_eq!(list_after.status, 200);
+    let persisted = list_after.json()["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == repo_id)
+        .cloned()
+        .expect("newly created project folder must persist on GET");
+    assert_eq!(persisted["name"], "Repo");
+    assert_eq!(persisted["projectPath"], "/tmp/my-repo");
+    assert_eq!(persisted["projectPaths"], json!(["/tmp/my-repo"]));
+
+    let list_owner2 = send_req(server.addr, "GET", "/api/v4/folders", auth2, b"").await;
+    assert_eq!(list_owner2.status, 200);
+    assert_eq!(list_owner2.json()["data"]["items"], json!([]));
 }
 
 // ── Test 2: Conversations CRUD, Preview, Activity, Compactions, Queue, Wake
@@ -1592,7 +1694,6 @@ async fn conversations_mutations_compactions_queue_and_wake_broker() {
     .await;
     assert_eq!(rest.status, 200);
     assert_eq!(rest.json()["data"]["restored"], true);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Active worker job triggers dynamic fallthrough on DELETE /conversations/c1.
     store
@@ -1609,14 +1710,249 @@ async fn conversations_mutations_compactions_queue_and_wake_broker() {
     )
     .await;
     assert_eq!(del_live.status, 200);
-    assert_eq!(
-        del_live.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(del_live.headers.get("x-proxied-by"), None);
 }
 
 // ── Test 3: Working Facts Mutations/Consumers & Admin User Key Minting
+
+#[tokio::test]
+async fn working_facts_bind_exact_owned_artifact_quotes_and_revalidate_dependents() {
+    let store = Wave3MockStore::new();
+    store.conversations.lock().unwrap().insert(
+        (1, "artifact-facts".into()),
+        json!({"metadata":{"id":"artifact-facts"}}),
+    );
+    let artifact_id = "working-facts-artifact";
+    let content = "The original artifact contains an exact source quote.";
+    let version = sha256_hex(content.as_bytes());
+    let publish = |conversation: &str, content: &str| {
+        store.artifacts.lock().unwrap().insert(
+            artifact_id.to_owned(),
+            json!({
+                "id":artifact_id,"user_id":1,"conv_id":conversation,
+                "content":content,"content_sha256":sha256_hex(content.as_bytes()),
+            }),
+        );
+    };
+    publish("different-conversation", content);
+    let (server, _data_dir, _) = start_wave3_server(Arc::clone(&store), None).await;
+    let endpoint = "/api/v4/conversations/artifact-facts/working-facts";
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_owner1"),
+        ("Content-Type", "application/json"),
+    ];
+    let request = |quote: &str| {
+        serde_json::to_vec(&json!({
+            "action":"record","revision":0,"kind":"observation","text":quote,
+            "sources":[{"kind":"artifact","id":artifact_id,"version":version,"quote":quote}]
+        }))
+        .unwrap()
+    };
+    let quote = "exact source quote";
+    let out_of_scope = send_req(server.addr, "POST", endpoint, auth, &request(quote)).await;
+    assert_eq!(out_of_scope.status, 409);
+
+    publish("artifact-facts", content);
+    let forged = send_req(
+        server.addr,
+        "POST",
+        endpoint,
+        auth,
+        &request("forged quote"),
+    )
+    .await;
+    assert_eq!(forged.status, 400);
+    let accepted = send_req(server.addr, "POST", endpoint, auth, &request(quote)).await;
+    assert_eq!(accepted.status, 200);
+    let accepted = accepted.json();
+    let fact = &accepted["data"]["facts"][0];
+    assert_eq!(fact["status"], "observed");
+    assert_eq!(fact["text"], quote);
+    assert_eq!(fact["sourceStates"], json!(["observed"]));
+    let fact_id = fact["id"].as_str().unwrap();
+    let dependent = serde_json::to_vec(&json!({
+        "action":"record","revision":1,"kind":"observation","text":quote,
+        "sources":[{"kind":"fact","id":fact_id,"version":fact["revision"]}],
+    }))
+    .unwrap();
+    assert_eq!(
+        send_req(server.addr, "POST", endpoint, auth, &dependent)
+            .await
+            .status,
+        200
+    );
+
+    publish(
+        "artifact-facts",
+        "A new artifact version supersedes the quote.",
+    );
+    let current = send_req(server.addr, "GET", endpoint, auth, b"").await;
+    assert_eq!(current.status, 200);
+    let current = current.json();
+    let facts = current["data"]["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 2);
+    assert!(facts.iter().all(|fact| fact["status"] == "stale"));
+    let artifact_fact = facts.iter().find(|fact| fact["id"] == fact_id).unwrap();
+    assert_eq!(artifact_fact["reasons"], json!(["source_version_changed"]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn working_facts_revalidate_sealed_files_and_keep_historical_tool_quotes() {
+    use std::os::unix::fs::MetadataExt;
+    use tofu_memory::working_facts::canonical_digest;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("input.txt");
+    let original = "original quoted input";
+    std::fs::write(&file, original).unwrap();
+    let root_meta = std::fs::metadata(&root).unwrap();
+    let file_source = json!({
+        "kind":"file","id":"file-source","path":file,
+        "version":sha256_hex(original.as_bytes()),"quote":original,
+    });
+    let tool_source = json!({
+        "kind":"tool_result","id":"tool-source","version":"a".repeat(64),
+        "toolName":"read_document","toolCallId":"original-call","observedAt":1000,
+        "sourceCoverage":"partial","temporality":"historical_execution","quote":"historical result",
+    });
+    let fact = |id, source: &Value| {
+        json!({
+            "id":id,"revision":1,"text":source["quote"],"kind":"observation",
+            "sources":[source],"active":true,"actor":"agent","subject":"former-task",
+            "producerTaskId":"former-task","note":"","createdAt":1000,"updatedAt":1000,
+        })
+    };
+    let store = Wave3MockStore::new();
+    store.conversations.lock().unwrap().insert(
+        (1, "sealed-facts".to_owned()),
+        json!({"metadata":{"id":"sealed-facts"}}),
+    );
+    let key = sha256_hex(br#"[1,null,"sealed-facts"]"#);
+    store.seed_record("working_facts_v1", &key, json!({
+        "owner":1,"tenant":null,"conversationId":"sealed-facts",
+        "facts":{"file_fact":fact("file_fact", &file_source),"tool_fact":fact("tool_fact", &tool_source)},
+        "_fileSources":{(canonical_digest(&file_source)):{
+            "root":root,"rootIdentity":[root_meta.dev(),root_meta.ino()],
+            "path":file,"taskId":"former-task","callId":"historical-file-read",
+        }},
+        "_toolSources":{(canonical_digest(&tool_source)):{"taskId":"former-task","resultId":"retired-result"}},
+    }), 1);
+    let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
+    let endpoint = "/api/v4/conversations/sealed-facts/working-facts";
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_owner1"),
+        ("Content-Type", "application/json"),
+    ];
+    let read = || send_req(server.addr, "GET", endpoint, auth, b"");
+    let first = read().await.json();
+    let find_fact = |view: &Value, id| {
+        view["data"]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|fact| fact["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find_fact(&first, "file_fact")["status"], "observed");
+    assert_eq!(
+        find_fact(&first, "tool_fact")["reasons"],
+        json!(["historical_tool_observation"])
+    );
+
+    let record = |source: &Value| {
+        serde_json::to_vec(&json!({
+        "action":"record","revision":1,"kind":"observation","text":source["quote"],"sources":[source],
+    })).unwrap()
+    };
+    let mut forged = file_source.clone();
+    forged["quote"] = json!("quoted input");
+    assert_eq!(
+        send_req(server.addr, "POST", endpoint, auth, &record(&forged))
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        send_req(server.addr, "POST", endpoint, auth, &record(&tool_source))
+            .await
+            .status,
+        200
+    );
+
+    std::fs::write(&file, "updated input").unwrap();
+    let changed = read().await.json();
+    assert_eq!(
+        find_fact(&changed, "file_fact")["reasons"],
+        json!(["source_version_changed"])
+    );
+    assert_eq!(find_fact(&changed, "file_fact")["status"], "stale");
+    assert_eq!(find_fact(&changed, "tool_fact")["status"], "observed");
+    std::fs::rename(&root, root.with_file_name("old-project")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(&file, original).unwrap();
+    assert_eq!(
+        find_fact(&read().await.json(), "file_fact")["status"],
+        "unavailable"
+    );
+}
+
+#[tokio::test]
+async fn working_facts_read_back_an_ambiguous_write_without_resubmitting() {
+    let store = Wave3MockStore::new();
+    store.conversations.lock().unwrap().insert(
+        (1, "ack-facts".to_owned()),
+        json!({"metadata":{"id":"ack-facts"}}),
+    );
+    let key = sha256_hex(br#"[1,null,"ack-facts"]"#);
+    store.seed_record(
+        "working_facts_v1",
+        &key,
+        json!({
+            "owner":1,"tenant":null,"conversationId":"ack-facts",
+            "facts":{"wf_original":{
+                "id":"wf_original","revision":1,"active":true,"kind":"owner_assertion",
+                "text":"Retained original","sources":[],"actor":"owner","subject":"k_owner1",
+                "createdAt":1000,"updatedAt":1000,"note":"Original note",
+            }},
+        }),
+        1,
+    );
+    let (server, _, _) = start_wave3_server(store.clone(), None).await;
+    let endpoint = "/api/v4/conversations/ack-facts/working-facts";
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_owner1"),
+        ("Content-Type", "application/json"),
+    ];
+    let request = br#"{"action":"correct","id":"wf_original","revision":1,"text":"Retained correction","note":"Corrected evidence"}"#;
+    *store.working_fact_write_fault.lock().unwrap() = Some(WorkingFactWriteFault::BeforeCommit);
+    let absent = send_req(server.addr, "POST", endpoint, auth, request).await;
+    assert_eq!(absent.status, 503);
+    let read = send_req(server.addr, "GET", endpoint, auth, b"").await;
+    assert_eq!(read.json()["data"]["revision"], 1);
+    assert_eq!(read.json()["data"]["facts"][0]["text"], "Retained original");
+
+    *store.working_fact_write_fault.lock().unwrap() = Some(WorkingFactWriteFault::AfterCommit);
+    let recovered = send_req(server.addr, "POST", endpoint, auth, request).await;
+    assert_eq!(recovered.status, 200);
+    assert_eq!(recovered.json()["data"]["revision"], 2);
+    assert_eq!(
+        recovered.json()["data"]["facts"][0]["text"],
+        "Retained correction"
+    );
+    assert_eq!(
+        send_req(server.addr, "POST", endpoint, auth, request)
+            .await
+            .status,
+        409
+    );
+    let read = send_req(server.addr, "GET", endpoint, auth, b"").await;
+    assert_eq!(read.json()["data"]["revision"], 2);
+    assert_eq!(read.json()["data"]["facts"][0]["revision"], 2);
+}
 
 #[tokio::test]
 async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
@@ -1797,9 +2133,8 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
         minted.json()["data"]["key"]["scopes"],
         json!(["conversations"])
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // External file source in working-facts falls through to Python.
+    // A raw path supplies no file witness.
     let ext = send_req(
         server.addr,
         "POST",
@@ -1822,11 +2157,8 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
         .as_slice(),
     )
     .await;
-    assert_eq!(ext.status, 200);
-    assert_eq!(
-        ext.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(ext.status, 409);
+    assert_eq!(ext.headers.get("x-proxied-by"), None);
 }
 
 // ── Test 4: Channels Reads & Thread Configuration Writes
@@ -1954,15 +2286,241 @@ async fn channels_accounts_threads_outbox_audit_and_wechat_qr_fallthrough() {
     .await;
     assert_eq!(audit.status, 200);
     assert_eq!(audit.json()["data"]["items"][0]["id"], "ob123456abcdef");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // WeChat with `login.state == "waiting"` falls through to Python for QR PNG.
+    // A waiting WeChat login renders its QR payload natively as a PNG data URI.
     let wechat = send_req(server.addr, "GET", "/api/v4/channels/wechat", auth1, b"").await;
     assert_eq!(wechat.status, 200);
-    assert_eq!(
-        wechat.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
+    assert_eq!(wechat.headers.get("x-proxied-by"), None);
+    assert!(wechat.json()["data"]["login"]["qrDataUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+}
+
+struct FakeWeChatNetwork {
+    qr_error: bool,
+    statuses: Mutex<VecDeque<Value>>,
+}
+
+impl FakeWeChatNetwork {
+    fn new(qr_error: bool, statuses: Vec<Value>) -> Arc<Self> {
+        Arc::new(Self {
+            qr_error,
+            statuses: Mutex::new(statuses.into()),
+        })
+    }
+}
+
+impl WeChatNetwork for FakeWeChatNetwork {
+    fn request<'a>(
+        &'a self,
+        _method: &'a str,
+        url: &'a str,
+        _headers: &'a [(String, String)],
+        _body: Option<&'a [u8]>,
+        _timeout_secs: u64,
+    ) -> WeChatReplyFuture<'a> {
+        let qr_error = self.qr_error;
+        let statuses = &self.statuses;
+        let is_qr = url.contains("get_bot_qrcode");
+        Box::pin(async move {
+            if is_qr {
+                if qr_error {
+                    return Err("network".to_owned());
+                }
+                let body = serde_json::to_vec(&json!({
+                    "qrcode": "qr-fixture",
+                    "qrcode_img_content": "https://wechat.example/qr/fixture",
+                }))
+                .unwrap();
+                return Ok(WeChatReply { status: 200, body });
+            }
+            let next = statuses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| json!({"status": "wait"}));
+            Ok(WeChatReply {
+                status: 200,
+                body: serde_json::to_vec(&next).unwrap(),
+            })
+        })
+    }
+}
+
+async fn read_wechat_account(server: &TestServer, auth: &[(&str, &str)]) -> Value {
+    send_req(server.addr, "GET", "/api/v4/channels/wechat", auth, b"")
+        .await
+        .json()["data"]
+        .clone()
+}
+
+#[tokio::test]
+async fn wechat_qr_login_starts_and_confirms_natively() {
+    let store = Wave3MockStore::new();
+    let network = FakeWeChatNetwork::new(
+        false,
+        vec![
+            json!({"status": "scaned"}),
+            json!({
+                "status": "confirmed",
+                "bot_token": "fixture-token",
+                "ilink_bot_id": "fixture-bot",
+                "ilink_user_id": "fixture-user",
+                "baseurl": "https://ilinkai.weixin.qq.com",
+            }),
+        ],
     );
+    let (server, data_dir, _) = start_wave3_server_with_wechat(Arc::clone(&store), network).await;
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let put = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/channels/wechat",
+        auth,
+        br#"{"login":true}"#,
+    )
+    .await;
+    assert_eq!(put.status, 200);
+    let login = &put.json()["data"]["login"];
+    assert_eq!(login["state"], "waiting");
+    assert!(login["qrDataUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let account = loop {
+        let notified = store.record_put_notify.notified();
+        let account = read_wechat_account(&server, auth).await;
+        if account["login"].is_null() && account["status"]["state"] == "connected" {
+            break account;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("login did not settle: {account}"));
+    };
+    assert_eq!(account["identity"]["uid"], "fixture-user");
+    assert_eq!(account["appId"], "fixture-bot");
+    assert!(account["commandChat"]
+        .as_str()
+        .unwrap()
+        .starts_with("wechat:uid:"));
+    assert_eq!(account["status"]["state"], "connected");
+    let vault =
+        std::fs::read_to_string(data_dir.join("config").join("credentials_vault.json")).unwrap();
+    assert!(vault.contains("channel.u1.wechat.token."));
+}
+
+#[tokio::test]
+async fn wechat_qr_refresh_failure_preserves_the_previous_login() {
+    let store = Wave3MockStore::new();
+    store.seed_record(
+        "channels.v1",
+        "u1/account/wechat",
+        json!({
+            "channel": "wechat",
+            "enabled": false,
+            "login": {
+                "state": "waiting",
+                "qrcode": "old-fixture",
+                "content": "https://wechat.example/qr/old",
+                "detail": "",
+                "startedAtMs": 1,
+            },
+        }),
+        1,
+    );
+    let (server, _, _) =
+        start_wave3_server_with_wechat(store, FakeWeChatNetwork::new(true, Vec::new())).await;
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let put = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/channels/wechat",
+        auth,
+        br#"{"login":true}"#,
+    )
+    .await;
+    assert_eq!(put.status, 503);
+    assert_eq!(put.json()["code"], "wechat_unavailable");
+    let account = read_wechat_account(&server, auth).await;
+    assert_eq!(account["login"]["state"], "waiting");
+    assert!(account["login"]["qrDataUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+}
+
+#[tokio::test]
+async fn wechat_qr_expiry_is_reported_as_refreshable() {
+    let store = Wave3MockStore::new();
+    let network = FakeWeChatNetwork::new(false, vec![json!({"status": "expired"})]);
+    let (server, _, _) = start_wave3_server_with_wechat(Arc::clone(&store), network).await;
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let put = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/channels/wechat",
+        auth,
+        br#"{"login":true}"#,
+    )
+    .await;
+    assert_eq!(put.status, 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let account = loop {
+        let notified = store.record_put_notify.notified();
+        let account = read_wechat_account(&server, auth).await;
+        if account["login"]["state"] == "expired" {
+            break account;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("expiry was not observed: {account}"));
+    };
+    assert_eq!(account["status"]["state"], "needs_login");
+    assert_eq!(account["login"]["qrDataUri"], Value::Null);
+}
+
+#[tokio::test]
+async fn bot_disable_requires_a_committed_account() {
+    let store = Wave3MockStore::new();
+    let account = json!({"enabled":true,"appId":"existing","status":{"state":"connected"}});
+    store.seed_record("channels.v1", "u1/account/qq", account.clone(), 1);
+    let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    for (fault, status) in [
+        (BotAccountWriteFault::Conflict, 409),
+        (BotAccountWriteFault::MissingReceipt, 500),
+    ] {
+        *store.bot_account_write_fault.lock().unwrap() = Some(fault);
+        let response = send_req(
+            server.addr,
+            "PUT",
+            "/api/v4/channels/qq",
+            auth,
+            br#"{"enabled":false}"#,
+        )
+        .await;
+        assert_eq!(response.status, status, "{}", response.json());
+        assert_eq!(
+            store.get_record("channels.v1", "u1/account/qq"),
+            Some((account.clone(), 1))
+        );
+    }
 }
 
 // ── Test 5: Automations (All 9 Read Endpoints + Scope Enforcement)
@@ -2196,13 +2754,12 @@ async fn automations_all_nine_read_endpoints_and_scope_enforcement() {
     .await;
     assert_eq!(pres.status, 200);
     assert_eq!(pres.json()["data"]["items"][0]["output"]["text"], "12:00");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
-// ── Test 6: Orchestrations (Strong ETag, If-Match, Raw Error Envelopes, Fallthrough)
+// ── Test 6: Orchestrations (Strong ETag, If-Match, Raw Error Envelopes, Paused Runs)
 
 #[tokio::test]
-async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
+async fn orchestrations_defs_tasks_strong_etag_if_match_and_paused_reads() {
     let store = Wave3MockStore::new();
     store.orch_defs.lock().unwrap().insert(
         (1, String::new(), "orch1".to_owned()),
@@ -2376,9 +2933,8 @@ async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
     .await;
     assert_eq!(del_done.status, 200);
     assert_eq!(del_done.json()["data"]["mutation"]["reason"], "accepted");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Paused run dynamically falls through to Python (`expire_wait`).
+    // A paused run with no expiry evidence remains paused in native detail.
     let paused = send_req(
         server.addr,
         "GET",
@@ -2388,10 +2944,10 @@ async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
     )
     .await;
     assert_eq!(paused.status, 200);
-    assert_eq!(
-        paused.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    let paused_run = paused.json()["data"]["run"].clone();
+    assert_eq!(paused_run["id"], "run_paused");
+    assert_eq!(paused_run["status"], "paused");
+    assert_eq!(paused_run["terminal"], false);
 }
 
 // ── Test 7: Router State, Instructions CRUD, Watchdog, Portfolio, Delegation
@@ -2570,9 +3126,8 @@ async fn router_reads_instruction_mutations_portfolio_and_delegation() {
     )
     .await;
     assert_eq!(del_hist.status, 200);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Restarting action with acceptedAt falls through to Python `boot_identity`.
+    // A restarting action is settled by this process generation's boot identity.
     std::fs::write(
         data_dir.join("lifecycle_approvals.json"),
         r#"{"records":[],"delegatedActions":[{"id":"da1","owner":1,"status":"restarting","acceptedAt":1700000000.0}]}"#,
@@ -2587,9 +3142,10 @@ async fn router_reads_instruction_mutations_portfolio_and_delegation() {
     )
     .await;
     assert_eq!(restart_fall.status, 200);
+    assert_eq!(restart_fall.headers.get("x-proxied-by"), None);
     assert_eq!(
-        restart_fall.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
+        restart_fall.json()["data"]["actions"][0]["status"],
+        "completed"
     );
 }
 
@@ -2644,13 +3200,11 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
     // Artifacts read, versions, pin, delete + owner 2 isolation.
     let alist = send_req(server.addr, "GET", "/api/v4/artifacts?conv=c1", auth1, b"").await;
     assert_eq!(alist.status, 200);
-    // art_rf is in c1 so ?conv=c1 falls through because response_file is present;
-    // test direct get/pin/delete on art1 first!
-    assert_eq!(
-        alist.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
-    let hits_before = server.upstream_hits.load(Ordering::SeqCst);
+    // A response_file row is intentionally not projected into the public list;
+    // the inline artifact is served natively without the retired Python host.
+    assert_eq!(alist.headers.get("x-proxied-by"), None);
+    assert_eq!(alist.json()["data"]["count"], 1);
+    assert_eq!(alist.json()["data"]["artifacts"][0]["id"], "art1");
 
     let aget = send_req(server.addr, "GET", "/api/v4/artifacts/art1", auth1, b"").await;
     assert_eq!(aget.status, 200);
@@ -2824,9 +3378,8 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
     )
     .await;
     assert_eq!(pn_del.status, 200);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), hits_before);
 
-    // Small <2048-byte PDF stub triggers dynamic fallthrough on library GET.
+    // A small <2048-byte PDF stub is classified as a ghost natively.
     let _ = send_req(
         server.addr,
         "PUT",
@@ -2843,17 +3396,14 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
         b"",
     )
     .await;
-    assert_eq!(stub_get.status, 200);
-    assert_eq!(
-        stub_get.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(stub_get.status, 404);
+    assert_eq!(stub_get.headers.get("x-proxied-by"), None);
 }
 
 // ── Test 9: MyDay Full CRUD + Linked Goal Fallthrough
 
 #[tokio::test]
-async fn myday_goals_full_crud_and_linked_fallthrough() {
+async fn myday_goals_full_crud_and_unavailable_linked_evidence() {
     let store = Wave3MockStore::new();
     let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
     let auth1 = &[
@@ -2966,9 +3516,8 @@ async fn myday_goals_full_crud_and_linked_fallthrough() {
     let list = send_req(server.addr, "GET", "/api/v4/myday/goals", auth1, b"").await;
     assert_eq!(list.status, 200);
     assert_eq!(list.json()["data"]["goals"].as_array().unwrap().len(), 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Linked goal falls through on GET, then DELETE /link unlinks natively!
+    // A legacy incomplete link keeps the goal visible without claiming evidence.
     let (mut linked_goal, ver2) = store
         .get_record("myday.goal.v1", &format!("1:{gid}"))
         .unwrap();
@@ -2976,10 +3525,12 @@ async fn myday_goals_full_crud_and_linked_fallthrough() {
     store.seed_record("myday.goal.v1", &format!("1:{gid}"), linked_goal, ver2);
 
     let list_linked = send_req(server.addr, "GET", "/api/v4/myday/goals", auth1, b"").await;
-    assert_eq!(
-        list_linked.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(list_linked.status, 200);
+    assert_eq!(list_linked.headers.get("x-proxied-by"), None);
+    let linked = &list_linked.json()["data"]["goals"][0];
+    assert_eq!(linked["id"], gid);
+    assert_eq!(linked["request"]["available"], false);
+    assert!(linked["progress"]["percent"].is_null());
 
     let unlinked = send_req(
         server.addr,
@@ -2993,30 +3544,11 @@ async fn myday_goals_full_crud_and_linked_fallthrough() {
     assert!(unlinked.json()["data"]["goal"]["link"].is_null());
 }
 
-// ── Test 10: Optimizer & Daily Report (ASCII-Escaped ETag + Fallthrough)
+// ── Test 10: Daily Report (ASCII-Escaped ETag + Fallthrough)
 
 #[tokio::test]
-async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
+async fn daily_report_reads_ascii_etag_and_fallthrough() {
     let store = Wave3MockStore::new();
-    store.optimizer_proposals.lock().unwrap().insert(
-        (1, "prop_1".to_owned()),
-        json!({
-            "id": "prop_1",
-            "title": "Tune cache",
-            "status": "pending_review",
-            "action_args": "{\"size\":128}",
-            "evidence": "[{\"metric\":\"latency\"}]",
-        }),
-    );
-    store.optimizer_actions.lock().unwrap().insert(
-        (1, "prop_1".to_owned()),
-        json!({
-            "id": "act_1",
-            "proposal_id": "prop_1",
-            "pre_metric": "{\"p95\":42}",
-            "outcome_metric": "{\"p95\":20}",
-        }),
-    );
     store.activity_counts.lock().unwrap().insert(1, vec![7]);
 
     let (server, data_dir, _) = start_wave3_server(store, None).await;
@@ -3034,32 +3566,6 @@ async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
     .unwrap();
 
     let auth1 = &[("Authorization", "Bearer tofu_live_owner1")];
-
-    // Optimizer list & detail decode JSON columns.
-    let plist = send_req(
-        server.addr,
-        "GET",
-        "/api/v4/optimizer/proposals",
-        auth1,
-        b"",
-    )
-    .await;
-    assert_eq!(plist.status, 200);
-    assert_eq!(
-        plist.json()["data"]["proposals"][0]["action_args"]["size"],
-        128
-    );
-
-    let pget = send_req(
-        server.addr,
-        "GET",
-        "/api/v4/optimizer/proposals/prop_1",
-        auth1,
-        b"",
-    )
-    .await;
-    assert_eq!(pget.status, 200);
-    assert_eq!(pget.json()["data"]["action_log"]["pre_metric"]["p95"], 42);
 
     // Daily report conv-count.
     let cc = send_req(
@@ -3110,7 +3616,6 @@ async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
     )
     .await;
     assert_eq!(dr_404.status, 404);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Missing report with inherited yesterday todos -> falls through to Python.
     std::fs::write(
@@ -3127,8 +3632,245 @@ async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
     )
     .await;
     assert_eq!(dr_fall.status, 200);
-    assert_eq!(
-        dr_fall.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
+    assert_eq!(dr_fall.json()["data"]["_inherited"], true);
+    assert!(dr_fall.json()["data"]["quote"]
+        .as_str()
+        .is_some_and(|q| !q.is_empty()));
+}
+
+#[tokio::test]
+async fn channel_approval_authenticates_owner_and_queues_once_without_proxying() {
+    use tofu_front_host::routes::execution::{TaskExecutionFailure, TaskExecutionPort};
+    #[derive(Default)]
+    struct RecordingWake(AtomicUsize);
+    impl TaskExecutionPort for RecordingWake {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+            panic!("approval should not start a task")
+        }
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+            panic!("approval should not stop a task")
+        }
+        fn wake_channel_outbox(&self, owner: i64) -> bool {
+            assert_eq!(owner, 1);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+    }
+    let wake = Arc::new(RecordingWake::default());
+
+    let store = Wave3MockStore::new();
+    let ns = "channels.v1";
+    let thread = "u1/thread/github:org/repo#1";
+    let item = "u1/outbox/ob123";
+    let old = "u1/outbox-active/github:org/repo#1/00000000000000000000-ob123";
+    let new = "u1/outbox-active/github:org/repo#1/00000000000000000009-ob123";
+    store.seed_record(
+        ns,
+        thread,
+        json!({"key":"github:org/repo#1","outboxSeq":8}),
+        4,
     );
+    store.seed_record(
+        ns,
+        item,
+        json!({
+            "id":"ob123","thread":"github:org/repo#1","state":"draft","queueSeq":0,
+            "text":"Test draft",
+        }),
+        5,
+    );
+    store.seed_record(ns, old, json!({"itemId":"ob123"}), 1);
+    let (server, _, _) =
+        start_wave3_server_with_execution(store.clone(), None, Some(wake.clone())).await;
+    let path = "/api/v4/channels/outbox/ob123/approve";
+    store.seed_record(ns, new, json!({"itemId":"ob123"}), 1);
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        send_req(
+            server.addr,
+            "POST",
+            path,
+            &[("Authorization", "Bearer tofu_live_owner1")],
+            b"",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked.status, 409);
+    assert_eq!(store.get_record(ns, item).unwrap().0["state"], "draft");
+    assert_eq!(store.get_record(ns, thread).unwrap().0["outboxSeq"], 8);
+    store
+        .records
+        .lock()
+        .unwrap()
+        .remove(&(ns.to_owned(), new.to_owned()));
+    for (token, code) in [
+        ("Bearer tofu_live_noscope", 403),
+        ("Bearer tofu_live_owner2", 404),
+        ("Bearer tofu_live_owner1", 200),
+        ("Bearer tofu_live_owner1", 200),
+    ] {
+        let response = send_req(server.addr, "POST", path, &[("Authorization", token)], b"").await;
+        assert_eq!(response.status, code, "{}", response.json());
+        if code == 200 {
+            assert_eq!(response.json()["data"]["state"], "queued");
+            assert_eq!(response.json()["data"]["decision"]["by"], "owner_settings");
+        }
+    }
+    assert_eq!(store.get_record(ns, item).unwrap().1, 6);
+    assert_eq!(
+        store.get_record(ns, thread).unwrap(),
+        (json!({"key":"github:org/repo#1","outboxSeq":9}), 5)
+    );
+    assert_eq!(store.get_record(ns, new).unwrap().0["itemId"], "ob123");
+    assert!(store.get_record(ns, old).is_none());
+    assert_eq!(wake.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn github_settings_verifies_before_rotation_and_preserves_active_token_on_conflict() {
+    use sha2::{Digest, Sha256};
+    use tofu_front_host::routes::execution::{TaskExecutionFailure, TaskExecutionPort};
+
+    struct Probe {
+        requests: AtomicUsize,
+        store: Arc<Wave3MockStore>,
+    }
+
+    impl TaskExecutionPort for Probe {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+            panic!("account update should not start a task")
+        }
+
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+            panic!("account update should not abort a task")
+        }
+
+        fn prepare_github_account(
+            &self,
+            owner: i64,
+            token: &str,
+            plan: &Value,
+        ) -> Result<Value, TaskExecutionFailure> {
+            assert_eq!(owner, 1);
+            assert_eq!(plan["api_base"], "https://api.github.com");
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if token == "fixture-refused-token" {
+                return Ok(json!({"error":"auth_failed"}));
+            }
+            if token == "fixture-stale-token" {
+                let (mut account, version) = self
+                    .store
+                    .get_record("channels.v1", "u1/account/github")
+                    .unwrap();
+                account["winner"] = json!("concurrent update");
+                self.store
+                    .seed_record("channels.v1", "u1/account/github", account, version + 1);
+            }
+            let mut account = plan["current"].clone();
+            if let Some(enabled) = plan["update"]["enabled"].as_bool() {
+                account["enabled"] = json!(enabled);
+            }
+            account["identity"] = json!({"uid":"19","mis":"local-owner"});
+            account["credential"] = plan["credential"].clone();
+            account["credential"]["verifiedFingerprint"] =
+                json!(format!("{:x}", Sha256::digest(token)));
+            Ok(json!({"account":account}))
+        }
+    }
+
+    let store = Wave3MockStore::new();
+    let execution = Arc::new(Probe {
+        requests: AtomicUsize::new(0),
+        store: store.clone(),
+    });
+    let (server, data, _) =
+        start_wave3_server_with_execution(store.clone(), None, Some(execution.clone())).await;
+    let path = "/api/v4/channels/github";
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let rejected = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"enabled":true,"token":"fixture-refused-token"}"#,
+    )
+    .await;
+    assert_eq!(rejected.status, 400);
+    assert!(store
+        .get_record("channels.v1", "u1/account/github")
+        .is_none());
+    let vault_path = data.join("config/credentials_vault.json");
+    assert!(!vault_path.exists());
+
+    let enabled = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"enabled":true,"token":"fixture-original-token"}"#,
+    )
+    .await;
+    assert_eq!(enabled.status, 200);
+    let public = enabled.json();
+    assert_eq!(public["data"]["enabled"], true);
+    assert_eq!(public["data"]["identity"]["uid"], "19");
+    assert!(public["data"]["credential"]
+        .get("verifiedFingerprint")
+        .is_none());
+    let name = public["data"]["credential"]["name"].as_str().unwrap();
+    assert!(name.starts_with("channel.u1.github.token."));
+    let vault = |path: &std::path::Path| {
+        serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap()
+    };
+
+    let conflicts = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"token":"fixture-stale-token"}"#,
+    )
+    .await;
+    assert_eq!(conflicts.status, 409);
+    let active = store
+        .get_record("channels.v1", "u1/account/github")
+        .unwrap()
+        .0;
+    assert_eq!(active["winner"], "concurrent update");
+    assert_eq!(active["credential"]["name"], name);
+    assert_eq!(vault(&vault_path)["entries"].as_object().unwrap().len(), 1);
+    assert!(vault(&vault_path)["entries"][name].is_object());
+
+    let rotated = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"token":"fixture-rotated-token"}"#,
+    )
+    .await;
+    assert_eq!(rotated.status, 200);
+    let rotated = rotated.json();
+    let new_name = rotated["data"]["credential"]["name"].as_str().unwrap();
+    assert_ne!(new_name, name);
+    assert!(vault(&vault_path)["entries"][name].is_null());
+    assert!(vault(&vault_path)["entries"][new_name].is_object());
+
+    let disabled = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"enabled":false,"apiBaseUrl":"https://127.0.0.1:4443"}"#,
+    )
+    .await;
+    assert_eq!(disabled.status, 200);
+    assert!(disabled.json()["data"]["credential"].is_null());
+    assert!(disabled.json()["data"]["identity"].is_null());
+    assert!(vault(&vault_path)["entries"][new_name].is_null());
+    assert_eq!(execution.requests.load(Ordering::SeqCst), 4);
 }

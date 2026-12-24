@@ -61,7 +61,12 @@ build speculative tenant administration; preserve the seams below.
 The repository already provides the main seams:
 
 - auth middleware and explicit `AuthContext`;
-- a process-isolated storage sidecar with SQLite/PostgreSQL adapters;
+- a process-isolated storage sidecar with SQLite/PostgreSQL adapters, declarative
+  `StorageCapabilities`, and PostgreSQL `LISTEN/NOTIFY` cross-replica wake fanout;
+- multi-owner background supervision loops (`Composition` timer schedule,
+  knowledge enrichment, resource egress, and project dispatch sweeps) that
+  enumerate active owners from `tenant.user.list` with strict per-owner
+  isolation while keeping a zero-overhead single-owner fast path;
 - semantic storage clients and repository protocols;
 - owner columns on conversation, turn, attempt, task, project, and billing
   domains;
@@ -90,8 +95,7 @@ If an answer is “the only process/user knows”, the design is incomplete.
 
 ## Verification owners
 
-- Storage boundaries: `tests/storage_authority_sql/test_storage_process_boundary.py`,
-  `tests/meta/test_database_access_boundary.py`, and storage certification tests.
+- Storage boundaries: the owning crate's test suite, and storage certification tests.
 - Request identity: auth, owner-isolation, bridge, upload, task, and push tests.
 - Replica safety: runtime guard, lease, committed-event, and push-bus tests.
 - Conversation isolation: [CONVERSATION_SYNC_V3.md](contracts/CONVERSATION_SYNC_V3.md)

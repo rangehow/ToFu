@@ -5,8 +5,8 @@
 #![forbid(unsafe_code)]
 
 pub mod common;
+pub mod generation;
 pub mod motion;
-pub mod rpc;
 pub mod slides;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,7 +1,7 @@
 /** Sidebar activity over canonical Turns and explicit shell display metadata.
  * All modes use this selector. It owns no transport, cache or settlement state. */
 import type { TurnRecord } from '../../api/conversation-sync.generated';
-import { presentConversationRateLimit } from './live-phase';
+import { presentCompactLiveActivity, presentConversationRateLimit } from './live-phase';
 import { goalRunAffiliations, goalRunConcluded } from './goal-run-affiliation';
 
 const FINISH_NORMAL = new Set(['stop', 'end_turn', 'stop_sequence', 'tool_use', 'tool_calls']);
@@ -61,6 +61,7 @@ export function presentConversationActivity(input: ConversationActivityInput) {
   return {
     streaming, awaitingHuman, waiting, errored, incomplete,
     rateLimited: Boolean(streaming && presentConversationRateLimit(input.livePhase)),
+    liveActivity: streaming ? presentCompactLiveActivity(input.livePhase) : null,
     unconfirmed: streaming && input.syncHealth !== 'live',
   };
 }

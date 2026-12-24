@@ -52,12 +52,11 @@ async fn server(status: u16) -> (String, Arc<AtomicUsize>) {
     (url, hits)
 }
 
-/// A closed port: the listener is dropped, so connections are refused.
-async fn closed_port() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    url
+fn offline_endpoint() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, url)
 }
 
 fn plan(routes: Value) -> Arc<Plan> {
@@ -71,8 +70,9 @@ fn plan(routes: Value) -> Arc<Plan> {
 async fn a_refused_route_fails_over_in_plan_order_and_both_outcomes_are_reported() {
     let (url, hits) = server(200).await;
     // The proxy route is refused; the direct route reaches the server.
+    let (_proxy, refused) = offline_endpoint();
     let binding = plan(json!([
-        {"route_id": "pool:refused", "proxy_url": closed_port().await},
+        {"route_id": "pool:refused", "proxy_url": refused},
         {"route_id": "direct", "proxy_url": null},
     ]));
     let network = NetworkClient::new(binding.clone(), None);
@@ -107,10 +107,13 @@ async fn an_error_status_is_reported_ok_and_never_replayed() {
 
 #[tokio::test]
 async fn exhausted_routes_are_a_typed_connect_failure() {
-    let target = format!("{}/x", closed_port().await);
+    let (_origin, url) = offline_endpoint();
+    let (_first, a) = offline_endpoint();
+    let (_second, b) = offline_endpoint();
+    let target = format!("{url}/x");
     let binding = plan(json!([
-        {"route_id": "pool:a", "proxy_url": closed_port().await},
-        {"route_id": "pool:b", "proxy_url": closed_port().await},
+        {"route_id": "pool:a", "proxy_url": a},
+        {"route_id": "pool:b", "proxy_url": b},
     ]));
     let network = NetworkClient::new(binding.clone(), None);
     let error = network.send(&target, |c| c.get(&target)).await.unwrap_err();

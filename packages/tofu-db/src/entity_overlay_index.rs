@@ -35,16 +35,15 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) const FIXED_BYTES: usize = std::mem::size_of::<Self>() + ARC_HEADER_BYTES;
+
     pub fn new(
         key: Vec<u8>,
         value: Option<Vec<u8>>,
         sequence: u64,
         resident: &Arc<AtomicUsize>,
     ) -> Arc<Self> {
-        let bytes = std::mem::size_of::<Self>()
-            + ARC_HEADER_BYTES
-            + key.capacity()
-            + value.as_ref().map_or(0, Vec::capacity);
+        let bytes = Self::FIXED_BYTES + key.capacity() + value.as_ref().map_or(0, Vec::capacity);
         resident.fetch_add(bytes, Relaxed);
         Arc::new(Self {
             key,
@@ -77,7 +76,12 @@ struct Node {
 }
 
 impl Node {
-    fn measure(records: &[Arc<Record>], children: &[Arc<Node>], r_cap: usize, c_cap: usize) -> usize {
+    fn measure(
+        records: &[Arc<Record>],
+        children: &[Arc<Node>],
+        r_cap: usize,
+        c_cap: usize,
+    ) -> usize {
         let _ = (records, children);
         std::mem::size_of::<Self>()
             + ARC_HEADER_BYTES
@@ -207,34 +211,34 @@ fn insert_rec<const S: bool>(
     node_arc: &mut Arc<Node>,
     record: Arc<Record>,
     tree_bytes: &mut usize,
-) -> Option<(Arc<Record>, Arc<Node>)> {
+) -> Result<Option<(Arc<Record>, Arc<Node>)>, &'static str> {
     let pos = match node_arc
         .records
         .binary_search_by(|existing| compare::<S>(existing, &record))
     {
-        Ok(_) => panic!("duplicate overlay position"),
+        Ok(_) => return Err("duplicate overlay position"),
         Err(pos) => pos,
     };
     let node = make_mut_tracked(node_arc, tree_bytes);
     if node.is_leaf() {
         node.records.insert(pos, record);
         if node.records.len() > MAX_RECORDS {
-            return Some(split_node(node, tree_bytes));
+            return Ok(Some(split_node(node, tree_bytes)));
         }
         sync_tracked(node, tree_bytes);
-        return None;
+        return Ok(None);
     }
     if let Some((promoted, right_child)) =
-        insert_rec::<S>(&mut node.children[pos], record, tree_bytes)
+        insert_rec::<S>(&mut node.children[pos], record, tree_bytes)?
     {
         node.records.insert(pos, promoted);
         node.children.insert(pos + 1, right_child);
         if node.records.len() > MAX_RECORDS {
-            return Some(split_node(node, tree_bytes));
+            return Ok(Some(split_node(node, tree_bytes)));
         }
         sync_tracked(node, tree_bytes);
     }
-    None
+    Ok(None)
 }
 
 fn fix_child_underflow(parent: &mut Node, idx: usize, tree_bytes: &mut usize) {
@@ -312,10 +316,13 @@ fn remove_rec<const S: bool>(
     node_arc: &mut Arc<Node>,
     record: &Record,
     tree_bytes: &mut usize,
-) {
+) -> Result<(), &'static str> {
     let found = node_arc
         .records
         .binary_search_by(|existing| compare::<S>(existing, record));
+    if node_arc.is_leaf() && found.is_err() {
+        return Err("missing overlay position");
+    }
     let node = make_mut_tracked(node_arc, tree_bytes);
     match found {
         Ok(idx) => {
@@ -329,13 +336,11 @@ fn remove_rec<const S: bool>(
             }
         }
         Err(idx) => {
-            if node.is_leaf() {
-                panic!("missing overlay position");
-            }
-            remove_rec::<S>(&mut node.children[idx], record, tree_bytes);
+            remove_rec::<S>(&mut node.children[idx], record, tree_bytes)?;
             fix_child_underflow(node, idx, tree_bytes);
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -349,7 +354,7 @@ impl<const BY_SEQUENCE: bool> Index<BY_SEQUENCE> {
         self.node_bytes
     }
 
-    pub fn insert(&mut self, record: Arc<Record>) {
+    pub fn try_insert(&mut self, record: Arc<Record>) -> Result<(), &'static str> {
         let Some(root) = self.root.as_mut() else {
             let resident = Arc::clone(&record.resident);
             let mut records = Vec::with_capacity(4);
@@ -357,9 +362,10 @@ impl<const BY_SEQUENCE: bool> Index<BY_SEQUENCE> {
             let leaf = Node::new_leaf(records, &resident);
             self.node_bytes += leaf.bytes;
             self.root = Some(leaf);
-            return;
+            return Ok(());
         };
-        if let Some((median, right)) = insert_rec::<BY_SEQUENCE>(root, record, &mut self.node_bytes)
+        if let Some((median, right)) =
+            insert_rec::<BY_SEQUENCE>(root, record, &mut self.node_bytes)?
         {
             let resident = Arc::clone(&median.resident);
             let left = self.root.take().expect("root exists");
@@ -367,13 +373,18 @@ impl<const BY_SEQUENCE: bool> Index<BY_SEQUENCE> {
             self.node_bytes += new_root.bytes;
             self.root = Some(new_root);
         }
+        Ok(())
     }
 
-    pub fn remove(&mut self, record: &Record) {
+    pub fn insert(&mut self, record: Arc<Record>) {
+        let _ = self.try_insert(record);
+    }
+
+    pub fn try_remove(&mut self, record: &Record) -> Result<(), &'static str> {
         let Some(root) = self.root.as_mut() else {
-            panic!("missing overlay position");
+            return Err("missing overlay position");
         };
-        remove_rec::<BY_SEQUENCE>(root, record, &mut self.node_bytes);
+        remove_rec::<BY_SEQUENCE>(root, record, &mut self.node_bytes)?;
         if root.records.is_empty() {
             let old_root_bytes = root.bytes;
             if root.children.is_empty() {
@@ -384,6 +395,11 @@ impl<const BY_SEQUENCE: bool> Index<BY_SEQUENCE> {
             }
             self.node_bytes -= old_root_bytes;
         }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, record: &Record) {
+        let _ = self.try_remove(record);
     }
 
     /// Last record satisfying a monotonic prefix predicate, in logarithmic work.
@@ -481,6 +497,25 @@ impl<'a> Iterator for Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_insert_and_missing_remove_return_typed_errors_without_panicking() {
+        let resident = Arc::new(AtomicUsize::new(0));
+        let mut index = Index::<false>::default();
+        let record = Record::new(b"k".to_vec(), Some(b"v".to_vec()), 7, &resident);
+        index.try_insert(Arc::clone(&record)).unwrap();
+        assert_eq!(
+            index.try_insert(Arc::clone(&record)),
+            Err("duplicate overlay position")
+        );
+        let missing = Record::new(b"missing".to_vec(), None, 8, &resident);
+        assert_eq!(index.try_remove(&missing), Err("missing overlay position"));
+        let mut empty = Index::<false>::default();
+        assert_eq!(empty.try_remove(&missing), Err("missing overlay position"));
+        // Legacy wrappers stay panic-free on inconsistent overlay state.
+        empty.remove(&missing);
+        index.remove(&missing);
+    }
 
     #[test]
     fn point_lookup_and_snapshot_capture_do_not_walk_the_backlog() {
@@ -637,7 +672,12 @@ mod tests {
         let mut index = Index::<false>::default();
         for n in 0..1_500u64 {
             let key = (n * 7919) % 1_500;
-            index.insert(Record::new(key.to_be_bytes().to_vec(), None, key, &resident));
+            index.insert(Record::new(
+                key.to_be_bytes().to_vec(),
+                None,
+                key,
+                &resident,
+            ));
         }
         for boundary in [0u64, 1, 15, 16, 31, 32, 255, 749, 1499, 1500] {
             let bound = boundary.to_be_bytes();

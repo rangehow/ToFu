@@ -18,6 +18,7 @@ export interface CoordinatorConversationRow {
   projectPath?: string;
   updatedAt?: number;
   createdAt?: number;
+  errorSummary?: string | null;
 }
 
 export function coordinatorConversationIds(rows: readonly CoordinatorConversationRow[]): ReadonlySet<string> {
@@ -36,6 +37,7 @@ export interface CoordinatorConversationGroupPorts {
   activeConversationId(): string;
   isRunning?(conversation: CoordinatorConversationRow): boolean;
   status?(conversation: CoordinatorConversationRow): 'running' | 'done' | 'failed' | 'cancelled' | null;
+  errorSummary?(conversation: CoordinatorConversationRow): string | null;
   readExpanded(coordinatorId: string): boolean | null;
   writeExpanded(coordinatorId: string, expanded: boolean): void;
   /** Bounded DOM: the sidebar list's row-window bound and its prefetch margin. */
@@ -43,6 +45,18 @@ export interface CoordinatorConversationGroupPorts {
   pagePrefetchPx?: number;
   refresh?(): void;
   refreshActive?(): void;
+}
+
+let cachedRelativeTimeLang: string | undefined;
+let cachedRelativeTimeFormat: Intl.RelativeTimeFormat | null = null;
+
+function getRelativeTimeFormat(): Intl.RelativeTimeFormat {
+  const lang = document.documentElement.lang || undefined;
+  if (!cachedRelativeTimeFormat || cachedRelativeTimeLang !== lang) {
+    cachedRelativeTimeLang = lang;
+    cachedRelativeTimeFormat = new Intl.RelativeTimeFormat(lang, { numeric: 'auto' });
+  }
+  return cachedRelativeTimeFormat;
 }
 
 function relativeTime(timestamp: number | undefined): string {
@@ -53,12 +67,21 @@ function relativeTime(timestamp: number | undefined): string {
     : absolute >= 2_592_000_000 ? ['month', 2_592_000_000]
       : absolute >= 86_400_000 ? ['day', 86_400_000]
         : absolute >= 3_600_000 ? ['hour', 3_600_000] : ['minute', 60_000];
-  return new Intl.RelativeTimeFormat(document.documentElement.lang || undefined, { numeric: 'auto' })
-    .format(Math.trunc(difference / divisor), unit);
+  return getRelativeTimeFormat().format(Math.trunc(difference / divisor), unit);
+}
+
+const BASE_RETRY_BACKOFF_MS = 2_000;
+const MAX_RETRY_BACKOFF_MS = 60_000;
+
+function isPermanentReadError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null | undefined)?.status;
+  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
 export function createCoordinatorConversationGroup(ports: CoordinatorConversationGroupPorts) {
   let coordinatorId = '', expanded = false, loaded = false, failed = false, loading = false, disposed = false;
+  let reloadRequested = false;
+  let permanentFailure = false, failureCount = 0, nextRetryAt = 0;
   let membership = '';
   let flight: AbortController | null = null;
   /* A project can start thousands of Workers. Render a bounded page and reconcile
@@ -87,14 +110,32 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   label.textContent = t('projectCoordination.conversations');
   const count = document.createElement('span'); count.className = 'coordinator-conversations-count';
   const live = document.createElement('span'); live.className = 'coordinator-conversations-live';
+  const failedTally = document.createElement('span'); failedTally.className = 'coordinator-conversations-failed';
   // A reply awaiting review is marked only on its own row, visible once the group is expanded.
-  button.append(chevron, label, count, live);
+  button.append(chevron, label, count, live, failedTally);
   const body = document.createElement('div'); body.className = 'coordinator-conversations-body'; body.hidden = true;
   root.append(button, body);
 
-  function members() {
-    return ports.rows().filter(row => row._coordinatorSource === coordinatorId)
-      .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+  /** Running children stay at the top, followed immediately by failed workers
+   * so errors never disappear beneath older idle rows, then remaining rows by recency. */
+  function rankedMembers() {
+    const members = ports.rows().filter(row => row._coordinatorSource === coordinatorId);
+    const running = new Set<string>();
+    const statusById = new Map<string, 'running' | 'done' | 'failed' | 'cancelled' | null>();
+    let failedCount = 0;
+    for (const row of members) {
+      if (ports.isRunning?.(row)) {
+        running.add(row.id);
+      } else {
+        const status = ports.status?.(row) ?? null;
+        statusById.set(row.id, status);
+        if (status === 'failed') failedCount += 1;
+      }
+    }
+    const rankOf = (id: string) => (running.has(id) ? 2 : statusById.get(id) === 'failed' ? 1 : 0);
+    members.sort((a, b) => rankOf(b.id) - rankOf(a.id)
+      || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+    return { rows: members, running: running.size, failedCount, statusById };
   }
   /* The inventory only adds members the local catalog lacks, so only a member
    * joining or leaving invalidates it; edits to known members are already local. */
@@ -128,7 +169,8 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
     }
     const open = () => { ports.open(conversation.id); ports.refreshActive?.(); };
     node.addEventListener('click', event => {
-      if ((event.target as Element).closest('.conv-actions')) return;
+      if (!(event.target instanceof Element)) return;
+      if (event.target.closest('.conv-actions')) return;
       open();
     });
     node.addEventListener('keydown', event => {
@@ -139,16 +181,28 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   }
 
   /** Only the leaves that age or change; equal values are not rewritten. */
-  function updateRow(node: HTMLElement, conversation: CoordinatorConversationRow, activeId: string) {
+  function updateRow(
+    node: HTMLElement,
+    conversation: CoordinatorConversationRow,
+    activeId: string,
+    precomputedStatus?: 'running' | 'done' | 'failed' | 'cancelled' | null,
+  ) {
     const active = conversation.id === activeId;
     if (node.classList.contains('active') !== active) node.classList.toggle('active', active);
     const date = node.querySelector('.conv-date');
     if (!date) return;
     const time = date.querySelector<HTMLElement>('.coordinator-conversations-time');
     if (time) setStableText(time, relativeTime(conversation.updatedAt || conversation.createdAt));
-    const status = ports.status?.(conversation) ?? null;
+    const status = precomputedStatus !== undefined
+      ? precomputedStatus
+      : (ports.status?.(conversation) ?? null);
     let statusLabel = date.querySelector<HTMLElement>('.coordinator-conversations-status');
-    if (!status) { statusLabel?.remove(); return; }
+    let errorLine = node.querySelector<HTMLElement>('.coordinator-conversations-error');
+    if (!status) {
+      statusLabel?.remove();
+      errorLine?.remove();
+      return;
+    }
     if (!statusLabel) {
       statusLabel = document.createElement('span');
       if (time) time.after(statusLabel); else date.prepend(statusLabel);
@@ -156,6 +210,22 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
     const className = `coordinator-conversations-status is-${status}`;
     if (statusLabel.className !== className) statusLabel.className = className;
     setStableText(statusLabel, t(`projectCoordination.status.${status}`));
+
+    const rawError = status === 'failed'
+      ? (ports.errorSummary?.(conversation) ?? conversation.errorSummary ?? '').trim()
+      : '';
+    const oneLineError = rawError ? rawError.split(/\r?\n/)[0].trim().slice(0, 140) : '';
+    if (oneLineError) {
+      if (!errorLine) {
+        errorLine = document.createElement('div');
+        errorLine.className = 'coordinator-conversations-error';
+        date.after(errorLine);
+      }
+      setStableText(errorLine, oneLineError);
+      if (errorLine.title !== rawError) errorLine.title = rawError;
+    } else {
+      errorLine?.remove();
+    }
   }
 
   /** Bottom-sentinel paging, the same bound the sidebar conversation list uses. */
@@ -176,8 +246,16 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       paint();
       /* A true→true append produces no second callback; re-observe so paging
        * chains until the sentinel is pushed below the prefetch margin. */
+      const target = sentinel;
       const raf = body.ownerDocument.defaultView?.requestAnimationFrame;
-      if (sentinel && raf) raf(() => windowObserver?.observe(sentinel!));
+      if (target && raf) {
+        raf(() => {
+          if (target === sentinel && target.isConnected && windowObserver) {
+            windowObserver.unobserve(target);
+            windowObserver.observe(target);
+          }
+        });
+      }
     }, { root: body, rootMargin: `0px 0px ${pagePrefetchPx}px 0px` });
     windowObserver.observe(sentinel);
   }
@@ -185,18 +263,18 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   /* Every streamed event of any conversation can reach here through the
    * sidebar render: write only what changed, and only for rendered rows. */
   function paint() {
-    const rows = members();
+    const { rows, running, failedCount, statusById } = rankedMembers();
     // The count is always the rows the group lists: an empty or still-loading inventory shows nothing.
     setStableHidden(root, !coordinatorId || rows.length === 0);
     if (root.hidden) { setStableHidden(body, true); stopWindow(); return; }
     setStableText(count, String(rows.length));
-    const running = rows.filter(row => ports.isRunning?.(row)).length;
     // Background work already counts as running (isRunning); a second tally crowded the label.
     setStableText(live, running ? t('projectCoordination.running', { n: running }) : '');
+    setStableText(failedTally, failedCount ? t('projectCoordination.failed', { n: failedCount }) : '');
     setStableAttribute(button, 'aria-expanded', String(expanded));
     button.classList.toggle('is-expanded', expanded);
     setStableAttribute(button, 'aria-label', [`${t('projectCoordination.conversations')} (${rows.length})`,
-      live.textContent].filter(Boolean).join(', '));
+      live.textContent, failedTally.textContent].filter(Boolean).join(', '));
     setStableHidden(body, !expanded);
     if (!expanded) { stopWindow(); return; }
     const activeId = ports.activeConversationId();
@@ -226,7 +304,8 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       const before = body.children[position] ?? sentinel ?? null;
       if (before !== record.node) body.insertBefore(record.node, before);
       position += 1;
-      updateRow(record.node, row, activeId);
+      const precomputedStatus = statusById.has(row.id) ? statusById.get(row.id) : undefined;
+      updateRow(record.node, row, activeId, precomputedStatus);
     }
     const shown = new Set(visible.map(row => row.id));
     for (const id of [...rowNodes.keys()]) if (!shown.has(id)) rowNodes.delete(id);
@@ -235,21 +314,41 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       if (child !== sentinel && !keep.has(child as HTMLElement)) child.remove();
     }
   }
+  function resetFailureState() {
+    failed = false;
+    permanentFailure = false;
+    failureCount = 0;
+    nextRetryAt = 0;
+  }
   async function load() {
-    if (loading || loaded || disposed || !coordinatorId) return;
+    if (loading || permanentFailure || disposed || !coordinatorId) return;
+    if (loaded && !reloadRequested) return;
+    reloadRequested = false;
     loading = true;
     failed = false;
     const controller = new AbortController(); flight = controller;
     try {
-      let cursor: string | undefined;
-      do {
+      let cursor: string | undefined, coverage: 'page' | 'complete' = 'complete';
+      const seenCursors = new Set<string>();
+      for (;;) {
         const page = await ports.readPage(cursor, controller.signal);
         if (disposed || controller.signal.aborted) return;
         ports.adoptCoordinator?.(coordinatorId);
         ports.adoptPage?.(page);
-        cursor = page.nextCursor ?? undefined;
-      } while (cursor);
+        coverage = page.coverage;
+        const next = page.nextCursor ?? undefined;
+        // A repeated cursor would page forever; stop and keep the coverage
+        // the server reported. An empty page with a fresh cursor is not a
+        // stall: the endpoint filters by project across all owner pages, so a
+        // page holding only other conversations precedes later members.
+        const stalled = !!next && seenCursors.has(next);
+        if (!next || stalled) break;
+        seenCursors.add(next);
+        cursor = next;
+      }
       loaded = true;
+      root.dataset.coverage = coverage;
+      resetFailureState();
       // Members this read adopted must not invalidate the read that found them.
       membership = membershipOf(coordinatorId);
       paint();
@@ -257,37 +356,83 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
     } catch (error) {
       if (controller.signal.aborted || disposed) return;
       failed = true;
+      failureCount += 1;
+      if (isPermanentReadError(error)) {
+        permanentFailure = true;
+        nextRetryAt = Infinity;
+      } else {
+        const delay = failureCount === 1
+          ? 0
+          : Math.min(BASE_RETRY_BACKOFF_MS * (2 ** (failureCount - 2)), MAX_RETRY_BACKOFF_MS);
+        nextRetryAt = Date.now() + delay;
+      }
       console.warn('[CoordinatorConversations] inventory read failed', error);
       paint();
-    } finally { loading = false; if (flight === controller) flight = null; }
+    } finally {
+      loading = false;
+      if (flight === controller) flight = null;
+      if (reloadRequested && !disposed) {
+        reloadRequested = false;
+        loaded = false;
+        void load();
+      }
+    }
   }
   button.addEventListener('click', () => {
     expanded = !expanded;
     ports.writeExpanded(coordinatorId, expanded);
+    if (failed && !permanentFailure) {
+      failureCount = 0;
+      nextRetryAt = 0;
+    }
     paint(); void load();
   });
+  function resetBackoffOnOnline() {
+    failureCount = 0;
+    nextRetryAt = 0;
+    if (failed && !permanentFailure) void load();
+  }
+  window.addEventListener('online', resetBackoffOnOnline);
   return {
     update(id: string) {
       setStableData(root, 'coordinatorId', id);
       const nextMembership = membershipOf(id);
       if (nextMembership !== membership) {
-        membership = nextMembership; loaded = false;
+        membership = nextMembership; loaded = false; resetFailureState();
       }
       if (id !== coordinatorId) {
         coordinatorId = id; expanded = ports.readExpanded(id) === true;
-        loaded = false; failed = false; flight?.abort(); resetRows();
+        loaded = false; resetFailureState(); flight?.abort(); resetRows();
+        if (loading) reloadRequested = true;
       }
-      paint(); void load();
+      paint();
+      if (!failed) void load();
     },
     isCoordinatorConversation(id: string) {
       return Boolean(coordinatorId && ports.rows().some(row => row.id === id && row._coordinatorSource === coordinatorId));
     },
     refresh: paint,
-    /** Retries a failed inventory read; `update` already painted this refresh. */
-    revalidate() {
-      if (failed) void load();
+    /** Retries a failed inventory read with backoff; `update` already painted this refresh.
+     * `force` also refreshes an already-loaded inventory, e.g. after a reconnect
+     * or a Coordinator dispatch invalidation, so a new Worker appears at once. */
+    revalidate(options?: { force?: boolean }) {
+      if (options?.force) {
+        permanentFailure = false;
+        failureCount = 0;
+        nextRetryAt = 0;
+        loaded = false;
+        if (loading) { reloadRequested = true; return; }
+        void load();
+        return;
+      }
+      if (!failed) return;
+      if (permanentFailure || Date.now() < nextRetryAt) return;
+      void load();
     },
-    destroy() { disposed = true; flight?.abort(); stopWindow(); root.remove(); },
+    destroy() {
+      disposed = true; flight?.abort(); stopWindow(); root.remove();
+      window.removeEventListener('online', resetBackoffOnOnline);
+    },
   };
 }
 
@@ -320,6 +465,7 @@ export function createCoordinatorConversationGroups(ports: {
   activeConversationId(): string;
   isRunning?(conversation: CoordinatorConversationRow): boolean;
   status?(conversation: CoordinatorConversationRow): 'running' | 'done' | 'failed' | 'cancelled' | null;
+  errorSummary?(conversation: CoordinatorConversationRow): string | null;
   pageSize?: number;
   pagePrefetchPx?: number;
   refresh?(): void;
@@ -346,12 +492,14 @@ export function createCoordinatorConversationGroups(ports: {
     const row = document.createElement('div');
     row.className = 'coordinator-history-entry';
     row.addEventListener('click', event => {
-      if ((event.target as Element).closest('.conv-actions')) return;
-      if ((event.target as Element).closest('.conv-item')) open(id);
+      if (!(event.target instanceof Element)) return;
+      if (event.target.closest('.conv-actions')) return;
+      if (event.target.closest('.conv-item')) open(id);
     });
     row.addEventListener('keydown', event => {
       if (event.key !== 'Enter' && event.key !== ' ') return;
-      const item = (event.target as Element).closest('.conv-item');
+      if (!(event.target instanceof Element)) return;
+      const item = event.target.closest('.conv-item');
       if (!item || event.target !== item) return;
       event.preventDefault(); open(id);
     });
@@ -413,10 +561,22 @@ export function createCoordinatorConversationGroups(ports: {
               adoptCoordinator: coordinator => ports.adoptCoordinator?.(coordinator, path),
               open: ports.open, renderRow: ports.renderRow,
               activeConversationId: ports.activeConversationId,
-              isRunning: ports.isRunning, status: ports.status,
+              isRunning: ports.isRunning, status: ports.status, errorSummary: ports.errorSummary,
               pageSize: ports.pageSize, pagePrefetchPx: ports.pagePrefetchPx,
-              readExpanded: key => localStorage.getItem(`tofu.coordinator.conversations.expanded.${key}`) === 'true' ? true : null,
-              writeExpanded: (key, value) => localStorage.setItem(`tofu.coordinator.conversations.expanded.${key}`, String(value)),
+              readExpanded: key => {
+                try {
+                  return localStorage.getItem(`tofu.coordinator.conversations.expanded.${key}`) === 'true' ? true : null;
+                } catch {
+                  return null;
+                }
+              },
+              writeExpanded: (key, value) => {
+                try {
+                  localStorage.setItem(`tofu.coordinator.conversations.expanded.${key}`, String(value));
+                } catch {
+                  /* ignore private-mode / quota storage errors */
+                }
+              },
               refresh: ports.refresh, refreshActive: ports.refreshActive,
             }),
           };
@@ -426,6 +586,10 @@ export function createCoordinatorConversationGroups(ports: {
         record.group.update(id);
         record.group.revalidate();
       }
+    },
+    /** Revalidates every mounted Coordinator inventory, e.g. after a push reconnect. */
+    revalidate(options?: { force?: boolean }) {
+      for (const record of mounted.values()) record.group.revalidate(options);
     },
     /** True when a replaced Coordinator's row is painted above the list instead of in it. */
     hasHistoryRow(id: string) { return Boolean(mounted.get(id)?.row); },

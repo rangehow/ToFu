@@ -7,14 +7,17 @@
 //! `paper_build_cancel`) are run by the link itself (`crate::poll`).
 
 pub mod adapter;
+pub mod browser;
 pub mod codex_login;
 pub mod egress;
+pub(crate) use egress::{public_page_head, public_page_response};
 pub mod exec;
 pub mod files;
 pub mod gui;
 pub mod paper;
 pub mod project;
 pub mod system;
+pub(crate) mod workspace_transfer;
 
 use crate::util::Stop;
 use serde_json::{json, Value};
@@ -42,8 +45,12 @@ const SYNC_COMMANDS: &[&str] = &[
     "project_grep_search",
     "project_find_files",
     "desktop_screenshot",
+    "desktop_step",
     "desktop_gui_action",
     "desktop_clipboard",
+    "desktop_ax_tree",
+    "desktop_stream_control",
+    "node_browser_exec",
     "egress_http",
     "adapter_ensure",
     "adapter_status",
@@ -60,7 +67,24 @@ const STREAMED_COMMANDS: &[&str] = &[
 ];
 
 /// Commands the link runs itself: the paper build worker and cancellations.
-const LINK_COMMANDS: &[&str] = &["paper_build", "paper_build_cancel", "egress_cancel"];
+const LINK_COMMANDS: &[&str] = &[
+    "paper_build",
+    "paper_build_cancel",
+    "egress_cancel",
+    tofu_resource_fabric::native_workspace::VERSION,
+    tofu_resource_fabric::native_workspace::READ,
+    tofu_resource_fabric::native_workspace::LIST,
+    tofu_resource_fabric::native_workspace::EXPORT,
+    tofu_resource_fabric::native_workspace::IMPORT,
+    tofu_resource_fabric::native_workspace::MUTATE,
+    tofu_resource_fabric::native_workspace::UPLOAD_FILE,
+    tofu_resource_fabric::native_workspace::SEAL_MUTATION,
+    tofu_resource_fabric::native_workspace::EXECUTE,
+    tofu_resource_fabric::network::public_page::STREAM_COMMAND,
+    tofu_resource_fabric::network::public_page::PROBE_COMMAND,
+    tofu_resource_fabric::network::tcp_service::OPEN_COMMAND,
+    tofu_resource_fabric::native_workspace::CANCEL_EXECUTION,
+];
 
 pub fn is_streamed(cmd_type: &str) -> bool {
     STREAMED_COMMANDS.contains(&cmd_type)
@@ -88,6 +112,16 @@ fn unknown(cmd_type: &str) -> Value {
 /// Run one synchronous command. The result is the command's JSON object; a
 /// failure is an object with `error`.
 pub fn dispatch(cmd_type: &str, params: &Value) -> Value {
+    dispatch_with_gui_control(cmd_type, params, &|| true)
+}
+
+/// The link can be closed or a local GUI grant revoked during a capture
+/// or text entry. The caller supplies the live control check.
+pub(crate) fn dispatch_with_gui_control(
+    cmd_type: &str,
+    params: &Value,
+    gui_enabled: &dyn Fn() -> bool,
+) -> Value {
     let empty = json!({});
     let params = if params.is_object() { params } else { &empty };
     match cmd_type {
@@ -106,8 +140,12 @@ pub fn dispatch(cmd_type: &str, params: &Value) -> Value {
         "project_grep_search" => project::grep_search(params),
         "project_find_files" => project::find_files(params),
         "desktop_screenshot" => gui::screenshot(params),
+        "desktop_step" => gui::desktop_step(params, gui_enabled),
         "desktop_gui_action" => gui::gui_action(params),
         "desktop_clipboard" => gui::clipboard(params),
+        "desktop_ax_tree" => gui::desktop_ax_tree(params),
+        "desktop_stream_control" => gui::desktop_stream_control(params, gui_enabled),
+        "node_browser_exec" => browser::exec(params),
         "egress_http" => egress::egress_http(params),
         "adapter_ensure" => adapter::ensure(params),
         "adapter_status" => adapter::status(params),

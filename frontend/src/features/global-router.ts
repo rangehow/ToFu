@@ -13,10 +13,46 @@
 import type { RouterState } from '../api/router.generated';
 import { t } from '../i18n';
 import { createRouterInstructions, type RouterInstructionPorts } from './router-instructions';
-import { createRouterWorkerModel, type RouterWorkerModelControl, type RouterWorkerModelPorts } from './router-worker-model';
+import type { RouterWorkerModelControl, RouterWorkerModelPorts } from './router-worker-model';
+import type { RouterResourceCharterControl, RouterResourceCharterPorts } from './router-resource-charter';
 import { createCoordinatorConversationId } from './coordinator-conversation-id';
 import { setStableAttribute, setStableHidden } from '../conversation/ui/renderers/stable-dom';
 import '../styles/application/33-project-coordination.css';
+import '../styles/application/35-global-router.css';
+
+// Load header-only controls on demand once the router conversation is opened.
+let createWorkerModel: typeof import('./router-worker-model').createRouterWorkerModel | undefined;
+let createResourceCharter: typeof import('./router-resource-charter').createRouterResourceCharter | undefined;
+let pendingWorkerModel: Promise<typeof createWorkerModel> | null = null;
+let pendingResourceCharter: Promise<typeof createResourceCharter> | null = null;
+
+function loadWorkerModel(): Promise<typeof createWorkerModel> {
+  if (createWorkerModel) return Promise.resolve(createWorkerModel);
+  if (pendingWorkerModel) return pendingWorkerModel;
+  const flight = import('./router-worker-model').then(
+    mod => { createWorkerModel = mod.createRouterWorkerModel; return createWorkerModel; },
+    error => {
+      console.warn('[GlobalRouter] worker model control unavailable', error);
+      return undefined;
+    },
+  ).finally(() => { if (pendingWorkerModel === flight) pendingWorkerModel = null; });
+  pendingWorkerModel = flight;
+  return flight;
+}
+
+function loadResourceCharter(): Promise<typeof createResourceCharter> {
+  if (createResourceCharter) return Promise.resolve(createResourceCharter);
+  if (pendingResourceCharter) return pendingResourceCharter;
+  const flight = import('./router-resource-charter').then(
+    mod => { createResourceCharter = mod.createRouterResourceCharter; return createResourceCharter; },
+    error => {
+      console.warn('[GlobalRouter] resource charter control unavailable', error);
+      return undefined;
+    },
+  ).finally(() => { if (pendingResourceCharter === flight) pendingResourceCharter = null; });
+  pendingResourceCharter = flight;
+  return flight;
+}
 
 export interface GlobalRouterPorts {
   /** GET /api/v4/router: passive, never creates the router. */
@@ -30,7 +66,10 @@ export interface GlobalRouterPorts {
   changed?(): void;
   /** An ensure answered with an available router; the server ensures its health checks with it. */
   ensured?(): void;
+  /** Optional live activity read for the bound router conversation (streaming phase/tool). */
+  liveActivity?(conversationId: string): { label: string; title?: string; streaming?: boolean } | null;
   workerModel: RouterWorkerModelPorts;
+  resourceCharter?: RouterResourceCharterPorts;
   instructions: RouterInstructionPorts;
 }
 
@@ -73,9 +112,13 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
   let state: RouterState | null = null;
   // A passive snapshot started before an ensured binding cannot overwrite it.
   let ensuredGeneration = 0;
+  // Fences async control imports against dispose, re-adopt, or hiding transitions.
+  let controlsGeneration = 0;
+  let attemptedGeneration = -1;
   // The router home path, known from any read (also while unbound).
   let home = '';
   let workerModel: RouterWorkerModelControl | null = null;
+  let resourceCharter: RouterResourceCharterControl | null = null;
   let instructions: ReturnType<typeof createRouterInstructions> | null = null;
   const reading = new AbortController();
 
@@ -92,8 +135,8 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
   mark.append(routerMark());
   const body = document.createElement('span');
   body.className = 'coordination-leader-body';
-  body.append(staticLabel('globalRouter.entry', 'coordination-leader-label'),
-    staticLabel('globalRouter.entryMeta', 'coordination-leader-meta'));
+  const entryMeta = staticLabel('globalRouter.entryMeta', 'coordination-leader-meta');
+  body.append(staticLabel('globalRouter.entry', 'coordination-leader-label'), entryMeta);
   const go = document.createElement('span');
   go.className = 'coordination-leader-go';
   go.setAttribute('aria-hidden', 'true');
@@ -110,19 +153,57 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
   hosts.header.append(header);
   const contributed = hosts.controls?.[0] ?? null;
 
+  const isActive = () => !!state && ports.activeConversationId() === state.conversationId;
+
+  function mountControls() {
+    if (!alive || !state) return;
+    if (!workerModel && createWorkerModel) {
+      workerModel = createWorkerModel(ports.workerModel, state.projectPath, state);
+      header.insertBefore(workerModel.el, resourceCharter?.el ?? instructions?.el ?? contributed);
+    }
+    if (!resourceCharter && ports.resourceCharter && createResourceCharter) {
+      resourceCharter = createResourceCharter(state.projectPath, ports.resourceCharter);
+      header.insertBefore(resourceCharter.el, instructions?.el ?? contributed);
+    }
+  }
+
+  function ensureControls() {
+    if (!alive || !state || !isActive()) return;
+    const missingWorker = !workerModel;
+    const missingCharter = !!ports.resourceCharter && !resourceCharter;
+    if (!missingWorker && !missingCharter) return;
+    const needWorkerModel = missingWorker && !createWorkerModel;
+    const needResourceCharter = missingCharter && !createResourceCharter;
+    if (!needWorkerModel && !needResourceCharter) {
+      mountControls();
+      return;
+    }
+    const ticket = controlsGeneration;
+    if (attemptedGeneration === ticket) return;
+    attemptedGeneration = ticket;
+    void Promise.all([
+      needWorkerModel ? loadWorkerModel() : undefined,
+      needResourceCharter ? loadResourceCharter() : undefined,
+    ]).then(() => {
+      if (!alive || ticket !== controlsGeneration || !isActive()) return;
+      mountControls();
+    }).catch((error: unknown) => {
+      if (attemptedGeneration === ticket) attemptedGeneration = -1;
+      console.warn('[GlobalRouter] failed to load controls:', error);
+    });
+  }
+
   function adopt(next: RouterState) {
     if (!alive) return;
     const identityChanged = next.projectPath !== home
       || (next.availability === 'available' ? next.conversationId : '') !== (state?.conversationId ?? '');
     home = next.projectPath;
     state = next.availability === 'available' ? next : null;
+    controlsGeneration++;
     if (state && workerModel?.path === state.projectPath) workerModel.update(state);
-    else {
-      workerModel?.destroy(); workerModel = null;
-      if (state) {
-        workerModel = createRouterWorkerModel(ports.workerModel, state.projectPath, state);
-        header.insertBefore(workerModel.el, instructions?.el ?? contributed);
-      }
+    else { workerModel?.destroy(); workerModel = null; }
+    if (!state || !ports.resourceCharter || resourceCharter?.path !== state.projectPath) {
+      resourceCharter?.destroy(); resourceCharter = null;
     }
     if (state && !instructions) {
       instructions = createRouterInstructions(ports.instructions);
@@ -136,9 +217,20 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
   function refresh() {
     if (!alive) return;
     setStableHidden(copyId, !state);
-    const active = !!state && ports.activeConversationId() === state.conversationId;
+    const active = isActive();
     setStableHidden(header, !active);
     setStableAttribute(card, 'aria-current', active ? 'page' : null);
+    if (active) ensureControls();
+    else if (attemptedGeneration === controlsGeneration) controlsGeneration++;
+    const live = state ? ports.liveActivity?.(state.conversationId) ?? null : null;
+    const baseTitle = t('globalRouter.entryTitle');
+    const nextI18n = live?.label ? null : 'globalRouter.entryMeta';
+    const nextMeta = live?.label || t('globalRouter.entryMeta');
+    const nextTitle = live?.title ? `${baseTitle} · ${live.title}` : baseTitle;
+    setStableAttribute(entryMeta, 'data-i18n', nextI18n);
+    if (entryMeta.textContent !== nextMeta) entryMeta.textContent = nextMeta;
+    setStableAttribute(card, 'data-live-busy', live?.streaming ? 'true' : null);
+    setStableAttribute(card, 'title', nextTitle);
   }
 
   async function activate() {
@@ -179,21 +271,36 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
   });
 
   // One passive read so the card and header can identify an existing router;
-  // failure only means the header stays hidden until the card is used.
-  const readGeneration = ensuredGeneration;
-  ports.read(reading.signal).then(next => {
-    if (ensuredGeneration === readGeneration) adopt(next);
-  }, () => undefined);
+  // if it fails transiently at boot, recover() retries once connectivity returns.
+  let passiveReadPending = false;
+  function readPassive() {
+    if (!alive || passiveReadPending) return;
+    passiveReadPending = true;
+    const readGeneration = ensuredGeneration;
+    ports.read(reading.signal).then(next => {
+      if (ensuredGeneration === readGeneration) adopt(next);
+    }, () => undefined).finally(() => {
+      passiveReadPending = false;
+    });
+  }
+  readPassive();
 
   return {
     refresh,
+    /** Retry passive router discovery when an earlier boot read failed before home settled. */
+    recover() {
+      if (!alive || home) return;
+      readPassive();
+    },
     /** The router home path ('' until a read answers); a Project Router there is this router. */
     home: () => home,
     /** The bound router conversation the card and header mark ('' unless available). */
     conversationId: () => state?.conversationId ?? '',
     destroy() {
-      alive = false; reading.abort();
-      workerModel?.destroy(); instructions?.destroy();
+      alive = false; controlsGeneration++; reading.abort();
+      workerModel?.destroy(); workerModel = null;
+      resourceCharter?.destroy(); resourceCharter = null;
+      instructions?.destroy(); instructions = null;
       card.remove(); header.remove();
     },
   };

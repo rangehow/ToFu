@@ -1,4 +1,4 @@
-//! Pure-domain engine helpers (port of `lib/motion_video/engine.py` pure sections).
+//! Pure-domain engine helpers (port of `packages/tofu-media-studio/src` pure sections).
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -29,14 +29,7 @@ static JSON_ARRAY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\[[\s\S]*\]").expect("valid regex"));
 
 fn is_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(v)
 }
 
 /// Projected phase list for a motion job (P-UX2 stepper vocabulary).
@@ -151,7 +144,6 @@ pub fn quality_verdict(
 }
 
 /// Verify a persisted narration manifest against scenes, request contract, and bounded WAV SHA-256s.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_reusable_manifest(
     audio_dir: &str,
     manifest: &Value,
@@ -419,4 +411,62 @@ pub fn parse_revised_storyboard(
         )));
     }
     Ok(normalised)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_media_refs_build_sidecar_srt_and_parse_revised_storyboard_enforce_gates() {
+        let html = r#"
+            <img src="assets/a.png"/>
+            <img src="assets/a.png"/>
+            <img src="https://example.com/remote.png"/>
+            <img src="../secret.png"/>
+            <img src="/abs/file.png"/>
+            <video src="assets/clip.mp4"></video>
+        "#;
+        assert_eq!(
+            scene_media_refs(html),
+            vec!["assets/a.png", "assets/clip.mp4"]
+        );
+
+        let scenes = vec![
+            json!({"id": "s1", "start": 0.0, "end": 3.0, "text": "Opening beat"}),
+            json!({"id": "s2", "start": 3.0, "end": 7.5, "text": "Closing beat"}),
+        ];
+        let srt = build_sidecar_srt(&scenes);
+        assert!(
+            srt.contains("00:00:00,000 --> 00:00:03,000\nOpening beat"),
+            "{srt}"
+        );
+        assert!(
+            srt.contains("00:00:03,000 --> 00:00:07,500\nClosing beat"),
+            "{srt}"
+        );
+
+        let reply = format!(
+            "Here is the revision:\n```json\n{}\n```",
+            serde_json::to_string(&scenes).unwrap()
+        );
+        let revised = parse_revised_storyboard(&reply, 0.0, 7.5).expect("valid revision");
+        assert_eq!(revised.len(), 2);
+        assert_eq!(revised[0]["narrative_role"], json!("hook"));
+
+        let no_arr = parse_revised_storyboard("no array", 0.0, 7.5).unwrap_err();
+        assert_eq!(no_arr.error_type, "ValueError");
+        assert_eq!(no_arr.message, "revision reply has no JSON array");
+
+        let gap_reply = r#"[{"id":"s1","start":0.0,"end":2.0,"text":"a"},{"id":"s2","start":4.0,"end":7.5,"text":"b"}]"#;
+        let gap_err = parse_revised_storyboard(gap_reply, 0.0, 7.5).unwrap_err();
+        assert_eq!(gap_err.error_type, "ValueError");
+        assert!(
+            gap_err
+                .message
+                .contains("revised storyboard fails its gate"),
+            "{}",
+            gap_err.message
+        );
+    }
 }

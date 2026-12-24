@@ -1,7 +1,7 @@
 /** Browser relay for nodes behind an SSO edge: this signed-in tab carries a desktop node's polls.
  *
  * A node that cannot pass the Home's login wall opens a loopback broker on 127.0.0.1:15180–15189
- * (lib/desktop_agent/_browser_relay.py). This page takes each job from the broker (`/v1/take`), sends it to
+ * (packages/tofu-node/src). This page takes each job from the broker (`/v1/take`), sends it to
  * the Home with the browser's own cookies and hands the exact status and body back (`/v1/result`). Only the
  * Home's poll and pair paths are forwarded; cookies never leave the browser. The broker protocol and the
  * relayed bodies are the node owner's contract and are forwarded verbatim. Discovery runs only after an
@@ -14,7 +14,7 @@ import { t } from '../../i18n';
 
 export type RelayState = 'idle' | 'scanning' | 'notfound' | 'forwarding' | 'connected' | 'error';
 
-/** The node's broker port range (lib/desktop_agent/_browser_relay.py). */
+/** The node's broker port range (packages/tofu-node/src). */
 const BROKER_PORT_FIRST = 15180;
 const BROKER_PORT_LAST = 15189;
 /** Broker deadlines of HEAD's relay: status probe, one held take, a result post. */
@@ -51,7 +51,8 @@ export function relayStatusText(value: RelayState): string {
     case 'forwarding': return t('devicesPage.relay.forwarding');
     case 'connected': return t('devicesPage.relay.connected');
     case 'error': return t('devicesPage.relay.error');
-    case 'idle': return '';
+    case 'idle':
+    default: return '';
   }
 }
 
@@ -101,16 +102,23 @@ async function forward(job: { url?: string; payload?: unknown; headers?: Record<
   });
 }
 
+let errorBackoffMs = 0;
+
 async function loop(broker: string): Promise<void> {
   if (running) return;
   running = true;
   base = broker;
   setState('forwarding');
+  let failed = false;
   try {
     while (base === broker) {
       const take = await localFetch(`${broker}/v1/take`, {}, TAKE_MS);
-      if (take.status === 204) continue;
+      if (take.status === 204) {
+        errorBackoffMs = 0;
+        continue;
+      }
       if (!take.ok) throw new Error(`local relay HTTP ${take.status}`);
+      errorBackoffMs = 0;
       const job = await take.json() as { id?: unknown; url?: string; payload?: unknown; headers?: Record<string, string> };
       let target = '';
       try { target = new URL(job.url || '', window.location.href).href; } catch { target = ''; }
@@ -130,11 +138,20 @@ async function loop(broker: string): Promise<void> {
       }
     }
   } catch {
+    failed = true;
     setState('error');
   } finally {
     running = false;
     if (base === broker) base = '';
-    if (Date.now() < watchUntil) schedule(0);
+    if (Date.now() < watchUntil) {
+      if (failed) {
+        errorBackoffMs = errorBackoffMs > 0 ? Math.min(TAKE_MS, errorBackoffMs * 2) : RESCAN_MS;
+        schedule(errorBackoffMs);
+      } else {
+        errorBackoffMs = 0;
+        schedule(RESCAN_MS);
+      }
+    }
   }
 }
 

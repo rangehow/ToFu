@@ -7,8 +7,7 @@ use crate::skills::zip_safe::{
     DENYLIST_NAMES, MAX_DIRECTORIES, MAX_FILES, RESERVED_METADATA_NAMES,
 };
 use crate::skills::{
-    constant_time_eq, make_memory_id, parse_frontmatter, py_repr_str, py_val_to_str_or_empty,
-    to_sorted_compact_json,
+    constant_time_eq, make_memory_id, py_repr_str, py_val_to_str_or_empty, to_sorted_compact_json,
 };
 use crate::util::{opt_str, realpath_lenient};
 use chrono::Utc;
@@ -17,7 +16,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use uuid::Uuid;
@@ -159,13 +158,32 @@ pub fn walk_validated_files(
     Ok(out)
 }
 
+pub(crate) fn open_regular_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    tofu_bytes_util::fs_safe::open_regular_nofollow_with_meta(path)
+}
+
+pub(crate) fn read_bounded_bytes<R: Read>(
+    reader: R,
+    max_bytes: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut raw = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_bytes {
+        Ok(None)
+    } else {
+        Ok(Some(raw))
+    }
+}
+
 fn bounded_copy_file(
     src_path: &Path,
     dst_path: &Path,
     expected: u64,
     max_bytes: u64,
 ) -> StudioResult<u64> {
-    let mut src = File::open(src_path)
+    let (mut src, _) = open_regular_file_nofollow(src_path)
         .map_err(|e| StudioError::installer_error(format!("Cannot read package file: {e}")))?;
     let mut dst = OpenOptions::new()
         .write(true)
@@ -284,18 +302,18 @@ pub fn find_skill_root(start_dir: &Path) -> StudioResult<Option<PathBuf>> {
 }
 
 pub fn validate_skill_md(path: &Path) -> StudioResult<Map<String, Value>> {
-    let meta = fs::metadata(path)
-        .map_err(|_| StudioError::installer_error("Cannot read package SKILL.md"))?;
+    let read_err = || StudioError::installer_error("Cannot read package SKILL.md");
+    let size_err = || StudioError::installer_error("SKILL.md exceeds the 2 MiB instruction limit");
+    let (file, meta) = open_regular_file_nofollow(path).map_err(|_| read_err())?;
     if meta.len() > MAX_SKILL_MD_BYTES {
-        return Err(StudioError::installer_error(
-            "SKILL.md exceeds the 2 MiB instruction limit",
-        ));
+        return Err(size_err());
     }
-    let raw =
-        fs::read(path).map_err(|_| StudioError::installer_error("Cannot read package SKILL.md"))?;
+    let raw = read_bounded_bytes(file, MAX_SKILL_MD_BYTES)
+        .map_err(|_| read_err())?
+        .ok_or_else(size_err)?;
     let text = String::from_utf8(raw)
         .map_err(|_| StudioError::installer_error("SKILL.md is not valid UTF-8"))?;
-    let (fm, _body) = parse_frontmatter(&text);
+    let (fm, _body) = tofu_memory::frontmatter::parse_frontmatter_ref(&text);
     let name = fm
         .get("name")
         .map(py_val_to_str_or_empty)
@@ -352,7 +370,7 @@ pub fn skill_package_seal(
         digest.update(encoded_path);
         digest.update(size.to_be_bytes());
 
-        let mut file = File::open(full)
+        let (mut file, _) = open_regular_file_nofollow(full)
             .map_err(|e| StudioError::os_error(format!("Cannot read {}: {e}", full.display())))?;
         let mut hashed: u64 = 0;
         let mut file_digest = if include_manifest {
@@ -517,7 +535,7 @@ fn verify_file_manifest(
                 "Registry file manifest size does not match the package",
             ));
         }
-        let mut file = File::open(full)
+        let (mut file, _) = open_regular_file_nofollow(full)
             .map_err(|e| StudioError::os_error(format!("Cannot read {}: {e}", full.display())))?;
         let mut hasher = Sha256::new();
         let mut hashed: u64 = 0;
@@ -637,13 +655,7 @@ fn existing_catalog_target(
             continue;
         };
         let marker = path.join(".catalog_id");
-        let Ok(m_meta) = fs::symlink_metadata(&marker) else {
-            continue;
-        };
-        if m_meta.file_type().is_symlink() || !m_meta.is_file() {
-            continue;
-        }
-        let Ok(f) = File::open(&marker) else {
+        let Ok((f, _)) = open_regular_file_nofollow(&marker) else {
             continue;
         };
         let mut raw = Vec::new();
@@ -1146,5 +1158,493 @@ mod tests {
             })
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("{prefix}-{}", Uuid::new_v4().simple()));
+            #[cfg(unix)]
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            #[cfg(not(unix))]
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_valid_skill_dir(root: &Path, name: &str, body: &str) {
+        fs::create_dir_all(root.join("references")).unwrap();
+        fs::write(
+            root.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Valid skill {name}\n---\n{body}\n"),
+        )
+        .unwrap();
+        fs::write(root.join("references/guide.txt"), format!("guide:{body}")).unwrap();
+    }
+
+    #[test]
+    fn test_validate_skill_md_find_root_and_install_hints() {
+        let tmp = TempDir::new("tofu-inst-val");
+
+        // Missing file
+        let missing_err = validate_skill_md(&tmp.0.join("SKILL.md")).unwrap_err();
+        assert_eq!(missing_err.message, "Cannot read package SKILL.md");
+
+        // Invalid UTF-8
+        let bad_utf8 = tmp.0.join("bad_utf8.md");
+        fs::write(&bad_utf8, [0xFF, 0xFE, 0xFD]).unwrap();
+        assert_eq!(
+            validate_skill_md(&bad_utf8).unwrap_err().message,
+            "SKILL.md is not valid UTF-8"
+        );
+
+        // Missing name
+        let no_name = tmp.0.join("no_name.md");
+        fs::write(&no_name, "---\ndescription: desc\n---\nbody").unwrap();
+        assert_eq!(
+            validate_skill_md(&no_name).unwrap_err().message,
+            "SKILL.md frontmatter missing required key: name"
+        );
+
+        // Name too long (>128 chars)
+        let long_name = tmp.0.join("long_name.md");
+        fs::write(
+            &long_name,
+            format!("---\nname: {}\ndescription: ok\n---\nbody", "a".repeat(129)),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_skill_md(&long_name).unwrap_err().message,
+            "SKILL.md name exceeds 128 characters"
+        );
+
+        // Missing description
+        let no_desc = tmp.0.join("no_desc.md");
+        fs::write(&no_desc, "---\nname: alpha\n---\nbody").unwrap();
+        assert_eq!(
+            validate_skill_md(&no_desc).unwrap_err().message,
+            "SKILL.md frontmatter missing required key: description"
+        );
+
+        // find_skill_root: none, single nested, ambiguous multiple
+        let empty = tmp.0.join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert_eq!(find_skill_root(&empty).unwrap(), None);
+
+        let nested = tmp.0.join("nested");
+        write_valid_skill_dir(&nested.join("wrapper/pkg"), "nested-skill", "v1");
+        assert_eq!(
+            find_skill_root(&nested).unwrap(),
+            Some(nested.join("wrapper/pkg"))
+        );
+
+        write_valid_skill_dir(&nested.join("wrapper/pkg2"), "second-skill", "v2");
+        assert_eq!(
+            find_skill_root(&nested).unwrap_err().message,
+            "Package contains multiple SKILL.md roots; select an exact subdir"
+        );
+
+        // Install hints detected without executing
+        let hint_root = tmp.0.join("hints");
+        fs::create_dir(&hint_root).unwrap();
+        fs::write(hint_root.join("install.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(hint_root.join("install-openclaw.sh"), "echo hi\n").unwrap();
+        let hints = detect_install_hints(&hint_root);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0]["file"], "install.sh");
+        assert!(hints[0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("never auto-executed"));
+        assert_eq!(hints[1]["file"], "install-openclaw.sh");
+    }
+
+    #[test]
+    fn test_install_lifecycle_upgrade_seal_tamper_and_rollback() {
+        let tmp = TempDir::new("tofu-inst-life");
+        let src_v1 = tmp.0.join("src_v1");
+        write_valid_skill_dir(&src_v1, "Research Helper", "version 1");
+        let seal_v1 = skill_package_seal(&src_v1, true, DEFAULT_MAX_BYTES).unwrap();
+        let sha_v1 = seal_v1["content_sha256"].as_str().unwrap().to_owned();
+
+        let target_root = tmp.0.join("installed");
+        fs::create_dir(&target_root).unwrap();
+
+        // Prepare v1 with verified catalog digest & file manifest
+        let prep1 = op_install_prepare(&json!({
+            "scope": "global",
+            "catalog_id": "research-helper",
+            "source_revision": "1.0.0",
+            "source_registry": "tofu.official",
+            "source_url": "https://registry.example.com/skills/research-helper-1.0.0.zip",
+            "expected_content_sha256": sha_v1,
+            "expected_file_manifest": seal_v1["files"],
+            "source_kind": "dir",
+            "source_path": src_v1,
+            "extract_dir": tmp.0.join("extract_v1"),
+        }))
+        .unwrap();
+        assert_eq!(prep1["skill_id"], "research_helper");
+        assert_eq!(prep1["content_sha256"], sha_v1);
+
+        // Stage & swap v1
+        let stage1 = op_install_stage(&json!({
+            "skill_root": prep1["skill_root"],
+            "target_root": target_root,
+            "skill_id": prep1["skill_id"],
+            "content_sha256": prep1["content_sha256"],
+            "overwrite": false,
+            "catalog_id": "research-helper",
+            "source_revision": "1.0.0",
+            "source_registry": "tofu.official",
+            "source_url": "https://registry.example.com/skills/research-helper-1.0.0.zip",
+            "owner_user_id": 42,
+        }))
+        .unwrap();
+        assert_eq!(stage1["target_id"], "research_helper");
+        assert_eq!(stage1["replaced"], false);
+        assert_eq!(op_install_swap(&stage1).unwrap(), Value::Bool(true));
+
+        let active_dir = target_root.join("research_helper");
+        assert_eq!(
+            fs::read_to_string(active_dir.join(".catalog_id"))
+                .unwrap()
+                .trim(),
+            "research-helper"
+        );
+        let origin: Value = serde_json::from_str(
+            &fs::read_to_string(active_dir.join(".skill-origin.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(origin["contract"], "tofu.skill-origin/v1");
+        assert_eq!(origin["source_revision"], "1.0.0");
+        assert_eq!(origin["content_sha256"], sha_v1);
+        assert_eq!(origin["scripts_executed"], false);
+        assert_eq!(origin["owner_user_id"], 42);
+
+        // Reinstalling same catalog skill without overwrite=true is refused
+        let src_v2 = tmp.0.join("src_v2");
+        write_valid_skill_dir(&src_v2, "Research Helper", "version 2 upgraded");
+        let sha_v2 = canonical_skill_content_sha256(&src_v2, DEFAULT_MAX_BYTES).unwrap();
+        let prep2 = op_install_prepare(&json!({
+            "scope": "global",
+            "catalog_id": "research-helper",
+            "source_revision": "2.0.0",
+            "expected_content_sha256": sha_v2,
+            "source_kind": "dir",
+            "source_path": src_v2,
+            "extract_dir": tmp.0.join("extract_v2"),
+        }))
+        .unwrap();
+        let no_overwrite = op_install_stage(&json!({
+            "skill_root": prep2["skill_root"],
+            "target_root": target_root,
+            "skill_id": prep2["skill_id"],
+            "content_sha256": prep2["content_sha256"],
+            "overwrite": false,
+            "catalog_id": "research-helper",
+        }))
+        .unwrap_err();
+        assert!(no_overwrite.message.contains(
+            "is already installed as 'research_helper'; set overwrite=true to replace it"
+        ));
+
+        // Upgrade with overwrite=true replaces atomically and supports rollback
+        let stage2 = op_install_stage(&json!({
+            "skill_root": prep2["skill_root"],
+            "target_root": target_root,
+            "skill_id": prep2["skill_id"],
+            "content_sha256": prep2["content_sha256"],
+            "overwrite": true,
+            "catalog_id": "research-helper",
+            "source_revision": "2.0.0",
+        }))
+        .unwrap();
+        assert_eq!(stage2["replaced"], true);
+        assert_eq!(op_install_swap(&stage2).unwrap(), Value::Bool(true));
+        assert_eq!(
+            fs::read_to_string(active_dir.join("references/guide.txt")).unwrap(),
+            "guide:version 2 upgraded"
+        );
+
+        // Explicit rollback restores v1 from backup
+        assert_eq!(op_install_rollback(&stage2).unwrap(), Value::Bool(true));
+        assert_eq!(
+            fs::read_to_string(active_dir.join("references/guide.txt")).unwrap(),
+            "guide:version 1"
+        );
+
+        // Swap failure when stage does not exist automatically restores target from backup
+        let failed_swap = op_install_swap(&json!({
+            "stage": tmp.0.join("nonexistent-stage"),
+            "target": active_dir,
+            "backup": target_root.join(".backup-restore-check"),
+            "replaced": true,
+        }))
+        .unwrap_err();
+        assert_eq!(failed_swap.error_type, "OSError");
+        assert!(failed_swap.message.contains("Cannot activate stage"));
+        assert!(active_dir.join("SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(active_dir.join("references/guide.txt")).unwrap(),
+            "guide:version 1"
+        );
+
+        // Non-catalog collision without overwrite assigns `_2` suffix
+        let non_cat = op_install_stage(&json!({
+            "skill_root": prep2["skill_root"],
+            "target_root": target_root,
+            "skill_id": "research_helper",
+            "content_sha256": sha_v2,
+            "overwrite": false,
+        }))
+        .unwrap();
+        assert_eq!(non_cat["target_id"], "research_helper_2");
+        assert_eq!(non_cat["replaced"], false);
+        assert_eq!(op_install_swap(&non_cat).unwrap(), Value::Bool(true));
+        assert!(target_root.join("research_helper_2/SKILL.md").is_file());
+
+        // Tamper between prepare and stage fails and removes `.stage-*` directory
+        let tampered_stage = op_install_stage(&json!({
+            "skill_root": prep2["skill_root"],
+            "target_root": target_root,
+            "skill_id": "tampered-skill",
+            "content_sha256": "0".repeat(64),
+            "overwrite": false,
+        }))
+        .unwrap_err();
+        assert_eq!(
+            tampered_stage.message,
+            "Package content changed while it was staged"
+        );
+        let leftover_stages: Vec<_> = fs::read_dir(&target_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".stage-"))
+            .collect();
+        assert!(leftover_stages.is_empty());
+    }
+
+    #[test]
+    fn test_install_prepare_and_stage_snapshot_reject_tamper_and_invalid_inputs() {
+        use crate::zip_util::test_zip::{build_zip, SpecEntry};
+
+        let tmp = TempDir::new("tofu-inst-reject");
+        let zip_bytes = build_zip(&[
+            SpecEntry::stored(
+                "pkg/SKILL.md",
+                b"---\nname: zip-skill\ndescription: From zip\n---\nHello.\n",
+            ),
+            SpecEntry::deflated("pkg/notes.txt", b"authentic-notes"),
+        ]);
+        let zip_path = tmp.0.join("skill.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        // op_stage_snapshot succeeds with private parent
+        let snap = op_stage_snapshot(&json!({
+            "archive_path": zip_path,
+            "extract_dir": tmp.0.join("snap_extract"),
+            "parent_directory": tmp.0,
+        }))
+        .unwrap();
+        assert_eq!(snap["metadata"]["name"], "zip-skill");
+        let expected_sha = snap["seal"]["content_sha256"].as_str().unwrap().to_owned();
+
+        // op_stage_snapshot refuses relative parent
+        let rel_err = op_stage_snapshot(&json!({
+            "archive_path": zip_path,
+            "extract_dir": tmp.0.join("snap_rel"),
+            "parent_directory": "relative/dir",
+        }))
+        .unwrap_err();
+        assert_eq!(
+            rel_err.message,
+            "Snapshot staging requires an absolute owned filesystem parent"
+        );
+
+        // op_install_prepare rejects invalid scope, missing catalog seal, HTTP url, bad sha, ignored SKILL.md
+        assert!(op_install_prepare(&json!({"scope": "team"}))
+            .unwrap_err()
+            .message
+            .contains("Invalid scope:"));
+        assert_eq!(
+            op_install_prepare(&json!({"scope": "global", "catalog_id": "alpha"}))
+                .unwrap_err()
+                .message,
+            "Catalog installs require an immutable revision and content seal"
+        );
+        assert_eq!(
+            op_install_prepare(&json!({
+                "scope": "global",
+                "source_url": "http://insecure.example.com/pkg.zip"
+            }))
+            .unwrap_err()
+            .message,
+            "Source URL must be a bounded HTTPS URL"
+        );
+        assert_eq!(
+            op_install_prepare(&json!({
+                "scope": "global",
+                "expected_content_sha256": "short"
+            }))
+            .unwrap_err()
+            .message,
+            "Expected content digest must be 64 lowercase hex chars"
+        );
+        assert_eq!(
+            op_install_prepare(&json!({
+                "scope": "global",
+                "ignored_archive_paths": ["SKILL.md"]
+            }))
+            .unwrap_err()
+            .message,
+            "SKILL.md cannot be ignored during installation"
+        );
+
+        // Digest mismatch on ZIP archive is rejected
+        let bad_digest = op_install_prepare(&json!({
+            "scope": "global",
+            "catalog_id": "zip-skill",
+            "source_revision": "1.0.0",
+            "expected_content_sha256": "a".repeat(64),
+            "source_kind": "file",
+            "source_path": zip_path,
+            "extract_dir": tmp.0.join("prep_bad_sha"),
+        }))
+        .unwrap_err();
+        assert_eq!(
+            bad_digest.message,
+            "Catalog content digest mismatch; the package was not installed"
+        );
+
+        // Manifest file hash mismatch is rejected
+        let mut bad_manifest = snap["seal"]["files"].clone();
+        bad_manifest["notes.txt"]["sha256"] = json!("b".repeat(64));
+        let bad_mf_err = op_install_prepare(&json!({
+            "scope": "global",
+            "catalog_id": "zip-skill",
+            "source_revision": "1.0.0",
+            "expected_content_sha256": expected_sha,
+            "expected_file_manifest": bad_manifest,
+            "source_kind": "file",
+            "source_path": zip_path,
+            "extract_dir": tmp.0.join("prep_bad_mf"),
+        }))
+        .unwrap_err();
+        assert_eq!(
+            bad_mf_err.message,
+            "Registry file manifest digest does not match the package"
+        );
+
+        // Manifest missing SKILL.md rejected
+        let no_skill_mf = op_install_prepare(&json!({
+            "scope": "global",
+            "expected_file_manifest": {
+                "notes.txt": {"size": 15, "sha256": "c".repeat(64)}
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(
+            no_skill_mf.message,
+            "Expected file manifest does not contain SKILL.md"
+        );
+
+        // Symlink inside source directory rejected
+        #[cfg(unix)]
+        {
+            let sym_src = tmp.0.join("sym_src");
+            write_valid_skill_dir(&sym_src, "sym-skill", "ok");
+            std::os::unix::fs::symlink("/etc/hosts", sym_src.join("escape")).unwrap();
+            let sym_err = op_install_prepare(&json!({
+                "scope": "global",
+                "source_kind": "dir",
+                "source_path": sym_src,
+                "extract_dir": tmp.0.join("prep_sym"),
+            }))
+            .unwrap_err();
+            assert_eq!(sym_err.message, "Symlink package entry rejected: escape");
+        }
+    }
+
+    #[test]
+    fn test_validate_skill_md_rejects_symlink_directory_and_oversized_sparse_file() {
+        let tmp = TempDir::new("tofu-inst-nofollow");
+
+        let target = tmp.0.join("real_skill.md");
+        fs::write(
+            &target,
+            "---\nname: real-skill\ndescription: Valid real skill\n---\nHello.\n",
+        )
+        .unwrap();
+        assert_eq!(validate_skill_md(&target).unwrap()["name"], "real-skill");
+
+        #[cfg(unix)]
+        {
+            let link = tmp.0.join("SKILL.md");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = validate_skill_md(&link).unwrap_err();
+            assert_eq!(err.message, "Cannot read package SKILL.md");
+        }
+
+        let dir_path = tmp.0.join("dir_skill.md");
+        fs::create_dir(&dir_path).unwrap();
+        assert_eq!(
+            validate_skill_md(&dir_path).unwrap_err().message,
+            "Cannot read package SKILL.md"
+        );
+
+        let sparse_boundary = tmp.0.join("sparse_boundary.md");
+        File::create(&sparse_boundary)
+            .unwrap()
+            .set_len(MAX_SKILL_MD_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            validate_skill_md(&sparse_boundary).unwrap_err().message,
+            "SKILL.md exceeds the 2 MiB instruction limit"
+        );
+
+        let sparse_huge = tmp.0.join("sparse_huge.md");
+        File::create(&sparse_huge)
+            .unwrap()
+            .set_len(128 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            validate_skill_md(&sparse_huge).unwrap_err().message,
+            "SKILL.md exceeds the 2 MiB instruction limit"
+        );
+
+        let header = "---\nname: exact-limit\ndescription: Exactly at limit\n---\n";
+        let mut exact = header.as_bytes().to_vec();
+        exact.resize(MAX_SKILL_MD_BYTES as usize, b'a');
+        let exact_path = tmp.0.join("exact.md");
+        fs::write(&exact_path, &exact).unwrap();
+        assert_eq!(
+            validate_skill_md(&exact_path).unwrap()["name"],
+            "exact-limit"
+        );
+
+        assert_eq!(
+            read_bounded_bytes(b"abcd".as_slice(), 4).unwrap(),
+            Some(b"abcd".to_vec())
+        );
+        assert_eq!(read_bounded_bytes(b"abcde".as_slice(), 4).unwrap(), None);
+        assert_eq!(read_bounded_bytes(io::repeat(b'x'), 64).unwrap(), None);
+
+        #[cfg(unix)]
+        {
+            let link = tmp.0.join("copy_link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = bounded_copy_file(&link, &tmp.0.join("copied.txt"), 64, DEFAULT_MAX_BYTES)
+                .unwrap_err();
+            assert!(err.message.starts_with("Cannot read package file:"));
+        }
     }
 }

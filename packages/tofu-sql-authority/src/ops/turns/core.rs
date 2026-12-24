@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_core.py`: shared turn row projections, change
+//! `operations_pkg/_turns_core`: shared turn row projections, change
 //! capture, attempt-event transport and search dirty markers.
 
 use serde_json::{json, Map, Value};
@@ -523,7 +523,7 @@ pub fn turn_search_backfill(session: &Session<'_>, _payload: &Payload) -> OpResu
     }))
 }
 
-// ── attempt events (`_turns_events.py` transport primitives) ─────────────
+// ── attempt events (`_turns_events` transport primitives) ─────────────
 
 /// `_insert_attempt_event(...)`.
 #[allow(clippy::too_many_arguments)]
@@ -817,7 +817,12 @@ pub fn turn_change_capture(
         let changes = map.shift_remove("_conversationSyncTurnPatches").unwrap_or(Value::Array(vec![]));
         turn_changes.extend(mappings(&changes));
         attempt_events.extend(mappings(&private));
-        if truthy(get(&map, "idempotentReplay")) || map.get("applied") == Some(&Value::Bool(false)) {
+        if truthy(get(&map, "idempotentReplay"))
+            || map.get("applied") == Some(&Value::Bool(false))
+            || (matches!(operation, "turn.create_pair" | "turn.attempt.create")
+                && map.get("aborted") == Some(&Value::Bool(true)))
+            || (operation == "turn.attempt.create" && map.get("laterTurns").is_some_and(Value::is_object))
+        {
             return Ok(Value::Object(map));
         }
         clean_result = Value::Object(map);
@@ -948,9 +953,10 @@ pub fn turn_change_capture(
             committed.push(committed_event_notice(event, user_id));
         }
         "turn.attempt.create" => {
+            let expected_attempt_events = if payload.contains_key("dispatch_principal") { 2 } else { 1 };
             let turn = match clean.get("turn") {
                 Some(Value::Object(turn))
-                    if attempt_events.len() == 1
+                    if attempt_events.len() == expected_attempt_events
                         && !(payload.get("input_update").is_some_and(|value| !value.is_null())
                             && turn_changes.is_empty()) =>
                 {

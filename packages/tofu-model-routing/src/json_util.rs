@@ -1,9 +1,15 @@
-//! Exact JSON value helpers for `serde_json` (`preserve_order` + `arbitrary_precision`).
+//! JSON value helpers for `serde_json` with provider insertion order preserved.
+//!
+//! The unified workspace keeps `arbitrary_precision` disabled: it changes
+//! `deserialize_any` into a private number marker map, which breaks every
+//! internally tagged or untagged enum in the same build. Standard `serde_json`
+//! stores integer literals up to `u64` exactly and larger literals as `f64`;
+//! routing fields are bounded counters, prices and context windows, so that is
+//! the admitted representation.
 
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 
 pub const NONFINITE_TAG: &str = "__tofu_nonfinite__";
 pub const TUPLE_TAG: &str = "__tofu_tuple__";
@@ -51,8 +57,7 @@ pub fn is_exact_int(v: &Value) -> bool {
     let Some(num) = v.as_number() else {
         return false;
     };
-    let s = num.as_str();
-    !s.is_empty() && !s.contains('.') && !s.contains('e') && !s.contains('E')
+    num.is_i64() || num.is_u64()
 }
 
 /// Extract an exact `i64` integer (rejecting floats like `1.0` and bools).
@@ -60,25 +65,26 @@ pub fn as_exact_i64(v: &Value) -> Option<i64> {
     if !is_exact_int(v) {
         return None;
     }
-    v.as_number()?.as_str().parse::<i64>().ok()
+    v.as_number()?.as_i64()
 }
 
-/// True when `v` is an arbitrary-precision positive JSON integer (even > `i64::MAX`).
+/// True when `v` is a positive JSON integer (bounded `u64`/`i64`, or an
+/// integral finite `f64` for literals beyond `u64`).
 pub fn is_positive_exact_int(v: &Value) -> bool {
-    if !is_exact_int(v) {
-        return false;
-    }
     let Some(num) = v.as_number() else {
         return false;
     };
-    let s = num.as_str();
-    if s.starts_with('-') {
-        return false;
+    if let Some(value) = num.as_u64() {
+        return value > 0;
     }
-    let digits = s.strip_prefix('+').unwrap_or(s);
-    !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && digits.bytes().any(|b| b != b'0')
+    if let Some(value) = num.as_i64() {
+        return value > 0;
+    }
+    // Integer literals beyond `u64` are represented as `f64` without
+    // `arbitrary_precision`; accept them when the value is a finite positive
+    // integer. Precision loss there cannot change an admitted context budget.
+    num.as_f64()
+        .is_some_and(|value| value.is_finite() && value > 0.0 && value.fract() == 0.0)
 }
 
 /// Extract a finite `f64` from a JSON number (int or float; rejects bools and non-finite).
@@ -99,25 +105,7 @@ pub fn json_f64(v: f64) -> Value {
 }
 
 /// Python-style truthiness on JSON values.
-pub fn py_truthy(v: Option<&Value>) -> bool {
-    let Some(v) = v else {
-        return false;
-    };
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Ok(i) = n.as_str().parse::<i128>() {
-                i != 0
-            } else {
-                n.as_f64().is_some_and(|f| f != 0.0)
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(arr) => !arr.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-    }
-}
+pub use tofu_contracts::py_compat::py_truthy_opt as py_truthy;
 
 /// Python `str(value or "")` for JSON values.
 pub fn py_text_or_empty(v: Option<&Value>) -> String {
@@ -131,16 +119,7 @@ pub fn py_text_or_empty(v: Option<&Value>) -> String {
 }
 
 /// Python `str(value)` for JSON scalars.
-pub fn py_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(n) => n.as_str().to_owned(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
+pub use tofu_contracts::py_compat::py_str_scalar as py_str;
 
 /// Python `float(value or 0.0)` accepting numbers or numeric strings.
 pub fn py_float_or_zero(v: Option<&Value>) -> Result<f64, RoutingError> {
@@ -160,9 +139,14 @@ pub fn py_as_float(v: &Value) -> Result<f64, RoutingError> {
             .as_f64()
             .ok_or_else(|| RoutingError::value_error("invalid float number")),
         Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        Value::String(s) => s.trim().parse::<f64>().map_err(|_| {
-            RoutingError::value_error(format!("could not convert string to float: {s:?}"))
-        }),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .ok_or_else(|| {
+                RoutingError::value_error(format!("could not convert string to float: {s:?}"))
+            }),
         _ => Err(RoutingError::value_error("expected numeric value")),
     }
 }
@@ -176,9 +160,8 @@ pub fn py_int_or(v: Option<&Value>, default: i64) -> i64 {
         Value::Null => default,
         Value::Bool(b) => i64::from(*b),
         Value::Number(n) => n
-            .as_str()
-            .parse::<i64>()
-            .ok()
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|value| i64::try_from(value).ok()))
             .or_else(|| n.as_f64().map(|f| f as i64))
             .unwrap_or(default),
         Value::String(s) => s.trim().parse::<i64>().unwrap_or(default),
@@ -186,12 +169,8 @@ pub fn py_int_or(v: Option<&Value>, default: i64) -> i64 {
     }
 }
 
-/// Deterministic SHA-256 hex digest of UTF-8 bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+/// Deterministic SHA-256 hex digest of UTF-8 bytes (shared implementation).
+pub use tofu_bytes_util::sha256_hex;
 
 /// Deterministic `f"{prefix}_{sha256('\0'.join(parts))[:24]}"` identifier.
 pub fn stable_id(prefix: &str, parts: &[&str]) -> String {
@@ -226,7 +205,13 @@ pub fn canonical_json_string(v: &Value) -> String {
 /// Exact Gregorian ISO-8601 `YYYY-MM-DD` validation matching Python `date.fromisoformat`.
 pub fn is_valid_iso_date(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
         return false;
     }
     let Ok(year) = s[0..4].parse::<u32>() else {
@@ -346,39 +331,7 @@ pub fn validate_string_set(
 
 /// Python-like `repr()` for single-quoted strings in error messages.
 pub fn py_repr_str(s: &str) -> String {
-    if s.contains('\'') && !s.contains('"') {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-        out
-    } else {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('\'');
-        for ch in s.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '\'' => out.push_str("\\'"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        out.push('\'');
-        out
-    }
+    tofu_bytes_util::py_str_repr(s)
 }
 
 /// Python-like `str.isprintable()` check (all non-control, non-surrogate, non-format chars).

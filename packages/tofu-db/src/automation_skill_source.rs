@@ -109,7 +109,9 @@ impl Request {
     fn request_digest(&self) -> io::Result<String> {
         let mut value =
             serde_json::to_value(self).map_err(|_| invalid("source request encoding"))?;
-        let object = value.as_object_mut().unwrap();
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| invalid("source request encoding"))?;
         object.remove("now_ms");
         object.remove("credential_ref");
         Ok(digest(&encode(&value)?))
@@ -187,7 +189,9 @@ fn validate_stored(value: &Value, owner: u64, tenant: &str) -> io::Result<u64> {
     {
         return Err(integrity("stored source request is invalid"));
     }
-    Ok(value["createdAt"].as_u64().unwrap())
+    value["createdAt"]
+        .as_u64()
+        .ok_or_else(|| integrity("stored source createdAt is missing"))
 }
 
 pub(crate) fn execute(

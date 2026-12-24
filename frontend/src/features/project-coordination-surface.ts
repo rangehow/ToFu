@@ -7,18 +7,51 @@
 import { createButton } from '../ui';
 import { t } from '../i18n';
 import { apiFailure, isTransientApiFailure } from '../api/errors';
-import type { CoordinatorProgressCard, CoordinatorProgressView } from './coordinator-progress';
+import { request as transportRequest } from '../api/transport';
+import { readLiveRuntimeBinding } from '../feature-registry';
+import type { CoordinatorProgressCard, CoordinatorProgressPruneResult, CoordinatorProgressView } from './coordinator-progress';
 import { coordinatorProgressHeadline, coordinatorProgressText } from './coordinator-progress-summary';
-import type { CoordinatorProgressBoard, CoordinatorReportState } from '../api/project-coordination.generated';
-import { coordinationText } from './project-coordination-board';
-import { createRouterWorkerModel, type RouterWorkerModelControl } from './router-worker-model';
+import {
+  buildCoordinatorOverview, coordinatorOwnerLabel, type CoordinatorOwnerIdentity, type CoordinatorOwnerKind,
+} from './coordinator-progress-overview-model';
+import { openCoordinatorOverview } from './coordinator-progress-overview';
+import type { CoordinationSummary } from '../api/endpoint-registry/project';
+import type {
+  CoordinatorProgressBoard,
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+  CoordinatorReportState,
+} from '../api/project-coordination.generated';
+import { coordinationText } from './project-coordination-text';
+import type { RouterWorkerModelControl } from './router-worker-model';
+import type { RouterResourceCharterControl } from './router-resource-charter';
 import { createCoordinatorConversationId } from './coordinator-conversation-id';
 import type { ProjectCoordinationPorts } from './project-coordination';
 import type { CoordinationBinding } from '../api/project-coordination.generated';
+import { getSharedPageWakeCoordinator } from '../core/page-wake-coordinator';
+import type { ProjectPaperShowcaseHandle } from './paper/project-paper-showcase';
 import '../styles/application/33-project-coordination.css';
 
-// Sidebar and Worker chats need only the summary, not the board view.
+// Sidebar and Worker chats need only the summary, not the board view or its optional controls.
 let createBoard: typeof import('./coordinator-progress').createCoordinatorProgress | undefined;
+let createWorkerModel: typeof import('./router-worker-model').createRouterWorkerModel | undefined;
+let createResourceCharter: typeof import('./router-resource-charter').createRouterResourceCharter | undefined;
+let createPaperShowcase: typeof import('./paper/project-paper-showcase').createProjectPaperShowcase | undefined;
+
+/** O(1) DOM/dataset fast-reject matching 01-workspace-dock.css before calling synchronous checkVisibility(). */
+function isCanvasVisible(el: HTMLElement): boolean {
+  if (!el.isConnected || el.hidden) return false;
+  const doc = el.ownerDocument;
+  const body = doc?.body;
+  const ws = body?.dataset?.workspace;
+  if ((ws === 'world' && body?.dataset?.conversationDock !== 'chat')
+    || ws === 'devices'
+    || (!ws && doc?.documentElement?.dataset?.landing === 'world')) {
+    return false;
+  }
+  if (el.closest('[hidden], .hidden')) return false;
+  return el.checkVisibility?.() !== false;
+}
 
 /** Newer board revisions of the open Coordinator chat, for a task history open over it. */
 export interface CoordinatorBoardChanges { subscribe(changed: () => void): () => void }
@@ -56,6 +89,8 @@ export function createProjectCoordinationSurface(ports: {
   mode?: 'sidebar' | 'canvas';
   scope(): ProjectCoordinationPorts | null;
   sidebarPath(): string;
+  /** Owner identity of a directory: router home, watchdog location, or a project folder. */
+  owner?(path: string): { kind: CoordinatorOwnerKind; folderName?: string } | undefined;
   /** Sidebar: opens the selected folder's settings while that folder names no project directory; otherwise null. */
   folderSetup?(): (() => void) | null;
   /** Sidebar 负责人设置 of a project whose Coordinator is unbound or unavailable: opens the project workspace. */
@@ -65,6 +100,9 @@ export function createProjectCoordinationSurface(ports: {
   create(scope: ProjectCoordinationPorts, binding: CoordinationBinding): Promise<void> | void;
 
   canCreate?(): boolean;
+
+  /** Optional live activity read for the bound coordinator conversation (streaming phase/tool). */
+  liveActivity?(conversationId: string): { label: string; title?: string; streaming?: boolean } | null;
 
   changed?(): void;
 }) {
@@ -78,6 +116,7 @@ export function createProjectCoordinationSurface(ports: {
   let signature = '', projectSignature = '', boardOpen = false, finishedOpen = false;
 
   let rendered = '';
+  let renderedBoard = '';
   let creating = false;
   /* Folder selection is local state outside the read key and the painted facts:
    * selecting the folder of a project the open conversation already showed
@@ -96,14 +135,53 @@ export function createProjectCoordinationSurface(ports: {
    * (an open choice is never torn down by a push frame) and the control reads
    * its value once per visit. */
   let boardCard: { key: string; card: CoordinatorProgressCard; workerModel?: RouterWorkerModelControl;
-    deliverables?: { destroy(): void } } | undefined;
+    resourceCharter?: RouterResourceCharterControl; deliverables?: { destroy(): void } } | undefined;
+  let paperShowcase: { path: string; handle: ProjectPaperShowcaseHandle } | undefined;
+  let paperShowcaseGeneration = 0;
+  let paperShowcaseLoadingPath = '';
   /* A task history open over the board re-reads when the shown board advances. */
   let shownBoardRevision = 0;
   const boardListeners = new Set<() => void>();
   const subscribeBoard = (changed: () => void) => { boardListeners.add(changed); return () => { boardListeners.delete(changed); }; };
   function dropBoardCard() {
-    boardCard?.workerModel?.destroy(); boardCard?.deliverables?.destroy(); boardCard?.card.el.remove();
-    boardCard = undefined; shownBoardRevision = 0;
+    boardCard?.workerModel?.destroy(); boardCard?.resourceCharter?.destroy(); boardCard?.deliverables?.destroy(); boardCard?.card.el.remove();
+    boardCard = undefined; shownBoardRevision = 0; renderedBoard = '';
+    paperShowcaseGeneration++;
+    paperShowcaseLoadingPath = '';
+    paperShowcase?.handle.destroy(); paperShowcase = undefined;
+  }
+  function mountPaperShowcase(path: string, factory: NonNullable<typeof createPaperShowcase>) {
+    paperShowcase?.handle.destroy();
+    paperShowcase = {
+      path,
+      handle: factory({ projectPath: path, variant: 'coordinator', attachTo: ports.canvas }),
+    };
+    if (!paperShowcase.handle.el.hidden && paperShowcase.handle.el.parentNode !== ports.canvas) {
+      ports.canvas.prepend(paperShowcase.handle.el);
+    }
+  }
+  function ensurePaperShowcase(card: NonNullable<typeof boardCard>, path: string) {
+    if (paperShowcase?.path === path) return;
+    if (createPaperShowcase) {
+      paperShowcaseGeneration++;
+      paperShowcaseLoadingPath = '';
+      mountPaperShowcase(path, createPaperShowcase);
+      return;
+    }
+    if (paperShowcaseLoadingPath === path) return;
+    paperShowcase?.handle.destroy();
+    paperShowcase = undefined;
+    const ticket = ++paperShowcaseGeneration;
+    paperShowcaseLoadingPath = path;
+    void import('./paper/project-paper-showcase').then(({ createProjectPaperShowcase }) => {
+      createPaperShowcase = createProjectPaperShowcase;
+      if (ticket === paperShowcaseGeneration) paperShowcaseLoadingPath = '';
+      if (!alive || ticket !== paperShowcaseGeneration || boardCard !== card) return;
+      mountPaperShowcase(path, createProjectPaperShowcase);
+    }).catch(error => {
+      if (ticket === paperShowcaseGeneration) paperShowcaseLoadingPath = '';
+      console.warn('[ProjectCoordination] paper showcase unavailable', error);
+    });
   }
   /* Each task of the board expands to its reports and files. The helper loads on
    * the board's first paint, off the startup path, and lives as long as the card. */
@@ -237,10 +315,9 @@ export function createProjectCoordinationSurface(ports: {
   function recoverBinding() {
     if (document.visibilityState !== 'hidden' && !recover()) unreadInView?.();
   }
-  window.addEventListener('online', recoverBinding);
-  document.addEventListener('visibilitychange', recoverBinding);
+  const stopWake = getSharedPageWakeCoordinator().onWake(recoverBinding, { immediate: true });
   // Painted facts carry no language, so a switch repaints the row and the board in the new one.
-  const repaintLanguage = () => { rendered = ''; void refresh(true); };
+  const repaintLanguage = () => { rendered = ''; renderedBoard = ''; void refresh(true); };
   window.addEventListener('tofu:language-change', repaintLanguage);
   async function refresh(force = false) {
     if (!alive) return;
@@ -269,7 +346,7 @@ export function createProjectCoordinationSurface(ports: {
         if (ports.mode !== 'canvas' && scope && norm(ports.sidebarPath()) === norm(scope.path)) paintSidebarPending(scope.path);
         else if (setup) paintSidebarSetup();
         else ports.sidebar.replaceChildren();
-        ports.canvas.replaceChildren(); finishedOpen = false; rendered = '';
+        ports.canvas.replaceChildren(); finishedOpen = false; rendered = ''; renderedBoard = '';
         lastReport = undefined; acknowledgedTurnId = ''; settled = undefined; confirmedCoordinator = '';
       } else {
         // The previous conversation's canvas must not remain while the new
@@ -288,7 +365,7 @@ export function createProjectCoordinationSurface(ports: {
     if (flight) { pending = true; return; }
     const controller = new AbortController();
     flight = controller; pending = false;
-    if (boardCard?.card.invalidateEvidence()) rendered = '';
+    if (boardCard?.card.invalidateEvidence()) { rendered = ''; renderedBoard = ''; }
     const own = generation;
     const valid = () => alive && own === generation && norm(scope.currentPath()) === norm(scope.path)
       && (ports.mode === 'sidebar' || !scope.currentConversation || scope.currentConversation() === scope.currentConversationId);
@@ -301,11 +378,33 @@ export function createProjectCoordinationSurface(ports: {
     const allReads = projectReads.all;
     let reportSettled = false;
     void projectReads.reports.then(() => { reportSettled = true; }, () => { reportSettled = true; });
+    /* Owner names and the all-coordinators overview come from one owner-wide
+     * summary joined through the presence epoch cache. A slow or failed summary
+     * never holds the board's first paint: the board paints with role/folder
+     * fallbacks and repaints when the summary settles. */
+    let ownerSummary: CoordinationSummary | undefined;
+    const ownerSummaryRead = scope.summary
+      ? read(() => scope.summary!(controller.signal)).catch(() => undefined)
+      : null;
+    if (ownerSummaryRead) {
+      void ownerSummaryRead.then(value => {
+        if (!valid()) return;
+        ownerSummary = value && typeof value === 'object' ? value : undefined;
+        void allReads.then(results => { if (valid() && own === generation) void paint(results); });
+      });
+    }
     /* `resumed` repaints from settled reads inside a conversation switch; the
      * conversation list it would refresh has not changed. */
     const paint = async (results: ProjectReads, detailsPending = false, resumed = false, reportPending = false) => {
       const [bindingRead, progressRead, reportRead] = results;
       if (!valid()) return;
+      const ownerInfo = ports.owner?.(scope.path);
+      const ownerIdentity: CoordinatorOwnerIdentity = {
+        kind: ownerInfo?.kind ?? 'project', projectPath: scope.path, folderName: ownerInfo?.folderName,
+      };
+      const ownerLabel = coordinatorOwnerLabel(ownerIdentity, ownerSummary);
+      const overview = buildCoordinatorOverview(ownerSummary, path =>
+        (norm(path) === norm(scope.path) ? ownerIdentity.folderName : ports.owner?.(path)?.folderName));
       if (bindingRead.status === 'rejected' && (ports.canvas.childElementCount || ports.mode === 'sidebar' && ports.sidebar.childElementCount)) {
         const failure = apiFailure(bindingRead.reason);
         console.warn(`[ProjectCoordination] Binding read failed: code=${failure.code ?? 'unknown'} status=${failure.status} requestId=${failure.requestId ?? 'unknown'}`);
@@ -313,6 +412,7 @@ export function createProjectCoordinationSurface(ports: {
          * against the binding this mount already painted from a successful read:
          * keep it usable and unflagged until a recovery or project signal re-reads. */
         if (bindingConfirmed && !bindingFailed && isTransientApiFailure(bindingRead.reason)) {
+          if (boardCard?.card.invalidateEvidence()) { rendered = ''; renderedBoard = ''; }
           bindingStale = true; return;
         }
         bindingFailed = true;
@@ -365,10 +465,30 @@ export function createProjectCoordinationSurface(ports: {
       // A Coordinator without a progress port (the Router Watchdog) has no board to show.
       const coordinatorChat = ports.mode !== 'sidebar' && binding?.availability === 'available'
         && binding.conversationId === scope.currentConversationId ? binding.conversationId : '';
-      if (coordinatorChat && scope.progress && !createBoard) {
-        try { ({ createCoordinatorProgress: createBoard } = await import('./coordinator-progress')); }
-        catch (error) { console.warn('[ProjectCoordination] board view unavailable', error); }
-        if (!valid()) return;
+      if (coordinatorChat && scope.progress) {
+        const needBoard = !createBoard;
+        const needWorkerModel = !createWorkerModel;
+        const needResourceCharter = !createResourceCharter;
+        if (needBoard || needWorkerModel || needResourceCharter) {
+          const [boardMod, workerMod, charterMod] = await Promise.all([
+            needBoard ? import('./coordinator-progress').catch(error => {
+              console.warn('[ProjectCoordination] board view unavailable', error);
+              return undefined;
+            }) : undefined,
+            needWorkerModel ? import('./router-worker-model').catch(error => {
+              console.warn('[ProjectCoordination] worker model control unavailable', error);
+              return undefined;
+            }) : undefined,
+            needResourceCharter ? import('./router-resource-charter').catch(error => {
+              console.warn('[ProjectCoordination] resource charter control unavailable', error);
+              return undefined;
+            }) : undefined,
+          ]);
+          if (boardMod) createBoard = boardMod.createCoordinatorProgress;
+          if (workerMod) createWorkerModel = workerMod.createRouterWorkerModel;
+          if (charterMod) createResourceCharter = charterMod.createRouterResourceCharter;
+          if (!valid()) return;
+        }
       }
       const boardViewUnavailable = !!(coordinatorChat && scope.progress && !createBoard);
       const progress = progressRead.status === 'fulfilled' ? progressRead.value : null;
@@ -382,6 +502,16 @@ export function createProjectCoordinationSurface(ports: {
       const translation = progressBoard ? progress?.translation : undefined;
       const workEvidence = progressBoard && !detailsPending && !resumed ? progress?.workEvidence : undefined;
       const progressEvidence = progressBoard && !detailsPending && !resumed ? progress?.progressEvidence : undefined;
+      const progressOpenQuestions = progressBoard && !detailsPending && !resumed ? progress?.openQuestions : undefined;
+      const progressWaitDiagnostics = progressBoard && !detailsPending && !resumed ? progress?.waitDiagnostics : undefined;
+      const progressStalledTaskKeys = progressBoard && !detailsPending && !resumed ? progress?.stalledTaskKeys : undefined;
+      const progressOrphanedTaskKeys = progressBoard && !detailsPending && !resumed ? progress?.orphanedTaskKeys : undefined;
+      const progressUnverifiedTaskKeys = progressBoard && !detailsPending && !resumed ? progress?.unverifiedTaskKeys : undefined;
+      const progressKeyBuckets = progressStalledTaskKeys !== undefined || progressOrphanedTaskKeys !== undefined
+        || progressUnverifiedTaskKeys !== undefined
+        ? { stalledTaskKeys: progressStalledTaskKeys, orphanedTaskKeys: progressOrphanedTaskKeys,
+            unverifiedTaskKeys: progressUnverifiedTaskKeys }
+        : undefined;
 
       const returnedReport = reportRead.status === 'fulfilled' ? reportRead.value : undefined;
       const reportMatches = !returnedReport || !!binding && typeof returnedReport.projectPath === 'string'
@@ -398,13 +528,17 @@ export function createProjectCoordinationSurface(ports: {
       // A settled non-unread report changes no visible fact, so it must not
       // replace the row or its focus. Unread state and failures do.
       const visibleReport = report?.unread ? report : null;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressUnavailable, boardViewUnavailable, visibleReport,
+      const live = binding?.availability === 'available'
+        ? ports.liveActivity?.(binding.conversationId) ?? null
+        : null;
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressStalledTaskKeys, progressOrphanedTaskKeys, progressUnverifiedTaskKeys, progressUnavailable, boardViewUnavailable, visibleReport, live, ownerLabel, overview,
         reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;
       bindingConfirmed = bindingRead.status === 'fulfilled';
 
-      const boardScroll = ports.canvas.querySelector('.coordinator-progress-body')?.scrollTop ?? 0;
+      const boardScroll = boardOpen && boardCard && ports.mode !== 'sidebar' && boardCard.card.el.isConnected
+        ? ports.canvas.querySelector('.coordinator-progress-body')?.scrollTop ?? 0 : 0;
       const focused = document.activeElement;
       const focusHost = focused && ports.sidebar.contains(focused) ? ports.sidebar
         : focused && ports.canvas.contains(focused) ? ports.canvas : null;
@@ -424,16 +558,21 @@ export function createProjectCoordinationSurface(ports: {
         if (boardCard?.key !== boardKey) {
           dropBoardCard();
           // The Worker model sits in the board's footer beside Manage work, not on a line of its own.
-          const workerModel = scope.workerModel ? createRouterWorkerModel(scope.workerModel, scope.path) : undefined;
-          boardCard = { key: boardKey, workerModel, card: createBoard({
-            open: boardOpen, finishedOpen, footer: workerModel?.el,
+          const workerModel = scope.workerModel && createWorkerModel ? createWorkerModel(scope.workerModel, scope.path) : undefined;
+          const resourceCharter = scope.resourceCharter && createResourceCharter ? createResourceCharter(scope.path, scope.resourceCharter) : undefined;
+          const footerNodes = [workerModel?.el, resourceCharter?.el].filter((node): node is HTMLDivElement => !!node);
+          boardCard = { key: boardKey, workerModel, resourceCharter, card: createBoard({
+            open: boardOpen, finishedOpen,
+            footer: footerNodes.length === 1 ? footerNodes[0] : footerNodes.length > 1 ? footerNodes : undefined,
             toggle: open => { boardOpen = open; }, toggleFinished: open => { finishedOpen = open; },
           }) };
           attachTaskDeliverables(boardCard, scope, coordinatorChat);
         }
       } else dropBoardCard();
       ports.sidebar.replaceChildren();
-      for (const child of [...ports.canvas.childNodes]) if (child !== boardCard?.card.el) child.remove();
+      for (const child of [...ports.canvas.childNodes]) {
+        if (child !== boardCard?.card.el && child !== paperShowcase?.handle.el) child.remove();
+      }
       if (ports.mode !== 'canvas' && norm(ports.sidebarPath()) === norm(scope.path)) {
         const available = binding?.availability === 'available';
         if (available) coordinatorByPath.set(norm(scope.path), binding!.conversationId);
@@ -458,13 +597,21 @@ export function createProjectCoordinationSurface(ports: {
         mark.setAttribute('aria-hidden', 'true'); mark.append(coordinationMark());
         const body = document.createElement('span'); body.className = 'coordination-leader-body';
         const leader = document.createElement('span'); leader.className = 'coordination-leader-label';
-        leader.textContent = t('projectCoordination.coordinator'); body.append(leader);
+        leader.textContent = ownerLabel || t('projectCoordination.coordinator'); body.append(leader);
         const meta = document.createElement('span'); meta.className = 'coordination-leader-meta';
         if (available) {
-          meta.textContent = detailsPending ? t('common.loading')
+          const baseMeta = detailsPending ? t('common.loading')
             : progressUnavailable ? t('projectCoordination.boardUnavailable')
-            : coordinatorProgressHeadline(progressBoard, progressEvidence) ?? t('projectCoordination.sidebarIdle');
-          if (progressBoard) row.title = `${t('projectCoordination.openCoordinator')} · ${coordinatorProgressText(translation, progressBoard.summary)}`;
+            : coordinatorProgressHeadline(progressBoard, progressEvidence, progress?.taskKeys, 'sidebar', progressKeyBuckets)
+              ?? t('projectCoordination.sidebarIdle');
+          meta.textContent = live?.label
+            ? (progressBoard ? `${baseMeta} · ${live.label}` : live.label)
+            : baseMeta;
+          if (live?.streaming) row.dataset.liveBusy = 'true';
+          const titleParts = [t('projectCoordination.openCoordinator')];
+          if (progressBoard) titleParts.push(coordinatorProgressText(translation, progressBoard.summary));
+          if (live?.title || live?.label) titleParts.push(live.title || live.label);
+          row.title = titleParts.join(' · ');
         } else {
           meta.textContent = t(!binding ? 'projectCoordination.error' : binding.availability === 'unbound'
             ? 'projectCoordination.unbound' : 'projectCoordination.unavailable');
@@ -520,18 +667,112 @@ export function createProjectCoordinationSurface(ports: {
       // The sidebar owns navigation only, never the active conversation canvas.
       if (ports.mode !== 'sidebar' && binding?.availability === 'available' && binding.conversationId === scope.currentConversationId) {
         if (boardCard) {
-          const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
-            : progressBoard ? { kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys, workEvidence, progressEvidence }
-              : { kind: 'empty' };
-          boardCard.card.render(view, { history, retry: invalidate, openWorker: navigate });
+          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressStalledTaskKeys, progressOrphanedTaskKeys, progressUnverifiedTaskKeys, ownerLabel, overview]);
+          if (boardSig !== renderedBoard) {
+            renderedBoard = boardSig;
+            const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable', ownerLabel }
+              : progressBoard ? {
+                  kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys,
+                  workEvidence, progressEvidence, openQuestions: progressOpenQuestions,
+                  waitDiagnostics: progressWaitDiagnostics,
+                  stalledTaskKeys: progressStalledTaskKeys, orphanedTaskKeys: progressOrphanedTaskKeys,
+                  unverifiedTaskKeys: progressUnverifiedTaskKeys, projectPath: scope.path, ownerLabel,
+                }
+                : { kind: 'empty', ownerLabel };
+            const prune = async (
+              opts?: { includeLimits?: boolean; onlyLimits?: boolean; onlyCancelled?: boolean },
+            ): Promise<CoordinatorProgressPruneResult> => {
+              const payload = opts?.onlyCancelled
+                ? { path: scope.path, prune_cancelled: true }
+                : opts?.onlyLimits
+                  ? {
+                      path: scope.path,
+                      prune_completed: false,
+                      prune_cancelled: false,
+                      prune_limits: true,
+                      prune_orphaned_dispatches: false,
+                    }
+                  : {
+                      path: scope.path,
+                      prune_completed: true,
+                      prune_cancelled: true,
+                      ...(opts?.includeLimits ? { prune_limits: true } : {}),
+                      prune_orphaned_dispatches: true,
+                    };
+              const result = scope.progress?.prune
+                ? await scope.progress.prune(payload)
+                : await transportRequest<CoordinatorProgressPruneResult>(
+                  '/api/v4/project/coordination/progress/prune',
+                  { method: 'POST', json: payload, onError: 'throw' },
+                );
+              invalidate();
+              return result;
+            };
+            const revive = async (
+              req: Omit<CoordinatorProgressReviveRequest, 'path'>,
+            ): Promise<CoordinatorProgressReviveResponse> => {
+              const payload: CoordinatorProgressReviveRequest = { path: scope.path, ...req };
+              const result = scope.progress?.revive
+                ? await scope.progress.revive(payload)
+                : await transportRequest<CoordinatorProgressReviveResponse>(
+                  '/api/v4/project/coordination/progress/revive',
+                  { method: 'POST', json: payload, onError: 'throw' },
+                );
+              invalidate();
+              return result;
+            };
+            const openQuestion = (question: { conversationId: string; turnId: string; ordinal?: number; guidanceId: string }) => {
+              type OpenAtQuestion = (conversationId: string, question: { turnId: string; ordinal?: number; guidanceId: string }) => void;
+              const openAt = readLiveRuntimeBinding('openConversationAtQuestion') as OpenAtQuestion | undefined;
+              if (openAt) {
+                openAt(question.conversationId, {
+                  turnId: question.turnId,
+                  ...(question.ordinal !== undefined ? { ordinal: question.ordinal } : {}),
+                  guidanceId: question.guidanceId,
+                });
+              } else {
+                navigate(question.conversationId);
+              }
+            };
+            const openOverview = () => {
+              void openCoordinatorOverview({ model: overview, openConversation: navigate }).catch(error => {
+                console.warn('[ProjectCoordination] coordinator overview unavailable', error);
+              });
+            };
+            const openAttentionItem = (target: { taskKey?: string; guidanceId?: string; conversationId?: string }) => {
+              const openCenter = readLiveRuntimeBinding('openAttentionCenter') as
+                | ((focus?: { taskKey?: string; guidanceId?: string; conversationId?: string }) => void)
+                | undefined;
+              if (typeof openCenter === 'function') {
+                openCenter({
+                  ...target,
+                  conversationId: target.conversationId || binding.conversationId,
+                });
+              } else if (target.guidanceId) {
+                const matched = progressOpenQuestions?.find(q => q.guidanceId.trim() === target.guidanceId?.trim());
+                if (matched) openQuestion(matched);
+              }
+            };
+            boardCard.card.render(view, {
+              history, retry: invalidate, openWorker: navigate, prune, revive, openQuestion, openAttentionItem, openOverview,
+            });
+          }
           if (progressBoard && progressBoard.revision !== shownBoardRevision) {
             const first = shownBoardRevision === 0;
             shownBoardRevision = progressBoard.revision;
             if (!first) for (const changed of [...boardListeners]) changed();
           }
+          if (scope.path && paperShowcase?.path !== scope.path) {
+            ensurePaperShowcase(boardCard, scope.path);
+          }
+          if (paperShowcase && !paperShowcase.handle.el.hidden && paperShowcase.handle.el.parentNode !== ports.canvas) {
+            ports.canvas.prepend(paperShowcase.handle.el);
+          }
           if (boardCard.card.el.parentNode !== ports.canvas) ports.canvas.append(boardCard.card.el);
-          const body = ports.canvas.querySelector('.coordinator-progress-body');
-          if (body) body.scrollTop = boardScroll;
+          if (boardOpen && boardScroll > 0) {
+            const body = ports.canvas.querySelector('.coordinator-progress-body');
+            if (body) body.scrollTop = boardScroll;
+          }
         } else if (boardViewUnavailable) {
           const warning = document.createElement('div'); warning.className = 'coordination-read-error';
           warning.setAttribute('role', 'status');
@@ -547,7 +788,7 @@ export function createProjectCoordinationSurface(ports: {
           // mounted but hidden (the office world), and an unseen report stays unread.
           const acknowledge = () => {
             if (!valid() || document.visibilityState === 'hidden' || acknowledgedTurnId === latest.turnId) return;
-            if (ports.canvas.checkVisibility?.() === false) return;
+            if (!isCanvasVisible(ports.canvas)) return;
             acknowledgedTurnId = latest.turnId; unreadInView = null;
             scope.reports!.markRead({ path: scope.path, conversationId: binding.conversationId,
               bindingRevision: binding.revision, turnId: latest.turnId })
@@ -652,8 +893,7 @@ export function createProjectCoordinationSurface(ports: {
   return { refresh, recover, coordinatorId, observeProgress, destroy() {
     alive = false; generation++; flight?.abort(); flight = null; pending = false; unreadInView = null;
     dropBoardCard();
-    window.removeEventListener('online', recoverBinding);
-    document.removeEventListener('visibilitychange', recoverBinding);
+    stopWake();
     window.removeEventListener('tofu:language-change', repaintLanguage);
     unsubscribe?.(); coordinatorByPath.clear(); settled = undefined; confirmedCoordinator = ''; boardListeners.clear();
     ports.sidebar.replaceChildren(); ports.canvas.replaceChildren();

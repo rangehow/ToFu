@@ -1,32 +1,28 @@
 /**
- * 消息平台 Settings tab: every chat platform in one collapsible group.
- * Responsibility: the platform sections (飞书, 大象, GitHub, 企业微信, QQ, 微信)
- * of the `messaging` panel, each collapsed by default with a one-line status
- * (connected, connecting, needs attention, disabled, not set up); expanding a
- * section shows that platform's own panel, which keeps its existing owner
- * (the retained 飞书 fields, dx-channel.ts, github-channel.ts, bot-channel.ts)
- * and its first-visit population (tab-activation.ts). The platform panels
- * stay separate fragments with their own `settingsTab_<platform>` ids; on the
- * first visit they are moved into their sections once.
- * Deep links keep working: `switchSettingsTab('<platform>')` (setting:dx,
- * setting:feishu, …) opens this tab and expands that platform.
- * Entry points: MESSAGING_PLATFORMS, isMessagingPlatform, populateMessagingTab
- * (registered as `_populateMessagingTab`), openMessagingPlatform, summarize.
- * Dependencies: the `Api.channels` facade, the coalesced server config read
- * (飞书 status), tab-activation, panel-read-session, i18n.
+ * 消息平台 Settings tab: every active chat platform in one collapsible group.
+ * Responsibility: the platform sections (飞书, 企业微信, QQ, 微信, Telegram,
+ * Webhook, GitHub) of the `messaging` panel, each collapsed by default with a
+ * one-line status (connected, connecting, needs attention, disabled, not set
+ * up); expanding a section shows that platform's own panel owned by
+ * bot-channel.ts or github-channel.ts and activated via tab-activation.ts.
+ * Deep links keep working: `switchSettingsTab('<platform>')` (setting:feishu,
+ * setting:telegram, setting:webhook, …) opens this tab and expands that platform.
  */
+import { apiFailure } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import type { AccountState } from '../../api/channels.generated';
-import type { ChannelsEndpoints } from '../../api/endpoint-registry/channels';
+import type { BotChannel, ChannelsEndpoints } from '../../api/endpoint-registry/channels';
 import { currentSettingsReadSession } from './panel-read-session';
-import { loadServerConfig } from './server-config-reader';
 import { activateIndependentSettingsTab } from './tab-activation';
 
-export const MESSAGING_PLATFORMS = ['feishu', 'dx', 'github', 'wecom', 'qq', 'wechat'] as const;
+export const MESSAGING_PLATFORMS = [
+  'feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook', 'github',
+] as const;
 export type MessagingPlatform = typeof MESSAGING_PLATFORMS[number];
-export type PlatformSummary = 'connected' | 'connecting' | 'attention' | 'disabled' | 'notSetUp';
+export type PlatformSummary = 'connected' | 'connecting' | 'attention' | 'disabled' | 'notSetUp' | 'unavailable';
 
+const BOT_STATUS_PLATFORMS: readonly BotChannel[] = ['feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook'];
 const CONNECTING = new Set<AccountState>(['starting', 'authorizing', 'disconnected']);
 
 interface SummaryAccount {
@@ -68,11 +64,20 @@ export function mountMessagingPlatforms(): void {
   }
 }
 
+function isUnavailableChannelError(error: unknown): boolean {
+  const failure = apiFailure(error);
+  if (failure.status === 409) return true;
+  const code = typeof failure.code === 'string' ? failure.code : '';
+  return code === 'unavailable' || code.endsWith('_unavailable');
+}
+
 function setStatus(platform: MessagingPlatform, summary: PlatformSummary): void {
   const node = document.getElementById(`msgPlatformStatus_${platform}`);
   if (!node) return;
   node.dataset.state = summary;
-  node.textContent = t(`settings.messaging.status.${summary}` as const);
+  node.textContent = summary === 'unavailable'
+    ? t('settings.dbStateDown')
+    : t(`settings.messaging.status.${summary}` as const);
 }
 
 function channelsApi(): ChannelsEndpoints | null {
@@ -84,19 +89,15 @@ function refreshStatuses(): void {
   const current = () => !session || session.isCurrent();
   const signal = session?.scope.signal;
   const apply = (platform: MessagingPlatform, read: Promise<PlatformSummary>) => {
-    void read.then((summary) => { if (current()) setStatus(platform, summary); }, () => undefined);
+    void read.then(
+      (summary) => { if (current()) setStatus(platform, summary); },
+      (error) => { if (current() && isUnavailableChannelError(error)) setStatus(platform, 'unavailable'); },
+    );
   };
-  void loadServerConfig(session).then((cfg) => {
-    if (!cfg || !current()) return;
-    const feishu = (cfg.feishu ?? {}) as { connected?: boolean; enabled?: boolean; app_id?: string };
-    setStatus('feishu', feishu.connected ? 'connected' : feishu.enabled ? 'attention'
-      : feishu.app_id ? 'disabled' : 'notSetUp');
-  });
   const api = channelsApi();
   if (!api) return;
-  apply('dx', api.dxAccount(signal).then((account) => summarize(account, !!(account.identity || account.loginMis))));
   apply('github', api.githubAccount(signal).then((account) => summarize(account, !!account.credential)));
-  for (const platform of ['wecom', 'qq', 'wechat'] as const) {
+  for (const platform of BOT_STATUS_PLATFORMS) {
     apply(platform, api.botAccount(platform, signal).then(
       (account) => summarize(account, !!(account.credential || account.appId))));
   }

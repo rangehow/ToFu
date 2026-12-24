@@ -1,305 +1,223 @@
-# Tofu Desktop Builds
+# Tofu desktop builds
 
-Standalone installers for Windows, macOS, and Linux — no Python, no conda, no terminal needed.
+Native Rust desktop packages for Linux, macOS and Windows.
 
-**One artifact (docs/modules/remote_execution.md):** this directory builds
-the desktop app (`tofu.spec` → `Tofu-Setup-*`, server + client + tray,
-~153 MB). Every install is a peer node that joins servers by pairing (owner
-decision 2026-11-15); there is no separate controlled-end build.
+**One artifact** ([remote execution](../docs/modules/remote_execution.md)):
+the bundle contains the application server, the desktop node/tray and the
+built web UI. Every install is a peer node that joins servers by pairing
+(owner decision 2026-11-15); there is no separate controlled-end build.
 
-## Quick Build (local)
+## Quick build
+
+Requirements: Rust (with the workspace toolchain), Node 22.12+, `npm`, `make`,
+and the platform packaging tools (`dpkg-deb` on Debian/Ubuntu, `hdiutil` on
+macOS, Inno Setup 6.3+ on Windows). On Windows, build
+and package from Git Bash (MSYS2 or Cygwin) so the POSIX packaging scripts can
+run; the native payload is still a normal Windows `.exe` tree.
 
 ```bash
-# 1. Install build dependencies
-pip install -r requirements.txt
-pip install -r desktop/requirements-desktop.txt
-
-# 2. Generate platform icons
-python scripts/gen_desktop_icons.py
-
-# 3. Build
-pyinstaller tofu.spec
-
-# Output: dist/Tofu/
-# Run:    dist/Tofu/Tofu        (Linux/macOS)
-#         dist/Tofu/Tofu.exe    (Windows)
+make desktop-bundle
 ```
 
-## What's included
+The script [`scripts/build_desktop_bundle.sh`](../scripts/build_desktop_bundle.sh)
+runs `make build-native`, builds the frontend, and stages the same runtime tree
+used by server releases
+([`scripts/stage_native_bundle.sh`](../scripts/stage_native_bundle.sh)).
 
-The installer bundles:
-- Python 3.12 runtime
-- Quart + the personal application dependencies
-- The local SQLite Storage Sidecar (the only desktop storage authority)
-- Playwright Python package (browser binary downloaded separately)
-- Frontend (HTML/CSS/JS — no build step)
-- Startup **role window** (bilingual zh/en): declares "this computer runs your Tofu
-  server" — and doubles as the computer-control panel (enable toggle, permission
-  tiers, connect-to-remote), the controls that used to be tray-only
-- Bilingual system tray with Open/Control panel/Computer Control/Quit controls
-- Auto-opens browser on startup
+Outputs:
 
-## First-Launch Experience
+| Host | Artifact |
+| --- | --- |
+| Linux | `dist/Tofu-<version>-linux-<arch>.tar.gz` |
+| macOS | `dist/Tofu-<version>-macos-<arch>.dmg` (unsigned local build) |
+| Windows | `dist/Tofu-<version>-windows-<arch>.exe` (per-user installer) |
 
-Every launch opens the **role window** (`desktop/role_window.py`, themed by
-`_tk_theme`, bilingual zh/en): it declares "this computer runs your Tofu server"
-and lists every server this node joined with its live link state. The window IS
-the control panel: computer-control toggle, permission tiers (read-only by
-default), "Join a server…" (paste a pairing link), leave a server, start at
-login and copy diagnostics, all the controls that used to be tray-only. Unchecking "Show this window at startup"
-sends future launches straight to the tray, which keeps a **Control panel…**
-item as the way back. Contract: `docs/modules/remote_execution.md`.
+Use `--skip-build` to package binaries that are already built, `--bin-dir DIR`
+to point at a specific Cargo target output directory (used by CI), or `--out DIR`
+to change the output root. `--deb` additionally builds the Debian package
+through `desktop/build-deb.sh`; that package installs under `/opt/Tofu`, so use
+the tarball when the application root must be writable by the user. Every
+packaging path verifies the built frontend bundle with
+`scripts/frontend_bundle_digest.mjs` before and after staging, and writes
+`.sha256` and `.attestation.json` files beside the package.
 
-**Live status (2026-11-10).** The panel is built once and refreshed in place
-every few seconds: the server card shows whether the server child is starting,
-running, or stopped (with its exit code and an **Open log** button), and the
-computer-control card shows why enabling failed or how the in-process agent's
-link to the local server is doing. Toggles are antialiased switches
-(`_tk_theme.Switch`), and pixel sizes follow the DPI scale. The in-process
-agent authenticates to the server child with one launcher-minted capability
-(`lib/desktop_wire/process_agent_token.py`), passed through the child environment and
-removed from it at server boot so tool subprocesses never inherit it.
+Linux tarballs and Debian packages use the ELF architecture of the staged
+launcher. Cross builds can pass an ARM64 or x86-64 output directory via
+`--bin-dir`. Packaging stops if any bundled Tofu binary targets another CPU.
 
-**Tray-first (2026-08-04).** On Windows the tray icon starts BEFORE the role
-window can ever hide: pystray's `icon.run()` owns the main thread from second
-zero, while a dedicated tk host thread (`desktop/_tk_host.py`) owns every
-window and dialog (tray callbacks marshal window work to it). Both the
-in-window "Minimize to tray" button and the title-bar minimize hide the window
-to the already-running tray — an earlier window-then-tray sequence made
-"minimize to tray" structurally impossible (the tray did not exist yet) and
-the window vanished. Off Windows (macOS demands the main thread for both
-frameworks) the legacy window-then-tray sequence stands. The native surface
-resolves an explicit per-platform font stack (the tk default fell through to
-SimSun serif on Chinese-locale Windows) and `detect_lang()` understands
-Windows display-name locales (`Chinese (Simplified)_China` → zh).
+## What is included
 
-**High-DPI (Windows).** The packaged `Tofu.exe` declares `PerMonitorV2` in
-`desktop/windows.manifest` (wired through `tofu.spec`), so Windows renders the
-window at the monitor's device scale instead of bitmap-stretching a DPI-unaware
-process at 125%/150%/200%. Tk 8.6 freezes `tk scaling` when its interpreter
-starts, so `_tk_theme.apply_dpi_scale()` re-anchors it from `GetDpiForWindow`
-before any widget is built; the result is recorded in `desktop.log` as
-`dpi: awareness=per-monitor-v2 monitor_dpi=… tk_dpi_before=… tk_dpi=… scale=…`. The launcher
-opens the system browser for the web UI, so the page's CSS pixels/DPR are the
-browser's responsibility (no WebView device-scale setting exists here). Tk 8.6
-has no live `WM_DPICHANGED` relayout: a window dragged between monitors with
-different scaling stays crisp at its launch scale until it is reopened.
+- `Tofu` — the `tofu` binary copied under its desktop name; argv[0] starts the
+  desktop launcher (`packages/tofu-cli/src/desktop_launcher.rs`). Native Windows
+  builds use `Tofu.exe` and the `.exe` payload names.
+- `bin/` (with `target/release/` compatibility links on Unix) contains `tofu`, `tofu-manager`,
+  `tofu-server`, `tofu-db`, `tofu-sql-authority`, `tofu-overleaf-mcp`,
+  `tofu-node`, `tofu-fabric`, plus multicall aliases `tofu-engine`, `tofu-mcp-host`, and
+  `tofu-project-cli` (hardlinked to `tofu-server` with automatic copy fallback).
+- `static/` — the built browser application (pruned to files referenced by
+  `static/vite/manifest.json` and digest-verified).
+- `contracts/` — runtime contracts (`storage_v2.json`,
+  `native_storage_connection_v2.json`, `tofudb_ir_v1.json`,
+  `release_signing_public_v1.json`), `VERSION`, and `.tofu-prebuilt`.
+- `install.sh` and `tofu.desktop` on Linux only (never bundled inside macOS
+  `Tofu.app`); `README-Windows.txt` and `Create-Tofu-Shortcut.ps1` on Windows.
 
-The **installer only ships files and launches the app** — it never shells out to
-download components (a PyInstaller `--onedir` bundle has no standalone
-`python.exe`, so the old installer `[Run]` step that called
-`_internal\python.exe -m playwright install` was dead code that also silently
-downloaded nothing). Instead, on first launch the **app itself** shows a dialog
-asking which optional components to download.
+For a local resource center check, run `./bin/tofu fabric self-check </dev/null`
+from the extracted runtime root (on macOS, `Tofu.app/Contents/Resources`).
+On Windows, open the install directory, run `.\Tofu.exe --help` once to create
+the aliases, then run `'{}' | .\bin\tofu.exe fabric self-check` in PowerShell.
+Check for `"ok":true` and `resource-center` in the result. Pairing and access
+to a second device require a separate connection test.
 
-The dialog is the branded **component manager** (`desktop/post_install.py` on
-`desktop/_tk_theme.py`): it follows the OS light/dark mode, speaks English or
-Chinese by OS locale (`TOFU_THEME` / `TOFU_LANG` override), and — critically —
-**stays open during installation with a live per-component status row and an
-overall progress bar**. (The original flow closed the window and downloaded
-~165 MB invisibly on a background thread; failures were only written to a log
-file.) Success and failure messages are shown in the window, and the same
-manager is reachable later from the tray menu. The Windows wizard itself
-(2026-08-04 redesign, `desktop/installer.nsi.tmpl`) is a fully custom
-nsDialogs wizard — flat brand-purple header band with the tofu cube and version,
-Segoe UI / Microsoft YaHei labels on the native dialog face, a marquee
-progress bar (no 3316-line log pane), `/SOLID lzma` (~153→120 MB), DPI-aware chrome, bilingual en/zh, `/S` silent installs, and
-Add/Remove-Programs registration. Its page art is rendered at wrap time by
-`lib/desktop_dist/installer_art.py`; the CI's Inno authoring keeps the
-classic wizard with the branded sidebar bitmap, and the macOS DMG window
-is branded as well (`scripts/gen_desktop_icons.py` emits the wizard
-bitmaps and the DMG window art alongside the icons).
+`Tofu` starts the application's `tofu-manager` on loopback, asks it to start
+the worker (storage, engine and resident services), opens the default browser
+when the worker is ready, and runs `tofu-node --tray --local-server` for the
+system tray, pairing and the local device link. Quitting the tray stops the
+worker and the manager. `TOFU_DESKTOP_AGENT_TOKEN` is a one-shot process
+capability minted by the launcher, handed through the manager environment to
+the worker and the local node, and accepted only at the desktop poll boundary;
+it is never stored.
 
-| Component | Size | Default | Purpose |
-|---|---|---|---|
-| **Browser Engine (Chromium)** | ~150 MB | ✅ Recommended | Enables JS-rendered page fetching and browser automation |
+Useful launcher flags:
 
-The desktop application always uses the local SQLite Sidecar. Distributed
-deployments connect the Sidecar to platform-managed PostgreSQL through server
-configuration; a desktop component installer never owns database provisioning.
-
-When frozen, the Chromium download relaunches `Tofu.exe` with
-`TOFU_PLAYWRIGHT_INSTALL=1` (handled in `desktop/launcher.py`), which drives the
-bundled `playwright` package in-process — the correct way to reach the
-interpreter inside a onedir bundle.
-
-Users can skip and install later via the tray menu: **Right-click → Install Components...**
-
-If both are skipped, the app still works — it uses SQLite for storage and skips browser-dependent features.
-
-## Install location & writable data
-
-The Windows installer installs **per-user** to
-`%LOCALAPPDATA%\Programs\Tofu` (`PrivilegesRequired=lowest`, no UAC/admin
-prompt). This matters: the app keeps its `data/` (config and SQLite DB) and
-`logs/` **next to the executable**, so the install dir must be
-user-writable. A `Program Files` install under `lowest` privileges is NOT
-writable and used to crash the app on first launch. If the exe dir ever ends up
-read-only anyway, the backend falls back to a per-user data dir
-(`%LOCALAPPDATA%\Tofu`) — see `lib/runtime/runtime_paths.py`.
-
-## Architecture
-
-```
-dist/Tofu/
-├── Tofu(.exe)        ← Main executable (system tray launcher)
-├── _internal/        ← Frozen Python + all packages + app code
-│   ├── static/       ← Frontend assets
-│   ├── index.html
-│   ├── lib/          ← Backend logic and Storage Sidecar client
-│   ├── routes/       ← Quart blueprints
-│   └── ...
-└── data/             ← User data (created on first run, portable)
-    ├── config/       ← Server config, API keys
-    └── tofu.db       ← Local SQLite authority
+```bash
+Tofu --no-tray          # server and desktop window only
+Tofu --no-browser       # server and tray only (background/login startup)
+Tofu --browser-tab      # open in the default browser tab instead of standalone app window
+Tofu --stop             # gracefully stop a running desktop instance for this install
+Tofu --port 15001       # explicit loopback port (default 15000 auto-switches if busy)
+Tofu --project PATH     # run a checkout or a relocated bundle
 ```
 
-## Database Strategy
+Set `TOFU_DESKTOP_WINDOW_MODE=browser` to always open Tofu in your default
+browser tab instead of standalone Chromium `--app=` window mode, or `TOFU_LANG=zh|en`
+to override OS locale detection for the splash screen and system tray.
 
-The desktop build always uses its local SQLite Storage Sidecar. It neither
-downloads nor starts PostgreSQL and it never silently switches authorities.
-Enterprise deployments connect server-side Sidecars to platform-managed,
-TLS-verified PostgreSQL/Redis; the desktop package remains a client and does
-not provision those services.
+## Linux
 
-## Product names
+Extract the tarball and run the per-user integration script:
 
-**Tofu** is the one desktop product; its release assets start with `Tofu-`.
-`tofu-agent` is the distinct AI runtime SDK. Windows keeps the existing install
-directory and uninstall identity, and macOS keeps its bundle identifier, so
-upgrades retain settings and replace the existing installation.
-
-## Local Windows installer design builds (NSIS)
-
-To iterate on `desktop/installer.nsi.tmpl` or the wizard art, reuse a trusted
-frozen Windows payload (`Tofu.exe` and `_internal/` together), such as the
-server builder's extracted payload or an existing Windows `dist/Tofu` for the
-same `VERSION`. Rewrap it from a source checkout on Linux with Pillow and
-`makensis` installed (`TOFU_MAKENSIS` can point to an existing compiler):
-
-```sh
-.venv/bin/python3 -m lib.desktop_dist.winbuilder \
-  --payload-dir /path/to/frozen/Tofu --output-dir output/windows-installer
-sha256sum output/windows-installer/Tofu-Setup-"$(cat VERSION)"-win64.exe
+```bash
+tar -xzf Tofu-<version>-linux-x86_64.tar.gz -C Tofu
+cd Tofu
+./install.sh --autostart     # menu entry, icon and login startup
+./install.sh --uninstall     # remove owned entries, keep the bundle and data
 ```
 
-This uses the same template and art as the server's NSIS build, including the
-explicit initialization of the wizard's temporary directory before extracting
-its bitmaps. It does not rebuild the application, provision the Wine toolchain,
-write the distribution store, or trigger GitHub CI. The GitHub release installer
-uses Inno Setup and is not a substitute for testing this wizard. The executable
-printed by the command is unsigned; test on a disposable Windows VM as a
-standard user. Verify that the welcome page opens without a bitmap error, step
-through install and launch, compare the app diagnostics' `build revision:` with
-the frozen payload's revision, then check interactive uninstall. The installed
-app reports the **payload** revision; the installer SHA-256 distinguishes
-rewraps that use the same payload.
-
-### Language and encoding (Windows)
-
-`desktop/windows.manifest` declares `activeCodePage=UTF-8` (Windows 10 1903+),
-so the frozen process runs with ANSI code page 65001 and every
-locale-defaulted text read decodes UTF-8. Tofu always writes UTF-8; without
-this declaration a Chinese Windows (cp936) decoded its own state as GBK and
-startup phase 5 failed with `UnicodeDecodeError: 'gbk' codec can't decode byte
-0x94`. `PYTHONUTF8=1` is not a substitute: the PyInstaller bootloader pins
-`utf8_mode=0`, so the variable is ignored in the shipped exe. Readers of user
-project files keep `errors='replace'`, so a legacy GBK file shows mojibake
-instead of failing. Child processes inherit the UTF-8 code page, so a legacy
-tool that prints GBK is decoded with replacement characters.
-
-## CI / Automated Builds
-
-A push to `main` triggers `.github/workflows/build-desktop.yml` when `VERSION`
-does not have a complete release. The matching `CHANGELOG.md` entry is required.
-There is no tag-push trigger. The workflow produces:
-- `Tofu-Setup-<ver>-win64.exe` — Windows installer (Inno Setup)
-- `Tofu-<ver>-macos-arm64.dmg` — macOS disk image, Apple Silicon
-- `Tofu-<ver>-macos-x86_64.dmg` — macOS disk image, Intel
-- `Tofu-<ver>-linux-{x86_64,aarch64}.deb` — **primary Linux installer** (Debian/Ubuntu):
-  installs to `/opt/Tofu` with a system-wide menu entry and icon; user data
-  lives in `~/.local/share/Tofu` (the app never writes into `/opt`).
-  Install with `sudo apt install ./Tofu-<ver>-linux-{x86_64,aarch64}.deb`.
-  (Evaluated against AppImage, which lost on three axes: dpkg-deb ships in
-  the CI base image — no downloaded tooling; no FUSE at build time; and no
-  FUSE at RUN time, whereas type-2 AppImages need `libfuse2`, which
-  Ubuntu 22.04+ no longer installs by default.)
-- `Tofu-<ver>-linux-{x86_64,aarch64}.tar.gz` — Linux portable archive, the no-sudo /
-  non-Debian fallback (includes `install.sh` — per-user — which registers an
-  application-menu entry and themed icon; run it once after extracting)
-- `SHA256SUMS` — checksums covering all of the above
-
-The release is **published immediately and promoted to Latest** (`draft: false` +
-`make_latest`), so `…/releases/latest` resolves to it. Two native macOS DMGs are
-built (not a universal2 fat binary — the runner interpreter and some C-extension
-wheels are single-arch). A completeness gate refuses to publish unless all supported
-platform/architecture assets are present, so a partial build never ships as Latest.
-
-## Manual workflow dispatch
-
-Go to Actions → **Build Desktop** → **Run workflow**, select the trusted candidate
-ref, leave **Build and verify both macOS candidates** checked (`verify_macos_only:
-true`, the manual default), and leave the version override empty. Use a ref with
-a matching changelog entry. Only the frontend and native macOS build jobs run;
-no Git tag or GitHub Release is written. Unchecking that input enables the normal
-release flow, not a dry run.
+`install.sh` stages, locks and rolls back menu/icon/login entries; application
+data and the bundle are never deleted by uninstall. The optional `.deb`
+installs to `/opt/Tofu` and registers the menu entry and icon system-wide; its
+application root is root-owned, so the lifecycle manager needs a writable app
+root and the tarball remains the recommended user install.
 
 ## macOS release trust
 
-A signed checksum does not grant Gatekeeper trust. The desktop release builds
-only the full `Tofu.app` (PyInstaller) and two native DMGs (`create-dmg`), not a
-separate controlled-end DMG or a `.pkg`.
+`dist/desktop/Tofu.app` is a native app bundle; the launcher resolves
+`Contents/Resources` as the application root. Local builds are ad-hoc signed.
+`scripts/verify_macos_dmg.sh` is the release gate for the final image; it
+accepts `unsigned` for signing-paused builds or a Developer ID team id for a
+signed release.
 
-1. An authorized release owner must configure `MACOS_CERT_P12` (base64-encoded
-   Developer ID **Application** PKCS#12 including the private key) and
-   `MACOS_CERT_PASSWORD`, plus `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID` and
-   `MACOS_NOTARY_PASSWORD` (an app-specific password). The certificate and notary
-   account must belong to the same Apple Developer team. Do not use an ad-hoc,
-   development or Developer ID Installer certificate. The separate
-   `RELEASE_SIGNING_PRIVATE_KEY` and `RELEASE_SIGNING_PUBLIC_KEY` must still match
-   for publication of signed `SHA256SUMS`.
-2. Prepare the proposed new `VERSION` and matching changelog entry on a trusted
-   candidate branch, not `main` (a push to `main` can publish). On the approved
-   CI repository, run `gh workflow run build-desktop.yml --ref <candidate-ref>
-   -f verify_macos_only=true`. Each native architecture must sign via
-   PyInstaller, pass the frozen startup smoke, finish and sign the DMG, get an
-   **Accepted** Apple notarization result for the DMG, then staple it. CI checks
-   the final image integrity and signature, validates its ticket, and assesses
-   the DMG and the mounted app with Gatekeeper enabled. It also verifies the
-   mounted app's nested code signatures, bundle ID/version, and app/engine
-   architecture. Missing signing inputs or any failed check stop the job;
-   there is no unsigned publication fallback. The DMG holds the stapled ticket;
-   there is no separate downloadable app to notarize.
-3. Download the resulting CI artifacts (not a latest release). On a clean Mac
-   of each architecture with Gatekeeper enabled, compare the candidate DMG to
-   its `.verified.sha256` using `shasum -a 256 -c`, then verify the final DMG with
-   `bash scripts/verify_macos_dmg.sh <dmg> <arch> <version> <team-id>`. Open the
-   quarantined download in Finder, drag the app to Applications, and launch it.
-   Do not remove quarantine or override Gatekeeper if it fails; retain the
-   filename, SHA-256 and exact alert.
-4. Only after verification and separate approval, send that approved source
-   with its **new** version and matching changelog entry through the normal
-   release flow. The release build reruns the native checks. Its promotion job
-   requires both DMGs to match the bytes verified in that same run before
-   signing `SHA256SUMS` and promoting the release. Compare the published
-   and mirrored files to those digests. A source fix does not repair previously
-   downloaded DMGs. Windows Authenticode signing remains unconfigured in CI.
+## Data and logs
 
-## Adding New Optional Components
+The app keeps `data/`, `logs/` and other durable state under the application
+root when it is writable. When installed read-only (for example `/opt/Tofu`,
+macOS `Tofu.app`, or `C:\Program Files\Tofu`), the launcher and manager store
+durable data and logs under the per-user directory resolved by
+`packages/tofu-manager/src/datapaths.rs`:
 
-1. Create a new `Component` subclass in `desktop/post_install.py`
-2. Implement `is_installed()` and `install()` methods
-3. Add to `OPTIONAL_COMPONENTS` list
-4. Set `recommended = True` if it should be pre-checked in the dialog
+- Linux and macOS: `$XDG_DATA_HOME/Tofu` (default `~/.local/share/Tofu`)
+- Windows: `%LOCALAPPDATA%\Tofu` (fallback `%USERPROFILE%\AppData\Local\Tofu`)
 
-## Updating
+Override the runtime root explicitly with `TOFU_DATA_DIR`. Desktop lifecycle
+diagnostics are appended to `logs/desktop.log` and `logs/server-manager.log`
+under that root.
 
-The desktop build does not self-install updates, but on startup it does a
-best-effort check of the latest published release: when a newer version exists it
-shows a **Download update (&lt;tag&gt;)** item in the system-tray menu that opens the
-Releases page. The check runs on a daemon thread, is non-blocking, and fails
-silently when offline or rate-limited (see `_check_for_update` in
-`desktop/launcher.py`). Users then download and run the new installer — on macOS,
-pick the `.dmg` matching their chip (`-arm64` = Apple Silicon, `-x86_64` = Intel).
+## Verification
 
-Future: integrate [Sparkle](https://sparkle-project.org/) (macOS) or [winsparkle](https://winsparkle.org/) (Windows) for in-place delta updates.
+```bash
+make desktop-bundle
+dist/desktop/Tofu/Tofu --help          # Linux/macOS stage
+dist/desktop/Tofu/Tofu.exe --help      # Windows stage
+cargo test --locked --offline -p tofu-cli
+cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml \
+  --lib routes::devices::poll::tests::process_agent_polls_without_a_registry_record
+```
+
+For a packaging change, smoke-test install, launch, upgrade and uninstall on
+the affected platform. The release workflow builds the server runtime archives
+with the same staging script; desktop artifacts are built by this script.
+
+## Windows
+
+Open `Tofu-<version>-windows-x86_64.exe` and choose Install. The branded Inno
+Setup wizard detects any running Tofu services (`Tofu.exe`, `tofu-manager.exe`,
+`tofu-server.exe`, `tofu-engine.exe`, `tofu-db.exe`, `tofu-node.exe`), offers
+one-click force-close after a graceful storage flush (`Tofu.exe desktop --stop`),
+creates Start Menu and optional desktop shortcuts (`AppUserModelID: Tofu.Desktop.App`),
+optionally registers login autostart (`HKCU\...\Run\TofuAgent`), and offers to
+launch Tofu. The default directory is `%LOCALAPPDATA%\Programs\Tofu` (editable on
+fresh install, preserved automatically on in-place upgrade). Use Windows Installed
+apps to uninstall (running services are stopped cleanly; user data and logs stay
+intact). The EXE is unsigned and Windows may show a publisher warning.
+
+The build runs `ISCC.exe` from the PATH or the standard Inno Setup 6 directory.
+On an x86-64 Linux host with MinGW-w64, the Rust Windows GNU target and
+Wine with WoW64, install Inno Setup into the Wine prefix. Put the directory
+containing `ISCC.exe` on PATH and run in a graphical session or under Xvfb.
+
+```bash
+cargo build --locked --release --target x86_64-pc-windows-gnu \
+  --bin tofu --bin tofu-server --bin tofu-manager --bin tofu-db --bin tofu-node \
+  --bin tofu-fabric --bin tofu-sql-authority --bin tofu-overleaf-mcp
+npm run build:frontend
+bash scripts/build_desktop_bundle.sh --skip-build --bin-dir target/x86_64-pc-windows-gnu/release
+```
+
+An EXE-only binary directory selects Windows packaging. `scripts/build_desktop_bundle.sh`
+reads the PE target architecture (`x86_64` or `aarch64`) directly from `tofu.exe`
+rather than host `uname -m`, and `scripts/stage_native_bundle.sh` rejects PE
+(or macOS Mach-O) payloads that do not match the detected target architecture.
+Native Windows CI exercises installation, live-running in-place upgrade
+(failing explicitly if `/api/ready` never reaches `ready: true`), and removal
+on Windows itself.
+
+For a portable archive, run `scripts/build_desktop_bundle.sh --portable-zip`
+in Git Bash with PowerShell and .NET ZipFile. Extract the whole archive
+before opening `Tofu.exe`. Settings offers the installer only.
+
+Runtime behavior on Windows:
+- **Zero console popups, visible startup errors & anti-orphan process trees**:
+  `Tofu.exe` uses the GUI subsystem (attaching to a parent console only for
+  CLI invocations), writes lifecycle diagnostics to `logs\desktop.log`, and
+  surfaces any interactive startup failure in a native Win32 error dialog with
+  the exact error and log file paths (suppressed under `--no-browser --no-tray`
+  or `TOFU_DESKTOP_NO_DIALOG=1`). Background daemons (`tofu-server.exe`,
+  `tofu-engine.exe`, `tofu-db.exe`, `tofu-sql-authority.exe`, `tofu-node.exe`)
+  spawn with `CREATE_NO_WINDOW` and attach to Win32 Job Objects
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+- **Single-instance launch & native browser opening**: starting `Tofu.exe` a
+  second time for the same data root reuses the active instance and opens its
+  loopback URL via `ShellExecuteW` instead of colliding on the port.
+- **Graceful shutdown & clean tray teardown**: clicking **Quit** in the system
+  tray posts `WM_QUIT` to remove the Win32 notification icon cleanly, asks the
+  manager to drain `tofu-server.exe`, `tofu-engine.exe`, and storage via
+  supervised stdin EOF, and exits without leaving background processes.
+- **Writable portable folder or read-only install**: extracting to a writable
+  folder keeps `data/` and `logs/` beside `Tofu.exe`; installing read-only
+  under `C:\Program Files\Tofu` automatically stores state under
+  `%LOCALAPPDATA%\Tofu`.
+- **Shortcuts & login autostart**: run `.\Create-Tofu-Shortcut.ps1` (bundled in
+  the ZIP alongside `README-Windows.txt`) to create Desktop and Start Menu
+  shortcuts, or add `-Autostart` to register `Tofu.exe --no-browser` for login
+  startup via `bin\tofu-node.exe autostart --enable --app-path Tofu.exe --arg --no-browser --cwd <bundle_root>`
+  (`HKCU\...\Run`, avoiding any console window at login).
+
+The [installer definition](windows/Tofu.iss) consumes the checked native
+tree from `scripts/stage_native_bundle.sh`. The Windows job in
+`.github/workflows/desktop.yml` installs the compiled artifact, repeats
+installation in place, checks the frontend digest and binary inventory,
+exercises Resource Fabric, **launches `Tofu.exe --no-browser --no-tray`
+end-to-end and asserts `/api/ready` (`ready: true`), `/` Vite assets, and
+`data/tofudb-authority/CONTROL`**, then stops cleanly and uninstalls. A data
+file must survive both installation and removal before upload.

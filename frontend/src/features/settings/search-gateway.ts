@@ -1,6 +1,6 @@
 /* Settings → 搜索 → 搜索 API card.
  *
- * Renders the keyed search gateway (lib/search/search_gateway.py) from the
+ * Renders the keyed search gateway (packages/tofu-search/rust/src) from the
  * server-config projection `search.gateway` + `search.gateway_catalog`, and
  * collects the save payload. The card is shown only when a gateway catalog is
  * shipped (release-tiered bundle or user drop-in) or a custom gateway is

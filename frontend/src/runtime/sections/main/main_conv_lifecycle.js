@@ -35,6 +35,46 @@ function _conversationLoadFailureText(error) {
     ? `${withDetail}\nRequest ID: ${requestId}` : withDetail;
 }
 
+// A stale last-active id (deleted conversation, owner switch, cleared server
+// state) is normal boot input, not a user-visible failure. Only the explicit
+// navigation path may toast a missing conversation.
+function _conversationNotFound(error) {
+  const status = Number(
+    (error && (error.status || (error.problem && error.problem.status))) || 0,
+  );
+  return status === 404
+    || /conversation not found/i.test(String((error && error.message) || ''));
+}
+
+function _forgetRestoredConversation(id) {
+  conversations = conversations.filter(conversation => conversation.id !== id);
+  try { ConvCache.remove(id); } catch (_) { /* cache is best-effort */ }
+  try {
+    if (sessionStorage.getItem('tofu_activeConvId') === id) {
+      sessionStorage.removeItem('tofu_activeConvId');
+    }
+  } catch (_) { /* storage disabled */ }
+  try {
+    if (localStorage.getItem('tofu_lastActiveConvId') === id) {
+      localStorage.removeItem('tofu_lastActiveConvId');
+    }
+  } catch (_) { /* storage disabled */ }
+  renderConversationList();
+}
+
+function _recoverRestoredConversation(id) {
+  // The user may have chosen another conversation while the exact fetch was
+  // in flight; never yank them back to the boot fallback.
+  if (activeConvId && activeConvId !== id) return;
+  _forgetRestoredConversation(id);
+  if (activeConvId === id) activeConvId = null;
+  if (!activeConvId && conversations.length > 0) {
+    loadConversation(conversations[0].id, { restore: true });
+    return;
+  }
+  if (!activeConvId && typeof newChat === 'function') newChat();
+}
+
 // Fence authoritative link resolution against subsequent navigation (including drafts).
 const _projectConversationNavigation = createProjectConversationNavigation();
 
@@ -57,7 +97,7 @@ function newChat() {
     prevConv.imageGenEnabled = !!imageGenEnabled;
     prevConv.imageGenMode = !!imageGenMode;
     if (imageGenMode) {
-      prevConv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+      prevConv.imageGenModel = _igSelectedModel || '';
       prevConv.imageGenProviderId = _igSelectedProviderId || '';
       prevConv.imageGenCount = _igSelectedCount || 1;
       prevConv.imageGenAspect = _igSelectedAspect || '1:1';
@@ -74,7 +114,7 @@ function newChat() {
   composerTranslationStatus.refresh();
   renderComposerModelNotice(document.getElementById('composerModelNotice'), null);
   runtimeScope.updateBackgroundActivity?.({ refresh: false });
-  sessionStorage.removeItem('tofu_activeConvId');
+  try { sessionStorage.removeItem('tofu_activeConvId'); } catch (_) {}
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id,
   );
@@ -82,6 +122,7 @@ function newChat() {
   runtimeScope.PaperPreviewPresentation?.activateConversation(null);
   runtimeScope.Artifacts?.refreshConversationFiles?.();
   runtimeScope.activateTurnCtxConversation?.(null);
+  if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.refresh?.('');
   /* Show folder context in topbar when creating a new chat from folder view */
   const selectedFolderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : null;
   // New draft identity owns confirmed folder defaults once, even with text.
@@ -97,25 +138,21 @@ function newChat() {
   const topbarEl = document.getElementById("topbarTitle");
   const _newChatLabel = _conversationDisplayTitle(
     'New Chat', t('chat.newConversation'));
-  topbarEl.removeAttribute('data-i18n');
-  topbarEl.removeAttribute('data-i18n-once');
-  topbarEl.textContent = _newChatLabel;
+  if (topbarEl) {
+    topbarEl.removeAttribute('data-i18n');
+    topbarEl.removeAttribute('data-i18n-once');
+    topbarEl.textContent = _newChatLabel;
+  }
   renderConversationList();
   runtimeScope.DebugPresentationState?.clear();
-  /* The same first-class install CTA as the static shell markup. The devices store hides it once a browser
-     client is connected, including after this welcome screen is rebuilt by a new chat. */
-  const _welcomeBrowserInstallHtml = () =>
-    `<div class="welcome-browser-install" id="welcomeBrowserInstall">` +
-      `<div class="welcome-browser-install__copy">` +
-        `<strong data-i18n="welcome.installBrowserTitle">${escapeHtml(t('welcome.installBrowserTitle'))}</strong>` +
-        `<span data-i18n="welcome.installBrowserBody">${escapeHtml(t('welcome.installBrowserBody'))}</span>` +
-      `</div>` +
-      `<button type="button" class="ui-btn ui-btn--primary welcome-browser-install__action" data-i18n="welcome.installBrowserAction" data-tofu-action="openBrowserExtensionModal()">${escapeHtml(t('welcome.installBrowserAction'))}</button>` +
-    `</div>`;
-  /* Welcome screen: show folder indicator when new chat will be assigned to a folder */
-  document.getElementById("chatInner").innerHTML =
-    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div><div id="welcomeStudioLaunchpadHost"></div>${_welcomeBrowserInstallHtml()}</div>`;
-  runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
+  const chatInnerEl = document.getElementById("chatInner");
+  if (chatInnerEl) {
+    chatInnerEl.innerHTML =
+      `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2></div>`;
+  }
+  if (!(typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome())) {
+    runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
+  }
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
   renderPendingQueueUI(null);
@@ -125,19 +162,26 @@ function newChat() {
   // Project-Brain surfaces re-resolve through the local _updateProjectUI funnel.
   if (typeof runtimeScope.updateContextBar === 'function') runtimeScope.updateContextBar();
 }
-function loadConversation(id) {
+function loadConversation(id, options = {}) {
+  const restore = options && options.restore === true;
 
   // Delete this bridge with retained navigation; the typed owner resolves links
   // outside the loaded catalog without bypassing TurnStore transcript hydration.
   const missing = _projectConversationNavigation.resolveMissing(id, {
     contains: (key) => conversations.some((conversation) => conversation.id === key),
-    fetch: (key) => Api.conversations.get(key, { onError: 'throw' }),
+    fetch: (key) => Api.conversations.get(key, { query: { window: 1 }, onError: 'throw' }),
     merge: (row) => {
       _globalConvPageBoundary ||= _oldestGlobalConvBoundary(conversations);
       mergeConversationCatalogRows([row]);
     },
     navigate: loadConversation,
-    error: (error) => { if (typeof showToast === 'function') showToast(_conversationLoadFailureText(error), 'error'); },
+    error: (error) => {
+      if (restore && _conversationNotFound(error)) {
+        _recoverRestoredConversation(id);
+        return;
+      }
+      if (typeof showToast === 'function') showToast(_conversationLoadFailureText(error), 'error');
+    },
   });
   if (missing) return missing;
   let projectRestoreEligible = _conversationProjectController.begin();
@@ -170,9 +214,10 @@ function loadConversation(id) {
       imageGenMode: !!imageGenMode,
       humanGuidanceEnabled: !!humanGuidanceEnabled,
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
+      toolProfile: typeof getConversationToolProfile === 'function' ? getConversationToolProfile() : 'full',
     };
     if (imageGenMode) {
-      outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+      outgoingSettings.imageGenModel = _igSelectedModel || '';
       outgoingSettings.imageGenProviderId = _igSelectedProviderId || '';
       outgoingSettings.imageGenCount = _igSelectedCount || 1;
       outgoingSettings.imageGenAspect = _igSelectedAspect || '1:1';
@@ -206,7 +251,7 @@ function loadConversation(id) {
     _restoreCapturedComposerDraft(draft);
   }
   runtimeScope.updateBackgroundActivity?.({ refresh: false });
-  sessionStorage.setItem('tofu_activeConvId', id);
+  try { sessionStorage.setItem('tofu_activeConvId', id); } catch (_) {}
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id, id,
   );
@@ -214,6 +259,7 @@ function loadConversation(id) {
   runtimeScope.PaperPreviewPresentation?.activateConversation(id);
   runtimeScope.Artifacts?.refreshConversationFiles?.();
   runtimeScope.activateTurnCtxConversation?.(id);
+  if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.refresh?.(id);
   /* If loading a conv that doesn't belong to the active folder view, exit it */
   if (typeof getActiveFolderId === 'function' && getActiveFolderId()) {
     const _loadedConv = conversations.find(c => c.id === id);
@@ -231,8 +277,11 @@ function loadConversation(id) {
    * visit identity; a cold hydration restore reuses it. */
   projectRestoreEligible = _conversationProjectController.begin();
   _restoreConvProject(c, projectRestoreEligible);
-  document.getElementById("topbarTitle").textContent =
-    _conversationDisplayTitle(c.title, t('chat.newConversation'));
+  const topbarTitleEl = document.getElementById("topbarTitle");
+  if (topbarTitleEl) {
+    topbarTitleEl.textContent =
+      _conversationDisplayTitle(c.title, t('chat.newConversation'));
+  }
   /* PERF: Use fast-path O(1) active-class swap instead of O(N) full sidebar rebuild.
    * Full renderConversationList() is only needed when the conv isn't in the DOM yet
    * (e.g. newly created conversation). The fast path just moves the CSS .active class
@@ -266,6 +315,10 @@ function loadConversation(id) {
         }
         _resumePendingTranslations(id);
       } catch (error) {
+        if (restore && _conversationNotFound(error)) {
+          _recoverRestoredConversation(id);
+          return;
+        }
         c._turnSnapshotRequired = true;
         // The Surface's recovery banner reads the same typed failure so the
         // owner sees the server's own reason, not a generic spinner.
@@ -775,6 +828,7 @@ function _buildToolbarOverrides() {
     activeFlow: activeFlow || '',
     chatMode: (typeof chatMode !== 'undefined' ? chatMode : 'chat'),
     planMode: (typeof planMode !== 'undefined' ? !!planMode : false),
+    toolProfile: typeof getConversationToolProfile === 'function' ? getConversationToolProfile() : 'full',
     autoTranslate: !!autoTranslate,
     // OUTPUT-side translate target: the UI language the reply is rendered into
     // (model → human). The backend maps this code to a language name and
@@ -795,6 +849,7 @@ function _buildToolbarOverrides() {
     responses: Object.assign({}, config.responses || {}),
     compaction: Object.assign({}, config.compaction || {}),
     serverModel,
+    serverProvider: typeof serverProvider !== 'undefined' ? serverProvider : '',
   };
 }
 
@@ -826,7 +881,10 @@ function _buildConvConfigInputs(conv) {
   return {
     conv_settings: convSettings,
     overrides,
-    server_defaults: { serverModel },
+    server_defaults: {
+      serverModel,
+      serverProvider: typeof serverProvider !== 'undefined' ? serverProvider : '',
+    },
     is_active: isActive,
   };
 }

@@ -10,9 +10,11 @@ import { createButton } from '../../../ui';
 import { appendTaskTimePresentations } from '../task-time-presentations';
 import {
   type ConversationTurnAction,
+  type ConversationTurnActionViewModel,
   type ConversationTurnViewModel,
 } from '../../presentation/conversation-view-model';
 import { presentTurnExecutionTiming } from '../../presentation/turn-finish';
+import { summarizeTurnVerification } from '../../presentation/turn-verification-receipt';
 import type { ClassicConversationRendererPorts } from './ports';
 import {
   setManagedRichHtml,
@@ -29,14 +31,19 @@ import {
   timestampPresentation,
 } from './localized-copy';
 import { coordinatorReportKind } from '../../presentation/view-model/report-placement';
+import {
+  classifyInternalWakeTurn,
+  isSilentBackgroundTurn,
+  summarizeSilentBackgroundTurn,
+} from '../../presentation/lead-signal-classification';
 
 function initiatorRoleLabel(
   origin: ConversationTurnViewModel['metadata']['origin'],
 ): string {
   const initiator = origin?.initiator;
   const initiatedLabels: Partial<Record<NonNullable<typeof initiator>, string>> = {
-    autopilot: 'Autopilot', proactive: 'Proactive Agent', timer: 'Timer',
-    brain: 'Project Brain', peer: 'Peer', operator: 'Operator',
+    autopilot: 'Autonomous', proactive: 'Scheduled check', timer: 'Timer',
+    brain: 'Lead dispatch', peer: 'Coordination', operator: 'Operator',
     swarm: 'Auto-continued', channel: 'Channel',
   };
   return initiator ? initiatedLabels[initiator] ?? '' : '';
@@ -47,7 +54,7 @@ function defaultRoleLabel(turn: ConversationTurnViewModel): string {
   if (initiatedLabel) return initiatedLabel;
   const labels: Record<ConversationTurnViewModel['actor'], string> = {
     human: 'You', assistant: 'Agent', planner: 'Planner', critic: 'Critic',
-    virtual_user: 'Autopilot',
+    virtual_user: 'System sync',
   };
   return labels[turn.actor];
 }
@@ -115,8 +122,25 @@ function orchestrationBadge(
   return badge;
 }
 
-function defaultActionLabel(action: ConversationTurnAction): string {
-  return action.charAt(0).toUpperCase() + action.slice(1);
+/** Resolve the visual action kind (icon and fallback label) from a turn action.
+ * A failed turn whose only server-offered recovery operation is `regenerate`
+ * still rides on the generic `resume` slot, so present it as `regenerate`
+ * instead of showing a misleading Continue play glyph. */
+export function effectiveTurnAction(
+  action: { readonly action: ConversationTurnAction; readonly operation?: string },
+): ConversationTurnAction {
+  return action.action === 'resume' && action.operation === 'regenerate'
+    ? 'regenerate'
+    : action.action;
+}
+
+function defaultActionLabel(
+  action: ConversationTurnAction,
+  _turn?: ConversationTurnViewModel,
+  actionView?: ConversationTurnActionViewModel,
+): string {
+  const effective = actionView ? effectiveTurnAction(actionView) : action;
+  return effective.charAt(0).toUpperCase() + effective.slice(1);
 }
 
 export function renderTurnHeader(
@@ -146,7 +170,23 @@ export function renderTurnHeader(
     time.setAttribute('aria-label', presentation.exact);
   }
   const badge = orchestrationBadge(turn, ports, node.ownerDocument);
-  node.replaceChildren(role, time, ...(badge ? [badge] : []));
+  const silentSummary = isSilentBackgroundTurn(turn)
+    ? (() => {
+      const chip = node.ownerDocument.createElement('span');
+      chip.className = 'conversation-silent-summary';
+      chip.textContent = summarizeSilentBackgroundTurn(
+        turn,
+        (key, fallback, args) => textFor(ports, key, fallback, args),
+      );
+      return chip;
+    })()
+    : null;
+  node.replaceChildren(
+    role,
+    time,
+    ...(silentSummary ? [silentSummary] : []),
+    ...(badge ? [badge] : []),
+  );
   appendTaskTimePresentations(node, turn);
 }
 
@@ -172,10 +212,11 @@ export function renderTurnActions(
     button.dataset.conversationAction = action.action;
     if (action.operation) button.dataset.operation = action.operation;
     button.disabled = action.disabled;
+    const displayAction = effectiveTurnAction(action);
     const label = (ports.actionLabel ?? defaultActionLabel)(
       action.action, turn, action,
     );
-    const icon = actionIcon(node.ownerDocument, action.action);
+    const icon = actionIcon(node.ownerDocument, displayAction);
     if (icon) button.appendChild(icon);
     const labelNode = node.ownerDocument.createElement('span');
     labelNode.className = 'msg-action-label';
@@ -231,6 +272,16 @@ export function renderTurnFooter(
     node.hidden = true;
     return;
   }
+  const quietInternalTurn = classifyInternalWakeTurn(turn) !== null
+    || isSilentBackgroundTurn(turn);
+  if (quietInternalTurn) {
+    node.replaceChildren();
+    resetManagedHtml(node);
+    const failedTag = translationFailedTag(node.ownerDocument, turn, ports);
+    if (failedTag) node.appendChild(failedTag);
+    node.hidden = !failedTag;
+    return;
+  }
   if (ports.renderTurnFooterHtml) {
     // The tag is serialized by the DOM, so its text and title stay escaped
     // inside the transitional HTML footer.
@@ -260,6 +311,17 @@ export function renderTurnFooter(
   const failedTag = translationFailedTag(node.ownerDocument, turn, ports);
   if (failedTag) node.appendChild(failedTag);
   appendTag('model-tag', turn.metadata.model ?? '');
+  const verification = summarizeTurnVerification(turn);
+  if (verification && (verification.status === 'verified'
+      || verification.status === 'unverified'
+      || verification.status === 'failed')) {
+    const verifyLabel = verification.status === 'verified'
+      ? textFor(ports, 'verification.verified', 'Verified')
+      : verification.status === 'failed'
+        ? textFor(ports, 'verification.failed', 'Check failed')
+        : textFor(ports, 'verification.unverified', 'Unverified edits');
+    appendTag(`verify-${verification.status}`, verifyLabel);
+  }
   const routeSnapshot = turn.metadata.routeSnapshot;
   if (routeSnapshot?.provider_id) {
     appendTag('model-route', [
@@ -280,8 +342,12 @@ export function renderTurnFooter(
   }
   if (!turn.metadata.fallbackInTimeline
       && (turn.metadata.fallback?.model || turn.metadata.fallback?.reason)) {
+    const modelSwitch = turn.metadata.fallback.from && turn.metadata.fallback.model
+      && turn.metadata.fallback.from !== turn.metadata.fallback.model
+      ? `${turn.metadata.fallback.from} → ${turn.metadata.fallback.model}`
+      : turn.metadata.fallback.model;
     appendTag('fallback-tag', [
-      turn.metadata.fallback.model,
+      modelSwitch,
       turn.metadata.fallback.reason,
     ].filter(Boolean).join(' · '));
   }

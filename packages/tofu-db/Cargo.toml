@@ -3,10 +3,7 @@ name = "tofu-db"
 version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Pre-authority storage engine for Tofu's personal workload"
-
-# Keep the engine standalone when staged below cached Cargo workspaces.
-[workspace]
+description = "Native TofuDB storage authority: semantic operations, WAL, B+Tree entities, turn/search projections, online GC and backup, and crash recovery."
 
 [package.metadata.tofu]
 # Project-root compile inputs; preparation and build identity share this list.
@@ -22,6 +19,7 @@ external-inputs = [
     "contracts/native_goal_actor_handoff_outbox_v1.schema.json",
     "contracts/execution_account_frontier_v1.schema.json",
     "contracts/storage_operations_v1.json",
+    "contracts/project_dispatch_storage_v2.json",
     "contracts/tool_result_query_v1.json",
     "contracts/native_agent_stdio_v1.schema.json",
     "contracts/native_runtime_artifact_v1.json",
@@ -29,10 +27,7 @@ external-inputs = [
 ]
 
 [lib]
-# cdylib: the embedded in-process transport (src/embed_ffi.rs) loads the
-# same crate as a shared library for cffi callers; rlib stays the default
-# for the binary and test targets.
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [features]
 default = ["native-runtime-checkpoints"]
@@ -46,45 +41,43 @@ allocator-diagnostics = ["embedded-mimalloc"]
 recovery-profile = []
 
 [dependencies]
+hex.workspace = true
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-compaction = { path = "../tofu-compaction" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
+tofu-harness-index = { path = "../tofu-harness-index" }
 tofu-runtime = { path = "../tofu-runtime", optional = true, default-features = false }
-memmap2 = "=0.9.9"
-tempfile = "3"
+tempfile.workspace = true
 aes-gcm = "0.10"
-base64 = "0.22"
+base64.workspace = true
 blake3 = "1"
 crc32c = "0.6"
 # Signed release packaging: Ed25519 detached signatures over the release
 # checksum manifest (default-features off; no pkcs8/serde/std extras needed).
 ed25519-dalek = { version = "2", default-features = false, features = ["rand_core", "zeroize"] }
 fs2 = "0.4"
-flate2 = "1"
+flate2.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
-sha2 = { version = "0.10", features = ["compress"] }
-hmac = "0.12"
+sha2 = { workspace = true, features = ["compress"] }
+hmac.workspace = true
 subtle = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
-memchr = "2"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 
-regex = "1"
-uuid = { version = "1", features = ["v4", "v5"] }
+regex.workspace = true
+uuid = { workspace = true, features = ["v4", "v5"] }
 zeroize = "1"
 zstd = { version = "0.13", default-features = false }
 libc = "0.2"
 mimalloc = "0.1.52"
-# TofuSQL read-only SQL front: bundled SQLite (no system dependency) provides
-# the statement evaluator over virtual tables backed by the entity B+Tree.
-# Read-only is enforced by the authorizer in tofusql.rs, never by convention.
-rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks", "vtab"] }
 
 [build-dependencies]
-sha2 = "0.10"
-toml = "1.1"
+sha2.workspace = true
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 
-[profile.release]
-lto = true
-codegen-units = 1
-# Link-time --strip-all reproducibly zeroed initialized .data for one native
-# layout with the build host's GNU linker. Keep symbols while linking; a
-# validated distribution copy may be stripped afterwards (see README).
-strip = false
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

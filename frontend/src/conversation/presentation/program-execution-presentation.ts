@@ -4,12 +4,8 @@
  * Byte counts describe private child delivery and the returned value; they do
  * not represent model token/cost savings or a measured direct-call baseline.
  */
-type RecordValue = Readonly<Record<string, unknown>>;
-
-function record(value: unknown): RecordValue {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as RecordValue : {};
-}
+import { formatBytes } from '../../core/format';
+import { asRecordOrEmpty as record } from '../../core/value-guards';
 
 function count(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -18,10 +14,7 @@ function count(value: unknown): number | null {
 
 /** Human-readable binary quantity; exact byte counters remain in technical details. */
 export function programByteSize(bytes: number): string {
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  let value = bytes; let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
-  return `${unit ? Number(value.toFixed(1)) : value} ${units[unit]}`;
+  return formatBytes(bytes, { binary: true, trimTrailingZero: true });
 }
 
 export function programExecutionPresentation(round: unknown): {

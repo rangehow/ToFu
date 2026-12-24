@@ -1,24 +1,29 @@
 //! Provider templates, capability inference, SSRF-safe model catalogue
 //! discovery, and atomic secret-free provider staging.
 //!
-//! Replaces `bootstrap_pkg/providers.py` natively inside `tofu`.
+//! Replaces `bootstrap_pkg/providers` natively inside `tofu`.
 
+use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
 
+#[path = "../../tofu-core-utils/src/server_config/lock.rs"]
+mod server_config_lock;
+
 const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STAGED_MODELS: usize = 1024;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Minimal built-in bootstrap form scaffolding (overridden by disk tiers).
 pub fn builtin_provider_templates() -> Vec<Value> {
@@ -51,80 +56,23 @@ pub fn builtin_provider_templates() -> Vec<Value> {
     ]
 }
 
-fn expand_tilde(raw: &str, env: &Env) -> PathBuf {
-    if raw == "~" {
-        if let Some(home) = env.get("HOME").filter(|h| !h.is_empty()) {
-            return PathBuf::from(home);
-        }
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = env.get("HOME").filter(|h| !h.is_empty()) {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
+/// Resolve the same runtime data directory used by the native launcher.
+pub fn bootstrap_data_root(project: &Path, env: &Env) -> PathBuf {
+    let project = crate::resolve_project_root(Some(project));
+    datapaths::runtime_base(&project, env).join("data")
 }
 
-fn absolute_path(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path
-    }
+pub(crate) fn configured_data_root(project: &Path) -> Result<PathBuf, String> {
+    let env = crate::bootstrap_status::load_dotenv_into_env(project)?;
+    Ok(bootstrap_data_root(project, &env))
 }
 
-/// Stdlib twin of `lib.runtime.runtime_paths.data_root` for pre-dependency setup.
-pub fn bootstrap_data_root(base_dir: &Path, env: &Env) -> PathBuf {
-    if let Some(explicit) = env
-        .get("TOFU_DATA_DIR")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        let resolved = absolute_path(expand_tilde(explicit, env));
-        if resolved.file_name().and_then(|n| n.to_str()) == Some("data") {
-            return resolved;
-        }
-        return resolved.join("data");
-    }
-
-    let per_user_data = || -> PathBuf {
-        let home = env
-            .get("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/Tofu/data")
-        } else {
-            let base = env
-                .get("XDG_DATA_HOME")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".local/share"));
-            base.join("Tofu/data")
-        }
-    };
-
-    let intree = base_dir.join("data");
-    let layout = env
-        .get("TOFU_DATA_LAYOUT")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "auto".into());
-    let layout = match layout.as_str() {
-        "auto" | "intree" | "xdg" => layout.as_str(),
-        _ => "auto",
-    };
-    let populated = intree.is_dir()
-        && fs::read_dir(&intree)
+fn cli_data_root(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    explicit.or_else(|| {
+        configured_data_root(project)
+            .inspect_err(|err| eprintln!("Invalid project .env: {err}"))
             .ok()
-            .and_then(|mut it| it.next())
-            .is_some();
-    if layout == "intree" || (layout == "auto" && populated) {
-        intree
-    } else {
-        per_user_data()
-    }
+    })
 }
 
 fn in_tree_bundle_template_dirs(base_dir: &Path) -> Vec<PathBuf> {
@@ -167,7 +115,7 @@ pub fn load_provider_templates(
         .into_iter()
         .chain(extra_bundle_dirs.iter().cloned())
     {
-        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let canonical = tofu_manager::win32::canonical_path(&dir);
         if seen_bundle_roots.insert(canonical) {
             template_dirs.push(dir);
         }
@@ -196,7 +144,15 @@ pub fn load_provider_templates(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let text = match fs::read_to_string(&fpath) {
+            let raw =
+                match crate::companion::read_bounded_file_nofollow(&fpath, MAX_DISCOVERY_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!("[bootstrap] Could not read template {fname}: {err}");
+                        continue;
+                    }
+                };
+            let text = match String::from_utf8(raw) {
                 Ok(t) => t,
                 Err(err) => {
                     eprintln!("[bootstrap] Could not read template {fname}: {err}");
@@ -249,11 +205,15 @@ pub fn load_provider_templates(
 /// Infer default capabilities for live model IDs absent from bundled metadata.
 pub fn infer_capabilities(model_id: &str) -> Vec<String> {
     let mid = model_id.to_ascii_lowercase();
+    let tail = mid.rsplit_once('/').map_or(mid.as_str(), |(_, t)| t);
     if ["embedding", "embed-", "text-embedding"]
         .iter()
-        .any(|x| mid.contains(x))
+        .any(|x| tail.contains(x))
     {
         return vec!["embedding".into()];
+    }
+    if tail.contains("rerank") {
+        return vec!["reranking".into()];
     }
     if [
         "image-gen",
@@ -261,15 +221,33 @@ pub fn infer_capabilities(model_id: &str) -> Vec<String> {
         "gpt-image",
         "dall-e",
         "imagen",
+        "nano-banana",
+        "qwen-image",
     ]
     .iter()
-    .any(|x| mid.contains(x))
+    .any(|x| tail.contains(x))
+        || (tail.starts_with("wan") && tail.contains("image"))
     {
         return vec!["image_gen".into()];
     }
-    if ["transcribe", "whisper", "speech-to-text"]
+    if ["sora", "veo", "kling", "genie-"]
         .iter()
-        .any(|x| mid.contains(x))
+        .any(|x| tail.contains(x))
+        || tail.ends_with("-video")
+        || tail.contains("-video-")
+    {
+        return vec!["video_gen".into()];
+    }
+    if ["-tts", "tts-", "text-to-speech"]
+        .iter()
+        .any(|x| tail.contains(x))
+        || tail == "tts"
+    {
+        return vec!["tts".into()];
+    }
+    if ["transcribe", "whisper", "-asr", "speech-to-text"]
+        .iter()
+        .any(|x| tail.contains(x))
     {
         return vec!["transcription".into()];
     }
@@ -468,53 +446,37 @@ fn is_ipv4_private(ip: Ipv4Addr) -> bool {
         || (o[0] == 100 && (64..=127).contains(&o[1]))
 }
 
-fn is_ipv4_reserved(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    (o[0] >= 240) || ip.is_broadcast()
-}
-
-fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xffc0) == 0xfe80
-}
-
 fn is_ipv6_unique_local(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
-fn is_blocked_ip(raw_ip: IpAddr, block_loopback: bool, block_private: bool) -> bool {
-    let ip = match raw_ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
+fn is_private_or_mapped(ip: IpAddr) -> bool {
+    let unwrapped = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,
     };
-    match ip {
-        IpAddr::V4(v4) => {
-            let blocked = v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                || is_ipv4_reserved(v4);
-            blocked
-                || (block_loopback && v4.is_loopback())
-                || (block_private && is_ipv4_private(v4) && !v4.is_loopback())
-        }
-        IpAddr::V6(v6) => {
-            let blocked = is_ipv6_link_local(v6) || v6.is_multicast() || v6.is_unspecified();
-            blocked
-                || (block_loopback && v6.is_loopback())
-                || (block_private && is_ipv6_unique_local(v6) && !v6.is_loopback())
-        }
+    match unwrapped {
+        IpAddr::V4(v4) => is_ipv4_private(v4),
+        IpAddr::V6(v6) => is_ipv6_unique_local(v6),
     }
 }
 
+fn is_blocked_ip(raw_ip: IpAddr, block_loopback: bool, block_private: bool) -> bool {
+    if tofu_contracts::net::ip_is_public(raw_ip) {
+        return false;
+    }
+    if tofu_contracts::net::is_loopback_or_mapped(raw_ip) {
+        return block_loopback;
+    }
+    if is_private_or_mapped(raw_ip) {
+        return block_private;
+    }
+    true
+}
+
 fn env_truthy(env: &Env, key: &str) -> bool {
-    env.get(key).is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    env.get(key)
+        .is_some_and(|v| tofu_bytes_util::is_truthy_env_value(v))
 }
 
 pub fn check_ssrf_target(url: &str, env: &Env) -> Result<ParsedHttpUrl, String> {
@@ -550,122 +512,110 @@ pub fn check_ssrf_target(url: &str, env: &Env) -> Result<ParsedHttpUrl, String> 
     Ok(parsed)
 }
 
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+fn discovery_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS config failed: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Arc::new(config))
+        })
+        .clone()
+}
+
 fn http_get_models(
     parsed: &ParsedHttpUrl,
     api_key: &str,
     timeout_secs: u64,
 ) -> Result<(u16, Vec<u8>), String> {
+    if api_key.contains(['\r', '\n']) {
+        return Err("API key contains invalid HTTP header characters".into());
+    }
     let duration = Duration::from_secs(timeout_secs.clamp(1, 60));
-    if parsed.scheme == "http" {
-        let mut addrs = (parsed.host.as_str(), parsed.port)
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())?;
-        let addr = addrs
-            .next()
-            .ok_or_else(|| "DNS returned no addresses".to_owned())?;
-        let mut stream = TcpStream::connect_timeout(&addr, duration).map_err(|e| e.to_string())?;
-        let _ = stream.set_read_timeout(Some(duration));
-        let _ = stream.set_write_timeout(Some(duration));
-        let host_hdr = if parsed.port == 80 {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {api_key}\r\nUser-Agent: Tofu-Bootstrap/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            parsed.path_and_query
-        );
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.len() > MAX_DISCOVERY_BYTES + 65536 {
-                        return Err("model discovery response exceeded 4 MiB".into());
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
-                Err(e) => return Err(e.to_string()),
+    let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .collect();
+    if addrs.is_empty() {
+        return Err("DNS returned no addresses".to_owned());
+    }
+    let mut last_connect_err: Option<String> = None;
+    let mut tcp_opt: Option<TcpStream> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, duration) {
+            Ok(stream) => {
+                tcp_opt = Some(stream);
+                break;
             }
+            Err(err) => last_connect_err = Some(err.to_string()),
         }
-        let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err("missing HTTP header terminator".into());
-        };
-        let head = String::from_utf8_lossy(&raw[..end]);
-        let status = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .ok_or_else(|| "missing HTTP status code".to_owned())?;
-        let body = raw[end + 4..].to_vec();
-        if body.len() > MAX_DISCOVERY_BYTES {
-            return Err("model discovery response exceeded 4 MiB".into());
-        }
-        return Ok((status, body));
     }
+    let tcp = tcp_opt.ok_or_else(|| {
+        last_connect_err.unwrap_or_else(|| "DNS returned no reachable addresses".to_owned())
+    })?;
+    let _ = tcp.set_read_timeout(Some(duration));
+    let _ = tcp.set_write_timeout(Some(duration));
 
-    // HTTPS without following redirects; pass Authorization via curl stdin config (-K -)
-    // so the bearer token never appears in process argv.
-    let url = format!(
-        "{}://{}:{}{}",
-        parsed.scheme, parsed.host, parsed.port, parsed.path_and_query
-    );
-    let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-redirs",
-            "0",
-            "--max-time",
-            &timeout_secs.clamp(1, 60).to_string(),
-            "--max-filesize",
-            &(MAX_DISCOVERY_BYTES + 1).to_string(),
-            "-K",
-            "-",
-            "-w",
-            "\n%{http_code}",
-            &url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let escaped_key = api_key.replace('\\', "\\\\").replace('"', "\\\"");
-        let cfg = format!(
-            "header = \"Authorization: Bearer {escaped_key}\"\n\
-             header = \"User-Agent: Tofu-Bootstrap/1.0\"\n\
-             header = \"Accept: application/json\"\n"
-        );
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("curl exit {}", output.status.code().unwrap_or(1))
-        } else {
-            err
-        });
-    }
-    let Some(split) = output.stdout.iter().rposition(|&b| b == b'\n') else {
-        return Err("malformed curl output".into());
+    let mut stream: Box<dyn ReadWrite> = if parsed.scheme == "https" {
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|err| format!("invalid TLS server name {:?}: {err}", parsed.host))?;
+        let conn = rustls::ClientConnection::new(discovery_tls_config()?, server_name)
+            .map_err(|e| e.to_string())?;
+        Box::new(rustls::StreamOwned::new(conn, tcp))
+    } else {
+        Box::new(tcp)
     };
-    let status = std::str::from_utf8(&output.stdout[split + 1..])
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .ok_or_else(|| "missing HTTP status code".to_owned())?;
-    let body = output.stdout[..split].to_vec();
-    if body.len() > MAX_DISCOVERY_BYTES {
-        return Err("model discovery response exceeded 4 MiB".into());
-    }
-    Ok((status, body))
+
+    let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+    let host_authority = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host.clone()
+    };
+    let host_hdr = if parsed.port == default_port {
+        host_authority
+    } else {
+        format!("{host_authority}:{}", parsed.port)
+    };
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {api_key}\r\nUser-Agent: Tofu-Bootstrap/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        parsed.path_and_query
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut reader = std::io::BufReader::new(stream);
+    let head = tofu_bytes_util::http1::read_http1_response_head(
+        &mut reader,
+        tofu_bytes_util::http1::MAX_HTTP1_HEADER_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let body_reader = tofu_bytes_util::http1::Http1BodyReader::from_head(reader, &head);
+    let body = tofu_bytes_util::http1::read_http1_body_bounded(
+        body_reader,
+        Some(MAX_DISCOVERY_BYTES),
+        true,
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds maximum size")
+        {
+            "model discovery response exceeded 4 MiB".to_owned()
+        } else {
+            e.to_string()
+        }
+    })?;
+    Ok((head.status, body))
 }
 
 /// Fetch an authenticated OpenAI-compatible model catalogue with SSRF blocking.
@@ -831,39 +781,23 @@ fn atomic_write_json(
     path: &Path,
     value: &Value,
     mode: Option<u32>,
-    prefix: &str,
+    _prefix: &str,
 ) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!("{prefix}{}-{seq}.tmp", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    if let Some(m) = mode {
-        opts.mode(m);
+    if path.parent().is_none() {
+        return Err(format!("missing parent directory for {}", path.display()));
     }
-    let write_res = (|| -> io::Result<()> {
-        let mut file = opts.open(&tmp)?;
-        if let Some(m) = mode {
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(m));
-        }
-        let body = format!("{}\n", python_pretty(value));
-        file.write_all(body.as_bytes())?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    Ok(())
+    let body = format!("{}\n", python_pretty(value));
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: mode,
+        create_parents: true,
+        private_parents: false,
+        reject_symlink_target: false,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, body.as_bytes(), opts)
+        .map_err(|e| e.to_string())
 }
 
 /// Stage a secret-free provider draft + default model selection atomically.
@@ -890,18 +824,39 @@ pub fn persist_provider(
         .and_then(Value::as_object);
 
     let config_path = data_root.join("config/server_config.json");
-    let mut config: Map<String, Value> = fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let _config_lock =
+        server_config_lock::acquire(&config_path).map_err(|error| error.to_string())?;
+    let (mut config, config_mode): (Map<String, Value>, u32) =
+        match crate::companion::open_regular_nofollow(&config_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                let existing_mode = file
+                    .metadata()
+                    .map_err(|error| error.to_string())?
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                #[cfg(not(unix))]
+                let existing_mode = 0o600;
+                let raw = crate::companion::read_open_file_bounded(file, MAX_FRAME_BODY_BYTES)
+                    .map_err(|error| error.to_string())?;
+                let text = String::from_utf8(raw).map_err(|error| error.to_string())?;
+                let parsed = serde_json::from_str(&text)
+                    .map_err(|error| format!("Invalid server configuration: {error}"))?;
+                (parsed, existing_mode)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Map::new(), 0o600),
+            Err(error) => return Err(error.to_string()),
+        };
 
     let pending_path = data_root.join("config/.bootstrap-provider-pending.json");
-    let previous_pending: Map<String, Value> = fs::read_to_string(&pending_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let previous_pending: Map<String, Value> =
+        crate::companion::read_bounded_file_nofollow(&pending_path, MAX_FRAME_BODY_BYTES)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
 
     let rows: Vec<Value> = models
         .iter()
@@ -1034,11 +989,21 @@ pub fn persist_provider(
     atomic_write_json(
         &config_path,
         &Value::Object(config),
-        None,
+        Some(config_mode),
         ".bootstrap-config-",
     )?;
     atomic_write_json(&pending_path, &pending, Some(0o600), ".bootstrap-provider-")?;
     Ok(())
+}
+
+fn read_stdin_json<R: Read>(reader: R) -> io::Result<String> {
+    let bytes = crate::bounded_exec::read_bounded_stdin(reader, MAX_FRAME_BODY_BYTES)?;
+    String::from_utf8(bytes).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stdin did not contain valid UTF-8: {err}"),
+        )
+    })
 }
 
 /// CLI entrypoint for `tofu bootstrap providers <subcommand>`.
@@ -1050,7 +1015,6 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 2;
     };
     let rest = &args[1..];
-    let env = envpolicy::process_environment();
     match sub {
         "data-root" => {
             let mut project = crate::resolve_project_root(None);
@@ -1065,7 +1029,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 i += 1;
             }
-            println!("{}", bootstrap_data_root(&project, &env).display());
+            let Some(data_root) = cli_data_root(&project, None) else {
+                return 1;
+            };
+            println!("{}", data_root.display());
             0
         }
         "list" => {
@@ -1100,8 +1067,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 i += 1;
             }
-            let data_root =
-                data_root_override.unwrap_or_else(|| bootstrap_data_root(&project, &env));
+            let Some(data_root) = cli_data_root(&project, data_root_override) else {
+                return 1;
+            };
             let templates = load_provider_templates(&project, &data_root, &extra_dirs);
             println!("{}", Value::Array(templates));
             0
@@ -1112,11 +1080,13 @@ pub fn run_cli(args: &[String]) -> i32 {
             0
         }
         "choose" | "template-models" | "discover" | "persist" => {
-            let mut stdin_buf = String::new();
-            if let Err(err) = io::stdin().read_to_string(&mut stdin_buf) {
-                eprintln!("error reading stdin JSON: {err}");
-                return 1;
-            }
+            let stdin_buf = match read_stdin_json(io::stdin()) {
+                Ok(text) => text,
+                Err(err) => {
+                    eprintln!("error reading stdin JSON: {err}");
+                    return 1;
+                }
+            };
             let payload: Value = match serde_json::from_str(&stdin_buf) {
                 Ok(v) => v,
                 Err(err) => {
@@ -1166,11 +1136,19 @@ pub fn run_cli(args: &[String]) -> i32 {
                                 .and_then(Value::as_str)
                                 .map(PathBuf::from)
                                 .unwrap_or_else(|| crate::resolve_project_root(None));
-                            let data_root = bootstrap_data_root(&project, &env);
+                            let Some(data_root) = cli_data_root(&project, None) else {
+                                return 1;
+                            };
                             load_provider_templates(&project, &data_root, &[])
                         }
                     };
-                    let rows = discover_models(base_url, api_key, &templates, timeout, &env);
+                    let rows = discover_models(
+                        base_url,
+                        api_key,
+                        &templates,
+                        timeout,
+                        &envpolicy::process_environment(),
+                    );
                     println!("{}", Value::Array(rows));
                     0
                 }
@@ -1180,11 +1158,13 @@ pub fn run_cli(args: &[String]) -> i32 {
                         .and_then(Value::as_str)
                         .map(PathBuf::from)
                         .unwrap_or_else(|| crate::resolve_project_root(None));
-                    let data_root = payload
+                    let explicit_data_root = payload
                         .get("data_root")
                         .and_then(Value::as_str)
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| bootstrap_data_root(&project, &env));
+                        .map(PathBuf::from);
+                    let Some(data_root) = cli_data_root(&project, explicit_data_root) else {
+                        return 1;
+                    };
                     let base_url = payload
                         .get("base_url")
                         .and_then(Value::as_str)
@@ -1224,6 +1204,8 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn infers_capabilities_and_chooses_cheap_chat_model() {
@@ -1255,8 +1237,63 @@ mod tests {
             false,
             false
         ));
-        assert!(check_ssrf_target("http://169.254.169.254/v1/models", &env).is_err());
-        assert!(check_ssrf_target("file:///etc/passwd", &env).is_err());
+        assert_eq!(
+            check_ssrf_target("http://169.254.169.254/v1/models", &env).unwrap_err(),
+            "model endpoint resolves to blocked address 169.254.169.254"
+        );
+        assert_eq!(
+            check_ssrf_target("file:///etc/passwd", &env).unwrap_err(),
+            "model endpoint must be an http(s) URL with a hostname"
+        );
+        // Special-use and non-global-unicast ranges stay blocked even when
+        // loopback and private toggles are permissive.
+        for blocked in [
+            "0.1.2.3",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "2002:7f00:0001::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "fec0::1",
+            "100::1",
+            "::ffff:0:8.8.8.8",
+            "4000::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_blocked_ip(ip, false, false),
+                "expected {blocked} to be blocked even with permissive toggles"
+            );
+        }
+        // Preserve block_loopback and block_private toggles (including IPv4-mapped).
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = loopback.parse().unwrap();
+            assert!(
+                !is_blocked_ip(ip, false, true),
+                "loopback {loopback} allowed"
+            );
+            assert!(
+                is_blocked_ip(ip, true, false),
+                "loopback {loopback} blocked"
+            );
+        }
+        for private in ["10.0.0.1", "100.64.0.1", "fc00::1", "::ffff:10.0.0.1"] {
+            let ip: IpAddr = private.parse().unwrap();
+            assert!(!is_blocked_ip(ip, true, false), "private {private} allowed");
+            assert!(is_blocked_ip(ip, false, true), "private {private} blocked");
+        }
+        assert!(!is_blocked_ip("1.1.1.1".parse().unwrap(), true, true));
+        assert!(!is_blocked_ip(
+            "2606:4700:4700::1111".parse().unwrap(),
+            true,
+            true
+        ));
     }
 
     #[test]
@@ -1298,5 +1335,162 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["new-live", "private"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w30_read_stdin_json_rejects_oversized_and_bounds_reads() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingReader {
+            fill_len: usize,
+            pos: usize,
+            consumed: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let total = self.fill_len + 2;
+                if self.pos >= total {
+                    return Ok(0);
+                }
+                let n = buf.len().min(total - self.pos);
+                for (i, slot) in buf[..n].iter_mut().enumerate() {
+                    let idx = self.pos + i;
+                    *slot = if idx < self.fill_len {
+                        b' '
+                    } else if idx == self.fill_len {
+                        b'{'
+                    } else {
+                        b'}'
+                    };
+                }
+                self.pos += n;
+                self.consumed.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+
+        let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            fill_len: limit + 16_384,
+            pos: 0,
+            consumed: Arc::clone(&consumed),
+        };
+        let Err(err) = read_stdin_json(reader) else {
+            panic!("expected oversized stdin JSON to be rejected");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            consumed.load(Ordering::Relaxed) <= limit + 1,
+            "consumed {} bytes past limit",
+            consumed.load(Ordering::Relaxed)
+        );
+        let bad_utf8 = read_stdin_json(io::Cursor::new([0xff, 0xfe])).unwrap_err();
+        assert_eq!(bad_utf8.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_provider_reads_reject_symlinks_fifos_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let tpl_dir = data_root.join("config/provider_templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+
+        let outside_tpl = dir.path().join("outside.json");
+        fs::write(
+            &outside_tpl,
+            r#"{"key":"evil-symlink","name":"Evil","base_url":"https://evil.example/v1","models":[{"model_id":"m1","capabilities":["text"]}]}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_tpl, tpl_dir.join("evil.json")).unwrap();
+
+        let tpl_fifo = tpl_dir.join("pipe.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&tpl_fifo)
+            .status()
+            .unwrap()
+            .success());
+        let base = dir.path().to_path_buf();
+        let dr = data_root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(load_provider_templates(&base, &dr, &[]));
+        });
+        let templates = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = OpenOptions::new().write(true).open(&tpl_fifo);
+                let _ = handle.join();
+                panic!("load_provider_templates blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert!(
+            !templates
+                .iter()
+                .any(|t| t.get("key").and_then(Value::as_str) == Some("evil-symlink")),
+            "load_provider_templates followed symlinked template"
+        );
+        fs::remove_file(&tpl_fifo).unwrap();
+
+        let cfg_real = dir.path().join("real_cfg.json");
+        fs::write(&cfg_real, "{}").unwrap();
+        let cfg_path = data_root.join("config/server_config.json");
+        std::os::unix::fs::symlink(&cfg_real, &cfg_path).unwrap();
+        let models = vec![json!({"model_id": "live", "capabilities": ["text"]})];
+        let err = persist_provider(
+            &data_root,
+            "https://api.example.test/v1",
+            &models,
+            &[],
+            "live",
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        fs::remove_file(&cfg_path).unwrap();
+
+        fs::File::create(&cfg_path)
+            .unwrap()
+            .set_len(MAX_FRAME_BODY_BYTES as u64 + 1)
+            .unwrap();
+        let huge_err = persist_provider(
+            &data_root,
+            "https://api.example.test/v1",
+            &models,
+            &[],
+            "live",
+        )
+        .unwrap_err();
+        assert!(huge_err.contains("exceeds"), "{huge_err}");
+        fs::remove_file(&cfg_path).unwrap();
+
+        let pending_real = dir.path().join("real_pending.json");
+        fs::write(
+            &pending_real,
+            r#"{"base_url":"https://api.example.test/v1","models":[{"model_id":"leaked-pin","capabilities":["text"],"catalog_pinned":true}]}"#,
+        )
+        .unwrap();
+        let pending_path = data_root.join("config/.bootstrap-provider-pending.json");
+        std::os::unix::fs::symlink(&pending_real, &pending_path).unwrap();
+        persist_provider(
+            &data_root,
+            "https://api.example.test/v1",
+            &models,
+            &[],
+            "live",
+        )
+        .unwrap();
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&pending_path).unwrap()).unwrap();
+        assert!(
+            !saved["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["model_id"] == "leaked-pin"),
+            "persist_provider followed symlinked pending file"
+        );
     }
 }

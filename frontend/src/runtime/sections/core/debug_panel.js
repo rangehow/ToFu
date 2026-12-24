@@ -9,10 +9,13 @@
    ═══════════════════════════════════════════════════════════════════ */
 
 function clearDebug() {
-  document.getElementById("debugContent").innerHTML = "";
-  document.getElementById("debugTitle").innerHTML = Icon('inbox', 14) + ' Messages';
   const p = document.getElementById("debugContent");
-  if (p) p._rawMessages = null;
+  if (p) {
+    p.innerHTML = "";
+    p._rawMessages = null;
+  }
+  const title = document.getElementById("debugTitle");
+  if (title) title.innerHTML = Icon('inbox', 14) + ' Messages';
 }
 /* ── Debug-panel helpers (pure) ────────────────────────────────────────
  * Shared between full + incremental render paths and the header
@@ -54,7 +57,7 @@ function _debugMsgTokens(msg) {
  *    handler in ui.js (most reliable, includes from→to chars).
  * 2. Content sniff — server-emitted ``messages_snapshot`` does NOT
  *    carry per-message metadata, so we recognize the placeholder
- *    pattern produced by lib/tasks_pkg/compaction.py. */
+ *    pattern produced by packages/tofu-tasks/src. */
 function _debugCompactionInfo(msg) {
   if (!msg) return null;
   if (msg._compactionLayer) {

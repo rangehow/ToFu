@@ -1,22 +1,14 @@
 /** Pure within-batch sibling-title derivation; grouping is supplied, so render passes never regroup the timeline. */
+import { asRecord as record, safeJsonParseRecord } from '../../core/value-guards';
 type UnknownRecord = Readonly<Record<string, unknown>>;
-function record(value: unknown): UnknownRecord | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as UnknownRecord : null;
-}
 const _DISCRIM_VALUE_MAX = 24;
 
 function _discrimArgs(round: unknown): UnknownRecord | null {
   const raw = record(round)?.toolArgs;
-  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as UnknownRecord;
-  }
+  const direct = record(raw);
+  if (direct) return direct;
   if (typeof raw === 'string' && raw.trim()) {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as UnknownRecord;
-      }
-    } catch { /* malformed toolArgs — occurrence index still applies */ }
+    return safeJsonParseRecord(raw);
   }
   return null;
 }

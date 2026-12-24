@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BotAccountView, ChannelThreadPage, OutboxPage } from '../../api/channels.generated';
+import type { AuditPage, BotAccountView, ChannelThreadPage, OutboxPage } from '../../api/channels.generated';
 import zh from '../../i18n/locales/zh.json';
 
 const runtime = vi.hoisted(() => ({ Api: undefined as unknown }));
@@ -54,6 +54,29 @@ const outbox: OutboxPage = {
   ],
 };
 
+const auditPage: AuditPage = {
+  items: [
+    {
+      id: 'aud1',
+      thread: 'wecom:gid:mzxw6',
+      threadTitle: '项目群',
+      text: '[Tofu 代发] 已同步进度。',
+      replyTo: null,
+      state: 'sent',
+      origin: { kind: 'tool', conversationId: 'router-conv', turnId: 't1' },
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      externalId: 'ext-1',
+      error: null,
+      attachments: [],
+      approvalCode: '',
+      authority: 'third_party',
+      decision: { kind: 'approved', by: 'owner_settings', atMs: 1_700_000_000_000, turnId: '' },
+    },
+  ],
+  nextBefore: '1700000000000:aud1',
+};
+
 function fakeApi(view: BotAccountView = account()) {
   return {
     channels: {
@@ -64,8 +87,13 @@ function fakeApi(view: BotAccountView = account()) {
       outbox: vi.fn(async (channel: string) => ({
         items: outbox.items.filter((item) => item.thread.startsWith(`${channel}:`)),
       })),
+      audit: vi.fn(async (channel: string) => ({
+        items: auditPage.items.filter((item) => item.thread.startsWith(`${channel}:`)),
+        nextBefore: channel === 'wecom' ? auditPage.nextBefore : null,
+      })),
       approveOutbox: vi.fn(async () => outbox.items[0]),
       discardOutbox: vi.fn(async () => outbox.items[0]),
+      retryOutbox: vi.fn(async () => ({ ...outbox.items[0], state: 'queued' })),
     },
     credentials: {
       list: vi.fn(async () => ({ credentials: [{ name: 'wecom_bot' }, { name: 'channel.u7.wecom.secret' }] })),
@@ -96,11 +124,11 @@ function input(label: string): HTMLInputElement {
 
 describe('bot platform settings panels', () => {
   beforeEach(() => {
-    document.body.innerHTML = ['wecom', 'qq', 'wechat']
+    document.body.innerHTML = ['feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook']
       .map((channel) => `<div id="settingsTab_${channel}"><div id="${channel}ChannelRoot"></div></div>`).join('');
   });
   afterEach(() => {
-    for (const channel of ['wecom', 'qq', 'wechat'] as const) destroyBotTab(channel);
+    for (const channel of ['feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook'] as const) destroyBotTab(channel);
   });
 
   it('ships a WeChat hint that names the reply-only limit and the WeCom alternative', () => {
@@ -126,10 +154,13 @@ describe('bot platform settings panels', () => {
       .toEqual(['settings.bots.wecom.step1', 'settings.bots.wecom.step2', 'settings.bots.wecom.step3']);
     expect(text).toContain('项目群');
     expect(text).toContain('[Tofu 代发] 周报已发出。');
+    expect(text).toContain('settings.channels.approvalCode:{"code":"0A1B2C"}');
+    expect(text).toContain('[Tofu 代发] 已同步进度。');
     expect(text).not.toContain('qq only');
     expect(text).not.toContain(WECHAT_HINT);
     expect(api.channels.botAccount).toHaveBeenCalledWith('wecom', expect.anything());
     expect(api.channels.outbox).toHaveBeenCalledWith('wecom', expect.anything());
+    expect(api.channels.audit).toHaveBeenCalledWith('wecom', '', expect.anything());
     // The command chat's mode is fixed; other chats get a mode and a reply policy select.
     const rows = [...root().querySelectorAll('.channel-row')];
     expect(rows).toHaveLength(2);
@@ -358,5 +389,57 @@ describe('bot platform settings panels', () => {
     answer(account());
     await settle();
     expect(root().querySelector('.channel-card')).toBeNull();
+  });
+
+  it('supports first-class feishu, telegram (optional handle), webhook (optional secret), and P4 outbox retry', async () => {
+    // Telegram can be enabled with only a bot token (appId auto-discovered from getMe).
+    const tgApi = fakeApi(account({
+      channel: 'telegram', enabled: false, appId: null, identity: null, commandChat: null,
+      credential: null, status: DISABLED,
+    }));
+    runtime.Api = tgApi;
+    populateBotTab('telegram');
+    await settle();
+    const tgSecret = root('telegram').querySelector('input[type="password"]') as HTMLInputElement;
+    tgSecret.value = '123456:tg-token';
+    button('settings.bots.saveEnable', root('telegram')).click();
+    await settle();
+    expect(tgApi.channels.updateBotAccount).toHaveBeenCalledWith('telegram', {
+      enabled: true, secret: '123456:tg-token',
+    });
+
+    // Webhook can be enabled with target URL and optional HMAC secret.
+    const whApi = fakeApi(account({
+      channel: 'webhook', enabled: false, appId: null, identity: null, commandChat: null,
+      credential: null, status: DISABLED,
+    }));
+    runtime.Api = whApi;
+    populateBotTab('webhook');
+    await settle();
+    const whInputs = [...root('webhook').querySelectorAll('input')] as HTMLInputElement[];
+    whInputs[0].value = 'https://hooks.example.com/tofu';
+    button('settings.bots.saveEnable', root('webhook')).click();
+    await settle();
+    expect(whApi.channels.updateBotAccount).toHaveBeenCalledWith('webhook', {
+      enabled: true, appId: 'https://hooks.example.com/tofu',
+    });
+
+    // Feishu renders Interactive Card setup and P4 Retry action on `unknown` outbox items.
+    const fsApi = fakeApi(account({ channel: 'feishu', appId: 'cli_fs_1', commandChat: 'feishu:uid:abc' }));
+    fsApi.channels.outbox = vi.fn(async () => ({
+      items: [{
+        id: 'ob-unknown-1', thread: 'feishu:uid:abc', threadTitle: 'Owner', text: 'Milestone done',
+        replyTo: null, state: 'unknown' as const,
+        origin: { kind: 'tool' as const, conversationId: 'router-conv', turnId: 't' },
+        createdAtMs: 1, updatedAtMs: 1, externalId: null, error: 'unknown', errorDetail: 'socket closed',
+        attachments: [], approvalCode: '', authority: 'owner' as const, decision: null,
+      }],
+    }));
+    runtime.Api = fsApi;
+    populateBotTab('feishu');
+    await settle();
+    button('settings.github.retry', root('feishu')).click();
+    await settle();
+    expect(fsApi.channels.retryOutbox).toHaveBeenCalledWith('ob-unknown-1');
   });
 });

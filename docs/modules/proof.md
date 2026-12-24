@@ -1,14 +1,18 @@
 # Module map — proof
 
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
+
 ## Responsibility and entry points
 
-`lib/proof/` owns proof-carrying deliverables: read-only assembly of a
+lib/proof/ owns proof-carrying deliverables: read-only assembly of a
 content-addressed evidence bundle for one owned task, and verification of
 submitted bundles. It produces no new facts and owns no write path; every
 adapter reads an existing authority — the terminal task snapshot
-(`lib/tasks_pkg/durable_chat_replay.py`), the per-attempt Turn Trace
-(`lib/tasks_pkg/turn_trace.py`), Request Inspector request rounds
-(`lib/tasks_pkg/request_inspector.py`) — or settlement file-receipt
+(`packages/tofu-tasks/`), the per-attempt Turn Trace
+(`packages/tofu-turn-lifecycle/`), Request Inspector request rounds
+(`packages/tofu-tasks/`) — or settlement file-receipt
 metadata. A bundle proves an execution trail exists, is consistent, and is
 untampered; deliverable correctness stays with its own reviewers and tests.
 
@@ -18,18 +22,18 @@ Design record: the proof-deliverables design proposal (retired; recoverable from
 Entry points: `assemble_task_proof`, `verify_proof_bundle`,
 `lib.proof.evidence.server_evidence_resolver`. HTTP:
 `GET /api/v1/tasks/{id}/proof` and `POST /api/v1/proof/verify` in
-`routes/api_v1/proof.py` (scope `tasks`; the v4 projection is automatic).
+`packages/tofu-front-rs/host/src/routes/` (scope `tasks`; the v4 projection is automatic).
 
 ## Boundaries
 
 | Owner | Owns | Must not own |
 |---|---|---|
-| `contract.py` | wire-authority load, limits, fail-closed validation | assembly or verdict policy |
-| `digests.py` | one canonical form (orjson sorted keys) + `sha256:` addressing | evidence semantics |
-| `evidence.py` | one read-only adapter per authority; content-free round projection; the server resolver | new facts, write paths, second authorities |
-| `assemble.py` | subject/verdict fold, coverage degradation, bundle sealing | storage dialect, HTTP |
-| `verify.py` | pure verdict core (`tampered` > `unknown_evidence` > `partial` > `valid`) | evidence reads (injected as `resolver`) |
-| `routes/api_v1/proof.py` | auth boundary, body cap, typed envelope | domain policy |
+| `contract` | wire-authority load, limits, fail-closed validation | assembly or verdict policy |
+| `digests` | one canonical form (orjson sorted keys) + `sha256:` addressing | evidence semantics |
+| `evidence` | one read-only adapter per authority; content-free round projection; the server resolver | new facts, write paths, second authorities |
+| `assemble` | subject/verdict fold, coverage degradation, bundle sealing | storage dialect, HTTP |
+| `verify` | pure verdict core (`tampered` > `unknown_evidence` > `partial` > `valid`) | evidence reads (injected as `resolver`) |
+| `packages/tofu-front-rs/host/src/routes/` | auth boundary, body cap, typed envelope | domain policy |
 
 - Owner identity is explicit everywhere; foreign and missing tasks stay
   indistinguishable (`None` → 404), and the server evidence re-check only
@@ -43,12 +47,11 @@ Entry points: `assemble_task_proof`, `verify_proof_bundle`,
 
 ## Tests
 
-- `tests/proof/test_deliverable_proof_contract.py`: golden instances, typed
+- the owning crate's test suite: golden instances, typed
   negatives, declared resource limits.
-- `tests/proof/test_proof_bundle.py`: assembly/verification semantics —
+- the owning crate's test suite: assembly/verification semantics —
   determinism, tamper (stale address and re-sealed forgery), partial
   reasons, `unknown_evidence`, owner isolation, content freedom.
-- `tests/api/test_api_v1_proof.py`: auth/scope boundary, explicit-owner fencing,
+- the owning crate's test suite: auth/scope boundary, explicit-owner fencing,
   export→verify round-trip, malformed bodies, the 1 MiB verify cap.
-- Neighboring gates: `tests/api/test_api_endpoint_index.py`,
-  `tests/api/test_api_v4_product.py`, `tests/api/test_api_contract_drift.py`.
+- Neighboring gates: the owning crate's test suite.

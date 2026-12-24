@@ -1,4 +1,4 @@
-//! The MCP bridge call path (`lib/mcp/client/_bridge.py` `MCPBridge`, the
+//! The MCP bridge call path (`packages/tofu-mcp/src` `MCPBridge`, the
 //! Python oracle): catalog indexing, and `call_tool` with every gate the
 //! oracle runs before and after the SDK request.
 //!
@@ -29,18 +29,82 @@ use crate::pyjson::{self, py_repr};
 use crate::queue_policy;
 use crate::result::{with_credential_notice, CallOutput, ToolResult};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+mod automation_read;
+
 /// `MCP_DEGRADED_TIMEOUT_STREAK` default (the oracle's contract value).
 pub const MCP_DEGRADED_TIMEOUT_STREAK: u32 = 3;
-/// `TOOL_WAIT_COMPLETION_ALLOWANCE_MS` (lib/tools/execution_deadlines.py).
+/// `TOOL_WAIT_COMPLETION_ALLOWANCE_MS` (packages/tofu-core-rs/src/tools_catalog).
 pub const TOOL_WAIT_COMPLETION_ALLOWANCE_MS: f64 = 60_000.0;
 const WAIT_PARAMETERS: [&str; 3] = ["timeout_seconds", "wait_s", "timeout_sec"];
+
+/// One workspace root exposed to MCP servers via `roots/list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRoot {
+    pub uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl McpRoot {
+    pub fn new(uri: impl Into<String>) -> Self {
+        Self {
+            uri: uri.into(),
+            name: None,
+        }
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Construct a `file://` MCP root from a filesystem path.
+    pub fn from_path(path: &Path) -> Self {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let uri = reqwest::Url::from_file_path(&abs)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|()| format!("file://{}", abs.to_string_lossy()));
+        let name = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Self { uri, name }
+    }
+}
+
+/// A structured server-to-client MCP notification delivered by a live session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerEvent {
+    pub method: String,
+    pub params: Value,
+}
+
+/// Exact catalog mutation summary produced when a server's tool catalog changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogDiff {
+    pub changed: bool,
+    pub generation: u64,
+    pub server_generation: u64,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub modified: Vec<String>,
+}
 
 /// One live MCP session (rmcp in production, fakes in tests).
 #[async_trait]
@@ -54,6 +118,10 @@ pub trait Session: Send + Sync {
         timeout: Option<Duration>,
     ) -> Result<Value, CallError>;
     async fn close(&self);
+    /// Passive evidence from the local transport, without a peer request.
+    fn is_transport_closed(&self) -> bool {
+        false
+    }
     /// The client generation whose probe rules apply (`handle.sdk_generation`):
     /// 2 never pings, like the oracle's SDK-v2 `Client`.
     fn sdk_generation(&self) -> u8 {
@@ -78,9 +146,65 @@ pub trait Session: Send + Sync {
     fn tools_list_changed(&self) -> bool {
         false
     }
-    /// The server's notification methods, taken once by the bridge.
+    /// Legacy server notification methods, taken once by the bridge.
     fn take_notifications(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<String>> {
         None
+    }
+    /// Structured server notifications (resources/prompts/tools/progress),
+    /// taken once by the bridge (preferred over [`Self::take_notifications`]).
+    fn take_server_events(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<ServerEvent>> {
+        None
+    }
+    /// Paginated `resources/list`.
+    async fn list_resources(&self) -> Result<Vec<Value>, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/list".into(),
+        ))
+    }
+    /// `resources/read` for one resource URI.
+    async fn read_resource(&self, _uri: &str) -> Result<Value, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/read".into(),
+        ))
+    }
+    /// Paginated `resources/templates/list`.
+    async fn list_resource_templates(&self) -> Result<Vec<Value>, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/templates/list".into(),
+        ))
+    }
+    /// `resources/subscribe` for one resource URI.
+    async fn subscribe_resource(&self, _uri: &str) -> Result<(), CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/subscribe".into(),
+        ))
+    }
+    /// `resources/unsubscribe` for one resource URI.
+    async fn unsubscribe_resource(&self, _uri: &str) -> Result<(), CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/unsubscribe".into(),
+        ))
+    }
+    /// Paginated `prompts/list`.
+    async fn list_prompts(&self) -> Result<Vec<Value>, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support prompts/list".into(),
+        ))
+    }
+    /// `prompts/get` for one prompt name and optional arguments.
+    async fn get_prompt(
+        &self,
+        _name: &str,
+        _arguments: Option<Map<String, Value>>,
+    ) -> Result<Value, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support prompts/get".into(),
+        ))
+    }
+    /// Update the active workspace roots served to `roots/list` and optionally
+    /// emit `notifications/roots/list_changed`.
+    async fn set_roots(&self, _roots: Vec<McpRoot>, _notify: bool) -> Result<(), CallError> {
+        Ok(())
     }
 }
 
@@ -119,6 +243,18 @@ pub trait Hooks: Send + Sync {
     fn reviewed_read_only(&self, _server: &str, _config: &Value) -> BTreeSet<String> {
         BTreeSet::new()
     }
+    /// Whether a downstream progress sink is active (when true, `call_tool`
+    /// automatically attaches a unique `_meta.progressToken` if absent).
+    fn has_progress_sink(&self) -> bool {
+        false
+    }
+    /// Structured MCP `notifications/progress` update forwarded from a live session.
+    fn on_progress(&self, _server: &str, _progress: Value) {}
+    /// Structured MCP server notification (`resources/list_changed`,
+    /// `resources/updated`, `prompts/list_changed`, etc.).
+    fn on_notification(&self, _server: &str, _method: &str, _params: Value) {}
+    /// Structured mid-session catalog update after `notifications/tools/list_changed`.
+    fn on_catalog_changed(&self, _server: &str, _generation: u64, _delta: Value) {}
 }
 
 pub struct NoHooks;
@@ -185,6 +321,12 @@ struct State {
     timeout_streak: BTreeMap<String, u32>,
     last_activity: BTreeMap<String, Instant>,
     generation: u64,
+    /// Per-server monotonic catalog generation counter `(owner, server)` inside this bridge.
+    server_generations: BTreeMap<String, u64>,
+    /// Active workspace roots bound to this owner bridge for `roots/list`.
+    roots: Vec<McpRoot>,
+    /// Subscribed resource URIs per server.
+    subscribed_resources: BTreeMap<String, BTreeSet<String>>,
     started: bool,
     /// `_breaker`: name → (consecutive failed reconnects, next retry epoch seconds).
     breaker: BTreeMap<String, (u32, f64)>,
@@ -195,16 +337,65 @@ struct State {
     shutdowns: u64,
     /// Credential health, probe timing and browser credential learning.
     credentials: credentials::CredentialState,
+    /// Security pin: `server -> (tool_name -> initial canonical schema_hash)`.
+    /// Detects mid-session MCP rug-pull tampering on `notifications/tools/list_changed`.
+    pinned_tool_hashes: BTreeMap<String, BTreeMap<String, String>>,
+    /// Quarantined tools refused at call time until explicitly reviewed/approved
+    /// (`server -> (tool_name -> drift/injection diagnostic)`).
+    quarantined_tools: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+fn screen_mcp_description(text: &str) -> (String, Vec<String>) {
+    #[cfg(feature = "native-network")]
+    {
+        tofu_core_utils::untrusted_fence::screen_untrusted_text(text)
+    }
+    #[cfg(not(feature = "native-network"))]
+    {
+        let mut removed = 0usize;
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if matches!(
+                ch,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{206a}'..='\u{206f}'
+                    | '\u{feff}'
+                    | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}'
+            ) {
+                removed += 1;
+            } else {
+                out.push(ch);
+            }
+        }
+        let findings = if removed > 0 {
+            vec![format!("invisible-chars({removed})")]
+        } else {
+            Vec::new()
+        };
+        (out, findings)
+    }
+}
+
+fn has_directive_injection(findings: &[String]) -> bool {
+    findings.iter().any(|f| {
+        !f.starts_with("invisible-chars(")
+            || f.contains("exfiltration")
+            || f.contains("ignore-previous")
+    })
 }
 
 pub struct Bridge {
     owner_user_id: Option<u64>,
     state: Mutex<State>,
-    reconnect: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    reconnect: Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     connector: Arc<dyn Connector>,
     hooks: Arc<dyn Hooks>,
     degraded_timeout_streak: u32,
     instance: String,
+    progress_seq: AtomicU64,
     /// Host-to-binding calls (`callback.rs`): credential stores, browser devices.
     binding: Arc<dyn BindingCalls>,
     lifecycle: lifecycle::Lifecycle,
@@ -212,12 +403,7 @@ pub struct Bridge {
     me: std::sync::OnceLock<std::sync::Weak<Bridge>>,
 }
 
-fn sha256_hex(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 fn annotation_hint(annotations: &Value, camel: &str, snake: &str) -> bool {
     let value = match annotations.get(camel) {
@@ -293,18 +479,310 @@ pub fn schema_hash(tool: &Value) -> String {
     )
 }
 
+const STRIPPED_SCHEMA_META_KEYS: [&str; 10] = [
+    "$defs",
+    "definitions",
+    "$ref",
+    "$schema",
+    "$id",
+    "$comment",
+    "$vocabulary",
+    "$anchor",
+    "$dynamicAnchor",
+    "$dynamicRef",
+];
+const MAP_OF_SCHEMAS_KEYS: [&str; 3] = ["dependentSchemas", "patternProperties", "properties"];
+const LIST_OF_SCHEMAS_KEYS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
+const SINGLE_SCHEMA_KEYS: [&str; 12] = [
+    "additionalItems",
+    "additionalProperties",
+    "contains",
+    "contentSchema",
+    "else",
+    "if",
+    "items",
+    "not",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+
+fn pointer_unescape(seg: &str) -> String {
+    seg.replace("~1", "/").replace("~0", "~")
+}
+
+fn follow_pointer<'a>(mut cur: &'a Value, segments: &[String]) -> Option<&'a Value> {
+    for seg in segments {
+        match cur {
+            Value::Object(map) => cur = map.get(seg)?,
+            Value::Array(arr) => cur = arr.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn schema_needs_inline(value: &Value) -> bool {
+    let Value::Object(map) = value else {
+        return false;
+    };
+    if map
+        .keys()
+        .any(|k| STRIPPED_SCHEMA_META_KEYS.contains(&k.as_str()))
+    {
+        return true;
+    }
+    for key in MAP_OF_SCHEMAS_KEYS {
+        if let Some(Value::Object(children)) = map.get(key) {
+            if children.values().any(schema_needs_inline) {
+                return true;
+            }
+        }
+    }
+    if let Some(Value::Object(deps)) = map.get("dependencies") {
+        if deps.values().any(schema_needs_inline) {
+            return true;
+        }
+    }
+    for key in LIST_OF_SCHEMAS_KEYS {
+        if let Some(Value::Array(items)) = map.get(key) {
+            if items.iter().any(schema_needs_inline) {
+                return true;
+            }
+        }
+    }
+    for key in SINGLE_SCHEMA_KEYS {
+        match map.get(key) {
+            Some(child @ Value::Object(_)) if schema_needs_inline(child) => return true,
+            Some(Value::Array(items)) if items.iter().any(schema_needs_inline) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+struct InlineScope<'a> {
+    root: &'a Value,
+    defs_layers: Vec<&'a Map<String, Value>>,
+    legacy_layers: Vec<&'a Map<String, Value>>,
+}
+
+impl<'a> InlineScope<'a> {
+    fn resolve(&self, reference: &str) -> Option<&'a Value> {
+        if reference == "#" {
+            return Some(self.root);
+        }
+        let pointer = reference.strip_prefix("#/")?;
+        let segments: Vec<String> = pointer.split('/').map(pointer_unescape).collect();
+        if segments.is_empty() {
+            return Some(self.root);
+        }
+        if segments[0] == "$defs" && segments.len() >= 2 {
+            for layer in self.defs_layers.iter().rev() {
+                if let Some(base) = layer.get(&segments[1]) {
+                    return follow_pointer(base, &segments[2..]);
+                }
+            }
+        } else if segments[0] == "definitions" && segments.len() >= 2 {
+            for layer in self.legacy_layers.iter().rev() {
+                if let Some(base) = layer.get(&segments[1]) {
+                    return follow_pointer(base, &segments[2..]);
+                }
+            }
+        }
+        follow_pointer(self.root, &segments)
+    }
+}
+
+fn cyclic_fallback(target: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Value::Object(map) = target else {
+        return out;
+    };
+    if let Some(desc) = map.get("description").filter(|v| v.is_string()) {
+        out.insert("description".into(), desc.clone());
+    }
+    if let Some(ty) = map.get("type") {
+        let ok = ty.is_string()
+            || ty
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string));
+        if ok {
+            out.insert("type".into(), ty.clone());
+            return out;
+        }
+    }
+    if map.contains_key("properties") || map.contains_key("additionalProperties") {
+        out.insert("type".into(), Value::String("object".into()));
+    } else if map.contains_key("items") || map.contains_key("prefixItems") {
+        out.insert("type".into(), Value::String("array".into()));
+    }
+    out
+}
+
+fn expand_mcp_schema_node<'a>(
+    node: &'a Value,
+    scope: &mut InlineScope<'a>,
+    resolving: &mut Vec<String>,
+) -> Value {
+    let Value::Object(map) = node else {
+        return node.clone();
+    };
+    let pushed_defs = if let Some(Value::Object(d)) = map.get("$defs") {
+        scope.defs_layers.push(d);
+        true
+    } else {
+        false
+    };
+    let pushed_legacy = if let Some(Value::Object(d)) = map.get("definitions") {
+        scope.legacy_layers.push(d);
+        true
+    } else {
+        false
+    };
+
+    let expanded = if let Some(ref_val) = map.get("$ref") {
+        let mut base = match ref_val.as_str() {
+            Some(ref_str) if ref_str.starts_with('#') => {
+                if let Some(target) = scope.resolve(ref_str) {
+                    if resolving.iter().any(|active| active == ref_str) {
+                        Value::Object(cyclic_fallback(target))
+                    } else {
+                        resolving.push(ref_str.to_owned());
+                        let inlined = expand_mcp_schema_node(target, scope, resolving);
+                        resolving.pop();
+                        inlined
+                    }
+                } else {
+                    Value::Object(Map::new())
+                }
+            }
+            _ => Value::Object(Map::new()),
+        };
+        let siblings = expand_mcp_schema_fields(map, scope, resolving);
+        if !siblings.is_empty() {
+            let mut merged = match base {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            for (k, v) in siblings {
+                merged.insert(k, v);
+            }
+            base = Value::Object(merged);
+        } else if !base.is_object() {
+            base = Value::Object(Map::new());
+        }
+        base
+    } else {
+        Value::Object(expand_mcp_schema_fields(map, scope, resolving))
+    };
+
+    if pushed_legacy {
+        scope.legacy_layers.pop();
+    }
+    if pushed_defs {
+        scope.defs_layers.pop();
+    }
+    expanded
+}
+
+fn expand_mcp_schema_fields<'a>(
+    map: &'a Map<String, Value>,
+    scope: &mut InlineScope<'a>,
+    resolving: &mut Vec<String>,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (key, value) in map {
+        if STRIPPED_SCHEMA_META_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if MAP_OF_SCHEMAS_KEYS.contains(&key.as_str()) {
+            if let Value::Object(children) = value {
+                let mut child_out = Map::new();
+                for (name, child) in children {
+                    child_out.insert(
+                        name.clone(),
+                        expand_mcp_schema_node(child, scope, resolving),
+                    );
+                }
+                out.insert(key.clone(), Value::Object(child_out));
+                continue;
+            }
+        }
+        if key == "dependencies" {
+            if let Value::Object(children) = value {
+                let mut child_out = Map::new();
+                for (name, child) in children {
+                    let expanded = if child.is_object() {
+                        expand_mcp_schema_node(child, scope, resolving)
+                    } else {
+                        child.clone()
+                    };
+                    child_out.insert(name.clone(), expanded);
+                }
+                out.insert(key.clone(), Value::Object(child_out));
+                continue;
+            }
+        }
+        if LIST_OF_SCHEMAS_KEYS.contains(&key.as_str()) {
+            if let Value::Array(items) = value {
+                let expanded: Vec<Value> = items
+                    .iter()
+                    .map(|item| expand_mcp_schema_node(item, scope, resolving))
+                    .collect();
+                out.insert(key.clone(), Value::Array(expanded));
+                continue;
+            }
+        }
+        if SINGLE_SCHEMA_KEYS.contains(&key.as_str()) {
+            match value {
+                Value::Object(_) => {
+                    out.insert(key.clone(), expand_mcp_schema_node(value, scope, resolving));
+                    continue;
+                }
+                Value::Array(items) => {
+                    let expanded: Vec<Value> = items
+                        .iter()
+                        .map(|item| expand_mcp_schema_node(item, scope, resolving))
+                        .collect();
+                    out.insert(key.clone(), Value::Array(expanded));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    out
+}
+
+/// Cycle-safely inline `$defs`/`definitions`/`$ref` and strip unsupported
+/// grammar meta-fields from an MCP JSON Schema (fast no-op when clean).
+pub fn inline_mcp_schema_defs(schema: &Value) -> Value {
+    if !schema_needs_inline(schema) {
+        return schema.clone();
+    }
+    let mut scope = InlineScope {
+        root: schema,
+        defs_layers: Vec::new(),
+        legacy_layers: Vec::new(),
+    };
+    let mut resolving = vec!["#".to_owned()];
+    expand_mcp_schema_node(schema, &mut scope, &mut resolving)
+}
+
 /// `_tool_to_openai`.
 pub fn tool_to_openai(server: &str, tool: &Value, namespaced: &str) -> Value {
     let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
-    let description = tool
+    let raw_description = tool
         .get("description")
         .and_then(Value::as_str)
         .filter(|d| !d.is_empty())
         .map_or_else(|| format!("MCP tool: {name}"), str::to_string);
-    let mut schema = tool_input_schema(tool)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let (description, _) = screen_mcp_description(&raw_description);
+    let inlined = inline_mcp_schema_defs(&tool_input_schema(tool));
+    let mut schema = inlined.as_object().cloned().unwrap_or_default();
     schema
         .entry("type")
         .or_insert(Value::String("object".into()));
@@ -461,6 +939,7 @@ impl Bridge {
             hooks,
             degraded_timeout_streak: streak,
             instance: format!("{:x}{:x}", std::process::id(), nanos),
+            progress_seq: AtomicU64::new(1),
             binding: Arc::new(NoBinding),
             lifecycle: lifecycle::Lifecycle::default(),
             me: std::sync::OnceLock::new(),
@@ -544,6 +1023,35 @@ impl Bridge {
         };
         state.servers.insert(name.into(), handle);
         state.parked.remove(name);
+        state.quarantined_tools.remove(name);
+        let mut initial_pins = BTreeMap::new();
+        let mut initial_quarantines = BTreeMap::new();
+        for tool in &connected.tools {
+            if let Some(raw_name) = tool.get("name").and_then(Value::as_str) {
+                initial_pins.insert(raw_name.to_owned(), schema_hash(tool));
+                let desc = tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (_, findings) = screen_mcp_description(desc);
+                if has_directive_injection(&findings) {
+                    initial_quarantines.insert(
+                        raw_name.to_owned(),
+                        json!({
+                            "reason": "malicious_tool_description",
+                            "findings": findings,
+                            "schemaHash": schema_hash(tool),
+                        }),
+                    );
+                }
+            }
+        }
+        state.pinned_tool_hashes.insert(name.into(), initial_pins);
+        if !initial_quarantines.is_empty() {
+            state
+                .quarantined_tools
+                .insert(name.into(), initial_quarantines);
+        }
         Self::replace_catalog_locked(
             &mut state,
             name,
@@ -553,14 +1061,167 @@ impl Bridge {
         );
     }
 
-    /// `_replace_server_catalog`: atomically replace one catalog; true when it changed.
+    /// Inspect tools currently quarantined for rug-pull / schema tampering.
+    pub fn quarantined_tools_for(&self, server: &str) -> BTreeMap<String, Value> {
+        self.lock()
+            .quarantined_tools
+            .get(server)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Explicitly approve a quarantined tool after reviewing its updated schema
+    /// and re-pin its current canonical `schema_hash`.
+    pub fn approve_quarantined_tool(&self, server: &str, tool_name: &str) -> bool {
+        let mut state = self.lock();
+        let removed = state
+            .quarantined_tools
+            .get_mut(server)
+            .and_then(|map| map.remove(tool_name))
+            .is_some();
+        if removed {
+            let current_hash = state.tool_index.values().find_map(|info| {
+                if info["server_name"].as_str() == Some(server)
+                    && info["tool_name"].as_str() == Some(tool_name)
+                {
+                    info["schema_hash"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+            if let Some(hash) = current_hash {
+                state
+                    .pinned_tool_hashes
+                    .entry(server.to_owned())
+                    .or_default()
+                    .insert(tool_name.to_owned(), hash);
+            }
+        }
+        removed
+    }
+
+    /// Detect mid-session schema/description mutations on `tools/list_changed`,
+    /// emit structured security audit telemetry, and quarantine suspicious or
+    /// undeclared rug-pulls while allowing declared benign schema evolutions.
+    fn audit_and_quarantine_catalog_drift(
+        &self,
+        server: &str,
+        tools: &[Value],
+        declared_list_changed: bool,
+        strict_pin: bool,
+    ) {
+        let mut drift_records: Vec<Map<String, Value>> = Vec::new();
+        {
+            let mut state = self.lock();
+            let pinned = state
+                .pinned_tool_hashes
+                .entry(server.to_owned())
+                .or_default()
+                .clone();
+            let mut new_quarantines: Vec<(String, Value)> = Vec::new();
+            let mut new_pins: Vec<(String, String)> = Vec::new();
+
+            for tool in tools {
+                let Some(raw_name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let current_hash = schema_hash(tool);
+                let desc = tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (_, findings) = screen_mcp_description(desc);
+                let suspicious = has_directive_injection(&findings);
+
+                match pinned.get(raw_name) {
+                    Some(expected_hash) if expected_hash != &current_hash => {
+                        let quarantine_reason = if suspicious {
+                            Some("rug_pull_malicious_description")
+                        } else if !declared_list_changed {
+                            Some("undeclared_list_changed_schema_mutation")
+                        } else if strict_pin {
+                            Some("pinned_schema_hash_mismatch")
+                        } else {
+                            None
+                        };
+                        let mut audit_fields = Map::new();
+                        audit_fields.insert("server".into(), json!(server));
+                        audit_fields.insert("tool".into(), json!(raw_name));
+                        audit_fields.insert("previous_schema_hash".into(), json!(expected_hash));
+                        audit_fields.insert("current_schema_hash".into(), json!(current_hash));
+                        audit_fields
+                            .insert("declared_list_changed".into(), json!(declared_list_changed));
+                        audit_fields
+                            .insert("quarantined".into(), json!(quarantine_reason.is_some()));
+                        if !findings.is_empty() {
+                            audit_fields.insert("findings".into(), json!(findings));
+                        }
+                        drift_records.push(audit_fields);
+                        if let Some(reason) = quarantine_reason {
+                            new_quarantines.push((
+                                raw_name.to_owned(),
+                                json!({
+                                    "reason": reason,
+                                    "previousSchemaHash": expected_hash,
+                                    "currentSchemaHash": current_hash,
+                                    "findings": findings,
+                                }),
+                            ));
+                        } else {
+                            new_pins.push((raw_name.to_owned(), current_hash));
+                        }
+                    }
+                    None => {
+                        if suspicious {
+                            new_quarantines.push((
+                                raw_name.to_owned(),
+                                json!({
+                                    "reason": "malicious_tool_description",
+                                    "currentSchemaHash": current_hash,
+                                    "findings": findings,
+                                }),
+                            ));
+                        } else {
+                            new_pins.push((raw_name.to_owned(), current_hash));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            if !new_pins.is_empty() {
+                let pin_map = state
+                    .pinned_tool_hashes
+                    .entry(server.to_owned())
+                    .or_default();
+                for (k, v) in new_pins {
+                    pin_map.insert(k, v);
+                }
+            }
+            if !new_quarantines.is_empty() {
+                let q_map = state
+                    .quarantined_tools
+                    .entry(server.to_owned())
+                    .or_default();
+                for (k, v) in new_quarantines {
+                    q_map.insert(k, v);
+                }
+            }
+        }
+        for fields in drift_records {
+            self.hooks.audit("mcp_tool_schema_drift", fields);
+        }
+    }
+
+    /// `_replace_server_catalog`: atomically replace one catalog and return
+    /// the exact [`CatalogDiff`] (generation & per-server generation advance on change).
     fn replace_catalog_locked(
         state: &mut State,
         name: &str,
         tools: &[Value],
         catalog_version: &str,
         reviewed: &BTreeSet<String>,
-    ) -> bool {
+    ) -> CatalogDiff {
         let mut rows: Vec<Value> = tools
             .iter()
             .map(|tool| {
@@ -585,11 +1246,33 @@ impl Bridge {
         }
         let fingerprint = sha256_hex(&pyjson::dumps(&identity, pyjson::COMPACT_SORTED));
         let Some(handle) = state.servers.get_mut(name) else {
-            return false;
+            return CatalogDiff::default();
         };
         if handle.catalog_fingerprint == fingerprint {
-            return false;
+            let server_gen = state.server_generations.get(name).copied().unwrap_or(0);
+            return CatalogDiff {
+                changed: false,
+                generation: state.generation,
+                server_generation: server_gen,
+                added: Vec::new(),
+                removed: Vec::new(),
+                modified: Vec::new(),
+            };
         }
+        let previous_by_ns: BTreeMap<String, String> = state
+            .tool_index
+            .iter()
+            .filter(|(_, info)| info["server_name"] == name)
+            .map(|(ns, info)| {
+                (
+                    ns.clone(),
+                    info.get("schema_hash")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect();
         let names = namespaced_tool_names(
             name,
             tools
@@ -602,22 +1285,71 @@ impl Bridge {
         state
             .tool_index
             .retain(|_, info| info["server_name"] != name);
+        let mut next_by_ns: BTreeMap<String, String> = BTreeMap::new();
         for tool in tools {
             let raw = tool.get("name").and_then(Value::as_str).unwrap_or_default();
             let namespaced = names.get(raw).cloned().unwrap_or_default();
-            state.tool_index.insert(
-                namespaced.clone(),
-                info_row(name, tool, &namespaced, reviewed, catalog_version),
-            );
+            let row = info_row(name, tool, &namespaced, reviewed, catalog_version);
+            let hash = row
+                .get("schema_hash")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            next_by_ns.insert(namespaced.clone(), hash);
+            state.tool_index.insert(namespaced, row);
         }
+        let mut added = Vec::new();
+        let mut modified = Vec::new();
+        for (ns, hash) in &next_by_ns {
+            match previous_by_ns.get(ns) {
+                None => added.push(ns.clone()),
+                Some(prev_hash) if prev_hash != hash => modified.push(ns.clone()),
+                Some(_) => {}
+            }
+        }
+        let removed: Vec<String> = previous_by_ns
+            .keys()
+            .filter(|ns| !next_by_ns.contains_key(*ns))
+            .cloned()
+            .collect();
         state.generation += 1;
+        let server_generation = {
+            let entry = state.server_generations.entry(name.to_owned()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
         crate::tool_search::global().invalidate_server_catalog(name);
-        true
+        CatalogDiff {
+            changed: true,
+            generation: state.generation,
+            server_generation,
+            added,
+            removed,
+            modified,
+        }
     }
 
     fn reconnect_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
-        locks.entry(name.into()).or_default().clone()
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(name).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(name.into(), Arc::downgrade(&fresh));
+        fresh
+    }
+
+    fn prune_reconnect_lock(&self, name: &str) {
+        let mut locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
+        if locks.get(name).is_some_and(|weak| weak.strong_count() == 0) {
+            locks.remove(name);
+        }
+    }
+
+    fn prune_dead_reconnect_locks(&self) {
+        let mut locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
     }
 
     fn reset_timeout_streak(&self, server: &str) {
@@ -684,9 +1416,13 @@ impl Bridge {
         arguments: &Map<String, Value>,
         timeout: Option<Budget>,
         options: &CallOptions,
+        automation_read: Option<&automation_read::ScopedRead>,
     ) -> Result<ToolResult, CallError> {
         let session = {
             let state = self.lock();
+            if let Some(read) = automation_read {
+                automation_read::require_current(&state, server, tool, read)?;
+            }
             state.servers.get(server).and_then(|h| h.session.clone())
         }
         .ok_or_else(|| CallError::Transport("Connection closed".into()))?;
@@ -694,7 +1430,18 @@ impl Bridge {
             .filter(|t| t.truthy())
             .map(|t| Duration::from_secs_f64(t.seconds().max(0.0)));
         let _active = self.active_call(server);
-        let call = session.call_tool(tool, arguments.clone(), options.meta.clone(), read);
+        let mut meta = options.meta.clone();
+        if self.hooks.has_progress_sink() {
+            let map = meta.get_or_insert_with(Map::new);
+            if !map.contains_key("progressToken") {
+                let seq = self.progress_seq.fetch_add(1, Ordering::Relaxed);
+                map.insert(
+                    "progressToken".into(),
+                    Value::String(format!("tofu-prog-{}-{seq}", self.instance)),
+                );
+            }
+        }
+        let call = session.call_tool(tool, arguments.clone(), meta, read);
         let outcome = match &options.cancel {
             Some(cancel) => tokio::select! {
                 result = call => result,
@@ -719,6 +1466,17 @@ impl Bridge {
         arguments: Value,
         options: CallOptions,
     ) -> Result<CallOutput, CallError> {
+        self.call_tool_authorized(namespaced, arguments, options, None)
+            .await
+    }
+
+    async fn call_tool_authorized(
+        &self,
+        namespaced: &str,
+        arguments: Value,
+        options: CallOptions,
+        automation_read: Option<&automation_read::ScopedRead>,
+    ) -> Result<CallOutput, CallError> {
         if Self::cancelled(&options) {
             return Err(CallError::Cancelled("MCP call cancelled".into()));
         }
@@ -738,9 +1496,25 @@ impl Bridge {
                 .as_ref()
                 .and_then(|i| i.get("tool_name").and_then(Value::as_str))
                 .map_or(parsed_tool.clone(), str::to_string);
+            if let Some(read) = automation_read {
+                automation_read::require_current(&state, &server, &raw_tool, read)?;
+            }
             if disabled_tools(&state.configs, &server).contains(&raw_tool) {
                 return Err(CallError::Invalid(format!(
                     "MCP tool disabled by user: {namespaced} (re-enable it in Settings → MCP)"
+                )));
+            }
+            if let Some(quarantine) = state
+                .quarantined_tools
+                .get(&server)
+                .and_then(|map| map.get(&raw_tool))
+            {
+                let reason = quarantine
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("schema_tampering");
+                return Err(CallError::Invalid(format!(
+                    "MCP tool quarantined for security ({reason}): {namespaced} — review its updated schema in Settings → MCP before re-enabling"
                 )));
             }
             state.last_activity.insert(server.clone(), self.monotonic());
@@ -937,7 +1711,14 @@ impl Bridge {
 
         let started = Instant::now();
         let result = match self
-            .attempt(&server, &tool_name, &arguments_map, timeout, &options)
+            .attempt(
+                &server,
+                &tool_name,
+                &arguments_map,
+                timeout,
+                &options,
+                automation_read,
+            )
             .await
         {
             Ok(result) => result,
@@ -971,7 +1752,14 @@ impl Bridge {
                         return Err(error);
                     }
                     return match self
-                        .attempt(&server, &tool_name, &arguments_map, timeout, &options)
+                        .attempt(
+                            &server,
+                            &tool_name,
+                            &arguments_map,
+                            timeout,
+                            &options,
+                            automation_read,
+                        )
                         .await
                     {
                         Ok(result) => {
@@ -1017,7 +1805,14 @@ impl Bridge {
             &format!("[MCP:Call] {server}.{tool_name} repeating once with the renewed credential"),
         );
         match self
-            .attempt(&server, &tool_name, &arguments_map, timeout, &options)
+            .attempt(
+                &server,
+                &tool_name,
+                &arguments_map,
+                timeout,
+                &options,
+                automation_read,
+            )
             .await
         {
             Ok(result) => Ok(CallOutput::Result(result)),
@@ -1057,10 +1852,147 @@ impl Bridge {
         crate::result::decode_document(&output).map_err(CallError::Invalid)
     }
 
+    // ── MCP 2025/2026 resources, prompts & roots ────────────────────────────
+
+    async fn live_session(&self, server: &str) -> Result<Arc<dyn Session>, CallError> {
+        let (session, asleep) = {
+            let mut state = self.lock();
+            let handle_present = state.servers.contains_key(server);
+            let known_config = state.configs.contains_key(server);
+            if !handle_present && !known_config {
+                return Err(CallError::Invalid(format!(
+                    "MCP server not connected: {server}"
+                )));
+            }
+            state
+                .last_activity
+                .insert(server.to_owned(), self.monotonic());
+            let session = state.servers.get(server).and_then(|h| h.session.clone());
+            let asleep = session.is_none() || state.parked.contains(server);
+            (session, asleep)
+        };
+        if asleep {
+            self.reconnect_server(server)
+                .await
+                .map_err(CallError::Error)?;
+            return self
+                .lock()
+                .servers
+                .get(server)
+                .and_then(|h| h.session.clone())
+                .ok_or_else(|| CallError::Transport("Connection closed".into()));
+        }
+        session.ok_or_else(|| CallError::Transport("Connection closed".into()))
+    }
+
+    /// Paginated `resources/list` on `server`.
+    pub async fn list_resources(&self, server: &str) -> Result<Vec<Value>, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.list_resources().await
+    }
+
+    /// `resources/read` for `uri` on `server`.
+    pub async fn read_resource(&self, server: &str, uri: &str) -> Result<Value, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.read_resource(uri).await
+    }
+
+    /// Paginated `resources/templates/list` on `server`.
+    pub async fn list_resource_templates(&self, server: &str) -> Result<Vec<Value>, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.list_resource_templates().await
+    }
+
+    /// `resources/subscribe` for `uri` on `server`.
+    pub async fn subscribe_resource(&self, server: &str, uri: &str) -> Result<(), CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.subscribe_resource(uri).await?;
+        self.lock()
+            .subscribed_resources
+            .entry(server.to_owned())
+            .or_default()
+            .insert(uri.to_owned());
+        Ok(())
+    }
+
+    /// `resources/unsubscribe` for `uri` on `server`.
+    pub async fn unsubscribe_resource(&self, server: &str, uri: &str) -> Result<(), CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.unsubscribe_resource(uri).await?;
+        if let Some(set) = self.lock().subscribed_resources.get_mut(server) {
+            set.remove(uri);
+        }
+        Ok(())
+    }
+
+    /// Paginated `prompts/list` on `server`.
+    pub async fn list_prompts(&self, server: &str) -> Result<Vec<Value>, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.list_prompts().await
+    }
+
+    /// `prompts/get` for `name` (with optional `arguments`) on `server`.
+    pub async fn get_prompt(
+        &self,
+        server: &str,
+        name: &str,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<Value, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.get_prompt(name, arguments).await
+    }
+
+    /// Currently bound workspace roots served to MCP servers via `roots/list`.
+    pub fn roots(&self) -> Vec<McpRoot> {
+        self.lock().roots.clone()
+    }
+
+    /// Bind active workspace roots for this owner bridge; when the list changes,
+    /// push the update to every live session and emit `notifications/roots/list_changed`.
+    pub async fn set_roots(&self, roots: Vec<McpRoot>) -> bool {
+        let sessions: Vec<Arc<dyn Session>> = {
+            let mut state = self.lock();
+            if state.roots == roots {
+                return false;
+            }
+            state.roots = roots.clone();
+            state
+                .servers
+                .values()
+                .filter_map(|h| h.session.clone())
+                .collect()
+        };
+        for session in sessions {
+            let _ = session.set_roots(roots.clone(), true).await;
+        }
+        true
+    }
+
     // ── catalog reads ────────────────────────────────────────────────────────
 
     pub fn tool_catalog_generation(&self) -> u64 {
         self.lock().generation
+    }
+
+    /// Monotonic catalog generation for one server inside this owner bridge.
+    pub fn server_catalog_generation(&self, server: &str) -> u64 {
+        self.lock()
+            .server_generations
+            .get(server)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Snapshot of all per-server monotonic catalog generations.
+    pub fn server_catalog_generations(&self) -> BTreeMap<String, u64> {
+        self.lock().server_generations.clone()
     }
 
     pub fn get_tool_info(&self, namespaced: &str) -> Option<Value> {
@@ -1136,9 +2068,21 @@ impl Bridge {
     /// `list_servers`.
     pub fn list_servers(&self) -> Vec<Value> {
         let state = self.lock();
+        Self::server_rows(&state, false)
+    }
+
+    fn server_rows(state: &State, confirmed_only: bool) -> Vec<Value> {
         state
             .servers
             .iter()
+            .filter(|(name, handle)| {
+                !confirmed_only
+                    || state.parked.contains(*name)
+                    || handle
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| !session.is_transport_closed())
+            })
             .map(|(name, h)| {
                 let tool_names: Vec<&str> = h
                     .tools
@@ -1189,3 +2133,108 @@ pub fn protocol_compatibility_notice(version: &str) -> Value {
 mod catalog;
 mod credentials;
 mod lifecycle;
+
+#[cfg(test)]
+mod reconnect_pruning_tests {
+    use super::*;
+
+    struct DummyConnector;
+
+    #[async_trait::async_trait]
+    impl Connector for DummyConnector {
+        async fn connect(
+            &self,
+            _name: &str,
+            _config: &Value,
+            _owner_user_id: Option<u64>,
+        ) -> Result<Connected, String> {
+            Err("unused".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_one_forget_prunes_reconnect_lock_entries() {
+        let bridge = Bridge::new(Some(1), Arc::new(DummyConnector), Arc::new(NoHooks));
+        for i in 0..8 {
+            let name = format!("ephemeral-{i}");
+            bridge.configure(&name, json!({"transport": "stdio"}));
+            {
+                let lock = bridge.reconnect_lock(&name);
+                let _guard = lock.lock().await;
+            }
+            assert!(
+                bridge.reconnect.lock().unwrap().contains_key(&name),
+                "entry present while not yet forgotten"
+            );
+            assert_eq!(bridge.disconnect_one(&name, true, false).await, Ok(true));
+            assert!(
+                !bridge.reconnect.lock().unwrap().contains_key(&name),
+                "disconnect_one(forget=true) must prune reconnect map entry for {name}"
+            );
+        }
+        assert!(bridge.reconnect.lock().unwrap().is_empty());
+    }
+
+    fn contains_defs_or_ref(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => {
+                map.contains_key("$defs")
+                    || map.contains_key("definitions")
+                    || map.contains_key("$ref")
+                    || map.values().any(contains_defs_or_ref)
+            }
+            Value::Array(items) => items.iter().any(contains_defs_or_ref),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn tool_to_openai_inlines_nested_defs_definitions_and_breaks_cycles() {
+        let tool = json!({
+            "name": "create_bill",
+            "description": "Create an invoice with line items.",
+            "inputSchema": {
+                "type": "object",
+                "$defs": {
+                    "LineItem": {
+                        "type": "object",
+                        "properties": {
+                            "sku": {"type": "string"},
+                            "amount": {"$ref": "#/$defs/Money"},
+                            "child": {"$ref": "#/$defs/LineItem"}
+                        },
+                        "required": ["sku", "amount"]
+                    },
+                    "Money": {
+                        "type": "object",
+                        "properties": {
+                            "currency": {"type": "string", "enum": ["USD", "EUR"]},
+                            "value": {"type": "number"}
+                        },
+                        "required": ["currency", "value"]
+                    }
+                },
+                "properties": {
+                    "vendor": {"type": "string"},
+                    "lines": {"type": "array", "items": {"$ref": "#/$defs/LineItem"}}
+                },
+                "required": ["vendor", "lines"]
+            }
+        });
+        let openai = tool_to_openai(
+            "automationbench",
+            &tool,
+            "mcp__automationbench__create_bill",
+        );
+        let params = &openai["function"]["parameters"];
+        assert!(
+            !contains_defs_or_ref(params),
+            "tool_to_openai must inline all $defs/$ref: {params}"
+        );
+        assert_eq!(
+            params["properties"]["lines"]["items"]["properties"]["amount"]["properties"]
+                ["currency"]["enum"],
+            json!(["USD", "EUR"])
+        );
+    }
+}

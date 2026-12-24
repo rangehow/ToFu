@@ -4,31 +4,22 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust model-routing domain, candidate compiler, migration, and CLI engine (Phase 5)"
+description = "First-party model-routing engine: candidate compiler, migration and provider admission."
 publish = false
-
-[workspace]
 
 [lib]
 name = "tofu_model_routing"
-crate-type = ["cdylib", "rlib"]
-
-[[bin]]
-name = "tofu-model-routing-cli"
-path = "src/bin/tofu_model_routing_cli.rs"
-
-[features]
-python = ["dep:pyo3"]
+crate-type = ["rlib"]
 
 [dependencies]
-hex = "0.4"
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
+indexmap = "2"
 ipnet = "2"
 percent-encoding = "2"
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
-regex = "1"
-serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
-sha2 = "0.10"
-url = "2"
+regex.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+url.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

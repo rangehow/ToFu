@@ -1,4 +1,5 @@
 /** Skills-panel composition for the shared bounded package installer. */
+import { errorMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { chooseSkillDestination } from './library';
 import type { I18nKey } from '../../i18n';
@@ -34,10 +35,6 @@ function translate(
   values?: Record<string, unknown>,
 ): string {
   return bindings().t?.(key, values) || key;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error || '');
 }
 
 export function showSkillsToast(

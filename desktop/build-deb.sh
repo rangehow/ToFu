@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Tofu-<ver>-linux-x86_64.deb from the PyInstaller bundle (dist/Tofu).
+# Build Tofu-<ver>-linux-<arch>.deb from the native desktop bundle.
 #
 # Usage: desktop/build-deb.sh <bundle_dir> <version> [out_dir]
 #
@@ -22,14 +22,13 @@
 # non-Debian fallback — the two formats are complements, not competitors.
 #
 # Layout installed by the package:
-#   /opt/Tofu/                                 — the application bundle
+#   /opt/Tofu/                                 — the native application bundle
 #   /usr/share/applications/tofu.desktop       — menu entry (Exec=/opt/Tofu/Tofu)
 #   /usr/share/icons/hicolor/512x512/apps/tofu.png — themed icon
 #
-# /opt is intentionally read-only to the app: lib/runtime_paths detects the
-# unwritable exe dir and falls back to the per-user data dir
-# (~/.local/share/Tofu, XDG_DATA_HOME honoured) — the same contract the
-# Windows Program Files fallback uses.
+# /opt is intentionally read-only to the app: the server falls back to the
+# per-user data dir (~/.local/share/Tofu, XDG_DATA_HOME honoured) — the same
+# contract the Windows Program Files fallback uses.
 
 set -euo pipefail
 
@@ -44,9 +43,9 @@ usage() {
   cat <<'EOF'
 usage: desktop/build-deb.sh BUNDLE_DIR VERSION [OUT_DIR]
 
-Build a native Linux amd64/arm64 .deb from an existing PyInstaller Tofu bundle.
+Build a native Linux amd64/arm64 .deb from an existing native Tofu bundle.
 
-  BUNDLE_DIR  directory containing Tofu and _internal/
+  BUNDLE_DIR  directory containing Tofu, tofu-server and static/
   VERSION     Debian-compatible release version, for example 0.16.0
   OUT_DIR     existing output directory (default: current directory)
 
@@ -81,15 +80,16 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
   || usage_error "invalid Debian package version '$VERSION' (example: 0.16.0)"
 command -v dpkg-deb >/dev/null 2>&1 || fail "dpkg-deb not found (Debian/Ubuntu toolchain required)"
 [ -d "$BUNDLE" ] || fail "$BUNDLE is not a bundle directory"
-[ -f "$BUNDLE/Tofu" ] || fail "$BUNDLE/Tofu missing — pass the PyInstaller bundle dir"
-[ -f "$BUNDLE/_internal/static/icons/logo.png" ] || fail "$BUNDLE looks incomplete (no bundled logo)"
+[ -f "$BUNDLE/Tofu" ] || fail "$BUNDLE/Tofu missing — pass the native bundle dir"
+[ -f "$BUNDLE/static/icons/logo.png" ] || fail "$BUNDLE looks incomplete (no bundled logo)"
 [ -d "$OUT_DIR" ] || fail "$OUT_DIR is not an existing output directory"
 [ -w "$OUT_DIR" ] || fail "$OUT_DIR is not writable"
 
-case "$(uname -m)" in
-  x86_64|amd64) PACKAGE_ARCH=amd64; ARTIFACT_ARCH=x86_64 ;;
-  aarch64|arm64) PACKAGE_ARCH=arm64; ARTIFACT_ARCH=aarch64 ;;
-  *) fail "Unsupported Debian bundle architecture: $(uname -m)" ;;
+ARTIFACT_ARCH="$(node "$(dirname "${BASH_SOURCE[0]}")/../scripts/linux_desktop_arch.mjs" "$BUNDLE")"
+case "$ARTIFACT_ARCH" in
+  x86_64) PACKAGE_ARCH=amd64 ;;
+  aarch64) PACKAGE_ARCH=arm64 ;;
+  *) fail "Unsupported Debian bundle architecture: $ARTIFACT_ARCH" ;;
 esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -109,7 +109,7 @@ mkdir -p "$ROOTFS/usr/share/applications"
 sed "s|__INSTALL_DIR__|/opt/Tofu|g" "$SCRIPT_DIR/tofu.desktop" \
   > "$ROOTFS/usr/share/applications/tofu.desktop"
 mkdir -p "$ROOTFS/usr/share/icons/hicolor/512x512/apps"
-cp "$BUNDLE/_internal/static/icons/logo.png" \
+cp "$BUNDLE/static/icons/logo.png" \
   "$ROOTFS/usr/share/icons/hicolor/512x512/apps/tofu.png"
 
 # ── DEBIAN metadata ──

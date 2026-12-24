@@ -79,7 +79,7 @@ impl ShaState {
         if len >= 64 || encoded.len() != 41 + len {
             return Err(bad());
         }
-        let bytes = u64::from_be_bytes(encoded[32..40].try_into().unwrap());
+        let bytes = u64::from_be_bytes(encoded[32..40].try_into().map_err(|_| bad())?);
         if bytes > u64::MAX / 8 || bytes % 64 != len as u64 {
             return Err(bad());
         }

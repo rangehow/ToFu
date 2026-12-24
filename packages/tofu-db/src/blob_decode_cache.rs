@@ -5,8 +5,9 @@
 use super::{decode_chunk, ChunkBytes, CHUNK_HEADER_BYTES, CODEC_ZSTD};
 use crate::block::BlockId;
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 pub(crate) const HOT_CACHE_BUDGET_DIVISOR: usize = 16;
 pub(crate) fn whole_cache_budget_divisor() -> usize {
@@ -18,17 +19,14 @@ struct Entry {
     encoded: Arc<Vec<u8>>,
     decoded: Arc<Vec<u8>>,
     charge: usize,
-    access: u64,
+    referenced: AtomicBool,
 }
 #[derive(Default)]
 struct State {
-    entries: BTreeMap<BlockId, Entry>,
-    recency: BTreeMap<u64, BlockId>,
+    entries: HashMap<BlockId, Entry>,
+    clock: VecDeque<BlockId>,
     capacity: usize,
     payload_bytes: usize,
-    tick: u64,
-    hits: u64,
-    misses: u64,
     evictions: u64,
 }
 impl State {
@@ -40,43 +38,37 @@ impl State {
         }
     }
     fn clear_records(&mut self) {
-        self.entries = BTreeMap::new();
-        self.recency = BTreeMap::new();
+        self.entries = HashMap::new();
+        self.clock = VecDeque::new();
         self.payload_bytes = 0;
     }
-    fn next_access(&mut self) -> u64 {
-        if self.tick == u64::MAX {
-            self.evictions = self.evictions.saturating_add(self.entries.len() as u64);
-            self.clear_records();
-            self.tick = 0;
-        }
-        self.tick += 1;
-        self.tick
-    }
-    fn get(&mut self, id: BlockId, encoded: &Arc<Vec<u8>>, logical: u32) -> Option<Arc<Vec<u8>>> {
-        let access = self.next_access();
-        let Some(entry) = self.entries.get_mut(&id).filter(|entry| {
+    fn get(&self, id: BlockId, encoded: &Arc<Vec<u8>>, logical: u32) -> Option<Arc<Vec<u8>>> {
+        let entry = self.entries.get(&id).filter(|entry| {
             Arc::ptr_eq(&entry.encoded, encoded) && entry.decoded.len() == logical as usize
-        }) else {
-            self.misses = self.misses.saturating_add(1);
-            return None;
-        };
-        self.recency.remove(&entry.access);
-        entry.access = access;
-        self.recency.insert(access, id);
-        self.hits = self.hits.saturating_add(1);
+        })?;
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
         Some(Arc::clone(&entry.decoded))
     }
-    fn trim(&mut self) {
-        while self.accounted() > self.capacity {
-            let Some((_, id)) = self.recency.pop_first() else {
-                break;
+    fn evict_one(&mut self) -> bool {
+        while let Some(id) = self.clock.pop_front() {
+            let Some(entry) = self.entries.get(&id) else {
+                continue;
             };
-            if let Some(entry) = self.entries.remove(&id) {
-                self.payload_bytes -= entry.charge;
+            if entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(false, Ordering::Relaxed);
+                self.clock.push_back(id);
+            } else if let Some(removed) = self.entries.remove(&id) {
+                self.payload_bytes -= removed.charge;
                 self.evictions = self.evictions.saturating_add(1);
+                return true;
             }
         }
+        false
+    }
+    fn trim(&mut self) {
+        while self.accounted() > self.capacity && self.evict_one() {}
         if self.entries.is_empty() {
             self.clear_records();
         }
@@ -89,31 +81,45 @@ impl State {
         else {
             return;
         };
-        if charge > self.capacity.saturating_sub(BASE_BYTES) {
+        let payload_budget = self.capacity.saturating_sub(BASE_BYTES);
+        if charge > payload_budget {
             return;
         }
-        let access = self.next_access();
-        if let Some(old) = self.entries.remove(&id) {
-            self.recency.remove(&old.access);
-            self.payload_bytes -= old.charge;
+        if let Some(existing) = self.entries.get_mut(&id) {
+            self.payload_bytes -= existing.charge;
+            existing.encoded = Arc::clone(encoded);
+            existing.decoded = Arc::clone(decoded);
+            existing.charge = charge;
+            existing.referenced.store(true, Ordering::Relaxed);
+            self.payload_bytes += charge;
+        } else {
+            while !self.entries.is_empty()
+                && self.payload_bytes.saturating_add(charge) > payload_budget
+            {
+                if !self.evict_one() {
+                    break;
+                }
+            }
+            self.entries.insert(
+                id,
+                Entry {
+                    encoded: Arc::clone(encoded),
+                    decoded: Arc::clone(decoded),
+                    charge,
+                    referenced: AtomicBool::new(false),
+                },
+            );
+            self.clock.push_back(id);
+            self.payload_bytes += charge;
         }
-        self.entries.insert(
-            id,
-            Entry {
-                encoded: Arc::clone(encoded),
-                decoded: Arc::clone(decoded),
-                charge,
-                access,
-            },
-        );
-        self.recency.insert(access, id);
-        self.payload_bytes += charge;
         self.trim();
     }
 }
 #[derive(Default)]
 pub(crate) struct DecodedChunkCache {
-    state: Mutex<State>,
+    state: RwLock<State>,
+    hits: AtomicU64,
+    misses: AtomicU64,
     pub(super) whole: super::whole_cache::WholeBlobCache,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -144,9 +150,52 @@ impl DecodedChunkCache {
         self.whole.configure_capacity(
             capacity / (super::whole_cache::HOT_CACHE_BUDGET_DIVISOR / HOT_CACHE_BUDGET_DIVISOR),
         );
-        if let Ok(mut state) = self.state.lock() {
+        if let Ok(mut state) = self.state.write() {
             state.capacity = capacity;
             state.trim();
+        }
+    }
+    /// Removes decoded chunk and whole-blob certificates whose blocks have been
+    /// proven dead by GC, dropping strong `Arc<Vec<u8>>` payload handles.
+    pub(crate) fn evict_blocks(&self, ids: &[BlockId]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.whole.evict_blocks(ids);
+        if let Ok(read) = self.state.read() {
+            if read.entries.is_empty() {
+                return;
+            }
+        } else {
+            return;
+        }
+        let Ok(mut state_guard) = self.state.write() else {
+            return;
+        };
+        let state = &mut *state_guard;
+        let mut removed_any = false;
+        for id in ids {
+            if let Some(removed) = state.entries.remove(id) {
+                state.payload_bytes = state.payload_bytes.saturating_sub(removed.charge);
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            return;
+        }
+        if state.entries.is_empty() {
+            state.clear_records();
+        } else {
+            if state.clock.len() > state.entries.len().saturating_mul(2) {
+                let entries = &state.entries;
+                state.clock.retain(|id| entries.contains_key(id));
+                if state.clock.capacity() > state.clock.len().saturating_mul(2) {
+                    state.clock.shrink_to_fit();
+                }
+            }
+            if state.entries.capacity() > state.entries.len().saturating_mul(4) {
+                state.entries.shrink_to_fit();
+            }
         }
     }
     pub(crate) fn decode(
@@ -164,10 +213,18 @@ impl DecodedChunkCache {
             let _access = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_BLOB_CHUNK_CACHE_ACCESS,
             );
-            self.state
-                .lock()
-                .ok()
-                .and_then(|mut state| state.get(id, encoded, logical))
+            match self.state.read() {
+                Ok(state) => {
+                    let hit = state.get(id, encoded, logical);
+                    if hit.is_some() {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    hit
+                }
+                Err(_) => None,
+            }
         };
         if let Some(decoded) = decoded {
             crate::request_profile::work(crate::request_profile::Work::BlobChunkProofReuse, 1);
@@ -179,7 +236,7 @@ impl DecodedChunkCache {
         }
         // Validation/decompression never holds the optional metadata lock.
         let decoded = decode_chunk(encoded, logical)?;
-        let mut state = match self.state.lock() {
+        let mut state = match self.state.write() {
             Ok(state) => state,
             Err(_) => return Ok(ChunkBytes::Owned(decoded)),
         };
@@ -196,16 +253,24 @@ impl DecodedChunkCache {
         Ok(ChunkBytes::Shared(decoded))
     }
     fn metrics(&self) -> DecodedChunkCacheMetrics {
-        let state = self.state.lock().ok();
+        let state = self.state.read().ok();
         DecodedChunkCacheMetrics {
             whole_blob: self.whole.metrics(),
             available: state.is_some(),
             capacity_bytes: state.as_ref().map_or(0, |s| s.capacity),
             accounted_bytes: state.as_ref().map_or(0, |s| s.accounted()),
             entries: state.as_ref().map_or(0, |s| s.entries.len()),
-            recency_entries: state.as_ref().map_or(0, |s| s.recency.len()),
-            hits: state.as_ref().map_or(0, |s| s.hits),
-            misses: state.as_ref().map_or(0, |s| s.misses),
+            recency_entries: state.as_ref().map_or(0, |s| s.clock.len()),
+            hits: if state.is_some() {
+                self.hits.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            misses: if state.is_some() {
+                self.misses.load(Ordering::Relaxed)
+            } else {
+                0
+            },
             evictions: state.as_ref().map_or(0, |s| s.evictions),
         }
     }
@@ -276,7 +341,6 @@ mod tests {
         cache.decode(bi, &b, 32768).unwrap();
         assert!(weak.upgrade().is_none());
         assert!(cache.metrics().accounted_bytes <= cache.metrics().capacity_bytes);
-        cache.state.lock().unwrap().tick = u64::MAX;
         cache.decode(ai, &a, 32768).unwrap();
         assert_eq!(cache.metrics().entries, 1);
         cache.configure_capacity(0);
@@ -299,7 +363,7 @@ mod tests {
         let id = BlockId::for_payload(&encoded);
         cache.decode(id, &encoded, 32768).unwrap();
         let _ = std::panic::catch_unwind(|| {
-            let _state = cache.state.lock().unwrap();
+            let _state = cache.state.write().unwrap();
             panic!("fixture poison")
         });
         assert!(!cache.metrics().available);

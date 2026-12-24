@@ -1,24 +1,19 @@
-//! Pure-Rust `lib/project_dispatch/` delegation & continuation state machines:
-//! - `delegation.py`
-//! - `continuation.py`
+//! Pure-Rust project dispatch delegation & continuation state machines:
+//! - `delegation`
+//! - `continuation`
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::dispatch_core::canonical_compact_json;
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 // ═══════════════════════════════════════════════════════════════════
-//  Delegation (`delegation.py`)
+//  Delegation (`delegation`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn del_resolve_model_candidates(
@@ -56,12 +51,18 @@ pub fn del_resolve_model_candidates(
     None
 }
 
-pub fn del_worker_profile(tools: &[String], mcp_servers: &[String]) -> Value {
+pub fn del_worker_profile(
+    tools: &[String],
+    mcp_servers: &[String],
+    write_scopes: &[String],
+) -> Value {
     let mut profile = json!({
         "mode": "project",
         "tools": tools,
         "readPaths": ["."],
-        "writePaths": ["."],
+        // Exact, DAG-declared write scopes only. Read-only tasks legitimately
+        // receive an empty list; nobody receives a repo-root grant by default.
+        "writePaths": write_scopes,
     });
     if !mcp_servers.is_empty() {
         profile["mcpServers"] = json!(mcp_servers);
@@ -117,7 +118,6 @@ pub fn del_control_record(
     Value::Object(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn del_capture_policy(
     catalog_names: &[String],
     config: &Value,
@@ -366,8 +366,129 @@ pub fn del_validate_policy_consistency(
     Ok(())
 }
 
+/// Whether the current executing Coordinator request may delegate at all.
+///
+/// Returns the permission error text, or `null` when the scope is live. The
+/// task's aborted flag and abort event are passed as facts so this planner
+/// stays free of process state; `for_budget` is the request-account path,
+/// which an owner-authored planning Turn may still use.
+pub fn del_check_active_scope(
+    scope: &Value,
+    owner: i64,
+    project: &str,
+    aborted: bool,
+    abort_event_set: bool,
+    plan_mode: bool,
+    for_budget: bool,
+) -> Value {
+    let scope_ok = scope.as_object().is_some_and(|s| {
+        s.get("user_id").and_then(Value::as_i64) == Some(owner)
+            && s.get("project_path").and_then(Value::as_str) == Some(project)
+    });
+    if !scope_ok || aborted || abort_event_set || (!for_budget && plan_mode) {
+        return Value::String(
+            "Delegation requires the current executing Coordinator request".to_owned(),
+        );
+    }
+    Value::Null
+}
+
+/// Synthetic input never authorizes new Workers; an untyped owner is not one.
+pub fn del_check_synthetic(
+    principal_kind: &str,
+    principal_owner: Option<i64>,
+    owner: i64,
+    attended: Option<bool>,
+) -> Value {
+    if principal_kind != "user" || principal_owner != Some(owner) || attended == Some(false) {
+        return Value::String("Synthetic input cannot authorize new workers".to_owned());
+    }
+    Value::Null
+}
+
+/// The issued Worker ceiling is required before any delegation is admitted.
+pub fn del_issued_policy_check(
+    has_realtime_policy: bool,
+    tools_nonempty: bool,
+    coordinator_model: &str,
+) -> Value {
+    if !has_realtime_policy || !tools_nonempty {
+        return json!({
+            "ok": false,
+            "kind": "missing_capabilities",
+            "error": "Coordinator worker capabilities have not been issued by tool assembly",
+        });
+    }
+    if coordinator_model.is_empty() {
+        return json!({
+            "ok": false,
+            "kind": "missing_model",
+            "error": "This Coordinator request has no model, so it cannot issue Workers: the human selects \
+                      a model in this conversation (or configures a default model), then sends the request again",
+        });
+    }
+    json!({"ok": true})
+}
+
+/// The original delegation a grouped request's successor keeps.
+///
+/// `current` is a Coordinator continuation's own delegation, `prior` the first
+/// stored assignment's, and `shared_account` the first request-budget account;
+/// the planner applies that precedence without reading storage.
+pub fn del_original_delegation(
+    current: &Value,
+    prior: &Value,
+    shared_account: &Value,
+    policy: &Value,
+    turn_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+) -> Value {
+    if !current.is_null() {
+        return current.clone();
+    }
+    if !prior.is_null() {
+        return prior.clone();
+    }
+    if let Some(account) = shared_account.as_object() {
+        let mut out = Map::new();
+        for key in ["turnId", "attemptId", "taskId"] {
+            out.insert(
+                key.to_owned(),
+                account.get(key).cloned().unwrap_or(Value::Null),
+            );
+        }
+        out.insert("policy".to_owned(), policy.clone());
+        return Value::Object(out);
+    }
+    json!({
+        "turnId": turn_id,
+        "attemptId": attempt_id,
+        "taskId": task_id,
+        "policy": policy,
+    })
+}
+
+/// The granter epoch of a delegated request: the continuation grant's own
+/// granter, else the live principal that issued this command.
+pub fn del_original_granter(
+    current_grant: &Value,
+    owner: i64,
+    subject: &str,
+    tenant: &str,
+) -> Value {
+    if let Some(grant) = current_grant.as_object() {
+        return json!({
+            "owner": grant.get("owner").cloned().unwrap_or(Value::Null),
+            "subject": grant.get("subject").cloned().unwrap_or(Value::Null),
+            "tenant": grant.get("tenant").cloned().unwrap_or(Value::Null),
+        });
+    }
+    json!({"owner": owner, "subject": subject, "tenant": tenant})
+}
+
 // ═══════════════════════════════════════════════════════════════════
-//  Continuation (`continuation.py`)
+//  Continuation (`continuation`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub const CONTINUATION_BRIEF_MARK: &str =
@@ -810,7 +931,6 @@ pub fn cont_blocks_auto_retry(turn: &Value, attempt_id: &str) -> bool {
     error.get("retryPolicy").and_then(|rp| rp.get("automatic")) == Some(&Value::Bool(false))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cont_assemble_proposal_brief(
     reason: &str,
     due_commitments_len: usize,
@@ -852,6 +972,44 @@ pub fn cont_assemble_proposal_brief(
     brief.chars().take(4096).collect()
 }
 
+pub fn pd_cont_witness_phase(
+    states: &[Value],
+    withdrawn_reasons: &[String],
+    has_withdrawn_prereq: Option<bool>,
+) -> Value {
+    let withdrawn_set: HashSet<&str> = withdrawn_reasons.iter().map(String::as_str).collect();
+    if states.iter().any(|s| {
+        s.get("status").and_then(Value::as_str) == Some("invalid")
+            && s.get("reason")
+                .and_then(Value::as_str)
+                .map(|r| withdrawn_set.contains(r))
+                .unwrap_or(false)
+    }) {
+        return json!({"phase": "blocked"});
+    }
+    let statuses: HashSet<&str> = states
+        .iter()
+        .filter_map(|s| s.get("status").and_then(Value::as_str))
+        .collect();
+    let has_other = statuses
+        .iter()
+        .any(|s| !matches!(*s, "ready" | "waiting_review" | "waiting_delivery"));
+    if has_other {
+        match has_withdrawn_prereq {
+            None => return json!({"phase": "need_prereq_check"}),
+            Some(true) => return json!({"phase": "blocked"}),
+            Some(false) => {}
+        }
+    }
+    if statuses.iter().all(|s| *s == "ready") {
+        json!({"phase": "ready"})
+    } else if !has_other {
+        json!({"phase": "blocked"})
+    } else {
+        json!({"phase": "unknown"})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,5 +1043,71 @@ mod tests {
             del_follow_up_instruction(&fu).as_deref(),
             Some("Keep going")
         );
+    }
+
+    #[test]
+    fn test_delegation_gates() {
+        let scope = json!({"user_id": 7, "project_path": "/proj"});
+        assert!(del_check_active_scope(&scope, 7, "/proj", false, false, false, false).is_null());
+        assert!(!del_check_active_scope(&scope, 8, "/proj", false, false, false, false).is_null());
+        assert!(!del_check_active_scope(&scope, 7, "/proj", true, false, false, false).is_null());
+        assert!(!del_check_active_scope(&scope, 7, "/proj", false, false, true, false).is_null());
+        assert!(del_check_active_scope(&scope, 7, "/proj", false, false, true, true).is_null());
+
+        assert!(del_check_synthetic("user", Some(7), 7, Some(true)).is_null());
+        assert!(!del_check_synthetic("system", Some(7), 7, Some(true)).is_null());
+        assert!(!del_check_synthetic("user", Some(7), 7, Some(false)).is_null());
+
+        assert_eq!(del_issued_policy_check(true, true, "model-a")["ok"], true);
+        assert_eq!(
+            del_issued_policy_check(false, true, "model-a")["kind"],
+            "missing_capabilities"
+        );
+        assert_eq!(
+            del_issued_policy_check(true, true, "")["kind"],
+            "missing_model"
+        );
+    }
+
+    #[test]
+    fn test_original_delegation_precedence() {
+        let policy = json!({"continuation": {"tools": ["poll"]}});
+        let current =
+            json!({"turnId": "t-cur", "attemptId": "a-cur", "taskId": "k-cur", "policy": policy});
+        let prior =
+            json!({"turnId": "t-pri", "attemptId": "a-pri", "taskId": "k-pri", "policy": policy});
+        let shared = json!({"turnId": "t-acc", "attemptId": "a-acc", "taskId": "k-acc"});
+        assert_eq!(
+            del_original_delegation(&current, &prior, &shared, &policy, "t", "a", "k")["turnId"],
+            "t-cur"
+        );
+        assert_eq!(
+            del_original_delegation(&Value::Null, &prior, &shared, &policy, "t", "a", "k")
+                ["turnId"],
+            "t-pri"
+        );
+        let from_account =
+            del_original_delegation(&Value::Null, &Value::Null, &shared, &policy, "t", "a", "k");
+        assert_eq!(from_account["attemptId"], "a-acc");
+        assert_eq!(from_account["policy"], policy);
+        let from_task = del_original_delegation(
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+            &policy,
+            "t",
+            "a",
+            "k",
+        );
+        assert_eq!(from_task["taskId"], "k");
+        let granter = del_original_granter(
+            &json!({"owner": 7, "subject": "s", "tenant": "t"}),
+            9,
+            "p",
+            "q",
+        );
+        assert_eq!(granter["owner"], 7);
+        let granter = del_original_granter(&Value::Null, 9, "p", "q");
+        assert_eq!(granter["subject"], "p");
     }
 }

@@ -1,6 +1,7 @@
 /** One explicit user gesture: stop an exact 429-waiting Attempt, then use the
  * configured model through the ordinary settled-Turn operation port. No durable
  * browser intent or second execution state machine survives a reload. */
+import { errorMessage } from '../../api/errors';
 import type {
   TurnRecord,
   TurnResumeOption,
@@ -57,10 +58,6 @@ export interface ExplicitFallbackRecoveryPorts {
 
 const LIVE = new Set(['pending', 'running']);
 const RECOVERABLE = new Set(['interrupted', 'truncated', 'failed']);
-
-function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message ? error.message : fallback;
-}
 
 function attemptSettled(attempt: TurnState['attemptsById'][string]): boolean {
   return Boolean(attempt && !LIVE.has(attempt.status || ''));

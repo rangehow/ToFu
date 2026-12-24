@@ -1,36 +1,34 @@
 //! Native Rust handlers for local knowledge-base read and storage-backed
-//! search/settings/delete routes
-//! (mirrors `routes/api_v1/knowledge.py` + `lib/knowledge/{store,search,repository,ingest}.py`):
+//! search/settings/delete routes.
 //! - `GET` / `HEAD` `/api/v4/knowledge`
 //! - `GET` / `HEAD` `/api/v4/knowledge/activity`
-//! - `POST` `/api/v4/knowledge/settings` (natively handles `enabled`; falls
-//!   through to Python when `visual_enrichment` is present so the enrichment
-//!   background worker can be started/stopped)
+//! - `POST` `/api/v4/knowledge/settings` updates retrieval and revokes stored
+//!   visual-enrichment consent. Enabling visual enrichment needs a resident worker.
 //! - `POST` `/api/v4/knowledge/search` (deterministic lexical BM25 + 5-shingle
 //!   near-duplicate suppression over `knowledge.search.candidates`)
 //! - `GET` / `HEAD` `/api/v4/knowledge/documents/{document_id}/content`
 //! - `DELETE` `/api/v4/knowledge/documents/{document_id}` (unshares `shared`
 //!   docs to `attachment`, or removes `library` docs + files cleanly)
-//! - `GET` / `HEAD` `/api/v4/knowledge/assets/{asset_id}` (raw non-thumbnail
-//!   reads; `?thumbnail=1|true|yes` falls through to Python for Pillow resizing)
+//! - `GET` / `HEAD` `/api/v4/knowledge/assets/{asset_id}` serves the original for asset and preview URLs.
 //!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/knowledge/documents` (multipart ingest, PDF/OOXML/OCR/HTML parsing)
-//! - `POST /api/v4/knowledge/documents/{id}/reindex` (re-parsing + HTML projector)
+//! Multipart parsing and reindexing live in the adjacent knowledge routes.
 
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    require_owner_id, v4_bad_request, v4_conditional_read_response, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
 };
-use crate::{full_body, BoxBody};
-use bytes::Bytes;
-use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use crate::BoxBody;
+use http::header::{HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use tofu_knowledge_studio::knowledge::{
+    ingest::PLAIN_EXTENSIONS,
+    search::{query_terms, QueryTerms, RankedExcerpts, CANDIDATE_LIMIT, MAX_RESULT_CHARS},
+};
 
 const DOCUMENT_CATEGORIES: [&str; 10] = [
     "all",
@@ -47,120 +45,17 @@ const DOCUMENT_CATEGORIES: [&str; 10] = [
 
 const DOCUMENT_SORTS: [&str; 4] = ["updated_desc", "created_desc", "name_asc", "size_desc"];
 
-/// Exact concatenation of `OFFICE_EXTENSIONS + PLAIN_EXTENSIONS +
-/// PORTABLE_EXTENSIONS + IMAGE_EXTENSIONS` in `lib/knowledge/ingest.py`.
-const SUPPORTED_EXTENSIONS: &[&str] = &[
-    // OFFICE_EXTENSIONS
-    ".pdf",
-    ".doc",
-    ".docx",
-    ".xls",
-    ".xlsx",
-    ".ppt",
-    ".pptx",
-    // PLAIN_EXTENSIONS
-    ".txt",
-    ".md",
-    ".markdown",
-    ".csv",
-    ".tsv",
-    ".json",
-    ".jsonl",
-    ".xml",
-    ".html",
-    ".htm",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".ini",
-    ".cfg",
-    ".rst",
-    ".log",
-    ".tex",
-    ".bib",
-    ".srt",
-    ".vtt",
-    ".sql",
-    ".py",
-    ".js",
-    ".ts",
-    ".java",
-    ".c",
-    ".cpp",
-    ".h",
-    ".hpp",
-    ".go",
-    ".rs",
-    ".rb",
-    ".php",
-    ".sh",
-    ".bash",
-    ".zsh",
-    ".css",
-    ".scss",
-    ".less",
-    ".r",
-    ".m",
-    ".swift",
-    // PORTABLE_EXTENSIONS
-    ".rtf",
-    ".eml",
-    ".odt",
-    ".ods",
-    ".odp",
-    ".epub",
-    // IMAGE_EXTENSIONS
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".gif",
-    ".webp",
-    ".bmp",
-];
-
-const TEXT_CATEGORY_KINDS: &[&str] = &[
-    ".txt",
-    ".md",
-    ".markdown",
-    ".json",
-    ".jsonl",
-    ".xml",
-    ".html",
-    ".htm",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".ini",
-    ".cfg",
-    ".rst",
-    ".log",
-    ".tex",
-    ".bib",
-    ".srt",
-    ".vtt",
-    ".sql",
-    ".py",
-    ".js",
-    ".ts",
-    ".java",
-    ".c",
-    ".cpp",
-    ".h",
-    ".hpp",
-    ".go",
-    ".rs",
-    ".rb",
-    ".php",
-    ".sh",
-    ".bash",
-    ".zsh",
-    ".css",
-    ".scss",
-    ".less",
-    ".r",
-    ".m",
-    ".swift",
-];
+fn supported_extensions() -> Value {
+    let office = [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"];
+    let portable = [".rtf", ".eml", ".odt", ".ods", ".odp", ".epub"];
+    let images = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
+    office
+        .into_iter()
+        .chain(PLAIN_EXTENSIONS.iter().copied())
+        .chain(portable)
+        .chain(images)
+        .collect()
+}
 
 enum KnowledgeRoute {
     Status,
@@ -216,8 +111,23 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -278,10 +188,12 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            handle_asset(
-                routes, method, path, &asset_id, query, principal, request_id,
+            Some(
+                handle_asset(
+                    routes, method, path, &asset_id, headers, principal, request_id,
+                )
+                .await,
             )
-            .await
         }
     }
 }
@@ -303,7 +215,7 @@ fn category_for_kind(kind: &str, explicit: Option<&str>) -> String {
         ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".bmp" => Some("image"),
         ".eml" => Some("email"),
         ".epub" => Some("ebook"),
-        other if TEXT_CATEGORY_KINDS.contains(&other) => Some("text"),
+        other if PLAIN_EXTENSIONS.contains(&other) => Some("text"),
         _ => None,
     };
     if let Some(cat) = explicit.filter(|s| !s.is_empty()) {
@@ -324,7 +236,7 @@ fn json_int_default_zero(val: Option<&Value>) -> i64 {
     }
 }
 
-fn row_to_document(row: &Map<String, Value>) -> Value {
+pub(crate) fn row_to_document(row: &Map<String, Value>) -> Value {
     let warnings = row
         .get("warnings_json")
         .and_then(Value::as_str)
@@ -439,18 +351,6 @@ fn public_document(row: &Map<String, Value>) -> Value {
     row_to_document(&enriched)
 }
 
-fn value_is_truthy(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn handle_status(
     routes: &NativeRoutes,
     method: &Method,
@@ -528,7 +428,14 @@ async fn handle_status(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
-    let mut snapshot = raw.as_object().cloned().unwrap_or_default();
+    v4_conditional_read_response(method, headers, &catalog_snapshot(raw), request_id)
+}
+
+fn catalog_snapshot(raw: Value) -> Value {
+    let mut snapshot = match raw {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     let projected_docs: Vec<Value> = snapshot
         .get("documents")
         .and_then(Value::as_array)
@@ -542,22 +449,19 @@ async fn handle_status(
         .unwrap_or_default();
     snapshot.insert("documents".to_owned(), Value::Array(projected_docs));
 
-    let privacy = if value_is_truthy(snapshot.get("visual_enrichment")) {
+    let privacy = if tofu_contracts::py_compat::py_truthy_opt(snapshot.get("visual_enrichment")) {
         "local_with_opt_in_visual_provider"
     } else {
         "local_only"
     };
-    snapshot.insert(
-        "supported_extensions".to_owned(),
-        json!(SUPPORTED_EXTENSIONS),
-    );
+    snapshot.insert("supported_extensions".to_owned(), supported_extensions());
     snapshot.insert("privacy".to_owned(), Value::String(privacy.to_owned()));
     snapshot.insert(
         "visual_enrichment_sends_images_to_configured_provider".to_owned(),
         Value::Bool(true),
     );
 
-    v4_conditional_read_response(method, headers, &Value::Object(snapshot), request_id)
+    Value::Object(snapshot)
 }
 
 async fn handle_activity(
@@ -586,7 +490,6 @@ async fn handle_activity(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_document_content(
     routes: &NativeRoutes,
     method: &Method,
@@ -653,19 +556,12 @@ async fn handle_asset(
     method: &Method,
     path: &str,
     asset_id: &str,
-    query: Option<&str>,
+    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
-) -> Option<Response<BoxBody>> {
-    // Thumbnail generation uses Pillow in Python; proxy cleanly when requested.
-    if let Some(thumb) = query_param(query, "thumbnail") {
-        if matches!(thumb.to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
-            return None;
-        }
-    }
-
+) -> Response<BoxBody> {
     let Some(owner) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
+        return v4_unauthorized(method, path, request_id);
     };
 
     let mut payload = Map::new();
@@ -674,48 +570,26 @@ async fn handle_asset(
 
     let raw = match routes.query("knowledge.asset.get", payload).await {
         Ok(value) => value,
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
     let Some(row) = raw.as_object() else {
-        return Some(v4_not_found(
-            method,
-            "Knowledge asset not found",
-            path,
-            request_id,
-        ));
+        return v4_not_found(method, "Knowledge asset not found", path, request_id);
     };
-    let stored_name = row.get("stored_name").and_then(Value::as_str).unwrap_or("");
-    if stored_name.is_empty()
-        || stored_name.contains('/')
-        || stored_name.contains('\\')
-        || stored_name.contains('\0')
-        || Path::new(stored_name).file_name().and_then(|n| n.to_str()) != Some(stored_name)
-    {
-        return Some(v4_not_found(
-            method,
-            "Knowledge asset not found",
-            path,
-            request_id,
-        ));
-    }
-
-    let asset_path = routes
-        .data_dir()
-        .join("knowledge-files")
-        .join(owner.to_string())
-        .join("assets")
-        .join(stored_name);
-
-    let bytes = match tokio::fs::read(&asset_path).await {
-        Ok(data) => data,
-        Err(_) => {
-            return Some(v4_not_found(
-                method,
-                "Knowledge asset not found",
-                path,
-                request_id,
-            ));
+    let stored_name = row
+        .get("stored_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let data_dir = routes.data_dir().to_path_buf();
+    let opened = crate::spawn_blocking(move || {
+        super::knowledge_source::open_asset(&data_dir, owner, &stored_name)
+    })
+    .await;
+    let file = match opened {
+        Ok(Ok(file)) => tokio::fs::File::from_std(file),
+        _ => {
+            return v4_not_found(method, "Knowledge asset not found", path, request_id);
         }
     };
 
@@ -724,34 +598,34 @@ async fn handle_asset(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
-
-    let len = bytes.len();
-    let body = if method == Method::HEAD {
-        full_body(Bytes::new())
-    } else {
-        full_body(Bytes::from(bytes))
+    let options = crate::static_http::StaticOptions {
+        content_type: Some(
+            HeaderValue::from_str(mime)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        ),
+        cache_control: "private, no-store",
+        is_font: false,
+        advertise_accept_ranges: true,
+        cache_representation: false,
     };
-    let mut response = Response::new(body);
-    *response.status_mut() = StatusCode::OK;
-    if let Ok(value) = HeaderValue::from_str(mime) {
-        response.headers_mut().insert(CONTENT_TYPE, value);
+
+    match crate::static_http::serve_open_file_result(method, headers, file, options).await {
+        Ok(mut response) => {
+            response
+                .headers_mut()
+                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            response
+        }
+        Err(StatusCode::NOT_FOUND) => {
+            v4_not_found(method, "Knowledge asset not found", path, request_id)
+        }
+        Err(_) => v4_internal_error(method, "Internal server error", path, request_id),
     }
-    response
-        .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(len));
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    response.headers_mut().insert(
-        HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    Some(response)
 }
 
 // ── Knowledge writes & lexical search ──────────────────────────────────
 
-async fn fetch_default_status_payload(
+pub(super) async fn fetch_default_status_payload(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<Value, RouteStorageError> {
@@ -763,34 +637,7 @@ async fn fetch_default_status_payload(
     payload.insert("category".to_owned(), Value::String("all".to_owned()));
     payload.insert("sort".to_owned(), Value::String("updated_desc".to_owned()));
     let raw = routes.query("knowledge.catalog", payload).await?;
-    let mut snapshot = raw.as_object().cloned().unwrap_or_default();
-    let projected_docs: Vec<Value> = snapshot
-        .get("documents")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_object)
-                .map(row_to_document)
-                .collect()
-        })
-        .unwrap_or_default();
-    snapshot.insert("documents".to_owned(), Value::Array(projected_docs));
-    let privacy = if value_is_truthy(snapshot.get("visual_enrichment")) {
-        "local_with_opt_in_visual_provider"
-    } else {
-        "local_only"
-    };
-    snapshot.insert(
-        "supported_extensions".to_owned(),
-        json!(SUPPORTED_EXTENSIONS),
-    );
-    snapshot.insert("privacy".to_owned(), Value::String(privacy.to_owned()));
-    snapshot.insert(
-        "visual_enrichment_sends_images_to_configured_provider".to_owned(),
-        Value::Bool(true),
-    );
-    Ok(Value::Object(snapshot))
+    Ok(catalog_snapshot(raw))
 }
 
 async fn handle_settings(
@@ -841,20 +688,23 @@ async fn handle_settings(
             request_id,
         ));
     }
-    // Changing `visual_enrichment` starts/stops Python's background enrichment thread.
-    if has_visual {
-        return None;
+    if parsed.get("visual_enrichment") == Some(&Value::Bool(true))
+        && routes.knowledge_enrichment_wake(owner).is_none()
+    {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::NOT_IMPLEMENTED,
+            "visual_enrichment_unavailable",
+            "Starting knowledge visual enrichment requires a native worker.",
+            path,
+            request_id,
+        ));
     }
-    let enabled = parsed
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut patch_payload = Map::new();
+    let mut patch_payload = parsed;
     patch_payload.insert("user_id".to_owned(), Value::from(owner));
-    patch_payload.insert("enabled".to_owned(), Value::Bool(enabled));
     let cmd_id = random_hex(12)
         .ok()
-        .map(|s| format!("knowledge.settings.enabled:{owner}:{s}"));
+        .map(|s| format!("knowledge.settings:{owner}:{s}"));
     if let Err(err) = routes
         .command("knowledge.settings.patch", patch_payload, cmd_id)
         .await
@@ -884,64 +734,62 @@ async fn handle_delete_document(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("user_id".to_owned(), Value::from(owner));
-    get_payload.insert(
-        "document_id".to_owned(),
-        Value::String(document_id.to_owned()),
-    );
-    let raw = match routes.query("knowledge.document.get", get_payload).await {
-        Ok(val) => val,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    let missing = || v4_not_found(method, "Knowledge document not found", path, request_id);
+    let doc = match super::media::fetch_doc_metadata(routes, owner, document_id).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return missing(),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let Some(doc) = raw.as_object() else {
-        return v4_not_found(method, "Knowledge document not found", path, request_id);
-    };
-    let scope = doc
-        .get("scope")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("library");
-    if matches!(scope, "draft" | "attachment") {
-        return v4_not_found(method, "Knowledge document not found", path, request_id);
-    }
-    if scope == "shared" {
-        let mut patch = Map::new();
-        patch.insert("user_id".to_owned(), Value::from(owner));
-        patch.insert(
-            "document_id".to_owned(),
-            Value::String(document_id.to_owned()),
-        );
-        patch.insert("scope".to_owned(), Value::String("attachment".to_owned()));
-        let cmd_id = random_hex(12)
-            .ok()
-            .map(|s| format!("knowledge.document.scope:{owner}:{s}"));
-        match routes
-            .command("knowledge.document.patch", patch, cmd_id)
+    match doc.get("scope").and_then(Value::as_str) {
+        Some("shared") => {
+            let Some(digest) = doc.get("sha256").and_then(Value::as_str) else {
+                return super::v4_internal_error(
+                    method,
+                    "Knowledge document has no source digest",
+                    path,
+                    request_id,
+                );
+            };
+            let patch = Map::from_iter([
+                ("user_id".into(), json!(owner)),
+                ("document_id".into(), json!(document_id)),
+                ("expected_scope".into(), json!("shared")),
+                ("expected_sha256".into(), json!(digest)),
+                ("updates".into(), json!({"scope":"attachment"})),
+            ]);
+            let command = super::http_idempotency_command_id(
+                "knowledge.document.remove_library_membership",
+                owner,
+                document_id,
+                headers,
+                request_id,
+            );
+            match routes
+                .command("knowledge.document.patch", patch, Some(command))
+                .await
+            {
+                Ok(updated) if updated["scope"] == "attachment" => {}
+                Ok(_) => return missing(),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            }
+        }
+        Some("library") => {
+            match super::media::delete_knowledge_document_and_files(
+                routes,
+                owner,
+                document_id,
+                Some("library"),
+                headers,
+                request_id,
+            )
             .await
-        {
-            Ok(Value::Null) => {
-                return v4_not_found(method, "Knowledge document not found", path, request_id)
+            {
+                Ok(true) => {}
+                Ok(false) => return missing(),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             }
-            Ok(_) => {}
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
         }
-    } else {
-        match crate::routes::media::delete_knowledge_document_and_files(
-            routes,
-            owner,
-            document_id,
-            headers,
-            request_id,
-        )
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                return v4_not_found(method, "Knowledge document not found", path, request_id)
-            }
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-        }
+        _ => return missing(),
     }
     match fetch_default_status_payload(routes, owner).await {
         Ok(status) => v4_json_response(method, StatusCode::OK, &status, request_id),
@@ -949,56 +797,7 @@ async fn handle_delete_document(
     }
 }
 
-// ── Lexical Knowledge Search (mirrors lib/knowledge/{store,search}.py) ──
-
-const KNOWLEDGE_MAX_TERM_CHARS: usize = 128;
-const KNOWLEDGE_CANDIDATE_LIMIT: i64 = 80;
-const KNOWLEDGE_MAX_RESULT_CHARS: usize = 14_000;
-
-const QUESTION_FILLERS: &[&str] = &[
-    "能不能",
-    "可不可以",
-    "有没有",
-    "是什么",
-    "有哪些",
-    "怎么样",
-    "请问",
-    "麻烦",
-    "帮我",
-    "告诉我",
-    "我想知道",
-    "关于",
-    "一下",
-    "什么",
-    "哪些",
-    "哪个",
-    "怎么",
-    "如何",
-    "是否",
-    "为何",
-    "为什么",
-    "需要",
-    "应该",
-    "可以",
-    "能够",
-];
-
-const QUERY_EXPANSION_GROUPS: &[(&[&str], &[&str])] = &[
-    (
-        &["软件", "应用程序", "software", "application"],
-        &["客户端", "应用", "app", "工具", "系统", "程序", "软件"],
-    ),
-    (
-        &[
-            "安装", "配置", "下载", "部署", "设置", "添加", "install", "setup",
-        ],
-        &["安装", "配置", "下载", "部署", "设置", "添加"],
-    ),
-];
-
-fn is_cjk_char(ch: char) -> bool {
-    ('\u{3400}'..='\u{4dbf}').contains(&ch) || ('\u{4e00}'..='\u{9fff}').contains(&ch)
-}
+// ── Lexical Knowledge Search (mirrors packages/tofu-knowledge-studio/src/{store,search}.py) ──
 
 fn is_cjk_normalized_char(ch: char) -> bool {
     ('\u{3400}'..='\u{9fff}').contains(&ch)
@@ -1009,113 +808,6 @@ fn normalize_alnum_cjk(text: &str) -> String {
         .chars()
         .filter(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || is_cjk_normalized_char(c))
         .collect()
-}
-
-fn knowledge_search_tokens(text: &str, cap: Option<usize>) -> Vec<String> {
-    let mut tokens: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut add = |raw: &str| {
-        let val = raw.trim().to_lowercase();
-        if !val.is_empty()
-            && val.chars().count() <= KNOWLEDGE_MAX_TERM_CHARS
-            && !seen.contains(&val)
-            && cap.is_none_or(|c| tokens.len() < c)
-        {
-            seen.insert(val.clone());
-            tokens.push(val);
-        }
-    };
-
-    // Match `[A-Za-z0-9][A-Za-z0-9_.+/#-]*`
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i].is_ascii_alphanumeric() {
-            let start = i;
-            i += 1;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric()
-                    || matches!(chars[i], '_' | '.' | '+' | '/' | '#' | '-'))
-            {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            add(&word);
-            for part in word.split(['_', '.', '+', '/', '#', '-']) {
-                if part.chars().count() >= 2 {
-                    add(part);
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    // Match `[\u3400-\u4dbf\u4e00-\u9fff]+`
-    let mut j = 0usize;
-    while j < chars.len() {
-        if is_cjk_char(chars[j]) {
-            let start = j;
-            while j < chars.len() && is_cjk_char(chars[j]) {
-                j += 1;
-            }
-            let run = &chars[start..j];
-            if run.len() == 1 {
-                let s: String = run.iter().collect();
-                add(&s);
-            } else {
-                for n in [2usize, 3usize] {
-                    if run.len() >= n {
-                        for k in 0..=run.len() - n {
-                            let gram: String = run[k..k + n].iter().collect();
-                            add(&gram);
-                        }
-                    }
-                }
-            }
-        } else {
-            j += 1;
-        }
-    }
-    tokens
-}
-
-fn focus_tokens(query: &str, fallback: &[String]) -> Vec<String> {
-    let mut fillers: Vec<&str> = QUESTION_FILLERS.to_vec();
-    fillers.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
-    let mut focused = query.to_owned();
-    for filler in fillers {
-        focused = focused.replace(filler, " ");
-    }
-    let tokens = knowledge_search_tokens(&focused, Some(32));
-    if tokens.is_empty() {
-        fallback.to_vec()
-    } else {
-        tokens
-    }
-}
-
-fn expanded_tokens(query: &str, original: &[String]) -> Vec<String> {
-    let compact = normalize_alnum_cjk(query);
-    let mut expanded = Vec::new();
-    let mut seen: HashSet<String> = original.iter().cloned().collect();
-    for &(triggers, related) in QUERY_EXPANSION_GROUPS {
-        if !triggers
-            .iter()
-            .any(|t| compact.contains(&normalize_alnum_cjk(t)))
-        {
-            continue;
-        }
-        for term in related {
-            for token in knowledge_search_tokens(term, Some(16)) {
-                if seen.insert(token.clone()) {
-                    expanded.push(token);
-                }
-            }
-        }
-    }
-    expanded.truncate(32);
-    expanded
 }
 
 fn evidence_text(text: &str) -> String {
@@ -1171,53 +863,9 @@ fn evidence_text(text: &str) -> String {
     normalize_alnum_cjk(&no_urls)
 }
 
-fn char_shingles(value: &str, width: usize) -> HashSet<String> {
-    let chars: Vec<char> = value.chars().take(6000).collect();
-    if chars.is_empty() {
-        return HashSet::new();
-    }
-    if chars.len() <= width {
-        let mut s = HashSet::new();
-        s.insert(chars.into_iter().collect());
-        return s;
-    }
-    let mut out = HashSet::with_capacity(chars.len() - width + 1);
-    for idx in 0..=chars.len() - width {
-        out.insert(chars[idx..idx + width].iter().collect());
-    }
-    out
-}
-
-fn near_duplicate(left: &str, right: &str) -> bool {
-    let a = evidence_text(left);
-    let b = evidence_text(right);
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    let (shorter, longer) = if a.chars().count() <= b.chars().count() {
-        (&a, &b)
-    } else {
-        (&b, &a)
-    };
-    if shorter.chars().count() >= 80 && longer.contains(shorter.as_str()) {
-        return true;
-    }
-    let a_sh = char_shingles(&a, 5);
-    let b_sh = char_shingles(&b, 5);
-    if a_sh.is_empty() || b_sh.is_empty() {
-        return a == b;
-    }
-    let overlap = a_sh.intersection(&b_sh).count() as f64;
-    let min_len = a_sh.len().min(b_sh.len()) as f64;
-    let union_len = (a_sh.len() + b_sh.len()) as f64 - overlap;
-    let containment = overlap / min_len;
-    let jaccard = overlap / union_len;
-    containment >= 0.84 || jaccard >= 0.72
-}
-
 fn score_candidate(
     row: &Map<String, Value>,
-    query: &str,
+    compact_query: &str,
     tokens: &[String],
     expanded: &[String],
 ) -> f64 {
@@ -1226,40 +874,51 @@ fn score_candidate(
     let name = row.get("name").and_then(Value::as_str).unwrap_or("");
     let section = row.get("section").and_then(Value::as_str).unwrap_or("");
     let metadata = format!("{name} {section}").to_lowercase();
-    let compact_query = normalize_alnum_cjk(query);
     let compact_content = normalize_alnum_cjk(raw_content);
 
     let hits = tokens
         .iter()
-        .filter(|t| content.contains(t.to_lowercase().as_str()))
+        .filter(|t| content.contains(t.as_str()))
         .count() as f64;
     let meta_hits = tokens
         .iter()
-        .filter(|t| metadata.contains(t.to_lowercase().as_str()))
+        .filter(|t| metadata.contains(t.as_str()))
         .count() as f64;
     let sem_hits = expanded
         .iter()
-        .filter(|t| content.contains(t.to_lowercase().as_str()))
+        .filter(|t| content.contains(t.as_str()))
         .count() as f64;
     let sem_meta_hits = expanded
         .iter()
-        .filter(|t| metadata.contains(t.to_lowercase().as_str()))
+        .filter(|t| metadata.contains(t.as_str()))
         .count() as f64;
     let coverage = hits / (tokens.len().max(1) as f64);
     let sem_coverage = sem_hits / (expanded.len().max(1) as f64);
-    let phrase = if compact_query.chars().count() >= 2 && compact_content.contains(&compact_query) {
+    let phrase = if compact_query.chars().count() >= 2 && compact_content.contains(compact_query) {
         1.0
     } else {
         0.0
     };
     let bm25_raw = row.get("bm25_score").and_then(Value::as_f64).unwrap_or(0.0);
     let bm25 = (-bm25_raw).max(0.0);
+    let vector_score = row
+        .get("vector_score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let rrf_score = row
+        .get("rrf_score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
     let evidence_score = (bm25 * 1_000_000.0).ln_1p()
         + coverage * 4.0
         + phrase * 4.0
         + meta_hits * 0.9
         + sem_coverage * 1.8
-        + sem_meta_hits * 0.25;
+        + sem_meta_hits * 0.25
+        + vector_score * 5.0
+        + (rrf_score * 60.0);
     let has_assets = row
         .get("assets")
         .and_then(Value::as_array)
@@ -1381,8 +1040,13 @@ async fn handle_search(
         }
     };
 
-    let original_tokens = knowledge_search_tokens(&query, Some(32));
-    if original_tokens.is_empty() {
+    let compact_query = normalize_alnum_cjk(&query);
+    let QueryTerms {
+        tokens,
+        expanded,
+        candidates,
+    } = query_terms(&query, &compact_query);
+    if candidates.is_empty() {
         return v4_json_response(
             method,
             StatusCode::OK,
@@ -1390,40 +1054,37 @@ async fn handle_search(
             request_id,
         );
     }
-    let tokens = focus_tokens(&query, &original_tokens);
-    let expanded = expanded_tokens(&query, &original_tokens);
-    let mut candidate_tokens: Vec<String> = Vec::new();
-    let mut seen_cand: HashSet<String> = HashSet::new();
-    for t in tokens
-        .iter()
-        .chain(expanded.iter())
-        .chain(original_tokens.iter())
-    {
-        if seen_cand.insert(t.clone()) {
-            candidate_tokens.push(t.clone());
-        }
-    }
+    let query_embedding =
+        crate::routes::memory::fetch_front_embedding_if_configured(&routes.data_dir(), &query)
+            .await;
 
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("query".to_owned(), Value::String(query.clone()));
     payload.insert(
         "tokens".to_owned(),
-        Value::Array(candidate_tokens.into_iter().map(Value::String).collect()),
+        Value::Array(candidates.into_iter().map(Value::String).collect()),
     );
-    payload.insert("limit".to_owned(), Value::from(KNOWLEDGE_CANDIDATE_LIMIT));
+    payload.insert("limit".to_owned(), Value::from(CANDIDATE_LIMIT));
+    if let Some(emb) = query_embedding {
+        payload.insert("embedding".to_owned(), json!(emb));
+    }
 
     let raw = match routes.query("knowledge.search.candidates", payload).await {
         Ok(val) => val,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
-    let rows: Vec<Map<String, Value>> = raw
+    let mut ranked: Vec<_> = raw
         .as_array()
-        .map(|arr| arr.iter().filter_map(Value::as_object).cloned().collect())
-        .unwrap_or_default();
-
-    let mut ranked: Vec<(f64, Map<String, Value>)> = rows
         .into_iter()
-        .map(|row| (score_candidate(&row, &query, &tokens, &expanded), row))
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(|row| {
+            (
+                score_candidate(row, &compact_query, &tokens, &expanded),
+                row,
+            )
+        })
         .collect();
     ranked.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
@@ -1446,7 +1107,7 @@ async fn handle_search(
     let candidate_doc_count = distinct_docs.len().max(1);
     let per_doc_limit = 2usize.max(limit.div_ceil(candidate_doc_count));
 
-    let mut results: Vec<Map<String, Value>> = Vec::new();
+    let mut results = RankedExcerpts::new(evidence_text);
     let mut per_doc: HashMap<String, usize> = HashMap::new();
     let mut per_section: HashMap<(String, String), usize> = HashMap::new();
     let mut total_chars = 0usize;
@@ -1469,11 +1130,12 @@ async fn handle_search(
         if !section_key.1.is_empty() && *per_section.get(&section_key).unwrap_or(&0) >= 2 {
             continue;
         }
-        let excerpt_raw = neighbor_context(&row).trim().to_owned();
+        let context = neighbor_context(row);
+        let excerpt_raw = context.trim();
         if excerpt_raw.is_empty() {
             continue;
         }
-        let public_assets: Vec<Value> = row
+        let mut public_assets: Vec<Value> = row
             .get("assets")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -1484,27 +1146,11 @@ async fn handle_search(
             })
             .unwrap_or_default();
 
-        if let Some(dup) = results.iter_mut().find(|r| {
-            let prev_excerpt = r.get("excerpt").and_then(Value::as_str).unwrap_or("");
-            near_duplicate(&excerpt_raw, prev_excerpt)
-        }) {
-            if let Some(target_assets) = dup.get_mut("assets").and_then(Value::as_array_mut) {
-                let mut seen_ids: HashSet<String> = target_assets
-                    .iter()
-                    .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_owned))
-                    .collect();
-                for asset in public_assets {
-                    if let Some(aid) = asset.get("id").and_then(Value::as_str) {
-                        if !aid.is_empty() && seen_ids.insert(aid.to_owned()) {
-                            target_assets.push(asset);
-                        }
-                    }
-                }
-            }
+        if results.merge_duplicate(excerpt_raw, &mut public_assets) {
             continue;
         }
 
-        let remaining = KNOWLEDGE_MAX_RESULT_CHARS.saturating_sub(total_chars);
+        let remaining = MAX_RESULT_CHARS.saturating_sub(total_chars);
         if remaining < 300 {
             break;
         }
@@ -1534,25 +1180,390 @@ async fn handle_search(
         item.insert("score".to_owned(), json!(rounded_score));
         item.insert("assets".to_owned(), Value::Array(public_assets));
 
-        results.push(item);
+        let count = results.push(item);
         total_chars += excerpt_len;
         *per_doc.entry(doc_id).or_insert(0) += 1;
         *per_section.entry(section_key).or_insert(0) += 1;
-        if results.len() >= limit {
+        if count >= limit {
             break;
         }
     }
 
-    let count = results.len();
-    let result_values: Vec<Value> = results.into_iter().map(Value::Object).collect();
+    let result_values = results.into_values();
     v4_json_response(
         method,
         StatusCode::OK,
         &json!({
             "query": query,
-            "count": count,
+            "count": result_values.len(),
             "results": result_values,
         }),
         request_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_uses_ingestion_formats_and_preserves_catalog_fields() {
+        let snapshot = catalog_snapshot(json!({"visual_enrichment": true, "total":9}));
+        assert_eq!(snapshot["privacy"], "local_with_opt_in_visual_provider");
+        assert_eq!(snapshot["documents"], json!([]));
+        assert_eq!(snapshot["total"], 9);
+        let extensions = snapshot["supported_extensions"].as_array().unwrap();
+        assert_eq!(extensions.first().unwrap(), ".pdf");
+        assert_eq!(extensions.last().unwrap(), ".bmp");
+        assert_eq!(extensions.len(), 62);
+        assert_eq!(category_for_kind(".CSV", None), "spreadsheet");
+        assert_eq!(category_for_kind(".MD", None), "text");
+        assert_eq!(category_for_kind(".txt", Some("manual")), "manual");
+        assert_eq!(catalog_snapshot(Value::Null)["privacy"], "local_only");
+    }
+
+    #[tokio::test]
+    async fn handle_asset_streams_with_range_head_parity_headers_and_isolation() {
+        use crate::routes::ApiStoragePort;
+        use http::header::{
+            HeaderValue, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+            CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE, X_CONTENT_TYPE_OPTIONS,
+        };
+        use http_body_util::BodyExt;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        struct AssetStore;
+        impl ApiStoragePort for AssetStore {
+            fn query(
+                &self,
+                op: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if op != "knowledge.asset.get"
+                    || payload.get("user_id").and_then(Value::as_i64) != Some(7)
+                {
+                    return Ok(Value::Null);
+                }
+                let asset_id = payload
+                    .get("asset_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let row = match asset_id {
+                    "a1" => json!({ "stored_name": "sample.png", "mime_type": "image/png" }),
+                    "missing" => json!({ "stored_name": "nope.png", "mime_type": "image/png" }),
+                    "link" => json!({ "stored_name": "link.png", "mime_type": "image/png" }),
+                    "fifo" => json!({ "stored_name": "fifo.png", "mime_type": "image/png" }),
+                    _ => return Ok(Value::Null),
+                };
+                Ok(row)
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let assets_dir = tmp.path().join("knowledge-files").join("7").join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        let payload = b"0123456789abcdef";
+        std::fs::write(assets_dir.join("sample.png"), payload).unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(AssetStore)).with_data_dir(tmp.path());
+        let owner7 = AuthContext {
+            key_id: "k7".into(),
+            name: "u7".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let owner8 = AuthContext {
+            owner_user_id: Some(8),
+            ..owner7.clone()
+        };
+
+        let get_resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner7),
+            "req-get",
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_resp.headers().get(CONTENT_TYPE).unwrap(),
+            &HeaderValue::from_static("image/png")
+        );
+        assert_eq!(
+            get_resp.headers().get(CACHE_CONTROL).unwrap(),
+            &HeaderValue::from_static("private, no-store")
+        );
+        assert_eq!(
+            get_resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert_eq!(
+            get_resp.headers().get(ACCEPT_RANGES).unwrap(),
+            &HeaderValue::from_static("bytes")
+        );
+        assert_eq!(
+            get_resp.headers().get(CONTENT_LENGTH).unwrap(),
+            &HeaderValue::from_static("16")
+        );
+        assert!(get_resp.headers().get(CONTENT_DISPOSITION).is_none());
+        let etag = get_resp.headers().get(ETAG).cloned().unwrap();
+        let last_modified = get_resp.headers().get(LAST_MODIFIED).cloned().unwrap();
+        assert_eq!(
+            get_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            payload
+        );
+
+        let head_resp = handle(
+            &routes,
+            &Method::HEAD,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner7),
+            "req-head",
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp.headers().get(CONTENT_TYPE).unwrap(),
+            &HeaderValue::from_static("image/png")
+        );
+        assert_eq!(
+            head_resp.headers().get(CACHE_CONTROL).unwrap(),
+            &HeaderValue::from_static("private, no-store")
+        );
+        assert_eq!(
+            head_resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert_eq!(
+            head_resp.headers().get(ACCEPT_RANGES).unwrap(),
+            &HeaderValue::from_static("bytes")
+        );
+        assert_eq!(
+            head_resp.headers().get(CONTENT_LENGTH).unwrap(),
+            &HeaderValue::from_static("16")
+        );
+        assert_eq!(head_resp.headers().get(ETAG).unwrap(), &etag);
+        assert_eq!(
+            head_resp.headers().get(LAST_MODIFIED).unwrap(),
+            &last_modified
+        );
+        assert!(head_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(RANGE, HeaderValue::from_static("bytes=4-9"));
+        let partial = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &range_headers,
+            &[],
+            Some(&owner7),
+            "req-range",
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(CONTENT_RANGE).unwrap(),
+            &HeaderValue::from_static("bytes 4-9/16")
+        );
+        assert_eq!(
+            partial.headers().get(CONTENT_LENGTH).unwrap(),
+            &HeaderValue::from_static("6")
+        );
+        assert_eq!(
+            partial.headers().get(ACCEPT_RANGES).unwrap(),
+            &HeaderValue::from_static("bytes")
+        );
+        assert_eq!(
+            partial.headers().get(CACHE_CONTROL).unwrap(),
+            &HeaderValue::from_static("private, no-store")
+        );
+        assert_eq!(
+            partial.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert_eq!(
+            partial
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"456789"
+        );
+
+        let partial_head = handle(
+            &routes,
+            &Method::HEAD,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &range_headers,
+            &[],
+            Some(&owner7),
+            "req-range-head",
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial_head.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial_head.headers().get(CONTENT_RANGE).unwrap(),
+            &HeaderValue::from_static("bytes 4-9/16")
+        );
+        assert_eq!(
+            partial_head.headers().get(CONTENT_LENGTH).unwrap(),
+            &HeaderValue::from_static("6")
+        );
+        assert_eq!(
+            partial_head.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert!(partial_head
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        let mut bad_range = HeaderMap::new();
+        bad_range.insert(RANGE, HeaderValue::from_static("bytes=99-120"));
+        let unsatisfiable = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &bad_range,
+            &[],
+            Some(&owner7),
+            "req-416",
+        )
+        .await
+        .unwrap();
+        assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            unsatisfiable.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+
+        let other = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner8),
+            "req-other",
+        )
+        .await
+        .unwrap();
+        assert_eq!(other.status(), StatusCode::NOT_FOUND);
+
+        let unauth = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &HeaderMap::new(),
+            &[],
+            None,
+            "req-unauth",
+        )
+        .await
+        .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let missing = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/missing",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner7),
+            "req-missing",
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.png");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, assets_dir.join("link.png")).unwrap();
+            let link_resp = handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/knowledge/assets/link",
+                None,
+                &HeaderMap::new(),
+                &[],
+                Some(&owner7),
+                "req-link",
+            )
+            .await
+            .unwrap();
+            assert_eq!(link_resp.status(), StatusCode::NOT_FOUND);
+
+            let fifo = assets_dir.join("fifo.png");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let fifo_resp = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo,
+                false,
+                "knowledge handle_asset FIFO",
+                handle(
+                    &routes,
+                    &Method::GET,
+                    "/api/v4/knowledge/assets/fifo",
+                    None,
+                    &HeaderMap::new(),
+                    &[],
+                    Some(&owner7),
+                    "req-fifo",
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(fifo_resp.status(), StatusCode::NOT_FOUND);
+        }
+    }
 }

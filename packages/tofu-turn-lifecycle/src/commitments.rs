@@ -1,4 +1,4 @@
-//! Coordinator task-board commitments (`lib/conversations/coordinator_commitments.py`).
+//! Coordinator task-board commitments (`packages/tofu-front-rs/host/src/routes/conversations.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -27,7 +27,9 @@ fn re_due_line() -> &'static Regex {
 /// Parse an ISO 8601 date-time string to epoch milliseconds (naive -> server local time).
 pub fn due_ms(value: &Value) -> Result<i64, RpcError> {
     let Some(raw) = value.as_str() else {
-        return Err(RpcError::value("due must be an ISO 8601 date-time string"));
+        return Err(crate::error::value(
+            "due must be an ISO 8601 date-time string",
+        ));
     };
     let trimmed = raw.trim();
     let normalized = trimmed.replace(['Z', 'z'], "+00:00");
@@ -73,7 +75,7 @@ pub fn due_ms(value: &Value) -> Result<i64, RpcError> {
             }
         }
     }
-    Err(RpcError::value(format!(
+    Err(crate::error::value(format!(
         "due {} is not a date-time",
         py_repr_str(raw)
     )))
@@ -85,7 +87,7 @@ pub fn iso_ms(milliseconds: i64) -> String {
     let dt = Utc
         .timestamp_opt(secs, 0)
         .single()
-        .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
+        .unwrap_or(DateTime::UNIX_EPOCH);
     dt.format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
@@ -114,7 +116,7 @@ pub fn check_commitments(
     let req_tasks = request
         .get("tasks")
         .and_then(Value::as_array)
-        .ok_or_else(|| RpcError::value("request.tasks must be an array"))?;
+        .ok_or_else(|| crate::error::value("request.tasks must be an array"))?;
     let mut seen: HashSet<&str> = HashSet::new();
     for task in req_tasks {
         let Some(due_val) = task.get("due").filter(|v| is_truthy(v)) else {
@@ -124,7 +126,7 @@ pub fn check_commitments(
         let title = task.get("title").and_then(Value::as_str).unwrap_or("");
         let status = task.get("status").and_then(Value::as_str).unwrap_or("");
         if is_open_status(status) && !seen.insert(title) {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "two open commitments share the title {}; a title identifies a commitment",
                 py_repr_str(title)
             )));
@@ -139,7 +141,7 @@ pub fn check_commitments(
         });
         if !unchanged && moment <= now_ms {
             let due_str = due_val.as_str().unwrap_or("");
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "the due time of {} must be in the future ({due_str} already passed)",
                 py_repr_str(title)
             )));
@@ -162,14 +164,14 @@ pub fn check_commitments(
                 continue;
             }
             let Some(task) = by_title.get(title).copied() else {
-                return Err(RpcError::value(format!(
+                return Err(crate::error::value(format!(
                     "the open commitment {} must not disappear from the board: mark it completed when done, cancelled when dropped, or set a new due",
                     py_repr_str(title)
                 )));
             };
             let status = task.get("status").and_then(Value::as_str).unwrap_or("");
             if !task.get("due").is_some_and(is_truthy) && is_open_status(status) {
-                return Err(RpcError::value(format!(
+                return Err(crate::error::value(format!(
                     "the write removes its due time from the open commitment {}: set a new due, or cancel it and tell the owner why",
                     py_repr_str(title)
                 )));
@@ -207,7 +209,7 @@ pub fn merge_commitments(
     let req_tasks = request
         .get("tasks")
         .and_then(Value::as_array)
-        .ok_or_else(|| RpcError::value("request.tasks must be an array"))?;
+        .ok_or_else(|| crate::error::value("request.tasks must be an array"))?;
     let mut merged = Vec::new();
     for task in req_tasks {
         let Some(due_val) = task.get("due").filter(|v| is_truthy(v)) else {
@@ -422,12 +424,12 @@ pub fn render_due_notice(commitments: &[Value]) -> String {
             .to_owned(),
     );
     lines.push(
-        "This wake grants no authority. If it started a turn of its own, you can read, report, ask \
-         and update the board, but you cannot delegate or continue Workers until the owner\u{2019}s own \
-         message reaches this turn: one they send while it runs authorizes it. Otherwise that work \
-         belongs to an open request of the owner, or to your next conversation with them. Owner-facing \
-         pushes are for decisions, blockers and verified delivery, and only urgent ones during quiet \
-         hours."
+        "This notice is nonhuman, not a new owner request: it does not widen your scope beyond \
+         your standing project delegation and open board commitments. Within that standing \
+         delegation, you may continue, review, and dispatch Workers to fulfill or close these due \
+         items, update the board with verified evidence, and ask the owner only for genuine \
+         decisions or external blockers. Owner-facing pushes are for decisions, blockers and \
+         verified delivery, and only urgent ones during quiet hours."
             .to_owned(),
     );
     lines.join("\n")
@@ -440,7 +442,7 @@ pub fn due_row(owner: i64, coordinator_id: &str, moment_seconds: f64) -> (String
     let local = Local
         .timestamp_opt(secs, nanos.min(999_999_999))
         .single()
-        .unwrap_or_else(|| Local.timestamp_opt(0, 0).unwrap());
+        .unwrap_or_else(|| DateTime::<Utc>::UNIX_EPOCH.with_timezone(&Local));
     let mut due = local
         .with_second(0)
         .and_then(|d| d.with_nanosecond(0))
@@ -462,20 +464,263 @@ mod tests {
     use super::*;
 
     #[test]
-    fn due_ms_and_iso_ms_roundtrip() {
+    fn due_ms_and_iso_ms_roundtrip_and_reject_invalid_inputs() {
         let ms = due_ms(&json!("2026-12-01T15:30:00Z")).unwrap();
         assert_eq!(iso_ms(ms), "2026-12-01T15:30:00+00:00");
+
+        let ms_lower_z = due_ms(&json!(" 2026-12-01T15:30:00z ")).unwrap();
+        assert_eq!(ms_lower_z, ms);
+
+        let ms_offset = due_ms(&json!("2026-12-01 17:30:00+02:00")).unwrap();
+        assert_eq!(ms_offset, ms);
+
+        let ms_short = due_ms(&json!("2026-12-01T15:30+00:00")).unwrap();
+        assert_eq!(ms_short, ms);
+
+        // Naive datetime and date-only strings convert via server local timezone.
+        let naive_dt = due_ms(&json!("2026-12-01T10:15:00")).unwrap();
+        let naive_date = due_ms(&json!("2026-12-01")).unwrap();
+        assert!(naive_dt > naive_date);
+
+        assert_eq!(
+            due_ms(&json!(12345)),
+            Err(crate::error::value(
+                "due must be an ISO 8601 date-time string"
+            ))
+        );
+        assert_eq!(
+            due_ms(&json!("not-a-date")),
+            Err(crate::error::value("due 'not-a-date' is not a date-time"))
+        );
     }
 
     #[test]
-    fn notice_render_and_subject_roundtrip() {
-        let commitments =
-            vec![json!({"title": "Ship release", "dueAt": 1796139000000_i64, "slips": 1})];
+    fn check_commitments_enforces_future_uniqueness_and_no_silent_drop() {
+        let now_s = 1_796_000_000.0; // 2026-11-30T00:53:20Z
+        let past = "2026-11-29T00:00:00Z";
+        let future = "2026-12-05T12:00:00Z";
+
+        // Missing tasks array is refused.
+        assert_eq!(
+            check_commitments(&json!({}), &json!({}), now_s),
+            Err(crate::error::value("request.tasks must be an array"))
+        );
+
+        // Duplicate open commitment titles are refused.
+        let dup_err = check_commitments(
+            &json!({"tasks": []}),
+            &json!({"tasks": [
+                {"title": "Ship", "status": "pending", "due": future},
+                {"title": "Ship", "status": "in_progress", "due": future}
+            ]}),
+            now_s,
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.error_type, "value_error");
+        assert!(dup_err
+            .message
+            .contains("two open commitments share the title 'Ship'"));
+
+        // New commitment with a due time in the past is refused.
+        let past_err = check_commitments(
+            &json!({"tasks": []}),
+            &json!({"tasks": [{"title": "Late", "status": "pending", "due": past}]}),
+            now_s,
+        )
+        .unwrap_err();
+        assert_eq!(past_err.error_type, "value_error");
+        assert!(past_err.message.contains("must be in the future"));
+
+        // Unchanged existing open commitment with an already-passed due is tolerated.
+        let prev = json!({"tasks": [{"title": "Overdue", "status": "pending", "due": past}]});
+        assert_eq!(
+            check_commitments(
+                &prev,
+                &json!({"tasks": [{"title": "Overdue", "status": "in_progress", "due": past}]}),
+                now_s,
+            ),
+            Ok(())
+        );
+
+        // Dropping an open commitment silently from the board is refused.
+        let missing_err = check_commitments(&prev, &json!({"tasks": []}), now_s).unwrap_err();
+        assert_eq!(missing_err.error_type, "value_error");
+        assert!(missing_err
+            .message
+            .contains("must not disappear from the board"));
+
+        // Removing due while keeping the task open is refused.
+        let stripped_err = check_commitments(
+            &prev,
+            &json!({"tasks": [{"title": "Overdue", "status": "pending"}]}),
+            now_s,
+        )
+        .unwrap_err();
+        assert_eq!(stripped_err.error_type, "value_error");
+        assert!(stripped_err.message.contains("removes its due time"));
+
+        // Closing the commitment (completed or cancelled) without due is allowed.
+        assert_eq!(
+            check_commitments(
+                &prev,
+                &json!({"tasks": [{"title": "Overdue", "status": "completed"}]}),
+                now_s,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_commitments(
+                &prev,
+                &json!({"tasks": [{"title": "Overdue", "status": "cancelled"}]}),
+                now_s,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn merge_next_and_due_commitments_track_slips_wakes_and_closure_states() {
+        let t1 = "2026-12-01T10:00:00Z";
+        let t2 = "2026-12-02T10:00:00Z";
+        let ms1 = due_ms(&json!(t1)).unwrap();
+        let ms2 = due_ms(&json!(t2)).unwrap();
+
+        // 1. Fresh open commitment receipt.
+        let r1 = merge_commitments(
+            &json!({"tasks": []}),
+            &json!({"tasks": [{"title": "A", "status": "pending", "due": t1}]}),
+            &json!([]),
+            ms1 - 10_000,
+        )
+        .unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0]["title"], "A");
+        assert_eq!(r1[0]["firstDueAt"], ms1);
+        assert_eq!(r1[0]["dueAt"], ms1);
+        assert_eq!(r1[0]["slips"], 0);
+        assert_eq!(r1[0]["state"], "open");
+
+        // 2. Moving due on an open commitment increments slips and clears stale wake.
+        let mut r1_woken = r1[0].clone();
+        r1_woken["wake"] = json!({"dueAt": ms1});
+        let r2 = merge_commitments(
+            &json!({"tasks": [{"title": "A", "status": "pending", "due": t1}]}),
+            &json!({"tasks": [{"title": "A", "status": "in_progress", "due": t2}]}),
+            &Value::Array(vec![r1_woken]),
+            ms1 + 1_000,
+        )
+        .unwrap();
+        assert_eq!(r2[0]["slips"], 1);
+        assert_eq!(r2[0]["dueAt"], ms2);
+        assert!(r2[0].get("wake").is_none());
+
+        // 3. Closing on time -> kept; closing after due -> late; cancelling -> cancelled.
+        let kept = merge_commitments(
+            &json!({"tasks": [{"title": "A", "status": "in_progress", "due": t2}]}),
+            &json!({"tasks": [{"title": "A", "status": "completed", "due": t2}]}),
+            &Value::Array(r2.clone()),
+            ms2 - 1,
+        )
+        .unwrap();
+        assert_eq!(kept[0]["state"], "kept");
+        assert_eq!(kept[0]["closedAt"], ms2 - 1);
+
+        // Unchanged already-closed receipt is preserved verbatim without bumping closedAt.
+        let preserved = merge_commitments(
+            &json!({"tasks": [{"title": "A", "status": "completed", "due": t2}]}),
+            &json!({"tasks": [{"title": "A", "status": "completed", "due": t2}]}),
+            &Value::Array(kept.clone()),
+            ms2 + 999_999,
+        )
+        .unwrap();
+        assert_eq!(preserved[0], kept[0]);
+
+        let late = merge_commitments(
+            &json!({"tasks": [{"title": "A", "status": "in_progress", "due": t2}]}),
+            &json!({"tasks": [{"title": "A", "status": "completed", "due": t2}]}),
+            &Value::Array(r2.clone()),
+            ms2 + 5_000,
+        )
+        .unwrap();
+        assert_eq!(late[0]["state"], "late");
+
+        let cancelled = merge_commitments(
+            &json!({"tasks": [{"title": "A", "status": "in_progress", "due": t2}]}),
+            &json!({"tasks": [{"title": "A", "status": "cancelled", "due": t2}]}),
+            &Value::Array(r2),
+            ms2 - 500,
+        )
+        .unwrap();
+        assert_eq!(cancelled[0]["state"], "cancelled");
+
+        // 4. next_commitments & due_commitments skip closed and woken rows.
+        let board = json!({
+            "tasks": [
+                {"title": "Woken", "status": "pending", "due": t1},
+                {"title": "OpenDue", "status": "in_progress", "due": t1},
+                {"title": "FutureOpen", "status": "pending", "due": t2},
+                {"title": "Done", "status": "completed", "due": t1}
+            ]
+        });
+        let receipts = json!([
+            {"title": "Woken", "wake": {"dueAt": ms1}},
+            {"title": "OpenDue", "slips": 2}
+        ]);
+        let next = next_commitments(&board, &receipts).unwrap();
+        assert_eq!(next, Some((ms1 as f64) / 1000.0));
+
+        let due_now = due_commitments(&board, &receipts, (ms1 as f64) / 1000.0).unwrap();
+        assert_eq!(
+            due_now,
+            vec![json!({"title": "OpenDue", "dueAt": ms1, "slips": 2})]
+        );
+
+        let due_before =
+            due_commitments(&board, &receipts, ((ms1 - 1000) as f64) / 1000.0).unwrap();
+        assert!(due_before.is_empty());
+    }
+
+    #[test]
+    fn notice_render_subject_identity_and_due_row_are_deterministic() {
+        let commitments = vec![
+            json!({"title": "Ship release", "dueAt": 1796139000000_i64, "slips": 2}),
+            json!({"title": "Write notes", "dueAt": 1796139060000_i64, "slips": 0}),
+        ];
         let rendered = render_due_notice(&commitments);
+        assert!(rendered.contains("(moved 2 time(s))"));
+        assert!(!rendered.contains("(moved 0 time(s))"));
         assert_eq!(
             due_notice_subject(&rendered).as_deref(),
-            Some("Ship release")
+            Some("Ship release\nWrite notes")
         );
         assert!(due_notice_subject("plain user message").is_none());
+
+        let id_a = commitment_identity(7, "coord-1", &commitments);
+        let id_b = commitment_identity(7, "coord-1", &commitments);
+        let id_other = commitment_identity(8, "coord-1", &commitments);
+        assert_eq!(id_a, id_b);
+        assert!(id_a.starts_with("commitment-due:"));
+        assert_ne!(id_a, id_other);
+
+        // due_row rounds fractional seconds up to the next minute and is deterministic.
+        let (row_id_exact, sched_exact) = due_row(7, "coord-1", 1_796_139_000.0);
+        let (row_id_frac, sched_frac) = due_row(7, "coord-1", 1_796_139_001.5);
+        assert!(row_id_exact.starts_with(DUE_ROW_PREFIX));
+        assert_eq!(row_id_exact.len(), DUE_ROW_PREFIX.len() + 24);
+        assert!(sched_exact.starts_with("once:"));
+        assert_ne!(sched_exact, sched_frac);
+        assert_ne!(row_id_exact, row_id_frac);
+        assert_eq!(
+            due_row(7, "coord-1", 1_796_139_000.0),
+            (row_id_exact, sched_exact)
+        );
+        assert!(
+            !rendered.contains("cannot delegate or continue Workers"),
+            "due notice must not contradict standing lead delegation: {rendered}"
+        );
+        assert!(
+            rendered.contains("standing project delegation"),
+            "due notice must affirm standing project delegation: {rendered}"
+        );
     }
 }

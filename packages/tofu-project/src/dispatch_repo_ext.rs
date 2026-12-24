@@ -1,21 +1,21 @@
 //! Pure-Rust `lib/project_dispatch/` extended domain logic:
-//! - `responsibilities.py` (envelope/allowance/occurrence validation, settlement state machine, reserve plan)
-//! - `shared_files.py` (record check, cursor parsing/building, reference check, delivered check)
-//! - `recovery.py` (filter/skip reasons, transitive dependents, log levels, grant selection)
-//! - `segmented.py` (head validation, recovery candidates, delta commit planner, migration batch planner)
+//! - `responsibilities` (envelope/allowance/occurrence validation, settlement state machine, reserve plan)
+//! - `shared_files` (record check, cursor parsing/building, reference check, delivered check)
+//! - `recovery` (filter/skip reasons, transitive dependents, log levels, grant selection)
+//! - `segmented` (head validation, recovery candidates, delta commit planner, migration batch planner)
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+pub use tofu_contracts::project_responsibility::definition as resp_build_definition;
+use tofu_contracts::project_responsibility::{
+    plan_reservation, reservations, schema as responsibility_schema,
+    Allowance as ResponsibilityAllowance, Reservation,
+};
 
 use crate::dispatch_core::{canonical_compact_json, scope_relative};
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 fn is_strict_int(v: &Value) -> Option<i64> {
     if v.is_boolean() {
@@ -50,7 +50,7 @@ fn check_bounded_id(v: &Value) -> ProjectResult<&str> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Responsibilities (`responsibilities.py`)
+//  Responsibilities (`responsibilities`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn resp_digest(value: &Value) -> String {
@@ -134,6 +134,16 @@ pub fn resp_check_record(
             ));
         }
         let tenant = view.get("tenant").cloned().unwrap_or(Value::Null);
+        let principal = &row["principal"];
+        if (!tenant.is_null() && !tenant.is_string())
+            || principal["kind"] != "user"
+            || principal["owner_user_id"] != owner
+            || principal["tenant_id"] != tenant
+        {
+            return Err(ProjectError::ProjectDispatch(
+                "Responsibility principal changed".into(),
+            ));
+        }
         let cmd_id = ro.get("commandId").cloned().unwrap_or(Value::Null);
         let identity = format!(
             "pr_{}",
@@ -147,86 +157,25 @@ pub fn resp_check_record(
                 "Responsibility command binding changed".into(),
             ));
         }
-        let occs = view
-            .get("occurrences")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let request = view.get("request").unwrap_or(&Value::Null);
-        let allowance = request.get("allowance").unwrap_or(&Value::Null);
-        let max_runs = allowance
-            .get("maxRuns")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let max_total = allowance
-            .get("maxTotalTokens")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let allow_deadline = allowance
-            .get("deadline")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let assign_budget = request
-            .get("assignment")
-            .and_then(|a| a.get("budget"))
-            .unwrap_or(&Value::Null);
-        let assign_max_tokens = assign_budget
-            .get("maxTokens")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let assign_deadline = assign_budget
-            .get("deadline")
-            .and_then(Value::as_f64)
-            .unwrap_or(-1.0);
-
-        let occ_ids: HashSet<&str> = occs
-            .iter()
-            .filter_map(|o| o.get("occurrenceId").and_then(Value::as_str))
-            .collect();
-        let runs_res = view
-            .get("runsReserved")
-            .and_then(Value::as_i64)
-            .unwrap_or(-1);
-        let toks_res = view
-            .get("tokensReserved")
-            .and_then(Value::as_i64)
-            .unwrap_or(-1);
-        let sum_toks: i64 = occs
-            .iter()
-            .filter_map(|o| o.get("reservedTokens").and_then(Value::as_i64))
-            .sum();
-        let bad_occ = occs.iter().any(|o| {
-            let rt = o
-                .get("reservedTokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(-1);
-            let dl = o
-                .get("deadline")
-                .and_then(Value::as_f64)
-                .unwrap_or(f64::INFINITY);
-            let oid = o.get("occurrenceId").cloned().unwrap_or(Value::Null);
-            let expected_cmd = format!(
-                "responsibility-child:{}",
-                resp_digest(&json!([identity, oid]))
-            );
-            rt != assign_max_tokens
-                || dl > allow_deadline
-                || o.get("commandId").and_then(Value::as_str) != Some(expected_cmd.as_str())
-        });
-        if occ_ids.len() != occs.len()
-            || runs_res != occs.len() as i64
-            || toks_res != sum_toks
-            || runs_res > max_runs
-            || toks_res > max_total
-            || assign_deadline != allow_deadline
-            || bad_occ
-        {
-            return Err(ProjectError::ProjectDispatch(
-                "Responsibility allowance evidence changed".into(),
-            ));
-        }
+        let allowance = responsibility_allowance(&view["request"])?;
+        reservations(view, &identity, &allowance, sha256_hex).map_err(ProjectError::value)?;
     }
     Ok(())
+}
+
+pub fn resp_check_project_record(value: &Value, owner: i64, project: &str) -> ProjectResult<()> {
+    let limits = &responsibility_schema()["limits"];
+    resp_check_record(
+        value,
+        owner,
+        project,
+        limits["responsibilitiesPerProject"]
+            .as_u64()
+            .expect("responsibility count limit") as usize,
+        limits["maxRecordBytes"]
+            .as_u64()
+            .expect("responsibility record limit") as usize,
+    )
 }
 
 pub fn resp_validate_create(
@@ -238,22 +187,11 @@ pub fn resp_validate_create(
 ) -> ProjectResult<String> {
     let cid = check_bounded_id(command_id)?;
     let assignment = request.get("assignment").unwrap_or(&Value::Null);
-    let allowance = request.get("allowance").unwrap_or(&Value::Null);
-    let assign_budget = assignment.get("budget").unwrap_or(&Value::Null);
+    responsibility_allowance(request)?;
     if request.get("projectPath").and_then(Value::as_str) != Some(project)
         || assignment.get("projectPath").and_then(Value::as_str) != Some(project)
-        || assign_budget.get("deadline") != allowance.get("deadline")
-        || assign_budget
-            .get("maxTokens")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX)
-            > allowance
-                .get("maxTotalTokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::MIN)
-        || assignment
-            .as_object()
-            .is_none_or(|m| !m.contains_key("profile") || m.contains_key("reworkOf"))
+        || !assignment["profile"].is_object()
+        || assignment.get("reworkOf").is_some()
     {
         return Err(ProjectError::ProjectDispatch(
             "Explicit canonical scope and finite consistent budgets required".into(),
@@ -265,110 +203,21 @@ pub fn resp_validate_create(
     ))
 }
 
-pub fn resp_project_stopped(row: &Value, scope_changes: &[Value]) -> bool {
-    let coordinator = row
-        .get("view")
-        .and_then(|v| v.get("request"))
-        .and_then(|q| q.get("assignment"))
-        .and_then(|a| a.get("coordinatorId"));
-    let tenant = row.get("view").and_then(|v| v.get("tenant"));
-    let created_at = row
-        .get("createdAt")
-        .and_then(Value::as_f64)
-        .unwrap_or(f64::INFINITY);
-    scope_changes.iter().any(|change| {
-        change
-            .get("request")
-            .and_then(|q| q.get("kind"))
-            .and_then(Value::as_str)
-            == Some("stop_project")
-            && change.get("request").and_then(|q| q.get("coordinatorId")) == coordinator
-            && change.get("tenant") == tenant
-            && change
-                .get("createdAt")
-                .and_then(Value::as_f64)
-                .is_some_and(|c| c >= created_at)
-    })
-}
-
-pub fn resp_settlement(child: &Value, execution: &Value, cancelling: bool) -> &'static str {
-    let Some(exec_obj) = execution.as_object() else {
-        return "unknown";
-    };
-    let status = exec_obj
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    if status == "unknown" {
-        return "unknown";
-    }
-    if !matches!(status, "completed" | "failed" | "cancelled" | "aborted") {
-        return if cancelling { "unknown" } else { "active" };
-    }
-    let attempts = child
-        .get("modelAttempts")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let tools = child
-        .get("toolAttempts")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let uncertain = attempts.iter().any(|a| {
-        let p = a.get("phase").and_then(Value::as_str);
-        p == Some("dispatch_intent")
-            || (p == Some("settled") && a.get("usage_complete") != Some(&Value::Bool(true)))
-    }) || tools.iter().any(|t| {
-        !matches!(
-            t.get("phase").and_then(Value::as_str),
-            Some("not_entered" | "executor_returned")
+fn responsibility_allowance(request: &Value) -> ProjectResult<ResponsibilityAllowance> {
+    ResponsibilityAllowance::from_request(request).ok_or_else(|| {
+        ProjectError::ProjectDispatch(
+            "A finite consistent responsibility allowance is required".into(),
         )
-    });
-    if uncertain || (attempts.is_empty() && status == "completed") {
-        return "unknown";
-    }
-    if cancelling || matches!(status, "cancelled" | "aborted") {
-        return "cancelled";
-    }
-    if status == "completed" {
-        "completed"
-    } else {
-        "failed"
-    }
-}
-
-pub fn resp_build_definition(view: &Value, project: &str) -> Value {
-    let req = view.get("request").unwrap_or(&Value::Null);
-    json!({
-        "schemaVersion": 1,
-        "id": view.get("automationId").cloned().unwrap_or(Value::Null),
-        "name": req.get("name").cloned().unwrap_or(Value::Null),
-        "enabled": true,
-        "trigger": req.get("trigger").cloned().unwrap_or(Value::Null),
-        "steps": [{
-            "id": "responsibility",
-            "action": "project.responsibility.run",
-            "after": [],
-            "arguments": {
-                "projectPath": project,
-                "responsibilityId": view.get("responsibilityId").cloned().unwrap_or(Value::Null),
-            },
-        }],
-        "policy": {
-            "maxRuntimeSeconds": req.get("perRunSeconds").cloned().unwrap_or(Value::Null),
-            "maxModelTokens": req
-                .get("assignment")
-                .and_then(|a| a.get("budget"))
-                .and_then(|b| b.get("maxTokens"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            "overlap": "serialize",
-            "permissionMode": "auto",
-            "maxStepAttempts": 1,
-        },
     })
 }
+
+pub fn resp_project_stopped(row: &Value, scope_changes: &[Value]) -> bool {
+    scope_changes
+        .iter()
+        .any(|change| tofu_contracts::project_responsibility::stopped_by(row, change))
+}
+
+pub use tofu_contracts::project_responsibility::child_settlement as resp_settlement;
 
 pub fn resp_reserve_plan(
     view: &Value,
@@ -376,79 +225,21 @@ pub fn resp_reserve_plan(
     occurrence_id: &str,
     stopped: bool,
     now: f64,
-) -> Value {
-    let occs = view
-        .get("occurrences")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if let Some(old) = occs
-        .iter()
-        .find(|o| o.get("occurrenceId").and_then(Value::as_str) == Some(occurrence_id))
-    {
-        return json!({"action": "existing", "occurrence": old});
-    }
-    if view.get("state").and_then(Value::as_str) != Some("active") {
-        return json!({"action": "inactive"});
-    }
-    let req = view.get("request").unwrap_or(&Value::Null);
-    let allowance = req.get("allowance").unwrap_or(&Value::Null);
-    let tokens = req
-        .get("assignment")
-        .and_then(|a| a.get("budget"))
-        .and_then(|b| b.get("maxTokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let allow_deadline = allowance
-        .get("deadline")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let max_runs = allowance
-        .get("maxRuns")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let max_total = allowance
-        .get("maxTotalTokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let runs_res = view
-        .get("runsReserved")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let toks_res = view
-        .get("tokensReserved")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let terminal_state = if stopped {
-        Some("cancelled")
-    } else if now >= allow_deadline {
-        Some("expired")
-    } else if runs_res >= max_runs || toks_res + tokens > max_total {
-        Some("exhausted")
-    } else {
-        None
-    };
-    if let Some(st) = terminal_state {
-        return json!({"action": "terminate", "state": st});
-    }
-    let per_run = req
-        .get("perRunSeconds")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let deadline = allow_deadline.min(now + per_run);
-    let occ = json!({
-        "occurrenceId": occurrence_id,
-        "commandId": format!("responsibility-child:{}", resp_digest(&json!([identity, occurrence_id]))),
-        "reservedTokens": tokens,
-        "deadline": deadline,
-        "status": "reserved",
-        "assignmentId": Value::Null,
-    });
-    json!({"action": "reserve", "occurrence": occ, "tokens": tokens})
+) -> ProjectResult<Value> {
+    let plan = plan_reservation(view, identity, occurrence_id, stopped, now, sha256_hex)
+        .map_err(ProjectError::value)?;
+    Ok(match plan {
+        Reservation::Existing(occurrence) => json!({"action":"existing", "occurrence":occurrence}),
+        Reservation::Inactive => json!({"action":"inactive"}),
+        Reservation::Terminate(state) => json!({"action":"terminate", "state":state}),
+        Reservation::New(occurrence) => json!({
+            "action":"reserve", "tokens":occurrence["reservedTokens"], "occurrence":occurrence,
+        }),
+    })
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Shared Files (`shared_files.py`)
+//  Shared Files (`shared_files`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn sf_check_record(
@@ -589,7 +380,7 @@ pub fn sf_find_reference(value: &Value, reference: &Value) -> ProjectResult<Valu
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Recovery (`recovery.py`)
+//  Recovery (`recovery`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn rec_filter_reason(
@@ -754,53 +545,17 @@ pub fn rec_referenced_grants(rows: &[Value], conversation_id: &str, timestamp: f
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Segmented (`segmented.py`)
+//  Segmented (`segmented`)
 // ═══════════════════════════════════════════════════════════════════
 
-const SEG_FIELDS: &[(&str, &str)] = &[
-    ("assignments", "assignments"),
-    ("batches", "batches"),
-    ("coordinatorSettlements", "settlements"),
-    ("requestBudgets", "requests"),
-    ("scopeChanges", "scope_changes"),
-];
-
-fn seg_collection(field: &str) -> Option<&'static str> {
-    SEG_FIELDS
-        .iter()
-        .find(|(f, _)| *f == field)
-        .map(|(_, c)| *c)
-}
-
-fn seg_identity<'a>(field: &str, row: &'a Value) -> &'a str {
-    let key_name = match field {
-        "coordinatorSettlements" => "sourceAttemptId",
-        "scopeChanges" => "changeId",
-        _ => "id",
-    };
-    row.get(key_name).and_then(Value::as_str).unwrap_or("")
-}
+use tofu_contracts::project_dispatch_cutover::{seg_collection, seg_identity, SEG_FIELDS};
 
 pub fn seg_key(identity: &str) -> String {
     sha256_hex(identity.as_bytes())
 }
 
 pub fn seg_recovery_metadata(request: &Value) -> Value {
-    let recip = request
-        .get("recipientId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let cont = request
-        .get("delegation")
-        .and_then(|d| d.get("policy"))
-        .and_then(|p| p.get("continuation"))
-        .is_some_and(|v| {
-            !v.is_null() && v != &Value::Bool(false) && v.as_object().is_none_or(|m| !m.is_empty())
-        });
-    json!({
-        "recipientKey": seg_key(recip),
-        "continuation": cont,
-    })
+    tofu_contracts::project_dispatch_cutover::seg_recovery_metadata(request, seg_key)
 }
 
 pub fn seg_recovery_candidates(
@@ -843,10 +598,12 @@ pub fn seg_validate_head(
     format_str: &str,
 ) -> ProjectResult<bool> {
     let value = row.get("value").unwrap_or(&Value::Null);
+    let Some(state) = value.get("state").and_then(Value::as_object) else {
+        return Err(ProjectError::value("Invalid owned dispatch head"));
+    };
     if value.get("format").and_then(Value::as_str) != Some(spec_format)
         || value.get("owner").and_then(is_strict_int) != Some(owner)
         || value.get("projectPath").and_then(Value::as_str) != Some(project)
-        || !value.get("state").is_some_and(Value::is_object)
         || row
             .get("version")
             .and_then(is_strict_int)
@@ -854,7 +611,6 @@ pub fn seg_validate_head(
     {
         return Err(ProjectError::value("Invalid owned dispatch head"));
     }
-    let state = value.get("state").unwrap();
     let expected_fields: HashSet<&str> = SEG_FIELDS.iter().map(|(f, _)| *f).collect();
     let counts_ok = state
         .get("counts")
@@ -890,69 +646,9 @@ pub fn seg_build_changes(
     is_new: bool,
     metadata: &Value,
 ) -> Vec<Value> {
-    let ident = seg_identity(field, row);
-    let Some(collection) = seg_collection(field) else {
-        return Vec::new();
-    };
-    let mut val = metadata.as_object().cloned().unwrap_or_default();
-    val.insert("sequence".into(), json!(sequence));
-    val.insert("record".into(), row.clone());
-    let mut result = vec![json!({
-        "collection": collection,
-        "id": seg_key(ident),
-        "expected_version": version,
-        "value": Value::Object(val),
-    })];
-    if is_new {
-        let mut prefixes = vec![format!("{collection}:order:")];
-        if field == "assignments" {
-            if let Some(del) = row
-                .get("request")
-                .and_then(|q| q.get("delegation"))
-                .and_then(Value::as_object)
-            {
-                if let Some(aid) = del.get("attemptId").and_then(Value::as_str) {
-                    prefixes.push(format!("assignments:source:{}:", seg_key(aid)));
-                }
-                if let Some(budget) = del
-                    .get("policy")
-                    .and_then(|p| p.get("requestBudgetId"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    prefixes.push(format!("assignments:budget:{}:", seg_key(budget)));
-                }
-            }
-        }
-        for prefix in prefixes {
-            let mut idx = Map::new();
-            idx.insert("id".into(), Value::String(ident.to_owned()));
-            idx.insert("sequence".into(), json!(sequence));
-            if prefix == "assignments:order:" {
-                idx.insert(
-                    "recovery".into(),
-                    seg_recovery_metadata(row.get("request").unwrap_or(&Value::Null)),
-                );
-            }
-            if field == "coordinatorSettlements"
-                && row.get("stopReport").is_some_and(|v| {
-                    !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
-                })
-                && row
-                    .get("reportTurnId")
-                    .is_none_or(|v| v.is_null() || v == &Value::String(String::new()))
-            {
-                idx.insert("stopReport".into(), Value::Bool(true));
-            }
-            result.push(json!({
-                "collection": "indexes",
-                "id": format!("{prefix}{sequence:020}"),
-                "expected_version": 0,
-                "value": Value::Object(idx),
-            }));
-        }
-    }
-    result
+    tofu_contracts::project_dispatch_cutover::seg_build_changes(
+        field, row, sequence, version, is_new, metadata, seg_key,
+    )
 }
 
 pub fn seg_plan_commit(
@@ -1115,6 +811,62 @@ pub fn seg_plan_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn standing_view() -> Value {
+        json!({
+            "responsibilityId":"pr_fixture","state":"active","runsReserved":0,"tokensReserved":0,"occurrences":[],
+            "request":{
+                "assignment":{"budget":{"maxTokens":40,"deadline":500.0}},
+                "allowance":{"maxRuns":2,"maxTotalTokens":70,"deadline":500.0},"perRunSeconds":20,
+            },
+        })
+    }
+
+    #[test]
+    fn responsibility_reservations_are_permanent_and_keyed_by_occurrence() {
+        let mut view = standing_view();
+        let plan = resp_reserve_plan(&view, "pr_fixture", "first", false, 481.0).unwrap();
+        assert_eq!(plan["action"], "reserve");
+        assert_eq!(plan["tokens"], 40);
+        assert_eq!(plan["occurrence"]["deadline"], 500.0);
+        view["runsReserved"] = json!(1);
+        view["tokensReserved"] = json!(40);
+        view["occurrences"] = json!([plan["occurrence"]]);
+        let replay = resp_reserve_plan(&view, "pr_fixture", "first", true, 501.0).unwrap();
+        assert_eq!(
+            replay,
+            json!({"action":"existing","occurrence":plan["occurrence"]})
+        );
+        let next = resp_reserve_plan(&view, "pr_fixture", "second", false, 482.0).unwrap();
+        assert_eq!(next, json!({"action":"terminate","state":"exhausted"}));
+        let stopped = resp_reserve_plan(&view, "pr_fixture", "second", true, 482.0).unwrap();
+        assert_eq!(stopped, json!({"action":"terminate","state":"cancelled"}));
+    }
+
+    #[test]
+    fn responsibility_reservation_refuses_invalid_allowance_and_unbalanced_records() {
+        let mut corrupt = standing_view();
+        corrupt["tokensReserved"] = json!(u64::MAX);
+        assert!(matches!(
+            resp_reserve_plan(&corrupt, "pr_fixture", "first", false, 100.0),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
+        let mut invalid = standing_view();
+        invalid["request"]["assignment"]["budget"]["maxTokens"] = json!(0);
+        assert!(matches!(
+            resp_reserve_plan(&invalid, "pr_fixture", "first", false, 100.0),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
+        let view = standing_view();
+        assert!(matches!(
+            resp_reserve_plan(&view, "different", "first", false, 100.0),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
+        assert!(matches!(
+            resp_reserve_plan(&view, "pr_fixture", "first", false, f64::NAN),
+            Err(ProjectError::Value(ref msg)) if !msg.is_empty()
+        ));
+    }
 
     #[test]
     fn test_rec_affected_and_settlement() {

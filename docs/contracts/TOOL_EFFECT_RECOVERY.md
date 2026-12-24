@@ -33,7 +33,7 @@ refusal surfaces, so the occurrence settles as the refusal itself (`tool_executi
 imply a possible external side effect. Only a still-`entered`/`unknown` record is corrected; a `returned`
 record already proves the handler finished. An untyped `ValueError` from inside the handler retains `unknown`,
 since it may follow real writes.
-Verify `tests/tasks_pkg/test_tool_admission_refusal_effect.py`,
+Verify the owning crate's test suite,
 `test_pre_execution_admission_refusal_is_typed` and the command-admission refusal suites.
 
 Problem: dependency setup timed out behind a tree writer before a Git inspection could start, but the common
@@ -41,7 +41,7 @@ executor reported a possible write. Decision: only lease **entry** refusals carr
 exceptions after setup entry, including admission failure on a later repository after earlier setup, retain
 uncertainty. `CommandAdmissionCancelled` additionally preserves owner Stop through the shared cancellation
 predicate. Alternatives rejected: classifying every `WorkspaceBusyError` as no-effect loses partial setup
-writes; matching diagnostic text cannot establish entry. Verify `test_runtime_preparation_outcome.py`.
+writes; matching diagnostic text cannot establish entry. Verify `test_runtime_preparation_outcome`.
 
 Problem: Git read preparation refused a `git worktree remove` before the shell started, but scope
 resolution signals refusal with an untyped `ValueError`, so the call settled as `tool_effect_unknown`
@@ -51,7 +51,7 @@ preparation) becomes `CommandAdmissionRefusal` with the `Error [git-inspection-p
 was not started.` text and settles `not_started`. Exceptions after the yield keep their own type and
 effect. Alternatives rejected: returning the refusal as command output settled a refused call as
 completed; classifying every handler `ValueError` as no-effect loses real writes. Verify
-`test_git_inspection_execution.py`.
+`test_git_inspection_execution`.
 
 Problem: `mv -n <repo>/.git …` made command target admission raise `WorkspaceBindingError` ("Git metadata
 cannot be used as an execution workspace") out of `command_workspace_refusal`, and the call settled as
@@ -73,7 +73,7 @@ replaced the command's output in the model replay. Decision: presentation delive
 result to an unknown effect; `EventDeliveryRevoked` still propagates because a revoked lane must not keep
 writing. Alternatives rejected: classifying every delivery cancellation as `not_started` is false for a
 command that ran; settling `unknown` keeps telling the user the harness lost an outcome it already had.
-Verify `tests/tasks_pkg/test_tool_outcome_finality.py::test_refused_presentation_frame_keeps_the_returned_outcome`.
+Verify `tests/::test_refused_presentation_frame_keeps_the_returned_outcome`.
 
 Unknown non-idempotent results carry a canonical non-retryable `tool_effect_unknown` error directing the
 caller to query the destination. Tool/program cards show the warning without opening results; a terminal Turn
@@ -128,7 +128,7 @@ not broaden catches, convert native host/control failures into successful callba
 or introduce retries, storage, resident workers, or a second taxonomy for provider
 errors. Alternatives rejected: keyword matching cannot prove a network failure or
 safe replay; terminating useful work on every tool error loses completed siblings.
-Verify `test_tool_exception_recovery.py`, timeout/effect finality, collection gaps,
+Verify `test_tool_exception_recovery`, timeout/effect finality, collection gaps,
 and installed native parallel recovery across a subsequent provider round.
 
 Diagnostic text cannot replace the original exception type, effect evidence,
@@ -155,8 +155,8 @@ subsequent attempts reenter the ordinary gateway and authorization boundary.
 Alternatives rejected: using the RPC flag as tool authority can repeat earlier
 effects; treating every storage failure as permanent stops useful work; walking
 arbitrary causes can override the final storage verdict. Verify
-`test_tool_storage_recovery.py`, real root-loop continuation and terminal-error
-stopping in `test_tool_storage_continuity.py`, Artifact query recovery, and
+`test_tool_storage_recovery`, real root-loop continuation and terminal-error
+stopping in `test_tool_storage_continuity`, Artifact query recovery, and
 installed native parallel recovery with successful siblings retained.
 
 Problem: the shared HTTP clients preserve HTTPX/Requests exceptions, which do not
@@ -175,8 +175,8 @@ Exception names, text and an arbitrary application
 wrapper around an HTTP error cannot grant retry. Alternatives rejected: treating all
 HTTP exceptions as transient conflates caller errors with interrupted requests;
 reusing provider-specific retry heuristics changes tool recovery authority. Verify
-`test_tool_http_exception_recovery.py`, real loopback disconnect/timeout recovery in
-`test_tool_http_recovery_integration.py`, and installed native parallel continuation.
+`test_tool_http_exception_recovery`, real loopback disconnect/timeout recovery in
+`test_tool_http_recovery_integration`, and installed native parallel continuation.
 
 Problem: a typed HTTP 429/503 response from a repeatable tool previously directed
 runtime repair and discarded the server's wait hint. Decision: the same common
@@ -204,7 +204,7 @@ normal gateway and authorization checks. Independent authorized work can continu
 Alternatives rejected: retrying every 4xx/5xx conflates caller and service faults;
 replaying from status alone can duplicate writes; a new HTTP retry loop would
 split cancellation, budget and settlement ownership. Verify
-`test_tool_http_status_recovery.py`, real loopback HTTP recovery, and installed
+`test_tool_http_status_recovery`, real loopback HTTP recovery, and installed
 native parallel recovery with a genuine failing HTTP read, preserved siblings and
 a subsequent provider round. These tests assert one failed request and one error
 settlement, without automatic replay inside error projection.
@@ -218,12 +218,12 @@ Problem: the actual fetch pipeline discarded HTTP wait hints, retried failed
 HTTP responses through binary-asset staging, and finalized empty failure text
 as a successful tool result. Decision: `tofu-search` diagnostics carry the
 integer response status and an optional bounded raw `Retry-After`; the host's
-`search/_core.py` retains these facts and skips asset staging after a reported
+`search/_core` retains these facts and skips asset staging after a reported
 HTTP failure. Existing successful browser recovery and genuine binary extraction
 fallback keep their owners. The package clears fetch-owned diagnostics between
 calls; no response body, credential or exception graph is retained in them.
 
-`search/_presentation.py` projects fetch failures for ordinary, batch, streaming
+`search/_presentation` projects fetch failures for ordinary, batch, streaming
 and paper adapters. Task-bound HTTP failures reuse the common effect-policy
 projection; taskless consumers retain response facts without inventing replay
 authority. All-failed batches carry canonical execution failure; a mixed completed
@@ -232,7 +232,7 @@ remains a semantic result. Failure results are not admitted to the reusable cach
 so a later invocation can observe recovery. Alternatives rejected: inferring
 binary content from every empty result causes duplicate requests; parsing HTTP
 status from prose invents facts; changing display badges cannot settle failure.
-Verify `test_fetch_http_failure_evidence.py`, the search package's request-budget
+Verify `test_fetch_http_failure_evidence`, the search package's request-budget
 tests, fetch/paper adapters, and installed native parallel recovery with the real
 fetch handler. A local 503 with a 3,600-second wait hint makes one HTTP request
 instead of two within a normal fetch invocation. Existing transport retries
@@ -247,8 +247,8 @@ barrier.
 
 Alternatives rejected: classifying every exception as no effect invites repeated writes; a second Python
 journal would split storage authority; inferring acknowledgement from a shared cursor confuses sibling events;
-recording intent after entry leaves the crash window unobservable. Evidence: `test_tool_effect_recovery.py`,
-real SQLite/TofuDB `test_tool_effect_barrier.py`, and the Chromium effect-recovery surface test.
+recording intent after entry leaves the crash window unobservable. Evidence: `test_tool_effect_recovery`,
+real SQLite/TofuDB `test_tool_effect_barrier`, and the Chromium effect-recovery surface test.
 
 ## Tracked local file publication
 
@@ -272,9 +272,11 @@ occurrence is admissible. Its producing task, conversation, change ID, root, pat
 match the file authority.
 
 A matching committed undo receipt proves **historical file publication**, even if a later user edit, undo or
-root replacement changed current content. With only a prepared intent, the existing root/inode/content
-classifier decides whether publication is proved or an unchanged original plus intact stage proves it has not
-happened. Missing, malformed, ambiguous, conflicting or busy evidence remains unknown. A query tries the
+root replacement changed current content. The native managed Turn endpoint can report this retained receipt
+and the archived intent for a creation that the kernel refused to publish. It reports an unresolved prepared
+intent without either receipt as unknown. The historical prepared-only classifier could use a matching root,
+inode and content or a verified unchanged original and intact stage. Missing, malformed, ambiguous,
+conflicting or busy evidence remains unknown. A query tries the
 inspected file's journal lock without waiting: held means that file's writer is live (`unknown`/`writer_active`;
 writers of other files never make it busy); free, it holds the lock while reading, so the evidence cannot change
 under it. Queries never execute recovery, acknowledge an intent, repeat an append, or modify user files. No
@@ -289,8 +291,8 @@ stall; releasing the file lock between intent and replacement lets recovery trea
 operation ID from arguments or provider call IDs can join unrelated writes. The generated query client is
 consumed by the mounted tool notice and the read-only `inspect_tool_effect` tool. The admission rule below
 covers new local writes after inspection; automatic replay and native in-flight continuation remain separate
-work. Validate with `test_file_effect_reconciliation.py`, `test_file_effect_inspection.py` (SQLite and native
-TofuDB), and owner-fenced HTTP `test_tool_effect_inspection.py`.
+work. Validate with `test_file_effect_reconciliation`, `test_file_effect_inspection` (SQLite and native
+TofuDB), and owner-fenced HTTP `test_tool_effect_inspection`.
 
 Cost of the added reference barrier (36 actual file writes per disposable store, 32 warm samples): p95 2.00 ms
 SQLite / 1.87 ms native TofuDB. The matching owner-scoped outcome query was 1.50 / 1.08 ms p95, with 1–36 undo
@@ -322,9 +324,9 @@ acceptance; the user checks again. No timer, polling loop or durable browser sta
 
 `inspect_tool_effect` is eagerly callable for durable conversation tasks and absent from storage-free
 assembly. It accepts the exact operation ID and an optional producing Turn (defaulting to the current task's
-Turn); conversation and user come only from task context. It is uncached and uses the same query
-service as HTTP. Its one write is the acknowledgement below, which a repeat leaves unchanged, so its
-declaration is idempotent. Captured write errors and unknown-effect exceptions carry a callable instruction with the
+Turn); conversation and user come only from task context. The native managed resident uses the same
+private journal outcomes as HTTP and verifies the original Attempt's workspace. This native tool is
+read-only. Dispatch acknowledgement below belongs to the historical broader tool. Captured write errors and unknown-effect exceptions carry a callable instruction with the
 producing IDs. A failed inspection is a tool error; a successful query returning `unknown` is an honest
 observation. String patterns declared by tool contracts are enforced at the common argument validator with
 JSON Schema search semantics, rather than copied into this tool.
@@ -332,8 +334,8 @@ JSON Schema search semantics, rather than copied into this tool.
 Alternatives rejected: deriving IDs from a displaying card queries the wrong occurrence; a global outcome
 cache can outlive evidence or owners; local Turn patches turn read observations into a second acceptance
 authority; automatic replay after a read discards the original approval and operation identity. Verify
-registry/schema/handler contracts, `test_file_effect_agent_read.py` (SQLite/native), browser
-inspection/disposal tests, and the built application `test_visual_file_effect_application.py` against real
+registry/schema/handler contracts, `test_file_effect_agent_read` (SQLite/native), browser
+inspection/disposal tests, and the built application `test_visual_file_effect_application` against real
 storage and HTTP.
 
 Problem: a project Worker whose earlier tool occurrence of any tool stayed an open dispatch-ledger intent was
@@ -345,7 +347,7 @@ reason `acknowledged`; conversation evidence still answers every other operation
 effect first; acknowledgement asserts nothing about it. Alternatives rejected: inferring the outcome of
 arbitrary tools from their arguments; letting a Coordinator or another conversation acknowledge for the
 Worker. The fence and settlement rules live in [PROJECT_COORDINATION.md](../PROJECT_COORDINATION.md)
-("An unconfirmed effect never wedges a Worker"); verify `test_project_dispatch_effect_fence.py`.
+("An unconfirmed effect never wedges a Worker"); verify `test_project_dispatch_effect_fence`.
 
 The inspection reference adds 180 compact JSON bytes for representative IDs (194 bytes including its field in
 an existing effect); the provider-facing read-tool schema is 777 bytes. ID lengths affect the reference size.
@@ -359,7 +361,7 @@ Surface block.
 Problem: retirement left a dispatched file call without model-visible feedback; Continue/checkpoint retention
 then dropped the occurrence and its inspection ID. Decision: `turn.recover` records a canonical non-retryable
 `tool_effect_unknown` observation inside its existing retirement transaction, before deriving resume options.
-SQL calls `lib/tools/effect_interruption.py`; native storage implements the same boundary in
+SQL calls `packages/tofu-core-rs/src/tools_catalog/`; native storage implements the same boundary in
 `turn_effect_interruption.rs`. Selected-authority tests compare the persisted receipt and subsequent ordinary
 Continue behavior.
 
@@ -386,16 +388,31 @@ not the two-hour demo.
 
 The same declarations decide whether a Turn whose execution process died needs review before it resumes.
 Durable worker recovery classifies every occurrence whose committed `entered`/`unknown` intent has no result
-(`lib/tools/restart_effect_class.py`) and names only those of class `unknown` (`unknownEffects` in the Turn
+(`packages/tofu-core-rs/src/tools_catalog/`) and names only those of class `unknown` (`unknownEffects` in the Turn
 settlement error); read-only, idempotent and verifiable occurrences (a `run_command` that only reads, or one
 confined to the Worker's isolated worktree without network effect), and calls with no committed intent,
 leave the Turn resumable by itself ([Run continuity](../RUN_CONTINUITY.md), "A restart-cut call is
 classified by its declared effect"; [Turn settlement](TURN_SETTLEMENT.md), worker recovery paragraph).
 
+Adoption settles the attributed effect instead of only reporting it. A successor Attempt resumed past the
+killed call no longer re-executes it, so without a settlement the successor's own task log would fold that
+call as traceless, and a later restart of the successor would read the killed effect as one that never
+existed. Decision: the resident engine (`execute_job`, the adoption branch both `tofu-engine` and
+`tofu-server` run) and the process-recovery harness call one owner,
+`recovery::settle_interrupted_effects`, before the successor's first model round. It commits one `tool_effect`
+row at `state: unknown` (`recovery: reconcile`, `isError: true`, `roundNum` = the source round the restart cut)
+carrying the named cause, the operation ID and the committed `tool_start` arguments, and appends the
+call's announcement plus the non-retryable `verify_effect_before_retry` receipt to the resumed transcript, so
+the next model round is told the outcome is unknown rather than losing the question. A refused write refuses
+the adoption (`uncertain_tool_effect`) rather than continuing with a receipt it did not durably record.
+`tofu-core-rs` real-TofuDB tests (`packages/tofu-core-rs/tests/support/engine_recovery.rs`) SIGKILL a child
+inside a mutating call, adopt in a fresh child, and read the durable row, the folded summary and the
+successor's provider request back.
+
 ## New-write admission after an unresolved file operation
 
 Problem: a model can ignore recovery advice or plan a repeated append in the same round as its inspection.
-Decision: the common decision and handler-entry owners call `executor/_file_recovery.py`. For a new
+Decision: the common decision and handler-entry owners call `executor/_file_recovery`. For a new
 `write_file`, match the resolved target against retained tracked local occurrences in this task and its
 checkpoint. Scope matching identifies a dependency, never an operation identity. Other targets and reads stay
 independent. Captured handler errors with publication references are included even when the handler returned.
@@ -419,9 +436,9 @@ Alternatives rejected: checking only the prompt leaves a bypass; accepting a sam
 preplanned append proceed; blanket task suspension blocks independent work; inventing success or equating
 equal arguments with an operation breaks causality. This covers normal tracked local `write_file` targets, not
 shell/remote/provider mutation, native pending invocation settlement or general exactly-once execution. Verify
-unit/actual native gateway cases in `tests/tasks_pkg/test_file_recovery_admission.py`, real selected-store
-tests in `tests/turn_lifecycle/test_file_recovery_admission.py`, and actual application approval in
-`test_visual_file_recovery_approval.py`.
+unit/actual native gateway cases in the owning crate's test suite, real selected-store
+tests in the owning crate's test suite, and actual application approval in
+`test_visual_file_recovery_approval`.
 
 ## Registered child file receipts
 
@@ -429,7 +446,7 @@ Problem: Flow, Goal and Swarm children already have immutable registered birth
 identities, but process-scoped tool evidence disappeared on executor exit. A
 parent Turn cannot identify or prove those child publications.
 
-Decision: `tasks_pkg/invocation_effects.py` uses the existing registered `task_results` record and guarded `task_results.checkpoint` CAS. The common tool boundary commits each non-read-only occurrence before entry and commits the prepared file reference before publication. `scope=invocation` and `invocationInspection` identify the actual child, conversation, operation and owner scope. The recorded birth identity, active owned conversation, exact producer coordinates and checkpoint version authorize the update. Parallel tool receipts serialize only within their child; conflicting external versions refuse without rebasing a frozen candidate. Lost acknowledgements may replay only that same checkpoint, never a file handler. Explicit cancellation still prevents entry. Descendants inherit their parent's explicit invocation storage policy; the transient runtime carrier flag cannot downgrade a registered lineage to process-only evidence. Every generation retains its own registered producer.
+Decision: `tasks_pkg/invocation_effects` uses the existing registered `task_results` record and guarded `task_results.checkpoint` CAS. The common tool boundary commits each non-read-only occurrence before entry and commits the prepared file reference before publication. `scope=invocation` and `invocationInspection` identify the actual child, conversation, operation and owner scope. The recorded birth identity, active owned conversation, exact producer coordinates and checkpoint version authorize the update. Parallel tool receipts serialize only within their child; conflicting external versions refuse without rebasing a frozen candidate. Lost acknowledgements may replay only that same checkpoint, never a file handler. Explicit cancellation still prevents entry. Descendants inherit their parent's explicit invocation storage policy; the transient runtime carrier flag cannot downgrade a registered lineage to process-only evidence. Every generation retains its own registered producer.
 
 The record's `tool_rounds` field retains compact producer/reference rows, without
 arguments, file bodies or duplicated model context. It remains with registered
@@ -452,7 +469,7 @@ replay loop duplicates existing authority. These receipts do not restore a nativ
 in-flight model frontier, settle fees, or authorize an unmatched Flow invocation
 to rerun. Those remain separate recovery requirements.
 
-Verification: `test_child_file_effects.py` exercises real SQLite/TofuDB publication,
+Verification: `test_child_file_effects` exercises real SQLite/TofuDB publication,
 restart, lost intent/reference/undo ACKs, parallel tools, cancellation, owner
 isolation, observed-read admission and SIGKILL after replacement. It verifies an
 active writer reports unknown and the reopened store proves historical publication
@@ -476,7 +493,7 @@ cumulative record; the earlier 2048-receipt measurements were 43.96 / 72.44 ms.
 This is storage overhead, not model latency or task-success evidence. Cumulative
 checkpoint serialization remains linear in retained receipt count; this change
 does not claim constant-cost long-task storage. The file-effect recovery contract
-and `test_child_file_effects.py` specify fault, ownership and restart semantics.
+and `test_child_file_effects` specify fault, ownership and restart semantics.
 
 ## Flow agent identity
 
@@ -485,7 +502,7 @@ Decision: registered conversation children bind their exact selected-store birth
 `invocation_id` and a fresh admission nonce to `execution_effect_started` before
 model/tool dispatch. The ordinary journal captures the normalized full result,
 original accounting, a cumulative `execution_account` snapshot and Goal worker context. Before publishing completion,
-`invocation_recovery.py` commits one immutable `flow_invocation_completion` in the
+`invocation_recovery` commits one immutable `flow_invocation_completion` in the
 existing child task-result record through the guarded checkpoint CAS. Lost ACKs
 retry the frozen candidate; conflicting completions and later tool effects refuse.
 
@@ -502,8 +519,8 @@ Alternative rejected: UI previews, successful tool returns or inferred node IDs
 do not prove a complete leaf result. A separate recovery store would split child
 ownership and deletion. Resetting consumed authorization or renewing the deadline on recovery is rejected. One extra full result follows the task-result lifecycle. This adds one lookup and one guarded CAS per
 completed registered leaf, and duplicate result bytes alongside the Flow event.
-`test_flow_invocation_completion.py` verifies SIGKILL/reopen, ACK loss, ownership,
-context and accounting; `test_flow_invocation_binding.py` covers admission.
+`test_flow_invocation_completion` verifies SIGKILL/reopen, ACK loss, ownership,
+context and accounting; `test_flow_invocation_binding` covers admission.
 For 32/256 KiB output fixtures, the extra receipt occupied 68,974/527,727 bytes;
 native single-CAS samples were 22.53/156.25 ms, with 32 warm full-recovery reads
 median 5.67/22.32 ms (SQLite 2.56/3.24 ms). Both appended once after SIGKILL.
@@ -590,11 +607,11 @@ Alternative rejected: clearing the inflight marker or issuing another model
 reservation would invent settlement and could replay paid work. Adding a Python
 journal or a second post-tool state machine would split the existing authority.
 
-Verification: `test_native_fee_checkpoint_installed.py` uses an actual priced
+Verification: `test_native_fee_checkpoint_installed` uses an actual priced
 native process, interrupts after a fixture tool publishes, and restores the paid
 prefix before querying its supplied domain port, observing progress and issuing
 the next HTTP request. It rejects missing or altered fee/account evidence.
-`test_native_pending_policy.py` SIGKILLs a Python writer using the real selected
+`test_native_pending_policy` SIGKILLs a Python writer using the real selected
 C ABI and verifies exact domain-metadata recovery with one fixture publication.
 These fixture domain callbacks do not implement the production file gateway.
 Unit tests cover ACK loss, ownership, mutation, cancellation and callback order.
@@ -651,10 +668,10 @@ Python journal splits ownership. No new store, worker or history cache is added.
 Only the current prepared row references, UUIDs and domain metadata are retained,
 within the gateway pending-byte bound, and gateway close releases the carrier.
 
-Verification: `test_native_file_recovery.py` exercises the real gateway, file
+Verification: `test_native_file_recovery` exercises the real gateway, file
 handler and inspection owner over SQLite and native storage, including identical
 arguments, foreign/missing proof and an uncommitted write followed by a user edit.
-`test_native_file_root_recovery.py` SIGKILLs a real ROOT after publication using
+`test_native_file_root_recovery` SIGKILLs a real ROOT after publication using
 selected C ABI storage, reopens under dead-writer proof, and verifies one append,
 paid-prefix restoration, spent quota, continued HTTP, wallet settlement and later
 user edits. These use a controlled provider and the same executor identity.
@@ -680,5 +697,5 @@ and no store/cache/worker is added. Rewriting producers loses evidence; arbitrar
 older Turn rows bypass lineage; discarding original debt can refund paid work.
 
 Verify actual v4 Continue, repeated SIGKILL and wallet recovery in
-`test_native_file_root_recovery.py`, plus native live-writer/passive replay and
+`test_native_file_root_recovery`, plus native live-writer/passive replay and
 transaction faults. Controlled providers do not qualify task speed or deployment.

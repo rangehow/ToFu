@@ -1,7 +1,7 @@
-//! `operations_pkg/_worker_dispatch.py::_turn_attempt_dispatch_worker` with
+//! `operations_pkg/_worker_dispatch::_turn_attempt_dispatch_worker` with
 //! private ports of `_worker_jobs._worker_job_enqueue{,_owned}`,
 //! `_job_row`/`_job_document` (shared owner: worker_jobs) and
-//! `lib/identity.py::PrincipalContext` (shared owner: identity).
+//! `packages/tofu-front-rs/host/src/auth.rs` (shared owner: identity).
 
 use std::collections::BTreeSet;
 
@@ -17,15 +17,13 @@ use crate::params;
 use crate::payload::{integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-const JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
-const JOB_KIND: &str = "conversation-attempt";
 const MAX_CLOCK_MS: i64 = 9_223_372_036_854_775_000;
 const MAX_JOB_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
 const RESERVED_TASK_KINDS: &[&str] = &["automation-clock", "automation-run", "automation-event"];
 const WORKER_JOB_COLUMNS: &str = "task_id, user_id, tenant_id, task_kind, payload_json, idempotency_key, request_digest, status, priority, available_at_ms, claim_owner, lease_deadline_ms, lease_authority_epoch, fencing_token, attempt_no, heartbeat_at_ms, cancel_sequence, wake_sequence, cancel_requested_at_ms, cancel_reason, replay_cursor, result_ref, error_json, created_at_ms, updated_at_ms, terminal_at_ms";
 
-// ── lib/identity.py::PrincipalContext ────────────────────────────────────
+// ── packages/tofu-front-rs/host/src/auth.rs ────────────────────────────────────
 
 struct Principal {
     kind: String,
@@ -123,16 +121,24 @@ impl Principal {
 
 /// `_dispatch_principal`.
 fn dispatch_principal(payload: &Payload, owner: i64) -> OpResult<Principal> {
-    let Some(Value::Object(raw)) = payload.get("principal") else {
+    let Some(raw) = payload.get("principal") else {
         return fail("database_protocol_error", "Conversation worker dispatch requires an explicit principal");
     };
-    let Some(principal) = Principal::from_payload(raw) else {
+    parse_dispatch_principal(raw, owner)
+}
+
+pub(super) fn validate_dispatch_principal(raw: &Value, owner: i64) -> OpResult<()> {
+    parse_dispatch_principal(raw, owner).map(|_| ())
+}
+
+fn parse_dispatch_principal(raw: &Value, owner: i64) -> OpResult<Principal> {
+    let Some(principal) = raw.as_object().and_then(Principal::from_payload) else {
         return fail("database_protocol_error", "Conversation worker dispatch principal is invalid");
     };
     let Some(principal_owner) = principal.owner_user_id else {
         return fail("database_protocol_error", "Conversation worker dispatch principal is invalid");
     };
-    if !py_eq(&Value::Object(raw.clone()), &principal.to_payload()) {
+    if !py_eq(raw, &principal.to_payload()) {
         return fail("database_protocol_error", "Conversation worker dispatch principal is not canonical");
     }
     if principal_owner != owner {
@@ -141,7 +147,7 @@ fn dispatch_principal(payload: &Payload, owner: i64) -> OpResult<Principal> {
     Ok(principal)
 }
 
-// ── _worker_jobs.py (private copies) ─────────────────────────────────────
+// ── _worker_jobs (private copies) ─────────────────────────────────────
 
 fn column_str(value: &SqlValue) -> String {
     match value {
@@ -168,43 +174,11 @@ fn column_text(value: &SqlValue) -> String {
     }
 }
 
-fn load_or_empty(value: &SqlValue) -> OpResult<Value> {
-    let loaded = load(value)?;
-    Ok(if truthy(&loaded) { loaded } else { Value::Object(Obj::new()) })
-}
-
 fn col_str(row: &Row, column: &str) -> OpResult<String> {
     Ok(column_str(row.require(column)?))
 }
 
-fn job_document(row: &Row) -> OpResult<Value> {
-    Ok(json!({
-        "taskId": col_str(row, "task_id")?,
-        "userId": row.int("user_id")?,
-        "tenantId": column_text(row.require("tenant_id")?),
-        "taskKind": col_str(row, "task_kind")?,
-        "payload": load_or_empty(row.require("payload_json")?)?,
-        "idempotencyKey": col_str(row, "idempotency_key")?,
-        "status": col_str(row, "status")?,
-        "priority": row.int("priority")?,
-        "availableAtMs": row.int("available_at_ms")?,
-        "claimOwner": column_text(row.require("claim_owner")?),
-        "leaseDeadlineMs": row.int("lease_deadline_ms")?,
-        "fencingToken": row.int("fencing_token")?,
-        "attempt": row.int("attempt_no")?,
-        "heartbeatAtMs": row.int("heartbeat_at_ms")?,
-        "cancelSequence": row.int("cancel_sequence")?,
-        "wakeSequence": row.int("wake_sequence")?,
-        "cancelRequestedAtMs": row.int("cancel_requested_at_ms")?,
-        "cancelReason": column_text(row.require("cancel_reason")?),
-        "replayCursor": row.int("replay_cursor")?,
-        "resultRef": column_text(row.require("result_ref")?),
-        "error": load_or_empty(row.require("error_json")?)?,
-        "createdAtMs": row.int("created_at_ms")?,
-        "updatedAtMs": row.int("updated_at_ms")?,
-        "terminalAtMs": row.int("terminal_at_ms")?,
-    }))
-}
+use crate::ops::worker_jobs::job_document;
 
 fn job_row(session: &Session<'_>, task_id: &str) -> OpResult<Option<Row>> {
     session.fetch_one(
@@ -288,13 +262,46 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     Ok(json!({"created": true, "job": job_document(&created)?}))
 }
 
-// ── _worker_dispatch.py ──────────────────────────────────────────────────
+// ── _worker_dispatch ──────────────────────────────────────────────────
 
 /// `_turn_attempt_dispatch_worker`.
 pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
-    let now = integer(payload, "now_ms", None, Some(0), Some(MAX_CLOCK_MS))?;
+    let project_assignment =
+        payload.get("project_assignment").map(|_| required_text(payload, "project_assignment", 128)).transpose()?;
+    let project_scope_change_id = payload
+        .get("project_scope_change_id")
+        .map(|_| required_text(payload, "project_scope_change_id", 128))
+        .transpose()?;
+    let automation_agent = payload
+        .get(tofu_contracts::automation_agent::QUEUE_FIELD)
+        .map(|value| {
+            serde_json::from_value(value.clone()).map_err(|_| {
+                crate::error::StorageError::new("database_protocol_error", "Invalid automation worker claim")
+            })
+        })
+        .transpose()?;
+    let cancel_staged_project_assignment = match payload.get("cancel_staged_project_assignment") {
+        None => false,
+        Some(Value::Bool(true)) if project_assignment.is_some() => true,
+        _ => return fail("database_protocol_error", "Invalid staged project cancellation witness"),
+    };
+    if usize::from(automation_agent.is_some())
+        + usize::from(project_assignment.is_some())
+        + usize::from(project_scope_change_id.is_some())
+        > 1
+    {
+        return fail("database_protocol_error", "Conversation dispatch requires one admission witness");
+    }
+    let now = if automation_agent.is_some() || project_assignment.is_some() || project_scope_change_id.is_some() {
+        if payload.contains_key("now_ms") {
+            return fail("database_protocol_error", "Fenced queue admission uses authority time");
+        }
+        now_ms()
+    } else {
+        integer(payload, "now_ms", None, Some(0), Some(MAX_CLOCK_MS))?
+    };
     let priority = integer(payload, "priority", Some(100), Some(0), Some(1000))?;
     let task_id = format!("conversation-attempt:{attempt_id}");
     session.lock_key("attempt_dispatch", &attempt_id);
@@ -313,8 +320,41 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
         return Ok(Value::Null);
     };
     let principal = dispatch_principal(payload, user_id)?;
+    let cancel_only = project_scope_change_id.is_some() || cancel_staged_project_assignment;
+    if let Some(assignment) = project_assignment {
+        if column_text(turn.get("current_attempt_id")) != attempt_id {
+            return fail("database_conflict", "Project Attempt is no longer current");
+        }
+        super::project_birth::check_queue_association(
+            session,
+            user_id,
+            &attempt,
+            &assignment,
+            principal.tenant_id.as_deref(),
+            cancel_staged_project_assignment,
+        )?;
+    }
+    if let Some(change_id) = &project_scope_change_id {
+        super::project_birth::check_scope_cancellation(
+            session,
+            user_id,
+            &attempt,
+            principal.tenant_id.as_deref(),
+            change_id,
+        )?;
+    }
+    let config = load(attempt.get("config_json"))?;
+    crate::ops::automations::agent::authorize_queue(
+        session,
+        user_id,
+        (&column_str(attempt.get("conversation_id")), &column_str(attempt.get("turn_id")), &attempt_id),
+        &config,
+        &principal.to_payload(),
+        automation_agent.as_ref(),
+    )?;
+    let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(&turn.text("actor"));
     let job_payload = json!({
-        "contract": JOB_CONTRACT,
+        "contract": job_contract,
         "conversationId": column_str(attempt.get("conversation_id")),
         "turnId": column_str(attempt.get("turn_id")),
         "attemptId": column_str(attempt.get("attempt_id")),
@@ -326,7 +366,7 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     enqueue.insert("task_id".into(), Value::String(task_id.clone()));
     enqueue.insert("user_id".into(), Value::from(user_id));
     enqueue.insert("tenant_id".into(), Value::String(principal.tenant_id.clone().unwrap_or_default()));
-    enqueue.insert("task_kind".into(), Value::String(JOB_KIND.into()));
+    enqueue.insert("task_kind".into(), Value::String(job_kind.into()));
     enqueue.insert("idempotency_key".into(), Value::String(task_id.clone()));
     enqueue.insert("payload".into(), job_payload);
     enqueue.insert("priority".into(), Value::from(priority));
@@ -334,6 +374,9 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     enqueue.insert("now_ms".into(), Value::from(now));
     let existing = column_text(attempt.get("task_id"));
     if !existing.is_empty() {
+        if cancel_only {
+            return fail("database_conflict", "Use the existing worker job for scope cancellation");
+        }
         if existing != task_id {
             return fail("database_conflict", "Conversation attempt is already bound to another executor");
         }
@@ -354,17 +397,34 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     let enqueued = worker_job_enqueue(session, &enqueue)?;
     let mut bind = Payload::new();
     bind.insert("attempt_id".into(), Value::String(attempt_id));
-    bind.insert("task_id".into(), Value::String(task_id));
+    bind.insert("task_id".into(), Value::String(task_id.clone()));
     bind.insert("user_id".into(), Value::from(user_id));
     let bound = super::write::turn_attempt_bind(session, &bind)?;
     let Value::Object(mut public_attempt) = bound else {
         return fail("database_conflict", "Conversation attempt disappeared during worker dispatch");
     };
     let events = public_attempt.shift_remove("_conversationSyncAttemptEvents").unwrap_or(json!([]));
+    let job = if cancel_only {
+        let reason =
+            if cancel_staged_project_assignment { "project_assignment_revoked" } else { "project_scope_change" };
+        let request = Payload::from_iter([
+            ("task_id".into(), json!(&task_id)),
+            ("user_id".into(), json!(user_id)),
+            ("now_ms".into(), json!(now)),
+            ("reason".into(), json!(reason)),
+        ]);
+        let receipt = crate::ops::worker_jobs::worker_job_request_cancel(session, &request)?;
+        if receipt["accepted"] != true || receipt["job"]["taskId"] != task_id {
+            return fail("database_conflict", "Cancellation-only job was not signaled");
+        }
+        receipt["job"].clone()
+    } else {
+        enqueued["job"].clone()
+    };
     Ok(json!({
         "created": truthy(&enqueued["created"]),
         "attempt": Value::Object(public_attempt),
-        "job": enqueued["job"].clone(),
+        "job": job,
         "_conversationSyncAttemptEvents": events,
     }))
 }

@@ -13,11 +13,19 @@
   "capabilityBindingPolicy": "A null binding is an internal issuance marker consumed by Turn acceptance, never a grant. A durable grant must name the original conversation, Turn and Attempt and retain the envelope principal. Older unbound capabilities are denied.",
   "capabilityGrants": {
     "external_runtime.local_cli.antigravity": "admin",
+    "external_runtime.local_cli.opencode": "admin",
+    "external_runtime.local_cli.codex": "admin",
+    "external_runtime.local_cli.claude": "admin",
+    "external_runtime.local_cli.command_code": "admin",
+    "external_runtime.local_cli.qwen": "admin",
+    "external_runtime.local_cli.kiro": "admin",
+    "external_runtime.local_cli.copilot": "admin",
+    "external_runtime.local_cli.gemini": "admin",
     "schedule_manage.run.provider_probe_daily": "agents:scheduler"
   },
   "legacyPolicy": "Only absent envelopes retain the existing explicit-owner user path; present malformed or nonhuman envelopes never fall back.",
   "publicPolicy": "Discard reserved identity and attendance fields, then stamp authenticated owner and tenant at command acceptance.",
-  "reservedConfigFields": ["_conversationExecutionIdentity", "_conversationExecutionAdmission", "_projectDispatchAdmission", "_turnPrincipalTenantId", "_turnPrincipalKind", "_turnPrincipalSubjectId", "_turnPrincipalScopes", "_turnOwnerUserId", "_turnId", "_attemptId", "_principalContext", "_userId", "_attended", "_unattended", "_principal", "_conversationWorkspace", "canonicalProjectPath", "canonicalProjectPaths", "workspaceRuntimeRoots", "_turnReviewSource", "_manualDetectAdmission"],
+  "reservedConfigFields": ["_conversationExecutionIdentity", "_conversationExecutionAdmission", "_projectDispatchAdmission", "_turnPrincipalTenantId", "_turnPrincipalKind", "_turnPrincipalSubjectId", "_turnPrincipalScopes", "_turnOwnerUserId", "_turnId", "_attemptId", "_principalContext", "_userId", "_attended", "_unattended", "_principal", "_conversationWorkspace", "canonicalProjectPath", "canonicalProjectPaths", "workspaceRuntimeRoots", "_turnReviewSource", "_manualDetectAdmission", "_antigravityAccountId", "_workingFactsScope", "_coordinatorReportScope"],
   "nonhumanPolicy": "Deny before model context or registry creation until trusted grant, scope, revocation and cost admission exists.",
   "reviewSource": {
     "configKey": "_turnReviewSource",

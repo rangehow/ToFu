@@ -40,28 +40,16 @@
    staggered by its --i index. animation-fill-mode:both prevents a pre-flash. */
 .paper-rec-card[data-status="grounded"]{animation:paperRecIn .34s cubic-bezier(.2,.9,.3,1.1) both;animation-delay:calc(var(--i,0) * 55ms)}
 @keyframes paperRecIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
-/* Skeleton placeholder — same box as a real card so the swap causes zero CLS. */
+/* Skeleton placeholder — reuses single-source .ui-skeleton shimmer from 30-ui-kit.css. */
 .paper-rec-skeleton{cursor:default;pointer-events:none;border-style:dashed}
 .paper-rec-skeleton:hover{border-color:var(--border);transform:none;box-shadow:none}
-.paper-rec-sk-num{background:var(--bg-hover)}
-.paper-rec-sk-line{height:11px;border-radius:6px;background:linear-gradient(90deg,var(--bg-hover) 25%,var(--border) 37%,var(--bg-hover) 63%);background-size:200% 100%;animation:paperRecShimmer 1.3s ease-in-out infinite}
+.paper-rec-sk-num{border-radius:var(--radius-xs)}
 .paper-rec-sk-title{width:70%;height:13px}
-.paper-rec-sk-why{width:88%}
-.paper-rec-sk-meta{width:40%;margin-top:var(--space-1)}
-@keyframes paperRecShimmer{to{background-position:-200% 0}}
-/* First-open chat skeleton (epic ②) — placeholder bubbles shown INSTANTLY when
-   opening a not-yet-loaded conversation, swapped out zero-CLS when the real
-   messages arrive. Reuses the paperRecShimmer keyframe. The `.message` /
-   `.message-content` structure is inherited from the real bubble styles so the
-   swap causes no layout jump. */
-.chat-skeleton{pointer-events:none}
-.chat-sk-avatar{width:100%;height:100%;border-radius:50%;background:linear-gradient(90deg,var(--bg-hover) 25%,var(--border) 37%,var(--bg-hover) 63%);background-size:200% 100%;animation:paperRecShimmer 1.3s ease-in-out infinite}
-.chat-sk-line{height:12px;margin:var(--space-2) 0;border-radius:6px;background:linear-gradient(90deg,var(--bg-hover) 25%,var(--border) 37%,var(--bg-hover) 63%);background-size:200% 100%;animation:paperRecShimmer 1.3s ease-in-out infinite}
-@media (prefers-reduced-motion:reduce){.chat-sk-avatar,.chat-sk-line{animation:none}}
+.paper-rec-sk-why{width:88%;height:11px}
+.paper-rec-sk-meta{width:40%;height:11px;margin-top:var(--space-1)}
 /* Respect reduced-motion: no shimmer, no stagger, no slide — reveal instantly. */
 @media (prefers-reduced-motion:reduce){
   .paper-rec-card[data-status="grounded"]{animation:none}
-  .paper-rec-sk-line{animation:none}
   .paper-rec-spin{animation-duration:1.6s}
   .paper-read-time-fill{transition:none}
   .report-section-chip.running .report-section-chip-dot{animation:none}

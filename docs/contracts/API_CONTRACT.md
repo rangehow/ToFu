@@ -9,6 +9,151 @@
 
 ## 0. API v4 release boundary
 
+The read-only licensing status, check, device list, export ledger, certificate,
+workflows, and export-gate operations under `/api/v4/licensing` require the
+`capabilities` scope; activation and device mutations (`POST`/`DELETE` on
+`activate` and `devices`) and the issuer operations under
+`/api/v4/licensing/admin` require the `admin` scope before entering the Rust
+licensing handlers. The OpenAPI operation records in `contracts/api_v1.yaml`
+supply this policy to the front host. Hosts with pinned verification keys deny
+issuer operations even for admins. The export gate derives the feature from the
+kind and rejects a conflicting feature.
+
+Issuer responses use `Cache-Control: private, no-store`. An issuer requires
+private auth mode and an authenticated administrator with a valid owner.
+Open or multi-user hosts, synthetic open identities and process agents are
+denied before ledger access (403 `license_private_issuer_required`). A
+verification-only host returns 403 `license_issuer_disabled`. The overview
+includes `as_of` (Unix seconds), `preflight` (mode, signing identity,
+expected verification, merchant and SKU configuration) and `afdian_configured`
+(local checks only, with no credentials). A signing identity mismatch or
+untrusted public key blocks minting (409 `issuer_key_mismatch`).
+
+The `verification` value on licensing status and activation responses is
+`unrestricted`, `invalid`, or a source prefix (`embedded/` or `runtime/`)
+and a lowercase SHA-256 hex digest over the distinct decoded 32-byte
+public keys in bytewise sorted order. The merchant compares this value with
+`preflight.expected_verification` locally. A match identifies the configured
+set, without providing remote attestation or changing any access decision.
+
+`POST /api/v4/licensing/admin/mint` requires a positive finite
+term for paid orders. An optional `renew_license_id` selects the latest paid,
+unrevoked license of the same tenant, tier and seat count. A new order
+extends from the later of its predecessor's expiry and server time. The new
+record links to its predecessor via `renewed_from`. Duplicate order references
+return 409 even after a refund. Afdian orders accept only the order number
+and optional predecessor. The server sets 365 days with zero grace.
+
+`POST /api/v4/licensing/admin/fulfillment` accepts a `license_id` and an
+action of `delivered` or `refunded`. These are operator confirmations with
+idempotent server timestamps `delivered_at` and `refunded_at`. A settled
+full refund permanently revokes that license. Handle later renewals first.
+No operation sends the token or moves money. The response includes the
+updated issuer ledger. At expiry the local license enters any applicable
+grace interval, then falls back to Community at its end. Both cutoffs are
+exclusive.
+
+`GET /api/v4/licensing/workflows` is the merchant's private, no-store catalog
+(requiring `capabilities` at the route gate, matching `GET /api/v4/licensing/status`).
+It accepts no client-supplied identity, payment proof, key or time. The
+handler verifies the authenticated owner, tenant and account against an
+operator binding, paid order, active issuer signature and revocations.
+A renewal can inherit the previous binding within the same tenant after
+ledger sync. An explicit binding takes precedence. Revocation and refunds
+stop inheritance. Online access ends at expiry even during offline grace.
+Open mode and process agents are denied. Unauthenticated requests return 401,
+ineligible accounts 403, disabled installations 404 and an unreadable
+configured catalog or revocation list 503. The only response data is a
+revision and workflow titles and prompts.
+
+The native historical trading replay reads are
+`GET /api/v4/trading/replays/{run_id}` and
+`GET /api/v4/trading/replays/{run_id}/days/{date}`.
+The generated route policy requires `tasks`. The handler checks the
+`agents:trading` capability and the authenticated owner before querying the
+selected storage authority. It returns the retained status or the accepted
+day receipt through the standard v4 envelope.
+
+GET `/api/v4/trading/replays/{run_id}/performance` reads the accepted days
+of one completed or cancelled owner-scoped replay. It returns a date-ordered
+equity and cash curve, cumulative fees and trade counts, return from the first
+accepted equity when positive, and maximum observed drawdown. A running run
+returns `409 trading_replay_report_pending`. An empty cancelled run has an
+empty curve, null equity and drawdown, and zero cumulative totals. Storage
+projects each owned run day to its equity and settlement totals. The route
+checks the terminal frontier and expected receipt count before reporting.
+
+The risk projection uses the retained backtest’s 252-observation convention
+and a 2.5% annual CNY reference for Sharpe and Sortino. It reports annualized
+return and volatility, Sharpe, Sortino, Calmar, the factor of positive to
+negative returns, and the share of closed positions that sold above their
+entry price. Absent or
+unrepresentable equity metrics stay null. An observed series with no losses
+has a null profit factor.
+
+
+
+GET `/api/v4/trading/replays/{run_id}/benchmark` compares the accepted
+equity curve with one retained index (default CSI 300). The comparison uses
+only common observation dates and normalizes the index to replay equity on
+the first common date. The latest retained close wins for each index date.
+Fewer than two common dates leave returns and alpha null. The route applies
+the same terminal receipt and owner checks as the performance report.
+
+DELETE `/api/v4/trading/holdings/all` starts a clear with a confirmed
+selection of holding IDs and versions. A bodyless retry with the same
+`Idempotency-Key` resumes the stored selection. Each accepted sale and
+holding removal commit together. Changed or missing holdings are reported
+individually and the final receipt remains readable through the same command.
+
+GET `/api/v4/trading/replay-jobs` lists the authenticated owner’s active
+jobs from compact storage metadata in descending creation order. A suspended
+job appears as queued. The individual job route owns cancellation state. Inspecting a
+cancelled job also reports whether its retained replay can be opened. The
+cancellation reply remains available independently of that report lookup.
+When submitting a replay, an explicit null market source means the same
+thing as omitting that field. The other source must supply an array.
+
+GET `/api/v4/trading/search` and `/api/v4/trading/sim/search` read the same
+public listed-security and open-end fund catalogues through the authenticated
+owner's network settings. The Rust server uses the generated API types for
+these responses. Each result carries its market and code. Matching listed and fund codes keep
+their separate market identities. A partial response lists unavailable
+catalogues, and complete catalogue failure returns 503. Blank queries
+return an empty response. Search does not write to the book or archive.
+
+GET `/api/v4/trading/market/history` reads published provider history for
+a six-digit code, an explicit market and inclusive dates. The same code can
+name different instruments on an exchange and in the open-end fund catalogue.
+The response identifies the provider and the price basis. Shanghai and
+Shenzhen use historical unadjusted daily open and close. Open-end
+funds return published NAV and a null opening price. Verified observations
+are date ordered. The route reports an incomplete or malformed source page
+as 502 and a provider connection failure as 503.
+
+The historical simulator exposes GET reads for `/api/v4/trading/sim/sessions`,
+`/api/v4/trading/sim/session/{session_id}` and
+`/api/v4/trading/sim/journal/{session_id}`. These reads use the same
+owner, tenant, `tasks` and `agents:trading` checks.
+The list and journal default to 20 and 100 rows respectively and use the
+trading storage page size as the request limit. Filtering the journal by
+`type` returns matching entries in ascending simulated date and numeric ID
+order. Unfiltered entries are newest first. A missing session returns 404.
+The storage authorities omit reports and decision text from index pages.
+The route verifies and reads the chosen rows by canonical key.
+
+GET `/api/v4/trading/sim/coverage` reports retained prices, indices,
+macro observations and dated intelligence. Supply comma-separated symbols
+and inclusive start and end dates. The response gives count and date
+bounds for each requested symbol. Missing dates stay null. Counts for
+the shared archive are derived from date and group fields. Intelligence
+content and provenance URLs stay out of the coverage response.
+
+GET `/api/v4/trading/sim/strategies` lists saved definitions and summarizes
+recorded returns for the same owner. Unknown observations stay null and
+do not enter the measured sample count. A strategy retains its five most
+recent observations in descending timestamp and row ID order.
+
 `TurnProjection.usageComplete` is optional. Explicit `false` means reported
 usage is a paid lower bound and an earlier request remains unreceipted; absence
 does not certify completeness. Continue, checkpoint resume and guidance restore
@@ -33,22 +178,19 @@ cancels an unused successful body without waiting on its peer. Raw Response mode
 transfers body ownership at headers; its caller must own body-read cancellation
 and deadlines (as the conversation catalog loader does).
 This boundary never eagerly reads an SSE or download stream. Verify with
-`tests/api/test_api_v4_response_json.py` and the catalog browser journey.
+the owning crate's test suite and the catalog browser journey.
 
-The browser transport and public Python/TypeScript SDKs project a recognized
+The browser transport and public TypeScript SDK project a recognized
 successful v4 `{data, meta}` envelope back to the historical caller shape.
 For object `data`, the projection supplies `ok: true` when absent and preserves
 an explicit `ok` value. It unwraps exactly once; nested domain `data`/`meta`
 fields remain intact. This is client compatibility behavior, not a wire field.
 Non-success HTTP bodies are preserved for typed error handling.
 
-`contracts/api_v4.yaml` is the machine-readable authority for the v4 wire
-contract. Changes flow one way: edit the OpenAPI 3.1 source, then run
-`python3 scripts/gen_api_v4_contract.py`. The generated outputs are dependency-
-free server release constants, the strict server `TypedDict`/Pydantic boundary,
-plus TypeScript, desktop Python, and Kotlin client DTOs. Ordinary boot imports
-only the constants; validators and the OpenAPI document load on a v4 response.
-`make contracts-check` rejects drift.
+`contracts/api_v4.yaml` defines the v4 release bootstrap and wire envelopes.
+The front host derives the bootstrap JSON and `/api/v4/meta` version fields
+from that file. The TypeScript and Kotlin clients consume the release DTOs.
+The full HTTP operation table and its generator use `contracts/api_v1.yaml`.
 
 The declared generic product boundary envelopes every successful JSON value,
 including arrays, null, and logical failures. Only a top-level `ok: true`
@@ -56,7 +198,30 @@ transport sentinel is removed; `ok: false` and nested domain fields survive.
 SSE, binary downloads, empty bodies and native protocols retain their wire.
 
 The always-on v4 surface carries `GET /api/v4/meta` and
-`GET /api/v4/openapi.json`. With the contract at `x-tofu-release-stage: cutover`
+`GET /api/v4/openapi.json`.
+
+`GET /api/v4/bootstrap` aggregates authenticated cold-boot reads into one
+conditional-GET response. Callers on routes that defer the model-routing
+catalog (such as `#/world`) may pass the optional comma-separated query
+parameter `exclude=modelRouting`; the host skips invoking the model-routing
+route handler, returns `modelRouting: null`, keeps `ready.storageReady` green
+when identity is present, and rejects unknown section names with HTTP `400`.
+An absent or empty `exclude` parameter preserves the full payload.
+
+### Native project-dispatch DAG operations
+
+`contracts/api_v4.yaml` declares the four owner operations of the
+project-dispatch DAG: `GET /api/v4/projects/topology-board`,
+`POST /api/v4/projects/decisions/{decision_id}/resolve`,
+`POST /api/v4/projects/memos/{memo_id}/rework` and
+`POST /api/v4/projects/directives/{directive_id}/revoke`. They are served
+natively by `packages/tofu-front-rs/host/src/routes/projects.rs` over
+`src/project_dispatch_service.rs`; every mutation is one bounded
+`project.dispatch.commit` head CAS (no second store). The served
+`/api/v4/openapi.json` is the same document and the host test
+`packages/tofu-front-rs/host/tests/project_dispatch_dag.rs::served_openapi_document_declares_the_project_dispatch_endpoints`
+fails if either side drifts. Behaviour and storage layout:
+[`../PROJECT_DISPATCH_DAG.md`](../PROJECT_DISPATCH_DAG.md). With the contract at `x-tofu-release-stage: cutover`
 (`activeByDefault: true`), the entire product surface is served under `/api/v4`,
 each JSON result wrapped in the v4 envelope (see `docs/contracts/API_V4_MIGRATION.md`). `meta`
 uses the v4 success envelope (`data.{apiMajor,schemaVersion,serverBuild,minDesktopBuild,minAndroidBuild}`
@@ -87,51 +252,80 @@ canonical implementation; drift from it is caught by a guard test (§5).
 
 | # | Layer | Canonical implementation | Guard |
 |---|-------|--------------------------|-------|
-| 1 | Frontend endpoint seam | typed domain clients in `frontend/src/api/` and `window.Api` in retained `frontend/src/runtime/sections/api.js` | `tests/frontend/test_frontend_api_contract.py` |
-| 2 | Transport + correlation | `frontend/src/api/transport.ts`; it mints `X-Request-ID`, which `server.py::_assign_req_id_and_log` honours and echoes | `tests/frontend/test_frontend_api_transport_vite.py` + server request-log |
-| 3 | Request parsing | `lib/request_parser.py` (`parse_body` / `require_str` / `optional_int` / …; raises `BadRequest`, the one typed client fault owned by `lib/error_envelope` → auto-400) | `tests/diagnostics/test_request_parser.py` |
-| 4 | Response envelope | `lib/api_response.py` (`api_ok` / `api_error` / `api_not_found` / …, `sse_response`) | `tests/api/test_api_contract_drift.py` + `tests/api/test_api_response.py` |
-| 5 | Framework error boundary | `server.py` `@app.errorhandler(404/413/405/500/Exception)` — API paths always get the JSON envelope, never an HTML error page | `tests/api/test_api_response.py` |
+| 1 | Frontend endpoint seam | Typed domain clients in `frontend/src/api/` and the retained browser API facade | `npm run check:api-contract` |
+| 2 | Transport and correlation | `frontend/src/api/transport.ts` and the Rust front host request ID boundary | Browser transport and Rust HTTP integration tests |
+| 3 | Authorization and request parsing | `storage_auth.rs` and the native route parsers in `packages/tofu-front-rs/host` | Native authorization and route suites |
+| 4 | Response envelopes and streams | Native route response helpers and `conversation_sse.rs` | Rust HTTP, SSE and wire fixtures |
+| 5 | Composition | `packages/tofu-server` mounts authentication, routing, storage and resident execution | `make test-server` |
 
 The route/verb guard inventories retained and typed JS/TypeScript with
 `scripts/frontend_api_inventory.mjs`: aliases, bound HTTP forwarders, path
-helpers, concatenations and generated catalogues. It matches production
-registration through Werkzeug without storage or workers. Invalid syntax,
+helpers, concatenations and generated catalogues. It matches the declared
+methods and paths in the generated endpoint index. Invalid syntax,
 missing/retired paths and wrong methods fail. New and uncommitted clients are
 included; deleted and composed sources are excluded. Caller/server-owned whole
 URLs are `deferred`; pure transport `forwarders` are reported separately.
 Neither is static coverage: their owners need behavioral checks. Inspect the
 read-only JSON with `node scripts/frontend_api_inventory.mjs`.
 
-`GET /api/openapi.json` describes the actual mount: release-envelope projection,
-canonical bootstrap DTOs, native generated schemas and WebSocket upgrades.
-Construction failures return a typed error rather than an empty catalog.
+`GET /api/openapi.json` and `GET /api/openapi.yaml` serialize the same
+published OpenAPI document from the contract embedded in the Rust front
+host. The first request initializes both cached formats. The public
+document carries the schemas, security and operation metadata used by
+clients. A construction failure returns HTTP 500 with a JSON error.
 
-`contracts/api_v1.yaml` (OpenAPI 3.1) is the machine-readable authority for the
-whole first-party HTTP/WebSocket surface: every published operation exactly as
-`GET /api/openapi.json` serves it, plus an `x-tofu-route` record (framework
-rule, transport, owner module, handler, scope/public/required-scope metadata),
-and `x-tofu-unpublished-routes` for registered routes outside the published
-document (static assets, documentation UI, the spec itself). Its `/v1` is the
-contract-document version, not the API major. Change it first, then the route:
-`python3 scripts/gen_api_v1_contract.py` fails, printing the fragment
-the code implies, when a route, method, record or operation exists on one side
-only. `make contracts` (`tofu-xtask contracts`, `packages/tofu-xtask`) derives `contracts/api_endpoint_index_v1.json` (every registered
-operation, its source owner and declared metadata; unknown authorization
-metadata remains unknown) and the Rust types in
-`packages/tofu-contracts/src/generated_api_v1.rs`.
-`python3 scripts/gen_api_endpoint_index.py --check` checks that projection
-against route assembly.
+`contracts/api_v1.yaml` (OpenAPI 3.1) is the generated full OpenAPI document.
+Never edit it directly. Its two hand-authored sources are
+`contracts/api_v1.paths.yaml` (paths, parameters, request/response documents and
+descriptions) and
+`packages/tofu-api-contracts/src/openapi_components.rs` (schemas, responses,
+parameters and security schemes). Route registration metadata (method,
+framework rule, transport, owner module, handler,
+scope/public/required-scope) lives in
+`packages/tofu-api-contracts/src/route_registry.rs`. Its `/v1` is the
+contract-document version. Change the route table, paths document and component
+registry together. `make contracts` renders `api_v1.yaml`, derives
+`contracts/api_endpoint_index_v1.json` and the Rust wire and authorization types
+in `packages/tofu-api-contracts/src/generated_api_v1.rs`. `make contracts-check`
+checks those generated artifacts. The front-host endpoint audit exercises
+native registration against the index.
 
-**No layer may be bypassed.** A raw `fetch('/api/...')` outside the typed
-transport, a hand-rolled `request.get_json()` dig, or a bare `return jsonify({...})` in a
-route is a contract violation — the ratchets in §5 exist to reject it.
+The domain tables in `packages/tofu-api-contracts/src/route_registry/` use
+constant constructors to keep repeated metadata consistent. Every entry
+chooses `Public` access or explicit non-empty `Require(&[...])` scopes. The
+displayed scope may differ from the enforced list. Unpublished paths and undocumented
+operations remain independent. The native rule is also the default OpenAPI
+path for published operations. Capture paths are explicit because parameter
+names can differ between the handler and its clients. Compilation produces
+the same flat registry without interpreting route definitions at startup.
+
+Frontend callers use the shared API transport. Rust handlers use the native
+route helpers for request validation and v4 envelopes.
 
 ### Conversation sidebar search
 
-[`contracts/conversation_search_v2.json`](../../contracts/conversation_search_v2.json) owns `GET /api/v4/conversations/search?q=...&cursor=...`: bounded `items`, `nextCursor`, `coverage` (`ready`, `indexing`, `partial`) and non-sensitive `coverageReasons`. Hits contain match field/role/snippet, the matching live main-lane Turn (`matchTurnId`/`matchTurnOrdinal`, null for title/id hits and retained archive text) and standalone metadata, never transcripts. Owner filtering precedes matching and metadata loading; foreign/deleted hits are withheld.
+`POST /api/v4/conversations/{id}/generate-title` reads the caller's stored
+transcript and saves its result through the same metadata transaction as a
+manual rename. The native route uses the existing local title fallback, which
+selects the first user text or returns `Untitled` for messages without user
+text. A conversation with no messages returns HTTP 400. The public request
+retains the optional `lang` field for model-based generation.
+
+[`contracts/conversation_search_v2.json`](../../contracts/conversation_search_v2.json) owns `GET /api/v4/conversations/search?q=...&cursor=...`: bounded `items`, `nextCursor`, `coverage` (`ready`, `indexing`, `partial`) and non-sensitive `coverageReasons`. Hits contain match field/role/snippet, the matching live main-lane Turn (`matchTurnId`/`matchTurnOrdinal`, null for title/id hits and retained archive text) and standalone metadata, never transcripts. The Rust route uses the configured TofuDB or SQLite search projection. Owner filtering precedes matching and metadata loading, and foreign or deleted hits are withheld.
 Queries are bounded to 512 characters/32 terms and ordinary pages to 50 hits. Opaque cursors bind query/owner; empty pages with cursors are not exhausted searches. Storage failures remain errors, not empty successes. Timing logs contain length/count/elapsed time, never search text.
 `GET /api/v4/conversations/<conv_id>/diagnostic` is owner-scoped; [conversation diagnostics](CONVERSATION_DIAGNOSTICS.md) owns bounded reads, source fences, typed absence, upgrade errors and guards.
+
+### Artifact library and details
+
+`GET /api/v4/artifacts` lists the authenticated owner's artifacts. It accepts
+`conv` to select a conversation and applies the library `limit` after checking
+ownership. `GET /api/v4/artifacts/<id>` returns metadata for an artifact in an
+active conversation that belongs to the authenticated owner.
+
+SQLite stores the authenticated owner on new artifacts created by the
+conversation scanner. Older rows can be read when their source is an exact
+stored Turn of the same conversation and owner. Rows without that ownership
+evidence stay unavailable.
 
 ### Database path settings
 
@@ -139,7 +333,7 @@ Queries are bounded to 512 characters/32 terms and ordinary pages to 50 hits. Op
 Panel entry reads a lightweight runtime snapshot: it must not hash or execute an engine binary, fingerprint source, recursively inspect authority contents, or perform fsync/WAL capability probes. Full launch verification remains mandatory at startup/switch admission, not settings entry. Filesystem summaries use read-only mount/free-space evidence; size is a cached background estimate. Full candidate capability discovery is requested only by an explicit placement/scan action, independently of status rendering. Automatic reconstructible index placement may use one memoized read-only mount/capacity and bounded metadata comparison; it never performs fsync or corpus scans during status rendering. A ready current backend is available; unknown next-launch readiness is not reported as “not installed”. `engine.engines.*.available` and `hasData` may be `null` when unverified; `availabilityState` reports `running`, `supported` or `unknown`, `launchVerification` is `not-checked`, and `filesystem.evidence` is `read-only`. `GET database/paths` returns `inProgress: true` with any cached candidates when another explicit scan owns the single-flight admission; it does not queue another scan.
 Database placement controls use per-section drafts and explicit Apply/Cancel. A toggle or candidate selection alone sends no write. Apply saves immediately within that section; closing discards unsaved drafts, while the enclosing settings Save/Cancel controls do not undo already applied database settings. Pending restart and fenced native exit constraints remain visible; full path diagnostics are disclosed on demand with copy controls. Entry/status refresh is single-flight within the active mount; teardown fences prior reads, probes, writes and confirmations. Failed refresh invalidates active claims instead of silently leaving old controls editable.
 
-`routes/api_v1/database_panel.py` owns placement ([storage contract](../STORAGE.md#settings-database-panel)); route definitions below use `/api/v1`, while the effective prefix follows the mounted major version.
+`packages/tofu-front-rs/host/src/routes/` owns placement ([storage contract](../STORAGE.md#settings-database-panel)); route definitions below use `/api/v1`, while the effective prefix follows the mounted major version.
 `GET /api/v1/database/status` reports optional `fastpath` for both SQLite and TofuDB, independently of required TofuDB `searchProjection` (`null` otherwise). Fast Path fields `enabled`, `mode`, `directory` describe the next-launch configuration, not runtime activation. `kind` identifies `native`, `sqlite`, or `unavailable`; `active` is a runtime witness (`null` when unknown), `activeDirectory` is the actual local authority/front, `restartRequired` compares configuration with the launch witness, and `locked`/`lockReason` prevent unsafe native disable/relocation. `authorityPath` and `shadowPath` identify the current serving authority and recovery shadow. Never infer activation from a saved checkbox or directory.
 `engine.nativeFastpath` remains the actual daemon launch witness (or `null`); an active native front is reported as `engine.authorityPath`, while `dataRoot` remains the durable deployment root. Projection fields: `required`, `directory` (active launch witness, empty if unavailable), `configuredDirectory` (custom base, empty for default), `defaultDirectory`, `pendingDirectory` (next launch), `restartRequired`. Custom bases are namespaced by canonical authority path. The panel renders loading/error states before enabling any configuration action; Fast Path and search use independent controls and pickers.
 `POST /api/v1/database/paths` accepts exactly one object: `{"fastPath":{"enabled":true,"directory":"/absolute/base"}}` for the selected SQLite or TofuDB backend, or TofuDB `{"searchProjection":{"directory":"/absolute/base"}}`. Native activation requires an explicitly selected existing writable persistent local disk base; memory/ephemeral/network paths and incompatible embedded/Normal-durability deployments are rejected. The native engine still owns launch-time capacity, measured fsync admission, lineage and restore validation. Saving only persists next-launch configuration (`TOFU_DB_FASTPATH_DIR` for native, `TOFU_STORAGE_FASTPATH*` for SQLite); it never copies or moves live authority data. Once native Fast Path is active or fenced by a retained `FASTPATH` marker, disabling or changing its base returns `409 fastpath_locked`: use stopped-server `fastpath-export` and explicitly select the verified exported authority instead. Empty projection directory selects automatic measured local index placement (`TOFU_INDEX_FASTPATH=auto`, at least a 3x metadata win); `off` or no eligible volume retains `data/projections/tofudb-search`. Nonempty custom directories retain priority. Only reconstructible indexes move; the selected database authority and search enablement remain unchanged. See [automatic index placement](../INDEX_FASTPATH.md).
@@ -189,7 +383,7 @@ Emitted by `api_error(err, status=…)` and its named wrappers:
 `error` is a **string** for legacy-compatible sites (the frontend reads
 `data.error` as a string at >80 places) and a complete **envelope dict** when
 the route passes one or when the boundary converts an exception via
-`lib/error_envelope.from_exception`. The frontend transport normalizes legacy
+lib/error_envelope.from_exception. The frontend transport normalizes legacy
 strings and older partial `{kind, message}` objects into the complete shape at
 its boundary before exposing `ApiError.envelope`; partial objects are not a
 valid persistence or new-route contract. Missing `detail` stays empty; the
@@ -235,8 +429,8 @@ weakens accounting. Old generic errors are not reclassified from raw text.
 Problem: local tool-schema refusal looked like provider overflow after compaction.
 Decision: `PromptTooLongError(origin='local', reason=...)` retains the existing
 kind and non-retryable policy, with `providerReached: false` and optional
-content-free token counts. The constructor in `lib/llm/llm_errors.py` owns reason
-validation; `lib/error_envelope/_schema.py` owns the additive wire fields.
+content-free token counts. The constructor in `packages/tofu-core-rs/` owns reason
+validation; packages/tofu-core-utils/src/error.rs owns the additive wire fields.
 Counts are nonnegative JS-safe integers, never booleans or arbitrary text.
 Persistence preserves the evidence; the caller's model/context remain intact.
 Local detail/raw contain fixed reason/count metadata, never exception bodies.
@@ -265,11 +459,11 @@ kind or frontend classifier duplicates the existing server override boundary.
 
 **Do not invent new statuses** for situations the table covers; a 200 with
 `{ok:false}` is a contract violation (one deliberate legacy exception:
-`api_v1/translate.py` mt-test reports logical failure with 200 —
+`api_v1/translate` mt-test reports logical failure with 200 —
 frozen in the drift baseline, do not copy it). The exception covers only a
 missing key and the provider's typed `MtProviderError`; malformed fields
 are 400 and any other fault a redacted 500
-(`tests/translate/test_translate_mt_test_route.py`).
+(the owning crate's test suite).
 
 **A builtin exception is never a client fault.** Problem: Python raises
 `TypeError`/`ValueError` for programming errors too, so a boundary that
@@ -284,11 +478,11 @@ in-process callers that catch `ValueError` keep their behavior. Alternatives
 rejected: carving known server faults out of a builtin mapping is unbounded;
 a conversation-only exception type would duplicate the `BadRequest` that
 every boundary already maps. Guards:
-`tests/conversation/test_conversation_command_error_taxonomy.py` (the
+the owning crate's test suite (the
 conversation-sync routes) and
-`tests/conversation/test_conversation_adjacent_error_taxonomy.py` (Turn owner
+the owning crate's test suite (Turn owner
 review, legacy human guidance and conversation search). Handlers elsewhere in
-`routes/` that still answer a builtin with 400 are migration debt, not
+`packages/tofu-front-rs/host/src/routes/` that still answer a builtin with 400 are migration debt, not
 precedent.
 
 **The storage taxonomy's own 400 is a typed rejection.** Problem:
@@ -305,7 +499,7 @@ keeps its answer; `database_protocol_error` stays a 500 whatever input
 provoked it, because the route cannot tell a caller's bad request from a
 broken frame or stale engine. Alternatives rejected: re-mapping protocol
 errors to 400 per route launders server faults; parsing the storage message
-for caller blame is brittle. Guard: `tests/api/test_api_response.py` checks the
+for caller blame is brittle. Guard: the owning crate's test suite checks the
 status and log class of every storage code.
 
 ### 2.4 Correlation
@@ -351,7 +545,7 @@ The complete authority/data-flow and change procedure is
 [`CONVERSATION_SYNC_V3.md`](CONVERSATION_SYNC_V3.md). The only authoring
 source for these endpoints and DTOs is
 `contracts/conversation_sync_v3.yaml`; run
-`python3 scripts/gen_conversation_sync_contract.py` after changing it.
+`make contracts` after changing it.
 
 The native UI reads one authoritative snapshot from
 `GET /api/v4/conversations/{conversationId}/sync` and then follows
@@ -431,7 +625,22 @@ The browser owns a bounded retry queue because this diagnostic command is not
 part of the generated foreground command retry policy. See
 `TURN_TRACE_CONTRACT.md`.
 
-Request Inspector discovers retained evidence through `GET /api/v4/tasks/by-conv/{conversationId}`. New turn-native rows come from the owner-filtered, metadata-only `turn.timing_trace.list` operation before any limit; its cursor query never selects trace JSON or message content and returns at most 100 attempts plus `hasMore`. Durable `task_results` remains the fallback for legacy/non-attempt tasks. Task detail is then read through `GET /api/v4/tasks/{taskId}/trace`, where a matching attempt is sufficient even after hot task-registry and event-retention expiry. Private task-result field-codec envelopes never cross this API: full legacy reads hydrate the original value, while compact replay may decode only the metadata/error or explicitly requested terminal fields it returns. `GET /api/v4/tasks/{taskId}/requests` folds ONE run's request rounds; a delegating run (Goal mode workers run as swarm agents) merges each `{taskId}#agent:{agentId}` child's rounds into the parent list. Merged rows carry `sourceTaskId`, and child request-list plus per-round payload/state/raw-archive reads MUST address that child task id — the parent's own event log holds no snapshots for rounds it delegated. Every inspector child route first verifies the authenticated owner against the durable parent and then verifies the exact child against persisted structural snapshot metadata; a string-shaped or foreign child ID is 404. Child merging is bounded to 32 streams per fold; if more valid children exist the response explicitly reports `coverage:partial` with `coverageReason:child-limit` rather than presenting the truncated list as complete. A run whose flow markers exist but whose round list is empty reports `coverage:full` (nothing ambiguous to disclose); `flow-untagged` requires actual untagged rows. The per-round endpoint matches the exact `(taskId, roundNum, turn, kind)` address. It restores one proxy-added percent-encoding layer only for minted `<phase>:<32-hex-token>` turns and `parent#agent:child` inspector streams; it never drops the turn filter to guess a different attempt. A confirmed absent or expired snapshot returns 404; an event-store read failure returns retryable 503. The browser must keep those outcomes distinct.
+Request Inspector discovers retained evidence through `GET /api/v4/tasks/by-conv/{conversationId}`. New turn-native rows come from the owner-filtered, metadata-only `turn.timing_trace.list` operation before any limit; its cursor query never selects trace JSON or message content and returns at most 100 attempts plus `hasMore`. Each native row reports the count of distinct retained model-round entries for its exact Attempt. Durable `task_results` remains the fallback for legacy/non-attempt tasks. Task detail is then read through `GET /api/v4/tasks/{taskId}/trace`, where a matching attempt is sufficient even after hot task-registry and event-retention expiry. Private task-result field-codec envelopes never cross this API: full legacy reads hydrate the original value, while compact replay may decode only the metadata/error or explicitly requested terminal fields it returns. `GET /api/v4/tasks/{taskId}/requests` folds ONE run's request rounds; a delegating run (Goal mode workers run as swarm agents) merges each `{taskId}#agent:{agentId}` child's rounds into the parent list. Merged rows carry `sourceTaskId`, and child request-list plus per-round payload/state/raw-archive reads MUST address that child task id — the parent's own event log holds no snapshots for rounds it delegated. Every inspector child route first verifies the authenticated owner against the durable parent and then verifies the exact child against persisted structural snapshot metadata; a string-shaped or foreign child ID is 404. Child merging is bounded to 32 streams per fold; if more valid children exist the response explicitly reports `coverage:partial` with `coverageReason:child-limit` rather than presenting the truncated list as complete. A run whose flow markers exist but whose round list is empty reports `coverage:full` (nothing ambiguous to disclose); `flow-untagged` requires actual untagged rows. The per-round endpoint matches the exact `(taskId, roundNum, turn, kind)` address. It restores one proxy-added percent-encoding layer only for minted `<phase>:<32-hex-token>` turns and `parent#agent:child` inspector streams; it never drops the turn filter to guess a different attempt. A confirmed absent or expired snapshot returns 404; an event-store read failure returns retryable 503. The browser must keep those outcomes distinct.
+
+For a native conversation Attempt, the owner's request-round endpoints read the
+resident round-entry and usage receipts. Both the list and individual round
+return `metadataOnly: true` on each round, with its entry timestamp and, after a
+usage receipt commits, its model and numerical token counts. The list covers the
+exact Attempt's retained receipts in round order. It is empty before the first
+round starts. Explicit turn selections require matching evidence.
+
+`GET /api/v4/conversations/{id}/debug-messages` provides a read-only
+approximation from the owner's saved transcript and an optional explicit
+`systemPrompt` query parameter. It returns `messages`, `count`, `approx: true`
+and an empty `contextManifest`. The projection uses the shared wire
+normalization, masks inline media and credential fields in tool arguments,
+and omits provider replay data. Request Inspector owns captured per-round
+wires and manifests.
 
 The per-round payload may include `rawArchives` metadata for provider-bound
 request/response evidence. Bodies remain lazy: consumers read one bounded
@@ -491,13 +700,16 @@ The sidebar catalog `GET /api/v4/conversations` returns header metadata rows
 (`{ok, items}` with `X-Total-Count`, conditional via ETag). A row carries
 `busy: true` exactly when the owner's task registry still holds live work for
 that conversation (`list_running_tasks(user_id=…)` — carrier- and
-wedge-filtered, fail-closed to absent). The flag participates in the list
-ETag, so a busy↔idle transition always busts the conditional request; a 304
-never serves a stale busy projection. 
+wedge-filtered, fail-closed to absent). The ETag covers the returned rows,
+including busy state, pagination metadata and optional prefetch. A busy↔idle
+transition, a change in the total count on another page, or updated prefetch
+data refreshes the cached response.
 
 `contracts/conversation_lifecycle_v1.yaml` is the machine-readable authority
-for delete, restore, clone, purge, and trash retention. Public HTTP exposes only
-the first three:
+for delete, restore, clone, purge, and trash retention. Delete, restore and
+clone use the configured storage authority's owner-scoped transactions. A
+restore request outside the caller's active or recoverable records returns
+404.
 
 | Action | Endpoint | Success |
 |---|---|---|
@@ -555,8 +767,11 @@ Export is the human-facing record, not a model read: `format=markdown` pages
 the authority and renders **every** message, refusing the file when the pages
 cannot be stitched from one conversation revision or do not cover
 `msg_count`. The default `format=text` keeps the bounded HEAD+TAIL prose
-reference used by `@`-mention injection, whose consumer is a prompt rather
-than a saved file.
+reference used by `@`-mention injection. The native handler uses a common
+revision for the first three and last sixty messages, labels omitted messages,
+and uses the conversation reference renderer for text blocks and optional tool
+details. A change between the two reads returns 409 with reason
+`conversation_changed_during_export`.
 
 Compaction archive inspection is owner-scoped; metadata stays cheap and the drawer opens the selected post-compaction result:
 
@@ -572,19 +787,35 @@ Compaction archive inspection is owner-scoped; metadata stays cheap and the draw
 | Schedule a working-view compaction (protected conversation, or any conversation whose task is running) | `POST /api/v4/conversations/{id}/compact` | `{ok, scheduled:true, alreadyScheduled, requestId, requestedAt, protection, appliesAt}`; `protection` is `coordinator`, `project` or null (busy ordinary conversation); `appliesAt` is `next_model_call` (a running reply was woken) or `next_reply` |
 | Cancel a scheduled working-view compaction | `DELETE /api/v4/conversations/{id}/compact/scheduled/{requestId}` | `{ok, cancelled, applying}`; `cancelled` is false when that request is no longer pending |
 
+Synthetic compaction ids (the unified `ledger-synthetic:` prefix, legacy `ledger-sync:`/`ledger-overflow:`, and failure bridges `summary-failed:`/`summary-declined:`/`summary-aborted:`/`summary-cancelled:`/`summary-rejected:`/`failed:`) are event correlation keys only: they are never returned by the archive listing and do not resolve through the archive endpoints above; normalization and UI filter them out of snapshot actions. Their `snapshotKind` is `none` and unmeasured zero counts use `tokenCountKind: synthetic_zero` (not `estimated`).
+
+The native download uses the same owner-scoped archive read as inspection. The
+pre-compaction download includes saved messages even with
+`includeMessages=false`. The post-compaction download reads the saved
+post-compaction view and adds a `-post` filename suffix. Both views return an
+unwrapped UTF-8 JSON attachment. `HEAD` returns its filename and byte length.
+
 Manual compaction never rewrites a protected conversation: Coordinator contexts
 and other conversations in a project with a coordinator binding history keep
 their canonical source/report Turns, Attempts, binding and budget references.
 For them the same request returns 200 with `scheduled: true` and records one
 durable owner-scoped marker, also while a task runs; no summary is purchased
-and no archive or Turn changes in the request. The conversation's next model
+and no archive or Turn changes in the request. The route checks the owner's
+project binding history even after unbinding. A failed check stops admission
+before it creates a marker, archive or summary. The conversation's next model
 call compacts its working view, and ordinary checkpoint publication adopts it,
 which retires the marker. Repeating the request while it is pending returns the
 same `requestId` with `alreadyScheduled: true`. Ordinary conversations keep the
 idle-only rewrite; while their task runs the same request schedules the
 working-view marker (`protection: null`) instead of returning 409, and a
-withdrawn request is never applied by a later model call. The common persistence adapter repeats
-the protection before canonical compaction. No idle fresh-context endpoint or
+withdrawn request is never applied by a later model call. The storage authority
+checks the project binding again inside the canonical compaction transaction.
+When that command carries a `manual_archive` result, it finalizes the root
+archive identified by the summary marker in the same transaction. The pending
+archive must belong to the same conversation and record the expected source
+revision. Completion requires a verified summary receipt and its post view.
+A rejected or stale rewrite leaves the pending archive available for recovery.
+No idle fresh-context endpoint or
 implicit rebind is provided; see
 [CONTEXT_COMPACTION.md](../CONTEXT_COMPACTION.md#coordinator-context-lifecycle).
 
@@ -661,7 +892,7 @@ they must not infer promotion from a negative percentage delta.
 
 The machine-readable authority is
 [`contracts/model_routing_v2.schema.json`](../../contracts/model_routing_v2.schema.json);
-the runtime owner is `lib/model_routing/`. One revisioned
+the runtime owner is `packages/tofu-model-routing/`. One revisioned
 `tofu.model-routing/v2` aggregate belongs to each explicit owner/tenant
 boundary. It contains Creators, official Models, Providers, the owner's
 ProviderAccess resources, Connections, redacted Credential metadata,
@@ -670,15 +901,15 @@ persisted configuration entity.
 
 Per-endpoint request/response payloads for this route family are declared in
 [`contracts/api_v1_model_routing.yaml`](../../contracts/api_v1_model_routing.yaml)
-and generated into `lib/generated_api_v1_model_routing.py` (server-side
+and generated into packages/tofu-core-utils/src (server-side
 runtime validation authority) plus
 `frontend/src/api/api-v1-model-routing.generated.ts` (type-level mirror).
 Entity fields reference the aggregate schema above — never restate them.
 Write routes validate request bodies fail-closed against the generated
 schemas before any repository mutation, and
-tests/api/test_api_v1_model_routing_contract.py keeps the route surface and live
+packages/tofu-server/tests keeps the route surface and live
 success envelopes in lockstep with the contract. Regenerate with
-`python3 scripts/gen_api_v1_model_routing_contract.py`; drift is rejected by
+`make contracts`; drift is rejected by
 `make contracts-check`.
 
 | Endpoint | Contract |
@@ -759,7 +990,7 @@ old turns and never rewrite them.
 Image generation, transcription/audio-chat, text-to-speech, OpenAI-compatible
 embeddings, video storyboard generation, and knowledge-asset vision enrichment
 use the same owner boundary through
-`lib/model_routing/capability_adapter.py`. Authenticated capability/model lists include
+`packages/tofu-model-routing/`. Authenticated capability/model lists include
 only enabled, authorized routes and never credential material; probes do not override visible controls.
 Adjacent capability projections from one request read one owner authority
 revision and share one request-scoped normalized candidate compiler; they do
@@ -793,7 +1024,7 @@ rejects `providers`, `models`, and
 `/api/v4/model-catalog` surface is not registered.
 
 The same response carries `environment`, this kernel's environment-capability
-snapshot (owner `lib/tools/environment_capabilities.py`; schema
+snapshot (owner `packages/tofu-core-rs/src/tools_catalog/`; schema
 `ENVIRONMENT_SECTION_SCHEMA`, the handler's declared response):
 `{revision, local_kernel, capabilities}`, where `capabilities` has one
 `{available, reason}` entry for each of `shell`, `git`, `python`, `uv`,
@@ -809,7 +1040,7 @@ declared capability is unavailable are not exposed to the model, and a changed
 result applies from the next turn's tool assembly. A local kernel reports
 `devices` and `lan_discovery` unavailable with reason `local_kernel`.
 
-Artificial Analysis is an external, read-only Model enrichment, not a catalog authority. Authenticated owners read `GET /api/v4/model-intelligence/aa`, explicitly refresh with `POST /api/v4/model-intelligence/aa/refresh`, and save or clear their encrypted owner-scoped key with `PUT /api/v4/model-intelligence/aa/key` (`{api_key}`, maximum 256 characters). Responses expose only status, redacted key source/hint, attribution, fetch time, the AA Intelligence Index version every score belongs to (`index_version`, major.minor as AA reports it, null while unknown), and published scores keyed by exact `creator_id::model_id` (a Model AA lists without a current-version score has no entry); they never include the plaintext key or any ProviderAccess, Offering, Deployment, alias, or Route. Ordinary reads never wait on the external network: a bounded 24-hour public dataset cache is served while one background refresh refills stale data. OpenRouter pricing is a second external Model enrichment with an explicit write policy. `GET /api/v4/model-intelligence/openrouter-pricing` returns a read-only report that buckets each canonical Model as priced, fillable, official-covered, openrouter-free, unmatched, or drift (a priced Model whose USD list price disagrees with the OpenRouter row by more than 25% blended — a cross-check signal, never an auto-rewrite). `POST /api/v4/model-intelligence/openrouter-pricing/refresh` force-fetches the public keyless catalog and CAS-writes `list_pricing` only onto unpriced Models whose Creator has no official-direct coverage in the maintained pricing tables; officially priced Models are never rewritten, and all-zero OpenRouter rows never become a $0 list price (unknown stays unknown instead of impersonating an official free tier). The dataset shares the same bounded 24-hour cache/background-refresh budget as the AA enrichment.
+Artificial Analysis is an external, read-only Model enrichment, not a catalog authority. Authenticated owners read `GET /api/v4/model-intelligence/aa`, explicitly refresh with `POST /api/v4/model-intelligence/aa/refresh`, and save or clear their encrypted owner-scoped key with `PUT /api/v4/model-intelligence/aa/key` (`{api_key}`, maximum 256 characters). Responses expose only status, redacted key source/hint, attribution, fetch time, the AA Intelligence Index version every score belongs to (`index_version`, major.minor as AA reports it, null while unknown), and published scores keyed by exact `creator_id::model_id` (a Model AA lists without a current-version score has no entry); they never include the plaintext key or any ProviderAccess, Offering, Deployment, alias, or Route. Each score entry records its exact matched AA row's name/slug, headline metrics, reasoning `effort` when AA names one, AA's published per-token `pricing` (`input`/`output`/`cache_read`/`cache_write`, USD per 1M tokens) and Intelligence Index `cost_per_task`/`total_cost` when published, and `variants` — every other scored reasoning-depth row of the same base AA identity (Low/Medium/High/Xhigh/Max/Persistent/Non-reasoning/Reasoning) with its own effort, metrics, identity and cost. Exact matching never substitutes a variant-prefix row for a canonical Model. Ordinary reads never wait on the external network: a bounded 24-hour public dataset cache is served while one background refresh refills stale data. OpenRouter pricing is a second external Model enrichment with an explicit write policy. `GET /api/v4/model-intelligence/openrouter-pricing` returns a read-only report that buckets each canonical Model as priced, fillable, official-covered, openrouter-free, unmatched, or drift (a priced Model whose USD list price disagrees with the OpenRouter row by more than 25% blended — a cross-check signal, never an auto-rewrite). `POST /api/v4/model-intelligence/openrouter-pricing/refresh` force-fetches the public keyless catalog and CAS-writes `list_pricing` only onto unpriced Models whose Creator has no official-direct coverage in the maintained pricing tables; officially priced Models are never rewritten, and all-zero OpenRouter rows never become a $0 list price (unknown stays unknown instead of impersonating an official free tier). The dataset shares the same bounded 24-hour cache/background-refresh budget as the AA enrichment.
 
 ### 2.10 Compact MCP tool summary
 
@@ -840,7 +1071,7 @@ page startup does not call it.
 Problem: round-tripping a client settings snapshot must not roll back a durable
 MCP declaration reset/freeze or install malformed declaration state.
 
-Decision: `lib/conversation_sync/settings_policy.py` owns the private-key policy.
+Decision: `packages/tofu-conversation-sync/` owns the private-key policy.
 `_mcpWireDeclarations` remains in the configured conversation settings store but
 is not public settings. Generic settings PATCH, legacy tool-state PATCH, and
 turn create/append/queue defaults ignore this key regardless of its value;
@@ -861,8 +1092,8 @@ to another database creates a second conversation lifecycle authority.
 
 `GET /api/v4/server-config` carries a nested `feature_flags` object so the
 required first-screen config read is also the browser's normal flag read. The
-five core keys are `pptx_translate_enabled`, `cache_extended_ttl`,
-`debug_mode`, `optimizer_enabled`, and `artifacts_enabled`; registered plugin
+core keys are `pptx_translate_enabled`, `cache_extended_ttl`, `debug_mode`,
+and `artifacts_enabled`; registered plugin
 keys are additive booleans. `GET /api/v4/features` remains the compatibility
 and failure-isolation endpoint and returns the same live projection at the
 top level beside `ok`.
@@ -891,14 +1122,19 @@ It is bounded metadata, never the original binary or extracted evidence.
 | `POST /api/v4/videos/upload` | Multipart field `file`; reserves launch-profile analysis capacity (503 when full), validates the bounded upload, commits the original, and returns the canonical `attachment` plus legacy top-level status aliases. |
 | `GET /api/v4/media/attachments/<id>` | Returns canonical owner-resolved metadata as `{ok, attachment}` or 404. |
 | `GET /api/v4/media/attachments/<id>/source` | Streams the original with private/no-store, nosniff, conditional/Range behavior; `download=1` selects attachment disposition. |
-| `DELETE /api/v4/media/attachments/<id>` | Removes the attachment lifecycle or only its shared scope; `draft=1` is composer cleanup and returns 409 rather than deleting content already retained by a turn/library. |
+| `DELETE /api/v4/media/attachments/<id>` | Explicitly removes a draft or attachment-only document. Removing the attachment from a shared document preserves the library copy. `draft=1` cancels only an unretained composer draft. Returns 409 if a concurrent scope change makes the requested removal invalid or a composer draft has already been retained. |
 | `GET /api/v4/videos/<id>` | Compatibility status projection backed by durable attachment metadata after the transient worker registry expires or the process restarts. |
+
+The native composer document parser indexes plain text, CSV/TSV, RTF and Word
+DOCX main-story text, including text inside tables. DOCX reads its main XML
+member within the 8 MiB Office XML limit and streams the original package on
+source download.
 
 The authenticated owner is explicit at every repository call. IDs and all
 client-supplied attachment metadata are untrusted: turn creation resolves each
 ID again, drops missing/foreign IDs, deduplicates them, and caps the list at 20.
 New turns persist these references only in `projection.attachments`. A project
-lead's message tools attach files the same way: `lib/conversations/lead_attachments.py`
+lead's message tools attach files the same way: `packages/tofu-turn-lifecycle/`
 admits only files the sender can read and stores them as these retained
 attachments, so a Worker's input Turn carries ordinary `projection.attachments`
 ([PROJECT_COORDINATION.md](../PROJECT_COORDINATION.md), "Attachments on lead
@@ -990,7 +1226,12 @@ side-effect-free reconciliation behavior used by background/status callers.
 
 ### 2.15 Conversation resolver fusion and settings commit
 
-`lib/conv_config/` remains the only merge-policy authority. A send that needs
+`PATCH /api/v4/conversations/{id}/settings` merges the caller's public
+settings through an owner-scoped transaction on the selected authority. The
+write preserves the conversation's activity timestamp. Both SQLite and
+TofuDB use the same native request.
+
+lib/conv_config/ remains the only merge-policy authority. A send that needs
 both runtime config and the settings snapshot persisted with its accepted Turn
 uses one additive form of the existing resolver:
 
@@ -1031,8 +1272,138 @@ keeps its own, and only one without a choice adopts the overrides'. A
 follow its `model_id`; offering references and legacy picks keep their name.
 Merging the fields independently let a save made with another conversation's
 composer state pair this conversation's model name with that conversation's
-reference. Contract: `ResolveConvSettingsTest` in
-`tests/conversation/test_conv_config.py`.
+reference. Persisted settings writes keep the choice coherent: a partial patch
+that changes `model` without `modelRef` clears a stale reference (and
+`preferredProviderId`, like the composer's model switch), while ordinary Turn
+admission heals a split stored/composer choice to its routed reference instead
+of rejecting the message. Contract: `ResolveConvSettingsTest` in
+the owning crate's test suite.
+
+**Ordinary text submission.** `POST /api/v4/conversations/{id}/turns`
+admits an authenticated human text message on an idle lane with a stable
+`commandId`. The selected storage authority creates the human Turn, assistant
+Turn, Attempt, and resident worker job in one transaction. Replays return the
+original Attempt. Admission checks the observed conversation revision or
+absence, the lane, and the conversation Stop timestamp before committing new
+work. The server records the send timestamp at HTTP ingress, before reading
+the request body or resolving authentication. The worker job carries the
+admitted owner and tenant. Project and Worker
+bindings, external runtimes, media inputs, and active-lane injection have
+separate admission rules.
+Both storage authorities return an aborted receipt when Stop wins before
+Turn birth, without publishing a replay event or enqueuing a worker.
+
+The generated browser's default `GET /api/v4/conversations/{id}/sync` reads
+the same authority while a resident job is queued or running. The reference
+view defers eligible settled tool results behind owner- and revision-bound
+URLs, preserves live projection data for replay, and omits the provider-only
+fields also omitted by the browser event stream.
+The corresponding `/turns/history` cursor page applies the same selectors
+before returning the older Turns.
+
+An ordinary submission may carry the composer's bounded `folderId` and the
+conversation's `autoTranslate` preference. Both are presentation metadata:
+the folder is persisted through resolved conversation settings, and
+`autoTranslate` never selects a different execution owner merely because the
+message contains CJK text. Browser-supplied `tools`, `_explicitToolSchemas`
+and `providerRoute` are ignored rather than forwarded: the resident owner
+rebuilds the Turn config from the server-owned whitelist, so a stale local
+tool preference cannot block an ordinary message. Project, worker, flow and
+plan bindings retain their separate admission rules.
+
+An ordinary attended conversation may also carry the owner's project roots
+(`projectPath`, `projectPaths`, `readOnlyPaths`). Admission verifies every root
+is an existing absolute directory, carries the canonical paths in the
+execution identity, and never creates or rewrites the project directory. Such
+a chat remains an ordinary conversation: it does not become the project
+Coordinator and does not inherit the Coordinator's dispatch scope. Worker,
+flow, plan, autopilot and other declared-owner conversations keep their
+dedicated admission.
+
+Ordinary text submissions accept `replyQuotes` as an array of strings.
+The submitted Turn keeps the message text and quoted excerpts separately.
+The resident worker renders the excerpts as quote blocks in the model prompt,
+including when replaying earlier Turns. Regeneration reads the saved excerpts,
+and its revision-bound `inputUpdate.replyQuotes` can replace or clear them.
+
+The composer can attach an owned conversation by ID in `convRefs`, including
+submissions that contain only references. This requires conversation scope.
+Admission records the stored title and ID on the input Turn. The resident worker
+reads each referenced transcript through the same owner-scoped head and tail
+projection as text export. A changed projection during the read aborts the model
+invocation. A missing reference on the submitted Turn requires a new submission
+or an edit. Older inaccessible references appear as unavailable text in later
+model context. Regeneration can replace or clear references through the same
+revision-bound input edit.
+
+The browser can regenerate an ordinary reply at the end of its lane
+through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
+existing Turn keeps its identity. The storage authority checks both the
+observed conversation revision and the supplied projection revision, applies
+the Stop fence, and atomically binds the new Attempt to a durable worker job.
+The worker rebuilds the prompt from the original input Turn. An ordinary
+`inputUpdate` may edit that same submitted Turn when its supplied
+`expectedInputProjectionRevision` still matches. If `inputUpdate.images` is
+present, its ordered list of owned image references replaces the image list.
+An empty list removes all images. Omission keeps the retained images. The
+storage authority resolves the attachment IDs and commits the edit and worker
+job together. Inputs shared by another lane remain protected. For a settled
+suffix in the same lane, the browser shows the authority's 409 LaterTurnsRefusal
+before asking the owner to discard the listed Turns. The confirmed command sends
+the exact `discardLaterTurnIds` and echoes `laterTurnsReviewRevision` as
+`config.discardLaterTurnsReviewRevision`. A changed revision, a live later Turn,
+or any saved branch view prevents deletion. Repeated command IDs return the
+original Attempt.
+
+An interrupted ordinary text reply can submit the advertised `continue`
+anchor to the same endpoint when its source Attempt has a completed, owned
+resident checkpoint. The authority checks the source Attempt, conversation,
+Turn and archive together before atomically accepting the successor and its
+worker job. Continue keeps the submitted question and later Turns. The
+resident verifies the archived messages, settled tool results, and original
+paid usage against the source task log before dispatch. An open model round,
+missing usage receipt, uncertain effect or invalid checkpoint produces a
+terminal refusal before a new model call. Resumed usage includes the
+confirmed source usage. This route covers ordinary interrupted generation
+without an unfinished prose tail. If its successor also dies, storage retains
+the interruption for review. Specialized workflow operations retain their
+separate execution boundary.
+
+The same route accepts the advertised `checkpoint_resume` anchor for an
+ordinary interrupted Turn with a paid prose draft after a verified completed
+tool checkpoint. The authority moves the draft into the Turn's
+`rolledBack` history in the transaction that admits the successor. The
+checkpoint must cover the retained completed tool receipts. Before making a
+model call, the resident verifies the saved draft against the source log,
+proves the archived tool boundary, and restores all confirmed source use.
+Later Turns and their saved branches stay available. The resumed request
+starts from the verified checkpoint messages. The rollback history remains
+visible after the successor settles.
+
+With `operation: "answer_guidance"` and `guidanceId`, the Turn Attempt route
+answers the currently waiting `ask_human` question in its original Attempt.
+The resident matches the authenticated tenant and owner with the exact
+conversation, Turn, Attempt and question it registered. An owner-only SQLite
+session uses the saved binding for a Coordinator or the server-managed
+workspace for an ordinary conversation. Storage checks the
+submitted projection revision and commits the answer before the tool wakes.
+An identical command replays the durable acceptance. If the resident has
+committed and its acknowledgement is lost, the API can also return a replay
+receipt on the first HTTP response after verifying the stored command and
+answer. A stale revision, a
+changed answer or a mismatched question cannot wake the tool. The scoped
+form requires a running question.
+
+After a resident restart, an owner may answer an offered first-round
+free-text question by omitting `guidanceId` and supplying `humanResponse`.
+The retired Attempt must have a scoped checkpoint, exact pending question
+and confirmed usage for its only model round. The answer updates that
+original tool call and queues the successor in one storage transaction.
+For an ordinary owner-only SQLite conversation, that transaction verifies
+that the successor retains the source Attempt's managed workspace.
+The resident rechecks the evidence before replaying the original call and
+owner answer into the model context. It carries the source usage forward
+and preserves later Turns. Requests without that recovery evidence conflict.
 
 ### 2.16 Content-addressed Paper report start
 
@@ -1112,6 +1483,33 @@ it. Survey/Ideate retain the same fields inside their durable `usage` stage
 snapshots.
 
 ### 2.18 WorkUnit projection (production tasks)
+
+`DELETE /api/v4/tasks/{task_id}` requires the authenticated owner's admin
+scope. It drops a settled row from the resident task registry and returns
+`{taskId, status: "deleted"}`. An active task receives a cancellation request
+and the route returns `409 task_active`. An attempt still publishing its
+terminal state returns `409 task_settling`. Unknown and foreign tasks return
+`404`. The durable task result and event replay are retained.
+
+For an owned native conversation Attempt, the default `GET /api/v4/tasks/{id}`
+and `view=current` expose the committed partial Turn content while the Attempt
+is pending or running. The response reports `readSource: "durable"` and the
+same Attempt's retained event window. SQLite and TofuDB both verify the exact
+task-to-Attempt identity before returning the current Turn projection. The
+default `GET /api/v4/tasks/{id}/events` and `view=current` page through the
+same committed event window while the Attempt is pending or running. Use
+the response's `next_cursor` to continue reading as new events commit.
+`GET /api/v4/tasks/{id}/stream` tails the same task while it runs. Reconnect
+with `cursor` set to the next sequence after the last received SSE event ID.
+For a completed or interrupted Attempt that still owns its Turn projection,
+the task detail and paged events also support `view=durable` after the API
+reopens. Its SSE stream replays retained events from the supplied cursor and
+closes after the terminal event. A cursor already at the end receives a
+terminal summary without an event ID. An owner Stop keeps the task status
+`interrupted` and exposes only the partial output committed for that Attempt.
+For a native conversation task, `POST /api/v4/tasks/{id}/abort` requests the
+same owned durable cancellation as `POST /api/v4/attempts/{id}/abort`. A
+repeat after settlement returns the existing cancellation acknowledgement.
 
 Every non-`chat` task served by `GET /api/v4/tasks/{id}` carries an additive
 `workUnit` block. The route also serves work units held by the resident
@@ -1208,7 +1606,7 @@ Rules:
   card can render the exact user-facing diagnosis.
 * Tool rounds that ACCEPTED a background job carry the re-attach handle in
   their result meta as `workUnitRef: {taskId, kind}` (see
-  `_PRODUCE_WORK_UNIT_KINDS` in `lib/tasks_pkg/handlers/motion_video.py`),
+  `_PRODUCE_WORK_UNIT_KINDS` in `packages/tofu-tasks/`),
   and their badge speaks the same enum (`queued` fresh, `running` deduped) —
   legacy badges `started`/`joined` are retired.
 ### Swarm status recovery
@@ -1250,6 +1648,42 @@ rejected:** keeping every ended run's session rows (unbounded growth, and the
 conversation key still names only one session); settling unknown launches by
 age (a guess, and a slow run would read finished).
 
+Both Rust routes read the resident registry through the authenticated control
+socket. A scoped live response includes the registered run and its roster.
+A conversation Worker or a pending saved spawn assignment alone gives no
+live Swarm evidence. With TofuDB or a SQLite sidecar advertising owner-scoped
+Swarm dispatch, the Rust resident admits independent local text Swarm members
+when the parent's model has an exact zero-price route. SQLite dispatch uses the
+ordinary main-lane owner Attempt in the sidecar's default tenant scope.
+The accepted session, pending roster and one Worker job per member commit under
+the parent Attempt's live claim. Each child uses the shared Session and confirms
+its exact Worker lease before its one model call. The child outcome, Worker and
+owned `swarm.run_results.v1` archive settle together. The final member's
+settlement also terminates the run. A new accepted
+launch can replace the exact terminal run after verifying its Worker and
+sealing its archive through the existing teardown. Exact `run` and `agent`
+queries can still find the earlier result after replacement and restart.
+A replacement Worker does not repeat an already-entered model call. Terminal
+runs created before this archive write retain their current-session result.
+The SQLite mixed-outcome fixture retained 910 bytes of result bodies and 262
+bytes of archive keys across two members before database overhead.
+A local-text roster can give every dependent the same single prerequisite.
+Admission freezes all plans and queues the prerequisite. Its exact terminal
+transaction archives the outcome and releases all dependents with a digest of
+that archive. Each dependent rechecks the archive and the original caller
+before model entry. A confirmed model failure or individual Stop becomes
+prerequisite evidence. An unconfirmed outcome, stopped caller, or whole-run
+cancellation observed during the prerequisite cancels all dependents before
+invocation. An archive or queue conflict rolls back the entire settlement.
+Dependencies with multiple prerequisites or multiple levels, paid routes and
+child tool timelines remain pending. The SQLite fixtures stored 549 bytes for
+one frozen dependent and 1,118 bytes for two, plus a 103-byte prerequisite
+digest proof per dependent Worker. The result body stays in the prerequisite
+archive.
+SQLite status reads authenticate the stored owner before returning either the
+session header or its exact page cut. Older run results keep the same
+owner, conversation and agent checks.
+
 Swarm mailbox receipt timestamps (`submittedAt`, `inputInjectedAt`,
 `inputConfirmedAt`) are Unix epoch **milliseconds**, including numeric-string
 representations; lifecycle times such as `created_at` remain seconds.
@@ -1258,20 +1692,18 @@ representations; lifecycle times such as `created_at` remain seconds.
 
 `POST /api/v4/swarm/runs/<swarm_id>/agents/<agent_id>/stop` (scope
 `agents:swarm`) stops one running agent of the caller's live run and returns
-`{stopped: true, swarmId, agentId}`. It sends the model-facing `kill` tool's
-signal (`lib.swarm.integration.stop_swarm_agent` →
-`MasterOrchestrator.kill_agent`): the agent settles `cancelled` through its
-ordinary abort checkpoints and its coordinator receives that settlement;
-siblings and the run continue, and dependents start with the cancelled
-prerequisite as evidence. `swarm_id` is the exact run identity
-`swarms[].swarm_id` from the background-activity snapshot below, never the
-reusable session key or a task alias, so a later run that reuses the key or
-the agent ID is unreachable from an older row. 404 `swarm_agent_not_found`:
-no live run owned by the caller with that ID lists the agent (another owner's
-run is indistinguishable from none). 409 `swarm_agent_not_running`: the agent
-has no live invocation to signal — it is pending, already settled, or starting
-or finishing an attempt; the detail names the status. Spec:
-`tests/swarm/test_swarm_agent_stop.py`.
+`{stopped: true, swarmId, agentId}`. The Rust resident signals the member's own
+cancellation token and its Worker settles `cancelled` through the fenced
+terminal write. Siblings continue independently. A Stop accepted when a sibling
+has already exposed the member's durable start is carried into the member's
+local registration. The background-activity snapshot publishes the exact run
+as `swarms[].swarm_id` and the reusable session key as `swarms[].swarm_key`.
+The Stop route requires the exact run ID. Another owner's run, a stale run,
+and a run outside the caller's tenant return 404 `swarm_agent_not_found`.
+A member in the current run without a running invocation returns 409
+`swarm_agent_not_running` with its status. The storage-backed HTTP tests in
+`packages/tofu-server/tests/support/swarm_dispatch.rs` exercise cancellation
+and the sibling's terminal result through SQLite and TofuDB.
 
 ### 2.19 Background-activity snapshot
 
@@ -1297,13 +1729,19 @@ Swarm sessions and background commands live in the process that runs their
 conversation, which in the split deployment is the resident execution host,
 not the API process that serves these routes. The snapshot is therefore the
 union of the API's own view and the execution host's, read through the private
-execution control (`lib/tasks_pkg/command_control_runtime.py`,
-`contracts/command_control_v1.json`); swarm status, abort and agent stop reach
+Rust `background_activity` command control operation
+(`contracts/command_control_v1.json`). The API reads its in-process commands
+and the resident snapshot, retaining one command per ID. The command handoff
+captures the conversation identity from the owned Turn so activity stays
+attached after the Turn settles. On Linux, the replacement resident also
+shows commands whose durable launch record and live kernel identity match,
+with their original conversation, PID and start time. Swarm status, abort and
+agent stop reach
 the session the same way, the local process first. When the execution host
 does not confirm, each of these routes answers 503: an unconfirmed view is
 never reported as empty, a live swarm never as unknown, and a control never as
 absent. Spec:
-`tests/swarm/test_swarm_execution_controls.py` (a real second process).
+the owning crate's test suite (a real second process).
 
 ```json
 {
@@ -1363,20 +1801,55 @@ locations follow [the paper-build contract](../PAPER_BUILDS.md).
 
 ### 2.21 Published response files
 
-Existing-file publication uses the task-owned `publish_response_file` capability,
-not an arbitrary HTTP filesystem mount. Types, receipt fields and bounds are
+Ordinary attended chat can use `publish_response_file` for a complete UTF-8
+`.txt`, `.md` or `.markdown` file in its verified managed workspace. Rust binds
+publication to the accepted tenant, owner, conversation and task. It reads a
+regular file with one hard link through pinned descriptors, refuses changed files
+and symlinks, and returns a receipt containing the frozen filename, MIME, byte
+count and SHA-256. Types, receipt fields and bounds are
 owned by [`response_file_v1.schema.json`](../../contracts/response_file_v1.schema.json).
 Artifact metadata/lifecycle, raw/view/export and downloads recheck the live
 conversation owner for every source, including legacy artifacts. Missing, foreign
 or deleted conversations are unavailable. Private bytes are never browser-cached.
-`GET /api/artifacts/{id}/view` previews Markdown as well as HTML/SVG, sharing the PDF body's lazy renderer.
-Raw Markdown HTML stays escaped, missing rendering falls back to escaped source, and the existing view CSP remains authoritative.
-`GET /api/artifacts/{id}/download` is a raw attachment carve-out: verified original
-bytes, safe filename, `nosniff`, and `private, no-store`. HTML/SVG download defaults
-to inert text; `interactive=1` explicitly selects the original executable format
-and carries a warning. Binary-envelope artifacts have no raw/view/source exposure.
-Owned rich actions resolve through `/api/response-assets/artifacts/{id}` with the
-origin conversation; download reads decode the same snapshot, never its source path.
+`GET /api/artifacts/{id}/view` uses the shared Rust artifact document builder
+for owned inline Markdown, HTML and SVG. Markdown uses the escaped-source
+fallback when no rendered body is available. Default previews are private,
+sandboxed HTML with scripts blocked.
+The Rust `GET /api/artifacts/{id}/download` handler serves the original bytes of
+owned inline Markdown, HTML and SVG under a safe attachment filename with
+`nosniff` and `private, no-store`. HTML/SVG downloads use inert text by default.
+`interactive=1` selects the original executable media type and carries a warning.
+Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
+`GET /api/artifacts/{id}/raw` route serves stored Markdown, HTML and SVG as
+inert text after checking the current conversation owner.
+For an owned PPTX attachment, `GET /api/v4/artifacts/{id}/pages` reads the
+slide list and dimensions from its stored presentation XML. The manifest
+reports the stored file digest and dimensions in points.
+`GET /api/v4/artifacts/{id}/pages/{index}` uses a zero-based index and returns
+the selected slide as a PNG data URL with normalized link rectangles. It
+imports only the selected slide and renders it in the isolated Chromium
+process. The document can use media embedded in the slide; scripts and access
+to local files or network resources are blocked. An invalid index or foreign
+artifact returns 404. If the slide cannot be rendered, the route returns
+`503 preview_render_failed`.
+`GET /api/artifacts/{id}/export?format=pdf` checks the same owner and accepts
+only PDF. The Rust browser owner renders an A4 PDF with 14 mm margins in a
+disposable Chromium print process. JavaScript and resource requests outside the
+document are blocked. The attachment uses `private, no-store` and `nosniff`.
+If the isolated renderer is unavailable, the route returns `503 pdf_render_failed`.
+The Rust rich-action endpoint `GET /api/response-assets/artifacts/{id}` requires
+`conversationId` to match the stored origin for an owned artifact. A metadata
+request returns `{artifactId}`. Adding `download=1` rechecks the origin and serves
+the stored bytes with the attachment policy.
+The same download endpoints accept persisted Markdown, plain-text, HTML, SVG and
+supported binary response files in the selected owner storage. They verify the
+publication's owner, filename, media type, byte count and SHA-256. A published
+HTML or SVG file downloads as `text/plain` with a `.txt` suffix by default.
+An explicit `interactive=1` download preserves the original type and filename
+and includes a warning. Both modes deliver the original bytes as an attachment.
+For binary response files,
+the Rust handler decodes the Markdown-backed base64 envelope and serves the
+original bytes with the recorded media type and a safe attachment filename.
 No dependency fetching, directory hosting, storage migration or second lifecycle
 is introduced. Preview/code-consent presentation follows [the render contract](../RENDER_CONTRACT.md#native-rich-responses-and-published-assets).
 
@@ -1392,7 +1865,7 @@ headers; 409 means no transport is configured, 422 means unusable source or a
 failed translation-mode gate, and 404 means no owner-scoped stored PDF. The
 browser entry never acts on an unconfigured transport. Contract and transport
 binding: [PDF translation render](../PDF_TRANSLATION_RENDER.md#http-entry-point),
-`lib/paper/builds/pdf_translation_transport.py`.
+`packages/tofu-paper/src/build_runner/`.
 
 ## 3. Request parsing
 
@@ -1423,25 +1896,24 @@ binding: [PDF translation render](../PDF_TRANSLATION_RENDER.md#http-entry-point)
 
 **Problem:** exporting the browser's bearer credential in an install QR leaks
 account authority, and a source-version badge does not identify a published APK.
-**Decision:** `routes/api_v1/mobile.py` declares authenticated v4 setup adapters;
-`lib/mobile_distribution/` owns credential-free address validation and health
-publication metadata from `android/published-release.json`.
+**Decision** — `packages/tofu-front-rs/host/src/routes/mobile.rs` owns
+authenticated v4 setup, address validation and client availability on health.
 
 - `/api/v4/mobile/connect` and `/connect/link` encode only a server URL and
   optional name. Saved/QR URLs reject userinfo and recognized credential,
   token, cookie and signed-URL fields, including nested percent encoding. Native
   links open review drafts, never save/login commands. Transient SSO navigation
   has a separate admission boundary and cannot be persisted as a profile.
-- `/api/v4/mobile/android`, `/android/link` and `/android/apk` never reflect a
-  browser credential. The phone authenticates independently. Explicit `base`
-  must be a credential-free same-host root without query/fragment; scan pages
-  derive the complete proxy prefix from their own browser location. Local APK
-  bytes are operator-configured, not signature-certified by this route.
-- Health performs no external release lookup or receipt promotion. A custom
-  Android asset needs an explicitly paired version to display a badge; empty or
-  invalid URLs disable the link. iOS remains unavailable without a separately
-  configured signed distribution. Startup-pinned metadata changes only through
-  a reviewed receipt/configuration and normal operator deployment.
+- `/api/v4/mobile/android` builds its download QR through `/android/link`.
+  Explicit `base` must be a credential-free same-host root without query or
+  fragment. For an available local APK an admin GET may mint an expiring
+  `mobile:apk` credential. Missing or unreadable files and invalid ZIP headers
+  return `available: false` without a QR, URL or token. Signature and manifest
+  verification remain publication responsibilities.
+- Health performs no release lookup. It advertises the local APK page or a
+  configured distribution URL. Only the in-tree release output can inherit
+  the Gradle version. A custom URL or file needs an explicitly paired version.
+  iOS is independent. Invalid URLs and URLs bearing credentials are withheld.
 - Release signing rejects the public debug identity. A new private certificate
   requires explicit legacy-device migration. CI verification certifies a local
   APK, not an uploaded asset; publication and downloaded-byte verification are
@@ -1449,17 +1921,17 @@ publication metadata from `android/published-release.json`.
 
 **Alternatives rejected:** credential-bearing bootstrap links, floating latest
 URLs labelled with source versions, and public-key compatibility over update
-integrity. Tests: `test_mobile_connect_security.py`,
-`test_frontend_mobile_connect.py`, `test_visual_mobile_connect.py`,
-`test_mobile_release_metadata.py` and the Android signing/validator suites.
+integrity. Tests: `test_mobile_connect_security`,
+`test_frontend_mobile_connect`, `test_visual_mobile_connect`,
+`test_mobile_release_metadata` and the Android signing/validator suites.
 
 ## Browser crash capture
 
-`routes/api_v1/client_support.py` declares two authenticated v4 intake routes
+`packages/tofu-front-rs/host/src/routes/` declares two authenticated v4 intake routes
 for [browser crash capture](../LOGGING.md#browser-crash-capture); the record
 kind, bounds and both wire shapes live in
 [`client_crash_v1.schema.json`](../../contracts/client_crash_v1.schema.json),
-validated by `lib/logging_pkg/client_crash.py`.
+validated by `packages/tofu-server/src/logging.rs`.
 
 - `POST /api/v4/client/crash-report` takes one `clientCrashReport` (JSON) for a
   previous page instance of the calling tab. It answers `{pageInstanceId,
@@ -1477,20 +1949,20 @@ sends a same-origin page's credentials with its reports, so no public path or
 open-mode exception exists, and the open-mode cross-site guard still refuses
 another site's page. Records carry the authenticated owner; the existing
 `GET /api/v4/mobile/client-report` lists owner-stamped records only to that
-owner. Tests: `tests/api/test_api_v1_client_crash.py`.
+owner. Tests: the owning crate's test suite.
 
 ## 4. Carve-out registry
 
 Some endpoints are **deliberately outside the envelope**. A carve-out is
-legal only if it appears here AND in `tests/api/test_api_contract_drift.py`'s
+legal only if it appears here AND in the owning crate's test suite's
 `CARVE_OUT_FILES` / bare-payload list with a reason.
 
 | What | Where | Why |
 |---|---|---|
-| OpenAI compat | `routes/compat_openai.py` | Emulates the OpenAI wire protocol; an `ok` key corrupts protocol fidelity for third-party SDKs |
+| OpenAI compat | `packages/tofu-front-rs/host/src/routes/` | Emulates the OpenAI wire protocol; an `ok` key corrupts protocol fidelity for third-party SDKs |
 | Alipay notification | `/api/v4/billing/webhooks/alipay` | Provider acknowledgements are plain `success` (200) / `fail` (400); framework form errors still use problems. |
-| Anthropic compat | `routes/compat_anthropic.py` | Same — Anthropic protocol shape |
-| Device bridges | `routes/browser.py`, `routes/_bridge_caller.py`, `routes/desktop.py` | Owner-scoped long-poll protocols parsed by external browser/desktop devices; poll shape is locked outside this repo |
+| Anthropic compat | `packages/tofu-front-rs/host/src/routes/` | Same — Anthropic protocol shape |
+| Device bridges | `packages/tofu-front-rs/host/src/routes/`, `packages/tofu-front-rs/host/src/routes/`, `packages/tofu-front-rs/host/src/routes/` | Owner-scoped long-poll protocols parsed by external browser/desktop devices; poll shape is locked outside this repo |
 | SSE streams | chat stream, agent-run, translate stream, compat streams | `text/event-stream` framing; use `sse_response()` for the canonical headers, never hand-set them |
 | Binary / raw payloads | artifact raw/view/export, paper PDF serving, attachment source, image bytes, podcast audio | `raw_success_response` preserves bytes (including JSON files), Range and leases; v4 failures remain problems |
 | Multipart uploads | `/api/v4/media/attachments`, `/api/v4/videos/upload`, `/api/images/upload`, `/api/paper/upload`, `/api/pdf/parse`, … | FormData in, but the *response* still follows the envelope |
@@ -1506,17 +1978,17 @@ The bridge-secret transport namespace is also deliberately unversioned. In addit
 
 | Guard | What it rejects |
 |---|---|
-| `tests/frontend/test_frontend_api_isolation.py` | Any backend `fetch` outside `frontend/src/api/transport.ts` (including variable-URL bypasses) |
-| `tests/api/test_api_contract_drift.py` | Any ad-hoc `jsonify(` in `routes/**` outside the carve-out registry; per-file count may only decrease; stale baselines must be tightened in the same commit |
-| `tests/api/test_api_contract_*_parity.py` (21 batch suites) | Per-batch wire parity (legacy keys byte-identical; additions only +ok/+error/+request_id) + shipped-source tripwires + front/back coordination anchors for every bare-array migration |
-| `tests/api/test_api_response_safe_route_rollout.py` | `@safe_route` rollout state; documents the handlers that must NOT be decorated (side-effecting except blocks) |
-| `tests/diagnostics/test_request_parser.py` | `BadRequest` → 400 mapping, typed extractors, AST rejection of raw `request.get_json()` calls, and broad-exception misclassification in `routes/**` |
-| `tests/conversation/test_conversation_command_error_taxonomy.py` | Any builtin exception answered with a 4xx in `routes/conversation_sync_v3.py`; an untyped command or read failure answered as anything but a logged, redacted 500 |
-| `tests/conversation/test_conversation_adjacent_error_taxonomy.py` | The same rule for Turn owner review, legacy human guidance and conversation search, on both majors: `BadRequest` keeps 400 + message + `field`; a builtin or a storage protocol failure is a logged 500 |
-| `tests/api/test_research_error_taxonomy.py`, `tests/api_keys/test_production_start_route.py` | The same rule for Research routes and every registered `POST /api/v{1,4}/tasks/start` starter: a builtin fault is a redacted 500, `BadRequest` keeps 400 + `field`, `LifecycleConflict` is 409 and a typed `LifecycleNotFound` (for example a deleted selected Research idea source) is a 404 carrying its message |
-| `tests/api/test_api_v1_service_fault_taxonomy.py` | The same rule for credential reveal, API-key creation, agent run, subscription-adapter accounts, media ingest, billing pages and checkout and database-panel paths: a builtin service fault is a redacted 500, a storage outage keeps the storage taxonomy, typed rejections keep 400 + message (MCP update apply: `tests/mcp_protocol/test_mcp_updates.py`, typed `MCPServerNotFound` → 404) |
+| the owning crate's test suite | Any backend `fetch` outside `frontend/src/api/transport.ts` (including variable-URL bypasses) |
+| the owning crate's test suite | Any ad-hoc `jsonify(` in `routes/**` outside the carve-out registry; per-file count may only decrease; stale baselines must be tightened in the same commit |
+| `packages/tofu-front-rs/host/tests/` (21 batch suites) | Per-batch wire parity (legacy keys byte-identical; additions only +ok/+error/+request_id) + shipped-source tripwires + front/back coordination anchors for every bare-array migration |
+| the owning crate's test suite | `@safe_route` rollout state; documents the handlers that must NOT be decorated (side-effecting except blocks) |
+| the owning crate's test suite | `BadRequest` → 400 mapping, typed extractors, AST rejection of raw `request.get_json()` calls, and broad-exception misclassification in `routes/**` |
+| the owning crate's test suite | Any builtin exception answered with a 4xx in `packages/tofu-front-rs/host/src/routes/`; an untyped command or read failure answered as anything but a logged, redacted 500 |
+| the owning crate's test suite | The same rule for Turn owner review, legacy human guidance and conversation search, on both majors: `BadRequest` keeps 400 + message + `field`; a builtin or a storage protocol failure is a logged 500 |
+| the owning crate's test suite | The same rule for Research routes and every registered `POST /api/v{1,4}/tasks/start` starter: a builtin fault is a redacted 500, `BadRequest` keeps 400 + `field`, `LifecycleConflict` is 409 and a typed `LifecycleNotFound` (for example a deleted selected Research idea source) is a 404 carrying its message |
+| the owning crate's test suite | The same rule for credential reveal, API-key creation, agent run, subscription-adapter accounts, media ingest, billing pages and checkout and database-panel paths: a builtin service fault is a redacted 500, a storage outage keeps the storage taxonomy, typed rejections keep 400 + message (MCP update apply: the owning crate's test suite, typed `MCPServerNotFound` → 404) |
 
-`@safe_route` note: the framework boundary (`server.py`) already converts
+`@safe_route` note: the framework boundary (`tofu-server`) already converts
 uncaught exceptions on `/api/*` to the JSON 500 envelope, so `@safe_route` is
 NOT required for correctness. Adopt it on handlers that currently hand-roll a
 pure `except Exception → api_internal_error(e)` block **only when the block
@@ -1569,23 +2041,27 @@ reporting whether that incarnation confirmed the read; error series carry the
 classified `code` label (see
 [storage operations](../STORAGE_OPERATIONS.md)).
 
-## 6. Adding a new endpoint — checklist
+## 6. Adding a new endpoint
 
 **Backend**
-1. Route lives in `routes/api_v1/<domain>.py` (the canonical surface; legacy
-   `routes/*.py` is maintained, not extended, except UI-only conveniences).
-2. `parse_body()` + `require_*`/`optional_*` for input; never `get_json` digs.
-3. Return via `api_ok` / `api_created` / `api_payload` / `api_error`
-   family; raise `BadRequest` for validation. No bare `jsonify`, no
-   hand-rolled 500.
-4. Arrays wrapped: `api_ok({'items': …})`, never a bare top-level array.
-5. `@api_meta(...)` so `GET /api/openapi.json` stays truthful, and the same
-   operation (with its `x-tofu-route` record) in `contracts/api_v1.yaml`;
-   `python3 scripts/gen_api_v1_contract.py` prints the exact fragment
-   the route implies, then `make contracts` rederives the index and Rust types.
-6. Streaming → `sse_response(gen, …)`; binary → document the carve-out (§4).
+
+1. Define the route registration (method, rule, transport, scopes, owner,
+   handler) in the owning module under `packages/tofu-api-contracts/src/route_registry/`. Add the OpenAPI
+   operation to `contracts/api_v1.paths.yaml`; add any new schema to
+   `packages/tofu-api-contracts/src/openapi_components.rs`. Run `make contracts` to
+   render `api_v1.yaml`, the endpoint index and Rust operation types.
+2. Register the method in the owning module under
+   `packages/tofu-front-rs/host/src/routes/`. Use the shared JSON parsing and
+   validation helpers and pass the authenticated owner to the domain port.
+3. Use `v4_json_response` and the v4 problem helpers for generic JSON routes.
+   Document domain envelopes, binary bodies, and streaming protocols in the
+   owning contract.
+4. Cover the successful HTTP path and relevant request or authorization
+   failure. Use `make contracts-check` to check derived artifacts and the
+   front-host Wave 8 audit to check registration.
 
 **Frontend**
+
 1. Add a method on the retained `Api.<domain>` registry in
    `frontend/src/runtime/sections/api.js`, or update the machine-readable
    contract and regenerate its typed client. Never `fetch('/api/…')` outside
@@ -1615,14 +2091,14 @@ body `{path, conversationId, links: [{turnId, tasks: [title]}]}`, scope `convers
 403 for a lead the caller does not own; titles resolve leniently and unmatched ones are returned, never
 refused) → `{linked, unlinked}`, records `reportLink` in the same schema;
 channel accounts, threads and outbox (`/api/v4/channels/*`,
-`routes/api_v1/channels.py`, behavior [CHANNELS.md](../CHANNELS.md)) →
+`packages/tofu-front-rs/host/src/routes/`, behavior [CHANNELS.md](../CHANNELS.md)) →
 `contracts/channels_v1.schema.json`. See
 [research cycle](../RESEARCH_CYCLE.md) for write-failure, snapshot-size, and checkpoint
 recovery boundaries.
 
 Global Router ([ROUTER.md](../ROUTER.md)) → `contracts/router_v1.schema.json`
 (DTOs generated into `frontend/src/api/router.generated.ts` by
-`scripts/gen_project_coordination_contract.py`; scope `conversations`, owner from
+`scripts/`; scope `conversations`, owner from
 the authenticated principal). `GET /api/v4/router` reads the binding view plus
 `workerModel` and never creates anything; `POST /api/v4/router` (empty body,
 `Idempotency-Key` required) ensures the owner's router home and conversation
@@ -1684,10 +2160,10 @@ push socket means read this again. `coverage` names, per source, `complete`,
 `unsupported` (this build does not derive it, so keep that source's own read).
 503 `office_facts_stopping` answers while the server shuts down.
 
-The bootstrap `contracts/api_v4.yaml` deliberately carries only the API-major
-negotiation operations (its generator rejects other paths); product routes such
-as these are projected from `routes/api_v1/` with `@api_meta` declarations and
-their own domain schema, like every other coordination endpoint.
+The bootstrap `contracts/api_v4.yaml` carries the API-major negotiation
+operations and the native project-dispatch DAG operations. The front host
+serializes that contract for the raw v4 OpenAPI endpoint.
+`contracts/api_v1.yaml` describes the full HTTP surface.
 Restart approval GET includes diagnostic `preparation` per [`restart_preparation_v1.json`](../../contracts/restart_preparation_v1.json): actual phase, elapsed seconds, optional remaining budget and update time; only the executable restart POST grants acceptance.
 
 Native non-streaming Chat completion responses expose `provider_id` from the
@@ -1707,23 +2183,27 @@ other source-decoder policies are separate from this transport boundary.
 
 ## Owned response resource projections
 
-`GET /api/response-surfaces/providers` and `/resources` require the shared auth
-boundary and exactly one context: `runId`, or `conversationId` plus `turnId`.
-Context comes from the mounted task, not rich JSON. No owner/path override or
-duplicate query parameter is accepted. Resources additionally require `provider`
-and optionally a registered `connection` and exact `queue`. Responses are private,
-no-store raw JSON; resource snapshots reuse the rich-response schema definitions.
-The source owner is `routes/response_assets.py`, calling `lib/response_surfaces/__init__.py`.
+`GET /api/response-surfaces/providers` and `/resources` authenticate through
+the shared front door. Both accept `conversationId` and `turnId`, then resolve
+the exact current Attempt and live conversation in the selected owner storage.
+Owner, path and duplicate query parameters are rejected. Resources also
+require `provider` and accept `connection` and `queue`. A queue requires a
+connection. Responses are private, no-store raw JSON.
 
-Providers return `{providers:[{id,connection?,requiresQueue?}]}`. Resources return
-`{version:1,provider,snapshot}` with server read time and provider quantities.
-Unknown capacity stays null; missing pending is not zero. Missing ownership returns
-404, malformed input 400 and provider failure 503 without private transport detail.
-Authenticated ownership is rechecked after external reads. No endpoint submits,
-reserves, cancels or reallocates compute. Existing Turn commands remain the sole
-form-answer write path; read-only resource data grants no write authority.
+The Rust front host returns `{providers:[]}` when the owner has no enabled MCP
+connections or recorded live bridge activity. Configured connections need a
+live resource-catalog binding before the host can confirm their capabilities.
+Discovery without that binding and resource reads return
+`503 resource_unavailable`. Malformed input returns 400 and missing or foreign
+context returns 404. Live resource snapshots use the rich-response schema and
+require another ownership check after the provider read. These routes are
+read-only. Existing Turn commands own form submission.
 
 ### Execution dependency and boot availability
+
+The native `/api/health` `codeFingerprint` uses the SHA-256 of the running
+executable and is cached for the process lifetime. On Linux it hashes the
+running inode, including after a deployment replaces the executable path.
 
 `GET /api/v4/boot` and `/api/health`'s `boot` projection share the
 application's boot verdict, including the verified resident execution dependency.

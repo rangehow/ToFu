@@ -7,10 +7,31 @@
   <title>Tofu UI Lab — Fast Visual Workbench</title>
   <link rel="stylesheet" href="/frontend/src/styles/fonts.css">
   <link rel="stylesheet" href="/static/styles.css">
-  <link rel="stylesheet" href="/static/settings.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/02-image-toolbar.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/06-settings-modal-shell.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/07-settings-providers-onboarding.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/09-cinema-studio.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/21-local-knowledge.css">
+  <link rel="stylesheet" href="/frontend/src/styles/settings/settings.generated.css">
+  <link rel="stylesheet" href="/frontend/src/features/settings/settings-comfort.css">
+  <link rel="stylesheet" href="/frontend/src/features/settings/tools-inventory.css">
+  <link rel="stylesheet" href="/frontend/src/features/model-catalog/model-catalog.css">
   <link rel="stylesheet" href="/static/project-integration.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/14-memory-shell.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/14-memory-panel.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-reader.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-reader-streaming.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-reader-responsive.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-workbench.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-evidence.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-studio.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/04-paper-reader-themes.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/05-paper-report-studio.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/27-world-office.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/38-devices.css">
+  <link rel="stylesheet" href="/frontend/src/surfaces/command-palette/surface.css">
+  <link rel="stylesheet" href="/frontend/src/surfaces/shortcuts-help/surface.css">
+  <link rel="stylesheet" href="/frontend/src/surfaces/resource-hub/surface.css">
   <link rel="stylesheet" href="/frontend/src/conversation/ui/conversation-surface.css">
   <style>
     /* Lab-only isolation helpers: never affect production CSS tokens or cascades. */
@@ -44,6 +65,7 @@
   'use strict';
   const params = new URLSearchParams(location.search);
   const scene = params.get('scene') || 'shell-welcome';
+  const settingsScene = scene === 'settings' || scene === 'settings-subpanels';
   const theme = params.get('theme') || 'tofu';
   const lang = params.get('lang') || 'zh';
 
@@ -84,14 +106,18 @@
   }
 
   function mountShellBase() {
-    const parsed = new DOMParser().parseFromString(shellHtml, 'text/html');
+    // Like the server, inject General before parsing. Its placeholder lives
+    // inside the inert Settings template, outside the body comment walker.
+    const source = settingsScene
+      ? shellHtml.replace('<!-- SETTINGS_PANEL:general -->', () => generalSettingsHtml) : shellHtml;
+    const parsed = new DOMParser().parseFromString(source, 'text/html');
     parsed.querySelectorAll('script').forEach(s => s.remove());
     document.body.replaceChildren(...parsed.body.childNodes);
     document.body.dataset.workspace = 'chat';
     if (window.innerWidth <= 768) {
       document.getElementById('sidebar')?.classList.add('collapsed');
     }
-    // Insert fragments & settings panels in place of server comment placeholders
+    // Insert shell fragments in place of server comment placeholders.
     const comments = [];
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT);
     let node;
@@ -101,10 +127,6 @@
       if (val.includes('APPLICATION_SHELL_FRAGMENT:paper_workspace')) {
         const tmp = document.createElement('div');
         tmp.innerHTML = paperHtml;
-        c.replaceWith(...tmp.childNodes);
-      } else if (val.includes('SETTINGS_PANEL:general')) {
-        const tmp = document.createElement('div');
-        tmp.innerHTML = generalSettingsHtml;
         c.replaceWith(...tmp.childNodes);
       }
     }
@@ -131,6 +153,12 @@
           <div class="conv-item-title">${lang === 'en' ? 'Paper literature digest' : '本周论文速览与笔记'}</div>
         </div>
       `;
+    }
+    const dockPill = document.getElementById('sidebarDevicesPill');
+    if (dockPill) {
+      dockPill.dataset.tone = 'ok';
+      const statusEl = dockPill.querySelector('[data-devices-pill-status]');
+      if (statusEl) statusEl.textContent = lang === 'en' ? '9/11 ready · Colab · 2 drives' : '9/11 项就绪 · Colab · 2 云盘';
     }
   }
 
@@ -170,6 +198,12 @@
         </button>
         <button type="button" class="turn-nav-step" disabled>›</button>
       `;
+    }
+    const dockPill = document.getElementById('sidebarDevicesPill');
+    if (dockPill) {
+      dockPill.dataset.tone = 'ok';
+      const statusEl = dockPill.querySelector('[data-devices-pill-status]');
+      if (statusEl) statusEl.textContent = lang === 'en' ? '9/11 ready · Colab · 2 drives' : '9/11 项就绪 · Colab · 2 云盘';
     }
   }
 
@@ -242,7 +276,7 @@
                         <li>${lang === 'en' ? 'Zero competing button styles or leftover neon accents.' : '彻底统一按钮、开关与弹窗语言，消除多代风格混搭。'}</li>
                         <li>${lang === 'en' ? 'True dark mode parity across Settings, Onboarding, and Composer.' : '暗色模式下设置、引导与输入框全链路统一暖炭色阶。'}</li>
                       </ul>
-                      <pre><code>npm run check:styles &amp;&amp; python3 designs/ui-lab/audit.py --fail-on-warnings</code></pre>
+                      <pre><code>npm run check:styles &amp;&amp; npm run audit:ui -- --fail-on-warnings</code></pre>
                     </div>
                   </div>
                 </div>
@@ -285,29 +319,25 @@
     mountWorldEmptyFixture();
   } else {
     mountShellBase();
+    if (settingsScene) {
+      const { mountSettings } = await import('/designs/ui-lab/surfaces.js');
+      await mountSettings(lang);
+    }
     const isActive = scene === 'shell-active';
     populateConversationBar(isActive);
     if (scene === 'shell-active') {
       mountConversationFixture();
+    } else if (scene === 'desktop-enabled' || scene === 'desktop-uncertain') {
+      populateConversationBar(true);
+      mountConversationFixture();
+      const { mountDesktopControl } = await import('/designs/ui-lab/surfaces.js');
+      await mountDesktopControl(lang, scene === 'desktop-uncertain');
     } else if (scene === 'settings') {
-      const modal = document.getElementById('settingsModal');
-      if (modal) modal.classList.add('open');
-      const firstPane = document.querySelector('#settingsModal .settings-tab-panel, #settingsModal [id^="settingsTab_"]');
-      if (firstPane) {
-        firstPane.classList.add('active');
-        firstPane.style.display = 'block';
-      }
       document.querySelectorAll('#settingsModal .theme-option').forEach(opt => {
         opt.classList.toggle('active', opt.getAttribute('data-theme-value') === theme || opt.dataset.theme === theme);
       });
-      const langSelect = document.getElementById('settingLanguage');
-      if (langSelect) {
-        langSelect.innerHTML = `<option value="${lang}" selected>${lang === 'en' ? 'English' : '简体中文'}</option>`;
-      }
       const autoTitle = document.getElementById('settingAutoGenerateTitle');
       if (autoTitle) autoTitle.checked = true;
-      const hint = document.getElementById('settingsFooterHint');
-      if (hint) hint.textContent = '';
     } else if (scene === 'onboarding') {
       mountOnboardingFixture();
     } else if (scene === 'onboarding-api') {
@@ -344,9 +374,7 @@
       `;
       document.body.appendChild(modal);
     } else if (scene === 'settings-subpanels') {
-      const modal = document.getElementById('settingsModal');
-      if (modal) modal.classList.add('open');
-      const content = modal?.querySelector('.settings-content');
+      const content = document.querySelector('#settingsModal .settings-content');
       if (content) {
         content.innerHTML = `
           <div class="settings-tab-panel active" style="display:block" data-surface="settings-subpanels">
@@ -416,8 +444,6 @@
           </div>
         `;
       }
-      const hint = document.getElementById('settingsFooterHint');
-      if (hint) hint.textContent = '';
     } else if (scene === 'context-cards') {
       populateConversationBar(true);
       const chatInner = document.getElementById('chatInner');
@@ -484,9 +510,469 @@
         const detailsEl = document.getElementById('logCleanDetails');
         if (detailsEl) detailsEl.innerHTML = '<span class="log-clean-tag">• ANSI escapes</span><span class="log-clean-tag">• Repeated trace frames</span>';
       }
+    } else if (scene === 'agent-harness') {
+      populateConversationBar(true);
+      const chatInner = document.getElementById('chatInner');
+      if (chatInner) {
+        chatInner.innerHTML = `
+          <div class="message user" data-surface="conversation-turn">
+            <div class="message-content">
+              <div class="message-header">
+                <span class="message-sender">${lang === 'en' ? 'You' : '你'}</span>
+                <span class="message-time">12:41</span>
+              </div>
+              <div class="message-text"><p>${lang === 'en' ? 'Audit and upgrade the frontend transport, styles, and agent approval cards.' : '帮我重构前端连接层、设计系统与 Agent 审批卡片，降低心智负担。'}</p></div>
+            </div>
+          </div>
+          <div class="message assistant" data-surface="conversation-turn">
+            <div class="message-content">
+              <div class="message-header">
+                <span class="message-sender">Tofu</span>
+                <span class="message-time">12:42</span>
+              </div>
+              <div class="stream-phase"><span>${lang === 'en' ? 'Verifying 3 workspace files · round 4' : '正在验证 3 个工作区文件 · 第 4 轮'}</span></div>
+              <div class="pending-tool-card pending" data-surface="tool-approval">
+                <div class="ptool-header">
+                  <span class="ptool-title">${lang === 'en' ? 'Write file · frontend/src/api/transport.ts' : '写入文件 · frontend/src/api/transport.ts'}</span>
+                  <span class="ptool-badge ptool-badge-pending">${lang === 'en' ? 'Approval required' : '等待批准'}</span>
+                </div>
+                <div class="ptool-body">
+                  <div class="ptool-summary">${lang === 'en' ? 'Update observeHttpFailure to detect RFC 7807 storage_unavailable responses.' : '更新 observeHttpFailure 以识别 RFC 7807 storage_unavailable 响应。'}</div>
+                  <div class="ptool-actions">
+                    <button type="button" class="ptool-btn ptool-btn-approve">${lang === 'en' ? 'Approve' : '批准执行'}</button>
+                    <button type="button" class="ptool-btn ptool-btn-reject">${lang === 'en' ? 'Reject' : '拒绝'}</button>
+                  </div>
+                </div>
+              </div>
+              <div class="hg-card hg-pending" data-surface="human-guidance">
+                <div class="hg-header">
+                  <span class="hg-title">${lang === 'en' ? 'Agent needs a decision' : 'Agent 需要你的决策'}</span>
+                  <span class="hg-badge">${lang === 'en' ? 'Waiting' : '待回复'}</span>
+                </div>
+                <div class="hg-question">${lang === 'en' ? 'Should Command Palette replace ⌘K sidebar search directly?' : '是否将 ⌘K 直接升级为统一命令面板（同时保留侧边栏筛选）？'}</div>
+                <div class="hg-options">
+                  <button type="button" class="hg-opt-btn">${lang === 'en' ? 'Yes, unified ⌘K palette' : '是，升级为统一 ⌘K 命令面板'}</button>
+                  <button type="button" class="hg-opt-btn">${lang === 'en' ? 'Keep separate shortcut' : '保留独立快捷键'}</button>
+                </div>
+              </div>
+              <div class="message-text">
+                <p>${lang === 'en' ? 'All transport contracts and theme tokens are aligned.' : '所有前后端连接契约与三套主题 Token 已完成对齐。'}</p>
+                <div class="code-block-wrapper">
+                  <div class="code-header">
+                    <span class="code-lang">bash</span>
+                    <button type="button" class="code-copy-btn">${lang === 'en' ? 'Copy' : '复制'}</button>
+                  </div>
+                  <pre><code>npm run check:styles && node scripts/ui_lab_audit.mjs --fail-on-warnings</code></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      // Preview the unified connectivity status banner host cleanly stacked at the top edge.
+      const connHost = document.createElement('div');
+      connHost.id = 'tofu-connectivity-host';
+      connHost.className = 'tofu-connectivity-host';
+      connHost.setAttribute('data-surface', 'connectivity-status');
+      connHost.setAttribute('data-surface-owner', 'frontend/src/connectivity-banner-host.ts');
+      connHost.innerHTML = `
+        <div class="tofu-connectivity-banner tofu-connectivity-banner--warning" role="status">
+          <span class="tofu-connectivity-banner__text">${lang === 'en' ? 'Local storage is recovering — writes are paused briefly and will retry automatically.' : '本地数据库正在恢复，短暂暂停写入并将自动重试。'}</span>
+          <div class="tofu-connectivity-banner__actions">
+            <button type="button" class="tofu-connectivity-banner__btn">${lang === 'en' ? 'Retry' : '立即重试'}</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(connHost);
+    } else if (scene === 'command-palette') {
+      populateConversationBar(true);
+      const dlg = document.createElement('dialog');
+      dlg.id = 'commandPaletteDialog';
+      dlg.className = 'cp-dialog';
+      dlg.setAttribute('data-surface', 'command-palette');
+      dlg.setAttribute('data-surface-owner', 'frontend/src/surfaces/command-palette/index.ts');
+      dlg.setAttribute('open', '');
+      dlg.innerHTML = `
+        <div class="cp-shell" data-part="frame">
+          <div class="cp-input-row" data-part="search">
+            <span class="cp-search-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </span>
+            <input type="search" class="cp-input" value="" placeholder="${lang === 'en' ? 'Jump to conversation, setting, mode, or action…' : '搜索对话、设置项、模式或快捷操作…'}" aria-label="Command palette">
+            <kbd class="cp-esc-hint">Esc</kbd>
+          </div>
+          <div class="cp-list" role="listbox" data-part="results">
+            <div class="cp-group-label">${lang === 'en' ? 'Quick Actions' : '快捷操作'}</div>
+            <button type="button" class="cp-item" role="option" aria-selected="true">
+              <span class="cp-item-main">
+                <span class="cp-item-title">${lang === 'en' ? 'New Chat' : '新建对话'}</span>
+                <span class="cp-item-sub">${lang === 'en' ? 'Start a fresh conversation' : '开始一段新的对话'}</span>
+              </span>
+              <kbd class="cp-item-kbd">⌘N</kbd>
+            </button>
+            <button type="button" class="cp-item" role="option" aria-selected="false">
+              <span class="cp-item-main">
+                <span class="cp-item-title">${lang === 'en' ? 'Open Settings' : '打开设置'}</span>
+                <span class="cp-item-sub">${lang === 'en' ? 'Models, MCP tools, providers & themes' : '模型路由、MCP 工具、供应商与主题'}</span>
+              </span>
+              <kbd class="cp-item-kbd">⌘,</kbd>
+            </button>
+            <div class="cp-group-label">${lang === 'en' ? 'Conversations' : '最近对话'}</div>
+            <button type="button" class="cp-item" role="option" aria-selected="false">
+              <span class="cp-item-main">
+                <span class="cp-item-title">${lang === 'en' ? 'Frontend Architecture & Design Audit' : '前端架构与交互视觉升级'}</span>
+                <span class="cp-item-sub">Tofu · 14 turns</span>
+              </span>
+            </button>
+          </div>
+          <div class="cp-footer" data-part="footer">
+            <div class="cp-footer-hints">
+              <span><kbd>↑↓</kbd> ${lang === 'en' ? 'Navigate' : '选择'}</span>
+              <span><kbd>↵</kbd> ${lang === 'en' ? 'Run' : '执行'}</span>
+              <span><kbd>Esc</kbd> ${lang === 'en' ? 'Close' : '关闭'}</span>
+            </div>
+            <span>3 ${lang === 'en' ? 'results' : '项结果'}</span>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(dlg);
+    } else if (scene === 'harness-execution') {
+      populateConversationBar(true);
+      const chatInner = document.getElementById('chatInner');
+      if (chatInner) {
+        chatInner.innerHTML = `
+          <div class="message assistant" data-surface="conversation-turn">
+            <div class="message-content">
+              <div class="message-header">
+                <span class="message-sender">Tofu</span>
+                <span class="message-time">03:12</span>
+              </div>
+              <div class="ptool-turn" data-batch-size="3">
+                <div class="ptool-turn-head">
+                  <span class="ptool-turn-rno">#1</span>
+                  <span>${lang === 'en' ? 'Tool round · 3 calls' : '工具执行轮次 · 3 次调用'}</span>
+                </div>
+                <div class="ptool-tool-search-block">
+                  <div class="ptool-tool-search-header">
+                    <span class="ptool-tool-search-name">${lang === 'en' ? 'tool_search · css token gate' : 'tool_search · 样式 Token 门禁'}</span>
+                    <span class="ptool-tool-search-count">2</span>
+                  </div>
+                  <div class="ptool-tool-search-results">
+                    <div class="ptool-tool-search-card">
+                      <div class="ptool-tool-search-card-head">
+                        <span class="ptool-tool-search-name">read_file</span>
+                        <span class="ptool-tool-search-namespace">workspace</span>
+                      </div>
+                      <div class="ptool-tool-search-desc">${lang === 'en' ? 'Read source files cleanly with line bounds.' : '按行范围读取工作区源码文件。'}</div>
+                    </div>
+                    <div class="ptool-tool-search-card">
+                      <div class="ptool-tool-search-card-head">
+                        <span class="ptool-tool-search-name">run_command</span>
+                        <span class="ptool-tool-search-namespace">shell</span>
+                      </div>
+                      <div class="ptool-tool-search-desc">${lang === 'en' ? 'Execute verification gates and tests.' : '执行构建校验与自动化测试门禁。'}</div>
+                    </div>
+                  </div>
+                </div>
+                <div class="code-exec-block code-exec-ok">
+                  <div class="code-exec-header">
+                    <span class="code-exec-label">npm run check:styles</span>
+                    <span class="code-exec-status">exit 0</span>
+                  </div>
+                  <pre class="code-exec-cmd"><code>npm run generate:styles &amp;&amp; npm run check:styles</code></pre>
+                  <pre class="code-exec-output"><code>style-token gate: clean (178 gated files, 10 unchanged legacy copies)</code></pre>
+                </div>
+                <div class="bdiff-block">
+                  <div class="bdiff-line bdiff-ctx"><span class="bdiff-sign"> </span><code>.hg-option-card {</code></div>
+                  <div class="bdiff-line bdiff-del"><span class="bdiff-sign">-</span><code>  color: #e2e8f0; background: rgba(99, 102, 241, 0.06);</code></div>
+                  <div class="bdiff-line bdiff-add"><span class="bdiff-sign">+</span><code>  color: var(--text-primary); background: var(--surface-control);</code></div>
+                  <div class="bdiff-line bdiff-ctx"><span class="bdiff-sign"> </span><code>}</code></div>
+                </div>
+              </div>
+              <div class="hg-card hg-pending" data-surface="human-guidance">
+                <div class="hg-header">
+                  <span class="hg-title">${lang === 'en' ? 'Confirm next optimization wave' : '确认下一阶段优化策略'}</span>
+                  <span class="hg-badge">${lang === 'en' ? 'Decision' : '待确认'}</span>
+                </div>
+                <div class="hg-options-grid">
+                  <div class="hg-option-group">
+                    <button type="button" class="hg-option-card hg-selected">
+                      <span class="hg-opt-label">${lang === 'en' ? 'Tokenize all Agent Harness cards' : '统一全部 Agent 执行卡片 Token'}</span>
+                      <span class="hg-opt-desc">${lang === 'en' ? 'Eliminate hardcoded dark-slate diffs & guidance boxes.' : '消除暗紫硬编码 Diff 与交互卡片。'}</span>
+                    </button>
+                  </div>
+                  <div class="hg-option-group">
+                    <button type="button" class="hg-option-card">
+                      <span class="hg-opt-label">${lang === 'en' ? 'Keep legacy diffs' : '保留旧版 Diff 样式'}</span>
+                      <span class="hg-opt-desc">${lang === 'en' ? 'Skip diff panel unification.' : '仅调整外壳，不改动 Diff 与终端。'}</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="hg-freetext-wrap">
+                  <textarea class="hg-textarea" placeholder="${lang === 'en' ? 'Add extra guidance…' : '补充额外说明…'}"></textarea>
+                  <div class="hg-freetext-actions">
+                    <button type="button" class="hg-submit-btn">${lang === 'en' ? 'Submit Guidance' : '提交回复'}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      const banner = document.getElementById('logCleanBanner');
+      if (banner) {
+        banner.style.display = 'flex';
+        const infoEl = document.getElementById('logCleanInfo');
+        if (infoEl) infoEl.innerHTML = `<strong>${lang === 'en' ? 'Log noise detected' : '检测到冗余日志'}</strong> · ${lang === 'en' ? 'Trim 68% before sending' : '发送前可精简 68% 噪音'}`;
+      }
+    } else if (scene === 'shortcuts-help') {
+      populateConversationBar(true);
+      const dlg = document.createElement('dialog');
+      dlg.id = 'shortcutsHelpDialog';
+      dlg.className = 'sh-dialog';
+      dlg.setAttribute('data-surface', 'shortcuts-help');
+      dlg.setAttribute('data-surface-owner', 'frontend/src/surfaces/shortcuts-help/index.ts');
+      dlg.setAttribute('open', '');
+      dlg.innerHTML = `
+        <div class="sh-shell" data-part="frame">
+          <header class="sh-header" data-part="header">
+            <div class="sh-title-group">
+              <h2 class="sh-title">${lang === 'en' ? 'Keyboard Shortcuts' : '键盘快捷键'}</h2>
+              <span class="ui-badge">⌘/</span>
+            </div>
+            <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${lang === 'en' ? 'Close' : '关闭'}</button>
+          </header>
+          <div class="sh-body" data-part="sections">
+            <section class="sh-section">
+              <h3 class="sh-section-title">${lang === 'en' ? 'Navigation & Commands' : '导航与命令'}</h3>
+              <ul class="sh-list">
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Open Command Palette' : '打开统一命令面板'}</span><span class="sh-keys"><kbd>⌘</kbd><kbd>K</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Full-Text Search' : '全文搜索历史对话'}</span><span class="sh-keys"><kbd>⌘</kbd><kbd>⇧</kbd><kbd>F</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Toggle Sidebar' : '切换侧边栏显示'}</span><span class="sh-keys"><kbd>⌘</kbd><kbd>B</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Open Settings' : '打开设置'}</span><span class="sh-keys"><kbd>⌘</kbd><kbd>,</kbd></span></li>
+              </ul>
+            </section>
+            <section class="sh-section">
+              <h3 class="sh-section-title">${lang === 'en' ? 'Conversation & Composer' : '对话与编辑'}</h3>
+              <ul class="sh-list">
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Send Message' : '发送消息'}</span><span class="sh-keys"><kbd>Enter</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Insert Newline' : '输入框换行'}</span><span class="sh-keys"><kbd>⇧</kbd><kbd>Enter</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Close Modal / Overlay' : '关闭当前弹窗 / 浮层'}</span><span class="sh-keys"><kbd>Esc</kbd></span></li>
+              </ul>
+            </section>
+          </div>
+          <footer class="sh-footer" data-part="footer">
+            <span>${lang === 'en' ? 'Tip: press ⌘K anytime to search every command' : '提示：随时按 ⌘K 搜索所有命令与设置'}</span>
+            <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${lang === 'en' ? 'Open Command Palette' : '打开命令面板'}</button>
+          </footer>
+        </div>
+      `;
+      document.body.appendChild(dlg);
+    } else if (scene === 'modals-parity') {
+      populateConversationBar(true);
+      const { mountMemory } = await import('/designs/ui-lab/surfaces.js');
+      await mountMemory(lang);
+    } else if (scene === 'paper-progress') {
+      populateConversationBar(true);
+      mountConversationFixture();
+      const { mountPaperProgress } = await import('/designs/ui-lab/surfaces.js');
+      await mountPaperProgress(lang);
+    } else if (scene === 'resource-hub' || scene === 'resource-colab-setup' || scene === 'resource-detail-drawer') {
+      document.body.dataset.workspace = 'devices';
+      document.querySelectorAll('.chat-wrapper, .input-area').forEach(el => { el.style.display = 'none'; });
+      const dockPill = document.getElementById('sidebarDevicesPill');
+      if (dockPill) dockPill.setAttribute('aria-current', 'page');
+      const host = document.getElementById('devicesPageContainer');
+      if (host) {
+        host.setAttribute('data-surface', 'resource-hub');
+        host.setAttribute('data-surface-owner', 'frontend/src/surfaces/resource-hub/index.ts');
+        host.innerHTML = `
+          <section class="rh-shell" aria-labelledby="resourceHubTitle">
+            <header class="rh-topbar" data-part="header">
+              <div class="rh-topbar__left">
+                <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">← ${tr('topbar.backToChat', '返回对话')}</button>
+                <span class="rh-topbar__sep" aria-hidden="true"></span>
+                <h1 class="rh-topbar__title" id="resourceHubTitle">${tr('devicesPage.hub.title', '统一资源中心')}</h1>
+                <span class="rh-sync-pill"><span class="rh-sync-pill__dot"></span><span>${lang === 'en' ? '9/11 ready' : '9/11 项就绪'}</span></span>
+              </div>
+              <div class="rh-topbar__right">
+                <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.colab.refresh', '刷新清单')}</button>
+                <button type="button" class="ui-btn ui-btn--primary ui-btn--sm">+ ${tr('devicesPage.hub.connectTitle', '接入新资源')}</button>
+              </div>
+            </header>
+            <div class="rh-command-strip" data-part="toolbar">
+              <nav class="rh-seg-bar">
+                <button type="button" class="rh-seg rh-seg--active" aria-pressed="true"><span>${tr('devicesPage.hub.cat.all', '全部资源')}</span><span class="rh-seg__count">11</span></button>
+                <button type="button" class="rh-seg" aria-pressed="false"><span>${tr('devicesPage.hub.cat.nodes', '节点')}</span><span class="rh-seg__count">2/2</span></button>
+                <button type="button" class="rh-seg" aria-pressed="false"><span>${tr('devicesPage.hub.cat.compute', '算力')}</span><span class="rh-seg__count">2/2</span></button>
+                <button type="button" class="rh-seg" aria-pressed="false"><span>${tr('devicesPage.hub.cat.storage', '云盘与存储')}</span><span class="rh-seg__count">3/4</span></button>
+                <button type="button" class="rh-seg" aria-pressed="false"><span>${tr('devicesPage.hub.cat.network', '网络')}</span><span class="rh-seg__count">2/3</span><span class="rh-seg__dot-warn"></span></button>
+                <button type="button" class="rh-seg" aria-pressed="false"><span>${tr('devicesPage.hub.cat.subscriptions', '订阅与连接器')}</span><span class="rh-seg__count">4/4</span></button>
+              </nav>
+              <div class="rh-filter-row">
+                <div class="rh-search">
+                  <span class="rh-search__icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+                  <input type="search" class="rh-search__input" placeholder="${tr('devicesPage.hub.searchPlaceholder', '搜索节点、GPU、Google Colab、云盘…')}">
+                </div>
+                <div class="rh-status-pills">
+                  <button type="button" class="rh-pill-btn" aria-pressed="true">${tr('memory.all', '全部')}</button>
+                  <button type="button" class="rh-pill-btn" aria-pressed="false">${tr('devicesPage.hub.onlyOnline', '仅看可用')}</button>
+                  <button type="button" class="rh-pill-btn" aria-pressed="false">${tr('devicesPage.hub.onlyAttention', '仅看待处理')} (1)</button>
+                </div>
+                <div class="rh-highlights">
+                  <span class="rh-highlight rh-highlight--ok">${tr('devicesPage.colab.allocatedReady', 'Colab 算力已就绪')}</span>
+                  <span class="rh-highlight">2 GPU</span>
+                  <span class="rh-highlight">${lang === 'en' ? '2 drives' : '2 云盘'}</span>
+                  <span class="rh-highlight rh-highlight--agent">${tr('devicesPage.hub.agentAwareChip', '大模型已自动感知')}</span>
+                </div>
+              </div>
+            </div>
+            <div class="rh-sections" data-part="grid">
+              <section class="rh-section">
+                <header class="rh-section__head"><h2 class="rh-section__title">${tr('devicesPage.hub.cat.compute', '算力')}</h2><span class="rh-section__count">2</span></header>
+                <div class="rh-grid">
+                  <article class="rh-card">
+                    <div class="rh-card__head">
+                      <span class="rh-card__icon rh-card__icon--compute"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg></span>
+                      <div class="rh-card__identity"><h3 class="rh-card__name">Google Colab</h3><span class="rh-card__provider">Google / Gemini · Gemini AI Pro</span></div>
+                      <span class="rh-card__status"><span class="rh-status-dot rh-status-dot--online"></span><span>${tr('devicesPage.hub.status.online', '在线')}</span></span>
+                    </div>
+                    <p class="rh-card__summary">${lang === 'en' ? 'Connected · 1 ready A100 runtime · Agent can execute Python/GPU directly.' : '已连接 · 1 个 A100 运行时就绪 · 大模型免审批直接调用。'}</p>
+                    <div class="rh-specs"><span class="rh-spec"><span class="rh-spec__label">OAuth</span><span class="rh-spec__value rh-spec__value--accent">Connected</span></span><span class="rh-spec"><span class="rh-spec__label">Runtime</span><span class="rh-spec__value">A100 80GB</span></span></div>
+                    <div class="rh-card__footer"><div class="rh-card__actions"><button type="button" class="ui-btn ui-btn--primary ui-btn--sm">${tr('devicesPage.hub.actionManageColab', '管理 Colab 算力')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.resources.openInChat', '在对话中使用')}</button></div></div>
+                  </article>
+                  <article class="rh-card">
+                    <div class="rh-card__head">
+                      <span class="rh-card__icon rh-card__icon--nodes"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span>
+                      <div class="rh-card__identity"><h3 class="rh-card__name">Lab Workstation · A100</h3><span class="rh-card__provider">Ubuntu 24.04 · Direct LAN</span></div>
+                      <span class="rh-card__status"><span class="rh-status-dot rh-status-dot--online"></span><span>${tr('devicesPage.hub.status.online', '在线')}</span></span>
+                    </div>
+                    <p class="rh-card__summary">${lang === 'en' ? 'Full permissions active · Python, CUDA 12.6, Docker ready.' : '全权限已拉满 · Python、CUDA 12.6、Docker 就绪。'}</p>
+                    <div class="rh-specs"><span class="rh-spec"><span class="rh-spec__label">CPU</span><span class="rh-spec__value">32C</span></span><span class="rh-spec"><span class="rh-spec__label">RAM</span><span class="rh-spec__value">128 GiB</span></span><span class="rh-spec"><span class="rh-spec__label">GPU</span><span class="rh-spec__value rh-spec__value--accent">2× A100</span></span></div>
+                    <div class="rh-card__footer"><div class="rh-card__actions"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.hub.actionDetails', '详情与权限')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.resources.openInChat', '在对话中使用')}</button></div><span class="rh-card__latency">12 ms</span></div>
+                  </article>
+                </div>
+              </section>
+              <section class="rh-section">
+                <header class="rh-section__head"><h2 class="rh-section__title">${tr('devicesPage.hub.cat.storage', '云盘与存储')}</h2><span class="rh-section__count">3</span></header>
+                <div class="rh-grid">
+                  <article class="rh-card">
+                    <div class="rh-card__head">
+                      <span class="rh-card__icon rh-card__icon--storage"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span>
+                      <div class="rh-card__identity"><h3 class="rh-card__name">Google Drive · Research</h3><span class="rh-card__provider">Google One · Gemini AI Pro</span></div>
+                      <span class="rh-card__status"><span class="rh-status-dot rh-status-dot--online"></span><span>${tr('devicesPage.hub.status.online', '在线')}</span></span>
+                    </div>
+                    <p class="rh-card__summary">${lang === 'en' ? 'Mounted cloud drive · Agent can read & write via resource_storage.' : '已挂载云盘 · 大模型可直接读写文件。'}</p>
+                    <code class="rh-card__path">/mnt/gdrive/research-papers</code>
+                    <div class="rh-specs"><span class="rh-spec"><span class="rh-spec__label">Access</span><span class="rh-spec__value">Read / Write</span></span></div>
+                    <div class="rh-card__footer"><div class="rh-card__actions"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.hub.actionProbe', '连通探测')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.resources.openInChat', '在对话中使用')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.hub.actionDetails', '详情与权限')}</button></div><span class="rh-card__latency">18 ms</span></div>
+                  </article>
+                  <article class="rh-card">
+                    <div class="rh-card__head">
+                      <span class="rh-card__icon rh-card__icon--storage"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></span>
+                      <div class="rh-card__identity"><h3 class="rh-card__name">Home Storage (TofuDB)</h3><span class="rh-card__provider">Tofu Home</span></div>
+                      <span class="rh-card__status"><span class="rh-status-dot rh-status-dot--online"></span><span>${tr('devicesPage.hub.status.online', '在线')}</span></span>
+                    </div>
+                    <p class="rh-card__summary">TofuDB · 420 GiB free</p>
+                    <div class="rh-meter-block"><div class="rh-meter-block__head"><span>Free</span><strong>420 GiB / 1.0 TiB</strong></div><div class="rh-meter"><div class="rh-meter__fill" style="width:58%"></div></div></div>
+                    <div class="rh-card__footer"><div class="rh-card__actions"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.hub.actionConfigure', '前往配置')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.hub.actionDetails', '详情与权限')}</button></div></div>
+                  </article>
+                  <article class="rh-card">
+                    <div class="rh-card__head">
+                      <span class="rh-card__icon rh-card__icon--storage"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span>
+                      <div class="rh-card__identity"><h3 class="rh-card__name">Cloudflare R2 Datasets</h3><span class="rh-card__provider">S3 / R2 Object Storage</span></div>
+                      <span class="rh-card__status"><span class="rh-status-dot rh-status-dot--online"></span><span>${tr('devicesPage.hub.status.online', '在线')}</span></span>
+                    </div>
+                    <p class="rh-card__summary">${lang === 'en' ? 'Shared training datasets & model checkpoints.' : '训练数据集与模型权重共享存储桶。'}</p>
+                    <code class="rh-card__path">s3://tofu-datasets-prod/benchmarks</code>
+                    <div class="rh-card__footer"><div class="rh-card__actions"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.hub.actionProbe', '连通探测')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.resources.openInChat', '在对话中使用')}</button></div><span class="rh-card__latency">42 ms</span></div>
+                  </article>
+                </div>
+              </section>
+            </div>
+          </section>
+        `;
+      }
+      if (scene === 'resource-colab-setup') {
+        const dlg = document.createElement('dialog');
+        dlg.className = 'ui-dialog rh-colab-dialog';
+        dlg.innerHTML = `
+          <div class="ui-dialog__header">
+            <h2 class="ui-dialog__title">Google Colab</h2>
+          </div>
+          <div class="ui-dialog__body">
+            <div class="rh-colab">
+              <div class="rh-colab__setup">
+                <p class="rh-colab__lead">${tr('devicesPage.colab.guiIntro', '直接在这里完成 Google Colab OAuth 配置，无需登录服务器手改配置文件。')}</p>
+                <div class="rh-colab__step">
+                  <div class="rh-colab__step-head"><span class="rh-colab__step-num">1</span><strong>${tr('devicesPage.colab.stepRedirect', '将此回调地址添加到 Google Cloud OAuth 客户端')}</strong></div>
+                  <div class="rh-colab__copy-row"><code class="rh-colab__uri">http://localhost:8000/api/v4/resources/colab/oauth/callback</code><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.wizard.copy', '复制')}</button></div>
+                  <div class="rh-colab__hint-row"><span class="devices-muted">${tr('devicesPage.colab.consoleHint', '在 Google Cloud 创建 Web 应用 OAuth 2.0 客户端 ID 并启用 Colaboratory API。')}</span><a class="rh-colab__ext-link" href="#">${tr('devicesPage.colab.openConsole', '打开 Google Cloud 凭据页 ↗')}</a></div>
+                </div>
+                <div class="rh-colab__step">
+                  <div class="rh-colab__step-head"><span class="rh-colab__step-num">2</span><strong>${tr('devicesPage.colab.stepCredentials', '导入下载的 JSON 或填写 Client ID 与 Secret')}</strong></div>
+                  <div class="rh-colab__mode-tabs"><button type="button" class="ui-btn ui-btn--primary ui-btn--sm">${tr('devicesPage.colab.modeJson', '上传 / 粘贴 JSON（推荐）')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.colab.modeManual', '手动填写')}</button></div>
+                  <div class="rh-colab__upload-row"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.colab.uploadJson', '选择 client_secret.json 文件')}</button><span class="devices-muted">${tr('devicesPage.colab.jsonFileHint', '或直接粘贴 JSON 内容到下方')}</span></div>
+                  <textarea class="rh-colab__textarea" rows="4" placeholder='{"web":{"client_id":"...apps.googleusercontent.com","client_secret":"GOCSPX-..."}}'></textarea>
+                </div>
+                <div class="rh-colab__actions"><button type="button" class="ui-btn ui-btn--primary">${tr('devicesPage.colab.saveConfig', '保存配置并继续')}</button></div>
+              </div>
+            </div>
+          </div>
+          <div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">${tr('common.close', '关闭')}</button></div>
+        `;
+        document.body.appendChild(dlg);
+        dlg.showModal();
+      } else if (scene === 'resource-detail-drawer') {
+        const dlg = document.createElement('dialog');
+        dlg.className = 'ui-dialog ui-drawer devices-drawer-shell';
+        dlg.innerHTML = `
+          <div class="ui-dialog__header">
+            <h2 class="ui-dialog__title devices-drawer__title">Lab Workstation · A100</h2>
+            <button type="button" class="ui-btn ui-btn--ghost ui-btn--icon" aria-label="${tr('devicesPage.drawer.close', '关闭')}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+          </div>
+          <div class="ui-dialog__body">
+            <div class="devices-drawer">
+              <div class="devices-drawer__head ui-row ui-row--between ui-row--wrap">
+                <div class="devices-status"><div class="devices-status__main devices-status__main--online"><span class="devices-dot devices-dot--online"></span><span>${tr('devicesPage.state.online', '已连接')}</span></div></div>
+                <div class="ui-row devices-drawer__actions"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.drawer.rename', '重命名')}</button><button type="button" class="ui-btn ui-btn--danger ui-btn--sm">${tr('devicesPage.drawer.remove', '移除')}</button></div>
+              </div>
+              <section class="devices-drawer__section devices-drawer__overview">
+                <h3>${tr('devicesPage.drawer.overviewTitle', '硬件与运行概况')}</h3>
+                <div class="devices-drawer__stats">
+                  <div class="devices-drawer__stat"><span class="devices-drawer__stat-label">CPU</span><strong class="devices-drawer__stat-value">32 Cores</strong></div>
+                  <div class="devices-drawer__stat"><span class="devices-drawer__stat-label">RAM</span><strong class="devices-drawer__stat-value">128 GiB</strong></div>
+                  <div class="devices-drawer__stat"><span class="devices-drawer__stat-label">GPU</span><strong class="devices-drawer__stat-value">2× A100</strong><span class="devices-drawer__stat-sub">80 GiB</span></div>
+                  <div class="devices-drawer__stat"><span class="devices-drawer__stat-label">${tr('devicesPage.drawer.rtt', '延迟')}</span><strong class="devices-drawer__stat-value">12 ms</strong></div>
+                </div>
+                <div class="rh-meter-block"><div class="rh-meter-block__head"><span>${tr('devicesPage.drawer.diskCapacity', '可用存储空间')}</span><strong>1.4 TiB / 2.0 TiB</strong></div><div class="rh-meter"><div class="rh-meter__fill" style="width:30%"></div></div></div>
+                <div class="devices-drawer__runtimes"><span class="devices-drawer__stat-label">${tr('devicesPage.fabric.runtimes', '已安装运行环境')}</span><div class="devices-drawer__pills"><span class="devices-drawer__pill">python 3.12</span><span class="devices-drawer__pill">cuda 12.6</span><span class="devices-drawer__pill">docker</span><span class="devices-drawer__pill">rust</span><span class="devices-drawer__pill">node 22</span></div></div>
+              </section>
+              <section class="devices-drawer__section">
+                <div class="devices-drawer__section-head">
+                  <h3>${tr('devicesPage.drawer.caps', '能力与权限')}</h3>
+                  <button type="button" class="ui-btn ui-btn--primary ui-btn--sm">${tr('devicesPage.drawer.enableAllPerms', '一键拉满全权限')}</button>
+                </div>
+                <p class="devices-note">${tr('devicesPage.drawer.fullTrustSaved', '已开启全部能力权限，大模型可直接调用。')}</p>
+              </section>
+              <details class="devices-drawer__tech">
+                <summary class="ui-disclosure devices-drawer__tech-summary">${tr('devicesPage.drawer.techDetails', '连接与底层诊断信息')}</summary>
+                <dl class="devices-drawer__facts"><div class="devices-drawer__fact"><dt>OS</dt><dd>Ubuntu 24.04 x86_64</dd></div></dl>
+              </details>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(dlg);
+        dlg.showModal();
+      }
     } else if (scene === 'paper-empty') {
       document.body.dataset.workspace = 'paper';
       const paper = document.getElementById('paperModeContainer');
+      const paperTpl = document.getElementById('paperModeContainerTemplate');
+      if (paper && paperTpl && 'content' in paperTpl && paper.contains(paperTpl)) {
+        paper.insertBefore(paperTpl.content, paperTpl);
+        paperTpl.remove();
+      }
       if (paper) paper.style.display = 'flex';
       document.querySelectorAll('.chat-wrapper, .input-area').forEach(el => { el.style.display = 'none'; });
       const viewer = document.getElementById('paperPdfViewer');
@@ -640,11 +1126,13 @@
       ['topbar-title', '.topbar-title'],
       ['new-chat-btn', '.new-chat-btn'],
       ['composer-box', '.input-box'],
+      ['desktop-revoke', '#desktopControlNotice:not([hidden]) button:not(:disabled)'],
       ['search-toggle', '.search-mode-toggle'],
       ['send-btn', '#sendBtn'],
       ['settings-panel', '#settingsModal.open .settings-panel'],
       ['settings-header', '#settingsModal.open .settings-header h3'],
       ['settings-tab-active', '#settingsModal.open .settings-tab.active'],
+      ['settings-language', '#settingsModal.open #settingsTab_general.active #settingLanguage'],
       ['settings-save', '#settingsModal.open .settings-footer .btn-primary'],
       ['settings-cancel', '#settingsModal.open .settings-footer .btn-secondary'],
       ['onboarding-modal', '#onboardingModal .ob-modal'],
@@ -658,12 +1146,63 @@
       ['context-fwd-banner', '.forwarded-msg-banner .forwarded-msg-label'],
       ['context-ref-chip', '.conv-ref-chip-title'],
       ['log-clean-banner', '#logCleanBanner .log-clean-banner-info'],
+      ['approval-card', '.pending-tool-card'],
+      ['approval-title', '.pending-tool-card .ptool-title'],
+      ['approval-approve-btn', '.pending-tool-card .ptool-btn-approve'],
+      ['guidance-card', '.hg-card'],
+      ['guidance-question', '.hg-card .hg-question'],
+      ['stream-phase', '.stream-phase'],
+      ['connectivity-banner', '.tofu-connectivity-banner'],
+      ['connectivity-action', '.tofu-connectivity-banner__btn'],
+      ['cmd-palette-dialog', '#commandPaletteDialog'],
+      ['cmd-palette-active-item', '#commandPaletteDialog .cp-item[aria-selected="true"] .cp-item-title'],
+      ['sh-dialog', '#shortcutsHelpDialog'],
+      ['sh-title', '#shortcutsHelpDialog .sh-title'],
+      ['bdiff-block', '.bdiff-block'],
+      ['bdiff-add', '.bdiff-add code'],
+      ['bdiff-del', '.bdiff-del code'],
+      ['tool-search-name', '.ptool-tool-search-card .ptool-tool-search-name'],
+      ['hg-option-label', '.hg-option-card .hg-opt-label'],
+      ['hg-textarea', '.hg-textarea'],
+      ['hg-submit-btn', '.hg-submit-btn'],
+      ['active-reply', '.assistant .conversation-turn-blocks p'],
+      ['paper-search', '.paper-arxiv-btn'],
+      ['paper-quote', '.ptool-coord-quotes li'],
+      ['paper-falsifier', '.ptool-paper-plan dd:last-child'],
+      ['memory-modal', '#memoryModal.open .memory-modal'],
+      ['memory-title', '#memoryModal.open .memory-modal-title'],
+      ['modal-primary-btn', '#memoryModal.open #memoryModalToggleBtn'],
       ['world-empty', '.w-empty'],
       ['world-classic', '.w-classic'],
+      ['resource-dock-label', '.sidebar-devices-pill__label'],
+      ['resource-hub-title', '.rh-hero__title'],
+      ['resource-hub-pillar-active', '.rh-pillar--active .rh-pillar__label'],
+      ['resource-hub-card', '.rh-card'],
+      ['resource-hub-card-name', '.rh-card__name'],
+      ['resource-hub-search', '.rh-search__input'],
     ];
 
     const elements = [];
     const warnings = [];
+    if (scene === 'paper-progress') {
+      for (const toggle of document.querySelectorAll('[data-tool-card="research_document"] summary.ptool-coord-toggle')) {
+        if (!isVisible(toggle)) continue;
+        const target = parseFloat(getComputedStyle(toggle).getPropertyValue('--control-h-sm'));
+        const { width, height } = toggle.getBoundingClientRect();
+        if (Math.min(width, height) < target) {
+          warnings.push(`SMALL_PAPER_TOGGLE: ${toggle.textContent} measures ${width} × ${height}, minimum ${target}`);
+        }
+      }
+    }
+    const search = document.getElementById('memorySearchInput');
+    if (scene === 'modals-parity' && isVisible(search)) {
+      const style = getComputedStyle(search);
+      const available = search.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      ctx.font = style.font;
+      if (ctx.measureText(search.placeholder).width > available) {
+        warnings.push(`CLIPPED_SEARCH: memory search has only ${available}px for its placeholder`);
+      }
+    }
     for (const [name, sel] of probes) {
       const el = document.querySelector(sel);
       if (!isVisible(el)) continue;
@@ -673,6 +1212,10 @@
       const ratio = contrastRatio(fg, bg);
       const bgLum = Number(relLum(bg).toFixed(3));
       const rect = el.getBoundingClientRect();
+      if (scene === 'paper-progress' && (name === 'paper-quote' || name === 'paper-falsifier')) {
+        const center = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        if (!el.contains(center)) warnings.push(`OCCLUDED: ${name}`);
+      }
       const entry = {
         name,
         selector: sel,
@@ -688,13 +1231,24 @@
       elements.push(entry);
       if (
         theme === 'dark' &&
-        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card'].includes(name) &&
+        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog', 'sh-dialog', 'bdiff-block', 'resource-hub-card'].includes(name) &&
         bgLum > 0.35
       ) {
         warnings.push(`DARK_THEME_LIGHT_SURFACE: ${name} has bright bg ${entry.bgHex} (lum=${bgLum}) in dark theme`);
       }
-      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card'].includes(name) && ratio < 4.5) {
+      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog', 'sh-dialog', 'bdiff-block', 'resource-hub-card'].includes(name) && ratio < 4.5) {
         warnings.push(`LOW_CONTRAST: ${name} ratio=${ratio}:1 (fg=${entry.fgHex} on bg=${entry.bgHex})`);
+      }
+    }
+
+    // Verify floating connectivity banners never overlap the topbar controls.
+    const topbarEl = document.querySelector('.topbar');
+    const connBanner = document.querySelector('.tofu-connectivity-banner');
+    if (topbarEl && connBanner && isVisible(topbarEl) && isVisible(connBanner)) {
+      const tb = topbarEl.getBoundingClientRect();
+      const cb = connBanner.getBoundingClientRect();
+      if (cb.top < tb.bottom - 1) {
+        warnings.push(`TOPBAR_BANNER_OVERLAP: connectivity banner top=${Math.round(cb.top)} overlaps topbar bottom=${Math.round(tb.bottom)}`);
       }
     }
 

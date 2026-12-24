@@ -19,13 +19,8 @@ engine, owner and tenant admission checks.
 
 For a synthetic text-only archive:
 
-```sh
-.venv/bin/python3 -m lib.conv_ref.portable_restore_cli preview fixture.json \
-    --owner 71 --connection-file "$HANDOFF" --data-directory "$DATA_DIRECTORY"
-.venv/bin/python3 -m lib.conv_ref.portable_restore_cli apply fixture.json \
-    --owner 71 --connection-file "$HANDOFF" --data-directory "$DATA_DIRECTORY" \
-    --confirm "$PREVIEW_CONFIRMATION"
-```
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 
 Copy the JSON `confirmation` from preview. It covers the archive bytes and the
 reported target (including owner and the admitted host and port). The endpoint

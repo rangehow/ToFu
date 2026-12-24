@@ -7,6 +7,7 @@ import {t} from '../../i18n';
 import {subscriptionUsage} from './subscription-usage';
 import {createLifecycleScope} from '../../lifecycle';
 import {currentSettingsReadSession} from './panel-read-session';
+import {kimiCodeLogin} from './kimi-code-login';
 import {
   createSubscriptionAccountView, type AccountCopyKey, type AccountQuota,
   type AccountTextParams,
@@ -17,10 +18,10 @@ import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscr
 function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'number') return t('settings.oauthAccountNumber', {n: params?.n ?? 0});
   if (key === 'alias') return t('settings.oauthAccountAlias', {name: params?.name ?? ''});
-  if (key === 'usage') return t('settings.oauthAccountUsage', {requests: params?.requests ?? 0, tokens: params?.tokens ?? 0});
-  if (key === 'usageWithCost') return t('settings.oauthAccountUsageCost', {requests: params?.requests ?? 0, tokens: params?.tokens ?? 0, cost: params?.cost ?? '0'});
+  if (key === 'usage') return t('settings.oauthAccountUsage', {requests: params?.requests ?? 0, tokens: params?.tokenText ?? params?.tokens ?? 0});
+  if (key === 'usageWithCost') return t('settings.oauthAccountUsageCost', {requests: params?.requests ?? 0, tokens: params?.tokenText ?? params?.tokens ?? 0, cost: params?.cost ?? '0'});
   if (key === 'lastUsed') return t('settings.oauthAccountLastUsed', {time: params?.time ?? ''});
-  if (key === 'unknownUsage') return t('settings.oauthAccountUnknownUsage', {requests: params?.requests ?? 0, tokens: params?.tokens ?? 0});
+  if (key === 'unknownUsage') return t('settings.oauthAccountUnknownUsage', {requests: params?.requests ?? 0, tokens: params?.tokenText ?? params?.tokens ?? 0});
   if (key === 'usageWindow') return t('settings.oauthAccountsUsageWindow', {from: params?.from ?? '', to: params?.to ?? ''});
   if (key === 'expires') return t('settings.subscriptionAccountExpires', {time: params?.time ?? ''});
   if (key === 'resetsAt') return t('settings.oauthQuotaResetsAt', {time: params?.time ?? ''});
@@ -130,6 +131,9 @@ export function mountSubscriptionAccounts(
     if (!isCurrent() || !inventory) return;
     const reading = subscriptionUsage.quotaReading(options.provider);
     const quotas = (reading.quota?.accounts ?? {}) as Record<string, AccountQuota>;
+    const providerQuota = reading.quota?.status === 'ok' && reading.quota.windows?.length
+      ? (reading.quota as unknown as AccountQuota)
+      : undefined;
     const primary = primaryAccountsOf(inventory.accounts);
     view.present({
       provider: options.provider,
@@ -147,7 +151,7 @@ export function mountSubscriptionAccounts(
         isDefault: row.is_default, keyHint: row.key_hint,
         expiresAt: row.expires_at,
         usage: inventory!.usage?.accounts?.[row.account_id],
-        quota: quotas[row.account_id],
+        quota: quotas[row.account_id] ?? (primary.length === 1 ? providerQuota : undefined),
       })),
     });
   }
@@ -157,7 +161,7 @@ export function mountSubscriptionAccounts(
     // The provider-meter read is shared with the value section: one per
     // opening, never one per account or detail. The inventory below paints
     // from the local projection without waiting for it.
-    if (options.method === 'api_key') void subscriptionUsage.ensureQuotas(forceQuota);
+    void subscriptionUsage.ensureQuotas(forceQuota);
     const read = ++generation;
     try {
       const next = await client.inventory(options.provider);
@@ -324,6 +328,9 @@ export function setKimiAccountDetailActive(active: boolean): void {
     provider: 'kimi', method: 'api_key',
     multiAccount: true, manage: true,
     headingOverride: t('settings.subscriptionAccountMethodKey'),
+    onInventory({revision, total, ready}) {
+      kimiCodeLogin.renderAccounts({revision, total, ready, source: 'inventory'});
+    },
     onInventorySnapshot(snapshot) {
       creditHandle?.syncSnapshot(snapshot);
     },

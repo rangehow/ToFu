@@ -3,7 +3,6 @@
 
 use serde_json::Value;
 use sha1::{Digest as Sha1Digest, Sha1};
-use sha2::Sha256;
 
 /// Python `str.splitlines` boundaries, including the Unicode separators.
 pub fn is_line_boundary(c: char) -> bool {
@@ -120,12 +119,7 @@ pub fn bounded_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 /// Strip trailing `/` and `\` separators exactly as the browser project key does.
-pub fn normalize_project_path(project_path: &str) -> String {
-    if project_path.is_empty() {
-        return String::new();
-    }
-    project_path.trim_end_matches(['/', '\\']).to_owned()
-}
+pub use tofu_bytes_util::normalize_project_path;
 
 /// Return the path-free 16-character SHA-1 routing key for project push.
 pub fn project_channel_key(project_path: &str) -> String {
@@ -150,149 +144,21 @@ pub fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex_lower(&hasher.finalize())
-}
-
-fn push_py_json_string(s: &str, ensure_ascii: bool, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c if ensure_ascii && (c as u32) > 0x7f => {
-                let code = c as u32;
-                if code <= 0xffff {
-                    out.push_str(&format!("\\u{code:04x}"));
-                } else {
-                    let mut buf = [0u16; 2];
-                    for unit in c.encode_utf16(&mut buf) {
-                        out.push_str(&format!("\\u{unit:04x}"));
-                    }
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn write_py_json(
-    value: &Value,
-    sort_keys: bool,
-    compact: bool,
-    ensure_ascii: bool,
-    out: &mut String,
-) {
-    let item_sep = if compact { "," } else { ", " };
-    let kv_sep = if compact { ":" } else { ": " };
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => push_py_json_string(s, ensure_ascii, out),
-        Value::Array(arr) => {
-            out.push('[');
-            for (i, item) in arr.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(item_sep);
-                }
-                write_py_json(item, sort_keys, compact, ensure_ascii, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            if sort_keys {
-                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-                entries.sort_by_key(|(a, _)| *a);
-                for (i, (k, v)) in entries.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(item_sep);
-                    }
-                    push_py_json_string(k, ensure_ascii, out);
-                    out.push_str(kv_sep);
-                    write_py_json(v, sort_keys, compact, ensure_ascii, out);
-                }
-            } else {
-                for (i, (k, v)) in map.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(item_sep);
-                    }
-                    push_py_json_string(k, ensure_ascii, out);
-                    out.push_str(kv_sep);
-                    write_py_json(v, sort_keys, compact, ensure_ascii, out);
-                }
-            }
-            out.push('}');
-        }
-    }
-}
+pub use tofu_bytes_util::sha256_hex;
 
 /// Format JSON identically to Python's `json.dumps` so SHA-256 digests match byte-for-byte.
 pub fn py_json_dumps(value: &Value, sort_keys: bool, compact: bool, ensure_ascii: bool) -> String {
-    let mut out = String::new();
-    write_py_json(value, sort_keys, compact, ensure_ascii, &mut out);
-    out
+    tofu_contracts::py_compat::py_json_dumps(value, sort_keys, ensure_ascii, compact)
 }
 
 /// Format Python-like `repr` for a string (`'...'` or `"..."` when containing single quotes only).
 pub fn py_repr_str(s: &str) -> String {
-    let has_single = s.contains('\'');
-    let has_double = s.contains('"');
-    let quote = if has_single && !has_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(quote);
-            }
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    tofu_contracts::py_compat::py_str_repr(s)
 }
 
 /// Python-style truthiness of a JSON value.
 pub fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else if let Some(f) = n.as_f64() {
-                f != 0.0
-            } else {
-                false
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy(v)
 }
 
 /// Exact integer extraction (rejects booleans and floats, matching Python `type(v) is int`).

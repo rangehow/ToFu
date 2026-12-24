@@ -1,6 +1,6 @@
 //! The `engine_session` parity boundary: one scripted session through the
 //! Rust engine, projected into the parts the Python reference
-//! (`tests/rust_parity_engine/reference.py`) produces for the same case.
+//! (`packages/tofu-server/tests`) produces for the same case.
 //!
 //! Responsibility: bind the engine's ports to the case script and render the
 //! canonical parts. The input schema, part names and normalisation rules are
@@ -38,7 +38,7 @@ use super::session::{run, run_with_content, Ports, SessionConfig, SessionOutcome
 use super::types::{EffectClass, Message, ProviderOutcome, RaisedClass, Role, ToolCall, ToolRun};
 
 /// The reference sets `autoTurnRetryMax = 1` on every case
-/// (`tests/llm/test_upstream_turn_replay.py` production turn-retry policy).
+/// (`packages/tofu-core-rs/tests` production turn-retry policy).
 const CASE_AUTO_TURN_RETRY_MAX: u32 = 1;
 /// The owner Stop the reference trips (`task['aborted'] = True`).
 const OWNER_STOP_REASON: &str = "user_abort";
@@ -187,6 +187,8 @@ impl ProviderPort for ScriptedProvider {
                         tool_calls,
                         finish_reason: finish_reason.into(),
                         usage: json!({}),
+
+                        reasoning_blocks: Vec::new(),
                     };
                 }
                 "content_filter" => {
@@ -427,6 +429,9 @@ fn resume_messages(store: &MemoryStore) -> Option<Vec<Message>> {
                 })
                 .unwrap_or_default();
             Some(Message {
+                retained_user_history: Vec::new(),
+                images: Vec::new(),
+                videos: Vec::new(),
                 role,
                 content: text_field(row, "content"),
                 tool_calls,
@@ -434,6 +439,7 @@ fn resume_messages(store: &MemoryStore) -> Option<Vec<Message>> {
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                ..Message::default()
             })
         })
         .collect()
@@ -668,7 +674,7 @@ pub fn engine_session(input: &Value) -> Result<Vec<(String, Vec<u8>)>, Unsupport
     ])
 }
 
-/// The harness line protocol (`tests/rust_parity/runner.py`): one request per
+/// The harness line protocol (`packages/tofu-server/tests`): one request per
 /// line in, one answer per line out, in order.
 pub fn serve_lines(input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
     for line in input.lines() {

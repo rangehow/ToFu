@@ -1,5 +1,5 @@
 //! Pure-Rust conversation-sync engine (`rlib`), standalone zero-`libpython`
-//! CLI (`tofu-conversation-sync-cli`), and optional PyO3 extension (`--features python`).
+//! CLI (`tofu-conversation-sync-cli`).
 //!
 //! `c2` cursors carry the authority epoch and the stored change digest so a
 //! cursor minted before a crash/restore cannot silently skip a replacement
@@ -8,23 +8,15 @@
 
 use sha2::{Digest, Sha256};
 
-pub mod attempt_identity;
 pub mod broker_state;
 pub mod command_policy;
-pub mod derived_rows;
 pub mod dispatch_contract;
 pub mod execution_identity;
-pub mod resume_plan;
-pub mod rpc;
 pub mod schema_validation;
 pub mod settings_policy;
-pub mod snapshot_admission;
-pub mod sync_protocol;
 pub mod tool_results;
 pub mod turn_image;
 pub mod usage_recovery;
-pub mod worker_control;
-pub mod worker_recovery;
 pub mod workspace;
 
 pub const MAX_CURSOR_CHARS: usize = 128;
@@ -62,14 +54,8 @@ pub fn is_lineage_value(value: &str) -> bool {
 
 /// Stable `sha256(f"{user_id}:{conversation_id}")[:16]` scope fingerprint.
 pub fn scope_fingerprint(conversation_id: &str, user_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{user_id}:{conversation_id}").as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex[..16].to_owned()
+    let digest = Sha256::digest(format!("{user_id}:{conversation_id}"));
+    hex::encode(&digest[..8])
 }
 
 /// Base-36 encoding; negative sequences are refused.
@@ -206,234 +192,6 @@ pub fn decode_sequence_hint(
     decode_cursor(conversation_id, user_id, Some(hint)).map(|position| position.sequence)
 }
 
-#[cfg(feature = "python")]
-mod python {
-    use super::*;
-    use pyo3::exceptions::PyValueError;
-    use pyo3::prelude::*;
-    use pyo3::types::{PyAny, PyDict, PyModule};
-
-    fn value_error(message: String) -> PyErr {
-        PyValueError::new_err(message)
-    }
-
-    #[pyfunction(name = "encode_cursor")]
-    #[pyo3(signature = (conversation_id, user_id, sequence, epoch, digest))]
-    fn encode_cursor_py(
-        conversation_id: &str,
-        user_id: &str,
-        sequence: i64,
-        epoch: &str,
-        digest: &str,
-    ) -> PyResult<String> {
-        encode_cursor(
-            conversation_id,
-            user_id,
-            &Position {
-                sequence,
-                epoch: epoch.to_owned(),
-                digest: digest.to_owned(),
-            },
-        )
-        .map_err(value_error)
-    }
-
-    #[pyfunction(name = "decode_cursor")]
-    #[pyo3(signature = (conversation_id, user_id, cursor=None))]
-    fn decode_cursor_py(
-        conversation_id: &str,
-        user_id: &str,
-        cursor: Option<&str>,
-    ) -> PyResult<(i64, String, String)> {
-        decode_cursor(conversation_id, user_id, cursor)
-            .map(|position| (position.sequence, position.epoch, position.digest))
-            .map_err(value_error)
-    }
-
-    #[pyfunction(name = "is_lineage_value")]
-    fn is_lineage_value_py(value: &str) -> bool {
-        is_lineage_value(value)
-    }
-
-    #[pyfunction(name = "encode_sequence_hint")]
-    fn encode_sequence_hint_py(
-        conversation_id: &str,
-        user_id: &str,
-        sequence: i64,
-    ) -> PyResult<String> {
-        encode_sequence_hint(conversation_id, user_id, sequence).map_err(value_error)
-    }
-
-    #[pyfunction(name = "stream_start_cursor")]
-    fn stream_start_cursor_py(conversation_id: &str, user_id: &str) -> String {
-        stream_start_cursor(conversation_id, user_id)
-    }
-
-    #[pyfunction(name = "decode_sequence_hint")]
-    #[pyo3(signature = (conversation_id, user_id, hint=None))]
-    fn decode_sequence_hint_py(
-        conversation_id: &str,
-        user_id: &str,
-        hint: Option<&str>,
-    ) -> PyResult<i64> {
-        decode_sequence_hint(conversation_id, user_id, hint).map_err(value_error)
-    }
-
-    #[pyfunction(name = "encode_cancellation")]
-    fn encode_cancellation_py(reason: &str, detail: &str) -> String {
-        worker_control::encode_cancellation(reason, detail)
-    }
-
-    #[pyfunction(name = "decode_cancellation")]
-    fn decode_cancellation_py(value: &str) -> PyResult<(String, String)> {
-        worker_control::decode_cancellation(value).map_err(value_error)
-    }
-
-    #[pyfunction(name = "is_conversation_attempt")]
-    fn is_conversation_attempt_py(
-        turn_id: Option<&str>,
-        attempt_id: Option<&str>,
-        inline_messages: bool,
-        virtual_user_subtask: bool,
-    ) -> bool {
-        attempt_identity::is_conversation_attempt(
-            turn_id,
-            attempt_id,
-            inline_messages,
-            virtual_user_subtask,
-        )
-    }
-
-    #[pyfunction(name = "persisted_result_is_conversation_attempt")]
-    fn persisted_result_is_conversation_attempt_py(
-        turn_id: Option<&str>,
-        attempt_id: Option<&str>,
-    ) -> bool {
-        attempt_identity::persisted_result_is_conversation_attempt(turn_id, attempt_id)
-    }
-
-    #[pyfunction(name = "public_conversation_settings")]
-    fn public_conversation_settings_py<'py>(
-        py: Python<'py>,
-        settings: &Bound<'py, PyDict>,
-        private_keys: Vec<String>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let private: std::collections::BTreeSet<String> = private_keys.into_iter().collect();
-        let filtered = PyDict::new(py);
-        for (key, value) in settings.iter() {
-            let public = key
-                .extract::<String>()
-                .map_or(true, |name| !private.contains(&name));
-            if public {
-                filtered.set_item(key, value)?;
-            }
-        }
-        Ok(filtered)
-    }
-
-    #[pyfunction(name = "public_execution_fields")]
-    fn public_execution_fields_py<'py>(
-        py: Python<'py>,
-        value: &Bound<'py, PyDict>,
-        reserved_keys: Vec<String>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let reserved: std::collections::BTreeSet<String> = reserved_keys.into_iter().collect();
-        let filtered = PyDict::new(py);
-        for (key, item) in value.iter() {
-            let public = key
-                .extract::<String>()
-                .map_or(true, |name| !reserved.contains(&name));
-            if public {
-                filtered.set_item(key, item)?;
-            }
-        }
-        Ok(filtered)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[pyfunction(name = "bind_accepted_capabilities")]
-    fn bind_accepted_capabilities_py<'py>(
-        py: Python<'py>,
-        config: &Bound<'py, PyAny>,
-        envelope_key: &str,
-        binding_field: &str,
-        binding_fields: Vec<String>,
-        conversation_id: &Bound<'py, PyAny>,
-        turn_id: &Bound<'py, PyAny>,
-        attempt_id: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let Some(config_dict) = config.cast::<PyDict>().ok() else {
-            return Ok(config.clone());
-        };
-        let Some(envelope) = config_dict.get_item(envelope_key)? else {
-            return Ok(config.clone());
-        };
-        let Ok(envelope_dict) = envelope.cast::<PyDict>() else {
-            return Ok(config.clone());
-        };
-        let Some(binding) = envelope_dict.get_item(binding_field)? else {
-            return Ok(config.clone());
-        };
-        if !binding.is_none() {
-            return Ok(config.clone());
-        }
-        let bound = PyDict::new(py);
-        for (field, identity) in binding_fields
-            .iter()
-            .zip([conversation_id, turn_id, attempt_id])
-        {
-            bound.set_item(field.as_str(), identity.clone())?;
-        }
-        let new_envelope = PyDict::new(py);
-        for (key, item) in envelope_dict.iter() {
-            new_envelope.set_item(key, item)?;
-        }
-        new_envelope.set_item(binding_field, bound)?;
-        let new_config = PyDict::new(py);
-        for (key, item) in config_dict.iter() {
-            new_config.set_item(key, item)?;
-        }
-        new_config.set_item(envelope_key, new_envelope)?;
-        Ok(new_config.into_any())
-    }
-
-    #[pyfunction(name = "decode_stored_turn_image")]
-    fn decode_stored_turn_image_py(value: &str) -> PyResult<(Vec<u8>, String, String)> {
-        turn_image::decode_stored_turn_image(value)
-            .map(|image| (image.content, image.media_type.to_owned(), image.digest))
-            .map_err(|error| PyValueError::new_err(error.message()))
-    }
-
-    #[pyfunction(name = "turn_image_owner_scope")]
-    fn turn_image_owner_scope_py(user_id: i64, conversation_id: &str) -> PyResult<String> {
-        turn_image::turn_image_owner_scope(user_id, conversation_id).map_err(value_error)
-    }
-
-    #[pymodule]
-    fn tofu_conversation_sync(module: &Bound<'_, PyModule>) -> PyResult<()> {
-        module.add_function(wrap_pyfunction!(encode_cursor_py, module)?)?;
-        module.add_function(wrap_pyfunction!(decode_cursor_py, module)?)?;
-        module.add_function(wrap_pyfunction!(is_lineage_value_py, module)?)?;
-        module.add_function(wrap_pyfunction!(encode_sequence_hint_py, module)?)?;
-        module.add_function(wrap_pyfunction!(stream_start_cursor_py, module)?)?;
-        module.add_function(wrap_pyfunction!(decode_sequence_hint_py, module)?)?;
-        module.add_function(wrap_pyfunction!(encode_cancellation_py, module)?)?;
-        module.add_function(wrap_pyfunction!(decode_cancellation_py, module)?)?;
-        module.add_function(wrap_pyfunction!(is_conversation_attempt_py, module)?)?;
-        module.add_function(wrap_pyfunction!(
-            persisted_result_is_conversation_attempt_py,
-            module
-        )?)?;
-        module.add_function(wrap_pyfunction!(public_conversation_settings_py, module)?)?;
-        module.add_function(wrap_pyfunction!(decode_stored_turn_image_py, module)?)?;
-        module.add_function(wrap_pyfunction!(turn_image_owner_scope_py, module)?)?;
-        module.add_function(wrap_pyfunction!(derived_rows::derive_rows, module)?)?;
-        module.add_function(wrap_pyfunction!(public_execution_fields_py, module)?)?;
-        module.add_function(wrap_pyfunction!(bind_accepted_capabilities_py, module)?)?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +202,7 @@ mod tests {
     #[test]
     fn scope_is_the_stable_sha256_prefix() {
         let scope = scope_fingerprint("conv", "7");
+        assert_eq!(scope, "3914b2ce76ef9d90");
         assert_eq!(scope.len(), 16);
         assert!(is_hex(&scope, 16));
         assert_eq!(scope, scope_fingerprint("conv", "7"));
@@ -456,7 +215,10 @@ mod tests {
             let encoded = base36_encode(value).unwrap();
             assert_eq!(base36_decode(&encoded), Some(value));
         }
-        assert!(base36_encode(-1).is_err());
+        assert_eq!(
+            base36_encode(-1),
+            Err("cursor sequence cannot be negative".to_owned())
+        );
         assert_eq!(base36_decode(""), None);
         assert_eq!(base36_decode("A"), None);
     }
@@ -516,27 +278,37 @@ mod tests {
 
     #[test]
     fn malformed_inputs_fail_closed() {
-        assert!(decode_cursor("c", "1", Some("c2.bad")).is_err());
-        assert!(decode_cursor("c", "1", Some(&"x".repeat(129))).is_err());
-        assert!(encode_cursor(
-            "c",
-            "1",
-            &Position {
-                sequence: -1,
-                epoch: EPOCH.into(),
-                digest: String::new()
-            }
-        )
-        .is_err());
-        assert!(encode_cursor(
-            "c",
-            "1",
-            &Position {
-                sequence: 1,
-                epoch: "short".into(),
-                digest: String::new()
-            }
-        )
-        .is_err());
+        assert_eq!(
+            decode_cursor("c", "1", Some("c2.bad")),
+            Err("cursor_invalid".to_owned())
+        );
+        assert_eq!(
+            decode_cursor("c", "1", Some(&"x".repeat(129))),
+            Err("cursor_invalid".to_owned())
+        );
+        assert_eq!(
+            encode_cursor(
+                "c",
+                "1",
+                &Position {
+                    sequence: -1,
+                    epoch: EPOCH.into(),
+                    digest: String::new()
+                }
+            ),
+            Err("cursor sequence cannot be negative".to_owned())
+        );
+        assert_eq!(
+            encode_cursor(
+                "c",
+                "1",
+                &Position {
+                    sequence: 1,
+                    epoch: "short".into(),
+                    digest: String::new()
+                }
+            ),
+            Err("a replay cursor needs its authority epoch and change digest".to_owned())
+        );
     }
 }

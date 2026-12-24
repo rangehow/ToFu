@@ -7,7 +7,6 @@
  * in place from the authoritative response, and a successful accept nudges
  * the preview rebuild through the same path as the editor save. */
 import { apiFailure } from '../../api/errors';
-import { createDisclosureSummary } from '../../ui';
 import type {
   PaperDocumentsApi,
   PaperProposalEditV1,
@@ -15,6 +14,7 @@ import type {
 } from '../../api/paper-documents';
 import type { Translator } from '../../i18n';
 import { renderLineDiffHtml } from '../../conversation/presentation/tool-result-presentation';
+import { html, nothing, repeat, safeLitRender, unsafeHTML } from './lit-render';
 
 export interface PaperProposalCardDeps {
   api: Pick<PaperDocumentsApi, 'getProposal' | 'acceptProposal' | 'rejectProposal'>;
@@ -44,102 +44,84 @@ function renderCardBody(
   deps: PaperProposalCardDeps,
   proposal: PaperProposalV1,
   decide: (action: 'accept' | 'reject', indexes?: number[]) => void,
+  busy = false,
 ): void {
   const { tr } = deps;
-  const fragment = document.createDocumentFragment();
-  const head = document.createElement('div');
-  head.className = 'paper-proposal-head';
-  const title = document.createElement('span');
-  title.className = 'paper-proposal-title';
-  title.textContent = tr('paperProposal.title');
-  const status = document.createElement('span');
-  status.className = `paper-proposal-status paper-proposal-status-${proposal.status}`;
-  status.textContent = proposalStatusText(tr, proposal.status);
-  head.append(title, status);
-  const pending = proposal.edits.filter(edit => edit.status === 'pending');
-  if (pending.length) {
-    const actions = document.createElement('span');
-    actions.className = 'paper-proposal-actions';
-    const acceptAll = document.createElement('button');
-    acceptAll.type = 'button';
-    acceptAll.className = 'paper-proposal-button paper-proposal-accept-all';
-    acceptAll.textContent = tr('paperProposal.acceptAll');
-    acceptAll.addEventListener('click', () => decide('accept'));
-    const rejectAll = document.createElement('button');
-    rejectAll.type = 'button';
-    rejectAll.className = 'paper-proposal-button paper-proposal-reject-all';
-    rejectAll.textContent = tr('paperProposal.rejectAll');
-    rejectAll.addEventListener('click', () => decide('reject'));
-    actions.append(acceptAll, rejectAll);
-    head.append(actions);
-  }
-  fragment.append(head);
-
-  if (!proposal.edits.length) {
-    const empty = document.createElement('p');
-    empty.className = 'paper-proposal-empty';
-    empty.textContent = tr('paperProposal.empty');
-    fragment.append(empty);
-  }
-  const list = document.createElement('div');
-  list.className = 'paper-proposal-hunks';
-  for (const edit of proposal.edits.slice(0, 64)) {
-    const row = document.createElement('details');
-    row.className = `paper-proposal-hunk paper-proposal-hunk-${edit.status}`;
-    row.dataset.proposalIndex = String(edit.index);
-    const summary = createDisclosureSummary(document);
-    summary.classList.add('paper-proposal-hunk-summary');
-    const index = document.createElement('span');
-    index.className = 'paper-proposal-hunk-idx';
-    index.textContent = String(edit.index + 1);
-    const path = document.createElement('span');
-    path.className = 'paper-proposal-hunk-path';
-    path.textContent = edit.path;
-    path.title = edit.path;
-    const description = document.createElement('span');
-    description.className = 'paper-proposal-hunk-desc';
-    description.textContent = edit.description || edit.path;
-    const badge = document.createElement('span');
-    badge.className = `paper-proposal-status paper-proposal-status-${edit.status}`;
-    badge.textContent = proposalStatusText(tr, edit.status);
-    summary.append(index, path, description, badge);
-    if (edit.status === 'pending') {
-      const hunkActions = document.createElement('span');
-      hunkActions.className = 'paper-proposal-actions paper-proposal-hunk-actions';
-      const accept = document.createElement('button');
-      accept.type = 'button';
-      accept.className = 'paper-proposal-button paper-proposal-accept';
-      accept.textContent = tr('paperProposal.accept');
-      accept.addEventListener('click', event => {
-        event.preventDefault();
-        decide('accept', [edit.index]);
-      });
-      const reject = document.createElement('button');
-      reject.type = 'button';
-      reject.className = 'paper-proposal-button paper-proposal-reject';
-      reject.textContent = tr('paperProposal.reject');
-      reject.addEventListener('click', event => {
-        event.preventDefault();
-        decide('reject', [edit.index]);
-      });
-      hunkActions.append(accept, reject);
-      summary.append(hunkActions);
-    }
-    row.append(summary);
-    const diff = document.createElement('div');
-    diff.className = 'paper-proposal-hunk-diff';
-    diff.innerHTML = hunkDiffHtml(edit);
-    row.append(diff);
-    if (edit.error) {
-      const error = document.createElement('div');
-      error.className = 'paper-proposal-hunk-error';
-      error.textContent = edit.error;
-      row.append(error);
-    }
-    list.append(row);
-  }
-  fragment.append(list);
-  host.replaceChildren(fragment);
+  const hasPending = proposal.edits.some(edit => edit.status === 'pending');
+  const edits = proposal.edits.slice(0, 64);
+  safeLitRender(
+    html`<div class="paper-proposal-head">
+        <span class="paper-proposal-title">${tr('paperProposal.title')}</span>
+        <span class=${`paper-proposal-status paper-proposal-status-${proposal.status}`}>
+          ${proposalStatusText(tr, proposal.status)}
+        </span>
+        ${hasPending
+          ? html`<span class="paper-proposal-actions">
+              <button
+                type="button"
+                class="paper-proposal-button paper-proposal-accept-all"
+                ?disabled=${busy}
+                @click=${() => decide('accept')}
+              >${tr('paperProposal.acceptAll')}</button>
+              <button
+                type="button"
+                class="paper-proposal-button paper-proposal-reject-all"
+                ?disabled=${busy}
+                @click=${() => decide('reject')}
+              >${tr('paperProposal.rejectAll')}</button>
+            </span>`
+          : nothing}
+      </div>
+      ${!proposal.edits.length
+        ? html`<p class="paper-proposal-empty">${tr('paperProposal.empty')}</p>`
+        : nothing}
+      <div class="paper-proposal-hunks">
+        ${repeat(
+          edits,
+          edit => edit.index,
+          edit => html`<details
+            class=${`paper-proposal-hunk paper-proposal-hunk-${edit.status}`}
+            data-proposal-index=${String(edit.index)}
+          >
+            <summary class="ui-disclosure paper-proposal-hunk-summary">
+              <span class="paper-proposal-hunk-idx">${String(edit.index + 1)}</span>
+              <span class="paper-proposal-hunk-path" title=${edit.path}>${edit.path}</span>
+              <span class="paper-proposal-hunk-desc">${edit.description || edit.path}</span>
+              <span class=${`paper-proposal-status paper-proposal-status-${edit.status}`}>
+                ${proposalStatusText(tr, edit.status)}
+              </span>
+              ${edit.status === 'pending'
+                ? html`<span class="paper-proposal-actions paper-proposal-hunk-actions">
+                    <button
+                      type="button"
+                      class="paper-proposal-button paper-proposal-accept"
+                      ?disabled=${busy}
+                      @click=${(event: Event) => {
+                        event.preventDefault();
+                        decide('accept', [edit.index]);
+                      }}
+                    >${tr('paperProposal.accept')}</button>
+                    <button
+                      type="button"
+                      class="paper-proposal-button paper-proposal-reject"
+                      ?disabled=${busy}
+                      @click=${(event: Event) => {
+                        event.preventDefault();
+                        decide('reject', [edit.index]);
+                      }}
+                    >${tr('paperProposal.reject')}</button>
+                  </span>`
+                : nothing}
+            </summary>
+            <div class="paper-proposal-hunk-diff">${unsafeHTML(hunkDiffHtml(edit))}</div>
+            ${edit.error
+              ? html`<div class="paper-proposal-hunk-error">${edit.error}</div>`
+              : nothing}
+          </details>`,
+        )}
+      </div>`,
+    host,
+  );
 }
 
 /** Hydrate one skeleton element (`data-paper-proposal="<id>"`). Idempotent:

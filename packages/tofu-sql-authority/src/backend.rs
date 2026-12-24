@@ -1,4 +1,4 @@
-//! The SQLite backend (`adapters/sqlite.py::SQLiteBackend`): one ordered
+//! The SQLite backend (`adapters/sqlite::SQLiteBackend`): one ordered
 //! physical writer, demand-created query-only readers, caller deadlines,
 //! a per-transaction watchdog and exactly-once command receipts.
 //!
@@ -28,6 +28,7 @@ use crate::params;
 use crate::receipt;
 use crate::schema;
 use crate::session::{Session, SqlValue};
+use crate::sync_util::{lock_unpoisoned, wait_timeout_unpoisoned};
 use crate::turn_projection_cache::TurnProjectionCache;
 
 const WAL_AUTOCHECKPOINT_FRAMES: i64 = 1000;
@@ -99,10 +100,8 @@ impl Config {
             "" => {
                 let canonical = std::fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
                 let digest = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
-                let uid = unsafe { libc::getuid() };
-                crate::search::resolve_directory(
-                    &std::env::temp_dir().join(format!("tofu-projections-{uid}")).join(&digest[..16]),
-                )
+                let uid = crate::platform::current_user_tag();
+                std::env::temp_dir().join(format!("tofu-projections-{uid}")).join(&digest[..16])
             }
             raw if Path::new(raw).is_absolute() => crate::search::resolve_directory(Path::new(raw)),
             _ => return Err("TOFU_TURN_SEARCH_PROJECTION_DIR must be absolute".into()),
@@ -145,7 +144,7 @@ struct WriterGate {
 
 impl WriterGate {
     fn acquire(&self, deadline: Instant) -> Result<u64, StorageError> {
-        let mut state = self.state.lock().expect("writer gate");
+        let mut state = lock_unpoisoned(&self.state);
         let ticket = state.0;
         state.0 += 1;
         loop {
@@ -159,12 +158,12 @@ impl WriterGate {
                 self.abandon(ticket);
                 return Err(StorageError::retryable("database_timeout", "Storage writer acquisition timed out", 25));
             }
-            state = self.condition.wait_timeout(state, deadline - now).expect("writer gate").0;
+            state = wait_timeout_unpoisoned(&self.condition, state, deadline - now).0;
         }
     }
 
     fn abandon(&self, ticket: u64) {
-        let mut state = self.state.lock().expect("writer gate");
+        let mut state = lock_unpoisoned(&self.state);
         state.2.push(ticket);
         Self::advance(&mut state);
         self.condition.notify_all();
@@ -178,7 +177,7 @@ impl WriterGate {
     }
 
     fn release(&self) {
-        let mut state = self.state.lock().expect("writer gate");
+        let mut state = lock_unpoisoned(&self.state);
         state.1 += 1;
         Self::advance(&mut state);
         self.condition.notify_all();
@@ -221,7 +220,7 @@ impl Backend {
                     let Some(core) = weak.upgrade() else {
                         return Err(StorageError::new("database_unavailable", "Storage writer is stopping").into());
                     };
-                    let connection = core.writer.lock().expect("writer");
+                    let connection = lock_unpoisoned(&core.writer);
                     core.fastpath.as_ref().expect("selected fastpath").snapshot(&connection, deadline)
                 }))
                 .map_err(|failure| map_failure(failure, false))?;
@@ -472,14 +471,14 @@ impl BackendCore {
     }
 
     fn acquire_reader(&self) -> Result<Connection, StorageError> {
-        if let Some(connection) = self.readers.lock().expect("readers").pop() {
+        if let Some(connection) = lock_unpoisoned(&self.readers).pop() {
             return Ok(connection);
         }
         connect(&self.config.sqlite_path, true, 0, self.fastpath.is_some())
     }
 
     fn release_reader(&self, connection: Connection) {
-        let mut readers = self.readers.lock().expect("readers");
+        let mut readers = lock_unpoisoned(&self.readers);
         if readers.len() < self.config.read_pool_size.max(1) {
             readers.push(connection);
         }
@@ -492,7 +491,7 @@ impl BackendCore {
         deadline: Instant,
     ) -> Result<T, StorageError> {
         let connection = self.acquire_reader()?;
-        self.metrics.lock().expect("metrics").read_active_leases += 1;
+        lock_unpoisoned(&self.metrics).read_active_leases += 1;
         let _search_scope = crate::search::QueryScope::enter(&self.search, deadline);
         arm_deadline(&connection, deadline);
         let result = (|| -> OpResult<T> {
@@ -506,7 +505,7 @@ impl BackendCore {
         if rollback_ok {
             self.release_reader(connection);
         }
-        let mut metrics = self.metrics.lock().expect("metrics");
+        let mut metrics = lock_unpoisoned(&self.metrics);
         metrics.read_active_leases -= 1;
         match result {
             Ok(value) => {
@@ -529,7 +528,7 @@ impl BackendCore {
         transaction_timeout_s: Option<f64>,
         replay_safe: bool,
     ) -> Result<Value, StorageError> {
-        let connection = self.writer.lock().expect("writer");
+        let connection = lock_unpoisoned(&self.writer);
         let mut attempts = 0;
         loop {
             let budget = Duration::from_secs_f64(transaction_timeout_s.unwrap_or(self.config.transaction_timeout_s));
@@ -562,6 +561,7 @@ impl BackendCore {
                         &hints.cancelled_tasks,
                         &hints.conversation_changes,
                     );
+                    self.worker_control.publish_swarm_results(hints.swarm_result_changes);
                     return Ok(value);
                 }
                 Err(failure) => {
@@ -581,7 +581,7 @@ impl BackendCore {
                         && Instant::now() + Duration::from_millis(20) < deadline
                     {
                         attempts += 1;
-                        self.metrics.lock().expect("metrics").transaction_retries += 1;
+                        lock_unpoisoned(&self.metrics).transaction_retries += 1;
                         std::thread::sleep(Duration::from_millis(10 * (1 << attempts)));
                         continue;
                     }
@@ -603,9 +603,7 @@ impl BackendCore {
         receipt_required: bool,
         transaction_timeout_s: Option<f64>,
     ) -> Result<Value, StorageError> {
-        if receipt_required && !command_id.is_some_and(|id| !id.is_empty() && id.chars().count() <= 200) {
-            return Err(StorageError::protocol("A valid command_id is required"));
-        }
+        crate::receipt::require_command_id(operation_name, command_id, receipt_required)?;
         let identity = if receipt_required {
             Some(receipt::command_receipt_identity_v2(command_id.unwrap_or_default(), operation_name, payload_digest)?)
         } else {
@@ -649,7 +647,7 @@ impl BackendCore {
                             command_key.clone(),
                             operation_name,
                             request_digest.clone(),
-                            SqlValue::Blob(receipt::encode_receipt_response(&response)),
+                            SqlValue::Blob(receipt::encode_receipt_response(operation_name, &response)),
                             now_ms()
                         ],
                     )?;
@@ -657,11 +655,11 @@ impl BackendCore {
             }
             Ok(response)
         };
-        if *self.closed.lock().expect("closed") {
+        if *lock_unpoisoned(&self.closed) {
             return Err(StorageError::retryable("database_unavailable", "Storage writer is stopping", 100));
         }
         if let Err(error) = self.gate.acquire(deadline) {
-            self.metrics.lock().expect("metrics").cancelled_before_start += 1;
+            lock_unpoisoned(&self.metrics).cancelled_before_start += 1;
             return Err(error);
         }
         let result = self.transaction(&transactional, deadline, transaction_timeout_s, receipt_required);
@@ -672,7 +670,7 @@ impl BackendCore {
             }
             self.search.wake();
         }
-        let mut metrics = self.metrics.lock().expect("metrics");
+        let mut metrics = lock_unpoisoned(&self.metrics);
         metrics.commands += 1;
         if result.is_err() {
             metrics.command_failures += 1;
@@ -682,7 +680,7 @@ impl BackendCore {
 
     pub fn health(&self) -> Value {
         let mut health = json!({
-            "ready": !*self.closed.lock().expect("closed"),
+            "ready": !*lock_unpoisoned(&self.closed),
             "backend": "sqlite",
             "protocol": "storage.v1",
             "preflight": self.preflight,
@@ -718,11 +716,11 @@ impl BackendCore {
     }
 
     pub fn metrics(&self) -> Value {
-        let metrics = self.metrics.lock().expect("metrics");
+        let metrics = lock_unpoisoned(&self.metrics);
         json!({
             "backend": "sqlite",
             "sqlite_version": rusqlite::version(),
-            "read_pool_size": self.readers.lock().expect("readers").len(),
+            "read_pool_size": lock_unpoisoned(&self.readers).len(),
             "read_pool_capacity": 0,
             "read_idle_reuse_hint": self.config.read_pool_size,
             "read_active_leases": metrics.read_active_leases,
@@ -770,9 +768,15 @@ impl BackendCore {
                 return Err(StorageError::new("database_internal", "Storage operation failed"));
             }
         };
-        let project_root = self.config.data_dir.parent().unwrap_or(&self.config.data_dir);
+        let project_root = self.config.data_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| {
+            if self.config.data_dir.is_absolute() {
+                &self.config.data_dir
+            } else {
+                Path::new(".")
+            }
+        });
         if let Some(fastpath) = &self.fastpath {
-            let connection = self.writer.lock().expect("writer");
+            let connection = lock_unpoisoned(&self.writer);
             return fastpath
                 .backup(&connection, &self.config.data_dir, project_root, deadline)
                 .map_err(|failure| map_failure(failure, Instant::now() >= deadline));
@@ -809,7 +813,7 @@ impl BackendCore {
         if let Some(pipeline) = self.logical_outbox.get() {
             pipeline.close();
         }
-        *self.closed.lock().expect("closed") = true;
+        *lock_unpoisoned(&self.closed) = true;
         self.search.close();
         if let Some(fastpath) = &self.fastpath {
             if let Err(error) = fastpath.close() {
@@ -817,7 +821,7 @@ impl BackendCore {
             }
         }
         self.worker_control.close();
-        self.readers.lock().expect("readers").clear();
+        lock_unpoisoned(&self.readers).clear();
         self.turn_projection_cache.clear();
     }
 }

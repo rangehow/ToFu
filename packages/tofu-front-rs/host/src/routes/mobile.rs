@@ -1,7 +1,7 @@
 //! Native Rust handlers for mobile APK / connect pages, link/QR builders,
 //! and native client support reports
-//! (mirrors `routes/api_v1/mobile.py` + `routes/api_v1/client_support.py` +
-//! `lib/client_report_store.py` + `lib/mobile_distribution/` + `lib/qr.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-front-rs/host/src/routes/client_support.rs` + `lib/mobile_distribution/` + `packages/tofu-core-utils/src`):
 //! - `GET` / `HEAD` `/api/v4/mobile/android/apk` (raw conditional/Range APK)
 //! - `GET` / `HEAD` `/api/v4/mobile/android/link` (credential-free URL + pure-Rust QR PNG)
 //! - `GET` / `HEAD` `/api/v4/mobile/android` (raw HTML page)
@@ -10,12 +10,17 @@
 //! - `GET` / `HEAD` `/api/v4/mobile/client-report` (owner-filtered JSONL read)
 //! - `POST` `/api/v4/mobile/client-report` (bounded JSONL intake + rotation)
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, ADMIN_SCOPE, MOBILE_APK_SCOPE};
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_to_string_bounded,
+};
 use crate::routes::{
     attachment_content_disposition, civil_from_unix_secs, local_utc_offset_seconds, now_millis,
-    optional_str, parse_json_body, query_param, random_hex, require_owner_id,
-    serve_conditional_file, v4_bad_request, v4_conditional_read_response, v4_internal_error,
-    v4_json_response, v4_not_found, v4_payload_too_large, v4_unauthorized, NativeRoutes,
+    now_seconds, optional_str, parse_json_body, query_param, random_hex, require_owner_id,
+    serve_conditional_file, sha256_hex, tenant_id_str, v4_bad_request,
+    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response,
+    v4_json_response_with_headers, v4_not_found, v4_payload_too_large, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -25,10 +30,11 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const APK_MIME: &str = "application/vnd.android.package-archive";
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
@@ -53,6 +59,7 @@ const EXACT_REPORT_FIELDS: &[&str] = &[
     "profile",
     "events",
     "web",
+    "truncated",
 ];
 
 const PAGE_ROOT_JS: &str = r#"
@@ -73,6 +80,10 @@ const ANDROID_PAGE_SCRIPT_TAIL: &str = r#"  var err = document.getElementById('e
     })
     .then(function (body) {
       var d = body && body.data ? body.data : body;
+      if (!d || !d.available || !d.url) {
+        err.textContent = 'APK unavailable. Open this server in your phone browser.';
+        return;
+      }
       var link = document.getElementById('link');
       link.href = d.url;
       link.textContent = d.url;
@@ -170,36 +181,229 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == "/api/v4/mobile/client-report"
 }
 
-fn apk_path(routes: &NativeRoutes) -> PathBuf {
-    if let Ok(explicit) = std::env::var("TOFU_ANDROID_APK_PATH") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+const APK_DOWNLOAD_TOKEN_TTL_SECS: f64 = 3600.0;
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reject empty files and e.g. HTML error pages before advertising the APK or
+/// issuing a download credential. Signing and manifest checks belong to publication.
+async fn local_apk(routes: &NativeRoutes) -> Option<(PathBuf, std::fs::Metadata, bool)> {
+    let explicit = env_non_empty("TOFU_ANDROID_APK_PATH");
+    let path = explicit.as_ref().map(PathBuf::from).unwrap_or_else(|| {
+        routes
+            .project_root()
+            .join("android")
+            .join("app")
+            .join("build")
+            .join("outputs")
+            .join("apk")
+            .join("release")
+            .join("app-release.apk")
+    });
+    let probe_path = path.clone();
+    let meta = crate::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = open_regular_nofollow(&probe_path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic).ok()?;
+        (magic == *b"PK\x03\x04").then_some(meta)
+    })
+    .await
+    .ok()
+    .flatten()?;
+    Some((path, meta, explicit.is_none()))
+}
+
+fn client_url(url: String) -> Option<String> {
+    let absolute = if url.starts_with('/') && !url.starts_with("//") && !url.contains('\\') {
+        format!("https://local.invalid{url}")
+    } else {
+        url.clone()
+    };
+    is_credential_free_http_url(&absolute, 2048).then_some(url)
+}
+
+fn parse_android_gradle_version_text(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("versionName") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            if let Some(end) = quoted.find('"') {
+                let ver = quoted[..end].trim();
+                if !ver.is_empty() {
+                    return Some(ver.to_owned());
+                }
+            }
         }
     }
-    routes
-        .project_root()
+    None
+}
+
+type GradleVersionStamp = Option<(SystemTime, u64)>;
+type GradleVersionCache = Mutex<HashMap<PathBuf, (GradleVersionStamp, Option<String>)>>;
+
+fn gradle_version_cache() -> &'static GradleVersionCache {
+    static CACHE: OnceLock<GradleVersionCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn parse_android_gradle_version_async(project_root: &Path) -> Option<String> {
+    let gradle = project_root
         .join("android")
         .join("app")
-        .join("build")
-        .join("outputs")
-        .join("apk")
-        .join("release")
-        .join("app-release.apk")
+        .join("build.gradle.kts");
+    let stamp = tokio::fs::symlink_metadata(&gradle)
+        .await
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    if let Ok(guard) = gradle_version_cache().lock() {
+        if let Some((cached_stamp, cached_ver)) = guard.get(&gradle) {
+            if *cached_stamp == stamp {
+                return cached_ver.clone();
+            }
+        }
+    }
+    let gradle_path = gradle.clone();
+    let parsed = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&gradle_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|raw| parse_android_gradle_version_text(&raw));
+    if let Ok(mut guard) = gradle_version_cache().lock() {
+        guard.insert(gradle, (stamp, parsed.clone()));
+    }
+    parsed
+}
+
+/// Discover optional client-download fields exposed on `GET /api/health`
+/// (`mobile_client_url`, `mobile_client_version`, `ios_client_url`) using the
+/// same APK source as `/api/v4/mobile/android*`.
+pub(crate) async fn mobile_client_health_fields_async(
+    routes: &NativeRoutes,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let override_url = env_non_empty("TOFU_MOBILE_CLIENT_URL");
+    let (mobile_client_url, gradle_output) = match override_url.as_deref() {
+        Some(url) if url != "/api/v4/mobile/android" => (override_url.and_then(client_url), false),
+        _ => match local_apk(routes).await {
+            Some((_, _, gradle_output)) => {
+                (Some("/api/v4/mobile/android".to_owned()), gradle_output)
+            }
+            None => (None, false),
+        },
+    };
+    let mobile_client_version = match env_non_empty("TOFU_MOBILE_CLIENT_VERSION") {
+        _ if mobile_client_url.is_none() => None,
+        None if gradle_output => parse_android_gradle_version_async(&routes.project_root()).await,
+        version => version,
+    };
+    let ios_client_url = env_non_empty("TOFU_IOS_CLIENT_URL").and_then(client_url);
+    (mobile_client_url, mobile_client_version, ios_client_url)
+}
+
+async fn mint_apk_download_token(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    principal: Option<&AuthContext>,
+) -> Option<String> {
+    let ctx = principal?;
+    // Only admin principals (including AuthMode::Open local admin) may mint
+    // APK download tokens; narrowed download-only or scoped keys cannot.
+    if !ctx.has_scope(ADMIN_SCOPE) {
+        return None;
+    }
+    let token_rand = random_hex(16).ok()?;
+    let key_rand = random_hex(8).ok()?;
+    let plaintext = format!("tofu_live_{token_rand}");
+    let prefix = plaintext[..12].to_owned();
+    let key_id = format!("k_{key_rand}");
+    let secret_hash = sha256_hex(plaintext.as_bytes());
+    let now_sec = now_seconds();
+    let expires_at = now_sec + APK_DOWNLOAD_TOKEN_TTL_SECS;
+    let tenant_id = tenant_id_str(principal);
+    let account_user_id = ctx.account_user_id.trim().to_owned();
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
+    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
+    payload.insert("prefix".to_owned(), Value::String(prefix));
+    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
+    payload.insert(
+        "name".to_owned(),
+        Value::String("Android APK download".to_owned()),
+    );
+    // Scoped strictly to `MOBILE_APK_SCOPE` (`"mobile:apk"`), preserved by
+    // `auth::normalise_scopes` and accepted only by `GET /api/v4/mobile/android/apk`
+    // under the default-deny authz boundary (403 on all other private routes,
+    // `/`, and `/api/push`).
+    payload.insert(
+        "scopes".to_owned(),
+        Value::Array(vec![Value::String(MOBILE_APK_SCOPE.to_owned())]),
+    );
+    payload.insert("rate_limit_rpm".to_owned(), Value::from(0));
+    payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
+    payload.insert("created_at".to_owned(), json!(now_sec));
+    payload.insert("expires_at".to_owned(), json!(expires_at));
+    payload.insert(
+        "metadata".to_owned(),
+        json!({ "kind": "mobile_apk_download" }),
+    );
+    let payload = match super::credentials::operator_key_payload(routes, principal, payload) {
+        Ok(payload) => payload,
+        Err(err) => {
+            eprintln!(
+                "[mobile] mint_apk_download_token operator_key_payload failed owner_id={owner_id} key_id={key_id} code={} message={}",
+                err.code, err.message
+            );
+            return None;
+        }
+    };
+    match routes
+        .command(
+            "credential.create",
+            payload,
+            Some(format!("credential.create:{key_id}")),
+        )
+        .await
+    {
+        Ok(_) => Some(plaintext),
+        Err(err) => {
+            eprintln!(
+                "[mobile] mint_apk_download_token credential.create failed owner_id={owner_id} key_id={key_id} code={} message={}",
+                err.code, err.message
+            );
+            None
+        }
+    }
 }
 
 pub(crate) fn report_store_dir(routes: &NativeRoutes) -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_CLIENT_REPORTS_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            let _ = std::fs::create_dir_all(&p);
-            return p;
+            return PathBuf::from(trimmed);
         }
     }
-    let p = routes.data_dir().join("client_reports");
-    let _ = std::fs::create_dir_all(&p);
-    p
+    routes.data_dir().join("client_reports")
 }
 
 fn report_lock() -> &'static Mutex<()> {
@@ -234,12 +438,7 @@ fn html_response(method: &Method, html: String) -> Response<BoxBody> {
 }
 
 fn clip_chars(s: &str, max_chars: usize) -> (String, bool) {
-    let count = s.chars().count();
-    if count <= max_chars {
-        (s.to_owned(), false)
-    } else {
-        (s.chars().take(max_chars).collect(), true)
-    }
+    tofu_bytes_util::truncate_chars_with_flag(s, max_chars)
 }
 
 fn optional_dict_field(
@@ -291,29 +490,107 @@ fn prune_rotated_segments(dir: &Path) {
     }
 }
 
+fn open_report_append_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let fd = open(
+            path,
+            OFlags::CREATE
+                | OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|err| match err {
+            rustix::io::Errno::LOOP => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "client-reports log must not be a symlink",
+            ),
+            rustix::io::Errno::ISDIR | rustix::io::Errno::NXIO => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "client-reports log must be a regular file",
+            ),
+            other => other.into(),
+        })?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "client-reports log must not be a symlink",
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "client-reports log must be a regular file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(true)
+            .open(path)?
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "client-reports log must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 pub(crate) fn append_report_line(dir: &Path, line: &str) -> std::io::Result<usize> {
     let bytes = line.as_bytes();
     let _guard = report_lock().lock().unwrap_or_else(|p| p.into_inner());
     std::fs::create_dir_all(dir)?;
     let path = dir.join(CURRENT_NAME);
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len().saturating_add(bytes.len() as u64) > MAX_SEGMENT_BYTES {
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_file()
+            && meta.len().saturating_add(bytes.len() as u64) > MAX_SEGMENT_BYTES
+        {
             let segment = dir.join(format!("client-reports.{}.jsonl", now_millis()));
             if std::fs::rename(&path, &segment).is_ok() {
                 prune_rotated_segments(dir);
             }
         }
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
+    let mut file = open_report_append_nofollow(&path)?;
     file.write_all(bytes)?;
     Ok(bytes.len())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    peer_ip: Option<std::net::IpAddr>,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, peer_ip, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -331,15 +608,22 @@ pub(crate) async fn handle(
 
     match route {
         MobileRoute::AndroidApk => {
-            let file = apk_path(routes);
-            if !file.is_file() {
+            if !principal.is_some_and(|ctx| ctx.has_scope(MOBILE_APK_SCOPE)) {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: mobile:apk",
+                    path,
+                    request_id,
+                ));
+            }
+            let Some((file, _, _)) = local_apk(routes).await else {
                 return Some(v4_not_found(
                     method,
                     "No local APK build found. Configure private release signing and run ./gradlew assembleRelease in android/ (or set TOFU_ANDROID_APK_PATH).",
                     path,
                     request_id,
                 ));
-            }
+            };
             let extra = [
                 (
                     CONTENT_DISPOSITION,
@@ -363,6 +647,14 @@ pub(crate) async fn handle(
             )
         }
         MobileRoute::AndroidLink => {
+            if !principal.is_some_and(|ctx| ctx.has_scope(ADMIN_SCOPE)) {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: admin",
+                    path,
+                    request_id,
+                ));
+            }
             let base = query_param(query, "base")
                 .map(|s| s.trim().to_owned())
                 .unwrap_or_default();
@@ -374,32 +666,51 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let url = format!("{root}api/v4/mobile/android/apk");
-            let qr = qr_png_data_uri(&url)?;
-            let file = apk_path(routes);
-            let mut payload = Map::new();
-            let available = file.is_file();
-            payload.insert("available".to_owned(), Value::Bool(available));
-            payload.insert("url".to_owned(), Value::String(url));
-            payload.insert("tokenEmbedded".to_owned(), Value::Bool(false));
-            payload.insert("qr".to_owned(), Value::String(qr));
-            if available {
-                if let Ok(meta) = std::fs::metadata(&file) {
-                    payload.insert("sizeBytes".to_owned(), Value::from(meta.len()));
-                    let mod_ms = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    payload.insert("modifiedMs".to_owned(), Value::from(mod_ms));
-                }
-            }
-            Some(v4_conditional_read_response(
+            let Some((_, meta, _)) = local_apk(routes).await else {
+                return Some(v4_json_response_with_headers(
+                    method,
+                    StatusCode::OK,
+                    &json!({"available": false, "tokenEmbedded": false}),
+                    request_id,
+                    Some("private, no-store"),
+                    &[(REFERRER_POLICY, HeaderValue::from_static("no-referrer"))],
+                ));
+            };
+            let embedded_token = if *method == Method::GET {
+                mint_apk_download_token(routes, owner_id, principal).await
+            } else {
+                None
+            };
+            let token_embedded = embedded_token.is_some();
+            let url = match embedded_token {
+                Some(tok) => format!("{root}api/v4/mobile/android/apk?token={tok}"),
+                None => format!("{root}api/v4/mobile/android/apk"),
+            };
+            let Some(qr) = qr_png_data_uri(&url) else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to encode QR code",
+                    path,
+                    request_id,
+                ));
+            };
+            let mod_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let payload = json!({
+                "available": true, "url": url, "tokenEmbedded": token_embedded,
+                "qr": qr, "sizeBytes": meta.len(), "modifiedMs": mod_ms
+            });
+            Some(v4_json_response_with_headers(
                 method,
-                headers,
-                &Value::Object(payload),
+                StatusCode::OK,
+                &payload,
                 request_id,
+                Some("private, no-store"),
+                &[(REFERRER_POLICY, HeaderValue::from_static("no-referrer"))],
             ))
         }
         MobileRoute::ConnectLink => {
@@ -428,7 +739,14 @@ pub(crate) async fn handle(
                 pct_encode_all(&url),
                 pct_encode_all(&name)
             );
-            let qr = qr_png_data_uri(&deep_link)?;
+            let Some(qr) = qr_png_data_uri(&deep_link) else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to encode QR code",
+                    path,
+                    request_id,
+                ));
+            };
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -442,28 +760,27 @@ pub(crate) async fn handle(
             ))
         }
         MobileRoute::AndroidPage => {
-            let file = apk_path(routes);
-            let status = if let Ok(meta) = std::fs::metadata(&file) {
-                if meta.is_file() {
-                    let unix_secs = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    let offset = local_utc_offset_seconds(unix_secs);
-                    let dt = civil_from_unix_secs(unix_secs.saturating_add(offset), 0);
-                    let built = format!(
-                        "{:04}-{:02}-{:02} {:02}:{:02}",
-                        dt.year, dt.month, dt.day, dt.hour, dt.minute
-                    );
-                    let mib = (meta.len() as f64) / (1024.0 * 1024.0);
-                    format!("APK ready — {mib:.1} MiB, built {built}")
-                } else {
-                    "No local build yet — configure private release signing, then run <code>./gradlew assembleRelease</code> in android/.".to_owned()
-                }
+            let status = if let Some((_, meta, _)) = local_apk(routes).await {
+                let unix_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let offset = local_utc_offset_seconds(unix_secs);
+                let dt = civil_from_unix_secs(unix_secs.saturating_add(offset), 0);
+                let built = format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}",
+                    dt.year, dt.month, dt.day, dt.hour, dt.minute
+                );
+                let mib = (meta.len() as f64) / (1024.0 * 1024.0);
+                format!("APK ready — {mib:.1} MiB, built {built}")
             } else {
-                "No local build yet — configure private release signing, then run <code>./gradlew assembleRelease</code> in android/.".to_owned()
+                return Some(html_response(method, r#"<!doctype html><meta charset="utf-8">
+                    <meta name="viewport" content="width=device-width,initial-scale=1">
+                    <title>Tofu Android</title><h1>Android APK 暂不可用</h1>
+                    <p>请用手机浏览器打开此服务器，或在资源中心选择「手机连接」。</p>
+                    <p lang="en">APK unavailable. Open this server in a phone browser or use Mobile Connect in Resources.</p>"#.to_owned()));
             };
             let html = format!(
                 "<!doctype html><meta charset=\"utf-8\">\
@@ -514,8 +831,10 @@ pub(crate) async fn handle(
             let dir = report_store_dir(routes);
             let file_path = dir.join(CURRENT_NAME);
             let path_display = file_path.to_string_lossy().into_owned();
-            let reports = tokio::task::spawn_blocking(move || {
-                let Ok(text) = std::fs::read_to_string(&file_path) else {
+            let reports = crate::spawn_blocking(move || {
+                let Ok(text) =
+                    read_regular_nofollow_to_string_bounded(&file_path, MAX_SEGMENT_BYTES as usize)
+                else {
                     return Vec::new();
                 };
                 let mut records: Vec<Value> = Vec::new();
@@ -688,7 +1007,11 @@ pub(crate) async fn handle(
                     })
                 })
                 .collect();
-            let truncated = note_cut || web_cut || events_cut;
+            let client_truncated = parsed
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let truncated = client_truncated || note_cut || web_cut || events_cut;
 
             let remote: String = peer_ip
                 .map(|ip| ip.to_string())
@@ -713,18 +1036,18 @@ pub(crate) async fn handle(
             let mut line = serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_owned());
             line.push('\n');
             let dir = report_store_dir(routes);
-            let stored =
-                match tokio::task::spawn_blocking(move || append_report_line(&dir, &line)).await {
-                    Ok(Ok(n)) => n,
-                    _ => {
-                        return Some(v4_internal_error(
-                            method,
-                            "Failed to store client report",
-                            path,
-                            request_id,
-                        ));
-                    }
-                };
+            let stored = match crate::spawn_blocking(move || append_report_line(&dir, &line)).await
+            {
+                Ok(Ok(n)) => n,
+                _ => {
+                    return Some(v4_internal_error(
+                        method,
+                        "Failed to store client report",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -824,7 +1147,7 @@ fn has_embedded_userinfo(s: &str) -> bool {
     while i < b.len() {
         let mut after_prefix = None;
         for scheme in ["https:", "http:", "wss:", "ws:", "ftp:"] {
-            if lower[i..].starts_with(scheme) {
+            if b[i..].starts_with(scheme.as_bytes()) {
                 let mut j = i + scheme.len();
                 while j < b.len() && b[j] == b'/' {
                     j += 1;
@@ -833,7 +1156,7 @@ fn has_embedded_userinfo(s: &str) -> bool {
                 break;
             }
         }
-        if after_prefix.is_none() && lower[i..].starts_with("//") {
+        if after_prefix.is_none() && b[i..].starts_with(b"//") {
             let mut j = i + 2;
             while j < b.len() && b[j] == b'/' {
                 j += 1;
@@ -1523,7 +1846,7 @@ fn b64_std_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn qr_png_data_uri(payload: &str) -> Option<String> {
+pub(crate) fn qr_png_data_uri(payload: &str) -> Option<String> {
     let matrix = encode_qr_matrix(payload.as_bytes())?;
     let scale = 6usize;
     let border = 3usize;
@@ -1601,6 +1924,22 @@ mod qr_tests {
     use super::*;
 
     #[test]
+    fn mobile_download_overrides_reject_credentials_and_unsafe_schemes() {
+        for raw in [
+            "javascript:alert(1)",
+            "//foreign.test/app",
+            "/\\foreign.test",
+            "https://user:secret@example.test/app",
+            "/app?token=secret",
+        ] {
+            assert_eq!(client_url(raw.into()), None);
+        }
+        for raw in ["/downloads/tofu.apk", "https://example.test/app"] {
+            assert_eq!(client_url(raw.into()).as_deref(), Some(raw));
+        }
+    }
+
+    #[test]
     fn qr_encoder_emits_valid_finder_patterns_and_png() {
         let matrix = encode_qr_matrix(b"http://127.0.0.1:8080/api/v4/mobile/android/apk").unwrap();
         let n = matrix.len();
@@ -1613,5 +1952,795 @@ mod qr_tests {
         )
         .unwrap();
         assert!(uri.starts_with("data:image/png;base64,iVBORw0KGgo"));
+    }
+
+    #[test]
+    fn has_embedded_userinfo_handles_multibyte_chinese_text() {
+        assert!(has_embedded_userinfo(
+            "测试https://user:pass@example.com/路径"
+        ));
+        assert!(has_embedded_userinfo("中文//user@example.com/路径"));
+        assert!(!has_embedded_userinfo("中文测试普通消息"));
+        assert!(!has_embedded_userinfo("测试https://example.com/路径"));
+    }
+
+    #[tokio::test]
+    async fn android_link_and_apk_enforce_defensive_scope_guards() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(EmptyStore))
+            .with_project_root(tmp.path().to_path_buf());
+        let make_ctx = |scopes: &[&str]| AuthContext {
+            key_id: "k-mob".to_owned(),
+            name: "mob".to_owned(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let apk_only = make_ctx(&["mobile:apk"]);
+        let chat_only = make_ctx(&["chat"]);
+
+        let link_denied = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/android/link",
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&apk_only),
+            "req-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(link_denied.status(), StatusCode::FORBIDDEN);
+
+        let apk_denied = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/android/apk",
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&chat_only),
+            "req-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(apk_denied.status(), StatusCode::FORBIDDEN);
+
+        let apk_allowed = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/android/apk",
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&apk_only),
+            "req-3",
+        )
+        .await
+        .unwrap();
+        // No APK file on disk -> 404 (not 401/403).
+        assert_eq!(apk_allowed.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn android_link_sets_private_no_store_and_no_referrer_without_embedded_token() {
+        use http_body_util::BodyExt;
+
+        struct FailingCreateStore;
+        impl crate::routes::ApiStoragePort for FailingCreateStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Err(crate::routes::RouteStorageError::new(
+                    "database_conflict",
+                    "simulated create failure",
+                    false,
+                    None,
+                    None,
+                ))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(FailingCreateStore))
+            .with_project_root(tmp.path().to_path_buf());
+        let admin = crate::auth::open_mode_admin_context(1, None).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:15000"),
+        );
+
+        let get_resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/android/link",
+            None,
+            &headers,
+            b"",
+            None,
+            Some(&admin),
+            "req-link-get",
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            get_resp
+                .headers()
+                .get(REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(get_resp.headers().get(http::header::ETAG).is_none());
+        let body_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["data"]["tokenEmbedded"], Value::Bool(false));
+
+        let head_resp = handle(
+            &routes,
+            &Method::HEAD,
+            "/api/v4/mobile/android/link",
+            None,
+            &headers,
+            b"",
+            None,
+            Some(&admin),
+            "req-link-head",
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(head_resp.headers().get(http::header::ETAG).is_none());
+
+        // Also cover the available-APK branch when credential minting fails (GET) or is skipped (HEAD).
+        let apk_dir = tmp.path().join("android/app/build/outputs/apk/release");
+        std::fs::create_dir_all(&apk_dir).unwrap();
+        std::fs::write(apk_dir.join("app-release.apk"), b"PK\x03\x04TEST_APK").unwrap();
+        for (req_method, req_id) in [(Method::GET, "req-apk-get"), (Method::HEAD, "req-apk-head")] {
+            let resp = handle(
+                &routes,
+                &req_method,
+                "/api/v4/mobile/android/link",
+                None,
+                &headers,
+                b"",
+                None,
+                Some(&admin),
+                req_id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer")
+            );
+            assert!(resp.headers().get(http::header::ETAG).is_none());
+            if req_method == Method::GET {
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(parsed["data"]["available"], Value::Bool(true));
+                assert_eq!(parsed["data"]["tokenEmbedded"], Value::Bool(false));
+            }
+        }
+    }
+
+    use tofu_contracts::account_patch::{OperatorKeyMutation, OPERATOR_KEY_FIELD};
+
+    type RecordedCommand = (String, Map<String, Value>, Option<String>);
+
+    #[derive(Default)]
+    struct RecordingStore {
+        sqlite_owner: Option<u64>,
+        commands: Mutex<Vec<RecordedCommand>>,
+    }
+
+    impl RecordingStore {
+        fn take_credential(&self) -> (Map<String, Value>, Option<String>) {
+            let mut commands = self.commands.lock().unwrap();
+            assert_eq!(commands.len(), 1);
+            let (op, payload, cid) = commands.pop().unwrap();
+            assert_eq!(op, "credential.create");
+            (payload, cid)
+        }
+    }
+
+    impl crate::routes::ApiStoragePort for RecordingStore {
+        fn bound_sqlite_owner(&self) -> Option<u64> {
+            self.sqlite_owner
+        }
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            op: &str,
+            payload: &Map<String, Value>,
+            cid: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            self.commands.lock().unwrap().push((
+                op.to_owned(),
+                payload.clone(),
+                cid.map(str::to_owned),
+            ));
+            let id = payload
+                .get(OPERATOR_KEY_FIELD)
+                .and_then(|inner| inner.get("credential_id"))
+                .or_else(|| payload.get("credential_id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Ok(json!({ "id": id }))
+        }
+    }
+
+    #[tokio::test]
+    async fn mint_apk_download_token_preserves_empty_account_user_id_and_command_id() {
+        let store = std::sync::Arc::new(RecordingStore::default());
+        let routes = NativeRoutes::with_store(store.clone());
+        let open_admin = crate::auth::open_mode_admin_context(1, None).unwrap();
+        let token = mint_apk_download_token(&routes, 1, Some(&open_admin)).await;
+        assert!(token
+            .as_deref()
+            .is_some_and(|t| t.starts_with("tofu_live_")));
+
+        {
+            let (payload, cid) = store.take_credential();
+            assert_eq!(payload.get("account_user_id"), Some(&json!("")));
+            assert_eq!(payload.get("owner_user_id"), Some(&json!(1)));
+            assert_eq!(payload.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
+            let key_id = payload
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .expect("credential_id");
+            assert!(key_id.starts_with("k_"));
+            assert_eq!(
+                cid.as_deref(),
+                Some(format!("credential.create:{key_id}").as_str())
+            );
+        }
+
+        let named_admin = AuthContext {
+            account_user_id: "  acct_42  ".to_owned(),
+            ..open_admin
+        };
+        assert!(mint_apk_download_token(&routes, 1, Some(&named_admin))
+            .await
+            .is_some());
+        let (payload, _) = store.take_credential();
+        assert_eq!(payload.get("account_user_id"), Some(&json!("acct_42")));
+    }
+
+    #[tokio::test]
+    async fn mint_apk_download_token_wraps_operator_key_in_sqlite_password_mode() {
+        let store = std::sync::Arc::new(RecordingStore {
+            sqlite_owner: Some(1),
+            ..Default::default()
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+
+        // SQLite password-mode admin wraps `credential.create` via `operator_key_payload`.
+        let password_admin = AuthContext {
+            key_id: "k_admin_session".to_owned(),
+            name: "Admin session".to_owned(),
+            scopes: [ADMIN_SCOPE.to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "  acct_admin  ".to_owned(),
+            tenant_id: None,
+        };
+        let token = mint_apk_download_token(&routes, 1, Some(&password_admin))
+            .await
+            .expect("password-mode admin mints APK token");
+        assert!(token.starts_with("tofu_live_"));
+
+        let (payload, cid) = store.take_credential();
+        assert!(
+            payload.contains_key(OPERATOR_KEY_FIELD),
+            "SQLite password mode must wrap payload under {OPERATOR_KEY_FIELD}"
+        );
+        assert!(
+            !serde_json::to_string(&payload)
+                .unwrap()
+                .contains(token.as_str()),
+            "recorded storage payload must not contain plaintext token"
+        );
+        let mutation: OperatorKeyMutation = serde_json::from_value(Value::Object(payload.clone()))
+            .expect("valid OperatorKeyMutation");
+        assert_eq!(mutation.sqlite_actor_owner("credential.create"), Some(1));
+        assert_eq!(payload.get("user_id"), Some(&json!(1)));
+        assert_eq!(
+            payload.get("actor"),
+            Some(&json!({
+                "kind": "credential",
+                "owner_user_id": 1,
+                "credential_id": "k_admin_session",
+                "tenant_id": "",
+            }))
+        );
+        let inner = payload[OPERATOR_KEY_FIELD]
+            .as_object()
+            .expect("operator_key object");
+        assert_eq!(inner.get("owner_user_id"), Some(&json!(1)));
+        assert_eq!(inner.get("tenant_id"), Some(&json!("")));
+        assert_eq!(inner.get("account_user_id"), Some(&json!("acct_admin")));
+        assert_eq!(inner.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
+        assert_eq!(
+            inner.get("metadata"),
+            Some(&json!({ "kind": "mobile_apk_download" }))
+        );
+        let created_at = inner["created_at"].as_f64().expect("created_at f64");
+        let expires_at = inner["expires_at"].as_f64().expect("expires_at f64");
+        let ttl = expires_at - created_at;
+        assert!(
+            created_at.is_finite()
+                && expires_at.is_finite()
+                && ttl > 0.0
+                && ttl <= APK_DOWNLOAD_TOKEN_TTL_SECS
+        );
+        let key_id = inner["credential_id"].as_str().expect("credential_id");
+        assert_eq!(
+            cid.as_deref(),
+            Some(format!("credential.create:{key_id}").as_str())
+        );
+
+        // SQLite open-mode admin keeps raw payload (no `OPERATOR_KEY_FIELD`).
+        let open_admin = crate::auth::open_mode_admin_context(1, None).unwrap();
+        let open_token = mint_apk_download_token(&routes, 1, Some(&open_admin))
+            .await
+            .expect("open-mode admin mints APK token");
+        assert!(open_token.starts_with("tofu_live_"));
+        let (raw, _) = store.take_credential();
+        assert!(!raw.contains_key(OPERATOR_KEY_FIELD));
+        assert_eq!(raw.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
+        assert_eq!(
+            raw.get("metadata"),
+            Some(&json!({ "kind": "mobile_apk_download" }))
+        );
+
+        // SQLite password-mode admin without `key_id`, wrong owner, or named tenant is refused
+        // without issuing `credential.create`.
+        for invalid in [
+            AuthContext {
+                key_id: String::new(),
+                ..password_admin.clone()
+            },
+            AuthContext {
+                owner_user_id: Some(2),
+                ..password_admin.clone()
+            },
+            AuthContext {
+                tenant_id: Some("acme".to_owned()),
+                ..password_admin
+            },
+        ] {
+            assert!(mint_apk_download_token(&routes, 1, Some(&invalid))
+                .await
+                .is_none());
+        }
+        assert!(store.commands.lock().unwrap().is_empty());
+    }
+
+    struct BoundedStubStore;
+    impl crate::routes::ApiStoragePort for BoundedStubStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _cid: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn padded_line(prefix: &str, suffix: &str, total_len: usize) -> String {
+        let pad = "a".repeat(total_len - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    async fn run_async_fifo_read<T, F>(fifo: &Path, label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    fifo,
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    fn apk_rel_path(root: &Path) -> PathBuf {
+        root.join("android")
+            .join("app")
+            .join("build")
+            .join("outputs")
+            .join("apk")
+            .join("release")
+            .join("app-release.apk")
+    }
+
+    fn gradle_rel_path(root: &Path) -> PathBuf {
+        root.join("android").join("app").join("build.gradle.kts")
+    }
+
+    async fn fetch_client_reports(data_dir: &Path, owner_id: i64) -> Vec<Value> {
+        use http_body_util::BodyExt;
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+            .with_data_dir(data_dir.to_path_buf());
+        let principal = crate::auth::open_mode_admin_context(owner_id, None).unwrap();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/client-report",
+            None,
+            &HeaderMap::new(),
+            &[],
+            None,
+            Some(&principal),
+            "req-mob-read",
+        )
+        .await
+        .expect("matched client-report GET");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        body["data"]["reports"].as_array().cloned().unwrap()
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_mobile_reads_and_append_hardening() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. local_apk: missing, valid, symlink, FIFO.
+        let empty_root = tmp.path().join("apk-empty");
+        let empty_routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+            .with_project_root(empty_root);
+        assert!(local_apk(&empty_routes).await.is_none());
+
+        let ok_root = tmp.path().join("apk-ok");
+        let ok_apk = apk_rel_path(&ok_root);
+        std::fs::create_dir_all(ok_apk.parent().unwrap()).unwrap();
+        std::fs::write(&ok_apk, b"PK\x03\x04payload").unwrap();
+        let ok_routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+            .with_project_root(ok_root);
+        assert!(local_apk(&ok_routes).await.is_some());
+
+        // 2. parse_android_gradle_version_async: missing, valid, oversize, symlink, FIFO.
+        let gradle_empty = tmp.path().join("gradle-empty");
+        assert_eq!(
+            parse_android_gradle_version_async(&gradle_empty).await,
+            None
+        );
+
+        let gradle_ok_root = tmp.path().join("gradle-ok");
+        let gradle_ok = gradle_rel_path(&gradle_ok_root);
+        std::fs::create_dir_all(gradle_ok.parent().unwrap()).unwrap();
+        std::fs::write(&gradle_ok, "versionName = \"9.8.7\"\n").unwrap();
+        assert_eq!(
+            parse_android_gradle_version_async(&gradle_ok_root)
+                .await
+                .as_deref(),
+            Some("9.8.7")
+        );
+
+        let gradle_big_root = tmp.path().join("gradle-big");
+        let gradle_big = gradle_rel_path(&gradle_big_root);
+        std::fs::create_dir_all(gradle_big.parent().unwrap()).unwrap();
+        std::fs::write(
+            &gradle_big,
+            padded_line(
+                "versionName = \"9.8.7\"\n// ",
+                "\n",
+                crate::MAX_NATIVE_JSON_BODY_BYTES + 1,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_android_gradle_version_async(&gradle_big_root).await,
+            None
+        );
+
+        // 3. client-reports.jsonl read: missing, valid + owner_id scoping, oversize.
+        let rep_empty = tmp.path().join("rep-empty");
+        assert!(fetch_client_reports(&rep_empty, 1).await.is_empty());
+
+        let rep_ok = tmp.path().join("rep-ok");
+        let rep_ok_dir = rep_ok.join("client_reports");
+        let rep_ok_file = rep_ok_dir.join(CURRENT_NAME);
+        assert!(append_report_line(&rep_ok_dir, "{\"owner\":1,\"id\":\"r1\"}\n").is_ok());
+        assert!(append_report_line(&rep_ok_dir, "{\"owner\":2,\"id\":\"r2\"}\n").is_ok());
+        let owner1 = fetch_client_reports(&rep_ok, 1).await;
+        assert_eq!(owner1.len(), 1);
+        assert_eq!(owner1[0]["id"], json!("r1"));
+        let owner2 = fetch_client_reports(&rep_ok, 2).await;
+        assert_eq!(owner2.len(), 1);
+        assert_eq!(owner2[0]["id"], json!("r2"));
+
+        let rep_big = tmp.path().join("rep-big");
+        let rep_big_dir = rep_big.join("client_reports");
+        std::fs::create_dir_all(&rep_big_dir).unwrap();
+        std::fs::write(
+            rep_big_dir.join(CURRENT_NAME),
+            padded_line(
+                "{\"owner\":1,\"id\":\"big\",\"pad\":\"",
+                "\"}\n",
+                (MAX_SEGMENT_BYTES as usize) + 1,
+            ),
+        )
+        .unwrap();
+        assert!(fetch_client_reports(&rep_big, 1).await.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Fresh append creates 0o600.
+            let mode = std::fs::symlink_metadata(&rep_ok_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "client-reports.jsonl must be created 0o600");
+
+            // local_apk refuses symlink and FIFO.
+            let apk_link_root = tmp.path().join("apk-link");
+            let apk_link = apk_rel_path(&apk_link_root);
+            std::fs::create_dir_all(apk_link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&ok_apk, &apk_link).unwrap();
+            let apk_link_routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+                .with_project_root(apk_link_root);
+            assert!(local_apk(&apk_link_routes).await.is_none());
+
+            let apk_fifo_root = tmp.path().join("apk-fifo");
+            let apk_fifo = apk_rel_path(&apk_fifo_root);
+            std::fs::create_dir_all(apk_fifo.parent().unwrap()).unwrap();
+            make_fifo(&apk_fifo);
+            let apk_fifo_routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+                .with_project_root(apk_fifo_root);
+            assert!(
+                run_async_fifo_read(&apk_fifo, "local_apk", local_apk(&apk_fifo_routes))
+                    .await
+                    .is_none()
+            );
+
+            // gradle version refuses symlink (fresh and after replacing cached regular file) & FIFO.
+            let gradle_link_root = tmp.path().join("gradle-link");
+            let gradle_link = gradle_rel_path(&gradle_link_root);
+            std::fs::create_dir_all(gradle_link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&gradle_ok, &gradle_link).unwrap();
+            assert_eq!(
+                parse_android_gradle_version_async(&gradle_link_root).await,
+                None
+            );
+
+            let gradle_swap_root = tmp.path().join("gradle-swap");
+            let gradle_swap = gradle_rel_path(&gradle_swap_root);
+            std::fs::create_dir_all(gradle_swap.parent().unwrap()).unwrap();
+            std::fs::copy(&gradle_ok, &gradle_swap).unwrap();
+            assert_eq!(
+                parse_android_gradle_version_async(&gradle_swap_root)
+                    .await
+                    .as_deref(),
+                Some("9.8.7")
+            );
+            std::fs::remove_file(&gradle_swap).unwrap();
+            std::os::unix::fs::symlink(&gradle_ok, &gradle_swap).unwrap();
+            assert_eq!(
+                parse_android_gradle_version_async(&gradle_swap_root).await,
+                None
+            );
+
+            let gradle_fifo_root = tmp.path().join("gradle-fifo");
+            let gradle_fifo = gradle_rel_path(&gradle_fifo_root);
+            std::fs::create_dir_all(gradle_fifo.parent().unwrap()).unwrap();
+            make_fifo(&gradle_fifo);
+            assert_eq!(
+                run_async_fifo_read(
+                    &gradle_fifo,
+                    "parse_android_gradle_version_async",
+                    parse_android_gradle_version_async(&gradle_fifo_root),
+                )
+                .await,
+                None
+            );
+
+            // client-reports read refuses symlink and FIFO.
+            let rep_link = tmp.path().join("rep-link");
+            let rep_link_dir = rep_link.join("client_reports");
+            std::fs::create_dir_all(&rep_link_dir).unwrap();
+            std::os::unix::fs::symlink(&rep_ok_file, rep_link_dir.join(CURRENT_NAME)).unwrap();
+            assert!(fetch_client_reports(&rep_link, 1).await.is_empty());
+
+            let rep_fifo = tmp.path().join("rep-fifo");
+            let rep_fifo_dir = rep_fifo.join("client_reports");
+            std::fs::create_dir_all(&rep_fifo_dir).unwrap();
+            let rep_fifo_file = rep_fifo_dir.join(CURRENT_NAME);
+            make_fifo(&rep_fifo_file);
+            assert!(run_async_fifo_read(
+                &rep_fifo_file,
+                "client-report read",
+                fetch_client_reports(&rep_fifo, 1),
+            )
+            .await
+            .is_empty());
+
+            // append_report_line refuses symlink to existing file without modifying target.
+            let target = tmp.path().join("existing-target.jsonl");
+            std::fs::write(&target, "untouched\n").unwrap();
+            let append_link_dir = tmp.path().join("append-link");
+            std::fs::create_dir_all(&append_link_dir).unwrap();
+            std::os::unix::fs::symlink(&target, append_link_dir.join(CURRENT_NAME)).unwrap();
+            assert!(append_report_line(&append_link_dir, "{\"id\":\"x\"}\n").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+
+            // append_report_line refuses dangling symlink without creating target.
+            let dangling_target = tmp.path().join("dangling-target.jsonl");
+            let append_dangling_dir = tmp.path().join("append-dangling");
+            std::fs::create_dir_all(&append_dangling_dir).unwrap();
+            std::os::unix::fs::symlink(&dangling_target, append_dangling_dir.join(CURRENT_NAME))
+                .unwrap();
+            assert!(append_report_line(&append_dangling_dir, "{\"id\":\"x\"}\n").is_err());
+            assert!(!dangling_target.exists());
+
+            // append_report_line refuses symlink to > MAX_SEGMENT_BYTES target without rotating it.
+            let big_target = tmp.path().join("big-target.jsonl");
+            std::fs::File::create(&big_target)
+                .unwrap()
+                .set_len(MAX_SEGMENT_BYTES + 1)
+                .unwrap();
+            let append_big_link_dir = tmp.path().join("append-big-link");
+            std::fs::create_dir_all(&append_big_link_dir).unwrap();
+            std::os::unix::fs::symlink(&big_target, append_big_link_dir.join(CURRENT_NAME))
+                .unwrap();
+            assert!(append_report_line(&append_big_link_dir, "{\"id\":\"x\"}\n").is_err());
+            assert!(
+                std::fs::symlink_metadata(append_big_link_dir.join(CURRENT_NAME))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+
+            // append_report_line refuses FIFO (no reader) without blocking.
+            let append_fifo_dir = tmp.path().join("append-fifo");
+            std::fs::create_dir_all(&append_fifo_dir).unwrap();
+            let append_fifo = append_fifo_dir.join(CURRENT_NAME);
+            make_fifo(&append_fifo);
+            let dir_bg = append_fifo_dir.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let join = std::thread::spawn(move || {
+                let _ = tx.send(append_report_line(&dir_bg, "{\"id\":\"fifo\"}\n"));
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(res) => {
+                    let _ = join.join();
+                    assert!(res.is_err(), "append_report_line must reject FIFO");
+                }
+                Err(_) => {
+                    let _reader = rustix::fs::open(
+                        &append_fifo,
+                        rustix::fs::OFlags::RDONLY
+                            | rustix::fs::OFlags::NONBLOCK
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    );
+                    let _ = join.join();
+                    panic!("append_report_line blocked on FIFO");
+                }
+            }
+
+            // append_report_line refuses FIFO even with an open reader (post-open is_file check).
+            let reader_fd = rustix::fs::open(
+                &append_fifo,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            assert!(append_report_line(&append_fifo_dir, "{\"id\":\"fifo2\"}\n").is_err());
+            let mut reader_file = std::fs::File::from(reader_fd);
+            let mut buf = [0u8; 32];
+            match std::io::Read::read(&mut reader_file, &mut buf) {
+                Ok(0) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                other => panic!("expected 0 bytes written to FIFO, got {other:?}"),
+            }
+        }
     }
 }

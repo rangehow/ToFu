@@ -32,7 +32,7 @@ function apiUrl(path) {
  * (`@media(max-width:768px){ … OVERFLOW CONTAINMENT … }`) and the tablet-drawer
  * predicate (`@media(max-width:768px),(max-width:1024px) and (pointer:coarse)`).
  * If you change a number here, change it there too (guarded by
- * tests/agent_core/test_breakpoint_coordination.py).
+ * packages/tofu-core-rs/tests).
  *
  * `mobile` (768px, width-only) governs the phone compact layout + bottom sheet.
  * `tablet` (1024px, PAIRED WITH pointer:coarse) governs the portrait-tablet /
@@ -120,7 +120,10 @@ let _foldersLoaded = false;  // true after first loadFolders() completes
 
 /* ── (folders.js extracted here) ── */
 
-let activeConvId = sessionStorage.getItem('tofu_activeConvId') || null,
+let activeConvId = (() => {
+    try { return sessionStorage.getItem('tofu_activeConvId') || null; }
+    catch (_) { return null; }
+  })(),
   pendingImages = [],
   pdfProcessing = 0;  // counter: # of in-flight PDF text-parses (see upload.js)
 Object.defineProperties(runtimeScope, {
@@ -154,7 +157,7 @@ let fetchEnabled = true,
   searchMode = "multi",
   /* Two-tier capability dial (chat/studio). The ONE user-facing toolbar
    * control; setChatMode() expands it into the atomic tool flags above
-   * (mirrors the backend lib/tasks_pkg/chat_mode). 'studio' ⟺ a project is
+   * (mirrors the backend packages/tofu-tasks/src/chat_mode). 'studio' ⟺ a project is
    * attached, so the derived state stays truthful. Default 'chat' matches the
    * everyday all-rounder + DEFAULT_CHAT_MODE on the backend. (The old lean
    * 'air' tier merged into 'chat'; legacy air/pro normalise forward.) */
@@ -162,11 +165,11 @@ let fetchEnabled = true,
   /* Plan Mode — orthogonal read-only planning toggle (Codex plan.md
    * analogue). Composes with the chatMode dial instead of being a third
    * tier: planning WITH a project's read-only tools attached is the primary
-   * case. Backend authority: lib/tasks_pkg/plan_mode.py (assembly wire
+   * case. Backend authority: packages/tofu-tasks/src (assembly wire
    * filter + dispatch rejection lane + prompt contract). */
   planMode = false,
   /* Delegate Mode — the root agent only orchestrates; spawn_agents workers do
-   * all tool work. Backend authority: lib/tasks_pkg/delegate_mode.py. */
+   * all tool work. Backend authority: packages/tofu-tasks/src. */
   delegateMode = false,
   /* Per-conversation disabled tool rules (exact tool names, mcp__<server>__*,
    * or namespace:<ns>). Enforced authoritatively on backend with soft wire
@@ -186,8 +189,12 @@ function _safeJsonParse(raw, fallback) {
   try { return JSON.parse(raw); } catch (_) { return fallback; }
 }
 let serverModel = "aws.claude-opus-4.8";
+let serverProvider = "";
 let config = _safeJsonParse(
-  localStorage.getItem("claude_client_config"),
+  (() => {
+    try { return localStorage.getItem("claude_client_config"); }
+    catch (_) { return null; }
+  })(),
   {
     temperature: 1,
     maxTokens: 128000,
@@ -229,7 +236,7 @@ function generateId() {
 /* Client-side stable message id (Step 1 of unified chatInner rendering).
  *
  * The server backfills every persisted message with a UUID `_msgId` via
- * lib/tasks_pkg/manager.py:_assign_message_ids.  But a freshly created
+ * packages/tofu-tasks/src.  But a freshly created
  * client-side message (optimistic user push, streaming assistant
  * placeholder, image-gen result, …) is rendered into the DOM *before*
  * persistence — so the DOM has no stable handle for it yet.
@@ -271,7 +278,8 @@ function isNearBottom(threshold) {
 }
 function scrollToBottom(force) {
   runtimeScope.ConversationSurfacePresentation?.followLatest?.({ force: Boolean(force) });
-  _updateScrollToBottomBtn();
+  if (force) _updateScrollToBottomBtn();
+  else _scheduleScrollToBottomBtnUpdate();
 }
 function scrollChatToBottom() {
   runtimeScope.ConversationSurfacePresentation?.followLatest?.();
@@ -280,17 +288,31 @@ function scrollChatToBottom() {
 function _updateScrollToBottomBtn() {
   document.getElementById("scrollToBottomBtn")?.classList.toggle("visible", !isNearBottom(120));
 }
+let _scrollToBottomBtnFrame = 0;
+function _scheduleScrollToBottomBtnUpdate() {
+  if (typeof requestAnimationFrame !== "function") {
+    _updateScrollToBottomBtn();
+    return;
+  }
+  if (_scrollToBottomBtnFrame) return;
+  _scrollToBottomBtnFrame = requestAnimationFrame(() => {
+    _scrollToBottomBtnFrame = 0;
+    _updateScrollToBottomBtn();
+  });
+}
 if (typeof window !== "undefined") {
   runtimeScope.scrollChatToBottom = scrollChatToBottom;
   runtimeScope._updateScrollToBottomBtn = _updateScrollToBottomBtn;
+  runtimeScope._scheduleScrollToBottomBtnUpdate = _scheduleScrollToBottomBtnUpdate;
 }
 
 function getToolRoundsFromMsg(msg) {
-  // execute_tools is a wire/protocol adapter, not user-visible work. Keep the
+  // Batch execution gateways (legacy execute_tools and unified JSON-batch
+  // execute) are wire/protocol adapters, not user-visible work. Keep the
   // persisted round intact for replay and diagnostics, but project only its
   // real child tools into every chat renderer.
   const visible = (rounds) => (rounds || []).filter(
-    (r) => !(r && r.toolName === "execute_tools"));
+    (r) => !isBatchExecutionGateway(r));
   // The inject sidecars must be rehydrated onto REAL rounds too, not only
   // onto the empty base — after a reload or turn-projection refresh a
   // turn normally has both. Returning `msg.toolRounds` directly here dropped
@@ -418,12 +440,14 @@ function _rehydrateInjectRows(msg, base) {
   for (const s of steer) {
     if (s.deliveryState === 'queued') continue; // now owns a queued human Turn
     const rnd = s.round || 0;
-    if (_has(r => r._userSteerInject && r._steerKey === "steer:" + rnd)) continue;
+    const steerKey = String(s.commandId || s.blockId || ("steer:" + rnd));
+    if (_has(r => r._userSteerInject && r._steerKey === steerKey)) continue;
+    const steerOrdinal = out.filter(r => r && r._userSteerInject).length;
     _spliceInjectRow(out, {
-      roundNum: _INJECT_ROUND_BASE.steer + rnd,
+      roundNum: _INJECT_ROUND_BASE.steer + rnd * 1000 + steerOrdinal,
       status: "done",
       _userSteerInject: true,
-      _steerKey: "steer:" + rnd,
+      _steerKey: steerKey,
       steerRound: rnd,
       steerCount: s.count || 0,
       steerPreviews: Array.isArray(s.previews) ? s.previews : [],

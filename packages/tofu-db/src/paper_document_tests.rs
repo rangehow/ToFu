@@ -186,7 +186,7 @@ fn saved_document_identity_schema_and_owner_are_stable_without_source_access() {
     }] {
         assert_eq!(
             retained_call(&mut db, "paper.document.register", register(source), 1001).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("paper.document.register: invalid payload".to_owned())
         );
     }
     let repeated_sources = retained_call(
@@ -396,7 +396,7 @@ fn saved_document_reading_sequences_reject_stale_windows_and_keep_latest_writer(
     save["state"]["scale"] = json!(0.1);
     assert_eq!(
         retained_call(&mut db, "paper.document.reading", save, 1205).unwrap_err(),
-        SemanticExecutionError::InvalidPayload
+        SemanticExecutionError::InvalidPayloadFence("paper.document.reading: invalid payload".to_owned())
     );
 }
 

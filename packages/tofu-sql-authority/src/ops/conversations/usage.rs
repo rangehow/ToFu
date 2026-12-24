@@ -1,4 +1,4 @@
-//! `operations_pkg/_conversation_usage.py`: `conversation.turn_usage`, one
+//! `operations_pkg/_conversation_usage`: `conversation.turn_usage`, one
 //! conversation's per-Turn usage projection in a turn-time window.
 
 use serde_json::{json, Map, Value};

@@ -125,12 +125,35 @@
    reader. The state glyph already carries live and success ink. */
 .sw-a-phase-pill {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-full);
+  border: var(--control-edge-inset) solid transparent;
   color: var(--tool-row-meta-ink);
   font-size: var(--conversation-font-size-meta);
   white-space: nowrap;
 }
-.sw-a-failed .sw-a-phase-pill { color: var(--error-text); }
-.sw-a-stalled .sw-a-phase-pill { color: var(--warning-text); }
+.sw-a-running .sw-a-phase-pill {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.sw-a-done .sw-a-phase-pill {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+.sw-a-failed .sw-a-phase-pill {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.sw-a-stalled .sw-a-phase-pill {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
 .sw-a-timer {
   flex: 0 0 auto;
   min-width: 3ch;

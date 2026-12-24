@@ -1,0 +1,11 @@
+{
+  "archiveId": 1,
+  "msgsAfter": 1,
+  "msgsBefore": 1,
+  "receipt": {},
+  "reductionPct": 1,
+  "tokenCountKind": "s",
+  "tokensAfter": 1,
+  "tokensBefore": 1,
+  "type": "summary_done"
+}

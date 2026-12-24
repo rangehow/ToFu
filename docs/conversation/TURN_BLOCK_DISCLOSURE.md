@@ -16,8 +16,7 @@ Wire/authority (do not duplicate here):
   `frontend/src/conversation/ui/classic-conversation-renderers.ts`.
 - Legacy settled-timeline mirror (parity, not authority):
   `frontend/src/runtime/sections/ui/tool_rounds.js`.
-- Executable specs: `tests/conversation/test_conversation_view_model_note_grouping.py`,
-  `tests/context/test_system_note_context_grouping.py`.
+- Executable specs: the owning crate's test suite.
 
 The disclosure mechanism is a native `<details>` element. "Default state"
 below is whether the renderer sets `details.open` at construction. A renderer
@@ -111,12 +110,12 @@ Stated crisply (typed path; legacy mirror is parity):
   (`:1560`, `:1591-1594`).
 
 Executable specs:
-- Typed: `tests/conversation/test_conversation_view_model_note_grouping.py`
+- Typed: the owning crate's test suite
   — run-of-3 → one `system-note-group` with first-member `blockId`, members
   in wire order, verbatim text, preserved reasons; lone note stays solo; an
   `system-intervention` breaks the run; an `active_checklist` reason breaks
   the group (assertions in the `_HARNESS`, ≥11 PASS gate).
-- Legacy: `tests/context/test_system_note_context_grouping.py` — same merge
+- Legacy: the owning crate's test suite — same merge
   policy plus one group row at the first member's wire slot, a `{n}` count
   pill, no leftover context sibling rows, intervention keeps its own row,
   deliverable excluded (≥16 PASS gate).
@@ -149,7 +148,7 @@ narrative: inline they bury the turn under an identical red ladder.
   rotation, so reading "rate limit" off the class would send the reader to
   their keys during an upstream outage. The producer classifies the live
   exception into `envelopeKind` on the failed `model_request_complete` event
-  (see `contracts/EVENTS.md`); the fold carries it onto failed model rows
+  (see contracts/EVENTS.md); the fold carries it onto failed model rows
   and drops unknown kinds rather than guessing. The group shows one cause
   label when every classified member agrees, or each cause's share
   (`已限频 ×2 · 上游故障 ×1`, most frequent first) in a mixed storm. Retry
@@ -207,6 +206,36 @@ is presentation-only and old transcripts get the same treatment.
 Executable specs: `presentation/view-model/activity-blocks.test.ts` (the
 refusal → fallback → switch-back sequence and every fail-open case) and
 `ui/renderers/activity-block.test.ts` (fact-line dedupe).
+
+## 2d. Internal coordination wakes and silent background turns
+
+Lead conversations (Global Router, Project Leads, Watchdog) receive machine
+wakes (`[Worker Settlement Notice]`, `[Watchdog Notice]`, `[Project report relay]`,
+`[Project question relay]`, `[Project message wake]`, `[Conversation Watch Event]`,
+`[Watchdog Stalled-Lead Resume]`, `[Watchdog Scheduled Recheck]`, `[Restart outcome]`,
+`brain` machine briefs) and produce silent background turns (`settlement.silent`
+or bare `[SILENT]` / tool-only coordinator turns with no owner-facing report).
+
+- **Classifier SSOT**: `frontend/src/conversation/presentation/lead-signal-classification.ts`
+  (`classifyInternalWakeTurn`, `isSilentBackgroundTurn`, `stripAssistantControlTokens`,
+  `isCoordinatorIdleWaitProse`, `humanizeCoordinatorToolName`). Pure and
+  DOM-free; never mutates `TurnRecord` authority.
+- **Internal wakes**: every matched wake turn routes through
+  `renderMachineBriefBlock` (`ui/renderers/machine-brief-block.ts`, dispatched by
+  both `classic-conversation-renderers.ts` and `classic-conversation-renderers-lazy.ts`)
+  as ONE default-collapsed `<details class="conversation-machine-brief__fold">`
+  row with a semantic tone badge (`data-wake-kind` / `data-wake-tone`), a clean
+  human headline (stripping raw JSON payloads and technical IDs), and a lazy
+  "Technical details" body rendered only on toggle. Genuine human turns, verbatim
+  Router forwards (`origin.forwardedFrom`), and standalone Autonomous Mode
+  (`origin.initiator === 'autopilot'`) turns are never folded.
+- **Silent background turns**: `selectTurnBlocks` strips `[END_TURN: ...]` and
+  bare `[SILENT]` from assistant text blocks; `groupedTurnLayout` treats settled
+  silent turns without unresolved calls or tool errors as settled so their tool
+  panel folds by default (`defaultOpen: false`), while `renderTurnHeader` prints
+  a one-line plain-language summary of the tools executed.
+- **Executable specs**: `presentation/lead-signal-classification.test.ts` and
+  `ui/renderers/machine-brief-block.test.ts`.
 
 ## 3. The core invariant and its three mechanisms
 
@@ -280,9 +309,9 @@ Exact checklist (all five, in order):
    rebuilds via `replaceChildren`, also preserve user intent (a `priorOpen`
    read-back, or rely on the `sameBlock` arm being exact).
 5. **A test** — add an executable spec beside
-   `tests/conversation/test_conversation_view_model_note_grouping.py`
+   the owning crate's test suite
    (projection) and, if the legacy timeline mirrors it,
-   `tests/context/test_system_note_context_grouping.py` (parity).
+   the owning crate's test suite (parity).
 
 ## Resolved
 
@@ -291,7 +320,7 @@ Exact checklist (all five, in order):
   before `replaceChildren`, so a group that gains a member mid-turn (which
   defeats its `sameBlock` arm) no longer resets the reader's open/collapsed
   choice. Locked by
-  `tests/frontend/test_frontend_conversation_surface_vite.py::test_system_note_group_preserves_user_open_state_when_growing`
+  `tests/::test_system_note_group_preserves_user_open_state_when_growing`
   (verified by negative control: removing the read-back makes the
   growth-preservation assertion fail).
 

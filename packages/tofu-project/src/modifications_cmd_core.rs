@@ -1,6 +1,6 @@
 //! Pure-Rust journal index/log parsing, span location, undo target validation,
 //! command environment sanitization, `/proc` stdin detection, and journal lock
-//! helpers for `modifications.py`, `run_command.py`, and `journal_locks.py`.
+//! helpers for `modifications`, `run_command`, and `journal_locks`.
 //!
 //! Zero `unsafe`, zero new crates.
 
@@ -9,86 +9,28 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 use crate::error::{ProjectError, ProjectResult};
+use crate::fs_compat::{open_regular_nofollow, read_regular_nofollow_bounded};
 use crate::undo_intents_core::up_validate_reference;
+
+fn read_regular_utf8_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let bytes = read_regular_nofollow_bounded(path, max_bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Pure-Rust RFC 1321 MD5 (for session_id = md5(base_path)[:12])
 // ═══════════════════════════════════════════════════════════════════════════
 
-pub fn md5_hex(data: &[u8]) -> String {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
-        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
-        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
-        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
-        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
-        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
-        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
-        0xeb86d391,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-    let mut a0: u32 = 0x6745_2301;
-    let mut b0: u32 = 0xefcd_ab89;
-    let mut c0: u32 = 0x98ba_dcfe;
-    let mut d0: u32 = 0x1032_5476;
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, w) in m.iter_mut().enumerate() {
-            *w = u32::from_le_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let tmp = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(tmp.rotate_left(S[i]));
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
-    hex::encode(out)
-}
+pub use tofu_bytes_util::md5_hex;
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  modifications.py helpers
+//  modifications helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn is_valid_record_name(name: &str) -> bool {
@@ -117,6 +59,46 @@ fn is_payload_ref(val: &Value) -> bool {
         .and_then(|m| m.get("undoPayload"))
         .and_then(Value::as_u64)
         == Some(1)
+}
+
+/// Build the existing project file receipt for a committed native creation.
+pub fn created_file_receipt(reference: &Value, output: &str) -> Value {
+    json!({
+        "file_receipts_version":1,
+        "output":output,
+        "file_changes":[{
+            "changeId":reference["changeId"],
+            "path":reference["path"],
+            "action":"created",
+        }],
+    })
+}
+
+/// A creation receipt must belong to this exact native write confirmation.
+pub fn created_file_output(reference: &Value, result: &str) -> Option<String> {
+    if reference["kind"] != "project_file_write" {
+        return None;
+    }
+    let receipt: Value = serde_json::from_str(result).ok()?;
+    let output = receipt["output"].as_str()?;
+    (receipt == created_file_receipt(reference, output)).then(|| output.to_owned())
+}
+
+/// Recognize a settled receipt whose displayed filename may have been redacted.
+pub fn settled_creation_status(reference: &Value, result: &str) -> Option<bool> {
+    let receipt: Value = serde_json::from_str(result).ok()?;
+    if receipt["file_receipts_version"] != 1 {
+        return None;
+    }
+    let Some((path, output)) = receipt["file_changes"][0]["path"]
+        .as_str()
+        .zip(receipt["output"].as_str())
+    else {
+        return Some(false);
+    };
+    let mut display_reference = reference.clone();
+    display_reference["path"] = json!(path);
+    Some(receipt == created_file_receipt(&display_reference, output))
 }
 
 pub fn mc_validate_records(records: &[Value]) -> ProjectResult<()> {
@@ -185,11 +167,11 @@ pub fn mc_parse_log_records(raw_b64: &str) -> ProjectResult<Vec<Value>> {
 
 fn stat_identity_vec(m: &fs::Metadata) -> Value {
     json!([
-        m.dev(),
-        m.ino(),
+        crate::fs_compat::meta_dev(m),
+        crate::fs_compat::meta_ino(m),
         m.len(),
-        m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-        m.ctime() * 1_000_000_000 + m.ctime_nsec(),
+        crate::fs_compat::meta_mtime_ns(m),
+        crate::fs_compat::meta_ctime_ns(m),
     ])
 }
 
@@ -209,7 +191,7 @@ pub fn mc_clean_stale_tmp(session_dir: &str, records_dir: &str, now_s: f64, min_
             let Ok(meta) = fs::metadata(&p) else {
                 continue;
             };
-            let mtime = meta.mtime() as f64 + (meta.mtime_nsec() as f64 / 1_000_000_000.0);
+            let mtime = crate::fs_compat::meta_mtime_secs_f64(&meta);
             if now_s - mtime < min_age_s {
                 continue;
             }
@@ -227,7 +209,7 @@ pub fn mc_read_index_file(index_path: &str, raw_b64: Option<&str>) -> ProjectRes
             .map_err(|e| ProjectError::value(format!("invalid base64: {e}")))?
     } else {
         let p = Path::new(index_path);
-        match fs::read(p) {
+        match read_regular_nofollow_bounded(p, MAX_PAYLOAD_BYTES as u64) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(json!({
@@ -380,7 +362,7 @@ fn scan_json_string(b: &[u8], start: usize) -> ProjectResult<usize> {
 }
 
 pub fn mc_locate_index(index_path: &str) -> ProjectResult<Value> {
-    let mut file = match File::open(index_path) {
+    let file = match open_regular_nofollow(Path::new(index_path)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"found": false})),
         Err(e) => return Err(ProjectError::os(format!("open {index_path}: {e}"))),
@@ -388,9 +370,21 @@ pub fn mc_locate_index(index_path: &str) -> ProjectResult<Value> {
     let meta = file
         .metadata()
         .map_err(|e| ProjectError::os(format!("fstat {index_path}: {e}")))?;
+    let limit = MAX_PAYLOAD_BYTES as u64;
+    if meta.len() > limit {
+        return Err(ProjectError::os(format!(
+            "read {index_path}: file exceeds maximum size of {limit} bytes"
+        )));
+    }
     let mut data = Vec::new();
-    file.read_to_end(&mut data)
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut data)
         .map_err(|e| ProjectError::os(format!("read {index_path}: {e}")))?;
+    if (data.len() as u64) > limit {
+        return Err(ProjectError::os(format!(
+            "read {index_path}: file exceeds maximum size of {limit} bytes"
+        )));
+    }
     if !data.is_ascii() {
         return Ok(json!({"found": true, "is_ascii": false, "size": data.len()}));
     }
@@ -517,7 +511,7 @@ pub fn mc_located_rows(
     expected_identity: &Value,
     ranges: &[usize],
 ) -> ProjectResult<Value> {
-    let mut file = match File::open(index_path) {
+    let mut file = match open_regular_nofollow(Path::new(index_path)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
         Err(e) => return Err(ProjectError::os(format!("open {index_path}: {e}"))),
@@ -525,6 +519,12 @@ pub fn mc_located_rows(
     let meta = file
         .metadata()
         .map_err(|e| ProjectError::os(format!("fstat {index_path}: {e}")))?;
+    let limit = MAX_PAYLOAD_BYTES as u64;
+    if meta.len() > limit {
+        return Err(ProjectError::os(format!(
+            "read {index_path}: file exceeds maximum size of {limit} bytes"
+        )));
+    }
     if &stat_identity_vec(&meta) != expected_identity {
         return Ok(Value::Null);
     }
@@ -537,6 +537,11 @@ pub fn mc_located_rows(
         while last + 1 < ranges.len() && ranges[last].saturating_sub(run_end) <= 1 {
             run_end = ranges[last + 1];
             last += 2;
+        }
+        if run_end > MAX_PAYLOAD_BYTES {
+            return Err(ProjectError::os(format!(
+                "read {index_path}: range exceeds maximum size of {limit} bytes"
+            )));
         }
         let need = run_end.saturating_sub(run_start);
         file.seek(SeekFrom::Start(run_start as u64))
@@ -787,7 +792,7 @@ pub fn mc_resolve_base_path_scan(
     for name in names {
         let sdir = Path::new(sessions_dir).join(&name);
         let marker = sdir.join("project.json");
-        if let Ok(raw) = fs::read_to_string(&marker) {
+        if let Some(raw) = read_regular_utf8_bounded(&marker, MAX_PAYLOAD_BYTES as u64) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                 if let Some(bp) = val.get("basePath").and_then(Value::as_str) {
                     if !bp.is_empty() {
@@ -804,7 +809,8 @@ pub fn mc_resolve_base_path_scan(
                     if ip.extension().and_then(|e| e.to_str()) != Some("json") {
                         continue;
                     }
-                    let Ok(iraw) = fs::read_to_string(&ip) else {
+                    let Some(iraw) = read_regular_utf8_bounded(&ip, MAX_PAYLOAD_BYTES as u64)
+                    else {
                         continue;
                     };
                     let Ok(iv) = serde_json::from_str::<Value>(&iraw) else {
@@ -921,7 +927,7 @@ pub fn mc_redo_result_shape(task_id: &str, result: &Value) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  run_command.py helpers
+//  run_command helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn rc_is_child_reading_stdin(
@@ -929,44 +935,52 @@ pub fn rc_is_child_reading_stdin(
     stdin_pipe_ino: u64,
     non_interactive: &[String],
 ) -> Value {
-    let non_int: HashSet<&str> = non_interactive.iter().map(String::as_str).collect();
-    let mut found_non_interactive = false;
-    for &pid in pids {
-        let Ok(meta) = fs::metadata(format!("/proc/{pid}/fd/0")) else {
-            continue;
-        };
-        if meta.ino() != stdin_pipe_ino {
-            continue;
-        }
-        let Ok(sc) = fs::read_to_string(format!("/proc/{pid}/syscall")) else {
-            continue;
-        };
-        let parts: Vec<&str> = sc.split_whitespace().collect();
-        if parts.len() < 2 || parts[0] == "running" {
-            continue;
-        }
-        let Ok(syscall_nr) = parts[0].parse::<i64>() else {
-            continue;
-        };
-        let arg0_str = parts[1].strip_prefix("0x").unwrap_or(parts[1]);
-        let Ok(arg0) = u64::from_str_radix(arg0_str, 16) else {
-            continue;
-        };
-        if syscall_nr == 0 && arg0 == 0 {
-            let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_else(|_| "?".to_owned());
-            if non_int.contains(comm.as_str()) {
-                found_non_interactive = true;
+    #[cfg(not(unix))]
+    {
+        let _ = (pids, stdin_pipe_ino, non_interactive);
+        json!({"kind": "none"})
+    }
+    #[cfg(unix)]
+    {
+        let non_int: HashSet<&str> = non_interactive.iter().map(String::as_str).collect();
+        let mut found_non_interactive = false;
+        for &pid in pids {
+            let Ok(meta) = fs::metadata(format!("/proc/{pid}/fd/0")) else {
+                continue;
+            };
+            if crate::fs_compat::meta_ino(&meta) != stdin_pipe_ino {
                 continue;
             }
-            return json!({"kind": "interactive", "pid": pid, "comm": comm});
+            let Ok(sc) = fs::read_to_string(format!("/proc/{pid}/syscall")) else {
+                continue;
+            };
+            let parts: Vec<&str> = sc.split_whitespace().collect();
+            if parts.len() < 2 || parts[0] == "running" {
+                continue;
+            }
+            let Ok(syscall_nr) = parts[0].parse::<i64>() else {
+                continue;
+            };
+            let arg0_str = parts[1].strip_prefix("0x").unwrap_or(parts[1]);
+            let Ok(arg0) = u64::from_str_radix(arg0_str, 16) else {
+                continue;
+            };
+            if syscall_nr == 0 && arg0 == 0 {
+                let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_else(|_| "?".to_owned());
+                if non_int.contains(comm.as_str()) {
+                    found_non_interactive = true;
+                    continue;
+                }
+                return json!({"kind": "interactive", "pid": pid, "comm": comm});
+            }
         }
-    }
-    if found_non_interactive {
-        json!({"kind": "non_interactive"})
-    } else {
-        json!({"kind": "none"})
+        if found_non_interactive {
+            json!({"kind": "non_interactive"})
+        } else {
+            json!({"kind": "none"})
+        }
     }
 }
 
@@ -1006,7 +1020,6 @@ pub fn rc_pop_cmd_interrupt(intr: &Value, proc_pid: Option<i64>) -> Value {
     json!({"action": "consume", "label": label})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn rc_sanitize_cmd_env_base(
     env: &Map<String, Value>,
     strip_credential_vars: &[String],
@@ -1133,9 +1146,25 @@ pub fn rc_find_project_venv(
     }
     loop {
         let venv = current.join(".venv");
-        let venv_bin = venv.join("bin");
         if venv.join("pyvenv.cfg").is_file() {
-            let python = venv_bin.join("python");
+            #[cfg(unix)]
+            let (venv_bin, python) = {
+                let bin = venv.join("bin");
+                let py = bin.join("python");
+                (bin, py)
+            };
+            #[cfg(not(unix))]
+            let (venv_bin, python) = {
+                let scripts = venv.join("Scripts");
+                let py_exe = scripts.join("python.exe");
+                if crate::fs_compat::is_executable_file(&py_exe) {
+                    (scripts, py_exe)
+                } else {
+                    let bin = venv.join("bin");
+                    let py = bin.join("python");
+                    (bin, py)
+                }
+            };
             if restricted {
                 let real_venv = fs::canonicalize(&venv).unwrap_or_else(|_| venv.clone());
                 if !real_venv.starts_with(&root_p) {
@@ -1144,9 +1173,7 @@ pub fn rc_find_project_venv(
                     ));
                 }
             }
-            let py_exec = fs::metadata(&python)
-                .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-                .unwrap_or(false);
+            let py_exec = crate::fs_compat::is_executable_file(&python);
             if !py_exec {
                 return Ok(json!({"status": "unavailable"}));
             }
@@ -1179,7 +1206,7 @@ pub fn rc_find_project_venv(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  journal_locks.py helpers
+//  journal_locks helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn jl_path_key(path: &str) -> String {
@@ -1304,5 +1331,142 @@ mod tests {
         assert_eq!(arr[0]["path"], json!("a.py"));
         assert_eq!(arr[1]["path"], json!("c.py"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_fifos_in_index_and_scan_reads() {
+        use crate::fs_compat::make_fifo;
+        use crate::state_file::run_nonblocking_fifo;
+        use crate::tempdir_guard::TempDirGuard;
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::new("tofu-mc-nf-").unwrap();
+        let valid_index = dir.path().join("real.json");
+        let content = r#"{"modifications":[{"type":"write_file","path":"a.rs","convId":"c1"}]}"#;
+        fs::write(&valid_index, content).unwrap();
+        let real_id = stat_identity_vec(&fs::metadata(&valid_index).unwrap());
+
+        let sym_index = dir.path().join("sym.json");
+        symlink(&valid_index, &sym_index).unwrap();
+        let sym_s = sym_index.to_string_lossy().into_owned();
+        assert!(mc_read_index_file(&sym_s, None).is_err());
+        assert!(mc_locate_index(&sym_s).is_err());
+        assert!(mc_located_rows(&sym_s, &real_id, &[]).is_err());
+
+        let fifo_index = dir.path().join("fifo.json");
+        make_fifo(&fifo_index);
+        let f1 = fifo_index.to_string_lossy().into_owned();
+        assert!(
+            run_nonblocking_fifo(&fifo_index, "mc_read_index_file", move || {
+                mc_read_index_file(&f1, None)
+            })
+            .is_err()
+        );
+        let f2 = fifo_index.to_string_lossy().into_owned();
+        assert!(
+            run_nonblocking_fifo(&fifo_index, "mc_locate_index", move || mc_locate_index(&f2))
+                .is_err()
+        );
+        let f3 = fifo_index.to_string_lossy().into_owned();
+        assert!(
+            run_nonblocking_fifo(&fifo_index, "mc_located_rows", move || {
+                mc_located_rows(&f3, &json!([]), &[])
+            })
+            .is_err()
+        );
+
+        let bp = "/repo/secret";
+        let sid = &md5_hex(bp.as_bytes())[..12];
+        let real_proj = dir.path().join("real-proj.json");
+        fs::write(&real_proj, json!({"basePath": bp}).to_string()).unwrap();
+        let real_intent = dir.path().join("real-intent.json");
+        fs::write(
+            &real_intent,
+            json!({"basePath": bp, "taskId": "t1"}).to_string(),
+        )
+        .unwrap();
+
+        let sym_sessions = dir.path().join("sym-sessions");
+        let sym_sdir = sym_sessions.join(sid);
+        fs::create_dir_all(sym_sdir.join("write-intents-v1")).unwrap();
+        symlink(&real_proj, sym_sdir.join("project.json")).unwrap();
+        symlink(&real_intent, sym_sdir.join("write-intents-v1/i.json")).unwrap();
+        let sym_scan = mc_resolve_base_path_scan(&sym_sessions.to_string_lossy(), Some("t1"), None);
+        assert_eq!(sym_scan["history_roots"], json!([]));
+        assert_eq!(sym_scan["found"], Value::Null);
+
+        let fifo_sessions = dir.path().join("fifo-sessions");
+        let fifo_sdir = fifo_sessions.join(sid);
+        fs::create_dir_all(fifo_sdir.join("write-intents-v1")).unwrap();
+        let fifo_proj = fifo_sdir.join("project.json");
+        make_fifo(&fifo_proj);
+        let fs1 = fifo_sessions.to_string_lossy().into_owned();
+        let fifo_scan1 = run_nonblocking_fifo(&fifo_proj, "scan project.json", move || {
+            mc_resolve_base_path_scan(&fs1, Some("t1"), None)
+        });
+        assert_eq!(fifo_scan1["history_roots"], json!([]));
+        fs::remove_file(&fifo_proj).unwrap();
+
+        let fifo_intent = fifo_sdir.join("write-intents-v1/i.json");
+        make_fifo(&fifo_intent);
+        let fs2 = fifo_sessions.to_string_lossy().into_owned();
+        let fifo_scan2 = run_nonblocking_fifo(&fifo_intent, "scan write-intent", move || {
+            mc_resolve_base_path_scan(&fs2, Some("t1"), None)
+        });
+        assert_eq!(fifo_scan2["found"], Value::Null);
+    }
+
+    #[test]
+    fn rejects_oversized_index_and_scan_files() {
+        use crate::tempdir_guard::TempDirGuard;
+        use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+
+        let dir = TempDirGuard::new("tofu-mc-sz-").unwrap();
+        let over = MAX_PAYLOAD_BYTES + 1;
+        let big_index = dir.path().join("big.json");
+        let mut buf =
+            br#"{"modifications":[{"type":"write_file","path":"a.rs","convId":"c1"}]}"#.to_vec();
+        buf.resize(over, b' ');
+        fs::write(&big_index, &buf).unwrap();
+        let big_s = big_index.to_string_lossy().into_owned();
+        let big_id = stat_identity_vec(&fs::metadata(&big_index).unwrap());
+
+        assert!(mc_read_index_file(&big_s, None)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds maximum size"));
+        assert!(mc_locate_index(&big_s)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds maximum size"));
+        assert!(mc_located_rows(&big_s, &big_id, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds maximum size"));
+
+        let small = dir.path().join("small.json");
+        fs::write(&small, r#"{"modifications":[]}"#).unwrap();
+        let small_id = stat_identity_vec(&fs::metadata(&small).unwrap());
+        assert!(mc_located_rows(&small.to_string_lossy(), &small_id, &[0, over]).is_err());
+
+        let bp = "/repo/oversized";
+        let sid = &md5_hex(bp.as_bytes())[..12];
+        let sessions = dir.path().join("sessions");
+        let sdir = sessions.join(sid);
+        fs::create_dir_all(sdir.join("write-intents-v1")).unwrap();
+        let proj_prefix = json!({"basePath": bp}).to_string();
+        buf.clear();
+        buf.extend_from_slice(proj_prefix.as_bytes());
+        buf.resize(over, b' ');
+        fs::write(sdir.join("project.json"), &buf).unwrap();
+        let intent_prefix = json!({"basePath": bp, "taskId": "t1"}).to_string();
+        buf.clear();
+        buf.extend_from_slice(intent_prefix.as_bytes());
+        buf.resize(over, b' ');
+        fs::write(sdir.join("write-intents-v1/i.json"), &buf).unwrap();
+        let scan = mc_resolve_base_path_scan(&sessions.to_string_lossy(), Some("t1"), None);
+        assert_eq!(scan["history_roots"], json!([]));
+        assert_eq!(scan["found"], Value::Null);
     }
 }

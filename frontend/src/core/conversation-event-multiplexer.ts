@@ -42,6 +42,9 @@ const CLOSED = 2;
 /** The EventSource surface one conversation's stream consumer uses. */
 export interface ConversationEventSource extends EventTarget {
   readonly readyState: number;
+  readonly suspended?: boolean;
+  readonly lastCloseStatus?: number;
+  readonly lastCloseCode?: string;
   onopen: ((event: Event) => void) | null;
   onerror: ((event: Event) => void) | null;
   onmessage: ((event: MessageEvent) => void) | null;
@@ -69,6 +72,10 @@ export interface ConversationEventMultiplexerOptions {
   streamClientId: string;
   eventSourceFactory?: (url: string) => EventSource;
   onProtocolError?(error: Error): void;
+  /** Effective page visibility (native shell aware in production). */
+  isVisible?: () => boolean;
+  /** Visibility signal source; defaults to `document` when present. */
+  visibilityTarget?: EventTarget;
 }
 
 interface Connection {
@@ -79,6 +86,9 @@ interface Connection {
 
 class MultiplexedConversationSource extends EventTarget implements ConversationEventSource {
   readyState = CONNECTING;
+  suspended: boolean;
+  lastCloseStatus: number | undefined = undefined;
+  lastCloseCode: string | undefined = undefined;
   onopen: ((event: Event) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
@@ -89,9 +99,11 @@ class MultiplexedConversationSource extends EventTarget implements ConversationE
 
   constructor(
     readonly request: ConversationStreamRequest,
+    initiallySuspended: boolean,
     private readonly release: (source: MultiplexedConversationSource) => void,
   ) {
     super();
+    this.suspended = initiallySuspended;
     this.after = request.after;
     this.cursorSource = request.cursorSource;
     this.addEventListener('open', event => this.onopen?.(event));
@@ -118,14 +130,36 @@ class MultiplexedConversationSource extends EventTarget implements ConversationE
   }
 }
 
+/** Standard HTTP/1.1 8 KiB request-line ceiling minus method/protocol margin
+ * so large sets of active conversations shard cleanly instead of hitting HTTP 414. */
+export const MAX_MULTIPLEX_URL_CHARS = 7_168;
+
 export function createConversationEventMultiplexer(
   options: ConversationEventMultiplexerOptions,
 ): { open: ConversationEventSourceFactory } {
   const members = new Set<MultiplexedConversationSource>();
-  let connection: Connection | null = null;
+  const connections = new Set<Connection>();
   let connectQueued = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
+  const isVisible = options.isVisible ?? (() => {
+    if (typeof window !== 'undefined') {
+      const effective = (window as Window & {
+        __tofuEffectiveHidden?: () => boolean;
+      }).__tofuEffectiveHidden;
+      if (typeof effective === 'function') {
+        try { return !effective(); } catch { /* fall through */ }
+      }
+    }
+    if (typeof document !== 'undefined') return document.visibilityState !== 'hidden';
+    return true;
+  });
+  const visibilityTarget = options.visibilityTarget
+    ?? (typeof document !== 'undefined' ? document : null);
+  // A hidden tab releases its one long-lived response. With several tabs open,
+  // those held connections are what starve the next `/api/health` or fetch
+  // request; resuming replays every stream from its own cursor.
+  let suspended = !isVisible();
   // Every response supersedes the previous one's subscriptions server-side; a
   // late-arriving older request is then refused as a stale generation.
   let streamGeneration = 0;
@@ -135,14 +169,18 @@ export function createConversationEventMultiplexer(
       error instanceof Error ? error : new Error(String(error)));
   };
 
-  const closeConnection = (): void => {
-    const current = connection;
-    connection = null;
-    if (!current) return;
+  const closeSingleConnection = (current: Connection): void => {
+    if (!connections.delete(current)) return;
     for (const member of current.members) {
       if (member.servedBy === current) member.servedBy = null;
     }
     current.scope.destroy();
+  };
+
+  const closeConnection = (): void => {
+    for (const current of [...connections]) {
+      closeSingleConnection(current);
+    }
   };
 
   const stop = (): void => {
@@ -153,15 +191,41 @@ export function createConversationEventMultiplexer(
   };
 
   const scheduleConnect = (): void => {
-    if (connectQueued || retryTimer) return;
+    if (suspended || connectQueued || retryTimer) return;
     connectQueued = true;
     queueMicrotask(() => {
       connectQueued = false;
       // A failure after queueing claimed a backed-off retry, which connects
       // the membership current at that time.
-      if (!retryTimer) connect();
+      if (!retryTimer && !suspended) connect();
     });
   };
+
+  const applyVisibility = (): void => {
+    const nextSuspended = !isVisible();
+    if (nextSuspended === suspended) return;
+    suspended = nextSuspended;
+    if (suspended) {
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
+      closeConnection();
+      for (const member of [...members]) {
+        if (member.readyState !== CLOSED) member.readyState = CONNECTING;
+        member.suspended = true;
+        member.dispatchEvent(new Event('suspend'));
+      }
+      return;
+    }
+    for (const member of [...members]) {
+      member.suspended = false;
+      member.dispatchEvent(new Event('resume'));
+    }
+    if (members.size) scheduleConnect();
+  };
+
+  if (visibilityTarget) {
+    visibilityTarget.addEventListener('visibilitychange', applyVisibility);
+  }
 
   /** Members that lost their response: refused ones end like their own
    * stream would have; the rest wait for one backed-off replacement. */
@@ -194,6 +258,8 @@ export function createConversationEventMultiplexer(
       if (closed.conversationId !== member.request.conversationId) {
         throw new Error('Conversation stream closure identity mismatch');
       }
+      member.lastCloseStatus = closed.status;
+      member.lastCloseCode = closed.code;
     } catch (error) {
       // The event type alone ends the stream; a malformed body is reported.
       protocolError(error);
@@ -212,7 +278,7 @@ export function createConversationEventMultiplexer(
     if (!framing || !member) {
       protocolError(new Error('Multiplexed conversation frame has no valid stream index'));
       const affected = current.members.filter(item => item.servedBy === current);
-      closeConnection();
+      closeSingleConnection(current);
       fail(affected, false);
       return;
     }
@@ -233,55 +299,97 @@ export function createConversationEventMultiplexer(
     }));
   };
 
+  function buildUrlShards(
+    streams: ReadonlyArray<MultiplexedConversationSource>,
+    generation: number,
+  ): Array<{ members: MultiplexedConversationSource[]; url: string }> {
+    const fullUrl = options.api.multiplexedEventsUrl(
+      options.streamClientId,
+      streams.map(member => member.subscription(generation)),
+    );
+    if (fullUrl.length <= MAX_MULTIPLEX_URL_CHARS || streams.length <= 1) {
+      return [{ members: [...streams], url: fullUrl }];
+    }
+    const shards: Array<{ members: MultiplexedConversationSource[]; url: string }> = [];
+    let batch: MultiplexedConversationSource[] = [];
+    let batchUrl = '';
+    for (const member of streams) {
+      const candidate = [...batch, member];
+      const candidateUrl = options.api.multiplexedEventsUrl(
+        options.streamClientId,
+        candidate.map(item => item.subscription(generation)),
+      );
+      if (batch.length > 0 && candidateUrl.length > MAX_MULTIPLEX_URL_CHARS) {
+        shards.push({ members: batch, url: batchUrl });
+        batch = [member];
+        batchUrl = options.api.multiplexedEventsUrl(
+          options.streamClientId,
+          [member.subscription(generation)],
+        );
+      } else {
+        batch = candidate;
+        batchUrl = candidateUrl;
+      }
+    }
+    if (batch.length > 0) shards.push({ members: batch, url: batchUrl });
+    return shards;
+  }
+
   function connect(): void {
     closeConnection();
-    if (!members.size) return;
+    if (suspended || !members.size) return;
     const streams = [...members];
     streamGeneration += 1;
-    let native: EventSource;
+    let shards: Array<{ members: MultiplexedConversationSource[]; url: string }>;
     try {
-      const url = options.api.multiplexedEventsUrl(
-        options.streamClientId,
-        streams.map(member => member.subscription(streamGeneration)),
-      );
-      native = (options.eventSourceFactory ?? (value => new EventSource(value)))(url);
+      shards = buildUrlShards(streams, streamGeneration);
     } catch (error) {
       protocolError(error);
       fail(streams, false);
       return;
     }
-    const scope = createLifecycleScope();
-    const current: Connection = { native, members: streams, scope };
-    connection = current;
-    for (const member of streams) member.servedBy = current;
-    scope.add(() => native.close());
-    scope.listen(native, 'open', () => {
-      if (connection !== current) return;
-      for (const member of streams) {
-        if (member.servedBy !== current || member.readyState !== CONNECTING) continue;
-        member.readyState = OPEN;
-        member.dispatchEvent(new Event('open'));
+    for (const shard of shards) {
+      let native: EventSource;
+      try {
+        native = (options.eventSourceFactory ?? (value => new EventSource(value)))(shard.url);
+      } catch (error) {
+        protocolError(error);
+        fail(shard.members, false);
+        continue;
       }
-    });
-    scope.listen(native, 'error', () => {
-      if (connection !== current) return;
-      // A refused response (HTTP error status) is CLOSED. Otherwise the native
-      // retry would replay every stream from its bootstrap cursor, so the
-      // response is replaced from each stream's newest id instead.
-      const refused = native.readyState === CLOSED;
-      const affected = streams.filter(member => member.servedBy === current);
-      closeConnection();
-      if (!refused && !affected.length) {
-        // The response ended after its last stream closed.
-        scheduleConnect();
-        return;
-      }
-      fail(affected, refused);
-    });
-    for (const name of [...CONVERSATION_STREAM_EVENT_NAMES, STREAM_CLOSED_EVENT]) {
-      scope.listen(native, name, event => {
-        if (connection === current) deliver(current, event as MessageEvent<string>);
+      const scope = createLifecycleScope();
+      const current: Connection = { native, members: shard.members, scope };
+      connections.add(current);
+      for (const member of shard.members) member.servedBy = current;
+      scope.add(() => native.close());
+      scope.listen(native, 'open', () => {
+        if (!connections.has(current)) return;
+        for (const member of shard.members) {
+          if (member.servedBy !== current || member.readyState !== CONNECTING) continue;
+          member.readyState = OPEN;
+          member.dispatchEvent(new Event('open'));
+        }
       });
+      scope.listen(native, 'error', () => {
+        if (!connections.has(current)) return;
+        // A refused response (HTTP error status) is CLOSED. Otherwise the native
+        // retry would replay every stream from its bootstrap cursor, so the
+        // response is replaced from each stream's newest id instead.
+        const refused = native.readyState === CLOSED;
+        const affected = shard.members.filter(member => member.servedBy === current);
+        closeSingleConnection(current);
+        if (!refused && !affected.length) {
+          // The response ended after its last stream closed.
+          if (members.size) scheduleConnect();
+          return;
+        }
+        fail(affected, refused);
+      });
+      for (const name of [...CONVERSATION_STREAM_EVENT_NAMES, STREAM_CLOSED_EVENT]) {
+        scope.listen(native, name, event => {
+          if (connections.has(current)) deliver(current, event as MessageEvent<string>);
+        });
+      }
     }
   }
 
@@ -307,7 +415,7 @@ export function createConversationEventMultiplexer(
         existing.readyState = CLOSED;
         members.delete(existing);
       }
-      const member = new MultiplexedConversationSource(request, release);
+      const member = new MultiplexedConversationSource(request, suspended, release);
       members.add(member);
       scheduleConnect();
       for (const existing of superseded) existing.dispatchEvent(new Event('error'));

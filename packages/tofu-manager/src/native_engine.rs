@@ -1,41 +1,42 @@
 //! Native storage engine identity, contract binding, known-good retention,
-//! rollback deployment, and background precertification.
+//! rollback deployment, and source-bound engine preparation.
 //!
-//! Ports the manager-owned surface of:
-//! - `serverctl_pkg/native_engine.py` (`source_fingerprint`,
+//! Ports the manager-owned surface of these historical Python owners; the
+//! Python tree and its engine-certification writer were retired on 2026-12-05:
+//! - `packages/tofu-manager/src` (`source_fingerprint`,
 //!   `storage_contract_sha256`, `retention_refusal`, `engine_input_paths`,
-//!   `uncommitted_engine_inputs`, `certification_gate_lock`,
-//!   `background_certification_status`, `managed_engine_destination`)
-//! - `serverctl_pkg/native_storage_service.py` (`retain_known_good`,
+//!   `managed_engine_destination`)
+//! - `packages/tofu-manager/src` (`retain_known_good`,
 //!   `restore_known_good`)
-//! - `scripts/deploy_tofudb_engine.py` (`deploy`)
-//! - `serverctl_pkg/store_features.py` (`require_readable`)
-//! - `serverctl_pkg/engine_precertify.py` (`pending_certification`,
-//!   `start_background`)
+//! - `packages/tofu-xtask/src` (`deploy`)
+//! - `packages/tofu-manager/src` (`require_readable`)
 
 use crate::certification::{self, is_sha256, sha256_file};
-use crate::child::{self, Spec};
+use crate::child::{self, CaptureError, CaptureSpec, Spec};
 use crate::datapaths;
 use crate::envpolicy::{self, process_environment, Env};
+use crate::flock::FlockLease;
 use crate::json::{python_pretty, Object, ObjectExt};
 use crate::local_placement::{expanduser, realpath_non_strict};
-use crate::resource_policy;
-use crate::runtime::FlockLease;
-use crate::timing::{now, sleep, Deadline};
+use crate::timing::now;
 use crate::toml_lite;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+pub const ENGINE_SOURCE_ROOT_ENV: &str = "TOFU_ENGINE_SOURCE_ROOT";
 pub const STORAGE_CONTRACT_DIGEST_DOMAIN: &[u8] = b"tofu-storage-contract-v1\0";
 pub const APPLICATION_STORAGE_CONTRACTS: [&str; 3] = [
     "contracts/storage_v2.json",
@@ -43,18 +44,18 @@ pub const APPLICATION_STORAGE_CONTRACTS: [&str; 3] = [
     "contracts/tofudb_ir_v1.json",
 ];
 pub const ENGINE_GENERATED_SOURCE_ROOT: &str = "packages/tofu-db/src";
-pub const MANAGED_ENGINE_ROOT: &str = "packages/tofu-db/target";
-pub const CERTIFICATION_GATE_LOCK: &str =
-    "packages/tofu-db/target/engine-certifications/.gate.lock";
-pub const BACKGROUND_CERTIFICATION_STATUS: &str =
-    "packages/tofu-db/target/engine-certifications/background.json";
-pub const PRECERTIFY_IDENTITY_CACHE: &str =
-    "packages/tofu-db/target/engine-certifications/precertify-identity.json";
-pub const PRECERTIFY_LOG_FILE: &str = "logs/engine-precertify.log";
+/// The unified workspace target; `tofu-db` is built here by `make build-native`.
+pub const MANAGED_ENGINE_ROOT: &str = "target";
+pub const ENGINE_PREPARATION_TARGET: &str = "target/engine-preparation";
+pub const CERTIFICATION_GATE_LOCK: &str = "target/engine-certifications/.gate.lock";
+/// Cooperative cancellation poll cadence while waiting on another holder's
+/// certification gate lock; matches the supervisor child poll (`child::run`).
+const GATE_LOCK_POLL_SECONDS: f64 = 0.05;
+pub(crate) const KNOWN_GOOD_ENGINE_DIRECTORY: &str = "native-storage-known-good";
 
 const MAX_ENGINE_BYTES: u64 = 512 * 1024 * 1024;
-const SMOKE_TIMEOUT_SECS: f64 = 10.0;
-const GIT_TIMEOUT_SECS: f64 = 30.0;
+pub(crate) const SMOKE_TIMEOUT_SECS: f64 = 10.0;
+pub(crate) const GIT_TIMEOUT_SECS: f64 = 30.0;
 const INSTALLED_ARTIFACT_MODE: u32 = 0o555;
 const INSTALLED_PIN_MODE: u32 = 0o444;
 const ENV_PIN_KEY: &str = "TOFUDB_EXPECTED_SHA256";
@@ -255,6 +256,7 @@ fn discover_path_dependencies(
     seen: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
     let anchor = fs::canonicalize(crate_dir)
+        .map(crate::win32::normalize_path)
         .map_err(|err| format!("Cannot resolve {}: {err}", crate_dir.display()))?;
     if !seen.insert(anchor.clone()) {
         return Ok(());
@@ -274,7 +276,9 @@ fn discover_path_dependencies(
     })?;
     for segments in deps {
         let joined = anchor.join(&segments);
-        let dependency = fs::canonicalize(&joined).unwrap_or_else(|_| realpath_non_strict(&joined));
+        let dependency = fs::canonicalize(&joined)
+            .map(crate::win32::normalize_path)
+            .unwrap_or_else(|_| realpath_non_strict(&joined));
         if !dependency.starts_with(container) {
             return Err(
                 "The storage engine path dependency escapes its packages directory.".into(),
@@ -299,7 +303,7 @@ pub fn external_source_inputs(root: &Path) -> Result<Vec<(String, PathBuf)>, Str
         Some(Value::Array(arr)) => arr,
         Some(_) => return Err("External native inputs must be a path list.".into()),
     };
-    let root_real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_real = crate::win32::canonical_path(root);
     let mut entries = Vec::new();
     let mut keys = BTreeSet::new();
     for item in values {
@@ -324,8 +328,13 @@ pub fn external_source_inputs(root: &Path) -> Result<Vec<(String, PathBuf)>, Str
         {
             return Err("External native input escapes its declared source namespace.".into());
         }
-        let path = root.join(value);
-        if !path.is_file() || fs::canonicalize(&path).ok() != Some(root_real.join(value)) {
+        let path = crate::win32::join_posix_rel(root, value);
+        if !path.is_file()
+            || fs::canonicalize(&path)
+                .map(crate::win32::normalize_path)
+                .ok()
+                != Some(crate::win32::join_posix_rel(&root_real, value))
+        {
             return Err("External native input is missing or uses a symlink.".into());
         }
         if !keys.insert(value.to_owned()) {
@@ -334,6 +343,29 @@ pub fn external_source_inputs(root: &Path) -> Result<Vec<(String, PathBuf)>, Str
         entries.push((value.to_owned(), path));
     }
     Ok(entries)
+}
+
+#[cfg(unix)]
+fn file_change_stamp(meta: &fs::Metadata) -> (u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
+#[cfg(not(unix))]
+fn file_change_stamp(
+    meta: &fs::Metadata,
+) -> (
+    u64,
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+) {
+    (meta.len(), meta.modified().ok(), meta.created().ok())
 }
 
 fn update_source_digest(digest: &mut Sha256, key: &str, path: &Path) -> Result<(), String> {
@@ -347,7 +379,7 @@ fn update_source_digest(digest: &mut Sha256, key: &str, path: &Path) -> Result<(
     let before = file
         .metadata()
         .map_err(|err| format!("Cannot stat {key}: {err}"))?;
-    let mut remaining = before.size();
+    let mut remaining = before.len();
     digest.update(key.as_bytes());
     digest.update([0u8]);
     digest.update(remaining.to_le_bytes());
@@ -373,21 +405,7 @@ fn update_source_digest(digest: &mut Sha256, key: &str, path: &Path) -> Result<(
     let after = file
         .metadata()
         .map_err(|err| format!("Cannot stat {key}: {err}"))?;
-    if extra_read > 0
-        || (
-            before.size(),
-            before.mtime(),
-            before.mtime_nsec(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) != (
-            after.size(),
-            after.mtime(),
-            after.mtime_nsec(),
-            after.ctime(),
-            after.ctime_nsec(),
-        )
-    {
+    if extra_read > 0 || file_change_stamp(&before) != file_change_stamp(&after) {
         return Err(format!(
             "Storage source changed while fingerprinting {key}."
         ));
@@ -434,13 +452,7 @@ pub fn source_fingerprint(root: &Path) -> Result<Option<String>, String> {
     for (key, path) in entries {
         update_source_digest(&mut digest, &key, &path)?;
     }
-    Ok(Some(
-        digest
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    ))
+    Ok(Some(hex::encode(digest.finalize())))
 }
 
 fn generated_engine_sources(root: &Path) -> BTreeMap<String, PathBuf> {
@@ -485,16 +497,12 @@ pub fn storage_contract_sha256(root: &Path) -> Result<String, String> {
         }
         update_source_digest(&mut digest, &key, &path)?;
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(hex::encode(digest.finalize()))
 }
 
 /// `native_engine.engine_input_paths`.
 pub fn engine_input_paths(root: &Path) -> Result<Vec<String>, String> {
-    let root_real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_real = crate::win32::canonical_path(root);
     let mut discovered = Vec::new();
     let mut seen = BTreeSet::new();
     discover_path_dependencies(
@@ -531,40 +539,88 @@ fn deployment_receipt(binary: &Path) -> Object {
     }
 }
 
+// The resident runs an immutable copy. Receipts, pins and rollback still
+// belong to the original destination. Older records only have `binary`.
+fn deployment_binary(plan: &Value) -> &str {
+    plan.get("deploymentBinary")
+        .or_else(|| plan.get("binary"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
 /// Exact port of `native_engine.retention_refusal`.
 pub fn retention_refusal(root: &Path, plan: &Value) -> String {
+    retention_refusal_for_source(root, root, plan)
+}
+
+pub(crate) fn retention_refusal_for_source(
+    project: &Path,
+    source_root: &Path,
+    plan: &Value,
+) -> String {
     let binary_sha256 = plan
         .get("binarySha256")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if binary_sha256.is_empty() || !root.join("packages/tofu-db/Cargo.toml").is_file() {
-        return String::new();
+    let project = crate::win32::canonical_path(project);
+    let source_root = crate::win32::canonical_path(source_root);
+    if !source_root
+        .join("packages")
+        .join("tofu-db")
+        .join("Cargo.toml")
+        .is_file()
+    {
+        if source_root == project {
+            return String::new();
+        }
+        return format!(
+            "the selected storage source {} has no TofuDB manifest",
+            source_root.display()
+        );
     }
-    let contract = match storage_contract_sha256(&root) {
+    if !is_sha256(binary_sha256) {
+        return "the retained storage host has no valid engine SHA-256".into();
+    }
+    let contract = match storage_contract_sha256(&source_root) {
         Ok(c) => c,
         Err(exc) => {
             return format!("the storage contract of this source could not be read: {exc}");
         }
     };
-    let mut bound: Option<String> = None;
-    let binary_raw = plan.get("binary").and_then(Value::as_str).unwrap_or("");
-    let binary_path = Path::new(binary_raw);
-    if binary_path.file_name().is_some() {
-        let resolved_binary = realpath_non_strict(binary_path);
-        if resolved_binary.starts_with(root.join(MANAGED_ENGINE_ROOT)) {
-            let receipt = deployment_receipt(&resolved_binary);
-            let receipt_contract = receipt.str_of("storage_contract_sha256");
-            if receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(receipt_contract) {
-                bound = Some(receipt_contract.to_owned());
-            }
-        }
+    storage_contract_refusal(
+        &project,
+        Path::new(deployment_binary(plan)),
+        binary_sha256,
+        &contract,
+    )
+}
+
+fn deployment_contract_binding(
+    project: &Path,
+    binary_path: &Path,
+    binary_sha256: &str,
+) -> Option<String> {
+    binary_path.file_name()?;
+    let resolved_binary = realpath_non_strict(binary_path);
+    if !resolved_binary.starts_with(managed_engine_root(project)) {
+        return None;
     }
-    if bound.is_none()
-        && certification::record_for_binary(&root, binary_sha256, &contract).is_some()
-    {
-        bound = Some(contract.clone());
-    }
+    let receipt = deployment_receipt(&resolved_binary);
+    let contract = receipt.str_of("storage_contract_sha256");
+    (receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(contract))
+        .then(|| contract.to_owned())
+}
+
+fn storage_contract_refusal(
+    project: &Path,
+    binary_path: &Path,
+    binary_sha256: &str,
+    contract: &str,
+) -> String {
+    let bound = deployment_contract_binding(project, binary_path, binary_sha256).or_else(|| {
+        certification::record_for_binary(project, binary_sha256, contract)
+            .map(|_| contract.to_owned())
+    });
     let short_bin: String = binary_sha256.chars().take(12).collect();
     let short_contract: String = contract.chars().take(12).collect();
     match bound {
@@ -593,7 +649,7 @@ fn copy2(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Exact port of `NativeStorageService.retain_known_good`.
+/// Keep a verified copy of the engine that reached readiness with its proven contract.
 pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Object, String> {
     if storage_record.str_of("state") != "ready" {
         return Ok(Object::new());
@@ -606,24 +662,31 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
         .and_then(Value::as_str)
         .unwrap_or("");
     let binary_str = plan_val.get("binary").and_then(Value::as_str).unwrap_or("");
-    if digest.is_empty() || binary_str.is_empty() {
+    if !is_sha256(digest) || binary_str.is_empty() {
         return Ok(Object::new());
     }
-    if !retention_refusal(project, plan_val).is_empty() {
-        return Ok(Object::new());
-    }
-    let contract = storage_contract_sha256(project)?;
-    if contract.is_empty() {
-        return Ok(Object::new());
-    }
+    let project = crate::win32::canonical_path(project);
+    let deployment = deployment_binary(plan_val);
+    // The deployed digest has already been admitted. Bind its rollback copy
+    // to the same contract even if the working checkout has since changed.
+    let contract = match deployment_contract_binding(&project, Path::new(deployment), digest) {
+        Some(contract) => contract,
+        None => {
+            let contract = storage_contract_sha256(&project)?;
+            if certification::record_for_binary(&project, digest, &contract).is_none() {
+                return Ok(Object::new());
+            }
+            contract
+        }
+    };
     let binary = Path::new(binary_str);
     let binary_name = binary
         .file_name()
         .ok_or_else(|| format!("invalid engine binary path: {binary_str}"))?;
-    let root = project.join("data").join("native-storage-known-good");
+    let root = project.join("data").join(KNOWN_GOOD_ENGINE_DIRECTORY);
     let target = root.join(digest);
     let copy = target.join(binary_name);
-    if !copy.is_file() {
+    if !copy.is_file() || sha256_file(&copy).ok().as_deref() != Some(digest) {
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let staging = root.join(format!(
             ".staging-{}-{}",
@@ -634,12 +697,6 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
         let outcome = (|| -> Result<(), String> {
             let staged_bin = staging.join(binary_name);
             copy2(binary, &staged_bin).map_err(|e| e.to_string())?;
-            if let Some(parent) = binary.parent() {
-                let lib = parent.join("libtofu_db.so");
-                if lib.is_file() {
-                    copy2(&lib, &staging.join("libtofu_db.so")).map_err(|e| e.to_string())?;
-                }
-            }
             let copied_sha = sha256_file(&staged_bin).map_err(|e| e.to_string())?;
             if copied_sha != digest {
                 return Err(format!(
@@ -647,8 +704,8 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
                     binary.display()
                 ));
             }
-            let _ = fs::remove_dir_all(&target);
-            fs::rename(&staging, &target).map_err(|e| e.to_string())
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            fs::rename(&staged_bin, &copy).map_err(|e| e.to_string())
         })();
         let _ = fs::remove_dir_all(&staging);
         outcome?;
@@ -667,87 +724,64 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
     }
     let mut out = Object::new();
     out.insert("binarySha256".into(), json!(digest));
-    out.insert("binary".into(), json!(binary_str));
+    out.insert("binary".into(), json!(deployment));
     out.insert("copy".into(), json!(copy.to_string_lossy()));
     out.insert("storageContractSha256".into(), json!(contract));
     Ok(out)
 }
 
 fn utc_iso8601(epoch: f64, with_micros: bool) -> String {
-    let seconds = epoch.floor() as libc::time_t;
+    let seconds = epoch.floor() as i64;
     let micros = (((epoch - epoch.floor()) * 1_000_000.0).floor() as u32).min(999_999);
-    // SAFETY: zeroed tm is valid out-parameter for gmtime_r.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: valid pointers.
-    unsafe {
-        libc::gmtime_r(&seconds, &mut tm);
-    }
+    let Some(civil) = crate::timing::utc_civil(seconds) else {
+        return "1970-01-01T00:00:00+00:00".to_owned();
+    };
     if with_micros {
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}+00:00",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
-            micros
+            civil.year, civil.month, civil.day, civil.hour, civil.minute, civil.second, micros
         )
     } else {
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
+            civil.year, civil.month, civil.day, civil.hour, civil.minute, civil.second,
         )
     }
 }
 
 fn fsync_dir(directory: &Path) {
+    #[cfg(unix)]
     if let Ok(file) = File::open(directory) {
         let _ = file.sync_all();
     }
+    #[cfg(not(unix))]
+    let _ = directory;
 }
 
 fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), String> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = parent.join(format!(
-        "{name}.{}.{}.tmp",
-        std::process::id(),
-        (now() * 1e6) as u64
-    ));
-    let res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(content)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        if let Some(m) = mode {
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(m))?;
-        }
-        fs::rename(&temporary, path)
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    res.map_err(|e| e.to_string())?;
-    fsync_dir(parent);
-    Ok(())
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: Some(mode.unwrap_or(0o600)),
+        create_parents: false,
+        private_parents: false,
+        reject_symlink_target: true,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, content, opts)
+        .map_err(|e| e.to_string())
 }
 
-fn atomic_install_file(source: &Path, dest: &Path, mode: u32) -> Result<(), String> {
-    let parent = dest.parent().unwrap_or(Path::new("."));
+fn atomic_install_engine(
+    source: &Path,
+    dest: &Path,
+    expected_sha256: &str,
+    today: &str,
+) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -758,24 +792,44 @@ fn atomic_install_file(source: &Path, dest: &Path, mode: u32) -> Result<(), Stri
         (now() * 1e6) as u64
     ));
     let res = (|| -> std::io::Result<()> {
-        let mut reader = File::open(source)?;
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut reader = File::open(source)?.take(MAX_ENGINE_BYTES + 1);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut writer = options.open(&temporary)?;
         let mut buf = vec![0u8; 1024 * 1024];
+        let mut sha256 = Sha256::new();
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             writer.write_all(&buf[..n])?;
+            sha256.update(&buf[..n]);
+        }
+        let copied_sha256 = hex::encode(sha256.finalize());
+        if reader.limit() == 0 || copied_sha256 != expected_sha256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Storage engine {} changed before publication \
+                     (expected {expected_sha256}, copied {copied_sha256}).",
+                    source.display()
+                ),
+            ));
         }
         writer.flush()?;
         writer.sync_all()?;
         drop(writer);
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
+        #[cfg(unix)]
+        fs::set_permissions(
+            &temporary,
+            fs::Permissions::from_mode(INSTALLED_ARTIFACT_MODE),
+        )?;
+        if dest.exists() {
+            copy2(dest, &backup_path(dest, today))?;
+        }
         fs::rename(&temporary, dest)
     })();
     if res.is_err() {
@@ -832,6 +886,7 @@ fn run_git(root: &Path, args: &[&str], failure_subject: &str) -> Result<String, 
         termination_grace: 5.0,
         failure_subject,
         stdin: None,
+        cancel: None,
     })
     .map(|out| out.stdout)
 }
@@ -864,152 +919,36 @@ fn source_head(root: &Path) -> Option<String> {
     }
 }
 
-/// Attest a sibling `libtofu_db.so` inside the current process (called by
-/// `tofu-manager probe-library <path>` so the parent manager never loads a
-/// candidate `.so` into its own address space).
-pub fn probe_library_attestation(library: &Path) -> Result<String, String> {
-    let raw = CString::new(library.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: dlopen loads a dynamic library; called only from an isolated probe child.
-    let handle = unsafe { libc::dlopen(raw.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        // SAFETY: dlerror returns a static/thread-local C string or null.
-        let msg = unsafe {
-            let ptr = libc::dlerror();
-            if ptr.is_null() {
-                "dlopen failed".to_owned()
-            } else {
-                std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
-            }
-        };
-        return Err(msg);
-    }
-    let sym_id = CString::new("tofudb_embed_source_sha256").unwrap();
-    let sym_alloc = CString::new("tofudb_embed_allocator_kind").unwrap();
-    // SAFETY: handle is valid non-null dlopen handle.
-    let id_ptr = unsafe { libc::dlsym(handle, sym_id.as_ptr()) };
-    let alloc_ptr = unsafe { libc::dlsym(handle, sym_alloc.as_ptr()) };
-    if id_ptr.is_null() || alloc_ptr.is_null() {
-        unsafe { libc::dlclose(handle) };
-        return Err("missing embedded library identity symbols".into());
-    }
-    type IdentityFn = unsafe extern "C" fn(*mut u8, libc::size_t) -> libc::ssize_t;
-    type AllocatorFn = unsafe extern "C" fn() -> u32;
-    // SAFETY: symbols match packages/tofu-db/src/embed_ffi.rs C ABI.
-    let identity_fn: IdentityFn = unsafe { std::mem::transmute(id_ptr) };
-    let allocator_fn: AllocatorFn = unsafe { std::mem::transmute(alloc_ptr) };
-    let mut buf = [0u8; 65];
-    let size = unsafe { identity_fn(buf.as_mut_ptr(), buf.len()) };
-    let allocator = unsafe { allocator_fn() };
-    unsafe { libc::dlclose(handle) };
-    if size != 64 {
-        return Ok("invalid".into());
-    }
-    let sha = std::str::from_utf8(&buf[..64]).map_err(|e| e.to_string())?;
-    Ok(format!("{sha}:{allocator}"))
-}
-
-fn verify_library_source(binary: &Path, expected: &str) -> Result<(), String> {
-    let library = binary
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("libtofu_db.so");
-    if !library.is_file() {
-        return Err("The candidate embedded library is missing; publication was cancelled.".into());
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let env = process_environment();
-    let reported = child::run(Spec {
-        argv: vec![
-            exe.to_string_lossy().into_owned(),
-            "probe-library".into(),
-            library.to_string_lossy().into_owned(),
-        ],
-        cwd: library.parent().unwrap_or(Path::new("/")),
-        environment: &env,
-        timeout: SMOKE_TIMEOUT_SECS,
-        progress: None,
-        termination_grace: 2.0,
-        failure_subject: "Embedded library attestation",
-        stdin: None,
-    })
-    .map_err(|err| {
-        format!("The candidate embedded library could not be attested; publication was cancelled. {err}")
-    })?
-    .stdout;
-
-    let Some((actual_source, allocator)) = reported.trim().split_once(':') else {
-        return Err(
-            "The candidate embedded library returned invalid build metadata; publication was cancelled."
-                .into(),
-        );
-    };
-    if !is_sha256(actual_source) || !allocator.chars().all(|c| c.is_ascii_digit()) {
-        return Err(
-            "The candidate embedded library returned invalid build metadata; publication was cancelled."
-                .into(),
-        );
-    }
-    if actual_source != expected {
-        return Err(format!(
-            "The candidate embedded library source identity differs from the binary (expected {expected}, got {actual_source}); publication was cancelled."
-        ));
-    }
-    let selected_allocator = if cfg!(target_os = "linux") { "1" } else { "0" };
-    if allocator != selected_allocator {
-        return Err(format!(
-            "The candidate embedded library allocator is incompatible (expected {selected_allocator}, got {allocator}); publication was cancelled."
-        ));
-    }
-    Ok(())
-}
-
 /// Smoke-check a candidate engine binary with a no-arg run (any exit code is
-/// accepted as long as stdout+stderr identifies it as `tofu-db` within 10s).
+/// accepted as long as stdout or stderr identifies it as `tofu-db` within 10s
+/// without exceeding `child::MAX_LOG_BYTES`).
 fn smoke_check_candidate(candidate: &Path) -> Result<(), String> {
-    let mut command = Command::new(candidate);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: setsid is async-signal-safe in pre_exec.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("candidate cannot execute: {err}"))?;
-    let deadline = Deadline::after(SMOKE_TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if deadline.expired() {
-                    let pid = child.id() as libc::pid_t;
-                    unsafe {
-                        libc::killpg(pid, libc::SIGKILL);
-                    }
-                    let _ = child.wait();
-                    return Err(format!(
-                        "candidate did not terminate within {SMOKE_TIMEOUT_SECS}s on a no-arg run"
-                    ));
-                }
-                sleep(0.02);
-            }
-            Err(err) => return Err(format!("candidate cannot execute: {err}")),
+    let output = child::run_captured(CaptureSpec {
+        program: candidate.as_os_str(),
+        args: Vec::new(),
+        cwd: None,
+        env_clear: false,
+        envs: Vec::new(),
+        timeout: SMOKE_TIMEOUT_SECS,
+        stdin: None,
+        cancel: None,
+    })
+    .map_err(|err| match err {
+        CaptureError::Spawn(io_err) | CaptureError::Wait(io_err) => {
+            format!("candidate cannot execute: {io_err}")
         }
-    };
-    let mut combined = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut combined);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_end(&mut combined);
-    }
-    if !combined.windows(b"tofu-db".len()).any(|w| w == b"tofu-db") {
-        let code = status.code().unwrap_or(-1);
+        CaptureError::TimedOut { .. } => {
+            format!("candidate did not terminate within {SMOKE_TIMEOUT_SECS}s on a no-arg run")
+        }
+        CaptureError::Setup(_) | CaptureError::OutputLimitExceeded | CaptureError::Cancelled => {
+            format!("candidate smoke run {err}")
+        }
+    })?;
+    let identified = [&output.stdout, &output.stderr]
+        .into_iter()
+        .any(|stream| stream.windows(b"tofu-db".len()).any(|w| w == b"tofu-db"));
+    if !identified {
+        let code = output.status.code().unwrap_or(-1);
         return Err(format!(
             "candidate smoke run printed nothing identifying it as tofu-db (exit={code}); refusing to deploy an unidentified engine"
         ));
@@ -1040,25 +979,21 @@ fn declared_store_features() -> (String, BTreeMap<String, String>) {
     (key, markers)
 }
 
-fn store_features_data_dir(project: &Path) -> PathBuf {
-    let in_tree = project.join("data");
-    if in_tree.is_dir() {
-        return in_tree;
-    }
-    datapaths::runtime_base(project, &process_environment()).join("data")
-}
-
 fn build_identity_json(binary: &Path) -> Result<Object, String> {
     let env = process_environment();
     let output = child::run(Spec {
         argv: vec![binary.to_string_lossy().into_owned(), "--build-info".into()],
-        cwd: binary.parent().unwrap_or(Path::new("/")),
+        cwd: binary
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("/")),
         environment: &env,
         timeout: SMOKE_TIMEOUT_SECS,
         progress: None,
         termination_grace: 5.0,
         failure_subject: "Storage engine preparation",
         stdin: None,
+        cancel: None,
     })?;
     let Value::Object(info) = serde_json::from_str::<Value>(&output.stdout).map_err(|_| {
         "Storage engine has no verifiable source identity; an engine update is required.".to_owned()
@@ -1080,39 +1015,47 @@ fn build_identity_json(binary: &Path) -> Result<Object, String> {
 
 fn append_audit_event(project: &Path, event: &str, details: Value) {
     let log_dir = project.join("logs");
-    let _ = fs::create_dir_all(&log_dir);
     let audit_path = log_dir.join("audit.log");
-    let mut map = details.as_object().cloned().unwrap_or_default();
-    let ts = utc_iso8601(now(), true).replace("+00:00", "Z");
-    map.insert("timestamp".into(), json!(ts));
-    map.insert("event".into(), json!(event));
-    if let Ok(mut line) = serde_json::to_string(&Value::Object(map)) {
+    let attempt = (|| -> Result<(), String> {
+        fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+        let mut map = details.as_object().cloned().unwrap_or_default();
+        let ts = utc_iso8601(now(), true).replace("+00:00", "Z");
+        map.insert("timestamp".into(), json!(ts));
+        map.insert("event".into(), json!(event));
+        let mut line = serde_json::to_string(&Value::Object(map)).map_err(|e| e.to_string())?;
         line.push('\n');
-        if let Ok(mut file) = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(audit_path)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
+            .open(&audit_path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())
+    })();
+    if let Err(error) = attempt {
+        crate::mlog!(
+            Warning,
+            "audit log append failed path={} event={event}: {error}",
+            audit_path.display()
+        );
     }
 }
 
-/// Exact port of `serverctl_pkg/store_features.py::require_readable`.
-pub fn store_features_require_readable(
+/// Check feature markers on the selected authority and report if a probe ran.
+pub(crate) fn store_features_require_readable(
     project: &Path,
+    data_dir: &Path,
     binary: &Path,
     door: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (build_info_key, declared) = declared_store_features();
     if declared.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    let data_dir = store_features_data_dir(project);
     let mut used: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (feature, marker) in &declared {
         for store in BLOCK_STORE_ROOTS {
-            let path = data_dir.join(store).join(marker);
+            let path = crate::win32::join_posix_rel(data_dir, store).join(marker);
             if fs::symlink_metadata(&path).is_ok() {
                 used.entry(feature.clone())
                     .or_default()
@@ -1121,7 +1064,7 @@ pub fn store_features_require_readable(
         }
     }
     if used.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let info = build_identity_json(binary)?;
     let listed: BTreeSet<String> = match info.get(&build_info_key) {
@@ -1152,7 +1095,7 @@ pub fn store_features_require_readable(
         .cloned()
         .collect();
     if missing.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let markers: Vec<String> = missing
         .iter()
@@ -1188,12 +1131,25 @@ pub fn store_features_require_readable(
     Err(message)
 }
 
-/// Exact port of `scripts/deploy_tofudb_engine.py::deploy` as invoked by
-/// `NativeStorageService.deploy_engine`.
-pub fn deploy_engine(
+/// Both current and older TofuDB plans record where the worker opens the store.
+pub(crate) fn storage_plan_data_root(project: &Path, plan: &Value) -> Option<PathBuf> {
+    if let Some(path) = plan["dataRoot"].as_str().filter(|path| !path.is_empty()) {
+        return Some(project.join(path));
+    }
+    let authority = Path::new(plan["dataDirectory"].as_str()?);
+    if authority.file_name()? != "tofudb-authority" {
+        return None;
+    }
+    authority.parent().map(|path| project.join(path))
+}
+
+/// Publish only the engine bytes approved by preparation or rollback.
+fn deploy_engine(
     project: &Path,
+    data_dir: &Path,
     copy: &Path,
     dest_input: &Path,
+    digest: &str,
     contract: &str,
     note: &str,
 ) -> Result<(), String> {
@@ -1209,18 +1165,21 @@ pub fn deploy_engine(
     };
     let dest = realpath_non_strict(&dest_raw);
 
-    store_features_require_readable(project, &candidate, "engine publication")?;
+    store_features_require_readable(project, data_dir, &candidate, "engine publication")?;
 
     if !candidate.is_file() {
         return Err(format!("candidate {} is not a file", candidate.display()));
     }
-    let cand_c = CString::new(candidate.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: valid NUL-terminated path.
-    if unsafe { libc::access(cand_c.as_ptr(), libc::X_OK) } != 0 {
-        return Err(format!(
-            "candidate {} is not executable",
-            candidate.display()
-        ));
+    #[cfg(unix)]
+    {
+        let cand_c = CString::new(candidate.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: valid NUL-terminated path.
+        if unsafe { libc::access(cand_c.as_ptr(), libc::X_OK) } != 0 {
+            return Err(format!(
+                "candidate {} is not executable",
+                candidate.display()
+            ));
+        }
     }
     let size = fs::metadata(&candidate).map_err(|e| e.to_string())?.len();
     if size > MAX_ENGINE_BYTES {
@@ -1229,37 +1188,36 @@ pub fn deploy_engine(
             candidate.display()
         ));
     }
-    smoke_check_candidate(&candidate)?;
-    if candidate.with_file_name("libtofu_db.so").is_file() {
-        let source_sha = certification::build_source_identity(&candidate)
-            .map_err(|e| format!("candidate embedded engine pair is invalid: {e}"))?;
-        verify_library_source(&candidate, &source_sha)
-            .map_err(|e| format!("candidate embedded engine pair is invalid: {e}"))?;
+    let candidate_snapshot = EngineSnapshot::capture(&candidate)?;
+    if candidate_snapshot.digest != digest {
+        return Err(format!(
+            "Storage engine {} changed before publication (expected {digest}, observed {}).",
+            candidate.display(),
+            candidate_snapshot.digest
+        ));
     }
-    let digest = sha256_file(&candidate).map_err(|e| e.to_string())?;
-    let same_file = candidate == dest;
+    smoke_check_candidate(&candidate)?;
+    candidate_snapshot.ensure_unchanged(&candidate, "before publication")?;
     let previous = read_previous_pin(&dest);
     let now_iso = utc_iso8601(now(), true);
     let today: String = now_iso[..10].replace('-', "");
     let env_file = project.join(".env");
 
-    let dest_parent = dest.parent().unwrap_or(Path::new("."));
+    let dest_parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(dest_parent).map_err(|e| e.to_string())?;
 
-    if !same_file {
-        if dest.exists() {
-            let bak = backup_path(&dest, &today);
-            copy2(&dest, &bak).map_err(|e| e.to_string())?;
+    if candidate == dest {
+        if sha256_file(&candidate).map_err(|e| e.to_string())? != digest {
+            return Err(format!(
+                "Storage engine {} changed before publication (expected {digest}).",
+                candidate.display()
+            ));
         }
-        atomic_install_file(&candidate, &dest, INSTALLED_ARTIFACT_MODE)?;
-        let cdylib = candidate.with_file_name("libtofu_db.so");
-        let lib_dest = dest_parent.join("libtofu_db.so");
-        if cdylib.is_file() {
-            atomic_install_file(&cdylib, &lib_dest, INSTALLED_ARTIFACT_MODE)?;
-        } else if lib_dest.exists() {
-            let bak = backup_path(&lib_dest, &today);
-            fs::rename(&lib_dest, &bak).map_err(|e| e.to_string())?;
-        }
+    } else {
+        atomic_install_engine(&candidate, &dest, digest, &today)?;
     }
 
     let dest_name = dest
@@ -1286,7 +1244,7 @@ pub fn deploy_engine(
         .or_insert_with(|| json!(now_iso));
     fields.insert("binary_sha256".into(), json!(digest));
     if let Some(prev) = &previous {
-        if prev != &digest || !fields.contains_key("previous_binary_sha256") {
+        if prev != digest || !fields.contains_key("previous_binary_sha256") {
             fields.insert("previous_binary_sha256".into(), json!(prev));
         }
     } else if !fields.contains_key("previous_binary_sha256") {
@@ -1302,12 +1260,6 @@ pub fn deploy_engine(
         fields.insert("source_sha256".into(), json!(source_sha));
     }
     fields.remove("library_sha256");
-    let lib_dest = dest_parent.join("libtofu_db.so");
-    if lib_dest.is_file() {
-        if let Ok(lib_sha) = sha256_file(&lib_dest) {
-            fields.insert("library_sha256".into(), json!(lib_sha));
-        }
-    }
     if !note.is_empty() {
         fields.insert("certification".into(), json!(note));
     }
@@ -1323,7 +1275,7 @@ pub fn deploy_engine(
     if let Ok(values) = envpolicy::read_dotenv(&env_file) {
         if values.contains_key(ENV_PIN_KEY) {
             let mut updates = Env::new();
-            updates.insert(ENV_PIN_KEY.to_owned(), digest.clone());
+            updates.insert(ENV_PIN_KEY.to_owned(), digest.to_owned());
             envpolicy::update_dotenv_file(&env_file, &updates, &[])?;
             env_synced = true;
         }
@@ -1338,7 +1290,7 @@ pub fn deploy_engine(
         ));
     }
     let sidecar_text = fs::read_to_string(&sidecar).map_err(|e| e.to_string())?;
-    if sidecar_text.split_whitespace().next() != Some(digest.as_str()) {
+    if sidecar_text.split_whitespace().next() != Some(digest) {
         return Err(format!(
             "postcondition failed: sidecar {} does not pin {digest}",
             sidecar.display()
@@ -1348,7 +1300,7 @@ pub fn deploy_engine(
         let declared = envpolicy::read_dotenv(&env_file)
             .ok()
             .and_then(|v| v.get(ENV_PIN_KEY).cloned());
-        if declared.as_deref() != Some(digest.as_str()) {
+        if declared.as_deref() != Some(digest) {
             return Err(format!(
                 "postcondition failed: {} declares {}, expected {digest}",
                 env_file.display(),
@@ -1364,8 +1316,12 @@ pub fn restore_known_good(
     project: &Path,
     storage_record: &Object,
     known_good: &Object,
+    fallback_data_dir: &Path,
 ) -> Result<String, String> {
     let current = storage_record.obj_of("plan");
+    if !matches!(current.str_of("backend"), "" | "tofudb") {
+        return Ok(String::new());
+    }
     let digest = known_good.str_of("binarySha256");
     let current_sha = current.str_of("binarySha256");
     if digest.is_empty() || current_sha.is_empty() || current_sha == digest {
@@ -1388,46 +1344,145 @@ pub fn restore_known_good(
             "the known-good engine {short_digest} serves storage contract {short_known}; this source needs {short_contract}"
         ));
     }
-    let dest_str = if !current.str_of("binary").is_empty() {
-        current.str_of("binary")
-    } else {
-        known_good.str_of("binary")
-    };
+    let dest_str = storage_record
+        .get("plan")
+        .map(deployment_binary)
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| known_good.str_of("binary"));
     let failed = current_sha;
     let short_failed: String = failed.chars().take(12).collect();
     let short_digest: String = digest.chars().take(12).collect();
     let note = format!("automatic rollback from {short_failed}, whose first start never served");
-    deploy_engine(project, copy, Path::new(dest_str), &contract, &note)?;
+    let data_dir = storage_record
+        .get("plan")
+        .and_then(|plan| storage_plan_data_root(project, plan));
+    deploy_engine(
+        project,
+        data_dir.as_deref().unwrap_or(fallback_data_dir),
+        copy,
+        Path::new(dest_str),
+        digest,
+        &contract,
+        &note,
+    )?;
     Ok(format!(
         "storage engine rolled back from {short_failed} to the last known-good {short_digest}"
     ))
 }
 
-// ── Background engine precertification ─────────────────────────────────
+// ── Source-bound engine preparation ────────────────────────────────────
 
+pub fn managed_engine_root(root: &Path) -> PathBuf {
+    root.join(MANAGED_ENGINE_ROOT)
+}
+
+/// The source snapshot selected for storage admission, or the deployment checkout.
+pub fn engine_source_root(project: &Path, environment: &Env) -> PathBuf {
+    let path = environment
+        .get(ENGINE_SOURCE_ROOT_ENV)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+        .unwrap_or(project);
+    crate::win32::canonical_path(path)
+}
+
+/// Physical state of the selected authority before TofuDB opens it.
+pub enum TofuDbAuthorityState {
+    Missing,
+    Empty,
+    Initialized,
+}
+
+/// Inspect the existing authority without opening it or interpreting CONTROL.
+/// Stores created before the format watermark still have a CONTROL file.
+pub fn inspect_tofudb_authority(authority: &Path) -> Result<TofuDbAuthorityState, String> {
+    match fs::symlink_metadata(authority) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "native storage authority must be a directory: {}",
+                authority.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TofuDbAuthorityState::Missing)
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect native storage authority {}: {error}",
+                authority.display()
+            ))
+        }
+    }
+    let control = authority.join("CONTROL");
+    match fs::metadata(&control) {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
+            Ok(TofuDbAuthorityState::Initialized)
+        }
+        Ok(_) => Err(format!(
+            "native storage CONTROL must be a nonempty regular file: {}",
+            control.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let entry = fs::read_dir(authority)
+                .and_then(|mut entries| entries.next().transpose())
+                .map_err(|error| {
+                    format!(
+                        "cannot inspect native storage authority {}: {error}",
+                        authority.display()
+                    )
+                })?;
+            if entry.is_none() {
+                Ok(TofuDbAuthorityState::Empty)
+            } else {
+                Err(format!(
+                    "native storage CONTROL file is missing: {}",
+                    control.display()
+                ))
+            }
+        }
+        Err(error) => Err(format!(
+            "cannot inspect native storage CONTROL {}: {error}",
+            control.display()
+        )),
+    }
+}
+
+/// Resolve an explicit relative override against its deployment checkout.
 pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
     let raw = environment
         .get("TOFUDB_BIN")
         .filter(|v| !v.is_empty())
         .map(String::as_str);
     let path = match raw {
-        Some(custom) => expanduser(custom),
-        None => root.join("packages/tofu-db/target/release/tofu-db"),
+        Some(custom) => root.join(expanduser(custom)),
+        None => {
+            let bin = crate::win32::exe_name("tofu-db");
+            let slotted = root.join("current").join("bin").join(&bin);
+            let flat_bin = root.join("bin").join(&bin);
+            if slotted.is_file() {
+                slotted
+            } else if flat_bin.is_file() {
+                flat_bin
+            } else {
+                root.join("target").join("release").join(&bin)
+            }
+        }
     };
     realpath_non_strict(&path)
 }
 
-pub fn background_certification_status(root: &Path) -> Option<Object> {
-    let text = fs::read_to_string(root.join(BACKGROUND_CERTIFICATION_STATUS)).ok()?;
-    match serde_json::from_str::<Value>(&text).ok()? {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
-}
-
-fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> {
+/// Acquire the certification gate lock, waiting while another holder owns it.
+///
+/// Waiting uses non-blocking lock attempts so a cancellation request is
+/// observed without a signal interrupting a blocked syscall: Unix polls
+/// `flock(LOCK_EX | LOCK_NB)`, Windows polls `LockFileEx` with
+/// `LOCKFILE_FAIL_IMMEDIATELY`. Contention without cancellation keeps waiting
+/// because the kernel releases the lock when its holder exits.
+fn acquire_gate_lock(root: &Path, cancel: Option<&AtomicBool>) -> Result<FlockLease, String> {
     let lock_path = root.join(CERTIFICATION_GATE_LOCK);
-    if let Some(parent) = lock_path.parent() {
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let file = OpenOptions::new()
@@ -1437,254 +1492,500 @@ fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> 
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| e.to_string())?;
-    // SAFETY: file descriptor is open.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(
+                "Storage engine preparation was cancelled while waiting for the engine certification gate lock."
+                    .into(),
+            );
+        }
+        #[cfg(unix)]
         {
-            return Ok(None);
-        }
-        return Err(err.to_string());
-    }
-    Ok(Some(FlockLease::from_owned(OwnedFd::from(file))))
-}
-
-fn input_tree_key(root: &Path, paths: &[String]) -> Result<String, String> {
-    let mut args: Vec<&str> = vec!["ls-tree", "--full-tree", "HEAD", "--"];
-    args.extend(paths.iter().map(String::as_str));
-    let output = run_git(root, &args, "git ls-tree")?;
-    Ok(Sha256::digest(output.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
-}
-
-fn uncommitted_engine_inputs(root: &Path, paths: &[String]) -> Result<Vec<String>, String> {
-    let mut differing = Vec::new();
-    for base in [
-        vec!["diff", "--name-only", "HEAD", "--"],
-        vec!["ls-files", "--others", "--exclude-standard", "--"],
-    ] {
-        let mut args = base;
-        args.extend(paths.iter().map(String::as_str));
-        let out = run_git(root, &args, "Listing uncommitted engine inputs")?;
-        for line in out.lines() {
-            if !line.is_empty() {
-                differing.push(line.to_owned());
+            // SAFETY: file descriptor is open.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(FlockLease::from_owned(OwnedFd::from(file)));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK)
+                && err.raw_os_error() != Some(libc::EAGAIN)
+            {
+                return Err(err.to_string());
             }
         }
-    }
-    Ok(differing)
-}
-
-fn write_precertify_json(path: &Path, document: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let staging = path.with_file_name(format!(".{name}.{}", std::process::id()));
-    let mut text = python_pretty(document);
-    text.push('\n');
-    fs::write(&staging, text).map_err(|e| e.to_string())?;
-    fs::rename(&staging, path).map_err(|e| e.to_string())
-}
-
-fn precertify_log(root: &Path, message: &str) {
-    let path = root.join(PRECERTIFY_LOG_FILE);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut handle) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(
-            handle,
-            "{} [engine-precertify pid={}] {message}",
-            utc_iso8601(now(), false),
-            std::process::id()
-        );
-    }
-}
-
-fn head_identity(root: &Path) -> Result<Option<(String, String, String)>, String> {
-    let commit = run_git(root, &["rev-parse", "--verify", "HEAD"], "git rev-parse")?
-        .trim()
-        .to_owned();
-    let cache_path = root.join(PRECERTIFY_IDENTITY_CACHE);
-    if let Ok(text) = fs::read_to_string(&cache_path) {
-        if let Ok(Value::Object(cached)) = serde_json::from_str::<Value>(&text) {
-            if let (Some(paths_val), Some(key), Some(source), Some(contract)) = (
-                cached.get("paths").and_then(Value::as_array),
-                cached.get("key").and_then(Value::as_str),
-                cached.get("sourceSha256").and_then(Value::as_str),
-                cached.get("contractSha256").and_then(Value::as_str),
-            ) {
-                let paths: Option<Vec<String>> = paths_val
-                    .iter()
-                    .map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                if let Some(paths) = paths {
-                    if input_tree_key(root, &paths).ok().as_deref() == Some(key) {
-                        if !uncommitted_engine_inputs(root, &paths)?.is_empty() {
-                            return Ok(None);
-                        }
-                        return Ok(Some((commit, source.to_owned(), contract.to_owned())));
-                    }
-                }
+        #[cfg(windows)]
+        {
+            match crate::win32::lock_file(&file, true, true) {
+                Ok(()) => return Ok(FlockLease::from_file(file)),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(33) => {}
+                Err(err) => return Err(err.to_string()),
             }
         }
+        crate::timing::sleep(GATE_LOCK_POLL_SECONDS);
     }
-    let paths = engine_input_paths(root)?;
-    if !uncommitted_engine_inputs(root, &paths)?.is_empty() {
-        return Ok(None);
-    }
-    let key = input_tree_key(root, &paths)?;
-    let Some(source) = source_fingerprint(root)? else {
-        return Ok(None);
-    };
-    let contract = storage_contract_sha256(root)?;
-    let _ = write_precertify_json(
-        &cache_path,
-        &json!({
-            "paths": paths,
-            "key": key,
-            "commit": commit,
-            "sourceSha256": source,
-            "contractSha256": contract,
-        }),
-    );
-    Ok(Some((commit, source, contract)))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingCertification {
-    pub commit: String,
-    pub source_sha256: String,
-    pub contract_sha256: String,
+fn uncertified_engine_override(
+    environment: &Env,
+    source: &str,
+    explicit: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    if let Some(explicit) = explicit {
+        return certification::parse_engine_override(explicit).map(Some);
+    }
+    let disabled = environment
+        .get("TOFUDB_ENGINE_CERTIFICATION")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .is_some_and(|value| matches!(value.as_str(), "off" | "0" | "false" | "disabled" | "none"));
+    if !disabled {
+        return Ok(None);
+    }
+    let decision = Sha256::digest(format!("tofu-owner-engine-rebuild:{source}").as_bytes());
+    let decision_id: String = hex::encode(&decision[..16]);
+    Ok(Some(json!({
+        "decisionId": decision_id,
+        "operator": "owner-policy",
+        "reason": "engine certification disabled; rebuild changed engine source",
+    })))
 }
 
-/// Exact port of `engine_precertify.pending_certification`.
-pub fn pending_certification(root: &Path) -> Result<Option<PendingCertification>, String> {
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut environment = envpolicy::read_dotenv(&root.join(".env")).unwrap_or_default();
-    for (k, v) in process_environment() {
-        environment.insert(k, v);
+/// Measure the selected engine and verify the configured or installed pin.
+pub fn pinned_engine_digest(binary: &Path, environment: &Env) -> Result<String, String> {
+    let digest = sha256_file(binary).map_err(|error| error.to_string())?;
+    verify_engine_pin(binary, environment, &digest)?;
+    Ok(digest)
+}
+
+pub(crate) fn verify_engine_pin(
+    binary: &Path,
+    environment: &Env,
+    digest: &str,
+) -> Result<(), String> {
+    let pin = environment
+        .get(ENV_PIN_KEY)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .or_else(|| read_previous_pin(binary));
+    if pin.as_ref().is_some_and(|pin| pin != digest) {
+        return Err(format!(
+            "Storage engine {} does not match its SHA-256 pin.",
+            binary.display()
+        ));
     }
-    if resource_policy::deployment_storage_backend(&root, &environment)? != "tofudb"
-        || !root.join("packages/tofu-db/Cargo.toml").is_file()
-    {
-        return Ok(None);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_engine_snapshot(binary: &Path) -> Result<(File, (u64, u64), String), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let file = File::open(binary).map_err(|error| error.to_string())?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    let digest = certification::sha256_descriptor(&file).map_err(|error| error.to_string())?;
+    Ok((file, (meta.dev(), meta.ino()), digest))
+}
+
+/// A verified image pinned by an open descriptor plus its device/inode and
+/// content digest. Holding the descriptor open prevents the filesystem from
+/// recycling the inode, and re-checking the path against this identity before
+/// every use (and after any probe that executed it) detects replacement.
+#[derive(Debug)]
+struct EngineSnapshot {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(unix)]
+    id: (u64, u64),
+    digest: String,
+}
+
+impl EngineSnapshot {
+    fn capture(binary: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            let (file, id, digest) = open_engine_snapshot(binary)?;
+            Ok(Self { file, id, digest })
+        }
+        #[cfg(not(unix))]
+        {
+            let digest = sha256_file(binary).map_err(|error| error.to_string())?;
+            Ok(Self { digest })
+        }
     }
-    let dest = managed_engine_destination(&root, &environment);
-    if !dest.starts_with(root.join(MANAGED_ENGINE_ROOT)) {
-        return Ok(None);
+
+    /// Re-verify that `binary` still names this exact image: same device and
+    /// inode for both the path and the pinned descriptor, same size and mtime,
+    /// and the same bytes when hashed from the pinned descriptor.
+    fn ensure_unchanged(&self, binary: &Path, context: &str) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path_meta = fs::metadata(binary).map_err(|error| {
+                format!(
+                    "Storage engine {} changed {context}: {error}",
+                    binary.display()
+                )
+            })?;
+            let pinned_meta = self.file.metadata().map_err(|error| {
+                format!(
+                    "Storage engine {} changed {context}: {error}",
+                    binary.display()
+                )
+            })?;
+            let path_id = (path_meta.dev(), path_meta.ino());
+            let pinned_id = (pinned_meta.dev(), pinned_meta.ino());
+            let path_shape = (path_meta.len(), path_meta.mtime(), path_meta.mtime_nsec());
+            let pinned_shape = (
+                pinned_meta.len(),
+                pinned_meta.mtime(),
+                pinned_meta.mtime_nsec(),
+            );
+            let pinned_digest = certification::sha256_descriptor(&self.file).map_err(|error| {
+                format!(
+                    "Storage engine {} changed {context}: {error}",
+                    binary.display()
+                )
+            })?;
+            if path_id != self.id
+                || pinned_id != self.id
+                || path_shape != pinned_shape
+                || pinned_digest != self.digest
+            {
+                return Err(format!(
+                    "Storage engine {} changed {context} (verified inode {}:{}, observed inode {}:{}); refusing to reuse it.",
+                    binary.display(),
+                    self.id.0,
+                    self.id.1,
+                    path_id.0,
+                    path_id.1
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let digest = sha256_file(binary).map_err(|error| {
+                format!(
+                    "Storage engine {} changed {context}: {error}",
+                    binary.display()
+                )
+            })?;
+            if digest != self.digest {
+                return Err(format!(
+                    "Storage engine {} changed {context}; refusing to reuse it.",
+                    binary.display()
+                ));
+            }
+            Ok(())
+        }
     }
-    let Some((commit, source, contract)) = head_identity(&root)? else {
-        return Ok(None);
+}
+
+#[derive(Debug)]
+struct VerifiedEngine {
+    source: String,
+    digest: String,
+    snapshot: EngineSnapshot,
+}
+
+impl VerifiedEngine {
+    fn ensure_unchanged(&self, binary: &Path, context: &str) -> Result<(), String> {
+        self.snapshot.ensure_unchanged(binary, context)
+    }
+}
+
+fn installed_engine_identity(binary: &Path, environment: &Env) -> Result<VerifiedEngine, String> {
+    // Bind the bytes before executing --build-info and re-verify afterward.
+    // Keeping the pre-probe descriptor open on Unix prevents inode reuse, so a
+    // replacement (including an A -> B -> A swap) cannot pair another image's
+    // source identity with the original digest. The post-probe descriptor and
+    // identity are returned so callers carry the same pinned image through
+    // receipt validation to the point of reuse/installation.
+    let before = EngineSnapshot::capture(binary)?;
+    verify_engine_pin(binary, environment, &before.digest)?;
+
+    let source = certification::build_source_identity(binary)?;
+
+    let after = EngineSnapshot::capture(binary)?;
+
+    #[cfg(unix)]
+    let changed = after.digest != before.digest || after.id != before.id;
+    #[cfg(not(unix))]
+    let changed = after.digest != before.digest;
+    if changed {
+        return Err(format!(
+            "Storage engine {} changed while probing its source identity.",
+            binary.display()
+        ));
+    }
+    verify_engine_pin(binary, environment, &after.digest)?;
+    Ok(VerifiedEngine {
+        source,
+        digest: after.digest.clone(),
+        snapshot: after,
+    })
+}
+
+/// Verify the receipt of a staged engine against its `--build-info` source
+/// identity and actual bytes before reusing it. `installed_engine_identity`
+/// computed `actual_binary_sha256` from the staged bytes, so the receipt is
+/// never trusted on its own.
+fn require_staged_engine_receipt(
+    binary: &Path,
+    receipt: &Object,
+    build_info_source: &str,
+    actual_binary_sha256: &str,
+    contract: &str,
+) -> Result<(), String> {
+    let receipt_source = receipt.str_of("source_sha256");
+    let receipt_binary = receipt.str_of("binary_sha256");
+    let receipt_contract = receipt.str_of("storage_contract_sha256");
+    if !is_sha256(receipt_source) || !is_sha256(receipt_binary) || !is_sha256(receipt_contract) {
+        return Err(format!(
+            "Storage engine {} has an incomplete build.json receipt (source_sha256, binary_sha256 and storage_contract_sha256 are required); refusing to reuse it.",
+            binary.display()
+        ));
+    }
+    if receipt_binary != actual_binary_sha256 {
+        return Err(format!(
+            "Storage engine {} bytes do not match its build.json binary_sha256 (receipt {receipt_binary}, observed {actual_binary_sha256}); refusing to reuse it.",
+            binary.display()
+        ));
+    }
+    if receipt_source != build_info_source {
+        return Err(format!(
+            "Storage engine {} --build-info source_sha256 {build_info_source} does not match its build.json receipt {receipt_source}; refusing to reuse it.",
+            binary.display()
+        ));
+    }
+    if receipt_contract != contract {
+        return Err(format!(
+            "Storage engine {} build.json storage_contract_sha256 {receipt_contract} does not match the selected storage contract {contract}; refusing to reuse it.",
+            binary.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Prepare the selected TofuDB artifact before the lifecycle manager drains the
+/// serving worker. Only an existing verified record can certify a deployment.
+pub fn prepare_managed_engine(
+    project: &Path,
+    source_root: &Path,
+    environment: &Env,
+    explicit_override: Option<&Value>,
+    cancel: Option<&AtomicBool>,
+    build: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<Value, String> {
+    let project = &crate::win32::canonical_path(project);
+    let source_root = &crate::win32::canonical_path(source_root);
+    let binary = managed_engine_destination(project, environment);
+    let data_dir = datapaths::runtime_base(project, environment).join("data");
+    let Some(source) = source_fingerprint(source_root)? else {
+        // Without a checkout-owned engine source there is no source identity to
+        // compare; a configured external engine stays under its owner's path,
+        // but its configured pin still has to match its bytes.
+        let mut verified = None;
+        let digest = if binary.starts_with(project.join(MANAGED_ENGINE_ROOT)) {
+            let identity = installed_engine_identity(&binary, environment)?;
+            let digest = identity.digest.clone();
+            verified = Some(identity);
+            digest
+        } else {
+            pinned_engine_digest(&binary, environment)?
+        };
+        if let Some(identity) = &verified {
+            identity.ensure_unchanged(
+                &binary,
+                "after its bytes were verified; refusing to reuse it",
+            )?;
+        }
+        store_features_require_readable(project, &data_dir, &binary, "restart preparation")?;
+        if let Some(identity) = &verified {
+            identity.ensure_unchanged(
+                &binary,
+                "after its store features were probed; refusing to reuse it",
+            )?;
+        }
+        return Ok(json!({"decision": "current", "deployedBinarySha256": digest}));
     };
-    if certification::build_source_identity(&dest).ok().as_deref() == Some(source.as_str()) {
-        return Ok(None);
+    let contract = storage_contract_sha256(source_root)?;
+    let previous_config = envpolicy::read_dotenv(&project.join(".env"))?;
+    let _gate = acquire_gate_lock(project, cancel)?;
+    let require_unchanged_inputs = || -> Result<(), String> {
+        if source_fingerprint(source_root)?.as_deref() != Some(&source)
+            || storage_contract_sha256(source_root)? != contract
+        {
+            return Err("Storage source or contracts changed during engine preparation.".into());
+        }
+        let current = envpolicy::read_dotenv(&project.join(".env"))?;
+        for key in [
+            "TOFUDB_BIN",
+            ENV_PIN_KEY,
+            "TOFUDB_TRANSPORT",
+            "TOFU_PERSONAL_STORAGE_BACKEND",
+            "TOFU_DEPLOYMENT_MODE",
+            "TOFUDB_ENGINE_CERTIFICATION",
+            "TOFU_DATA_DIR",
+            "TOFU_DATA_LAYOUT",
+        ] {
+            if previous_config.get(key) != current.get(key) {
+                return Err("Storage configuration changed during engine preparation.".into());
+            }
+        }
+        Ok(())
+    };
+    // Waiting for the gate lock can overlap another preparation that changes
+    // the source, the storage contract, or the configuration. Re-verify every
+    // input captured before the lock before any reuse or deployment decision
+    // (current, kept, certified, uncertified) is taken from that snapshot.
+    require_unchanged_inputs()?;
+    let installed = installed_engine_identity(&binary, environment);
+    if let Ok(identity) = &installed {
+        let actual = &identity.source;
+        let digest = &identity.digest;
+        let receipt = deployment_receipt(&binary);
+        let receipt_source = receipt.str_of("source_sha256");
+        if !receipt_source.is_empty() && receipt_source != *actual {
+            return Err(format!(
+                "Storage engine {} --build-info source_sha256 {actual} does not match its build.json receipt {receipt_source}; refusing to reuse it.",
+                binary.display()
+            ));
+        }
+        if actual == &source {
+            require_staged_engine_receipt(&binary, &receipt, actual, digest, &contract)?;
+            identity.ensure_unchanged(
+                &binary,
+                "after its receipt was verified; refusing to reuse it",
+            )?;
+            store_features_require_readable(project, &data_dir, &binary, "restart preparation")?;
+            identity.ensure_unchanged(
+                &binary,
+                "after its store features were probed; refusing to reuse it",
+            )?;
+            let certified = certification::passing_record(project, &source, &contract)
+                .is_ok_and(|record| &record.binary_sha256 == digest);
+            return Ok(json!({
+                "decision": "current", "headSourceSha256": source, "certified": certified,
+                "deployedBinarySha256": digest,
+                "message": "The installed storage engine matches the checkout source.",
+            }));
+        }
     }
-    if certification::passing_record(&root, &source, &contract).is_ok() {
-        return Ok(None);
+
+    let record = certification::passing_record(project, &source, &contract);
+    let manages_destination = binary.starts_with(managed_engine_root(project))
+        && !binary.starts_with(crate::runtime_binaries::storage_slots(project))
+        && !binary.starts_with(realpath_non_strict(&certification::certifications_root(
+            project,
+        )))
+        && !binary.starts_with(realpath_non_strict(
+            &project.join(ENGINE_PREPARATION_TARGET),
+        ));
+    if manages_destination {
+        if let Ok(record) = &record {
+            require_unchanged_inputs()?;
+            deploy_engine(
+                project,
+                &data_dir,
+                &record.binary,
+                &binary,
+                &record.binary_sha256,
+                &contract,
+                &record.summary(),
+            )?;
+            return Ok(json!({
+                "decision": "deployed-certified", "headSourceSha256": source,
+                "headStorageContractSha256": contract, "deployedBinarySha256": record.binary_sha256,
+                "certificationRecord": record.directory, "message": record.summary(),
+            }));
+        }
+        if let Some(approval) =
+            uncertified_engine_override(environment, &source, explicit_override)?
+        {
+            let candidate = build()?;
+            require_unchanged_inputs()?;
+            let candidate_source = certification::build_source_identity(&candidate)?;
+            if candidate_source != source {
+                return Err(
+                    "The candidate storage engine reports a different source identity.".into(),
+                );
+            }
+            let digest = sha256_file(&candidate).map_err(|error| error.to_string())?;
+            crate::resident::ResidentService::new(crate::resident::Kind::Storage, project)
+                .probe_generation(
+                    Some(&json!({"binary": candidate, "binarySha256": digest})),
+                    environment,
+                )?;
+            require_unchanged_inputs()?;
+            if sha256_file(&candidate).map_err(|error| error.to_string())? != digest {
+                return Err(
+                    "The candidate storage engine changed during the readiness probe.".into(),
+                );
+            }
+            let decision = approval["decisionId"].as_str().unwrap_or_default();
+            let operator = approval["operator"].as_str().unwrap_or_default();
+            let note = format!("uncertified engine authorized by {operator} ({decision})");
+            deploy_engine(
+                project, &data_dir, &candidate, &binary, &digest, &contract, &note,
+            )?;
+            append_audit_event(
+                project,
+                "storage_engine.uncertified_deployed",
+                json!({
+                    "decision_id": decision, "operator": operator, "reason": approval["reason"],
+                    "source_sha256": source, "binary_sha256": digest, "storage_contract_sha256": contract,
+                }),
+            );
+            return Ok(json!({
+                "decision": "deployed-uncertified", "headSourceSha256": source,
+                "headStorageContractSha256": contract, "deployedBinarySha256": digest,
+                "overrideDecisionId": decision, "message": note,
+            }));
+        }
     }
-    Ok(Some(PendingCertification {
-        commit,
-        source_sha256: source,
-        contract_sha256: contract,
+
+    let compatible = match &installed {
+        Ok(identity) => {
+            let digest = &identity.digest;
+            identity.ensure_unchanged(
+                &binary,
+                "after its bytes were verified; refusing to reuse it",
+            )?;
+            let refusal = storage_contract_refusal(project, &binary, digest, &contract);
+            if refusal.is_empty() {
+                store_features_require_readable(
+                    project,
+                    &data_dir,
+                    &binary,
+                    "restart preparation",
+                )?;
+                identity.ensure_unchanged(
+                    &binary,
+                    "after its store features were probed; refusing to reuse it",
+                )?;
+                return Ok(json!({
+                    "decision": "kept", "headSourceSha256": source, "headStorageContractSha256": contract,
+                    "deployedBinarySha256": digest,
+                    "message": "The installed storage engine is bound to this storage contract.",
+                }));
+            }
+            refusal
+        }
+        Err(error) => error.clone(),
+    };
+    let condition = if manages_destination {
+        "There is no passing certification for this engine source and storage contract."
+    } else {
+        "The configured external storage engine must be updated by its owner."
+    };
+    Ok(json!({
+        "decision": "refused", "headSourceSha256": source, "headStorageContractSha256": contract,
+        "message": format!("{condition} {compatible}"),
     }))
 }
 
-/// Exact port of `engine_precertify.start_background`; never panics or raises.
-pub fn start_background_precertify(root: &Path, python: &str) -> Object {
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let result = (|| -> Result<Object, String> {
-        let lock = try_gate_lock_nonblocking(&root)?;
-        if lock.is_none() {
-            let mut out = Object::new();
-            out.insert("started".into(), json!(false));
-            out.insert(
-                "reason".into(),
-                json!("an engine gate run is already in progress"),
-            );
-            out.insert(
-                "status".into(),
-                background_certification_status(&root)
-                    .map(Value::Object)
-                    .unwrap_or(Value::Null),
-            );
-            return Ok(out);
-        }
-        drop(lock);
-        let Some(pending) = pending_certification(&root)? else {
-            let mut out = Object::new();
-            out.insert("started".into(), json!(false));
-            out.insert(
-                "reason".into(),
-                json!("HEAD's storage engine needs no certification"),
-            );
-            return Ok(out);
-        };
-        let log = root.join(PRECERTIFY_LOG_FILE);
-        if let Some(parent) = log.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let log_out = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .map_err(|e| e.to_string())?;
-        let log_err = log_out.try_clone().map_err(|e| e.to_string())?;
-        let mut command = Command::new(python);
-        command
-            .args([
-                "-m",
-                "serverctl_pkg.engine_precertify",
-                "--run",
-                "--project",
-                &root.to_string_lossy(),
-            ])
-            .current_dir(&root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err));
-        // SAFETY: setsid is async-signal-safe in pre_exec.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let child = command.spawn().map_err(|e| e.to_string())?;
-        let short_source: String = pending.source_sha256.chars().take(12).collect();
-        let mut out = Object::new();
-        out.insert("started".into(), json!(true));
-        out.insert(
-            "reason".into(),
-            json!(format!("certifying HEAD's storage engine {short_source}")),
-        );
-        out.insert("pid".into(), json!(child.id()));
-        out.insert("log".into(), json!(log.to_string_lossy()));
-        out.insert("commit".into(), json!(pending.commit));
-        out.insert("sourceSha256".into(), json!(pending.source_sha256));
-        out.insert("contractSha256".into(), json!(pending.contract_sha256));
-        Ok(out)
-    })();
-    match result {
-        Ok(map) => map,
-        Err(error) => {
-            let reason = format!("cannot start background engine certification: {error}");
-            precertify_log(&root, &reason);
-            let mut out = Object::new();
-            out.insert("started".into(), json!(false));
-            out.insert("reason".into(), json!(reason));
-            out
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1699,6 +2000,7 @@ mod tests {
         fs::create_dir_all(root.join("packages/tofu-db/src")).unwrap();
         fs::create_dir_all(root.join("contracts")).unwrap();
         fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("data/.keep"), "").unwrap();
         fs::write(
             root.join("packages/tofu-db/Cargo.toml"),
             "[package]\nname = \"tofu-db\"\nversion = \"0.1.0\"\n\n[package.metadata.tofu]\nexternal-inputs = [\"contracts/storage_v2.json\"]\n",
@@ -1712,7 +2014,7 @@ mod tests {
         ] {
             fs::write(root.join("contracts").join(name), "{}\n").unwrap();
         }
-        let engine = root.join("packages/tofu-db/target/release/tofu-db");
+        let engine = root.join("target/release/tofu-db");
         fs::create_dir_all(engine.parent().unwrap()).unwrap();
         fs::write(&engine, "#!/bin/sh\necho tofu-db good\n").unwrap();
         fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1724,6 +2026,400 @@ mod tests {
         )
         .unwrap();
         engine
+    }
+
+    #[test]
+    fn an_owner_policy_rebuild_is_probed_and_recorded_as_uncertified() {
+        let root = temp("owner-engine-rebuild");
+        let installed = make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let candidate = root.join("candidate/tofu-db");
+        fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+        fs::write(
+            &candidate,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}"}}' ;;
+    init) ;;
+    serve)
+        echo '{{"type":"storage.ready","protocol":2,"backend":"tofudb","port":41234}}'
+        while read -r line; do :; done
+        ;;
+    *) echo tofu-db ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = sha256_file(&candidate).unwrap();
+        let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+        let decision =
+            prepare_managed_engine(&root, &root, &env, None, None, || Ok(candidate)).unwrap();
+        assert_eq!(decision["decision"], "deployed-uncertified");
+        assert_eq!(sha256_file(&installed).unwrap(), digest);
+        assert_eq!(
+            deployment_receipt(&installed).str_of("storage_contract_sha256"),
+            contract
+        );
+        assert!(certification::passing_record(&root, &source, &contract).is_err());
+        let audit = fs::read_to_string(root.join("logs/audit.log")).unwrap();
+        assert!(
+            audit.contains("storage_engine.uncertified_deployed") && audit.contains("owner-policy")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preparation_refuses_replacement_during_publication_without_changing_the_deployment() {
+        let root = temp("publication-digest");
+        let installed = make_mini_project(&root);
+        let original_digest = sha256_file(&installed).unwrap();
+        let receipt_path = installed.with_file_name("build.json");
+        let original_receipt = fs::read(&receipt_path).unwrap();
+        let pin_path = installed.with_file_name("tofu-db.sha256");
+        let pin = format!("{original_digest}  tofu-db\n");
+        fs::write(&pin_path, &pin).unwrap();
+        let dotenv = format!("TOFUDB_EXPECTED_SHA256={original_digest}\n");
+        fs::write(root.join(".env"), &dotenv).unwrap();
+
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let candidate = root.join("candidate");
+        let replacement = root.join("candidate.replacement");
+        fs::write(
+            &candidate,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}"}}' ;;
+    init) ;;
+    serve)
+        echo '{{"type":"storage.ready","protocol":2,"backend":"tofudb","port":41234}}'
+        while read -r line; do :; done
+        ;;
+    "") mv -- "$0.replacement" "$0"; echo tofu-db ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(&replacement, "#!/bin/sh\necho tofu-db replacement\n").unwrap();
+        for path in [&candidate, &replacement] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let replacement_digest = sha256_file(&replacement).unwrap();
+        let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+        let prepared =
+            prepare_managed_engine(&root, &root, &env, None, None, || Ok(candidate.clone()));
+        assert_eq!(sha256_file(&candidate).unwrap(), replacement_digest);
+        assert_eq!(sha256_file(&installed).unwrap(), original_digest);
+        assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+        assert_eq!(fs::read_to_string(&pin_path).unwrap(), pin);
+        assert_eq!(fs::read_to_string(root.join(".env")).unwrap(), dotenv);
+        let error = prepared.unwrap_err();
+        assert!(error.contains("changed before publication"), "{error}");
+        assert!(!root.join("logs/audit.log").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_committed_snapshot_is_the_engine_identity_when_the_checkout_is_dirty() {
+        let root = temp("engine-source-root");
+        let installed = make_mini_project(&root);
+        let clean = temp("engine-source-root-clean");
+        make_mini_project(&clean);
+        let clean_source = source_fingerprint(&clean).unwrap().unwrap();
+        fs::write(
+            &installed,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{clean_source}"}}' ;;
+    *) echo tofu-db ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        // The fixture rewrote the executable, so pin its new bytes and
+        // reported source identity in the receipt.
+        let rewritten = sha256_file(&installed).unwrap();
+        let clean_contract = storage_contract_sha256(&clean).unwrap();
+        fs::write(
+            installed.parent().unwrap().join("build.json"),
+            json!({
+                "source_sha256": clean_source,
+                "binary_sha256": rewritten,
+                "storage_contract_sha256": clean_contract,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/tofu-db/src/lib.rs"),
+            "pub fn dirty_checkout() {}\n",
+        )
+        .unwrap();
+        let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+        assert_eq!(
+            certification::build_source_identity(&installed).unwrap(),
+            clean_source
+        );
+
+        // The committed snapshot still matches the installed engine; the dirty
+        // working tree does not get to trigger a rebuild during restart.
+        let decision = prepare_managed_engine(&root, &clean, &env, None, None, || {
+            Err("the working tree must not be built".into())
+        })
+        .unwrap();
+        assert_eq!(decision["decision"], "current");
+        assert_eq!(
+            decision["deployedBinarySha256"],
+            sha256_file(&installed).unwrap()
+        );
+
+        let error = prepare_managed_engine(&root, &root, &env, None, None, || {
+            Err("dirty checkout build".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("dirty checkout build"), "{error}");
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(clean);
+    }
+
+    fn source_reporting_engine(root: &Path, source: &str) -> PathBuf {
+        let engine = root.join("target/release/tofu-db");
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        engine
+    }
+
+    fn write_engine_receipt(engine: &Path, source: Option<&str>, digest: &str, contract: &str) {
+        let mut receipt = serde_json::Map::new();
+        if let Some(source) = source {
+            receipt.insert("source_sha256".into(), json!(source));
+        }
+        receipt.insert("binary_sha256".into(), json!(digest));
+        receipt.insert("storage_contract_sha256".into(), json!(contract));
+        fs::write(
+            engine.with_file_name("build.json"),
+            Value::Object(receipt).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn staged_engine_prepare(root: &Path) -> Result<Value, String> {
+        let env = Env::new();
+        prepare_managed_engine(root, root, &env, None, None, || {
+            Err("a staged engine with an unverified receipt must not be rebuilt".into())
+        })
+    }
+
+    #[test]
+    fn staged_engine_reuse_rejects_forged_build_info_or_receipt_mismatch() {
+        let root = temp("staged-receipt-forged");
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = source_reporting_engine(&root, &source);
+        let digest = sha256_file(&engine).unwrap();
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        assert_eq!(staged_engine_prepare(&root).unwrap()["decision"], "current");
+
+        // A receipt claiming another source than the binary's --build-info fails closed.
+        let forged_source = "f".repeat(64);
+        write_engine_receipt(&engine, Some(&forged_source), &digest, &contract);
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("does not match its build.json receipt"),
+            "{error}"
+        );
+
+        // A binary whose --build-info no longer matches the receipt fails closed.
+        let forged_binary_source = "e".repeat(64);
+        let engine = source_reporting_engine(&root, &forged_binary_source);
+        let forged_digest = sha256_file(&engine).unwrap();
+        write_engine_receipt(&engine, Some(&source), &forged_digest, &contract);
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("does not match its build.json receipt"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_engine_reuse_rejects_incomplete_receipt_or_replaced_staged_bytes() {
+        let root = temp("staged-receipt-incomplete");
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = source_reporting_engine(&root, &source);
+        let digest = sha256_file(&engine).unwrap();
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        assert_eq!(staged_engine_prepare(&root).unwrap()["decision"], "current");
+
+        // Missing source_sha256 is an incomplete receipt.
+        write_engine_receipt(&engine, None, &digest, &contract);
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(error.contains("incomplete build.json receipt"), "{error}");
+
+        // A missing storage_contract_sha256 is also an incomplete receipt.
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        let receipt_path = engine.with_file_name("build.json");
+        let mut receipt: Value =
+            serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+        receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("storage_contract_sha256");
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(error.contains("incomplete build.json receipt"), "{error}");
+
+        // A missing binary_sha256 is an incomplete receipt.
+        write_engine_receipt(&engine, Some(&source), "", &contract);
+        let receipt_path = engine.with_file_name("build.json");
+        let mut receipt: Value =
+            serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+        receipt.as_object_mut().unwrap().remove("binary_sha256");
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(error.contains("incomplete build.json receipt"), "{error}");
+
+        // The deployed sidecar pins the real bytes, so the pin alone passes;
+        // the mismatched receipt digest must still refuse reuse.
+        let sidecar = engine.with_file_name("tofu-db.sha256");
+        fs::write(&sidecar, format!("{digest}  tofu-db\n")).unwrap();
+        write_engine_receipt(&engine, Some(&source), &"0".repeat(64), &contract);
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("bytes do not match its build.json binary_sha256"),
+            "{error}"
+        );
+
+        // Replacing the staged bytes (and pinning the replacement in the
+        // sidecar) while keeping the old receipt digest must refuse reuse.
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n# replaced bytes\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let replaced_digest = sha256_file(&engine).unwrap();
+        assert_ne!(replaced_digest, digest);
+        fs::write(&sidecar, format!("{replaced_digest}  tofu-db\n")).unwrap();
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("bytes do not match its build.json binary_sha256"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_source_change_during_the_build_preserves_the_installed_engine() {
+        let root = temp("engine-build-drift");
+        let installed = make_mini_project(&root);
+        let previous_digest = sha256_file(&installed).unwrap();
+        let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+        let error = prepare_managed_engine(&root, &root, &env, None, None, || {
+            fs::write(
+                root.join("packages/tofu-db/src/lib.rs"),
+                "pub fn newer() {}\n",
+            )
+            .unwrap();
+            Ok(root.join("candidate"))
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("changed during engine preparation"),
+            "{error}"
+        );
+        assert_eq!(sha256_file(&installed).unwrap(), previous_digest);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_preparation_never_overwrites_an_existing_certification_artifact() {
+        let root = temp("immutable-engine-certification");
+        let installed = make_mini_project(&root);
+        let target = certification::record_directory(&root, &"a".repeat(64), &"b".repeat(64))
+            .unwrap()
+            .join(certification::BINARY_NAME);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(installed, &target).unwrap();
+        let env = Env::from([
+            ("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into()),
+            ("TOFUDB_BIN".into(), target.to_string_lossy().into_owned()),
+        ]);
+        let result = prepare_managed_engine(&root, &root, &env, None, None, || {
+            panic!("certification artifacts are not managed build destinations");
+        })
+        .unwrap();
+        assert_eq!(result["decision"], "refused");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preparation_checks_the_selected_snapshot_contract_for_an_installed_engine() {
+        let project = temp("installed-engine-contract");
+        let source_root = project.join("snapshot");
+        make_mini_project(&source_root);
+        let engine = project.join("target/release/tofu-db");
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{}\"}}'\n",
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let environment = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "on".into())]);
+        let prepare = || {
+            prepare_managed_engine(&project, &source_root, &environment, None, None, || {
+                panic!("an unauthorized rebuild must not run");
+            })
+            .unwrap()
+        };
+        let missing = prepare();
+        assert_eq!(missing["decision"], "refused", "{missing}");
+
+        let contract = storage_contract_sha256(&source_root).unwrap();
+        fs::write(
+            engine.with_file_name("build.json"),
+            json!({
+                "binary_sha256": sha256_file(&engine).unwrap(),
+                "storage_contract_sha256": contract,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(prepare()["decision"], "kept");
+
+        fs::write(
+            source_root.join("contracts/tofudb_ir_v1.json"),
+            "{\"v\":2}\n",
+        )
+        .unwrap();
+        assert_eq!(prepare()["decision"], "refused");
+        let _ = fs::remove_dir_all(project);
     }
 
     #[test]
@@ -1755,6 +2451,37 @@ mod tests {
     }
 
     #[test]
+    fn known_good_copy_uses_the_serving_digest_contract_and_repairs_corruption() {
+        let root = temp("known-good-proof");
+        let engine = make_mini_project(&root);
+        let serving_contract = storage_contract_sha256(&root).unwrap();
+        let digest = sha256_file(&engine).unwrap();
+        let staged =
+            crate::runtime_binaries::stage_storage_binary(&root, &engine, &digest).unwrap();
+        let record = serde_json::from_value::<Object>(json!({
+            "state": "ready",
+            "plan": {"binary": staged, "deploymentBinary": engine, "binarySha256": digest},
+        }))
+        .unwrap();
+        let copy = retain_known_good(&root, &record).unwrap();
+        let copy_path = Path::new(copy.str_of("copy"));
+        fs::set_permissions(copy_path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(copy_path, "corrupted cache").unwrap();
+        fs::write(
+            root.join("contracts/tofudb_ir_v1.json"),
+            "{\"uncommitted\":true}",
+        )
+        .unwrap();
+        assert_ne!(storage_contract_sha256(&root).unwrap(), serving_contract);
+
+        let retained = retain_known_good(&root, &record).unwrap();
+        assert_eq!(retained.str_of("storageContractSha256"), serving_contract);
+        assert_eq!(retained.str_of("copy"), copy.str_of("copy"));
+        assert_eq!(sha256_file(copy_path).unwrap(), digest);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn retain_and_restore_known_good_round_trip_and_sync_env_pin() {
         let root = temp("known-good");
         let engine = make_mini_project(&root);
@@ -1765,33 +2492,53 @@ mod tests {
         )
         .unwrap();
 
+        let staged = crate::runtime_binaries::stage_storage_binary(&root, &engine, &good).unwrap();
         let ready_record = serde_json::from_value::<Object>(json!({
             "state": "ready",
-            "plan": {"binary": engine.to_string_lossy(), "binarySha256": good},
+            "plan": {"binary": staged, "deploymentBinary": engine, "binarySha256": good},
         }))
         .unwrap();
-        let retained = retain_known_good(&root, &ready_record).unwrap();
-        assert_eq!(retained.str_of("binarySha256"), good);
-        assert!(Path::new(retained.str_of("copy")).is_file());
 
-        // Replace deployed engine with a "bad" engine.
+        // The deployment may already have changed when worker readiness is observed.
         fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(&engine, "#!/bin/sh\necho tofu-db bad\n").unwrap();
         let bad = sha256_file(&engine).unwrap();
         assert_ne!(bad, good);
+        let retained = retain_known_good(&root, &ready_record).unwrap();
+        assert_eq!(retained.str_of("binarySha256"), good);
+        assert_eq!(retained["binary"], json!(engine));
+        assert_eq!(
+            sha256_file(Path::new(retained.str_of("copy"))).unwrap(),
+            good
+        );
 
+        let failed = crate::runtime_binaries::stage_storage_binary(&root, &engine, &bad).unwrap();
         let failed_record = serde_json::from_value::<Object>(json!({
             "state": "failed",
-            "plan": {"binary": engine.to_string_lossy(), "binarySha256": bad},
+            "plan": {
+                "binary": failed,
+                "deploymentBinary": engine,
+                "binarySha256": bad,
+                "dataRoot": root.join("data"),
+            },
         }))
         .unwrap();
-        let action = restore_known_good(&root, &failed_record, &retained).unwrap();
+        let action =
+            restore_known_good(&root, &failed_record, &retained, &root.join("data")).unwrap();
         assert!(
             action.contains(&format!("rolled back from {}", &bad[..12])),
             "{action}"
         );
         assert!(action.contains(&good[..12]), "{action}");
         assert_eq!(sha256_file(&engine).unwrap(), good);
+        assert_eq!(sha256_file(&failed).unwrap(), bad);
+        crate::runtime_binaries::retire_storage_slots(&root, &good);
+        assert!(!failed.exists());
+        assert_eq!(sha256_file(&staged).unwrap(), good);
+        assert_eq!(
+            sha256_file(Path::new(retained.str_of("copy"))).unwrap(),
+            good
+        );
         assert_eq!(
             envpolicy::read_dotenv(&root.join(".env"))
                 .unwrap()
@@ -1803,17 +2550,141 @@ mod tests {
     }
 
     #[test]
+    fn configured_relative_engine_path_is_resolved_from_the_project() {
+        let root = temp("relative-engine-path");
+        let engine = make_mini_project(&root);
+        let env = Env::from([("TOFUDB_BIN".into(), "target/release/tofu-db".into())]);
+        assert_eq!(managed_engine_destination(&root, &env), engine);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_preflight_checks_the_selected_authority_even_when_checkout_data_exists() {
+        let root = temp("feature-data-root");
+        let engine = make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        let digest = sha256_file(&engine).unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        fs::write(
+            engine.with_file_name("build.json"),
+            json!({
+                "source_sha256": source,
+                "binary_sha256": digest,
+                "storage_contract_sha256": contract,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let data_dir = root.join("selected-runtime/data");
+        let marker = data_dir.join("tofudb-authority/blocks-overflow");
+        fs::create_dir_all(&marker).unwrap();
+        let env = Env::from([(
+            "TOFU_DATA_DIR".into(),
+            data_dir.to_string_lossy().into_owned(),
+        )]);
+        let prepare = || {
+            prepare_managed_engine(&root, &root, &env, None, None, || {
+                Err("the installed engine must be checked before attempting a build".into())
+            })
+        };
+        let error = prepare().unwrap_err();
+        assert!(error.contains("loose-overflow-v1"), "{error}");
+        assert!(error.contains(marker.to_str().unwrap()), "{error}");
+
+        fs::remove_dir(&marker).unwrap();
+        fs::create_dir_all(root.join("data/tofudb-authority/blocks-overflow")).unwrap();
+        assert_eq!(prepare().unwrap()["decision"], "current");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_checks_features_at_the_failed_resident_plan_data_root() {
+        let root = temp("rollback-data-root");
+        let deployed = make_mini_project(&root);
+        let deployed_digest = sha256_file(&deployed).unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let cached = root.join("known-good");
+        let source = "a".repeat(64);
+        fs::write(
+            &cached,
+            format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cached, fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = root.join("failed-runtime/data");
+        let marker = data_dir.join("tofudb-authority/blocks-overflow");
+        fs::create_dir_all(&marker).unwrap();
+        let mut record = json!({
+            "plan": {
+                "binary": deployed,
+                "binarySha256": deployed_digest,
+                "dataRoot": data_dir,
+                "dataDirectory": data_dir.join("tofudb-authority"),
+            }
+        });
+        let known_good = json!({
+            "copy": cached,
+            "binarySha256": sha256_file(&cached).unwrap(),
+            "storageContractSha256": contract,
+        });
+        let outcome = restore_known_good(
+            &root,
+            record.as_object().unwrap(),
+            known_good.as_object().unwrap(),
+            &root.join("data"),
+        );
+        assert_eq!(sha256_file(&deployed).unwrap(), deployed_digest);
+        let error = outcome.unwrap_err();
+        assert!(error.contains(marker.to_str().unwrap()), "{error}");
+        record["plan"].as_object_mut().unwrap().remove("dataRoot");
+        let older_record = restore_known_good(
+            &root,
+            record.as_object().unwrap(),
+            known_good.as_object().unwrap(),
+            &root.join("data"),
+        )
+        .unwrap_err();
+        assert!(
+            older_record.contains(marker.to_str().unwrap()),
+            "{older_record}"
+        );
+
+        fs::remove_dir(marker).unwrap();
+        record["plan"]["backend"] = json!("sqlite");
+        let sqlite_record = restore_known_good(
+            &root,
+            record.as_object().unwrap(),
+            known_good.as_object().unwrap(),
+            &root.join("data"),
+        )
+        .unwrap();
+        assert!(sqlite_record.is_empty());
+        assert_eq!(sha256_file(&deployed).unwrap(), deployed_digest);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn store_features_refuses_engine_missing_marker_feature() {
         let root = temp("store-features");
         let engine = make_mini_project(&root);
-        fs::create_dir_all(root.join("data/tofudb-authority/blocks-overflow")).unwrap();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("tofudb-authority/blocks-overflow")).unwrap();
         let source = "a".repeat(64);
         fs::write(
             &engine,
             format!("#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"),
         )
         .unwrap();
-        let err = store_features_require_readable(&root, &engine, "engine publication")
+        let err = store_features_require_readable(&root, &data_dir, &engine, "engine publication")
             .err()
             .unwrap();
         assert!(err.contains("loose-overflow-v1"), "{err}");
@@ -1825,19 +2696,71 @@ mod tests {
             format!("#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\",\"store_features\":[\"loose-overflow-v1\"]}}'\n"),
         )
         .unwrap();
-        assert!(store_features_require_readable(&root, &engine, "engine publication").is_ok());
+        assert!(
+            store_features_require_readable(&root, &data_dir, &engine, "engine publication")
+                .is_ok()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn precertify_reports_in_progress_when_gate_lock_is_held() {
-        let root = temp("precert");
-        make_mini_project(&root);
-        let held = try_gate_lock_nonblocking(&root).unwrap().unwrap();
-        let res = start_background_precertify(&root, "/bin/true");
-        assert_eq!(res.get("started"), Some(&json!(false)));
-        assert!(res.str_of("reason").contains("already in progress"));
-        drop(held);
+    fn installed_engine_identity_rejects_binary_replaced_during_build_info() {
+        let root = temp("identity-swap");
+        let source = "b".repeat(64);
+        let env = Env::new();
+
+        // 1. Unchanged binary succeeds and returns (source, digest).
+        let stable = root.join("stable-tofu-db");
+        crate::write_executable(
+            &stable,
+            &format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+            ),
+        );
+        let expected_digest = sha256_file(&stable).unwrap();
+        let stable_identity = installed_engine_identity(&stable, &env).unwrap();
+        assert_eq!(
+            (stable_identity.source, stable_identity.digest),
+            (source.clone(), expected_digest)
+        );
+
+        // 2. Digest changes during --build-info (A -> B).
+        let swapped = root.join("swapped-tofu-db");
+        let replacement = root.join("replacement-tofu-db");
+        crate::write_executable(&replacement, "#!/bin/sh\necho different\n");
+        crate::write_executable(
+            &swapped,
+            &format!(
+                "#!/bin/sh\nmv '{}' '{}'\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n",
+                replacement.display(),
+                swapped.display()
+            ),
+        );
+        let err = installed_engine_identity(&swapped, &env).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("changed"),
+            "expected replacement error, got: {err}"
+        );
+
+        // 3. Same bytes renamed to a fresh inode during --build-info (A -> B -> A).
+        let replaced_same = root.join("same-bytes-tofu-db");
+        let copy_tmp = root.join("same-bytes-tofu-db.tmp");
+        crate::write_executable(
+            &replaced_same,
+            &format!(
+                "#!/bin/sh\ncp '{}' '{}' && mv '{}' '{}'\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n",
+                replaced_same.display(),
+                copy_tmp.display(),
+                copy_tmp.display(),
+                replaced_same.display()
+            ),
+        );
+        let inode_err = installed_engine_identity(&replaced_same, &env).unwrap_err();
+        assert!(
+            inode_err.to_ascii_lowercase().contains("changed"),
+            "expected inode-replacement error, got: {inode_err}"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1848,5 +2771,317 @@ mod tests {
         let contract = storage_contract_sha256(&repo).unwrap();
         assert!(is_sha256(&source));
         assert!(is_sha256(&contract));
+    }
+
+    #[test]
+    fn smoke_check_candidate_accepts_large_stdout_and_stderr_without_deadlock() {
+        let root = temp("smoke-large");
+        let stdout_script = root.join("large-stdout");
+        let stderr_script = root.join("large-stderr");
+        // Exceed both the 64 KiB Linux pipe buffer and the 128 KiB threshold.
+        let bytes = 192 * 1024;
+        crate::write_executable(
+            &stdout_script,
+            &format!("#!/bin/sh\nhead -c {bytes} /dev/zero\nprintf 'tofu-db\\n'\n"),
+        );
+        crate::write_executable(
+            &stderr_script,
+            &format!("#!/bin/sh\nhead -c {bytes} /dev/zero >&2\nprintf 'tofu-db\\n' >&2\nexit 2\n"),
+        );
+        let started = std::time::Instant::now();
+        smoke_check_candidate(&stdout_script).expect("large stdout should not deadlock");
+        smoke_check_candidate(&stderr_script).expect("large stderr should not deadlock");
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "smoke check took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smoke_check_candidate_rejects_runaway_output_at_budget() {
+        let root = temp("smoke-runaway");
+        let script = root.join("runaway");
+        let over = child::MAX_LOG_BYTES + 1024 * 1024;
+        crate::write_executable(
+            &script,
+            &format!("#!/bin/sh\nprintf 'tofu-db\\n'\nhead -c {over} /dev/zero\n"),
+        );
+        let started = std::time::Instant::now();
+        let err = smoke_check_candidate(&script).unwrap_err();
+        assert!(
+            err.contains("exceeded output budget")
+                && err.contains(&child::MAX_LOG_BYTES.to_string()),
+            "expected output budget error, got: {err}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "runaway smoke check took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smoke_check_candidate_accepts_marker_and_rejects_missing_marker() {
+        let root = temp("smoke-marker");
+        let good = root.join("good");
+        let good_stderr = root.join("good-stderr");
+        let missing = root.join("missing");
+        crate::write_executable(&good, "#!/bin/sh\necho tofu-db 1.0\n");
+        crate::write_executable(&good_stderr, "#!/bin/sh\necho usage: tofu-db >&2\nexit 2\n");
+        crate::write_executable(&missing, "#!/bin/sh\necho other-binary\nexit 7\n");
+        smoke_check_candidate(&good).expect("normal tofu-db marker on stdout should pass");
+        smoke_check_candidate(&good_stderr).expect("tofu-db marker on stderr should pass");
+        let err = smoke_check_candidate(&missing).unwrap_err();
+        assert!(
+            err.contains("printed nothing identifying it as tofu-db (exit=7)"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn hold_gate_lock(root: &Path) -> File {
+        let lock_path = root.join(CERTIFICATION_GATE_LOCK);
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
+    #[test]
+    fn waiter_aborts_promptly_when_cancelled_while_gate_lock_is_held() {
+        let root = temp("gate-lock-cancel");
+        make_mini_project(&root);
+        let held = hold_gate_lock(&root);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_cancel = std::sync::Arc::clone(&cancel);
+        let worker_root = root.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+            prepare_managed_engine(
+                &worker_root,
+                &worker_root,
+                &env,
+                None,
+                Some(worker_cancel.as_ref()),
+                || Err("cancelled before an authorized build".into()),
+            )
+        });
+        crate::timing::sleep(0.2);
+        assert!(
+            !handle.is_finished(),
+            "a contending preparation must keep waiting while not cancelled"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(
+            error.to_lowercase().contains("cancel"),
+            "expected cancellation, got: {error}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn waiter_acquires_gate_lock_after_contending_holder_releases() {
+        let root = temp("gate-lock-release");
+        make_mini_project(&root);
+        let held = hold_gate_lock(&root);
+        let worker_root = root.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+            prepare_managed_engine(&worker_root, &worker_root, &env, None, None, || {
+                Err("gate released; preparation entered the authorized build".into())
+            })
+        });
+        crate::timing::sleep(0.2);
+        assert!(
+            !handle.is_finished(),
+            "a contending preparation must keep waiting while not cancelled"
+        );
+        unsafe {
+            libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+        }
+        drop(held);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(
+            error.contains("gate released; preparation entered the authorized build"),
+            "expected preparation to proceed after release, got: {error}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "waiting preparation took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A preparation that waited for the gate lock must not act on the inputs
+    /// it measured before the wait: changing any of them while the holder owns
+    /// the lock makes the post-lock re-verification fail closed instead of
+    /// returning the stale `current`/`kept` decision or starting a stale build.
+    fn assert_waiting_preparation_rejects_inputs_changed_during_wait(
+        name: &str,
+        expected_error: &str,
+        change: fn(&Path),
+    ) {
+        let root = temp(name);
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = source_reporting_engine(&root, &source);
+        let digest = sha256_file(&engine).unwrap();
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        let held = hold_gate_lock(&root);
+        let worker_root = root.clone();
+        let handle = std::thread::spawn(move || {
+            let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+            prepare_managed_engine(&worker_root, &worker_root, &env, None, None, || {
+                Err("changed inputs must not reach the authorized build".into())
+            })
+        });
+        crate::timing::sleep(0.2);
+        assert!(
+            !handle.is_finished(),
+            "a contending preparation must keep waiting while not cancelled"
+        );
+        change(&root);
+        unsafe {
+            libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+        }
+        drop(held);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(
+            error.contains(expected_error),
+            "expected post-lock re-verification to reject the stale decision, got: {error}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn waiter_revalidates_source_after_gate_lock_acquisition() {
+        assert_waiting_preparation_rejects_inputs_changed_during_wait(
+            "gate-lock-source-changed",
+            "Storage source or contracts changed during engine preparation.",
+            |root| {
+                fs::write(
+                    root.join("packages/tofu-db/src/lib.rs"),
+                    "pub fn changed_while_waiting() {}\n",
+                )
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn waiter_revalidates_storage_contract_after_gate_lock_acquisition() {
+        assert_waiting_preparation_rejects_inputs_changed_during_wait(
+            "gate-lock-contract-changed",
+            "Storage source or contracts changed during engine preparation.",
+            |root| {
+                fs::write(
+                    root.join("contracts/tofudb_ir_v1.json"),
+                    "{\"changed\":true}\n",
+                )
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn waiter_revalidates_configuration_after_gate_lock_acquisition() {
+        assert_waiting_preparation_rejects_inputs_changed_during_wait(
+            "gate-lock-config-changed",
+            "Storage configuration changed during engine preparation.",
+            |root| {
+                fs::write(root.join(".env"), "TOFUDB_ENGINE_CERTIFICATION=off\n").unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn staged_engine_reuse_rejects_receipt_for_another_storage_contract() {
+        let root = temp("staged-receipt-contract");
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = source_reporting_engine(&root, &source);
+        let digest = sha256_file(&engine).unwrap();
+        let other_contract = "c".repeat(64);
+        assert_ne!(other_contract, contract);
+        write_engine_receipt(&engine, Some(&source), &digest, &other_contract);
+
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("does not match the selected storage contract"),
+            "{error}"
+        );
+        assert!(error.contains(&other_contract), "{error}");
+        assert!(error.contains(&contract), "{error}");
+        assert_eq!(sha256_file(&engine).unwrap(), digest);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_engine_reuse_rejects_staged_binary_replaced_after_verification() {
+        let root = temp("staged-receipt-toctou");
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = root.join("target/release/tofu-db");
+        let replacement = root.join("target/release/tofu-db.replacement");
+        let probed = root.join("probe-marker");
+        let replacement_body = format!(
+            "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\",\"store_features\":[\"loose-overflow-v1\"]}}'\n"
+        );
+        fs::write(&replacement, &replacement_body).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+        let engine_body = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--build-info\" ]; then\n  if [ -e '{}' ]; then\n    mv '{}' '{}'\n  else\n    : > '{}'\n  fi\n  echo '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\",\"store_features\":[\"loose-overflow-v1\"]}}'\n  exit 0\nfi\necho tofu-db\n",
+            probed.display(),
+            replacement.display(),
+            engine.display(),
+            probed.display(),
+        );
+        fs::write(&engine, &engine_body).unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let verified_digest = sha256_file(&engine).unwrap();
+        let replacement_digest = sha256_file(&replacement).unwrap();
+        assert_ne!(verified_digest, replacement_digest);
+        write_engine_receipt(&engine, Some(&source), &verified_digest, &contract);
+        // Keep the feature marker so restart preparation probes the staged
+        // engine's --build-info once more after receipt verification; that
+        // probe is the point where the path is replaced.
+        fs::create_dir_all(root.join("data/tofudb-authority/blocks-overflow")).unwrap();
+
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("changed after its store features were probed")
+                && error.contains("refusing to reuse it"),
+            "{error}"
+        );
+        // The staged path now names different bytes than the verified image;
+        // reuse must fail closed instead of reporting `current`.
+        assert_eq!(sha256_file(&engine).unwrap(), replacement_digest);
+        let _ = fs::remove_dir_all(&root);
     }
 }

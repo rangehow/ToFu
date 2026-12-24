@@ -14,7 +14,10 @@
  * Dependencies: injected goal API, translation, element, calendar and clock
  * ports; data is rendered with DOM text nodes only.
  */
-import { DISCLOSURE_CLASS } from '../../ui';
+import { errorMessage } from '../../api/errors';
+import { safeDate } from '../../core/format';
+import { asRecord as record } from '../../core/value-guards';
+import { createSkeleton, DISCLOSURE_CLASS } from '../../ui';
 import { MYDAY_PRESENTATION_ASSETS } from './presentation-assets';
 import {
   calendarMarks,
@@ -87,15 +90,10 @@ const REASON_KEYS: Record<string, string> = {
   cancelled: 'myday.reasonCancelled', superseded: 'myday.reasonSuperseded',
 };
 
-function record(value: unknown): Json | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Json : null;
-}
-
 function errorText(error: unknown): string {
   const body = record(record(error)?.body);
   const detail = body && typeof body.error === 'string' ? body.error : '';
-  if (detail) return detail;
-  return error instanceof Error && error.message ? error.message : String(error);
+  return detail || errorMessage(error);
 }
 
 function goalFrom(body: unknown): MyDayGoal {
@@ -155,8 +153,8 @@ export function createMyDayGoalBoard(ports: MyDayGoalBoardPorts): Readonly<MyDay
   };
   const note = (className: string, text: string) => el('div', className, text);
   const shortDate = (ms: number) => {
-    const date = new Date(ms);
-    return t('myday.monthDay', { m: date.getMonth() + 1, d: date.getDate() });
+    const date = safeDate(ms);
+    return date ? t('myday.monthDay', { m: date.getMonth() + 1, d: date.getDate() }) : '';
   };
 
   function setGoal(view: MyDayGoal): void {
@@ -402,9 +400,9 @@ export function createMyDayGoalBoard(ports: MyDayGoalBoardPorts): Readonly<MyDay
       } else {
         for (let index = 0; index < 3; index += 1) {
           const skeleton = el('div', 'myday-task-skel');
-          const body = el('div', 'skel-body');
-          body.append(el('div', 'skel-line w75'), el('div', 'skel-line w45'));
-          skeleton.append(el('div', 'skel-check'), body);
+          const check = el('div', 'skel-check ui-skeleton');
+          const body = createSkeleton({ lines: 2, className: 'skel-body' }, doc);
+          skeleton.append(check, body);
           fragment.append(skeleton);
         }
       }

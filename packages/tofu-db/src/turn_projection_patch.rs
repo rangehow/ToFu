@@ -1,6 +1,6 @@
 //! Deterministic bounded patches for live Turn projection documents.
 //!
-//! This is the Rust authority twin of `lib/turn_projection_patch.py` and the
+//! This is the Rust authority twin of `packages/tofu-core-utils/src/turn_projection.rs` and the
 //! browser projection-patch runtime. It owns only pure JSON diff/application;
 //! Turn revision fencing, durable patch heads, and event publication remain in
 //! the Turn transaction layer.
@@ -603,14 +603,11 @@ pub(crate) fn build_projection_patch(
 ) -> Result<Map<String, Value>, ProjectionPatchError> {
     let mut operations = Vec::new();
     diff_objects(before, after, &mut Vec::new(), &mut operations)?;
-    let Value::Object(patch) = json!({
-        "version": PROJECTION_PATCH_VERSION,
-        "baseRevision": base_revision,
-        "targetRevision": target_revision,
-        "operations": operations,
-    }) else {
-        unreachable!("projection patch construction is an object");
-    };
+    let mut patch = Map::new();
+    patch.insert("version".to_owned(), Value::from(PROJECTION_PATCH_VERSION));
+    patch.insert("baseRevision".to_owned(), Value::from(base_revision));
+    patch.insert("targetRevision".to_owned(), Value::from(target_revision));
+    patch.insert("operations".to_owned(), Value::Array(operations));
     Ok(patch)
 }
 

@@ -1,8 +1,7 @@
-//! `turn_search_projection.py` storage half: the projection write helpers
+//! `turn_search_projection` storage half: the projection write helpers
 //! (`_apply_turn_to_session` …) and `LocalSQLiteTurnSearchTarget`, the
 //! host-local disposable SQLite with corruption recovery and demand readers.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -19,6 +18,7 @@ use crate::error::{Failure, OpResult, StorageError};
 use crate::ops::conversations::support::{py_str, str_or};
 use crate::params;
 use crate::session::{Row, Session, SqlValue};
+use crate::sync_util::{lock_unpoisoned, wait_unpoisoned};
 
 pub const LOCAL_FORMAT_VERSION: i64 = 2;
 pub const LOCAL_DATABASE_NAME: &str = "turn-search-v1.sqlite3";
@@ -53,12 +53,50 @@ fn int_or_zero(value: &SqlValue) -> OpResult<i64> {
     }
 }
 
+/// Equivalent to `build_search_text` with an explicit `role`, avoiding cloning
+/// the entire multi-MB `projection` map just to override `"role"`.
+fn build_search_text_with_role(projection: &Map<String, Value>, role: &str) -> Result<String, ()> {
+    if !matches!(role, "user" | "assistant") {
+        return Ok(String::new());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    match projection.get("content") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(text) => parts.push(text.as_str()),
+                    Value::Object(map) => match map.get("text") {
+                        None => parts.push(""),
+                        Some(Value::String(text)) => parts.push(text.as_str()),
+                        // `'\n'.join` raises TypeError on a non-str part.
+                        Some(_) => return Err(()),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        Some(Value::String(content)) if !content.is_empty() => parts.push(content.as_str()),
+        _ => {}
+    }
+    for key in ["thinking", "translatedContent", "originalContent"] {
+        if let Some(Value::String(text)) = projection.get(key) {
+            if !text.is_empty() {
+                parts.push(text.as_str());
+            }
+        }
+    }
+    Ok(parts.join("\n"))
+}
+
 /// `_turn_search_text(actor, projection)`.
 fn turn_search_text(actor: &str, projection: &Map<String, Value>) -> OpResult<String> {
-    let mut message = projection.clone();
     let role = if matches!(actor, "human" | "critic" | "virtual_user") { "user" } else { "assistant" };
-    message.insert("role".into(), Value::String(role.into()));
-    match build_search_text(&message) {
+    let built = if projection.get("role").and_then(Value::as_str) == Some(role) {
+        build_search_text(projection)
+    } else {
+        build_search_text_with_role(projection, role)
+    };
+    match built {
         Ok(text) => Ok(bounded_turn_search_text(text)),
         Err(()) => Err(StorageError::new("database_internal", "Turn search projection failed").into()),
     }
@@ -349,7 +387,7 @@ struct ReaderPool {
 impl ReaderPool {
     fn acquire(&self, path: &Path, deadline: Instant) -> Result<Connection, StorageError> {
         let idle = {
-            let mut state = self.state.lock().expect("reader pool");
+            let mut state = lock_unpoisoned(&self.state);
             if state.closed {
                 return Err(StorageError::new("database_unavailable", "Storage connection is not available"));
             }
@@ -364,7 +402,7 @@ impl ReaderPool {
             Some(connection) => Ok(connection),
             None => match connect(path, true) {
                 Ok(connection) => {
-                    self.state.lock().expect("reader pool").connections_created += 1;
+                    lock_unpoisoned(&self.state).connections_created += 1;
                     Ok(connection)
                 }
                 Err(_) => Err(query_error(deadline)),
@@ -378,7 +416,7 @@ impl ReaderPool {
             }
         });
         if connection.is_err() {
-            let mut state = self.state.lock().expect("reader pool");
+            let mut state = lock_unpoisoned(&self.state);
             state.active -= 1;
             self.released.notify_all();
         }
@@ -386,7 +424,7 @@ impl ReaderPool {
     }
 
     fn release(&self, connection: Connection, retire: bool) {
-        let mut state = self.state.lock().expect("reader pool");
+        let mut state = lock_unpoisoned(&self.state);
         if retire || state.closed {
             if retire {
                 state.rotations += 1;
@@ -400,16 +438,16 @@ impl ReaderPool {
     }
 
     fn close(&self) {
-        let mut state = self.state.lock().expect("reader pool");
+        let mut state = lock_unpoisoned(&self.state);
         state.closed = true;
         while state.active > 0 {
-            state = self.released.wait(state).expect("reader pool");
+            state = wait_unpoisoned(&self.released, state);
         }
         state.idle.clear();
     }
 
     fn snapshot(&self) -> Value {
-        let state = self.state.lock().expect("reader pool");
+        let state = lock_unpoisoned(&self.state);
         json!({
             "idle": state.idle.len(), "active": state.active, "peak": state.peak,
             "idle_reuse_hint": self.idle_reuse_hint, "capacity": 0,
@@ -432,6 +470,63 @@ fn query_error(deadline: Instant) -> StorageError {
 
 fn unavailable() -> Failure {
     StorageError::new("database_unavailable", "Search projection is unavailable").into()
+}
+
+#[cfg(unix)]
+fn current_uid() -> Result<u32, StartError> {
+    crate::platform::current_user_tag().parse::<u32>().map_err(|_| StartError("StorageError".into()))
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow_owned(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), StartError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|err| match err.raw_os_error() {
+            Some(code) if code == libc::ELOOP || code == libc::ENOTDIR => StartError("StorageError".into()),
+            _ => StartError::from(err),
+        })?;
+    let info = file.metadata()?;
+    if !info.file_type().is_dir() || info.uid() != current_uid()? {
+        return Err(StartError("StorageError".into()));
+    }
+    Ok((file, info))
+}
+
+fn ensure_private_projection_dir(path: &Path) -> Result<(), StartError> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let created = match builder.create(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(err) => return Err(StartError::from(err)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (file, info) = open_dir_nofollow_owned(path)?;
+        if info.mode() & 0o077 != 0 {
+            return Err(StartError("StorageError".into()));
+        }
+        if created {
+            file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            if file.metadata()?.mode() & 0o077 != 0 {
+                return Err(StartError("StorageError".into()));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = created;
+        let link = std::fs::symlink_metadata(path)?;
+        if link.file_type().is_symlink() || !link.file_type().is_dir() {
+            return Err(StartError("StorageError".into()));
+        }
+    }
+    Ok(())
 }
 
 pub struct LocalTarget {
@@ -466,28 +561,56 @@ impl LocalTarget {
     }
 
     fn state(&self) -> &'static str {
-        *self.state.lock().expect("projection state")
+        *lock_unpoisoned(&self.state)
     }
 
     fn set_state(&self, state: &'static str) {
-        *self.state.lock().expect("projection state") = state;
+        *lock_unpoisoned(&self.state) = state;
     }
 
     fn prepare_directory(&self) -> Result<(), StartError> {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&self.directory)?;
-        let link = std::fs::symlink_metadata(&self.directory)?;
-        if link.file_type().is_symlink() || !self.directory.is_dir() {
-            return Err(StartError("StorageError".into()));
+        let managed_parent_name = format!("tofu-projections-{}", crate::platform::current_user_tag());
+        if let Some(parent) = self
+            .directory
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == std::ffi::OsStr::new(&managed_parent_name)))
+        {
+            ensure_private_projection_dir(parent)?;
+            ensure_private_projection_dir(&self.directory)?;
+        } else {
+            match std::fs::symlink_metadata(&self.directory) {
+                Ok(meta) if meta.file_type().is_symlink() => return Err(StartError("StorageError".into())),
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StartError::from(err)),
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(&self.directory)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let (file, info) = open_dir_nofollow_owned(&self.directory)?;
+                if info.mode() & 0o077 != 0 {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let link = std::fs::symlink_metadata(&self.directory)?;
+                if link.file_type().is_symlink() || !link.file_type().is_dir() {
+                    return Err(StartError("StorageError".into()));
+                }
+            }
         }
-        let info = std::fs::metadata(&self.directory)?;
-        if info.uid() != unsafe { libc::getuid() } {
-            return Err(StartError("StorageError".into()));
-        }
-        if info.mode() & 0o077 != 0 {
-            std::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o700))?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut entry = self.path.as_os_str().to_os_string();
+            entry.push(suffix);
+            if std::fs::symlink_metadata(&entry).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(StartError("StorageError".into()));
+            }
         }
         Ok(())
     }
@@ -496,7 +619,7 @@ impl LocalTarget {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
         }
-        *self.last_error.lock().expect("projection error") = "corrupt_projection_rebuilt".into();
+        *lock_unpoisoned(&self.last_error) = "corrupt_projection_rebuilt".into();
         eprintln!("[turn-search] discarded corrupt disposable projection at {}", self.path.display());
     }
 
@@ -578,7 +701,7 @@ impl LocalTarget {
         match outcome {
             Ok(skipped) => {
                 self.source_skipped.store(skipped, Ordering::SeqCst);
-                *self.writer.lock().expect("projection writer") = Some(writer);
+                *lock_unpoisoned(&self.writer) = Some(writer);
                 self.writer_open.store(true, Ordering::SeqCst);
                 self.set_state("warming");
                 Ok(())
@@ -599,7 +722,7 @@ impl LocalTarget {
     }
 
     fn write(&self, callback: impl FnOnce(&Session<'_>) -> OpResult<()>) -> OpResult<()> {
-        let guard = self.writer.lock().expect("projection writer");
+        let guard = lock_unpoisoned(&self.writer);
         let Some(writer) = guard.as_ref().filter(|_| self.state() != "closed") else {
             return Err(unavailable());
         };
@@ -681,7 +804,7 @@ impl LocalTarget {
     }
 
     pub fn backfill_state(&self) -> OpResult<(String, bool)> {
-        let guard = self.writer.lock().expect("projection writer");
+        let guard = lock_unpoisoned(&self.writer);
         let Some(writer) = guard.as_ref() else { return Ok((String::new(), false)) };
         let session = Session::new(writer, "", None, true);
         let cursor = session
@@ -736,7 +859,7 @@ impl LocalTarget {
             "backfill_cursor": cursor,
             "writes": self.writes.load(Ordering::SeqCst),
             "source_skipped": self.source_skipped.load(Ordering::SeqCst),
-            "last_error": self.last_error.lock().expect("projection error").clone(),
+            "last_error": lock_unpoisoned(&self.last_error).clone(),
             "read_connections": self.readers.snapshot(),
         });
         Ok(status.as_object().cloned().unwrap_or_default())
@@ -746,6 +869,108 @@ impl LocalTarget {
         self.set_state("closed");
         self.readers.close();
         self.writer_open.store(false, Ordering::SeqCst);
-        self.writer.lock().expect("projection writer").take();
+        lock_unpoisoned(&self.writer).take();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod security_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn refuses_unsafe_temp_parent_and_uncanonicalized_symlink_leaf() {
+        const MARKER: &str = "TOFU_SEARCH_TARGET_SECURITY_CASE";
+        let uid = crate::platform::current_user_tag();
+        if std::env::var_os(MARKER).is_some() {
+            let root = PathBuf::from(std::env::var("TOFU_SEARCH_TEST_ROOT").unwrap());
+            let data = root.join("data");
+            let canonical = std::fs::canonicalize(&data).unwrap();
+            let digest = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
+            let parent = root.join(format!("tofu-projections-{uid}"));
+            let leaf_link = parent.join(&digest[..16]);
+            let cfg = crate::backend::Config::from_environment(data).unwrap();
+            assert_eq!(
+                cfg.turn_search_projection_dir, leaf_link,
+                "fallback projection dir must not be canonicalized before prepare_directory"
+            );
+            let target = LocalTarget::new(cfg.turn_search_projection_dir, 1);
+            assert!(target.start().is_err(), "symlinked projection leaf must fail closed");
+            assert!(!root.join("outside").join(LOCAL_DATABASE_NAME).exists());
+            return;
+        }
+
+        // 1. Symlinked parent `tofu-projections-{uid}` is rejected without creating leaf in target.
+        let r1 = tempfile::tempdir().unwrap();
+        let real_parent = r1.path().join("real");
+        std::fs::create_dir(&real_parent).unwrap();
+        std::fs::set_permissions(&real_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let parent_link = r1.path().join(format!("tofu-projections-{uid}"));
+        symlink(&real_parent, &parent_link).unwrap();
+        assert!(LocalTarget::new(parent_link.join("0123456789abcdef"), 1).start().is_err());
+        assert!(!real_parent.join("0123456789abcdef").exists());
+
+        // 2. Group/world-readable `0o755` parent `tofu-projections-{uid}` is rejected and not chmodded.
+        let r2 = tempfile::tempdir().unwrap();
+        let wide_parent = r2.path().join(format!("tofu-projections-{uid}"));
+        std::fs::create_dir(&wide_parent).unwrap();
+        std::fs::set_permissions(&wide_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(LocalTarget::new(wide_parent.join("0123456789abcdef"), 1).start().is_err());
+        assert_eq!(std::fs::symlink_metadata(&wide_parent).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(!wide_parent.join("0123456789abcdef").exists());
+
+        // 3. `Config::from_environment` preserves symlinked leaf so `prepare_directory` rejects it.
+        let r3 = tempfile::tempdir().unwrap();
+        let data = r3.path().join("data");
+        let outside = r3.path().join("outside");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let canonical = std::fs::canonicalize(&data).unwrap();
+        let digest = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
+        let parent = r3.path().join(format!("tofu-projections-{uid}"));
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&outside, parent.join(&digest[..16])).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "search::target::security_tests::refuses_unsafe_temp_parent_and_uncanonicalized_symlink_leaf",
+                "--nocapture",
+            ])
+            .env(MARKER, "1")
+            .env("TOFU_SEARCH_TEST_ROOT", r3.path())
+            .env("TMPDIR", r3.path())
+            .env_remove("TOFU_TURN_SEARCH_PROJECTION_DIR")
+            .env_remove("TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // 4. Missing `tofu-projections-{uid}` parent and leaf are both created 0o700.
+        let r4 = tempfile::tempdir().unwrap();
+        let fresh_parent = r4.path().join(format!("tofu-projections-{uid}"));
+        let fresh_leaf = fresh_parent.join("0123456789abcdef");
+        LocalTarget::new(fresh_leaf.clone(), 1).prepare_directory().map_err(|err| err.0).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&fresh_parent).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::symlink_metadata(&fresh_leaf).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // 5. Non-`/tmp` configured dir with 0o755 parent retains its existing contract.
+        let r5 = tempfile::tempdir().unwrap();
+        let custom_parent = r5.path().join("custom");
+        std::fs::create_dir(&custom_parent).unwrap();
+        std::fs::set_permissions(&custom_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let custom_leaf = custom_parent.join("projections");
+        std::fs::create_dir(&custom_leaf).unwrap();
+        std::fs::set_permissions(&custom_leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        LocalTarget::new(custom_leaf.clone(), 1).prepare_directory().map_err(|err| err.0).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&custom_leaf).unwrap().permissions().mode() & 0o777, 0o700);
     }
 }

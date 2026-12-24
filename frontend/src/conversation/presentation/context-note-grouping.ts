@@ -4,7 +4,7 @@
  */
 import { SYSTEM_NOTE_DISPLAY_POLICY } from '../ui/system-note-presentation.generated';
 
-import { injectionReceiptDisplaysFullPayload } from './tool-injection-presentation';
+import { injectionReceiptDisplaysFullPayload } from './tool-injection-receipt-policy';
 
 function noteRecord(value: unknown): Readonly<Record<string, unknown>> {
   return value && typeof value === 'object' && !Array.isArray(value)

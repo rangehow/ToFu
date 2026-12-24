@@ -1,41 +1,47 @@
-
-/* ── Per-command interrupt button (pt_232244fb) ──
- * Sits in the running header next to the timer chip. Amber outline (a
- * deliberate, reversible stop), never the red of an error frame. */
+/* ── Per-command interrupt & handoff controls ── */
 .ptool-cmd-interrupt {
   flex-shrink: 0;
-  font-size: 10.5px;
-  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  height: var(--space-5);
+  font-family: var(--font-ui);
+  font-size: var(--conversation-font-size-caption);
+  font-weight: var(--weight-medium);
   line-height: 1;
-  padding: 3px var(--space-2);
-  border-radius: 4px;
-  border: 1px solid rgba(251,191,36,0.45);
-  background: rgba(251,191,36,0.08);
-  color: #fbbf24;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--control-edge-inset) solid var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning-text);
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  white-space: nowrap;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
 }
 .ptool-cmd-interrupt:hover:not(:disabled) {
-  background: rgba(251,191,36,0.18);
-  border-color: rgba(251,191,36,0.7);
+  background: color-mix(in srgb, var(--warning-text) 16%, transparent);
+  border-color: var(--warning-text);
 }
 .ptool-cmd-interrupt:disabled {
   opacity: 0.55;
   cursor: default;
 }
-/* Per-command continuation action, distinct from the amber stop action. */
 .ptool-cmd-handoff {
   flex-shrink: 0;
-  font-size: 10.5px;
-  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  height: var(--space-5);
+  font-family: var(--font-ui);
+  font-size: var(--conversation-font-size-caption);
+  font-weight: var(--weight-medium);
   line-height: 1;
-  padding: 3px var(--space-2);
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--bg-tertiary);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-control);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  white-space: nowrap;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 .ptool-cmd-handoff:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -46,133 +52,133 @@
   opacity: 0.55;
   cursor: default;
 }
-/* Terminal frame of an interrupted command: amber neutral stop (like
- * not-run), never the red of an error — the task CONTINUED. */
 .ptool-cmd-interrupted .ptool-cmd-status {
-  color: #fbbf24;
-  background: rgba(251,191,36,0.1);
+  color: var(--warning-text);
+  background: var(--warning-bg);
 }
 
 /* ── Interactive stdin: waiting for user input ── */
-.ptool-cmd-stdin .ptool-cmd-header {
-  color: #38bdf8;
+.ptool-cmd-stdin .ptool-cmd-header,
+.ptool-cmd-stdin .ptool-cmd-icon,
+.ptool-cmd-stdin .ptool-cmd-label {
+  color: var(--info-text);
 }
-.ptool-cmd-stdin .ptool-cmd-icon { color: #38bdf8; }
-.ptool-cmd-stdin .ptool-cmd-label { color: #38bdf8; }
 .stdin-pulse {
   display: inline-block;
-  width: 8px; height: 8px;
-  border-radius: 50%;
-  background: #38bdf8;
-  margin-left: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--info-text);
+  margin-left: var(--space-2);
   animation: stdinPulse 1.2s ease-in-out infinite;
 }
 @keyframes stdinPulse {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(56,189,248,0.5); }
-  50% { opacity: 0.5; box-shadow: 0 0 6px 3px rgba(56,189,248,0.3); }
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
 }
 .stdin-prompt-output {
-  margin: 0;
-  padding: 6px var(--space-3);
-  background: rgba(0,0,0,0.15);
+  margin: var(--space-0);
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-code);
   border: none;
   white-space: pre-wrap;
   word-break: break-all;
-  color: #94a3b8;
+  color: var(--text-secondary);
   font-size: var(--font-size-sm);
   max-height: 100px;
   overflow-y: auto;
-  border-top: 1px solid rgba(255,255,255,0.04);
+  border-top: 1px solid var(--border-light);
 }
 .stdin-prompt-output code {
-  color: #94a3b8;
-  font-family: var(--font-mono, 'Fira Code', monospace);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
   font-size: var(--font-size-sm);
 }
 .stdin-input-area {
   padding: var(--space-2) var(--space-3);
-  border-top: 1px solid rgba(255,255,255,0.06);
-  background: rgba(0,0,0,0.1);
-  border-radius: 0 0 8px 8px;
+  border-top: 1px solid var(--border-light);
+  background: var(--surface-panel);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
 }
 .stdin-input-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
 }
 .stdin-caret {
-  color: #38bdf8;
-  font-weight: 700;
+  color: var(--info-text);
+  font-weight: var(--weight-bold);
   font-size: var(--font-size-xl);
-  font-family: var(--font-mono, 'Fira Code', monospace);
+  font-family: var(--font-mono);
   user-select: none;
   flex-shrink: 0;
 }
 .stdin-input {
   flex: 1;
-  background: rgba(0,0,0,0.25);
-  border: 1px solid rgba(56,189,248,0.25);
-  border-radius: 5px;
-  padding: 6px 10px;
-  color: #e2e8f0;
-  font-family: var(--font-mono, 'Fira Code', monospace);
+  background: var(--surface-control);
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-xs);
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
   font-size: var(--font-size-md);
   outline: none;
-  transition: border-color 0.2s;
+  transition: border-color 0.2s, box-shadow 0.2s;
 }
 .stdin-input:focus {
-  border-color: rgba(56,189,248,0.6);
-  box-shadow: 0 0 0 2px rgba(56,189,248,0.15);
+  border-color: var(--info-text);
+  box-shadow: var(--focus-ring);
 }
 .stdin-input::placeholder {
-  color: rgba(148,163,184,0.5);
+  color: var(--text-tertiary);
 }
 .stdin-submit-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 32px; height: 32px;
+  width: 32px;
+  height: 32px;
   border: none;
-  border-radius: 5px;
-  background: rgba(56,189,248,0.15);
-  color: #38bdf8;
+  border-radius: var(--radius-xs);
+  background: var(--info-bg);
+  color: var(--info-text);
   cursor: pointer;
   transition: background 0.15s;
   flex-shrink: 0;
 }
 .stdin-submit-btn:hover {
-  background: rgba(56,189,248,0.3);
+  background: color-mix(in srgb, var(--info-text) 20%, transparent);
 }
 .stdin-eof-btn {
-  padding: var(--space-1) 10px;
-  border: 1px solid rgba(148,163,184,0.25);
-  border-radius: 5px;
-  background: rgba(148,163,184,0.08);
-  color: #94a3b8;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-control);
+  color: var(--text-secondary);
   font-size: var(--font-size-xs);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
   cursor: pointer;
-  transition: all 0.15s;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
   flex-shrink: 0;
-  font-family: var(--font-mono, 'Fira Code', monospace);
+  font-family: var(--font-mono);
 }
 .stdin-eof-btn:hover {
-  background: rgba(248,113,113,0.15);
-  border-color: rgba(248,113,113,0.35);
-  color: #f87171;
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
 }
 .ptool-cmd-desc {
   display: flex;
   align-items: baseline;
-  gap: 7px;
-  padding: 7px var(--space-3) 5px;
-  font-size: 11.5px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3) var(--space-1);
+  font-size: var(--font-size-xs);
   line-height: 1.5;
   color: var(--text-secondary);
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
+  font-family: var(--font-mono);
 }
 .ptool-cmd-desc::before {
   content: "";

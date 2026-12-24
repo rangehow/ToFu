@@ -1,5 +1,4 @@
-import { featureRegistry } from '../../feature-registry';
-import type { I18nKey } from '../../i18n';
+import { featureGlobals, translateFeatureOr as translate } from '../feature-context';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
 
 interface SitePackOperation {
@@ -46,18 +45,13 @@ let viewScope: LifecycleScope | null = null;
 let renderGeneration = 0;
 
 function globals(): SitePacksWindow {
-  return featureRegistry as unknown as SitePacksWindow;
+  return featureGlobals<SitePacksWindow>();
 }
 
 function sitePacksApi(): SitePacksApi {
   const api = globals().Api?.sitePacks;
   if (!api) throw new Error('Site-packs API is not ready');
   return api;
-}
-
-function translate(key: I18nKey, fallback: string): string {
-  const translated = globals().t?.(key);
-  return translated || fallback;
 }
 
 function makeElement<K extends keyof HTMLElementTagNameMap>(
@@ -106,11 +100,22 @@ function appendPackRow(
 
   const main = makeElement('div', 'site-pack-main');
   const layer = String(row.layer ?? 'core');
-  const title = `${String(row.name ?? packId)} · ${packId}`;
-  main.append(
+  const displayName = String(row.name ?? packId);
+  const head = makeElement('div', 'site-pack-head');
+  head.append(
     makeElement('span', `site-pack-layer ${layer}`, layerLabel(layer)),
-    makeElement('span', 'site-pack-name', title),
+    makeElement('span', 'site-pack-name', displayName),
   );
+  if (packId && packId !== displayName) {
+    head.append(makeElement('code', 'site-pack-id', packId));
+  }
+  const domains = Array.isArray(row.domains)
+    ? row.domains.map((domain) => String(domain ?? '').trim()).filter(Boolean)
+    : [];
+  if (domains.length > 0) {
+    head.append(makeElement('span', 'site-pack-domains', domains.join(', ')));
+  }
+  main.append(head);
   const operations = Array.isArray(row.operations) ? row.operations : [];
   const summary = operations
     .map((op) => `${String(op.name ?? '')}${op.access === 'write' ? ' ✎' : ''}`)
@@ -120,16 +125,17 @@ function appendPackRow(
     main.append(makeElement('span', 'site-pack-ops', summary));
   }
 
-  const actions = makeElement('div', 'site-pack-actions');
+  rowElement.append(main);
   if (row.writable) {
+    const actions = makeElement('div', 'site-pack-actions');
     const remove = makeElement(
       'button', 'site-pack-btn danger',
       translate('settings.sitePackRemove', '移除'));
     remove.type = 'button';
     scope.listen(remove, 'click', () => sitePackRemove(packId));
     actions.append(remove);
+    rowElement.append(actions);
   }
-  rowElement.append(main, actions);
   box.append(rowElement);
 }
 
@@ -228,8 +234,11 @@ export async function sitePackInstall(): Promise<void> {
       return;
     }
     input.value = '';
-    setMessage(translate('settings.sitePackInstalled', '已安装，热生效。'), 'ok');
+    const genBefore = renderGeneration;
     await renderSitePacks();
+    if (renderGeneration <= genBefore + 1) {
+      setMessage(translate('settings.sitePackInstalled', '已安装，热生效。'), 'ok');
+    }
   } catch (error: unknown) {
     if (currentInput() !== input) return;
     console.warn('[SitePacks] install failed', error);
@@ -248,7 +257,12 @@ export async function sitePackRemove(packId: string): Promise<void> {
     await renderSitePacks();
   } catch (error: unknown) {
     console.warn('[SitePacks] remove failed', error);
-    setMessage(translate('settings.sitePackInstallFail', '安装失败'), 'err');
+    setMessage(
+      error instanceof Error && error.message
+        ? error.message
+        : translate('settings.sitePackRemoveFail', '移除失败'),
+      'err',
+    );
   }
 }
 

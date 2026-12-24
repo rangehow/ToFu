@@ -1,12 +1,64 @@
 # Environment providers
 
-`packages/tofu-environments/` is an optional, independently installed SDK and
-MCP service and native compatibility adapters for image/workspace provisioning
-and remote batch compute. Its public
-contract is `tofu_environments/spec.schema.json`; provider implementations conform
-to `tofu_environments.contracts.Provider`. Neither schema nor workflow assumes a
-company, cloud, registry or login system. The core agent wheel has no dependency
-on this package. Installing it does not start Docker, authenticate or allocate.
+The retired `tofu-environments` crate defined the optional Rust SDK for image and workspace
+provisioning and batch compute. The provider-neutral API v1 JSON schemas live
+under `tofu_environments/`. The package starts no provider, authentication or
+allocation at initialization.
+
+## Native embedding
+
+An embedding constructs an authenticated `repository::Actor` and supplies an
+actor-aware `service::EnvironmentProviders` implementation. The SDK exposes
+`catalog`, `plan`, `apply` and `status` from `service::EnvironmentService`.
+A plan binds stable provider evidence, actor scope and canonical project root.
+Apply checks the displayed plan and its digest, consumes the embedding's exact
+authorization, revalidates provider admission and records the write claim before
+calling the provider. Status reads or reconciles the claimed operation and checks
+that any returned resource identity matches the owned record.
+
+Use `StorageRepository` with the configured authenticated semantic storage
+client. It registers the existing `tofu.environments` version 1 manifest and
+preserves the original scope and operation keys. Each CAS has a fresh command ID
+so receipt replay cannot make two independent claims succeed. Storage refuses
+an exact checkpoint whose contents require credential redaction, preserving the
+plan and admission seals. `MemoryRepository` covers transient embeddings.
+
+The Linux `tofu-job-runner SPEC.json [--workdir DIRECTORY]` executes a job
+specification file through the shared process supervisor. Run
+`make test-environment-runner` for the native SDK, both storage authorities and
+process supervision receipts. An owned `jobs::JobProviders` resolver supplies
+`JobService` with provider admission, submission, status, reconciliation,
+cancellation and output streams. Submission and cancellation use exact
+approval and a CAS claim. A renewed admission check immediately precedes
+submission. Read-only reconciliation preserves pending cancellation intent
+and only explicit cancellation progress can obtain a provider write claim.
+Linux collection requires a proven zero exit and seals all declared files
+under the approved aggregate byte limit before publishing the complete
+directory into the actor's project.
+
+Native deployments can embed `mcp::serve_stdio` with an explicit
+`mcp::McpBinding`. Tool schemas and plan validation are shared with the SDK.
+The connection exposes the configured environment and compute tool families.
+Writes require the binding's exact-argument approval callback. Connection
+shutdown drains any provider calls already in progress before cleanup.
+
+The standalone Linux `tofu-environments-mcp BINDING.json` executable binds
+Docker to an authenticated manager connection and explicit project. The
+operator approval command invokes the same tool dispatcher, with one approval
+for the supplied plan hash. The stdio transport uses the durable repository
+for planning and inspection. Its external writes still require an embedding
+with a gateway approval callback. See the [native Docker deployment](../packages/tofu-environments/README.md#native-docker-deployment).
+
+The Linux reference `docker::DockerProvider` drives the configured local
+daemon through the shared process worker. It creates the Dockerfile beside
+the verified context so the generated recipe does not change the approved
+context bytes. Reconciliation reads the resource's existing owner and
+operation labels after a lost response. A service workspace reaches ready
+after the deployment's network port verifies the published loopback endpoint.
+
+The following historical deployment and compute
+sections preserve the behavior contract for adapters still in the migration
+ledger. The Python and pip commands are retired.
 
 ## Design decision
 
@@ -37,7 +89,7 @@ tofu-environments-mcp --factory deployment.environments:binding
 ```
 
 First-party requirement ranges must admit the in-repo version of each
-first-party dependency (`tests/meta/test_first_party_requirements.py`); the
+first-party dependency (the owning crate's test suite); the
 internal provider's floors (`tofu-environments>=0.2`, `tofu-mtsso-auth>=0.3`)
 also keep an older installed release from satisfying it. Install a provider
 together with the in-repo packages it needs, for example the Hope provider:
@@ -57,10 +109,10 @@ installed on 2026-10-11, beside a tofu-environments 0.1.0 copy without
 `capacity` or `configured_compute_providers`.
 
 **Decision:** installation stays the opt-in; the checkout that boots Tofu
-supplies the code. `lib/runtime/checkout_distributions.py` declares the
+supplies the code. `packages/tofu-server/` declares the
 first-party distributions that import application modules
 (`CHECKOUT_DISTRIBUTIONS`: tofu-environments, tofu-meituan-environments). For
-each one installed in the interpreter, `server.py` puts its member directory
+each one installed in the interpreter, `tofu-server` puts its member directory
 ahead of the installed copy on `sys.path` and describes it with the name,
 version and entry points of the tracked `pyproject.toml`. The directory joins
 the pinned application import roots and the execution plan hashes the same
@@ -90,7 +142,7 @@ project, repository and provider resolvers come from the deployment's identity,
 storage and credential owners, never model arguments or an ambient login.
 The binding uses the existing `EnvironmentService` and `JobService`; it adds no
 journal, submission loop, provider or default resource allocation. A configured
-service contributes only its tool family. Shared schemas live in `schemas.py`.
+service contributes only its tool family. Shared schemas live in `schemas`.
 The `authorize(actor, tool_name, exact_arguments)` policy must consume a one-use
 approved grant for that exact preview; absent policy refuses every external
 write. MCP connection or a valid schema is never authorization. Server shutdown
@@ -144,8 +196,10 @@ its hash against durable state. It consumes a one-use gateway approval receipt
 bound to tool name, call ID and exact arguments. Manual approval displays generic
 argument risk fields; existing Auto mode policy can authorize writes. The SDK's
 `authorize` callback is the equivalent boundary for trusted embeddings, and must
-be implemented by the caller's policy rather than unconditionally accepting
-untrusted requests.
+be implemented by the caller's policy. The Rust MCP adapter forwards the
+actual typed protocol request ID with the authenticated actor and validated
+arguments. Embeddings use `invoke_for_call` for provider writes. A binding without
+a call identity cannot consume an approval.
 
 Before each external write, a CAS claim persists its intent and deadline. A lost
 response or checkpoint never triggers automatic replay. Status waits for live
@@ -182,7 +236,7 @@ my_platform = "my_package:provider_factory"
 
 `provider_factory(actor, context)` returns an API-v1 provider. The host resolves it
 only when requested. Use the reference implementation and lifecycle fault tests
-in `packages/tofu-environments/tests/` as executable examples. Implement catalog,
+in `packages/tofu-runtime-ops/` as executable examples. Implement catalog,
 stable admission evidence, image create/build/status, workspace create/activate/
 status and read-only reconciliation. Build receives the sealed `admission` evidence.
 Do not include volatile queue availability in it; recheck availability before
@@ -223,9 +277,8 @@ repositories reject new operations when their configured capacity is exhausted.
 
 Focused validation:
 
-```sh
-PYTHONPATH=packages/tofu-environments:. python -m pytest packages/tofu-environments/tests
-```
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 
 These tests include real host storage restart/CAS, exact approval receipts,
 concurrent claims, checkpoint failures, process timeout and changed-context rejection.
@@ -280,13 +333,13 @@ Hope run ID type, and rejects unconfigured ports. Host composition and live
 acceptance remain outstanding; installing the package alone cannot allocate.
 The SDK contains no Hope hosts, login mechanism or platform credentials.
 
-The public POSIX `job_runner` entrypoint executes real argv under a wall deadline
-and reclaims its process group, including descendants that retain output pipes.
-Captured stdout/stderr and declared result reads share the approved result-byte
-bound. File hashes and the real exit code are emitted as a machine-readable
-receipt. This does not enforce scheduler resources or temporary disk use, and
-is not an untrusted-code sandbox; platform preparation must enforce allocation
-and bind source/operation identity before declaring admission.
+The Linux `tofu-job-runner` entry point executes validated argv through the
+shared Rust process supervisor. Its deadline covers the process tree,
+including descendants holding output pipes, and the final declared output
+reads. Captured stdout, stderr and output files draw from one approved byte
+allowance. The runner opens output files relative to the pinned working
+directory and emits the exit code and SHA-256 receipts. Platform preparation
+owns source and operation admission, resource allocation and sandboxing.
 
 Cancellation has its own durable CAS claim. Unknown stop outcomes remain
 `cancel_uncertain`; queued/running status cannot erase that claim and permit
@@ -342,13 +395,12 @@ making local control depend on provider availability.
 its owned project or staging directory, change after hashing, or exhaust storage
 through unbounded expansion.
 
-**Decision:** `tofu_environments.job_sources.extract_job_source` accepts an owned
-local ZIP plus pinned SHA-256 and caller-provided byte/entry limits. It reads a
-private unlinked snapshot and extracts regular files into the caller's empty
-private staging directory. The caller retains ownership of staging cleanup;
-this helper adds no persistent cache, daemon or repository authority. Capacity
-bounds come from the existing host context probe. Snapshot plus expanded inputs
-need transient disk capacity; the caller must reserve it before preparation.
+**Decision:** Rust `job_source::stage_job_source` accepts an owned local ZIP with
+a pinned SHA-256 and caller-approved byte and entry limits. It uses the shared
+Rust ZIP reader for stored and deflate entries, extracts from a private unlinked
+snapshot and opens regular files relative to the pinned staging directory.
+The caller owns a `StagedJobSource` handle with the validated path and file
+receipts. Dropping it removes the stage and failure removes a partial stage.
 
 **Alternatives considered:** direct `extractall` does not enforce this contract;
 reopening a hashed mutable archive leaves a race. A module-owned indefinite
@@ -484,8 +536,8 @@ have kept its cards with nothing able to consume its result.
   `compute_status` would stop jobs without approval.
 - Counting from `startTime` with a startup allowance: an invented constant.
 
-Verify with `bundles/meituan/environment-provider/tests/test_hope_attempts.py`,
-`test_hope_evidence.py` and `packages/tofu-environments/tests/test_jobs.py`.
+Verify with `bundles/meituan/environment-provider/tests/`,
+`test_hope_evidence` and packages/tofu-environments/packages/tofu-server/tests.
 
 ### Queues that force a per-worker GPU count
 
@@ -515,7 +567,7 @@ runtime times the attempts.
 
 ## Benchmark batch launcher
 
-`evaluations/platform_jobs/` packages the committed Harbor runner through the
+evaluations/platform_jobs/ (retired to git history) packages the committed Harbor runner through the
 public JobService contract. Its request schema pins dataset/task/engine/source
 identity and budgets; Git object proofs validate exported source without .git.
 The worker runs doctor before model dispatch and retains failed trial evidence.

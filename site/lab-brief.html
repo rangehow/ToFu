@@ -115,26 +115,36 @@
     @media print {
       body { background: #fff; padding: 0; }
       .no-print { display: none !important; }
-      .sheet { box-shadow: none; border: none; border-radius: 0; padding: 14mm 14mm; max-width: none; }
+      .sheet { box-shadow: none; border: none; border-radius: 0; padding: 0; max-width: none; }
       .sheet::before { left: 14mm; right: 14mm; }
     }
-    @media (max-width: 720px) {
+    @media screen and (max-width: 720px) {
       .sheet { padding: 22px 18px; }
       .kpi-row, .cols { grid-template-columns: 1fr; }
       .head { flex-direction: column; }
     }
+    .toolbar-group { flex-wrap: wrap; }
+    .kpi-row { grid-template-columns: 1fr 1.6fr; }
+    .kpi strong { font-size: 17px; }
+    .kpi:first-child strong { color: #246342; font: bold 28px/1.4 Georgia, serif; }
+    h2, .kicker { color: #885220; }
+    .sheet p { font-size: 14px; }
+    @page { size: A4; margin: 15mm; }
+    @media print { .sheet::before, dialog { display:none !important; } }
+    @media screen and (max-width: 720px) { .kpi-row { grid-template-columns: 1fr; } th, td { padding: 8px; } }
   </style>
+  <link rel="stylesheet" href="commerce.css">
 </head>
 <body>
   <div class="toolbar no-print">
     <div class="toolbar-group">
-      <a class="btn" href="./index.html">← <span class="en">Back to ToFu Studio</span><span class="zh">返回 ToFu Studio 首页</span></a>
+      <a class="btn" id="back" href="./index.html">← <span class="en">Back to ToFu Studio</span><span class="zh">返回 ToFu Studio 首页</span></a>
     </div>
     <div class="toolbar-group">
-      <button type="button" class="btn active" id="bEn">EN</button>
-      <button type="button" class="btn" id="bZh">中文</button>
-      <button type="button" class="btn active" id="bUsd">USD</button>
-      <button type="button" class="btn" id="bCny">CNY</button>
+      <button type="button" class="btn active" id="langEn">EN</button>
+      <button type="button" class="btn" id="langZh">中文</button>
+      <button type="button" class="btn active" id="curUsd">USD</button>
+      <button type="button" class="btn" id="curCny">CNY</button>
       <button type="button" class="btn btn-primary" onclick="window.print()">
         <span class="en">Print / Save PDF</span><span class="zh">打印 / 另存为 PDF</span>
       </button>
@@ -144,149 +154,47 @@
   <article class="sheet">
     <header class="head">
       <div>
-        <div class="kicker">TOFU STUDIO · RESEARCH LAB &amp; INSTITUTIONAL SPECIFICATION</div>
-        <h1>
-          <span class="en">Zero-Hallucination Academic Research &amp; AI Office Platform</span>
-          <span class="zh">高校课题组零幻觉科研交付与本地 AI 协同平台</span>
-        </h1>
-        <p class="subtitle">
-          <span class="en">One-page procurement brief for Principal Investigators, University Labs, and R&amp;D Departments deploying private, air-gap-ready AI research infrastructure.</span>
-          <span class="zh">面向高校导师（PI）、重点实验室与科研团队的一页式采购与科研经费报销说明书（支持校园内网与离线 GPU 集群部署）。</span>
-        </p>
+        <div class="kicker">TOFU STUDIO · RESEARCH LAB</div>
+        <h1><span class="zh">课题组试用与预算说明</span><span class="en">Lab pilot and budget brief</span></h1>
+        <p class="subtitle"><span class="zh">供负责人、技术与采购人员讨论。最终价格、发票及验收条件以双方确认为准。</span><span class="en">For discussion with the lab lead, IT and procurement. Confirm pricing, invoicing and acceptance before committing.</span></p>
       </div>
-      <div class="seal">
-        <strong>EDITION: RESEARCH LAB</strong>
-        <span class="usd">$2,900 / year · 25 seats</span>
-        <span class="cny">¥19,800 / 年 · 25 席</span><br />
-        <span>Ed25519 Offline License</span>
-      </div>
+      <div class="seal"><strong>RESEARCH LAB</strong><span class="zh">预算参考</span><span class="en">Estimate only</span></div>
     </header>
-
-    <section class="kpi-row">
-      <div class="kpi">
-        <span><span class="en">Annual Lab Cost</span><span class="zh">课题组年费</span></span>
-        <strong><span class="usd">$2,900 / yr</span><span class="cny">¥19,800 / 年</span></strong>
-      </div>
-      <div class="kpi">
-        <span><span class="en">Effective Per Seat</span><span class="zh">折合单人月均</span></span>
-        <strong><span class="usd">$9.67 / mo</span><span class="cny">¥66 / 月</span></strong>
-      </div>
-      <div class="kpi">
-        <span><span class="en">GPU / SSH Nodes</span><span class="zh">GPU / SSH 算力节点</span></span>
-        <strong><span class="en">Unlimited</span><span class="zh">不限数量</span></strong>
-      </div>
-      <div class="kpi">
-        <span><span class="en">Telemetry / Cloud Upload</span><span class="zh">云端外传与遥测</span></span>
-        <strong>0% (Air-Gap Ready)</strong>
-      </div>
-    </section>
-
-    <h2><span class="en">1. Core Research Capabilities &amp; Hard Quality Gates</span><span class="zh">一、核心科研交付能力与硬门禁保障</span></h2>
-    <div class="cols">
-      <div class="box">
-        <h3><span class="en">Zero-Hallucination Paper &amp; Citation Pipeline</span><span class="zh">顶会论文 11 阶段硬门禁写作与审稿系统</span></h3>
-        <ul>
-          <li><span class="en">Every citation resolved against real OpenAlex / Crossref PIDs (zero invented references).</span><span class="zh">每条引文强制 OpenAlex / Crossref 实名 DOI 校验，彻底消除假文献风险。</span></li>
-          <li><span class="en">Numeric provenance gate binds every table &amp; prose metric to experiment log artifacts.</span><span class="zh">数值溯源闸门将正文与表格数字绑定真实实验日志，杜绝 AI 编造消融指标。</span></li>
-          <li><span class="en">Official ACL / EMNLP / ICLR / NeurIPS / ICML LaTeX conformance + blind A/B PC review.</span><span class="zh">内置 CCF-A 官方年度 LaTeX 模板校验、纯矢量 TikZ/pgfplots 绘图与双盲模拟审稿。</span></li>
-        </ul>
-      </div>
-      <div class="box">
-        <h3><span class="en">Publication-Grade Deliverables &amp; Multi-GPU Fabric</span><span class="zh">全链路学术交付物与多机 GPU 算力织网</span></h3>
-        <ul>
-          <li><span class="en">Layout-preserving bilingual PDF translation with CJK/Latin typography &amp; math fidelity.</span><span class="zh">双栏保版式 PDF 全文精译，公式与图表不错位，大幅加速组会精读。</span></li>
-          <li><span class="en">Editable Morph PPTX conference decks, Paper Podcasts, and narrated explainer MP4s.</span><span class="zh">论文一键生成可编辑 Morph 顶会答辩 PPT、双人学术播客与配音解说视频。</span></li>
-          <li><span class="en">Resource Fabric links lab A100/H100 servers, student laptops, and existing BYOK subscriptions.</span><span class="zh">Resource Fabric 零信任串联实验室 GPU 集群与组员电脑，自带订阅/Key 零算力加价。</span></li>
-        </ul>
-      </div>
+    <div class="kpi-row">
+      <div class="kpi"><span><span class="zh">预估总额</span><span class="en">Estimated total</span></span><strong id="calcTotal"></strong></div>
+      <div class="kpi"><span id="calcDetail"></span><strong id="calcMeta"></strong></div>
     </div>
-
-    <h2><span class="en">2. Security, Sovereignty &amp; Licensing Architecture (Pure Rust)</span><span class="zh">二、数据主权、安全隔离与离线授权架构（纯 Rust）</span></h2>
+    <p><span class="zh">25 席基础年包</span><span class="en">Base annual license for up to 25 seats</span> <strong data-price="base"></strong> · <span class="zh">100 席院系年包</span><span class="en">100-seat department package</span> <strong data-price="dept"></strong></p>
+    <p><span class="zh">模型、算力与额外集成另计。2 年付减免 10%，3 年付减免 15%。</span><span class="en">Model usage, compute and custom integrations are separate. Two years save 10%, three years save 15%.</span></p>
+    <h2><span class="zh">01 · 试用范围与验收</span><span class="en">01 · Pilot and acceptance</span></h2>
+    <p><span class="zh">免费试用 14 天，25 席，到期不自动续费。用一份公开材料和一组可复现实验记录完成下列验收。</span><span class="en">Use a public paper and reproducible results for a free 14-day, 25-seat pilot. No automatic renewal.</span></p>
     <table>
-      <thead>
-        <tr>
-          <th><span class="en">Compliance Dimension</span><span class="zh">安全与合规维度</span></th>
-          <th><span class="en">ToFu Research Lab Architecture</span><span class="zh">ToFu 课题组版技术保障</span></th>
-          <th><span class="en">Status</span><span class="zh">合规状态</span></th>
-        </tr>
-      </thead>
+      <thead><tr><th><span class="zh">环节</span><span class="en">Task</span></th><th><span class="zh">验收依据</span><span class="en">Evidence to review</span></th></tr></thead>
       <tbody>
-        <tr>
-          <td><span class="en">Unpublished Manuscript Protection</span><span class="zh">未发表论文与实验数据保护</span></td>
-          <td><span class="en">100% self-hosted on university server / VPC; local TofuDB / PostgreSQL &amp; encrypted vaults.</span><span class="zh">100% 私有部署于高校机房或实验室服务器，数据与凭据绝不离开内网。</span></td>
-          <td class="ok">✓ On-Premise</td>
-        </tr>
-        <tr>
-          <td><span class="en">Offline &amp; Air-Gap Licensing</span><span class="zh">断网与内网授权验证</span></td>
-          <td><span class="en">Pure-Rust `tofu-licensing` verifies Ed25519 signatures offline with 7-day deadline grace.</span><span class="zh">纯 Rust `tofu-licensing` 本地离线校验 Ed25519 签名，含 7 天截稿宽限期。</span></td>
-          <td class="ok">✓ Zero Phone-Home</td>
-        </tr>
-        <tr>
-          <td><span class="en">Multi-User Tenant Isolation</span><span class="zh">多成员权限与工作区隔离</span></td>
-          <td><span class="en">Fail-closed `AuthContext` per researcher, per-owner ledger &amp; SHA-256 provenance receipts.</span><span class="zh">组员独立账号隔离，每次导出写入防篡改 SHA-256 学术溯源凭证。</span></td>
-          <td class="ok">✓ Audited</td>
-        </tr>
-        <tr>
-          <td><span class="en">Procurement &amp; Cost Predictability</span><span class="zh">采购透明度与经费可控性</span></td>
-          <td><span class="en">Fixed annual software license (BYOK: 0% token markup); formal quote/invoice &amp; 14-day pilot.</span><span class="zh">固定年费无隐性算力抽成，提供正式报价单、对公协议与 14 天课题组试用。</span></td>
-          <td class="ok">✓ Grant-Ready</td>
-        </tr>
+        <tr><td><span class="zh">文献阅读</span><span class="en">Reading</span></td><td><span class="zh">生成双语 PDF，抽查术语、图表、公式及原文对应位置。</span><span class="en">Compare terminology, figures and equations in the bilingual PDF to the original.</span></td></tr>
+        <tr><td><span class="zh">引文与数据</span><span class="en">References and data</span></td><td><span class="zh">核对引文出处和原始数字，记录未能核实的条目及人工修正量。</span><span class="en">Trace references and numbers to sources. Record unresolved claims and manual corrections.</span></td></tr>
+        <tr><td><span class="zh">组会汇报</span><span class="en">Presentation</span></td><td><span class="zh">导出可编辑 PPTX，检查图表、来源标记以及修改所需时间。</span><span class="en">Open the editable deck and check charts, source labels and the time required for revisions.</span></td></tr>
       </tbody>
     </table>
-
-    <h2><span class="en">3. 14-Day Lab Pilot &amp; Procurement Workflow</span><span class="zh">三、14 天课题组免费试用与采购流程</span></h2>
+    <h2><span class="zh">02 · 部署及数据边界</span><span class="en">02 · Deployment and data flows</span></h2>
     <div class="cols">
-      <div class="box">
-        <h3><span class="en">Deployment in 15 Minutes</span><span class="zh">15 分钟快速部署</span></h3>
-        <ul>
-          <li><span class="en">Step 1: Deploy on one lab Linux server (`curl -fsSL ... | bash`) or Docker Compose.</span><span class="zh">第一步：在实验室任意 Linux 服务器一键部署（支持内网镜像包）。</span></li>
-          <li><span class="en">Step 2: Paste the signed 14-day Pilot Ed25519 key in Settings → Edition &amp; License.</span><span class="zh">第二步：在「设置 → 版本与授权」粘贴 14 天试用 Ed25519 离线密钥。</span></li>
-          <li><span class="en">Step 3: Run one full paper audit + bilingual PDF + conference deck across your lab.</span><span class="zh">第三步：实测一篇在投稿件的引文/数值体检与答辩 PPT 产出，满意后转年度正式授权。</span></li>
-        </ul>
+      <div class="box"><h3><span class="zh">本地部署</span><span class="en">Installation</span></h3>
+        <p><span class="zh">确认操作系统、模型网关和存储位置。签名授权可离线核验，需使用信任发行公钥的版本。</span><span class="en">Confirm the OS, model gateway and storage location. Offline verification requires a build that trusts the issuer key.</span></p>
       </div>
-      <div class="box">
-        <h3><span class="en">Licensing Contact &amp; Order Reference</span><span class="zh">商务对接与对公发票</span></h3>
-        <ul>
-          <li><span class="en">Email: <strong>sales@tofu.studio</strong> · Subject: `Lab Pilot — [University / Lab Name]`</span><span class="zh">邮箱：<strong>sales@tofu.studio</strong>（邮件主题注明高校与课题组名称）</span></li>
-          <li><span class="en">Repository &amp; Open Core Source: <strong>github.com/rangehow/ToFu</strong> (MIT Core)</span><span class="zh">开源底座与架构文档：<strong>github.com/rangehow/ToFu</strong>（MIT Open Core）</span></li>
-          <li><span class="en">Multi-year grants: 10% off (2 years) · 15% off (3 years) · Custom Enterprise Overlay available.</span><span class="zh">跨年科研经费优惠：2 年付 9 折 · 3 年付 85 折 · 支持院系/企业私有插件定制。</span></li>
-        </ul>
+      <div class="box"><h3><span class="zh">网络访问</span><span class="en">Network access</span></h3>
+        <p><span class="zh">外部模型、引文检索及消息渠道可能传输内容。隔离环境须先检查允许的数据流与可用服务。</span><span class="en">External models, citation lookups and messaging may transmit data. Review approved connections and offline availability with IT.</span></p>
       </div>
     </div>
-
+    <h2><span class="zh">03 · 采购确认</span><span class="en">03 · Purchase review</span></h2>
+    <p><span class="zh">确认负责人、预期席位、交付日期与试用结论。请依本单位采购制度核对合同、开票和付款方式。</span><span class="en">Confirm the decision maker, seats, schedule and pilot outcome. Review contracts, invoicing and payment with your institution.</span></p>
     <footer class="foot">
-      <span><strong>ToFu Studio</strong> · Local-First AI Office &amp; Zero-Hallucination Deliverable Studio</span>
-      <span><span class="en">Valid for institutional budgeting · BYOK zero markup</span><span class="zh">适用于高校科研经费与实验室年度预算采购</span></span>
+      <span>ToFu Studio · <a data-contact></a></span>
+      <button class="btn btn-primary no-print" data-offer="pilot"><span class="zh">申请试用</span><span class="en">Request pilot</span></button>
+      <button class="btn no-print" data-offer="lab"><span class="zh">索取正式报价</span><span class="en">Request quote</span></button>
     </footer>
   </article>
-
-  <script>
-    (function () {
-      const root = document.documentElement;
-      const bEn = document.getElementById('bEn');
-      const bZh = document.getElementById('bZh');
-      const bUsd = document.getElementById('bUsd');
-      const bCny = document.getElementById('bCny');
-      function setLang(l) {
-        root.dataset.lang = l;
-        root.lang = l === 'zh' ? 'zh-CN' : 'en';
-        bEn.classList.toggle('active', l === 'en');
-        bZh.classList.toggle('active', l === 'zh');
-      }
-      function setCur(c) {
-        root.dataset.currency = c;
-        bUsd.classList.toggle('active', c === 'usd');
-        bCny.classList.toggle('active', c === 'cny');
-      }
-      bEn.onclick = () => { setLang('en'); setCur('usd'); };
-      bZh.onclick = () => { setLang('zh'); setCur('cny'); };
-      bUsd.onclick = () => setCur('usd');
-      bCny.onclick = () => setCur('cny');
-      if ((navigator.language || '').toLowerCase().startsWith('zh')) {
-        setLang('zh');
-        setCur('cny');
-      }
-    })();
-  </script>
+  <script src="offers.generated.js"></script>
+  <script src="checkout.js"></script>
+  <script src="commerce.js"></script>
 </body>
 </html>

@@ -15,6 +15,8 @@ export type BackendAvailabilityPhase = 'online' | 'suspect' | 'offline';
 
 export interface BackendPushReading {
   readonly connected?: boolean;
+  readonly everConnected?: boolean;
+  readonly downReason?: string | null;
   /** Timestamp of an actual inbound frame, never the reading's publication. */
   readonly lastInboundAt?: number;
 }
@@ -26,6 +28,7 @@ export interface BackendAvailabilityCopy {
   networkOfflineDescription(): string;
   offlineElapsed(duration: string): string;
   retryNow(): string;
+  reloadPage(): string;
   snooze(): string;
   restoredTitle(): string;
   restoredDescription(): string;
@@ -100,6 +103,7 @@ const COPY_KEYS = Object.freeze({
   networkOfflineDescription: 'conn.networkOfflineDesc',
   offlineElapsed: 'conn.backendOfflineElapsed',
   retryNow: 'conn.backendRetryNow',
+  reloadPage: 'conn.reloadPage',
   snooze: 'conn.backendSnooze',
   restoredTitle: 'conn.backendRestored',
   restoredDescription: 'conn.backendRestoredDesc',
@@ -112,6 +116,7 @@ const FALLBACK_COPY = Object.freeze({
   networkOfflineTitle: '本机网络已断开',
   networkOfflineDescription: '浏览器报告网络已断开。检查网络连接；恢复后页面会自动重连。',
   retryNow: '立即重试',
+  reloadPage: '刷新页面',
   snooze: '暂时隐藏',
   restoredTitle: '连接已恢复',
   restoredDescription: '正在重新连接并同步进行中的对话…',
@@ -159,6 +164,28 @@ export function createBackendAvailabilityMonitor(
   };
   let cleanups: Array<() => void> = [];
   const phaseListeners = new Set<(phase: BackendAvailabilityPhase) => void>();
+  type ConnectivityBannerHost = typeof import('./connectivity-banner-host');
+  let bannerSeq = 0;
+  let bannerMountPending = false;
+  let connectivityHostModule: ConnectivityBannerHost | null = null;
+  let connectivityHostPromise: Promise<ConnectivityBannerHost> | null = null;
+
+  const loadConnectivityHost = (): Promise<ConnectivityBannerHost> => {
+    if (connectivityHostModule) return Promise.resolve(connectivityHostModule);
+    if (!connectivityHostPromise) {
+      connectivityHostPromise = import('./connectivity-banner-host').then(
+        (host) => {
+          connectivityHostModule = host;
+          return host;
+        },
+        (error: unknown) => {
+          connectivityHostPromise = null;
+          throw error;
+        },
+      );
+    }
+    return connectivityHostPromise;
+  };
 
   const setPhase = (next: BackendAvailabilityPhase): void => {
     if (state.phase === next) return;
@@ -225,7 +252,10 @@ export function createBackendAvailabilityMonitor(
   };
 
   const hideBanner = (): void => {
+    bannerSeq += 1;
+    bannerMountPending = false;
     state.banner?.remove();
+    connectivityHostModule?.cleanupConnectivityHostIfEmpty(browserDocument);
     state.banner = null;
     state.elapsedElement = null;
   };
@@ -258,11 +288,8 @@ export function createBackendAvailabilityMonitor(
   ): HTMLButtonElement => {
     const button = browserDocument.createElement('button');
     button.type = 'button';
+    button.className = 'tofu-connectivity-banner__btn';
     button.textContent = label;
-    button.style.cssText =
-      'background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.35);' +
-      'color:#fff;padding:4px 12px;border-radius:4px;cursor:pointer;font-size:13px;' +
-      'white-space:nowrap;';
     button.addEventListener('click', onClick);
     return button;
   };
@@ -288,7 +315,7 @@ export function createBackendAvailabilityMonitor(
     : backendOfflineDescription()}`;
 
   const showBanner = (): void => {
-    if (state.banner?.isConnected) {
+    if (state.banner && (state.banner.isConnected || bannerMountPending)) {
       const title = state.banner.querySelector('strong');
       const description = state.banner.querySelector('.bom-desc');
       if (title) title.textContent = offlineTitle();
@@ -298,31 +325,40 @@ export function createBackendAvailabilityMonitor(
     browserDocument.getElementById(OFFLINE_BANNER_ID)?.remove();
     const banner = browserDocument.createElement('div');
     banner.id = OFFLINE_BANNER_ID;
+    banner.className = 'tofu-connectivity-banner tofu-connectivity-banner--error';
     banner.setAttribute('role', 'alert');
     banner.setAttribute('aria-live', 'assertive');
-    banner.style.cssText =
-      'position:fixed;top:0;left:0;right:0;z-index:10001;' +
-      'background:linear-gradient(90deg,#991b1b,#b91c1c);color:#fff;padding:10px 16px;' +
-      'font-size:14px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.4);' +
-      'display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;';
 
     const icon = browserDocument.createElement('span');
-    icon.style.display = 'inline-flex';
+    icon.className = 'tofu-connectivity-banner__icon';
     icon.innerHTML = ports.offlineIconHtml();
     const message = browserDocument.createElement('span');
+    message.className = 'tofu-connectivity-banner__text';
     const title = browserDocument.createElement('strong');
     title.textContent = offlineTitle();
     const elapsed = browserDocument.createElement('span');
     elapsed.className = 'bom-elapsed';
-    elapsed.style.opacity = '.9';
     const description = browserDocument.createElement('span');
     description.className = 'bom-desc';
-    description.style.opacity = '.92';
     description.textContent = offlineDescription();
     message.append(title, ' ', elapsed, description);
-    banner.append(
-      icon,
-      message,
+    const actions = browserDocument.createElement('span');
+    actions.className = 'tofu-connectivity-banner__actions';
+    actions.append(
+      createActionButton(
+        copyOrFallback(
+          ports.copy.reloadPage,
+          COPY_KEYS.reloadPage,
+          FALLBACK_COPY.reloadPage,
+        ),
+        () => {
+          try {
+            browserDocument.defaultView?.location.reload();
+          } catch (error: unknown) {
+            ports.log.warn('[BackendAvailability] page reload failed', error);
+          }
+        },
+      ),
       createActionButton(
         copyOrFallback(
           ports.copy.retryNow,
@@ -340,10 +376,33 @@ export function createBackendAvailabilityMonitor(
         snooze,
       ),
     );
-    browserDocument.body.prepend(banner);
+    banner.append(icon, message, actions);
+    const seq = ++bannerSeq;
     state.banner = banner;
     state.elapsedElement = elapsed;
     paintElapsed();
+    if (connectivityHostModule) {
+      bannerMountPending = false;
+      connectivityHostModule.mountConnectivityBanner(browserDocument, banner);
+      return;
+    }
+    bannerMountPending = true;
+    void loadConnectivityHost().then(
+      (host) => {
+        if (seq !== bannerSeq || state.banner !== banner) return;
+        bannerMountPending = false;
+        const existing = browserDocument.getElementById(OFFLINE_BANNER_ID);
+        if (existing && existing !== banner) existing.remove();
+        host.mountConnectivityBanner(browserDocument, banner);
+      },
+      (error: unknown) => {
+        if (seq !== bannerSeq || state.banner !== banner) return;
+        bannerMountPending = false;
+        state.banner = null;
+        state.elapsedElement = null;
+        ports.log.warn('[BackendAvailability] connectivity banner host load failed', error);
+      },
+    );
   };
 
   const prefixTitle = (): void => {
@@ -515,10 +574,19 @@ export function createBackendAvailabilityMonitor(
     state.probing = true;
     let alive = false;
     let verdictReason = reason;
+    let deadline: number | null = null;
     try {
-      const response = await ports.probeHealth(
-        BACKEND_AVAILABILITY_POLICY.probeTimeoutMs,
-      );
+      const deadlinePromise = new Promise<null>(resolve => {
+        deadline = ports.schedule.setTimeout(
+          () => resolve(null),
+          BACKEND_AVAILABILITY_POLICY.probeTimeoutMs,
+        );
+      });
+      const response = await Promise.race([
+        ports.probeHealth(BACKEND_AVAILABILITY_POLICY.probeTimeoutMs)
+          .catch(() => null),
+        deadlinePromise,
+      ]);
       const status = Number(response?.status) || 0;
       if (status === 401 || status === 403) {
         alive = true;
@@ -536,6 +604,10 @@ export function createBackendAvailabilityMonitor(
         error,
       );
     } finally {
+      if (deadline !== null) {
+        ports.schedule.clearTimeout(deadline);
+        deadline = null;
+      }
       if (generation === state.generation) state.probing = false;
     }
     if (!state.started || generation !== state.generation) return;
@@ -671,8 +743,21 @@ export function createBackendAvailabilityMonitor(
     cleanups = [];
     ownSubscription(() => ports.subscribePushReading((reading) => {
       if (!reading || !state.started || state.plannedInterruption) return;
-      if (reading.connected === false) markSuspect('push_drop');
-      else if (!acceptPushHeartbeat(reading) && state.phase !== 'online') {
+      if (reading.connected === false) {
+        // Distinguish "never opened / handshake rejected / policy refused" from
+        // an actual mid-session drop: repeated WS upgrade rejections (e.g. a
+        // reverse proxy rejecting WS) must never trigger push_drop / /api/health
+        // probe storms while HTTP requests remain healthy.
+        if (reading.downReason === 'connecting'
+            || reading.downReason === 'suspended'
+            || reading.downReason === 'refused'
+            || reading.downReason === 'handshake'
+            || reading.everConnected === false
+            || !ports.isVisible()) {
+          return;
+        }
+        markSuspect('push_drop');
+      } else if (!acceptPushHeartbeat(reading) && state.phase !== 'online') {
         void probe('push_reconnected');
       }
     }));
@@ -689,6 +774,9 @@ export function createBackendAvailabilityMonitor(
     });
     addListener(browserDocument, 'visibilitychange', () => {
       if (ports.isVisible() && state.phase !== 'online') void probe('visible');
+    });
+    addListener(ports.browserEvents, 'pageshow', () => {
+      if (state.phase !== 'online') void probe('pageshow');
     });
   };
 

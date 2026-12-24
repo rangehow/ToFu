@@ -208,7 +208,6 @@ pub fn asset_floor_findings(scene: &Value, html: &str, scene_dir: &str, mode: &s
     findings
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn scene_telemetry(
     scene: &Value,
     html: &str,
@@ -375,4 +374,79 @@ pub fn film_quality_summary(records: &[Value]) -> Value {
         "scenes_using_craft": records.iter().filter(|r| r.get("craft_reads").and_then(Value::as_array).is_some_and(|a| !a.is_empty())).count(),
         "craft_entries_read": craft_entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-media-quality-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn asset_floor_grading_regression_and_quality_summary_track_scene_richness() {
+        let dir = temp_dir("scene");
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).expect("assets");
+        std::fs::write(assets.join("hero.png"), b"png").expect("hero");
+
+        assert!(is_text_only_exempt(&json!({"visual": "sources"})).0);
+        assert!(is_text_only_exempt(&json!({"text_only_reason": "dramatic pause"})).0);
+        assert!(!is_text_only_exempt(&json!({"visual": "metric"})).0);
+
+        let bare_html = "<div><h1>Only text</h1></div>";
+        let svg_html = "<svg><path d=\"M0 0 L10 10\"/></svg>";
+        let img_html = "<img src=\"assets/hero.png\"/>";
+        let dir_s = dir.to_str().unwrap();
+
+        assert_eq!(scene_grade(bare_html, dir_s, "template"), "template");
+        assert_eq!(scene_grade(bare_html, dir_s, "authored"), "authored_bare");
+        assert_eq!(scene_grade(svg_html, dir_s, "authored"), "authored_rich");
+        assert_eq!(scene_grade(img_html, dir_s, "authored"), "authored_rich");
+        assert!(is_regression("authored_rich", "authored_bare"));
+        assert!(!is_regression("authored_bare", "authored_rich"));
+
+        // Scene requiring subject asset flags missing image even when inline SVG is present.
+        let briefed = json!({
+            "id": "s1",
+            "assets": [{"role": "subject", "prompt": "satellite dish"}],
+            "resolved_assets": [{"path": "assets/hero.png"}]
+        });
+        let findings = asset_floor_findings(&briefed, svg_html, dir_s, "authored");
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings[0].contains("inline SVG does NOT substitute"),
+            "{}",
+            findings[0]
+        );
+        assert!(
+            findings[1].contains("prepared storyboard assets are not used"),
+            "{}",
+            findings[1]
+        );
+        assert!(asset_floor_findings(&briefed, img_html, dir_s, "authored").is_empty());
+
+        let summary = film_quality_summary(&[
+            json!({"mode": "authored", "span": 0.72, "bottom_dead": 0.14, "graphics": 2, "font_faces": 1, "craft_reads": ["hook"]}),
+            json!({"mode": "template", "span": 0.50, "bottom_dead": 0.30, "graphics": 0, "font_faces": 0, "craft_reads": []}),
+        ]);
+        assert_eq!(summary["scenes"], json!(2));
+        assert_eq!(summary["authored"], json!(1));
+        assert_eq!(summary["scenes_without_graphics"], json!(1));
+        assert_eq!(summary["craft_entries_read"], json!(["hook"]));
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 }

@@ -70,7 +70,7 @@ const TOOL_RESULT_MANIFEST_MEDIA_TYPE: &str = "application/vnd.tofu.tool-result+
 /// still carries the real `resultId`; only the digest input drops it.
 ///
 /// MUST match ``_tool_result_content_digest`` in
-/// ``lib/storage_authority_sql/operations_pkg/_artifacts.py`` byte-for-byte so the
+/// ``packages/tofu-sql-authority/src`` byte-for-byte so the
 /// TofuDB authority and the SQLite sidecar mint the same CAS address for the
 /// same logical result. serde_json's map preserves sorted keys and the default
 /// serializer is compact, matching Python's
@@ -1056,14 +1056,13 @@ pub(crate) fn tool_prune(
             break;
         }
         for (index_key, raw) in &rows {
-            let expires = u64::from_be_bytes(
-                index_key
-                    .key_bytes()
-                    .get(..8)
-                    .ok_or_else(|| invalid_data("tool-result expiry index is malformed"))?
-                    .try_into()
-                    .unwrap(),
-            );
+            let expires_bytes: [u8; 8] = index_key
+                .key_bytes()
+                .get(..8)
+                .ok_or_else(|| invalid_data("tool-result expiry index is malformed"))?
+                .try_into()
+                .map_err(|_| invalid_data("tool-result expiry index is malformed"))?;
+            let expires = u64::from_be_bytes(expires_bytes);
             let digest_hex = std::str::from_utf8(raw)
                 .map_err(|_| invalid_data("tool-result expiry identity is malformed"))?;
             if expires > now_ms || expiry_key(transaction, expires, digest_hex)? != *index_key {
@@ -1082,7 +1081,10 @@ pub(crate) fn tool_prune(
         if rows.len() < maximum {
             break;
         }
-        let mut next_raw = rows.last().unwrap().0.key_bytes().to_vec();
+        let Some((last_key, _)) = rows.last() else {
+            break;
+        };
+        let mut next_raw = last_key.key_bytes().to_vec();
         next_raw.push(0);
         cursor = key(transaction, TOOL_RESULT_EXPIRY_INDEX_NAMESPACE, &next_raw)?;
     }

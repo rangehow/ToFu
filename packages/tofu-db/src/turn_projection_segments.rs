@@ -1,7 +1,7 @@
 //! Stable-segment normalization applied before client projection patches.
 //!
 //! Responsibility: mirror the application/Sidecar patch-target contract
-//! (`lib/turn_projection_segments.py::projection_with_stable_segments`) at the
+//! (`packages/tofu-core-utils/src/turn_projection.rs`) at the
 //! one boundary where the authority applies an authenticated producer patch:
 //! producers diff against the stable-segment read, so the locked storage
 //! document must cross the same normalization before the delta is applied —
@@ -27,34 +27,16 @@
 //! missing live tool blocks are reconstructed from their durable rounds under
 //! the revision lock, matching the producer and emitting the repair in replay.
 
+use crate::generated_system_note_vocabulary::{NOTE_ACTIONS, NOTE_KINDS};
 use serde_json::{Map, Value};
 use std::io;
-
-const SEGMENT_TYPES: [&str; 4] = ["text", "thinking", "tool_use", "system_note"];
-const RESUMABLE_STATUSES: [&str; 2] = ["interrupted", "truncated"];
-const SYNTHETIC_INBOX_MARKERS: [&str; 5] = [
-    "_inboxInject",
-    "_peerInject",
-    "_userSteerInject",
-    "_stallNudge",
-    "_programSynthetic",
-];
-use crate::generated_system_note_vocabulary::{NOTE_ACTIONS, NOTE_KINDS};
+use tofu_contracts::turn_segments::{
+    assemble_segments as assemble_contract_segments, json_truthy,
+    RESUMABLE_TURN_STATUSES as RESUMABLE_STATUSES, SEGMENT_TYPES, SYNTHETIC_INBOX_MARKERS,
+};
 
 fn integrity(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-/// Python truthiness for JSON values (False/None/0/""/[]/{} are falsy).
-fn json_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(value)) => *value,
-        Some(Value::Number(value)) => value.as_f64() != Some(0.0),
-        Some(Value::String(value)) => !value.is_empty(),
-        Some(Value::Array(value)) => !value.is_empty(),
-        Some(Value::Object(value)) => !value.is_empty(),
-    }
 }
 
 fn text_of(projection: &Map<String, Value>, field: &str) -> String {
@@ -323,8 +305,7 @@ fn fallback_block_id(segment: &Map<String, Value>, position: usize) -> String {
     if json_truthy(segment.get("terminal")) {
         return format!("{segment_type}:terminal");
     }
-    if segment.get("llmRound").and_then(Value::as_u64).is_some() {
-        let llm_round = segment.get("llmRound").and_then(Value::as_u64).unwrap();
+    if let Some(llm_round) = segment.get("llmRound").and_then(Value::as_u64) {
         let attempt_id = segment.get("attemptId").and_then(Value::as_str);
         let task_id = segment.get("taskId").and_then(Value::as_str);
         let scope = attempt_id.or(task_id).unwrap_or("");
@@ -384,10 +365,12 @@ pub(crate) fn normalize_file_changes(projection: &mut Map<String, Value>) {
         let sidecar = serde_json::json!({"count": count.max(files.len() as u64), "files": files});
         projection.insert("fileChanges".into(), sidecar);
     }
-    let sidecar = projection
+    let Some(sidecar) = projection
         .get_mut("fileChanges")
         .and_then(Value::as_object_mut)
-        .unwrap();
+    else {
+        return;
+    };
     if sidecar
         .get("blockId")
         .and_then(Value::as_str)
@@ -458,10 +441,76 @@ impl StableFields {
     }
 }
 
+/// Delegate round-segment assembly to `tofu_contracts::turn_segments` so
+/// `tofu-db`, `tofu-sql-authority`, and `tofu-tasks` share one single source
+/// of truth for batching and terminal-tail placement.
+fn assemble_segments(content: &str, thinking: &str, rounds: &[Value]) -> Vec<Map<String, Value>> {
+    assemble_contract_segments(content, thinking, rounds, false, |round, index| {
+        match crate::turn::visible_tool_segment(round, index) {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        }
+    })
+}
+
+fn merge_preserved_notes(segments: &mut Vec<Map<String, Value>>, notes: Vec<Map<String, Value>>) {
+    for note in notes {
+        let round = note.get("llmRound").and_then(Value::as_i64);
+        let scope = note
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .or_else(|| note.get("taskId").and_then(Value::as_str))
+            .unwrap_or("");
+        let position = segments
+            .iter()
+            .position(|segment| {
+                json_truthy(segment.get("terminal"))
+                    || (round
+                        .zip(segment.get("llmRound").and_then(Value::as_i64))
+                        .is_some_and(|(note_round, seg_round)| seg_round > note_round)
+                        && (scope.is_empty()
+                            || segment
+                                .get("attemptId")
+                                .and_then(Value::as_str)
+                                .or_else(|| segment.get("taskId").and_then(Value::as_str))
+                                == Some(scope)))
+            })
+            .unwrap_or(segments.len());
+        segments.insert(position, note);
+    }
+}
+
+fn has_non_note_segments(segments: &[Map<String, Value>]) -> bool {
+    segments
+        .iter()
+        .any(|segment| segment.get("type").and_then(Value::as_str) != Some("system_note"))
+}
+
 pub(crate) fn stable_fields(
     projection: &Map<String, Value>,
     actor: &str,
     status: &str,
+) -> io::Result<StableFields> {
+    stable_fields_inner(projection, actor, status, false)
+}
+
+/// Normalize an unattested whole-document replacement (the resident engine
+/// emits `content`/`thinking`/`toolRounds` without `segments`) using full
+/// segment assembly when `segments` is absent, empty, or missing tool rounds.
+pub(crate) fn normalize_unattested_projection_fields(
+    projection: &Map<String, Value>,
+    actor: &str,
+    status: &str,
+) -> StableFields {
+    stable_fields_inner(projection, actor, status, true)
+        .expect("full assembly normalization is infallible")
+}
+
+fn stable_fields_inner(
+    projection: &Map<String, Value>,
+    actor: &str,
+    status: &str,
+    allow_full_assembly: bool,
 ) -> io::Result<StableFields> {
     // normalize_file_changes reads and writes only these keys; it never removes one.
     let mut sidecar = Map::new();
@@ -473,94 +522,140 @@ pub(crate) fn stable_fields(
     normalize_file_changes(&mut sidecar);
     let file_changes = sidecar.remove("fileChanges");
     let raw_segments = projection.get("segments");
-    let Some(mut segments) = valid_segments(raw_segments) else {
-        return Err(integrity(
-            "stored turn projection segments require full assembly",
-        ));
-    };
-    // System-note identity dedup mirrors the producer boundary: keep the
-    // first occurrence of each declared blockId, with note defaults applied.
     let notes = preserved_notes(raw_segments);
-    if !notes.is_empty() {
-        let notes_by_id: std::collections::HashMap<&str, &Map<String, Value>> = notes
-            .iter()
-            .filter_map(|note| {
-                note.get("blockId")
-                    .and_then(Value::as_str)
-                    .map(|identity| (identity, note))
-            })
-            .collect();
-        let mut seen_notes = std::collections::HashSet::new();
-        let mut deduped = Vec::with_capacity(segments.len());
-        for mut item in segments {
-            if item.get("type").and_then(Value::as_str) == Some("system_note") {
-                let identity = item
-                    .get("blockId")
-                    .and_then(Value::as_str)
-                    .filter(|identity| !identity.is_empty());
-                if let Some(identity) = identity {
-                    if !seen_notes.insert(identity.to_owned()) {
-                        continue;
-                    }
-                    if let Some(note) = notes_by_id.get(identity) {
-                        item = (*note).clone();
-                    }
-                }
-            }
-            deduped.push(item);
-        }
-        segments = deduped;
-    }
     let content = text_of(projection, "content");
     let thinking = text_of(projection, "thinking");
-    if segments_missing_tool_round(&segments, projection.get("toolRounds")) {
-        if status != "running" {
-            return Err(integrity(
-                "stored turn projection is missing live tool segments",
-            ));
-        }
-        // The producer materializes the live prose prefix before absent tool
-        // blocks. Preserve existing order/identities and count repeated call
-        // IDs, which can recur across continued provider attempts.
-        synchronize_terminal_blocks(&mut segments, &content, &thinking, actor, status, false);
-        let mut covered = std::collections::HashMap::<String, usize>::new();
-        for segment in &segments {
-            if segment.get("type").and_then(Value::as_str) == Some("tool_use") {
-                if let Some(id) = segment.get("id").and_then(Value::as_str) {
-                    *covered.entry(id.trim().to_owned()).or_default() += 1;
-                }
+    let rounds = projection
+        .get("toolRounds")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut segments = match valid_segments(raw_segments) {
+        None => {
+            if !allow_full_assembly {
+                return Err(integrity(
+                    "stored turn projection segments require full assembly",
+                ));
             }
+            let mut assembled = assemble_segments(&content, &thinking, rounds);
+            merge_preserved_notes(&mut assembled, notes);
+            assembled
         }
-        let mut seen = std::collections::HashMap::<String, usize>::new();
-        if let Some(rounds) = projection.get("toolRounds").and_then(Value::as_array) {
-            for (position, round) in rounds.iter().enumerate() {
-                let Some(round) = round.as_object() else {
-                    continue;
-                };
-                if SYNTHETIC_INBOX_MARKERS
+        Some(mut segments) => {
+            // System-note identity dedup mirrors the producer boundary: keep the
+            // first occurrence of each declared blockId, with note defaults applied.
+            if !notes.is_empty() {
+                let notes_by_id: std::collections::HashMap<&str, &Map<String, Value>> = notes
                     .iter()
-                    .any(|field| json_truthy(round.get(*field)))
-                {
-                    continue;
+                    .filter_map(|note| {
+                        note.get("blockId")
+                            .and_then(Value::as_str)
+                            .map(|identity| (identity, note))
+                    })
+                    .collect();
+                let mut seen_notes = std::collections::HashSet::new();
+                let mut deduped = Vec::with_capacity(segments.len());
+                for mut item in segments {
+                    if item.get("type").and_then(Value::as_str) == Some("system_note") {
+                        let identity = item
+                            .get("blockId")
+                            .and_then(Value::as_str)
+                            .filter(|identity| !identity.is_empty());
+                        if let Some(identity) = identity {
+                            if !seen_notes.insert(identity.to_owned()) {
+                                continue;
+                            }
+                            if let Some(note) = notes_by_id.get(identity) {
+                                item = (*note).clone();
+                            }
+                        }
+                    }
+                    deduped.push(item);
                 }
-                let id = round
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if id.is_empty() {
-                    continue;
-                }
-                let occurrence = seen.entry(id.to_owned()).or_default();
-                *occurrence += 1;
-                if *occurrence > covered.get(id).copied().unwrap_or(0) {
-                    let block = crate::turn::visible_tool_segment(round, position);
-                    segments.push(block.as_object().unwrap().clone());
-                    *covered.entry(id.to_owned()).or_default() += 1;
+                segments = deduped;
+            }
+            if segments_missing_tool_round(&segments, projection.get("toolRounds")) {
+                if !has_non_note_segments(&segments) {
+                    // Mirror the SQL authority for both running and terminal
+                    // turns: when no prior prose/tool timeline exists yet,
+                    // assemble the full round timeline so settled tool rounds
+                    // and their pre-tool narration precede terminal
+                    // thinking/content, while an un-narrated trailing live
+                    // tool batch keeps its live narration prefix before the
+                    // tool block. Exception: a patch base's stored segment
+                    // list is the exact base a stable-attested producer patch
+                    // was indexed against, so assembling an empty list here
+                    // would renumber its paths (a `segments[0]` text set would
+                    // land on the synthesized tool block instead of the
+                    // producer's new text segment). Keep an empty stored list
+                    // verbatim for patch bases; seal/read synthesis still
+                    // materializes the missing tool blocks at settlement, and
+                    // unattested whole-document replacements still assemble.
+                    if allow_full_assembly || !segments.is_empty() {
+                        let mut assembled = assemble_segments(&content, &thinking, rounds);
+                        merge_preserved_notes(&mut assembled, notes);
+                        segments = assembled;
+                    }
+                } else {
+                    // Incremental repair (running or terminal): preserve
+                    // existing segments in order, materialize the live prose
+                    // prefix before newly uncovered tool blocks, and append
+                    // missing tool segments without rejecting the Turn.
+                    synchronize_terminal_blocks(
+                        &mut segments,
+                        &content,
+                        &thinking,
+                        actor,
+                        status,
+                        false,
+                    );
+                    let mut covered = std::collections::HashMap::<String, usize>::new();
+                    for segment in &segments {
+                        if segment.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            if let Some(id) = segment.get("id").and_then(Value::as_str) {
+                                *covered.entry(id.trim().to_owned()).or_default() += 1;
+                            }
+                        }
+                    }
+                    let mut seen = std::collections::HashMap::<String, usize>::new();
+                    for (position, round) in rounds.iter().enumerate() {
+                        let Some(round) = round.as_object() else {
+                            continue;
+                        };
+                        if SYNTHETIC_INBOX_MARKERS
+                            .iter()
+                            .any(|field| json_truthy(round.get(*field)))
+                        {
+                            continue;
+                        }
+                        let id = round
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let occurrence = seen.entry(id.to_owned()).or_default();
+                        *occurrence += 1;
+                        if *occurrence > covered.get(id).copied().unwrap_or(0) {
+                            let Value::Object(block) =
+                                crate::turn::visible_tool_segment(round, position)
+                            else {
+                                return Err(integrity(
+                                    "visible tool segment must be a JSON object",
+                                ));
+                            };
+                            segments.push(block);
+                            *covered.entry(id.to_owned()).or_default() += 1;
+                        }
+                    }
                 }
             }
+            segments
         }
-    }
+    };
     synchronize_terminal_blocks(&mut segments, &content, &thinking, actor, status, true);
     let segments = drop_narrated_live_terminal_mirror(segments, &content, status);
     Ok(StableFields {
@@ -699,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn uncovered_terminal_tool_rounds_fail_closed() {
+    fn uncovered_terminal_tool_rounds_synthesize_in_chronological_order() {
         let projection = json!({
             "content": "",
             "thinking": "",
@@ -709,8 +804,17 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        let error = stabilize_for_patch(&projection, "assistant", "completed").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // Full assembly is the unattested-replacement path; a patch base
+        // must never renumber the producer's stored segments (see
+        // stable_fields_inner).
+        let mut stabilized = projection.clone();
+        normalize_unattested_projection_fields(&projection, "assistant", "completed")
+            .apply_to(&mut stabilized);
+        let segments = stabilized["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0]["type"], "tool_use");
+        assert_eq!(segments[0]["id"], "call-1");
+        assert_eq!(segments[1]["blockId"], "text:terminal");
     }
 
     #[test]
@@ -732,7 +836,10 @@ mod tests {
         assert_eq!(blocks[1]["blockId"], "original");
         let tools: Vec<_> = blocks.iter().filter(|v| v["type"] == "tool_use").collect();
         assert_eq!(tools.len(), 3);
-        assert_eq!(tools[1]["result"]["content"], "second");
+        // Synthesized tool segments stay thin: rich `toolContent` lives once on
+        // `toolRounds` and is resolved by call identity rather than duplicated.
+        assert!(tools[1]["result"].get("content").is_none());
+        assert_eq!(normalized["toolRounds"][1]["toolContent"], "second");
         assert_eq!(tools[1]["attemptId"], "resumed");
         let prefix = blocks.iter().position(|v| v["text"] == "prefix").unwrap();
         let appended = blocks
@@ -808,6 +915,31 @@ mod tests {
     /// fields instead of a copied Turn; that is exact only while the stable
     /// view differs from its input in `fileChanges`/`segments` alone.
     #[test]
+    fn terminal_projection_synthesizes_missing_tool_segments_from_rounds() {
+        let projection = json!({
+            "content": "done",
+            "thinking": "",
+            "segments": [],
+            "toolRounds": [{"toolCallId": "call_1", "toolName": "read_files", "status": "completed"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        // Same boundary as above: terminal synthesis from rounds is the
+        // unattested/seal assembly path, not the stable patch base.
+        let fields = normalize_unattested_projection_fields(&projection, "assistant", "completed");
+        let Value::Array(segments) = &fields.segments else {
+            panic!("segments must be an array: {:?}", fields.segments);
+        };
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment["type"] == "tool_use" && segment["id"] == "call_1"),
+            "terminal projection must synthesize the missing tool block: {segments:?}"
+        );
+    }
+
+    #[test]
     fn borrowed_stable_fields_reproduce_the_stable_view() {
         let cases = [
             empty_live_projection(),
@@ -860,5 +992,177 @@ mod tests {
         let missing = json!({"content": ""}).as_object().unwrap().clone();
         assert!(stable_fields(&missing, "assistant", "running").is_err());
         assert!(!is_stable_for_patch(&missing, "assistant", "running"));
+    }
+
+    #[test]
+    fn archived_turn_segments_match_visible_batches() {
+        let cases: Map<String, Value> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/archived_turn_segments.json"
+        ))
+        .unwrap();
+        for (name, case) in cases {
+            let projection = case["projection"].as_object().unwrap();
+            let status = case["status"].as_str().unwrap();
+            let stable = normalize_unattested_projection_fields(projection, "assistant", status);
+            let segments = stable.segments.as_array().unwrap();
+            let ids: Vec<_> = segments.iter().map(|s| &s["blockId"]).collect();
+            assert_eq!(json!(ids), case["blockIds"], "{name}");
+        }
+    }
+
+    #[test]
+    fn multi_round_turn_orders_completed_tools_and_narration_before_terminal_answer() {
+        let with_empty_segments = json!({
+            "content": "Final answer.",
+            "thinking": "T2",
+            "segments": [],
+            "toolRounds": [{
+                "toolCallId": "  call-1  ",
+                "toolName": "read_file",
+                "toolArgs": "{\"path\":\"a.rs\"}",
+                "toolContent": "file body",
+                "status": "done",
+                "llmRound": 1,
+                "thinking": "T1",
+                "assistantContent": "Let me check.",
+            }],
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        // Full chronological assembly from rounds runs on the unattested/seal
+        // path; a patch base with empty `segments` stays un-renumbered.
+        let mut stable = with_empty_segments.clone();
+        normalize_unattested_projection_fields(&with_empty_segments, "assistant", "running")
+            .apply_to(&mut stable);
+        let segments = stable["segments"].as_array().unwrap();
+        let summary: Vec<(&str, &str)> = segments
+            .iter()
+            .map(|seg| {
+                (
+                    seg["type"].as_str().unwrap(),
+                    seg["blockId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("thinking", "thinking:llm-1"),
+                ("text", "text:llm-1"),
+                ("tool_use", "tool:call-1"),
+                ("thinking", "thinking:terminal"),
+                ("text", "text:terminal"),
+            ],
+            "completed tool round and pre-tool narration must precede Round 2 terminal thinking/text: {segments:?}"
+        );
+        assert_eq!(segments[0]["text"], "T1");
+        assert_eq!(segments[1]["text"], "Let me check.");
+        assert_eq!(segments[2]["id"], "call-1");
+        assert_eq!(segments[3]["text"], "T2");
+        assert_eq!(segments[4]["text"], "Final answer.");
+        assert_eq!(
+            stabilize_for_patch(&stable, "assistant", "running").unwrap(),
+            stable,
+            "stabilization must be idempotent"
+        );
+
+        // Unattested full replacement without `segments` produces identical
+        // chronological order for both running and completed turns.
+        let mut without_segments = with_empty_segments.clone();
+        without_segments.remove("segments");
+        for status in ["running", "completed"] {
+            let mut assembled = without_segments.clone();
+            normalize_unattested_projection_fields(&assembled, "assistant", status)
+                .apply_to(&mut assembled);
+            assert_eq!(
+                assembled["segments"], stable["segments"],
+                "unattested {status} assembly must match running empty-segments assembly"
+            );
+        }
+    }
+
+    #[test]
+    fn live_running_tool_without_stamped_prose_keeps_narration_before_tool() {
+        let projection = json!({
+            "content": "Checking files...",
+            "thinking": "T1",
+            "segments": [],
+            "toolRounds": [{
+                "toolCallId": "call-live",
+                "toolName": "read_file",
+                "toolArgs": "{}",
+                "status": "running",
+                "llmRound": 1,
+            }],
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mut stable = projection.clone();
+        normalize_unattested_projection_fields(&projection, "assistant", "running")
+            .apply_to(&mut stable);
+        let segments = stable["segments"].as_array().unwrap();
+        let summary: Vec<(&str, &str)> = segments
+            .iter()
+            .map(|seg| {
+                (
+                    seg["type"].as_str().unwrap(),
+                    seg["blockId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("thinking", "thinking:terminal"),
+                ("text", "text:terminal"),
+                ("tool_use", "tool:call-live"),
+            ],
+            "un-narrated live running tool must keep narration prefix before tool_use: {segments:?}"
+        );
+    }
+
+    #[test]
+    fn visible_tool_segment_preserves_provider_attempt_discarded() {
+        let explicit = json!({
+            "toolCallId": "call-discarded",
+            "toolName": "read_file",
+            "toolArgs": "{}",
+            "status": "aborted",
+            "_providerAttemptDiscarded": true,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let seg = crate::turn::visible_tool_segment(&explicit, 0);
+        assert_eq!(seg["_providerAttemptDiscarded"], json!(true));
+
+        let superseded_badge = json!({
+            "toolCallId": "call-superseded",
+            "toolName": "web_search",
+            "toolArgs": "{}",
+            "results": [{"badge": "superseded"}],
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let seg = crate::turn::visible_tool_segment(&superseded_badge, 1);
+        assert_eq!(seg["_providerAttemptDiscarded"], json!(true));
+
+        let superseded_with_content = json!({
+            "toolCallId": "call-kept",
+            "toolName": "web_search",
+            "toolArgs": "{}",
+            "toolContent": "real output",
+            "results": [{"badge": "superseded"}],
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let seg = crate::turn::visible_tool_segment(&superseded_with_content, 2);
+        assert!(seg.get("_providerAttemptDiscarded").is_none());
     }
 }

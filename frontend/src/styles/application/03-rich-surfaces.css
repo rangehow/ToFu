@@ -51,7 +51,3 @@
 .rich-guidance-form,.rich-guidance-form fieldset{display:flex;flex-direction:column;gap:var(--space-3);min-width:0}
 .rich-guidance-form fieldset{border:0;padding:0;margin:0}
 .rich-guidance-form>p{margin:0;color:var(--text-secondary);font-size:var(--font-size-sm)}
-.rich-resource-launcher{padding:var(--space-4);border:var(--control-edge-inset) solid var(--border);border-radius:var(--radius);background:var(--bg-primary)}
-.rich-resource-launcher>summary{font-weight:var(--weight-semibold);cursor:pointer}
-.rich-resource-launcher[open]>summary{margin-bottom:var(--space-4)}
-.rich-resource-launcher>.ui-toolbar{margin-bottom:var(--space-3)}

@@ -52,6 +52,11 @@ it('removes a prior report at once on 401 and keeps it on a retryable 500 until 
     console.info('synthetic-report-person', JSON.stringify({ person: page.office()?.people.get(LEAD)?.role,
       report: live.state.teams[0].reports.value?.latest?.title }));
     scene.open!({ kind: 'person', id: LEAD });
+    await vi.dynamicImportSettled();
+    await vi.waitFor(() => {
+      for (const frame of frames.splice(0)) frame(0);
+      expect(root.querySelector('.w-panel-head')?.getAttribute('data-person')).toBe(LEAD);
+    });
     await settle();
     expect(root.querySelector('.w-brief')?.textContent).toContain('Old synthetic report');
     expect(page.office()?.documents.some(document => document.title.includes('Old synthetic report'))).toBe(true);

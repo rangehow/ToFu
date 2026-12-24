@@ -1,4 +1,4 @@
-//! `operation_domains/turns.py`: conversation turn, attempt, sync and raw
+//! `operation_domains/turns`: conversation turn, attempt, sync and raw
 //! archive operations, structured like `operations_pkg/_turns_*.py`.
 //!
 //! Cross-domain steps run in the same Session: background receipt removal
@@ -12,29 +12,57 @@ mod automation;
 mod background;
 mod branch;
 mod context;
+pub(crate) mod coordinator_board;
+pub(crate) mod coordinator_deadline;
+pub(crate) mod coordinator_report;
 mod core;
 mod dispatch;
 mod events;
 pub(crate) mod head;
+pub(crate) mod ledger;
 mod lifecycle;
 pub(crate) mod normalize;
 mod pages;
 pub(crate) mod patch;
+pub(super) mod project_birth;
 mod pyjson;
-mod read;
+pub(super) mod read;
 pub(crate) mod recover;
 mod replay;
+mod router_report_notice;
 mod segments;
-mod taskevents;
+pub(super) use segments::projection_with_stable_segments;
 mod trace;
 mod visible;
 mod worker;
+pub(crate) use worker::{current_main_attempt, owner_worker_can_settle, require_owner_publication_claim};
+pub(crate) use write::lane_has_live_attempt;
 mod write;
 
 use self::core::turn_change_capture as capture;
 pub(crate) use self::core::{append_conversation_change, stored_object, turn_status_and_settlement};
 
+pub(crate) fn append_settled_with_change(
+    session: &crate::session::Session<'_>,
+    payload: &crate::payload::Payload,
+) -> crate::error::OpResult<serde_json::Value> {
+    let result = write::turn_append_settled(session, payload)?;
+    capture(session, "turn.append_settled", payload, result)
+}
+
+const HEADER_PAGE_ROWS: i64 = 1000;
+
 pub fn register(registry: &mut Registry) {
+    add(
+        registry,
+        tofu_contracts::coordinator_report::PUBLISH_OPERATION,
+        OperationSpec::command(true, coordinator_report::publish),
+    );
+    add(
+        registry,
+        tofu_contracts::router_report_notice::DELIVER_OPERATION,
+        OperationSpec::command(true, router_report_notice::deliver),
+    );
     add(registry, "turn.create_pair", OperationSpec::command(false, write::turn_create_pair).with_after(capture));
     add(registry, "turn.queue.activate", OperationSpec::command(false, write::turn_queue_activate).with_after(capture));
     add(registry, "turn.queue.cancel", OperationSpec::command(false, write::turn_queue_cancel).with_after(capture));
@@ -101,4 +129,45 @@ pub fn register(registry: &mut Registry) {
     add(registry, "turn.revision", OperationSpec::query(read::turn_revision));
     add(registry, "turn.events.list", OperationSpec::query(read::turn_events));
     add(registry, "turn.events.prune", OperationSpec::command(false, read::turn_events_prune));
+    add(registry, "turn.compaction.load_slice", OperationSpec::query(ledger::turn_compaction_load_slice));
+    add(registry, "turn.compaction.seal_episode", OperationSpec::command(true, ledger::turn_compaction_seal_episode));
+    add(registry, "turn.compaction.seal_era", OperationSpec::command(true, ledger::turn_compaction_seal_era));
+    add(registry, "turn.frame.fold", OperationSpec::command(true, ledger::turn_frame_fold));
+    add(registry, "turn.ledger.append_group", OperationSpec::command(true, ledger::turn_ledger_append_group));
+    add(registry, "turn.ledger.compile_view", OperationSpec::query(ledger::turn_ledger_compile_view));
+    add(registry, "turn.ledger.recall_span", OperationSpec::query(ledger::turn_ledger_recall_span));
+    add(registry, "turn.rule_board.mutate", OperationSpec::command(true, ledger::turn_rule_board_mutate));
+}
+
+/// Inspect only the deleting owner's persistent human Turn projections.
+pub(super) fn has_owned_document_attachment(
+    session: &crate::session::Session<'_>,
+    owner: i64,
+    document_id: &str,
+    digest: &str,
+) -> crate::error::OpResult<bool> {
+    let mut cursor = String::new();
+    loop {
+        let ids = session.fetch_all(
+            "SELECT turn_id FROM storage_conversation_turns WHERE user_id=? AND actor='human' \
+             AND turn_id>? ORDER BY turn_id LIMIT ?",
+            &crate::params![owner, &cursor, HEADER_PAGE_ROWS],
+        )?;
+        for identity in &ids {
+            cursor = identity.text("turn_id");
+            let row = session.fetch_one(
+                "SELECT * FROM storage_conversation_turns WHERE user_id=? AND turn_id=? AND actor='human'",
+                &crate::params![owner, &cursor],
+            )?;
+            if let Some(row) = row {
+                let projection = head::projection_map(session, &row)?;
+                if tofu_contracts::document_attachments::references_document(&projection, document_id, digest) {
+                    return Ok(true);
+                }
+            }
+        }
+        if (ids.len() as i64) < HEADER_PAGE_ROWS {
+            return Ok(false);
+        }
+    }
 }

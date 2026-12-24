@@ -15,14 +15,15 @@ use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::checkpoint::{message_json, resume_execution_digest};
 use tofu_core_rs::engine::ports::{EventSink, ProviderPort, ProviderRequest, StreamItem, ToolPort};
 use tofu_core_rs::engine::recovery::{
-    open_accepted_successor, retire_dead_source_attempt, verify_and_adopt_checkpoint,
+    interrupted_round, open_accepted_successor, retire_dead_source_attempt,
+    settle_interrupted_effects, summarize_source_task_log, verify_and_adopt_checkpoint,
     AdoptRecoveryRequest, CheckpointPolicyExpectations, DeadProcessProof, OpenSuccessorRequest,
     RecoveryRefusalCode, RetireSourceRequest,
 };
 use tofu_core_rs::engine::redaction::ExactValueRedactor;
 use tofu_core_rs::engine::session::{run, run_with_content, Ports, SessionConfig};
 use tofu_core_rs::engine::storage_v2::{
-    complete_worker_job, read_attempt, read_turn_record, WorkerClaim,
+    complete_worker_job, read_all_task_events, read_attempt, read_turn_record, WorkerClaim,
 };
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 
@@ -74,7 +75,7 @@ impl ProviderPort for OfflinePorts<'_> {
             &self.0.join("dispatch.jsonl"),
             &json!({
                 "model": request.model, "round": request.round,
-                "messages": request.messages.iter().map(message_json).collect::<Vec<_>>(),
+                "messages": request.messages.iter().map(|m| message_json(m)).collect::<Vec<_>>(),
             }),
         );
         assert_eq!(request.round, 1, "the cut must precede dispatch two");
@@ -85,6 +86,7 @@ impl ProviderPort for OfflinePorts<'_> {
             tool_calls: vec![call],
             finish_reason: "tool_calls".into(),
             usage: json!({}),
+            reasoning_blocks: Vec::new(),
         }
     }
 }
@@ -97,6 +99,64 @@ impl ToolPort for OfflinePorts<'_> {
         ToolRun::Finished {
             output: "marker written".into(),
             is_error: false,
+        }
+    }
+}
+
+/// The incident shape: round one settles a mutating call, round two enters a
+/// second mutating call whose handler never returns — the process is killed
+/// inside it. Nothing settles that call, so it reads as `entered` forever.
+struct IntentKillPorts<'a>(&'a Path);
+impl ProviderPort for IntentKillPorts<'_> {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        emit: &mut dyn FnMut(StreamItem),
+        _: &CancelToken,
+    ) -> ProviderOutcome {
+        record(
+            &self.0.join("dispatch.jsonl"),
+            &json!({
+                "model": request.model, "round": request.round,
+                "messages": request.messages.iter().map(|m| message_json(m)).collect::<Vec<_>>(),
+            }),
+        );
+        let call = match request.round {
+            1 => tool_call(),
+            2 => ToolCall {
+                id: "scratch-call-cut".into(),
+                name: "scratch_marker".into(),
+                arguments: "{\"second\":true}".into(),
+            },
+            other => panic!("the cut must precede dispatch {other}"),
+        };
+        emit(StreamItem::ToolCall(call.clone()));
+        ProviderOutcome::Completed {
+            text: String::new(),
+            tool_calls: vec![call],
+            finish_reason: "tool_calls".into(),
+            usage: json!({}),
+            reasoning_blocks: Vec::new(),
+        }
+    }
+}
+impl ToolPort for IntentKillPorts<'_> {
+    fn effect_class(&self, _: &str) -> EffectClass {
+        EffectClass::Mutating
+    }
+    fn run(&self, call: &ToolCall, _: &CancelToken) -> ToolRun {
+        record(&self.0.join("effect.jsonl"), &json!({"call": call.id}));
+        if call.id != "scratch-call-cut" {
+            return ToolRun::Finished {
+                output: "marker written".into(),
+                is_error: false,
+            };
+        }
+        // The intent is already committed (state `entered`): park inside the
+        // handler so the parent's SIGKILL lands on a live mutating call.
+        frame(&json!({"kind": "tool_entered", "callId": call.id}));
+        loop {
+            std::thread::park();
         }
     }
 }
@@ -186,6 +246,13 @@ impl EventSink for Cut<'_> {
     }
 }
 
+/// Publishes nothing: the park has to happen inside the tool handler, not at a
+/// round boundary.
+struct QuietSink;
+impl EventSink for QuietSink {
+    fn publish(&self, _: &Value) {}
+}
+
 struct ContinueOfflinePorts<'a>(&'a Path);
 impl ProviderPort for ContinueOfflinePorts<'_> {
     fn stream(
@@ -198,7 +265,7 @@ impl ProviderPort for ContinueOfflinePorts<'_> {
             &self.0.join("dispatch.jsonl"),
             &json!({
                 "model": request.model, "round": request.round,
-                "messages": request.messages.iter().map(message_json).collect::<Vec<_>>(),
+                "messages": request.messages.iter().map(|m| message_json(m)).collect::<Vec<_>>(),
             }),
         );
         let text = "Completed after SIGKILL recovery.";
@@ -208,6 +275,7 @@ impl ProviderPort for ContinueOfflinePorts<'_> {
             tool_calls: Vec::new(),
             finish_reason: "stop".into(),
             usage: json!({}),
+            reasoning_blocks: Vec::new(),
         }
     }
 }
@@ -277,7 +345,7 @@ fn engine_child() {
             },
         )
         .unwrap();
-        let adopted = verify_and_adopt_checkpoint(
+        let adopted = match verify_and_adopt_checkpoint(
             &client,
             &AdoptRecoveryRequest {
                 owner_user_id: 7,
@@ -293,8 +361,17 @@ fn engine_child() {
                 },
                 now_ms,
             },
-        )
-        .unwrap();
+        ) {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                frame(&json!({
+                    "kind": "adoption_refused",
+                    "code": format!("{:?}", error.code),
+                    "detail": error.detail,
+                }));
+                return;
+            }
+        };
         let succ_id = StorageIdentity {
             owner_user_id: 7,
             conversation_id: id.conversation_id.clone(),
@@ -317,6 +394,22 @@ fn engine_child() {
         )
         .unwrap()
         .with_publication_fence(adopted.claim.to_json(), None);
+        // The same settlement the resident engine runs: the killed call becomes a
+        // durable `unknown` row plus its receipt in the resumed transcript.
+        let mut resumed_messages = adopted.messages.clone();
+        if let Err(error) = settle_interrupted_effects(
+            &succ_store,
+            &adopted.interrupted_effects,
+            interrupted_round(&adopted.checkpoint_receipt),
+            &mut resumed_messages,
+        ) {
+            frame(&json!({
+                "kind": "settlement_refused",
+                "code": error.code.as_str(),
+                "detail": error.detail,
+            }));
+            return;
+        }
         let offline = ContinueOfflinePorts(Path::new(request["root"].as_str().unwrap()));
         let config = SessionConfig {
             task_id: succ_id.task_id.clone(),
@@ -330,7 +423,7 @@ fn engine_child() {
         };
         let outcome = run_with_content(
             &config,
-            adopted.messages.clone(),
+            resumed_messages,
             adopted.committed_content.clone(),
             &Ports {
                 provider: &offline,
@@ -360,8 +453,47 @@ fn engine_child() {
             "fencingToken": adopted.claim.fencing_token,
             "content": outcome.content,
             "terminalCommitted": outcome.terminal_committed,
+            "interruptedEffects": adopted
+                .interrupted_effects
+                .iter()
+                .map(|effect| json!({
+                    "callId": effect.call_id,
+                    "toolName": effect.tool_name,
+                    "operationId": effect.operation_id,
+                    "cause": effect.cause,
+                    "arguments": effect.arguments,
+                    "settlement": serde_json::from_str::<Value>(&effect.receipt()).unwrap(),
+                }))
+                .collect::<Vec<_>>(),
         }));
         return;
+    }
+    if request["phase"] == "initial_intent" {
+        let intent = IntentKillPorts(Path::new(request["root"].as_str().unwrap()));
+        let config = SessionConfig {
+            task_id: id.task_id,
+            turn_id: id.turn_id,
+            attempt_id: id.attempt_id,
+            owner_user_id: id.owner_user_id,
+            primary_model: MODEL.into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        run(
+            &config,
+            vec![user_message()],
+            &Ports {
+                provider: &intent,
+                tools: &intent,
+                store: &store,
+                sink: &QuietSink,
+                redactor: &ExactValueRedactor::new([]),
+                pause: &|_| panic!("no offline backoff"),
+            },
+            &CancelToken::new(),
+        );
+        panic!("engine returned while a mutating call was parked in its handler");
     }
     assert_eq!(request["phase"], "initial");
     let offline = OfflinePorts(Path::new(request["root"].as_str().unwrap()));
@@ -629,6 +761,235 @@ fn real_engine_sigkill_then_fresh_successor_adopts_and_settles_without_reenterin
                     message_json(&user_message()),
                     message_json(&expected_assistant),
                     message_json(&Message::tool_result("scratch-call", "marker written")),
+                ],
+            }),
+        ]
+    );
+}
+
+#[test]
+fn real_engine_sigkill_inside_mutating_tool_call_then_fresh_successor_carries_committed_work() {
+    let daemon = Daemon::start();
+    let client = daemon.client();
+    let now = test_now_ms();
+    let pair = command(
+        &client,
+        "turn.create_pair",
+        json!({
+            "conversation_id": "scratch-recovery", "user_id": 7, "command_id": "intent-pair",
+            "input_projection": {"content": "synthetic input"}, "config": {"model": MODEL},
+            "now": now, "conversation_defaults": {"allowCreate": true, "title": "intent kill", "createdAt": now, "settings": {}},
+        }),
+        "intent-pair",
+    );
+    let id = StorageIdentity {
+        owner_user_id: 7,
+        conversation_id: "scratch-recovery".into(),
+        turn_id: pair["attempt"]["turnId"].as_str().unwrap().into(),
+        attempt_id: pair["attempt"]["attemptId"].as_str().unwrap().into(),
+        task_id: "scratch-task".into(),
+    };
+    let bound = command(
+        &client,
+        "turn.attempt.bind",
+        json!({"attempt_id": id.attempt_id, "task_id": id.task_id, "user_id": 7}),
+        "intent-bind",
+    );
+    assert_eq!(bound["attemptId"], json!(id.attempt_id));
+    let store = bound_store(client.clone(), &id, 0);
+    let mut request = json!({
+        "root": daemon.root,
+        "port": daemon.port,
+        "attemptId": id.attempt_id,
+        "turnId": id.turn_id,
+        "revision": store.read_turn().unwrap()["projectionRevision"],
+    });
+
+    // (a) Round one commits a mutating call and its checkpoint; round two enters
+    // a second mutating call and parks inside its handler.
+    let mut initial = Process::launch(request.clone(), "initial_intent");
+    let entered = initial.next();
+    assert_eq!(
+        entered,
+        json!({"kind": "tool_entered", "callId": "scratch-call-cut"})
+    );
+    assert_eq!(initial.0.try_wait().unwrap(), None);
+
+    let checkpoint = store.read_checkpoint(ARCHIVE).unwrap();
+    assert_eq!(
+        checkpoint["archive"]["receipt"]["resumeWitness"]["toolRoundCount"],
+        json!(1),
+        "the committed round must already be checkpointed: {checkpoint}"
+    );
+    let rows = store.read_task_events(0, 100).unwrap();
+    let cut_effects: Vec<Value> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["event"].clone())
+        .filter(|event| {
+            event["type"] == "tool_effect" && event["toolCallId"] == json!("scratch-call-cut")
+        })
+        .collect();
+    assert_eq!(cut_effects.len(), 1, "the killed call must not be settled");
+    assert_eq!(cut_effects[0]["executionEffect"]["state"], json!("entered"));
+    let cut_operation = cut_effects[0]["executionEffect"]["operationId"].clone();
+    assert!(cut_operation.as_str().is_some_and(|id| !id.is_empty()));
+
+    // (b) The planned restart kills the process inside the mutating call.
+    let dead_pid = initial.0.id();
+    initial.0.kill().unwrap();
+    assert_eq!(initial.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(
+        store.read_turn().unwrap()["currentAttemptId"],
+        json!(id.attempt_id)
+    );
+
+    // (c) A fresh successor adopts instead of failing: the cut effect settles
+    // `unknown` under the restart that cut it, never as success.
+    request["deadPid"] = json!(dead_pid);
+    let mut fresh = Process::launch(request, "adopt_and_continue");
+    let adopted = fresh.next();
+    fresh.expect_eof();
+    assert!(fresh.0.wait().unwrap().success());
+    assert_eq!(adopted["kind"], json!("adopted_and_settled"), "{adopted}");
+    assert_eq!(adopted["terminalCommitted"], true);
+    assert_eq!(adopted["content"], "Completed after SIGKILL recovery.");
+
+    let interrupted = adopted["interruptedEffects"].as_array().unwrap();
+    assert_eq!(interrupted.len(), 1, "{adopted}");
+    let effect = &interrupted[0];
+    assert_eq!(effect["callId"], json!("scratch-call-cut"));
+    assert_eq!(effect["toolName"], json!("scratch_marker"));
+    assert_eq!(effect["operationId"], cut_operation);
+    assert_eq!(effect["cause"], json!("server_restart"));
+    assert_eq!(effect["arguments"], json!("{\"second\":true}"));
+    assert_eq!(effect["settlement"]["code"], json!("tool_effect_unknown"));
+    assert_eq!(effect["settlement"]["status"], json!("error"));
+    assert_eq!(effect["settlement"]["retryable"], json!(false));
+    let reported = effect["settlement"]["message"].as_str().unwrap();
+    assert!(reported.contains("server restart"), "{reported}");
+    assert!(reported.contains("scratch_marker"), "{reported}");
+    assert!(reported.contains("unknown"), "{reported}");
+
+    // (c2) The unknown is DURABLE, not merely reported: the successor task log
+    // carries one `tool_effect` row for the killed call at `state: unknown`
+    // under the restart that cut it, and folding that log back proves a later
+    // restart reads a settled unknown instead of a traceless call.
+    let succ_task_id = adopted["successorTaskId"].as_str().unwrap();
+    let succ_rows = read_all_task_events(&client, succ_task_id).unwrap();
+    let succ_events: Vec<Value> = succ_rows.iter().map(|row| row["event"].clone()).collect();
+    let cut_rows: Vec<&Value> = succ_events
+        .iter()
+        .filter(|event| {
+            event["type"] == json!("tool_effect")
+                && event["toolCallId"] == json!("scratch-call-cut")
+        })
+        .collect();
+    assert_eq!(
+        cut_rows.len(),
+        1,
+        "the interrupted effect must be recorded durably exactly once: {succ_rows:?}"
+    );
+    let durable = cut_rows[0];
+    assert_eq!(durable["executionEffect"]["state"], json!("unknown"));
+    assert_eq!(durable["executionEffect"]["recovery"], json!("reconcile"));
+    assert_eq!(durable["executionEffect"]["operationId"], cut_operation);
+    assert_eq!(durable["toolName"], json!("scratch_marker"));
+    assert_eq!(durable["toolArgs"], json!("{\"second\":true}"));
+    assert_eq!(durable["isError"], json!(true));
+    assert_eq!(
+        durable["roundNum"],
+        json!(2),
+        "the settlement names the source round the restart cut"
+    );
+    let receipt_text = durable["toolContent"].as_str().unwrap();
+    let durable_receipt: Value = serde_json::from_str(receipt_text).unwrap();
+    assert_eq!(durable_receipt["code"], json!("tool_effect_unknown"));
+    assert_eq!(
+        durable_receipt["nextAction"],
+        json!("verify_effect_before_retry")
+    );
+    assert_eq!(durable_receipt["cause"], json!("server_restart"));
+    assert_eq!(durable_receipt["retryable"], json!(false));
+    assert_eq!(
+        durable_receipt["operationId"], cut_operation,
+        "the durable receipt keeps the killed effect's identity"
+    );
+    let folded = summarize_source_task_log(&succ_rows).unwrap();
+    assert!(
+        folded.unsettled_entered_effects.is_empty(),
+        "the successor log must not leave the cut effect unsettled: {:?}",
+        folded.unsettled_entered_effects
+    );
+    // The committed round's settlement lives in the source task log; the
+    // successor log owns the cut call, and it now settles `unknown` there
+    // instead of leaving the killed effect traceless.
+    assert_eq!(
+        folded.settled_tools.len(),
+        1,
+        "exactly the interrupted effect is settled in the successor log: {:?}",
+        folded.settled_tools
+    );
+    let folded_cut = &folded.settled_tools[0];
+    assert_eq!(folded_cut.call_id, "scratch-call-cut");
+    assert_eq!(folded_cut.effect_state, "unknown");
+    assert!(folded_cut.is_error);
+    assert!(folded_cut.result.contains("verify_effect_before_retry"));
+
+    // (d) Committed work continues and the cut call is never re-entered.
+    let succ_attempt_id = adopted["successorAttemptId"].as_str().unwrap();
+    assert_ne!(succ_attempt_id, id.attempt_id);
+    assert_eq!(
+        read_attempt(&client, 7, &id.attempt_id, true).unwrap()["status"],
+        json!("interrupted")
+    );
+    assert_eq!(
+        read_attempt(&client, 7, succ_attempt_id, true).unwrap()["status"],
+        json!("completed")
+    );
+    let turn = read_turn_record(&client, 7, &id.conversation_id, &id.turn_id).unwrap();
+    assert_eq!(turn["status"], json!("completed"));
+    assert_eq!(turn["currentAttemptId"], json!(succ_attempt_id));
+
+    assert_eq!(
+        read_records(&daemon.root.join("effect.jsonl")),
+        vec![
+            json!({"call": "scratch-call"}),
+            json!({"call": "scratch-call-cut"}),
+        ],
+        "the cut call must run once and never be replayed by the successor"
+    );
+    let mut expected_assistant = Message::text(Role::Assistant, "");
+    expected_assistant.tool_calls.push(tool_call());
+    // The resumed transcript carries the killed call's announcement and its
+    // non-retryable receipt, so the next model round sees the question.
+    let mut expected_cut_assistant = Message::text(Role::Assistant, "");
+    expected_cut_assistant.tool_calls.push(ToolCall {
+        id: "scratch-call-cut".into(),
+        name: "scratch_marker".into(),
+        arguments: "{\"second\":true}".into(),
+    });
+    assert_eq!(
+        read_records(&daemon.root.join("dispatch.jsonl")),
+        vec![
+            json!({"model": MODEL, "round": 1, "messages": [message_json(&user_message())]}),
+            json!({
+                "model": MODEL, "round": 2,
+                "messages": [
+                    message_json(&user_message()),
+                    message_json(&expected_assistant),
+                    message_json(&Message::tool_result("scratch-call", "marker written")),
+                ],
+            }),
+            json!({
+                "model": MODEL, "round": 1,
+                "messages": [
+                    message_json(&user_message()),
+                    message_json(&expected_assistant),
+                    message_json(&Message::tool_result("scratch-call", "marker written")),
+                    message_json(&expected_cut_assistant),
+                    message_json(&Message::tool_result("scratch-call-cut", receipt_text)),
                 ],
             }),
         ]
@@ -1078,6 +1439,23 @@ fn tofu_engine_process_recovery_cli_matches_engine_session_golden_across_real_si
 
         initial.kill().unwrap();
         assert_eq!(initial.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+        // No successor has run yet. The cut reply must already be durable.
+        let handoff: Value =
+            serde_json::from_slice(&std::fs::read(data_root.join("handoff.json")).unwrap())
+                .unwrap();
+        let turn = read_turn_record(
+            &daemon.client(),
+            7,
+            handoff["conversationId"].as_str().unwrap(),
+            handoff["turnId"].as_str().unwrap(),
+        )
+        .unwrap();
+        let cut = case["input"]["restartAfterRequest"].as_u64().unwrap() as usize - 1;
+        assert_eq!(
+            turn["projection"]["content"], case["input"]["requests"][cut]["text"],
+            "{name}: the crash barrier preceded the last committed text"
+        );
 
         // Phase 2: fresh resume child recovers via TofuDB and emits canonical parts.
         let mut resume = Command::new(bin)

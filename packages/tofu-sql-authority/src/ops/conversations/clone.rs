@@ -1,6 +1,6 @@
-//! `operations_pkg/_conversation_clone.py`: atomic, inert conversation
+//! `operations_pkg/_conversation_clone`: atomic, inert conversation
 //! snapshots. A live (pending/running) source turn is frozen through
-//! `projection_with_stable_segments` (`segments.rs`).
+//! `projection_with_stable_segments` in `ops::turns`.
 
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,11 +14,10 @@ use super::support::{
 use crate::codec;
 use crate::error::{fail, OpResult};
 use crate::json::truthy;
+use crate::ops::turns::projection_with_stable_segments;
 use crate::params;
 use crate::payload::{get, required_text, Payload};
 use crate::session::{Session, SqlValue};
-
-use super::segments;
 
 const CLONE_RUNTIME_KEYS: &[&str] = &[
     "_activeAttemptId",
@@ -128,50 +127,27 @@ fn aborted_tool_status(value: &Value) -> Value {
     }
 }
 
-/// `_terminalize_live_projection(projection)`.
-fn terminalize_live_projection(projection: &Value) -> OpResult<Value> {
-    let mut frozen = projection.as_object().cloned().unwrap_or_default();
-    if let Some(Value::Array(rounds)) = frozen.get("toolRounds") {
-        let rounds: Vec<Value> = rounds
-            .iter()
-            .map(|source| match source {
-                Value::Object(round) => {
-                    let mut round = round.clone();
-                    let status = aborted_tool_status(get(&round, "status"));
-                    round.insert("status".into(), status);
-                    Value::Object(round)
-                }
-                other => other.clone(),
-            })
-            .collect();
-        frozen.insert("toolRounds".into(), Value::Array(rounds));
+/// Freeze the cloned value without modifying the source turn.
+fn terminalize_live_projection(mut frozen: Value) -> OpResult<Value> {
+    if let Some(Value::Array(rounds)) = frozen.get_mut("toolRounds") {
+        for round in rounds.iter_mut().filter_map(Value::as_object_mut) {
+            round.insert("status".into(), aborted_tool_status(get(round, "status")));
+        }
     }
-    if let Some(Value::Array(raw_segments)) = frozen.get("segments") {
-        let segments: Vec<Value> = raw_segments
-            .iter()
-            .map(|source| match source {
-                Value::Object(segment) if get(segment, "type") == &json!("tool_use") => {
-                    let mut segment = segment.clone();
-                    if let Some(Value::Object(result)) = segment.get("result") {
-                        let mut result = result.clone();
-                        let status = aborted_tool_status(get(&result, "status"));
-                        result.insert("status".into(), status);
-                        segment.insert("result".into(), Value::Object(result));
-                    }
-                    Value::Object(segment)
+    if let Some(Value::Array(segments)) = frozen.get_mut("segments") {
+        for segment in segments {
+            if segment.get("type").and_then(Value::as_str) == Some("tool_use") {
+                if let Some(Value::Object(result)) = segment.get_mut("result") {
+                    result.insert("status".into(), aborted_tool_status(get(result, "status")));
                 }
-                other => other.clone(),
-            })
-            .collect();
-        frozen.insert("segments".into(), Value::Array(segments));
+            }
+        }
     }
-    if let Some(Value::Object(trace)) = frozen.get("timingTrace") {
-        let mut trace = trace.clone();
+    if let Some(Value::Object(trace)) = frozen.get_mut("timingTrace") {
         trace.insert("status".into(), json!("aborted"));
         trace.insert("running".into(), Value::Bool(false));
-        frozen.insert("timingTrace".into(), Value::Object(trace));
     }
-    Ok(Value::Object(segments::projection_with_stable_segments(&Value::Object(frozen), "assistant", "interrupted")?))
+    Ok(Value::Object(projection_with_stable_segments(&frozen, "assistant", "interrupted")?))
 }
 
 /// `f"{time.time_ns():020d}_{uuid.uuid4().hex}"`.
@@ -236,6 +212,7 @@ pub fn conversation_clone(session: &Session<'_>, payload: &Payload, source_id: &
     }
     let mut task_ids: HashMap<String, String> = HashMap::new();
     let mut settings = settings_without_live_runtime(source.get("settings_json"))?;
+    tofu_contracts::desktop_step::clear_consent(&mut settings);
     settings.insert("clonedFrom".into(), Value::String(source_id.to_owned()));
     let main_count = source_turns.iter().filter(|turn| str_or(turn.get("lane_id"), "main") == "main").count() as i64;
     let messages = source.get("messages_json");
@@ -276,7 +253,7 @@ pub fn conversation_clone(session: &Session<'_>, payload: &Payload, source_id: &
         let is_live = matches!(source_status.as_str(), "pending" | "running");
         let (projection, clone_status, settlement) = if is_live {
             (
-                terminalize_live_projection(&projection)?,
+                terminalize_live_projection(projection)?,
                 "interrupted".to_owned(),
                 json!({"outcome": "interrupted", "cause": "conversation_cloned_snapshot", "resumeOptions": []}),
             )
@@ -355,4 +332,30 @@ pub fn conversation_clone(session: &Session<'_>, payload: &Payload, source_id: &
         "archiveCount": source_archives.len(),
         "rev": 0,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_turn_keeps_authorship_and_terminalizes_only_live_tools() {
+        let live = json!({
+            "content": "Working",
+            "author": {"origin": {"initiator": "coordinator_wake"}},
+            "toolRounds": [
+                {"toolCallId": "done", "toolName": "read_file", "status": "done"},
+                {"toolCallId": "live", "toolName": "read_file", "status": "running"}
+            ],
+            "timingTrace": {"running": true}
+        });
+        let frozen = terminalize_live_projection(live).unwrap();
+        assert_eq!(frozen["origin"]["initiator"], "proactive");
+        assert_eq!(frozen["origin"]["blockId"], "origin");
+        assert!(frozen.get("author").is_none());
+        assert_eq!(frozen["toolRounds"][0]["status"], "done");
+        assert_eq!(frozen["toolRounds"][1]["status"], "aborted");
+        assert_eq!(frozen["timingTrace"]["running"], false);
+        assert_eq!(frozen["timingTrace"]["status"], "aborted");
+    }
 }

@@ -45,7 +45,7 @@ use zeroize::Zeroize;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn usage() -> ! {
-    eprintln!("usage: tofu-db <init|inspect> --data-dir <persistent-path>\n       tofu-db serve --data-dir <existing-authority> --owner-id <positive-id> [--tenant-id <positive-id>] [--search-projection-dir <persistent-path>] [--durability strict|normal] [--wal-flush-interval-ms <1..1000>] [--backup-dir <persistent-path>] [--fastpath-dir <existing-local-base> [--fastpath-admission required|auto]] [--fastpath-sync-interval-ms <1000..3600000>]\n       tofu-db fastpath-export --data-dir <durable-seed> --backup-dir <NEW-authority-target>\n       tofu-db <certify-filesystem|{FILESYSTEM_CERTIFICATION_MATRIX_COMMAND}> --data-dir <persistent-empty-path>\n       tofu-db certify-resource-gate --data-dir <persistent-empty-path>\n       tofu-db collect-garbage --data-dir <existing-authority> [--execute [--max-rounds <1..{MAX_AUTHORITY_GC_SESSION_CALLS}>] [--budget-ms <1..{MAX_AUTHORITY_GC_OPERATOR_MILLISECONDS}>]]\n       tofu-db sql --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> < query.sql\n       tofu-db backfill-activity-index --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..256>] --execute\n       tofu-db backfill-integration-checkout-claims --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..128>] --execute\n       tofu-db migration-session --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> --execute\n       tofu-db backup --data-dir <source> --backup-dir <persistent-path>\n       tofu-db verify --data-dir <existing-authority>\n       tofu-db gc-census --data-dir <closed-authority-or-copy>\n       tofu-db rewrite-history-routing --data-dir <existing-authority> [--execute]\n       tofu-db salvage --data-dir <existing-authority> --backup-dir <persistent-empty-target>\n       tofu-db restore --backup-dir <source> --data-dir <restore-target> [--manifest-sha256 <64-hex> --source-control-generation <positive-id>]\n       tofu-db certify-release --manifest <SHA256SUMS> --signature <SHA256SUMS.sig> --binary <packaged-tofu-db> [--pubkey <public-key.json>]\n       tofu-db certify-release-keygen --key-out <secret-key.json> --pubkey-out <public-key.json>");
+    eprintln!("usage: tofu-db <init|inspect> --data-dir <persistent-path>\n       tofu-db serve --data-dir <existing-authority> --owner-id <positive-id> [--tenant-id <positive-id>] [--search-projection-dir <persistent-path>] [--durability strict|normal] [--wal-flush-interval-ms <1..1000>] [--backup-dir <persistent-path>] [--fastpath-dir <existing-local-base> [--fastpath-admission required|auto]] [--fastpath-sync-interval-ms <1000..3600000>]\n       tofu-db fastpath-export --data-dir <durable-seed> --backup-dir <NEW-authority-target>\n       tofu-db <certify-filesystem|{FILESYSTEM_CERTIFICATION_MATRIX_COMMAND}> --data-dir <persistent-empty-path>\n       tofu-db certify-resource-gate --data-dir <persistent-empty-path>\n       tofu-db collect-garbage --data-dir <existing-authority> [--execute [--max-rounds <1..{MAX_AUTHORITY_GC_SESSION_CALLS}>] [--budget-ms <1..{MAX_AUTHORITY_GC_OPERATOR_MILLISECONDS}>]]\n       tofu-db backfill-activity-index --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..256>] --execute\n       tofu-db backfill-integration-checkout-claims --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..128>] --execute\n       tofu-db slim-storage --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--conversation-id <id>] [--execute]\n       tofu-db backup --data-dir <source> --backup-dir <persistent-path>\n       tofu-db verify --data-dir <existing-authority>\n       tofu-db gc-census --data-dir <closed-authority-or-copy>\n       tofu-db rewrite-history-routing --data-dir <existing-authority> [--execute]\n       tofu-db salvage --data-dir <existing-authority> --backup-dir <persistent-empty-target>\n       tofu-db restore --backup-dir <source> --data-dir <restore-target> [--manifest-sha256 <64-hex> --source-control-generation <positive-id>]\n       tofu-db certify-release --manifest <SHA256SUMS> --signature <SHA256SUMS.sig> --binary <packaged-tofu-db> [--pubkey <public-key.json>]\n       tofu-db certify-release-keygen --key-out <secret-key.json> --pubkey-out <public-key.json>");
     std::process::exit(2)
 }
 
@@ -57,6 +57,7 @@ struct Arguments {
     exact_backup_manifest: Option<ExactBackupManifest>,
     owner_id: Option<u64>,
     tenant_id: Option<u64>,
+    conversation_id: Option<String>,
     search_projection_dir: Option<PathBuf>,
     maximum_rows: Option<usize>,
     execute: bool,
@@ -85,6 +86,7 @@ fn arguments() -> Arguments {
     let mut source_control_generation = None;
     let mut owner_id = None;
     let mut tenant_id = None;
+    let mut conversation_id = None;
     let mut search_projection_dir = None;
     let mut maximum_rows = None;
     let mut execute = false;
@@ -197,6 +199,13 @@ fn arguments() -> Arguments {
                         .unwrap_or_else(|_| usage()),
                 );
             }
+            "--conversation-id" if command == "slim-storage" && conversation_id.is_none() => {
+                let value = args.next().unwrap_or_else(|| usage());
+                if value.trim().is_empty() {
+                    usage();
+                }
+                conversation_id = Some(value);
+            }
             "--durability" if durability.is_none() => {
                 let value = args.next().unwrap_or_else(|| usage());
                 if value != "strict" && value != "normal" {
@@ -276,7 +285,9 @@ fn arguments() -> Arguments {
         _ => usage(),
     };
     let data_dir = match command.as_str() {
-        "prune-backup" | "certify-release" | "certify-release-keygen" if data_dir.is_none() => {
+        "prune-backup" | "verify-wal-replica" | "certify-release" | "certify-release-keygen"
+            if data_dir.is_none() =>
+        {
             PathBuf::new()
         }
         _ => data_dir.unwrap_or_else(|| usage()),
@@ -353,28 +364,27 @@ fn arguments() -> Arguments {
                 && maximum_rows
                     .is_none_or(|rows| (1..=MAX_LEGACY_CHECKOUT_BACKFILL).contains(&rows))
                 && execute => {}
-        "sql"
+        "slim-storage"
             if backup_dir.is_none()
                 && retain_generations.is_none()
-                && owner_id.is_some()
-                && tenant_id.is_some()
+                && owner_id.is_some_and(|id| id > 0)
+                && tenant_id.is_some_and(|id| id > 0)
                 && search_projection_dir.is_none()
-                && maximum_rows.is_none()
-                && !execute => {}
-        "migration-session"
-            if backup_dir.is_none()
-                && retain_generations.is_none()
-                && owner_id.is_some()
-                && tenant_id.is_some()
-                && search_projection_dir.is_none()
-                && maximum_rows.is_none()
-                && execute => {}
+                && maximum_rows.is_none() => {}
         "serve"
             if retain_generations.is_none()
                 && owner_id.is_some()
                 && maximum_rows.is_none()
                 && !execute => {}
-        "backup" | "restore" | "fastpath-export"
+        "backup" | "restore" | "fastpath-export" | "ship-wal"
+            if backup_dir.is_some()
+                && retain_generations.is_none()
+                && owner_id.is_none()
+                && tenant_id.is_none()
+                && search_projection_dir.is_none()
+                && maximum_rows.is_none()
+                && !execute => {}
+        "verify-wal-replica"
             if backup_dir.is_some()
                 && retain_generations.is_none()
                 && owner_id.is_none()
@@ -428,6 +438,7 @@ fn arguments() -> Arguments {
         exact_backup_manifest,
         owner_id,
         tenant_id,
+        conversation_id,
         search_projection_dir,
         maximum_rows,
         execute,
@@ -491,13 +502,22 @@ fn print_gc_metrics(metrics: AuthorityGarbageCollectionMetrics, execute: bool) {
     );
 }
 
+fn require_arg<T>(value: Option<T>, flag: &str) -> io::Result<T> {
+    value.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("missing required CLI argument {flag}"),
+        )
+    })
+}
+
 fn run() -> io::Result<()> {
     let arguments = arguments();
     match arguments.command.as_str() {
         "certify-release-keygen" => {
             let pair = ReleaseKeyPair::generate();
-            pair.save(&arguments.key_out.unwrap())?;
-            pair.save_public(&arguments.pubkey_out.unwrap())?;
+            pair.save(&require_arg(arguments.key_out, "--key-out")?)?;
+            pair.save_public(&require_arg(arguments.pubkey_out, "--pubkey-out")?)?;
             let mut key_id = String::with_capacity(64);
             for byte in tofu_db::release_signature::key_identity(&pair.verifying_key_bytes()) {
                 write!(&mut key_id, "{byte:02x}").expect("writing to a String cannot fail");
@@ -515,28 +535,19 @@ fn run() -> io::Result<()> {
             };
             let public_key = tofu_db::release_signature::load_public_key(&pubkey_path)?;
             let verification = tofu_db::release_signature::verify_release(
-                &arguments.manifest.unwrap(),
-                &arguments.signature.unwrap(),
-                &arguments.binary.unwrap(),
+                &require_arg(arguments.manifest, "--manifest")?,
+                &require_arg(arguments.signature, "--signature")?,
+                &require_arg(arguments.binary, "--binary")?,
                 &public_key,
             )?;
             println!("{}", verification.format_line());
             return Ok(());
         }
-        "migration-session" => {
-            return tofu_db::migration_session::run(
-                &arguments.data_dir,
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
-                io::BufReader::new(io::stdin().lock()),
-                io::stdout().lock(),
-            );
-        }
         "fastpath-export" => {
             let key = tofu_db::at_rest::key_from_launch_environment()?;
             let manifest = tofu_db::fastpath::export(
                 &arguments.data_dir,
-                arguments.backup_dir.as_ref().unwrap(),
+                require_arg(arguments.backup_dir.as_ref(), "--backup-dir")?,
                 key,
             )?;
             println!(
@@ -558,7 +569,7 @@ fn run() -> io::Result<()> {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
             let mut config = DaemonConfig::new(
                 &arguments.data_dir,
-                arguments.owner_id.unwrap(),
+                require_arg(arguments.owner_id, "--owner-id")?,
                 arguments.tenant_id,
                 &mut auth_secret,
             )?
@@ -707,7 +718,7 @@ fn run() -> io::Result<()> {
             entities.merge_overlay_fully()?;
             let metrics = create_incremental_backup_with_key(
                 entities.writer_engine_mut()?,
-                arguments.backup_dir.as_ref().unwrap(),
+                require_arg(arguments.backup_dir.as_ref(), "--backup-dir")?,
                 at_rest_key,
             )?;
             println!(
@@ -721,7 +732,7 @@ fn run() -> io::Result<()> {
         }
         "restore" => {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
-            let backup_dir = arguments.backup_dir.as_ref().unwrap();
+            let backup_dir = require_arg(arguments.backup_dir.as_ref(), "--backup-dir")?;
             if let Some(exact) = arguments.exact_backup_manifest.as_ref() {
                 let manifest = restore_exact_backup_with_key(
                     backup_dir,
@@ -747,8 +758,8 @@ fn run() -> io::Result<()> {
         "prune-backup" => {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
             let metrics = prune_backup_with_key(
-                arguments.backup_dir.as_ref().unwrap(),
-                arguments.retain_generations.unwrap(),
+                require_arg(arguments.backup_dir.as_ref(), "--backup-dir")?,
+                require_arg(arguments.retain_generations, "--retain-generations")?,
                 at_rest_key,
             )?;
             println!(
@@ -921,27 +932,12 @@ fn run() -> io::Result<()> {
             );
             return Ok(());
         }
-        "sql" => {
-            let mut query = String::new();
-            io::Read::read_to_string(&mut io::stdin().lock(), &mut query)?;
-            let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
-            let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
-            let response = tofu_db::tofusql::run_operator_query(
-                &mut database,
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
-                query.trim(),
-            )
-            .map_err(io::Error::other)?;
-            io::Write::write_all(&mut io::stdout().lock(), &response)?;
-            return Ok(());
-        }
         "backfill-integration-checkout-claims" => {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
             let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
             let progress = database.backfill_integration_checkout_claims(
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
+                require_arg(arguments.tenant_id, "--tenant-id")?,
+                require_arg(arguments.owner_id, "--owner-id")?,
                 arguments
                     .maximum_rows
                     .unwrap_or(MAX_LEGACY_CHECKOUT_BACKFILL),
@@ -961,8 +957,8 @@ fn run() -> io::Result<()> {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
             let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
             let progress = database.backfill_conversation_activity_candidates(
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
+                require_arg(arguments.tenant_id, "--tenant-id")?,
+                require_arg(arguments.owner_id, "--owner-id")?,
                 arguments
                     .maximum_rows
                     .unwrap_or(MAX_ACTIVITY_CANDIDATE_BACKFILL_ROWS_PER_TRANSACTION),
@@ -976,6 +972,61 @@ fn run() -> io::Result<()> {
                 progress.durable_sequence,
                 MAX_ACTIVITY_CANDIDATE_BACKFILL_ROWS_PER_TRANSACTION,
                 MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION
+            );
+            return Ok(());
+        }
+        "slim-storage" => {
+            let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
+            let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
+            let started = Instant::now();
+            let report = database.slim_conversation_storage(
+                require_arg(arguments.tenant_id, "--tenant-id")?,
+                require_arg(arguments.owner_id, "--owner-id")?,
+                arguments.conversation_id.as_deref(),
+                arguments.execute,
+            )?;
+            let elapsed_ms = started.elapsed().as_millis();
+            let total_reclaimed = report
+                .turn_bytes_reclaimed
+                .saturating_add(report.archive_bytes_reclaimed)
+                .saturating_add(report.ledger_bytes_reclaimed);
+            println!(
+                "format=tofu-db.storage-slim.v1 mode={} conversations_scanned={} turns_scanned={} turns_slimmed={} turn_bytes_before={} turn_bytes_after={} turn_bytes_reclaimed={} archives_scanned={} archives_slimmed={} archive_bytes_reclaimed={} ledger_frames_scanned={} ledger_blobs_reclaimed={} ledger_bytes_reclaimed={} total_bytes_reclaimed={} elapsed_ms={} durable_sequence={}",
+                if report.executed { "execute" } else { "plan" },
+                report.conversations_scanned,
+                report.turns_scanned,
+                report.turns_slimmed,
+                report.turn_bytes_before,
+                report.turn_bytes_after,
+                report.turn_bytes_reclaimed,
+                report.archives_scanned,
+                report.archives_slimmed,
+                report.archive_bytes_reclaimed,
+                report.ledger_frames_scanned,
+                report.ledger_blobs_reclaimed,
+                report.ledger_bytes_reclaimed,
+                total_reclaimed,
+                elapsed_ms,
+                report.durable_sequence,
+            );
+            return Ok(());
+        }
+        "ship-wal" => {
+            let replica_dir = arguments.backup_dir.as_deref().unwrap_or_else(|| usage());
+            let metrics =
+                tofu_db::wal_shipper::ship_incremental_wal(&arguments.data_dir, replica_dir)?;
+            println!(
+                "{}",
+                serde_json::to_string(&metrics).map_err(io::Error::other)?
+            );
+            return Ok(());
+        }
+        "verify-wal-replica" => {
+            let replica_dir = arguments.backup_dir.as_deref().unwrap_or_else(|| usage());
+            let verified = tofu_db::wal_shipper::verify_wal_replica(replica_dir)?;
+            println!(
+                "{}",
+                serde_json::to_string(&verified).map_err(io::Error::other)?
             );
             return Ok(());
         }

@@ -16,7 +16,9 @@ describes the system that runs now; Git history is the archive.
 ## Editing rules
 
 - Keep `README.md` and `catalog.json` useful as navigation. There is no
-  documentation catalog, length, link, prose, or generated-index gate.
+  automatic catalog, length or prose gate; `make docs-paths-check` validates
+  generated path/catalog references and `make package-map-check` validates crate
+  guides.
 - Update an authority document in the same change as the behavior or contract
   it describes. Reference guides may explain an authority but may not redefine
   it.
@@ -30,6 +32,19 @@ describes the system that runs now; Git history is the archive.
 
 ## Verification
 
-When architecture ownership changes, run
-`python3 scripts/check_architecture.py` and the focused contract tests named by
-the affected domain map.
+`docs/PACKAGE_MAP.md` is generated from the root workspace members plus
+`packages/**/Cargo.toml`; after adding,
+renaming, moving or re-describing a crate, run `make package-map` and
+`make package-map-check`. The check also fails a new first-party crate without
+an `AGENTS.md`/`README.md` owner guide, and a mixed-tail crate whose guide does
+not name every public module fails. `docs/crate_guides_baseline.json` is empty;
+keep it empty. `make package-map-baseline` is only a recovery tool after a
+deliberate owner decision, not a way to accept new debt.
+
+`docs/stale_paths_baseline.json` is empty: every tracked document must contain
+only live repository paths. Run `make docs-paths` for the report and
+`make docs-paths-check` in a gate. `make docs-paths-baseline` is only a recovery
+tool after a deliberate owner decision; do not accept new stale paths.
+
+When architecture ownership changes, run the owning crate's focused tests named
+by its `AGENTS.md` and `make contracts-check` when a wire contract changed.

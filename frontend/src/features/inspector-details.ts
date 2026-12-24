@@ -11,6 +11,7 @@ interface Ports {
   loading(kind: 'trace' | 'detached'): void;
   showTrace(data: unknown): void;
   messages(payload: InspectorPayload): boolean;
+  metadata(payload: InspectorPayload): boolean;
   back(pane: InspectorPane): void;
   failed(retry: () => void): void;
   feed(): void;
@@ -48,6 +49,10 @@ class InspectorDetails {
       return;
     }
     if (!pane.isCurrent()) return;
+    if (view?.payload?.metadataOnly === true && this.ports.metadata(view.payload)) {
+      this.ports.back(pane);
+      return;
+    }
     if (view?.payload?.messages && this.ports.messages(view.payload)) {
       this.ports.back(pane);
       return;

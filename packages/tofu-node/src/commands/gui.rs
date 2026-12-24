@@ -1,6 +1,6 @@
-//! GUI automation: `desktop_screenshot`, `desktop_gui_action`, `desktop_clipboard`.
+//! GUI automation: `desktop_step`, `desktop_screenshot`, `desktop_gui_action`, `desktop_clipboard`.
 //!
-//! Port of `lib/desktop_agent/_gui.py` (`cmd_screenshot_desktop`,
+//! Port of `packages/tofu-node/src` (`cmd_screenshot_desktop`,
 //! `cmd_gui_action`, `cmd_clipboard`) with the Python node's params and result
 //! fields. The pyautogui behaviour those handlers relied on (instant moves
 //! below 0.1 s, linear tweens, the corner fail-safe, the 0.1 s pause after an
@@ -15,9 +15,12 @@
 //! Without a graphical session every handler answers a `gui_unavailable: ...`
 //! error instead of failing later.
 
+mod ax_tree;
 mod keys;
 mod locate;
 mod scaling;
+mod step;
+mod stream;
 
 #[cfg(target_os = "linux")]
 mod x11;
@@ -42,11 +45,16 @@ use std::time::Duration;
 const PYAUTOGUI_MINIMUM_DURATION: f64 = 0.1;
 /// pyautogui's shortest sleep between two tween steps.
 const PYAUTOGUI_MINIMUM_SLEEP: f64 = 0.05;
-/// `pyautogui.PAUSE` as `_gui.py` sets it: the settle time after an action.
+/// `pyautogui.PAUSE` as `_gui` sets it: the settle time after an action.
 const PYAUTOGUI_PAUSE: Duration = Duration::from_millis(100);
-/// `img.save(buf, format='JPEG', quality=75)` in `_gui.py`.
+/// `img.save(buf, format='JPEG', quality=75)` in `_gui`.
 const JPEG_QUALITY: u8 = 75;
 const DEFAULT_CONFIDENCE: f64 = 0.8;
+/// Protocol/liveness ceilings preventing OOM or unbounded blocking from malformed inputs.
+const MAX_REGION_DIMENSION: i64 = 16_384;
+const MAX_REGION_PIXELS: i64 = 64_000_000;
+const MAX_ACTION_DURATION_SECS: f64 = 60.0;
+const MAX_CLICK_COUNT: i64 = 100;
 const FAIL_SAFE: &str = "Fail-safe triggered: the mouse pointer is in a corner of the screen. \
 Move it away from the corner to resume GUI automation.";
 
@@ -86,6 +94,14 @@ pub(crate) trait Desktop {
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
     }
+    /// Non-blocking hardware Escape key check for Skydive `Esc-Esc` human takeover.
+    fn esc_pressed(&mut self) -> bool {
+        false
+    }
+    /// Optional lightweight visual overlay cue at logical `(x, y)` during input.
+    fn show_overlay(&mut self, _x: i32, _y: i32, _label: &str) {}
+    /// Clear any transient visual overlay cue before capturing the final frame.
+    fn clear_overlay(&mut self) {}
 }
 
 fn error(message: impl Into<String>) -> Value {
@@ -98,6 +114,42 @@ fn outcome(result: Result<Value, String>) -> Value {
 
 pub fn screenshot(params: &Value) -> Value {
     outcome(platform::open().and_then(|mut desktop| screenshot_with(&mut desktop, params)))
+}
+
+pub(super) fn desktop_step(params: &Value, gui_enabled: &dyn Fn() -> bool) -> Value {
+    outcome(
+        platform::open()
+            .and_then(|mut desktop| step::execute_guarded(&mut desktop, params, gui_enabled)),
+    )
+}
+
+pub(super) fn desktop_ax_tree(params: &Value) -> Value {
+    ax_tree::inspect(params)
+}
+
+pub(super) fn desktop_stream_control(params: &Value, gui_enabled: &dyn Fn() -> bool) -> Value {
+    outcome(
+        platform::open().and_then(|mut desktop| stream::control(&mut desktop, params, gui_enabled)),
+    )
+}
+
+/// Best-effort display geometry probe for `node_manifest_v1.interactionFacts.displays`.
+pub(crate) fn probe_displays() -> Vec<Value> {
+    let Ok(mut desktop) = platform::open() else {
+        return Vec::new();
+    };
+    let Ok((w, h)) = desktop.size() else {
+        return Vec::new();
+    };
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    vec![json!({
+        "id": "primary",
+        "width": w,
+        "height": h,
+        "primary": true,
+    })]
 }
 
 pub fn gui_action(params: &Value) -> Value {
@@ -157,9 +209,18 @@ fn screenshot_with(desktop: &mut dyn Desktop, params: &Value) -> Result<Value, S
     if let Some(region) = region {
         img = crop(&img, region);
     }
+    encode_screenshot(img, max_dimension)
+}
+
+fn encode_screenshot(mut img: RgbImage, max_dimension: Option<f64>) -> Result<Value, String> {
+    if let Some(max_dim) = max_dimension {
+        if !max_dim.is_finite() || max_dim < 0.0 {
+            return Err("maxDimension must be a non-negative finite number".into());
+        }
+    }
     let (real_w, real_h) = (i64::from(img.width()), i64::from(img.height()));
     let (mut scaled_w, mut scaled_h, mut scale) = scaling::scaled_dimensions(real_w, real_h);
-    if let Some(max_dim) = max_dimension.filter(|m| *m != 0.0) {
+    if let Some(max_dim) = max_dimension.filter(|m| *m > 0.0) {
         let longest = scaled_w.max(scaled_h) as f64;
         if longest > max_dim {
             let ratio = max_dim / longest;
@@ -168,11 +229,13 @@ fn screenshot_with(desktop: &mut dyn Desktop, params: &Value) -> Result<Value, S
             scale *= ratio;
         }
     }
+    let target_w = u32::try_from(scaled_w).map_err(|_| "scaled screenshot width out of range")?;
+    let target_h = u32::try_from(scaled_h).map_err(|_| "scaled screenshot height out of range")?;
     if (scaled_w, scaled_h) != (real_w, real_h) {
         img = image::imageops::resize(
             &img,
-            scaled_w as u32,
-            scaled_h as u32,
+            target_w,
+            target_h,
             image::imageops::FilterType::CatmullRom,
         );
     }
@@ -202,13 +265,22 @@ fn parse_region(value: Option<&Value>) -> Result<Option<[i64; 4]>, String> {
     };
     let mut region = [0i64; 4];
     for (slot, item) in region.iter_mut().zip(items) {
-        *slot = item
+        let f = item
             .as_f64()
-            .map(|f| f as i64)
+            .filter(|v| v.is_finite() && *v >= f64::from(i32::MIN) && *v <= f64::from(i32::MAX))
             .ok_or("region must be [x, y, width, height]")?;
+        *slot = f as i64;
     }
     if region[2] <= 0 || region[3] <= 0 {
         return Err("region width and height must be positive".into());
+    }
+    if region[2] > MAX_REGION_DIMENSION
+        || region[3] > MAX_REGION_DIMENSION
+        || region[2]
+            .checked_mul(region[3])
+            .is_none_or(|px| px > MAX_REGION_PIXELS)
+    {
+        return Err("region dimensions exceed maximum allowed screenshot bounds".into());
     }
     Ok(Some(region))
 }
@@ -217,7 +289,10 @@ fn parse_region(value: Option<&Value>) -> Result<Option<[i64; 4]>, String> {
 fn crop(img: &RgbImage, [x, y, w, h]: [i64; 4]) -> RgbImage {
     let mut out = RgbImage::new(w as u32, h as u32);
     for (ox, oy, pixel) in out.enumerate_pixels_mut() {
-        let (sx, sy) = (x + i64::from(ox), y + i64::from(oy));
+        let (Some(sx), Some(sy)) = (x.checked_add(i64::from(ox)), y.checked_add(i64::from(oy)))
+        else {
+            continue;
+        };
         if sx >= 0 && sy >= 0 && sx < i64::from(img.width()) && sy < i64::from(img.height()) {
             *pixel = *img.get_pixel(sx as u32, sy as u32);
         }
@@ -248,8 +323,9 @@ fn optional_number(params: &Value, key: &str) -> Result<Option<f64>, String> {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_f64()
+            .filter(|f| f.is_finite())
             .map(Some)
-            .ok_or_else(|| format!("{key} must be a number")),
+            .ok_or_else(|| format!("{key} must be a finite number")),
     }
 }
 
@@ -298,16 +374,35 @@ fn integer(params: &Value, key: &str, default: i64) -> Result<i64, String> {
             .or_else(|| {
                 value
                     .as_f64()
-                    .filter(|f| f.fract() == 0.0)
+                    .filter(|f| {
+                        f.is_finite()
+                            && f.fract() == 0.0
+                            && *f >= (i64::MIN as f64)
+                            && *f <= (i64::MAX as f64)
+                    })
                     .map(|f| f as i64)
             })
             .ok_or_else(|| format!("{key} must be an integer")),
     }
 }
 
+fn bounded_duration(value: f64, key: &str) -> Result<f64, String> {
+    if !value.is_finite() || value < 0.0 || value > MAX_ACTION_DURATION_SECS {
+        return Err(format!(
+            "{key} must be between 0 and {MAX_ACTION_DURATION_SECS} seconds"
+        ));
+    }
+    Ok(value)
+}
+
 fn fail_safe(desktop: &mut dyn Desktop) -> Result<(), String> {
     let (w, h) = desktop.size()?;
-    let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
+    let corners = [
+        (0, 0),
+        (w.saturating_sub(1), 0),
+        (0, h.saturating_sub(1)),
+        (w.saturating_sub(1), h.saturating_sub(1)),
+    ];
     if corners.contains(&desktop.pointer()?) {
         return Err(FAIL_SAFE.into());
     }
@@ -318,23 +413,32 @@ fn fail_safe(desktop: &mut dyn Desktop) -> Result<(), String> {
 /// step per pixel of the longer axis unless that would sleep under the
 /// minimum sleep.
 fn move_over(desktop: &mut dyn Desktop, x: i32, y: i32, duration: f64) -> Result<(), String> {
+    let duration = bounded_duration(duration, "duration")?;
     if duration > PYAUTOGUI_MINIMUM_DURATION {
         let (start_x, start_y) = desktop.pointer()?;
-        let (dx, dy) = (f64::from(x - start_x), f64::from(y - start_y));
+        let (dx, dy) = (
+            f64::from(x) - f64::from(start_x),
+            f64::from(y) - f64::from(start_y),
+        );
         let mut steps = dx.abs().max(dy.abs());
         if steps > 0.0 {
             let mut pause = duration / steps;
             if pause < PYAUTOGUI_MINIMUM_SLEEP {
-                steps = (duration / PYAUTOGUI_MINIMUM_SLEEP).floor();
+                steps = (duration / PYAUTOGUI_MINIMUM_SLEEP).floor().max(1.0);
                 pause = duration / steps;
             }
-            for step in 0..steps as u32 {
-                let t = f64::from(step) / steps;
-                desktop.sleep(Duration::from_secs_f64(pause));
-                desktop.move_to(
-                    start_x + (dx * t).round() as i32,
-                    start_y + (dy * t).round() as i32,
-                )?;
+            if let Ok(sleep_dur) = Duration::try_from_secs_f64(pause) {
+                for step in 0..steps as u32 {
+                    let t = f64::from(step) / steps;
+                    desktop.sleep(sleep_dur);
+                    let nx = (f64::from(start_x) + (dx * t).round())
+                        .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+                        as i32;
+                    let ny = (f64::from(start_y) + (dy * t).round())
+                        .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+                        as i32;
+                    desktop.move_to(nx, ny)?;
+                }
             }
         }
     }
@@ -345,6 +449,21 @@ fn gui_action_with(
     desktop: &mut dyn Desktop,
     action: &str,
     params: &Value,
+) -> Result<Value, String> {
+    let result = apply_action(desktop, action, params, &|| Ok(()))?;
+    // Only the legacy API promises a fixed settle delay. A desktop step
+    // flushes events and returns the current observation immediately.
+    if action != "locate" {
+        desktop.sleep(PYAUTOGUI_PAUSE);
+    }
+    Ok(result)
+}
+
+fn apply_action(
+    desktop: &mut dyn Desktop,
+    action: &str,
+    params: &Value,
+    check_control: &dyn Fn() -> Result<(), String>,
 ) -> Result<Value, String> {
     let scale = match params.get("scale") {
         Some(value) => scale_override(value),
@@ -364,9 +483,12 @@ fn gui_action_with(
             let (x, y) = point("x", "y")?;
             let button = parse_button(params.get("button"))?;
             let clicks = integer(params, "clicks", 1)?;
+            if !(0..=MAX_CLICK_COUNT).contains(&clicks) {
+                return Err(format!("clicks must be between 0 and {MAX_CLICK_COUNT}"));
+            }
             fail_safe(desktop)?;
             desktop.move_to(x, y)?;
-            desktop.click(button, clicks.max(0) as u32)?;
+            desktop.click(button, clicks as u32)?;
             json!({"action": "click", "x": x, "y": y, "success": true})
         }
         "doubleclick" => {
@@ -384,15 +506,21 @@ fn gui_action_with(
             };
             // `typewrite(text, interval)` for ASCII, `write(text)` (no interval) otherwise.
             let interval = if text.is_ascii() {
-                number(params, "interval", 0.02)?
+                bounded_duration(number(params, "interval", 0.02)?, "interval")?
             } else {
                 0.0
             };
+            let interval_dur = if interval > 0.0 {
+                Duration::try_from_secs_f64(interval).ok()
+            } else {
+                None
+            };
             fail_safe(desktop)?;
             for c in text.chars() {
+                check_control()?;
                 desktop.type_char(c)?;
-                if interval > 0.0 {
-                    desktop.sleep(Duration::from_secs_f64(interval));
+                if let Some(dur) = interval_dur {
+                    desktop.sleep(dur);
                 }
             }
             json!({"action": "type", "chars": text.chars().count(), "success": true})
@@ -409,12 +537,20 @@ fn gui_action_with(
                 .map(|name| keys::parse(name).ok_or_else(|| format!("Unknown key: {name}")))
                 .collect::<Result<Vec<Key>, String>>()?;
             fail_safe(desktop)?;
+            let mut pressed = 0;
+            let mut result = Ok(());
             for key in &parsed {
-                desktop.key(key, true)?;
+                result = check_control().and_then(|()| desktop.key(key, true));
+                if result.is_err() {
+                    break;
+                }
+                pressed += 1;
             }
-            for key in parsed.iter().rev() {
-                desktop.key(key, false)?;
+            // Keep releasing modifiers even when another key fails.
+            for key in parsed[..pressed].iter().rev() {
+                result = result.and(desktop.key(key, false));
             }
+            result?;
             json!({"action": "hotkey", "keys": keys_param, "success": true})
         }
         "moveto" => {
@@ -426,6 +562,9 @@ fn gui_action_with(
         }
         "scroll" => {
             let amount = integer(params, "amount", -3)?;
+            if i16::try_from(amount).is_err() {
+                return Err("scroll amount out of range".into());
+            }
             let target = match (optional_number(params, "x")?, optional_number(params, "y")?) {
                 (Some(_), Some(_)) => Some(point("x", "y")?),
                 _ => None,
@@ -451,7 +590,6 @@ fn gui_action_with(
         }
         other => return Err(format!("Unknown GUI action: {other}")),
     };
-    desktop.sleep(PYAUTOGUI_PAUSE);
     Ok(value)
 }
 
@@ -528,13 +666,17 @@ fn with_clipboard<T>(
     let mut slot = CLIPBOARD
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot.is_none() {
-        platform::session()?;
-        *slot = Some(
-            arboard::Clipboard::new().map_err(|e| format!("gui_unavailable: clipboard: {e}"))?,
-        );
-    }
-    let result = op(slot.as_mut().expect("clipboard opened above"));
+    let clipboard = match slot.as_mut() {
+        Some(existing) => existing,
+        None => {
+            platform::session()?;
+            slot.insert(
+                arboard::Clipboard::new()
+                    .map_err(|e| format!("gui_unavailable: clipboard: {e}"))?,
+            )
+        }
+    };
+    let result = op(clipboard);
     if result.is_err() {
         *slot = None;
     }
@@ -552,298 +694,5 @@ fn with_clipboard<T>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A 1920x1080 screen recording the input it receives (the Python
-    /// `_FakePyAutoGUI`).
-    struct FakeDesktop {
-        size: (i32, i32),
-        pointer: (i32, i32),
-        events: Vec<String>,
-    }
-
-    impl FakeDesktop {
-        fn new() -> Self {
-            Self {
-                size: (1920, 1080),
-                pointer: (100, 100),
-                events: Vec::new(),
-            }
-        }
-    }
-
-    impl Desktop for FakeDesktop {
-        fn size(&mut self) -> Result<(i32, i32), String> {
-            Ok(self.size)
-        }
-        fn capture(&mut self) -> Result<RgbImage, String> {
-            let mut img = RgbImage::from_pixel(
-                self.size.0 as u32,
-                self.size.1 as u32,
-                image::Rgb([10, 20, 30]),
-            );
-            for y in 500..540 {
-                for x in 700..760 {
-                    img.put_pixel(
-                        x,
-                        y,
-                        image::Rgb([
-                            ((x * 7 + y * 3) % 256) as u8,
-                            (x % 256) as u8,
-                            (y * 5 % 256) as u8,
-                        ]),
-                    );
-                }
-            }
-            Ok(img)
-        }
-        fn pointer(&mut self) -> Result<(i32, i32), String> {
-            Ok(self.pointer)
-        }
-        fn move_to(&mut self, x: i32, y: i32) -> Result<(), String> {
-            self.pointer = (x, y);
-            self.events.push(format!("move {x},{y}"));
-            Ok(())
-        }
-        fn button(&mut self, button: Button, down: bool) -> Result<(), String> {
-            self.events
-                .push(format!("{button:?} {}", if down { "down" } else { "up" }));
-            Ok(())
-        }
-        fn scroll(&mut self, clicks: i64) -> Result<(), String> {
-            self.events.push(format!("scroll {clicks}"));
-            Ok(())
-        }
-        fn key(&mut self, key: &Key, down: bool) -> Result<(), String> {
-            self.events
-                .push(format!("{key:?} {}", if down { "down" } else { "up" }));
-            Ok(())
-        }
-        fn type_char(&mut self, c: char) -> Result<(), String> {
-            self.events.push(format!("type {c}"));
-            Ok(())
-        }
-        fn sleep(&mut self, _duration: Duration) {}
-    }
-
-    fn act(desktop: &mut FakeDesktop, params: Value) -> Value {
-        let action = params["action"].as_str().unwrap().to_string();
-        outcome(gui_action_with(desktop, &action, &params))
-    }
-
-    #[test]
-    fn screenshot_click_coordinate_loop_end_to_end() {
-        let mut desktop = FakeDesktop::new();
-        let shot = screenshot_with(&mut desktop, &json!({})).unwrap();
-        assert_eq!(
-            (shot["real_width"].as_i64(), shot["real_height"].as_i64()),
-            (Some(1920), Some(1080))
-        );
-        assert_eq!(
-            (shot["width"].as_i64(), shot["height"].as_i64()),
-            (Some(1024), Some(576))
-        );
-        assert_eq!(shot["format"], "jpeg");
-        assert_eq!(shot["scale"], json!(0.533333));
-        let jpeg = base64::engine::general_purpose::STANDARD
-            .decode(shot["base64"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(shot["size_bytes"].as_u64(), Some(jpeg.len() as u64));
-        let decoded = image::load_from_memory(&jpeg).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (1024, 576));
-
-        let (x, y) = (
-            shot["width"].as_i64().unwrap() / 2,
-            shot["height"].as_i64().unwrap() / 2,
-        );
-        let clicked = act(&mut desktop, json!({"action": "click", "x": x, "y": y}));
-        assert_eq!(
-            clicked,
-            json!({"action": "click", "x": 960, "y": 540, "success": true})
-        );
-        assert_eq!(desktop.events, ["move 960,540", "Left down", "Left up"]);
-    }
-
-    #[test]
-    fn screenshot_region_and_max_dimension() {
-        let mut desktop = FakeDesktop::new();
-        let shot = screenshot_with(&mut desktop, &json!({"region": [10, 20, 300, 200]})).unwrap();
-        assert_eq!(
-            (shot["width"].as_i64(), shot["height"].as_i64()),
-            (Some(300), Some(200))
-        );
-        assert_eq!(shot["scale"], json!(1.0));
-        let capped = screenshot_with(&mut desktop, &json!({"maxDimension": 512})).unwrap();
-        assert_eq!(
-            (capped["width"].as_i64(), capped["height"].as_i64()),
-            (Some(512), Some(288))
-        );
-        assert_eq!(capped["scale"], json!(0.266667));
-        let edge = screenshot_with(&mut desktop, &json!({"region": [1900, 1060, 40, 40]})).unwrap();
-        assert_eq!(
-            (edge["width"].as_i64(), edge["real_height"].as_i64()),
-            (Some(40), Some(40))
-        );
-        assert!(screenshot_with(&mut desktop, &json!({"region": [0, 0, 0, 10]})).is_err());
-        assert!(screenshot_with(&mut desktop, &json!({"maxDimension": "big"})).is_err());
-    }
-
-    #[test]
-    fn scale_override_sends_real_coordinates() {
-        let mut desktop = FakeDesktop::new();
-        let moved = act(
-            &mut desktop,
-            json!({"action": "moveto", "x": 333, "y": 444, "scale": 1, "duration": 0}),
-        );
-        assert_eq!(
-            moved,
-            json!({"action": "moveto", "x": 333, "y": 444, "success": true})
-        );
-        let halved = act(
-            &mut desktop,
-            json!({"action": "doubleclick", "x": 10, "y": 20, "scale": "0.5"}),
-        );
-        assert_eq!(halved["x"], 20);
-        assert_eq!(halved["y"], 40);
-        assert_eq!(
-            desktop.events[desktop.events.len() - 4..],
-            ["Left down", "Left up", "Left down", "Left up"]
-        );
-        let bogus = act(
-            &mut desktop,
-            json!({"action": "moveto", "x": 7, "y": 8, "scale": "x", "duration": 0}),
-        );
-        assert_eq!(
-            (bogus["x"].as_i64(), bogus["y"].as_i64()),
-            (Some(7), Some(8))
-        );
-    }
-
-    #[test]
-    fn moveto_tweens_like_pyautogui() {
-        let mut desktop = FakeDesktop::new();
-        act(
-            &mut desktop,
-            json!({"action": "moveto", "x": 512, "y": 288, "duration": 0.3}),
-        );
-        // 0.3 s over 860 px would sleep < 0.05 s per step: int(0.3 / 0.05) == 5 steps, then the target.
-        assert_eq!(desktop.events.len(), 6);
-        assert_eq!(desktop.events[0], "move 100,100");
-        assert_eq!(desktop.events.last().unwrap(), "move 960,540");
-    }
-
-    #[test]
-    fn drag_scroll_type_and_hotkey() {
-        let mut desktop = FakeDesktop::new();
-        let drag = act(
-            &mut desktop,
-            json!({"action": "drag", "x1": 10, "y1": 10, "x2": 20, "y2": 10, "duration": 0, "scale": 1}),
-        );
-        assert_eq!(drag["from"], json!([10, 10]));
-        assert_eq!(drag["to"], json!([20, 10]));
-        assert_eq!(
-            desktop.events,
-            ["move 10,10", "Left down", "move 20,10", "Left up"]
-        );
-
-        desktop.events.clear();
-        let scroll = act(
-            &mut desktop,
-            json!({"action": "scroll", "amount": 5, "x": 100, "y": 100, "scale": 1}),
-        );
-        assert_eq!(
-            scroll,
-            json!({"action": "scroll", "amount": 5, "success": true})
-        );
-        assert_eq!(desktop.events, ["move 100,100", "scroll 5"]);
-
-        let typed = act(&mut desktop, json!({"action": "type", "text": "hé!"}));
-        assert_eq!(typed["chars"], 3);
-        let hotkey = act(
-            &mut desktop,
-            json!({"action": "hotkey", "keys": ["ctrl", "Shift", "t"]}),
-        );
-        assert_eq!(hotkey["keys"], json!(["ctrl", "Shift", "t"]));
-        let tail = &desktop.events[desktop.events.len() - 6..];
-        assert!(
-            tail[0].contains("Ctrl") && tail[0].ends_with("down"),
-            "{tail:?}"
-        );
-        assert!(
-            tail[5].contains("Ctrl") && tail[5].ends_with("up"),
-            "{tail:?}"
-        );
-        let unknown = act(
-            &mut desktop,
-            json!({"action": "hotkey", "keys": ["ctrl", "hyperdrive"]}),
-        );
-        assert_eq!(unknown["error"], "Unknown key: hyperdrive");
-        let button = act(&mut desktop, json!({"action": "click", "button": "thumb"}));
-        assert!(button["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("button argument must be one of"));
-    }
-
-    #[test]
-    fn fail_safe_refuses_when_the_pointer_is_in_a_corner() {
-        let mut desktop = FakeDesktop::new();
-        desktop.pointer = (1919, 0);
-        let refused = act(&mut desktop, json!({"action": "click", "x": 5, "y": 5}));
-        assert_eq!(refused["error"], FAIL_SAFE);
-        assert!(desktop.events.is_empty());
-    }
-
-    #[test]
-    fn locate_reports_scaled_and_real_centres() {
-        let mut desktop = FakeDesktop::new();
-        let screen = desktop.capture().unwrap();
-        let needle = image::imageops::crop_imm(&screen, 700, 500, 60, 40).to_image();
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgb8(needle)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
-        let found = act(&mut desktop, json!({"action": "locate", "image": encoded}));
-        assert_eq!(found["found"], true, "{found}");
-        assert_eq!(found["region"], json!([700, 500, 60, 40]));
-        assert_eq!(
-            (found["real_x"].as_i64(), found["real_y"].as_i64()),
-            (Some(730), Some(520))
-        );
-        assert_eq!(
-            (found["x"].as_i64(), found["y"].as_i64()),
-            (Some(389), Some(277))
-        );
-        let missing = act(&mut desktop, json!({"action": "locate"}));
-        assert_eq!(
-            missing["error"],
-            "image (base64) required for locate action"
-        );
-        let garbage = act(&mut desktop, json!({"action": "locate", "image": "!!!"}));
-        assert!(garbage["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("invalid base64 image"));
-    }
-
-    #[test]
-    fn unknown_actions_are_refused_before_touching_the_display() {
-        assert_eq!(
-            gui_action(&json!({"action": "teleport"}))["error"],
-            "Unknown GUI action: teleport"
-        );
-        assert_eq!(gui_action(&json!({}))["error"], "Unknown GUI action: None");
-        assert_eq!(
-            clipboard(&json!({"action": "cut"}))["error"],
-            "Unknown clipboard action: cut"
-        );
-        assert!(
-            clipboard(&json!({"action": "write", "content": [1]}))["error"]
-                .as_str()
-                .unwrap()
-                .ends_with("not list")
-        );
-    }
-}
+#[path = "gui_tests.rs"]
+mod tests;

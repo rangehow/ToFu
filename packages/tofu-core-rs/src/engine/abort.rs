@@ -1,8 +1,8 @@
 //! Who stopped a Turn: the one `ABORT_CAUSES` table.
 //!
-//! Replaces `lib/turn_verdict/__init__.py` (`ABORT_CAUSES`, `abort_cause`,
+//! Replaces `packages/tofu-core-utils/src` (`ABORT_CAUSES`, `abort_cause`,
 //! `system_abort_label`, `_SYSTEM_STOP_VERDICTS`) and the stop branch of
-//! `lib/tasks_pkg/orchestrator/_finalize.py::_settle_post_loop_finish_reason`
+//! `packages/tofu-core-rs/src/engine`
 //! (docs/contracts/TURN_SETTLEMENT.md, "Abort causes").
 //!
 //! Entry points: `abort_cause` (the cause record of an abort reason; an
@@ -46,6 +46,13 @@ const SERVER_RESTART: AbortCause = AbortCause {
     label: "server restart",
     error_kind: None,
 };
+/// A planned restart that force-settled a still-running attempt: the same
+/// resumable restart verdict, labelled as the plan it is.
+const PLANNED_RESTART_CAUSE: AbortCause = AbortCause {
+    initiator: AbortInitiator::ServerRestart,
+    label: "planned restart",
+    error_kind: None,
+};
 const STORAGE_FENCE: AbortCause = AbortCause {
     initiator: AbortInitiator::StorageFence,
     label: "storage authority fence ({reason})",
@@ -55,6 +62,10 @@ const STORAGE_FENCE: AbortCause = AbortCause {
 pub const DISPATCH_GRANT_REVOKED: &str = "dispatch_grant_revoked";
 pub const DISPATCH_AUTHORITY_LOST: &str = "dispatch_authority_lost";
 pub const RESTART_RECOVERY: &str = "restart_recovery";
+/// The reason a bounded restart drain stamps on every attempt still running
+/// when a planned restart's budget expired (`engine::restart_drain`): the stop
+/// names the plan instead of reading as an arbitrary cancellation.
+pub const PLANNED_RESTART: &str = "planned_restart";
 pub const STOPPED_ELSEWHERE: &str = "attempt_stopped_by_user";
 pub const STUCK_NO_PROGRESS: &str = "stuck_no_progress";
 pub const LEAD_HOLD: &str = "lead_hold";
@@ -65,6 +76,8 @@ pub const AWAITING_USER_ACTION: &str = "awaiting_user_action";
 /// activity row all read this one table.
 pub const ABORT_CAUSES: &[(&str, AbortCause)] = &[
     ("user_abort", PERSON),
+    ("sigterm", PERSON),
+    ("sigint", PERSON),
     (STOPPED_ELSEWHERE, PERSON),
     ("send_abort_race", PERSON),
     ("conversation_deleted", PERSON),
@@ -74,6 +87,7 @@ pub const ABORT_CAUSES: &[(&str, AbortCause)] = &[
     ("real_message_preempts_vu", PERSON),
     ("server_shutdown", SERVER_RESTART),
     (RESTART_RECOVERY, SERVER_RESTART),
+    (PLANNED_RESTART, PLANNED_RESTART_CAUSE),
     (
         LEAD_HOLD,
         AbortCause {
@@ -135,6 +149,15 @@ pub const ABORT_CAUSES: &[(&str, AbortCause)] = &[
             error_kind: Some("bad_request"),
         },
     ),
+    // Cancellation causes (`engine::cancel_cause`). Cancelling project work
+    // ends the attempt as a person-owned stop — interrupted, resumable by
+    // redispatch, never an internal fault — so the settlement verdict matches
+    // the free-text-only contract these rows replace.
+    (crate::engine::cancel_cause::COORDINATOR_CANCEL, PERSON),
+    (crate::engine::cancel_cause::SUPERSEDED, PERSON),
+    (crate::engine::cancel_cause::USER_STOP, PERSON),
+    (crate::engine::cancel_cause::BUDGET, PERSON),
+    (crate::engine::cancel_cause::UNSPECIFIED, PERSON),
 ];
 
 /// The answer of `abort_cause`. `unregistered` is true for a non-empty reason
@@ -147,10 +170,36 @@ pub struct AbortLookup {
     pub unregistered: bool,
 }
 
+/// The `cause` a restart stamps on the settlement of an attempt it interrupted
+/// (`stop_verdict`): the value a successor reads back as `_resumeSource.cause`.
+pub const SERVER_RESTART_CAUSE: &str = "server_restart";
+
+/// True when `cause` names a restart: the restart settlement cause above, or
+/// any registered reason a restart stamps (`planned_restart`,
+/// `server_shutdown`, `restart_recovery`). A person's stop is never one, so a
+/// mutating effect it interrupted stays uncertain.
+pub fn names_restart(cause: &str) -> bool {
+    !cause.is_empty()
+        && (cause == SERVER_RESTART_CAUSE
+            || abort_cause(cause).cause.initiator == AbortInitiator::ServerRestart)
+}
+
 /// The registered cause of an abort reason; a person's Stop when none was
 /// stamped or the stamp has no row.
+///
+/// A structured cancellation (`engine::cancel_cause`, e.g.
+/// `cancelled (coordinator_cancel) by conversation=c turn=t tool=x`) carries
+/// its cause plus the actor; the cause is a registered row, so the reason is
+/// attributed rather than flagged as unregistered.
 pub fn abort_cause(reason: &str) -> AbortLookup {
-    match ABORT_CAUSES.iter().find(|(name, _)| *name == reason) {
+    let structured = crate::engine::cancel_cause::cause_of(reason);
+    let row = ABORT_CAUSES
+        .iter()
+        .find(|(name, _)| *name == reason)
+        .or_else(|| {
+            structured.and_then(|cause| ABORT_CAUSES.iter().find(|(name, _)| *name == cause))
+        });
+    match row {
         Some((_, cause)) => AbortLookup {
             cause: *cause,
             unregistered: false,
@@ -375,8 +424,21 @@ mod tests {
             | "human_stop"
             | "superseded_by_human"
             | "real_message_preempts_vu"
-            | "user_abort" => fixed(PERSON_ROW),
+            | "user_abort"
+            | "sigterm"
+            | "sigint"
+            | "coordinator_cancel"
+            | "superseded"
+            | "user_stop"
+            | "budget"
+            | "unspecified" => fixed(PERSON_ROW),
             "server_shutdown" | "restart_recovery" => fixed(RESTART_ROW),
+            "planned_restart" => fixed((
+                ("interrupted", "server_restart", "system_recovery"),
+                "planned restart",
+                "aborted",
+                None,
+            )),
             "lead_hold" => fixed((
                 ("interrupted", "lead_hold", "system_recovery"),
                 "project lead hold",
@@ -429,7 +491,7 @@ mod tests {
 
     /// Row "One `ABORT_CAUSES` table" (docs/RUST_REWRITE_EVIDENCE.md,
     /// "Behaviours that are easy to lose"); pins the `ATTRIBUTION` table of
-    /// `tests/turn_lifecycle/test_abort_cause_table.py::
+    /// `packages/tofu-turn-lifecycle/tests::
     /// test_each_stamped_abort_reason_is_attributed_the_same_at_every_site`
     /// (verdict, label, post-loop finish reason and envelope kind).
     #[test]
@@ -453,17 +515,20 @@ mod tests {
     }
 
     /// Row "One `ABORT_CAUSES` table"; pins
-    /// `test_abort_cause_table.py::test_every_registered_abort_reason_has_its_attribution_pinned`
-    /// against the Python table size (22 rows in `lib/turn_verdict/__init__.py`).
+    /// `test_abort_cause_table::test_every_registered_abort_reason_has_its_attribution_pinned`
+    /// against the Python table size (22 rows in `packages/tofu-core-utils/src`).
     #[test]
     fn the_table_has_one_row_per_reason_with_no_duplicates() {
         let names: HashSet<&str> = ABORT_CAUSES.iter().map(|(n, _)| *n).collect();
         assert_eq!(names.len(), ABORT_CAUSES.len());
-        assert_eq!(ABORT_CAUSES.len(), 22);
+        // 23 rows of the pre-existing vocabulary plus the 5 cancellation
+        // causes of `engine::cancel_cause` plus 2 POSIX headless signals
+        // (`sigterm`, `sigint`).
+        assert_eq!(ABORT_CAUSES.len(), 30);
     }
 
     /// Row "an unknown reason reads as a person's Stop and logs ERROR once";
-    /// pins `test_abort_cause_table.py::
+    /// pins `test_abort_cause_table::
     /// test_an_unregistered_reason_reads_as_a_person_and_is_reported_once`.
     #[test]
     fn an_unregistered_reason_reads_as_a_person_and_is_reported_once() {
@@ -483,7 +548,7 @@ mod tests {
         assert!(!reported.first_report(&unstamped, ""));
     }
 
-    /// Pins `test_abort_cause_table.py::
+    /// Pins `test_abort_cause_table::
     /// test_the_tool_loop_breaker_fails_the_turn_without_inviting_a_retry`.
     #[test]
     fn the_tool_loop_breaker_fails_the_turn_without_inviting_a_retry() {
@@ -498,7 +563,7 @@ mod tests {
     }
 
     /// A dispatch-authority stop names its provenance and is non-retryable
-    /// (`_finalize.py` DISPATCH_AUTHORITY branch).
+    /// (`_finalize` DISPATCH_AUTHORITY branch).
     #[test]
     fn a_dispatch_authority_stop_is_not_a_manual_stop_and_not_retryable() {
         let stop = post_loop_stop(DISPATCH_GRANT_REVOKED, "stop", "by coordinator c1");
@@ -512,6 +577,40 @@ mod tests {
         assert_eq!(
             envelope.raw,
             "abort_reason=dispatch_grant_revoked finish=stop"
+        );
+    }
+
+    /// A structured cancellation carries its cause plus actor and reads as a
+    /// registered person-owned stop, so the settlement records an attributed
+    /// interruption instead of flagging an unregistered reason.
+    #[test]
+    fn a_structured_cancellation_reads_as_a_registered_person_stop() {
+        let reason = crate::engine::cancel_cause::CancelRecord::new(
+            crate::engine::cancel_cause::COORDINATOR_CANCEL,
+            crate::engine::cancel_cause::CancelActor::new(
+                "conv-a",
+                "turn-1",
+                crate::engine::cancel_cause::CANCEL_TOOL,
+            ),
+            "we changed our mind",
+        )
+        .encode();
+        let lookup = abort_cause(&reason);
+        assert_eq!(lookup.cause, abort_cause("user_abort").cause);
+        assert!(
+            !lookup.unregistered,
+            "{reason:?} must be a registered reason"
+        );
+        assert_eq!(system_abort_label(&reason), "");
+        let verdict = stop_verdict(&reason);
+        assert_eq!(
+            (verdict.status, verdict.cause.as_str()),
+            (TurnStatus::Interrupted, "user_abort")
+        );
+        assert_eq!(post_loop_stop(&reason, "stop", "").finish_reason, "aborted");
+        assert!(
+            !UnregisteredAbortReasons::default().first_report(&lookup, &reason),
+            "an attributed cancellation must not be reported as unregistered"
         );
     }
 

@@ -76,7 +76,7 @@ pub fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn asset_metadata(raw: &Value, label: &str) -> Result<Value, RpcError> {
+fn asset_metadata(raw: &Value, label: &str) -> Result<serde_json::Map<String, Value>, RpcError> {
     let license_name = py_str_or_empty(raw.get("license")).trim().to_string();
     let source_url = py_str_or_empty(raw.get("source_url")).trim().to_string();
     let attribution = py_str_or_empty(raw.get("attribution")).trim().to_string();
@@ -102,12 +102,15 @@ fn asset_metadata(raw: &Value, label: &str) -> Result<Value, RpcError> {
             "{label}: CC-BY audio requires attribution text"
         )));
     }
-    Ok(json!({
-        "title": py_str_or_empty(raw.get("title")).trim(),
-        "license": license_name,
-        "source_url": source_url,
-        "attribution": attribution,
-    }))
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "title".to_string(),
+        json!(py_str_or_empty(raw.get("title")).trim()),
+    );
+    meta.insert("license".to_string(), json!(license_name));
+    meta.insert("source_url".to_string(), json!(source_url));
+    meta.insert("attribution".to_string(), json!(attribution));
+    Ok(meta)
 }
 
 fn resolve_local_asset(path_val: Option<&Value>, base_dir: &str) -> Result<String, RpcError> {
@@ -148,8 +151,8 @@ fn resolve_local_asset(path_val: Option<&Value>, base_dir: &str) -> Result<Strin
 fn stage_asset(
     path: &str,
     stage_dir: &str,
-    staged: &mut HashMap<String, Value>,
-) -> Result<Value, RpcError> {
+    staged: &mut HashMap<String, serde_json::Map<String, Value>>,
+) -> Result<serde_json::Map<String, Value>, RpcError> {
     let sha = sha256_file(Path::new(path))
         .map_err(|e| RpcError::value_error(format!("cannot hash audio asset {path}: {e}")))?;
     if let Some(existing) = staged.get(&sha) {
@@ -171,11 +174,13 @@ fn stage_asset(
             .map_err(|e| RpcError::value_error(format!("cannot commit staged audio asset: {e}")))?;
     }
     let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    let rec = json!({
-        "asset_path": dest.to_string_lossy().into_owned(),
-        "sha256": sha,
-        "bytes": bytes,
-    });
+    let mut rec = serde_json::Map::new();
+    rec.insert(
+        "asset_path".to_string(),
+        json!(dest.to_string_lossy().into_owned()),
+    );
+    rec.insert("sha256".to_string(), json!(sha));
+    rec.insert("bytes".to_string(), json!(bytes));
     staged.insert(sha, rec.clone());
     Ok(rec)
 }
@@ -479,7 +484,7 @@ pub fn normalise_audio_plan(
     for s in scenes {
         scenes_by_id.insert(py_str_or_empty(s.get("id")), s);
     }
-    let mut staged: HashMap<String, Value> = HashMap::new();
+    let mut staged: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
     let beat_sync_mode = {
         let s = py_str_or_empty(plan_obj.get("beat_sync_mode")).to_ascii_lowercase();
         if s.is_empty() {
@@ -515,12 +520,8 @@ pub fn normalise_audio_plan(
         let staged_asset = stage_asset(&source, stage_dir, &mut staged)?;
         let meta = asset_metadata(bgm, "bgm")?;
         let mut m = serde_json::Map::new();
-        for (k, v) in staged_asset.as_object().unwrap() {
-            m.insert(k.clone(), v.clone());
-        }
-        for (k, v) in meta.as_object().unwrap() {
-            m.insert(k.clone(), v.clone());
-        }
+        m.extend(staged_asset);
+        m.extend(meta);
         m.insert(
             "gain_db".to_string(),
             json!(clamped_number(bgm.get("gain_db"), -12.0, -60.0, 6.0)),
@@ -614,12 +615,8 @@ pub fn normalise_audio_plan(
         let mut cm = serde_json::Map::new();
         cm.insert("id".to_string(), json!(cue_id));
         cm.insert("kind".to_string(), json!(kind));
-        for (k, v) in staged_asset.as_object().unwrap() {
-            cm.insert(k.clone(), v.clone());
-        }
-        for (k, v) in meta.as_object().unwrap() {
-            cm.insert(k.clone(), v.clone());
-        }
+        cm.extend(staged_asset);
+        cm.extend(meta);
         cm.insert("target_s".to_string(), json!(py_round(target, 6)));
         cm.insert("start_s".to_string(), json!(py_round(start, 6)));
         cm.insert("peak_offset_s".to_string(), json!(py_round(peak, 6)));
@@ -1080,4 +1077,211 @@ pub fn mix_args(
         output.to_string(),
     ]);
     Ok((args, graph))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-media-audio-cues-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn beat_grid_and_beat_alignment_enforce_bpm_observation_and_drift_thresholds() {
+        let verified = beat_grid(Some(&json!({
+            "bpm": 120.0,
+            "offset_s": 0.5,
+            "verified": true,
+            "first_beat_valid": true,
+            "beat_observations_s": [0.500, 1.002, 1.499, 2.001, 2.500]
+        })))
+        .expect("verified beat grid");
+        assert_eq!(verified["verified"], json!(true));
+        assert_eq!(verified["first_beat_valid"], json!(true));
+        assert!(verified["max_residual_ms"].as_f64().unwrap() <= 3.0);
+
+        // Bad BPM fails closed.
+        let bad_bpm = beat_grid(Some(&json!({"bpm": 10.0}))).unwrap_err();
+        assert_eq!(bad_bpm.error_type, "ValueError");
+        assert_eq!(bad_bpm.message, "beat_grid bpm must be between 20 and 300");
+
+        // Verified grid with <4 observations fails closed.
+        let few_obs = beat_grid(Some(&json!({
+            "bpm": 120.0,
+            "verified": true,
+            "first_beat_valid": true,
+            "beat_observations_s": [0.0, 0.5, 1.0]
+        })))
+        .unwrap_err();
+        assert_eq!(few_obs.error_type, "ValueError");
+        assert_eq!(
+            few_obs.message,
+            "verified beat_grid requires at least 4 beat observations"
+        );
+
+        // Verified grid with large residual fails closed.
+        let noisy = beat_grid(Some(&json!({
+            "bpm": 120.0,
+            "offset_s": 0.0,
+            "verified": true,
+            "first_beat_valid": true,
+            "beat_observations_s": [0.0, 0.5, 1.0, 1.6]
+        })))
+        .unwrap_err();
+        assert_eq!(noisy.error_type, "ValueError");
+        assert!(
+            noisy.message.contains("residual<=15ms"),
+            "{}",
+            noisy.message
+        );
+
+        // Beat alignment checks scene transition starts against verified grid.
+        let scenes = vec![
+            json!({"id": "s1", "timeline_start_s": 0.0, "transition_in_duration_s": 0.0}),
+            json!({"id": "s2", "timeline_start_s": 2.01, "transition_in_duration_s": 0.3}),
+            json!({"id": "s3", "timeline_start_s": 4.20, "transition_in_duration_s": 0.3}),
+        ];
+        let align = beat_alignment(&verified, &scenes, "audit", 30.0);
+        assert_eq!(align["checked"], json!(2));
+        assert_eq!(align["failed"], json!(1));
+        assert_eq!(align["status"], json!("failed"));
+        assert_eq!(align["items"][0]["ok"], json!(true));
+        assert_eq!(align["items"][1]["ok"], json!(false));
+    }
+
+    #[test]
+    fn normalise_audio_plan_stages_assets_refuses_escape_and_builds_mix_graph() {
+        let dir = temp_dir("plan");
+        let audio_dir = dir.join("audio");
+        let stage_dir = dir.join("staged");
+        std::fs::create_dir_all(&audio_dir).expect("audio dir");
+        std::fs::write(audio_dir.join("bgm.wav"), b"RIFF-bgm").expect("write bgm");
+        std::fs::write(audio_dir.join("hit.wav"), b"RIFF-hit").expect("write hit");
+
+        let scenes = vec![json!({"id": "s1", "timeline_start_s": 0.0, "content_duration_s": 6.0})];
+        let plan = json!({
+            "version": AUDIO_CONTRACT_VERSION,
+            "beat_sync_mode": "off",
+            "bgm": {
+                "asset": "audio/bgm.wav",
+                "title": "Opening Pulse",
+                "license": "CC-BY-4.0",
+                "source_url": "https://example.com/bgm",
+                "attribution": "Studio Demo",
+                "gain_db": -12.0,
+                "fade_in_s": 0.5,
+                "fade_out_s": 1.0,
+                "loop": true
+            },
+            "cues": [{
+                "id": "impact-1",
+                "kind": "impact",
+                "asset": "audio/hit.wav",
+                "license": "original",
+                "scene_id": "s1",
+                "progress": 0.5,
+                "duration_s": 1.0,
+                "gain_db": -6.0
+            }]
+        });
+
+        let norm = normalise_audio_plan(
+            &plan,
+            &scenes,
+            dir.to_str().unwrap(),
+            stage_dir.to_str().unwrap(),
+            6.0,
+        )
+        .expect("normalise valid plan");
+        assert!(Path::new(norm["bgm"]["asset_path"].as_str().unwrap()).is_file());
+        assert_eq!(norm["cues"][0]["start_s"], json!(3.0));
+
+        let attr = format_audio_attribution(&norm);
+        assert!(
+            attr.contains("Opening Pulse") && attr.contains("Studio Demo"),
+            "{attr}"
+        );
+
+        let (args, graph) = mix_args("ffmpeg", "v.mp4", "narr.wav", &norm, "out.mp4").expect("mix");
+        assert!(args.contains(&"-stream_loop".to_string()));
+        assert!(graph.contains("sidechaincompress"), "{graph}");
+        assert!(graph.contains("adelay=3000:all=1"), "{graph}");
+        assert!(graph.contains("amix=inputs=3"), "{graph}");
+
+        // Empty tracks mix fails closed.
+        let empty_err = mix_args(
+            "ffmpeg",
+            "v.mp4",
+            "",
+            &json!({"program_duration_s": 5.0}),
+            "out.mp4",
+        )
+        .unwrap_err();
+        assert_eq!(empty_err.error_type, "ValueError");
+        assert_eq!(empty_err.message, "audio mix has no tracks");
+
+        // Path traversal and remote URLs are strictly refused.
+        let mut esc_plan = plan.clone();
+        esc_plan["bgm"]["asset"] = json!("../../etc/passwd");
+        let esc_err = normalise_audio_plan(
+            &esc_plan,
+            &scenes,
+            dir.to_str().unwrap(),
+            stage_dir.to_str().unwrap(),
+            6.0,
+        )
+        .unwrap_err();
+        assert_eq!(esc_err.error_type, "ValueError");
+        assert!(
+            esc_err.message.contains("escapes its plan directory"),
+            "{}",
+            esc_err.message
+        );
+
+        let mut remote_plan = plan.clone();
+        remote_plan["bgm"]["asset"] = json!("https://example.com/bgm.wav");
+        let rem_err = normalise_audio_plan(
+            &remote_plan,
+            &scenes,
+            dir.to_str().unwrap(),
+            stage_dir.to_str().unwrap(),
+            6.0,
+        )
+        .unwrap_err();
+        assert_eq!(rem_err.error_type, "ValueError");
+        assert_eq!(
+            rem_err.message,
+            "audio assets must be local; runtime downloads are forbidden"
+        );
+
+        // CC-BY without attribution is refused.
+        let mut no_attr = plan;
+        no_attr["bgm"]["attribution"] = json!("");
+        let attr_err = normalise_audio_plan(
+            &no_attr,
+            &scenes,
+            dir.to_str().unwrap(),
+            stage_dir.to_str().unwrap(),
+            6.0,
+        )
+        .unwrap_err();
+        assert_eq!(attr_err.error_type, "ValueError");
+        assert!(attr_err
+            .message
+            .contains("CC-BY audio requires attribution text"));
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 }

@@ -6,6 +6,8 @@ import type { ToolInventorySnapshot } from './settings/tools-inventory';
 import {
   createConversationToolsController,
   type ObservedConversationTool,
+  type SelectableToolProfile,
+  type ToolProfile,
 } from './conversation-tools/controller';
 import '../styles/application/38-conversation-tools.css';
 
@@ -48,10 +50,23 @@ function collectObservedConversationTools(): readonly ObservedConversationTool[]
 }
 
 const listeners = new Set<(rules: readonly string[]) => void>();
+const profileListeners = new Set<(profile: ToolProfile) => void>();
+function normalizeToolProfile(raw: unknown): ToolProfile {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (clean === 'minimal' || clean === 'minimal_coding' || clean === 'minimal-coding') return 'minimal';
+  if (clean === 'coding' || clean === 'coding_with_search' || clean === 'coding-with-search') return 'coding';
+  return 'full';
+}
 Object.assign(featureRegistry, {
   _onConversationDisabledToolsChanged: (rules: readonly string[]) => {
-    for (const cb of listeners) {
+    for (const cb of [...listeners]) {
       try { cb(rules); } catch { /* Listener failure cannot block composer updates. */ }
+    }
+  },
+  _onConversationToolProfileChanged: (profile: unknown) => {
+    const normalized = normalizeToolProfile(profile);
+    for (const cb of [...profileListeners]) {
+      try { cb(normalized); } catch { /* Listener failure cannot block composer updates. */ }
     }
   },
 });
@@ -82,6 +97,18 @@ const controller = createConversationToolsController({
   onDisabledToolsChanged: (cb) => {
     listeners.add(cb);
     return () => { listeners.delete(cb); };
+  },
+  getToolProfile: () => {
+    const fn = getFeatureBinding('getConversationToolProfile');
+    return typeof fn === 'function' ? normalizeToolProfile(fn()) : 'full';
+  },
+  setToolProfile: (profile: SelectableToolProfile) => {
+    const fn = getFeatureBinding('setConversationToolProfile');
+    return typeof fn === 'function' ? Boolean(fn(profile)) : false;
+  },
+  onToolProfileChanged: (cb) => {
+    profileListeners.add(cb);
+    return () => { profileListeners.delete(cb); };
   },
 });
 

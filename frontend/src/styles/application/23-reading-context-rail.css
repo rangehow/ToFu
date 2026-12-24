@@ -16,8 +16,12 @@
  * track, so opening a conversation never paints the column centered and then
  * shifts it when the round's input Turn lands. The composer keeps its
  * left-edge lock on the same grant (02-composer-geometry.css). */
-.chat-inner:not(:has([data-turn-context-rail]:not([data-turn-context-rail="absent"]))),
-.chat-container:not(:has([data-turn-context-rail]:not([data-turn-context-rail="absent"]))) ~ .input-area > .input-inner {
+/* The Surface reconciler mirrors `data-turn-context-rail-active="true"` onto
+ * `.chat-inner` and `.chat-container` whenever the latch is `present` or
+ * `pending`, giving O(1) track reservation with zero subtree `:has()` style
+ * invalidation on streaming commits. */
+.chat-inner:not([data-turn-context-rail-active="true"]),
+.chat-container:not([data-turn-context-rail-active="true"]) ~ .input-area > .input-inner {
   --rail-w: 0px !important;
   --rail-gap: 0px !important;
 }
@@ -100,19 +104,23 @@
   pointer-events: auto;
 }
 
-/* The track extends beyond its host's border box, so rail hosts drop
- * content-visibility's paint containment and keep layout+style; layout
- * containment also keeps that overflow out of the transcript's scroll
- * extent. */
-.message:has(> .turn-ctx) { content-visibility: visible; contain: layout style; }
 /* Populated rail hosts sit above later transparent Turn boxes so real
- * pointer clicks reach the rail's controls. */
-.message:has(> .turn-ctx:not([hidden])) { z-index: var(--z-turn-context); }
+ * pointer clicks reach the rail's controls (O(1) data-attr written by
+ * surface-turn-renderer.ts; never a subtree `:has()` selector). */
+.message[data-has-context-rail="true"] { z-index: var(--z-turn-context); }
 
 /* No track (narrow pane, inspector drawer open): the facts fold into one line
  * under the message header instead. */
 .turn-ctx { display: none; }
 @container chatpane (min-width: 1056px) {
+  /* Lift `content-visibility: auto` ONLY on the 1-3 turns whose rail track
+   * currently covers or intersects the viewport (`data-tctx-in-view="true"`
+   * maintained by IntersectionObserver in info-rail.js). All other off-screen
+   * turns keep `content-visibility: auto` from 01-message-surfaces.css. */
+  .message[data-has-context-rail="true"][data-tctx-in-view="true"] {
+    content-visibility: visible;
+    contain: layout style;
+  }
   .turn-ctx {
     /* A column, so the card shrinks into a track shorter than itself. */
     display: flex;
@@ -354,6 +362,46 @@
 .turn-ctx .tctx-todo-completed .tctx-todo-mark { color: var(--accent); }
 .turn-ctx .tctx-todo-blocked,
 .turn-ctx .tctx-todo-blocked .tctx-todo-mark { color: var(--error-text); }
+
+/* ── Compaction fact card inside the per-turn context rail ────────────── */
+.turn-ctx .tctx-compaction-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--tctx-radius);
+  background: var(--tctx-fill);
+}
+.turn-ctx .tctx-compaction-title {
+  color: var(--tctx-ink);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
+}
+.turn-ctx .tctx-compaction-delta {
+  color: var(--success-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+.turn-ctx .tctx-compaction-open {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--tctx-radius);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+.turn-ctx .tctx-compaction-open:hover {
+  border-color: var(--accent);
+}
 
 /* ── Fold: the same facts as one line under the message header ────────────
  * Shown exactly when the pane cannot grant the rail a track. Its DOM home is

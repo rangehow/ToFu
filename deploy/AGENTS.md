@@ -8,13 +8,13 @@ This directory owns Helm and supervisor deployment assets. Read
 
 ## Editing rules
 
-- `lib/process_roles.py` is the application lifecycle ownership table. Charts
-  and service definitions express those roles; they do not invent alternate
-  startup or shutdown paths.
+- The Rust server process and `tofu-manager` own lifecycle. Charts and service
+  definitions launch those binaries; they do not invent alternate startup or
+  shutdown paths.
 - `supervisor/tofu.conf.template` is the host-neutral Supervisor source of
-  truth. `supervisor/render_config.py` validates target-host values and
-  `supervisor/install.sh` publishes the rendered config transactionally; never
-  commit a rendered `tofu.conf` or hand-edit one into the repository.
+  truth. `supervisor/install.sh` resolves the Rust binary and publishes the
+  rendered config transactionally; never commit a rendered `tofu.conf` or
+  hand-edit one into the repository.
 - Personal SQLite and distributed PostgreSQL modes must fail closed when their
   declared authority is unavailable. Never add an implicit backend fallback.
 - Keep identity, network policy, service accounts, secrets, probes, migration
@@ -28,9 +28,7 @@ This directory owns Helm and supervisor deployment assets. Read
 
 ## Verification
 
-Run `python3 scripts/check_helm_render.py` for chart changes and the focused
-process-role, deployment, storage-portability, and lifecycle tests. Render every
-supported profile and inspect security contexts, volumes, probes, and resource
-budgets before release. For Supervisor changes, run
-`pytest -q tests/server/test_supervisor_conf.py` and inspect `install.sh --dry-run`
-from a checkout path containing spaces or Unicode.
+Render every supported Helm profile with `helm template` and inspect security
+contexts, volumes, probes, and resource budgets before release. For Supervisor
+changes, run `deploy/supervisor/install.sh --dry-run` from a checkout path
+containing spaces or Unicode and inspect the rendered command.

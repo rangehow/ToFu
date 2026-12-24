@@ -1,8 +1,8 @@
 //! SQLite callbacks for native checkpoint rows, accepted-attempt handoff,
 //! whole Goal transactions (13 nested IO operations), and logical outbox capture
-//! (`native_checkpoint_rows.py`, `native_checkpoint_handoff.py`,
-//! `native_checkpoint_goal.py`, `native_checkpoint_goal_reads.py`,
-//! `native_checkpoint_outbox.py`).
+//! (`native_checkpoint_rows`, `native_checkpoint_handoff`,
+//! `native_checkpoint_goal`, `native_checkpoint_goal_reads`,
+//! `native_checkpoint_outbox`).
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
@@ -426,7 +426,7 @@ pub fn dispatch(core: &ControllerCore, request: &Value, deadline: Instant) -> Re
     }
 }
 
-// ── Accepted-attempt handoff (`native_checkpoint_handoff.py`) ───────────────
+// ── Accepted-attempt handoff (`native_checkpoint_handoff`) ───────────────
 
 fn handoff_attempt(
     session: &Session<'_>,
@@ -524,10 +524,10 @@ fn execute_handoff(
             return Err(proto());
         }
     }
-    let conversation = resume["conversation_id"].as_str().unwrap();
-    let turn = resume["turn_id"].as_str().unwrap();
-    let source_attempt_id = resume["source_attempt_id"].as_str().unwrap();
-    let target_attempt_id = resume["target_attempt_id"].as_str().unwrap();
+    let conversation = resume["conversation_id"].as_str().ok_or_else(proto)?;
+    let turn = resume["turn_id"].as_str().ok_or_else(proto)?;
+    let source_attempt_id = resume["source_attempt_id"].as_str().ok_or_else(proto)?;
+    let target_attempt_id = resume["target_attempt_id"].as_str().ok_or_else(proto)?;
 
     let owner = core.config.owner_user_id;
     let owner_sql = owner_i64(owner).map_err(|f| crate::error::map_failure(f, false))?;
@@ -616,9 +616,15 @@ fn execute_handoff(
         ] {
             turn_doc.insert(wire.into(), turn_row.require(column)?.to_json()?);
         }
+        let Some(accepted_attempt) = attempts.get(target_attempt_id).and_then(Option::as_ref) else {
+            return Ok(json!({"ok": false, "error": "ineligible"}));
+        };
+        let Some(source_attempt) = attempts.get(source_attempt_id).and_then(Option::as_ref) else {
+            return Ok(json!({"ok": false, "error": "ineligible"}));
+        };
         let observations = json!({
-            "accepted": attempts[target_attempt_id].as_ref().unwrap(),
-            "source_attempt": attempts[source_attempt_id].as_ref().unwrap(),
+            "accepted": accepted_attempt,
+            "source_attempt": source_attempt,
             "turn": Value::Object(turn_doc),
             "source_header": current["value"],
             "source_version": current["version"],

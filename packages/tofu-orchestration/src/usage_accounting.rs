@@ -1,5 +1,5 @@
 //! Flow child accounting: settled invocation -> phase -> distinct run summary
-//! (`lib/orchestration/usage_accounting.py`).
+//! (`packages/tofu-orchestration/src`).
 
 use serde_json::{json, Map, Value};
 
@@ -268,59 +268,8 @@ fn normalize_usage(usage: &Map<String, Value>) -> NormalizedUsage {
     }
 }
 
-fn nested_cached(usage: &Map<String, Value>) -> i64 {
-    for k in [
-        "cached_tokens",
-        "effectiveCachedTokens",
-        "prompt_cache_hit_tokens",
-        "cached_content_token_count",
-    ] {
-        if let Some(v) = usage.get(k) {
-            if let Some(n) = value_as_int_truthy(v) {
-                return n;
-            }
-        }
-    }
-    if let Some(v) = usage
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object)
-        .and_then(|p| p.get("cached_tokens"))
-    {
-        return value_to_i64_or_zero(Some(v));
-    }
-    0
-}
-
 fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
-    if usage
-        .get("cache_read_input_tokens")
-        .is_some_and(|v| !v.is_null())
-        || usage
-            .get("cache_creation_input_tokens")
-            .is_some_and(|v| !v.is_null())
-    {
-        return "anthropic";
-    }
-    if usage.get("prompt_tokens").is_some_and(|v| !v.is_null()) {
-        let cached = {
-            let direct = value_to_i64_or_zero(usage.get("cache_read_tokens"));
-            if direct != 0 {
-                direct
-            } else {
-                nested_cached(usage)
-            }
-        };
-        let written = value_to_i64_or_zero(usage.get("cache_write_tokens"));
-        let prompt = value_to_i64_or_zero(usage.get("prompt_tokens"));
-        if cached + written > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    if usage.get("input_tokens").is_some_and(|v| !v.is_null()) {
-        return "anthropic";
-    }
-    "openai"
+    tofu_contracts::usage::usage_cache_convention_map(usage)
 }
 
 fn anthropic_residual_input(usage: &Map<String, Value>, normalized_input: i64) -> i64 {
@@ -443,14 +392,16 @@ fn sum_costs(costs: &[Map<String, Value>], source: &str) -> Option<Map<String, V
     let mut out = Map::new();
     for &key in COST_AMOUNTS {
         if costs.iter().all(|row| row.contains_key(key)) {
-            let all_ints = costs.iter().all(|row| row[key].as_i64().is_some());
-            if all_ints {
-                let sum: i64 = costs.iter().map(|row| row[key].as_i64().unwrap()).sum();
+            if let Some(sum) = costs.iter().try_fold(0i64, |acc, row| {
+                row.get(key)
+                    .and_then(Value::as_i64)
+                    .and_then(|n| acc.checked_add(n))
+            }) {
                 out.insert(key.to_string(), json!(sum));
             } else {
                 let sum: f64 = costs
                     .iter()
-                    .map(|row| row[key].as_f64().unwrap_or(0.0))
+                    .map(|row| row.get(key).and_then(Value::as_f64).unwrap_or(0.0))
                     .sum();
                 out.insert(key.to_string(), json!(sum));
             }

@@ -1,10 +1,9 @@
 /** Margin notes bound to one source and canonical document language.
  * Owns list projection and one modal editor; repositories own durable notes. */
-import { featureRegistry } from '../../feature-registry';
-import { escapeHtml as escape } from '../../html-safety';
+import { featureGlobals, translateFeature as translate } from '../feature-context';
 import { createLifecycleScope } from '../../lifecycle';
-import type { I18nKey } from '../../i18n';
 import { createButton, createDialog, createField, createAlert, setFieldError, type DialogHandle } from '../../ui';
+import { html, repeat, safeLitRender } from './lit-render';
 
 type ViewKey = '_paperNotes' | '_paperNotesLang';
 
@@ -76,12 +75,7 @@ type PaperNotesWindow = Window & {
 };
 
 function globals(): PaperNotesWindow {
-  return featureRegistry as unknown as PaperNotesWindow;
-}
-
-function translate(key: I18nKey): string {
-  const fn = globals().t;
-  return typeof fn === 'function' ? fn(key) : key;
+  return featureGlobals<PaperNotesWindow>();
 }
 
 function api(): PaperNotesApi {
@@ -199,8 +193,14 @@ function findQuote(
   return null;
 }
 
-function noteChip(note: PaperNote): string {
-  return `<button type="button" class="paper-note-chip" data-note-id="${escape(note.id)}" title="${escape(note.note)}">📝</button>`;
+function createNoteChipElement(doc: Document, note: PaperNote): HTMLButtonElement {
+  const chip = doc.createElement('button');
+  chip.type = 'button';
+  chip.className = 'paper-note-chip';
+  chip.dataset.noteId = note.id;
+  chip.title = note.note;
+  chip.textContent = '📝';
+  return chip;
 }
 
 export function decoratePaperNotes(article: Element, view: PaperNotesView): void {
@@ -246,22 +246,23 @@ export function decoratePaperNotes(article: Element, view: PaperNotesView): void
       ? anchor.heading_idx
       : null;
     if (index != null && headings[index]) {
-      headings[index].insertAdjacentHTML('beforeend', noteChip(note));
+      headings[index].appendChild(createNoteChipElement(article.ownerDocument, note));
     } else {
       orphans.push(note);
     }
   }
   if (!orphans.length) return;
-  const tray = document.createElement('div');
+  const tray = article.ownerDocument.createElement('div');
   tray.className = 'paper-note-tray';
-  tray.innerHTML = `<div class="paper-note-tray-head">📝 ${escape(translate('paper.noteOrphans'))}</div>`;
-  for (const note of orphans) {
-    const row = document.createElement('div');
-    row.className = 'paper-note-tray-row';
-    row.dataset.noteId = note.id;
-    row.textContent = note.note;
-    tray.appendChild(row);
-  }
+  safeLitRender(
+    html`<div class="paper-note-tray-head">📝 ${translate('paper.noteOrphans')}</div>
+      ${repeat(
+        orphans,
+        (note) => note.id,
+        (note) => html`<div class="paper-note-tray-row" data-note-id=${note.id}>${note.note}</div>`,
+      )}`,
+    tray,
+  );
   article.appendChild(tray);
 }
 
@@ -356,7 +357,13 @@ export function openPaperNoteEditor(
         viewSet(view, '_paperNotes', (viewGet<PaperNote[]>(view, '_paperNotes') || []).concat([response.note as PaperNote]));
       }
       closePaperNoteEditor(); refreshNotes(view);
-      if (reloadNeeded) void loadNotes(view).then(() => { if (sourceCurrent()) refreshNotes(view); });
+      if (reloadNeeded) {
+        void loadNotes(view).then(() => {
+          if (sourceCurrent()) refreshNotes(view);
+        }).catch((error: unknown) => {
+          console.warn('[Paper:Notes] reload notes failed:', error);
+        });
+      }
     } catch (error: unknown) {
       if (isCurrent()) setFieldError(field, error instanceof Error ? error.message : translate('paper.noteMutationFailed'));
     } finally { if (isCurrent()) { busy = false; save.disabled = false; if (del) del.disabled = false; } }
@@ -396,7 +403,13 @@ export function notesAfterRender(
   const sourceCurrent = sourceFence(view);
   const current = viewGet<PaperNote[]>(view, '_paperNotes');
   if (Array.isArray(current)) decoratePaperNotes(article, view);
-  else void loadNotes(view).then(() => { if (sourceCurrent() && article.isConnected) decoratePaperNotes(article, view); });
+  else {
+    void loadNotes(view).then(() => {
+      if (sourceCurrent() && article.isConnected) decoratePaperNotes(article, view);
+    }).catch((error: unknown) => {
+      console.warn('[Paper:Notes] load notes failed:', error);
+    });
+  }
 }
 
 export function attachPaperNotes(): () => void {

@@ -1,4 +1,4 @@
-//! `turn_search_projection.py::TurnSearchProjectionRuntime`: one background
+//! `turn_search_projection::TurnSearchProjectionRuntime`: one background
 //! worker consuming the authority's transactional dirty set
 //! (`storage_projection_outbox`) and materializing the disposable local
 //! projection. Its failure degrades search only; it never holds or weakens
@@ -20,6 +20,7 @@ use crate::json;
 use crate::ops::conversations::support::py_str;
 use crate::params;
 use crate::session::{json_param, Row, Session, SqlValue};
+use crate::sync_util::{lock_unpoisoned, wait_timeout_unpoisoned};
 
 pub const PROJECTION_NAME: &str = "turn_search.v1";
 const DIRTY_BATCH: i64 = 16;
@@ -40,27 +41,27 @@ struct Event {
 
 impl Event {
     fn set(&self) {
-        *self.flag.lock().expect("event") = true;
+        *lock_unpoisoned(&self.flag) = true;
         self.condition.notify_all();
     }
 
     fn clear(&self) {
-        *self.flag.lock().expect("event") = false;
+        *lock_unpoisoned(&self.flag) = false;
     }
 
     fn is_set(&self) -> bool {
-        *self.flag.lock().expect("event")
+        *lock_unpoisoned(&self.flag)
     }
 
     fn wait(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        let mut flag = self.flag.lock().expect("event");
+        let mut flag = lock_unpoisoned(&self.flag);
         while !*flag {
             let now = Instant::now();
             if now >= deadline {
                 return;
             }
-            flag = self.condition.wait_timeout(flag, deadline - now).expect("event").0;
+            flag = wait_timeout_unpoisoned(&self.condition, flag, deadline - now).0;
         }
     }
 }
@@ -105,12 +106,12 @@ struct Shared {
 
 impl Shared {
     fn metrics<R>(&self, update: impl FnOnce(&mut Metrics) -> R) -> R {
-        update(&mut self.observed.lock().expect("projection metrics").metrics)
+        update(&mut lock_unpoisoned(&self.observed).metrics)
     }
 }
 
 fn close_target_once(shared: &Shared, target: &LocalTarget) {
-    let mut closed = shared.target_closed.lock().expect("target close");
+    let mut closed = lock_unpoisoned(&shared.target_closed);
     if *closed {
         return;
     }
@@ -163,7 +164,7 @@ impl Runtime {
         match spawned {
             Ok(handle) => Ok(Arc::new(Self { target, shared, thread: Mutex::new(Some(handle)) })),
             Err(_) => {
-                *shared.alive.lock().expect("worker alive") = false;
+                *lock_unpoisoned(&shared.alive) = false;
                 close_target_once(&shared, &target);
                 Err("RuntimeError".into())
             }
@@ -180,7 +181,7 @@ impl Runtime {
 
     /// `search_status()`: lock-free in Python; one short mutex here.
     pub fn search_status(&self) -> Map<String, Value> {
-        let observed = self.shared.observed.lock().expect("projection status");
+        let observed = lock_unpoisoned(&self.shared.observed);
         let mut status = observed.search_status.clone();
         status.insert("metrics".into(), observed.metrics.to_json());
         status.insert("last_worker_error".into(), Value::String(observed.last_error.clone()));
@@ -190,7 +191,7 @@ impl Runtime {
 
     pub fn status(&self) -> Value {
         let mut status = self.target.status().unwrap_or_default();
-        let observed = self.shared.observed.lock().expect("projection status");
+        let observed = lock_unpoisoned(&self.shared.observed);
         let metrics = observed.metrics;
         let coverage = if metrics.oversize_skipped != 0 {
             "partial"
@@ -201,8 +202,7 @@ impl Runtime {
         };
         status.insert("coverage".into(), Value::String(coverage.into()));
         status.insert("coverage_reasons".into(), coverage_reasons(&metrics));
-        let alive = self.thread.lock().expect("projection thread").is_some()
-            && *self.shared.alive.lock().expect("worker alive");
+        let alive = lock_unpoisoned(&self.thread).is_some() && *lock_unpoisoned(&self.shared.alive);
         status.insert("worker_alive".into(), Value::Bool(alive));
         status.insert("metrics".into(), metrics.to_json());
         status.insert("last_worker_error".into(), Value::String(observed.last_error.clone()));
@@ -214,24 +214,23 @@ impl Runtime {
     pub fn close(&self) {
         self.shared.stop.set();
         self.shared.wake.set();
-        let mut thread = self.thread.lock().expect("projection thread");
+        let mut thread = lock_unpoisoned(&self.thread);
         let Some(handle) = thread.take() else {
             close_target_once(&self.shared, &self.target);
             return;
         };
         let deadline = Instant::now() + SHUTDOWN_JOIN;
-        let mut alive = self.shared.alive.lock().expect("worker alive");
+        let mut alive = lock_unpoisoned(&self.shared.alive);
         while *alive {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            alive = self.shared.exited.wait_timeout(alive, deadline - now).expect("worker alive").0;
+            alive = wait_timeout_unpoisoned(&self.shared.exited, alive, deadline - now).0;
         }
         if *alive {
             drop(alive);
-            self.shared.observed.lock().expect("projection status").last_error =
-                "shutdown_waiting_for_authority_io".into();
+            lock_unpoisoned(&self.shared.observed).last_error = "shutdown_waiting_for_authority_io".into();
             eprintln!(
                 "[turn-search] projection shutdown left one bounded worker waiting for authority I/O; \
                  target close is deferred"
@@ -506,7 +505,9 @@ impl Worker {
             return Ok(false);
         }
         let (turns_phase, cursor, history_cursor) = {
-            let job = self.job(&identity).expect("conversation job");
+            let job = self
+                .job(&identity)
+                .ok_or_else(|| StorageError::new("database_internal", "Conversation search job missing"))?;
             (job.phase == Phase::Turns, job.cursor.clone(), job.history_cursor.clone())
         };
         if turns_phase {
@@ -515,7 +516,9 @@ impl Worker {
                 self.target.apply_conversation_page(&page.rows, &token)?;
             }
             self.shared.metrics(|metrics| metrics.oversize_skipped += page.skipped);
-            let job = self.job_mut(&identity).expect("conversation job");
+            let job = self
+                .job_mut(&identity)
+                .ok_or_else(|| StorageError::new("database_internal", "Conversation search job missing"))?;
             if page.remaining {
                 if page.cursor == job.cursor {
                     return Err(StorageError::new("database_internal", "Conversation search cursor stalled").into());
@@ -531,7 +534,9 @@ impl Worker {
                 .query(|session| history_page(session, dirty.user_id, &dirty.key, &history_cursor), Self::deadline()),
         )?;
         let (title, updated_at_ms) = {
-            let job = self.job(&identity).expect("conversation job");
+            let job = self
+                .job(&identity)
+                .ok_or_else(|| StorageError::new("database_internal", "Conversation search job missing"))?;
             (job.header.require("title")?.clone(), job.header.require("updated_at_ms")?.clone())
         };
         let mut rows = page.rows;
@@ -547,7 +552,9 @@ impl Worker {
             return Ok(false);
         }
         if page.remaining {
-            let job = self.job_mut(&identity).expect("conversation job");
+            let job = self
+                .job_mut(&identity)
+                .ok_or_else(|| StorageError::new("database_internal", "Conversation search job missing"))?;
             if page.cursor == job.history_cursor {
                 return Err(StorageError::new("database_internal", "Conversation history search cursor stalled").into());
             }
@@ -644,7 +651,7 @@ impl Worker {
             self.persisted_skips = skipped;
         }
         let status = self.target.status()?;
-        let mut observed = self.shared.observed.lock().expect("projection status");
+        let mut observed = lock_unpoisoned(&self.shared.observed);
         observed.search_status = status;
         observed.last_error = String::new();
         Ok(())
@@ -658,7 +665,7 @@ impl Worker {
                 Ok(Ok(())) => {}
                 Ok(Err(Failure::Storage(error))) => {
                     {
-                        let mut observed = self.shared.observed.lock().expect("projection status");
+                        let mut observed = lock_unpoisoned(&self.shared.observed);
                         observed.metrics.failures += 1;
                         observed.last_error = format!("{}:{}", error.code, error.message);
                     }
@@ -685,13 +692,13 @@ impl Worker {
         // The worker owns target shutdown; a bounded close may have stopped
         // waiting for it while authority I/O was still in flight.
         close_target_once(&self.shared, &self.target);
-        *self.shared.alive.lock().expect("worker alive") = false;
+        *lock_unpoisoned(&self.shared.alive) = false;
         self.shared.exited.notify_all();
     }
 
     fn record_failure(&self, name: String) {
         {
-            let mut observed = self.shared.observed.lock().expect("projection status");
+            let mut observed = lock_unpoisoned(&self.shared.observed);
             observed.metrics.failures += 1;
             observed.last_error = name;
         }

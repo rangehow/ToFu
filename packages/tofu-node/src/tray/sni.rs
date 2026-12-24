@@ -61,15 +61,20 @@ fn convert(item: Item) -> MenuItem<Sni> {
     }
 }
 
-/// A gold square (the launcher's fallback icon), ARGB32 in network order.
-fn icon() -> ksni::Icon {
-    const SIDE: i32 = 32;
-    let data = [255u8, 255, 215, 0].repeat((SIDE * SIDE) as usize);
-    ksni::Icon {
-        width: SIDE,
-        height: SIDE,
-        data,
-    }
+/// Crisp multi-resolution branded Tofu icons (32x32 + 64x64 HiDPI), ARGB32 in
+/// network byte order.
+fn icons() -> Vec<ksni::Icon> {
+    [32u32, 64u32]
+        .into_iter()
+        .map(|side| {
+            let (data, width, height) = super::icon::argb32_icon(side);
+            ksni::Icon {
+                width,
+                height,
+                data,
+            }
+        })
+        .collect()
 }
 
 impl ksni::Tray for Sni {
@@ -81,8 +86,21 @@ impl ksni::Tray for Sni {
         "Tofu".into()
     }
 
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            icon_name: String::new(),
+            icon_pixmap: Vec::new(),
+            title: "Tofu".into(),
+            description: self.tray.tooltip_text(),
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.tray.open_primary();
+    }
+
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![icon()]
+        icons()
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -106,8 +124,17 @@ pub fn run(tray: Arc<Tray>) -> Result<(), String> {
     tray.set_refresh(Box::new(move || {
         refresh.update(|_| {});
     }));
+    let shutdown_handle = handle.clone();
+    let main_thread = std::thread::current();
+    let quit_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let quit_signal = Arc::clone(&quit_flag);
+    tray.set_quit(Box::new(move || {
+        quit_signal.store(true, std::sync::atomic::Ordering::SeqCst);
+        shutdown_handle.shutdown();
+        main_thread.unpark();
+    }));
     log::info("Tray running (StatusNotifierItem)");
-    while !handle.is_closed() {
+    while !quit_flag.load(std::sync::atomic::Ordering::SeqCst) && !handle.is_closed() {
         std::thread::park();
     }
     Ok(())

@@ -8,6 +8,9 @@
  *   2. no rgba()/hsla() paints
  *   3. no raw px in margin/padding/gap/inset properties (0 is fine)
  *   4. (ui kit only) no [data-theme] selectors — themes adapt via tokens
+ *   5. (all authored CSS under frontend/src/) no fallback-less `var(--name)`
+ *      referencing a custom property defined nowhere (except explicit JS-written
+ *      runtime properties listed below)
  * The token layer itself (00-design-tokens.css) is exempt from rules 1–2:
  * defining colors is its job.
  *
@@ -25,64 +28,86 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { styleTokenViolations, unchangedLegacyTokenCopy } from './style_token_policy.mjs';
+import {
+  ghostTokenViolations,
+  styleTokenViolations,
+  unchangedLegacyTokenCopy,
+} from './style_token_policy.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** Legacy allowlist — every pre-design-system sheet. Only shrinks. */
-const LEGACY_ALLOWLIST = new Set([
-  'application/01-shell-navigation.css',
-  // Byte-moved splits of allowlisted legacy sheets (2026-09, 100 KiB
-  // composition budget): same pre-design-system bytes, new filename — this
-  // is a rename-following entry, not new allowlist surface.
-  'application/01-message-surfaces.css',
-  'application/04-paper-reader-themes.css',
-  'application/05-paper-report-media.css',
-  'application/06-file-changes-settings-shell.css',
-  'application/11-tofu-theme-foundation.css',
-  'application/12-tofu-theme-project-controls.css',
-  'application/13-tofu-theme-composer-tools.css',
-  'application/15-queue-mobile-my-day.css',
-  'application/16-my-day-context-indicators.css',
-  // Renamed when the context rail moved to the gated 23-reading-context-rail.css;
-  // the remaining compaction/background-activity rules are unchanged legacy.
-  'application/17-compaction-background-activity.css',
-  'application/18-artifacts-knowledge-library.css',
-  'application/21-local-knowledge-plan-mode.css',
-  'settings/01-core-panels.css',
-  'settings/02-mcp-apps.css',
-  'settings/04-search-network-advanced.css',
-  'settings/06-model-routing-v2.css',
-  'settings/07-access-matrix.css',
+/** Legacy allowlist — retired (0 entries; 100% of authored CSS is strictly gated). */
+const LEGACY_ALLOWLIST = new Set();
+
+/** Custom properties written dynamically at runtime via element.style.setProperty().
+ * Each entry names an exact JS/TS writer; keep closed so typos fail the gate. */
+const RUNTIME_WRITTEN_CUSTOM_PROPERTIES = new Set([
+  // frontend/src/runtime/sections/ui/streaming_swarm_panel.js
+  '--ok-pct',
+  // frontend/src/features/world/panel.ts
+  '--w',
+  // frontend/src/rich-response/artifact-delivery.ts
+  '--link-x',
+  '--link-y',
+  '--link-w',
+  '--link-h',
+  // frontend/src/features/coordinator-task-history.ts
+  '--coordinator-history-group-height',
+  '--coordinator-history-task-height',
+  // frontend/src/features/project-coordination-canvas.ts
+  '--graph-width-1',
+  '--graph-width-2',
+  '--graph-width-3',
+  '--graph-height-1',
+  '--graph-height-2',
+  '--graph-height-3',
+  '--graph-x-1',
+  '--graph-x-2',
+  '--graph-x-3',
+  '--graph-y-1',
+  '--graph-y-2',
+  '--graph-y-3',
 ]);
 
 /** The token layer defines colors; everyone else consumes them. */
-const COLOR_DEFINITION_FILES = new Set(['application/00-design-tokens.css']);
+const COLOR_DEFINITION_FILES = new Set(['styles/application/00-design-tokens.css']);
 /** The kit must stay theme-agnostic (rule 4 applies only to it). */
-const THEME_AGNOSTIC_FILES = new Set(['application/30-ui-kit.css']);
+const THEME_AGNOSTIC_FILES = new Set(['styles/application/30-ui-kit.css']);
 
 /** Composed-sheet budgets in bytes (docs/DESIGN_SYSTEM.md#budgets). */
 const SHEET_BUDGETS = new Map([
   ['static/styles.css', 1_500_000],
-  ['static/settings.css', 300_000],
 ]);
 
 async function listCssFiles(dir, prefix) {
   const entries = await fs.readdir(path.join(root, dir), { withFileTypes: true });
   const files = [];
   for (const entry of entries) {
-    if (entry.isFile() && entry.name.endsWith('.css') && entry.name !== 'manifest.json') {
+    if (entry.isFile() && entry.name.endsWith('.css') && !entry.name.endsWith('.generated.css')) {
       files.push(`${prefix}/${entry.name}`);
     }
   }
   return files;
 }
 
+async function listAllAuthoredCss(dir, relPrefix = '') {
+  const entries = await fs.readdir(path.join(root, dir), { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      files.push(...(await listAllAuthoredCss(path.join(dir, entry.name), rel)));
+    } else if (entry.isFile() && entry.name.endsWith('.css') && !entry.name.endsWith('.generated.css')) {
+      files.push(rel);
+    }
+  }
+  return files;
+}
+
 async function main() {
-  const files = [
-    ...(await listCssFiles('frontend/src/styles/application', 'application')),
-    ...(await listCssFiles('frontend/src/styles/settings', 'settings')),
-  ];
+  // Gate EVERY hand-authored CSS file under frontend/src/ (including styles/,
+  // features/, surfaces/, conversation/ui/) — zero loopholes.
+  const allCssPaths = (await listAllAuthoredCss('frontend/src')).sort();
 
   // Manifest hashes admit unchanged byte copies from a retired giant sheet.
   // A changed owner automatically returns to strict tokens; hashes never grant
@@ -93,8 +118,8 @@ async function main() {
       'frontend/src/styles', domain, 'manifest.json'), 'utf8'));
     for (const row of [...manifest.sections, ...(manifest.deferredSections ?? [])]) {
       if (row.legacyTokenSha256 === undefined) continue;
-      const rel = `${domain}/${row.path}`;
-      if (!files.includes(rel) || frozen.has(rel)) throw new Error(`invalid frozen stylesheet owner: ${rel}`);
+      const rel = `styles/${domain}/${row.path}`;
+      if (!allCssPaths.includes(rel) || frozen.has(rel)) throw new Error(`invalid frozen stylesheet owner: ${rel}`);
       // Validate the digest even when the file itself already passes tokens.
       unchangedLegacyTokenCopy('', row.legacyTokenSha256);
       frozen.set(rel, row.legacyTokenSha256);
@@ -102,14 +127,21 @@ async function main() {
   }
   const violations = [];
   let unchangedCopies = 0;
-  for (const rel of files) {
+  const allCssSources = [];
+  for (const rel of allCssPaths) {
+    const text = await fs.readFile(path.join(root, 'frontend/src', rel), 'utf8');
+    allCssSources.push({ path: `frontend/src/${rel}`, text });
     if (LEGACY_ALLOWLIST.has(rel)) continue;
-    const text = await fs.readFile(path.join(root, 'frontend/src/styles', rel), 'utf8');
     if (unchangedLegacyTokenCopy(text, frozen.get(rel))) { unchangedCopies++; continue; }
-    violations.push(...styleTokenViolations(text, rel, {
+    violations.push(...styleTokenViolations(text, `frontend/src/${rel}`, {
       allowColor: COLOR_DEFINITION_FILES.has(rel), themeAgnostic: THEME_AGNOSTIC_FILES.has(rel),
     }));
   }
+
+  // Cross-file zero-ghost-token gate across all authored CSS under frontend/src/.
+  violations.push(...ghostTokenViolations(allCssSources, {
+    allowedDynamic: RUNTIME_WRITTEN_CUSTOM_PROPERTIES,
+  }));
 
   const budgetNotes = [];
   for (const [sheet, budget] of SHEET_BUDGETS) {
@@ -126,8 +158,9 @@ async function main() {
     process.exit(1);
   }
   console.log(
-    `style-token gate: clean (${files.length - LEGACY_ALLOWLIST.size - unchangedCopies} gated files, `
-    + `${LEGACY_ALLOWLIST.size} legacy allow-listed, ${unchangedCopies} unchanged legacy copies, ${budgetNotes.join(', ')})`);
+    `style-token gate: clean (${allCssPaths.length - LEGACY_ALLOWLIST.size - unchangedCopies} gated files, `
+    + `${LEGACY_ALLOWLIST.size} legacy allow-listed, ${unchangedCopies} unchanged legacy copies, `
+    + `${allCssSources.length} ghost-checked sheets, ${budgetNotes.join(', ')})`);
 }
 
 await main();

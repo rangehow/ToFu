@@ -1,19 +1,56 @@
 #!/bin/sh
-# Guest entry of the on-device Tofu kernel (android/runtime/README.md §4).
-# docs/ANDROID_LOCAL_KERNEL.md owns the launch contract: the secret is the
-# first line of stdin and stays there for local_kernel.py, stdout carries only
-# its listening line, SIGTERM stops it. This script reads and prints nothing
-# and execs, so stdin, stdout, signals and the exit status pass straight
-# through. It resolves the payload from its own location, so the payload also
-# runs unmounted, and uses only shell builtins until it has set PATH.
+# Pure-Rust guest entry of the on-device Tofu kernel (android/runtime/README.md §4).
+# Preserves the launch contract from docs/ANDROID_LOCAL_KERNEL.md without any
+# Python interpreter: resolves the payload root from its own location, enforces
+# loopback-only private auth mode, forwards stdin/stdout/signals directly via
+# exec to the native Rust `tofu-server` binary, and uses only POSIX sh builtins
+# until PATH is configured.
 set -eu
 case $0 in
   */*) bin=${0%/*} ;;
   *) bin=. ;;
 esac
 payload=$(CDPATH='' cd -- "$bin/.." && pwd -P)
-PATH="$payload/bin:$payload/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+PATH="$payload/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 HOME="${HOME:-/root}"
-export PATH HOME
-cd "$payload/tofu"
-exec "$payload/python/bin/python3" local_kernel.py --data-dir /var/lib/tofu "$@"
+DATA_DIR="${TOFU_DATA_DIR:-/var/lib/tofu}"
+PORT="${PORT:-0}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --data-dir)
+      shift
+      DATA_DIR="$1"
+      shift
+      ;;
+    --data-dir=*)
+      DATA_DIR="${1#--data-dir=}"
+      shift
+      ;;
+    --port)
+      shift
+      PORT="$1"
+      shift
+      ;;
+    --port=*)
+      PORT="${1#--port=}"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+TOFU_DATA_DIR="$DATA_DIR"
+TOFU_AUTH_MODE="private"
+TOFU_LOCAL_KERNEL="1"
+BIND_HOST="127.0.0.1"
+export PATH HOME TOFU_DATA_DIR TOFU_AUTH_MODE TOFU_LOCAL_KERNEL BIND_HOST PORT
+
+if [ -d "$payload/tofu" ]; then
+  cd "$payload/tofu"
+else
+  cd "$payload"
+fi
+exec "$payload/bin/tofu-server" serve --listen "127.0.0.1:$PORT"

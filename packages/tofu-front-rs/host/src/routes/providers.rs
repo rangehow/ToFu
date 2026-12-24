@@ -1,35 +1,111 @@
 //! Native Rust handlers for provider cell-probe status reads
-//! (mirrors `routes/api_v1/providers.py:probe_provider_cells_status` +
-//! `lib/provider/provider_probe.py:{probe_cache_path,normalize_probe_snapshot,align_probe_snapshot}`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-model-routing/src:{probe_cache_path,normalize_probe_snapshot,align_probe_snapshot}`):
 //! - `GET` / `HEAD` `/api/v4/providers/{provider_id}/probe-cells/status`
 //!
-//! Dynamic fallthrough invariant:
-//! - If a `POST /api/v4/providers/{id}/probe-cells/start` was recently proxied,
-//!   or the on-disk probe cache carries `status == "running"`, returns `None` so
-//!   Python reads live `CELL_PROBE_TASKS` (and only Python terminalizes dead-process
-//!   `"running"` snapshots).
-//! - When no cache file exists (`{"status": "none"}`) or a terminal snapshot is
-//!   persisted on disk, aligns credential columns against `model_routing.get`
-//!   and serves directly in Rust.
+//! A recently proxied probe may still have an upstream owner. Otherwise,
+//! cached running probes can only be shown as interrupted, after matching
+//! the caller's current roster. Terminal snapshots align cached credential
+//! columns using model routing.
 
-use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::auth::AuthContext;
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::fernet::{
-    mark_model_routing_secrets_changed, open_bound_secret, seal_bound_secret, secret_hint,
+    mark_model_routing_secrets_changed, open_bound_secret, seal_bound_secret,
 };
 use crate::routes::{
-    is_personal_deployment, is_strict_int, now_seconds, parse_json_body, percent_decode_segment,
-    random_hex, require_owner_id, sha1_hex, tenant_id_str, v4_bad_request,
-    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response, v4_not_found,
-    v4_storage_problem, NativeRoutes,
+    is_strict_int, now_seconds, parse_json_body, percent_decode_segment, random_hex,
+    require_owner_id, sha1_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_conflict, v4_internal_error, v4_json_response, v4_not_found, v4_storage_problem,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-const PROBE_SCHEMA_VERSION: i64 = 2;
-const MODEL_ROUTING_SECRET_PURPOSE: &str = "model-routing-credential";
-const MAX_MODEL_ROUTING_SECRET_BYTES: usize = 8192;
+pub(crate) const PROBE_SCHEMA_VERSION: i64 = 2;
+pub(crate) const MODEL_ROUTING_SECRET_PURPOSE: &str = "model-routing-credential";
+pub(crate) const MAX_MODEL_ROUTING_SECRET_BYTES: usize = 8192;
+const LIVE_PROBE_REGISTRY_CAP: usize = 128;
+
+pub(crate) fn probe_cache_key(owner_user_id: i64, provider_id: &str) -> String {
+    format!("u{owner_user_id}_{provider_id}")
+}
+
+pub(crate) fn probe_cache_path(config_dir: &Path, cache_key: &str) -> PathBuf {
+    let safe_hash = &sha1_hex(cache_key.as_bytes())[..16];
+    config_dir
+        .join("probe_cache")
+        .join(format!("{safe_hash}.json"))
+}
+
+pub(crate) fn live_probe_registry() -> &'static Mutex<HashMap<String, Value>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn live_probe_get(cache_key: &str) -> Option<Value> {
+    let guard = live_probe_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(cache_key).cloned()
+}
+
+pub(crate) fn live_probe_set(cache_key: String, snapshot: Value) {
+    let mut guard = live_probe_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&cache_key) && guard.len() >= LIVE_PROBE_REGISTRY_CAP {
+        if let Some(evict_key) = guard
+            .iter()
+            .min_by(|a, b| {
+                let ta = a.1.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+                let tb = b.1.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+                ta.total_cmp(&tb)
+            })
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&evict_key);
+        }
+    }
+    guard.insert(cache_key, snapshot);
+}
+
+pub(crate) fn live_probe_update_if_started_at(
+    cache_key: &str,
+    started_at: f64,
+    snapshot: Value,
+) -> bool {
+    let mut guard = live_probe_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matches = guard
+        .get(cache_key)
+        .and_then(|v| v.get("started_at"))
+        .and_then(Value::as_f64)
+        .is_some_and(|ts| (ts - started_at).abs() < f64::EPSILON);
+    if matches {
+        guard.insert(cache_key.to_owned(), snapshot);
+    }
+    matches
+}
+
+pub(crate) fn live_probe_remove_if_started_at(cache_key: &str, started_at: f64) {
+    let mut guard = live_probe_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matches = guard
+        .get(cache_key)
+        .and_then(|v| v.get("started_at"))
+        .and_then(Value::as_f64)
+        .is_some_and(|ts| (ts - started_at).abs() < f64::EPSILON);
+    if matches {
+        guard.remove(cache_key);
+    }
+}
 
 fn match_provider_id(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v4/providers/")?;
@@ -97,7 +173,7 @@ fn http_status_from_detail(detail: Option<&str>) -> Option<i64> {
     None
 }
 
-fn normalize_probe_snapshot(snapshot: &Map<String, Value>) -> Map<String, Value> {
+pub(crate) fn normalize_probe_snapshot(snapshot: &Map<String, Value>) -> Map<String, Value> {
     let version = snapshot
         .get("probe_schema_version")
         .and_then(|v| {
@@ -233,7 +309,7 @@ fn normalize_probe_snapshot(snapshot: &Map<String, Value>) -> Map<String, Value>
     out
 }
 
-fn align_probe_snapshot(
+pub(crate) fn align_probe_snapshot(
     snapshot: &Map<String, Value>,
     credential_ids: &[String],
 ) -> Map<String, Value> {
@@ -337,8 +413,22 @@ async fn resolve_provider_credential_ids(
     Some(ids)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn handle(
+#[inline(never)]
+pub fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -389,6 +479,27 @@ pub async fn handle(
         return None;
     }
     let provider_id = match_provider_id(path)?;
+    handle_provider_probe_cells_status(
+        routes,
+        method,
+        path,
+        &provider_id,
+        headers,
+        principal,
+        request_id,
+    )
+    .await
+}
+
+async fn handle_provider_probe_cells_status(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    provider_id: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
     let Some(owner_user_id) = require_owner_id(principal) else {
         return Some(v4_bad_request(
             method,
@@ -398,21 +509,58 @@ pub async fn handle(
         ));
     };
 
-    if routes.has_recent_probe_cells_start() {
-        return None;
+    let cache_key = probe_cache_key(owner_user_id, provider_id);
+    let tenant = tenant_id_str(principal);
+    let credential_ids =
+        resolve_provider_credential_ids(routes, owner_user_id, &tenant, provider_id).await;
+
+    // Check active in-process probes BEFORE falling back to on-disk snapshots
+    // so live running probes are never falsely reported as interrupted.
+    if let Some(Value::Object(live_obj)) = live_probe_get(&cache_key) {
+        let saved_roster = live_obj.get("credential_ids").and_then(Value::as_array);
+        let owned_roster = credential_ids.as_ref().filter(|ids| !ids.is_empty());
+        let owned_match = saved_roster
+            .zip(owned_roster)
+            .is_some_and(|(saved, owned)| {
+                let owned_set: HashSet<&str> = owned.iter().map(String::as_str).collect();
+                !saved.is_empty()
+                    && saved
+                        .iter()
+                        .all(|id| id.as_str().is_some_and(|cid| owned_set.contains(cid)))
+            });
+        if live_obj.get("provider_id").and_then(Value::as_str) == Some(cache_key.as_str())
+            && owned_match
+        {
+            let normalized = normalize_probe_snapshot(&live_obj);
+            let aligned = match credential_ids {
+                Some(ref ids) => align_probe_snapshot(&normalized, ids),
+                None => normalized,
+            };
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &Value::Object(aligned),
+                request_id,
+            ));
+        }
     }
 
-    let cache_key = format!("u{owner_user_id}_{provider_id}");
-    let safe_hash = &sha1_hex(cache_key.as_bytes())[..16];
-    let cache_path = routes
-        .config_dir()
-        .join("probe_cache")
-        .join(format!("{safe_hash}.json"));
-
-    let raw_cached = match std::fs::read_to_string(&cache_path) {
-        Ok(text) => serde_json::from_str::<Value>(&text).ok(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
+    let cache_path = probe_cache_path(&routes.config_dir(), &cache_key);
+    let read_result = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&cache_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await;
+    let raw_cached = match read_result {
+        Ok(Ok(text)) => serde_json::from_str::<Value>(&text).ok(),
+        Ok(Err(BoundedReadError::NotFound)) => None,
+        _ => {
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({ "status": "none" }),
+                request_id,
+            ))
+        }
     };
 
     let Some(Value::Object(cached_obj)) = raw_cached else {
@@ -424,16 +572,38 @@ pub async fn handle(
         ));
     };
 
-    // Never terminalize a `"running"` snapshot in Rust — Python checks live
-    // `CELL_PROBE_TASKS` before deciding whether it was interrupted by restart.
     if cached_obj.get("status").and_then(Value::as_str) == Some("running") {
-        return None;
+        // The legacy filename binds the account but has no tenant. Require
+        // the saved provider identity and exact credential roster from the
+        // selected owner's model-routing authority before confirming a run.
+        let saved_roster = cached_obj.get("credential_ids").and_then(Value::as_array);
+        let owned_roster = credential_ids.as_ref().filter(|ids| !ids.is_empty());
+        let same_roster = saved_roster
+            .zip(owned_roster)
+            .is_some_and(|(saved, owned)| {
+                saved
+                    .iter()
+                    .map(Value::as_str)
+                    .eq(owned.iter().map(|id| Some(id.as_str())))
+            });
+        let status = if cached_obj.get("provider_id").and_then(Value::as_str)
+            == Some(cache_key.as_str())
+            && same_roster
+        {
+            json!({
+                "status": "error",
+                "error": "The saved provider probe was interrupted and cannot be resumed.",
+                "cells": {},
+            })
+        } else {
+            json!({"status": "none"})
+        };
+        return Some(v4_conditional_read_response(
+            method, headers, &status, request_id,
+        ));
     }
 
     let normalized = normalize_probe_snapshot(&cached_obj);
-    let tenant = tenant_id_str(principal);
-    let credential_ids =
-        resolve_provider_credential_ids(routes, owner_user_id, &tenant, &provider_id).await;
     let aligned = match credential_ids {
         Some(ref ids) => align_probe_snapshot(&normalized, ids),
         None => normalized,
@@ -456,20 +626,6 @@ pub async fn handle(
     ))
 }
 
-fn has_local_credentials_bundles(routes: &NativeRoutes) -> bool {
-    let bundles_dir = routes.project_root().join("bundles");
-    let Ok(entries) = std::fs::read_dir(&bundles_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let lc_dir = entry.path().join("local_credentials");
-        if lc_dir.is_dir() {
-            return true;
-        }
-    }
-    false
-}
-
 async fn handle_catpaw_local_import_status(
     routes: &NativeRoutes,
     method: &Method,
@@ -486,9 +642,6 @@ async fn handle_catpaw_local_import_status(
             request_id,
         ));
     };
-    if has_local_credentials_bundles(routes) {
-        return None;
-    }
     let tenant_id = tenant_id_str(principal);
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
@@ -631,7 +784,7 @@ async fn handle_reveal_credential_secret(
         .unwrap_or("")
         .to_owned();
     let config_dir = routes.config_dir();
-    let opened = tokio::task::spawn_blocking(move || {
+    let opened = crate::spawn_blocking(move || {
         open_bound_secret(
             &config_dir,
             &ciphertext,
@@ -653,7 +806,82 @@ async fn handle_reveal_credential_secret(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One sealed model-routing credential staged before its aggregate commit.
+pub(crate) struct StagedModelRoutingSecret {
+    pub reference: String,
+    pub key_hint: String,
+}
+
+/// Seal and persist one plaintext credential under a fresh `mrs_` reference.
+/// Callers commit the aggregate afterwards and delete the reference if the
+/// commit is refused.
+pub(crate) async fn stage_model_routing_secret(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    secret_val: &str,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Result<StagedModelRoutingSecret, Response<BoxBody>> {
+    let rand_ref = match random_hex(16) {
+        Ok(hash) => hash,
+        Err(message) => return Err(v4_internal_error(method, &message, path, request_id)),
+    };
+    let new_ref = format!("mrs_{rand_ref}");
+    let key_hint = tofu_model_routing::envelope::credential_secret_display_hint(secret_val);
+    let config_dir = routes.config_dir();
+    let seal_ref = new_ref.clone();
+    let seal_val = secret_val.to_owned();
+    let ciphertext = match crate::spawn_blocking(move || {
+        seal_bound_secret(
+            &config_dir,
+            &seal_val,
+            MODEL_ROUTING_SECRET_PURPOSE,
+            owner_user_id,
+            &seal_ref,
+        )
+    })
+    .await
+    {
+        Ok(Ok(ciphertext)) => ciphertext,
+        Ok(Err(message)) => return Err(v4_internal_error(method, &message, path, request_id)),
+        Err(error) => {
+            return Err(v4_internal_error(
+                method,
+                &error.to_string(),
+                path,
+                request_id,
+            ))
+        }
+    };
+    let suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+    let mut put = Map::new();
+    put.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    put.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
+    put.insert(
+        "secret_reference".to_owned(),
+        Value::String(new_ref.clone()),
+    );
+    put.insert("ciphertext".to_owned(), Value::String(ciphertext));
+    put.insert("key_hint".to_owned(), Value::String(key_hint.clone()));
+    put.insert("updated_at".to_owned(), Value::from(now_seconds()));
+    if let Err(error) = routes
+        .command(
+            "model_routing.secret.put",
+            put,
+            Some(format!("model_routing.secret.put:{new_ref}:{suffix}")),
+        )
+        .await
+    {
+        return Err(v4_storage_problem(method, &error, path, request_id, false));
+    }
+    Ok(StagedModelRoutingSecret {
+        reference: new_ref,
+        key_hint,
+    })
+}
+
 async fn handle_replace_credential_secret(
     routes: &NativeRoutes,
     method: &Method,
@@ -672,12 +900,6 @@ async fn handle_replace_credential_secret(
             request_id,
         ));
     };
-    // Python's LLMDispatcher stat-polls `model_routing_secrets.<uid>.stamp` for
-    // personal user id 1; fall through for non-personal multi-user owners so
-    // Python's in-process dispatcher reload runs directly.
-    if !is_personal_deployment() || owner_user_id != PERSONAL_USER_ID {
-        return None;
-    }
     let parsed = match parse_json_body(
         body,
         headers,
@@ -780,58 +1002,22 @@ async fn handle_replace_credential_secret(
             .unwrap_or("")
             .to_owned()
     };
-    let rand_ref = match random_hex(16) {
-        Ok(h) => h,
-        Err(msg) => return Some(v4_internal_error(method, &msg, path, request_id)),
-    };
-    let new_ref = format!("mrs_{rand_ref}");
-    let key_hint = secret_hint(&secret_val);
-    let config_dir = routes.config_dir();
-    let seal_ref = new_ref.clone();
-    let seal_val = secret_val.clone();
-    let ciphertext = match tokio::task::spawn_blocking(move || {
-        seal_bound_secret(
-            &config_dir,
-            &seal_val,
-            MODEL_ROUTING_SECRET_PURPOSE,
-            owner_user_id,
-            &seal_ref,
-        )
-    })
+    let staged = match stage_model_routing_secret(
+        routes,
+        owner_user_id,
+        &tenant_id,
+        &secret_val,
+        method,
+        path,
+        request_id,
+    )
     .await
     {
-        Ok(Ok(ct)) => ct,
-        Ok(Err(msg)) => return Some(v4_internal_error(method, &msg, path, request_id)),
-        Err(err) => {
-            return Some(v4_internal_error(
-                method,
-                &err.to_string(),
-                path,
-                request_id,
-            ))
-        }
+        Ok(staged) => staged,
+        Err(response) => return Some(response),
     };
-    let put_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
-    let mut put_sec = Map::new();
-    put_sec.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
-    put_sec.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
-    put_sec.insert(
-        "secret_reference".to_owned(),
-        Value::String(new_ref.clone()),
-    );
-    put_sec.insert("ciphertext".to_owned(), Value::String(ciphertext));
-    put_sec.insert("key_hint".to_owned(), Value::String(key_hint.clone()));
-    put_sec.insert("updated_at".to_owned(), Value::from(now_seconds()));
-    if let Err(err) = routes
-        .command(
-            "model_routing.secret.put",
-            put_sec,
-            Some(format!("model_routing.secret.put:{new_ref}:{put_suffix}")),
-        )
-        .await
-    {
-        return Some(v4_storage_problem(method, &err, path, request_id, false));
-    }
+    let new_ref = staged.reference;
+    let key_hint = staged.key_hint;
 
     if let Some(creds) = doc.get_mut("credentials").and_then(Value::as_array_mut) {
         for row in creds.iter_mut() {
@@ -903,7 +1089,11 @@ async fn handle_replace_credential_secret(
                 .await;
         }
     }
-    mark_model_routing_secrets_changed(&routes.config_dir(), owner_user_id);
+    let stamp_dir = routes.config_dir();
+    let _ = crate::spawn_blocking(move || {
+        mark_model_routing_secrets_changed(&stamp_dir, owner_user_id);
+    })
+    .await;
     routes.notify_model_routing_changed(owner_user_id);
     Some(v4_json_response(
         method,
@@ -915,4 +1105,121 @@ async fn handle_replace_credential_secret(
         }),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::local_admin_context;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    async fn read_probe_status(routes: &NativeRoutes, provider_id: &str) -> Value {
+        let principal = local_admin_context();
+        let path = format!("/api/v4/providers/{provider_id}/probe-cells/status");
+        let resp = handle_provider_probe_cells_status(
+            routes,
+            &Method::GET,
+            &path,
+            provider_id,
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-probe-test",
+        )
+        .await
+        .expect("probe status response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn probe_cache_read_rejects_symlink_and_oversized_and_preserves_normal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        std::fs::create_dir_all(routes.config_dir().join("probe_cache")).unwrap();
+
+        let missing = read_probe_status(&routes, "prov-test-missing").await;
+        assert_eq!(missing["data"]["status"], "none");
+
+        let ok_id = "prov-test-normal";
+        let ok_path = probe_cache_path(&routes.config_dir(), &probe_cache_key(1, ok_id));
+        std::fs::write(
+            &ok_path,
+            r#"{"status":"done","probe_schema_version":2,"cells":{}}"#,
+        )
+        .unwrap();
+        let ok_body = read_probe_status(&routes, ok_id).await;
+        assert_eq!(ok_body["data"]["status"], "done");
+
+        let big_id = "prov-test-big";
+        let big_path = probe_cache_path(&routes.config_dir(), &probe_cache_key(1, big_id));
+        let prefix = r#"{"status":"done","probe_schema_version":2,"cells":{},"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&big_path, format!("{prefix}{pad}{suffix}")).unwrap();
+        let big_body = read_probe_status(&routes, big_id).await;
+        assert_eq!(big_body["data"]["status"], "none");
+
+        #[cfg(unix)]
+        {
+            let link_id = "prov-test-link";
+            let link_path = probe_cache_path(&routes.config_dir(), &probe_cache_key(1, link_id));
+            std::os::unix::fs::symlink(&ok_path, &link_path).unwrap();
+            let link_body = read_probe_status(&routes, link_id).await;
+            assert_eq!(link_body["data"]["status"], "none");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_cache_read_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        std::fs::create_dir_all(routes.config_dir().join("probe_cache")).unwrap();
+        let fifo_id = "prov-test-fifo";
+        let fifo = probe_cache_path(&routes.config_dir(), &probe_cache_key(1, fifo_id));
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let routes_bg = Arc::clone(&routes);
+        let task = tokio::spawn(async move { read_probe_status(&routes_bg, fifo_id).await });
+        match tokio::time::timeout(Duration::from_secs(2), task).await {
+            Ok(joined) => {
+                let body = joined.unwrap();
+                assert_eq!(body["data"]["status"], "none");
+            }
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                panic!("handle_provider_probe_cells_status blocked on FIFO");
+            }
+        }
+    }
 }

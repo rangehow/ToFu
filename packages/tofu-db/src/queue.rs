@@ -363,7 +363,9 @@ fn public_item_view(
         identity.created_at_ms
     };
     let mut result = json!({"queueId":identity.id,"userId":identity.owner,"position":state.position,"kind":identity.kind,"priority":identity.priority,"timestamp":timestamp,"text":text.chars().take(2000).collect::<String>(),"hasImages":python_truthy(payload.get("images")),"hasPdfs":python_truthy(payload.get("pdfTexts")),"hasAttachments":python_truthy(payload.get("attachments")),"hasRefs":python_truthy(payload.get("convRefs")),"hasQuotes":python_truthy(payload.get("replyQuotes"))});
-    let object = result.as_object_mut().unwrap();
+    let object = result
+        .as_object_mut()
+        .ok_or_else(|| invalid_data("queue item view is malformed"))?;
     if include_documents {
         object.insert("payload".into(), Value::Object(payload.clone()));
         object.insert("config".into(), Value::Object(config.clone()));
@@ -1368,7 +1370,7 @@ pub(crate) fn execute(
                 }
                 value
                     .as_object_mut()
-                    .unwrap()
+                    .ok_or_else(|| invalid_data("autopilot marker is malformed"))?
                     .insert("armed".into(), json!(false));
                 return encode_response(&value);
             }
@@ -1834,10 +1836,13 @@ fn expired_leases(
     let found = database.entity_scan(tx, &start, &end, limit)?;
     let mut out = Vec::new();
     for (key, raw) in found {
-        if key.key_bytes().len() < 8 {
-            return Err(invalid_data("queue lease index key is malformed"));
-        }
-        let expiry = u64::from_be_bytes(key.key_bytes()[..8].try_into().unwrap());
+        let expiry_bytes: [u8; 8] = key
+            .key_bytes()
+            .get(..8)
+            .ok_or_else(|| invalid_data("queue lease index key is malformed"))?
+            .try_into()
+            .map_err(|_| invalid_data("queue lease index key is malformed"))?;
+        let expiry = u64::from_be_bytes(expiry_bytes);
         if !force && expiry >= now {
             break;
         }
@@ -1851,16 +1856,6 @@ fn expired_leases(
         out.push(identity);
     }
     Ok(out)
-}
-
-/// Offline queue import bypasses normal summary maintenance; invalidate the
-/// same-owner derived header in its restoring transaction before adding rows.
-pub(crate) fn invalidate_append_metadata(
-    database: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-    conversation_id: &str,
-) -> io::Result<()> {
-    append_metadata::remove(database, tx, conversation_id)
 }
 
 pub(crate) fn delete_conversation(
@@ -2019,25 +2014,48 @@ mod completion_outcome_tests {
                 "priority":10,"message":{"text":"fault signal"},"config":{},"created_at_ms":1}),
             Some("enqueue-signal"),
         );
-        let restored = crate::queue_migration::execute(
-            &mut database,
-            7,
-            11,
-            "migration.queue.item.restore",
-            json!({"id":"review","conv_id":"pair-conv","payload":{"text":"scheduled review"},
-                "config":{},"position":2,"kind":"real","priority":100,"created_at_ms":2,
-                "leased_until_ms":Value::Null,"lease_task_id":"","input_turn_id":"turn-198",
-                "output_turn_id":"turn-199","attempt_id":"attempt-199"}),
-        )
-        .unwrap();
-        assert_eq!(restored["inserted"], true);
+        {
+            let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+            let mut message = Map::new();
+            message.insert("text".into(), json!("scheduled review"));
+            enqueue_item(
+                &database,
+                &mut tx,
+                &EnqueueItemRequest {
+                    conversation_id: "pair-conv".into(),
+                    queue_id: "review".into(),
+                    kind: "real".into(),
+                    priority: 100,
+                    message,
+                    config: Map::new(),
+                    created_at_ms: 2,
+                    input_turn_id: "turn-198".into(),
+                    output_turn_id: "turn-199".into(),
+                    attempt_id: "attempt-199".into(),
+                    dedupe_by_kind: false,
+                    include_documents: false,
+                },
+            )
+            .unwrap();
+            database.commit(tx).unwrap();
+        }
         let lease = json!({"conv_id":"pair-conv","user_id":11,"now_ms":2000,"lease_ms":10000});
-        let first = execute(&mut database, "queue.dequeue", lease.clone(), Some("lease-1"));
+        let first = execute(
+            &mut database,
+            "queue.dequeue",
+            lease.clone(),
+            Some("lease-1"),
+        );
         assert_eq!(first["queueId"], "review");
         assert_eq!(first["attemptId"], "attempt-199");
         // While the pair's dispatch holds its lease, no later source jumps it.
         assert_eq!(
-            execute(&mut database, "queue.dequeue", lease.clone(), Some("lease-2")),
+            execute(
+                &mut database,
+                "queue.dequeue",
+                lease.clone(),
+                Some("lease-2")
+            ),
             Value::Null
         );
         execute(
@@ -2489,52 +2507,6 @@ mod completion_outcome_tests {
             .is_none());
         drop(tx);
         drop(foreign);
-        let snapshot = json!({"id":"restored-large","conv_id":"large-core", "payload":message,"config":config,
-            "position":2,"kind":"real","priority":100,"created_at_ms":2,"leased_until_ms":Value::Null,
-            "lease_task_id":"","input_turn_id":"","output_turn_id":"","attempt_id":""});
-        let restored = crate::queue_migration::execute(
-            &mut reopened,
-            7,
-            11,
-            "migration.queue.item.restore",
-            snapshot.clone(),
-        )
-        .unwrap();
-        assert_eq!(restored["inserted"], true);
-        let mut tx = reopened.begin_with_identity_claim_scopes(7, 11).unwrap();
-        assert!(append_metadata::eligible(&reopened, &mut tx, "large-core")
-            .unwrap()
-            .is_none());
-        drop(tx);
-        ORDER_ROWS_READ.with(|count| count.set(0));
-        let appended = execute(
-            &mut reopened,
-            "queue.enqueue",
-            json!({"conv_id":"large-core","user_id":11,
-            "queue_id":"after-import","kind":"real","priority":100,"message":{"text":"after"},"config":{},"created_at_ms":3}),
-            Some("after-import"),
-        );
-        assert_eq!(appended["position"], 3);
-        ORDER_ROWS_READ.with(|count| assert_eq!(count.get(), 2));
-        let got = crate::queue_migration::execute(
-            &mut reopened,
-            7,
-            11,
-            "migration.queue.item.get",
-            json!({"id":"restored-large"}),
-        )
-        .unwrap();
-        assert_eq!(got["payload"], message);
-        assert_eq!(got["config"], config);
-        let replay = crate::queue_migration::execute(
-            &mut reopened,
-            7,
-            11,
-            "migration.queue.item.restore",
-            snapshot,
-        )
-        .unwrap();
-        assert_eq!(replay["inserted"], false);
         eprintln!("large_queue_core measured_request_bytes={} retained_core_bytes={} reopened=true elapsed_ms={}", measured, row.len(), started.elapsed().as_millis());
     }
 

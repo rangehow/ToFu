@@ -1,4 +1,4 @@
-//! Explicit fault points for isolated certification processes (`faults.py`).
+//! Explicit fault points for isolated certification processes (`faults`).
 //! Disabled unless `TOFU_STORAGE_ENABLE_FAULT_INJECTION=1`; each point named
 //! in `TOFU_STORAGE_FAULT_ONCE` raises exactly once per process.
 
@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::error::{OpResult, StorageError};
+use crate::sync_util::lock_unpoisoned;
 
 static CONSUMED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -28,8 +29,7 @@ fn requested() -> BTreeSet<String> {
 pub fn status() -> Value {
     let enabled = enabled();
     let requested: Vec<String> = if enabled { requested().into_iter().collect() } else { Vec::new() };
-    let consumed: Vec<String> =
-        if enabled { CONSUMED.lock().expect("faults").iter().cloned().collect() } else { Vec::new() };
+    let consumed: Vec<String> = if enabled { lock_unpoisoned(&CONSUMED).iter().cloned().collect() } else { Vec::new() };
     json!({"enabled": enabled, "requested": requested, "consumed": consumed})
 }
 
@@ -38,7 +38,7 @@ pub fn inject_once(point: &str) -> OpResult<()> {
     if !enabled() || !requested().contains(point) {
         return Ok(());
     }
-    if !CONSUMED.lock().expect("faults").insert(point.to_owned()) {
+    if !lock_unpoisoned(&CONSUMED).insert(point.to_owned()) {
         return Ok(());
     }
     Err(StorageError::new("database_internal", format!("Injected storage fault at {point}")).into())

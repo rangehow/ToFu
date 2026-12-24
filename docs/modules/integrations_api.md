@@ -1,5 +1,9 @@
 # Integrations and API delivery
 
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
+
 This domain exposes application services through native HTTP/SSE/WebSocket
 interfaces and explicit compatibility adapters. The API constitution is
 [`../API_CONTRACT.md`](../contracts/API_CONTRACT.md); external usage starts at
@@ -9,28 +13,28 @@ interfaces and explicit compatibility adapters. The API constitution is
 
 | Concern | Owner |
 |---|---|
-| Native v1 route composition | `routes/api_v1/` |
-| Authentication boundary | `routes/api_v1/auth.py` |
-| Request parsing | `lib/request_parser.py` and focused ingress modules |
-| Success/error envelopes | `lib/api_response.py`, `lib/error_envelope/` |
-| OpenAPI metadata | `lib/openapi/`, route `*_openapi.py` projectors |
-| Generic task HTTP lifecycle | `routes/_task_routes.py`, `routes/task_http.py` |
+| Native v1 route composition | `packages/tofu-front-rs/host/src/routes/` |
+| Authentication boundary | `packages/tofu-front-rs/host/src/routes/` |
+| Request parsing | packages/tofu-front-rs/host/src/routes/mod.rs and focused ingress modules |
+| Success/error envelopes | packages/tofu-front-rs/host/src/routes/envelopes.rs, lib/error_envelope/ |
+| OpenAPI metadata | `packages/tofu-api-contracts/src/route_registry.rs` and `packages/tofu-xtask/src/api_v1.rs` |
+| Generic task HTTP lifecycle | `packages/tofu-front-rs/host/src/routes/`, `packages/tofu-front-rs/host/src/routes/` |
 | Push/SSE delivery | push/event owners and [`../EVENTS.md`](../contracts/EVENTS.md) |
-| OpenAI adapter | `routes/compat_openai.py`, compat translator |
-| Anthropic adapter | `routes/compat_anthropic.py`, compat translator |
-| OpenAI wire values and chunk shape | `lib/compat/openai_projection.py` |
-| MCP integration | `lib/mcp/`, MCP routes |
-| Desktop bridge | `lib/desktop/`, desktop routes |
-| Feishu bot bridge and its sender authority | `lib/feishu/`, `lib/feishu/authority.py` |
-| External channels (大象, GitHub, 企业微信, QQ, 微信): ingress, subscriptions, outbox, 大象 bridge, GitHub poller, bot platform sessions | `lib/channels/`, `routes/api_v1/channels.py` — [`../CHANNELS.md`](../CHANNELS.md); tests `tests/channels/` |
-| Channel protocol: envelopes, intents and receipts, capability descriptors, typed health, the in-process and stdio bindings | `lib/channels/protocol/` — [`../CHANNEL_PROTOCOL.md`](../CHANNEL_PROTOCOL.md); tests `tests/channels/conformance/` |
-| SDKs | `clients/python/`, `clients/typescript/` |
+| OpenAI adapter | `packages/tofu-front-rs/host/src/routes/`, compat translator |
+| Anthropic adapter | `packages/tofu-front-rs/host/src/routes/`, compat translator |
+| OpenAI wire values and chunk shape | packages/tofu-core-utils/src |
+| MCP integration | `packages/tofu-mcp/`, MCP routes |
+| Desktop bridge | `packages/tofu-runtime-ops/`, desktop routes |
+| Feishu bot bridge and its sender authority | packages/tofu-channels-router/src/channels/, packages/tofu-channels-router/src/channels |
+| External channels (大象, GitHub, 企业微信, QQ, 微信): ingress, subscriptions, outbox, 大象 bridge, GitHub poller, bot platform sessions | `packages/tofu-channels-router/src/channels/`, `packages/tofu-front-rs/host/src/routes/` — [`../CHANNELS.md`](../CHANNELS.md); tests in `packages/tofu-channels-router/` |
+| Channel protocol: envelopes, intents and receipts, capability descriptors, typed health | `packages/tofu-channels-router/src/channels/` — [`../CHANNEL_PROTOCOL.md`](../CHANNEL_PROTOCOL.md); tests in `packages/tofu-channels-router/` |
+| SDKs | clients/typescript/, `clients/typescript/` |
 
 ## Dependency direction
 
 Problem: compatible chat, native chat and direct model execution maintained
 three copies of the OpenAI finish mapping and repeated chunk dictionaries.
-Decision: the pure `openai_projection.py` owner supplies closed finish values,
+Decision: the pure `openai_projection` owner supplies closed finish values,
 direct-response usage projection and fresh chunk structures. Its callers own
 terminal verification, clocks, content selection, native events and settlement.
 The existing `lib.compat.openai.project_completion_usage` import remains an
@@ -133,14 +137,14 @@ server file read), and with `FEISHU_DEFAULT_OWNER_USER_ID` persisted any sender
 as the owner's human input without saying who sent it. `/tool` also wrote
 `project_path`, a key task configuration never reads.
 
-Decision: `lib/feishu/authority.py` is the one boundary every event passes
+Decision: packages/tofu-channels-router/src/channels is the one boundary every event passes
 first. Admission is default deny: an explicit allowlist entry or an explicit
 `FEISHU_USER_OWNER_MAP` entry. Only an owner-map entry makes the sender the
 owner; only the owner runs commands (message and menu) and tool mode (now
 `projectPath`) and is persisted as a human Turn. `FEISHU_DEFAULT_OWNER_USER_ID`
 runs other admitted senders' chat under that owner's account as `virtual_user`
 input. `/project` selects only the owner's registered projects (folder roots
-and coordination bindings, `lib/router/registered_projects.py`; opening a
+and coordination bindings, `packages/tofu-channels-router/src/router/`; opening a
 project, the `/api/v1/project/recent` history, registers nothing), and access
 is rechecked on every use, so unregistering a project revokes it. File commands run as a restricted principal of the
 absolute-path guard whose only registered root is the selected project; the
@@ -157,20 +161,20 @@ owner (third-party text becomes human authority, contrary to
 its own resolver (a second guard that drifts from `abs_path_guard`); listing
 configured workspace-root subdirectories (a directory is not a registration).
 TODO(enterprise): one bot app and default owner per deployment. Verify
-`tests/feishu/test_feishu_authority.py` and `test_feishu_turn_persistence.py`.
+the owning crate's test suite and `test_feishu_turn_persistence`.
 
 ### No configured project or workspace
 
 Problem: Settings asked for a default project path and a workspace root. The
 workspace root was read by no runtime path (the bridge resolves projects
-through `lib/router/registered_projects.py`), and the default project only
+through `packages/tofu-channels-router/src/router/`), and the default project only
 seeded a per-Feishu-user `/project` selection; neither decided who a message
 belongs to. Both came from the old model where the bot was bound to one
 project, while the product model is that a channel message reaches the owner
 (the main coordinator, 总负责人) and project work is dispatched from there.
 
 Decision: the bridge has no project or workspace setting. Every message runs
-under the owner (`lib/feishu/authority.py`); project tools are enabled only
+under the owner (packages/tofu-channels-router/src/channels); project tools are enabled only
 after `/project` selects one of the owner's registered projects, and that
 selection is per-Feishu-user, reconstructible session state. No selection
 means no project tools. `FEISHU_DEFAULT_PROJECT` and `FEISHU_WORKSPACE_ROOT`
@@ -218,7 +222,7 @@ needed only one config key.
 
 Decision: `FeishuSender.execution_profile` is `THIRD_PARTY_TEXT` for every
 non-owner and `pipeline.run_task_pipeline` passes it to `run_task_sync`; the
-owner's chat is unchanged. The profile (`lib/tasks_pkg/execution_profile.py`)
+owner's chat is unchanged. The profile (`packages/tofu-tasks/`)
 is attached only by `create_task(execution_profile=...)`, never read from
 request configuration. `create_task` replaces the request config with the
 profile's (model selection only; every capability off, personal capabilities
@@ -242,13 +246,13 @@ assembly is not the only owner-data source); keeping `web_search`/`fetch_url`
 (server-side fetches of third-party-chosen URLs and of search result pages
 reach internal hosts and spend the owner's search quota — not clearly safe);
 a separate bare model call (bypasses routing, usage and billing, and the
-canonical turn path). Verify `tests/feishu/test_feishu_third_party_profile.py`
+canonical turn path). Verify the owning crate's test suite
 (effective catalog and context with owner data planted at every source, plus
-owner controls) and `test_feishu_authority.py`.
+owner controls) and `test_feishu_authority`.
 
 ## Feishu reconnection
 
-Problem: `lib/feishu/startup.py` restarted the Lark SDK's long connection on
+Problem: packages/tofu-channels-router/src/channels restarted the Lark SDK's long connection on
 its own exponential backoff (`2**n` seconds capped at 60, plus 0-2 s jitter),
 a domain-local retry loop with tuned numbers that the shared network authority
 ([NETWORK.md](../NETWORK.md)) never saw: an unreachable Feishu showed nowhere
@@ -274,7 +278,7 @@ session that lived "long enough" as success (a duration threshold knob);
 forgiving the debt on a successful probe (a probe proves reachability, not a
 working session, so a refused credential would reconnect at probe cadence);
 passing Tofu's proxy pool into the SDK (it has no proxy port; it reads the
-environment). Verify `tests/feishu/test_feishu_reconnect.py`.
+environment). Verify the owning crate's test suite.
 
 ## Invariants
 
@@ -302,14 +306,8 @@ environment). Verify `tests/feishu/test_feishu_reconnect.py`.
 
 ## Test map
 
-```bash
-pytest -q tests/api/test_api_contract_drift.py tests/api/test_api_v4_contract.py
-pytest -q tests/error_envelope/test_error_envelope_internal_classification.py \
-  tests/api/test_api_contract_auth_parity.py
-pytest -q tests/compat/test_compat_openai.py tests/compat/test_compat_anthropic.py
-pytest -q tests/tasks_pkg/test_task_http.py tests/tasks_pkg/test_task_owner.py
-pytest -q tests/api/test_api_contract_orchestrations_parity.py
-```
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 
 If a listed suite was renamed, locate the focused replacement with
 `rg --files tests | rg '(api_contract|error_envelope|auth|compat|task_http)'`.

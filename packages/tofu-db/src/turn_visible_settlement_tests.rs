@@ -50,7 +50,7 @@ struct Flow {
 
 #[test]
 fn visible_origin_never_launders_a_channel_message_into_human() {
-    // Mirrors lib/turn_initiation.py VALID_INITIATORS: an unknown initiator
+    // Mirrors packages/tofu-front-rs/host/src/routes/conversations_ext VALID_INITIATORS: an unknown initiator
     // fell back to legacy flags and became human authority.
     let message = json!({"role": "user", "content": "from a colleague", "_initiator": "channel"});
     let origin = normalize_visible_origin(message.as_object().unwrap()).unwrap();
@@ -1091,7 +1091,8 @@ fn visible_tool_metadata_is_typed_and_retained_after_public_sync_and_replay() {
     assert_eq!(tools[0]["result"]["modelContent"], "model evidence");
     assert_eq!(tools[1]["roundNum"], 7);
     assert_eq!(tools[1]["result"]["status"], "done");
-    assert_eq!(tools[1]["result"]["content"], "display evidence");
+    // Thin segment: `display evidence` is carried by the round's toolContent.
+    assert!(tools[1]["result"].get("content").is_none(), "{tools:?}");
     let before = flow.snapshot(&mut database);
     execute(&mut database, &request).unwrap();
     assert_eq!(flow.snapshot(&mut database), before);

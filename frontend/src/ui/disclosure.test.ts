@@ -36,11 +36,11 @@ const TRIANGLE = /[▶▸►▷▹▾▼▿]|\\(?:u)?25(?:b[6-9a-f]|bc|bd|be|bf)
 
 /** Reviewed glyphs that are not disclosure controls: `file` + exact line fragment. */
 const NON_DISCLOSURE_GLYPHS: ReadonlyArray<{ file: RegExp; line: string; reason: string }> = [
-  { file: /^i18n\/locales\/\w+\.json$/, line: '"optimizer.runNow": "▶', reason: 'play glyph on the Run now action' },
   { file: /^i18n\/locales\/\w+\.json$/, line: '"orch.note.start": "▶', reason: 'the Start node symbol in its help note' },
   { file: /^features\/paper\/workbench\.ts$/, line: "tab === 'video' ? '▷'", reason: 'video tool mark' },
   { file: /^runtime\/sections\/paper\/report\.js$/, line: '// ▲ up / ▼ down', reason: 'comment on score-change arrows' },
   { file: /^conversation\/presentation\/disclosure-toggle\.ts$/, line: 'no native ▶ marker', reason: 'comment' },
+  { file: /^conversation\/ui\/cinema-director\/video-theater\.ts$/, line: 'class="theater-cue-seek"', reason: 'video timeline seek play button symbol' },
 ];
 
 function cssText(sheet: string): string {
@@ -108,10 +108,14 @@ const OWN_CARET: Readonly<Record<string, { count: number; reason: string; markup
       '<div class="conversation-surface"><details><summary class="ptool-line ptool-memory-header">x</summary></details></div>'] },
   'settings-panels/database.html': { count: 5, reason: 'database settings summaries draw a CSS caret',
     markup: ['<div id="settingsTab_database"><details class="db-disclosure"><summary>x</summary></details></div>'] },
-  'settings-panels/messaging.html': { count: 6, reason: 'messaging platform rows draw a CSS caret',
+  'settings-panels/messaging.html': { count: 7, reason: 'messaging platform rows draw a CSS caret',
     markup: ['<details class="msg-platform"><summary class="msg-platform-summary">x</summary></details>'] },
-  'features/settings/dx-robot.ts': { count: 2, reason: 'channel-advanced folds draw a CSS caret',
-    markup: ['<div class="channel-settings"><details class="channel-advanced"><summary>x</summary></details></div>'] },
+  'settings-panels/advanced.html': { count: 5, reason: 'settings-disclosure rows draw a rotated border chevron',
+    markup: ['<details class="settings-disclosure"><summary>x</summary></details>'] },
+  'settings-panels/search.html': { count: 1, reason: 'settings-disclosure row draws a rotated border chevron',
+    markup: ['<details class="settings-disclosure"><summary>x</summary></details>'] },
+  'settings-panels/network.html': { count: 1, reason: 'proxy-bypass-section draws a rotated CSS chevron',
+    markup: ['<details class="proxy-bypass-section"><summary>x</summary></details>'] },
   'features/settings/github-channel.ts': { count: 1, reason: 'channel-advanced folds draw a CSS caret',
     markup: ['<div class="channel-settings"><details class="channel-advanced"><summary>x</summary></details></div>'] },
   'features/model-catalog/panel.ts': { count: 2, reason: 'model rows carry an SVG caret; the source row is a labelled card',
@@ -137,7 +141,7 @@ function bareSummarySites(source: string): string[] {
 describe('the whole app never shows a bare disclosure triangle', () => {
   it('scans every authored source and stylesheet', () => {
     expect(FILES.filter((path) => path.endsWith('.css')).length).toBeGreaterThan(150);
-    expect(FILES).toContain('runtime/sections/optimizer.js');
+    expect(FILES).toContain('runtime/sections/timer.js');
     expect(FILES).toContain('settings-panels/database.html');
     expect(FILES).toContain('i18n/locales/en.json');
   });

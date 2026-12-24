@@ -1,5 +1,10 @@
 /** Article figures, keyboard semantics and glossary popup geometry; no global listeners. */
-export function frameFigures(article: HTMLElement): void {
+import { t } from '../../../i18n';
+
+export function frameFigures(
+  article: HTMLElement,
+  translate?: (key: 'paper.figureRefineInMedia') => string,
+): void {
   const document = article.ownerDocument;
   for (const image of article.querySelectorAll('img')) {
     if (image.closest('figure')) continue;
@@ -20,6 +25,12 @@ export function frameFigures(article: HTMLElement): void {
       caption.textContent = captionText;
       figure.append(caption);
     }
+    const refineBtn = document.createElement('button');
+    refineBtn.type = 'button';
+    refineBtn.className = 'paper-figure-refine-btn';
+    refineBtn.dataset.paperFigureRefine = '1';
+    refineBtn.textContent = (translate ?? t)('paper.figureRefineInMedia');
+    figure.append(refineBtn);
     paragraph.replaceWith(figure);
   }
 }

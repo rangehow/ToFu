@@ -17,7 +17,24 @@ pub fn proactive_economic_attempt(proactive_flag: bool, tokens_before: i64, usab
     proactive_flag && tokens_before < usable
 }
 
-#[allow(clippy::too_many_arguments)]
+fn py_bool_or_none(v: Option<&Value>) -> &'static str {
+    match v {
+        Some(Value::Bool(true)) => "True",
+        Some(Value::Bool(false)) => "False",
+        _ => "None",
+    }
+}
+
+fn fmt_f64_2(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.2}")
+    } else if v.is_sign_negative() {
+        "-inf".to_owned()
+    } else {
+        "inf".to_owned()
+    }
+}
+
 pub fn evaluate_preflight(
     tokens_before: i64,
     foldable_tokens: i64,
@@ -30,6 +47,76 @@ pub fn evaluate_preflight(
     unverified_pricing_deferral: bool,
     min_reduction_ratio: f64,
 ) -> Value {
+    evaluate_preflight_full(
+        tokens_before,
+        foldable_tokens,
+        best_econ,
+        payback_limit,
+        payback_policy,
+        restored_reserve,
+        projected_summary_cost,
+        projected_route,
+        unverified_pricing_deferral,
+        min_reduction_ratio,
+        "",
+        None,
+        "",
+        false,
+        false,
+    )
+}
+
+pub fn evaluate_preflight_full(
+    tokens_before: i64,
+    foldable_tokens: i64,
+    best_econ: &Value,
+    payback_limit: f64,
+    payback_policy: &Value,
+    restored_reserve: i64,
+    projected_summary_cost: i64,
+    projected_route: &Value,
+    unverified_pricing_deferral: bool,
+    min_reduction_ratio: f64,
+    log_prefix: &str,
+    has_foldable: Option<bool>,
+    compaction_trigger: &str,
+    allow_head_truncate_fallback: bool,
+    is_bounded_task: bool,
+) -> Value {
+    if has_foldable == Some(false) {
+        if compaction_trigger == "dispatch_guard"
+            && allow_head_truncate_fallback
+            && !is_bounded_task
+        {
+            return json!({
+                "admitted": false,
+                "reason": "dispatch_guard_head_truncate",
+                "reasonCode": "dispatch_guard",
+                "deferRetry": false,
+                "resultMeta": {},
+                "message": "",
+                "logMessage": format!(
+                    "{log_prefix} [Compact] dispatch_guard: nothing foldable — deferring to the over-window deterministic head truncate (context must be bounded)"
+                ),
+            });
+        }
+        return json!({
+            "admitted": false,
+            "reason": "nothing_foldable",
+            "reasonCode": "nothing_foldable",
+            "deferRetry": true,
+            "resultMeta": {
+                "compacted": false,
+                "reason": "nothing_foldable",
+                "reasonCode": "nothing_foldable",
+            },
+            "message": "Context compaction skipped — no foldable history (preserved turn within the hot-round tail). Messages preserved as-is.",
+            "logMessage": format!(
+                "{log_prefix} [Compact] Nothing foldable — no old region and preserved turn has <= hot-tail tool rounds; skipping"
+            ),
+        });
+    }
+
     let mut econ = best_econ.as_object().cloned().unwrap_or_default();
     econ.insert("payback_limit_rounds".into(), json!(payback_limit));
     econ.insert(
@@ -50,18 +137,27 @@ pub fn evaluate_preflight(
     let econ_val = Value::Object(econ.clone());
 
     if best_reduction < min_reduction_ratio {
+        let log_message = format!(
+            "{log_prefix} [Compact] Proactive low-yield decline before summary: foldable={foldable_tokens} total={tokens_before} projected_reduction={:.1}% < {:.1}%",
+            best_reduction * 100.0,
+            min_reduction_ratio * 100.0,
+        );
         return json!({
             "admitted": false,
             "reason": "low_yield",
+            "reasonCode": "low_yield",
+            "deferRetry": true,
             "bestReduction": best_reduction,
             "economics": econ_val,
             "resultMeta": {
                 "compacted": false,
                 "reason": "low_yield",
+                "reasonCode": "low_yield",
                 "foldable_tokens": foldable_tokens,
                 "projected_reduction_ratio": best_reduction,
             },
             "message": "Context compaction skipped — foldable history is below the automatic minimum reduction. Messages preserved as-is.",
+            "logMessage": log_message,
         });
     }
 
@@ -82,9 +178,30 @@ pub fn evaluate_preflight(
             .and_then(|o| o.get("reason"))
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        let cache_read = econ
+            .get("cache_read_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let cache_rewrite = econ
+            .get("cache_rewrite_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let log_message = format!(
+            "{log_prefix} [Compact] Proactive uneconomic decline before summary: foldable={foldable_tokens} total={tokens_before} cache_read={cache_read} projected_rewrite={cache_rewrite} summary_estimate={projected_summary_cost} payback={} rounds > {payback_limit:.2} pricing_known={} summary_cost_known={} route_reason={route_reason} — deferring optional summary",
+            fmt_f64_2(payback_rounds),
+            py_bool_or_none(econ.get("pricing_known")),
+            py_bool_or_none(econ.get("summary_cost_known")),
+        );
+        let reason_code = if pricing_known_false || summary_cost_known_false {
+            "pricing_unverified"
+        } else {
+            "cache_negative"
+        };
         return json!({
             "admitted": false,
             "reason": "cache_negative",
+            "reasonCode": reason_code,
+            "deferRetry": true,
             "bestReduction": best_reduction,
             "paybackRounds": if payback_rounds.is_finite() { json!(payback_rounds) } else { Value::Null },
             "routeReason": route_reason,
@@ -92,11 +209,13 @@ pub fn evaluate_preflight(
             "resultMeta": {
                 "compacted": false,
                 "reason": "cache_negative",
+                "reasonCode": reason_code,
                 "foldable_tokens": foldable_tokens,
                 "projected_summary_cost_tokens": projected_summary_cost,
                 "economics": econ,
             },
             "message": msg,
+            "logMessage": log_message,
         });
     }
 
@@ -104,10 +223,10 @@ pub fn evaluate_preflight(
         "admitted": true,
         "bestReduction": best_reduction,
         "economics": econ_val,
+        "logMessage": Value::Null,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_candidate(
     tokens_before: i64,
     candidate_tokens: i64,
@@ -118,6 +237,32 @@ pub fn evaluate_candidate(
     payback_policy: &Value,
     summary_cost_tokens: i64,
     min_reduction_ratio: f64,
+) -> Value {
+    evaluate_candidate_with_log(
+        tokens_before,
+        candidate_tokens,
+        restored_reserve,
+        accounting_econ,
+        adoption_econ,
+        payback_limit,
+        payback_policy,
+        summary_cost_tokens,
+        min_reduction_ratio,
+        "",
+    )
+}
+
+pub fn evaluate_candidate_with_log(
+    tokens_before: i64,
+    candidate_tokens: i64,
+    restored_reserve: i64,
+    accounting_econ: &Value,
+    adoption_econ: &Value,
+    payback_limit: f64,
+    payback_policy: &Value,
+    summary_cost_tokens: i64,
+    min_reduction_ratio: f64,
+    log_prefix: &str,
 ) -> Value {
     let decorate = |v: &Value| -> Map<String, Value> {
         let mut m = v.as_object().cloned().unwrap_or_default();
@@ -143,21 +288,29 @@ pub fn evaluate_candidate(
     let realized_reduction = (dropped as f64) / (tokens_before.max(1) as f64);
 
     if realized_reduction < min_reduction_ratio {
+        let log_message = format!(
+            "{log_prefix} [Compact] Proactive candidate rejected: projected={candidate_tokens} before={tokens_before} realized_reduction={:.1}% < {:.1}% — preserving messages and cache prefix",
+            realized_reduction * 100.0,
+            min_reduction_ratio * 100.0,
+        );
         return json!({
             "admitted": false,
             "reason": "low_yield",
+            "reasonCode": "low_yield",
             "realizedReduction": realized_reduction,
             "accounting": Value::Object(acc.clone()),
             "adoption": Value::Object(ado.clone()),
             "resultMeta": {
                 "compacted": false,
                 "reason": "low_yield",
+                "reasonCode": "low_yield",
                 "candidate_tokens": candidate_tokens,
                 "realized_reduction_ratio": realized_reduction,
                 "economics": acc,
                 "adoptionEconomics": ado,
             },
             "message": "Context compaction skipped — generated summary is below the automatic minimum reduction. Messages preserved as-is.",
+            "logMessage": log_message,
         });
     }
 
@@ -170,9 +323,26 @@ pub fn evaluate_candidate(
         _ => f64::INFINITY,
     };
     if warm_prefix > 0 && ado_payback > payback_limit {
+        let ado_dropped = ado
+            .get("dropped_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let ado_cache_read = ado
+            .get("cache_read_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let ado_rewrite = ado
+            .get("cache_rewrite_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let log_message = format!(
+            "{log_prefix} [Compact] Proactive candidate rejected: projected={candidate_tokens} before={tokens_before} dropped={ado_dropped} cache_read={ado_cache_read} rewrite={ado_rewrite} summary_cost_sunk={summary_cost_tokens} future_payback={} rounds > {payback_limit:.2} — preserving cache prefix",
+            fmt_f64_2(ado_payback),
+        );
         return json!({
             "admitted": false,
             "reason": "cache_negative",
+            "reasonCode": "cache_negative",
             "realizedReduction": realized_reduction,
             "summaryCostTokens": summary_cost_tokens,
             "accounting": Value::Object(acc.clone()),
@@ -180,11 +350,13 @@ pub fn evaluate_candidate(
             "resultMeta": {
                 "compacted": false,
                 "reason": "cache_negative",
+                "reasonCode": "cache_negative",
                 "candidate_tokens": candidate_tokens,
                 "economics": acc,
                 "adoptionEconomics": ado,
             },
             "message": "Context compaction skipped — generated summary would not repay the warm-cache rewrite. Messages preserved as-is.",
+            "logMessage": log_message,
         });
     }
 
@@ -193,6 +365,7 @@ pub fn evaluate_candidate(
         "summaryCostTokens": summary_cost_tokens,
         "accounting": Value::Object(acc),
         "adoption": Value::Object(ado),
+        "logMessage": Value::Null,
     })
 }
 
@@ -417,7 +590,6 @@ pub fn defer_retry_plan(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn force_trigger_plan(
     explicit_trigger: Option<&str>,
     explicit_reason: Option<&str>,
@@ -452,10 +624,12 @@ pub fn force_trigger_plan(
         _ => String::new(),
     };
     let proactive_economic = !force && working_set <= 0 && gate_tokens <= window_threshold;
+    let reason_code = crate::receipt::canonicalize_reason_code(&trigger).unwrap_or("force");
     json!({
         "preserveBudgetTokens": preserve,
         "trigger": trigger,
         "reason": reason,
+        "reasonCode": reason_code,
         "proactiveEconomic": proactive_economic,
     })
 }
@@ -476,6 +650,7 @@ pub fn unadopted_settlement_plan(
             "shouldSettle": summary_announced,
             "status": "declined",
             "outcomeReason": decline_reason,
+            "reasonCode": decline_reason,
         });
     }
     let settle_trigger = matches!(
@@ -491,11 +666,13 @@ pub fn unadopted_settlement_plan(
     } else {
         "summary_failed"
     };
+    let reason_code = crate::receipt::canonicalize_reason_code(outcome).unwrap_or("summary_failed");
     json!({
         "isExpectedDecline": false,
         "shouldSettle": settle_trigger,
         "status": "failed",
         "outcomeReason": outcome,
+        "reasonCode": reason_code,
     })
 }
 
@@ -576,21 +753,30 @@ pub fn summary_requalify_check(initial: &Value, plan: &Value) -> bool {
     else {
         return false;
     };
-    let parents = iobj.get("_parentRouteIdentities");
+    let empty_vec: Vec<Value> = Vec::new();
+    let parents: &[Value] = iobj
+        .get("_parentRouteIdentities")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_vec);
     if pobj.get("requestOwned").is_some_and(py_is_truthy) {
         let plan_rev = pobj
             .get("routeIdentity")
             .and_then(Value::as_object)
             .and_then(|r| r.get("revision"));
-        return plan_rev == Some(revision) && pobj.get("_parentRouteIdentities") == parents;
+        let plan_parents: &[Value] = pobj
+            .get("_parentRouteIdentities")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty_vec);
+        return plan_rev == Some(revision) && plan_parents == parents;
     }
-    if parents.is_some_and(py_is_truthy) {
+    if !parents.is_empty() {
         if let Some(arr) = pobj
             .get("_exhaustedAuxiliarySupply")
             .and_then(Value::as_array)
         {
             if arr.len() == 2 {
-                return &arr[0] == revision && Some(&arr[1]) == parents;
+                let supply_parents: &[Value] = arr[1].as_array().unwrap_or(&empty_vec);
+                return &arr[0] == revision && supply_parents == parents;
             }
         }
     }
@@ -638,7 +824,6 @@ pub fn summary_dispatch_output_budget(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn summary_budget_settle(
     failure_reason: Option<&Value>,
     cancelled: bool,

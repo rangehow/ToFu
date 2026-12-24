@@ -1,4 +1,4 @@
-//! `lib/llm/responses_outbound/_reasoning.py` `ReasoningSummaryReconciler`:
+//! `packages/tofu-core-rs/src/engine` `ReasoningSummaryReconciler`:
 //! readable Responses reasoning (summary and content parts) reconciled across
 //! delta/done events, part lifecycles, item snapshots and the terminal output.
 //! Each part keeps its streamed text where Python keeps a SHA-256 prefix
@@ -12,7 +12,7 @@ use super::py;
 
 const MAX_INDEX: i64 = 4095;
 const MAX_ITEM_ID_CHARS: usize = 512;
-/// `lib/llm/_sse_framer.py` `MAX_SSE_EVENT_BYTES`.
+/// `packages/tofu-core-rs/src/engine` `MAX_SSE_EVENT_BYTES`.
 const MAX_SSE_EVENT_BYTES: usize = 1 << 20;
 
 /// `(channel, index)` with summary (0) sorting before content (1): `_part_order`.
@@ -63,6 +63,7 @@ pub(crate) struct ReasoningReconciler {
     pending_bytes: usize,
     emitted_part_count: usize,
     last_emitted: Option<(usize, PartKey)>,
+    order_dirty: bool,
 }
 
 fn index_of(value: Option<&Value>, field: &str) -> Step<Option<i64>> {
@@ -107,8 +108,12 @@ impl ReasoningReconciler {
             {
                 return Err("reasoning output_index changed its identity".into());
             }
+            let newly_bound = self.items[item].output_index.is_none();
             self.items[item].output_index = Some(index);
             self.by_index.insert(index, item);
+            if newly_bound && self.emitted_part_count > 0 {
+                self.order_dirty = true;
+            }
         }
         if let Some(item_id) = item_id {
             match &self.items[item].item_id {
@@ -242,7 +247,10 @@ impl ReasoningReconciler {
         order
     }
 
-    fn validate_emitted_order(&self) -> Step<()> {
+    fn validate_emitted_order(&mut self) -> Step<()> {
+        if !self.order_dirty {
+            return Ok(());
+        }
         let mut indexed: Vec<usize> = self.by_index.values().copied().collect();
         indexed.sort_by_key(|item| self.items[*item].output_index);
         for order in [self.ordered_items(), indexed] {
@@ -262,6 +270,7 @@ impl ReasoningReconciler {
                 }
             }
         }
+        self.order_dirty = false;
         Ok(())
     }
 
@@ -346,9 +355,14 @@ impl ReasoningReconciler {
             return Ok(());
         }
         if let Some((last_item, last_key)) = self.last_emitted {
-            let ordered = self.ordered_items();
-            let position = |wanted: usize| ordered.iter().position(|item| *item == wanted);
-            if position(item) < position(last_item) || (item == last_item && key < last_key) {
+            let out_of_order = if item == last_item {
+                key < last_key
+            } else {
+                let ordered = self.ordered_items();
+                let position = |wanted: usize| ordered.iter().position(|item| *item == wanted);
+                position(item) < position(last_item)
+            };
+            if out_of_order {
                 return Err(
                     "reasoning snapshot extends a prefix before an already emitted paragraph"
                         .into(),
@@ -394,35 +408,54 @@ impl ReasoningReconciler {
         self.append(item, key, &suffix)
     }
 
+    fn drain_item(&mut self, item: usize, emitted: &mut Vec<String>) -> bool {
+        let single_item = self.items.len() == 1;
+        for (&key, part) in self.items[item].parts.iter_mut() {
+            if !part.pending.is_empty() {
+                if self.last_emitted.is_some_and(|last| last != (item, key)) {
+                    emitted.push("\n\n".to_owned());
+                }
+                let order = self.emitted_part_count;
+                let text = if part.pending.len() == 1 {
+                    part.pending.pop().expect("single pending slice")
+                } else {
+                    let joined = part.pending.concat();
+                    part.pending.clear();
+                    joined
+                };
+                let first_emission = part.emitted_order.is_none();
+                if first_emission {
+                    part.emitted_order = Some(order);
+                    if !single_item
+                        || self
+                            .last_emitted
+                            .is_some_and(|(li, lk)| li == item && lk >= key)
+                    {
+                        self.order_dirty = true;
+                    }
+                }
+                self.pending_bytes -= text.len();
+                emitted.push(text);
+                if first_emission {
+                    self.emitted_part_count += 1;
+                }
+                self.last_emitted = Some((item, key));
+            }
+            if !part.closed {
+                return false;
+            }
+        }
+        self.items[item].closed
+    }
+
     fn drain(&mut self) -> Vec<String> {
         let mut emitted = Vec::new();
+        if self.items.len() == 1 {
+            let _ = self.drain_item(0, &mut emitted);
+            return emitted;
+        }
         for item in self.ordered_items() {
-            let keys: Vec<PartKey> = self.items[item].parts.keys().copied().collect();
-            for key in keys {
-                if !self.items[item].parts[&key].pending.is_empty() {
-                    if self.last_emitted.is_some_and(|last| last != (item, key)) {
-                        emitted.push("\n\n".to_owned());
-                    }
-                    let order = self.emitted_part_count;
-                    let part = self.part_mut(item, key);
-                    let text = part.pending.concat();
-                    part.pending.clear();
-                    let first_emission = part.emitted_order.is_none();
-                    if first_emission {
-                        part.emitted_order = Some(order);
-                    }
-                    self.pending_bytes -= text.len();
-                    emitted.push(text);
-                    if first_emission {
-                        self.emitted_part_count += 1;
-                    }
-                    self.last_emitted = Some((item, key));
-                }
-                if !self.items[item].parts[&key].closed {
-                    return emitted;
-                }
-            }
-            if !self.items[item].closed {
+            if !self.drain_item(item, &mut emitted) {
                 return emitted;
             }
         }

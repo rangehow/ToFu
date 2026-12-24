@@ -8,10 +8,9 @@ function makeProps(overrides: Partial<WorldEmptyProps> = {}): WorldEmptyProps {
     visible: true,
     loadFailed: false,
     activating: false,
-    eyebrow: 'Tofu 办公室',
     title: '你的办公室',
-    description: '还没有团队。',
-    classicLabel: '在经典界面打开',
+    subtitle: '数据不出本地，在微信 / 企微 / 飞书随时派活，交付物逐项可溯源。',
+    classicLabel: '对话',
     retryLabel: '重试',
     activateLabel: '激活办公室',
     activatingLabel: '正在激活…',
@@ -48,6 +47,7 @@ describe('WorldEmptySurface', () => {
 
       handle.update(makeProps({ visible: true, loadFailed: false }));
       expect(host.hidden).toBe(false);
+      expect(host.querySelector('[data-part="subtitle"]')?.textContent).toContain('数据不出本地');
       expect(host.querySelector<HTMLElement>('.w-empty-actions')!.hidden).toBe(false);
       expect(host.querySelector<HTMLButtonElement>('[data-office-discovery-retry]')!.hidden).toBe(true);
 
@@ -68,7 +68,10 @@ describe('WorldEmptySurface', () => {
         }),
       );
       expect(host.textContent).toContain('办公室暂不可读');
-      expect(host.querySelector<HTMLElement>('.w-empty-actions')!.hidden).toBe(true);
+      expect(host.querySelector('[data-part="subtitle"]')).toBeNull();
+      expect(host.querySelector('[data-office-activate]')).toBeNull();
+      host.querySelector<HTMLButtonElement>('[data-world-enter-chat]')!.click();
+      expect(onClassic).toHaveBeenCalledTimes(2);
       const retryBtn = host.querySelector<HTMLButtonElement>('[data-office-discovery-retry]')!;
       expect(retryBtn.hidden).toBe(false);
       retryBtn.click();

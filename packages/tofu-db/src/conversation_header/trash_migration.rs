@@ -1,71 +1,8 @@
-//! Exclusive offline trash import: one owner-scoped pending capsule, a durable
-//! seal, then range-pin publication from that committed seal. Public serving
-//! refuses pending state. Queries independently inspect the pinned history.
+//! Startup guard refusing to serve an authority with an incomplete offline
+//! trash-migration staging capsule.
 use super::*;
-use crate::generated_tofudb_ir::{
-    MAX_MIGRATION_TRASH_STAGE_BYTES, MAX_MIGRATION_TRASH_TURNS, MIGRATION_SESSION_MAX_PAGE_ROWS,
-    MIGRATION_TRASH_STAGE_NAMESPACE,
-};
-use crate::versioned_document::{self, PutRequest};
-use serde::{Deserialize, Serialize};
+use crate::generated_tofudb_ir::MIGRATION_TRASH_STAGE_NAMESPACE;
 
-#[derive(Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Source {
-    header: Value,
-    deleted_at_ms: u64,
-    msg_count: u64,
-    turn_count: usize,
-    frozen: Value,
-}
-impl Source {
-    fn id(&self) -> io::Result<&str> {
-        let id = self
-            .header
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_data("trash header identity missing"))?;
-        valid_id(id)?;
-        Ok(id)
-    }
-}
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Stage {
-    source: Source,
-    sealed: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    conversation_id: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TurnGet {
-    conversation_id: String,
-    id: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Scan {
-    cursor: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TurnScan {
-    conversation_id: String,
-    cursor: Option<String>,
-}
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-fn valid_id(id: &str) -> io::Result<()> {
-    if id.is_empty() || id.contains('\0') || id.chars().count() > 256 {
-        return Err(invalid("invalid trash identity"));
-    }
-    Ok(())
-}
 fn stage_key(tx: &AuthorityTransaction) -> io::Result<EntityKey> {
     key(
         tx.tenant_id(),
@@ -74,53 +11,7 @@ fn stage_key(tx: &AuthorityTransaction) -> io::Result<EntityKey> {
         b"pending",
     )
 }
-fn load_stage(
-    db: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-) -> io::Result<Option<(Stage, u64)>> {
-    let Some(raw) = versioned_document::get(
-        db,
-        tx,
-        &stage_key(tx)?,
-        MIGRATION_TRASH_STAGE_NAMESPACE,
-        "pending",
-    )?
-    else {
-        return Ok(None);
-    };
-    let envelope: Value = serde_json::from_slice(&raw)?;
-    let version = envelope["version"]
-        .as_u64()
-        .filter(|v| *v > 0)
-        .ok_or_else(|| invalid_data("trash stage version invalid"))?;
-    let stage: Stage = serde_json::from_value(envelope["value"].clone())?;
-    stage.source.id()?;
-    Ok(Some((stage, version)))
-}
-fn save_stage(
-    db: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-    stage: &Stage,
-    version: u64,
-) -> io::Result<()> {
-    let raw = serde_json::to_vec(stage)?;
-    if raw.len() > MAX_MIGRATION_TRASH_STAGE_BYTES {
-        return Err(invalid("trash stage byte budget exceeded"));
-    }
-    versioned_document::put_returning_envelope(
-        db,
-        tx,
-        PutRequest {
-            key: stage_key(tx)?,
-            namespace: MIGRATION_TRASH_STAGE_NAMESPACE.to_owned(),
-            logical_key: "pending".to_owned(),
-            value_json: raw,
-            expected_version: Some(version),
-            updated_at_ms: stage.source.deleted_at_ms,
-        },
-    )?;
-    Ok(())
-}
+
 pub(crate) fn require_no_pending(
     db: &AuthorityDatabase,
     tenant: u64,
@@ -136,296 +27,171 @@ pub(crate) fn require_no_pending(
     }
     Ok(())
 }
-fn history_snapshot(
-    db: &AuthorityDatabase,
-    tenant: u64,
-    owner: u64,
-    id: &str,
-) -> io::Result<Option<(AuthorityTransaction, u64, bool)>> {
-    valid_id(id)?;
-    let mut live = db.begin_with_identity_claim_scopes(tenant, owner)?;
-    let metadata_key = trash_metadata_key(&live, id)?;
-    if let Some(raw) = db.entity_get(&mut live, &metadata_key)? {
-        let metadata: Value = serde_json::from_slice(&raw)?;
-        let at = metadata["deletedAt"]
-            .as_u64()
-            .ok_or_else(|| invalid_data("trash deletion timestamp invalid"))?;
-        if metadata["conversationId"].as_str() != Some(id) {
-            return Err(invalid_data("trash metadata identity differs"));
-        }
-        let pin = trash_pin_id(&live, id);
-        let mut snapshot = db
-            .begin_persistent_snapshot(tenant, owner, &pin)?
-            .ok_or_else(|| invalid_data("trash capsule missing"))?;
-        let count = metadata["turnCount"]
-            .as_u64()
-            .ok_or_else(|| invalid_data("trash metadata Turn count invalid"))?;
-        if crate::turn::conversation_turn_count(db, &mut snapshot, id)? != count {
-            return Err(invalid_data("trash metadata and pinned Turn count differ"));
-        }
-        let age = trash_age_index_key(&live, id, at)?;
-        if db.entity_get(&mut live, &age)?.as_deref() != Some(id.as_bytes()) {
-            return Err(invalid_data("trash retention index differs"));
-        }
-        return Ok(Some((snapshot, at, true)));
-    }
-    if let Some((stage, _)) = load_stage(db, &mut live)? {
-        if stage.source.id()? == id {
-            return Ok(Some((live, stage.source.deleted_at_ms, false)));
-        }
-    }
-    Ok(None)
-}
-fn verify_turns(
-    db: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-    id: &str,
-    expected: usize,
-) -> io::Result<()> {
-    let mut cursor: Option<String> = None;
-    let mut count = 0usize;
-    loop {
-        let page = crate::turn::migration::scan_conversation(db, tx, id, cursor.as_deref())?;
-        for row in page["rows"]
-            .as_array()
-            .ok_or_else(|| invalid_data("trash Turn catalog malformed"))?
-        {
-            count += 1;
-            if count > expected || count > MAX_MIGRATION_TRASH_TURNS {
-                return Err(invalid_data("trash physical Turn catalog differs"));
-            }
-            let turn = crate::turn::migration::snapshot_in_transaction(
-                db,
-                tx,
-                id,
-                row["id"]
-                    .as_str()
-                    .ok_or_else(|| invalid_data("trash Turn identity malformed"))?,
-            )?;
-            if !turn["current_attempt_id"].is_null()
-                || matches!(turn["status"].as_str(), Some("pending" | "running"))
-            {
-                return Err(invalid("trash contains a live Turn"));
-            }
-        }
-        cursor = page["cursor"].as_str().map(str::to_owned);
-        if cursor.is_none() {
-            break;
-        }
-    }
-    if count != expected || crate::turn::conversation_turn_count(db, tx, id)? != count as u64 {
-        return Err(invalid_data("trash Turn counts differ"));
-    }
-    Ok(())
-}
-fn verify_source(
-    db: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-    source: &Source,
-    sealed: bool,
-) -> io::Result<()> {
-    let id = source.id()?;
-    require_active(db, tx, id)?;
-    if migration::restore_in_transaction(db, tx, source.header.clone())? {
-        return Err(invalid_data("trash header disappeared"));
-    }
-    verify_turns(db, tx, id, source.turn_count)?;
-    if crate::frozen_transcript::verified_snapshot(db, tx, id)? != source.frozen {
-        return Err(invalid_data("trash frozen transcript differs"));
-    }
-    if sealed && load_header(db, tx, id)?.unwrap().0["msg_count"].as_u64() != Some(source.msg_count)
-    {
-        return Err(invalid_data("sealed trash message count differs"));
-    }
-    Ok(())
-}
-fn get(db: &AuthorityDatabase, tenant: u64, owner: u64, id: &str) -> io::Result<Value> {
-    let Some((mut tx, at, complete)) = history_snapshot(db, tenant, owner, id)? else {
-        return Ok(Value::Null);
+
+/// Best-effort shutdown helper that records the entity B+Tree page IDs along
+/// `require_no_pending`'s descent path for `(tenant, owner)` so `save_read_hints`
+/// keeps them pinned at the newest end of `payload-read-hints.cache`. Never
+/// performs a full-catalog scan when `CatalogLocationTable` is absent.
+pub(crate) fn record_pending_check_page_hints(db: &AuthorityDatabase, tenant: u64, owner: u64) {
+    let Some(root) = db
+        .writer_engine()
+        .ok()
+        .and_then(|engine| engine.state().authority_state_root.flatten())
+    else {
+        return;
     };
-    let (header, _) =
-        load_header(db, &mut tx, id)?.ok_or_else(|| invalid_data("trash header missing"))?;
-    let count = crate::turn::conversation_turn_count(db, &mut tx, id)?;
-    if count > MAX_MIGRATION_TRASH_TURNS as u64 {
-        return Err(invalid_data("trash Turn count exceeds budget"));
-    }
-    verify_turns(db, &mut tx, id, count as usize)?;
-    let frozen = crate::frozen_transcript::verified_snapshot(db, &mut tx, id)?;
-    Ok(
-        json!({"header":header,"deleted_at_ms":at,"turn_count":count,"frozen":frozen,"complete":complete}),
-    )
-}
-fn begin(db: &mut AuthorityDatabase, tenant: u64, owner: u64, payload: Value) -> io::Result<Value> {
-    let source: Source =
-        serde_json::from_value(payload).map_err(|_| invalid("invalid trash source"))?;
-    let id = source.id()?.to_owned();
-    if source.deleted_at_ms == 0 || source.turn_count > MAX_MIGRATION_TRASH_TURNS {
-        return Err(invalid("trash source exceeds limits"));
-    }
-    let mut tx = db.begin_with_identity_claim_scopes(tenant, owner)?;
-    if let Some((stage, _)) = load_stage(db, &mut tx)? {
-        if stage.source != source {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "another or divergent trash capsule is pending",
-            ));
-        }
-        return Ok(json!({"complete":false,"sealed":stage.sealed}));
-    }
-    let trash_key = trash_metadata_key(&tx, &id)?;
-    if db.entity_get(&mut tx, &trash_key)?.is_some() {
-        let Some((mut snapshot, at, complete)) = history_snapshot(db, tenant, owner, &id)? else {
-            return Err(invalid_data("trash capsule missing"));
-        };
-        if !complete || at != source.deleted_at_ms {
-            return Err(invalid_data("trash deletion timestamp differs"));
-        }
-        verify_source(db, &mut snapshot, &source, true)?;
-        return Ok(json!({"complete":true,"sealed":true}));
-    }
-    // Claim the active staging header and marker atomically. A crash cannot
-    // expose an unmarked partial header to resumed active-domain verification.
-    if !migration::restore_in_transaction(db, &mut tx, source.header.clone())? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "trash identity already active",
-        ));
-    }
-    save_stage(
-        db,
-        &mut tx,
-        &Stage {
-            source,
-            sealed: false,
-        },
-        0,
-    )?;
-    db.commit(tx)?;
-    Ok(json!({"complete":false,"sealed":false}))
-}
-fn finish(db: &mut AuthorityDatabase, tenant: u64, owner: u64, id: &str) -> io::Result<Value> {
-    valid_id(id)?;
-    let mut tx = db.begin_with_identity_claim_scopes(tenant, owner)?;
-    let Some((mut stage, version)) = load_stage(db, &mut tx)? else {
-        let existing = get(db, tenant, owner, id)?;
-        if existing["complete"].as_bool() == Some(true) {
-            return Ok(json!({"complete":true}));
-        }
-        return Err(invalid("trash begin missing"));
+    let Ok(pending_key) = key(tenant, owner, MIGRATION_TRASH_STAGE_NAMESPACE, b"pending") else {
+        return;
     };
-    if stage.source.id()? != id {
-        return Err(invalid("trash pending identity differs"));
+    let blocks = db.block_store_shared();
+    struct RecordingIo<'a> {
+        blocks: &'a crate::block::BlockStore,
+        visited: std::sync::Mutex<Vec<crate::block::BlockId>>,
     }
-    verify_source(db, &mut tx, &stage.source, stage.sealed)?;
-    if !stage.sealed {
-        set_imported_message_count(db, &mut tx, id, stage.source.msg_count)?;
-        stage.sealed = true;
-        save_stage(db, &mut tx, &stage, version)?;
-        db.commit(tx)?;
-        // Range pins must capture this committed seal, never pending writes.
-        tx = db.begin_with_identity_claim_scopes(tenant, owner)?;
-        verify_source(db, &mut tx, &stage.source, true)?;
+    impl crate::entity::EntityBlockIo for RecordingIo<'_> {
+        fn read_verified(&self, id: crate::block::BlockId) -> io::Result<std::sync::Arc<Vec<u8>>> {
+            if let Ok(mut visited) = self.visited.lock() {
+                visited.push(id);
+            }
+            self.blocks.get_without_catalog_scan(id)
+        }
+        fn write_fresh(&self, _: &[u8]) -> io::Result<crate::block::BlockId> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only shutdown hint trace",
+            ))
+        }
+        fn write_fresh_owned(&self, _: Vec<u8>) -> io::Result<crate::block::BlockId> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only shutdown hint trace",
+            ))
+        }
     }
-    delete(
-        db,
-        &mut tx,
-        &DeleteRequest {
-            conversation_id: id.to_owned(),
-            deleted_at_ms: stage.source.deleted_at_ms,
-        },
-    )?;
-    let pending = stage_key(&tx)?;
-    db.entity_delete(&mut tx, pending)?;
-    db.commit(tx)?;
-    Ok(json!({"complete":true}))
-}
-pub(crate) fn execute(
-    db: &mut AuthorityDatabase,
-    tenant: u64,
-    owner: u64,
-    operation: &str,
-    payload: Value,
-) -> io::Result<Value> {
-    match operation {
-        "migration.trash.begin" => begin(db, tenant, owner, payload),
-        "migration.trash.finish" | "migration.trash.get" => {
-            let p: Request = serde_json::from_value(payload)
-                .map_err(|_| invalid("invalid trash identity request"))?;
-            if operation.ends_with("finish") {
-                finish(db, tenant, owner, &p.conversation_id)
-            } else {
-                get(db, tenant, owner, &p.conversation_id)
-            }
-        }
-        "migration.trash.turn.get" => {
-            let p: TurnGet = serde_json::from_value(payload)
-                .map_err(|_| invalid("invalid trash Turn request"))?;
-            let Some((mut tx, _, _)) = history_snapshot(db, tenant, owner, &p.conversation_id)?
-            else {
-                return Ok(Value::Null);
-            };
-            crate::turn::migration::snapshot_in_transaction(db, &mut tx, &p.conversation_id, &p.id)
-        }
-        "migration.trash.turn.scan" => {
-            let p: TurnScan =
-                serde_json::from_value(payload).map_err(|_| invalid("invalid trash Turn scan"))?;
-            let Some((mut tx, _, _)) = history_snapshot(db, tenant, owner, &p.conversation_id)?
-            else {
-                return Ok(json!({"rows":[],"cursor":null}));
-            };
-            crate::turn::migration::scan_conversation(
-                db,
-                &mut tx,
-                &p.conversation_id,
-                p.cursor.as_deref(),
-            )
-        }
-        "migration.trash.scan" => {
-            let p: Scan =
-                serde_json::from_value(payload).map_err(|_| invalid("invalid trash scan"))?;
-            let mut tx = db.begin_with_identity_claim_scopes(tenant, owner)?;
-            let mut suffix = Vec::new();
-            if let Some(cursor) = p.cursor {
-                let id = cursor
-                    .strip_prefix("trash:")
-                    .ok_or_else(|| invalid("invalid trash cursor"))?;
-                valid_id(id)?;
-                suffix.extend_from_slice(id.as_bytes());
-                suffix.push(0);
-            }
-            let start = key(
-                tenant,
-                owner,
-                CONVERSATION_TRASH_METADATA_NAMESPACE,
-                &suffix,
-            )?;
-            let (_, end) =
-                EntityKey::prefix_range(tenant, owner, CONVERSATION_TRASH_METADATA_NAMESPACE, b"")?;
-            let page = db.entity_scan(&mut tx, &start, &end, MIGRATION_SESSION_MAX_PAGE_ROWS)?;
-            let mut rows = Vec::with_capacity(page.len());
-            for (key, _) in &page {
-                let id = std::str::from_utf8(key.key_bytes())
-                    .map_err(|_| invalid_data("trash catalog identity invalid"))?;
-                valid_id(id)?;
-                rows.push(json!({"conversation_id":id}));
-            }
-            let cursor = if page.len() == MIGRATION_SESSION_MAX_PAGE_ROWS {
-                Some(format!(
-                    "trash:{}",
-                    rows.last().unwrap()["conversation_id"].as_str().unwrap()
-                ))
-            } else {
-                None
-            };
-            let pending = load_stage(db, &mut tx)?
-                .map(|(stage, _)| stage.source.id().map(str::to_owned))
-                .transpose()?;
-            Ok(json!({"rows":rows,"cursor":cursor,"pending_conversation_id":pending}))
-        }
-        _ => Err(invalid("unknown trash migration operation")),
+    let recorder = RecordingIo {
+        blocks: &blocks,
+        visited: std::sync::Mutex::new(Vec::new()),
+    };
+    let tree = crate::entity::Tree {
+        backend: &recorder,
+        page_cache: None,
+    };
+    let _ = tree.get(Some(root), pending_key.encoded());
+    if let Ok(visited) = recorder.visited.into_inner() {
+        blocks.note_boot_priority_blocks(&visited);
     }
 }
 
 #[cfg(test)]
-#[path = "trash_migration_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_no_pending_blocks_when_stage_marker_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+        require_no_pending(&db, 7, 11).unwrap();
+        let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let pending = stage_key(&tx).unwrap();
+        db.entity_put(&mut tx, pending.clone(), b"{}".to_vec())
+            .unwrap();
+        db.commit(tx).unwrap();
+        assert_eq!(
+            require_no_pending(&db, 7, 11).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        require_no_pending(&db, 7, 12).unwrap();
+        let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+        db.entity_delete(&mut tx, pending).unwrap();
+        db.commit(tx).unwrap();
+        require_no_pending(&db, 7, 11).unwrap();
+    }
+
+    #[test]
+    fn record_pending_check_page_hints_avoids_cold_catalog_scans_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+        // Insert enough entities to produce a multi-page B+Tree (internal + leaves).
+        let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let value = vec![0xab_u8; 512];
+        for index in 0..120_u32 {
+            let entry_key = key(7, 11, "seed_items", format!("k-{index:04}").as_bytes()).unwrap();
+            db.entity_put(&mut tx, entry_key, value.clone()).unwrap();
+        }
+        db.commit(tx).unwrap();
+        db.checkpoint_for_test().unwrap();
+
+        let blocks = db.block_store_shared();
+        blocks.flush_pending().unwrap();
+        let pack_loose = |db: &mut AuthorityDatabase, blocks: &crate::block::BlockStore| -> bool {
+            let loose_ids = blocks.list_block_ids(4096).unwrap();
+            let manifest_id = db
+                .writer_engine()
+                .unwrap()
+                .state()
+                .payload_manifest_block_id;
+            let history_id = db
+                .writer_engine()
+                .unwrap()
+                .state()
+                .history_manifest_block_id;
+            let packable: Vec<_> = loose_ids
+                .into_iter()
+                .filter(|id| Some(*id) != manifest_id && Some(*id) != history_id)
+                .collect();
+            if packable.is_empty() {
+                return false;
+            }
+            db.compact_payload_blocks_for_test(&packable).is_ok()
+        };
+        assert!(
+            pack_loose(&mut db, &blocks),
+            "initial entity tree pages must compact into a payload segment"
+        );
+        // Restrict hint capacity to 16 entries and flush with 8 distractor segments
+        // of 24 blocks each so the initial entity tree pages would be evicted from
+        // FIFO read_hints without shutdown priority seeding.
+        const HINT_CAPACITY: usize = 16;
+        const BUDGET: usize = HINT_CAPACITY * 192 * 16 * 8;
+        blocks.set_segment_index_cache_bytes(BUDGET).unwrap();
+        for seg in 0..8_u32 {
+            let payloads: Vec<Vec<u8>> = (0..24_u32)
+                .map(|item| format!("distractor-segment-{seg}-item-{item}").into_bytes())
+                .collect();
+            for payload in &payloads {
+                blocks.put_loose(payload).unwrap();
+            }
+            let ids: Vec<_> = payloads
+                .iter()
+                .map(|payload| crate::block::BlockId::for_payload(payload))
+                .collect();
+            db.compact_payload_blocks_for_test(&ids).unwrap();
+        }
+        assert!(db.payload_segment_count_for_test() >= 8);
+        assert!(blocks.publish_first_catalog_locations(|| Ok(())).unwrap());
+        record_pending_check_page_hints(&db, 7, 11);
+        drop(db);
+
+        let reopened = AuthorityDatabase::open(dir.path()).unwrap();
+        let reopened_blocks = reopened.block_store_shared();
+        reopened_blocks
+            .set_segment_index_cache_bytes(BUDGET)
+            .unwrap();
+        assert!(reopened_blocks
+            .published_catalog_locations_for_test()
+            .is_none());
+        assert!(!reopened_blocks.packed_filter_state_for_test().0);
+        let segment_count = reopened.payload_segment_count_for_test();
+        assert!(segment_count >= 8);
+        crate::payload_segment::read_path_counters::take();
+        crate::payload_segment::read_path_counters::take_index_work();
+        require_no_pending(&reopened, 7, 11).unwrap();
+        let (witness_checks, _) = crate::payload_segment::read_path_counters::take();
+        let (index_reads, _, _) = crate::payload_segment::read_path_counters::take_index_work();
+        assert!(
+            witness_checks < segment_count as u64 && index_reads <= 4,
+            "expected require_no_pending to hit seeded hints without scanning catalog \
+             (witness_checks={witness_checks}, segments={segment_count}, index_reads={index_reads})"
+        );
+    }
+}

@@ -1,22 +1,28 @@
 //! Pure-Rust integration radar records/formatting, merge queue classification/
 //! fingerprinting/repair notices, and lane CLI formatters
-//! (`integration_radar.py`, `merge_queue.py`, `lane_cli.py`).
+//! (`integration_radar`, `merge_queue`, `lane_cli`).
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
+use crate::fs_compat::read_regular_nofollow_bounded;
 use crate::shlex_compat;
+use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+
+fn read_regular_utf8_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let bytes = read_regular_nofollow_bounded(path, max_bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 // ═══════════════════════════════════════════════════════
-//  Integration Radar (`integration_radar.py`)
+//  Integration Radar (`integration_radar`)
 // ═══════════════════════════════════════════════════════
 
 const RADAR_DIR: &str = "tofu-radar";
@@ -27,11 +33,7 @@ fn safe_name_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9._-]").expect("safe name"))
 }
 
-fn sha256_hex(text: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(text.as_bytes());
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 pub fn radar_safe(text: &str) -> String {
     let cleaned = safe_name_re().replace_all(text, "_").into_owned();
@@ -48,7 +50,9 @@ pub fn radar_checkout_key(root: &str) -> String {
 }
 
 pub fn radar_trunk_ref(common_dir: &str) -> String {
-    let Ok(text) = fs::read_to_string(Path::new(common_dir).join("HEAD")) else {
+    let Some(text) =
+        read_regular_utf8_bounded(&Path::new(common_dir).join("HEAD"), MAX_GIT_POINTER_BYTES)
+    else {
         return String::new();
     };
     text.trim()
@@ -58,10 +62,19 @@ pub fn radar_trunk_ref(common_dir: &str) -> String {
 }
 
 pub fn radar_resolve_ref(common_dir: &str, r#ref: &str) -> String {
-    if let Ok(text) = fs::read_to_string(Path::new(common_dir).join(r#ref)) {
-        return text.trim().to_owned();
+    match read_regular_nofollow_bounded(&Path::new(common_dir).join(r#ref), MAX_GIT_POINTER_BYTES) {
+        Ok(bytes) => {
+            return String::from_utf8(bytes)
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_default();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return String::new(),
     }
-    let Ok(packed) = fs::read_to_string(Path::new(common_dir).join("packed-refs")) else {
+    let Some(packed) = read_regular_utf8_bounded(
+        &Path::new(common_dir).join("packed-refs"),
+        MAX_PAYLOAD_BYTES as u64,
+    ) else {
         return String::new();
     };
     let needle = format!(" {ref}");
@@ -74,7 +87,9 @@ pub fn radar_resolve_ref(common_dir: &str, r#ref: &str) -> String {
 }
 
 pub fn radar_head_of(git_dir: &str, common_dir: &str) -> String {
-    let Ok(text) = fs::read_to_string(Path::new(git_dir).join("HEAD")) else {
+    let Some(text) =
+        read_regular_utf8_bounded(&Path::new(git_dir).join("HEAD"), MAX_GIT_POINTER_BYTES)
+    else {
         return String::new();
     };
     let trimmed = text.trim();
@@ -86,7 +101,9 @@ pub fn radar_head_of(git_dir: &str, common_dir: &str) -> String {
 }
 
 pub fn radar_branch_of(git_dir: &str) -> String {
-    let Ok(text) = fs::read_to_string(Path::new(git_dir).join("HEAD")) else {
+    let Some(text) =
+        read_regular_utf8_bounded(&Path::new(git_dir).join("HEAD"), MAX_GIT_POINTER_BYTES)
+    else {
         return String::new();
     };
     text.trim()
@@ -96,7 +113,7 @@ pub fn radar_branch_of(git_dir: &str) -> String {
 }
 
 pub fn radar_parse_record(file_path: &str) -> Option<Value> {
-    let text = fs::read_to_string(file_path).ok()?;
+    let text = read_regular_utf8_bounded(Path::new(file_path), MAX_PAYLOAD_BYTES as u64)?;
     let data: Value = serde_json::from_str(&text).ok()?;
     let obj = data.as_object()?;
     if obj
@@ -245,7 +262,7 @@ pub fn radar_take_notices(common_dirs: &[String], writer: &str) -> Vec<String> {
         if fs::rename(&path, &claimed).is_err() {
             continue;
         }
-        if let Ok(content) = fs::read_to_string(&claimed) {
+        if let Some(content) = read_regular_utf8_bounded(&claimed, MAX_PAYLOAD_BYTES as u64) {
             for line in content.lines() {
                 if let Ok(item) = serde_json::from_str::<Value>(line) {
                     if let Some(t) = item.get("text").and_then(Value::as_str) {
@@ -288,7 +305,6 @@ pub fn radar_where_root(root: &str, main_root: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn radar_format_overlap(
     record_writer: &str,
     record_title: &str,
@@ -421,7 +437,7 @@ pub fn radar_format_landed_advice(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Merge Queue (`merge_queue.py`)
+//  Merge Queue (`merge_queue`)
 // ═══════════════════════════════════════════════════════
 
 pub fn mq_fingerprint(trunk: &str, source: &str, checkout: &str) -> String {
@@ -444,12 +460,12 @@ pub fn mq_paths_fingerprint(root: &str, paths: &[String]) -> String {
             Ok(info) => {
                 entries.push(json!([
                     p,
-                    info.mode(),
-                    info.size(),
-                    info.mtime() * 1_000_000_000 + info.mtime_nsec(),
-                    info.ctime() * 1_000_000_000 + info.ctime_nsec(),
-                    info.ino(),
-                    info.dev(),
+                    crate::fs_compat::meta_mode(&info),
+                    info.len(),
+                    crate::fs_compat::meta_mtime_ns(&info),
+                    crate::fs_compat::meta_ctime_ns(&info),
+                    crate::fs_compat::meta_ino(&info),
+                    crate::fs_compat::meta_dev(&info),
                 ]));
             }
             Err(_) => {
@@ -584,7 +600,7 @@ pub fn mq_repair_text(
         };
         lines.push(format!("The merged result regressed tests: {desc}."));
         lines.push(format!(
-            "Fix the branch in your lane, verify the affected tests, commit, and run `python3 scripts/git_land.py {branch}` again."
+            "Fix the branch in your lane, verify the affected tests, commit, and run `tofu-project-cli land {branch}` again."
         ));
     } else {
         let desc = if paths.is_empty() {
@@ -594,7 +610,7 @@ pub fn mq_repair_text(
         };
         lines.push(format!("It conflicts with the shared branch at: {desc}."));
         lines.push(format!(
-            "In your lane, run `git merge {trunk_branch}`, resolve the conflicts, run your verification, commit, then run `python3 scripts/git_land.py {branch}` again."
+            "In your lane, run `git merge {trunk_branch}`, resolve the conflicts, run your verification, commit, then run `tofu-project-cli land {branch}` again."
         ));
     }
     lines.push(
@@ -605,7 +621,7 @@ pub fn mq_repair_text(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Lane CLI Formatters (`lane_cli.py`)
+//  Lane CLI Formatters (`lane_cli`)
 // ═══════════════════════════════════════════════════════
 
 pub fn lane_format_lanes(rows: &[Value], bound: &str) -> Vec<String> {
@@ -617,7 +633,7 @@ pub fn lane_format_lanes(rows: &[Value], bound: &str) -> Vec<String> {
         let branch = row.get("branch").and_then(Value::as_str).unwrap_or("");
         let co_raw = row.get("checkout").and_then(Value::as_str).unwrap_or("");
         let checkout = if co_raw.is_empty() {
-            format!("(saved only; lane.py restore {branch})")
+            format!("(saved only; tofu-project-cli lanes-restore {branch})")
         } else {
             co_raw.to_owned()
         };
@@ -689,7 +705,7 @@ pub fn lane_format_cleanup(result: &Value) -> Vec<String> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("?");
             lines.push(format!(
-                "{} {branch} at {wip} ({where_str}){kept}; restore with `lane.py restore {branch}`",
+                "{} {branch} at {wip} ({where_str}){kept}; restore with `tofu-project-cli lanes-restore {branch}`",
                 if dry { "would save" } else { "saved" }
             ));
         }
@@ -763,4 +779,349 @@ pub fn lane_format_queue(rows: &[Value]) -> Vec<String> {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+
+    #[test]
+    fn radar_records_refs_path_markers_and_atomic_notice_delivery() {
+        let dir = TempDirGuard::new("radar-core-").unwrap();
+        let common = dir.path().join(".git");
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::create_dir_all(common.join("tofu-radar/writers")).unwrap();
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let main_sha = "1".repeat(40);
+        let packed_sha = "2".repeat(40);
+        fs::write(common.join("refs/heads/main"), format!("{main_sha}\n")).unwrap();
+        fs::write(
+            common.join("packed-refs"),
+            format!("# comment\n{packed_sha} refs/heads/packed\n"),
+        )
+        .unwrap();
+
+        let common_str = common.to_str().unwrap();
+        assert_eq!(radar_trunk_ref(common_str), "refs/heads/main");
+        assert_eq!(radar_resolve_ref(common_str, "refs/heads/main"), main_sha);
+        assert_eq!(
+            radar_resolve_ref(common_str, "refs/heads/packed"),
+            packed_sha
+        );
+        assert_eq!(radar_head_of(common_str, common_str), main_sha);
+        assert_eq!(radar_branch_of(common_str), "main");
+
+        // radar_safe keeps clean short ids and hashes unsafe/long names deterministically
+        assert_eq!(radar_safe("conv_123-abc"), "conv_123-abc");
+        let unsafe_name = radar_safe("a/b:c");
+        assert!(unsafe_name.starts_with("a_b_c-"), "{unsafe_name}");
+        assert_eq!(radar_checkout_key("/repo").len(), 16);
+
+        // Writer record + path markers + lookup + retire
+        let rec_path = common.join("tofu-radar/writers/w1.json");
+        fs::write(
+            &rec_path,
+            json!({
+                "version": 1,
+                "conversation": "conv-1",
+                "title": "Feature A",
+                "checkout": "/repo/wt-a",
+                "paths": {"src/lib.rs": 1000}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let all = radar_read_all_records(common_str);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0]["writer"], "conv-1");
+
+        radar_mark_paths(common_str, "w1.json", &["src/lib.rs".into()]);
+        let hits = radar_records_naming(common_str, &["src/lib.rs".into()]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["title"], "Feature A");
+
+        radar_retire(
+            rec_path.to_str().unwrap(),
+            common_str,
+            &["src/lib.rs".into()],
+        );
+        assert!(radar_read_all_records(common_str).is_empty());
+
+        // Notices are appended and atomically drained exactly once
+        radar_append_notice(common_str, "conv-1", "first notice", 1000);
+        radar_append_notice(common_str, "conv-1", "second notice", 2000);
+        let drained = radar_take_notices(&[common_str.to_owned()], "conv-1");
+        assert_eq!(drained, vec!["first notice", "second notice"]);
+        assert!(radar_take_notices(&[common_str.to_owned()], "conv-1").is_empty());
+    }
+
+    #[test]
+    fn merge_queue_classification_fingerprints_repair_and_lane_formatters() {
+        assert_eq!(radar_format_age(100_000, 90_000), "just now");
+        assert_eq!(
+            radar_format_age(1_000_000, 1_000_000 - 300_000),
+            "5 min ago"
+        );
+        assert_eq!(
+            radar_format_age(20_000_000, 20_000_000 - 10_800_000),
+            "3 h ago"
+        );
+        assert_eq!(radar_where_root("/repo", "/repo"), "the shared checkout");
+        assert_eq!(radar_where_root("/repo/wt/a", "/repo"), "wt/a");
+
+        assert_eq!(
+            mq_classify(&json!({"verification": {"status": "regressed"}})),
+            "verification"
+        );
+        assert_eq!(
+            mq_classify(&json!({"reason": "branch conflicts with the current branch"})),
+            "conflict"
+        );
+        assert_eq!(mq_classify(&json!({"reason": "index.lock exists"})), "busy");
+        assert_eq!(
+            mq_classify(&json!({"reason": "checkout has staged changes"})),
+            "checkout_busy"
+        );
+        assert_eq!(
+            mq_classify(&json!({"reason": "fatal bad ref"})),
+            "permanent"
+        );
+
+        assert!(mq_repair_accepted(
+            &json!({"repair": {"disposition": "queued"}})
+        ));
+        assert!(!mq_repair_accepted(
+            &json!({"repair": {"disposition": "rejected"}})
+        ));
+
+        assert_eq!(
+            mq_fingerprint("aaa", "bbb", "/repo"),
+            mq_fingerprint("aaa", "bbb", "/repo")
+        );
+        assert_ne!(
+            mq_fingerprint("aaa", "bbb", "/repo"),
+            mq_fingerprint("aaa", "ccc", "/repo")
+        );
+
+        let bounded = mq_bounded_paths(&["a.rs".into(), "b.rs".into(), "c.rs".into()], 2, 100);
+        assert_eq!(bounded, vec!["a.rs", "b.rs"]);
+
+        let conflict_msg = mq_repair_text(
+            &json!({"branch": "feat/x", "reason": "conflict", "paths": ["src/a.rs"]}),
+            "main",
+            10,
+            256,
+        );
+        assert!(conflict_msg.contains("git merge main"));
+        assert!(conflict_msg.contains("src/a.rs"));
+
+        let verif_msg = mq_repair_text(
+            &json!({"branch": "feat/x", "reason": "verification", "verification": {"regressions": ["test_auth"]}}),
+            "main",
+            10,
+            256,
+        );
+        assert!(verif_msg.contains("regressed tests: test_auth"));
+
+        assert_eq!(lane_format_lanes(&[], ""), vec!["no lanes"]);
+        let lanes = lane_format_lanes(
+            &[
+                json!({"branch": "feat", "checkout": "/wt/feat", "ahead": 2, "behind": 0, "uncommitted": 1, "landing": "queued"}),
+            ],
+            "/wt/feat",
+        );
+        assert!(
+            lanes[0].starts_with("* feat") || lanes[0].contains("feat  ahead=2"),
+            "{lanes:?}"
+        );
+        assert!(lanes[0].contains("landing=queued"));
+
+        assert_eq!(
+            lane_format_cleanup(&json!({"busy": true})),
+            vec!["lane cleanup: another sweep is running; nothing changed"]
+        );
+        assert_eq!(
+            lane_format_cleanup(&json!({})),
+            vec!["lane cleanup: nothing to clean"]
+        );
+        assert_eq!(lane_format_queue(&[]), vec!["merge queue: empty"]);
+        let q = lane_format_queue(&[json!({
+            "state": "processing",
+            "branch": "feat/1",
+            "owner": "agent-a",
+            "elapsedSeconds": 12,
+            "attempts": 2,
+            "paths": ["a.rs", "b.rs"]
+        })]);
+        assert!(
+            q[0].contains("elapsed=12s attempts=2") && q[0].contains("a.rs, b.rs"),
+            "{q:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_fifos_in_radar_reads() {
+        use crate::fs_compat::make_fifo;
+        use crate::state_file::run_nonblocking_fifo;
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::new("radar-nf-").unwrap();
+        let common = dir.path().join(".git");
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::create_dir_all(common.join("tofu-radar/notices")).unwrap();
+        let common_s = common.to_string_lossy().into_owned();
+        let sha = "a".repeat(40);
+        fs::write(
+            common.join("packed-refs"),
+            format!("{sha} refs/heads/packed\n"),
+        )
+        .unwrap();
+
+        let real_head = dir.path().join("real-head");
+        fs::write(&real_head, "ref: refs/heads/packed\n").unwrap();
+        symlink(&real_head, common.join("HEAD")).unwrap();
+        assert_eq!(radar_trunk_ref(&common_s), "");
+        assert_eq!(radar_head_of(&common_s, &common_s), "");
+        assert_eq!(radar_branch_of(&common_s), "");
+        fs::remove_file(common.join("HEAD")).unwrap();
+
+        let head_fifo = common.join("HEAD");
+        make_fifo(&head_fifo);
+        let c1 = common_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&head_fifo, "radar HEAD", move || (
+                radar_trunk_ref(&c1),
+                radar_head_of(&c1, &c1),
+                radar_branch_of(&c1),
+            )),
+            (String::new(), String::new(), String::new())
+        );
+
+        let real_ref = dir.path().join("real-ref");
+        fs::write(&real_ref, format!("{sha}\n")).unwrap();
+        let loose_packed = common.join("refs/heads/packed");
+        symlink(&real_ref, &loose_packed).unwrap();
+        assert_eq!(radar_resolve_ref(&common_s, "refs/heads/packed"), "");
+        fs::remove_file(&loose_packed).unwrap();
+
+        let loose_fifo = common.join("refs/heads/fifo");
+        make_fifo(&loose_fifo);
+        let c2 = common_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&loose_fifo, "radar loose ref", move || {
+                radar_resolve_ref(&c2, "refs/heads/fifo")
+            }),
+            ""
+        );
+
+        let real_packed = dir.path().join("real-packed");
+        fs::write(&real_packed, format!("{sha} refs/heads/packed\n")).unwrap();
+        fs::remove_file(common.join("packed-refs")).unwrap();
+        symlink(&real_packed, common.join("packed-refs")).unwrap();
+        assert_eq!(radar_resolve_ref(&common_s, "refs/heads/packed"), "");
+        fs::remove_file(common.join("packed-refs")).unwrap();
+
+        let packed_fifo = common.join("packed-refs");
+        make_fifo(&packed_fifo);
+        let c3 = common_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&packed_fifo, "radar packed-refs", move || {
+                radar_resolve_ref(&c3, "refs/heads/packed")
+            }),
+            ""
+        );
+
+        let real_rec = dir.path().join("real-rec.json");
+        fs::write(
+            &real_rec,
+            json!({"version": 1, "checkout": "/repo", "paths": {"a.rs": 1}}).to_string(),
+        )
+        .unwrap();
+        let sym_rec = dir.path().join("sym-rec.json");
+        symlink(&real_rec, &sym_rec).unwrap();
+        assert_eq!(radar_parse_record(&sym_rec.to_string_lossy()), None);
+        let fifo_rec = dir.path().join("fifo-rec.json");
+        make_fifo(&fifo_rec);
+        let fr = fifo_rec.to_string_lossy().into_owned();
+        assert_eq!(
+            run_nonblocking_fifo(&fifo_rec, "radar_parse_record", move || {
+                radar_parse_record(&fr)
+            }),
+            None
+        );
+
+        let real_notice = dir.path().join("real-notice.jsonl");
+        let notice_body = json!({"at": 1, "text": "secret"}).to_string() + "\n";
+        fs::write(&real_notice, &notice_body).unwrap();
+        let notice_path = common.join("tofu-radar/notices/conv-s.jsonl");
+        symlink(&real_notice, &notice_path).unwrap();
+        assert!(radar_take_notices(std::slice::from_ref(&common_s), "conv-s").is_empty());
+        assert_eq!(fs::read_to_string(&real_notice).unwrap(), notice_body);
+
+        let notice_fifo = common.join("tofu-radar/notices/conv-f.jsonl");
+        make_fifo(&notice_fifo);
+        let c4 = common_s.clone();
+        assert!(
+            run_nonblocking_fifo(&notice_fifo, "radar_take_notices", move || {
+                radar_take_notices(&[c4], "conv-f")
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_radar_files() {
+        use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+        use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+
+        let dir = TempDirGuard::new("radar-sz-").unwrap();
+        let common = dir.path().join(".git");
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::create_dir_all(common.join("tofu-radar/notices")).unwrap();
+        let common_s = common.to_string_lossy().into_owned();
+        let ptr_over = MAX_GIT_POINTER_BYTES as usize + 1;
+        let pay_over = MAX_PAYLOAD_BYTES + 1;
+        let sha = "b".repeat(40);
+        fs::write(common.join("refs/heads/main"), format!("{sha}\n")).unwrap();
+
+        let mut head = b"ref: refs/heads/main".to_vec();
+        head.resize(ptr_over, b' ');
+        fs::write(common.join("HEAD"), &head).unwrap();
+        assert_eq!(radar_trunk_ref(&common_s), "");
+        assert_eq!(radar_head_of(&common_s, &common_s), "");
+        assert_eq!(radar_branch_of(&common_s), "");
+
+        let mut loose = sha.as_bytes().to_vec();
+        loose.resize(ptr_over, b' ');
+        fs::write(common.join("refs/heads/main"), &loose).unwrap();
+        assert_eq!(radar_resolve_ref(&common_s, "refs/heads/main"), "");
+
+        let tail = format!("\n{sha} refs/heads/packed\n");
+        let mut big = vec![b' '; pay_over - tail.len()];
+        big[0] = b'#';
+        big.extend_from_slice(tail.as_bytes());
+        fs::write(common.join("packed-refs"), &big).unwrap();
+        assert_eq!(radar_resolve_ref(&common_s, "refs/heads/packed"), "");
+
+        let rec = dir.path().join("big-rec.json");
+        big.clear();
+        big.extend_from_slice(
+            json!({"version": 1, "checkout": "/repo", "paths": {"a.rs": 1}})
+                .to_string()
+                .as_bytes(),
+        );
+        big.resize(pay_over, b' ');
+        fs::write(&rec, &big).unwrap();
+        assert_eq!(radar_parse_record(&rec.to_string_lossy()), None);
+
+        let notice = common.join("tofu-radar/notices/conv-big.jsonl");
+        big.clear();
+        big.extend_from_slice(json!({"at": 1, "text": "too-big"}).to_string().as_bytes());
+        big.resize(pay_over - 1, b' ');
+        big.push(b'\n');
+        fs::write(&notice, &big).unwrap();
+        assert!(radar_take_notices(&[common_s], "conv-big").is_empty());
+    }
 }

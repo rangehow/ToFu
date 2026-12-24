@@ -25,9 +25,6 @@ use crate::generated_tofudb_ir::{
 #[path = "compaction_search_source.rs"]
 pub(crate) mod search_source;
 
-#[path = "compaction_archive_migration.rs"]
-pub(crate) mod migration;
-
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
 
 pub(crate) struct CreateRequest {
@@ -190,8 +187,12 @@ fn document_key(
 fn decode_count(value: Option<Vec<u8>>) -> io::Result<u64> {
     match value {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data("compaction archive count is malformed")),
+        Some(value) => {
+            let bytes: [u8; 8] = value
+                .try_into()
+                .map_err(|_| invalid_data("compaction archive count is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -706,11 +707,24 @@ fn create_contents(
         &request.conversation_id,
         &request.archive_scope,
     )?;
-    let count = decode_count(database.entity_get(transaction, &count_key)?)?;
+    let mut count = decode_count(database.entity_get(transaction, &count_key)?)?;
+    let mut rotated = false;
     if count >= MAX_COMPACTION_ARCHIVES_PER_CONVERSATION as u64 {
-        return Err(crate::resource_exhaustion::capacity_quota(
-            "compaction archive collection is full",
-        ));
+        let keep = MAX_COMPACTION_ARCHIVES_PER_CONVERSATION - 1;
+        let pruned = prune_rows(
+            database,
+            transaction,
+            &request.conversation_id,
+            &request.archive_scope,
+            keep,
+        )?;
+        if pruned == 0 {
+            return Err(crate::resource_exhaustion::capacity_quota(
+                "compaction archive collection is full",
+            ));
+        }
+        rotated = true;
+        count = count.saturating_sub(pruned as u64);
     }
     let core = json!({
         "archive_id": request.archive_id,
@@ -785,12 +799,14 @@ fn create_contents(
         ),
     )?;
     database.entity_put(transaction, count_key, (count + 1).to_le_bytes().to_vec())?;
-    crate::search_dirty::mark(
-        database,
-        transaction,
-        crate::generated_tofudb_ir::CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-        &request.conversation_id,
-    )?;
+    if rotated || request.trigger != "checkpoint" {
+        crate::search_dirty::mark(
+            database,
+            transaction,
+            crate::generated_tofudb_ir::CONVERSATION_SEARCH_DIRTY_NAMESPACE,
+            &request.conversation_id,
+        )?;
+    }
     serde_json::to_vec(&json!({"created": true, "archiveId": request.archive_id}))
         .map_err(|_| invalid_data("archive create response cannot be encoded"))
 }
@@ -855,7 +871,7 @@ pub(crate) fn resume_selection_inputs(
     .map_err(|_| invalid_data("archive list cannot be decoded"))?;
     let rows = metadata["archives"]
         .as_array()
-        .expect("list yields an array");
+        .ok_or_else(|| invalid_data("archive list response missing archives array"))?;
     if rows.len() > 8 {
         return Ok(Value::Null);
     }
@@ -865,15 +881,16 @@ pub(crate) fn resume_selection_inputs(
         if archive["resultStatus"].as_str() != Some("completed") {
             continue;
         }
+        let archive_id = archive["id"]
+            .as_str()
+            .ok_or_else(|| invalid_data("archive metadata missing string id"))?
+            .to_owned();
         let Some(bytes) = get(
             database,
             transaction,
             &GetRequest {
                 conversation_id: conversation_id.to_owned(),
-                archive_id: archive["id"]
-                    .as_str()
-                    .expect("metadata has an id")
-                    .to_owned(),
+                archive_id,
                 archive_scope: String::new(),
                 include_messages: false,
                 include_post_messages: true,
@@ -992,6 +1009,90 @@ pub(crate) fn get(
     Ok(Some(encoded))
 }
 
+/// Finalize a root manual archive inside the transaction publishing its Turn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_manual_compaction(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    archive_id: &str,
+    source_revision: u64,
+    encoded: &[u8],
+    committed_at_ms: u64,
+) -> io::Result<()> {
+    let archive: Value = serde_json::from_slice(encoded)
+        .map_err(|_| invalid_input("Invalid manual archive result"))?;
+    let receipt = &archive["receipt"];
+    if receipt["status"] != "completed"
+        || receipt["trigger"] != "manual"
+        || receipt["summary"]["complete"] != true
+        || receipt["summary"]["accepted"] != true
+    {
+        return Err(invalid_input(
+            "Manual archive needs a complete accepted receipt",
+        ));
+    }
+    let summary = archive["summary"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.chars().count() <= 200_000)
+        .ok_or_else(|| invalid_input("Invalid manual archive summary"))?;
+    let tokens_after = archive["tokens_after"]
+        .as_u64()
+        .ok_or_else(|| invalid_input("Invalid manual archive token count"))?;
+    let post = archive["post_messages"]
+        .as_array()
+        .filter(|messages| !messages.is_empty())
+        .ok_or_else(|| invalid_input("Manual archive needs its post-compaction view"))?;
+
+    let unavailable =
+        || conflict("Manual archive does not match the pending conversation revision");
+    let claim_key = global_claim_key(transaction, archive_id)?;
+    let claim = database
+        .entity_get(transaction, &claim_key)?
+        .ok_or_else(unavailable)?;
+    if !claim_matches(&claim, transaction.owner_user_id(), "", conversation_id) {
+        return Err(unavailable());
+    }
+    let (core, _) = load_value(
+        database,
+        transaction,
+        COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
+        archive_id,
+    )?
+    .ok_or_else(unavailable)?;
+    let (pending, _) = load_value(
+        database,
+        transaction,
+        COMPACTION_ARCHIVE_RECEIPT_NAMESPACE,
+        archive_id,
+    )?
+    .ok_or_else(unavailable)?;
+    if core["trigger"] != "manual"
+        || pending["status"] != "pending"
+        || pending["sourceConversationRevision"].as_u64() != Some(source_revision)
+    {
+        return Err(unavailable());
+    }
+    let result = update_summary(
+        database,
+        transaction,
+        &UpdateSummaryRequest {
+            archive_id: archive_id.to_owned(),
+            archive_scope: String::new(),
+            summary: summary.to_owned(),
+            tokens_after,
+            msgs_after: post.len() as u64,
+            receipt_json: Some(serde_json::to_vec(receipt).map_err(io::Error::other)?),
+            post_messages_json: Some(serde_json::to_vec(post).map_err(io::Error::other)?),
+            committed_at_ms,
+        },
+    )?;
+    if result.as_slice() != br#"{"updated":true}"# {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
 pub(crate) fn update_summary(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1042,6 +1143,7 @@ pub(crate) fn update_summary(
         summary_version,
         request.committed_at_ms,
     )?;
+    let mut receipt_retired = false;
     if let Some(receipt_json) = &request.receipt_json {
         if receipt_json.len() > MAX_RECEIPT_BYTES {
             return Err(invalid_input("archive receipt exceeds 32 KiB"));
@@ -1050,6 +1152,7 @@ pub(crate) fn update_summary(
             .map_err(|_| invalid_input("archive receipt is invalid"))?;
         let receipt = receipt_object(receipt)
             .map_err(|_| invalid_input("archive receipt must be an object"))?;
+        receipt_retired = receipt.get("status").and_then(Value::as_str) == Some("retired");
         let (_, version) = load_value(
             database,
             transaction,
@@ -1066,6 +1169,40 @@ pub(crate) fn update_summary(
             version,
             request.committed_at_ms,
         )?;
+    }
+    if receipt_retired {
+        // A retired checkpoint/archive is never resumed; reclaim any retained
+        // pre/post transcript payload blobs immediately so online tombstone GC
+        // recovers the underlying blocks while keeping metadata + receipt.
+        if let Some((existing_msgs, msgs_version)) = load_value(
+            database,
+            transaction,
+            COMPACTION_ARCHIVE_MESSAGES_NAMESPACE,
+            &request.archive_id,
+        )? {
+            if existing_msgs != Value::Array(Vec::new()) {
+                put_value(
+                    database,
+                    transaction,
+                    COMPACTION_ARCHIVE_MESSAGES_NAMESPACE,
+                    &request.archive_id,
+                    &Value::Array(Vec::new()),
+                    msgs_version,
+                    request.committed_at_ms,
+                )?;
+                core.insert("payload_size".to_owned(), Value::from(2u64));
+            }
+        }
+        if request.post_messages_json.is_none() {
+            database.entity_delete(
+                transaction,
+                document_key(
+                    transaction,
+                    COMPACTION_ARCHIVE_POST_MESSAGES_NAMESPACE,
+                    &request.archive_id,
+                )?,
+            )?;
+        }
     }
     if let Some(post_messages_json) = &request.post_messages_json {
         if post_messages_json.len() > MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES {
@@ -1116,6 +1253,58 @@ pub(crate) fn update_summary(
     Ok(br#"{"updated":true}"#.to_vec())
 }
 
+/// Delete only the compatibility archives owned by one ledger frame epoch.
+///
+/// The unified ledger mirrors each sealed episode into this immutable archive
+/// collection for the compaction viewer and archive search. A ledger rewind
+/// must retire those mirrors in the same transaction: the frame's episode ids
+/// restart at 1, so a stale mirror would both collide with the next seal and
+/// remain readable through the legacy episode-0 fallback.
+///
+/// IDs are computed by the ledger owner and fixed-length, so a single scan of
+/// the conversation's root-scope index is enough; non-ledger archives and
+/// other frames' ledger mirrors are never touched.
+pub(crate) fn delete_ledger_mirrors(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    archive_ids: &BTreeSet<String>,
+) -> io::Result<u64> {
+    if archive_ids.is_empty() {
+        return Ok(0);
+    }
+    let rows = scan_index(database, transaction, conversation_id, "")?;
+    let mut deleted = 0u64;
+    for (index_key, value) in rows {
+        let archive_id = archive_id_from_index(&value)?;
+        if !archive_ids.contains(&archive_id) {
+            continue;
+        }
+        delete_one(
+            database,
+            transaction,
+            conversation_id,
+            "",
+            index_key,
+            &archive_id,
+        )?;
+        deleted = deleted.saturating_add(1);
+    }
+    if deleted > 0 {
+        let count_key = count_key(transaction, conversation_id, "")?;
+        let remaining =
+            decode_count(database.entity_get(transaction, &count_key)?)?.saturating_sub(deleted);
+        database.entity_put(transaction, count_key, remaining.to_le_bytes().to_vec())?;
+        crate::search_dirty::mark(
+            database,
+            transaction,
+            crate::generated_tofudb_ir::CONVERSATION_SEARCH_DIRTY_NAMESPACE,
+            conversation_id,
+        )?;
+    }
+    Ok(deleted)
+}
+
 pub(crate) fn delete_conversation(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1150,6 +1339,129 @@ pub(crate) fn delete_conversation(
     )?;
     serde_json::to_vec(&json!({"deleted": deleted}))
         .map_err(|_| invalid_data("archive deletion response cannot be encoded"))
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ArchiveSlimReport {
+    pub archives_scanned: u64,
+    pub archives_slimmed: u64,
+    pub bytes_reclaimed: u64,
+}
+
+/// Reclaim redundant raw transcript snapshot blobs (`messages` across all
+/// historical archives and `post_messages` on retired or superseded archives)
+/// for one conversation while preserving 100% of archive metadata, summaries,
+/// receipts, counts, and the latest active completed archive's `post_messages`
+/// (in case a non-ledger conversation resumes from it).
+pub(crate) fn slim_conversation_archives(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    committed_at_ms: u64,
+    dry_run: bool,
+) -> io::Result<ArchiveSlimReport> {
+    let rows = scan_index(database, transaction, conversation_id, "")?;
+    let mut report = ArchiveSlimReport::default();
+    if rows.is_empty() {
+        return Ok(report);
+    }
+    let mut latest_active_archive_id: Option<String> = None;
+    let mut archive_ids = Vec::with_capacity(rows.len());
+    for (_, index_val) in &rows {
+        let archive_id = archive_id_from_index(index_val)?;
+        let receipt_status = load_value(
+            database,
+            transaction,
+            COMPACTION_ARCHIVE_RECEIPT_NAMESPACE,
+            &archive_id,
+        )?
+        .and_then(|(val, _)| val.get("status").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+        if matches!(receipt_status.as_str(), "completed" | "pending") {
+            latest_active_archive_id = Some(archive_id.clone());
+        }
+        archive_ids.push((archive_id, receipt_status));
+    }
+
+    for (archive_id, receipt_status) in archive_ids {
+        report.archives_scanned += 1;
+        let mut archive_reclaimed = 0u64;
+
+        if let Some((existing_msgs, msgs_version)) = load_value(
+            database,
+            transaction,
+            COMPACTION_ARCHIVE_MESSAGES_NAMESPACE,
+            &archive_id,
+        )? {
+            if existing_msgs != Value::Array(Vec::new()) {
+                let before_len = serde_json::to_vec(&existing_msgs)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                archive_reclaimed = archive_reclaimed.saturating_add(before_len.saturating_sub(2));
+                if !dry_run {
+                    put_value(
+                        database,
+                        transaction,
+                        COMPACTION_ARCHIVE_MESSAGES_NAMESPACE,
+                        &archive_id,
+                        &Value::Array(Vec::new()),
+                        msgs_version,
+                        committed_at_ms,
+                    )?;
+                    if let Some((core_val, core_version)) = load_value(
+                        database,
+                        transaction,
+                        COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
+                        &archive_id,
+                    )? {
+                        let mut core = core_object(core_val)?;
+                        core.insert("payload_size".to_owned(), Value::from(2u64));
+                        put_value(
+                            database,
+                            transaction,
+                            COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
+                            &archive_id,
+                            &Value::Object(core),
+                            core_version,
+                            committed_at_ms,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let keep_post = latest_active_archive_id.as_deref() == Some(archive_id.as_str())
+            || receipt_status == "pending";
+        if !keep_post {
+            if let Some((existing_post, _)) = load_value(
+                database,
+                transaction,
+                COMPACTION_ARCHIVE_POST_MESSAGES_NAMESPACE,
+                &archive_id,
+            )? {
+                let post_len = serde_json::to_vec(&existing_post)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                archive_reclaimed = archive_reclaimed.saturating_add(post_len);
+                if !dry_run {
+                    database.entity_delete(
+                        transaction,
+                        document_key(
+                            transaction,
+                            COMPACTION_ARCHIVE_POST_MESSAGES_NAMESPACE,
+                            &archive_id,
+                        )?,
+                    )?;
+                }
+            }
+        }
+
+        if archive_reclaimed > 0 {
+            report.archives_slimmed += 1;
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(archive_reclaimed);
+        }
+    }
+    Ok(report)
 }
 
 /// Conversation lifecycle purge removes the complete history of one
@@ -1201,15 +1513,13 @@ pub(crate) fn delete_conversation_all_scopes(
         .map_err(|_| invalid_data("archive deletion response cannot be encoded"))
 }
 
-pub(crate) fn prune(
+fn prune_rows(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,
     archive_scope: &str,
     keep: usize,
-) -> io::Result<Vec<u8>> {
-    crate::conversation_header::require_active(database, transaction, conversation_id)?;
-    require_archive_scope(database, transaction, archive_scope, conversation_id)?;
+) -> io::Result<usize> {
     let rows = scan_index(database, transaction, conversation_id, archive_scope)?;
     let stale = rows.len().saturating_sub(keep);
     for (index_key, value) in rows.into_iter().take(stale) {
@@ -1222,7 +1532,23 @@ pub(crate) fn prune(
             &archive_id_from_index(&value)?,
         )?;
     }
-    let count_key = count_key(transaction, conversation_id, archive_scope)?;
+    if stale > 0 {
+        let count_key = count_key(transaction, conversation_id, archive_scope)?;
+        database.entity_put(transaction, count_key, (keep as u64).to_le_bytes().to_vec())?;
+    }
+    Ok(stale)
+}
+
+pub(crate) fn prune(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    archive_scope: &str,
+    keep: usize,
+) -> io::Result<Vec<u8>> {
+    crate::conversation_header::require_active(database, transaction, conversation_id)?;
+    require_archive_scope(database, transaction, archive_scope, conversation_id)?;
+    let stale = prune_rows(database, transaction, conversation_id, archive_scope, keep)?;
     if stale > 0 {
         crate::search_dirty::mark(
             database,
@@ -1230,7 +1556,6 @@ pub(crate) fn prune(
             crate::generated_tofudb_ir::CONVERSATION_SEARCH_DIRTY_NAMESPACE,
             conversation_id,
         )?;
-        database.entity_put(transaction, count_key, (keep as u64).to_le_bytes().to_vec())?;
     }
     serde_json::to_vec(&json!({"deleted": stale}))
         .map_err(|_| invalid_data("archive prune response cannot be encoded"))
@@ -1429,3 +1754,7 @@ pub(crate) fn clone_conversation_archives(
     }
     Ok(rows.len())
 }
+
+#[cfg(test)]
+#[path = "compaction_archive_tests.rs"]
+mod tests;

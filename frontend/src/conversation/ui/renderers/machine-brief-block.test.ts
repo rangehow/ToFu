@@ -64,4 +64,86 @@ describe('machine brief presentation', () => {
     expect(fold.open).toBe(true);
     expect(node.querySelector('details.conversation-machine-brief__fold')).toBe(fold);
   });
+
+  it('renders semantic badges and hides raw JSON for Watchdog and Watch Event wakes', () => {
+    const node = document.createElement('section');
+    document.body.append(node);
+    const wakeText = '[Conversation Watch Event]\nEvent: waiting_for_user\nSummary: Worker paused for confirmation\nDetails: {"watch_id":"w-99"}';
+    const wakeTurn = {
+      ...turn('virtual_user'),
+      source: {
+        conversationId: 'coordinator-1',
+        createdAt: 1,
+        projection: {
+          content: wakeText,
+          wakeEvent: {
+            kind: 'watch_event',
+            tone: 'info',
+            labelKey: 'conversation.wake.watchEvent',
+            labelFallback: 'Session update',
+            summary: 'waiting_for_user · Worker paused for confirmation',
+          },
+        },
+      },
+    } as unknown as ConversationTurnViewModel;
+    expect(isMachineBrief(wakeTurn)).toBe(true);
+    renderMachineBriefBlock(node, brief(wakeText), ports, wakeTurn);
+    expect(node.dataset.wakeKind).toBe('watch_event');
+    expect(node.dataset.wakeTone).toBe('info');
+    expect(node.querySelector('.conversation-machine-brief__label')?.textContent).toBe('Session update');
+    expect(node.querySelector('.conversation-machine-brief__preview')?.textContent)
+      .toBe('waiting_for_user · Worker paused for confirmation');
+    expect(node.querySelector('.conversation-machine-brief__preview')?.textContent).not.toContain('watch_id');
+    expect(node.querySelector('.conversation-machine-brief__details-hint')?.textContent).toBe('Technical details');
+  });
+
+  it('renders an executive summary card with nested folded technical metadata when opening a structured settlement wake', () => {
+    const node = document.createElement('section');
+    document.body.append(node);
+    const settlementText = [
+      '[Worker Settlement Notice · assignment_id=asgn-55 · worker=w-12 · status=completed]',
+      'Title: Overhaul coordinator readability',
+      'Workspace: /repo/tofu',
+      'Branch: feat/readability',
+      'HEAD commit: 1234abcd5678ef90',
+      '',
+      'Worker final output:',
+      'All readability improvements verified and ready.',
+    ].join('\n');
+    const settlementTurn = {
+      ...turn('virtual_user'),
+      source: {
+        conversationId: 'coordinator-1',
+        createdAt: 1,
+        projection: { content: settlementText },
+      },
+    } as unknown as ConversationTurnViewModel;
+
+    expect(isMachineBrief(settlementTurn)).toBe(true);
+    renderMachineBriefBlock(node, brief(settlementText), ports, settlementTurn);
+    expect(node.dataset.structuredEnvelope).toBe('true');
+    expect(node.dataset.wakeKind).toBe('worker_settlement');
+    expect(node.dataset.wakeTone).toBe('success');
+    expect(node.querySelector('.conversation-machine-brief__preview')?.textContent)
+      .toBe('Overhaul coordinator readability');
+    expect(node.querySelector('.conversation-machine-brief__preview')?.textContent)
+      .not.toContain('asgn-55');
+
+    const fold = node.querySelector<HTMLDetailsElement>('details.conversation-machine-brief__fold')!;
+    fold.open = true;
+    fold.dispatchEvent(new Event('toggle'));
+
+    const executive = node.querySelector('.conversation-machine-brief__executive')!;
+    expect(executive.textContent).toContain('Overhaul coordinator readability');
+    expect(executive.textContent).toContain('All readability improvements verified and ready.');
+    expect(executive.textContent).not.toContain('asgn-55');
+    expect(executive.textContent).not.toContain('1234abcd5678ef90');
+
+    const techFold = node.querySelector<HTMLDetailsElement>('details.conversation-machine-brief__tech')!;
+    expect(techFold).not.toBeNull();
+    expect(techFold.open).toBe(false);
+    expect(techFold.textContent).toContain('asgn-55');
+    expect(techFold.textContent).toContain('1234abcd5678ef90');
+    expect(techFold.querySelector('.conversation-machine-brief__raw-payload')?.textContent).toBe(settlementText);
+  });
 });

@@ -36,9 +36,7 @@ and participate in the same dependency check. Cache eligibility and
 keys belong to the composition or pipeline owner; never add a second cache for
 the same projection.
 
-Run the co-local `program-blocks.test.ts` and `turn-memo.test.ts`, then
-`tests/frontend/test_frontend_conversation_surface_vite.py` and
-`tests/conversation/test_conversation_view_model_note_grouping.py`, followed by
-`npm run check:frontend`. Changes to visible chronology or branches also need
-the real-browser round, activity and navigation checks under `tests/visual/`.
+Run the co-local `program-blocks.test.ts` and `turn-memo.test.ts` (`npm run test:unit`),
+`npm run check:renderer-boundaries`, and `npm run check:frontend`. For visible
+chronology or branch changes, verify with `make test-visual`.
 The lifecycle and measured work contract lives in `../../README.md#view-model-ownership`.

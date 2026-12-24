@@ -9,9 +9,9 @@
  * window skies, the wall clocks and the floor lamps, which glow softly once it is dark.
  * Pure drawing over layout geometry, no DOM or state. Entry points: gradeAt, roomLights, drawRoom, drawRoomDecor,
  * roomFurniture, drawGrade, wallClock. */
-import { COMMONS_MIN_H, COMMONS_MIN_W, furnishArea, groupOf } from './commons';
+import { groupOf } from './commons';
 import { stableHash } from './hash';
-import { ROOM_CLOCK, type DecorKind, type OfficeLayout, type Rect, type ZoneLayout } from './layout';
+import { ROOM_CLOCK, type DecorKind, type OfficeLayout, type Rect, type RoomExtras, type ZoneLayout } from './layout';
 import { mix, rr, seeded, stamp, type Atlas, type Ctx, type Palette } from './paint';
 
 /** The room's back wall: the band the team sign hangs in (layout's banner row). */
@@ -60,55 +60,109 @@ function roomSpaces(zone: ZoneLayout) {
 
 type Piece = { kind: DecorKind; x: number; y: number; w: number; h: number; variant: number };
 
-/** The furniture a room has room for, placed by the room's own geometry and seeded by its key. */
-export function roomFurniture(zone: ZoneLayout): Piece[] {
+const roomFurnitureCache = new WeakMap<ZoneLayout, { sig: string; pieces: Piece[] }>();
+
+function zoneGeometrySignature(zone: ZoneLayout): string {
+  const desk = zone.lead.desk;
+  let sig = `${zone.key}|${zone.x}|${zone.y}|${zone.w}|${zone.h}|${desk.x}|${desk.y}|${desk.w}|${desk.h}`;
+  for (let i = 0; i < zone.pods.length; i += 1) {
+    const pod = zone.pods[i];
+    sig += `|${pod.x},${pod.y},${pod.w},${pod.h}`;
+  }
+  return sig;
+}
+
+/** Purposeful studio furniture per room: NEVER tiles procedural lounges/sofas into spare space.
+ * - Map-mode studio: crisp back-wall shelf/cabinet beside the head desk, plus when idle (no active pods)
+ *   one quiet woven rug and a corner plant so resting rooms look intentional and calm.
+ * - Room-interior studio (`extras` present): back-wall bookshelf & cabinet left of the Lead, and ONE
+ *   dedicated Team Break Corner top-right (small rug, round café table, 1 warm reading lamp, 1 plant). */
+export function roomFurniture(zone: ZoneLayout, extras: RoomExtras | null = null): Piece[] {
+  const sig = `${zoneGeometrySignature(zone)}|${extras ? 'room' : 'map'}`;
+  const cached = roomFurnitureCache.get(zone);
+  if (cached && cached.sig === sig) return cached.pieces;
   const seed = stableHash(zone.key);
   const space = roomSpaces(zone);
   const pieces: Piece[] = [];
-  const along = (rect: Rect, fromRight: boolean) => {
-    if (rect.h < 24) return;
-    let cursor = fromRight ? rect.x + rect.w : rect.x;
-    // Low pieces only: anything taller would reach up over the sign and pictures on the back wall.
-    const kinds = ['shelf', 'cabinet', 'shelf'] as const;
-    for (let index = 0; index < kinds.length; index += 1) {
-      const kind = kinds[(index + seed) % kinds.length];
-      const w = kind === 'shelf' ? 52 : 30;
-      if ((fromRight ? cursor - w : cursor + w) < rect.x - 0.5 || (fromRight ? cursor - w : cursor + w) > rect.x + rect.w + 0.5) break;
-      const x = fromRight ? cursor - w : cursor;
-      pieces.push({ kind, x, y: rect.y, w, h: Math.min(rect.h, 30), variant: seed + index });
-      cursor = fromRight ? x - 10 : x + w + 10;
+
+  if (extras) {
+    // Dedicated Room Interior: bookshelf + cabinet left of lead, ONE cozy team break corner top-right.
+    const leftWall = space.wallLeft;
+    if (leftWall.w >= 96 && leftWall.h >= 24) {
+      pieces.push({ kind: 'shelf', x: leftWall.x, y: leftWall.y, w: 52, h: Math.min(leftWall.h, 30), variant: seed });
+      pieces.push({ kind: 'cabinet', x: leftWall.x + 60, y: leftWall.y, w: 30, h: Math.min(leftWall.h, 30), variant: seed + 1 });
+      if (leftWall.w >= 148) {
+        pieces.push({ kind: 'tall-plant', x: leftWall.x + 100, y: leftWall.y + 4, w: 30, h: 52, variant: seed + 2 });
+      }
     }
-  };
-  along(space.wallLeft, false);
-  along(space.wallRight, true);
-  // Spare floor beside and under the pods holds the same furniture groups as the commons, picked by the room.
-  const groups = (area: Rect, start: number) => furnishArea(area, start).map(({ kind, x, y, w, h, variant }) => ({ kind, x, y, w, h, variant }));
-  const side = space.side;
-  if (side.w >= COMMONS_MIN_W && side.h >= COMMONS_MIN_H) pieces.push(...groups(side, seed + 1));
-  else if (side.w >= 40 && side.h >= 70) {
-    pieces.push({ kind: 'tall-plant', x: side.x + side.w / 2 - 15, y: side.y + 20, w: 30, h: 60, variant: seed + 1 });
-    if (side.h >= 200) pieces.push({ kind: 'plant', x: side.x + side.w / 2 - 12, y: side.y + side.h - 40, w: 24, h: 32, variant: seed + 2 });
+    const bc = extras.breakCorner;
+    pieces.push({ kind: 'rug', x: bc.x + 4, y: bc.y + 10, w: bc.w - 8, h: bc.h - 14, variant: seed + 3 });
+    pieces.push({ kind: 'round-table', x: bc.x + 28, y: bc.y + 22, w: 68, h: 68, variant: seed + 4 });
+    pieces.push({ kind: 'lamp', x: bc.x + bc.w - 30, y: bc.y + 12, w: 14, h: 14, variant: seed + 5 });
+    pieces.push({ kind: 'plant', x: bc.x + bc.w - 38, y: bc.y + bc.h - 42, w: 28, h: 35, variant: seed + 6 });
+    roomFurnitureCache.set(zone, { sig, pieces });
+    return pieces;
   }
-  const under = space.under;
-  if (under.w >= COMMONS_MIN_W && under.h >= COMMONS_MIN_H) pieces.push(...groups(under, seed));
-  else if (under.w >= 160 && under.h >= 56) {
-    const cx = under.x + under.w / 2, top = under.y + Math.min(24, under.h - 44);
-    pieces.push({ kind: 'credenza', x: cx - 70, y: top, w: 140, h: 26, variant: seed });
-    pieces.push({ kind: 'plant', x: cx - 106, y: top - 6, w: 24, h: 32, variant: seed + 1 });
-    pieces.push({ kind: 'plant', x: cx + 82, y: top - 6, w: 24, h: 32, variant: seed + 2 });
+
+  // Map-mode uniform studio room: clean executive wall cabinet + warm corner lamp; when idle, one quiet studio rug.
+  if (space.wallLeft.w >= 48 && space.wallLeft.h >= 22) {
+    pieces.push({ kind: 'shelf', x: space.wallLeft.x, y: space.wallLeft.y, w: Math.min(52, space.wallLeft.w), h: Math.min(space.wallLeft.h, 28), variant: seed });
   }
+  if (space.wallRight.w >= 40 && space.wallRight.h >= 22) {
+    pieces.push({ kind: 'cabinet', x: space.wallRight.x + space.wallRight.w - 32, y: space.wallRight.y, w: 30, h: Math.min(space.wallRight.h, 28), variant: seed + 1 });
+  }
+  // One warm floor lamp in the right corner for evening light pools.
+  pieces.push({ kind: 'lamp', x: zone.x + zone.w - 28, y: zone.y + BACK_WALL + 44, w: 14, h: 14, variant: seed + 2 });
+  if (!zone.pods.length && zone.h >= 250) {
+    // Quiet resting studio: a single tasteful woven rug & potted plant (zero repeated couches).
+    const rugW = Math.min(184, zone.w - 88);
+    const rugH = 74;
+    const rugX = Math.round(zone.x + (zone.w - rugW) / 2 + 6);
+    const rugY = Math.round(zone.y + zone.h * 0.56);
+    pieces.push({ kind: 'rug', x: rugX, y: rugY, w: rugW, h: rugH, variant: seed + 3 });
+    pieces.push({ kind: 'plant', x: zone.x + zone.w - 40, y: zone.y + zone.h - 48, w: 28, h: 35, variant: seed + 4 });
+  }
+  roomFurnitureCache.set(zone, { sig, pieces });
   return pieces;
 }
 
-/** The floor lamps of the room lounges and the commons, for their glow once it is dark. */
+/** The floor lamps of the studios and single Company Atrium, for their soft evening glow. */
 export function roomLights(layout: OfficeLayout): Light[] {
   const lamps: Array<{ x: number; y: number; w: number; h: number }> = [];
-  for (const zone of layout.zones) for (const piece of roomFurniture(zone)) if (piece.kind === 'lamp') lamps.push(piece);
+  for (const zone of layout.zones) {
+    const extras = layout.mode === 'room' ? layout.roomExtras : null;
+    for (const piece of roomFurniture(zone, extras)) if (piece.kind === 'lamp') lamps.push(piece);
+  }
   for (const item of layout.decor) if (item.kind === 'lamp' && item.w !== undefined && item.h !== undefined) lamps.push({ x: item.x, y: item.y, w: item.w, h: item.h });
   return lamps.map(lamp => ({ x: lamp.x + lamp.w / 2, y: lamp.y + lamp.h / 2, r: 44 }));
 }
 
-/** The grade over the whole frame, into its own layer. The office lights stay on at every hour, so the evening
+let lampGlowSprite: HTMLCanvasElement | null = null;
+function getLampGlowSprite(): HTMLCanvasElement | null {
+  if (lampGlowSprite || typeof document === 'undefined') return lampGlowSprite;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  if (!g) return null;
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255, 214, 150, 1)');
+  grad.addColorStop(1, 'rgba(255, 214, 150, 0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  lampGlowSprite = c;
+  return c;
+}
+
+const gradeGradientCache = new WeakMap<Ctx, {
+  key: string;
+  day: CanvasGradient | null;
+  shade: CanvasGradient;
+  leftSide: CanvasGradient;
+  rightSide: CanvasGradient;
+}>();
+
+/** The grade over the floor using cached gradients and a pre-baked lamp glow sprite (zero full-canvas offscreen
+ * buffer and zero per-frame gradient allocations). The office lights stay on at every hour, so the evening
  * only cools and dims the floor a little (owner, 11-17: the night of cut-out light pools read as light pollution),
  * the floor lamps glow softly once it is dark and the sky lends the room a faint tint at dawn, golden hour and dusk.
  * Daylight is a soft wash down from the window wall; the wall and the sides keep their shade. Nothing here is
@@ -116,29 +170,56 @@ export function roomLights(layout: OfficeLayout): Light[] {
 export function drawGrade(ctx: Ctx, layout: OfficeLayout, palette: Palette, grade: Grade, lights: ReadonlyArray<Light>) {
   const { width, height, wall } = layout;
   const rgba = (rgb: string, alpha: number) => `rgba(${rgb}, ${alpha})`;
+  const baseAlpha = ctx.globalAlpha;
   const dim = grade.dark * (palette.daylight ? 0.13 : 0.1);
   if (dim > 0) { ctx.fillStyle = `rgba(22, 28, 64, ${dim})`; ctx.fillRect(0, 0, width, height); }
-  if (grade.dark > 0) {
-    for (const light of lights) {
-      const glow = ctx.createRadialGradient(light.x, light.y, 0, light.x, light.y, light.r);
-      glow.addColorStop(0, `rgba(255, 214, 150, ${0.3 * grade.dark})`); glow.addColorStop(1, 'rgba(255, 214, 150, 0)');
-      ctx.fillStyle = glow; ctx.fillRect(light.x - light.r, light.y - light.r, light.r * 2, light.r * 2);
+  if (grade.dark > 0 && lights.length) {
+    const sprite = getLampGlowSprite();
+    if (sprite) {
+      ctx.globalAlpha = baseAlpha * 0.3 * grade.dark;
+      for (const light of lights) {
+        ctx.drawImage(sprite, light.x - light.r, light.y - light.r, light.r * 2, light.r * 2);
+      }
+      ctx.globalAlpha = baseAlpha;
+    } else {
+      for (const light of lights) {
+        const glow = ctx.createRadialGradient(light.x, light.y, 0, light.x, light.y, light.r);
+        glow.addColorStop(0, `rgba(255, 214, 150, ${0.3 * grade.dark})`); glow.addColorStop(1, 'rgba(255, 214, 150, 0)');
+        ctx.fillStyle = glow; ctx.fillRect(light.x - light.r, light.y - light.r, light.r * 2, light.r * 2);
+      }
     }
   }
-  if (grade.tintAlpha > 0) { ctx.fillStyle = grade.tint; ctx.globalAlpha = grade.tintAlpha; ctx.fillRect(0, 0, width, height); ctx.globalAlpha = 1; }
-  if (grade.sun > 0) {
-    const day = ctx.createLinearGradient(0, wall, 0, wall + 260);
-    day.addColorStop(0, rgba(palette.glow, 0.1 * grade.sun)); day.addColorStop(1, rgba(palette.glow, 0));
-    ctx.fillStyle = day; ctx.fillRect(0, wall, width, 260);
+  if (grade.tintAlpha > 0) {
+    ctx.fillStyle = grade.tint;
+    ctx.globalAlpha = baseAlpha * grade.tintAlpha;
+    ctx.fillRect(0, 0, width, height);
+    ctx.globalAlpha = baseAlpha;
   }
-  const shade = ctx.createLinearGradient(0, wall, 0, wall + 24);
-  shade.addColorStop(0, rgba(palette.shade, 0.2)); shade.addColorStop(1, rgba(palette.shade, 0));
-  ctx.fillStyle = shade; ctx.fillRect(0, wall, width, 24);
-  for (const [from, to] of [[12, 36], [width - 12, width - 36]]) {
-    const side = ctx.createLinearGradient(from, 0, to, 0);
-    side.addColorStop(0, rgba(palette.shade, 0.14)); side.addColorStop(1, rgba(palette.shade, 0));
-    ctx.fillStyle = side; ctx.fillRect(Math.min(from, to), wall, 24, height - wall);
+  const cacheKey = `${width}|${wall}|${palette.glow}|${palette.shade}|${grade.sun}`;
+  let grads = gradeGradientCache.get(ctx);
+  if (!grads || grads.key !== cacheKey) {
+    let day: CanvasGradient | null = null;
+    if (grade.sun > 0) {
+      day = ctx.createLinearGradient(0, wall, 0, wall + 260);
+      day.addColorStop(0, rgba(palette.glow, 0.1 * grade.sun));
+      day.addColorStop(1, rgba(palette.glow, 0));
+    }
+    const shade = ctx.createLinearGradient(0, wall, 0, wall + 24);
+    shade.addColorStop(0, rgba(palette.shade, 0.2));
+    shade.addColorStop(1, rgba(palette.shade, 0));
+    const leftSide = ctx.createLinearGradient(12, 0, 36, 0);
+    leftSide.addColorStop(0, rgba(palette.shade, 0.14));
+    leftSide.addColorStop(1, rgba(palette.shade, 0));
+    const rightSide = ctx.createLinearGradient(width - 12, 0, width - 36, 0);
+    rightSide.addColorStop(0, rgba(palette.shade, 0.14));
+    rightSide.addColorStop(1, rgba(palette.shade, 0));
+    grads = { key: cacheKey, day, shade, leftSide, rightSide };
+    gradeGradientCache.set(ctx, grads);
   }
+  if (grads.day) { ctx.fillStyle = grads.day; ctx.fillRect(0, wall, width, 260); }
+  ctx.fillStyle = grads.shade; ctx.fillRect(0, wall, width, 24);
+  ctx.fillStyle = grads.leftSide; ctx.fillRect(12, wall, 24, height - wall);
+  ctx.fillStyle = grads.rightSide; ctx.fillRect(width - 36, wall, 24, height - wall);
 }
 
 /* ------------------------------------------------------------------ room shell */
@@ -248,12 +329,13 @@ export function drawRoom(ctx: Ctx, zone: Rect, color: string, palette: Palette, 
 
 /** Wall art and furniture of a room (floor layer): framed pictures on the back wall and the pieces of
  * roomFurniture. The sign and the clock are drawn by the scene over the light. */
-export function drawRoomDecor(ctx: Ctx, atlas: Atlas | null, zone: ZoneLayout, color: string, palette: Palette) {
+export function drawRoomDecor(ctx: Ctx, atlas: Atlas | null, zone: ZoneLayout, color: string, palette: Palette, extras: RoomExtras | null = null) {
   const day = palette.daylight;
   const seed = stableHash(zone.key);
   const random = seeded(seed);
-  // Pictures along the back wall, right of where the sign hangs and left of the clock.
-  for (let index = 0, px = zone.x + zone.w - 78; index < 3 && px > zone.x + 300; index += 1, px -= 74) {
+  // Pictures along the back wall, clear of the sign on the left and the wall boards/clock on the right.
+  const rightMargin = extras ? 236 : 96;
+  for (let index = 0, px = zone.x + zone.w - rightMargin; index < 3 && px > zone.x + 280; index += 1, px -= 74) {
     const pw = 34 + Math.floor(random() * 12), ph = 22;
     const top = zone.y + 7;
     ctx.fillStyle = `rgba(${palette.shade}, 0.22)`; ctx.fillRect(px + 1.5, top + 2, pw, ph);
@@ -265,7 +347,23 @@ export function drawRoomDecor(ctx: Ctx, atlas: Atlas | null, zone: ZoneLayout, c
     else if (style === 1) { ctx.fillStyle = art[2]; ctx.beginPath(); ctx.moveTo(px + 4, top + ph - 4); ctx.lineTo(px + pw * 0.4, top + 7); ctx.lineTo(px + pw * 0.62, top + 13); ctx.lineTo(px + pw * 0.78, top + 9); ctx.lineTo(px + pw - 4, top + ph - 4); ctx.fill(); ctx.fillStyle = art[1]; ctx.beginPath(); ctx.arc(px + pw - 9, top + 8, 2.4, 0, Math.PI * 2); ctx.fill(); }
     else { ctx.fillStyle = art[0]; ctx.fillRect(px + 5, top + 5, (pw - 10) / 2, ph - 10); ctx.fillStyle = art[3]; ctx.fillRect(px + 5 + (pw - 10) / 2, top + 5, (pw - 10) / 2, (ph - 10) / 2); ctx.fillStyle = art[1]; ctx.fillRect(px + 5 + (pw - 10) / 2, top + 5 + (ph - 10) / 2, (pw - 10) / 2, (ph - 10) / 2); }
   }
-  for (const piece of roomFurniture(zone)) drawPiece(ctx, atlas, piece, color, palette);
+  for (const piece of roomFurniture(zone, extras)) drawPiece(ctx, atlas, piece, color, palette);
+}
+
+/** Architectural floor framing for the single Company Atrium Terrace in Map mode (quiet stone/rug terrace + brass border). */
+export function drawAtrium(ctx: Ctx, atrium: Rect, palette: Palette) {
+  const { x, y, w, h } = atrium;
+  const day = palette.daylight;
+  ctx.fillStyle = `rgba(${palette.shade}, ${day ? 0.12 : 0.28})`;
+  rr(ctx, x - 1, y + 3, w + 4, h + 4, 8); ctx.fill();
+  ctx.fillStyle = day ? '#e8decb' : '#352d27';
+  rr(ctx, x, y, w, h, 8); ctx.fill();
+  ctx.strokeStyle = day ? 'rgba(130, 96, 62, 0.35)' : 'rgba(220, 192, 148, 0.22)';
+  ctx.lineWidth = 1.5;
+  rr(ctx, x + 0.75, y + 0.75, w - 1.5, h - 1.5, 7.5); ctx.stroke();
+  ctx.strokeStyle = day ? 'rgba(255, 250, 240, 0.45)' : 'rgba(255, 232, 194, 0.08)';
+  ctx.lineWidth = 1;
+  rr(ctx, x + 6.5, y + 6.5, w - 13, h - 13, 5); ctx.stroke();
 }
 
 function contact(ctx: Ctx, palette: Palette, x: number, y: number, w: number, h: number) {
@@ -406,7 +504,7 @@ export function drawPiece(ctx: Ctx, atlas: Atlas | null, piece: Piece, color: st
   }
 }
 
-/** The room's wall clock showing the local time (drawn every frame on the back wall at its right end). */
+/** The room's wall clock showing the local hour and minute (minute-resolution so idle rooms need zero sub-minute wakes). */
 export function wallClock(ctx: Ctx, zone: Rect, date: Date, day: boolean) {
   const { fromRight, fromTop, radius: r } = ROOM_CLOCK;
   const cx = zone.x + zone.w - fromRight, cy = zone.y + fromTop;
@@ -415,13 +513,13 @@ export function wallClock(ctx: Ctx, zone: Rect, date: Date, day: boolean) {
   ctx.fillStyle = day ? '#fffaf0' : '#e9e2d2'; ctx.beginPath(); ctx.arc(cx, cy, r - 1.6, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = INK;
   for (let k = 0; k < 12; k += 3) { const a = (k / 12) * Math.PI * 2; ctx.fillRect(cx + Math.sin(a) * (r - 3.2) - 0.6, cy - Math.cos(a) * (r - 3.2) - 0.6, 1.2, 1.2); }
-  const minutes = date.getMinutes() + date.getSeconds() / 60, hours = (date.getHours() % 12) + minutes / 60;
+  const minutes = date.getMinutes(), hours = (date.getHours() % 12) + minutes / 60;
   const hand = (angle: number, length: number, width: number, colour: string) => {
     ctx.strokeStyle = colour; ctx.lineWidth = width; ctx.lineCap = 'round';
     ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.sin(angle) * length, cy - Math.cos(angle) * length); ctx.stroke();
   };
   hand((hours / 12) * Math.PI * 2, 4, 1.4, INK);
   hand((minutes / 60) * Math.PI * 2, 6, 1, INK);
-  hand((date.getSeconds() / 60) * Math.PI * 2, 6.4, 0.5, '#c77d3a');
+  ctx.fillStyle = '#c77d3a'; ctx.beginPath(); ctx.arc(cx, cy, 0.9, 0, Math.PI * 2); ctx.fill();
   ctx.lineCap = 'butt';
 }

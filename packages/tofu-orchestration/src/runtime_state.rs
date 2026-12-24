@@ -1,15 +1,14 @@
 //! Pure-Rust runtime state & projection helpers:
-//! - Tool usage classification (`tool_usage.py`)
-//! - Agent runner result normalization (`runner_result.py`)
-//! - Execution transcript & context projection (`transcript.py`)
-//! - Producer progress aggregation & deliverables snapshot (`progress.py`)
-//! - Shared-context feedback composition & VU progress (`feedback.py`)
-//! - Branch classifier word-boundary disambiguation (`branch_runtime.py`)
-//! - Replan delta brief builder (`replan_runtime.py`)
+//! - Tool usage classification (`tool_usage`)
+//! - Agent runner result normalization (`runner_result`)
+//! - Execution transcript & context projection (`transcript`)
+//! - Producer progress aggregation & deliverables snapshot (`progress`)
+//! - Shared-context feedback composition & VU progress (`feedback`)
+//! - Branch classifier word-boundary disambiguation (`branch_runtime`)
+//! - Replan delta brief builder (`replan_runtime`)
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::events::py_round_2;
@@ -31,17 +30,10 @@ fn val_to_str(v: Option<&Value>) -> String {
 }
 
 fn is_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(v)
 }
 
-// ── Tool usage classification (tool_usage.py) ───────────────────────────
+// ── Tool usage classification (tool_usage) ───────────────────────────
 
 fn entry_name(entry: &Value) -> String {
     if let Some(s) = entry.as_str() {
@@ -160,21 +152,15 @@ fn verified_state_change(entry: &Value, name: &str) -> bool {
     let Some(results) = obj.get("results").and_then(Value::as_array) else {
         return false;
     };
-    if results.is_empty() {
+    let [only_result] = results.as_slice() else {
+        return false;
+    };
+    let Some(meta) = only_result.as_object() else {
+        return false;
+    };
+    if failed_receipt(meta) {
         return false;
     }
-    for meta in results {
-        let Some(m) = meta.as_object() else {
-            return false;
-        };
-        if failed_receipt(m) {
-            return false;
-        }
-    }
-    if results.len() != 1 {
-        return false;
-    }
-    let meta = results[0].as_object().unwrap();
     if meta.get("writeOk").and_then(Value::as_bool) != Some(true) {
         return false;
     }
@@ -269,7 +255,7 @@ pub fn classify_orchestration_tool_usage(result: &Value) -> Value {
     })
 }
 
-// ── Agent runner result normalization (runner_result.py) ────────────────
+// ── Agent runner result normalization (runner_result) ────────────────
 
 pub fn normalize_orchestration_model_route(value: &Value) -> Value {
     let Some(obj) = value.as_object() else {
@@ -384,9 +370,8 @@ pub fn normalize_orchestration_agent_result(value: &Value, raw_type_name: Option
     })
 }
 
-// ── Transcript & context projection (transcript.py) ─────────────────────
+// ── Transcript & context projection (transcript) ─────────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_transcript_entry(
     node_id: &Value,
     role: &Value,
@@ -463,7 +448,7 @@ pub fn subflow_deliverable(result: &Value, verifier_roles: &[String]) -> String 
     val_to_str(result.get("final"))
 }
 
-// ── Producer progress ledger (progress.py) ──────────────────────────────
+// ── Producer progress ledger (progress) ──────────────────────────────
 
 pub fn aggregate_iteration(producers: &[Value]) -> Value {
     if producers.is_empty() {
@@ -610,7 +595,7 @@ pub fn build_replan_summary(
     }
 }
 
-// ── Feedback channel composition & VU progress (feedback.py) ────────────
+// ── Feedback channel composition & VU progress (feedback) ────────────
 
 fn tail_chars(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -693,7 +678,7 @@ pub fn compute_vu_progress_entry(
     })
 }
 
-// ── Branch classifier disambiguation (branch_runtime.py) ────────────────
+// ── Branch classifier disambiguation (branch_runtime) ────────────────
 
 pub fn classifier_choice(verdict: &str, labels: &Map<String, Value>) -> Option<String> {
     let text = verdict.to_lowercase();
@@ -705,22 +690,18 @@ pub fn classifier_choice(verdict: &str, labels: &Map<String, Value>) -> Option<S
         }
         // Equivalent to Python's `(?<!\w)re.escape(label)(?!\w)` without lookaround:
         // scan occurrences and check adjacent chars for `char::is_alphanumeric() || c == '_'`.
-        let escaped = regex::escape(&label);
-        if let Ok(re) = Regex::new(&escaped) {
-            for m in re.find_iter(&text) {
-                let start = m.start();
-                let end = m.end();
-                let prev_is_word = text[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                let next_is_word = text[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                if !prev_is_word && !next_is_word {
-                    matches.push((target.clone(), start, end));
-                }
+        for (start, _) in text.match_indices(&label) {
+            let end = start + label.len();
+            let prev_is_word = text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let next_is_word = text[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !prev_is_word && !next_is_word {
+                matches.push((target.clone(), start, end));
             }
         }
     }
@@ -740,7 +721,7 @@ pub fn classifier_choice(verdict: &str, labels: &Map<String, Value>) -> Option<S
     }
 }
 
-// ── Replan delta brief builder (replan_runtime.py) ──────────────────────
+// ── Replan delta brief builder (replan_runtime) ──────────────────────
 
 pub fn build_replan_payload(
     planner_node: &Value,
@@ -790,4 +771,74 @@ and produce a minimal DELTA to the existing plan — do not rewrite or grow it."
     }
     node_obj.insert("params".into(), Value::Object(filtered_params));
     (Value::Object(node_obj), context_parts.join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map_of(val: Value) -> Map<String, Value> {
+        val.as_object().expect("json object").clone()
+    }
+
+    #[test]
+    fn classifier_choice_handles_metacharacters_empty_labels_and_repeated_occurrences() {
+        let labels = map_of(json!({
+            "t_yes": "[yes]",
+            "t_plus": "a+b",
+            "t_ok": "(ok)",
+            "t_empty": "",
+            "t_space": "   ",
+        }));
+
+        // Literal metacharacters match case-insensitively and empty/blank labels are ignored.
+        assert_eq!(
+            classifier_choice("Pick [YES] please.", &labels),
+            Some("t_yes".to_string())
+        );
+        assert_eq!(
+            classifier_choice("Result is A+B.", &labels),
+            Some("t_plus".to_string())
+        );
+        assert_eq!(
+            classifier_choice("Status: (OK)!", &labels),
+            Some("t_ok".to_string())
+        );
+
+        // Regex metacharacters are NOT interpreted as patterns.
+        assert_eq!(classifier_choice("aaab", &labels), None);
+        assert_eq!(classifier_choice("y e s", &labels), None);
+        assert_eq!(classifier_choice("ok", &labels), None);
+
+        // Adjacent word characters suppress matches.
+        assert_eq!(classifier_choice("foo[yes]bar", &labels), None);
+        assert_eq!(classifier_choice("xa+by", &labels), None);
+        assert_eq!(classifier_choice("x(ok)1", &labels), None);
+
+        // Repeated occurrences of the same target remain unambiguous.
+        assert_eq!(
+            classifier_choice("[yes] — confirmed [YES] again [yes]!", &labels),
+            Some("t_yes".to_string())
+        );
+        assert_eq!(
+            classifier_choice("a+b then a+b", &labels),
+            Some("t_plus".to_string())
+        );
+
+        // Distinct matching targets remain ambiguous.
+        assert_eq!(classifier_choice("[yes] or (ok)", &labels), None);
+
+        // Longer enclosing label wins over contained shorter label.
+        let nested = map_of(json!({"short": "a+b", "long": "a+b+c"}));
+        assert_eq!(
+            classifier_choice("choose a+b+c now", &nested),
+            Some("long".to_string())
+        );
+        assert_eq!(classifier_choice("either a+b or a+b+c", &nested), None);
+
+        // Self-overlapping literal with repeated occurrences.
+        let overlap = map_of(json!({"pp": "++"}));
+        assert_eq!(classifier_choice("+++", &overlap), Some("pp".to_string()));
+        assert_eq!(classifier_choice("a++b", &overlap), None);
+    }
 }

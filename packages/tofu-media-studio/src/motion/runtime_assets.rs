@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -6,6 +7,21 @@ use super::audio_cues::sha256_file;
 
 pub const GSAP_SHA256: &str = "c174bfce53a729418d57a8ad8625e7247c793a22fef8e2851e3cfa3de9cd8280";
 pub const MIN_GSAP_BYTES: u64 = 60_000;
+pub const GSAP_RELATIVE_PATH: &str = "assets/gsap-3.14.2.min.js";
+
+pub(super) fn stage_vendored_gsap(scene: &Path) -> io::Result<()> {
+    let bytes = include_bytes!("../../../../lib/motion_video/vendor/gsap-3.14.2.min.js");
+    let target = scene.join(GSAP_RELATIVE_PATH);
+    std::fs::create_dir_all(target.parent().expect("GSAP asset directory"))?;
+    std::fs::write(&target, bytes)?;
+    if !verify_gsap_file(&target.to_string_lossy()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid vendored GSAP runtime",
+        ));
+    }
+    Ok(())
+}
 
 fn remote_gsap_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

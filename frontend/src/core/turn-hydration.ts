@@ -6,8 +6,9 @@
 import type { ConversationSyncSnapshot } from '../api/conversation-sync.generated';
 import type { ConversationSyncCoordinator } from './conversation-sync';
 import { entityRecordValues } from './entity-record';
-import type { RuntimeConversation, TurnRuntimeOptions, UnknownRecord } from './turn-runtime-contracts';
+import type { RuntimeConversation, TurnRuntimeOptions } from './turn-runtime-contracts';
 import type { TurnStore } from './turn-state';
+import { asRecordOrEmpty as record, asString as stringValue } from './value-guards';
 
 interface TurnHydrationPorts {
   ensureRuntimeStore(conversationId: string): TurnStore;
@@ -17,14 +18,6 @@ interface TurnHydrationPorts {
   boundConversation(conversationId: string): RuntimeConversation | undefined;
   bindConversation(conversation: RuntimeConversation, store: TurnStore): void;
   connectAttempt(conversation: RuntimeConversation, store: TurnStore, attemptId: string): unknown;
-}
-
-function record(value: unknown): UnknownRecord {
-  return value && typeof value === 'object' ? value as UnknownRecord : {};
-}
-
-function stringValue(value: unknown): string {
-  return typeof value === 'string' ? value : '';
 }
 
 export function createTurnHydration(

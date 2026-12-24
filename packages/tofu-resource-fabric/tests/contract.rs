@@ -43,6 +43,7 @@ impl Validator {
             "resource_capability_v1.schema.json",
             "network_observation_v1.schema.json",
             "network_service_export_v1.schema.json",
+            "resource_supply_v1.schema.json",
         ] {
             let path = dir.join(name);
             let text = std::fs::read_to_string(&path)
@@ -365,6 +366,25 @@ fn contract_ids_match_the_crate() {
         tofu_resource_fabric::CONTRACT
     );
     assert_eq!(
+        validator.schemas["resource_fabric_v1.schema.json"]["x-tofu-storage-records"]
+            ["remote_access_config"],
+        tofu_resource_fabric::remote_access::CONFIG_NAMESPACE
+    );
+    assert_eq!(
+        validator.schemas["resource_fabric_v1.schema.json"]["x-tofu-storage-records"]
+            ["gdrive_authorization"],
+        tofu_resource_fabric::gdrive::AUTHORIZATION_NAMESPACE
+    );
+    assert_eq!(
+        validator.schemas["resource_fabric_v1.schema.json"]["x-tofu-storage-records"]["hub_items"],
+        tofu_resource_fabric::hub::HUB_ITEMS_NAMESPACE
+    );
+    assert_eq!(
+        validator.schemas["resource_fabric_v1.schema.json"]["x-tofu-storage-records"]
+            ["hub_credentials"],
+        tofu_resource_fabric::hub::HUB_CREDENTIALS_NAMESPACE
+    );
+    assert_eq!(
         validator.schemas["distributed_workspace_v1.schema.json"]["$id"],
         tofu_resource_fabric::WORKSPACE_CONTRACT
     );
@@ -563,11 +583,14 @@ fn plans_and_service_topologies_validate_through_their_fragments() {
 #[test]
 fn the_resource_center_validates() {
     let center = resource_center(&fixture_inventory(), 1_000.0);
-    assert_valid_def(
-        "resource_fabric_v1.schema.json",
-        "resourceCenter",
-        &serde_json::to_value(&center).unwrap(),
-    );
+    let mut value = serde_json::to_value(&center).unwrap();
+    value["discovered"] = json!({
+        "workspaces":[{"node_id":"backend-server","directory_id":"source","name":"Read source"}],
+        "services":[{"id":"reports","address":"tofu://service/reports","providers":[
+            {"node_id":"backend-server","protocol":"https"}
+        ]}]
+    });
+    assert_valid_def("resource_fabric_v1.schema.json", "resourceCenter", &value);
     assert!(center.counts.nodes >= center.counts.nodes_online);
 }
 
@@ -880,4 +903,72 @@ fn v2_manifest_network_export_capability_and_graph_contracts_validate() {
         "resourceCenter",
         &serde_json::to_value(&center).unwrap(),
     );
+}
+
+#[test]
+fn resource_supply_charter_and_health_validate_against_schema() {
+    use tofu_resource_fabric::supply::{
+        build_waterfall, ResourceCharter, ResourceOpportunity, SupplyFailureClass,
+        SupplyHealthLedger, SupplyTier, SupplyUnit,
+    };
+
+    let now = 1_700_000_000_000;
+    let charter = ResourceCharter::global_default(now);
+    let mut ledger = SupplyHealthLedger::default();
+    let health_rec = ledger.record_failure(
+        "opencode:model-a",
+        SupplyFailureClass::RateLimited,
+        "429 upstream throttle",
+        None,
+        now,
+    );
+    let units = vec![
+        SupplyUnit {
+            id: "opencode:model-a".into(),
+            label: "OpenCode Free A".into(),
+            provider: "OpenCode".into(),
+            tier: SupplyTier::Free,
+            runtime: Some("opencode_acp".into()),
+            model_id: Some("opencode/model-a".into()),
+            family: Some("opencode".into()),
+            local_only: false,
+            enabled: true,
+            resets_at_ms: None,
+            expires_at_ms: None,
+            used_percent: None,
+            unit_cost_usd_per_mtok: Some(0.0),
+        },
+        SupplyUnit {
+            id: "sub:codex".into(),
+            label: "Codex Subscription".into(),
+            provider: "Codex".into(),
+            tier: SupplyTier::ExpiringQuota,
+            runtime: None,
+            model_id: Some("gpt-5.4".into()),
+            family: Some("openai".into()),
+            local_only: false,
+            enabled: true,
+            resets_at_ms: Some(now + 3_600_000),
+            expires_at_ms: None,
+            used_percent: Some(32.0),
+            unit_cost_usd_per_mtok: None,
+        },
+    ];
+    let waterfall = build_waterfall(&units, &ledger, now);
+    let opportunities = vec![ResourceOpportunity {
+        id: "opp-1".into(),
+        kind: "expiring_quota".into(),
+        title: "Codex window resets soon".into(),
+        detail: "68% remaining before reset".into(),
+        tone: "accent".into(),
+        action_kind: Some("open_settings_tab".into()),
+        action_target: Some("subscriptions".into()),
+    }];
+    let doc = json!({
+        "charter": charter,
+        "waterfall": waterfall,
+        "health": [health_rec],
+        "opportunities": opportunities,
+    });
+    assert_valid("resource_supply_v1.schema.json", &doc);
 }

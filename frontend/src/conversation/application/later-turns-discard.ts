@@ -16,12 +16,14 @@
  */
 import type { LaterTurnsClosure, LaterTurnSummary } from '../../api/conversation-sync.generated';
 import { assertConversationSyncSchema } from '../../api/conversation-sync.generated';
+import { asRecordOrEmpty as record } from '../../core/value-guards';
 
 export type LaterTurnsRefusalKind = 'later_turns_unacknowledged' | 'later_turns_changed';
 
 export interface LaterTurnsRefusal {
   readonly kind: LaterTurnsRefusalKind;
   readonly closure: LaterTurnsClosure;
+  readonly reviewRevision?: number;
 }
 
 export interface LaterTurnsChoiceOption {
@@ -44,10 +46,6 @@ export interface LaterTurnsReviewPorts {
 export const LATER_TURNS_KEEP = 'keep';
 export const LATER_TURNS_DISCARD = 'discard';
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' ? value as Record<string, unknown> : {};
-}
-
 /** The typed later-Turn refusal a failed createAttempt carries, or null. */
 export function laterTurnsRefusal(error: unknown): LaterTurnsRefusal | null {
   const failure = record(error);
@@ -58,7 +56,10 @@ export function laterTurnsRefusal(error: unknown): LaterTurnsRefusal | null {
     const closure = assertConversationSyncSchema<LaterTurnsClosure>(
       'LaterTurnsClosure', body.laterTurns);
     if (closure.count !== closure.turnIds.length) return null;
-    return { kind, closure };
+    const revision = body.laterTurnsReviewRevision;
+    return typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0
+      ? { kind, closure, reviewRevision: revision }
+      : { kind, closure };
   } catch {
     return null;
   }
@@ -116,10 +117,11 @@ export async function reviewLaterTurnsDiscard(
 
 /** A distinct, bounded command identity for each acknowledged closure. */
 export function laterTurnsDiscardCommandId(
-  baseCommandId: string, turnIds: readonly string[],
+  baseCommandId: string, turnIds: readonly string[], reviewRevision?: number,
 ): string {
   let hash = 0x811c9dc5;
-  for (const char of [...turnIds].sort().join('\n')) {
+  const identity = [...turnIds].sort().join('\n');
+  for (const char of reviewRevision === undefined ? identity : `${reviewRevision}\n${identity}`) {
     hash = Math.imul(hash ^ char.charCodeAt(0), 0x01000193) >>> 0;
   }
   return `${baseCommandId}:discard-${turnIds.length}-${hash.toString(16).padStart(8, '0')}`;

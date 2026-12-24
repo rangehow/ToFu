@@ -1,372 +1,328 @@
 # ═══════════════════════════════════════════════════════════════
-#  Tofu (豆腐) — Development Makefile
+#  Tofu (豆腐) — Unified Rust Workspace Makefile
 # ═══════════════════════════════════════════════════════════════
+#
+#  Every first-party Rust crate lives in the single root Cargo
+#  workspace (`Cargo.toml` + single `Cargo.lock`).
 #
 #  Usage:
-#    make lint          — Run ruff linter + format check
-#    make static-check  — Lint gates for changes since BASE (ruff; Tofu-DB rustfmt + clippy)
-#    make test          — Verify current changes; TESTS="tests/owner/..." selects a scope
-#    make test-plan     — Explain the same verification selection without execution
-#    make test-full     — Run all existing release gates unconditionally
-#    make test-unit     — Run unit tests only
-#    make test-api      — Run API integration tests only
-#    make test-slow     — Run expensive deterministic tests
-#    make test-chaos    — Fault-injection smoke through isolated two-process instances and real nodes
-#    make test-visual   — Run Playwright visual E2E tests
-#    make test-e2e      — Run hermetic E2E smoke (real app + browser + stub LLM)
-#    make test-frontend — Run Vite/ESM artifact + owner contracts (needs npm)
-#    make test-all      — Run all tests (unit + api + visual)
-#    make audit-tests   — Census the test suite's own health (report)
-#    make suite-health  — Gate: test-suite health must not regress (ratchet)
-#    make healthcheck   — Run project diagnostics
-#    make ci            — Full CI pipeline (lint + unit + api + healthcheck)
-#    make smoke         — Run smoke tests only
-#    make desktop       — Build desktop installer (PyInstaller)
-#    make desktop-icons — Generate .ico/.icns from logo.png
-#    make vendor-mcp    — Re-sync tools/<name>/ snapshots of internal MCP servers
-#    make stop          — Stop the running Tofu server (graceful SIGTERM)
-#
+#    make status        — check running vs disk drift (server, manager, frontend)
+#    make verify-live   — isolated ephemeral live server + restart + smoke + probes (safe in worktrees)
+#    make ship          — smart Cargo-graph minimal build, publish, reload & post-restart live probes
+#    make ship-plan     — dry-run: show exact minimal build vs reuse plan against the live server
+#    make deploy        — one-command incremental build, publish, reload & verify
+#    make deploy-frontend — fast frontend-only rebuild + live attestation (no Rust compile, no downtime)
+#    make build-native       — build all production binaries into target/release/
+#    make build-portable-cli — build & statically verify portable x86_64-unknown-linux-musl `tofu` binary
+#    make test          — run fast core workspace suites
+#    make test-full     — run ALL crates in the unified Cargo workspace
+#    make lint          — cargo fmt --all -- --check (covers 100% of crates)
+#    make clippy        — cargo clippy --workspace --all-targets
+#    make healthcheck   — Rust `tofu healthcheck`
+#    make stop          — Rust `tofu ctl stop`
+#    make ci            — fmt, maps/docs/contracts, and full workspace tests
 # ═══════════════════════════════════════════════════════════════
 
-.PHONY: lint static-check architecture-check contracts contracts-check rust-gate fabric-test monorepo-check test test-plan test-deps test-affected test-full test-unit test-api test-api-core test-chaos test-slow test-visual test-e2e test-frontend test-all test-coverage healthcheck ci smoke help desktop desktop-icons stop vendor-mcp audit-tests suite-health
+CARGO ?= cargo
+TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
+RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
+# Run `target/debug/tofu-xtask` directly when executable and newer than its
+# exact transitive workspace dependency closure (`Cargo.toml`, `Cargo.lock`,
+# `packages/tofu-xtask`, `packages/tofu-api-contracts`, `packages/tofu-bytes-util`),
+# falling back to `cargo run` whenever missing or stale (fail-closed).
+XTASK_RUN = sh -eu -c 'bin="$${CARGO_TARGET_DIR:-target}/debug/tofu-xtask"; if [ -x "$$bin" ] && out="$$(find Cargo.toml Cargo.lock packages/tofu-xtask packages/tofu-api-contracts packages/tofu-bytes-util -newer "$$bin" -print -quit)" && [ -z "$$out" ]; then exec "$$bin" "$$@"; else exec $(CARGO) run --quiet --locked --offline -p tofu-xtask -- "$$@"; fi' _
+
+.PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist build-portable-cli build-portable-dist verify-portable-cli desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-trading-e2e test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check guardrails-check guardrails-baseline retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
-		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
+		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
-# ── Linting ────────────────────────────────────────────────────
+status: ## Check running server/manager/frontend vs current Git checkout
+	@bash scripts/deploy_local.sh --status
 
-lint: ## Run ruff linter (errors only — blocks CI)
-	# Whole tree, matching the exported CI lane: a violation in bootstrap_pkg/,
-	# scripts/, evaluations/ or any other shipped dir fails the PUBLIC lint
-	# gate even though a lib/-routes/-tests-only scan cannot see it.
-	python -m ruff check .
+verify-live: ## Boot isolated ephemeral live server, run smoke + restart continuity + probes (safe in worktrees)
+	@$(XTASK_RUN) verify-live $(VERIFY_ARGS)
 
-PYTHON ?= $(if $(wildcard .venv/bin/python3),.venv/bin/python3,python3)
+ship: ## Smart minimal Cargo-graph build, publish, restart, post-restart smoke & live probes (auto-rollback)
+	@$(XTASK_RUN) ship $(SHIP_ARGS)
 
-static-check: ## Lint gates for changes since BASE=<ref>: ruff, Tofu-DB rustfmt + clippy
-	$(if $(BASE),,$(error BASE=<ref> is required, e.g. make static-check BASE=main))
-	$(PYTHON) scripts/check_static_gates.py --base $(BASE)
+ship-plan: ## Dry-run: print exact minimal build vs reuse plan against the live server
+	@$(XTASK_RUN) ship --plan $(SHIP_ARGS)
 
-architecture-check: ## Reject retired surfaces and incident-only source notation
-	$(PYTHON) scripts/check_architecture.py
+deploy: ## Build frontend + incremental Rust binaries, publish, reload & smoke-test
+	@bash scripts/deploy_local.sh
 
-# Contract generators ported to Rust (docs/RUST_REWRITE_EVIDENCE.md, Phase 7):
-# packages/tofu-xtask renders all 81 artefacts derived from
-# contracts/api_v1.yaml, events_v1.json, storage_operations_v1.json,
-# storage_v2.json, api_v4.yaml, api_v1_model_routing.yaml,
-# conversation_sync_v3.yaml, tofudb_ir_v1.json, and the 27 standalone
-# JSON/JSON-Schema contract families (see packages/tofu-xtask/src/main.rs).
-# The gen_* scripts named after the first three only check the Python owners
-# that still implement those contracts; the remaining gen_*/generate_* scripts
-# delegate rendering to `tofu-xtask`.
-CARGO ?= cargo
-XTASK = $(CARGO) run --quiet --release --locked --manifest-path packages/tofu-xtask/Cargo.toml --
+deploy-frontend: ## Rebuild & attest only the frontend bundle (no Rust compile, no downtime)
+	@bash scripts/deploy_local.sh --frontend-only
 
-contracts: ## Regenerate the artefacts tofu-xtask derives from the contracts
-	$(XTASK) contracts
+build-native: ## Build production Rust binaries into target/release/ with multicall hardlinks
+	$(CARGO) build --locked --release \
+		-p tofu-cli --bin tofu \
+		-p tofu-db --bin tofu-db \
+		-p tofu-sql-authority --bin tofu-sql-authority \
+		-p tofu-server --bin tofu-server \
+		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
+		-p tofu-node --bin tofu-node \
+		-p tofu-resource-fabric --bin tofu-fabric
+	@set -eu; \
+	dir="$${CARGO_TARGET_DIR:-target}/release"; \
+	suffix=""; \
+	if [ -f "$$dir/tofu-server.exe" ]; then suffix=".exe"; fi; \
+	for alias in tofu-engine tofu-mcp-host tofu-project-cli tofu-manager; do \
+		case "$$alias" in tofu-manager) target=tofu ;; *) target=tofu-server ;; esac; \
+		src="$$dir/$$target$$suffix"; dst="$$dir/$$alias$$suffix"; \
+		if [ ! "$$src" -ef "$$dst" ]; then \
+			ln -f "$$src" "$$dst.tmp.$$$$"; \
+			mv -f "$$dst.tmp.$$$$" "$$dst"; \
+		fi; \
+	done
 
-contracts-check: ## Reject generated API client and server drift
-	$(XTASK) contracts --check
-	$(PYTHON) scripts/gen_conversation_sync_contract.py --check
-	$(PYTHON) scripts/gen_api_v4_contract.py --check
-	$(PYTHON) scripts/gen_api_v1_model_routing_contract.py --check
-	$(PYTHON) scripts/gen_api_v1_contract.py
-	$(PYTHON) scripts/gen_api_endpoint_index.py
-	$(PYTHON) scripts/gen_event_contract.py
-	$(PYTHON) scripts/gen_storage_operation_catalog.py
-	$(PYTHON) scripts/gen_test_classification.py --check
-	$(PYTHON) scripts/gen_wire_fixtures.py --check
-	$(PYTHON) scripts/gen_tool_inventory.py --check
-	$(PYTHON) scripts/check_config_knobs.py
+build-dist: ## Build LTO-optimized multicall distribution binaries into target/dist/
+	$(CARGO) build --locked --profile dist \
+		-p tofu-cli --bin tofu \
+		-p tofu-db --bin tofu-db \
+		-p tofu-sql-authority --bin tofu-sql-authority \
+		-p tofu-server --bin tofu-server \
+		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
+		-p tofu-node --bin tofu-node \
+		-p tofu-resource-fabric --bin tofu-fabric
 
-rust-gate: ## Measure the Rust rewrite phase gates the evidence document declares
-	$(PYTHON) scripts/rust_phase_gate.py --check
+build-portable-cli: ## Build & verify 100% static x86_64-unknown-linux-musl `tofu` binary (zero GLIBC)
+	@$(XTASK_RUN) build-musl --bin tofu $(MUSL_ARGS)
 
-fabric-test: ## Test the resource-fabric authority, its contracts and acceptance checklist
-	cd packages/tofu-resource-fabric && $(CARGO) test --locked --offline
-	cd packages/tofu-resource-fabric && $(CARGO) clippy --locked --offline --all-targets -- -D warnings
-	cd packages/tofu-resource-fabric && $(CARGO) fmt --check
+build-portable-dist: ## Build & verify LTO-optimized static x86_64-unknown-linux-musl `tofu` binary
+	@$(XTASK_RUN) build-musl --dist --bin tofu $(MUSL_ARGS)
 
-monorepo-check: ## Validate first-party package, version and dependency boundaries
-	$(PYTHON) scripts/check_monorepo.py
+verify-portable-cli: ## Verify static ELF + real multi-distro Docker execution (alpine, ubuntu:20.04, ubuntu:22.04)
+	@$(XTASK_RUN) build-musl --verify-only --docker-verify --bin tofu $(MUSL_ARGS)
 
-typing-check: ## Gate: pyright diagnostics per scope must not regress (ratchet)
-	$(PYTHON) scripts/check_typing_baseline.py
+desktop-bundle: ## Build the native desktop archive (and .deb on Debian/Ubuntu)
+	bash scripts/build_desktop_bundle.sh
 
-.PHONY: lint-format
-lint-format: ## Check formatting (non-blocking, for gradual adoption)
-	python -m ruff format --check lib/ routes/ tests/ || echo '⚠️  Format issues found — run `make lint-fix` to auto-fix'
+check-rust-locks: ## Verify the unified root Cargo.lock offline for the local host
+	@set -eu; \
+	host=$$("$${RUSTC:-rustc}" --version --verbose | sed -n 's/^host: //p'); \
+	test -n "$$host"; \
+	extra_locks=$$(git ls-files -- 'packages/**/Cargo.lock' 'plugins/**/Cargo.lock'); \
+	if [ -n "$$extra_locks" ]; then \
+		printf 'Unexpected per-crate Cargo.lock files found:\n%s\n' "$$extra_locks" >&2; \
+		exit 1; \
+	fi; \
+	$(CARGO) metadata --locked --offline --filter-platform "$$host" --format-version 1 > /dev/null; \
+	printf 'Verified unified root Cargo.lock for %s\n' "$$host"
 
-lint-fix: ## Auto-fix lint issues
-	python -m ruff check --fix lib/ routes/ tests/
-	python -m ruff format lib/ routes/ tests/
+# Parallel test-binary runner: streams test binaries from `cargo test --no-run`
+# concurrently onto ephemeral RAM tmpfs (keeping `tofu-db::lib` `fastpath::` on
+# real disk) and pipelines feature-isolated `--then` groups without Cargo's
+# serial one-binary-at-a-time loop or hardcoded thread caps.
+RUST_TEST_PARALLEL = $(XTASK_RUN) test-parallel
 
-# ── Vendoring internal MCP servers ─────────────────────────────
+test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, fabric)
+	$(RUST_TEST_PARALLEL) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-process-identity -p tofu-contracts
 
-vendor-mcp: ## Re-sync tools/<name>/ snapshots of internal MCP servers from sibling checkouts
-	./scripts/vendor_mcp.sh
+test-behavior: ## Run behavior-based tests strictly covering changed files and their impact graph
+	$(XTASK_RUN) test-behavior $(BEHAVIOR_ARGS)
 
-.PHONY: typecheck frontend-build frontend-budget
-typecheck: ## Type-check the Vite ESM graph
-	@if [ ! -d node_modules/typescript ]; then echo '⚠️  Run `npm install` first (installs TypeScript dev-dep)'; exit 1; fi
-	npm run typecheck:modules
+test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then --workspace --exclude tofu-db
 
-frontend-build: ## Build content-hashed Vite/TypeScript modules
+test-native: ## Run the composed native runtime suites
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then -p tofu-front-host -p tofu-server -p tofu-core-rs -p tofu-engine-e2e -p tofu-sql-authority -p tofu-project -p tofu-contracts -p tofu-mcp -p tofu-trading -p tofu-runtime-ops -p tofu-harness-index
+
+test-trading: ## Verify native historical replay, fees, fills and equity calculations
+	$(RUST_TEST_PARALLEL) -p tofu-trading
+
+test-trading-e2e: ## Run the real HTTP trading replay on SQLite and TofuDB
+	$(CARGO) build --locked --offline -p tofu-trading --bin tofu-trading
+	@set -eu; \
+		TOFU_TRADING_CERTIFICATION_BIN=$$(realpath "$${CARGO_TARGET_DIR:-target}/debug/tofu-trading"); \
+		test -x "$$TOFU_TRADING_CERTIFICATION_BIN"; \
+		export TOFU_TRADING_CERTIFICATION_BIN; \
+		$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-server --test storage_backed_route -- trading_replay_job:: --include-ignored
+
+test-unit: test ## Alias for fast core workspace tests
+
+test-api: ## Test native HTTP, SSE, WebSockets and production composition
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-front-host -p tofu-server
+
+test-api-core: ## Run the front-host HTTP/SSE/push/desktop/licensing suite
+	$(RUST_TEST_PARALLEL) -p tofu-front-host
+
+test-server: ## Run the composed server suite
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-server
+
+test-execution-host: ## Run the native task owner suite (hosted in tofu-server)
+	$(RUST_TEST_PARALLEL) -p tofu-server --lib -- execution_host
+	$(RUST_TEST_PARALLEL) -p tofu-server --test native_host --test storage_backed
+
+test-engine: ## Run the resident Rust engine suite
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs -p tofu-engine-e2e
+
+test-storage: ## Run both storage authority suites
+	$(RUST_TEST_PARALLEL) -p tofu-db --then -p tofu-sql-authority
+
+test-tofudb: ## Run the native TofuDB suite
+	$(RUST_TEST_PARALLEL) -p tofu-db
+
+test-sql-authority: ## Run the SQL authority suite
+	$(RUST_TEST_PARALLEL) -p tofu-sql-authority
+
+test-project: ## Run native Git workspace and publication tests
+	$(RUST_TEST_PARALLEL) -p tofu-project
+
+test-contracts: ## Verify generated HTTP and event wire contracts
+	$(RUST_TEST_PARALLEL) -p tofu-contracts
+
+test-contract-wiring: ## Verify indexed routes resolve through authz, strict storage ops and real storage
+	$(RUST_TEST_PARALLEL) -p tofu-front-host --test contract_registration --test authz_census --test streaming_census
+	$(RUST_TEST_PARALLEL) -p tofu-front-host --test native_routes_wave7 -- audit_endpoint_coverage_inventory
+	$(RUST_TEST_PARALLEL) -p tofu-front-host --test native_routes_wave8 -- audit_wave8_100pct_endpoint_coverage_v4_and_total
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-server --test storage_backed_route -- core_read_routes_are_storage_wired_on_a_fresh_authority every_v4_get_is_storage_wired_on_a_fresh_authority every_v4_mutation_is_storage_wired_on_a_fresh_authority paper_layout_rejects_malformed_document_id_as_bad_request write_path_roundtrips_are_consistent_on_a_fresh_authority
+
+test-tool-presentation-contract: ## Verify real Rust engine events through LiveProjection into frontend tool-round presentation
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --test engine_loop -- execute_batch_children_reach_the_live_projection_as_real_rounds
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib -- execute_batch_publishes_child_live_events execute_program_publishes_synthetic_parent_and_children live_projection_folds_readonly_tool_lifecycle_into_one_rich_row live_projection_folds_mutating_effect_and_guidance_gates_without_duplication live_projection_preserves_narration_on_non_discard_reset_and_folds_programs
+	npx vitest run frontend/src/conversation/presentation/view-model/rust-projection.fixture.test.ts frontend/src/conversation/presentation/view-model/program-blocks.test.ts frontend/src/conversation/presentation/execution-gateway.test.ts
+
+test-mcp: ## Verify the native MCP client and recorded stdio sessions
+	$(RUST_TEST_PARALLEL) -p tofu-mcp
+
+test-runtime-ops: ## Verify native process, desktop and rootless runtime tools
+	$(RUST_TEST_PARALLEL) -p tofu-runtime-ops
+
+test-harness-index: ## Verify hybrid search recall, cache parity and latency
+	$(RUST_TEST_PARALLEL) -p tofu-harness-index
+
+test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
+
+test-engine-recovery: ## Exercise the resident engine and its recovery contracts
+	$(RUST_TEST_PARALLEL) -p tofu-engine-e2e --test engine_resident_serve --then -p tofu-core-rs --test engine_restart_projection --test engine_storage_v2
+
+test-storage-recovery: ## Verify that an acknowledged write survives abrupt storage exit
+	$(RUST_TEST) -p tofu-db --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up
+
+robustness-check: ## Run the deterministic hardening suites: catalog paging, refusal diagnostics, atomic JSON persistence, coordination chaos, mailbox replay
+	$(RUST_TEST_PARALLEL) -p tofu-db --lib -- catalog_page recency turn_create_pair_refusals_name_the_fence
+	$(RUST_TEST_PARALLEL) -p tofu-storage-client --lib --then -p tofu-project --test coordination_chaos --then -p tofu-turn-lifecycle --test mailbox_chaos
+	$(RUST_TEST_PARALLEL) -p tofu-sql-authority --lib -- catalog_page
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib -- list_conversations_tests
+	$(RUST_TEST_PARALLEL) -p tofu-core-utils --lib -- json_store
+
+test-slow: test-native ## Run composed runtime suites, including process tests
+
+test-visual: build-frontend-tools ## Verify production bundle startup in Chromium
 	npm run build:frontend
 
-frontend-budget: frontend-build ## Enforce compressed frontend resource budgets
-	$(PYTHON) scripts/frontend_budget.py
+test-e2e: test-api test-chaos test-trading-e2e ## Run HTTP and process-recovery integration suites
 
-# ── Test-suite health ────────────────────────────────────────
-#
-# The suite is ~1160 files / ~320k lines — far past the point where "review the
-# tests by reading them" is a real activity. audit-tests performs that review
-# mechanically (AST only, no imports/execution, ~6s) and reports the failure
-# modes that make a test worthless: no assertion, skip-only, laundered by a bare
-# except, a source anchor that no longer matches, a scan target that no longer
-# exists. suite-health is the CI-binding form (a one-way ratchet against
-# tests/audit_baseline.json).
+test-skill-runtime: ## Verify the resident skill provider with local Node fixtures
+	$(RUST_TEST) -p tofu-core-rs --lib engine::serve::automation::skill_source -- --include-ignored
+	$(RUST_TEST) -p tofu-engine-e2e --test engine_resident_serve automation_skills:: -- --include-ignored
 
-.PHONY: audit-tests suite-health
-audit-tests: ## Census the test suite's own health (human-readable report)
-	$(PYTHON) scripts/audit_tests.py
+test-all: test-full contracts-check package-map-check docs-paths-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 
-suite-health: ## Gate: test-suite health must not regress (one-way ratchet)
-	$(PYTEST) $(PYTEST_BASE) tests/meta/test_suite_health_ratchet.py --timeout=600 --tb=short -q
+test-coverage: ## Run the recorded line/function coverage floors for contract and execution owners
+	@command -v cargo-llvm-cov >/dev/null 2>&1 || { \
+		echo "cargo-llvm-cov is required: cargo install cargo-llvm-cov --locked" >&2; \
+		exit 1; \
+	}
+	$(CARGO) llvm-cov --locked --offline -p tofu-front-host --tests --summary-only \
+		--fail-under-lines 58 --fail-under-functions 57
+	$(CARGO) llvm-cov --locked --offline -p tofu-contracts --tests --summary-only \
+		--fail-under-lines 79 --fail-under-functions 72
+	$(CARGO) llvm-cov --locked --offline -p tofu-compaction --tests --summary-only \
+		--fail-under-lines 84 --fail-under-functions 81
+	$(CARGO) llvm-cov --locked --offline -p tofu-business-domains --tests --summary-only \
+		--fail-under-lines 79 --fail-under-functions 75
+	$(CARGO) llvm-cov --locked --offline -p tofu-turn-lifecycle --tests --summary-only \
+		--fail-under-lines 87 --fail-under-functions 84
+	$(CARGO) llvm-cov --locked --offline -p tofu-channels-router --tests --summary-only \
+		--fail-under-lines 78 --fail-under-functions 68
+	$(CARGO) llvm-cov --locked --offline -p tofu-runtime-ops --tests --summary-only \
+		--fail-under-lines 86 --fail-under-functions 74
+	$(CARGO) llvm-cov --locked --offline -p tofu-core-utils --tests --summary-only \
+		--fail-under-lines 78 --fail-under-functions 71
+	$(CARGO) llvm-cov --locked --offline -p tofu-orchestration --tests --summary-only \
+		--fail-under-lines 76 --fail-under-functions 76
+	$(CARGO) llvm-cov --locked --offline -p tofu-xtask --tests --summary-only \
+		--fail-under-lines 80 --fail-under-functions 67
+	$(CARGO) llvm-cov --locked --offline -p tofu-runtime --tests --summary-only \
+		--fail-under-lines 86 --fail-under-functions 78
+	$(CARGO) llvm-cov --locked --offline -p tofu-core-rs --lib --summary-only \
+		--fail-under-lines 49 --fail-under-functions 43
+	$(CARGO) llvm-cov --locked --offline -p tofu-server --lib --summary-only \
+		--fail-under-lines 60 --fail-under-functions 48
 
-# ── Tests ──────────────────────────────────────────────────────
-# The development loop shares the landing engine. Test scope is explicit work,
-# not a worker/quality tuning parameter; release and coverage recipes stay below.
-VERIFY = $(PYTHON) scripts/verify.py
-VERIFY_SCOPE = $(if $(strip $(TESTS)),$(TESTS),--changed)
+test-source-bound: ## Build and verify the native engine and SQL binaries from a clean Git snapshot
+	@$(XTASK_RUN) native-proof engine-wire
+	@$(XTASK_RUN) native-proof sql-wire
 
-test: ## Default development verification (current changes, or TESTS="test files/directories")
-	$(VERIFY) run $(VERIFY_SCOPE)
+build-frontend-tools:
+	@true
 
-test-plan: ## Explain the default verification scope without running tests
-	$(VERIFY) plan $(VERIFY_SCOPE)
+test-frontend: build-frontend-tools ## Build and test the browser against the Rust contracts
+	npm run check:frontend:all
 
-test-deps: ## Install missing pyproject `test` extra requirements into the project interpreter's environment
-	$(PYTHON) -m lib.project_mod.suite_dependencies install
+test-sdk: ## Build and test the public TypeScript SDK
+	npm --prefix clients/typescript run build
+	npm --prefix clients/typescript test
 
-#
-# JOBS controls test parallelism (pytest-xdist). ``auto`` is NOT raw host CPU
-# count: tests/conftest.py derives a 1..4 default from the same affinity/cgroup
-# CPU and live-memory probe used by the personal runtime (one CPU and 1 GiB of
-# memory headroom per worker). Each worker imports the full server stack
-# (measured ~170-205 MB RSS) and can spawn Node/browser children. Every test
-# process runs at nice 19 in the idle I/O class, yielding to a live Tofu
-# server; the four-worker bound stays because priority cannot order requests
-# to a shared network volume (docs/TESTING_STRATEGY.md, "Parallel execution
-# policy"). Dedicated hosts may choose an explicit JOBS=N; JOBS=0 runs serially.
-# ``--dist worksteal`` is owned once by pyproject.toml.
-JOBS ?= auto
-PYTEST_PARALLEL = $(if $(filter 0,$(JOBS)),,-n $(JOBS))
+contracts: ## Generate all Rust/TS/Kotlin/Swift/C/JSON contract artifacts and golden fixtures
+	$(XTASK_RUN) contracts
 
-# Optional coverage collection for the CI coverage lanes. Empty locally so
-# `make test-unit`/`make test-api-core` stay coverage-free; the coverage CI
-# jobs pass COV/COV_APPEND and upload the resulting .coverage data file.
-COV ?=
-COV_APPEND ?=
+contracts-check: ## Check all generated contract artifacts and golden fixtures
+	$(XTASK_RUN) contracts --check
 
-# Every xdist worker imports NumPy through the app/plugin graph. On a 64-core
-# host, leaving BLAS defaults untouched creates ~64 native threads PER worker;
-# bounded process parallelism alone does not prevent that nested explosion.
-# Tests are latency-insensitive and predominantly non-numeric, so one native
-# numeric worker is the safe default. Dedicated benchmark hosts can override
-# with TEST_NUMERIC_THREADS=N.
-TEST_NUMERIC_THREADS ?= 1
-PYTEST = OPENBLAS_NUM_THREADS=$(TEST_NUMERIC_THREADS) \
-	OMP_NUM_THREADS=$(TEST_NUMERIC_THREADS) \
-	MKL_NUM_THREADS=$(TEST_NUMERIC_THREADS) \
-	NUMEXPR_NUM_THREADS=$(TEST_NUMERIC_THREADS) python -m pytest
+package-map: ## Generate docs/PACKAGE_MAP.md from first-party Cargo manifests
+	$(XTASK_RUN) package-map
 
-# Plugin registration belongs to pyproject.toml. Its addopts block conflicting
-# entry-point names and load timeout/xdist/anyio explicitly. Repeating
-# `-p no:timeout` on the later command line unloads pytest_timeout again and
-# silently disables the per-test hang guard after its options were registered.
-PYTEST_BASE = -p no:napari
+package-map-check: ## Check docs/PACKAGE_MAP.md freshness and crate owner guides
+	$(XTASK_RUN) package-map --check
 
-# The pre-Vite jsdom harnesses load individual files from the deleted
-# ``static/js`` graph and therefore cannot describe the shipped application.
-# Keep Python/backend collection independent of those historical files; the
-# frontend lane below runs the ESM source, artifact and serving contracts after
-# producing the exact graph users receive.
-FRONTEND_UNIT_IGNORES = \
-	--ignore=tests/application_shell_fragments/test_application_shell_fragments.py \
-	--ignore-glob=tests/frontend/test_frontend_*.py \
-	--ignore=tests/static_serving/test_bundle_corruption_guard.py \
-	--ignore=tests/static_serving/test_bundle_concurrency.py \
-	--ignore=tests/static_serving/test_bundle_manifest_parity.py \
-	--ignore=tests/static_serving/test_bundle_manifest_freshness.py \
-	--ignore=tests/static_serving/test_bundle_nonblocking_serve.py \
-	--ignore=tests/static_serving/test_bundle_source_syntax_ratchet.py \
-	--ignore=tests/i18n/test_i18n_pack_emission.py \
-	--ignore=tests/i18n/test_i18n_packs.py \
-	--ignore=tests/static_serving/test_stale_bundle_self_heal.py \
-	--ignore=tests/static_serving/test_stale_i18n_pack_self_heal.py \
-	--ignore=tests/static_serving/test_static_route_offload.py \
-	--ignore=tests/static_serving/test_static_serving_registration.py \
-	--ignore=tests/conversation_sync/test_snapshot_document_refs_frontend.py \
-	--ignore=tests/orchestration/test_orchestration_endpoint_parity.py \
-	--ignore=tests/orchestration/test_orchestration_wire_contracts.py \
-	--ignore=tests/agent_core/test_agent_mode_selector.py \
-	--ignore=tests/meta/test_vite_migration_residuals.py
+package-map-baseline: ## Accept the current crates without an owner guide
+	$(XTASK_RUN) package-map --write-guides-baseline
 
-# Project Brain content translation was retired with its source owner. Keep
-# this explicit list on current owners; projection_rev_adoption covers v3 authority.
-FRONTEND_ESM_TESTS = \
-	tests/application_shell_fragments/test_application_shell_fragments.py \
-	tests/static_serving/test_bundle_corruption_guard.py \
-	tests/static_serving/test_bundle_concurrency.py \
-	tests/static_serving/test_bundle_manifest_parity.py \
-	tests/static_serving/test_bundle_manifest_freshness.py \
-	tests/static_serving/test_bundle_nonblocking_serve.py \
-	tests/static_serving/test_bundle_source_syntax_ratchet.py \
-	tests/frontend/test_frontend_api_transport_vite.py \
-	tests/frontend/test_frontend_attempt_stream_vite.py \
-	tests/frontend/test_frontend_authoritative_composer.py \
-	tests/frontend/test_frontend_auto_translate_default.py \
-	tests/frontend/test_frontend_browser_storage_vite.py \
-	tests/frontend/test_frontend_budget.py \
-	tests/frontend/test_frontend_conversation_surface_vite.py \
-	tests/frontend/test_frontend_memory_vite.py \
-	tests/frontend/test_frontend_paper_arxiv_fetch_vite.py \
-	tests/frontend/test_frontend_paper_arxiv_search_vite.py \
-	tests/frontend/test_frontend_paper_lifecycle_vite.py \
-	tests/frontend/test_frontend_paper_media_ux.py \
-	tests/frontend/test_frontend_paper_podcast_runtime_vite.py \
-	tests/frontend/test_frontend_paper_push_transport_vite.py \
-	tests/frontend/test_frontend_paper_qa_task_vite.py \
-	tests/frontend/test_frontend_paper_recommend_vite.py \
-	tests/frontend/test_frontend_paper_report_runtime_vite.py \
-	tests/frontend/test_frontend_paper_video_runtime_vite.py \
-	tests/turn_lifecycle/test_turn_projection_rev_adoption.py \
-	tests/frontend/test_frontend_project_mode_decoupling.py \
-	tests/frontend/test_frontend_timeline_narration_translation.py \
-	tests/frontend/test_frontend_todo_explanation.py \
-	tests/frontend/test_frontend_translate_guard.py \
-	tests/frontend/test_frontend_vite_asset_base.py \
-	tests/frontend/test_frontend_vite_domains.py \
-	tests/frontend/test_frontend_vite_manifest_portability.py \
-	tests/agent_core/test_agent_mode_selector.py \
-	tests/meta/test_vite_migration_residuals.py \
-	tests/i18n/test_i18n_pack_emission.py \
-	tests/i18n/test_i18n_packs.py \
-	tests/installer/test_install_npm_bounded.py \
-	tests/orchestration/test_orchestration_endpoint_parity.py \
-	tests/orchestration/test_orchestration_wire_contracts.py \
-	tests/static_serving/test_stale_bundle_self_heal.py \
-	tests/static_serving/test_stale_i18n_pack_self_heal.py \
-	tests/static_serving/test_static_route_offload.py \
-	tests/static_serving/test_static_serving_registration.py \
-	tests/conversation_sync/test_snapshot_document_refs_frontend.py
+docs-paths: ## Report stale repository paths in tracked Markdown
+	$(XTASK_RUN) docs-paths
 
-test-bundles: ## Run release-tier bundle tests (bundles/*/tests; internal checkouts only)
-	$(PYTEST) bundles/ --timeout=300 --tb=short -q
+docs-paths-baseline: ## Tighten docs/stale_paths_baseline.json to the current stale counts
+	$(XTASK_RUN) docs-paths --write-baseline
 
-ifeq ($(JOBS),0)
-test-unit: ## Run unit tests (parallel; override JOBS=N, JOBS=0 for serial)
-	$(PYTEST) $(PYTEST_BASE) $(FRONTEND_UNIT_IGNORES) -m unit --timeout=300 --tb=short -q
-else
-test-unit: ## Run unit tests (parallel; override JOBS=N, JOBS=0 for serial)
-	$(PYTEST) $(PYTEST_BASE) $(FRONTEND_UNIT_IGNORES) -m "unit and not serial" $(PYTEST_PARALLEL) --timeout=300 --tb=short -q $(COV)
-	$(PYTEST) $(PYTEST_BASE) $(FRONTEND_UNIT_IGNORES) -m "unit and serial" --timeout=600 --tb=short -q $(COV_APPEND)
-endif
+docs-paths-check: ## Check the docs path baseline and catalog references
+	$(XTASK_RUN) docs-paths --check
 
-test-collect: ## Collect the CI-visible unit surface without running it (fast collection-health gate)
-	$(PYTEST) $(PYTEST_BASE) $(FRONTEND_UNIT_IGNORES) --collect-only -q -p no:cacheprovider > /dev/null
+architecture-check: ## Verify the normal dependency graph and storage-engine boundary
+	$(XTASK_RUN) architecture
 
-test-api: frontend-build test-api-core ## Build the shipped graph, then run API integration tests
+guardrails-check: ## Enforce production lock-poison/unwrap ratchets, resource policy coverage, and zero-Python gate
+	node scripts/check_chassis_guardrails.mjs
+	node --test scripts/check_chassis_guardrails.test.mjs
 
-coverage-gate: ## Gate: combined unit+api coverage must meet the ratchet floor
-	$(PYTHON) scripts/check_coverage.py
+guardrails-baseline: ## Tighten docs/chassis_guardrails_baseline.json to current production panic counts
+	node scripts/check_chassis_guardrails.mjs --write-baseline
 
-test-api-core: ## Run API integration tests against the available shipped graph
-	$(PYTEST) $(PYTEST_BASE) -m "api and not serial" $(PYTEST_PARALLEL) --timeout=300 --tb=short -q $(COV)
-	# Same two-phase split as test-unit: engine-lifecycle suites marked serial
-	# run in a dedicated no-xdist phase so a parallel lane cannot starve them.
-	$(PYTEST) $(PYTEST_BASE) -m "api and serial" --timeout=600 --tb=short -q $(COV_APPEND)
+bench: ## Run the pure-Rust reproducible benchmark suite (release profile)
+	$(XTASK_RUN) bench --release
 
-test-chaos: ## Fault-injection smoke: real Turns and real nodes through isolated two-process instances (docs/DEFENSIVE_PATTERNS.md)
-	$(PYTEST) $(PYTEST_BASE) tests/chaos $(PYTEST_PARALLEL) $(if $(filter 0,$(JOBS)),,--dist loadfile) --tb=short -q
+retired-tests-check: ## Verify the deleted-Python-test coverage ledger against Git history
+	$(XTASK_RUN) retired-tests --git
 
-test-slow: ## Run expensive deterministic tests with bounded parallelism
-	$(PYTEST) $(PYTEST_BASE) -m slow $(PYTEST_PARALLEL) --timeout=600 --tb=short -q
+lint: fmt ## Formatting gate across the entire workspace
 
-test-visual: ## Run Playwright visual E2E tests (needs chromium)
-	$(PYTEST) $(PYTEST_BASE) -m visual --tb=short -q
+fmt: ## Check Rust formatting across all workspace crates
+	$(CARGO) fmt --all -- --check
 
-test-e2e: ## Run hermetic E2E journeys — real app + real browser + stub LLM (P0-3 主干道巡检)
-	$(PYTEST) $(PYTEST_BASE) tests/e2e/test_e2e_smoke.py tests/e2e/test_e2e_journeys.py tests/e2e/test_e2e_pending_narration.py tests/e2e/test_e2e_reload_selection.py tests/e2e/test_e2e_reasoning_receipts.py -m visual -ra --tb=short -q
+clippy: ## Run clippy across the entire unified workspace
+	$(CARGO) clippy --workspace --all-targets --locked --offline
 
-test-frontend: frontend-build ## Run Vite ESM source, artifact and serving contracts
-	@if [ ! -d node_modules/jsdom ]; then echo '⚠️  Run `npm install` first (installs jsdom + typescript dev-deps)'; exit 1; fi
-	npm run check:runtime
-	npm run check:styles
-	npm run check:i18n
-	npm run check:actions
-	TOFU_REQUIRE_FRONTEND=1 $(PYTEST) $(PYTEST_BASE) $(FRONTEND_ESM_TESTS) $(PYTEST_PARALLEL) --timeout=300 -ra --tb=short -q
+healthcheck: ## Run the Rust healthcheck
+	$(TOFU) healthcheck
 
-test-all: test-unit test-api test-frontend test-e2e ## Run all current backend, ESM frontend and browser gates
+stop: ## Stop the running Tofu server through the Rust manager
+	$(TOFU) ctl stop
 
-test-full: test-all ## Run the complete existing release gate without evidence reuse
+ci: fmt check-rust-locks package-map-check docs-paths-check architecture-check guardrails-check contracts-check test-full ## Run formatting, lock/map/doc/contract/guardrail gates and full workspace tests
 
-test-coverage: ## Run unit + api tests with coverage report
-	$(PYTEST) $(PYTEST_BASE) -m "unit or api" --cov=lib --cov=routes --cov-report=term-missing --tb=short -q
-
-smoke: ## Run smoke tests only (import validation, cross-platform, syntax)
-	$(PYTEST) $(PYTEST_BASE) tests/smoke/test_smoke.py -m unit --tb=short -v
-
-test-affected: test ## Alias of the default incremental verification entrypoint
-
-# ── Diagnostics ────────────────────────────────────────────────
-
-TOFU_CLI ?= $(shell if [ -x ./target/release/tofu ]; then echo ./target/release/tofu; elif [ -x ./target/debug/tofu ]; then echo ./target/debug/tofu; elif command -v tofu >/dev/null 2>&1; then command -v tofu; fi)
-
-healthcheck: ## Run project health diagnostics
-	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) healthcheck; else python healthcheck.py; fi
-
-# ── CI Pipeline ────────────────────────────────────────────────
-
-ci: lint architecture-check contracts-check monorepo-check typing-check rust-gate test-unit test-api suite-health healthcheck ## Full CI pipeline
-	@echo ""
-	@echo "  ✅ CI pipeline passed"
-	@echo ""
-
-# ── Desktop Build ──────────────────────────────────────────────
-
-.PHONY: desktop desktop-icons
-
-desktop-icons: ## Generate platform icons (.ico/.icns) from logo.png
-	python scripts/gen_desktop_icons.py
-
-desktop: desktop-icons ## Build desktop installer (PyInstaller)
-	pip install -r desktop/requirements-desktop.txt
-	pyinstaller tofu.spec
-	@echo ""
-	@echo "  ✅ Desktop build complete → dist/Tofu/"
-	@echo ""
-
-# ── Server lifecycle ───────────────────────────────────────────
-
-.PHONY: start stop restart status logs doctor
-
-start: ## Start Tofu through the project-local manager
-	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl start --ensure; else python serverctl.py start; fi
-
-stop: ## Stop Tofu and keep it stopped
-	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl stop --ensure --require-approval; else python serverctl.py stop; fi
-
-restart: ## Restart Tofu through the project-local manager
-	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl restart --ensure --require-approval; else python serverctl.py restart; fi
-
-status: ## Show manager + server ownership and health state
-	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl status; else python serverctl.py status; fi
-
-logs: ## Follow the managed server console
-	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) ctl logs -f; else python serverctl.py logs -f; fi
-
-doctor: ## Diagnose locks, ports, manager and legacy lifecycle owners
-	@if [ -n "$(TOFU_CLI)" ]; then $(TOFU_CLI) doctor; else python serverctl.py doctor; fi
+smoke: ## Rust smoke tests
+	$(CARGO) test --workspace --locked --offline -- smoke

@@ -15,6 +15,9 @@ export const STEP_MS = 1000 / 60;
 /** Liveness bound: after a stalled or throttled frame the simulation never
  * replays more elapsed time than this in one burst. */
 export const MAX_FRAME_MS = 250;
+/** Animation beat for looping pose cells (typing, thinking dots, the
+ * hourglass): the shared office-game cadence, 8 beats a second. */
+export const BEAT_MS = 125;
 
 export interface GameLoopPorts {
   step(dtMs:number):void;
@@ -41,7 +44,7 @@ export function createGameLoop(ports:GameLoopPorts) {
     if(wake<=0){request();return;}
     // Sleeping worlds resume from a fresh clock: no motion was pending.
     last=undefined;
-    if(Number.isFinite(wake)){metrics.timers++;timer=timers.set(()=>{timer=0;request();},wake);}
+    if(Number.isFinite(wake)){metrics.timers++;timer=timers.set(()=>{timer=0;request();},Math.max(1,Math.ceil(wake)));}
     else metrics.sleeps++;
   }
   function tick(now:number){

@@ -6,6 +6,7 @@ import '../../styles/application/24-paper-preview-controls.css';
 import '../../styles/application/24-paper-preview-responsive.css';
 
 import type { Translator } from '../../i18n';
+import { createSvgIcon } from './lit-render';
 import type { PdfReader, ReaderState } from './pdf-reader';
 
 export const readerIcons = {
@@ -18,11 +19,19 @@ export const readerIcons = {
 export function readerIcon(name: keyof typeof readerIcons): string {
   return `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${readerIcons[name]}"/></svg>`;
 }
+export function readerIconNode(name: keyof typeof readerIcons, doc: Document = document): SVGSVGElement {
+  return createSvgIcon(doc, {
+    width: 16,
+    height: 16,
+    strokeWidth: '1.8',
+    paths: [readerIcons[name]],
+  });
+}
 export function readerButton(label: string, text: string, action: () => void,
   signal: AbortSignal, glyph?: keyof typeof readerIcons): HTMLButtonElement {
   const button = document.createElement('button'); button.type = 'button'; button.className = 'paper-preview-button';
   button.title = label; button.setAttribute('aria-label', label);
-  if (glyph) button.innerHTML = readerIcon(glyph); else button.textContent = text;
+  if (glyph) button.replaceChildren(readerIconNode(glyph, button.ownerDocument)); else button.textContent = text;
   button.onclick = () => { if (!signal.aborted) action(); };
   return button;
 }

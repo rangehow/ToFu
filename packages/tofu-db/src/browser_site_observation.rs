@@ -94,7 +94,7 @@ fn lru_range(transaction: &AuthorityTransaction) -> io::Result<(EntityKey, Entit
 
 fn lru_value(identity: &Identity, digest: &[u8; 32], expires_at_ms: u64) -> io::Result<Vec<u8>> {
     serde_json::to_vec(&json!({
-        "digest": hex_digest(digest),
+        "digest": hex::encode(digest),
         "expires_at_ms": expires_at_ms,
         "origin": identity.origin,
         "route_family": identity.route_family,
@@ -103,16 +103,24 @@ fn lru_value(identity: &Identity, digest: &[u8; 32], expires_at_ms: u64) -> io::
     .map_err(|_| invalid_input("browser site observation LRU value cannot be encoded"))
 }
 
+#[test]
+fn observation_digest_requires_exactly_32_bytes_of_hex() {
+    assert_eq!(decode_hex_digest(&"aF".repeat(32)).unwrap(), [0xaf; 32]);
+    for bad in [
+        "中".to_owned() + &"0".repeat(61),
+        "+1".repeat(32),
+        "aa".repeat(31),
+    ] {
+        assert_eq!(
+            decode_hex_digest(&bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
 fn decode_hex_digest(value: &str) -> io::Result<[u8; 32]> {
-    if value.len() != 64 {
-        return Err(invalid_data("browser site observation digest is malformed"));
-    }
-    let mut digest = [0_u8; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|_| invalid_data("browser site observation digest is malformed"))?;
-    }
-    Ok(digest)
+    hex::FromHex::from_hex(value)
+        .map_err(|_| invalid_data("browser site observation digest is malformed"))
 }
 
 fn decode_document(bytes: &[u8], expected: Option<&Identity>) -> io::Result<Map<String, Value>> {
@@ -150,7 +158,7 @@ fn materialize(
         transaction,
         &key,
         LOGICAL_NAMESPACE,
-        &hex_digest(&digest),
+        &hex::encode(digest),
     )?
     else {
         return Ok(None);
@@ -168,15 +176,6 @@ fn materialize(
     let bytes = serde_json::to_vec(value)
         .map_err(|_| invalid_data("browser site observation cannot be encoded"))?;
     Ok(Some((version, decode_document(&bytes, Some(identity))?)))
-}
-
-fn hex_digest(digest: &[u8; 32]) -> String {
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    encoded
 }
 
 fn public_document(document: &Map<String, Value>) -> io::Result<Value> {
@@ -281,7 +280,7 @@ fn validated_success(request: &RecordRequest) -> io::Result<Map<String, Value>> 
     if hint_matched && !hint_used {
         return Err(invalid_input("capture hint matched without use"));
     }
-    Ok(json!({
+    let Value::Object(map) = json!({
         "schema_version": 1,
         "strategy": strategy,
         "api_hints": hints,
@@ -291,10 +290,12 @@ fn validated_success(request: &RecordRequest) -> io::Result<Map<String, Value>> 
         "payload_bytes": raw.len(),
         "capture_hint_used": hint_used,
         "capture_hint_matched": hint_matched
-    })
-    .as_object()
-    .unwrap()
-    .clone())
+    }) else {
+        return Err(invalid_data(
+            "browser observation payload must be a JSON object",
+        ));
+    };
+    Ok(map)
 }
 
 fn validate_hint(hint: &Value) -> io::Result<()> {
@@ -500,7 +501,7 @@ fn delete_indexed_document(
         transaction,
         document_key,
         LOGICAL_NAMESPACE,
-        &hex_digest(&digest),
+        &hex::encode(digest),
         None,
     )?;
     if deleted != br#"{"deleted":true}"# {
@@ -551,7 +552,7 @@ fn prune_lru(
                 .get(..8)
                 .ok_or_else(|| invalid_data("browser observation LRU key is malformed"))?
                 .try_into()
-                .unwrap(),
+                .map_err(|_| invalid_data("browser observation LRU key is malformed"))?,
         );
         let entry = (
             key,
@@ -611,19 +612,25 @@ pub(crate) fn record(
     let previous = current.as_ref().map(|(_, document)| document);
     let mut next = if request.outcome == "success" {
         let success = validated_success(request)?;
-        let same_strategy =
-            previous.is_some_and(|previous| previous.get("strategy") == success.get("strategy"));
-        let confidence = if same_strategy {
-            number(previous.unwrap(), "confidence_milli")?
-                .saturating_add(100)
-                .min(1_000)
-        } else if previous.is_none() {
-            500
-        } else {
-            400
+        let confidence = match previous {
+            Some(prev) if prev.get("strategy") == success.get("strategy") => {
+                number(prev, "confidence_milli")?
+                    .saturating_add(100)
+                    .min(1_000)
+            }
+            None => 500,
+            Some(_) => 400,
         };
         let previous_number = |field| previous.map_or(Ok(0), |document| number(document, field));
-        json!({
+        let hint_used = success
+            .get("capture_hint_used")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid_input("capture_hint_used must be a boolean"))?;
+        let hint_matched = success
+            .get("capture_hint_matched")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid_input("capture_hint_matched must be a boolean"))?;
+        match json!({
             "schema_version": 1,
             "origin": request.identity.origin,
             "route_family": request.identity.route_family,
@@ -636,8 +643,8 @@ pub(crate) fn record(
             "confidence_milli": confidence,
             "visit_count": previous_number("visit_count")?.saturating_add(1),
             "successful_visits": previous_number("successful_visits")?.saturating_add(1),
-            "hinted_visits": previous_number("hinted_visits")?.saturating_add(u64::from(success["capture_hint_used"].as_bool().unwrap())),
-            "hint_match_visits": previous_number("hint_match_visits")?.saturating_add(u64::from(success["capture_hint_matched"].as_bool().unwrap())),
+            "hinted_visits": previous_number("hinted_visits")?.saturating_add(u64::from(hint_used)),
+            "hint_match_visits": previous_number("hint_match_visits")?.saturating_add(u64::from(hint_matched)),
             "consecutive_failures": 0,
             "last_outcome": "success",
             "last_elapsed_ms": success["last_elapsed_ms"],
@@ -645,9 +652,18 @@ pub(crate) fn record(
             "last_observed_at_ms": request.observed_at_ms,
             "expires_at_ms": request.observed_at_ms.checked_add(RETENTION_MS).ok_or_else(|| invalid_input("browser observation expiry overflows"))?,
             "payload_bytes": success["payload_bytes"]
-        }).as_object().unwrap().clone()
+        }) {
+            Value::Object(map) => map,
+            _ => {
+                return Err(invalid_data(
+                    "browser observation update must be a JSON object",
+                ))
+            }
+        }
     } else {
-        let previous = previous.unwrap();
+        let previous = previous.ok_or_else(|| {
+            invalid_data("browser observation non-success outcome requires prior observation")
+        })?;
         let structural = matches!(request.outcome.as_str(), "structure_mismatch" | "not_found");
         let not_observed = request.outcome == "not_observed";
         let failures = number(previous, "consecutive_failures")?
@@ -701,7 +717,7 @@ pub(crate) fn record(
         .map(|document| number(document, "last_observed_at_ms"))
         .transpose()?;
     let key = document_key(transaction, &digest)?;
-    let logical_key = hex_digest(&digest);
+    let logical_key = hex::encode(digest);
     let value_json = serde_json::to_vec(&Value::Object(next.clone()))
         .map_err(|_| invalid_input("browser observation cannot be encoded"))?;
     if value_json.len() > MAX_BROWSER_SITE_OBSERVATION_STORED_BYTES {

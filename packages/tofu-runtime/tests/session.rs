@@ -211,7 +211,15 @@ fn identity_is_explicit_duplicates_are_fenced_and_terminal_ids_can_reenter() {
         Err(SessionError::DuplicateIdentity)
     ));
     first.settle(Phase::Completed, "").unwrap();
-    assert!(registry.start("id", "task", 8, "", None).is_ok());
+    let reentered = registry.start("id", "task", 8, "", None).unwrap();
+    let snap = reentered.snapshot().unwrap();
+    assert_eq!(snap.phase, Phase::Created);
+    assert_eq!(snap.kind, "task");
+    assert!(!snap.cancel_requested);
+    assert!(snap.held_resources.is_empty());
+    let receipt = reentered.settle(Phase::Completed, "").unwrap();
+    assert_eq!(receipt.execution_id, "id");
+    assert_eq!(receipt.outcome, Phase::Completed);
 }
 
 #[test]
@@ -380,7 +388,7 @@ fn terminal_receipts_match_actual_frozen_python_oracle() {
     }
     assert_eq!(
         rows.join("\n") + "\n",
-        include_str!("fixtures/python_execution_receipts.tsv")
+        include_str!("fixtures/execution_receipts.tsv")
     );
 }
 

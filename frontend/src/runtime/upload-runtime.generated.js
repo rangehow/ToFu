@@ -3,6 +3,7 @@
 import { featureRegistry as runtimeScope } from '../feature-registry';
 import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
+import { showAttachmentPreview, closeAttachmentPreview } from '../attachment-preview-lifecycle';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('upload runtime dependency is unavailable: Api');
@@ -32,10 +33,6 @@ const _applyProjectData = runtimeScope._applyProjectData;
 if (typeof _applyProjectData !== 'function') throw new Error('upload runtime dependency is unavailable: _applyProjectData');
 const onProjectAttached = runtimeScope.onProjectAttached;
 if (typeof onProjectAttached !== 'function') throw new Error('upload runtime dependency is unavailable: onProjectAttached');
-const openImagePreview = runtimeScope.openImagePreview;
-if (typeof openImagePreview !== 'function') throw new Error('upload runtime dependency is unavailable: openImagePreview');
-const openTextPreview = runtimeScope.openTextPreview;
-if (typeof openTextPreview !== 'function') throw new Error('upload runtime dependency is unavailable: openTextPreview');
 /* ===== migrated source: upload.js ===== */
 /* ═══════════════════════════════════════════
    upload.js — File Upload, Preview & VLM
@@ -224,9 +221,33 @@ async function uploadImageToServer(imgObj) {
     debugLog("Image upload failed: " + e.message, "warn");
   }
 }
+
+async function _ensureOwnedImageAttachment(image, signal) {
+  if (!image.attachmentId) {
+    const extension = {
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+    }[image.mediaType];
+    if (!extension || !image.base64) throw new Error('Image attachment bytes are unavailable');
+    const bytes = Uint8Array.from(atob(image.base64), (character) => character.charCodeAt(0));
+    const form = new FormData();
+    form.append('file', new Blob([bytes], { type: image.mediaType }), `image.${extension}`);
+    const response = await Api.media.upload(form, { signal });
+    if (response?.attachment?.kind !== 'image' || !response.attachment.attachmentId) {
+      throw new Error('Image attachment upload failed');
+    }
+    image.attachmentId = response.attachment.attachmentId;
+  }
+  return { kind: 'image', attachmentId: image.attachmentId };
+}
+
+function _composerImageStillPending(image) {
+  return pendingImages.some((pending) =>
+    (image.attachmentId && pending?.attachmentId === image.attachmentId)
+    || (image.base64 && pending?.mediaType === image.mediaType && pending.base64 === image.base64));
+}
 /**
  * Client-side image pre-shrink. Downscales only when the image exceeds the
- * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in routes/upload.py, delivered via
+ * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in packages/tofu-front-rs/host/src/routes, delivered via
  * /api/server-config as runtimeScope._uploadShrinkPolicy). An image already
  * within the cap is sent as its exact source bytes: a canvas re-encode at the
  * same dimensions would add a lossy generation (and PNG screenshots would be
@@ -241,7 +262,7 @@ async function uploadImageToServer(imgObj) {
  */
 function compressImage(file, userMaxWidth) {
   // ── Resolve policy from server, with safe fallbacks that match the backend
-  //    defaults in routes/upload.py. If the /api/server-config request hasn't
+  //    defaults in packages/tofu-front-rs/host/src/routes. If the /api/server-config request hasn't
   //    returned yet, these fallbacks keep us consistent instead of guessing. ──
   const policy = (typeof window !== 'undefined' && runtimeScope._uploadShrinkPolicy) || {};
   const SRV_MAX_PX    = policy.max_long_side_px  || 2048;   // MAX_UPLOAD_LONG_SIDE_PX
@@ -596,7 +617,12 @@ async function _processPendingImage(f, imgObj) {
     }
     imgObj.preview = d.preview;   // canonical data URL (survives reload)
     renderImagePreviews();
-    await uploadImageToServer(imgObj);   // sets imgObj.url on success
+    const attachment = await _ensureOwnedImageAttachment(imgObj);
+    if (!_composerImageStillPending(imgObj)) {
+      void Api.media.remove(attachment.attachmentId).catch((error) => {
+        debugLog('Image attachment cleanup failed: ' + error.message, 'warn');
+      });
+    }
   } catch (e) {
     debugLog('Image processing failed: ' + e.message, 'warn');
   } finally {
@@ -629,7 +655,10 @@ async function _waitForImageProcessing() {
       try { URL.revokeObjectURL(image._objectUrl); } catch (e) { /* ignore */ }
     }
   }
-  pendingImages = ready;
+  /* `pendingImages` is shared live composer state. The lazy runtime binds it
+   * as a const alias of the resident array, so filtering must mutate that
+   * array in place rather than rebinding the name. */
+  pendingImages.splice(0, pendingImages.length, ...ready);
   if (pendingImages.length < before) {
     const message = t('upload.imageSkipped');
     if (typeof showToast === 'function') showToast(message, 'warning');
@@ -744,6 +773,11 @@ async function handleArchiveUpload(f) {
   if (!chip._removed) {
     // Primary root if none yet, else an extra root; existing roots are kept.
     try {
+      if (typeof runtimeScope._addDropDirAsRoot !== 'function'
+          && typeof window !== 'undefined'
+          && typeof window.TofuModules?.prepareFeature === 'function') {
+        await window.TofuModules.prepareFeature('openProjectModal');
+      }
       if (typeof runtimeScope._addDropDirAsRoot === 'function') await runtimeScope._addDropDirAsRoot(data.path);
       debugLog(t('archive.stored', { name: chip.name }), 'success');
     } catch (e) {
@@ -907,8 +941,9 @@ async function _waitForPendingVideos() {
     await new Promise(r => setTimeout(r, 100));
   }
   const before = pendingVideos.length;
-  pendingVideos = pendingVideos.filter(v =>
+  const readyVideos = pendingVideos.filter(v =>
     v && v.attachmentId && v._status !== 'failed');
+  pendingVideos.splice(0, pendingVideos.length, ...readyVideos);
   if (pendingVideos.length < before) {
     const msg = t('upload.videoSkipped');
     if (typeof showToast === 'function') showToast(msg, 'warning');
@@ -925,9 +960,9 @@ async function handleDocUpload(file) {
   const pEl = document.getElementById("pdfProgress"),
     pText = document.getElementById("pdfProgressText"),
     pFill = document.getElementById("pdfProgressFill");
-  pEl.style.display = "flex";
-  pText.textContent = `Parsing "${file.name}"…`;
-  pFill.style.width = "10%";
+  if (pEl) pEl.style.display = "flex";
+  if (pText) pText.textContent = `Parsing "${file.name}"…`;
+  if (pFill) pFill.style.width = "10%";
 
   // The server dispatches on the filename extension only, so ensure the
   // uploaded part carries a supported one (Android content:// names may lack
@@ -961,7 +996,7 @@ async function handleDocUpload(file) {
       void Api.media.remove(attachment.attachmentId).catch((error) => {
         debugLog('Document attachment cleanup failed: ' + error.message, 'warn');
       });
-      pEl.style.display = "none";
+      if (pEl) pEl.style.display = "none";
       return;
     }
     // Mutate in place: a send that captured the chip mid-upload holds this object.
@@ -976,14 +1011,14 @@ async function handleDocUpload(file) {
     renderImagePreviews();
     _vlmSaveState();  // Persist doc upload for refresh recovery
 
-    pFill.style.width = "100%";
+    if (pFill) pFill.style.width = "100%";
     const sizeStr = docObj.textLength >= 1024
       ? `${(docObj.textLength / 1024).toFixed(1)}KB` : `${docObj.textLength} chars`;
     const parts = [sizeStr];
     if (data.warnings?.length) parts.push(`⚠️ ${data.warnings.join("; ")}`);
-    pText.textContent = `✓ ${file.name}: ${parts.join(" · ")}`;
+    if (pText) pText.textContent = `✓ ${file.name}: ${parts.join(" · ")}`;
     debugLog(`Doc parsed: ${file.name} — ${sizeStr}, method: ${data.method}`, "success");
-    setTimeout(() => { pEl.style.display = "none"; }, 2500);
+    setTimeout(() => { if (pEl) pEl.style.display = "none"; }, 2500);
   } catch (err) {
     delete docObj._uploadAbort;
     docObj.method = "failed";
@@ -991,17 +1026,19 @@ async function handleDocUpload(file) {
     if (failIdx >= 0) pendingPdfTexts.splice(failIdx, 1);
     renderImagePreviews();
     if (docObj._removed) {
-      pEl.style.display = "none";
+      if (pEl) pEl.style.display = "none";
       return;
     }
     console.warn("[Doc] Parse failed:", err.message);
-    pText.textContent = `⚠️ Failed to parse "${file.name}": ${err.message}`;
-    pFill.style.width = "0%";
-    setTimeout(() => { pEl.style.display = "none"; }, 4000);
+    if (pText) pText.textContent = `⚠️ Failed to parse "${file.name}": ${err.message}`;
+    if (pFill) pFill.style.width = "0%";
+    setTimeout(() => { if (pEl) pEl.style.display = "none"; }, 4000);
   }
 }
 
 function renderImagePreviews() {
+  const removeLabel = escapeHtml(t('common.remove'));
+  const removeIcon = Icon('x', 11, 'display:block;vertical-align:0');
   let html = "";
   html += pendingPdfTexts
     .map((pdf, i) => {
@@ -1031,7 +1068,7 @@ function renderImagePreviews() {
         : (pdf.method === 'parsing'
             ? t('upload.processing')
             : `${pdf.pages}p · ${sizeStr}${badge}`);
-      return `<div class="img-preview pdf-text-card${pdf._archive ? ' archive-card' : ''}" data-tofu-action="previewPendingPdfText(${i})"><div class="pdf-text-card-inner"><div class="pdf-text-icon">${docIcon}</div><div class="pdf-text-info"><div class="pdf-text-name" title="${escapeHtml(pdf.name)}">${escapeHtml(pdf.name.length > 20 ? pdf.name.slice(0, 18) + "…" : pdf.name)}</div><div class="pdf-text-meta">${archiveMeta}</div>${vlmBadge}</div></div><button class="remove-img" data-tofu-action="event.stopPropagation();removePdfText(${i})">✕</button><div class="img-size">${methodLabel}</div></div>`;
+      return `<div class="img-preview pdf-text-card${pdf._archive ? ' archive-card' : ''}" data-tofu-action="previewPendingPdfText(${i})"><div class="pdf-text-card-inner"><div class="pdf-text-icon">${docIcon}</div><div class="pdf-text-info"><div class="pdf-text-name" title="${escapeHtml(pdf.name)}">${escapeHtml(pdf.name)}</div><div class="pdf-text-meta">${archiveMeta}</div>${vlmBadge}</div></div><button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removePdfText(${i})">${removeIcon}</button><div class="img-size">${methodLabel}</div></div>`;
     })
     .join("");
   html += pendingImages
@@ -1060,7 +1097,7 @@ function renderImagePreviews() {
         ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>`
         : "";
       const dragAttr = processing ? "" : ' draggable="true"';
-      return `<div class="img-preview${isPdf ? " pdf-page" : ""}${processing ? " img-processing" : ""}"${dragAttr} data-img-idx="${i}" ${tip ? `title="${tip}"` : ""}  data-tofu-action="previewPendingImage(${i})"><img src="${img.preview}" alt="preview" draggable="false">${overlay}${srcLabel ? `<div class="pdf-badge">${srcLabel}</div>` : ""}<button class="remove-img" data-tofu-action="event.stopPropagation();removeImage(${i})">✕</button><div class="img-size">${processing ? t('upload.processing') || '…' : label}</div></div>`;
+      return `<div class="img-preview${isPdf ? " pdf-page" : ""}${processing ? " img-processing" : ""}"${dragAttr} data-img-idx="${i}" ${tip ? `title="${tip}"` : ""}  data-tofu-action="previewPendingImage(${i})"><img src="${img.preview}" alt="preview" draggable="false">${overlay}${srcLabel ? `<div class="pdf-badge">${srcLabel}</div>` : ""}<button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removeImage(${i})">${removeIcon}</button><div class="img-size">${processing ? t('upload.processing') || '…' : label}</div></div>`;
     })
     .join("");
   html += pendingVideos
@@ -1083,7 +1120,7 @@ function renderImagePreviews() {
         ? ` data-tofu-action="openVideoUrl('${String(v.video_url).replace(/'/g, "\\'")}')"` : '';
       const overlay = busy
         ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>` : '';
-      return `<div class="img-preview video-chip${failed ? ' video-failed' : ''}"${click} title="${escapeHtml(v.name)}">${thumb}${overlay}<div class="pdf-badge">VIDEO</div><button class="remove-img" data-tofu-action="event.stopPropagation();removeVideo(${i})">✕</button><div class="img-size">${escapeHtml(meta)}</div></div>`;
+      return `<div class="img-preview video-chip${failed ? ' video-failed' : ''}"${click} title="${escapeHtml(v.name)}">${thumb}${overlay}<div class="pdf-badge">VIDEO</div><button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removeVideo(${i})">${removeIcon}</button><div class="img-size">${escapeHtml(meta)}</div></div>`;
     })
     .join("");
   const targetEl = document.getElementById("imagePreviews");
@@ -1094,6 +1131,11 @@ function removeImage(i) {
   const gone = pendingImages.splice(i, 1)[0];
   if (gone && gone._objectUrl) {
     try { URL.revokeObjectURL(gone._objectUrl); } catch (e) { /* ignore */ }
+  }
+  if (gone?.attachmentId && !_composerImageStillPending(gone)) {
+    void Api.media.remove(gone.attachmentId).catch((error) => {
+      debugLog('Image attachment cleanup failed: ' + error.message, 'warn');
+    });
   }
   renderImagePreviews();
   if (typeof runtimeScope._igUpdateGenButton === 'function') {
@@ -1327,6 +1369,189 @@ runtimeScope._vlmParseEntry = async function(file, entry, isAlive, onUpdate) {
     }
   }
 };
+/* ===== migrated source: upload_preview.js ===== */
+/* ════════════════════════════════════
+   upload_preview.js — attachment preview modals
+   Extracted from upload.js (2026-07). The preview/modal DOM layer:
+   previewPendingImage/PdfText, openImagePreview,
+   openTextPreview, closePreview + the truncation-bar click delegation.
+   (The per-tool-row "model view" button + its delegations were removed on
+   2026-07-28 per owner directive — the round-scoped debug panel covers it.)
+   Plain window-scope concatenation (NOT an
+   IIFE) — called at runtime from action handlers, the composer, and typed
+   ConversationSurface adapters;
+   load order is free (before main.js). Uses global escapeHtml / getActiveConv /
+   getToolRoundsFromMsg / _getToolDisplay / _renderToolGroupsHTML / Icon.
+   ════════════════════════════════════ */
+
+// ══════════════════════════════════════════════════════
+//  Preview functions
+// ══════════════════════════════════════════════════════
+function previewPendingImage(i) {
+  const img = pendingImages[i];
+  if (!img || !img.preview) return;
+  openImagePreview(img.preview);
+}
+// Preview text stays server-side after the unified attachment ingest; fetch
+// the parsed chunks on demand instead of relying on a client-side copy.
+const _PREVIEW_TEXT_CAP = 200000;
+async function previewPendingPdfText(i) {
+  const pdf = pendingPdfTexts[i];
+  if (!pdf) return;
+  const _t = (typeof t === "function") ? t : (k, d) => d;
+  // An archive chip has no extracted-text body to preview — its value is the
+  // on-disk tree. Open the project browser at the extracted folder instead.
+  if (pdf._archive) {
+    if (pdf._path) {
+      try {
+        if (typeof runtimeScope.browseDirectory !== 'function'
+            && typeof window !== 'undefined'
+            && typeof window.TofuModules?.prepareFeature === 'function') {
+          await window.TofuModules.prepareFeature('openProjectModal');
+        }
+        if (typeof runtimeScope.openProjectModal === 'function') {
+          runtimeScope.openProjectModal();
+        }
+        if (typeof runtimeScope.browseDirectory === 'function') {
+          runtimeScope.browseDirectory(pdf._path);
+        }
+      } catch (_e) { /* best-effort */ }
+    }
+    return;
+  }
+  const sizeStr =
+    pdf.textLength >= 1024
+      ? `${(pdf.textLength / 1024).toFixed(1)}KB`
+      : `${pdf.textLength} chars`;
+  const title = `📄 ${pdf.name}`;
+  const meta = `${pdf.pages} pages · ${sizeStr}`;
+  let text = pdf.text || "";
+  if (String(text).trim() || !pdf.attachmentId ||
+      !(typeof Api !== "undefined" && Api.knowledge && Api.knowledge.content)) {
+    openTextPreview(title, meta, text);
+    return;
+  }
+  openTextPreview(title, meta, _t("knowledge.contentLoading", "Loading…"));
+  try {
+    const data = await Api.knowledge.content(pdf.attachmentId, 0, 200);
+    const chunks = (data && data.chunks) || [];
+    text = chunks
+      .map((c) => {
+        const section = String((c && c.section) || "").trim();
+        const content = String((c && c.content) || "");
+        return section ? `[${section}]\n${content}` : content;
+      })
+      .filter((part) => part.trim())
+      .join("\n\n");
+    if (text.length > _PREVIEW_TEXT_CAP)
+      text = `${text.slice(0, _PREVIEW_TEXT_CAP)}\n[preview truncated]`;
+  } catch (e) {
+    console.warn("[Preview] content fetch failed:", e && e.message);
+    text = "";
+  }
+  openTextPreview(title, meta, text);
+}
+
+/* The overlay is a viewer, not a poster. Fitting the whole bitmap into the
+ * viewport made a tall page render SMALLER than the same image in the message
+ * body, so "enlarge" read as a zoom-out and there was no way back to 1:1. Two
+ * explicit modes now exist:
+ *   natural — as wide as the viewport allows, never upscaled above 1:1; a
+ *             taller-than-viewport bitmap scrolls instead of shrinking.
+ *   whole   — the entire bitmap inside the viewport, for an overview.
+ * Click/Enter toggles between them, so the clicked image is always at least
+ * as large as the inline render and 1:1 is always reachable. */
+function _previewImageViewport() {
+  return {
+    width: Math.max(120, Math.round((window.innerWidth || 1200) * 0.92)),
+    height: Math.max(120, Math.round((window.innerHeight || 900) * 0.86)),
+  };
+}
+function _previewImageResize(image, scale) {
+  image.style.width = `${Math.round((image.naturalWidth || 0) * scale)}px`;
+  image.style.height = `${Math.round((image.naturalHeight || 0) * scale)}px`;
+}
+function _previewImageNatural(image) {
+  const naturalWidth = image.naturalWidth || 0;
+  if (!naturalWidth || !(image.naturalHeight || 0)) return;
+  const viewport = _previewImageViewport();
+  _previewImageResize(image, Math.min(1, viewport.width / naturalWidth));
+  image.classList.remove("preview-image--whole");
+}
+function _previewImageWhole(image) {
+  const naturalWidth = image.naturalWidth || 0;
+  const naturalHeight = image.naturalHeight || 0;
+  if (!naturalWidth || !naturalHeight) return;
+  const viewport = _previewImageViewport();
+  _previewImageResize(image, Math.min(
+    1, viewport.width / naturalWidth, viewport.height / naturalHeight,
+  ));
+  image.classList.add("preview-image--whole");
+}
+function togglePreviewImageZoom(image) {
+  if (image.classList.contains("preview-image--whole")) _previewImageNatural(image);
+  else _previewImageWhole(image);
+}
+function openImagePreview(src) {
+  if (!src) return;
+  const body = document.getElementById("previewBody");
+  const modal = document.getElementById("previewModal");
+  if (!body || !modal) return;
+  /* Reuse the close button across opens. Rebuilding it would remove the
+   * currently focused node, and the browser's focus fixup then lands on the
+   * now-focusable preview image instead of on the close control. */
+  let close = body.querySelector(".preview-close-btn");
+  if (!close) {
+    close = document.createElement("button");
+    close.type = "button";
+    close.className = "preview-close-btn";
+    close.dataset.tofuAction = "closePreview()";
+    close.setAttribute("aria-label", typeof t === 'function' ? t('common.close') : 'Close');
+    close.textContent = "✕";
+  }
+  const image = document.createElement("img");
+  image.src = String(src);
+  image.alt = "Preview";
+  image.className = "preview-image";
+  image.tabIndex = 0;
+  image.setAttribute("role", "button");
+  image.title = typeof t === 'function' ? t('markdown.previewImage') : 'Enlarge image';
+  _previewImageNatural(image);
+  image.addEventListener("load", () => {
+    if (image.isConnected && !image.classList.contains("preview-image--whole")) {
+      _previewImageNatural(image);
+    }
+  }, { once: true });
+  image.addEventListener("click", () => togglePreviewImageZoom(image));
+  image.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    togglePreviewImageZoom(image);
+  });
+  for (const child of Array.from(body.children)) {
+    if (child !== close) child.remove();
+  }
+  if (close.parentElement !== body) body.prepend(close);
+  body.append(image);
+  showAttachmentPreview(document, typeof t === 'function' ? t('markdown.previewTitle') : 'Attachment preview');
+}
+function openTextPreview(title, meta, text) {
+  // Last-line-of-defence: an empty / whitespace-only body would render an
+  //   empty <pre>, collapsing the flex panel to just its header — the "single
+  //   bar" popup bug. ANY caller passing empty text (e.g. an inject row whose
+  //   previews resolved to "") must still show a visible, localized note so the
+  //   modal never degenerates. Row-agnostic on purpose.
+  const _t = (typeof t === "function") ? t : (k, d) => d;
+  const body = (text != null && String(text).trim())
+    ? escapeHtml(text)
+    : `<span class="preview-text-empty">${escapeHtml(_t("tool.noContent", "No content returned."))}</span>`;
+  document.getElementById("previewBody").innerHTML =
+    `<button class="preview-close-btn" data-tofu-action="closePreview()" aria-label="Close">✕</button><div class="preview-text-panel"><div class="preview-text-header"><span class="preview-text-title">${escapeHtml(title)}</span><span class="preview-text-meta">${escapeHtml(meta)}</span></div><pre class="preview-text-body">${body}</pre></div>`;
+  showAttachmentPreview(document, typeof t === 'function' ? t('markdown.previewTitle') : 'Attachment preview');
+}
+function closePreview() {
+  closeAttachmentPreview(document);
+}
 
 // BEGIN GENERATED LAZY RUNTIME PORTS — upload
 runtimeScope._vlmSaveState = _vlmSaveState;
@@ -1338,6 +1563,7 @@ runtimeScope.handleArchiveUpload = handleArchiveUpload;
 runtimeScope.handleDocUpload = handleDocUpload;
 runtimeScope._routeComposerFile = _routeComposerFile;
 runtimeScope.processImageFile = processImageFile;
+runtimeScope._ensureOwnedImageAttachment = _ensureOwnedImageAttachment;
 runtimeScope.renderImagePreviews = renderImagePreviews;
 runtimeScope._waitForImageProcessing = _waitForImageProcessing;
 runtimeScope._waitForPendingArchives = _waitForPendingArchives;
@@ -1345,10 +1571,15 @@ runtimeScope._waitForPendingVideos = _waitForPendingVideos;
 runtimeScope._archivePayloadForSend = _archivePayloadForSend;
 runtimeScope._documentPayloadForSend = _documentPayloadForSend;
 runtimeScope._videoPayloadForSend = _videoPayloadForSend;
+runtimeScope.openImagePreview = openImagePreview;
+runtimeScope.openTextPreview = openTextPreview;
 // END GENERATED LAZY RUNTIME PORTS
 // BEGIN GENERATED LAZY RUNTIME ACTIONS — upload
+runtimeScope.closePreview = closePreview;
 runtimeScope.handleFileUpload = handleFileUpload;
 runtimeScope.openVideoUrl = openVideoUrl;
+runtimeScope.previewPendingImage = previewPendingImage;
+runtimeScope.previewPendingPdfText = previewPendingPdfText;
 runtimeScope.removeImage = removeImage;
 runtimeScope.removePdfText = removePdfText;
 runtimeScope.removeVideo = removeVideo;

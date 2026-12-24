@@ -1,0 +1,379 @@
+name: release
+
+# Build LTO-optimized multicall Tofu runtime bundles for Linux (musl + gnu,
+# x86_64 + aarch64), macOS (arm64 + x86_64), and Windows (x86_64), assemble a
+# unified Ed25519-signed `release-manifest.json` (`tofu.release-manifest/v1`),
+# generate Homebrew/Scoop manifests, publish to GitHub Releases, and optionally
+# mirror to Cloudflare R2 / S3 CDN when CDN secrets are configured.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel (stable | beta | nightly)"
+        required: false
+        default: "stable"
+      rollout_percent:
+        description: "Staged rollout percentage (0-100)"
+        required: false
+        default: "100"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "22.12.0"
+
+jobs:
+  frontend:
+    defaults:
+      run:
+        shell: bash
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+      frontend_sha256: ${{ steps.pack.outputs.frontend_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zstd for frontend archive packaging
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Build and package canonical frontend artifact once
+        id: pack
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v${version}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${tag}" ]]; then
+            echo "tag ${GITHUB_REF_NAME} does not match VERSION ${version}" >&2
+            exit 1
+          fi
+          npm ci
+          npm run build:frontend
+          node scripts/frontend_bundle_digest.mjs --project . --quiet
+          rm -rf dist/frontend-out
+          bash scripts/package_release.sh bundle \
+            --frontend-only \
+            --version "${version}" \
+            --out dist/frontend-out
+          frontend_sha256="$(node -e 'const d = JSON.parse(require("node:fs").readFileSync("dist/frontend-out/component-frontend.json", "utf8")); if (!d.artifact || !/^[0-9a-f]{64}$/.test(d.artifact.sha256)) process.exit(1); process.stdout.write(d.artifact.sha256);')"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "frontend_sha256=${frontend_sha256}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-frontend
+          path: dist/frontend-out/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-vite-dist
+          path: static/vite
+          if-no-files-found: error
+
+  bundle:
+    needs: frontend
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64-musl
+            rust_target: x86_64-unknown-linux-musl
+            musl: true
+            min_glibc: ""
+          - runner: ubuntu-22.04
+            platform: linux-x86_64-gnu
+            rust_target: x86_64-unknown-linux-gnu
+            musl: false
+            min_glibc: "2.35"
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64-musl
+            rust_target: aarch64-unknown-linux-musl
+            musl: true
+            min_glibc: ""
+          - runner: macos-15
+            platform: darwin-arm64
+            rust_target: aarch64-apple-darwin
+            musl: false
+            min_glibc: ""
+          - runner: macos-15-intel
+            platform: darwin-x86_64
+            rust_target: x86_64-apple-darwin
+            musl: false
+            min_glibc: ""
+          - runner: windows-latest
+            platform: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+            musl: false
+            min_glibc: ""
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target and native packaging tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${{ matrix.rust_target }}"
+          rustc --version
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            sudo apt-get update -qq
+            pkgs=(zstd)
+            if [[ "${{ matrix.musl }}" == "true" ]]; then
+              pkgs+=(musl-tools)
+            fi
+            sudo apt-get install -y -qq "${pkgs[@]}"
+          elif [[ "${RUNNER_OS}" == "macOS" ]]; then
+            brew list zstd >/dev/null 2>&1 || brew install zstd
+          fi
+
+      - name: Build LTO multicall distribution binaries
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.musl }}" == "true" ]]; then
+            export CARGO_INCREMENTAL=0
+            case "${{ matrix.rust_target }}" in
+              x86_64-unknown-linux-musl) export CC_x86_64_unknown_linux_musl=musl-gcc ;;
+              aarch64-unknown-linux-musl) export CC_aarch64_unknown_linux_musl=musl-gcc ;;
+            esac
+          fi
+          cargo build --locked --profile dist --target "${{ matrix.rust_target }}" \
+            -p tofu-cli --bin tofu \
+            -p tofu-manager --bin tofu-manager \
+            -p tofu-db --bin tofu-db \
+            -p tofu-sql-authority --bin tofu-sql-authority \
+            -p tofu-server --bin tofu-server \
+            -p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
+            -p tofu-node --bin tofu-node \
+            -p tofu-resource-fabric --bin tofu-fabric
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-vite-dist
+          path: static/vite
+
+      - name: Verify downloaded canonical frontend artifact
+        run: |
+          set -euo pipefail
+          node scripts/frontend_bundle_digest.mjs --project . --quiet
+
+      - name: Package platform bundle and metadata fragment
+        id: pack
+        run: |
+          set -euo pipefail
+          version="${{ needs.frontend.outputs.version }}"
+          tag="v${version}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${tag}" ]]; then
+            echo "tag ${GITHUB_REF_NAME} does not match VERSION ${version}" >&2
+            exit 1
+          fi
+          rm -rf dist/out
+          args=(
+            bundle
+            --platform "${{ matrix.platform }}"
+            --version "${version}"
+            --out dist/out
+            --bin-dir "target/${{ matrix.rust_target }}/dist"
+            --skip-frontend-archive
+            --frontend-sha256 "${{ needs.frontend.outputs.frontend_sha256 }}"
+          )
+          if [[ -n "${{ matrix.min_glibc }}" ]]; then
+            args+=(--min-glibc "${{ matrix.min_glibc }}")
+          fi
+          bash scripts/package_release.sh "${args[@]}"
+          # Legacy alias archive for older installers expecting tofu-<os>-<arch>.tar.gz.
+          case "${{ matrix.platform }}" in
+            linux-x86_64-musl)
+              cp "dist/out/tofu-${version}-linux-x86_64-musl.tar.gz" "dist/out/tofu-linux-x86_64.tar.gz"
+              (cd dist/out && sha256sum tofu-linux-x86_64.tar.gz > tofu-linux-x86_64.tar.gz.sha256)
+              ;;
+            darwin-arm64)
+              cp "dist/out/tofu-${version}-darwin-arm64.tar.gz" "dist/out/tofu-darwin-arm64.tar.gz"
+              (cd dist/out && shasum -a 256 tofu-darwin-arm64.tar.gz > tofu-darwin-arm64.tar.gz.sha256)
+              ;;
+          esac
+          # Carry the linux-x86_64-musl `tofu` binary for signing the unified manifest in publish.
+          if [[ "${{ matrix.platform }}" == "linux-x86_64-musl" ]]; then
+            cp "target/${{ matrix.rust_target }}/dist/tofu" dist/out/tofu-signer
+            chmod 0755 dist/out/tofu-signer
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/out/*
+
+  publish:
+    needs: [frontend, bundle]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/collected
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Assemble, sign manifest, and render package manager descriptors
+        id: manifest
+        env:
+          SIGNING_SECRET: ${{ secrets.TOFU_RELEASE_SIGNING_SECRET }}
+          CDN_BASE_URL: ${{ vars.TOFU_CDN_BASE_URL }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v${version}"
+          channel="${{ inputs.channel || 'stable' }}"
+          rollout="${{ inputs.rollout_percent || '100' }}"
+          manifest_name="release-manifest.json"
+          if [[ "$channel" == "beta" ]]; then
+            manifest_name="release-manifest-beta.json"
+          elif [[ "$channel" == "nightly" ]]; then
+            manifest_name="release-manifest-nightly.json"
+          fi
+
+          args=(
+            manifest
+            --version "${version}"
+            --tag "${tag}"
+            --channel "${channel}"
+            --rollout "${rollout}"
+            --in-dir dist/collected
+            --out "dist/collected/${manifest_name}"
+          )
+          if [[ -n "${CDN_BASE_URL:-}" ]]; then
+            args+=(--mirror "${CDN_BASE_URL%/}/${tag}")
+          fi
+          args+=(--mirror "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}")
+
+          if [[ -f dist/collected/tofu-signer ]]; then
+            chmod 0755 dist/collected/tofu-signer
+          fi
+
+          secret_tmp=""
+          if [[ -n "${SIGNING_SECRET:-}" ]]; then
+            secret_tmp="$(mktemp)"
+            chmod 0600 "$secret_tmp"
+            printf '%s' "$SIGNING_SECRET" > "$secret_tmp"
+            args+=(--sign-secret "$secret_tmp" --tofu-bin dist/collected/tofu-signer)
+          fi
+
+          bash scripts/package_release.sh "${args[@]}"
+          [[ -z "$secret_tmp" ]] || rm -f "$secret_tmp"
+
+          if [[ -f "dist/collected/${manifest_name}.sig" && -x dist/collected/tofu-signer ]]; then
+            dist/collected/tofu-signer update verify \
+              --manifest "dist/collected/${manifest_name}" \
+              --signature "dist/collected/${manifest_name}.sig"
+          fi
+
+          # Also package and sign the hot-data catalog bundle alongside every binary release.
+          if [[ -x dist/collected/tofu-signer ]]; then
+            catalog_version="$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+            published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            cat_args=(
+              catalog-bundle build
+              --version "${catalog_version}"
+              --published-at "${published_at}"
+              --output "dist/collected/model-catalog-bundle.json"
+            )
+            cat_secret_tmp=""
+            if [[ -n "${SIGNING_SECRET:-}" ]]; then
+              cat_secret_tmp="$(mktemp)"
+              chmod 0600 "$cat_secret_tmp"
+              printf '%s' "$SIGNING_SECRET" > "$cat_secret_tmp"
+              cat_args+=(--key "$cat_secret_tmp")
+            fi
+            dist/collected/tofu-signer "${cat_args[@]}"
+            [[ -z "$cat_secret_tmp" ]] || rm -f "$cat_secret_tmp"
+            if [[ -n "${SIGNING_SECRET:-}" ]]; then
+              dist/collected/tofu-signer catalog-bundle verify \
+                --input "dist/collected/model-catalog-bundle.json"
+            fi
+          fi
+
+          bash scripts/gen_package_manifests.sh \
+            "dist/collected/${manifest_name}" \
+            dist/collected/packaging
+
+          rm -f dist/collected/tofu-signer dist/collected/platform-*.json dist/collected/component-*.json
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "manifest_name=${manifest_name}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-complete
+          path: dist/collected/**
+
+      - name: Publish to GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.manifest.outputs.tag }}"
+          version="${{ steps.manifest.outputs.version }}"
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            gh release create "${tag}" --verify-tag --title "Tofu ${version}" \
+              --notes "Native Tofu ${version} signed multicall runtime bundles (.tar.zst / .tar.gz / .zip), canonical frontend delta archive, hot-data model catalog bundle, and release-manifest.json." \
+              || gh release view "${tag}" >/dev/null
+          fi
+          find dist/collected -maxdepth 1 -type f -print0 | xargs -0 gh release upload "${tag}" --clobber
+
+      - name: Sync release assets to CDN mirror (Cloudflare R2 / S3)
+        if: github.ref_type == 'tag' && vars.TOFU_R2_BUCKET != ''
+        env:
+          R2_BUCKET: ${{ vars.TOFU_R2_BUCKET }}
+          R2_ENDPOINT: ${{ vars.TOFU_R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TOFU_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TOFU_R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.manifest.outputs.tag }}"
+          manifest_name="${{ steps.manifest.outputs.manifest_name }}"
+          aws s3 sync dist/collected "s3://${R2_BUCKET}/${tag}/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --exclude "packaging/*"
+          aws s3 cp "dist/collected/${manifest_name}" "s3://${R2_BUCKET}/latest/download/${manifest_name}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --cache-control "max-age=60"
+          if [[ -f "dist/collected/${manifest_name}.sig" ]]; then
+            aws s3 cp "dist/collected/${manifest_name}.sig" "s3://${R2_BUCKET}/latest/download/${manifest_name}.sig" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --cache-control "max-age=60"
+          fi
+          if [[ -f "dist/collected/model-catalog-bundle.json" ]]; then
+            aws s3 cp "dist/collected/model-catalog-bundle.json" "s3://${R2_BUCKET}/data-v1/model-catalog-bundle.json" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --content-type "application/json" \
+              --cache-control "max-age=60"
+          fi

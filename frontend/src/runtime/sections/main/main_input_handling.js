@@ -30,6 +30,15 @@ function handleKeyDown(e) {
   if (e.key === "Enter" && e.shiftKey && !e.ctrlKey) {
     return;
   }
+  // While streaming, Mod+Enter (Cmd+Enter / Ctrl+Enter) sends immediately with
+  // the opposite busy delivery mode (Steer when default is Queue, or vice versa).
+  const _activeConvForKey = typeof getActiveConv === 'function' ? getActiveConv() : null;
+  const _isBusyForKey = Boolean(_activeConvForKey && typeof convIsBusy === 'function' && convIsBusy(_activeConvForKey));
+  if (_isBusyForKey && e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
+    e.preventDefault();
+    _doSendOrGenerate({ invertBusyDelivery: true });
+    return;
+  }
   const mode = _getSendMode();
   if (mode === 'ctrl_enter') {
     // Ctrl+Enter → send; plain Enter → newline (default behavior, don't prevent).
@@ -41,7 +50,7 @@ function handleKeyDown(e) {
     // plain Enter — let the textarea insert a newline naturally.
   } else {
     // Default 'enter' mode: Enter → send; Ctrl+Enter → newline.
-    if (e.key === "Enter" && !e.ctrlKey && !e.shiftKey) {
+    if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       e.preventDefault();
       _doSendOrGenerate();
       return;
@@ -117,13 +126,17 @@ function _wrapSelectionNoTranslate(textarea) {
 const _THEMES = ["dark", "light", "tofu"];
 
 function _getCurrentTheme() {
-  return localStorage.getItem("claude_ui_theme") || "tofu";
+  try { return localStorage.getItem("claude_ui_theme") || "tofu"; }
+  catch (_) { return "tofu"; }
 }
 function applyTheme(theme) {
   if (!_THEMES.includes(theme)) theme = "tofu";
   /* Always set data-theme attribute — no special "no-attribute" default */
   document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("claude_ui_theme", theme);
+  try { localStorage.setItem("claude_ui_theme", theme); } catch (_) {}
+  if (typeof window.__tofuSyncChromeTheme === "function") {
+    window.__tofuSyncChromeTheme();
+  }
   // Update picker in settings modal
   document.querySelectorAll(".theme-option").forEach((el) => {
     el.classList.toggle("active", el.dataset.theme === theme);
@@ -170,7 +183,8 @@ function toggleSidebarSearch() {
     closeSidebarSearch();
   } else {
     wrapper.style.display = "";
-    if (toggle) toggle.classList.add("active");
+    toggle?.classList.add("active");
+    toggle?.setAttribute("aria-expanded", "true");
     const input = document.getElementById("sidebarSearchInput");
     if (input) { input.focus(); input.select(); }
   }
@@ -181,10 +195,13 @@ function closeSidebarSearch() {
   const wrapper = document.getElementById("sidebarSearchWrapper");
   const toggle = document.getElementById("sidebarSearchToggle");
   const input = document.getElementById("sidebarSearchInput");
+  const restoreFocus = wrapper?.contains(document.activeElement);
   if (input) input.value = "";
   sidebarSearchQuery = "";
   document.getElementById("sidebarSearchStats")?.classList.remove("visible");
   if (wrapper) wrapper.style.display = "none";
-  if (toggle) toggle.classList.remove("active");
+  toggle?.classList.remove("active");
+  toggle?.setAttribute("aria-expanded", "false");
+  if (restoreFocus) toggle?.focus();
   renderConversationList();
 }

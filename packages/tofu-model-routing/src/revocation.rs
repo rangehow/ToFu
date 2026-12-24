@@ -1,12 +1,12 @@
 //! Explicit owner-authored grant revocation and seen-history preservation,
-//! ported from `lib/model_routing/revocation_history.py`.
+//! ported from `packages/tofu-model-routing/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::error::RoutingError;
 use crate::json_util::{as_plain_object, py_text_or_empty, py_truthy};
-use crate::rpc::RoutingError;
 
 const SCOPED_GRANTS: &str = "codex_account_grants";
 
@@ -369,4 +369,208 @@ pub fn record_explicit_revocations(
         cobj.insert("revocation_history".into(), Value::Array(rows));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_doc(
+        models_grant: Value,
+        scoped_grants: Option<Value>,
+        revocation_history: Value,
+        seen_history: Option<Value>,
+    ) -> Value {
+        let mut auth = json!({
+            "connection_ids": ["conn-1"],
+            "models": models_grant,
+        });
+        if let Some(scoped) = scoped_grants {
+            auth.as_object_mut()
+                .unwrap()
+                .insert("codex_account_grants".into(), scoped);
+        }
+        let mut doc = json!({
+            "credentials": [{
+                "credential_id": "cred-1",
+                "provider_access_id": "acc-1",
+                "authorization": auth,
+            }],
+            "offerings": [
+                {"offering_id": "off-1", "provider_access_id": "acc-1"},
+                {"offering_id": "off-other", "provider_access_id": "acc-other"},
+            ],
+            "deployments": [
+                {"deployment_id": "dep-1", "offering_id": "off-1", "connection_id": "conn-1", "wire_model_id": "wire-live"},
+                {"deployment_id": "dep-2", "offering_id": "off-1", "connection_id": "conn-unauth", "wire_model_id": "wire-unauth"},
+                {"deployment_id": "dep-3", "offering_id": "off-other", "connection_id": "conn-1", "wire_model_id": "wire-wrong-access"},
+            ],
+            "revocation_history": revocation_history,
+        });
+        if let Some(seen) = seen_history {
+            doc.as_object_mut()
+                .unwrap()
+                .insert("codex_seen_history".into(), seen);
+        }
+        doc
+    }
+
+    #[test]
+    fn preserve_seen_history_filters_pending_wires_to_reachable_deployments_and_drops_when_absent()
+    {
+        let previous = base_doc(
+            json!([]),
+            None,
+            json!([]),
+            Some(json!([{
+                "credential_id": "cred-1",
+                "provider_access_id": "acc-1",
+                "pending_wire_model_ids": [
+                    "wire-live",
+                    "wire-unauth",
+                    "wire-wrong-access",
+                    "wire-gone",
+                    "wire-live"
+                ],
+            }])),
+        );
+        let mut candidate = base_doc(json!([]), None, json!([]), None);
+        preserve_seen_history(&previous, &mut candidate);
+        assert_eq!(
+            candidate["codex_seen_history"][0]["pending_wire_model_ids"],
+            json!(["wire-live"])
+        );
+
+        // When previous has no codex_seen_history, any candidate-injected history is removed.
+        let prev_none = base_doc(json!([]), None, json!([]), None);
+        let mut cand_injected = base_doc(
+            json!([]),
+            None,
+            json!([]),
+            Some(
+                json!([{"credential_id": "cred-1", "provider_access_id": "acc-1", "pending_wire_model_ids": ["wire-live"]}]),
+            ),
+        );
+        preserve_seen_history(&prev_none, &mut cand_injected);
+        assert!(cand_injected.get("codex_seen_history").is_none());
+    }
+
+    #[test]
+    fn record_explicit_revocations_tracks_revoke_regrant_and_wire_exclusions() {
+        let previous = base_doc(
+            json!([
+                {"creator_id": "openai", "model_id": "gpt-5", "excluded_wire_model_ids": ["w-old"]},
+                {"creator_id": "openai", "model_id": "gpt-4", "excluded_wire_model_ids": ["w-a"]},
+            ]),
+            None,
+            json!([{
+                "credential_id": "cred-1",
+                "creator_id": "anthropic",
+                "model_id": "claude-4",
+                "model_revoked": true,
+                "excluded_wire_model_ids": ["w-rev"],
+            }]),
+            None,
+        );
+
+        // Candidate:
+        // - revokes openai/gpt-5 entirely (should set model_revoked=true & keep w-old)
+        // - modifies openai/gpt-4 exclusions from [w-a] to [w-b] (removes w-a, adds w-b)
+        // - re-grants anthropic/claude-4 cleanly (clears model_revoked & deletes history row)
+        let mut candidate = base_doc(
+            json!([
+                {"creator_id": "openai", "model_id": "gpt-4", "excluded_wire_model_ids": ["w-b"]},
+                {"creator_id": "anthropic", "model_id": "claude-4", "excluded_wire_model_ids": []},
+            ]),
+            None,
+            json!([]),
+            None,
+        );
+        record_explicit_revocations(&previous, &mut candidate).unwrap();
+
+        let history = candidate["revocation_history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0],
+            json!({
+                "credential_id": "cred-1",
+                "creator_id": "openai",
+                "model_id": "gpt-4",
+                "model_revoked": false,
+                "excluded_wire_model_ids": ["w-b"],
+            })
+        );
+        assert_eq!(
+            history[1],
+            json!({
+                "credential_id": "cred-1",
+                "creator_id": "openai",
+                "model_id": "gpt-5",
+                "model_revoked": true,
+                "excluded_wire_model_ids": ["w-old"],
+            })
+        );
+    }
+
+    #[test]
+    fn record_explicit_revocations_enforces_narrow_only_scoped_codex_account_grants() {
+        let scoped_before = json!({
+            "acct-1": [
+                {"creator_id": "openai", "model_id": "gpt-5", "wire_model_id": "gpt-5-a"},
+                {"creator_id": "openai", "model_id": "gpt-5", "wire_model_id": "gpt-5-b"},
+            ]
+        });
+        let previous = base_doc(json!([]), Some(scoped_before.clone()), json!([]), None);
+
+        // Omitting codex_account_grants on the same provider_access preserves prior scoped grants.
+        let mut omitted = base_doc(json!([]), None, json!([]), None);
+        record_explicit_revocations(&previous, &mut omitted).unwrap();
+        assert_eq!(
+            omitted["credentials"][0]["authorization"]["codex_account_grants"],
+            scoped_before
+        );
+        assert_eq!(omitted["revocation_history"], json!([]));
+
+        // Narrowing (removing gpt-5-b) succeeds and records wire in revocation_history.
+        let mut narrowed = base_doc(
+            json!([]),
+            Some(json!({
+                "acct-1": [
+                    {"creator_id": "openai", "model_id": "gpt-5", "wire_model_id": "gpt-5-a"},
+                ]
+            })),
+            json!([]),
+            None,
+        );
+        record_explicit_revocations(&previous, &mut narrowed).unwrap();
+        assert_eq!(
+            narrowed["revocation_history"],
+            json!([{
+                "credential_id": "cred-1",
+                "creator_id": "openai",
+                "model_id": "gpt-5",
+                "model_revoked": false,
+                "excluded_wire_model_ids": ["gpt-5-b"],
+            }])
+        );
+
+        // Widening (adding a new wire or account grant) is refused.
+        let mut widened = base_doc(
+            json!([]),
+            Some(json!({
+                "acct-1": [
+                    {"creator_id": "openai", "model_id": "gpt-5", "wire_model_id": "gpt-5-a"},
+                    {"creator_id": "openai", "model_id": "gpt-5", "wire_model_id": "gpt-5-new"},
+                ]
+            })),
+            json!([]),
+            None,
+        );
+        let err = record_explicit_revocations(&previous, &mut widened).unwrap_err();
+        assert_eq!(err.field, "credentials.authorization.codex_account_grants");
+        assert_eq!(
+            err.message,
+            "Account-bound Codex grants may only be narrowed"
+        );
+    }
 }

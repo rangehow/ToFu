@@ -1,6 +1,8 @@
+import { errorMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { destroyPodcastArtifact } from './podcast-artifact';
 import type { I18nKey } from '../../i18n';
+import { html, safeLitRender } from './lit-render';
 import { createPaperTaskObserver, type PaperTaskSnapshot } from './push-transport';
 import {
   adoptMediaModel,
@@ -20,10 +22,6 @@ function podcast(): MediaState {
   const state = globals()._podcast;
   if (!state) throw new Error('Podcast view state is unavailable');
   return state as MediaState;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error ?? '');
 }
 
 function paperApi(): LooseObject | undefined {
@@ -101,10 +99,12 @@ export async function initPodcastTab(_force?: boolean): Promise<void> {
   state.sleepDeadline = 0;
   if (!state.paperHash) {
     state.status = 'idle';
-    const escape = globals()._pcEsc ?? ((value: unknown) => String(value ?? ''));
-    host.innerHTML = '<div class="paper-report-empty"><p>'
-      + escape(translate('paper.reportNoText', 'No paper text available. Load a PDF first.'))
-      + '</p></div>';
+    safeLitRender(
+      html`<div class="paper-report-empty">
+        <p>${translate('paper.reportNoText', 'No paper text available. Load a PDF first.')}</p>
+      </div>`,
+      host,
+    );
     return;
   }
   seedMediaModel('podcast');

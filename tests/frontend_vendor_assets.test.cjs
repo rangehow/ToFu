@@ -1,10 +1,8 @@
 /* Locked browser dependencies must reach every shipped standalone surface. */
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
 const { mkdtemp, mkdir, readFile, writeFile, rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { execFileSync } = require('node:child_process');
 const { test } = require('node:test');
 
 async function fixture(t) {
@@ -31,22 +29,16 @@ async function owner() {
   return (await import('../scripts/frontend_vendor_assets.mjs')).syncFrontendVendorAssets;
 }
 
-test('writes one locked version, exact assets and executable export metadata', async (t) => {
+test('writes the locked renderer, fonts and standalone adapter', async (t) => {
   const root = await fixture(t);
   const sync = await owner();
   await sync({ root, write: true });
   assert.deepEqual(await readFile(join(root, 'static/vendor/katex/katex.min.js')),
     await readFile(join(root, 'node_modules/katex/dist/katex.min.js')));
   assert.equal(await readFile(join(root, 'static/vendor/katex/fonts/Test.woff2'), 'utf8'), 'font bytes');
-  const metadata = JSON.parse(execFileSync('python3', ['-c',
-    'import json,runpy,sys; m=runpy.run_path(sys.argv[1]); print(json.dumps([m["KATEX_VERSION"],m["KATEX_CDN_ASSETS"],m["KATEX_STATIC_SHA256"]]))',
-    join(root, 'lib/http_transport/generated_frontend_vendor.py')], { encoding: 'utf8' }));
-  assert.equal(metadata[0], '1.2.3');
-  assert.equal(metadata[1].renderer.url, 'https://cdn.jsdelivr.net/npm/katex@1.2.3/dist/katex.min.js');
-  assert.equal(metadata[1].renderer.integrity,
-    'sha384-' + createHash('sha384').update('renderer bytes').digest('base64'));
-  assert.equal(metadata[2]['static/vendor/katex/katex.min.js'],
-    createHash('sha256').update('renderer bytes').digest('hex'));
+  const adapter = await readFile(join(root, 'static/vendor/katex/tofu-auto-render.js'), 'utf8');
+  const source = await readFile(join(root, 'frontend/src/artifacts/math-auto-render.js'), 'utf8');
+  assert.equal(adapter.slice(adapter.indexOf('\n') + 1), source);
   await sync({ root, write: false });
 });
 
@@ -68,10 +60,12 @@ test('refuses installed-version drift before replacing any output', async (t) =>
   const root = await fixture(t);
   const sync = await owner();
   await sync({ root, write: true });
-  const before = await readFile(join(root, 'lib/http_transport/generated_frontend_vendor.py'));
+  const renderer = join(root, 'static/vendor/katex/katex.min.js');
+  const before = await readFile(renderer);
+  await writeFile(join(root, 'node_modules/katex/dist/katex.min.js'), 'new renderer bytes');
   await writeFile(join(root, 'node_modules/katex/package.json'), JSON.stringify({ version: '9.9.9' }));
   await assert.rejects(sync({ root, write: true }), /lock/i);
-  assert.deepEqual(await readFile(join(root, 'lib/http_transport/generated_frontend_vendor.py')), before);
+  assert.deepEqual(await readFile(renderer), before);
 });
 
 test('rejects missing or escaped font references before writing outputs', async (t) => {

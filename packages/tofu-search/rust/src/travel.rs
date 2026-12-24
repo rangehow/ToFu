@@ -2,98 +2,22 @@
 //! RollingGo airport matching & formatting, and vertical streamable-HTTP MCP
 //! envelope/SSE helpers.
 //!
-//! Pure Rust, `#![forbid(unsafe_code)]`, zero extra crate dependencies.
+//! Pure Rust, `#![forbid(unsafe_code)]`.
 
 use chrono::{Datelike, Days, NaiveDate};
+use sha2::{Digest, Sha256};
 
 use crate::json_lite::{self, JsonValue};
 
 // ═══════════════════════════════════════════════════════
-//  Pure-Rust SHA-256 + HMAC-SHA256 + Base64url (no pad)
+//  SHA-256 + HMAC-SHA256 + Base64url (no pad)
 // ═══════════════════════════════════════════════════════
 
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in w[..16].iter_mut().enumerate() {
-            let b = &chunk[i * 4..i * 4 + 4];
-            *word = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    Sha256::digest(data).into()
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256_bytes(data);
-    let mut s = String::with_capacity(64);
-    for byte in digest {
-        s.push_str(&format!("{byte:02x}"));
-    }
-    s
-}
+pub use tofu_bytes_util::sha256_hex;
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k = [0u8; 64];
@@ -109,15 +33,15 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         ipad[i] = k[i] ^ 0x36;
         opad[i] = k[i] ^ 0x5c;
     }
-    let mut inner = Vec::with_capacity(64 + data.len());
-    inner.extend_from_slice(&ipad);
-    inner.extend_from_slice(data);
-    let inner_hash = sha256_bytes(&inner);
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
 
-    let mut outer = Vec::with_capacity(96);
-    outer.extend_from_slice(&opad);
-    outer.extend_from_slice(&inner_hash);
-    sha256_bytes(&outer)
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
 }
 
 pub fn base64url_nopad(input: &[u8]) -> String {
@@ -147,7 +71,7 @@ pub fn base64url_nopad(input: &[u8]) -> String {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Travel slot extraction (port of travel_slots.py)
+//  Travel slot extraction (port of travel_slots)
 // ═══════════════════════════════════════════════════════
 
 const FLIGHT_CUES: &[&str] = &[
@@ -738,7 +662,7 @@ fn strip_regex_like_ymd(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let b = s.as_bytes();
     let mut i = 0;
-    while i < b.len() {
+    while let Some(ch) = s[i..].chars().next() {
         if b[i..].starts_with(b"20")
             && i + 4 < b.len()
             && b[i + 2].is_ascii_digit()
@@ -756,7 +680,6 @@ fn strip_regex_like_ymd(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -766,7 +689,7 @@ fn strip_regex_like_ymd(s: &str) -> String {
 fn strip_cjk_md(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    while i < s.len() {
+    while let Some(ch) = s[i..].chars().next() {
         if s.as_bytes()[i].is_ascii_digit() {
             if let Some((_, mlen)) = parse_uint_prefix(&s[i..], 2) {
                 let after_m = &s[i + mlen..];
@@ -799,7 +722,6 @@ fn strip_cjk_md(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -810,7 +732,7 @@ fn strip_slash_md(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let b = s.as_bytes();
     let mut i = 0;
-    while i < b.len() {
+    while let Some(ch) = s[i..].chars().next() {
         if b[i].is_ascii_digit() && (i == 0 || (!b[i - 1].is_ascii_digit() && b[i - 1] != b'/')) {
             if let Some((_, mlen)) = parse_uint_prefix(&s[i..], 2) {
                 let sep = i + mlen;
@@ -826,7 +748,6 @@ fn strip_slash_md(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -836,7 +757,7 @@ fn strip_slash_md(s: &str) -> String {
 fn strip_days_later_cjk(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    while i < s.len() {
+    while let Some(ch) = s[i..].chars().next() {
         if s.as_bytes()[i].is_ascii_digit() {
             let mut j = i;
             while j < s.len() && s.as_bytes()[j].is_ascii_digit() {
@@ -850,7 +771,6 @@ fn strip_days_later_cjk(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -897,7 +817,9 @@ fn strip_in_n_days(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -922,7 +844,9 @@ fn strip_word_icase(s: &str, word: &str) -> String {
             i = end;
             continue;
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1017,7 +941,9 @@ fn strip_en_weekday(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1526,8 +1452,7 @@ fn scrub_qualifiers(text: &str) -> String {
     // Strip [一..十\d]\s*星级?
     let mut buf = String::with_capacity(out.len());
     let mut i = 0;
-    while i < out.len() {
-        let ch = out[i..].chars().next().unwrap();
+    while let Some(ch) = out[i..].chars().next() {
         if ch.is_ascii_digit() || cn_num(ch).is_some() {
             let after = &out[i + ch.len_utf8()..];
             let ws = after.len() - after.trim_start().len();
@@ -1549,7 +1474,7 @@ fn scrub_qualifiers(text: &str) -> String {
     // Strip \d+\s*大\s*\d+\s*小
     let mut buf2 = String::with_capacity(out.len());
     i = 0;
-    while i < out.len() {
+    while let Some(ch) = out[i..].chars().next() {
         if out.as_bytes()[i].is_ascii_digit() {
             let mut j = i;
             while j < out.len() && out.as_bytes()[j].is_ascii_digit() {
@@ -1575,7 +1500,6 @@ fn scrub_qualifiers(text: &str) -> String {
                 }
             }
         }
-        let ch = out[i..].chars().next().unwrap();
         buf2.push(ch);
         i += ch.len_utf8();
     }
@@ -1583,12 +1507,10 @@ fn scrub_qualifiers(text: &str) -> String {
     // Strip [一..十\d]+\s*(?:个)?\s*(?:成人|大人|儿童|小孩|孩子|晚|夜)
     let mut buf3 = String::with_capacity(out.len());
     i = 0;
-    while i < out.len() {
-        let ch = out[i..].chars().next().unwrap();
+    while let Some(ch) = out[i..].chars().next() {
         if ch.is_ascii_digit() || cn_num(ch).is_some() {
             let mut j = i;
-            while j < out.len() {
-                let c = out[j..].chars().next().unwrap();
+            while let Some(c) = out[j..].chars().next() {
                 if c.is_ascii_digit() || cn_num(c).is_some() {
                     j += c.len_utf8();
                 } else {
@@ -1665,7 +1587,9 @@ fn scrub_qualifiers(text: &str) -> String {
                 continue;
             }
         }
-        let ch = out[i..].chars().next().unwrap();
+        let Some(ch) = out.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         buf4.push(ch);
         i += ch.len_utf8();
     }
@@ -1904,7 +1828,7 @@ pub fn parse_hotel_query(q: &str, today: NaiveDate) -> Option<HotelSlots> {
 }
 
 // ═══════════════════════════════════════════════════════
-//  FlyAI signing & formatting (port of travel_flyai.py)
+//  FlyAI signing & formatting (port of travel_flyai)
 // ═══════════════════════════════════════════════════════
 
 pub fn sign_flyai_headers(
@@ -2665,6 +2589,29 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // RFC 4231 Test Case 1
+        let tc1 = hmac_sha256(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            tc1.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2
+        let tc2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            tc2.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 6 (key > 64-byte block size -> pre-hashed key path)
+        let tc6 = hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            tc6.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+
+        // Exact FlyAI HMAC-SHA256 base64url digest (cross-checked against OpenSSL)
         let headers = sign_flyai_headers(
             r#"{"jsonrpc":"2.0"}"#,
             "my-key",
@@ -2674,19 +2621,59 @@ mod tests {
             "1700000000000",
             "deadbeef",
         );
-        let sig = headers
+        let find_hdr = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .unwrap()
+        };
+        assert_eq!(find_hdr("Authorization"), "Bearer my-key");
+        assert_eq!(find_hdr("x-flyai-sign-ver"), "7");
+        assert_eq!(find_hdr("x-flyai-sign-alg"), "hmac-sha256");
+        assert_eq!(find_hdr("x-flyai-ts"), "1700000000000");
+        assert_eq!(find_hdr("x-flyai-nonce"), "deadbeef");
+        assert_eq!(
+            find_hdr("x-flyai-sign"),
+            "CEK1kafgYmUxC8JQfk8Yaj8zKmpxzO8kk2Edh0J64HI"
+        );
+
+        // Determinism and sensitivity to secret, nonce, path, and body mutations
+        let repeat = sign_flyai_headers(
+            r#"{"jsonrpc":"2.0"}"#,
+            "my-key",
+            "my-secret",
+            "/mcp",
+            "POST",
+            "1700000000000",
+            "deadbeef",
+        );
+        assert_eq!(headers, repeat);
+        let diff_secret = sign_flyai_headers(
+            r#"{"jsonrpc":"2.0"}"#,
+            "my-key",
+            "other-secret",
+            "/mcp",
+            "POST",
+            "1700000000000",
+            "deadbeef",
+        );
+        let diff_sig = diff_secret
             .iter()
             .find(|(k, _)| k == "x-flyai-sign")
-            .map(|(_, v)| v.as_str())
-            .unwrap();
-        assert!(!sig.is_empty() && !sig.contains('=') && !sig.contains('+') && !sig.contains('/'));
+            .unwrap()
+            .1
+            .as_str();
+        assert_ne!(diff_sig, "CEK1kafgYmUxC8JQfk8Yaj8zKmpxzO8kk2Edh0J64HI");
     }
 
     #[test]
-    fn parses_flight_and_hotel_queries_faithfully() {
+    fn parses_flight_and_hotel_queries_faithfully_and_handles_malformed_inputs() {
         let today = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
         assert!(looks_like_flight("8月3日北京到上海的机票"));
         assert!(looks_like_hotel("上海外滩 8/3 住2晚 五星酒店"));
+        assert!(!looks_like_flight("Rust async runtime benchmarks"));
+        assert!(!looks_like_hotel("Rust async runtime benchmarks"));
 
         let fl = parse_flight_query("8月3日北京到上海的机票 2大1小 商务舱", today).unwrap();
         assert_eq!(fl.from_text, "北京");
@@ -2708,13 +2695,80 @@ mod tests {
         assert_eq!(ht.check_in_date, "2026-08-03");
         assert_eq!(ht.stay_nights, 2);
         assert_eq!(ht.star_ratings, vec![5.0]);
+
+        // Empty or non-travel queries return None
+        assert!(parse_flight_query("", today).is_none());
+        assert!(parse_flight_query("just some random text", today).is_none());
+        assert!(parse_hotel_query("", today).is_none());
+        assert!(parse_hotel_query("only weather forecast", today).is_none());
+
+        // Malformed calendar dates (e.g. Feb 30 / month 13) do not panic or fabricate invalid ISO dates
+        if let Some(parsed) = parse_flight_query("2026-02-30 北京到上海 机票", today) {
+            assert!(
+                NaiveDate::parse_from_str(&parsed.from_date, "%Y-%m-%d").is_ok(),
+                "must emit valid calendar date, got {}",
+                parsed.from_date
+            );
+            assert_ne!(parsed.from_date, "2026-02-30");
+        }
+        if let Some(parsed) = parse_hotel_query("13月45日 北京 酒店", today) {
+            assert!(
+                NaiveDate::parse_from_str(&parsed.check_in_date, "%Y-%m-%d").is_ok(),
+                "must emit valid calendar date, got {}",
+                parsed.check_in_date
+            );
+        }
     }
 
     #[test]
-    fn sse_and_mcp_unwrap_work() {
+    fn sse_partial_error_frames_and_mcp_unwrap_contracts() {
         let sse = "event: progress\ndata: {\"jsonrpc\":\"2.0\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}]}}\n\n";
         let frame = parse_sse_frames(sse).unwrap();
         let unwrapped = unwrap_mcp_tool_result(&frame).unwrap();
         assert_eq!(unwrapped.get_bool("ok"), Some(true));
+
+        // Partial/trailing corrupted final frame falls back to the last valid JSON frame
+        let partial_sse = "data: {\"jsonrpc\":\"2.0\",\"id\":1}\r\n\r\ndata: {\"truncated\":\r\n";
+        let recovered = parse_sse_frames(partial_sse).unwrap();
+        assert_eq!(recovered.get_i64("id"), Some(1));
+
+        // Completely non-JSON SSE returns None
+        assert_eq!(parse_sse_frames("event: ping\ndata: keepalive\n\n"), None);
+        assert_eq!(parse_sse_frames(""), None);
+
+        // MCP error envelopes and isError=true tool results unwrap to None
+        let rpc_err = json_lite::parse(
+            r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"upstream failed"}}"#,
+        )
+        .unwrap();
+        assert_eq!(unwrap_mcp_tool_result(&rpc_err), None);
+
+        let tool_err = json_lite::parse(
+            r#"{"jsonrpc":"2.0","result":{"isError":true,"content":[{"type":"text","text":"boom"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(unwrap_mcp_tool_result(&tool_err), None);
+
+        // Plain-text content wraps into {"_text": ...}
+        let plain = json_lite::parse(
+            r#"{"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"Plain itinerary summary"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unwrap_mcp_tool_result(&plain).unwrap().get_str("_text"),
+            Some("Plain itinerary summary")
+        );
+
+        // structuredContent fallback when content array has no usable text
+        let structured = json_lite::parse(
+            r#"{"jsonrpc":"2.0","result":{"content":[],"structuredContent":{"flights":3}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unwrap_mcp_tool_result(&structured)
+                .unwrap()
+                .get_i64("flights"),
+            Some(3)
+        );
     }
 }

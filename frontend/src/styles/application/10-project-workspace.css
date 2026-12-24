@@ -87,7 +87,7 @@
    UI face and --project-* roles of the shared folder browser (mapped exactly
    as dialog.ui-dialog--project maps them in 30-ui-kit.css), with the
    Co-Pilot's original type metrics. Proven by
-   tests/visual/test_visual_project_rail_parity.py. */
+   frontend/src/. */
 .pm-rail {
   --text-primary: var(--project-ink);
   --text-secondary: var(--project-muted);

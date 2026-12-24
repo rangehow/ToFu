@@ -4,6 +4,10 @@ This contract owns `packages/tofu-db/src/wal.rs` barrier scheduling and the
 page-read sub-stages in `packages/tofu-db/src/entity.rs`. Durability witnesses
 remain generation-bound as defined in [native storage](STORAGE_TOFUDB.md).
 
+The deterministic group-write fixture waits for each queued committer to acquire its
+WAL witness before it releases the held physical write. A torn group must fail
+acknowledgement for those witnesses and preserve the already acknowledged prefix.
+
 ## Problem, decision and alternatives
 
 A condition-variable notification is not retained while the WAL worker is in
@@ -31,6 +35,15 @@ The test seam is an empty closure in production and retains real VFS calls.
 
 ## Group commit
 
+The process-wide `durability.walAppend` metric counts validated submissions
+at `ActiveLog`. A single record or a durability group adds one attempt,
+including a submission refused by the writer. This covers reference commits,
+ordinary transactions and groups equally. Counting at the ordinary transaction
+caller missed reference-based entity commits and the entire group path.
+Queued frames, physical writes and synchronizations have separate counters.
+The [isolated accounting test](../packages/tofu-db/tests/wal_accounting.rs)
+keeps other tests' appends out of its measurements.
+
 Both tiers already group commits: commits wait outside the authority mutex,
 and the barrier worker (Strict: one vectored write plus one `fdatasync`) or
 the Normal writer (one vectored write) takes every frame queued so far as
@@ -38,6 +51,33 @@ one batch. No batch size, linger timer or cap applies. The
 `wal::buffer_tests` group specifications pin it, and the measured
 commits-per-write ratio with its utilization explanation lives in
 [the performance charter](STORAGE_PERFORMANCE_CHARTER.md#tofudb-hot-paths-on-the-production-dolphinfs-client-2026-11-15).
+
+Each explicit durability group reaches the worker queue or the inline VFS as
+one submission. Submitting frames separately let a worker capture the middle
+of a group. It also let a later inline space refusal claim that nothing was
+written after an earlier record had reached the file. That claim would allow
+the authority to reuse the group's sequence numbers without reopening.
+
+The queue owns a single copy of the group and publishes its final byte offset
+under one lock. Frame metrics still count every record. With a disabled buffer
+or a failed allocation the complete group goes to one vectored-write loop.
+Only an error before **any** byte of this submission reached the file can
+carry the no-write proof. A later error fences the engine until recovery,
+which can keep a complete but unacknowledged prefix. Splitting a group across
+queue and fallback would require reconciling independent partial-write
+outcomes. The `wal_group_` tests in
+[wal_buffer_tests.rs](../packages/tofu-db/src/wal_buffer_tests.rs) cover
+both fallback modes, strict acknowledgement, byte identity and crash recovery.
+
+Borrowing a prepared batch from the sequencer required copying each encoded
+envelope into transaction history and its block IDs into the result. The
+sequencer now keeps the response channels and the byte totals from group
+admission. It hands ownership of the prepared transactions to the engine,
+which moves the buffers into their destinations after a successful WAL
+submission. The sequence order and the group totals survive the handoff.
+Reference commits also reuse the shared verified read for durable blocks
+and authority roots. They discard the handle after the check. Skipping
+the read would hide a missing or corrupt block before submission.
 
 ## Visibility follows acknowledgement
 
@@ -83,7 +123,7 @@ unchanged.
 
 Alternatives considered: (1) make every read wait for the acknowledgement of
 the snapshot it reads — correct, but a stalled write then blocks every reader
-of every key, which `test_wal_stall_liveness.py` forbids; (2) keep only the
+of every key, which `test_wal_stall_liveness` forbids; (2) keep only the
 newest unacknowledged view instead of a queue — under steady load the newest
 view may never be acknowledged when a read looks, so readers fall arbitrarily
 far behind and lose read-your-writes; (3) publish from the barrier threads
@@ -93,7 +133,7 @@ frontier updates outside those threads (inline appends, rotation); (4) write
 the frame under the writer again — reintroduces the 2026-11-07 renewal
 fencing that group commit removed.
 
-Measurement (2026-11-17, `scripts/tofudb_load_test.py --scales 1,3 --duration
+Measurement (2026-11-17, `packages/tofu-db/tests/bench_suite.rs --scales 1,3 --duration
 120 --seed-scale 0.5`, Normal tier; A = engine at `8683b837b5`, B = this
 change; legs A1 B1 A2 B2 B3 A3, each from its own source export): every leg
 had zero errors and the same completed work (3x events 5,520-5,523 in the calm
@@ -111,8 +151,8 @@ previous engine (the reader saw the erased value) and passes;
 `acknowledgement_publishes_the_newest_covered_root_and_releases_its_pins`,
 `worker_control::tests::a_watch_answers_only_after_the_wal_acknowledges_the_change_it_reports`,
 `server::tests::stalled_wal_write_never_holds_the_authority_against_renewals_claims_or_reads`
-and, against a built engine, `tests/tofudb/test_wal_unacknowledged_visibility.py`
-(including a SIGKILL during the stall) and `test_wal_stall_liveness.py`.
+and, against a built engine, the owning crate's test suite
+(including a SIGKILL during the stall) and `test_wal_stall_liveness`.
 
 ## Background writes do not delay the WAL barrier
 
@@ -131,7 +171,7 @@ guard:
 |---|---|---|
 | WAL emulator (100 KB pwrite + fdatasync, 23/s; 4 off legs, 2 at 31 MB/s, 2 at 104 MB/s of read+write+fsync+rename+60 s-parked-unlink segment traffic, 90 s each) fdatasync p50/p99/max | 0.98 / 3.5 / 74.4 ms (n=8,292) | 0.91 / 1.4 / 6.6 ms at 31 MB/s, 0.93 / 1.7 / 11.7 ms at 104 MB/s |
 | Same, stalls of 1 s or more | 0 | 0 |
-| Certified engine (`f9cddf19`, production tier Normal), `tofudb_load_test.py` 1x for 150 s, 5 arms without and 2 with +100 MB/s segment traffic: `wal_barrier_sync` mean | 0.07-0.12 ms in 3 arms, 1.0 and 5.2 ms in the two arms at 16:26 and 16:29 | 0.10 and 0.12 ms |
+| Certified engine (`f9cddf19`, production tier Normal), `tofudb_load_test` 1x for 150 s, 5 arms without and 2 with +100 MB/s segment traffic: `wal_barrier_sync` mean | 0.07-0.12 ms in 3 arms, 1.0 and 5.2 ms in the two arms at 16:26 and 16:29 | 0.10 and 0.12 ms |
 | Same, operations of 1 s or more | 0, 0, 6 kinds (max 5.7 s), 9 kinds (max 9.6 s), 0 | 0, 0 |
 
 The only stalls came in arms with no added background traffic, and the
@@ -256,7 +296,7 @@ This prioritizes backend read/materialization analysis, not cache-lock changes.
 Identified waits still consumed 98.8% of summed sampled dispatch. The idle-loop
 fix does not solve that convoy or establish superiority over SQLite.
 
-## Borrowed single-record WAL framing
+## Borrowed WAL framing
 
 Problem: single-record append copied its already encoded transaction into a
 second full-size framing allocation under authority. Diagnostic attribution
@@ -266,7 +306,10 @@ Decision: calculate the original CRC/hash chain over the fixed header and
 borrowed payload, then submit frame prefix, payload and trailer with one
 vectored-write loop. Length twins, bounds, hash ordering, append classification,
 rotation, strict witness and acknowledgement boundaries remain unchanged.
-`encode` retains contiguous batch framing and an independent byte oracle.
+The single-record path uses three stack views. A group borrows each record's
+payload and uses three views per record, avoiding another allocation of up
+to 8 MiB of contiguous bytes for an inline write. The test-only `encode`
+retains an independent contiguous byte oracle.
 `calculate_record_hash` shares the incremental checksum implementation.
 
 RealFile retries Interrupted, advances segment views after short writes and

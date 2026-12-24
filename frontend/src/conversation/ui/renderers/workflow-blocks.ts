@@ -2,7 +2,7 @@
  * Branch, queue and concluded goal-run DOM projections. Report loading remains
  * an injected port; queue and execution state stay authoritative.
  * Entry points: renderAutopilotRunNoticeBlock, renderBranchLaneHeader,
- * renderQueueStatusBlock, renderNativeQueueItem.
+ * renderQueueStatusBlock, renderNativeQueueItem, disposeGoalRecoveryNotice.
  * Dependencies: conversation-view-model, surface-contracts, ports, stable-dom,
  * localized-copy, text-blocks.
  */
@@ -17,6 +17,7 @@ import { directClassChild, preserveDetailsOpen } from './stable-dom';
 import { textFor } from './localized-copy';
 import { renderBackgroundCompletion } from './text-blocks';
 import { renderGoalRecoveryNotice } from './goal-recovery-notice';
+export { disposeGoalRecoveryNotice } from './goal-recovery-notice';
 
 export function renderAutopilotRunNoticeBlock(
   node: HTMLElement,
@@ -29,33 +30,43 @@ export function renderAutopilotRunNoticeBlock(
   }
   const labels: Record<Exclude<typeof block.value.reason, 'worker_lost'>, readonly [string, string]> = {
     yielded_to_human: ['autopilot.endedYielded',
-      'Autopilot stood down — you sent a message, so it stopped here'],
+      'Autonomous mode stood down — you sent a message, so it handed back control'],
     aborted_mid_vu: ['autopilot.endedAborted',
-      'Autopilot stopped — the turn was cancelled while it was working'],
+      'Autonomous mode stopped — the turn was cancelled while it was working'],
     superseded: ['autopilot.endedSuperseded',
-      'Autopilot stood down — a newer turn took over this conversation'],
+      'Autonomous mode stood down — a newer turn took over this conversation'],
     budget_exhausted: ['autopilot.endedBudget',
-      'Autopilot stopped early — it hit its turn budget (needs review)'],
+      'Autonomous mode paused — reached its step budget (needs review)'],
     no_progress: ['autopilot.endedNoProgress',
-      'Autopilot stopped early — it stopped making progress (needs review)'],
+      'Autonomous mode paused — no further measurable progress (needs review)'],
     stuck: ['autopilot.endedStuck',
-      'Autopilot stopped early — it was repeating itself (needs review)'],
+      'Autonomous mode paused — detected repeated steps (needs review)'],
     stalled: ['autopilot.endedStalled',
-      'Goal mode stopped — a full budget window passed with zero verified progress (needs review)'],
+      'Autonomous mode paused — no verified progress across a full budget window (needs review)'],
     vu_blocked: ['autopilot.endedBlocked',
-      'Goal mode blocked — the verifier declared a genuine impasse (needs review)'],
+      'Autonomous mode paused — hit a blocker that needs your decision'],
   };
   const document = node.ownerDocument;
   const notice = document.createElement('div');
+  const tone = block.value.reason === 'yielded_to_human' || block.value.reason === 'superseded'
+    ? 'info'
+    : 'warning';
   notice.className = 'ap-run-notice';
   notice.dataset.apNotice = '1';
   notice.dataset.apRunId = block.value.runId;
   notice.dataset.apReason = block.value.reason;
+  notice.dataset.apTone = tone;
+  const head = document.createElement('div');
+  head.className = 'ap-run-notice-head';
+  const badge = document.createElement('span');
+  badge.className = 'ap-run-notice-badge';
+  badge.textContent = textFor(ports, 'toolbar.autopilot', 'Autonomous');
   const label = document.createElement('span');
   label.className = 'ap-run-notice-label';
   const [key, fallback] = labels[block.value.reason];
   label.textContent = textFor(ports, key, fallback);
-  notice.appendChild(label);
+  head.append(badge, label);
+  notice.appendChild(head);
   /* The report panel shows for unsent replies (its historical home) and for
    * evidence-terminal reasons (stalled / vu_blocked), where the terminal
    * report IS the point. Content is the settings excerpt; when the durable
@@ -289,6 +300,7 @@ export function renderNativeQueueItem(
   header.className = 'message-header conversation-queue-item__header';
   const icon = document.createElement('span');
   icon.className = 'queue-item-icon';
+  icon.setAttribute('aria-hidden', 'true');
   icon.innerHTML = QUEUE_ITEM_ICON_SVG;
   const label = document.createElement('span');
   label.className = 'message-role';
@@ -316,12 +328,6 @@ export function renderNativeQueueItem(
     )} ${item.source.fromConv}`;
     header.appendChild(source);
   }
-  const cancel = document.createElement('button');
-  cancel.type = 'button';
-  cancel.className = 'msg-action-btn queue-item-cancel';
-  cancel.dataset.conversationAction = 'remove-queue';
-  cancel.textContent = textFor(ports, 'queue.cancelMsg', 'Cancel');
-  header.appendChild(cancel);
   const body = document.createElement('div');
   body.className = 'message-body conversation-queue-item__body';
   body.textContent = item.text || textFor(ports, 'queue.attachment', 'Attachment');
@@ -333,11 +339,19 @@ export function renderNativeQueueItem(
     item.source.hasRefs ? 'ref' : '',
     item.source.hasQuotes ? 'quote' : '',
   ].filter(Boolean);
-  if (attachmentKinds.length) {
-    const attachments = document.createElement('span');
+  const attachments = attachmentKinds.length
+    ? document.createElement('span')
+    : null;
+  if (attachments) {
     attachments.className = 'queue-item-attachments';
     attachments.textContent = attachmentKinds.join(' · ');
-    body.appendChild(attachments);
   }
-  node.replaceChildren(header, body);
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'msg-action-btn queue-item-cancel';
+  cancel.dataset.conversationAction = 'remove-queue';
+  cancel.textContent = textFor(ports, 'queue.cancelMsg', 'Cancel');
+  node.replaceChildren(...[header, body, attachments, cancel].filter(
+    (child): child is HTMLElement => child !== null,
+  ));
 }

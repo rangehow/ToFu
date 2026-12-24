@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { createProjectCoordinationSurface } from './project-coordination-surface';
 import type { ProjectCoordinationPorts } from './project-coordination';
 import type { CoordinatorProgressBoard, CoordinatorProgressState, CoordinatorReportState } from '../api/project-coordination.generated';
+import type { CoordinationSummary } from '../api/endpoint-registry/project';
 const locale = vi.hoisted(() => ({ language: 'en' }));
 vi.mock('../i18n', () => ({ t: (key: string) => (locale.language === 'en' ? key : `${locale.language}:${key}`) }));
 const BOARD: CoordinatorProgressBoard = { revision: 3, updatedAt: Date.UTC(2026, 10, 2, 8, 30), summary: 'Folder fix verified; trip research underway.',
@@ -11,7 +12,11 @@ const BOARD: CoordinatorProgressBoard = { revision: 3, updatedAt: Date.UTC(2026,
 function progressState(board: CoordinatorProgressBoard | null = BOARD, revision = 4): CoordinatorProgressState {
   return { projectPath: '/project', conversationId: 'leader', bindingRevision: revision, board };
 }
-function fixture(mode?: 'sidebar' | 'canvas') {
+function fixture(
+  mode?: 'sidebar' | 'canvas',
+  owner?: (path: string) => { kind: 'router' | 'watchdog' | 'project'; folderName?: string },
+  summary?: () => Promise<CoordinationSummary>,
+) {
   const sidebar = document.createElement('div'), canvas = document.createElement('div');
   document.body.replaceChildren(sidebar, canvas);
   let current = 'leader', path = '/project';
@@ -23,10 +28,11 @@ function fixture(mode?: 'sidebar' | 'canvas') {
       availability: 'available' as const, capabilities: { assign: false as const, sendMessage: false as const, steerSubagent: false } })),
     board: vi.fn(async () => ({ active: [], recentOutcomes: [] })),
     progress: { read: vi.fn(async () => progressState()) },
+    ...(summary ? { summary } : {}),
     conversations: () => [{ id: 'worker', title: 'Worker', turnCount: 2, coordinatorId: 'leader' }],
     bind: vi.fn(), navigate: vi.fn(), openEvidence: vi.fn(), subscribe: fn => { wake = fn; return unsubscribe; },
   };
-  const surface = createProjectCoordinationSurface({ sidebar, canvas, mode, scope: () => ({ ...ports, path, currentConversationId: current }),
+  const surface = createProjectCoordinationSurface({ sidebar, canvas, mode, owner, scope: () => ({ ...ports, path, currentConversationId: current }),
     sidebarPath: () => path, details, history, create });
   return { surface, sidebar, canvas, ports, details, history, create, unsubscribe, wake: (reason?: 'reconnect') => wake(reason),
     conversation: (id: string) => { current = id; }, path: (value: string) => { path = value; } };
@@ -295,6 +301,9 @@ it('pins only the task board atop the Coordinator chat: no sessions, references,
   // Folded to its one-line head by default: the sidebar already lists the work.
   expect(card.open).toBe(false);
   expect(card.querySelector('.coordinator-progress-summary')?.textContent).toBe(BOARD.summary);
+  card.open = true; card.dispatchEvent(new Event('toggle'));
+  const finishedFold = card.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!;
+  finishedFold.open = true; finishedFold.dispatchEvent(new Event('toggle'));
   expect([...card.querySelectorAll('.coordinator-progress-task-title')].map(node => node.textContent))
     .toEqual(['Research New Year homestays', 'Fix folder creation']);
   for (const retired of ['.coordination-work-list', '.coordination-topology', '.coordination-reference',
@@ -368,6 +377,10 @@ it('shows the board in its display translation once the server attaches one, in 
   }
   await vi.waitFor(() => expect(chat.canvas.querySelector('.coordinator-progress-summary')?.textContent)
     .toBe('文件夹修复已验证；正在调研行程。'));
+  const chatCard = chat.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
+  chatCard.open = true; chatCard.dispatchEvent(new Event('toggle'));
+  const finishedFold = chat.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!;
+  finishedFold.open = true; finishedFold.dispatchEvent(new Event('toggle'));
   expect([...chat.canvas.querySelectorAll('.coordinator-progress-task-title')].map(node => node.textContent))
     .toEqual(['调研新年民宿', 'Fix folder creation']);
   await vi.waitFor(() => expect(f.sidebar.querySelector<HTMLElement>('.coordination-leader')?.title)
@@ -389,6 +402,8 @@ it("shows an empty or unavailable board explicitly and never a previous binding'
   expect(f.canvas.querySelector('.coordinator-progress')?.getAttribute('data-state')).toBe('unavailable');
   expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('projectCoordination.boardUnavailable');
   vi.mocked(f.ports.progress!.read).mockResolvedValue(progressState());
+  const unavailableCard = f.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
+  unavailableCard.open = true; unavailableCard.dispatchEvent(new Event('toggle'));
   [...f.canvas.querySelectorAll('button')].find(button => button.textContent === 'projectCoordination.retry')!.click();
   await vi.waitFor(() => expect(f.canvas.querySelector('.coordinator-progress')?.getAttribute('data-state')).toBe('board'));
   f.surface.destroy();
@@ -731,7 +746,7 @@ it('repaints the canvas from settled project reads on a same-project switch, nev
   f.conversation('worker'); await surface.refresh();
   f.conversation('leader'); const coordinator = surface.refresh();
   const board = f.canvas.querySelector('.coordinator-progress');
-  expect(board?.textContent).toContain('Research New Year homestays');
+  expect(board?.textContent).toContain(BOARD.summary);
   expect(f.canvas.textContent).not.toContain('projectCoordination.returnCoordinator');
   await coordinator;
   expect(f.canvas.querySelector('.coordinator-progress')).toBe(board);
@@ -765,19 +780,21 @@ it("names the shown project's bound Coordinator only from that project's settled
 it('a language switch repaints the sidebar row and the pinned task board in the new language', async () => {
   const f = fixture(); await f.surface.refresh();
   const card = f.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
-  expect(card.querySelector('.coordinator-progress-title')?.textContent).toBe('coordinatorProgress.title');
+  // Owner fallback when no owner port/summary names one: the project directory name.
+  expect(card.querySelector('.coordinator-progress-title')?.textContent).toBe('coordinatorProgress.title · project');
   locale.language = 'zh';
   try {
     window.dispatchEvent(new CustomEvent('tofu:language-change', { detail: { language: 'zh' } }));
-    await vi.waitFor(() => expect(card.querySelector('.coordinator-progress-title')?.textContent).toBe('zh:coordinatorProgress.title'));
+    await vi.waitFor(() => expect(card.querySelector('.coordinator-progress-title')?.textContent).toBe('zh:coordinatorProgress.title · project'));
     // The same card stays mounted (fold and scroll survive); only its copy changes.
     expect(f.canvas.querySelector('.coordinator-progress')).toBe(card);
     expect(card.querySelector('.coordinator-progress-tally')?.textContent).toBe('zh:coordinatorProgress.sidebar.active');
+    card.open = true; card.dispatchEvent(new Event('toggle'));
     expect(card.querySelector('.coordinator-progress-task-status')?.textContent).toMatch(/^zh:coordinatorProgress\.status\./);
     expect([...card.querySelectorAll('.coordinator-progress-commands button')].map(button => button.textContent))
-      .toEqual(['zh:chat.bilingualOriginal', 'zh:coordinatorProgress.history']);
+      .toEqual(['zh:chat.bilingualOriginal', 'zh:coordinatorProgress.pruneAction', 'zh:coordinatorProgress.history']);
     const row = f.sidebar.querySelector<HTMLElement>('.coordination-leader')!;
-    expect(row.querySelector('.coordination-leader-label')?.textContent).toBe('zh:projectCoordination.coordinator');
+    expect(row.querySelector('.coordination-leader-label')?.textContent).toBe('project');
     expect(row.querySelector('.coordination-leader-meta')?.textContent).toBe('zh:coordinatorProgress.sidebar.active');
     expect(row.title).toMatch(/^zh:projectCoordination\.openCoordinator/);
   } finally { locale.language = 'en'; f.surface.destroy(); }
@@ -792,6 +809,8 @@ it('replaces request-scoped receipts, clears stale evidence during reads, and re
   vi.mocked(f.ports.progress!.read).mockResolvedValueOnce(state('a', 'worker-a'));
   try {
     await f.surface.refresh();
+    const card = f.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
+    card.open = true; card.dispatchEvent(new Event('toggle'));
     expect(f.canvas.querySelector('[data-assignment-id="assignment-a"]')).not.toBeNull();
     vi.mocked(f.ports.progress!.read).mockResolvedValueOnce(state('a', 'worker-a'));
     await f.surface.refresh(true);
@@ -821,6 +840,8 @@ it('passes per-task progress evidence to the board card', async () => {
       conversationId: 'worker', source: 'active_dispatch' }] });
   try {
     await f.surface.refresh();
+    const card = f.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
+    card.open = true; card.dispatchEvent(new Event('toggle'));
     expect(f.canvas.querySelector('[data-assignment-id="assignment"]')).not.toBeNull();
     expect(f.canvas.querySelector('.coordinator-progress-workers > summary')?.textContent)
       .toBe('projectCoordination.graph.status.running');
@@ -836,6 +857,8 @@ it.each(['network', 'timeout'])('retires receipts without losing confirmed bindi
   vi.mocked(f.ports.progress!.read).mockResolvedValue(state);
   try {
     await f.surface.refresh();
+    const card = f.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
+    card.open = true; card.dispatchEvent(new Event('toggle'));
     expect(f.canvas.querySelector('[data-assignment-id]')).not.toBeNull();
     vi.mocked(f.ports.binding).mockRejectedValueOnce(Object.assign(new Error(code), { code, status: 0 }));
     await f.surface.refresh(true);
@@ -1038,5 +1061,338 @@ it('surfaces stalled in_progress counts in the sidebar headline when progressEvi
     await f.surface.refresh();
     expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent)
       .toBe('coordinatorProgress.sidebar.active · coordinatorProgress.sidebar.stalled');
+  } finally { f.surface.destroy(); }
+});
+
+it('wires the 1-click prune action in the pinned task board to prune finished/orphaned tasks and refresh immediately', async () => {
+  const f = fixture('canvas');
+  const prune = vi.fn(async () => ({
+    pruned_count: 1,
+    pruned_completed: 1,
+    pruned_cancelled: 0,
+    pruned_orphans: 0,
+    remaining_count: 1,
+    revision: 3,
+    removed_titles: ['Fix folder creation'],
+  }));
+  f.ports.progress!.prune = prune;
+  try {
+    await f.surface.refresh();
+    const card = f.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
+    card.open = true; card.dispatchEvent(new Event('toggle'));
+    const btn = f.canvas.querySelector<HTMLButtonElement>('[data-action="prune-board"]');
+    expect(btn).not.toBeNull();
+    const cleanedBoard: CoordinatorProgressBoard = {
+      revision: 3,
+      updatedAt: Date.UTC(2026, 10, 2, 10, 0),
+      summary: 'Board cleaned',
+      tasks: [{ title: 'Check upload errors', status: 'in_progress' }],
+    };
+    vi.mocked(f.ports.progress!.read).mockResolvedValueOnce({
+      projectPath: '/project',
+      conversationId: 'leader',
+      bindingRevision: 4,
+      board: cleanedBoard,
+    });
+    btn!.click();
+    await vi.waitFor(() => expect(prune).toHaveBeenCalledWith({
+      path: '/project',
+      prune_completed: true,
+      prune_cancelled: true,
+      prune_orphaned_dispatches: true,
+    }));
+    await vi.waitFor(() => expect(f.canvas.querySelector('[data-action="prune-board"]')).toBeNull());
+    expect(f.canvas.querySelector('.coordinator-progress-summary')?.textContent).toBe('Board cleaned');
+  } finally { f.surface.destroy(); }
+});
+
+it('skips reading .coordinator-progress-body.scrollTop on paint while the board is folded, and preserves scroll when open', async () => {
+  const f = fixture('canvas');
+  try {
+    await f.surface.refresh();
+    const card = f.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
+    expect(card.open).toBe(false);
+    const body = card.querySelector<HTMLElement>('.coordinator-progress-body')!;
+    let storedScroll = 64;
+    const scrollGet = vi.fn(() => storedScroll);
+    const scrollSet = vi.fn((value: number) => { storedScroll = value; });
+    Object.defineProperty(body, 'scrollTop', { configurable: true, get: scrollGet, set: scrollSet });
+
+    vi.mocked(f.ports.progress!.read).mockResolvedValueOnce(progressState({ ...BOARD, revision: 4, summary: 'Folded update' }));
+    await f.surface.refresh(true);
+    expect(card.querySelector('.coordinator-progress-summary')?.textContent).toBe('Folded update');
+    expect(scrollGet).not.toHaveBeenCalled();
+    expect(scrollSet).not.toHaveBeenCalled();
+
+    card.open = true;
+    card.dispatchEvent(new Event('toggle'));
+    vi.mocked(f.ports.progress!.read).mockResolvedValueOnce(progressState({ ...BOARD, revision: 5, summary: 'Open update' }));
+    await f.surface.refresh(true);
+    expect(card.querySelector('.coordinator-progress-summary')?.textContent).toBe('Open update');
+    expect(scrollGet).toHaveBeenCalledTimes(1);
+    expect(scrollSet).toHaveBeenCalledWith(64);
+  } finally { f.surface.destroy(); }
+});
+
+it('fast-rejects unread report acknowledgement without calling checkVisibility() when hidden by #/world dataset or hidden attribute', async () => {
+  const f = fixture('canvas');
+  const markRead = vi.fn(async () => reportState('report-A', false));
+  f.ports.reports = { read: vi.fn(async () => reportState()), markRead };
+  const checkVisibility = vi.fn(() => true);
+  Object.defineProperty(f.canvas, 'checkVisibility', { configurable: true, value: checkVisibility });
+  try {
+    document.body.dataset.workspace = 'world';
+    delete document.body.dataset.conversationDock;
+    await f.surface.refresh();
+    expect(markRead).not.toHaveBeenCalled();
+    expect(checkVisibility).not.toHaveBeenCalled();
+
+    document.body.dataset.conversationDock = 'brief';
+    document.dispatchEvent(new Event('visibilitychange'));
+    await Promise.resolve();
+    expect(markRead).not.toHaveBeenCalled();
+    expect(checkVisibility).not.toHaveBeenCalled();
+
+    document.body.dataset.conversationDock = 'chat';
+    f.canvas.hidden = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await Promise.resolve();
+    expect(markRead).not.toHaveBeenCalled();
+    expect(checkVisibility).not.toHaveBeenCalled();
+
+    f.canvas.hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await Promise.resolve();
+    expect(checkVisibility).toHaveBeenCalledTimes(1);
+    expect(markRead).toHaveBeenCalledTimes(1);
+  } finally {
+    delete document.body.dataset.workspace;
+    delete document.body.dataset.conversationDock;
+    f.canvas.hidden = false;
+    f.surface.destroy();
+  }
+});
+
+it('lazy-loads paper showcase, worker model, and resource charter only for Coordinator chats and fences stale/rejected showcase loads', async () => {
+  vi.resetModules();
+  let gateActive = false;
+  let releaseShowcase!: () => void;
+  const showcaseGate = new Promise<void>(resolve => { releaseShowcase = resolve; });
+  const loads = { workerModel: 0, resourceCharter: 0, showcase: 0, showcaseCreated: 0 };
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.doMock('./router-worker-model', () => {
+    loads.workerModel += 1;
+    return {
+      createRouterWorkerModel: () => {
+        const el = document.createElement('div');
+        el.className = 'router-worker-model';
+        return { el, destroy() { el.remove(); } };
+      },
+    };
+  });
+  vi.doMock('./router-resource-charter', () => {
+    loads.resourceCharter += 1;
+    return {
+      createRouterResourceCharter: () => {
+        const el = document.createElement('div');
+        el.className = 'router-resource-charter';
+        return { el, destroy() { el.remove(); } };
+      },
+    };
+  });
+  vi.doMock('./paper/project-paper-showcase', async () => {
+    loads.showcase += 1;
+    if (gateActive) await showcaseGate;
+    return {
+      createProjectPaperShowcase: () => {
+        loads.showcaseCreated += 1;
+        const el = document.createElement('section');
+        el.className = 'paper-project-showcase';
+        return { el, setProjectPath() {}, setExpanded() {}, refresh() {}, destroy() { el.remove(); } };
+      },
+    };
+  });
+  try {
+    const { createProjectCoordinationSurface: createFreshSurface } = await import('./project-coordination-surface');
+    gateActive = true;
+    const sidebar = document.createElement('div'), canvas = document.createElement('div');
+    document.body.replaceChildren(sidebar, canvas);
+    let current = 'ordinary';
+    const surface = createFreshSurface({
+      sidebar, canvas, mode: 'canvas',
+      scope: () => ({
+        path: '/project', currentConversationId: current, currentPath: () => '/project', currentConversation: () => current,
+        binding: async () => ({ projectPath: '/project', conversationId: 'leader', revision: 4,
+          availability: 'available', capabilities: { assign: false, sendMessage: false, steerSubagent: false } }),
+        board: async () => ({ active: [], recentOutcomes: [] }),
+        progress: { read: async () => progressState() },
+        bind: vi.fn(), navigate: vi.fn(), openEvidence: vi.fn(),
+      }),
+      sidebarPath: () => '/project', details: vi.fn(), history: vi.fn(), create: vi.fn(),
+    });
+    await surface.refresh();
+    expect(loads).toEqual({ workerModel: 0, resourceCharter: 0, showcase: 0, showcaseCreated: 0 });
+
+    current = 'leader';
+    await surface.refresh();
+    expect(loads.workerModel).toBe(1);
+    expect(loads.resourceCharter).toBe(1);
+    await vi.waitFor(() => expect(loads.showcase).toBe(1));
+    // Switching away before the showcase import resolves fences the stale mount.
+    current = 'ordinary';
+    await surface.refresh();
+    releaseShowcase();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(loads.showcaseCreated).toBe(0);
+    surface.destroy();
+
+    // A rejected showcase import logs a warning without leaking an unhandled rejection.
+    vi.resetModules();
+    vi.doMock('./paper/project-paper-showcase', () => Promise.reject(new Error('chunk unavailable')));
+    const { createProjectCoordinationSurface: createRejectSurface } = await import('./project-coordination-surface');
+    const rejCanvas = document.createElement('div');
+    document.body.replaceChildren(rejCanvas);
+    const rejSurface = createRejectSurface({
+      sidebar: document.createElement('div'), canvas: rejCanvas, mode: 'canvas',
+      scope: () => ({
+        path: '/project', currentConversationId: 'leader', currentPath: () => '/project', currentConversation: () => 'leader',
+        binding: async () => ({ projectPath: '/project', conversationId: 'leader', revision: 4,
+          availability: 'available', capabilities: { assign: false, sendMessage: false, steerSubagent: false } }),
+        board: async () => ({ active: [], recentOutcomes: [] }),
+        progress: { read: async () => progressState() },
+        bind: vi.fn(), navigate: vi.fn(), openEvidence: vi.fn(),
+      }),
+      sidebarPath: () => '/project', details: vi.fn(), history: vi.fn(), create: vi.fn(),
+    });
+    await rejSurface.refresh();
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(
+      '[ProjectCoordination] paper showcase unavailable', expect.any(Error),
+    ));
+    rejSurface.destroy();
+  } finally {
+    releaseShowcase?.();
+    vi.doUnmock('./router-worker-model');
+    vi.doUnmock('./router-resource-charter');
+    vi.doUnmock('./paper/project-paper-showcase');
+    warn.mockRestore();
+  }
+}, 15_000);
+
+function ownerSummary(options: { routerTitle?: string; projectTitle?: string } = {}): CoordinationSummary {
+  const base = { bindingRevision: 1, availability: 'available' as const, busy: false, activeWorkers: 0, deskStatuses: [],
+    trophies: [], latestReport: null, progress: null, openQuestionsCount: 0, openQuestions: [] };
+  return {
+    router: { ...base, kind: 'router' as const, projectPath: '/router', conversationId: 'router',
+      ...(options.routerTitle !== undefined ? { coordinatorTitle: options.routerTitle } : {}) },
+    watchdog: null,
+    projects: [{ ...base, kind: 'project' as const, projectPath: '/project', conversationId: 'leader',
+      ...(options.projectTitle !== undefined ? { coordinatorTitle: options.projectTitle } : {}) }],
+  };
+}
+
+it('names the owning coordinator on the board heading and sidebar row from the summary, router vs project', async () => {
+  const router = fixture(undefined, () => ({ kind: 'router' }), async () => ownerSummary({ routerTitle: '总舵手', projectTitle: 'ToFu 负责人' }));
+  try {
+    await router.surface.refresh();
+    await vi.waitFor(() => expect(router.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('总舵手'));
+    expect(router.canvas.querySelector('.coordinator-progress-title')?.textContent).toBe('coordinatorProgress.title · 总舵手');
+    expect(router.canvas.querySelector('.coordinator-progress-overview-entry')?.textContent).toBe('coordinatorProgress.overviewEntry');
+  } finally { router.surface.destroy(); }
+  const project = fixture('sidebar', () => ({ kind: 'project', folderName: 'ToFu' }), async () => ownerSummary({ routerTitle: '总舵手', projectTitle: 'ToFu 负责人' }));
+  try {
+    await project.surface.refresh();
+    await vi.waitFor(() => expect(project.sidebar.querySelector('.coordination-leader-label')?.textContent).toBe('ToFu · ToFu 负责人'));
+  } finally { project.surface.destroy(); }
+});
+
+it('falls back to role and folder labels when the coordinator summary is unavailable, then repaints when it arrives', async () => {
+  const rejected = fixture(undefined, () => ({ kind: 'router' }), async () => { throw new Error('offline'); });
+  try {
+    await rejected.surface.refresh();
+    await vi.waitFor(() => expect(rejected.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('globalRouter.entry'));
+    expect(rejected.canvas.querySelector('.coordinator-progress-title')?.textContent).toBe('coordinatorProgress.title · globalRouter.entry');
+  } finally { rejected.surface.destroy(); }
+  let finish!: (value: CoordinationSummary) => void;
+  const slow = fixture(undefined, () => ({ kind: 'project', folderName: 'ToFu' }),
+    () => new Promise<CoordinationSummary>(resolve => { finish = resolve; }));
+  try {
+    await slow.surface.refresh();
+    expect(slow.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('ToFu');
+    finish(ownerSummary({ projectTitle: 'ToFu 队长' }));
+    await vi.waitFor(() => expect(slow.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('ToFu · ToFu 队长'));
+  } finally { slow.surface.destroy(); }
+});
+
+
+it('localizes the built-in Project coordinator title in the sidebar row and board heading', async () => {
+  const f = fixture(undefined, () => ({ kind: 'project', folderName: 'tofu' }), async () => ownerSummary({ projectTitle: 'Project coordinator' }));
+  locale.language = 'zh';
+  try {
+    await f.surface.refresh();
+    await vi.waitFor(() => expect(f.sidebar.querySelector('.coordination-leader-label')?.textContent).toBe('tofu · zh:projectCoordination.coordinator'));
+    expect(f.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('tofu · zh:projectCoordination.coordinator');
+    expect(f.canvas.querySelector('.coordinator-progress-title')?.textContent).toBe('zh:coordinatorProgress.title · tofu · zh:projectCoordination.coordinator');
+  } finally { locale.language = 'en'; f.surface.destroy(); }
+});
+
+it('distinguishes two projects sharing one coordinatorTitle in the sidebar row and card heading', async () => {
+  const base = { bindingRevision: 1, availability: 'available' as const, busy: false, activeWorkers: 0, deskStatuses: [],
+    trophies: [], latestReport: null, progress: null, openQuestionsCount: 0, openQuestions: [] };
+  const sharedTitle = 'Project coordinator';
+  const twoProjects = async (): Promise<CoordinationSummary> => ({
+    router: null, watchdog: null,
+    projects: [
+      { ...base, kind: 'project' as const, projectPath: '/project', conversationId: 'leader', coordinatorTitle: sharedTitle },
+      { ...base, kind: 'project' as const, projectPath: '/other', conversationId: 'leader', coordinatorTitle: sharedTitle },
+    ],
+  });
+  const ownerFor = (path: string) => ({ kind: 'project' as const, folderName: path === '/other' ? 'Other' : 'ToFu' });
+  const f = fixture(undefined, ownerFor, twoProjects);
+  try {
+    await f.surface.refresh();
+    await vi.waitFor(() => expect(f.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('ToFu · Project coordinator'));
+    expect(f.canvas.querySelector('.coordinator-progress-title')?.textContent).toBe('coordinatorProgress.title · ToFu · Project coordinator');
+    f.path('/other');
+    await f.surface.refresh(true);
+    await vi.waitFor(() => expect(f.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('Other · Project coordinator'));
+    expect(f.canvas.querySelector('.coordinator-progress-title')?.textContent).toBe('coordinatorProgress.title · Other · Project coordinator');
+  } finally { f.surface.destroy(); }
+});
+
+it('follows prune_limits with a prune_cancelled archive request when limit rows were marked cancelled in place', async () => {
+  const f = fixture('canvas');
+  const KEY_LIMIT = '5'.repeat(32);
+  const limitBoard: CoordinatorProgressBoard = {
+    revision: 6, updatedAt: Date.UTC(2026, 10, 2, 12, 0), summary: 'One terminal limit',
+    tasks: [
+      {
+        title: 'Retired rack limit', status: 'pending',
+        blocker: { kind: 'needs_external_resource', resource: 'Retired rack', check: 'ssh', unavailable: true, limit: 'Decommissioned' },
+      },
+    ],
+  };
+  vi.mocked(f.ports.progress!.read).mockResolvedValue({
+    projectPath: '/project', conversationId: 'leader', bindingRevision: 4,
+    board: limitBoard, taskKeys: [KEY_LIMIT],
+    progressEvidence: [{ taskKey: KEY_LIMIT, status: 'pending', phase: 'limit', waitKind: 'terminal_limit', live: false }],
+  });
+  const prune = vi.fn(async (payload: { prune_cancelled?: boolean }) => payload.prune_cancelled
+    ? { pruned_count: 1, pruned_completed: 0, pruned_cancelled: 1, pruned_limits: 0, pruned_orphans: 0, remaining_count: 0, revision: 8, removed_titles: ['Retired rack limit'] }
+    : { pruned_count: 0, pruned_completed: 0, pruned_cancelled: 0, pruned_limits: 0, pruned_orphans: 0, remaining_count: 1, revision: 7, removed_titles: [] });
+  f.ports.progress!.prune = prune;
+  try {
+    await f.surface.refresh();
+    const card = f.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress')!;
+    card.open = true; card.dispatchEvent(new Event('toggle'));
+    f.canvas.querySelector<HTMLButtonElement>('[data-action="archive-limits"]')!.click();
+    await vi.waitFor(() => expect(prune).toHaveBeenCalledTimes(2));
+    expect(prune).toHaveBeenNthCalledWith(1, {
+      path: '/project',
+      prune_completed: false,
+      prune_cancelled: false,
+      prune_limits: true,
+      prune_orphaned_dispatches: false,
+    });
+    expect(prune).toHaveBeenNthCalledWith(2, { path: '/project', prune_cancelled: true });
   } finally { f.surface.destroy(); }
 });

@@ -257,7 +257,7 @@ After authority close all eight processes had one thread and RSS between
 52,312 and 52,672 KiB. This short lifecycle observation does not establish
 long-running memory behavior. Raw samples, full fingerprints, manifests,
 candidate patch, frozen builds and all validation logs are retained under
-`data/benchmarks/tofudb-native-read-cost-20261019/`; `summary.json` contains
+`data/benchmarks/`; `summary.json` contains
 per-leg and pooled statistics, and `analysis.md` records the failed checks too.
 The unchanged candidate passed 22 focused native tests, 29 Python oracle and
 lifecycle tests, and a quiet full native gate (2007 passed, nine ignored).
@@ -265,7 +265,7 @@ An earlier full run during compilation failed one existing immediate-warm-hit
 assertion before fault injection; its log and successful unchanged reruns are
 retained. Passing correctness checks does not waive the latency rejection.
 
-The retained `benchmarks/tofudb_cached_read.py` uses disposable strict
+The retained benchmarks/ (retired to git history) uses disposable strict
 authorities. First-use has 512 distinct reads per leg without result-cache
 warmup; warm point has 20,000 reads of 64 keys after three complete warmup
 passes. The larger bodies contain escaping, Unicode and nested values; 64/512

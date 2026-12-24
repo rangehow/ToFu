@@ -1,7 +1,8 @@
-//! `operations_pkg/_turns_write.py`: turn/attempt creation, queue binding,
+//! `operations_pkg/_turns_write`: turn/attempt creation, queue binding,
 //! steer, settled append, attempt lifecycle and projection edits.
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::automation::{
     enqueue_task_started, execution_witness, start_context_is_valid, TaskStart, WORKER_EXECUTION_CONFIG_KEY,
@@ -12,14 +13,14 @@ use super::core::{
     turn_identity, turn_public, upsert_turn_search_row, value_in, Obj,
 };
 use super::head::{advance_unchanged_revision, delete_checkpoint, projection_map};
-use super::lifecycle::{delete_turn_row_set, turn_deletion_closure, RowSet};
+use super::lifecycle::{delete_turn_row_set, turn_deletion_closure, turn_row_is_live, RowSet};
 use super::normalize::{background_command_completion, normalize_projection_document};
 use super::patch::build_projection_patch;
 use super::read::{conversation_revision, prune_turn_tombstones};
-use super::worker::require_conversation_publication_claim;
 use crate::codec::{dump, dump_param, load, py_eq};
 use crate::error::{fail, internal, OpResult};
 use crate::json::{python_str, truthy};
+use crate::ops::worker_jobs::{AfterCancel, Publication};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{json_param, Row, Session, SqlValue};
@@ -171,6 +172,9 @@ fn ensure_turn_conversation_header(session: &Session<'_>, payload: &Payload) -> 
     let defaults = if truthy(raw_defaults) { as_obj(raw_defaults) } else { Obj::new() };
     let now = payload_now(payload)?;
     let rev = match conversation {
+        Some(_) if get(payload, "require_new_conversation") == &Value::Bool(true) => {
+            return fail("turn_lane_advanced", "The conversation changed before admission.");
+        }
         Some(row) => row.int("rev")?,
         None => {
             if !truthy(get(&defaults, "allowCreate")) {
@@ -209,9 +213,10 @@ fn ensure_turn_conversation_header(session: &Session<'_>, payload: &Payload) -> 
         let mut settings = loaded_obj_or_empty(current.get("settings_json"))?;
         let mut incoming = incoming.clone();
         incoming.shift_remove("activeTaskId");
-        for (key, value) in incoming {
-            settings.insert(key, value);
+        for (key, value) in &incoming {
+            settings.insert(key.clone(), value.clone());
         }
+        tofu_contracts::conversation_settings::normalize_conversation_model_choice(&mut settings, Some(&incoming));
         session.execute(
             "UPDATE storage_conversations SET settings_json=?,updated_at_ms=? WHERE id=? AND user_id=?",
             &params![dump_param(&Value::Object(settings))?, now, conv_id, user_id],
@@ -220,10 +225,62 @@ fn ensure_turn_conversation_header(session: &Session<'_>, payload: &Payload) -> 
     Ok((rev, now))
 }
 
+/// Inspect the same open Attempt lane used by Turn admission.
+pub(crate) fn lane_has_live_attempt(
+    session: &Session<'_>,
+    user_id: i64,
+    conv_id: &str,
+    lane_id: &str,
+) -> OpResult<bool> {
+    let live = session.fetch_one(
+        &format!(
+            "SELECT t.* FROM storage_conversation_turns AS t JOIN storage_generation_attempts AS a ON a.attempt_id=t.current_attempt_id WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? AND a.status IN ('pending','running') AND a.queue_state='' AND NOT {} ORDER BY t.ordinal DESC LIMIT 1",
+            super::core::FINISHED_ATTEMPT_SQL
+        ),
+        &params![
+            conv_id,
+            user_id,
+            lane_id,
+            super::core::WORKER_TERMINAL_STATES[0],
+            super::core::WORKER_TERMINAL_STATES[1],
+            super::core::WORKER_TERMINAL_STATES[2],
+        ],
+    )?;
+    Ok(live.is_some())
+}
+
 /// `_turn_create_pair`.
 pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if get(payload, "dispatch_mode") == super::project_birth::MODE {
+        return super::project_birth::create_pair(session, payload);
+    }
+    create_pair(session, payload)
+}
+
+pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    create_pair_owned(session, payload, None)
+}
+
+pub(super) fn create_deadline_pair(
+    session: &Session<'_>,
+    payload: &Payload,
+    job: &tofu_contracts::coordinator_deadline::Job,
+) -> OpResult<Value> {
+    create_pair_owned(session, payload, Some(job))
+}
+
+fn create_pair_owned(
+    session: &Session<'_>,
+    payload: &Payload,
+    deadline: Option<&tofu_contracts::coordinator_deadline::Job>,
+) -> OpResult<Value> {
+    use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
+
     let (conv_id, user_id) = turn_identity(payload)?;
-    let dispatch_mode = attempt_dispatch_mode(payload)?;
+    let planner_dispatch =
+        get(payload, "dispatch_mode") == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
+    let mut dispatch_mode =
+        if planner_dispatch { "conversation_executor".to_owned() } else { attempt_dispatch_mode(payload)? };
     let command_id = required_text(payload, "command_id", 256)?;
     let lane_id = text_or(get(payload, "lane_id"), "main");
     let input_actor = text_or(get(payload, "input_actor"), "human");
@@ -242,6 +299,83 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     let queue_id = super::normalize::py_strip(&text(get(&binding, "queueId"))).to_owned();
     if !queue_id.is_empty() && (queue_id.chars().count() > 256 || input_actor != "human") {
         return fail("database_protocol_error", "Invalid queue binding");
+    }
+    let dispatch_worker = match get(payload, "dispatch_worker") {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        _ => return fail("database_protocol_error", "dispatch_worker requires a boolean"),
+    };
+    // Same contract as the canonical authority: `dispatch_worker` already names
+    // direct conversation-executor admission, so an omitted `dispatch_mode` is
+    // normalized instead of refused, and only a real queue binding or a foreign
+    // declared mode stays a protocol error. Both authorities read the shared
+    // contract resolver so the two wire values cannot drift apart.
+    dispatch_mode =
+        tofu_contracts::conversation_dispatch::resolved_dispatch_mode(&dispatch_mode, dispatch_worker).to_owned();
+    if dispatch_worker
+        && (dispatch_mode != tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE
+            || !queue_id.is_empty())
+    {
+        return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
+    }
+    let dispatch_principal = payload.get("dispatch_principal");
+    if planner_dispatch
+        && (!dispatch_worker
+            || input_actor != "human"
+            || dispatch_principal.is_none()
+            || !tofu_contracts::conversation_dispatch::managed_planner(
+                &get(payload, "config")["planMode"],
+                &output_actor,
+                &text_or(get(payload, "kind"), "reply"),
+            ))
+    {
+        return fail("database_protocol_error", "Invalid managed Planner Turn admission");
+    }
+    let invalid_agent =
+        |_| crate::error::StorageError::new("database_protocol_error", "Invalid automation Agent Turn birth");
+    let automation_agent: Option<QueueClaim> = payload
+        .get(QUEUE_FIELD)
+        .map(|value| serde_json::from_value(value.clone()).map_err(invalid_agent))
+        .transpose()?;
+    let agent_binding: Option<AttemptBinding> = get(payload, "config")
+        .get(ATTEMPT_FIELD)
+        .map(|value| serde_json::from_value(value.clone()).map_err(invalid_agent))
+        .transpose()?;
+    if automation_agent.is_some() != agent_binding.is_some()
+        || (automation_agent.is_some()
+            && (!dispatch_worker || input_actor != "virtual_user" || dispatch_principal.is_none()))
+    {
+        return fail("database_protocol_error", "Invalid automation Agent Turn birth");
+    }
+    if !matches!(get(payload, "require_new_conversation"), Value::Null | Value::Bool(_)) {
+        return fail("database_protocol_error", "require_new_conversation requires a boolean");
+    }
+    if let Some(job) = deadline {
+        if !dispatch_worker
+            || automation_agent.is_some()
+            || input_actor != "virtual_user"
+            || lane_id != "main"
+            || get(payload, "conversation_id").as_str() != Some(job.scope.coordinator_id.as_str())
+            || get(payload, "user_id") != job.scope.owner
+            || dispatch_principal != Some(&job.principal(None))
+            || get(payload, "config") != &Value::Object(job.reply_config())
+            || get(payload, "input_projection")["origin"]["initiator"] != "proactive"
+        {
+            return fail("database_protocol_error", "Invalid Coordinator deadline principal");
+        }
+    } else if let Some(principal) = dispatch_principal {
+        let identity = &get(payload, "config")["_conversationExecutionIdentity"];
+        if automation_agent.is_none()
+            && (!dispatch_worker
+                || input_actor != "human"
+                || principal["kind"] != "user"
+                || identity["version"] != 1
+                || identity["attended"] != true
+                || identity["principal"] != *principal)
+        {
+            return fail("database_protocol_error", "Worker admission principal does not match the attended Turn");
+        }
+        super::dispatch::validate_dispatch_principal(principal, user_id)?;
     }
     let existing = session.fetch_one(
         "SELECT a.attempt_id, a.turn_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id WHERE a.conversation_id=? AND a.command_id=? AND t.user_id=?",
@@ -297,6 +431,33 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
         }
         return Ok(Value::Object(result));
     }
+    if let Some(scope) = get(payload, "config").get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE) {
+        let scope: tofu_contracts::coordinator_report::ReportScope = serde_json::from_value(scope.clone())
+            .map_err(|_| crate::error::StorageError::protocol("Invalid Coordinator Turn scope"))?;
+        if scope.owner != user_id as u64
+            || scope.coordinator_id != conv_id
+            || lane_id != "main"
+            || input_actor != "human"
+            || output_actor != "assistant"
+            || dispatch_principal.is_none()
+            || get(payload, "require_new_conversation") == true
+        {
+            return fail(
+                "database_protocol_error",
+                "Coordinator scope requires an attended reply in its current conversation",
+            );
+        }
+        super::coordinator_report::require_scope(session, &scope)?;
+    }
+    if pending_stop_matches(
+        session,
+        user_id,
+        &conv_id,
+        get(payload, "config").get("_dispatchRequestStartedAtMs"),
+        now_ms(),
+    )? {
+        return Ok(json!({"aborted": true}));
+    }
     let (conversation_rev, now) = ensure_turn_conversation_header(session, payload)?;
     let parent_turn_id = get(payload, "parent_turn_id").clone();
     let mut parent: Option<Row> = None;
@@ -330,32 +491,17 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
             return fail("turn_lane_advanced", "The recovery source changed.");
         }
     }
-    if (input_actor == "human" && queue_id.is_empty()) || truthy(get(payload, "require_lane_idle")) {
-        let live = session.fetch_one(
-            &format!(
-                "SELECT t.* FROM storage_conversation_turns AS t JOIN storage_generation_attempts AS a ON a.attempt_id=t.current_attempt_id WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? AND a.status IN ('pending','running') AND a.queue_state='' AND NOT {} ORDER BY t.ordinal DESC LIMIT 1",
-                super::core::FINISHED_ATTEMPT_SQL
-            ),
-            &params![
-                conv_id.clone(),
-                user_id,
-                lane_id.clone(),
-                super::core::WORKER_TERMINAL_STATES[0],
-                super::core::WORKER_TERMINAL_STATES[1],
-                super::core::WORKER_TERMINAL_STATES[2],
-            ],
-        )?;
-        if live.is_some() {
-            return fail("turn_in_progress", "This lane already has a live generation attempt.");
-        }
+    if ((input_actor == "human" && queue_id.is_empty()) || truthy(get(payload, "require_lane_idle")))
+        && lane_has_live_attempt(session, user_id, &conv_id, &lane_id)?
+    {
+        return fail("turn_in_progress", "This lane already has a live generation attempt.");
     }
     let require_parent_not_stopped = truthy(get(payload, "require_parent_not_stopped"));
-    let mut tail: Option<Row> = None;
+    let tail = session.fetch_one(
+        "SELECT turn_id,ordinal,status,settlement_json FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? ORDER BY ordinal DESC LIMIT 1",
+        &params![conv_id.clone(), user_id, lane_id.clone()],
+    )?;
     if truthy(get(payload, "require_parent_is_lane_tail")) || require_parent_not_stopped {
-        tail = session.fetch_one(
-            "SELECT turn_id,status,settlement_json FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? ORDER BY ordinal DESC LIMIT 1",
-            &params![conv_id.clone(), user_id, lane_id.clone()],
-        )?;
         let matches_parent = match &tail {
             Some(tail) => py_eq(&tail.get("turn_id").to_json()?, &parent_turn_id),
             None => false,
@@ -397,19 +543,41 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
         value @ Value::Object(_) => value.clone(),
         _ => json!({"content": ""}),
     };
-    let input_projection = normalize_projection_document(&input_projection)?;
-    session.fetch_one(
-        "SELECT 1 AS present FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? LIMIT 1",
-        &params![conv_id.clone(), user_id, lane_id.clone()],
-    )?;
-    let ordinal_row = session.fetch_one(
-        "SELECT COALESCE(MAX(ordinal), -1) AS ordinal FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=?",
-        &params![conv_id.clone(), user_id, lane_id.clone()],
-    )?;
-    let base_ordinal = ordinal_row.map(|row| row.int("ordinal")).transpose()?.unwrap_or(-1);
-    let input_turn_id = uuid4();
-    let output_turn_id = uuid4();
-    let attempt_id = uuid4();
+    let mut input_projection = normalize_projection_document(&input_projection)?;
+    if agent_binding.as_ref().is_some_and(|binding| {
+        use sha2::{Digest, Sha256};
+        !binding.matches_objective(&input_projection["content"], |bytes| format!("{:x}", Sha256::digest(bytes)))
+    }) {
+        return fail("database_conflict", "Automation Agent objective changed");
+    }
+    if dispatch_principal.is_some() {
+        use tofu_contracts::turn_attachments::TurnAttachmentKind;
+        for (field, kind) in [
+            ("attachments", TurnAttachmentKind::Document),
+            ("images", TurnAttachmentKind::Image),
+            ("videos", TurnAttachmentKind::Video),
+        ] {
+            if let Some(attachments) = input_projection.get(field).filter(|input| kind.requires_retention(input)) {
+                let retained = crate::ops::knowledge::retain_turn_attachments(session, user_id, kind, attachments)?;
+                input_projection.insert(field.into(), Value::Array(retained));
+            }
+        }
+    }
+    let base_ordinal = match &tail {
+        Some(row) => row.int("ordinal")?,
+        None => -1,
+    };
+    let effective_parent_turn_id = if truthy(&parent_turn_id) {
+        parent_turn_id.clone()
+    } else {
+        tail.as_ref().map(|row| row.get("turn_id").to_json()).transpose()?.unwrap_or(Value::Null)
+    };
+    let ids = agent_binding.map(|binding| {
+        use sha2::{Digest, Sha256};
+        binding.attempt_ids(|bytes| format!("{:x}", Sha256::digest(bytes)))
+    });
+    let (input_turn_id, output_turn_id, attempt_id) =
+        ids.map(|ids| (ids.input_turn, ids.output_turn, ids.attempt)).unwrap_or_else(|| (uuid4(), uuid4(), uuid4()));
     let input_attempt_id = if input_actor != "human" { Some(uuid4()) } else { None };
     let input_presentation = text_or(get(payload, "input_presentation_id"), &format!("{command_id}:input"));
     let output_presentation = text_or(get(payload, "output_presentation_id"), &format!("{command_id}:output"));
@@ -430,7 +598,7 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
             SqlValue::Integer(user_id),
             SqlValue::Text(input_presentation),
             SqlValue::Text(lane_id.clone()),
-            json_param(&parent_turn_id)?,
+            json_param(&effective_parent_turn_id)?,
             SqlValue::Integer(base_ordinal + 1),
             SqlValue::Text(input_actor.clone()),
             SqlValue::Text(text_or(get(payload, "input_kind"), "input")),
@@ -610,6 +778,28 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
         "UPDATE storage_conversations SET rev=?, updated_at_ms=? WHERE id=? AND user_id=?",
         &params![revision, now, conv_id.clone(), user_id],
     )?;
+    let (revision, dispatch_events) = if dispatch_worker {
+        let mut dispatch = json!({
+            "attempt_id": attempt_id,
+            "user_id": user_id,
+            "now_ms": now,
+            "principal": dispatch_principal.cloned().unwrap_or_else(|| json!({
+                "kind": "user", "subject_id": format!("user:{user_id}"),
+                "owner_user_id": user_id, "tenant_id": null, "scopes": [],
+            })),
+        });
+        if let Some(claim) = automation_agent {
+            dispatch[QUEUE_FIELD] = json!(claim);
+            dispatch.as_object_mut().expect("queue dispatch fields").remove("now_ms");
+        }
+        let dispatched = super::dispatch::turn_attempt_dispatch_worker(session, &as_obj(&dispatch))?;
+        if !dispatched["attempt"].is_object() {
+            return internal("Created attempt was not dispatched");
+        }
+        (conversation_revision(session, &conv_id, user_id)?, Some(dispatched["_conversationSyncAttemptEvents"].clone()))
+    } else {
+        (revision, None)
+    };
     let input_row = fetch_turn(session, &SqlValue::Text(input_turn_id))?;
     let output_row = fetch_turn(session, &SqlValue::Text(output_turn_id))?;
     let attempt_row = fetch_attempt(session, &SqlValue::Text(attempt_id))?;
@@ -625,7 +815,10 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     result.insert("conversationRevision".into(), Value::from(revision));
     result.insert("streamCursor".into(), json!(1));
     result.insert("idempotentReplay".into(), json!(false));
-    result.insert("_needsStart".into(), Value::Bool(queue_id.is_empty()));
+    result.insert("_needsStart".into(), Value::Bool(queue_id.is_empty() && !dispatch_worker));
+    if let Some(events) = dispatch_events {
+        result.insert("_conversationSyncAttemptEvents".into(), events);
+    }
     if let Some(queue_row) = queue_row {
         result.insert("queued".into(), json!(true));
         result.insert("queueId".into(), Value::String(queue_id));
@@ -813,6 +1006,14 @@ pub fn turn_queue_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<V
 
 /// `_turn_steer_commit`.
 pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    turn_steer_commit_with_report(session, payload, None)
+}
+
+pub(super) fn turn_steer_commit_with_report(
+    session: &Session<'_>,
+    payload: &Payload,
+    report: Option<&tofu_contracts::router_report_notice::SteerWitness>,
+) -> OpResult<Value> {
     let (conv_id, user_id) = turn_identity(payload)?;
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let command_id = required_text(payload, "command_id", 256)?;
@@ -837,13 +1038,21 @@ pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<V
         Some(Value::Array(items)) => items.clone(),
         _ => vec![],
     };
-    let block_id = format!("injection:user-steer:{command_id}");
+    let block_prefix = if report.is_some() {
+        tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX
+    } else {
+        tofu_contracts::turn_steer::BLOCK_PREFIX
+    };
+    let block_id = format!("{block_prefix}{command_id}");
     let exists = records.iter().any(
         |item| matches!(item, Value::Object(record) if record.get("blockId") == Some(&Value::String(block_id.clone()))),
     );
     if !exists {
         let mut preview = Obj::new();
-        preview.insert("text".into(), Value::String(steer_text.chars().take(1200).collect()));
+        preview.insert(
+            "text".into(),
+            Value::String(steer_text.chars().take(tofu_contracts::turn_steer::PREVIEW_CHARS).collect()),
+        );
         if !images.is_empty() {
             preview.insert("images".into(), Value::Array(images));
         }
@@ -854,7 +1063,12 @@ pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<V
         record.insert("previews".into(), Value::Array(vec![Value::Object(preview)]));
         record.insert("deliveryState".into(), json!("pending"));
         if author.is_object() {
-            record.insert("author".into(), author.clone());
+            let mut normalized_author = author.clone();
+            tofu_contracts::turn_steer::normalize_steer_author(&mut normalized_author, &steer_text);
+            record.insert("author".into(), normalized_author);
+        }
+        if let Some(witness) = report {
+            record.insert(tofu_contracts::router_report_notice::STEER_WITNESS_FIELD.into(), json!(witness));
         }
         records.push(Value::Object(record));
     }
@@ -1193,6 +1407,51 @@ fn resume_ctx_rebound_projection(previous: &Obj, input_update: &Value) -> OpResu
     Ok(next)
 }
 
+fn valid_reply_quotes(value: &Value) -> bool {
+    value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
+}
+
+fn valid_conversation_references(value: &Value) -> bool {
+    value.as_array().is_some_and(|refs| {
+        refs.iter().all(|reference| {
+            reference["id"].as_str().is_some_and(|id| !id.is_empty()) && reference["title"].is_string()
+        })
+    })
+}
+
+fn has_conversation_references(value: &Value) -> bool {
+    value.as_array().is_some_and(|refs| !refs.is_empty())
+}
+
+fn apply_attended_input_edit(previous: &Obj, input_update: &Value) -> OpResult<Obj> {
+    let update = input_update.as_object().expect("validated attended input update");
+    let mut next = if let Some(context) = update.get("contextSnapshot") {
+        let context = if context.is_null() {
+            Value::Null
+        } else {
+            json!({"blockId":"turn-context","snapshot":context["snapshot"]})
+        };
+        resume_ctx_rebound_projection(previous, &json!({"contextSnapshot":context}))?
+    } else {
+        previous.clone()
+    };
+    if let Some(quotes) = update.get("replyQuotes") {
+        next.insert("replyQuotes".into(), quotes.clone());
+    }
+    if let Some(references) = update.get("convRefs") {
+        next.insert("convRefs".into(), references.clone());
+    }
+    if previous.get("content") == update.get("content") {
+        return Ok(next);
+    }
+    next.shift_remove("segments");
+    for key in tofu_contracts::turn_segments::ATTENDED_INPUT_TRANSLATION_KEYS {
+        next.shift_remove(key);
+    }
+    next.insert("content".into(), update["content"].clone());
+    super::segments::projection_with_stable_segments(&Value::Object(next), "human", "completed")
+}
+
 fn later_turn_discard_acknowledgement(payload: &Payload) -> OpResult<Option<Vec<String>>> {
     let raw = get(payload, "discard_later_turn_ids");
     if raw.is_null() {
@@ -1224,7 +1483,7 @@ pub(super) fn attempt_source(
     let current_id = public["currentAttemptId"].clone();
     let current = if truthy(&current_id) {
         session.fetch_one(
-            "SELECT status, task_id FROM storage_generation_attempts WHERE attempt_id=? AND conversation_id=? AND turn_id=?",
+            "SELECT status, task_id, operation, config_json FROM storage_generation_attempts WHERE attempt_id=? AND conversation_id=? AND turn_id=?",
             &params![json_param(&current_id)?, turn.get("conversation_id"), turn.get("turn_id")],
         )?
     } else {
@@ -1255,6 +1514,129 @@ pub(super) fn attempt_resume_anchor(public: &Value, operation: &str, requested_a
     Ok(anchor)
 }
 
+fn attended_recovery_checkpoint(
+    session: &Session<'_>,
+    turn: &Row,
+    public: &Value,
+    anchor: &mut Obj,
+    source_id: &Value,
+    source: Option<&Row>,
+    principal: &Value,
+    operation: &str,
+) -> OpResult<String> {
+    let unavailable =
+        || fail("database_conflict", "The interrupted Turn has no eligible checkpoint for the requested resume");
+    let rewind = operation == "checkpoint_resume";
+    let late_guidance = operation == "answer_guidance";
+    let anchor_type = if rewind {
+        "tool_checkpoint"
+    } else if late_guidance {
+        "human_guidance"
+    } else {
+        "replay_only"
+    };
+    let (Some(source_id), Some(source)) = (source_id.as_str(), source) else {
+        return unavailable();
+    };
+    let task_id = format!("conversation-attempt:{source_id}");
+    let turn_status = turn.text("status");
+    let source_status = source.text("status");
+    let source_operation = source.text("operation");
+    let error_kind = public["settlement"]["error"]["kind"].as_str().unwrap_or("");
+    let usage_unconfirmed_err =
+        tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(&public["settlement"]["error"]);
+    if !matches!(turn_status.as_str(), "interrupted" | "failed")
+        || source_status != turn_status
+        || source.text("task_id") != task_id
+        || !matches!(source_operation.as_str(), "generate" | "continue" | "checkpoint_resume" | "answer_guidance")
+        || !(anchor.is_empty() || get(anchor, "type") == anchor_type)
+        || truthy(&public["projection"]["content"]) != rewind
+        || public["projection"]["usageComplete"] == false
+        || usage_unconfirmed_err
+        || error_kind == "budget_exceeded"
+        || truthy(&public["settlement"]["error"]["unknownEffects"])
+        || truthy(&public["projection"]["error"]["unknownEffects"])
+    {
+        return unavailable();
+    }
+    let Some(source_row) = fetch_attempt(session, &SqlValue::Text(source_id.into()))? else {
+        return unavailable();
+    };
+    let source_config = load(source_row.get("config_json"))?;
+    let source_identity = &source_config["_conversationExecutionIdentity"];
+    if source_identity["attended"] != true
+        || source_identity["principal"]["kind"] != "user"
+        || source_identity["principal"]["owner_user_id"] != principal["owner_user_id"]
+        || source_identity["principal"]["tenant_id"] != principal["tenant_id"]
+        || source_config.get("_projectDispatchAdmission").is_some()
+    {
+        return unavailable();
+    }
+    let archive_id = format!("ckpt-{source_id}");
+    let query = json!({
+        "conversation_id":turn.text("conversation_id"),"user_id":turn.int("user_id")?,
+        "archive_id":archive_id,"archive_scope":"","include_messages":false,
+    });
+    let value = crate::ops::archives::archive_get(session, query.as_object().expect("checkpoint lookup"))?;
+    let archive = &value["archive"];
+    let receipt = &archive["receipt"];
+    let turn_id = turn.text("turn_id");
+    if archive["resultStatus"] != "completed"
+        || archive["taskId"] != task_id
+        || receipt["attemptId"] != source_id
+        || receipt["turnId"] != turn_id
+        || receipt["implementation"] != "suspended_working_context"
+        || receipt["trigger"] != "checkpoint"
+        || receipt["resumeWitness"]["version"] != 1
+        || receipt["resumeWitness"]["turnId"] != turn_id
+        || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
+    {
+        return unavailable();
+    }
+    if late_guidance {
+        use tofu_contracts::pending_guidance::{PendingGuidanceWitness, SOURCE_EVENT_TYPES};
+        let Some(witness) = PendingGuidanceWitness::from_checkpoint(receipt) else { return unavailable() };
+        let Some(canonical) = witness.anchor(&public["projection"]) else { return unavailable() };
+        if canonical.as_object() != Some(&*anchor)
+            || truthy(&public["projection"]["thinking"])
+            || public["settlement"]["cause"] != "server_restart"
+        {
+            return unavailable();
+        }
+        let query = json!({"user_id":turn.int("user_id")?, "task_id":task_id,
+            "types":SOURCE_EVENT_TYPES, "limit":1000});
+        let events = crate::ops::core::events::event_list(session, query.as_object().expect("guidance event query"))?;
+        if events.as_array().and_then(|events| witness.paid_round(events)).is_none() {
+            return unavailable();
+        }
+    }
+    if rewind {
+        let Some(rounds) = public["projection"]["toolRounds"].as_array() else { return unavailable() };
+        let count = rounds.len();
+        if count == 0
+            || receipt["resumeWitness"]["toolRoundCount"] != count
+            || rounds.iter().any(|round| {
+                !round["toolCallId"].as_str().is_some_and(|id| !id.is_empty())
+                    || !round["toolName"].as_str().is_some_and(|name| !name.is_empty())
+                    || !round["toolContent"].is_string()
+                    || !matches!(round["status"].as_str(), Some("done" | "completed" | "error"))
+            })
+        {
+            return unavailable();
+        }
+        let canonical = json!({
+            "type":"tool_checkpoint","keptToolRounds":count,"replayableToolRounds":count,
+            "retainedToolRoundPositions":(0..count).collect::<Vec<_>>(),
+            "content":"","thinking":"","segments":[],
+        });
+        if !anchor.is_empty() && Value::Object(anchor.clone()) != canonical {
+            return unavailable();
+        }
+        *anchor = as_obj(&canonical);
+    }
+    Ok(archive_id)
+}
+
 pub(super) fn attempt_later_turns(session: &Session<'_>, turn: &Row) -> OpResult<RowSet> {
     let conv_id = turn.text("conversation_id");
     let user_id = turn.int("user_id")?;
@@ -1263,6 +1645,86 @@ pub(super) fn attempt_later_turns(session: &Session<'_>, turn: &Row) -> OpResult
         &params![conv_id.clone(), user_id, turn.get("lane_id"), turn.get("ordinal")],
     )?.iter().map(|row| row.text("turn_id")).collect();
     turn_deletion_closure(session, &conv_id, user_id, &tail_ids)
+}
+
+fn attended_discard_review(
+    session: &Session<'_>,
+    target: &Row,
+    public: &Value,
+    rows: &RowSet,
+    acknowledged: Option<&[String]>,
+    reviewed_revision: Option<i64>,
+    current_revision: i64,
+) -> OpResult<Option<Value>> {
+    if rows.is_empty() && acknowledged.is_none_or(|ids| ids.is_empty()) {
+        return Ok(None);
+    }
+    if truthy(&public["projection"]["_branchLanes"])
+        || rows.values().any(|row| row.get("lane_id") != target.get("lane_id"))
+    {
+        return fail("turn_lane_advanced", "Saved branch views cannot be discarded by regeneration.");
+    }
+    let mut later = Vec::with_capacity(rows.len());
+    for row in rows.values() {
+        let projection = projection_map(session, row)?;
+        if truthy(get(&projection, "_branchLanes")) {
+            return fail("turn_lane_advanced", "Saved branch views cannot be discarded by regeneration.");
+        }
+        let content = get(&projection, "content").as_str().unwrap_or_default();
+        let preview: String = content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect();
+        later.push((
+            row.int("ordinal")?,
+            json!({
+                "turnId":row.text("turn_id"),"laneId":row.text("lane_id"),
+                "actor":row.text("actor"),"kind":row.text("kind"),
+                "status":row.text("status"),"createdAt":row.int("created_at")?,"preview":preview,
+            }),
+        ));
+    }
+    if acknowledged.is_some_and(|ids| ids.len() == rows.len() && ids.iter().all(|id| rows.contains_key(id)))
+        && reviewed_revision == Some(current_revision)
+    {
+        // The metadata row fences committed history changes. Lock the exact
+        // suffix too so a producer already touching a Turn must settle first.
+        for (id, reviewed) in rows {
+            let current = session.fetch_one_for_update(
+                "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=?",
+                &params![target.text("conversation_id"), target.int("user_id")?, id.clone()],
+            )?;
+            let Some(current) = current else {
+                return fail("turn_later_turns_changed", "A reviewed Turn was removed during regeneration.");
+            };
+            if current.get("projection_revision") != reviewed.get("projection_revision")
+                || current.get("lane_id") != reviewed.get("lane_id")
+                || current.get("ordinal") != reviewed.get("ordinal")
+                || current.get("current_attempt_id") != reviewed.get("current_attempt_id")
+                || turn_row_is_live(session, &current)?
+            {
+                return fail("turn_later_turns_changed", "A reviewed Turn changed during regeneration.");
+            }
+        }
+        return Ok(None);
+    }
+    later.sort_by_key(|(ordinal, _)| *ordinal);
+    let turns: Vec<Value> = later.into_iter().map(|(_, turn)| turn).collect();
+    let turn_ids: Vec<&Value> = turns.iter().map(|turn| &turn["turnId"]).collect();
+    let (kind, message) = if acknowledged.is_none() {
+        ("later_turns_unacknowledged", "Review the later Turns before discarding them.")
+    } else {
+        ("later_turns_changed", "The conversation changed since those Turns were reviewed.")
+    };
+    Ok(Some(json!({
+        "ok":false,"error":{"kind":kind,"message":message},
+        "laterTurns":{"count":turn_ids.len(),"turnIds":turn_ids,"turns":turns},
+        "laterTurnsReviewRevision":current_revision,
+    })))
 }
 
 pub(super) fn attempt_resume_projection(
@@ -1306,24 +1768,108 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     }
     let acknowledged = later_turn_discard_acknowledgement(payload)?;
     let raw_config = get(payload, "config");
+    let dispatch_principal = payload.get("dispatch_principal");
+    let managed_late_guidance =
+        get(payload, tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_SCOPE) == &Value::Bool(true);
+    if managed_late_guidance
+        && (session.sqlite_connection().is_none() || operation != "answer_guidance" || dispatch_principal.is_none())
+    {
+        return fail("database_protocol_error", "Managed late guidance requires an attended SQLite Attempt");
+    }
+    let attended_admission = if let Some(principal) = dispatch_principal {
+        let identity = &raw_config["_conversationExecutionIdentity"];
+        let regenerate = operation == "regenerate";
+        if dispatch_mode != "conversation_executor"
+            || (regenerate && (get(payload, "target_actor") != "assistant" || get(payload, "target_kind") != "reply"))
+            || (!regenerate
+                && ((operation != "answer_guidance" && !get(payload, "resume_anchor").is_object())
+                    || acknowledged.as_ref().is_some_and(|ids| !ids.is_empty())))
+            || principal["kind"] != "user"
+            || identity["version"] != 1
+            || identity["attended"] != true
+            || identity["principal"] != *principal
+            || !raw_config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
+        {
+            return fail("database_protocol_error", "Invalid attended Attempt admission");
+        }
+        super::dispatch::validate_dispatch_principal(principal, user_id)?;
+        let update = get(payload, "input_update");
+        if !update.is_null() {
+            let valid = update.as_object().is_some_and(|fields| {
+                if regenerate {
+                    let attachments =
+                        tofu_contracts::document_attachments::submitted_document_ids(&update["attachments"]);
+                    let images = tofu_contracts::image_attachments::submitted_image_ids(&update["images"]);
+                    let videos = tofu_contracts::video_attachments::submitted_video_ids(&update["videos"]);
+                    fields.keys().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            "content"
+                                | "contextSnapshot"
+                                | "replyQuotes"
+                                | "convRefs"
+                                | "attachments"
+                                | "images"
+                                | "videos"
+                        )
+                    }) && attachments.is_ok()
+                        && fields.get("images").is_none_or(Value::is_array)
+                        && images.is_ok()
+                        && fields.get("videos").is_none_or(Value::is_array)
+                        && videos.is_ok()
+                        && fields.get("replyQuotes").is_none_or(valid_reply_quotes)
+                        && fields.get("convRefs").is_none_or(valid_conversation_references)
+                        && update["content"].as_str().is_some_and(|text| {
+                            !text.trim().is_empty()
+                                || has_conversation_references(&update["convRefs"])
+                                || attachments.is_ok_and(|ids| !ids.is_empty())
+                                || images.is_ok_and(|ids| !ids.is_empty())
+                                || videos.is_ok_and(|ids| !ids.is_empty())
+                        })
+                        && fields.get("contextSnapshot").is_none_or(|context| {
+                            context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
+                        })
+                } else {
+                    fields.len() == 1
+                        && fields.get("contextSnapshot").is_some_and(|context| {
+                            context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
+                        })
+                }
+            });
+            if !valid || get(payload, "expected_input_projection_revision").as_i64().is_none_or(|revision| revision < 0)
+            {
+                return fail("database_protocol_error", "Invalid attended submitted input edit");
+            }
+        }
+        let expected = integer(payload, "expected_conversation_revision", None, Some(0), None)?;
+        // Take the Stop lock before the conversation row, matching Turn birth.
+        let stopped =
+            pending_stop_matches(session, user_id, &conv_id, raw_config.get("_dispatchRequestStartedAtMs"), now_ms())?;
+        let conversation = session.fetch_one_for_update(
+            "SELECT rev FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![conv_id.clone(), user_id],
+        )?;
+        let revision = conversation.map(|row| row.int("rev")).transpose()?;
+        Some((stopped, revision, expected))
+    } else {
+        None
+    };
     let raw_answer = match raw_config {
         Value::Object(config) => get(config, "_humanGuidanceAnswer").clone(),
         _ => Value::Null,
     };
-    if operation == "answer_guidance" {
-        let valid = match &raw_answer {
-            Value::Object(answer) => {
-                matches!(answer.get("guidanceId"), Some(Value::String(id)) if !id.is_empty() && id.chars().count() <= 128)
-                    && matches!(answer.get("response"), Some(Value::String(text)) if !text.is_empty() && text.chars().count() <= 32768)
-            }
-            _ => false,
-        };
-        if !valid {
+    let late_answer = if operation == "answer_guidance" {
+        let Some(response) =
+            tofu_contracts::pending_guidance::requested_answer(&raw_answer, dispatch_principal.is_some())
+        else {
             return fail("database_protocol_error", "answer_guidance requires a bounded _humanGuidanceAnswer config");
-        }
+        };
+        dispatch_principal.map(|_| response)
     } else if !raw_answer.is_null() {
         return fail("database_protocol_error", "_humanGuidanceAnswer is only valid for answer_guidance");
-    }
+    } else {
+        None
+    };
     let target_actor = get(payload, "target_actor");
     let target_kind = get(payload, "target_kind");
     if operation == "regenerate" {
@@ -1350,15 +1896,35 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         let Some(turn_row) = fetch_turn(session, existing.get("turn_id"))? else {
             return fail("database_integrity", "Attempt command replay references a missing turn");
         };
-        let deleted: Vec<Value> = session
+        if dispatch_principal.is_some()
+            && (attempt_row.text("operation") != operation
+                || attempt_row.text("turn_id") != turn_id
+                || attempt_row.text("task_id") != format!("conversation-attempt:{}", attempt_row.text("attempt_id")))
+        {
+            return fail("turn_lane_advanced", "The attempt command belongs to another Turn operation");
+        }
+        if let Some(response) = late_answer {
+            let config = load(attempt_row.get("config_json"))?;
+            let requested = get(payload, "resume_anchor");
+            if config["_humanGuidanceAnswer"]["response"] != response
+                || (!requested.is_null() && load(attempt_row.get("resume_anchor_json"))? != *requested)
+            {
+                return fail("database_conflict", "Human guidance command already accepted differently");
+            }
+        }
+        let deleted: Vec<Value> = if dispatch_principal.is_some() && operation != "regenerate" {
+            Vec::new()
+        } else {
+            session
             .fetch_all(
                 "SELECT turn_id FROM storage_turn_tombstones WHERE conversation_id=? AND user_id=? AND deleted_at=?",
                 &params![conv_id.clone(), user_id, attempt_row.int("created_at")?],
             )?
             .iter()
             .map(|row| Value::String(row.text("turn_id")))
-            .collect();
-        return Ok(json!({
+            .collect()
+        };
+        let mut response = json!({
             "turn": turn_public(session, &turn_row)?,
             "attempt": attempt_public(&attempt_row)?,
             "conversationRevision": conversation_revision(session, &conv_id, user_id)?,
@@ -1366,7 +1932,25 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             "idempotentReplay": true,
             "_needsStart": attempt_row.text("status") == "pending" && !attempt_row.get("task_id").truthy(),
             "deletedTurnIds": deleted,
-        }));
+        });
+        if dispatch_principal.is_some() && !get(payload, "input_update").is_null() {
+            let Some(parent) = fetch_turn(session, turn_row.get("parent_turn_id"))? else {
+                return fail("database_integrity", "Regenerate replay submitted Turn is missing");
+            };
+            if parent.int("user_id")? != user_id || parent.text("conversation_id") != conv_id {
+                return fail("database_integrity", "Regenerate replay submitted Turn is out of scope");
+            }
+            response["submittedTurn"] = turn_public(session, &parent)?;
+        }
+        return Ok(response);
+    }
+    if let Some((stopped, revision, expected)) = attended_admission {
+        if stopped {
+            return Ok(json!({"aborted": true}));
+        }
+        if revision != Some(expected) {
+            return fail("turn_lane_advanced", "The conversation changed before admission.");
+        }
     }
     let Some(turn) = session.fetch_one(
         "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=?",
@@ -1376,30 +1960,190 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         return fail("database_not_found", "Turn not found");
     };
     let public = turn_public(session, &turn)?;
-    let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
-    let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
-    let anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
-    let later_rows = attempt_later_turns(session, &turn)?;
-    let discarded = if operation == "regenerate" { later_rows } else { RowSet::new() };
-    match &acknowledged {
-        None if !discarded.is_empty() => {
-            return fail(
-                "turn_later_turns_unacknowledged",
-                "Later Turns would be discarded; acknowledge exactly which ones.",
-            )
+    if dispatch_principal.is_some() {
+        let parent = session.fetch_one(
+            "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=?",
+            &[SqlValue::Text(conv_id.clone()), SqlValue::Integer(user_id), turn.get("parent_turn_id").clone()],
+        )?;
+        let Some(parent) = parent else {
+            return fail("turn_parent_invalid", "The submitted regenerate Turn is missing");
+        };
+        let projection = projection_map(session, &parent)?;
+        let images = get(&projection, "images");
+        let retained_images = tofu_contracts::image_attachments::valid_retained_images(images);
+        let videos = get(&projection, "videos");
+        let retained_videos = tofu_contracts::video_attachments::valid_retained_videos(videos);
+        if public["actor"] != "assistant"
+            || public["kind"] != "reply"
+            || parent.text("actor") != "human"
+            || truthy(&public["runId"])
+            || !parent.text("run_id").is_empty()
+            || !get(&projection, "content").as_str().is_some_and(|text| {
+                !text.trim().is_empty()
+                    || has_conversation_references(get(&projection, "convRefs"))
+                    || get(&projection, "attachments").as_array().is_some_and(|entries| !entries.is_empty())
+                    || retained_images
+                    || retained_videos
+            })
+            || truthy(get(&projection, "pdfTexts"))
+            || (truthy(images) && (operation != "regenerate" || !retained_images))
+            || (truthy(videos) && (operation != "regenerate" || !retained_videos))
+            || (truthy(get(&projection, "attachments"))
+                && (operation != "regenerate"
+                    || !tofu_contracts::document_attachments::valid_retained_documents(get(
+                        &projection,
+                        "attachments",
+                    ))))
+            || projection
+                .get("convRefs")
+                .is_some_and(|refs| truthy(refs) && (operation != "regenerate" || !valid_conversation_references(refs)))
+            || projection
+                .get("replyQuotes")
+                .is_some_and(|quotes| truthy(quotes) && (operation != "regenerate" || !valid_reply_quotes(quotes)))
+        {
+            return fail("turn_parent_invalid", "Only ordinary submitted text can regenerate here");
         }
-        Some(ids) => {
-            let mut sorted = ids.clone();
-            sorted.sort();
-            let closure: Vec<String> = discarded.keys().cloned().collect();
-            if sorted != closure {
-                return fail(
-                    "turn_later_turns_changed",
-                    "The later Turns changed since their discard was acknowledged.",
-                );
+        if let Some(echo) = get(payload, "input_update").get("attachments") {
+            if !tofu_contracts::document_attachments::matches_document_echo(echo, get(&projection, "attachments")) {
+                return fail("turn_parent_invalid", "Regenerate cannot replace submitted documents");
             }
         }
-        None => {}
+        if !get(payload, "input_update").is_null()
+            && (parent.text("status") != "completed"
+                || parent.get("lane_id") != turn.get("lane_id")
+                || parent.int("ordinal")?.checked_add(1) != Some(turn.int("ordinal")?)
+                || truthy(get(&projection, "_branchLanes")))
+        {
+            return fail("turn_parent_invalid", "The original input is shared with another Turn");
+        }
+    }
+    let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
+    let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
+    let source_config = current.as_ref().map(|attempt| load(attempt.get("config_json"))).transpose()?;
+    let lane_id = public["laneId"].as_str().unwrap_or("");
+    let target_has_external_runtime = !raw_config["externalRuntime"].is_null();
+    let source_has_external_runtime = source_config.as_ref().is_some_and(|source| !source["externalRuntime"].is_null());
+    if target_has_external_runtime {
+        let required_capability = match (
+            raw_config["externalRuntime"].get("runtime").and_then(Value::as_str),
+            raw_config["externalRuntime"].get("subscription").and_then(Value::as_str),
+        ) {
+            (Some("acp"), Some("antigravity")) => Some("external_runtime.local_cli.antigravity"),
+            (Some("opencode_acp"), Some("opencode")) => Some("external_runtime.local_cli.opencode"),
+            _ => None,
+        };
+        let identity_envelope = raw_config.get("_conversationExecutionIdentity").and_then(Value::as_object);
+        let has_fresh_capability = required_capability.is_some_and(|cap| {
+            identity_envelope.is_some_and(|env| {
+                env.get("capabilityBinding").is_some_and(Value::is_null)
+                    && env
+                        .get("capabilities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|caps| caps.iter().any(|item| item.as_str() == Some(cap)))
+            })
+        });
+        if operation != "regenerate" || dispatch_principal.is_none() || lane_id != "main" || !has_fresh_capability {
+            return fail("database_conflict", "External-runtime Turns need a new interactive dispatch");
+        }
+    } else if source_has_external_runtime && operation != "regenerate" && dispatch_principal.is_none() {
+        return fail("database_conflict", "External-runtime Turns need a new interactive dispatch");
+    }
+    if managed_late_guidance {
+        let managed = |config: &Value| {
+            config
+                .as_object()
+                .is_some_and(|config| tofu_contracts::live_guidance::managed_source(config, user_id as u64, &conv_id))
+        };
+        let workspace = raw_config.get("_conversationWorkspace");
+        if public["laneId"] != "main"
+            || !managed(raw_config)
+            || !source_config
+                .as_ref()
+                .is_some_and(|source| managed(source) && source.get("_conversationWorkspace") == workspace)
+        {
+            return fail("database_conflict", "Checkpoint workspace differs from the source Attempt.");
+        }
+    }
+    let scope = tofu_contracts::coordinator_report::successor_scope(
+        source_config.as_ref(),
+        raw_config,
+        user_id as u64,
+        &conv_id,
+        public["laneId"].as_str().unwrap_or(""),
+        dispatch_principal.is_some(),
+    )
+    .map_err(|error| crate::error::StorageError::new("database_conflict", error))?;
+    if let Some(scope) = scope {
+        super::coordinator_report::require_scope(session, &scope)?;
+    } else if dispatch_principal.is_some() && matches!(operation.as_str(), "continue" | "checkpoint_resume") {
+        if let Some(workspace) = raw_config.get("_conversationWorkspace") {
+            let same_source = source_config.as_ref().is_some_and(|source| {
+                source.get("_conversationWorkspace") == Some(workspace)
+                    && source["projectPath"] == raw_config["projectPath"]
+                    && source["projectPaths"] == raw_config["projectPaths"]
+            });
+            if !same_source {
+                return fail("database_conflict", "Checkpoint workspace differs from the source Attempt.");
+            }
+        }
+    }
+    let mut anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
+    let checkpoint = if let Some(principal) = dispatch_principal.filter(|_| operation != "regenerate") {
+        Some(attended_recovery_checkpoint(
+            session,
+            &turn,
+            &public,
+            &mut anchor,
+            &current_id,
+            current.as_ref(),
+            principal,
+            &operation,
+        )?)
+    } else {
+        None
+    };
+    let later_rows = attempt_later_turns(session, &turn)?;
+    let discarded = if operation == "regenerate" { later_rows } else { RowSet::new() };
+    if let Some((_, _, current_revision)) = attended_admission {
+        let reviewed_revision = match get(payload, "reviewed_conversation_revision") {
+            Value::Null => None,
+            value => match value.as_i64().filter(|revision| *revision >= 0) {
+                Some(revision) => Some(revision),
+                None => return fail("database_protocol_error", "Invalid discard review revision"),
+            },
+        };
+        if let Some(review) = attended_discard_review(
+            session,
+            &turn,
+            &public,
+            &discarded,
+            acknowledged.as_deref(),
+            reviewed_revision,
+            current_revision,
+        )? {
+            return Ok(review);
+        }
+    } else {
+        match &acknowledged {
+            None if !discarded.is_empty() => {
+                return fail(
+                    "turn_later_turns_unacknowledged",
+                    "Later Turns would be discarded; acknowledge exactly which ones.",
+                );
+            }
+            Some(ids) => {
+                let mut sorted = ids.clone();
+                sorted.sort();
+                let closure: Vec<String> = discarded.keys().cloned().collect();
+                if sorted != closure {
+                    return fail(
+                        "turn_later_turns_changed",
+                        "The later Turns changed since their discard was acknowledged.",
+                    );
+                }
+            }
+            None => {}
+        }
     }
     let now = now_ms();
     let mut projection = if operation == "regenerate" {
@@ -1468,11 +2212,22 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         let next_input = if operation == "regenerate" {
             let expected = get(payload, "expected_input_projection_revision");
             if expected.is_null() || py_int(expected)? != parent.int("projection_revision")? {
-                return fail("database_conflict", "The submitted turn changed since editing began.");
+                let code = if dispatch_principal.is_some() { "turn_projection_stale" } else { "database_conflict" };
+                return fail(code, "The submitted turn changed since editing began.");
             }
-            match input_update {
-                Value::Object(update) => update.clone(),
-                other => as_obj(&json!({"content": python_str(other)})),
+            if dispatch_principal.is_some() {
+                let mut next = apply_attended_input_edit(&previous_input, input_update)?;
+                for (field, kind) in tofu_contracts::turn_attachments::TurnAttachmentKind::EDITABLE_MEDIA {
+                    let Some(media) = input_update.get(field) else { continue };
+                    let retained = crate::ops::knowledge::retain_turn_attachments(session, user_id, kind, media)?;
+                    next.insert(field.into(), Value::Array(retained));
+                }
+                next
+            } else {
+                match input_update {
+                    Value::Object(update) => update.clone(),
+                    other => as_obj(&json!({"content": python_str(other)})),
+                }
             }
         } else {
             resume_ctx_rebound_projection(&previous_input, input_update)?
@@ -1571,19 +2326,57 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     } else if truthy(get(&rolled_back, "thinking")) {
         projection.insert("thinking".into(), json!(""));
     }
-    let mut accepted_config = if truthy(raw_config) { as_obj(raw_config) } else { Obj::new() };
-    let cause = if truthy(get(&settlement, "cause")) { get(&settlement, "cause") } else { get(&settlement, "reason") };
-    accepted_config.insert(
-        "_resumeSource".into(),
-        json!({
-            "attemptId": if truthy(&current_id) { current_id.clone() } else { json!("") },
-            "taskId": match &current { Some(row) => row.text("task_id"), None => String::new() },
-            "status": match &current { Some(row) => row.get("status").text_or_empty(), None => String::new() },
-            "cause": text(cause),
-        }),
-    );
-    let new_revision = public_revision + 1;
+    if matches!(operation.as_str(), "regenerate" | "checkpoint_resume") {
+        super::ledger::reset_main_frame_if_present(session, &conv_id, user_id, now)?;
+    }
     let attempt_id = uuid4();
+    if let Some(response) = late_answer {
+        let Some(rounds) = projection.get_mut("toolRounds").and_then(Value::as_array_mut) else {
+            return fail("database_conflict", "The original human question changed");
+        };
+        let [question] = rounds.as_mut_slice() else {
+            return fail("database_conflict", "The original human question changed");
+        };
+        let Some(current) = question.as_object().filter(|question| {
+            question.get("guidanceId") == anchor.get("guidanceId")
+                && question.get("toolCallId") == anchor.get("toolCallId")
+        }) else {
+            return fail("database_conflict", "The original human question changed");
+        };
+        let mut answered = answered_guidance_round(current, response, &command_id);
+        answered.insert("guidanceAnswerAttemptId".into(), json!(attempt_id));
+        *question = Value::Object(answered);
+    }
+    let mut accepted_config = if truthy(raw_config) { as_obj(raw_config) } else { Obj::new() };
+    if dispatch_principal.is_some() && operation == "regenerate" {
+        accepted_config.shift_remove("_resumeSource");
+    } else {
+        let cause =
+            if truthy(get(&settlement, "cause")) { get(&settlement, "cause") } else { get(&settlement, "reason") };
+        accepted_config.insert(
+            "_resumeSource".into(),
+            json!({
+                "attemptId": if truthy(&current_id) { current_id.clone() } else { json!("") },
+                "taskId": match &current { Some(row) => row.text("task_id"), None => String::new() },
+                "status": match &current { Some(row) => row.get("status").text_or_empty(), None => String::new() },
+                "cause": text(cause),
+            }),
+        );
+    }
+    accepted_config.shift_remove("_attendedCheckpointContinue");
+    accepted_config.shift_remove("_attendedCheckpointRewind");
+    accepted_config.shift_remove("_attendedLateGuidance");
+    if let Some(archive_id) = checkpoint {
+        let marker = match operation.as_str() {
+            "checkpoint_resume" => "_attendedCheckpointRewind",
+            "answer_guidance" => "_attendedLateGuidance",
+            _ => "_attendedCheckpointContinue",
+        };
+        accepted_config.insert(marker.into(), Value::Bool(true));
+        accepted_config.shift_remove("checkpointArchiveId");
+        accepted_config.insert("_checkpointArchiveId".into(), json!(archive_id));
+    }
+    let new_revision = public_revision + 1;
     let accepted_config = bind_accepted_capabilities(Value::Object(accepted_config), &conv_id, &turn_id, &attempt_id);
     session.execute(
         "INSERT INTO storage_generation_attempts (attempt_id,conversation_id,turn_id,command_id,task_id,operation,dispatch_mode,status,base_projection_revision,resume_anchor_json,config_json,error_json,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1669,8 +2462,23 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     };
     session.execute(
         "UPDATE storage_conversations SET rev=?, updated_at_ms=? WHERE id=? AND user_id=?",
-        &params![revision, now, conv_id, user_id],
+        &params![revision, now, &conv_id, user_id],
     )?;
+    let mut events = vec![event];
+    let (revision, attempt_value) = if let Some(principal) = dispatch_principal {
+        let dispatch = json!({"attempt_id":attempt_id,"user_id":user_id,"now_ms":now,"principal":principal});
+        let dispatched = super::dispatch::turn_attempt_dispatch_worker(session, &as_obj(&dispatch))?;
+        let Some(attempt) = dispatched.get("attempt").filter(|attempt| attempt.is_object()) else {
+            return internal("Created regenerate attempt was not dispatched");
+        };
+        let Some(dispatch_events) = dispatched["_conversationSyncAttemptEvents"].as_array() else {
+            return internal("Regenerate dispatch returned no replay events");
+        };
+        events.extend(dispatch_events.iter().cloned());
+        (conversation_revision(session, &conv_id, user_id)?, attempt.clone())
+    } else {
+        (revision, attempt_value)
+    };
     let Some(turn) = fetch_turn(session, &SqlValue::Text(turn_id))? else {
         return fail("database_integrity", "Created attempt turn is missing");
     };
@@ -1680,8 +2488,8 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     result.insert("conversationRevision".into(), Value::from(revision));
     result.insert("streamCursor".into(), json!(1));
     result.insert("idempotentReplay".into(), json!(false));
-    result.insert("_needsStart".into(), json!(true));
-    result.insert("_conversationSyncAttemptEvents".into(), Value::Array(vec![event]));
+    result.insert("_needsStart".into(), json!(dispatch_principal.is_none()));
+    result.insert("_conversationSyncAttemptEvents".into(), Value::Array(events));
     result.insert("_conversationSyncTurnPatches".into(), Value::Array(submitted_changes));
     if let Some(submitted) = submitted {
         result.insert("submittedTurn".into(), submitted);
@@ -1690,7 +2498,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     Ok(Value::Object(result))
 }
 
-// ── storage/model_continuation.py::model_projections_equal ──────────────
+// ── storage/model_continuation::model_projections_equal ──────────────
 
 const DISPLAY_ONLY_FIELDS: &[&str] = &[
     "_showingTranslation",
@@ -1790,6 +2598,12 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
         return fail("database_not_found", "Turn not found");
     };
     let answer = get(payload, "human_guidance_answer");
+    let managed_live = get(payload, tofu_contracts::live_guidance::SQLITE_MANAGED_SCOPE) == &Value::Bool(true);
+    let sqlite_live =
+        managed_live || get(payload, tofu_contracts::live_guidance::SQLITE_COORDINATOR_SCOPE) == &Value::Bool(true);
+    if sqlite_live && (session.sqlite_connection().is_none() || answer.is_null()) {
+        return fail("database_protocol_error", "Live guidance requires a scoped SQLite answer");
+    }
     let retirement = get(payload, "background_command_retirement");
     if !retirement.is_null() && !answer.is_null() {
         return fail("database_protocol_error", "A guidance answer cannot retire background receipts");
@@ -1803,6 +2617,69 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
             return fail("database_integrity", "Guidance turn is missing");
         };
         row = reloaded;
+        let scope = match (answer.get("expectedAttemptId"), answer.get("expectedProjectionRevision")) {
+            (None, None) => None,
+            (Some(attempt), Some(revision)) => {
+                let (Some(attempt), Some(revision)) = (
+                    attempt.as_str().filter(|id| !id.trim().is_empty() && id.chars().count() <= 128),
+                    revision.as_i64().filter(|revision| *revision >= 0),
+                ) else {
+                    return fail("database_invalid_payload", "Invalid human guidance scope");
+                };
+                Some((attempt, revision))
+            }
+            _ => {
+                return fail("database_invalid_payload", "Guidance scope requires the Attempt and projection revision");
+            }
+        };
+        if scope.is_some_and(|(attempt, _)| row.text("current_attempt_id") != attempt) {
+            return fail("turn_projection_stale", "The active guidance Attempt changed.");
+        }
+        if sqlite_live {
+            let unavailable = || fail("database_not_found", "Live guidance Attempt not found");
+            let Some((attempt_id, _)) = scope.filter(|(_, revision)| *revision == expected) else {
+                return fail("database_invalid_payload", "Live guidance requires the current Attempt fence");
+            };
+            let Some(attempt) = fetch_attempt(session, &SqlValue::Text(attempt_id.into()))? else {
+                return unavailable();
+            };
+            if row.text("lane_id") != "main"
+                || attempt.text("conversation_id") != conv_id
+                || attempt.text("turn_id") != turn_id
+                || attempt.text("status") != "running"
+                || attempt.text("task_id") != format!("conversation-attempt:{attempt_id}")
+            {
+                return unavailable();
+            }
+            let config = load(attempt.get("config_json"))?;
+            let owner = u64::try_from(user_id).unwrap_or(0);
+            let identity = &config["_conversationExecutionIdentity"];
+            let owner_only = identity["attended"] == true
+                && identity["version"] == 1
+                && identity["principal"]["kind"] == "user"
+                && identity["principal"]["owner_user_id"] == owner
+                && identity["principal"].get("tenant_id") == Some(&Value::Null);
+            let saved = tofu_contracts::coordinator_report::successor_scope(
+                Some(&config),
+                &config,
+                owner,
+                &conv_id,
+                &row.text("lane_id"),
+                owner_only,
+            )
+            .map_err(|_| crate::error::StorageError::new("database_not_found", "Live guidance Attempt not found"))?;
+            if let Some(saved) = saved {
+                if !super::coordinator_report::scope_is_current(session, &saved)? {
+                    return fail("database_conflict", "Coordinator guidance binding changed.");
+                }
+            } else if !managed_live
+                || !config
+                    .as_object()
+                    .is_some_and(|config| tofu_contracts::live_guidance::managed_source(config, owner, &conv_id))
+            {
+                return unavailable();
+            }
+        }
         let previous = projection_map(session, &row)?;
         let rounds: Vec<Value> = match previous.get("toolRounds") {
             Some(Value::Array(rounds)) => rounds.clone(),
@@ -1839,7 +2716,12 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
             }
         }
         if truthy(get(&question, "guidanceAnswerCommandId")) {
-            if !py_eq(get(&question, "guidanceResponse"), response) {
+            if !py_eq(get(&question, "guidanceResponse"), response)
+                || scope.is_some_and(|(attempt, _)| {
+                    get(&question, "guidanceAnswerAttemptId").as_str() != Some(attempt)
+                        || !py_eq(get(&question, "guidanceAnswerCommandId"), command_id)
+                })
+            {
                 return fail("database_conflict", "Human guidance already answered differently");
             }
             let Some(conversation) = session.fetch_one(
@@ -1855,7 +2737,12 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
                 "idempotentReplay": true,
             }));
         }
-        if !matches!(row.text("status").as_str(), "pending" | "running")
+        let current_revision = row.int("projection_revision")?;
+        if scope.is_some_and(|(_, revision)| revision != current_revision) {
+            return fail("turn_projection_stale", "The live guidance projection changed.");
+        }
+        if (scope.is_some() && row.text("status") != "running")
+            || !matches!(row.text("status").as_str(), "pending" | "running")
             || !value_in(get(&question, "status"), &["pending", "awaiting_human"])?
         {
             return fail("database_not_found", "Human guidance not ready");
@@ -1868,7 +2755,11 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
             .enumerate()
             .map(|(index, round)| {
                 if index == matches[0] {
-                    Value::Object(answered_guidance_round(&question, &response, command_id.as_str().unwrap_or("")))
+                    let mut answered = answered_guidance_round(&question, &response, command_id.as_str().unwrap_or(""));
+                    if let Some((attempt, _)) = scope {
+                        answered.insert("guidanceAnswerAttemptId".into(), json!(attempt));
+                    }
+                    Value::Object(answered)
                 } else {
                     round.clone()
                 }
@@ -1876,7 +2767,7 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
             .collect();
         next.insert("toolRounds".into(), Value::Array(answered));
         projection = Value::Object(next);
-        expected = row.int("projection_revision")?;
+        expected = current_revision;
     }
     if answer.is_null() && matches!(row.text("status").as_str(), "pending" | "running") {
         return fail("turn_in_progress", "A running turn cannot be edited.");
@@ -1884,11 +2775,12 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
     if row.int("projection_revision")? != expected {
         return fail("turn_projection_stale", "The turn changed since editing began.");
     }
-    let projection = match projection {
+    let mut projection = match projection {
         Value::Object(map) => map,
         other => as_obj(&json!({"content": text(&other)})),
     };
     let previous = projection_map(session, &row)?;
+    tofu_contracts::conversation_dispatch::retain_usage_recovery_confirmation(&previous, &mut projection);
     let mut display_offset = row.opt_int("model_context_display_offset").unwrap_or(0);
     if same_json(
         &Value::Object(model_projection_for_context(&previous)),
@@ -2031,7 +2923,10 @@ pub fn preserve_guidance_answers(previous: &Obj, candidate: &Obj) -> OpResult<Ob
         if let Some((_, receipt)) = accepted.iter().find(|(key, _)| py_eq(key, &id)) {
             let response = text(get(receipt, "guidanceResponse"));
             let command = text(get(receipt, "guidanceAnswerCommandId"));
-            let answered = answered_guidance_round(question, &response, &command);
+            let mut answered = answered_guidance_round(question, &response, &command);
+            if let Some(attempt) = receipt.get("guidanceAnswerAttemptId") {
+                answered.insert("guidanceAnswerAttemptId".into(), attempt.clone());
+            }
             *round = Value::Object(answered);
             present.push(id);
         }
@@ -2181,6 +3076,11 @@ pub fn turn_attempt_bind(session: &Session<'_>, payload: &Payload) -> OpResult<V
 /// `_turn_attempt_start`.
 pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let context = get(payload, "automation_context");
+    let native_automation_event = match payload.get("native_automation_event") {
+        None => false,
+        Some(Value::Bool(true)) if context.is_null() => true,
+        _ => return fail("database_protocol_error", "Invalid native task-start marker"),
+    };
     if !context.is_null() && !start_context_is_valid(context) {
         return fail("database_protocol_error", "Invalid automation start context");
     }
@@ -2195,14 +3095,13 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
     {
         return Ok(Value::Null);
     }
-    require_conversation_publication_claim(
+    Publication::Turn.check(
         session,
         &attempt_id,
         &task_id,
         user_id,
         get(payload, "worker_claim"),
-        false,
-        false,
+        AfterCancel::Deny,
     )?;
     let witness = match payload.get("worker_process") {
         Some(process) => Some(execution_witness(process, get(payload, "worker_claim"))?),
@@ -2221,6 +3120,44 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
         return Ok(Value::Null);
     }
     let now = now_ms();
+    if !get(payload, "worker_claim").is_null()
+        && pending_stop_matches(
+            session,
+            user_id,
+            &attempt.text("conversation_id"),
+            config.get("_dispatchRequestStartedAtMs"),
+            now,
+        )?
+    {
+        let cancellation = json!({
+            "task_id": task_id, "user_id": user_id, "now_ms": now,
+            "reason": "attempt_stopped_by_user",
+        });
+        let result = crate::ops::worker_jobs::worker_job_request_cancel(
+            session,
+            cancellation.as_object().expect("cancellation object"),
+        )?;
+        if result["accepted"] != true {
+            return fail("database_conflict", "Pending Stop lost its worker job");
+        }
+        return Ok(json!({"entryRefused": "conversation_stop"}));
+    }
+    let reservation = if config.get(super::project_birth::CONSULTATION).is_some_and(Value::is_string) {
+        if get(payload, "worker_claim").is_null() {
+            return fail("database_conflict", "Project model entry requires its durable worker fence");
+        }
+        Some(super::project_birth::reserve_model(
+            session,
+            user_id,
+            &attempt,
+            &Value::Object(config.clone()),
+            &task_id,
+            now,
+            get(payload, tofu_contracts::project_dispatch::SEGMENTED_GRANTS_WORKER) == &Value::Bool(true),
+        )?)
+    } else {
+        None
+    };
     if let Some(witness) = witness {
         config.insert(WORKER_EXECUTION_CONFIG_KEY.into(), witness);
     }
@@ -2260,6 +3197,16 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
         "UPDATE storage_conversations SET rev=rev+1, updated_at_ms=? WHERE id=? AND user_id=?",
         &params![now, turn.get("conversation_id"), turn.get("user_id")],
     )?;
+    let derived = if native_automation_event
+        && !get(payload, "worker_claim").is_null()
+        && attempt.text("operation") == "generate"
+        && reservation.is_none()
+    {
+        owned_human_task_start(session, user_id, &task_id, &turn)?
+    } else {
+        Value::Null
+    };
+    let context = if context.is_null() { &derived } else { context };
     if !context.is_null() {
         let start = TaskStart {
             attempt_id: &attempt_id,
@@ -2270,6 +3217,101 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
         };
         enqueue_task_started(session, user_id, context, &start, now)?;
     }
+    if let Some(reservation) = reservation {
+        result["projectModelReservation"] = reservation;
+    }
     result["_conversationSyncAttemptEvents"] = json!([appended["event"].clone()]);
     Ok(result)
+}
+
+/// Obtain the event origin from the owned parent Turn and durable job grant.
+fn owned_human_task_start(
+    session: &Session<'_>,
+    owner: i64,
+    task: &str,
+    turn: &crate::session::Row,
+) -> OpResult<Value> {
+    let Some(parent) = fetch_turn(session, turn.get("parent_turn_id"))? else {
+        return Ok(Value::Null);
+    };
+    if parent.text("actor") != "human"
+        || parent.int("user_id")? != owner
+        || parent.text("conversation_id") != turn.text("conversation_id")
+    {
+        return Ok(Value::Null);
+    }
+    let request = Payload::from_iter([("task_id".into(), json!(task)), ("user_id".into(), json!(owner))]);
+    let job = crate::ops::worker_jobs::worker_job_get(session, &request)?;
+    let principal = &job["payload"]["principal"];
+    let Some(tenant) = job["tenantId"].as_str() else {
+        return Ok(Value::Null);
+    };
+    if principal["kind"] != "user"
+        || principal["owner_user_id"] != owner
+        || principal["tenant_id"].as_str().unwrap_or_default() != tenant
+    {
+        return Ok(Value::Null);
+    }
+    Ok(json!({"tenantId":tenant,"origin":"human","automationChain":[]}))
+}
+
+fn pending_stop_matches(
+    session: &Session<'_>,
+    owner: i64,
+    conversation: &str,
+    request_started_ms: Option<&Value>,
+    now_ms: i64,
+) -> OpResult<bool> {
+    // Keep the persisted format aligned with tofu-conversation-sync's broker_state.
+    const NAMESPACE: &str = "conversation.pending_abort.v1";
+    const TTL_SECONDS: f64 = 300.0;
+    let Some(request_started_ms) = request_started_ms.and_then(Value::as_f64).filter(|started| *started > 0.0) else {
+        return Ok(false);
+    };
+    let key = format!("{owner}:{:x}", Sha256::digest(conversation.as_bytes()));
+    // Serialize with record.put even if the row has not been created yet.
+    session.lock_key("record", &format!("{NAMESPACE}:{key}"));
+    let row = crate::ops::core::records::record_get_value(session, NAMESPACE, &key)?;
+    if row.is_null() {
+        return Ok(false);
+    }
+    let value = &row["value"];
+    let Some(stopped_at) =
+        value["occurredAt"].as_f64().filter(|_| value["owner"] == owner && value["conversationId"] == conversation)
+    else {
+        return fail("database_integrity", "Conversation Stop fence is malformed");
+    };
+    Ok(stopped_at * 1000.0 >= request_started_ms && now_ms as f64 / 1000.0 - stopped_at <= TTL_SECONDS)
+}
+
+#[cfg(test)]
+mod pending_stop_tests {
+    use super::*;
+
+    #[test]
+    fn pending_stop_uses_the_owned_record_and_exact_request_order() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE storage_records(namespace TEXT, record_key TEXT, value_json TEXT, version INTEGER, updated_at_ms INTEGER)").unwrap();
+        let session = Session::new(&connection, "test", None, true);
+        let namespace = "conversation.pending_abort.v1";
+        let key = format!("7:{:x}", Sha256::digest("conv"));
+        let value = json!({"owner": 7, "conversationId": "conv", "occurredAt": 10.00025});
+        session
+            .execute(
+                "INSERT INTO storage_records VALUES (?, ?, ?, 1, 10000)",
+                &params![namespace, &key, value.to_string()],
+            )
+            .unwrap();
+
+        let fenced = |owner, conversation, started_ms: f64, now| {
+            pending_stop_matches(&session, owner, conversation, Some(&json!(started_ms)), now)
+        };
+        assert!(fenced(7, "conv", 10000.0, 10001).unwrap());
+        assert!(!fenced(7, "conv", 10000.75, 10001).unwrap());
+        assert!(!fenced(7, "conv", 10000.0, 310001).unwrap());
+        assert!(!fenced(8, "conv", 10000.0, 10001).unwrap());
+        assert!(!fenced(7, "other", 10000.0, 10001).unwrap());
+        session.execute("UPDATE storage_records SET value_json = '{}'", &[]).unwrap();
+        assert!(fenced(7, "conv", 10000.0, 10001).is_err());
+    }
 }

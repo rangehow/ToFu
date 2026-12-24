@@ -210,6 +210,20 @@ describe('program progress before settlement', () => {
     expect(started.querySelector('.ptc-status')?.textContent).toBe('Executing program');
     expect(started.querySelector('.ptc-card')?.getAttribute('data-program-attention')).toBe('running');
   });
+
+  it.each(['running', 'executing', 'pending', 'searching'])(
+    'renders a synthetic program with active status=%s as Executing program, not Incomplete',
+    status => {
+      const node = document.createElement('div');
+      node.innerHTML = programExecutionCardHtml({
+        _programSynthetic: true, _programCallId: 'call', status,
+        programCode: 'return await tools.read_files({path: "a.ts"});',
+      });
+      expect(node.querySelector('.ptc-status')?.textContent).toBe('Executing program');
+      expect(node.querySelector('.ptc-card')?.getAttribute('data-program-attention')).toBe('running');
+      expect(node.querySelector('.ptc-result')).toBeNull();
+    },
+  );
 });
 
 

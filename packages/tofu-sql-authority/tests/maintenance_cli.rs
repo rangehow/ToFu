@@ -1,7 +1,7 @@
 //! CLI integration tests for all native SQLite maintenance subcommands in
 //! `tofu-sql-authority`:
-//!   status, preflight, backup, baseline, integrity-check, restore, retire-fastpath,
-//!   integration-status, cutover-check, handoff, inspect, deep-clean.
+//!   status, preflight, backup, baseline, integrity-check, restore,
+//!   integration-status, inspect, deep-clean, init-sqlite.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -175,7 +175,7 @@ fn restore_refuses_backup_outside_project_backups_dir() {
 }
 
 #[test]
-fn retire_fastpath_materializes_shadow_and_refuses_raw_commands_while_shadowed() {
+fn raw_commands_refuse_while_fastpath_shadow_present() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let root_str = root.to_str().unwrap();
@@ -195,7 +195,7 @@ fn retire_fastpath_materializes_shadow_and_refuses_raw_commands_while_shadowed()
         .unwrap();
     }
 
-    // Fastpath shadow with current truth + incomplete rebase private files.
+    // Fastpath shadow with current truth.
     let shadow_dir = data_dir.join("fastpath-shadow");
     fs::create_dir_all(&shadow_dir).unwrap();
     let snapshot = shadow_dir.join("snapshot.sqlite3");
@@ -217,8 +217,6 @@ fn retire_fastpath_materializes_shadow_and_refuses_raw_commands_while_shadowed()
         "wal_shipped_bytes": 0,
     });
     fs::write(shadow_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-    fs::write(shadow_dir.join("snapshot.sqlite3.rebase-tmp"), b"incomplete-rebase").unwrap();
-    fs::write(shadow_dir.join("snapshot.sqlite3.rebase-state.json"), b"{}").unwrap();
 
     // Raw-file commands refuse while shadow exists.
     for cmd in ["backup", "baseline", "integrity-check"] {
@@ -226,103 +224,6 @@ fn retire_fastpath_materializes_shadow_and_refuses_raw_commands_while_shadowed()
         assert_eq!(err["ok"], false);
         assert!(err["message"].as_str().unwrap().contains("fastpath shadow present"));
     }
-
-    // retire-fastpath without --confirm fails with exit 2.
-    assert_eq!(run(&["retire-fastpath", "--root", root_str], &[]).status.code(), Some(2));
-
-    // retire-fastpath --confirm materializes shadow and preserves rollback.
-    let retired = parse_stdout(&run(&["retire-fastpath", "--confirm", "--root", root_str, "--json"], &[]));
-    assert_eq!(retired["ok"], true);
-    assert_eq!(retired["generation"], 9);
-    assert_eq!(retired["source"], "durable_shadow");
-    assert_eq!(retired["next_step"], "set TOFU_STORAGE_FASTPATH=off before starting Tofu");
-    assert_eq!(retired["reclaimed_private_bytes"], ("incomplete-rebase".len() + 2) as u64);
-    assert!(!shadow_dir.exists());
-
-    let conn = Connection::open(&classic).unwrap();
-    let value: String = conn.query_row("SELECT value FROM items", [], |r| r.get(0)).unwrap();
-    assert_eq!(value, "current");
-    let previous = root.join(retired["previous"].as_str().unwrap());
-    let prev_conn = Connection::open(&previous).unwrap();
-    let prev_value: String = prev_conn.query_row("SELECT value FROM items", [], |r| r.get(0)).unwrap();
-    assert_eq!(prev_value, "old");
-}
-
-#[test]
-fn retire_fastpath_prefers_verified_local_front_tail() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let root_str = root.to_str().unwrap();
-    let data_dir = root.join("data");
-    fs::create_dir_all(&data_dir).unwrap();
-
-    let classic = data_dir.join("tofu.db");
-    {
-        let conn = Connection::open(&classic).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL);
-             INSERT INTO storage_meta VALUES ('authority_uuid', 'old-classic');",
-        )
-        .unwrap();
-    }
-
-    let shadow_dir = data_dir.join("fastpath-shadow");
-    fs::create_dir_all(&shadow_dir).unwrap();
-    let snapshot = shadow_dir.join("snapshot.sqlite3");
-    {
-        let conn = Connection::open(&snapshot).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL);
-             INSERT INTO storage_meta VALUES ('authority_uuid', 'shared-lineage');
-             CREATE TABLE items(value TEXT NOT NULL);
-             INSERT INTO items VALUES ('shadow');",
-        )
-        .unwrap();
-    }
-    fs::write(
-        shadow_dir.join("manifest.json"),
-        serde_json::to_vec(&json!({
-            "format": "tofu.fastpath-shadow.v1",
-            "generation": 4,
-            "authority_uuid": "shared-lineage",
-            "snapshot_bytes": fs::metadata(&snapshot).unwrap().len(),
-            "wal_shipped_bytes": 0,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let local_dir = root.join("local-front");
-    fs::create_dir_all(&local_dir).unwrap();
-    let local_db = local_dir.join("tofu.db");
-    {
-        let conn = Connection::open(&local_db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL);
-             INSERT INTO storage_meta VALUES ('authority_uuid', 'shared-lineage');
-             CREATE TABLE items(value TEXT NOT NULL);
-             INSERT INTO items VALUES ('local-tail');",
-        )
-        .unwrap();
-    }
-    fs::write(
-        local_dir.join("tofu-fastpath.json"),
-        serde_json::to_vec(&json!({
-            "authority_uuid": "shared-lineage",
-            "shadow_dir": shadow_dir,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let retired = parse_stdout(&run(
-        &["retire-fastpath", "--confirm", "--root", root_str, "--json"],
-        &[("TOFU_STORAGE_FASTPATH_DIR", local_dir.to_str().unwrap())],
-    ));
-    assert_eq!(retired["source"], "verified_local_front");
-    let conn = Connection::open(&classic).unwrap();
-    let value: String = conn.query_row("SELECT value FROM items", [], |r| r.get(0)).unwrap();
-    assert_eq!(value, "local-tail");
 }
 
 #[test]
@@ -448,97 +349,6 @@ fn integration_status_reads_readonly_snapshot_and_fails_closed_without_creating_
         ],
         &[],
     ));
-    assert_eq!(shadowed["ok"], false);
-    assert!(shadowed["message"].as_str().unwrap().contains("fastpath shadow"));
-}
-
-#[test]
-fn cutover_check_scans_python_boundaries_and_server_ownership() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let root_str = root.to_str().unwrap();
-
-    fs::create_dir_all(root.join("lib/storage/tofudb_migration")).unwrap();
-    fs::create_dir_all(root.join("lib/storage_authority_sql")).unwrap();
-    fs::write(root.join("lib/storage/tofudb_migration/ok.py"), "import sqlite3\n").unwrap();
-    fs::write(root.join("lib/storage_authority_sql/ok.py"), "import sqlite3\n").unwrap();
-    fs::write(root.join("lib/business.py"), "def ok():\n    return 1\n").unwrap();
-
-    let clean = parse_stdout(&run(&["cutover-check", "--root", root_str, "--json"], &[]));
-    assert_eq!(clean["ready"], true);
-    assert_eq!(clean["static_boundary"]["ready"], true);
-    assert_eq!(clean["static_boundary"]["violation_count"], 0);
-    assert_eq!(clean["static_boundary"]["violations"], json!([]));
-    assert_eq!(clean["ownership"]["quiescent"], true);
-
-    // Direct sqlite3 import in business layer triggers violation.
-    fs::write(root.join("lib/business.py"), "import sqlite3\nconn = sqlite3.connect('x')\n").unwrap();
-    let dirty = parse_stdout(&run(&["cutover-check", "--root", root_str, "--json"], &[]));
-    assert_eq!(dirty["ready"], false);
-    assert_eq!(dirty["static_boundary"]["ready"], false);
-    assert!(dirty["static_boundary"]["violation_count"].as_u64().unwrap() >= 1);
-
-    // Remove violation and place a live .server.lock owned by current process PID.
-    fs::write(root.join("lib/business.py"), "x = 1\n").unwrap();
-    fs::create_dir_all(root.join("data")).unwrap();
-    fs::write(
-        root.join("data/.server.lock"),
-        serde_json::to_vec(&json!({"pid": std::process::id(), "host": "localhost"})).unwrap(),
-    )
-    .unwrap();
-    let owned = parse_stdout(&run(&["cutover-check", "--root", root_str, "--json"], &[]));
-    assert_eq!(owned["ready"], false);
-    assert_eq!(owned["static_boundary"]["ready"], true);
-    assert_eq!(owned["ownership"]["quiescent"], false);
-}
-
-#[test]
-fn handoff_checks_authority_records_forced_audit_and_refuses_shadow() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let root_str = root.to_str().unwrap();
-    create_legacy_db(&root.join("data/tofu.db"));
-
-    // Clean handoff succeeds.
-    let ok = parse_stdout(&run(&["handoff", "--target-host", "host-b", "--root", root_str, "--json"], &[]));
-    assert_eq!(ok["ok"], true);
-    assert_eq!(ok["handoff"]["target_host"], "host-b");
-    assert_eq!(ok["handoff"]["backend"], "sqlite");
-    assert_eq!(ok["handoff"]["forced"], false);
-    assert_eq!(ok["handoff"]["reason"], "");
-
-    // --force without --reason is rejected.
-    let no_reason =
-        parse_stderr_error(&run(&["handoff", "--target-host", "host-b", "--force", "--root", root_str, "--json"], &[]));
-    assert_eq!(no_reason["ok"], false);
-    assert!(no_reason["message"].as_str().unwrap().contains("audit reason"));
-
-    // --force with --reason succeeds and writes audit JSONL.
-    let forced = parse_stdout(&run(
-        &[
-            "handoff",
-            "--target-host",
-            "host-b",
-            "--force",
-            "--reason",
-            "planned failover",
-            "--root",
-            root_str,
-            "--json",
-        ],
-        &[],
-    ));
-    assert_eq!(forced["ok"], true);
-    assert_eq!(forced["handoff"]["forced"], true);
-    assert_eq!(forced["handoff"]["reason"], "planned failover");
-    let audit_text = fs::read_to_string(root.join("data/storage-handoff-audit.jsonl")).unwrap();
-    assert!(audit_text.contains("planned failover"));
-
-    // Fastpath shadow blocks handoff fail-closed.
-    let shadow_dir = root.join("data/fastpath-shadow");
-    fs::create_dir_all(&shadow_dir).unwrap();
-    fs::write(shadow_dir.join("manifest.json"), b"{\"generation\":1,\"authority_uuid\":\"abc\"}").unwrap();
-    let shadowed = parse_stderr_error(&run(&["handoff", "--target-host", "host-b", "--root", root_str, "--json"], &[]));
     assert_eq!(shadowed["ok"], false);
     assert!(shadowed["message"].as_str().unwrap().contains("fastpath shadow"));
 }
@@ -737,68 +547,14 @@ fn deep_clean_analyze_offline_low_space_no_vacuum_and_retire_rollback() {
 }
 
 #[test]
-fn init_sqlite_and_settle_source_cli() {
+fn init_sqlite_cli() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("data").join("tofu.db");
     let db_str = db.to_str().unwrap();
 
-    // 1. init-sqlite initializes canonical schema and reports schema_version.
+    // init-sqlite initializes canonical schema and reports schema_version.
     let init = parse_stdout(&run(&["init-sqlite", "--db", db_str, "--json"], &[]));
     assert_eq!(init["ok"], true);
     assert!(init["schema_version"].as_i64().unwrap() >= 1);
     assert!(db.is_file());
-
-    // Seed one running conversation attempt + checkpoint.
-    {
-        let conn = Connection::open(&db).unwrap();
-        let projection = r#"{"content":"partial"}"#;
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             INSERT INTO storage_conversations(id,user_id,created_at_ms,updated_at_ms) VALUES ('c1',1,1,1);
-             INSERT INTO storage_conversation_turns(
-                 turn_id,conversation_id,user_id,ordinal,actor,status,current_attempt_id,
-                 projection_json,projection_revision,projection_checkpoint_revision,created_at,updated_at
-             ) VALUES ('t1','c1',1,1,'assistant','running','a1','{}',1,1,1,1);
-             INSERT INTO storage_generation_attempts(
-                 attempt_id,conversation_id,turn_id,command_id,task_id,operation,status,
-                 base_projection_revision,created_at
-             ) VALUES ('a1','c1','t1','cmd1','conversation-attempt:a1','generate','running',0,1);",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO storage_turn_projection_checkpoints(
-                 turn_id,conversation_id,user_id,attempt_id,projection_revision,
-                 projection_json,projection_bytes,updated_at
-             ) VALUES ('t1','c1',1,'a1',1,?,?,1)",
-            rusqlite::params![projection, projection.len() as i64],
-        )
-        .unwrap();
-        conn.execute_batch("COMMIT;").unwrap();
-    }
-
-    // 2. settle-source dry-run reports counts and writes nothing.
-    let dry = parse_stdout(&run(&["settle-source", "--db", db_str, "--json"], &[]));
-    assert_eq!(dry["ok"], true);
-    assert_eq!(dry["executed"], false);
-    assert_eq!(dry["settled"], 0);
-    assert_eq!(dry["before"]["runningAttempts"], 1);
-    assert_eq!(dry["after"]["runningAttempts"], 1);
-
-    // 3. settle-source --execute settles the turn and clears checkpoints.
-    let settled = parse_stdout(&run(&["settle-source", "--db", db_str, "--execute", "--json"], &[]));
-    assert_eq!(settled["ok"], true);
-    assert_eq!(settled["executed"], true);
-    assert_eq!(settled["settled"], 1);
-    assert_eq!(settled["after"]["runningAttempts"], 0);
-    assert_eq!(settled["after"]["projectionCheckpoints"], 0);
-
-    // 4. Relative path and .server.lock refuse cleanly.
-    let rel_err = parse_stderr_error(&run(&["settle-source", "--db", "relative/tofu.db", "--json"], &[]));
-    assert_eq!(rel_err["ok"], false);
-    assert!(rel_err["message"].as_str().unwrap().contains("absolute"));
-
-    fs::write(db.parent().unwrap().join(".server.lock"), "1@host\n").unwrap();
-    let lock_err = parse_stderr_error(&run(&["settle-source", "--db", db_str, "--json"], &[]));
-    assert_eq!(lock_err["ok"], false);
-    assert!(lock_err["message"].as_str().unwrap().contains("stop the server"));
 }

@@ -1,5 +1,5 @@
 //! Canonical input and resource budgets for automated research jobs
-//! (ports `lib/research/contracts.py` and `normalize_arxiv_id`).
+//! (ports `packages/tofu-research/src/research` and `normalize_arxiv_id`).
 
 use crate::error::{ResearchError, ResearchResult};
 use regex::Regex;
@@ -21,34 +21,45 @@ pub const MAX_RESEARCH_MODEL_CHARS: usize = 256;
 
 fn re_arxiv_modern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(\d{4}\.\d{4,5})(v\d+)?$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^(\d{4}\.\d{4,5})(v\d+)?$").expect("valid static regex: arxiv_modern")
+    })
 }
 
 fn re_arxiv_legacy() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([a-z-]+/\d{7})(v\d+)?$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^([a-z-]+/\d{7})(v\d+)?$").expect("valid static regex: arxiv_legacy")
+    })
 }
 
 fn re_arxiv_prefixed() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^arxiv\s*:\s*([a-z-]+/\d{7}|\d{4}\.\d{4,5})(v\d+)?$").unwrap()
+        Regex::new(r"(?i)^arxiv\s*:\s*([a-z-]+/\d{7}|\d{4}\.\d{4,5})(v\d+)?$")
+            .expect("valid static regex: arxiv_prefixed")
     })
 }
 
 fn re_arxiv_url_modern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?)")
+            .expect("valid static regex: arxiv_url_modern")
+    })
 }
 
 fn re_arxiv_url_legacy() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"arxiv\.org/(?:abs|pdf)/([a-z-]+/\d{7}(?:v\d+)?)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"arxiv\.org/(?:abs|pdf)/([a-z-]+/\d{7}(?:v\d+)?)")
+            .expect("valid static regex: arxiv_url_legacy")
+    })
 }
 
 fn re_trailing_version() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)v\d+$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)v\d+$").expect("valid static regex: trailing_version"))
 }
 
 pub fn extract_arxiv_id(url_or_id: &str) -> Option<String> {
@@ -333,6 +344,6 @@ mod tests {
     fn test_bool_rejected() {
         let err = normalize_research_idea_count(&json!(true)).unwrap_err();
         assert_eq!(err.error_type, "BadRequest");
-        assert_eq!(err.field.as_deref(), Some("n_ideas"));
+        assert_eq!(err.field(), Some("n_ideas"));
     }
 }

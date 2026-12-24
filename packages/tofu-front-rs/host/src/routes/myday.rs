@@ -1,5 +1,5 @@
 //! Native Rust handlers for API v4 My Day goals CRUD and linkable requests routes
-//! (mirrors `routes/api_v1/myday.py` + `lib/myday/{goals,evidence}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-business-domains/src/myday/{goals,evidence}.py`):
 //! - `GET` / `HEAD` `/api/v4/myday/goals`
 //! - `POST` `/api/v4/myday/goals`
 //! - `PATCH` `/api/v4/myday/goals/{goal_id}`
@@ -7,35 +7,32 @@
 //! - `PATCH` `/api/v4/myday/goals/{goal_id}/items/{item_id}`
 //! - `DELETE` `/api/v4/myday/goals/{goal_id}/items/{item_id}`
 //! - `POST` `/api/v4/myday/goals/{goal_id}/suggestions`
-//! - `DELETE` `/api/v4/myday/goals/{goal_id}/link`
+//! - `POST` / `DELETE` `/api/v4/myday/goals/{goal_id}/link`
 //! - `GET` / `HEAD` `/api/v4/myday/requests`
 //!
-//! Dynamic fallthrough to Python:
-//! - Any goal carrying a non-null `link` (Coordinator request evidence) or any
-//!   `w-*` evidence item falls through cleanly to Python so `request_evidence`
-//!   reads live Coordinator/Worker assignments.
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/myday/goals/{id}/decompose` (LLM decomposition flight),
-//!   `POST /api/v4/myday/goals/{id}/link` (resolves Coordinator request).
+//! - `POST /api/v4/myday/goals/{id}/decompose`
 
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    RouteStorageError, RouteStore,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use tofu_contracts::project_dispatch::HISTORY_PAGE_ROWS;
+
+pub(super) mod decomposition;
+mod evidence;
 
 const MYDAY_NAMESPACE: &str = "myday.goal.v1";
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 const DISPATCH_LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 const DISPATCH_STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
 const DISPATCH_CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
-const DISPATCH_HISTORY_PAGE_ROWS: i64 = 64;
 const CAS_ATTEMPTS: usize = 8;
 const MAX_ITEMS: usize = 128;
 const LIST_PAGE: usize = 1000;
@@ -47,6 +44,7 @@ enum MyDayRoute {
     ItemAdd(String),
     ItemUpdateOrDelete(String, String),
     SuggestionsDecide(String),
+    Decompose(String),
     Unlink(String),
     RequestsList,
 }
@@ -73,6 +71,9 @@ fn match_route(path: &str) -> Option<MyDayRoute> {
         [raw_goal_id, "suggestions"] => Some(MyDayRoute::SuggestionsDecide(
             percent_decode_segment(raw_goal_id)?,
         )),
+        [raw_goal_id, "decompose"] => {
+            Some(MyDayRoute::Decompose(percent_decode_segment(raw_goal_id)?))
+        }
         [raw_goal_id, "link"] => Some(MyDayRoute::Unlink(percent_decode_segment(raw_goal_id)?)),
         _ => None,
     }
@@ -82,7 +83,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
         Some(MyDayRoute::GoalsListOrCreate) => method == Method::POST,
         Some(MyDayRoute::GoalUpdate(_)) => method == Method::PATCH,
-        Some(MyDayRoute::ItemAdd(_) | MyDayRoute::SuggestionsDecide(_)) => method == Method::POST,
+        Some(
+            MyDayRoute::ItemAdd(_) | MyDayRoute::SuggestionsDecide(_) | MyDayRoute::Decompose(_),
+        ) => method == Method::POST,
         Some(MyDayRoute::ItemUpdateOrDelete(_, _)) => {
             matches!(method, &Method::PATCH | &Method::DELETE)
         }
@@ -91,8 +94,22 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -153,6 +170,12 @@ pub(crate) async fn handle(
                 routes, &goal_id, method, path, headers, body, principal, request_id,
             )
             .await
+        }
+        MyDayRoute::Decompose(goal_id) => {
+            if method != Method::POST {
+                return None;
+            }
+            Some(decomposition::handle(routes, goal_id, method, path, principal, request_id).await)
         }
         MyDayRoute::Unlink(goal_id) => match *method {
             Method::DELETE => {
@@ -317,8 +340,31 @@ fn project_unlinked_goal_view(goal: &Map<String, Value>) -> Value {
     })
 }
 
+async fn project_ordinary_goal_edit(
+    routes: &NativeRoutes,
+    owner: i64,
+    principal: Option<&AuthContext>,
+    goal: &Map<String, Value>,
+) -> Value {
+    if !goal_is_linked(goal) {
+        return project_unlinked_goal_view(goal);
+    }
+    let active = routes
+        .myday_decompositions
+        .active_goals(owner, &crate::routes::tenant_id_str(principal));
+    let decomposing = goal
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| active.contains(id));
+    let store = routes.route_store();
+    let running = evidence::busy(store, owner).await.ok();
+    evidence::project_goal(store, owner, goal, running.as_deref(), decomposing).await
+}
+
+#[derive(Clone)]
 enum GoalError {
     NotFound,
+    LinkChanged,
     BadRequest(String),
     Storage(RouteStorageError),
     Fallthrough,
@@ -332,7 +378,22 @@ impl GoalError {
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
         match self {
-            Self::Fallthrough => None,
+            Self::Fallthrough => Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "goal_linked",
+                "Unlink the goal before editing it",
+                path,
+                request_id,
+            )),
+            Self::LinkChanged => Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "goal_link_changed",
+                "The goal link changed. Refresh the goal and try again.",
+                path,
+                request_id,
+            )),
             Self::NotFound => Some(v4_not_found(method, "Unknown goal", path, request_id)),
             Self::BadRequest(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
             Self::Storage(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -341,7 +402,7 @@ impl GoalError {
 }
 
 async fn get_goal_row(
-    routes: &NativeRoutes,
+    store: &RouteStore,
     owner_id: i64,
     goal_id: &str,
 ) -> Result<(Map<String, Value>, i64), GoalError> {
@@ -356,7 +417,7 @@ async fn get_goal_row(
     );
     payload.insert("key".to_owned(), Value::String(key));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let row = routes
+    let row = store
         .query("record.get", payload)
         .await
         .map_err(GoalError::Storage)?;
@@ -409,7 +470,7 @@ async fn get_goal_row(
 }
 
 async fn put_goal_row(
-    routes: &NativeRoutes,
+    store: &RouteStore,
     owner_id: i64,
     goal_id: &str,
     goal: Map<String, Value>,
@@ -430,7 +491,7 @@ async fn put_goal_row(
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("value".to_owned(), Value::Object(goal));
     payload.insert("expected_version".to_owned(), Value::from(expected_version));
-    routes
+    store
         .command(
             "record.put",
             payload,
@@ -441,7 +502,7 @@ async fn put_goal_row(
 }
 
 async fn cas_update_goal<F>(
-    routes: &NativeRoutes,
+    store: &RouteStore,
     owner_id: i64,
     goal_id: &str,
     allow_linked: bool,
@@ -451,7 +512,7 @@ where
     F: FnMut(&mut Map<String, Value>) -> Result<bool, GoalError>,
 {
     for _ in 0..CAS_ATTEMPTS {
-        let (mut goal, version) = get_goal_row(routes, owner_id, goal_id).await?;
+        let (mut goal, version) = get_goal_row(store, owner_id, goal_id).await?;
         if !allow_linked && goal_is_linked(&goal) {
             return Err(GoalError::Fallthrough);
         }
@@ -464,7 +525,7 @@ where
             "updatedAt".to_owned(),
             Value::from(now_millis().max(prev_updated)),
         );
-        match put_goal_row(routes, owner_id, goal_id, goal.clone(), version).await {
+        match put_goal_row(store, owner_id, goal_id, goal.clone(), version).await {
             Ok(()) => return Ok(goal),
             Err(err) if err.code == "database_conflict" => continue,
             Err(err) => return Err(GoalError::Storage(err)),
@@ -543,10 +604,6 @@ async fn handle_list_goals(
                 );
                 return Some(v4_storage_problem(method, &err, path, request_id, false));
             }
-            if goal_is_linked(val) {
-                // Linked goals need live Worker evidence from Python.
-                return None;
-            }
             goals.push(val.clone());
         }
         if count < LIST_PAGE || last_key.is_empty() || last_key == after_key {
@@ -562,7 +619,28 @@ async fn handle_list_goals(
         let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
         (ca, ia).cmp(&(cb, ib))
     });
-    let views: Vec<Value> = goals.iter().map(project_unlinked_goal_view).collect();
+    let active = routes
+        .myday_decompositions
+        .active_goals(owner_id, &crate::routes::tenant_id_str(principal));
+    let busy = if goals.iter().any(goal_is_linked) {
+        evidence::busy(routes.route_store(), owner_id).await.ok()
+    } else {
+        None
+    };
+    let mut views = Vec::with_capacity(goals.len());
+    for goal in &goals {
+        let decomposing = goal["id"].as_str().is_some_and(|id| active.contains(id));
+        views.push(
+            evidence::project_goal(
+                routes.route_store(),
+                owner_id,
+                goal,
+                busy.as_deref(),
+                decomposing,
+            )
+            .await,
+        );
+    }
     Some(v4_conditional_read_response(
         method,
         headers,
@@ -571,7 +649,6 @@ async fn handle_list_goals(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_create_goal(
     routes: &NativeRoutes,
     method: &Method,
@@ -628,14 +705,14 @@ async fn handle_create_goal(
     goal.insert("items".to_owned(), Value::Array(Vec::new()));
     goal.insert("link".to_owned(), Value::Null);
 
-    if let Err(err) = put_goal_row(routes, owner_id, &goal_id, goal.clone(), 0).await {
+    if let Err(err) = put_goal_row(routes.route_store(), owner_id, &goal_id, goal.clone(), 0).await
+    {
         return v4_storage_problem(method, &err, path, request_id, false);
     }
     let view = project_unlinked_goal_view(&goal);
     v4_json_response(method, StatusCode::OK, &json!({"goal": view}), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_goal(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -688,7 +765,7 @@ async fn handle_update_goal(
         }
     };
 
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let mut changed = false;
         if let Some(ref new_text) = text_opt {
             if goal.get("text").and_then(Value::as_str) != Some(new_text.as_str()) {
@@ -717,7 +794,7 @@ async fn handle_update_goal(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -726,7 +803,6 @@ async fn handle_update_goal(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_add_item(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -770,7 +846,7 @@ async fn handle_add_item(
     };
     let item_id = format!("i-{suffix}");
 
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let items = goal
             .entry("items".to_owned())
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -790,7 +866,7 @@ async fn handle_add_item(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -799,7 +875,6 @@ async fn handle_add_item(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_item(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -814,10 +889,6 @@ async fn handle_update_item(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if item_id.starts_with("w-") {
-        // Worker evidence item overrides need live evidence lookup in Python.
-        return None;
-    }
     let parsed = match parse_json_body(
         body,
         headers,
@@ -892,7 +963,53 @@ async fn handle_update_item(
         return Some(v4_bad_request(method, "Unknown item", path, request_id));
     }
 
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    if item_id.starts_with("w-") {
+        if text_opt.is_some()
+            || proposal_opt.is_some()
+            || (parsed.contains_key("followEvidence") && (!follow_evidence || parsed.len() != 1))
+        {
+            return Some(v4_bad_request(
+                method,
+                "Set a Worker status or follow its evidence",
+                path,
+                request_id,
+            ));
+        }
+        let store = routes.route_store();
+        let updated = match update_worker_status(
+            store,
+            owner_id,
+            goal_id,
+            item_id,
+            status_opt.as_deref(),
+            follow_evidence,
+        )
+        .await
+        {
+            Ok(goal) => goal,
+            Err(error) => return error.into_opt_response(method, path, request_id),
+        };
+        let busy = evidence::busy(store, owner_id).await.ok();
+        let active = routes
+            .myday_decompositions
+            .active_goals(owner_id, &crate::routes::tenant_id_str(principal));
+        let view = evidence::project_goal(
+            store,
+            owner_id,
+            &updated,
+            busy.as_deref(),
+            active.contains(goal_id),
+        )
+        .await;
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"goal":view}),
+            request_id,
+        ));
+    }
+
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let items = goal
             .get_mut("items")
             .and_then(Value::as_array_mut)
@@ -983,7 +1100,7 @@ async fn handle_update_item(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -992,7 +1109,68 @@ async fn handle_update_item(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn update_worker_status(
+    store: &RouteStore,
+    owner: i64,
+    goal_id: &str,
+    item_id: &str,
+    status: Option<&str>,
+    follow_evidence: bool,
+) -> Result<Map<String, Value>, GoalError> {
+    use tofu_business_domains::myday::{dispatch, evidence_item_id, MyDayState};
+
+    let unknown = || GoalError::BadRequest("Unknown Worker item".to_owned());
+    let (goal, _) = get_goal_row(store, owner, goal_id).await?;
+    let link = goal
+        .get("link")
+        .filter(|link| !link.is_null())
+        .ok_or_else(unknown)?;
+    let (workers, _) = evidence::linked_workers(store, owner, link, &[])
+        .await
+        .map_err(GoalError::Storage)?;
+    let worker = workers
+        .iter()
+        .find(|worker| {
+            worker["assignmentId"]
+                .as_str()
+                .is_some_and(|id| evidence_item_id(id) == item_id)
+        })
+        .ok_or_else(unknown)?;
+    cas_update_goal(store, owner, goal_id, true, |current| {
+        if current.get("link") != Some(link) {
+            return Err(GoalError::LinkChanged);
+        }
+        if let Some(item) = current
+            .get("items")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["id"].as_str() == Some(item_id))
+            })
+        {
+            if item["origin"] != "evidence" || item["assignmentId"] != worker["assignmentId"] {
+                return Err(unknown());
+            }
+        }
+        let mutation = dispatch(
+            &mut MyDayState,
+            "myday_goal_mutate_update_item",
+            &json!({
+                "goal":current, "item_id":item_id, "evidence":worker, "status":status,
+                "follow_evidence":follow_evidence, "now_ms":now_millis(),
+            }),
+        )
+        .map_err(|error| GoalError::BadRequest(error.message))?;
+        if let Value::Object(next) = mutation {
+            *current = next;
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .await
+}
+
 async fn handle_remove_item(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -1005,7 +1183,7 @@ async fn handle_remove_item(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let items = goal
             .get_mut("items")
             .and_then(Value::as_array_mut)
@@ -1027,7 +1205,9 @@ async fn handle_remove_item(
             ));
         }
         if origin == "agent" {
-            let obj = items[pos].as_object_mut().unwrap();
+            let obj = items[pos]
+                .as_object_mut()
+                .ok_or_else(|| GoalError::BadRequest("Unknown item".to_owned()))?;
             if obj.get("proposal").and_then(Value::as_str) == Some("dismissed") {
                 return Ok(false);
             }
@@ -1042,7 +1222,7 @@ async fn handle_remove_item(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -1051,7 +1231,6 @@ async fn handle_remove_item(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_decide_suggestions(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -1087,7 +1266,7 @@ async fn handle_decide_suggestions(
         "dismissed"
     };
 
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let Some(items) = goal.get_mut("items").and_then(Value::as_array_mut) else {
             return Ok(false);
         };
@@ -1113,7 +1292,7 @@ async fn handle_decide_suggestions(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -1122,7 +1301,6 @@ async fn handle_decide_suggestions(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_link(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -1171,65 +1349,98 @@ async fn handle_link(
         ));
     };
 
-    // Resolve the owner's dispatch rows for this (projectPath, sourceAttemptId).
-    // Empty/non-matching projects fail cleanly with 400 matching `resolve_request`.
-    // Matching rows that require live worker evidence projection fall through to Python.
-    let rows = match load_newest_dispatch_rows(routes, owner_id, project_path).await {
-        Ok(r) => r,
-        Err(_) => return None,
+    use tofu_business_domains::myday::{dispatch, MyDayState};
+
+    let cohort = match evidence::cohort(
+        routes.route_store(),
+        owner_id,
+        project_path,
+        source_attempt_id,
+    )
+    .await
+    {
+        Ok(cohort) => cohort,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let matched_count = rows
-        .iter()
-        .filter(|row| {
-            let Some(req) = row.get("request").and_then(Value::as_object) else {
-                return false;
-            };
-            let is_coord = req
-                .get("profile")
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("mode"))
-                .and_then(Value::as_str)
-                == Some("coordinator");
-            !is_coord
-                && req
-                    .get("delegation")
-                    .and_then(Value::as_object)
-                    .and_then(|d| d.get("attemptId"))
-                    .and_then(Value::as_str)
-                    == Some(source_attempt_id)
-        })
-        .count();
-    if matched_count == 0 {
-        // If the project has a full page (64 rows), older rows might still match in v2
-        // storage — fall through to Python so we never falsely reject an older cohort.
-        if rows.len() >= DISPATCH_HISTORY_PAGE_ROWS as usize {
-            return None;
+    let resolved = match dispatch(
+        &mut MyDayState,
+        "myday_evidence_resolve_request",
+        &json!({
+            "rows": cohort.rows, "project_path":project_path, "source_attempt_id":source_attempt_id,
+        }),
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            return Some(v4_bad_request(
+                method,
+                "No Worker of this owner belongs to that request",
+                path,
+                request_id,
+            ))
         }
+    };
+    let mut link = resolved["link"].clone();
+    let coordinator = &link["coordinatorId"];
+    if coordinator.as_str().is_none_or(str::is_empty)
+        || cohort
+            .rows
+            .iter()
+            .any(|row| &row["request"]["coordinatorId"] != coordinator)
+    {
         return Some(v4_bad_request(
             method,
-            "No Worker of this owner belongs to that request",
+            "Request lacks one Coordinator",
             path,
             request_id,
         ));
     }
-    // Check that the goal exists before falling through (404 fast-path for missing goal).
-    let mut g_payload = Map::new();
-    g_payload.insert(
-        "namespace".to_owned(),
-        Value::String(MYDAY_NAMESPACE.to_owned()),
-    );
-    g_payload.insert(
-        "key".to_owned(),
-        Value::String(format!("u{owner_id}/goal/{goal_id}")),
-    );
-    match routes.query("record.get", g_payload).await {
-        Ok(Value::Null) => return Some(v4_not_found(method, "Unknown goal", path, request_id)),
-        Ok(_) => {}
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    if resolved["needs_request_text"] == true {
+        let mut request = Map::new();
+        request.insert("user_id".to_owned(), Value::from(owner_id));
+        request.insert("conversation_id".to_owned(), coordinator.clone());
+        request.insert("turn_id".to_owned(), link["requestTurnId"].clone());
+        if let Ok(Value::Object(turn)) = routes.query("turn.get", request).await {
+            let text = authored_text_from_turn(&turn);
+            if !text.is_empty() {
+                link["label"] = json!(request_title(&text));
+            }
+        }
     }
-    // A linked goal view includes live Coordinator/Worker evidence projection;
-    // delegate linked projection cleanly to Python.
-    None
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
+        let mutation = dispatch(
+            &mut MyDayState,
+            "myday_goal_mutate_link",
+            &json!({
+                "goal":goal, "link":link, "now_ms":now_millis(),
+            }),
+        )
+        .map_err(|_| GoalError::BadRequest("Invalid Worker request link".to_owned()))?;
+        if let Value::Object(next) = mutation {
+            *goal = next;
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .await
+    {
+        Ok(goal) => goal,
+        Err(error) => return error.into_opt_response(method, path, request_id),
+    };
+    let busy = evidence::busy(routes.route_store(), owner_id).await.ok();
+    let view = evidence::project_goal(
+        routes.route_store(),
+        owner_id,
+        &updated,
+        busy.as_deref(),
+        false,
+    )
+    .await;
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"goal":view}),
+        request_id,
+    ))
 }
 
 async fn handle_unlink(
@@ -1243,7 +1454,7 @@ async fn handle_unlink(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let updated = match cas_update_goal(routes, owner_id, goal_id, true, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         if !goal_is_linked(goal) {
             return Ok(false);
         }
@@ -1261,7 +1472,14 @@ async fn handle_unlink(
         Err(GoalError::Storage(err)) => {
             return v4_storage_problem(method, &err, path, request_id, false);
         }
-        Err(GoalError::Fallthrough) => unreachable!(),
+        Err(GoalError::Fallthrough | GoalError::LinkChanged) => {
+            return crate::routes::v4_conflict(
+                method,
+                "Goal changed concurrently; retry unlink",
+                path,
+                request_id,
+            );
+        }
     };
     let view = project_unlinked_goal_view(&updated);
     v4_json_response(method, StatusCode::OK, &json!({"goal": view}), request_id)
@@ -1269,28 +1487,24 @@ async fn handle_unlink(
 
 // ── GET /api/v4/myday/requests ──────────────────────────────────────────
 
-fn normalize_project_path(raw: &str) -> String {
+fn normalize_myday_project_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let without_trailing = trimmed.trim_end_matches('/');
+    let without_trailing = crate::routes::normalize_project_path(trimmed);
     if without_trailing.is_empty() {
         "/".to_owned()
     } else {
-        without_trailing.to_owned()
+        without_trailing
     }
 }
 
 fn router_home_and_watchdog_paths(routes: &NativeRoutes, owner: i64) -> (String, String) {
-    let base = routes
-        .data_dir()
-        .join("router_homes")
-        .join(owner.to_string());
-    let home_real = std::fs::canonicalize(&base).unwrap_or(base);
-    let home_norm = normalize_project_path(&home_real.to_string_lossy());
-    let watchdog_norm = normalize_project_path(&home_real.join(".tofu-watchdog").to_string_lossy());
-    (home_norm, watchdog_norm)
+    (
+        super::router::router_home_location(routes, owner),
+        super::router::watchdog_home_location(routes, owner),
+    )
 }
 
 fn request_title(text: &str) -> String {
@@ -1329,7 +1543,7 @@ fn authored_text_from_turn(turn: &Map<String, Value>) -> String {
 }
 
 async fn load_newest_dispatch_rows(
-    routes: &NativeRoutes,
+    store: &RouteStore,
     owner: i64,
     project: &str,
 ) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
@@ -1339,7 +1553,7 @@ async fn load_newest_dispatch_rows(
     head_payload.insert("collection".to_owned(), Value::String("head".to_owned()));
     head_payload.insert("id".to_owned(), Value::String("root".to_owned()));
 
-    let head_raw = routes.query("project.dispatch.get", head_payload).await?;
+    let head_raw = store.query("project.dispatch.get", head_payload).await?;
     let head_ready = head_raw.as_object().and_then(|row| {
         let val = row.get("value")?.as_object()?;
         if val.get("format").and_then(Value::as_str) != Some(DISPATCH_STORAGE_FORMAT)
@@ -1366,42 +1580,57 @@ async fn load_newest_dispatch_rows(
         );
         list_payload.insert("reverse".to_owned(), Value::Bool(true));
         list_payload.insert("after_key".to_owned(), Value::String(String::new()));
-        list_payload.insert(
-            "limit".to_owned(),
-            Value::from(DISPATCH_HISTORY_PAGE_ROWS + 1),
-        );
-        let page_raw = routes.query("project.dispatch.list", list_payload).await?;
-        let entries = page_raw.as_array().cloned().unwrap_or_default();
-        let take = entries.len().min(DISPATCH_HISTORY_PAGE_ROWS as usize);
-        let mut rows = Vec::with_capacity(take);
-        for entry in entries.into_iter().take(take) {
-            let Some(aid) = entry
-                .get("value")
-                .and_then(Value::as_object)
-                .and_then(|v| v.get("id"))
-                .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            let mut get_payload = Map::new();
-            get_payload.insert("user_id".to_owned(), Value::from(owner));
-            get_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
-            get_payload.insert(
-                "collection".to_owned(),
-                Value::String("assignments".to_owned()),
-            );
-            get_payload.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
-            let doc_raw = routes.query("project.dispatch.get", get_payload).await?;
-            if let Some(rec) = doc_raw
-                .as_object()
-                .and_then(|d| d.get("value"))
-                .and_then(Value::as_object)
-                .and_then(|v| v.get("record"))
-                .and_then(Value::as_object)
-            {
-                rows.push(rec.clone());
-            }
-        }
+        list_payload.insert("limit".to_owned(), Value::from(HISTORY_PAGE_ROWS));
+        let page_raw = store.query("project.dispatch.list", list_payload).await?;
+        let entries = page_raw
+            .as_array()
+            .filter(|rows| rows.len() <= HISTORY_PAGE_ROWS)
+            .ok_or_else(|| {
+                RouteStorageError::new(
+                    "database_integrity",
+                    "Invalid newest dispatch page",
+                    false,
+                    None,
+                    None,
+                )
+            })?;
+        let payloads: Vec<Map<String, Value>> = entries
+            .iter()
+            .filter_map(|entry| {
+                let aid = entry
+                    .get("value")
+                    .and_then(Value::as_object)
+                    .and_then(|v| v.get("id"))
+                    .and_then(Value::as_str)?;
+                let mut get_payload = Map::new();
+                get_payload.insert("user_id".to_owned(), Value::from(owner));
+                get_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
+                get_payload.insert(
+                    "collection".to_owned(),
+                    Value::String("assignments".to_owned()),
+                );
+                get_payload.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
+                Some(get_payload)
+            })
+            .collect();
+        let mut rows = if payloads.is_empty() {
+            Vec::new()
+        } else {
+            store
+                .query_many("project.dispatch.get", payloads)
+                .await?
+                .into_iter()
+                .filter_map(|doc_raw| {
+                    doc_raw
+                        .as_object()
+                        .and_then(|d| d.get("value"))
+                        .and_then(Value::as_object)
+                        .and_then(|v| v.get("record"))
+                        .and_then(Value::as_object)
+                        .cloned()
+                })
+                .collect()
+        };
         rows.reverse();
         return Ok(rows);
     }
@@ -1414,7 +1643,7 @@ async fn load_newest_dispatch_rows(
         Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
     );
     legacy_payload.insert("key".to_owned(), Value::String(key));
-    let raw = routes.query("record.get", legacy_payload).await?;
+    let raw = store.query("record.get", legacy_payload).await?;
     let Some(val) = raw
         .as_object()
         .and_then(|r| r.get("value"))
@@ -1433,9 +1662,7 @@ async fn load_newest_dispatch_rows(
     else {
         return Ok(Vec::new());
     };
-    let skip = assignments
-        .len()
-        .saturating_sub(DISPATCH_HISTORY_PAGE_ROWS as usize);
+    let skip = assignments.len().saturating_sub(HISTORY_PAGE_ROWS);
     Ok(assignments
         .iter()
         .skip(skip)
@@ -1466,6 +1693,7 @@ async fn handle_linkable_requests(
             "namespace".to_owned(),
             Value::String(COORDINATION_NAMESPACE.to_owned()),
         );
+        list_payload.insert("user_id".to_owned(), Value::from(owner));
         list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
         list_payload.insert("after_key".to_owned(), Value::String(after.clone()));
         list_payload.insert("limit".to_owned(), Value::from(LIST_PAGE as i64));
@@ -1494,16 +1722,12 @@ async fn handle_linkable_requests(
             );
             return v4_storage_problem(method, &err, path, request_id, false);
         }
+        let mut page_candidates: Vec<(String, String)> = Vec::new();
         for row in rows {
-            let Some(key) = row.get("key").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(val) = row.get("value").and_then(Value::as_object) else {
-                continue;
-            };
+            let key = row.get("key").and_then(Value::as_str).unwrap_or_default();
             if !key.starts_with(&prefix)
                 || (!after.is_empty() && key <= after.as_str())
-                || val.get("user_id").and_then(Value::as_i64) != Some(owner)
+                || row["value"]["user_id"].as_i64() != Some(owner)
             {
                 let err = RouteStorageError::new(
                     "database_integrity",
@@ -1515,10 +1739,11 @@ async fn handle_linkable_requests(
                 return v4_storage_problem(method, &err, path, request_id, false);
             }
             after = key.to_owned();
+            let val = &row["value"];
             let Some(project) = val.get("projectPath").and_then(Value::as_str) else {
                 continue;
             };
-            let proj_norm = normalize_project_path(project);
+            let proj_norm = normalize_myday_project_path(project);
             if proj_norm == home_norm || proj_norm == watchdog_norm {
                 continue;
             }
@@ -1529,26 +1754,54 @@ async fn handle_linkable_requests(
             else {
                 continue;
             };
-            // Verify coordinator conversation is available (not deleted/archived).
-            let mut conv_payload = Map::new();
-            conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-            conv_payload.insert("user_id".to_owned(), Value::from(owner));
-            let Ok(Value::Object(conv)) = routes.query("conversation.get", conv_payload).await
-            else {
-                continue;
-            };
-            let settings = conv.get("settings").and_then(Value::as_object).or_else(|| {
-                conv.get("metadata")
-                    .and_then(Value::as_object)
-                    .and_then(|m| m.get("settings"))
-                    .and_then(Value::as_object)
-            });
-            let archived = settings
-                .and_then(|s| s.get("archived"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !archived {
-                bound_projects.push((project.to_owned(), conv_id.to_owned()));
+            page_candidates.push((project.to_owned(), conv_id.to_owned()));
+        }
+        if !page_candidates.is_empty() {
+            let conv_payloads: Vec<Map<String, Value>> = page_candidates
+                .iter()
+                .map(|(_, conv_id)| {
+                    let mut conv_payload = Map::new();
+                    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+                    conv_payload.insert("user_id".to_owned(), Value::from(owner));
+                    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
+                    conv_payload
+                })
+                .collect();
+            let conv_results = routes
+                .query_many_results("conversation.get", conv_payloads)
+                .await;
+            for ((project, conv_id), res) in page_candidates.into_iter().zip(conv_results) {
+                let conv = match res {
+                    Ok(Value::Object(conv)) => conv,
+                    Ok(Value::Null) => continue,
+                    Err(error) if error.code == "database_not_found" => continue,
+                    Err(error) => {
+                        return v4_storage_problem(method, &error, path, request_id, false)
+                    }
+                    Ok(_) => {
+                        let error = RouteStorageError::new(
+                            "database_integrity",
+                            "Invalid Coordinator snapshot",
+                            false,
+                            None,
+                            None,
+                        );
+                        return v4_storage_problem(method, &error, path, request_id, false);
+                    }
+                };
+                let settings = conv.get("settings").and_then(Value::as_object).or_else(|| {
+                    conv.get("metadata")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get("settings"))
+                        .and_then(Value::as_object)
+                });
+                let archived = settings
+                    .and_then(|s| s.get("archived"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !archived {
+                    bound_projects.push((project, conv_id));
+                }
             }
         }
         if rows.len() < LIST_PAGE {
@@ -1569,8 +1822,9 @@ async fn handle_linkable_requests(
 
     let mut requests: Vec<Value> = Vec::new();
     for (project, coordinator_id) in bound_projects {
-        let Ok(rows) = load_newest_dispatch_rows(routes, owner, &project).await else {
-            continue;
+        let rows = match load_newest_dispatch_rows(routes.route_store(), owner, &project).await {
+            Ok(rows) => rows,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         };
         let mut groups: HashMap<String, ReqGroup> = HashMap::new();
         for row in rows {
@@ -1633,24 +1887,45 @@ async fn handle_linkable_requests(
                 entry.created_at = created;
             }
         }
-        for group in groups.into_values() {
+        let all_groups: Vec<ReqGroup> = groups.into_values().collect();
+        let turn_indices: Vec<usize> = all_groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| (!g.steered).then_some(i))
+            .collect();
+        let mut fetched_turns: HashMap<usize, Map<String, Value>> =
+            HashMap::with_capacity(turn_indices.len());
+        if !turn_indices.is_empty() {
+            let turn_payloads: Vec<Map<String, Value>> = turn_indices
+                .iter()
+                .map(|&i| {
+                    let g = &all_groups[i];
+                    let mut turn_payload = Map::new();
+                    turn_payload.insert(
+                        "conversation_id".to_owned(),
+                        Value::String(g.coordinator_id.clone()),
+                    );
+                    turn_payload.insert(
+                        "turn_id".to_owned(),
+                        Value::String(g.request_turn_id.clone()),
+                    );
+                    turn_payload.insert("user_id".to_owned(), Value::from(owner));
+                    turn_payload
+                })
+                .collect();
+            let turn_results = routes.query_many_results("turn.get", turn_payloads).await;
+            for (i, res) in turn_indices.into_iter().zip(turn_results) {
+                if let Ok(Value::Object(turn_obj)) = res {
+                    fetched_turns.insert(i, turn_obj);
+                }
+            }
+        }
+        for (i, group) in all_groups.into_iter().enumerate() {
             let mut label = request_title(&group.brief);
-            if !group.steered {
-                let mut turn_payload = Map::new();
-                turn_payload.insert(
-                    "conversation_id".to_owned(),
-                    Value::String(group.coordinator_id.clone()),
-                );
-                turn_payload.insert(
-                    "turn_id".to_owned(),
-                    Value::String(group.request_turn_id.clone()),
-                );
-                turn_payload.insert("user_id".to_owned(), Value::from(owner));
-                if let Ok(Value::Object(turn_obj)) = routes.query("turn.get", turn_payload).await {
-                    let text = authored_text_from_turn(&turn_obj);
-                    if !text.is_empty() {
-                        label = request_title(&text);
-                    }
+            if let Some(turn_obj) = fetched_turns.get(&i) {
+                let text = authored_text_from_turn(turn_obj);
+                if !text.is_empty() {
+                    label = request_title(&text);
                 }
             }
             requests.push(json!({
@@ -1671,4 +1946,148 @@ async fn handle_linkable_requests(
     });
 
     v4_conditional_read_response(method, headers, &json!({"requests": requests}), request_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingMyDayStore {
+        rpc_calls: AtomicUsize,
+        query_many_calls: AtomicUsize,
+        query_many_batch_sizes: Mutex<Vec<usize>>,
+        num_assignments: usize,
+    }
+
+    impl CountingMyDayStore {
+        fn eval_one(&self, operation: &str, payload: &Map<String, Value>) -> Value {
+            let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(1);
+            let project = payload
+                .get("project_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match operation {
+                "project.dispatch.get" => {
+                    let col = payload
+                        .get("collection")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if col == "head" {
+                        return json!({
+                            "version": 1,
+                            "value": {
+                                "format": DISPATCH_STORAGE_FORMAT,
+                                "owner": owner,
+                                "projectPath": project,
+                                "state": {
+                                    "format": DISPATCH_CUTOVER_FORMAT,
+                                    "phase": "ready"
+                                }
+                            }
+                        });
+                    }
+                    if col == "assignments" {
+                        let id_hash = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                        for i in 0..self.num_assignments {
+                            let aid = format!("asgn-{i:03}");
+                            if sha256_hex(aid.as_bytes()) == id_hash {
+                                return json!({
+                                    "version": 1,
+                                    "value": {
+                                        "record": {
+                                            "id": aid,
+                                            "seq": i
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    Value::Null
+                }
+                "project.dispatch.list" => {
+                    // Reverse chronological order as returned by reverse=true on assignments:order:
+                    let entries: Vec<Value> = (0..self.num_assignments)
+                        .rev()
+                        .map(|i| {
+                            json!({
+                                "key": format!("assignments:order:{i:06}"),
+                                "version": 1,
+                                "value": { "id": format!("asgn-{i:03}") }
+                            })
+                        })
+                        .collect();
+                    Value::Array(entries)
+                }
+                _ => Value::Null,
+            }
+        }
+    }
+
+    impl ApiStoragePort for CountingMyDayStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            self.rpc_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.eval_one(operation, payload))
+        }
+
+        fn query_many(
+            &self,
+            operation: &str,
+            payloads: Vec<Map<String, Value>>,
+        ) -> Result<Vec<Value>, RouteStorageError> {
+            self.rpc_calls.fetch_add(1, Ordering::SeqCst);
+            self.query_many_calls.fetch_add(1, Ordering::SeqCst);
+            self.query_many_batch_sizes
+                .lock()
+                .unwrap()
+                .push(payloads.len());
+            Ok(payloads
+                .iter()
+                .map(|p| self.eval_one(operation, p))
+                .collect())
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn load_newest_dispatch_rows_batches_assignments_into_single_query_many() {
+        let count = HISTORY_PAGE_ROWS;
+        let port = Arc::new(CountingMyDayStore {
+            rpc_calls: AtomicUsize::new(0),
+            query_many_calls: AtomicUsize::new(0),
+            query_many_batch_sizes: Mutex::new(Vec::new()),
+            num_assignments: count,
+        });
+        let routes = NativeRoutes::with_store(port.clone());
+        let rows = load_newest_dispatch_rows(routes.route_store(), 7, "/work/myday-proj")
+            .await
+            .unwrap();
+
+        assert_eq!(rows.len(), count);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.get("id").and_then(Value::as_str),
+                Some(format!("asgn-{i:03}").as_str())
+            );
+        }
+        // 1 head get + 1 indexes list + 1 batched query_many(get) = 3 total RPCs (down from 52!).
+        assert_eq!(port.rpc_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(port.query_many_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*port.query_many_batch_sizes.lock().unwrap(), vec![count]);
+    }
 }

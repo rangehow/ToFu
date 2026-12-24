@@ -1,6 +1,6 @@
 @media (max-width: 800px) {
   .chat-wrapper.paper-preview-open { grid-template-columns: minmax(0, 1fr); grid-template-rows: 44px minmax(0, 1fr) auto; }
-  .paper-preview-tabs { grid-area: 1 / 1; display: flex; border-bottom: 1px solid var(--border); padding-inline: 8px; }
+  .paper-preview-tabs { grid-area: 1 / 1; display: flex; border-bottom: 1px solid var(--border); padding-inline: var(--space-2); }
   .paper-preview-tabs > button { flex: 1; min-height: 44px; border-radius: 0; border-bottom: 2px solid transparent; }
   .paper-preview-tabs > button[aria-selected=true] { border-bottom-color: var(--accent); color: var(--accent); }
   .paper-preview-open > .chat-container { grid-area: 2 / 1; }

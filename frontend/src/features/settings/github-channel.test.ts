@@ -23,6 +23,7 @@ function account(overrides: Partial<GitHubAccountView> = {}): GitHubAccountView 
     credential: { name: 'channel.u7.github.token', hint: 'ghp_…0001', managed: true },
     apiBaseUrl: 'https://api.github.com', webBaseUrl: 'https://github.com',
     poll: { intervalS: 60, lastPollAtMs: 1, nextPollAtMs: 61_000 },
+    repoRules: [],
     routerConversationId: 'router-conv', ...overrides,
   };
 }
@@ -249,6 +250,40 @@ describe('GitHub settings tab', () => {
     expect(root().textContent).toContain('settings.github.tokenNone');
     expect(button('settings.github.enable').disabled).toBe(true);
     expect(button('settings.github.apiBaseSave').disabled).toBe(false);
+  });
+
+  it('adds, edits and removes repository default rules and reflects inherited thread defaults', async () => {
+    const api = fakeApi(account({
+      repoRules: [{ repo: 'octo/other', mode: 'watch', replyPolicy: 'draft' }],
+    }));
+    runtime.Api = api;
+    populateGitHubTab();
+    await settle();
+    // Thread in octo/other inherits watch + draft as its displayed default.
+    const threadRows = [...root().querySelectorAll('.channel-row')];
+    const otherRow = threadRows.find((row) => row.textContent?.includes('github:octo/other#3'))!;
+    const [otherMode, otherReply] = [...otherRow.querySelectorAll('select')];
+    expect(otherMode.options[0].textContent).toBe('settings.github.default:{"value":"settings.github.mode.watch"}');
+    expect(otherReply.options[0].textContent).toBe('settings.github.default:{"value":"settings.github.reply.draft"}');
+
+    // Adding a new repository rule normalizes owner/repo to lowercase and submits repoRules.
+    const repoInput = [...root().querySelectorAll('label')]
+      .find((label) => label.textContent === 'settings.github.repoInput')!
+      .parentElement!.querySelector('input') as HTMLInputElement;
+    repoInput.value = 'NiuTrans/ToFu';
+    button('settings.github.repoAdd').click();
+    await settle();
+    expect(api.channels.updateGitHubAccount).toHaveBeenCalledWith({
+      repoRules: [
+        { repo: 'octo/other', mode: 'watch', replyPolicy: 'draft' },
+        { repo: 'niutrans/tofu', mode: 'watch', replyPolicy: 'draft' },
+      ],
+    });
+
+    // Removing the existing rule submits an empty repoRules list.
+    button('settings.github.repoRemove').click();
+    await settle();
+    expect(api.channels.updateGitHubAccount).toHaveBeenLastCalledWith({ repoRules: [] });
   });
 
   it('reports a failed read without stale controls', async () => {

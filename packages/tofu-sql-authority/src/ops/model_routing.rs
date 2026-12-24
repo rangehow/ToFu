@@ -1,5 +1,5 @@
-//! `operation_domains/model_routing.py`: owner-scoped model-routing v2
-//! aggregates and secrets (`operations_pkg/_model_routing.py`).
+//! `operation_domains/model_routing`: owner-scoped model-routing v2
+//! aggregates and secrets (`operations_pkg/_model_routing`).
 
 use std::collections::HashSet;
 
@@ -47,7 +47,7 @@ fn protocol<T>(message: impl Into<String>) -> OpResult<T> {
     fail("database_protocol_error", message)
 }
 
-/// `_json_text(value)` (`_runs.py`): `_dump(value).decode()` bound as TEXT.
+/// `_json_text(value)` (`_runs`): `_dump(value).decode()` bound as TEXT.
 fn json_text(value: &Value) -> OpResult<String> {
     Ok(String::from_utf8(codec::dump(value)?).expect("orjson output is UTF-8"))
 }
@@ -164,7 +164,7 @@ fn has_unexpected_account_field(value: Option<&Value>) -> bool {
     }
 }
 
-fn model_routing_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn model_routing_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let row = session.fetch_one(
         "SELECT owner_user_id, tenant_id, revision, document_json, updated_at \

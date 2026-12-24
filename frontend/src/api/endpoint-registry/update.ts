@@ -4,7 +4,7 @@ export function createUpdateEndpoints(ports: EndpointPorts) {
   const { get, post } = ports;
   const update = {
     check:   (opts?: EndpointOptions) => get('/api/v4/update/check', Object.assign({ onError: 'null' }, opts || {})),
-    apply:   ()     => post('/api/v4/update/apply', {}),
+    apply:   (payload?: JsonObject) => post('/api/v4/update/apply', payload || {}),
     // restart takes {force, convId}. onError:'throw' (NOT 'null') is load-bearing:
     // the backend returns 409 {needsForce, runningTasks} when sibling
     // conversations have in-flight tasks, and update.js must READ that body to

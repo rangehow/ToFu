@@ -250,6 +250,21 @@ function resolveAgentEvidence(ports: Pick<Ports, 'turns' | 'swarms' | 'recover'>
   return { assignments, unassigned };
 }
 
+const agentRevisionMemo = new WeakMap<Row, string>();
+
+function cachedAgentSignature(agent: Row): string {
+  const cached = agentRevisionMemo.get(agent);
+  if (cached !== undefined) return cached;
+  const serialized = JSON.stringify(agent);
+  agentRevisionMemo.set(agent, serialized);
+  return serialized;
+}
+
+function assignmentRevisionSignature(round: Row, agent: Row): string {
+  const snap = round._swarmSnapshot;
+  return `${round.status ?? ''}|${round.roundNum ?? ''}|${round.taskId ?? ''}|${round.attemptId ?? ''}|${round.toolCallId ?? ''}|${round._swarmRunId ?? ''}|${round._swarmKey ?? ''}|${snap?.known ? 1 : 0}|${snap?.active ? 1 : 0}|${snap?.status ?? ''}|${snap?.summary ?? ''}|${cachedAgentSignature(agent)}`;
+}
+
 export function agentDockProjection(ports: Ports): AgentDockItem[] {
   // Deferred render closures cannot retain the resolver's temporary indexes.
   const { assignments, unassigned } = resolveAgentEvidence(ports);
@@ -270,7 +285,7 @@ export function agentDockProjection(ports: Ports): AgentDockItem[] {
       name: agent.name || agent.id || agent.role || 'general',
       status: agent.status, statusLabel: statusLabel(agent, ports.translate), roundCount: roundCount(agent),
       objective: agent.objective, agentId: agent.id, swarmRunId: owner.runId || undefined,
-      revision: JSON.stringify([source, agent]),
+      revision: assignmentRevisionSignature(round, agent),
       ...(childId ? { openConversation: () => ports.openConversation(childId) } : {}),
       ...(stop ? { stop } : {}),
       async render() {
@@ -291,7 +306,7 @@ export function agentDockProjection(ports: Ports): AgentDockItem[] {
       status: agent.status, statusLabel: statusLabel(agent, ports.translate), roundCount: roundCount(agent),
       objective: agent.objective, agentId: agent.id,
       swarmRunId: live.runId || undefined,
-      revision: JSON.stringify(agent),
+      revision: cachedAgentSignature(agent),
       ...(stop ? { stop } : {}),
       async render() {
         const activity = ports.renderActivity(agent);

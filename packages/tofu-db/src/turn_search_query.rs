@@ -54,9 +54,66 @@ fn posting_query_digests(value: &str) -> Vec<(u8, [u8; 32])> {
     digests
 }
 
+/// In-place galloping sorted-slice intersection on strictly increasing `u64`
+/// posting lists (zero allocation, zero hashing).
+fn intersect_sorted_in_place(current: &mut Vec<u64>, other: &[u64]) {
+    let mut write = 0usize;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let cur_len = current.len();
+    let oth_len = other.len();
+    while i < cur_len && j < oth_len {
+        let a = current[i];
+        let b = other[j];
+        if a == b {
+            current[write] = a;
+            write += 1;
+            i += 1;
+            j += 1;
+        } else if a < b {
+            i += 1;
+            if i < cur_len && current[i] < b {
+                let mut step = 1usize;
+                let mut prev = i;
+                while i < cur_len && current[i] < b {
+                    prev = i;
+                    let next = i.saturating_add(step);
+                    if next >= cur_len {
+                        i = cur_len;
+                        break;
+                    }
+                    i = next;
+                    step = step.saturating_mul(2);
+                }
+                let hi = i.min(cur_len);
+                i = prev + 1 + current[prev + 1..hi].partition_point(|&x| x < b);
+            }
+        } else {
+            j += 1;
+            if j < oth_len && other[j] < a {
+                let mut step = 1usize;
+                let mut prev = j;
+                while j < oth_len && other[j] < a {
+                    prev = j;
+                    let next = j.saturating_add(step);
+                    if next >= oth_len {
+                        j = oth_len;
+                        break;
+                    }
+                    j = next;
+                    step = step.saturating_mul(2);
+                }
+                let hi = j.min(oth_len);
+                j = prev + 1 + other[prev + 1..hi].partition_point(|&x| x < a);
+            }
+        }
+    }
+    current.truncate(write);
+}
+
 /// Intersect the posting lists of every gram of every term. The result is a
-/// superset of the conversations any term can appear in (a conversation whose
-/// title, id, or a chunk contains a term emitted every one of the term's
+/// sorted superset of the conversations any term can appear in (a conversation
+/// whose title, id, or a chunk contains a term emitted every one of the term's
 /// grams), or None when the read budget forces the caller back to the
 /// unfiltered walk. Stable IDs resolve complete generation digests in an
 /// owner-scoped dictionary. Exact verification rejects gram false candidates.
@@ -66,19 +123,19 @@ fn gram_candidate_set(
     terms: &[&str],
     budget: &mut usize,
     deadline_elapsed: &mut impl FnMut() -> bool,
-) -> io::Result<Option<HashSet<u64>>> {
+) -> io::Result<Option<Vec<u64>>> {
     let mut digests = Vec::new();
     for term in terms {
         digests.extend(posting_query_digests(term));
     }
     digests.sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
     digests.dedup_by_key(|(_, digest)| *digest);
-    let mut set: Option<HashSet<u64>> = None;
+    let mut set: Option<Vec<u64>> = None;
     for (_, digest) in digests.into_iter().take(GRAM_SCANS_PER_SET) {
         deadline(deadline_elapsed)?;
         let posting_key = key(transaction, GRAM_NAMESPACE, &digest)?;
         let Some(raw) = database.entity_get(transaction, &posting_key)? else {
-            return Ok(Some(HashSet::new()));
+            return Ok(Some(Vec::new()));
         };
         let entries = match decode_gram_list(&raw)? {
             GramList::Omni => continue,
@@ -88,19 +145,15 @@ fn gram_candidate_set(
             return Ok(None);
         }
         *budget -= entries.len();
-        let gram_set: HashSet<u64> = entries.into_iter().collect();
-        set = Some(match set {
-            None => gram_set,
-            Some(mut current) => {
-                current.retain(|fingerprint| gram_set.contains(fingerprint));
-                current
-            }
-        });
+        match &mut set {
+            None => set = Some(entries),
+            Some(current) => intersect_sorted_in_place(current, &entries),
+        }
         // Only an empty intersection short-circuits: the set is computed
         // lazily once a query has gone barren, so spending up to the scan
         // cap to discriminate it fully always beats walking on with a loose
         // candidate list.
-        if set.as_ref().unwrap().is_empty() {
+        if set.as_ref().is_some_and(Vec::is_empty) {
             break;
         }
     }
@@ -374,12 +427,7 @@ pub(crate) fn search_page_with_coverage_in_database(
             GRAM_EXCLUSION_NAMESPACE,
             b"",
         )?;
-        let rows = database.entity_scan(
-            &mut transaction,
-            &start,
-            &end,
-            GRAM_EXCLUSION_SCAN_CAP,
-        )?;
+        let rows = database.entity_scan(&mut transaction, &start, &end, GRAM_EXCLUSION_SCAN_CAP)?;
         if rows.len() == GRAM_EXCLUSION_SCAN_CAP {
             // Too many excluded generations to trust the index: walk.
             gram_index_ready = false;
@@ -389,17 +437,18 @@ pub(crate) fn search_page_with_coverage_in_database(
             if raw.len() != 32 {
                 return Err(invalid_data("search gram exclusion key is malformed"));
             }
-            gram_excluded.insert(u64::from_be_bytes(raw[..8].try_into().unwrap()));
+            gram_excluded.insert(u64::from_be_bytes(
+                raw[..8]
+                    .try_into()
+                    .map_err(|_| invalid_data("search gram exclusion key is malformed"))?,
+            ));
         }
     }
-    let conversation_blooms = [
-        bloom_query_bits(query.as_str()),
-        words
-            .iter()
-            .flat_map(|word| bloom_query_bits(word))
-            .collect::<Vec<_>>(),
-    ];
-    let mut gram_sets: [Option<Option<HashSet<u64>>>; 2] = [None, None];
+    let mut all_word_blooms: Vec<usize> = word_blooms.iter().flatten().copied().collect();
+    all_word_blooms.sort_unstable();
+    all_word_blooms.dedup();
+    let conversation_blooms = [bloom_query_bits(query.as_str()), all_word_blooms];
+    let mut gram_sets: [Option<Option<Vec<u64>>>; 2] = [None, None];
     #[cfg(test)]
     let mut generation_meta_scans = 0_usize;
     let mut gram_budget = GRAM_POSTING_READ_BUDGET;
@@ -419,7 +468,10 @@ pub(crate) fn search_page_with_coverage_in_database(
         let mut bloom_already_checked = false;
         let header = if state.pending.is_some() {
             chunks_read = 0;
-            let (time, id) = state.after.as_ref().unwrap();
+            let (time, id) = state
+                .after
+                .as_ref()
+                .ok_or_else(|| invalid_data("pending search cursor is missing after position"))?;
             let stored_key = header_key(&transaction, *time, id)?;
             let raw = database.entity_get(&mut transaction, &stored_key)?;
             match raw {
@@ -503,7 +555,11 @@ pub(crate) fn search_page_with_coverage_in_database(
                 chunks_read = chunks_read
                     .saturating_add(usize::try_from(header.chunk_count).unwrap_or(usize::MAX));
                 state.pending = None;
-                set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+                set_after(
+                    &mut state.after,
+                    header.updated_at_ms,
+                    &header.conversation_id,
+                );
                 barren += 1;
                 continue;
             }
@@ -526,21 +582,28 @@ pub(crate) fn search_page_with_coverage_in_database(
                     true
                 } else {
                     let digest = scope_digest(&header.conversation_id, &header.scope);
-                    let fingerprint = u64::from_be_bytes(digest[..8].try_into().unwrap());
-                    let scope_id = generation_dictionary::lookup(
-                        database,
-                        &mut transaction,
-                        &digest,
-                    )?
-                    .ok_or_else(|| invalid_data("published search scope has no stable ID"))?;
-                    !gram_excluded.contains(&fingerprint) && !candidates.contains(&scope_id)
+                    let fingerprint = u64::from_be_bytes(
+                        digest[..8]
+                            .try_into()
+                            .map_err(|_| invalid_data("search scope digest is malformed"))?,
+                    );
+                    let scope_id =
+                        generation_dictionary::lookup(database, &mut transaction, &digest)?
+                            .ok_or_else(|| {
+                                invalid_data("published search scope has no stable ID")
+                            })?;
+                    !gram_excluded.contains(&fingerprint)
+                        && candidates.binary_search(&scope_id).is_err()
                 };
                 if skip {
-                    chunks_read = chunks_read.saturating_add(
-                        usize::try_from(header.chunk_count).unwrap_or(usize::MAX),
-                    );
+                    chunks_read = chunks_read
+                        .saturating_add(usize::try_from(header.chunk_count).unwrap_or(usize::MAX));
                     state.pending = None;
-                    set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+                    set_after(
+                        &mut state.after,
+                        header.updated_at_ms,
+                        &header.conversation_id,
+                    );
                     continue;
                 }
             }
@@ -559,7 +622,11 @@ pub(crate) fn search_page_with_coverage_in_database(
                 }),
                 ..Default::default()
             });
-        set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+        set_after(
+            &mut state.after,
+            header.updated_at_ms,
+            &header.conversation_id,
+        );
         let mut best: Option<(TurnMeta, String, Option<String>, bool)> = None;
         if !pending.best.is_empty() {
             let (meta, text, lower, phrase) = cursor_chunk_in(
@@ -614,12 +681,8 @@ pub(crate) fn search_page_with_coverage_in_database(
             chunks_read += rows.len();
             for (stored_key, raw) in &rows {
                 deadline(&mut deadline_elapsed)?;
-                if !meta_bloom_precheck(
-                    raw,
-                    &header.conversation_id,
-                    &header.scope,
-                    &word_blooms,
-                )? {
+                if !meta_bloom_precheck(raw, &header.conversation_id, &header.scope, &word_blooms)?
+                {
                     continue;
                 }
                 let meta = decode_meta(raw)?;
@@ -635,10 +698,19 @@ pub(crate) fn search_page_with_coverage_in_database(
                 let lowered: &str = lowered_owned.as_deref().unwrap_or(&text);
                 let phrase = lowered.contains(&query);
                 pending.phrase |= phrase;
+                let mut first_word = false;
                 for (i, word) in words.iter().enumerate() {
-                    pending.mask |= u32::from(lowered.contains(word)) << i;
+                    let hit = if *word == query.as_str() {
+                        phrase
+                    } else {
+                        lowered.contains(word)
+                    };
+                    if i == 0 {
+                        first_word = hit;
+                    }
+                    pending.mask |= u32::from(hit) << i;
                 }
-                if (phrase || lowered.contains(words[0]))
+                if (phrase || first_word)
                     && best.as_ref().is_none_or(|(old, _, _, old_phrase)| {
                         rank(&meta, phrase) < rank(old, *old_phrase)
                     })
@@ -661,12 +733,11 @@ pub(crate) fn search_page_with_coverage_in_database(
             if title_hit || id_hit {
                 pending.best.clear();
             }
-            let (snippet, role, match_field, turn) = if title_hit || (best.is_none() && !id_hit) {
+            let (snippet, role, match_field, turn) = if title_hit {
                 (String::new(), None, "title".to_owned(), None)
             } else if id_hit {
                 (header.conversation_id.clone(), None, "id".to_owned(), None)
-            } else {
-                let (meta, text, lowered_owned, phrase) = best.unwrap();
+            } else if let Some((meta, text, lowered_owned, phrase)) = best {
                 let lowered: &str = lowered_owned.as_deref().unwrap_or(&text);
                 let term = if phrase { query.as_str() } else { words[0] };
                 let turn = (!meta.turn_id.starts_with(ARCHIVED_SOURCE_PREFIX))
@@ -677,6 +748,8 @@ pub(crate) fn search_page_with_coverage_in_database(
                     meta.match_field,
                     turn,
                 )
+            } else {
+                (String::new(), None, "title".to_owned(), None)
             };
             let (turn_id, ordinal) = turn.unzip();
             items.push(ConversationSearchHit {
@@ -1637,5 +1710,103 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    #[ignore = "Wave P3 release benchmark"]
+    fn bench_p3_gram_posting_write_and_query() {
+        use crate::vfs::{DeterministicVfs, Vfs};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(std::path::Path::new("/search")).unwrap();
+        vfs.sync_directory(std::path::Path::new("/")).unwrap();
+        let mut projection = OpenTurnSearchProjection::initialize_with_vfs(
+            std::path::Path::new("/search"),
+            vfs,
+            256 * 1024 * 1024,
+        )
+        .unwrap();
+        projection
+            .prepare_owner(7, 11, uuid::Uuid::new_v4(), None)
+            .unwrap();
+
+        let started_write = Instant::now();
+        for c in 0..60usize {
+            let conv_id = format!("conv-bench-{c:04}");
+            let title = format!("Architecture discussion topic {c} storage engine");
+            let mut docs = Vec::new();
+            for t in 0..4usize {
+                let text = format!(
+                    "Conversation {c} turn {t}: optimizing database recovery witness, concurrent clock caches, zstd chunk decoding, gram posting intersection, and recency directory backfill for cluster_{} shard_{}.",
+                    c % 7,
+                    t % 3
+                );
+                docs.push(TurnSearchDocument {
+                    turn_id: format!("turn-{t:02}"),
+                    ordinal: t as u64,
+                    search_text: text,
+                    chunk_index: 0,
+                    role: if t % 2 == 0 { "user" } else { "assistant" }.to_owned(),
+                    match_field: "content".to_owned(),
+                });
+            }
+            replace(
+                &mut projection,
+                &conv_id,
+                1_700_000_000_000 + c as u64,
+                &title,
+                &docs,
+            );
+        }
+        let write_ms = started_write.elapsed().as_secs_f64() * 1_000.0;
+        projection.mark_gram_index_ready(7, 11).unwrap();
+
+        // Benchmark gram_candidate_set directly (500 multi-word queries)
+        let queries: [&[&str]; 4] = [
+            &["concurrent", "clock", "caches", "cluster_3"],
+            &["recovery", "witness", "zstd", "cluster_5"],
+            &["gram", "posting", "intersection", "shard_2"],
+            &["recency", "directory", "backfill", "cluster_1"],
+        ];
+        let mut tx = projection.database.begin(7, 11).unwrap();
+        let started_cand = Instant::now();
+        let mut total_hits = 0usize;
+        for i in 0..500usize {
+            let mut budget = GRAM_POSTING_READ_BUDGET;
+            let res = gram_candidate_set(
+                &projection.database,
+                &mut tx,
+                queries[i % queries.len()],
+                &mut budget,
+                &mut || false,
+            )
+            .unwrap()
+            .unwrap();
+            total_hits += res.len();
+        }
+        drop(tx);
+        let cand_ms = started_cand.elapsed().as_secs_f64() * 1_000.0;
+
+        // Benchmark full end-to-end multi-word search (200 queries)
+        let full_queries = [
+            "concurrent clock cluster_3",
+            "recovery witness cluster_5",
+            "gram posting shard_2",
+            "recency backfill cluster_1",
+        ];
+        let started_search = Instant::now();
+        let mut search_hits = 0usize;
+        for i in 0..200usize {
+            let mut req = request(full_queries[i % full_queries.len()]);
+            req.limit = 10;
+            let hits = projection.search(&req).unwrap();
+            search_hits += hits.len();
+        }
+        let search_ms = started_search.elapsed().as_secs_f64() * 1_000.0;
+        println!(
+            "P3_BENCH_GRAM_SEARCH write_60c_ms={write_ms:.3} gram_cand_500_ms={cand_ms:.3} cand_hits={total_hits} full_search_200_ms={search_ms:.3} search_hits={search_hits}"
+        );
     }
 }

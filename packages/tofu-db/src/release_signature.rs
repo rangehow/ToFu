@@ -4,7 +4,7 @@
 //!
 //! The release flow is:
 //!
-//! 1. `scripts/release_package.py` builds the deterministic tarball and the
+//! 1. `packages/tofu-xtask/src` builds the deterministic tarball and the
 //!    SHA-256 checksum manifest, then signs the manifest with the operator's
 //!    secret key, producing `<base>.SHA256SUMS.sig` (the public key id and
 //!    the 64-byte Ed25519 signature, hex encoded).
@@ -25,7 +25,7 @@
 //! produced by the holder of the matching secret key. Tampering with the
 //! manifest, swapping the binary, or resigning with a different key all fail
 //! closed. Key custody is an operator concern: the secret key never enters
-//! the repository, and `release_package.py` zeroizes it after signing.
+//! the repository, and `release_package` zeroizes it after signing.
 //!
 //! Every input is bounded before allocation: key files ≤ 4 KiB, signature
 //! files ≤ 1 KiB, manifest files ≤ 64 KiB, and the binary is hashed
@@ -90,28 +90,18 @@ fn read_bounded(path: &Path, maximum: u64, label: &str) -> io::Result<Vec<u8>> {
 
 fn hex_decode(value: &str, expected_bytes: usize, label: &str) -> io::Result<Vec<u8>> {
     let value = value.trim();
-    if value.len() != expected_bytes * 2 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if value.len() != expected_bytes * 2 {
         return Err(invalid_data(&format!(
             "{label} must be {} lowercase/uppercase hex characters",
             expected_bytes * 2
         )));
     }
-    let mut out = Vec::with_capacity(expected_bytes);
-    let bytes = value.as_bytes();
-    for pair in bytes.as_chunks::<2>().0 {
-        let high = (pair[0] as char).to_digit(16).expect("validated hex");
-        let low = (pair[1] as char).to_digit(16).expect("validated hex");
-        out.push(((high << 4) | low) as u8);
-    }
-    Ok(out)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    tofu_bytes_util::decode_hex(value).ok_or_else(|| {
+        invalid_data(&format!(
+            "{label} must be {} lowercase/uppercase hex characters",
+            expected_bytes * 2
+        ))
+    })
 }
 
 /// Key identity fingerprint: SHA-256 over the domain separator and the raw
@@ -190,8 +180,8 @@ impl ReleaseKeyPair {
         }
         let document = serde_json::json!({
             "format": "tofu-db.release-signing-secret.v1",
-            "public": hex_encode(&self.signing.verifying_key().to_bytes()),
-            "secret": hex_encode(&self.signing.to_bytes()),
+            "public": hex::encode(self.signing.verifying_key().to_bytes()),
+            "secret": hex::encode(self.signing.to_bytes()),
         });
         write_private_file(path, serde_json::to_string_pretty(&document)?.as_bytes())
     }
@@ -201,8 +191,8 @@ impl ReleaseKeyPair {
     pub fn save_public(&self, path: &Path) -> io::Result<()> {
         let document = serde_json::json!({
             "format": "tofu-db.release-signing-public.v1",
-            "public": hex_encode(&self.signing.verifying_key().to_bytes()),
-            "key_id": hex_encode(&key_identity(&self.signing.verifying_key().to_bytes())),
+            "public": hex::encode(self.signing.verifying_key().to_bytes()),
+            "key_id": hex::encode(key_identity(&self.signing.verifying_key().to_bytes())),
         });
         fs::write(path, serde_json::to_string_pretty(&document)?.as_bytes())
     }
@@ -306,8 +296,8 @@ pub fn write_signature(
 ) -> io::Result<()> {
     let document = serde_json::json!({
         "format": "tofu-db.release-signature.v1",
-        "key_id": hex_encode(&key_identity(public_bytes)),
-        "signature": hex_encode(signature),
+        "key_id": hex::encode(key_identity(public_bytes)),
+        "signature": hex::encode(signature),
     });
     fs::write(path, serde_json::to_string_pretty(&document)?.as_bytes())
 }
@@ -340,9 +330,9 @@ impl ReleaseVerification {
     pub fn format_line(&self) -> String {
         format!(
             "format=tofu-db.release-certification.v1 key_id={} manifest_sha256={} binary_sha256={} verdict=verified",
-            hex_encode(&self.key_id),
-            hex_encode(&self.manifest_sha256),
-            hex_encode(&self.binary_sha256),
+            hex::encode(self.key_id),
+            hex::encode(self.manifest_sha256),
+            hex::encode(self.binary_sha256),
         )
     }
 }
@@ -459,7 +449,7 @@ mod tests {
             let manifest = format!(
                 "# tofu-db 0.2.0 release checksums\n{}  tofu-db-0.2.0.tar.gz\n{}  tofu-db-0.2.0/tofu-db (stripped, packaged)\n",
                 "aa".repeat(32),
-                hex_encode(&digest),
+                hex::encode(digest),
             );
             fs::write(&manifest_path, &manifest).unwrap();
             let signature = key.sign(manifest.as_bytes());
@@ -528,8 +518,8 @@ mod tests {
         let two = ReleaseKeyPair::generate();
         let document = serde_json::json!({
             "format": "tofu-db.release-signing-secret.v1",
-            "public": hex_encode(&two.verifying_key_bytes()),
-            "secret": hex_encode(&one.signing.to_bytes()),
+            "public": hex::encode(two.verifying_key_bytes()),
+            "secret": hex::encode(one.signing.to_bytes()),
         });
         let path = root.join("secret.json");
         fs::write(&path, serde_json::to_string(&document).unwrap()).unwrap();

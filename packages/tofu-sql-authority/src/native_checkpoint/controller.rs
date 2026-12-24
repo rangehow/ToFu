@@ -1,6 +1,6 @@
 //! Synchronous C ABI v3 controller with active-call condvar teardown barrier,
 //! thread-local reentrancy refusal, and `extern "C"` callback trampolines
-//! (`lib/storage_authority_sql/native_checkpoint.py`).
+//! (`packages/tofu-sql-authority/src`).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -10,10 +10,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use tofu_runtime::checkpoint_storage_abi as abi;
 
 use super::callbacks::{self, GoalTransaction};
 use super::config::NativeCheckpointConfiguration;
-use super::loader::{self, LoadedLibraryHandle, LoadedSymbols};
+use super::loader;
 use super::{
     status_name, ENVELOPE_BYTES, REQUEST_DOCUMENT_SLOTS, REQUEST_IDENTITY_ESCAPE_SLOTS, STATUS_CONFLICT,
     STATUS_INELIGIBLE, STATUS_INTERNAL, STATUS_INVALID, STATUS_OK, STATUS_OVERSIZE,
@@ -21,6 +22,7 @@ use super::{
 use crate::backend::Backend;
 use crate::error::{Failure, OpResult, StorageError};
 use crate::json as pyjson;
+use crate::sync_util::{lock_unpoisoned, wait_unpoisoned};
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -82,11 +84,9 @@ pub struct ControllerCore {
     pub backend: Arc<Backend>,
     pub config: NativeCheckpointConfiguration,
     pub maximum: usize,
-    pub symbols: LoadedSymbols,
     pub handle: AtomicU64,
     lifecycle: Mutex<Lifecycle>,
     condvar: Condvar,
-    library_handle: Mutex<Option<LoadedLibraryHandle>>,
 }
 
 impl ControllerCore {
@@ -98,7 +98,7 @@ impl ControllerCore {
             return Ok(Some("oversize"));
         }
         let status = unsafe {
-            (self.symbols.validate_handoff)(
+            abi::tofu_checkpoint_storage_validate_handoff(
                 self.config.tenant_id,
                 self.config.owner_user_id,
                 self.config.document_bytes,
@@ -144,14 +144,14 @@ impl ControllerCore {
             });
         }
         let status = unsafe {
-            (self.symbols.goal_transaction)(
+            abi::tofu_checkpoint_storage_goal_transaction(
                 self.config.tenant_id,
                 self.config.owner_user_id,
                 self.config.document_bytes,
                 self.config.identity_bytes,
                 raw.as_ptr(),
                 raw.len(),
-                goal_callback_trampoline,
+                Some(goal_callback_trampoline),
                 (&mut ctx as *mut GoalCallbackCtx<'_, '_, '_>).cast::<c_void>(),
                 response.as_mut_ptr(),
                 response.len(),
@@ -308,7 +308,7 @@ impl<'a> InvocationGuard<'a> {
             return Err(NativeControlError::Native("native SQL checkpoint reentrant invocation refused".into()));
         }
         {
-            let mut lifecycle = core.lifecycle.lock().expect("checkpoint lifecycle");
+            let mut lifecycle = lock_unpoisoned(&core.lifecycle);
             if lifecycle.state != CloseState::Open {
                 return Err(NativeControlError::Native("native SQL checkpoint is closed".into()));
             }
@@ -339,7 +339,7 @@ impl Drop for InvocationGuard<'_> {
                 stack.remove(pos);
             }
         });
-        let mut lifecycle = self.core.lifecycle.lock().expect("checkpoint lifecycle");
+        let mut lifecycle = lock_unpoisoned(&self.core.lifecycle);
         lifecycle.active = lifecycle.active.saturating_sub(1);
         self.core.condvar.notify_all();
     }
@@ -373,37 +373,32 @@ impl NativeSqlCheckpoint {
             .filter(|n| *n <= isize::MAX as usize)
             .ok_or_else(|| "native SQL checkpoint request capacity overflow".to_owned())?;
 
-        let (symbols, lib_handle) = loader::load_library(&config.library_path, &config.sha256, config.binary_bytes)?;
+        loader::verify_abi_version()?;
         let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         let core = Arc::new(ControllerCore {
             instance_id,
             backend,
             config,
             maximum,
-            symbols,
             handle: AtomicU64::new(0),
             lifecycle: Mutex::new(Lifecycle { state: CloseState::Open, active: 0 }),
             condvar: Condvar::new(),
-            library_handle: Mutex::new(Some(lib_handle)),
         });
 
         let mut handle: u64 = 0;
         let status = unsafe {
-            (core.symbols.open)(
+            abi::tofu_checkpoint_storage_open(
                 core.config.tenant_id,
                 core.config.owner_user_id,
                 core.config.document_bytes,
                 core.config.identity_bytes,
-                outer_callback_trampoline,
+                Some(outer_callback_trampoline),
                 Arc::as_ptr(&core).cast_mut().cast::<c_void>(),
                 &mut handle,
             )
         };
         if status != STATUS_OK {
-            if let Some(lib) = core.library_handle.lock().expect("library handle").take() {
-                let _ = lib.unload();
-            }
-            core.lifecycle.lock().expect("lifecycle").state = CloseState::Closed;
+            lock_unpoisoned(&core.lifecycle).state = CloseState::Closed;
             return Err(format!("native SQL checkpoint refused: {}", status_name(status)));
         }
         core.handle.store(handle, Ordering::Release);
@@ -445,7 +440,7 @@ impl NativeSqlCheckpoint {
         let deadline_unix_ms = (now_unix_ms + remaining_ms).max(0.0) as u64;
         let handle = self.core.handle.load(Ordering::Acquire);
         let status = unsafe {
-            (self.core.symbols.control)(
+            abi::tofu_checkpoint_storage_control(
                 handle,
                 operation.as_ptr(),
                 operation.len(),
@@ -478,9 +473,9 @@ impl NativeSqlCheckpoint {
             return Err("native SQL checkpoint close from callback refused".into());
         }
         {
-            let mut lifecycle = self.core.lifecycle.lock().expect("checkpoint lifecycle");
+            let mut lifecycle = lock_unpoisoned(&self.core.lifecycle);
             while lifecycle.state == CloseState::Closing {
-                lifecycle = self.core.condvar.wait(lifecycle).expect("checkpoint lifecycle wait");
+                lifecycle = wait_unpoisoned(&self.core.condvar, lifecycle);
             }
             if lifecycle.state == CloseState::Closed {
                 return Ok(());
@@ -491,32 +486,18 @@ impl NativeSqlCheckpoint {
             lifecycle.state = CloseState::Closing;
             self.core.condvar.notify_all();
             while lifecycle.active > 0 {
-                lifecycle = self.core.condvar.wait(lifecycle).expect("checkpoint active wait");
+                lifecycle = wait_unpoisoned(&self.core.condvar, lifecycle);
             }
         }
         let handle = self.core.handle.load(Ordering::Acquire);
-        let status = unsafe { (self.core.symbols.close)(handle) };
+        let status = abi::tofu_checkpoint_storage_close(handle);
         if status != STATUS_OK {
-            let mut lifecycle = self.core.lifecycle.lock().expect("checkpoint lifecycle");
+            let mut lifecycle = lock_unpoisoned(&self.core.lifecycle);
             lifecycle.state = CloseState::Failed;
             self.core.condvar.notify_all();
             return Err(format!("native SQL checkpoint refused: {}", status_name(status)));
         }
-        let unloaded = self
-            .core
-            .library_handle
-            .lock()
-            .expect("library handle")
-            .take()
-            .ok_or_else(|| "native SQL checkpoint is closed".to_owned())
-            .and_then(LoadedLibraryHandle::unload);
-        if let Err(error) = unloaded {
-            let mut lifecycle = self.core.lifecycle.lock().expect("checkpoint lifecycle");
-            lifecycle.state = CloseState::Failed;
-            self.core.condvar.notify_all();
-            return Err(error);
-        }
-        let mut lifecycle = self.core.lifecycle.lock().expect("checkpoint lifecycle");
+        let mut lifecycle = lock_unpoisoned(&self.core.lifecycle);
         lifecycle.state = CloseState::Closed;
         self.core.condvar.notify_all();
         Ok(())
@@ -525,16 +506,14 @@ impl NativeSqlCheckpoint {
 
 impl Drop for NativeSqlCheckpoint {
     fn drop(&mut self) {
-        let state = self.core.lifecycle.lock().expect("checkpoint lifecycle").state;
+        let state = lock_unpoisoned(&self.core.lifecycle).state;
         if state == CloseState::Open {
             let _ = self.close();
         }
-        // If teardown failed, deliberately leak the LoadedLibraryHandle so we
-        // never dlclose code after an unproven join.
-        if self.core.lifecycle.lock().expect("checkpoint lifecycle").state == CloseState::Failed {
-            if let Some(retained) = self.core.library_handle.lock().expect("library handle").take() {
-                std::mem::forget(retained);
-            }
+        // If teardown failed, deliberately retain ControllerCore so no callback
+        // context pointer can dangle after an unproven join.
+        if lock_unpoisoned(&self.core.lifecycle).state == CloseState::Failed {
+            std::mem::forget(Arc::clone(&self.core));
         }
     }
 }

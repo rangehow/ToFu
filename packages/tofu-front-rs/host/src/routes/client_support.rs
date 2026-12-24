@@ -1,6 +1,6 @@
 //! Native Rust handlers for typed browser crash & Reporting API intake
-//! (mirrors `routes/api_v1/client_support.py:{client_crash_report_post_v1,client_browser_reports_post_v1}`
-//! + `lib/logging_pkg/client_crash.py` + `contracts/client_crash_v1.schema.json`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes:{client_crash_report_post_v1,client_browser_reports_post_v1}`
+//! + `packages/tofu-front-rs/host/src/routes/logs` + `contracts/client_crash_v1.schema.json`):
 //! - `POST` `/api/v4/client/crash-report`
 //! - `POST` `/api/v4/client/browser-reports`
 //!
@@ -522,8 +522,22 @@ pub fn claims_mutation(method: &Method, path: &str) -> bool {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn handle(
+#[inline(never)]
+pub fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -563,10 +577,9 @@ pub async fn handle(
                 "renderer_crash" | "renderer_crash_suspected"
             ) && !page_instance_id.is_empty();
             if signalled {
-                match owner_has_active_watchdog(routes, owner).await {
-                    Some(true) | None => return None,
-                    Some(false) => {}
-                }
+                // No resident watchdog runtime is composed; the crash report
+                // is still recorded by this owner.
+                let _ = owner_has_active_watchdog(routes, owner).await;
             }
             let record = json!({
                 "schema": RECORD_SCHEMA,
@@ -591,7 +604,7 @@ pub async fn handle(
             line.push('\n');
             let dir = report_store_dir(routes);
             if !matches!(
-                tokio::task::spawn_blocking(move || append_report_line(&dir, &line)).await,
+                crate::spawn_blocking(move || append_report_line(&dir, &line)).await,
                 Ok(Ok(_))
             ) {
                 return Some(v4_internal_error(
@@ -653,7 +666,14 @@ pub async fn handle(
             let mut needs_watchdog_check = false;
 
             for report in reports {
-                let r_obj = report.as_object().unwrap();
+                let Some(r_obj) = report.as_object() else {
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid browserReportUpload: expected object",
+                        path,
+                        request_id,
+                    ));
+                };
                 let r_type = r_obj.get("type").and_then(Value::as_str).unwrap_or("");
                 let r_url = r_obj.get("url").and_then(Value::as_str).unwrap_or("");
                 if r_type != "crash" || !same_origin(r_url, origin_header, host) {
@@ -706,10 +726,9 @@ pub async fn handle(
             }
 
             if needs_watchdog_check {
-                match owner_has_active_watchdog(routes, owner).await {
-                    Some(true) | None => return None,
-                    Some(false) => {}
-                }
+                // No resident watchdog runtime is composed; the crash report
+                // is still recorded by this owner.
+                let _ = owner_has_active_watchdog(routes, owner).await;
             }
 
             let recorded = records.len();
@@ -723,7 +742,7 @@ pub async fn handle(
                 }
                 let dir = report_store_dir(routes);
                 if !matches!(
-                    tokio::task::spawn_blocking(move || append_report_line(&dir, &lines)).await,
+                    crate::spawn_blocking(move || append_report_line(&dir, &lines)).await,
                     Ok(Ok(_))
                 ) {
                     return Some(v4_internal_error(

@@ -2,6 +2,7 @@
  * Search, sort and page choices survive refresh. Unknown is distinct from
  * zero; capacity is not a scheduling promise. Writes remain existing commands.
  */
+import { safeLocaleDateTime } from '../core/format';
 import { createButton, createChoice, createDisclosureSummary, createField, createProgress } from '../ui';
 import type { resource_panel, resourceRow, resourceSnapshot } from './contract.generated';
 import { resourceHub, type ResourceHub, type ResourceState, type SurfaceContext } from './resource-client';
@@ -65,7 +66,8 @@ export function renderResourcePanel(doc: Document, block: resource_panel, ports:
       : !ports.context ? text('rich.surface.noContext','Historical snapshot. Open this view in its task to read current resources.')
       : serverData ? text(live.input.checked?'rich.surface.liveReady':'rich.surface.snapshotReady',live.input.checked?'Updates every 30 seconds while visible.':'Snapshot loaded. Refresh to check current capacity.')
       : text('rich.surface.reported','Reported snapshot; live data has not been read.');
-    provenance.textContent=snapshot ? `${block.provider} · ${text('rich.surface.asOf','Fetched at')} ${new Date(snapshot.fetchedAt).toLocaleString(doc.documentElement.lang || 'en')}` : block.provider;
+    const fetchedAt = snapshot ? safeLocaleDateTime(snapshot.fetchedAt, '', doc.documentElement.lang || 'en') : '';
+    provenance.textContent=fetchedAt ? `${block.provider} · ${text('rich.surface.asOf','Fetched at')} ${fetchedAt}` : block.provider;
     sourceBody.textContent=JSON.stringify({provider:block.provider,origin:serverData?'provider read':'authored snapshot',...snapshot},null,2);
     const query=searchInput.value.trim().toLocaleLowerCase();
     const rows=(snapshot?.rows ?? []).filter(row=>(kindInput.value==='all'||row.kind===kindInput.value)

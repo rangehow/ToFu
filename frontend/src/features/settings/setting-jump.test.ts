@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 /* Contract between the jump registries and generated delivery markup: every
  * setting key must land on a real control of a real settings tab (panels are
- * generated — lib/settings_panels.py → static/settings_panels/ — so a renamed
+ * generated — frontend/src/settings-panels → static/settings_panels/ — so a renamed
  * id breaks jumps silently without this pin), and every page key must name a
  * routed entry point. `?raw` imports keep the check inside the vite graph —
  * node builtins are untyped under tsconfig.vite. */
@@ -48,8 +48,9 @@ describe('SETTING_JUMP_TARGETS', () => {
   it('points every control-level key at an element id inside its tab panel', () => {
     for (const [key, target] of Object.entries(SETTING_JUMP_TARGETS)) {
       if (!target.elementId) continue; // tab-level target: tab switch is the landing
-      const panel = PANELS_BY_TAB[target.tab];
-      expect(panel, `${key} → panel ${target.tab}`).toBeTruthy();
+      const panelKey = target.subTab ?? target.tab;
+      const panel = PANELS_BY_TAB[panelKey];
+      expect(panel, `${key} → panel ${panelKey}`).toBeTruthy();
       expect(panel, `${key} → #${target.elementId}`).toContain(`id="${target.elementId}"`);
     }
   });
@@ -96,8 +97,24 @@ describe('resolveSettingJumpTarget', () => {
       .toEqual({ tab: 'general', elementId: 'settingDebugMode' });
   });
 
-  it('routes the local knowledge base to its Settings tab', () => {
-    expect(resolveSettingJumpTarget('knowledge')).toEqual({ tab: 'knowledge' });
+  it('maps consolidated model sub-tabs into the unified Models & Access hub', () => {
+    expect(resolveSettingJumpTarget('api')).toEqual({ tab: 'models-hub', subTab: 'api' });
+    expect(resolveSettingJumpTarget('models')).toEqual({ tab: 'models-hub', subTab: 'models' });
+    expect(resolveSettingJumpTarget('preset')).toEqual({ tab: 'models-hub', subTab: 'preset' });
+    expect(resolveSettingJumpTarget('oauth')).toEqual({ tab: 'models-hub', subTab: 'oauth' });
+  });
+
+  it('maps access and clients sub-tabs into capabilities and connections hubs', () => {
+    expect(resolveSettingJumpTarget('access')).toEqual({ tab: 'capabilities', subTab: 'access' });
+    expect(resolveSettingJumpTarget('authorization')).toEqual({ tab: 'capabilities', subTab: 'access' });
+    expect(resolveSettingJumpTarget('clients')).toEqual({ tab: 'connections', subTab: 'clients' });
+  });
+
+  it('routes the local knowledge base via the top-level page registry', () => {
+    expect(resolvePageJumpTarget('knowledge-base')).toEqual({
+      entry: 'openKnowledgeBase',
+      nameKey: 'knowledge.title',
+    });
   });
 
   it('rejects unknown, empty, and non-string keys', () => {

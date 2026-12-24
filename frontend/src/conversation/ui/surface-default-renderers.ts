@@ -1,4 +1,5 @@
 import { appendTaskTimePresentations } from './task-time-presentations';
+import { effectiveTurnAction } from './renderers/turn-chrome';
 /**
  * Text-safe fallback renderers for the conversation surface. Production rich
  * rendering is injected; no state, transport or scheduling.
@@ -13,6 +14,7 @@ import type {
 import { buildToolFallbackCard } from '../presentation/tool-fallback-presentation';
 import { renderProgramExecutionCard } from './program-execution-card';
 
+import { effectiveGatewayToolArgs } from '../presentation/execution-gateway';
 import { isNativeProgramGateway } from '../presentation/program-gateway-presentation';
 
 import { programChildParentCallId } from '../presentation/tool-execution-groups';
@@ -55,9 +57,10 @@ export function renderDefaultBlock(
   }
   if (block.kind === 'tool') {
 
-    if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs })) {
+    const gatewayArgs = effectiveGatewayToolArgs(block.input, block.round?.toolArgs);
+    if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: gatewayArgs })) {
       renderProgramExecutionCard(node, { ...block.round, toolName: block.name,
-        toolArgs: block.input ?? block.round?.toolArgs, status: block.round?.status ?? block.result?.status, result: block.result });
+        toolArgs: gatewayArgs, status: block.round?.status ?? block.result?.status, result: block.result });
       return;
     }
 
@@ -156,7 +159,7 @@ export function renderDefaultBlock(
     return;
   }
   if (block.kind === 'autopilot-run-notice') {
-    node.textContent = `Autopilot ended: ${block.value.reason}`;
+    node.textContent = `Autonomous mode ended: ${block.value.reason}`;
     return;
   }
   if (block.kind === 'activity-event') {
@@ -236,7 +239,7 @@ export function renderDefaultTurnActions(
     button.dataset.conversationAction = action.action;
     if (action.operation) button.dataset.operation = action.operation;
     button.disabled = action.disabled;
-    button.textContent = action.action;
+    button.textContent = effectiveTurnAction(action);
     node.appendChild(button);
   }
 }

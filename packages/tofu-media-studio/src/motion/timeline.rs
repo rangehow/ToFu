@@ -238,3 +238,47 @@ pub fn timeline_contract_errors(scenes: &Value) -> Vec<String> {
     }
     errors
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalise_timeline_contract_computes_handles_clamps_overlaps_and_detects_drift() {
+        assert_eq!(transition_spec("dissolve"), Some((0.40, "fade")));
+        assert_eq!(transition_spec("unknown"), None);
+
+        let scenes = vec![
+            json!({"id": "s1", "start": 0.0, "end": 4.0, "transition_in": "wipe"}),
+            json!({"id": "s2", "start": 4.0, "end": 5.0, "transition_in": "dissolve", "transition_duration_s": 0.6}),
+            json!({"id": "s3", "start": 5.0, "end": 8.0, "transition_in": "cut"}),
+        ];
+        let (norm, summary) = normalise_timeline_contract(&scenes, None, 30.0);
+        assert_eq!(summary["duration_s"], json!(8.0));
+        // Opening scene is forced to cold-open with zero overlap.
+        assert_eq!(norm[0]["transition_in"], json!("cold-open"));
+        assert_eq!(norm[0]["transition_in_duration_s"], json!(0.0));
+        // s2 has 1.0s content -> overlap clamped to 25% = 0.25s, added as outgoing handle on s1.
+        assert_eq!(norm[1]["transition_in_duration_s"], json!(0.25));
+        assert_eq!(norm[1]["transition_ffmpeg"], json!("fade"));
+        assert_eq!(norm[0]["outgoing_handle_s"], json!(0.25));
+        assert_eq!(norm[0]["render_duration_s"], json!(4.25));
+        assert_eq!(norm[2]["outgoing_handle_s"], json!(0.0));
+        assert!(timeline_contract_errors(&Value::Array(norm.clone())).is_empty());
+
+        // Tampering outgoing_handle_s or non-contiguous start triggers contract errors.
+        let mut tampered = norm;
+        tampered[0]["outgoing_handle_s"] = json!(0.9);
+        tampered[2]["timeline_start_s"] = json!(6.0);
+        let errs = timeline_contract_errors(&Value::Array(tampered)).join("\n");
+        assert!(
+            errs.contains("render duration does not include handle"),
+            "{errs}"
+        );
+        assert!(errs.contains("outgoing handle/transition drift"), "{errs}");
+        assert!(
+            errs.contains("program timeline is not contiguous"),
+            "{errs}"
+        );
+    }
+}

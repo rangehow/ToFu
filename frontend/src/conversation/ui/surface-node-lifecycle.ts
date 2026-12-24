@@ -14,12 +14,14 @@ type ManagedNode = ManagedBlockElement & ManagedBlocksContainerElement
   & ManagedTurnElement & ManagedLaneHeaderElement & ManagedQueueElement;
 
 const PRESENTATION_REFERENCES = [
-  '_tofuBlock', '_tofuBlockRenderer', '_tofuRoundOutline', '_tofuBlocksSource',
+  '_tofuBlock', '_tofuBlockTurnContext', '_tofuBlockRenderer', '_tofuRoundOutline',
+  '_tofuBlocksSettlement', '_tofuBlocksSource',
   '_tofuBlocksRenderer', '_tofuTurn', '_tofuTurnAvatarRenderer',
   '_tofuTurnHeaderRenderer', '_tofuTurnActionsRenderer', '_tofuTurnFooterRenderer',
   '_tofuContextBlock', '_tofuTurnContextRailRenderer', '_tofuPlanDecision',
   '_tofuPlanDecisionRenderer', '_tofuTurnVm', '_tofuTurnEntries', '_tofuTurnPlanDecision',
-  '_tofuTurnSurfaceOptions', '_tofuLane', '_tofuLaneHeaderRenderer',
+  '_tofuTurnSurfaceOptions', '_tofuContextRail', '_tofuBlocksLater',
+  '_tofuLane', '_tofuLaneHeaderRenderer',
   '_tofuQueueItem', '_tofuQueueRenderer', '_tofuQueueContext',
 ] as const satisfies ReadonlyArray<keyof ManagedNode>;
 

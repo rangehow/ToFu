@@ -28,6 +28,7 @@ function listeners() {
 }
 
 const debuggerEvents = listeners();
+const tabCreatedEvents = listeners();
 const tabRemovedEvents = listeners();
 const operations = [];
 const createdTabOptions = [];
@@ -61,6 +62,7 @@ const chrome = {
     onReferenceFragmentUpdated: listeners(),
   },
   tabs: {
+    onCreated: tabCreatedEvents,
     onRemoved: tabRemovedEvents,
     onUpdated: listeners(),
     create: async (options) => {
@@ -754,13 +756,13 @@ async function researchOriginProbe() {
     const name = details.func && details.func.name;
     operations.push(`origin-probe:${name}:${currentUrl}`);
     if ((phase === 'signals' && name === '_researchPageSignals') ||
-        (phase === 'snapshot' && name === '_captureContentSnapshot')) {
+        (phase === 'snapshot' && name === '_extractContent' && details.args[2] === 'rendered')) {
       return [{result: {originMismatch: foreign}}];
     }
     if (currentUrl === foreign) {
       const result = {text: 'FOREIGN_PRIVATE_CONTENT', records: [],
         fingerprint: 'foreign', initialState: {}, initialStatePayloads: {}};
-      if (name === '_captureContentSnapshot') currentUrl = 'https://example.test/list';
+      if (name === '_extractContent' && details.args[2] === 'rendered') currentUrl = 'https://example.test/list';
       return [{result}];
     }
     const result = await execute(details);
@@ -779,7 +781,7 @@ async function researchOriginRealmProbe() {
   const origin = 'https://example.test';
   for (const [name, args] of [
     ['_researchPageSignals', [60000, origin]],
-    ['_captureContentSnapshot', [60000, '', origin]],
+    ['_extractContent', ['', 60000, 'rendered', origin]],
     ['_researchScrollStep', [origin]],
     ['_researchAdvancePagination', ['auto', origin]],
   ]) {
@@ -1530,6 +1532,30 @@ async function cookieMatchProbe() {
   };
 }
 
+async function cookiePresenceProbe() {
+  const cookie = (domain, name) => ({
+    domain, name,
+    get value() { throw new Error('cookie values must not be read'); },
+  });
+  const queries = [];
+  chrome.cookies.getAll = async (details) => {
+    queries.push(details);
+    return [
+      cookie('.fixture.invalid', 'sid'),
+      cookie('www.fixture.invalid', 'other'),
+      cookie('suffixfixture.invalid', 'sid'),
+    ];
+  };
+  context.__presence = {domain:'fixture.invalid', names:['sid']};
+  const named = await vm.runInContext("executeCommand('cookie_presence', __presence)", context);
+  context.__presence.names = [];
+  const unnamed = await vm.runInContext("executeCommand('cookie_presence', __presence)", context);
+  return {
+    named, unnamed, queries,
+    advertised: vm.runInContext("BROWSER_CAPABILITIES.includes('cookie_presence')", context),
+  };
+}
+
 async function temporaryTabTimeoutProbe() {
   const timers = new Map();
   let timerId = 0;
@@ -1944,6 +1970,10 @@ const probes = {
   'preseedAddress:configured': preseedAddressProbe,
   'preseedAddress:prefixConfigured': preseedAddressProbe,
   'preseedAddress:prefixPreseed': preseedAddressProbe,
+  pageObservation: () => require('./support/browser_observation_probe.cjs')({context, chrome, vm}),
+  ...Object.fromEntries(['zeroDomPollution', 'pageExecute', 'automationInheritance', 'missingCommands', 'v5100Robustness'].map(name => [
+    `overhaul:${name}`, () => require('./support/browser_overhaul_probe.cjs')(
+      {context, chrome, vm, tabCreatedEvents, sessionData, mode: `overhaul:${name}`})])),
   frameAuthority: () => require('./support/browser_frame_authority_probe.cjs')({context, chrome, vm}),
   ...Object.fromEntries(['loading', 'retry', 'after', 'normal', 'subframe',
     'requestedSubframe', 'requestedDocument', 'noDocumentId', 'noFrameId',
@@ -2005,6 +2035,7 @@ const probes = {
   researchHintBudget: researchHintBudgetProbe,
   pagination: paginationProbe,
   cookieMatch: cookieMatchProbe,
+  cookiePresence: cookiePresenceProbe,
 };
 
 Promise.resolve().then(async () => {

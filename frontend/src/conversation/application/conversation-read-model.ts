@@ -10,15 +10,25 @@ import type { TurnRecord } from '../../api/conversation-sync.generated';
 import { activeTurnAttemptId, activeTurnAttempts } from '../../core/turn-state';
 import type { TurnState, TurnStateUpdate } from '../domain/turn-store';
 
-export function orderedConversationTurns(
-  state: TurnState | null | undefined,
-  laneId = 'main',
-): ReadonlyArray<TurnRecord> {
-  if (!state) return [];
-  return (state.laneOrder[laneId] ?? []).flatMap((turnId) => {
-    const turn = state.turnsById[turnId];
-    return turn ? [turn] : [];
-  });
+const EMPTY_TURNS: ReadonlyArray<TurnRecord> = Object.freeze([]);
+const orderedCache = new WeakMap<object, WeakMap<object, Map<string, ReadonlyArray<TurnRecord>>>>();
+
+export function orderedConversationTurns(state: TurnState | null | undefined, laneId = 'main'): ReadonlyArray<TurnRecord> {
+  const ids = state?.laneOrder[laneId];
+  if (!state || !ids?.length) return EMPTY_TURNS;
+  const cacheable = isPublishedEntityRecord(state.turnsById) && isPublishedEntityRecord(state.laneOrder);
+  const hit = cacheable ? orderedCache.get(state.turnsById)?.get(state.laneOrder)?.get(laneId) : undefined;
+  if (hit) return hit;
+  const ordered: TurnRecord[] = [];
+  for (const id of ids) { const turn = state.turnsById[id]; if (turn) ordered.push(turn); }
+  if (cacheable) {
+    let byLane = orderedCache.get(state.turnsById);
+    if (!byLane) orderedCache.set(state.turnsById, byLane = new WeakMap());
+    let map = byLane.get(state.laneOrder);
+    if (!map) byLane.set(state.laneOrder, map = new Map());
+    map.set(laneId, ordered);
+  }
+  return ordered;
 }
 
 export function latestConversationTurn(

@@ -1,34 +1,22 @@
 //! Pure-Rust execution, parsing, classification, and formatting engines for
-//! `checkout_landing.py`, `branch_landing.py`, `merge_queue.py`, `lanes.py`,
-//! and `stale_residue.py`.
+//! `checkout_landing`, `branch_landing`, `merge_queue`, `lanes`,
+//! and `stale_residue`.
 //!
 //! Zero `unsafe`, zero new crates.
 
 use base64::Engine;
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ProjectError, ProjectResult};
 use crate::radar_queue_core::{
     mq_classify, mq_fingerprint, mq_paths_fingerprint, mq_refusal_paths,
 };
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn unique_suffix() -> String {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{pid}-{seq}-{nanos}")
-}
 
 fn b64_enc(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
@@ -41,25 +29,21 @@ fn b64_dec(s: &str) -> ProjectResult<Vec<u8>> {
 }
 
 fn stat_mtime_ns(meta: &fs::Metadata) -> i64 {
-    meta.mtime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.mtime_nsec())
+    crate::fs_compat::meta_mtime_ns(meta)
 }
 
 fn stat_ctime_ns(meta: &fs::Metadata) -> i64 {
-    meta.ctime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.ctime_nsec())
+    crate::fs_compat::meta_ctime_ns(meta)
 }
 
 fn stat_key_json(meta: &fs::Metadata) -> Value {
     json!([
-        meta.mode() as i64,
-        meta.size() as i64,
+        crate::fs_compat::meta_mode(meta) as i64,
+        meta.len() as i64,
         stat_mtime_ns(meta),
         stat_ctime_ns(meta),
-        meta.ino() as i64,
-        meta.dev() as i64,
+        crate::fs_compat::meta_ino(meta) as i64,
+        crate::fs_compat::meta_dev(meta) as i64,
     ])
 }
 
@@ -132,7 +116,7 @@ pub fn cl_read_current(top: &str, path: &str, read: bool) -> ProjectResult<Value
         let prefix = parts[..depth].join("/");
         match fs::symlink_metadata(top_p.join(&prefix)) {
             Ok(info) => {
-                if (info.mode() & 0o170000) != 0o040000 {
+                if (crate::fs_compat::meta_mode(&info) & 0o170000) != 0o040000 {
                     return Ok(json!({
                         "kind": "blocked",
                         "fingerprint": ["blocked", prefix, stat_key_json(&info)],
@@ -169,7 +153,8 @@ pub fn cl_read_current(top: &str, path: &str, read: bool) -> ProjectResult<Value
         Err(e) => return Err(ProjectError::os(format!("lstat {path}: {e}"))),
     };
     let key = stat_key_json(&info);
-    let ft = info.mode() & 0o170000;
+    let mode = crate::fs_compat::meta_mode(&info);
+    let ft = mode & 0o170000;
     if ft == 0o100000 {
         let data_b64 = if read {
             let bytes =
@@ -182,15 +167,22 @@ pub fn cl_read_current(top: &str, path: &str, read: bool) -> ProjectResult<Value
             "kind": "file",
             "fingerprint": key,
             "data_b64": data_b64,
-            "executable": (info.mode() & 0o100) != 0,
+            "executable": (mode & 0o100) != 0,
             "blocker": "",
         }))
     } else if ft == 0o120000 {
         let data_b64 = if read {
             let target = fs::read_link(&full)
                 .map_err(|e| ProjectError::os(format!("readlink {path}: {e}")))?;
-            use std::os::unix::ffi::OsStrExt;
-            b64_enc(target.as_os_str().as_bytes())
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                b64_enc(target.as_os_str().as_bytes())
+            }
+            #[cfg(not(unix))]
+            {
+                b64_enc(target.to_string_lossy().as_bytes())
+            }
         } else {
             String::new()
         };
@@ -212,9 +204,202 @@ pub fn cl_read_current(top: &str, path: &str, read: bool) -> ProjectResult<Value
     }
 }
 
+/// The boundary a landing hits when this process cannot write the target
+/// checkout's working tree: the one write landing cannot avoid. Merge commits,
+/// refs and the private index all live under `<checkout>/.git`, which a worker
+/// write ruleset grants (a linked worktree's common dir), but the tree sync does
+/// not. Landing must name that boundary instead of dying on a raw `EACCES`
+/// after it has already created the merge commit.
+pub const CANNOT_WRITE_TARGET_CHECKOUT: &str = "cannot-write-target-checkout";
+
+static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The exact command a caller whose write ruleset includes `checkout` runs to
+/// land `branch`; a landing refused for `cannot-write-target-checkout` prints
+/// this so the recovery is a copy-paste, never a guess.
+pub fn cl_land_command(branch: &str, checkout: &Path) -> String {
+    format!(
+        "tofu-project-cli land {branch} --into {}",
+        checkout.display()
+    )
+}
+
+/// The recovery command for an interrupted landing on a checkout this process
+/// cannot write.
+pub fn cl_recover_command(checkout: &Path) -> String {
+    format!(
+        "tofu-project-cli recover-landing --into {}",
+        checkout.display()
+    )
+}
+
+/// One directory landing must create, replace or remove files in, and the
+/// refusal the kernel gave when this process tried to write there.
+pub struct TargetWriteDenial {
+    pub dir: PathBuf,
+    /// The `open(O_CREAT)` refusal, verbatim (`Permission denied (os error 13)`).
+    pub error: String,
+    /// The directory's permission bits, so a reader can tell a mode-bit refusal
+    /// from one a write ruleset (Landlock in this deployment) imposed on a
+    /// directory whose own mode already grants the write.
+    pub mode: u32,
+}
+
+impl TargetWriteDenial {
+    /// Whether the directory's own mode grants the owner the write landing
+    /// needs: then the denial cannot come from DAC.
+    fn mode_grants_write(&self) -> bool {
+        self.mode & 0o200 != 0
+    }
+
+    /// Why the write was refused, at the precision the evidence supports.
+    pub fn detail(&self) -> String {
+        if self.mode_grants_write() {
+            format!(
+                "this process cannot create a file in {} ({}); the directory's mode ({:o}) grants \
+                 its owner that write, so the refusal comes from the write ruleset confining this \
+                 process (Landlock in this deployment), not from the directory's mode bits",
+                self.dir.display(),
+                self.error,
+                self.mode & 0o7777,
+            )
+        } else {
+            format!(
+                "this process cannot create a file in {} ({}); the directory's mode ({:o}) does \
+                 not grant it",
+                self.dir.display(),
+                self.error,
+                self.mode & 0o7777,
+            )
+        }
+    }
+}
+
+/// The directory a landing would write `path` into: its parent, or the nearest
+/// ancestor that already exists when the landing creates the parent itself.
+fn cl_write_dir(top: &Path, path: &Path) -> Option<PathBuf> {
+    let mut dir = path.parent()?;
+    loop {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        if dir == top {
+            return None;
+        }
+        dir = dir.parent()?;
+    }
+}
+
+/// Prove this process can create a regular file in `dir`, and say why not when
+/// it cannot. Landing's only unavoidable write is exactly this one.
+pub fn cl_dir_write_denial(dir: &Path) -> Option<TargetWriteDenial> {
+    match unnamed_dir_probe(dir) {
+        Some(Ok(())) => None,
+        Some(Err(denial)) => Some(denial),
+        None => named_dir_probe(dir),
+    }
+}
+
+fn write_denial_at(dir: &Path, error: String) -> TargetWriteDenial {
+    TargetWriteDenial {
+        dir: dir.to_path_buf(),
+        error,
+        mode: fs::metadata(dir)
+            .map(|meta| crate::fs_compat::meta_mode(&meta))
+            .unwrap_or(0),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn errno_text(errno: rustix::io::Errno) -> String {
+    std::io::Error::from_raw_os_error(errno.raw_os_error()).to_string()
+}
+
+/// Create a file in `dir` without leaving one behind: an unnamed `O_TMPFILE`
+/// open asks the kernel the only question landing needs — may this process add a
+/// regular file here? — and `None` reports that the platform or file system
+/// cannot answer it.
+#[cfg(target_os = "linux")]
+fn unnamed_dir_probe(dir: &Path) -> Option<Result<(), TargetWriteDenial>> {
+    use rustix::fs::{open, Mode, OFlags};
+    match open(
+        dir,
+        OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::from(0o600),
+    ) {
+        Ok(fd) => {
+            drop(fd);
+            Some(Ok(()))
+        }
+        // The platform or file system cannot answer the unnamed question.
+        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::INVAL | rustix::io::Errno::ISDIR) => {
+            None
+        }
+        Err(errno) => Some(Err(write_denial_at(dir, errno_text(errno)))),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unnamed_dir_probe(_dir: &Path) -> Option<Result<(), TargetWriteDenial>> {
+    None
+}
+
+/// The named fallback for file systems without `O_TMPFILE`. Every attempt gets
+/// its own name so a refused removal can never be mistaken for a refused write.
+fn named_dir_probe(dir: &Path) -> Option<TargetWriteDenial> {
+    for _ in 0..64 {
+        let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".tofu-write-probe-{}-{seq}", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        crate::fs_compat::set_open_mode(&mut opts, 0o600);
+        match opts.open(&probe) {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe);
+                return None;
+            }
+            // Another probe of this process already owns that name: the
+            // directory accepted the creation, so it is writable.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Some(write_denial_at(dir, error.to_string())),
+        }
+    }
+    None
+}
+
+/// Prove this process can perform the only write a checkout landing needs:
+/// creating, replacing or removing the working-tree entries in `paths` (the
+/// paths the planned merge touches). Returns the first directory the kernel
+/// refuses so a landing can name what it cannot do before it does anything.
+pub fn cl_target_write_denial(top: &Path, paths: &[String]) -> Option<TargetWriteDenial> {
+    let mut probed: BTreeSet<PathBuf> = BTreeSet::new();
+    for rel in paths {
+        let dir = cl_write_dir(top, &top.join(rel))?;
+        if probed.insert(dir.clone()) {
+            if let Some(denial) = cl_dir_write_denial(&dir) {
+                return Some(denial);
+            }
+        }
+    }
+    None
+}
+
 /// Apply delete & write steps atomically onto `top` (`checkout_landing._apply`).
 pub fn cl_apply_steps(top: &str, steps: &[Value], pid: u32) -> ProjectResult<()> {
     let top_p = Path::new(top);
+    // A plan this process cannot write must fail as a named refusal, never as a
+    // raw errno halfway through the file set.
+    let planned: Vec<String> = steps
+        .iter()
+        .filter(|step| matches!(step["action"].as_str(), Some("write" | "delete")))
+        .filter_map(|step| step["path"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(denial) = cl_target_write_denial(top_p, &planned) {
+        return Err(ProjectError::permission(format!(
+            "{CANNOT_WRITE_TARGET_CHECKOUT}: {}",
+            denial.detail()
+        )));
+    }
     let mut deletes: Vec<&str> = steps
         .iter()
         .filter(|s| s.get("action").and_then(Value::as_str) == Some("delete"))
@@ -254,22 +439,37 @@ pub fn cl_apply_steps(top: &str, steps: &[Value], pid: u32) -> ProjectResult<()>
         let tmp = full.with_file_name(format!(".{fname}.git-land-{pid}"));
         let _ = fs::remove_file(&tmp);
         let data = b64_dec(step.get("data_b64").and_then(Value::as_str).unwrap_or(""))?;
-        let new_mode = step.get("new_mode").and_then(Value::as_str);
+        let new_mode = step.get("new_mode").and_then(Value::as_str).or_else(|| {
+            step.get("new")
+                .and_then(|n| n.get("mode"))
+                .and_then(Value::as_str)
+        });
         if new_mode == Some("120000") {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-            symlink(OsStr::from_bytes(&data), &tmp)
-                .map_err(|e| ProjectError::os(format!("symlink {}: {e}", tmp.display())))?;
+            #[cfg(unix)]
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                std::os::unix::fs::symlink(OsStr::from_bytes(&data), &tmp)
+                    .map_err(|e| ProjectError::os(format!("symlink {}: {e}", tmp.display())))?;
+            }
+            #[cfg(not(unix))]
+            {
+                let target = std::str::from_utf8(&data).map_err(|e| {
+                    ProjectError::os(format!("symlink target utf8 {}: {e}", tmp.display()))
+                })?;
+                crate::fs_compat::symlink_auto(Path::new(target), &tmp)
+                    .map_err(|e| ProjectError::os(format!("symlink {}: {e}", tmp.display())))?;
+            }
         } else {
             let executable = step
                 .get("executable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mode = if executable { 0o777 } else { 0o666 };
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            crate::fs_compat::set_open_mode(&mut opts, mode);
+            let mut f = opts
                 .open(&tmp)
                 .map_err(|e| ProjectError::os(format!("open {}: {e}", tmp.display())))?;
             f.write_all(&data)
@@ -305,6 +505,9 @@ pub fn cl_index_records(steps: &[Value], oid_length: usize) -> String {
     out
 }
 
+pub(crate) const LOCAL_ADDITION_COLLISION: &str =
+    "an untracked or uncommitted file already exists here";
+
 pub fn cl_classify_step(
     old: Option<(&str, &str)>,
     new: Option<(&str, &str)>,
@@ -332,16 +535,20 @@ pub fn cl_classify_step(
             }),
         };
     }
-    let is_reg = |e: Option<(&str, &str)>| matches!(e, Some(("100644" | "100755", _)));
-    if is_reg(old) && is_reg(new) && is_reg(current) {
-        let ours = current.unwrap().0 == "100755";
-        let base = old.unwrap().0 == "100755";
-        let theirs = new.unwrap().0 == "100755";
+    if let (
+        Some((old_mode @ ("100644" | "100755"), _)),
+        Some((new_mode @ ("100644" | "100755"), _)),
+        Some((cur_mode @ ("100644" | "100755"), _)),
+    ) = (old, new, current)
+    {
+        let ours = cur_mode == "100755";
+        let base = old_mode == "100755";
+        let theirs = new_mode == "100755";
         let executable = if ours == base { theirs } else { ours };
         return json!({"decision": "need_merge", "executable": executable});
     }
     let refusal = if old.is_none() {
-        "an untracked or uncommitted file already exists here"
+        LOCAL_ADDITION_COLLISION
     } else if new.is_none() {
         "the branch deletes this file, which has uncommitted edits"
     } else if current.is_none() {
@@ -523,9 +730,9 @@ pub fn bl_busy_lock_decision(
         (Some(i), Some(ns), Some(s)) => (i, ns, s),
         _ => match fs::metadata(lp) {
             Ok(m) => (
-                m.ino(),
+                crate::fs_compat::meta_ino(&m),
                 stat_mtime_ns(&m),
-                m.mtime() as f64 + (m.mtime_nsec() as f64 / 1_000_000_000.0),
+                crate::fs_compat::meta_mtime_secs_f64(&m),
             ),
             Err(_) => return json!({"action": "replan"}),
         },
@@ -539,7 +746,7 @@ pub fn bl_busy_lock_decision(
         match fs::metadata(lp) {
             Err(_) => return json!({"action": "replan"}),
             Ok(again) => {
-                if (again.ino(), stat_mtime_ns(&again)) != (ino, mtime_ns) {
+                if (crate::fs_compat::meta_ino(&again), stat_mtime_ns(&again)) != (ino, mtime_ns) {
                     return json!({"action": "replan"});
                 }
             }
@@ -642,7 +849,7 @@ pub fn bl_format_sweep_notes(result: &Value) -> Vec<String> {
                 ""
             };
             notes.push(format!(
-                "lane sweep: saved {branch} at {wip}{kept}; restore with `lane.py restore {branch}`"
+                "lane sweep: saved {branch} at {wip}{kept}; restore with `tofu-project-cli lanes-restore {branch}`"
             ));
         }
     }
@@ -760,58 +967,52 @@ pub fn bl_format_cli_lines(result: &Value) -> Vec<String> {
 //  merge_queue
 // ═══════════════════════════════════════════════════════════════════════════
 
-pub fn mq_read_doc(path: &str) -> ProjectResult<Value> {
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(json!({"version": 1, "records": {}}));
-        }
-        Err(e) => {
-            return Err(ProjectError::runtime(format!(
-                "the merge queue record is unreadable: {e}"
-            )));
-        }
-    };
-    let payload: Value = serde_json::from_str(&raw)
-        .map_err(|e| ProjectError::runtime(format!("the merge queue record is unreadable: {e}")))?;
+/// The merge queue's own empty but valid document.
+pub fn mq_empty_doc() -> Value {
+    json!({"version": 1, "records": {}})
+}
+
+fn mq_parse_doc(bytes: &[u8]) -> Result<Value, String> {
+    let payload: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if !payload.is_object() || !payload.get("records").is_some_and(Value::is_object) {
-        return Err(ProjectError::runtime(
-            "the merge queue record has an unknown shape",
-        ));
+        return Err("the merge queue record has an unknown shape".into());
     }
     Ok(payload)
 }
 
-pub fn mq_atomic_write(path: &str, payload: &Value) -> ProjectResult<()> {
-    let p = Path::new(path);
-    let parent = p
-        .parent()
-        .ok_or_else(|| ProjectError::os("missing parent for merge queue path"))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| ProjectError::os(format!("mkdir {}: {e}", parent.display())))?;
-    let tmp = parent.join(format!(".tmp-queue-{}", unique_suffix()));
-    let bytes = serde_json::to_vec(payload).map_err(|e| ProjectError::value(e.to_string()))?;
-    let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
-        f.sync_all()?;
-        drop(f);
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, p)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+/// Read the landing intents.
+///
+/// A truncated, zero-length or unparsable document is quarantined as
+/// `tofu-merge-queue.json.corrupt-<ts>`, one structured line is appended to
+/// `tofu-merge-queue.json.recovery.jsonl`, and the intents are served from the
+/// last known good document the queue last published. Only when that copy is
+/// missing as well does the queue report an empty document, which is a valid
+/// state: the driver then reconciles the branches that still exist in Git.
+pub fn mq_read_doc(path: &str) -> ProjectResult<Value> {
+    let loaded = crate::state_file::load_document(
+        Path::new(path),
+        "merge-queue",
+        mq_parse_doc,
+        mq_empty_doc,
+    )
+    .map_err(|e| ProjectError::runtime(format!("the merge queue record is unreadable: {e}")))?;
+    if let Some(recovery) = loaded.recovery {
+        eprintln!(
+            "tofu: recovered the landing queue from {} at {} ({})",
+            recovery.restored.as_str(),
+            recovery.store.display(),
+            recovery.detail
+        );
     }
-    res.map_err(|e| ProjectError::os(format!("atomic queue write failed: {e}")))
+    Ok(loaded.value)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub fn mq_atomic_write(path: &str, payload: &Value) -> ProjectResult<()> {
+    let bytes = serde_json::to_vec(payload).map_err(|e| ProjectError::value(e.to_string()))?;
+    crate::state_file::write_document(Path::new(path), "merge-queue", &bytes)
+        .map_err(|e| ProjectError::os(format!("atomic queue write failed: {e}")))
+}
+
 pub fn mq_build_submit_record(
     old: &Value,
     branch: &str,
@@ -1105,7 +1306,9 @@ pub fn ln_move_checkout(old: &str, new: &str) -> ProjectResult<Value> {
         let _ = fs::remove_dir_all(new_p);
         return Ok(json!({"status": "missing_admin"}));
     }
-    fs::write(admin.join("gitdir"), format!("{new}/.git\n"))
+    // This file is the worktree registration Git itself reads: a truncated
+    // write here leaves the checkout unusable, so it is published atomically.
+    crate::state_file::write_atomic(&admin.join("gitdir"), format!("{new}/.git\n").as_bytes())
         .map_err(|e| ProjectError::os(format!("write admin gitdir: {e}")))?;
     Ok(json!({"status": "moved"}))
 }
@@ -1116,7 +1319,7 @@ pub fn ln_free_path(root: &str, slug: &str) -> String {
     let mut number = 1usize;
     while fs::symlink_metadata(&candidate).is_ok() {
         if let Ok(meta) = fs::symlink_metadata(&candidate) {
-            if (meta.mode() & 0o170000) == 0o120000
+            if (crate::fs_compat::meta_mode(&meta) & 0o170000) == 0o120000
                 && !candidate.exists()
                 && fs::remove_file(&candidate).is_ok()
             {
@@ -1212,11 +1415,10 @@ pub fn sr_replace_file(
     let tmp = target_p.with_file_name(format!(".{fname}.discard-{pid}"));
     let data = b64_dec(data_b64)?;
     let mode = if executable { 0o777 } else { 0o666 };
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    crate::fs_compat::set_open_mode(&mut opts, mode);
+    let mut f = opts
         .open(&tmp)
         .map_err(|e| ProjectError::os(format!("open {}: {e}", tmp.display())))?;
     f.write_all(&data)
@@ -1226,6 +1428,591 @@ pub fn sr_replace_file(
         let _ = fs::remove_file(&tmp);
         return Err(ProjectError::os(format!("replace {target}: {e}")));
     }
-    let _ = BTreeSet::<String>::new();
     Ok(())
+}
+
+// ============================================================================
+// Checkout / branch landing planning & conflict helpers
+// ============================================================================
+
+pub fn cl_entry_of(
+    kind: &str,
+    data_b64: &str,
+    executable: bool,
+    oid: &str,
+    file_mode: bool,
+    old_mode: Option<&str>,
+    new_mode: Option<&str>,
+    use_sha256: bool,
+) -> ProjectResult<Option<Value>> {
+    if kind == "link" {
+        let data = b64_dec(data_b64)?;
+        let header = format!("blob {}\0", data.len());
+        let hex = if use_sha256 {
+            let mut h = Sha256::new();
+            h.update(header.as_bytes());
+            h.update(&data);
+            format!("{:x}", h.finalize())
+        } else {
+            let digest = sha1::Sha1::new().chain_update(&header).chain_update(&data);
+            format!("{:x}", digest.finalize())
+        };
+        return Ok(Some(json!({"mode": "120000", "oid": hex})));
+    }
+    if kind != "file" {
+        return Ok(None);
+    }
+    let mode = if file_mode {
+        if executable {
+            "100755"
+        } else {
+            "100644"
+        }
+    } else {
+        old_mode
+            .filter(|m| *m != "120000")
+            .or_else(|| new_mode.filter(|m| *m != "120000"))
+            .unwrap_or("100644")
+    };
+    Ok(Some(json!({"mode": mode, "oid": oid})))
+}
+
+pub fn cl_filter_plan_changes(changes: &[Value]) -> Value {
+    let mut kept = Vec::new();
+    let mut refusals = Vec::new();
+    for row in changes {
+        let Some(arr) = row.as_array() else { continue };
+        if arr.len() != 3 {
+            continue;
+        }
+        let path = arr[0].as_str().unwrap_or("");
+        let bad_mode = [1usize, 2usize].iter().any(|&idx| {
+            arr[idx]
+                .as_object()
+                .and_then(|o| o.get("mode"))
+                .and_then(Value::as_str)
+                .map(|m| !matches!(m, "100644" | "100755" | "120000"))
+                .unwrap_or(false)
+        });
+        if path.contains('\n') || bad_mode {
+            refusals.push(json!([
+                path,
+                "submodules and newline paths are not supported"
+            ]));
+        } else {
+            kept.push(row.clone());
+        }
+    }
+    json!({"kept": kept, "refusals": refusals})
+}
+
+pub fn cl_finish_generated_steps(
+    output_paths: &[String],
+    observed_meta: &Map<String, Value>,
+    existing_steps: &Map<String, Value>,
+    before_entries: &Map<String, Value>,
+    committed_entries: &Map<String, Value>,
+    outputs_b64: &Map<String, Value>,
+    current_b64: &Map<String, Value>,
+    committed_b64: &Map<String, Value>,
+    before_b64: &Map<String, Value>,
+) -> Value {
+    let mut actions = Vec::new();
+    for path in output_paths {
+        let Some(state) = observed_meta.get(path).and_then(Value::as_object) else {
+            continue;
+        };
+        let kind = state.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, "file" | "missing") {
+            return json!({
+                "ok": false,
+                "reason": "generated output has an unsafe file type",
+                "paths": [path],
+            });
+        }
+        let existing_step = existing_steps.get(path);
+        let is_new = existing_step.is_none();
+        if is_new
+            && outputs_b64.get(path) == current_b64.get(path)
+            && committed_b64.get(path) == before_b64.get(path)
+        {
+            continue;
+        }
+        let (old_mode, new_mode) = match existing_step {
+            None => (
+                before_entries
+                    .get(path)
+                    .and_then(|e| e.get("mode"))
+                    .and_then(Value::as_str),
+                committed_entries
+                    .get(path)
+                    .and_then(|e| e.get("mode"))
+                    .and_then(Value::as_str),
+            ),
+            Some(st) => (
+                st.get("old_mode").and_then(Value::as_str),
+                st.get("new_mode").and_then(Value::as_str),
+            ),
+        };
+        let state_exec = state
+            .get("executable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let base_exec = old_mode == Some("100755");
+        let new_exec = new_mode == Some("100755");
+        let executable = if kind == "file" && state_exec != base_exec {
+            state_exec
+        } else {
+            new_exec
+        };
+        let data = outputs_b64.get(path);
+        let carried = data != committed_b64.get(path) || executable != new_exec;
+        let action = if data == current_b64.get(path) && executable == state_exec {
+            "keep"
+        } else if data.is_none() {
+            "delete"
+        } else {
+            "write"
+        };
+        actions.push(json!({
+            "path": path,
+            "is_new": is_new,
+            "executable": executable,
+            "carried": carried,
+            "data_b64": data.and_then(Value::as_str).unwrap_or(""),
+            "action": action,
+        }));
+    }
+    json!({"ok": true, "actions": actions})
+}
+
+pub fn bl_merge_conflict_advice(
+    unmerged_stdout: &str,
+    merged_stdout: &str,
+    all_generated: bool,
+    paths_override: Option<&[String]>,
+) -> Value {
+    let paths: Vec<String> = match paths_override {
+        Some(p) => p.to_vec(),
+        None => {
+            let mut set = BTreeSet::new();
+            for entry in unmerged_stdout.split('\0') {
+                if let Some((_, p)) = entry.split_once('\t') {
+                    set.insert(p.to_owned());
+                }
+            }
+            set.into_iter().collect()
+        }
+    };
+    let advice = bl_conflict_advice(!paths.is_empty() && all_generated);
+    let display_paths = if !paths.is_empty() {
+        paths
+    } else {
+        merged_stdout
+            .lines()
+            .filter(|l| l.starts_with("CONFLICT"))
+            .map(str::to_owned)
+            .collect()
+    };
+    json!({"paths": display_paths, "advice": advice})
+}
+
+pub fn bl_conflict_plan(partial_tree: &str, stage_records: &[String]) -> Value {
+    let mut path_set: BTreeSet<String> = BTreeSet::new();
+    for rec in stage_records {
+        if let Some((_, p)) = rec.split_once('\t') {
+            path_set.insert(p.to_owned());
+        }
+    }
+    let paths: Vec<String> = path_set.into_iter().collect();
+    let zero = "0".repeat(partial_tree.len());
+    let mut removals = String::new();
+    for p in &paths {
+        removals.push_str(&format!("0 {zero}\t{p}\0"));
+    }
+    let mut stage_stdin = String::new();
+    for rec in stage_records {
+        stage_stdin.push_str(rec);
+        stage_stdin.push('\0');
+    }
+    json!({
+        "paths": paths,
+        "removals": removals,
+        "stage_stdin": stage_stdin,
+    })
+}
+
+pub fn bl_conflict_advice(all_generated: bool) -> String {
+    if all_generated {
+        "Only generated files conflict. Merge the current branch into the worktree branch, \
+         regenerate these files from the merged sources with their generators (never hand-merge \
+         them), run their checks, commit there, then rerun."
+            .to_owned()
+    } else {
+        "Merge the current branch into the worktree branch, resolve and commit there, then rerun."
+            .to_owned()
+    }
+}
+
+pub fn bl_classify_merge_tree(returncode: i64, stdout: &str, stderr: &str) -> Value {
+    if returncode == 0 {
+        let tree = stdout.split('\0').next().unwrap_or("").trim();
+        return json!({"status": "ok", "tree": tree});
+    }
+    if returncode == 1 {
+        let tokens: Vec<String> = stdout
+            .split('\0')
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if tokens.is_empty() {
+            return json!({"status": "error", "detail": "git merge-tree reported a conflict with empty output"});
+        }
+        return json!({
+            "status": "conflict",
+            "partial_tree": tokens[0].trim(),
+            "stage_records": tokens[1..],
+        });
+    }
+    let err_raw = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    let lower = err_raw.to_lowercase();
+    if lower.contains("unrelated histories") {
+        return json!({"status": "unrelated"});
+    }
+    if returncode == 129 || lower.contains("unknown option") {
+        return json!({"status": "unsupported"});
+    }
+    let clipped: String = err_raw.chars().take(800).collect();
+    json!({"status": "error", "detail": format!("git merge-tree failed: {clipped}")})
+}
+
+// ============================================================================
+// Lane formatting, cleanup, remove, and restore helpers
+// ============================================================================
+
+pub fn ln_format_lane_row(
+    branch: &str,
+    checkout: &str,
+    counts_stdout: &str,
+    uncommitted: usize,
+    saved: &str,
+    landing: Option<&str>,
+) -> Value {
+    let parts: Vec<&str> = counts_stdout.split_whitespace().collect();
+    let (behind, ahead) = if parts.len() == 2 {
+        (
+            parts[0]
+                .parse::<i64>()
+                .ok()
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+            parts[1]
+                .parse::<i64>()
+                .ok()
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+        )
+    } else {
+        (Value::Null, Value::Null)
+    };
+    let saved_short: String = saved.chars().take(12).collect();
+    let mut obj = Map::new();
+    obj.insert("branch".into(), Value::String(branch.to_owned()));
+    obj.insert("checkout".into(), Value::String(checkout.to_owned()));
+    obj.insert("behind".into(), behind);
+    obj.insert("ahead".into(), ahead);
+    obj.insert("uncommitted".into(), Value::from(uncommitted));
+    obj.insert("savedWork".into(), Value::String(saved_short));
+    if let Some(l) = landing {
+        obj.insert("landing".into(), Value::String(l.to_owned()));
+    }
+    Value::Object(obj)
+}
+
+pub fn ln_cleanup_dry_run_entry(
+    branch: &str,
+    checkout: &str,
+    dirty: bool,
+    wip: &str,
+    wip_contained: bool,
+) -> Value {
+    let wip_short: String = wip.chars().take(12).collect();
+    if dirty {
+        json!({
+            "bucket": "saved",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "wip": wip_short,
+                "kept": true,
+                "reason": "unmerged-working-tree",
+                "outcome": "would-save",
+            }
+        })
+    } else if !wip.is_empty() && !wip_contained {
+        json!({
+            "bucket": "saved",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "wip": wip_short,
+                "outcome": "would-save",
+            }
+        })
+    } else {
+        json!({
+            "bucket": "cleaned",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "outcome": "would-clean",
+            }
+        })
+    }
+}
+
+pub fn ln_cleanup_wip_ref_entry(branch: &str, wip: &str, contained: bool, dry_run: bool) -> Value {
+    let wip_short: String = wip.chars().take(12).collect();
+    if dry_run {
+        json!({
+            "bucket": if contained { "cleaned" } else { "saved" },
+            "drop_wip": false,
+            "entry": {
+                "branch": branch,
+                "checkout": "",
+                "wip": wip_short,
+                "outcome": if contained { "would-drop-wip" } else { "would-save" },
+            }
+        })
+    } else if contained {
+        json!({
+            "bucket": "cleaned",
+            "drop_wip": true,
+            "entry": {
+                "branch": branch,
+                "checkout": "",
+                "outcome": "wip-dropped",
+            }
+        })
+    } else {
+        json!({
+            "bucket": "saved",
+            "drop_wip": false,
+            "entry": {
+                "branch": branch,
+                "checkout": "",
+                "wip": wip_short,
+                "reason": "unmerged-wip",
+            }
+        })
+    }
+}
+
+pub fn ln_remove_precheck(
+    branch: &str,
+    trunk: &str,
+    tip: &str,
+    checkout: Option<&str>,
+    is_lane: bool,
+    ahead: i64,
+    saved: &str,
+) -> ProjectResult<()> {
+    if tip.is_empty() {
+        return Err(ProjectError::runtime(format!(
+            "branch {branch} does not exist"
+        )));
+    }
+    let Some(co) = checkout else {
+        return Err(ProjectError::runtime(format!(
+            "branch {branch} has no lane checkout; give it one with \
+             `tofu-project-cli lanes-restore {branch}` first"
+        )));
+    };
+    if !is_lane {
+        return Err(ProjectError::runtime(format!(
+            "branch {branch} is checked out in {co}, which is not a lane"
+        )));
+    }
+    if ahead != 0 {
+        let plural = if ahead > 1 { "s" } else { "" };
+        let trunk_short = trunk.strip_prefix("refs/heads/").unwrap_or(trunk);
+        return Err(ProjectError::runtime(format!(
+            "lane {branch} has {ahead} commit{plural} {trunk_short} does not contain; \
+             land it with `tofu-project-cli land {branch}`"
+        )));
+    }
+    if !saved.is_empty() {
+        let short = &saved[..saved.len().min(12)];
+        return Err(ProjectError::runtime(format!(
+            "lane {branch} has saved uncommitted work at refs/tofu/lanes/{branch}; \
+             inspect it with `git show {short}`"
+        )));
+    }
+    Ok(())
+}
+
+pub fn ln_restore_status_message(
+    wip: &str,
+    recovered: bool,
+    wip_parent_matches_tip: bool,
+    replayed: Option<&str>,
+) -> Value {
+    if wip.is_empty() {
+        let msg = if recovered {
+            "recovered the branch from its saved work; no working tree was saved"
+        } else {
+            "restored; no uncommitted work was saved"
+        };
+        return json!({"apply": false, "message": msg});
+    }
+    let wshort = &wip[..wip.len().min(12)];
+    if !wip_parent_matches_tip {
+        return json!({
+            "apply": false,
+            "message": format!(
+                "restored; the saved uncommitted work ({wshort}) predates the \
+                 branch tip, inspect it with `git show {wshort}`"
+            ),
+        });
+    }
+    if let Some(rep) = replayed {
+        let rshort = &rep[..rep.len().min(12)];
+        return json!({
+            "apply": false,
+            "message": format!(
+                "restored; the saved work ({wshort}) reproduces the tree of \
+                 {rshort}, a state this lane already left, so it was not applied"
+            ),
+        });
+    }
+    let msg = if recovered {
+        "recovered the branch and its saved uncommitted work"
+    } else {
+        "restored with its saved uncommitted work"
+    };
+    json!({"apply": true, "message": msg})
+}
+
+pub fn ln_cleanup_guard_entry(
+    branch: &str,
+    checkout: &str,
+    checkout_real: &str,
+    cwd_real: &str,
+    in_skip: bool,
+    in_active: bool,
+) -> Value {
+    let cwd_inside = cwd_real == checkout_real
+        || (!checkout_real.is_empty()
+            && cwd_real.starts_with(checkout_real)
+            && (checkout_real.ends_with('/')
+                || cwd_real.as_bytes().get(checkout_real.len()) == Some(&b'/')));
+    let reason = if cwd_inside {
+        Some("current-checkout")
+    } else if in_skip {
+        Some("requested")
+    } else if in_active {
+        Some("active-binding")
+    } else {
+        None
+    };
+    match reason {
+        Some(r) => json!({"branch": branch, "checkout": checkout, "reason": r}),
+        None => Value::Null,
+    }
+}
+
+pub fn ln_cleanup_finalize_entry(
+    branch: &str,
+    checkout: &str,
+    outcome: &str,
+    wip_unmerged: bool,
+    saved_wip: &str,
+    wip: &str,
+    delete_rc: i64,
+    delete_stderr: &str,
+) -> Value {
+    if outcome == "kept" {
+        return json!({
+            "bucket": "kept",
+            "entry": {"branch": branch, "checkout": checkout, "reason": "retire-kept"},
+            "drop_wip": false,
+        });
+    }
+    if wip_unmerged {
+        let chosen = if !saved_wip.is_empty() {
+            saved_wip
+        } else {
+            wip
+        };
+        let short = &chosen[..chosen.len().min(12)];
+        let reason = if !saved_wip.is_empty() {
+            "unmerged-working-tree"
+        } else {
+            "unmerged-wip"
+        };
+        return json!({
+            "bucket": "saved",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "wip": short,
+                "outcome": outcome,
+                "reason": reason,
+            },
+            "drop_wip": false,
+        });
+    }
+    if delete_rc != 0 {
+        let trimmed = delete_stderr.trim();
+        let detail: String = trimmed.chars().take(300).collect();
+        return json!({
+            "bucket": "kept",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "reason": "branch-delete-failed",
+                "detail": detail,
+            },
+            "drop_wip": false,
+        });
+    }
+    json!({
+        "bucket": "cleaned",
+        "entry": {"branch": branch, "checkout": checkout, "outcome": outcome},
+        "drop_wip": !wip.is_empty() || !saved_wip.is_empty(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lane_remove_precheck_and_restore_status() {
+        let missing = ln_remove_precheck("feat", "refs/heads/main", "", None, false, 0, "")
+            .expect_err("missing branch tip must fail");
+        assert!(
+            matches!(missing, ProjectError::Runtime(ref msg) if msg.contains("branch feat does not exist")),
+            "unexpected error: {missing:?}"
+        );
+        ln_remove_precheck("feat", "refs/heads/main", "abc", Some("/w"), true, 0, "")
+            .expect("clean lane with 0 ahead commits passes precheck");
+        let msg = ln_restore_status_message("abcdef1234567890", false, false, None);
+        assert_eq!(msg["apply"], false);
+        assert!(msg["message"].as_str().unwrap().contains("abcdef123456"));
+    }
+
+    #[test]
+    fn cl_entry_of_symlink_sha1() {
+        let b64 = b64_enc(b"target/path");
+        let e = cl_entry_of("link", &b64, false, "", true, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(e["mode"], "120000");
+        assert_eq!(e["oid"].as_str().unwrap().len(), 40);
+    }
 }

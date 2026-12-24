@@ -214,16 +214,35 @@ fn process_conversation_index(
         metrics.removed_conversations = metrics.removed_conversations.saturating_add(1);
         return Ok(ConversationIndexOutcome::Completed);
     };
-    let turns = turn::search_projection_revisions(replica, &mut source, conversation)?;
-    let archives =
-        crate::compaction_archive::search_source::archive_ids(replica, &mut source, conversation)?;
-    let diff = projection_lock(projection)?.diff_scope(
-        scope.tenant_id,
-        scope.owner_user_id,
-        conversation,
-        &turns,
-        &archives,
-    )?;
+    let incremental_diff =
+        match crate::search_dirty::read_incremental_hints(replica, &mut source, conversation)? {
+            Some(dirty_turns) => projection_lock(projection)?.try_incremental_diff_scope(
+                scope.tenant_id,
+                scope.owner_user_id,
+                conversation,
+                &title,
+                &dirty_turns,
+            )?,
+            None => None,
+        };
+    let diff = match incremental_diff {
+        Some(diff) => diff,
+        None => {
+            let turns = turn::search_projection_revisions(replica, &mut source, conversation)?;
+            let archives = crate::compaction_archive::search_source::archive_ids(
+                replica,
+                &mut source,
+                conversation,
+            )?;
+            projection_lock(projection)?.diff_scope(
+                scope.tenant_id,
+                scope.owner_user_id,
+                conversation,
+                &turns,
+                &archives,
+            )?
+        }
+    };
     // Only stop between complete storage operations: a retraction, an index
     // page and the publish each commit whole, and the diff of a later round
     // resumes from the item records; dirty tokens stay until the final ACK.
@@ -328,7 +347,10 @@ fn process_conversation_index(
     Ok(ConversationIndexOutcome::Completed)
 }
 
-fn stopped(metrics: &mut TurnSearchWorkerMetrics, pages: &ScopePages<'_>) -> ConversationIndexOutcome {
+fn stopped(
+    metrics: &mut TurnSearchWorkerMetrics,
+    pages: &ScopePages<'_>,
+) -> ConversationIndexOutcome {
     metrics.source_pages = metrics.source_pages.saturating_add(pages.flushed as u64);
     ConversationIndexOutcome::Stopped
 }
@@ -494,9 +516,12 @@ fn wait_for_authority_durability(
     witness: Option<(crate::wal::WalBarrier, crate::wal::WalWitness)>,
 ) -> io::Result<()> {
     if let Some((barrier, witness)) = witness {
+        // Share the single WAL barrier liveness contract with foreground
+        // commits instead of a shorter private deadline: a slow but live
+        // fsync must let this batch finish rather than fail and rebuild it.
         barrier.wait_witness(
             &witness,
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
         )?;
     }
     Ok(())
@@ -1377,6 +1402,7 @@ mod tests {
                 &MetadataUpdateRequest {
                     conversation_id: "edited".into(),
                     title: Some("newneedle".into()),
+                    expected_title: None,
                     updated_at_ms: Some(200),
                     committed_at_ms: 200,
                 },
@@ -2384,7 +2410,10 @@ mod tests {
             fn metadata(&self, path: &std::path::Path) -> io::Result<crate::vfs::FileKind> {
                 self.inner.metadata(path)
             }
-            fn read_directory(&self, path: &std::path::Path) -> io::Result<Vec<std::path::PathBuf>> {
+            fn read_directory(
+                &self,
+                path: &std::path::Path,
+            ) -> io::Result<Vec<std::path::PathBuf>> {
                 self.inner.read_directory(path)
             }
             fn read_directory_bounded(
@@ -2410,8 +2439,12 @@ mod tests {
         }
 
         let auth_inner = Arc::new(crate::vfs::DeterministicVfs::new(None));
-        auth_inner.create_dir(std::path::Path::new("/auth")).unwrap();
-        auth_inner.sync_directory(std::path::Path::new("/")).unwrap();
+        auth_inner
+            .create_dir(std::path::Path::new("/auth"))
+            .unwrap();
+        auth_inner
+            .sync_directory(std::path::Path::new("/"))
+            .unwrap();
         let auth_syncs = Arc::new(AtomicU64::new(0));
         let auth_vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(SyncCountingVfs {
             inner: Arc::clone(&auth_inner),
@@ -2419,8 +2452,12 @@ mod tests {
         });
 
         let proj_inner = Arc::new(crate::vfs::DeterministicVfs::new(None));
-        proj_inner.create_dir(std::path::Path::new("/proj")).unwrap();
-        proj_inner.sync_directory(std::path::Path::new("/")).unwrap();
+        proj_inner
+            .create_dir(std::path::Path::new("/proj"))
+            .unwrap();
+        proj_inner
+            .sync_directory(std::path::Path::new("/"))
+            .unwrap();
         let proj_syncs = Arc::new(AtomicU64::new(0));
         let proj_vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(SyncCountingVfs {
             inner: Arc::clone(&proj_inner),
@@ -2486,5 +2523,36 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(search(&projection, "batchneedle").len(), 8);
+    }
+    /// The search worker shares the foreground WAL barrier's liveness contract.
+    /// A live fsync slower than five seconds is still covered: the batch waits
+    /// for the barrier instead of failing at a private 5 s deadline and
+    /// rebuilding its page-sized work.
+    #[test]
+    fn search_durability_wait_survives_a_wal_sync_slower_than_five_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = Arc::new(crate::test_wal_gate_vfs::WalGateVfs::new(Arc::new(
+            crate::vfs::RealVfs,
+        )));
+        let path = dir.path().join("active.wal");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let (barrier, _driver) = crate::wal::WalBarrierDriver::start_buffered(
+            vfs.clone(),
+            path,
+            crate::wal::WalDurability::Strict,
+            std::time::Duration::from_millis(1),
+            0,
+        )
+        .unwrap();
+        let witness = barrier.witness(64).unwrap();
+        let (_entered, release) = vfs.block_next_wal_sync();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5300));
+            let _ = release.send(());
+        });
+        barrier.note_appended(64);
+        wait_for_authority_durability(Some((barrier, witness)))
+            .expect("a live WAL fsync slower than five seconds must be waited out");
+        releaser.join().unwrap();
     }
 }

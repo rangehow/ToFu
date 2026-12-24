@@ -76,7 +76,7 @@ function harness(input = 'work', folder: { name: string; color: unknown } | null
     composerTranslationStatus: { refresh: noop },
     _purgeEmptyConvs: noop, renderComposerModelNotice: noop, renderConversationList: noop,
     _conversationDisplayTitle: (value: string) => value, t: (key: string) => key, escapeHtml: (value: string) => value,
-    brandLogoImgAttrs: () => '', _welcomePillsHtml: () => '', buildTurnNav: noop,
+    brandLogoImgAttrs: () => '', buildTurnNav: noop,
     renderPendingQueueUI: noop, updateSendButton: noop, _resetToolsToDefaults: noop,
     reconcileConversationCatalogMetadata: noop, _setComposerTaskUiHint: noop,
     captureActiveConversationSettings: noop, _showOptimisticUserTurn: () => ['user', 'assistant'], _removeOptimisticUserTurn: noop,
@@ -127,8 +127,9 @@ function harness(input = 'work', folder: { name: string; color: unknown } | null
     env, context, submissions, folderDefaults,
     selectFolder: (id: string) => { selectedFolder = id; },
     newChat: () => vm.runInContext('newChat()', context),
-    send: async () => {
-      const result = await vm.runInContext('_submitComposerDraft()', context);
+    send: async (opts?: unknown) => {
+      (env as Record<string, unknown>).__testSendOpts = opts;
+      const result = await vm.runInContext('_submitComposerDraft(__testSendOpts)', context);
       if (!result) throw new Error(JSON.stringify(env.debugLog.mock.calls));
       return result;
     },
@@ -288,7 +289,9 @@ describe('composer delivery into a live reply', () => {
     await vi.waitFor(() => {
       expect(document.querySelector('#projectCoordinatorEntry [data-coordinator-id="coordinator-project"]')).not.toBeNull();
       // Both passive reads landed: these header controls exist only for an available binding.
-      expect(document.querySelector('.global-router-header .router-worker-model')).not.toBeNull();
+      // Worker model loads lazily once the router conversation is opened.
+      expect(document.querySelector('.global-router-header .router-instructions')).not.toBeNull();
+      expect(document.querySelector('.global-router-header .router-worker-model')).toBeNull();
       expect(document.querySelector<HTMLElement>('.global-router-header .router-watchdog summary')?.dataset.i18n)
         .toBe('routerWatchdog.summaryFaultsOnly');
       // The owner removed the "Act for me" entry entirely (decision 2026-11-26).
@@ -319,6 +322,9 @@ describe('composer delivery into a live reply', () => {
       const shown = bindings[folders.find(item => item.id === folder)!.projectPaths[0]];
       await vi.waitFor(() => {
         visible(marker);
+        if (id === router.conversationId) {
+          expect(document.querySelector('.global-router-header .router-worker-model')).not.toBeNull();
+        }
         visible(`#projectCoordinatorEntry [data-coordinator-id="${shown}"]`);
       });
       expect(await chats.send()).toBe(true);
@@ -329,21 +335,28 @@ describe('composer delivery into a live reply', () => {
     } finally { chats.close(); }
   });
 
-  // A Worker's return button shows its project binding was read: the chat is still no Coordinator.
+  // Ordinary and Worker chats default to non-blocking 'queue' while replying,
+  // and invert to immediate 'steer' on Mod+Enter without blocking modals.
   it.each([
     ['Project Worker', 'worker-project', '#presenceStrip .ui-btn'],
     ['Global Router Worker', 'worker-router', '#presenceStrip .ui-btn'],
     ['ordinary', 'ordinary', '#projectCoordinatorEntry [data-coordinator-id="coordinator-project"]'],
-  ])('the %s chat still asks steer or queue', async (_kind, id, marker) => {
+  ])('the %s chat queues without modal by default and steers on inverted delivery', async (_kind, id, marker) => {
     const chats = await liveChats();
     try {
       chats.open(id);
       await vi.waitFor(() => visible(marker));
       expect(await chats.send()).toBe(true);
-      expect(chats.showChoice).toHaveBeenCalledOnce();
+      expect(chats.showChoice).not.toHaveBeenCalled();
       expect(chats.submissions).toHaveLength(1);
       expect(chats.submissions[0].conv.id).toBe(id);
       expect(chats.submissions[0].extra.injectMode).toBe('queue');
+
+      expect(await chats.send({ invertBusyDelivery: true })).toBe(true);
+      expect(chats.showChoice).not.toHaveBeenCalled();
+      expect(chats.submissions).toHaveLength(2);
+      expect(chats.submissions[1].conv.id).toBe(id);
+      expect(chats.submissions[1].extra.injectMode).toBe('steer');
     } finally { chats.close(); }
   });
 });
@@ -395,6 +408,6 @@ describe('actual newChat folder badge security', () => {
     const h = harness('', null); h.newChat();
     expect(document.getElementById('topbarTitle')?.textContent).toBe('New Chat');
     expect(document.querySelector('.topbar-folder-badge, .welcome-folder-badge')).toBeNull();
-    expect(document.querySelector('#welcome .feature-pills')).not.toBeNull();
+    expect(document.querySelector('#welcome .tofu-brand')).not.toBeNull();
   });
 });

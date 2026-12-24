@@ -11,7 +11,7 @@
    and lives in the conversation-status strip directly above the composer
    (same in-flow host as the context gauge, inserted before #turnNav).
 
-   Contract: docs/contracts/API_CONTRACT.md §2.19 + routes/api_v1/activity.py. Both
+   Contract: docs/contracts/API_CONTRACT.md §2.19 + packages/tofu-front-rs/host/src/routes. Both
    lists are empty in the steady state — the chip is display:none then
    and the poll backs off to a slow idle cadence.
 
@@ -41,28 +41,47 @@ let backgroundConversationActivity = new Map();
   let _state = null;
 
   let _dock = null;
+  let _dockBundle = null;
+  let _dockBundleLoading = false;
+
+  function _ensureDockBundle() {
+    if (_dockBundle) return _dockBundle;
+    if (_dockBundleLoading || _disposed) return null;
+    const loader = runtimeScope._loadAgentDockBundle;
+    if (typeof loader !== 'function') return null;
+    _dockBundleLoading = true;
+    Promise.resolve(loader()).then((mod) => {
+      _dockBundleLoading = false;
+      if (_disposed || !mod) return;
+      _dockBundle = mod;
+      _updateDock();
+    }, () => {
+      _dockBundleLoading = false;
+    });
+    return null;
+  }
 
   function _mountDock() {
-    if (_disposed) return;
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
+    if (_disposed || !_dockBundle) return;
+    const convId = typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : '';
     const input = runtimeScope.ConversationTurnRead?.latest?.(
       convId, turn => ['human', 'critic', 'virtual_user'].includes(turn.actor), 'main',
     );
-    const host = backgroundAgentContextHost(document.getElementById('chatInner'), convId, input?.turnId);
-    if (!_dock && host) _dock = createAgentSidebarDock({ host, translate: _tt });
+    const host = _dockBundle.backgroundAgentContextHost(document.getElementById('chatInner'), convId, input?.turnId);
+    if (!_dock && host) _dock = _dockBundle.createAgentSidebarDock({ host, translate: _tt });
     _dock?.mount(host);
   }
 
-  function _updateDock() {
-    if (_disposed) return;
-    _mountDock();
-    if (!_dock) return;
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
+  function _readDockAgentItems() {
+    if (_disposed) return [];
+    const convId = typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : '';
     const conv = getConvById(convId);
-    // Temporary retained rendering ports; remove when swarm cards migrate.
     const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
     const swarms = summarizeBackgroundActivity(_last, convId).swarms;
-    _dock.update(convId || '', agentDockProjection({
+    if (!turns.length && !swarms.length) return [];
+    const bundle = _ensureDockBundle();
+    if (!bundle) return [];
+    return bundle.agentDockProjection({
       turns,
       swarms,
       recover: (...args) => _recoverSwarmAgents(...args),
@@ -71,8 +90,27 @@ let backgroundConversationActivity = new Map();
       openConversation: loadConversation,
       stopAgent: _stopAgent,
       translate: _tt,
-    }), swarmMessagesProjection(turns, swarms));
+    });
+  }
+
+  function _updateDock() {
+    if (_disposed) return;
+    const convId = typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : '';
+    const conv = getConvById(convId);
+    // Temporary retained rendering ports; remove when swarm cards migrate.
+    const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
+    const swarms = summarizeBackgroundActivity(_last, convId).swarms;
+    if (turns.length || swarms.length || _dock) {
+      const bundle = _ensureDockBundle();
+      if (bundle) {
+        _mountDock();
+        if (_dock) {
+          _dock.update(convId || '', _readDockAgentItems(), bundle.swarmMessagesProjection(turns, swarms));
+        }
+      }
+    }
     _demandDockReconciliation(convId || '', turns);
+    runtimeScope.syncConversationDock?.();
   }
 
   /* The dock lists launches whose panels may never render (older Turns), so
@@ -167,7 +205,7 @@ let backgroundConversationActivity = new Map();
   /* ── Snapshot → chip ──────────────────────────────────────────── */
 
   function _summarize(data) {
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : null;
+    const convId = typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : null;
     // Agents live in the right dock; the composer retains command visibility.
     const summary = summarizeBackgroundActivity(data, convId);
     return { ...summary, swarms: [], agentsActive: 0, agentsRunning: 0, agentsQueued: 0 };
@@ -346,10 +384,37 @@ let backgroundConversationActivity = new Map();
   /* ── Poll loop ────────────────────────────────────────────────── */
   let _fetched = false;
 
+  function _sharedBgActivityBus() {
+    const host = typeof globalThis !== 'undefined' ? globalThis : window;
+    let bus = host.__tofuSharedBgActivity;
+    if (!bus || typeof bus !== 'object') {
+      bus = { inFlight: null, last: null, at: 0, liveOwners: 0 };
+      host.__tofuSharedBgActivity = bus;
+    }
+    return bus;
+  }
+
   const controller = createBackgroundActivityController({
     hidden: () => document.hidden || runtimeScope.nativeVisibility?.isHidden() === true,
-    read: () => Promise.resolve().then(() =>
-      typeof Api !== 'undefined' && Api?.activity ? Api.activity.background() : null),
+    read: () => {
+      const bus = _sharedBgActivityBus();
+      if (bus.inFlight) return bus.inFlight;
+      if (!_fetched && bus.liveOwners > 0 && bus.last) {
+        return Promise.resolve(bus.last);
+      }
+      if (typeof Api === 'undefined' || !Api?.activity) return Promise.resolve(null);
+      const created = Promise.resolve().then(() => Api.activity.background());
+      bus.inFlight = created;
+      void created.then((raw) => {
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          bus.last = raw;
+          bus.at = Date.now();
+        }
+      }, () => {}).finally(() => {
+        if (bus.inFlight === created) bus.inFlight = null;
+      });
+      return created;
+    },
     apply(data) {
         _fetched = true;
         _last = data;
@@ -408,7 +473,15 @@ let backgroundConversationActivity = new Map();
   }
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
+  runtimeScope._updateBackgroundActivityImpl = updateBackgroundActivity;
   runtimeScope.backgroundActivitySwarms = () => _last.swarms || [];
+  runtimeScope._refreshSwarmDock = _updateDock;
+  runtimeScope.readDockAgentItems = _readDockAgentItems;
+  runtimeScope.readDockBackgroundCommands = (convId) => summarizeBackgroundActivity(_last, convId).commands;
+  runtimeScope.sidebarBackgroundActivityFor = (convId) => (
+    sidebarBackgroundActivity(backgroundConversationActivity.get(convId), (key, _fallback, vars) => t(key, vars))
+  );
+  runtimeScope._backgroundActivityEvidenceChangedImpl = createBackgroundActivityEvidenceObserver();
 
   // Render/mount only: commits and the rail track pass never start reads.
   runtimeScope.renderBackgroundAgents = _updateDock;
@@ -430,12 +503,13 @@ let backgroundConversationActivity = new Map();
 
     _unsubscribeReconnect?.();
     _unsubscribeNativeVisibility?.();
+    _unsubscribeWake?.();
+    _unsubscribeWake = null;
     if (typeof pushUnsubscribe === 'function') {
       pushUnsubscribe('notify', '*', _activityHint);
       pushUnsubscribe('swarm', '*', _activityHint);
     }
     _closePopover();
-    document.removeEventListener('visibilitychange', _onVisibilityChange);
     document.removeEventListener('DOMContentLoaded', _onReady);
     if (_state) {
       _state.el.removeEventListener('click', _onChipClick);
@@ -449,11 +523,15 @@ let backgroundConversationActivity = new Map();
     backgroundConversationActivity = new Map();
   }
 
-  if (typeof retainedCompositionLifecycle !== 'undefined') {
-    retainedCompositionLifecycle.add(_dispose);
-  }
+  let _unsubscribeWake = null;
+  runtimeScope._registerCompositionCleanup?.(_dispose);
   if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', _onVisibilityChange);
+    if (runtimeScope.PageWakeCoordinator?.subscribe) {
+      _unsubscribeWake = runtimeScope.PageWakeCoordinator.subscribe(_onVisibilityChange);
+    } else {
+      document.addEventListener('visibilitychange', _onVisibilityChange);
+      _unsubscribeWake = () => document.removeEventListener('visibilitychange', _onVisibilityChange);
+    }
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', _onReady, { once: true });
     } else {

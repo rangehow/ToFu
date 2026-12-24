@@ -8,7 +8,7 @@ use crate::channels::contracts::{protocol_contract, protocol_table};
 use crate::channels::model::{
     bot_decode, bot_encode, bot_external_id, ThreadKey, CHANGE_KINDS, MEDIA_KINDS,
 };
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str, py_str_or_empty};
 
 pub const DEFINITE_SEND_FAILURES: &[&str] = &[

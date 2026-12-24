@@ -1,8 +1,4 @@
-//! Native Rust bootstrap status HTTP server (SSE EventBus + API config form),
-//! bootstrap runtime config loader, and LLM diagnosis client.
-//!
-//! Replaces `bootstrap_pkg/status_page.py` (871L) and `bootstrap_pkg/runtime.py`
-//! (226L) natively inside `tofu`.
+//! Loopback SSE status page, API configuration form and startup settings.
 
 use crate::bootstrap_providers;
 use serde_json::{json, Map, Value};
@@ -10,7 +6,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -25,7 +20,6 @@ pub const MAX_EVENT_BYTES: usize = 16 * 1024;
 pub const MAX_SUBSCRIBERS: usize = 8;
 pub const MAX_JSON_BYTES: usize = 16 * 1024;
 pub const MAX_HANDLERS: usize = 12;
-const MAX_DIAGNOSIS_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SseEvent {
@@ -79,25 +73,11 @@ pub struct EventBus {
 }
 
 fn truncate_prefix_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+    tofu_core_utils::bytes_util::truncate_utf8_prefix(text, max_bytes)
 }
 
 fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
+    tofu_core_utils::bytes_util::truncate_utf8_tail(text, max_bytes)
 }
 
 impl EventBus {
@@ -209,15 +189,6 @@ impl Default for EventBus {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct BootstrapConfig {
-    pub api_keys: Vec<String>,
-    pub base_url: String,
-    pub model: String,
-    pub host: String,
-    pub port: u16,
-}
-
 /// Validate `PORT` from environment (1..=65535, default 15000).
 pub fn runtime_port(env: &Env) -> Result<u16, String> {
     let raw = env.get("PORT").map(String::as_str).unwrap_or("15000");
@@ -225,43 +196,13 @@ pub fn runtime_port(env: &Env) -> Result<u16, String> {
         .ok_or_else(|| format!("PORT must be an integer from 1 to 65535 (got '{raw}')"))
 }
 
-/// Read bootstrap LLM & server config from merged environment + dotenv.
-pub fn get_config(env: &Env) -> Result<BootstrapConfig, String> {
-    let api_keys: Vec<String> =
-        if let Some(keys_env) = env.get("LLM_API_KEYS").filter(|s| !s.is_empty()) {
-            keys_env
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        } else if let Some(single) = env.get("LLM_API_KEY").filter(|s| !s.is_empty()) {
-            vec![single.clone()]
-        } else {
-            Vec::new()
-        };
-    let base_url = env
-        .get("LLM_BASE_URL")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "https://api.openai.com/v1".into());
-    let model = env
-        .get("LLM_MODEL")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "gpt-4.1-mini".into());
+/// Read the native serving endpoint from merged environment and dotenv.
+pub fn get_config(env: &Env) -> Result<(String, u16), String> {
     let host = env
         .get("BIND_HOST")
         .cloned()
         .unwrap_or_else(|| "0.0.0.0".into());
-    let port = runtime_port(env)?;
-    Ok(BootstrapConfig {
-        api_keys,
-        base_url,
-        model,
-        host,
-        port,
-    })
+    Ok((host, runtime_port(env)?))
 }
 
 /// Merge `.env` values into process environment without overwriting existing vars.
@@ -272,205 +213,6 @@ pub fn load_dotenv_into_env(project: &Path) -> Result<Env, String> {
         merged.entry(k).or_insert(v);
     }
     Ok(merged)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LlmDiagnosis {
-    pub packages: Vec<String>,
-    pub diagnosis: String,
-    pub unresolvable: bool,
-}
-
-fn strip_markdown_fences(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let without_open = if let Some(rest) = trimmed.strip_prefix("```json") {
-        rest.trim_start()
-    } else if let Some(rest) = trimmed.strip_prefix("```") {
-        rest.trim_start()
-    } else {
-        trimmed
-    };
-    without_open
-        .strip_suffix("```")
-        .map(str::trim_end)
-        .unwrap_or(without_open)
-}
-
-/// Ask the configured LLM API to diagnose a startup traceback and suggest pip packages.
-pub fn call_llm_diagnosis(error_text: &str, cfg: &BootstrapConfig, env: &Env) -> LlmDiagnosis {
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let tail = truncate_tail_utf8(error_text, 6000);
-    let prompt = format!(
-        "You are a Python dependency troubleshooter.\n\n\
-         The user ran ``python server.py`` and got the error below.\n\
-         Your job:\n\
-         1. Diagnose the root cause.\n\
-         2. If the fix is to ``pip install`` one or more packages, list them.\n\
-         3. If the error is NOT fixable via pip (e.g. wrong Python version,\n\
-            missing C libraries, code bugs), set \"unresolvable\" to true\n\
-            and explain why in \"diagnosis\".\n\n\
-         RULES:\n\
-         - Return ONLY valid JSON — no markdown fences, no commentary.\n\
-         - Package names must be pip-installable names\n\
-           (e.g. \"python-dateutil\" not \"dateutil\").\n\
-         - If a ModuleNotFoundError names a module like \"foo.bar\",\n\
-           the pip package is usually just \"foo\" — but use your knowledge\n\
-           to map correctly (e.g. module \"cv2\" → pip \"opencv-python\").\n\
-         - When you see a missing package, suggest only dependencies actually\n\
-           required by the failing native Quart stack.\n\
-         - Never suggest system packages (apt/yum), only pip packages.\n\
-         - Personal deployments use SQLite. Distributed PostgreSQL is an\n\
-           externally managed platform dependency. Never suggest installing a\n\
-           database server, changing deployment mode, or falling back between\n\
-           storage authorities.\n\n\
-         Respond with this JSON schema:\n\
-         {{\n\
-           \"packages\": [\"pkg1\", \"pkg2\"],\n\
-           \"diagnosis\": \"Human-readable explanation\",\n\
-           \"unresolvable\": false\n\
-         }}\n\n\
-         --- ERROR OUTPUT ---\n\
-         {tail}\n\
-         --- END ---\n"
-    );
-
-    let body = json!({
-        "model": cfg.model,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 1024,
-        "temperature": 0.2,
-        "stream": false,
-    })
-    .to_string();
-
-    let bypass_host = bootstrap_providers::parse_http_url(&url)
-        .ok()
-        .is_some_and(|parsed| {
-            env.get("PROXY_BYPASS_DOMAINS")
-                .map(|raw| {
-                    raw.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .any(|suffix| parsed.host.ends_with(suffix))
-                })
-                .unwrap_or(false)
-        });
-
-    let mut last_err = String::from("no API keys configured");
-    for key in &cfg.api_keys {
-        // Write Authorization header to a private 0600 temp file so neither key
-        // nor request body leaks on process argv.
-        let tmp_cfg = std::env::temp_dir().join(format!(
-            ".tofu-llm-cfg-{}-{}.tmp",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let escaped_key = key.replace('\\', "\\\\").replace('"', "\\\"");
-        let cfg_content = format!("header = \"Authorization: Bearer {escaped_key}\"\n");
-        let write_ok = (|| -> io::Result<()> {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_cfg)?;
-            f.write_all(cfg_content.as_bytes())
-        })();
-        if let Err(err) = write_ok {
-            last_err = err.to_string();
-            continue;
-        }
-        let mut real_cmd = Command::new("curl");
-        real_cmd.args([
-            "-sS",
-            "--max-time",
-            "60",
-            "--max-filesize",
-            &(MAX_DIAGNOSIS_BYTES + 1).to_string(),
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-K",
-            &tmp_cfg.to_string_lossy(),
-            "--data-binary",
-            "@-",
-        ]);
-        if bypass_host {
-            real_cmd.args(["--noproxy", "*"]);
-        }
-        real_cmd.arg(&url);
-        real_cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let result = (|| -> Result<LlmDiagnosis, String> {
-            let mut child = real_cmd.spawn().map_err(|e| e.to_string())?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(body.as_bytes());
-            }
-            let out = child.wait_with_output().map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-            }
-            if out.stdout.len() > MAX_DIAGNOSIS_BYTES {
-                return Err("Diagnosis response exceeds 64 KiB".into());
-            }
-            let raw: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-            let content = raw["choices"][0]["message"]["content"]
-                .as_str()
-                .ok_or_else(|| "missing message content".to_owned())?;
-            let stripped = strip_markdown_fences(content);
-            let diag: Value = serde_json::from_str(stripped).map_err(|e| e.to_string())?;
-            let Some(obj) = diag.as_object() else {
-                return Err("Invalid diagnosis response shape".into());
-            };
-            let packages = match obj.get("packages") {
-                None => Vec::new(),
-                Some(Value::Array(arr)) => {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let Some(s) = item.as_str() else {
-                            return Err("Invalid diagnosis response shape".into());
-                        };
-                        out.push(s.to_owned());
-                    }
-                    out
-                }
-                _ => return Err("Invalid diagnosis response shape".into()),
-            };
-            let diagnosis = match obj.get("diagnosis") {
-                None => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                _ => return Err("Invalid diagnosis response shape".into()),
-            };
-            let unresolvable = match obj.get("unresolvable") {
-                None => false,
-                Some(Value::Bool(b)) => *b,
-                _ => return Err("Invalid diagnosis response shape".into()),
-            };
-            Ok(LlmDiagnosis {
-                packages,
-                diagnosis,
-                unresolvable,
-            })
-        })();
-        let _ = std::fs::remove_file(&tmp_cfg);
-        match result {
-            Ok(diag) => return diag,
-            Err(err) => last_err = err,
-        }
-    }
-
-    LlmDiagnosis {
-        packages: Vec::new(),
-        diagnosis: format!("Could not reach LLM API to diagnose the error: {last_err}"),
-        unresolvable: true,
-    }
 }
 
 /// Validate a configuration text field identically to `status_page._config_text`.
@@ -735,25 +477,32 @@ impl HttpRequestHead {
     }
 }
 
-fn read_request_head(reader: &mut BufReader<TcpStream>) -> Option<HttpRequestHead> {
+fn read_request_head<R: BufRead>(reader: &mut R) -> Option<HttpRequestHead> {
+    let mut remaining = crate::http_client::MAX_HEADER_OVERHEAD;
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).ok()? == 0 {
+    let req_len =
+        crate::http_client::read_line_bounded(reader, &mut request_line, remaining).ok()?;
+    if req_len == 0 {
         return None;
     }
+    remaining = remaining.saturating_sub(req_len);
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_owned();
     let path = parts.next()?.to_owned();
 
     let mut headers = Vec::new();
-    let mut header_bytes = 0usize;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
+        if remaining == 0 {
+            return None;
+        }
+        line.clear();
+        let n = crate::http_client::read_line_bounded(reader, &mut line, remaining).ok()?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        header_bytes += n;
-        if header_bytes > 32 * 1024 || headers.len() >= 128 {
+        remaining = remaining.saturating_sub(n);
+        if headers.len() >= 128 {
             return None;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -827,6 +576,21 @@ fn allowed_request(head: &HttpRequestHead, port: u16, write: bool) -> bool {
     true
 }
 
+fn provider_data_root(writer: &mut TcpStream, project: &Path) -> Option<PathBuf> {
+    match bootstrap_providers::configured_data_root(project) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            eprintln!("[bootstrap] Invalid project .env: {err}");
+            write_json_response(
+                writer,
+                500,
+                &json!({"ok": false, "error": "Could not read project configuration"}),
+            );
+            None
+        }
+    }
+}
+
 fn handle_connection(stream: TcpStream, shared: &ServerShared) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -848,9 +612,10 @@ fn handle_connection(stream: TcpStream, shared: &ServerShared) {
                     let templates = if shared.empty_templates {
                         Vec::new()
                     } else {
-                        let env = envpolicy::process_environment();
-                        let data_root =
-                            bootstrap_providers::bootstrap_data_root(&shared.project, &env);
+                        let Some(data_root) = provider_data_root(&mut writer, &shared.project)
+                        else {
+                            return;
+                        };
                         bootstrap_providers::load_provider_templates(
                             &shared.project,
                             &data_root,
@@ -1078,8 +843,9 @@ fn handle_save_config(
         return;
     }
 
-    let env = envpolicy::process_environment();
-    let data_root = bootstrap_providers::bootstrap_data_root(&shared.project, &env);
+    let Some(data_root) = provider_data_root(writer, &shared.project) else {
+        return;
+    };
     let templates = if shared.empty_templates {
         Vec::new()
     } else {
@@ -1088,7 +854,13 @@ fn handle_save_config(
     let live_models = if shared.skip_discovery || base_url.is_empty() {
         Vec::new()
     } else {
-        bootstrap_providers::discover_models(&base_url, &api_key, &templates, 10, &env)
+        bootstrap_providers::discover_models(
+            &base_url,
+            &api_key,
+            &templates,
+            10,
+            &envpolicy::process_environment(),
+        )
     };
     if !live_models.is_empty() && !custom_model {
         let chosen = bootstrap_providers::choose_model(&live_models, &model);
@@ -1346,7 +1118,10 @@ mod tests {
         for _ in 0..(MAX_SUBSCRIBERS - 1) {
             subs.push(bus.subscribe().unwrap());
         }
-        assert!(bus.subscribe().is_err());
+        assert_eq!(
+            bus.subscribe().err().as_deref(),
+            Some("Too many status streams")
+        );
         // Full slow subscribers never block producers.
         bus.emit("log", "new");
         for s in &subs {
@@ -1425,5 +1200,118 @@ mod tests {
         srv.shutdown();
         assert!(t0.elapsed() < Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct HeadCountingReader {
+        data: Vec<u8>,
+        pos: usize,
+        consumed: Arc<AtomicUsize>,
+    }
+
+    impl HeadCountingReader {
+        fn new(data: Vec<u8>) -> (Self, Arc<AtomicUsize>) {
+            let consumed = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    data,
+                    pos: 0,
+                    consumed: Arc::clone(&consumed),
+                },
+                consumed,
+            )
+        }
+    }
+
+    impl Read for HeadCountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for HeadCountingReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let end = (self.pos + 512).min(self.data.len());
+            Ok(&self.data[self.pos..end])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.data.len());
+            self.consumed.fetch_add(amt, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn w28_read_request_head_bounds_request_line_and_cumulative_headers() {
+        let limit = crate::http_client::MAX_HEADER_OVERHEAD;
+
+        // 1. Oversized request line with no newline stops at limit + 1.
+        let mut raw = b"GET /".to_vec();
+        raw.resize(limit + 2048, b'a');
+        let (mut reader, consumed) = HeadCountingReader::new(raw);
+        assert!(read_request_head(&mut reader).is_none());
+        assert!(
+            consumed.load(Ordering::Relaxed) <= limit + 1,
+            "consumed {} bytes",
+            consumed.load(Ordering::Relaxed)
+        );
+
+        // 2. Oversized cumulative headers across multiple lines (< 128 headers).
+        let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
+        let hdr = format!("X-Pad: {}\r\n", "b".repeat(1000));
+        for _ in 0..40 {
+            raw.extend_from_slice(hdr.as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        let (mut reader, consumed) = HeadCountingReader::new(raw);
+        assert!(read_request_head(&mut reader).is_none());
+        assert!(
+            consumed.load(Ordering::Relaxed) <= limit + 1,
+            "consumed {} bytes",
+            consumed.load(Ordering::Relaxed)
+        );
+
+        // 3. Request line + single header together exceed limit while header alone fits.
+        let req_line = format!("GET /{} HTTP/1.1\r\n", "p".repeat(2000));
+        let single_hdr = format!("X-One: {}\r\n\r\n", "q".repeat(31_000));
+        let mut raw = req_line.into_bytes();
+        raw.extend_from_slice(single_hdr.as_bytes());
+        let (mut reader, consumed) = HeadCountingReader::new(raw);
+        assert!(read_request_head(&mut reader).is_none());
+        assert!(
+            consumed.load(Ordering::Relaxed) <= limit + 1,
+            "consumed {} bytes",
+            consumed.load(Ordering::Relaxed)
+        );
+
+        // 4. Request head exhausting exact budget on the request line stops before reading more.
+        let prefix = "GET /";
+        let suffix = " HTTP/1.1\r\n";
+        let exact_req = format!(
+            "{prefix}{}{suffix}",
+            "r".repeat(limit - prefix.len() - suffix.len())
+        );
+        assert_eq!(exact_req.len(), limit);
+        let mut raw = exact_req.into_bytes();
+        raw.extend_from_slice(b"\r\n");
+        let (mut reader, consumed) = HeadCountingReader::new(raw);
+        assert!(read_request_head(&mut reader).is_none());
+        assert_eq!(consumed.load(Ordering::Relaxed), limit);
+
+        // 5. Request head whose exact total byte count equals limit is accepted.
+        let req_line = "GET / HTTP/1.1\r\n";
+        let prefix = "X-Exact: ";
+        let suffix = "\r\n\r\n";
+        let pad_len = limit - req_line.len() - prefix.len() - suffix.len();
+        let exact = format!("{req_line}{prefix}{}{suffix}", "e".repeat(pad_len));
+        assert_eq!(exact.len(), limit);
+        let (mut reader, consumed) = HeadCountingReader::new(exact.into_bytes());
+        let head = read_request_head(&mut reader).expect("exact budget head should succeed");
+        assert_eq!(head.method, "GET");
+        assert_eq!(head.path, "/");
+        assert_eq!(consumed.load(Ordering::Relaxed), limit);
     }
 }

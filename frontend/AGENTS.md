@@ -2,8 +2,11 @@
 
 ## Scope and first reads
 
-This directory owns browser delivery. Read `docs/FRONTEND_ARCHITECTURE.md`,
-`docs/RENDER_CONTRACT.md`, and the domain map for the feature being changed.
+This directory owns browser delivery. Read `docs/FRONTEND_MAP.md` (auto-generated
+single-hop index of entries, surfaces, API domains, settings panels, and CSS
+budgets), `docs/FRONTEND_ARCHITECTURE.md`, `docs/RENDER_CONTRACT.md`, and the
+domain map for the feature being changed (`src/styles/application/AGENTS.md`,
+`src/runtime/sections/AGENTS.md`, `src/surfaces/AGENTS.md`).
 
 ## Source boundaries
 
@@ -17,11 +20,12 @@ This directory owns browser delivery. Read `docs/FRONTEND_ARCHITECTURE.md`,
   authored only under `src/runtime/sections/` and should shrink over time.
 - Author application and settings CSS under `src/styles/application/` and
   `src/styles/settings/`. Never edit generated files under root `static/`.
-- Shared controls come from the design system: factories in `src/ui/`
-  (contract `docs/DESIGN_SYSTEM.md`), tokens in
-  `src/styles/application/00-design-tokens.css`, kit styles in
-  `30-ui-kit.css`. New UI uses factories; it does not hand-roll one-off
-  buttons/inputs.
+- Shared controls come from the design system: imperative factories in
+  `src/ui/index.ts`, declarative `lit-html` helpers in `src/ui/lit.ts` (for lazy
+  surfaces under `src/surfaces/` only — never re-export into `main.ts`), tokens
+  in `src/styles/application/00-design-tokens.css`, kit styles in `30-ui-kit.css`
+  (contract `docs/DESIGN_SYSTEM.md`). New UI uses factories/templates; it does
+  not hand-roll one-off buttons/inputs.
 - Files named `generated` and composed outputs such as
   `src/runtime/app-runtime.js` are generator products. Change their contract,
   section, manifest, locale, or generator owner and regenerate.
@@ -43,16 +47,18 @@ This directory owns browser delivery. Read `docs/FRONTEND_ARCHITECTURE.md`,
 
 Browser dependency updates run `npm run generate:vendor` before verification;
 the lockfile also owns standalone artifact files and report export integrity.
-Run the smallest focused frontend test, then `npm run check:frontend`. Add
-`make test-frontend`, `make test-visual`, or `make test-e2e` only when the
-change crosses serving, layout, or a user-critical browser journey.
+Run the smallest focused frontend test, then `npm run check:frontend:fast` (all
+static checks + Vitest without mutating `static/vite/`) or `npm run check:frontend`
+(includes Vite build + headless Chromium canary). For UI/CSS work, run
+`npm run audit:ui -- --fail-on-warnings` for automated WCAG contrast, dark-mode
+coherence, overflow, and screenshot verification. Add `make test-frontend`,
+`make test-visual`, or `make test-e2e` only when the change crosses serving,
+layout, or a user-critical browser journey.
 
 The served graph `static/vite/` is build output. A published checkout may
 carry a verified graph so release installs need no Node, but a task checkout
 never delivers its own build: task capture keeps the parent's graph and the
-landing rebuilds it from merged sources. Boot
-checks only its integrity (`lib/vite_assets.validate_published_vite_artifact`);
-`serverctl start`/`restart` and the in-app restart first run
-`serverctl.prepare_source_frontend_artifact`, which in a source checkout
-rebuilds a graph that is stale against `frontend/src`. A build in the shared
-checkout also bundles other writers' uncommitted `frontend/src` edits.
+landing rebuilds it from merged sources. `tofu ctl prepare-frontend`
+(`packages/tofu-cli/src/prepare.rs`) validates the published graph and rebuilds
+it in a source checkout when stale against `frontend/src`. A build in the
+shared checkout also bundles other writers' uncommitted `frontend/src` edits.

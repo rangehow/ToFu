@@ -10,6 +10,8 @@
  * only reports submit/cancel intents and never mutates conversation state.
  */
 
+import '../../styles/application/23-reading-editor.css';
+
 export interface TurnInlineEditorSubmit {
   readonly text: string;
   readonly resend: boolean;
@@ -63,6 +65,14 @@ interface TurnInlineEditorImageEntry {
   preview: string;
   processing: boolean;
   objectUrl: string | null;
+  controls?: AttachmentControls;
+}
+
+interface AttachmentControls {
+  chip: HTMLElement;
+  remove: HTMLButtonElement;
+  open?: HTMLButtonElement;
+  status?: HTMLElement;
 }
 
 interface TurnInlineEditorRecord {
@@ -128,7 +138,9 @@ function refreshControls(record: TurnInlineEditorRecord): void {
 function setBusy(record: TurnInlineEditorRecord, busy: boolean): void {
   record.host.dataset.submitting = String(busy);
   record.textarea.readOnly = busy;
-  rebuildAttachmentStrip(record);
+  for (const entry of record.images) {
+    if (entry.controls) entry.controls.remove.disabled = busy;
+  }
   refreshControls(record);
 }
 
@@ -245,6 +257,24 @@ function buildEditorDom(
   const attachmentsStrip = document.createElement('div');
   attachmentsStrip.className = 'turn-inline-editor-attachments';
   attachmentsStrip.hidden = true;
+  attachmentsStrip.addEventListener('keydown', (event) => {
+    if (record.closed || event.defaultPrevented || event.isComposing
+      || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    const index = record.images.findIndex(({ controls }) =>
+      controls?.open === event.target || controls?.remove === event.target);
+    if (index < 0) return;
+    const action = record.images[index].controls?.open === event.target ? 'open' : 'remove';
+    const step = event.key === 'ArrowLeft' ? -1 : 1;
+    for (let i = index + step; i >= 0 && i < record.images.length; i += step) {
+      const target = record.images[i].controls?.[action];
+      if (!target || target.disabled) continue;
+      event.preventDefault();
+      event.stopPropagation();
+      target.focus();
+      return;
+    }
+  });
 
   footer.append(hintNode, buttons);
   host.append(textarea, attachmentsStrip, footer);
@@ -291,7 +321,7 @@ function buildEditorDom(
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      closeEditor(record, 'cancel');
+      if (!record.busy) closeEditor(record, 'cancel');
     } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       event.stopPropagation();
@@ -307,64 +337,97 @@ function removeImageEntry(
   entry: TurnInlineEditorImageEntry,
 ): void {
   const index = record.images.indexOf(entry);
-  if (index < 0) return;
+  if (index < 0 || record.closed || record.busy) return;
+  const chip = entry.controls?.chip;
+  const hadFocus = chip?.contains(chip.ownerDocument.activeElement);
   record.images.splice(index, 1);
+  chip?.remove();
   if (entry.objectUrl) {
     try { URL.revokeObjectURL(entry.objectUrl); } catch (_error) { /* ignore */ }
   }
-  rebuildAttachmentStrip(record);
+  refreshAttachmentStrip(record);
   refreshControls(record);
+  if (hadFocus) {
+    // Prefer a preview so another Enter cannot remove a second image.
+    const neighbor = record.images[index] ?? record.images[index - 1];
+    (neighbor?.controls?.open ?? record.textarea).focus();
+  }
 }
 
-function rebuildAttachmentStrip(record: TurnInlineEditorRecord): void {
+function mountAttachment(
+  record: TurnInlineEditorRecord,
+  entry: TurnInlineEditorImageEntry,
+): AttachmentControls {
+  const document = record.attachmentsStrip.ownerDocument;
+  const chip = document.createElement('span');
+  chip.className = 'turn-inline-editor-chip';
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'turn-inline-editor-chip-remove';
+  remove.textContent = '×';
+  remove.addEventListener('click', (event) => {
+    event.stopPropagation();
+    removeImageEntry(record, entry);
+  });
+  let status: HTMLElement | undefined;
+  if (entry.processing) {
+    status = document.createElement('span');
+    status.className = 'turn-inline-editor-chip-status';
+    status.textContent = localized(record.options, 'upload.processing', 'Processing…');
+    chip.appendChild(status);
+  }
+  chip.appendChild(remove);
+  record.attachmentsStrip.appendChild(chip);
+  return { chip, remove, status };
+}
+
+function labelAttachmentAction(button: HTMLButtonElement, label: string, position: string): void {
+  if (button.getAttribute('aria-label') === label + position) return;
+  button.setAttribute('aria-label', label + position);
+  if (position) button.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight');
+  else button.removeAttribute('aria-keyshortcuts');
+}
+
+/* Images append or leave independently. Keep each entry's buttons mounted
+ * through upload completion so a sibling update cannot blur the reader. */
+function refreshAttachmentStrip(record: TurnInlineEditorRecord): void {
   const strip = record.attachmentsStrip;
-  strip.textContent = '';
   strip.hidden = record.images.length === 0;
   if (!record.images.length) return;
   const document = strip.ownerDocument;
-  const processingLabel = localized(record.options, 'upload.processing', 'Processing…');
   const removeLabel = localized(record.options, 'common.remove', 'Remove');
   const previewLabel = localized(record.options, 'markdown.previewImage', 'Enlarge image');
-  for (const entry of record.images) {
-    const chip = document.createElement('span');
-    chip.className = 'turn-inline-editor-chip';
+  const attachment = localized(record.options, 'queue.attachment', 'Attachment');
+  record.images.forEach((entry, index) => {
+    entry.controls ??= mountAttachment(record, entry);
+    const controls = entry.controls;
+    const { chip, remove } = controls;
+    const position = record.images.length > 1 ? ` · ${attachment} ${index + 1}` : '';
     chip.dataset.processing = String(entry.processing);
-    if (entry.preview) {
-      /* The chip is a preview target like a submitted bubble thumbnail: the
-       * surface's delegated image-preview handler resolves [data-preview-src],
-       * and a native button gives Enter/Space the same click path. */
+    if (!entry.processing && controls.status) {
+      controls.status.remove();
+      delete controls.status;
+    }
+    labelAttachmentAction(remove, removeLabel, position);
+    if (!entry.preview) return;
+    // Keep the delegated lightbox target even as a blob becomes a durable preview.
+    if (!controls.open) {
       const open = document.createElement('button');
       open.type = 'button';
       open.className = 'turn-inline-editor-chip-open';
-      open.dataset.previewSrc = entry.preview;
-      open.setAttribute('aria-label', previewLabel);
       const img = document.createElement('img');
-      img.src = entry.preview;
       img.alt = '';
       open.appendChild(img);
-      chip.appendChild(open);
+      chip.prepend(open);
+      controls.open = open;
     }
-    if (entry.processing) {
-      const status = document.createElement('span');
-      status.className = 'turn-inline-editor-chip-status';
-      status.textContent = processingLabel;
-      chip.appendChild(status);
+    const { open } = controls;
+    if (open.dataset.previewSrc !== entry.preview) {
+      open.dataset.previewSrc = entry.preview;
+      open.querySelector('img')!.src = entry.preview;
     }
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.className = 'turn-inline-editor-chip-remove';
-    remove.setAttribute('aria-label', removeLabel);
-    remove.textContent = '×';
-    remove.disabled = record.busy;
-    /* Removing is its own action: never let the same click also open the
-     * full-size preview the chip now carries. */
-    remove.addEventListener('click', (event) => {
-      event.stopPropagation();
-      removeImageEntry(record, entry);
-    });
-    chip.appendChild(remove);
-    strip.appendChild(chip);
-  }
+    labelAttachmentAction(open, previewLabel, position);
+  });
 }
 
 /* Optimistic attach: the chip appears immediately with an object-URL thumb,
@@ -387,7 +450,7 @@ async function attachImageFile(
     entry.preview = entry.objectUrl;
   } catch (_error) { /* non-browser runtimes: chip renders without a thumb */ }
   record.images.push(entry);
-  rebuildAttachmentStrip(record);
+  refreshAttachmentStrip(record);
   refreshControls(record);
   let attached: TurnInlineEditorImage | null = null;
   try {
@@ -403,7 +466,7 @@ async function attachImageFile(
   }
   entry.payload = attached.payload;
   if (attached.preview) entry.preview = attached.preview;
-  rebuildAttachmentStrip(record);
+  refreshAttachmentStrip(record);
   refreshControls(record);
 }
 
@@ -491,7 +554,7 @@ export function openTurnInlineEditor(
   /* Seeding happens after the DOM exists so the strip renders the images the
    * submitted message already carries — otherwise entering edit mode hides
    * them behind the replaced blocks and they can neither be seen nor dropped. */
-  rebuildAttachmentStrip(record);
+  refreshAttachmentStrip(record);
   activeEditors.set(options.turnId, record);
   if (!positionHost(record, turnNode)) {
     activeEditors.delete(options.turnId);

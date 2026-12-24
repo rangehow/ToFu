@@ -43,6 +43,9 @@ export interface StorageAvailabilityPorts {
 
 export interface StorageAvailabilityMonitor {
   check(): Promise<void>;
+  /** Surface an observed 503 storage_unavailable outage immediately instead of
+   * waiting on liveness-only /api/health, and arm the recovery poll. */
+  reportUnavailable(cause?: string): void;
   destroy(): void;
 }
 
@@ -100,10 +103,36 @@ export function createStorageAvailabilityMonitor(
   ports: StorageAvailabilityPorts,
 ): StorageAvailabilityMonitor {
   const browserDocument = ports.document;
+  type ConnectivityBannerHost = typeof import('./connectivity-banner-host');
   let recoveryPollTimer: number | null = null;
   let destroyed = false;
   let generation = 0;
+  let bannerSeq = 0;
+  let pendingBanner: HTMLDivElement | null = null;
+  let connectivityHostModule: ConnectivityBannerHost | null = null;
+  let connectivityHostPromise: Promise<ConnectivityBannerHost> | null = null;
   let probeInFlight: Promise<StorageReading | null> | null = null;
+
+  const loadConnectivityHost = (): Promise<ConnectivityBannerHost> => {
+    if (connectivityHostModule) return Promise.resolve(connectivityHostModule);
+    if (!connectivityHostPromise) {
+      connectivityHostPromise = import('./connectivity-banner-host').then(
+        (host) => {
+          connectivityHostModule = host;
+          return host;
+        },
+        (error: unknown) => {
+          connectivityHostPromise = null;
+          throw error;
+        },
+      );
+    }
+    return connectivityHostPromise;
+  };
+
+  const currentBanner = (): HTMLElement | null => (
+    pendingBanner ?? browserDocument.getElementById(STORAGE_WARNING_ID)
+  );
 
   const copyOrFallback = (
     read: () => string,
@@ -126,34 +155,35 @@ export function createStorageAvailabilityMonitor(
   };
 
   const clearWarning = (recovered: boolean): void => {
+    bannerSeq += 1;
+    const hadPending = pendingBanner !== null;
+    pendingBanner = null;
     const banner = browserDocument.getElementById(STORAGE_WARNING_ID);
     if (banner) {
       banner.remove();
-      if (recovered) {
-        ports.log.info(
-          '[StorageAvailability] Sidecar ready again; warning cleared',
-        );
-      }
+      connectivityHostModule?.cleanupConnectivityHostIfEmpty(browserDocument);
+    }
+    if ((banner || hadPending) && recovered) {
+      ports.log.info(
+        '[StorageAvailability] Sidecar ready again; warning cleared',
+      );
     }
     stopRecoveryPoll();
   };
 
   const showWarning = (): void => {
-    if (destroyed || browserDocument.getElementById(STORAGE_WARNING_ID)) return;
+    if (destroyed || currentBanner()) return;
     const banner = browserDocument.createElement('div');
     banner.id = STORAGE_WARNING_ID;
+    banner.className = 'tofu-connectivity-banner tofu-connectivity-banner--error';
     banner.setAttribute('role', 'alert');
     banner.setAttribute('aria-live', 'assertive');
-    banner.style.cssText =
-      'position:fixed;top:0;left:0;right:0;z-index:10000;' +
-      'background:#dc2626;color:#fff;padding:10px 16px;font-size:14px;' +
-      'text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.3);' +
-      'display:flex;align-items:center;justify-content:center;gap:8px;';
 
     const icon = browserDocument.createElement('span');
-    icon.style.display = 'inline-flex';
+    icon.className = 'tofu-connectivity-banner__icon';
     icon.innerHTML = ports.warningIconHtml();
     const message = browserDocument.createElement('span');
+    message.className = 'tofu-connectivity-banner__text';
     const title = browserDocument.createElement('strong');
     title.textContent = copyOrFallback(
       ports.copy.unavailableTitle,
@@ -162,7 +192,6 @@ export function createStorageAvailabilityMonitor(
     );
     const detail = browserDocument.createElement('span');
     detail.className = 'saw-detail';
-    detail.style.opacity = '.92';
     message.append(
       title,
       ` — ${copyOrFallback(
@@ -172,25 +201,48 @@ export function createStorageAvailabilityMonitor(
       )}`,
       detail,
     );
+    const retry = browserDocument.createElement('button');
+    retry.type = 'button';
+    retry.className = 'tofu-connectivity-banner__btn';
+    retry.textContent = '↻';
+    retry.setAttribute('aria-label', 'Retry');
+    retry.addEventListener('click', () => { void check(); });
     const dismiss = browserDocument.createElement('button');
     dismiss.type = 'button';
+    dismiss.className = 'tofu-connectivity-banner__btn';
     dismiss.textContent = copyOrFallback(
       ports.copy.dismiss,
       COPY_KEYS.dismiss,
       FALLBACK_COPY.dismiss,
     );
-    dismiss.style.cssText =
-      'background:rgba(255,255,255,.2);border:none;color:#fff;padding:4px 10px;' +
-      'border-radius:4px;cursor:pointer;font-size:13px;margin-left:12px;' +
-      'white-space:nowrap;';
     dismiss.addEventListener('click', () => clearWarning(false));
-    banner.append(icon, message, dismiss);
-    browserDocument.body.prepend(banner);
+    const actions = browserDocument.createElement('span');
+    actions.className = 'tofu-connectivity-banner__actions';
+    actions.append(retry, dismiss);
+    banner.append(icon, message, actions);
+    if (connectivityHostModule) {
+      connectivityHostModule.mountConnectivityBanner(browserDocument, banner);
+      return;
+    }
+    const seq = ++bannerSeq;
+    pendingBanner = banner;
+    void loadConnectivityHost().then(
+      (host) => {
+        if (destroyed || seq !== bannerSeq || pendingBanner !== banner) return;
+        pendingBanner = null;
+        if (browserDocument.getElementById(STORAGE_WARNING_ID)) return;
+        host.mountConnectivityBanner(browserDocument, banner);
+      },
+      (error: unknown) => {
+        if (seq !== bannerSeq || pendingBanner !== banner) return;
+        pendingBanner = null;
+        ports.log.warn('[StorageAvailability] connectivity banner host load failed', error);
+      },
+    );
   };
 
   const renderDetail = (reading: StorageReading): void => {
-    const detail = browserDocument.getElementById(STORAGE_WARNING_ID)
-      ?.querySelector('.saw-detail');
+    const detail = currentBanner()?.querySelector('.saw-detail');
     if (!detail) return;
     const parts: string[] = [];
     const sinceMs = reading.sinceMs;
@@ -246,7 +298,7 @@ export function createStorageAvailabilityMonitor(
   const startRecoveryPoll = (): void => {
     if (destroyed || recoveryPollTimer !== null) return;
     recoveryPollTimer = ports.schedule.setInterval(() => {
-      if (!browserDocument.getElementById(STORAGE_WARNING_ID)) {
+      if (!currentBanner()) {
         stopRecoveryPoll();
         return;
       }
@@ -276,6 +328,18 @@ export function createStorageAvailabilityMonitor(
     startRecoveryPoll();
   };
 
+  const reportUnavailable = (cause?: string): void => {
+    if (destroyed || ports.isSuppressed?.() === true) return;
+    showWarning();
+    renderDetail({
+      ready: false,
+      sinceMs: Date.now(),
+      cause: typeof cause === 'string' ? cause.trim() : '',
+      restartRequired: false,
+    });
+    startRecoveryPoll();
+  };
+
   const destroy = (): void => {
     if (destroyed) return;
     destroyed = true;
@@ -283,5 +347,5 @@ export function createStorageAvailabilityMonitor(
     clearWarning(false);
   };
 
-  return Object.freeze({ check, destroy });
+  return Object.freeze({ check, reportUnavailable, destroy });
 }

@@ -133,7 +133,8 @@ impl<'a> Parser<'a> {
 
     fn close_para(&mut self) {
         if let Some(p) = self.cur.take() {
-            if !p.runs.is_empty() {
+            // An explicit empty <p> occupies a DrawingML paragraph index.
+            if p.list_kind.is_empty() || !p.runs.is_empty() {
                 self.paragraphs.push(p);
             }
         }
@@ -272,9 +273,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            "br" => {
-                self.handle_data("\n");
-            }
+            "br" => self.push_run("\n"),
             "ul" | "ol" => {
                 self.close_para();
                 self.list_stack.push(tag.to_string());
@@ -379,15 +378,14 @@ impl<'a> Parser<'a> {
     }
 
     fn handle_data(&mut self, data: &str) {
-        if data.is_empty() {
+        // Ignore indentation between blocks, but keep spaces between styled runs.
+        if data.is_empty() || (self.cur.is_none() && data.trim().is_empty()) {
             return;
         }
-        if data.trim().is_empty() && self.cur.is_none() {
-            return;
-        }
-        if data.trim().is_empty() && !data.contains('\n') {
-            return;
-        }
+        self.push_run(data);
+    }
+
+    fn push_run(&mut self, data: &str) {
         let mut run = self.current_flags();
         run.text = data.to_string();
         self.para_mut().runs.push(run);
@@ -571,37 +569,37 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// A final newline starts a blank paragraph in both DrawingML and the preview.
+pub(super) fn plain_paragraphs(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
 pub fn parse_rich_text(text: &Value, theme: &Value) -> Vec<Paragraph> {
     let raw_s = match text {
         Value::String(s) => s.as_str(),
         Value::Null => "",
         other => return parse_rich_text(&Value::String(py_str(other)), theme),
     };
-    let raw = raw_s.trim();
-    if raw.is_empty() {
+    if raw_s.is_empty() {
         return Vec::new();
     }
-    if !rich_markup_re().is_match(raw) {
-        return raw
-            .split('\n')
-            .filter_map(|ln| {
-                let t = ln.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(Paragraph {
-                        runs: vec![Run {
-                            text: t.to_string(),
-                            ..Default::default()
-                        }],
+    if !rich_markup_re().is_match(raw_s) {
+        return plain_paragraphs(raw_s)
+            .map(|line| {
+                let mut paragraph = Paragraph::default();
+                if !line.is_empty() {
+                    paragraph.runs.push(Run {
+                        text: line.to_string(),
                         ..Default::default()
-                    })
+                    });
                 }
+                paragraph
             })
             .collect();
     }
     let mut parser = Parser::new(theme);
-    parser.feed(raw);
+    parser.feed(raw_s.trim());
     parser.paragraphs
 }
 
@@ -610,4 +608,60 @@ pub fn parse_rich_text_json(text: &Value, theme: &Value) -> Vec<Value> {
         .iter()
         .map(Paragraph::to_value)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_and_nested_rich_markup_with_tokens_links_and_lists() {
+        let theme = json!({"colors": {"accent": "#D9381E", "ink": "#1A1A1A"}});
+        assert!(!has_rich_markup("Plain sentence with 3 < 5 and x > 1"));
+        assert!(has_rich_markup("<p>Hello <strong>world</strong></p>"));
+
+        let plain = parse_rich_text(&json!("Line 1\nLine 2"), &theme);
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].runs[0].text, "Line 1");
+        assert_eq!(plain[1].runs[0].text, "Line 2");
+
+        let html = r#"<p style="text-align: center">Normal <strong>bold <em>both</em></strong> <span style="color: $accent; font-size: 24px">hi &amp; ok</span> <a href="https://example.test/r">ref</a></p><ol><li>First</li><li>Second</li></ol>"#;
+        let paras = parse_rich_text(&json!(html), &theme);
+        assert_eq!(paras.len(), 3);
+        assert_eq!(paras[0].align, "center");
+        assert!(paras[0]
+            .runs
+            .iter()
+            .any(|r| r.text == "bold " && r.bold && !r.italic));
+        assert!(paras[0]
+            .runs
+            .iter()
+            .any(|r| r.text == "both" && r.bold && r.italic));
+        assert!(paras[0].runs.iter().any(|r| {
+            r.text == "hi & ok" && r.color == "#D9381E" && (r.font_size - 24.0).abs() < 0.01
+        }));
+        assert!(paras[0]
+            .runs
+            .iter()
+            .any(|r| r.text == "ref" && r.link == "https://example.test/r"));
+
+        assert_eq!(paras[1].list_kind, "ol");
+        assert_eq!(paras[1].list_index, 1);
+        assert_eq!(paras[1].runs[0].text, "First");
+        assert_eq!(paras[2].list_kind, "ol");
+        assert_eq!(paras[2].list_index, 2);
+        assert_eq!(paras[2].runs[0].text, "Second");
+
+        let as_json = parse_rich_text_json(
+            &json!("<p>A<u>B</u><s>C</s><sup>2</sup><sub>i</sub></p>"),
+            &theme,
+        );
+        let runs = as_json[0]["runs"].as_array().unwrap();
+        assert!(runs
+            .iter()
+            .any(|r| r["text"] == "B" && r["underline"] == true));
+        assert!(runs.iter().any(|r| r["text"] == "C" && r["strike"] == true));
+        assert!(runs.iter().any(|r| r["text"] == "2" && r["sup"] == true));
+        assert!(runs.iter().any(|r| r["text"] == "i" && r["sub"] == true));
+    }
 }

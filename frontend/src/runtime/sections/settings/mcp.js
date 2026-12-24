@@ -145,7 +145,7 @@ function _mcpUpdateToolCount() {
  *
  * The pill set is DERIVED from the categories the catalog actually returned,
  * never from a hand-copied list. A literal whitelist here silently swallowed
- * every category the backend added later: `lib/mcp/registry.py::CATEGORIES`
+ * every category the backend added later: `packages/tofu-mcp/src`
  * grew to 12 while this list still held 10, so 'Local Life & Travel (China)'
  * (5 entries) and 'Science & Research' (2) had NO pill at all — their cards
  * existed but were unreachable by filtering. `_CAT_ORDER` is a display
@@ -375,7 +375,7 @@ function _renderMcpCatalog() {
     html += '</div>';
     html += '<div class="mcp-app-desc">' + escapeHtml(e.description || '') + '</div>';
     // Getting-started note (how to obtain a key, what the server can/can't do).
-    // This field was authored in lib/mcp/registry.py from the start but had NO
+    // This field was authored in packages/tofu-mcp/src from the start but had NO
     // renderer anywhere in the frontend, so every note written for a user was
     // invisible to them.
     if (e.install_note) {
@@ -707,7 +707,7 @@ function _mcpOpenInstallModal(serverId, isReinstall) {
   // '<svg viewBox="0 0 24 24">…</svg>' for brand logos like Meituan/Hope).
   // Using .textContent would render the SVG source as literal text, which
   // is the "path d=…" garble users saw when opening brand-icon apps.
-  // Catalog icons are server-owned (lib/mcp/registry.py), not user input,
+  // Catalog icons are server-owned (packages/tofu-mcp/src), not user input,
   // so innerHTML is safe here — matches how _renderMcpCatalog() already
   // emits the same icon strings into the grid cards on L3609.
   var _icon = entry.icon || Icon('plug', 34);
@@ -953,7 +953,7 @@ function _mcpSaveServer() { return _mcpCommands.saveServer(); }
 
 function _applyDebugModeVisibility() {
   const visible = Boolean(runtimeScope._featureFlags?.debug_mode);
-  for (const id of ['studioTopbarBtn', 'mobileStudio',
+  for (const id of ['debugToggle', 'studioTopbarBtn', 'mobileStudio',
     'agentWorkflowSection', 'mobileWorkflowSection']) {
     const element = document.getElementById(id);
     if (element) element.style.display = visible ? '' : 'none';

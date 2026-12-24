@@ -111,6 +111,9 @@ export interface ApiProblemDetails {
   restartPreflightFailed?: boolean;
   retryAfterSec?: number;
   restartPending?: boolean;
+  action_url?: string;
+  expected_redirect_uri?: string;
+  reason?: string;
 }
 
 const API_PROBLEM_REQUIRED_KEYS = [
@@ -123,7 +126,7 @@ const API_PROBLEM_ALLOWED_KEYS = new Set<string>([
   'runningTasks',
   'restartPreflightFailed',
   'retryAfterSec',
-  'restartPending',
+  'restartPending', 'action_url', 'expected_redirect_uri', 'reason',
 ]);
 
 export function normalizeApiProblemDetails(value: unknown): ApiProblemDetails | null {
@@ -140,7 +143,9 @@ export function normalizeApiProblemDetails(value: unknown): ApiProblemDetails | 
       || typeof candidate.detail !== 'string' || !candidate.detail
       || typeof candidate.instance !== 'string' || !candidate.instance
       || typeof candidate.code !== 'string'
-      || !/^[a-z][a-z0-9_]*$/.test(candidate.code)
+      || !/^([a-z][a-z0-9_]*|COLAB_API_DISABLED|INVALID_CLIENT_CONFIG|REDIRECT_URI_MISMATCH|ACCESS_DENIED_TEST_USER)$/.test(candidate.code)
+      || ['action_url', 'expected_redirect_uri', 'reason'].some(key =>
+        Object.hasOwn(candidate, key) && (typeof candidate[key] !== 'string' || !candidate[key]))
       || typeof candidate.requestId !== 'string' || !candidate.requestId
       || (Object.hasOwn(candidate, 'upgradeUrl')
         && (typeof candidate.upgradeUrl !== 'string' || !candidate.upgradeUrl))
@@ -182,18 +187,29 @@ export function normalizeErrorEnvelope(value: unknown): ErrorEnvelope | null {
   if (isErrorEnvelope(value)) return value;
   if (typeof value === 'object' && !Array.isArray(value)) {
     const candidate = value as Record<string, unknown>;
-    if (typeof candidate.kind === 'string'
-        && typeof candidate.message === 'string') {
+    const rawMessage = typeof candidate.message === 'string' && candidate.message.trim()
+      ? candidate.message
+      : (typeof candidate.detail === 'string' && candidate.detail.trim()
+        ? candidate.detail
+        : (typeof candidate.title === 'string' && candidate.title.trim() ? candidate.title : null));
+    if (typeof candidate.kind === 'string' && rawMessage !== null) {
       let serialized = '';
       try { serialized = JSON.stringify(candidate); } catch { /* no-op */ }
+      const ext = candidate.extensions && typeof candidate.extensions === 'object' && !Array.isArray(candidate.extensions)
+        ? candidate.extensions as Record<string, unknown>
+        : null;
+      const storageCode = typeof candidate.storageCode === 'string'
+        ? candidate.storageCode
+        : (typeof ext?.storageCode === 'string' ? ext.storageCode : undefined);
       return {
         ...candidate,
+        ...(storageCode ? { storageCode } : {}),
         kind: candidate.kind,
         severity: typeof candidate.severity === 'string'
           ? candidate.severity : 'error',
         retryable: typeof candidate.retryable === 'boolean'
           ? candidate.retryable : false,
-        message: candidate.message,
+        message: rawMessage,
         hint: typeof candidate.hint === 'string' ? candidate.hint : '',
         // A legacy partial envelope has no occurrence detail. Keep its raw
         // serialization for diagnostics, never invent JSON for user text.
@@ -456,4 +472,18 @@ export function isTransientApiFailure(error: unknown): boolean {
   }
   return TRANSIENT_STORAGE_CODES.has(String(failureRecord(failure.envelope).storageCode
     ?? failureRecord(body.error).storageCode ?? body.storageCode ?? ''));
+}
+
+/** Extract a concise human-readable message from any thrown value. */
+export function errorMessage(error: unknown, fallback = 'Request failed'): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>;
+    for (const key of ['message', 'detail', 'error', 'title']) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+  }
+  return fallback;
 }

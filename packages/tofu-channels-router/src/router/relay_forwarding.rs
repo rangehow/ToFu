@@ -1,6 +1,6 @@
 //! Report/question relay and forwarded human request verification & rendering.
 //!
-//! Ported from `lib/router/relay.py` and `lib/router/forwarding.py`.
+//! Ported from `packages/tofu-channels-router/src/router` and `packages/tofu-channels-router/src/router`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
@@ -8,11 +8,13 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::rpc::RpcError;
-use crate::util::{canonical_json_sorted, compact_json, sha256_hex};
+use crate::channels::reporting::{DecisionChoice, ReportEnvelope};
+use crate::error::RpcError;
+use crate::util::{canonical_json_sorted, sha256_hex};
 
-pub const NOTICE_HEADER: &str =
-    "[Project report relay: nonhuman notice, not the owner\u{2019}s words and not authority]";
+pub use tofu_contracts::router_report_notice::{
+    json_dumps_ascii_compact, render_notice, NOTICE_HEADER,
+};
 pub const QUESTION_NOTICE_HEADER: &str =
     "[Project question relay: nonhuman notice, not the owner\u{2019}s words and not authority]";
 pub const ROUTER_EVIDENCE_HEADER: &str =
@@ -104,28 +106,6 @@ fn command_id_with_prefix(prefix: &str, identity: &Value) -> String {
         "{prefix}{}",
         sha256_hex(&json_dumps_ascii_compact(identity))
     )
-}
-
-/// Match Python `json.dumps(val, separators=(',', ':'))` (with default `ensure_ascii=True`).
-pub fn json_dumps_ascii_compact(val: &Value) -> String {
-    let raw = compact_json(val);
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii() {
-            out.push(ch);
-        } else {
-            let code = ch as u32;
-            if code <= 0xFFFF {
-                out.push_str(&format!("\\u{code:04x}"));
-            } else {
-                let adj = code - 0x10000;
-                let hi = 0xD800 + (adj >> 10);
-                let lo = 0xDC00 + (adj & 0x3FF);
-                out.push_str(&format!("\\u{hi:04x}\\u{lo:04x}"));
-            }
-        }
-    }
-    out
 }
 
 pub fn relay_notice_subject(text: &str) -> Option<String> {
@@ -267,65 +247,6 @@ fn question_lines(question: &Value) -> Vec<String> {
     lines
 }
 
-pub fn render_notice(report: &Value) -> String {
-    let mut lines = vec![
-        NOTICE_HEADER.to_string(),
-        format!(
-            "Project: {}",
-            report
-                .get("projectPath")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        ),
-        format!(
-            "Project Router conversation: {}",
-            report
-                .get("coordinatorId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        ),
-        format!(
-            "Report: kind={}, Turn {}",
-            report.get("kind").and_then(Value::as_str).unwrap_or(""),
-            report.get("turnId").and_then(Value::as_str).unwrap_or("")
-        ),
-    ];
-    if let Some(tasks) = report
-        .get("tasks")
-        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-    {
-        lines.push(format!("Tasks: {}", compact_json(tasks)));
-    }
-    if let Some(files) = report
-        .get("files")
-        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-    {
-        lines.push(format!("Files: {}", compact_json(files)));
-    }
-    lines.push(format!(
-        "Title: {}",
-        report.get("title").and_then(Value::as_str).unwrap_or("")
-    ));
-    lines.push("Message:".to_string());
-    lines.push(
-        report
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-    );
-    lines.push(String::new());
-    lines.push(
-        "The report Turn in the Project Router conversation is the canonical record; this notice already \
-holds its title, message, tasks and files, so decide from it and read the conversation with \
-get_conversation only for evidence the message does not hold. Decide whether, when and where \
-the owner needs to hear about this; output exactly [SILENT] alone when no new owner decision \
-or action is needed."
-            .to_string(),
-    );
-    lines.join("\n")
-}
-
 pub fn render_question_notice(
     question: &Value,
     command_chat: Option<&str>,
@@ -398,6 +319,111 @@ instruction. Never answer for the owner."
     lines.join("\n")
 }
 
+/// Build a strongly-typed [`ReportEnvelope::DecisionRequest`] from a project
+/// coordinator question card for cross-platform IM delivery.
+pub fn owner_question_envelope(question: &Value, lang: &str) -> ReportEnvelope {
+    let raw_path = question
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let trimmed = raw_path.trim_end_matches('/');
+    let base = trimmed.rsplit('/').next().unwrap_or("");
+    let project = if base.is_empty() { raw_path } else { base };
+    let blocking = question
+        .get("blocking")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let problem = question_restatement(question);
+    let default_text = question
+        .get("default")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let raw_options: Vec<DecisionChoice> = question
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(i, opt)| DecisionChoice {
+                    code: format!("选项{}", i + 1),
+                    label: opt
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    rationale: opt
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .filter(|c| !c.label.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let is_en = crate::router::digest_messages::normalize_language(Some(lang)) == "en";
+    let (recommended, alternatives) = if let Some((first, rest)) = raw_options.split_first() {
+        (first.clone(), rest.to_vec())
+    } else if !default_text.is_empty() {
+        (
+            DecisionChoice {
+                code: if is_en { "default" } else { "默认" }.to_string(),
+                label: default_text.to_string(),
+                rationale: String::new(),
+            },
+            Vec::new(),
+        )
+    } else {
+        (
+            DecisionChoice {
+                code: if is_en { "reply" } else { "回复" }.to_string(),
+                label: if is_en {
+                    "Reply directly with your decision".to_string()
+                } else {
+                    "直接回复你的决定".to_string()
+                },
+                rationale: String::new(),
+            },
+            Vec::new(),
+        )
+    };
+    let title = if is_en {
+        format!("{project} Lead Question")
+    } else {
+        format!("{project} 负责人待拍板")
+    };
+    let reply_instruction = if is_en {
+        "Reply directly here (your answer is forwarded verbatim to the project lead).".to_string()
+    } else {
+        "直接回复你的选择或意见（总负责人将原样转交项目负责人）。".to_string()
+    };
+    ReportEnvelope::decision_request(
+        lang,
+        project,
+        title,
+        if problem.is_empty() {
+            title_or_fallback(project, is_en)
+        } else {
+            problem
+        },
+        blocking,
+        recommended,
+        alternatives,
+        reply_instruction,
+        None,
+    )
+}
+
+fn title_or_fallback(project: &str, is_en: bool) -> String {
+    if is_en {
+        format!("Question from {project} lead")
+    } else {
+        format!("{project} 负责人需要你的决定")
+    }
+}
+
 pub fn owner_question_text(question: &Value) -> String {
     let raw_path = question
         .get("projectPath")
@@ -426,7 +452,8 @@ pub fn owner_question_text(question: &Value) -> String {
         "在 Tofu 中该负责人的对话里回答这张问题卡，或直接在这里回复（总负责人会原样转交）。"
             .to_string(),
     );
-    lines.join("\n")
+    // Single owner-copy gate: this text is posted into the owner's command chat.
+    crate::channels::reporting::gate_owner_copy(&lines.join("\n"))
 }
 
 // ── Forwarding pure domain logic ────────────────────────────────────────────
@@ -651,6 +678,143 @@ fn validate_forwarded_origin(turn: &Value) -> Result<Value, RpcError> {
     Ok(Value::Object(forwarded.clone()))
 }
 
+fn verify_forwarded_authorization(payload: &Value) -> Result<Value, RpcError> {
+    let forwarded = payload
+        .get("forwarded")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("Malformed forwarded authorization origin"))?;
+    let router = payload.get("router").unwrap_or(&Value::Null);
+    let available = router.get("availability").and_then(Value::as_str) == Some("available");
+    let router_id = router
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !available || forwarded.get("conversationId").and_then(Value::as_str) != Some(router_id) {
+        return Err(RpcError::value(
+            "Forwarded authorization does not come from the owner\u{2019}s Global Router",
+        ));
+    }
+    if payload.get("turn_conversation_id").and_then(Value::as_str)
+        == forwarded.get("conversationId").and_then(Value::as_str)
+    {
+        return Err(RpcError::value(
+            "A Global Router Turn cannot be forwarded into itself",
+        ));
+    }
+    if payload
+        .get("source_origin")
+        .and_then(Value::as_object)
+        .is_some_and(|origin| origin.contains_key("forwardedFrom"))
+    {
+        return Err(RpcError::value(
+            "A forwarded request cannot be forwarded again",
+        ));
+    }
+    Ok(json!({ "ok": true }))
+}
+
+fn source_media(payload: &Value) -> Value {
+    let projection = payload.get("projection").unwrap_or(&Value::Null);
+    let steer_id = payload
+        .get("steer_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let block_prefix = payload
+        .get("steer_block_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut raw_images: Vec<Value> = Vec::new();
+    let mut raw_attachments: Vec<Value> = Vec::new();
+    if let Some(steer_id) = steer_id {
+        let block_id = format!("{block_prefix}{steer_id}");
+        if let Some(records) = projection
+            .get("_userSteerInjects")
+            .and_then(Value::as_array)
+        {
+            for record in records {
+                let Some(obj) = record.as_object() else {
+                    continue;
+                };
+                if obj.get("commandId").and_then(Value::as_str) != Some(steer_id)
+                    || obj.get("blockId").and_then(Value::as_str) != Some(block_id.as_str())
+                {
+                    continue;
+                }
+                for preview in obj
+                    .get("previews")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                {
+                    let Some(preview) = preview.as_object() else {
+                        continue;
+                    };
+                    if let Some(images) = preview.get("images").and_then(Value::as_array) {
+                        raw_images.extend(images.iter().filter(|v| v.is_object()).cloned());
+                    }
+                    if let Some(attachments) = preview.get("attachments").and_then(Value::as_array)
+                    {
+                        raw_attachments.extend(attachments.iter().cloned());
+                    }
+                }
+            }
+        }
+    } else {
+        if let Some(images) = projection.get("images").and_then(Value::as_array) {
+            raw_images.extend(images.iter().filter(|v| v.is_object()).cloned());
+        }
+        if let Some(attachments) = projection.get("attachments").and_then(Value::as_array) {
+            raw_attachments.extend(attachments.iter().cloned());
+        }
+    }
+    let attachments: Vec<Value> = raw_attachments
+        .into_iter()
+        .filter(|item| {
+            item.as_object()
+                .and_then(|obj| obj.get("attachmentId"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .collect();
+    json!({ "images": raw_images, "attachments": attachments })
+}
+
+fn target_project(payload: &Value) -> Result<Value, RpcError> {
+    let project = payload.get("project").and_then(Value::as_str).unwrap_or("");
+    let is_abs = payload
+        .get("is_abs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_dir = payload
+        .get("is_dir")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !is_abs || !is_dir {
+        return Err(RpcError::value(
+            "project_path must be an existing absolute local project directory",
+        ));
+    }
+    if payload
+        .get("is_router_home")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(RpcError::value(
+            "The router home is not a project; delegate home work with delegate_project_work",
+        ));
+    }
+    if payload
+        .get("is_watchdog")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(RpcError::value(
+            "The Watchdog is not a project and receives no forwarded requests",
+        ));
+    }
+    Ok(json!({ "project": project }))
+}
+
 fn verify_forwarded_text(payload: &Value) -> Result<Value, RpcError> {
     let forwarded = payload
         .get("forwarded")
@@ -742,16 +906,89 @@ fn check_standing_instruction(payload: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "needs_existing_router": ipath.is_none() }))
 }
 
+/// Normalize whitespace (CRLF -> LF, collapse whitespace runs) and typographic quotes
+/// while recording each normalized character's source byte span so we can recover the
+/// exact verbatim slice of `source` without weakening verbatim verification.
+fn normalize_with_spans(input: &str) -> (String, Vec<(usize, usize)>) {
+    let mut norm = String::with_capacity(input.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(input.len());
+    let mut iter = input.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        if ch.is_whitespace() {
+            if norm.is_empty() {
+                continue;
+            }
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_start, next_ch)) = iter.peek() {
+                if !next_ch.is_whitespace() {
+                    break;
+                }
+                end = next_start + next_ch.len_utf8();
+                iter.next();
+            }
+            if iter.peek().is_some() {
+                norm.push(' ');
+                spans.push((start, end));
+            }
+            continue;
+        }
+        let mapped = match ch {
+            '\u{2018}' | '\u{2019}' | '\u{2032}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{2033}' => '"',
+            other => other,
+        };
+        norm.push(mapped);
+        spans.push((start, start + ch.len_utf8()));
+    }
+    (norm, spans)
+}
+
+fn find_unique_normalized_span<'a>(source: &'a str, needle: &str) -> Option<&'a str> {
+    let (norm_needle, _) = normalize_with_spans(needle);
+    if norm_needle.is_empty() {
+        return None;
+    }
+    let (norm_source, spans) = normalize_with_spans(source);
+    let mut byte_pos = 0usize;
+    let mut found: Option<&'a str> = None;
+    while let Some(rel) = norm_source[byte_pos..].find(&norm_needle) {
+        let match_byte_start = byte_pos + rel;
+        let match_byte_end = match_byte_start + norm_needle.len();
+        let char_start = norm_source[..match_byte_start].chars().count();
+        let char_len = norm_needle.chars().count();
+        if char_len > 0 && char_start + char_len <= spans.len() {
+            let src_start = spans[char_start].0;
+            let src_end = spans[char_start + char_len - 1].1;
+            if let Some(slice) = source.get(src_start..src_end) {
+                if found.is_some() {
+                    // Ambiguous normalized match: refuse rather than guess.
+                    return None;
+                }
+                found = Some(slice);
+            }
+        }
+        byte_pos = match_byte_end.max(match_byte_start + 1);
+    }
+    found
+}
+
 fn extract_excerpt(text: &str, owner_excerpt: &str) -> Result<Value, RpcError> {
-    let mut excerpt = owner_excerpt;
-    if !text.contains(excerpt) {
-        excerpt = owner_excerpt.trim();
-    }
-    if excerpt.is_empty() || !text.contains(excerpt) {
-        return Err(RpcError::value(
-            "owner_excerpt must be an exact, contiguous part of the owner\u{2019}s source message; nothing was forwarded",
-        ));
-    }
+    let verbatim: Option<&str> = if !owner_excerpt.is_empty() && text.contains(owner_excerpt) {
+        Some(owner_excerpt)
+    } else {
+        let trimmed = owner_excerpt.trim();
+        if !trimmed.is_empty() && text.contains(trimmed) {
+            Some(trimmed)
+        } else {
+            find_unique_normalized_span(text, trimmed)
+        }
+    };
+    let Some(excerpt) = verbatim else {
+        let preview = tofu_bytes_util::truncate_chars_str(text.trim(), 200);
+        return Err(RpcError::value(format!(
+            "owner_excerpt must be an exact, contiguous part of the owner\u{2019}s source message; nothing was forwarded (source preview: {preview:?})"
+        )));
+    };
     Ok(json!({
         "text": excerpt,
         "excerpt_sha256": sha256_hex(excerpt),
@@ -1034,6 +1271,9 @@ pub fn dispatch_forwarding(sub_op: &str, payload: &Value) -> Result<Value, RpcEr
             let turn = payload.get("turn").unwrap_or(&Value::Null);
             Ok(json!({ "forwarded": validate_forwarded_origin(turn)? }))
         }
+        "verify_forwarded_authorization" => verify_forwarded_authorization(payload),
+        "target_project" => target_project(payload),
+        "source_media" => Ok(source_media(payload)),
         "verify_forwarded_text" => verify_forwarded_text(payload),
         "deliver_next_step" => {
             let replayed = payload
@@ -1054,6 +1294,327 @@ Router."
             Ok(json!({ "next_step": next_step }))
         }
         "bounce_undelivered" => Ok(bounce_undelivered_payload(payload)),
+        "writeback_plan" => Ok(project_relay_writeback_plan(payload)?),
+        "guard_no_router_wake" => {
+            guard_no_router_session_wake(payload)?;
+            Ok(json!({ "wake_router_turn": false, "router_steer": Value::Null }))
+        }
         _ => Err(RpcError::unknown_op(format!("router.forwarding.{sub_op}"))),
+    }
+}
+
+/// The physical policy line for project relays. Kept as a constant so tests,
+/// callers and documentation cannot drift apart.
+pub const RELAY_WAKE_POLICY: &str = "Project questions/reports are single-source durable writes plus light office.fact events. They never steer, inject into, or start a Global Router turn; the Global Router reads materialized state only when the owner speaks.";
+
+/// Build the deterministic writeback plan for one project relay. The returned
+/// plan contains the single durable destination and the lightweight
+/// `office.fact` event, and it carries no wake/steer instruction at all: there
+/// is no field a caller could set to resurrect the double-report loop.
+fn project_relay_writeback_plan(payload: &Value) -> Result<Value, RpcError> {
+    let kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::value("relay kind is required"))?;
+    let project_path = payload
+        .get("project_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| RpcError::value("project_path is required"))?;
+    let turn_id = payload
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| RpcError::value("turn_id is required"))?;
+    let coordinator_id = payload
+        .get("coordinator_conv_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match kind {
+        "question" => {
+            let decision_id = payload
+                .get("decision_id")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("dec:"))
+                .ok_or_else(|| {
+                    RpcError::value(
+                        "a project question must be routed through the decision gate and carry its dec: id",
+                    )
+                })?;
+            Ok(json!({
+                "persist": {
+                    "collection": "decisions",
+                    "id": decision_id,
+                    "single_source": true,
+                },
+                "office_facts": [{
+                    "fact": "decision",
+                    "key": format!("decision:{decision_id}"),
+                    "conversationId": coordinator_id,
+                    "projectPath": project_path,
+                    "decisionId": decision_id,
+                    "turnId": turn_id,
+                    "state": "pending_owner",
+                }],
+                "router_steer": Value::Null,
+                "wake_router_turn": false,
+                "wake_policy": RELAY_WAKE_POLICY,
+            }))
+        }
+        "report" => {
+            let key = format!("report:{coordinator_id}:{turn_id}");
+            Ok(json!({
+                "persist": {
+                    "collection": "coordinator_reports",
+                    "id": key,
+                    "single_source": true,
+                },
+                "office_facts": [{
+                    "fact": "report",
+                    "key": key,
+                    "conversationId": coordinator_id,
+                    "projectPath": project_path,
+                    "source": "coordinator_report",
+                    "turnId": turn_id,
+                }],
+                "router_steer": Value::Null,
+                "wake_router_turn": false,
+                "wake_policy": RELAY_WAKE_POLICY,
+            }))
+        }
+        other => Err(RpcError::value(format!(
+            "unknown relay kind '{other}'; expected question or report"
+        ))),
+    }
+}
+
+/// Hard guard for any caller that still asks to wake or steer the Global
+/// Router session because of a project relay. The answer is always "no":
+/// project relays are handled inside the project; the Global Router is woken
+/// only by a real owner message.
+fn guard_no_router_session_wake(payload: &Value) -> Result<(), RpcError> {
+    let wants_steer = payload
+        .get("inject_mode")
+        .and_then(Value::as_str)
+        .map(|mode| mode.eq_ignore_ascii_case("steer"))
+        .unwrap_or(false)
+        || payload
+            .get("steer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let wants_turn = payload
+        .get("start_turn")
+        .or_else(|| payload.get("wake_router_turn"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if wants_steer || wants_turn {
+        return Err(RpcError::permission(format!(
+            "Project relays cannot wake the Global Router session: {RELAY_WAKE_POLICY}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod forwarding_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn forwarded() -> Value {
+        json!({"conversationId": "router", "turnId": "turn-1"})
+    }
+
+    #[test]
+    fn verify_forwarded_authorization_accepts_only_the_owner_router() {
+        let ok = verify_forwarded_authorization(&json!({
+            "forwarded": forwarded(),
+            "router": {"availability": "available", "conversationId": "router"},
+            "turn_conversation_id": "project-router",
+            "source_origin": {"initiator": "human"},
+        }))
+        .expect("owner router accepts");
+        assert_eq!(ok["ok"], json!(true));
+
+        let err = verify_forwarded_authorization(&json!({
+            "forwarded": forwarded(),
+            "router": {"availability": "available", "conversationId": "another"},
+            "turn_conversation_id": "project-router",
+        }))
+        .expect_err("a foreign router refuses");
+        assert!(err.message.contains("does not come from the owner"));
+    }
+
+    #[test]
+    fn verify_forwarded_authorization_refuses_self_and_double_forwards() {
+        let err = verify_forwarded_authorization(&json!({
+            "forwarded": forwarded(),
+            "router": {"availability": "available", "conversationId": "router"},
+            "turn_conversation_id": "router",
+        }))
+        .expect_err("a router turn refuses");
+        assert!(err.message.contains("cannot be forwarded into itself"));
+
+        let err = verify_forwarded_authorization(&json!({
+            "forwarded": forwarded(),
+            "router": {"availability": "available", "conversationId": "router"},
+            "turn_conversation_id": "project-router",
+            "source_origin": {"forwardedFrom": forwarded()},
+        }))
+        .expect_err("a forwarded source refuses");
+        assert!(err.message.contains("cannot be forwarded again"));
+    }
+
+    #[test]
+    fn source_media_reads_the_steered_preview_or_the_turn_projection() {
+        let plain = source_media(&json!({
+            "projection": {
+                "images": [{"url": "/api/images/a.png"}, "not-an-object"],
+                "attachments": [{"attachmentId": "at-1"}, {"attachmentId": "  "}, "bad"],
+            },
+        }));
+        assert_eq!(plain["images"], json!([{"url": "/api/images/a.png"}]));
+        assert_eq!(plain["attachments"], json!([{"attachmentId": "at-1"}]));
+
+        let steered = source_media(&json!({
+            "projection": {
+                "images": [{"url": "/api/images/ignored.png"}],
+                "_userSteerInjects": [{
+                    "commandId": "steer-1", "blockId": "steer-block:steer-1",
+                    "previews": [
+                        {"images": [{"url": "/api/images/b.png"}],
+                         "attachments": [{"attachmentId": "at-2"}]},
+                        {"images": [{"url": "/api/images/c.png"}]},
+                    ],
+                }, {
+                    "commandId": "other", "blockId": "steer-block:other",
+                    "previews": [{"images": [{"url": "/api/images/other.png"}]}],
+                }],
+            },
+            "steer_id": "steer-1",
+            "steer_block_prefix": "steer-block:",
+        }));
+        assert_eq!(
+            steered["images"],
+            json!([{"url": "/api/images/b.png"}, {"url": "/api/images/c.png"}])
+        );
+        assert_eq!(steered["attachments"], json!([{"attachmentId": "at-2"}]));
+    }
+
+    #[test]
+    fn target_project_refuses_missing_home_and_watchdog_paths() {
+        let err = target_project(&json!({
+            "project": "/missing", "is_abs": true, "is_dir": false,
+            "is_router_home": false, "is_watchdog": false,
+        }))
+        .expect_err("missing directory refuses");
+        assert!(err
+            .message
+            .contains("existing absolute local project directory"));
+
+        let err = target_project(&json!({
+            "project": "/home", "is_abs": true, "is_dir": true,
+            "is_router_home": true, "is_watchdog": false,
+        }))
+        .expect_err("router home refuses");
+        assert!(err.message.contains("router home is not a project"));
+
+        let err = target_project(&json!({
+            "project": "/watchdog", "is_abs": true, "is_dir": true,
+            "is_router_home": false, "is_watchdog": true,
+        }))
+        .expect_err("watchdog refuses");
+        assert!(err.message.contains("Watchdog is not a project"));
+
+        let ok = target_project(&json!({
+            "project": "/project", "is_abs": true, "is_dir": true,
+            "is_router_home": false, "is_watchdog": false,
+        }))
+        .expect("a project accepts");
+        assert_eq!(ok["project"], json!("/project"));
+    }
+
+    #[test]
+    fn project_relays_write_single_source_and_never_wake_the_global_router() {
+        let question = dispatch_forwarding(
+            "writeback_plan",
+            &json!({
+                "kind": "question",
+                "project_path": "/workspace/p1",
+                "coordinator_conv_id": "conv-c1",
+                "turn_id": "turn-9",
+                "decision_id": "dec:0123456789abcdef0123456789abcdef",
+            }),
+        )
+        .expect("question writeback plan");
+        assert_eq!(question["persist"]["collection"], json!("decisions"));
+        assert_eq!(question["persist"]["single_source"], json!(true));
+        assert_eq!(question["wake_router_turn"], json!(false));
+        assert!(question["router_steer"].is_null());
+        assert_eq!(question["office_facts"][0]["fact"], json!("decision"));
+
+        let report = dispatch_forwarding(
+            "writeback_plan",
+            &json!({
+                "kind": "report",
+                "project_path": "/workspace/p1",
+                "coordinator_conv_id": "conv-c1",
+                "turn_id": "turn-9",
+            }),
+        )
+        .expect("report writeback plan");
+        assert_eq!(
+            report["persist"]["collection"],
+            json!("coordinator_reports")
+        );
+        assert_eq!(report["wake_router_turn"], json!(false));
+
+        // A question that bypassed the decision gate has no place in `decisions`.
+        let missing_dec = dispatch_forwarding(
+            "writeback_plan",
+            &json!({
+                "kind": "question",
+                "project_path": "/workspace/p1",
+                "turn_id": "turn-9",
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(missing_dec.error_type, "ValueError");
+        assert!(missing_dec
+            .message
+            .contains("routed through the decision gate and carry its dec: id"));
+
+        // Any caller that still asks for a steer/new router turn is refused.
+        let steer_err =
+            dispatch_forwarding("guard_no_router_wake", &json!({"inject_mode": "steer"}))
+                .unwrap_err();
+        assert_eq!(steer_err.error_type, "PermissionError");
+        assert!(steer_err
+            .message
+            .contains("Project relays cannot wake the Global Router session"));
+
+        let turn_err =
+            dispatch_forwarding("guard_no_router_wake", &json!({"start_turn": true})).unwrap_err();
+        assert_eq!(turn_err.error_type, "PermissionError");
+        assert!(turn_err
+            .message
+            .contains("Project relays cannot wake the Global Router session"));
+
+        let ok = dispatch_forwarding("guard_no_router_wake", &json!({}))
+            .expect("passive relay without wake flags allowed");
+        assert_eq!(
+            ok,
+            json!({"wake_router_turn": false, "router_steer": Value::Null})
+        );
+    }
+
+    #[test]
+    fn legacy_worker_broadcast_helper_is_retired() {
+        let error = crate::router::dispatch(
+            "misc.broadcast.lead_worker_reports",
+            &json!({"workers": [{"conversation_id": "c", "assignment_id": "a"}]}),
+        )
+        .expect_err("broadcast chunking is retired");
+        assert!(error.message.contains("retired"));
     }
 }

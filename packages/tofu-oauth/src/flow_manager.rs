@@ -535,12 +535,22 @@ pub fn validate_desktop_snapshot(value: Option<&Value>, account: &str, now: f64)
     })
 }
 
-/// Validate an Antigravity CLI release manifest JSON document (`subscription_cli_install._release`).
-pub fn validate_antigravity_manifest(raw_json: &str) -> Result<Value, OAuthError> {
+#[derive(serde::Serialize)]
+pub struct AntigravityRelease {
+    pub version: String,
+    pub url: String,
+    pub sha512: String,
+}
+
+/// Parse the official Antigravity CLI manifest before admitting its payload URL.
+pub fn parse_antigravity_release(raw_json: &str) -> Result<AntigravityRelease, OAuthError> {
     static VER_RE: OnceLock<Regex> = OnceLock::new();
     static SHA_RE: OnceLock<Regex> = OnceLock::new();
-    let ver_re = VER_RE.get_or_init(|| Regex::new(r"^[0-9A-Za-z.+_-]{1,64}$").unwrap());
-    let sha_re = SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{128}$").unwrap());
+    let ver_re = VER_RE.get_or_init(|| {
+        Regex::new(r"^[0-9A-Za-z.+_-]{1,64}$").expect("valid static regex: ver_re")
+    });
+    let sha_re = SHA_RE
+        .get_or_init(|| Regex::new(r"^[0-9a-fA-F]{128}$").expect("valid static regex: sha_re"));
 
     let parsed: Value = serde_json::from_str(raw_json)
         .map_err(|_| OAuthError::install_failure("manifest_invalid"))?;
@@ -562,18 +572,25 @@ pub fn validate_antigravity_manifest(raw_json: &str) -> Result<Value, OAuthError
     };
     if u.scheme() != "https"
         || u.host_str() != Some("storage.googleapis.com")
+        || !u.username().is_empty()
+        || u.password().is_some()
         || u.port().is_some()
+        || u.as_str() != url
         || !u.path().starts_with("/antigravity-public/antigravity-cli/")
         || u.query().is_some()
         || u.fragment().is_some()
     {
         return Err(OAuthError::install_failure("manifest_invalid"));
     }
-    Ok(json!({
-        "version": version,
-        "url": url,
-        "sha512": checksum.to_ascii_lowercase(),
-    }))
+    Ok(AntigravityRelease {
+        version: version.to_owned(),
+        url: url.to_owned(),
+        sha512: checksum.to_ascii_lowercase(),
+    })
+}
+
+pub fn validate_antigravity_manifest(raw_json: &str) -> Result<Value, OAuthError> {
+    Ok(json!(parse_antigravity_release(raw_json)?))
 }
 
 // ── Antigravity ACP pure frame / model helpers ────────────────────────────
@@ -746,14 +763,211 @@ mod tests {
     use super::*;
 
     #[test]
+    fn antigravity_release_uses_the_official_https_bucket_and_manifest_digest() {
+        let path = "/antigravity-public/antigravity-cli/1.2.3/linux-x64/cli_linux_x64.tar.gz";
+        let manifest =
+            |url: String| json!({"version":"1.2.3","url":url,"sha512":"A".repeat(128)}).to_string();
+        let official = format!("https://storage.googleapis.com{path}");
+        let parsed = parse_antigravity_release(&manifest(official.clone())).unwrap();
+        assert_eq!(parsed.url, official);
+        assert_eq!(parsed.sha512, "a".repeat(128));
+        for url in [
+            format!("http://storage.googleapis.com{path}"),
+            "https://storage.googleapis.com/other-public/cli.tar.gz".to_string(),
+            format!("https://user@storage.googleapis.com{path}"),
+            format!("https://storage.googleapis.com:443{path}"),
+            format!("{official}?redirect=1"),
+        ] {
+            let err = match parse_antigravity_release(&manifest(url)) {
+                Err(e) => e,
+                Ok(_) => panic!("expected manifest_invalid error"),
+            };
+            assert_eq!(err.error_type(), "InstallFailure");
+            assert_eq!(err.message(), "manifest_invalid");
+        }
+    }
+
+    #[test]
     fn relay_html_handles_success_error_and_csrf_mismatch() {
         let ok = render_relay_html("codex", "/auth/callback?code=c1&state=s1", "s1");
         assert_eq!(ok["outcome"], "ok");
         assert!(ok["html"].as_str().unwrap().contains(r#"var code = "c1";"#));
 
+        let oauth_err = render_relay_html(
+            "codex",
+            "/auth/callback?error=access_denied&error_description=user%20cancelled",
+            "s1",
+        );
+        assert_eq!(oauth_err["outcome"], "oauth_error");
+        assert_eq!(oauth_err["error"], "access_denied");
+        assert_eq!(oauth_err["error_description"], "user cancelled");
+
         let bad = render_relay_html("codex", "/auth/callback?code=c1&state=wrong", "s1");
         assert_eq!(bad["outcome"], "state_mismatch");
         assert!(bad["html"].as_str().unwrap().contains("CSRF protection"));
+    }
+
+    #[test]
+    fn callback_exchange_enforces_owner_csrf_state_manual_fallback_and_flow_expiry() {
+        let active_flow = json!({
+            "flow_id": "flow-1",
+            "owner_user_id": 7,
+            "state": "state-secret-123",
+            "redirect_uri": "http://localhost:1455/auth/callback",
+            "pkce": {"code_verifier": "verifier-xyz"},
+            "status": "waiting_callback",
+            "started_at": 1000.0
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        // Empty code refused before flow lookup.
+        let no_code =
+            validate_callback_exchange(Some(&active_flow), "", "state-secret-123", 7, false);
+        assert_eq!(no_code["ok"], false);
+        assert_eq!(no_code["error"], "No authorization code provided");
+
+        // Wrong owner refused without leaking active flow.
+        let wrong_owner = validate_callback_exchange(
+            Some(&active_flow),
+            "auth-code",
+            "state-secret-123",
+            99,
+            false,
+        );
+        assert_eq!(wrong_owner["ok"], false);
+        assert!(wrong_owner["error"]
+            .as_str()
+            .unwrap()
+            .contains("No active OAuth flow"));
+
+        // CSRF state mismatch marks error with state_mismatch code.
+        let csrf =
+            validate_callback_exchange(Some(&active_flow), "auth-code", "tampered", 7, false);
+        assert_eq!(csrf["ok"], false);
+        assert_eq!(csrf["mark_error"], true);
+        assert_eq!(csrf["mark_code"], "state_mismatch");
+
+        // Missing state refused on automatic callback, accepted on manual paste using flow state.
+        let auto_missing =
+            validate_callback_exchange(Some(&active_flow), "auth-code", "", 7, false);
+        assert_eq!(auto_missing["ok"], false);
+        assert!(auto_missing["error"]
+            .as_str()
+            .unwrap()
+            .contains("OAuth state missing"));
+
+        let manual_ok = validate_callback_exchange(Some(&active_flow), "auth-code", "", 7, true);
+        assert_eq!(manual_ok["ok"], true);
+        assert_eq!(manual_ok["state"], "state-secret-123");
+        assert_eq!(manual_ok["pkce_verifier"], "verifier-xyz");
+
+        // Flow expiry: default timeout from started_at vs explicit expires_at vs terminal status.
+        assert!(!is_flow_expired(Some(&active_flow), 1299.0, 300.0));
+        assert!(!is_flow_expired(Some(&active_flow), 1300.0, 300.0));
+        assert!(is_flow_expired(Some(&active_flow), 1300.5, 300.0));
+        let mut completed = active_flow;
+        completed.insert("status".into(), json!("completed"));
+        assert!(!is_flow_expired(Some(&completed), 99999.0, 300.0));
+
+        // Exchange HTTP status classification.
+        assert_eq!(exchange_error_kind(429), "ratelimit");
+        assert_eq!(exchange_error_kind(401), "permission");
+        assert_eq!(exchange_error_kind(403), "permission");
+        assert_eq!(exchange_error_kind(400), "bad_request");
+        assert_eq!(exchange_error_kind(0), "network");
+        assert_eq!(exchange_error_kind(502), "upstream_error");
+    }
+
+    #[test]
+    fn oauth_status_projection_and_desktop_snapshot_validation_enforce_auth_boundaries() {
+        let empty_prov = Map::new();
+        // Expired access token WITH refresh token stays authenticated with auth_issue=access_expired.
+        let expired_with_rt = json!({
+            "access_token": "tok",
+            "refresh_token": "rt",
+            "expire": 500.0,
+            "email": "user@example.com"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let st1 = project_oauth_status("codex", None, Some(&expired_with_rt), &empty_prov, 1000.0);
+        assert_eq!(st1["authenticated"], true);
+        assert_eq!(st1["access_token_expired"], true);
+        assert_eq!(st1["auth_issue"], "access_expired");
+
+        // Invalidated refresh token marks authenticated=false regardless of access_token.
+        let mut invalidated = expired_with_rt;
+        invalidated.insert("refresh_invalidated_at".into(), json!(900.0));
+        let st2 = project_oauth_status("codex", None, Some(&invalidated), &empty_prov, 1000.0);
+        assert_eq!(st2["authenticated"], false);
+        assert_eq!(st2["refresh_invalidated"], true);
+        assert_eq!(st2["auth_issue"], "refresh_invalidated");
+
+        // Desktop snapshot validation: valid, expired, control-char token, and account switch.
+        let valid_snap = validate_desktop_snapshot(
+            Some(&json!({"access_token": "tok_ok", "account_id": "acct-1", "expire": 2000.0})),
+            "acct-1",
+            1000.0,
+        );
+        assert_eq!(valid_snap["shared_login_issue"], "");
+        assert_eq!(valid_snap["credential_source"], "desktop_codex");
+
+        assert_eq!(
+            validate_desktop_snapshot(
+                Some(&json!({"access_token": "tok_ok", "account_id": "acct-2", "expire": 2000.0})),
+                "acct-1",
+                1000.0,
+            )["shared_login_issue"],
+            "account_changed"
+        );
+        assert_eq!(
+            validate_desktop_snapshot(
+                Some(
+                    &json!({"access_token": "bad\ntok", "account_id": "acct-1", "expire": 2000.0})
+                ),
+                "acct-1",
+                1000.0,
+            )["shared_login_issue"],
+            "desktop_login_unavailable"
+        );
+        assert_eq!(
+            validate_desktop_snapshot(
+                Some(&json!({"access_token": "tok_ok", "account_id": "acct-1", "expire": 999.0})),
+                "acct-1",
+                1000.0,
+            )["shared_login_issue"],
+            "desktop_login_unavailable"
+        );
+
+        // Antigravity ACP helpers: session text delta & permission reject_once fallback.
+        let delta = antigravity_text_delta(
+            &json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}}
+                }
+            }),
+            Some("s-1"),
+        );
+        assert_eq!(delta, "hello");
+        assert_eq!(
+            antigravity_text_delta(&json!({"method": "other"}), Some("s-1")),
+            ""
+        );
+        assert_eq!(
+            antigravity_permission_outcome(&json!({
+                "params": {"options": [{"kind": "reject_once", "optionId": "opt-deny"}]}
+            })),
+            json!({"outcome": "selected", "optionId": "opt-deny"})
+        );
+        assert_eq!(
+            antigravity_permission_outcome(&json!({"params": {"options": []}})),
+            json!({"outcome": "cancelled"})
+        );
     }
 
     #[test]

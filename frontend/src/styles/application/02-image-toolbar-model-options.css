@@ -1,10 +1,128 @@
-/* Image composer options the selected Model does not document as supported.
- * The options stay visible (the bar keeps its geometry) but cannot be
- * chosen; features/image/composer-constraints.ts decides which. */
+/* Subscription-grouped multimodal model selector options & quota tags */
+.ig-model-section {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-2-5) var(--space-1);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-tertiary);
+  letter-spacing: 0.03em;
+  user-select: none;
+}
+
+.ig-model-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-2-5);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  transition: background var(--motion-fast);
+}
+
+.ig-model-option:hover {
+  background: var(--bg-hover);
+}
+
+.ig-model-option.active {
+  background: var(--accent-subtle);
+}
+
+.ig-model-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  flex: 1;
+  min-width: 0;
+}
+
+.ig-model-name {
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ms-model-subline {
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ig-model-check {
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-bold);
+  color: var(--accent);
+  width: 16px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.ms-quota-tag {
+  padding: var(--space-0-5) var(--space-1-5);
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+.ms-quota-tag.is-ok {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border: 1px solid var(--success-border);
+}
+
+.ms-quota-tag.is-warn {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border: 1px solid var(--warning-border);
+}
+
+.ms-quota-tag.is-err {
+  background: var(--error-bg);
+  color: var(--error-text);
+  border: 1px solid var(--error-border);
+}
+
+.ms-quota-tag.is-neutral {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+.ms-dropdown-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+
+.ms-dropdown-empty p {
+  margin: var(--space-0);
+}
+
 .ig-pill:disabled {
-  opacity: .38;
+  opacity: 0.38;
   cursor: not-allowed;
 }
+
 .ig-pill:disabled:hover {
   background: transparent;
   color: var(--text-secondary);

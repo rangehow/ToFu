@@ -1,13 +1,15 @@
-//! `operation_domains/workflows.py`: orchestration definitions, runs and
-//! events, GoalRuns and swarm sessions (`operations_pkg/_runs.py`,
-//! `operations_pkg/_orchestration_definitions.py`).
+//! `operation_domains/workflows`: orchestration definitions, runs and
+//! events, GoalRuns and swarm sessions (`operations_pkg/_runs`,
+//! `operations_pkg/_orchestration_definitions`).
 
 mod definitions;
 mod goal;
 pub(crate) mod runs;
 mod swarm;
 mod swarm_admission;
+mod swarm_native;
 pub(crate) mod swarm_teardown;
+pub(crate) mod text_role;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,7 +42,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "goal.run.transition", OperationSpec::command(true, goal::transition));
     add(registry, "goal.run.get", OperationSpec::query(goal::get));
     add(registry, "goal.run.latest", OperationSpec::query(goal::latest));
-    add(registry, "swarm.session.save", OperationSpec::command(true, swarm::session_save));
+    add(registry, "swarm.session.save", OperationSpec::command(true, swarm::public_session_save));
     add(registry, "swarm.session.terminate", OperationSpec::command(true, swarm::session_terminate));
     add(
         registry,
@@ -50,9 +52,9 @@ pub fn register(registry: &mut Registry) {
     add(registry, "swarm.session.delete", OperationSpec::command(true, swarm::session_delete));
     add(registry, "swarm.session.delete_exact", OperationSpec::command(true, swarm_teardown::delete_exact));
     add(registry, "swarm.session.lifecycle.get", OperationSpec::query(swarm_teardown::read_lifecycle));
-    add(registry, "swarm.agent.save", OperationSpec::command(true, swarm::agent_save));
-    add(registry, "swarm.agent.append", OperationSpec::command(true, swarm::agent_append));
-    add(registry, "swarm.agent.checkpoint.mark", OperationSpec::command(true, swarm::agent_checkpoint_mark));
+    add(registry, "swarm.agent.save", OperationSpec::command(true, swarm::public_agent_save));
+    add(registry, "swarm.agent.append", OperationSpec::command(true, swarm::public_agent_append));
+    add(registry, "swarm.agent.checkpoint.mark", OperationSpec::command(true, swarm::public_agent_checkpoint_mark));
     add(registry, "swarm.agents.mark_delivered", OperationSpec::command(true, swarm::agents_mark_delivered));
     add(registry, "swarm.agents.acknowledge_results", OperationSpec::command(true, swarm::agents_acknowledge_results));
     add(registry, "swarm.session.get", OperationSpec::query(swarm::session_get));
@@ -61,7 +63,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "swarm.resumable.list", OperationSpec::query(swarm::resumable_list));
 }
 
-/// `lib/orchestration/run_status.py::VALID_RUN_STATUSES`.
+/// `packages/tofu-orchestration/src`.
 const RUN_STATUSES: [&str; 6] = ["pending", "running", "paused", "done", "error", "aborted"];
 /// `TERMINAL_RUN_STATUSES`; Python binds them in frozenset order, which only
 /// feeds `NOT IN (...)`.

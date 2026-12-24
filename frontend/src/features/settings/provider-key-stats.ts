@@ -4,6 +4,8 @@
  * writes to the same server namespace/credential. Closing drops view state,
  * not accepted writes; no DOM or durable credential state is retained.
  */
+import { isRecord as record } from '../../core/value-guards';
+
 type Row = Record<string, unknown>;
 interface Snapshot extends Row {
   providers: Record<string, Record<string, Row>>;
@@ -24,10 +26,6 @@ interface Period {
   pending: Promise<Snapshot | null> | null;
   status: 'idle' | 'loading' | 'ready' | 'failed';
   acknowledgedDuringRead: Map<string, AcknowledgedRow>;
-}
-
-function record(value: unknown): value is Row {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function snapshot(value: unknown): Snapshot | null {

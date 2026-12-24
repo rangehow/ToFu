@@ -13,9 +13,9 @@
  *   - frontend/src test harnesses (.test.* / .cjs — they are type-checked and
  *     assert on shipped literals)
  *   - HTML templates / fragments (data-i18n* attributes, incl. -aria-label)
- *   - Python lib/ + routes/ sources (exact catalog literals — the server emits
+ *   - Rust packages and contracts (exact catalog literals — the server emits
  *     detailKey/summaryKey/reasonKey payloads the HUD localizes client-side)
- *   - tests/ (pytest/vitest assert on shipped key literals)
+ *   - tests/ (Node tests assert on shipped key literals)
  *
  * Dynamic key families like t('swarm.phase.' + phase) and
  * t(`err.k.${kind}.title`) never yield static keys; concatenation prefixes are
@@ -34,19 +34,21 @@ import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readI18nCatalog } from './gen_i18n_contract.mjs';
+import { frontendI18nHtmlFiles, i18nDataAttributes as dataAttributePattern } from './i18n_html_templates.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const execFileAsync = promisify(execFile);
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const frontendRoot = path.join(repositoryRoot, 'frontend/src');
-const dataAttributePattern = /data-i18n(?:-html|-placeholder|-title|-aria-label)?\s*=\s*["']([^"']+)["']/g;
 const sourceExtensions = new Set(['.ts', '.js', '.tsx', '.cjs', '.mjs']);
 
 // Concatenated prefix families with a verified call site; keys under these
 // prefixes are reachable only at runtime, so static scanning cannot see them.
 // Keep each entry paired with the call site that justifies it.
 const DYNAMIC_PREFIXES = [
+  // features/settings/local-deploy.ts — purpose chips derive their labels.
+  'settings.localRecPurpose',
   // features/settings/tools-inventory.ts — localized(prefix, registry ID)
   'toolsInv.tool.',
   'toolsInv.family.',
@@ -83,17 +85,76 @@ const DYNAMIC_PREFIXES = [
   'orch.ev.status.', 'orch.ev.outcome.',
 ];
 
-async function* walkScriptFiles(directory) {
-  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+// Historical Turn events retain their original localization keys on replay.
+const HISTORICAL_EVENT_KEYS = new Set([
+  'activity.compaction.failed',
+  'activity.compaction.resumeReason.earlierRestored',
+  'activity.compaction.resumeReason.historyChanged',
+  'activity.compaction.resumeReason.ineligible',
+  'activity.compaction.resumeReason.mediaUnavailable',
+  'activity.compaction.resumeReason.progressChanged',
+  'activity.compaction.resumeReason.settingsChanged',
+  'activity.compaction.resumeReason.unavailable',
+  'activity.compaction.running',
+  'activity.compaction.succeeded',
+  'activity.model.aborted',
+  'activity.model.abortedWaiting',
+  'activity.model.requestAborted',
+  'activity.tool.aborted',
+  'activity.tool.schemaRejected',
+  'autopilot.composing',
+  'stream.phase.commentaryContinuationNudge',
+  'stream.phase.compactingWindow',
+  'stream.phase.connectingTask',
+  'stream.phase.dispatchQueued',
+  'stream.phase.emptyStreamRetry',
+  'stream.phase.executorQueuedWithMetrics',
+  'stream.phase.gatewayOutageFinal',
+  'stream.phase.intentStallNudge',
+  'stream.phase.partialStreamRetry',
+  'stream.phase.planning',
+  'stream.phase.reactiveCompact',
+  'stream.phase.resumingTask',
+  'stream.phase.retryGateway',
+  'stream.phase.semanticProgressTimeoutRetry',
+  'stream.phase.sendingRequest',
+  'stream.phase.startupConfig',
+  'stream.phase.startupContext',
+  'stream.phase.startupTools',
+  'stream.phase.streamInterruptedRetryDirect',
+  'stream.phase.vuAssembleContext',
+  'stream.phase.vuContextReady',
+  'stream.phase.vuInjectContext',
+  'stream.phase.vuVerifyAssistant',
+  'stream.phase.workspacePreparing',
+  'stream.retryReason.endpointUnreachable',
+  'stream.retryReason.requestTimedOut',
+  'stream.retryReason.upstreamError',
+  'stream.retryReason.waitingBackoff',
+  'stream.retryReason.waitingSharedProject',
+  'translationWait.turn',
+]);
+
+async function walkScriptFiles(directory) {
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  const files = [];
+  const subdirs = [];
+  for (const entry of entries) {
     const absolute = path.join(directory, entry.name);
     if (entry.isDirectory()) {
-      yield* walkScriptFiles(absolute);
+      subdirs.push(walkScriptFiles(absolute));
       continue;
     }
     if (!entry.isFile() || !sourceExtensions.has(path.extname(entry.name))) continue;
     if (entry.name === 'app-runtime.js' || entry.name.includes('.generated.')) continue;
-    yield absolute;
+    files.push(absolute);
   }
+  if (subdirs.length) {
+    for (const nested of await Promise.all(subdirs)) {
+      files.push(...nested);
+    }
+  }
+  return files;
 }
 
 // A catalog key is referenced when any string literal in a scanned source
@@ -121,40 +182,23 @@ function collectScriptKeys(filePath, source, referenced, catalogSet, dynamicPref
   for (const match of source.matchAll(dataAttributePattern)) referenced.add(match[1]);
 }
 
-async function optionalHtmlFiles() {
-  const files = [path.join(repositoryRoot, 'index.html'), path.join(repositoryRoot, 'static/admin.html')];
-  const htmlDirectories = [
-    path.join(repositoryRoot, 'static/settings_panels'),
-    path.join(repositoryRoot, 'frontend/src/application-shell/fragments'),
-  ];
-  for (const directory of htmlDirectories) {
-    try {
-      for (const name of await fs.readdir(directory)) {
-        if (name.endsWith('.html')) files.push(path.join(directory, name));
-      }
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
-  }
-  return files.sort();
-}
-
-// Server-side + test scan: Python emitters ship dotted key literals the HUD
-// localizes, and pytest/vitest harnesses assert on shipped literals. A raw
+// Server-side + test scan: Rust emitters and contracts ship dotted key literals
+// the HUD localizes, and browser tests assert on shipped literals. A raw
 // exact-catalog-literal scan over tracked files is sufficient — i18n keys are
 // distinctive dotted names, so a quoted literal match is unambiguous.
 async function collectTextKeys(referenced, catalogSet) {
   let stdout;
   try {
     ({ stdout } = await execFileAsync(
-      'git', ['ls-files', 'lib', 'routes', 'tests'],
+      'git', ['ls-files', 'packages', 'contracts', 'tests'],
       { cwd: repositoryRoot, maxBuffer: 64 * 1024 * 1024 },
     ));
   } catch {
     return; // not a git checkout (or git unavailable): skip the text scan
   }
   const files = stdout.split('\n').filter(
-    (name) => /\.(py|json|js|cjs|mjs|ts|html)$/.test(name),
+    (name) => /\.(rs|json|ya?ml|js|cjs|mjs|ts|html)$/.test(name)
+      && !name.startsWith('packages/vendor/'),
   );
   await Promise.all(files.map(async (relative) => {
     let source;
@@ -172,20 +216,26 @@ async function collectTextKeys(referenced, catalogSet) {
 async function referencedKeys(catalogSet) {
   const referenced = new Set();
   const dynamicPrefixes = new Set();
-  for await (const filePath of walkScriptFiles(frontendRoot)) {
-    collectScriptKeys(
-      filePath, await fs.readFile(filePath, 'utf8'), referenced, catalogSet, dynamicPrefixes,
-    );
-  }
-  for (const filePath of await optionalHtmlFiles()) {
-    try {
+  const [scriptPaths, htmlPaths] = await Promise.all([
+    walkScriptFiles(frontendRoot),
+    frontendI18nHtmlFiles(repositoryRoot),
+  ]);
+  await Promise.all([
+    Promise.all(scriptPaths.map(async (filePath) => {
       const source = await fs.readFile(filePath, 'utf8');
-      for (const match of source.matchAll(dataAttributePattern)) referenced.add(match[1]);
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
-  }
-  await collectTextKeys(referenced, catalogSet);
+      if (!source.includes('.') && !source.includes('data-i18n')) return;
+      collectScriptKeys(filePath, source, referenced, catalogSet, dynamicPrefixes);
+    })),
+    Promise.all(htmlPaths.map(async (filePath) => {
+      try {
+        const source = await fs.readFile(filePath, 'utf8');
+        for (const match of source.matchAll(dataAttributePattern)) referenced.add(match[1]);
+      } catch (error) {
+        if (!error || error.code !== 'ENOENT') throw error;
+      }
+    })),
+    collectTextKeys(referenced, catalogSet),
+  ]);
   for (const key of catalogSet) {
     for (const prefix of dynamicPrefixes) {
       if (key.startsWith(prefix)) { referenced.add(key); break; }
@@ -202,7 +252,8 @@ export async function findDeadKeys() {
     (prefix) => catalog.keys.some((key) => key.startsWith(prefix)),
   );
   const dead = catalog.keys.filter(
-    (key) => !referenced.has(key) && !livePrefixes.some((prefix) => key.startsWith(prefix)),
+    (key) => !referenced.has(key) && !HISTORICAL_EVENT_KEYS.has(key)
+      && !livePrefixes.some((prefix) => key.startsWith(prefix)),
   );
   return { catalog, referenced, livePrefixes, dead };
 }
@@ -220,7 +271,7 @@ async function main() {
   process.stdout.write(
     `i18n dead-key scan: ${catalog.keys.length} declared keys, `
     + `${livePrefixes.length} dynamic prefix families allowlisted, `
-    + `${dead.length} dead key(s) not referenced in frontend/src, scanned HTML, Python emitters, or tests.\n`
+    + `${dead.length} dead key(s) not referenced in frontend/src, scanned HTML, Rust packages, contracts, or tests.\n`
     + (sample.length ? `sample:\n${sample.map((key) => `  ${key}`).join('\n')}\n` : '')
     + (dead.length > sample.length ? `  … ${dead.length - sample.length} more\n` : '')
     + (fail ? '' : 'WARNING only: this gate does not fail builds yet (use --fail to enforce).\n'),

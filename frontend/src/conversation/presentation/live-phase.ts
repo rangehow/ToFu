@@ -115,35 +115,95 @@ export function presentConversationRateLimit(
 }
 
 import type { TransientTurnPresentation } from '../domain/transient-turn';
+import {
+  humanizeCoordinatorToolName,
+  humanizeCoordinatorToolsList,
+} from './lead-signal-classification';
 
 export type LivePhaseText = (
   key: string, fallback: string, args?: Readonly<Record<string, string | number>>,
 ) => string;
 
+function formatSupplyWaitCountdown(
+  wakeAtMs?: number,
+  waitMs?: number,
+  nowMs = Date.now(),
+): string | null {
+  let remSec = 0;
+  if (typeof wakeAtMs === 'number' && Number.isFinite(wakeAtMs) && wakeAtMs > 0) {
+    remSec = Math.max(0, Math.ceil((wakeAtMs - nowMs) / 1000));
+  } else if (typeof waitMs === 'number' && Number.isFinite(waitMs) && waitMs > 0) {
+    remSec = Math.max(1, Math.ceil(waitMs / 1000));
+  }
+  if (remSec <= 0) return null;
+  if (remSec >= 3600) {
+    const hours = Math.floor(remSec / 3600);
+    const mins = Math.floor((remSec % 3600) / 60);
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  if (remSec >= 60) {
+    const mins = Math.floor(remSec / 60);
+    const secs = remSec % 60;
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  return `${remSec}s`;
+}
+
 /** One label policy for normal attempts, virtual users and Goal root summaries.
  * Caller owns DOM and Goal role context; storage warnings always stay local. */
-export function presentLivePhaseLabel(value: TransientTurnPresentation, text: LivePhaseText): string {
+export function presentLivePhaseLabel(
+  value: TransientTurnPresentation,
+  text: LivePhaseText,
+  nowMs = Date.now(),
+): string {
   const phase = value.phase || 'working';
   if (phase === 'storage_wedged') {
     return text('stream.phase.storageWedged',
       'Execution records could not be saved. Status updates are paused while the server retries.');
   }
   const phaseFallback = phase === 'executor_preparing'
-    ? "Task accepted; binding it to this server's task scheduler…"
+    ? 'Message received, getting ready…'
     : phase === 'executor_queued'
-      ? "Waiting in this server's AI task queue; syncing queue position and available slots (not model/API quota)…"
-      : phase === 'worker_starting' ? 'Server execution slot acquired; starting the task…' : '';
+      ? 'Queued for processing…'
+      : phase === 'worker_starting' ? 'Preparing context…' : '';
+  const localizedDetailArgs = (() => {
+    const rawArgs = value.detailArgs;
+    if (!rawArgs) return rawArgs;
+    if (value.detailKey === 'stream.phase.runningTools' && typeof rawArgs.tools === 'string') {
+      const friendly = humanizeCoordinatorToolsList(rawArgs.tools, text);
+      if (friendly !== rawArgs.tools) return { ...rawArgs, tools: friendly };
+    }
+    if ((value.detailKey === 'stream.phase.preparingToolCall'
+        || value.detailKey === 'stream.phase.runningToolIntent')
+        && typeof rawArgs.tool === 'string') {
+      const friendly = humanizeCoordinatorToolName(rawArgs.tool, text);
+      if (friendly) return { ...rawArgs, tool: friendly };
+    }
+    return rawArgs;
+  })();
   const localizedDetail = value.detailKey
-    ? text(value.detailKey, value.detail || value.label || phaseFallback, value.detailArgs) : '';
+    ? text(value.detailKey, value.detail || value.label || phaseFallback, localizedDetailArgs) : '';
   let label = localizedDetail || value.detail || value.label;
-  if (phase === 'warming') label = text('autopilot.warming', 'Autopilot is starting…');
+  if (phase === 'warming') label = text('autopilot.warming', 'Autonomous mode is starting…');
   else if (phase === 'thinking_active') label = text('stream.thinking.active', 'Thinking…');
   else if (phase === 'llm_thinking' && !label) label = text('stream.phase.generatingResponse', 'Generating response…');
-  else if (phase === 'tool_exec' && value.tools?.length && !localizedDetail) label = value.detail || value.tools.join(', ');
+  else if (phase === 'tool_exec' && value.tools?.length && !localizedDetail) {
+    label = value.detail || value.tools.map((tool) => humanizeCoordinatorToolName(tool, text) ?? tool).join(', ');
+  }
   else if (phase === 'retrying' && !localizedDetail && !value.detail) label = text('stream.phase.retrying', 'Retrying…');
-  else if (phase === 'waiting' && !localizedDetail && !value.detail) label = text('stream.phase.waitingWorkerStatus', 'Waiting for an execution status update…');
+  else if (phase === 'waiting' && !localizedDetail && !value.detail) label = text('stream.phase.waitingWorkerStatus', 'Working on your request…');
   else if (phase === 'responding' && !value.detail) label = text('stream.phase.generatingResponse', 'Generating response…');
-  if (!label && phase === 'waiting_model') label = text('stream.phase.waitingModel', 'Sent to the model, waiting for it to start replying…');
+  if (phase === 'retrying' && typeof value.wakeAtMs === 'number' && value.wakeAtMs > 0) {
+    const countdown = formatSupplyWaitCountdown(value.wakeAtMs, value.waitMs, nowMs);
+    if (countdown && label && !label.includes(`(${countdown})`)) {
+      label = `${label} (${countdown})`;
+    }
+  }
+  if (!label && phase === 'waiting_model') {
+    label = value.model
+      ? text('stream.phase.waitingForModel', 'Waiting for {model} to start replying…', { model: value.model })
+      : text('stream.phase.waitingModel', 'Waiting for the model to start replying…');
+  }
   const route = value.modelRoute;
   if (route?.selectedModel && route.resolvedModel && route.selectedModel !== route.resolvedModel
       && value.detailKey !== 'stream.phase.modelRouted') {
@@ -153,6 +213,77 @@ export function presentLivePhaseLabel(value: TransientTurnPresentation, text: Li
     label = label ? `${routeLabel} · ${label}` : routeLabel;
   }
   return label;
+}
+
+export interface CompactLiveActivity {
+  label: string;
+  title: string;
+}
+
+function clipCompact(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+/** Compact sidebar-friendly live activity summary from backend-authored livePhase,
+ * so Leads and Workers show what tool/phase/model they are actually running
+ * instead of an opaque static "Answering" badge. */
+export function presentCompactLiveActivity(
+  phase: unknown,
+  nowMs = Date.now(),
+): CompactLiveActivity | null {
+  if (!phase || typeof phase !== 'object' || Array.isArray(phase)) return null;
+  const value = phase as UnknownRecord;
+  const phaseName = typeof value.phase === 'string' ? value.phase.trim() : '';
+  const tools = Array.isArray(value.tools)
+    ? value.tools.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(s => s.trim())
+    : [];
+  const detail = typeof value.detail === 'string' ? value.detail.trim() : '';
+  const rawLabel = typeof value.label === 'string' ? value.label.trim() : '';
+  const model = typeof value.model === 'string' ? value.model.trim() : '';
+  const attempt = Number(value.attempt || 0);
+  const wakeAtMs = typeof value.wakeAtMs === 'number' ? value.wakeAtMs : undefined;
+  const waitMs = typeof value.waitMs === 'number' ? value.waitMs : undefined;
+  const waitCountdown = phaseName === 'retrying'
+    ? formatSupplyWaitCountdown(wakeAtMs, waitMs, nowMs)
+    : null;
+
+  let label = '';
+  if (tools.length > 0) {
+    label = tools.length > 1
+      ? `${clipCompact(tools[0], 18)} +${tools.length - 1}`
+      : clipCompact(tools[0], 24);
+  } else if (phaseName === 'storage_wedged') {
+    label = 'Storage retry';
+  } else if (phaseName === 'retrying') {
+    if (Number.isFinite(attempt) && attempt > 0) {
+      label = `Retry #${attempt}`;
+    } else if (waitCountdown) {
+      label = model ? `Wait ${waitCountdown} · ${clipCompact(model, 12)}` : `Wait ${waitCountdown}`;
+    } else {
+      label = clipCompact(detail || rawLabel || 'Retrying', 24);
+    }
+  } else if (phaseName === 'waiting_model') {
+    label = model ? clipCompact(model, 22) : clipCompact(detail || rawLabel, 24);
+  } else if (phaseName === 'thinking_active' || phaseName === 'llm_thinking') {
+    label = model ? `Thinking · ${clipCompact(model, 14)}` : 'Thinking';
+  } else if (detail || rawLabel) {
+    label = clipCompact(detail || rawLabel, 24);
+  }
+  if (!label) return null;
+
+  const titleParts: string[] = [];
+  if (tools.length > 0) titleParts.push(tools.join(', '));
+  if (detail && detail !== tools.join(', ')) titleParts.push(detail);
+  else if (!tools.length && rawLabel) titleParts.push(rawLabel);
+  if (model) titleParts.push(model);
+  if (waitCountdown) titleParts.push(waitCountdown);
+  if (phaseName === 'retrying' && Number.isFinite(attempt) && attempt > 0) {
+    titleParts.push(`#${attempt}`);
+  }
+  const title = titleParts.join(' · ') || label;
+  return { label, title };
 }
 
 /** Choose a joined Goal worker phase only for a waiting root, not warnings. */

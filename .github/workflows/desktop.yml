@@ -1,0 +1,489 @@
+name: desktop
+
+# Build LTO-optimized native desktop bundles for Linux (x86_64 + aarch64),
+# macOS (arm64 + x86_64, with optional Developer ID signing & notarization),
+# and Windows (x86_64). Uses the same lean multicall payload staged by
+# `scripts/stage_native_bundle.sh`.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop.yml'
+      - 'scripts/build_desktop_bundle.sh'
+      - 'scripts/stage_native_bundle.sh'
+      - 'scripts/verify_macos_dmg.sh'
+      - 'scripts/frontend_bundle_digest.mjs'
+      - 'scripts/linux_desktop_arch.mjs'
+      - 'packages/tofu-cli/**'
+      - 'packages/tofu-node/**'
+      - 'packages/tofu-manager/**'
+      - 'packages/tofu-resource-fabric/**'
+      - 'desktop/**'
+      - 'static/icons/**'
+      - 'contracts/desktop_*'
+      - 'VERSION'
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "22.12.0"
+
+jobs:
+  desktop:
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            asset_os: linux
+            asset_arch: x86_64
+            rust_target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            asset_os: linux
+            asset_arch: aarch64
+            rust_target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            asset_os: darwin
+            asset_arch: arm64
+            rust_target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            asset_os: darwin
+            asset_arch: x86_64
+            rust_target: x86_64-apple-darwin
+          - runner: windows-latest
+            asset_os: windows
+            asset_arch: x86_64
+            rust_target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${{ matrix.rust_target }}"
+          rustc --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Build LTO multicall binaries and desktop bundle
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_NOTARY_APPLE_ID: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_APPLE_ID || '' }}
+          APPLE_NOTARY_TEAM_ID: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_TEAM_ID || '' }}
+          APPLE_NOTARY_APP_PASSWORD: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_APP_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+            echo "tag ${GITHUB_REF_NAME} does not match VERSION ${version}" >&2
+            exit 1
+          fi
+          cargo build --locked --profile dist --target "${{ matrix.rust_target }}" \
+            -p tofu-cli --bin tofu \
+            -p tofu-manager --bin tofu-manager \
+            -p tofu-db --bin tofu-db \
+            -p tofu-sql-authority --bin tofu-sql-authority \
+            -p tofu-server --bin tofu-server \
+            -p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
+            -p tofu-node --bin tofu-node \
+            -p tofu-resource-fabric --bin tofu-fabric
+          npm ci
+          npm run build:frontend
+          node scripts/frontend_bundle_digest.mjs --project . --quiet
+          bash scripts/build_desktop_bundle.sh --skip-build --bin-dir "target/${{ matrix.rust_target }}/dist"
+
+      - name: Collect artifacts
+        id: collect
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${{ matrix.asset_os }}" == "linux" ]]; then
+            asset="Tofu-${version}-linux-${{ matrix.asset_arch }}.tar.gz"
+          elif [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+            asset="Tofu-${version}-windows-${{ matrix.asset_arch }}.exe"
+          else
+            asset="Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg"
+          fi
+          [[ -f "dist/${asset}" ]] || { echo "missing dist/${asset}" >&2; exit 1; }
+          [[ -f "dist/${asset}.sha256" ]] || { echo "missing dist/${asset}.sha256" >&2; exit 1; }
+          [[ -f "dist/${asset}.attestation.json" ]] || { echo "missing dist/${asset}.attestation.json" >&2; exit 1; }
+          echo "asset=${asset}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Smoke-verify packaged bundle
+        run: |
+          set -euo pipefail
+          asset="dist/${{ steps.collect.outputs.asset }}"
+          node - "${asset}" <<'NODE'
+          const fs = require("node:fs");
+          const crypto = require("node:crypto");
+          const assetPath = process.argv[2];
+          const att = JSON.parse(fs.readFileSync(`${assetPath}.attestation.json`, "utf8"));
+          if (att.runtime_kind !== "rust-native") {
+            throw new Error(`unexpected runtime_kind: ${att.runtime_kind}`);
+          }
+          if (!["exe", "dmg", "tar.gz", "deb"].includes(att.format) ||
+              !assetPath.endsWith("." + att.format) || att.filename !== require("node:path").basename(assetPath)) {
+            throw new Error(`unexpected format: ${att.format}`);
+          }
+          const actualSha = crypto.createHash("sha256").update(fs.readFileSync(assetPath)).digest("hex");
+          if (actualSha !== String(att.sha256 || "").toLowerCase()) {
+            throw new Error(`attestation sha256 mismatch: expected=${att.sha256} actual=${actualSha}`);
+          }
+          if (!att.server_commit || att.server_commit === "unknown") {
+            throw new Error("missing server_commit in attestation");
+          }
+          NODE
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+
+          if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+            out_win="$(cygpath -w "$smoke_dir")"
+            install_tofu() {
+              MSYS2_ARG_CONV_EXCL='*' "$asset" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$out_win"
+            }
+            install_tofu
+            [[ -s "$smoke_dir/Tofu.exe" && -f "$smoke_dir/.tofu-prebuilt" ]]
+            "$smoke_dir/Tofu.exe" --help >/dev/null
+            mkdir -p "$smoke_dir/data"
+            echo preserved > "$smoke_dir/data/upgrade-test"
+            install_tofu
+            [[ "$(cat "$smoke_dir/data/upgrade-test")" == preserved ]]
+            powershell -NoProfile -NonInteractive -Command "
+              \$ErrorActionPreference = 'Stop'
+              \$errs = \$null
+              [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path '$out_win' 'Create-Tofu-Shortcut.ps1'), [ref]\$null, [ref]\$errs)
+              if (\$errs -and \$errs.Count -gt 0) { throw \$errs[0].Message }
+            "
+            [[ -s "$smoke_dir/README-Windows.txt" ]] || { echo "missing README-Windows.txt" >&2; exit 1; }
+            if find "$smoke_dir" \( -name '_internal' -o -iname '*.bmp' -o -iname '*.nsi' \) | grep -q .; then
+              echo "forbidden legacy installer/BMP artifact found in Windows installation" >&2
+              exit 1
+            fi
+            node scripts/frontend_bundle_digest.mjs --project "$smoke_dir" --quiet
+            "$smoke_dir/Tofu.exe" --help >/dev/null
+            cli="$smoke_dir/bin/tofu.exe"
+            "$smoke_dir/bin/tofu-manager.exe" source-fingerprint >/dev/null
+            "$smoke_dir/bin/tofu-server.exe" --help >/dev/null
+            "$smoke_dir/bin/tofu-db.exe" --build-info >/dev/null
+            "$smoke_dir/bin/tofu-node.exe" --help >/dev/null
+            "$smoke_dir/bin/tofu-project-cli.exe" --help >/dev/null
+            # Verify multicall argv[0] dispatch for tofu-engine.exe & tofu-mcp-host.exe.
+            engine_help="$("$smoke_dir/bin/tofu-engine.exe" --help 2>&1 || true)"
+            [[ "$engine_help" == *"tofu-engine"* ]] || { echo "tofu-engine.exe multicall check failed: $engine_help" >&2; exit 1; }
+            mcp_help="$("$smoke_dir/bin/tofu-mcp-host.exe" --help 2>&1 || true)"
+            [[ "$mcp_help" == *"tofu-mcp-host"* ]] || { echo "tofu-mcp-host.exe multicall check failed: $mcp_help" >&2; exit 1; }
+          elif [[ "${{ matrix.asset_os }}" == "linux" ]]; then
+            tar -xzf "$asset" -C "$smoke_dir"
+            node scripts/frontend_bundle_digest.mjs --project "$smoke_dir" --quiet
+            "$smoke_dir/Tofu" --help >/dev/null
+            cli="$smoke_dir/bin/tofu"
+            "$smoke_dir/bin/tofu-manager" source-fingerprint >/dev/null
+            "$smoke_dir/bin/tofu-server" --help >/dev/null
+            "$smoke_dir/bin/tofu-db" --build-info >/dev/null
+            "$smoke_dir/bin/tofu-node" --help >/dev/null
+            "$smoke_dir/bin/tofu-project-cli" --help >/dev/null
+          else
+            node scripts/frontend_bundle_digest.mjs --project "dist/desktop/Tofu.app/Contents/Resources" --quiet
+            if [[ "$(uname -m)" != "${{ matrix.asset_arch }}" ]]; then
+              echo "Cross-built DMG passed mounted image verification. Native execution requires a matching Mac."
+              exit 0
+            fi
+            "dist/desktop/Tofu.app/Contents/MacOS/Tofu" --help >/dev/null
+            "dist/desktop/Tofu.app/Contents/Resources/bin/tofu-manager" source-fingerprint >/dev/null
+            cli="dist/desktop/Tofu.app/Contents/Resources/bin/tofu"
+          fi
+          "$cli" version --json >"$smoke_dir/inventory.json"
+          "$cli" fabric self-check </dev/null >"$smoke_dir/fabric.json"
+          node - "$smoke_dir" <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const read = name => JSON.parse(fs.readFileSync(path.join(process.argv[2], name)));
+          const inventory = read("inventory.json");
+          const missing = inventory.binaries.filter(b => !b.found || !["self", "sibling"].includes(b.source));
+          if (missing.length) throw new Error("Missing bundled executables: " + missing.map(b => b.name));
+          const fabric = read("fabric.json");
+          if (!fabric.ok || !fabric.commands.includes("resource-center")) throw new Error("Resource Fabric unavailable");
+          NODE
+          if [[ "${{ matrix.asset_os }}" == "windows" || "${{ matrix.asset_os }}" == "linux" ]]; then
+            # End-to-end live launch gate: actually boot the packaged desktop
+            # launcher (`Tofu` / `Tofu.exe --no-browser --no-tray`), wait for
+            # `tofu-manager` -> `tofu-db` -> `tofu-engine` -> `tofu-server` to
+            # reach `/api/ready` (`ready: true`) and serve `/` with Vite assets,
+            # then cleanly stop the process tree.
+            if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+              launcher="$smoke_dir/Tofu.exe"
+              launch_project="$out_win"
+            else
+              launcher="$smoke_dir/Tofu"
+              launch_project="$smoke_dir"
+            fi
+            node - "$launcher" "$launch_project" "$smoke_dir" "${{ matrix.asset_os }}" <<'NODE'
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const net = require("node:net");
+            const http = require("node:http");
+            const { spawn, spawnSync } = require("node:child_process");
+
+            const [launcher, projectPath, smokeDir, assetOs] = process.argv.slice(2);
+
+            const reservePort = () =>
+              new Promise((resolve, reject) => {
+                const srv = net.createServer();
+                srv.on("error", reject);
+                srv.listen(0, "127.0.0.1", () => {
+                  const { port } = srv.address();
+                  srv.close((err) => (err ? reject(err) : resolve(port)));
+                });
+              });
+
+            const request = (port, method, urlPath, body) =>
+              new Promise((resolve, reject) => {
+                const payload = body ? JSON.stringify(body) : null;
+                const req = http.request(
+                  {
+                    hostname: "127.0.0.1",
+                    port,
+                    path: urlPath,
+                    method,
+                    timeout: 3000,
+                    headers: payload
+                      ? {
+                          "Content-Type": "application/json",
+                          "Content-Length": Buffer.byteLength(payload),
+                        }
+                      : {},
+                  },
+                  (res) => {
+                    const chunks = [];
+                    res.on("data", (c) => chunks.push(c));
+                    res.on("end", () =>
+                      resolve({
+                        status: res.statusCode || 0,
+                        body: Buffer.concat(chunks).toString("utf8"),
+                      }),
+                    );
+                  },
+                );
+                req.on("timeout", () => req.destroy(new Error("request timeout")));
+                req.on("error", reject);
+                if (payload) req.write(payload);
+                req.end();
+              });
+
+            const dumpLogs = () => {
+              const logsDir = path.join(smokeDir, "logs");
+              for (const name of [
+                "desktop.log",
+                "server-manager.log",
+                "native-storage-host.log",
+                "server-console.log",
+              ]) {
+                const file = path.join(logsDir, name);
+                if (fs.existsSync(file)) {
+                  const content = fs.readFileSync(file, "utf8");
+                  console.error(`===== ${name} =====\n${content.slice(-8000)}`);
+                } else {
+                  console.error(`===== ${name} (absent) =====`);
+                }
+              }
+            };
+
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+            (async () => {
+              const appPort = await reservePort();
+              const mgrPort = await reservePort();
+              const env = {
+                ...process.env,
+                TOFU_SUPERVISOR_PORT: String(mgrPort),
+                TOFU_DESKTOP_NO_DIALOG: "1",
+              };
+              const child = spawn(
+                launcher,
+                ["--no-browser", "--no-tray", "--port", String(appPort)],
+                { cwd: smokeDir, env, stdio: ["ignore", "pipe", "pipe"] },
+              );
+              let stdout = "";
+              let stderr = "";
+              let exited = null;
+              child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+              child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+              child.on("exit", (code, signal) => {
+                exited = { code, signal };
+              });
+
+              const stopChild = async () => {
+                try {
+                  await request(mgrPort, "POST", "/stop", {
+                    projectPath,
+                    source: "ci-smoke",
+                  });
+                } catch {}
+                if (!exited) {
+                  if (assetOs === "windows") {
+                    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+                      stdio: "ignore",
+                    });
+                  } else {
+                    try {
+                      child.kill("SIGTERM");
+                    } catch {}
+                  }
+                }
+                const stopDeadline = Date.now() + 20_000;
+                while (!exited && Date.now() < stopDeadline) {
+                  await sleep(200);
+                }
+                if (!exited) {
+                  try {
+                    child.kill("SIGKILL");
+                  } catch {}
+                  await sleep(500);
+                }
+              };
+
+              try {
+                const deadline = Date.now() + 120_000;
+                const desktopLogPath = path.join(smokeDir, "logs", "desktop.log");
+                const readyMarker = `application ready at http://127.0.0.1:${appPort}`;
+                let readyOk = false;
+                while (Date.now() < deadline) {
+                  if (exited) {
+                    throw new Error(
+                      `launcher exited prematurely: code=${exited.code} signal=${exited.signal}\nstdout=${stdout}\nstderr=${stderr}`,
+                    );
+                  }
+                  try {
+                    const res = await request(appPort, "GET", "/api/ready");
+                    if (res.status === 200) {
+                      const json = JSON.parse(res.body);
+                      const desktopLog = fs.existsSync(desktopLogPath)
+                        ? fs.readFileSync(desktopLogPath, "utf8")
+                        : "";
+                      if (json.ok === true && json.ready === true && desktopLog.includes(readyMarker)) {
+                        readyOk = true;
+                        break;
+                      }
+                    }
+                  } catch {}
+                  await sleep(400);
+                }
+                if (!readyOk) {
+                  throw new Error(`application and launcher did not reach ready within 120s`);
+                }
+
+                const page = await request(appPort, "GET", "/");
+                if (page.status !== 200) {
+                  throw new Error(`GET / returned HTTP ${page.status}`);
+                }
+                if (!/<script\s+type="module"\s+src="static\/vite\//.test(page.body)) {
+                  throw new Error("GET / HTML missing static/vite module script tag");
+                }
+                const controlFile = path.join(smokeDir, "data", "tofudb-authority", "CONTROL");
+                if (!fs.existsSync(controlFile)) {
+                  throw new Error(`missing initialized TofuDB CONTROL file at ${controlFile}`);
+                }
+                console.log(
+                  `Live desktop launch smoke passed on ${assetOs} (app :${appPort}, manager :${mgrPort})`,
+                );
+              } catch (err) {
+                dumpLogs();
+                await stopChild();
+                throw err;
+              }
+              await stopChild();
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+            NODE
+          fi
+          if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+            # Verify in-place upgrade succeeds cleanly EVEN WHILE Tofu services are
+            # actively running (force-closing live launcher/manager/server/db processes
+            # while preserving user data) before uninstalling.
+            TOFU_DESKTOP_NO_DIALOG=1 "$smoke_dir/Tofu.exe" --no-browser --no-tray --port 19188 >/dev/null 2>&1 &
+            live_pid=$!
+            live_ready=0
+            for _ in $(seq 1 120); do
+              if ! kill -0 "$live_pid" 2>/dev/null; then
+                echo "Tofu.exe exited prematurely before live-upgrade test reached /api/ready" >&2
+                break
+              fi
+              ready_body="$(curl -fsS http://127.0.0.1:19188/api/ready 2>/dev/null || true)"
+              if [[ -n "$ready_body" ]] && node -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.ready === true ? 0 : 1)' "$ready_body" 2>/dev/null; then
+                live_ready=1
+                break
+              fi
+              sleep 0.5
+            done
+            if [[ "$live_ready" -ne 1 ]]; then
+              echo "Windows live-upgrade smoke failed: http://127.0.0.1:19188/api/ready never reported ready: true within 60s" >&2
+              for log_name in desktop.log server-manager.log native-storage-host.log server-console.log; do
+                if [[ -f "$smoke_dir/logs/$log_name" ]]; then
+                  echo "===== $log_name =====" >&2
+                  tail -n 80 "$smoke_dir/logs/$log_name" >&2 || true
+                fi
+              done
+              kill "$live_pid" >/dev/null 2>&1 || true
+              exit 1
+            fi
+            install_tofu
+            wait "$live_pid" >/dev/null 2>&1 || true
+            [[ "$(cat "$smoke_dir/data/upgrade-test")" == preserved ]]
+            powershell -NoProfile -NonInteractive -Command "
+              \$ErrorActionPreference = 'Stop'
+              \$uninstaller = Join-Path '$out_win' 'unins000.exe'
+              \$result = Start-Process -FilePath \$uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+              exit \$result.ExitCode
+            "
+            [[ ! -e "$smoke_dir/Tofu.exe" && ! -e "$smoke_dir/bin/tofu.exe" ]]
+            [[ "$(cat "$smoke_dir/data/upgrade-test")" == preserved ]]
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}
+          path: dist/${{ steps.collect.outputs.asset }}*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the verified desktop assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            gh release create "${tag}" --verify-tag --title "Tofu ${tag#v}" \
+              --notes "Native Tofu ${tag#v} desktop bundles." || gh release view "${tag}" >/dev/null
+          fi
+          gh release upload "${tag}" dist/Tofu-* --clobber

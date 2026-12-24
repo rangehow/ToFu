@@ -1,9 +1,9 @@
 # Settings panel fragments
 
-- This directory owns migrated panel markup. `scripts/compose_settings_panels.mjs`
-  publishes the matching fragments under `static/settings_panels/`; edit the
-  source here and regenerate. Other legacy fragments retain their delivery
-  until their authoring source is moved here.
+- This directory is the single authoring source for all 25 settings panel HTML
+  fragments. `scripts/compose_settings_panels.mjs` publishes every fragment
+  verbatim to `static/settings_panels/`; edit here and run
+  `npm run generate:settings-panels` (never edit `static/settings_panels/` directly).
 - Behavior belongs to the typed feature owner under `../features/settings/`,
   translations to `../i18n/locales/`, and styles to `../styles/settings/`.
 - Verify `node scripts/compose_settings_panels.mjs --check`, the owning browser

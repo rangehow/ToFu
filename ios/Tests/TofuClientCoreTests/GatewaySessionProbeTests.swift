@@ -3,7 +3,7 @@ import XCTest
 
 final class GatewaySessionProbeTests: XCTestCase {
     func test_actual_v4_success_envelope_is_protected_session_evidence() {
-        // lib/api_v4.py success_envelope places requestId in meta, not at the root.
+        // API v4 success envelopes (packages/tofu-front-rs/host/src/routes/envelopes.rs) place requestId in meta, not at the root.
         let body = #"{"data":{"items":[],"page":{"hasMore":false}},"meta":{"requestId":"session-proof","serverTimeMs":1}}"#
         XCTAssertTrue(GatewaySessionProbe.provesTofu(json(body)))
     }

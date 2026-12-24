@@ -1,7 +1,7 @@
 //! Registered-catalog sweep: every model of `current_model_defaults()` on its
 //! selected fixture route, with text-only history and API-key auth, under
 //! every listed reasoning setting, must
-//! reproduce the Python oracle (`scripts/gen_catalog_golden.py`): the same
+//! reproduce the Python oracle (`packages/tofu-xtask/src`): the same
 //! URL, headers and payload digest, or the same exception. Any `Unsupported`
 //! fails within this tranche. Images, reasoning history, OAuth and other
 //! routes/features of these same models are NOT certified by this sweep.

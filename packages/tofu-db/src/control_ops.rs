@@ -50,6 +50,13 @@ pub struct ControlObservers {
     pub published_queries: Option<crate::authority::PublishedQueryObserver>,
     pub decoded_chunk_cache: Option<crate::authority::DecodedChunkCacheObserver>,
     pub blob_codec_pool: Option<crate::blob::BlobCodecPoolObserver>,
+    /// Live search projection handle: `searchProjectionAvailable` in the
+    /// launch resource budget is frozen at boot, but the deferred index
+    /// opens (or fails) afterwards, so health/metrics re-read availability
+    /// from the projection itself whenever this is present.
+    pub search_projection: Option<
+        std::sync::Arc<std::sync::Mutex<crate::turn_search_projection::TurnSearchProjection>>,
+    >,
 }
 
 pub fn is_control_operation(name: &str) -> bool {
@@ -91,8 +98,8 @@ pub(crate) fn respond(
 }
 
 /// `system.backup` rings the online driver's doorbell and waits (on this
-/// connection's thread, never the authority mutex) for the next finished
-/// epoch, bounded by the request deadline. The scheduler's receipt contract
+/// connection's thread, outside the authority mutex) for an epoch anchored
+/// after this request, bounded by the same deadline. The scheduler's receipt contract
 /// (`ok` + nonempty `backup`/`manifest` + nonnegative integer `bytes`) is
 /// the success payload; every failure is a retryable storage error.
 fn backup_response(request: &Request, schema_id: u32, observers: &ControlObservers) -> Response {
@@ -165,6 +172,41 @@ fn component(configured: bool, healthy: bool) -> Value {
     json!({"configured": configured, "healthy": !configured || healthy})
 }
 
+/// The online backup component carries the typed last-epoch outcome and its
+/// recency beside driver liveness, so a manager sees a failed or interrupted
+/// backup (`lastOutcome` + timestamps) without reading the engine log or the
+/// native storage's own metrics endpoint. Backup failure never flips `ready`.
+fn online_backup_component(observer: Option<&OnlineBackupObserver>, healthy: bool) -> Value {
+    let configured = observer.is_some();
+    let mut payload = component(configured, healthy);
+    if let Some(observer) = observer {
+        let metrics = observer.metrics();
+        payload["lastOutcome"] = json!(metrics.last_outcome);
+        payload["epochInProgress"] = json!(metrics.epoch_in_progress);
+        payload["epochsFailed"] = json!(metrics.epochs_failed);
+        payload["epochsInterrupted"] = json!(metrics.epochs_interrupted);
+        payload["lastSuccessUnixMs"] = json!(metrics.last_success_unix_ms);
+        payload["lastFailureUnixMs"] = json!(metrics.last_failure_unix_ms);
+        payload["lastInterruptionUnixMs"] = json!(metrics.last_interruption_unix_ms);
+        payload["resumingInterruptedEpoch"] = json!(metrics.resuming_interrupted_epoch);
+    }
+    payload
+}
+
+/// Re-reads the search projection's current availability into the frozen
+/// launch `resourceBudget` copy. Contention keeps the launch value: a busy
+/// index mutex is not evidence about availability.
+fn patch_live_search_budget(payload: &mut Value, observers: &ControlObservers) {
+    if payload.get("resourceBudget").is_none() {
+        return;
+    }
+    if let Some(projection) = &observers.search_projection {
+        if let Ok(index) = projection.try_lock() {
+            payload["resourceBudget"]["searchProjectionAvailable"] = json!(index.available());
+        }
+    }
+}
+
 fn health_payload(observers: &ControlObservers) -> Value {
     let listener_healthy = observers
         .listener
@@ -183,6 +225,14 @@ fn health_payload(observers: &ControlObservers) -> Value {
         .unwrap_or(true);
     let online_gc_healthy = observers
         .online_gc
+        .as_ref()
+        .map(|observer| observer.require_healthy().is_ok())
+        .unwrap_or(true);
+    // The search projection's collector is a health component like the
+    // authority's: a dead search GC silently stops search-index space
+    // reclamation while every other component stays green.
+    let search_gc_healthy = observers
+        .search_gc
         .as_ref()
         .map(|observer| observer.require_healthy().is_ok())
         .unwrap_or(true);
@@ -211,19 +261,49 @@ fn health_payload(observers: &ControlObservers) -> Value {
         && maintenance_healthy
         && packer_healthy
         && online_gc_healthy
+        && search_gc_healthy
         && online_backup_healthy
         && authority_healthy;
+    // A collector held by the owner's storage-reclaim task is healthy but
+    // idle by the owner's choice; surface it so "disk full while ready"
+    // is diagnosable from health alone.
+    let mut online_gc_component = component(observers.online_gc.is_some(), online_gc_healthy);
+    if observers.online_gc.is_some() {
+        online_gc_component["held"] = json!(observers
+            .online_gc
+            .as_ref()
+            .map(|observer| observer.metrics().held)
+            .unwrap_or(false));
+    }
     let mut payload = json!({
         "contract": SYSTEM_HEALTH_CONTRACT,
         "backend": "tofudb",
         "protocol": PROTOCOL_VERSION,
         "ready": ready,
+        "resourceExhaustionReasons": crate::resource_exhaustion::resource_exhaustion_snapshot(),
+        (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
+        (tofu_contracts::coordinator_board::CAPABILITY): 1,
+        (tofu_contracts::coordinator_deadline::CAPABILITY): 1,
+        (tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY): 1,
+        (tofu_contracts::coordinator_deadline::DUE_WITNESS_CAPABILITY): 1,
+        (tofu_contracts::router_report_notice::CAPABILITY): 1,
+        (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
+        "ownerScopedOrchestrationRoleChain": 1,
+        "ownerScopedDesktopConnectionObservation": 1,
+        "ownerScopedDesktopDeviceWaitSelector": 1,
+        "ownerScopedOrchestrationFirstEdgeBranch": 1,
+        "ownerScopedOrchestrationChecklistRole": 1,
+        "ownerScopedOrchestrationFirstEdgeChecklist": 1,
         "components": {
             "listener": component(observers.listener.is_some(), listener_healthy),
             "maintenance": component(observers.maintenance.is_some(), maintenance_healthy),
             "backgroundPacker": component(observers.packer.is_some(), packer_healthy),
-            "onlineGarbageCollector": component(observers.online_gc.is_some(), online_gc_healthy),
-            "onlineBackup": component(observers.online_backup.is_some(), online_backup_healthy),
+            "onlineGarbageCollector": online_gc_component,
+            "searchGarbageCollector": component(observers.search_gc.is_some(), search_gc_healthy),
+            "onlineBackup": online_backup_component(
+                observers.online_backup.as_ref(),
+                online_backup_healthy,
+            ),
             "authority": component(authority_configured, authority_healthy),
         },
     });
@@ -239,6 +319,7 @@ fn health_payload(observers: &ControlObservers) -> Value {
     if let Some(budget) = &observers.resource_budget {
         payload["resourceBudget"] = budget.clone();
     }
+    patch_live_search_budget(&mut payload, observers);
     payload
 }
 
@@ -359,6 +440,7 @@ fn metrics_payload(observers: &ControlObservers) -> Value {
     if let Some(budget) = &observers.resource_budget {
         payload["resourceBudget"] = budget.clone();
     }
+    patch_live_search_budget(&mut payload, observers);
     payload
 }
 
@@ -394,6 +476,21 @@ mod tests {
         assert_eq!(
             payload["components"]["maintenance"],
             json!({"configured": false, "healthy": true})
+        );
+        assert_eq!(
+            payload["resourceExhaustionReasons"]["contract"],
+            json!(crate::generated_storage_v2::NATIVE_RESOURCE_EXHAUSTION_CONTRACT)
+        );
+        assert_eq!(
+            payload["resourceExhaustionReasons"]["fixedCounterBytes"],
+            72
+        );
+        assert_eq!(
+            payload["resourceExhaustionReasons"]["counters"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
         );
     }
 
@@ -490,6 +587,67 @@ mod tests {
             json!({"configured": true, "healthy": true})
         );
         assert!(payload["authorityContendedMilliseconds"].as_u64().unwrap() >= 400);
+    }
+
+    #[test]
+    fn health_reports_a_held_collector_and_a_dead_search_collector() {
+        use crate::authority_gc_online::{OnlineGarbageCollectionObserver, OnlineGarbageCollector};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let budget = crate::authority_gc::AuthorityGarbageCollectionBudget::conservative;
+        let collector = OnlineGarbageCollector::new(budget());
+        collector.note_held(true);
+        let held = OnlineGarbageCollectionObserver::for_test(
+            collector.handle(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let search_collector = OnlineGarbageCollector::new(budget());
+        let dead_search = OnlineGarbageCollectionObserver::for_test(
+            search_collector.handle(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let observers = ControlObservers {
+            online_gc: Some(held),
+            search_gc: Some(dead_search),
+            ..ControlObservers::default()
+        };
+        let request = control_request(SYSTEM_HEALTH_OPERATION);
+        let response = respond(&request, 1, Some(&observers));
+        let payload: Value = serde_json::from_slice(&response.payload).unwrap();
+        assert_eq!(payload["ready"], json!(false));
+        assert_eq!(
+            payload["components"]["onlineGarbageCollector"],
+            json!({"configured": true, "healthy": true, "held": true})
+        );
+        assert_eq!(
+            payload["components"]["searchGarbageCollector"],
+            json!({"configured": true, "healthy": false})
+        );
+    }
+
+    #[test]
+    fn health_rereads_search_availability_instead_of_the_launch_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let projection = crate::turn_search_projection::TurnSearchProjection::open_or_defer(
+            directory.path(),
+            1 << 20,
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+        let observers = ControlObservers {
+            resource_budget: Some(json!({"searchProjectionAvailable": true})),
+            search_projection: Some(std::sync::Arc::new(std::sync::Mutex::new(projection))),
+            ..ControlObservers::default()
+        };
+        let request = control_request(SYSTEM_HEALTH_OPERATION);
+        let response = respond(&request, 1, Some(&observers));
+        let payload: Value = serde_json::from_slice(&response.payload).unwrap();
+        // The deferred handle has not opened its index yet, so the live
+        // answer overrides the stale launch-time `true`.
+        assert_eq!(
+            payload["resourceBudget"]["searchProjectionAvailable"],
+            json!(false)
+        );
     }
 
     #[test]

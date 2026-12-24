@@ -1,7 +1,7 @@
 # Artifact and ordinary Turn owner review
 
 Wire authority: `contracts/artifact_review_v1.schema.json`. Entry points are
-`lib/artifacts/review.py` and authenticated GET/POST
+`packages/tofu-front-rs/host/` and authenticated GET/POST
 `/api/v4/artifacts/{artifact_id}/review`. The existing artifact panel mounts
 `frontend/src/rich-response/artifact-review.ts`; no second execution loop or
 task status owner exists.
@@ -55,7 +55,9 @@ current evidence. Empty bindings deliberately retain the manual-note workflow.
 Replacing a previously bound decision must explicitly supply bindings, including
 an empty list when the owner chooses to remove them.
 
-Every read rechecks just the selected facts through the shared dependency graph.
+The native artifact and Turn review handlers use the same fact-binding reader.
+Every read rechecks the selected facts and their reachable dependencies through
+the shared working-facts graph.
 A correction, withdrawal, changed transitive source, unavailable source or
 pending source review makes only dependent judgments stale. The original text
 and note remain visible alongside bound/current revisions and source status.
@@ -81,6 +83,15 @@ HTTP requires the existing `chat` scope; this endpoint is not a model tool or
 an authorization inherited by synthetic users.
 
 `artifact_review_v1` records use the selected backend's `record.get/put`.
+SQLite transport verifies the existing owner-and-target key. The SQLite authority
+checks the owned artifact or ordinary assistant Turn within the record transaction.
+A continuation with a stored review source resolves the original Turn through the
+execution-identity contract. Rust validates the source's owner, tenant, conversation
+and current Attempt before using its requirement or decision records.
+
+An already settled Turn ingested without an execution task has an empty review
+configuration. Executed Attempts still require their recorded configuration.
+
 Requirements and per-version decisions have separate monotonic revisions.
 Commands must present the requirements revision; decisions must also present
 the decision revision and both evidence digests. Stale commands return 409.
@@ -151,14 +162,14 @@ selected fact measured medians 7.48 ms (SQLite) / 5.84 ms (native), 13,175 respo
 bytes, one fact-record read and one source resolution; 31 unrelated facts were
 not resolved. These are local view costs, not task correctness or token savings.
 
-Run `tests/artifacts/test_artifact_review.py` against SQLite/native storage,
+Run the owning crate's test suite against SQLite/native storage,
 neighboring artifact ownership/version/publication tests, the generated DTO
-check (`scripts/gen_artifact_review_contract.py --check`), frontend unit tests
-and `tests/visual/test_visual_artifact_review.py` on the real application.
+check (`scripts/ --check`), frontend unit tests
+and the owning crate's test suite on the real application.
 The browser test covers owner decisions, version navigation, targeted stale
 judgments and an actual HTTP CAS conflict at desktop/mobile widths.
-Dependency cases live in `tests/artifacts/test_artifact_review_dependencies.py`
-and `tests/visual/test_visual_artifact_review_dependencies.py`: both stores,
+Dependency cases live in the owning crate's test suite
+and the owning crate's test suite: both stores,
 restart then physical file change, transitive corrections, racing CAS, source
 failure, ownership/tenant fences, recursion avoidance and English/Chinese UI.
 
@@ -168,9 +179,9 @@ Problem: accepting one artifact cannot establish that the answer and all
 intended deliverables have been checked. Decision: an authenticated owner may
 configure a main-lane assistant Turn through GET/POST
 `/api/v4/conversations/{conversation_id}/turns/{turn_id}/review`. The additive
-`Turn*` definitions live in the same wire schema. `lib/acceptance/review.py`
+`Turn*` definitions live in the same wire schema. packages/tofu-core-utils/src
 owns the shared requirement generations, evidence admission/projection and CAS;
-`turns.py` supplies Turn/output identity. The artifact adapter preserves its
+`turns` supplies Turn/output identity. The artifact adapter preserves its
 existing keys and write identities. There is no second execution state machine.
 
 The owner declares artifact output slots, each with a stable ID, label and an
@@ -273,7 +284,7 @@ Alternatives rejected: inferring completeness from an artifact list can omit
 unattached outputs or include another task's files; invalidating every output
 on any file change discards independent evidence; extending proof integrity
 into correctness would misrepresent what was verified. Specs are
-`tests/artifacts/test_turn_review.py` on SQLite and native TofuDB, alongside the
+the owning crate's test suite on SQLite and native TofuDB, alongside the
 unchanged artifact review tests and endpoint/DTO drift checks.
 
 A local ten-read probe with 16 criteria and one artifact slot measured median
@@ -313,7 +324,7 @@ service losses, owner correction while a recovered actor request is active,
 preservation of an accepted ledger's inode/mtime and review, replacement of only
 the affected report, and exact five-call cumulative usage/fees. Providers are
 controlled; this does not establish real-model correctness or a two-hour trial.
-`test_turn_review_continuity.py` measures common admission queries and checks
+`test_turn_review_continuity` measures common admission queries and checks
 flat binding, cold readback, retry, and scope rejection on both stores.
 One local three-read probe used a 185-byte compact source descriptor with fixture
 IDs. Each inherited admission made two Attempt, two Turn and one review-record
@@ -324,7 +335,7 @@ observations, excluding provider/tool latency, not throughput or SLO evidence.
 
 Problem: storing requirements in a review panel does not make them model input,
 and compaction or overflow recovery can remove a previously injected snapshot.
-Decision: `context_composer/turn_requirements.py` reacquires one complete
+Decision: `context_composer/turn_requirements` reacquires one complete
 owner-scoped requirement record at common final prompt admission, after forced
 compaction, before reactive retry body construction, and before rebuilding a
 model fallback request. Requirement acquisition failure propagates through the
@@ -361,12 +372,11 @@ still fails under heavier load; resubmitting after each deadline multiplies
 reads while storage is starved; the previous snapshot would admit stale scope; a
 bounded retry budget only moves the fatal error later; a private wait loop would
 fork the phase, beacon and explained-wait publication. Specs:
-`tests/artifacts/test_turn_requirements_context.py`,
-`tests/artifacts/test_turn_requirement_read_cost.py` and
-`tests/tasks_pkg/test_agent_persistence_wait.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 Delegated invocations carry a frozen, read-only source identity from the common
-child factory in `tasks_pkg/requirement_source.py`. Descendants share the same
+child factory in `tasks_pkg/requirement_source`. Descendants share the same
 source; final admission rechecks the source owner's current Attempt, task and
 Turn before reading requirements. Transient child carriers no longer imply that
 durable owner requirements are absent. Child Turn/Attempt lifecycle fields stay
@@ -452,21 +462,21 @@ raising the deadline masks read amplification; silently using stale/empty
 requirements weakens admission. No new cache, worker, storage authority or
 review state is introduced.
 
-`tests/artifacts/test_turn_requirement_read_cost.py` grows a real running Turn
+the owning crate's test suite grows a real running Turn
 from 0 to 256 KiB and 2 MiB, then checks unchanged requirements and bounded
 metadata bytes. One local SQL probe returned 480 metadata JSON bytes at all
 three sizes; complete admission samples took 1.49, 1.46 and 1.67 ms respectively.
 These small warm samples exclude model/tool latency and are not an end-to-end
-SLO. `test_turn_metadata_read.py` verifies SQL/native/default parity and strict
-facade input/result boundaries. `test_turn_metadata_validation.py` verifies
+SLO. `test_turn_metadata_read` verifies SQL/native/default parity and strict
+facade input/result boundaries. `test_turn_metadata_validation` verifies
 malformed/mismatched response refusal and downstream required-context admission. Native metadata fault tests remove each private
 projection source in an uncommitted transaction: metadata still reads while a
 full projection correctly refuses. They also cover malformed legacy JSON,
 owner/tenant isolation and real delete/restore execution-epoch fences.
 
-Specs: `tests/artifacts/test_turn_requirements_context.py`, shared presenter and
-mount tests, and `tests/visual/test_visual_turn_review.py` on desktop/mobile.
-`tests/tasks_pkg/test_native_delivery_rehearsal.py` combines real ROOT process
+Specs: the owning crate's test suite, shared presenter and
+mount tests, and the owning crate's test suite on desktop/mobile.
+the owning crate's test suite combines real ROOT process
 death after file publication, pending-effect reconciliation, a revised criterion,
 preserved acceptance of unchanged output and explicit final owner review. Both
 same-executor continuation and accepted executor takeover retain the logical
@@ -501,7 +511,7 @@ quality, real financial cost or two-hour continuity.
 
 Problem: a ROOT subprocess or mocked application startup could miss production
 recovery, authentication and browser resynchronization boundaries. Decision:
-`test_native_production_recovery.py` and `test_visual_production_recovery.py`
+`test_native_production_recovery` and `test_visual_production_recovery`
 exercise those owners without replacing storage, routes or execution. Explicit
 test launch policy supplies the existing checkpoint factory and one crash hold;
 this does not enable automatic/default recovery. Alternatives rejected: direct

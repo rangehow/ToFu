@@ -5,7 +5,7 @@
 //! `x-command-tiers` / `x-command-param-tiers`) is allowed by the node's own
 //! switch AND by the Home ceiling the command carries (`home_tiers`), so the
 //! effective permission is the intersection of what the Home and the device
-//! allow. Port of `lib/desktop_agent/_dispatch.py::permission_refusal` and
+//! allow. Port of `packages/tofu-node/src` and
 //! `home_tier_refusal`.
 
 use crate::contract;
@@ -110,15 +110,14 @@ pub fn permission_refusal(
 }
 
 /// Re-check of the Home ceiling the command carries. A command without
-/// `home_tiers` comes from a Home that predates ceilings and is judged by the
-/// node's switch alone.
+/// `home_tiers` is accepted only for the legacy commands that predate ceilings.
 pub fn home_tier_refusal(
     cmd_type: &str,
     params: &Value,
     home_tiers: Option<&Value>,
 ) -> Option<String> {
-    let home_tiers = home_tiers?;
-    if home_tiers.is_null() {
+    let home_tiers = home_tiers.unwrap_or(&Value::Null);
+    if home_tiers.is_null() && cmd_type != "desktop_step" {
         return None;
     }
     let empty = json!({});
@@ -191,6 +190,27 @@ mod tests {
             None
         );
         assert_eq!(home_tier_refusal("desktop_write_file", &write, None), None);
+    }
+
+    #[test]
+    fn desktop_step_requires_explicit_home_and_local_gui_grants() {
+        let command = "desktop_step";
+        let observe = json!({"action":"observe"});
+        for tiers in [
+            None,
+            Some(&Value::Null),
+            Some(&json!({})),
+            Some(&home(true)),
+        ] {
+            assert!(home_tier_refusal(command, &observe, tiers).is_some());
+        }
+        let tiers = json!({"gui":true});
+        assert_eq!(home_tier_refusal(command, &observe, Some(&tiers)), None);
+        assert!(permission_refusal(command, &observe, &Permissions::safe_default()).is_some());
+        assert_eq!(
+            permission_refusal(command, &observe, &Permissions::from_tiers(&["gui"])),
+            None
+        );
     }
 
     #[test]

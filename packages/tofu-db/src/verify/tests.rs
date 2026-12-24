@@ -154,6 +154,7 @@ fn verify_leaves_every_file_of_an_authority_with_a_pending_overlay_unchanged() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn verify_reads_an_authority_it_has_no_permission_to_write() {
     // SAFETY: geteuid has no preconditions and only reads process state.

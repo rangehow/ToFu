@@ -61,7 +61,7 @@ payload still checks its offset/length bound and exact content ID. Truncation,
 read errors and corruption invalidate the cached source handle; routing still
 verifies published source membership and alternative-copy fallback.
 
-Loose blocks at or above 4 KiB may be written as `TDBBLK01` version 2 seekable
+Eligible loose blocks may be written as `TDBBLK01` version 2 seekable
 64 KiB chunked Zstd files with a trailing seek table, and packed payload
 segments as `TDBSEG01` version 2 with per-entry Zstd level-1 compression
 (bit 31 length flag, skipping already-compressed `TDBHLP01` and nested
@@ -69,6 +69,82 @@ segments as `TDBSEG01` version 2 with per-entry Zstd level-1 compression
 random sub-range reads by decompressing only the intersecting 64 KiB chunk(s)
 while keeping exact BLAKE3/CRC32C verification and full backward compatibility
 with v1 loose blocks and v1 payload segments.
+
+Building a vector per compressed frame and then copying the combined frames
+into a second file buffer doubled the live compressed bytes during publication.
+The encoder now reserves the sum of Zstd's frame bounds plus the exact
+format overhead and writes each frame directly after the previous one.
+Each seek offset remains relative to the frame area. Testing individual
+frames for expansion would discard blocks with a compressible suffix.
+Only when the accumulated bytes plus the full table already reach the v1
+size, or compression fails, does the writer reuse the allocation for v1.
+Both layouts use the same final CRC and content-ID footer.
+
+Consecutive tree pages can point into interleaved regions of the same history
+source. Ordinary reads share decompressed v2 chunks under the existing block
+CLOCK byte budget. Each entry charges both the decoded chunk and the exact
+compressed bytes. A separate key space identifies the source, its witnessed
+length and chunk number. Every hit rereads and compares the compressed bytes
+before using a slice and verifies the requested block ID afterwards. A
+damaged source invalidates its handle and chunks. Traversal, deduplication
+and recovery probes leave this cache space for foreground reads.
+
+Cold scans verify thousands of small, independently addressed pages. Feeding
+the short block domain and page to BLAKE3 separately left the first chunk
+partially buffered on every page. A history read now fills one allocation
+with the domain followed by the exact requested bytes and hashes that input
+in one call. It strips the domain in place after verification. The payload
+cache charges the allocation's full capacity. This preserves the block ID
+and the packed-source fallback, including reads spanning frame boundaries.
+`history_slice_hash_matches_block_identity_at_chunk_edges` checks the result
+against the ordinary block ID constructor and rejects mismatched IDs.
+
+Reading sibling leaves concurrently was also tested. Adjacent leaves often
+reference the same interleaved source frames, so competing misses repeated
+decompression and increased cache lock contention. The ordered walk remains
+serial.
+
+### First scan after a checkpoint
+
+A cold prefix scan used to reread one compressed frame for every leaf it
+contained. On a checkpointed 65,536-row fixture this took 2,365 positioned
+source reads even though only 160 frames needed decompression. The larger
+the compressed values, the more bytes a repeated frame comparison moved.
+
+An unbounded, unmounted stream now reads the first overlapping leaf of a
+parent normally. On a subsequent decoded-cache miss it groups the remaining
+cold siblings of that parent by source ID, witnessed source length and frame
+number. Only already verified routing pages can supply those hints. A cold
+newer routing page or retired source cannot authorize a speculative lookup.
+The grouping holds offsets, lengths and IDs for one parent and no frame
+buffers. It creates no I/O, threads or separate cache.
+
+The demanded read still compares the complete compressed input on a chunk
+hit. Only after that block passes its content check may the same frame supply
+other whole siblings. Each must pass its own domain-separated BLAKE3 check
+before entering the ordinary byte-bounded payload cache. A damaged sibling
+is left out and goes through ordinary lookup and alternative-copy handling
+if reached. Neither a failed demanded read nor a slice spanning frames starts
+a batch. Traversal order, page decoding, authority checks, early stop and
+callback error delivery stay on the caller's thread. Mounted, bounded,
+cache-only and transactional witness walks retain their ordinary paths.
+
+With 65,536 keys, 128-byte values and a verified forward scan after the
+first point lookup, a local Linux syscall trace measured the following
+positional reads. These include source framing, exclude open and the first
+point lookup, and count application bytes even when the OS serves them from
+memory. The repeating-value fixture retained all 2,361 block checks and
+160 decompressions.
+
+| Checkpoint image | Previous calls | Batched calls | Previous bytes | Batched bytes |
+|---|---:|---:|---:|---:|
+| Repeating words | 2,365 | 512 | 15,900,962 | 4,226,196 |
+| Pseudorandom words | 2,586 | 392 | 149,073,491 | 29,399,785 |
+
+`scan_batches_only_verified_siblings_in_frames_already_being_read` exercises
+cold routing, corrupt source bytes, wrong IDs and frame boundaries.
+`cold_streamed_leaves_keep_order_across_windows_and_stop_on_visitor_error`
+checks both directions across raw windows after a real checkpoint and reopen.
 
 An authority's block store opens through `BlockStore::open_with_vfs`, which
 reads the O(1) durable two-slot format watermark `<data_dir>/store-format.v1`
@@ -938,7 +1014,7 @@ mutex now).
 *Measurement* (production-shaped fixture: 4,096 segments, 268,300,288 blocks,
 the catalog full so every spill takes the full-catalog merge; local RAID;
 `authority::catalog_publication_hold_tests::catalog_publication_hold_measurement`
-and `scripts/tofudb_load_test.py` at 1x and 3x):
+and `scripts/` at 1x and 3x):
 
 - First spill commit after a clean open, authority level: before, 109.6 s, of
   which 81.4 s `catalog_install` (81.2 s the whole scan). After, the commit
@@ -1104,3 +1180,38 @@ Verification (`history_payload::tests`):
   (a cached page costs no open) and
   `engine::write_staging_tests::cold_history_blob_publication_carries_exact_bytes_while_generic_source_errors_survive`
   (a real read error on the first, whole-page read still reaches the caller).
+
+## Multi-run logarithmic catalog location table and handover prestaging (2026-12-13)
+
+*Problem:* On the production FUSE authority (132M indexed blocks across ~4,100 segments), every periodic pack publication derived a new monolithic `CatalogLocationTable` (`entries: Vec<u64>`), merging and rewriting all 132M entries (~560–768 ms CPU and ~2.11 GB spare allocation = 4.22 GB peak RAM every 10–25 s). Simultaneously, `rotation.prepare` held the authority mutex while opening/syncing the successor WAL, waiting on the WAL durability barrier, and executing two consecutive CONTROL fsyncs (`flush_dirty_control` + handover `publish_control`), causing 1.2–4.5 s foreground stalls whenever `backup_copy` contended on the same mount (511 persistent `tofu-db-backup-*` threads whose `ForegroundShare` meter did not see `STAGE_WAL_BARRIER_WAIT`).
+
+*Decision:*
+- **`CatalogLocationTable` (`packages/tofu-db/src/payload_segment.rs`)**: Replace the single sorted `Vec<u64>` with Bentley-Saxe logarithmic runs (`runs: Vec<(usize, Arc<LocationRun>)>`, strictly descending run sizes, at most `ceil(log2(blocks))` runs, zero tuning parameters). Pure segment additions share every untouched `Arc<LocationRun>` zero-copy and sort only the newly added segment(s), merging adjacent runs only when `runs[k - 1].entries.len() <= runs[k].entries.len()`. Segment drops rebuild only the affected run(s), reusing retired spare allocations via `Arc::try_unwrap`. Lookup binary-searches each run with the existing `byte_starts` slice table and preserves the exact same `CatalogLookup` soundness invariants.
+- **Off-mutex handover prestaging & atomic CONTROL tip+seal (`packages/tofu-db/src/engine.rs`, `authority.rs`, `control.rs`, `daemon.rs`)**: `daemon.rs` inspects a lock-cheap `rotation_handover_prestage_plan()`, drops the authority mutex to pre-create/fsync the successor WAL and await the current WAL sync barrier off-mutex, then re-acquires the mutex to finish `rotation.prepare`. `ControlFile::publish` permits `sealing_current` to atomically fold dirty durable-tip advancement (`next.durable_sequence >= current.durable_sequence`) with sealing the active WAL, cutting handover CONTROL fsyncs inside the authority mutex from two to one while preserving identical crash recovery and `abandon_if_uncovered` semantics.
+- **Backup mount backoff & idle thread retirement (`packages/tofu-db/src/fsync_stats.rs`, `backup_copy.rs`)**: Include `STAGE_WAL_BARRIER_WAIT` in `ForegroundCounters::wait_nanos` so `ForegroundShare` backs off backup concurrency during foreground WAL stalls. Retire excess `tofu-db-backup-copy` workers when `schedule.workers > worker_limit()` and retire idle `tofu-db-backup-sync` shard threads after `STOP_POLL` when `requested == durable`, respawning on demand.
+
+*Alternatives rejected:*
+- Fixed-size delta buffer / compaction threshold for `CatalogLocationTable`: introduces tuning hyperparameters (violates standing design principle 5). Bentley-Saxe strict doubling requires zero tuning knobs.
+- Keeping a pool of pre-allocated WAL files or background threads across idle windows: retains unneeded FDs/threads on FUSE mounts.
+
+*Verification:* `block::tests::derived_catalog_locations_equal_a_fresh_build_of_each_publication`, `block::tests::derivations_write_into_the_retired_table_once_no_reader_holds_it`, `payload_segment::tests::location_candidates_resolve_prefix_collisions_by_the_full_index_id`, `control::tests::*`, `engine::tests::a_rotation_handover_whose_wal_barrier_misses_the_deadline_is_abandoned_without_latching`, `backup_copy::tests::*`.
+
+## Cold-startup read-hint remapping and priority seeding (2026-12-17)
+
+*Problem:* Across three consecutive production restarts, the synchronous startup `trash_migration_check` (`packages/tofu-db/src/daemon.rs`, `packages/tofu-db/src/conversation_header/trash_migration.rs`) took 2,437 ms, 1,625 ms, and 1,292 ms before readiness while the other six startup spans totaled 5 ms. Because the guard runs before online GC builds `CatalogLocationTable` and `packed_filter` (~30 s later), any packed entity B+Tree page absent from `payload-read-hints.cache` (bounded by `MAX_PERSISTED_PAYLOAD_HINTS = 65536`) fell through to unindexed `payload_segment_candidates` min/max probes over uniformly distributed BLAKE3 IDs. Hints missed on every restart because (1) `locate_in_published_catalog` hits never record into `read_hints`, (2) full-catalog merges and newly verified segments re-inserted whole-segment ID lists into the FIFO and flushed older root/internal/leaf pages, (3) direct manifest swaps replacing dropped segments without prior `verify_payload_segment` left hinted `BlockId`s pointing at retired segment IDs, (4) decoded entity pages are evicted from `BlockPayloadCache` upon admission into `DecodedPageCache`, and (5) `get_uncached` probed `get_from_history_with_lookup` before `get_from_read_hint` or the loose copy even when no `CatalogLocationTable` was published yet. Separately, the section between `trash_migration_check` and `configure_blob_codecs` in `packages/tofu-db/src/daemon.rs` (`configure_timer_live_capacity` and startup observer capture) lacked a `lifecycle_step` span, leaving a 411 ms gap (52 ms on the next boot) unattributed.
+
+*Decision:* Preserve and seed exact `BlockId -> segment_id` hints with zero hot-path locks and zero new tuning hyperparameters (reusing `MAX_PERSISTED_PAYLOAD_HINTS` and the existing probe-derived `PayloadHints` capacity), while keeping `require_no_pending` intact on the readiness path:
+
+- **In-place remapping on segment replacement (`packages/tofu-db/src/payload_hints.rs`, `packages/tofu-db/src/block.rs`):** In `install_covering_payload_segment`, an exact-union merge (`is_exact_union`) calls `PayloadHints::remap_segment` to update existing hints of the merged-away base segment in place without evicting unrelated hints, and calls `remember` only for the newly added chunk. In `install_payload_manifest_inner`, whenever a catalog swap drops and adds segments while `read_hints` still names any dropped segment, `evict_payloads_of_dropped_segments` collects remapped `(BlockId, segment_id)` pairs during the verified-index pass over added segments (reusing the pass when `BlockPayloadCache` is non-empty; scanning only added segments whose `[first_block_id, last_block_id]` overlaps the dropped-hinted span when empty, ignoring read faults for optional hints) and applies `PayloadHints::remap_existing_from` so hints concurrently moved to a non-dropped segment are never overwritten.
+- **Zero-extra-lock tracking of decoded entity and boot-priority pages (`packages/tofu-db/src/block.rs`, `packages/tofu-db/src/engine.rs`, `packages/tofu-db/src/conversation_header/trash_migration.rs`, `packages/tofu-db/src/daemon.rs`):** `BlockPayloadCache` retains two bounded FIFO sets (`decoded_entity_pages` updated inside the existing `evict_cached_block` write lock when `DecodedPageCache` admits a page; `boot_priority_pages` populated on shutdown by `trash_migration::record_pending_check_page_hints` using scan-free `BlockStore::get_without_catalog_scan` and by `Engine::drop` with `history_manifest_block_id`, `payload_index_root_id`, and `authority_state_root`). Both reuse `MAX_PERSISTED_PAYLOAD_HINTS` and are advisory only (never durability or dedupe witnesses).
+- **Tiered deterministic shutdown seeding (`BlockStore::save_read_hints`):** Before saving `payload-read-hints.cache`, `BlockStore` snapshots `read_hints`, the installed `PayloadManifest`, `CatalogLocationTable`, and `BlockPayloadCache` separately (never holding two store locks simultaneously), resolves candidates in deterministic priority order — `boot_priority_pages` (newest), `decoded_entity_pages`, cached `BlockPayloadCache` payloads (CLOCK-referenced before unreferenced), then existing `read_hints` (keeping live entries, re-resolving stale dropped-segment entries, and dropping unresolvable deleted entries) — and writes them with highest priority at the trailing (newest) end via `PayloadHints::replace_ordered` so they survive both FIFO trimming and the narrower initial-open `PayloadHints::load` budget before `configure_write_path_budgets`. Single-candidate matches in `CatalogLocationTable` resolve strictly in RAM for tiers 2–4; `boot_priority_pages` and multi-candidate 36-bit prefix collisions verify the full 32-byte ID with `PayloadSegmentStore::located_entry_names`. When no manifest is installed or the catalog publication advances concurrently, `save_read_hints` leaves existing entries untouched.
+- **Cold `HistoryRead::Point` probing (`BlockStore::get_uncached`):** While no `CatalogLocationTable` is published and a history payload catalog is installed, `HistoryRead::Point` probes `get_from_read_hint` (and, while `packed_filter.built` is false, the verified loose copy) before `get_from_history_with_lookup`, passing flags into `get_uncached_materialized_inner` so neither probe runs twice. Every copy is immutable and content-hash verified against `BlockId`; corrupt/missing loose copies and non-missing loose errors defer to the existing history/materialized fallback so error semantics are preserved. Steady-state reads (once `CatalogLocationTable` is published), `HistoryRead::Uncached`, and `HistoryRead::Recovery` remain unchanged.
+- **Startup and shutdown span coverage (`packages/tofu-db/src/daemon.rs`):** Wrap `configure_timer_live_capacity` and the surrounding startup observer capture in `lifecycle_step("startup_timing", "configure_timer_live_capacity", ...)`, and wrap shutdown `record_pending_check_page_hints` in `lifecycle_step("shutdown_timing", "trash_migration_hints", ...)`.
+
+*Alternatives rejected:*
+- Recording hints on every `locate_in_published_catalog` hit: adds a hot-path write lock on `read_hints` and causes catalog-location-disabled fallback tests to observe hidden hint hits.
+- Calling `located_entry_names` on every single-candidate match across up to 65,536 saved hints: on FUSE mounts, cold 48-byte `pread`s would turn shutdown into tens of seconds of I/O, whereas a `read_hints` entry is already advisory and verified on read (while boot-critical blocks and 36-bit prefix collisions are still checked for exact 32-byte equality).
+- Removing `require_no_pending` from the startup readiness fence: violates `packages/tofu-db/src/conversation_header/AGENTS.md`'s durability/migration safety gate.
+- Persisting `CatalogLocationTable` or raising `MAX_PERSISTED_PAYLOAD_HINTS`: adds a multi-gigabyte on-disk format or an arbitrary tuning knob when the cold-boot working set already fits in the existing 65,536-entry cache.
+
+*Verification:* `block::tests::cold_reopen_read_hints_skip_catalog_scans_and_history_lookup_after_compaction` (32 full-range segments × 64 blocks, 16-entry hint budget, 3 packed pages across 3 distinct segments covering `DecodedPageCache`-evicted, raw-cached, and directly compacted pages plus 1 loose page and an installed full-range history routing catalog) improved from `history_lookups=4 witness_checks=95 index_reads=32 index_bytes=95328 opens=34` before the fix to `history_lookups=0 witness_checks=3 index_reads=3 index_bytes=6240 opens=4` after. Also covered by `block::tests::read_hints_merge_remaps_without_evicting_and_boot_priority_survives_narrow_load`, `payload_hints::tests::remap_and_replace_preserve_order_bounds_and_dirty_flag`, and `conversation_header::trash_migration::tests::record_pending_check_page_hints_avoids_cold_catalog_scans_on_reopen`.

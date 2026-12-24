@@ -3,10 +3,12 @@
           <div id="oauthSubscriptionOverview">
             <header class="oauth-subscription-intro">
               <div class="oauth-subscription-intro-row">
-                <h2 data-i18n="settings.oauthTitle">订阅登录</h2>
+                <div class="oauth-subscription-intro-text">
+                  <h2 data-i18n="settings.oauthTitle">订阅登录</h2>
+                  <p class="oauth-subscription-subtitle" data-i18n="settings.oauthPageDesc">连接一个订阅，管理它的账号、额度与用量。</p>
+                </div>
                 <p id="oauthDirectorySummary" class="oauth-directory-summary" role="status"></p>
               </div>
-              <p class="oauth-subscription-subtitle" data-i18n="settings.oauthPageDesc">连接一个订阅，管理它的账号、额度与用量。</p>
             </header>
             <section id="oauthSubscriptionValue" class="oauth-value" hidden>
               <header class="oauth-value-head">
@@ -17,6 +19,12 @@
                   <p id="oauthSubscriptionValueRate"></p>
                 </details>
               </header>
+              <div id="oauthSubscriptionValueColumns" class="oauth-value-columns" aria-hidden="true" hidden>
+                <span data-i18n="settings.subscriptionValueColSub">订阅</span>
+                <span data-i18n="settings.subscriptionValueUnitCostLabel">单位成本</span>
+                <span data-i18n="settings.subscriptionValueTokensLabel">近 30 天用量</span>
+                <span data-i18n="settings.subscriptionValueQuotaUsedLeft">已用 / 剩余</span>
+              </div>
               <ol id="oauthSubscriptionValueRanked" class="oauth-value-list" role="list"></ol>
               <div id="oauthSubscriptionValueZero" class="oauth-value-group" hidden>
                 <h4 class="oauth-value-group-title" data-i18n="settings.subscriptionValueZeroTitle">已定价，但本期未使用</h4>
@@ -29,15 +37,41 @@
               <div id="oauthSubscriptionUsageStatus" class="oauth-value-status" role="status" hidden></div>
               <div id="oauthSubscriptionValueStatus" class="oauth-value-status" role="status" hidden></div>
             </section>
-            <div class="oauth-subscription-grid oauth-subscription-directory">
-              <div id="oauthSignInTiles" class="oauth-subscription-cell-group"></div>
-              <div id="oauthPlanTiles" class="oauth-subscription-cell-group"></div>
+            <div id="oauthDirectoryFilters" class="oauth-directory-filters" role="tablist" aria-label="Subscription filters">
+              <button type="button" class="oauth-filter-pill is-active" role="tab" aria-selected="true" data-sub-filter="all" data-i18n="settings.subscriptionFilterAll">全部</button>
+              <button type="button" class="oauth-filter-pill" role="tab" aria-selected="false" data-sub-filter="connected" data-i18n="settings.subscriptionFilterConnected">已连接</button>
+              <button type="button" class="oauth-filter-pill" role="tab" aria-selected="false" data-sub-filter="signin" data-i18n="settings.subscriptionFilterSignIn">账号与 CLI</button>
+              <button type="button" class="oauth-filter-pill" role="tab" aria-selected="false" data-sub-filter="plan" data-i18n="settings.subscriptionFilterPlan">编程与 Token 套餐</button>
+            </div>
+            <div class="oauth-subscription-directory">
+              <section id="oauthSignInSection" class="oauth-directory-group">
+                <header class="oauth-directory-group-head">
+                  <div class="oauth-directory-group-title-row">
+                    <h3 class="oauth-directory-group-title" data-i18n="settings.subscriptionGroupSignInTitle">账号登录与本机 CLI</h3>
+                    <span id="oauthSignInCount" class="oauth-directory-group-count"></span>
+                  </div>
+                  <p class="oauth-directory-group-desc" data-i18n="settings.subscriptionGroupSignInDesc">通过官方 OAuth 授权或复用本机已登录 CLI，直接调用官方订阅额度。</p>
+                </header>
+                <div id="oauthSignInTiles" class="oauth-subscription-grid"></div>
+              </section>
+              <section id="oauthPlanSection" class="oauth-directory-group">
+                <header class="oauth-directory-group-head">
+                  <div class="oauth-directory-group-title-row">
+                    <h3 class="oauth-directory-group-title" data-i18n="settings.subscriptionGroupPlanTitle">编程与 Token 套餐</h3>
+                    <span id="oauthPlanCount" class="oauth-directory-group-count"></span>
+                  </div>
+                  <p class="oauth-directory-group-desc" data-i18n="settings.subscriptionGroupPlanDesc">填写各云厂商专属 Coding Plan / Token Plan 密钥，支持多账号轮换与 API 增金溢流。</p>
+                </header>
+                <div id="oauthPlanTiles" class="oauth-subscription-grid"></div>
+              </section>
+              <section id="oauthLocalClisHubSection" class="oauth-directory-group" hidden></section>
+              <p id="oauthFilterEmpty" class="oauth-filter-empty" hidden data-i18n="settings.subscriptionFilterEmpty">当前筛选条件下暂无订阅。</p>
             </div>
             <p id="oauthPlanFeedback" class="oauth-provider-desc" role="status"></p>
           </div>
           <div id="oauthSubscriptionDetail" hidden>
             <div id="oauthSubscriptionBack" class="oauth-subscription-back"></div>
-            <section id="oauthDetailClaude" data-subscription-brand="claude" data-subscription-method="oauth" hidden>
+            <section id="oauthDetailClaude" class="oauth-detail-stack" data-subscription-brand="claude" data-subscription-method="oauth" hidden>
               <div class="oauth-provider-card" id="oauthClaudeCard">
                 <div class="oauth-provider-header">
                   <span class="oauth-provider-icon" aria-hidden="true" data-subscription-detail-icon></span>
@@ -55,6 +89,8 @@
                   </div>
                   <div class="oauth-egress-line" id="oauthClaudeEgress" style="display:none"></div>
                 </div>
+                <div class="oauth-guide-host" id="oauthClaudeGuide"></div>
+                <div class="oauth-quota" id="oauthClaudeQuota" aria-live="polite" style="display:none"></div>
                 <div class="oauth-manual-fallback" id="oauthClaudeManual" style="display:none">
                   <p class="oauth-manual-hint" data-i18n="settings.oauthManualAction">需要你继续操作：打开下面的官方授权页。</p>
                   <div class="oauth-inline-row">
@@ -72,10 +108,11 @@
                   </div>
                 </div>
               </div>
+              <section class="oauth-cli-host" id="oauthClaudeCli"></section>
               <section class="oauth-credit-host" id="oauthClaudeCredit"></section>
             </section>
 
-            <section id="oauthDetailCodex" data-subscription-brand="openai" data-subscription-method="oauth" hidden>
+            <section id="oauthDetailCodex" class="oauth-detail-stack" data-subscription-brand="openai" data-subscription-method="oauth" hidden>
               <div class="oauth-provider-card" id="oauthCodexCard">
                 <div class="oauth-provider-header">
                   <span class="oauth-provider-icon" aria-hidden="true" data-subscription-detail-icon></span>
@@ -94,6 +131,7 @@
                   </div>
                   <div class="oauth-egress-line" id="oauthCodexEgress" style="display:none"></div>
                 </div>
+                <div class="oauth-guide-host" id="oauthCodexGuide"></div>
                 <div class="oauth-quota" id="oauthCodexQuota" aria-live="polite" style="display:none"></div>
                 <div class="oauth-reset-offer" id="oauthCodexResetOffer" aria-live="polite" style="display:none"></div>
                 <div class="oauth-manual-fallback" id="oauthCodexDevice" style="display:none">
@@ -122,10 +160,11 @@
               </div>
 
               <section class="oauth-provider-card oauth-account-panel" id="oauthCodexAccounts"></section>
+              <section class="oauth-cli-host" id="oauthCodexCli"></section>
               <section class="oauth-credit-host" id="oauthCodexCredit"></section>
             </section>
 
-            <section id="oauthDetailCatpaw" data-subscription-brand="catpaw" data-subscription-method="local" hidden>
+            <section id="oauthDetailCatpaw" class="oauth-detail-stack" data-subscription-brand="catpaw" data-subscription-method="local" hidden>
               <div class="oauth-provider-card" id="oauthCatpawCard">
                 <div class="oauth-provider-header">
                   <span class="oauth-provider-icon" aria-hidden="true" data-subscription-detail-icon></span>
@@ -137,19 +176,21 @@
                     <button class="btn-small btn-danger" id="oauthCatpawDisconnectBtn" data-tofu-action="_catpawDisconnect()" style="display:none" data-i18n="settings.oauthDisconnect">断开连接</button>
                   </div>
                 </div>
+                <div class="oauth-guide-host" id="oauthCatpawGuide"></div>
                 <p class="oauth-manual-hint" id="oauthCatpawHint" style="display:none" data-i18n="settings.oauthCatpawHint">请先安装并登录 CatPaw CLI（mc --code）。</p>
               </div>
             </section>
 
-            <section id="oauthDetailKimi" data-subscription-brand="kimi" data-subscription-method="oauth" hidden>
+            <section id="oauthDetailKimi" class="oauth-detail-stack" data-subscription-brand="kimi" data-subscription-method="plan_key" hidden>
               <div class="oauth-provider-card" id="oauthKimiCard">
                 <div class="oauth-provider-header">
                   <span class="oauth-provider-icon" id="oauthKimiIcon" aria-hidden="true" data-subscription-detail-icon></span>
                   <h3 class="oauth-provider-name" tabindex="-1" data-i18n="settings.oauthProviderKimi">Kimi Code</h3>
-                  <span class="oauth-account-method" data-i18n="settings.subscriptionAccountMethodOauth">账号登录</span>
+                  <span class="oauth-account-method" data-i18n="settings.subscriptionAccountMethodKey">套餐 Key</span>
                   <span class="oauth-status-badge" id="oauthKimiStatus" data-i18n="settings.notLoggedIn">未连接</span>
                   <div class="oauth-provider-actions">
-                    <button class="btn-small btn-primary" id="oauthKimiLoginBtn" data-tofu-action="_kimiDeviceLogin()" data-i18n="settings.oauthDeviceLogin">设备码登录</button>
+                    <a class="oauth-header-link-pill" href="https://www.kimi.com/code/console" target="_blank" rel="noopener noreferrer" data-i18n="settings.subscriptionPlanGetKey">获取 Key</a>
+                    <a class="oauth-header-link-pill" href="https://www.kimi.com/code/docs/en/kimi-code/models.html" target="_blank" rel="noopener noreferrer" data-i18n="settings.subscriptionPlanTerms">套餐说明</a>
                     <button class="btn-small btn-danger" id="oauthKimiLogoutBtn" data-tofu-action="_kimiLogout()" style="display:none" data-i18n="settings.oauthDisconnect">断开连接</button>
                   </div>
                 </div>
@@ -158,22 +199,12 @@
                     <span class="oauth-email" id="oauthKimiExpiry"></span>
                   </div>
                 </div>
-                <div class="oauth-manual-fallback" id="oauthKimiDevice" style="display:none">
-                  <p class="oauth-manual-hint" data-i18n="settings.oauthKimiDeviceHint">在任意设备（含手机）的浏览器打开 Kimi 授权页，确认下面的设备码后会自动连接：</p>
-                  <div class="oauth-inline-row oauth-device-code-row">
-                    <code id="oauthKimiDeviceCode" class="oauth-device-code"></code>
-                    <button class="btn-small" data-tofu-action="_kimiCopyDeviceCode(this)" data-i18n="settings.oauthCopyCode">复制</button>
-                  </div>
-                  <div class="oauth-inline-row">
-                    <a href="https://www.kimi.com/code" id="oauthKimiDeviceLink" target="_blank" rel="noopener" class="btn-small btn-primary oauth-link-button" data-i18n="settings.oauthDeviceOpenPage">打开授权页</a>
-                    <span class="oauth-manual-hint" data-i18n="settings.oauthDeviceWaiting">等待授权中，完成后会自动连接…</span>
-                  </div>
-                </div>
+                <div class="oauth-guide-host" id="oauthKimiGuide"></div>
               </div>
               <section class="oauth-provider-card oauth-account-panel" id="oauthKimiPlanAccounts"></section>
               <section class="oauth-credit-host" id="oauthKimiCredit"></section>
             </section>
-            <section id="oauthDetailAntigravity" data-subscription-brand="antigravity" data-subscription-method="local_cli" hidden>
+            <section id="oauthDetailAntigravity" class="oauth-detail-stack" data-subscription-brand="antigravity" data-subscription-method="local_cli" hidden>
               <section class="oauth-credit-host" id="oauthAntigravityCredit"></section>
             </section>
             <div id="oauthPlanKeyCards"></div>

@@ -1,6 +1,6 @@
 //! Hybrid lexical retrieval scoring, deduplication, and selection.
 //!
-//! Pure-Rust parity port of `lib/knowledge/search.py`.
+//! Pure-Rust parity port of `packages/tofu-knowledge-studio/src`.
 
 use crate::error::StudioResult;
 use crate::knowledge::chunking::py_trim;
@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 pub const CANDIDATE_LIMIT: usize = 80;
 pub const RESULT_LIMIT: usize = 6;
-const MAX_RESULT_CHARS: usize = 14_000;
+pub const MAX_RESULT_CHARS: usize = 14_000;
 
 const QUESTION_FILLERS: &[&str] = &[
     "能不能",
@@ -115,13 +115,12 @@ fn focus_tokens(query: &str, fallback: &[String]) -> Vec<String> {
     }
 }
 
-fn expanded_tokens(query: &str, original: &[String]) -> Vec<String> {
-    let compact = normalized(query);
+fn expanded_tokens(compact: &str, original: &[String]) -> Vec<String> {
     let mut expanded: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = original.iter().cloned().collect();
 
     for (triggers, related) in QUERY_EXPANSION_GROUPS {
-        if !triggers.iter().any(|t| compact.contains(&normalized(t))) {
+        if !triggers.iter().any(|t| compact.contains(*t)) {
             continue;
         }
         for term in *related {
@@ -138,49 +137,46 @@ fn expanded_tokens(query: &str, original: &[String]) -> Vec<String> {
     expanded
 }
 
-/// RPC: `knowledge_search_prepare_query`
-pub fn op_prepare_query(payload: &Value) -> StudioResult<Value> {
-    let raw_query = payload.get("query").and_then(Value::as_str).unwrap_or("");
-    let query = py_trim(raw_query);
-    if query.is_empty() {
-        return Ok(json!({
-            "query": "",
-            "tokens": [],
-            "expanded_tokens": [],
-            "candidate_tokens": [],
-            "candidate_limit": CANDIDATE_LIMIT,
-        }));
-    }
-    let original_tokens = search_tokens(query, Some(32));
-    if original_tokens.is_empty() {
-        return Ok(json!({
-            "query": query,
-            "tokens": [],
-            "expanded_tokens": [],
-            "candidate_tokens": [],
-            "candidate_limit": CANDIDATE_LIMIT,
-        }));
-    }
-    let tokens = focus_tokens(query, &original_tokens);
-    let expanded = expanded_tokens(query, &original_tokens);
+#[derive(Default)]
+pub struct QueryTerms {
+    pub tokens: Vec<String>,
+    pub expanded: Vec<String>,
+    pub candidates: Vec<String>,
+}
 
-    let mut candidate_tokens: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for t in tokens
+/// Keep focus, expansion and original tokens in their first-seen order.
+/// Callers supply their established case folding for matching expansion triggers.
+pub fn query_terms(query: &str, compact: &str) -> QueryTerms {
+    let original = search_tokens(query, Some(32));
+    if original.is_empty() {
+        return QueryTerms::default();
+    }
+    let tokens = focus_tokens(query, &original);
+    let expanded = expanded_tokens(compact, &original);
+    let mut seen = HashSet::new();
+    let candidates = tokens
         .iter()
-        .chain(expanded.iter())
-        .chain(original_tokens.iter())
-    {
-        if seen.insert(t.clone()) {
-            candidate_tokens.push(t.clone());
-        }
+        .chain(&expanded)
+        .chain(&original)
+        .filter(|term| seen.insert(term.as_str()))
+        .cloned()
+        .collect();
+    QueryTerms {
+        tokens,
+        expanded,
+        candidates,
     }
+}
 
+/// RPC: knowledge_search_prepare_query
+pub fn op_prepare_query(payload: &Value) -> StudioResult<Value> {
+    let query = py_trim(payload.get("query").and_then(Value::as_str).unwrap_or(""));
+    let terms = query_terms(query, &normalized(query));
     Ok(json!({
         "query": query,
-        "tokens": tokens,
-        "expanded_tokens": expanded,
-        "candidate_tokens": candidate_tokens,
+        "tokens": terms.tokens,
+        "expanded_tokens": terms.expanded,
+        "candidate_tokens": terms.candidates,
         "candidate_limit": CANDIDATE_LIMIT,
     }))
 }
@@ -196,48 +192,110 @@ fn evidence_text(text: &str) -> String {
         .collect()
 }
 
-fn shingles(value: &str, width: usize) -> HashSet<String> {
-    let chars: Vec<char> = value.chars().take(6000).collect();
-    let mut out = HashSet::new();
-    if chars.len() <= width {
-        if !chars.is_empty() {
-            out.insert(chars.into_iter().collect());
-        }
-        return out;
-    }
-    for window in chars.windows(width) {
-        out.insert(window.iter().collect());
-    }
-    out
+const SHINGLE_WIDTH: usize = 5;
+type Shingle = [char; SHINGLE_WIDTH];
+
+struct Evidence {
+    text: String,
+    len: usize,
+    shingles: std::cell::OnceCell<HashSet<Shingle>>,
 }
 
-fn near_duplicate(left: &str, right: &str) -> bool {
-    let a = evidence_text(left);
-    let b = evidence_text(right);
-    if a.is_empty() || b.is_empty() {
-        return false;
+impl Evidence {
+    fn new(text: String) -> Self {
+        Self {
+            len: text.chars().count(),
+            text,
+            shingles: Default::default(),
+        }
     }
-    let a_len = a.chars().count();
-    let b_len = b.chars().count();
-    let (shorter, shorter_len, longer) = if a_len <= b_len {
-        (&a, a_len, &b)
-    } else {
-        (&b, b_len, &a)
-    };
-    if shorter_len >= 80 && longer.contains(shorter.as_str()) {
-        return true;
+
+    fn shingles(&self) -> &HashSet<Shingle> {
+        self.shingles.get_or_init(|| {
+            let chars: Vec<_> = self.text.chars().take(6000).collect();
+            chars
+                .windows(SHINGLE_WIDTH)
+                .map(|window| std::array::from_fn(|i| window[i]))
+                .collect()
+        })
     }
-    let a_shingles = shingles(&a, 5);
-    let b_shingles = shingles(&b, 5);
-    if a_shingles.is_empty() || b_shingles.is_empty() {
-        return a == b;
+
+    fn near_duplicate(&self, other: &Self) -> bool {
+        let (short, long) = if self.len <= other.len {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        if short.len == 0 {
+            return false;
+        }
+        if short.text == long.text {
+            return true;
+        }
+        if short.len < SHINGLE_WIDTH {
+            return false;
+        }
+        if short.len >= 80 && long.text.contains(&short.text) {
+            return true;
+        }
+        let a = short.shingles();
+        let b = long.shingles();
+        let overlap = a.intersection(b).count();
+        let containment = overlap as f64 / a.len().min(b.len()) as f64;
+        let jaccard = overlap as f64 / (a.len() + b.len() - overlap) as f64;
+        containment >= 0.84 || jaccard >= 0.72
     }
-    let overlap = a_shingles.intersection(&b_shingles).count();
-    let min_len = a_shingles.len().min(b_shingles.len());
-    let union_len = a_shingles.len() + b_shingles.len() - overlap;
-    let containment = overlap as f64 / min_len as f64;
-    let jaccard = overlap as f64 / union_len as f64;
-    containment >= 0.84 || jaccard >= 0.72
+}
+
+/// Scope evidence to a single search. Compare full candidates with the actual
+/// (possibly shortened) excerpts returned to the reader, preserving rank order.
+pub struct RankedExcerpts {
+    normalize: fn(&str) -> String,
+    entries: Vec<(Map<String, Value>, Evidence)>,
+}
+
+impl RankedExcerpts {
+    pub fn new(normalize: fn(&str) -> String) -> Self {
+        Self {
+            normalize,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn merge_duplicate(&mut self, text: &str, assets: &mut Vec<Value>) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let candidate = Evidence::new((self.normalize)(text));
+        let Some((entry, _)) = self
+            .entries
+            .iter_mut()
+            .find(|(_, existing)| candidate.near_duplicate(existing))
+        else {
+            return false;
+        };
+        if let Some(Value::Array(target)) = entry.get_mut("assets") {
+            merge_assets(target, std::mem::take(assets));
+        }
+        true
+    }
+
+    pub fn push(&mut self, entry: Map<String, Value>) -> usize {
+        let text = entry
+            .get("excerpt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let evidence = Evidence::new((self.normalize)(text));
+        self.entries.push((entry, evidence));
+        self.entries.len()
+    }
+
+    pub fn into_values(self) -> Vec<Value> {
+        self.entries
+            .into_iter()
+            .map(|(row, _)| Value::Object(row))
+            .collect()
+    }
 }
 
 fn merge_assets(target: &mut Vec<Value>, incoming: Vec<Value>) {
@@ -324,13 +382,17 @@ fn score_row(
         0.0
     };
     let bm25 = (-value_as_f64(row.get("bm25_score"))).max(0.0);
+    let vector_score = value_as_f64(row.get("vector_score")).clamp(0.0, 1.0);
+    let rrf_score = value_as_f64(row.get("rrf_score")).max(0.0);
 
     let evidence_score = (bm25 * 1_000_000.0).ln_1p()
         + coverage * 4.0
         + phrase * 4.0
         + (meta_hits as f64) * 0.9
         + semantic_coverage * 1.8
-        + (semantic_meta_hits as f64) * 0.25;
+        + (semantic_meta_hits as f64) * 0.25
+        + vector_score * 5.0
+        + (rrf_score * 60.0);
 
     let has_assets = row
         .get("assets")
@@ -443,7 +505,7 @@ pub fn op_rank_and_select(payload: &Value) -> StudioResult<Value> {
     let rows = payload
         .get("rows")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let limit_raw = value_as_i64(payload.get("limit"));
     let result_limit = (if limit_raw == 0 && payload.get("limit").is_none() {
@@ -455,11 +517,11 @@ pub fn op_rank_and_select(payload: &Value) -> StudioResult<Value> {
 
     let compact_query = normalized(query);
 
-    let mut scored: Vec<(f64, String, i64, Map<String, Value>)> = Vec::with_capacity(rows.len());
+    let mut scored: Vec<(f64, String, i64, &Map<String, Value>)> = Vec::with_capacity(rows.len());
     let mut doc_ids: HashSet<String> = HashSet::new();
     for row_val in rows {
         if let Value::Object(row) = row_val {
-            let s = score_row(&row, &compact_query, &tokens, &expanded);
+            let s = score_row(row, &compact_query, &tokens, &expanded);
             let name = value_as_str(row.get("name"));
             let ordinal = value_as_i64(row.get("ordinal"));
             let doc_id = value_as_str(row.get("document_id"));
@@ -478,7 +540,7 @@ pub fn op_rank_and_select(payload: &Value) -> StudioResult<Value> {
     let candidate_doc_count = doc_ids.len().max(1);
     let per_doc_limit = 2usize.max(result_limit.div_ceil(candidate_doc_count));
 
-    let mut results: Vec<Map<String, Value>> = Vec::new();
+    let mut results = RankedExcerpts::new(evidence_text);
     let mut warnings: Vec<String> = Vec::new();
     let mut per_doc: HashMap<String, usize> = HashMap::new();
     let mut per_section: HashMap<(String, String), usize> = HashMap::new();
@@ -498,12 +560,12 @@ pub fn op_rank_and_select(payload: &Value) -> StudioResult<Value> {
         if !section_key.1.is_empty() && *per_section.get(&section_key).unwrap_or(&0) >= 2 {
             continue;
         }
-        let excerpt_full = neighbor_context(&row);
+        let excerpt_full = neighbor_context(row);
         let excerpt_trimmed = py_trim(&excerpt_full);
         if excerpt_trimmed.is_empty() {
             continue;
         }
-        let public_assets: Vec<Value> = row
+        let mut public_assets: Vec<Value> = row
             .get("assets")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -514,16 +576,7 @@ pub fn op_rank_and_select(payload: &Value) -> StudioResult<Value> {
             })
             .unwrap_or_default();
 
-        if let Some(dup) = results.iter_mut().find(|existing| {
-            let ex = existing
-                .get("excerpt")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            near_duplicate(excerpt_trimmed, ex)
-        }) {
-            if let Some(Value::Array(ref mut target_assets)) = dup.get_mut("assets") {
-                merge_assets(target_assets, public_assets);
-            }
+        if results.merge_duplicate(excerpt_trimmed, &mut public_assets) {
             continue;
         }
 
@@ -546,18 +599,18 @@ pub fn op_rank_and_select(payload: &Value) -> StudioResult<Value> {
         entry.insert("excerpt".into(), Value::String(excerpt));
         entry.insert("score".into(), json!(py_round(score, 4)));
         entry.insert("assets".into(), Value::Array(public_assets));
-        results.push(entry);
+        let count = results.push(entry);
 
         total_chars += excerpt_chars;
         *per_doc.entry(doc_id).or_insert(0) += 1;
         *per_section.entry(section_key).or_insert(0) += 1;
-        if results.len() >= result_limit {
+        if count >= result_limit {
             break;
         }
     }
 
     Ok(json!({
-        "results": results.into_iter().map(Value::Object).collect::<Vec<_>>(),
+        "results": results.into_values(),
         "warnings": warnings,
     }))
 }
@@ -565,6 +618,31 @@ pub fn op_rank_and_select(payload: &Value) -> StudioResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_matching_evidence_is_merged_and_first_occurrence_wins() {
+        let rows: Vec<_> = ["a", "ab", "ab", "中文短句测试", "中文短句测试", "中文短句差异"]
+            .iter().enumerate().map(|(i, text)| json!({
+                "document_id":i.to_string(), "name":i.to_string(), "ordinal":0, "content":text, "bm25_score":-1
+            })).collect();
+        let out = op_rank_and_select(&json!({"query":"", "rows":rows})).unwrap();
+        let mut ids: Vec<_> = out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["evidence_id"].as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["0:0", "1:0", "3:0", "5:0"]);
+    }
+
+    #[test]
+    fn query_terms_keep_identifier_parts_then_cjk_grams_without_duplicates() {
+        let out = op_prepare_query(&json!({"query": "你好中 ToFu-db tofu DB"})).unwrap();
+        let terms = json!(["tofu-db", "tofu", "db", "你好", "好中", "你好中"]);
+        assert_eq!(out["tokens"], terms);
+        assert_eq!(out["candidate_tokens"], terms);
+    }
 
     #[test]
     fn test_prepare_query_expands_install_software_and_strips_fillers() {
@@ -632,5 +710,148 @@ mod tests {
             results[0]["assets"][0]["url"],
             "/api/v4/knowledge/assets/asset-1"
         );
+    }
+
+    #[test]
+    fn test_prepare_query_empty_punctuation_and_filler_fallback() {
+        let empty = op_prepare_query(&json!({"query": "   \n\t  "})).unwrap();
+        assert_eq!(empty["query"], "");
+        assert_eq!(empty["tokens"], json!([]));
+        assert_eq!(empty["candidate_limit"], CANDIDATE_LIMIT);
+
+        let punct = op_prepare_query(&json!({"query": "!!! ??? ---"})).unwrap();
+        assert_eq!(punct["tokens"], json!([]));
+        assert_eq!(punct["candidate_tokens"], json!([]));
+
+        // Filler-only query falls back to original tokens instead of returning empty
+        let filler_only = op_prepare_query(&json!({"query": "是什么"})).unwrap();
+        assert!(filler_only["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "是什么" || t == "什么"));
+
+        // English software + setup triggers both expansion groups
+        let en = op_prepare_query(&json!({"query": "install software"})).unwrap();
+        let expanded: Vec<&str> = en["expanded_tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(expanded.contains(&"app"));
+        assert!(expanded.contains(&"配置"));
+    }
+
+    #[test]
+    fn test_rank_and_select_scoring_caps_neighbor_context_and_asset_warnings() {
+        let rows = json!([
+            {
+                "document_id": "doc-1",
+                "name": "guide.md",
+                "ordinal": 0,
+                "section": "Setup",
+                "location": "line 1",
+                "content": "Install VPN client immediately.",
+                "next_section": "Setup",
+                "next_content": "Then verify SSO token.",
+                "bm25_score": -1.5,
+                "assets": [{
+                    "id": "img-1",
+                    "pages_json": "{bad-json",
+                    "bbox_json": "not-json"
+                }]
+            },
+            {
+                "document_id": "doc-1",
+                "name": "guide.md",
+                "ordinal": 1,
+                "section": "Setup",
+                "location": "line 20",
+                "content": "VPN client certificate check for corporate laptops.",
+                "next_section": "OtherSection",
+                "next_content": "Should not merge across different sections.",
+                "bm25_score": -1.0,
+                "assets": []
+            },
+            {
+                "document_id": "doc-1",
+                "name": "guide.md",
+                "ordinal": 2,
+                "section": "Setup",
+                "location": "line 40",
+                "content": "Third chunk in same section must be capped at two per section.",
+                "bm25_score": -0.9,
+                "assets": []
+            },
+            {
+                "document_id": "doc-2",
+                "name": "visual.pdf",
+                "ordinal": 0,
+                "section": "Diagram",
+                "location": "page 2",
+                "content": "Visual evidence: Install VPN client diagram",
+                "bm25_score": -1.5,
+                "assets": [{"id": "img-2", "pages_json": "[2]", "bbox_json": "[0,0,10,10]"}]
+            },
+            {
+                "document_id": "doc-3",
+                "name": "irrelevant.txt",
+                "ordinal": 0,
+                "section": "Misc",
+                "location": "line 1",
+                "content": "Completely unrelated cafeteria menu.",
+                "bm25_score": 0.0,
+                "assets": []
+            }
+        ]);
+
+        let out = op_rank_and_select(&json!({
+            "query": "Install VPN client",
+            "tokens": ["install", "vpn", "client"],
+            "expanded_tokens": [],
+            "rows": rows,
+            "limit": 100, // clamped to 10
+        }))
+        .unwrap();
+
+        let results = out["results"].as_array().unwrap();
+        // doc-3 has score 0.0 (excluded), doc-1 ordinal 2 excluded by per-section cap of 2
+        assert_eq!(results.len(), 3);
+        // Non-visual text chunk outranks identical-BM25 visual proxy (0.8x multiplier)
+        assert_eq!(results[0]["evidence_id"], "doc-1:0");
+        assert!(results[0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("Then verify SSO token."));
+        // Second chunk in Setup does NOT merge different next_section
+        let second = results
+            .iter()
+            .find(|r| r["evidence_id"] == "doc-1:1")
+            .expect("doc-1:1 kept");
+        assert!(!second["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("Should not merge"));
+        // doc-2 visual proxy kept with valid parsed pages/bbox
+        let visual = results
+            .iter()
+            .find(|r| r["evidence_id"] == "doc-2:0")
+            .expect("doc-2:0 kept");
+        assert_eq!(visual["assets"][0]["pages"], json!([2]));
+        assert_eq!(visual["assets"][0]["bbox"], json!([0, 0, 10, 10]));
+        assert!(results[0]["score"].as_f64().unwrap() > visual["score"].as_f64().unwrap());
+
+        // Malformed pages_json & bbox_json produce two warnings
+        let warnings = out["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("invalid pages metadata"));
+        assert!(warnings[1]
+            .as_str()
+            .unwrap()
+            .contains("invalid bounding-box metadata"));
     }
 }

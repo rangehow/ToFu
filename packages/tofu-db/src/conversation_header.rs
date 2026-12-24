@@ -4,7 +4,6 @@
 //! document, and reconstructible search-dirty marker. Callers enter only through
 //! the bounded Transaction IR steps; physical namespaces are not public API.
 
-pub(crate) mod migration;
 pub(crate) mod recency;
 pub(crate) mod trash_migration;
 
@@ -21,11 +20,13 @@ use crate::generated_tofudb_ir::{
     CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE,
     CONVERSATION_ACTIVITY_CANDIDATE_STATE_NAMESPACE, CONVERSATION_COUNT_NAMESPACE,
     CONVERSATION_DOCUMENT_NAMESPACE, CONVERSATION_EXECUTION_EPOCH_NAMESPACE,
+    CONVERSATION_FOLDER_INDEX_NAMESPACE, CONVERSATION_FOLDER_INDEX_STATE_NAMESPACE,
     CONVERSATION_ID_CLAIM_NAMESPACE, CONVERSATION_SEARCH_DIRTY_NAMESPACE,
     CONVERSATION_TRASH_AGE_INDEX_NAMESPACE, CONVERSATION_TRASH_METADATA_NAMESPACE,
     CONVERSATION_TRASH_SETTINGS_OVERLAY_NAMESPACE, CONVERSATION_UPDATED_INDEX_NAMESPACE,
     MAX_ACTIVITY_CANDIDATE_BACKFILL_ROWS_PER_TRANSACTION,
-    MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION, MAX_TASK_RESULT_CACHE_FACT,
+    MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION,
+    MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION, MAX_TASK_RESULT_CACHE_FACT,
 };
 
 pub(crate) const TENANT_GLOBAL_OWNER_ID: u64 = u64::MAX;
@@ -37,6 +38,17 @@ const ACTIVITY_CANDIDATE_STATE_MAGIC: &[u8; 8] = b"TDBACS01";
 const ACTIVITY_CANDIDATE_STATE_KEY: &[u8] = b"complete";
 const ACTIVITY_CANDIDATE_BUILDING_MAGIC: &[u8; 8] = b"TDBASB01";
 const ACTIVITY_CANDIDATE_BUILDING_KEY: &[u8] = b"building";
+const FOLDER_INDEX_MAGIC: &[u8; 8] = b"TDBFR001";
+const FOLDER_INDEX_STATE_MAGIC: &[u8; 8] = b"TDBFRS01";
+const FOLDER_INDEX_BUILDING_MAGIC: &[u8; 8] = b"TDBFRB01";
+const MAX_FOLDER_ID_CHARACTERS: usize = 512;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FolderIndexState {
+    Absent,
+    Building(Vec<u8>),
+    Complete,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ActivityCandidateIndexState {
@@ -73,6 +85,7 @@ pub(crate) struct SettingsUpdateRequest {
 pub(crate) struct MetadataUpdateRequest {
     pub conversation_id: String,
     pub title: Option<String>,
+    pub expected_title: Option<String>,
     pub updated_at_ms: Option<u64>,
     pub committed_at_ms: u64,
 }
@@ -194,8 +207,12 @@ fn key(
 fn decode_count(value: Option<Vec<u8>>) -> io::Result<u64> {
     match value {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data("conversation count is malformed")),
+        Some(value) => {
+            let bytes: [u8; 8] = value
+                .try_into()
+                .map_err(|_| invalid_data("conversation count is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -255,8 +272,12 @@ pub(crate) fn execution_epoch(
         &execution_epoch_key(transaction, conversation_id)?,
     )? {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data("conversation execution epoch is malformed")),
+        Some(value) => {
+            let bytes: [u8; 8] = value
+                .try_into()
+                .map_err(|_| invalid_data("conversation execution epoch is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -357,8 +378,16 @@ fn decode_trash_age_index_key(key: &EntityKey) -> io::Result<(u64, String)> {
     if encoded.len() < 10 {
         return Err(invalid_data("conversation trash age key is malformed"));
     }
-    let deleted_at_ms = u64::from_be_bytes(encoded[..8].try_into().unwrap());
-    let identity_bytes = u16::from_be_bytes(encoded[8..10].try_into().unwrap()) as usize;
+    let deleted_at_ms = u64::from_be_bytes(
+        encoded[..8]
+            .try_into()
+            .map_err(|_| invalid_data("conversation trash age key is malformed"))?,
+    );
+    let identity_bytes = u16::from_be_bytes(
+        encoded[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("conversation trash age key is malformed"))?,
+    ) as usize;
     if deleted_at_ms == 0 || encoded.len() != 10 + identity_bytes {
         return Err(invalid_data("conversation trash age key is malformed"));
     }
@@ -397,6 +426,14 @@ fn recoverable_ranges(
             transaction.tenant_id(),
             transaction.owner_user_id(),
             updated_at_ms,
+            conversation_id,
+        )?
+        .exact_range()?,
+    );
+    ranges.push(
+        folder_index_key(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
             conversation_id,
         )?
         .exact_range()?,
@@ -477,7 +514,11 @@ fn decode_activity_candidate_cursor(encoded: &[u8]) -> io::Result<Vec<u8>> {
             "conversation activity backfill state is malformed",
         ));
     }
-    let cursor_length = u16::from_be_bytes(encoded[8..10].try_into().unwrap()) as usize;
+    let cursor_length = u16::from_be_bytes(
+        encoded[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("conversation activity backfill state is malformed"))?,
+    ) as usize;
     if encoded.len() != 10 + cursor_length {
         return Err(invalid_data(
             "conversation activity backfill state is malformed",
@@ -583,9 +624,21 @@ fn decode_activity_candidate(encoded: &[u8]) -> io::Result<(String, u64, u64)> {
     if encoded.len() < 26 || &encoded[..8] != ACTIVITY_CANDIDATE_MAGIC {
         return Err(invalid_data("conversation activity candidate is malformed"));
     }
-    let created_at_ms = u64::from_be_bytes(encoded[8..16].try_into().unwrap());
-    let updated_at_ms = u64::from_be_bytes(encoded[16..24].try_into().unwrap());
-    let identity_bytes = u16::from_be_bytes(encoded[24..26].try_into().unwrap()) as usize;
+    let created_at_ms = u64::from_be_bytes(
+        encoded[8..16]
+            .try_into()
+            .map_err(|_| invalid_data("conversation activity candidate is malformed"))?,
+    );
+    let updated_at_ms = u64::from_be_bytes(
+        encoded[16..24]
+            .try_into()
+            .map_err(|_| invalid_data("conversation activity candidate is malformed"))?,
+    );
+    let identity_bytes = u16::from_be_bytes(
+        encoded[24..26]
+            .try_into()
+            .map_err(|_| invalid_data("conversation activity candidate is malformed"))?,
+    ) as usize;
     if encoded.len() != 26 + identity_bytes {
         return Err(invalid_data("conversation activity candidate is malformed"));
     }
@@ -642,6 +695,236 @@ fn rekey_activity_candidate_if_maintained(
             )?,
             encode_activity_candidate(conversation_id, created_at_ms, updated_at_ms)?,
         )?;
+    }
+    Ok(())
+}
+
+fn header_folder_id(header: &Map<String, Value>) -> Option<&str> {
+    let folder = header
+        .get("settings")
+        .and_then(Value::as_object)
+        .and_then(|settings| settings.get("folderId"))
+        .and_then(Value::as_str)?;
+    (!folder.is_empty()
+        && folder.chars().count() <= MAX_FOLDER_ID_CHARACTERS
+        && folder.len() <= u16::MAX as usize)
+        .then_some(folder)
+}
+
+fn folder_index_key(
+    tenant_id: u64,
+    owner_user_id: u64,
+    conversation_id: &str,
+) -> io::Result<EntityKey> {
+    EntityKey::new(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_FOLDER_INDEX_NAMESPACE,
+        conversation_id.as_bytes(),
+    )
+}
+
+fn folder_index_state_key(transaction: &AuthorityTransaction) -> io::Result<EntityKey> {
+    key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        CONVERSATION_FOLDER_INDEX_STATE_NAMESPACE,
+        ACTIVITY_CANDIDATE_STATE_KEY,
+    )
+}
+
+fn folder_index_building_key(transaction: &AuthorityTransaction) -> io::Result<EntityKey> {
+    key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        CONVERSATION_FOLDER_INDEX_STATE_NAMESPACE,
+        ACTIVITY_CANDIDATE_BUILDING_KEY,
+    )
+}
+
+fn encode_folder_membership(folder_id: Option<&str>) -> io::Result<Vec<u8>> {
+    let bytes = folder_id.map(str::as_bytes).unwrap_or(&[]);
+    let len = u16::try_from(bytes.len())
+        .map_err(|_| invalid_input("conversation folder identity exceeds its bound"))?;
+    let mut encoded = Vec::with_capacity(FOLDER_INDEX_MAGIC.len() + 2 + bytes.len());
+    encoded.extend_from_slice(FOLDER_INDEX_MAGIC);
+    encoded.extend_from_slice(&len.to_be_bytes());
+    encoded.extend_from_slice(bytes);
+    Ok(encoded)
+}
+
+fn decode_folder_membership(encoded: &[u8]) -> io::Result<Option<String>> {
+    if encoded.len() < 10 || &encoded[..8] != FOLDER_INDEX_MAGIC {
+        return Err(invalid_data("conversation folder membership is malformed"));
+    }
+    let len = u16::from_be_bytes(
+        encoded[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("conversation folder membership is malformed"))?,
+    ) as usize;
+    if encoded.len() != 10 + len {
+        return Err(invalid_data("conversation folder membership is malformed"));
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    let folder = std::str::from_utf8(&encoded[10..])
+        .map_err(|_| invalid_data("conversation folder identity is not UTF-8"))?;
+    if folder.is_empty() || folder.chars().count() > MAX_FOLDER_ID_CHARACTERS {
+        return Err(invalid_data("conversation folder membership is malformed"));
+    }
+    Ok(Some(folder.to_owned()))
+}
+
+fn encode_folder_index_cursor(cursor: &[u8]) -> io::Result<Vec<u8>> {
+    let cursor_length = u16::try_from(cursor.len())
+        .map_err(|_| invalid_data("conversation folder backfill cursor exceeds its bound"))?;
+    let mut encoded = Vec::with_capacity(10 + cursor.len());
+    encoded.extend_from_slice(FOLDER_INDEX_BUILDING_MAGIC);
+    encoded.extend_from_slice(&cursor_length.to_be_bytes());
+    encoded.extend_from_slice(cursor);
+    Ok(encoded)
+}
+
+fn decode_folder_index_cursor(encoded: &[u8]) -> io::Result<Vec<u8>> {
+    if encoded.len() < 10 || &encoded[..8] != FOLDER_INDEX_BUILDING_MAGIC {
+        return Err(invalid_data(
+            "conversation folder backfill state is malformed",
+        ));
+    }
+    let cursor_length = u16::from_be_bytes(
+        encoded[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("conversation folder backfill state is malformed"))?,
+    ) as usize;
+    if encoded.len() != 10 + cursor_length {
+        return Err(invalid_data(
+            "conversation folder backfill state is malformed",
+        ));
+    }
+    Ok(encoded[10..].to_vec())
+}
+
+fn folder_index_state(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+) -> io::Result<FolderIndexState> {
+    database.flush_deferred_indexes(transaction)?;
+    let complete = database.entity_get(transaction, &folder_index_state_key(transaction)?)?;
+    let building = database.entity_get(transaction, &folder_index_building_key(transaction)?)?;
+    match (complete, building) {
+        (None, None) => Ok(FolderIndexState::Absent),
+        (Some(value), None) if value == FOLDER_INDEX_STATE_MAGIC => Ok(FolderIndexState::Complete),
+        (None, Some(value)) => decode_folder_index_cursor(&value).map(FolderIndexState::Building),
+        (Some(_), None) => Err(invalid_data(
+            "conversation folder membership state is malformed",
+        )),
+        (Some(_), Some(_)) => Err(invalid_data(
+            "conversation folder membership states overlap",
+        )),
+    }
+}
+
+fn mark_folder_index_complete(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+) -> io::Result<()> {
+    if database
+        .entity_get(transaction, &folder_index_building_key(transaction)?)?
+        .is_some()
+    {
+        database.entity_delete(transaction, folder_index_building_key(transaction)?)?;
+    }
+    database.entity_put(
+        transaction,
+        folder_index_state_key(transaction)?,
+        FOLDER_INDEX_STATE_MAGIC.to_vec(),
+    )
+}
+
+fn put_folder_membership_value(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    folder_id: Option<&str>,
+) -> io::Result<()> {
+    database.entity_put(
+        transaction,
+        folder_index_key(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            conversation_id,
+        )?,
+        encode_folder_membership(folder_id)?,
+    )
+}
+
+fn put_folder_membership_for_header(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    header: &Map<String, Value>,
+) -> io::Result<()> {
+    put_folder_membership_value(
+        database,
+        transaction,
+        conversation_id,
+        header_folder_id(header),
+    )
+}
+
+/// Drive at most one bounded folder-membership backfill batch for an authority
+/// created before the derived index existed. The index is an additive sibling
+/// of the activity candidate index; complete owners never scan here.
+pub(super) fn advance_folder_index_backfill(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+) -> io::Result<()> {
+    let state = folder_index_state(database, transaction)?;
+    let cursor = match state {
+        FolderIndexState::Complete => return Ok(()),
+        FolderIndexState::Absent => Vec::new(),
+        FolderIndexState::Building(cursor) => cursor,
+    };
+    let tenant_id = transaction.tenant_id();
+    let owner_user_id = transaction.owner_user_id();
+    let (mut start, end) = EntityKey::prefix_range(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_DOCUMENT_NAMESPACE,
+        b"",
+    )?;
+    if !cursor.is_empty() {
+        let mut after = cursor;
+        after.push(0);
+        start = key(
+            tenant_id,
+            owner_user_id,
+            CONVERSATION_DOCUMENT_NAMESPACE,
+            &after,
+        )?;
+    }
+    let rows = database.entity_scan(
+        transaction,
+        &start,
+        &end,
+        MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION,
+    )?;
+    for (source_key, stored) in &rows {
+        let (conversation_id, header) =
+            header_from_index_value(database, tenant_id, owner_user_id, stored)?;
+        if document_key(transaction, &conversation_id)? != *source_key {
+            return Err(invalid_data(
+                "conversation folder backfill document identity is inconsistent",
+            ));
+        }
+        put_folder_membership_for_header(database, transaction, &conversation_id, &header)?;
+    }
+    if rows.len() < MAX_FOLDER_INDEX_BACKFILL_ROWS_PER_TRANSACTION {
+        mark_folder_index_complete(database, transaction)?;
+    } else if let Some((last_key, _)) = rows.last() {
+        let cursor = encode_folder_index_cursor(last_key.key_bytes())?;
+        database.entity_put(transaction, folder_index_building_key(transaction)?, cursor)?;
     }
     Ok(())
 }
@@ -984,7 +1267,7 @@ pub(crate) fn merge_task_result_cache_facts(
         parent
             .header
             .insert("settings".to_owned(), Value::Object(settings));
-        store_header(
+        let index_value = store_header(
             database,
             transaction,
             &parent.conversation_id,
@@ -992,7 +1275,6 @@ pub(crate) fn merge_task_result_cache_facts(
             parent.physical_version,
             committed_at_ms,
         )?;
-        let index_value = stored_document_envelope(database, transaction, &parent.conversation_id)?;
         database.entity_put(
             transaction,
             updated_index_key(
@@ -1129,6 +1411,7 @@ fn store_header_with_cas_read(
     Ok(stored_envelope)
 }
 
+#[cfg(test)]
 fn stored_document_envelope(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1177,14 +1460,24 @@ pub(crate) fn ensure_for_turn(
     }
     let (mut header, physical_version) = load_header(database, transaction, conversation_id)?
         .ok_or_else(|| invalid_data("turn conversation header disappeared"))?;
+    let previous_folder_id = header_folder_id(&header).map(str::to_owned);
     let mut settings = header
         .get("settings")
         .and_then(Value::as_object)
         .cloned()
         .ok_or_else(|| invalid_data("conversation settings are malformed"))?;
-    settings.extend(incoming);
+    settings.extend(
+        incoming
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     settings.remove("activeTaskId");
+    tofu_contracts::conversation_settings::normalize_conversation_model_choice(
+        &mut settings,
+        Some(&incoming),
+    );
     header.insert("settings".to_owned(), Value::Object(settings));
+    let folder_id = header_folder_id(&header).map(str::to_owned);
     store_header(
         database,
         transaction,
@@ -1193,6 +1486,9 @@ pub(crate) fn ensure_for_turn(
         physical_version,
         committed_at_ms,
     )?;
+    if folder_id != previous_folder_id {
+        put_folder_membership_value(database, transaction, conversation_id, folder_id.as_deref())?;
+    }
     Ok(())
 }
 
@@ -1218,13 +1514,39 @@ pub(crate) fn advance_for_turn(
     committed_at_ms: u64,
     increment_message_count: bool,
 ) -> io::Result<u64> {
-    advance_for_turns(
+    advance_for_turn_with_search_dirty(
+        database,
+        transaction,
+        conversation_id,
+        now_ms,
+        committed_at_ms,
+        increment_message_count,
+        true,
+    )
+}
+
+/// Variant of `advance_for_turn` allowing mid-stream non-terminal Turn deltas
+/// to advance conversation revision/recency without waking the full-text search
+/// indexer on every token (search is marked dirty on attempt start and terminal
+/// settlement).
+pub(crate) fn advance_for_turn_with_search_dirty(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    now_ms: u64,
+    committed_at_ms: u64,
+    increment_message_count: bool,
+    mark_search_dirty: bool,
+) -> io::Result<u64> {
+    advance_for_turn_changes(
         database,
         transaction,
         conversation_id,
         now_ms,
         committed_at_ms,
         u64::from(increment_message_count),
+        1,
+        mark_search_dirty,
     )
 }
 
@@ -1244,6 +1566,7 @@ pub(crate) fn advance_for_turns(
         committed_at_ms,
         added_main_turns,
         1,
+        true,
     )
 }
 
@@ -1268,9 +1591,11 @@ pub(crate) fn advance_for_turn_event_frame(
         now_ms,
         0,
         revisions,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance_for_turn_changes(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1279,6 +1604,7 @@ fn advance_for_turn_changes(
     committed_at_ms: u64,
     added_main_turns: u64,
     revisions: u64,
+    mark_search_dirty: bool,
 ) -> io::Result<u64> {
     let (mut header, physical_version) = load_header(database, transaction, conversation_id)?
         .ok_or_else(|| invalid_data("turn conversation header disappeared"))?;
@@ -1303,7 +1629,7 @@ fn advance_for_turn_changes(
     header.insert("rev".to_owned(), Value::from(revision));
     header.insert("msg_count".to_owned(), Value::from(message_count));
     header.insert("updated_at".to_owned(), Value::from(now_ms));
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         conversation_id,
@@ -1322,7 +1648,6 @@ fn advance_for_turn_changes(
             conversation_id,
         )?,
     )?;
-    let index_value = stored_document_envelope(database, transaction, conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(tenant_id, owner_user_id, now_ms, conversation_id)?,
@@ -1336,12 +1661,9 @@ fn advance_for_turn_changes(
         previous_updated_at_ms,
         now_ms,
     )?;
-    crate::search_dirty::mark(
-        database,
-        transaction,
-        CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-        conversation_id,
-    )?;
+    if mark_search_dirty {
+        crate::search_dirty::mark_recency(database, transaction, conversation_id)?;
+    }
     Ok(revision)
 }
 
@@ -1389,14 +1711,24 @@ pub(crate) fn advance_for_turn_append(
         .ok_or_else(|| invalid_data("turn conversation defaults are malformed"))?;
     if !incoming.is_empty() {
         // Preserve the legacy two-store version sequence for settings merges.
+        let previous_folder_id = header_folder_id(&header).map(str::to_owned);
         let mut settings = header
             .get("settings")
             .and_then(Value::as_object)
             .cloned()
             .ok_or_else(|| invalid_data("conversation settings are malformed"))?;
-        settings.extend(incoming);
+        settings.extend(
+            incoming
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         settings.remove("activeTaskId");
+        tofu_contracts::conversation_settings::normalize_conversation_model_choice(
+            &mut settings,
+            Some(&incoming),
+        );
         header.insert("settings".to_owned(), Value::Object(settings));
+        let folder_id = header_folder_id(&header).map(str::to_owned);
         store_header(
             database,
             transaction,
@@ -1405,6 +1737,14 @@ pub(crate) fn advance_for_turn_append(
             physical_version,
             committed_at_ms,
         )?;
+        if folder_id != previous_folder_id {
+            put_folder_membership_value(
+                database,
+                transaction,
+                conversation_id,
+                folder_id.as_deref(),
+            )?;
+        }
         physical_version = physical_version
             .checked_add(1)
             .ok_or_else(|| invalid_data("conversation document version overflow"))?;
@@ -1464,12 +1804,7 @@ pub(crate) fn advance_for_turn_append(
         previous_updated_at_ms,
         now_ms,
     )?;
-    crate::search_dirty::mark(
-        database,
-        transaction,
-        CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-        conversation_id,
-    )?;
+    crate::search_dirty::mark_recency(database, transaction, conversation_id)?;
     Ok((epoch, revision))
 }
 
@@ -1504,7 +1839,7 @@ pub(crate) fn advance_for_turn_delete(
     header.insert("rev".to_owned(), Value::from(revision));
     header.insert("msg_count".to_owned(), Value::from(message_count));
     header.insert("updated_at".to_owned(), Value::from(now_ms));
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         conversation_id,
@@ -1523,7 +1858,6 @@ pub(crate) fn advance_for_turn_delete(
             conversation_id,
         )?,
     )?;
-    let index_value = stored_document_envelope(database, transaction, conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(tenant_id, owner_user_id, now_ms, conversation_id)?,
@@ -1620,6 +1954,7 @@ pub(crate) fn apply_created_metadata(
             activity_candidate_state_key(transaction)?,
             ACTIVITY_CANDIDATE_STATE_MAGIC.to_vec(),
         )?;
+        mark_folder_index_complete(database, transaction)?;
     }
     database.entity_put(transaction, count_key, next_count.to_le_bytes().to_vec())?;
     put_activity_candidate_if_maintained(
@@ -1653,6 +1988,15 @@ pub(crate) fn create(
     if !settings.is_object() {
         return Err(invalid_data("conversation settings are not an object"));
     }
+    let folder_id = settings
+        .get("folderId")
+        .and_then(Value::as_str)
+        .filter(|folder| {
+            !folder.is_empty()
+                && folder.chars().count() <= MAX_FOLDER_ID_CHARACTERS
+                && folder.len() <= u16::MAX as usize
+        })
+        .map(str::to_owned);
     let document_json = serde_json::to_vec(&json!({
         "id": request.conversation_id,
         "user_id": owner_user_id,
@@ -1706,6 +2050,12 @@ pub(crate) fn create(
         transaction,
         &request.conversation_id,
         request.updated_at_ms,
+    )?;
+    put_folder_membership_value(
+        database,
+        transaction,
+        &request.conversation_id,
+        folder_id.as_deref(),
     )?;
     database.entity_put(
         transaction,
@@ -1772,6 +2122,7 @@ pub(crate) fn clone_conversation(
         .ok_or_else(|| invalid_data("source conversation settings are malformed"))?;
     settings.remove("activeTaskId");
     settings.remove("_activeAttemptId");
+    tofu_contracts::desktop_step::clear_consent(&mut settings);
     settings.insert(
         "clonedFrom".to_owned(),
         Value::String(request.source_conversation_id.clone()),
@@ -1823,7 +2174,7 @@ pub(crate) fn clone_conversation(
             summary.main_count
         }),
     );
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         &request.destination_conversation_id,
@@ -1831,8 +2182,6 @@ pub(crate) fn clone_conversation(
         physical_version,
         request.committed_at_ms,
     )?;
-    let index_value =
-        stored_document_envelope(database, transaction, &request.destination_conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(
@@ -2054,7 +2403,8 @@ pub(crate) fn restore(
         .checked_add(1)
         .ok_or_else(|| invalid_data("conversation count overflow"))?;
     database.entity_put(transaction, count_key, next_count.to_le_bytes().to_vec())?;
-    store_header_with_cas_read(
+    let folder_id = header_folder_id(&header).map(str::to_owned);
+    let stored = store_header_with_cas_read(
         database,
         transaction,
         &request.conversation_id,
@@ -2062,7 +2412,6 @@ pub(crate) fn restore(
         0,
         request.committed_at_ms,
     )?;
-    let stored = stored_document_envelope(database, transaction, &request.conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(
@@ -2079,6 +2428,12 @@ pub(crate) fn restore(
         &request.conversation_id,
         created_at_ms,
         updated_at_ms,
+    )?;
+    put_folder_membership_value(
+        database,
+        transaction,
+        &request.conversation_id,
+        folder_id.as_deref(),
     )?;
     database.entity_put(
         transaction,
@@ -2389,7 +2744,7 @@ pub(crate) fn relink_project_settings(
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid_data("conversation update timestamp is malformed"))?;
         header.insert("settings".to_owned(), Value::Object(rewritten));
-        store_header(
+        let index_value = store_header(
             database,
             transaction,
             conversation_id,
@@ -2397,7 +2752,6 @@ pub(crate) fn relink_project_settings(
             physical_version,
             committed_at_ms,
         )?;
-        let index_value = stored_document_envelope(database, transaction, conversation_id)?;
         database.entity_put(
             transaction,
             updated_index_key(tenant_id, owner_user_id, updated_at_ms, conversation_id)?,
@@ -2461,17 +2815,17 @@ pub(crate) fn backfill_activity_candidates(
         ));
     }
     let state = activity_candidate_index_state(database, transaction)?;
-    if state == ActivityCandidateIndexState::Complete {
-        return Ok(ActivityCandidateBackfillBatch {
-            processed_rows: 0,
-            source_bytes: 0,
-            complete: true,
-            changed: false,
-        });
-    }
     let tenant_id = transaction.tenant_id();
     let owner_user_id = transaction.owner_user_id();
     let cursor = match state {
+        ActivityCandidateIndexState::Complete => {
+            return Ok(ActivityCandidateBackfillBatch {
+                processed_rows: 0,
+                source_bytes: 0,
+                complete: true,
+                changed: false,
+            });
+        }
         ActivityCandidateIndexState::Absent => {
             let (candidate_start, candidate_end) = EntityKey::prefix_range(
                 tenant_id,
@@ -2490,7 +2844,6 @@ pub(crate) fn backfill_activity_candidates(
             Vec::new()
         }
         ActivityCandidateIndexState::Building(cursor) => cursor,
-        ActivityCandidateIndexState::Complete => unreachable!(),
     };
     let (namespace_start, namespace_end) = EntityKey::prefix_range(
         tenant_id,
@@ -2871,10 +3224,9 @@ pub(crate) fn get_anchored_encoded(
         if let Some(sequence) = anchor_sequence {
             page["anchor_sequence"] = json!(sequence);
         }
-        response
-            .as_object_mut()
-            .unwrap()
-            .insert("message_page".to_owned(), page);
+        if let Some(object) = response.as_object_mut() {
+            object.insert("message_page".to_owned(), page);
+        }
     }
     crate::response_json::EncodedResponse::from_value(response)
         .map(Some)
@@ -2912,11 +3264,12 @@ pub(crate) fn update_settings(
         .and_then(Value::as_object)
         .cloned()
         .ok_or_else(|| invalid_data("conversation settings are malformed"))?;
+    let previous_folder_id = header_folder_id(&header).map(str::to_owned);
     let updates = serde_json::from_slice::<Value>(&request.updates_json)
         .ok()
         .and_then(|value| value.as_object().cloned())
         .ok_or_else(|| invalid_data("conversation settings update is malformed"))?;
-    let merged = if request.replace {
+    let mut merged = if request.replace {
         let expected = request
             .expected_settings_json
             .as_ref()
@@ -2932,14 +3285,23 @@ pub(crate) fn update_settings(
             }))
             .map_err(|_| invalid_data("conversation result cannot be encoded"));
         }
-        updates
+        updates.clone()
     } else {
         let mut merged = current;
-        merged.extend(updates);
+        merged.extend(
+            updates
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         merged
     };
+    tofu_contracts::conversation_settings::normalize_conversation_model_choice(
+        &mut merged,
+        Some(&updates),
+    );
     header.insert("settings".to_owned(), Value::Object(merged));
-    store_header(
+    let folder_id = header_folder_id(&header).map(str::to_owned);
+    let index_value = store_header(
         database,
         transaction,
         &request.conversation_id,
@@ -2949,7 +3311,6 @@ pub(crate) fn update_settings(
     )?;
     let tenant_id = transaction.tenant_id();
     let owner_user_id = transaction.owner_user_id();
-    let index_value = stored_document_envelope(database, transaction, &request.conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(
@@ -2960,6 +3321,14 @@ pub(crate) fn update_settings(
         )?,
         index_value,
     )?;
+    if folder_id != previous_folder_id {
+        put_folder_membership_value(
+            database,
+            transaction,
+            &request.conversation_id,
+            folder_id.as_deref(),
+        )?;
+    }
     serde_json::to_vec(&json!({
         "applied": true,
         "missing": false,
@@ -2984,6 +3353,16 @@ pub(crate) fn update_metadata(
         .get("rev")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid_data("conversation revision is malformed"))?;
+    if request
+        .expected_title
+        .as_deref()
+        .is_some_and(|expected| header.get("title").and_then(Value::as_str) != Some(expected))
+    {
+        return serde_json::to_vec(&json!({
+            "applied": false, "missing": false, "conflict": true, "rev": revision
+        }))
+        .map_err(|_| invalid_data("conversation result cannot be encoded"));
+    }
     let previous_updated_at_ms = header
         .get("updated_at")
         .and_then(Value::as_u64)
@@ -2998,7 +3377,7 @@ pub(crate) fn update_metadata(
     if let Some(updated_at_ms) = request.updated_at_ms {
         header.insert("updated_at".to_owned(), Value::from(updated_at_ms));
     }
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         &request.conversation_id,
@@ -3006,7 +3385,6 @@ pub(crate) fn update_metadata(
         physical_version,
         request.committed_at_ms,
     )?;
-    let index_value = stored_document_envelope(database, transaction, &request.conversation_id)?;
     if request.updated_at_ms.is_some() {
         let tenant_id = transaction.tenant_id();
         let owner_user_id = transaction.owner_user_id();
@@ -3361,16 +3739,54 @@ fn document_catalog_page(
     encode_catalog_page(items, total_count, has_more)
 }
 
+/// Encode one catalog page inside the legacy document byte budget.
+///
+/// A page is bounded by bytes, not only by its requested row limit: when the
+/// requested rows would exceed the budget the page returns the newest whole
+/// rows that fit and reports `has_more` (the same page contract as
+/// `queueBackgroundPages` in `contracts/tofudb_ir_v1.json`), so callers page
+/// forward with the last returned row's cursor instead of failing outright
+/// as the owner's history grows. Only a single row that cannot fit in an
+/// otherwise empty page is refused, with no cursor advancement.
 fn encode_catalog_page(items: Vec<Value>, total_count: u64, has_more: bool) -> io::Result<Vec<u8>> {
-    let response = serde_json::to_vec(&json!({
-        "items": items, "total_count": total_count, "has_more": has_more,
+    let maximum_bytes = crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
+    let cannot_encode = || invalid_data("conversation catalog cannot be encoded");
+    // Encode each row once and admit a prefix of whole rows against the
+    // budget; the empty-page envelope (widest `has_more` spelling) keeps the
+    // accounting conservative by a few bytes.
+    let mut encoded_items = Vec::with_capacity(items.len());
+    for item in &items {
+        encoded_items.push(serde_json::to_vec(item).map_err(|_| cannot_encode())?);
+    }
+    let envelope_len = serde_json::to_vec(&json!({
+        "items": Vec::<Value>::new(), "total_count": total_count, "has_more": true,
     }))
-    .map_err(|_| invalid_data("conversation catalog cannot be encoded"))?;
-    if response.len() > crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES {
+    .map_err(|_| cannot_encode())?
+    .len();
+    let mut used_bytes = envelope_len;
+    let mut kept = 0_usize;
+    for encoded in &encoded_items {
+        let extra = encoded.len() + usize::from(kept > 0);
+        if used_bytes + extra > maximum_bytes {
+            break;
+        }
+        used_bytes += extra;
+        kept += 1;
+    }
+    if kept == 0 && !items.is_empty() {
         return Err(crate::resource_exhaustion::domain_bound(
             "conversation catalog response exceeds 8 MiB",
         ));
     }
+    let offered = items.len();
+    let page_items: Vec<Value> = items.into_iter().take(kept).collect();
+    let response = serde_json::to_vec(&json!({
+        "items": page_items,
+        "total_count": total_count,
+        "has_more": has_more || kept < offered,
+    }))
+    .map_err(|_| cannot_encode())?;
+    debug_assert!(response.len() <= maximum_bytes);
     Ok(response)
 }
 
@@ -3428,6 +3844,166 @@ fn directory_catalog_page(
     encode_catalog_page(items, live_count, following > request.limit).map(Some)
 }
 
+/// Folder-scoped catalog pages use the additive folder-membership index
+/// joined in conversation-ID order with the compact activity candidate index.
+/// The owner count, key agreement, per-row candidate identity and the selected
+/// header's folder/timestamps all validate before returning; any disagreement
+/// sends the caller to the exact stable-catalog document plan.
+fn folder_catalog_page(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &CatalogPageRequest,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(folder_id) = request.folder_id.as_deref() else {
+        return Ok(None);
+    };
+    if !activity_candidate_index_is_complete(database, transaction)?
+        || !matches!(
+            folder_index_state(database, transaction)?,
+            FolderIndexState::Complete
+        )
+    {
+        return Ok(None);
+    }
+    let tenant_id = transaction.tenant_id();
+    let owner_user_id = transaction.owner_user_id();
+    let count_key = key(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_COUNT_NAMESPACE,
+        COUNT_KEY,
+    )?;
+    let owner_count = read_count(database, transaction, &count_key)?;
+    let (mut candidate_start, candidate_end) = EntityKey::prefix_range(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE,
+        b"",
+    )?;
+    let (mut folder_start, folder_end) = EntityKey::prefix_range(
+        tenant_id,
+        owner_user_id,
+        CONVERSATION_FOLDER_INDEX_NAMESPACE,
+        b"",
+    )?;
+    let mut newest = NewestRows::new(request.limit.saturating_add(1));
+    let mut total_count = 0_u64;
+    let mut scanned = 0_u64;
+    for page_number in 0..MAX_INDEX_SCAN_PAGES {
+        if deadline_elapsed() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "conversation folder catalog deadline elapsed",
+            ));
+        }
+        let candidates = database.entity_scan(
+            transaction,
+            &candidate_start,
+            &candidate_end,
+            INDEX_SCAN_PAGE_ROWS,
+        )?;
+        let memberships = database.entity_scan(
+            transaction,
+            &folder_start,
+            &folder_end,
+            INDEX_SCAN_PAGE_ROWS,
+        )?;
+        if candidates.len() != memberships.len() {
+            return Ok(None);
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        for ((candidate_key, candidate_value), (membership_key, membership_value)) in
+            candidates.iter().zip(memberships.iter())
+        {
+            if candidate_key.key_bytes() != membership_key.key_bytes() {
+                return Ok(None);
+            }
+            let (conversation_id, created_at_ms, updated_at_ms) =
+                decode_activity_candidate(candidate_value)?;
+            if activity_candidate_key(tenant_id, owner_user_id, updated_at_ms, &conversation_id)?
+                != *candidate_key
+                || folder_index_key(tenant_id, owner_user_id, &conversation_id)? != *membership_key
+            {
+                return Err(invalid_data(
+                    "conversation folder membership identity is inconsistent",
+                ));
+            }
+            let folder = decode_folder_membership(membership_value)?;
+            scanned = scanned
+                .checked_add(1)
+                .ok_or_else(|| invalid_data("conversation folder scan count overflow"))?;
+            if folder.as_deref() != Some(folder_id) {
+                continue;
+            }
+            total_count = total_count
+                .checked_add(1)
+                .ok_or_else(|| invalid_data("conversation folder count overflow"))?;
+            if follows_cursor(
+                updated_at_ms,
+                &conversation_id,
+                request.before_updated_at_ms,
+                &request.before_id,
+            ) {
+                newest.offer(updated_at_ms, conversation_id, created_at_ms);
+            }
+        }
+        if candidates.len() < INDEX_SCAN_PAGE_ROWS {
+            break;
+        }
+        if page_number + 1 == MAX_INDEX_SCAN_PAGES {
+            return Err(crate::resource_exhaustion::domain_bound(
+                "conversation folder catalog scan exceeds its bounded page budget",
+            ));
+        }
+        let last_candidate = candidates
+            .last()
+            .ok_or_else(|| invalid_data("conversation candidate scan page is empty"))?
+            .0
+            .clone();
+        let last_membership = memberships
+            .last()
+            .ok_or_else(|| invalid_data("conversation membership scan page is empty"))?
+            .0
+            .clone();
+        candidate_start = after_index_key(
+            &last_candidate,
+            tenant_id,
+            owner_user_id,
+            CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE,
+        )?;
+        folder_start = after_index_key(
+            &last_membership,
+            tenant_id,
+            owner_user_id,
+            CONVERSATION_FOLDER_INDEX_NAMESPACE,
+        )?;
+    }
+    if scanned != owner_count {
+        return Ok(None);
+    }
+    let has_more = newest.len() > request.limit;
+    let mut items = Vec::with_capacity(newest.len().min(request.limit));
+    for ((updated_at_ms, conversation_id), created_at_ms) in
+        newest.newest_first().take(request.limit)
+    {
+        let Some((header, _)) = load_header(database, transaction, &conversation_id)? else {
+            return Ok(None);
+        };
+        if header.get("id").and_then(Value::as_str) != Some(conversation_id.as_str())
+            || header.get("updated_at").and_then(Value::as_u64) != Some(updated_at_ms)
+            || header.get("created_at").and_then(Value::as_u64) != Some(created_at_ms)
+            || header_folder_id(&header) != Some(folder_id)
+        {
+            return Ok(None);
+        }
+        items.push(project_header(header, request.settings_keys.as_deref())?);
+    }
+    encode_catalog_page(items, total_count, has_more).map(Some)
+}
+
 pub(crate) fn catalog_page(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -3437,7 +4013,13 @@ pub(crate) fn catalog_page(
     if let Some(page) = directory_catalog_page(database, transaction, request)? {
         return Ok(page);
     }
-    if let Some(page) = candidate_catalog_page(database, transaction, request, deadline_elapsed)? {
+    if request.folder_id.is_some() {
+        if let Some(page) = folder_catalog_page(database, transaction, request, deadline_elapsed)? {
+            return Ok(page);
+        }
+    } else if let Some(page) =
+        candidate_catalog_page(database, transaction, request, deadline_elapsed)?
+    {
         return Ok(page);
     }
     document_catalog_page(database, transaction, request, deadline_elapsed)
@@ -3671,7 +4253,9 @@ pub(crate) fn list_encoded(
     };
 
     if request.limit == 0 {
-        return Ok(crate::response_json::EncodedArrayBuilder::new(maximum_response_bytes, 2).finish());
+        return Ok(
+            crate::response_json::EncodedArrayBuilder::new(maximum_response_bytes, 2).finish(),
+        );
     }
     if matches!(request.order, ListOrder::UpdatedDescending) {
         // Covered requests are served from the per-owner recency directory
@@ -3821,980 +4405,9 @@ pub(crate) fn list_encoded(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-    use std::sync::Arc;
+mod tests;
 
-    use crate::vfs::{DeterministicVfs, FaultAction, FaultRule, Operation, Vfs};
-
-    fn deadline_fixture_conversation(database: &mut AuthorityDatabase, id: &str, with_turn: bool) {
-        let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create(
-            database,
-            &mut tx,
-            &CreateRequest {
-                conversation_id: id.to_owned(),
-                title: format!("Deadline fixture {id}"),
-                settings_json: b"{}".to_vec(),
-                created_at_ms: 1,
-                updated_at_ms: 1,
-                committed_at_ms: 1,
-            },
-        )
-        .unwrap();
-        if with_turn {
-            crate::turn::append_settled(
-                database,
-                &mut tx,
-                &crate::turn::AppendSettledRequest {
-                    conversation_id: id.to_owned(),
-                    actor: "assistant".to_owned(),
-                    status: "pending".to_owned(),
-                    projection_json:
-                        br#"{"content":"","thinking":"","segments":[],"toolRounds":[]}"#.to_vec(),
-                    projection_timestamp: None,
-                    settlement_json: b"{}".to_vec(),
-                    lane_id: "main".to_owned(),
-                    command_id: format!("command-{id}"),
-                    kind: "reply".to_owned(),
-                    run_id: String::new(),
-                    turn_id: format!("{id}-turn"),
-                    attempt_id: Some(format!("{id}-attempt")),
-                    created_at_ms: 1,
-                    committed_at_ms: 1,
-                    defaults: TurnDefaults {
-                        allow_create: false,
-                        title: String::new(),
-                        settings_json: b"{}".to_vec(),
-                        created_at_ms: 1,
-                    },
-                },
-            )
-            .unwrap();
-        }
-        database.commit(tx).unwrap();
-    }
-
-    #[test]
-    fn list_include_messages_fails_loud_when_the_deadline_elapses() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        deadline_fixture_conversation(&mut database, "conv-a", false);
-        deadline_fixture_conversation(&mut database, "conv-b", false);
-        for order in [ListOrder::IdAscending, ListOrder::UpdatedDescending] {
-            let request = ListRequest {
-                project_path: None,
-                title_contains: None,
-                ids: None,
-                updated_at_gte: None,
-                updated_at_gt: None,
-                created_at_lt: None,
-                order,
-                settings_keys: None,
-                include_messages: true,
-                limit: 10,
-            };
-            let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-            // Unlimited budget: both conversations hydrate (empty lanes).
-            let listed = list(&database, &mut tx, &request, &mut || false).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&listed)
-                    .unwrap()
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                2
-            );
-            // The first hydration check passes, the second reports the
-            // deadline spent: a list cannot degrade one entry's history
-            // silently, so the whole operation fails as `deadline_elapsed`.
-            let mut checks = 0;
-            let error = list(&database, &mut tx, &request, &mut || {
-                checks += 1;
-                checks > 1
-            })
-            .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        }
-    }
-
-    #[test]
-    fn get_with_messages_fails_loud_when_the_deadline_elapses() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        deadline_fixture_conversation(&mut database, "conv-get", true);
-        let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        // Baseline: the message window reads through under an open budget.
-        let full = get(&database, &mut tx, "conv-get", true, 0, None, &mut || false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&full).unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        // A spent budget surfaces as `deadline_elapsed` instead of a window
-        // the caller cannot distinguish from a complete history.
-        let error = get(&database, &mut tx, "conv-get", true, 0, None, &mut || true).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    }
-
-    #[test]
-    fn small_owner_ordered_lists_preserve_filters_limits_and_settings() {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        let mut database = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs).unwrap();
-        for (id, updated, project) in [("a", 10, "/one"), ("b", 20, "/two"), ("c", 20, "/one")] {
-            let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-            create(
-                &database,
-                &mut tx,
-                &CreateRequest {
-                    conversation_id: id.to_owned(),
-                    title: format!("Fixture {id}"),
-                    settings_json: serde_json::to_vec(
-                        &json!({"projectPath":project,"retained":true}),
-                    )
-                    .unwrap(),
-                    created_at_ms: 1,
-                    updated_at_ms: updated,
-                    committed_at_ms: updated,
-                },
-            )
-            .unwrap();
-            database.commit(tx).unwrap();
-        }
-        let mut request = ListRequest {
-            project_path: None,
-            title_contains: None,
-            ids: None,
-            updated_at_gte: None,
-            updated_at_gt: None,
-            created_at_lt: None,
-            order: ListOrder::UpdatedDescending,
-            settings_keys: Some(vec!["retained".to_owned()]),
-            include_messages: false,
-            limit: 2,
-        };
-        let read = |request: &ListRequest| {
-            let mut tx = database.begin(7, 11).unwrap();
-            serde_json::from_slice::<Value>(
-                &list(&database, &mut tx, request, &mut || false).unwrap(),
-            )
-            .unwrap()
-        };
-        let rows = read(&request);
-        assert_eq!(rows[0]["metadata"]["id"], "c");
-        assert_eq!(rows[1]["metadata"]["id"], "b");
-        assert_eq!(rows[0]["metadata"]["settings"], json!({"retained":true}));
-        request.project_path = Some("/one".to_owned());
-        request.updated_at_gte = Some(10);
-        request.created_at_lt = Some(2);
-        request.include_messages = true;
-        let rows = read(&request);
-        assert_eq!(rows[0]["metadata"]["id"], "c");
-        assert_eq!(rows[1]["metadata"]["id"], "a");
-        assert_eq!(rows[0]["messages"], json!([]));
-        request.ids = Some(["a".to_owned()].into_iter().collect());
-        request.title_contains = Some("TURE A".to_owned());
-        assert_eq!(read(&request).as_array().unwrap().len(), 1);
-        request.updated_at_gt = Some(10);
-        assert_eq!(read(&request), json!([]));
-        request.updated_at_gt = None;
-        request.limit = 0;
-        assert_eq!(read(&request), json!([]));
-    }
-
-    fn create_fixture(
-        database: &AuthorityDatabase,
-        transaction: &mut AuthorityTransaction,
-        conversation_id: &str,
-        timestamp: u64,
-    ) {
-        create(
-            database,
-            transaction,
-            &CreateRequest {
-                conversation_id: conversation_id.to_owned(),
-                title: "Fixture".to_owned(),
-                settings_json: b"{}".to_vec(),
-                created_at_ms: timestamp,
-                updated_at_ms: timestamp,
-                committed_at_ms: timestamp,
-            },
-        )
-        .unwrap();
-    }
-
-    fn legacy_append_sequence(
-        database: &mut AuthorityDatabase,
-        conversation_id: &str,
-        defaults: &TurnDefaults,
-        now_ms: u64,
-        increment: bool,
-    ) -> (u64, u64) {
-        let mut transaction = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        ensure_for_turn(
-            database,
-            &mut transaction,
-            conversation_id,
-            defaults,
-            now_ms,
-            now_ms,
-        )
-        .unwrap();
-        let epoch = execution_epoch(database, &mut transaction, conversation_id).unwrap();
-        let revision = advance_for_turn(
-            database,
-            &mut transaction,
-            conversation_id,
-            now_ms,
-            now_ms,
-            increment,
-        )
-        .unwrap();
-        database.commit(transaction).unwrap();
-        (epoch, revision)
-    }
-
-    fn fused_append_sequence(
-        database: &mut AuthorityDatabase,
-        conversation_id: &str,
-        defaults: &TurnDefaults,
-        now_ms: u64,
-        increment: bool,
-    ) -> (u64, u64) {
-        let mut transaction = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        let outcome = advance_for_turn_append(
-            database,
-            &mut transaction,
-            conversation_id,
-            defaults,
-            now_ms,
-            now_ms,
-            increment,
-        )
-        .unwrap();
-        database.commit(transaction).unwrap();
-        outcome
-    }
-
-    fn header_state(
-        database: &mut AuthorityDatabase,
-        conversation_id: &str,
-    ) -> (serde_json::Map<String, Value>, u64) {
-        let mut read = database.begin(7, 11).unwrap();
-        load_header(database, &mut read, conversation_id)
-            .unwrap()
-            .expect("fixture conversation exists")
-    }
-
-    #[test]
-    fn advance_for_turn_append_matches_the_legacy_three_call_sequence() {
-        let defaults = TurnDefaults {
-            allow_create: false,
-            title: "Fixture".to_owned(),
-            settings_json: b"{}".to_vec(),
-            created_at_ms: 100,
-        };
-        // Keep directories alive until their databases have dropped. Dropping
-        // inline TempDir temporaries removes live authority paths before commit.
-        let legacy_directory = tempfile::tempdir().unwrap();
-        let fused_directory = tempfile::tempdir().unwrap();
-        let mut legacy = AuthorityDatabase::initialize(legacy_directory.path()).unwrap();
-        let mut fused = AuthorityDatabase::initialize(fused_directory.path()).unwrap();
-        let mut seed = legacy.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create_fixture(&legacy, &mut seed, "conversation", 100);
-        legacy.commit(seed).unwrap();
-        let mut seed = fused.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create_fixture(&fused, &mut seed, "conversation", 100);
-        fused.commit(seed).unwrap();
-
-        // Empty-settings appends take the fused single-store path.
-        for (now, increment) in [(200u64, true), (300, true), (400, false)] {
-            let expected =
-                legacy_append_sequence(&mut legacy, "conversation", &defaults, now, increment);
-            let actual =
-                fused_append_sequence(&mut fused, "conversation", &defaults, now, increment);
-            assert_eq!(expected, actual);
-        }
-        assert_eq!(
-            header_state(&mut legacy, "conversation"),
-            header_state(&mut fused, "conversation"),
-            "fused header state diverged from the legacy sequence"
-        );
-
-        // Settings merges fall back to the legacy two-store version sequence.
-        let merge_defaults = TurnDefaults {
-            allow_create: false,
-            title: "Fixture".to_owned(),
-            settings_json: br#"{"activeTaskId":"task-9","projectPath":"/perf"}"#.to_vec(),
-            created_at_ms: 100,
-        };
-        let expected =
-            legacy_append_sequence(&mut legacy, "conversation", &merge_defaults, 500, true);
-        let actual = fused_append_sequence(&mut fused, "conversation", &merge_defaults, 500, true);
-        assert_eq!(expected, actual);
-        let (legacy_header, fused_header) = (
-            header_state(&mut legacy, "conversation"),
-            header_state(&mut fused, "conversation"),
-        );
-        assert_eq!(legacy_header, fused_header);
-        let settings = fused_header
-            .0
-            .get("settings")
-            .and_then(Value::as_object)
-            .unwrap();
-        assert_eq!(
-            settings.get("projectPath").and_then(Value::as_str),
-            Some("/perf")
-        );
-        assert!(!settings.contains_key("activeTaskId"));
-
-        // Missing conversation without allow_create is a NotFound in both paths.
-        let missing_defaults = TurnDefaults {
-            allow_create: false,
-            ..defaults.clone()
-        };
-        let mut fused_missing = fused.begin_with_identity_claim_scopes(7, 11).unwrap();
-        let error = advance_for_turn_append(
-            &fused,
-            &mut fused_missing,
-            "missing",
-            &missing_defaults,
-            600,
-            600,
-            true,
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-
-        // Missing conversation with allow_create creates exactly like the
-        // legacy sequence (create revision 1, then advance to 2).
-        let create_defaults = TurnDefaults {
-            allow_create: true,
-            title: "Created".to_owned(),
-            settings_json: b"{}".to_vec(),
-            created_at_ms: 100,
-        };
-        let expected = legacy_append_sequence(
-            &mut legacy,
-            "created-conversation",
-            &create_defaults,
-            700,
-            true,
-        );
-        let actual = fused_append_sequence(
-            &mut fused,
-            "created-conversation",
-            &create_defaults,
-            700,
-            true,
-        );
-        assert_eq!(expected, actual);
-        assert_eq!(
-            header_state(&mut legacy, "created-conversation"),
-            header_state(&mut fused, "created-conversation"),
-        );
-    }
-
-    #[test]
-    fn legacy_owner_with_trash_never_claims_a_partial_candidate_index() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut first = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create_fixture(&database, &mut first, "legacy-trash", 100);
-        database.commit(first).unwrap();
-
-        let mut make_legacy = database.begin(7, 11).unwrap();
-        let state = activity_candidate_state_key(&make_legacy).unwrap();
-        let candidate = activity_candidate_key(7, 11, 100, "legacy-trash").unwrap();
-        database.entity_delete(&mut make_legacy, state).unwrap();
-        database.entity_delete(&mut make_legacy, candidate).unwrap();
-        database.commit(make_legacy).unwrap();
-
-        let mut delete_transaction = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        delete(
-            &mut database,
-            &mut delete_transaction,
-            &DeleteRequest {
-                conversation_id: "legacy-trash".to_owned(),
-                deleted_at_ms: 200,
-            },
-        )
-        .unwrap();
-        database.commit(delete_transaction).unwrap();
-
-        let mut second = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create_fixture(&database, &mut second, "new-active", 300);
-        database.commit(second).unwrap();
-        let mut read = database.begin(7, 11).unwrap();
-        assert!(!activity_candidate_index_is_complete(&database, &mut read).unwrap());
-        let response = activity_dates(
-            &database,
-            &mut read,
-            &ActivityDatesRequest {
-                updated_at_gte: 0,
-                created_at_lt: None,
-                day_boundaries_ms: vec![0, 1_000],
-                limit: 10,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response).unwrap(),
-            json!({"candidate_count": 1, "counts": [0]})
-        );
-    }
-
-    #[test]
-    fn activity_candidates_survive_stream_churn_and_keep_newest_limit() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut seed = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create_fixture(&database, &mut seed, "a", 100);
-        create_fixture(&database, &mut seed, "z", 200);
-        database.commit(seed).unwrap();
-        // More updates than the engine's scan-leaf budget, as a real streamed
-        // conversation produces. The activity key must stay physically stable.
-        for timestamp in 1_000..2_100 {
-            let mut write = database.begin(7, 11).unwrap();
-            update_metadata(
-                &database,
-                &mut write,
-                &MetadataUpdateRequest {
-                    conversation_id: "a".to_owned(),
-                    title: None,
-                    updated_at_ms: Some(timestamp),
-                    committed_at_ms: timestamp,
-                },
-            )
-            .unwrap();
-            database.commit(write).unwrap();
-        }
-        drop(database);
-        let database = AuthorityDatabase::open(directory.path()).unwrap();
-        let mut read = database.begin(7, 11).unwrap();
-        assert_eq!(
-            activity_candidate_key(7, 11, 100, "a").unwrap(),
-            activity_candidate_key(7, 11, 2_099, "a").unwrap()
-        );
-        let response = activity_dates(
-            &database,
-            &mut read,
-            &ActivityDatesRequest {
-                updated_at_gte: 0,
-                created_at_lt: None,
-                day_boundaries_ms: vec![0, 3_000],
-                limit: 1,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response).unwrap()["candidate_count"],
-            1
-        );
-        // Selecting newest is independent of stable-key scan order, and old
-        // creation-time filters still apply before LIMIT.
-        let response = activity_dates(
-            &database,
-            &mut read,
-            &ActivityDatesRequest {
-                updated_at_gte: 2_000,
-                created_at_lt: Some(150),
-                day_boundaries_ms: vec![0, 3_000],
-                limit: 1,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response).unwrap()["candidate_count"],
-            1
-        );
-        let (start, end) =
-            EntityKey::prefix_range(7, 11, CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE, b"")
-                .unwrap();
-        let rows = database.entity_scan(&mut read, &start, &end, 10).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|(_, bytes)| bytes.len() < 64));
-    }
-
-    #[test]
-    fn activity_candidates_are_compact_upgrade_safe_and_count_checked() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut create_transaction = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create(
-            &database,
-            &mut create_transaction,
-            &CreateRequest {
-                conversation_id: "large-settings".to_owned(),
-                title: "Large".to_owned(),
-                settings_json: serde_json::to_vec(&json!({
-                    "large": "x".repeat(20_000)
-                }))
-                .unwrap(),
-                created_at_ms: 100,
-                updated_at_ms: 200,
-                committed_at_ms: 200,
-            },
-        )
-        .unwrap();
-        database.commit(create_transaction).unwrap();
-
-        let mut inspect = database.begin(7, 11).unwrap();
-        assert!(activity_candidate_index_is_complete(&database, &mut inspect).unwrap());
-        let (start, end) =
-            EntityKey::prefix_range(7, 11, CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE, b"")
-                .unwrap();
-        let rows = database.entity_scan(&mut inspect, &start, &end, 2).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].1.len() < 300);
-        assert_eq!(
-            decode_activity_candidate(&rows[0].1).unwrap(),
-            ("large-settings".to_owned(), 100, 200)
-        );
-        drop(inspect);
-
-        let request = ActivityDatesRequest {
-            updated_at_gte: 0,
-            created_at_lt: None,
-            day_boundaries_ms: vec![0, 1_000],
-            limit: 10,
-        };
-        let mut indexed = database.begin(7, 11).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(
-                activity_dates(&database, &mut indexed, &request)
-                    .unwrap()
-                    .as_slice()
-            )
-            .unwrap(),
-            json!({"candidate_count": 1, "counts": [0]})
-        );
-        drop(indexed);
-
-        // Simulate an authority created before the candidate index existed.
-        let mut remove = database.begin(7, 11).unwrap();
-        let candidate = activity_candidate_key(7, 11, 200, "large-settings").unwrap();
-        let state = activity_candidate_state_key(&remove).unwrap();
-        database.entity_delete(&mut remove, candidate).unwrap();
-        database.entity_delete(&mut remove, state).unwrap();
-        database.commit(remove).unwrap();
-        let mut legacy = database.begin(7, 11).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(
-                activity_dates(&database, &mut legacy, &request)
-                    .unwrap()
-                    .as_slice()
-            )
-            .unwrap(),
-            json!({"candidate_count": 1, "counts": [0]})
-        );
-        drop(legacy);
-
-        // A completeness marker without its promised row is corruption, not
-        // an empty result.
-        let mut corrupt = database.begin(7, 11).unwrap();
-        let state = activity_candidate_state_key(&corrupt).unwrap();
-        database
-            .entity_put(&mut corrupt, state, ACTIVITY_CANDIDATE_STATE_MAGIC.to_vec())
-            .unwrap();
-        database.commit(corrupt).unwrap();
-        let mut read = database.begin(7, 11).unwrap();
-        assert_eq!(
-            activity_dates(&database, &mut read, &request)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn activity_candidate_backfill_is_bounded_resumable_and_tracks_foreground_moves() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut seed = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create_fixture(&database, &mut seed, "a", 100);
-        create_fixture(&database, &mut seed, "b", 200);
-        create_fixture(&database, &mut seed, "c", 300);
-        database.commit(seed).unwrap();
-
-        let mut make_legacy = database.begin(7, 11).unwrap();
-        let complete_state_key = activity_candidate_state_key(&make_legacy).unwrap();
-        database
-            .entity_delete(&mut make_legacy, complete_state_key)
-            .unwrap();
-        for (conversation_id, timestamp) in [("a", 100), ("b", 200), ("c", 300)] {
-            database
-                .entity_delete(
-                    &mut make_legacy,
-                    activity_candidate_key(7, 11, timestamp, conversation_id).unwrap(),
-                )
-                .unwrap();
-        }
-        database.commit(make_legacy).unwrap();
-
-        // An uncommitted first batch leaves neither partial candidates nor a
-        // building marker behind.
-        let mut abandoned = database.begin(7, 11).unwrap();
-        let abandoned_batch = backfill_activity_candidates(&database, &mut abandoned, 1).unwrap();
-        assert_eq!(abandoned_batch.processed_rows, 1);
-        drop(abandoned);
-        let mut unchanged = database.begin(7, 11).unwrap();
-        assert_eq!(
-            activity_candidate_index_state(&database, &mut unchanged).unwrap(),
-            ActivityCandidateIndexState::Absent
-        );
-        let (candidate_start, candidate_end) =
-            EntityKey::prefix_range(7, 11, CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE, b"")
-                .unwrap();
-        assert!(database
-            .entity_scan(&mut unchanged, &candidate_start, &candidate_end, 1)
-            .unwrap()
-            .is_empty());
-        drop(unchanged);
-
-        // A foreground mutation prepared against the absent state cannot
-        // commit after the building marker is published without maintaining
-        // the candidate index.
-        let mut stale_foreground = database.begin(7, 11).unwrap();
-        update_metadata(
-            &database,
-            &mut stale_foreground,
-            &MetadataUpdateRequest {
-                conversation_id: "a".to_owned(),
-                title: Some("stale".to_owned()),
-                updated_at_ms: None,
-                committed_at_ms: 325,
-            },
-        )
-        .unwrap();
-        let first = database
-            .backfill_conversation_activity_candidates(7, 11, 1)
-            .unwrap();
-        assert_eq!(first.processed_rows, 1);
-        assert!(!first.complete);
-        assert!(first.committed);
-        assert_eq!(
-            database.commit(stale_foreground).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        drop(database);
-        let mut database = AuthorityDatabase::open(directory.path()).unwrap();
-        let mut building_read = database.begin(7, 11).unwrap();
-        let building_response = activity_dates(
-            &database,
-            &mut building_read,
-            &ActivityDatesRequest {
-                updated_at_gte: 0,
-                created_at_lt: None,
-                day_boundaries_ms: vec![0, 1_000],
-                limit: 10,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&building_response).unwrap(),
-            json!({"candidate_count": 3, "counts": [0]})
-        );
-        drop(building_read);
-
-        // The already-scanned row crosses behind the cursor, while a new row
-        // crosses ahead of it. Building-state foreground maintenance keeps
-        // both represented without restarting the scan.
-        let mut move_scanned = database.begin(7, 11).unwrap();
-        update_metadata(
-            &database,
-            &mut move_scanned,
-            &MetadataUpdateRequest {
-                conversation_id: "c".to_owned(),
-                title: None,
-                updated_at_ms: Some(50),
-                committed_at_ms: 350,
-            },
-        )
-        .unwrap();
-        database.commit(move_scanned).unwrap();
-
-        let mut create_ahead = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create_fixture(&database, &mut create_ahead, "d", 400);
-        database.commit(create_ahead).unwrap();
-
-        let mut delete_unscanned = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        delete(
-            &mut database,
-            &mut delete_unscanned,
-            &DeleteRequest {
-                conversation_id: "b".to_owned(),
-                deleted_at_ms: 500,
-            },
-        )
-        .unwrap();
-        database.commit(delete_unscanned).unwrap();
-        let mut restore_unscanned = database.begin(7, 11).unwrap();
-        restore(
-            &mut database,
-            &mut restore_unscanned,
-            &RestoreRequest {
-                conversation_id: "b".to_owned(),
-                committed_at_ms: 600,
-            },
-        )
-        .unwrap();
-        database.commit(restore_unscanned).unwrap();
-
-        let mut rounds = 1;
-        loop {
-            let progress = database
-                .backfill_conversation_activity_candidates(7, 11, 1)
-                .unwrap();
-            rounds += 1;
-            assert!(rounds < 10);
-            if progress.complete {
-                break;
-            }
-        }
-        let mut inspect = database.begin(7, 11).unwrap();
-        assert!(activity_candidate_index_is_complete(&database, &mut inspect).unwrap());
-        let rows = database
-            .entity_scan(&mut inspect, &candidate_start, &candidate_end, 10)
-            .unwrap();
-        assert_eq!(rows.len(), 4);
-        let decoded = rows
-            .iter()
-            .map(|(_, value)| decode_activity_candidate(value).unwrap())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            decoded,
-            [
-                ("a".to_owned(), 100, 100),
-                ("b".to_owned(), 200, 200),
-                ("c".to_owned(), 300, 50),
-                ("d".to_owned(), 400, 400),
-            ]
-            .into_iter()
-            .collect()
-        );
-        drop(inspect);
-
-        let finished = database
-            .backfill_conversation_activity_candidates(7, 11, 1)
-            .unwrap();
-        assert!(finished.complete);
-        assert!(!finished.committed);
-        let repeated = database
-            .backfill_conversation_activity_candidates(7, 11, 1)
-            .unwrap();
-        assert_eq!(repeated, finished);
-        assert!(database
-            .backfill_conversation_activity_candidates(7, 11, 0)
-            .is_err());
-        assert!(database
-            .backfill_conversation_activity_candidates(
-                7,
-                11,
-                MAX_ACTIVITY_CANDIDATE_BACKFILL_ROWS_PER_TRANSACTION + 1,
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn activity_candidate_backfill_enforces_the_source_byte_budget() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let large_settings = serde_json::to_vec(&json!({
-            "payload": "x".repeat(6 * 1024 * 1024)
-        }))
-        .unwrap();
-        let mut seed = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        for (conversation_id, timestamp) in [("large-a", 100), ("large-b", 200), ("large-c", 300)] {
-            create(
-                &database,
-                &mut seed,
-                &CreateRequest {
-                    conversation_id: conversation_id.to_owned(),
-                    title: "Large".to_owned(),
-                    settings_json: large_settings.clone(),
-                    created_at_ms: timestamp,
-                    updated_at_ms: timestamp,
-                    committed_at_ms: timestamp,
-                },
-            )
-            .unwrap();
-        }
-        database.commit(seed).unwrap();
-        let mut make_legacy = database.begin(7, 11).unwrap();
-        let state_key = activity_candidate_state_key(&make_legacy).unwrap();
-        database.entity_delete(&mut make_legacy, state_key).unwrap();
-        for (conversation_id, timestamp) in [("large-a", 100), ("large-b", 200), ("large-c", 300)] {
-            database
-                .entity_delete(
-                    &mut make_legacy,
-                    activity_candidate_key(7, 11, timestamp, conversation_id).unwrap(),
-                )
-                .unwrap();
-        }
-        database.commit(make_legacy).unwrap();
-
-        let first = database
-            .backfill_conversation_activity_candidates(7, 11, 3)
-            .unwrap();
-        assert_eq!(first.processed_rows, 2);
-        assert!(first.source_bytes <= MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION);
-        assert!(!first.complete);
-        let second = database
-            .backfill_conversation_activity_candidates(7, 11, 3)
-            .unwrap();
-        assert_eq!(second.processed_rows, 1);
-        assert!(
-            second.source_bytes <= MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION
-        );
-        assert!(second.complete);
-    }
-
-    fn prepared_legacy_activity_vfs() -> Arc<DeterministicVfs> {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        let mut database =
-            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        let mut create_transaction = database.begin_with_identity_claim_scopes(7, 11).unwrap();
-        create_fixture(&database, &mut create_transaction, "fault-backfill", 100);
-        database.commit(create_transaction).unwrap();
-        let mut make_legacy = database.begin(7, 11).unwrap();
-        let state_key = activity_candidate_state_key(&make_legacy).unwrap();
-        database.entity_delete(&mut make_legacy, state_key).unwrap();
-        database
-            .entity_delete(
-                &mut make_legacy,
-                activity_candidate_key(7, 11, 100, "fault-backfill").unwrap(),
-            )
-            .unwrap();
-        database.commit(make_legacy).unwrap();
-        drop(database);
-        vfs.arm_fault(None).unwrap();
-        vfs
-    }
-
-    fn assert_activity_backfill_recovery_converges(vfs: Arc<DeterministicVfs>, acknowledged: bool) {
-        vfs.crash().unwrap();
-        vfs.arm_fault(None).unwrap();
-        let mut recovered =
-            AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        let mut inspect = recovered.begin(7, 11).unwrap();
-        let state = activity_candidate_index_state(&recovered, &mut inspect).unwrap();
-        let (start, end) =
-            EntityKey::prefix_range(7, 11, CONVERSATION_ACTIVITY_CANDIDATE_INDEX_NAMESPACE, b"")
-                .unwrap();
-        let rows = recovered
-            .entity_scan(&mut inspect, &start, &end, 2)
-            .unwrap();
-        if acknowledged {
-            assert_eq!(state, ActivityCandidateIndexState::Complete);
-        }
-        match state {
-            ActivityCandidateIndexState::Absent => assert!(rows.is_empty()),
-            ActivityCandidateIndexState::Complete => {
-                assert_eq!(rows.len(), 1);
-                assert_eq!(
-                    decode_activity_candidate(&rows[0].1).unwrap(),
-                    ("fault-backfill".to_owned(), 100, 100)
-                );
-            }
-            ActivityCandidateIndexState::Building(_) => {
-                panic!("single-row backfill recovered a partial transaction")
-            }
-        }
-        drop(inspect);
-        let progress = recovered
-            .backfill_conversation_activity_candidates(7, 11, 1)
-            .unwrap();
-        assert!(progress.complete);
-        let mut final_read = recovered.begin(7, 11).unwrap();
-        assert!(activity_candidate_index_is_complete(&recovered, &mut final_read).unwrap());
-        assert_eq!(
-            recovered
-                .entity_scan(&mut final_read, &start, &end, 2)
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn every_activity_backfill_commit_fault_recovers_one_complete_prefix() {
-        let baseline_vfs = prepared_legacy_activity_vfs();
-        let mut baseline =
-            AuthorityDatabase::open_with_vfs(Path::new("/data"), baseline_vfs.clone()).unwrap();
-        baseline_vfs.arm_fault(None).unwrap();
-        baseline
-            .backfill_conversation_activity_candidates(7, 11, 1)
-            .unwrap();
-        let trace = baseline_vfs.trace().unwrap();
-        drop(baseline);
-
-        for operation_number in 1..=trace.len() as u64 {
-            let vfs = prepared_legacy_activity_vfs();
-            let mut database =
-                AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-            vfs.arm_fault(Some(FaultRule {
-                operation_number,
-                action: FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
-            }))
-            .unwrap();
-            let acknowledged = database
-                .backfill_conversation_activity_candidates(7, 11, 1)
-                .is_ok();
-            drop(database);
-            assert_activity_backfill_recovery_converges(vfs, acknowledged);
-        }
-        for (index, operation) in trace.iter().enumerate() {
-            if operation != &Operation::Write {
-                continue;
-            }
-            let vfs = prepared_legacy_activity_vfs();
-            let mut database =
-                AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-            vfs.arm_fault(Some(FaultRule {
-                operation_number: index as u64 + 1,
-                action: FaultAction::ShortWrite(7),
-            }))
-            .unwrap();
-            let acknowledged = database
-                .backfill_conversation_activity_candidates(7, 11, 1)
-                .is_ok();
-            drop(database);
-            assert_activity_backfill_recovery_converges(vfs, acknowledged);
-        }
-        for (index, operation) in trace.iter().enumerate() {
-            if !matches!(
-                operation,
-                Operation::SyncData | Operation::SyncAll | Operation::SyncDirectory
-            ) {
-                continue;
-            }
-            let vfs = prepared_legacy_activity_vfs();
-            let mut database =
-                AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-            vfs.arm_fault(Some(FaultRule {
-                operation_number: index as u64 + 1,
-                action: FaultAction::DropSync,
-            }))
-            .unwrap();
-            let acknowledged = database
-                .backfill_conversation_activity_candidates(7, 11, 1)
-                .is_ok();
-            drop(database);
-            assert_activity_backfill_recovery_converges(vfs, acknowledged);
-        }
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn set_frozen_message_count(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -4810,6 +4423,7 @@ pub(crate) fn set_frozen_message_count(
 
 /// Reconstructs the derived sidebar count without inventing a source revision
 /// or moving the source header clock during offline Turn/page import.
+#[cfg(test)]
 pub(crate) fn set_imported_message_count(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

@@ -215,7 +215,7 @@ native rule strands unproduced restarts on the TofuDB backend only.
 Problem: the production delivery FIFO can already compose several ordinary
 `TurnEventRecord` steps in one atomic IR. Nested tool/usage updates still decode
 the same checkpoint and replay its growing patch chain for each step. On the
-25 complete problem histories in `benchmarks/storage_history_cohort.py`, queued
+25 complete problem histories in benchmarks/ (retired to git history), queued
 delivery reconstructed 18.40 GiB of checkpoint inputs after the recovery-size
 fix; the retained histories total only 406.66 MiB. This volume includes seeding
 and verification reads, not just the timed continuation, and is not disk writes.
@@ -354,10 +354,10 @@ Work-count/WAL results are exactly equal between these two code revisions.
 The failed first alternating diagnostic sampled its request counter before
 dropping the guard; its log is retained with the corrected passing run.
 
-Evidence lives in `data/benchmarks/tofudb-execution-frame-runtime-20261019/`:
+Evidence lives in `data/benchmarks/`:
 the frozen binary, source manifest/patch, build/focused logs, work counts,
-`matrix.json`, `summary.json` and all 48 raw timing logs. `run_matrix.py` contains
-the complete orchestration and `summarize.py` the aggregation. The earlier
+`matrix.json`, `summary.json` and all 48 raw timing logs. `run_matrix` contains
+the complete orchestration and `summarize` the aggregation. The earlier
 frame-only build is separately labeled and is not the measured combined source.
 
 ## Batched structural events (2026-11-01)
@@ -480,7 +480,15 @@ call uses the per-event path; that is a capability answer, not a flag. The
 task event delivery FIFO calls it for every queued run of structural frames
 ([task event delivery](TASK_EVENT_DELIVERY.md#queued-structural-runs-persist-in-one-call)).
 
-`benchmarks/turn_event_batch.py` replays one prepared FIFO run per K through K
+The native engine's `StorageV2DurableStore` (`packages/tofu-core-rs/src/engine/storage_v2/binding.rs`)
+applies the same bisection to pending structural batches (`record`, `record_event_sequences`):
+a `turn.event.record_batch` deterministically refused at the ordinary-delta
+capacity (nothing written) is split in FIFO order into compliant batches, and
+single-entry parts use `turn.event.record`, preserving order and sequences
+(`structural_batch_refused_for_size_is_bisected_in_order_with_sequences`,
+`real_storage_bisects_an_oversized_event_batch_preserving_order_and_sequences`).
+
+benchmarks/ (retired to git history) replays one prepared FIFO run per K through K
 `record_task_event` calls and through one `record_task_events` call on fresh
 attempts of disposable authorities; both modes committed one identical digest
 of projection, revisions, rows and sync patches. Medians of three alternating
@@ -761,11 +769,11 @@ SQLite can implement the same final-projection fold, so these numbers establish
 a Harness optimization opportunity, not an exclusive database advantage.
 
 The local evidence archive is
-`data/benchmarks/tofudb-execution-frame-20261019/final/`. It contains the frozen
+`data/benchmarks/`. It contains the frozen
 binary, source patch and hashes, full/focused/failure logs, reproducible runner,
 all 24 raw leg outputs, per-sample CPU/wall/WAL values and summaries. The binary
 SHA-256 is `a7519beb7ff127053bd7f9b5ea555ab4bd58b9b13c6246e115a96d9c2f5907a8`;
 the exact case is
 `turn::execution_frame::tests::execution_frame_timing_leg`. Reproduction uses
-`run-abba.py --binary execution-frame-test --output <new-directory>` from that
+`run-abba --binary execution-frame-test --output <new-directory>` from that
 archive, in a coordinated quiet window. The implementation remains `cfg(test)`.

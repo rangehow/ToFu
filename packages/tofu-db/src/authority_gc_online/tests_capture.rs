@@ -193,11 +193,14 @@ pub(super) fn unmarked_epoch(
     Epoch {
         started: Instant::now(),
         capture,
+        authority_admission: None,
+        deferred_foreground: false,
         marks: None,
         suspects_directory,
         suspects_next: None,
         temp_candidate_next: None,
         segment_dead_next: BTreeMap::new(),
+        segment_dead_bits_next: BTreeMap::new(),
         unlinked_loose: Vec::new(),
         confirmed_temp: None,
         rewrite_victims: Vec::new(),
@@ -207,6 +210,9 @@ pub(super) fn unmarked_epoch(
         rewrite_planned: false,
         compaction_planned: false,
         tracked_suspects: 0,
+        newly_observed_loose_suspects: 0,
+        has_confirmable_segment_work: false,
+        cross_epoch_skipped_pages: 0,
         reclaimed_bytes: 0,
         reclaimed_blocks: 0,
         temporary_files_removed: 0,
@@ -217,8 +223,15 @@ pub(super) fn unmarked_epoch(
         redundant_copies_removed: 0,
         consolidations: 0,
         consolidated_victims: 0,
-        consolidation: None,
+        consolidations_planned: Vec::new(),
         pressure_candidates: Vec::new(),
+        mark_fingerprint: None,
+        subtree_state_next: None,
+        dirty_segments_valid: false,
+        dirty_segments: HashSet::new(),
+        covered_location_segments: HashMap::new(),
+        segment_scan_cache_next: BTreeMap::new(),
+        planned_confirmed_dead_bits: BTreeMap::new(),
     }
 }
 
@@ -468,6 +481,7 @@ fn gc_metadata_selection_capacity_is_charged_and_admitted_before_allocating() {
             checkpoint_hash: [0; 32],
             payload_index_root_id: Some(BlockId([3; 32])),
             segments: vec![reference.clone(); count],
+            page_cache: Default::default(),
         };
         let selection = crate::block::HistoryPayloadMetadataSelection::capture(
             &manifest,

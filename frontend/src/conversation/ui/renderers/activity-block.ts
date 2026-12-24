@@ -1,7 +1,7 @@
 /**
  * Activity-event DOM projection and chronology-local failure evidence. Labels,
  * glyphs and receipt markup have explicit dependencies.
- * Entry points: renderActivityEventBlock, renderActivityEventGroupBlock.
+ * Entry points: renderActivityEventBlock, renderActivityEventGroupBlock, disposeUsageRecoveryNotice.
  * Dependencies: conversation-sync.generated, conversation-view-model, ports,
  * compaction-block, icons, localized-copy, failure-receipt, error-presentation.
  */
@@ -23,9 +23,11 @@ import { textFor } from './localized-copy';
 import { preserveDetailsOpen } from './stable-dom';
 import { buildFailureReceipt } from './failure-receipt';
 import { createErrorEnvelopePresentation } from '../../../error-presentation';
+import { isSyntheticCompactionArchiveId } from '../../../features/compaction-snapshot-core';
 import type { Translator } from '../../../i18n';
 
 import { renderUsageRecoveryNotice } from './usage-recovery-notice';
+export { disposeUsageRecoveryNotice } from './usage-recovery-notice';
 
 function activityInterpolationArgs(
   value: Readonly<Record<string, unknown>> | undefined,
@@ -461,8 +463,9 @@ function buildActivityEventRow(
       diagnostics.appendChild(route);
     }
     // A real archive action belongs to the expanded body. Synthetic join
-    // identities in cold legacy rows must not become broken snapshot buttons.
-    if (entry.archiveId && !/^(?:summary-(?:failed|declined|aborted|cancelled|rejected):|failed:)/.test(entry.archiveId.trim())) {
+    // identities in cold legacy rows and ledger-internal markers must not
+    // become broken snapshot buttons.
+    if (entry.archiveId && !isSyntheticCompactionArchiveId(entry.archiveId)) {
       const inspect = document.createElement('button');
       inspect.type = 'button';
       inspect.className = 'activity-event__compaction-open';

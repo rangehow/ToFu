@@ -22,17 +22,20 @@ export interface DeliverableRowOptions {
   now(): number;
   /** Name the project in the meta line (items of another project than the lead's). */
   showProject?: boolean;
+  /** Optional custom handler for one-click `network/public_page` publishing. */
+  onPublicShare?(item: LeadDeliverable): void;
 }
 
 const GLYPHS: Readonly<Record<DeliverableVisual, string>> = {
   delivery: 'checkCircle', progress: 'chart', decision: 'messageCircle', blocked: 'alertTriangle', report: 'inbox',
-  deck: 'slides', pdf: 'file', sheet: 'fileSheet', image: 'image', document: 'file', file: 'fileCode', merge: 'gitMerge',
+  deck: 'slides', video: 'film', audio: 'volume', pdf: 'file', sheet: 'fileSheet', image: 'image', document: 'file', file: 'fileCode', merge: 'gitMerge',
   completion: 'checkCircle',
 };
 
 function badgeKey(item: LeadDeliverable, visual: DeliverableVisual) {
   if (item.kind === 'report' && item.reportKind) return `leadDeliverables.reportKind.${item.reportKind}` as const;
   if (visual === 'pdf') return 'leadDeliverables.kind.pdf' as const;
+  if (visual === 'deck') return 'leadDeliverables.kind.deck' as const;
   return `leadDeliverables.kind.${item.kind}` as const;
 }
 
@@ -43,7 +46,11 @@ function fileItem(item: LeadDeliverable, file: NonNullable<LeadDeliverable['file
 
 export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOptions): HTMLLIElement {
   const locale = document.documentElement.lang || undefined;
-  const open = (target: LeadDeliverable) => { void options.opener().then(opener => opener.open(target)); };
+  const open = (target: LeadDeliverable) => {
+    void options.opener().then(opener => opener.open(target)).catch((error: unknown) => {
+      console.warn('[LeadDeliverables] open failed:', error);
+    });
+  };
   const visual = deliverableVisual(item);
   const li = document.createElement('li');
   li.className = 'lead-deliverable';
@@ -83,6 +90,31 @@ export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOpt
   button.append(icon, text);
   button.addEventListener('click', () => open(item));
   li.append(button);
+  if (item.artifactId || item.kind === 'report' || item.kind === 'completion') {
+    const share = document.createElement('button');
+    share.type = 'button';
+    share.className = 'lead-deliverable__share';
+    share.setAttribute('aria-label', t('publicShare.btnTitle'));
+    share.title = t('publicShare.btnTitle');
+    share.innerHTML = iconHtml('globe');
+    share.addEventListener('click', event => {
+      event.stopPropagation();
+      if (options.onPublicShare) {
+        options.onPublicShare(item);
+        return;
+      }
+      const copy = deliverableCopy(item);
+      const kind = visual === 'deck' ? 'slides' : visual === 'video' ? 'video' : item.kind === 'report' || item.kind === 'completion' ? 'report' : 'document';
+      void import('../deliverable-public-share').then(mod => mod.publishDeliverablePublicPage(
+        item.artifactId
+          ? { artifact_id: item.artifactId, title: copy.title, kind }
+          : { title: copy.title, content: copy.summary || copy.title, format: 'markdown', kind, summary: copy.summary },
+      )).catch((error: unknown) => {
+        console.warn('[LeadDeliverables] public share failed:', error);
+      });
+    });
+    li.append(share);
+  }
   if (item.source) {
     const source = document.createElement('button');
     source.type = 'button';
@@ -92,7 +124,9 @@ export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOpt
     source.innerHTML = iconHtml('arrowRight');
     source.addEventListener('click', event => {
       event.stopPropagation();
-      void options.opener().then(opener => opener.openSource(item));
+      void options.opener().then(opener => opener.openSource(item)).catch((error: unknown) => {
+        console.warn('[LeadDeliverables] open source failed:', error);
+      });
     });
     li.append(source);
   }
@@ -106,6 +140,7 @@ export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOpt
       chip.type = 'button';
       chip.className = 'lead-deliverable__file';
       chip.setAttribute('role', 'listitem');
+      chip.dataset.artifactId = file.artifactId;
       chip.dataset.fileKind = file.kind;
       chip.innerHTML = iconHtml(file.kind === 'deck' ? 'slides' : 'file');
       const name = document.createElement('span');

@@ -1,26 +1,34 @@
 //! Native Rust handlers for local model serving hardware probe, model catalog
-//! recommendations, and idle deployment status reads
-//! (mirrors `routes/api_v1/local_serve.py` + `lib/local_serve/{_probe,_catalog,_plan}.py`):
+//! recommendations, and managed deployment status reads
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/local_serve/{_probe,_catalog,_plan}.py`):
 //! - `GET` / `HEAD` `/api/v4/local-serve/hardware`
 //! - `GET` / `HEAD` `/api/v4/local-serve/recommendations`
-//! - `GET` / `HEAD` `/api/v4/local-serve/deployments` (personal-mode guard +
-//!   idle fast-path when `data/config/local_serve.json` has zero owner instances;
-//!   non-empty instances fall through to Python's live PID/port/log supervisor).
+//! - `GET` / `HEAD` `/api/v4/local-serve/deployments` (personal-mode ledger and
+//!   live process and model endpoint evidence).
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::routes::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use crate::routes::{
-    is_personal_deployment, query_param, v4_conditional_read_response, v4_forbidden, v4_not_found,
-    NativeRoutes,
+    http_client, is_personal_deployment, query_param, v4_conditional_read_response, v4_forbidden,
+    v4_internal_error, v4_not_found, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
 use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+#[path = "local_serve_reconcile.rs"]
+mod reconcile;
+
 use std::path::Path;
 use std::process::Command;
 
 const GIB: f64 = (1u64 << 30) as f64;
 const WEIGHT_OVERHEAD: f64 = 1.2;
 const CAPABLE_PARAMS_B: f64 = 7.0;
+const LOCAL_MODELS_TIMEOUT_SECS: u64 = 2;
+const LOCAL_MODELS_MAX_BYTES: usize = 65_536;
+const LOCAL_DEPLOYMENT_LOG_TAIL_BYTES: u64 = 4_000;
 
 struct CatalogEntry {
     id: &'static str,
@@ -334,21 +342,37 @@ fn probe_ram() -> (Option<u64>, Option<u64>, &'static str) {
     (None, None, "unknown")
 }
 
+const GPU_QUERY: &[&str] = &[
+    "--query-gpu=index,name,memory.total,memory.free,driver_version,compute_cap",
+    "--format=csv,noheader,nounits",
+];
+
 fn probe_gpus() -> Vec<GpuInfo> {
-    // Mirror `lib/local_serve/_probe.py:_probe_gpus` exact argv.
-    let Ok(output) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=index,name,memory.total,memory.free,driver_version,compute_cap",
-            "--format=csv=noheader,nounits",
-        ])
-        .output()
-    else {
+    probe_gpus_with(
+        "nvidia-smi",
+        std::time::Duration::from_secs(LOCAL_MODELS_TIMEOUT_SECS),
+    )
+}
+
+fn probe_gpus_with(program: &str, timeout: std::time::Duration) -> Vec<GpuInfo> {
+    let mut cmd = Command::new(program);
+    cmd.args(GPU_QUERY);
+    let Some(output) = crate::routes::update::run_command_bounded_with_cap(
+        &mut cmd,
+        timeout,
+        LOCAL_MODELS_MAX_BYTES,
+        "routes::local_serve::nvidia_smi",
+    ) else {
         return Vec::new();
     };
     if !output.status.success() {
         return Vec::new();
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_gpu_report(&output.stdout)
+}
+
+fn parse_gpu_report(stdout: &[u8]) -> Vec<GpuInfo> {
+    let stdout = String::from_utf8_lossy(stdout);
     let mut gpus = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split(',').map(str::trim).collect();
@@ -374,9 +398,104 @@ fn probe_gpus() -> Vec<GpuInfo> {
     gpus
 }
 
+#[cfg(target_os = "linux")]
+pub(super) async fn observe_home_resources(
+    selection: &tofu_resource_fabric::observations::ObservationSelection<'_>,
+    data_dir: &Path,
+) -> tofu_resource_fabric::observations::LocalObservation {
+    use std::collections::BTreeMap;
+    use tofu_resource_fabric::{
+        discovery::{AcceleratorFact, ComputeFacts, ToolchainFact},
+        observations::{Dimension, LocalObservation, StorageObservation, StorageScope},
+        toolchain_discovery::{find_program, TOOLCHAINS},
+    };
+
+    let (compute, memory_source) = if selection.wants(Dimension::Compute) {
+        let gpus = crate::spawn_blocking(probe_gpus).await.unwrap_or_default();
+        let mut groups = BTreeMap::new();
+        for gpu in gpus {
+            *groups
+                .entry((gpu.name, gpu.vram_total_bytes))
+                .or_insert(0u32) += 1;
+        }
+        let (total, _, source) = probe_ram();
+        let compute = ComputeFacts {
+            cpu_cores: std::thread::available_parallelism()
+                .ok()
+                .and_then(|cpu| u32::try_from(cpu.get()).ok()),
+            memory_gib: total.map(|bytes| bytes as f64 / GIB),
+            accelerators: groups
+                .into_iter()
+                .map(|((name, bytes), count)| AcceleratorFact {
+                    kind: "gpu".into(),
+                    model: Some(name),
+                    count,
+                    memory_gib_per_device: Some(bytes as f64 / GIB),
+                })
+                .collect(),
+        };
+        (Some(compute), total.map(|_| source))
+    } else {
+        (None, None)
+    };
+    let storage = selection
+        .wants(Dimension::Storage)
+        .then(|| {
+            rustix::fs::statvfs(data_dir)
+                .ok()
+                .map(|stat| StorageObservation {
+                    scope: StorageScope::HomeDataVolume,
+                    disk_total_gib: Some(stat.f_blocks as f64 * stat.f_frsize as f64 / GIB),
+                    disk_free_gib: Some(stat.f_bavail as f64 * stat.f_frsize as f64 / GIB),
+                })
+        })
+        .flatten();
+    let runtimes = selection.wants(Dimension::Runtime).then(|| {
+        TOOLCHAINS
+            .iter()
+            .filter(|(_, names, _)| names.iter().any(|name| find_program(name, None).is_some()))
+            .map(|(name, _, _)| {
+                (
+                    (*name).to_owned(),
+                    ToolchainFact {
+                        available: true,
+                        version: None,
+                    },
+                )
+            })
+            .collect()
+    });
+    LocalObservation {
+        observed_at: crate::routes::now_millis() as f64 / 1000.0,
+        compute,
+        memory_source,
+        storage,
+        runtimes,
+    }
+}
+
 fn probe_disk_usage(target: &Path) -> (Option<u64>, Option<u64>, Option<String>) {
+    probe_disk_usage_with(
+        "df",
+        target,
+        std::time::Duration::from_secs(LOCAL_MODELS_TIMEOUT_SECS),
+    )
+}
+
+fn probe_disk_usage_with(
+    program: &str,
+    target: &Path,
+    timeout: std::time::Duration,
+) -> (Option<u64>, Option<u64>, Option<String>) {
     let target_str = target.to_string_lossy().into_owned();
-    let Ok(output) = Command::new("df").args(["-B1", "-P", &target_str]).output() else {
+    let mut cmd = Command::new(program);
+    cmd.args(["-B1", "-P", "--"]).arg(target);
+    let Some(output) = crate::routes::update::run_command_bounded_with_cap(
+        &mut cmd,
+        timeout,
+        LOCAL_MODELS_MAX_BYTES,
+        "routes::local_serve::df",
+    ) else {
         return (None, None, None);
     };
     if !output.status.success() {
@@ -658,7 +777,180 @@ fn evaluate_hardware(hw: &HardwareSnapshot, purpose: &str) -> (Vec<Value>, Optio
     (candidates, cloud_alt)
 }
 
-pub(crate) async fn handle(
+#[cfg(unix)]
+fn open_deployment_log_file(root: &Path, id: &str) -> Option<File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let serve = open(root.join("local_serve"), dir_flags, Mode::empty()).ok()?;
+    let logs = openat(&serve, "logs", dir_flags, Mode::empty()).ok()?;
+    let file = openat(
+        &logs,
+        format!("{id}.log"),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    Some(File::from(file))
+}
+
+#[cfg(not(unix))]
+fn open_deployment_log_file(root: &Path, id: &str) -> Option<File> {
+    let serve = root.join("local_serve");
+    let serve_meta = std::fs::symlink_metadata(&serve).ok()?;
+    if serve_meta.file_type().is_symlink() || !serve_meta.is_dir() {
+        return None;
+    }
+    let logs = serve.join("logs");
+    let logs_meta = std::fs::symlink_metadata(&logs).ok()?;
+    if logs_meta.file_type().is_symlink() || !logs_meta.is_dir() {
+        return None;
+    }
+    let log_path = logs.join(format!("{id}.log"));
+    let log_meta = std::fs::symlink_metadata(&log_path).ok()?;
+    if log_meta.file_type().is_symlink() || !log_meta.is_file() {
+        return None;
+    }
+    File::open(log_path).ok()
+}
+
+fn deployment_log_tail(root: &Path, id: &str) -> Option<String> {
+    if !id.starts_with("ls_")
+        || !id
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return None;
+    }
+    let mut file = open_deployment_log_file(root, id)?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    file.seek(SeekFrom::Start(
+        metadata
+            .len()
+            .saturating_sub(LOCAL_DEPLOYMENT_LOG_TAIL_BYTES),
+    ))
+    .ok()?;
+    let mut bytes = Vec::new();
+    file.take(LOCAL_DEPLOYMENT_LOG_TAIL_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn deployment_rows(ledger_path: &Path, data_root: &Path, owner_id: i64) -> io::Result<Vec<Value>> {
+    let raw = match read_regular_nofollow_bounded(ledger_path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+        Ok(raw) => raw,
+        Err(BoundedReadError::NotFound) => return Ok(Vec::new()),
+        Err(error @ (BoundedReadError::Symlink | BoundedReadError::NotRegularFile)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                error.to_string(),
+            ));
+        }
+        Err(error @ BoundedReadError::TooLarge { .. }) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                error.to_string(),
+            ));
+        }
+        Err(BoundedReadError::Io(error)) => return Err(error),
+    };
+    let mut ledger: Value = serde_json::from_slice(&raw)?;
+    let rows = ledger
+        .get_mut("instances")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid deployment ledger"))?;
+    let mut owned = Vec::new();
+    for mut row in rows.drain(..) {
+        let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let ownership = reconcile::evaluate_row_owner(&row, owner_id);
+        if ownership["action"] == "deny" {
+            continue;
+        }
+        let tail = deployment_log_tail(data_root, id).unwrap_or_default();
+        if ownership["action"] == "stamp" {
+            row["owner_user_id"] = json!(owner_id);
+        }
+        let alive = row["pid"]
+            .as_i64()
+            .is_some_and(reconcile::pid_is_alive_native);
+        if reconcile::status_reconcile(&row, alive)["reconcile_stopped"] == true {
+            row["status"] = json!("stopped");
+            row["pid"] = Value::Null;
+        }
+        row["ok"] = Value::Bool(true);
+        row["pid_alive"] = Value::Bool(alive);
+        row["serving"] = Value::Bool(false);
+        row["log_tail"] = Value::String(tail);
+        let mut status = reconcile::reconcile_deployment_status(&row, false);
+        owned.push(status["status"].take());
+    }
+    Ok(owned)
+}
+
+async fn probe_managed_model(row: &Value) -> bool {
+    let Some(port) = row["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+    else {
+        return false;
+    };
+    let url = format!("http://127.0.0.1:{port}/v1/models");
+    let probe = http_client::request_bytes(
+        "GET",
+        &url,
+        &[],
+        None,
+        LOCAL_MODELS_TIMEOUT_SECS,
+        false,
+        LOCAL_MODELS_MAX_BYTES,
+    );
+    let Ok(Ok(response)) = tokio::time::timeout(
+        std::time::Duration::from_secs(LOCAL_MODELS_TIMEOUT_SECS),
+        probe,
+    )
+    .await
+    else {
+        return false;
+    };
+    if response.status != 200 {
+        return false;
+    }
+    let served_name = row["served_name"].as_str().unwrap_or_default();
+    if served_name.is_empty() {
+        return true;
+    }
+    serde_json::from_slice::<Value>(&response.body)
+        .ok()
+        .is_some_and(|body| {
+            body["data"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|model| model["id"] == served_name))
+        })
+}
+
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -673,9 +965,14 @@ pub(crate) async fn handle(
     match path {
         "/api/v4/local-serve/hardware" => {
             let data_dir = routes.data_dir();
-            let hw = tokio::task::spawn_blocking(move || probe_hardware(&data_dir))
-                .await
-                .ok()?;
+            let Ok(hw) = crate::spawn_blocking(move || probe_hardware(&data_dir)).await else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to probe local serving hardware",
+                    path,
+                    request_id,
+                ));
+            };
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -689,9 +986,14 @@ pub(crate) async fn handle(
                 .trim()
                 .to_owned();
             let data_dir = routes.data_dir();
-            let hw = tokio::task::spawn_blocking(move || probe_hardware(&data_dir))
-                .await
-                .ok()?;
+            let Ok(hw) = crate::spawn_blocking(move || probe_hardware(&data_dir)).await else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to probe local serving hardware",
+                    path,
+                    request_id,
+                ));
+            };
             let (candidates, cloud_alt) = evaluate_hardware(&hw, &purpose);
             Some(v4_conditional_read_response(
                 method,
@@ -723,33 +1025,228 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let store_path = routes.config_dir().join("local_serve.json");
-            if let Ok(text) = std::fs::read_to_string(&store_path) {
-                if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) {
-                    if let Some(instances) = root.get("instances").and_then(Value::as_array) {
-                        if !instances.is_empty() {
-                            return None;
-                        }
-                    }
-                } else {
-                    return None;
+            let ledger = routes.config_dir().join("local_serve.json");
+            let data = routes.data_dir();
+            let read =
+                crate::spawn_blocking(move || deployment_rows(&ledger, &data, owner_id)).await;
+            let Ok(Ok(mut rows)) = read else {
+                return Some(v4_internal_error(
+                    method,
+                    "Managed deployment ledger unavailable",
+                    path,
+                    request_id,
+                ));
+            };
+            for row in &mut rows {
+                if row["status"] == "running" && row["pid_alive"] == true {
+                    row["serving"] = Value::Bool(probe_managed_model(row).await);
                 }
             }
+            let mut result = reconcile::list_deployments_response(&Value::Array(rows));
             Some(v4_conditional_read_response(
                 method,
                 headers,
                 &json!({
-                    "instances": [],
-                    "engines": {
-                        "vllm": "vLLM",
-                        "sglang": "SGLang",
-                        "ollama": "Ollama",
-                        "llamacpp": "llama.cpp",
-                    },
+                    "instances": result["instances"].take(),
+                    "engines": result["engines"].take(),
                 }),
                 request_id,
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let script = dir.join(name);
+        let content = format!("#!/bin/sh\n{body}\n");
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                script.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(content.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_disk_usage_passes_double_dash_and_times_out_hanging_stub() {
+        let temp = tempfile::tempdir().unwrap();
+        let args_file = temp.path().join("args.txt");
+        let df_stub = write_stub(
+            temp.path(),
+            "fake-df.sh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/sda1 4096 1024 3072 25%% /\\n'",
+                args_file.display()
+            ),
+        );
+        let (avail, total, path) = probe_disk_usage_with(
+            df_stub.to_str().unwrap(),
+            Path::new("-leading-dash"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            (avail, total, path.as_deref()),
+            (Some(3072), Some(4096), Some("-leading-dash"))
+        );
+        let recorded: Vec<String> = std::fs::read_to_string(&args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(recorded, vec!["-B1", "-P", "--", "-leading-dash"]);
+
+        let pid_file = temp.path().join("df-hang.pid");
+        let hang_stub = write_stub(
+            temp.path(),
+            "hang-df.sh",
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let stub_str = hang_stub.to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(probe_disk_usage_with(
+                &stub_str,
+                Path::new("/"),
+                Duration::from_millis(150),
+            ));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+            }
+            let _ = handle.join();
+            panic!("probe_disk_usage_with did not time out hanging stub promptly");
+        }
+        let _ = handle.join();
+        assert_eq!(outcome.unwrap(), (None, None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_gpus_times_out_hanging_stub() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("gpu-hang.pid");
+        let hang_stub = write_stub(
+            temp.path(),
+            "hang-smi.sh",
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let stub_str = hang_stub.to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(probe_gpus_with(&stub_str, Duration::from_millis(150)).len());
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+            }
+            let _ = handle.join();
+            panic!("probe_gpus_with did not time out hanging stub promptly");
+        }
+        let _ = handle.join();
+        assert_eq!(outcome.unwrap(), 0);
+    }
+
+    #[test]
+    fn deployment_rows_preserves_owner_filter_and_not_found_and_rejects_oversized_symlink_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let missing = tmp.path().join("missing.json");
+        assert!(deployment_rows(&missing, &data, 1).unwrap().is_empty());
+
+        let ledger = tmp.path().join("local_serve.json");
+        std::fs::write(
+            &ledger,
+            serde_json::to_vec(&json!({
+                "instances": [
+                    { "id": "ls_mine", "owner_user_id": 1, "status": "stopped" },
+                    { "id": "ls_other", "owner_user_id": 2, "status": "stopped" },
+                    { "id": "ls_unowned", "status": "stopped" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rows = deployment_rows(&ledger, &data, 1).unwrap();
+        let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert_eq!(ids, vec!["ls_mine", "ls_unowned"]);
+        assert_eq!(rows[1]["owner_user_id"], json!(1));
+
+        let oversized_json = tmp.path().join("oversized.json");
+        let prefix = r#"{"instances":["#;
+        let suffix = "]}";
+        let pad = " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&oversized_json, format!("{prefix}{pad}{suffix}")).unwrap();
+        let over_err = deployment_rows(&oversized_json, &data, 1)
+            .expect_err("oversized valid JSON ledger must be rejected");
+        assert_eq!(over_err.kind(), io::ErrorKind::InvalidData);
+
+        let sparse = tmp.path().join("sparse.json");
+        let sparse_file = File::create(&sparse).unwrap();
+        sparse_file
+            .set_len((crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64)
+            .unwrap();
+        let sparse_err = deployment_rows(&sparse, &data, 1)
+            .expect_err("oversized sparse ledger must be rejected");
+        assert_eq!(sparse_err.kind(), io::ErrorKind::InvalidData);
+        assert!(sparse_err.to_string().contains("maximum size"));
+
+        let dir = tmp.path().join("dir.json");
+        std::fs::create_dir(&dir).unwrap();
+        let dir_err = deployment_rows(&dir, &data, 1).expect_err("directory must be rejected");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.json");
+            std::os::unix::fs::symlink(&ledger, &link).unwrap();
+            let link_err = deployment_rows(&link, &data, 1).expect_err("symlink must be rejected");
+            assert_eq!(link_err.kind(), io::ErrorKind::InvalidInput);
+
+            let fifo = tmp.path().join("pipe.json");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let fifo_clone = fifo.clone();
+            let data_clone = data.clone();
+            let kind = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "deployment_rows FIFO",
+                move || {
+                    deployment_rows(&fifo_clone, &data_clone, 1)
+                        .expect_err("FIFO must be rejected")
+                        .kind()
+                },
+            );
+            assert_eq!(kind, io::ErrorKind::InvalidInput);
+        }
     }
 }

@@ -1,23 +1,28 @@
-//! `operations_pkg/_records.py`: generic records and the task-result
+//! `operations_pkg/_records`: generic records and the task-result
 //! projections stored in the `task_results` record namespace.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::{
+    headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat, scheduled_compaction,
+};
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
-use super::invocations::{
-    guard_child_record, require_conversation_publication_claim, starts_new_tool_effect, worker_root_for_task,
-};
+use super::invocations::{guard_child_record, starts_new_tool_effect, worker_root_for_task};
 use super::py::{
     attr_get, eq_str, get, int, int_or_zero, map_get, require_hashable, str_or_empty, strict_int, truncate,
 };
 use crate::codec::{dump, dump_param, load, py_eq};
-use crate::error::{fail, internal, Failure, OpResult};
+use crate::error::{fail, internal, Failure, OpResult, StorageError};
 use crate::json::{self, truthy};
+use crate::ops::worker_jobs::{AfterCancel, Publication};
 use crate::params;
 use crate::payload::{expected_version, integer, required_text, required_text_512, Payload};
 use crate::session::{Session, SqlValue};
+
+mod worker_assignments;
 
 /// `generated_checkpoint_storage_contract.SPEC['namespaces']`.
 const NATIVE_CHECKPOINT_NAMESPACES: [&str; 3] = [
@@ -125,6 +130,13 @@ fn reserved_namespace(namespace: &str) -> bool {
 /// `_guard_dispatch_namespace`.
 fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     if let Some(Value::String(namespace)) = payload.get("namespace") {
+        use tofu_contracts::timer_management::{CREATOR_EVIDENCE_NAMESPACE, MODEL_TRANSPORT_NAMESPACE};
+        if matches!(namespace.as_str(), CREATOR_EVIDENCE_NAMESPACE | MODEL_TRANSPORT_NAMESPACE) {
+            return fail("database_forbidden", "Use the owned timer creator evidence read");
+        }
+        if namespace == tofu_contracts::desktop_device_waits::OBSERVATIONS {
+            return fail("database_forbidden", "Use the active desktop bridge observation authority");
+        }
         if DISPATCH_NAMESPACES.contains(&namespace.as_str()) {
             return protocol("Use owned project dispatch operations");
         }
@@ -132,7 +144,125 @@ fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     Ok(())
 }
 
+pub(crate) fn authorize_tool_archive(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
+    use tofu_contracts::tool_archive_records;
+    if !payload.contains_key(tool_archive_records::CONVERSATION) {
+        return Ok(());
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some(scope) =
+        tool_archive_records::scope(owner as u64, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)))
+    else {
+        return fail("database_forbidden", "Tool archive escaped its configured scope");
+    };
+    let owned = if let Some(task) = scope.task {
+        session.fetch_one(
+            "SELECT 1 FROM storage_generation_attempts a JOIN storage_conversation_turns t              ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id              WHERE a.task_id=? AND a.conversation_id=? AND t.user_id=?              AND t.current_attempt_id=a.attempt_id AND a.status='running'",
+            &params![task, scope.conversation, owner],
+        )?.is_some()
+    } else {
+        session
+            .fetch_one(
+                "SELECT 1 FROM storage_conversations WHERE id=? AND user_id=?",
+                &params![scope.conversation, owner],
+            )?
+            .is_some()
+    };
+    if !owned {
+        return fail("database_not_found", "Tool archive owner scope is unavailable");
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_working_facts(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
+    use tofu_contracts::working_facts_records;
+    if !working_facts_records::owns(payload) {
+        return Ok(());
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some((_, conversation)) = working_facts_records::sqlite_scope(owner as u64, operation, payload, |bytes| {
+        format!("{:x}", Sha256::digest(bytes))
+    }) else {
+        return fail("database_forbidden", "Working facts record escaped its owner or conversation");
+    };
+    if session
+        .fetch_one("SELECT 1 FROM storage_conversations WHERE id = ? AND user_id = ?", &params![conversation, owner])?
+        .is_none()
+    {
+        return fail("database_not_found", "Working facts conversation is unavailable");
+    }
+    let Ok(admission) = working_facts_records::worker_admission(payload) else {
+        return fail("database_forbidden", "Invalid working-fact Worker admission");
+    };
+    if let Some(admission) = admission {
+        let task = admission.task_id();
+        crate::ops::turns::require_owner_publication_claim(
+            session,
+            &admission.attempt_id,
+            &task,
+            owner,
+            &admission.worker_claim,
+        )?;
+        let attempt = crate::ops::turns::current_main_attempt(
+            session,
+            owner,
+            conversation,
+            &admission.turn_id,
+            &admission.attempt_id,
+            &task,
+        )?;
+        let tenant = attempt
+            .as_ref()
+            .and_then(|(config, _, _)| config.as_object())
+            .and_then(|config| working_facts_records::attempt_tenant(config, owner as u64, conversation));
+        if tenant != Some(None) {
+            return fail("database_conflict", "Working facts require the current scope of the running attempt");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_acceptance(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
+    use tofu_contracts::acceptance_records::{self, Target};
+    if !acceptance_records::owns(payload) {
+        return Ok(());
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some((_, target)) = acceptance_records::sqlite_scope(owner as u64, operation, payload, |bytes| {
+        format!("{:x}", Sha256::digest(bytes))
+    }) else {
+        return fail("database_forbidden", "Review record escaped its owner or target");
+    };
+    let owned = match target {
+        Target::Artifact(artifact) => {
+            let lookup = json!({"artifact_id":artifact,"user_id":owner,"include_content":false});
+            let meta = crate::ops::artifacts::artifact_get(session, lookup.as_object().expect("artifact lookup"))?;
+            meta["id"] == artifact && meta["source"] != "response_asset"
+        }
+        Target::Turn { conversation, turn } => session
+            .fetch_one(
+                "SELECT 1 FROM storage_conversation_turns WHERE user_id=? AND conversation_id=? \
+                 AND turn_id=? AND actor='assistant' AND lane_id='main'",
+                &params![owner, conversation, turn],
+            )?
+            .is_some(),
+    };
+    if !owned {
+        return fail("database_not_found", "Review target is unavailable");
+    }
+    Ok(())
+}
+
 pub fn record_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use crate::ops::workflows::text_role;
+    if eq_str(map_get(payload, "namespace"), "task_results") {
+        if let Some(key) = map_get(payload, "key").as_str().filter(|key| text_role::is_task_id(key)) {
+            let owner = integer(payload, "user_id", None, Some(1), None)?;
+            if text_role::owned_checkpoint(session, key, owner)?.is_null() {
+                return Ok(Value::Null);
+            }
+        }
+    }
     guard_dispatch_namespace(payload)?;
     if eq_str(payload.get("namespace").unwrap_or(&Value::Null), SWARM_RUN_RESULT_NAMESPACE) {
         return crate::ops::workflows::swarm_teardown::get_archive(session, payload);
@@ -145,7 +275,116 @@ pub fn record_get_value(session: &Session<'_>, namespace: &str, key: &str) -> Op
     let mut payload = Map::new();
     payload.insert("namespace".into(), Value::from(namespace));
     payload.insert("key".into(), Value::from(key));
+    if namespace == "task_results" {
+        return record_get_owned(session, &payload);
+    }
     record_get(session, &payload)
+}
+
+/// Rebuild the growing arrays of a segmented in-progress task record from
+/// its append-only segment records (mirror of TofuDB
+/// `task_result::assemble_segments`): versions at or below the head's
+/// `_segmented.upto`, payloads placed at absolute `from` indices, a
+/// `from == [0, 0, 0]` segment restarting the arrays. Incomplete coverage
+/// is corruption, never a partial record.
+fn assemble_task_segments(session: &Session<'_>, task_id: &str, value: &mut Map<String, Value>) -> OpResult<()> {
+    let integrity = |message: &str| Failure::Storage(StorageError::new("database_integrity", message));
+    let Some(marker) = value.get("_segmented").cloned() else {
+        return Ok(());
+    };
+    let upto = marker
+        .get("upto")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| integrity("Task result segment marker is malformed"))?;
+    let declared: Vec<usize> = marker
+        .get("lens")
+        .and_then(Value::as_array)
+        .filter(|lens| lens.len() == 3)
+        .ok_or_else(|| integrity("Task result segment marker is malformed"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| integrity("Task result segment marker is malformed"))
+        })
+        .collect::<Result<Vec<usize>, Failure>>()?;
+    let prefix = format!("{task_id}:");
+    let rows = session.fetch_all(
+        "SELECT record_key, value_json FROM storage_records \
+         WHERE namespace = 'task_results_segments' AND substr(record_key, 1, ?) = ? \
+         ORDER BY record_key",
+        &params![prefix.len() as i64, &prefix],
+    )?;
+    let mut segments: Vec<(i64, Value)> = Vec::new();
+    for row in rows {
+        let key = row.text("record_key");
+        let version: i64 =
+            key[prefix.len()..].parse().map_err(|_| integrity("Task result segment key is malformed"))?;
+        if version > upto {
+            continue;
+        }
+        let payload = match load_or_decode_error(row.get("value_json")) {
+            Ok(value) => value,
+            Err(Some(failure)) => return Err(failure),
+            Err(None) => return Err(integrity("Stored task result segment is invalid")),
+        };
+        segments.push((version, payload));
+    }
+    fn place(target: &mut Vec<Value>, from: usize, items: &[Value]) {
+        if target.len() < from + items.len() {
+            target.resize(from + items.len(), Value::Null);
+        }
+        target[from..from + items.len()].clone_from_slice(items);
+    }
+    let mut rounds: Vec<Value> = Vec::new();
+    let mut segs: Vec<Value> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    for (_, payload) in &segments {
+        let from = payload
+            .get("from")
+            .and_then(Value::as_array)
+            .ok_or_else(|| integrity("Task result segment origin is malformed"))?;
+        let mut from3 = [0usize; 3];
+        if from.len() != 3 {
+            return Err(integrity("Task result segment origin is malformed"));
+        }
+        for (slot, value) in from3.iter_mut().zip(from) {
+            *slot = value
+                .as_i64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| integrity("Task result segment origin is malformed"))?;
+        }
+        if from3 == [0, 0, 0] {
+            rounds.clear();
+            segs.clear();
+            msgs.clear();
+        }
+        let items = |field: &str| -> Result<Vec<Value>, Failure> {
+            match payload.get(field) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(items)) => Ok(items.clone()),
+                Some(_) => Err(integrity("Task result segment payload is malformed")),
+            }
+        };
+        place(&mut rounds, from3[0], &items("rounds")?);
+        place(&mut segs, from3[1], &items("segments")?);
+        place(&mut msgs, from3[2], &items("messages")?);
+    }
+    for assembled in [&rounds, &segs, &msgs] {
+        if assembled.iter().any(Value::is_null) {
+            return Err(integrity("Task result segments are incomplete"));
+        }
+    }
+    if [rounds.len(), segs.len(), msgs.len()] != declared[..] {
+        return Err(integrity("Task result segments are incomplete"));
+    }
+    value.insert("toolRounds".into(), Value::Array(rounds));
+    value.insert("segments".into(), Value::Array(segs));
+    value.insert("messages_snapshot".into(), Value::Array(msgs));
+    value.remove("_segmented");
+    Ok(())
 }
 
 pub(crate) fn record_get_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -154,13 +393,26 @@ pub(crate) fn record_get_owned(session: &Session<'_>, payload: &Payload) -> OpRe
         return protocol("Reserved storage namespace");
     }
     let key = required_text_512(payload, "key")?;
+    let assignment = worker_assignments::OwnerScope::for_namespace(&namespace, payload)?;
+    if assignment.as_ref().is_some_and(|owner| !owner.accepts_key(&key)) {
+        return Ok(Value::Null);
+    }
     let row = session.fetch_one(
         "SELECT value_json, version, updated_at_ms FROM storage_records WHERE namespace = ? AND record_key = ?",
         &params![&namespace, &key],
     )?;
     let Some(row) = row else { return Ok(Value::Null) };
+    let mut value = load_record_value(&namespace, row.get("value_json"))?;
+    if assignment.is_some_and(|owner| !owner.owns(&key, &value)) {
+        return Ok(Value::Null);
+    }
+    if namespace == "task_results" {
+        if let Some(object) = value.as_object_mut() {
+            assemble_task_segments(session, &key, object)?;
+        }
+    }
     Ok(json!({
-        "value": load_record_value(&namespace, row.get("value_json"))?,
+        "value": value,
         "version": row.int("version")?,
         "updated_at_ms": row.int("updated_at_ms")?,
     }))
@@ -198,6 +450,14 @@ fn record_list_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         (Some(after), Some(before)) => (after, before),
         _ => return protocol("Invalid record list cursor"),
     };
+    let optional_timestamp = |field: &str| -> OpResult<Option<i64>> {
+        match payload.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => integer(payload, field, None, Some(0), None).map(Some),
+        }
+    };
+    let updated_at_gte = optional_timestamp("updated_at_gte")?;
+    let updated_at_lt = optional_timestamp("updated_at_lt")?;
     if char_len(&after) > 512
         || char_len(&before) > 512
         || (!after.is_empty() && !before.is_empty())
@@ -220,12 +480,23 @@ fn record_list_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if !boundary.is_empty() {
         parameters.push(SqlValue::from(if after.is_empty() { &before } else { &after }));
     }
+    let mut updated_at_filters = String::new();
+    if let Some(value) = updated_at_gte {
+        updated_at_filters.push_str(" AND updated_at_ms >= ?");
+        parameters.push(SqlValue::from(value));
+    }
+    if let Some(value) = updated_at_lt {
+        updated_at_filters.push_str(" AND updated_at_ms < ?");
+        parameters.push(SqlValue::from(value));
+    }
+    let assignment_scope = worker_assignments::OwnerScope::for_namespace(&namespace, payload)?
+        .map_or_else(String::new, |owner| owner.list_predicate(session, &mut parameters));
     parameters.push(SqlValue::from(limit));
     let scope = "namespace = ? AND record_key LIKE ? ESCAPE '\\' ";
     let value_column = if include_value { "value_json, " } else { "" };
     let rows = session.fetch_all(
         &format!(
-            "SELECT record_key, {value_column}version, updated_at_ms FROM storage_records WHERE {scope}{boundary} \
+            "SELECT record_key, {value_column}version, updated_at_ms FROM storage_records WHERE {scope}{boundary}{updated_at_filters}{assignment_scope} \
              ORDER BY {ordered_key} {direction} LIMIT ?"
         ),
         &parameters,
@@ -414,7 +685,10 @@ pub fn device_policy_commit(session: &Session<'_>, payload: &Payload) -> OpResul
             || (has_row
                 && (!py_eq(attr_get(value, "owner")?, &Value::from(owner))
                     || !py_eq(attr_get(value, "nodeId")?, &Value::String(node_id.clone()))))
-            || (state.is_some() && !py_eq(attr_get(value, "state")?, &Value::String(state.unwrap().into())))
+            || match state {
+                Some(expected_state) => !py_eq(attr_get(value, "state")?, &Value::String(expected_state.into())),
+                None => false,
+            }
         {
             return fail("database_conflict", "Device incarnation changed");
         }
@@ -458,8 +732,211 @@ pub fn device_policy_commit(session: &Session<'_>, payload: &Payload) -> OpResul
     record_put_owned(session, &put_payload)
 }
 
+fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "user_id" | "channels_approval")) {
+        return protocol("Invalid channel approval request");
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some(approval) = payload["channels_approval"].as_object() else {
+        return protocol("Invalid channel approval");
+    };
+    let item_id = required_text_512(approval, "item_id")?;
+    let Some(item) = approval.get("item").and_then(Value::as_object) else {
+        return protocol("Invalid outbox item");
+    };
+    let Some(thread) = approval.get("thread").and_then(Value::as_object) else {
+        return protocol("Invalid outbox thread");
+    };
+    let thread_id = required_text_512(item, "thread")?;
+    let previous = integer(approval, "previous_queue_seq", None, Some(0), None)?;
+    let item_version = integer(approval, "item_version", None, Some(1), None)?;
+    let position = integer(item, "queueSeq", None, Some(1), None)?;
+    if item_id.contains('/')
+        || position <= previous
+        || item.get("id").and_then(Value::as_str) != Some(&item_id)
+        || item.get("state").and_then(Value::as_str) != Some("queued")
+        || thread.get("key").and_then(Value::as_str) != Some(&thread_id)
+        || thread.get("outboxSeq").and_then(Value::as_i64) != Some(position)
+    {
+        return protocol("Invalid queued channel approval");
+    }
+    let namespace = "channels.v1";
+    let base = format!("u{owner}");
+    let index_key = |sequence| format!("{base}/outbox-active/{thread_id}/{sequence:020}-{item_id}");
+    let put = |key: String, value: Value, version: i64| {
+        let payload = json!({"namespace":namespace,"key":key,"value":value,"expected_version":version});
+        record_put_owned(session, payload.as_object().expect("record mutation is an object"))
+    };
+    put(
+        format!("{base}/thread/{thread_id}"),
+        Value::Object(thread.clone()),
+        integer(approval, "thread_version", None, Some(0), None)?,
+    )?;
+    let receipt = put(format!("{base}/outbox/{item_id}"), Value::Object(item.clone()), item_version)?;
+    put(index_key(position), json!({"itemId":item_id}), 0)?;
+    let old_index = json!({"namespace":namespace,"key":index_key(previous)});
+    record_delete_owned(session, old_index.as_object().expect("record mutation is an object"))?;
+    Ok(receipt)
+}
+
+mod discovery_birth;
+mod discovery_publication;
+mod ideate_map;
+mod survey_map;
+
+fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)?;
+    let publication = payload.get("publication_pair");
+    let budgeted = payload.get("expected_version").and_then(Value::as_str)
+        == Some(tofu_contracts::research_discovery::publication_protocol());
+    let expected_protocol = if budgeted && publication.is_some() {
+        tofu_contracts::research_discovery::publication_protocol()
+    } else if publication.is_some() {
+        tofu_contracts::research_discovery::legacy_publication_protocol()
+    } else {
+        tofu_contracts::research_discovery::acknowledged_publication_protocol()
+    };
+    let key = required_text_512(payload, "key")?;
+    let index_version = crate::payload::integer(payload, "research_resume_index_version", None, Some(0), None)?;
+    let Some(record) = payload.get("value").and_then(Value::as_object) else {
+        return protocol("Research resume requires a terminal record");
+    };
+    let task = required_text(record, "task_id", 160)?;
+    let Some(created_at) =
+        record.get("created_at").and_then(Value::as_u64).and_then(|value| 9_999_999_999_999u64.checked_sub(value))
+    else {
+        return protocol("Invalid Research resume timestamp");
+    };
+    if payload["namespace"] != "research.runs.v1"
+        || key != format!("{owner}:{task}")
+        || !task.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        || !matches!(record.get("status").and_then(Value::as_str), Some("done" | "degraded"))
+        || record.get("published_resume_v1") != Some(&Value::Bool(true))
+        || payload.get("expected_version").and_then(Value::as_str) != Some(expected_protocol)
+    {
+        return protocol("Invalid Research resume identity or version");
+    }
+    let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
+    if budgeted {
+        discovery_publication::verify(session, owner as u64, &task, &payload["value"])?;
+    } else if !record_get_value(session, tofu_contracts::research_discovery::BUDGETS, &budget_key)?.is_null() {
+        return fail("database_conflict", "Research recovery has a retained budget binding");
+    }
+    let mut summary = Map::new();
+    for field in
+        ["schema_version", "task_id", "direction", "lang", "status", "created_at", "updated_at", "research_progress"]
+    {
+        summary.insert(field.to_owned(), record.get(field).cloned().unwrap_or(Value::Null));
+    }
+    let record_version = crate::payload::integer(payload, "research_resume_record_version", None, Some(1), None)?;
+    let mut record = payload.clone();
+    record.insert("expected_version".to_owned(), json!(record_version));
+    let result = record_put_owned(session, &record)?;
+    let index = json!({
+        "namespace":"research.run_index.v1","key":format!("{owner}:{created_at:013}:{task}"),
+        "expected_version":index_version,"value":summary,
+    });
+    let index = record_put_owned(session, index.as_object().expect("research index payload"))?;
+    if let Some(pair) = publication {
+        let terminal = &payload["value"];
+        let Some(rows) = pair.as_array() else {
+            return protocol("Invalid research publication rows");
+        };
+        let Some(lang) = terminal["lang"].as_str() else {
+            return protocol("Invalid terminal research language");
+        };
+        if rows.iter().any(|row| {
+            row["meta"]["direction"] != terminal["direction"]
+                || row["lang_key"].as_str().and_then(|key| key.split_once(':')).map(|(_, language)| language)
+                    != Some(lang)
+        }) {
+            return protocol("Research publication does not belong to the terminal record");
+        }
+        let artifacts = crate::ops::research::publish_artifact_pair(session, owner, pair)?;
+        return Ok(json!([result, index, artifacts[0], artifacts[1]]));
+    }
+    Ok(json!([result, index]))
+}
+
 pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(tofu_contracts::coordinator_deadline::RECOVERY) {
+        return crate::ops::turns::coordinator_deadline::recover(session, payload);
+    }
+    if payload.contains_key(tofu_contracts::coordinator_deadline::DELIVERY) {
+        return crate::ops::turns::coordinator_deadline::deliver(session, payload);
+    }
+    if payload.contains_key(tofu_contracts::coordinator_board::WRITE) {
+        return crate::ops::turns::coordinator_board::commit(session, payload);
+    }
+    if payload.contains_key(scheduled_compaction::CLAIM) {
+        return claim_scheduled_compaction(session, payload);
+    }
+    if payload.get("namespace").and_then(Value::as_str) == Some(scheduled_compaction::NAMESPACE)
+        && (payload.get("expected_version").and_then(Value::as_u64) != Some(0)
+            || payload.get("value").is_some_and(|value| value.get("claim").is_some()))
+    {
+        return protocol("Only a fenced worker can update a scheduled compaction marker");
+    }
+    if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
+        && payload.contains_key(tofu_contracts::desktop_pairing::REPLACE)
+    {
+        return crate::ops::desktop_pairing::replace(session, payload);
+    }
+    if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
+        && payload.contains_key(tofu_contracts::desktop_pairing::DETACH)
+    {
+        return crate::ops::desktop_pairing::detach(session, payload);
+    }
+    if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
+        && payload.contains_key(tofu_contracts::desktop_pairing::REDEEM)
+    {
+        return crate::ops::desktop_pairing::redeem(session, payload);
+    }
+    if matches!(
+        payload.get("expected_version").and_then(Value::as_str),
+        Some(
+            tofu_contracts::research_discovery_birth::BIRTH_PROTOCOL
+                | tofu_contracts::research_discovery_birth::HARVEST_PROTOCOL
+        )
+    ) {
+        return discovery_birth::transition(session, payload);
+    }
+    if payload.get("expected_version").and_then(Value::as_str) == Some(tofu_contracts::research_survey_map::PROTOCOL) {
+        return survey_map::transition(session, payload);
+    }
+    if payload.get("expected_version").and_then(Value::as_str) == Some(tofu_contracts::research_ideate::PROTOCOL) {
+        return ideate_map::transition(session, payload);
+    }
+    if payload.get("expected_version").and_then(Value::as_str)
+        == Some(tofu_contracts::research_discovery_birth::SEEDS_PROTOCOL)
+    {
+        return discovery_birth::commit_seeds(session, payload);
+    }
+    use tofu_contracts::research_review_dispatch::{protocol as review_protocol, scoped_task, DispatchCommand};
+    if payload.get("expected_version").and_then(Value::as_str) == Some(review_protocol()) {
+        let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)? as u64;
+        let key = required_text_512(payload, "key")?;
+        let Some(task) = scoped_task(owner, &key) else {
+            return fail("database_forbidden", "Research review record escaped the configured owner");
+        };
+        if payload.get("namespace").and_then(Value::as_str) != Some(tofu_contracts::research_discovery::RUNS) {
+            return protocol("Research review requires the discovery record namespace");
+        }
+        let Some(command) = payload
+            .get("research_review")
+            .and_then(|value| serde_json::from_value::<DispatchCommand>(value.clone()).ok())
+        else {
+            return protocol("Invalid Research review transition");
+        };
+        return discovery_publication::transition_review(session, owner, task, command);
+    }
+    if payload.contains_key("research_resume_index_version") {
+        return put_research_resume(session, payload);
+    }
     let namespace = payload.get("namespace").unwrap_or(&Value::Null);
+    if eq_str(namespace, "channels.v1") && payload.contains_key("channels_approval") {
+        return record_approve_channel_item(session, payload);
+    }
     if eq_str(namespace, SWARM_MAILBOX_NAMESPACE) {
         return crate::ops::workflows::swarm_teardown::put_mailbox(session, payload);
     }
@@ -471,6 +948,62 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     record_put_owned(session, payload)
 }
 
+fn claim_scheduled_compaction(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let Some(claim) = scheduled_compaction::MarkerClaim::parse(payload) else {
+        return protocol("Invalid scheduled compaction claim");
+    };
+    let key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
+    if session.sqlite_connection().is_none() || payload.get("key").and_then(Value::as_str) != Some(key.as_str()) {
+        return fail("database_forbidden", "Scheduled compaction claim escaped its SQLite authority");
+    }
+    let Ok(owner) = i64::try_from(claim.owner) else {
+        return protocol("Invalid scheduled compaction owner");
+    };
+    let task = format!("conversation-attempt:{}", claim.attempt);
+    crate::ops::turns::require_owner_publication_claim(session, claim.attempt, &task, owner, claim.worker_claim)?;
+    if crate::ops::turns::current_main_attempt(session, owner, claim.conversation, claim.turn, claim.attempt, &task)?
+        .is_none()
+    {
+        return fail("database_conflict", "Scheduled compaction needs the current running Turn");
+    }
+    let namespace = scheduled_compaction::NAMESPACE;
+    session.lock_key("record", &format!("{namespace}:{key}"));
+    let current = record_get_owned(session, payload)?;
+    if current["version"].as_u64() != Some(claim.version) || current.get("value") != Some(claim.expected) {
+        return fail("database_conflict", "Scheduled compaction marker changed");
+    }
+    if scheduled_compaction_applying(session, claim.expected, &key)? {
+        return fail("database_conflict", "Scheduled compaction is already applying");
+    }
+    let put = json!({
+        "namespace": namespace, "key": key,
+        "value": claim.claimed_value(), "expected_version": claim.version,
+    });
+    record_put_owned(session, put.as_object().expect("scheduled compaction put"))
+}
+
+fn scheduled_compaction_applying(session: &Session<'_>, marker: &Value, key: &str) -> OpResult<bool> {
+    let claim = match scheduled_compaction::LiveClaim::from_marker(marker) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return Ok(false),
+        Err(detail) => return protocol(detail),
+    };
+    let expected_key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
+    if key != expected_key {
+        return protocol("Scheduled compaction claim key does not match its conversation");
+    }
+    let Ok(owner) = i64::try_from(claim.owner) else {
+        return protocol("Invalid scheduled compaction owner");
+    };
+    let task = format!("conversation-attempt:{}", claim.attempt);
+    let proof = json!({"worker_id":claim.worker,"fencing_token":claim.token});
+    if !crate::ops::turns::owner_worker_can_settle(session, claim.attempt, &task, owner, &proof)? {
+        return Ok(false);
+    }
+    Ok(crate::ops::turns::current_main_attempt(session, owner, claim.conversation, claim.turn, claim.attempt, &task)?
+        .is_some())
+}
+
 pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let namespace = required_text(payload, "namespace", 128)?;
     if reserved_namespace(&namespace) {
@@ -478,7 +1011,14 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
     }
     let key = required_text_512(payload, "key")?;
     let mut value = payload.get("value").cloned().unwrap_or(Value::Null);
+    let assignment = worker_assignments::OwnerScope::for_namespace(&namespace, payload)?;
+    if assignment.as_ref().is_some_and(|owner| !owner.owns(&key, &value)) {
+        return fail("database_forbidden", "Worker assignment escaped its owner scope");
+    }
     if namespace == "task_results" {
+        if crate::ops::workflows::text_role::is_task_id(&key) {
+            return protocol("Orchestration role records require the workflow authority");
+        }
         value = project_task_result_experiment(&value);
         let user_id = if value.is_object() { Some(get(&value, "user_id")) } else { None };
         if worker_root_for_task(session, &key, user_id)?.is_some() {
@@ -491,10 +1031,17 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
     if namespace == "task_results" {
         guard_child_record(session, &key, Some(&value))?;
     }
-    let current = session.fetch_one(
-        "SELECT version FROM storage_records WHERE namespace = ? AND record_key = ?",
-        &params![&namespace, &key],
-    )?;
+    let select_current = if assignment.is_some() {
+        "SELECT version, value_json FROM storage_records WHERE namespace = ? AND record_key = ?"
+    } else {
+        "SELECT version FROM storage_records WHERE namespace = ? AND record_key = ?"
+    };
+    let current = session.fetch_one(select_current, &params![&namespace, &key])?;
+    if let (Some(owner), Some(row)) = (&assignment, &current) {
+        if !owner.owns(&key, &load(row.get("value_json"))?) {
+            return fail("database_forbidden", "Worker assignment escaped its owner scope");
+        }
+    }
     let expected = expected_version(payload)?;
     let actual = match current {
         Some(row) => row.int("version")?,
@@ -502,6 +1049,54 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
     };
     if expected.is_some_and(|expected| expected != actual) {
         return fail("database_conflict", "Storage record version conflict");
+    }
+    use tofu_contracts::coordinator_report;
+    if let Some(flag) = payload.get(coordinator_report::mark_read_flag()) {
+        let owner = payload.get("user_id").and_then(Value::as_u64).unwrap_or(0);
+        if flag != &Value::Bool(true)
+            || owner == 0
+            || !coordinator_report::owned_read_update(owner, payload, |path| {
+                format!("{:x}", Sha256::digest(path.as_bytes()))
+            })
+        {
+            return fail("database_forbidden", "Invalid Coordinator report acknowledgement");
+        }
+        let head = record_get_value(session, &namespace, &key)?;
+        if !coordinator_report::advances_read_pointer(&head["value"], &value) {
+            return fail("database_forbidden", "Coordinator report acknowledgement changed stored evidence");
+        }
+        session.hint_conversation_change(
+            owner as i64,
+            value["scope"]["coordinatorId"].as_str().expect("validated report Coordinator"),
+        );
+    }
+    if let Some(flag) = payload.get(coordinator_report::create_link_flag()) {
+        let owner = payload.get("user_id").and_then(Value::as_u64).unwrap_or(0);
+        if flag != &Value::Bool(true)
+            || owner == 0
+            || !coordinator_report::owned_link_create(owner, payload, |scope| {
+                format!("{:x}", Sha256::digest(scope.as_bytes()))
+            })
+        {
+            return fail("database_forbidden", "Invalid Coordinator report link");
+        }
+        let project = value["projectPath"].as_str().expect("validated project path");
+        let binding_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+        let binding = record_get_value(session, "project.coordination.binding.v1", &binding_key)?;
+        if binding["value"]["user_id"].as_u64() != Some(owner)
+            || binding["value"]["projectPath"] != value["projectPath"]
+            || binding["value"]["conversationId"] != value["coordinatorId"]
+        {
+            return fail("database_forbidden", "Coordinator report link requires the current binding");
+        }
+        let turn_query = json!({
+            "user_id": owner, "conversation_id": value["coordinatorId"],
+            "turn_id": value["reportTurnId"], "include_projection": false,
+        });
+        let turn = crate::ops::turns::read::turn_get(session, turn_query.as_object().expect("Turn query object"))?;
+        if !coordinator_report::is_report_turn(&turn) {
+            return fail("database_forbidden", "Coordinator report link requires an owned report Turn");
+        }
     }
     let version = actual + 1;
     session.execute(UPSERT_RECORD_SQL, &params![&namespace, &key, encoded, version, now])?;
@@ -523,13 +1118,19 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         let key = required_text_512(payload, "key")?;
         session.lock_key("record", &format!("{namespace}:{key}"));
         let current = record_get_owned(session, payload)?;
-        if truthy(&current) && attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true) {
+        if truthy(&current)
+            && (attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true)
+                || current["value"]["swarmRunId"]
+                    .as_str()
+                    .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest)
+                    .is_some())
+        {
             return fail("database_conflict", "Swarm archive is sealed");
         }
     }
     if namespace == "task_results" {
         let key = required_text_512(payload, "key")?;
-        if worker_root_for_task(session, &key, None)?.is_some() {
+        if crate::ops::workflows::text_role::is_task_id(&key) || worker_root_for_task(session, &key, None)?.is_some() {
             return protocol("Durable invocation deletion requires its domain owner");
         }
         guard_child_record(session, &key, None)?;
@@ -541,7 +1142,51 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
     if namespace == "desktop.node.v1" {
         session.lock_key("record", &format!("{namespace}:{key}"));
     }
+    if namespace == tofu_contracts::worker_assignment::NAMESPACE {
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        if record_get_owned(session, payload)?.is_null() {
+            return Ok(json!({"deleted":false}));
+        }
+    }
     let expected = expected_version(payload)?;
+    if let Some(expected_value) = payload.get("expected_value") {
+        let Some(version) = expected.filter(|version| *version > 0) else {
+            return protocol("Conditional storage record deletion requires a positive version");
+        };
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        let current = session.fetch_one(
+            "SELECT version, value_json FROM storage_records WHERE namespace = ? AND record_key = ?",
+            &params![&namespace, &key],
+        )?;
+        let Some(current) = current else {
+            return Ok(json!({"deleted":false}));
+        };
+        let raw = current.get("value_json");
+        if current.int("version")? != version || load(raw)? != *expected_value {
+            return fail("database_conflict", "Storage record witness conflict");
+        }
+        if namespace == scheduled_compaction::NAMESPACE && scheduled_compaction_applying(session, expected_value, &key)?
+        {
+            return Ok(json!({"deleted":false,"applying":true}));
+        }
+        // Compare the observed storage value in the write itself, including
+        // when a delete/recreate has reused the same version.
+        if session.execute(
+            "DELETE FROM storage_records WHERE namespace = ? AND record_key = ? AND version = ? AND value_json = ?",
+            &params![&namespace, &key, version, raw],
+        )? == 0
+        {
+            return fail("database_conflict", "Storage record witness conflict");
+        }
+        return Ok(json!({"deleted":true}));
+    }
+    if namespace == scheduled_compaction::NAMESPACE {
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        let row = record_get_owned(session, payload)?;
+        if row["value"].get("claim").is_some() {
+            return protocol("Claimed scheduled compaction requires an exact cancellation witness");
+        }
+    }
     let count = match expected {
         None => session.execute(
             "DELETE FROM storage_records WHERE namespace = ? AND record_key = ?",
@@ -585,8 +1230,17 @@ fn metadata_mapping(metadata: &Value) -> Option<Value> {
 }
 
 pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    replay_task_result(session, payload, false)
+}
+
+fn replay_task_result(session: &Session<'_>, payload: &Payload, headless: bool) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let blocking_chat_scope = payload.contains_key(blocking_chat::REPLAY_SCOPE);
+    if blocking_chat_scope && (map_get(payload, blocking_chat::REPLAY_SCOPE) != true || !blocking_chat::replay(payload))
+    {
+        return protocol("Invalid blocking completion replay");
+    }
     let include_terminal_payload =
         bool_flag(payload, "include_terminal_payload", "include_terminal_payload must be boolean")?;
     let include_metadata = bool_flag(payload, "include_metadata", "include_metadata must be boolean")?;
@@ -600,13 +1254,18 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
         Err(Some(failure)) => return Err(failure),
         Err(None) => return fail("database_integrity", "Stored task result is invalid"),
     };
-    let fields: &[&str] =
-        if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
-    let value = hydrated_task_result_value(value, Some(fields))?;
-    let Value::Object(value) = value else {
+    let Some(stored) = value.as_object() else {
         return fail("database_integrity", "Stored task result is not an object");
     };
-    let raw_user_id = map_get(&value, "user_id");
+    if blocking_chat_scope
+        && (map_get(stored, blocking_chat::RECORD_SCOPE) != true
+            || map_get(stored, "task_id").as_str() != Some(key.as_str())
+            || map_get(stored, "user_id").as_i64() != Some(user_id)
+            || map_get(stored, "conv_id") != "")
+    {
+        return Ok(Value::Null);
+    }
+    let raw_user_id = map_get(stored, "user_id");
     let row_user_id = if raw_user_id.is_boolean() {
         0
     } else {
@@ -618,11 +1277,19 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
     if row_user_id != user_id {
         return Ok(Value::Null);
     }
-    let task_id_value = map_get(&value, "task_id");
+    let task_id_value = map_get(stored, "task_id");
     let stored_task_id = if truthy(task_id_value) { json::python_str(task_id_value) } else { key.clone() };
     if stored_task_id != key {
         return fail("database_integrity", "Stored task-result identity is invalid");
     }
+    if headless && !tofu_contracts::headless_client_sqlite::owns_standalone_task(&value, &key, user_id as u64) {
+        return Ok(Value::Null);
+    }
+    let fields: &[&str] =
+        if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
+    let Value::Object(value) = hydrated_task_result_value(value, Some(fields))? else {
+        return fail("database_integrity", "Stored task result is not an object");
+    };
     let metadata = metadata_mapping(map_get(&value, "metadata")).unwrap_or_else(empty_object);
     let metadata = match metadata {
         Value::Object(map) => map,
@@ -672,6 +1339,36 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
         result["thinking"] = or_empty("thinking");
     }
     Ok(result)
+}
+
+pub fn task_results_headless_replay_page(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let Ok(request) =
+        serde_json::from_value::<tofu_contracts::headless_client_sqlite::ReplayPage>(Value::Object(payload.clone()))
+    else {
+        return protocol("Invalid headless task replay page");
+    };
+    if !request.valid_for(request.user_id) {
+        return protocol("Invalid headless task replay page");
+    }
+    let key = &request.key;
+    let selection = Payload::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(request.user_id))]);
+    let record = replay_task_result(session, &selection, true)?;
+    if record.is_null() {
+        return Ok(record);
+    }
+    let bounds_req = Payload::from_iter([("task_id".into(), json!(key))]);
+    let bounds = super::events::event_bounds(session, &bounds_req)?;
+    let rows = if let Some(after) = request.after_sequence(&bounds) {
+        let page = Payload::from_iter([
+            ("task_id".into(), json!(key)),
+            ("after_sequence".into(), json!(after)),
+            ("limit".into(), json!(request.limit)),
+        ]);
+        super::events::event_list(session, &page)?
+    } else {
+        Value::Array(Vec::new())
+    };
+    Ok(json!({"record":record,"bounds":bounds,"events":rows}))
 }
 
 /// Optional bounded text filter: `None` when absent/null.
@@ -1079,6 +1776,168 @@ fn commit_cache_settings(
 }
 
 pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(client_tools::CHECKPOINT_SCOPE) {
+        let owner = integer(payload, "user_id", None, Some(1), None)? as u64;
+        if !client_tools::checkpoint(payload, owner) {
+            return protocol("Invalid headless client-tool checkpoint");
+        }
+        return checkpoint_with_event(session, payload, false);
+    }
+    if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) {
+        let owner = integer(payload, "user_id", None, Some(1), None)? as u64;
+        if !blocking_chat::checkpoint(payload, owner) {
+            return protocol("Invalid blocking completion checkpoint");
+        }
+        return checkpoint_with_event(session, payload, false);
+    }
+    if map_get(payload, "key").as_str().is_some_and(crate::ops::workflows::text_role::is_task_id) {
+        return checkpoint_orchestration_role(session, payload);
+    }
+    checkpoint_with_event(session, payload, false)
+}
+
+pub(crate) fn stage_orchestration_role_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    checkpoint_with_event(session, payload, true)
+}
+
+pub(super) fn require_live_chat_stream(session: &Session<'_>, task_id: &str, owner: i64) -> OpResult<()> {
+    session.lock_key("task_result", task_id);
+    let row = session.fetch_one(
+        "SELECT value_json, version FROM storage_records WHERE namespace=? AND record_key=?",
+        &params!["task_results", task_id],
+    )?;
+    if let Some(row) = row {
+        let record = load(row.get("value_json"))?;
+        if row.int("version")? == 1
+            && record["status"] == "running"
+            && blocking_chat::owns_stream(&record, task_id, owner)
+        {
+            return Ok(());
+        }
+    }
+    fail("database_conflict", "Streaming completion checkpoint is no longer active")
+}
+
+pub(super) fn require_live_client_tool_task(session: &Session<'_>, task_id: &str, owner: u64) -> OpResult<()> {
+    session.lock_key("task_result", task_id);
+    if let Some(row) = session.fetch_one(
+        "SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?",
+        &params!["task_results", task_id],
+    )? {
+        let record = load(row.get("value_json"))?;
+        if record["status"] == "running" && client_tools::owns_record(&record, task_id, owner) {
+            return Ok(());
+        }
+    }
+    fail("database_conflict", "The headless client-tool task is no longer active")
+}
+
+fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: bool) -> OpResult<Value> {
+    let Some(event) = payload.get("headless_event") else {
+        if role_birth {
+            return protocol("Orchestration role admission requires a start event");
+        }
+        return checkpoint_task_result(session, payload, false);
+    };
+    let key = required_text_512(payload, "key")?;
+    let Some(version) = expected_version(payload)? else {
+        return protocol("Task checkpoint event requires expected_version");
+    };
+    let value = map_get(payload, "value");
+    let expected = match (value["status"].as_str(), version) {
+        (Some("running"), 0) => "start",
+        (Some(status @ ("done" | "error" | "aborted")), 1..) => status,
+        _ => return protocol("Task checkpoint event does not match its status"),
+    };
+    if map_get(payload, "guard_contract") != TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
+        || map_get(payload, "require_parent") == true
+        || payload.contains_key("worker_claim")
+        || event["taskId"] != key
+        || event["type"] != expected
+        || event["seq"].as_u64().is_none_or(|seq| seq == 0 || (seq == 1) != (expected == "start"))
+    {
+        return protocol("Invalid task checkpoint event");
+    }
+    if role_birth && (expected != "start" || !crate::ops::workflows::text_role::is_task_id(&key)) {
+        return protocol("Orchestration role admission requires its initial checkpoint");
+    }
+    let checkpoint = checkpoint_task_result(session, payload, false)?;
+    if checkpoint["owned"] == true {
+        let scoped_client = payload.contains_key(client_tools::CHECKPOINT_SCOPE);
+        if scoped_client
+            || (payload.contains_key(blocking_chat::CHECKPOINT_SCOPE)
+                && value[blocking_chat::STREAM_RECORD_SCOPE] == true)
+        {
+            super::events::require_next_chat_sequence(session, &key, event["seq"].as_i64().unwrap_or_default())?;
+        }
+        let append = json!({
+            "task_id":key, "user_id":value["user_id"], "sequence":event["seq"], "event":event
+        });
+        let append = append.as_object().expect("appended event");
+        let result = if role_birth {
+            super::events::append_orchestration_role_event(session, append)?
+        } else {
+            super::events::event_append(session, append)?
+        };
+        if result.get("rejected").is_some() {
+            return fail("database_conflict", "Task event was fenced");
+        }
+        if (scoped_client || payload.contains_key(blocking_chat::CHECKPOINT_SCOPE)) && result["inserted"] != true {
+            return fail("database_conflict", "The blocking completion event already exists");
+        }
+        if role_birth && result["inserted"] != true {
+            return fail("database_conflict", "The initial orchestration replay event already exists");
+        }
+    }
+    Ok(checkpoint)
+}
+
+fn checkpoint_orchestration_role(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use crate::ops::workflows::text_role::checkpoint_for_claim;
+
+    let key = required_text_512(payload, "key")?;
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let value = map_get(payload, "value");
+    let status = value["status"].as_str().unwrap_or_default();
+    let event = map_get(payload, "headless_event");
+    if !matches!(status, "done" | "error" | "aborted")
+        || map_get(payload, "_nativeRoleCheckpoint") != true
+        || map_get(payload, "guard_contract") != TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
+        || payload.contains_key("tool_effect_intent")
+        || payload.contains_key("cache_settings_contract")
+        || map_get(payload, "require_parent") == true
+        || value["user_id"] != owner
+        || value["task_id"] != key
+        || value["conv_id"] != ""
+        || event["taskId"] != key
+        || event["type"] != status
+        || event["content"] != value["content"]
+        || event["seq"].as_u64().is_none_or(|seq| seq < 2)
+    {
+        return protocol("Invalid orchestration role terminal checkpoint");
+    }
+    let accepted = checkpoint_for_claim(session, &key, owner, map_get(payload, "worker_claim"), status == "aborted")?;
+    if accepted["status"] != "running"
+        || expected_version(payload)? != accepted["version"].as_i64()
+        || accepted["metadata"]["model"] != value["metadata"]["model"]
+        || accepted["metadata"]["orchestrationTextRole"] != value["metadata"]["orchestrationTextRole"]
+    {
+        return fail("database_conflict", "Orchestration role checkpoint no longer matches its accepted state");
+    }
+    let result = checkpoint_task_result(session, payload, true)?;
+    if result["owned"] != true {
+        return fail("database_conflict", "The orchestration role terminal was not accepted");
+    }
+    let replay = json!({"task_id":key,"user_id":owner,"sequence":event["seq"],"event":event});
+    let appended =
+        super::events::append_orchestration_role_event(session, replay.as_object().expect("role replay event"))?;
+    if appended["inserted"] != true {
+        return fail("database_conflict", "The orchestration role terminal event already exists");
+    }
+    Ok(result)
+}
+
+fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced: bool) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let Some(value @ Value::Object(_)) = payload.get("value") else {
         return protocol("Invalid task result checkpoint");
@@ -1192,7 +2051,7 @@ pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpRe
         return protocol("Tool admission requires a durable worker descendant");
     }
     let worker_claim = payload.get("worker_claim").unwrap_or(&Value::Null);
-    if worker_root.is_some() || !worker_claim.is_null() {
+    if !role_fenced && (worker_root.is_some() || !worker_claim.is_null()) {
         let new_effect = match &worker_root {
             Some(root) if *root != key => starts_new_tool_effect(session, &key, &checkpoint_value, tool_effect_intent)?,
             _ => false,
@@ -1203,15 +2062,14 @@ pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpRe
         let status = map_get(&checkpoint_value, "status");
         let terminal = !new_effect
             && ["done", "error", "aborted", "interrupted"].iter().any(|candidate| eq_str(status, candidate));
-        require_conversation_publication_claim(
-            session,
-            &attempt_id,
-            &root,
-            owner,
-            worker_claim,
-            terminal,
-            !new_effect,
-        )?;
+        let after_cancel = if terminal {
+            AfterCancel::Settle
+        } else if new_effect {
+            AfterCancel::Deny
+        } else {
+            AfterCancel::DrainEntered
+        };
+        Publication::Record.check(session, &attempt_id, &root, owner, worker_claim, after_cancel)?;
     }
     let current = session.fetch_one(
         "SELECT value_json, version, updated_at_ms FROM storage_records WHERE namespace = ? AND record_key = ?",
@@ -1235,6 +2093,36 @@ pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpRe
                 return Ok(result(false, 0, 0, false, Map::new()));
             }
             let current_status = map_get(current_value, "status").clone();
+            if payload.contains_key(client_tools::CHECKPOINT_SCOPE)
+                && (current_status != "running"
+                    || !client_tools::owns_record(&decoded_current, &key, incoming_user_id as u64)
+                    || map_get(current_value, "created_at") != map_get(&checkpoint_value, "created_at")
+                    || current_value.get("metadata").and_then(|metadata| metadata.get("model"))
+                        != checkpoint_value.get("metadata").and_then(|metadata| metadata.get("model")))
+            {
+                return Ok(result(false, 0, 0, false, Map::new()));
+            }
+            let scoped_chat = payload.contains_key(blocking_chat::CHECKPOINT_SCOPE);
+            let accepted_stop = scoped_chat && truthy(map_get(current_value, "abort_requested_at"));
+            let stop_terminal = accepted_stop
+                && expected == 2
+                && map_get(current_value, blocking_chat::STREAM_RECORD_SCOPE) == true
+                && map_get(&checkpoint_value, "status") == "aborted";
+            if scoped_chat
+                && ((expected != 1 && !stop_terminal)
+                    || (accepted_stop && !stop_terminal)
+                    || current_status != "running"
+                    || map_get(current_value, blocking_chat::RECORD_SCOPE) != true
+                    || map_get(current_value, "task_id").as_str() != Some(key.as_str())
+                    || map_get(current_value, "conv_id") != ""
+                    || map_get(current_value, blocking_chat::STREAM_RECORD_SCOPE)
+                        != map_get(&checkpoint_value, blocking_chat::STREAM_RECORD_SCOPE)
+                    || map_get(current_value, blocking_chat::FREE_AGENT_RECORD_SCOPE)
+                        != map_get(&checkpoint_value, blocking_chat::FREE_AGENT_RECORD_SCOPE)
+                    || map_get(current_value, "created_at") != map_get(&checkpoint_value, "created_at"))
+            {
+                return Ok(result(false, 0, 0, false, Map::new()));
+            }
             let incoming_status = map_get(&checkpoint_value, "status").clone();
             let writer = task_result_writer_attempt(&Value::Object(checkpoint_value.clone()))?;
             let holder = if writer.is_empty() { String::new() } else { task_result_writer_attempt(&decoded_current)? };
@@ -1322,8 +2210,17 @@ fn task_owner(raw: &SqlValue) -> OpResult<(Value, i64)> {
 
 pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "task_id")?;
+    if crate::ops::workflows::text_role::is_task_id(&key) {
+        return Ok(json!({"signaled":false,"changed":false}));
+    }
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let source = required_text(payload, "source", 128)?;
+    let scoped_stream = payload.contains_key(blocking_chat::STOP_SCOPE);
+    if scoped_stream
+        && (map_get(payload, blocking_chat::STOP_SCOPE) != true || !blocking_chat::stop(payload, user_id as u64, true))
+    {
+        return protocol("Invalid streaming chat Stop");
+    }
     session.lock_key("task_result", &key);
     let row = session.fetch_one(
         "SELECT value_json, version FROM storage_records WHERE namespace=? AND record_key=?",
@@ -1332,13 +2229,18 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
     let Some(row) = row else { return Ok(json!({"signaled": false, "changed": false})) };
     let (value, record_user_id) = task_owner(row.get("value_json"))?;
     let status = get(&value, "status");
-    if record_user_id != user_id || !(eq_str(status, "pending") || eq_str(status, "running")) {
+    if record_user_id != user_id
+        || (scoped_stream && !blocking_chat::owns_stream(&value, &key, user_id))
+        || !(eq_str(status, "pending") || eq_str(status, "running"))
+    {
         return Ok(json!({"signaled": false, "changed": false}));
     }
     if truthy(get(&value, "abort_requested_at")) {
         return Ok(json!({"signaled": true, "changed": false}));
     }
-    let Value::Object(mut updated) = value else { unreachable!("task_owner proved a mapping") };
+    let Value::Object(mut updated) = value else {
+        return Err(StorageError::new("database_integrity", "Task result record must be an object").into());
+    };
     let requested_at = now_ms();
     updated.insert("abort_requested_at".into(), Value::from(requested_at));
     updated.insert("abort_source".into(), Value::from(source));
@@ -1353,13 +2255,23 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
 pub fn task_results_abort_requested(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "task_id")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let scoped_stream = payload.contains_key(blocking_chat::STOP_SCOPE);
+    if scoped_stream
+        && (map_get(payload, blocking_chat::STOP_SCOPE) != true || !blocking_chat::stop(payload, user_id as u64, false))
+    {
+        return protocol("Invalid streaming chat Stop read");
+    }
     let row = session.fetch_one(
         "SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?",
         &params!["task_results", &key],
     )?;
     let Some(row) = row else { return Ok(json!({"requested": false})) };
     let (value, record_user_id) = task_owner(row.get("value_json"))?;
-    Ok(json!({"requested": record_user_id == user_id && truthy(get(&value, "abort_requested_at"))}))
+    Ok(json!({
+        "requested": record_user_id == user_id
+            && (!scoped_stream || blocking_chat::owns_stream(&value, &key, user_id))
+            && truthy(get(&value, "abort_requested_at")),
+    }))
 }
 
 pub fn task_results_recovery_pending(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> {
@@ -1374,7 +2286,8 @@ pub fn task_results_recovery_pending(session: &Session<'_>, _payload: &Payload) 
     }
     let row = session.fetch_one(
         "SELECT 1 AS x FROM storage_records WHERE namespace=? \
-         AND record_key NOT LIKE 'conversation-attempt:%' AND \
+         AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' \
+         AND record_key NOT LIKE 'orchestration-role-step:%' AND \
          json_extract(CAST(value_json AS TEXT), '$.status') IN ('pending','running') LIMIT 1",
         &params!["task_results"],
     )?;
@@ -1398,7 +2311,8 @@ pub fn task_results_recover_running(session: &Session<'_>, payload: &Payload) ->
         let rows = session.fetch_all(
             "SELECT record_key, value_json, version FROM storage_records \
              WHERE namespace=? AND record_key>? \
-             AND record_key NOT LIKE 'conversation-attempt:%' AND \
+             AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' \
+             AND record_key NOT LIKE 'orchestration-role-step:%' AND \
              json_extract(CAST(value_json AS TEXT), '$.status') IN ('pending','running') ORDER BY record_key LIMIT ?",
             &params!["task_results", &after_key, 8i64.min(scan_limit - scanned)],
         )?;
@@ -1449,4 +2363,477 @@ pub fn task_results_recover_running(session: &Session<'_>, payload: &Payload) ->
         }
     }
     Ok(json!({"recovered": recovered, "scanned": scanned, "nextKey": after_key, "remaining": !exhausted}))
+}
+
+fn hybrid_tokenize_sql(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let flush = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            out.push(buf.to_lowercase());
+            buf.clear();
+        }
+    };
+    let mut cjk_chars: Vec<char> = Vec::new();
+    let flush_cjk = |cjk: &mut Vec<char>, out: &mut Vec<String>| {
+        if cjk.is_empty() {
+            return;
+        }
+        if cjk.len() == 1 {
+            out.push(cjk[0].to_string());
+        } else {
+            for w in cjk.windows(2) {
+                let mut s = String::with_capacity(8);
+                s.push(w[0]);
+                s.push(w[1]);
+                out.push(s);
+            }
+            for &ch in cjk.iter() {
+                out.push(ch.to_string());
+            }
+        }
+        cjk.clear();
+    };
+    for ch in text.chars() {
+        let is_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+            || ('\u{3040}'..='\u{30FF}').contains(&ch)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&ch);
+        if is_cjk {
+            flush(&mut current, &mut tokens);
+            cjk_chars.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_cjk(&mut cjk_chars, &mut tokens);
+            if ch.is_uppercase() && current.chars().last().is_some_and(char::is_lowercase) {
+                flush(&mut current, &mut tokens);
+            }
+            current.push(ch);
+        } else {
+            flush(&mut current, &mut tokens);
+            flush_cjk(&mut cjk_chars, &mut tokens);
+        }
+    }
+    flush(&mut current, &mut tokens);
+    flush_cjk(&mut cjk_chars, &mut tokens);
+    tokens
+}
+
+fn cosine_similarity_sql(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return None;
+    }
+    Some((dot / denom) as f32)
+}
+
+/// `hybrid_index.search` — SQL-authority BM25 + cosine + RRF + TemporalBoost search
+/// over owner-scoped versioned records (mirroring TofuDB's persistent `harness_index_v1`).
+pub fn hybrid_index_search(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner_id = match payload.get("user_id") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(integer(payload, "user_id", None, Some(1), None)? as u64),
+    };
+    let namespace = match payload.get("namespace") {
+        None | Some(Value::Null) => "owner_memory_v1".to_owned(),
+        Some(Value::String(ns)) if !ns.is_empty() && char_len(ns) <= 128 => ns.clone(),
+        Some(_) => return protocol("Invalid hybrid_index.search namespace"),
+    };
+    let query_text = match payload.get("query").or_else(|| payload.get("text")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if char_len(trimmed) > tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS {
+                return protocol("Invalid hybrid_index.search query");
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => return protocol("Invalid hybrid_index.search query"),
+    };
+    let query_embedding = match payload.get("embedding") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.is_empty() => None,
+        Some(Value::Array(arr)) if arr.len() <= 8192 => {
+            let mut vec = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(v) = item.as_f64().map(|n| n as f32).filter(|v| v.is_finite()) else {
+                    return protocol("Invalid hybrid_index.search embedding");
+                };
+                vec.push(v);
+            }
+            Some(vec)
+        }
+        Some(_) => return protocol("Invalid hybrid_index.search embedding"),
+    };
+    let scope_filter = match payload.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if char_len(s) <= 256 => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => return protocol("Invalid hybrid_index.search scope"),
+    };
+    let limit = integer(payload, "limit", Some(20), Some(1), Some(1000))? as usize;
+    let rrf_k = match payload.get("rrf_k") {
+        None | Some(Value::Null) => 60.0_f64,
+        Some(v) => match v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+            Some(n) => n,
+            None => return protocol("Invalid hybrid_index.search rrf_k"),
+        },
+    };
+    let include_records = match payload.get("include_records") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return protocol("include_records must be boolean"),
+    };
+    let temporal_boost = match payload.get("temporal_boost") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(tb)) => {
+            let ref_ms = tb.get("reference_time_ms").and_then(Value::as_u64).unwrap_or_else(|| now_ms().max(0) as u64);
+            let Some(half_life_ms) = tb.get("half_life_ms").and_then(Value::as_u64) else {
+                return protocol("Invalid hybrid_index.search temporal_boost.half_life_ms");
+            };
+            let Some(weight) = tb.get("weight").and_then(Value::as_f64).filter(|w| w.is_finite() && *w >= 0.0) else {
+                return protocol("Invalid hybrid_index.search temporal_boost.weight");
+            };
+            Some((ref_ms, half_life_ms, weight))
+        }
+        Some(_) => return protocol("Invalid hybrid_index.search temporal_boost"),
+    };
+
+    if query_text.is_none() && query_embedding.is_none() {
+        return Ok(json!({"mode": "empty", "count": 0, "hits": []}));
+    }
+
+    let owner_prefix = owner_id.map(|id| format!("{id}:"));
+    let rows = if let Some(prefix) = &owner_prefix {
+        // Scope to owner-prefixed keys AND any legacy unprefixed rows belonging to this owner.
+        session.fetch_all(
+            "SELECT record_key, value_json, version, updated_at_ms FROM storage_records \
+             WHERE namespace = ? AND (substr(record_key, 1, ?) = ? OR instr(record_key, ':') = 0) \
+             ORDER BY record_key",
+            &params![&namespace, prefix.len() as i64, prefix],
+        )?
+    } else {
+        session.fetch_all(
+            "SELECT record_key, value_json, version, updated_at_ms FROM storage_records \
+             WHERE namespace = ? ORDER BY record_key",
+            &params![&namespace],
+        )?
+    };
+
+    struct SqlDoc {
+        doc_id: String,
+        key: String,
+        scope: String,
+        tags: Vec<String>,
+        tokens: Vec<String>,
+        embedding: Option<Vec<f32>>,
+        created_at_ms: u64,
+        record: Value,
+        version: i64,
+        updated_at_ms: i64,
+    }
+
+    let mut docs = Vec::new();
+    for row in rows {
+        let key = column_str(row.get("record_key"));
+        let version = row.int("version")?;
+        let updated_at_ms = row.int("updated_at_ms")?;
+        let Ok(record) = load(row.get("value_json")) else { continue };
+        let Some(obj) = record.as_object() else { continue };
+        if namespace == "owner_memory_v1" {
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false)
+                || matches!(
+                    obj.get("status").and_then(Value::as_str),
+                    Some("superseded" | "disproved" | "archived" | "deleted" | "inactive")
+                )
+                || obj.get("invalidated_at_ms").and_then(Value::as_u64).is_some()
+            {
+                continue;
+            }
+            if let Some(uid) = owner_id {
+                if let Some(rec_owner) = obj.get("owner_user_id").and_then(Value::as_u64) {
+                    if rec_owner != uid {
+                        continue;
+                    }
+                }
+            }
+        }
+        let scope = obj
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("global")
+            .to_owned();
+        if let Some(ref wanted_scope) = scope_filter {
+            if scope != *wanted_scope {
+                continue;
+            }
+        }
+        let mut parts = Vec::new();
+        for field in ["name", "title", "description", "body", "content"] {
+            if let Some(s) = obj.get(field).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(s.to_owned());
+            }
+        }
+        let mut tags = Vec::new();
+        if let Some(arr) = obj.get("tags").and_then(Value::as_array) {
+            for t in arr {
+                if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    tags.push(s.to_owned());
+                }
+            }
+        }
+        if !tags.is_empty() {
+            parts.push(tags.join(" "));
+        }
+        let text = parts.join("\n");
+        let tokens = hybrid_tokenize_sql(&text);
+        let embedding = obj.get("embedding").and_then(Value::as_array).filter(|a| !a.is_empty()).and_then(|arr| {
+            let mut v = Vec::with_capacity(arr.len());
+            for x in arr {
+                let f = x.as_f64()? as f32;
+                if !f.is_finite() {
+                    return None;
+                }
+                v.push(f);
+            }
+            Some(v)
+        });
+        let stripped_key =
+            owner_prefix.as_deref().and_then(|p| key.strip_prefix(p)).filter(|rest| !rest.is_empty()).unwrap_or(&key);
+        let doc_id = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(stripped_key).to_owned();
+        let created_at_ms = obj
+            .get("updated_at_ms")
+            .and_then(Value::as_u64)
+            .or_else(|| obj.get("created_at_ms").and_then(Value::as_u64))
+            .unwrap_or(updated_at_ms.max(0) as u64);
+        docs.push(SqlDoc {
+            doc_id,
+            key,
+            scope,
+            tags,
+            tokens,
+            embedding,
+            created_at_ms,
+            record,
+            version,
+            updated_at_ms,
+        });
+    }
+
+    if docs.is_empty() {
+        let mode = match (query_text.is_some(), query_embedding.is_some()) {
+            (true, true) => "hybrid",
+            (false, true) => "vector",
+            (true, false) => "bm25",
+            (false, false) => "empty",
+        };
+        return Ok(json!({"mode": mode, "count": 0, "hits": []}));
+    }
+
+    // BM25 ranking leg
+    let q_terms: Vec<String> = query_text
+        .as_deref()
+        .map(|q| {
+            let mut seen = BTreeSet::new();
+            hybrid_tokenize_sql(q).into_iter().filter(|t| seen.insert(t.clone())).collect()
+        })
+        .unwrap_or_default();
+    let mut bm25_scored: Vec<(usize, f64, Vec<String>)> = Vec::new();
+    if !q_terms.is_empty() {
+        let n = docs.len() as f64;
+        let avgdl = (docs.iter().map(|d| d.tokens.len()).sum::<usize>() as f64 / n).max(1.0);
+        let mut df: BTreeMap<&str, usize> = BTreeMap::new();
+        for term in &q_terms {
+            let count = docs.iter().filter(|d| d.tokens.iter().any(|t| t == term)).count();
+            df.insert(term.as_str(), count);
+        }
+        let k1 = 1.2_f64;
+        let b = 0.75_f64;
+        for (idx, doc) in docs.iter().enumerate() {
+            let dl = doc.tokens.len() as f64;
+            let mut score = 0.0_f64;
+            let mut matched = Vec::new();
+            for term in &q_terms {
+                let tf = doc.tokens.iter().filter(|t| *t == term).count() as f64;
+                if tf <= 0.0 {
+                    continue;
+                }
+                matched.push(term.clone());
+                let doc_freq = *df.get(term.as_str()).unwrap_or(&0) as f64;
+                let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+                score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl)));
+            }
+            if score > 0.0 {
+                bm25_scored.push((idx, score, matched));
+            }
+        }
+        bm25_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| docs[a.0].doc_id.cmp(&docs[b.0].doc_id)));
+    }
+
+    // Vector cosine similarity leg
+    let mut vec_scored: Vec<(usize, f32)> = Vec::new();
+    let mut used_vector = false;
+    if let Some(ref qemb) = query_embedding {
+        for (idx, doc) in docs.iter().enumerate() {
+            if let Some(ref demb) = doc.embedding {
+                if let Some(sim) = cosine_similarity_sql(qemb, demb) {
+                    used_vector = true;
+                    vec_scored.push((idx, sim));
+                }
+            }
+        }
+        vec_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| docs[a.0].doc_id.cmp(&docs[b.0].doc_id)));
+    }
+
+    let mut bm25_map: BTreeMap<usize, (usize, f64, Vec<String>)> = BTreeMap::new();
+    for (rank0, (idx, score, matched)) in bm25_scored.into_iter().enumerate() {
+        bm25_map.insert(idx, (rank0 + 1, score, matched));
+    }
+    let mut vec_map: BTreeMap<usize, (usize, f32)> = BTreeMap::new();
+    for (rank0, (idx, sim)) in vec_scored.into_iter().enumerate() {
+        vec_map.insert(idx, (rank0 + 1, sim));
+    }
+
+    let mut candidate_indices: BTreeSet<usize> = BTreeSet::new();
+    candidate_indices.extend(bm25_map.keys().copied());
+    candidate_indices.extend(vec_map.keys().copied());
+
+    let mut ranked: Vec<(usize, f64, f64)> = Vec::with_capacity(candidate_indices.len());
+    for idx in candidate_indices {
+        let mut rrf = 0.0_f64;
+        if let Some((r, _, _)) = bm25_map.get(&idx) {
+            rrf += 1.0 / (rrf_k + *r as f64);
+        }
+        if let Some((r, _)) = vec_map.get(&idx) {
+            rrf += 1.0 / (rrf_k + *r as f64);
+        }
+        let score = if let Some((ref_ms, half_life_ms, weight)) = temporal_boost {
+            if half_life_ms > 0 && weight > 0.0 {
+                let age_ms = ref_ms.saturating_sub(docs[idx].created_at_ms) as f64;
+                rrf * (1.0 + weight * 0.5_f64.powf(age_ms / half_life_ms as f64))
+            } else {
+                rrf
+            }
+        } else {
+            rrf
+        };
+        ranked.push((idx, score, rrf));
+    }
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| docs[a.0].doc_id.cmp(&docs[b.0].doc_id)));
+    ranked.truncate(limit);
+
+    let mode = match (query_text.is_some(), used_vector) {
+        (true, true) => "hybrid",
+        (false, true) => "vector",
+        (true, false) => "bm25",
+        (false, false) => "empty",
+    };
+
+    let mut hits = Vec::with_capacity(ranked.len());
+    for (idx, score, rrf) in ranked {
+        let doc = &docs[idx];
+        let bm25_info = bm25_map.get(&idx);
+        let vec_info = vec_map.get(&idx);
+        let mut entry = Map::new();
+        entry.insert("doc_id".into(), Value::String(doc.doc_id.clone()));
+        entry.insert("key".into(), Value::String(doc.key.clone()));
+        entry.insert("score".into(), json!(score));
+        entry.insert("rrf_score".into(), json!(rrf));
+        entry.insert("bm25_score".into(), json!(bm25_info.map(|b| b.1)));
+        entry.insert("bm25_rank".into(), json!(bm25_info.map(|b| b.0)));
+        entry.insert("vector_score".into(), json!(vec_info.map(|v| v.1)));
+        entry.insert("vector_distance".into(), json!(vec_info.map(|v| 1.0_f32 - v.1)));
+        entry.insert("vector_rank".into(), json!(vec_info.map(|v| v.0)));
+        entry.insert("matched_terms".into(), json!(bm25_info.map(|b| b.2.clone()).unwrap_or_default()));
+        entry.insert("namespace".into(), Value::String(doc.scope.clone()));
+        entry.insert(
+            "metadata".into(),
+            json!({
+                "key": doc.key,
+                "scope": doc.scope,
+                "tags": doc.tags,
+                "updated_at_ms": doc.created_at_ms,
+            }),
+        );
+        entry.insert("created_at_ms".into(), json!(doc.created_at_ms));
+        if include_records {
+            entry.insert("record".into(), doc.record.clone());
+            entry.insert("version".into(), json!(doc.version));
+            entry.insert("updated_at_ms".into(), json!(doc.updated_at_ms));
+        }
+        hits.push(Value::Object(entry));
+    }
+
+    Ok(json!({
+        "mode": mode,
+        "count": hits.len(),
+        "hits": hits,
+    }))
+}
+
+#[cfg(test)]
+mod hybrid_index_tests {
+    use super::hybrid_index_search;
+    use crate::error::Failure;
+    use crate::session::Session;
+    use serde_json::{json, Map, Value};
+    use tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS;
+
+    fn run_query(query: &str) -> crate::error::OpResult<Value> {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        {
+            let session = Session::new(&connection, "test", None, true);
+            crate::schema::initialize_schema(&session).unwrap();
+        }
+        let session = Session::new(&connection, "test", None, false);
+        let mut payload = Map::new();
+        payload.insert("user_id".to_owned(), json!(1));
+        payload.insert("query".to_owned(), Value::String(query.to_owned()));
+        hybrid_index_search(&session, &payload)
+    }
+
+    #[test]
+    fn hybrid_index_search_validates_query_bound_after_trim() {
+        let padded_4097 = format!(" {} ", "a".repeat(HYBRID_INDEX_MAX_QUERY_CHARS - 1));
+        assert_eq!(padded_4097.chars().count(), HYBRID_INDEX_MAX_QUERY_CHARS + 1);
+        let ok_padded = run_query(&padded_4097).unwrap();
+        assert_eq!(ok_padded["count"], 0);
+
+        let exact_padded = format!("  {}  ", "中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS));
+        let ok_exact = run_query(&exact_padded).unwrap();
+        assert_eq!(ok_exact["count"], 0);
+
+        let whitespace_only = " ".repeat(HYBRID_INDEX_MAX_QUERY_CHARS + 10);
+        let ok_empty = run_query(&whitespace_only).unwrap();
+        assert_eq!(ok_empty["mode"], "empty");
+        assert_eq!(ok_empty["count"], 0);
+
+        let too_long = format!(" {} ", "a".repeat(HYBRID_INDEX_MAX_QUERY_CHARS + 1));
+        let err = run_query(&too_long).unwrap_err();
+        assert!(matches!(err, Failure::Storage(ref s) if s.code == "database_protocol_error"));
+    }
 }

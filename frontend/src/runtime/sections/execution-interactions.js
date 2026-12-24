@@ -77,17 +77,22 @@ async function submitStdinEof(stdinId) {
 let _applyPendingCode = "";
 
 function openApplyModal(btn) {
-  if (!projectState.active) {
+  if (!projectState?.active) {
     debugLog("No project set — cannot apply code", "warn");
     return;
   }
-  var pre = btn.closest("pre");
+  var pre = btn && typeof btn.closest === "function" ? btn.closest("pre") : null;
+  if (!pre) return;
   var code = pre.querySelector("code");
   if (!code) return;
-  _applyPendingCode = code.textContent;
+  _applyPendingCode = code.textContent || "";
 
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._ensureApplyCodeDialog === "function") {
+    runtimeScope._ensureApplyCodeDialog(closeApplyModal);
+  }
   var detectedPath = _detectFilePath(pre, code);
-  document.getElementById("applyFilePath").value = detectedPath || "";
+  var pathInput = document.getElementById("applyFilePath");
+  if (pathInput) pathInput.value = detectedPath || "";
 
   var lines = _applyPendingCode.split("\n");
   var preview =
@@ -98,27 +103,43 @@ function openApplyModal(btn) {
         " more lines) …\n" +
         lines.slice(-10).join("\n")
       : _applyPendingCode;
-  document.getElementById("applyPreview").innerHTML =
-    '<div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px">' +
-    lines.length +
-    " lines · " +
-    _applyPendingCode.length.toLocaleString() +
-    " chars</div>" +
-    '<pre style="max-height:300px;overflow:auto;font-size:12px;padding:8px;background:var(--bg-primary);border-radius:6px;margin:0"><code>' +
-    escapeHtml(preview) +
-    "</code></pre>";
+  var previewEl = document.getElementById("applyPreview");
+  if (previewEl) {
+    previewEl.innerHTML =
+      '<div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px">' +
+      lines.length +
+      " lines · " +
+      _applyPendingCode.length.toLocaleString() +
+      " chars</div>" +
+      '<pre style="max-height:300px;overflow:auto;font-size:12px;padding:8px;background:var(--bg-primary);border-radius:6px;margin:0"><code>' +
+      escapeHtml(preview) +
+      "</code></pre>";
+  }
 
-  document.getElementById("applyStatus").innerHTML = "";
-  document.getElementById("applyConfirmBtn").disabled = false;
-  document.getElementById("applyConfirmBtn").textContent = "Write File";
-  document.getElementById("applyModal").classList.add("open");
+  var statusEl = document.getElementById("applyStatus");
+  if (statusEl) statusEl.innerHTML = "";
+  var confirmBtn = document.getElementById("applyConfirmBtn");
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = typeof t === "function" ? t("applyCode.writeBtn") : "Write File";
+  }
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._openApplyCodeDialog === "function") {
+    runtimeScope._openApplyCodeDialog(closeApplyModal);
+  } else {
+    var modalEl = document.getElementById("applyModal");
+    if (modalEl) modalEl.classList.add("open");
+  }
   setTimeout(function () {
-    document.getElementById("applyFilePath").focus();
+    document.getElementById("applyFilePath")?.focus();
   }, 100);
 }
 
 function closeApplyModal() {
-  document.getElementById("applyModal").classList.remove("open");
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._closeApplyCodeDialog === "function") {
+    runtimeScope._closeApplyCodeDialog();
+  } else {
+    document.getElementById("applyModal")?.classList.remove("open");
+  }
   _applyPendingCode = "";
 }
 
@@ -148,31 +169,40 @@ function _detectFilePath(preEl, codeEl) {
 }
 
 async function confirmApplyCode() {
-  var path = document.getElementById("applyFilePath").value.trim();
+  var pathEl = document.getElementById("applyFilePath");
+  var statusEl = document.getElementById("applyStatus");
+  var path = (pathEl && pathEl.value ? pathEl.value : "").trim();
   if (!path) {
-    document.getElementById("applyStatus").innerHTML =
-      '<div style="color:var(--error-text);font-size:12px;margin-top:8px">Please enter a file path</div>';
+    if (statusEl) {
+      var reqMsg = typeof t === "function" ? t("applyCode.pathRequired") : "Please enter a file path";
+      statusEl.innerHTML =
+        '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' + escapeHtml(reqMsg) + '</div>';
+    }
     return;
   }
   if (!_applyPendingCode) return;
 
   var btn = document.getElementById("applyConfirmBtn");
-  btn.disabled = true;
-  btn.textContent = "Writing…";
-  document.getElementById("applyStatus").innerHTML = "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = typeof t === "function" ? t("applyCode.writing") : "Writing…";
+  }
+  if (statusEl) statusEl.innerHTML = "";
 
   try {
     var data = await Api.project.write(path, _applyPendingCode);
     if (data && data.ok) {
       var action = data.created ? "Created" : "Updated";
-      document.getElementById("applyStatus").innerHTML =
-        '<div style="color:#34d399;font-size:12px;margin-top:8px">' +
-        action +
-        ": " +
-        escapeHtml(data.path) +
-        " (" +
-        data.lines +
-        " lines)</div>";
+      if (statusEl) {
+        statusEl.innerHTML =
+          '<div style="color:#34d399;font-size:12px;margin-top:8px">' +
+          action +
+          ": " +
+          escapeHtml(data.path) +
+          " (" +
+          data.lines +
+          " lines)</div>";
+      }
       debugLog(
         "Applied code to " +
           data.path +
@@ -187,14 +217,18 @@ async function confirmApplyCode() {
         closeApplyModal();
       }, 1200);
     } else {
-      throw new Error(data.error || "Write failed");
+      throw new Error((data && data.error) || "Write failed");
     }
   } catch (e) {
-    document.getElementById("applyStatus").innerHTML =
-      '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' +
-      escapeHtml(e.message) +
-      "</div>";
-    btn.disabled = false;
-    btn.textContent = "Write File";
+    if (statusEl) {
+      statusEl.innerHTML =
+        '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' +
+        escapeHtml(e.message) +
+        "</div>";
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = typeof t === "function" ? t("applyCode.writeBtn") : "Write File";
+    }
   }
 }

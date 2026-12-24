@@ -1,257 +1,807 @@
-//! Pure-Rust PostgreSQL storage backend (`adapters/postgres.py::PostgresBackend`),
+//! Pure-Rust PostgreSQL storage backend (`adapters/postgres::PostgresBackend`),
 //! SQLite→PostgreSQL SQL dialect translation, one-shot external schema migration,
 //! and cutover quiescence probing.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::control::{WorkerControl, WorkerLeaseClock};
+use crate::control::{
+    decode_pg_wake_payload, encode_pg_wake_payloads, WorkerControl, WorkerLeaseClock, PG_NOTIFY_CHANNEL,
+};
 use crate::error::{map_failure, Failure, OpResult, StorageError};
 use crate::mount;
 use crate::params;
-use crate::pg_wire::{PgConfig, PgConnection, PgPool};
+use crate::pg_wire::{PgConfig, PgConnection, PgInterruptHandle, PgPool};
 use crate::receipt;
 use crate::schema;
-use crate::session::{Session, SqlValue};
+use crate::session::{Row, Session, SqlValue};
+use crate::sync_util::{lock_unpoisoned, wait_timeout_unpoisoned};
 use crate::turn_projection_cache::TurnProjectionCache;
 
 const MAX_DSN_FILE_BYTES: u64 = 16 * 1024;
+const POSTGRES_INTEGRITY_QUERY: &str =
+    "SELECT NOT pg_is_in_recovery() AS ok, current_setting('data_checksums') AS checksums";
 
-// ── SQLite → PostgreSQL Dialect Translator ──────────────────────────────────
+// ── SQLite → PostgreSQL Dialect Translator (Single-Pass Lexer) ─────────────
 
-/// Translate internal catalog SQL authored in SQLite style into PostgreSQL SQL.
+/// Translate internal catalog SQL authored in SQLite style into PostgreSQL SQL
+/// in a single lexical pass.
 ///
-/// Respects single-quoted string literals, double-quoted identifiers, and SQL
-/// comments (`--` / `/* ... */`) so literal contents are never altered.
-pub fn translate_sql_for_postgres(sql: &str) -> String {
-    let step1 = rewrite_sql_constructs(sql);
-    replace_positional_placeholders(&step1)
+/// Respects single-quoted string literals (`'...'` with `''`), double-quoted
+/// identifiers (`"..."` with `""`), dollar-quoted strings (`$tag$...$tag$`),
+/// and SQL comments (`--` / `/* ... */`) so literal contents are never altered.
+/// Returns `Cow::Borrowed(sql)` with zero allocation when no dialect rewrite
+/// or positional `?` placeholder is present.
+pub fn translate_sql_for_postgres(sql: &str) -> Cow<'_, str> {
+    let mut param_idx = 0usize;
+    translate_sql_inner(sql, &mut param_idx, true)
 }
 
-/// Replace `?` positional placeholders outside string literals and comments with `$1..$N`.
-pub fn replace_positional_placeholders(sql: &str) -> String {
+/// Replace `?` positional placeholders outside string literals, dollar-quoted
+/// strings, double-quoted identifiers, and comments with `$1..$N`.
+pub fn replace_positional_placeholders(sql: &str) -> Cow<'_, str> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len + 16);
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
     let mut i = 0usize;
     let mut param_idx = 0usize;
 
     while i < len {
-        match bytes[i] {
-            b'\'' => {
-                out.push('\'');
-                i += 1;
-                while i < len {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                    if ch == '\'' {
-                        if i < len && bytes[i] == b'\'' {
-                            out.push('\'');
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            b'"' => {
-                out.push('"');
-                i += 1;
-                while i < len {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                    if ch == '"' {
-                        if i < len && bytes[i] == b'"' {
-                            out.push('"');
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                while i < len && bytes[i] != b'\n' {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                out.push_str("/*");
-                i += 2;
-                while i < len {
-                    if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                        out.push_str("*/");
-                        i += 2;
-                        break;
-                    }
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            b'?' => {
-                param_idx += 1;
-                out.push('$');
-                out.push_str(&param_idx.to_string());
-                i += 1;
-            }
-            _ => {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+        if let Some(next) = skip_non_code_span(sql, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'?' {
+            param_idx += 1;
+            let buf = out.get_or_insert_with(|| String::with_capacity(len + 16));
+            buf.push_str(&sql[copied_until..i]);
+            let _ = write!(buf, "${param_idx}");
+            i += 1;
+            copied_until = i;
+        } else {
+            i += 1;
         }
     }
-    out
+
+    match out {
+        None => Cow::Borrowed(sql),
+        Some(mut buf) => {
+            buf.push_str(&sql[copied_until..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
-fn rewrite_sql_constructs(sql: &str) -> String {
-    let mut s = sql.to_owned();
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
 
-    // 1. INSERT OR IGNORE INTO ... -> INSERT INTO ... ON CONFLICT DO NOTHING
-    static RE_INSERT_IGNORE: OnceLock<Regex> = OnceLock::new();
-    let re_ignore = RE_INSERT_IGNORE.get_or_init(|| Regex::new(r"(?i)\bINSERT\s+OR\s+IGNORE\s+INTO\b").unwrap());
-    if re_ignore.is_match(&s) {
-        s = re_ignore.replace(&s, "INSERT INTO").into_owned();
-        if !s.to_ascii_uppercase().contains("ON CONFLICT") {
-            let trimmed = s.trim_end();
-            if let Some(without_semi) = trimmed.strip_suffix(';') {
-                s = format!("{without_semi} ON CONFLICT DO NOTHING;");
+#[inline]
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_dollar_tag_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+#[inline]
+fn is_dollar_tag_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Skip a SQL literal (`'...'`, `"..."`, `$tag$...$tag$`) or comment
+/// (`--...\n`, `/*...*/`) starting at byte index `i`. Returns the byte index
+/// immediately after the skipped span, or `None` if `sql[i..]` is SQL code.
+fn skip_non_code_span(sql: &str, i: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+    match bytes[i] {
+        b'\'' => {
+            let mut j = i + 1;
+            while j < len {
+                if bytes[j] == b'\'' {
+                    if j + 1 < len && bytes[j + 1] == b'\'' {
+                        j += 2;
+                    } else {
+                        return Some(j + 1);
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            Some(len)
+        }
+        b'"' => {
+            let mut j = i + 1;
+            while j < len {
+                if bytes[j] == b'"' {
+                    if j + 1 < len && bytes[j + 1] == b'"' {
+                        j += 2;
+                    } else {
+                        return Some(j + 1);
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            Some(len)
+        }
+        b'$' => {
+            let mut j = i + 1;
+            if j < len && bytes[j] == b'$' {
+                j += 1;
+            } else if j < len && is_dollar_tag_start(bytes[j]) {
+                j += 1;
+                while j < len && is_dollar_tag_continue(bytes[j]) {
+                    j += 1;
+                }
+                if j >= len || bytes[j] != b'$' {
+                    return None;
+                }
+                j += 1;
             } else {
-                s = format!("{trimmed} ON CONFLICT DO NOTHING");
+                return None;
+            }
+            let tag = &sql[i..j];
+            if let Some(rel_end) = sql[j..].find(tag) {
+                Some(j + rel_end + tag.len())
+            } else {
+                Some(len)
             }
         }
+        b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+            let mut j = i + 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            Some(j)
+        }
+        b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j + 1 < len && depth > 0 {
+                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            Some(if depth == 0 { j } else { len })
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn skip_ws_required(bytes: &[u8], i: usize) -> Option<usize> {
+    let next = skip_ws(bytes, i);
+    (next > i).then_some(next)
+}
+
+fn match_keyword_ci(sql: &str, i: usize, kw: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let end = i + kw.len();
+    if end > bytes.len() {
+        return None;
+    }
+    if !bytes[i..end].eq_ignore_ascii_case(kw.as_bytes()) {
+        return None;
+    }
+    if end < bytes.len() && is_ident_continue(bytes[end]) {
+        return None;
+    }
+    Some(end)
+}
+
+fn scan_ident(sql: &str, i: usize) -> Option<(&str, usize)> {
+    let bytes = sql.as_bytes();
+    if i >= bytes.len() || !is_ident_start(bytes[i]) {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < bytes.len() && is_ident_continue(bytes[j]) {
+        j += 1;
+    }
+    Some((&sql[i..j], j))
+}
+
+/// Find the closing `)` matching the `(` at `open_paren`, skipping literals
+/// and comments. Returns the index of the matching `)`.
+fn find_matching_paren(sql: &str, open_paren: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    if bytes.get(open_paren) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = open_paren + 1;
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code_span(sql, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse a simple single-quoted string literal (no internal escaped quotes)
+/// at `i`, returning `(inner_str, end_after_closing_quote)`.
+fn parse_simple_sq_literal(sql: &str, i: usize) -> Option<(&str, usize)> {
+    let bytes = sql.as_bytes();
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\'' {
+            if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                return None;
+            }
+            return Some((&sql[i + 1..j], j + 1));
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Parse `CAST( <expr> AS BLOB )` starting at `cast_start`. Returns
+/// `(expr_slice, end_after_close_paren)`.
+fn parse_cast_as_blob(sql: &str, cast_start: usize) -> Option<(&str, usize)> {
+    let bytes = sql.as_bytes();
+    let after_cast = match_keyword_ci(sql, cast_start, "CAST")?;
+    let open = skip_ws(bytes, after_cast);
+    let close = find_matching_paren(sql, open)?;
+    // Walk backward from `close` to match `<expr> AS BLOB` at top-level.
+    let inner = &sql[open + 1..close];
+    let inner_trimmed = inner.trim_end();
+    if inner_trimmed.len() < 4 || !inner_trimmed.as_bytes()[inner_trimmed.len() - 4..].eq_ignore_ascii_case(b"BLOB") {
+        return None;
+    }
+    let before_blob_end = inner_trimmed.len() - 4;
+    if before_blob_end == 0 || !inner_trimmed.as_bytes()[before_blob_end - 1].is_ascii_whitespace() {
+        return None;
+    }
+    let before_blob = inner_trimmed[..before_blob_end].trim_end();
+    if before_blob.len() < 2 || !before_blob.as_bytes()[before_blob.len() - 2..].eq_ignore_ascii_case(b"AS") {
+        return None;
+    }
+    let before_as_end = before_blob.len() - 2;
+    if before_as_end == 0 || !before_blob.as_bytes()[before_as_end - 1].is_ascii_whitespace() {
+        return None;
+    }
+    let expr = before_blob[..before_as_end].trim();
+    if expr.is_empty() {
+        return None;
+    }
+    Some((expr, close + 1))
+}
+
+/// Split top-level comma arguments inside `(start..end)`, skipping nested
+/// parens, string literals, and comments.
+fn split_top_level_args(sql: &str, start: usize, end: usize) -> Option<(&str, &str)> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    let mut comma = None;
+    while i < end {
+        if let Some(next) = skip_non_code_span(sql, i) {
+            i = next.min(end);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if comma.is_some() {
+                    return None;
+                }
+                comma = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let comma = comma?;
+    Some((sql[start..comma].trim(), sql[comma + 1..end].trim()))
+}
+
+fn translate_sql_inner<'a>(sql: &'a str, param_idx: &mut usize, top_level: bool) -> Cow<'a, str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
+    let mut i = 0usize;
+
+    let mut append_on_conflict_do_nothing = false;
+    let mut saw_on_conflict = false;
+    let mut pending_replace_suffix: Option<String> = None;
+    let mut at_statement_start = top_level;
+
+    macro_rules! push_rewrite {
+        ($match_start:expr, $match_end:expr, $write_body:expr) => {{
+            let buf = out.get_or_insert_with(|| String::with_capacity(len + 32));
+            buf.push_str(&sql[copied_until..$match_start]);
+            ($write_body)(buf);
+            copied_until = $match_end;
+            i = $match_end;
+        }};
     }
 
-    // 2. INSERT OR REPLACE INTO table(cols) VALUES (...) -> ON CONFLICT DO UPDATE
-    static RE_INSERT_REPLACE: OnceLock<Regex> = OnceLock::new();
-    let re_replace = RE_INSERT_REPLACE.get_or_init(|| {
-        Regex::new(r"(?is)^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)\s*;?\s*$").unwrap()
-    });
-    if let Some(caps) = re_replace.captures(&s) {
-        let table = caps[1].trim();
-        let cols_raw = caps[2].trim();
-        let vals_raw = caps[3].trim();
-        let cols: Vec<&str> = cols_raw.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
-        if let Some((pk_cols, non_pk)) = split_conflict_columns(table, &cols) {
-            if non_pk.is_empty() {
-                s = format!(
-                    "INSERT INTO {table}({cols_raw}) VALUES ({vals_raw}) ON CONFLICT ({}) DO NOTHING",
-                    pk_cols.join(", ")
-                );
-            } else {
-                let updates = non_pk.iter().map(|c| format!("{c} = EXCLUDED.{c}")).collect::<Vec<_>>().join(", ");
-                s = format!(
-                    "INSERT INTO {table}({cols_raw}) VALUES ({vals_raw}) ON CONFLICT ({}) DO UPDATE SET {updates}",
-                    pk_cols.join(", ")
-                );
+    while i < len {
+        // PostgreSQL escape string `E'...'` / `e'...'`: skip verbatim without
+        // letting `E` enter the identifier branch.
+        if (bytes[i] == b'E' || bytes[i] == b'e')
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+        {
+            let mut j = i + 2;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j += 2;
+                } else if bytes[j] == b'\'' {
+                    if j + 1 < len && bytes[j + 1] == b'\'' {
+                        j += 2;
+                    } else {
+                        j += 1;
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
             }
+            i = j;
+            at_statement_start = false;
+            continue;
+        }
+
+        if let Some(next) = skip_non_code_span(sql, i) {
+            i = next;
+            continue;
+        }
+
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'?' {
+            *param_idx += 1;
+            let p = *param_idx;
+            push_rewrite!(i, i + 1, |buf: &mut String| {
+                let _ = write!(buf, "${p}");
+            });
+            at_statement_start = false;
+            continue;
+        }
+
+        if is_ident_start(bytes[i]) {
+            let ident_start = i;
+            let mut ident_end = i + 1;
+            while ident_end < len && is_ident_continue(bytes[ident_end]) {
+                ident_end += 1;
+            }
+            let word = &sql[ident_start..ident_end];
+
+            // Track `ON CONFLICT` outside literals/comments for `INSERT OR IGNORE`.
+            if top_level && word.eq_ignore_ascii_case("ON") {
+                if let Some(ws) = skip_ws_required(bytes, ident_end) {
+                    if match_keyword_ci(sql, ws, "CONFLICT").is_some() {
+                        saw_on_conflict = true;
+                    }
+                }
+            }
+
+            // 1 & 2. `INSERT OR IGNORE INTO` / `INSERT OR REPLACE INTO table(cols) VALUES (...)`
+            if top_level && word.eq_ignore_ascii_case("INSERT") {
+                if let Some(after_or_ws) = skip_ws_required(bytes, ident_end) {
+                    if let Some(after_or) = match_keyword_ci(sql, after_or_ws, "OR") {
+                        if let Some(after_kind_ws) = skip_ws_required(bytes, after_or) {
+                            if let Some(after_ignore) = match_keyword_ci(sql, after_kind_ws, "IGNORE") {
+                                if let Some(after_into_ws) = skip_ws_required(bytes, after_ignore) {
+                                    if let Some(after_into) = match_keyword_ci(sql, after_into_ws, "INTO") {
+                                        append_on_conflict_do_nothing = true;
+                                        push_rewrite!(ident_start, after_into, |buf: &mut String| {
+                                            buf.push_str("INSERT INTO");
+                                        });
+                                        at_statement_start = false;
+                                        continue;
+                                    }
+                                }
+                            } else if at_statement_start {
+                                if let Some(after_replace) = match_keyword_ci(sql, after_kind_ws, "REPLACE") {
+                                    if let Some(after_into_ws) = skip_ws_required(bytes, after_replace) {
+                                        if let Some(after_into) = match_keyword_ci(sql, after_into_ws, "INTO") {
+                                            if let Some(table_start) = skip_ws_required(bytes, after_into) {
+                                                if let Some((table, after_table)) = scan_ident(sql, table_start) {
+                                                    let open_cols = skip_ws(bytes, after_table);
+                                                    if let Some(close_cols) = find_matching_paren(sql, open_cols) {
+                                                        let after_cols = skip_ws(bytes, close_cols + 1);
+                                                        if let Some(after_values) =
+                                                            match_keyword_ci(sql, after_cols, "VALUES")
+                                                        {
+                                                            let open_vals = skip_ws(bytes, after_values);
+                                                            if let Some(close_vals) =
+                                                                find_matching_paren(sql, open_vals)
+                                                            {
+                                                                let rest = sql[close_vals + 1..].trim();
+                                                                if rest.is_empty() || rest == ";" {
+                                                                    let cols_raw =
+                                                                        sql[open_cols + 1..close_cols].trim();
+                                                                    let cols: Vec<&str> = cols_raw
+                                                                        .split(',')
+                                                                        .map(str::trim)
+                                                                        .filter(|c| !c.is_empty())
+                                                                        .collect();
+                                                                    if let Some((pk_cols, non_pk)) =
+                                                                        split_conflict_columns(table, &cols)
+                                                                    {
+                                                                        let suffix = if non_pk.is_empty() {
+                                                                            format!(
+                                                                                " ON CONFLICT ({}) DO NOTHING",
+                                                                                pk_cols.join(", ")
+                                                                            )
+                                                                        } else {
+                                                                            let updates = non_pk
+                                                                                .iter()
+                                                                                .map(|c| format!("{c} = EXCLUDED.{c}"))
+                                                                                .collect::<Vec<_>>()
+                                                                                .join(", ");
+                                                                            format!(
+                                                                                " ON CONFLICT ({}) DO UPDATE SET {updates}",
+                                                                                pk_cols.join(", ")
+                                                                            )
+                                                                        };
+                                                                        pending_replace_suffix = Some(suffix);
+                                                                        push_rewrite!(
+                                                                            ident_start,
+                                                                            close_cols + 1,
+                                                                            |buf: &mut String| {
+                                                                                let _ = write!(
+                                                                                    buf,
+                                                                                    "INSERT INTO {table}({cols_raw})"
+                                                                                );
+                                                                            }
+                                                                        );
+                                                                        at_statement_start = false;
+                                                                        continue;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. `COLLATE BINARY` -> `COLLATE "C"`
+            if word.eq_ignore_ascii_case("COLLATE") {
+                if let Some(ws) = skip_ws_required(bytes, ident_end) {
+                    if let Some(after_bin) = match_keyword_ci(sql, ws, "BINARY") {
+                        push_rewrite!(ident_start, after_bin, |buf: &mut String| {
+                            buf.push_str(r#"COLLATE "C""#);
+                        });
+                        at_statement_start = false;
+                        continue;
+                    }
+                }
+            }
+
+            // 4. `LENGTH(CAST(expr AS BLOB))` -> `octet_length(convert_to(CAST(expr AS TEXT), 'UTF8'))`
+            if word.eq_ignore_ascii_case("LENGTH") {
+                let open = skip_ws(bytes, ident_end);
+                if let Some(close) = find_matching_paren(sql, open) {
+                    let cast_pos = skip_ws(bytes, open + 1);
+                    if let Some((expr, after_cast_close)) = parse_cast_as_blob(sql, cast_pos) {
+                        if skip_ws(bytes, after_cast_close) == close {
+                            let translated_expr = translate_sql_inner(expr, param_idx, false);
+                            push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                                let _ =
+                                    write!(buf, "octet_length(convert_to(CAST({translated_expr} AS TEXT), 'UTF8'))");
+                            });
+                            at_statement_start = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 5. `CAST(expr AS BLOB)` -> `convert_to(CAST(expr AS TEXT), 'UTF8')`
+            if word.eq_ignore_ascii_case("CAST") {
+                if let Some((expr, after_close)) = parse_cast_as_blob(sql, ident_start) {
+                    let translated_expr = translate_sql_inner(expr, param_idx, false);
+                    push_rewrite!(ident_start, after_close, |buf: &mut String| {
+                        let _ = write!(buf, "convert_to(CAST({translated_expr} AS TEXT), 'UTF8')");
+                    });
+                    at_statement_start = false;
+                    continue;
+                }
+            }
+
+            // 6. `json_extract(expr, '$.a.b')` and `json_extract(expr, '$[0]')`
+            if word.eq_ignore_ascii_case("json_extract") {
+                let open = skip_ws(bytes, ident_end);
+                if let Some(close) = find_matching_paren(sql, open) {
+                    if let Some((expr, arg2)) = split_top_level_args(sql, open + 1, close) {
+                        if let Some((lit, lit_end)) = parse_simple_sq_literal(arg2, 0) {
+                            if lit_end == arg2.len() {
+                                if let Some(path) = lit.strip_prefix("$.") {
+                                    if !path.is_empty()
+                                        && path.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                                    {
+                                        let translated_expr = translate_sql_inner(expr, param_idx, false);
+                                        push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                                            buf.push_str("((");
+                                            buf.push_str(&translated_expr);
+                                            buf.push_str(")::jsonb #>> '{");
+                                            for ch in path.chars() {
+                                                buf.push(if ch == '.' { ',' } else { ch });
+                                            }
+                                            buf.push_str("}')");
+                                        });
+                                        at_statement_start = false;
+                                        continue;
+                                    }
+                                } else if let Some(rest) = lit.strip_prefix("$[") {
+                                    if let Some(idx_str) = rest.strip_suffix(']') {
+                                        if !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()) {
+                                            let translated_expr = translate_sql_inner(expr, param_idx, false);
+                                            push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                                                let _ = write!(buf, "(({translated_expr})::jsonb -> {idx_str})");
+                                            });
+                                            at_statement_start = false;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. `json_valid(expr)` and `json_type(expr)`
+            if word.eq_ignore_ascii_case("json_valid") {
+                let open = skip_ws(bytes, ident_end);
+                if let Some(close) = find_matching_paren(sql, open) {
+                    let expr = &sql[open + 1..close];
+                    if !expr.is_empty() {
+                        let translated_expr = translate_sql_inner(expr, param_idx, false);
+                        push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                            let _ = write!(buf, "(({translated_expr}) IS NOT NULL)");
+                        });
+                        at_statement_start = false;
+                        continue;
+                    }
+                }
+            }
+            if word.eq_ignore_ascii_case("json_type") {
+                let open = skip_ws(bytes, ident_end);
+                if let Some(close) = find_matching_paren(sql, open) {
+                    let expr = &sql[open + 1..close];
+                    if !expr.is_empty() {
+                        let translated_expr = translate_sql_inner(expr, param_idx, false);
+                        push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                            let _ = write!(buf, "jsonb_typeof(({translated_expr})::jsonb)");
+                        });
+                        at_statement_start = false;
+                        continue;
+                    }
+                }
+            }
+
+            // 8. `datetime('now')` and `strftime('%s', 'now')`
+            if word.eq_ignore_ascii_case("datetime") {
+                let open = skip_ws(bytes, ident_end);
+                if let Some(close) = find_matching_paren(sql, open) {
+                    let inner = sql[open + 1..close].trim();
+                    if inner.eq_ignore_ascii_case("'now'") {
+                        push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                            buf.push_str("CURRENT_TIMESTAMP");
+                        });
+                        at_statement_start = false;
+                        continue;
+                    }
+                }
+            }
+            if word.eq_ignore_ascii_case("strftime") {
+                let open = skip_ws(bytes, ident_end);
+                if let Some(close) = find_matching_paren(sql, open) {
+                    if let Some((arg1, arg2)) = split_top_level_args(sql, open + 1, close) {
+                        if arg1 == "'%s'" && arg2.eq_ignore_ascii_case("'now'") {
+                            push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                                buf.push_str("EXTRACT(EPOCH FROM NOW())::BIGINT");
+                            });
+                            at_statement_start = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 9. `instr(haystack, needle)` -> `strpos(CAST(haystack AS TEXT), CAST(needle AS TEXT))`
+            if word.eq_ignore_ascii_case("instr") {
+                let open = skip_ws(bytes, ident_end);
+                if let Some(close) = find_matching_paren(sql, open) {
+                    if let Some((haystack, needle)) = split_top_level_args(sql, open + 1, close) {
+                        let translated_haystack = translate_sql_inner(haystack, param_idx, false);
+                        let translated_needle = translate_sql_inner(needle, param_idx, false);
+                        push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                            let _ = write!(
+                                buf,
+                                "strpos(CAST({translated_haystack} AS TEXT), CAST({translated_needle} AS TEXT))"
+                            );
+                        });
+                        at_statement_start = false;
+                        continue;
+                    }
+                }
+            }
+
+            // 10. `FROM sqlite_master|sqlite_schema WHERE type = 'table' AND name = ?`
+            if word.eq_ignore_ascii_case("FROM") {
+                if let Some(p1) = skip_ws_required(bytes, ident_end) {
+                    let after_tbl = match_keyword_ci(sql, p1, "sqlite_master")
+                        .or_else(|| match_keyword_ci(sql, p1, "sqlite_schema"));
+                    if let Some(p2) = after_tbl.and_then(|pos| skip_ws_required(bytes, pos)) {
+                        if let Some(p3) =
+                            match_keyword_ci(sql, p2, "WHERE").and_then(|pos| skip_ws_required(bytes, pos))
+                        {
+                            if let Some(p4) = match_keyword_ci(sql, p3, "type") {
+                                let p5 = skip_ws(bytes, p4);
+                                if bytes.get(p5) == Some(&b'=') {
+                                    let p6 = skip_ws(bytes, p5 + 1);
+                                    if let Some((lit, p7)) = parse_simple_sq_literal(sql, p6) {
+                                        if lit.eq_ignore_ascii_case("table") {
+                                            if let Some(p8) = skip_ws_required(bytes, p7)
+                                                .and_then(|pos| match_keyword_ci(sql, pos, "AND"))
+                                                .and_then(|pos| skip_ws_required(bytes, pos))
+                                                .and_then(|pos| match_keyword_ci(sql, pos, "name"))
+                                            {
+                                                let p9 = skip_ws(bytes, p8);
+                                                if bytes.get(p9) == Some(&b'=') {
+                                                    let p10 = skip_ws(bytes, p9 + 1);
+                                                    if bytes.get(p10) == Some(&b'?') {
+                                                        *param_idx += 1;
+                                                        let p = *param_idx;
+                                                        push_rewrite!(ident_start, p10 + 1, |buf: &mut String| {
+                                                            let _ = write!(
+                                                                    buf,
+                                                                    "FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ${p}"
+                                                                );
+                                                        });
+                                                        at_statement_start = false;
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 9. `<col_ident> GLOB ?` (including dotted `table.col GLOB ?`)
+            let mut col_end = ident_end;
+            while col_end < len && (is_ident_continue(bytes[col_end]) || bytes[col_end] == b'.') {
+                col_end += 1;
+            }
+            if let Some(ws1) = skip_ws_required(bytes, col_end) {
+                if let Some(after_glob) = match_keyword_ci(sql, ws1, "GLOB") {
+                    if let Some(ws2) = skip_ws_required(bytes, after_glob) {
+                        if bytes.get(ws2) == Some(&b'?') {
+                            *param_idx += 1;
+                            let p = *param_idx;
+                            let col = &sql[ident_start..col_end];
+                            push_rewrite!(ident_start, ws2 + 1, |buf: &mut String| {
+                                buf.push_str(col);
+                                buf.push_str(" ~ ('^' || replace(replace(regexp_replace($");
+                                let _ = write!(buf, "{p}");
+                                buf.push_str(
+                                    ", '([.^$+(){}|\\[\\]\\\\])', '\\\\\\1', 'g'), '*', '.*'), '?', '.') || '$')",
+                                );
+                            });
+                            at_statement_start = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            i = ident_end;
+            at_statement_start = false;
+            continue;
+        }
+
+        i += 1;
+        at_statement_start = false;
+    }
+
+    let trailing_suffix: Option<&str> = if let Some(ref suffix) = pending_replace_suffix {
+        Some(suffix.as_str())
+    } else if append_on_conflict_do_nothing && !saw_on_conflict {
+        Some(" ON CONFLICT DO NOTHING")
+    } else {
+        None
+    };
+
+    if let Some(suffix) = trailing_suffix {
+        let mut buf = match out {
+            Some(mut buf) => {
+                buf.push_str(&sql[copied_until..]);
+                buf
+            }
+            None => sql.to_owned(),
+        };
+        let trimmed_len = buf.trim_end().len();
+        buf.truncate(trimmed_len);
+        if buf.ends_with(';') && pending_replace_suffix.is_none() {
+            buf.pop();
+            buf.push_str(suffix);
+            buf.push(';');
+        } else if buf.ends_with(';') {
+            buf.pop();
+            buf.push_str(suffix);
+        } else {
+            buf.push_str(suffix);
+        }
+        return Cow::Owned(buf);
+    }
+
+    match out {
+        None => Cow::Borrowed(sql),
+        Some(mut buf) => {
+            buf.push_str(&sql[copied_until..]);
+            Cow::Owned(buf)
         }
     }
-
-    // 3. COLLATE BINARY -> COLLATE "C"
-    static RE_COLLATE_BINARY: OnceLock<Regex> = OnceLock::new();
-    let re_collate = RE_COLLATE_BINARY.get_or_init(|| Regex::new(r"(?i)\bCOLLATE\s+BINARY\b").unwrap());
-    if re_collate.is_match(&s) {
-        s = re_collate.replace_all(&s, r#"COLLATE "C""#).into_owned();
-    }
-
-    // 4. LENGTH(CAST(expr AS BLOB)) -> octet_length(convert_to(CAST(expr AS TEXT), 'UTF8'))
-    static RE_LEN_CAST_BLOB: OnceLock<Regex> = OnceLock::new();
-    let re_len_blob = RE_LEN_CAST_BLOB.get_or_init(|| {
-        Regex::new(r"(?i)\bLENGTH\s*\(\s*CAST\s*\(\s*([^()]+?|\([^()]*\))\s+AS\s+BLOB\s*\)\s*\)").unwrap()
-    });
-    if re_len_blob.is_match(&s) {
-        s = re_len_blob.replace_all(&s, "octet_length(convert_to(CAST($1 AS TEXT), 'UTF8'))").into_owned();
-    }
-
-    // 5. CAST(expr AS BLOB) -> convert_to(CAST(expr AS TEXT), 'UTF8')
-    static RE_CAST_BLOB: OnceLock<Regex> = OnceLock::new();
-    let re_cast_blob =
-        RE_CAST_BLOB.get_or_init(|| Regex::new(r"(?i)\bCAST\s*\(\s*([^()]+?|\([^()]*\))\s+AS\s+BLOB\s*\)").unwrap());
-    if re_cast_blob.is_match(&s) {
-        s = re_cast_blob.replace_all(&s, "convert_to(CAST($1 AS TEXT), 'UTF8')").into_owned();
-    }
-
-    // 6. json_extract(expr, '$.a.b') -> ((expr)::jsonb #>> '{a,b}')
-    //    json_extract(expr, '$[0]') -> ((expr)::jsonb -> 0)
-    static RE_JSON_EXTRACT_PATH: OnceLock<Regex> = OnceLock::new();
-    let re_jpath = RE_JSON_EXTRACT_PATH
-        .get_or_init(|| Regex::new(r"(?i)\bjson_extract\s*\(\s*([^,]+?)\s*,\s*'\$\.([A-Za-z0-9_.]+)'\s*\)").unwrap());
-    if re_jpath.is_match(&s) {
-        s = re_jpath
-            .replace_all(&s, |caps: &regex::Captures<'_>| {
-                let expr = caps[1].trim();
-                let path = caps[2].replace('.', ",");
-                format!("(({expr})::jsonb #>> '{{{path}}}')")
-            })
-            .into_owned();
-    }
-    static RE_JSON_EXTRACT_IDX: OnceLock<Regex> = OnceLock::new();
-    let re_jidx = RE_JSON_EXTRACT_IDX
-        .get_or_init(|| Regex::new(r"(?i)\bjson_extract\s*\(\s*([^,]+?)\s*,\s*'\$\[(\d+)\]'\s*\)").unwrap());
-    if re_jidx.is_match(&s) {
-        s = re_jidx.replace_all(&s, "(($1)::jsonb -> $2)").into_owned();
-    }
-
-    // 7. json_valid(expr) -> ((expr) IS NOT NULL) and json_type(expr) -> jsonb_typeof((expr)::jsonb)
-    static RE_JSON_VALID: OnceLock<Regex> = OnceLock::new();
-    let re_jvalid = RE_JSON_VALID.get_or_init(|| Regex::new(r"(?i)\bjson_valid\s*\(([^()]+)\)").unwrap());
-    if re_jvalid.is_match(&s) {
-        s = re_jvalid.replace_all(&s, "(($1) IS NOT NULL)").into_owned();
-    }
-    static RE_JSON_TYPE: OnceLock<Regex> = OnceLock::new();
-    let re_jtype = RE_JSON_TYPE.get_or_init(|| Regex::new(r"(?i)\bjson_type\s*\(([^()]+)\)").unwrap());
-    if re_jtype.is_match(&s) {
-        s = re_jtype.replace_all(&s, "jsonb_typeof(($1)::jsonb)").into_owned();
-    }
-
-    // 8. datetime('now') and strftime('%s', 'now')
-    static RE_DATETIME_NOW: OnceLock<Regex> = OnceLock::new();
-    let re_dt = RE_DATETIME_NOW.get_or_init(|| Regex::new(r"(?i)\bdatetime\s*\(\s*'now'\s*\)").unwrap());
-    if re_dt.is_match(&s) {
-        s = re_dt.replace_all(&s, "CURRENT_TIMESTAMP").into_owned();
-    }
-    static RE_STRFTIME_EPOCH: OnceLock<Regex> = OnceLock::new();
-    let re_epoch =
-        RE_STRFTIME_EPOCH.get_or_init(|| Regex::new(r"(?i)\bstrftime\s*\(\s*'%s'\s*,\s*'now'\s*\)").unwrap());
-    if re_epoch.is_match(&s) {
-        s = re_epoch.replace_all(&s, "EXTRACT(EPOCH FROM NOW())::BIGINT").into_owned();
-    }
-
-    // 9. GLOB -> POSIX regex match (~) using glob pattern conversion
-    static RE_GLOB: OnceLock<Regex> = OnceLock::new();
-    let re_glob = RE_GLOB.get_or_init(|| Regex::new(r"(?i)\b([A-Za-z_][A-Za-z0-9_.]*)\s+GLOB\s+\?").unwrap());
-    if re_glob.is_match(&s) {
-        s = re_glob
-            .replace_all(
-                &s,
-                "$1 ~ ('^' || replace(replace(regexp_replace(?, '([.^$+(){}|\\[\\]\\\\])', '\\\\\\1', 'g'), '*', '.*'), '?', '.') || '$')",
-            )
-            .into_owned();
-    }
-
-    // 10. sqlite_master / sqlite_schema table/index probes
-    static RE_SQLITE_TABLE_PROBE: OnceLock<Regex> = OnceLock::new();
-    let re_tbl = RE_SQLITE_TABLE_PROBE.get_or_init(|| {
-        Regex::new(r"(?i)FROM\s+sqlite_(?:master|schema)\s+WHERE\s+type\s*=\s*'table'\s+AND\s+name\s*=\s*\?").unwrap()
-    });
-    if re_tbl.is_match(&s) {
-        s = re_tbl
-            .replace_all(&s, "FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?")
-            .into_owned();
-    }
-
-    s
 }
 
 fn split_conflict_columns<'a>(table: &str, cols: &[&'a str]) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
@@ -393,13 +943,186 @@ enum TxPhase {
     Rollback,
 }
 
+/// Wait window per `wait_notification` socket read on the dedicated `LISTEN`
+/// connection; acts only as a liveness check while the thread sleeps in the
+/// kernel waiting for server push frames.
+const PG_NOTIFY_KEEPALIVE_WAIT: Duration = Duration::from_secs(30);
+/// Brief pause between reconnect attempts after a dropped `LISTEN` connection,
+/// immediately interruptible by `PgBackend::close()`.
+const PG_NOTIFY_RECONNECT_WAIT: Duration = Duration::from_millis(200);
+
+struct PgNotifyMetrics {
+    connected: AtomicBool,
+    received: AtomicU64,
+    published: AtomicU64,
+    reconnects: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl Default for PgNotifyMetrics {
+    fn default() -> Self {
+        Self {
+            connected: AtomicBool::new(false),
+            received: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        }
+    }
+}
+
+struct PgNotifyListener {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    interrupt: Arc<Mutex<Option<PgInterruptHandle>>>,
+    metrics: Arc<PgNotifyMetrics>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PgNotifyListener {
+    fn start(config: PgConfig, origin: String, worker_control: Arc<WorkerControl>) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let interrupt = Arc::new(Mutex::new(None));
+        let metrics = Arc::new(PgNotifyMetrics::default());
+
+        let t_stop = Arc::clone(&stop);
+        let t_interrupt = Arc::clone(&interrupt);
+        let t_metrics = Arc::clone(&metrics);
+        let listener_cfg = config.with_application_name("tofu-storage-notify");
+
+        let handle = thread::Builder::new()
+            .name("tofu-pg-notify".into())
+            .spawn(move || {
+                let mut had_connection = false;
+                loop {
+                    if *lock_unpoisoned(&t_stop.0) {
+                        break;
+                    }
+                    let mut conn = match PgConnection::connect(&listener_cfg) {
+                        Ok(conn) => conn,
+                        Err(_) => {
+                            t_metrics.connected.store(false, Ordering::Release);
+                            t_metrics.errors.fetch_add(1, Ordering::Relaxed);
+                            if wait_stop_or_timeout(&t_stop, PG_NOTIFY_RECONNECT_WAIT) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if let Ok(handle) = conn.interrupt_handle() {
+                        let mut slot = lock_unpoisoned(&t_interrupt);
+                        if *lock_unpoisoned(&t_stop.0) {
+                            drop(slot);
+                            conn.terminate();
+                            break;
+                        }
+                        *slot = Some(handle);
+                    }
+                    if conn.listen(PG_NOTIFY_CHANNEL).is_err() {
+                        *lock_unpoisoned(&t_interrupt) = None;
+                        t_metrics.connected.store(false, Ordering::Release);
+                        t_metrics.errors.fetch_add(1, Ordering::Relaxed);
+                        conn.terminate();
+                        if wait_stop_or_timeout(&t_stop, PG_NOTIFY_RECONNECT_WAIT) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if had_connection {
+                        t_metrics.reconnects.fetch_add(1, Ordering::Relaxed);
+                    }
+                    had_connection = true;
+                    t_metrics.connected.store(true, Ordering::Release);
+
+                    loop {
+                        if *lock_unpoisoned(&t_stop.0) {
+                            break;
+                        }
+                        match conn.wait_notification(PG_NOTIFY_KEEPALIVE_WAIT) {
+                            Ok(Some(notif)) => {
+                                if notif.channel == PG_NOTIFY_CHANNEL {
+                                    if let Some(wake) = decode_pg_wake_payload(&notif.payload) {
+                                        if worker_control.apply_remote_wake(&wake, &origin) {
+                                            t_metrics.received.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                if !*lock_unpoisoned(&t_stop.0) {
+                                    t_metrics.errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    t_metrics.connected.store(false, Ordering::Release);
+                    *lock_unpoisoned(&t_interrupt) = None;
+                    conn.terminate();
+                    if wait_stop_or_timeout(&t_stop, PG_NOTIFY_RECONNECT_WAIT) {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        Self { stop, interrupt, metrics, thread: Mutex::new(handle) }
+    }
+
+    fn stop_and_join(&self) {
+        {
+            let mut stopped = lock_unpoisoned(&self.stop.0);
+            *stopped = true;
+            self.stop.1.notify_all();
+        }
+        if let Some(handle) = lock_unpoisoned(&self.interrupt).take() {
+            handle.interrupt();
+        }
+        if let Some(thread) = lock_unpoisoned(&self.thread).take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.metrics.connected.load(Ordering::Acquire)
+    }
+
+    fn record_published(&self, count: u64) {
+        if count > 0 {
+            self.metrics.published.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "channel": PG_NOTIFY_CHANNEL,
+            "connected": self.is_connected(),
+            "received": self.metrics.received.load(Ordering::Relaxed),
+            "published": self.metrics.published.load(Ordering::Relaxed),
+            "reconnects": self.metrics.reconnects.load(Ordering::Relaxed),
+            "errors": self.metrics.errors.load(Ordering::Relaxed),
+        })
+    }
+}
+
+fn wait_stop_or_timeout(stop: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+    let guard = lock_unpoisoned(&stop.0);
+    if *guard {
+        return true;
+    }
+    let (guard, _) = wait_timeout_unpoisoned(&stop.1, guard, duration);
+    *guard
+}
+
 pub struct PgBackend {
     pub config: PgBackendConfig,
     read_pool: PgPool,
     write_pool: PgPool,
     pub event_read_epoch: String,
-    pub worker_control: WorkerControl,
+    pub worker_control: Arc<WorkerControl>,
     pub lease_clock: Option<WorkerLeaseClock>,
+    notify_listener: PgNotifyListener,
     preflight: Value,
     metrics: Mutex<PgMetrics>,
     turn_projection_cache: TurnProjectionCache,
@@ -419,7 +1142,7 @@ fn run_operation<T>(operation: impl FnOnce() -> OpResult<T>) -> OpResult<T> {
 
 impl PgBackend {
     /// Start the PostgreSQL backend: durability preflight, schema validation/migration,
-    /// and isolated read/write demand pools (`adapters/postgres.py::PostgresBackend.start`).
+    /// and isolated read/write demand pools (`adapters/postgres::PostgresBackend.start`).
     pub fn start(config: PgBackendConfig) -> Result<Self, StorageError> {
         std::fs::create_dir_all(&config.data_dir)
             .map_err(|_| StorageError::retryable("database_unavailable", "PostgreSQL data dir is unavailable", 100))?;
@@ -517,7 +1240,7 @@ impl PgBackend {
             idle_life,
         );
         let write_pool = PgPool::new(
-            base_pg.with_application_name("tofu-storage-write"),
+            base_pg.clone().with_application_name("tofu-storage-write"),
             config.write_pool_size,
             max_life,
             idle_life,
@@ -546,19 +1269,29 @@ impl PgBackend {
         }
 
         let turn_projection_cache = TurnProjectionCache::new(config.turn_projection_cache_mib * 1024 * 1024);
+        let event_read_epoch = uuid::Uuid::new_v4().simple().to_string();
+        let worker_control = Arc::new(WorkerControl::default());
+        let notify_listener = PgNotifyListener::start(base_pg, event_read_epoch.clone(), Arc::clone(&worker_control));
 
         Ok(Self {
             config,
             read_pool,
             write_pool,
-            event_read_epoch: uuid::Uuid::new_v4().simple().to_string(),
-            worker_control: WorkerControl::default(),
+            event_read_epoch,
+            worker_control,
             lease_clock: None,
+            notify_listener,
             preflight,
             metrics: Mutex::new(PgMetrics { queries: 0, commands: 0, retries: 0, failures: 0 }),
             turn_projection_cache,
             closed: Mutex::new(false),
         })
+    }
+
+    /// True once the dedicated PostgreSQL `LISTEN` connection has subscribed to
+    /// [`PG_NOTIFY_CHANNEL`] and is ready to deliver cross-replica wakeups.
+    pub fn notify_listener_connected(&self) -> bool {
+        self.notify_listener.is_connected()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -588,23 +1321,24 @@ impl PgBackend {
             let remaining_ms = ((remaining_s * 1000.0) as i64).max(1);
             let lock_ms = remaining_ms.min(2000);
 
-            let outcome: OpResult<(T, Option<crate::session::WorkerHints>)> = (|| {
+            let outcome: OpResult<(T, Option<crate::session::WorkerHints>, u64)> = (|| {
                 let conn = lease.connection_mut();
                 let _ = conn.set_io_timeout(Some(Duration::from_millis((remaining_ms as u64).saturating_add(2000))));
-                conn.begin()?;
-                if readonly {
+                // Collapse BEGIN + transaction mode + 3 timeout settings into one
+                // compound simple-query round trip (1 RTT instead of 4-5 RTTs).
+                let begin_clause = if readonly {
                     if consistent_snapshot {
-                        conn.simple_query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")?;
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                     } else {
-                        conn.simple_query("SET TRANSACTION READ ONLY")?;
+                        "BEGIN READ ONLY"
                     }
-                }
-                conn.query_one("SELECT set_config('statement_timeout', $1, true)", &params![remaining_ms.to_string()])?;
-                conn.query_one("SELECT set_config('lock_timeout', $1, true)", &params![lock_ms.to_string()])?;
-                conn.query_one(
-                    "SELECT set_config('idle_in_transaction_session_timeout', $1, true)",
-                    &params![remaining_ms.to_string()],
-                )?;
+                } else {
+                    "BEGIN"
+                };
+                let setup_sql = format!(
+                    "{begin_clause}; SET LOCAL statement_timeout = '{remaining_ms}ms'; SET LOCAL lock_timeout = '{lock_ms}ms'; SET LOCAL idle_in_transaction_session_timeout = '{remaining_ms}ms'"
+                );
+                conn.simple_query(&setup_sql)?;
 
                 phase = TxPhase::Execute;
                 let (value, hints) = {
@@ -618,23 +1352,36 @@ impl PgBackend {
                 if readonly {
                     phase = TxPhase::Rollback;
                     conn.rollback()?;
-                    Ok((value, None))
+                    Ok((value, None, 0u64))
                 } else {
+                    let wake_payloads = encode_pg_wake_payloads(
+                        &self.event_read_epoch,
+                        hints.queue_changed,
+                        &hints.cancelled_tasks,
+                        &hints.conversation_changes,
+                        &hints.swarm_result_changes,
+                    );
+                    let published = wake_payloads.len() as u64;
+                    for wake_payload in &wake_payloads {
+                        conn.notify(PG_NOTIFY_CHANNEL, wake_payload)?;
+                    }
                     phase = TxPhase::Commit;
                     conn.commit()?;
-                    Ok((value, Some(hints)))
+                    Ok((value, Some(hints), published))
                 }
             })();
 
             match outcome {
-                Ok((value, hints)) => {
+                Ok((value, hints, published)) => {
                     pool.release(lease);
+                    self.notify_listener.record_published(published);
                     if let Some(hints) = hints {
                         self.worker_control.publish(
                             hints.queue_changed,
                             &hints.cancelled_tasks,
                             &hints.conversation_changes,
                         );
+                        self.worker_control.publish_swarm_results(hints.swarm_result_changes);
                     }
                     return Ok(value);
                 }
@@ -653,11 +1400,11 @@ impl PgBackend {
                         && Instant::now() + Duration::from_millis(20) < deadline;
                     if can_retry {
                         attempt += 1;
-                        self.metrics.lock().expect("pg metrics").retries += 1;
+                        lock_unpoisoned(&self.metrics).retries += 1;
                         std::thread::sleep(Duration::from_millis(10 * (1u64 << attempt)));
                         continue;
                     }
-                    self.metrics.lock().expect("pg metrics").failures += 1;
+                    lock_unpoisoned(&self.metrics).failures += 1;
                     return Err(mapped);
                 }
             }
@@ -676,11 +1423,14 @@ impl PgBackend {
             deadline,
             true,
             1,
-            operation_name == "turn.context.read",
+            matches!(
+                operation_name,
+                "turn.context.read" | tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION
+            ),
             None,
             true,
         )?;
-        self.metrics.lock().expect("pg metrics").queries += 1;
+        lock_unpoisoned(&self.metrics).queries += 1;
         Ok(result)
     }
 
@@ -695,15 +1445,13 @@ impl PgBackend {
         receipt_required: bool,
         transaction_timeout_s: Option<f64>,
     ) -> Result<Value, StorageError> {
-        if receipt_required && !command_id.is_some_and(|id| !id.is_empty() && id.chars().count() <= 200) {
-            return Err(StorageError::protocol("A valid command_id is required"));
-        }
+        crate::receipt::require_command_id(operation_name, command_id, receipt_required)?;
         let identity = if receipt_required {
             Some(receipt::command_receipt_identity_v2(command_id.unwrap_or_default(), operation_name, payload_digest)?)
         } else {
             None
         };
-        if *self.closed.lock().expect("pg closed") {
+        if *lock_unpoisoned(&self.closed) {
             return Err(StorageError::retryable("database_unavailable", "PostgreSQL write pool is not ready", 100));
         }
 
@@ -738,7 +1486,7 @@ impl PgBackend {
                             command_key.clone(),
                             operation_name,
                             request_digest.clone(),
-                            SqlValue::Blob(receipt::encode_receipt_response(&response)),
+                            SqlValue::Blob(receipt::encode_receipt_response(operation_name, &response)),
                             now_ms()
                         ],
                     )?;
@@ -757,18 +1505,41 @@ impl PgBackend {
             transaction_timeout_s,
             receipt_required,
         )?;
-        self.metrics.lock().expect("pg metrics").commands += 1;
+        lock_unpoisoned(&self.metrics).commands += 1;
         Ok(result)
     }
 
-    pub fn health(&self) -> Value {
+    pub fn health(&self, deadline: Instant) -> Value {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs_f64(self.config.transaction_timeout_s));
+        let closed = *lock_unpoisoned(&self.closed);
+        let ready = if closed {
+            false
+        } else if let Ok(mut lease) = self.read_pool.acquire(deadline) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let connection = lease.connection_mut();
+            let ready = !remaining.is_zero()
+                && connection.set_io_timeout(Some(remaining)).is_ok()
+                && connection.query_one("SELECT 1 AS ready", &[]).is_ok_and(|row| row.is_some())
+                && Instant::now() < deadline;
+            if !ready {
+                lease.mark_broken();
+            }
+            self.read_pool.release(lease);
+            ready
+        } else {
+            false
+        };
         json!({
-            "ready": !*self.closed.lock().expect("pg closed"),
+            "ready": ready,
             "backend": "postgres",
             "protocol": "storage.v1",
             "preflight": self.preflight,
             "authority_implementation": "rust",
         })
+    }
+
+    pub(crate) fn startup_preflight(&self) -> &Value {
+        &self.preflight
     }
 
     pub fn diagnostic_locator(&self) -> Value {
@@ -780,7 +1551,7 @@ impl PgBackend {
     }
 
     pub fn metrics(&self) -> Value {
-        let m = self.metrics.lock().expect("pg metrics");
+        let m = lock_unpoisoned(&self.metrics);
         let rp = self.read_pool.metrics();
         let wp = self.write_pool.metrics();
         let rp_rot = rp["connections_num"].as_i64().unwrap_or(0) - rp["pool_size"].as_i64().unwrap_or(0);
@@ -797,6 +1568,7 @@ impl PgBackend {
             "write_pool_rotations": wp_rot.max(0),
             "read_pool": rp,
             "write_pool": wp,
+            "notify_listener": self.notify_listener.snapshot(),
             "turn_projection_cache": self.turn_projection_cache.stats(),
         })
     }
@@ -804,20 +1576,7 @@ impl PgBackend {
     pub fn integrity_check(&self, deadline: Instant) -> Result<Value, StorageError> {
         self.query(
             "system.integrity_check",
-            |session| {
-                let row = session
-                    .fetch_one(
-                        "SELECT NOT pg_is_in_recovery() AS ok, current_setting('data_checksums') AS checksums",
-                        &[],
-                    )?
-                    .ok_or_else(|| {
-                        StorageError::new("database_unavailable", "PostgreSQL integrity check returned no rows")
-                    })?;
-                Ok(json!({
-                    "ok": row.get("ok").truthy(),
-                    "checksums": row.text("checksums"),
-                }))
-            },
+            |session| Ok(postgres_integrity_report(session.fetch_one(POSTGRES_INTEGRITY_QUERY, &[])?)?),
             deadline,
         )
     }
@@ -870,7 +1629,8 @@ impl PgBackend {
     }
 
     pub fn close(&self) {
-        *self.closed.lock().expect("pg closed") = true;
+        *lock_unpoisoned(&self.closed) = true;
+        self.notify_listener.stop_and_join();
         self.read_pool.begin_close();
         self.write_pool.begin_close();
         self.read_pool.close();
@@ -880,9 +1640,42 @@ impl PgBackend {
     }
 }
 
+impl Drop for PgBackend {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 // ── One-shot External PostgreSQL Migration & Cutover Quiescence ─────────────
 
-/// `lib/storage_authority_sql/migrate.py::migrate_external_postgres`.
+fn postgres_integrity_report(row: Option<Row>) -> Result<Value, StorageError> {
+    let row =
+        row.ok_or_else(|| StorageError::new("database_unavailable", "PostgreSQL integrity check returned no rows"))?;
+    Ok(json!({"ok": row.get("ok").truthy(), "checksums": row.text("checksums")}))
+}
+
+/// Report the existing primary and checksums witness from a configured external store.
+pub fn inspect_external_postgres_integrity(dsn: &str) -> Result<Value, StorageError> {
+    let cfg = PgConfig::parse_dsn(dsn)
+        .map_err(|error| error.to_storage_error())?
+        .with_application_name("tofu-storage-integrity-check")
+        .with_connect_timeout(Duration::from_secs(10));
+    let mut connection = PgConnection::connect(&cfg).map_err(|error| error.to_storage_error())?;
+    let outcome = connection
+        .query_one(POSTGRES_INTEGRITY_QUERY, &[])
+        .map_err(|error| error.to_storage_error())
+        .and_then(postgres_integrity_report);
+    connection.terminate();
+
+    let mut report = outcome?;
+    if report["ok"] != true {
+        return Err(StorageError::new("database_unavailable", "PostgreSQL is in recovery"));
+    }
+    report["backend"] = json!("postgres");
+    Ok(report)
+}
+
+/// `packages/tofu-sql-authority/src`.
 pub fn migrate_external_postgres(dsn: &str) -> Result<i64, StorageError> {
     let cfg = PgConfig::parse_dsn(dsn)
         .map_err(|e| e.to_storage_error())?
@@ -923,7 +1716,7 @@ pub fn migrate_external_postgres(dsn: &str) -> Result<i64, StorageError> {
     migrate_result
 }
 
-/// `scripts/activate_sqlite_cutover.py::_pg_quiescence` over pure-Rust PG wire v3.
+/// `packages/tofu-xtask/src` over pure-Rust PG wire v3.
 pub fn pg_quiescence(dsn: &str) -> Result<Value, StorageError> {
     let cfg = PgConfig::parse_dsn(dsn)
         .map_err(|e| e.to_storage_error())?
@@ -963,4 +1756,18 @@ pub fn pg_quiescence(dsn: &str) -> Result<Value, StorageError> {
     })();
     conn.terminate();
     result
+}
+
+#[cfg(test)]
+mod utf8_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn keyword_and_cast_as_blob_scanners_handle_multibyte_utf8_without_panicking() {
+        // Multi-byte CJK/emoji bytes crossing keyword length and trailing offsets must never panic.
+        assert_eq!(match_keyword_ci("你好CAST世界", 1, "CAST"), None);
+        assert_eq!(parse_cast_as_blob("CAST(你好 AS 世界)", 0), None);
+        assert_eq!(parse_cast_as_blob("CAST(🦀 AS 🦀)", 0), None);
+        assert_eq!(parse_cast_as_blob("CAST(你好 AS BLOB)", 0), Some(("你好", 20)));
+    }
 }

@@ -162,8 +162,14 @@ pub(crate) fn decode_bucket(encoded: &[u8]) -> io::Result<Bucket> {
     if encoded.len() < 20 || &encoded[..8] != BUCKET_MAGIC {
         return Err(invalid_data("rate-limit bucket is malformed"));
     }
-    let endpoint_len = usize::from(u16::from_be_bytes(encoded[8..10].try_into().unwrap()));
-    let client_len = usize::from(u16::from_be_bytes(encoded[10..12].try_into().unwrap()));
+    let endpoint_len =
+        usize::from(u16::from_be_bytes(encoded[8..10].try_into().map_err(
+            |_| invalid_data("rate-limit bucket endpoint length is malformed"),
+        )?));
+    let client_len =
+        usize::from(u16::from_be_bytes(encoded[10..12].try_into().map_err(
+            |_| invalid_data("rate-limit bucket client length is malformed"),
+        )?));
     let expected = 20_usize
         .checked_add(endpoint_len)
         .and_then(|value| value.checked_add(client_len))
@@ -180,7 +186,11 @@ pub(crate) fn decode_bucket(encoded: &[u8]) -> io::Result<Bucket> {
     Ok(Bucket {
         endpoint,
         client_key,
-        last_now_ms: u64::from_be_bytes(encoded[12..20].try_into().unwrap()),
+        last_now_ms: u64::from_be_bytes(
+            encoded[12..20]
+                .try_into()
+                .map_err(|_| invalid_data("rate-limit bucket timestamp is malformed"))?,
+        ),
     })
 }
 
@@ -198,9 +208,19 @@ pub(crate) fn decode_event(encoded: &[u8]) -> io::Result<([u8; 32], u64, u64)> {
         return Err(invalid_data("rate-limit event is malformed"));
     }
     Ok((
-        encoded[8..40].try_into().unwrap(),
-        u64::from_be_bytes(encoded[40..48].try_into().unwrap()),
-        u64::from_be_bytes(encoded[48..56].try_into().unwrap()),
+        encoded[8..40]
+            .try_into()
+            .map_err(|_| invalid_data("rate-limit event digest is malformed"))?,
+        u64::from_be_bytes(
+            encoded[40..48]
+                .try_into()
+                .map_err(|_| invalid_data("rate-limit event timestamp is malformed"))?,
+        ),
+        u64::from_be_bytes(
+            encoded[48..56]
+                .try_into()
+                .map_err(|_| invalid_data("rate-limit event expiry is malformed"))?,
+        ),
     ))
 }
 
@@ -295,7 +315,10 @@ fn prune_expired(
         if key.len() <= 8 {
             return Err(invalid_data("rate-limit expiry identity is malformed"));
         }
-        let expires_at_ms = u64::from_be_bytes(key[..8].try_into().unwrap());
+        let expires_bytes: [u8; 8] = key[..8]
+            .try_into()
+            .map_err(|_| invalid_data("rate-limit expiry identity is malformed"))?;
+        let expires_at_ms = u64::from_be_bytes(expires_bytes);
         let event_id = std::str::from_utf8(&key[8..])
             .map_err(|_| invalid_data("rate-limit expiry event ID is malformed"))?;
         let (digest, occurred_at_ms, recorded_expiry_ms) = decode_event(encoded)?;

@@ -7,7 +7,16 @@ let _timerPanelOpen = false;
 let _timerPollInterval = null;
 let _timerListInFlight = null;
 let _timerPushWired = false;
+let _timerUnsubscribeReconnect = null;
 let _timerRefreshTimer = null;
+let _timerInitBadgeTimer = null;
+let _timerUnsubscribeWake = null;
+let _timerOutsideClickAttached = false;
+let _timerPageHideAttached = false;
+let _timerCleanupRegistered = false;
+let _timerInitialized = false;
+let _timerDisposed = false;
+let _timerLogClose = null;
 let _timerRefreshAfterFlight = false;
 /* In-flight row operations (): timerId →
  *   'cancelling' | 'checking' | 'triggering'. Consulted by _renderTimerList so the busy
@@ -48,7 +57,7 @@ function _fetchTimerList(summaryOnly = false) {
     _timerListInFlight = null;
     if (_timerRefreshAfterFlight) {
       _timerRefreshAfterFlight = false;
-      _scheduleTimerRefresh();
+      if (!_timerDisposed) _scheduleTimerRefresh();
     }
   };
   request.then(settled, settled);
@@ -100,7 +109,7 @@ async function _refreshTimerPanel(afterMutation = false) {
       await _timerListInFlight.request.catch(() => null);
     }
     const data = await _fetchTimerList(false);
-    if (!data || !data.ok) return;
+    if (_timerDisposed || !data || !data.ok) return;
 
     const timers = data.timers || [];
     const content = document.getElementById("timerPanelContent");
@@ -433,11 +442,16 @@ async function _viewTimerLog(timerId) {
     if (typeof showToast === "function") showToast(t('timer.logError'), "error");
     return;
   }
+  if (_timerDisposed) return;
   const entries = (data && data.ok && Array.isArray(data.poll_log)) ? data.poll_log : [];
 
-  // Remove any existing log dialog before opening a new one.
-  const existing = document.getElementById("_timerLogDialog");
-  if (existing) existing.remove();
+  // Close any existing log dialog (and remove its Escape listener) before opening a new one.
+  if (_timerLogClose) {
+    _timerLogClose();
+  } else {
+    const existing = document.getElementById("_timerLogDialog");
+    if (existing) existing.remove();
+  }
 
   let rowsHtml;
   if (entries.length === 0) {
@@ -475,15 +489,20 @@ async function _viewTimerLog(timerId) {
     <div class="timer-log-card" role="dialog" aria-modal="true">
       <div class="timer-log-head">
         <span class="timer-log-title">${Icon('clipboard', 15, 'vertical-align:-2px')} ${escapeHtml(t('timer.logTitle'))} <code>${escapeHtml(timerId)}</code></span>
-        <button class="timer-log-close" id="_timerLogClose" aria-label="close">${Icon('x', 14)}</button>
+        <button class="timer-log-close" id="_timerLogClose" aria-label="${escapeHtml(t('common.close'))}" data-i18n-aria-label="common.close">${Icon('x', 14)}</button>
       </div>
       <div class="timer-log-body">${rowsHtml}</div>
     </div>`;
   document.body.appendChild(overlay);
 
-  function _close() { overlay.remove(); document.removeEventListener("keydown", _onKey); }
+  function _close() {
+    if (_timerLogClose === _close) _timerLogClose = null;
+    overlay.remove();
+    document.removeEventListener("keydown", _onKey);
+  }
   function _onKey(ev) { if (ev.key === "Escape") _close(); }
-  document.getElementById("_timerLogClose").addEventListener("click", _close);
+  _timerLogClose = _close;
+  document.getElementById("_timerLogClose")?.addEventListener("click", _close);
   overlay.addEventListener("click", (ev) => { if (ev.target === overlay) _close(); });
   document.addEventListener("keydown", _onKey);
 }
@@ -503,6 +522,7 @@ function _refreshVisibleTimerUi() {
 }
 
 function _scheduleTimerRefresh() {
+  if (_timerDisposed) return;
   if (_timerListInFlight) {
     _timerRefreshAfterFlight = true;
     return;
@@ -510,29 +530,31 @@ function _scheduleTimerRefresh() {
   if (_timerRefreshTimer) return;
   _timerRefreshTimer = setTimeout(() => {
     _timerRefreshTimer = null;
-    _refreshVisibleTimerUi();
+    if (!_timerDisposed) _refreshVisibleTimerUi();
   }, 100);
+}
+
+function _onTimerPushFrame(frame) {
+  if (!frame || frame.type !== "timer_changed") return;
+  if (frame.change === "progress" && !_timerPanelOpen) return;
+  _scheduleTimerRefresh();
 }
 
 /* Normal path: one lightweight invalidation over the already-open push socket.
  * `progress` changes cannot alter a closed panel's badge, so they cause no DB
  * read until the panel is visible. Terminal/create changes refresh the badge. */
 function _wireTimerPush() {
-  if (_timerPushWired || typeof pushSubscribe !== "function") return;
+  if (_timerDisposed || _timerPushWired || typeof pushSubscribe !== "function") return;
   _timerPushWired = true;
-  pushSubscribe("timer", "*", (frame) => {
-    if (!frame || frame.type !== "timer_changed") return;
-    if (frame.change === "progress" && !_timerPanelOpen) return;
-    _scheduleTimerRefresh();
-  });
-  if (typeof pushOnReconnect === "function") {
-    pushOnReconnect(_scheduleTimerRefresh);
+  pushSubscribe("timer", "*", _onTimerPushFrame);
+  if (!_timerUnsubscribeReconnect && typeof pushOnReconnect === "function") {
+    _timerUnsubscribeReconnect = pushOnReconnect(_scheduleTimerRefresh) || null;
   }
 }
 
 // ── Push-first refresh with visibility-aware polling fallback ──
 function _startTimerPolling() {
-  if (_timerPollInterval) return;
+  if (_timerDisposed || _timerPollInterval) return;
   _timerPollInterval = setInterval(() => {
     if ((typeof document !== "undefined" && document.visibilityState === "hidden")
         || _timerShellHidden()) return;
@@ -550,21 +572,14 @@ async function _refreshTimerBadge() {
   // whenever any timer exists, no per-conversation toggle gate.
   try {
     const data = await _fetchTimerList(true);
-    if (!data || !data.ok) return;
+    if (_timerDisposed || !data || !data.ok) return;
     _updateTimerBadge(data);
   } catch (e) {
     // silent — badge refresh is best-effort
   }
 }
 
-// Allow mobile_panels.js to keep the open-flag in sync when it portals the
-// panel to <body> as a bottom sheet.
-if (typeof window !== "undefined") {
-  runtimeScope._setTimerPanelOpen = function (v) { _timerPanelOpen = !!v; };
-}
-
-// Close panel on outside click
-document.addEventListener("click", (e) => {
+function _onTimerOutsideClick(e) {
   if (!_timerPanelOpen) return;
   const panel = document.getElementById("timerPanel");
   // On mobile the panel is portaled out of the badge into <body>; its own
@@ -579,17 +594,114 @@ document.addEventListener("click", (e) => {
     _timerPanelOpen = false;
     if (panel) panel.classList.remove("visible");
   }
-});
+}
 
-// Start polling on load
-_wireTimerPush();
-_startTimerPolling();
-// Initial badge check
-setTimeout(_refreshTimerBadge, 3000);
-
-document.addEventListener("visibilitychange", () => {
+function _onTimerWake() {
   if (document.visibilityState === "visible" && !_timerShellHidden()) {
     _scheduleTimerRefresh();
   }
-});
+}
+
+function _onTimerPageHide(event) {
+  if (!event || !event.persisted) _disposeTimerPanel();
+}
+
+function _disposeTimerPanel() {
+  if (_timerDisposed && !_timerInitialized) return;
+  _timerDisposed = true;
+  _timerInitialized = false;
+  _timerCleanupRegistered = false;
+  _timerRefreshAfterFlight = false;
+  if (_timerPollInterval != null) {
+    clearInterval(_timerPollInterval);
+    _timerPollInterval = null;
+  }
+  if (_timerRefreshTimer != null) {
+    clearTimeout(_timerRefreshTimer);
+    _timerRefreshTimer = null;
+  }
+  if (_timerInitBadgeTimer != null) {
+    clearTimeout(_timerInitBadgeTimer);
+    _timerInitBadgeTimer = null;
+  }
+  if (_timerPushWired) {
+    _timerPushWired = false;
+    if (typeof pushUnsubscribe === "function") {
+      pushUnsubscribe("timer", "*", _onTimerPushFrame);
+    }
+  }
+  if (typeof _timerUnsubscribeReconnect === "function") {
+    _timerUnsubscribeReconnect();
+  }
+  _timerUnsubscribeReconnect = null;
+  if (typeof _timerUnsubscribeWake === "function") {
+    _timerUnsubscribeWake();
+  }
+  _timerUnsubscribeWake = null;
+  if (_timerOutsideClickAttached && typeof document !== "undefined") {
+    document.removeEventListener("click", _onTimerOutsideClick);
+    _timerOutsideClickAttached = false;
+  }
+  if (_timerPageHideAttached && typeof window !== "undefined") {
+    window.removeEventListener("pagehide", _onTimerPageHide);
+    _timerPageHideAttached = false;
+  }
+  if (typeof _timerLogClose === "function") {
+    _timerLogClose();
+  }
+}
+
+function _initTimerRuntime() {
+  if (_timerInitialized) return;
+  _timerInitialized = true;
+  _timerDisposed = false;
+
+  // Close panel on outside click
+  if (!_timerOutsideClickAttached && typeof document !== "undefined") {
+    document.addEventListener("click", _onTimerOutsideClick);
+    _timerOutsideClickAttached = true;
+  }
+
+  // Start push subscription and visibility-aware polling fallback
+  _wireTimerPush();
+  _startTimerPolling();
+
+  // Initial badge check
+  if (_timerInitBadgeTimer == null) {
+    _timerInitBadgeTimer = setTimeout(() => {
+      _timerInitBadgeTimer = null;
+      if (!_timerDisposed) _refreshTimerBadge();
+    }, 3000);
+  }
+
+  if (!_timerUnsubscribeWake) {
+    if (runtimeScope.PageWakeCoordinator?.onWake) {
+      _timerUnsubscribeWake = runtimeScope.PageWakeCoordinator.onWake(_onTimerWake) || null;
+    } else if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", _onTimerWake);
+      _timerUnsubscribeWake = () => document.removeEventListener("visibilitychange", _onTimerWake);
+    }
+  }
+
+  if (!_timerCleanupRegistered && typeof runtimeScope !== "undefined"
+      && typeof runtimeScope._registerCompositionCleanup === "function") {
+    _timerCleanupRegistered = true;
+    runtimeScope._registerCompositionCleanup(_disposeTimerPanel);
+  } else if (!_timerCleanupRegistered && !_timerPageHideAttached
+      && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", _onTimerPageHide);
+    _timerPageHideAttached = true;
+  }
+}
+
+// Allow mobile_panels.js to keep the open-flag in sync when it portals the
+// panel to <body> as a bottom sheet, and expose explicit teardown for runtime cleanup.
+if (typeof window !== "undefined") {
+  runtimeScope._setTimerPanelOpen = function (v) { _timerPanelOpen = !!v; };
+}
+if (typeof runtimeScope !== "undefined" && runtimeScope) {
+  runtimeScope._disposeTimerPanel = _disposeTimerPanel;
+}
+
+_initTimerRuntime();
 

@@ -1,0 +1,30 @@
+{
+  "brand": "runway",
+  "recipe_version": "tofu.provider-offering-recipe/v1",
+  "key": "runway",
+  "category": "official",
+  "name": "Runway",
+  "base_url": "https://api.dev.runwayml.com/v1",
+  "offering_recipes": [
+    {
+      "model_id": "gen4.5",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Runway Gen-4.5"
+    },
+    {
+      "model_id": "gen4_turbo",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Runway Gen-4 Turbo"
+    }
+  ],
+  "catalog_source": {
+    "url": "https://docs.dev.runwayml.com/guides/models",
+    "checked_at": "2026-12-10"
+  }
+}

@@ -122,6 +122,7 @@ struct ArchivePage {
 struct ArchiveManifest {
     sealed_messages: u64,
     decoded_bytes: u64,
+    sealed_max_ordinal: Option<u64>,
     pages: Vec<ArchivePage>,
 }
 
@@ -187,33 +188,50 @@ fn decode_manifest(raw: &[u8]) -> io::Result<Option<ArchiveManifest>> {
     }
     let sealed_messages = uint("sealedMessages")?;
     let decoded_bytes = uint("decodedBytes")?;
+    let sealed_max_ordinal = match value.get("sealedMaxOrdinal") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(
+            raw.as_u64()
+                .ok_or_else(|| invalid_data("transcript archive manifest ordinal is malformed"))?,
+        ),
+    };
     if covered > sealed_messages {
         return Err(invalid_data("transcript archive totals differ"));
     }
     Ok(Some(ArchiveManifest {
         sealed_messages,
         decoded_bytes,
+        sealed_max_ordinal,
         pages,
     }))
 }
 
 fn encode_manifest(manifest: &ArchiveManifest) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "format": FORMAT,
-        "sealedMessages": manifest.sealed_messages,
-        "decodedBytes": manifest.decoded_bytes,
-        "pages": manifest
-            .pages
-            .iter()
-            .map(|page| json!({
-                "start": page.start,
-                "count": page.count,
-                "bytes": page.bytes,
-                "sha256": page.sha256,
-            }))
-            .collect::<Vec<_>>(),
-    }))
-    .expect("transcript archive manifest is encodable")
+    let mut obj = serde_json::Map::new();
+    obj.insert("format".to_owned(), json!(FORMAT));
+    obj.insert("sealedMessages".to_owned(), json!(manifest.sealed_messages));
+    obj.insert("decodedBytes".to_owned(), json!(manifest.decoded_bytes));
+    if let Some(max_ordinal) = manifest.sealed_max_ordinal {
+        obj.insert("sealedMaxOrdinal".to_owned(), json!(max_ordinal));
+    }
+    obj.insert(
+        "pages".to_owned(),
+        Value::Array(
+            manifest
+                .pages
+                .iter()
+                .map(|page| {
+                    json!({
+                        "start": page.start,
+                        "count": page.count,
+                        "bytes": page.bytes,
+                        "sha256": page.sha256,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    serde_json::to_vec(&Value::Object(obj)).expect("transcript archive manifest is encodable")
 }
 
 fn load_manifest_for(
@@ -260,33 +278,6 @@ fn vd_put(
     .map(|_| ())
 }
 
-#[allow(dead_code)]
-fn vd_put_dead(
-    database: &AuthorityDatabase,
-    transaction: &mut AuthorityTransaction,
-    key: EntityKey,
-    namespace: &str,
-    logical_key: String,
-    value_json: Vec<u8>,
-    updated_at_ms: u64,
-) -> io::Result<()> {
-    crate::versioned_document::put_with_blob_owner_bounded(
-        database,
-        transaction,
-        crate::versioned_document::PutRequest {
-            key,
-            namespace: namespace.to_owned(),
-            logical_key,
-            value_json,
-            expected_version: None,
-            updated_at_ms,
-        },
-        transaction.owner_user_id(),
-        MAX_TRANSCRIPT_ARCHIVE_PAGE_BYTES,
-    )?;
-    Ok(())
-}
-
 fn vd_read(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -311,12 +302,33 @@ fn vd_read(
 /// must start at the archive's current sealed count and be built from the
 /// lane by the caller's exact materialization path — the archive never
 /// interprets turn documents itself.
+#[cfg(test)]
 pub(crate) fn maybe_seal(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,
     lane_message_count: u64,
     pending: Vec<Value>,
+    updated_at_ms: u64,
+) -> io::Result<()> {
+    maybe_seal_with_max_ordinal(
+        database,
+        transaction,
+        conversation_id,
+        lane_message_count,
+        pending,
+        None,
+        updated_at_ms,
+    )
+}
+
+fn maybe_seal_with_max_ordinal(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    lane_message_count: u64,
+    pending: Vec<Value>,
+    max_ordinal: Option<u64>,
     updated_at_ms: u64,
 ) -> io::Result<()> {
     let mut manifest =
@@ -333,12 +345,14 @@ pub(crate) fn maybe_seal(
         .map_err(|_| invalid_data("transcript archive page is not encodable"))?;
     {
         let key = page_key(transaction, conversation_id, manifest.sealed_messages)?;
+        let logical_key = String::from_utf8(key.key_bytes().to_vec())
+            .map_err(|_| invalid_data("transcript archive page key is not UTF-8"))?;
         vd_put(
             database,
             transaction,
-            key.clone(),
+            key,
             TRANSCRIPT_ARCHIVE_PAGE_NAMESPACE,
-            String::from_utf8(key.key_bytes().to_vec()).expect("archive keys are UTF-8"),
+            logical_key,
             page_bytes.clone(),
             updated_at_ms,
         )?;
@@ -358,6 +372,13 @@ pub(crate) fn maybe_seal(
         .sealed_messages
         .checked_add(pending_count)
         .ok_or_else(|| invalid_data("transcript archive message count overflow"))?;
+    if let Some(max_ord) = max_ordinal {
+        manifest.sealed_max_ordinal = Some(
+            manifest
+                .sealed_max_ordinal
+                .map_or(max_ord, |prev| prev.max(max_ord)),
+        );
+    }
     if manifest.pages.len() > MAX_TRANSCRIPT_ARCHIVE_PAGES
         || manifest.sealed_messages > MAX_TRANSCRIPT_ARCHIVE_MESSAGES as u64
         || manifest.decoded_bytes > MAX_TRANSCRIPT_ARCHIVE_DECODED_BYTES as u64
@@ -368,12 +389,14 @@ pub(crate) fn maybe_seal(
     }
     {
         let key = manifest_key(transaction, conversation_id)?;
+        let logical_key = String::from_utf8(key.key_bytes().to_vec())
+            .map_err(|_| invalid_data("transcript archive manifest key is not UTF-8"))?;
         vd_put(
             database,
             transaction,
-            key.clone(),
+            key,
             TRANSCRIPT_ARCHIVE_MANIFEST_NAMESPACE,
-            String::from_utf8(key.key_bytes().to_vec()).expect("archive keys are UTF-8"),
+            logical_key,
             encode_manifest(&manifest),
             updated_at_ms,
         )
@@ -392,6 +415,50 @@ pub(crate) fn invalidate(
     INVALIDATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     database.entity_delete(transaction, manifest_key(transaction, conversation_id)?)?;
     database.entity_delete(transaction, tail_key(transaction, conversation_id)?)
+}
+
+/// Invalidate only when the mutated lane ordinal could fall inside a sealed
+/// archive page. Streaming deltas on a live tail Turn strictly past
+/// `sealed_max_ordinal` leave sealed historical pages intact and create zero
+/// phantom tombstones.
+pub(crate) fn invalidate_at_ordinal(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    ordinal: u64,
+) -> io::Result<()> {
+    let m_key = manifest_key(transaction, conversation_id)?;
+    let Some(stored) = database.entity_get(transaction, &m_key)? else {
+        let t_key = tail_key(transaction, conversation_id)?;
+        if database.entity_get(transaction, &t_key)?.is_some() {
+            INVALIDATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            database.entity_delete(transaction, t_key)?;
+        }
+        return Ok(());
+    };
+    let (_, bytes) = crate::versioned_document::materialize_stored_document_bounded(
+        database,
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        &stored,
+        TRANSCRIPT_ARCHIVE_MANIFEST_NAMESPACE,
+        MAX_TRANSCRIPT_ARCHIVE_PAGE_BYTES,
+    )?;
+    if let Some(manifest) = decode_manifest(&bytes)? {
+        if manifest
+            .sealed_max_ordinal
+            .is_some_and(|max_ord| ordinal > max_ord)
+        {
+            return Ok(());
+        }
+    }
+    INVALIDATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    database.entity_delete(transaction, m_key)?;
+    let t_key = tail_key(transaction, conversation_id)?;
+    if database.entity_get(transaction, &t_key)?.is_some() {
+        database.entity_delete(transaction, t_key)?;
+    }
+    Ok(())
 }
 
 /// The archive's sealed coverage; reads combine these sealed pages with
@@ -483,6 +550,7 @@ fn read_page(
 /// Archive-backed sealed-prefix read: every sealed message in order.
 /// Returns `None` when the archive is absent, fenced, or corrupt — the
 /// caller's exact lane read is always the fallback.
+#[cfg(test)]
 pub(crate) fn read_sealed(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -505,35 +573,14 @@ pub(crate) fn read_sealed(
     Ok(Some(messages))
 }
 
-/// One archive window: (messages, total, start, end).
-type ArchiveWindow = (Vec<Value>, usize, usize, usize);
-
-/// Archive-backed bounded window: same fencing as `read_full`, with
-/// `legacy_messages`'s exact `[start, end)` semantics on the maintained
-/// total (window 0 means full; `before` clips from the left).
-pub(crate) fn read_window(
+fn read_slice_from_manifest(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,
-    window: usize,
-    before: Option<i64>,
-    lane_message_count: u64,
-) -> io::Result<Option<ArchiveWindow>> {
-    let Some(archive) = load_archive(database, transaction, conversation_id, lane_message_count)?
-    else {
-        return Ok(None);
-    };
-    let total = archive.sealed_messages as usize;
-    let before = before
-        .filter(|value| *value >= 0)
-        .map(|value| (value as usize).min(total))
-        .unwrap_or(total);
-    let end = before.min(total);
-    let start = if window == 0 {
-        0
-    } else {
-        end.saturating_sub(window)
-    };
+    archive: &ArchiveManifest,
+    start: usize,
+    end: usize,
+) -> io::Result<Option<Vec<Value>>> {
     let mut messages = Vec::with_capacity(end - start);
     for page in &archive.pages {
         let page_end = (page.start + page.count) as usize;
@@ -555,6 +602,87 @@ pub(crate) fn read_window(
         return Ok(None);
     }
     STATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(messages))
+}
+
+/// Archive-backed slice over `[start, end.min(sealed_messages))`, returning
+/// `(messages, sealed_messages)` while reading only overlapping pages.
+/// Returns `None` when no archive applies or `start >= sealed_messages`.
+pub(crate) fn read_sealed_range(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    lane_message_count: u64,
+    start: usize,
+    end: usize,
+) -> io::Result<Option<(Vec<Value>, u64)>> {
+    let Some(archive) = load_archive(database, transaction, conversation_id, lane_message_count)?
+    else {
+        return Ok(None);
+    };
+    let sealed = archive.sealed_messages;
+    if start as u64 >= sealed {
+        return Ok(None);
+    }
+    let sealed_usize = usize::try_from(sealed)
+        .map_err(|_| invalid_data("transcript archive sealed count overflows usize"))?;
+    let slice_end = end.min(sealed_usize).max(start);
+    let Some(messages) = read_slice_from_manifest(
+        database,
+        transaction,
+        conversation_id,
+        &archive,
+        start,
+        slice_end,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((messages, sealed)))
+}
+
+/// One archive window: (messages, total, start, end).
+type ArchiveWindow = (Vec<Value>, usize, usize, usize);
+
+/// Archive-backed bounded window: same fencing as `read_sealed`, with
+/// `legacy_messages`'s exact `[start, end)` semantics over `lane_message_count`
+/// (window 0 means full; non-negative `before` clips from the left). Serves
+/// any window lying completely inside `[0, sealed_messages)` even when unsealed
+/// tail messages exist, reporting `total == lane_message_count`.
+pub(crate) fn read_window(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    window: usize,
+    before: Option<i64>,
+    lane_message_count: u64,
+) -> io::Result<Option<ArchiveWindow>> {
+    let Some(archive) = load_archive(database, transaction, conversation_id, lane_message_count)?
+    else {
+        return Ok(None);
+    };
+    let total = usize::try_from(lane_message_count)
+        .map_err(|_| invalid_data("turn lane count overflows usize"))?;
+    let sealed = usize::try_from(archive.sealed_messages)
+        .map_err(|_| invalid_data("transcript archive sealed count overflows usize"))?;
+    let end = before
+        .filter(|value| *value >= 0)
+        .map(|value| usize::try_from(value).unwrap_or(usize::MAX).min(total))
+        .unwrap_or(total);
+    let start = if window == 0 {
+        0
+    } else {
+        end.saturating_sub(window)
+    };
+    if end > sealed {
+        FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(None);
+    }
+    let Some(messages) =
+        read_slice_from_manifest(database, transaction, conversation_id, &archive, start, end)?
+    else {
+        return Ok(None);
+    };
     Ok(Some((messages, total, start, end)))
 }
 
@@ -681,6 +809,7 @@ fn run_archive_seal_worker(
     // The foreground-pressure sampler must not treat it as a user request.
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_MAINTENANCE);
     let mut cursor = Vec::new();
+    let mut ran_work = false;
     loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -713,7 +842,18 @@ fn run_archive_seal_worker(
                 }
             }
         }
-        if !did_work {
+        if did_work {
+            ran_work = true;
+        } else {
+            if ran_work || crate::has_pending_allocator_reclaim() {
+                // No lock is held and the round's replica/conversation buffers
+                // have already been dropped; re-check stop before parking.
+                ran_work = false;
+                crate::reclaim_thread_allocator_on_park();
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+            }
             std::thread::park_timeout(SEAL_POLL_INTERVAL * 4);
         }
         // Catch-up mode: a round that sealed anything starts the next pass
@@ -732,14 +872,13 @@ fn seal_one_conversation(
     conversation_id: &str,
 ) -> io::Result<bool> {
     let replica = {
-        let guard = crate::authority_admission::try_lock_authority_notifying(database).map_err(
-            |_| {
+        let guard =
+            crate::authority_admission::try_lock_authority_notifying(database).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "archive seal replica hold contended",
                 )
-            },
-        )?;
+            })?;
         let _hold = crate::authority_watch::AuthorityHoldTimer::probe("archive.capture");
         guard.build_preparation_replica()?
     };
@@ -748,14 +887,13 @@ fn seal_one_conversation(
         return Ok(false);
     };
     drop(replica);
-    let mut guard = crate::authority_admission::try_lock_authority_notifying(database).map_err(
-        |_| {
+    let mut guard =
+        crate::authority_admission::try_lock_authority_notifying(database).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "archive seal publish hold contended",
             )
-        },
-    )?;
+        })?;
     let _hold = crate::authority_watch::AuthorityHoldTimer::probe("archive.publish");
     guard.commit(prepared.transaction)?;
     if crate::request_profile::enabled() {
@@ -794,7 +932,7 @@ fn prepare_one_conversation(
     let execution_epoch =
         crate::conversation_header::execution_epoch(replica, &mut transaction, conversation_id)?;
     let end = (sealed + SEAL_ROUND_MESSAGES).min(lane_count);
-    let pending = crate::turn::materialize_lane_range(
+    let (pending, max_ordinal) = crate::turn::materialize_lane_range_with_max_ordinal(
         replica,
         &mut transaction,
         conversation_id,
@@ -811,16 +949,46 @@ fn prepare_one_conversation(
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(1)
         .max(1);
-    maybe_seal(
+    maybe_seal_with_max_ordinal(
         replica,
         &mut transaction,
         conversation_id,
         lane_count,
         pending,
+        max_ordinal,
         now_ms,
     )?;
     Ok(Some(PreparedArchivePage {
         transaction,
         messages,
     }))
+}
+
+#[cfg(test)]
+mod allocator_reclaim_tests {
+    use super::*;
+    use crate::allocator_reclaim_test_support as reclaim;
+
+    #[test]
+    fn reclaim_thread_archive_seal_advances_generation_on_park() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let database = Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(data_dir.path()).unwrap(),
+        ));
+        let before = reclaim::stats("tofu-db-archive-seal");
+        let target = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        let driver = ArchiveSealDriver::start(&database, 7, 11).unwrap();
+        let after = reclaim::wait_for_forced_reclaim(
+            "tofu-db-archive-seal",
+            before,
+            target,
+            Duration::from_secs(3),
+        );
+        driver.stop_and_join().unwrap();
+        assert!(
+            after.forced > before.forced && after.last_generation >= target,
+            "expected tofu-db-archive-seal to reclaim on park (before={before:?}, after={after:?}, target={target})"
+        );
+    }
 }

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { RoundOutline } from './round-outline';
 import type { ConversationTurnViewModel, ToolBlockViewModel } from '../presentation/conversation-view-model';
 import { selectConversationViewModel } from '../presentation/conversation-view-model';
@@ -142,6 +142,63 @@ const folded = (container: HTMLElement) => [...container.querySelectorAll<HTMLEl
   '[data-program-batch-folded="true"]')].map(node => node.dataset.blockId);
 const memberIds = [...ids.map(id => `program:${id}`), 'tool:child-1', 'tool:child-2'];
 
+it('updates live call search when a queued call becomes a program and keeps focus on surviving hits', () => {
+  const { container, surface, render } = mountTurn('running', [['call-1', running]], 8);
+  try {
+    const search = container.querySelector<HTMLInputElement>('.conversation-round-search')!;
+    search.value = 'call-';
+    search.dispatchEvent(new Event('input'));
+    const hit = (id: string) => container.querySelector<HTMLButtonElement>(
+      `.conversation-round-matches button[title="${id}"]`);
+    const retained = hit('program:call-1')!;
+    retained.focus();
+    expect(hit('tool:call-2')).not.toBeNull();
+    render('running', [['call-1', completed], ['call-2', running]], 7);
+    expect(hit('tool:call-2')).toBeNull();
+    expect(document.activeElement).toBe(retained);
+    hit('program:call-2')!.click();
+    expect(document.activeElement).toBe(blockNode(container, 'program:call-2'));
+    expect(heads(container)[0].getAttribute('aria-expanded')).toBe('true');
+  } finally { surface.dispose(); container.remove(); }
+});
+
+it('refreshes the current search page and returns focus to the query when a match disappears', () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const reveal = vi.fn();
+  const outline = new RoundOutline(host, translate, reveal);
+  const render = (lastPath: string) => {
+    const blocks = Array.from({ length: 21 }, (_, index): ToolBlockViewModel => ({
+      ...block('running'), blockId: `tool-${index}`, toolCallId: `call-${index}`,
+      round: { llmRound: 0, toolName: 'read_file', toolArgs: { path: index === 20 ? lastPath : 'src/a.ts' } },
+    }));
+    outline.update({ ...turnWith(blocks[0]), blocks }, blocks);
+  };
+  try {
+    render('src/b.ts');
+    host.append(...outline.beforeBlock('tool-0'));
+    const search = host.querySelector('input')!;
+    search.value = 'src/';
+    search.dispatchEvent(new Event('input'));
+    const results = host.querySelector('.conversation-round-matches')!;
+    const count = results.querySelector('[role="status"]')!;
+    expect(count.textContent).toBe(translate('roundOutline.matches', 21));
+    results.querySelector<HTMLButtonElement>('button:last-child')!.click();
+    const hit = results.querySelector('button')!;
+    expect(document.activeElement).toBe(hit);
+    render('src/c.ts');
+    expect(hit.textContent).toContain('src/c.ts');
+    expect(document.activeElement).toBe(hit);
+    render('lib/c.ts');
+    expect(count.textContent).toBe(translate('roundOutline.matches', 20));
+    expect(document.activeElement).toBe(search);
+    expect(search.value).toBe('src/');
+    expect(hit.isConnected).toBe(false);
+    hit.click();
+    expect(reveal).not.toHaveBeenCalled();
+  } finally { outline.dispose(); host.remove(); }
+});
+
 it('groups unified execute programs while live calls become replayed parents', () => {
   const { container, surface, render } = mountTurn('running', [['call-1', running]], 2, running, 'execute');
   try {
@@ -269,4 +326,104 @@ it('counts live programs as they run and keeps the reader choice through settlem
     expect(head.getAttribute('aria-expanded')).toBe('true');
     expect(folded(container)).toEqual([]);
   } finally { surface.dispose(); container.remove(); }
+});
+
+it('memoizes RoundOutline.completeBlock so unchanged historical tool rows run 0 querySelector calls across streaming frames', () => {
+  const host = document.createElement('div');
+  const outline = new RoundOutline(host, translate);
+  const count = 100;
+  const blocks: ToolBlockViewModel[] = Array.from({ length: count }, (_, i) => ({
+    kind: 'tool',
+    blockId: `tool-${i}`,
+    identitySource: 'contract',
+    source: {},
+    toolCallId: `call-${i}`,
+    name: 'read_file',
+    input: { path: `src/file_${i}.ts` },
+    result: { status: i === count - 1 ? 'running' : 'done', content: 'ok' },
+    round: { toolName: 'read_file', status: i === count - 1 ? 'running' : 'done' },
+  }));
+  const nodes = blocks.map((b) => {
+    const el = document.createElement('section');
+    el.dataset.blockId = b.blockId;
+    el.innerHTML = `<details><summary class="ptool-result-header"><span class="ptool-text">${b.name}</span></summary></details>`;
+    host.append(el);
+    return el;
+  });
+
+  // Initial commit populates summaries and caches each mounted tool row.
+  const turn1 = { role: 'assistant', blocks } as unknown as ConversationTurnViewModel;
+  outline.update(turn1, blocks);
+  blocks.forEach((b, i) => {
+    outline.patchBlock(nodes[i], b);
+    outline.completeBlock(nodes[i], b);
+  });
+
+  // Spy on querySelector across all 99 settled historical tool nodes.
+  const spies = nodes.slice(0, count - 1).map((n) => vi.spyOn(n, 'querySelector'));
+
+  // Simulate 5 streaming commits where only the last block changes while the 99 historical blocks stay identical.
+  for (let frame = 0; frame < 5; frame += 1) {
+    const nextBlocks = blocks.slice();
+    nextBlocks[count - 1] = {
+      ...blocks[count - 1],
+      result: { status: frame === 4 ? 'done' : 'running', content: `chunk-${frame}` },
+      round: { toolName: 'read_file', status: frame === 4 ? 'done' : 'running' },
+    };
+    const nextTurn = { role: 'assistant', blocks: nextBlocks } as unknown as ConversationTurnViewModel;
+    outline.update(nextTurn, nextBlocks);
+    nextBlocks.forEach((b, i) => {
+      outline.patchBlock(nodes[i], b);
+      outline.completeBlock(nodes[i], b);
+    });
+  }
+
+  const totalHistoricalQueries = spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+  expect(totalHistoricalQueries).toBe(0);
+
+  // Verify cache invalidates cleanly when a historical row transitions state (e.g. error arrives).
+  const updatedBlocks = blocks.slice();
+  updatedBlocks[0] = {
+    ...blocks[0],
+    result: { status: 'error', content: 'boom' },
+    round: { toolName: 'read_file', status: 'error' },
+  };
+  outline.update({ role: 'assistant', blocks: updatedBlocks } as unknown as ConversationTurnViewModel, updatedBlocks);
+  outline.patchBlock(nodes[0], updatedBlocks[0]);
+  outline.completeBlock(nodes[0], updatedBlocks[0]);
+  expect(spies[0].mock.calls.length).toBeGreaterThan(0);
+  expect(nodes[0].querySelector<HTMLElement>('.conversation-action-state')?.dataset.state).toBe('attention');
+});
+
+it('folds >=3 consecutive settled read-only calls inside one round seamlessly and reveals matches on search', () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const outline = new RoundOutline(host, translate);
+  const blocks: ToolBlockViewModel[] = [
+    { kind: 'tool', blockId: 'r1', identitySource: 'contract', source: { ...scope, llmRound: 0, name: 'read_file' }, toolCallId: 'r1', name: 'read_file', input: { path: 'src/a.ts' }, result: { status: 'done', content: 'ok' }, round: { ...scope, llmRound: 0, toolName: 'read_file', toolArgs: { path: 'src/a.ts' }, status: 'done', attentionKind: 'routine', results: [{ exitCode: 0 }] } },
+    { kind: 'tool', blockId: 'r2', identitySource: 'contract', source: { ...scope, llmRound: 0, name: 'read_file' }, toolCallId: 'r2', name: 'read_file', input: { path: 'src/b.ts' }, result: { status: 'done', content: 'ok' }, round: { ...scope, llmRound: 0, toolName: 'read_file', toolArgs: { path: 'src/b.ts' }, status: 'done', attentionKind: 'routine', results: [{ exitCode: 0 }] } },
+    { kind: 'tool', blockId: 'r3', identitySource: 'contract', source: { ...scope, llmRound: 0, name: 'grep_search' }, toolCallId: 'r3', name: 'grep_search', input: { query: 'needle' }, result: { status: 'done', content: 'ok' }, round: { ...scope, llmRound: 0, toolName: 'grep_search', toolArgs: { query: 'needle' }, status: 'done', attentionKind: 'routine', results: [{ exitCode: 0 }] } },
+  ];
+  const nodes = blocks.map((b) => {
+    const el = document.createElement('section');
+    el.dataset.blockId = b.blockId;
+    el.innerHTML = `<details><summary class="ptool-result-header"><span class="ptool-text">Read ${b.blockId}</span></summary></details>`;
+    return el;
+  });
+  try {
+    outline.update({ role: 'assistant', blocks } as unknown as ConversationTurnViewModel, blocks);
+    blocks.forEach((b, i) => {
+      outline.patchBlock(nodes[i], b);
+      outline.completeBlock(nodes[i], b);
+      host.append(...outline.beforeBlock(b.blockId), nodes[i]);
+    });
+    const head = host.querySelector<HTMLButtonElement>('.conversation-inspection-run')!;
+    expect(head).not.toBeNull();
+    expect(head.getAttribute('aria-expanded')).toBe('false');
+    expect(head.textContent).toContain('a.ts, b.ts, needle');
+    expect(nodes.every(n => n.dataset.inspectionRunFolded === 'true')).toBe(true);
+    head.click();
+    expect(head.getAttribute('aria-expanded')).toBe('true');
+    expect(nodes.every(n => n.dataset.inspectionRunFolded === undefined)).toBe(true);
+  } finally { outline.dispose(); host.remove(); }
 });

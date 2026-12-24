@@ -57,9 +57,11 @@ impl Frontier {
             return Err(bad());
         }
         let epoch = uuid::Uuid::from_slice(&body[40..56]).map_err(|_| bad())?;
-        let ordinal = u64::from_be_bytes(body[56..64].try_into().unwrap());
-        let count = u64::from_be_bytes(body[64..72].try_into().unwrap());
-        let id_len = usize::from(u16::from_be_bytes(body[72..74].try_into().unwrap()));
+        let ordinal = u64::from_be_bytes(body[56..64].try_into().map_err(|_| bad())?);
+        let count = u64::from_be_bytes(body[64..72].try_into().map_err(|_| bad())?);
+        let id_len = usize::from(u16::from_be_bytes(
+            body[72..74].try_into().map_err(|_| bad())?,
+        ));
         if count > ordinal || id_len == 0 || id_len > 512 || 76 + id_len > body.len() {
             return Err(bad());
         }
@@ -67,7 +69,9 @@ impl Frontier {
             .map_err(|_| bad())?
             .to_owned();
         let state_len = usize::from(u16::from_be_bytes(
-            body[74 + id_len..76 + id_len].try_into().unwrap(),
+            body[74 + id_len..76 + id_len]
+                .try_into()
+                .map_err(|_| bad())?,
         ));
         if body.len() != 76 + id_len + state_len {
             return Err(bad());

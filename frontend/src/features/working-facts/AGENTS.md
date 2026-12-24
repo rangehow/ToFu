@@ -6,5 +6,5 @@ drafts and bounded pages. `view.ts` projects generated API DTOs using the UI kit
 The backend contract is `docs/contracts/WORKING_FACTS.md`; the UI never changes
 task state or retries a write after an unknown outcome.
 
-Verify `panel.test.ts`, the working-facts generator check, and the real browser
-journey in `tests/visual/test_visual_working_facts.py`, then frontend gates.
+Verify `panel.test.ts` (`npm run test:unit`), `make contracts-check`, and
+`npm run check:frontend`.

@@ -1,6 +1,6 @@
 //! This host's identity key, binding the node ID to one machine.
 //!
-//! Port of `lib/desktop_agent/host_identity.py`, digest-identical so a Python
+//! Port of `packages/tofu-node/src`, digest-identical so a Python
 //! and a Rust node on one host (or one shared config file) agree on every slot.
 //!
 //! Problem: the node ID lives in the node config (`~/.tofu/desktop_agent.json`
@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 /// The raw facts a key is derived from. `simulate` replaces them for the
 /// fault-injection suite, which runs several "hosts" on one machine
-/// (tests/chaos/node_main.py does the same for the Python node).
+/// (packages/tofu-server/tests does the same for the Python node).
 #[derive(Clone, Debug)]
 pub struct HostFacts {
     pub machine: String,
@@ -95,10 +95,14 @@ fn machine_id() -> String {
 
 #[cfg(target_os = "macos")]
 fn machine_id() -> String {
-    let out = std::process::Command::new("ioreg")
-        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output();
-    let Ok(out) = out else { return String::new() };
+    let mut cmd = std::process::Command::new("ioreg");
+    cmd.args(["-rd1", "-c", "IOPlatformExpertDevice"]);
+    let Ok(out) = crate::util::run_short_probe(cmd) else {
+        return String::new();
+    };
+    if out.timed_out {
+        return String::new();
+    }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if line.contains("IOPlatformUUID") {
             let value = line.rsplit_once('=').map(|(_, v)| v).unwrap_or(line);
@@ -111,15 +115,19 @@ fn machine_id() -> String {
 #[cfg(windows)]
 fn machine_id() -> String {
     // HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid, the value winreg reads.
-    let out = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Cryptography",
-            "/v",
-            "MachineGuid",
-        ])
-        .output();
-    let Ok(out) = out else { return String::new() };
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args([
+        "query",
+        r"HKLM\SOFTWARE\Microsoft\Cryptography",
+        "/v",
+        "MachineGuid",
+    ]);
+    let Ok(out) = crate::util::run_short_probe(cmd) else {
+        return String::new();
+    };
+    if out.timed_out {
+        return String::new();
+    }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() >= 3 && fields[0] == "MachineGuid" {
@@ -310,7 +318,7 @@ mod tests {
 
     #[test]
     fn digests_match_the_python_node() {
-        // Values computed with lib/desktop_agent/host_identity.py helpers.
+        // Values computed with packages/tofu-node/src helpers.
         assert_eq!(digest(&["m", "h"]), &sha256_hex(b"m\0h")[..32]);
         assert_eq!(key_of(&host("mid", "h", "")), digest(&["mid", "h"]));
     }

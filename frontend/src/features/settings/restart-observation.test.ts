@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  parseRestartManagerProgress,
   projectRestartHealth,
   restartBindProgress,
+  restartDrainProgress,
+  restartManagerStageProgress,
   restartPhaseLabel,
   restartPhaseProgress,
+  restartPreparationProgress,
   restartWaitNotice,
 } from './restart-observation';
 
@@ -43,6 +47,10 @@ describe('restart health authority', () => {
   });
   it('keeps older health endpoints usable', () => {
     expect(projectRestartHealth({ok:true}, null)).toMatchObject({kind:'ready'});
+    expect(projectRestartHealth({ok:true}, 'old')).toEqual({kind:'unavailable'});
+    const native = {ok: true, bootId: 'old', boot: {ready: true, phase: 'ready'}};
+    expect(projectRestartHealth(native, null)).toEqual({kind: 'ready', info: native});
+    expect(projectRestartHealth(native, 'old')).toEqual({kind: 'old'});
   });
   it('reports an outage only after nothing has answered for the slow window', () => {
     expect(restartWaitNotice(60, 60, 180)).toBeNull();
@@ -95,6 +103,21 @@ describe('restart health authority', () => {
     expect(later).toBeLessThan(restartPhaseProgress(
       {status:'running',phaseTotal:9,currentPhase:{index:2,key:'storage_boundary'}}, {profile})!.pct);
   });
+  it('moves preparation and drain progress instead of parking at the floor', () => {
+    const prepareStart = restartPreparationProgress(0);
+    const prepareLater = restartPreparationProgress(30);
+    expect(prepareStart).toBe(3);
+    expect(prepareLater).toBeGreaterThan(prepareStart);
+    expect(prepareLater).toBeLessThan(12);
+    expect(restartPreparationProgress(1_000_000)).toBeLessThanOrEqual(12);
+
+    const drainStart = restartDrainProgress(profile, 0);
+    const drainLater = restartDrainProgress(profile, 35);
+    expect(drainStart).toBe(12);
+    expect(drainLater).toBeGreaterThan(20);
+    expect(drainLater).toBeLessThan(restartPhaseProgress(
+      {status:'running',phaseTotal:9,currentPhase:{index:2,key:'storage_boundary'}}, {profile})!.pct);
+  });
   it('never paints a phase key the catalog does not know', () => {
     const catalog: Record<string, string> = {'update.phase.storage_sidecar': '正在启动存储 sidecar…'};
     const translate = (key: string) => catalog[key] ?? key;
@@ -112,5 +135,35 @@ describe('restart health authority', () => {
     expect(restartPhaseLabel('new_phase', '', translate)).toBe('New phase');
     expect(restartPhaseLabel('', 'Execution service', translate)).toBe('Execution service');
     expect(restartPhaseLabel('bind', '', translate)).not.toContain('update.phase.');
+  });
+
+  it('parses and projects live manager restart stages monotonically', () => {
+    expect(parseRestartManagerProgress(null)).toBeNull();
+    expect(parseRestartManagerProgress({})).toBeNull();
+    expect(parseRestartManagerProgress({ restartProgress: {} })).toBeNull();
+    const parsed = parseRestartManagerProgress({
+      restartProgress: {
+        outcome: 'started',
+        stage: 'building_server',
+        stageIndex: 2,
+        stageTotal: 9,
+        stageLabel: 'Building server and execution engine',
+        detail: 'Compiling tofu-server',
+        updatedAt: 100,
+      },
+    });
+    expect(parsed?.stage).toBe('building_server');
+    const early = restartManagerStageProgress(parsed);
+    const later = restartManagerStageProgress({
+      outcome: 'started',
+      stage: 'starting_worker',
+      stageIndex: 9,
+      stageTotal: 9,
+      stageLabel: 'Starting replacement server process',
+    });
+    expect(early!.pct).toBeGreaterThanOrEqual(12);
+    expect(later!.pct).toBeGreaterThan(early!.pct);
+    expect(later!.pct).toBeLessThanOrEqual(72);
+    expect(restartManagerStageProgress(null)).toBeNull();
   });
 });

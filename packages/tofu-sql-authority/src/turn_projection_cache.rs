@@ -1,4 +1,4 @@
-//! `turn_projection_cache.py`: bounded reconstructible cache of live Turn
+//! `turn_projection_cache`: bounded reconstructible cache of live Turn
 //! projection write baselines beside one backend.
 //!
 //! The database revision remains the authority: a miss, stale revision,
@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+use crate::sync_util::lock_unpoisoned;
 
 pub type ProjectionCacheKey = (String, i64, String, String, String);
 pub const PROJECTION_CACHE_CHARGE_MULTIPLIER: i64 = 3;
@@ -44,6 +46,7 @@ pub fn projection_cache_key(
 /// `str(value or "")` for one cumulative text field.
 fn text_field(projection: &Value, field: &str) -> usize {
     match projection.get(field) {
+        Some(Value::String(text)) => text.len(),
         Some(value) if crate::json::truthy(value) => crate::json::python_str(value).len(),
         _ => 0,
     }
@@ -124,7 +127,7 @@ impl TurnProjectionCache {
     /// Return an exact-revision baseline or a safe cache miss.
     pub fn get(&self, key: &ProjectionCacheKey, revision: i64) -> Option<CachedTurnProjection> {
         let now = Instant::now();
-        let mut inner = self.inner.lock().expect("projection cache");
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.prune_expired(now, self.max_idle);
         let Some(entry) = inner.entries.get(key) else {
             inner.metrics.misses += 1;
@@ -139,7 +142,7 @@ impl TurnProjectionCache {
         let old_tick = entry.tick;
         inner.order.remove(&old_tick);
         let tick = inner.touch(key);
-        let entry = inner.entries.get_mut(key).expect("cached entry");
+        let entry = inner.entries.get_mut(key)?;
         entry.last_used_at = now;
         entry.tick = tick;
         let entry = entry.clone();
@@ -160,8 +163,9 @@ impl TurnProjectionCache {
         stable_segments: bool,
     ) -> bool {
         let charge = charge_bytes.max(1);
+        let text_bytes = if charge <= self.max_bytes { projection_text_bytes(&projection) } else { 0 };
         let now = Instant::now();
-        let mut inner = self.inner.lock().expect("projection cache");
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.prune_expired(now, self.max_idle);
         inner.remove(key);
         if charge > self.max_bytes {
@@ -169,7 +173,6 @@ impl TurnProjectionCache {
             return false;
         }
         let tick = inner.touch(key);
-        let text_bytes = projection_text_bytes(&projection);
         inner.entries.insert(
             key.clone(),
             CachedTurnProjection {
@@ -198,12 +201,12 @@ impl TurnProjectionCache {
 
     /// Forget one reconstructible baseline.
     pub fn discard(&self, key: &ProjectionCacheKey) -> bool {
-        self.inner.lock().expect("projection cache").remove(key)
+        lock_unpoisoned(&self.inner).remove(key)
     }
 
     /// Release all reconstructible state and return the entry count.
     pub fn clear(&self) -> usize {
-        let mut inner = self.inner.lock().expect("projection cache");
+        let mut inner = lock_unpoisoned(&self.inner);
         let count = inner.entries.len();
         inner.entries.clear();
         inner.order.clear();
@@ -213,7 +216,7 @@ impl TurnProjectionCache {
 
     /// Bounded, content-free cache observability.
     pub fn stats(&self) -> Value {
-        let mut inner = self.inner.lock().expect("projection cache");
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.prune_expired(Instant::now(), self.max_idle);
         let metrics = &inner.metrics;
         json!({
@@ -273,5 +276,43 @@ mod tests {
         assert_eq!(stats["charged_bytes"], 16);
         assert!(cache.discard(&key("a")));
         assert_eq!(cache.clear(), 1);
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_remember_4mib_turn() {
+        use std::time::Instant;
+
+        let content = "a".repeat(3 * 1024 * 1024);
+        let thinking = "b".repeat(1024 * 1024);
+        let projection = Arc::new(json!({
+            "role": "assistant",
+            "content": content,
+            "thinking": thinking,
+            "status": "running",
+        }));
+        let cache = TurnProjectionCache::new(64 * 1024 * 1024);
+        let k = key("turn-4mib");
+        let iters = 200usize;
+        let start = Instant::now();
+        for rev in 1..=(iters as i64) {
+            assert!(cache.remember(
+                &k,
+                rev,
+                Arc::clone(&projection),
+                4 * 1024 * 1024,
+                Some(4 * 1024 * 1024),
+                true,
+                true
+            ));
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let entry = cache.get(&k, iters as i64).unwrap();
+        assert_eq!(entry.text_bytes, (4 * 1024 * 1024) as i64);
+        eprintln!(
+            "[BENCH] tofu-sql-authority::TurnProjectionCache::remember (200 x 4MiB turns): {:.2} ms ({:.3} ms/call)",
+            elapsed_ms,
+            elapsed_ms / iters as f64
+        );
     }
 }

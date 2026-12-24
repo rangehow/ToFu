@@ -71,6 +71,7 @@ function _newCatalogShell(row) {
     createdAt,
     updatedAt: row.updatedAt || row.updated_at || row.cachedAt || createdAt,
   };
+  if (row.busy === true) shell._serverBusy = true;
   const revision = _catalogRevision(row);
   if (revision !== null) shell._serverRev = revision;
   if (typeof _applySettingsToConv === 'function') {
@@ -106,6 +107,9 @@ function _mergeCatalogRow(local, row) {
       _applySettingsToConv(local, row.settings || {});
     }
   }
+  // Catalog responses carry an authoritative boolean busy flag; local-only
+  // merges omit it and must not clear the server's live-job projection.
+  if (!revisionOlder && typeof row.busy === 'boolean') local._serverBusy = row.busy;
   /* A catalog response can arrive after a fresher Turn snapshot. Never let an
    * older revision rewind the count or re-arm hydration from stale metadata. */
   if (!revisionOlder) local._serverTurnCount = count;
@@ -132,9 +136,16 @@ function _mergeCatalogRow(local, row) {
  * in-flight set is per conversation so a wake for one page never swallows
  * another page's busy rows. */
 const _serverBusyWakesInFlight = new Set();
+const _deferredBusyWakeIds = new Set();
 function _wakeServerBusyConversations(rows) {
   const turnStore = runtimeScope.ConversationTurnStore;
   if (!turnStore?.wakeConversation) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+    for (const row of rows || []) {
+      if (row?.busy && row.id) _deferredBusyWakeIds.add(row.id);
+    }
+    return;
+  }
   const targets = [];
   for (const row of rows || []) {
     if (!row?.busy || !row.id || _serverBusyWakesInFlight.has(row.id)) continue;
@@ -159,6 +170,13 @@ function _wakeServerBusyConversations(rows) {
     for (const conv of targets) _serverBusyWakesInFlight.delete(conv.id);
   });
 }
+runtimeScope.flushDeferredBusyWakes = () => {
+  if (!_deferredBusyWakeIds.size) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+  const pending = [..._deferredBusyWakeIds].map((id) => ({ id, busy: true }));
+  _deferredBusyWakeIds.clear();
+  _wakeServerBusyConversations(pending);
+};
 
 /** Merge any folder/pagination/catalog rows through the same shell rules. */
 function mergeConversationCatalogRows(rows) {
@@ -220,7 +238,9 @@ async function hydrateConversationCatalogFromCache() {
 }
 
 function _applyAuthoritativeConversationCatalogRows(rows, totalCount) {
-  const serverRows = rows.filter((row) => typeof row?.id === 'string' && row.id.length > 0);
+  const serverRows = rows
+    .filter((row) => typeof row?.id === 'string' && row.id.length > 0)
+    .map((row) => ({ ...row, busy: row.busy === true }));
   const serverIds = new Set(serverRows.map((row) => row.id));
   mergeConversationCatalogRows(serverRows);
 

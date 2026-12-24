@@ -30,6 +30,46 @@
         "vision",
         "thinking"
       ]
+    },
+    {
+      "model_id": "doubao-seedance-2-5-260628",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Seedance 2.5"
+    },
+    {
+      "model_id": "doubao-seedance-2-5-flash-261115",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Seedance 2.5 Flash"
+    },
+    {
+      "model_id": "doubao-seedance-2-0-260128",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Seedance 2.0"
+    },
+    {
+      "model_id": "doubao-seedance-2-0-fast-260128",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Seedance 2.0 Fast"
+    },
+    {
+      "model_id": "doubao-seedance-2-0-mini-260615",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Seedance 2.0 Mini"
     }
   ],
   "catalog_source": {

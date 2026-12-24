@@ -14,7 +14,7 @@ import { escapeHtmlText } from '../../html-safety';
 import { guidanceReplyQuote } from '../../rich-response/guidance-values';
 import type { I18nArgs, I18nKey, Translator } from '../../i18n';
 import {
-  record, field, scalarText as safeText, type BoundedText,
+  record, field, scalarText as safeText, boundedEllipsisText, type BoundedText,
 } from './tool-payload-values';
 
 type GuidanceOption = Readonly<{
@@ -56,7 +56,7 @@ const SKIPPED_PREVIEW_UNITS = 60;
 const RESPONSE_PREVIEW_UNITS = 80;
 const RESPONSE_UNITS = 32_768;
 const REPLY_QUOTE_UNITS = 4_096;
-/** The ask_human `withdraw.reason` schema bound (lib/tools/human_guidance.py). */
+/** The ask_human `withdraw.reason` schema bound (packages/tofu-core-rs/src/tools_catalog). */
 const WITHDRAWN_REASON_UNITS = 2_000;
 
 export const TOOL_HUMAN_GUIDANCE_PRESENTATION_LIMITS = Object.freeze({
@@ -82,12 +82,7 @@ const EMPTY_OPTIONS: GuidanceOptionsProjection = Object.freeze({
 });
 
 function boundedText(value: unknown, limit: number): BoundedText {
-  const text = safeText(value);
-  const truncated = text.length > limit;
-  return Object.freeze({
-    value: truncated ? `${text.slice(0, limit)}…` : text,
-    truncated,
-  });
+  return boundedEllipsisText(value, limit, { freeze: true });
 }
 
 function arrayItem(value: readonly unknown[], index: number): unknown {

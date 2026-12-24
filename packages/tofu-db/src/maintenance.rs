@@ -261,23 +261,28 @@ const OVERLAY_BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// than one ~1-3 ms chunk behind the drain.
 const OVERLAY_BACKGROUND_MAX_CHUNKS_PER_WAKE: u32 = 4;
 
-/// Bounded background overlay drain: while the overlay sits above its soft
-/// thresholds (or the WAL window under pressure still owes its one pass),
-/// commit single bounded chunks, releasing the authority mutex between
-/// chunks. Returns the chunks committed (0 when nothing asks for a drain).
-/// With the driver alive the commit path merges nothing, so a burst this
-/// drain cannot keep up with leaves a larger overlay (memory and replay, not
-/// a stalled commit) until it catches up. Drain captures keep the same
-/// prefix/version rules as foreground merges; physical page preparation runs
-/// outside the authority mutex.
+#[cfg(test)]
 fn drain_overlay_in_background(
     database: &Arc<Mutex<AuthorityDatabase>>,
     trigger: &crate::entity_overlay::EntityOverlaySoftTrigger,
 ) -> u64 {
+    drain_overlay_in_background_with_retry(database, trigger).0
+}
+
+/// Bounded background overlay drain: while the overlay sits above its soft
+/// thresholds (or the WAL window under pressure still owes its one pass),
+/// commit single bounded chunks, releasing the authority mutex between
+/// chunks. Returns `(chunks_committed, retry_needed)` where `retry_needed`
+/// is `true` only when work remains owed (contended lane or chunk-budget cap).
+fn drain_overlay_in_background_with_retry(
+    database: &Arc<Mutex<AuthorityDatabase>>,
+    trigger: &crate::entity_overlay::EntityOverlaySoftTrigger,
+) -> (u64, bool) {
     if !trigger.needs_drain() {
-        return 0;
+        return (0, false);
     }
     let mut chunks = 0_u64;
+    let mut retry_needed = false;
     while chunks < u64::from(OVERLAY_BACKGROUND_MAX_CHUNKS_PER_WAKE)
         && !trigger.below_soft_thresholds()
     {
@@ -285,13 +290,14 @@ fn drain_overlay_in_background(
         match outcome {
             Ok(true) => chunks += 1,
             Ok(false) => break,
-            // Rotation backpressure owns the WAL lane briefly; the next
-            // poll retries. Anything else is a real merge failure.
+            // Rotation backpressure owns the WAL lane briefly; retry after the
+            // bounded poll slice. Anything else is a real merge failure.
             Err(error)
                 if error.kind() == io::ErrorKind::ResourceBusy
                     || error.kind() == io::ErrorKind::WouldBlock =>
             {
-                break
+                retry_needed = true;
+                break;
             }
             Err(error) => {
                 crate::engine_log::warn(
@@ -302,21 +308,68 @@ fn drain_overlay_in_background(
             }
         }
     }
-    chunks
+    if !retry_needed && !trigger.below_soft_thresholds() {
+        retry_needed = true;
+    }
+    (chunks, retry_needed)
 }
 
 /// Capture and publication are short authority holds. The potentially cold
-/// page traversal/encoding runs between them with only an immutable pin.
+/// page traversal/encoding and multi-page `TDBSEG01` segment publication
+/// (DB-5 Route 3) run between them without holding the authority mutex so the
+/// final root commit writes an identifier-only WAL record instead of carrying
+/// megabytes of COW pages into the active WAL.
 fn merge_overlay_outside_authority(database: &Arc<Mutex<AuthorityDatabase>>) -> io::Result<bool> {
-    let prepared = {
+    let (prepared, may_publish_segments) = {
         let guard = crate::authority_admission::lock_authority_notifying(database)?;
         let _hold = crate::authority_watch::AuthorityHoldTimer::start("overlay.capture");
-        guard.prepare_entity_overlay_merge()?
+        let may_publish = guard.can_adopt_external_segments();
+        (guard.prepare_entity_overlay_merge()?, may_publish)
     };
     let Some(prepared) = prepared else {
         return Ok(false);
     };
-    let encoded = prepared.encode()?;
+    let prepared = if may_publish_segments {
+        prepared.with_segment_publication()
+    } else {
+        prepared
+    };
+    let mut encoded = prepared.encode()?;
+    if encoded.payload_count() > 1
+        && encoded.carried_bytes() > crate::transaction::MAX_CARRIED_PAYLOAD_BYTES
+    {
+        let blocks = encoded.blocks_shared();
+        let (instance_id, root) = encoded.capture_root();
+        if let Ok(Some(batch)) = blocks.pack_payloads_into_segments(encoded.segment_pack_payloads())
+        {
+            let prepared_adoption = {
+                let mut guard = crate::authority_admission::lock_authority_notifying(database)?;
+                if !guard.entity_root_matches(instance_id, root) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "prepared overlay root changed before publication",
+                    ));
+                }
+                guard.try_prepare_external_segment_adoption(batch)?
+            };
+            if let Ok(prepared_adoption) = prepared_adoption {
+                let outcome =
+                    crate::engine::publish_prepared_external_segment_adoption(&prepared_adoption);
+                let mut guard = crate::authority_admission::lock_authority_notifying(database)?;
+                let _hold = crate::authority_watch::AuthorityHoldTimer::start("overlay.publish");
+                guard.finish_external_segment_adoption(prepared_adoption, outcome)?;
+                encoded.mark_prepublished_in_segments();
+                return guard.finish_entity_overlay_merge(encoded);
+            }
+        }
+        // Physical publication lane was busy or catalog full while the slice
+        // exceeded `MAX_CARRIED_PAYLOAD_BYTES`: return WouldBlock so the caller
+        // retries cleanly without forcing an inline loose spill under authority.
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "physical publication lane busy for oversized overlay merge",
+        ));
+    }
     let mut guard = crate::authority_admission::lock_authority_notifying(database)?;
     let _hold = crate::authority_watch::AuthorityHoldTimer::start("overlay.publish");
     guard.finish_entity_overlay_merge(encoded)
@@ -380,6 +433,10 @@ struct SchedulerState {
     /// One bit per admitted scope whose committed search invalidation has not
     /// started a round yet.
     search_wakes: u64,
+    /// Monotonic event counter for `run_overlay_drain`: incremented on overlay
+    /// soft-threshold/WAL-pressure triggers, catalog updates, history backlog,
+    /// or stop so the drain thread sleeps event-driven with zero idle wakeups.
+    drain_epoch: u64,
 }
 
 const _: () = assert!(MAX_MAINTENANCE_SCOPES <= u64::BITS as usize);
@@ -415,6 +472,7 @@ struct Shared {
     config: MaintenanceSchedulerConfig,
     state: Mutex<SchedulerState>,
     wake: Condvar,
+    drain_wake: Condvar,
     /// Lock-free overlay probe + soft thresholds, resolved best-effort at
     /// startup and lazily by the drain driver when the authority mutex was
     /// contended — setup never blocks on that mutex (a foreground holder
@@ -515,8 +573,10 @@ impl MaintenanceScheduler {
                 },
                 round_completed_at: started,
                 search_wakes: 0,
+                drain_epoch: 0,
             }),
             wake: Condvar::new(),
+            drain_wake: Condvar::new(),
             overlay_trigger: std::sync::OnceLock::new(),
             // A restart must not wait for the first scope round, whose search
             // pass can take minutes, before it retires anything.
@@ -557,18 +617,34 @@ impl MaintenanceScheduler {
             .name("tofu-db-overlay-drain".to_owned())
             .stack_size(config.worker_stack_bytes)
             .spawn(move || {
-                run_overlay_drain(
-                    &drain_database,
-                    drain_search_projection.as_ref(),
-                    &drain_shared,
-                )
+                // A panicked worker must surface through the observer
+                // (health flips ready) instead of dying silently while
+                // every other component stays green.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_overlay_drain(
+                        &drain_database,
+                        drain_search_projection.as_ref(),
+                        &drain_shared,
+                    )
+                }))
+                .is_err()
+                {
+                    note_worker_panic(&drain_shared, "overlay drain");
+                }
             })?;
         let worker_shared = Arc::clone(&shared);
         let worker = match thread::Builder::new()
             .name("tofu-db-maintenance".to_owned())
             .stack_size(config.worker_stack_bytes)
-            .spawn(move || run_worker(&database, search_projection.as_ref(), &worker_shared))
-        {
+            .spawn(move || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_worker(&database, search_projection.as_ref(), &worker_shared)
+                }))
+                .is_err()
+                {
+                    note_worker_panic(&worker_shared, "scope");
+                }
+            }) {
             Ok(worker) => worker,
             Err(error) => {
                 request_stop(&shared);
@@ -628,6 +704,21 @@ impl Drop for MaintenanceScheduler {
 
 /// Asks both threads to stop and wakes them; false when the state lock was
 /// poisoned (the stop flag and the wake are still delivered).
+/// Records a worker panic as the scheduler's terminal error so
+/// `require_healthy` (and therefore `system.health`) reports the dead
+/// lane instead of an idle one.
+fn note_worker_panic(shared: &Shared, role: &str) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.terminal_error.is_none() {
+        state.terminal_error = Some(ErrorSnapshot::capture(&io::Error::other(format!(
+            "maintenance {role} worker panicked"
+        ))));
+    }
+}
+
 fn request_stop(shared: &Shared) -> bool {
     shared
         .stop
@@ -635,10 +726,27 @@ fn request_stop(shared: &Shared) -> bool {
     let stopping = shared
         .state
         .lock()
-        .map(|mut state| state.stopping = true)
+        .map(|mut state| {
+            state.stopping = true;
+            state.drain_epoch = state.drain_epoch.wrapping_add(1);
+        })
         .is_ok();
     shared.wake.notify_all();
+    shared.drain_wake.notify_all();
     stopping
+}
+
+fn wake_overlay_drain(shared: &Shared) {
+    if let Ok(mut state) = shared.state.lock() {
+        state.drain_epoch = state.drain_epoch.wrapping_add(1);
+    }
+    shared.drain_wake.notify_all();
+}
+
+fn wake_overlay_drain_weak(shared: &std::sync::Weak<Shared>) {
+    if let Some(shared) = shared.upgrade() {
+        wake_overlay_drain(&shared);
+    }
 }
 
 /// Commit-side doorbell; runs under the committing caller's authority hold,
@@ -710,19 +818,32 @@ struct CatalogLocationStores {
 
 impl Drop for CatalogLocationStores {
     fn drop(&mut self) {
+        if let Some(blocks) = self.authority.upgrade() {
+            blocks.set_catalog_location_wake(None);
+        }
+        if let Some(blocks) = self.search.upgrade() {
+            blocks.set_catalog_location_wake(None);
+        }
         self.join_derivation();
     }
 }
 
 impl CatalogLocationStores {
+    /// Returns `true` when a catalog derivation failed to spawn and needs a retry.
     fn advance(
         &mut self,
         database: &Mutex<AuthorityDatabase>,
         search_projection: Option<&Arc<Mutex<TurnSearchProjection>>>,
-    ) {
+        shared: &Arc<Shared>,
+    ) -> bool {
         if self.authority.strong_count() == 0 {
             if let Ok(guard) = database.try_lock() {
-                self.authority = Arc::downgrade(&guard.block_store_shared());
+                let blocks = guard.block_store_shared();
+                let weak = Arc::downgrade(shared);
+                blocks.set_catalog_location_wake(Some(Arc::new(move || {
+                    wake_overlay_drain_weak(&weak);
+                })));
+                self.authority = Arc::downgrade(&blocks);
             }
         }
         if let Some(projection) = search_projection {
@@ -732,6 +853,10 @@ impl CatalogLocationStores {
                     .ok()
                     .and_then(|guard| guard.block_store_shared())
                 {
+                    let weak = Arc::downgrade(shared);
+                    blocks.set_catalog_location_wake(Some(Arc::new(move || {
+                        wake_overlay_drain_weak(&weak);
+                    })));
                     self.search = Arc::downgrade(&blocks);
                 }
             }
@@ -741,19 +866,22 @@ impl CatalogLocationStores {
             .as_ref()
             .is_some_and(|derivation| !derivation.is_finished())
         {
-            return;
+            return false;
         }
         self.join_derivation();
         let due: Vec<_> = [self.authority.upgrade(), self.search.upgrade()]
             .into_iter()
             .flatten()
-            .filter(|blocks| blocks.catalog_location_derivation_due())
+            .filter(|blocks| {
+                !blocks.online_gc_epoch_active() && blocks.catalog_location_derivation_due()
+            })
             .collect();
         if due.is_empty() {
-            return;
+            return false;
         }
         // Reads keep the exact catalog path until a derivation succeeds; a
-        // refused spawn or a failed derivation is retried on a later poll.
+        // refused spawn or a failed derivation is retried on a later wake.
+        let finish_wake = Arc::downgrade(shared);
         self.derivation = std::thread::Builder::new()
             .name("tofu-db-locations".to_owned())
             .spawn(move || {
@@ -763,8 +891,10 @@ impl CatalogLocationStores {
                 for blocks in due {
                     let _ = blocks.advance_catalog_locations();
                 }
+                wake_overlay_drain_weak(&finish_wake);
             })
             .ok();
+        self.derivation.is_none()
     }
 
     /// Joins a finished or running derivation; its panic resumes on this
@@ -786,8 +916,16 @@ impl CatalogLocationStores {
 struct DrainDriverLiveness<'a>(Option<&'a crate::entity_overlay::EntityOverlaySoftTrigger>);
 
 impl<'a> DrainDriverLiveness<'a> {
-    fn hold(&mut self, trigger: &'a crate::entity_overlay::EntityOverlaySoftTrigger) {
+    fn hold(
+        &mut self,
+        trigger: &'a crate::entity_overlay::EntityOverlaySoftTrigger,
+        shared: &Arc<Shared>,
+    ) {
         if self.0.is_none() {
+            let weak = Arc::downgrade(shared);
+            trigger.signal().set_wake_hook(Some(Arc::new(move || {
+                wake_overlay_drain_weak(&weak);
+            })));
             trigger.signal().set_driver_alive(true);
             self.0 = Some(trigger);
         }
@@ -797,56 +935,42 @@ impl<'a> DrainDriverLiveness<'a> {
 impl Drop for DrainDriverLiveness<'_> {
     fn drop(&mut self) {
         if let Some(trigger) = self.0 {
+            trigger.signal().set_wake_hook(None);
             trigger.signal().set_driver_alive(false);
         }
     }
 }
 
-/// The `tofu-db-overlay-drain` driver: the fast poll cadence of the
-/// background overlay drain, the catalog location derivations and the
-/// history retirement slices. It runs beside the scope worker because a
-/// scope round (search rebuild, backfill) takes minutes on a loaded volume:
-/// on one shared thread the drain went unpolled for whole rounds and the
-/// commit-path backstop merged cold pages inside foreground authority holds
-/// instead (2026-11-11: 30 drain wakes in 47 minutes, while 1,606 merges
-/// landed in commits in ten of them).
+/// The `tofu-db-overlay-drain` driver: event-driven background overlay drain,
+/// catalog location derivations, and history retirement slices. It sleeps
+/// purely event-driven when completely idle (zero polling wakeups) and uses a
+/// timed wait only when an active retry or history duty-cycle deadline is pending.
 fn run_overlay_drain(
     database: &Arc<Mutex<AuthorityDatabase>>,
     search_projection: Option<&Arc<Mutex<TurnSearchProjection>>>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) {
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_MAINTENANCE);
-    let mut next_overlay_poll = Instant::now();
     let mut catalog_location_stores = CatalogLocationStores::default();
     let mut next_history_slice = Instant::now();
     let mut liveness = DrainDriverLiveness(None);
+    let mut ran_work = false;
     loop {
-        {
-            let mut state = match shared.state.lock() {
-                Ok(state) => state,
-                Err(_) => return,
-            };
-            loop {
+        let observed_epoch = match shared.state.lock() {
+            Ok(state) => {
                 if state.stopping {
                     return;
                 }
-                let remaining = next_overlay_poll.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                state = match shared.wake.wait_timeout(state, remaining) {
-                    Ok((state, _)) => state,
-                    Err(_) => return,
-                };
+                state.drain_epoch
             }
-        }
-        next_overlay_poll = Instant::now() + OVERLAY_BACKGROUND_POLL_INTERVAL;
+            Err(_) => return,
+        };
+        let mut retry_deadline: Option<Instant> = None;
         let trigger = match shared.overlay_trigger.get() {
             Some(trigger) => Some(trigger),
             None => {
-                // Lazy resolution after a contended startup: one
-                // non-blocking attempt per poll, never queued behind
-                // foreground commits.
+                // Lazy resolution after a contended startup: one non-blocking
+                // attempt, retrying on the poll interval until resolved.
                 match database.try_lock() {
                     Ok(guard) => {
                         let built = guard.entity_overlay_soft_trigger();
@@ -854,13 +978,19 @@ fn run_overlay_drain(
                         let _ = shared.overlay_trigger.set(built);
                         shared.overlay_trigger.get()
                     }
-                    Err(_) => None,
+                    Err(_) => {
+                        retry_deadline = Some(Instant::now() + OVERLAY_BACKGROUND_POLL_INTERVAL);
+                        None
+                    }
                 }
             }
         };
         if let Some(trigger) = trigger {
-            liveness.hold(trigger);
-            let chunks = drain_overlay_in_background(database, trigger);
+            liveness.hold(trigger, shared);
+            let (chunks, overlay_retry) = drain_overlay_in_background_with_retry(database, trigger);
+            if chunks > 0 || overlay_retry {
+                ran_work = true;
+            }
             update_metrics(
                 shared,
                 |metrics| {
@@ -871,68 +1001,146 @@ fn run_overlay_drain(
                 },
                 Backoff::Keep,
             );
+            if overlay_retry {
+                let due = Instant::now() + OVERLAY_BACKGROUND_POLL_INTERVAL;
+                retry_deadline = Some(retry_deadline.map_or(due, |d| d.min(due)));
+            }
         }
-        catalog_location_stores.advance(database, search_projection);
-        // History retires on this fast cadence too, not only in scope
-        // rounds, whose search and backfill work takes minutes on a
-        // loaded volume while the WAL keeps adding segments. A slice
-        // waits for the authority like the background drain, and the
-        // next one starts no sooner than this one took (50% duty).
-        if Instant::now() >= next_history_slice
-            && shared
-                .history_backlog
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        if catalog_location_stores.advance(database, search_projection, shared) {
+            let due = Instant::now() + OVERLAY_BACKGROUND_POLL_INTERVAL;
+            retry_deadline = Some(retry_deadline.map_or(due, |d| d.min(due)));
+        }
+        // History retires on this dedicated driver too, not only in scope
+        // rounds, whose search and backfill work takes minutes on a loaded
+        // volume while the WAL keeps adding segments. A slice waits for the
+        // authority like the background drain, and the next one starts no
+        // sooner than this one took (50% duty).
+        if shared
+            .history_backlog
+            .load(std::sync::atomic::Ordering::Acquire)
         {
-            let started = Instant::now();
-            let outcome = match crate::authority_admission::lock_authority_notifying(database) {
-                Ok(guard) => retire_history_slice(
-                    database,
-                    guard,
-                    crate::authority_watch::AuthorityHoldTimer::probe("maintenance.round"),
-                    shared.config.history_retained_segments,
-                )
-                .ok(),
-                Err(_) => Some(RoundOutcome::Terminal(io::Error::other(
-                    "maintenance authority mutex is poisoned",
-                ))),
-            };
-            let backlog = match &outcome {
-                Some(RoundOutcome::HistoryCompacted {
-                    retained_segments, ..
-                }) => *retained_segments as usize > shared.config.history_retained_segments,
-                // Another publication owned the lane; retry after the pause.
-                Some(RoundOutcome::Conflict) => true,
-                _ => false,
-            };
-            if backlog {
-                shared
+            let now = Instant::now();
+            if now >= next_history_slice
+                && shared
                     .history_backlog
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            match outcome {
-                Some(RoundOutcome::HistoryCompacted {
-                    retired_segments,
-                    retained_segments,
-                }) => record_history_compaction(
-                    shared,
-                    retired_segments,
-                    retained_segments,
-                    Backoff::Keep,
-                ),
-                Some(RoundOutcome::Conflict) => update_metrics(
-                    shared,
-                    |metrics| {
-                        metrics.conflict_deferrals = metrics.conflict_deferrals.saturating_add(1);
-                    },
-                    Backoff::Keep,
-                ),
-                Some(RoundOutcome::Terminal(error)) => {
-                    record_terminal_round(shared, error);
-                    return;
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                let started = Instant::now();
+                let outcome = match crate::authority_admission::lock_authority_notifying(database) {
+                    Ok(guard) => retire_history_slice(
+                        database,
+                        guard,
+                        crate::authority_watch::AuthorityHoldTimer::probe("maintenance.round"),
+                        shared.config.history_retained_segments,
+                    )
+                    .ok(),
+                    Err(_) => Some(RoundOutcome::Terminal(io::Error::other(
+                        "maintenance authority mutex is poisoned",
+                    ))),
+                };
+                let backlog = match &outcome {
+                    Some(RoundOutcome::HistoryCompacted {
+                        retained_segments, ..
+                    }) => *retained_segments as usize > shared.config.history_retained_segments,
+                    // Another publication owned the lane; retry after the pause.
+                    Some(RoundOutcome::Conflict) => true,
+                    _ => false,
+                };
+                if backlog {
+                    shared
+                        .history_backlog
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
-                _ => {}
+                match outcome {
+                    Some(RoundOutcome::HistoryCompacted {
+                        retired_segments,
+                        retained_segments,
+                    }) => {
+                        ran_work = true;
+                        record_history_compaction(
+                            shared,
+                            retired_segments,
+                            retained_segments,
+                            Backoff::Keep,
+                        );
+                    }
+                    Some(RoundOutcome::Conflict) => {
+                        ran_work = true;
+                        update_metrics(
+                            shared,
+                            |metrics| {
+                                metrics.conflict_deferrals =
+                                    metrics.conflict_deferrals.saturating_add(1);
+                            },
+                            Backoff::Keep,
+                        );
+                    }
+                    Some(RoundOutcome::Terminal(error)) => {
+                        record_terminal_round(shared, error);
+                        return;
+                    }
+                    _ => {}
+                }
+                next_history_slice = Instant::now() + started.elapsed();
+                if backlog {
+                    let due = next_history_slice.max(Instant::now() + Duration::from_millis(1));
+                    retry_deadline = Some(retry_deadline.map_or(due, |d| d.min(due)));
+                }
+            } else if shared
+                .history_backlog
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                retry_deadline =
+                    Some(retry_deadline.map_or(next_history_slice, |d| d.min(next_history_slice)));
             }
-            next_history_slice = Instant::now() + started.elapsed();
+        }
+        let mut state = match shared.state.lock() {
+            Ok(state) => state,
+            Err(_) => return,
+        };
+        loop {
+            if state.stopping {
+                return;
+            }
+            if state.drain_epoch != observed_epoch {
+                break;
+            }
+            let wait_for = match retry_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    Some(remaining)
+                }
+                None => None,
+            };
+            if ran_work || crate::has_pending_allocator_reclaim() {
+                // Release the scheduler lock before running thread-local
+                // `mi_collect`, then re-check stopping, drain epoch, and any
+                // retry deadline so no concurrent wakeup is ever missed.
+                drop(state);
+                ran_work = false;
+                crate::reclaim_thread_allocator_on_park();
+                state = match shared.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+                continue;
+            }
+            state = match wait_for {
+                Some(remaining) => match shared.drain_wake.wait_timeout(state, remaining) {
+                    Ok((state, _)) => state,
+                    Err(_) => return,
+                },
+                None => {
+                    // Completely idle: sleep event-driven with zero timed wakeups.
+                    match shared.drain_wake.wait(state) {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    }
+                }
+            };
         }
     }
 }
@@ -950,6 +1158,7 @@ fn run_worker(
     let mut search_retries = vec![SearchRetryState::default(); shared.scopes.len()];
     // A round deferred by a busy foreground waits for the authority next time.
     let mut wait_for_authority = false;
+    let mut ran_work = false;
     loop {
         let (scope_index, scope) = {
             let mut state = match shared.state.lock() {
@@ -966,6 +1175,19 @@ fn run_worker(
                     let index = state.take_round_scope(shared.scopes.len());
                     state.metrics.rounds = state.metrics.rounds.saturating_add(1);
                     break (index, shared.scopes[index]);
+                }
+                if ran_work || crate::has_pending_allocator_reclaim() {
+                    // Release the scheduler lock before running thread-local
+                    // `mi_collect`, then re-check stopping and the round
+                    // deadline so no concurrent wakeup is ever missed.
+                    drop(state);
+                    ran_work = false;
+                    crate::reclaim_thread_allocator_on_park();
+                    state = match shared.state.lock() {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    };
+                    continue;
                 }
                 state = match shared
                     .wake
@@ -1052,6 +1274,7 @@ fn run_worker(
                     }
                     Err(_) if shared.stop.load(std::sync::atomic::Ordering::Acquire) => return,
                     Err(error) => {
+                        ran_work = true;
                         let delay = search_retries[scope_index]
                             .failed(Instant::now(), shared.config.idle_interval);
                         let failures = search_retries[scope_index].consecutive_failures;
@@ -1121,9 +1344,18 @@ fn run_worker(
             wait_for_authority,
         );
         wait_for_authority = matches!(outcome, RoundOutcome::ForegroundBusy);
-        shared
-            .history_backlog
-            .store(true, std::sync::atomic::Ordering::Release);
+        if search_did_work
+            || recovery_did_work
+            || !matches!(outcome, RoundOutcome::NoWork | RoundOutcome::ForegroundBusy)
+        {
+            ran_work = true;
+        }
+        if !matches!(outcome, RoundOutcome::NoWork) {
+            shared
+                .history_backlog
+                .store(true, std::sync::atomic::Ordering::Release);
+            wake_overlay_drain(shared);
+        }
         match outcome {
             RoundOutcome::ForegroundBusy => update_metrics(
                 shared,
@@ -2705,6 +2937,7 @@ mod tests {
             round_deadline: completed + ceiling,
             round_completed_at: completed,
             search_wakes: 0,
+            drain_epoch: 0,
         };
         assert_eq!(state.round_due(base), completed + ceiling);
         state.search_wakes = 1 << 2;
@@ -3157,14 +3390,30 @@ mod tests {
     }
 
     fn put_overlay_record(database: &mut AuthorityDatabase, index: u32) {
+        put_overlay_records(database, [index]);
+    }
+
+    fn put_overlay_records(
+        database: &mut AuthorityDatabase,
+        indices: impl IntoIterator<Item = u32>,
+    ) {
         let mut transaction = database.begin(7, 11).unwrap();
-        database
-            .entity_put(
-                &mut transaction,
-                EntityKey::new(7, 11, "records", &index.to_be_bytes()).unwrap(),
-                index.to_be_bytes().to_vec(),
-            )
-            .unwrap();
+        let mut room = database.entity_overlay_delta_room(&transaction);
+        for index in indices {
+            let bytes = index.to_be_bytes();
+            let key = EntityKey::new(7, 11, "records", &bytes).unwrap();
+            let write_bytes =
+                crate::entity::overlay_write_bytes(key.encoded().len(), Some(bytes.len()));
+            if write_bytes > room {
+                database.commit(transaction).unwrap();
+                transaction = database.begin(7, 11).unwrap();
+                room = database.entity_overlay_delta_room(&transaction);
+            }
+            database
+                .entity_put(&mut transaction, key, bytes.to_vec())
+                .unwrap();
+            room -= write_bytes;
+        }
         database.commit(transaction).unwrap();
     }
 
@@ -3406,10 +3655,9 @@ mod tests {
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         database.set_write_overlay_for_test(true);
         // The largest backlog the commit path can hold without firing its
-        // own drain: one entry below the 12,000 scan trigger.
-        for index in 0..11_999_u32 {
-            put_overlay_record(&mut database, index);
-        }
+        // own drain: one entry below the 12,000 scan trigger. The backlog is
+        // the test input, so envelope-sized transactions establish it.
+        put_overlay_records(&mut database, 0..11_999);
         let database = Arc::new(Mutex::new(database));
         assert_eq!(overlay_entries(&database), 11_999);
         let trigger = database.lock().unwrap().entity_overlay_soft_trigger();
@@ -3483,15 +3731,18 @@ mod tests {
         let index = projection.lock().unwrap();
         create_searchable_conversation(&database, "drainneedle");
         let blocked = wait_for(&observer, |metrics| metrics.rounds > idle.rounds);
-        {
+        let trigger = {
             // Above the soft drain threshold, below every commit-path trigger.
             let mut guard = database.lock().unwrap();
             for record in 0..5_000_u32 {
                 put_overlay_record(&mut guard, record);
             }
-        }
-        let trigger = database.lock().unwrap().entity_overlay_soft_trigger();
-        assert!(trigger.needs_drain());
+            // Once this guard drops, a successful background slice can
+            // already have brought the overlay below the threshold.
+            let trigger = guard.entity_overlay_soft_trigger();
+            assert!(trigger.needs_drain());
+            trigger
+        };
         // The starvation invariant is that the drain keeps publishing slices
         // while the scope round is still blocked. How many slices a mount's
         // measured publication latency lets it publish is drain throughput,
@@ -3505,18 +3756,15 @@ mod tests {
             "the scope round was still in progress"
         );
         drop(index);
+        scheduler.stop_and_join().unwrap();
+        // The test now owns the remaining drain exclusively.
+        let mut guard = database.lock().unwrap();
         while trigger.needs_drain() {
             assert!(
-                database
-                    .lock()
-                    .unwrap()
-                    .merge_entity_overlay_for_test()
-                    .unwrap(),
+                guard.merge_entity_overlay_for_test().unwrap(),
                 "the overlay drain made no progress"
             );
         }
-        scheduler.stop_and_join().unwrap();
-        let guard = database.lock().unwrap();
         for record in [0_u32, 4_999] {
             assert_eq!(
                 get_overlay_record(&guard, record),
@@ -3563,7 +3811,26 @@ mod tests {
             );
         }
         assert!(trigger.signal().wal_pressure_reported());
-        let drained = wait_for(&observer, |_| !trigger.needs_drain());
+        // A mounted store can take multiple watchdog intervals to drain while
+        // still publishing real chunks. Watch for a stall between publications.
+        let watchdog = Duration::from_secs(30);
+        let mut deadline = Instant::now() + watchdog;
+        let mut chunks = blocked.overlay_background_chunks;
+        let drained = loop {
+            let metrics = observer.metrics().unwrap();
+            if !trigger.needs_drain() {
+                break metrics;
+            }
+            if metrics.overlay_background_chunks > chunks {
+                chunks = metrics.overlay_background_chunks;
+                deadline = Instant::now() + watchdog;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "overlay drain stalled: {metrics:?}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        };
         assert_eq!(
             drained.rounds, blocked.rounds,
             "the scope round was still in progress"
@@ -3635,8 +3902,17 @@ mod tests {
             }
         }
         let polled = observer.metrics().unwrap().overlay_background_wakes;
+        // Idle driver sleeps event-driven (zero spurious wakeups) and even an
+        // explicit wake does not chase deltas committed later in the same window.
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            observer.metrics().unwrap().overlay_background_wakes,
+            polled,
+            "idle overlay drain driver woke without a new pressure window or soft-threshold trigger"
+        );
+        wake_overlay_drain(&scheduler.shared);
         let later = wait_for(&observer, |metrics| {
-            metrics.overlay_background_wakes >= polled + 8
+            metrics.overlay_background_wakes > polled
         });
         assert_eq!(
             database.lock().unwrap().entity_overlay_entries_for_test(),
@@ -3691,6 +3967,255 @@ mod tests {
         assert_eq!(
             scheduler.stop_and_join().unwrap_err().kind(),
             io::ErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn stop_and_join_waits_for_workers_and_surfaces_their_panic_without_detaching() {
+        let start_scheduler = || {
+            let directory = tempfile::tempdir().unwrap();
+            let database = Arc::new(Mutex::new(
+                AuthorityDatabase::initialize(directory.path()).unwrap(),
+            ));
+            let scheduler = MaintenanceScheduler::start(
+                database,
+                vec![MaintenanceScope::new(7, 11).unwrap()],
+                MaintenanceSchedulerConfig::for_test(Duration::from_millis(10), 1),
+            )
+            .unwrap();
+            scheduler.signal_stop();
+            let real: Vec<_> = std::mem::take(&mut *scheduler.workers.lock().unwrap());
+            for worker in real {
+                worker.join().unwrap();
+            }
+            (directory, scheduler)
+        };
+
+        let (_directory, scheduler) = start_scheduler();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+        let slow = thread::spawn(move || {
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+        });
+        scheduler.workers.lock().unwrap().push(slow);
+        let joining = thread::spawn(move || scheduler.stop_and_join());
+        // Hold the worker past the old detach budget (`done_rx.recv_timeout`):
+        // a `stop_and_join` that gave up on the budget would return while the
+        // worker is still blocked on `release_tx`, while joining the worker
+        // keeps the caller inside `stop_and_join` until it finishes.
+        thread::sleep(
+            crate::authority_gc_online::DRIVER_STOP_JOIN_BUDGET + Duration::from_millis(500),
+        );
+        assert!(
+            !joining.is_finished(),
+            "stop_and_join detached a live worker after DRIVER_STOP_JOIN_BUDGET and returned before it exited"
+        );
+        assert!(
+            matches!(
+                finished_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "the slow worker must still be running before stop_and_join may return"
+        );
+        release_tx.send(()).unwrap();
+        joining.join().unwrap().unwrap();
+        assert!(
+            finished_rx.recv_timeout(Duration::from_millis(200)).is_ok(),
+            "stop_and_join returned without evidence that the worker completed"
+        );
+
+        let (_directory, scheduler) = start_scheduler();
+        let panicked = thread::spawn(|| panic!("intentional maintenance worker panic"));
+        scheduler.workers.lock().unwrap().push(panicked);
+        let error = scheduler.stop_and_join().unwrap_err();
+        assert!(error.to_string().contains("worker panicked"), "{error}");
+    }
+
+    #[test]
+    fn idle_overlay_drain_emits_zero_wakeups_and_wakes_immediately_on_trigger() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        database.set_write_overlay_for_test(true);
+        let database = Arc::new(Mutex::new(database));
+        let scheduler = MaintenanceScheduler::start(
+            Arc::clone(&database),
+            vec![MaintenanceScope::new(7, 11).unwrap()],
+            MaintenanceSchedulerConfig::for_test(
+                Duration::from_millis(LEAN_MAINTENANCE_IDLE_INTERVAL_MILLISECONDS),
+                1,
+            ),
+        )
+        .unwrap();
+        scheduler.shared.state.lock().unwrap().round_deadline =
+            Instant::now() + Duration::from_secs(600);
+        let observer = scheduler.observer();
+        let trigger = database.lock().unwrap().entity_overlay_soft_trigger();
+        wait_for(&observer, |m| {
+            trigger.signal().driver_alive() && m.overlay_background_wakes >= 1
+        });
+        let settled_wakes = observer.metrics().unwrap().overlay_background_wakes;
+        // Idle authority must emit ZERO overlay drain wakeups.
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            observer.metrics().unwrap().overlay_background_wakes,
+            settled_wakes,
+            "idle overlay drain driver must emit zero wakeups while idle"
+        );
+        // Triggering WAL pressure wakes the driver immediately once the commit releases the lock.
+        {
+            let mut guard = database.lock().unwrap();
+            guard.set_overlay_wal_watermark_for_test(0);
+            put_overlay_record(&mut guard, 1);
+        }
+        let wake_start = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while observer.metrics().unwrap().overlay_background_wakes == settled_wakes {
+            assert!(
+                Instant::now() < deadline,
+                "drain driver did not wake on trigger"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let wake_latency = wake_start.elapsed();
+        assert!(
+            wake_latency < Duration::from_millis(50),
+            "event-driven overlay drain wake took {wake_latency:?}"
+        );
+        scheduler.stop_and_join().unwrap();
+    }
+
+    #[test]
+    fn oversized_background_overlay_merge_packs_into_payload_segment_without_wal_carry() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        database.set_write_overlay_for_test(true);
+        database.set_overlay_budget_for_test(256 << 20);
+        database.set_overlay_wal_watermark_for_test(u64::MAX);
+        // Exercise segment publication on the very first slice. Depending
+        // on elapsed publication times to grow the slice can leave every
+        // merge below the WAL carry limit on a busy host.
+        const VALUE_BYTES: usize = 7_500;
+        let oversized = crate::transaction::MAX_CARRIED_PAYLOAD_BYTES / VALUE_BYTES + 1;
+        database.set_background_merge_entries_for_test(oversized);
+        let count = 950_u32;
+        let payload_for = |index: u32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(VALUE_BYTES);
+            let mut seed = index as u64 + 1;
+            while out.len() < VALUE_BYTES {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                out.extend_from_slice(&seed.to_le_bytes());
+            }
+            out.truncate(VALUE_BYTES);
+            out
+        };
+        for chunk_start in (0..count).step_by(4) {
+            let mut tx = database.begin(7, 11).unwrap();
+            for i in chunk_start..(chunk_start + 4).min(count) {
+                let key =
+                    EntityKey::new(7, 11, "overlay_seg", format!("k-{i:04}").as_bytes()).unwrap();
+                database.entity_put(&mut tx, key, payload_for(i)).unwrap();
+            }
+            database.commit(tx).unwrap();
+        }
+        assert!(database.entity_overlay_entries_for_test() >= count as usize);
+        let segs_before = database.engine_mut_for_test().payload_segment_count();
+        let shared = Arc::new(Mutex::new(database));
+        let mut merged_slices = 0_usize;
+        let mut saw_segment_slice = false;
+        while {
+            let wal_before_slice = shared.lock().unwrap().wal_len().unwrap();
+            let segs_before_slice = shared
+                .lock()
+                .unwrap()
+                .engine_mut_for_test()
+                .payload_segment_count();
+            let merged = merge_overlay_outside_authority(&shared).unwrap();
+            if merged {
+                let wal_delta = shared.lock().unwrap().wal_len().unwrap() - wal_before_slice;
+                let segs_after_slice = shared
+                    .lock()
+                    .unwrap()
+                    .engine_mut_for_test()
+                    .payload_segment_count();
+                if segs_after_slice > segs_before_slice {
+                    assert!(
+                        wal_delta < 256 * 1024,
+                        "segment-backed overlay merge WAL commit must stay identifier-only (wal_delta={wal_delta})"
+                    );
+                    saw_segment_slice = true;
+                }
+            }
+            merged
+        } {
+            merged_slices += 1;
+        }
+        assert!(merged_slices >= 1);
+        let segs_after = {
+            let mut guard = shared.lock().unwrap();
+            assert_eq!(guard.entity_overlay_entries_for_test(), 0);
+            guard.engine_mut_for_test().payload_segment_count()
+        };
+        assert!(
+            saw_segment_slice && segs_after > segs_before,
+            "DB-5 Route 3 must pack oversized overlay merge COW pages into TDBSEG01 segment(s) (before={segs_before}, after={segs_after})"
+        );
+        drop(shared);
+        let reopened = AuthorityDatabase::open(directory.path()).unwrap();
+        for i in [0_u32, 550, count - 1] {
+            let mut rtx = reopened.begin(7, 11).unwrap();
+            let key = EntityKey::new(7, 11, "overlay_seg", format!("k-{i:04}").as_bytes()).unwrap();
+            assert_eq!(
+                reopened.entity_get(&mut rtx, &key).unwrap(),
+                Some(payload_for(i))
+            );
+        }
+    }
+
+    #[test]
+    fn reclaim_thread_maintenance_and_overlay_drain_advance_generation_on_park() {
+        use crate::allocator_reclaim_test_support as reclaim;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(directory.path()).unwrap(),
+        ));
+        let before_drain = reclaim::stats("tofu-db-overlay-drain");
+        let before_maint = reclaim::stats("tofu-db-maintenance");
+        let target = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        let scheduler = MaintenanceScheduler::start(
+            database,
+            vec![MaintenanceScope {
+                tenant_id: 7,
+                owner_user_id: 11,
+            }],
+            MaintenanceSchedulerConfig::for_test(Duration::from_millis(10), 4),
+        )
+        .unwrap();
+        wake_overlay_drain(&scheduler.shared);
+        let after_drain = reclaim::wait_for_forced_reclaim(
+            "tofu-db-overlay-drain",
+            before_drain,
+            target,
+            Duration::from_secs(3),
+        );
+        let after_maint = reclaim::wait_for_forced_reclaim(
+            "tofu-db-maintenance",
+            before_maint,
+            target,
+            Duration::from_secs(3),
+        );
+        scheduler.stop_and_join().unwrap();
+        assert!(
+            after_drain.forced > before_drain.forced && after_drain.last_generation >= target,
+            "expected tofu-db-overlay-drain to reclaim on park (before={before_drain:?}, after={after_drain:?}, target={target})"
+        );
+        assert!(
+            after_maint.forced > before_maint.forced && after_maint.last_generation >= target,
+            "expected tofu-db-maintenance to reclaim on park (before={before_maint:?}, after={after_maint:?}, target={target})"
         );
     }
 }

@@ -1,0 +1,113 @@
+{
+  "schema": "tofu.venue_submission_policies.v1",
+  "document_status": "partially_verified",
+  "venues": [
+    {
+      "venue_id": "acl-arr",
+      "display_name": "ACL Rolling Review",
+      "edition": "acl-sustainable-reviewing-2026",
+      "status": "verified",
+      "source_url": "https://aclrollingreview.org/sustainable-reviewing-2026",
+      "quote": "per-author quotas are introduced, where authors are capped at 20 total submissions and 5 first-author (including shared first-author) submissions per cycle",
+      "rules": [
+        {
+          "rule_id": "author_submission_limit",
+          "label": "Total submissions per author per cycle (including resubmissions)",
+          "limit": 20,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "verified",
+          "source_url": "https://aclrollingreview.org/sustainable-reviewing-2026",
+          "quote": "per-author quotas are introduced, where authors are capped at 20 total submissions and 5 first-author (including shared first-author) submissions per cycle"
+        },
+        {
+          "rule_id": "first_author_submission_limit",
+          "label": "First-author or shared-first-author submissions per author per cycle",
+          "limit": 5,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "verified",
+          "source_url": "https://aclrollingreview.org/sustainable-reviewing-2026",
+          "quote": "per-author quotas are introduced, where authors are capped at 20 total submissions and 5 first-author (including shared first-author) submissions per cycle"
+        }
+      ]
+    },
+    {
+      "venue_id": "iclr-2027",
+      "display_name": "International Conference on Learning Representations 2027",
+      "edition": "iclr-2027",
+      "status": "verified",
+      "source_url": "https://blog.iclr.cc/2026/09/02/submission-policies-for-iclr-2027/",
+      "quote": "a 20-paper limit for all authors, and a 1-paper limit for submissions by “new authors” (defined as people who have never published at a major AI / ML / CV / robotics / NLP conference)",
+      "rules": [
+        {
+          "rule_id": "author_submission_limit",
+          "label": "All authors: 20-paper limit",
+          "limit": 20,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "verified",
+          "source_url": "https://blog.iclr.cc/2026/09/02/submission-policies-for-iclr-2027/",
+          "quote": "a 20-paper limit for all authors, and a 1-paper limit for submissions by “new authors” (defined as people who have never published at a major AI / ML / CV / robotics / NLP conference)"
+        },
+        {
+          "rule_id": "new_author_submission_limit",
+          "label": "New authors (never published at a major AI / ML / CV / robotics / NLP conference): 1-paper limit",
+          "limit": 1,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "verified",
+          "source_url": "https://blog.iclr.cc/2026/09/02/submission-policies-for-iclr-2027/",
+          "quote": "a 20-paper limit for all authors, and a 1-paper limit for submissions by “new authors” (defined as people who have never published at a major AI / ML / CV / robotics / NLP conference)"
+        }
+      ]
+    },
+    {
+      "venue_id": "icml-2027",
+      "display_name": "International Conference on Machine Learning 2027",
+      "edition": "icml-2027",
+      "status": "verified",
+      "source_url": "https://icml.cc/Conferences/2027/ReciprocalReviewingAndSubmissionQuotas",
+      "quote": "Each author may appear as a co-author on at most 20 submissions. Furthermore, each author may appear as a co-author on at most one paper where no co-author is an eligible reciprocal reviewer.\nauthors with 3 or more submissions must serve on the program committee of ICML 2027, as a reviewer, area chair or senior area chair... an author who does not meet them may appear on at most 2 submissions.",
+      "rules": [
+        {
+          "rule_id": "author_submission_limit",
+          "label": "Each author may appear as a co-author on at most 20 submissions",
+          "limit": 20,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "verified",
+          "source_url": "https://icml.cc/Conferences/2027/ReciprocalReviewingAndSubmissionQuotas",
+          "quote": "Each author may appear as a co-author on at most 20 submissions."
+        },
+        {
+          "rule_id": "no_eligible_reciprocal_reviewer_limit",
+          "label": "Each author may appear as a co-author on at most one paper where no co-author is an eligible reciprocal reviewer",
+          "limit": 1,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "verified",
+          "source_url": "https://icml.cc/Conferences/2027/ReciprocalReviewingAndSubmissionQuotas",
+          "quote": "Furthermore, each author may appear as a co-author on at most one paper where no co-author is an eligible reciprocal reviewer."
+        },
+        {
+          "rule_id": "program_committee_service_requirement",
+          "label": "Authors with 3 or more submissions must serve on the ICML 2027 program committee; authors who do not meet these requirements may appear on at most 2 submissions (exact interaction with the 20/1 limits unverified)",
+          "limit": null,
+          "counted_roles": null,
+          "counted_states": null,
+          "window_cycles": null,
+          "status": "unknown",
+          "source_url": "https://icml.cc/Conferences/2027/ReciprocalReviewingAndSubmissionQuotas",
+          "quote": "authors with 3 or more submissions must serve on the program committee of ICML 2027, as a reviewer, area chair or senior area chair... an author who does not meet them may appear on at most 2 submissions."
+        }
+      ]
+    }
+  ]
+}

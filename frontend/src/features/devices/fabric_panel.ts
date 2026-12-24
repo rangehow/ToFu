@@ -7,11 +7,13 @@
  * Entry point: createFabricPanel. Dependencies: ui kit, i18n, devices store.
  */
 import { t } from '../../i18n';
-import { createButton, createField, toast } from '../../ui';
+import type { OpenResourceObservations } from './resource_observations';
+import { createButton, createDisclosureSummary, createField, toast } from '../../ui';
+import { reachabilityBadgeClass, reachabilityLabel } from './labels';
 import { el } from './dom';
 import type { DevicesStore } from './live';
 import type {
-  FabricNodeSummary, FabricReachabilityState, FabricResourceCenter, FabricSnapshot,
+  FabricNodeSummary, FabricResourceCenter, FabricSnapshot,
 } from './model';
 
 export type FabricTab = 'nodes' | 'models' | 'workspaces' | 'network';
@@ -27,28 +29,12 @@ export function createFabricPanelState(): FabricPanelState {
   return { tab: 'nodes', selectedNodeId: null, sshFormOpen: false, busyAction: null };
 }
 
-function reachabilityBadgeClass(state: FabricReachabilityState): string {
-  switch (state) {
-    case 'reachable': return 'ui-badge ui-badge--success';
-    case 'degraded':
-    case 'auth_required':
-    case 'stale': return 'ui-badge ui-badge--warning';
-    case 'unavailable':
-    case 'policy_denied': return 'ui-badge devices-fabric__badge--danger';
-    default: return 'ui-badge';
-  }
-}
-
-function reachabilityLabel(state: FabricReachabilityState): string {
-  switch (state) {
-    case 'reachable': return t('devicesPage.fabric.reach.reachable');
-    case 'auth_required': return t('devicesPage.fabric.reach.authRequired');
-    case 'unavailable': return t('devicesPage.fabric.reach.unavailable');
-    case 'policy_denied': return t('devicesPage.fabric.reach.policyDenied');
-    case 'degraded': return t('devicesPage.fabric.reach.degraded');
-    case 'stale': return t('devicesPage.fabric.reach.stale');
-    default: return t('devicesPage.fabric.reach.unknown');
-  }
+function networkTargetLabel(target: string): string {
+  // Resource Fabric uses a separate identity for origin-scoped evidence.
+  const sitePrefix = 'public-site:';
+  return target.startsWith(sitePrefix)
+    ? `${t('devicesPage.change.publicSiteUrl')} · ${target.slice(sitePrefix.length)}`
+    : target;
 }
 
 function metricCard(label: string, value: string): HTMLElement {
@@ -65,6 +51,7 @@ function renderNodeDetail(
   store: DevicesStore,
   state: FabricPanelState,
   rerender: () => void,
+  observe?: OpenResourceObservations,
 ): HTMLElement {
   const panel = el('div', 'ui-card ui-stack devices-fabric__detail');
   const head = el('div', 'ui-row ui-row--between ui-row--wrap');
@@ -81,6 +68,15 @@ function renderNodeDetail(
     node.online ? 'ui-badge ui-badge--success' : 'ui-badge',
     node.online ? t('devicesPage.state.online') : t('devicesPage.state.offline'),
   ));
+  if (observe) {
+    const key = 'observe:node:' + node.id;
+    const button = createButton({
+      label: t('devicesPage.observations.open'), variant: 'secondary', size: 'sm',
+      onClick: () => observe({ node: node.id }, key),
+    });
+    button.dataset.focusKey = key;
+    actions.append(button);
+  }
   if (node.access.includes('ssh') && store.client.discoverSshHost) {
     const discoverFn = store.client.discoverSshHost;
     const btn = createButton({
@@ -109,8 +105,8 @@ function renderNodeDetail(
   head.append(actions);
   panel.append(head);
 
+  const hw = el('div', 'devices-fabric__hw');
   if (node.compute) {
-    const hw = el('div', 'devices-fabric__hw');
     if (node.compute.cpu_cores !== undefined) {
       hw.append(metricCard(t('devicesPage.fabric.cpu'), `${node.compute.cpu_cores}`));
     }
@@ -125,8 +121,14 @@ function renderNodeDetail(
       }).join(', ');
       hw.append(metricCard(t('devicesPage.fabric.gpu'), text));
     }
-    if (hw.childElementCount) panel.append(hw);
   }
+  if (node.storage) {
+    const format = new Intl.NumberFormat();
+    hw.append(metricCard(t('devicesPage.fabric.storageAvailable', {
+      total: format.format(node.storage.disk_total_gib),
+    }), `${format.format(node.storage.disk_free_gib)} GiB`));
+  }
+  if (hw.childElementCount) panel.append(hw);
 
   const runtimes = node.runtimes || [];
   if (runtimes.length) {
@@ -145,7 +147,7 @@ function renderNodeDetail(
     const list = el('ul', 'devices-fabric__kv-list');
     for (const cell of reach) {
       const li = el('li', 'devices-fabric__kv');
-      const target = el('code', '', cell.target);
+      const target = el('code', '', networkTargetLabel(cell.target));
       const badge = el('span', reachabilityBadgeClass(cell.state), reachabilityLabel(cell.state));
       li.append(target, badge);
       list.append(li);
@@ -162,7 +164,7 @@ function renderNodeDetail(
     for (const exp of shared) {
       const li = el('li', 'devices-fabric__kv');
       li.append(
-        el('span', '', `${exp.target} (${exp.provider_node_id})`),
+        el('span', '', `${networkTargetLabel(exp.target)} (${exp.provider_node_id})`),
         el('span', exp.authorized ? 'ui-badge ui-badge--success' : 'ui-badge ui-badge--warning',
           exp.authorized ? t('devicesPage.fabric.authorized') : t('devicesPage.fabric.authPending')),
       );
@@ -197,6 +199,7 @@ function renderNodesTab(
   store: DevicesStore,
   state: FabricPanelState,
   rerender: () => void,
+  observe?: OpenResourceObservations,
 ): HTMLElement {
   const split = el('div', 'devices-fabric__split');
   const list = el('ul', 'devices-fabric__node-list');
@@ -230,7 +233,7 @@ function renderNodesTab(
 
   const selected = center.nodes.find(n => n.id === selectedId);
   if (selected) {
-    split.append(renderNodeDetail(selected, store, state, rerender));
+    split.append(renderNodeDetail(selected, store, state, rerender, observe));
   }
   return split;
 }
@@ -297,7 +300,7 @@ function renderNetworkAndServicesTab(center: FabricResourceCenter): HTMLElement 
     const thead = document.createElement('thead');
     const hr = document.createElement('tr');
     hr.append(el('th', '', t('devicesPage.fabric.tab.nodes')));
-    for (const target of matrix.targets) hr.append(el('th', '', target));
+    for (const target of matrix.targets) hr.append(el('th', '', networkTargetLabel(target)));
     thead.append(hr);
     table.append(thead);
     const tbody = document.createElement('tbody');
@@ -318,16 +321,37 @@ function renderNetworkAndServicesTab(center: FabricResourceCenter): HTMLElement 
   }
 
   const exports = center.network_exports || [];
-  if (exports.length) {
+  const delegated = center.delegated_public_web || [];
+  if (exports.length || delegated.length) {
     const box = el('div', 'ui-card ui-stack');
     box.append(el('h3', 'devices-fabric__detail-title', t('devicesPage.fabric.exports')));
     const list = el('ul', 'devices-fabric__kv-list');
+    const names = new Map(center.nodes.map(node => [node.id, node.name]));
+    const providersByTarget = new Map(delegated.map(grant => [grant.target, new Set<string>()]));
     for (const exp of exports) {
+      const providerIds = providersByTarget.get(exp.target);
+      if (providerIds) {
+        if (exp.authorized) providerIds.add(exp.provider_node_id);
+        continue;
+      }
       const li = el('li', 'devices-fabric__kv');
       li.append(
-        el('span', '', `${exp.target} ← ${exp.provider_node_id} (${exp.bridge_kind})`),
+        el('span', '', `${networkTargetLabel(exp.target)} ← ${exp.provider_node_id} (${exp.bridge_kind})`),
         el('span', exp.authorized ? 'ui-badge ui-badge--success' : 'ui-badge ui-badge--warning',
           exp.authorized ? t('devicesPage.fabric.authorized') : t('devicesPage.fabric.authPending')),
+      );
+      list.append(li);
+    }
+    for (const grant of delegated) {
+      const providers = Array.from(providersByTarget.get(grant.target) || [], id => names.get(id) || id);
+      const label = providers.length > 0
+        ? `${networkTargetLabel(grant.target)} ← ${providers.join(', ')}`
+        : networkTargetLabel(grant.target);
+      const li = el('li', 'devices-fabric__kv');
+      li.append(
+        el('span', '', label),
+        el('span', providers.length ? 'ui-badge ui-badge--success' : 'ui-badge ui-badge--warning',
+          t(providers.length ? 'devicesPage.fabric.authorized' : 'devicesPage.fabric.waitingForDelegatedProvider')),
       );
       list.append(li);
     }
@@ -364,31 +388,39 @@ function renderSshForm(
   store: DevicesStore,
   state: FabricPanelState,
   rerender: () => void,
+  review?: (id: string) => void,
 ): HTMLElement {
   const form = document.createElement('form');
   form.className = 'ui-card ui-stack devices-fabric__ssh-form';
   form.append(el('h3', 'devices-fabric__detail-title', t('devicesPage.fabric.addSshTitle')));
 
-  const idField = createField({ label: t('devicesPage.fabric.sshNodeId'), size: 'sm' });
-  (idField.control as HTMLInputElement).placeholder = 'backend-server';
   const hostField = createField({ label: t('devicesPage.fabric.sshHost'), size: 'sm' });
-  (hostField.control as HTMLInputElement).placeholder = '10.0.0.12';
+  (hostField.control as HTMLInputElement).placeholder = 'compute.example.com';
   const userField = createField({ label: t('devicesPage.fabric.sshUser'), size: 'sm' });
-  (userField.control as HTMLInputElement).placeholder = 'dev';
   const portField = createField({ label: t('devicesPage.fabric.sshPort'), value: '22', size: 'sm' });
   const knownHostsField = createField({ label: t('devicesPage.fabric.sshKnownHosts'), value: '~/.ssh/known_hosts', size: 'sm' });
   const keyFpField = createField({ label: t('devicesPage.fabric.sshHostKey'), size: 'sm' });
-  (keyFpField.control as HTMLInputElement).placeholder = 'SHA256:...';
+  (keyFpField.control as HTMLInputElement).placeholder = 'SHA256:…';
   const rootField = createField({ label: t('devicesPage.fabric.sshRootPath'), size: 'sm' });
   (rootField.control as HTMLInputElement).placeholder = '/srv/project';
 
   const grid = el('div', 'devices-fabric__ssh-grid');
-  grid.append(idField.el, hostField.el, userField.el, portField.el, knownHostsField.el, keyFpField.el, rootField.el);
-  form.append(grid);
+  grid.append(hostField.el, userField.el, keyFpField.el);
+  const advanced = el('details');
+  advanced.append(createDisclosureSummary(document, t('devicesPage.resources.connections')));
+  const options = el('div', 'devices-fabric__ssh-grid');
+  const writeAccess = document.createElement('input');
+  writeAccess.type = 'checkbox';
+  const writeLabel = el('label', 'ui-row');
+  writeLabel.append(writeAccess, document.createTextNode(t('devicesPage.change.readWrite')));
+  options.append(portField.el, knownHostsField.el, rootField.el);
+  advanced.append(options);
+  if (fabric.change_drafts && review) advanced.append(writeLabel);
+  form.append(grid, advanced);
 
   const actions = el('div', 'ui-row ui-row--wrap');
   const save = createButton({
-    label: t('devicesPage.fabric.sshSave'),
+    label: t(fabric.change_drafts && review ? 'devicesPage.change.review' : 'devicesPage.fabric.sshSave'),
     variant: 'primary',
     size: 'sm',
     type: 'submit',
@@ -405,54 +437,70 @@ function renderSshForm(
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (!store.client.saveFabricConfig) return;
-    const nodeId = (idField.control as HTMLInputElement).value.trim();
+    if (!store.client.saveFabricConfig && !(fabric.change_drafts && store.client.createResourceChange && review)) return;
     const host = (hostField.control as HTMLInputElement).value.trim();
     const user = (userField.control as HTMLInputElement).value.trim();
-    const port = Number.parseInt((portField.control as HTMLInputElement).value.trim() || '22', 10);
+    const port = Number((portField.control as HTMLInputElement).value.trim() || '22');
     const knownHosts = (knownHostsField.control as HTMLInputElement).value.trim();
     const hostKey = (keyFpField.control as HTMLInputElement).value.trim();
     const rootPath = (rootField.control as HTMLInputElement).value.trim();
-    if (!nodeId || !host || !user || !knownHosts || !hostKey || !rootPath) {
+    if (!host || !user || !knownHosts || !hostKey || !Number.isInteger(port) || port < 1 || port > 65535) {
       toast(t('devicesPage.fabric.sshMissingFields'), { variant: 'error' });
       return;
     }
+    const nodeId = 'ssh.' + host.toLowerCase().replace(/[^a-z\d.-]/g, '_') + '.' + port + '.' + user;
+    if (fabric.config.ssh_hosts.some(entry => entry.node_id === nodeId)) {
+      toast(t('devicesPage.fabric.sshExists'), { variant: 'error' });
+      return;
+    }
     state.busyAction = 'save-ssh';
-    rerender();
+    save.disabled = true;
     try {
+      if (fabric.change_drafts && store.client.createResourceChange && review) {
+        const draft = await store.client.createResourceChange({
+          operation: 'register_ssh', host, user, port, host_key_sha256: hostKey,
+          known_hosts: knownHosts === '~/.ssh/known_hosts' ? undefined : knownHosts,
+          workspace_root: rootPath || undefined,
+          workspace_write: writeAccess.checked || undefined,
+        });
+        state.sshFormOpen = false;
+        rerender();
+        review(draft.id);
+        return;
+      }
+      if (!store.client.saveFabricConfig) return;
       const next = structuredClone(fabric.config);
-      next.ssh_hosts = next.ssh_hosts.filter(h => h.node_id !== nodeId);
       next.ssh_hosts.push({
         node_id: nodeId,
-        name: nodeId,
-        online: true,
+        name: host,
+        online: false,
         labels: ['ssh'],
         ssh: {
           host,
-          port: Number.isFinite(port) && port > 0 ? port : 22,
+          port,
           user,
           known_hosts: knownHosts,
           host_key_sha256: hostKey,
           connect_timeout_s: 15,
         },
-        roots: [{
+        roots: rootPath ? [{
           resource_id: `${nodeId}.workspace`,
           name: 'workspace',
           path: rootPath,
-          read_only: false,
-          capabilities: ['workspace.exec'],
-        }],
-        read_write: true,
+          read_only: true,
+        }] : [],
+        read_write: false,
       });
       await store.client.saveFabricConfig(next, fabric.rev);
       state.sshFormOpen = false;
       toast(t('devicesPage.fabric.sshSaved', { name: nodeId }), { variant: 'success' });
       await store.refresh();
+      rerender();
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), { variant: 'error' });
     } finally {
       state.busyAction = null;
-      rerender();
+      save.disabled = false;
     }
   });
   return form;
@@ -463,6 +511,8 @@ export function renderFabricPanel(
   store: DevicesStore,
   state: FabricPanelState,
   rerender: () => void,
+  review?: (id: string) => void,
+  observe?: OpenResourceObservations,
 ): HTMLElement | null {
   if (!fabric.available || !fabric.resource_center) return null;
   const center = fabric.resource_center;
@@ -475,7 +525,7 @@ export function renderFabricPanel(
   title.id = 'devicesFabricTitle';
   titleBox.append(title, el('p', 'devices-muted', t('devicesPage.fabric.subtitle')));
   header.append(titleBox);
-  if (store.client.saveFabricConfig) {
+  if (fabric.can_manage !== false && store.client.saveFabricConfig) {
     const addSsh = createButton({
       label: t('devicesPage.fabric.addSsh'),
       variant: 'secondary',
@@ -503,7 +553,7 @@ export function renderFabricPanel(
   section.append(metrics);
 
   if (state.sshFormOpen) {
-    section.append(renderSshForm(fabric, store, state, rerender));
+    section.append(renderSshForm(fabric, store, state, rerender, review));
   }
 
   const tabBar = el('div', 'devices-fabric__tabs ui-row ui-row--wrap');
@@ -528,7 +578,7 @@ export function renderFabricPanel(
   }
   section.append(tabBar);
 
-  if (state.tab === 'nodes') section.append(renderNodesTab(center, store, state, rerender));
+  if (state.tab === 'nodes') section.append(renderNodesTab(center, store, state, rerender, observe));
   else if (state.tab === 'models') section.append(renderModelsTab(center));
   else if (state.tab === 'workspaces') section.append(renderWorkspacesTab(center));
   else section.append(renderNetworkAndServicesTab(center));

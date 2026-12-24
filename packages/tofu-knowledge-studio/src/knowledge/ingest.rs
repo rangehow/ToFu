@@ -5,10 +5,10 @@
 use crate::error::{StudioError, StudioResult};
 use crate::knowledge::assets::detect_image_mime_bytes;
 use crate::knowledge::chunking::{py_splitlines, py_trim, py_trim_start};
+use crate::knowledge::open_payload_source;
 use crate::knowledge::search::py_casefold;
 use crate::knowledge::tables::render_markdown_table;
 use crate::knowledge::xml_lite::{parse_xml_bytes, XmlElement, XmlNode};
-use crate::knowledge::{open_payload_source, ByteSource};
 use crate::util::char_prefix;
 use crate::zip_util::ZipReader;
 use regex::Regex;
@@ -266,7 +266,7 @@ fn sniff_ole_stream_paths<R: Read + Seek>(src: &mut R) -> Result<HashSet<String>
     Ok(paths)
 }
 
-fn safe_package_kind(src: &mut ByteSource) -> StudioResult<&'static str> {
+fn safe_package_kind<R: Read + Seek>(src: &mut R) -> StudioResult<&'static str> {
     src.seek(SeekFrom::Start(0)).map_err(|e| {
         StudioError::knowledge_ingest_error(format!("Invalid ZIP/Office container: {e}"))
     })?;
@@ -348,10 +348,18 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
         .get("filename")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let mut source = open_payload_source(payload, "path", "bytes_b64")?;
+    detect_document_kind(filename, &mut source).map(Value::String)
+}
+
+pub(super) fn detect_document_kind<R: Read + Seek>(
+    filename: &str,
+    src: &mut R,
+) -> StudioResult<String> {
     let ext = py_splitext_ext(filename);
-    let mut src = open_payload_source(payload, "path", "bytes_b64")?;
-    let probe = src
-        .read_prefix(8192)
+    let mut probe = Vec::with_capacity(8192);
+    src.seek(SeekFrom::Start(0))
+        .and_then(|_| src.take(8192).read_to_end(&mut probe))
         .map_err(|e| StudioError::os_error(format!("failed to read probe bytes: {e}")))?;
 
     let image_mime = detect_image_mime_bytes(&probe);
@@ -365,17 +373,17 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
             _ => "",
         };
         if !img_ext.is_empty() {
-            return Ok(Value::String(img_ext.to_owned()));
+            return Ok(img_ext.to_owned());
         }
     }
 
     if probe.starts_with(b"%PDF-") {
-        return Ok(Value::String(".pdf".into()));
+        return Ok(".pdf".into());
     }
     if probe.starts_with(b"PK\x03\x04") {
-        let kind = safe_package_kind(&mut src)?;
+        let kind = safe_package_kind(src)?;
         if !kind.is_empty() {
-            return Ok(Value::String(kind.to_owned()));
+            return Ok(kind.to_owned());
         }
         return Err(StudioError::knowledge_ingest_error(
             "ZIP archives are not knowledge documents",
@@ -383,17 +391,17 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
     }
     if probe.starts_with(OLE_MAGIC) {
         if matches!(ext.as_str(), ".doc" | ".xls" | ".ppt") {
-            return Ok(Value::String(ext));
+            return Ok(ext);
         }
-        if let Ok(paths) = sniff_ole_stream_paths(&mut src) {
+        if let Ok(paths) = sniff_ole_stream_paths(src) {
             if paths.contains("worddocument") {
-                return Ok(Value::String(".doc".into()));
+                return Ok(".doc".into());
             }
             if paths.contains("workbook") || paths.contains("book") {
-                return Ok(Value::String(".xls".into()));
+                return Ok(".xls".into());
             }
             if paths.contains("powerpoint document") {
-                return Ok(Value::String(".ppt".into()));
+                return Ok(".ppt".into());
             }
         }
         return Err(StudioError::knowledge_ingest_error(
@@ -407,19 +415,19 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
         || probe.starts_with(b"\xff\xfe\x00\x00")
         || probe.starts_with(b"\x00\x00\xfe\xff")
     {
-        return Ok(Value::String(if is_plain_ext(&ext) {
+        return Ok(if is_plain_ext(&ext) {
             ext
         } else {
             ".txt".into()
-        }));
+        });
     }
 
     let trimmed = trim_ascii_whitespace_start(&probe);
     if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"{\\rtf") {
-        return Ok(Value::String(".rtf".into()));
+        return Ok(".rtf".into());
     }
     if is_plain_ext(&ext) || ext == ".rtf" || ext == ".eml" {
-        return Ok(Value::String(ext));
+        return Ok(ext);
     }
 
     if probe.is_empty() {
@@ -432,7 +440,7 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
         .count();
     let probe_len = probe.len() as f64;
     if (nul_count as f64 / probe_len) < 0.08 && (controls as f64 / probe_len) < 0.20 {
-        return Ok(Value::String(".txt".into()));
+        return Ok(".txt".into());
     }
     let label = if ext.is_empty() {
         "unknown"
@@ -454,13 +462,45 @@ fn decode_cp1252_byte(b: u8) -> char {
     cow.chars().next().unwrap_or('\u{FFFD}')
 }
 
-fn rtf_multi_nl_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid rtf nl regex"))
+/// Maximum RTF control token length enforced by the parser grammar:
+/// `\` + up to 32 ASCII letters + optional `-` + up to 10 ASCII digits + optional space.
+const RTF_MAX_CONTROL_WORD_BYTES: usize = 32;
+const RTF_MAX_CONTROL_ARG_BYTES: usize = 10;
+const RTF_MAX_TOKEN_BYTES: usize =
+    1 + RTF_MAX_CONTROL_WORD_BYTES + 1 + RTF_MAX_CONTROL_ARG_BYTES + 1;
+
+/// Streaming read buffer size matching `ByteSource::read_prefix` / `detect_document_kind`
+/// (`std::io::BufReader` default buffer size).
+const STREAM_READ_CHUNK_BYTES: usize = 8192;
+
+/// Maximum BOM length (UTF-32 LE/BE) and encoded bytes per Unicode scalar value
+/// across UTF-8 (RFC 3629), UTF-16, UTF-32, GB18030, GBK, and Latin-1.
+const MAX_PLAINTEXT_BOM_BYTES: usize = 4;
+const MAX_PLAINTEXT_BYTES_PER_CHAR: usize = 4;
+
+fn is_py_ws(ch: char) -> bool {
+    let mut buf = [0u8; 4];
+    py_trim(ch.encode_utf8(&mut buf)).is_empty()
 }
 
-fn extract_rtf_bytes(raw: &[u8], limit: usize) -> Value {
-    let destinations: &[&str] = &[
+struct RtfExtractor {
+    limit: usize,
+    stack: Vec<(usize, bool)>,
+    out: String,
+    out_chars: usize,
+    total_chars: usize,
+    last_non_ws_chars: usize,
+    last_non_ws_byte_len: usize,
+    seen_non_ws: bool,
+    nl_run: u8,
+    truncated: bool,
+    ucskip: usize,
+    curskip: usize,
+    ignorable: bool,
+}
+
+impl RtfExtractor {
+    const DESTINATIONS: &'static [&'static str] = &[
         "fonttbl",
         "colortbl",
         "datastore",
@@ -473,160 +513,251 @@ fn extract_rtf_bytes(raw: &[u8], limit: usize) -> Value {
         "footer",
         "fldinst",
     ];
-    let mut stack: Vec<(usize, bool)> = Vec::new();
-    let mut out = String::new();
-    let mut ucskip: usize = 1;
-    let mut curskip: usize = 0;
-    let mut ignorable = false;
 
-    let mut i = 0usize;
-    let len = raw.len();
-    while i < len {
-        let b = raw[i];
-        if b == b'{' {
-            stack.push((ucskip, ignorable));
-            i += 1;
-            continue;
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            stack: Vec::new(),
+            out: String::new(),
+            out_chars: 0,
+            total_chars: 0,
+            last_non_ws_chars: 0,
+            last_non_ws_byte_len: 0,
+            seen_non_ws: false,
+            nl_run: 0,
+            truncated: false,
+            ucskip: 1,
+            curskip: 0,
+            ignorable: false,
         }
-        if b == b'}' {
-            if let Some((u, ig)) = stack.pop() {
-                ucskip = u;
-                ignorable = ig;
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if self.truncated {
+            return;
+        }
+        let ws = is_py_ws(ch);
+        if !self.seen_non_ws {
+            if ws {
+                return;
             }
-            i += 1;
-            continue;
+            self.seen_non_ws = true;
         }
-        if b == b'\r' || b == b'\n' {
-            while i < len && (raw[i] == b'\r' || raw[i] == b'\n') {
+        if ch == '\n' {
+            if self.nl_run >= 2 {
+                return;
+            }
+            self.nl_run += 1;
+        } else {
+            self.nl_run = 0;
+        }
+        self.total_chars = self.total_chars.saturating_add(1);
+        if self.out_chars < self.limit {
+            self.out.push(ch);
+            self.out_chars += 1;
+        }
+        if !ws {
+            self.last_non_ws_chars = self.total_chars;
+            self.last_non_ws_byte_len = self.out.len();
+            if self.last_non_ws_chars > self.limit {
+                self.truncated = true;
+            }
+        }
+    }
+
+    fn feed(&mut self, raw: &[u8], eof: bool) -> usize {
+        let mut i = 0usize;
+        let len = raw.len();
+        let min_avail = if eof { 1 } else { RTF_MAX_TOKEN_BYTES };
+        while !self.truncated && len.saturating_sub(i) >= min_avail {
+            let b = raw[i];
+            if b == b'{' {
+                self.stack.push((self.ucskip, self.ignorable));
                 i += 1;
+                continue;
             }
-            continue;
-        }
-        if b == b'\\' && i + 1 < len {
-            let next = raw[i + 1];
-            // Control word: \\([a-zA-Z]{1,32})(-?\d{1,10})?[ ]?
-            if next.is_ascii_alphabetic() {
-                let w_start = i + 1;
-                let mut p = w_start;
-                while p < len && p - w_start < 32 && raw[p].is_ascii_alphabetic() {
-                    p += 1;
+            if b == b'}' {
+                if let Some((u, ig)) = self.stack.pop() {
+                    self.ucskip = u;
+                    self.ignorable = ig;
                 }
-                let word = std::str::from_utf8(&raw[w_start..p]).unwrap_or("");
-                let lowered = word.to_ascii_lowercase();
-
-                // Optional numeric argument (-?\d{1,10})
-                let mut arg: Option<i64> = None;
-                let num_start = p;
-                if p < len && raw[p] == b'-' {
-                    if p + 1 < len && raw[p + 1].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            if b == b'\r' || b == b'\n' {
+                while i < len && (raw[i] == b'\r' || raw[i] == b'\n') {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'\\' && i + 1 < len {
+                let next = raw[i + 1];
+                // Control word: \\([a-zA-Z]{1,32})(-?\d{1,10})?[ ]?
+                if next.is_ascii_alphabetic() {
+                    let w_start = i + 1;
+                    let mut p = w_start;
+                    while p < len
+                        && p - w_start < RTF_MAX_CONTROL_WORD_BYTES
+                        && raw[p].is_ascii_alphabetic()
+                    {
                         p += 1;
+                    }
+                    let word = std::str::from_utf8(&raw[w_start..p]).unwrap_or("");
+                    let lowered = word.to_ascii_lowercase();
+
+                    // Optional numeric argument (-?\d{1,10})
+                    let mut arg: Option<i64> = None;
+                    let num_start = p;
+                    if p < len && raw[p] == b'-' {
+                        if p + 1 < len && raw[p + 1].is_ascii_digit() {
+                            p += 1;
+                            let d_start = p;
+                            while p < len
+                                && p - d_start < RTF_MAX_CONTROL_ARG_BYTES
+                                && raw[p].is_ascii_digit()
+                            {
+                                p += 1;
+                            }
+                            arg = std::str::from_utf8(&raw[num_start..p])
+                                .ok()
+                                .and_then(|s| s.parse::<i64>().ok());
+                        }
+                    } else if p < len && raw[p].is_ascii_digit() {
                         let d_start = p;
-                        while p < len && p - d_start < 10 && raw[p].is_ascii_digit() {
+                        while p < len
+                            && p - d_start < RTF_MAX_CONTROL_ARG_BYTES
+                            && raw[p].is_ascii_digit()
+                        {
                             p += 1;
                         }
-                        arg = std::str::from_utf8(&raw[num_start..p])
+                        arg = std::str::from_utf8(&raw[d_start..p])
                             .ok()
                             .and_then(|s| s.parse::<i64>().ok());
                     }
-                } else if p < len && raw[p].is_ascii_digit() {
-                    let d_start = p;
-                    while p < len && p - d_start < 10 && raw[p].is_ascii_digit() {
+                    // Optional single space delimiter
+                    if p < len && raw[p] == b' ' {
                         p += 1;
                     }
-                    arg = std::str::from_utf8(&raw[d_start..p])
-                        .ok()
-                        .and_then(|s| s.parse::<i64>().ok());
-                }
-                // Optional single space delimiter
-                if p < len && raw[p] == b' ' {
-                    p += 1;
-                }
-                i = p;
+                    i = p;
 
-                if destinations.contains(&lowered.as_str()) {
-                    ignorable = true;
-                } else if lowered == "uc" {
-                    if let Some(v) = arg {
-                        ucskip = v.max(0) as usize;
-                    }
-                } else if lowered == "u" && !ignorable {
-                    if let Some(v) = arg {
-                        let cp = if v < 0 { v + 65536 } else { v };
-                        if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
-                            out.push(ch);
+                    if Self::DESTINATIONS.contains(&lowered.as_str()) {
+                        self.ignorable = true;
+                    } else if lowered == "uc" {
+                        if let Some(v) = arg {
+                            self.ucskip = v.max(0) as usize;
                         }
-                        curskip = ucskip;
+                    } else if lowered == "u" && !self.ignorable {
+                        if let Some(v) = arg {
+                            let cp = if v < 0 { v + 65536 } else { v };
+                            if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
+                                self.push_char(ch);
+                            }
+                            self.curskip = self.ucskip;
+                        }
+                    } else if (lowered == "par" || lowered == "line") && !self.ignorable {
+                        self.push_char('\n');
+                    } else if lowered == "tab" && !self.ignorable {
+                        self.push_char('\t');
                     }
-                } else if (lowered == "par" || lowered == "line") && !ignorable {
-                    out.push('\n');
-                } else if lowered == "tab" && !ignorable {
-                    out.push('\t');
+                    continue;
+                }
+
+                // Hex escape: \\'([0-9a-fA-F]{2})
+                if next == b'\''
+                    && i + 3 < len
+                    && raw[i + 2].is_ascii_hexdigit()
+                    && raw[i + 3].is_ascii_hexdigit()
+                {
+                    let hex_str = std::str::from_utf8(&raw[i + 2..i + 4]).unwrap_or("00");
+                    let byte = u8::from_str_radix(hex_str, 16).unwrap_or(0);
+                    i += 4;
+                    if !self.ignorable {
+                        if self.curskip > 0 {
+                            self.curskip -= 1;
+                        } else {
+                            self.push_char(decode_cp1252_byte(byte));
+                        }
+                    }
+                    continue;
+                }
+
+                // Control symbol: \\([^a-zA-Z])
+                let sym = char::from(next);
+                i += 2;
+                if sym == '*' {
+                    self.ignorable = true;
+                } else if !self.ignorable && matches!(sym, '{' | '}' | '\\') {
+                    self.push_char(sym);
+                } else if !self.ignorable && sym == '~' {
+                    self.push_char(' ');
                 }
                 continue;
             }
 
-            // Hex escape: \\'([0-9a-fA-F]{2})
-            if next == b'\''
-                && i + 3 < len
-                && raw[i + 2].is_ascii_hexdigit()
-                && raw[i + 3].is_ascii_hexdigit()
-            {
-                let hex_str = std::str::from_utf8(&raw[i + 2..i + 4]).unwrap_or("00");
-                let byte = u8::from_str_radix(hex_str, 16).unwrap_or(0);
-                i += 4;
-                if !ignorable {
-                    if curskip > 0 {
-                        curskip -= 1;
-                    } else {
-                        out.push(decode_cp1252_byte(byte));
-                    }
-                }
+            // Plain Latin-1 character
+            let ch = char::from(b);
+            i += 1;
+            if self.ignorable {
                 continue;
             }
-
-            // Control symbol: \\([^a-zA-Z])
-            let sym = char::from(next);
-            i += 2;
-            if sym == '*' {
-                ignorable = true;
-            } else if !ignorable && matches!(sym, '{' | '}' | '\\') {
-                out.push(sym);
-            } else if !ignorable && sym == '~' {
-                out.push(' ');
+            if self.curskip > 0 {
+                self.curskip -= 1;
+            } else {
+                self.push_char(ch);
             }
-            continue;
         }
+        i
+    }
 
-        // Plain Latin-1 character
-        let ch = char::from(b);
-        i += 1;
-        if ignorable {
-            continue;
-        }
-        if curskip > 0 {
-            curskip -= 1;
+    fn finish(mut self) -> Value {
+        let mut warnings: Vec<String> = Vec::new();
+        if self.truncated {
+            warnings.push(format!(
+                "Text was truncated to {} characters",
+                format_commas(self.limit as u64)
+            ));
         } else {
-            out.push(ch);
+            self.out.truncate(self.last_non_ws_byte_len);
+        }
+        json!({
+            "text": self.out,
+            "kind": ".rtf",
+            "method": "rtf-local",
+            "warnings": warnings,
+            "pages": 0,
+        })
+    }
+}
+
+pub(super) fn extract_rtf_bytes(raw: &[u8], limit: usize) -> Value {
+    let mut extractor = RtfExtractor::new(limit);
+    extractor.feed(raw, true);
+    extractor.finish()
+}
+
+/// Stream RTF bytes in fixed-size chunks, stopping as soon as more than `limit`
+/// trimmed, newline-collapsed output characters are confirmed (or EOF is reached).
+fn extract_rtf_reader<R: Read>(src: &mut R, limit: usize) -> std::io::Result<Value> {
+    let mut extractor = RtfExtractor::new(limit);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; STREAM_READ_CHUNK_BYTES];
+    let mut eof = false;
+    loop {
+        while !eof && buf.len() < RTF_MAX_TOKEN_BYTES {
+            match src.read(&mut scratch) {
+                Ok(0) => eof = true,
+                Ok(n) => buf.extend_from_slice(&scratch[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let consumed = extractor.feed(&buf, eof);
+        buf.drain(..consumed);
+        if extractor.truncated || eof {
+            break;
         }
     }
-
-    let collapsed = rtf_multi_nl_re().replace_all(&out, "\n\n");
-    let mut text = py_trim(&collapsed).to_owned();
-    let mut warnings: Vec<String> = Vec::new();
-    if text.chars().count() > limit {
-        warnings.push(format!(
-            "Text was truncated to {} characters",
-            format_commas(limit as u64)
-        ));
-        text = char_prefix(&text, limit).to_owned();
-    }
-    json!({
-        "text": text,
-        "kind": ".rtf",
-        "method": "rtf-local",
-        "warnings": warnings,
-        "pages": 0,
-    })
+    Ok(extractor.finish())
 }
 
 fn parse_limit(payload: &Value) -> usize {
@@ -639,11 +770,79 @@ fn parse_limit(payload: &Value) -> usize {
 /// RPC: `knowledge_extract_rtf`
 pub fn op_extract_rtf(payload: &Value) -> StudioResult<Value> {
     let mut src = open_payload_source(payload, "path", "bytes_b64")?;
-    let mut raw = Vec::new();
-    src.read_to_end(&mut raw)
-        .map_err(|e| StudioError::os_error(format!("failed to read RTF payload: {e}")))?;
     let limit = parse_limit(payload);
-    Ok(extract_rtf_bytes(&raw, limit))
+    extract_rtf_reader(&mut src, limit)
+        .map_err(|e| StudioError::os_error(format!("failed to read RTF payload: {e}")))
+}
+
+/// Extract the main Word story from a DOCX package using the caller's XML byte budget.
+pub fn extract_word_document_text<R: Read + Seek>(
+    source: R,
+    max_xml_bytes: u64,
+) -> StudioResult<String> {
+    let invalid = |detail: &str| {
+        StudioError::knowledge_ingest_error(format!("Invalid Word document: {detail}"))
+    };
+    let mut zip = ZipReader::open(source, None, None).map_err(|error| invalid(&error))?;
+    let xml = zip
+        .read_member_by_name("word/document.xml", Some(max_xml_bytes))
+        .map_err(|error| invalid(&error))?
+        .ok_or_else(|| invalid("main document part missing"))?;
+    let root = parse_xml_bytes(&xml).map_err(|error| invalid(&error))?;
+    if root.local_name != "document" {
+        return Err(invalid("unexpected main document part"));
+    }
+    let prefix = root.raw_name.strip_suffix("document").unwrap_or_default();
+    let word_name = |element: &XmlElement| {
+        element.raw_name.strip_prefix(prefix) == Some(element.local_name.as_str())
+    };
+    let body = root
+        .children
+        .iter()
+        .find_map(|node| match node {
+            XmlNode::Element(element) if element.local_name == "body" && word_name(element) => {
+                Some(element)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| invalid("document body missing"))?;
+
+    enum Visit<'a> {
+        Element(&'a XmlElement),
+        EndParagraph,
+    }
+    let mut text = String::new();
+    let mut pending = vec![Visit::Element(body)];
+    while let Some(visit) = pending.pop() {
+        let Visit::Element(element) = visit else {
+            text.push('\n');
+            continue;
+        };
+        if word_name(element) {
+            match element.local_name.as_str() {
+                "t" => {
+                    text.push_str(&element.itertext());
+                    continue;
+                }
+                "tab" => text.push('\t'),
+                "br" | "cr" => text.push('\n'),
+                "p" => pending.push(Visit::EndParagraph),
+                "del" | "moveFrom" => continue,
+                _ => {}
+            }
+        }
+        pending.extend(
+            element
+                .children
+                .iter()
+                .rev()
+                .filter_map(|child| match child {
+                    XmlNode::Element(child) => Some(Visit::Element(child)),
+                    XmlNode::Text(_) => None,
+                }),
+        );
+    }
+    Ok(py_trim(&text).to_owned())
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -871,7 +1070,7 @@ fn decode_utf16_strict(raw: &[u8], little_endian: bool) -> Option<String> {
     String::from_utf16(&u16s).ok()
 }
 
-/// BOM-aware multi-encoding decoder mirroring `lib/doc_parser/_plain.py::_extract_plaintext`.
+/// BOM-aware multi-encoding decoder mirroring `packages/tofu-core-utils/src`.
 pub fn decode_plaintext_bytes(raw: &[u8], limit: usize) -> (String, Vec<String>) {
     let mut warnings: Vec<String> = Vec::new();
     let mut decoded: Option<String> = None;
@@ -1061,6 +1260,88 @@ fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
     out
 }
 
+fn delimited_read_cap(limit: usize) -> Option<usize> {
+    if limit == usize::MAX {
+        return None;
+    }
+    // Two extra scalar slots keep at least `limit + 1` complete Unicode scalar
+    // values even after trimming a split trailing multi-byte sequence, while
+    // staying aligned to 4 bytes for UTF-32/UTF-16.
+    limit
+        .checked_add(2)
+        .and_then(|chars| chars.checked_mul(MAX_PLAINTEXT_BYTES_PER_CHAR))
+        .and_then(|body| body.checked_add(MAX_PLAINTEXT_BOM_BYTES))
+}
+
+fn trim_incomplete_trailing_sequence(raw: &mut Vec<u8>) {
+    if raw.starts_with(b"\xff\xfe\x00\x00") || raw.starts_with(b"\x00\x00\xfe\xff") {
+        let rem = (raw.len() - 4) % 4;
+        raw.truncate(raw.len() - rem);
+        return;
+    }
+    if raw.starts_with(b"\xff\xfe") || raw.starts_with(b"\xfe\xff") {
+        let little_endian = raw.starts_with(b"\xff\xfe");
+        let rem = (raw.len() - 2) % 2;
+        raw.truncate(raw.len() - rem);
+        if raw.len() >= 4 {
+            let tail = &raw[raw.len() - 2..];
+            let unit = if little_endian {
+                u16::from_le_bytes([tail[0], tail[1]])
+            } else {
+                u16::from_be_bytes([tail[0], tail[1]])
+            };
+            if (0xD800..=0xDBFF).contains(&unit) {
+                raw.truncate(raw.len() - 2);
+            }
+        }
+        return;
+    }
+    let bom = if raw.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    };
+    match std::str::from_utf8(&raw[bom..]) {
+        Ok(_) => return,
+        Err(err) if err.error_len().is_none() => {
+            raw.truncate(bom + err.valid_up_to());
+            return;
+        }
+        Err(_) => {}
+    }
+    for encoding in [encoding_rs::GB18030, encoding_rs::GBK] {
+        let (_, had_errors) = encoding.decode_without_bom_handling(raw);
+        if !had_errors {
+            return;
+        }
+        for trim in 1..MAX_PLAINTEXT_BYTES_PER_CHAR.min(raw.len()) {
+            let candidate_len = raw.len() - trim;
+            let (_, candidate_errors) = encoding.decode_without_bom_handling(&raw[..candidate_len]);
+            if !candidate_errors {
+                raw.truncate(candidate_len);
+                return;
+            }
+        }
+    }
+}
+
+fn read_bounded_delimited<R: Read>(src: &mut R, limit: usize) -> std::io::Result<Vec<u8>> {
+    if let Some(cap) = delimited_read_cap(limit) {
+        let mut raw = Vec::with_capacity(cap.min(STREAM_READ_CHUNK_BYTES));
+        let probe_cap = (cap as u64).saturating_add(1);
+        src.take(probe_cap).read_to_end(&mut raw)?;
+        if raw.len() > cap {
+            raw.truncate(cap);
+            trim_incomplete_trailing_sequence(&mut raw);
+        }
+        Ok(raw)
+    } else {
+        let mut raw = Vec::new();
+        src.read_to_end(&mut raw)?;
+        Ok(raw)
+    }
+}
+
 /// RPC: `knowledge_delimited_text`
 pub fn op_delimited_text(payload: &Value) -> StudioResult<Value> {
     let kind = payload
@@ -1069,11 +1350,14 @@ pub fn op_delimited_text(payload: &Value) -> StudioResult<Value> {
         .unwrap_or(".csv");
     let limit = parse_limit(payload);
     let mut src = open_payload_source(payload, "path", "bytes_b64")?;
-    let mut raw = Vec::new();
-    src.read_to_end(&mut raw)
+    let raw = read_bounded_delimited(&mut src, limit)
         .map_err(|e| StudioError::os_error(format!("failed to read delimited file: {e}")))?;
 
-    let (decoded, mut warnings) = decode_plaintext_bytes(&raw, limit);
+    Ok(delimited_text_bytes(&raw, kind, limit))
+}
+
+pub(super) fn delimited_text_bytes(raw: &[u8], kind: &str, limit: usize) -> Value {
+    let (decoded, mut warnings) = decode_plaintext_bytes(raw, limit);
     let sample = char_prefix(&decoded, 65_536);
     let default_delim = if kind == ".tsv" { '\t' } else { ',' };
     let delimiter = match sniff_delimiter(sample) {
@@ -1117,13 +1401,13 @@ pub fn op_delimited_text(payload: &Value) -> StudioResult<Value> {
 
     let joined = rendered.join("\n\n");
     let text = py_trim(char_prefix(&joined, limit)).to_owned();
-    Ok(json!({
+    json!({
         "text": text,
         "kind": kind,
         "method": "delimited-table-local",
         "warnings": dedup_preserve_order(warnings),
         "pages": 1,
-    }))
+    })
 }
 
 fn page_sep_re() -> &'static Regex {
@@ -1249,37 +1533,7 @@ fn posix_dirname(path: &str) -> &str {
     }
 }
 
-fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".into();
-    }
-    let initial_slashes = if path.starts_with("//") && !path.starts_with("///") {
-        2
-    } else if path.starts_with('/') {
-        1
-    } else {
-        0
-    };
-    let mut comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp != ".." || (initial_slashes == 0 && comps.is_empty()) || comps.last() == Some(&"..")
-        {
-            comps.push(comp);
-        } else if !comps.is_empty() {
-            comps.pop();
-        }
-    }
-    let mut out = "/".repeat(initial_slashes);
-    out.push_str(&comps.join("/"));
-    if out.is_empty() {
-        ".".into()
-    } else {
-        out
-    }
-}
+use tofu_bytes_util::posix_normpath;
 
 fn posix_join(base: &str, href: &str) -> String {
     if href.starts_with('/') || base.is_empty() {
@@ -1373,12 +1627,17 @@ pub fn op_epub_extract_chapters(payload: &Value) -> StudioResult<Value> {
         if !exact_names.contains(&name) {
             continue;
         }
-        let chapter_raw = zip
-            .read_member_by_name(&name, None)
-            .map_err(|e| StudioError::knowledge_ingest_error(format!("Invalid EPUB package: {e}")))?
-            .ok_or_else(|| {
-                StudioError::knowledge_ingest_error(format!("Invalid EPUB package: missing {name}"))
-            })?;
+        let chapter_raw = match zip.read_member_by_name(&name, None) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                warnings.push(format!("EPUB chapter missing from archive: {name}"));
+                continue;
+            }
+            Err(err) => {
+                warnings.push(format!("Skipped unreadable EPUB chapter {name}: {err}"));
+                continue;
+            }
+        };
         let (decoded, ch_warnings) = decode_plaintext_bytes(&chapter_raw, limit);
         out_chapters.push(json!({
             "index": index,
@@ -1459,7 +1718,7 @@ fn html_multi_nl_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid html multi nl regex"))
 }
 
-/// Pure-Rust HTML text fallback stripper mirroring Python `_TextParser` in `ingest.py`.
+/// Pure-Rust HTML text fallback stripper mirroring Python `_TextParser` in `ingest`.
 pub fn html_fallback_text(html: &str) -> String {
     let bytes = html.as_bytes();
     let len = bytes.len();
@@ -1477,11 +1736,17 @@ pub fn html_fallback_text(html: &str) -> String {
                 }
                 break;
             }
-            // Scan to matching '>' respecting quotes
+            // Scan to matching '>' respecting quotes, but record the first '>'
+            // so an unclosed quote inside a malformed tag cannot swallow the
+            // rest of the document.
             let mut j = i + 1;
             let mut in_quote: Option<u8> = None;
+            let mut first_gt: Option<usize> = None;
             while j < len {
                 let b = bytes[j];
+                if b == b'>' && first_gt.is_none() {
+                    first_gt = Some(j);
+                }
                 if let Some(q) = in_quote {
                     if b == q {
                         in_quote = None;
@@ -1494,7 +1759,11 @@ pub fn html_fallback_text(html: &str) -> String {
                 j += 1;
             }
             if j >= len {
-                break;
+                if let Some(gt) = first_gt {
+                    j = gt;
+                } else {
+                    break;
+                }
             }
             let inner = html[i + 1..j].trim();
             i = j + 1;
@@ -1746,5 +2015,584 @@ mod tests {
         let res = op_pdf_ocr_sections(&json!({"text": text})).unwrap();
         assert_eq!(res["1"], "Alpha");
         assert_eq!(res["2"], "Beta\nLine 2");
+    }
+
+    #[test]
+    fn test_detect_document_kind_formats_and_malformed_rejections() {
+        use crate::zip_util::test_zip::{build_zip, SpecEntry};
+        use std::io::Cursor;
+
+        // PDF & image magic bytes override misleading filenames
+        assert_eq!(
+            detect_document_kind(
+                "report.unknown",
+                &mut Cursor::new(b"%PDF-1.7\n...".to_vec())
+            )
+            .unwrap(),
+            ".pdf"
+        );
+        assert_eq!(
+            detect_document_kind(
+                "blob",
+                &mut Cursor::new(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec())
+            )
+            .unwrap(),
+            ".png"
+        );
+
+        // Office ZIP containers (DOCX, XLSX, PPTX, ODT, EPUB)
+        let docx = build_zip(&[SpecEntry::stored("word/document.xml", b"<w:document/>")]);
+        assert_eq!(
+            detect_document_kind("noext", &mut Cursor::new(docx)).unwrap(),
+            ".docx"
+        );
+        let xlsx = build_zip(&[SpecEntry::stored("xl/workbook.xml", b"<workbook/>")]);
+        assert_eq!(
+            detect_document_kind("sheet", &mut Cursor::new(xlsx)).unwrap(),
+            ".xlsx"
+        );
+        let pptx = build_zip(&[SpecEntry::stored(
+            "ppt/presentation.xml",
+            b"<p:presentation/>",
+        )]);
+        assert_eq!(
+            detect_document_kind("deck", &mut Cursor::new(pptx)).unwrap(),
+            ".pptx"
+        );
+        let odt = build_zip(&[SpecEntry::stored(
+            "mimetype",
+            b"application/vnd.oasis.opendocument.text",
+        )]);
+        assert_eq!(
+            detect_document_kind("doc", &mut Cursor::new(odt)).unwrap(),
+            ".odt"
+        );
+        let epub = build_zip(&[SpecEntry::stored("META-INF/container.xml", b"<container/>")]);
+        assert_eq!(
+            detect_document_kind("book", &mut Cursor::new(epub)).unwrap(),
+            ".epub"
+        );
+
+        // Generic ZIP is rejected as not a knowledge document
+        let plain_zip = build_zip(&[SpecEntry::stored("hello.txt", b"hi")]);
+        let zip_err = detect_document_kind("archive.zip", &mut Cursor::new(plain_zip)).unwrap_err();
+        assert_eq!(zip_err.error_type, "KnowledgeIngestError");
+        assert_eq!(zip_err.message, "ZIP archives are not knowledge documents");
+
+        // Corrupt ZIP (local header magic, no EOCD) rejected
+        let corrupt_zip =
+            detect_document_kind("bad.docx", &mut Cursor::new(b"PK\x03\x04broken".to_vec()))
+                .unwrap_err();
+        assert_eq!(corrupt_zip.error_type, "KnowledgeIngestError");
+        assert!(corrupt_zip.message.contains("Invalid ZIP/Office container"));
+
+        // OLE2 magic with known ext vs unrecognized truncated OLE2
+        let mut ole = Vec::from(OLE_MAGIC);
+        ole.resize(512, 0);
+        assert_eq!(
+            detect_document_kind("legacy.doc", &mut Cursor::new(ole.clone())).unwrap(),
+            ".doc"
+        );
+        let bad_ole = detect_document_kind("mystery.bin", &mut Cursor::new(ole)).unwrap_err();
+        assert_eq!(bad_ole.message, "Unrecognized legacy Office document");
+
+        // BOM + RTF + empty + binary rejection
+        assert_eq!(
+            detect_document_kind(
+                "notes.md",
+                &mut Cursor::new(b"\xef\xbb\xbf# Title".to_vec())
+            )
+            .unwrap(),
+            ".md"
+        );
+        assert_eq!(
+            detect_document_kind("doc.bin", &mut Cursor::new(b"  \n{\\rtf1 hello}".to_vec()))
+                .unwrap(),
+            ".rtf"
+        );
+        assert_eq!(
+            detect_document_kind("empty.bin", &mut Cursor::new(Vec::<u8>::new()))
+                .unwrap_err()
+                .message,
+            "Empty file"
+        );
+        let bin_err =
+            detect_document_kind("blob.exe", &mut Cursor::new(vec![0u8; 64])).unwrap_err();
+        assert_eq!(bin_err.message, "Unsupported or binary file type: .exe");
+    }
+
+    #[test]
+    fn test_extract_word_document_text_valid_and_malformed() {
+        use crate::zip_util::test_zip::{build_zip, SpecEntry};
+        use std::io::Cursor;
+
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Hello</w:t><w:tab/><w:t>World</w:t></w:r>
+      <w:del><w:r><w:t>DELETED</w:t></w:r></w:del>
+      <w:moveFrom><w:r><w:t>MOVED</w:t></w:r></w:moveFrom>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Line 1</w:t><w:br/><w:t>Line 2</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let docx = build_zip(&[SpecEntry::deflated("word/document.xml", xml)]);
+        let text = extract_word_document_text(Cursor::new(&docx), 64 * 1024).unwrap();
+        assert_eq!(text, "Hello\tWorld\nLine 1\nLine 2");
+
+        // Budget exceeded
+        let budget_err = extract_word_document_text(Cursor::new(&docx), 16).unwrap_err();
+        assert!(budget_err.message.contains("exceeds byte budget"));
+
+        // Missing word/document.xml
+        let no_doc = build_zip(&[SpecEntry::stored("other.xml", b"<a/>")]);
+        assert_eq!(
+            extract_word_document_text(Cursor::new(&no_doc), 4096)
+                .unwrap_err()
+                .message,
+            "Invalid Word document: main document part missing"
+        );
+
+        // Unexpected root element
+        let wrong_root = build_zip(&[SpecEntry::stored("word/document.xml", b"<workbook/>")]);
+        assert_eq!(
+            extract_word_document_text(Cursor::new(&wrong_root), 4096)
+                .unwrap_err()
+                .message,
+            "Invalid Word document: unexpected main document part"
+        );
+
+        // Missing body element
+        let no_body = build_zip(&[SpecEntry::stored("word/document.xml", b"<w:document/>")]);
+        assert_eq!(
+            extract_word_document_text(Cursor::new(&no_body), 4096)
+                .unwrap_err()
+                .message,
+            "Invalid Word document: document body missing"
+        );
+    }
+
+    #[test]
+    fn test_open_document_and_epub_extraction_and_malformed_fallbacks() {
+        use crate::zip_util::test_zip::{build_zip, SpecEntry};
+        use base64::Engine as _;
+
+        // ODT with heading, list item, table with attribute value fallback & column repeat cap
+        let content_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                         xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+                         xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+  <office:body>
+    <office:text>
+      <text:h>Overview</text:h>
+      <text:p>Intro paragraph</text:p>
+      <text:list-item><text:p>Item one</text:p></text:list-item>
+      <table:table table:name="Metrics">
+        <table:table-row>
+          <table:table-cell><text:p>Metric</text:p></table:table-cell>
+          <table:table-cell office:value="42"/>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell table:number-columns-repeated="500"><text:p>Val</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:text>
+  </office:body>
+</office:document-content>"#;
+        let odt_bytes = build_zip(&[SpecEntry::deflated("content.xml", content_xml)]);
+        let odt_b64 = base64::engine::general_purpose::STANDARD.encode(&odt_bytes);
+        let odt_res = op_open_document_text(&json!({
+            "bytes_b64": odt_b64,
+            "kind": ".odt",
+            "limit": 100_000,
+        }))
+        .unwrap();
+        let odt_text = odt_res["text"].as_str().unwrap();
+        assert!(odt_text.contains("## Overview"));
+        assert!(odt_text.contains("Intro paragraph"));
+        assert!(odt_text.contains("- Item one"));
+        assert!(odt_text.contains("## Table: Metrics"));
+        assert!(odt_text.contains("42"));
+        assert!(odt_res["warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .unwrap()
+            .contains("number-columns-repeated was capped")));
+
+        // ODT missing content.xml
+        let empty_odt = build_zip(&[SpecEntry::stored(
+            "mimetype",
+            b"application/vnd.oasis.opendocument.text",
+        )]);
+        let empty_b64 = base64::engine::general_purpose::STANDARD.encode(&empty_odt);
+        let err = op_open_document_text(&json!({"bytes_b64": empty_b64})).unwrap_err();
+        assert!(err.message.contains("no item named content.xml"));
+
+        // EPUB with explicit spine order (ch2 before ch1)
+        let container_xml = br#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
+        let opf_xml = br#"<package>
+          <manifest>
+            <item id="c1" href="ch1.xhtml"/>
+            <item id="c2" href="sub/../ch2.xhtml"/>
+          </manifest>
+          <spine>
+            <itemref idref="c2"/>
+            <itemref idref="c1"/>
+          </spine>
+        </package>"#;
+        let epub = build_zip(&[
+            SpecEntry::stored("META-INF/container.xml", container_xml),
+            SpecEntry::stored("OEBPS/content.opf", opf_xml),
+            SpecEntry::stored("OEBPS/ch1.xhtml", b"<p>First file</p>"),
+            SpecEntry::stored("OEBPS/ch2.xhtml", b"<p>Spine first</p>"),
+        ]);
+        let epub_b64 = base64::engine::general_purpose::STANDARD.encode(&epub);
+        let epub_res =
+            op_epub_extract_chapters(&json!({"bytes_b64": epub_b64, "limit": 10_000})).unwrap();
+        assert_eq!(epub_res["warnings"].as_array().unwrap().len(), 0);
+        let chs = epub_res["chapters"].as_array().unwrap();
+        assert_eq!(chs.len(), 2);
+        assert_eq!(chs[0]["name"], "OEBPS/ch2.xhtml");
+        assert_eq!(chs[0]["index"], 1);
+        assert_eq!(chs[1]["name"], "OEBPS/ch1.xhtml");
+
+        // EPUB without container.xml falls back to archive HTML order with warning
+        let fallback_epub = build_zip(&[SpecEntry::stored("chap.html", b"<p>Fallback</p>")]);
+        let fb_b64 = base64::engine::general_purpose::STANDARD.encode(&fallback_epub);
+        let fb_res =
+            op_epub_extract_chapters(&json!({"bytes_b64": fb_b64, "limit": 10_000})).unwrap();
+        assert_eq!(
+            fb_res["warnings"][0],
+            "EPUB spine metadata was incomplete; used archive order"
+        );
+        assert_eq!(fb_res["chapters"][0]["name"], "chap.html");
+    }
+
+    #[test]
+    fn test_rtf_encodings_csv_html_pdf_scanned_and_finalize_doc_parser() {
+        // RTF: ignorable destinations, negative \u, cp1252 hex, escaped braces, truncation warning
+        let rtf = br"{\rtf1{\fonttbl{Arial}}{\*\ignoreme secret}Hi\tab\{a\}\~b \'80 \'81 \u-25000? trailing}";
+        let rtf_full = extract_rtf_bytes(rtf, 100);
+        assert_eq!(
+            rtf_full["text"],
+            "Hi\t{a} b \u{20AC} \u{FFFD} \u{9E58} trailing"
+        );
+        assert_eq!(rtf_full["warnings"], json!([]));
+        let rtf_res = extract_rtf_bytes(rtf, 12);
+        assert_eq!(rtf_res["text"].as_str().unwrap().chars().count(), 12);
+        assert_eq!(
+            rtf_res["warnings"][0],
+            "Text was truncated to 12 characters"
+        );
+
+        // BOM multi-encoding decoding (UTF-16LE, UTF-32BE, Latin-1 fallback warning)
+        let utf16le = [0xFFu8, 0xFE, b'A', 0x00, b'B', 0x00];
+        let (dec16, w16) = decode_plaintext_bytes(&utf16le, 100);
+        assert_eq!(dec16, "AB");
+        assert!(w16.is_empty());
+
+        let utf32be = [0x00u8, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, b'Z'];
+        let (dec32, w32) = decode_plaintext_bytes(&utf32be, 100);
+        assert_eq!(dec32, "Z");
+        assert!(w32.is_empty());
+
+        let invalid_utf8_gbk = [0x80u8, 0xFF, 0xFE];
+        let (_, w_latin) = decode_plaintext_bytes(&invalid_utf8_gbk, 100);
+        assert!(w_latin.iter().any(|w| w.contains("decoded as latin-1")));
+
+        // CSV with RFC-4180 quotes, embedded newline, and blank-line multi-block split
+        let csv = "Col1,Col2\n\"a,b\",\"c\"\"d\"\n\nK,V\n1,2\n";
+        let csv_res = delimited_text_bytes(csv.as_bytes(), ".csv", 10_000);
+        let csv_text = csv_res["text"].as_str().unwrap();
+        assert!(csv_text.contains("## Table block 1"));
+        assert!(csv_text.contains("## Table block 2"));
+        assert!(csv_text.contains("a,b"));
+        assert!(csv_text.contains("c\"d"));
+
+        // Uninferrable delimiter produces explicit warning
+        let single_col = delimited_text_bytes(b"onlyonecolumn\nanotherline\n", ".tsv", 10_000);
+        assert!(single_col["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("parsed as tab")));
+
+        // HTML entities, comments, hidden tags, and quoted '>' in attributes
+        let html = r#"<!-- comment --><div data-x="a>b"><style>.x{color:red}</style><p>A &amp; B &#65; &#x42; &unknown;</p></div>"#;
+        assert_eq!(html_fallback_text(html), "A & B A B &unknown;");
+
+        // PDF scanned detector ignores [error] markers and scales threshold by page count
+        let scanned =
+            op_pdf_is_scanned(&json!({"text": "[OCR error: timeout] short", "pages": 3})).unwrap();
+        assert_eq!(scanned["is_scanned"], true);
+        assert_eq!(scanned["visible_len"], 5);
+        let digital = op_pdf_is_scanned(&json!({"text": "a".repeat(200), "pages": 3})).unwrap();
+        assert_eq!(digital["is_scanned"], false);
+
+        // Finalize doc parser: pre_assets failure vs .pptx empty allowed -> post_assets pptx-visual-local
+        let pre_err = op_finalize_doc_parser(&json!({
+            "kind": ".docx",
+            "text": "   ",
+            "method": "text",
+            "warnings": ["corrupt stream"],
+            "stage": "pre_assets"
+        }))
+        .unwrap_err();
+        assert_eq!(pre_err.message, "corrupt stream");
+
+        let pre_pptx = op_finalize_doc_parser(&json!({
+            "kind": ".pptx",
+            "text": "",
+            "method": "pptx",
+            "stage": "pre_assets"
+        }))
+        .unwrap();
+        assert_eq!(pre_pptx["extract_assets"], true);
+
+        let post_visual = op_finalize_doc_parser(&json!({
+            "kind": ".pptx",
+            "text": "",
+            "method": "pptx",
+            "stage": "post_assets",
+            "has_assets": true,
+            "total_pages": 4,
+            "visual_warnings": ["slide 2 low res"]
+        }))
+        .unwrap();
+        assert_eq!(post_visual["method"], "pptx-visual-local");
+        assert_eq!(post_visual["pages"], 4);
+        assert_eq!(post_visual["warnings"], json!(["slide 2 low res"]));
+
+        let post_empty = op_finalize_doc_parser(&json!({
+            "kind": ".pptx",
+            "text": "",
+            "method": "pptx",
+            "stage": "post_assets",
+            "has_assets": false
+        }))
+        .unwrap_err();
+        assert_eq!(
+            post_empty.message,
+            "No searchable text or visuals could be extracted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_op_delimited_text_and_op_extract_rtf_read_bounded_with_limit() {
+        use std::io::Write;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = DirGuard(
+            std::env::temp_dir().join(format!("tofu-ingest-bounded-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let write_large = |name: &str, prefix: &[u8], fill_byte: u8, total_fill: usize| {
+            let path = dir.0.join(name);
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(prefix).unwrap();
+            let chunk = vec![fill_byte; 4096];
+            let mut left = total_fill;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                f.write_all(&chunk[..n]).unwrap();
+                left -= n;
+            }
+            path
+        };
+
+        let total_fill = 4 * 1024 * 1024usize;
+
+        // 1. Regular-file reads truncate cleanly with limit (byte-read bounds are
+        //    asserted via CountingReader in test_bounded_delimited_and_rtf_reader_edge_cases).
+        let csv_path = write_large("sample.csv", b"a,b\n1,2\n3,4\n", b'x', total_fill);
+        let csv_res = op_delimited_text(&json!({
+            "path": csv_path.to_str().unwrap(),
+            "kind": ".csv",
+            "limit": 20
+        }))
+        .unwrap();
+        assert!(csv_res["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Text truncated")));
+
+        let rtf_path = write_large(
+            "sample.rtf",
+            br"{\rtf1{\fonttbl{Arial}}Hello world ",
+            b'a',
+            total_fill,
+        );
+        let rtf_res = op_extract_rtf(&json!({
+            "path": rtf_path.to_str().unwrap(),
+            "limit": 11
+        }))
+        .unwrap();
+        assert_eq!(rtf_res["text"], "Hello world");
+        assert_eq!(
+            rtf_res["warnings"],
+            json!(["Text was truncated to 11 characters"])
+        );
+
+        // 2. Writerless FIFO paths must be rejected promptly without blocking.
+        let fifo = dir.0.join("stream");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let assert_rejects_fifo =
+            |label: &str, f: fn(&Value) -> StudioResult<Value>, body: Value| {
+                let (tx, rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let _ = tx.send(f(&body));
+                });
+                let err = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_else(|_| panic!("{label} blocked opening writerless FIFO"))
+                    .expect_err("FIFO payload path must be rejected");
+                let _ = handle.join();
+                assert_eq!(err.error_type, "OSError", "{label}");
+                assert!(
+                    err.message.contains("not a regular file"),
+                    "{label}: {}",
+                    err.message
+                );
+            };
+
+        assert_rejects_fifo(
+            "op_delimited_text",
+            op_delimited_text,
+            json!({"path": fifo.to_str().unwrap(), "kind": ".csv", "limit": 20}),
+        );
+        assert_rejects_fifo(
+            "op_extract_rtf",
+            op_extract_rtf,
+            json!({"path": fifo.to_str().unwrap(), "limit": 11}),
+        );
+    }
+
+    #[test]
+    fn test_bounded_delimited_and_rtf_reader_edge_cases() {
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            max_chunk: usize,
+            bytes_read: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = buf
+                    .len()
+                    .min(self.max_chunk)
+                    .min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        // Delimited text: exact byte cap + UTF-8 multi-byte boundary split must NOT fall back to Latin-1.
+        // 2 ASCII bytes + 40 3-byte CJK chars = 122 bytes; limit=10 -> cap=52 -> 2 + 16*3 + 2 split bytes.
+        let mut utf8_csv = b"a,".to_vec();
+        for _ in 0..40 {
+            utf8_csv.extend_from_slice("七".as_bytes());
+        }
+        let mut r = CountingReader {
+            data: utf8_csv,
+            pos: 0,
+            max_chunk: 4096,
+            bytes_read: 0,
+        };
+        let raw = read_bounded_delimited(&mut r, 10).unwrap();
+        assert_eq!(r.bytes_read, 53); // 4 + 4*(10+2) + 1 probe byte
+        let (decoded, warnings) = decode_plaintext_bytes(&raw, 10);
+        assert_eq!(decoded, format!("a,{}", "七".repeat(8)));
+        assert!(
+            !warnings.iter().any(|w| w.contains("latin-1")),
+            "{warnings:?}"
+        );
+        assert!(warnings.iter().any(|w| w.contains("Text truncated")));
+
+        // UTF-16LE surrogate pair split at cap boundary stays valid UTF-16LE.
+        let mut utf16 = vec![0xFFu8, 0xFE, b'A', 0x00, b',', 0x00];
+        for _ in 0..40 {
+            utf16.extend_from_slice(&[0x3D, 0xD8, 0x00, 0xDE]); // U+1F600
+        }
+        let mut r16 = CountingReader {
+            data: utf16,
+            pos: 0,
+            max_chunk: 4096,
+            bytes_read: 0,
+        };
+        let raw16 = read_bounded_delimited(&mut r16, 10).unwrap();
+        assert_eq!(r16.bytes_read, 53);
+        let (dec16, w16) = decode_plaintext_bytes(&raw16, 10);
+        assert_eq!(dec16, format!("A,{}", "😀".repeat(8)));
+        assert!(!w16.iter().any(|w| w.contains("latin-1")), "{w16:?}");
+
+        // RTF streaming matches slice extraction even with 1-byte chunks and trailing whitespace/newlines.
+        let rtf = br"{\rtf1  \par\par\par {\fonttbl{Arial}}a\par\par\par\par b   \u19971?  }";
+        let expected_full = extract_rtf_bytes(rtf, 100);
+        let mut rr = CountingReader {
+            data: rtf.to_vec(),
+            pos: 0,
+            max_chunk: 1,
+            bytes_read: 0,
+        };
+        assert_eq!(extract_rtf_reader(&mut rr, 100).unwrap(), expected_full);
+        assert_eq!(expected_full["text"], "a\n\nb   七");
+        assert_eq!(expected_full["warnings"], json!([]));
+
+        // RTF trailing whitespace alone must not trigger truncation warning.
+        let rtf_ws = br"{\rtf1 Hello          \par\par\par}";
+        let mut rws = CountingReader {
+            data: rtf_ws.to_vec(),
+            pos: 0,
+            max_chunk: 3,
+            bytes_read: 0,
+        };
+        let ws_res = extract_rtf_reader(&mut rws, 5).unwrap();
+        assert_eq!(ws_res["text"], "Hello");
+        assert_eq!(ws_res["warnings"], json!([]));
+
+        // RTF limit=0: whitespace-only is not truncated, non-ws is truncated.
+        assert_eq!(extract_rtf_bytes(br"{\rtf1   }", 0)["warnings"], json!([]));
+        assert_eq!(
+            extract_rtf_bytes(br"{\rtf1  x}", 0)["warnings"],
+            json!(["Text was truncated to 0 characters"])
+        );
+
+        // RTF reader stops after first chunk when limit is exceeded on a large stream.
+        let mut big_rtf = br"{\rtf1 Hello world ".to_vec();
+        big_rtf.resize(128 * 1024, b'z');
+        let mut rbig = CountingReader {
+            data: big_rtf,
+            pos: 0,
+            max_chunk: 4096,
+            bytes_read: 0,
+        };
+        let big_res = extract_rtf_reader(&mut rbig, 5).unwrap();
+        assert_eq!(rbig.bytes_read, 4096);
+        assert_eq!(big_res["text"], "Hello");
+        assert_eq!(
+            big_res["warnings"],
+            json!(["Text was truncated to 5 characters"])
+        );
     }
 }

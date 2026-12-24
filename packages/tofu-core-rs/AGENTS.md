@@ -1,57 +1,65 @@
-# tofu-core-rs: core-loop prototype and execution engine
+# tofu-core-rs
 
-Two owners share this standalone crate:
+## Resident execution owner
 
-- The evidence prototype (`canonical.rs`, `wire.rs`, `provider.rs`,
-  `round.rs`, `store.rs`, `tools.rs`, binary `tofu-core-rs`): an agent round
-  benchmarked against Python (`docs/RUST_REWRITE_EVIDENCE.md`, "Core loop
-  prototype"). The request/stream wire (P4-wire) grows here too.
-- The Phase 4 execution engine (`src/engine/`, binary `tofu-engine`): the
-  Rust owner of a Turn's loop, settlement, tool effects, fallback,
-  checkpoints and compaction admission. Not routed: nothing in the product
-  spawns it until the strangler route opens (`docs/RUST_REWRITE_EVIDENCE.md`,
-  "Phase 4"). `src/engine/mod.rs` maps its modules to the Python owners.
+`src/engine/` (`src/engine/AGENTS.md`) owns model rounds, tool effects,
+settlement, fallback, checkpoints and compaction admission. The production
+execution host (`packages/tofu-server/src/execution_host/`) invokes the engine
+for a storage-owned attempt. `src/engine/serve.rs` composes the worker, provider
+transport, active Turn registry and private command-control interface. Personal
+Antigravity execution (`src/engine/serve/antigravity.rs`) uses
+`tofu_oauth::antigravity` for the non-secret CLI/account checks; the OAuth
+crate owns that provider metadata.
 
-Rules:
+- `session.rs` owns ordered model and tool rounds. Keep execution effects,
+  cancellation, receipts and replay in that owner.
+- `ports.rs` defines the engine's I/O boundaries. `storage_v2/` adapts durable
+  effects to the selected authority through `tofu-storage-client`. Keep
+  transport, provider credentials and durable ownership at those boundaries.
+- `src/engine/tools/` owns native tool registration and dispatch, including
+  `tools/domain_cli.rs` (15 linked pure-Rust domain crates in-process, zero
+  subprocess spawn), decomposed `tools/web/` (8 modules: `mod`, `http_wire`,
+  `http_fetch`, `extract`, `fetch_tool`, `search_tool`,
+  `tests_archive_and_recovery`, `tests_search_and_extract`), and decomposed
+  `tools/router_channel_watchdog/` (10 modules: `mod`, `router_projects`,
+  `router_routing`, `router_governance`, `channel_threads`, `channel_send`,
+  `channel_outbox`, `watchdog_snapshot`, `watchdog_signals`, `watchdog_actions`).
+  Keep one canonical result settlement path and use generated `tofu_contracts`
+  events for execution, SSE and inspector projections.
+- `packages/tofu-server/` composes the public API. Public route behavior
+  belongs to `packages/tofu-front-rs/host`. Verify the public entry point
+  when changing a resident capability, including a named private control
+  operation used by that entry point.
 
-- `canonical.rs`/`reasoning.rs`/`route.rs`/`schema.rs`/`tool_wire.rs`/
-  `call_ids.rs`/`wire.rs` port `lib/llm/body` and `prepare_request` (reasoning
-  compilation, cache markers, tool-name budget, gateway traits, tool-schema
-  preflight with MFJS, Tool Search projection, tool-call IDs); Python is the
-  oracle. An input the port does not cover returns `Error::Unsupported`,
-  never guessed bytes; a Python exception is reproduced as `Error::Raised`.
-  The maintained seed-catalog text/API-key tranche must stay ported
-  (`tests/catalog_golden.rs`); this does not certify images, reasoning
-  history, OAuth or all routes/features of those models. Cutover gaps remain
-  owned in `docs/RUST_REWRITE_EVIDENCE.md`.
-  Change Python first, then regenerate every fixture (`scripts/gen_*_golden.py`:
-  wire, catalog, tool_schema, tool_search, stream), run
-  `scripts/differential.py` and
-  `benchmarks/harness_perf/byte_identity.py OUT --rust BIN` (all 75 lines).
-  `tests/llm/test_core_rs_wire_oracle.py` fails while a fixture is stale.
-- `store.rs` uses `tofu_db::protocol` framing and
-  `tofu_db::daemon::derive_auth_token`; do not copy engine types.
-- The engine core is sans-IO: side effects only through `engine/ports.rs`;
-  storage through the storage.v2 client (`packages/tofu-storage-client`),
-  events only through the generated `tofu_contracts` events_v1 types. Policy
-  modules are pure; each easy-to-lose row they keep has a test naming the
-  row and the Python test it mirrors. `tofu-engine` exposes `parity` (scripted
-  replay), `process-recovery` (storage-backed SIGKILL/reopen crash recovery),
-  and `serve` (the resident `conversation-attempt` execution host + loopback
-  `command_control_v1` control server + `rustls` outbound streaming provider
-  transport; not yet spawned by `tofu-manager` until Wave 4 opens the route).
-- Engine parity uses the adopted shared harness (`tests/rust_parity/`,
-  provenance in its README). Its former source-bound `--after-build` entry is
-  temporarily unavailable; see that README for the original command and the
-  local debugging alternative, which does not establish equivalent provenance.
-  `engine_session_golden` replays the Python golden;
-  no behavioural differences are suppressed. After an intended Python
-  change, regenerate through `python3 -m
-  tests.rust_parity_engine.generate_golden --output
-  packages/tofu-core-rs/tests/fixtures/engine_session_golden.json`.
-  Same-process replay is not crash evidence: `process_faults` requires a
-  real authority receipt and fresh-process resume and stays red without them.
-- Standalone manifest and lock like `packages/tofu-db`. In this crate run
-  `cargo test --locked --offline`, `cargo clippy --locked --offline
-  --all-targets -- -D warnings` and `cargo fmt --check` locally
-  (`docs/RUST_BUILDS.md`).
+The engine binary exposes `serve`, `parity` for scripted replay and
+`process-recovery` for storage-backed crash recovery. `docs/modules/task_engine.md`
+records the runtime design and `docs/DEFENSIVE_PATTERNS.md` owns lifecycle rules.
+
+## Wire and replay fixtures
+
+The `tofu-engine` binary and `canonical.rs`, `reasoning.rs`,
+`route.rs`, `schema.rs`, `tool_wire.rs`, `call_ids.rs` and `wire.rs` keep the
+retained wire, reasoning and tool-call replay evidence. `tests/catalog_golden.rs`
+covers its declared model tranche. The runtime admission policy for new models
+remains in `docs/MODEL_REGISTRATION.md`.
+
+Use `Error::Unsupported` for unavailable wire representations and preserve
+`Error::Raised` for a classified upstream failure. Change the owning
+Rust contract first. Keep stable replay fixtures as executable evidence.
+`src/engine/storage_v2.rs` (and `src/engine/storage_v2/`) uses the existing
+`storage.v2` protocol frames and authentication token derivation via
+`tofu-storage-client`.
+
+## Local verification
+
+Run from the unified root workspace:
+`cargo test --locked --offline -p tofu-core-rs`,
+`cargo clippy --locked --offline -p tofu-core-rs --all-targets -- -D warnings`,
+and `cargo fmt -p tofu-core-rs -- --check`. `make test-engine-recovery` runs the
+real resident recovery lane. Start with the smallest relevant test and expand
+to the neighboring owner and composed HTTP path.
+
+`engine_session_golden` checks same-process replay. `process_faults` requires
+a durable authority receipt followed by verification from a fresh process.
+Parity fixtures live in `tests/rust_parity_engine/cases.jsonl`; build and
+evidence policy live in `docs/RUST_BUILDS.md` and `docs/RUST_REWRITE_EVIDENCE.md`.

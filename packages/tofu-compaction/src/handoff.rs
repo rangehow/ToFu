@@ -1,4 +1,4 @@
-//! Compaction handoff carriers, phase classification & batch checks (`_handoff.py`).
+//! Compaction handoff carriers, phase classification & batch checks (`_handoff`).
 
 use std::collections::HashSet;
 
@@ -103,7 +103,21 @@ pub fn make_compaction_handoff(
             Value::String(scheduled_request_id.to_owned()),
         );
     }
-    let content = format!("{head}{summary}\n</compaction_handoff>");
+    // Strip accidental nested <compaction_handoff> wrapper tags so successive
+    // handoffs never accumulate duplicate boilerplate envelopes.
+    let trimmed_summary = summary.trim();
+    let clean_summary = trimmed_summary
+        .strip_prefix("<compaction_handoff>")
+        .and_then(|rest| rest.strip_suffix("</compaction_handoff>"))
+        .map(str::trim)
+        .map(|inner| {
+            inner
+                .strip_prefix(HANDOFF_GUIDANCE)
+                .map(str::trim)
+                .unwrap_or(inner)
+        })
+        .unwrap_or(summary);
+    let content = format!("{head}{clean_summary}\n</compaction_handoff>");
     Ok(json!({
         "role": "user",
         "_isMeta": true,

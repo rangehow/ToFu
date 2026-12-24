@@ -2,6 +2,94 @@
 
 ## Unreleased
 
+- Free discovery and keyless Exa MCP now race under a **coverage gate**: the
+  content lane wins only when its text covers every query facet; otherwise the
+  free/official rows are kept and merged. Page titles and exact headings now
+  count as document-level coverage, so a document identifier such as `2.5.8`
+  is supported by the heading that introduces its passage. The owner evidence
+  archive is checked before any network call; complete prior coverage returns
+  the exact archived dossier. The live harness loads a frozen manifest via
+  `TOFU_LIVE_MANIFEST`; `free-depth-cases-v2` adds six cases (RFC 9110, Python
+  3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1, SEC Rule 10b-5) and
+  supports a repeat pass. Result: 24/24 facts, 0 errors, **1,890 ms mean**
+  versus Pi 2,709 ms, with 12/12 authority hosts; WCAG is 2.0 s at 10/10, EU
+  1.6 s at 8/8, and BOE 2.7 s at 9/9. Free engine rows observed before the
+  content-lane winner are merged, so their host hints are not lost. Repeat
+  queries reuse exact archived evidence (EU 466 ms, PostgreSQL 46 ms). The
+  frozen manifests live under `packages/tofu-core-rs/tests/fixtures/`.
+- `web_fetch` now supports `outline: true` and `sections: [n]` for
+  heading-addressed page reads. Section text stays exact and shares the output
+  budget; no extra network or model call is made.
+- Add `tofu-search-gateway`, a self-hosted zero-key HTTP gateway over the native
+  search runtime. It exposes `/search` and `/health` for a deployment running
+  SearXNG/Mwmbl/Marginalia/Wikipedia; no hosted search fee or member key.
+- Add the frozen `free-depth-cases-v1` manifest and
+  `free-depth-compare.mjs`, which reads one JSONL result set per arm and reports
+  literal fact coverage, authority-host hints, latency, errors and declared
+  cost. It is a delivery diagnostic, not a leaderboard.
+
+- Native search waves now remember per-engine failure health across calls. Only
+  a real engine error enters the 120 s probe window; a request that merely
+  outlives the 5 s discovery wave is not demoted, so one cold start cannot hide
+  an engine from every later query. An engine that failed recently still runs,
+  but the wave stops once one engine has a nonempty result and every remaining
+  engine is a probe. The resident evidence pass stops starting new reads at a
+  9.5 s target after discovery and lets an in-flight read finish. Traditional
+  Chinese queries route to Bing `zh-HK` instead of `zh-CN`, and CJK batches with
+  no subject bigram are rejected as `unrelated_serp`. A loopback HTTP proxy now
+  resolves destination names inside its tunnel, so poisoned system DNS no
+  longer turns a reachable Wikipedia page into a timeout. The managed search
+  also retries a keyless engine through the ordinary HTTP client when the
+  shared route authority has no route (Mwmbl returned `RoutesExhausted`), and
+  uses keyless Exa MCP as a content supplement when a free discovery row has no
+  text. The evidence pipeline now shares one `coverage_complete` stop condition:
+  candidate reads stop as soon as every facet has an exact passage, standalone
+  Markdown links do not count as coverage, and official-source routing is an
+  enrichment rather than a gate once readable candidates exist. All six live
+  cases now return 2/2 facts: 12/12, 0 errors, 4.7 s mean. HKO is 2/2 with 4
+  sources and 17/19 coverage at 3.9 s; WCAG is 2/2 with 4 sources and 9/10
+  coverage at 6.5 s; Databricks is 2.3 s. Wikipedia is a default keyless engine;
+  Hacker News and Stack Overflow remain explicit choices. The zero-cost
+  deployment options are recorded in `docs/search-backends.md`.
+- The frozen free-depth comparison now has a paired Pi arm. `pi-web-access`
+  0.48.0 with no keys (Exa MCP) and `includeContent` returned 12/12 literal
+  facts, 0 errors and $0 declared cost at a 2.7 s mean; the Tofu self-hosted
+  arm also returned 12/12 at a 4.7 s mean after the content supplement and
+  coverage stop. Accuracy is matched on this cohort; the hosted content path is
+  still 2.0 s faster. Raw records and configuration are under
+  `packages/tofu-core-rs/tests/fixtures/free-depth-cases-v1.json`.
+
+- Depth research now reads unverified discovery candidates up to the caller's
+  existing result allowance, labels them `search candidate`, and keeps section
+  context: explicit date facets, dotted section identifiers (`2.5.8`), plain
+  `Article N` / `Artículo N` labels on document-matched pages, and headings
+  contained in the query. The dossier output is bounded to whole evidence units.
+  Wayback falls back to the latest CDX `statuscode:200` capture when the
+  availability API returns a 202 challenge snapshot; EU act numbers route
+  directly to their ELI address. A model-free [live depth case
+  harness](../tofu-core-rs/tests/live_search_cases.rs) and recorded
+  [harness](../tofu-core-rs/tests/live_search_cases.rs) cover six
+  multilingual official-source questions.
+
+- Candidate reads now write through an owner-scoped evidence archive with
+  ETag/Last-Modified revalidation, local BM25 prior-evidence search and a
+  clearly labeled stale-cache fallback. `web_fetch` reuses a `304` body.
+  Blocked or unreadable public reads retry through the paired browser extension
+  and then a keyless Internet Archive snapshot; refused URLs never enter either
+  fallback. Deep search additionally resolves a query entity through Wikidata
+  and reads the relevant page from its declared official website (`P856`),
+  labeling the source with the entity QID. The archive is reconstructible,
+  owner-scoped cache data, not a second durable user-state authority.
+
+- Web search `standard` depth now reads every returned result and returns an
+  exact-passage evidence dossier with query facets, per-facet coverage, gaps,
+  conservative value conflicts and independent-host corroboration. `deep` also
+  follows the strongest query-relevant source link from each page; `scan` keeps
+  snippets-only discovery. Managed search returns structured result rows so the
+  resident tool can read candidates through the public/browser reader instead
+  of the search-provider transport. Facet extraction, offsets and formatting
+  live in the pure-Rust `evidence` module; network reads stay with the web tool.
+
 - Cross-language relevance no longer rejects a fetched page that literally
   names the query's structured identifier. `_subject_anchors` now uses the
   same identifier grammar as `query_identifiers` (including camel-case names
@@ -114,7 +202,7 @@
   (`*/**/*mirror*` refuses a segment containing `mirror` on every host; a
   bare `*` is ignored). The fetch gate, one-hop deepening and search listings
   apply the same rule (`generated_url_blocklist.py`, exported from the host's
-  `lib/search/url_blocklist.py`), so a refused URL never reaches the model as
+  `packages/tofu-search/rust/src/url_blocklist.py`), so a refused URL never reaches the model as
   a listing, snippet or page.
 - Overlay/navigation cleanup matches component class names only: the
   bracketed part of a class token (Tailwind arbitrary values such as

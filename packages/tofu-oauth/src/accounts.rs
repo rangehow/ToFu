@@ -7,9 +7,14 @@ use serde_json::{json, Map, Value};
 
 use crate::cloaking::managed_specs_json;
 use crate::error::OAuthError;
-use crate::json_util::{py_is_printable, py_str_or_empty, safe_expiry_f64, sha256_hex};
+use crate::json_util::{
+    constant_time_eq, py_is_printable, py_str_or_empty, safe_expiry_f64, sha256_hex,
+};
+use crate::jwt::account_fingerprint;
+use crate::pkce::generate_prefixed_id;
 use crate::subscriptions::{
-    canonical_subscription_id, companion_api_preset, companion_credit_provider_id, tier_selections,
+    canonical_subscription_id, companion_api_preset, companion_credit_provider_id,
+    resolve_companion_base_url, selectable_tier_names, tier_selections, validate_tier,
     LOCAL_CLI_METHOD, PLAN_KEY_METHOD,
 };
 
@@ -1235,6 +1240,732 @@ pub fn issued_for_account_row(
     }))
 }
 
+fn missing_account_err() -> OAuthError {
+    OAuthError::model_routing("Subscription account unavailable")
+        .with_kind("subscription_account_unavailable")
+}
+
+/// Complete an OAuth account flow (`SubscriptionAccounts.complete`).
+pub fn accounts_complete_oauth(
+    rows: &[Value],
+    namespace: &str,
+    account_id: &str,
+    reauth: bool,
+    method: &str,
+    verified_subject: &str,
+    expires_at: &Value,
+    secret_reference: &str,
+) -> Result<Vec<Value>, OAuthError> {
+    if verified_subject.is_empty() {
+        return Err(missing_account_err());
+    }
+    let subject = account_fingerprint(verified_subject);
+    let mut out: Vec<Value> = rows.to_vec();
+    if reauth {
+        let Some(row) = out.iter_mut().find_map(|item| {
+            let obj = item.as_object_mut()?;
+            if obj.get("provider").and_then(Value::as_str) == Some(namespace)
+                && obj.get("account_id").and_then(Value::as_str) == Some(account_id)
+            {
+                Some(obj)
+            } else {
+                None
+            }
+        }) else {
+            return Err(missing_account_err());
+        };
+        let existing_fp = row
+            .get("subject_fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !constant_time_eq(existing_fp.as_bytes(), subject.as_bytes()) {
+            return Err(missing_account_err());
+        }
+        row.insert("expires_at".to_owned(), expires_at.clone());
+        row.insert(
+            "secret_reference".to_owned(),
+            Value::String(secret_reference.to_owned()),
+        );
+    } else {
+        let dup = out.iter().filter_map(Value::as_object).any(|r| {
+            r.get("provider").and_then(Value::as_str) == Some(namespace)
+                && r.get("subject_fingerprint").and_then(Value::as_str) == Some(subject.as_str())
+        });
+        if dup {
+            return Err(
+                OAuthError::model_routing("Subscription account already linked")
+                    .with_kind("subscription_account_exists"),
+            );
+        }
+        out.push(json!({
+            "provider": namespace,
+            "account_id": account_id,
+            "subject_fingerprint": subject,
+            "alias": "",
+            "is_default": false,
+            "secret_reference": secret_reference,
+            "method": method,
+            "credential_id": "",
+            "expires_at": expires_at,
+        }));
+    }
+    Ok(out)
+}
+
+/// Bind or update a verified local CLI profile row (`SubscriptionAccounts.bind_local_cli`).
+pub fn accounts_bind_local_cli(
+    rows: &[Value],
+    namespace: &str,
+    verified_subject: &str,
+    verified_at: f64,
+) -> Result<Value, OAuthError> {
+    if verified_subject.is_empty() || !verified_at.is_finite() || verified_at <= 0.0 {
+        return Err(missing_account_err());
+    }
+    let subject = account_fingerprint(verified_subject);
+    let mut out: Vec<Value> = rows.to_vec();
+    if let Some(row) = out.iter_mut().find_map(|item| {
+        let obj = item.as_object_mut()?;
+        if obj.get("provider").and_then(Value::as_str) == Some(namespace)
+            && obj.get("method").and_then(Value::as_str) == Some("local_cli")
+        {
+            Some(obj)
+        } else {
+            None
+        }
+    }) {
+        row.insert("subject_fingerprint".to_owned(), Value::String(subject));
+        row.insert("expires_at".to_owned(), json!(verified_at));
+        row.insert("is_default".to_owned(), Value::Bool(true));
+        let aid = py_str_or_empty(row.get("account_id"));
+        return Ok(json!({"rows": out, "account_id": aid}));
+    }
+    let aid = generate_prefixed_id("oa_", 16)?;
+    out.push(json!({
+        "provider": namespace,
+        "account_id": aid,
+        "subject_fingerprint": subject,
+        "secret_reference": "",
+        "alias": "",
+        "is_default": true,
+        "expires_at": verified_at,
+        "method": "local_cli",
+        "credential_id": "",
+    }));
+    Ok(json!({"rows": out, "account_id": aid}))
+}
+
+/// Clear local CLI account rows (`SubscriptionAccounts.clear_local_cli`).
+pub fn accounts_clear_local_cli(rows: &[Value], namespace: &str) -> Value {
+    let remaining: Vec<Value> = rows
+        .iter()
+        .filter(|item| {
+            let Some(obj) = item.as_object() else {
+                return true;
+            };
+            obj.get("provider").and_then(Value::as_str) != Some(namespace)
+                || obj.get("method").and_then(Value::as_str) != Some("local_cli")
+        })
+        .cloned()
+        .collect();
+    let changed = remaining.len() != rows.len();
+    json!({"rows": remaining, "changed": changed})
+}
+
+/// Check duplicate subject fingerprint against existing rows and legacy plan subjects.
+pub fn accounts_check_duplicate_subject(
+    rows: &[Value],
+    subject: &str,
+    exclude_account_id: Option<&str>,
+    legacy_subjects: &[String],
+    is_credit: bool,
+) -> Result<(), OAuthError> {
+    let dup_row = rows.iter().filter_map(Value::as_object).any(|r| {
+        r.get("subject_fingerprint").and_then(Value::as_str) == Some(subject)
+            && exclude_account_id
+                .is_none_or(|ex| r.get("account_id").and_then(Value::as_str) != Some(ex))
+    });
+    let dup_legacy = legacy_subjects.iter().any(|s| s == subject);
+    if dup_row || dup_legacy {
+        let msg = if is_credit {
+            "Companion API credit key already linked"
+        } else {
+            "Subscription account already linked"
+        };
+        return Err(OAuthError::model_routing(msg).with_kind("subscription_account_exists"));
+    }
+    Ok(())
+}
+
+/// Attach a newly staged plan or companion API-credit credential & account row.
+pub fn accounts_apply_plan_add(
+    document: &Value,
+    rows: &[Value],
+    provider: &str,
+    namespace: &str,
+    subject: &str,
+    alias: Option<&Value>,
+    credential_id: &str,
+    secret_reference: &str,
+    key_hint: &str,
+    is_credit: bool,
+) -> Result<Value, OAuthError> {
+    let clean_alias = validate_alias(alias)?;
+    let target_pid = if is_credit {
+        companion_credit_provider_id(provider)
+    } else {
+        provider.to_owned()
+    };
+    let mut cred = build_credential(document, &target_pid, credential_id, secret_reference)?;
+    if let Some(obj) = cred.as_object_mut() {
+        obj.insert("key_hint".to_owned(), Value::String(key_hint.to_owned()));
+    }
+    let mut doc = document.clone();
+    if let Some(creds) = doc
+        .as_object_mut()
+        .and_then(|d| d.get_mut("credentials"))
+        .and_then(Value::as_array_mut)
+    {
+        creds.push(cred);
+    }
+    let account_id = account_id_for_credential(&target_pid, credential_id);
+    let method = if is_credit {
+        CREDIT_ACCOUNT_METHOD
+    } else {
+        ACCOUNT_METHOD
+    };
+    let scope = account_default_scope(method);
+    let has_default = rows.iter().filter_map(Value::as_object).any(|r| {
+        r.get("is_default").and_then(Value::as_bool) == Some(true)
+            && account_default_scope(r.get("method").and_then(Value::as_str).unwrap_or("")) == scope
+    });
+    let mut out_rows = rows.to_vec();
+    out_rows.push(json!({
+        "provider": namespace,
+        "account_id": account_id,
+        "subject_fingerprint": subject,
+        "secret_reference": "",
+        "alias": clean_alias,
+        "is_default": !has_default,
+        "expires_at": 0,
+        "method": method,
+        "credential_id": credential_id,
+    }));
+    Ok(json!({
+        "document": doc,
+        "rows": out_rows,
+        "account_id": account_id,
+    }))
+}
+
+/// Apply rekey mutation for a plan or companion API-credit credential & row.
+pub fn accounts_apply_plan_rekey(
+    document: &Value,
+    rows: &[Value],
+    provider: &str,
+    namespace: &str,
+    account_id: &str,
+    credential_id: &str,
+    subject: &str,
+    alias: Option<&Value>,
+    has_alias: bool,
+    secret_reference: &str,
+    key_hint: &str,
+    is_credit: bool,
+    effective_base_url: Option<&str>,
+) -> Result<Value, OAuthError> {
+    let mut doc = document.clone();
+    if is_credit {
+        if let Some(url) = effective_base_url.filter(|s| !s.is_empty()) {
+            doc = update_credit_base_url_in_document(&doc, provider, url);
+        }
+    }
+    let mut out_rows = rows.to_vec();
+    let method = if is_credit {
+        CREDIT_ACCOUNT_METHOD
+    } else {
+        ACCOUNT_METHOD
+    };
+    let row_idx = out_rows
+        .iter()
+        .position(|r| r.get("account_id").and_then(Value::as_str) == Some(account_id));
+    let idx = match row_idx {
+        Some(i) => i,
+        None => {
+            out_rows.push(json!({
+                "provider": namespace,
+                "account_id": account_id,
+                "subject_fingerprint": subject,
+                "secret_reference": "",
+                "alias": "",
+                "is_default": false,
+                "expires_at": 0,
+                "method": method,
+                "credential_id": credential_id,
+            }));
+            out_rows.len() - 1
+        }
+    };
+    if let Some(row_obj) = out_rows[idx].as_object_mut() {
+        if has_alias {
+            row_obj.insert("alias".to_owned(), Value::String(validate_alias(alias)?));
+        }
+        row_obj.insert(
+            "subject_fingerprint".to_owned(),
+            Value::String(subject.to_owned()),
+        );
+    }
+    let mut old_reference = String::new();
+    if let Some(creds) = doc
+        .as_object_mut()
+        .and_then(|d| d.get_mut("credentials"))
+        .and_then(Value::as_array_mut)
+    {
+        if let Some(cred_obj) = creds
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+            .find(|c| c.get("credential_id").and_then(Value::as_str) == Some(credential_id))
+        {
+            old_reference = py_str_or_empty(cred_obj.get("secret_reference"));
+            cred_obj.insert(
+                "secret_reference".to_owned(),
+                Value::String(secret_reference.to_owned()),
+            );
+            cred_obj.insert("key_hint".to_owned(), Value::String(key_hint.to_owned()));
+        }
+    }
+    Ok(json!({
+        "document": doc,
+        "rows": out_rows,
+        "old_reference": old_reference,
+    }))
+}
+
+/// Apply rename/default/remove across credit, plan, and OAuth account branches.
+pub fn accounts_apply_update(
+    document: &Value,
+    rows: &[Value],
+    provider: &str,
+    namespace: &str,
+    account_id: &str,
+    action: &str,
+    alias: Option<&Value>,
+    branch: &str,
+    credential: Option<&Map<String, Value>>,
+    legacy_subject: Option<&str>,
+) -> Result<Value, OAuthError> {
+    if !matches!(action, "rename" | "default" | "remove") {
+        return Err(OAuthError::value_error(
+            "Unknown subscription account command",
+        ));
+    }
+    let mut out_rows = rows.to_vec();
+    let mut out_doc: Option<Value> = None;
+    let mut cleanup: Vec<String> = Vec::new();
+    let mut remove_provider_id: Option<String> = None;
+
+    if branch == "credit" || branch == "plan" {
+        let Some(cred) = credential else {
+            return Err(missing_account_err());
+        };
+        let cred_id = py_str_or_empty(cred.get("credential_id"));
+        let is_credit = branch == "credit";
+        let method = if is_credit {
+            CREDIT_ACCOUNT_METHOD
+        } else {
+            ACCOUNT_METHOD
+        };
+        let scope = account_default_scope(method);
+
+        if action == "rename" || action == "default" {
+            let row_idx = out_rows
+                .iter()
+                .position(|r| r.get("account_id").and_then(Value::as_str) == Some(account_id));
+            let idx = match row_idx {
+                Some(i) => i,
+                None => {
+                    out_rows.push(json!({
+                        "provider": namespace,
+                        "account_id": account_id,
+                        "subject_fingerprint": legacy_subject.unwrap_or(""),
+                        "secret_reference": "",
+                        "alias": "",
+                        "is_default": false,
+                        "expires_at": 0,
+                        "method": method,
+                        "credential_id": cred_id,
+                    }));
+                    out_rows.len() - 1
+                }
+            };
+            if action == "rename" {
+                let clean = validate_alias(alias)?;
+                if let Some(obj) = out_rows[idx].as_object_mut() {
+                    obj.insert("alias".to_owned(), Value::String(clean));
+                }
+            } else {
+                let target_provider = out_rows[idx]
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or(namespace)
+                    .to_owned();
+                for (i, item) in out_rows.iter_mut().enumerate() {
+                    if let Some(obj) = item.as_object_mut() {
+                        if obj.get("provider").and_then(Value::as_str)
+                            == Some(target_provider.as_str())
+                            && account_default_scope(
+                                obj.get("method").and_then(Value::as_str).unwrap_or(""),
+                            ) == scope
+                        {
+                            obj.insert("is_default".to_owned(), Value::Bool(i == idx));
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut doc = document.clone();
+            if let Some(creds) = doc
+                .as_object_mut()
+                .and_then(|d| d.get_mut("credentials"))
+                .and_then(Value::as_array_mut)
+            {
+                creds.retain(|c| {
+                    c.get("credential_id").and_then(Value::as_str) != Some(cred_id.as_str())
+                });
+            }
+            out_rows.retain(|r| r.get("account_id").and_then(Value::as_str) != Some(account_id));
+            let sec_ref = py_str_or_empty(cred.get("secret_reference"));
+            if !sec_ref.is_empty() {
+                cleanup.push(sec_ref);
+            }
+            let target_pid = if is_credit {
+                companion_credit_provider_id(provider)
+            } else {
+                provider.to_owned()
+            };
+            if plan_credentials(&doc, &target_pid).is_empty() {
+                remove_provider_id = Some(target_pid);
+                if !is_credit {
+                    out_rows.retain(|r| {
+                        r.get("provider").and_then(Value::as_str) != Some(namespace)
+                            || r.get("method").and_then(Value::as_str)
+                                == Some(CREDIT_ACCOUNT_METHOD)
+                    });
+                }
+            }
+            out_doc = Some(doc);
+        }
+        return Ok(json!({
+            "document": out_doc,
+            "rows": out_rows,
+            "cleanup_references": cleanup,
+            "remove_provider_id": remove_provider_id,
+        }));
+    }
+
+    // OAuth branch
+    let Some(idx) = out_rows.iter().position(|r| {
+        r.get("provider").and_then(Value::as_str) == Some(namespace)
+            && r.get("account_id").and_then(Value::as_str) == Some(account_id)
+    }) else {
+        return Err(missing_account_err());
+    };
+    if matches!(
+        out_rows[idx].get("method").and_then(Value::as_str),
+        Some("api_key" | "api_credit")
+    ) {
+        return Err(missing_account_err());
+    }
+    if action == "rename" {
+        let clean = validate_alias(alias)?;
+        if let Some(obj) = out_rows[idx].as_object_mut() {
+            obj.insert("alias".to_owned(), Value::String(clean));
+        }
+    } else if action == "default" {
+        let target_provider = out_rows[idx]
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(namespace)
+            .to_owned();
+        for (i, item) in out_rows.iter_mut().enumerate() {
+            if let Some(obj) = item.as_object_mut() {
+                if obj.get("provider").and_then(Value::as_str) == Some(target_provider.as_str())
+                    && account_default_scope(
+                        obj.get("method").and_then(Value::as_str).unwrap_or(""),
+                    ) == "primary"
+                {
+                    obj.insert("is_default".to_owned(), Value::Bool(i == idx));
+                }
+            }
+        }
+    } else {
+        out_rows.remove(idx);
+    }
+    Ok(json!({
+        "document": Value::Null,
+        "rows": out_rows,
+        "cleanup_references": cleanup,
+        "remove_provider_id": Value::Null,
+    }))
+}
+
+/// Bind an OAuth account row (`SubscriptionAccounts.bind`).
+pub fn accounts_bind_row(
+    rows: &[Value],
+    namespace: &str,
+    account_id: Option<&str>,
+) -> Result<Value, OAuthError> {
+    let target_id: String = match account_id {
+        Some(aid) => aid.to_owned(),
+        None => rows
+            .iter()
+            .filter_map(Value::as_object)
+            .find(|r| {
+                r.get("provider").and_then(Value::as_str) == Some(namespace)
+                    && r.get("is_default").and_then(Value::as_bool) == Some(true)
+                    && !matches!(
+                        r.get("method").and_then(Value::as_str),
+                        Some("api_key" | "api_credit" | "local_cli")
+                    )
+            })
+            .and_then(|r| r.get("account_id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .ok_or_else(missing_account_err)?,
+    };
+    let Some(row) = rows.iter().filter_map(Value::as_object).find(|r| {
+        r.get("provider").and_then(Value::as_str) == Some(namespace)
+            && r.get("account_id").and_then(Value::as_str) == Some(target_id.as_str())
+    }) else {
+        return Err(missing_account_err());
+    };
+    if matches!(
+        row.get("method").and_then(Value::as_str),
+        Some("api_key" | "api_credit" | "local_cli")
+    ) {
+        return Err(missing_account_err());
+    }
+    Ok(json!({
+        "account_id": target_id,
+        "secret_reference": py_str_or_empty(row.get("secret_reference")),
+    }))
+}
+
+/// Reject one exact OAuth credential generation (`SubscriptionAccounts.reject_generation`).
+pub fn accounts_reject_generation(
+    rows: &[Value],
+    namespace: &str,
+    account_id: &str,
+    secret_reference: &str,
+) -> Result<Value, OAuthError> {
+    let mut out = rows.to_vec();
+    let Some(row) = out.iter_mut().find_map(|item| {
+        let obj = item.as_object_mut()?;
+        if obj.get("provider").and_then(Value::as_str) == Some(namespace)
+            && obj.get("account_id").and_then(Value::as_str) == Some(account_id)
+        {
+            Some(obj)
+        } else {
+            None
+        }
+    }) else {
+        return Err(missing_account_err());
+    };
+    if row.get("secret_reference").and_then(Value::as_str) != Some(secret_reference)
+        || safe_expiry_f64(row.get("expires_at")) == 0.0
+    {
+        return Ok(json!({"rows": out, "changed": false}));
+    }
+    row.insert("expires_at".to_owned(), Value::from(0));
+    Ok(json!({"rows": out, "changed": true}))
+}
+
+/// Revalidate one exact OAuth credential generation (`SubscriptionAccounts.revalidate`).
+pub fn accounts_revalidate_row(
+    rows: &[Value],
+    namespace: &str,
+    account_id: &str,
+    secret_reference: &str,
+    now: f64,
+) -> Result<String, OAuthError> {
+    let Some(row) = rows.iter().filter_map(Value::as_object).find(|r| {
+        r.get("provider").and_then(Value::as_str) == Some(namespace)
+            && r.get("account_id").and_then(Value::as_str) == Some(account_id)
+    }) else {
+        return Err(missing_account_err());
+    };
+    if row.get("secret_reference").and_then(Value::as_str) != Some(secret_reference)
+        || safe_expiry_f64(row.get("expires_at")) <= now
+    {
+        return Err(missing_account_err());
+    }
+    Ok(py_str_or_empty(row.get("subject_fingerprint")))
+}
+
+/// Apply subscription tier selection or explicit clear (`select_tier` / `clear_tier`).
+pub fn accounts_apply_tier_change(
+    document: &Value,
+    provider: &str,
+    tier: Option<&str>,
+    is_clear: bool,
+) -> Result<Value, OAuthError> {
+    let mut selections = tier_selections(document);
+    if is_clear {
+        selectable_tier_names(provider)?;
+        if matches!(selections.get(provider), Some(Value::Null)) {
+            return Ok(json!({"changed": false, "selections": Value::Object(selections)}));
+        }
+        selections.insert(provider.to_owned(), Value::Null);
+        return Ok(json!({"changed": true, "selections": Value::Object(selections)}));
+    }
+    let valid = validate_tier(provider, tier)?;
+    if selections.get(provider).and_then(Value::as_str) == Some(valid.as_str()) {
+        return Ok(json!({"changed": false, "selections": Value::Object(selections)}));
+    }
+    selections.insert(provider.to_owned(), Value::String(valid));
+    Ok(json!({"changed": true, "selections": Value::Object(selections)}))
+}
+
+/// Resolve companion API credit base URL with typed `ModelRoutingError` mapping.
+pub fn resolve_credit_base_url_checked(
+    provider: &str,
+    base_url: Option<&str>,
+    with_field: bool,
+) -> Result<String, OAuthError> {
+    match resolve_companion_base_url(provider, base_url) {
+        Ok(url) => Ok(url),
+        Err(err) => {
+            let is_req = err.message() == "base_url_required";
+            let (msg, kind) = if is_req {
+                (
+                    if with_field {
+                        "A companion API base URL is required for this subscription"
+                    } else {
+                        "This subscription requires a custom API Base URL."
+                    },
+                    "subscription_account_base_url_required",
+                )
+            } else {
+                (
+                    if with_field {
+                        "Invalid companion API base URL"
+                    } else {
+                        "API Base URL must be a valid http(s) URL."
+                    },
+                    "subscription_account_base_url_invalid",
+                )
+            };
+            let mut out = OAuthError::model_routing(msg).with_kind(kind);
+            if with_field {
+                out = out.with_field("base_url");
+            }
+            Err(out)
+        }
+    }
+}
+
+/// Append a compiled plan or companion-credit provider bundle onto a caller document.
+pub fn apply_bundle_to_document(
+    document: &Value,
+    bundle: &Value,
+    set_credit_priority: bool,
+) -> Value {
+    let mut doc = document.clone();
+    let Some(doc_obj) = doc.as_object_mut() else {
+        return json!({"document": doc, "provider_access_id": ""});
+    };
+    let Some(b_obj) = bundle.as_object() else {
+        return json!({"document": doc, "provider_access_id": ""});
+    };
+    if let Some(p) = b_obj.get("provider") {
+        if let Some(arr) = doc_obj.get_mut("providers").and_then(Value::as_array_mut) {
+            arr.push(p.clone());
+        }
+    }
+    let mut access_id = String::new();
+    if let Some(pa) = b_obj.get("provider_access") {
+        access_id = py_str_or_empty(pa.get("provider_access_id"));
+        if let Some(arr) = doc_obj
+            .get_mut("provider_accesses")
+            .and_then(Value::as_array_mut)
+        {
+            arr.push(pa.clone());
+        }
+    }
+    for key in ["connections", "offerings", "deployments"] {
+        if let Some(items) = b_obj.get(key).and_then(Value::as_array) {
+            if let Some(target) = doc_obj.get_mut(key).and_then(Value::as_array_mut) {
+                for item in items {
+                    let mut cloned = item.clone();
+                    if set_credit_priority {
+                        if let Some(obj) = cloned.as_object_mut() {
+                            obj.insert("priority".to_owned(), Value::from(100));
+                        }
+                    }
+                    target.push(cloned);
+                }
+            }
+        }
+    }
+    json!({"document": doc, "provider_access_id": access_id})
+}
+
+/// Update the first companion API credit connection's `base_url` in a document.
+pub fn update_credit_base_url_in_document(
+    document: &Value,
+    provider: &str,
+    base_url: &str,
+) -> Value {
+    let mut doc = document.clone();
+    if base_url.is_empty() {
+        return doc;
+    }
+    let pid = companion_credit_provider_id(provider);
+    if pid.is_empty() {
+        return doc;
+    }
+    let Some(access_id) = plan_access(&doc, &pid)
+        .and_then(|a| a.get("provider_access_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return doc;
+    };
+    let normalized = base_url.trim_end_matches('/').to_owned();
+    if let Some(conns) = doc
+        .as_object_mut()
+        .and_then(|d| d.get_mut("connections"))
+        .and_then(Value::as_array_mut)
+    {
+        for conn in conns.iter_mut().filter_map(Value::as_object_mut) {
+            if conn.get("provider_access_id").and_then(Value::as_str) == Some(access_id.as_str()) {
+                conn.insert("base_url".to_owned(), Value::String(normalized));
+                break;
+            }
+        }
+    }
+    doc
+}
+
+/// Return ordered connected plan provider IDs from a routing document.
+pub fn connected_plan_targets(document: &Value, plan_provider_ids: &[String]) -> Vec<String> {
+    let connected: HashSet<&str> = document
+        .as_object()
+        .and_then(|d| d.get("provider_accesses"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .filter_map(|r| r.get("provider_id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    plan_provider_ids
+        .iter()
+        .filter(|pid| connected.contains(pid.as_str()))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1255,8 +1986,398 @@ mod tests {
     #[test]
     fn alias_validation_rejects_control_chars_and_oversized() {
         assert_eq!(validate_alias(Some(&json!("  Work  "))).unwrap(), "Work");
-        assert!(validate_alias(Some(&json!("bad\nalias"))).is_err());
+        assert_eq!(validate_alias(None).unwrap(), "");
+        assert_eq!(validate_alias(Some(&json!(null))).unwrap(), "");
+
+        let ctrl_err = validate_alias(Some(&json!("bad\nalias"))).unwrap_err();
+        assert_eq!(ctrl_err.error_type(), "ModelRoutingError");
+        assert_eq!(ctrl_err.message(), "Invalid account alias");
+        assert_eq!(
+            ctrl_err.to_response_map().get("kind"),
+            Some(&json!("subscription_account_alias_invalid"))
+        );
+
         let long = "a".repeat(129);
-        assert!(validate_alias(Some(&Value::String(long))).is_err());
+        let long_err = validate_alias(Some(&Value::String(long))).unwrap_err();
+        assert_eq!(long_err.error_type(), "ModelRoutingError");
+        assert_eq!(
+            long_err.to_response_map().get("kind"),
+            Some(&json!("subscription_account_alias_invalid"))
+        );
+    }
+
+    fn sample_plan_document() -> Value {
+        json!({
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go"},
+                {"provider_id": "sub_credit_opencode_go", "name": "OpenCode Zen API"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_plan", "provider_id": "opencode_go"},
+                {"provider_access_id": "pa_credit", "provider_id": "sub_credit_opencode_go"}
+            ],
+            "connections": [
+                {"connection_id": "c_plan", "provider_access_id": "pa_plan", "enabled": true, "base_url": "https://opencode.ai/go/v1"},
+                {"connection_id": "c_plan_off", "provider_access_id": "pa_plan", "enabled": false, "base_url": "https://disabled.invalid"},
+                {"connection_id": "c_credit", "provider_access_id": "pa_credit", "enabled": true, "base_url": "https://opencode.ai/zen/v1"}
+            ],
+            "offerings": [
+                {
+                    "offering_id": "off_confirmed",
+                    "provider_access_id": "pa_plan",
+                    "identity_state": "confirmed",
+                    "enabled": true,
+                    "model": {"creator_id": "openai", "model_id": "gpt-5"}
+                },
+                {
+                    "offering_id": "off_draft",
+                    "provider_access_id": "pa_plan",
+                    "identity_state": "draft",
+                    "enabled": true,
+                    "model": {"creator_id": "openai", "model_id": "gpt-draft"}
+                },
+                {
+                    "offering_id": "off_removed",
+                    "provider_access_id": "pa_plan",
+                    "identity_state": "confirmed",
+                    "enabled": true,
+                    "model": {"creator_id": "anthropic", "model_id": "claude-retired"}
+                }
+            ],
+            "deployments": [
+                {"deployment_id": "dep_1", "offering_id": "off_confirmed", "connection_id": "c_plan", "wire_model_id": "gpt-5"},
+                {"deployment_id": "dep_2", "offering_id": "off_removed", "connection_id": "c_plan", "wire_model_id": "claude-retired"}
+            ],
+            "credentials": [],
+            "subscription_accounts": []
+        })
+    }
+
+    #[test]
+    fn oauth_account_lifecycle_duplicates_reauth_rejection_and_revalidation() {
+        let rows: Vec<Value> = Vec::new();
+        // Linking a fresh OAuth account records deterministic subject fingerprint.
+        let rows = accounts_complete_oauth(
+            &rows,
+            "codex",
+            "oa_1",
+            false,
+            "oauth",
+            "acct-subject-1",
+            &json!(2000.0),
+            "sec_ref_1",
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["account_id"], "oa_1");
+        assert_eq!(rows[0]["secret_reference"], "sec_ref_1");
+
+        // Linking the same subject again is refused with subscription_account_exists.
+        let dup_err = accounts_complete_oauth(
+            &rows,
+            "codex",
+            "oa_2",
+            false,
+            "oauth",
+            "acct-subject-1",
+            &json!(2500.0),
+            "sec_ref_2",
+        )
+        .unwrap_err();
+        assert_eq!(
+            dup_err.to_response_map().get("kind"),
+            Some(&json!("subscription_account_exists"))
+        );
+
+        // Reauth with a DIFFERENT subject fails closed with subscription_account_unavailable!
+        let wrong_sub = accounts_complete_oauth(
+            &rows,
+            "codex",
+            "oa_1",
+            true,
+            "oauth",
+            "acct-subject-other",
+            &json!(3000.0),
+            "sec_ref_3",
+        )
+        .unwrap_err();
+        assert_eq!(
+            wrong_sub.to_response_map().get("kind"),
+            Some(&json!("subscription_account_unavailable"))
+        );
+
+        // Reauth with matching subject rotates secret_reference and expires_at.
+        let rows = accounts_complete_oauth(
+            &rows,
+            "codex",
+            "oa_1",
+            true,
+            "oauth",
+            "acct-subject-1",
+            &json!(3000.0),
+            "sec_ref_gen2",
+        )
+        .unwrap();
+        assert_eq!(rows[0]["secret_reference"], "sec_ref_gen2");
+        assert_eq!(rows[0]["expires_at"], 3000.0);
+
+        // Mark oa_1 as default, then verify bind + revalidate + reject_generation.
+        let updated = accounts_apply_update(
+            &json!({}),
+            &rows,
+            "codex",
+            "codex",
+            "oa_1",
+            "default",
+            None,
+            "oauth",
+            None,
+            None,
+        )
+        .unwrap();
+        let rows = updated["rows"].as_array().unwrap().clone();
+        assert_eq!(rows[0]["is_default"], true);
+
+        let bound = accounts_bind_row(&rows, "codex", None).unwrap();
+        assert_eq!(bound["account_id"], "oa_1");
+        assert_eq!(bound["secret_reference"], "sec_ref_gen2");
+
+        // Revalidate accepts matching active generation, rejects wrong generation or expired.
+        let fp = accounts_revalidate_row(&rows, "codex", "oa_1", "sec_ref_gen2", 2999.0).unwrap();
+        assert_eq!(fp, account_fingerprint("acct-subject-1"));
+        assert_eq!(
+            accounts_revalidate_row(&rows, "codex", "oa_1", "sec_ref_old", 2999.0)
+                .unwrap_err()
+                .to_response_map()
+                .get("kind"),
+            Some(&json!("subscription_account_unavailable"))
+        );
+        assert_eq!(
+            accounts_revalidate_row(&rows, "codex", "oa_1", "sec_ref_gen2", 3000.0)
+                .unwrap_err()
+                .to_response_map()
+                .get("kind"),
+            Some(&json!("subscription_account_unavailable"))
+        );
+
+        // Reject generation ignores stale reference, zeroes expires_at on matching reference.
+        let stale_rej = accounts_reject_generation(&rows, "codex", "oa_1", "sec_ref_1").unwrap();
+        assert_eq!(stale_rej["changed"], false);
+        let active_rej =
+            accounts_reject_generation(&rows, "codex", "oa_1", "sec_ref_gen2").unwrap();
+        assert_eq!(active_rej["changed"], true);
+        assert_eq!(active_rej["rows"][0]["expires_at"], 0);
+    }
+
+    #[test]
+    fn plan_and_credit_accounts_lifecycle_rekey_reconcile_and_selection() {
+        let doc = sample_plan_document();
+        let rows: Vec<Value> = Vec::new();
+
+        // Adding first plan credential automatically marks it default and authorizes only
+        // enabled connections + confirmed offerings.
+        let added = accounts_apply_plan_add(
+            &doc,
+            &rows,
+            "opencode_go",
+            "opencode_go",
+            "subj_1",
+            Some(&json!("Primary")),
+            "cred_1",
+            "mrs_1",
+            "sk-...1111",
+            false,
+        )
+        .unwrap();
+        let doc = added["document"].clone();
+        let rows = added["rows"].as_array().unwrap().clone();
+        let acct1 = added["account_id"].as_str().unwrap().to_owned();
+        assert_eq!(rows[0]["is_default"], true);
+        assert_eq!(rows[0]["alias"], "Primary");
+        let cred_auth = &doc["credentials"][0]["authorization"];
+        assert_eq!(cred_auth["connection_ids"], json!(["c_plan"]));
+        assert_eq!(cred_auth["models"].as_array().unwrap().len(), 2);
+
+        // Duplicate subject check catches both existing row and legacy subject, excluding self on rekey.
+        assert_eq!(
+            accounts_check_duplicate_subject(&rows, "subj_1", None, &[], false)
+                .unwrap_err()
+                .to_response_map()
+                .get("kind"),
+            Some(&json!("subscription_account_exists"))
+        );
+        assert_eq!(
+            accounts_check_duplicate_subject(&rows, "subj_1", Some(&acct1), &[], false),
+            Ok(())
+        );
+        assert_eq!(
+            accounts_check_duplicate_subject(
+                &rows,
+                "subj_legacy",
+                None,
+                &["subj_legacy".into()],
+                true
+            )
+            .unwrap_err()
+            .message(),
+            "Companion API credit key already linked"
+        );
+
+        // Reconcile plan supply removes authored offerings absent from probed_models and strips
+        // their grants from credential authorization.
+        let (reconciled, withdrawn) = reconcile_plan_supply(
+            &doc,
+            "opencode_go",
+            &["gpt-5".into(), "claude-retired".into()],
+            &[json!({"model_id": "gpt-5"})],
+        );
+        assert_eq!(withdrawn, vec!["claude-retired".to_owned()]);
+        assert_eq!(reconciled["offerings"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            reconciled["credentials"][0]["authorization"]["models"],
+            json!([{"creator_id": "openai", "model_id": "gpt-5"}])
+        );
+
+        // Rekey updates secret_reference, key_hint, alias, and returns old_reference for cleanup.
+        let rekeyed = accounts_apply_plan_rekey(
+            &reconciled,
+            &rows,
+            "opencode_go",
+            "opencode_go",
+            &acct1,
+            "cred_1",
+            "subj_2",
+            Some(&json!("Rotated")),
+            true,
+            "mrs_2",
+            "sk-...2222",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rekeyed["old_reference"], "mrs_1");
+        assert_eq!(rekeyed["rows"][0]["alias"], "Rotated");
+        assert_eq!(
+            rekeyed["document"]["credentials"][0]["secret_reference"],
+            "mrs_2"
+        );
+
+        // Removing the sole plan credential returns cleanup reference and remove_provider_id.
+        let cred_obj = rekeyed["document"]["credentials"][0].as_object().unwrap();
+        let removed = accounts_apply_update(
+            &rekeyed["document"],
+            rekeyed["rows"].as_array().unwrap(),
+            "opencode_go",
+            "opencode_go",
+            &acct1,
+            "remove",
+            None,
+            "plan",
+            Some(cred_obj),
+            None,
+        )
+        .unwrap();
+        assert_eq!(removed["cleanup_references"], json!(["mrs_2"]));
+        assert_eq!(removed["remove_provider_id"], "opencode_go");
+        assert!(removed["rows"].as_array().unwrap().is_empty());
+
+        // Unknown command fails with ValueError.
+        let bad_cmd = accounts_apply_update(
+            &doc,
+            &rows,
+            "opencode_go",
+            "opencode_go",
+            &acct1,
+            "invalid_cmd",
+            None,
+            "plan",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(bad_cmd.error_type(), "ValueError");
+    }
+
+    #[test]
+    fn rekey_bundle_identity_inventory_directory_and_tier_changes_work_end_to_end() {
+        let bundle = json!({
+            "provider": {"provider_id": "old"},
+            "provider_access": {"provider_access_id": "pa_old"},
+            "connections": [{"connection_id": "c_old", "base_url": "https://old.example"}],
+            "offerings": [{"offering_id": "o_old"}],
+            "deployments": [{"deployment_id": "d_old", "offering_id": "o_old", "connection_id": "c_old"}]
+        });
+        let rekeyed = rekey_bundle_identity(
+            &bundle,
+            "sub_credit_codex",
+            "OpenAI API",
+            "openai",
+            "https://api.openai.com/v1",
+        );
+        assert_eq!(
+            rekeyed["provider_access"]["provider_access_id"],
+            "access_sub_credit_codex"
+        );
+        assert_eq!(
+            rekeyed["connections"][0]["connection_id"],
+            "conn_sub_credit_codex_0"
+        );
+        assert_eq!(
+            rekeyed["connections"][0]["base_url"],
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            rekeyed["deployments"][0]["offering_id"],
+            "off_sub_credit_codex_0"
+        );
+        assert_eq!(
+            rekeyed["deployments"][0]["connection_id"],
+            "conn_sub_credit_codex_0"
+        );
+
+        // Inventory projection separates authorized vs needs_reauth and sorts default first.
+        let inv = project_inventory(
+            &json!({}),
+            5,
+            "codex",
+            &[
+                json!({"account_id": "oa_b", "method": "oauth", "is_default": false, "expires_at": 100.0}),
+                json!({"account_id": "oa_a", "method": "oauth", "is_default": true, "expires_at": 2000.0}),
+            ],
+            false,
+            1000.0,
+        );
+        assert_eq!(inv["default_account_id"], "oa_a");
+        assert_eq!(inv["accounts"][0]["account_id"], "oa_a");
+        assert_eq!(inv["accounts"][0]["status"], "authorized");
+        assert_eq!(inv["accounts"][1]["status"], "needs_reauth");
+
+        // Tier selection change & idempotent clear.
+        let sel = accounts_apply_tier_change(&json!({}), "codex", Some("Plus"), false).unwrap();
+        assert_eq!(sel["changed"], true);
+        let doc_with_tier = json!({"subscription_tiers": sel["selections"]});
+        let sel_same =
+            accounts_apply_tier_change(&doc_with_tier, "codex", Some("Plus"), false).unwrap();
+        assert_eq!(sel_same["changed"], false);
+        let cleared = accounts_apply_tier_change(&doc_with_tier, "codex", None, true).unwrap();
+        assert_eq!(cleared["changed"], true);
+        assert_eq!(cleared["selections"]["codex"], Value::Null);
+
+        // Credit base URL error mapping preserves required vs invalid kinds and field tag.
+        let req_err = resolve_credit_base_url_checked("unknown_plan", None, true).unwrap_err();
+        assert_eq!(
+            req_err.to_response_map().get("kind"),
+            Some(&json!("subscription_account_base_url_required"))
+        );
+        assert_eq!(
+            req_err.to_response_map().get("field"),
+            Some(&json!("base_url"))
+        );
+        let inv_err =
+            resolve_credit_base_url_checked("codex", Some("ftp://bad.example"), false).unwrap_err();
+        assert_eq!(
+            inv_err.to_response_map().get("kind"),
+            Some(&json!("subscription_account_base_url_invalid"))
+        );
     }
 }

@@ -6,6 +6,7 @@
  * Entry points: _populateDevicesTab, _destroyDevicesTab (settings tab activation).
  * Dependencies: the devices client, ui kit, i18n.
  */
+import { errorMessage as errorText } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { ApiError, request } from '../../api/transport';
@@ -20,10 +21,6 @@ const bridge = featureRegistry as unknown as Bridge;
 let controller: AbortController | null = null;
 // Accepted saves outlive the render so a replacement visit can read after they settle.
 const pendingDefaultSaves = new Map<DefaultKind, Promise<void>>();
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function bindDefaultSave(client: DevicesClient, kind: DefaultKind, field: FieldHandle,
   initialValue: string, signal: AbortSignal, canPublish: () => boolean): void {
@@ -109,9 +106,16 @@ async function populate(): Promise<void> {
   const client = createDevicesClient();
   const open = createButton({ label: t('settings.devices.open'), variant: 'primary', onClick: () => {
     bridge.closeSettings?.();
-    window.location.hash = '/devices';
+    window.location.hash = '/resources';
   } });
-  root.replaceChildren(open, el('p', 'settings-desc', t('devicesPage.loading')));
+  const heroCard = el('div', 'devices-hero-card');
+  const heroCopy = el('div', 'devices-hero-copy');
+  heroCopy.append(
+    el('strong', '', t('settings.devices.title')),
+    el('span', '', t('settings.devices.subtitle')),
+  );
+  heroCard.append(heroCopy, open);
+  root.replaceChildren(heroCard, el('p', 'settings-desc', t('devicesPage.loading')));
   if (pendingDefaultSaves.size) await Promise.all(pendingDefaultSaves.values());
   if (!isCurrent()) return;
   const reads = await Promise.all([
@@ -124,15 +128,16 @@ async function populate(): Promise<void> {
   const [nodes, defaults, waits, browsers] = reads;
   const sources: FleetSources = { nodes, defaults, waits, browsers, permissions: { state: 'absent' }, home: { state: 'absent' } };
   const fleet = projectFleet(sources);
-  const parts: HTMLElement[] = [open];
+  const parts: HTMLElement[] = [heroCard];
 
-  const section = el('div', 'stg-section');
+  const section = el('div', 'devices-card stg-section');
   section.append(el('div', 'settings-section-title', t('settings.devices.defaultsTitle')),
     el('p', 'settings-desc', t('devicesPage.drawer.defaultHint')));
   if (defaults.state !== 'ok') {
     section.append(el('p', 'settings-desc', defaults.state === 'absent'
       ? t('settings.devices.defaultsAbsent') : t('devicesPage.banner.failed', { sources: t('devicesPage.source.defaults') })));
   } else {
+    const fieldsGrid = el('div', 'devices-defaults-list');
     for (const kind of DEFAULT_KINDS) {
       const candidates = fleet.rows.filter((row: DeviceRow) => row.kind === kind && row.nodeId && row.state !== 'pending');
       const current = defaults.value.defaults[kind] || '';
@@ -142,12 +147,13 @@ async function populate(): Promise<void> {
       const field = createField({ label: t('settings.devices.defaultFor', { kind: defaultKindLabel(kind) }),
         choices, value: current, size: 'sm' });
       bindDefaultSave(client, kind, field, current, signal, () => isCurrent() && root.contains(field.el));
-      section.append(field.el);
+      fieldsGrid.append(field.el);
     }
+    section.append(fieldsGrid);
   }
   parts.push(section);
 
-  const waitSection = el('div', 'stg-section');
+  const waitSection = el('div', 'devices-card stg-section');
   waitSection.append(el('div', 'settings-section-title', t('settings.devices.waitsTitle')),
     el('p', 'settings-desc', t('settings.devices.waitsDesc')));
   if (waits.state !== 'ok') {

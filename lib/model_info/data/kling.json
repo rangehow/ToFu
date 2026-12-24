@@ -1,0 +1,70 @@
+{
+  "brand": "kling",
+  "recipe_version": "tofu.provider-offering-recipe/v1",
+  "key": "klingai",
+  "category": "official",
+  "name": "Kling AI (Kuaishou)",
+  "base_url": "https://api-singapore.klingai.com",
+  "offering_recipes": [
+    {
+      "model_id": "kling-4.0",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Kling 4.0"
+    },
+    {
+      "model_id": "kling-4.0-flash",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Kling 4.0 Flash"
+    },
+    {
+      "model_id": "kling-3.0-turbo",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Kling 3.0 Turbo"
+    },
+    {
+      "model_id": "kling-3.0",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Kling 3.0"
+    },
+    {
+      "model_id": "kling-3.0-omni",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Kling 3.0 Omni"
+    },
+    {
+      "model_id": "kling-2.6",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Kling 2.6"
+    },
+    {
+      "model_id": "kling-2.5-turbo",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Kling 2.5 Turbo"
+    }
+  ],
+  "catalog_source": {
+    "url": "https://klingai.com/document-api/guides/capability-map/video",
+    "checked_at": "2026-12-10"
+  }
+}

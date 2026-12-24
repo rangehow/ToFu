@@ -1,9 +1,9 @@
 # Model-context SQLite transport controls
 
-`benchmarks/tofudb_context_controls.py` owns controlled comparisons of the same
+benchmarks/ (retired to git history) owns controlled comparisons of the same
 `turn.context.read` operation. It reuses the exact fixtures, complete Turn
 equality and independent history-proof reconstruction from
-[`tofudb_context_read.py`](../benchmarks/tofudb_context_read.py). These controls
+`tofudb_context_read`. These controls
 extend the [native context-read measurements](TOFUDB_CONTEXT_READ.md).
 
 ## Problem, decision and alternatives
@@ -81,13 +81,13 @@ capacity-SLO, memory, power-loss or universal physical-engine claim.
 ## Running and verification
 
 ```sh
-python benchmarks/tofudb_context_controls.py --arm sqlite-object \
+python benchmarks/tofudb_context_controls --arm sqlite-object \
   --history 64 --payload-bytes 65536 --count 200 --output /scratch/object.json
-python benchmarks/tofudb_context_controls.py --arm sqlite-json \
+python benchmarks/tofudb_context_controls --arm sqlite-json \
   --history 64 --payload-bytes 65536 --count 200 --output /scratch/json.json
-python benchmarks/tofudb_context_controls.py --arm sqlite-sidecar \
+python benchmarks/tofudb_context_controls --arm sqlite-sidecar \
   --history 64 --payload-bytes 65536 --count 200 --output /scratch/sidecar.json
-python benchmarks/tofudb_context_controls.py --arm native-embedded \
+python benchmarks/tofudb_context_controls --arm native-embedded \
   --binary /pinned/build/tofu-db --history 64 --payload-bytes 65536 \
   --count 200 --output /scratch/native.json
 ```
@@ -99,10 +99,10 @@ selected volume. `--pattern unique` uses fixed per-Turn seeds and high-entropy
 evidence. Native executable and library must be a matching source/schema pair;
 a newer SDK must not silently load an older schema's frozen binary.
 
-Verification: `tests/tofudb/test_context_controls.py` exercises actual SQL
+Verification: the owning crate's test suite exercises actual SQL
 authentication, owner denial, exact-once receipts, WAL/FULL, cleanup and reopen
 for both new arms, and rejects mutated comparison evidence.
-`tests/tofudb/test_context_read_measure.py` fences changed or truncated content,
+the owning crate's test suite fences changed or truncated content,
 wrong coverage, proof changes and incomplete pages.
 
 ## Measured controls on 2026-10-19
@@ -150,7 +150,7 @@ the Rust/Python implementation difference remains uncontrolled.
 
 Raw samples, each cohort's source manifests and summaries, and an index of
 their hashes are retained under ignored
-`data/benchmarks/tofudb-sqlite-controls-20261019/formal/`; `matrix.json` is the
+`data/benchmarks/`; `matrix.json` is the
 entrypoint and `../evidence.json` distinguishes formal results from diagnostics.
 Reproduction scripts and the baseline build manifest are in `../reproduction/`.
 The first partial matrix recorded the initial Sidecar PID before reopening;

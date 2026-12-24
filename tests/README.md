@@ -1,123 +1,74 @@
 # Tests
 
-## Directory structure
+Tests are executable product and architecture specifications. Rust behavior
+lives beside its owning crate; browser behavior lives under `frontend/` or the
+retained Node harnesses in this directory. The Python test suite was retired on
+2026-12-04, so `pytest`, `conftest.py`, markers and `xdist` no longer describe
+this repository.
 
-The suite is grouped into **domain subdirectories that mirror `lib/`**: the
-tests for `lib/paper/` live in `tests/paper/`, the tests for
-`lib/storage_authority_sql/` live in `tests/storage_authority_sql/`, and so on. A directory
-listing of `tests/` is the domain map — find the module you are changing, then
-open the same-named directory here.
+## Where tests live
 
-```
+| Change | Test location | Command |
+|---|---|---|
+| Rust crate behavior | `packages/<owner>/tests/*.rs` or an inline `#[cfg(test)]` module | `cargo test --manifest-path packages/<owner>/Cargo.toml` |
+| Root workspace crate | `packages/<owner>/tests/*.rs` | `cargo test -p <package>` |
+| Resident engine and recovery | `packages/tofu-core-rs/tests/` | `make test-engine`, `make test-engine-recovery` |
+| HTTP, SSE and auth | `packages/tofu-front-rs/host/tests/` | `make test-api-core` |
+| Composed server | `packages/tofu-server/tests/` | `make test-server` |
+| Route/contract wiring | `packages/tofu-front-rs/host/tests/`, `packages/tofu-server/tests/storage_backed_route.rs` | `make test-contract-wiring` |
+| Storage crash recovery | `packages/tofu-db/tests/` | `make test-storage-recovery` |
+| Pure TypeScript module | co-located `frontend/src/**/*.test.ts` | `npm run test:unit` |
+| Retained browser harness | `tests/*.test.cjs`, `frontend/unit/*.test.cjs` | `npm run check:node-tests` |
+| Cross-crate fixture | `tests/fixtures/`, `tests/rust_parity_engine/` | consumed by the owning Rust test |
+
+`make test-full` runs the root workspace plus the standalone runtime owners;
+`make test-all` adds contracts, frontend and SDK gates. The `Makefile` and
+`.github/workflows/ci.yml` are the authoritative command inventory.
+
+## Directory map
+
+```text
 tests/
-├── conftest.py            — shared fixtures (app boot, mock LLM, Playwright, storage guard)
-├── _*.py / _*.js          — shared harnesses (jsdom, replay, runtime sections); imported, never collected
-├── fixtures/              — recorded LLM replay scripts and small synthetic inputs
-├── support/               — shared assertion helpers (envelope, sidecar fixtures, …)
-├── screenshots/           — local diagnostic output (gitignored)
-├── agent_core/            — tests for lib/agent_core/
-├── paper/                 — tests for lib/paper/
-├── tasks_pkg/             — tests for lib/tasks_pkg/ (agent loop, finalize, tool pipeline)
-├── frontend/              — jsdom/vite surface tests (no lib import; named test_frontend_*)
-├── storage_authority_sql/ — tests for lib/storage_authority_sql/
-├── tofudb/                — native TofuDB engine/differential/migration suites
-├── meta/                  — the suite auditing itself (ratchets, architecture/import guards)
-├── api/                   — HTTP wire-contract parity suites (test_api_*)
-├── …                      — one directory per lib module or product area
-└── mock_llm_server.py     — standalone mock LLM API server
+├── fixtures/              shared cross-crate inputs (golden documents, replay, quality)
+├── support/               retained Node harness helpers
+├── rust_parity/           Rust/Python parity evidence from the cutover
+├── rust_parity_engine/    engine replay cases consumed by tofu-core-rs tests
+├── perf_project_owner/    retained performance samples and reports
+├── *.test.cjs             legacy Node harnesses run by npm run check:node-tests
+└── <domain>/              retained fixtures; no tracked Python test files remain
 ```
 
-Placement rule for new tests: put the file in the directory matching the
-`lib.` module it imports most; when it exercises the browser surface or has no
-code imports, use the product area (`frontend/`, `visual/`, `e2e/`, `meta/` for
-suite self-audits). Cross-suite helper imports use the full package path
-(`from tests.paper.test_paper_build_retention import …`); shared harnesses stay
-at the root (`from tests._jsdom import …`).
+Directories named after retired Python modules are not a current test suite.
+Do not add new tests there; add a Rust test to the owning crate, or a
+co-located `*.test.ts` for browser behavior. A cross-crate fixture belongs in
+`tests/fixtures/` only when more than one crate consumes it.
 
-Two files remain at the top level because of in-flight edits elsewhere;
-they join their domains once those land.
+## Test design
 
-## Test tiers
+- Assert public behavior or a durable boundary: identity/authorization, typed
+  failure, idempotency, rollback, cancellation, cleanup and resource bounds.
+- Do not pin private function locations, exact comments, incidental ordering,
+  magic source counts, generated bundles or compatibility paths already
+  removed.
+- Unit tests have no network or real model. Integration tests use explicit
+  provider, storage and process seams.
+- Tests are hermetic and parallel-safe. Each test owns its database,
+  directories, ports, environment, clock/random/provider seams, child processes
+  and cleanup. Bind ephemeral ports (`127.0.0.1:0`) and use temporary roots.
+- Never reach the production Tofu on `15000`/`15001` or an inherited `PORT` /
+  `TOFU_SUPERVISOR_PORT`. Give the code under test an explicit address of a
+  server the test started.
+- Never mutate shipped source or use a fixed host-global path as a lock.
+  Fixtures are minimal, synthetic and non-secret.
+- Expensive or external tests stay opt-in and cannot become a hidden release
+  prerequisite.
 
-| Tier | Marker | Command | Needs Server? | Needs Browser? |
-|------|--------|---------|---------------|----------------|
-| **Unit** | `@pytest.mark.unit` | `make test-unit` | No | No |
-| **API** | `@pytest.mark.api` | `make test-api` | Test server | No |
-| **Visual** | `@pytest.mark.visual` | `make test-visual` | Live server | Chromium |
-| **Slow** | `@pytest.mark.slow` | `make test-slow` | Varies | Varies |
+## Adding a test
 
-## Running tests
-
-```bash
-# Default: current changes, with frozen inputs and valid evidence reuse
-make test
-make test-plan
-
-# One file or domain through the same verification engine
-make test TESTS="tests/project_mod/test_verification_defaults.py"
-make test TESTS="tests/paper/"
-
-# Complete unit gate (unconditional execution)
-make test-unit
-
-# Resource-aware xdist by default; explicit worker and serial overrides
-make test-unit JOBS=8
-make test-unit JOBS=0
-
-# Full CI pipeline (lint + unit + api + healthcheck)
-make ci
-
-# With coverage
-make test-coverage
-
-# Individual markers and case-level diagnosis use pytest directly
-python -m pytest -m unit -v
-python -m pytest -m api --tb=long
-python -m pytest -m visual --tb=short
-
-# Filter by name
-python -m pytest -k "test_build_body" -v
-
-# Suite self-audit (collection quality, assertion census)
-make suite-health
-
-# Complete existing release gate; no evidence reuse
-make test-full
-```
-
-## tests/ vs debug/
-
-| Directory | Purpose | CI? | Style |
-|-----------|---------|-----|-------|
-| `tests/` | Structured, self-contained pytest tests with mocks | ✅ Yes | pytest classes + markers |
-| `debug/` | Manual exploration scripts, benchmarks, API-dependent tests | ❌ No | Standalone scripts, `python debug/script.py` |
-
-Tests in `debug/` require real API keys, live servers, or specific hardware
-(GPUs, etc.) and are **not** run in CI. When a `debug/` test proves valuable
-for regression prevention, it gets migrated to `tests/` with proper mocking.
-
-## Adding new tests
-
-1. Create `tests/<domain>/test_*.py` in the domain of the module under test
-   (see the placement rule above).
-2. Add `@pytest.mark.unit` (or `api`/`visual`/`slow`) to every test.
-3. Use fixtures from `conftest.py` for app boot/client/mock LLM.
-4. Verify the owning file with `make test TESTS="tests/<domain>/test_case.py"`, then its domain gate.
-5. Ensure `make ci` passes before submitting a PR.
-
-Frontend tests for migrated TypeScript owners should load the smallest real
-owner graph through `tests._runtime_sections.native_module_path` or
-`native_module_graph`. Give every materialized bundle a unique name below
-`.native/`; graph placeholders intentionally share one temporary directory and
-generic legacy filenames can otherwise overwrite an unrelated fixture. Inject
-ports at public constructors, assert observable DOM/state/Promise behavior,
-and do not reconstruct deleted `static/js` paths or inspect source strings.
-
-Markers are declared in `pyproject.toml` under `[tool.pytest.ini_options]`,
-which sets `--strict-markers` (an unknown/misspelled marker errors at
-collection). A test with NO tier marker is auto-tagged `unit` by a
-`pytest_collection_modifyitems` hook in `conftest.py` (so it still runs in
-`make test-unit` / `ci` rather than silently disappearing), and the run emits
-a warning naming the file. Always add the correct marker explicitly — the
-auto-`unit` default is wrong for tests that need PostgreSQL (`api`), a browser
-(`visual`), or are long-running (`slow`).
+1. Name the durable outcome and its failure semantics.
+2. Put the test in the owning crate (Rust) or beside the TypeScript module.
+3. Reuse a shared fixture only when a second owner already needs the same
+   bytes; otherwise keep the fixture crate-local.
+4. Run the smallest focused test first, then the neighboring contract test,
+   then the composed path from `docs/TESTING_STRATEGY.md`.
+5. After a crate manifest change, run `make package-map-check`.

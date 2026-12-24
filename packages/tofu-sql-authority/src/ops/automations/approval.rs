@@ -1,15 +1,13 @@
-//! `operations_pkg/_automation_approval.py` (`automation.run.approve`) with
-//! private ports of `lib/automations/approval.py::prepare_approval` and
-//! `registry.py::ActionContract.from_document`.
-
-use std::collections::BTreeSet;
-use std::sync::OnceLock;
+//! `operations_pkg/_automation_approval` (`automation.run.approve`) with
+//! private ports of `packages/tofu-business-domains/src/automations` and
+//! `registry::ActionContract.from_document`.
 
 use serde_json::{json, Value};
+use tofu_business_domains::automations::definitions_and_events::validate_action_contract_doc;
 
 use super::py::{
-    check_json_bounds, clock_ahead, concat, get_or_none, in_set, item, item_by, iterate, or_empty, owner_prefix,
-    seconds, sha256_hex, value_error, worker_job_wake_owned, Principal, Py, PyExc,
+    check_json_bounds, clock_ahead, concat, get_or_none, item, item_by, iterate, or_empty, owner_prefix, seconds,
+    sha256_hex, value_error, worker_job_wake_owned, Principal, Py, PyExc,
 };
 use super::pyjson::{self, LoadError};
 use super::runs::{canonical, index, limit, protocol, put, record, with_value, Raise};
@@ -25,93 +23,6 @@ fn request_digest(payload: &Payload) -> String {
     let mut basis = payload.clone();
     basis.shift_remove("now_ms");
     sha256_hex(&canonical(&Value::Object(basis)))
-}
-
-fn regex_identity(text: &str) -> bool {
-    let mut characters = text.chars();
-    characters.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && text.chars().count() <= 160
-        && characters.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-}
-
-/// Canonical input/output schemas of the closed action catalogue.
-fn catalogue_schemas() -> &'static BTreeSet<String> {
-    static SCHEMAS: OnceLock<BTreeSet<String>> = OnceLock::new();
-    SCHEMAS.get_or_init(|| {
-        let catalog: Value =
-            serde_json::from_str(include_str!("../../../../../contracts/automation_actions_v1.json")).expect("catalog");
-        catalog["actions"]
-            .as_array()
-            .expect("actions")
-            .iter()
-            .flat_map(|action| [canonical(&action["input"]), canonical(&action["output"])])
-            .collect()
-    })
-}
-
-/// `ActionContract.from_document(value)`: `(effect, required_scopes)`.
-fn action_contract(value: &Value) -> Py<(String, Vec<Value>)> {
-    check_json_bounds(value, limit("jsonDepth") as usize, limit("jsonNodes") as usize)?;
-    const KEYS: [&str; 7] = ["id", "version", "input", "output", "effect", "recovery", "requiredScopes"];
-    let Value::Object(map) = value else { return value_error("Invalid action descriptor") };
-    if map.len() != KEYS.len() || !KEYS.iter().all(|key| map.contains_key(*key)) {
-        return value_error("Invalid action descriptor");
-    }
-    let identity_ok = map["id"].as_str().is_some_and(regex_identity)
-        && map["version"].as_i64().is_some_and(|version| version >= 1)
-        && in_set(&map["effect"], &["read", "presentation", "write", "agent"])?
-        && in_set(&map["recovery"], &["replay", "reconcile"])?;
-    if !identity_ok {
-        return value_error("Invalid action identity or effect policy");
-    }
-    let scopes_ok = match &map["requiredScopes"] {
-        Value::Array(scopes) if !scopes.is_empty() => {
-            scopes.iter().all(|scope| scope.as_str().is_some_and(|s| (1..=128).contains(&s.chars().count())))
-                && scopes.iter().enumerate().all(|(index, scope)| !scopes[..index].contains(scope))
-        }
-        _ => false,
-    };
-    if !scopes_ok {
-        return value_error("Action requires explicit unique scopes");
-    }
-    let effect = map["effect"].as_str().unwrap_or("").to_owned();
-    if (effect == "write" || effect == "agent") && map["recovery"] != "reconcile" {
-        return value_error("External effects must declare reconciliation");
-    }
-    for schema in [&map["input"], &map["output"]] {
-        if !schema.is_object() {
-            return value_error("Action schema must be an object");
-        }
-        let mut pending = vec![schema];
-        while let Some(node) = pending.pop() {
-            match node {
-                Value::Object(node) => {
-                    if ["$id", "$anchor", "$dynamicAnchor"].iter().any(|key| node.contains_key(*key)) {
-                        return value_error("Action schemas cannot redefine resource scope");
-                    }
-                    for key in ["$ref", "$dynamicRef"] {
-                        if node
-                            .get(key)
-                            .is_some_and(|reference| !reference.as_str().is_some_and(|r| r.starts_with("#/")))
-                        {
-                            return value_error("Action schemas cannot fetch remote resources");
-                        }
-                    }
-                    pending.extend(node.values());
-                }
-                Value::Array(items) => pending.extend(items.iter()),
-                _ => {}
-            }
-        }
-        // `Draft202012Validator.check_schema`: publication pins every stored
-        // action to the closed catalogue, whose schemas are valid; a schema
-        // outside it cannot reach a run through any storage operation.
-        if !catalogue_schemas().contains(&canonical(schema)) {
-            return Err(PyExc::Type);
-        }
-    }
-    let scopes = map["requiredScopes"].as_array().cloned().unwrap_or_default();
-    Ok((effect, scopes))
 }
 
 /// `canonical(json.loads(text))` (ValueError text on failure).
@@ -158,8 +69,9 @@ fn prepare_approval(run: &Value, payload: &Payload) -> Py<Value> {
         return Err(PyExc::Conflict("Approval step does not exist".into()));
     };
     let action_document = item_by(item(run, "actions")?, item(&step, "action")?)?;
-    let (effect, required_scopes) = action_contract(action_document)?;
-    for scope in &required_scopes {
+    let action = validate_action_contract_doc(action_document).map_err(|error| PyExc::Value(error.message))?;
+    let required_scopes = action["required_scopes"].as_array().ok_or(PyExc::Type)?;
+    for scope in required_scopes {
         actor.require_scope(scope)?;
     }
     let now_seconds = seconds(&payload["now_ms"]);
@@ -172,7 +84,7 @@ fn prepare_approval(run: &Value, payload: &Payload) -> Py<Value> {
     if !py_eq(item(run, "status")?, &json!("waiting_permission"))
         || !py_eq(item(state, "status")?, &json!("waiting_permission"))
         || !py_eq(item(item(item(run, "snapshot")?, "policy")?, "permissionMode")?, &json!("manual"))
-        || !(effect == "write" || effect == "agent")
+        || !matches!(action["effect"].as_str(), Some("write" | "agent"))
         || truthy(get_or_none(state, "approval")?)
         || truthy(get_or_none(run, "cancelCommand")?)
         || expired()?

@@ -1,23 +1,29 @@
 # Skills
 
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
+
 This domain owns discoverable instruction packages. A skill can improve model behavior by supplying task-specific guidance and bounded resources; it does not grant execution authority, install dependencies, or bypass tool policy. Discovery separates lexical relevance, registry semantic order, and release verification. Installed status cannot create a lexical match. Delimited tool names match complete words; single-word prefix-only online noise (such as Frida/Friday) is discarded before verification without blocking semantic synonyms. Empty queries with four or more distinct words can recover using the first and middle original-query anchors, stopping at the first nonempty candidate list. Each call performs at most three search requests and twelve release verifications; search errors (including 429) stop recovery — a request-count budget, not a whole-call deadline — and query caches also cover fallback requests. Model results expose source status, explicit-only flags, recovery queries, rejected/unavailable counts, verification errors and retry metadata; search cards distinguish matches, no matches and partial discovery.
 
 ## Ownership
 
 | Concern | Owner |
 |---|---|
-| Compact task index | `lib/skills/injection.py` |
-| Installed-skill registry and eligibility | `lib/skills/registry.py` |
-| On-demand instruction/resource reads | `lib/skills/load.py` |
-| Explicit selection and usage receipts | `lib/skills/activation.py` |
+| Compact task index | `lib/skills/` |
+| Installed-skill discovery and eligibility | [Package discovery](../../packages/tofu-front-rs/host/src/routes/skills/discovery.rs) and [shared memory projection](../../packages/tofu-front-rs/host/src/routes/memory/merge_and_projection.rs) |
+| Skill and memory Markdown fields | [Frontmatter parser](../../packages/tofu-memory/src/frontmatter.rs) |
+| On-demand instruction/resource reads | `lib/skills/` |
+| Explicit selection and usage receipts | `lib/skills/` |
 | Repository development guides | `.agents/skills/` |
-| Offline curated catalog and merged discovery | `lib/skills/catalog.py`, `discovery.py` |
-| Bounded ClawHub search and exact-version resolution | `lib/skills/online_catalog.py` |
-| Package validation and atomic activation | `lib/skills/installer.py` |
-| Verified catalog download service | `lib/skills/catalog_install.py` |
+| Offline curated catalog and merged discovery | `lib/skills/`, `discovery` |
+| Bounded ClawHub search and exact-version resolution | `lib/skills/` |
+| ZIP validation and sealed staging | `packages/tofu-knowledge-studio/src/skills/installer.rs` |
+| Owner-global ZIP activation | `packages/tofu-front-rs/host/src/routes/skills/install_zip.rs` |
+| Verified catalog download service | `lib/skills/` |
 | Owned provider settings, transport and private complete artifacts | `lib/skills/automation/`, [automation sources](../AUTOMATION_SKILL_SOURCES.md) |
-| Model tool schemas and execution | `lib/skills/tools.py` |
-| Authenticated HTTP/settings surface | `routes/api_v1/skills.py` |
+| Model tool schemas and execution | `lib/skills/` |
+| Authenticated HTTP/settings surface | `packages/tofu-front-rs/host/src/routes/skills.rs` |
 | Lazy domain entry | `frontend/src/features/skills.ts` |
 | Settings UI state, view, commands, rollback, lifecycle | `frontend/src/features/skills/panel.ts` |
 | Shared bounded browser package-upload transport | `frontend/src/features/skills/package-installer.ts` |
@@ -25,6 +31,25 @@ This domain owns discoverable instruction packages. A skill can improve model be
 
 Settings library discovery, source identity and explicit filesystem destinations
 are specified in [Skill library and filesystem scope](../SKILL_LIBRARY.md).
+
+Separate field parsers lost paragraph breaks in nested YAML and treated braces
+inside JSON strings as object boundaries. Installation, discovery and memory
+reads share the field parser. It borrows the Markdown body and passes the
+original indented block, including its last newline, to YAML. Flat HTTP reads
+keep their own fence and empty-list-item handling. Replacing the whole header
+with a YAML decoder would change legacy comma lists and boolean aliases.
+Only skill discovery supplies a vault lookup bound to the owner and package.
+The first missing environment variable can trigger one bounded vault read
+per scan. Subsequent checks reuse the ordered metadata, and a new scan reads
+fresh state. No ciphertext is retained in the lookup.
+Flat memory eligibility checks the process environment alone for required variables.
+
+On Linux, the personal Home owner can upload a global ZIP through the Skills
+settings. The shared installer validates the archive and skill metadata,
+verifies the staged content digest, and activates the owner's package with
+an atomic no-replace rename. A name already in use receives a numbered suffix.
+Upload never executes package scripts. Project-scoped upload and explicit
+replacement require separate installation workflows.
 
 ## Context lifecycle
 
@@ -43,23 +68,25 @@ still re-derive environment/vault eligibility without rereading instructions.
 No snapshot is reused across calls and no cache, knob or admission limit is added.
 Alternatives rejected: directory-mtime-only caching misses in-place instruction
 edits; skipping file-type validation weakens the symlink boundary. The executable
-specification `tests/skills/test_skill_discovery_snapshot.py` measures 384 to 128
+specification the owning crate's test suite measures 384 to 128
 instruction-file metadata probes for an unchanged 128-package listing (three to
 one per package), with exact result equality. This is a filesystem-operation
 reduction, not an end-to-end latency claim.
 
-Project discovery reads `.tofu/skills`, `.agents/skills`, `.codex/skills`, then
-`bundles/meituan/skills`, in the order declared by `lib/skills/paths.py`.
+Project discovery reads `.tofu/skills`, `.agents/skills`, `.codex/skills`, plus
+any relative `[skills].paths` declared by valid `tofu-plugin.toml` manifests under
+`plugins/` or `.tofu/plugins/`, in the order declared by
+`packages/tofu-front-rs/host/src/routes/skills.rs`.
 Owner-global packages live outside any project, under the server data root's
-`skills/users/<owner>` store. Internal-only source packages under `bundles/`
-reach internal/personal source exports, never the opensource mirror. Their
+`skills/users/<owner>` store (cross-platform ZIP installation via
+`POST /api/v4/skills/install`). Their
 content manifest records reviewed file hashes; it is not an upstream signature,
 a credential store, or live-platform acceptance. Installed packages may keep
 owner-specific overrides. Skills are owner-global (owner decision
 2026-10-31): the owner-global store precedes every project root, so the
 global package wins its id in every conversation and a same-id project copy is
 reported as shadowed; among project roots the earlier root wins.
-`python -m lib.skills.promote --owner <id> --scan <project> [--apply]` moves
+The native skill promotion flow in `packages/tofu-front-rs/host/src/routes/skills.rs` moves
 project packages into the global store through the validated installer
 (`missing` installs, `identical` skips, `differs` needs `--replace`; the
 project source is never removed). Problem: a skill kept in one project's
@@ -72,7 +99,7 @@ Alternatives rejected: scanning every recent project for every conversation
 keeping project-wins precedence after promotion (the stale project copy would
 keep masking the promoted package in that project). Too-many-skills selection
 is a later design concern, not a reason for project-only skills.
-`tests/skills/test_skill_global_policy.py` pins precedence and promotion.
+the owning crate's test suite pins precedence and promotion.
 
 Promotion keeps provenance and never reverts global edits. A package Tofu
 installed into a project carries its own origin markers; the installer
@@ -91,7 +118,7 @@ Alternatives rejected: copying the markers (a stale record would describe
 bytes it no longer seals); letting `--replace` override `global-edited` (a bulk
 `--scan --apply --replace` cannot review each row). Packages without a seal,
 such as hand copies, stay `differs`, whose direction the owner must check.
-`test_skill_global_policy.py` and `test_skill_installation_contract.py` pin
+`test_skill_global_policy` and `test_skill_installation_contract` pin
 this.
 
 Connector companion skills (2026-11-01). Problem: an MCP connector supplies
@@ -99,8 +126,8 @@ tools but no workflow judgment; no default skill root reaches every owner; and
 the vendors' own skill packages (Tencent Docs, Kingsoft Docs) wrap the same MCP
 endpoint behind a CLI that hides read/write intent and stores tokens outside
 the owner's MCP configuration. Decision: a curated MCP catalog entry may name an
-in-tree package under `lib/mcp/companion_skills/` (`companion_skill`), and the
-catalog install route calls `lib/skills/companion.ensure_companion_skill` for
+in-tree package under `packages/tofu-mcp/` (`companion_skill`), and the
+catalog install route calls `lib/skills/` for
 the requesting owner. It reuses `promote.inspect_package` and the digest-pinned
 installer with `source_registry='tofu-companion'`: a missing guide is installed,
 an identical one is left alone, an unedited copy from an earlier companion
@@ -111,10 +138,10 @@ guide in place as owner data. Alternatives rejected: a built-in skill root
 visible to every owner (it needs read-only scope semantics, per-owner disable
 state and settings/export changes), installing the vendors' CLI-wrapped skills,
 and a curated skills-catalog entry (it requires a pinned GitHub archive of this
-repository). `tests/skills/test_skill_companion.py` pins install, update, keep,
+repository). the owning crate's test suite pins install, update, keep,
 owner isolation and failure isolation.
 
-Internal exports carry installed packages. An internal `export.py` run restores
+Internal exports carry installed packages. An internal `export` run restores
 both install stores — `.tofu/skills` and `data/skills` — after its bulk copy,
 which strips them along with every other `*` `.tofu` artifact and the root
 `data/` tree. The restore merges one package directory at a time: a package
@@ -125,7 +152,7 @@ broken links) and destination symlink components. Copy-time checks repeat this
 boundary: links are neither preserved as escaping packages nor dereferenced
 into unrelated host files. This follows ZIP installation's link prohibition;
 silently skipping linked resources would ship incomplete packages.
-`tests/export/test_installed_skill_copy_safety.py` checks refusal without
+the owning crate's test suite checks refusal without
 replacing existing packages or writing outside the destination.
 
 Two content rules decide whether a carried package actually WORKS on the
@@ -134,13 +161,13 @@ because packages such as dx-pura-api ship their engine there and dropping it
 produced a skill whose CLI cannot start; and a package's own `.skillignore`
 plus `.cache/`/`.tofu/` is NOT carried, because those hold the operator's live
 session tickets and identity binding, which would both leak a session and
-misidentify the colleague. `tests/export/test_internal_carried_state.py` pins
+misidentify the colleague. the owning crate's test suite pins
 both, alongside the carried vault, MCP and memory rules.
 Opensource and personal exports carry no owner-installed skill catalogue;
 personal exports can still carry the reviewed internal source bundle above. `PROJECT_SKILL_ROOTS` therefore keeps
 `exported_in=()` for the runtime root (it describes the tree, not the restore
-pass); `tests/skills/test_skill_roots_contract.py` locks the pass to roots the
-scanner actually reads. `export.py --handoff` reaches the same state through
+pass); the owning crate's test suite locks the pass to roots the
+scanner actually reads. `export --handoff` reaches the same state through
 `tofu_state.tar.gz`, which lists both stores in its carried state dirs.
 Index, selection and tools extract `path` from records or legacy strings;
 invalid entries are ignored and project access off excludes all project roots.
@@ -151,8 +178,10 @@ paths they name are workspace files, not `skill://` resources.
 A package may opt out of implicit routing with `allow_implicit_invocation:
 false` in frontmatter (or Codex sidecar `agents/openai.yaml`
 `policy.allow_implicit_invocation`; frontmatter wins): it stays indexed as
-`explicit-only` and activates only on an exact user `$skill-id` mention. A
-same-id package is won by the highest-precedence root; the index names ids
+`explicit-only` and activates only on an exact user `$skill-id` mention.
+Native package listings parse nested YAML requirements and read the policy
+from regular files inside the installed package. A same-id package is won by
+the highest-precedence root; the index names ids
 shadowing masked duplicates. The header carries trigger rules: use a named or
 clearly matching guide this turn (explain skips), never carry guides across
 turns, announce usage, and read chosen guides fully, never via sub-agents.
@@ -207,7 +236,7 @@ and absent hidden entries are indistinguishable. Alternatives rejected: listing
 hidden entries (publishes private state on every load); redacting secret-shaped
 content (opaque tickets evade patterns and other private state still leaks);
 denying only known names such as `.cache`/`.secrets` (every other dot entry
-stays readable). `tests/skills/test_skill_installation_contract.py` pins the
+stays readable). the owning crate's test suite pins the
 refusal.
 
 A package may declare tool dependencies via top-level `requires_tools` (or
@@ -217,7 +246,7 @@ registry and any running owner MCP bridge (never starting one); advisory only,
 unlike the `requires_bins`/`requires_env` gates — a missing tool never blocks.
 
 Every `run_command` child receives the configured env bindings of each enabled
-skill (`lib/skills/env.py` `exec_env_overlay`). The overlay resolves all of them
+skill (`lib/skills/` `exec_env_overlay`). The overlay resolves all of them
 from one vault store read (`credentials_vault.get_entries_with_prefixes`).
 Problem: it used to re-read and re-parse the vault file once per enabled skill
 and bound entry, under the vault lock, before each command — about 4.7 s on the
@@ -304,7 +333,7 @@ retain scope selection, localized toasts, diagnostics, and refresh policy.
 The Meituan workflow set keeps separate instruction owners for Hope/MLP jobs,
 LongCat canvas evaluation (a legacy read/diagnose reference only: per the
 2026-11-05 owner directive our evaluations run on our own launchers under
-`evaluations/` with our project's API keys, never on the canvas), 学城
+evaluations/ (retired to git history) with our project's API keys, never on the canvas), 学城
 documents, EnvSandbox read-only forensics,
 CodeLab SSH, image/container provisioning, and FRIDAY/AIGC LLM-gateway usage
 for synthesis/distillation traffic. Team operating evidence (dated, cited to
@@ -316,7 +345,7 @@ rather than retaining a competing UI-only container skill. Raw marketplace
 archives are evidence, not executable installs: local safety/redaction overrides
 survive updates, and embedded upstream credentials require issuer rotation.
 
-`packages/tofu-mtsso-auth/README.md` owns internal authentication. Three isolated
+packages/tofu-mtsso-auth/README.md owns internal authentication. Three isolated
 MCP launches share that adapter: registered official Agent SSO remains first and
 cannot downgrade after denial; without a registration, the same-user installed
 DataFE session may be reused through the official exchange/introspection APIs.
@@ -334,7 +363,7 @@ installed dependencies, sessions, cached credentials and executable legacy
 build/auth workflows. EnvSandbox read auth remains a caller-injection contract,
 not an activated live transport. CodeLab SSH requires trusted credential stdin
 and host identity; bundling the helper neither installs Paramiko nor grants
-remote access. `tests/skills/test_internal_platform_bundle.py` checks manifest
+remote access. the owning crate's test suite checks manifest
 integrity, resource availability and the private export boundary.
 
 ## Ownership and activation
@@ -370,23 +399,16 @@ not rewrite the frozen index mid-task.
 
 | Change | Start here | Verify |
 |---|---|---|
-| Context/index budget | `injection.py`, context provider | complete XML, token cap, frozen snapshot |
-| Discovery/read behavior | `discovery.py`, `load.py` | stable ranking, opaque ids, paging, symlink rejection, empty-manifest notice, missing-resource recovery |
-| Online discovery | `online_catalog.py`, search API, feature module | no preload, query/result/cache caps, fail-soft outage, untrusted metadata label |
-| Package policy | `installer.py`, `catalog.py` | digest, archive limits, collision, rollback tests |
+| Context/index budget | `injection`, context provider | complete XML, token cap, frozen snapshot |
+| Discovery/read behavior | `discovery`, `load` | stable ranking, opaque ids, paging, symlink rejection, empty-manifest notice, missing-resource recovery |
+| Online discovery | `online_catalog`, search API, feature module | no preload, query/result/cache caps, fail-soft outage, untrusted metadata label |
+| Package policy | `installer`, `catalog` | digest, archive limits, collision, rollback tests |
 | Approval/dispatch | ToolSpec, dispatch pipeline, handler | auto-mode gate, unattended rejection, one-use receipt |
 | Browser package upload | `features/skills/package-installer.ts`, feature adapters | ZIP rejection, scope, one active upload, fixed drag listeners, visible failure |
 | Owner/API/UI | paths, registry, API route, feature module | owner isolation, multipart-only route, unavailable card |
 
-```bash
-pytest -q tests/skills/test_skill_search_recovery.py tests/skills/test_skill_channel.py \
-  tests/skills/test_skill_activation.py tests/skills/test_skill_project_roots.py tests/skills/test_skill_installation_contract.py \
-  tests/skills/test_skill_online_catalog.py tests/skills/test_skills_api_split.py \
-  tests/skills/test_skill_env_vault.py tests/tools/test_tool_registry.py \
-  tests/tasks_pkg/test_write_approval_gate.py
-pytest -q tests/skills/test_skill_package_installer.py \
-  tests/frontend/test_frontend_memory_vite.py tests/test_frontend_skills_vite.py
-```
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 
 Online verification demand — Problem: concurrent catalog searches queued exact-version verification behind four local workers. Decision: one shared demand generation owns each eligible candidate; the legacy worker value is an idle hint. Genuine unstarted worker failure preserves that candidate as unverified/uninstallable with the existing safe catalog-unavailable code, while siblings still verify in input order. Batch counts belong to each executor generation, so closing an old batch cannot retire a new generation. Installation admission, archive/path/digest limits, search evidence and cache lifetimes remain. Alternatives: larger quotas retain queues; unknown verification cannot authorize installation; detached workers lose teardown ownership. Rendezvous, failure and lifecycle tests verify the boundary. Measurement: 32 exact-version verifications across eight concurrent searches completed in 19.81 ms; zero workers remain after shutdown.
 
@@ -399,4 +421,4 @@ silently omit a required guide. `skillSelectionMode=review` makes the guides
 criteria to inspect, not procedures to execute. `skillSelectionProjectPath` grants
 only package discovery/resource reads when ordinary project tools are disabled.
 These scoped reads do not grant shell, installation or additional tool rights.
-See `tests/skills/test_skill_selection.py` for scope, hash, budget and failure probes.
+See the owning crate's test suite for scope, hash, budget and failure probes.

@@ -9,12 +9,15 @@
    through the same registry.
    ═══════════════════════════════════════════════════════════════════ */
 
+import { safeDeepClone } from '../../core/value-guards';
 import { featureRegistry } from '../../feature-registry';
 import {activateIndependentSettingsTab} from './tab-activation';
 import {syncAntigravityAccountTab} from './antigravity-card';
-import {syncAntigravityPromptTab} from './antigravity-prompt-card';
+import {syncOpencodeAccountTab} from './opencode-card';
 import {syncSubscriptionTab} from './subscription-navigation';
 import {isMessagingPlatform, openMessagingPlatform} from './messaging-platforms';
+import {repaintActiveHubSubtabs, resolveSettingsHub, syncSettingsHubSubtabs} from './hub-tabs';
+import {goToWorkspace} from '../../application-shell/page-host';
 import {notifyMcpSettingsVisibility} from './mcp-settings-reads';
 import { loadModelRoutingAuthority, refreshCommittedModelRouting, persistModelRoutingNow } from './model-routing-authority';
 import type { ModelRoutingAuthorityPorts, ModelRoutingModelRow } from './model-routing-authority';
@@ -23,12 +26,16 @@ import {loadServerConfig, type CoreServerConfig} from './server-config-reader';
 import {renderSettingsDesktopCard, renderSettingsClientInfo} from './client-downloads';
 import { _i18nLang, t } from '../../i18n';
 import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
+import { ensureSettingsModalMounted } from './modal-mount';
 
 interface ProjectedModelEntry {
   model: ModelRoutingModelRow & {
     creator_id?: string;
     offering_id?: string;
     pending_identity?: boolean;
+    unregistered?: boolean;
+    free_tier?: boolean;
+    is_local_cli?: boolean;
   };
   provider: {
     id: string;
@@ -36,6 +43,8 @@ interface ProjectedModelEntry {
     name: string;
     brand: string;
     enabled: boolean;
+    free_tier?: boolean;
+    is_local_cli?: boolean;
   };
   provIdx: number;
   modelIdx: number;
@@ -48,7 +57,6 @@ type CorePanelGlobals = Window & ModelRoutingAuthorityPorts & {
     trading_enabled?: boolean;
     pptx_translate_enabled?: boolean;
     debug_mode?: boolean;
-    optimizer_enabled?: boolean;
   };
   _getCurrentTheme?: () => string;
   _renderSettingsDesktopCard?: () => void;
@@ -71,12 +79,12 @@ type CorePanelGlobals = Window & ModelRoutingAuthorityPorts & {
   _populateSearchTab?: (cfg: unknown) => void;
   _populateNetworkTab?: (cfg: unknown) => void;
   _populateAdvancedTab?: (cfg: unknown) => void;
-  _populateFeishuTab?: (cfg: unknown) => void;
   _populateMtProviderSection?: (cfg: unknown) => void;
   _populateMcpTab?: () => void;
   // Shared staged settings state (retained settings.js owner).
   _stgPresets?: Record<string, unknown>;
   // Published bindings.
+  closeSettings?: () => void;
   _setVal?: (id: string, value: unknown, prop?: string) => void;
   _getAllModels?: () => ProjectedModelEntry[];
   _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
@@ -94,7 +102,7 @@ function globals(): CorePanelGlobals {
 const configSections = [
   ['preset', '_renderPresetsTab'], ['search', '_populateSearchTab'],
   ['network', '_populateNetworkTab'], ['advanced', '_populateAdvancedTab'],
-  ['feishu', '_populateFeishuTab'], ['translate', '_populateMtProviderSection'],
+  ['translate', '_populateMtProviderSection'],
 ] as const;
 
 // ══════════════════════════════════════════════════════
@@ -110,8 +118,13 @@ function getAllModels(): ProjectedModelEntry[] {
   const providers = new Map((routing.providers || []).map((row) => [row.provider_id, row] as const));
   const accesses = new Map((routing.provider_accesses || []).map((row) => [row.provider_access_id, row] as const));
   const baseUrls = new Map<string, string[]>();
+  const localCliAccessIds = new Set<string>();
   for (const connection of routing.connections || []) {
-    if (!connection.provider_access_id || !connection.base_url) continue;
+    if (!connection.provider_access_id) continue;
+    if (connection.protocol === 'local_cli' && connection.enabled !== false) {
+      localCliAccessIds.add(connection.provider_access_id);
+    }
+    if (!connection.base_url) continue;
     const urls = baseUrls.get(connection.provider_access_id) || [];
     urls.push(connection.base_url);
     baseUrls.set(connection.provider_access_id, urls);
@@ -119,27 +132,49 @@ function getAllModels(): ProjectedModelEntry[] {
   const models = new Map((routing.models || []).map((row) => [
     (row.creator_id || '') + '\0' + (row.model_id || ''), row,
   ] as const));
-  const suppliedOfferingIds = new Set(
-    (routing.deployments || []).map((row) => row.offering_id),
-  );
+  const suppliedOfferingIds = new Set<string>();
+  const freeDeploymentOfferingIds = new Set<string>();
+  for (const dep of routing.deployments || []) {
+    suppliedOfferingIds.add(dep.offering_id);
+    if (dep.free_tier) freeDeploymentOfferingIds.add(dep.offering_id);
+  }
   (routing.offerings || []).forEach((offering, offeringIndex) => {
     const access = accesses.get(offering.provider_access_id);
     const provider = access && providers.get(access.provider_id);
     if (!access || !provider || access.enabled === false || offering.stale ||
         offering.enabled === false || !suppliedOfferingIds.has(offering.offering_id)) return;
+    const isLocalCli = localCliAccessIds.has(access.provider_access_id)
+      || provider.provider_id.startsWith('local_cli:');
+    const isFree = Boolean(offering.free_tier) || freeDeploymentOfferingIds.has(offering.offering_id);
     const ref = offering.model || {};
-    const official = models.get((ref.creator_id || '') + '\0' + (ref.model_id || ''));
-    // Bare server-config defaults cannot encode a Provider+Offering identity;
-    // pending identity is exposed only by the Provider-scoped quarantine
-    // section of the model-first chat picker.
-    if (!official) return;
-    const projectedModel = Object.assign({}, official, {
-      model_id: official.model_id,
-      creator_id: official.creator_id,
-      capabilities: offering.capabilities || [],
-      offering_id: offering.offering_id,
-      pending_identity: false,
-    });
+    const official = offering.identity_state !== 'pending_identity'
+      ? models.get((ref.creator_id || '') + '\0' + (ref.model_id || ''))
+      : undefined;
+    if (official && official.registration_state === 'disabled') return;
+    const pendingModelId = String(offering.pending_model_id || '').trim();
+    if (!official && !pendingModelId) return;
+    const projectedModel = official
+      ? Object.assign({}, official, {
+          model_id: official.model_id,
+          creator_id: official.creator_id,
+          capabilities: offering.capabilities || [],
+          offering_id: offering.offering_id,
+          pending_identity: false,
+          unregistered: Boolean(official.registration_state && official.registration_state !== 'ready'),
+          free_tier: isFree,
+          is_local_cli: isLocalCli,
+        })
+      : {
+          model_id: pendingModelId,
+          display_name: pendingModelId,
+          creator_id: '',
+          capabilities: offering.capabilities || ['text'],
+          offering_id: offering.offering_id,
+          pending_identity: true,
+          unregistered: true,
+          free_tier: isFree,
+          is_local_cli: isLocalCli,
+        };
     const identity = resolveProviderIdentity({
       providerId: provider.provider_id, name: provider.name,
       displayName: access.display_name, brand: provider.brand,
@@ -151,6 +186,8 @@ function getAllModels(): ProjectedModelEntry[] {
       name: providerIdentityLabel(identity, t),
       brand: identity.brand,
       enabled: (access.enabled as boolean | undefined) !== false,
+      free_tier: isFree,
+      is_local_cli: isLocalCli,
     };
     result.push({
       model: projectedModel,
@@ -178,27 +215,65 @@ function setVal(id: string, value: unknown, prop?: string): void {
 //  Tab switching & config loading
 // ══════════════════════════════════════════════════════
 
+function syncSettingsTabPicker(): void {
+  const picker = document.querySelector<HTMLSelectElement>('#settingsTabSelect');
+  if (!picker?.parentElement) return;
+
+  const options = document.createDocumentFragment();
+  let group: HTMLOptGroupElement | null = null;
+  let selected = '';
+  for (const item of picker.parentElement.querySelectorAll<HTMLElement>('.settings-tab-group, .settings-tab[data-tab]')) {
+    const label = item.textContent?.trim() ?? '';
+    if (item.classList.contains('settings-tab-group')) {
+      group = document.createElement('optgroup');
+      group.label = label;
+      options.append(group);
+      continue;
+    }
+    const tab = item.dataset.tab;
+    if (!tab || item.hidden) continue;
+    (group ?? options).append(new Option(label, tab));
+    if (item.classList.contains('active')) selected = tab;
+  }
+  picker.replaceChildren(options);
+  picker.value = selected;
+}
+
 function switchSettingsTab(tabId: string): void {
+  // Knowledge Studio is a top-level workspace (`#/knowledge`); legacy deep links redirect cleanly.
+  if (tabId === 'knowledge') {
+    const bridge = globals();
+    bridge.closeSettings?.();
+    goToWorkspace('knowledge');
+    return;
+  }
+  ensureSettingsModalMounted();
   // Chat platforms are sections of the 消息平台 tab; their old tab ids (deep links) open it there.
   if (isMessagingPlatform(tabId)) {
     switchSettingsTab('messaging');
     openMessagingPlatform(tabId);
     return;
   }
+  const { navTab, panelTab, hub } = resolveSettingsHub(tabId);
   const bridge = globals();
-  bridge._deactivateKnowledgeSettingsTab?.(tabId);
-  document.querySelectorAll('.settings-tab').forEach((tab) => {
-    tab.classList.toggle('active', (tab as HTMLElement).dataset.tab === tabId);
+  bridge._deactivateKnowledgeSettingsTab?.(panelTab);
+  document.querySelectorAll<HTMLElement>('.settings-tab').forEach((tab) => {
+    const active = tab.dataset.tab === navTab;
+    tab.classList.toggle('active', active);
+    if (active) tab.setAttribute('aria-current', 'true');
+    else tab.removeAttribute('aria-current');
   });
+  setVal('settingsTabSelect', navTab);
+  syncSettingsHubSubtabs(hub, panelTab, switchSettingsTab);
   document.querySelectorAll('.settings-tab-panel').forEach((panel) => {
-    panel.classList.toggle('active', panel.id === 'settingsTab_' + tabId);
+    panel.classList.toggle('active', panel.id === 'settingsTab_' + panelTab);
   });
   notifyMcpSettingsVisibility();
-  syncAntigravityAccountTab(tabId);
-  syncAntigravityPromptTab(tabId);
-  syncSubscriptionTab(tabId);
-  activateIndependentSettingsTab(tabId);
-  if (tabId === 'speech' && typeof bridge._refreshSttStatus === 'function') {
+  syncAntigravityAccountTab(panelTab);
+  syncOpencodeAccountTab(panelTab);
+  syncSubscriptionTab(panelTab);
+  activateIndependentSettingsTab(panelTab);
+  if (panelTab === 'speech' && typeof bridge._refreshSttStatus === 'function') {
     bridge._refreshSttStatus();
   }
 
@@ -207,7 +282,7 @@ function switchSettingsTab(tabId: string): void {
    * mutates creators/models and forgets ``_renderModelRoutingTabs()``. The
    * Providers tab must NOT do this — its cards hold unsaved credential input
    * that a repaint would drop. */
-  if (tabId === 'models' && typeof bridge._renderModelCatalogTab === 'function') {
+  if (panelTab === 'models' && typeof bridge._renderModelCatalogTab === 'function') {
     bridge._renderModelCatalogTab();
   }
 }
@@ -261,6 +336,7 @@ function refreshSubscriptionModelCatalog(session = currentSettingsReadSession())
 }
 
 function openSettings(): void {
+  ensureSettingsModalMounted();
   // These fields are populated by this opening's miscellaneous-config read.
   // Keep prior-opening values inert until they represent the loaded config.
   const session = beginSettingsReadSession(configSections
@@ -298,10 +374,6 @@ function openSettings(): void {
   // Debug mode toggle
   setVal('settingDebugMode', !!bridge._featureFlags?.debug_mode, 'checked');
 
-  // Daily Optimizer toggle — default ON when flag not yet in features.json
-  const optFlag = bridge._featureFlags?.optimizer_enabled;
-  setVal('settingOptimizerEnabled', (optFlag === undefined) ? true : !!optFlag, 'checked');
-
   // Auto-generate conversation title toggle — defaults to false (manual)
   setVal('settingAutoGenerateTitle', !!config.autoGenerateTitle, 'checked');
 
@@ -317,6 +389,16 @@ function openSettings(): void {
   });
 
   switchSettingsTab('general');
+  syncSettingsTabPicker();
+  const tabPicker = document.querySelector<HTMLSelectElement>('#settingsTabSelect');
+  if (tabPicker) {
+    const options = {signal: session.scope.signal};
+    tabPicker.addEventListener('change', () => switchSettingsTab(tabPicker.value), options);
+    window.addEventListener('tofu:language-change', () => {
+      syncSettingsTabPicker();
+      repaintActiveHubSubtabs(switchSettingsTab);
+    }, options);
+  }
   /* Degraded-section contract: hide the controls of any block whose JS
    * dependency is absent (stale bundle) and show its "needs restart" notice,
    * so no section can look usable while being dead. Runs AFTER the pickers
@@ -377,7 +459,7 @@ function openSettings(): void {
       bridge.debugLog?.('[Settings] Config load failed — provider list and preset table set to error state', 'warning');
       return;
     }
-    bridge._stgPresets = JSON.parse(JSON.stringify(cfg.presets || {}));
+    bridge._stgPresets = safeDeepClone(cfg.presets || {});
     // Non-routing config tabs (Search, Network, Advanced, Feishu, Translate)
     // depend only on server config. Populate and unlock them as soon as server
     // config arrives rather than blocking on upstream subscription discovery.

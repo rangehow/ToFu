@@ -5,6 +5,7 @@ import { ConversationSyncCoordinator, type ConversationSyncCoordinatorOptions } 
 import { conversationConnectionHealth } from './connection-health';
 import {
   CONVERSATION_SYNC_STREAM_POLICY,
+  ConversationSyncContractError,
   conversationSyncApi,
   type ConversationSyncApi, type ConversationSyncSnapshot,
 } from '../api/conversation-sync.generated';
@@ -22,11 +23,18 @@ function deferred<T>() {
 class Source extends EventTarget {
   closed = false;
   readyState = 0;
+  suspended = false;
+  lastCloseStatus?: number;
+  lastCloseCode?: string;
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   constructor(readonly request: ConversationStreamRequest) { super(); }
   close() { this.closed = true; this.readyState = 2; }
+  setSuspended(next: boolean) {
+    this.suspended = next;
+    this.dispatchEvent(new Event(next ? 'suspend' : 'resume'));
+  }
   emit(type: string, fields: object, cursor = '') {
     this.dispatchEvent(new MessageEvent(type, { lastEventId: cursor, data: JSON.stringify({
       contract: 'tofu.conversation-sync.event/v1', conversationId: 'conv', type, ...fields,
@@ -939,5 +947,236 @@ describe('owned read teardown', () => {
     expect(onProtocolError).not.toHaveBeenCalled();
     expect(sources).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('terminal 404/410 not-found halt', () => {
+  it.each([404, 410] as const)('halts retries after HTTP %s snapshot and ignores resume/wake/invalidate', async status => {
+    const onTerminalNotFound = vi.fn();
+    const { coordinator, api, sources } = fixture({ onTerminalNotFound });
+    api.snapshot.mockRejectedValueOnce(Object.assign(new Error(`HTTP ${status} Conversation not found`), { status }));
+
+    await expect(coordinator.resume()).rejects.toThrow(`HTTP ${status}`);
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(onTerminalNotFound).toHaveBeenCalledTimes(1);
+    expect(onTerminalNotFound).toHaveBeenCalledWith('conv');
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: `http-${status}`,
+    });
+
+    // Tab wakes, push invalidations, and sidebar switches must never re-storm /snapshot.
+    await coordinator.resume();
+    await coordinator.wake();
+    coordinator.invalidate('cursor-hint');
+    await expect(coordinator.hydrate()).rejects.toMatchObject({ status, code: 'not_found' });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(onTerminalNotFound).toHaveBeenCalledTimes(1);
+  });
+
+  it('halts retries permanently when the stream closes with 404 not_found', async () => {
+    const onTerminalNotFound = vi.fn();
+    const { coordinator, api, sources } = fixture({ onTerminalNotFound });
+    await coordinator.resume();
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(1);
+
+    sources[0].readyState = 2;
+    sources[0].lastCloseStatus = 404;
+    sources[0].lastCloseCode = 'not_found';
+    sources[0].onerror?.();
+
+    expect(coordinator.connected).toBe(false);
+    expect(onTerminalNotFound).toHaveBeenCalledTimes(1);
+    expect(onTerminalNotFound).toHaveBeenCalledWith('conv');
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: 'not_found',
+    });
+
+    await coordinator.resume();
+    await coordinator.wake();
+    coordinator.invalidate();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('backs off on consecutive heartbeat bootId mismatches instead of tight-looping', async () => {
+    const { coordinator, api, sources } = fixture();
+    await coordinator.resume();
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(1);
+
+    // First mismatch recovers immediately (normal server restart).
+    sources[0].emit('sync.heartbeat', {
+      cursor: 'cursor-1',
+      serverBootId: 'different-boot-id',
+      degraded: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.snapshot).toHaveBeenCalledTimes(2);
+    expect(sources).toHaveLength(2);
+
+    // Second consecutive mismatch schedules backoff instead of immediate 0ms recover.
+    sources[1].emit('sync.heartbeat', {
+      cursor: 'cursor-1',
+      serverBootId: 'different-boot-id',
+      degraded: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.snapshot).toHaveBeenCalledTimes(2);
+    expect(sources).toHaveLength(2);
+    expect(sources[1].closed).toBe(true);
+
+    // After backoff expires, a single retry fires.
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(api.snapshot).toHaveBeenCalledTimes(3);
+    expect(sources).toHaveLength(3);
+  });
+
+  it('pauses the heartbeat silence timer while the underlying multiplexed source is hidden/suspended', async () => {
+    const { coordinator, api, sources } = fixture();
+    await coordinator.resume();
+    sources[0].emit('sync.heartbeat', { cursor: 'cursor-1', serverBootId: 'boot', degraded: false });
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({ state: 'live', retryCount: 0 });
+
+    // Tab becomes hidden: multiplexer closes native EventSource and dispatches 'suspend'.
+    sources[0].setSuspended(true);
+    await vi.advanceTimersByTimeAsync(Number(CONVERSATION_SYNC_STREAM_POLICY.reconnectGraceMs) * 4);
+    expect(conversationConnectionHealth.get('conv')?.state).toBe('live');
+    expect(conversationConnectionHealth.get('conv')?.retryCount).toBe(0);
+    expect(sources[0].closed).toBe(false);
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+
+    // Tab becomes visible again: silence timer re-arms fresh; if a frame arrives before grace expires, stays healthy.
+    sources[0].setSuspended(false);
+    await vi.advanceTimersByTimeAsync(Number(CONVERSATION_SYNC_STREAM_POLICY.reconnectGraceMs) - 500);
+    sources[0].emit('sync.heartbeat', { cursor: 'cursor-1', serverBootId: 'boot', degraded: false });
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({ state: 'live', retryCount: 0 });
+    expect(sources).toHaveLength(1);
+  });
+
+  it('stops retrying on structured non-transient HTTP 500 (e.g. database_resource_exhausted) and publishes offline http-500', async () => {
+    const { coordinator, api, sources } = fixture();
+    const structured500 = Object.assign(new Error('turn list exceeds its bounded streamed payload'), {
+      status: 500,
+      serverRequestId: 'req-500',
+      body: { error: { code: 'database_resource_exhausted', message: 'turn list exceeds its bounded streamed payload' } },
+    });
+    api.snapshot.mockRejectedValue(structured500);
+    await expect(coordinator.hydrate()).rejects.toThrow(/bounded streamed payload/);
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: 'http-500',
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(0);
+  });
+
+  it('halts retries on ConversationSyncContractError until explicit retry and dedupes protocolError per (conversationId, revision)', async () => {
+    const { coordinator, api, sources, onProtocolError } = fixture();
+    const contractError = () => new ConversationSyncContractError(
+      'ConversationSyncSnapshot',
+      ['$.turns[0].projection.origin: unexpected property sourceTurnId'],
+    );
+    api.snapshot.mockRejectedValueOnce(contractError());
+
+    await expect(coordinator.hydrate()).rejects.toBeInstanceOf(ConversationSyncContractError);
+    expect(coordinator.isTerminal).toBe(true);
+    expect(sources).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(onProtocolError).toHaveBeenCalledTimes(1);
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: 'contract-violation',
+    });
+
+    // Automatic/passive paths must not storm /snapshot or re-log.
+    await coordinator.resume();
+    await coordinator.wake();
+    coordinator.invalidate();
+    await expect(coordinator.hydrate()).rejects.toBeInstanceOf(ConversationSyncContractError);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(onProtocolError).toHaveBeenCalledTimes(1);
+
+    // Explicit retry at the same revision with the exact same contract error is deduped.
+    api.snapshot.mockRejectedValueOnce(contractError());
+    await expect(coordinator.recover('user-retry')).rejects.toBeInstanceOf(ConversationSyncContractError);
+    expect(api.snapshot).toHaveBeenCalledTimes(2);
+    expect(onProtocolError).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Explicit retry succeeds and advances revision to 2.
+    api.snapshot.mockResolvedValueOnce(snapshot(2));
+    await coordinator.hydrate(true, { explicit: true });
+    expect(coordinator.isTerminal).toBe(false);
+    expect(api.snapshot).toHaveBeenCalledTimes(3);
+    expect(sources).toHaveLength(1);
+
+    // A stream frame contract error at the new revision logs once and halts without recovering.
+    sources[0].dispatchEvent(new MessageEvent('turn.upsert', {
+      lastEventId: 'cursor-3',
+      data: JSON.stringify({ contract: 'wrong', conversationId: 'conv', type: 'turn.upsert' }),
+    }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.snapshot).toHaveBeenCalledTimes(3);
+    expect(onProtocolError).toHaveBeenCalledTimes(2);
+    expect(sources[0].closed).toBe(true);
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: 'contract-violation',
+    });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Re-emitting the original snapshot contract error at revision 2 logs again because revision changed.
+    api.snapshot.mockRejectedValueOnce(contractError());
+    await expect(coordinator.recover('user-retry')).rejects.toBeInstanceOf(ConversationSyncContractError);
+    expect(onProtocolError).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not clear an active reconnectTimer on passive hydrate calls, only on explicit retry or success', async () => {
+    const { coordinator, api } = fixture();
+    api.snapshot
+      .mockRejectedValueOnce(new Error('transient-1'))
+      .mockRejectedValueOnce(new Error('transient-1'));
+
+    await expect(coordinator.hydrate(false)).rejects.toThrow('transient-1');
+    expect(vi.getTimerCount()).toBe(1);
+
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    await expect(coordinator.hydrate(false)).rejects.toThrow('transient-1');
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Explicit hydrate(false, { explicit: true }) clears the active backoff timer before scheduling a new one.
+    api.snapshot.mockRejectedValueOnce(new Error('transient-1'));
+    await expect(coordinator.hydrate(false, { explicit: true })).rejects.toThrow('transient-1');
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Explicit recover() also clears the active backoff timer before scheduling a new one.
+    clearSpy.mockClear();
+    api.snapshot.mockRejectedValueOnce(new Error('transient-1'));
+    await expect(coordinator.recover('user-retry')).rejects.toThrow('transient-1');
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Snapshot success clears the pending reconnect timer (and opens the stream since recover demanded it).
+    clearSpy.mockClear();
+    api.snapshot.mockResolvedValueOnce(snapshot(2));
+    await coordinator.hydrate(false);
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+    expect(coordinator.connected).toBe(true);
   });
 });

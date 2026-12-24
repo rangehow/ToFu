@@ -5,16 +5,26 @@ pub mod codec;
 pub mod contracts;
 pub mod delivery;
 pub mod github;
+#[cfg(feature = "native-outbox")]
+pub mod github_inbox;
+#[cfg(feature = "native-outbox")]
+pub mod github_sender;
 pub mod model;
 pub mod outbox;
+#[cfg(feature = "native-outbox")]
+pub mod pending_delivery;
 pub mod platforms;
 pub mod policy;
+pub mod protocol_host;
 pub mod quotes;
+pub mod registry;
+pub mod render;
+pub mod reporting;
 pub mod runtime;
 
 use serde_json::Value;
 
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 
 /// Dispatch a `channels.*` RPC operation.
 pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {

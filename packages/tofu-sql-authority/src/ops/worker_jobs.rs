@@ -1,11 +1,14 @@
-//! `operation_domains/worker_jobs.py`: durable worker-job claims, leases,
-//! fencing, cancellation and settlement (`operations_pkg/_worker_jobs.py`).
+//! `operation_domains/worker_jobs`: durable worker-job claims, leases,
+//! fencing, cancellation and settlement (`operations_pkg/_worker_jobs`).
 //!
 //! The database is the task authority: every execution starts with
 //! `worker_job.claim_next` and every later write proves the returned fencing
 //! token. SQLite serializes claims through its one writer.
 
 mod process;
+mod publication;
+
+pub(super) use publication::{starts_tool_effect, AfterCancel, Publication};
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -16,7 +19,7 @@ use sha2::{Digest, Sha256};
 use self::process::process_claim_protected;
 use super::timers::py::{column_str, column_text, load_or_empty};
 use super::{register as add, OperationSpec, Registry};
-use crate::codec::{dump, py_eq};
+use crate::codec::dump;
 use crate::error::{fail, internal, OpResult, StorageError};
 use crate::params;
 use crate::payload::{char_len, integer, required_text, Payload};
@@ -47,7 +50,7 @@ const WORKER_JOB_COLUMNS: &str = "task_id, user_id, tenant_id, task_kind, payloa
      cancel_sequence, wake_sequence, cancel_requested_at_ms, cancel_reason, replay_cursor, \
      result_ref, error_json, created_at_ms, updated_at_ms, terminal_at_ms";
 
-/// `generated_worker_job_contract.py` (source `contracts/worker_job_lifecycle_v1.json`).
+/// `generated_worker_job_contract` (source `contracts/worker_job_lifecycle_v1.json`).
 const TERMINAL_STATUSES: &[&str] = &["succeeded", "failed", "cancelled"];
 const MAX_CLOCK_MS: i64 = 9_223_372_036_854_775_000;
 const WORKER_LEASE_MAX_NOW_MS: i64 = 9_223_372_036_854_475_000;
@@ -59,7 +62,7 @@ const MAX_ERROR_BYTES: usize = 64 * 1024;
 // Caller clocks are bounded observation/evidence, never lease authority.
 const MAX_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// `lib/automations/contract.py::RESERVED_WORKER_TASK_KINDS`.
+/// `packages/tofu-business-domains/src/automations`.
 fn reserved_task_kinds() -> &'static BTreeSet<String> {
     static KINDS: OnceLock<BTreeSet<String>> = OnceLock::new();
     KINDS.get_or_init(|| {
@@ -84,6 +87,20 @@ fn optional_text(payload: &Payload, key: &str, maximum: usize) -> OpResult<Strin
 
 fn job_owner(payload: &Payload) -> OpResult<i64> {
     integer(payload, "user_id", None, Some(1), None)
+}
+
+fn optional_job_owner(payload: &Payload) -> OpResult<Option<i64>> {
+    payload.get("user_id").map(|_| job_owner(payload)).transpose()
+}
+
+/// Add an owner predicate in the same order as its bound parameter.
+fn owner_clause(owner: Option<i64>, parameters: &mut Vec<SqlValue>) -> &'static str {
+    if let Some(owner) = owner {
+        parameters.push(SqlValue::Integer(owner));
+        " AND user_id=? "
+    } else {
+        ""
+    }
 }
 
 fn wall_ms() -> i64 {
@@ -129,11 +146,11 @@ fn live_claim(row: Option<&Row>, worker_id: &str, fence: i64, epoch: &str, now: 
         && col_str(row, "claim_owner")? == worker_id
         && col_int(row, "fencing_token")? == fence
         && col_str(row, "lease_authority_epoch")? == epoch
-        && (col_int(row, "lease_deadline_ms")? > now || process_claim_protected(&col_str(row, "claim_owner")?)))
+        && (col_int(row, "lease_deadline_ms")? > now || process_claim_protected(worker_id)))
 }
 
 /// `_job_document`.
-fn job_document(row: &Row) -> OpResult<Value> {
+pub(crate) fn job_document(row: &Row) -> OpResult<Value> {
     Ok(json!({
         "taskId": col_str(row, "task_id")?,
         "userId": col_int(row, "user_id")?,
@@ -169,11 +186,15 @@ fn job_row(session: &Session<'_>, task_id: &str) -> OpResult<Option<Row>> {
     )
 }
 
-fn job_row_for_update(session: &Session<'_>, task_id: &str) -> OpResult<Option<Row>> {
-    session.fetch_one_for_update(
-        &format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE task_id = ?"),
-        &params![task_id],
-    )
+fn scoped_job_row(session: &Session<'_>, task_id: &str, owner: Option<i64>, lock: bool) -> OpResult<Option<Row>> {
+    let mut parameters = vec![SqlValue::from(task_id)];
+    let owner = owner_clause(owner, &mut parameters);
+    let sql = format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE task_id=?{owner}");
+    if lock {
+        session.fetch_one_for_update(&sql, &parameters)
+    } else {
+        session.fetch_one(&sql, &parameters)
+    }
 }
 
 fn existing_document(row: Option<Row>, missing: &str) -> OpResult<Value> {
@@ -183,7 +204,7 @@ fn existing_document(row: Option<Row>, missing: &str) -> OpResult<Value> {
     }
 }
 
-fn worker_job_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
     let row = session.fetch_one(
@@ -269,13 +290,40 @@ fn worker_job_active_list(session: &Session<'_>, payload: &Payload) -> OpResult<
 
 /// Generic producers cannot bypass automation's atomic job owners.
 fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    if reserved_task_kinds().contains(&required_text(payload, "task_kind", 128)?) {
+    use crate::ops::workflows::text_role;
+    let kind = required_text(payload, "task_kind", 128)?;
+    if kind == tofu_contracts::router_report_notice::JOB_KIND
+        || payload
+            .get("task_id")
+            .and_then(Value::as_str)
+            .is_some_and(|task| task.starts_with(tofu_contracts::router_report_notice::RELAY_PREFIX))
+    {
+        return fail("database_protocol_error", "Router report jobs require their report publication");
+    }
+    if kind == text_role::TASK_KIND || payload.get("task_id").and_then(Value::as_str).is_some_and(text_role::is_task_id)
+    {
+        return fail("database_protocol_error", "Orchestration role jobs require their workflow authority");
+    }
+    if kind == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND
+        || payload
+            .get("task_id")
+            .and_then(Value::as_str)
+            .is_some_and(|task| task.starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX))
+    {
+        return fail("database_protocol_error", "Native Swarm jobs require their exact launch");
+    }
+    if reserved_task_kinds().contains(&kind) {
         return fail("database_protocol_error", "Automation jobs require their atomic owner");
+    }
+    if kind == tofu_contracts::integration_execution::JOB_KIND
+        || kind == tofu_contracts::assignment_publication::JOB_KIND
+    {
+        return fail("database_protocol_error", "Integration jobs require a checkpoint submission");
     }
     worker_job_enqueue_owned(session, payload)
 }
 
-fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
     let tenant_id = optional_text(payload, "tenant_id", 256)?;
@@ -349,22 +397,24 @@ fn current_lease_candidate(
     epoch: &str,
     now_ms: i64,
     lock: bool,
+    owner: Option<i64>,
 ) -> OpResult<(Option<Row>, Option<i64>)> {
     let mut after: Option<Vec<SqlValue>> = None;
     let mut recheck: Option<i64> = None;
     loop {
+        let mut parameters = vec![SqlValue::from(kind), SqlValue::from(epoch)];
+        let owner = owner_clause(owner, &mut parameters);
         let sql = format!(
             "SELECT task_id, claim_owner, lease_authority_epoch, lease_deadline_ms, \
              heartbeat_at_ms, priority, created_at_ms, fencing_token FROM storage_worker_jobs \
              WHERE status='running' AND task_kind=? AND lease_authority_epoch=? \
-             {}ORDER BY lease_deadline_ms, priority, created_at_ms, task_id LIMIT 1",
+             {owner} {}ORDER BY lease_deadline_ms, priority, created_at_ms, task_id LIMIT 1",
             if after.is_some() {
                 "AND (lease_deadline_ms, priority, created_at_ms, task_id) > (?, ?, ?, ?) "
             } else {
                 ""
             }
         );
-        let mut parameters = vec![SqlValue::from(kind), SqlValue::from(epoch)];
         if let Some(after) = &after {
             parameters.extend(after.iter().cloned());
         }
@@ -414,25 +464,28 @@ fn claim_candidate(
     utc_now_ms: i64,
     epoch: &str,
     kinds: &[String],
+    owner: Option<i64>,
 ) -> OpResult<Option<Row>> {
     let mut expired = Vec::new();
     for kind in kinds {
         for relation in ["<", ">"] {
+            let mut parameters = params![kind, epoch].to_vec();
+            let owner = owner_clause(owner, &mut parameters);
             let row = session.fetch_one_for_update_skip_locked(
                 &format!(
                     "SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs \
                      WHERE status='running' AND task_kind=? \
-                     AND lease_authority_epoch {relation} ? \
+                     AND lease_authority_epoch {relation} ? {owner} \
                      ORDER BY lease_authority_epoch, lease_deadline_ms, priority, \
                      created_at_ms, task_id LIMIT 1"
                 ),
-                &params![kind, epoch],
+                &parameters,
             )?;
             if let Some(row) = row {
                 expired.push(row);
             }
         }
-        let (row, _) = current_lease_candidate(session, kind, epoch, now_ms, true)?;
+        let (row, _) = current_lease_candidate(session, kind, epoch, now_ms, true, owner)?;
         if let Some(row) = row {
             if col_int(&row, "lease_deadline_ms")? <= now_ms {
                 expired.push(row);
@@ -441,11 +494,12 @@ fn claim_candidate(
     }
     let mut parameters = vec![SqlValue::Integer(utc_now_ms)];
     parameters.extend(kinds.iter().map(SqlValue::from));
+    let owner = owner_clause(owner, &mut parameters);
     let queued = session.fetch_one_for_update_skip_locked(
         &format!(
             "SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs \
              WHERE status IN ('queued', 'suspended') AND available_at_ms <= ? \
-             AND task_kind IN ({}) \
+             AND task_kind IN ({}) {owner} \
              ORDER BY priority, available_at_ms, created_at_ms, task_id LIMIT 1",
             placeholders(kinds.len())
         ),
@@ -465,7 +519,9 @@ fn claim_candidate(
         );
         keyed.push((row, key));
     }
-    let lease = ordered_min(keyed).expect("expired is not empty");
+    let Some(lease) = ordered_min(keyed) else {
+        return Ok(queued);
+    };
     let Some(queued) = queued else { return Ok(Some(lease)) };
     // One order across both sets, as in the native engine: the candidate
     // claimable for longer wins, each wait read on its own clock. A lease
@@ -490,21 +546,26 @@ fn worker_job_claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let lease_ms = integer(payload, "lease_ms", Some(60_000), Some(10_000), Some(WORKER_LEASE_MAX_MS))?;
     let kinds = claim_kinds(payload)?;
     let authority = lease_authority(session)?;
-    let row = claim_candidate(session, authority.lease_now_ms, authority.utc_now_ms, &authority.epoch, &kinds)?;
+    let owner = optional_job_owner(payload)?;
+    let row = claim_candidate(session, authority.lease_now_ms, authority.utc_now_ms, &authority.epoch, &kinds, owner)?;
     let Some(row) = row else { return Ok(Value::Null) };
+    claim_job(session, &row, &worker_id, lease_ms)
+}
+
+fn claim_job(session: &Session<'_>, row: &Row, worker_id: &str, lease_ms: i64) -> OpResult<Value> {
     // Candidate acquisition may block behind another transaction. Read
     // authority again after the row is owned, so the new lease starts here.
     let authority = lease_authority(session)?;
     let now_ms = authority.lease_now_ms;
-    let task_id = col_str(&row, "task_id")?;
-    let old_fence = col_int(&row, "fencing_token")?;
+    let task_id = col_str(row, "task_id")?;
+    let old_fence = col_int(row, "fencing_token")?;
     let new_fence = old_fence + 1;
     let changed = session.execute(
         "UPDATE storage_worker_jobs SET status='running', claim_owner=?, \
          lease_deadline_ms=?, lease_authority_epoch=?, fencing_token=?, \
          attempt_no=attempt_no+1, heartbeat_at_ms=?, updated_at_ms=? \
          WHERE task_id=? AND fencing_token=?",
-        &params![&worker_id, now_ms + lease_ms, &authority.epoch, new_fence, now_ms, now_ms, &task_id, old_fence],
+        &params![worker_id, now_ms + lease_ms, &authority.epoch, new_fence, now_ms, now_ms, &task_id, old_fence],
     )?;
     if changed != 1 {
         return fail("database_conflict", "Worker job claim lost its fence");
@@ -514,26 +575,75 @@ fn worker_job_claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<V
     job_document(&claimed)
 }
 
+pub(crate) fn start_timer_check(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    poll_count: i64,
+    worker_id: &str,
+    payer: Option<tofu_contracts::timer_management::ModelCheckPayer>,
+) -> OpResult<tofu_contracts::timer_management::EvaluationAdmission> {
+    use tofu_contracts::timer_management::{
+        evaluation_job_id, EvaluationAdmission, EvaluationClaim, EVALUATION_JOB_KIND, EVALUATION_WORKER_LEASE_MS,
+    };
+    let task_id = evaluation_job_id(owner as u64, timer, poll_count);
+    let mut payload = json!({"timerId":timer,"pollCount":poll_count});
+    if let Some(payer) = &payer {
+        payload["payer"] = json!(payer);
+    }
+    let body = Payload::from_iter([
+        ("task_id".into(), json!(&task_id)),
+        ("user_id".into(), json!(owner)),
+        ("task_kind".into(), json!(EVALUATION_JOB_KIND)),
+        ("idempotency_key".into(), json!(&task_id)),
+        ("now_ms".into(), json!(wall_ms())),
+        ("payload".into(), payload),
+    ]);
+    if worker_job_enqueue_owned(session, &body)?["created"] != true {
+        return fail("database_conflict", "Timer evaluation Worker already exists");
+    }
+    session.lock_key("worker_job", &task_id);
+    let Some(row) = scoped_job_row(session, &task_id, Some(owner), true)? else {
+        return fail("database_internal", "Timer evaluation Worker disappeared");
+    };
+    let job = claim_job(session, &row, worker_id, EVALUATION_WORKER_LEASE_MS as i64)?;
+    let Some(fencing_token) = job["fencingToken"].as_u64() else {
+        return fail("database_internal", "Timer evaluation Worker lost its fence");
+    };
+    let admission = EvaluationAdmission {
+        poll_count,
+        worker_claim: EvaluationClaim { worker_id: worker_id.to_owned(), fencing_token },
+        payer,
+    };
+    if admission.payer.is_none() && !admit_timer_evaluation(session, owner, timer, &admission)? {
+        return fail("database_conflict", "Timer evaluation was already admitted");
+    }
+    Ok(admission)
+}
+
 /// Read-only answer to: when can `worker_job.claim_next` claim these kinds?
 fn worker_job_claim_horizon(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = optional_job_owner(payload)?;
     let kinds = claim_kinds(payload)?;
     let authority = lease_authority(session)?;
     let (epoch, now_ms, utc_now_ms) = (authority.epoch.as_str(), authority.lease_now_ms, authority.utc_now_ms);
     let mut delays: Vec<i64> = Vec::new();
     for kind in &kinds {
         for relation in ["<", ">"] {
+            let mut parameters = params![kind, epoch].to_vec();
+            let owner = owner_clause(owner, &mut parameters);
             let row = session.fetch_one(
                 &format!(
                     "SELECT task_id FROM storage_worker_jobs WHERE status='running' \
-                     AND task_kind=? AND lease_authority_epoch {relation} ? LIMIT 1"
+                     AND task_kind=? AND lease_authority_epoch {relation} ? {owner} LIMIT 1"
                 ),
-                &params![kind, epoch],
+                &parameters,
             )?;
             if row.is_some() {
                 return Ok(json!({"claimableInMs": 0}));
             }
         }
-        let (lease, recheck) = current_lease_candidate(session, kind, epoch, now_ms, false)?;
+        let (lease, recheck) = current_lease_candidate(session, kind, epoch, now_ms, false, owner)?;
         if let Some(recheck) = recheck {
             delays.push(recheck);
         }
@@ -544,10 +654,11 @@ fn worker_job_claim_horizon(session: &Session<'_>, payload: &Payload) -> OpResul
     for status in ["queued", "suspended"] {
         let mut parameters = vec![SqlValue::from(status)];
         parameters.extend(kinds.iter().map(SqlValue::from));
+        let owner = owner_clause(owner, &mut parameters);
         let queued = session.fetch_one(
             &format!(
                 "SELECT available_at_ms FROM storage_worker_jobs WHERE status=? \
-                 AND task_kind IN ({}) \
+                 AND task_kind IN ({}) {owner} \
                  ORDER BY available_at_ms LIMIT 1",
                 placeholders(kinds.len())
             ),
@@ -572,9 +683,20 @@ const DEFER_FIELDS: &[&str] = &[
 
 /// Release a proved claim into indexed durable nonterminal waiting. An exact
 /// lost-ACK replay performs no write.
-fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    let fields: BTreeSet<&str> =
-        payload.keys().map(String::as_str).filter(|key| *key != "observed_wake_sequence").collect();
+pub(crate) fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    defer_job(session, payload, false)
+}
+
+pub(crate) fn defer_router_report(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    defer_job(session, payload, true)
+}
+
+fn defer_job(session: &Session<'_>, payload: &Payload, router_report: bool) -> OpResult<Value> {
+    let fields: BTreeSet<&str> = payload
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !matches!(*key, "observed_wake_sequence" | "user_id" | "automation_clock"))
+        .collect();
     if fields != DEFER_FIELDS.iter().copied().collect::<BTreeSet<&str>>() {
         return fail("database_protocol_error", "Invalid worker defer fields");
     }
@@ -584,13 +706,28 @@ fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let now_ms = job_now(payload)?;
     let available = integer(payload, "available_at_ms", None, Some(now_ms), Some(MAX_CLOCK_MS))?;
     let cursor = integer(payload, "replay_cursor", None, Some(0), None)?;
-    if available - now_ms > MAX_CLOCK_SKEW_MS {
+    let automation_clock = match payload.get("automation_clock") {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        _ => return fail("database_protocol_error", "Invalid automation clock marker"),
+    };
+    if !router_report && !automation_clock && available - now_ms > MAX_CLOCK_SKEW_MS {
         return fail("database_protocol_error", "Worker defer exceeds its scheduling bound");
     }
     session.lock_key("worker_job", &task_id);
-    let Some(row) = job_row_for_update(session, &task_id)? else {
+    let Some(row) = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)? else {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     };
+    let task_kind = col_str(&row, "task_kind")?;
+    if router_report && task_kind != tofu_contracts::router_report_notice::JOB_KIND {
+        return fail("database_conflict", "Worker claim cannot defer a non-Router job");
+    }
+    if automation_clock && (task_kind != "automation-clock" || cursor > now_ms) {
+        return fail("database_protocol_error", "Calendar horizon requires an owned clock job");
+    }
+    if task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND && cursor > col_int(&row, "replay_cursor")? {
+        return fail("database_protocol_error", "Timer evaluation cursor requires timer admission");
+    }
     let observed_cancel = integer(payload, "observed_cancel_sequence", None, Some(0), None)?;
     let observed_wake = integer(payload, "observed_wake_sequence", Some(0), Some(0), None)?;
     if observed_wake > col_int(&row, "wake_sequence")? {
@@ -650,11 +787,19 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     let lease_ms = integer(payload, "lease_ms", Some(60_000), Some(10_000), Some(WORKER_LEASE_MAX_MS))?;
     let replay_cursor = integer(payload, "replay_cursor", Some(0), Some(0), None)?;
     session.lock_key("worker_job", &task_id);
-    let row = job_row_for_update(session, &task_id)?;
+    let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)?;
     let authority = lease_authority(session)?;
     let authority_now = authority.lease_now_ms;
-    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority_now)? {
+    let Some(current) = row.as_ref() else {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
+    };
+    if !live_claim(Some(current), &worker_id, fence, &authority.epoch, authority_now)? {
+        return Ok(json!({"ok": false, "error": "stale_fence"}));
+    }
+    if col_str(current, "task_kind")? == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && replay_cursor > col_int(current, "replay_cursor")?
+    {
+        return fail("database_protocol_error", "Timer evaluation cursor requires timer admission");
     }
     let deadline = authority_now + lease_ms;
     let changed = session.execute(
@@ -689,17 +834,70 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     )
 }
 
+/// Pin the current SQL worker epoch and job in the caller's write transaction.
+pub(crate) fn claimed_job(session: &Session<'_>, task_id: &str, owner: i64, proof: &Value) -> OpResult<Value> {
+    let Some(proof) = proof.as_object().filter(|proof| proof.len() == 2) else {
+        return fail("database_protocol_error", "Invalid worker publication claim");
+    };
+    let worker_id = required_text(proof, "worker_id", 256)?;
+    let fence = integer(proof, "fencing_token", None, Some(1), None)?;
+    session.lock_key("worker_job", task_id);
+    let row = scoped_job_row(session, task_id, Some(owner), true)?;
+    let authority = lease_authority(session)?;
+    let Some(current) = row.as_ref() else {
+        return fail("database_conflict", "Worker claim cannot publish this job");
+    };
+    if !live_claim(Some(current), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+        return fail("database_conflict", "Worker claim cannot publish this job");
+    }
+    job_document(current)
+}
+
+/// Pin the destination incarnation without accepting its lease from the relay caller.
+pub(crate) fn has_live_router_attempt_job(
+    session: &Session<'_>,
+    owner: i64,
+    task: &str,
+    conversation: &str,
+    turn: &str,
+    attempt: &str,
+) -> OpResult<bool> {
+    session.lock_key("worker_job", task);
+    let Some(row) = scoped_job_row(session, task, Some(owner), true)? else {
+        return Ok(false);
+    };
+    let job = job_document(&row)?;
+    let Some(worker) = job["claimOwner"].as_str().filter(|worker| !worker.is_empty()) else {
+        return Ok(false);
+    };
+    let Some(fence) = job["fencingToken"].as_i64().filter(|fence| *fence > 0) else {
+        return Ok(false);
+    };
+    if job["tenantId"] != ""
+        || job["taskKind"] != "conversation-attempt"
+        || job["cancelRequestedAtMs"] != 0
+        || !tofu_contracts::router_report_notice::matches_attempt_job(&job["payload"], conversation, turn, attempt)
+    {
+        return Ok(false);
+    }
+    let authority = lease_authority(session)?;
+    live_claim(Some(&row), worker, fence, &authority.epoch, authority.lease_now_ms)
+}
+
 fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let worker_id = required_text(payload, "worker_id", 256)?;
     let fence = integer(payload, "fencing_token", None, Some(1), None)?;
     job_now(payload)?;
-    let row = job_row(session, &task_id)?;
+    let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, false)?;
     let authority = lease_authority(session)?;
-    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+    let Some(current) = row.as_ref() else {
+        return Ok(json!({"ok": false, "error": "stale_fence"}));
+    };
+    if !live_claim(Some(current), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     }
-    let job = job_document(row.as_ref().expect("live claim has a row"))?;
+    let job = job_document(current)?;
     Ok(json!({
         "ok": true,
         "cancelSequence": job["cancelSequence"],
@@ -710,7 +908,193 @@ fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<
     }))
 }
 
-fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+fn timer_evaluation_job(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    cancelled: bool,
+) -> OpResult<(String, Value)> {
+    use tofu_contracts::timer_management::evaluation_job_id;
+
+    let job_id = evaluation_job_id(owner as u64, timer, admission.poll_count);
+    let job = claimed_job(
+        session,
+        &job_id,
+        owner,
+        &json!({
+            "worker_id": admission.worker_claim.worker_id,
+            "fencing_token": admission.worker_claim.fencing_token,
+        }),
+    )?;
+    if !timer_evaluation_identity(&job, timer, admission) || (job["cancelRequestedAtMs"] != 0) != cancelled {
+        return fail("database_conflict", "Worker claim cannot evaluate this timer");
+    }
+    Ok((job_id, job))
+}
+
+fn timer_evaluation_identity(
+    job: &Value,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> bool {
+    job["taskKind"] == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && job["payload"]["timerId"] == timer
+        && job["payload"]["pollCount"] == admission.poll_count
+        && job["payload"]["payer"] == json!(&admission.payer)
+}
+
+/// Retire the exact original Worker after its durable observation was verified.
+pub(crate) fn retire_recovered_timer(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    poll_id: Option<&str>,
+) -> OpResult<()> {
+    let task = tofu_contracts::timer_management::evaluation_job_id(owner as u64, timer, admission.poll_count);
+    session.lock_key("worker_job", &task);
+    let Some(row) = scoped_job_row(session, &task, Some(owner), true)? else {
+        return fail("database_conflict", "Recovered timer Worker is missing");
+    };
+    let job = job_document(&row)?;
+    let claim = &admission.worker_claim;
+    if admission.payer.is_none()
+        || !timer_evaluation_identity(&job, timer, admission)
+        || job["claimOwner"] != claim.worker_id
+        || job["fencingToken"] != claim.fencing_token
+        || job["replayCursor"] != claim.fencing_token
+        || (job["cancelRequestedAtMs"] != 0) != poll_id.is_none()
+    {
+        return fail("database_conflict", "Recovered timer Worker claim changed");
+    }
+    if job["status"] == "cancelled" && poll_id.is_none() {
+        return Ok(());
+    }
+    let request = Payload::from_iter([
+        ("task_id".into(), json!(&task)),
+        ("user_id".into(), json!(owner)),
+        ("worker_id".into(), json!(&claim.worker_id)),
+        ("fencing_token".into(), json!(claim.fencing_token)),
+        ("terminal_status".into(), json!(if poll_id.is_some() { "succeeded" } else { "cancelled" })),
+        ("result_ref".into(), json!(poll_id.unwrap_or_default())),
+        ("replay_cursor".into(), json!(claim.fencing_token)),
+        ("now_ms".into(), json!(wall_ms())),
+    ]);
+    let epoch = col_str(&row, "lease_authority_epoch")?;
+    if complete_job_with_claim(session, &request, Some(&epoch))?["ok"] != true {
+        return fail("database_conflict", "Recovered timer Worker claim changed");
+    }
+    Ok(())
+}
+
+pub(crate) fn admit_timer_evaluation(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> OpResult<bool> {
+    let (job_id, job) = timer_evaluation_job(session, owner, timer, admission, false)?;
+    if job["replayCursor"] != 0 {
+        return Ok(false);
+    }
+    let fence = admission.worker_claim.fencing_token as i64;
+    let changed = session.execute(
+        "UPDATE storage_worker_jobs SET replay_cursor=? \
+         WHERE task_id=? AND user_id=? AND fencing_token=? AND replay_cursor=0",
+        &params![fence, &job_id, owner, fence],
+    )?;
+    if changed != 1 {
+        return fail("database_conflict", "Timer evaluation admission lost its worker claim");
+    }
+    Ok(true)
+}
+
+pub(crate) fn timer_evaluation_cursor(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> OpResult<u64> {
+    timer_model_transport_cursor(session, owner, timer, admission, false)
+}
+
+pub(crate) fn timer_model_transport_cursor(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    cancelled: bool,
+) -> OpResult<u64> {
+    let (_, job) = timer_evaluation_job(session, owner, timer, admission, cancelled)?;
+    job["replayCursor"]
+        .as_u64()
+        .ok_or_else(|| crate::error::StorageError::new("database_integrity", "Invalid timer evaluation cursor").into())
+}
+
+pub(crate) fn settle_timer_evaluation(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    result_ref: &str,
+) -> OpResult<()> {
+    let (job_id, job) = timer_evaluation_job(session, owner, timer, admission, false)?;
+    let claim = &admission.worker_claim;
+    if job["replayCursor"] != claim.fencing_token {
+        return fail("database_conflict", "Worker did not admit this timer evaluation");
+    }
+    let request = json!({
+        "task_id":job_id, "user_id":owner, "worker_id":claim.worker_id,
+        "fencing_token":claim.fencing_token, "now_ms":wall_ms(),
+        "terminal_status":"succeeded", "result_ref":result_ref,
+        "replay_cursor":claim.fencing_token,
+    });
+    if complete_job(session, request.as_object().expect("completion request object"))?["ok"] != true {
+        return fail("database_conflict", "Timer evaluation Worker lost its fence");
+    }
+    Ok(())
+}
+
+pub(crate) fn timer_evaluation_admitted(session: &Session<'_>, owner: i64, timer: &str, count: i64) -> OpResult<bool> {
+    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+    let id = evaluation_job_id(owner as u64, timer, count);
+    let Some(row) = scoped_job_row(session, &id, Some(owner), false)? else {
+        return Ok(false);
+    };
+    Ok(col_str(&row, "task_kind")? == EVALUATION_JOB_KIND && col_int(&row, "replay_cursor")? != 0)
+}
+
+pub(crate) fn request_timer_evaluation_cancel(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    count: i64,
+) -> OpResult<()> {
+    use tofu_contracts::timer_management::{
+        evaluation_job_id, evaluation_job_identity, EVALUATION_CANCEL_REASON, EVALUATION_JOB_KIND,
+    };
+    let task = evaluation_job_id(owner as u64, timer, count);
+    session.lock_key("worker_job", &task);
+    let Some(row) = scoped_job_row(session, &task, Some(owner), true)? else {
+        return Ok(());
+    };
+    let job = job_document(&row)?;
+    if job["taskKind"] == EVALUATION_JOB_KIND
+        && evaluation_job_identity(owner as u64, &task, &job["payload"]) == Some((timer, count))
+    {
+        let request = Payload::from_iter([
+            ("task_id".into(), json!(&task)),
+            ("user_id".into(), json!(owner)),
+            ("now_ms".into(), json!(wall_ms())),
+            ("reason".into(), json!(EVALUATION_CANCEL_REASON)),
+        ]);
+        worker_job_request_cancel(session, &request)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
     let now_ms = job_now(payload)?;
@@ -722,6 +1106,20 @@ fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResu
     )?;
     let Some(row) = row else { return Ok(Value::Null) };
     let status = col_str(&row, "status")?;
+    let job_kind = col_str(&row, "task_kind")?;
+    let chain_role = tofu_contracts::orchestration_role_chain::is_role_chain_job_kind(&job_kind)
+        && tofu_contracts::orchestration_role_chain::task_identity(&task_id).is_some();
+    let role = job_kind == crate::ops::workflows::text_role::TASK_KIND
+        && crate::ops::workflows::text_role::is_task_id(&task_id);
+    if role {
+        let checkpoint = crate::ops::workflows::text_role::owned_checkpoint(session, &task_id, user_id)?;
+        if matches!(checkpoint["status"].as_str(), Some("done" | "error" | "aborted")) {
+            return Ok(json!({
+                "accepted":false,"alreadyTerminal":true,"taskStatus":checkpoint["status"],
+                "job":job_document(&row)?,
+            }));
+        }
+    }
     if TERMINAL_STATUSES.contains(&status.as_str()) {
         return Ok(json!({"accepted": false, "alreadyTerminal": true, "job": job_document(&row)?}));
     }
@@ -731,7 +1129,8 @@ fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResu
     let queued = status == "queued";
     // Conversation cancellation still owes a terminal Turn. Keep its queued
     // job claimable for the domain cancel handler; transport is not settlement.
-    let domain_cancel = queued && py_eq(&row.require("task_kind")?.to_json()?, &json!("conversation-attempt"));
+    let domain_cancel =
+        queued && (tofu_contracts::conversation_dispatch::is_conversation_job(&job_kind) || role || chain_role);
     let next_status = if queued && !domain_cancel { "cancelled".to_owned() } else { status.clone() };
     let terminal_at_ms = if queued && !domain_cancel { now_ms } else { 0 };
     let cancel_sequence = col_int(&row, "cancel_sequence")? + 1;
@@ -754,7 +1153,7 @@ fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResu
         ],
     )?;
     session.hint_queue_changed();
-    session.hint_cancelled_task(&task_id);
+    session.hint_cancelled_task(user_id, &task_id);
     let updated = job_row(session, &task_id)?;
     Ok(json!({
         "accepted": true,
@@ -764,6 +1163,67 @@ fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResu
 }
 
 fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .is_some_and(|task| task.starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX))
+    {
+        return fail("database_protocol_error", "Native Swarm jobs finish with their exact agent result");
+    }
+    if payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .is_some_and(|task| task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX))
+    {
+        return fail("database_protocol_error", "Orchestration role chain jobs finish with graph settlement");
+    }
+    use tofu_contracts::timer_management::EVALUATION_JOB_PREFIX;
+    if payload.get("task_id").and_then(Value::as_str).is_some_and(|task| task.starts_with(EVALUATION_JOB_PREFIX)) {
+        return complete_timer_evaluation_cancellation(session, payload);
+    }
+    complete_job(session, payload)
+}
+
+fn complete_timer_evaluation_cancellation(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{evaluation_job_identity, EVALUATION_JOB_KIND};
+
+    let task = required_text(payload, "task_id", 256)?;
+    if payload.get("terminal_status") != Some(&json!("cancelled"))
+        || !optional_text(payload, "result_ref", 1024)?.is_empty()
+        || payload.get("error").is_some_and(|value| value != &json!({}))
+    {
+        return fail("database_protocol_error", "Timer evaluation jobs finish with their poll ledger");
+    }
+    let owner = job_owner(payload)?;
+    let stale = || Ok(json!({"ok":false,"error":"stale_fence_or_cancelled"}));
+    // Timer cancellation and result publication both lock the timer before its
+    // Worker. This first read only identifies which timer to lock.
+    let Some(row) = scoped_job_row(session, &task, Some(owner), false)? else {
+        return stale();
+    };
+    let job = job_document(&row)?;
+    let Some((timer, count)) = evaluation_job_identity(owner as u64, &task, &job["payload"]) else {
+        return stale();
+    };
+    if job["taskKind"] != EVALUATION_JOB_KIND
+        || job["cancelRequestedAtMs"] == 0
+        || integer(payload, "replay_cursor", Some(0), Some(0), None)? > col_int(&row, "replay_cursor")?
+        || !super::timers::cancelled_evaluation_frontier(session, owner, timer, count)?
+    {
+        return stale();
+    }
+    // The existing completion transaction verifies the live owner and fence.
+    if job["replayCursor"] != 0 && job["payload"]["payer"]["price"].is_object() {
+        return fail("database_protocol_error", "Priced timer cancellation requires its transport receipt");
+    }
+    complete_job(session, payload)
+}
+
+pub(crate) fn complete_job(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    complete_job_with_claim(session, payload, None)
+}
+
+fn complete_job_with_claim(session: &Session<'_>, payload: &Payload, recovered_epoch: Option<&str>) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let worker_id = required_text(payload, "worker_id", 256)?;
     let fence = integer(payload, "fencing_token", None, Some(1), None)?;
@@ -784,10 +1244,36 @@ fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         return fail("storage_payload_too_large", format!("Worker job error exceeds {MAX_ERROR_BYTES} bytes"));
     }
     session.lock_key("worker_job", &task_id);
-    let row = job_row_for_update(session, &task_id)?;
-    let authority = lease_authority(session)?;
-    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
-        return Ok(json!({"ok": false, "error": "stale_fence_or_cancelled"}));
+    let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)?;
+    let Some(current) = row.as_ref() else {
+        return Ok(json!({"ok":false,"error":"stale_fence_or_cancelled"}));
+    };
+    let epoch = if let Some(epoch) = recovered_epoch {
+        epoch.to_owned()
+    } else {
+        let authority = lease_authority(session)?;
+        if !live_claim(Some(current), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+            return Ok(json!({"ok":false,"error":"stale_fence_or_cancelled"}));
+        }
+        authority.epoch
+    };
+    if col_str(current, "task_kind")? == crate::ops::workflows::text_role::TASK_KIND {
+        let owner = col_int(current, "user_id")?;
+        let Some(run_id) = task_id.strip_prefix("orchestration-role:") else {
+            return fail("database_conflict", "Orchestration worker job has no role run");
+        };
+        let expected = match terminal_status.as_str() {
+            "succeeded" => "done",
+            "cancelled" => "aborted",
+            _ => "error",
+        };
+        let settled = session.fetch_one(
+            "SELECT 1 AS ready FROM orchestration_runs WHERE id=? AND user_id=? AND tenant_id='' AND status=?",
+            &params![run_id, owner, expected],
+        )?;
+        if settled.is_none() || result_ref != task_id {
+            return fail("database_conflict", "Orchestration worker completion requires its settled run");
+        }
     }
     let changed = session.execute(
         "UPDATE storage_worker_jobs SET status=?, result_ref=?, error_json=?, \
@@ -808,12 +1294,19 @@ fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
             &task_id,
             &worker_id,
             fence,
-            &authority.epoch,
+            &epoch,
             &terminal_status,
         ],
     )?;
     if changed != 1 {
         return Ok(json!({"ok": false, "error": "stale_fence_or_cancelled"}));
+    }
+    if task_id.starts_with("conversation-attempt:") {
+        let Some(row) = row.as_ref() else {
+            return fail("database_integrity", "Validated live worker row disappeared");
+        };
+        let scheduler_status = if terminal_status == "succeeded" { "ok" } else { "error" };
+        crate::ops::scheduler::settle_worker_execution(session, col_int(row, "user_id")?, &task_id, scheduler_status)?;
     }
     Ok(
         json!({"ok": true, "job": existing_document(job_row(session, &task_id)?, "'NoneType' object is not subscriptable")?}),

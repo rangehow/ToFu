@@ -1,6 +1,6 @@
 //! Pure-Rust port of the program-view unwrapper, runner grammar engine,
 //! shell-source script extractor, and dangerous-command judge from
-//! `lib/project_mod/command_analysis.py`.
+//! `packages/tofu-project/src`.
 
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -1295,6 +1295,45 @@ fn dangerous_simple_command_rule(
                 }
             }
         }
+        if matches!(head, "echo" | "printf")
+            && !items[index]
+                .redirects()
+                .iter()
+                .any(|(op, _)| op.contains('>') && !op.starts_with('2'))
+            && stdin_shell_stage(items, index).is_some()
+        {
+            let printed = if head == "echo" {
+                let mut args = &literal[1..];
+                while let Some(first) = args.first() {
+                    if first.len() >= 2
+                        && first.starts_with('-')
+                        && first[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
+                    {
+                        args = &args[1..];
+                    } else {
+                        break;
+                    }
+                }
+                args.join(" ")
+            } else {
+                let mut args = &literal[1..];
+                if args.first().map(String::as_str) == Some("--") {
+                    args = &args[1..];
+                }
+                let raw_printed = if args.len() >= 2 && args[0].contains('%') {
+                    args[1..].join(" ")
+                } else {
+                    args.join(" ")
+                };
+                raw_printed
+                    .replace("\\n", "\n")
+                    .replace("\\r", "\r")
+                    .replace("\\t", "\t")
+            };
+            if let Some(rule) = dangerous_rule_in_text(&printed, &HashSet::new()) {
+                return Some(rule);
+            }
+        }
     }
     let empty_funcs = HashSet::new();
     for source in shell_source_scripts(items, index, &views) {
@@ -1344,5 +1383,113 @@ mod tests {
             dangerous_command_rule("bash <<'EOF'\nshutdown -h now\nEOF"),
             Some("shutdown".into())
         );
+    }
+
+    #[test]
+    fn dangerous_rules_cover_all_destructive_patterns_wrappers_and_control_constructs() {
+        let must_block = [
+            ("mkfs.ext4 /dev/sdb1", "mkfs"),
+            ("dd if=/dev/zero of=/dev/sda bs=1M", "dd"),
+            ("cat img > /dev/sda", "/dev/sd"),
+            (":(){ :|:& };:", "fork bomb"),
+            ("shutdown -r now", "shutdown"),
+            ("reboot", "reboot"),
+            ("init 0", "init 0"),
+            ("chmod -R 777 /", "chmod"),
+            ("chmod -Rf 777 /*", "chmod"),
+            ("format C:", "format"),
+            ("diskpart", "diskpart"),
+            ("env PATH=/usr/sbin sudo -u root reboot", "reboot"),
+            ("timeout 10 nice -n 5 nohup shutdown -h now", "shutdown"),
+            ("xargs -0 reboot", "reboot"),
+            ("setsid mkfs.xfs /dev/nvme0n1", "mkfs"),
+            ("watch -n 1 reboot", "reboot"),
+            ("flock /tmp/l reboot", "reboot"),
+            ("eval 'sudo reboot'", "reboot"),
+            ("trap 'reboot' EXIT", "reboot"),
+            ("alias boom='reboot'; boom", "reboot"),
+            ("echo 'reboot' | bash", "reboot"),
+            ("echo -n 'mkfs.ext4 /dev/sda1' | sh", "mkfs"),
+            ("printf '%s\\n' 'shutdown -h now' | bash", "shutdown"),
+            ("printf 'reboot\\n' | sh", "reboot"),
+            ("bash <<< 'reboot'", "reboot"),
+            ("cat <<'EOF' | sh\nmkfs /dev/sda\nEOF", "mkfs"),
+            ("(echo ok && reboot)", "reboot"),
+            ("if true; then shutdown now; fi", "shutdown"),
+            ("echo $(reboot)", "reboot"),
+            ("$'reb\\x6fot'", "reboot"),
+        ];
+        for (cmd, expected_substr) in must_block {
+            let rule = dangerous_command_rule(cmd)
+                .unwrap_or_else(|| panic!("expected dangerous rule for {cmd:?}"));
+            assert!(
+                rule.to_ascii_lowercase().contains(expected_substr),
+                "command {cmd:?} got rule {rule:?}, expected substring {expected_substr:?}"
+            );
+            assert!(is_dangerous_command(cmd));
+        }
+
+        // Zero false positives on safe commands, quoted data, and non-shell heredocs
+        for safe in [
+            "",
+            "   ",
+            "echo 'mkfs /dev/sda && reboot && shutdown -h now'",
+            "echo 'reboot' | grep reboot",
+            "echo 'reboot' > /tmp/note.txt | bash",
+            "grep -rn 'dd if=/dev/zero of=/dev/sda' docs/",
+            "printf '%s\\n' ':(){ :|:& };:'",
+            "cat <<'EOF'\nreboot\nmkfs.ext4 /dev/sda\ninit 0\nEOF",
+            "chmod -R u+rw ./build/out",
+            "dd if=in.bin of=out.bin bs=4096",
+            "git log --grep='reboot'",
+            "cargo test --workspace",
+        ] {
+            assert_eq!(
+                dangerous_command_rule(safe),
+                None,
+                "false positive dangerous rule on {safe:?}"
+            );
+            assert!(!is_dangerous_command(safe));
+        }
+    }
+
+    #[test]
+    fn ansi_c_decoding_xargs_and_trap_action_helpers_handle_edge_cases() {
+        assert_eq!(
+            ansi_c_word("$'hello\\nworld'").as_deref(),
+            Some("hello\nworld")
+        );
+        assert_eq!(
+            ansi_c_word("$'\\x72\\x65\\x62\\x6f\\x6f\\x74'").as_deref(),
+            Some("reboot")
+        );
+        assert_eq!(ansi_c_word("$'\\u0041\\102'").as_deref(), Some("AB"));
+        assert_eq!(ansi_c_word("$'unterminated"), None);
+        assert_eq!(ansi_c_word("plain").as_deref(), Some("plain"));
+
+        assert_eq!(literal_command_word("'reboot'"), "reboot");
+        assert_eq!(literal_command_word("$'re\\x62oot'"), "reboot");
+
+        let xargs_words = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            xargs_operand(&xargs_words(&["xargs", "-0", "-n", "1", "rm"])),
+            Some(4)
+        );
+        assert_eq!(
+            xargs_operand(&xargs_words(&["xargs", "--null", "--max-args=4", "echo"])),
+            Some(3)
+        );
+        assert_eq!(
+            xargs_operand(&xargs_words(&["xargs", "--unknown-flag", "rm"])),
+            None
+        );
+        assert_eq!(xargs_operand(&xargs_words(&["xargs", "-0"])), None);
+
+        assert_eq!(
+            trap_action(&xargs_words(&["trap", "'reboot'", "EXIT"])),
+            Some("'reboot'".into())
+        );
+        assert_eq!(trap_action(&xargs_words(&["trap", "-p"])), None);
+        assert_eq!(trap_action(&xargs_words(&["trap", "-", "EXIT"])), None);
     }
 }

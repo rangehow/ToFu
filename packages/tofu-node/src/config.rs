@@ -1,6 +1,6 @@
 //! Node-local config: node ID per host, joined servers, share roots.
 //!
-//! Port of `lib/desktop_agent/config.py` on the same file
+//! Port of `packages/tofu-node/src` on the same file
 //! (`TOFU_DESKTOP_CONFIG`, else `~/.tofu/desktop_agent.json`) with the same
 //! locking (`flock` on `<path>.lock`, as `lib/json_store.update_json_atomic`)
 //! and the same per-host slots, so Python and Rust nodes can share one file
@@ -10,25 +10,21 @@ use crate::host_identity;
 use crate::pairing;
 use serde_json::{json, Map, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub type Config = Map<String, Value>;
 
 fn defaults() -> Config {
-    let Value::Object(map) = json!({
-        "agent_id": "",
-        "agent_ids": {},
-        "host_facts": {},
-        "predecessors": {},
-        "host_attachments": {},
-        "share_roots": [],
-        "attachments": [],
-        "remote_server": {},
-        "computer_control": {},
-    }) else {
-        unreachable!()
-    };
+    let mut map = Map::new();
+    map.insert("agent_id".into(), json!(""));
+    map.insert("agent_ids".into(), json!({}));
+    map.insert("host_facts".into(), json!({}));
+    map.insert("predecessors".into(), json!({}));
+    map.insert("host_attachments".into(), json!({}));
+    map.insert("share_roots".into(), json!([]));
+    map.insert("attachments".into(), json!([]));
+    map.insert("remote_server".into(), json!({}));
+    map.insert("computer_control".into(), json!({}));
     map
 }
 
@@ -84,42 +80,41 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn create_private(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
 }
 
 #[cfg(not(unix))]
-fn create_private(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 /// Write `bytes` to `path` atomically with private permissions.
+/// Refuses to recreate a missing parent directory so fail-closed callers such
+/// as `CallJournal` never silently rebuild an unmounted/deleted directory.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let temp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = (|| {
-        let mut file = create_private(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    if !fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("parent directory unavailable: {}", parent.display()),
+        ));
     }
-    result
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        create_parents: false,
+        reject_symlink_target: false,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::private()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)
 }
 
 /// One locked read-modify-write transaction on the config file. `mutate`
@@ -128,15 +123,37 @@ pub fn update<T>(
     mutate: impl FnOnce(&mut Config) -> T,
     changed: impl Fn(&T) -> bool,
 ) -> Result<T, String> {
-    let path = absolute(&config_path());
+    update_at(absolute(&config_path()), mutate, changed)
+}
+
+fn update_at<T>(
+    path: PathBuf,
+    mutate: impl FnOnce(&mut Config) -> T,
+    changed: impl Fn(&T) -> bool,
+) -> Result<T, String> {
     if let Some(parent) = path.parent() {
         private_dir(parent).map_err(|e| format!("config directory {}: {e}", parent.display()))?;
     }
     let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+    let mut lock_options = OpenOptions::new();
+    lock_options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!(
+                "config lock {}: refusing to follow symlink",
+                lock_path.display()
+            ));
+        }
+    }
+    let lock = lock_options
         .open(&lock_path)
         .map_err(|e| format!("config lock {}: {e}", lock_path.display()))?;
     // An unsupported lock (some network filesystems) leaves the transaction
@@ -144,7 +161,10 @@ pub fn update<T>(
     let locked = lock.lock().is_ok();
     let outcome = (|| {
         let mut cfg = defaults();
-        match fs::read(&path) {
+        match crate::util::read_regular_nofollow_bounded(
+            &path,
+            crate::contract::limit("stream_bytes_floor") as u64,
+        ) {
             Ok(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
                 let current: Value = serde_json::from_slice(&bytes).map_err(|e| {
                     format!(
@@ -187,16 +207,24 @@ pub fn update<T>(
 
 /// Read the config merged over defaults. Never fails.
 pub fn load() -> Config {
+    load_at(&config_path())
+}
+
+fn load_at(path: &Path) -> Config {
     let mut cfg = defaults();
-    let path = config_path();
+    let Ok(mut file) = crate::util::open_regular_nofollow(path) else {
+        return cfg;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.file_type().is_file()) {
+        return cfg;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    if let Ok(bytes) = fs::read(&path) {
+    let max_bytes = crate::contract::limit("stream_bytes_floor") as u64;
+    if let Ok(bytes) = crate::util::read_file_bounded(&mut file, max_bytes) {
         if let Ok(Value::Object(current)) = serde_json::from_slice::<Value>(&bytes) {
             cfg.extend(current);
         }
@@ -374,33 +402,41 @@ pub fn clear_predecessor() -> Result<(), String> {
     .map(|_| ())
 }
 
+fn ensure_array_mut(val: &mut Value) -> &mut Vec<Value> {
+    match val {
+        Value::Array(arr) => arr,
+        other => {
+            *other = Value::Array(Vec::new());
+            ensure_array_mut(other)
+        }
+    }
+}
+
+fn ensure_object_mut(val: &mut Value) -> &mut Map<String, Value> {
+    match val {
+        Value::Object(map) => map,
+        other => {
+            *other = Value::Object(Map::new());
+            ensure_object_mut(other)
+        }
+    }
+}
+
 /// This host's attachment list (created when absent). The host owning the
 /// legacy `agent_id` keeps the top-level list older builds read.
 fn host_rows<'a>(cfg: &'a mut Config, key: &str) -> &'a mut Vec<Value> {
     let legacy_owner = cfg.get("agent_ids").and_then(|ids| ids.get(key)) == cfg.get("agent_id");
     if legacy_owner {
-        if !matches!(cfg.get("attachments"), Some(Value::Array(_))) {
-            cfg.insert("attachments".into(), json!([]));
-        }
-        return cfg
-            .get_mut("attachments")
-            .and_then(Value::as_array_mut)
-            .expect("attachments list");
+        return ensure_array_mut(
+            cfg.entry("attachments".to_owned())
+                .or_insert_with(|| json!([])),
+        );
     }
-    if !matches!(cfg.get("host_attachments"), Some(Value::Object(_))) {
-        cfg.insert("host_attachments".into(), json!({}));
-    }
-    let slots = cfg
-        .get_mut("host_attachments")
-        .and_then(Value::as_object_mut)
-        .expect("slots");
-    if !matches!(slots.get(key), Some(Value::Array(_))) {
-        slots.insert(key.to_string(), json!([]));
-    }
-    slots
-        .get_mut(key)
-        .and_then(Value::as_array_mut)
-        .expect("host rows")
+    let slots = ensure_object_mut(
+        cfg.entry("host_attachments".to_owned())
+            .or_insert_with(|| json!({})),
+    );
+    ensure_array_mut(slots.entry(key.to_owned()).or_insert_with(|| json!([])))
 }
 
 /// Run `change(rows) -> changed` on this host's attachments in one transaction.
@@ -458,8 +494,77 @@ fn route_list(row: &Map<String, Value>) -> Vec<String> {
     routes
 }
 
+const PUBLIC_WEB_DELEGATION: &str = "public_web_delegation";
+
+/// Consent belongs to this node's exact saved Home credential. Routes within
+/// that pairing may change while a different pairing receives no authority.
+pub(crate) fn delegates_public_web(cfg: &Config, node: &str, base: &str, credential: &str) -> bool {
+    let rows = if cfg.get("agent_id").and_then(Value::as_str) == Some(node) {
+        cfg.get("attachments")
+    } else {
+        let key = host_identity::host_key();
+        if cfg
+            .get("agent_ids")
+            .and_then(|ids| ids.get(&key))
+            .and_then(Value::as_str)
+            != Some(node)
+        {
+            return false;
+        }
+        cfg.get("host_attachments")
+            .and_then(|slots| slots.get(&key))
+    };
+    if credential.is_empty() {
+        return false;
+    }
+    rows.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .any(|row| {
+            row.get("state").and_then(Value::as_str) == Some("active")
+                && row.get("secret").and_then(Value::as_str) == Some(credential)
+                && row.get(PUBLIC_WEB_DELEGATION).and_then(Value::as_bool) == Some(true)
+                && route_list(row)
+                    .iter()
+                    .any(|route| route.trim_end_matches('/') == base)
+        })
+}
+
+pub(crate) fn set_public_web_delegation(
+    attachment_id: &str,
+    allowed: bool,
+) -> Result<bool, String> {
+    attachment_transaction(|rows| {
+        let row = rows
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+            .find(|row| {
+                row.get("id").and_then(Value::as_str) == Some(attachment_id)
+                    && row.get("state").and_then(Value::as_str) == Some("active")
+                    && row
+                        .get("secret")
+                        .and_then(Value::as_str)
+                        .is_some_and(|secret| !secret.is_empty())
+            });
+        let Some(row) = row else {
+            return (
+                Err("Choose an active paired Home's attachment ID.".into()),
+                false,
+            );
+        };
+        let previous = row.get(PUBLIC_WEB_DELEGATION).and_then(Value::as_bool) == Some(true);
+        if allowed {
+            row.insert(PUBLIC_WEB_DELEGATION.into(), true.into());
+        } else {
+            row.remove(PUBLIC_WEB_DELEGATION);
+        }
+        (Ok(allowed != previous), allowed != previous)
+    })?
+}
+
 /// Insert or replace one attachment, optionally renewing an existing attachment
-/// that already owns `record["url"]` (matching `lib/desktop_agent/config.py`).
+/// that already owns `record["url"]` (matching `packages/tofu-node/src`).
 pub fn save_attachment_renew(
     mut record: Map<String, Value>,
     renew_route: bool,
@@ -539,6 +644,12 @@ pub fn update_attachment_checked(
                             }
                             obj.insert("candidates".into(), json!(merged));
                         }
+                    }
+                    if fields
+                        .get("secret")
+                        .is_some_and(|secret| obj.get("secret") != Some(secret))
+                    {
+                        obj.remove(PUBLIC_WEB_DELEGATION);
                     }
                     obj.extend(fields);
                     return (Some(obj.clone()), true);
@@ -662,16 +773,236 @@ pub fn merge_cli_roots(existing: &Value, specs: &[String]) -> Result<Vec<Value>,
 }
 
 pub fn share_roots() -> Vec<Value> {
-    load()
-        .get("share_roots")
+    share_roots_from(&load())
+}
+
+pub(crate) fn share_roots_from(cfg: &Config) -> Vec<Value> {
+    cfg.get("share_roots")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
 }
 
+/// Stat fingerprint `(mtime, byte_len)` of `desktop_agent.json` for external hot-reload checks.
+pub fn config_file_stamp() -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(config_path())
+        .ok()
+        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())))
+}
+
+/// Validate a user-supplied share-root alias name (rejects empty, traversal, separators, control chars).
+pub fn validate_share_root_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("share root name must not be empty".into());
+    }
+    if name.chars().count() > 128 {
+        return Err("share root name exceeds 128 characters".into());
+    }
+    if name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("invalid share root name: {name:?}"));
+    }
+    Ok(name.to_owned())
+}
+
+/// Atomically add one validated directory to `share_roots`, refusing missing/non-dir
+/// paths, unsafe names, and duplicate names or canonical paths.
+pub fn add_share_root(raw_name: &str, raw_path: &str) -> Result<Vec<Value>, String> {
+    let name = validate_share_root_name(raw_name)?;
+    let trimmed_path = raw_path.trim();
+    if trimmed_path.is_empty() || trimmed_path.chars().any(char::is_control) {
+        return Err("share root path must be a non-empty valid directory path".into());
+    }
+    let expanded = expand_user(trimmed_path);
+    let meta = fs::metadata(&expanded).map_err(|err| {
+        format!(
+            "share root directory unavailable ({}): {err}",
+            expanded.display()
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "share root path is not a directory: {}",
+            expanded.display()
+        ));
+    }
+    let canonical = fs::canonicalize(&expanded).unwrap_or(expanded);
+    let canonical_str = canonical.to_string_lossy().into_owned();
+
+    update(
+        |cfg| -> Result<Vec<Value>, String> {
+            let mut roots = share_roots_from(cfg);
+            for existing in &roots {
+                let Some(existing_name) = existing.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if existing_name == name {
+                    return Err(format!("share root {name:?} already exists"));
+                }
+                if let Some(existing_path) = existing.get("path").and_then(Value::as_str) {
+                    let existing_canon = fs::canonicalize(expand_user(existing_path))
+                        .unwrap_or_else(|_| expand_user(existing_path));
+                    if existing_canon == canonical {
+                        return Err(format!(
+                            "directory {} is already shared as {existing_name:?}",
+                            canonical.display()
+                        ));
+                    }
+                }
+            }
+            roots.push(json!({"name": name, "path": canonical_str}));
+            cfg.insert("share_roots".into(), Value::Array(roots.clone()));
+            Ok(roots)
+        },
+        Result::is_ok,
+    )?
+}
+
+/// Atomically remove a share root by `name`; returns `(removed, remaining_roots)`.
+pub fn remove_share_root(raw_name: &str) -> Result<(bool, Vec<Value>), String> {
+    let name = validate_share_root_name(raw_name)?;
+    update(
+        |cfg| {
+            let mut roots = share_roots_from(cfg);
+            let before = roots.len();
+            roots.retain(|entry| entry.get("name").and_then(Value::as_str) != Some(name.as_str()));
+            let removed = roots.len() != before;
+            if removed {
+                cfg.insert("share_roots".into(), Value::Array(roots.clone()));
+            }
+            (removed, roots)
+        },
+        |(removed, _)| *removed,
+    )
+}
+
+/// Change one public web export without changing the node's egress ceiling.
+pub(crate) fn set_public_web_shared(
+    share: &tofu_resource_fabric::network::public_page::PublicWebShare,
+    shared: bool,
+) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(share.target().as_bytes());
+    set_network_export(
+        &format!("page-{digest:x}"),
+        share.target(),
+        share.page().protocol(),
+        shared,
+    )
+}
+
+pub(crate) fn set_http_service_shared(
+    service: &tofu_resource_fabric::network::http_service::HttpService,
+    shared: bool,
+) -> Result<bool, String> {
+    set_network_export(
+        service.id().as_str(),
+        service.target(),
+        service.protocol(),
+        shared,
+    )
+}
+
+pub(crate) fn set_network_export(
+    id: &str,
+    target: &str,
+    protocol: &str,
+    shared: bool,
+) -> Result<bool, String> {
+    update(
+        |cfg| {
+            let fabric = cfg
+                .entry("resource_fabric".to_owned())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or("Invalid local resource_fabric configuration")?;
+            let exports = fabric
+                .entry("exported_services".to_owned())
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or("Invalid local exported_services configuration")?;
+            let matches_share = |row: &Value| {
+                row["target"] == target
+                    && row["protocol"].as_str().unwrap_or("https") == protocol
+                    && row["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
+            };
+            if shared {
+                if exports.iter().any(matches_share) {
+                    return Ok(false);
+                }
+                exports.push(json!({
+                    "service_id": id,
+                    "target": target, "protocol": protocol, "bridge_kind": "service_relay",
+                }));
+                return Ok(true);
+            }
+            let before = exports.len();
+            exports.retain(|row| !matches_share(row));
+            Ok(before != exports.len())
+        },
+        |result| matches!(result, Ok(true)),
+    )?
+    .map_err(str::to_owned)
+}
+
+#[cfg(test)]
+pub(crate) static TEST_CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_web_delegation_is_bound_to_the_saved_pairing() {
+        let config = json!({
+            "agent_id": "node",
+            "attachments": [
+                {"url":"https://first.example/", "candidates":["https://alternate.example"],
+                    "secret":"first-secret", "state":"active", "public_web_delegation":true},
+                {"url":"https://second.example", "secret":"second-secret", "state":"active"}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(delegates_public_web(
+            &config,
+            "node",
+            "https://first.example",
+            "first-secret"
+        ));
+        assert!(delegates_public_web(
+            &config,
+            "node",
+            "https://alternate.example",
+            "first-secret"
+        ));
+        assert!(!delegates_public_web(
+            &config,
+            "node",
+            "https://second.example",
+            "second-secret"
+        ));
+        assert!(!delegates_public_web(
+            &config,
+            "node",
+            "https://first.example",
+            "second-secret"
+        ));
+        assert!(!delegates_public_web(
+            &config,
+            "other-node",
+            "https://first.example",
+            "first-secret"
+        ));
+    }
 
     fn host(key: &str, machine: &str, hostname: &str, container: &str) -> Host {
         let mut facts = Map::new();
@@ -762,5 +1093,154 @@ mod tests {
             route_list(&row),
             vec!["https://a.example", "http://10.0.0.1:15000"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_rejects_symlinks_without_changing_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        fs::write(&target, r#"{"agent_id": "secret"}"#).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cfg_link = dir.path().join("desktop_agent.json");
+        std::os::unix::fs::symlink(&target, &cfg_link).unwrap();
+
+        let loaded = load_at(&cfg_link);
+        assert_eq!(loaded["agent_id"], json!(""));
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "load must not chmod symlink target"
+        );
+
+        let updated = update_at(
+            cfg_link,
+            |c| {
+                c.insert("agent_id".into(), json!("new"));
+            },
+            |_| true,
+        );
+        assert!(updated.is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let lock_target = dir.path().join("lock_target");
+        fs::write(&lock_target, "keep").unwrap();
+        fs::set_permissions(&lock_target, fs::Permissions::from_mode(0o644)).unwrap();
+        let cfg_path = dir.path().join("real.json");
+        let lock_link = dir.path().join("real.json.lock");
+        std::os::unix::fs::symlink(&lock_target, &lock_link).unwrap();
+        let lock_res = update_at(
+            cfg_path,
+            |c| {
+                c.insert("agent_id".into(), json!("x"));
+            },
+            |_| true,
+        );
+        assert!(lock_res.is_err(), "update must reject symlinked lock file");
+        assert_eq!(fs::read_to_string(&lock_target).unwrap(), "keep");
+        assert_eq!(
+            fs::metadata(&lock_target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let regular = dir.path().join("good.json");
+        fs::write(&regular, r#"{"agent_id": "real"}"#).unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_at(&regular)["agent_id"], json!("real"));
+        assert_eq!(
+            fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        update_at(regular.clone(), |_| (), |_| false).unwrap();
+        let regular_lock = dir.path().join("good.json.lock");
+        assert_eq!(
+            fs::metadata(&regular_lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            load_at(&dir.path().join("missing.json"))["agent_id"],
+            json!("")
+        );
+
+        let huge = dir.path().join("huge.json");
+        let f = File::create(&huge).unwrap();
+        f.set_len(crate::contract::limit("stream_bytes_floor") as u64 + 1)
+            .unwrap();
+        drop(f);
+        assert_eq!(load_at(&huge)["agent_id"], json!(""));
+        assert!(update_at(huge, |_| (), |_| false).is_err());
+    }
+
+    #[test]
+    fn share_root_validation_add_and_remove_enforce_safety_and_dedup() {
+        let _guard = TEST_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(validate_share_root_name("  work-1 ").unwrap(), "work-1");
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "c:d",
+            "a\nb",
+        ] {
+            assert!(
+                validate_share_root_name(bad).is_err(),
+                "expected invalid name: {bad:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_file = dir.path().join("desktop_agent.json");
+        let root_a = dir.path().join("projects");
+        let root_b = dir.path().join("papers");
+        let regular_file = dir.path().join("notes.txt");
+        fs::create_dir(&root_a).unwrap();
+        fs::create_dir(&root_b).unwrap();
+        fs::write(&regular_file, "hello").unwrap();
+
+        let prev = std::env::var_os("TOFU_DESKTOP_CONFIG");
+        std::env::set_var("TOFU_DESKTOP_CONFIG", &cfg_file);
+
+        // Missing directory and regular file are rejected.
+        assert!(add_share_root("missing", &dir.path().join("nope").to_string_lossy()).is_err());
+        assert!(add_share_root("file", &regular_file.to_string_lossy()).is_err());
+
+        // Valid directory persists atomically.
+        let roots = add_share_root("proj", &root_a.to_string_lossy()).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0]["name"], json!("proj"));
+
+        // Duplicate name or duplicate canonical path rejected.
+        assert!(add_share_root("proj", &root_b.to_string_lossy()).is_err());
+        assert!(add_share_root("proj2", &root_a.to_string_lossy()).is_err());
+
+        // Second distinct root succeeds.
+        let roots2 = add_share_root("papers", &root_b.to_string_lossy()).unwrap();
+        assert_eq!(roots2.len(), 2);
+
+        // Removing existing vs nonexistent root.
+        let (removed, remaining) = remove_share_root("proj").unwrap();
+        assert!(removed);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["name"], json!("papers"));
+
+        let (removed_again, remaining_again) = remove_share_root("proj").unwrap();
+        assert!(!removed_again);
+        assert_eq!(remaining_again.len(), 1);
+
+        match prev {
+            Some(v) => std::env::set_var("TOFU_DESKTOP_CONFIG", v),
+            None => std::env::remove_var("TOFU_DESKTOP_CONFIG"),
+        }
     }
 }

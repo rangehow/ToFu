@@ -1,21 +1,20 @@
-//! `operations_pkg/_model_context.py::read_model_context` (`turn.context.read`).
+//! `operations_pkg/_model_context::read_model_context` (`turn.context.read`).
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::core::{as_obj, turn_public, Obj};
-use super::events::{continuation_key, encode_continuation, settled_witness};
 use super::normalize::py_json_dumps;
 use super::pages::turn_projection_page;
 use super::write::{attempt_later_turns, attempt_resume_anchor, attempt_resume_projection, attempt_source};
-use crate::codec::load;
 use crate::error::{fail, OpResult};
 use crate::json::truthy;
+use crate::ops::archives::continuation::settled_witness;
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session};
 
-const HEADER_PAGE_ROWS: i64 = 1000;
+use super::HEADER_PAGE_ROWS;
 const HEADER_COLUMNS: &str =
     "turn_id,parent_turn_id,status,current_attempt_id,projection_revision,model_context_display_offset,ordinal";
 const CURSOR_OUTSIDE: &str = "context page cursor is outside the selected suffix";
@@ -138,27 +137,7 @@ impl<'s, 'c> Page<'s, 'c> {
 
 /// `continuation_observe(session, {...}, selection=...)` for the main lane.
 fn continuation_observe(session: &Session<'_>, conv: &str, owner: i64, selection: bool) -> OpResult<(bool, Value)> {
-    let owned = session
-        .fetch_one("SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?", &params![conv, owner])?
-        .is_some();
-    if !owned {
-        return Ok((false, Value::Null));
-    }
-    let Some(row) = session.fetch_one(
-        "SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?",
-        &params!["model.continuation.v1", continuation_key(owner, conv, "main")],
-    )?
-    else {
-        return Ok((false, Value::Null));
-    };
-    let projection = match load(row.get("value_json")) {
-        Ok(value) => value,
-        Err(crate::error::Failure::Storage(ref err)) if selection && err.code == "database_integrity" => {
-            return Ok((true, Value::Null));
-        }
-        Err(other) => return Err(other),
-    };
-    Ok((true, if encode_continuation(&projection).is_some() { projection } else { Value::Null }))
+    crate::ops::archives::continuation::continuation_observe_lane(session, conv, owner, "main", selection)
 }
 
 struct ContinuePlanRequest {
@@ -235,6 +214,13 @@ fn continue_plan_result(
     attempt_later_turns(session, target)?;
     let projection = attempt_resume_projection(session, target, public, &current_id, Some(&current))?;
     Ok(json!({"historyDigest": digest, "anchor": anchor, "projection": projection}))
+}
+
+fn select_continue_plan_target(page_full: bool, turns: &[Value]) -> Option<&Value> {
+    if page_full || turns.is_empty() || turns.iter().any(|turn| turn.get("pagedTurn").is_some()) {
+        return None;
+    }
+    turns.last()
 }
 
 /// `read_model_context`.
@@ -344,7 +330,7 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
                         ],
                     )?;
                     if let Some(row) = row {
-                        if settled_witness(&as_obj(&turn_public(session, &row)?)) == terminal[0] {
+                        if settled_witness(&as_obj(&turn_public(session, &row)?))? == terminal[0] {
                             covered = index + 1;
                             status = "available";
                         }
@@ -386,7 +372,11 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
     }
     let continuation = if covered != 0 || legacy { cached.clone() } else { Value::Null };
     let turns = std::mem::take(&mut page.turns);
-    let next = if page.full { row_turn(turns.last().expect("turns"))["turnId"].clone() } else { Value::Null };
+    let next = if page.full {
+        turns.last().map(|row| row_turn(row)["turnId"].clone()).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     let eligible = turns.iter().all(|row| {
         let projection = row_turn(row).get("projection").cloned().unwrap_or(Value::Null);
         !truthy(projection.get("attachments").unwrap_or(&Value::Null))
@@ -403,10 +393,9 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
         "proofEligible": eligible,
     });
     if let Some(request) = &plan_request {
-        if !page.full
-            && result["turns"].as_array().is_some_and(|list| list.iter().all(|turn| turn.get("pagedTurn").is_none()))
+        if let Some(target_turn) =
+            result["turns"].as_array().and_then(|list| select_continue_plan_target(page.full, list)).cloned()
         {
-            let target_turn = result["turns"].as_array().and_then(|list| list.last()).expect("target turn").clone();
             let plan = continue_plan_result(session, &target, &target_turn, request, &history_digest)?;
             let plan_bytes = py_json_dumps(&plan, false).len() as i64;
             if page.bytes + plan_bytes <= page.limit {
@@ -438,8 +427,19 @@ mod tests {
     #[test]
     fn continue_plan_result_checks_history_source_and_settlement_without_writes() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE storage_conversation_turns(conversation_id TEXT,user_id INTEGER,turn_id TEXT,lane_id TEXT,ordinal INTEGER,status TEXT); CREATE TABLE storage_generation_attempts(attempt_id TEXT,conversation_id TEXT,turn_id TEXT,status TEXT,task_id TEXT); INSERT INTO storage_conversation_turns VALUES('c',1,'t','main',1,'interrupted'); INSERT INTO storage_generation_attempts VALUES('a','c','t','interrupted','task');").unwrap();
         let session = Session::new(&connection, "test", None, false);
+        crate::schema::initialize_schema(&session).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO storage_conversation_turns
+                    (conversation_id,user_id,turn_id,ordinal,actor,status,created_at,updated_at)
+                    VALUES ('c',1,'t',1,'assistant','interrupted',1,1);
+                 INSERT INTO storage_generation_attempts
+                    (attempt_id,conversation_id,turn_id,command_id,status,task_id,operation,base_projection_revision,created_at)
+                    VALUES ('a','c','t','submit','interrupted','task','submit',0,1);",
+            )
+            .unwrap();
+        let changes_before_planning = connection.total_changes();
         let target = session.fetch_one("SELECT * FROM storage_conversation_turns", &[]).unwrap().unwrap();
         let public = json!({"currentAttemptId":"a","projectionRevision":3,"projection":{"content":"kept"},"settlement":{"resumeOptions":["continue"]}});
         let mut request = ContinuePlanRequest {
@@ -474,7 +474,7 @@ mod tests {
                 matches!(error, crate::error::Failure::Storage(error) if error.code == "database_conflict" && error.message == message)
             );
         }
-        assert_eq!(connection.total_changes(), 5);
+        assert_eq!(connection.total_changes(), changes_before_planning + 3);
     }
 
     #[test]
@@ -502,5 +502,17 @@ mod tests {
             );
         }
         assert!(continue_plan_request(&Obj::new(), true, Some("cursor")).unwrap().is_none());
+    }
+
+    #[test]
+    fn select_continue_plan_target_handles_empty_paged_and_full_pages_without_panicking() {
+        assert!(select_continue_plan_target(false, &[]).is_none());
+        assert!(select_continue_plan_target(true, &[json!({"turnId": "t1"})]).is_none());
+        assert!(select_continue_plan_target(false, &[json!({"turnId": "t1"}), json!({"pagedTurn": {"turnId": "t2"}})])
+            .is_none());
+        assert_eq!(
+            select_continue_plan_target(false, &[json!({"turnId": "t1"}), json!({"turnId": "t2"})]),
+            Some(&json!({"turnId": "t2"}))
+        );
     }
 }

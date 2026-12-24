@@ -22,9 +22,12 @@ use crate::generated_tofudb_ir::{
     TASK_RESULT_REPLAY_NAMESPACE, TASK_RESULT_SUMMARY_NAMESPACE, TASK_RESULT_SUMMARY_PAGE_ROWS,
 };
 use crate::versioned_document::{self, PutRequest};
-pub(crate) mod migration;
 
 const FULL_LOGICAL_NAMESPACE: &str = "task_results";
+/// Append-only per-checkpoint segment records for in-progress headless
+/// tasks: the checkpoint head omits the growing arrays and names the last
+/// included segment version in `_segmented.upto`; readers assemble.
+const SEGMENT_NAMESPACE: &str = "task_results_segments";
 const REPLAY_LOGICAL_NAMESPACE: &str = "task_result_replay";
 const MAX_TASK_ID_CHARACTERS: usize = 512;
 const MAX_CONVERSATION_ID_CHARACTERS: usize = 512;
@@ -46,13 +49,6 @@ fn invalid_data(message: &str) -> io::Error {
 
 fn conflict() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "task result checkpoint conflict")
-}
-
-fn snapshot_conflict() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "task result snapshot already differs",
-    )
 }
 
 fn text_within(value: &str, maximum: usize, allow_empty: bool) -> bool {
@@ -591,18 +587,6 @@ fn value_text(value: Option<&Value>, default: &str) -> io::Result<String> {
     }
 }
 
-/// Optional abort-source projection shared with the offline migration adapter.
-fn abort_source_value(document: &Value) -> io::Result<String> {
-    let Some(value) = document.get("abort_source") else {
-        return Ok(String::new());
-    };
-    match value {
-        Value::Null => Ok(String::new()),
-        Value::String(value) => Ok(value.clone()),
-        _ => Err(invalid_input("task result abort source is invalid")),
-    }
-}
-
 fn value_clock(value: Option<&Value>) -> io::Result<i64> {
     match value {
         None | Some(Value::Null) => Ok(0),
@@ -668,6 +652,7 @@ pub(crate) fn write_indexes(
     }
     if matches!(header.status.as_str(), "pending" | "running")
         && !crate::worker_job::owns_conversation_task(&header.task_id)
+        && !crate::orchestration::text_role::is_task_id(&header.task_id)
     {
         database.entity_put(
             transaction,
@@ -776,6 +761,52 @@ pub(crate) fn checkpoint(
     guard: Option<&CheckpointGuard>,
     worker_claim: Option<&crate::worker_job::PublicationClaim>,
 ) -> io::Result<Vec<u8>> {
+    if crate::orchestration::text_role::is_task_id(task_id) {
+        let incoming: Value = serde_json::from_slice(&value_json)
+            .map_err(|_| invalid_input("invalid orchestration role checkpoint"))?;
+        let status = incoming["status"].as_str().unwrap_or_default();
+        let terminal = matches!(status, "done" | "error" | "aborted");
+        if (!terminal && status != "running")
+            || incoming["conv_id"] != ""
+            || guard.is_none_or(|guard| {
+                guard.require_parent
+                    || guard.tool_effect_intent.is_some()
+                    || guard.cache_settings_requested()
+            })
+        {
+            return Err(invalid_input("invalid orchestration role checkpoint"));
+        }
+        let metadata = crate::worker_job::require_orchestration_role_claim(
+            database,
+            transaction,
+            task_id,
+            worker_claim,
+            if terminal {
+                crate::worker_job::RolePublication::TerminalCheckpoint {
+                    aborted: status == "aborted",
+                }
+            } else {
+                crate::worker_job::RolePublication::Progress
+            },
+        )?;
+        if incoming["metadata"]["model"] != metadata["model"]
+            || incoming["metadata"]["orchestrationTextRole"] != metadata["orchestrationTextRole"]
+        {
+            return Err(invalid_input(
+                "orchestration role checkpoint identity changed",
+            ));
+        }
+        return checkpoint_inner(
+            database,
+            transaction,
+            task_id,
+            value_json,
+            expected_version,
+            updated_at_ms,
+            guard,
+            false,
+        );
+    }
     let worker_root = worker_root_for_task(database, transaction, task_id)?;
     let intent = guard.and_then(|guard| guard.tool_effect_intent.as_deref());
     if intent.is_some() && (worker_root.is_none() || worker_root.as_deref() == Some(task_id)) {
@@ -813,6 +844,51 @@ pub(crate) fn checkpoint(
         expected_version,
         updated_at_ms,
         guard,
+        false,
+    )
+}
+
+pub(crate) fn orchestration_role_metadata(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    owner: u64,
+) -> io::Result<Option<(String, Value)>> {
+    let Some(header) = read_header(database, tx, task_id)? else {
+        return Ok(None);
+    };
+    if header.owner_user_id != owner {
+        return Ok(None);
+    }
+    let metadata = read_replay_projection(database, tx, task_id)?.metadata;
+    Ok(metadata["orchestrationTextRole"]
+        .is_object()
+        .then_some((header.status, metadata)))
+}
+
+/// Initial headless result owned by the same transaction that admits its run and job.
+pub(crate) fn create_orchestration_role_checkpoint(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    value_json: Vec<u8>,
+    updated_at_ms: u64,
+) -> io::Result<Vec<u8>> {
+    let guard = CheckpointGuard {
+        tool_effect_intent: None,
+        require_parent: false,
+        cache_prefix_hwm: None,
+        last_turn_cache_read: None,
+        cache_baseline: None,
+    };
+    checkpoint_inner(
+        database,
+        transaction,
+        task_id,
+        value_json,
+        0,
+        updated_at_ms,
+        Some(&guard),
         false,
     )
 }
@@ -1171,6 +1247,7 @@ fn checkpoint_inner(
 /// authenticated owner lives in the validated header.
 /// A prepared cross-domain operation rechecks the compact semantic CAS authority
 /// without materializing the unchanged cumulative child transcript again.
+#[cfg(feature = "native-runtime-checkpoints")]
 pub(crate) fn owned_record_version(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1179,6 +1256,126 @@ pub(crate) fn owned_record_version(
     Ok(read_header(database, transaction, task_id)?
         .filter(|header| header.owner_user_id == transaction.owner_user_id())
         .map(|header| header.version))
+}
+
+/// Rebuild the growing arrays of a segmented in-progress task record from
+/// its append-only segment records (versions at or below the head's
+/// `_segmented.upto`). Segments place payloads at absolute `from` indices;
+/// a `from == [0, 0, 0]` segment restarts the arrays (compaction rewrote
+/// history). Incomplete coverage is corruption, never a partial record.
+fn assemble_segments(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    value: &mut Map<String, Value>,
+) -> io::Result<()> {
+    let Some(marker) = value.get("_segmented").cloned() else {
+        return Ok(());
+    };
+    let upto = marker
+        .get("upto")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_data("task result segment marker is malformed"))?;
+    let declared: Vec<usize> = marker
+        .get("lens")
+        .and_then(Value::as_array)
+        .filter(|lens| lens.len() == 3)
+        .ok_or_else(|| invalid_data("task result segment marker is malformed"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| invalid_data("task result segment marker is malformed"))
+        })
+        .collect::<io::Result<Vec<usize>>>()?;
+    // Segments are generic versioned records under the composite record
+    // key space; probe each checkpoint version in order and skip versions
+    // whose checkpoint carried no delta (the producer skips those writes).
+    let mut segments: Vec<(u64, Value)> = Vec::new();
+    for version in 0..=upto {
+        let logical_key = format!("{task_id}:{version:06}");
+        let key = versioned_document::record_key(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            SEGMENT_NAMESPACE,
+            &logical_key,
+        )?;
+        let Some(raw) = versioned_document::get_with_blob_owner_bounded(
+            database,
+            transaction,
+            &key,
+            SEGMENT_NAMESPACE,
+            &logical_key,
+            transaction.owner_user_id(),
+            MAX_TASK_RESULT_DOCUMENT_BYTES + DOCUMENT_ENVELOPE_OVERHEAD_BYTES,
+        )?
+        else {
+            continue;
+        };
+        let envelope: Value = serde_json::from_slice(&raw)
+            .map_err(|_| invalid_data("task result segment envelope is malformed"))?;
+        let payload = envelope
+            .get("value")
+            .cloned()
+            .ok_or_else(|| invalid_data("task result segment payload is missing"))?;
+        segments.push((version, payload));
+    }
+    fn place(target: &mut Vec<Value>, from: usize, items: &[Value]) {
+        if target.len() < from + items.len() {
+            target.resize(from + items.len(), Value::Null);
+        }
+        target[from..from + items.len()].clone_from_slice(items);
+    }
+    let mut rounds: Vec<Value> = Vec::new();
+    let mut segs: Vec<Value> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    for (_, payload) in &segments {
+        let from = payload
+            .get("from")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid_data("task result segment origin is malformed"))?;
+        let from: Vec<usize> = from
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| invalid_data("task result segment origin is malformed"))
+            })
+            .collect::<io::Result<Vec<usize>>>()?;
+        if from.len() != 3 {
+            return Err(invalid_data("task result segment origin is malformed"));
+        }
+        if from == [0, 0, 0] {
+            rounds.clear();
+            segs.clear();
+            msgs.clear();
+        }
+        let items = |field: &str| -> io::Result<Vec<Value>> {
+            match payload.get(field) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(items)) => Ok(items.clone()),
+                Some(_) => Err(invalid_data("task result segment payload is malformed")),
+            }
+        };
+        place(&mut rounds, from[0], &items("rounds")?);
+        place(&mut segs, from[1], &items("segments")?);
+        place(&mut msgs, from[2], &items("messages")?);
+    }
+    for assembled in [&rounds, &segs, &msgs] {
+        if assembled.iter().any(Value::is_null) {
+            return Err(invalid_data("task result segments are incomplete"));
+        }
+    }
+    if [rounds.len(), segs.len(), msgs.len()] != declared[..] {
+        return Err(invalid_data("task result segments are incomplete"));
+    }
+    value.insert("toolRounds".into(), Value::Array(rounds));
+    value.insert("segments".into(), Value::Array(segs));
+    value.insert("messages_snapshot".into(), Value::Array(msgs));
+    value.remove("_segmented");
+    Ok(())
 }
 
 pub(crate) fn record_get(
@@ -1225,6 +1422,7 @@ pub(crate) fn record_get(
             "task result payload owner differs from its header",
         ));
     }
+    assemble_segments(database, transaction, task_id, value)?;
     // Abort/recovery advance the compact header without rewriting MiB of
     // content. The header is the version and lifecycle authority, not the
     // historical payload envelope's version. Preserve all other fields.
@@ -1319,6 +1517,58 @@ pub(crate) fn replay_get(
     encode(&result, "task result replay response cannot be encoded").map(Some)
 }
 
+pub(crate) fn headless_replay_page(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &tofu_contracts::headless_client_sqlite::ReplayPage,
+) -> io::Result<Option<Vec<u8>>> {
+    use tofu_contracts::headless_client_sqlite::owns_standalone_task;
+
+    let Some(record) = replay_get(
+        database,
+        transaction,
+        &request.key,
+        request.user_id,
+        false,
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
+    let record: Value = serde_json::from_slice(&record)
+        .map_err(|_| invalid_data("task replay record is malformed"))?;
+    if !owns_standalone_task(&record, &request.key, request.user_id) {
+        return Ok(None);
+    }
+    let bounds = crate::indexed_stream::bounds(database, transaction, &request.key, false, None)?;
+    let bounds: Value = serde_json::from_slice(&bounds)
+        .map_err(|_| invalid_data("task replay bounds are malformed"))?;
+    let events = if let Some(after) = request.after_sequence(&bounds) {
+        let page = crate::indexed_stream::list(
+            database,
+            transaction,
+            &crate::indexed_stream::ListRequest {
+                task_id: request.key.clone(),
+                after_sequence: u64::try_from(after).ok(),
+                limit: request.limit,
+                types: Vec::new(),
+                type_prefixes: Vec::new(),
+                payload_types: None,
+                inspector_projection: false,
+            },
+        )?;
+        serde_json::from_slice(&page)
+            .map_err(|_| invalid_data("task replay event page is malformed"))?
+    } else {
+        Value::Array(Vec::new())
+    };
+    encode(
+        &json!({"record":record,"bounds":bounds,"events":events}),
+        "task replay page cannot be encoded",
+    )
+    .map(Some)
+}
+
 pub(crate) fn abort(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1327,7 +1577,9 @@ pub(crate) fn abort(
     source: &str,
     requested_at_ms: u64,
 ) -> io::Result<Vec<u8>> {
-    if requested_user_id != transaction.owner_user_id() {
+    if requested_user_id != transaction.owner_user_id()
+        || crate::orchestration::text_role::is_task_id(task_id)
+    {
         return encode(
             &json!({"signaled": false, "changed": false}),
             "abort response failed",
@@ -1474,7 +1726,9 @@ pub(crate) fn recover_running(
             // Older versions indexed every live task. Retire only this
             // derived restart entry; the claim/domain retains durable state.
             last_task_id = task_id.to_owned();
-            if crate::worker_job::owns_conversation_task(task_id) {
+            if crate::worker_job::owns_conversation_task(task_id)
+                || crate::orchestration::text_role::is_task_id(task_id)
+            {
                 database.entity_delete(transaction, live_key(transaction, task_id)?)?;
                 continue;
             }

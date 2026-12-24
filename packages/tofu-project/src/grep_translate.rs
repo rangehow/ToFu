@@ -1,6 +1,6 @@
 //! Translate a GNU grep argv to an equivalent ripgrep argv.
 //!
-//! Pure-Rust port of `lib/project_mod/grep_rg_translate.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -254,7 +254,6 @@ fn match_long_opt(name: &str) -> Option<(&'static str, bool)> {
 }
 
 /// Exact port of Python's `getopt.gnu_getopt(argv, _GREP_SHORT_OPTS, _GREP_LONG_OPTS)`.
-#[allow(clippy::type_complexity)]
 fn gnu_getopt(argv: &[String]) -> Option<(Vec<(String, String)>, Vec<String>)> {
     let mut opts: Vec<(String, String)> = Vec::new();
     let mut prog_args: Vec<String> = Vec::new();

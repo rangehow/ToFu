@@ -1,7 +1,7 @@
-//! `operation_domains/conversations.py`: conversation headers, transcript
+//! `operation_domains/conversations`: conversation headers, transcript
 //! projections, trash lifecycle and diagnostics
-//! (`operations_pkg/_conversations.py`, `_conversation_clone.py`,
-//! `_conversation_diagnostic.py`, `_conversation_usage.py`).
+//! (`operations_pkg/_conversations`, `_conversation_clone`,
+//! `_conversation_diagnostic`, `_conversation_usage`).
 //!
 //! `conversation.search` is served by the turn-search projection runtime
 //! (`crate::search`, a separate SQLite store with its own worker).
@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::codec::{self, py_eq};
-use crate::error::{fail, internal, OpResult};
+use crate::error::{fail, internal, Failure, OpResult};
 use crate::json::{self, python_str, truthy};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
@@ -21,7 +21,6 @@ mod diagnostic;
 pub(crate) mod legacy;
 mod portable_import;
 mod search;
-mod segments;
 pub(crate) mod support;
 mod usage;
 
@@ -164,9 +163,12 @@ fn with_legacy_compaction_fields(projection: Map<String, Value>) -> Map<String, 
     let compaction = compaction.clone();
     let mut result = projection;
     result.insert("_isCompactionSummary".into(), Value::Bool(true));
-    let archive_id = compaction.get("archiveId");
-    if not_none_or_empty(archive_id) {
-        result.insert("_compactionArchiveId".into(), Value::String(python_str(archive_id.unwrap())));
+    if let Some(archive_id) = compaction.get("archiveId") {
+        if not_none_or_empty(Some(archive_id))
+            && !tofu_contracts::compaction_archive::is_synthetic_archive_id(&python_str(archive_id))
+        {
+            result.insert("_compactionArchiveId".into(), Value::String(python_str(archive_id)));
+        }
     }
     if let Some(value) = compaction.get("estimatedPromptTokens").and_then(nonnegative_int_of_number) {
         result.insert("_estimatedPromptTokens".into(), value);
@@ -188,6 +190,13 @@ fn with_legacy_compaction_fields(projection: Map<String, Value>) -> Map<String, 
     ];
     let mut marker = Map::new();
     for (canonical, legacy_name) in marker_names {
+        if canonical == "archiveId"
+            && compaction
+                .get(canonical)
+                .is_some_and(|value| tofu_contracts::compaction_archive::is_synthetic_archive_id(&python_str(value)))
+        {
+            continue;
+        }
         if not_none_or_empty(compaction.get(canonical)) {
             marker.insert(legacy_name.into(), compaction[canonical].clone());
         }
@@ -359,6 +368,9 @@ fn backfill_turn_message_counts(session: &Session<'_>, rows: &mut [Row]) -> OpRe
 }
 
 fn conversation_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key("include_messages") {
+        return protocol("conversation.get: does not accept include_messages; use derive_messages");
+    }
     let (conv_id, user_id) = conversation_identity(payload)?;
     let include_messages = payload.get("derive_messages").map(truthy).unwrap_or(true);
     let message_window = match payload.get("message_window") {
@@ -491,6 +503,49 @@ fn settings_keys(payload: &Payload) -> OpResult<Option<Vec<String>>> {
     }
 }
 
+/// Byte budget of one catalog page response: parity with TofuDB's
+/// `MAX_LEGACY_DOCUMENT_BYTES` (contracts/tofudb_ir_v1.json) so both
+/// authorities page identically instead of failing whole lists as an
+/// owner's history grows.
+const CATALOG_PAGE_MAX_BYTES: usize = 8_388_608;
+
+/// Bound one catalog page by bytes: keep the newest whole rows that fit and
+/// report `has_more` when bytes truncated the page (callers continue from
+/// the last returned row's cursor). A single row that cannot fit an
+/// otherwise empty page is refused as `database_resource_exhausted`.
+fn bound_catalog_page(items: Vec<Value>, total_count: i64, has_more: bool) -> OpResult<Value> {
+    let cannot_encode = || Failure::Internal("conversation catalog cannot be encoded".to_owned());
+    let mut encoded_items = Vec::with_capacity(items.len());
+    for item in &items {
+        encoded_items.push(serde_json::to_vec(item).map_err(|_| cannot_encode())?);
+    }
+    let envelope_len = serde_json::to_vec(&json!({
+        "items": Vec::<Value>::new(), "total_count": total_count, "has_more": true,
+    }))
+    .map_err(|_| cannot_encode())?
+    .len();
+    let mut used_bytes = envelope_len;
+    let mut kept = 0_usize;
+    for encoded in &encoded_items {
+        let extra = encoded.len() + usize::from(kept > 0);
+        if used_bytes + extra > CATALOG_PAGE_MAX_BYTES {
+            break;
+        }
+        used_bytes += extra;
+        kept += 1;
+    }
+    if kept == 0 && !items.is_empty() {
+        return fail("database_resource_exhausted", "conversation catalog response exceeds 8 MiB");
+    }
+    let offered = items.len();
+    let page_items: Vec<Value> = items.into_iter().take(kept).collect();
+    Ok(json!({
+        "items": page_items,
+        "total_count": total_count,
+        "has_more": has_more || kept < offered,
+    }))
+}
+
 /// `_conversation_catalog_page`.
 fn conversation_catalog_page(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
@@ -556,7 +611,7 @@ fn conversation_catalog_page(session: &Session<'_>, payload: &Payload) -> OpResu
         .iter()
         .map(|row| row_document(row, false, Vec::new(), settings_keys.as_deref()).map(Value::Object))
         .collect::<OpResult<Vec<_>>>()?;
-    Ok(json!({"items": items, "total_count": total_count, "has_more": has_more}))
+    bound_catalog_page(items, total_count, has_more)
 }
 
 /// `_conversation_title_match_ids`.
@@ -869,7 +924,10 @@ fn activity_timestamp_sql(value: &SqlValue) -> OpResult<i64> {
 
 /// `_activity_interval`.
 fn activity_interval(timestamp_ms: i64, boundaries_ms: &[i64]) -> Option<usize> {
-    if timestamp_ms < boundaries_ms[0] || timestamp_ms >= *boundaries_ms.last().expect("boundaries") {
+    let (Some(&first), Some(&last)) = (boundaries_ms.first(), boundaries_ms.last()) else {
+        return None;
+    };
+    if timestamp_ms < first || timestamp_ms >= last {
         return None;
     }
     let index = boundaries_ms.partition_point(|boundary| *boundary <= timestamp_ms) as isize - 1;
@@ -1143,7 +1201,7 @@ fn conversation_settings_update(session: &Session<'_>, payload: &Payload) -> OpR
     let Value::Object(current) = settings else {
         return fail("database_integrity", "Conversation settings are malformed");
     };
-    let merged = if replace {
+    let mut merged = if replace {
         if !py_eq(&Value::Object(current), expected_settings) {
             return Ok(json!({"applied": false, "missing": false, "conflict": true, "rev": actual}));
         }
@@ -1155,6 +1213,7 @@ fn conversation_settings_update(session: &Session<'_>, payload: &Payload) -> OpR
         }
         merged
     };
+    tofu_contracts::conversation_settings::normalize_conversation_model_choice(&mut merged, Some(updates));
     session.execute(
         "UPDATE storage_conversations SET settings_json = ? \
          WHERE id = ? AND user_id = ?",
@@ -1169,8 +1228,11 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
         Value::Object(updates) if !updates.is_empty() => updates,
         _ => return protocol("Invalid conversation metadata updates"),
     };
-    let unknown: Vec<String> =
-        updates.keys().filter(|key| !matches!(key.as_str(), "title" | "updated_at")).cloned().collect();
+    let unknown: Vec<String> = updates
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "title" | "updated_at" | "expected_title"))
+        .cloned()
+        .collect();
     if !unknown.is_empty() {
         return protocol(&format!("Unsupported conversation metadata updates: {}", sorted_repr(unknown)));
     }
@@ -1178,6 +1240,11 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(text.clone()),
         Some(_) => return protocol("Invalid conversation title"),
+    };
+    let expected_title = match updates.get("expected_title") {
+        None => None,
+        Some(Value::String(value)) if title.is_some() => Some(value.as_str()),
+        _ => return protocol("Invalid expected conversation title"),
     };
     let updated_at = match updates.get("updated_at") {
         None | Some(Value::Null) => None,
@@ -1188,12 +1255,15 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
     };
     session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
     let Some(row) = session.fetch_one(
-        "SELECT rev FROM storage_conversations WHERE id=? AND user_id=?",
+        "SELECT rev, title FROM storage_conversations WHERE id=? AND user_id=?",
         &params![conv_id.as_str(), user_id],
     )?
     else {
         return Ok(json!({"applied": false, "missing": true, "rev": null}));
     };
+    if expected_title.is_some_and(|expected| row.text("title") != expected) {
+        return Ok(json!({"applied": false, "missing": false, "conflict": true, "rev": py_int(row.get("rev"))?}));
+    }
     let mut assignments = Vec::new();
     let mut values = Vec::new();
     if let Some(title) = title {
@@ -1216,19 +1286,15 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
 
 // ── Trash lifecycle ───────────────────────────────────────────────────────
 
-/// Private port of `operations_pkg/_model_continuation.py::_prefix`; shared owner: archives.
+/// Private port of `operations_pkg/_model_continuation::_prefix`; shared owner: archives.
 pub fn continuation_prefix(user_id: i64, conversation_id: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{user_id}:{}:", hex::encode(Sha256::digest(conversation_id.as_bytes())))
 }
 
-/// `delete_conversation_continuations` (`_model_continuation.py`).
+/// `delete_conversation_continuations` (`_model_continuation`).
 fn delete_conversation_continuations(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<()> {
-    session.execute(
-        "DELETE FROM storage_records WHERE namespace=? AND record_key LIKE ?",
-        &params!["model.continuation.v1", format!("{}%", continuation_prefix(user_id, conversation_id))],
-    )?;
-    Ok(())
+    crate::ops::archives::continuation::delete_conversation_continuations(session, conversation_id, user_id)
 }
 
 /// `_drop_active_conversation_rows`.
@@ -1240,6 +1306,7 @@ fn drop_active_conversation_rows(
 ) -> OpResult<bool> {
     mark_conversation_search_projection_dirty(session, conv_id, user_id)?;
     delete_conversation_continuations(session, conv_id, user_id)?;
+    crate::ops::turns::ledger::delete_conversation_ledger(session, conv_id, user_id)?;
     let live_rows = session.fetch_all(
         "SELECT turn_id,conversation_id,user_id,current_attempt_id \
          FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? \
@@ -1427,12 +1494,10 @@ fn conversation_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 fn conversation_restore(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
     session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
-    if session
-        .fetch_one("SELECT 1 AS present FROM storage_conversations WHERE id=?", &params![conv_id.as_str()])?
-        .is_some()
-    {
-        return Ok(json!({"restored": false, "conflict": true, "missing": false}));
-    }
+    let active_owner = session
+        .fetch_one("SELECT user_id FROM storage_conversations WHERE id=?", &params![conv_id.as_str()])?
+        .map(|row| row.int("user_id"))
+        .transpose()?;
     let identity = params![conv_id.as_str(), user_id];
     let Some(header) = session.fetch_one(
         "SELECT * FROM storage_conversation_trash \
@@ -1440,8 +1505,12 @@ fn conversation_restore(session: &Session<'_>, payload: &Payload) -> OpResult<Va
         &identity,
     )?
     else {
-        return Ok(json!({"restored": false, "conflict": false, "missing": true}));
+        let conflict = active_owner == Some(user_id);
+        return Ok(json!({"restored": false, "conflict": conflict, "missing": !conflict}));
     };
+    if active_owner.is_some() {
+        return Ok(json!({"restored": false, "conflict": true, "missing": false}));
+    }
     let restored_revision = int_or_zero(header.get("rev"))? + 1;
     let settings = clone::settings_without_live_runtime(header.get("settings_json"))?;
     session.execute(
@@ -1539,5 +1608,117 @@ mod tests {
         assert_eq!(python_int_text("-7"), Some(-7));
         assert_eq!(activity_interval(5, &[1, 5, 9]), Some(1));
         assert_eq!(activity_interval(9, &[1, 5, 9]), None);
+    }
+
+    #[test]
+    fn catalog_page_is_byte_bounded_and_pages_forward() {
+        let filler = "x".repeat(CATALOG_PAGE_MAX_BYTES / 3 + 1024);
+        let items = (0..5)
+            .map(|index| json!({"metadata": {"id": format!("conv-{index}"), "blob": filler}}))
+            .collect::<Vec<_>>();
+        let page = bound_catalog_page(items, 12_345, false).unwrap();
+        assert!(serde_json::to_vec(&page).unwrap().len() <= CATALOG_PAGE_MAX_BYTES, "page exceeds its byte budget");
+        assert_eq!(page["total_count"], 12_345);
+        assert_eq!(page["has_more"], true);
+        let ids: Vec<&str> =
+            page["items"].as_array().unwrap().iter().map(|item| item["metadata"]["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["conv-0", "conv-1"]);
+    }
+
+    #[test]
+    fn catalog_page_refuses_only_a_single_oversized_row() {
+        let items = vec![json!({"metadata": {"blob": "x".repeat(CATALOG_PAGE_MAX_BYTES)}})];
+        match bound_catalog_page(items, 1, false).unwrap_err() {
+            crate::error::Failure::Storage(error) => {
+                assert_eq!(error.code, "database_resource_exhausted");
+                assert_eq!(error.message, "conversation catalog response exceeds 8 MiB");
+            }
+            _ => panic!("expected a classified storage failure"),
+        }
+    }
+
+    #[test]
+    fn conversation_get_rejects_include_messages_key_and_names_derive_messages() {
+        use std::time::{Duration, Instant};
+
+        use crate::backend::{Backend, Config};
+        use crate::ops::registry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::start(Config::for_data_dir(dir.path().to_path_buf())).unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let create = json!({"conv_id": "c1", "user_id": 11, "title": "t"});
+        let create_spec = &registry()["conversation.create"];
+        let digest = "a".repeat(64);
+        backend
+            .command(
+                "conversation.create",
+                &digest,
+                Some("create-c1"),
+                &|session| (create_spec.handler)(session, create.as_object().unwrap()),
+                deadline(),
+                create_spec.receipt_required,
+                create_spec.transaction_timeout_s,
+            )
+            .unwrap();
+
+        let get_spec = &registry()["conversation.get"];
+        for bad in [
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": false}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": true}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": null}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": false, "derive_messages": false}),
+        ] {
+            let err =
+                backend.query(|session| (get_spec.handler)(session, bad.as_object().unwrap()), deadline()).unwrap_err();
+            assert_eq!(err.code, "database_protocol_error", "payload={bad}");
+            assert!(
+                err.message.contains("include_messages") && err.message.contains("derive_messages"),
+                "unexpected message for {bad}: {}",
+                err.message
+            );
+        }
+
+        let ok_payload = json!({"conv_id": "c1", "user_id": 11, "derive_messages": false});
+        let doc =
+            backend.query(|session| (get_spec.handler)(session, ok_payload.as_object().unwrap()), deadline()).unwrap();
+        assert_eq!(doc["metadata"]["id"], "c1");
+        assert_eq!(doc["messages"], json!([]));
+
+        let list_spec = &registry()["conversation.list"];
+        let list_payload = json!({"user_id": 11, "include_messages": false, "limit": 10});
+        let listed = backend
+            .query(|session| (list_spec.handler)(session, list_payload.as_object().unwrap()), deadline())
+            .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_compaction_fields_drop_synthetic_archive_ids() {
+        for archive_id in [
+            "ledger-synthetic:conv:sync:attempt:1",
+            "ledger-synthetic:conv:overflow:2:attempt",
+            "ledger-sync:conv:attempt:1",
+            "ledger-overflow:conv:2:attempt",
+        ] {
+            let projection = with_legacy_compaction_fields(
+                json!({
+                    "compaction": {"blockId": "compaction", "archiveId": archive_id, "trigger": "reactive"}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            assert!(projection.get("_compactionArchiveId").is_none(), "{projection:?}");
+            assert_eq!(projection["_compactions"][0].get("archiveId"), None, "{projection:?}");
+        }
+        let projection = with_legacy_compaction_fields(
+            json!({"compaction": {"blockId": "compaction", "archiveId": "arch-real", "trigger": "window"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(projection["_compactionArchiveId"], json!("arch-real"));
+        assert_eq!(projection["_compactions"][0]["archiveId"], json!("arch-real"));
     }
 }

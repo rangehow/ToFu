@@ -1,4 +1,5 @@
 {
+  "deprecated": true,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Source-derived compaction continuity v1",
   "description": "A rebuildable working projection carried independently of model-authored narrative. Original transcript/tool receipts remain authoritative. No model selects, edits or certifies these observations. The complete state participates in ordinary request admission and is never silently clipped. Only when it cannot fit beside the smallest execution tail does compaction fold its oldest observations into the narrative (handed to the summarizer as such) and count them in foldedIntoNarrative.",

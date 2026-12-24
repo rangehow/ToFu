@@ -112,19 +112,19 @@ stable internal category and request ID.
 4. Add success, typed-failure, and retry/idempotency coverage appropriate to
    the operation.
 5. Run `npm run check:conversation-sync` when that contract is touched,
-   `tests/frontend/test_frontend_api_isolation.py`, module typechecking, and the frontend
+   the owning crate's test suite, module typechecking, and the frontend
    production build.
 
 ## 6. Enforcement
 
-- `tests/frontend/test_frontend_api_isolation.py` proves the typed transport is the only
+- the owning crate's test suite proves the typed transport is the only
   native `fetch` owner and scans every retained runtime section, including the
   logical `api.js` registry.
-- `tests/api/test_api_transport_cutover.py` prevents a shadow transport or fallback
+- the owning crate's test suite prevents a shadow transport or fallback
   from returning.
-- `tests/frontend/test_frontend_api_transport_vite.py` covers correlation, affinity,
+- the owning crate's test suite covers correlation, affinity,
   structured failures, and idempotent command retries.
-- `tests/conversation/test_conversation_sync_v3.py` verifies generated-contract freshness,
+- the owning crate's test suite verifies generated-contract freshness,
   snapshot/event semantics, opaque cursor recovery, and shipped-source
   visibility.
 

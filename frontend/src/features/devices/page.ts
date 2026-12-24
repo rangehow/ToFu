@@ -2,9 +2,8 @@
  * owner), the fleet grouped by kind with plain-language capability sentences, and the topology explainer.
  * Detail and onboarding open as a drawer and a wizard over the list.
  *
- * Everything shown is the shared store's projection; the page never fetches by itself, so it updates exactly
- * when the Home reports a change or the push channel reconnects. Stable control keys let focus survive
- * an update. Entry point: mountDevicesPage. Dependencies: the devices store, ui kit, i18n.
+ * Inventory follows the shared store. Scoped observation reads happen on demand and are canceled when
+ * their dialog closes. Stable control keys let focus survive an update. Entry point: mountDevicesPage. Dependencies: the devices store, ui kit, i18n.
  */
 import { t } from '../../i18n';
 import {
@@ -17,17 +16,33 @@ import {
 } from './labels';
 import type { DevicesSnapshot, DevicesStore } from './live';
 import {
-  KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow, type FleetSources,
+  KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow,
+  type FleetSources,
 } from './model';
 import { renderTopology } from './topology';
+import {
+  renderResourceCatalog, type OpenWorkspaceMoveCheck, type ResourceCatalogReview, type ResourceCatalogSelection, type ResourceCatalogState,
+} from './resource_catalog';
+import { openResourceRouteCheck, type OpenResourceRouteCheck } from './resource_network_route';
+import { openWorkspaceMoveCheck, type WorkspaceMoveContinuation } from './resource_workspace_move';
+import { openResourceObservations, type OpenResourceObservations } from './resource_observations';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
+import { isValidHubSnapshot } from './hub-model';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
+import { mountResourceHubSurface, type ResourceHubController } from '../../surfaces/resource-hub';
 
 export interface DevicesPagePorts {
   backToChat(): void;
   openDevice(key: string): void;
+  openColab?(): void;
+  openGdrive?(): void;
+  openRemoteAccess?(): void;
+  openResourceChange?(id: string): void;
+  prepareResourceReview?(request: ResourceCatalogReview, focusKey: string, resumeAfterApply?: () => void): Promise<void>;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
+  openSettingsTab?(tab: string): void;
   ensureRelay(): void;
+  askResources?(resource?: ResourceCatalogSelection): void;
   now?(): number;
 }
 
@@ -46,6 +61,8 @@ function sourceName(key: keyof FleetSources): string {
     case 'waits': return t('devicesPage.source.waits');
     case 'home': return t('devicesPage.source.home');
     case 'fabric': return t('devicesPage.fabric.title');
+    case 'hub': return t('devicesPage.hub.title');
+    default: return String(key ?? '');
   }
 }
 
@@ -65,7 +82,7 @@ function glyph(path: string): SVGSVGElement {
 
 function deviceIcon(kind: DeviceKind): HTMLElement {
   const wrap = el('span', `devices-icon devices-icon--${kind}`);
-  wrap.append(glyph(DEVICE_ICONS[kind]));
+  wrap.append(glyph(DEVICE_ICONS[kind] ?? DEVICE_ICONS.computer));
   return wrap;
 }
 
@@ -137,18 +154,167 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
   let relay: RelayState = 'idle';
   let dismissedRestart: number | null = null;
   let closeFilter: (() => void) | undefined;
+  let disposed = false;
   const fabricState = createFabricPanelState();
+  const catalogState: ResourceCatalogState = { query: '', expanded: new Set() };
 
   const page = el('section', 'devices-page');
   page.setAttribute('aria-labelledby', 'devicesPageTitle');
+  const hubHost = el('div', 'rh-host');
+  const hubWorkbench = el('div', 'rh-workbench');
+  let hubController: ResourceHubController | null = null;
+  let mode: 'legacy' | 'hub' = 'legacy';
   root.replaceChildren(page);
 
   const focus = (key: string) => {
+    if (mode === 'hub' && hubController) {
+      const target = root.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(key)}"]`);
+      if (target) { target.focus({ preventScroll: true }); return; }
+      hubController.focus(key);
+      return;
+    }
     const target = page.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(key)}"]`);
-    (target ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
+    const search = (key.startsWith('review-resource:') || key.startsWith('check-workspace-move:'))
+      ? page.querySelector<HTMLElement>('[data-focus-key="resource-search"]') : null;
+    (target ?? search ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
+  };
+
+  let closePreflight: (() => void) | undefined;
+  const loadNetworkRoute = store.client.resourceNetworkRoute;
+  const loadWorkspaceMove = store.client.resourceWorkspaceMove;
+
+  const openPreflight = (focusKey: string, mount: (closed: () => void) => () => void) => {
+    if (disposed) return;
+    closePreflight?.();
+    const close = mount(() => {
+      if (closePreflight !== close) return;
+      closePreflight = undefined;
+      if (!disposed) focus(focusKey);
+    });
+    closePreflight = close;
+  };
+
+  let closeObservations: (() => void) | undefined;
+  const loadObservations = store.client.resourceObservations;
+  const observe: OpenResourceObservations | undefined = loadObservations && ((scope, focusKey) => {
+    closeObservations?.();
+    const close = openResourceObservations(loadObservations, scope, () => {
+      if (closeObservations !== close) return;
+      closeObservations = undefined;
+      if (!disposed) focus(focusKey);
+    });
+    closeObservations = close;
+  });
+
+  const prepareReview = async (request: ResourceCatalogReview, focusKey: string, resumeAfterApply?: () => void) => {
+    const prepare = ports.prepareResourceReview;
+    if (disposed || catalogState.reviewing || !prepare) return;
+    catalogState.reviewing = focusKey;
+    render(store.snapshot());
+    try {
+      await prepare(request, focusKey, resumeAfterApply);
+    } finally {
+      delete catalogState.reviewing;
+      if (!disposed) render(store.snapshot());
+    }
   };
 
   const render = (snapshot: DevicesSnapshot) => {
+    const hasHub = snapshot.sources?.hub?.state === 'ok' && isValidHubSnapshot(snapshot.sources.hub.value);
+    const source = snapshot.sources?.fabric;
+    const fabric = source?.state === 'ok' ? source.value : undefined;
+    const center = fabric?.resource_center;
+    const ask = ports.askResources;
+
+    if (hasHub) {
+      if (mode !== 'hub') {
+        mode = 'hub';
+        root.replaceChildren(hubHost, hubWorkbench);
+        hubController = mountResourceHubSurface(hubHost, {
+          store,
+          backToChat: ports.backToChat,
+          openDevice: ports.openDevice,
+          openColab: ports.openColab,
+          openGdrive: ports.openGdrive,
+          openRemoteAccess: ports.openRemoteAccess,
+          openWizard: ports.openWizard,
+          openSettingsTab: ports.openSettingsTab,
+          observeNode: observe ? (nodeId, key) => observe({ node: nodeId }, key) : undefined,
+          askResources: ports.askResources,
+        });
+      }
+      const advancedOpen = hubWorkbench.querySelector<HTMLDetailsElement>('.rh-advanced')?.open ?? false;
+      closeFilter?.();
+      closeFilter = undefined;
+
+      const workbenchNodes: HTMLElement[] = [];
+      const alerts = snapshot.disconnected || snapshot.staleSources.length ? banners(snapshot) : [];
+      workbenchNodes.push(...alerts);
+
+      if (fabric?.available && center && ask) {
+        const review = fabric.can_manage && fabric.change_drafts && ports.prepareResourceReview ? prepareReview : undefined;
+        const checkRoute: OpenResourceRouteCheck | undefined = loadNetworkRoute && ((resource, key) => {
+          const address = resource.address;
+          if (!address) return;
+          const open = (workspace?: string) => openPreflight(key, closed => openResourceRouteCheck(
+            loadNetworkRoute, center, { ...resource, address }, closed,
+            review ? (request, src) => void review(request, key, () => open(src)) : undefined, workspace,
+          ));
+          open();
+        });
+        const checkMove: OpenWorkspaceMoveCheck | undefined = loadWorkspaceMove && ((workspace, address, key) => {
+          const open = (continuation?: WorkspaceMoveContinuation) => openPreflight(key, closed => openWorkspaceMoveCheck(
+            loadWorkspaceMove, workspace, address, center.nodes, closed,
+            review ? (request, next) => void review(request, key, next ? () => open(next) : undefined) : undefined,
+            continuation,
+          ));
+          open();
+        });
+        const advanced = el('details', 'rh-advanced resource-catalog-disclosure');
+        const summary = createDisclosureSummary(document, t('devicesPage.hub.fabricCatalog'));
+        summary.classList.add('rh-advanced__summary');
+        const body = el('div', 'rh-advanced__body');
+        const syncAdvancedBody = () => {
+          if (!advanced.open) {
+            body.replaceChildren();
+            return;
+          }
+          if (body.childElementCount) return;
+          const catalogSection = el('section', 'rh-advanced__section');
+          catalogSection.append(
+            renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute, checkMove),
+          );
+          body.append(catalogSection);
+          const panel = renderFabricPanel(
+            fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange, observe,
+          );
+          if (panel) {
+            const topologySection = el('section', 'rh-advanced__section');
+            topologySection.append(
+              el('h3', 'rh-advanced__heading', t('devicesPage.resources.topology')),
+              panel,
+            );
+            body.append(topologySection);
+          }
+        };
+        advanced.append(summary, body);
+        advanced.open = advancedOpen;
+        syncAdvancedBody();
+        advanced.addEventListener('toggle', syncAdvancedBody);
+        workbenchNodes.push(advanced);
+      }
+
+      hubWorkbench.replaceChildren(...workbenchNodes);
+      return;
+    }
+
+    if (mode !== 'legacy') {
+      mode = 'legacy';
+      hubController?.dispose();
+      hubController = null;
+      root.replaceChildren(page);
+    }
+
     const active = document.activeElement;
     const focusOwner = page.contains(active) ? active?.closest<HTMLElement>('[data-focus-key], [data-filter]') : null;
     const focusKey = focusOwner?.hasAttribute('data-filter') ? 'filter' : focusOwner?.dataset.focusKey;
@@ -159,26 +325,85 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     title.id = 'devicesPageTitle';
     const heading = el('div', 'devices-page__heading');
     heading.append(title, el('p', 'devices-page__subtitle', t('devicesPage.subtitle')));
-    const fabricSection = snapshot.sources?.fabric?.state === 'ok'
-      ? renderFabricPanel(snapshot.sources.fabric.value, store, fabricState, () => render(store.snapshot()))
-      : null;
+    const advancedOpen = page.querySelector<HTMLDetailsElement>('.resource-advanced')?.open ?? false;
+    const connectionsOpen = page.querySelector<HTMLDetailsElement>('.resource-connections')?.open ?? false;
+    const advanced = el('details', 'resource-advanced');
+    advanced.open = advancedOpen;
+    advanced.append(createDisclosureSummary(document, t('devicesPage.resources.topology')));
+    const connections = el('details', 'resource-connections');
+    connections.open = connectionsOpen;
+    connections.append(createDisclosureSummary(document, t('devicesPage.resources.connections')));
+    const pair = createButton({ label: t('devicesPage.wizard.title'), variant: 'secondary',
+      onClick: () => ports.openWizard(undefined, 'pair-node') });
+    pair.dataset.focusKey = 'pair-node';
+    if (fabric?.available && center && ask) {
+      const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange, observe);
+      if (panel) advanced.append(panel);
+      connections.append(pair, ...banners(snapshot), fleetSection(snapshot));
+      const selection = active instanceof HTMLInputElement && focusKey === 'resource-search'
+        ? [active.selectionStart, active.selectionEnd] as const : null;
+      const alerts = snapshot.disconnected || snapshot.staleSources.includes('fabric') ? banners(snapshot) : [];
+      const review = fabric.can_manage && fabric.change_drafts && ports.prepareResourceReview ? prepareReview : undefined;
+      const checkRoute: OpenResourceRouteCheck | undefined = loadNetworkRoute && ((resource, focusKey) => {
+        const address = resource.address;
+        if (!address) return;
+        const open = (workspace?: string) => openPreflight(focusKey, closed => openResourceRouteCheck(
+          loadNetworkRoute, center, { ...resource, address }, closed,
+          review ? (request, source) => void review(request, focusKey, () => open(source)) : undefined, workspace,
+        ));
+        open();
+      });
+      const checkMove: OpenWorkspaceMoveCheck | undefined = loadWorkspaceMove && ((workspace, address, focusKey) => {
+        const open = (continuation?: WorkspaceMoveContinuation) => openPreflight(focusKey, closed => openWorkspaceMoveCheck(
+          loadWorkspaceMove, workspace, address, center.nodes, closed,
+          review ? (request, next) => void review(request, focusKey, next ? () => open(next) : undefined) : undefined,
+          continuation,
+        ));
+        open();
+      });
+      page.replaceChildren(nav(true, fabric.can_manage === true), heading, ...alerts,
+        renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute, checkMove), connections, advanced);
+      if (focusKey) {
+        focus(focusKey);
+        const search = page.querySelector<HTMLInputElement>('[data-focus-key="resource-search"]');
+        if (selection && search && selection[0] !== null && selection[1] !== null) {
+          search.setSelectionRange(selection[0], selection[1]);
+        }
+      }
+      return;
+    }
+    const fabricSection = fabric ? renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange) : null;
+    const unavailable = source?.state === 'failed'
+      ? [createAlert({ variant: 'warning', title: t('devicesPage.resources.unavailable') }).el] : [];
     page.replaceChildren(
-      nav(), heading, ...banners(snapshot), overview(snapshot), fleetSection(snapshot),
+      nav(false), heading, ...unavailable, ...banners(snapshot), overview(snapshot), fleetSection(snapshot),
       ...(fabricSection ? [fabricSection] : []), topology(snapshot, topologyOpen),
     );
     if (focusKey) focus(focusKey);
   };
 
-  const nav = () => {
+  const nav = (catalog: boolean, canManage = false) => {
     const bar = el('header', 'devices-page__nav ui-toolbar ui-toolbar--between');
     const back = createButton({ label: t('topbar.backToChat'), variant: 'ghost', onClick: ports.backToChat });
     back.prepend(glyph('M19 12H5m7-7-7 7 7 7'));
     back.dataset.focusKey = 'back';
-    const add = createButton({ label: t('devicesPage.add'), variant: 'primary',
-      onClick: () => ports.openWizard(undefined, 'add') });
+    const add = createButton({
+      label: catalog ? t('devicesPage.add') : t('devicesPage.wizard.title'), variant: 'primary',
+      onClick: () => {
+        if (catalog && ports.askResources) ports.askResources();
+        else ports.openWizard(undefined, 'add');
+      },
+    });
     add.prepend(glyph('M12 5v14M5 12h14'));
     add.dataset.focusKey = 'add';
-    bar.append(back, add);
+    const actions = el('div', 'ui-row ui-row--wrap');
+    if (canManage && ports.openColab) {
+      const button = createButton({ label: 'Google Colab', variant: 'secondary', onClick: ports.openColab });
+      button.dataset.focusKey = 'colab';
+      actions.append(button);
+    }
+    actions.append(add);
+    bar.append(back, actions);
     return bar;
   };
 
@@ -478,11 +703,18 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     root: page,
     focus,
     dispose() {
+      disposed = true;
+      hubController?.dispose();
+      hubController = null;
+      closePreflight?.();
+      closeObservations?.();
       closeFilter?.();
       unsubscribe();
       unsubscribeRelay();
       window.removeEventListener('tofu:language-change', onLanguage);
       page.remove();
+      hubHost.remove();
+      hubWorkbench.remove();
     },
   };
 }

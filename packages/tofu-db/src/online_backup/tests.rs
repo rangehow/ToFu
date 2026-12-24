@@ -1232,7 +1232,7 @@ fn driver_attributes_copy_reads_to_the_online_backup_component() {
 }
 
 #[test]
-fn concurrent_doorbells_each_receive_the_finished_epoch_receipt() {
+fn doorbells_issued_during_a_copy_get_an_epoch_covering_their_durable_prefix() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
     let backup_dir = root.path().join("backup");
@@ -1261,24 +1261,40 @@ fn concurrent_doorbells_each_receive_the_finished_epoch_receipt() {
         gate.release();
     }
     assert!(reached_result.is_ok());
+    // The first anchor is frozen while destination I/O is blocked. The
+    // later doorbells arrive after a new durable write has been acknowledged.
+    commit_value(&database, b"after-anchor", b"newly-durable-value");
+    let required_sequence = database
+        .lock()
+        .unwrap()
+        .writer_engine()
+        .unwrap()
+        .state()
+        .durable_sequence;
     let later: Vec<_> = (0..2)
         .map(|_| {
             let observer = observer.clone();
             std::thread::spawn(move || observer.run_and_wait(now_unix_ms() + 30_000))
         })
         .collect();
-    while observer.shared.doorbell.load(Ordering::Acquire) < 3 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while observer.shared.doorbell.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    // Both later requests wait on the in-flight epoch before it finishes.
-    std::thread::sleep(Duration::from_millis(100));
+    let queued = observer.shared.doorbell.load(Ordering::Acquire);
     gate.release();
-    let mut receipts = vec![first.join().unwrap()];
-    receipts.extend(later.into_iter().map(|waiter| waiter.join().unwrap()));
+    let first = first.join().unwrap().unwrap();
+    let receipts: Vec<_> = later
+        .into_iter()
+        .map(|waiter| waiter.join().unwrap().unwrap())
+        .collect();
     driver.stop_and_join().unwrap();
-    for receipt in receipts {
-        let receipt = receipt.expect("every concurrent doorbell receives a receipt");
+    assert_eq!(queued, 3);
+    assert!(first.ok);
+    assert_eq!(receipts[0].manifest, receipts[1].manifest);
+    for receipt in &receipts {
         assert!(receipt.ok);
+        assert!(receipt.durable_sequence >= required_sequence, "{receipt:?}");
         assert!(Path::new(&receipt.manifest).is_file());
     }
 }
@@ -1503,6 +1519,9 @@ fn native_shadow_failures_back_off_without_losing_foreground_data() {
         "failed replication must not spin: {metrics:?}"
     );
     assert!(metrics.last_error.is_some());
+    assert_eq!(metrics.epochs_interrupted, 0, "{metrics:?}");
+    assert_eq!(metrics.last_outcome, Some(EpochOutcome::Failed));
+    assert!(metrics.last_failure_unix_ms.is_some());
     let guard = database.lock().unwrap();
     let mut read = guard.begin(7, 11).unwrap();
     let key = EntityKey::new(7, 11, "record", b"after-failure").unwrap();
@@ -1589,6 +1608,91 @@ fn epoch_resumes_interrupted_prune_before_copying_latest_state() {
         exercised,
         "fault injection must leave a committed pending prune plan"
     );
+}
+
+/// A daemon shutdown stops a running copy at its next block: the typed
+/// outcome is `interrupted`, never `failed`, and the blocks it finished are
+/// checkpointed (their shard barriers synced) so the next startup resumes
+/// them instead of re-copying the whole store.
+#[test]
+fn shutdown_interrupts_a_copy_as_interrupted_and_next_startup_resumes_its_blocks() {
+    let (vfs, database) = authority();
+    seed_anchored_generation(&database);
+    let (gate, reached) = FirstBlockWriteGate::new(&vfs, false);
+    let mut shutdown_context = context(&vfs);
+    shutdown_context.destination_vfs = gate.clone();
+    let driver = OnlineBackupDriver::start_scheduled_with_first_due(
+        &database,
+        shutdown_context,
+        Some(Duration::ZERO),
+    )
+    .unwrap();
+    let observer = driver.observer();
+    assert!(
+        reached.recv_timeout(Duration::from_secs(30)).is_ok(),
+        "the epoch never reached its first copy write"
+    );
+    driver.signal_stop();
+    gate.release();
+    driver.stop_and_join().unwrap();
+
+    let metrics = observer.metrics();
+    assert_eq!(
+        (
+            metrics.epochs_completed,
+            metrics.epochs_failed,
+            metrics.epochs_interrupted
+        ),
+        (0, 0, 1),
+        "{metrics:?}"
+    );
+    assert_eq!(metrics.last_outcome, Some(EpochOutcome::Interrupted));
+    assert!(metrics.last_error.is_none(), "{metrics:?}");
+    assert!(metrics.last_failure_unix_ms.is_none());
+    assert!(metrics.last_interruption_unix_ms.is_some());
+    let recorded = read_recorded_epoch_outcome(Path::new(STORE), vfs.as_ref())
+        .expect("the interrupted epoch must be recorded durably");
+    assert_eq!(recorded.outcome, "interrupted");
+    assert!(recorded.copied_blocks >= 1, "{recorded:?}");
+    assert!(recorded.manifest.is_none());
+
+    // Power loss right after shutdown: only the shutdown hook's shard
+    // barrier keeps the finished block present across the restart.
+    vfs.crash().unwrap();
+
+    let restarted =
+        OnlineBackupDriver::start_scheduled_with_first_due(&database, context(&vfs), None).unwrap();
+    let restarted_observer = restarted.observer();
+    let boot = restarted_observer.metrics();
+    assert!(boot.resuming_interrupted_epoch, "{boot:?}");
+    assert_eq!(boot.last_outcome, Some(EpochOutcome::Interrupted));
+    let due = boot.next_fallback_due_unix_ms.unwrap();
+    let boot_grace = crate::authority_gc_online::ONLINE_GC_BOOT_GRACE.as_millis() as u64;
+    assert!(
+        due <= now_unix_ms() + boot_grace + 1_000,
+        "an interrupted epoch must resume at the boot grace: {boot:?}"
+    );
+    let report = restarted_observer
+        .run_and_wait(now_unix_ms() + 30_000)
+        .unwrap();
+    assert!(
+        report.ok && report.present_subgraphs >= 1,
+        "the restarted epoch did not reuse the checkpointed blocks: {report:?}"
+    );
+    restarted.stop_and_join().unwrap();
+    let metrics = restarted_observer.metrics();
+    assert_eq!(metrics.epochs_completed, 1);
+    assert_eq!(metrics.last_outcome, Some(EpochOutcome::Published));
+    assert!(!metrics.resuming_interrupted_epoch);
+    let manifest = restore_store(&vfs, "/restore");
+    assert_eq!(manifest.durable_sequence, report.durable_sequence);
+    let restored = AuthorityDatabase::open_with_vfs(Path::new("/restore"), vfs.clone()).unwrap();
+    for index in [0, ANCHORED_RECORDS / 2, ANCHORED_RECORDS - 1] {
+        assert_eq!(
+            read_value(&restored, &anchored_record(index)),
+            Some(format!("anchored-value-{index:0>80}").into_bytes())
+        );
+    }
 }
 
 /// A closed store whose shards refuse new names, as DolphinFS directories past

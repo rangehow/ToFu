@@ -1,11 +1,11 @@
 //! Native Rust handlers for durable Research Foundry & auto-research read routes
-//! (mirrors `routes/api_v1/research.py` + `lib/research/{persistence,records,
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-research/src/research/{persistence,records,
 //! workspace,action_terminal,action_observations,model_accounting,action_discovery}.py`):
 //! - `GET` / `HEAD` `/api/v4/research/lookup`
 //! - `GET` / `HEAD` `/api/v4/research/list`
-//! - `GET` / `HEAD` `/api/v4/research/workspace` (absent/empty fast-path; populated/paged falls through)
-//! - `GET` / `HEAD` `/api/v4/research/records` (terminal `done`/`degraded` fast-path; active/recoverable falls through)
-//! - `GET` / `HEAD` `/api/v4/research/records/{task_id}` (missing or terminal fast-path)
+//! - `GET` / `HEAD` `/api/v4/research/workspace` (owned workspace and committed observation pages)
+//! - `GET` / `HEAD` `/api/v4/research/records` (compact owner index and terminal records)
+//! - `GET` / `HEAD` `/api/v4/research/records/{task_id}` (owned detail and pending Survey evidence)
 //! - `GET` / `HEAD` `/api/v4/research/actions/unfinished` (empty/all-settled fast-path)
 //! - `GET` / `HEAD` `/api/v4/research/actions/{task_id}/terminal`
 //! - `GET` / `HEAD` `/api/v4/research/actions/{task_id}/observations`
@@ -15,8 +15,8 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    percent_decode_segment, query_param, require_owner_id, sha256_hex, sort_json_value,
-    v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_not_found,
+    percent_decode_segment, query_param, require_owner_id, sha256_hex, v4_bad_request,
+    v4_conditional_read_response, v4_internal_error, v4_not_found, v4_problem_with_code,
     v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
@@ -28,6 +28,8 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+
+pub(super) mod workspace_read;
 
 const DIRECTION_NS: &str = "tofu-research-direction:v1:";
 const PART_CHARS: usize = 30_000;
@@ -116,17 +118,80 @@ fn valid_task_id(task_id: &str) -> bool {
 }
 
 fn canonical_digest(value: &Value) -> String {
-    let sorted = sort_json_value(value);
-    let encoded = serde_json::to_string(&sorted).unwrap_or_else(|_| "null".to_owned());
-    sha256_hex(encoded.as_bytes())
+    tofu_research::json_util::canonical_digest(value)
 }
 
-fn task_prefix(owner_id: i64, task_id: &str) -> Result<String, &'static str> {
+pub(super) fn task_prefix(owner_id: i64, task_id: &str) -> Result<String, &'static str> {
     if !valid_task_id(task_id) {
         return Err("Invalid Research observation task identity");
     }
     let digest = canonical_digest(&json!({"task_id": task_id}));
     Ok(format!("{owner_id}:{digest}:"))
+}
+
+async fn load_action_terminal(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+) -> Result<Option<Value>, RouteStorageError> {
+    let Ok(prefix) = task_prefix(owner, task_id) else {
+        return Ok(None);
+    };
+    let payload = Map::from_iter([
+        ("namespace".to_owned(), json!(TERMINAL_NAMESPACE)),
+        ("key".to_owned(), json!(prefix)),
+    ]);
+    let row = routes.query("record.get", payload).await?;
+    if row.is_null() {
+        return Ok(None);
+    }
+    let value = extract_v1_record_value(&row)?;
+    let consistent_result = value.get("result").is_none_or(|result| {
+        let digest = if result.is_null() {
+            Value::Null
+        } else {
+            json!(canonical_digest(result))
+        };
+        value.get("result_digest") == Some(&digest)
+    });
+    if value.get("user_id").and_then(Value::as_i64) != Some(owner)
+        || value.get("task_id").and_then(Value::as_str) != Some(task_id)
+        || !consistent_result
+    {
+        return Err(RouteStorageError::new(
+            "database_integrity",
+            "Research terminal identity or result is invalid",
+            false,
+            None,
+            None,
+        ));
+    }
+    Ok(Some(Value::Object(value.clone())))
+}
+
+pub(super) async fn load_public_action_task(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+) -> Result<Option<Value>, RouteStorageError> {
+    let Some(terminal) = load_action_terminal(routes, owner, task_id).await? else {
+        return Ok(None);
+    };
+    let mut task = json!({
+        "id":task_id, "task_id":task_id, "kind":"research-action", "status":terminal["status"],
+        "finished_at":terminal["finished_at"], "result":terminal["result"],
+        "result_available":terminal.get("result").is_some(), "result_digest":terminal["result_digest"],
+        "error":terminal["error"], "artifact_quality":terminal["artifact_quality"],
+        "replay_allowed":false, "readSource":"durable",
+        "meta":{"action":terminal["action"],"lang":terminal["lang"],
+                "expected_revision":terminal["expected_revision"],
+                "committed_workspace_revision":terminal["committed_workspace_revision"],
+                "error_kind":terminal["error_kind"]},
+    });
+    if let Some(created_at) = terminal.get("created_at") {
+        task["created_at"] = created_at.clone();
+    }
+    Ok(Some(task))
 }
 
 fn research_direction_hash(direction: &str) -> String {
@@ -142,25 +207,7 @@ fn research_direction_hash(direction: &str) -> String {
     sha256_hex(material.as_bytes())[..32].to_owned()
 }
 
-fn percent_unquote(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+use crate::routes::envelopes::percent_unquote;
 
 pub(crate) fn direction_read_candidates(direction: &str) -> Vec<(String, String)> {
     let primary = research_direction_hash(direction);
@@ -447,150 +494,32 @@ async fn load_frozen_basis(
     Ok(Some(basis.clone()))
 }
 
-fn empty_workspace_response(direction: &str, lang: &str) -> Value {
-    let dir_trimmed: String = direction.trim().chars().take(2000).collect();
-    let norm_lang = if lang == "zh" { "zh" } else { "en" };
-    let decision = json!({
-        "next_actions": [{
-            "cost": "Unknown; estimate compute, data, time and tool costs before confirmation.",
-            "decision_rule": "Owner must freeze a falsifier before execution.",
-            "design": "Replicate the frozen comparison on independent held-out data; separate scope effects from the competing explanation.",
-            "expected_information": "Distinguish reproducible effects from uncertainty or protocol-specific failure.",
-            "expected_value": "Bound the claims that can be reported, including a negative result.",
-            "hypothesis_ids": [],
-            "id": "resolve-current-evidence",
-            "priority": 1,
-            "requires_confirmation": true,
-        }],
-        "reason": "No decisive current evidence; repair missing evidence or resolve uncertainty before claiming support.",
-        "run_ids": [],
-        "scope": "Unspecified tested population",
-        "status": "inconclusive",
-    });
-    let manuscript_audit = json!({
-        "checks": [
-            {"id": "baseline_fairness", "ok": false},
-            {"id": "uncertainty", "ok": false},
-            {"id": "seeds", "ok": false},
-            {"id": "validation_split", "ok": false},
-            {"id": "claim_traceability", "ok": false},
-        ],
-        "passed": false,
-        "verification_basis": "reported_observation_consistency/v1",
-    });
-    let readiness = json!({
-        "decision": decision,
-        "gates": [
-            {"id": "protocol", "ok": false},
-            {"id": "run_evidence", "ok": false},
-            {"id": "claims", "ok": false},
-            {"id": "manuscript", "ok": false},
-            {"id": "compile", "ok": false},
-            {"id": "baseline_fairness", "ok": false},
-            {"id": "uncertainty", "ok": false},
-            {"id": "seeds", "ok": false},
-            {"id": "validation_split", "ok": false},
-            {"id": "claim_traceability", "ok": false},
-        ],
-        "manuscript_audit": manuscript_audit,
-        "published_current": false,
-        "ready": false,
-        "source_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-    });
-    let workspace = json!({
-        "capability_bindings": [],
-        "claims": [],
-        "compilation": {
-            "build": null,
-            "compiled_at": 0,
-            "detail": "",
-            "engine": "",
-            "mode": "unconfigured",
-            "source_digest": "",
-            "status": "not_run",
-        },
-        "contract_version": "tofu.research-program/v1",
-        "decision": decision,
-        "direction": dir_trimmed,
-        "figures": [],
-        "hypothesis": "",
-        "lang": norm_lang,
-        "manuscript": {
-            "abstract": "",
-            "conclusion": "",
-            "ethics": "",
-            "experiments": "",
-            "introduction": "",
-            "keywords": "",
-            "limitations": "",
-            "method": "",
-            "related_work": "",
-            "results": "",
-            "scientific_dependency_digest": "",
-            "title": "",
-            "venue": "",
-        },
-        "manuscript_audit": manuscript_audit,
-        "protocol": {
-            "baseline": "",
-            "dataset": "",
-            "environment": "",
-            "evaluation_protocol": "",
-            "exploratory_plan": "",
-            "falsifier": "",
-            "matched_budget": "",
-            "primary_metric": "",
-            "random_seeds": [],
-            "resources": "",
-            "stop_conditions": [],
-            "validation_plan": "",
-        },
-        "publication": {
-            "detail": "",
-            "project_ref": "",
-            "project_url": "",
-            "provider": "",
-            "published_at": 0,
-            "source_digest": "",
-            "status": "not_started",
-        },
-        "revision": 0,
-        "runs": [],
-        "selected_idea_id": "",
-        "selected_idea_source_task_id": "",
-        "source_files": [],
-        "stage": "selection",
-        "tables": [],
-        "updated_at": 0,
-    });
-    json!({
-        "workspace": workspace,
-        "readiness": readiness,
-    })
-}
-
-fn project_terminal_record_if_clean(raw: &Value) -> Option<Value> {
-    let obj = raw.as_object()?;
-    let status = obj.get("status").and_then(Value::as_str)?;
-    if !matches!(status, "done" | "degraded") {
-        return None;
-    }
-    // If a harvest discovery checkpoint exists, fall through to Python for `_recover_evidence`.
-    if obj
-        .get("checkpoint")
-        .and_then(|c| c.get("stages"))
-        .and_then(|s| s.get("harvest"))
-        .and_then(|h| h.get("artifact"))
-        .and_then(|a| a.get("discovery"))
-        .is_some_and(Value::is_object)
+fn project_research_record(raw: &Value) -> Option<Value> {
+    let object = raw.as_object()?;
+    let status = object.get("status").and_then(Value::as_str)?;
+    if object.get("native_discovery") == Some(&Value::Bool(true))
+        && matches!(status, "pending" | "running" | "interrupted" | "error")
     {
+        return Some(tofu_contracts::research_discovery_birth::index(raw));
+    }
+    if !matches!(
+        status,
+        "pending" | "running" | "done" | "degraded" | "interrupted" | "error" | "aborted"
+    ) {
         return None;
     }
-    let mut out = obj.clone();
-    out.insert("resumable".to_owned(), Value::Bool(false));
-    out.remove("checkpoint");
-    out.remove("request");
-    Some(Value::Object(out))
+    let mut projected = raw.clone();
+    // Retired runs cannot still hold a process-local execution registration.
+    if matches!(status, "pending" | "running") {
+        projected["status"] = json!("interrupted");
+    }
+    tofu_research::research::records_action::recover_evidence(&mut projected).ok()?;
+    let fields = projected.as_object_mut()?;
+    for internal in ["checkpoint", "request", "published_resume_v1"] {
+        fields.remove(internal);
+    }
+    fields.insert("resumable".into(), Value::Bool(false));
+    Some(projected)
 }
 
 fn normalize_zip_rel_path(raw: &str) -> Option<String> {
@@ -691,8 +620,22 @@ fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -726,6 +669,14 @@ pub(crate) async fn handle(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "en".to_owned());
+            if lang.chars().count() > 32 || lang.contains(':') {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid Research language",
+                    path,
+                    request_id,
+                ));
+            }
 
             let mut out = Map::new();
             out.insert("found".to_owned(), Value::Bool(false));
@@ -744,18 +695,49 @@ pub(crate) async fn handle(
 
             let candidates = direction_read_candidates(&direction);
             let mut rows: Vec<Value> = Vec::new();
-            for (phash, _) in candidates {
-                let mut payload = Map::new();
-                payload.insert("user_id".to_owned(), Value::from(owner_id));
-                payload.insert("paper_hash".to_owned(), Value::String(phash));
-                payload.insert("lang".to_owned(), Value::String(lang.clone()));
-                match routes.query("research.artifacts.get", payload).await {
+            let payloads: Vec<Map<String, Value>> = candidates
+                .into_iter()
+                .map(|(phash, _)| {
+                    let mut payload = Map::new();
+                    payload.insert("user_id".to_owned(), Value::from(owner_id));
+                    payload.insert("paper_hash".to_owned(), Value::String(phash));
+                    payload.insert("lang".to_owned(), Value::String(lang.clone()));
+                    payload
+                })
+                .collect();
+            let results = match payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("research.artifacts.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => {
+                    routes
+                        .query_many_results("research.artifacts.get", payloads)
+                        .await
+                }
+            };
+            for result in results {
+                match result {
                     Ok(Value::Array(list)) if !list.is_empty() => {
                         rows = list;
                         break;
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
+                    Ok(Value::Array(_)) => {}
+                    Ok(_) => {
+                        return Some(v4_internal_error(
+                            method,
+                            "internal_error",
+                            path,
+                            request_id,
+                        ))
+                    }
+                    Err(error) => {
+                        return Some(v4_storage_problem(method, &error, path, request_id, false))
+                    }
                 }
             }
 
@@ -917,7 +899,17 @@ pub(crate) async fn handle(
             payload.insert("limit".to_owned(), Value::from(limit));
             let items = match routes.query("research.directions.list", payload).await {
                 Ok(Value::Array(list)) => list,
-                _ => Vec::new(),
+                Ok(_) => {
+                    return Some(v4_internal_error(
+                        method,
+                        "internal_error",
+                        path,
+                        request_id,
+                    ))
+                }
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false))
+                }
             };
             let total = items.len();
             Some(v4_conditional_read_response(
@@ -943,49 +935,42 @@ pub(crate) async fn handle(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "en".to_owned());
-            if let Some(raw_cursor) = query_param(query, "history_cursor") {
-                if !raw_cursor.is_ascii()
-                    || raw_cursor.is_empty()
-                    || !raw_cursor.bytes().all(|b| b.is_ascii_digit())
-                    || raw_cursor.len() > 20
-                {
-                    return Some(v4_bad_request(
-                        method,
-                        "Invalid research history cursor",
-                        path,
-                        request_id,
-                    ));
-                }
-                // Paged history falls through to Python's `ResearchHistoryRepository`.
-                return None;
-            }
-            let norm_lang = if lang == "zh" { "zh" } else { "en" };
-            let candidates = direction_read_candidates(&direction);
-            for (phash, _) in candidates {
-                let mut payload = Map::new();
-                payload.insert("user_id".to_owned(), Value::from(owner_id));
-                payload.insert("paper_hash".to_owned(), Value::String(phash));
-                payload.insert("lang".to_owned(), Value::String(norm_lang.to_owned()));
-                match routes.query("research.workspace.get", payload).await {
-                    Ok(row) if row.is_object() => {
-                        // Populated workspaces fall through to Python for full normalization & readiness.
-                        return None;
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        return Some(v4_internal_error(
+            let cursor = match query_param(query, "history_cursor") {
+                None => None,
+                Some(raw) => {
+                    let parsed = (!raw.is_empty()
+                        && raw.len() <= 20
+                        && raw.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| raw.parse::<u64>().ok())
+                    .flatten();
+                    let Some(cursor) = parsed else {
+                        return Some(v4_bad_request(
                             method,
-                            "internal_error",
+                            "Invalid research history cursor",
                             path,
                             request_id,
                         ));
-                    }
+                    };
+                    Some(cursor)
                 }
-            }
-            let empty = empty_workspace_response(&direction, &lang);
-            Some(v4_conditional_read_response(
-                method, headers, &empty, request_id,
-            ))
+            };
+            let response =
+                workspace_read::snapshot(routes, owner_id, &direction, &lang, cursor).await;
+            Some(match response {
+                Ok(view) => v4_conditional_read_response(method, headers, &view, request_id),
+                Err(workspace_read::Error::BadCursor) => v4_bad_request(
+                    method,
+                    "Research history cursor is not a committed page boundary",
+                    path,
+                    request_id,
+                ),
+                Err(workspace_read::Error::InvalidWorkspace) => {
+                    v4_internal_error(method, "internal_error", path, request_id)
+                }
+                Err(workspace_read::Error::Storage(error)) => {
+                    v4_storage_problem(method, &error, path, request_id, false)
+                }
+            })
         }
         ResearchRoute::ManuscriptSourceZip => {
             let direction = query_param(query, "direction")
@@ -1006,12 +991,33 @@ pub(crate) async fn handle(
             let norm_lang = if lang == "zh" { "zh" } else { "en" };
             let candidates = direction_read_candidates(&direction);
             let mut source_files: Vec<(String, Vec<u8>)> = Vec::new();
-            for (phash, _) in candidates {
-                let mut payload = Map::new();
-                payload.insert("user_id".to_owned(), Value::from(owner_id));
-                payload.insert("paper_hash".to_owned(), Value::String(phash));
-                payload.insert("lang".to_owned(), Value::String(norm_lang.to_owned()));
-                match routes.query("research.workspace.get", payload).await {
+            let payloads: Vec<Map<String, Value>> = candidates
+                .into_iter()
+                .map(|(phash, _)| {
+                    let mut payload = Map::new();
+                    payload.insert("user_id".to_owned(), Value::from(owner_id));
+                    payload.insert("paper_hash".to_owned(), Value::String(phash));
+                    payload.insert("lang".to_owned(), Value::String(norm_lang.to_owned()));
+                    payload
+                })
+                .collect();
+            let results = match payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("research.workspace.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => {
+                    routes
+                        .query_many_results("research.workspace.get", payloads)
+                        .await
+                }
+            };
+            for result in results {
+                match result {
                     Ok(Value::Object(row)) => {
                         if let Some(files) = row
                             .get("workspace")
@@ -1072,6 +1078,10 @@ pub(crate) async fn handle(
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
             resp.headers_mut()
                 .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+            resp.headers_mut()
+                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
             resp.headers_mut().insert(
                 CONTENT_DISPOSITION,
                 HeaderValue::from_static("attachment; filename=\"tofu-research-source.zip\""),
@@ -1109,8 +1119,14 @@ pub(crate) async fn handle(
             };
             let mut items = Vec::with_capacity(rows.len());
             for row in &rows {
-                let val = row.get("value")?;
-                let projected = project_terminal_record_if_clean(val)?;
+                let Some(projected) = row.get("value").and_then(project_research_record) else {
+                    return Some(v4_internal_error(
+                        method,
+                        "internal_error",
+                        path,
+                        request_id,
+                    ));
+                };
                 items.push(projected);
             }
             items.sort_by(|a, b| {
@@ -1158,8 +1174,38 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let val = row.get("value")?;
-            let projected = project_terminal_record_if_clean(val)?;
+            let Some(val) = row.get("value").filter(|value| value["task_id"] == task_id) else {
+                return Some(v4_internal_error(
+                    method,
+                    "internal_error",
+                    path,
+                    request_id,
+                ));
+            };
+            let Some(mut projected) = project_research_record(val) else {
+                return Some(v4_internal_error(
+                    method,
+                    "internal_error",
+                    path,
+                    request_id,
+                ));
+            };
+            if row["version"].as_u64().is_some_and(|version| version > 0)
+                && (super::research_ext::survey_resume_ready(routes, owner_id, &task_id, val).await
+                    || super::research_ext::ideate_resume_ready(&task_id, val))
+            {
+                projected["resumable"] = Value::Bool(true);
+            }
+            if let Some((candidate, mapped_papers)) =
+                tofu_contracts::research_survey_map::retained_synthesis_candidate(&task_id, val)
+            {
+                if let Some(detail) = tofu_research::research::survey::pending_evidence_detail(
+                    &candidate,
+                    &mapped_papers,
+                ) {
+                    projected["survey_evidence"] = detail;
+                }
+            }
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -1190,6 +1236,7 @@ pub(crate) async fn handle(
             }
             let scope = research_direction_hash(&direction);
             let owner_prefix = format!("{owner_id}:");
+            let mut tasks: Vec<Value> = Vec::new();
 
             for ns in [PENDING_NAMESPACE, BINDING_NAMESPACE] {
                 let mut cursor = String::new();
@@ -1201,12 +1248,7 @@ pub(crate) async fn handle(
                     payload.insert("limit".to_owned(), Value::from(16));
                     let rows = match routes.query("record.list", payload).await {
                         Ok(Value::Array(list)) => list,
-                        Ok(_) => {
-                            if ns == BINDING_NAMESPACE {
-                                return None;
-                            }
-                            break;
-                        }
+                        Ok(_) => break,
                         Err(err) => {
                             if ns == BINDING_NAMESPACE {
                                 return Some(v4_storage_problem(
@@ -1217,60 +1259,86 @@ pub(crate) async fn handle(
                         }
                     };
                     if rows.len() > 16 {
-                        return None;
+                        break;
                     }
                     let count = rows.len();
+                    let mut eligible: Vec<(String, String, Map<String, Value>)> = Vec::new();
+                    let mut term_payloads: Vec<Map<String, Value>> = Vec::new();
                     for row in rows {
-                        let key = row.get("key").and_then(Value::as_str)?;
+                        let Some(key) = row.get("key").and_then(Value::as_str) else {
+                            continue;
+                        };
                         if key <= cursor.as_str() {
-                            return None;
+                            continue;
                         }
                         cursor = key.to_owned();
                         let Ok(val) = extract_v1_record_value(&row) else {
-                            return None;
+                            continue;
                         };
-                        let binding = val.get("binding")?;
+                        let Some(binding) = val.get("binding").and_then(Value::as_object) else {
+                            continue;
+                        };
                         if binding.get("user_id").and_then(Value::as_i64) != Some(owner_id) {
-                            return None;
+                            continue;
                         }
-                        let tid = binding.get("task_id").and_then(Value::as_str)?;
-                        let Ok(expected_key) = task_prefix(owner_id, tid) else {
-                            return None;
+                        let Some(tid) = binding.get("task_id").and_then(Value::as_str) else {
+                            continue;
                         };
-                        if expected_key != key {
-                            return None;
-                        }
-                        if binding.get("direction_hash").and_then(Value::as_str)
-                            != Some(scope.as_str())
+                        let Ok(expected_key) = task_prefix(owner_id, tid) else {
+                            continue;
+                        };
+                        if expected_key != key
+                            || binding.get("direction_hash").and_then(Value::as_str)
+                                != Some(scope.as_str())
                             || binding.get("lang").and_then(Value::as_str) != Some(lang.as_str())
                         {
                             continue;
                         }
-                        // Check if already settled in `research.action_terminal.v1`; if not,
-                        // fall through to Python for live runtime / PID inspection.
                         let mut term_payload = Map::new();
                         term_payload.insert(
                             "namespace".to_owned(),
                             Value::String(TERMINAL_NAMESPACE.to_owned()),
                         );
-                        term_payload.insert("key".to_owned(), Value::String(expected_key));
-                        match routes.query("record.get", term_payload).await {
-                            Ok(term_row) if !term_row.is_null() => {
-                                // Validate terminal identity; fall through on mismatch.
-                                let Ok(term_val) = extract_v1_record_value(&term_row) else {
-                                    return None;
-                                };
-                                if term_val.get("user_id").and_then(Value::as_i64) != Some(owner_id)
-                                    || term_val.get("task_id").and_then(Value::as_str) != Some(tid)
-                                    || term_val.get("direction_hash").and_then(Value::as_str)
-                                        != Some(scope.as_str())
-                                    || term_val.get("lang").and_then(Value::as_str)
-                                        != Some(lang.as_str())
-                                {
-                                    return None;
-                                }
+                        term_payload.insert("key".to_owned(), Value::String(expected_key.clone()));
+                        term_payloads.push(term_payload);
+                        eligible.push((tid.to_owned(), expected_key, binding.clone()));
+                    }
+                    let term_results = match term_payloads.len() {
+                        0 => Vec::new(),
+                        1 => {
+                            let mut iter = term_payloads.into_iter();
+                            match iter.next() {
+                                Some(p) => vec![routes.query("record.get", p).await],
+                                None => Vec::new(),
                             }
-                            _ => return None,
+                        }
+                        _ => routes.query_many_results("record.get", term_payloads).await,
+                    };
+                    for ((tid, expected_key, binding), term_result) in
+                        eligible.into_iter().zip(term_results)
+                    {
+                        let settled = match term_result {
+                            Ok(term_row) if !term_row.is_null() => {
+                                extract_v1_record_value(&term_row).is_ok_and(|term_val| {
+                                    term_val.get("user_id").and_then(Value::as_i64)
+                                        == Some(owner_id)
+                                        && term_val.get("task_id").and_then(Value::as_str)
+                                            == Some(tid.as_str())
+                                        && term_val.get("direction_hash").and_then(Value::as_str)
+                                            == Some(scope.as_str())
+                                        && term_val.get("lang").and_then(Value::as_str)
+                                            == Some(lang.as_str())
+                                })
+                            }
+                            _ => false,
+                        };
+                        if !settled {
+                            tasks.push(json!({
+                                "taskId": tid,
+                                "key": expected_key,
+                                "binding": Value::Object(binding),
+                                "status": "unfinished",
+                            }));
                         }
                     }
                     if count < 16 {
@@ -1281,74 +1349,22 @@ pub(crate) async fn handle(
             Some(v4_conditional_read_response(
                 method,
                 headers,
-                &json!({"tasks": [], "complete": true}),
+                &json!({"tasks": tasks, "complete": true}),
                 request_id,
             ))
         }
         ResearchRoute::ActionTerminal(task_id) => {
-            let prefix = match task_prefix(owner_id, &task_id) {
-                Ok(p) => p,
-                Err(detail) => return Some(v4_bad_request(method, detail, path, request_id)),
-            };
-            let mut payload = Map::new();
-            payload.insert(
-                "namespace".to_owned(),
-                Value::String(TERMINAL_NAMESPACE.to_owned()),
-            );
-            payload.insert("key".to_owned(), Value::String(prefix));
-            let row = match routes.query("record.get", payload).await {
-                Ok(v) => v,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
-            };
-            if row.is_null() {
-                return Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &json!({"found": false, "terminal": null}),
-                    request_id,
-                ));
+            if let Err(detail) = task_prefix(owner_id, &task_id) {
+                return Some(v4_bad_request(method, detail, path, request_id));
             }
-            let val = match extract_v1_record_value(&row) {
-                Ok(v) => v,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
+            let value = match load_action_terminal(routes, owner_id, &task_id).await {
+                Ok(value) => value,
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
             };
-            if val.get("user_id").and_then(Value::as_i64) != Some(owner_id)
-                || val.get("task_id").and_then(Value::as_str) != Some(task_id.as_str())
-            {
-                let err = RouteStorageError::new(
-                    "database_integrity",
-                    "Research terminal owner/task identity is invalid",
-                    false,
-                    None,
-                    None,
-                );
-                return Some(v4_storage_problem(method, &err, path, request_id, false));
-            }
-            if let Some(res) = val.get("result") {
-                let expected = if res.is_null() {
-                    Value::Null
-                } else {
-                    Value::String(canonical_digest(res))
-                };
-                if val.get("result_digest") != Some(&expected) {
-                    let err = RouteStorageError::new(
-                        "database_integrity",
-                        "Research terminal result digest is invalid",
-                        false,
-                        None,
-                        None,
-                    );
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
-            }
             Some(v4_conditional_read_response(
                 method,
                 headers,
-                &json!({"found": true, "terminal": Value::Object(val.clone())}),
+                &json!({"found": value.is_some(), "terminal": value}),
                 request_id,
             ))
         }
@@ -1572,6 +1588,8 @@ pub(crate) async fn handle(
                 }
             }
             let mut effects = Vec::with_capacity(rows.len());
+            let mut validated_intents = Vec::with_capacity(rows.len());
+            let mut obs_payloads = Vec::with_capacity(rows.len());
             let mut prev_key = cursor;
             for row in &rows {
                 let intent = match extract_v1_record_value(row) {
@@ -1602,7 +1620,22 @@ pub(crate) async fn handle(
                     Value::String(OBSERVATIONS_NAMESPACE.to_owned()),
                 );
                 obs_payload.insert("key".to_owned(), Value::String(key.to_owned()));
-                let obs_row = match routes.query("record.get", obs_payload).await {
+                obs_payloads.push(obs_payload);
+                validated_intents.push(intent);
+            }
+            let obs_results = match obs_payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = obs_payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("record.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => routes.query_many_results("record.get", obs_payloads).await,
+            };
+            for (intent, obs_result) in validated_intents.into_iter().zip(obs_results) {
+                let obs_row = match obs_result {
                     Ok(v) => v,
                     Err(err) => {
                         return Some(v4_storage_problem(method, &err, path, request_id, false));
@@ -1774,6 +1807,8 @@ pub(crate) async fn handle(
                 }
             }
             let mut calls = Vec::with_capacity(rows.len());
+            let mut validated_intents = Vec::with_capacity(rows.len());
+            let mut usage_payloads = Vec::with_capacity(rows.len());
             let mut prev_key = cursor;
             for row in &rows {
                 let intent = match extract_v1_record_value(row) {
@@ -1804,7 +1839,28 @@ pub(crate) async fn handle(
                     Value::String(MODEL_USAGE_NAMESPACE.to_owned()),
                 );
                 usage_payload.insert("key".to_owned(), Value::String(key.to_owned()));
-                let usage_row = match routes.query("record.get", usage_payload).await {
+                usage_payloads.push(usage_payload);
+                validated_intents.push((intent, ordinal));
+            }
+            let usage_results = match usage_payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = usage_payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("record.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => {
+                    routes
+                        .query_many_results("record.get", usage_payloads)
+                        .await
+                }
+            };
+            for ((intent, ordinal), usage_result) in
+                validated_intents.into_iter().zip(usage_results)
+            {
+                let usage_row = match usage_result {
                     Ok(v) => v,
                     Err(err) => {
                         return Some(v4_storage_problem(method, &err, path, request_id, false));
@@ -1972,17 +2028,34 @@ pub(crate) async fn handle(
             let mut hasher = Sha256::new();
             let mut total_chars: usize = 0;
             let expected_total_chars = result_chars as usize;
-            for part_idx in 0..(part_count as usize) {
-                let mut part_payload = Map::new();
-                part_payload.insert(
-                    "namespace".to_owned(),
-                    Value::String(PARTS_NAMESPACE.to_owned()),
-                );
-                part_payload.insert(
-                    "key".to_owned(),
-                    Value::String(format!("{key}:{result_digest}:{part_idx}")),
-                );
-                let part_row = match routes.query("record.get", part_payload).await {
+            let part_count_usize = part_count as usize;
+            let part_payloads: Vec<Map<String, Value>> = (0..part_count_usize)
+                .map(|part_idx| {
+                    let mut part_payload = Map::new();
+                    part_payload.insert(
+                        "namespace".to_owned(),
+                        Value::String(PARTS_NAMESPACE.to_owned()),
+                    );
+                    part_payload.insert(
+                        "key".to_owned(),
+                        Value::String(format!("{key}:{result_digest}:{part_idx}")),
+                    );
+                    part_payload
+                })
+                .collect();
+            let part_results = match part_payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = part_payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("record.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => routes.query_many_results("record.get", part_payloads).await,
+            };
+            for (part_idx, part_result) in part_results.into_iter().enumerate() {
+                let part_row = match part_result {
                     Ok(v) => v,
                     Err(err) => {
                         return Some(v4_storage_problem(method, &err, path, request_id, false));
@@ -2071,32 +2144,31 @@ pub(crate) async fn handle(
             Some(response)
         }
         ResearchRoute::Capabilities => {
-            if routes.has_recent_mcp_activity() {
-                return None;
-            }
-            if crate::routes::mcp::owner_has_enabled_servers(routes, owner_id)? {
-                return None;
-            }
-            // Mirrors `lib/research/capabilities.py:build_capability_catalog` when 0 MCP tools are connected:
-            // fingerprint = sha256(b"[]").hexdigest() = 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
-            let catalog = json!({
-                "contract_version": "tofu.research-capabilities/v1",
-                "capabilities": [
-                    {"id": "literature.search", "write": false},
-                    {"id": "literature.read", "write": false},
-                    {"id": "literature.citations", "write": false},
-                    {"id": "experiment.execute", "write": true},
-                    {"id": "experiment.status", "write": false},
-                    {"id": "experiment.artifacts", "write": false},
-                    {"id": "compute.submit", "write": true},
-                    {"id": "compute.status", "write": false},
-                    {"id": "evaluation.run", "write": true},
-                    {"id": "figure.render", "write": true},
-                    {"id": "publication.push", "write": true},
-                ],
-                "tools": [],
-                "fingerprint": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-            });
+            let enabled = crate::routes::mcp::owner_has_enabled_servers(routes, owner_id);
+            let rows = match (enabled, principal, routes.task_execution()) {
+                (Some(false), _, _) => Some(Vec::new()),
+                (Some(true), Some(principal), Some(port)) => {
+                    let principal = principal.clone();
+                    let port = port.clone();
+                    crate::spawn_blocking(move || port.mcp_catalog_snapshot(&principal))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                _ => None,
+            };
+            let Some(rows) = rows else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "mcp_runtime_unavailable",
+                    "The owner MCP catalog is unavailable.",
+                    path,
+                    request_id,
+                ));
+            };
+            let catalog =
+                tofu_research::research::discovery_lit::build_capability_catalog_from_rows(&rows);
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -2104,5 +2176,88 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::sync::Arc;
+
+    struct ResearchZipStore;
+
+    impl ApiStoragePort for ResearchZipStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "research.workspace.get" => Ok(json!({
+                    "workspace": {
+                        "source_files": [
+                            { "path": "main.tex", "content": "\\documentclass{article}\n" }
+                        ]
+                    }
+                })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn manuscript_source_zip_sets_no_store_and_nosniff() {
+        let routes = NativeRoutes::with_store(Arc::new(ResearchZipStore));
+        let auth = AuthContext {
+            key_id: "k-1".to_owned(),
+            name: "user-1".to_owned(),
+            scopes: BTreeSet::from(["research".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "1".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        };
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/research/manuscript/source.zip",
+            Some("direction=test-direction&lang=en"),
+            &HeaderMap::new(),
+            Some(&auth),
+            "req-research-zip",
+        )
+        .await
+        .expect("research zip route handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/zip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
     }
 }

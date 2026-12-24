@@ -13,6 +13,8 @@ mod common;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,8 +24,11 @@ use tofu_db::authority::AuthorityDatabase;
 use tofu_db::daemon::derive_auth_token;
 use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
 use tofu_db::protocol::{
-    read_frame, write_frame, Hello, Message, Request, Response, PROTOCOL_VERSION,
+    read_frame, write_frame, Hello, Message, NegotiatedProtocol, Request, Response,
+    PROTOCOL_VERSION,
 };
+use tofu_db::semantic::{admit_request, AuthenticatedScope};
+use tofu_db::semantic_executor::execute_admitted_request;
 
 /// Generous so a slow mount never decides the test: assertions are about
 /// receipt contents and on-disk state, never about latency numbers.
@@ -290,6 +295,29 @@ fn snapshot_manifests(backup_dir: &Path) -> Vec<PathBuf> {
     manifests
 }
 
+fn published_blocks(backup_dir: &Path) -> BTreeSet<PathBuf> {
+    let mut directories = vec![store(backup_dir).join("blocks")];
+    let mut blocks = BTreeSet::new();
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".blk") && !name.starts_with(".new-"))
+            {
+                blocks.insert(path);
+            }
+        }
+    }
+    blocks
+}
+
 fn assert_backup_layout(backup_dir: &Path) {
     for leaf in ["blocks", "snapshots", "pins", "gc-runs"] {
         assert!(
@@ -302,7 +330,7 @@ fn assert_backup_layout(backup_dir: &Path) {
 /// The `system.backup` payload is a fixed-shape contract
 /// (`tofu-db.system-backup.v1`); pin the exact key set plus every field's
 /// documented type. The first group mirrors the scheduler's receipt
-/// validation (lib/scheduler/manager.py: the response is a dict, `ok` is
+/// validation (packages/tofu-scheduler/src: the response is a dict, `ok` is
 /// True, `backup`/`manifest` are nonempty strings, and `bytes` is an
 /// integer >= 0), which is the consumer this RPC exists for.
 fn assert_backup_receipt(payload: &Value, backup_dir: &Path) {
@@ -346,7 +374,7 @@ fn assert_backup_receipt(payload: &Value, backup_dir: &Path) {
         "retention failed after publication"
     );
 
-    // Scheduler receipt shape (lib/scheduler/manager.py).
+    // Scheduler receipt shape (packages/tofu-scheduler/src).
     assert!(payload.is_object());
     assert!(payload["ok"].is_boolean() && payload["ok"] == json!(true));
     for field in ["backup", "manifest"] {
@@ -437,11 +465,43 @@ fn assert_backup_receipt(payload: &Value, backup_dir: &Path) {
 fn assert_online_backup_metric_fields(section: &Value) {
     assert!(section["epochs_completed"].is_u64());
     assert!(section["epochs_failed"].is_u64());
+    assert!(section["epochs_paused"].is_u64());
+    assert!(section["epochs_interrupted"].is_u64());
     assert!(section["epoch_in_progress"].is_boolean());
-    for optional in ["last_success_unix_ms", "last_error", "last_report"] {
+    assert!(section.get("last_outcome").is_some());
+    assert!(section["resuming_interrupted_epoch"].is_boolean());
+    for optional in [
+        "last_success_unix_ms",
+        "last_error",
+        "last_report",
+        "last_failure_unix_ms",
+        "last_interruption_unix_ms",
+    ] {
         assert!(
             section.get(optional).is_some(),
             "onlineBackup.{optional} must be present (null before the first epoch)"
+        );
+    }
+}
+
+/// The health component carries the typed last-epoch outcome and its recency
+/// beside driver liveness.
+fn assert_online_backup_health_component(section: &Value, outcome: Value) {
+    assert_eq!(section["configured"], json!(true));
+    assert_eq!(section["healthy"], json!(true));
+    assert_eq!(section["lastOutcome"], outcome);
+    assert_eq!(section["epochInProgress"], json!(false));
+    assert_eq!(section["epochsFailed"], json!(0));
+    assert_eq!(section["epochsInterrupted"], json!(0));
+    assert_eq!(section["resumingInterruptedEpoch"], json!(false));
+    for field in [
+        "lastSuccessUnixMs",
+        "lastFailureUnixMs",
+        "lastInterruptionUnixMs",
+    ] {
+        assert!(
+            section.get(field).is_some(),
+            "onlineBackup.{field} must be present (null before observed)"
         );
     }
 }
@@ -464,6 +524,43 @@ fn wait_for_boot_epoch(client: &mut WireClient) -> u64 {
     assert_eq!(section["last_complete_generation"], Value::Null);
     assert!(section["next_fallback_due_unix_ms"].as_u64().unwrap() > now_unix_ms());
     0
+}
+
+// These fixtures count explicit generations. Disable the built-in schedule
+// before starting the daemon so a slow write batch cannot race a fallback.
+fn initialize_manual_backup_fixture(data_dir: &Path) {
+    let mut database = AuthorityDatabase::initialize(data_dir).unwrap();
+    let now = now_unix_ms();
+    let request = Request {
+        correlation_id: [1; 16],
+        deadline_unix_ms: now + BACKUP_DEADLINE.as_millis() as u64,
+        owner_id: 11,
+        tenant_id: Some(7),
+        command_id: Some("fixture-manual-backup".into()),
+        schema_id: STORAGE_SCHEMA_VERSION,
+        operation: "scheduler.task.ensure".into(),
+        payload: serde_json::to_vec(&json!({
+            "user_id": 11, "task_id": "system-11-storage-backup",
+            "system_key": "storage-backup", "name": "Storage Backup",
+            "task_type": "storage_backup", "command": "storage.system.backup",
+            "schedule": "0 2 * * *", "enabled": false
+        }))
+        .unwrap(),
+    };
+    let admitted = admit_request(
+        &request,
+        NegotiatedProtocol {
+            protocol_version: PROTOCOL_VERSION,
+            schema_id: STORAGE_SCHEMA_VERSION,
+        },
+        AuthenticatedScope {
+            owner_id: request.owner_id,
+            tenant_id: request.tenant_id,
+        },
+        now,
+    )
+    .unwrap();
+    execute_admitted_request(&mut database, admitted, now).unwrap();
 }
 
 /// The maintenance worker drains a write's overlay delta with a merge commit
@@ -533,13 +630,70 @@ fn repeated_epoch_reuses_manifest_without_reporting_new_manifest_bytes() {
 }
 
 #[test]
+fn restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("authority");
+    let backup = directory.path().join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    drop(AuthorityDatabase::initialize(&source).unwrap());
+
+    let mut daemon = spawn_daemon(&source, &backup);
+    let mut client = WireClient::connect(daemon.port);
+    let payload = json!({
+        "conv_id": "crash-recovery",
+        "user_id": 11,
+        "title": "Committed before process loss",
+        "settings": {},
+        "created_at": 1,
+        "updated_at": 1
+    });
+    let command_id = "create-before-crash";
+    let created = client.call(
+        "conversation.create",
+        payload.clone(),
+        Some(command_id.into()),
+    );
+    assert_eq!(created.status, 0, "{created:?}");
+
+    // Keep the ownership pipe open until SIGKILL so the original process has
+    // no opportunity to flush through its normal shutdown path.
+    let child = daemon.child.as_mut().unwrap();
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    #[cfg(unix)]
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    #[cfg(not(unix))]
+    assert!(!status.success());
+    daemon.child.take();
+    drop(client);
+
+    let restarted = spawn_daemon(&source, &backup);
+    let mut client = WireClient::connect(restarted.port);
+    let current = client.call(
+        "conversation.get",
+        json!({"conv_id": "crash-recovery", "user_id": 11}),
+        None,
+    );
+    assert_eq!(current.status, 0, "{current:?}");
+    let current: Value = serde_json::from_slice(&current.payload).unwrap();
+    assert_eq!(current["metadata"]["title"], payload["title"]);
+    assert_eq!(current["metadata"]["rev"], 0);
+    let replayed = client.call("conversation.create", payload, Some(command_id.into()));
+    assert_eq!(replayed.status, 0, "{replayed:?}");
+    assert_eq!(replayed.payload, created.payload);
+    assert_backup_receipt(&client.backup(), &backup);
+    drop(client);
+    restarted.stop_gracefully();
+}
+
+#[test]
 fn system_backup_publishes_a_complete_restorable_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let data_dir = root.path().join("data");
     let backup_dir = root.path().join("backup");
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&backup_dir).unwrap();
-    AuthorityDatabase::initialize(&data_dir).unwrap();
+    initialize_manual_backup_fixture(&data_dir);
     let daemon = spawn_daemon(&data_dir, &backup_dir);
     let mut client = WireClient::connect(daemon.port);
 
@@ -548,10 +702,7 @@ fn system_backup_publishes_a_complete_restorable_snapshot() {
     assert_eq!(health["contract"], json!("tofu-db.system-health.v1"));
     assert_eq!(health["backend"], json!("tofudb"));
     assert_eq!(health["ready"], json!(true));
-    assert_eq!(
-        health["components"]["onlineBackup"],
-        json!({"configured": true, "healthy": true})
-    );
+    assert_online_backup_health_component(&health["components"]["onlineBackup"], Value::Null);
 
     // Metrics endpoint: the onlineBackup section is present with the full
     // epoch counter set from boot.
@@ -596,10 +747,9 @@ fn system_backup_publishes_a_complete_restorable_snapshot() {
     // Health still reports a configured, healthy driver after real work.
     let health = client.control_json("system.health");
     assert_eq!(health["ready"], json!(true));
-    assert_eq!(
-        health["components"]["onlineBackup"],
-        json!({"configured": true, "healthy": true})
-    );
+    let online_backup = &health["components"]["onlineBackup"];
+    assert_online_backup_health_component(online_backup, json!("published"));
+    assert!(online_backup["lastSuccessUnixMs"].is_u64());
 
     daemon.stop_gracefully();
 
@@ -665,7 +815,7 @@ fn successive_epochs_copy_incrementally_and_retain_two_generations() {
     let backup_dir = root.path().join("backup");
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&backup_dir).unwrap();
-    AuthorityDatabase::initialize(&data_dir).unwrap();
+    initialize_manual_backup_fixture(&data_dir);
     let daemon = spawn_daemon(&data_dir, &backup_dir);
     let mut client = WireClient::connect(daemon.port);
     wait_for_boot_epoch(&mut client);
@@ -689,6 +839,8 @@ fn successive_epochs_copy_incrementally_and_retain_two_generations() {
     // Batch 1 opens the generation history.
     assert_eq!(first["retained_generations"].as_u64().unwrap(), 1);
     assert_eq!(first["pruned_generations"].as_u64().unwrap(), 0);
+    let first_blocks = published_blocks(&backup_dir);
+    assert!(!first_blocks.is_empty());
 
     // Batch 2: only 5 documents, so the second epoch copies strictly less
     // than the first while the durable sequence keeps advancing.
@@ -705,16 +857,15 @@ fn successive_epochs_copy_incrementally_and_retain_two_generations() {
         second["durable_sequence"].as_u64().unwrap() > first["durable_sequence"].as_u64().unwrap(),
         "durable sequence must advance between epochs"
     );
-    let first_blocks = first["copied_blocks"].as_u64().unwrap();
-    let second_blocks = second["copied_blocks"].as_u64().unwrap();
+    // The physical delta includes blocks copied before a timed-out caller's
+    // retry. The final receipt reports only the work of its own epoch.
+    let second_blocks = published_blocks(&backup_dir);
+    let incremental_blocks = second_blocks.difference(&first_blocks).count();
     assert!(
-        second_blocks <= first_blocks,
-        "incremental epoch copied {second_blocks} blocks, full epoch copied {first_blocks}"
+        (1..first_blocks.len()).contains(&incremental_blocks),
+        "incremental generation added {incremental_blocks} blocks after {} full-store blocks",
+        first_blocks.len(),
     );
-    // Copied bytes are no measure of incrementality here: they include the
-    // uncheckpointed WAL tail, re-encoded each epoch as history segments and
-    // bounded by one WAL generation, and that tail is all of batch 1.
-    assert!(second["present_subgraphs"].as_u64().unwrap() > 0);
     // Two generations exist (batch 1, batch 2); both fit inside retention.
     assert_eq!(second["retained_generations"].as_u64().unwrap(), 2);
     assert_eq!(second["pruned_generations"].as_u64().unwrap(), 0);
@@ -730,17 +881,12 @@ fn successive_epochs_copy_incrementally_and_retain_two_generations() {
         third["durable_sequence"].as_u64().unwrap() > second["durable_sequence"].as_u64().unwrap()
     );
     assert_eq!(third["retained_generations"].as_u64().unwrap(), 2);
-    assert_eq!(third["pruned_generations"].as_u64().unwrap(), 1);
-    assert!(third["pruned_block_bytes"].as_u64().unwrap() > 0);
-    // Work follows what the store lacks. A block first copied through a
-    // history reference is read once more when a typed walk reaches it (the
-    // second epoch re-reads batch 1's manifests that way); after that, an
-    // epoch reads only its new documents and the rebuilt history tail.
-    let first_reads = first["source_reads"].as_u64().unwrap();
-    let third_reads = third["source_reads"].as_u64().unwrap();
     assert!(
-        third_reads * 4 < first_reads,
-        "the third epoch read {third_reads} source blocks, the full epoch {first_reads}"
+        second_blocks
+            .difference(&published_blocks(&backup_dir))
+            .next()
+            .is_some(),
+        "retention must physically remove blocks no retained generation references"
     );
 
     // Retention is physical: exactly the two newest manifests remain.

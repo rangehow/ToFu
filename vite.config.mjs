@@ -13,6 +13,9 @@ export default defineConfig({
   // Quart cannot see after the proxy strips it. An origin-absolute
   // /static/vite/ base bypasses that prefix and never reaches this app.
   base: './',
+  worker: {
+    format: 'es',
+  },
   build: {
     outDir,
     // Never wipe the output directory: the orchestrated build stages into a
@@ -25,6 +28,9 @@ export default defineConfig({
     manifest: 'manifest.json',
     target: 'safari15',
     sourcemap: true,
+    // `scripts/build_frontend.mjs` computes exact startup gzip budgets in
+    // parallel via libuv; skip Vite's redundant single-threaded gzip table.
+    reportCompressedSize: false,
     rollupOptions: {
       input: Object.fromEntries(Object.entries(entries).map(([name, path]) =>
         [name, resolve(process.cwd(), path)])),

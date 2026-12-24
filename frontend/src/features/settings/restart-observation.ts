@@ -30,6 +30,33 @@ export interface RestartBoot {
   error?: string | null;
   bootProfile?: RestartBootProfile | null;
 }
+
+export interface RestartManagerEvent {
+  at?: number;
+  stage?: string;
+  label?: string;
+  detail?: string;
+}
+
+export interface RestartManagerProgress {
+  source?: string;
+  requestedAt?: number;
+  startedAt?: number;
+  updatedAt?: number;
+  settledAt?: number | null;
+  elapsedSeconds?: number;
+  outcome: string;
+  stage: string;
+  stageIndex?: number;
+  stageTotal?: number;
+  stageLabel?: string;
+  detail?: string;
+  message?: string;
+  workerPid?: number | null;
+  superseded?: boolean;
+  recentEvents?: readonly RestartManagerEvent[];
+}
+
 export type RestartHealthVerdict =
   | { kind: 'unavailable' | 'old' }
   | { kind: 'ready'; info: Record<string, unknown> }
@@ -37,11 +64,34 @@ export type RestartHealthVerdict =
 
 const PHASE_FLOOR = 20;
 const PHASE_CEILING = 96;
+const MANAGER_STAGE_FLOOR = 12;
+const MANAGER_STAGE_CEILING = 72;
+
+const MANAGER_STAGE_ORDER: readonly string[] = Object.freeze([
+  'quiescing',
+  'building_server',
+  'preparing_storage',
+  'preparing_resident',
+  'probing_storage',
+  'building_frontend',
+  'verifying',
+  'stopping_worker',
+  'starting_worker',
+]);
 
 /** Server labels are English; this build may predate a catalog entry. Never
  *  paint a raw i18n key while a human-readable label exists. */
 const PHASE_FALLBACK_LABELS: Readonly<Record<string, string>> = Object.freeze({
   prepare: 'Preparing application resources…',
+  quiescing: 'Waiting for active requests to drain…',
+  building_server: 'Building server and execution engine…',
+  preparing_storage: 'Preparing storage engine…',
+  preparing_resident: 'Preparing resident services…',
+  probing_storage: 'Validating new storage engine…',
+  building_frontend: 'Building frontend assets…',
+  verifying: 'Verifying runtime generation…',
+  stopping_worker: 'Stopping previous server process…',
+  starting_worker: 'Starting replacement server process…',
   shutdown: 'Shutting down the previous process…',
   bind: 'Binding the port, waiting for the server…',
   frontend_assets: 'Preparing frontend assets…',
@@ -69,13 +119,39 @@ export function projectRestartHealth(payload: unknown, previousBootId: string | 
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { kind: 'unavailable' };
   const info = payload as Record<string, unknown>;
   if (!info.ok) return { kind: 'unavailable' };
+  if (previousBootId && (typeof info.bootId !== 'string' || !info.bootId)) return { kind: 'unavailable' };
   if (previousBootId && info.bootId === previousBootId) return { kind: 'old' };
   const boot = info.boot as RestartBoot | undefined;
-  if (boot && typeof boot.status === 'string' && boot.status !== 'ready') {
-    const profile = readBootProfile(info.bootProfile) ?? readBootProfile(boot.bootProfile);
-    const projected = profile ? { ...boot, bootProfile: profile } : boot;
-    return { kind: boot.status === 'failed' ? 'failed' : 'booting', boot: projected };
+  const hasBoot = !!boot && typeof boot === 'object' && !Array.isArray(boot);
+  if (hasBoot) {
+    if (typeof boot.status === 'string' && boot.status !== 'ready') {
+      const profile = readBootProfile(info.bootProfile) ?? readBootProfile(boot.bootProfile);
+      const projected = profile ? { ...boot, bootProfile: profile } : boot;
+      return { kind: boot.status === 'failed' ? 'failed' : 'booting', boot: projected };
+    }
+    // Native `boot: { ready: boolean, phase: string }` shape: `ready !== true`
+    // is still booting, never a completed restart.
+    const bootReady = boot.status === 'ready'
+      || (boot as { ready?: unknown }).ready === true;
+    if (!bootReady) {
+      const phase = (boot as { phase?: unknown }).phase;
+      return {
+        kind: 'booting',
+        boot: { ...boot, status: typeof phase === 'string' && phase ? phase : 'starting' },
+      };
+    }
   }
+  // When the server reports storage/readiness fields, a non-affirmative
+  // verdict (ready:false, storage.ready missing/false) is not a completed
+  // restart — the new process answering is not the same as it being ready.
+  const storage = info.storage as { ready?: unknown } | undefined;
+  const hasStorage = !!storage && typeof storage === 'object' && !Array.isArray(storage);
+  if (hasStorage && storage.ready !== true) return { kind: 'unavailable' };
+  if (info.ready !== undefined && info.ready !== true) return { kind: 'unavailable' };
+  // With a known previous boot, a payload carrying no boot shape at all
+  // cannot prove the new process finished booting (legacy {ok} only).
+  // The no-previous-boot legacy fallback stays for older endpoints.
+  if (!hasBoot && previousBootId) return { kind: 'unavailable' };
   return { kind: 'ready', info };
 }
 
@@ -218,4 +294,91 @@ export function restartBindProgress(
   const tau = Number.isFinite(expected) && expected > 0 ? Math.max(1, expected) : 6;
   const fraction = 1 - Math.exp(-Math.max(0, elapsedS) / tau);
   return PHASE_FLOOR + (cap - PHASE_FLOOR) * fraction;
+}
+
+const PREPARE_FLOOR = 3;
+const PREPARE_CAP = 12;
+const PREPARE_SOFT_S = 20;
+const DRAIN_BLEND_S = 6;
+
+/** Preparation has no measured phase profile; creep through its reserved
+ *  band instead of parking at the floor for the whole frontend/build wait. */
+export function restartPreparationProgress(elapsedS: number): number {
+  const elapsed = Math.max(0, Number(elapsedS) || 0);
+  return PREPARE_FLOOR
+    + (PREPARE_CAP - PREPARE_FLOOR) * (1 - Math.exp(-elapsed / PREPARE_SOFT_S));
+}
+
+/** The old process is still answering. Move through the first boot phase's
+ *  reserved band (never into a later phase) so a long graceful drain is
+ *  visibly alive instead of frozen at the drain cap. */
+export function restartDrainProgress(
+  profile: RestartBootProfile | null | undefined,
+  elapsedS: number,
+): number {
+  const elapsed = Math.max(0, Number(elapsedS) || 0);
+  const target = restartBindProgress(profile, elapsed);
+  const blend = 1 - Math.exp(-elapsed / DRAIN_BLEND_S);
+  return PREPARE_CAP + (target - PREPARE_CAP) * blend;
+}
+
+/** Extract the live manager restart progress projection attached to a
+ *  lifecycle approval record (`GET /api/v4/update/lifecycle-approvals/{id}`). */
+export function parseRestartManagerProgress(record: unknown): RestartManagerProgress | null {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  const raw = (record as { restartProgress?: unknown }).restartProgress;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const stage = typeof obj.stage === 'string' ? obj.stage.trim() : '';
+  const outcome = typeof obj.outcome === 'string' ? obj.outcome.trim() : '';
+  if (!stage && !outcome) return null;
+  const recentEvents = Array.isArray(obj.recentEvents)
+    ? (obj.recentEvents as RestartManagerEvent[]).filter(
+      item => !!item && typeof item === 'object' && !Array.isArray(item),
+    )
+    : undefined;
+  return {
+    source: typeof obj.source === 'string' ? obj.source : undefined,
+    requestedAt: typeof obj.requestedAt === 'number' ? obj.requestedAt : undefined,
+    startedAt: typeof obj.startedAt === 'number' ? obj.startedAt : undefined,
+    updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : undefined,
+    settledAt: typeof obj.settledAt === 'number' || obj.settledAt === null ? obj.settledAt : undefined,
+    elapsedSeconds: typeof obj.elapsedSeconds === 'number' ? obj.elapsedSeconds : undefined,
+    outcome: outcome || 'started',
+    stage: stage || 'building_server',
+    stageIndex: typeof obj.stageIndex === 'number' && Number.isInteger(obj.stageIndex) ? obj.stageIndex : undefined,
+    stageTotal: typeof obj.stageTotal === 'number' && Number.isInteger(obj.stageTotal) ? obj.stageTotal : undefined,
+    stageLabel: typeof obj.stageLabel === 'string' ? obj.stageLabel : undefined,
+    detail: typeof obj.detail === 'string' ? obj.detail : undefined,
+    message: typeof obj.message === 'string' ? obj.message : undefined,
+    workerPid: typeof obj.workerPid === 'number' || obj.workerPid === null ? obj.workerPid : undefined,
+    superseded: obj.superseded === true,
+    recentEvents,
+  };
+}
+
+/** Project a live `tofu-manager` restart stage onto the pre-boot progress band
+ *  (`[12%, 72%]`) so real backend build/preflight/cutover transitions visibly
+ *  advance instead of parking on a generic shutdown placeholder. */
+export function restartManagerStageProgress(
+  progress: RestartManagerProgress | null | undefined,
+): { pct: number; key: string; label: string; detail: string } | null {
+  if (!progress || !progress.stage) return null;
+  const total = progress.stageTotal && progress.stageTotal >= 1
+    ? progress.stageTotal
+    : MANAGER_STAGE_ORDER.length;
+  const knownOrderIndex = MANAGER_STAGE_ORDER.indexOf(progress.stage);
+  const index = progress.stageIndex && progress.stageIndex >= 1
+    ? Math.min(total, progress.stageIndex)
+    : (knownOrderIndex >= 0 ? knownOrderIndex + 1 : 1);
+  const span = MANAGER_STAGE_CEILING - MANAGER_STAGE_FLOOR;
+  const pct = progress.outcome === 'spawned'
+    ? MANAGER_STAGE_CEILING
+    : MANAGER_STAGE_FLOOR + span * ((index - 1) / Math.max(1, total));
+  return {
+    pct: Math.min(MANAGER_STAGE_CEILING, Math.max(MANAGER_STAGE_FLOOR, pct)),
+    key: progress.stage,
+    label: progress.stageLabel || '',
+    detail: progress.detail || progress.message || '',
+  };
 }

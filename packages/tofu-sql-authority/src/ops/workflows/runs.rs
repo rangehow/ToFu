@@ -1,8 +1,13 @@
-//! Orchestration run headers and events (`operations_pkg/_runs.py`).
+//! Orchestration run headers and events (`operations_pkg/_runs`).
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
+use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision, HumanGateOpening};
+use tofu_contracts::orchestration_role_chain::completed_control_events;
 
 use super::goal::goal_event_append;
+use super::text_role;
 use super::{
     get_or, int_of, int_or_zero, is_run_status, is_terminal_column, is_terminal_status, json_text, now_ms, or_empty,
     protocol, run_owner, sql_str, terminal_params, TERMINAL_STATUS_SQL,
@@ -14,7 +19,7 @@ use crate::params;
 use crate::payload::{integer, required_text, text_or_empty, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-/// `lib/goal_runs/contract.py::GOAL_RUN_CREATED_BY`.
+/// `packages/tofu-orchestration/src`.
 const GOAL_RUN_CREATED_BY: &str = "chat_goal_mode";
 /// `CONTINUITY_ELECTION_CLOSED_EVENT_TYPES`.
 const CONTINUITY_ELECTION_CLOSED_EVENT_TYPES: [&str; 4] =
@@ -83,8 +88,87 @@ fn run_row(row: &Row, detail: bool) -> OpResult<Value> {
 pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
-    let Some(Value::Object(definition)) = payload.get("definition") else {
+    let completion = payload.get("completed_control_flow");
+    use tofu_contracts::automation_flow::{self, ADMISSION};
+    let owned_flow = if let Some(raw) = payload.get(ADMISSION) {
+        let Ok(admission) = serde_json::from_value::<automation_flow::Admission>(raw.clone()) else {
+            return protocol("Invalid automation flow admission");
+        };
+        let identity =
+            crate::ops::automations::control_flow::authorize(session, &admission, user_id, &tenant_id, payload)?;
+        session.lock_key("orchestration.definition", &identity.definition_id);
+        let selector = json!({"user_id":user_id,"tenant_id":tenant_id,"orchestration_id":identity.definition_id});
+        let source = super::definitions::get(session, selector.as_object().expect("definition lookup"))?;
+        if !source["definition"].is_object()
+            || automation_flow::definition_digest(&source["definition"], |bytes| format!("{:x}", Sha256::digest(bytes)))
+                != admission.definition_digest
+        {
+            return fail("database_conflict", "Automation orchestration definition changed during admission");
+        }
+        Some(identity)
+    } else if automation_flow::targets_reserved_identity(payload) {
+        return fail("database_conflict", "An automation flow requires its owning run admission");
+    } else {
+        None
+    };
+    let prepared = payload.get("native_text_role");
+    let human = if let Some(gate) = payload.get(human_gate::OPEN_FIELD) {
+        if !tenant_id.is_empty()
+            || session.backend != "sqlite"
+            || completion.is_some()
+            || prepared.is_some()
+            || payload.contains_key("definition")
+            || matches!(text_or_empty(payload, "created_by").as_str(), "chat_goal_mode" | "goal_run")
+        {
+            return protocol("Invalid owner-scoped durable human gate opening");
+        }
+        let Ok(gate) = serde_json::from_value::<HumanGateOpening>(gate.clone()) else {
+            return protocol("Invalid durable human gate opening");
+        };
+        let input = text_or_empty(payload, "input");
+        let Some(request_id) =
+            gate.request_id(&run_id, &input, |bytes| format!("{:x}", Sha256::digest(bytes))).map(ToOwned::to_owned)
+        else {
+            return protocol("Durable human request does not match its run");
+        };
+        Some((gate, request_id))
+    } else {
+        None
+    };
+    if prepared.is_some()
+        && (completion.is_some()
+            || payload.contains_key("definition")
+            || text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY)
+    {
+        return protocol("Invalid orchestration text role admission");
+    }
+    let role = prepared.map(|value| text_role::prepare(value, &tenant_id, session.backend == "sqlite")).transpose()?;
+    let definition = if let Some((gate, _)) = &human {
+        Some(&gate.definition)
+    } else if let Some(role) = &role {
+        Some(role.definition)
+    } else if let Some(completion) = completion {
+        completion.get("definition").and_then(Value::as_object)
+    } else {
+        payload.get("definition").and_then(Value::as_object)
+    };
+    let Some(definition) = definition else {
         return protocol("Invalid orchestration definition");
+    };
+    let completed = if let Some(completed) = completion {
+        let Some(final_text) = completed["final"].as_str() else {
+            return protocol("completed control flow requires a final result");
+        };
+        let input = text_or_empty(payload, "input");
+        let Some(completion) = completed_control_events(definition, &input, final_text, &completed["events"]) else {
+            return protocol("completed control flow requires its ordered events");
+        };
+        if text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY {
+            return protocol("invalid completed control flow outcome");
+        }
+        Some((final_text, completion))
+    } else {
+        None
     };
     let now = now_ms();
     session.execute(
@@ -95,19 +179,80 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ),
         &params![
-            run_id,
+            &run_id,
             user_id,
-            tenant_id,
+            &tenant_id,
             text_or_empty(payload, "orch_id"),
             text_or_empty(payload, "name"),
             json_text(&Value::Object(definition.clone()))?,
             text_or_empty(payload, "input"),
-            "pending",
+            if human.is_some() { "paused" } else { "pending" },
             text_or_empty(payload, "created_by"),
             now,
             now,
         ],
     )?;
+    if let Some((human, request_id)) = human {
+        let mut boundary = Payload::from_iter([("run_id".into(), json!(run_id)), ("user_id".into(), json!(user_id))]);
+        for (index, event) in human.events.into_iter().enumerate() {
+            boundary.insert("sequence".into(), json!(index + 1));
+            boundary.insert("event".into(), event);
+            if !append_event(session, &boundary)? {
+                return fail("database_conflict", "Durable human gate journal already exists");
+            }
+        }
+        return Ok(json!({"created":true,"paused_human_gate":true,"request_id":request_id}));
+    }
+    if let Some(role) = role {
+        let mut boundary = Payload::from_iter([("run_id".into(), json!(run_id)), ("user_id".into(), json!(user_id))]);
+        for (index, event) in role.events.iter().enumerate() {
+            boundary.insert("sequence".into(), json!(index + 1));
+            boundary.insert("event".into(), event.clone());
+            if !append_event(session, &boundary)? {
+                return fail("database_conflict", "The orchestration journal already contains the role opening");
+            }
+        }
+        return text_role::stage(session, &run_id, user_id, now, &role);
+    }
+    if let Some((final_text, completion)) = completed {
+        let mut boundary = Payload::from_iter([
+            ("run_id".into(), json!(run_id)),
+            ("user_id".into(), json!(user_id)),
+            ("tenant_id".into(), json!(tenant_id)),
+        ]);
+        for (index, event) in completion.events.iter().enumerate() {
+            boundary.insert("sequence".into(), json!(index + 1));
+            boundary.insert("event".into(), event.clone());
+            append_event(session, &boundary)?;
+        }
+        boundary.insert("status".into(), json!(completion.status));
+        boundary.insert("final".into(), json!(final_text));
+        if let Some(reason) = completion.error {
+            boundary.insert("error".into(), json!(reason));
+        }
+        if run_update(session, &boundary)?["changed"] != true {
+            return fail("database_conflict", "completed control flow run did not settle");
+        }
+        if let Some(flow) = owned_flow {
+            let result = flow.result_turn(final_text, completion.error);
+            let request = json!({
+                "user_id":user_id,"conv_id":flow.conversation_id,"title":text_or_empty(payload, "name"),
+                "created_at":now,"updated_at":now,
+            });
+            crate::ops::conversations::conversation_create(
+                session,
+                request.as_object().expect("flow conversation creation"),
+            )?;
+            let request = json!({
+                "user_id":user_id,"conversation_id":flow.conversation_id,"command_id":result.id,
+                "turn_id":result.id,"actor":"assistant","kind":"orchestration","run_id":flow.run_id,
+                "status":result.status,"projection":result.projection,"settlement":result.settlement,
+                "created_at":now,"now_ms":now,
+            });
+            crate::ops::turns::append_settled_with_change(session, request.as_object().expect("flow result turn"))?;
+        }
+        return Ok(json!({"created": true, "completed_control_flow": true}));
+    }
     Ok(json!({"created": true}))
 }
 
@@ -156,6 +301,18 @@ pub(super) fn run_list(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 pub(super) fn run_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
+    if let Some(proof) = payload.get(recovery::FIELD) {
+        if payload.contains_key("status") || !tenant_id.is_empty() || session.backend != "sqlite" {
+            return protocol("Invalid deterministic orchestration recovery scope");
+        }
+        return recover_control_run(session, &run_id, user_id, proof);
+    }
+    if let Some(proof) = payload.get(human_gate::FIELD) {
+        if payload.contains_key("status") || !tenant_id.is_empty() || session.backend != "sqlite" {
+            return protocol("Invalid durable human decision scope");
+        }
+        return settle_human_gate(session, &run_id, user_id, proof);
+    }
     let status = run_status(payload, false)?;
     let now = now_ms();
     let final_value = payload.get("final").filter(|value| !value.is_null());
@@ -169,6 +326,46 @@ pub(super) fn run_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         &params![&run_id, user_id, &tenant_id],
     )?;
     let Some(row) = row else { return Ok(json!({"changed": false})) };
+    if payload.get("native_text_role_stop") == Some(&Value::Bool(true)) {
+        if status != "running"
+            || payload.contains_key("native_text_role_entry")
+            || payload.contains_key("native_text_role_finish")
+            || payload.contains_key("final")
+            || payload.contains_key("error")
+        {
+            return protocol("Invalid orchestration role chain stop");
+        }
+        return text_role::stop_chain(session, &run_id, user_id, &tenant_id, &row.text("status"), now);
+    }
+    if let Some(body) = payload.get("native_text_role_entry") {
+        return text_role::enter(
+            session,
+            &run_id,
+            user_id,
+            &tenant_id,
+            &row.text("status"),
+            &status,
+            payload,
+            body,
+            now,
+        );
+    }
+    if let Some(body) = payload.get("native_text_role_finish") {
+        return text_role::finish(
+            session,
+            &run_id,
+            user_id,
+            &tenant_id,
+            &row.text("status"),
+            &status,
+            payload,
+            body,
+            now,
+        );
+    }
+    if text_role::has_resident_role(session, &run_id, user_id, &tenant_id, false)? {
+        return protocol("Orchestration role lifecycle requires its durable authority");
+    }
     if is_terminal_column(row.get("status")) && row.get("status").as_str() != Some(status.as_str()) {
         return Ok(json!({"changed": false}));
     }
@@ -238,6 +435,15 @@ fn retire_runs(session: &Session<'_>, payload: &Payload, owner: Option<(i64, Str
     let mut candidates: Vec<Value> = Vec::new();
     for row in &rows {
         let boundary = [row.get("id").clone(), row.get("user_id").clone(), row.get("tenant_id").clone()];
+        if text_role::has_resident_role(
+            session,
+            &row.text("id"),
+            int_of(row.get("user_id"))?,
+            &row.text("tenant_id"),
+            true,
+        )? {
+            continue;
+        }
         if row.get("status").as_str() == Some("paused") {
             let last = session.fetch_one(
                 concat!(
@@ -370,7 +576,86 @@ pub(super) fn run_retire_all(session: &Session<'_>, payload: &Payload) -> OpResu
 }
 
 /// `_orchestration_event_append`; returns whether the row was inserted.
-fn append_event(session: &Session<'_>, payload: &Payload) -> OpResult<bool> {
+fn settle_human_gate(session: &Session<'_>, id: &str, owner: i64, proof: &Value) -> OpResult<Value> {
+    let Ok(proof) = serde_json::from_value::<HumanGateDecision>(proof.clone()) else {
+        return protocol("Invalid durable human decision");
+    };
+    let mut scoped = Payload::from_iter([("run_id".into(), json!(id)), ("user_id".into(), json!(owner))]);
+    // The outer SQLite writer transaction already fences all other mutations.
+    let source = run_get(session, &scoped)?;
+    if source["status"] != "paused"
+        || source["created_at"].as_u64() != Some(proof.source_created_at)
+        || matches!(source["created_by"].as_str(), Some("chat_goal_mode" | "goal_run"))
+        || text_role::has_resident_role(session, id, owner, "", false)?
+    {
+        return fail("database_conflict", "Durable human decision source changed");
+    }
+    let page = event_page(session, &scoped)?;
+    let Some(status) = proof.terminal_status(&source["definition"], &page, now_ms() as f64 / 1000.0) else {
+        return fail("database_conflict", "Durable human decision no longer matches the pause");
+    };
+    scoped.insert("status".into(), json!(status));
+    if !proof.legacy_expiry && !proof.owner_cancel {
+        scoped.insert("final".into(), json!(proof.final_text().unwrap_or_default()));
+    }
+    let mut event_payload = Payload::from_iter([("run_id".into(), json!(id)), ("user_id".into(), json!(owner))]);
+    let cursor = proof.source_cursor;
+    for (offset, event) in proof.into_new_events().enumerate() {
+        event_payload.insert("sequence".into(), json!(cursor + offset as u64));
+        event_payload.insert("event".into(), event);
+        if !append_event(session, &event_payload)? {
+            return fail("database_conflict", "Durable human decision event already exists");
+        }
+    }
+    if run_update(session, &scoped)?["changed"] != true {
+        return fail("database_conflict", "Durable human decision did not settle the run");
+    }
+    Ok(json!({"status":status}))
+}
+
+fn recover_control_run(session: &Session<'_>, id: &str, owner: i64, proof: &Value) -> OpResult<Value> {
+    let Ok(proof) = serde_json::from_value::<ControlRecovery>(proof.clone()) else {
+        return protocol("Invalid deterministic orchestration recovery");
+    };
+    let scoped = Payload::from_iter([("run_id".into(), json!(id)), ("user_id".into(), json!(owner))]);
+    // This write command already holds SQLite's immediate transaction.
+    let source = run_get(session, &scoped)?;
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    if source["created_at"].as_u64() != Some(proof.source_created_at)
+        || !proof.matches_successor(id, &format!("recover_{}", &hash[..40]))
+        || !recovery::is_interrupted(
+            source["status"].as_str().unwrap_or_default(),
+            &source["error"],
+            source["created_by"].as_str().unwrap_or_default(),
+        )
+        || text_role::has_resident_role(session, id, owner, "", false)?
+    {
+        return fail("database_conflict", "Orchestration recovery source changed");
+    }
+    let page = event_page(session, &scoped)?;
+    if !matches!(recovery::source_history(&page, proof.source_cursor), Some(ControlSourceHistory::Ready))
+        || !proof.matches_source_journal(&page)
+    {
+        return fail("database_conflict", "Orchestration recovery source has ambiguous events");
+    }
+    let successor = Payload::from_iter([
+        ("run_id".into(), json!(proof.successor_run_id)),
+        ("user_id".into(), json!(owner)),
+        ("orch_id".into(), source["orch_id"].clone()),
+        ("name".into(), source["name"].clone()),
+        ("input".into(), source["input"].clone()),
+        ("created_by".into(), source["created_by"].clone()),
+        ("completed_control_flow".into(), proof.completion(&source["definition"])),
+    ]);
+    run_create(session, &successor)?;
+    let mut claim = scoped;
+    claim.insert("sequence".into(), json!(proof.source_cursor));
+    claim.insert("event".into(), recovery::claim_event(&proof.successor_run_id));
+    append_event(session, &claim)?;
+    Ok(json!({"successor_run_id":proof.successor_run_id}))
+}
+
+pub(super) fn append_event(session: &Session<'_>, payload: &Payload) -> OpResult<bool> {
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     let sequence = integer(payload, "sequence", None, Some(0), None)?;
@@ -438,11 +723,27 @@ fn append_event(session: &Session<'_>, payload: &Payload) -> OpResult<bool> {
 }
 
 pub(crate) fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    guard_role_replay(session, payload)?;
     let inserted = append_event(session, payload)?;
     Ok(json!({"inserted": inserted, "accepted": true}))
 }
 
+fn guard_role_replay(session: &Session<'_>, payload: &Payload) -> OpResult<()> {
+    let run_id = required_text(payload, "run_id", 200)?;
+    let (user_id, tenant) = run_owner(payload)?;
+    if text_role::has_resident_role(session, &run_id, user_id, &tenant, false)? {
+        return protocol("Orchestration role replay requires its durable authority");
+    }
+    Ok(())
+}
+
 pub(super) fn event_project(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(body) = payload.get("native_text_role_progress") {
+        let run_id = required_text(payload, "run_id", 200)?;
+        let (owner, tenant) = run_owner(payload)?;
+        return text_role::progress(session, &run_id, owner, &tenant, body);
+    }
+    guard_role_replay(session, payload)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     let status = run_status(payload, true)?;
     if is_terminal_status(&status) {
@@ -554,10 +855,16 @@ pub(super) fn run_delete(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     // Serialize event deletion with transaction-scoped recovery observations.
-    session.fetch_one_for_update(
-        "SELECT id FROM orchestration_runs WHERE id = ? AND user_id = ? AND tenant_id = ?",
+    let row = session.fetch_one_for_update(
+        "SELECT status FROM orchestration_runs WHERE id = ? AND user_id = ? AND tenant_id = ?",
         &params![&run_id, user_id, &tenant_id],
     )?;
+    if tenant_id.is_empty()
+        && row.as_ref().is_some_and(|row| !is_terminal_column(row.get("status")))
+        && text_role::read_cursor(session, &run_id, user_id)?.is_some()
+    {
+        return fail("database_conflict", "Active orchestration role chain requires settlement before deletion");
+    }
     session.execute(
         concat!("DELETE FROM orchestration_run_events ", "WHERE run_id = ? AND user_id = ? AND tenant_id = ?"),
         &params![&run_id, user_id, &tenant_id],

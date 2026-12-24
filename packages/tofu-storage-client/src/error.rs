@@ -1,4 +1,4 @@
-//! The stable storage failure taxonomy (`lib/agent_core/storage_errors.py`).
+//! The stable storage failure taxonomy (`packages/tofu-core-rs/src`).
 
 use std::fmt;
 
@@ -79,7 +79,33 @@ impl StorageError {
         if self.request_not_dispatched {
             payload["request_not_dispatched"] = serde_json::Value::Bool(true);
         }
+        if !self.wire_code.is_empty() {
+            payload["wire_code"] = serde_json::Value::String(self.wire_code.clone());
+        }
         payload
+    }
+
+    /// One-line rendering carrying every diagnostic field for logs and tool
+    /// results forwarded upstream: the folded stable `code`, the authority's
+    /// original `wire_code` when the taxonomy folded it, the operation that
+    /// was refused, and the retry/dispatch facts a debugger needs to tell a
+    /// deterministic refusal from a transient one. The message is collapsed
+    /// to one line; it is data, never parsed back.
+    pub fn diagnostic(&self) -> String {
+        let message: Vec<&str> = self.message.split_whitespace().collect();
+        format!(
+            "code={} wire_code={} operation_id={} retryable={} \
+             request_not_dispatched={} retry_after_ms={} message={}",
+            self.code,
+            self.wire_code,
+            self.operation_id,
+            self.retryable,
+            self.request_not_dispatched,
+            self.retry_after_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_default(),
+            message.join(" "),
+        )
     }
 }
 
@@ -93,7 +119,7 @@ impl std::error::Error for StorageError {}
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
-/// Availability-class retries escalate from this base (`v2_client.py`
+/// Availability-class retries escalate from this base (`v2_client`
 /// `_AVAILABILITY_BACKOFF_BASE_S`); load shedding uses it as its first hint.
 pub(crate) const AVAILABILITY_BACKOFF_BASE_MS: u64 = 500;
 
@@ -129,6 +155,9 @@ pub(crate) fn from_wire(
         }
     };
     let mut error = StorageError::new(code, message).with_operation(operation);
+    if wire_code != code {
+        error.wire_code = wire_code.to_owned();
+    }
     if retryable && !legacy_resource_bound {
         error.retryable = true;
         error.retry_after_ms = Some(if wire_code == "database_resource_exhausted" {
@@ -155,8 +184,18 @@ mod tests {
     fn wire_mapping_splits_resource_exhaustion_by_retry_policy() {
         let shed = from_wire(Some("database_resource_exhausted"), Some("x"), true, "op");
         assert_eq!(
-            (shed.code.as_str(), shed.retry_after_ms),
-            ("database_unavailable", Some(500))
+            (
+                shed.code.as_str(),
+                shed.wire_code.as_str(),
+                shed.message.as_str(),
+                shed.retry_after_ms,
+            ),
+            (
+                "database_unavailable",
+                "database_resource_exhausted",
+                "x",
+                Some(500)
+            )
         );
         let bound = from_wire(Some("database_resource_exhausted"), Some("x"), false, "op");
         assert_eq!(
@@ -175,6 +214,42 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_and_payload_keep_the_folded_wire_code() {
+        let error = from_wire(
+            Some("database_protocol_error"),
+            Some("turn.create_pair conversation_id is required"),
+            false,
+            "turn.create_pair",
+        );
+        let diagnostic = error.diagnostic();
+        assert!(
+            diagnostic.contains("code=database_protocol_error")
+                && diagnostic.contains("wire_code=")
+                && diagnostic.contains("operation_id=turn.create_pair")
+                && diagnostic.contains("retryable=false")
+                && diagnostic.contains("message=turn.create_pair conversation_id is required"),
+            "{diagnostic}"
+        );
+        let payload = error.to_payload();
+        assert_eq!(payload["code"], "database_protocol_error");
+        assert_eq!(payload["operation_id"], "turn.create_pair");
+        assert!(payload.get("wire_code").is_none());
+
+        let folded = StorageError::new("invalid_request", "bad\npayload");
+        let diagnostic = folded.diagnostic();
+        assert!(
+            diagnostic.contains("code=database_internal"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("wire_code=invalid_request"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("message=bad payload"), "{diagnostic}");
+        assert_eq!(folded.to_payload()["wire_code"], "invalid_request");
+    }
+
+    #[test]
     fn legacy_retryable_resource_bound_is_not_retried() {
         let legacy = from_wire(
             Some("database_unavailable"),
@@ -185,5 +260,37 @@ mod tests {
         assert_eq!(legacy.code, "database_resource_exhausted");
         assert!(!legacy.retryable);
         assert_eq!(legacy.retry_after_ms, None);
+    }
+
+    #[test]
+    fn retryable_refusal_keeps_literal_and_wire_code_in_diagnostics_and_payload() {
+        let error = from_wire(
+            Some("database_resource_exhausted"),
+            Some("compaction archive collection is full"),
+            true,
+            "compaction_archive.create",
+        );
+        assert_eq!(
+            (
+                error.code.as_str(),
+                error.wire_code.as_str(),
+                error.message.as_str(),
+                error.retryable,
+                error.retry_after_ms,
+            ),
+            (
+                "database_unavailable",
+                "database_resource_exhausted",
+                "compaction archive collection is full",
+                true,
+                Some(500),
+            )
+        );
+        let payload = error.to_payload();
+        assert_eq!(payload["wire_code"], "database_resource_exhausted");
+        assert_eq!(payload["message"], "compaction archive collection is full");
+        assert!(error
+            .diagnostic()
+            .contains("wire_code=database_resource_exhausted"));
     }
 }

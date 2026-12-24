@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::common::{nonneg_finite, py_is_truthy, strict_int};
+use crate::common::{char_len, char_prefix, nonneg_finite, py_is_truthy, strict_int};
 use crate::layer2_helpers::summary_request_key_from_identity;
 
 const ESTIMATED_SOURCES: &[&str] = &["default_estimate", "qwen_default_estimate"];
@@ -276,7 +276,8 @@ pub fn routing_fits_bucket(members: &[Value], input_tokens: i64, output_tokens: 
             .filter(|&v| v > 0);
         match (window, slot_window, output_limit) {
             (Some(w), Some(sw), Some(ol))
-                if output_tokens <= ol && input_tokens + output_tokens <= w.min(sw) => {}
+                if output_tokens <= ol
+                    && (input_tokens as i128) + (output_tokens as i128) <= w.min(sw) as i128 => {}
             _ => return false,
         }
     }
@@ -309,7 +310,6 @@ pub fn routing_parent_identities(members: &[Value]) -> Vec<Value> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn summary_build_request_key(
     messages: &[Value],
     owner_user_id: Option<&Value>,
@@ -432,7 +432,7 @@ pub fn source_plan_budget_step(
     summary_max_tokens: i64,
     has_folded_observations: bool,
 ) -> Value {
-    let reserved_tokens = retained_tokens + summary_output_budget;
+    let reserved_tokens = retained_tokens.saturating_add(summary_output_budget);
     if reserved_tokens <= dispatch_target {
         return json!({
             "action": "fit",
@@ -441,12 +441,12 @@ pub fn source_plan_budget_step(
         });
     }
     if budget_tokens <= 1 {
-        let available = dispatch_target - retained_tokens;
+        let available = dispatch_target.saturating_sub(retained_tokens);
         if available >= summary_max_tokens {
             let next_sob = summary_output_budget.min(available);
             return json!({
                 "action": "fit",
-                "reservedTokens": retained_tokens + next_sob,
+                "reservedTokens": retained_tokens.saturating_add(next_sob),
                 "summaryOutputBudget": next_sob,
             });
         }
@@ -648,13 +648,61 @@ pub fn methods_summarize_turn_blob(messages: &[Value], indices: &[usize]) -> Val
 }
 
 pub fn faithful_openclaw_plan(ctx_window: i64, reserve: i64, total: i64) -> Value {
-    let threshold = (ctx_window - reserve).max(0);
-    json!({
+    faithful_openclaw_plan_full(ctx_window, reserve, total, None, 20_000, "", 0, false)
+}
+
+pub fn faithful_openclaw_plan_full(
+    ctx_window: i64,
+    reserve: i64,
+    total: i64,
+    messages: Option<&[Value]>,
+    keep_recent: usize,
+    conv_id: &str,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+) -> Value {
+    let threshold = ctx_window.saturating_sub(reserve).max(0);
+    let trigger = total > threshold;
+    let lid = if conv_id.is_empty() {
+        "?"
+    } else {
+        char_prefix(conv_id, 12)
+    };
+    let mut out = json!({
         "threshold": threshold,
-        "trigger": total > threshold,
+        "trigger": trigger,
         "prompt": "Summarize the earlier portion of this AI coding agent session into a compact entry so the agent can continue. IDENTIFIER PRESERVATION IS STRICT: reproduce every file path, opaque ID, symbol name, and error string EXACTLY — never paraphrase or invent identifiers. Cover the goal, what was done, key decisions, and what remains. Output only the summary.",
         "header": "[Compaction entry — earlier turns summarized (identifiers preserved)]",
-    })
+        "skipLog": format!("[OpenClaw] conv={lid} under threshold ({total}≤{threshold}) — skip"),
+    });
+    if trigger {
+        if let Some(msgs) = messages {
+            let sel = crate::methods::select_middle_turns(
+                msgs,
+                keep_recent,
+                1,
+                1,
+                cache_prefix_count,
+                ignore_cache_prefix,
+            );
+            let turns = sel
+                .get("turns")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let text = sel
+                .get("renderedText")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let usable = !turns.is_empty() && char_len(text) >= 400;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("turns".into(), Value::Array(turns));
+                obj.insert("renderedText".into(), Value::String(text.to_owned()));
+                obj.insert("usable".into(), Value::Bool(usable));
+            }
+        }
+    }
+    out
 }
 
 pub fn summary_codex_resolve_full(
@@ -713,7 +761,6 @@ pub fn summary_codex_resolve_full(
     summary_codex_resolve(pinned, &all_candidates, &codex_providers)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn routing_join_buckets(
     profiles: &[Value],
     groups: &[Value],
@@ -810,12 +857,15 @@ pub fn routing_join_buckets(
                 || (req_scoped && pin.is_empty())
                 || !caps.contains("text")
                 || has_non_chat
-                || matches.map(Vec::len) != Some(1)
             {
                 valid = false;
                 break;
             }
-            let pidx = matches.unwrap()[0];
+            let Some([pidx]) = matches.map(Vec::as_slice) else {
+                valid = false;
+                break;
+            };
+            let pidx = *pidx;
             let access = profiles[pidx]
                 .as_object()
                 .and_then(|o| o.get("provenance"))
@@ -844,13 +894,14 @@ pub fn routing_join_buckets(
         }
         let pairs: Vec<Value> = joined.into_iter().map(|(s, p)| json!([s, p])).collect();
         if scopes.len() == 1 {
-            let (ap, acc, bil) = scopes.into_iter().next().unwrap();
-            out.push(json!({
-                "key": [key0, key1],
-                "pairs": pairs,
-                "scope": [ap, acc, bil],
-                "nativeOnly": false,
-            }));
+            if let Some((ap, acc, bil)) = scopes.into_iter().next() {
+                out.push(json!({
+                    "key": [key0, key1],
+                    "pairs": pairs,
+                    "scope": [ap, acc, bil],
+                    "nativeOnly": false,
+                }));
+            }
         } else if allow_mixed_scope {
             out.push(json!({
                 "key": [key0, key1],

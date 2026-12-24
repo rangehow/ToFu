@@ -1,39 +1,43 @@
-//! Native Rust handlers for API v4 artifact metadata & lifecycle routes
-//! (mirrors `routes/api_v1/artifacts.py` + `lib/artifacts/core.py`):
+//! Native Rust handlers for API v4 artifact metadata, preview & lifecycle routes
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-core-utils/src/artifacts/{core,presentation_preview}.py`):
 //! - `GET` / `HEAD` `/api/v4/artifacts` (supports `?conv=` and `?limit=`)
 //! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}`
 //! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}/versions`
+//! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}/pages`
+//! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}/pages/{index}`
+//! - `GET` / `HEAD` / `POST` `/api/v4/artifacts/{artifact_id}/review`
 //! - `POST` `/api/v4/artifacts/{artifact_id}/pin`
+//! - `POST` `/api/v4/artifacts/scan`
 //! - `DELETE` `/api/v4/artifacts/{artifact_id}`
 //!
-//! Dynamic fallthrough to Python:
-//! - Any artifact with `source == "response_file"` falls through cleanly to
-//!   Python so `lib.artifacts.response_files.public_file_info` performs full
-//!   JSON Schema validation and provenance enforcement.
-//!
-//! Intentionally kept proxied to Python:
-//! - `/api/v4/artifacts/{id}/review`, `/pages`, `/pages/{n}`, `/scan`
-//!   (Playwright/pptx rendering, workspace scanning, review evidence).
+//! Presentation pages share the owned response-file lookup and use the
+//! server's native slide importer and isolated Chromium renderer.
 
 use crate::auth::AuthContext;
+use crate::routes::multipart::{extract_zip_entry, parse_zip_directory};
+use crate::routes::review_fact_bindings::{
+    capture_review_facts, review_dependencies_current, ReviewFactScope, ReviewFacts,
+};
+use crate::routes::rsa2::base64_decode_strict;
 use crate::routes::turn_review::{
-    command_has_fact_bindings, decisions_have_fact_bindings, is_hex64, is_valid_criterion_id,
-    principal_subject_id, project_criteria, put_review_record, read_review_record,
-    review_error_response, review_record_key, review_status, validate_and_generate_requirements,
-    ReviewError, MAX_REVIEW_REQUEST_BYTES,
+    is_hex64, is_valid_criterion_id, principal_subject_id, project_criteria, put_review_record,
+    read_review_record, review_error_response, review_record_key, review_status,
+    validate_and_generate_requirements, ReviewError, MAX_REVIEW_REQUEST_BYTES,
 };
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_json_response, v4_not_found, v4_payload_too_large, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
+    require_owner_id, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_payload_too_large,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
-const ARTIFACT_REVIEW_NAMESPACE: &str = "artifact_review_v1";
+use tofu_contracts::acceptance_records::ARTIFACT as ARTIFACT_REVIEW_NAMESPACE;
+pub type PresentationPageHtml =
+    dyn Fn(&[u8], usize) -> std::io::Result<(String, u32, u32)> + Send + Sync;
 const ARTIFACT_REVIEW_COMMAND_FIELDS: &[&str] = &[
     "action",
     "requirementsRevision",
@@ -73,6 +77,8 @@ enum ArtifactRoute {
     Scan,
     GetOrDelete(String),
     Versions(String),
+    Pages(String),
+    Page(String, i64),
     Pin(String),
     Review(String),
 }
@@ -97,10 +103,66 @@ fn match_route(path: &str) -> Option<ArtifactRoute> {
             Some(ArtifactRoute::GetOrDelete(percent_decode_segment(raw_id)?))
         }
         [raw_id, "versions"] => Some(ArtifactRoute::Versions(percent_decode_segment(raw_id)?)),
+        [raw_id, "pages"] => Some(ArtifactRoute::Pages(percent_decode_segment(raw_id)?)),
+        [raw_id, "pages", raw_idx] => {
+            if raw_idx.is_empty() || !raw_idx.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let idx: i64 = raw_idx.parse().ok()?;
+            Some(ArtifactRoute::Page(percent_decode_segment(raw_id)?, idx))
+        }
         [raw_id, "pin"] => Some(ArtifactRoute::Pin(percent_decode_segment(raw_id)?)),
         [raw_id, "review"] => Some(ArtifactRoute::Review(percent_decode_segment(raw_id)?)),
         _ => None,
     }
+}
+
+async fn render_presentation_page(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    path: &str,
+    request_id: &str,
+    bytes: Vec<u8>,
+    index: i64,
+    page_count: usize,
+) -> Response<BoxBody> {
+    let Some(page_html) = routes.presentation_page_html.clone() else {
+        return v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "preview_render_unavailable",
+            "Rendering a presentation page needs the native preview renderer",
+            path,
+            request_id,
+        );
+    };
+    let root = routes.project_root();
+    let (capture, _cancel) = tofu_browser::pdf_print::pdf_print();
+    let rendered = crate::spawn_blocking(move || {
+        let executable =
+            tofu_browser::pdf_print::managed_chromium(&root).ok_or(std::io::ErrorKind::NotFound)?;
+        let (html, width, height) = page_html(&bytes, index as usize)?;
+        let output = capture.capture_slide(&executable, html, width, height)?;
+        Ok::<_, std::io::Error>(json!({
+            "index": index, "page_count": page_count, "width": width,
+            "height": height, "png_b64": output.png_base64, "links": output.links,
+        }))
+    })
+    .await;
+    if let Ok(Ok(payload)) = rendered {
+        if let Ok(page) = tofu_core_utils::artifacts::preview_page_payload(&payload) {
+            return v4_conditional_read_response(method, headers, &page, request_id);
+        }
+    }
+    v4_problem_with_code(
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "preview_render_failed",
+        "preview_render_failed",
+        path,
+        request_id,
+    )
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -113,8 +175,23 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -190,6 +267,38 @@ pub(crate) async fn handle(
             handle_versions(
                 routes,
                 &artifact_id,
+                method,
+                path,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        ArtifactRoute::Pages(artifact_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_presentation_pages(
+                routes,
+                &artifact_id,
+                None,
+                method,
+                path,
+                headers,
+                principal,
+                request_id,
+            )
+            .await
+        }
+        ArtifactRoute::Page(artifact_id, index) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_presentation_pages(
+                routes,
+                &artifact_id,
+                Some(index),
                 method,
                 path,
                 headers,
@@ -292,7 +401,7 @@ async fn conversation_owned(
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    payload.insert("include_messages".to_owned(), Value::Bool(false));
+    payload.insert("derive_messages".to_owned(), Value::Bool(false));
     let owned = match routes.query("conversation.get", payload).await? {
         Value::Null => false,
         Value::Object(_) => true,
@@ -325,6 +434,7 @@ async fn handle_list(
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
         let mut payload = Map::new();
+        payload.insert("user_id".to_owned(), Value::from(owner_id));
         payload.insert("conv_id".to_owned(), Value::String(conv.clone()));
         payload.insert("include_deleted".to_owned(), Value::Bool(false));
         let rows = match routes.query("artifact.list", payload).await {
@@ -340,7 +450,9 @@ async fn handle_list(
             if obj.get("source").and_then(Value::as_str) == Some("response_asset") {
                 continue;
             }
-            let projected = project_public_meta(obj)?;
+            let Some(projected) = project_public_meta(obj) else {
+                continue;
+            };
             artifacts.push(projected);
         }
         let count = artifacts.len();
@@ -357,6 +469,7 @@ async fn handle_list(
         .unwrap_or(50)
         .clamp(1, 200);
     let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("limit".to_owned(), Value::from(limit));
     let rows = match routes.query("artifact.library", payload).await {
         Ok(Value::Array(items)) => items,
@@ -375,9 +488,13 @@ async fn handle_list(
         match conversation_owned(routes, owner_id, conv_id, &mut cache).await {
             Ok(true) => {}
             Ok(false) => continue,
-            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            // A library row whose conversation cannot be read is not evidence
+            // of a broken library; skip that row instead of failing the page.
+            Err(_) => continue,
         }
-        let projected = project_public_meta(obj)?;
+        let Some(projected) = project_public_meta(obj) else {
+            continue;
+        };
         artifacts.push(projected);
     }
     let count = artifacts.len();
@@ -389,7 +506,6 @@ async fn handle_list(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_get(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -403,6 +519,7 @@ async fn handle_get(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert(
         "artifact_id".to_owned(),
         Value::String(artifact_id.to_owned()),
@@ -420,13 +537,19 @@ async fn handle_get(
         Ok(false) => return Some(v4_not_found(method, "not_found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     }
-    let projected = project_public_meta(&row)?;
+    let Some(projected) = project_public_meta(&row) else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed artifact metadata",
+            path,
+            request_id,
+        ));
+    };
     Some(v4_conditional_read_response(
         method, headers, &projected, request_id,
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_versions(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -461,7 +584,14 @@ async fn handle_versions(
             Ok(false) => continue,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
-        let projected = project_public_meta(obj)?;
+        let Some(projected) = project_public_meta(obj) else {
+            return Some(v4_internal_error(
+                method,
+                "Malformed artifact version metadata",
+                path,
+                request_id,
+            ));
+        };
         versions.push(projected);
     }
     if versions.is_empty() {
@@ -476,7 +606,180 @@ async fn handle_versions(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+const EMU_PER_PT: f64 = 12_700.0;
+
+fn valid_response_file_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub(crate) fn parse_pptx_geometry_bytes(data: &[u8]) -> Result<(usize, f64, f64), String> {
+    use tofu_knowledge_studio::knowledge::xml_lite::{parse_xml_bytes, XmlNode};
+
+    let entries = parse_zip_directory(data, 4096, 64 * 1024 * 1024)?;
+    let pres_entry = entries
+        .iter()
+        .find(|e| e.filename == "ppt/presentation.xml")
+        .ok_or_else(|| "missing ppt/presentation.xml".to_owned())?;
+    let xml_bytes = extract_zip_entry(data, pres_entry, 8 * 1024 * 1024)?;
+    let presentation = parse_xml_bytes(&xml_bytes)?;
+    if presentation.local_name != "presentation" {
+        return Err("invalid presentation.xml root".into());
+    }
+    let mut children = presentation.children.iter().filter_map(|node| match node {
+        XmlNode::Element(element) => Some(element),
+        XmlNode::Text(_) => None,
+    });
+    let page_count = children
+        .clone()
+        .find(|child| child.local_name == "sldIdLst")
+        .map_or(0, |list| {
+            list.children.iter().filter(|node| {
+                matches!(node, XmlNode::Element(element) if element.local_name == "sldId")
+            }).count()
+        });
+    let size = children.find(|child| child.local_name == "sldSz");
+    let coordinate = |name, default| {
+        size.and_then(|element| element.attr(name).trim().parse::<i64>().ok())
+            .unwrap_or(default)
+    };
+    let cx = coordinate("cx", 9_144_000);
+    let cy = coordinate("cy", 6_858_000);
+    let width = ((cx as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
+    let height = ((cy as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
+    Ok((page_count, width, height))
+}
+
+async fn handle_presentation_pages(
+    routes: &NativeRoutes,
+    artifact_id: &str,
+    page_index: Option<i64>,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !valid_response_file_id(artifact_id) {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "artifact_id".to_owned(),
+        Value::String(artifact_id.to_owned()),
+    );
+    payload.insert("include_content".to_owned(), Value::Bool(true));
+    let row = match routes.query("artifact.get", payload).await {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => return Some(v4_not_found(method, "not_found", path, request_id)),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let conv_id = row.get("conv_id").and_then(Value::as_str).unwrap_or("");
+    let mut cache = HashMap::new();
+    match conversation_owned(routes, owner_id, conv_id, &mut cache).await {
+        Ok(true) => {}
+        Ok(false) => return Some(v4_not_found(method, "not_found", path, request_id)),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+    let normalized = decode_row_meta(&row);
+    if !is_response_file(&normalized) {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+    let Some(rf) = normalized
+        .get("meta")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("responseFile"))
+        .and_then(Value::as_object)
+    else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    if rf.get("ownerUserId").and_then(Value::as_i64) != Some(owner_id) {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+    let mime = rf.get("mime").and_then(Value::as_str).unwrap_or("");
+    if mime != PPTX_MIME {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "preview_unsupported",
+            "preview_unsupported",
+            path,
+            request_id,
+        ));
+    }
+    let content_raw = normalized
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Ok(Value::Object(env)) = serde_json::from_str::<Value>(content_raw) else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    let Some(b64) = env.get("data").and_then(Value::as_str) else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    let Ok(bytes) = base64_decode_strict(b64) else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
+    let expected_sha = rf.get("sha256").and_then(Value::as_str).unwrap_or("");
+    let actual_sha = sha256_hex(&bytes);
+    if !expected_sha.is_empty() && actual_sha != expected_sha {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    }
+    let (page_count, width, height) = match parse_pptx_geometry_bytes(&bytes) {
+        Ok(g) => g,
+        Err(_) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "preview_render_failed",
+                "preview_render_failed",
+                path,
+                request_id,
+            ));
+        }
+    };
+    if let Some(idx) = page_index {
+        if idx < 0 || (idx as usize) >= page_count {
+            return Some(v4_not_found(method, "not_found", path, request_id));
+        }
+        return Some(
+            render_presentation_page(
+                routes, method, headers, path, request_id, bytes, idx, page_count,
+            )
+            .await,
+        );
+    }
+    if page_count < 1 {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "preview_unsupported",
+            "preview_unsupported",
+            path,
+            request_id,
+        ));
+    }
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "version": 1,
+            "artifactId": artifact_id,
+            "sha256": actual_sha,
+            "pageCount": page_count,
+            "width": width,
+            "height": height,
+        }),
+        request_id,
+    ))
+}
+
 async fn handle_pin(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -524,7 +827,14 @@ async fn handle_pin(
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
     if is_response_file(&row) {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "response_file_not_pinnable",
+            "Response-file artifacts cannot be pinned",
+            path,
+            request_id,
+        ));
     }
     let conv_id = row.get("conv_id").and_then(Value::as_str).unwrap_or("");
     let mut cache = HashMap::new();
@@ -567,7 +877,9 @@ async fn handle_pin(
         Ok(_) => return Some(v4_not_found(method, "not_found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let projected = project_public_meta(&fresh)?;
+    let Some(projected) = project_public_meta(&fresh) else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -722,17 +1034,14 @@ async fn load_owned_artifact_lineage(
     Ok((meta, root_id))
 }
 
-fn build_artifact_review_view(
+async fn build_artifact_review_view(
+    routes: &NativeRoutes,
+    scope: ReviewFactScope<'_>,
     meta: &Map<String, Value>,
     root_id: &str,
-    requirements: &Map<String, Value>,
-    req_rev: i64,
-    decisions: &Map<String, Value>,
-    dec_rev: i64,
+    (requirements, req_rev): (&Map<String, Value>, i64),
+    (decisions, dec_rev): (&Map<String, Value>, i64),
 ) -> Result<Value, ReviewError> {
-    if decisions_have_fact_bindings(decisions) {
-        return Err(ReviewError::Fallthrough);
-    }
     let artifact_id = meta.get("id").and_then(Value::as_str).unwrap_or("");
     let artifact_digest = meta
         .get("content_sha256")
@@ -746,6 +1055,7 @@ fn build_artifact_review_view(
         .unwrap_or_default();
     let items_map = decisions.get("items").and_then(Value::as_object);
 
+    let review_facts = ReviewFacts::load_for_decisions(routes, scope, &criteria, decisions).await?;
     let mut projected = Vec::with_capacity(criteria.len());
     for item in criteria {
         let Some(item_obj) = item.as_object() else {
@@ -754,10 +1064,12 @@ fn build_artifact_review_view(
         let cid = item_obj.get("id").and_then(Value::as_str).unwrap_or("");
         let cdigest = item_obj.get("digest").and_then(Value::as_str).unwrap_or("");
         let evidence = items_map.and_then(|m| m.get(cid)).cloned();
+        let dependencies = review_facts.project_for_decision(evidence.as_ref())?;
         let state = if let Some(Value::Object(ref ev)) = evidence {
             let valid = ev.get("criterionDigest").and_then(Value::as_str) == Some(cdigest)
                 && ev.get("artifactDigest").and_then(Value::as_str) == Some(artifact_digest)
-                && ev.get("artifactId").and_then(Value::as_str) == Some(artifact_id);
+                && ev.get("artifactId").and_then(Value::as_str) == Some(artifact_id)
+                && review_dependencies_current(&dependencies);
             if valid {
                 ev.get("verdict").and_then(Value::as_str).unwrap_or("stale")
             } else {
@@ -773,7 +1085,7 @@ fn build_artifact_review_view(
             "digest": cdigest,
             "state": state,
             "evidence": evidence.unwrap_or(Value::Null),
-            "factDependencies": [],
+            "factDependencies": dependencies,
         }));
     }
     let status = review_status(&projected, true);
@@ -791,7 +1103,6 @@ fn build_artifact_review_view(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_read_review(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -821,6 +1132,14 @@ async fn handle_read_review(
     let (meta, root_id) = match load_owned_artifact_lineage(routes, artifact_id, owner_id).await {
         Ok(res) => res,
         Err(err) => return review_error_response(method, err, path, request_id),
+    };
+    let scope = ReviewFactScope {
+        owner: owner_id,
+        tenant: tenant_opt,
+        conversation: meta
+            .get("conv_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
     };
     let req_key = review_record_key(
         owner_id,
@@ -858,7 +1177,16 @@ async fn handle_read_review(
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
-    match build_artifact_review_view(&meta, &root_id, &requirements, req_rev, &decisions, dec_rev) {
+    match build_artifact_review_view(
+        routes,
+        scope,
+        &meta,
+        &root_id,
+        (&requirements, req_rev),
+        (&decisions, dec_rev),
+    )
+    .await
+    {
         Ok(view) => Some(v4_conditional_read_response(
             method, headers, &view, request_id,
         )),
@@ -866,7 +1194,6 @@ async fn handle_read_review(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_review(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -909,9 +1236,6 @@ async fn handle_update_review(
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    if command_has_fact_bindings(&parsed) {
-        return None;
-    }
     let Some(action) = parsed
         .get("action")
         .and_then(Value::as_str)
@@ -946,6 +1270,14 @@ async fn handle_update_review(
     let (meta, root_id) = match load_owned_artifact_lineage(routes, artifact_id, owner_id).await {
         Ok(res) => res,
         Err(err) => return review_error_response(method, err, path, request_id),
+    };
+    let scope = ReviewFactScope {
+        owner: owner_id,
+        tenant: tenant_opt,
+        conversation: meta
+            .get("conv_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
     };
     let req_key = review_record_key(
         owner_id,
@@ -984,13 +1316,15 @@ async fn handle_update_review(
         Err(err) => return review_error_response(method, err, path, request_id),
     };
     let current = match build_artifact_review_view(
+        routes,
+        scope,
         &meta,
         &root_id,
-        &requirements,
-        req_rev,
-        &decisions,
-        dec_rev,
-    ) {
+        (&requirements, req_rev),
+        (&decisions, dec_rev),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
@@ -1133,6 +1467,17 @@ async fn handle_update_review(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let fact_bindings = match capture_review_facts(
+            routes,
+            scope,
+            parsed.get("factBindings"),
+            next_items.get(criterion_id),
+        )
+        .await
+        {
+            Ok(bindings) => bindings,
+            Err(error) => return review_error_response(method, error, path, request_id),
+        };
         next_items.insert(
             criterion_id.to_owned(),
             json!({
@@ -1142,7 +1487,7 @@ async fn handle_update_review(
                 "artifactDigest": current_digest,
                 "verdict": verdict,
                 "note": note,
-                "factBindings": [],
+                "factBindings": fact_bindings,
                 "reviewedAt": now_millis(),
                 "reviewer": principal_subject_id(ctx, owner_id),
                 "basis": "owner_attestation",
@@ -1191,7 +1536,16 @@ async fn handle_update_review(
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
-    match build_artifact_review_view(&meta, &root_id, &requirements, req_rev, &decisions, dec_rev) {
+    match build_artifact_review_view(
+        routes,
+        scope,
+        &meta,
+        &root_id,
+        (&requirements, req_rev),
+        (&decisions, dec_rev),
+    )
+    .await
+    {
         Ok(view) => Some(v4_json_response(method, StatusCode::OK, &view, request_id)),
         Err(err) => review_error_response(method, err, path, request_id),
     }
@@ -1466,7 +1820,6 @@ fn new_uuid_v4() -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_scan(
     routes: &NativeRoutes,
     method: &Method,
@@ -1497,15 +1850,12 @@ async fn handle_scan(
         ));
     }
 
-    let mut conv_payload = Map::new();
-    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(true));
-    let conv_row = match routes.query("conversation.get", conv_payload).await {
-        Ok(Value::Object(obj)) => obj,
-        Ok(_) => return Some(v4_not_found(method, "conv_not_found", path, request_id)),
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    };
+    let conv_row =
+        match super::conversations::get_document(routes, conv_id, owner_id, 0, None).await {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return Some(v4_not_found(method, "conv_not_found", path, request_id)),
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
     let messages = conv_row
         .get("messages")
         .and_then(Value::as_array)
@@ -1538,6 +1888,7 @@ async fn handle_scan(
         for cand in cands {
             let artifact_id = new_uuid_v4();
             let mut cmd_payload = Map::new();
+            cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
             cmd_payload.insert("artifact_id".to_owned(), Value::String(artifact_id.clone()));
             cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
             cmd_payload.insert("task_id".to_owned(), Value::String(String::new()));

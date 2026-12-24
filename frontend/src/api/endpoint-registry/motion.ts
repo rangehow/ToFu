@@ -27,6 +27,44 @@ export function createMotionEndpoints(ports: EndpointPorts) {
                (part ? '?part=' + encodeURIComponent(part) : '')),
     sceneFileUrl: (taskId: string, sceneId: string)   =>
       _resolve(`/api/v4/motion/videos/${encodeURIComponent(taskId)}/scenes/${encodeURIComponent(sceneId)}/file`),
+    // Interactive Cinema Director endpoints (owner-scoped & workspace-confined).
+    cinemaFileUrl: (convId: string, filePath: string) =>
+      _resolve(`/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(convId)}&path=${encodeURIComponent(filePath)}`),
+    cinemaWorkspace: (convId: string, projectDir?: string) =>
+      request('/api/v4/motion/cinema/workspace', {
+        method: 'GET',
+        query: projectDir ? { conv_id: convId, project_dir: projectDir } : { conv_id: convId },
+        onError: 'null',
+      }),
+    cinemaApproveQuote: (body: JsonObject) =>
+      post('/api/v4/motion/cinema/approve-quote', body),
+    cinemaSubmitTaste: (body: JsonObject) =>
+      post('/api/v4/motion/cinema/taste', body),
+    // Live Interactive Slide Deck Studio endpoints (unified `/api/v4/slides/*` contract).
+    cinemaSlidesManifest: (convId: string, filePath: string) =>
+      request('/api/v4/slides/manifest', {
+        method: 'GET',
+        query: { conv_id: convId, path: filePath },
+        onError: 'null',
+      }),
+    cinemaSlidesPageHtmlUrl: (convId: string, filePath: string, page: number, rev?: number) =>
+      _resolve(
+        `/api/v4/slides/page-html?conv_id=${encodeURIComponent(convId)}`
+        + `&path=${encodeURIComponent(filePath)}&page=${encodeURIComponent(String(page))}`
+        + (rev ? `&v=${encodeURIComponent(String(rev))}` : ''),
+      ),
+    cinemaSlidesPatch: (body: JsonObject) =>
+      post('/api/v4/slides/patch', body),
+    cinemaSlidesToVideo: (body: JsonObject) =>
+      post('/api/v4/slides/to-video', body, { timeout: 0 }),
+    cinemaVideoSubtitles: (convId: string, filePath: string) =>
+      request('/api/v4/motion/cinema/video/subtitles', {
+        method: 'GET',
+        query: { conv_id: convId, path: filePath },
+        onError: 'null',
+      }),
+    cinemaVideoSubtitlesSave: (body: JsonObject) =>
+      post('/api/v4/motion/cinema/video/subtitles', body, { timeout: 0 }),
   };
   return motion;
 }

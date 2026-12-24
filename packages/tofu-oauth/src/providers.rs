@@ -943,6 +943,158 @@ pub fn evaluate_token_expiry(stored: Option<&Map<String, Value>>, now: f64, buff
     })
 }
 
+fn utc_iso_z(now: f64) -> String {
+    let secs = if now.is_finite() && now >= 0.0 {
+        now as i64
+    } else {
+        0
+    };
+    chrono::DateTime::<Utc>::from_timestamp(secs, 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned())
+}
+
+/// Mark a rejected refresh token invalidated if it has not already been replaced.
+pub fn invalidate_refresh_token_record(
+    stored: Option<&Map<String, Value>>,
+    refresh_tok: &str,
+    reason: &str,
+    now: f64,
+) -> Value {
+    let Some(obj) = stored else {
+        return json!({"changed": false, "stored": Value::Null});
+    };
+    if obj.get("refresh_token").and_then(Value::as_str) != Some(refresh_tok) {
+        return json!({"changed": false, "stored": Value::Null});
+    }
+    let mut updated = obj.clone();
+    updated.insert("refresh_token".to_owned(), json!(""));
+    updated.insert("refresh_invalidated_at".to_owned(), json!(now));
+    updated.insert(
+        "refresh_invalidated_reason".to_owned(),
+        Value::String(truncate_chars(reason, 64)),
+    );
+    json!({"changed": true, "stored": Value::Object(updated)})
+}
+
+/// Build updated Codex token record after a successful HTTP 200 refresh response.
+pub fn codex_apply_refresh_success(
+    data: &Map<String, Value>,
+    stored: Option<&Map<String, Value>>,
+    refresh_tok: &str,
+    email: &str,
+    account_id: &str,
+    plan_type: &str,
+    now: f64,
+) -> Value {
+    let access_token = py_str_or_empty(data.get("access_token"));
+    if access_token.is_empty() {
+        return json!({"ok": false});
+    }
+    let new_refresh = data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or(refresh_tok)
+        .to_owned();
+    let id_token = py_str_or_empty(data.get("id_token"));
+    let expires_in_val = data
+        .get("expires_in")
+        .cloned()
+        .unwrap_or_else(|| json!(3600));
+    let expires_in_f = safe_expiry_f64(Some(&expires_in_val));
+
+    let mut out = stored.cloned().unwrap_or_default();
+    let old_plan = py_str_or_empty(out.get("plan_type"));
+    let final_acct = if account_id.is_empty() {
+        py_str_or_empty(out.get("account_id"))
+    } else {
+        account_id.to_owned()
+    };
+    let final_email = if email.is_empty() {
+        py_str_or_empty(out.get("email"))
+    } else {
+        email.to_owned()
+    };
+    let final_plan = if plan_type.is_empty() {
+        old_plan.clone()
+    } else {
+        plan_type.to_owned()
+    };
+    out.insert("access_token".to_owned(), Value::String(access_token));
+    out.insert("refresh_token".to_owned(), Value::String(new_refresh));
+    out.insert("id_token".to_owned(), Value::String(id_token));
+    out.insert("account_id".to_owned(), Value::String(final_acct));
+    out.insert("email".to_owned(), Value::String(final_email));
+    out.insert("plan_type".to_owned(), Value::String(final_plan));
+    out.insert("expire".to_owned(), json!(now + expires_in_f));
+    out.insert("expires_in".to_owned(), expires_in_val);
+    out.insert("last_refresh".to_owned(), Value::String(utc_iso_z(now)));
+    out.remove("access_invalidated_at");
+    out.remove("refresh_invalidated_at");
+    out.remove("refresh_invalidated_reason");
+    json!({
+        "ok": true,
+        "stored": Value::Object(out),
+        "plan_changed": !plan_type.is_empty() && plan_type != old_plan,
+        "old_plan": old_plan,
+        "new_plan": plan_type,
+        "expires_in": expires_in_f as i64,
+    })
+}
+
+/// Build updated Claude token record after a successful HTTP 200 refresh response.
+pub fn claude_apply_refresh_success(
+    data: &Map<String, Value>,
+    stored: Option<&Map<String, Value>>,
+    refresh_tok: &str,
+    now: f64,
+) -> Value {
+    let access_token = py_str_or_empty(data.get("access_token"));
+    if access_token.is_empty() {
+        return json!({"ok": false});
+    }
+    let new_refresh = data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or(refresh_tok)
+        .to_owned();
+    let expires_in_val = data
+        .get("expires_in")
+        .cloned()
+        .unwrap_or_else(|| json!(28800));
+    let expires_in_f = safe_expiry_f64(Some(&expires_in_val));
+    let mut out = stored.cloned().unwrap_or_default();
+    out.insert("access_token".to_owned(), Value::String(access_token));
+    out.insert("refresh_token".to_owned(), Value::String(new_refresh));
+    out.insert("expire".to_owned(), json!(now + expires_in_f));
+    out.insert("expires_in".to_owned(), expires_in_val);
+    out.insert("last_refresh".to_owned(), Value::String(utc_iso_z(now)));
+    json!({"ok": true, "stored": Value::Object(out), "expires_in": expires_in_f as i64})
+}
+
+/// Merge Kimi classified refresh updates into current stored token record.
+pub fn kimi_apply_refresh_updates(
+    current: Option<&Map<String, Value>>,
+    classified: &Map<String, Value>,
+) -> Value {
+    let mut out = current.cloned().unwrap_or_default();
+    if let Some(updates) = classified.get("updates").and_then(Value::as_object) {
+        for (k, v) in updates {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(scope) = classified
+        .get("scope")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("scope".to_owned(), Value::String(scope.to_owned()));
+    }
+    out.remove("refresh_invalidated_at");
+    out.remove("refresh_invalidated_reason");
+    Value::Object(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,5 +1138,169 @@ mod tests {
         let from_hash = parse_callback_input("code123#state456");
         assert_eq!(from_hash["code"], "code123");
         assert_eq!(from_hash["state"], "state456");
+
+        // Callback URL carrying an OAuth error captures error + error_description cleanly.
+        let err_cb = parse_callback_input(
+            "http://localhost:1455/auth/callback?error=access_denied&error_description=declined",
+        );
+        assert_eq!(err_cb["error"], "access_denied");
+        assert_eq!(err_cb["error_description"], "declined");
+        assert_eq!(err_cb["code"], "");
+
+        // Raw code and blank input.
+        assert_eq!(
+            parse_callback_input("  raw_code_only  ")["code"],
+            "raw_code_only"
+        );
+        assert_eq!(parse_callback_input("   ")["code"], "");
+    }
+
+    #[test]
+    fn token_exchange_and_device_flows_classify_terminal_transient_and_malformed_responses() {
+        // Exchange error explanations across 400/401/0/500 for both Claude and Codex.
+        assert!(
+            explain_exchange_failure(400, r#"{"error":"invalid_grant"}"#, "claude")
+                .contains("expired or already been used")
+        );
+        assert!(explain_exchange_failure(0, "", "claude").contains("Could not reach Anthropic"));
+        assert!(explain_exchange_failure(502, "bad gateway", "codex").contains("HTTP 502"));
+
+        // Terminal vs non-terminal Codex refresh error extraction.
+        assert_eq!(
+            codex_refresh_error_code(Some(&json!({"error": {"code": "INVALID_GRANT"}}))),
+            "invalid_grant"
+        );
+        assert!(is_terminal_codex_refresh_error("refresh_token_reused"));
+        assert!(!is_terminal_codex_refresh_error("temporarily_unavailable"));
+
+        // Claude & Codex token builders reject missing access_token or non-object payloads.
+        let claude_no_tok =
+            build_claude_token_data(&json!({"expires_in": 100}), 1000.0, false, 200).unwrap_err();
+        assert_eq!(claude_no_tok.error_type(), "OAuthExchangeError");
+        assert_eq!(
+            claude_no_tok.message(),
+            "Anthropic returned no access_token"
+        );
+
+        let codex_non_obj = build_codex_token_data(&json!("bad"), 1000.0, true, 200).unwrap_err();
+        assert_eq!(codex_non_obj.error_type(), "OAuthExchangeError");
+        assert!(codex_non_obj.message().contains("not an object"));
+
+        let claude_ok = build_claude_token_data(
+            &json!({"access_token": "at_1", "refresh_token": "rt_1", "expires_in": 600}),
+            1000.0,
+            false,
+            200,
+        )
+        .unwrap();
+        assert_eq!(claude_ok["expire"], 1600.0);
+
+        // Kimi device poll: pending, slow_down, expired_token, access_denied, 5xx, and token success.
+        assert_eq!(
+            kimi_parse_device_poll_response(
+                400,
+                json!({"error": "authorization_pending"})
+                    .as_object()
+                    .unwrap(),
+                "dev-1",
+                1000.0,
+            )
+            .unwrap()["outcome"],
+            "pending"
+        );
+        assert_eq!(
+            kimi_parse_device_poll_response(
+                400,
+                json!({"error": "slow_down"}).as_object().unwrap(),
+                "dev-1",
+                1000.0,
+            )
+            .unwrap()["outcome"],
+            "slow_down"
+        );
+        let expired_dev = kimi_parse_device_poll_response(
+            400,
+            json!({"error": "expired_token"}).as_object().unwrap(),
+            "dev-1",
+            1000.0,
+        )
+        .unwrap_err();
+        assert!(expired_dev.message().contains("expired"));
+        let denied_dev = kimi_parse_device_poll_response(
+            400,
+            json!({"error": "access_denied"}).as_object().unwrap(),
+            "dev-1",
+            1000.0,
+        )
+        .unwrap_err();
+        assert!(denied_dev.message().contains("denied"));
+
+        // Kimi refresh classification: 401/invalid_grant -> terminal; 503 -> retry; 200 -> ok.
+        let term = kimi_classify_refresh_response(
+            400,
+            json!({"error": "invalid_grant"}).as_object().unwrap(),
+            "rt_old",
+            "dev-1",
+            1000.0,
+        );
+        assert_eq!(term["outcome"], "terminal");
+        assert_eq!(term["reason"], "invalid_grant");
+        let retry = kimi_classify_refresh_response(503, &Map::new(), "rt_old", "dev-1", 1000.0);
+        assert_eq!(retry["outcome"], "retry");
+        let ok_ref = kimi_classify_refresh_response(
+            200,
+            json!({"access_token": "at_new", "expires_in": 300})
+                .as_object()
+                .unwrap(),
+            "rt_old",
+            "dev-1",
+            1000.0,
+        );
+        assert_eq!(ok_ref["outcome"], "ok");
+        assert_eq!(ok_ref["updates"]["refresh_token"], "rt_old");
+
+        // Codex device poll: 403/404 -> pending, 200 missing code -> error, 200 complete -> ok.
+        assert_eq!(codex_parse_device_poll(404, "").unwrap()["pending"], true);
+        let missing_code =
+            codex_parse_device_poll(200, r#"{"authorization_code":""}"#).unwrap_err();
+        assert!(missing_code
+            .message()
+            .contains("did not return an authorization code"));
+        let dev_ok = codex_parse_device_poll(
+            200,
+            r#"{"authorization_code":"ac-1","code_verifier":"cv-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(dev_ok["pending"], false);
+        assert_eq!(dev_ok["authorization_code"], "ac-1");
+
+        // Invalidate refresh token only when stored token matches the rejected refresh token.
+        let stored = json!({"access_token": "at", "refresh_token": "rt_cur", "expire": 1200.0})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            invalidate_refresh_token_record(Some(&stored), "rt_other", "invalid_grant", 1000.0)
+                ["changed"],
+            false
+        );
+        let inv = invalidate_refresh_token_record(Some(&stored), "rt_cur", "invalid_grant", 1000.0);
+        assert_eq!(inv["changed"], true);
+        assert_eq!(inv["stored"]["refresh_token"], "");
+        assert_eq!(inv["stored"]["refresh_invalidated_reason"], "invalid_grant");
+
+        // Proactive token expiry evaluation respects buffer window.
+        let eval_buf = evaluate_token_expiry(Some(&stored), 1000.0, 300.0);
+        assert_eq!(eval_buf["needs_refresh"], true);
+        assert_eq!(eval_buf["expired"], false);
+        let eval_exp = evaluate_token_expiry(Some(&stored), 1200.0, 300.0);
+        assert_eq!(eval_exp["expired"], true);
+
+        // Kimi identity headers sanitize non-ASCII/control characters and supply fallbacks.
+        let headers = kimi_identity_headers("1.0\r\nX-Evil: 1", "   ", "Linux\x00Box", "6.1", "");
+        assert_eq!(headers["User-Agent"], "Tofu/1.0X-Evil: 1");
+        assert_eq!(headers["X-Msh-Device-Name"], "unknown");
+        assert_eq!(headers["X-Msh-Device-Model"], "LinuxBox");
+        assert_eq!(headers["X-Msh-Device-Id"], "unknown");
     }
 }

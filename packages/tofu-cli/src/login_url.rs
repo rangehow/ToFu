@@ -1,14 +1,13 @@
-//! Native Rust `tofu ctl login-url` implementation replacing `serverctl.py login-url`.
+//! Native Rust `tofu ctl login-url` implementation replacing `tofu ctl login-url`.
 //!
-//! Resolves the browser origin, checks `lib/auth_mode.py`-compatible auth mode
+//! Resolves the browser origin, checks `packages/tofu-front-rs/host/src/auth_mode.rs`-compatible auth mode
 //! (`TOFU_AUTH_MODE` -> `<data_dir>/config/auth.json` -> `open`), and reads/validates
 //! `<data_dir>/config/.first_run_token` only when explicitly requested by an operator.
 
 use crate::ctl::CtlConfig;
 use crate::http_client::percent_encode;
 use serde_json::{json, Value};
-use std::fs;
-use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tofu_manager::datapaths;
@@ -107,7 +106,7 @@ pub fn validate_origin_url(candidate: &str) -> Result<String, String> {
     Ok(format!("{scheme_lower}://{authority}"))
 }
 
-/// Resolve the copyable browser origin with exact `serverctl.py::_login_base_url` precedence.
+/// Resolve the copyable browser origin with exact `tofu ctl::_login_base_url` precedence.
 pub fn resolve_login_base_url(
     explicit: &str,
     ambient: &Env,
@@ -172,7 +171,7 @@ fn normalize_auth_mode(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve auth mode identically to `lib/auth_mode.py::get_mode()`.
+/// Resolve auth mode identically to `packages/tofu-front-rs/host/src/auth_mode.rs()`.
 pub fn resolve_auth_mode(worker_data_dir: &Path, ambient: &Env) -> String {
     if let Some(raw) = ambient.get("TOFU_AUTH_MODE") {
         if let Some(mode) = normalize_auth_mode(raw) {
@@ -180,11 +179,16 @@ pub fn resolve_auth_mode(worker_data_dir: &Path, ambient: &Env) -> String {
         }
     }
     let auth_path = worker_data_dir.join("config/auth.json");
-    if let Ok(text) = fs::read_to_string(auth_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&text) {
-            if let Some(raw) = val.get("mode").and_then(Value::as_str) {
-                if let Some(mode) = normalize_auth_mode(raw) {
-                    return mode.to_owned();
+    if let Ok(bytes) = crate::companion::read_bounded_file_nofollow(
+        &auth_path,
+        tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES,
+    ) {
+        if let Ok(text) = String::from_utf8(bytes) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if let Some(raw) = val.get("mode").and_then(Value::as_str) {
+                    if let Some(mode) = normalize_auth_mode(raw) {
+                        return mode.to_owned();
+                    }
                 }
             }
         }
@@ -192,32 +196,30 @@ pub fn resolve_auth_mode(worker_data_dir: &Path, ambient: &Env) -> String {
     "open".into()
 }
 
+/// Whether a single authority host (with optional `[...]` around IPv6) refers
+/// to a loopback peer (`localhost`, `127.0.0.0/8`, `::1`, or
+/// `::ffff:127.0.0.0/104`).
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    tofu_contracts::net::is_loopback_host(host)
+}
+
 /// Whether the origin hostname refers to a loopback peer.
 pub fn origin_is_loopback(base_url: &str) -> bool {
+    if tofu_contracts::net::is_loopback_url(base_url) {
+        return true;
+    }
     let Some((_, rest)) = base_url.split_once("://") else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let raw_host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(authority)
-    };
-    let host = raw_host.trim().to_ascii_lowercase();
-    if host == "localhost" || host == "<local>" {
-        return true;
-    }
-    let addr_text = host.split('%').next().unwrap_or(&host);
-    match addr_text.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Err(_) => false,
-    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .rsplit_once(':')
+        .map_or(authority, |(h, _)| h)
+        .trim();
+    host.eq_ignore_ascii_case("<local>")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -239,32 +241,48 @@ impl std::fmt::Display for TokenReadError {
 /// Read and strictly validate `<worker_data_dir>/config/.first_run_token`.
 pub fn read_first_run_token(worker_data_dir: &Path) -> Result<(String, PathBuf), TokenReadError> {
     let path = worker_data_dir.join("config/.first_run_token");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
+    let file = match crate::companion::open_regular_nofollow(&path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(TokenReadError::NotFound(path));
         }
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(TokenReadError::Invalid(format!(
+                "bootstrap token path is not a regular file: {}",
+                path.display()
+            )));
+        }
         Err(err) => return Err(TokenReadError::Invalid(err.to_string())),
     };
-    if !meta.file_type().is_file() {
-        return Err(TokenReadError::Invalid(format!(
-            "bootstrap token path is not a regular file: {}",
-            path.display()
-        )));
+    #[cfg(unix)]
+    {
+        let meta = file
+            .metadata()
+            .map_err(|err| TokenReadError::Invalid(err.to_string()))?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(TokenReadError::Permission(format!(
+                "bootstrap token permissions are too broad: {}; run chmod 600",
+                path.display()
+            )));
+        }
     }
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err(TokenReadError::Permission(format!(
-            "bootstrap token permissions are too broad: {}; run chmod 600",
-            path.display()
-        )));
-    }
-    if meta.len() == 0 || meta.len() > MAX_TOKEN_BYTES {
+    let bytes = match crate::companion::read_open_file_bounded(file, MAX_TOKEN_BYTES as usize) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(TokenReadError::Invalid(format!(
+                "bootstrap token file has an invalid size: {}",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(TokenReadError::Invalid(err.to_string())),
+    };
+    if bytes.is_empty() {
         return Err(TokenReadError::Invalid(format!(
             "bootstrap token file has an invalid size: {}",
             path.display()
         )));
     }
-    let text = fs::read_to_string(&path).map_err(|err| TokenReadError::Invalid(err.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|err| TokenReadError::Invalid(err.to_string()))?;
     let token = text.trim().to_owned();
     if token.is_empty() || token.chars().any(char::is_whitespace) {
         return Err(TokenReadError::Invalid(format!(
@@ -308,7 +326,7 @@ pub fn cmd_login_url(config: &CtlConfig, args: &[String]) -> i32 {
         }
     }
 
-    let project = std::fs::canonicalize(&config.project).unwrap_or_else(|_| config.project.clone());
+    let project = tofu_manager::win32::canonical_path(&config.project);
     let ambient = envpolicy::process_environment();
     let dotenv = resource_policy::read_project_dotenv(&project);
     let empty = Env::new();
@@ -427,8 +445,12 @@ pub fn cmd_login_url(config: &CtlConfig, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(unix)]
     fn scratch(label: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -460,10 +482,22 @@ mod tests {
 
     #[test]
     fn origin_validation_rejects_paths_and_credentials() {
-        assert!(validate_origin_url("http://user:pass@localhost:15000").is_err());
-        assert!(validate_origin_url("http://localhost:15000/api").is_err());
-        assert!(validate_origin_url("http://localhost:15000?a=1").is_err());
-        assert!(validate_origin_url("ftp://localhost:15000").is_err());
+        assert_eq!(
+            validate_origin_url("http://user:pass@localhost:15000").unwrap_err(),
+            "login base URL must not contain credentials, a query, or a fragment"
+        );
+        assert_eq!(
+            validate_origin_url("http://localhost:15000/api").unwrap_err(),
+            "login base URL must not contain a path"
+        );
+        assert_eq!(
+            validate_origin_url("http://localhost:15000?a=1").unwrap_err(),
+            "login base URL must not contain credentials, a query, or a fragment"
+        );
+        assert_eq!(
+            validate_origin_url("ftp://localhost:15000").unwrap_err(),
+            "login base URL must be an http(s) origin"
+        );
         assert_eq!(
             validate_origin_url("https://tofu.example.com:8443/").unwrap(),
             "https://tofu.example.com:8443"
@@ -476,9 +510,39 @@ mod tests {
         assert!(origin_is_loopback("http://127.0.0.1:15000"));
         assert!(origin_is_loopback("http://[::1]:15000"));
         assert!(origin_is_loopback("http://[::ffff:127.0.0.1]:15000"));
+        assert!(!origin_is_loopback("http://[::ffff:1.1.1.1]:15000"));
+        assert!(!origin_is_loopback("http://[::ffff:10.0.0.1]:15000"));
         assert!(!origin_is_loopback("https://app.example.com:15000"));
+
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "[::1]",
+            "::1",
+            "[::ffff:127.0.0.1]",
+            "[::FFFF:7F00:1]",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_loopback_host(host), "expected loopback host: {host}");
+        }
+        for host in [
+            "[::ffff:1.1.1.1]",
+            "[::ffff:10.0.0.1]",
+            "[::127.0.0.1]",
+            "[::1",
+            "::1]",
+            "<local>",
+            "example.com",
+        ] {
+            assert!(
+                !is_loopback_host(host),
+                "expected non-loopback host: {host}"
+            );
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn first_run_token_refuses_broad_permissions() {
         let dir = scratch("perms");
@@ -493,6 +557,88 @@ mod tests {
         fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
         let (val, _) = read_first_run_token(&dir).unwrap();
         assert_eq!(val, "tofu_admin_secret123");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_login_url_reads_reject_symlink_fifo_and_oversized() {
+        let dir = scratch("w30-bounds");
+        let cfg = dir.join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        let env = Env::new();
+
+        let real_auth = dir.join("auth.json");
+        fs::write(&real_auth, r#"{"mode":"private"}"#).unwrap();
+        let auth_path = cfg.join("auth.json");
+        std::os::unix::fs::symlink(&real_auth, &auth_path).unwrap();
+        assert_eq!(resolve_auth_mode(&dir, &env), "open");
+        fs::remove_file(&auth_path).unwrap();
+
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&auth_path)
+            .status()
+            .unwrap()
+            .success());
+        let dir_clone = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(resolve_auth_mode(&dir_clone, &Env::new()));
+        });
+        let mode = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(m) => m,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&auth_path);
+                let _ = handle.join();
+                panic!("resolve_auth_mode blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert_eq!(mode, "open");
+        fs::remove_file(&auth_path).unwrap();
+
+        let mut oversized_auth =
+            vec![b' '; tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES];
+        oversized_auth.extend_from_slice(br#"{"mode":"private"}"#);
+        fs::write(&auth_path, &oversized_auth).unwrap();
+        assert_eq!(resolve_auth_mode(&dir, &env), "open");
+
+        let real_tok = dir.join("real_tok");
+        fs::write(&real_tok, "secret\n").unwrap();
+        fs::set_permissions(&real_tok, fs::Permissions::from_mode(0o600)).unwrap();
+        let tok_path = cfg.join(".first_run_token");
+        std::os::unix::fs::symlink(&real_tok, &tok_path).unwrap();
+        assert!(matches!(
+            read_first_run_token(&dir),
+            Err(TokenReadError::Invalid(_))
+        ));
+        fs::remove_file(&tok_path).unwrap();
+
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&tok_path)
+            .status()
+            .unwrap()
+            .success());
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            read_first_run_token(&dir),
+            Err(TokenReadError::Invalid(_))
+        ));
+        fs::remove_file(&tok_path).unwrap();
+
+        fs::write(&tok_path, vec![b'a'; MAX_TOKEN_BYTES as usize + 1]).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            read_first_run_token(&dir),
+            Err(TokenReadError::Invalid(_))
+        ));
+
+        fs::write(&tok_path, vec![b'a'; MAX_TOKEN_BYTES as usize]).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_first_run_token(&dir).unwrap().0.len(),
+            MAX_TOKEN_BYTES as usize
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

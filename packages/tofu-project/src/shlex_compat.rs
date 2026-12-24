@@ -6,6 +6,11 @@ use std::path::{Component, Path, PathBuf};
 
 /// Exact port of Python's `shlex.split(s, comments=False, posix=True)`.
 pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
+    #[derive(Clone, Copy)]
+    enum Quote {
+        Single,
+        Double,
+    }
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len();
     let mut i = 0;
@@ -18,7 +23,7 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
             break;
         }
         let mut token = String::new();
-        let mut quote: Option<char> = None;
+        let mut quote: Option<Quote> = None;
         while i < n {
             let ch = chars[i];
             match quote {
@@ -32,15 +37,18 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
                         }
                         token.push(chars[i]);
                         i += 1;
-                    } else if ch == '\'' || ch == '"' {
-                        quote = Some(ch);
+                    } else if ch == '\'' {
+                        quote = Some(Quote::Single);
+                        i += 1;
+                    } else if ch == '"' {
+                        quote = Some(Quote::Double);
                         i += 1;
                     } else {
                         token.push(ch);
                         i += 1;
                     }
                 }
-                Some('\'') => {
+                Some(Quote::Single) => {
                     if ch == '\'' {
                         quote = None;
                     } else {
@@ -48,7 +56,7 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
                     }
                     i += 1;
                 }
-                Some('"') => {
+                Some(Quote::Double) => {
                     if ch == '"' {
                         quote = None;
                         i += 1;
@@ -65,7 +73,6 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
                         i += 1;
                     }
                 }
-                Some(_) => unreachable!(),
             }
         }
         if quote.is_some() {
@@ -147,41 +154,7 @@ pub fn posix_join(base: &str, path: &str) -> String {
 }
 
 /// Exact port of Python's `posixpath.normpath`.
-pub fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_owned();
-    }
-    let initial_slashes = if path.starts_with('/') {
-        if path.starts_with("//") && !path.starts_with("///") {
-            2
-        } else {
-            1
-        }
-    } else {
-        0
-    };
-    let mut new_comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp != ".."
-            || (initial_slashes == 0 && new_comps.is_empty())
-            || new_comps.last() == Some(&"..")
-        {
-            new_comps.push(comp);
-        } else if !new_comps.is_empty() {
-            new_comps.pop();
-        }
-    }
-    let mut out = "/".repeat(initial_slashes);
-    out.push_str(&new_comps.join("/"));
-    if out.is_empty() {
-        ".".to_owned()
-    } else {
-        out
-    }
-}
+pub use tofu_bytes_util::posix_normpath;
 
 /// Exact port of Python's `posixpath.realpath` (resolves symlinks along existing prefixes
 /// while preserving nonexistent trailing components normalized cleanly).
@@ -287,7 +260,11 @@ fn join_realpath(
 
 /// Convert a Rust byte offset inside `s` to a Python character offset.
 pub fn byte_to_char_offset(s: &str, byte_idx: usize) -> usize {
-    s[..byte_idx.min(s.len())].chars().count()
+    let mut end = byte_idx.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].chars().count()
 }
 
 /// Convert a Python character offset inside `s` to a Rust byte offset.
@@ -296,15 +273,223 @@ pub fn char_to_byte_offset(s: &str, char_idx: usize) -> usize {
 }
 
 /// Exact port of Python's `fnmatch.fnmatchcase(name, pat)`.
+///
+/// Implemented directly without compiling a `regex::Regex` per call: linear
+/// time in the common case, guaranteed `O(name.len() * pat.len())` worst-case
+/// (never exponential), and zero heap allocations for ASCII inputs.
 pub fn fnmatchcase(name: &str, pat: &str) -> bool {
-    let re_str = fnmatch_translate(pat);
-    let Ok(re) = regex::RegexBuilder::new(&re_str)
-        .dot_matches_new_line(true)
-        .build()
-    else {
-        return false;
+    if name.is_ascii() && pat.is_ascii() {
+        return fnmatch_bytes(name.as_bytes(), pat.as_bytes());
+    }
+    let name_chars: Vec<char> = name.chars().collect();
+    let pat_chars: Vec<char> = pat.chars().collect();
+    fnmatch_chars(&name_chars, &pat_chars)
+}
+
+fn fnmatch_bytes(name: &[u8], pat: &[u8]) -> bool {
+    let (nlen, plen) = (name.len(), pat.len());
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0usize;
+
+    while ni < nlen {
+        if pi < plen {
+            match pat[pi] {
+                b'*' => {
+                    while pi < plen && pat[pi] == b'*' {
+                        pi += 1;
+                    }
+                    star_pi = Some(pi);
+                    star_ni = ni;
+                    continue;
+                }
+                b'?' => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                b'[' => {
+                    if let Some((matched, next_pi)) = match_byte_class(pat, pi, name[ni]) {
+                        if matched {
+                            ni += 1;
+                            pi = next_pi;
+                            continue;
+                        }
+                    } else if name[ni] == b'[' {
+                        // Unclosed `[` acts as a literal `[`.
+                        ni += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+                lit if lit == name[ni] => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ni += 1;
+            ni = star_ni;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < plen && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == plen
+}
+
+/// Match a `[...]` class starting at `pat[pi] == b'['`.
+/// Returns `None` when `[` has no closing `]` (literal `[`), or
+/// `Some((matched, next_pi))` otherwise.
+fn match_byte_class(pat: &[u8], pi: usize, ch: u8) -> Option<(bool, usize)> {
+    let plen = pat.len();
+    let mut j = pi + 1;
+    if j < plen && pat[j] == b'!' {
+        j += 1;
+    }
+    if j < plen && pat[j] == b']' {
+        j += 1;
+    }
+    while j < plen && pat[j] != b']' {
+        j += 1;
+    }
+    if j >= plen {
+        return None;
+    }
+    let slice = &pat[pi + 1..j];
+    let (negated, members) = if slice.first() == Some(&b'!') {
+        (true, &slice[1..])
+    } else {
+        (false, slice)
     };
-    re.is_match(name)
+    let mut hit = false;
+    let mut k = 0usize;
+    while k < members.len() {
+        if k + 2 < members.len() && members[k + 1] == b'-' {
+            let lo = members[k];
+            let hi = members[k + 2];
+            if lo > hi {
+                return Some((false, j + 1));
+            }
+            if ch >= lo && ch <= hi {
+                hit = true;
+            }
+            k += 3;
+        } else {
+            if members[k] == ch {
+                hit = true;
+            }
+            k += 1;
+        }
+    }
+    Some((if negated { !hit } else { hit }, j + 1))
+}
+
+fn fnmatch_chars(name: &[char], pat: &[char]) -> bool {
+    let (nlen, plen) = (name.len(), pat.len());
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0usize;
+
+    while ni < nlen {
+        if pi < plen {
+            match pat[pi] {
+                '*' => {
+                    while pi < plen && pat[pi] == '*' {
+                        pi += 1;
+                    }
+                    star_pi = Some(pi);
+                    star_ni = ni;
+                    continue;
+                }
+                '?' => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                '[' => {
+                    if let Some((matched, next_pi)) = match_char_class(pat, pi, name[ni]) {
+                        if matched {
+                            ni += 1;
+                            pi = next_pi;
+                            continue;
+                        }
+                    } else if name[ni] == '[' {
+                        ni += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+                lit if lit == name[ni] => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ni += 1;
+            ni = star_ni;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < plen && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == plen
+}
+
+fn match_char_class(pat: &[char], pi: usize, ch: char) -> Option<(bool, usize)> {
+    let plen = pat.len();
+    let mut j = pi + 1;
+    if j < plen && pat[j] == '!' {
+        j += 1;
+    }
+    if j < plen && pat[j] == ']' {
+        j += 1;
+    }
+    while j < plen && pat[j] != ']' {
+        j += 1;
+    }
+    if j >= plen {
+        return None;
+    }
+    let slice = &pat[pi + 1..j];
+    let (negated, members) = if slice.first() == Some(&'!') {
+        (true, &slice[1..])
+    } else {
+        (false, slice)
+    };
+    let mut hit = false;
+    let mut k = 0usize;
+    while k < members.len() {
+        if k + 2 < members.len() && members[k + 1] == '-' {
+            let lo = members[k];
+            let hi = members[k + 2];
+            if lo > hi {
+                return Some((false, j + 1));
+            }
+            if ch >= lo && ch <= hi {
+                hit = true;
+            }
+            k += 3;
+        } else {
+            if members[k] == ch {
+                hit = true;
+            }
+            k += 1;
+        }
+    }
+    Some((if negated { !hit } else { hit }, j + 1))
 }
 
 /// Exact port of Python's `fnmatch.translate(pat)`.
@@ -338,14 +523,14 @@ pub fn fnmatch_translate(pat: &str) -> String {
                 res.push_str("\\[");
             } else {
                 let mut stuff: String = chars[i..j].iter().collect();
+                stuff = stuff.replace('\\', "\\\\");
                 if stuff.starts_with('!') {
                     stuff = format!("^{}", &stuff[1..]);
                 } else if stuff.starts_with('^') || stuff.starts_with('[') {
                     stuff = format!("\\{stuff}");
                 }
-                let escaped = stuff.replace('\\', "\\\\");
                 res.push('[');
-                res.push_str(&escaped);
+                res.push_str(&stuff);
                 res.push(']');
                 i = j + 1;
             }
@@ -633,5 +818,66 @@ mod tests {
         assert_eq!(posix_normpath("/a/b/../c"), "/a/c");
         assert!(fnmatchcase("foo.pyc", "*.pyc"));
         assert!(!fnmatchcase("foo.py", "*.pyc"));
+    }
+
+    #[test]
+    fn byte_to_char_offset_handles_non_boundary_utf8_cjk_and_emoji() {
+        // 'a' (0..1), '中' (1..4), '🚀' (4..8), 'b' (8..9)
+        let s = "a中🚀b";
+        assert_eq!(byte_to_char_offset(s, 0), 0);
+        assert_eq!(byte_to_char_offset(s, 1), 1);
+        assert_eq!(byte_to_char_offset(s, 2), 1);
+        assert_eq!(byte_to_char_offset(s, 3), 1);
+        assert_eq!(byte_to_char_offset(s, 4), 2);
+        assert_eq!(byte_to_char_offset(s, 5), 2);
+        assert_eq!(byte_to_char_offset(s, 6), 2);
+        assert_eq!(byte_to_char_offset(s, 7), 2);
+        assert_eq!(byte_to_char_offset(s, 8), 3);
+        assert_eq!(byte_to_char_offset(s, 9), 4);
+        assert_eq!(byte_to_char_offset(s, 99), 4);
+    }
+
+    #[test]
+    fn fnmatchcase_matches_translated_regex_across_edge_cases() {
+        let cases = [
+            ("foo.pyc", "*.pyc"),
+            ("foo.py", "*.pyc"),
+            ("a/b/c.rs", "**/*.rs"),
+            ("a\nb", "a?b"),
+            ("a\nb", "a*b"),
+            ("abc", "a[bc]c"),
+            ("adc", "a[!bc]c"),
+            ("abc", "a[!bc]c"),
+            ("a]c", "a[]]c"),
+            ("a]c", "a[!]]c"),
+            ("axc", "a[!]]c"),
+            ("a-c", "a[-b]c"),
+            ("a-c", "a[b-]c"),
+            ("a[c", "a[c"),
+            ("a\\c", r"a[\]c"),
+            ("a^c", "a[^a]c"),
+            ("a[c", "a[[a]c"),
+            ("file_09.txt", "file_[0-9][0-9].txt"),
+            ("file_ab.txt", "file_[0-9][0-9].txt"),
+            ("中文_测试.rs", "中文_*.rs"),
+            ("中文_测试.rs", "中文_??.rs"),
+            ("aaaaaax", "*a*a*a*a*a*x"),
+            ("aaaaaab", "*a*a*a*a*a*x"),
+            ("", "*"),
+            ("", "**"),
+            ("", "?"),
+        ];
+        for (name, pat) in cases {
+            let expected = regex::RegexBuilder::new(&fnmatch_translate(pat))
+                .dot_matches_new_line(true)
+                .build()
+                .map(|re| re.is_match(name))
+                .unwrap_or(false);
+            assert_eq!(
+                fnmatchcase(name, pat),
+                expected,
+                "mismatch for name={name:?}, pat={pat:?}"
+            );
+        }
     }
 }

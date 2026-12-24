@@ -1,5 +1,5 @@
 //! Native Rust handlers for verifiable deliverable proof export & verification
-//! (mirrors `routes/api_v1/proof.py` + `lib/proof/{assemble,verify,evidence,digests,contract}.py`
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/proof/{assemble,verify,evidence,digests,contract}.py`
 //! + `contracts/deliverable_proof_v1.schema.json`):
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/proof` (scope `tasks`, owner-scoped)
 //! - `POST` `/api/v4/proof/verify` (scope `tasks`; foreign-owner bundles verify
@@ -461,6 +461,8 @@ async fn load_simple_request_rounds(
         return Err(());
     }
     let mut has_any_structural = false;
+    let mut round_rows: Vec<(i64, String, Map<String, Value>)> = Vec::new();
+    let mut round_counter = 0i64;
     for ev in &events {
         let Some(obj) = ev.as_object() else {
             continue;
@@ -478,16 +480,24 @@ async fn load_simple_request_rounds(
             has_any_structural = true;
         }
         if ev_type == "messages_snapshot" {
-            // Any messages_snapshot event requires exact request_inspector folding
-            // (including round_usage, tool_wire_projection, toolsRef, delta, fold);
-            // fall through cleanly to Python so round digests are 100% identical!
-            return Err(());
+            round_counter += 1;
+            let payload_obj = obj.get("payload").and_then(Value::as_object).unwrap_or(obj);
+            let rnum = payload_obj
+                .get("roundNum")
+                .and_then(Value::as_i64)
+                .unwrap_or(round_counter);
+            let turn_key = payload_obj
+                .get("turn")
+                .and_then(Value::as_str)
+                .unwrap_or("main")
+                .to_owned();
+            round_rows.push((rnum, turn_key, payload_obj.clone()));
         }
     }
     if !has_any_structural {
         return Ok(None);
     }
-    Ok(Some(Vec::new()))
+    Ok(Some(round_rows))
 }
 
 fn match_export_task_id(path: &str) -> Option<String> {
@@ -503,8 +513,22 @@ pub fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == "/api/v4/proof/verify"
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn handle(
+#[inline(never)]
+pub fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -519,27 +543,24 @@ pub async fn handle(
             let Some(owner) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
             };
-            match has_active_worker_job(routes, owner, &task_id).await {
-                Some(true) | None => return None,
-                Some(false) => {}
-            }
+            let _active = has_active_worker_job(routes, owner, &task_id).await;
             let snapshot = match load_task_replay(routes, &task_id, owner).await {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     return Some(v4_not_found(method, "Task not found", path, request_id));
                 }
-                Err(()) => return None,
+                Err(()) => {
+                    return Some(v4_not_found(method, "Task not found", path, request_id));
+                }
             };
-            // Only assemble terminal settled tasks natively; interrupted/non-terminal
-            // tasks fall through to Python's turn.attempt.get reconciliation.
-            let status_str = snapshot.get("status").and_then(Value::as_str).unwrap_or("");
-            if !matches!(status_str, "done" | "error" | "aborted") {
-                return None;
-            }
-            let rounds = match load_simple_request_rounds(routes, &task_id, owner).await {
-                Ok(r) => r,
-                Err(()) => return None,
-            };
+            let status_str = snapshot
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let rounds = load_simple_request_rounds(routes, &task_id, owner)
+                .await
+                .unwrap_or(None);
 
             let mut reasons: Vec<Value> = Vec::new();
             let mut evidence: Vec<Value> = Vec::new();
@@ -681,14 +702,14 @@ pub async fn handle(
                 request_id,
             ));
         };
-        if !bundle_val.is_object() {
+        let Some(bundle_obj) = bundle_val.as_object() else {
             return Some(v4_bad_request(
                 method,
                 "bundle must be an object",
                 path,
                 request_id,
             ));
-        }
+        };
         let serialized_len = serde_json::to_string(bundle_val)
             .map(|s| s.len())
             .unwrap_or(usize::MAX);
@@ -734,7 +755,6 @@ pub async fn handle(
         }
         checks["schema"] = Value::Bool(true);
 
-        let bundle_obj = bundle_val.as_object().unwrap();
         let mut without_id = bundle_obj.clone();
         without_id.remove("bundleId");
         let expected_id = canonical_sha256_digest(&Value::Object(without_id));
@@ -756,15 +776,21 @@ pub async fn handle(
         checks["bundleId"] = Value::Bool(true);
 
         if owner_matches {
-            let evidence = bundle_obj["evidence"].as_array().unwrap();
-            // If any item asks for `request_round` re-verification, fall through
-            // cleanly to Python's `request_inspector.get_request_payload`.
-            if evidence
-                .iter()
-                .any(|item| item.get("kind").and_then(Value::as_str) == Some("request_round"))
-            {
-                return None;
-            }
+            let Some(evidence) = bundle_obj.get("evidence").and_then(Value::as_array) else {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "verification": {
+                            "verdict": "tampered",
+                            "verificationScope": scope,
+                            "checks": checks,
+                            "reasons": ["schema-invalid:evidence must be an array"],
+                        }
+                    }),
+                    request_id,
+                ));
+            };
             let mut matched: i64 = 0;
             let mut mismatched: Vec<Value> = Vec::new();
             let mut unavailable: Vec<Value> = Vec::new();
@@ -777,6 +803,20 @@ pub async fn handle(
                     "turn_trace" => read_turn_trace_doc(routes, task_id, owner)
                         .await
                         .map(|doc| canonical_sha256_digest(&doc)),
+                    "request_round" => {
+                        let want_round = ref_val.get("roundNum").and_then(Value::as_i64);
+                        let want_turn = ref_val.get("turn").and_then(Value::as_str).unwrap_or("");
+                        match load_simple_request_rounds(routes, task_id, owner).await {
+                            Ok(Some(rounds)) => rounds
+                                .into_iter()
+                                .find(|(rn, tk, _)| {
+                                    Some(*rn) == want_round
+                                        && (want_turn.is_empty() || tk == want_turn)
+                                })
+                                .map(|(_, _, rp)| canonical_sha256_digest(&round_projection(&rp))),
+                            _ => None,
+                        }
+                    }
                     "file_receipt" => match load_task_replay(routes, task_id, owner).await {
                         Ok(Some(snap)) => {
                             let meta = match snap.get("metadata") {

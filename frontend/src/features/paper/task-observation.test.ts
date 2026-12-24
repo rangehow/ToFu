@@ -160,4 +160,33 @@ describe('Paper task observation', () => {
     expect(f.consume).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('arms zero polling timers when PushHub is connected and reconciles once on reconnect', async () => {
+    const listeners: Array<() => void> = [];
+    (featureRegistry as Record<string, unknown>).pushIsConnected = () => true;
+    (featureRegistry as Record<string, unknown>).pushOnReconnect = vi.fn((cb: () => void) => {
+      listeners.push(cb);
+      return () => {
+        const idx = listeners.indexOf(cb);
+        if (idx >= 0) listeners.splice(idx, 1);
+      };
+    });
+    try {
+      const f = fixture();
+      f.observer.schedule();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.read).not.toHaveBeenCalled();
+      f.push({ seq: 0, type: 'phase_started' });
+      expect(f.consume).toHaveBeenCalledTimes(1);
+      listeners.forEach((fn) => fn());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.read).toHaveBeenCalledTimes(1);
+      f.observer.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      delete (featureRegistry as Record<string, unknown>).pushIsConnected;
+      delete (featureRegistry as Record<string, unknown>).pushOnReconnect;
+    }
+  });
 });

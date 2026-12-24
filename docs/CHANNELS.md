@@ -7,7 +7,7 @@ conversations, the outbox, the owner's assistant for other people's messages
 and GitHub adapters. Router
 roles, forwarding and standing instructions are owned by [ROUTER.md](ROUTER.md).
 
-Owner: `lib/channels/` (guide: `lib/channels/AGENTS.md`). Wire, tool and
+Owner: `packages/tofu-channels-router/src/channels/` (guide: `packages/tofu-channels-router/src/channels/`). Wire, tool and
 vocabulary authority: [`contracts/channels_v1.schema.json`](../contracts/channels_v1.schema.json)
 (enums, defaults, provider limits, HTTP DTOs, tool schemas); the browser types
 are generated from it (`npm run generate:channels` →
@@ -22,9 +22,9 @@ the migration of the adapters onto it) is the channel protocol,
 
 | Term | Meaning |
 |---|---|
-| **Channel** | An external conversation medium: `dx` (大象), `github` (GitHub issues and pull requests, C8) and the bot platforms `wecom` (企业微信), `qq` (QQ) and `wechat` (微信) (C12). Per-channel capabilities (command chat, quote replies) are `x-channelTraits` in the contract. |
+| **Channel** | An external conversation medium registered in `contracts/channels_v1.schema.json` and exposed through `GET /api/v4/channels/registry`: first-class active channels `feishu` (飞书/Lark), `wecom` (企业微信), `qq` (QQ), `wechat` (微信), `telegram` (Telegram), `webhook` (Generic HMAC-SHA256 Webhook), and `github` (GitHub issues and pull requests, C8); legacy `dx` (大象) is marked `retired: true` (HTTP 409 `channel_unavailable`). Per-channel capabilities (`renderFormat`, `supportsCards`, `supportsMarkdown`, `maxTextBytes`, `commandChat`, `quoteReply`, `attachments`, `retired`) live in `x-channelTraits` and `packages/tofu-channels-router/src/channels/registry.rs`. |
 | **Channel account** | The owner's binding to one channel identity (大象 uid/mis/name; GitHub numeric user ID/login/name; a bot platform's owner, bound by pairing or the 微信 login, C12) plus its configuration, status and catch-up frontier. Owner-scoped. |
-| **Thread** | One event stream: `dx:gid:<gid>` (group), `dx:uid:<uid>` (private chat), `dx:pid:<pid>` (public account / bot session), `github:<owner>/<repo>#<number>` (one issue or pull request, stored lowercase because GitHub names are case-insensitive), `<wecom|qq|wechat>:uid|gid:<provider ID as lowercase base32>` (a bot platform's private chat or group, C12). 大象 IDs are digits. |
+| **Thread** | One event stream: `github:<owner>/<repo>#<number>` (one issue or pull request, stored lowercase because GitHub names are case-insensitive), `<feishu|wecom|qq|wechat|telegram|webhook>:uid|gid:<provider ID as lowercase base32>` (a first-class bot/IM private chat or group, C12), and legacy `dx:gid|uid|pid:<digits>`. |
 | **Channel event** | One inbound message, recorded once per `(owner, thread, external ID)`; its event ID is `<thread>/<external ID>` (split at the last `/`). A provider message ID belongs to exactly one thread, so this is the `(owner, channel, externalId)` identity. |
 | **Channel media** | An image, file or voice original of an event: provider facts, then the owner-scoped attachment it was stored as, or why it was not (C9). |
 | **Quote reply** | An inbound message that quotes another one. The core resolves the quoted message and shows it with its author above the message, or says why it cannot be read (C13). |
@@ -151,7 +151,7 @@ second loop, no count.
   refusal of the file (empty, unreadable) would only repeat.
 
 For an adapter on the channel protocol the core runs this catch-up itself
-(`lib/channels/protocol/catchup.py`, CHANNEL_PROTOCOL.md P3) with the same
+(`packages/tofu-channels-router/src/channels/`, CHANNEL_PROTOCOL.md P3) with the same
 rules, reporting a failed one as typed health `degraded`
 (`history_failed`/`ingest_failed`); 大象's still runs in its adapter until it
 moves onto the protocol.
@@ -235,7 +235,7 @@ receives the batch at its next round boundary, merged with other pending input
 (the router's natural batching under load); an idle target starts one turn; a
 closed steer window queues the batch. A catch-up replay delivers one batch per
 target. Third-party events and owner context use the nonhuman initiator
-`channel` (`lib/turn_initiation.py`; persisted as `origin.initiator`, refused by
+`channel` (packages/tofu-front-rs/host/src/routes/conversations_ext; persisted as `origin.initiator`, refused by
 `require_human_turn`). Command-chat owner messages are human input whose text
 is byte-identical to the 大象 message (so ROUTER.md R2 forwarding stays
 verbatim), with `origin.channel = {channel, thread, eventIds, title}`. The
@@ -247,11 +247,37 @@ subscribers (chain of recall). Text above the ordinary tool-result inline
 limit (`lib.tools.result_value.INLINE_LIMIT`) is spilled to an owner-scoped
 tool-result artifact and referenced by `artifact_ref` and event ID.
 
+**Native non-waking observations.** For a subscribed GitHub thread, the
+owner-bound channel child appends a `reference` to the Global Router's
+existing project mailbox after all current subscribers have durable
+`started`, `steered`, or `queued` Turn receipts for the event. It uses the
+mailbox's ticket, locator and immutable arrival protocol. The observation
+receipt names the immutable original for that event and subscriber set.
+Replays reuse the original even after partial receipt writes. This
+path leaves Turn dispatch and final event routing to their existing owners.
+
+**Native delivery preparation.** The owner-bound Rust channel child reads
+the current Global Router binding from its server-owned home and checks
+destination conversations through the same tenant-scoped storage session.
+New GitHub event claims record their owner, tenant, verified provider
+identity and API origin. The planner accepts only matching pending records
+and reuses the channel routing rules, receipt exclusions and nonhuman
+rendering. It returns route, event and thread versions for later admission.
+It keeps events with missing or stale source bindings pending. This read stage leaves
+Turn creation and receipt acceptance to the execution owner. Conversation execution still
+requires an attended user identity. The delivery owner needs trusted
+nonhuman grants, scope, revocation and cost admission before it can submit
+these plans, as specified by `conversation_execution_identity_v1`.
+
 **Alternatives rejected:** a second inbox, queue or wake loop (constraint 4);
 batching windows or debounce intervals (constraint 5); wrapping command text
 in metadata (breaks verbatim forwarding).
 
 ### C5. Outbox: durable, ordered, exactly once or reconciled
+
+The SQLite HTTP session reads the owner's active outbox and channel audit
+indexes, hydrates their retained items and thread titles, and keeps each
+storage cursor in its original owner and index range.
 
 **Decision:** `channel_send(thread, text, reply_to?, idempotency_key, attachments?)` records an
 outbox item (ID derived from owner, thread and key) before any network effect;
@@ -264,7 +290,7 @@ Global Router's `channel_outbox_approve` on a genuine human turn naming the
 draft's approval code); `never` refuses and records nothing. A command-chat owner message that the
 Turn command accepts immediately enqueues a receipt: started, steered into the
 live Turn, or queued behind it. A queued command adds its started receipt when
-its Attempt actually begins (`lib/channels/autoreply.py`). While that genuine
+its Attempt actually begins (`packages/tofu-channels-router/src/channels/`). While that genuine
 human command-chat Turn runs, the passive chat-Push observer mirrors each
 canonical non-deliverable assistant text block once (tool-round
 `assistantContent` and released continuation prose, never reasoning or raw
@@ -276,8 +302,29 @@ idempotency key = the Turn ID, followed by an explicit completed, failed,
 interrupted or aborted receipt from the existing task terminal-listener seam.
 A successfully reviewed nonhuman notice may instead declare deliberate
 silence (ROUTER.md R3): its audit note stays in Tofu, with no empty reply or
-misleading completion receipt. A failed or interrupted review sends a
-command-chat warning even when that notice had no reply origin. "Notice" is
+misleading completion receipt. When the Global Router chooses not to stay
+silent on a nonhuman notice and writes a substantive final answer without
+already sending to the owner's command chat via `channel_send` in that same
+Turn, `settle_channel_outbox_delivery` delivers that answer to the owner's
+command chat with idempotency key = the Turn ID so autonomous Worker-settlement
+and project-report updates reach the owner instead of being silently dropped.
+A failed review or system-fault interruption
+(`AbortInitiator::StorageFence`, `DispatchAuthority`, `StuckTaskReaper`,
+`TofuGuard`) sends a command-chat warning naming the concrete reason (unwrapping
+raw JSON provider error payloads into their human message and avoiding internal
+tool-call IDs in user copy) and clean notice subject (stripping internal
+prompt-authority boilerplate and never duplicating `(status): status`),
+localized to the owner/conversation `uiLang` (`zh` vs `en`, falling back to CJK
+input detection when `uiLang` is unset), even when that notice had no reply
+origin, and records a non-waking reference note in the Global Router's Layer 4
+project mailbox so the Global Router sees the exact alert on its next Turn. Expected non-error pauses and owner stops on a background notice
+(`AbortInitiator::ServerRestart`, `LeadHold`, `Person` in
+`packages/tofu-core-rs/src/engine/abort.rs`) are suppressed from command-chat
+alerts while keeping the interrupted Turn in Tofu and stderr logs. Problem:
+emitting a channel warning on `server_shutdown` or `user_abort` sent false-alarm
+`ended (cancelled): cancelled` messages during planned restarts and owner
+preemptions. Alternative rejected: suppressing all non-succeeded notice alerts
+(would hide genuine provider/guard/reaper failures). "Notice" is
 the same test as the silence gate (`turn_initiation.is_nonhuman_notice_turn`):
 channel events, peer reports and every scheduled wake (a `proactive` project
 wake such as the keepalive, timers, autopilot) alike; a human or unknown
@@ -321,7 +368,14 @@ the private execution control
 so the resident owner wakes its process-local executors at settlement. A
 missing wake only leaves the durable item for the existing supervisor
 reconciliation tick; it never changes reply policy, approvals or user state,
-and introduces no polling interval, batch window or cooldown. A send that
+and introduces no polling interval, batch window or cooldown.
+
+The Rust approval route commits the thread sequence, the draft's approved
+decision and queue state, and the active index replacement in one versioned
+storage transaction. Its response acknowledges queue admission. The resident
+wake is advisory and a sender receipt supplies the delivery outcome.
+
+A send that
 settles `failed` or `unknown` also becomes one Router Watchdog fault signal per
 item and state ([ROUTER.md](ROUTER.md) R7); the outbox's own handling is
 unchanged. Router-generated receipts, content, progress, replies and terminal
@@ -345,10 +399,10 @@ independent async queue (reorders replies and can retry different bytes).
 - **Engine and auth:** the owner's installed `dx-pura-api` skill
   (`owner_global_skills_dir(owner)/dx-pura-api`, engine
   `vendor/node_modules/dx-engine`), always run through its Tofu launcher
-  `scripts/tofu/dx-tofu.sh` with `DX_TOFU_OWNER=tofu:<owner>`. SSO tickets
+  `scripts/` with `DX_TOFU_OWNER=tofu:<owner>`. SSO tickets
   exist only in the launcher child's environment; the parent passes no ambient
   secrets and nothing enters model context, Tofu storage or argv.
-- **Launcher Node** (`bundles/yourprovider/tofu_yourprovider/dx/runtime.py`): the bridge and its SSO
+- **Launcher Node** (`packages/tofu-channels-router/src/channels`): the bridge and its SSO
   step run exactly one Node, named by one durable setting: `TOFU_NODE` in the
   project `.env`, which every server start loads into its environment (else an
   explicit server-environment `MTSSO_NODE_EXECUTABLE`, else the SSO adapter's
@@ -380,7 +434,7 @@ independent async queue (reorders replies and can retry different bytes).
   state with its own ownership rules, while the verifying parent already
   launches every child); editing the owner's skill launcher (overwritten by
   skill updates).
-- **Login MIS** (`bundles/yourprovider/tofu_yourprovider/dx/login.py`): the account logs in as the MIS
+- **Login MIS** (`packages/tofu-channels-router/src/channels`): the account logs in as the MIS
   the owner entered in Settings, else its bound identity's, else the host's
   shared SSO session account. That MIS selects the launcher child's SSO
   session: the host's shared DataFE session when it belongs to that MIS,
@@ -394,13 +448,13 @@ independent async queue (reorders replies and can retry different bytes).
   `session_status`), asked in a child process.
   **A launch never asks the owner twice by itself.** The adapter keeps one
   durable, secret-free approval record per session (`<session>.mtsso.approval`
-  beside the session file, see `packages/tofu-mtsso-auth/README.md`): every
+  beside the session file, see packages/tofu-mtsso-auth/README.md): every
   process using that session (MCP servers, launcher, the same processes after
   a restart) sees an outstanding request and joins it, and after a request
   ended unapproved no launch or tool call sends another. The launcher may ask
   again only for an owner request newer than that one: the owner command that
   starts a session (enable, 重新连接 = re-enable from `needs_login`, another
-  login MIS; `lib/channels/service.py`) stores the account's
+  login MIS; `packages/tofu-channels-router/src/channels/`) stores the account's
   `loginRequestedAtMs`, which every session start and identity confirmation of
   the account carries to the launcher (`with_login_request`,
   `MTSSO_LOGIN_REQUESTED_AT_MS`); each such request buys at most one approval
@@ -516,7 +570,7 @@ independent async queue (reorders replies and can retry different bytes).
   browser, another server) still displaces the session, which then stays
   `kicked`, also across a restart, until the owner reconnects once (Settings →
   重新连接, `PUT /api/v4/channels/dx {"enabled": true}`).
-- **Adapter** (`bundles/yourprovider/tofu_yourprovider/dx/adapter.py`): normalization of live pushes and
+- **Adapter** (`packages/tofu-channels-router/src/channels`): normalization of live pushes and
   history rows (server time from the snowflake ID), reconnect catch-up,
   sequential ingest, and the outbox sender port. Provider limits are named in
   the contract (`dxHistoryPageLimit` 100, `dxSessionListLimit` 500; a full
@@ -535,9 +589,9 @@ independent async queue (reorders replies and can retry different bytes).
   following it re-reads the same page). The next cursor is the page's smallest
   message ID, as in the skill's own exporter; `-1` or a page without unseen IDs
   ends the walk.
-- **Supervisor** (`bundles/yourprovider/tofu_yourprovider/dx/supervisor.py`): runs where the
+- **Supervisor** (`packages/tofu-channels-router/src/channels`): runs where the
   scheduled-jobs capability runs, from the scheduler's existing 30 s tick
-  (`lib/scheduler/manager.py`) and immediately after a configuration change in
+  (`packages/tofu-scheduler/`) and immediately after a configuration change in
   a hosting process. It starts a session for an enabled account (after
   checking identity, skill and Global Router), stops it when disabled or
   switched to another login MIS, and restarts it after any exit at the next
@@ -564,7 +618,7 @@ independent async queue (reorders replies and can retry different bytes).
   A session reports a state transition once, so an account command that does
   not start a session must not overwrite that status: enabling an already
   enabled account, or saving its unchanged configuration, keeps the reported
-  state and `connectedAtMs` (`session_owns_status`, `lib/channels/model.py`).
+  state and `connectedAtMs` (`session_owns_status`, `packages/tofu-channels-router/src/channels/`).
   Only a first session start, one for a switched account or one for a login
   that works again sets `starting`, and disabling sets `disabled`. A restart
   after an exit keeps reporting that exit's outcome until the new session
@@ -594,7 +648,7 @@ independent async queue (reorders replies and can retry different bytes).
   in the outbox, and nothing in the state said how to leave it. *Decision:*
   each tick, an enabled account in `needs_login` asks the SSO adapter's
   `session_status` for its login MIS (`login_ready`,
-  `bundles/yourprovider/tofu_yourprovider/dx/login.py`) on its own thread, one recheck per owner at a
+  `packages/tofu-channels-router/src/channels`) on its own thread, one recheck per owner at a
   time. Only `ready` counts: it comes from the acquisition path the launcher
   runs, without its approval step, so the relaunch reuses that session and
   requests nothing. The account then moves to `starting` under an atomic
@@ -706,7 +760,7 @@ independent async queue (reorders replies and can retry different bytes).
   other server's past); copying state between servers (no shared store; a
   second authority); a server registry (the servers never talk to each
   other).
-- **Notification robot** (`bundles/yourprovider/tofu_yourprovider/dx/robot.py`, facts in the overlay's `tofu_yourprovider/dx/facts.json`
+- **Notification robot** (`packages/tofu-channels-router/src/channels`, facts in the overlay's `tofu_yourprovider/dx/facts.json`
   `x-dxRobot` and the contract's `x-providerLimits`). **Problem:** the outbox posted as the
   owner, and 大象 never notifies anyone of their own messages, so receipts
   and answers in the command chat arrived silently. **Decision:** an optional
@@ -913,7 +967,7 @@ independent async queue (reorders replies and can retry different bytes).
 | Outbox echoes | Never input |
 | Router or worker text | Nonhuman |
 
-Tool authority is decided once in `lib/channels/tools.py`: every channel tool
+Tool authority is decided once in `packages/tofu-channels-router/src/channels/`: every channel tool
 requires the owner's Global Router conversation (resolved through
 `lib.router.binding.global_router`), except `channel_read`, which a subscriber
 of the requested thread may also use (one thread: `thread` and `event_id`,
@@ -974,7 +1028,7 @@ written, and editable, by many people.
   plan A, and context (subscribers only) elsewhere. To act on it the router
   either asks the owner in the command chat or applies a standing instruction
   the owner created in a human turn and scoped to that thread.
-- **Ingress by polling** (`lib/channels/github/adapter.py`, one serial worker
+- **Ingress by polling** (`packages/tofu-channels-router/src/channels/`, one serial worker
   per owner, as GitHub asks integrations not to make concurrent requests).
   `GET /notifications?all=true&since=<frontier>&per_page=50` (the documented
   maximum) sends the stored `Last-Modified` as `If-Modified-Since`; `304`
@@ -1006,6 +1060,19 @@ written, and editable, by many people.
   fences ticks, configuration changes and new sessions until the next hosting
   lifecycle starts, a session leaves the registry only once it joined, and
   shutdown asks it to stop when its drain begins.
+- **Native resident ingress.** The owner-bound Rust child polls verified,
+  enabled GitHub accounts with a stored start frontier. It runs serially
+  with the GitHub outbox. The same outbound authority resolves the current
+  vault credential for each request and checks the origin before a redirect
+  or pagination request. It persists the provider's cadence and retry date
+  before reading threads. Recognized notifications and watched threads use
+  the existing opening-post, issue-comment and review-comment projections.
+  Event claims use the existing owner-scoped ordered IDs and retain the
+  original record on replay. A thread cursor moves after its event claims.
+  The account frontier and conditional timestamp move after all thread
+  claims and cursor writes succeed. Closing the resident child cancels its
+  in-flight request and joins the worker. Events admitted by this stage
+  remain pending for the separate conversation-delivery owner.
 - **Watch reads the thread directly.** GitHub documents notifications as
   updates for subscribed activity and offers one's own updates only as an
   email option, so the owner's own comments are seen by reading watched
@@ -1013,6 +1080,17 @@ written, and editable, by many people.
   (`modeChangedAtMs`); what `mentions` left unread is not replayed. Such owner
   decision times are this host's clock; each pass moves them onto GitHub's
   clock by the skew measured from the notifications response's `Date`.
+- **Repository-level default rules (`repoRules`).** An owner may attach
+  repository-scoped rules (`{repo, mode, replyPolicy}`, lowercase
+  `<owner>/<repo>`) to the GitHub account (`PUT /api/v4/channels/github`,
+  no network probe required). Effective thread policy resolves in strict
+  precedence: explicit per-thread override → matching `repoRules` entry →
+  contract default (`mentions` / `notify`). When a repository rule sets
+  `mode: watch`, newly notified issues and pull requests in that repository
+  (even without `@`-mentioning the owner, provided the owner watches the
+  repository on GitHub so notifications arrive) and existing non-overridden
+  threads in that repository are admitted and polled as `watch` threads with
+  zero additional repository-wide polling endpoints or knobs.
 - **Event IDs.** `<created_at epoch seconds, 10 digits><kind, 1 digit><GitHub
   id, 20 digits>` with kinds 1 opening post, 2 issue comment, 3 review comment
   (`x-github.contentKinds`). GitHub keeps separate ID sequences per kind, so
@@ -1030,6 +1108,33 @@ written, and editable, by many people.
   marker before any resend (no clock comparison between GitHub and this
   host). Redirects repeat the same request on the same origin; the token
   never leaves the configured origin.
+- **Native outbox executor.** The `native-outbox` feature of
+  `tofu-channels-router` exposes the text-comment pass in
+  `channels/github_sender.rs`. The pass consumes the approved owner's
+  existing `channels.v1` active index and claims each item using storage.v2
+  CAS. It persists the provider receipt before deleting the active index.
+  A successful POST response or a comment in paginated recovery history
+  acknowledges delivery only when the author's GitHub user ID and the item's
+  exact marker match. An unverified success stays `unknown` and is reconciled
+  through history. When the shared network authority defers a history read,
+  its recovery time is kept on the active item so a wake or restart resumes
+  the read while preserving the unknown POST. A negative read keeps an
+  ambiguous item pending because a delayed or removed comment can be absent
+  from history.
+  The resident registers the GitHub wake for its authenticated storage owner.
+  Its owner-bound Rust child drains enabled accounts on startup, on wake, and
+  at the provider or shared network circuit's retry time. The worker reads the
+  account through storage.v2 and resolves the current credential after route
+  admission, immediately before each exact request. `GitHubVault` uses the
+  same Rust vault reader as Settings and verifies account identity and API
+  origin for redirects and pagination. A proven failure before submission
+  stays queued. An ambiguous POST is settled through exact-marker history. An
+  explicit rate-limit refusal can retry after a complete history read.
+  GitHub Settings verifies credentials through the authenticated resident
+  owner and the same shared outbound policy. A provider rejection leaves
+  the current account and its vault entry available.
+  The real-child regression uses TofuDB and a loopback HTTPS GitHub mock:
+  `cargo test --locked --offline --manifest-path packages/tofu-mcp/Cargo.toml --test native_github_outbox`.
 - **Rate limits.** `retry-after`, else `x-ratelimit-remaining: 0` until
   `x-ratelimit-reset` (measured against the response's `Date`, so local clock
   skew cannot shorten the wait), else (`429` or a secondary-limit message) at
@@ -1038,7 +1143,14 @@ written, and editable, by many people.
 - **Token.** The notifications endpoints accept only a personal access token
   (classic) with `notifications` or `repo`. A token pasted in Settings is
   verified with `GET /user` and `GET /notifications` before it is stored, in
-  the owner-scoped vault entry `channel.u<owner>.github.token`. The vault
+  a unique owner-scoped vault entry under `channel.u<owner>.github.token.`.
+  The account pointer changes with one version-checked write. A conflict
+  retires the staged token, a lost response retains it, and a confirmed
+  rotation retires the previous managed entry. Existing unsuffixed keys
+  remain readable. The sender checks the verified token fingerprint from
+  the private account record against the current vault value. Changing the
+  GitHub API URL clears its old identity and requires an explicit credential
+  for the new URL. The vault
   reserves `channel.` entries from agents (vault index, `run_command`) and
   from the generic credential routes, so no agent can post outside the
   outbox and its reply policy; the owner may instead choose an existing
@@ -1157,7 +1269,7 @@ never notify the owner (C6).
 the notification robot keeps posting the text.
 
 - **Admission.** `channel_send(..., attachments=[{path}])` admits every file
-  before anything is recorded (`lib/channels/attachments.py`): a regular file
+  before anything is recorded (`packages/tofu-channels-router/src/channels/`): a regular file
   in the sending conversation's verified workspace roots (relative to the
   primary root, `rootname:path`, or absolute inside a root), read without
   following any symlink (`lib.artifacts.file_snapshot`), one of that
@@ -1174,7 +1286,7 @@ the notification robot keeps posting the text.
   deliverable reaches a chat (C7; CHANNEL_PROTOCOL.md P13). With
   `attachments=[{path, worker}]` it is a file in the registered checkout of a
   Worker the sending lead dispatched (`lead_attachments.lead_worker_checkout`).
-  No carried file may hold a credential (`lib/conversations/attachment_secrets.py`: a
+  No carried file may hold a credential (`packages/tofu-turn-lifecycle/`: a
   credential file by name, a vault entry's exact value, an issuer-documented
   credential format; `attachment_secret`).
   Traversal, symlinks, absolute paths outside the roots, unregistered
@@ -1250,7 +1362,7 @@ the notification robot keeps posting the text.
   Office/PDF preview. A pptx, docx or xlsx is meant to be followed by a PDF
   copy, and a pptx also by one PNG per slide, each recorded with
   `renditionOf` (its original's index). The only converter in this repository
-  and environment is Tofu's slide renderer (`lib/channels/renditions.py`): a
+  and environment is Tofu's slide renderer (`packages/tofu-channels-router/src/channels/`): a
   pptx exported from a Tofu deck, i.e. beside its `deck.pptd` and at least as
   new as it and its page files (every Tofu edit re-exports), is rendered fresh
   to page PNGs and a PDF of them (PyMuPDF). A deck changed after its export
@@ -1270,6 +1382,34 @@ the notification robot keeps posting the text.
   state, the original of a preview copy); original images show a thumbnail
   read through `GET /api/v4/channels/outbox/{id}/attachments/{index}`
   (owner-scoped, re-read and verified like a send).
+  The Rust route reads published PNG, JPEG and GIF originals through the artifact
+  store. It verifies the owner, conversation, MIME type, dimensions, and both
+  SHA-256 digests. It decodes every PNG frame, including a separate default
+  frame when present, and verifies baseline and progressive JPEG codestreams
+  through the end-of-image marker before returning the original bytes.
+  A queued local original with explicit project provenance can also be read
+  from a root still registered in one of that owner's folders, including a
+  non-primary root, or through an available coordination binding for that
+  exact project. The reader pins the root and file descriptors without
+  following links and checks registration again before returning the bytes.
+  For coordination-only roots, the binding revision and coordinator identity
+  must agree across both reads. The complete snapshot must match the queued
+  size and SHA-256.
+  GIF originals use the existing channel attachment byte limit. The
+  maintained `gif` decoder verifies all frames and their LZW end codes, and
+  requires the file trailer before the route returns the original bytes.
+  Worker originals resolve the recorded tool origin to the owner's current
+  project Coordinator, then use the assignment's recorded execution task and
+  registered checkout. The route rechecks the binding, assignment version and
+  workspace registration after reading the file. The saved checkout path,
+  size and SHA-256 must still match, and a discarded workspace is unavailable.
+  A plain single-root tool attachment uses the retained owned conversation and
+  Turn. Its root must match the conversation's current project and the owner's
+  current project registration. Both are checked again after reading.
+  Global Router originals use their owner's Router-home binding. An older
+  assignment can obtain its task ID from the exact owned Attempt when its Turn,
+  recipient and accepted dispatch grant all match. Missing evidence returns
+  `attachment_worker_unknown`.
 
 **Alternatives rejected:** the robot plus company storage (it needs a bucket,
 credentials and permissions the owner must provision, puts files behind URLs
@@ -1312,7 +1452,7 @@ behalf.
   quotes and forwards of the owner, @-mentions of the robot and claims in the
   text or in an attached file never change that; such messages stay nonhuman
   evidence inside their sender's `<channel-event>`. A quote reply's quoted
-  message keeps its own author's standing (C13). `lib/channels/assistant.py`
+  message keeps its own author's standing (C13). `packages/tofu-channels-router/src/channels/`
   gives every Global Router Turn one authority (`OutboxAuthority`): `owner` (a
   genuine owner request), `merged` (an owner request into which other
   people's batches were steered), `third_party` (a review: the Turn's input is
@@ -1439,8 +1579,8 @@ using them get restricted or banned.
 **Decision:**
 
 - **Three official bot platforms, none needing a public URL.** Each is an
-  adapter (`lib/channels/{wecom,qq,wechat}/`) behind one shared core,
-  `lib/channels/bots/` (transport port, session, pairing, accounts, supervisor);
+  adapter (`lib/{wecom,qq,wechat}/`) behind one shared core,
+  `packages/tofu-channels-router/src/channels/` (transport port, session, pairing, accounts, supervisor);
   their facts are `x-wecom`, `x-qq` and `x-wechat` in the contract.
   - 企业微信 智能机器人 in API mode over its long connection
     ([智能机器人长连接](https://developer.work.weixin.qq.com/document/path/101463)):
@@ -1514,7 +1654,7 @@ using them get restricted or banned.
     Channel routes retain their domain error code in the v4 problem envelope
     through `error_code`; a status-only `service_unavailable` code cannot
     tell the UI which recovery message to show.
-- **Identifiers** (`lib/channels/bots/ids.py`). Provider IDs are opaque
+- **Identifiers** (`packages/tofu-channels-router/src/channels/`). Provider IDs are opaque
   strings (企业微信 userid or chatid, QQ openids, 微信 user IDs). Thread keys
   carry them as unpadded lowercase RFC 4648 base32, which is reversible and
   uses only the lowercase ASCII that store keys allow. An event's external ID
@@ -1636,7 +1776,7 @@ using them get restricted or banned.
     audit for other people, and no settled-history search is offered. The note is
     tool-result guidance only; it records no new provider evidence and changes
     neither authorization nor retry behavior.
-    `tests/visual/test_visual_wechat_recorded_status.py` covers file-only and
+    the owning crate's test suite covers file-only and
     file-plus-caption synthetic settled records in the full app at desktop and
     phone widths. It restores the conversation, opens its tool results, reloads,
     extracts the exact item lookup from the restored guidance, and re-reads it
@@ -1681,7 +1821,7 @@ using them get restricted or banned.
   - A 微信 login answer that names a host outside
     `x-wechat.trustedHostSuffix` is refused, so the token never leaves
     微信's servers.
-- **Lifecycle.** `bots/supervisor.py` converges sessions on the scheduler's
+- **Lifecycle.** `packages/tofu-channels-router/src/channels` converges sessions on the scheduler's
   existing tick and on account changes, as the 大象 and GitHub supervisors
   do. It starts and stops sessions, and restarts one after it exits or when
   its app ID, credential, API base or pending QR key changes. It has no timer, backoff or
@@ -1807,7 +1947,7 @@ never the owner's instruction.
 **Decision:**
 
 - **Resolution** is the channel protocol's P16. The core does it once,
-  before routing (`lib/channels/quotes.py` `resolve`), in this order: the
+  before routing (`packages/tofu-channels-router/src/channels/` `resolve`), in this order: the
   outbox, the recorded event, the platform's copy, the one-message lookup
   where the adapter declares it. Otherwise the quote is unreadable, with a
   typed reason (`x-quotes`).
@@ -1949,12 +2089,304 @@ recorded. A session that ends without delivering an event keeps the shared
 backoff escalating, so a quiet bot whose connection drops repeatedly waits the
 schedule's longest circuit. A fix is live after a server restart.
 
-**Verification:** `tests/channels/test_messaging_lifecycle.py` (per channel:
+**Verification:** the owning crate's test suite (per channel:
 takeover and one-action reconnect, refused and missing credentials, partial
-saves; the 大象 handover; 飞书's reported reasons),
-`tests/feishu/test_feishu_reconnect.py` (飞书's waits are the shared route
-circuit's) and the Settings specs
-`frontend/src/features/settings/{messaging-platforms,dx-channel,bot-channel}.test.ts`.
+saves, token refresh, P4 unknown hold + retry) and the Settings specs
+`frontend/src/features/settings/{messaging-platforms,bot-channel}.test.ts`.
+
+### C14. Single Reporting Policy, `ReportEnvelope` IR, Cross-Platform Rendering & Semantic Chunking (2026-12-15)
+
+**Problem:** Outbound messages to owner IM channels suffered from four compounding
+defects: (1) heterogeneous ad-hoc string templates across digest, decision gate,
+watchdog, relay forwarding, and terminal settlement leaked raw internal UUIDs,
+`attemptId`/`turnId`/`call_*`, JSON error blobs, `[Project message wake...]`
+boilerplate, and idle heartbeats onto owner chats; (2) plain-text IM apps (微信,
+QQ) displayed ugly raw Markdown syntax (`**bold**`, `### headings`, triple-backtick
+fences), while rich platforms (飞书 Interactive Card 2.0, 企业微信 Markdown/cards,
+Telegram HTML, Slack Block Kit, signed Webhook JSON) were underutilized; (3)
+byte-only splitting broke fenced code blocks, list items, and conclusion headers
+mid-element; and (4) `wecom_bridge`/`qq_bridge`/`supervisor` lacked zombie-ping
+detection, single transparent OAuth token refresh on 401/99991663, true P4 4-rung
+`unknown` reconciliation (blindly resending `unknown` items), registry-driven
+channel routing, and first-class Feishu/Telegram/Webhook adapters.
+
+**Decision:**
+- **Single Reporting Policy & `ReportEnvelope` IR** (`packages/tofu-channels-router/src/channels/reporting.rs`):
+  one strongly-typed IR covering the four golden reporting scenarios —
+  `MilestoneDelivery` (conclusion first + quantified outcomes + acceptance
+  evidence + next steps), `DecisionRequest` (one-sentence problem + recommended
+  option + one-sentence reply instruction), `ProgressDigest` (global health +
+  real progress + blockers + cost overview; silent when unchanged), and
+  `IncidentAlert` (impact + self-healing actions taken + whether owner action is
+  required). `sanitize_owner_copy` strips internal IDs, authority boilerplate,
+  and raw JSON error wrappers; `is_idle_heartbeat_or_noise` suppresses empty
+  heartbeats; `ReportDeduplicator` suppresses duplicate reports strictly by
+  structural SHA-256 content fingerprint (pure state-change deduplication, zero
+  magic cooldown/threshold knobs — Standing Principle 5).
+- **Cross-platform aesthetic renderer & semantic chunking**
+  (`packages/tofu-channels-router/src/channels/render.rs`,
+  `packages/tofu-channels-router/src/channels/outbox/parts_and_chunks.rs`):
+  driven by `x-channelTraits` (`renderFormat`, `supportsCards`, `maxTextBytes`),
+  renders WeCom Markdown + template cards, Feishu Interactive Card Schema 2.0
+  (`msg_type: "interactive"` + `uuid` server idempotency + plain fallback), clean
+  plain-structured hierarchy (`──────────` dividers, `┌─ ... └─` code boxes, status
+  badges, zero raw `**`/`###`) for WeChat and QQ, GitHub GFM, Telegram HTML (with
+  strict XML escaping + plain fallback on 400 parse errors), Slack mrkdwn + Block
+  Kit, and signed `webhook_json`. `semantic_chunk_ends` / `semantic_chunk_slices`
+  keeps fenced code blocks, list items + continuations, and headings + opening
+  conclusions intact whenever each unit fits within the platform byte limit.
+- **Hardened bridges, P4 `unknown` reconciliation, `channel_protocol_v1` host &
+  first-class registry** (`packages/tofu-channels-router/src/channels/{registry,protocol_host}.rs`,
+  `packages/tofu-front-rs/host/src/routes/channels/{supervisor,wecom_bridge,wechat_bridge,qq_bridge,feishu_bridge,telegram_bridge,webhook_bridge,protocol_bridge}.rs`):
+  prioritizes live inbound frames over heartbeat ticks in WeCom/QQ WebSockets
+  with zombie-ping/ACK disconnection; performs one transparent OAuth token refresh
+  on HTTP 401 (QQ) and `99991663` (Feishu); enforces the P4 4-rung `unknown`
+  ladder (`lookup` -> `history` -> QQ passive `msg_seq` -> thread-isolated hold
+  with explicit `POST /api/v4/channels/outbox/{item_id}/retry`, never blind
+  resend); ships a real Rust bidirectional stdio JSON-RPC 2.0 + HMAC-SHA256
+  Webhook host; replaces hardcoded `ALL_CHANNELS`/`BOT_CHANNELS` with
+  `GET /api/v4/channels/registry`; promotes Feishu to a first-class channel and
+  adds Telegram and Generic Webhook; retires dead `dx` frontend UI redundancy;
+  and migrates internal/host/core callers off legacy string `dispatch(&str, &Value)`
+  onto strongly-typed Rust APIs.
+
+**Alternatives rejected:** per-platform prompt hacks asking the LLM to strip
+Markdown or avoid UUIDs (non-deterministic and fragile); timer-based cooldown
+windows for digest/alert deduplication (violates Standing Principle 5); blind
+resend on `unknown` outbox states (duplicates messages when the remote platform
+accepted the original send).
+
+### C15. Owner Notification Copy Gate, Plain-Language Normalization & Executable Audit (2026-12-20)
+
+**Problem:** Owner IM notifications arrived full of contextless internal codes and
+jargon (`ASGN9BAB0F3AE`, `asgn-...`, `worker/...`, `conv-...`, work branches,
+32/40/64-char hex task keys, raw paths, tool names, `Worker`/`assignment`/
+`settlement`/`relay`/`worktree`), so the owner could not tell what happened,
+whether it worked, or what they had to do. The C14 `sanitize_owner_copy` only
+ran inside `ReportEnvelope` constructors and missed raw/deserialized envelopes,
+the legacy digest body, outbox draft notices, attachment failure notices, and
+relay owner-question text; it also only scrubbed UUID/`att_`/`turn_`-style
+tokens and had no audit for residual jargon or missing owner status.
+
+**Decision:**
+- **Single owner-copy gate** (`packages/tofu-channels-router/src/channels/reporting.rs`):
+  `gate_owner_copy` / expanded `sanitize_owner_copy` is the ONE normalization
+  boundary. It runs in every `ReportEnvelope` constructor and again through
+  `ReportEnvelope::sanitized()` at the `render_report`/`render_report_for_channel`
+  publish boundary (so raw or deserialized envelopes are scrubbed before any
+  platform text/card is built), and on the missed owner-bound paths:
+  `router/digest.rs` legacy `render_digest`, `channels/delivery.rs`
+  `draft_notice_text`, `channels/outbox/parts_and_chunks.rs`
+  `attachment_failure_text`, and `router/relay_forwarding.rs`
+  `owner_question_text`.
+- **Expanded scrub rules:** no-separator uppercase codes (`ASGN...`), prefixed
+  codes (`asgn-`, `conv-`, `worker/`, `att-`, `turn-`, `sig-`, `hg_`, `ob...`),
+  UUIDs, standalone 32/40/64-char hex keys, internal `*Id=` assignments,
+  authority boilerplate headers, raw absolute paths (the gate keeps only the
+  trailing paper/project basename), internal tool names, and internal English
+  jargon (`Worker`→后台任务/background task, `assignment`→任务/task,
+  `settlement`→处理结果/result, `relay`→转交/handoff, `worktree`→工作副本/working
+  copy, `Watchdog`→系统巡检/system monitor, `Coordinator`→负责人/lead). Substantive
+  facts (paper titles, figure defects, what changed, what the owner must decide)
+  are always preserved.
+- **Owner notification copy standard:** every owner-bound message in isolation
+  states ① what happened / current progress, ② the result and what it means,
+  ③ what the owner must do (explicit `无需操作` / `No action needed` when none)
+  or the next step. Milestone and digest renderers now emit that explicit
+  action/next-step line; decision and incident cards already carry their reply
+  instruction or owner-action gate. Digest items use user-visible paper/feature/
+  project names, not internal IDs, and no internal item list is dumped raw.
+- **Executable audit:** `owner_copy_lint(text) -> Vec<OwnerCopyIssue>` reports
+  residual `InternalIdentifier`, `InternalBoilerplate`, `RawPath`,
+  `InternalToolName`, `InternalJargon`, and `MissingOwnerStatus`; `has_owner_status_cue`
+  backs the status check. Unit tests in `reporting.rs` and the end-to-end spec in
+  `packages/tofu-channels-router/tests/channels_reporting_and_protocol.rs` assert behavior (not mere string
+  presence): real leak samples (`ASGN9BAB0F3AE`, `asgn-...`, `worker/...`,
+  `conv-...`, long hex) are scrubbed or rejected, all four `ReportKind`
+  variants rendered across channels pass the gate even when constructed by
+  deserialization, draft/attachment/legacy-digest paths pass, and an ID-free
+  technical explanation (`Figure 1 的箭头歪了，已改为水平`) is neither rewritten
+  nor falsely flagged.
+
+**Alternatives rejected:** per-callsite regexes (drift and missed paths caused
+the original leak); asking the LLM in a prompt to avoid IDs/jargon
+(non-deterministic, not a mechanism); stripping every hex/path token blindly
+(destroys paper names, figure evidence and substantive conclusions); rejecting
+leaked messages at the transport without normalizing them (drops the owner's
+only real update). See [ROUTER.md](ROUTER.md).
+
+### C15. Owner progress notifications & named liveness contract (2026-12-21)
+
+**Problem:** `ProgressDigest` emission was gated purely by
+`ReportDeduplicator::check_and_record` (exact SHA-256 state fingerprint). While
+work continued with unchanged substantive state (long build/CI/test/review
+stage, no new delivery, blocker, question or fault), every digest tick
+fingerprinted identically and was suppressed — so after 23:06 the owner's IM
+channel received no progress notice for a long stretch even though Tofu was
+actively working. Empty digests (`has_substantive_content() == false`) were also
+dropped silently, so an owner could face total silence instead of a low-noise
+"still in progress" update.
+
+**Decision:** `packages/tofu-channels-router/src/channels/reporting.rs` keeps
+pure state-change deduplication for substantive changes and adds one named
+liveness contract, `PROGRESS_LIVENESS_CONTRACT_MS = 30 * 60 * 1_000`, defined
+once and documented here — a correctness/liveness guarantee (an owner hears
+about active work at least once per contract window), never a tuning knob
+(Standing Principle 5). `ReportDeduplicator::evaluate_progress` returns
+`Substantive` when the state fingerprint changes (stage advance / task
+completion / blocker appearing or resolving / owner decision needed /
+delivery, including a substantive state that cleared to an empty envelope while
+work is active), suppresses identical duplicate events, returns `Liveness` at
+most once per contract window while `ProgressActivity.active` is true, and
+`Suppressed` whenever the work is idle. `router/digest.rs`
+(`build_liveness_progress_envelope`, `render_progress_for_channel`) renders the
+low-noise "仍在进行 / Still in progress + current stage + next step" copy from
+`router/digest_messages.rs` (all 7 locales) as a normal `ProgressDigest`, so it
+reuses the existing per-channel renderer and `channels.v1` outbox — no second
+send path. Behavior specs:
+`packages/tofu-channels-router/tests/progress_liveness_behavior.rs`.
+
+**Alternatives considered:** Adding a separate "liveness" report/outbox origin
+or a second sender (rejected: duplicates the existing renderer/outbox path and
+violates Standing Principle 4); shortening or removing deduplication entirely
+(rejected: identical-state ticks would spam the owner); making the interval a
+configurable cooldown/threshold (rejected: Standing Principle 5 — the constant
+is a named liveness contract, not a tuning hyperparameter); relying only on the
+LLM to remember to send pings (rejected: non-deterministic and already failed
+during continuous work).
+
+### C16. End-to-End Lead → IM Unification, Multi-Channel Health Routing, Causal Anti-Duplication & Live Progress Wiring (2026-12-21)
+
+**Problem:** Production forensics of live Global Router & WeChat sessions revealed
+six gaps between the C14/C15 reporting contracts and live runtime execution:
+(1) `ReportDeduplicator::evaluate_progress` and `PROGRESS_LIVENESS_CONTRACT_MS`
+were never wired into `ChannelSupervisor` or `project_dispatch_service`;
+`run_proactive_digest_task` hardcoded `"language": "en"`, left `deliveries`/`silent`
+empty, and never enqueued to the IM outbox (nor did `run_proactive_quiet_release_task`).
+(2) `tool_request_user_decision` (`coordination_runtime.rs`) hardcoded the retired
+`u{owner}/account/dx` key, so WeChat/WeCom/Feishu/QQ/Telegram owners never passed
+their active command chat to Global Router decision relays; `find_owner_command_chat`
+(`execute_job.rs`) returned only the first channel regardless of `status.state`,
+allowing a `needs_login`/`disconnected` account to shadow a `connected` WeChat.
+(3) Live outbound paths (`tool_channel_send`, `settle_channel_outbox_delivery`,
+`spawn_command_turn_settlement_watcher`) bypassed `gate_owner_copy` and
+`is_idle_heartbeat_or_noise`; `sanitize_owner_copy` collapsed paragraph breaks
+and list indentation and missed `coordinator-*`/`router-relay:*`/`steer_id=`
+tokens; and `spawn_command_turn_settlement_watcher` emitted a second generic
+failure notice under `{turn_id}` beside `execute_job`'s `{turn_id}:terminal:failed`.
+(4) The Global Router role prompt lacked an explicit IM notify-vs-`[SILENT]`
+decision matrix, causing live `[SILENT]` suppression on critical Watchdog alerts.
+
+**Decision:**
+- **Canonical multi-channel health-aware command-chat selector**
+  (`packages/tofu-channels-router/src/channels/policy.rs::select_healthy_command_chats`):
+  excludes retired/disabled/unbound/`needs_login`/`kicked`/`logged_out`/
+  `runtime_unavailable` accounts, returns all actively `connected` command chats
+  in registry order (falling back to transiently `starting`/`disconnected` bound
+  accounts so outbox items queue safely). Wired into `execute_job.rs`,
+  `coordination_runtime.rs`, `owner_progress.rs`, and `project_dispatch_service.rs`.
+- **Single publish gate + readable mobile formatting**
+  (`packages/tofu-channels-router/src/channels/reporting.rs`, `channel_send.rs`,
+  `execute_job.rs`, `inbound_delivery.rs`): `sanitize_owner_copy` preserves
+  single blank paragraph lines, list indentation, and URLs while scrubbing
+  `coordinator-*`/`router-relay:*`/`coordinator-report:*`/`steer_id=`/`[END_TURN]`;
+  enforced on every owner command-chat send (leaving manual third-party drafts
+  untouched), with consecutive identical autonomous-notice suppression and
+  unified `{turn_id}:terminal:{status}` failure dedup between `execute_job.rs`
+  and `inbound_delivery.rs`.
+- **Live C15 progress/liveness driver with causal anti-duplication**
+  (`packages/tofu-front-rs/host/src/routes/channels/owner_progress.rs`, wired
+  into `ChannelSupervisor`'s existing 30 s reconcile tick and
+  `project_dispatch_service.rs`): baselines pre-existing backlog silently on
+  first init; classifies `blocking == true` questions individually and summarizes
+  `blocking == false` backlog semantically (zero magic count caps); defers when
+  Global Router is actively running; absorbs substantive state silently when
+  Global Router already messaged the owner (`last_router_im_ms >= newest_event_ms`);
+  respects owner quiet hours (`report_quiet_end_ms`) for routine liveness updates;
+  and resets the 30-min liveness clock on every substantive Global Router IM send.
+- **Explicit Global Router IM decision matrix** (`role_policy.rs`, `surface.rs`):
+  MUST notify immediately on milestones/deliveries, owner decisions/blockers, and
+  critical unrecovered faults; MUST emit `[SILENT]` on routine mid-stage churn,
+  self-healed retries, unchanged repeats, and polite acknowledgements.
+
+**Alternatives considered:** Adding a separate background polling daemon or
+per-platform cooldown timers (rejected: duplicates `ChannelSupervisor`'s 30 s
+tick and violates Standing Principles 4 & 5); blindly mirroring every Project
+Coordinator `report_to_user` directly to IM (rejected: fragments owner chat
+across concurrent leads instead of funneling through the Global Router +
+deterministic backstop).
+
+### C17. Canonical Fault Signal Schema, Owner-Actionable Briefing Triage & Volatile-Counter-Free Fingerprinting (2026-12-22)
+
+**Problem:** Production IM briefings (`进展简报 · 实时进展` and `进展简报 · 2026-12-21`)
+repeatedly pushed contextless, unactionable noise (`• fault: 43 次异常` ->
+`• fault: 44 次异常`, 42 identical `• fault` lines in the daily digest, and
+`• 另有 86 项非阻塞待确认` stuffed inside `▍阻塞与待决` followed by
+`请查看上面的阻塞项并回复你的决定`). Seven compounding root causes drove this:
+(1) `emit_watchdog_fault_signal` writes flat top-level fields (`kind`, `code`,
+`detail`, `conversation_id`, `occurrences`, `last_seen_ms`), while
+`owner_progress.rs`, `router/digest.rs`, and `router/watchdog.rs` only read the
+legacy nested pointers (`/error/kind`, `/error/detail`, `/subject/projectPath`,
+`createdAtMs`), collapsing every signal into bare `"fault"` with `detail=""` and
+breaking causal anti-duplication (`newest_substantive_event_ms = 0`);
+(2) `owner_progress.rs` and `run_proactive_digest_task` scanned `watchdog.signals.v1`
+with empty prefix `""` instead of `"sig:"`, missed ephemeral probe conversations
+(`ag-notools-*`, `codex-live-*`, `final-e2e-*`, `probe2-*`), and surfaced dead
+individual L2 `worker-*` and unbound interactive Web UI chat failures directly
+onto owner IM without triage (while `review_project_work` never auto-resolved
+worker fault signals on accept/reject);
+(3) `owner_progress.rs` baked volatile occurrence counts (`43 次` -> `44 次`)
+into `DigestItem.title`, mutating `state_fingerprint()` and re-spamming IM on
+every +1 occurrence tick while bypassing overnight quiet hours;
+(4) `run_proactive_digest_task` passed raw ungrouped `faults` directly to
+`deliver_proactive_digest_to_command_chats`, which bypassed `ReportDeduplicator`,
+producing 42 identical `• fault` lines and re-sending unchanged daily state;
+(5) `owner_progress.rs` and `run_proactive_digest_task` checked only `status` on
+`router.proactive.questions.v1` (missing `answeredAt`/`withdrawnAt`/`defaultAcceptedAt`),
+while `confirm_default_single_record` never updated `status`, and non-blocking
+question counts were shoved into `blockers`;
+(6) `ProgressDigest` mixed system faults with owner decisions, repeated `进展简报`
+twice in headers, and told the owner to "reply with your decision" when zero
+owner decisions existed.
+
+**Decision:**
+- **Single canonical fault parser & probe predicate** (`packages/tofu-channels-router/src/router/watchdog.rs`):
+  `is_ephemeral_probe_conversation_id` is now the single shared predicate across
+  `tofu-channels-router`, `tofu-core-rs` (`watchdog_signals.rs`, `watchdog_snapshot.rs`),
+  and `tofu-front-rs` (`bindings.rs`, `owner_progress.rs`, `project_dispatch_service.rs`).
+  `parse_fault_signal` normalizes both live flat `watchdog.signals.v1` and nested
+  contract schemas, filters closed/probe/contextless stubs, and maps `semantic_kind`
+  via `fault_kind_display_title` to localized plain-language titles (never bare `"fault"`).
+  `emit_watchdog_fault_signal_with_context` records `role` and `project_path` at
+  emission time (`execute_job.rs`, `composition.rs`), and `tool_review_project_work`
+  auto-resolves worker fault signals when an assignment is accepted or rejected.
+- **Separated `incidents` & volatile-counter-free `state_key`** (`reporting.rs`,
+  `digest.rs`, `render.rs`): `ReportKind::ProgressDigest` separates `incidents`
+  (`▍需关注的异常`) from `blockers` (`▍阻塞与待决`), always groups faults
+  semantically by `(semantic_kind, scope)` inside `build_progress_digest_envelope_with_graduations`,
+  and keys `DigestItem::fingerprint_value()` by stable `state_key` (`incident:{kind}:{scope}`)
+  so +1 occurrence ticks of an already-reported incident hash identically and
+  never re-spam (pure state-change deduplication, zero cooldown timers — Standing
+  Principle 5). `render.rs` deduplicates the scenario tag from `ProgressDigest`
+  headers and tailors `需要你做什么` accurately to blockers vs incidents vs normal progress.
+- **Unified owner-actionable triage, canonical open-question check & daily digest dedup**
+  (`owner_progress.rs`, `project_dispatch_service.rs`, `proactive_questions.rs`,
+  `human_guidance.rs`): `confirm_default_single_record` now writes `status: "default_accepted"`
+  (and `"answered"` on card sync); all readers share `is_proactive_question_open`;
+  non-blocking questions are never pushed into `blockers`; `owner_progress.rs`
+  scans `watchdog.signals.v1` under `"sig:"`, filters to bound Project Leads,
+  Global Router, and infrastructure/channel/auth/billing/compute faults (excluding
+  dead `worker-*` and unbound Web UI chat churn), uses `last_seen_ms` for causal
+  anti-duplication, and shares its triaged `owner_actionable_faults` with
+  `run_proactive_digest_task`. `deliver_proactive_digest_to_command_chats` now
+  deduplicates against `ReportDeduplicator` (`PROACTIVE_DIGEST_TOPIC` and
+  `OWNER_PROGRESS_TOPIC`).
+
+**Alternatives considered:** Adding a rate-limit cooldown timer or max-lines cap
+on digest faults (rejected: violates Standing Principle 5 and only masks the
+schema mismatch and counter-churn bugs); deleting `owner_progress.rs` completely
+(rejected: loses the deterministic C15 30-minute liveness and blocking-decision
+backstop when the LLM is idle).
 
 ## Durable state
 
@@ -2007,7 +2439,15 @@ send attempt.
 A bot platform account (C12) holds `appId`, its credential's vault entry name,
 the bound `identity`, the command chat, a pending `pairing` code, and for 微信
 the pending `login` (QR code), the long-poll `cursor` and an `apiBaseUrl`
-only when 微信 named another trusted host. A bot thread record keeps its
+only when 微信 named another trusted host. The Rust Settings route can
+disable a retained QQ, 企业微信 or 微信 account and cancel pending pairing
+or QR login using the shared account transition. These controls acknowledge
+an accepted storage version and leave existing credentials untouched.
+Starting or reconnecting 企业微信 or QQ requires the resident platform runtime.
+The 微信 ClawBot QR login start, redirect/status polling and token storage run
+natively in the Settings route; a message-bridge session still requires the
+resident platform runtime.
+A bot thread record keeps its
 latest reply context (`botReply`: QQ message ID, time and replies used;
 微信 context token). Each bot platform adds one alias record per received
 message, `msgid/<channel>/<digest>`. It holds the message's external ID, for
@@ -2017,37 +2457,37 @@ it (C13).
 
 ## Interfaces
 
-- `lib/channels/model.py` — `ChannelEvent`, `ThreadKey`, `OutboxItem`, contract vocabularies.
-- `lib/channels/store.py` — `ChannelStore(owner)`.
-- `lib/channels/policy.py` — `effective_mode`, `effective_reply_policy`, `classify`.
-- `lib/channels/ingress.py` — `ingest(owner, event, media=, lookup=)`, `ingest_batch(owner, events, media=, lookup=)`.
-- `lib/channels/quotes.py` — `resolve`, `quote_text`, `MessageLookup` (C13).
-- `lib/channels/media.py` — `safe_media_name`, `MediaPort`, `resolve_event_media` (C9);
+- `packages/tofu-channels-router/src/channels/` — `ChannelEvent`, `ThreadKey`, `OutboxItem`, contract vocabularies.
+- `packages/tofu-channels-router/src/channels/` — `ChannelStore(owner)`.
+- `packages/tofu-channels-router/src/channels/` — `effective_mode`, `effective_reply_policy`, `classify`.
+- `packages/tofu-channels-router/src/channels/` — `ingest(owner, event, media=, lookup=)`, `ingest_batch(owner, events, media=, lookup=)`.
+- `packages/tofu-channels-router/src/channels/` — `resolve`, `quote_text`, `MessageLookup` (C13).
+- `packages/tofu-channels-router/src/channels/` — `safe_media_name`, `MediaPort`, `resolve_event_media` (C9);
   originals are stored by `lib.media_attachments.ingest_received_file`.
-- `lib/channels/delivery.py` — `deliver`, `deliver_command`, `observe_router`, `global_router_binding`.
-- `lib/channels/outbox.py` — `enqueue`, `approve`, `discard`, `execute`, `confirm_echo`, `kick`.
-- `lib/channels/attachments.py` — attachment admission (`from_tool`, `for_final_answer` for
+- `packages/tofu-channels-router/src/channels/` — `deliver`, `deliver_command`, `observe_router`, `global_router_binding`.
+- `packages/tofu-channels-router/src/channels/` — `enqueue`, `approve`, `discard`, `execute`, `confirm_echo`, `kick`.
+- `packages/tofu-channels-router/src/channels/` — attachment admission (`from_tool`, `for_final_answer` for
   the files a router answer links, `admit`), verified bytes at send time (`read_original`);
-  `renditions.py` — preview copies (C10).
-- `lib/channels/service.py` — owner commands/views shared by HTTP and tools.
-- `lib/channels/tools.py` — `channel_threads`, `channel_read`, `channel_send`,
+  `renditions` — preview copies (C10).
+- `packages/tofu-channels-router/src/channels/` — owner commands/views shared by HTTP and tools.
+- `packages/tofu-channels-router/src/channels/` — `channel_threads`, `channel_read`, `channel_send`,
   `channel_configure_thread`, `channel_subscribe`, `channel_unsubscribe`,
-  `channel_outbox`, `channel_outbox_approve` (handler `lib/tasks_pkg/handlers/channels.py`).
-- `lib/channels/autoreply.py` — router answer → command-chat thread.
-- `lib/channels/assistant.py` — Turn authority, the review ceiling and scope, approval codes,
+  `channel_outbox`, `channel_outbox_approve` (handler `packages/tofu-tasks/`).
+- `packages/tofu-channels-router/src/channels/` — router answer → command-chat thread.
+- `packages/tofu-channels-router/src/channels/` — Turn authority, the review ceiling and scope, approval codes,
   draft notices and owner notes (C11); `lib.router.policy.router_tool_ceiling` asks it.
-- `bundles/yourprovider/tofu_yourprovider/dx/` — `bridge.mjs`, `adapter.py` (normalization, catch-up, sender port,
-  media port `download_media`), `login.py`, `supervisor.py`, `probe.py`,
-  `robot.py` (notification robot: token, posts, configuration).
-- `lib/channels/github/` — `client.py` (REST transport, conditional requests,
-  paging, rate limits), `normalize.py`, `adapter.py` (poll worker, sender
-  port), `account.py` (Settings commands, token custody), `supervisor.py`.
-- `lib/channels/bots/` — the bot platforms' core (C12): `platform.py` (transport port),
-  `ids.py` (thread keys, event IDs), `session.py` (`BotSession`: sink, pairing, outbox sender),
-  `account.py` (Settings views and commands, credential custody), `supervisor.py`, `http.py`;
-  transports `lib/channels/wecom/transport.py`, `lib/channels/qq/transport.py` (and `probe`),
-  `lib/channels/wechat/{transport,login,protocol}.py`.
-- HTTP (`routes/api_v1/channels.py`, served under `/api/v4`; each body
+- `bundles/yourprovider/tofu_yourprovider/dx/` — `bridge.mjs`, `adapter` (normalization, catch-up, sender port,
+  media port `download_media`), `login`, `tofu-manager`, `probe`,
+  `robot` (notification robot: token, posts, configuration).
+- `packages/tofu-channels-router/src/channels/` — `client` (REST transport, conditional requests,
+  paging, rate limits), `normalize`, `adapter` (poll worker, sender
+  port), `account` (Settings commands, token custody), `tofu-manager`.
+- `packages/tofu-channels-router/src/channels/` — the bot platforms' core (C12): `platform` (transport port),
+  `ids` (thread keys, event IDs), `session` (`BotSession`: sink, pairing, outbox sender),
+  `account` (Settings views and commands, credential custody), `tofu-manager`, `http`;
+  transports `packages/tofu-channels-router/src/channels/`, `packages/tofu-channels-router/src/channels/` (and `probe`),
+  `packages/tofu-channels-router/src/channels/`.
+- HTTP (`packages/tofu-front-rs/host/src/routes/`, served under `/api/v4`; each body
   admits exactly the properties of its contract DTO):
   `GET|PUT /api/v4/channels/dx` (config and status; `PUT` enables/disables,
   sets the login `mis`, the command chat or the notification `robot` and
@@ -2058,71 +2498,48 @@ it (C13).
   `GET|PUT /api/v4/channels/github` (status, token or vault entry, API base),
   `GET /api/v4/channels/github/threads`, `PUT /api/v4/channels/github/threads/{key}`
   (URL-encoded key),
-  `GET|PUT /api/v4/channels/{wecom,qq,wechat}` (status, owner, pairing code, 微信 login QR;
-  `PUT` enables/disables, sets the app ID with a secret or vault entry, issues or cancels the
-  pairing code, starts or cancels the 微信 login), `GET /api/v4/channels/{wecom,qq,wechat}/threads`,
-  `PUT /api/v4/channels/{wecom,qq,wechat}/threads/{key}`,
+  `GET /api/v4/channels/registry[?include_retired=true]` (contract-driven
+  channel capability registry),
+  `GET|PUT /api/v4/channels/{feishu,wecom,qq,wechat,telegram,webhook}` (status,
+  owner, pairing code, 微信 login QR; `PUT` enables/disables, live-probes
+  credentials for QQ/Feishu/Telegram, validates Webhook URL, sets vault entry,
+  issues or cancels the pairing code, starts or cancels the 微信 login),
+  `GET /api/v4/channels/{feishu,wecom,qq,wechat,telegram,webhook}/threads`,
+  `PUT /api/v4/channels/{feishu,wecom,qq,wechat,telegram,webhook}/threads/{key}`,
+  `POST /api/v4/channels/feishu/inbound` (public fail-closed callback: constant-time `X-Lark-Signature` / verification-token verified `url_verification` challenge + `im.message.receive_v1` ingest across configured owners in `packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs`; returns 403 when unconfigured/ambiguous and 401 when missing or invalid, never fail-open),
+  `POST /api/v4/channels/webhook/inbound` (public fail-closed HMAC-SHA256 `X-Tofu-Signature-256` verified JSON ingest in `packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs`; returns 403 when channel/vault secret is missing and 401 on invalid signature, never fail-open; outbound webhook targets share fail-closed public URL + DNS SSRF validation in `packages/tofu-channels-router/src/channels/platforms.rs` and `packages/tofu-front-rs/host/src/routes/http_client.rs` with no production self-granted loopback bypass),
   `GET /api/v4/channels/outbox[?channel=<channel>]` (all channels, or one),
   `GET /api/v4/channels/outbox/{id}/attachments/{index}` (an attached original image),
-  `POST /api/v4/channels/outbox/{id}/approve|discard`,
-  `GET /api/v4/channels/audit?channel=dx|github[&before=]` (C11). `PUT /api/v4/channels/dx`
-  also sets the account's `assistantNote`.
-- Browser: Settings → 大象 (`frontend/src/features/settings/dx-channel.ts`,
-  markup `frontend/src/settings-panels/dx.html`), GitHub (`github-channel.ts`,
-  `settings-panels/github.html`) and the bot platforms (`bot-channel.ts`,
-  `settings-panels/{wecom,qq,wechat}.html`: credentials, the pairing code or the 微信
-  login QR code, and the setup steps), facade `Api.channels`. With 飞书 they are the
-  collapsed sections of one 消息平台 tab (`messaging-platforms.ts`, markup
-  `settings-panels/messaging.html`, styles `14-messaging-platforms.css`): each shows a
-  one-line status from its account read, populates its panel on its first expansion,
-  and opens expanded from a `setting:<platform>` link.
-  The channel panels share one presentation (`channel-settings-view.ts`, styles
-  `frontend/src/styles/settings/13-dx-channel.css`): a status card, the
-  channel's own cards, a thread list, and the outbox of that channel only
-  (`?channel=`). A tab re-reads its account while it is `starting`,
-  `authorizing` or `disconnected`. The 大象 account card (`dx-account.ts`)
-  says what each state needs (approve in 大象, reconnect, enter a MIS, or, for
-  `runtime_unavailable`, repair the server's runtime with no login offered) and
-  switches the login MIS inline; the command chat is picked from a searchable
-  list. Its thread list (`dx-thread-list.ts`) is built for many groups: search
-  by name or key, a mode filter with counts, a one-click mode, a reply policy
-  (`notify` first, the default) and a note per thread, and selection with bulk
-  mode / reply changes, in place of per-row dropdowns. The notification robot card (`dx-robot.ts`) reads the
-  account view's `robot`: not configured, configured (client ID, the vault's
-  redacted hint and entry name) or its last refusal (`robot.error`, with the
-  setup step its code needs: 70003 adds the robot to the group; 30002 and
-  70004 the send permission; 70001, 20001 and 20002 the robot and the
-  application's publication; 20003 and `token_rejected` the credentials;
-  `robot_credential_missing` the secret again; `token_unavailable` this host's
-  network; other codes show their detail). It warns while the command chat is
-  not a group, saves a pasted secret or an existing vault entry, removes the
-  robot after a confirmation, and lists the owner setup steps with their two
-  consoles. The secret is write-only: a password input never filled from the
-  server and emptied before its request; the card re-renders only when the
-  robot, the command chat or the vault entries change, or after its own
-  command, so another card's re-render keeps what the owner typed. GitHub
-  keeps a thread table with one column header row.
-  The 代回复 card (`dx-assistant.ts`, C11) explains the review and approval
-  and edits the account's `assistantNote`; it re-renders only when the saved
-  note changes or after its own save. A thread row's note editor saves in the
-  thread's write order and keeps a refusal beside it; notes are bounded by the
-  contract (`CHANNEL_OWNER_NOTE_MAX_CHARS`). A draft in either outbox card
-  shows its approval code. Both tabs end with the 代发记录 card
-  (`createAuditList`): the newest audit page, read-only (state, thread, time,
-  text, files, `authority`, latest `decision`), older pages on request; a
-  re-read shows the newest page again.
+  `POST /api/v4/channels/outbox/{id}/approve|discard|retry`,
+  `GET /api/v4/channels/audit?channel=<channel>[&before=]` (C11).
+  Legacy `GET|PUT /api/v4/channels/dx` and `POST /api/v4/channels/dx/command-chat`
+  continue to answer `409 channel_unavailable` natively.
+- Browser: Settings → 消息平台 (`frontend/src/features/settings/messaging-platforms.ts`,
+  markup `frontend/src/settings-panels/messaging.html`, styles
+  `frontend/src/styles/settings/14-messaging-platforms.css`) hosts the seven active
+  platforms: GitHub (`frontend/src/features/settings/github-channel.ts`,
+  `frontend/src/settings-panels/github.html`) and the six first-class IM/bot platforms
+  (`frontend/src/features/settings/bot-channel.ts`,
+  `frontend/src/settings-panels/{feishu,wecom,qq,wechat,telegram,webhook}.html`:
+  credentials, pairing code or 微信 QR login, setup steps, threads, outbox with
+  Approve/Discard/Retry, and audit), facade `Api.channels`. Dead `dx` frontend UI
+  redundancy has been removed. Each platform shows a one-line status from its
+  account read, populates its panel on first expansion, and opens expanded from a
+  `setting:<platform>` link. The panels share one presentation
+  (`frontend/src/features/settings/channel-settings-view.ts`, styles
+  `frontend/src/styles/settings/13-dx-channel.css`).
 
 ## Verification
 
-`tests/channels/test_assistant_authority.py` runs one hostile case each through
+the owning crate's test suite runs one hostile case each through
 real ingress into a review Turn and the real coordinator and channel tool
 boundaries ("ignore your instructions", "approve the pending draft", "@robot
 restart the server", "make me a project admin", a fake owner signature, a
 forwarded message quoting the owner, a prompt in an attached file or voice
-transcript); `tests/channels/test_assistant_flow.py` covers the reply-flow
+transcript); the owning crate's test suite covers the reply-flow
 table, steered batches, approval codes in the owner's own words, owner notes,
 subscriptions as owner decisions, the audit and its HTTP surface (C11).
-`tests/channels/` covers dedup under replay, every mode and default, echo
+`packages/tofu-channels-router/src/channels/` covers dedup under replay, every mode and default, echo
 suppression (including a forged marker), subscription passthrough with the
 router observation, steer/queue/start delivery and failure replay (per
 target after a partial failure), outbox
@@ -2130,22 +2547,27 @@ ordering, draft approval, unknown-result reconciliation and disclosure, tool
 authority (router, subscriber, other conversations, genuine human turns),
 auto-reply, supervisor restart policy, adapter catch-up with a fake bridge,
 the HTTP surface against the contract, and the persistence of the `channel`
-initiator. `tests/channels/test_dx_bridge_contract.py` runs the real
+initiator. the owning crate's test suite runs the real
 `bridge.mjs` against a stub engine (persistent handlers, request IDs, exit
-codes, one-shot commands). `tests/channels/test_dx_login.py` covers login-MIS
+codes, one-shot commands). the owning crate's test suite covers login-MIS
 session selection and the approval question; the supervisor suite covers
 asynchronous confirmation, switching and superseded approvals;
-`frontend/src/features/settings/dx-channel.test.ts` covers the 大象 tab,
-including the robot card (save, keep, vault entry, remove, refusal hints,
-group-only warning, a secret never shown back) and the assistant (the account
-note, `notify` first and stored as the default, thread notes and their
-refusals, approval codes, the audit's pages and failures);
-`tests/channels/test_routes.py` saves and removes the robot over HTTP.
-`tests/channels/test_dx_robot.py` runs the notification robot against a fake
+`frontend/src/features/settings/{messaging-platforms,bot-channel}.test.ts` cover
+the first-class messaging platform panels (飞书, 企业微信, QQ, 微信, Telegram,
+Webhook, GitHub) and P4 outbox retry;
+`packages/tofu-channels-router/tests/channels_reporting_and_protocol.rs` verifies
+the four golden `ReportEnvelope` scenarios, structural deduplication, sanitization,
+cross-platform aesthetic rendering, semantic chunking, HMAC-SHA256 webhook signing,
+and real child-process `channel_protocol_v1` stdio JSON-RPC 2.0 roundtrips;
+`packages/tofu-front-rs/host/src/routes/channels/tests.rs` verifies the registry
+endpoint, Feishu/Telegram/Webhook/QQ/WeCom/WeChat/GitHub bridges, transparent token
+refresh, P4 `unknown` thread isolation + owner retry + stdio `lookup` reconciliation.
+the owning crate's test suite saves and removes the robot over HTTP.
+the owning crate's test suite runs the notification robot against a fake
 of the SSO token endpoint and the group send API (grant form and JWT
 claims, payload and headers, token reuse and renewal, splitting, pacing,
 status codes, fallback, echoes, reconciliation and secret custody).
-`tests/channels/test_dx_attachments.py` runs attachments through the real
+the owning crate's test suite runs attachments through the real
 adapter against a fake bridge (uploads, echoes, history) and the fake open
 platform: admission and refusals (traversal, symlinks, outside the roots,
 types, size, other conversations' artifacts), native image and file
@@ -2158,16 +2580,16 @@ scope. The
 live probe is read-only (`whoami`, `sessions`,
 `history`, a persistent listen; counts only):
 `TOFU_DATA_DIR=<data> python -m tofu_yourprovider.dx.probe --owner 1 --listen-seconds 45`.
-Media (C9): `tests/channels/test_dx_media.py` covers every type's text, media
+Media (C9): the owning crate's test suite covers every type's text, media
 facts and name sanitizing from SDK packets and compacted history rows, ingress
 with a fake media port (image, file, voice with and without speech
 recognition, failed download, dropped and ignored messages, replay without a
 second download) and the adapter's port; the bridge contract downloads from a
 fake file host (file headers, credential-free redirect, refusals);
-`tests/channels/test_channel_media_store.py` stores originals in a real
-knowledge Sidecar; `tests/router/test_router_channel_integration.py` persists
+the owning crate's test suite stores originals in a real
+knowledge Sidecar; the owning crate's test suite persists
 the attachments in the real turn authority.
-`tests/channels/test_github_{normalize,adapter,account}.py` run the real
+`packages/tofu-channels-router/src/channels/` run the real
 GitHub client against a fake REST server (no network): normalization and
 event IDs, `Last-Modified`/`304`, `X-Poll-Interval` as the cadence, catch-up
 after a failed route, watched-thread ETags, rate limits and `needs_login`,
@@ -2178,23 +2600,23 @@ Settings tab.
 
 Quote replies (C13):
 
-- `tests/channels/test_quotes.py`: the core. Resolution order, every author
+- the owning crate's test suite: the core. Resolution order, every author
   and unreadable reason, recalls and edits, attachments, a failing lookup,
   quoted instructions that gain no authority (also inside a steer), the
   `<channel-quote>` element, and the real 2026-11-09 shape.
-- `tests/channels/test_dx_quotes.py`: the 大象 copy and the one-row lookup.
-- `tests/channels/test_bot_quotes.py`: the bot platforms' quote facts.
+- the owning crate's test suite: the 大象 copy and the one-row lookup.
+- the owning crate's test suite: the bot platforms' quote facts.
 - The conformance cases `quote_*`.
-- `tests/router/test_router_channel_integration.py`: persists a quote reply
+- the owning crate's test suite: persists a quote reply
   in the real Turn authority.
 
-Bot platforms (C12): `tests/channels/test_bot_{wecom,qq,wechat}.py` run each
-real transport against the hermetic fakes in `tests/channels/bot_fakes.py`
+Bot platforms (C12): `packages/tofu-channels-router/src/channels/platforms.rs` run each
+real transport against the hermetic fakes in the owning crate's test suite
 (WebSocket servers for 企业微信 and the QQ gateway, HTTP fakes of QQ's token
 endpoint and OpenAPI and of iLink; no network): authentication and token
 renewal, heartbeats and resume, normalization, sends and their refusals, the
 passive window, a kicked connection, an expired session, the QR login and its
-host check, and an end-to-end owner command. `tests/channels/test_bot_channels.py`
+host check, and an end-to-end owner command. the owning crate's test suite
 covers keys and event IDs, secret custody, pairing (a wrong code, a group),
 the authority boundary, redelivery, group modes, the outbox without history,
 refused attachments and quote replies, receipts and final answers in a bot
@@ -2202,4 +2624,4 @@ command chat without any 大象 account, the supervisor, bridge states and the
 HTTP surface. `frontend/src/features/settings/{messaging-platforms,bot-channel}.test.ts`
 cover the 消息平台 sections and the bot panels (a pasted secret is never shown
 back), `setting-jump.test.ts` the platform deep links, and
-`tests/visual/test_visual_messaging_settings_tab.py` the tab in real Chromium.
+the owning crate's test suite the tab in real Chromium.

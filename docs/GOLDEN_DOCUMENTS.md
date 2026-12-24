@@ -12,10 +12,10 @@ runner reports no difference beyond the tolerance list below.
 | Tolerance list (machine-readable) | [`tests/fixtures/golden_documents/tolerances.json`](../tests/fixtures/golden_documents/tolerances.json) |
 | Public inputs and expected outputs | `tests/fixtures/golden_documents/{inputs,expected}/` |
 | Private inputs and expected outputs | `data/golden_documents/{inputs,expected}/` of the main checkout (gitignored) |
-| Runner | [`scripts/golden_documents.py`](../scripts/golden_documents.py) |
-| Executable specification | [`tests/golden_documents/test_golden_document_corpus.py`](../tests/golden_documents/test_golden_document_corpus.py) |
-| Inert, single-operation candidate checker (not a Rust producer) | [`tests/golden_documents/check_rust_document_candidate.py`](../tests/golden_documents/check_rust_document_candidate.py), [`test_rust_document_candidate.py`](../tests/golden_documents/test_rust_document_candidate.py) |
-| How the synthetic inputs were made | [`tests/fixtures/golden_documents/synthetic/build_inputs.py`](../tests/fixtures/golden_documents/synthetic/build_inputs.py) |
+| Runner | `scripts/` |
+| Executable specification | the owning crate's test suite |
+| Inert, single-operation candidate checker (not a Rust producer) | the owning crate's test suite, `test_rust_document_candidate` |
+| How the synthetic inputs were made | the owning crate's test suite |
 
 ## Operations
 
@@ -39,15 +39,15 @@ referenced from it as `{"$blob": "<relative path>", "kind": "<kind>"}`.
 
 The manifest lists 21 cases (60 operations; 15 public, 6 private). Each case names its features and
 the existing tests it mirrors (`mirrors`), so the corpus carries the cases
-`tests/slides`, `tests/pdf_parser` and `tests/doc_parser` exercise as frozen
+the owning crate's test suite and the owning crate's test suite exercise as frozen
 documents rather than as in-test constructions.
 
 - **Synthetic, committed** (project-owned): a DOCX with tables, merged cells,
   CJK and a long body (complete and budgeted extraction); the hostile-markup,
-  hyperlink, table, chart and picture PPTX of `test_import_pptx_fidelity.py`;
+  hyperlink, table, chart and picture PPTX of `test_import_pptx_fidelity`;
   the 200-slide PPTX of the truncation tests; the bounded-pages PDF and the
-  figure/table-caption PDF of `test_pdf_classic_bounds.py` and
-  `test_figure_table_demand.py`; a PPTD deck with gradient, shadow, connector,
+  figure/table-caption PDF of `test_pdf_classic_bounds` and
+  `test_figure_table_demand`; a PPTD deck with gradient, shadow, connector,
   image, table and charts that exports with embedded fonts.
 - **Public real-world, committed**: unmodified copies, each with its source
   URL, licence and licence evidence in the manifest's `origin`:
@@ -76,17 +76,17 @@ digest.
 ## Implementation protocol
 
 ```
-python3 scripts/golden_documents.py check [--impl-cmd 'CMD {op} {input} {out} {params}'] \
+python3 packages/tofu-knowledge-studio/src check [--impl-cmd 'CMD {op} {input} {out} {params}'] \
     [--case GLOB] [--out DIR] [--report report.json] [--require-private]
-python3 scripts/golden_documents.py produce --impl-cmd ... --out DIR
-python3 scripts/golden_documents.py compare --out DIR
-python3 scripts/golden_documents.py freeze [--case GLOB]
+python3 packages/tofu-knowledge-studio/src produce --impl-cmd ... --out DIR
+python3 packages/tofu-knowledge-studio/src compare --out DIR
+python3 packages/tofu-knowledge-studio/src freeze [--case GLOB]
 ```
 
 `--impl-cmd` is any command template. The runner substitutes the operation id,
 the input path, an empty output directory and the parameters as JSON, runs it
 once per operation, and compares the result. Without `--impl-cmd` the Python
-implementation runs in-process; `python3 scripts/golden_documents.py
+implementation runs in-process; `python3 packages/tofu-knowledge-studio/src
 python-impl {op} {input} {out} {params}` is the same implementation behind
 the command protocol. A port can also write the output tree itself and run
 `compare --out`.
@@ -106,10 +106,8 @@ expected trees and manifest digests. A freeze is a reviewed change: the diff of
 
 For `synthetic-pptx-import-fidelity` / `slides.import_pptx` only:
 
-```sh
-PYTHONPATH=$PWD .venv/bin/python3 -m tests.golden_documents.check_rust_document_candidate \
-    --candidate-dir <already-produced-operation-directory>
-```
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 
 This test-only checker runs no implementation and accepts no private-case
 selector. It verifies this public input and expected tree against the manifest,
@@ -155,7 +153,7 @@ section and that file together.
 
 The expected outputs depend on the pinned document libraries (PyMuPDF and
 pymupdf4llm, python-pptx, python-docx), the registered design-system fonts
-(fixed-size sources from `lib/design_sys/fonts.py`, fetched into the font
+(fixed-size sources from packages/tofu-core-utils/src/design_sys, fetched into the font
 cache on first use), and Playwright Chromium for `slides.pptx_preview` and
 `slides.render_png`. Untrusted previews (`slides.import_html`,
 `slides.pptx_preview`) never download fonts and fall back to host fonts,

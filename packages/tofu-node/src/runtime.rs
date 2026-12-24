@@ -1,6 +1,6 @@
 //! Demand-driven execution state, outboxes and negotiated replay deadlines.
 //!
-//! Port of `lib/desktop_agent/_runtime.py`. Every admitted command runs at
+//! Port of `packages/tofu-node/src`. Every admitted command runs at
 //! once on its own thread: there is no worker pool and nothing sized from the
 //! CPU or memory. `execution_slots` is the contract's advisory poll window
 //! (`command_batch`), never an admission permit. Outbox limits describe one
@@ -244,8 +244,13 @@ impl RuntimeState {
             return false;
         }
         if deadline_enforced && inner.expired(expires_at) {
-            let _ = inner.results.append(json!({"id": cmd_id, "result": null,
-                                                "error": "Command expired before desktop execution"}));
+            if let Err(err) = inner.results.append(json!({"id": cmd_id, "result": null,
+                                                "error": "Command expired before desktop execution"}))
+            {
+                crate::log::warn(&format!(
+                    "Could not queue expiry result for command {cmd_id}: {err}"
+                ));
+            }
             return false;
         }
         inner.seen.insert(cmd_id.to_string());

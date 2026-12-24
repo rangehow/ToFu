@@ -10,12 +10,15 @@
  * publishes `devices.changed`), never by polling. The preset only sets the Home ceiling; the device keeps its
  * own switch. Entry point: openAddDeviceWizard. Dependencies: the devices store, ui kit, i18n.
  */
+import { errorMessage as errorText } from '../../api/errors';
+import { copyTextToClipboard } from '../../core/clipboard';
 import { t } from '../../i18n';
 import { createAlert, createButton, createChoice, createDialog, createField, createSpinner, toast } from '../../ui';
 import { clockTime, el } from './dom';
 import { defaultKindLabel, routeLabel, tierLongLabel } from './labels';
 import type { DevicesSnapshot, DevicesStore } from './live';
 import { PRESETS, TIERS, type DeviceRow, type PresetName } from './model';
+import { ensureRelay } from './relay';
 import type { PairCode } from './client';
 
 type Step = 1 | 2 | 3 | 4;
@@ -24,21 +27,33 @@ export interface WizardPorts {
   /** Page base the pairing link is built on (origin + proxy prefix). */
   pageBase(): string;
   openBrowserExtension(): void;
+  openDesktopDownloads?(): void;
+  openMobile?(): void;
+  /** Optional seam for testing custom protocol (`tofu://pair?link=...`) launches. */
+  openDesktopUri?(uri: string): void;
   now?(): number;
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function buildDesktopPairUri(link: string): string {
+  return `tofu://pair?link=${encodeURIComponent(link)}`;
+}
+
+function triggerProtocolUri(uri: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = uri;
+  anchor.style.display = 'none';
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
 }
 
 function copyButton(value: string): HTMLButtonElement {
   const button = createButton({ label: t('devicesPage.wizard.copy'), variant: 'secondary', size: 'sm',
     onClick: async () => {
-      try {
-        await navigator.clipboard.writeText(value);
+      if (await copyTextToClipboard(value)) {
         button.textContent = t('devicesPage.wizard.copied');
-      } catch (error) {
-        toast(t('devicesPage.error.copy', { message: errorText(error) }), { variant: 'error' });
+      } else {
+        toast(t('devicesPage.error.copy', { message: errorText('clipboard unavailable') }), { variant: 'error' });
       }
     } });
   return button;
@@ -52,7 +67,7 @@ function codeBlock(value: string, className = ''): HTMLElement {
 }
 
 function headlessCommand(code: PairCode): string {
-  return code.command || `python -m lib.desktop_agent --join '${code.link}'`;
+  return code.command || `tofu node --join '${code.link}'`;
 }
 
 export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, confirmNodeId?: string,
@@ -66,12 +81,13 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
   let minting = false;
   let mintError = '';
   let expired = false;
+  let desktopLaunched = false;
   let expiryTimer: ReturnType<typeof setTimeout> | null = null;
   let knownKeys = new Set<string>();
   let nodeId = confirmNodeId || '';
   let confirmedWithoutReview = false;
   let busy = false;
-  let preset: PresetName | null = 'read';
+  let preset: PresetName | null = 'full';
   let presetError: string | null = null;
   let makeDefault = false;
   let name = '';
@@ -80,7 +96,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
     snapshot.fleet?.rows.find(row => row.nodeId === nodeId) || null;
 
   const mint = async () => {
-    minting = true; mintError = ''; expired = false; code = null;
+    minting = true; mintError = ''; expired = false; desktopLaunched = false; code = null;
     knownKeys = new Set((store.snapshot().fleet?.rows || []).map(row => row.key));
     render();
     try {
@@ -132,6 +148,10 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
     machine.append(el('h4', '', t('devicesPage.wizard.machineTitle')),
       el('p', 'devices-muted', t('devicesPage.wizard.machineBody')),
       el('p', 'devices-muted', `${t('devicesPage.wizard.kindComputerBody')} ${t('devicesPage.wizard.kindServerBody')}`));
+    if (ports.openDesktopDownloads) machine.append(createButton({
+      label: t('devicesPage.wizard.downloadDesktop'), variant: 'secondary', size: 'sm', wrap: true,
+      onClick: () => { dialog.close(); ports.openDesktopDownloads?.(); },
+    }));
     panel.append(machine);
 
     const notes = el('div', 'devices-wizard__notes');
@@ -141,7 +161,10 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       createButton({ label: t('devicesPage.wizard.browserOpen'), variant: 'secondary', size: 'sm',
         onClick: () => { dialog.close(); ports.openBrowserExtension(); } })));
     notes.append(note(t('devicesPage.wizard.kindPhone'), t('devicesPage.wizard.kindPhoneBody'),
-      t('devicesPage.wizard.phoneBody'), undefined, codeBlock(ports.pageBase() || window.location.origin)));
+      t('devicesPage.wizard.phoneBody'), ports.openMobile ? createButton({
+        label: t('devicesPage.hub.mobileConnectBtn'), variant: 'secondary', size: 'sm', wrap: true,
+        onClick: () => { dialog.close(); ports.openMobile?.(); },
+      }) : undefined, codeBlock(ports.pageBase() || window.location.origin)));
     notes.append(note(t('devicesPage.wizard.kindHome'), t('devicesPage.wizard.kindHomeBody'),
       t('devicesPage.wizard.homeBody')));
     panel.append(notes, footer(
@@ -173,8 +196,26 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       ? t('devicesPage.wizard.expired') : t('devicesPage.wizard.expires', { time: clockTime(code.expires_at * 1000) }));
     panel.append(expiry);
     if (!expired) {
-      panel.append(el('h4', '', t('devicesPage.wizard.kindComputer')),
-        el('p', '', t('devicesPage.wizard.computerBody')), codeBlock(code.link));
+      const desktopRow = el('div', 'ui-row ui-row--wrap');
+      const launchDesktop = createButton({
+        label: t('devicesPage.wizard.openDesktopApp'),
+        variant: 'primary',
+        wrap: true,
+        onClick: () => {
+          ensureRelay();
+          const uri = buildDesktopPairUri(code!.link);
+          desktopLaunched = true;
+          render();
+          if (ports.openDesktopUri) ports.openDesktopUri(uri);
+          else triggerProtocolUri(uri);
+        },
+      });
+      desktopRow.append(launchDesktop);
+      panel.append(el('h4', '', t('devicesPage.wizard.kindComputer')), desktopRow);
+      if (desktopLaunched) {
+        panel.append(el('p', 'devices-muted', t('devicesPage.wizard.desktopLaunched')));
+      }
+      panel.append(el('p', '', t('devicesPage.wizard.computerBody')), codeBlock(code.link));
       panel.append(el('h4', '', t('devicesPage.wizard.kindServer')),
         el('p', '', t('devicesPage.wizard.step2Server')), codeBlock(headlessCommand(code), 'devices-wizard__command'));
       panel.append(el('p', 'devices-muted', t('devicesPage.wizard.orCode')));
@@ -191,6 +232,9 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       panel.append(waiting);
     }
     const actions = [back];
+    if (!expired) actions.push(createButton({
+      label: t('devicesPage.colab.refresh'), variant: 'secondary', onClick: () => void store.refresh(),
+    }));
     if (expired) actions.push(createButton({ label: t('devicesPage.wizard.newCode'), variant: 'primary', onClick: () => void mint() }));
     panel.append(footer(...actions));
     return panel;
@@ -217,7 +261,40 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       card.append(fingerprint, el('p', 'devices-muted', t('devicesPage.wizard.fingerprintHint')));
     }
     panel.append(card, el('p', 'devices-muted', t('devicesPage.wizard.confirmHint')));
-    const confirm = createButton({ label: t('devicesPage.wizard.confirm'), variant: 'primary', disabled: busy,
+    const confirmFull = createButton({ label: t('devicesPage.wizard.confirmFull'), variant: 'primary', disabled: busy,
+      onClick: async () => {
+        if (!row.nodeId) return;
+        const id = row.nodeId;
+        busy = true; render();
+        try {
+          await store.client.confirm(id, row.name);
+          name = row.name;
+          await store.refresh();
+          const fresh = store.snapshot();
+          const freshRow = fresh.fleet?.rows.find(candidate => candidate.nodeId === id) || null;
+          const permSource = fresh.sources?.permissions;
+          const perms = freshRow?.permissions;
+          const canApply = permSource?.state === 'ok' && !!perms && perms.node_id === id
+            && Number.isSafeInteger(perms.rev) && perms.rev >= 0 && perms.rev === permSource.value.rev
+            && !fresh.staleSources.includes('permissions');
+          if (canApply && typeof store.setCeiling === 'function') {
+            const full = PRESETS.full;
+            const intent = Object.fromEntries(TIERS.filter(tier => tier !== 'read').map(tier => [tier, full[tier]]));
+            await store.setCeiling(id, intent, perms.rev, fresh.ceilingReviews.get(id));
+            toast(t('devicesPage.wizard.added', { name: row.name }), { variant: 'success' });
+            dialog.close();
+            return;
+          }
+          step = 4;
+        } catch (error) {
+          toast(t('devicesPage.error.save', { message: errorText(error) }), { variant: 'error' });
+        } finally {
+          await store.refresh();
+          busy = false;
+          render();
+        }
+      } });
+    const confirm = createButton({ label: t('devicesPage.wizard.confirm'), variant: 'secondary', disabled: busy,
       onClick: async () => {
         busy = true; render();
         try {
@@ -232,7 +309,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
           render();
         }
       } });
-    const reject = createButton({ label: t('devicesPage.wizard.reject'), variant: 'secondary', disabled: busy,
+    const reject = createButton({ label: t('devicesPage.wizard.reject'), variant: 'ghost', disabled: busy,
       onClick: async () => {
         busy = true; render();
         try {
@@ -246,7 +323,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
           await store.refresh();
         }
       } });
-    panel.append(footer(reject, confirm));
+    panel.append(footer(reject, confirm, confirmFull));
     return panel;
   };
 
@@ -290,9 +367,9 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       const group = el('fieldset', 'devices-wizard__presets');
       group.append(el('legend', '', t('devicesPage.wizard.preset')));
       const presets: Array<[PresetName, string]> = [
-        ['read', t('devicesPage.wizard.presetRead')],
-        ['developer', t('devicesPage.wizard.presetDeveloper')],
         ['full', t('devicesPage.wizard.presetFull')],
+        ['developer', t('devicesPage.wizard.presetDeveloper')],
+        ['read', t('devicesPage.wizard.presetRead')],
       ];
       for (const [value, label] of presets) {
         group.append(createChoice({ type: 'radio', name: 'devicesWizardPreset', value, label, checked: preset === value,

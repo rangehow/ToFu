@@ -1,8 +1,8 @@
 # Research quality and delivery measurement
 
 This is the operational interpretation of the offline comparison owned by
-[`lib/research/quality_comparison.py`](../lib/research/quality_comparison.py)
-and [`benchmarks/research_quality_compare.py`](../benchmarks/research_quality_compare.py).
+`packages/tofu-research/`
+and benchmarks/ (retired to git history).
 Scientific evidence, execution authority and recovery remain in
 [Research cycle](RESEARCH_CYCLE.md).
 
@@ -10,19 +10,56 @@ Scientific evidence, execution authority and recovery remain in
 
 | Research stage | Existing owner | Evidence boundary |
 |---|---|---|
-| Literature and prior art | `research/literature.py`, `discovery.py`, `survey_hierarchy.py`, `entailment.py` | Source identity and excerpt checks; excerpt coverage is not full-text reading or proof of novelty. |
-| Candidate selection | `paper/ideate.py`, `research/evaluation.py`, `revision.py` | Reviewed candidate lineage and unresolved objections; repeated judges do not guarantee independent scientific judgment. |
-| Protocol and experiment | `research/draft.py`, `action.py`, `measurements.py` | Frozen criteria, observed execution and numerical consistency; reported measurements alone do not establish authentic input use or competent baselines. |
+| Literature and prior art | `research/literature`, `discovery`, `survey_hierarchy`, `entailment` | Source identity and excerpt checks; excerpt coverage is not full-text reading or proof of novelty. |
+| Candidate selection | `paper/ideate`, `research/evaluation`, `revision` | Reviewed candidate lineage and unresolved objections; repeated judges do not guarantee independent scientific judgment. |
+| Protocol and experiment | `research/draft`, `action`, `measurements` | Frozen criteria, observed execution and numerical consistency; reported measurements alone do not establish authentic input use or competent baselines. |
 | Evidence and recovery | Research observation/model journals, workspace CAS and paged history | Preserve observations, counterevidence and execution ownership; lifecycle tests do not measure scientific productivity. |
-| Manuscript and figures | `research/manuscript.py`, research manuscript action, `paper/builds/` | Evidence currency, exact sources and retained PDF builds; compilation is not scientific acceptance. |
-| Citation and submission checks | `paper/citations.py`, `citation_audit.py`, `checks.py`, `review_dossier.py` | Identifier checks, local source/PDF checks and a reviewer packet; missing coverage remains unknown. |
-| External outcome evaluation | `research/quality_comparison.py` | Independently adjudicated, matched receipts; the comparator cannot authenticate the references supplied by its caller. |
+| Manuscript and figures | `research/manuscript`, research manuscript action, `paper/builds/` | Evidence currency, exact sources and retained PDF builds; compilation is not scientific acceptance. |
+| Citation and submission checks | `paper/citations`, `citation_audit`, `checks`, `review_dossier` | Identifier checks, local source/PDF checks and a reviewer packet; missing coverage remains unknown. |
+| External outcome evaluation | `research/quality_comparison` | Independently adjudicated, matched receipts; the comparator cannot authenticate the references supplied by its caller. |
 
 These owners share execution, storage and review boundaries. A paper workflow
 uses the existing program and action ports; it does not need a second agent
 loop. Actual hands-off completion must be measured from runs. A unit test,
 synthetic provider trajectory or internal reviewer score is not evidence of
 conference-level research quality.
+
+## Web research evaluation
+
+Measure source discovery, source acquisition and answer grounding separately
+on the same frozen tasks. Discovery measures recall of distinct source
+identities, including official sources missed by the broad query. Acquisition
+measures readable original evidence among those sources and records blocked,
+unavailable and truncated reads. Grounding checks that each material claim is
+supported by the cited passage and that the answer handles contrary evidence.
+Report end-to-end time and actual model/tool cost alongside quality.
+
+Use cases with different failure modes. Examples include time-sensitive
+listings, official public documents, technical specifications and multilingual
+discovery. Use a fixed source corpus for repeatability and a separate live set
+for freshness and access changes. Match the task, model, budget and evaluation
+rubric when comparing systems. The resident loopback regressions exercise
+tool discovery, evidence handoff, partial search and focused reading.
+Competitive claims require paired end-to-end runs on the same tasks.
+
+The [native public-source holdout](../evaluations/search_quality/source-probe.md#native-held-out-comparison)
+compares two owner-bound production search hosts with frozen multilingual
+queries and reference targets. An agent follow-up records actual reads and
+checks the delivered facts against those reads. `web_search` standard depth now
+returns exact passage evidence with per-facet coverage, gaps and value
+conflicts; deep depth also follows one strongest source link per page
+(see [free search reliability](../packages/tofu-search/docs/free-search.md#evidence-first-search-depth-2026-12-05)).
+The holdout's URL and host measures remain discovery evidence. Acquisition and
+grounding must grade the delivered passages separately: a reference URL hit is
+not a readable source, an exact quote is not semantic entailment, and a missing
+facet is unknown coverage rather than a negative fact. Cached, browser-read,
+Internet Archive and Wikidata-routed official-site passages must retain their
+provenance labels; a stale cache body, a snapshot timestamp or an official URL
+does not by itself establish currency, correctness or independence. No aggregate
+or leaderboard score is inferred from these measures. The opt-in
+[live depth cases](../evaluations/search_quality/live-depth-cases.md) inspect
+actual tool receipts for representative questions; they are neither a cohort
+nor an answer-quality comparison.
 
 ## Quality before throughput
 
@@ -56,7 +93,7 @@ cost without improving useful output.
 ## Optional paired efficiency receipts
 
 Each arm can additionally declare `efficiency` with the format below. The
-admission vocabulary lives in `quality_comparison.py` (`EFFICIENCY_FORMAT`,
+admission vocabulary lives in `quality_comparison` (`EFFICIENCY_FORMAT`,
 `EFFICIENCY_METRICS` and the shared comparison), not a second statistics engine.
 
 ```json
@@ -109,9 +146,18 @@ inputs. The report records that requirement; ordinary legacy comparisons remain
 available without it.
 
 ```sh
-python3 benchmarks/research_quality_compare.py pairs.json \
-  --manifest manifest.json --require-efficiency --output report.json
+cargo run --locked --offline -p tofu-research --bin tofu-research-quality-compare -- \
+  pairs.json --manifest evaluations/research-e2e/tasks.json \
+  --require-efficiency --output report.json
 ```
+
+The maintained offline comparison command is the Rust binary in
+`packages/tofu-research`. It runs the same `compare_quality` authority and
+exit-code contract (0 complete, 3 incomplete diagnostics, 1 malformed),
+checks planned-task coverage and frozen-identity mismatches against the
+manifest, and writes the report atomically. The frozen rolling plan lives in
+`evaluations/research-e2e/tasks.json`; the weekly discovery driver is
+`evaluations/research-radar/definition.json`.
 
 The command is offline and read-only with respect to application state. It
 does not collect measurements, run experiments, call models or validate the
@@ -146,7 +192,7 @@ joined production executor; storage I/O never holds the node-cache lock.
 The [research lifecycle contract](RESEARCH_CYCLE.md) owns publication,
 acknowledgment, scratch lifetime and retained-node behavior.
 
-The synthetic 1,024-receipt fixture in `test_research_index_preparation.py`
+The synthetic 1,024-receipt fixture in `test_research_index_preparation`
 alternates one job between running and completed. With a 65-node lookup cache,
 the original sequential preparation uses 4,979 puts and 6,242 gets; the prepared
 root uses 1,390 puts and 1,390 exact readbacks. Retained node values shrink from
@@ -155,7 +201,7 @@ counts and job state. These are logical component counts, not physical disk
 allocation, storage latency or whole-research performance. Existing persisted
 nodes are never deleted by this optimization.
 
-`test_research_indexed_inspection.py::test_long_history_inspection_has_bounded_reads`
+`test_research_indexed_inspection::test_long_history_inspection_has_bounded_reads`
 still prepares 1,024 new receipts on both real storage authorities before checking
 the 1,026-row state with at most three checkpoint/root reads and no page scans.
 Run this alongside restart, publication refusal, lost-ACK, source-conflict and
@@ -165,13 +211,13 @@ must remain visible separately from successful indexed reads.
 
 ## Verification
 
-`tests/research/test_research_efficiency_comparison.py` covers paired units,
+the owning crate's test suite covers paired units,
 explicit zero/missing effort, malformed measurements, cohort separation,
 quality regressions, finite statistics and CLI incomplete-coverage behavior.
-Neighbors are `test_research_quality_comparison.py` and
-`test_research_quality_benchmark_cli.py`.
+Neighbors are `test_research_quality_comparison` and
+`test_research_quality_benchmark_cli`.
 
-`test_research_claim_validation_work.py` specifies that adding claims does not
+`test_research_claim_validation_work` specifies that adding claims does not
 repeat numerical verification, while edited measurements, criteria and
 counterevidence still invalidate claims. Run the claim, manuscript, numeric-rule,
 scientific-stream and paged-history suites for semantic parity. Pure tests

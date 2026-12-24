@@ -1,5 +1,5 @@
 //! Lossless source material evidence card splitter & exact number extractor
-//! (`lib/slides/material.py`).
+//! (`packages/tofu-media-studio/src`).
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -11,28 +11,31 @@ use crate::common::{py_str_or_empty, ExactDecimal};
 
 fn heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$").expect("valid regex"))
 }
 
 fn list_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*(?:[-*+•]|\d+[.)、])\s+").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s*(?:[-*+•]|\d+[.)、])\s+").expect("valid regex"))
 }
 
 fn table_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*\|.*\|\s*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s*\|.*\|\s*$").expect("valid regex"))
 }
 
 fn table_rule_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$").expect("valid regex")
+    })
 }
 
 fn caption_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^\s*(?:Figure|Fig\.|Table|图|表)\s*\d+[a-z]?\s*[:：.]").unwrap()
+        Regex::new(r"(?i)^\s*(?:Figure|Fig\.|Table|图|表)\s*\d+[a-z]?\s*[:：.]")
+            .expect("valid regex")
     })
 }
 

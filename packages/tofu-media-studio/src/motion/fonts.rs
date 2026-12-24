@@ -123,7 +123,9 @@ pub fn undeclared_font_families(html: &str) -> Vec<String> {
     let bytes = html.as_bytes();
     let mut bad: Vec<String> = Vec::new();
     for cap in use_family_re().captures_iter(html) {
-        let m0 = cap.get(0).unwrap();
+        let Some(m0) = cap.get(0) else {
+            continue;
+        };
         // Negative lookbehind (?<!-)
         if m0.start() > 0 && bytes[m0.start() - 1] == b'-' {
             continue;
@@ -171,4 +173,53 @@ pub fn cjk_fallback_findings(html: &str) -> Vec<String> {
     vec![format!(
         "this scene draws Chinese text but ships no font of its own, so the face is chosen by whatever the RENDER HOST happens to have (here: a serif). The glyphs do render — this is not a missing-glyph bug — but the composition has no say in its own typography and the same file renders differently on another host. Declare the staged CJK face with an @font-face and set it on your text: font-family: '{CJK_SANS_FAMILY}', Inter, sans-serif."
     )]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fc_list_parsing_and_cjk_sans_detection_distinguish_sans_from_serif() {
+        let fams = parse_fc_list_families(
+            "Noto Serif CJK SC, Noto Serif SC\nSource Han Sans SC, Inter\nInter\n",
+        );
+        assert_eq!(
+            fams,
+            vec![
+                "Noto Serif CJK SC",
+                "Noto Serif SC",
+                "Source Han Sans SC",
+                "Inter"
+            ]
+        );
+        assert!(has_cjk_sans_in_families(&fams));
+        assert!(!has_cjk_sans_in_families(&[
+            "Noto Serif CJK SC".to_string(),
+            "Songti SC".to_string()
+        ]));
+    }
+
+    #[test]
+    fn font_declaration_and_cjk_fallback_findings_catch_undeclared_and_host_dependent_faces() {
+        let bare_cjk = "<html><head><style>body { font-family: 'CustomDisplay', Inter, sans-serif; }</style></head><body><h1>中文标题</h1></body></html>";
+        assert_eq!(undeclared_font_families(bare_cjk), vec!["CustomDisplay"]);
+        assert!(has_cjk_text(bare_cjk));
+        let findings = cjk_fallback_findings(bare_cjk);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains(CJK_SANS_FAMILY), "{}", findings[0]);
+
+        let declared_cjk = format!(
+            "<html><head><style>{} body {{ font-family: '{}', Inter, sans-serif; }}</style></head><body><h1>中文标题</h1></body></html>",
+            font_face_css("assets/tofu.woff2", CJK_SANS_FAMILY),
+            CJK_SANS_FAMILY
+        );
+        assert_eq!(declared_font_families(&declared_cjk), vec![CJK_SANS_FAMILY]);
+        assert!(undeclared_font_families(&declared_cjk).is_empty());
+        assert!(cjk_fallback_findings(&declared_cjk).is_empty());
+
+        let english_only = "<html><body><h1>English only</h1></body></html>";
+        assert!(!has_cjk_text(english_only));
+        assert!(cjk_fallback_findings(english_only).is_empty());
+    }
 }

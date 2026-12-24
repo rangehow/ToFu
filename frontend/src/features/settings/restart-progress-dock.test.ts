@@ -4,10 +4,11 @@ import { dockRestartProgress, offerRestartReload, recordRestartDiagnostic } from
 
 describe('restart progress dock', () => {
   it('leaves the settings modal and keeps diagnostics bounded and copyable', () => {
-    document.body.innerHTML = '<div id="updateModal" class="open"><div id="card"></div></div><textarea id="draft">keep me</textarea>';
+    document.body.innerHTML = '<div id="settingsModal" class="open"></div><div id="updateModal" class="open"><div id="card"></div></div><textarea id="draft">keep me</textarea>';
     const card = document.getElementById('card')!;
     dockRestartProgress(card, 'Debug logs');
     expect(document.getElementById('updateModal')!.classList.contains('open')).toBe(false);
+    expect(document.getElementById('settingsModal')!.classList.contains('open')).toBe(false);
     expect(card.parentElement!.id).toBe('restart-progress-dock');
     for (let index = 0; index < 300; index++) recordRestartDiagnostic(card, `phase ${index} ${'x'.repeat(2100)}`);
     const logs = card.querySelector('pre')!;
@@ -24,5 +25,25 @@ describe('restart progress dock', () => {
     const buttons = card.querySelectorAll('button');
     buttons[buttons.length - 1].click();
     expect(document.getElementById('restart-progress-dock')).toBeNull();
+  });
+
+  it('leaves an active log selection untouched while diagnostics continue', () => {
+    document.body.innerHTML = '<div id="updateModal" class="open"><div id="card"></div></div>';
+    const card = document.getElementById('card')!;
+    dockRestartProgress(card, 'Debug logs');
+    recordRestartDiagnostic(card, 'first line');
+    const logs = card.querySelector('pre')!;
+    const range = document.createRange();
+    range.selectNodeContents(logs);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const selectedText = logs.textContent;
+    recordRestartDiagnostic(card, 'second line');
+    expect(logs.textContent).toBe(selectedText);
+    selection.removeAllRanges();
+    recordRestartDiagnostic(card, 'third line');
+    expect(logs.textContent).toContain('second line');
+    expect(logs.textContent).toContain('third line');
   });
 });

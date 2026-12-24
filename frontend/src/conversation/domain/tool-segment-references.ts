@@ -9,6 +9,7 @@
  * Live projection patches carry every mirror as its own parsed string;
  * `shareLivePatchedPayloads` gives the patched positions the same sharing.
  */
+import { asRecord as record } from '../../core/value-guards';
 import type {
   ConversationSyncSnapshot,
   ConversationTurnPage,
@@ -37,11 +38,6 @@ const TERMINAL_TURN_STATUSES = new Set([
 
 function owns(value: object, field: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(value, field);
-}
-
-function record(value: unknown): UnknownRecord | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : null;
 }
 
 function resultFromRound(round: TurnToolRound): TurnToolResult {

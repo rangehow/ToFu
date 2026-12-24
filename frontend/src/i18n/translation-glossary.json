@@ -1,5 +1,5 @@
 {
-  "responsibility": "Shared UI terminology for derived locales. Authors add a term with a disambiguating note; scripts/translate_i18n_locales.py fills and reviews missing translations, and every translation request follows them.",
+  "responsibility": "Shared UI terminology for derived locales. Authors add a term with a disambiguating note; scripts/gen_i18n_contract.mjs fills and reviews missing translations, and every translation request follows them.",
   "terms": [
     {
       "term": "Tofu",
@@ -2034,17 +2034,6 @@
         "de": "Neu starten",
         "ru": "Перезапустить",
         "fr": "Redémarrer"
-      }
-    },
-    {
-      "term": "Daily Optimizer",
-      "note": "feature name: daily automated analysis that proposes improvements",
-      "translations": {
-        "ko": "일일 최적화 도구",
-        "ja": "デイリーオプティマイザー",
-        "de": "Täglicher Optimierer",
-        "ru": "Ежедневный оптимизатор",
-        "fr": "Optimiseur quotidien"
       }
     },
     {

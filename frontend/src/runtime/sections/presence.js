@@ -25,13 +25,11 @@
   }
   function sidebarPath() {
     var folder = sidebarFolder();
-    if (folder) return norm(folder.projectPaths?.[0] || folder.projectPath || '');
-    // The uncategorized view lists only chats outside every folder: an open
-    // chat filed in a project folder must not claim the slot of its card.
-    var conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-    var filed = !!conv?.folderId && typeof getFolders === 'function'
-      && getFolders().some(function (item) { return item.id === conv.folderId; });
-    return filed ? '' : projectPath();
+    // The uncategorized view (!folder) has no selected project folder: its
+    // sidebar leader slot always belongs to the Global Router (总负责人), never
+    // to an unfiled chat's working directory, a stale projectState path, or a
+    // pre-load race before GET /api/v4/router or getFolders() resolves.
+    return folder ? norm(folder.projectPaths?.[0] || folder.projectPath || '') : '';
   }
   function scope(sidebarOnly) {
     var resolvePath = sidebarOnly ? sidebarPath : projectPath;
@@ -52,22 +50,34 @@
     // without repeating coordination/reports/progress requests on every click.
     function sharedRead(endpoint, args, signal) {
       if (signal && signal.aborted) return Promise.reject(signal.reason);
-      var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
-      var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
-      var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
-      var cacheKey = cacheable ? JSON.stringify([projectReadEpoch, endpoint].concat(args)) : '';
-      if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
-        return Promise.resolve(epochReadCache.get(cacheKey));
+      // A live demand follows the project read epoch. When a newer project
+      // frame, reconnect, progress observation or mutation retires the request
+      // while it is in flight, its abort is not an API failure for the caller:
+      // the same demand reads again in the current epoch and only the current
+      // epoch's answer reaches it.
+      function attempt() {
+        if (signal && signal.aborted) return Promise.reject(signal.reason);
+        var epoch = projectReadEpoch;
+        var leader = typeof surface !== 'undefined' && surface ? surface.coordinatorId() : '';
+        var openingCoordinator = !sidebarOnly && !!conv?.id && !!leader && conv.id === leader;
+        var cacheable = projectReadOwnerWired && !!EPOCH_CACHEABLE[endpoint];
+        var cacheKey = cacheable ? JSON.stringify([epoch, endpoint].concat(args)) : '';
+        if (cacheable && !openingCoordinator && epochReadCache.has(cacheKey)) {
+          return Promise.resolve(epochReadCache.get(cacheKey));
+        }
+        var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
+          return api[endpoint].apply(api, args.concat([shared]));
+        }, projectReadRecovery);
+        return flight.then(function (value) {
+          if (epoch !== projectReadEpoch) return attempt();
+          if (cacheable && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
+          return value;
+        }, function (error) {
+          if (epoch !== projectReadEpoch && !(signal && signal.aborted)) return attempt();
+          throw error;
+        });
       }
-      var epoch = projectReadEpoch;
-      var flight = joinRead([epoch, endpoint].concat(args), signal, function (shared) {
-        return api[endpoint].apply(api, args.concat([shared]));
-      }, projectReadRecovery);
-      if (!cacheable) return flight;
-      return flight.then(function (value) {
-        if (epoch === projectReadEpoch && projectReadOwnerWired) epochReadCache.set(cacheKey, value);
-        return value;
-      });
+      return attempt();
     }
     return {
           path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,
@@ -87,6 +97,12 @@
             return function () { projectReadListeners.delete(refresh); };
           },
           binding: function (path, signal) { return sharedRead('coordination', [path], signal); },
+          // One owner-wide summary read per epoch, joined by the canvas and sidebar
+          // surfaces and shared with the task board's owner names + all-coordinators overview.
+          summary: typeof api.coordinationSummary === 'function'
+            ? function (signal) { return sharedRead('coordinationSummary', [], signal); }
+            : undefined,
+          followUp: { read: api.projectFollowUp, change: api.changeProjectFollowUp },
 
           workerConversations: function (path, cursor, signal) { return sharedRead('workerConversations', [path, cursor], signal); },
           dispatch: {
@@ -100,7 +116,7 @@
               // Coordinator settings open the workspace from the sidebar, where no conversation of
               // this project may be open: there is then no human Turn to cite, and the store refuses no id.
               if (!conv?.id) return [];
-              var state = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conv.id)?.getState?.();
+              var state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(conv.id);
               return entityRecordValues(state?.turnsById || {}).filter(function (turn) {
                 return turn?.actor === 'human' && turn.projectionRevision > 0;
               }).map(function (turn) {
@@ -137,6 +153,13 @@
             register: function (body, key) { return api.registerSharedFile(body, key); },
             refresh: function (body, key) { return api.refreshSharedFile(body, key); },
           },
+          memory: isRouterWatchdog(root) ? undefined : {
+            read: function (path, signal) { return api.projectMemory(path, signal); },
+            mutate: function (body) { return api.mutateProjectMemory(body); },
+            sync: function (path, conversationId) { return api.syncProjectMemory(path, conversationId); },
+            exportBundle: function (path) { return api.exportProjectMemory(path); },
+            importBundle: function (path, bundle) { return api.importProjectMemory(path, bundle); },
+          },
 
           reports: {
             read: function (path, signal) { return sharedRead('coordinatorReports', [path], signal); },
@@ -148,8 +171,11 @@
           // The router home's control lives in the main coordinator's header instead;
           // the Watchdog never delegates, so it has no Worker model and no task board.
           workerModel: sidebarOnly || isRouterManaged(root) ? undefined : routerWorkerModelPorts,
+          resourceCharter: sidebarOnly || isRouterManaged(root) ? undefined : routerResourceCharterPorts,
           progress: isRouterWatchdog(root) ? undefined : {
             read: function (path, signal) { return sharedRead('coordinatorProgress', [path], signal); },
+            prune: function (body) { return api.pruneCoordinatorProgress(body); },
+            revive: function (body) { return api.reviveCoordinatorProgress(body); },
           },
           // The task board expands each task to its reports and files (Lead deliverables).
           deliverables: isRouterWatchdog(root) ? undefined : {
@@ -204,9 +230,13 @@
     read: function (path, signal) { return Api.project.routerWorkerModel(path, signal); },
     write: function (path, model) { return Api.project.setRouterWorkerModel(path, model); },
     catalog: {
-      models: function () { return (typeof _registeredModels !== 'undefined' && _registeredModels) || []; },
+      models: function () {
+        var list = runtimeScope._registeredModels;
+        return list || [];
+      },
       visible: function (model) {
-        if (typeof _hiddenModels !== 'undefined' && _hiddenModels.has(model.model_id)) return false;
+        var hidden = runtimeScope._hiddenModels;
+        if (hidden && typeof hidden.has === 'function' && hidden.has(model.model_id)) return false;
         return typeof runtimeScope.isChatModel !== 'function' || runtimeScope.isChatModel(model);
       },
       compare: function (left, right) {
@@ -215,11 +245,17 @@
       label: function (id) { return typeof _modelShortName === 'function' ? _modelShortName(id) : id; },
     },
   };
+  var routerResourceCharterPorts = (typeof Api !== 'undefined' && typeof Api.project?.resourceCharter === 'function' && typeof Api.project?.saveResourceCharter === 'function')
+    ? {
+        read: function (path, signal) { return Api.project.resourceCharter(path, signal); },
+        write: function (payload) { return Api.project.saveResourceCharter(payload); },
+      }
+    : undefined;
   var host = document.getElementById('presenceStrip');
   var list = document.getElementById('convList');
   if (!host || !list) return;
   var joinRead = createSameTaskReadJoin();
-  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true };
+  var EPOCH_CACHEABLE = { coordination: true, coordinatorReports: true, coordinatorProgress: true, coordinationSummary: true };
   var epochReadCache = new Map();
   var projectReadEpoch = 0;
   var projectReadRecovery = false;
@@ -227,19 +263,57 @@
   var projectReadOwnerWired = false;
   var projectReadPushHandler = null;
   var stopProjectReadPush = null, stopProjectReadReconnect = null;
+  var projectPushCoalescing = false;
+  var projectPushGroupsRevalidated = false;
   function resetProjectReadEpoch(recovery) {
     projectReadEpoch++;
     projectReadRecovery = !!recovery;
     epochReadCache.clear();
     joinRead.beginEpoch();
   }
+  function clearCoalescedProjectPush() {
+    projectPushCoalescing = false;
+    projectPushGroupsRevalidated = false;
+  }
   function wireProjectReadOwner() {
     if (projectReadOwnerWired) return;
     projectReadOwnerWired = true;
     projectReadPushHandler = function (frame) {
-      // A frame is newer than every read it precedes; do not let a read from
-      // before the frame satisfy one started after it.
+      // Ignore frames targeting a different project/conversation than anything
+      // currently mounted so cross-project worker traffic never aborts/refetches
+      // the open project board.
+      if (frame && (typeof frame.projectKey === 'string' || typeof frame.conversationId === 'string')) {
+        var normP = function (p) { return typeof p === 'string' ? p.replace(/[/\\]+$/, '') : ''; };
+        var frameProj = normP(frame.projectKey);
+        var frameConv = typeof frame.conversationId === 'string' ? frame.conversationId : '';
+        var activeProj = normP(projectPath());
+        var sideProj = normP(sidebarPath());
+        var activeConv = activeRouterConversationId();
+        var mountedCoord = sidebar.querySelector('[data-coordinator-id]')?.dataset.coordinatorId || '';
+        var matchesProject = frameProj && (frameProj === activeProj || frameProj === sideProj);
+        var matchesConv = frameConv && (frameConv === activeConv || frameConv === mountedCoord);
+        if (!matchesProject && !matchesConv && (activeProj || sideProj || activeConv)) return;
+      }
+      var isCoordinatorProgress = Boolean(frame && frame.kind === 'coordinator_progress');
+      // Leading-edge microtask single-flight coalescing (zero timers):
+      // the first frame in a turn advances the read epoch and notifies listeners
+      // synchronously; back-to-back frames arriving in the same microtask burst
+      // reuse that live epoch instead of repeatedly aborting and re-firing
+      // 4-6 parallel HTTP reads.
+      if (projectPushCoalescing) {
+        if (isCoordinatorProgress && !projectPushGroupsRevalidated) {
+          projectPushGroupsRevalidated = true;
+          runtimeScope.coordinatorConversationGroups?.revalidate?.({ force: true });
+        }
+        return;
+      }
+      projectPushCoalescing = true;
+      projectPushGroupsRevalidated = isCoordinatorProgress;
+      queueMicrotask(clearCoalescedProjectPush);
       resetProjectReadEpoch(false);
+      if (isCoordinatorProgress) {
+        runtimeScope.coordinatorConversationGroups?.revalidate?.({ force: true });
+      }
       for (var listener of Array.from(projectReadListeners)) listener('frame');
     };
     var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
@@ -250,9 +324,13 @@
       projectReadPushHandler = null;
     };
     stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
+      projectPushCoalescing = false;
+      projectPushGroupsRevalidated = false;
       // One connection generation for both surfaces: stale joined reads are
       // retired here, before either surface's synchronous reconnect refresh.
       resetProjectReadEpoch(true);
+      globalRouter.recover?.();
+      runtimeScope.coordinatorConversationGroups?.revalidate?.({ force: true });
       for (var listener of Array.from(projectReadListeners)) listener('reconnect');
     }) : null;
   }
@@ -269,6 +347,19 @@
     canvas: sidebarOnly ? document.createElement('div') : host,
     mode: sidebarOnly ? 'sidebar' : 'canvas',
     scope: function () { return scope(sidebarOnly); }, sidebarPath: sidebarPath,
+    // Who owns a directory: the Global Router's home, the Watchdog location, or a project folder.
+    owner: function (path) {
+      if (isRouterHome(path)) return { kind: 'router' };
+      if (isRouterWatchdog(path)) return { kind: 'watchdog' };
+      var root = norm(path);
+      var folders = typeof getFolders === 'function' ? (getFolders() || []) : [];
+      var folder = folders.find(function (item) {
+        if (!root || !item) return false;
+        if (typeof item.projectPath === 'string' && norm(item.projectPath) === root) return true;
+        return Array.isArray(item.projectPaths) && item.projectPaths.some(function (p) { return norm(p) === root; });
+      });
+      return { kind: 'project', folderName: folder && folder.name ? String(folder.name) : '' };
+    },
     // A selected folder that names no directory has no project to bind yet;
     // its Coordinator row opens that folder's settings, where one is added.
     folderSetup: sidebarOnly ? function () {
@@ -278,6 +369,7 @@
     } : undefined,
 
     changed: function () { if (typeof renderConversationList === 'function') renderConversationList(); },
+    liveActivity: function (id) { return runtimeScope.conversationLiveActivity?.(id) || null; },
     canCreate: function () { return typeof getActiveFolderId === 'function' && !!getActiveFolderId(); },
     create: async function (ports, binding) {
       var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
@@ -318,11 +410,15 @@
   function openRouterConversation(id) { if (typeof loadConversation === 'function') loadConversation(id); }
   function activeRouterConversationId() {
     return String((typeof getActiveConv === 'function' && getActiveConv()?.id)
-      || (typeof activeConvId !== 'undefined' ? activeConvId : '') || '');
+      || runtimeScope.activeConvId || '');
   }
   function notifyRouterError(message) { if (typeof showToast === 'function') showToast(message, 'error'); }
   // A new router identity changes which rows the list hides; the list render refreshes presence.
   function routerIdentityChanged() {
+    if (_worldHidesClassicChrome()) {
+      _presenceDeferred = true;
+      return;
+    }
     if (typeof renderConversationList === 'function') renderConversationList();
     else runtimeScope.presenceRefresh?.();
   }
@@ -340,11 +436,13 @@
     ensure: function () { return Api.project.ensureGlobalRouter(); },
     open: openRouterConversation,
     activeConversationId: activeRouterConversationId,
+    liveActivity: function (id) { return runtimeScope.conversationLiveActivity?.(id) || null; },
     notifyError: notifyRouterError,
     changed: routerIdentityChanged,
     // Ensuring the main coordinator also turns its health checks on (docs/ROUTER.md R7).
     ensured: function () { routerWatchdog.reload(); },
     workerModel: routerWorkerModelPorts,
+    resourceCharter: routerResourceCharterPorts,
     instructions: {
       list: function (cursor, signal) { return Api.project.routerInstructions(cursor, signal); },
       pause: function (id) { return Api.project.pauseRouterInstruction(id); },
@@ -370,21 +468,71 @@
     return !!id && (id === surface.coordinatorId() || id === sidebarSurface.coordinatorId()
       || id === globalRouter.conversationId() || id === routerWatchdog.conversationId());
   };
+  runtimeScope.coordinatorRoleForConversation = function (id) {
+    if (!id) return null;
+    if (id === globalRouter.conversationId()) return 'router';
+    if (id === routerWatchdog.conversationId()) return 'watchdog';
+    if (id === surface.coordinatorId() || id === sidebarSurface.coordinatorId()
+        || (typeof id === 'string' && id.startsWith('coordinator-'))) return 'lead';
+    return null;
+  };
+  let _presenceDeferred = false;
+  let _presenceRecoverDeferred = false;
+  const _pendingCoordinatorProgress = new Map();
+  function _worldHidesClassicChrome() {
+    if (typeof runtimeScope._worldHidesClassicChrome === 'function') {
+      return runtimeScope._worldHidesClassicChrome();
+    }
+    return typeof document !== 'undefined'
+      && document.body?.dataset?.workspace === 'world'
+      && document.body?.dataset?.conversationDock !== 'chat';
+  }
+  function coordinatorProgressKey(progress) {
+    if (!progress || typeof progress !== 'object') return '__latest__';
+    var project = typeof progress.projectPath === 'string' ? norm(progress.projectPath) : '';
+    var conv = typeof progress.conversationId === 'string' ? progress.conversationId : '';
+    var binding = Number.isInteger(progress.bindingRevision) ? String(progress.bindingRevision) : '';
+    return (project || conv || binding) ? project + '\0' + conv + '\0' + binding : '__latest__';
+  }
+  function recordPendingCoordinatorProgress(progress) {
+    if (!progress) return;
+    var key = coordinatorProgressKey(progress);
+    var existing = _pendingCoordinatorProgress.get(key);
+    if (existing && Number.isInteger(existing.revision) && Number.isInteger(progress.revision)
+        && progress.revision < existing.revision) {
+      return;
+    }
+    _pendingCoordinatorProgress.set(key, progress);
+  }
   // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
   runtimeScope.observeCoordinatorProgress = function (progress) {
+    if (_worldHidesClassicChrome()) {
+      recordPendingCoordinatorProgress(progress);
+      return;
+    }
     resetProjectReadEpoch(false);
     surface.observeProgress(progress); sidebarSurface.observeProgress(progress);
   };
   // The shared revalidation (core/conversation_invalidation.js) retries failed binding reads.
   runtimeScope.recoverProjectCoordination = function () {
+    if (_worldHidesClassicChrome()) {
+      _presenceRecoverDeferred = true;
+      return;
+    }
     resetProjectReadEpoch(false);
     surface.recover(); sidebarSurface.recover();
+    globalRouter.recover?.();
   };
   // Reached from the main coordinator's card and settings, never as list rows.
   runtimeScope.routerConversationIds = function () {
     return [globalRouter.conversationId(), routerWatchdog.conversationId()].filter(Boolean);
   };
   runtimeScope.presenceRefresh = function () {
+    if (_worldHidesClassicChrome()) {
+      _presenceDeferred = true;
+      return;
+    }
+    _presenceDeferred = false;
     // Every sidebar render reaches here; re-hiding still rewrites the attribute.
     var routerEntryHidden = sidebarHasProject();
     if (routerEntryHost.hidden !== routerEntryHidden) routerEntryHost.hidden = routerEntryHidden;
@@ -395,8 +543,52 @@
     if (projectBar && projectBar.hidden !== projectBarHidden) projectBar.hidden = projectBarHidden;
     surface.refresh(); sidebarSurface.refresh(); globalRouter.refresh(); routerWatchdog.refresh();
   };
+  runtimeScope.flushDeferredPresence = function () {
+    if (_worldHidesClassicChrome()) return;
+    runtimeScope.flushDeferredVoice?.();
+    runtimeScope.flushDeferredBusyWakes?.();
+    if (typeof runtimeScope.ensureBackgroundActivityRuntime === 'function') {
+      void runtimeScope.ensureBackgroundActivityRuntime();
+    }
+    var shouldRefresh = _presenceDeferred;
+    var shouldRecover = _presenceRecoverDeferred;
+    var pendingProgress = _pendingCoordinatorProgress.size > 0
+      ? Array.from(_pendingCoordinatorProgress.values())
+      : [];
+    if (!shouldRefresh && !shouldRecover && pendingProgress.length === 0) return;
+    _presenceDeferred = false;
+    _presenceRecoverDeferred = false;
+    _pendingCoordinatorProgress.clear();
+    // Reset the shared read epoch once before starting any refresh, progress,
+    // or recovery reads so later hooks in the same flush do not abort earlier ones.
+    if (pendingProgress.length > 0 || shouldRecover) {
+      resetProjectReadEpoch(false);
+    }
+    if (shouldRefresh) {
+      runtimeScope.presenceRefresh();
+    }
+    for (var i = 0; i < pendingProgress.length; i += 1) {
+      surface.observeProgress(pendingProgress[i]);
+      sidebarSurface.observeProgress(pendingProgress[i]);
+    }
+    if (shouldRecover) {
+      surface.recover();
+      sidebarSurface.recover();
+      globalRouter.recover?.();
+    }
+  };
   // Remove with the retained catalog bridge; grouping policy, rendering and
   // provenance live in the typed group and existing conversation owners.
+  /* The server stamps busy on catalog rows while a Worker job is live; a
+   * row waiting for its Turn hydration still counts as running so the group's
+   * tally and status match every actually-running child. */
+  function coordinatorWorkerFlags(c) {
+    var flags = _convStatusFlags(c);
+    if (c._serverBusy === true && !runtimeScope.ConversationTurnRead?.state?.(c)) {
+      flags = Object.assign({}, flags, { streaming: true });
+    }
+    return flags;
+  }
   var coordinatorConversationGroups = createCoordinatorConversationGroups({
     listHost: list,
     pinned: function () {
@@ -422,14 +614,22 @@
       mergeConversationCatalogRows([{ id: id, settings: { projectPath: path } }]);
     },
     adoptPage: function (page) {
-      for (const item of page.conversations) {
-        mergeConversationCatalogRows([{
+      if (!page || !Array.isArray(page.conversations) || page.conversations.length === 0) return;
+      var batch = [];
+      var ids = new Set();
+      for (var i = 0; i < page.conversations.length; i += 1) {
+        var item = page.conversations[i];
+        batch.push({
           id: item.conversationId, title: item.title, msgCount: item.turnCount,
           createdAt: item.createdAt, updatedAt: item.updatedAt, busy: item.busy === true,
+          ...(typeof item.errorSummary === 'string' && item.errorSummary ? { errorSummary: item.errorSummary } : {}),
           settings: { _coordinatorSource: item.coordinatorId, folderId: item.folderId },
-        }]);
-        var local = conversations.find(function (row) { return row.id === item.conversationId; });
-        if (local) local._localOnly = false;
+        });
+        ids.add(item.conversationId);
+      }
+      mergeConversationCatalogRows(batch);
+      for (var j = 0; j < conversations.length; j += 1) {
+        if (ids.has(conversations[j].id)) conversations[j]._localOnly = false;
       }
     },
     open: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },
@@ -446,12 +646,26 @@
       if (_swapActiveConvItem(activeRouterConversationId())) renderConversationList();
     },
     isRunning: function (c) {
-      var flags = _convStatusFlags(c);
+      var flags = coordinatorWorkerFlags(c);
       return flags.streaming || flags.waiting || Boolean(flags.background && !flags.background.queuedOnly);
     },
     status: function (c) {
-      return coordinatorWorkerStatus(_convStatusFlags(c),
+      if (typeof coordinatorWorkerStatus !== 'function') return null;
+      return coordinatorWorkerStatus(coordinatorWorkerFlags(c),
         !!(runtimeScope.ConversationTurnRead?.ordered?.(c) || []).length);
+    },
+    errorSummary: function (c) {
+      if (typeof c?.errorSummary === 'string' && c.errorSummary.trim()) return c.errorSummary.trim();
+      var ordered = runtimeScope.ConversationTurnRead?.ordered?.(c) || [];
+      for (var k = ordered.length - 1; k >= 0; k -= 1) {
+        var turn = ordered[k];
+        var err = turn?.settlement?.error;
+        if (err) {
+          if (typeof err === 'string' && err.trim()) return err.trim();
+          if (typeof err?.message === 'string' && err.message.trim()) return err.message.trim();
+        }
+      }
+      return null;
     },
   });
   runtimeScope.coordinatorConversationGroups = coordinatorConversationGroups;
@@ -460,12 +674,22 @@
    * after its presence refresh; reconciling them first against the previous
    * view doubled that work on every render. */
   runtimeScope.presenceRefresh = function (options) {
+    if (_worldHidesClassicChrome()) {
+      _presenceDeferred = true;
+      return;
+    }
     refreshPresence();
     if (!options || !options.withoutGroups) coordinatorConversationGroups.refresh();
   };
   window.addEventListener('pagehide', function (event) {
     if (!event.persisted) {
       delete runtimeScope.recoverProjectCoordination;
+      _presenceDeferred = false;
+      _presenceRecoverDeferred = false;
+      _pendingCoordinatorProgress.clear();
+      projectPushCoalescing = false;
+      projectPushGroupsRevalidated = false;
+      projectReadOwnerWired = false;
       stopProjectReadReconnect?.(); stopProjectReadPush?.();
       epochReadCache.clear();
       projectReadListeners.clear();

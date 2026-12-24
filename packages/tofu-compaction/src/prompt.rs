@@ -1,4 +1,4 @@
-//! Layer 2 summary prompt templates & input formatting (`_layer2/_prompt.py`).
+//! Layer 2 summary prompt templates & input formatting (`_layer2/_prompt`).
 
 use std::sync::OnceLock;
 
@@ -251,10 +251,13 @@ pub fn extract_latest_assistant_conclusions(messages: &[Value]) -> String {
         }
         if char_len(&text) > LATEST_ASSISTANT_MAX_CHARS {
             let keep_head = (LATEST_ASSISTANT_MAX_CHARS * 3) / 5;
-            let keep_tail = LATEST_ASSISTANT_MAX_CHARS - keep_head - 20;
+            let marker = "\n...[truncated]...\n";
+            let keep_tail = LATEST_ASSISTANT_MAX_CHARS
+                .saturating_sub(keep_head + crate::common::char_len(marker));
             return format!(
-                "{}\n...[truncated]...\n{}",
+                "{}{}{}",
                 char_prefix(&text, keep_head),
+                marker,
                 char_suffix(&text, keep_tail)
             );
         }
@@ -338,10 +341,6 @@ pub fn extract_summary_objective(summary_text: &str) -> String {
         None => rest,
     };
     body.trim().to_owned()
-}
-
-pub fn ensure_summary_objective(summary_text: &str) -> String {
-    summary_text.trim().to_owned()
 }
 
 pub fn elide_to_budget(parts: &[(String, String)], char_budget: usize) -> String {

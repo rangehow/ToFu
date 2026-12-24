@@ -26,6 +26,8 @@ import type {
 import { mergeThinkingBlocks } from './view-model/block-coalescing';
 import { hasAcceptedWorkUnit, toolRoundAttention } from './tool-execution-groups';
 import { roundIdentityOf, toolBlockActivityState } from './round-outline';
+import { isSilentBackgroundTurn } from './lead-signal-classification';
+import { summarizePanelActivity, type ToolPanelActivityBreakdown } from './tool-row-presentation';
 
 export type TurnLayoutZone = 'lead' | 'thinking' | 'process' | 'content' | 'trail';
 
@@ -62,15 +64,22 @@ export function turnLayoutZone(block: ConversationBlockViewModel): TurnLayoutZon
   if ((block.kind === 'tool' || block.kind === 'program') && hasAcceptedWorkUnit(block.round)) {
     return 'trail';
   }
+  // An owner's mid-reply steer is the owner speaking, not process evidence:
+  // it reads in the transcript flow immediately, never inside the tool panel.
+  if (block.kind === 'injections' && block.channel === 'user-steer') return 'content';
   if (block.kind === 'activity-event' && block.terminalError) return 'trail';
   return ZONE_BY_KIND[block.kind];
 }
+
+export type ToolPanelFilter = 'all' | 'read' | 'run' | 'edit' | 'other' | 'error';
 
 export interface ToolPanelSummary {
   readonly toolCount: number;
   /** Distinct model rounds; equals toolCount when any call lacks round identity. */
   readonly roundCount: number;
   readonly errorCount: number;
+  /** Semantic category counts over the panel's tool/program calls. */
+  readonly activity: ToolPanelActivityBreakdown;
   /** A call is executing now. */
   readonly active: boolean;
   /** State without a reader choice: folded only for a completed reply with
@@ -98,6 +107,7 @@ export interface ToolPanelEntry {
   readonly toolCount: number;
   readonly roundCount: number;
   readonly errorCount: number;
+  readonly activity: ToolPanelActivityBreakdown;
   readonly active: boolean;
   readonly open: boolean;
 }
@@ -173,19 +183,21 @@ function processErrorCount(block: ConversationBlockViewModel): number {
   return 0;
 }
 
-/* A completed agent Turn with its own explicit answer and no pending command
- * or approval: its process folds by default. Without an explicit answer the
- * process is the Turn's content, so it stays in view. */
+/* A completed agent Turn with its own explicit answer (or a settled silent
+ * background turn) and no pending command or approval: its process folds by
+ * default. Without an explicit answer on a non-silent turn, the process is the
+ * Turn's content, so it stays in view. */
 function agentTurnSettled(turn: ConversationTurnViewModel): boolean {
   const answered = turn.blocks.some((block) => block.kind === 'text'
     && (block.terminal || block.deliverable) && Boolean(block.markdown.trim()));
-  return turn.status === 'completed' && answered
+  return turn.status === 'completed' && (answered || isSilentBackgroundTurn(turn))
     && !turn.commandPending && !turn.metadata.waitingOn;
 }
 
 function summarizePanel(
   process: ReadonlyArray<ConversationBlockViewModel>,
   settled: boolean,
+  silentBackground: boolean,
 ): ToolPanelSummary | null {
   const tools = process.filter(
     (block): block is ToolLikeBlock => block.kind === 'tool' || block.kind === 'program',
@@ -204,13 +216,17 @@ function summarizePanel(
     return attention === 'active' || attention === 'interactive'
       || states[index] === 'active' || states[index] === 'background';
   });
+  const errorCount = process.reduce((total, block) => total + processErrorCount(block), 0);
+  const activity = summarizePanelActivity(tools);
   return {
     toolCount: tools.length,
     roundCount: identified ? rounds.size : tools.length,
-    errorCount: process.reduce((total, block) => total + processErrorCount(block), 0),
+    errorCount,
+    activity,
     active: states.includes('active'),
-    // Unresolved work keeps the calls in view even after the reply settles.
-    defaultOpen: !settled || unresolved,
+    // Unresolved work — or an error inside an otherwise silent background turn —
+    // keeps the calls in view even after the reply settles.
+    defaultOpen: !settled || unresolved || (silentBackground && errorCount > 0),
   };
 }
 
@@ -237,6 +253,7 @@ export function groupedTurnLayout(turn: ConversationTurnViewModel): GroupedTurnL
       zones.content = [...zones.content.filter((block) => block.kind !== 'coordinator-report'), ...reports];
     }
     const thinking = zones.thinking as ThinkingBlockViewModel[];
+    const silentBackground = isSilentBackgroundTurn(turn);
     const settled = agentTurnSettled(turn);
     layout = {
       lead: zones.lead,
@@ -244,7 +261,7 @@ export function groupedTurnLayout(turn: ConversationTurnViewModel): GroupedTurnL
       process: zones.process,
       content: zones.content,
       trail: zones.trail,
-      panel: summarizePanel(zones.process, settled),
+      panel: summarizePanel(zones.process, settled, silentBackground),
       narrationDefaultOpen: !settled,
     };
   }
@@ -269,10 +286,10 @@ export function groupedTurnEntries(
   const regions: EntryRegion[] = [];
   let proseStart: number;
   if (layout.panel) {
-    const { toolCount, roundCount, errorCount, active } = layout.panel;
+    const { toolCount, roundCount, errorCount, activity, active } = layout.panel;
     entries.push({
       kind: 'tool-panel', blockId: TOOL_PANEL_BLOCK_ID,
-      toolCount, roundCount, errorCount, active, open,
+      toolCount, roundCount, errorCount, activity, active, open,
     });
     if (open && layout.process.length) {
       regions.push({ kind: 'process', start: entries.length, end: entries.length + layout.process.length });

@@ -6,10 +6,9 @@
 //! required field or a wrong field kind is refused here instead of reaching
 //! the durable log. The admitted value is the re-serialised contract type, so
 //! field spelling always matches the contract. `seq` is stamped per attempt
-//! in emission order (`lib/agent_core/events.py` assigns it the same way).
+//! in emission order (`packages/tofu-core-rs/src` assigns it the same way).
 
 use serde_json::{Map, Value};
-use tofu_contracts::generated_events_v1::ContractedEvent;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventRefused {
@@ -24,11 +23,7 @@ pub fn admit(event: Value) -> Result<Value, EventRefused> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let typed: ContractedEvent = serde_json::from_value(event).map_err(|error| EventRefused {
-        event_type: event_type.clone(),
-        reason: error.to_string(),
-    })?;
-    serde_json::to_value(typed).map_err(|error| EventRefused {
+    tofu_contracts::events_v1_codec::admit_event_value(event).map_err(|error| EventRefused {
         event_type,
         reason: error.to_string(),
     })
@@ -44,11 +39,22 @@ pub struct Emitter {
 
 impl Emitter {
     pub fn new(task_id: &str, attempt_id: &str) -> Self {
+        Self::starting_at(task_id, attempt_id, 1)
+    }
+
+    /// Build an emitter continuing an existing attempt's monotonically
+    /// ascending sequence stream (e.g. after an external-runtime phase hands
+    /// off to the native Rust loop on the same attempt).
+    pub fn starting_at(task_id: &str, attempt_id: &str, next_seq: i64) -> Self {
         Self {
             task_id: task_id.to_string(),
             attempt_id: attempt_id.to_string(),
-            next_seq: 1,
+            next_seq: next_seq.max(1),
         }
+    }
+
+    pub fn next_seq(&self) -> i64 {
+        self.next_seq
     }
 
     pub fn emit(&mut self, event_type: &str, fields: Value) -> Result<Value, EventRefused> {
@@ -59,7 +65,7 @@ impl Emitter {
                 return Err(EventRefused {
                     event_type: event_type.to_string(),
                     reason: format!("event fields must be an object, got {other}"),
-                })
+                });
             }
         };
         object.insert("type".into(), Value::from(event_type));
@@ -106,6 +112,112 @@ mod tests {
 
     #[test]
     fn unknown_event_type_is_refused() {
-        assert!(admit(json!({"type": "not_a_contract_event"})).is_err());
+        let refused = admit(json!({"type": "not_a_contract_event"})).unwrap_err();
+        assert_eq!(refused.event_type, "not_a_contract_event");
+        assert!(
+            refused.reason.contains("unknown variant")
+                || refused.reason.contains("not_a_contract_event"),
+            "unexpected refusal reason: {}",
+            refused.reason
+        );
+
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let non_object = emitter.emit("round_start", json!(42)).unwrap_err();
+        assert_eq!(non_object.event_type, "round_start");
+        assert_eq!(non_object.reason, "event fields must be an object, got 42");
+        assert_eq!(
+            emitter.emit("round_start", json!({"roundNum": 1})).unwrap()["seq"],
+            1,
+            "refused non-object event must not advance seq"
+        );
+    }
+
+    #[test]
+    fn compaction_event_with_archive_id_passes_contract_validation() {
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let event = emitter
+            .emit(
+                "compaction",
+                json!({
+                    "archiveId": "ledger-synthetic:conv:sync:group-1",
+                    "convId": "conv-1",
+                    "trigger": "reactive",
+                    "roundNum": 0,
+                    "tokensBefore": 0,
+                    "tokensAfter": 0,
+                    "tokenCountKind": "synthetic_zero",
+                    "msgsBefore": 0,
+                    "msgsAfter": 0,
+                    "model": "test-model",
+                    "taskModel": "test-model",
+                    "reason": "ledger_sync_fallback",
+                    "snapshotKind": "none",
+                    "ts": 1,
+                }),
+            )
+            .unwrap();
+        assert_eq!(event["type"], "compaction");
+        assert_eq!(event["archiveId"], "ledger-synthetic:conv:sync:group-1");
+        assert_eq!(event["convId"], "conv-1");
+    }
+
+    #[test]
+    fn compaction_done_event_with_archive_id_passes_contract_validation() {
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let event = emitter
+            .emit(
+                "compaction_done",
+                json!({
+                    "archiveId": "ledger-synthetic:conv:sync:group-1",
+                    "convId": "conv-1",
+                    "trigger": "reactive",
+                    "tokensBefore": 0,
+                    "tokensAfter": 0,
+                    "tokenCountKind": "synthetic_zero",
+                    "msgsBefore": 0,
+                    "msgsAfter": 0,
+                    "reductionPct": 0.0,
+                    "roundNum": 0,
+                    "receipt": {
+                        "format": "tofu.compaction-receipt/v1",
+                        "status": "fallback",
+                        "tokenCountKind": "synthetic_zero"
+                    },
+                    "taskModel": "test-model",
+                }),
+            )
+            .unwrap();
+        assert_eq!(event["type"], "compaction_done");
+        assert_eq!(event["archiveId"], "ledger-synthetic:conv:sync:group-1");
+    }
+
+    #[test]
+    fn compaction_event_missing_archive_id_is_refused_without_panic() {
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let refused = emitter
+            .emit(
+                "compaction",
+                json!({
+                    "convId": "conv-1",
+                    "trigger": "reactive",
+                    "roundNum": 0,
+                    "tokensBefore": 0,
+                    "tokensAfter": 0,
+                    "tokenCountKind": "synthetic_zero",
+                    "msgsBefore": 0,
+                    "msgsAfter": 0,
+                    "model": "test-model",
+                    "reason": "ledger_sync_fallback",
+                    "snapshotKind": "none",
+                    "ts": 1
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(refused.event_type, "compaction");
+        assert!(
+            refused.reason.contains("archiveId"),
+            "unexpected refusal reason: {}",
+            refused.reason
+        );
     }
 }

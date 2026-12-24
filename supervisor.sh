@@ -35,13 +35,16 @@
 #    TOFU_SUPERVISOR_PROJECTS  ':'-separated ABSOLUTE project paths to allow.
 #    TOFU_SUPERVISOR_PORT      default 15001
 #    TOFU_SUPERVISOR_HOST      default 127.0.0.1
-#    TOFU_SUPERVISOR_PYTHON    interpreter used to launch server.py
 #    TOFU_SUPERVISOR_OWNER_PID optional ephemeral owner; unset for durable use
 #    TOFU_MANAGER_BINARY       Optional explicit path to a compiled Rust
-#                              tofu-manager binary. Unset auto-discovers
+#                              tofu-manager binary. Unset auto-discovers the
+#                              published data/releases/manager-current,
 #                              target/release/tofu-manager, crate-local
 #                              release output, or PATH and fails closed when
-#                              absent (Phase 2 retirement of Python supervisor).
+#                              absent.
+#    TOFU_SERVER_BINARY        Optional serving binary pin. Unset defaults to
+#                              data/releases/current/tofu-server when a release
+#                              is published, then manager discovery.
 
 set -euo pipefail
 umask 077  # manager/worker logs are owner-only by logging contract
@@ -51,6 +54,25 @@ umask 077  # manager/worker logs are owner-only by logging contract
 # all use the same physical path.
 BASE_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 
+# A published release is the serving authority. Pin it for every manager child
+# so a supervisor restart cannot fall back to a mutable checkout build output.
+if [[ -z "${TOFU_SERVER_BINARY:-}" && -x "$BASE_DIR/data/releases/current/tofu-server" ]]; then
+    export TOFU_SERVER_BINARY="$BASE_DIR/data/releases/current/tofu-server"
+fi
+
+# Publishing and verification are two steps, and this bounce is what made a
+# killed deploy's release live on 2026-12-12. Read the release receipt
+# (scripts/deploy_receipt.sh, schema tofu.deploy-receipt/v2; a v1 receipt that
+# published a manager cannot be verified) and say out loud when the slot
+# `current` names never finished verifying.
+if [[ -e "$BASE_DIR/data/releases/current" ]] && [[ -x "$BASE_DIR/scripts/deploy_receipt.sh" ]] && command -v node >/dev/null 2>&1; then
+    if ! _release_trust="$(bash "$BASE_DIR/scripts/deploy_receipt.sh" show \
+            --release-root "$BASE_DIR/data/releases" 2>/dev/null)"; then
+        echo "supervisor: WARNING: ${_release_trust:-the current release has no completed deploy receipt}; the supervisor would serve an unverified release" >&2
+    fi
+    unset _release_trust
+fi
+
 # Resolve the sole Rust lifecycle manager binary, failing closed if absent.
 # Called only by launch actions so status/stop/uninstall remain usable without
 # a built binary on disk.
@@ -58,19 +80,16 @@ MANAGER_ARGV=()
 MANAGER_LABEL="tofu-manager"
 _resolve_manager() {
     local manager_bin=""
-    if [[ "${TOFU_MANAGER_BINARY:-}" == "python" ]]; then
-        echo "TOFU_MANAGER_BINARY=python is no longer supported: the Python supervisor daemon was retired in Phase 2. Build the Rust manager with: cargo build --release -p tofu-manager" >&2
-        exit 1
-    elif [[ -n "${TOFU_MANAGER_BINARY:-}" ]]; then
+    if [[ -n "${TOFU_MANAGER_BINARY:-}" ]]; then
         if [[ ! -f "$TOFU_MANAGER_BINARY" || ! -x "$TOFU_MANAGER_BINARY" ]]; then
             echo "TOFU_MANAGER_BINARY='$TOFU_MANAGER_BINARY' is not an executable file. Build the Rust manager with: cargo build --release -p tofu-manager" >&2
             exit 1
         fi
         manager_bin="$TOFU_MANAGER_BINARY"
+    elif [[ -f "$BASE_DIR/data/releases/manager-current/tofu-manager" && -x "$BASE_DIR/data/releases/manager-current/tofu-manager" ]]; then
+        manager_bin="$BASE_DIR/data/releases/manager-current/tofu-manager"
     elif [[ -f "$BASE_DIR/target/release/tofu-manager" && -x "$BASE_DIR/target/release/tofu-manager" ]]; then
         manager_bin="$BASE_DIR/target/release/tofu-manager"
-    elif [[ -f "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" && -x "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" ]]; then
-        manager_bin="$BASE_DIR/packages/tofu-manager/target/release/tofu-manager"
     elif _from_path="$(command -v tofu-manager 2>/dev/null)" && [[ -f "$_from_path" && -x "$_from_path" ]]; then
         manager_bin="$_from_path"
     else
@@ -96,6 +115,10 @@ if [[ ! "$SUPERVISOR_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( SUPERVISOR_PORT > 65535
     echo "TOFU_SUPERVISOR_PORT must be a TCP port number, got: $SUPERVISOR_PORT" >&2
     exit 2
 fi
+# Bake the effective port into the supervisor's own environment. The manager
+# forwards it to the managed worker so the browser restart/shutdown door can
+# reach this exact loopback port (including the default 15001).
+export TOFU_SUPERVISOR_PORT="$SUPERVISOR_PORT"
 if [[ "$SUPERVISOR_PORT" == "$SUPERVISOR_DEFAULT_PORT" ]]; then
     PID_FILE="$BASE_DIR/data/supervisor.pid"
     LAUNCH_LOCK_FILE="$BASE_DIR/data/.supervisor-launch.lock"
@@ -205,10 +228,10 @@ cmd_watchdog() {
         fi
         # The checkout path is this daemon's explicit ownership boundary. If
         # it is removed or moved away, tofu-manager's ownership check retires
-        # it (watching the supervisor.py sentinel) and the watchdog must not
+        # it (watching the Rust manager manifest) and the watchdog must not
         # manufacture an immortal deleted-tree process by trying to restart
         # from a checkout that no longer exists.
-        if [[ ! -f "$BASE_DIR/supervisor.py" || ! -f "$BASE_DIR/supervisor.sh" ]]; then
+        if [[ ! -f "$BASE_DIR/packages/tofu-manager/Cargo.toml" || ! -f "$BASE_DIR/supervisor.sh" ]]; then
             echo "[watchdog] source checkout disappeared — retiring."
             break
         fi
@@ -224,6 +247,16 @@ cmd_watchdog() {
         if ! _owner_alive; then
             echo "[watchdog] configured owner disappeared — retiring."
             break
+        fi
+        if [[ "$code" -eq 98 ]]; then
+            # Port is already held (`EADDRINUSE`). If a live healthy supervisor
+            # is already answering on this port, retire this duplicate watchdog
+            # instead of emitting endless 60s retry spam.
+            if command -v curl >/dev/null 2>&1 \
+                && curl -fsS --max-time 2 "http://${SUPERVISOR_HOST:-127.0.0.1}:${SUPERVISOR_PORT:-15001}/health" >/dev/null 2>&1; then
+                echo "[watchdog] live supervisor already healthy on ${SUPERVISOR_HOST:-127.0.0.1}:${SUPERVISOR_PORT:-15001} — retiring duplicate watchdog."
+                break
+            fi
         fi
         local _ran=$(( $(date +%s) - _t0 ))
         if [[ "$_ran" -ge "$WATCHDOG_HEALTHY_SECS" ]]; then
@@ -257,6 +290,14 @@ cmd_daemon() {
     fi
     if _daemon_alive; then
         echo "Supervisor watchdog already running (pid=$(cat "$PID_FILE"))."
+        return 0
+    fi
+    # If a re-exec'd live tofu-manager is already healthy on SUPERVISOR_PORT
+    # (even when supervisor.pid is missing/stale), do not spawn a duplicate
+    # doomed watchdog beside it.
+    if command -v curl >/dev/null 2>&1 \
+        && curl -fsS --max-time 2 "http://${SUPERVISOR_HOST:-127.0.0.1}:${SUPERVISOR_PORT:-15001}/health" >/dev/null 2>&1; then
+        echo "Supervisor already healthy on ${SUPERVISOR_HOST:-127.0.0.1}:${SUPERVISOR_PORT:-15001}."
         return 0
     fi
     # Stale PID file from an unclean exit — reclaim it.
@@ -354,7 +395,6 @@ cmd_install() {
         [[ -n "${TOFU_SUPERVISOR_PROJECTS:-}" ]] && echo "Environment=TOFU_SUPERVISOR_PROJECTS=$TOFU_SUPERVISOR_PROJECTS"
         [[ -n "${TOFU_SUPERVISOR_PORT:-}" ]] && echo "Environment=TOFU_SUPERVISOR_PORT=$TOFU_SUPERVISOR_PORT"
         [[ -n "${TOFU_SUPERVISOR_HOST:-}" ]] && echo "Environment=TOFU_SUPERVISOR_HOST=$TOFU_SUPERVISOR_HOST"
-        [[ -n "${TOFU_SUPERVISOR_PYTHON:-}" ]] && echo "Environment=TOFU_SUPERVISOR_PYTHON=$TOFU_SUPERVISOR_PYTHON"
         echo ""
         echo "[Install]"
         echo "WantedBy=default.target"

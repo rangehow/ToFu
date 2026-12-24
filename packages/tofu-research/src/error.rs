@@ -1,138 +1,98 @@
 //! Structured error types mapped across the JSONL RPC boundary to Python exceptions.
+//!
+//! Consolidated onto [`tofu_contracts::rpc_error::RpcError`].
 
 use serde_json::{Map, Value};
 use std::fmt;
+use std::ops::Deref;
+pub use tofu_contracts::rpc_error::RpcError;
 
-#[derive(Debug, Clone)]
-pub struct ResearchError {
-    pub error_type: &'static str,
-    pub message: String,
-    pub field: Option<String>,
-    pub code: Option<String>,
-    pub extra: Option<Box<Map<String, Value>>>,
-}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchError(pub RpcError);
 
 pub type ResearchResult<T> = Result<T, ResearchError>;
 
+impl Deref for ResearchError {
+    type Target = RpcError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<RpcError> for ResearchError {
+    fn from(err: RpcError) -> Self {
+        Self(err)
+    }
+}
+
+impl From<ResearchError> for RpcError {
+    fn from(err: ResearchError) -> Self {
+        err.0
+    }
+}
+
 impl ResearchError {
     pub fn value_error(msg: impl Into<String>) -> Self {
-        Self {
-            error_type: "ValueError",
-            message: msg.into(),
-            field: None,
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::value_error(msg))
     }
 
     pub fn type_error(msg: impl Into<String>) -> Self {
-        Self {
-            error_type: "TypeError",
-            message: msg.into(),
-            field: None,
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::type_error(msg))
     }
 
     pub fn key_error(msg: impl Into<String>) -> Self {
-        Self {
-            error_type: "KeyError",
-            message: msg.into(),
-            field: None,
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::key_error(msg))
     }
 
     pub fn runtime_error(msg: impl Into<String>) -> Self {
-        Self {
-            error_type: "RuntimeError",
-            message: msg.into(),
-            field: None,
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::runtime_error(msg))
     }
 
     pub fn bad_request(msg: impl Into<String>, field: impl Into<String>) -> Self {
-        Self {
-            error_type: "BadRequest",
-            message: msg.into(),
-            field: Some(field.into()),
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::plain("BadRequest", msg).with_field(field))
     }
 
     pub fn template_refused(msg: impl Into<String>) -> Self {
-        Self {
-            error_type: "TemplateRefused",
-            message: msg.into(),
-            field: None,
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::plain("TemplateRefused", msg))
     }
 
     pub fn template_unverifiable(msg: impl Into<String>) -> Self {
-        Self {
-            error_type: "TemplateUnverifiable",
-            message: msg.into(),
-            field: None,
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::plain("TemplateUnverifiable", msg))
     }
 
     pub fn context_capacity_exceeded(msg: impl Into<String>) -> Self {
-        Self {
-            error_type: "ContextCapacityExceeded",
-            message: msg.into(),
-            field: None,
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::plain("ContextCapacityExceeded", msg))
     }
 
     pub fn storage_error(code: impl Into<String>, msg: impl Into<String>) -> Self {
-        Self {
-            error_type: "StorageError",
-            message: msg.into(),
-            field: None,
-            code: Some(code.into()),
-            extra: None,
-        }
+        Self(RpcError::storage_error(code, msg))
+    }
+
+    pub fn lifecycle_not_found(msg: impl Into<String>) -> Self {
+        Self(RpcError::plain("LifecycleNotFound", msg))
+    }
+
+    pub fn lifecycle_conflict(code: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self(RpcError::plain("LifecycleConflict", msg).with_code(code))
+    }
+
+    pub fn record_contract_error(msg: impl Into<String>) -> Self {
+        Self(RpcError::plain("ResearchRecordContractError", msg))
     }
 
     pub fn to_response_map(&self) -> Map<String, Value> {
-        let mut obj = Map::new();
-        obj.insert("ok".into(), Value::Bool(false));
-        obj.insert("error_type".into(), Value::String(self.error_type.into()));
-        obj.insert("error".into(), Value::String(self.message.clone()));
-        if let Some(ref f) = self.field {
-            obj.insert("field".into(), Value::String(f.clone()));
-        }
-        if let Some(ref c) = self.code {
-            obj.insert("code".into(), Value::String(c.clone()));
-        }
-        if let Some(ref extra) = self.extra {
-            for (k, v) in extra.iter() {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-        obj
+        self.0.to_response_map()
     }
 
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{:?}}}", self.message))
+        self.0.to_json_string()
     }
 }
 
 impl fmt::Display for ResearchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.error_type, self.message)
+        fmt::Display::fmt(&self.0, f)
     }
 }
 

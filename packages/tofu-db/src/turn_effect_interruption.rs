@@ -42,7 +42,9 @@ pub(super) fn record_interrupted_file_effects(
         }
     }
     for row in rounds {
-        if row["toolName"] != "write_file"
+        if !row["toolName"]
+            .as_str()
+            .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
             || row["taskId"] != task
             || row["attemptId"] != attempt
             || !row["toolContent"].is_null()

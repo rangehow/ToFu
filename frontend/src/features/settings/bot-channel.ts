@@ -14,6 +14,7 @@
  * Server state is the authority: every accepted command re-reads it. A pasted
  * secret lives only in its input until submitted and is never rendered back.
  */
+import { errorMessage as errorText } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
@@ -21,18 +22,21 @@ import { createAlert, createButton, createSpinner } from '../../ui';
 import type { BotChannel, ChannelsEndpoints } from '../../api/endpoint-registry/channels';
 import { CHANNEL_DEFAULT_MODE_BY_KIND, CHANNEL_DEFAULT_REPLY_POLICY } from '../../api/channels.generated';
 import type {
-  BotAccountUpdate, BotAccountView, ChannelThreadView, ConfigurableThreadMode, OutboxItemView, ReplyPolicy,
+  AuditPage, BotAccountUpdate, BotAccountView, ChannelThreadView, ConfigurableThreadMode, OutboxItemView, ReplyPolicy,
 } from '../../api/channels.generated';
 import {
-  card, cardSection, element, empty, facts, feedback, hint, outboxCard, refreshWhileConnecting, routerLink,
-  rowField, runCommand, selectCell, statusLine, threadRow, threadTable, vaultEntryNames, type CommandView,
+  auditCopy, card, cardSection, createAuditList, element, empty, facts, feedback, hint, outboxCard,
+  refreshWhileConnecting, routerLink, rowField, runCommand, selectCell, statusLine, threadRow, threadTable,
+  vaultEntryNames, type CommandView,
 } from './channel-settings-view';
+import { buildChannelCallbackBox } from './developer-integrations';
 
 interface BotState {
   account: BotAccountView;
   threads: ChannelThreadView[];
   nextCursor: string | null;
   outbox: OutboxItemView[];
+  audit: AuditPage;
   vaultEntries: string[];
 }
 
@@ -42,15 +46,27 @@ interface Lifetime {
   renders: number;
 }
 
-export const BOT_CHANNELS: readonly BotChannel[] = ['wecom', 'qq', 'wechat'];
+export const BOT_CHANNELS: readonly BotChannel[] = ['feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook'];
 const CONFIGURABLE_MODES: ConfigurableThreadMode[] = ['watch', 'mentions', 'ignore'];
 const REPLY_POLICIES: ReplyPolicy[] = ['notify', 'draft', 'auto', 'never'];
-const PANEL_NAMES: Record<BotChannel, string> = { wecom: 'Wecom', qq: 'Qq', wechat: 'Wechat' };
-const NAME_KEYS = { wecom: 'settings.tabWecom', qq: 'settings.tabQq', wechat: 'settings.tabWechat' } as const;
+const PANEL_NAMES: Record<BotChannel, string> = {
+  feishu: 'Feishu', wecom: 'Wecom', qq: 'Qq', wechat: 'Wechat', telegram: 'Telegram', webhook: 'Webhook',
+};
+const NAME_KEYS = {
+  feishu: 'settings.tabFeishu',
+  wecom: 'settings.tabWecom',
+  qq: 'settings.tabQq',
+  wechat: 'settings.tabWechat',
+  telegram: 'settings.tabTelegram',
+  webhook: 'settings.tabWebhook',
+} as const;
 const lifetimes: Record<BotChannel, Lifetime> = {
+  feishu: { scope: null, generation: 0, renders: 0 },
   wecom: { scope: null, generation: 0, renders: 0 },
   qq: { scope: null, generation: 0, renders: 0 },
   wechat: { scope: null, generation: 0, renders: 0 },
+  telegram: { scope: null, generation: 0, renders: 0 },
+  webhook: { scope: null, generation: 0, renders: 0 },
 };
 
 const NEEDS_ACTION = new Set(['needs_login', 'kicked', 'error']);
@@ -59,10 +75,6 @@ function channelsApi(): ChannelsEndpoints {
   const api = (featureRegistry.Api as { channels?: ChannelsEndpoints } | undefined)?.channels;
   if (!api) throw new Error('Channel API is not ready');
   return api;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function platformName(channel: BotChannel): string {
@@ -111,10 +123,17 @@ function renderAccount(channel: BotChannel, state: BotState, view: CommandView):
     actions.appendChild(reconnect);
   }
   if (channel !== 'wechat' || credential) {
+    const canEnable = channel === 'wechat'
+      ? !!credential
+      : channel === 'telegram'
+        ? !!credential
+        : channel === 'webhook'
+          ? !!account.appId
+          : !!(credential && account.appId);
     const toggle = createButton({
       label: account.enabled ? t('settings.github.disable') : t('settings.github.enable'),
       variant: account.enabled ? 'secondary' : 'primary',
-      disabled: !account.enabled && (!credential || (channel !== 'wechat' && !account.appId)),
+      disabled: !account.enabled && !canEnable,
       onClick: () => { void runCommand(view, toggle, update(channel, { enabled: !account.enabled })); },
     });
     actions.appendChild(toggle);
@@ -123,13 +142,15 @@ function renderAccount(channel: BotChannel, state: BotState, view: CommandView):
     label: t('settings.github.refresh'), variant: 'ghost', onClick: () => { void view.reload(); },
   }));
   const footer = cardSection(actions);
-  if (channel !== 'wechat' && !credential) footer.appendChild(hint(t('settings.bots.needsCredential')));
+  if (channel !== 'wechat' && channel !== 'webhook' && !credential) footer.appendChild(hint(t('settings.bots.needsCredential')));
   if (stopped && account.status.state === 'kicked') footer.appendChild(hint(t('settings.bots.hint.kicked')));
   section.appendChild(footer);
   return section;
 }
 
-function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: CommandView): HTMLElement {
+type CredentialBotChannel = Exclude<BotChannel, 'wechat'>;
+
+function renderCredentials(channel: CredentialBotChannel, state: BotState, view: CommandView): HTMLElement {
   const { account } = state;
   const section = card(t('settings.bots.credentials'));
   const enable = account.enabled ? {} : { enabled: true };
@@ -143,6 +164,8 @@ function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: Comma
   secret.autocomplete = 'off';
   secret.spellcheck = false;
   const row = element('div', 'channel-actions');
+  const appRequired = channel !== 'telegram';
+  const secretRequired = channel !== 'webhook';
   const save = createButton({
     label: account.enabled ? t('settings.bots.save') : t('settings.bots.saveEnable'),
     variant: 'primary',
@@ -150,16 +173,16 @@ function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: Comma
       const value = secret.value.trim();
       secret.value = '';
       const appId = appInput.value.trim();
-      if (!appId) {
+      if (appRequired && !appId) {
         appInput.focus();
         return;
       }
-      if (!value && !account.credential) {
+      if (secretRequired && !value && !account.credential) {
         secret.focus();
         return;
       }
       const body: BotAccountUpdate = { ...enable };
-      if (!account.enabled && appId !== account.appId) body.appId = appId;
+      if (!account.enabled && appId && appId !== account.appId) body.appId = appId;
       if (value) body.secret = value;
       void runCommand(view, save, update(channel, body));
     },
@@ -184,7 +207,7 @@ function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: Comma
     });
     const use = createButton({
       label: account.enabled ? t('settings.github.vaultUse') : t('settings.github.vaultUseEnable'),
-      disabled: !account.appId,
+      disabled: appRequired && !account.appId,
       onClick: () => {
         const credentialName = (entry.control as HTMLSelectElement).value;
         void runCommand(view, use, update(channel, { credentialName, ...enable }));
@@ -197,7 +220,7 @@ function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: Comma
   return section;
 }
 
-function renderPairing(channel: 'wecom' | 'qq', state: BotState, view: CommandView): HTMLElement {
+function renderPairing(channel: CredentialBotChannel, state: BotState, view: CommandView): HTMLElement {
   const { account } = state;
   const section = card(t('settings.bots.pairing'));
   const actions = element('div', 'channel-actions');
@@ -214,9 +237,10 @@ function renderPairing(channel: 'wecom' | 'qq', state: BotState, view: CommandVi
     if (account.identity) {
       section.appendChild(hint(t('settings.bots.paired', { owner: account.identity.name || account.identity.uid })));
     }
+    const pairDisabled = channel === 'webhook' ? !account.appId : !account.credential;
     const pair = createButton({
       label: t('settings.bots.pairNew'), variant: account.identity ? 'secondary' : 'primary',
-      disabled: !account.credential,
+      disabled: pairDisabled,
       onClick: () => { void runCommand(view, pair, update(channel, { pair: true })); },
     });
     actions.appendChild(pair);
@@ -274,13 +298,18 @@ function renderLogin(state: BotState, view: CommandView): HTMLElement {
   return section;
 }
 
-function renderSetup(channel: BotChannel): HTMLElement {
+function renderSetup(channel: BotChannel, scope: LifecycleScope | null): HTMLElement {
   const section = card(t('settings.bots.setup'));
   const steps = element('ol', 'channel-steps');
   for (const step of ['step1', 'step2', 'step3'] as const) {
     steps.appendChild(element('li', '', t(`settings.bots.${channel}.${step}` as const)));
   }
   section.appendChild(steps);
+  if (channel === 'feishu' || channel === 'webhook') {
+    const cb = buildChannelCallbackBox(channel, 'settings.integrations.callbackUrlLabel');
+    section.appendChild(cb.el);
+    scope?.add(cb.dispose);
+  }
   if (channel === 'wechat') section.appendChild(hint(t('settings.bots.wechat.replyOnlyHint')));
   return section;
 }
@@ -350,11 +379,24 @@ function render(channel: BotChannel, state: BotState, current: number): void {
   const cards: HTMLElement[] = [renderAccount(channel, state, view)];
   if (channel === 'wechat') cards.push(renderLogin(state, view));
   else cards.push(renderCredentials(channel, state, view), renderPairing(channel, state, view));
-  cards.push(renderSetup(channel), renderThreads(channel, state, view, current), outboxCard(state.outbox, {
+  const stateLabel = (value: OutboxItemView['state']) => t(`settings.github.outboxState.${value}` as const);
+  const audit = createAuditList(auditCopy(stateLabel), {
+    more: (before) => channelsApi().audit(channel, before, life.scope?.signal),
+    isCurrent: view.isCurrent,
+  });
+  audit.setPage(state.audit);
+  cards.push(renderSetup(channel, life.scope), renderThreads(channel, state, view, current), outboxCard(state.outbox, {
     title: t('settings.github.outbox'), empty: t('settings.bots.outboxEmpty'),
     approve: t('settings.github.approve'), discard: t('settings.github.discard'),
-    state: (value) => t(`settings.github.outboxState.${value}` as const),
-  }, view, { approve: (id) => channelsApi().approveOutbox(id), discard: (id) => channelsApi().discardOutbox(id) }));
+    retry: t('settings.github.retry'),
+    state: stateLabel,
+    code: (code) => t('settings.channels.approvalCode', { code }),
+  }, view, {
+    approve: (id) => channelsApi().approveOutbox(id),
+    discard: (id) => channelsApi().discardOutbox(id),
+    retry: (id) => channelsApi().retryOutbox(id),
+  }),
+  audit.el);
   root.replaceChildren(...cards);
   if (life.scope) {
     refreshWhileConnecting(life.scope, state.account, (signal) => channelsApi().botAccount(channel, signal),
@@ -368,13 +410,17 @@ async function load(channel: BotChannel, current: number): Promise<void> {
   const signal = life.scope?.signal;
   try {
     const api = channelsApi();
-    const [account, page, outbox, vaultEntries] = await Promise.all([
+    const [account, page, outbox, audit, vaultEntries] = await Promise.all([
       api.botAccount(channel, signal), api.botThreads(channel, '', signal), api.outbox(channel, signal),
+      typeof api.audit === 'function'
+        ? api.audit(channel, '', signal)
+        : Promise.resolve<AuditPage>({ items: [], nextBefore: null }),
       channel === 'wechat' ? Promise.resolve([]) : vaultEntryNames(),
     ]);
     if (current !== life.generation) return;
-    render(channel, { account, threads: page.items, nextCursor: page.nextCursor, outbox: outbox.items, vaultEntries },
-           current);
+    render(channel, {
+      account, threads: page.items, nextCursor: page.nextCursor, outbox: outbox.items, audit, vaultEntries,
+    }, current);
   } catch (error) {
     const root = document.getElementById(`${channel}ChannelRoot`);
     if (!root || current !== life.generation || signal?.aborted) return;

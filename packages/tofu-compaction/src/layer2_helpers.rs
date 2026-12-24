@@ -258,7 +258,7 @@ pub fn summary_route_matches_quote(summary_route: &Value, expected_route: &Value
     if req_owned {
         if let Some(emax) = er.get("maximumCostUsd").and_then(Value::as_f64) {
             let amax = sr.get("maximumCostUsd").and_then(Value::as_f64);
-            if amax.is_none() || amax.unwrap() > emax {
+            if amax.is_none_or(|actual| actual > emax) {
                 same_route = false;
             }
         }
@@ -327,12 +327,15 @@ pub fn decorate_accepted_summary(
 
 /// Exact port of `_archive.summary_dispatch_calls`.
 pub fn summary_dispatch_calls(usage: Option<&Value>) -> Vec<Value> {
-    let Some(uobj) = usage.and_then(Value::as_object) else {
+    let Some(usage_val) = usage else {
+        return Vec::new();
+    };
+    let Some(uobj) = usage_val.as_object() else {
         return Vec::new();
     };
     let calls: Vec<Value> = match uobj.get("_summaryCalls").and_then(Value::as_array) {
         Some(arr) => arr.clone(),
-        None => vec![json!({"usage": usage.unwrap()})],
+        None => vec![json!({"usage": usage_val})],
     };
     let mut result = Vec::new();
     for call in calls.into_iter().take(16) {
@@ -460,7 +463,6 @@ pub fn is_compaction_receipt(receipt: &Value) -> bool {
         || robj.get("implementation").and_then(Value::as_str) != Some("suspended_working_context")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn witness_mismatch(
     witness: &Value,
     receipt: &Value,
@@ -471,7 +473,11 @@ pub fn witness_mismatch(
     rounds_len: usize,
     actual_tool_prefix_digest: Option<&str>,
 ) -> Option<&'static str> {
-    let wobj = witness.as_object()?;
+    // A non-object witness can never prove a match: fail closed as
+    // unavailable instead of reporting "no mismatch" to the caller.
+    let Some(wobj) = witness.as_object() else {
+        return Some("unavailable");
+    };
     if wobj.get("policyDigest").and_then(Value::as_str) != Some(policy_digest) {
         return Some("settings_changed");
     }
@@ -651,12 +657,16 @@ pub fn sent_prompt_admission(
         .unwrap_or(0);
     let local_schema = admitted_local_schema.and_then(strict_int).unwrap_or(0);
     let sent_serving = if local_schema > 0 {
-        let num = sent_local_schema * serving_schema;
-        if num >= 0 {
-            (num + local_schema - 1) / local_schema
+        // JSON-supplied counts can overflow i64 multiplication in debug
+        // (panic) or wrap in release; widen before scaling, then clamp.
+        let num = i128::from(sent_local_schema) * i128::from(serving_schema);
+        let local = i128::from(local_schema);
+        let scaled = if num >= 0 {
+            (num + local - 1) / local
         } else {
-            num / local_schema
-        }
+            num / local
+        };
+        i64::try_from(scaled).unwrap_or(if scaled < 0 { i64::MIN } else { i64::MAX })
     } else {
         sent_local_schema
     };
@@ -674,7 +684,10 @@ pub fn sent_prompt_admission(
     );
     restated.insert("admittedTotalTokens".into(), Value::from(prev_total));
     restated.insert("toolSchemaTokens".into(), Value::from(sent_serving));
-    restated.insert("totalTokens".into(), Value::from(msg_tokens + sent_serving));
+    restated.insert(
+        "totalTokens".into(),
+        Value::from(msg_tokens.saturating_add(sent_serving)),
+    );
     Value::Object(restated)
 }
 
@@ -812,7 +825,6 @@ pub fn bucket_aa(profiles: &[Value]) -> Option<Value> {
 }
 
 /// Pure-Rust validation & arithmetic for `_summary_routing._project_cost`.
-#[allow(clippy::too_many_arguments)]
 pub fn project_cost_compute(
     provider_id: &str,
     raw: &Value,
@@ -825,6 +837,9 @@ pub fn project_cost_compute(
     usd_to_cny: Option<&Value>,
     exchange_rate_source: Option<&str>,
 ) -> Option<Value> {
+    if input_tokens < 0 || output_tokens < 0 {
+        return None;
+    }
     let raw_obj = raw.as_object()?;
     if raw_obj.is_empty()
         || raw_obj
@@ -927,7 +942,7 @@ pub fn project_cost_compute(
             .iter()
             .copied()
             .find(|t| input_tokens <= t.get("maxPromptTokens").and_then(strict_int).unwrap_or(0))
-            .unwrap_or_else(|| *ordered.last().unwrap())
+            .or_else(|| ordered.last().copied())?
     } else {
         raw_obj
     };
@@ -988,11 +1003,9 @@ pub fn project_cost_compute(
     } else {
         1.0
     };
-    let use_write = write_rate.is_some_and(|w| w > resolved_input);
-    let prompt_rate = if use_write {
-        write_rate.unwrap()
-    } else {
-        resolved_input
+    let (use_write, prompt_rate) = match write_rate {
+        Some(w) if w > resolved_input => (true, w),
+        _ => (false, resolved_input),
     };
     let projected = ((input_tokens as f64) * prompt_rate
         + (output_tokens as f64) * resolved_output)
@@ -1029,7 +1042,53 @@ pub fn project_cost_compute(
     }))
 }
 
-/// Stateful per-conversation compaction usage accumulator (`_compaction_usage.py`).
+/// Project route cost directly from verified `_verified_rates` output (folds `_project_route_cost` rate-card assembly).
+pub fn project_cost_from_verified_rates(
+    provider_id: &str,
+    rates: &Value,
+    pricing_tier_id: Option<&Value>,
+    input_tokens: i64,
+    output_tokens: i64,
+    usd_to_cny: Option<&Value>,
+    exchange_rate_source: Option<&str>,
+) -> Option<Value> {
+    let robj = rates.as_object()?;
+    let currency = robj.get("currency")?.as_str()?;
+    let resolved_input = strict_nonneg_finite(robj.get("input"))?;
+    let resolved_output = strict_nonneg_finite(robj.get("output"))?;
+    let mut raw = Map::new();
+    raw.insert("unit".into(), Value::String("per_million_tokens".into()));
+    raw.insert("currency".into(), Value::String(currency.to_owned()));
+    for key in ["input", "output", "cacheReadMul", "cacheWriteMul"] {
+        if let Some(v) = robj.get(key) {
+            raw.insert(key.into(), v.clone());
+        }
+    }
+    let mut res = project_cost_compute(
+        provider_id,
+        &Value::Object(raw),
+        resolved_input,
+        resolved_output,
+        currency,
+        None,
+        input_tokens,
+        output_tokens,
+        usd_to_cny,
+        exchange_rate_source,
+    )?;
+    if let Some(basis) = res.get_mut("basis").and_then(Value::as_object_mut) {
+        if let Some(src) = robj.get("source") {
+            basis.insert("source".into(), src.clone());
+        }
+        basis.insert(
+            "tierId".into(),
+            pricing_tier_id.cloned().unwrap_or(Value::Null),
+        );
+    }
+    Some(res)
+}
+
+/// Stateful per-conversation compaction usage accumulator (`_compaction_usage`).
 #[derive(Default)]
 pub struct CompactionUsageStore {
     by_conv: HashMap<String, Map<String, Value>>,

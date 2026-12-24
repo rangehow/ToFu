@@ -6,10 +6,9 @@
  * presentation; it never mutates a projected message or TurnStore document.
  */
 
-const _TRANSLATE_POLL_FAST_DELAY = 1000;
-const _TRANSLATE_POLL_SLOW_DELAY = 2500;
+const _TRANSLATE_FALLBACK_DELAY = 2500;
 const _translationTasksByTurn = new Map();
-const _translationPollersByTask = new Map();
+const _translationWaitersByTask = new Map();
 
 const _UILANG_TO_TARGET = {
   zh: 'Chinese', 'zh-cn': 'Chinese', 'zh-tw': 'Chinese',
@@ -64,8 +63,8 @@ async function _callTranslateAPI(text, targetLang, sourceLang) {
 }
 
 function _translationTurn(convId, turnId) {
-  return runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(convId)
-    ?.getState?.().turnsById?.[turnId] || null;
+  return runtimeScope.ConversationTurnStore?.readRuntimeState?.(convId)
+    ?.turnsById?.[turnId] || null;
 }
 
 function _setTranslationActivity(convId, turnId, activity) {
@@ -152,6 +151,11 @@ async function _settleTranslationTask(conv, turnId, taskId, result) {
   const current = _translationTasksByTurn.get(key);
   if (current?.taskId && current.taskId !== taskId) return false;
   _translationTasksByTurn.delete(key);
+  const resolveWaiter = _translationWaitersByTask.get(taskId);
+  if (resolveWaiter) {
+    _translationWaitersByTask.delete(taskId);
+    resolveWaiter.done?.();
+  }
   if (result?.status === 'done' || result?.noop === true) {
 
     if (current?.translationWait) composerTranslationStatus.finish(
@@ -170,51 +174,100 @@ async function _settleTranslationTask(conv, turnId, taskId, result) {
   return false;
 }
 
-async function _runTranslationPollLoop({
-  conv, turnId, taskId, field, sourceLang, targetLang,
+function _translationPushConnected() {
+  const fn = typeof runtimeScope !== 'undefined' ? runtimeScope.pushIsConnected : undefined;
+  return typeof fn === 'function' && fn() === true;
+}
+
+async function _waitForTranslationSettlement({
+  conv, turnId, taskId,
 }) {
   const taskKey = _translationTaskKey(conv.id, turnId);
-  let pollCount = 0;
-  while (_translationTasksByTurn.get(taskKey)?.taskId === taskId) {
-    const delay = pollCount < 5
-      ? _TRANSLATE_POLL_FAST_DELAY : _TRANSLATE_POLL_SLOW_DELAY;
-    pollCount += 1;
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    // A terminal push may settle the task while this poller is sleeping.
-    // Re-check ownership before issuing a redundant request.
-    if (_translationTasksByTurn.get(taskKey)?.taskId !== taskId) return;
+  const checkOnce = async () => {
+    if (_translationTasksByTurn.get(taskKey)?.taskId !== taskId) return true;
     const result = await _pollTranslateTask(taskId);
+    if (_translationTasksByTurn.get(taskKey)?.taskId !== taskId) return true;
     if (result?.status === 'running') {
       _setTranslationActivity(
         conv.id, turnId, _translationPendingActivity(result),
       );
-      continue;
+      return false;
     }
     if (result?.status === 'not_found') {
       try { await _hydrateTranslatedTurn(conv); }
       catch (_ignored) { /* terminal presentation below remains actionable */ }
     }
     await _settleTranslationTask(conv, turnId, taskId, result);
-    return;
+    return true;
+  };
+
+  /* Push-first: when PushHub is open, `_handleTranslatePushFrame` (channel
+   * `translate`) + Conversation Sync v3 SSE deliver live progress and terminal
+   * settlement with zero periodic polling. Reconnect triggers one single
+   * reconciliation read; only a disconnected socket uses bounded fallback. */
+  while (_translationTasksByTurn.get(taskKey)?.taskId === taskId) {
+    let wakeResolve = null;
+    let fallbackTimer = null;
+    const cancelFallback = () => {
+      if (fallbackTimer != null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+    const armFallback = () => {
+      if (!wakeResolve || fallbackTimer != null) return;
+      const expected = wakeResolve;
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        if (wakeResolve === expected) {
+          wakeResolve = null;
+          expected();
+        }
+      }, _TRANSLATE_FALLBACK_DELAY);
+    };
+    const wake = () => {
+      cancelFallback();
+      if (wakeResolve) {
+        const fn = wakeResolve;
+        wakeResolve = null;
+        fn();
+      }
+    };
+    const waiter = {
+      done: wake,
+      reconcile: wake,
+      onStatusChange(connected) {
+        if (!connected) armFallback();
+        else cancelFallback();
+      },
+    };
+    _translationWaitersByTask.set(taskId, waiter);
+    try {
+      await new Promise((resolve) => {
+        wakeResolve = resolve;
+        if (!_translationPushConnected()) {
+          armFallback();
+        }
+      });
+    } finally {
+      cancelFallback();
+      if (_translationWaitersByTask.get(taskId) === waiter) {
+        _translationWaitersByTask.delete(taskId);
+      }
+    }
+    if (_translationTasksByTurn.get(taskKey)?.taskId !== taskId) return;
+    if (await checkOnce()) return;
   }
 }
 
 function _pollTranslationUntilSettled(options) {
   const taskId = options?.taskId;
-  const existing = _translationPollersByTask.get(taskId);
+  const existing = _translationWaitersByTask.get(taskId)?.promise;
   if (existing) return existing;
-
-  const poller = _runTranslationPollLoop(options);
-  _translationPollersByTask.set(taskId, poller);
-  const release = () => {
-    if (_translationPollersByTask.get(taskId) === poller) {
-      _translationPollersByTask.delete(taskId);
-    }
-  };
-  // Attach both handlers so cleanup itself cannot create an unhandled
-  // rejection. The original poller remains the caller-visible authority.
-  void poller.then(release, release);
-  return poller;
+  const promise = _waitForTranslationSettlement(options);
+  const entry = _translationWaitersByTask.get(taskId);
+  if (entry) entry.promise = promise;
+  return promise;
 }
 
 async function _markTranslationSkipped(conv, turn, targetLanguage) {
@@ -310,22 +363,35 @@ async function _runTranslationPipeline(conv, turnId, options) {
  * page showed something else would leave already translated blocks in the
  * source language until the turn ends. Re-read the completed previews of
  * running turns; later push frames keep extending the same index. */
-async function _rehydrateRunningTurnPreviews(convId) {
-  if (!runtimeScope.ConversationTurnRead?.activeAttemptIds?.(convId)?.length) return;
-  try {
-    const previews = await Api.translate.previews(convId);
-    for (const preview of Array.isArray(previews) ? previews : []) {
-      if (preview?.turnId) {
-        _setTranslationActivity(
-          convId, preview.turnId, _translationPendingActivity(preview),
-        );
+const _previewRehydrateInFlight = new Map();
+function _rehydrateRunningTurnPreviews(convId) {
+  if (!runtimeScope.ConversationTurnRead?.activeAttemptIds?.(convId)?.length) {
+    return Promise.resolve();
+  }
+  const existing = _previewRehydrateInFlight.get(convId);
+  if (existing) return existing;
+  const promise = (async () => {
+    try {
+      const previews = await Api.translate.previews(convId);
+      for (const preview of Array.isArray(previews) ? previews : []) {
+        if (preview?.turnId) {
+          _setTranslationActivity(
+            convId, preview.turnId, _translationPendingActivity(preview),
+          );
+        }
+      }
+    } catch (error) {
+      console.debug(
+        '[Translate] preview rehydration failed:', error?.message || error,
+      );
+    } finally {
+      if (_previewRehydrateInFlight.get(convId) === promise) {
+        _previewRehydrateInFlight.delete(convId);
       }
     }
-  } catch (error) {
-    console.debug(
-      '[Translate] preview rehydration failed:', error?.message || error,
-    );
-  }
+  })();
+  _previewRehydrateInFlight.set(convId, promise);
+  return promise;
 }
 
 /* Page/tab activation resumes tasks initiated in this browser lifetime and
@@ -404,6 +470,7 @@ async function _handleTranslatePushFrame(frame) {
       _translationTasksByTurn.delete(
         _translationTaskKey(frame.convId, frame.turnId),
       );
+      if (currentTask?.taskId) _translationWaitersByTask.get(currentTask.taskId)?.done?.();
       await _hydrateTranslatedTurn(conv);
       return;
     }
@@ -414,6 +481,7 @@ async function _handleTranslatePushFrame(frame) {
       _translationTasksByTurn.delete(
         _translationTaskKey(frame.convId, frame.turnId),
       );
+      if (currentTask?.taskId) _translationWaitersByTask.get(currentTask.taskId)?.done?.();
       const error = _translationErrorText(frame);
       _setTranslationActivity(frame.convId, frame.turnId, {
         status: 'failed', message: error, error,
@@ -427,6 +495,7 @@ async function _handleTranslatePushFrame(frame) {
       _translationTasksByTurn.delete(
         _translationTaskKey(frame.convId, frame.turnId),
       );
+      if (currentTask?.taskId) _translationWaitersByTask.get(currentTask.taskId)?.done?.();
       _setTranslationActivity(frame.convId, frame.turnId, null);
     }
   } catch (error) {
@@ -442,11 +511,23 @@ async function _handleTranslatePushFrame(frame) {
   runtimeScope.__translatePushWired = true;
   pushSubscribe('translate', '*', _handleTranslatePushFrame);
   if (typeof pushOnReconnect === 'function') {
-    // Frames published while the socket was down are not replayed.
+    // Frames published while the socket was down are not replayed: trigger one
+    // reconciliation check for active translation tasks and running previews.
     pushOnReconnect(() => {
+      for (const waiter of _translationWaitersByTask.values()) {
+        waiter?.reconcile?.();
+      }
       const currentId = _translationActiveConvId();
       if (currentId) {
         void _rehydrateRunningTurnPreviews(currentId);
+      }
+    });
+  }
+  const onStatusChange = runtimeScope.pushOnStatusChange;
+  if (typeof onStatusChange === 'function') {
+    onStatusChange((connected) => {
+      for (const waiter of _translationWaitersByTask.values()) {
+        waiter?.onStatusChange?.(connected);
       }
     });
   }

@@ -1,20 +1,23 @@
-//! `operation_domains/automations.py`.
+//! `operation_domains/automations`.
 //!
-//! `automation.project.update` (`_automation_projects.py`,
-//! `lib/automations/projects.py`), `automation.skills.source.update`
-//! (`_automation_skill_sources.py`, `lib/skills/automation/source_records.py`),
-//! `automation.run.admit|advance|cancel` (`runs`, `_automations.py`),
-//! `automation.run.approve` (`approval`, `_automation_approval.py`),
+//! `automation.project.update` (`_automation_projects`,
+//! `packages/tofu-business-domains/src/automations`), `automation.skills.source.update`
+//! (`_automation_skill_sources`, `packages/tofu-knowledge-studio/src/skills`),
+//! `automation.run.admit|advance|cancel` (`runs`, `_automations`),
+//! `automation.run.approve` (`approval`, `_automation_approval`),
 //! `automation.definition.update` (`definitions`,
-//! `_automation_definitions.py`) and `automation.event.settle` (`events`,
-//! `_automation_events.py`). Storage inputs are checked by the Draft 2020-12
-//! subset in `schema` (`contract.py::storage_input_validator`).
+//! `_automation_definitions`) and `automation.event.settle` (`events`,
+//! `_automation_events`). Storage inputs are checked by the Draft 2020-12
+//! subset in `schema` (`contract::storage_input_validator`).
 
+pub(crate) mod agent;
 mod approval;
+pub(crate) mod control_flow;
 mod definitions;
 mod events;
 mod py;
 mod pyjson;
+mod responsibility;
 mod runs;
 mod schema;
 
@@ -22,7 +25,6 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::codec::{self, py_eq};
@@ -73,9 +75,7 @@ fn wall_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn sha256_hex(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 /// `re.fullmatch(pattern, value)` for the schema's ECMA-style patterns.
 fn full_match(pattern: &str, value: &str) -> bool {
@@ -88,7 +88,7 @@ fn owner_prefix(owner: i64, tenant: &str) -> String {
     format!("{owner}:{}:", &sha256_hex(tenant)[..32])
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_get; shared owner: core
+// private port of packages/tofu-sql-authority/src; shared owner: core
 fn record_get(session: &Session<'_>, record_namespace: &str, key: &str) -> OpResult<Option<Map<String, Value>>> {
     let row = session.fetch_one(
         "SELECT value_json, version, updated_at_ms FROM storage_records WHERE namespace = ? AND record_key = ?",
@@ -102,7 +102,7 @@ fn record_get(session: &Session<'_>, record_namespace: &str, key: &str) -> OpRes
     Ok(Some(record))
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_put_owned; shared owner: core
+// private port of packages/tofu-sql-authority/src; shared owner: core
 fn record_put_owned(
     session: &Session<'_>,
     record_namespace: &str,
@@ -142,7 +142,7 @@ fn record_put_owned(
     Ok(json!({"key": key, "version": version, "updated_at_ms": now}))
 }
 
-/// `lib/automations/projects.py::project_payload`; `None` is its
+/// `packages/tofu-business-domains/src/automations`; `None` is its
 /// `ValueError`/`TypeError`/`KeyError`.
 fn project_payload(payload: &Payload) -> Option<String> {
     let properties = storage_schema()["$defs"]["projectUpdate"]["properties"].as_object()?;

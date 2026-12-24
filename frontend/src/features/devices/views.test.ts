@@ -75,12 +75,54 @@ function fakeStore(overrides: Partial<DevicesSnapshot> = {}) {
 
 const ports = { backToChat: vi.fn(), openDevice: vi.fn(), openWizard: vi.fn(), ensureRelay: vi.fn() };
 
+it('guides a paired node through disconnect, reconnect and removal using the current registry', () => {
+  const store = fakeStore();
+  const openPairing = vi.fn();
+  const ensureRelay = vi.fn();
+  const close = openDeviceDrawer(store, 'node:mac', { ensureRelay, openPairing });
+  const drawer = document.querySelector<HTMLDialogElement>('dialog.devices-drawer-shell')!;
+  const recovery = () => drawer.querySelector<HTMLElement>('[data-device-recovery]');
+  const publishNodes = (state: 'online' | 'offline' | 'revoked') => {
+    const next = sources();
+    if (next.nodes.state !== 'ok') throw new Error('Expected the simulated registry');
+    next.nodes.value = next.nodes.value.map(row => row.node_id === 'mac'
+      ? { ...row, online: state === 'online', state: state === 'revoked' ? 'revoked' : 'active' }
+      : row);
+    store.publish({ sources: next, fleet: projectFleet(next), staleSources: [] });
+  };
+
+  try {
+    expect(recovery()).toBeNull();
+    publishNodes('offline');
+    expect(recovery()?.textContent).toContain(t('devicesPage.recovery.offline'));
+    const relay = recovery()!.querySelector<HTMLButtonElement>('button')!;
+    relay.focus();
+    relay.click();
+    expect(ensureRelay).toHaveBeenCalledTimes(1);
+    publishNodes('online');
+    expect(recovery()).toBeNull();
+    expect(document.activeElement).toBe(drawer.querySelector('.ui-dialog__header button'));
+
+    store.publish({ disconnected: true });
+    expect(recovery()?.textContent).toContain(t('devicesPage.recovery.stale'));
+    publishNodes('revoked');
+    expect(recovery()?.textContent).toContain(t('devicesPage.recovery.stale'));
+    expect(recovery()?.textContent).not.toContain(t('devicesPage.recovery.pairAgain'));
+    store.publish({ disconnected: false });
+    expect(recovery()?.textContent).toContain(t('devicesPage.recovery.removed'));
+    recovery()!.querySelector<HTMLButtonElement>('button')!.click();
+    expect(openPairing).toHaveBeenCalledTimes(1);
+  } finally {
+    close();
+  }
+});
+
 it.each([
-  { language: 'en', catalog: en, title: 'Devices', home: 'Your Tofu',
+  { language: 'en', catalog: en, title: 'Resources', home: 'Your Tofu',
     fleet: 'Your devices', role: 'A computer',
     body: 'Your conversations, memory and approvals are stored here. Every device below works with this same Tofu; this tab is just a window onto it.',
     states: ['Connected', 'Offline', 'Never connected', 'Waiting for you to confirm', 'Two devices share one identity'] },
-  { language: 'zh', catalog: zh, title: '设备', home: '你的 Tofu',
+  { language: 'zh', catalog: zh, title: '资源', home: '你的 Tofu',
     fleet: '你的设备', role: '一台电脑',
     body: '对话、记忆和审批都保存在这里。下面的设备都连接着同一个 Tofu；这个标签页只是它的一个窗口。',
     states: ['已连接', '离线', '从未连接', '等待你确认', '两台设备使用了同一个身份'] },
@@ -319,6 +361,19 @@ it('writes the Home ceiling from the drawer and returns to the Home value when t
   close();
 });
 
+it('enables all permissions in one click from the device drawer', async () => {
+  const { client, close, commit } = await ceilingFixture();
+  client.setCeiling.mockImplementationOnce(async (_id, next) => commit(next));
+  const enableAll = [...document.querySelectorAll<HTMLButtonElement>('dialog.devices-drawer-shell button')]
+    .find(b => b.textContent === t('devicesPage.drawer.enableAllPerms'))!;
+  expect(enableAll).toBeTruthy();
+  enableAll.click();
+  await vi.waitFor(() => expect(client.setCeiling).toHaveBeenCalledWith('mac', {
+    write: true, exec: true, gui: true, egress: true, codex_login: true,
+  }, 1));
+  close();
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -495,7 +550,7 @@ it('keeps a rejected removal visible inside the open drawer and closes only afte
 const wizardButton = (key: 'confirm' | 'done') => [...document.querySelectorAll<HTMLButtonElement>('.devices-wizard-shell button')]
   .find(item => item.textContent === t(`devicesPage.wizard.${key}`))!;
 
-it.each(['ACK first', 'GET first', 'newer owner revision'])('handles queued Read Only with %s', async ordering => {
+it.each(['ACK first', 'GET first', 'newer owner revision'])('handles queued Full preset with %s', async ordering => {
   const { store, client, close, commit } = await ceilingFixture();
   const first = deferred<DevicePermissions>();
   client.setCeiling.mockImplementationOnce(() => first.promise).mockImplementationOnce(async (_id, next) => commit(next));
@@ -522,9 +577,9 @@ it.each(['ACK first', 'GET first', 'newer owner revision'])('handles queued Read
   }
   await vi.waitFor(() => expect(onClosed).toHaveBeenCalledTimes(1));
   expect(client.setCeiling).toHaveBeenNthCalledWith(2, 'mac', {
-    write: false, exec: false, gui: false, egress: false, codex_login: false,
+    write: true, exec: true, gui: true, egress: true, codex_login: true,
   }, 2);
-  expect(homeSwitch(2).checked).toBe(false);
+  expect(homeSwitch(2).checked).toBe(true);
   close();
 });
 
@@ -559,7 +614,7 @@ it('does not finish the wizard or run follow-up writes if newer permissions supe
   close();
 });
 
-it.each(['conflict', 'lost response'])('keeps queued Read Only after %s and replaces it only on explicit Done', async failure => {
+it.each(['conflict', 'lost response'])('keeps queued Full preset after %s and replaces it only on explicit Done', async failure => {
   const { store, client, close, commit } = await ceilingFixture();
   const first = deferred<DevicePermissions>();
   client.setCeiling.mockImplementationOnce(() => first.promise)
@@ -571,20 +626,20 @@ it.each(['conflict', 'lost response'])('keeps queued Read Only after %s and repl
   const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid', openBrowserExtension: () => {} }, 'mac');
   wizardButton('confirm').click();
   await vi.waitFor(() => expect(wizardButton('done').disabled).toBe(false));
-  wizardButton('done').click(); // Default Read Only queues behind the first save.
+  wizardButton('done').click(); // Default Full preset queues behind the first save.
   // Either another writer granted exec or the first write committed with no response.
   const reconciled = commit(client.setCeiling.mock.calls[0][1]);
   first.reject(failure === 'conflict'
     ? new ApiError('Stale policy', { status: 409, code: 'stale_device_policy' })
     : new TypeError('Response lost'));
   await vi.waitFor(() => expect(store.snapshot().ceilingReviews.get('mac')?.unsent)
-    .toEqual({ write: false, exec: false, gui: false, egress: false, codex_login: false }));
+    .toEqual({ write: true, exec: true, gui: true, egress: true, codex_login: true }));
   expect(client.setCeiling).toHaveBeenCalledTimes(1);
   await vi.waitFor(() => expect(document.querySelector('.devices-wizard-shell .ui-alert--error')).not.toBeNull());
   const review = store.snapshot().ceilingReviews.get('mac')!;
-  const latest = commit({ ...reconciled.home, egress: true });
+  const latest = commit({ ...reconciled.home, egress: false });
   await store.refresh();
-  expect(store.snapshot().ceilingReviews.get('mac')?.unsent.egress).toBe(false);
+  expect(store.snapshot().ceilingReviews.get('mac')?.unsent.egress).toBe(true);
   await expect(store.setCeiling('mac', { gui: false }, reconciled.rev, review)).rejects.toThrow();
   document.querySelector<HTMLInputElement>('.devices-wizard-shell input[value="developer"]')!.click();
   expect(store.snapshot().ceilingReviews.get('mac')).toBe(review);
@@ -644,8 +699,7 @@ it.each([1360, 390])('opens unfiltered canonical access for the selected browser
     [...drawer.querySelectorAll<HTMLButtonElement>('button')]
       .find(button => button.textContent === t('settings.browserConnection'))!.click();
     await vi.waitFor(() => expect(document.querySelector('.ui-toast')?.textContent).toContain('owner-work'));
-    expect(resolveAction).toHaveBeenCalledWith('jumpToSetting');
-    expect(invokeFeature).toHaveBeenCalledWith('jumpToSetting', ['search'], jumpToSetting);
+    expect(invokeFeature).toHaveBeenCalledWith('jumpToSetting', ['search'], expect.any(Function));
     expect(activate).toHaveBeenCalledWith('search');
     expect(open).toHaveBeenCalledOnce();
     expect(document.querySelector('details')?.open).toBe(true);

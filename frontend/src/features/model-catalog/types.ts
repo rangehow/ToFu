@@ -3,6 +3,7 @@ import type {
   ModelRoutingMediaPricing,
   ModelRoutingMediaProfile,
 } from '../../api/api-v1-model-routing.generated';
+import type { MetadataProvenance } from '../../api/model-catalog-bundle.generated';
 
 /**
  * Model-routing v2 presentation types for the Settings model catalog.
@@ -33,11 +34,13 @@ export interface OfficialModel {
   display_name: string;
   capabilities: string[];
   context_window: number;
+  max_output_tokens?: number | null;
   quality_rank: number;
   /** Vendor release date (``YYYY-MM[-DD]``), stamped by public_projection when known. */
   release_date?: string | null;
   registration_state?: 'pending_metadata' | 'pending_validation' | 'ready' | 'disabled';
   registration_issues?: string[];
+  metadata_provenance?: MetadataProvenance;
   list_pricing?: ModelPricing;
   /** Official-table price stamped by public_projection while list_pricing is absent. */
   official_pricing?: ModelPricing;
@@ -60,6 +63,34 @@ export interface AaScore {
   coding: number | null;
   agentic: number | null;
   math: number | null;
+  aa_name: string;
+  aa_slug: string;
+  /** Reasoning effort of the matched headline row, when AA names one. */
+  effort?: string | null;
+  /** Official AA token pricing (USD per 1M tokens), when published. */
+  pricing?: AaPricing | null;
+  /** AA's cost to run the Intelligence Index for the matched row. */
+  cost_per_task?: number | null;
+  total_cost?: number | null;
+  /** Every scored reasoning-depth row of the same AA model identity. */
+  variants?: AaVariant[];
+}
+
+export interface AaPricing {
+  input?: number | null;
+  output?: number | null;
+  cache_read?: number | null;
+  cache_write?: number | null;
+}
+
+export interface AaVariant {
+  effort: string | null;
+  intelligence: number | null;
+  coding?: number | null;
+  agentic?: number | null;
+  math?: number | null;
+  cost_per_task?: number | null;
+  total_cost?: number | null;
   aa_name: string;
   aa_slug: string;
 }
@@ -108,10 +139,12 @@ export interface ModelCatalogRow {
   /** Task family from the server-projected taxonomy (``chat`` by default). */
   kind: string;
   contextWindow: number;
+  maxOutputTokens?: number | null;
   registeredQualityRank: number | null;
   releaseDate: string | null;
   registrationState?: OfficialModel['registration_state'];
   registrationIssues?: string[];
+  metadataProvenance?: MetadataProvenance;
   aa: AaScore | null;
   speed: AaSpeed | null;
   pricing: ModelPricing | null;

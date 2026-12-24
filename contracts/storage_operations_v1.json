@@ -1,11 +1,11 @@
 {
   "format": "tofu.storage-operation-catalog.v1",
-  "generatedBy": "scripts/gen_storage_operation_catalog.py",
+  "generatedBy": "packages/tofu-xtask/src/storage_and_replay.rs",
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 392,
-  "operationsSha256": "c26f0119e2b152b6181455c1885f3f051c5fb5725807cefb5f50a575b5cd6c29",
+  "operationCount": 394,
+  "operationsSha256": "4c74ab4baafdd8877100d1977dfafc919fc1f546f043999fc697288cace7ec35",
   "operations": [
     {
       "name": "artifact.create",
@@ -696,6 +696,14 @@
       "ownerScope": "handler-enforced"
     },
     {
+      "name": "hybrid_index.search",
+      "domain": "core",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
       "name": "integration.event.record",
       "domain": "integration",
       "kind": "command",
@@ -1138,86 +1146,6 @@
     {
       "name": "model_routing.secret.put",
       "domain": "model_routing",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.expired",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.for_proposal",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.list",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.outcome",
-      "domain": "observability",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.record",
-      "domain": "observability",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.revert",
-      "domain": "observability",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.proposal.create",
-      "domain": "observability",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.proposal.get",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.proposal.list",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.proposal.update",
-      "domain": "observability",
       "kind": "command",
       "receiptRequired": true,
       "transactionTimeoutSeconds": null,
@@ -1704,6 +1632,22 @@
       "ownerScope": "handler-enforced"
     },
     {
+      "name": "project.coordinator.report.publish",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "project.coordinator.report.relay",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
       "name": "project.dispatch.commit",
       "domain": "project_dispatch",
       "kind": "command",
@@ -1772,7 +1716,7 @@
       "domain": "core",
       "kind": "command",
       "receiptRequired": true,
-      "transactionTimeoutSeconds": 120.0,
+      "transactionTimeoutSeconds": 120,
       "ownerScope": "handler-enforced"
     },
     {
@@ -2484,11 +2428,20 @@
       "domain": "core",
       "kind": "command",
       "receiptRequired": false,
+      "receiptWhenTrue": "_nativeRoleCheckpoint",
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },
     {
       "name": "task_results.cost_experiment_scan",
+      "domain": "core",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "task_results.headless_replay_page",
       "domain": "core",
       "kind": "query",
       "receiptRequired": false,
@@ -2556,6 +2509,14 @@
       "domain": "identity",
       "kind": "query",
       "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "tenant.user.patch",
+      "domain": "identity",
+      "kind": "command",
+      "receiptRequired": true,
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },
@@ -2676,14 +2637,6 @@
       "domain": "timers",
       "kind": "command",
       "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "tofusql.query",
-      "domain": "core",
-      "kind": "query",
-      "receiptRequired": false,
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },
@@ -2816,6 +2769,30 @@
       "ownerScope": "handler-enforced"
     },
     {
+      "name": "turn.compaction.load_slice",
+      "domain": "turns",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.compaction.seal_episode",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.compaction.seal_era",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
       "name": "turn.context.read",
       "domain": "turns",
       "kind": "query",
@@ -2881,6 +2858,14 @@
       "ownerScope": "handler-enforced"
     },
     {
+      "name": "turn.frame.fold",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
       "name": "turn.get",
       "domain": "turns",
       "kind": "query",
@@ -2890,6 +2875,30 @@
     },
     {
       "name": "turn.image.get",
+      "domain": "turns",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.ledger.append_group",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.ledger.compile_view",
+      "domain": "turns",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.ledger.recall_span",
       "domain": "turns",
       "kind": "query",
       "receiptRequired": false,
@@ -2981,6 +2990,14 @@
       "domain": "turns",
       "kind": "query",
       "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.rule_board.mutate",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },

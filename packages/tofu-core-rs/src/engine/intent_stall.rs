@@ -3,22 +3,22 @@
 //! control-token hygiene of the delivered answer.
 //!
 //! Replaces, for the engine loop:
-//! - `lib/tasks_pkg/stream_handler/_intent_stall.py` (`parse_end_turn_reason`
+//! - `packages/tofu-core-rs/src/stream` (`parse_end_turn_reason`
 //!   :96, `is_silent_turn` :117, `strip_silent_turn_marker` :143,
 //!   `strip_end_turn_marker` :150, `build_stall_nudge_record` :180,
 //!   `known_external_blocker` :239, `_uncovered_failure` :262, `_round_failed`
 //!   :293, `_is_non_retryable` :318, `_awaiting_human` :337,
 //!   `should_nudge_intent_stall` :375, `NUDGE_TEXT` :424),
-//! - the call site `lib/tasks_pkg/stream_handler/_analyse.py::
+//! - the call site `packages/tofu-core-rs/src/stream::
 //!   _handle_intent_stall_nudge` (:189): checked after the commentary lane and
 //!   before the output-contract lane, in the no-tool-call branch; on a nudge it
 //!   appends the vetoed answer as an assistant prose row
-//!   (`assistant_messages.py::append_assistant_prose_message` :45) and then the
+//!   (`assistant_messages::append_assistant_prose_message` :45) and then the
 //!   nudge as a user-role injection, and continues the loop,
-//! - the live-text rule `lib/tasks_pkg/manager/_events.py::
+//! - the live-text rule `packages/tofu-core-rs/src/engine::
 //!   begin_live_text_paragraph` (:223): the vetoed answer stays the provisional
 //!   answer and the next round's text starts a new paragraph after it,
-//! - the delivered-answer hygiene of `lib/tasks_pkg/orchestrator/_finalize.py::
+//! - the delivered-answer hygiene of `packages/tofu-core-rs/src/engine::
 //!   _strip_end_turn_control_token` (:1246).
 //!
 //! THE SHAPE: a tool round is rejected or errors and the model's next round
@@ -36,27 +36,30 @@
 
 use std::borrow::Cow;
 
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
 use super::types::{Message, Role, ToolCall};
 use crate::pyjson::py_blank;
 
-/// `_intent_stall.py::END_TURN_MARKER`.
+/// `_intent_stall::END_TURN_MARKER`.
 pub const END_TURN_MARKER: &str = "[END_TURN:";
-/// `_intent_stall.py::END_TURN_AWAITING_HUMAN`.
+/// `_intent_stall::END_TURN_AWAITING_HUMAN`.
 pub const END_TURN_AWAITING_HUMAN: &str = "awaiting_human";
-/// `_intent_stall.py::END_TURN_DONE`.
+/// `_intent_stall::END_TURN_DONE`.
 pub const END_TURN_DONE: &str = "done";
-/// `_intent_stall.py::END_TURN_BLOCKED`.
+/// `_intent_stall::END_TURN_BLOCKED`.
 pub const END_TURN_BLOCKED: &str = "blocked";
-/// `_intent_stall.py::_VALID_END_REASONS`.
+/// `_intent_stall::_VALID_END_REASONS`.
 const VALID_END_REASONS: [&str; 3] = [END_TURN_AWAITING_HUMAN, END_TURN_DONE, END_TURN_BLOCKED];
-/// `_intent_stall.py::SILENT_TURN_MARKER`.
+/// `_intent_stall::SILENT_TURN_MARKER`.
 pub const SILENT_TURN_MARKER: &str = "[SILENT]";
 
-/// `_intent_stall.py::_HUMAN_HANDOFF_TOOLS`.
+/// `_intent_stall::_HUMAN_HANDOFF_TOOLS`.
 const HUMAN_HANDOFF_TOOLS: [&str; 2] = ["ask_user", "request_human_input"];
 /// Round statuses `_awaiting_human` treats as a live handoff (D1b).
 const LIVE_WAIT_STATUSES: [&str; 3] = ["awaiting_human", "awaiting_stdin", "pending_approval"];
-/// `_intent_stall.py::_NON_RETRYABLE_MARKERS`.
+/// `_intent_stall::_NON_RETRYABLE_MARKERS`.
 const NON_RETRYABLE_MARKERS: [&str; 2] =
     ["is not a real tool", "not in the list of tools available"];
 /// Round statuses `_round_failed` reads as failure.
@@ -66,12 +69,12 @@ const FAILED_BADGES: [&str; 4] = ["blocked", "error", "failed", "timeout"];
 /// Rejection descriptor kind `known_external_blocker` reports.
 const GIT_GUARD_KIND: &str = "git_guard";
 
-/// Nudges per task: `_analyse.py::_handle_intent_stall_nudge`
+/// Nudges per task: `_analyse::_handle_intent_stall_nudge`
 /// (`if _stall_nudges >= 1: return None`, :208) and the chip's `'max': 1`
-/// (`_intent_stall.py::build_stall_nudge_record`, :235).
+/// (`_intent_stall::build_stall_nudge_record`, :235).
 pub const MAX_STALL_NUDGES: u32 = 1;
 
-/// `_intent_stall.py::NUDGE_TEXT`, with `END_TURN_MARKER` expanded.
+/// `_intent_stall::NUDGE_TEXT`, with `END_TURN_MARKER` expanded.
 pub const NUDGE_TEXT: &str = concat!(
     "[SYSTEM: UNRESOLVED TOOL FAILURE]\n",
     "A previous tool call was rejected or failed, and no later tool result ",
@@ -86,8 +89,85 @@ pub const NUDGE_TEXT: &str = concat!(
     "mistaken for an interrupted turn."
 );
 
+/// Result badge carried on `ToolResultMeta` when a file-mutating tool succeeded
+/// on disk (`is_error == false`) but appended compiler, syntax, or LSP `[error]`
+/// diagnostics via `after_file_mutation`.
+pub const DIAGNOSTIC_ERROR_BADGE: &str = "diagnostic_error";
+
+/// Classifier reason when the final tool batch left unresolved post-edit
+/// `[error]` diagnostics and the model tried to settle with prose only.
+pub const REASON_DIAGNOSTIC_STALL: &str = "diagnostic_stall";
+
+/// Targeted self-correction nudge injected once when a recent edit emitted
+/// `[Diagnostics for …]` / `[LSP Diagnostics for …]` / `[LSP Cross-File Diagnostics …]`
+/// `[error]` lines and the model stopped without fixing or verifying them.
+pub const DIAGNOSTIC_NUDGE_TEXT: &str = concat!(
+    "[SYSTEM: UNRESOLVED POST-EDIT DIAGNOSTICS]\n",
+    "A recent file edit reported compiler, syntax, or LSP [error] diagnostics, ",
+    "and no later tool call has resolved or verified them. This response contains no ",
+    "tool calls.\n\n",
+    "Inspect the diagnostic error(s) in the preceding tool output, fix the root cause ",
+    "in the affected file(s), and run the narrowest relevant check/test to verify the fix.\n",
+    "If you are waiting on the user, or the task is genuinely finished or ",
+    "blocked, end your turn with [END_TURN: awaiting_human], ",
+    "[END_TURN: done] or [END_TURN: blocked] so this is not ",
+    "mistaken for an interrupted turn."
+);
+
+const FILE_MUTATION_TOOLS: [&str; 9] = [
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "apply_patch",
+    "apply_diffs",
+    "insert_contents",
+    "managed_file_write",
+    "code_symbols",
+    "desktop_write_file",
+];
+
+const DIAGNOSTIC_BLOCK_HEADERS: [&str; 3] = [
+    "[Diagnostics for ",
+    "[LSP Diagnostics for ",
+    "[LSP Cross-File Diagnostics ",
+];
+
+/// Exact protocol predicate matching post-edit `[error]` diagnostic blocks
+/// emitted by `engine::tools::lsp::post_edit_instant_diagnostics`.
+///
+/// Returns `true` strictly for file-mutating tools whose output contains a
+/// diagnostic section header followed by an indented `[error]` entry;
+/// warning-only blocks (`[warning]`) and non-editing tools return `false`.
+pub fn has_post_edit_diagnostic_error(tool_name: &str, output: &str) -> bool {
+    if !FILE_MUTATION_TOOLS.contains(&tool_name) {
+        return false;
+    }
+    let mut in_diag_block = false;
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if DIAGNOSTIC_BLOCK_HEADERS
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            in_diag_block = true;
+            continue;
+        }
+        if in_diag_block {
+            if line.starts_with("  ") {
+                if line.contains("[error]") {
+                    return true;
+                }
+            } else {
+                in_diag_block = false;
+            }
+        }
+    }
+    false
+}
+
 /// The `should_nudge_intent_stall` reasons, spelled as Python returns them.
 pub const REASON_INTENT_STALL: &str = "intent_stall";
+pub const REASON_COORDINATOR_PLAN_STALL: &str = "coordinator_plan_stall";
 pub const REASON_NO_CONTENT: &str = "no_content";
 pub const REASON_HAS_TOOL_CALLS: &str = "has_tool_calls";
 pub const REASON_AWAITING_HUMAN: &str = "awaiting_human";
@@ -98,6 +178,47 @@ pub const REASON_NON_RETRYABLE: &str = "non_retryable";
 /// Rust-side label for the budget check; Python returns `None` from
 /// `_handle_intent_stall_nudge` before classifying.
 pub const REASON_BUDGET_EXHAUSTED: &str = "budget_exhausted";
+/// Round end reason when a `finish_reason == "length"` reply exhausted
+/// `max_tokens` during reasoning before emitting any text or tool call.
+pub const REASON_EMPTY_LENGTH_TRUNCATION: &str = "empty_length_truncation";
+
+/// Recovery prompt appended as a meta user turn when the provider truncates an
+/// empty reply (`finish_reason == "length"`, zero tool calls, blank text).
+pub const EMPTY_LENGTH_RECOVERY_TEXT: &str = concat!(
+    "[SYSTEM: RESPONSE TRUNCATED AT MAX_TOKENS BEFORE ACTION]\n",
+    "Your previous reply hit the provider max_tokens output limit during ",
+    "internal reasoning before emitting any tool call or visible output.\n",
+    "Keep reasoning brief and immediately emit a concrete tool call ",
+    "(write_file, edit_file, or run_command) or a concise final answer."
+);
+
+/// Exact protocol marker emitted by `run_command` when a shell command hits its timeout.
+pub const COMMAND_TIMED_OUT_MARKER: &str = "[Command timed out]";
+
+/// True iff the model hit `finish_reason == "length"` with zero tool calls and
+/// blank visible text (the provider truncated output inside reasoning before
+/// emitting any action or answer).
+pub fn is_empty_length_truncation(
+    text: &str,
+    tool_calls: &[ToolCall],
+    finish_reason: &str,
+) -> bool {
+    finish_reason == "length" && tool_calls.is_empty() && py_blank(text)
+}
+
+/// True iff a settled `run_command` call failed with the exact `[Command timed out]`
+/// protocol marker.
+pub fn is_command_timeout_result(tool_name: &str, is_error: bool, result: &str) -> bool {
+    tool_name == "run_command" && is_error && result.contains(COMMAND_TIMED_OUT_MARKER)
+}
+
+/// Crisp recovery hint appended to a timed-out `run_command` result so the
+/// agent avoids burning another timeout retrying an offline or blocking command.
+pub fn format_command_timeout_recovery_suffix() -> &'static str {
+    "\n\n[SYSTEM: COMMAND TIMED OUT]\n\
+     Avoid retrying the same blocking or network-bound command (this environment may be offline or waiting on stdin).\n\
+     Inspect already-installed local tools/packages or bound the operation."
+}
 
 /// One result's metadata within a tool round (`toolRounds[].results[]`):
 /// exactly the fields `_round_failed` and `_is_non_retryable` read.
@@ -151,6 +272,36 @@ pub struct StallInputs<'a> {
     pub nudges_used: u32,
     /// The 1-based round that just completed (for the chip anchor).
     pub round_num: i64,
+    /// When true (e.g. a Coordinator turn with actionable work), a prose-only
+    /// reply announcing future dispatch/delegation without calling any tool is
+    /// nudged instead of settling silently.
+    pub require_action_on_open_work: bool,
+}
+
+const PROSE_ACTION_PROMISE_MARKERS: &[&str] = &[
+    "i will now ",
+    "i'll now ",
+    "next, i will ",
+    "next i will ",
+    "let me dispatch ",
+    "let me delegate ",
+    "i will dispatch ",
+    "i will delegate ",
+    "i'll dispatch ",
+    "i'll delegate ",
+    "接下来我将",
+    "下面我将",
+    "我现在派发",
+    "我将派发",
+    "我马上派发",
+    "接下来派发",
+];
+
+fn promises_unexecuted_action(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    PROSE_ACTION_PROMISE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 /// `build_stall_nudge_record`: the display-only chip of an injected nudge.
@@ -278,7 +429,7 @@ fn push_newlines(out: &mut String, count: usize) {
     out.push_str(&"\n".repeat(count.min(2)));
 }
 
-/// The settled answer: `_finalize.py::_strip_end_turn_control_token` applies
+/// The settled answer: `_finalize::_strip_end_turn_control_token` applies
 /// `strip_silent_turn_marker(strip_end_turn_marker(content))`.
 pub fn delivered_answer(content: &str) -> Cow<'_, str> {
     match strip_end_turn_marker(content) {
@@ -344,6 +495,23 @@ fn uncovered_failure(rounds: &[ToolRoundOutcome]) -> Option<&ToolRoundOutcome> {
         .find(|round| round_failed(round))
 }
 
+/// True iff this round recorded an unresolved post-edit diagnostic `[error]`.
+pub fn round_has_diagnostic_error(round: &ToolRoundOutcome) -> bool {
+    round
+        .results
+        .iter()
+        .any(|result| result.badge.eq_ignore_ascii_case(DIAGNOSTIC_ERROR_BADGE))
+}
+
+/// The last round in the final batch that reported an unresolved post-edit
+/// diagnostic `[error]`.
+fn uncovered_diagnostic_error(rounds: &[ToolRoundOutcome]) -> Option<&ToolRoundOutcome> {
+    final_batch(rounds)
+        .iter()
+        .rev()
+        .find(|round| round_has_diagnostic_error(round))
+}
+
 /// `_is_non_retryable` (criterion C).
 fn is_non_retryable(round: &ToolRoundOutcome) -> bool {
     let reasons = round.results.iter().map(|result| result.reason.as_str());
@@ -383,12 +551,21 @@ pub fn should_nudge_intent_stall(inputs: &StallInputs<'_>) -> (bool, &'static st
         return (false, REASON_AWAITING_HUMAN);
     }
     if inputs.tool_rounds.is_empty() {
+        if inputs.require_action_on_open_work && promises_unexecuted_action(inputs.answer_text) {
+            return (true, REASON_COORDINATOR_PLAN_STALL);
+        }
         return (false, REASON_NO_TOOL_ROUNDS);
     }
     if known_external_blocker(inputs.tool_rounds) {
         return (false, REASON_EXTERNAL_BLOCKER);
     }
     let Some(entry) = uncovered_failure(inputs.tool_rounds) else {
+        if uncovered_diagnostic_error(inputs.tool_rounds).is_some() {
+            return (true, REASON_DIAGNOSTIC_STALL);
+        }
+        if inputs.require_action_on_open_work && promises_unexecuted_action(inputs.answer_text) {
+            return (true, REASON_COORDINATOR_PLAN_STALL);
+        }
         return (false, REASON_PREV_TOOL_OK);
     };
     if is_non_retryable(entry) {
@@ -398,8 +575,15 @@ pub fn should_nudge_intent_stall(inputs: &StallInputs<'_>) -> (bool, &'static st
 }
 
 /// `build_stall_nudge_record`.
-fn build_stall_nudge_record(inputs: &StallInputs<'_>) -> StallNudgeRecord {
-    let entry = uncovered_failure(inputs.tool_rounds);
+fn build_stall_nudge_record(inputs: &StallInputs<'_>, reason: &'static str) -> StallNudgeRecord {
+    let (entry, prompt) = if reason == REASON_DIAGNOSTIC_STALL {
+        (
+            uncovered_diagnostic_error(inputs.tool_rounds),
+            DIAGNOSTIC_NUDGE_TEXT,
+        )
+    } else {
+        (uncovered_failure(inputs.tool_rounds), NUDGE_TEXT)
+    };
     StallNudgeRecord {
         round: inputs.round_num + 2,
         tool: entry.map(|e| e.tool_name.clone()).unwrap_or_default(),
@@ -408,7 +592,7 @@ fn build_stall_nudge_record(inputs: &StallInputs<'_>) -> StallNudgeRecord {
             .and_then(|e| e.results.first())
             .map(|r| r.badge.clone())
             .unwrap_or_default(),
-        prompt: NUDGE_TEXT,
+        prompt,
         max: MAX_STALL_NUDGES,
     }
 }
@@ -421,587 +605,511 @@ pub fn stall_decision(inputs: &StallInputs<'_>) -> StallDecision {
         };
     }
     match should_nudge_intent_stall(inputs) {
-        (true, _) => StallDecision::Nudge(Box::new(StallNudge {
-            assistant: Message::text(Role::Assistant, inputs.answer_text),
-            nudge: Message::text(Role::User, NUDGE_TEXT),
-            record: build_stall_nudge_record(inputs),
-        })),
+        (true, reason) => {
+            let prompt = if reason == REASON_DIAGNOSTIC_STALL {
+                DIAGNOSTIC_NUDGE_TEXT
+            } else {
+                NUDGE_TEXT
+            };
+            StallDecision::Nudge(Box::new(StallNudge {
+                assistant: Message::text(Role::Assistant, inputs.answer_text),
+                nudge: Message::text(Role::User, prompt),
+                record: build_stall_nudge_record(inputs, reason),
+            }))
+        }
         (false, reason) => StallDecision::Settle { reason },
     }
 }
 
+/// Exact structural fingerprint of one settled tool call used for
+/// zero-hyperparameter cycle and stall detection
+/// (`(tool_name, canonical_args_sha256, is_error, optional result_sha256)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallFingerprint {
+    pub tool_name: String,
+    pub canonical_args_sha256: [u8; 32],
+    pub is_error: bool,
+    pub result_sha256: Option<[u8; 32]>,
+}
+
+impl ToolCallFingerprint {
+    pub fn new(tool_name: impl Into<String>, arguments: &str, is_error: bool) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            canonical_args_sha256: canonical_tool_args_sha256(arguments),
+            is_error,
+            result_sha256: None,
+        }
+    }
+
+    pub fn with_result(
+        tool_name: impl Into<String>,
+        arguments: &str,
+        is_error: bool,
+        result: &str,
+    ) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            canonical_args_sha256: canonical_tool_args_sha256(arguments),
+            is_error,
+            result_sha256: Some(Sha256::digest(result.as_bytes()).into()),
+        }
+    }
+
+    fn same_call_outcome(&self, other: &Self) -> bool {
+        self.tool_name == other.tool_name
+            && self.canonical_args_sha256 == other.canonical_args_sha256
+            && self.is_error == other.is_error
+    }
+
+    fn same_call_and_result(&self, other: &Self) -> bool {
+        self.same_call_outcome(other)
+            && self.result_sha256.is_some()
+            && self.result_sha256 == other.result_sha256
+    }
+}
+
+/// Exact failing-cycle match detected at the tail of settled tool history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailingCycleMatch {
+    /// Minimal cycle period (`1` = identical failing repeat, `2` = 2-cycle
+    /// failing oscillation, `3` = 3-cycle failing oscillation).
+    pub period: usize,
+    /// Total consecutive full periods matching at the tail (`>= 2`).
+    pub repetitions: usize,
+    /// Ordered tool names participating in one period of the cycle.
+    pub cycle_tools: Vec<String>,
+}
+
+/// Consecutive failures of the same tool producing byte-for-byte identical
+/// error output even when arguments were tweaked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SameErrorStallMatch {
+    pub tool_name: String,
+    /// Total consecutive failing calls with identical error digest (`>= 2`).
+    pub repetitions: usize,
+}
+
+/// Exact zero-information-gain succeeding cycle detected at the tail of
+/// settled tool history (identical arguments AND identical result digest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedundantCycleMatch {
+    /// Minimal cycle period (`1`, `2`, or `3`).
+    pub period: usize,
+    /// Total consecutive full periods matching at the tail (`>= 2`).
+    pub repetitions: usize,
+    /// Ordered tool names participating in one period of the cycle.
+    pub cycle_tools: Vec<String>,
+}
+
+/// Deterministic SHA-256 over canonicalized JSON arguments (with object keys
+/// recursively sorted and length-prefixed so semantically identical calls with
+/// different key order or whitespace hash identically). Non-JSON arguments fall
+/// back to hashing the trimmed raw text.
+pub fn canonical_tool_args_sha256(arguments: &str) -> [u8; 32] {
+    fn hash_value(val: &Value, hasher: &mut Sha256) {
+        match val {
+            Value::Null => hasher.update(b"null"),
+            Value::Bool(true) => hasher.update(b"true"),
+            Value::Bool(false) => hasher.update(b"false"),
+            Value::Number(n) => {
+                hasher.update(b"num:");
+                hasher.update(n.to_string().as_bytes());
+            }
+            Value::String(s) => {
+                hasher.update(b"str:");
+                hasher.update((s.len() as u64).to_be_bytes());
+                hasher.update(s.as_bytes());
+            }
+            Value::Array(items) => {
+                hasher.update(b"arr:[");
+                hasher.update((items.len() as u64).to_be_bytes());
+                for item in items {
+                    hash_value(item, hasher);
+                    hasher.update(b",");
+                }
+                hasher.update(b"]");
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                hasher.update(b"obj:{");
+                hasher.update((keys.len() as u64).to_be_bytes());
+                for key in keys {
+                    hasher.update((key.len() as u64).to_be_bytes());
+                    hasher.update(key.as_bytes());
+                    hasher.update(b":");
+                    hash_value(&map[key], hasher);
+                    hasher.update(b",");
+                }
+                hasher.update(b"}");
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    if let Ok(parsed) = serde_json::from_str::<Value>(arguments) {
+        hasher.update(b"json:");
+        hash_value(&parsed, &mut hasher);
+    } else {
+        hasher.update(b"raw:");
+        hasher.update(arguments.trim().as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn slice_matches_by(
+    a: &[ToolCallFingerprint],
+    b: &[ToolCallFingerprint],
+    pred: impl Fn(&ToolCallFingerprint, &ToolCallFingerprint) -> bool,
+) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(lhs, rhs)| pred(lhs, rhs))
+}
+
+/// Detect an exact structural failing cycle of minimal period `1`, `2`, or `3`
+/// at the tail of `history`.
+///
+/// A cycle matches iff the trailing `2 * p` calls form an exact repeat `C · C`
+/// on `(tool_name, canonical_args_sha256, is_error)` where every call in `C`
+/// failed (`is_error == true`). Any intervening succeeding tool call or changed
+/// argument breaks the cycle immediately (zero false positives on edit-retest
+/// progress).
+pub fn detect_failing_cycle(history: &[ToolCallFingerprint]) -> Option<FailingCycleMatch> {
+    let n = history.len();
+    if n < 2 || !history[n - 1].is_error {
+        return None;
+    }
+    for period in 1usize..=3 {
+        if n < 2 * period {
+            continue;
+        }
+        let cycle = &history[n - period..n];
+        if !cycle.iter().all(|entry| entry.is_error) {
+            continue;
+        }
+        if !slice_matches_by(
+            &history[n - 2 * period..n - period],
+            cycle,
+            ToolCallFingerprint::same_call_outcome,
+        ) {
+            continue;
+        }
+        let mut repetitions = 2usize;
+        let mut cursor = n - 2 * period;
+        while cursor >= period
+            && slice_matches_by(
+                &history[cursor - period..cursor],
+                cycle,
+                ToolCallFingerprint::same_call_outcome,
+            )
+        {
+            repetitions += 1;
+            cursor -= period;
+        }
+        return Some(FailingCycleMatch {
+            period,
+            repetitions,
+            cycle_tools: cycle.iter().map(|entry| entry.tool_name.clone()).collect(),
+        });
+    }
+    None
+}
+
+/// Detect consecutive failures of the same tool that produce byte-for-byte
+/// identical error output (`result_sha256`), even if arguments were slightly
+/// tweaked. Any intervening edit, different tool, succeeding call, or changed
+/// error output resets the streak immediately (zero hyperparameters).
+pub fn detect_same_error_stall(history: &[ToolCallFingerprint]) -> Option<SameErrorStallMatch> {
+    let last = history.last()?;
+    if !last.is_error {
+        return None;
+    }
+    let last_digest = last.result_sha256?;
+    let mut repetitions = 1usize;
+    for entry in history[..history.len() - 1].iter().rev() {
+        if entry.is_error
+            && entry.tool_name == last.tool_name
+            && entry.result_sha256 == Some(last_digest)
+        {
+            repetitions += 1;
+        } else {
+            break;
+        }
+    }
+    (repetitions >= 2).then(|| SameErrorStallMatch {
+        tool_name: last.tool_name.clone(),
+        repetitions,
+    })
+}
+
+/// Detect an exact zero-information-gain succeeding cycle of minimal period
+/// `1`, `2`, or `3` at the tail of `history`.
+///
+/// Matches iff the trailing `2 * p` calls form an exact repeat `C · C` where
+/// every call succeeded (`!is_error`), recorded a `result_sha256`, and matched
+/// on `(tool_name, canonical_args_sha256, result_sha256)`. Any changing output
+/// (e.g. polling) or intervening edit/other call breaks the cycle immediately.
+pub fn detect_redundant_cycle(history: &[ToolCallFingerprint]) -> Option<RedundantCycleMatch> {
+    let n = history.len();
+    if n < 2 || history[n - 1].is_error || history[n - 1].result_sha256.is_none() {
+        return None;
+    }
+    for period in 1usize..=3 {
+        if n < 2 * period {
+            continue;
+        }
+        let cycle = &history[n - period..n];
+        if !cycle
+            .iter()
+            .all(|entry| !entry.is_error && entry.result_sha256.is_some())
+        {
+            continue;
+        }
+        if !slice_matches_by(
+            &history[n - 2 * period..n - period],
+            cycle,
+            ToolCallFingerprint::same_call_and_result,
+        ) {
+            continue;
+        }
+        let mut repetitions = 2usize;
+        let mut cursor = n - 2 * period;
+        while cursor >= period
+            && slice_matches_by(
+                &history[cursor - period..cursor],
+                cycle,
+                ToolCallFingerprint::same_call_and_result,
+            )
+        {
+            repetitions += 1;
+            cursor -= period;
+        }
+        return Some(RedundantCycleMatch {
+            period,
+            repetitions,
+            cycle_tools: cycle.iter().map(|entry| entry.tool_name.clone()).collect(),
+        });
+    }
+    None
+}
+
+/// Crisp, actionable recovery suffix appended to a failing tool result when
+/// [`detect_failing_cycle`] catches a verbatim failing repeat or oscillation.
+pub fn format_failing_cycle_recovery_suffix(cycle: &FailingCycleMatch) -> String {
+    if cycle.period == 1 {
+        let tool = cycle
+            .cycle_tools
+            .first()
+            .map(String::as_str)
+            .unwrap_or("tool");
+        format!(
+            "\n\n[SYSTEM: REPEATED FAILING CALL DETECTED]\n\
+             The exact same `{tool}` call has failed {} times in a row with identical arguments.\n\
+             Stop repeating this call: inspect the root error above, verify actual workspace state, or switch strategy.",
+            cycle.repetitions
+        )
+    } else {
+        let chain = cycle.cycle_tools.join(" -> ");
+        format!(
+            "\n\n[SYSTEM: FAILING TOOL CYCLE DETECTED]\n\
+             The exact {}-step failing sequence ({chain}) has repeated {} times with identical arguments.\n\
+             Break the loop: inspect the root error above, check current workspace state, and change your arguments or strategy.",
+            cycle.period, cycle.repetitions
+        )
+    }
+}
+
+/// Crisp recovery suffix appended when consecutive calls to the same tool fail
+/// with byte-for-byte identical error output despite tweaked arguments.
+pub fn format_same_error_stall_recovery_suffix(stall: &SameErrorStallMatch) -> String {
+    format!(
+        "\n\n[SYSTEM: REPEATED IDENTICAL ERROR DETECTED]\n\
+         Consecutive `{}` calls ({} in a row) failed with the exact same error output.\n\
+         Your argument tweak did not change the failure mode: stop repeating this approach, inspect actual workspace/environment state, and switch strategy.",
+        stall.tool_name, stall.repetitions
+    )
+}
+
+/// Crisp recovery suffix appended when [`detect_redundant_cycle`] catches
+/// identical succeeding tool calls returning identical output with zero new information.
+pub fn format_redundant_cycle_recovery_suffix(cycle: &RedundantCycleMatch) -> String {
+    if cycle.period == 1 {
+        let tool = cycle
+            .cycle_tools
+            .first()
+            .map(String::as_str)
+            .unwrap_or("tool");
+        format!(
+            "\n\n[SYSTEM: REDUNDANT TOOL CALL DETECTED]\n\
+             The exact same `{tool}` call returned identical output {} times in a row with no intervening state change.\n\
+             Stop repeating this probe: apply your changes directly (`edit_file`/`write_file`) or change strategy.",
+            cycle.repetitions
+        )
+    } else {
+        let chain = cycle.cycle_tools.join(" -> ");
+        format!(
+            "\n\n[SYSTEM: REDUNDANT TOOL CYCLE DETECTED]\n\
+             The exact {}-step sequence ({chain}) returned identical outputs {} times in a row with no intervening state change.\n\
+             Break the read-only loop: write or edit the required workspace deliverable directly or switch strategy.",
+            cycle.period, cycle.repetitions
+        )
+    }
+}
+
 #[cfg(test)]
-mod tests {
+#[path = "intent_stall_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod wave6_tests {
     use super::*;
 
-    const STALL_TEXT: &str = "该钩子阻止了我的回退方案。让我仅使用显式路径。";
-
-    fn blocked_round() -> ToolRoundOutcome {
-        ToolRoundOutcome {
-            tool_name: "run_command".into(),
-            batch: 17,
-            round_num: Some(17),
-            status: "blocked".into(),
-            results: vec![ToolResultMeta {
-                badge: "blocked".into(),
-                not_run: true,
-                reason: "Tool blocked by pre-execution hook: Blocked catastrophic delete of $(git"
-                    .into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-    }
-
-    fn ok_round() -> ToolRoundOutcome {
-        ToolRoundOutcome {
-            tool_name: "read_files".into(),
-            batch: 3,
-            status: "ok".into(),
-            results: vec![ToolResultMeta {
-                badge: "ok".into(),
-                exit_code: Some("0".into()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-    }
-
-    fn background_round(tool: &str) -> ToolRoundOutcome {
-        ToolRoundOutcome {
-            tool_name: tool.into(),
-            batch: 1,
-            round_num: Some(1),
-            status: "done".into(),
-            results: vec![ToolResultMeta {
-                exit_code: Some("background".into()),
-                badge: "background".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-    }
-
-    fn inputs<'a>(rounds: &'a [ToolRoundOutcome], text: &'a str) -> StallInputs<'a> {
-        StallInputs {
-            tool_rounds: rounds,
-            answer_text: text,
-            answer_tool_calls: &[],
-            pending_human_guidance: false,
-            nudges_used: 0,
-            round_num: 18,
-        }
-    }
-
-    fn verdict(rounds: &[ToolRoundOutcome], text: &str) -> (bool, &'static str) {
-        should_nudge_intent_stall(&inputs(rounds, text))
-    }
-
-    // tests/tasks_pkg/test_intent_stall_nudge.py
-
-    #[test]
-    fn the_ground_truth_sample_is_nudged() {
-        assert_eq!(
-            verdict(&[blocked_round()], STALL_TEXT),
-            (true, "intent_stall")
-        );
+    fn fp_res(name: &str, args: &str, err: bool, res: &str) -> ToolCallFingerprint {
+        ToolCallFingerprint::with_result(name, args, err, res)
     }
 
     #[test]
-    fn an_errored_round_also_counts_not_just_a_blocked_one() {
-        let mut errored = ok_round();
-        errored.results[0] = ToolResultMeta {
-            badge: "error".into(),
-            exit_code: Some("1".into()),
-            ..Default::default()
-        };
-        assert!(verdict(&[errored], STALL_TEXT).0);
-    }
-
-    #[test]
-    fn a_successful_previous_round_is_not_a_stall() {
-        let text = "Done. All 27 tests pass.";
-        assert_eq!(verdict(&[ok_round()], text), (false, "prev_tool_ok"));
-    }
-
-    #[test]
-    fn a_round_that_still_called_a_tool_is_not_a_stall() {
-        let rounds = [blocked_round()];
-        let calls = [ToolCall {
+    fn empty_length_truncation_matches_only_blank_length_without_tools() {
+        assert!(is_empty_length_truncation("", &[], "length"));
+        assert!(is_empty_length_truncation("   \n\t ", &[], "length"));
+        assert!(!is_empty_length_truncation("partial answer", &[], "length"));
+        assert!(!is_empty_length_truncation("", &[], "stop"));
+        let tc = ToolCall {
             id: "c1".into(),
-            name: "run_command".into(),
-            arguments: "{}".into(),
-        }];
-        let mut probe = inputs(&rounds, "Retrying with explicit paths.");
-        probe.answer_tool_calls = &calls;
-        assert_eq!(should_nudge_intent_stall(&probe), (false, "has_tool_calls"));
-    }
-
-    #[test]
-    fn an_absent_tool_is_never_nudged() {
-        let absent = ToolRoundOutcome {
-            tool_name: "project_board_complete".into(),
-            batch: 9,
-            status: "rejected".into(),
-            rejected: Some("{'attempted': 'project_board_complete'}".into()),
-            results: vec![ToolResultMeta {
-                badge: "error".into(),
-                reason: "Error: `project_board_complete` is not a real tool and was NOT \
-                         executed. It is not in the list of tools available to you this turn."
-                    .into(),
-                ..Default::default()
-            }],
-            ..Default::default()
+            name: "read_file".into(),
+            arguments: r#"{"path":"a"}"#.into(),
         };
-        assert_eq!(
-            verdict(&[absent], "Let me mark it done another way."),
-            (false, "non_retryable")
-        );
+        assert!(!is_empty_length_truncation("", &[tc], "length"));
     }
 
     #[test]
-    fn a_hand_back_to_the_user_is_never_nudged() {
-        let ask = ToolRoundOutcome {
-            tool_name: "ask_user".into(),
-            batch: 18,
-            status: "ok".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            verdict(&[blocked_round(), ask], "要我按 A 还是 B 走?"),
-            (false, "awaiting_human")
-        );
-    }
-
-    #[test]
-    fn a_prose_hand_back_is_suppressed_by_the_self_declaration() {
-        let text = "两条路你定。[END_TURN: awaiting_human]";
-        assert_eq!(verdict(&[blocked_round()], text), (false, "awaiting_human"));
-    }
-
-    #[test]
-    fn an_explicit_done_or_blocked_declaration_also_stops() {
-        for declared in ["done", "blocked"] {
-            let text = format!("收工。[END_TURN: {declared}]");
-            assert_eq!(
-                verdict(&[blocked_round()], &text),
-                (false, "awaiting_human")
-            );
-        }
-    }
-
-    #[test]
-    fn an_invented_end_reason_does_not_suppress_the_nudge() {
-        let text = "继续。[END_TURN: whatever_i_want]";
-        assert_eq!(parse_end_turn_reason(text), None);
-        assert!(verdict(&[blocked_round()], text).0);
-    }
-
-    #[test]
-    fn wording_is_not_a_criterion_in_either_direction() {
-        assert!(verdict(&[blocked_round()], "嗯。").0);
-        assert_eq!(
-            verdict(&[ok_round()], "让我立刻用显式路径重跑一遍。"),
-            (false, "prev_tool_ok")
-        );
-    }
-
-    #[test]
-    fn the_analyser_re_drives_the_loop_and_appends_the_nudge() {
-        let rounds = [blocked_round()];
-        let StallDecision::Nudge(nudged) = stall_decision(&inputs(&rounds, STALL_TEXT)) else {
-            panic!("the intent stall must re-drive the loop");
-        };
-        let StallNudge {
-            assistant,
-            nudge,
-            record,
-        } = *nudged;
-        assert_eq!(assistant, Message::text(Role::Assistant, STALL_TEXT));
-        assert_eq!(nudge, Message::text(Role::User, NUDGE_TEXT));
-        // tests/diagnostics/test_stall_nudge_lane_e2e.py::
-        // test_the_record_carries_the_trigger_provenance
-        assert_eq!(
-            record,
-            StallNudgeRecord {
-                round: 20,
-                tool: "run_command".into(),
-                failed_round: Some(17),
-                badge: "blocked".into(),
-                prompt: NUDGE_TEXT,
-                max: 1,
-            }
-        );
-    }
-
-    #[test]
-    fn the_nudge_is_bounded_to_one_per_task() {
-        let rounds = [blocked_round()];
-        let mut probe = inputs(&rounds, STALL_TEXT);
-        probe.nudges_used = 1;
-        assert_eq!(
-            stall_decision(&probe),
-            StallDecision::Settle {
-                reason: REASON_BUDGET_EXHAUSTED
-            }
-        );
-    }
-
-    #[test]
-    fn a_normal_stop_is_untouched() {
-        let rounds = [ok_round()];
-        assert_eq!(
-            stall_decision(&inputs(&rounds, "All done.")),
-            StallDecision::Settle {
-                reason: "prev_tool_ok"
-            }
-        );
-    }
-
-    #[test]
-    fn live_structured_wait_suppresses_stall() {
-        for status in ["pending_approval", "awaiting_human", "awaiting_stdin"] {
-            let wait = ToolRoundOutcome {
-                tool_name: "run_command".into(),
-                status: status.into(),
-                ..Default::default()
-            };
-            assert_eq!(
-                verdict(&[blocked_round(), wait], STALL_TEXT),
-                (false, "awaiting_human")
-            );
-        }
-    }
-
-    #[test]
-    fn pending_human_guidance_suppresses_stall() {
-        let rounds = [blocked_round()];
-        let mut probe = inputs(&rounds, STALL_TEXT);
-        probe.pending_human_guidance = true;
-        assert_eq!(should_nudge_intent_stall(&probe), (false, "awaiting_human"));
-    }
-
-    #[test]
-    fn end_turn_declaration_requires_closing_bracket() {
-        for reason in ["done", "blocked", "awaiting_human"] {
-            assert_eq!(
-                parse_end_turn_reason(&format!("Status. [END_TURN: {reason}")),
-                None
-            );
-            assert_eq!(
-                parse_end_turn_reason(&format!("Status. [END_TURN: {reason}]")),
-                Some(reason)
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_token_cannot_hide_later_explicit_handoff() {
-        let text = "[END_TURN: unknown] Status. [END_TURN: awaiting_human]";
-        assert_eq!(parse_end_turn_reason(text), Some("awaiting_human"));
-        assert_eq!(verdict(&[blocked_round()], text), (false, "awaiting_human"));
-    }
-
-    #[test]
-    fn the_nudge_names_the_structural_fact_and_teaches_the_contract() {
-        assert!(NUDGE_TEXT.contains("rejected or failed"));
-        assert!(NUDGE_TEXT.contains("may already have executed"));
-        assert!(NUDGE_TEXT.contains("do not blindly"));
-        assert!(!NUDGE_TEXT.contains("so it never executed"));
-        for reason in ["awaiting_human", "done", "blocked"] {
-            assert!(NUDGE_TEXT.contains(&format!("{END_TURN_MARKER} {reason}]")));
-        }
-    }
-
-    #[test]
-    fn git_guard_is_external_blocker_without_model_end_token() {
-        let guarded = ToolRoundOutcome {
-            tool_name: "run_command".into(),
-            batch: 3,
-            status: "rejected".into(),
-            rejection_kind: Some("git_guard".into()),
-            ..Default::default()
-        };
-        let mut sibling = ok_round();
-        sibling.batch = 3;
-        let mut rounds = vec![guarded, sibling];
-        assert_eq!(verdict(&rounds, STALL_TEXT), (false, "external_blocker"));
-        let mut later = ok_round();
-        later.batch = 4;
-        rounds.push(later);
-        assert_eq!(verdict(&rounds, STALL_TEXT), (false, "prev_tool_ok"));
-    }
-
-    #[test]
-    fn empty_answer_is_not_a_stall() {
-        assert_eq!(verdict(&[blocked_round()], " \n"), (false, "no_content"));
-        assert_eq!(verdict(&[], STALL_TEXT), (false, "no_tool_rounds"));
-    }
-
-    // tests/tasks_pkg/test_intent_stall_background.py
-
-    #[test]
-    fn background_launch_does_not_nudge_duplicate_execution() {
-        for tool in ["run_command", "code_exec"] {
-            assert_eq!(
-                verdict(
-                    &[background_round(tool)],
-                    "The command is running in the background."
-                ),
-                (false, "prev_tool_ok")
-            );
-        }
-    }
-
-    #[test]
-    fn background_flag_does_not_hide_structural_failure() {
-        let failures: [fn(&mut ToolResultMeta); 7] = [
-            |r| r.exit_code = Some("1".into()),
-            |r| r.exit_code = Some("2".into()),
-            |r| r.exit_code = Some("timeout".into()),
-            |r| r.exit_code = Some("not-run".into()),
-            |r| r.not_run = true,
-            |r| r.badge = "error".into(),
-            |r| r.result_type = "error".into(),
+    fn same_error_stall_catches_tweaked_args_with_identical_failure_and_ignores_progress() {
+        let tweaked_timeout = vec![
+            fp_res(
+                "run_command",
+                r#"{"command":"pip install numpy pydantic"}"#,
+                true,
+                "[Command timed out]\n[Terminated by signal 15]",
+            ),
+            fp_res(
+                "run_command",
+                r#"{"command":"pip install pydantic numpy"}"#,
+                true,
+                "[Command timed out]\n[Terminated by signal 15]",
+            ),
         ];
-        for apply in failures {
-            let mut entry = background_round("run_command");
-            apply(&mut entry.results[0]);
-            assert_eq!(verdict(&[entry], "bg"), (true, "intent_stall"));
-        }
-    }
+        assert_eq!(detect_failing_cycle(&tweaked_timeout), None);
+        let stall = detect_same_error_stall(&tweaked_timeout).expect("identical error stall");
+        assert_eq!(stall.tool_name, "run_command");
+        assert_eq!(stall.repetitions, 2);
+        assert!(format_same_error_stall_recovery_suffix(&stall)
+            .contains("REPEATED IDENTICAL ERROR DETECTED"));
 
-    #[test]
-    fn background_receipt_does_not_hide_failed_round_status() {
-        let mut entry = background_round("run_command");
-        entry.status = "failed".into();
-        assert_eq!(verdict(&[entry], "bg"), (true, "intent_stall"));
-    }
-
-    #[test]
-    fn background_sibling_does_not_hide_failure_in_same_batch() {
-        let mut failed = background_round("run_command");
-        failed.results[0] = ToolResultMeta {
-            exit_code: Some("1".into()),
-            badge: "exit 1".into(),
-            ..Default::default()
-        };
-        let background = background_round("code_exec");
-        for rounds in [
-            [failed.clone(), background.clone()],
-            [background.clone(), failed.clone()],
-        ] {
-            assert_eq!(verdict(&rounds, "bg"), (true, "intent_stall"));
-        }
-    }
-
-    #[test]
-    fn background_result_does_not_hide_failure_in_same_round() {
-        let mut entry = background_round("run_command");
-        entry.results.push(ToolResultMeta {
-            exit_code: Some("1".into()),
-            ..Default::default()
-        });
-        assert_eq!(verdict(&[entry], "bg"), (true, "intent_stall"));
-    }
-
-    // tests/tasks_pkg/test_intent_stall_error_string_blindness.py (the
-    // `type: error` stamp is produced by `build_project_tool_meta`, upstream
-    // of this module; content mentioning "Error:" is never read here).
-
-    fn error_as_content(batch: u64, round_num: i64) -> ToolRoundOutcome {
-        ToolRoundOutcome {
-            tool_name: "read_files".into(),
-            batch,
-            round_num: Some(round_num),
-            status: "done".into(),
-            results: vec![ToolResultMeta {
-                badge: "21961L".into(),
-                result_type: "error".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-    }
-
-    fn success_mentioning_error(batch: u64, round_num: i64) -> ToolRoundOutcome {
-        ToolRoundOutcome {
-            tool_name: "grep_search".into(),
-            batch,
-            round_num: Some(round_num),
-            status: "done".into(),
-            results: vec![ToolResultMeta {
-                badge: "12 matches".into(),
-                reason: "Error: requested line range 6171-6162 is empty".into(),
-                exit_code: Some("0".into()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn successful_rounds_whose_content_mentions_error_are_not_failures() {
-        assert!(!round_failed(&success_mentioning_error(6, 11)));
-        assert!(round_failed(&error_as_content(25, 35)));
-    }
-
-    #[test]
-    fn recovered_failure_in_an_earlier_batch_is_covered() {
-        let rounds = [error_as_content(25, 35), success_mentioning_error(26, 36)];
-        assert_eq!(verdict(&rounds, STALL_TEXT), (false, "prev_tool_ok"));
-    }
-
-    #[test]
-    fn a_failure_in_the_final_batch_is_uncovered_even_beside_a_success() {
-        let rounds = [error_as_content(9, 40), success_mentioning_error(9, 41)];
-        assert_eq!(
-            uncovered_failure(&rounds).and_then(|r| r.round_num),
-            Some(40)
-        );
-        assert_eq!(verdict(&rounds, STALL_TEXT), (true, "intent_stall"));
-    }
-
-    #[test]
-    fn a_stall_directly_after_the_error_round_does_fire() {
-        assert_eq!(
-            verdict(&[error_as_content(25, 35)], STALL_TEXT),
-            (true, "intent_stall")
-        );
-    }
-
-    // tests/tasks_pkg/test_intent_stall_ui_contract.py
-
-    #[test]
-    fn the_control_token_is_removed_from_the_answer() {
-        for (body, expect) in [
-            (
-                "Done — the migration is applied.\n\n[END_TURN: done]",
-                "Done — the migration is applied.",
+        // Intervening edit breaks the streak (zero false positives on edit-retest).
+        let edit_between = vec![
+            fp_res(
+                "run_command",
+                r#"{"command":"pytest"}"#,
+                true,
+                "AssertionError",
             ),
-            (
-                "I need your call on this.\n[END_TURN: awaiting_human]",
-                "I need your call on this.",
+            fp_res("edit_file", r#"{"path":"a.py"}"#, false, "applied 1"),
+            fp_res(
+                "run_command",
+                r#"{"command":"pytest"}"#,
+                true,
+                "AssertionError",
             ),
-            (
-                "Blocked on credentials.\n\n\n[END_TURN: blocked]",
-                "Blocked on credentials.",
+        ];
+        assert_eq!(detect_same_error_stall(&edit_between), None);
+
+        // Changed error output breaks the streak.
+        let different_error = vec![
+            fp_res("run_command", r#"{"command":"cmd1"}"#, true, "error A"),
+            fp_res("run_command", r#"{"command":"cmd2"}"#, true, "error B"),
+        ];
+        assert_eq!(detect_same_error_stall(&different_error), None);
+    }
+
+    #[test]
+    fn redundant_cycle_catches_zero_info_repeats_and_ignores_polling_or_edits() {
+        let p1 = vec![
+            fp_res(
+                "run_command",
+                r#"{"command":"ls -la"}"#,
+                false,
+                "a.py\nb.py\n",
             ),
-            (
-                "First part. [END_TURN: done] Second part.",
-                "First part.  Second part.",
+            fp_res(
+                "run_command",
+                r#"{"command":"ls -la"}"#,
+                false,
+                "a.py\nb.py\n",
             ),
-        ] {
-            assert_eq!(strip_end_turn_marker(body), expect);
-        }
-    }
-
-    #[test]
-    fn an_invented_reason_is_also_stripped() {
-        let text = "All set.\n\n[END_TURN: banana]";
-        assert_eq!(parse_end_turn_reason(text), None);
-        assert_eq!(strip_end_turn_marker(text), "All set.");
-    }
-
-    #[test]
-    fn ordinary_prose_is_returned_untouched() {
-        let body = "Here is the summary you asked for.\n\nNo control tokens in sight.";
-        assert!(matches!(strip_end_turn_marker(body), Cow::Borrowed(b) if std::ptr::eq(b, body)));
-    }
-
-    #[test]
-    fn stripping_is_idempotent() {
-        let once = strip_end_turn_marker("Done.\n\n[END_TURN: done]").into_owned();
-        assert_eq!(strip_end_turn_marker(&once), once);
-    }
-
-    #[test]
-    fn bracketed_prose_that_is_not_the_token_survives() {
-        let body = "See [END_TURN_MARKER] in the docs, and [note: keep this].";
-        assert_eq!(strip_end_turn_marker(body), body);
-    }
-
-    #[test]
-    fn interior_blank_runs_collapse_only_after_a_token() {
-        assert_eq!(
-            strip_end_turn_marker("a\n\n\n\nb [END_TURN: done]\n\n"),
-            "a\n\nb"
+        ];
+        let hit1 = detect_redundant_cycle(&p1).expect("period-1 redundant repeat");
+        assert_eq!(hit1.period, 1);
+        assert_eq!(hit1.repetitions, 2);
+        assert!(
+            format_redundant_cycle_recovery_suffix(&hit1).contains("REDUNDANT TOOL CALL DETECTED")
         );
-        assert_eq!(strip_end_turn_marker("a\n\nb\n[END_TURN: x]"), "a\n\nb");
-    }
 
-    #[test]
-    fn the_nudge_text_teaches_exactly_the_token_the_stripper_removes() {
-        let taught = end_turn_tokens(NUDGE_TEXT);
-        assert_eq!(taught.len(), 3);
-        for (start, end) in taught {
-            let token = &NUDGE_TEXT[start..end];
-            assert_eq!(
-                strip_end_turn_marker(&format!("Answer.\n\n{token}")),
-                "Answer."
-            );
-        }
-    }
-
-    #[test]
-    fn the_exact_nudge_text() {
-        assert_eq!(
-            NUDGE_TEXT,
-            "[SYSTEM: UNRESOLVED TOOL FAILURE]\nA previous tool call was rejected or failed, \
-             and no later tool result has resolved that failure. This response contains no \
-             tool calls.\n\nInspect the failure evidence before deciding the next action. A \
-             failed command may already have executed and changed state; do not blindly repeat \
-             side effects. If recovery is needed, use an appropriate tool, adjusting invalid \
-             arguments or checking existing state first.\nIf you are waiting on the user, or \
-             the task is genuinely finished or blocked, end your turn with [END_TURN: \
-             awaiting_human], [END_TURN: done] or [END_TURN: blocked] so this is not mistaken \
-             for an interrupted turn."
+        let p2 = vec![
+            fp_res("read_file", r#"{"path":"a.py"}"#, false, "line1"),
+            fp_res("run_command", r#"{"command":"echo x"}"#, false, "x\n"),
+            fp_res("read_file", r#"{"path":"a.py"}"#, false, "line1"),
+            fp_res("run_command", r#"{"command":"echo x"}"#, false, "x\n"),
+        ];
+        let hit2 = detect_redundant_cycle(&p2).expect("period-2 redundant oscillation");
+        assert_eq!(hit2.period, 2);
+        assert_eq!(hit2.repetitions, 2);
+        assert!(
+            format_redundant_cycle_recovery_suffix(&hit2).contains("REDUNDANT TOOL CYCLE DETECTED")
         );
-    }
 
-    // SILENT marker (tests/router/test_router_silence.py covers the lane).
+        // Polling whose output changes MUST NOT trigger.
+        let polling_progress = vec![
+            fp_res(
+                "run_command",
+                r#"{"command":"status"}"#,
+                false,
+                "building 50%",
+            ),
+            fp_res(
+                "run_command",
+                r#"{"command":"status"}"#,
+                false,
+                "building 100%",
+            ),
+        ];
+        assert_eq!(detect_redundant_cycle(&polling_progress), None);
 
-    #[test]
-    fn only_a_bare_silent_token_is_silence() {
-        assert!(is_silent_turn("[SILENT]"));
-        assert!(is_silent_turn("  [SILENT]\n[END_TURN: done]"));
-        assert!(!is_silent_turn("Nothing to do. [SILENT]"));
-        assert!(!is_silent_turn("silent"));
-        assert_eq!(strip_silent_turn_marker("[SILENT]"), "");
-        assert_eq!(strip_silent_turn_marker("x [SILENT]"), "x [SILENT]");
-    }
-
-    // tests/tasks_pkg/test_vetoed_answer_ownership.py
-
-    #[test]
-    fn the_next_message_starts_a_new_paragraph() {
-        for (live, separator) in [
-            ("answer", "\n\n"),
-            ("answer\n", "\n"),
-            ("answer\n\n", ""),
-            ("", ""),
-        ] {
-            assert_eq!(paragraph_separator(live), separator);
-        }
-    }
-
-    #[test]
-    fn the_stall_nudge_keeps_the_vetoed_answer_as_the_provisional_answer() {
-        let answer = "The worktree is clean.";
-        let mut live = answer.to_string();
-        live.push_str(paragraph_separator(&live));
-        // The nudged request fails: the provisional answer is delivered.
-        assert_eq!(delivered_answer(&live), format!("{answer}\n\n"));
-        // The follow-up only declares the end of the turn.
-        live.push_str("[END_TURN: done]");
-        assert_eq!(delivered_answer(&live), answer);
+        // Intervening edit breaks the cycle.
+        let edit_retest = vec![
+            fp_res("run_command", r#"{"command":"pytest"}"#, false, "2 passed"),
+            fp_res("edit_file", r#"{"path":"a.py"}"#, false, "applied 1"),
+            fp_res("run_command", r#"{"command":"pytest"}"#, false, "2 passed"),
+        ];
+        assert_eq!(detect_redundant_cycle(&edit_retest), None);
     }
 
     #[test]
-    fn a_provisional_answer_followed_by_prose_only_renders_once() {
-        let mut live = "ANSWER".to_string();
-        live.push_str(paragraph_separator(&live));
-        live.push_str("ADDENDUM\n\n[END_TURN: done]");
-        assert_eq!(delivered_answer(&live), "ANSWER\n\nADDENDUM");
+    fn command_timeout_marker_matches_only_timed_out_run_command() {
+        assert!(is_command_timeout_result(
+            "run_command",
+            true,
+            "[Command timed out]\n[Terminated by signal 15]"
+        ));
+        assert!(!is_command_timeout_result(
+            "run_command",
+            false,
+            "[Command timed out]"
+        ));
+        assert!(!is_command_timeout_result(
+            "read_file",
+            true,
+            "[Command timed out]"
+        ));
+        assert!(format_command_timeout_recovery_suffix().contains("COMMAND TIMED OUT"));
     }
 }

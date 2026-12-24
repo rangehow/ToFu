@@ -76,8 +76,8 @@ services:
       - TOFU_PRODUCTION_IMAGE_MAX_429_ATTEMPTS=${TOFU_PRODUCTION_IMAGE_MAX_429_ATTEMPTS:-}
       - TOFU_PRODUCTION_TTS_FANOUT=${TOFU_PRODUCTION_TTS_FANOUT:-}
       - TOFU_NUMERIC_THREADS=${TOFU_NUMERIC_THREADS:-}
-      # glibc reads this before Python starts, so Compose passes the fixed
-      # hardware-independent arena count (8) directly.
+      # glibc reads this before the native binary starts, so Compose passes the
+      # fixed hardware-independent arena count (8) directly.
       - MALLOC_ARENA_MAX=${TOFU_MALLOC_ARENA_MAX:-8}
       - TOFU_STORAGE_SQLITE_READ_POOL=${TOFU_STORAGE_SQLITE_READ_POOL:-}
       - TOFU_STORAGE_SQLITE_WRITER_QUEUE_CAPACITY=${TOFU_STORAGE_SQLITE_WRITER_QUEUE_CAPACITY:-}
@@ -90,7 +90,6 @@ services:
       - TOFU_TRANSLATE_MAX_429_ATTEMPTS=${TOFU_TRANSLATE_MAX_429_ATTEMPTS:-}
       - TOFU_TRANSLATE_WORKERS=${TOFU_TRANSLATE_WORKERS:-}
       - TOFU_TRANSLATE_WORKER_IDLE_SECONDS=${TOFU_TRANSLATE_WORKER_IDLE_SECONDS:-}
-      - TOFU_RUN_PYTHON_CACHE=${TOFU_RUN_PYTHON_CACHE:-}
       - TOFU_RATE_LIMIT_MEMORY_BUCKET_CAPACITY=${TOFU_RATE_LIMIT_MEMORY_BUCKET_CAPACITY:-}
       - TOFU_TOOL_SEARCH_TERM_CACHE_CAPACITY=${TOFU_TOOL_SEARCH_TERM_CACHE_CAPACITY:-}
       - TOFU_TOOL_RESULT_CACHE_CAPACITY=${TOFU_TOOL_RESULT_CACHE_CAPACITY:-}
@@ -124,7 +123,7 @@ services:
       # ── Trading (disabled by default) ──
       - TRADING_ENABLED=${TRADING_ENABLED:-0}
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:15000/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:15000/api/ready"]
       interval: 30s
       timeout: 5s
       start_period: 30s

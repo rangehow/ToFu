@@ -1,10 +1,10 @@
 //! Route facts that shape a request before protocol translation: declared
-//! gateway traits (`lib/provider/gateway_profiles.py`), selected-route
-//! features (`lib/llm/route_features.py`), model-family predicates
-//! (`lib/model_info/_family.py`), prompt-cache affinity
-//! (`lib/llm/cache_affinity.py`), the tool-name budget
-//! (`lib/llm/tool_wire.py`), Anthropic cache breakpoints
-//! (`lib/llm/cache.py`). Tool-schema projection lives in `schema.rs`.
+//! gateway traits (`packages/tofu-model-routing/src`), selected-route
+//! features (`packages/tofu-core-rs/src/engine`), model-family predicates
+//! (`packages/tofu-core-utils/src/pricing`), prompt-cache affinity
+//! (`packages/tofu-core-rs/src/engine`), the tool-name budget
+//! (`packages/tofu-core-rs/src/engine`), Anthropic cache breakpoints
+//! (`packages/tofu-core-rs/src/engine`). Tool-schema projection lives in `schema.rs`.
 //!
 //! Environment overrides Python reads (`TOFU_CACHE_MID_MODE`,
 //! `TOFU_CACHE_MARKERS_NONCLAUDE`) are fixed at their defaults: the mid-history
@@ -111,10 +111,15 @@ pub fn gateway_trait<'v>(profiles: &'v [Value], name: &str, base_url: &str) -> O
 
 /// Features this port evaluates; any other declaration refuses, since the
 /// Python adapters may act on it.
-const KNOWN_FEATURES: [&str; 3] = [
-    "cache_affinity_mt_session_id",
-    "chat_cache_breakpoints",
-    "responses_reasoning_replay",
+const PROTOCOL_FEATURES: &[(&str, &str)] = &[
+    ("chat_cache_breakpoints", "openai"),
+    ("prompt_cache_key", "openai"),
+    ("prompt_cache_key", "responses"),
+    ("responses_reasoning_replay", "responses"),
+];
+const AFFINITY_HEADER_CARRIERS: &[(&str, &str)] = &[
+    ("cache_affinity_mt_session_id", "Mt-Session-Id"),
+    ("cache_affinity_opencode_session", "x-opencode-session"),
 ];
 
 pub fn check_profile(profile: Option<&Value>) -> Result<()> {
@@ -130,14 +135,11 @@ pub fn check_profile(profile: Option<&Value>) -> Result<()> {
                 let Value::Object(features) = value else {
                     return unsupported("non-object profile features");
                 };
-                if let Some(name) = features
-                    .keys()
-                    .find(|name| !KNOWN_FEATURES.contains(&name.as_str()))
-                {
-                    return unsupported(&format!("route feature {name}"));
+                if features.values().any(|v| !v.is_string()) {
+                    return unsupported("non-string profile feature value");
                 }
             }
-            "reasoning" | "sampling" if value.is_object() => {}
+            "reasoning" | "sampling" | "responses" if value.is_object() => {}
             "source" => {}
             other => return unsupported(&format!("inference profile field {other}")),
         }
@@ -153,16 +155,38 @@ fn declared_feature<'v>(profile: Option<&'v Value>, feature: &str) -> Option<&'v
 /// closed-world declaration bound to the feature's wire.
 pub fn route_feature(profile: Option<&Value>, feature: &str, protocol: &str) -> Option<bool> {
     profile?;
-    let wire = match feature {
-        "cache_affinity_mt_session_id" => None,
-        "chat_cache_breakpoints" => Some("openai"),
-        "responses_reasoning_replay" => Some("responses"),
-        _ => return Some(false),
-    };
-    if wire.is_some_and(|wire| wire != protocol) {
+    if !AFFINITY_HEADER_CARRIERS
+        .iter()
+        .any(|(name, _)| *name == feature)
+        && !PROTOCOL_FEATURES
+            .iter()
+            .any(|(name, wire)| *name == feature && *wire == protocol)
+    {
         return Some(false);
     }
     Some(declared_feature(profile, feature).and_then(Value::as_str) == Some("supported"))
+}
+
+/// Raw declaration of a closed-world route feature on its matching wire:
+/// `None` without a profile, for an unregistered feature/wire pair, or when
+/// the profile does not declare it; otherwise the declared string
+/// (`supported` / `unsupported` / `unknown`).
+pub fn route_feature_declaration<'v>(
+    profile: Option<&'v Value>,
+    feature: &str,
+    protocol: &str,
+) -> Option<&'v str> {
+    profile?;
+    if !AFFINITY_HEADER_CARRIERS
+        .iter()
+        .any(|(name, _)| *name == feature)
+        && !PROTOCOL_FEATURES
+            .iter()
+            .any(|(name, wire)| *name == feature && *wire == protocol)
+    {
+        return None;
+    }
+    declared_feature(profile, feature).and_then(Value::as_str)
 }
 
 // ── prompt-cache affinity ──────────────────────────────────────────────────
@@ -177,7 +201,7 @@ pub fn cache_affinity_key(lineage: &str) -> String {
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = hex::encode(bytes);
     format!(
         "{}-{}-{}-{}-{}",
         &hex[..8],
@@ -188,7 +212,7 @@ pub fn cache_affinity_key(lineage: &str) -> String {
     )
 }
 
-/// `merge_cache_affinity_headers` for the one declared carrier.
+/// Merge the declared gateway carriers without replacing caller-supplied headers.
 pub fn merge_affinity_headers(
     headers: &mut Vec<(String, String)>,
     profile: Option<&Value>,
@@ -196,15 +220,18 @@ pub fn merge_affinity_headers(
     lineage: &str,
 ) {
     let key = cache_affinity_key(lineage);
-    if key.is_empty()
-        || route_feature(profile, "cache_affinity_mt_session_id", protocol) != Some(true)
-        || headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("mt-session-id"))
-    {
+    if key.is_empty() {
         return;
     }
-    headers.push(("Mt-Session-Id".to_owned(), key));
+    for &(feature, header) in AFFINITY_HEADER_CARRIERS {
+        if route_feature(profile, feature, protocol) == Some(true)
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(header))
+        {
+            headers.push((header.to_owned(), key.clone()));
+        }
+    }
 }
 
 // ── tool-name budget ───────────────────────────────────────────────────────
@@ -334,21 +361,6 @@ fn with_content(message: &Value, content: Value) -> Value {
     Value::Object(copy)
 }
 
-fn marked_text(message: &Value, text: &str, marker: &Value) -> Value {
-    with_content(
-        message,
-        json!([{"type": "text", "text": text, "cache_control": marker}]),
-    )
-}
-
-fn marked_last(message: &Value, blocks: &[Value], marker: &Value) -> Value {
-    let mut blocks = blocks.to_vec();
-    if let Some(Value::Object(last)) = blocks.last_mut() {
-        last.insert("cache_control".to_owned(), marker.clone());
-    }
-    with_content(message, Value::Array(blocks))
-}
-
 /// `add_cache_breakpoints` with the default `drop` mid-anchor layout.
 pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &str) {
     let model = body
@@ -356,6 +368,45 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    if body
+        .get("_tofuCompilerBreakpoints")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        // The four-layer compiler placed message/system breakpoints already.
+        // Still mark the final tool schema with the stable cache_control ONLY
+        // on the Anthropic Messages protocol (OpenAI-compatible gateways reject
+        // `cache_control` inside `tools[].function`); `cap_anthropic_cache_controls`
+        // drops the tool marker first only if total blocks exceed Anthropic's
+        // 4-block ceiling (since system covers tools + system in Anthropic's
+        // prefix order).
+        if protocol == "anthropic"
+            && honors_cache_markers(&model, route.inference_profile, protocol)
+        {
+            let stable = if route.extended_cache_ttl && is_claude(&model) {
+                json!({"type": "ephemeral", "ttl": "1h"})
+            } else {
+                json!({"type": "ephemeral"})
+            };
+            if let Some(Value::Array(tools)) = body.get_mut("tools") {
+                let already_marked = tools.iter().any(|tool| {
+                    tool.get("function")
+                        .and_then(|f| f.get("cache_control"))
+                        .is_some()
+                });
+                if !already_marked {
+                    if let Some(last) = tools.last_mut() {
+                        if let Some(Value::Object(function)) = last.get_mut("function") {
+                            if !function.is_empty() {
+                                function.insert("cache_control".to_owned(), stable);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     if !honors_cache_markers(&model, route.inference_profile, protocol) {
         return;
     }
@@ -366,12 +417,12 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         json!({"type": "ephemeral"})
     };
     let tail = json!({"type": "ephemeral"});
-    let mut messages: Vec<Value> = match body.get("messages") {
-        Some(Value::Array(messages)) => messages.clone(),
+    let mut messages: Vec<Value> = match body.get_mut("messages") {
+        Some(Value::Array(messages)) => std::mem::take(messages),
         _ => Vec::new(),
     };
-    let mut tools: Option<Vec<Value>> = match body.get("tools") {
-        Some(Value::Array(tools)) => Some(tools.clone()),
+    let mut tools: Option<Vec<Value>> = match body.get_mut("tools") {
+        Some(Value::Array(tools)) => Some(std::mem::take(tools)),
         _ => None,
     };
 
@@ -427,7 +478,7 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         }
     }
 
-    let has_tools = tools.as_ref().is_some_and(|tools| !tools.is_empty());
+    let has_tools = !skip_tool_marking && tools.as_ref().is_some_and(|tools| !tools.is_empty());
     let mut reserve = 0;
     if has_tools {
         reserve += 1;
@@ -442,43 +493,48 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         if role(slot) != "system" || bp >= system_budget {
             continue;
         }
-        let message = slot.clone();
-        match message.get("content") {
-            Some(Value::String(text)) if !py_blank(text) => {
-                *slot = marked_text(&message, text, &stable);
-                bp += 1;
-            }
-            Some(Value::Array(blocks)) if !blocks.is_empty() => {
-                let text_indexes: Vec<usize> = blocks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("text"))
-                    .map(|(i, _)| i)
-                    .collect();
-                let slots = system_budget - bp;
-                let chosen = &text_indexes[text_indexes.len().saturating_sub(slots)..];
-                if !chosen.is_empty() {
-                    let mut blocks = blocks.clone();
-                    for &i in chosen {
-                        if let Value::Object(block) = &mut blocks[i] {
-                            block.insert("cache_control".to_owned(), stable.clone());
-                        }
-                    }
-                    *slot = with_content(&message, Value::Array(blocks));
-                    bp += chosen.len();
+        if let Value::Object(map) = slot {
+            match map.get_mut("content") {
+                Some(Value::String(text)) if !py_blank(text) => {
+                    let text = std::mem::take(text);
+                    map.insert(
+                        "content".to_owned(),
+                        json!([{"type": "text", "text": text, "cache_control": stable.clone()}]),
+                    );
+                    bp += 1;
                 }
+                Some(Value::Array(blocks)) if !blocks.is_empty() => {
+                    let text_indexes: Vec<usize> = blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .map(|(i, _)| i)
+                        .collect();
+                    let slots = system_budget - bp;
+                    let chosen = &text_indexes[text_indexes.len().saturating_sub(slots)..];
+                    if !chosen.is_empty() {
+                        for &i in chosen {
+                            if let Value::Object(block) = &mut blocks[i] {
+                                block.insert("cache_control".to_owned(), stable.clone());
+                            }
+                        }
+                        bp += chosen.len();
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
-    if let Some(tools) = tools.as_mut().filter(|tools| !tools.is_empty()) {
-        if bp < MAX_CACHE_BP {
-            let last = tools.last_mut().expect("non-empty");
-            if let Some(Value::Object(function)) = last.get_mut("function") {
-                if !function.is_empty() {
-                    function.insert("cache_control".to_owned(), stable.clone());
-                    bp += 1;
+    if !skip_tool_marking {
+        if let Some(tools) = tools.as_mut().filter(|tools| !tools.is_empty()) {
+            if bp < MAX_CACHE_BP {
+                let last = tools.last_mut().expect("non-empty");
+                if let Some(Value::Object(function)) = last.get_mut("function") {
+                    if !function.is_empty() {
+                        function.insert("cache_control".to_owned(), stable.clone());
+                        bp += 1;
+                    }
                 }
             }
         }
@@ -495,32 +551,43 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
             if index == 0 {
                 break;
             }
-            let message = messages[index].clone();
-            if role(&message) == "system" {
+            if role(&messages[index]) == "system" {
                 break;
             }
-            if is_prefill_converted(&message) || (skip_tool_marking && role(&message) == "tool") {
+            if is_prefill_converted(&messages[index])
+                || (skip_tool_marking && role(&messages[index]) == "tool")
+            {
                 continue;
             }
-            match message.get("content") {
-                Some(Value::String(text)) if !text.is_empty() => {
-                    messages[index] = marked_text(&message, text, &tail);
-                    break;
+            if let Value::Object(map) = &mut messages[index] {
+                match map.get_mut("content") {
+                    Some(Value::String(text)) if !text.is_empty() => {
+                        let text = std::mem::take(text);
+                        map.insert(
+                            "content".to_owned(),
+                            json!([{"type": "text", "text": text, "cache_control": tail.clone()}]),
+                        );
+                        break;
+                    }
+                    Some(Value::Array(blocks)) if blocks.last().is_some_and(Value::is_object) => {
+                        if let Some(Value::Object(last)) = blocks.last_mut() {
+                            last.insert("cache_control".to_owned(), tail.clone());
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
-                Some(Value::Array(blocks)) if blocks.last().is_some_and(Value::is_object) => {
-                    messages[index] = marked_last(&message, blocks, &tail);
-                    break;
-                }
-                _ => {}
             }
         }
     }
 
-    if body.contains_key("messages") {
-        body.insert("messages".to_owned(), Value::Array(messages));
+    if let Some(Value::Array(slot)) = body.get_mut("messages") {
+        *slot = messages;
     }
     if let Some(tools) = tools {
-        body.insert("tools".to_owned(), Value::Array(tools));
+        if let Some(Value::Array(slot)) = body.get_mut("tools") {
+            *slot = tools;
+        }
     }
 }
 
@@ -534,6 +601,38 @@ mod tests {
         assert_eq!(key.len(), 36);
         assert_eq!(&key[14..15], "5");
         assert_eq!(cache_affinity_key(""), "");
+    }
+
+    #[test]
+    fn opencode_go_seals_the_declared_session_header() {
+        let mut request = json!({
+            "protocol": "openai",
+            "model": "deepseek-v4.1-flash",
+            "base_url": "https://opencode.ai/inference/go/openai/v1",
+            "api_key": "fixture-key",
+            "lineage": "conv-opencode",
+            "messages": [{"role":"user", "content":"Hello"}],
+            "inference_profile": {
+                "features": {"cache_affinity_opencode_session": "supported"}
+            }
+        });
+        let seal = |request: &Value| {
+            crate::wire::prepare_request_json(request).expect("OpenCode Go route must seal")
+        };
+        let header = |request: &Value| {
+            seal(request)
+                .headers
+                .into_iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+                .map(|(_, value)| value)
+        };
+        assert_eq!(header(&request), Some(cache_affinity_key("conv-opencode")));
+        request["lineage"] = json!("");
+        assert_eq!(header(&request), None);
+        request["lineage"] = json!("conv-opencode");
+        request["inference_profile"]["features"]["cache_affinity_opencode_session"] =
+            json!("unsupported");
+        assert_eq!(header(&request), None);
     }
 
     #[test]
@@ -626,5 +725,77 @@ mod tests {
         let off = json!({"features": {"chat_cache_breakpoints": "unsupported"}});
         assert!(!honors_cache_markers("glm-5.3", Some(&off), "openai"));
         assert!(honors_cache_markers("glm-5.3", Some(&off), "anthropic"));
+    }
+
+    #[test]
+    fn check_profile_accepts_responses_and_catalog_capability_features() {
+        let codex_profile = json!({
+            "features": {
+                "responses_reasoning_summary": "supported",
+                "tools": "supported",
+                "temperature": "unsupported"
+            },
+            "responses": {"feature_profile": "openai"},
+            "source": "configured"
+        });
+        assert_eq!(check_profile(Some(&codex_profile)), Ok(()));
+        let unknown_err = check_profile(Some(&json!({"unknown_section": {}}))).unwrap_err();
+        assert!(
+            unknown_err.to_string().contains("unknown_section")
+                || unknown_err.to_string().contains("inference_profile"),
+            "unexpected unknown_section error: {unknown_err}"
+        );
+        let type_err = check_profile(Some(&json!({"features": {"tools": 123}}))).unwrap_err();
+        assert_eq!(
+            type_err,
+            crate::canonical::Error::Unsupported("non-string profile feature value".to_owned())
+        );
+    }
+
+    #[test]
+    fn prompt_cache_key_feature_binds_to_openai_and_responses_wires() {
+        let supported = json!({"features": {"prompt_cache_key": "supported"}});
+        let unsupported = json!({"features": {"prompt_cache_key": "unsupported"}});
+        let unknown = json!({"features": {"prompt_cache_key": "unknown"}});
+        assert_eq!(
+            route_feature(Some(&supported), "prompt_cache_key", "openai"),
+            Some(true)
+        );
+        assert_eq!(
+            route_feature(Some(&supported), "prompt_cache_key", "responses"),
+            Some(true)
+        );
+        for wire in ["anthropic", "gemini", "openai_responses"] {
+            assert_eq!(
+                route_feature(Some(&supported), "prompt_cache_key", wire),
+                Some(false),
+                "unregistered wire {wire} must refuse the feature"
+            );
+        }
+        assert_eq!(
+            route_feature(Some(&unsupported), "prompt_cache_key", "openai"),
+            Some(false)
+        );
+        assert_eq!(
+            route_feature(Some(&unknown), "prompt_cache_key", "openai"),
+            Some(false)
+        );
+        assert_eq!(route_feature(None, "prompt_cache_key", "openai"), None);
+        assert_eq!(
+            route_feature_declaration(Some(&supported), "prompt_cache_key", "responses"),
+            Some("supported")
+        );
+        assert_eq!(
+            route_feature_declaration(Some(&unknown), "prompt_cache_key", "openai"),
+            Some("unknown")
+        );
+        assert_eq!(
+            route_feature_declaration(Some(&supported), "prompt_cache_key", "gemini"),
+            None
+        );
+        assert_eq!(
+            route_feature_declaration(None, "prompt_cache_key", "openai"),
+            None
+        );
     }
 }

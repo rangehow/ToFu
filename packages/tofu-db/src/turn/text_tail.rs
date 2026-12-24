@@ -540,14 +540,29 @@ pub(super) fn close_into_chain(
         .base_revision
         .checked_add(current.patch_count as u64)
         .ok_or_else(|| invalid_data("Turn projection head revision overflows"))?;
-    let patches: Vec<_> = (0..revisions as u64).map(|offset| {
-        let Value::Object(patch) = json!({
-            "version": crate::turn_projection_patch::PROJECTION_PATCH_VERSION,
-            "baseRevision": position + offset, "targetRevision": position + offset + 1,
-            "operations": if offset == 0 { std::mem::take(&mut operations) } else { Vec::new() },
-        }) else { unreachable!("projection patch construction is an object") };
-        patch
-    }).collect();
+    let patches: Vec<_> = (0..revisions as u64)
+        .map(|offset| {
+            let mut patch = Map::new();
+            patch.insert(
+                "version".to_owned(),
+                Value::from(crate::turn_projection_patch::PROJECTION_PATCH_VERSION),
+            );
+            patch.insert("baseRevision".to_owned(), Value::from(position + offset));
+            patch.insert(
+                "targetRevision".to_owned(),
+                Value::from(position + offset + 1),
+            );
+            patch.insert(
+                "operations".to_owned(),
+                Value::Array(if offset == 0 {
+                    std::mem::take(&mut operations)
+                } else {
+                    Vec::new()
+                }),
+            );
+            patch
+        })
+        .collect();
     let mut bytes = current.patch_bytes.saturating_add(following);
     for patch in &patches {
         bytes = bytes.saturating_add(

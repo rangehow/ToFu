@@ -7,6 +7,8 @@
  * 00-design-tokens.css; the contract is documented in docs/DESIGN_SYSTEM.md.
  */
 
+export { setUiTranslator } from './i18n-port';
+export type { UiTranslator } from './i18n-port';
 export { createButton, createIconButton } from './button';
 export type { ButtonOptions, ButtonSize, ButtonVariant, IconButtonOptions } from './button';
 export { createField, setFieldError } from './field';
@@ -34,3 +36,7 @@ export type {
   SkeletonOptions,
   SpinnerOptions,
 } from './feedback';
+export {
+  installPageVisibilityAnimationGuard,
+  observeVisibleAnimation,
+} from './visible-animation';

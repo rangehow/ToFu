@@ -1,15 +1,15 @@
-//! Final provider tool visibility: the `lib/llm/tool_wire.py`
+//! Final provider tool visibility: the `packages/tofu-core-rs/src/engine`
 //! `project_tool_wire` port that runs before cache markers and translation.
 //!
 //! Ported, in Python's order: background control and direct-call retention
-//! (`lib/tools/gateway.py` `preserve_background_wire_tools` with the
-//! `lib/tools/background_guidance.py` prose projection,
-//! `lib/tools/direct_wire.py`), MCP search-only withholding
-//! (`lib/tools/mcp_exposure.py`), the Tool Search `local`/`full` backends with
+//! (`packages/tofu-core-rs/src/tools_catalog` `preserve_background_wire_tools` with the
+//! `packages/tofu-core-rs/src/tools_catalog` prose projection,
+//! `packages/tofu-core-rs/src/tools_catalog`), MCP search-only withholding
+//! (`packages/tofu-core-rs/src/tools_catalog`), the Tool Search `local`/`full` backends with
 //! fail-open (`local_wire_tools`, `full_wire_tools`), the local programmatic
 //! projection (`ptc_local_wire_tools`, program/batch tiers, additive and
 //! gateway-only exposure), the local Swarm projection
-//! (`lib/swarm/routing.py` `project_multi_agent_wire_tools`), the schema cost
+//! (`packages/tofu-orchestration/src` `project_multi_agent_wire_tools`), the schema cost
 //! target when it provably keeps every schema, and the route's tool-name
 //! budget with its full required floor.
 //!
@@ -167,7 +167,7 @@ fn optional_int(body: &Msg, field: &str) -> Result<Option<i64>> {
     }
 }
 
-// ── background control guidance (lib/tools/background_guidance.py) ─────────
+// ── background control guidance (packages/tofu-core-rs/src/tools_catalog) ─────────
 
 const RUN_COMMAND_STOP: &str =
     "runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`.";
@@ -366,107 +366,15 @@ fn preserve_direct(
     preserve_named(tools, authority, &|name: &str| declared.contains(name))
 }
 
-// ── gateway schemas (lib/tools/gateway.py) ─────────────────────────────────
+// ── gateway schemas (packages/tofu-core-rs/src/tools_catalog) ─────────────────────────────────
 
 fn search_tools_schema() -> Value {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": SEARCH_TOOLS,
-            "description": "Find task-available tools absent from this request. This only finds tools. To use a result, call `execute` with its exact `name` and `arguments` matching the returned `arguments_schema`.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "minLength": 1, "maxLength": 512},
-                    "namespace": {"type": "string", "maxLength": 128,
-                                  "description": "Optional namespace from an earlier result. Omit if unsure."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8,
-                              "description": "Max results per call (1–20)."},
-                    "cursor": {"type": "string", "maxLength": 128},
-                },
-                "required": ["query"],
-                "additionalProperties": false,
-            },
-        },
-    })
+    crate::tools_catalog::gateway_schema::search_tools_schema()
 }
 
 fn execute_schema(include_program: bool) -> Value {
-    let mut description = String::from(concat!(
-        "Run one execution action. Provide exactly one of input or calls. ",
-        "input is a raw JSON batch {\"calls\":[...]}",
-    ));
-    if include_program {
-        description.push_str(", or an async JavaScript function body");
-    }
-    description.push_str(concat!(
-        ". calls is a non-empty array (max 16) of {name, arguments, call_id?} ",
-        "entries. Prefer a direct tool for a single action; use calls for ",
-        "independent batch work",
-    ));
-    if include_program {
-        description.push_str(" and JavaScript for data-dependent work");
-    }
-    description.push_str(concat!(
-        ". Sequential calls do not substitute prior results: inspect a ",
-        "prerequisite before calling a dependent tool. Use exact names and ",
-        "arguments; search_tools discovers hidden schemas. Permissions and ",
-        "approvals still apply; do not repeat completed effects."
-    ));
-    if include_program {
-        description.push(' ');
-        description.push_str(PROGRAM_DESCRIPTION);
-    }
-    let input_description = if include_program {
-        "Raw JSON batch or async JavaScript body. Do not supply input together with calls."
-    } else {
-        "Raw JSON batch. JavaScript is disabled."
-    };
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": EXECUTE,
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "calls": {
-                        "type": "array",
-                        "maxItems": 16,
-                        "description": "Tool calls. Use a task-executable exact name and arguments that match its schema; search_tools is optional.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": {"type": "string"},
-                                "arguments": {"type": "object"},
-                                "call_id": {"type": "string"},
-                            },
-                            "required": ["name", "arguments"],
-                            "additionalProperties": false,
-                        },
-                    },
-                    "input": {"type": "string", "minLength": 1, "description": input_description},
-                },
-                "additionalProperties": false,
-            },
-        },
-    })
+    crate::tools_catalog::gateway_schema::execute_schema(include_program)
 }
-
-const PROGRAM_DESCRIPTION: &str = concat!(
-    "In JavaScript, No imports/timers/files/processes/network; external ",
-    "effects use tools.*. Host APIs: await tools.invoke(name,args) runs ",
-    "NEW calls and stops on failure; await tools.call(name,args) returns ",
-    "a receipt: check .status, then await tools.value(receipt); ",
-    "tools.callMany(calls,execution) and tools.parallel(calls); ",
-    "Promise.all batches sibling calls; tools.result(...), tools.inputs(...), ",
-    "tools.keep(...), tools.observe(reason,data) (ends the program), ",
-    "tools.parseJSON(text), catalog.search(...). programInput is metadata, ",
-    "NOT a global; paste programInput.read. jsonType=type, not coverage. ",
-    "Return JSON, never console.log. Limits: 32 KiB source, ",
-    "16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell ",
-    "executor."
-);
 
 // ── schema cost target ─────────────────────────────────────────────────────
 
@@ -756,6 +664,7 @@ fn guard_fields(body: &Msg) -> Result<()> {
 /// `wire::prepare` applies next. Mutates `body["tools"]` / `tool_choice`.
 pub fn project_tool_wire(body: &mut Msg, protocol: &str, route: &RouteSpec<'_>) -> Result<()> {
     guard_fields(body)?;
+    crate::schema::sanitize_body_response_schemas(body);
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -1061,116 +970,45 @@ mod tests {
     }
 
     #[test]
-    fn unified_execute_schemas_match_python_byte_for_byte() {
-        use sha2::{Digest, Sha256};
-
-        // Generated independently from the Python oracle using compact JSON
-        // with insertion order and ensure_ascii=False.
-        for (schema, length, digest) in [
-            (
-                search_tools_schema(),
-                684,
-                "ce24894ef5621dac3b8e00067556e7f83bccf4e7b3f6d5e58597e3752a40a814",
-            ),
-            (
-                execute_schema(false),
-                1098,
-                "8018097163164ddd5e4cf9d228fc371c6154e332178f4eea3275b709ceb95303",
-            ),
-            (
-                execute_schema(true),
-                1941,
-                "7678e1384cc63c6c2666decc1e4698a928d6ba396c6bad44a24717df9032dfc1",
-            ),
+    fn unified_execute_schemas_match_single_authority_and_stay_lean() {
+        let search_schema = search_tools_schema();
+        let canonical_search = crate::tools_catalog::gateway_schema::search_tools_schema();
+        assert_eq!(compact(&search_schema), compact(&canonical_search));
+        let search_bytes = compact(&search_schema);
+        assert!(
+            search_bytes.len() <= 1_100,
+            "search_tools_schema() must stay lean: {} B",
+            search_bytes.len()
+        );
+        assert!(
+            !crate::schema::has_schema_defs_or_refs(&search_schema["function"]["parameters"]),
+            "search_tools_schema must never emit $defs/$ref"
+        );
+        let props = search_schema["function"]["parameters"]["properties"]
+            .as_object()
+            .expect("search_tools properties");
+        for key in [
+            "query",
+            "namespace",
+            "limit",
+            "cursor",
+            "detail",
+            "include_schema",
+            "describe",
         ] {
-            let bytes = compact(&schema);
-            assert_eq!(bytes.len(), length);
-            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+            assert!(props.contains_key(key), "missing search_tools param {key}");
         }
-        let batch_description = concat!(
-            "Run one execution action. Provide exactly one of input or calls. ",
-            "input is a raw JSON batch {\"calls\":[...]}",
-        );
-        let batch_middle = concat!(
-            ". calls is a non-empty array (max 16) of {name, arguments, call_id?} ",
-            "entries. Prefer a direct tool for a single action; use calls for ",
-            "independent batch work",
-        );
-        let batch_tail = concat!(
-            ". Sequential calls do not substitute prior results: inspect a ",
-            "prerequisite before calling a dependent tool. Use exact names and ",
-            "arguments; search_tools discovers hidden schemas. Permissions and ",
-            "approvals still apply; do not repeat completed effects."
-        );
-        let program_description = concat!(
-            "In JavaScript, No imports/timers/files/processes/network; external ",
-            "effects use tools.*. Host APIs: await tools.invoke(name,args) runs ",
-            "NEW calls and stops on failure; await tools.call(name,args) returns ",
-            "a receipt: check .status, then await tools.value(receipt); ",
-            "tools.callMany(calls,execution) and tools.parallel(calls); ",
-            "Promise.all batches sibling calls; tools.result(...), tools.inputs(...), ",
-            "tools.keep(...), tools.observe(reason,data) (ends the program), ",
-            "tools.parseJSON(text), catalog.search(...). programInput is metadata, ",
-            "NOT a global; paste programInput.read. jsonType=type, not coverage. ",
-            "Return JSON, never console.log. Limits: 32 KiB source, ",
-            "16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell ",
-            "executor."
-        );
         for program in [false, true] {
-            let mut description = batch_description.to_owned();
-            if program {
-                description.push_str(", or an async JavaScript function body");
-            }
-            description.push_str(batch_middle);
-            if program {
-                description.push_str(" and JavaScript for data-dependent work");
-            }
-            description.push_str(batch_tail);
-            if program {
-                description.push(' ');
-                description.push_str(program_description);
-            }
-            let input_description = if program {
-                "Raw JSON batch or async JavaScript body. Do not supply input together with calls."
-            } else {
-                "Raw JSON batch. JavaScript is disabled."
-            };
-            let expected = json!({
-                "type": "function",
-                "function": {
-                    "name": "execute",
-                    "description": description,
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "calls": {
-                                "type": "array", "maxItems": 16,
-                                "description": "Tool calls. Use a task-executable exact name and arguments that match its schema; search_tools is optional.",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "name": {"type": "string"},
-                                        "arguments": {"type": "object"},
-                                        "call_id": {"type": "string"},
-                                    },
-                                    "required": ["name", "arguments"],
-                                    "additionalProperties": false,
-                                },
-                            },
-                            "input": {"type": "string", "minLength": 1, "description": input_description},
-                        },
-                        "additionalProperties": false,
-                    },
-                },
-            });
-            // Map equality ignores key order. The serialized comparison also
-            // checks the Python oracle's stable provider-prefix bytes.
-            assert_eq!(compact(&execute_schema(program)), compact(&expected));
+            let schema = execute_schema(program);
+            let canonical = crate::tools_catalog::gateway_schema::execute_schema(program);
+            assert_eq!(compact(&schema), compact(&canonical));
+            let bytes = compact(&schema);
+            assert!(
+                bytes.len() <= 900,
+                "execute_schema({program}) must stay lean without eager 1.4KB PTC manual: {} B",
+                bytes.len()
+            );
         }
-        assert_eq!(
-            search_tools_schema()["function"]["description"],
-            "Find task-available tools absent from this request. This only finds tools. To use a result, call `execute` with its exact `name` and `arguments` matching the returned `arguments_schema`."
-        );
     }
 
     #[test]

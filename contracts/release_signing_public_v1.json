@@ -1,0 +1,11 @@
+{
+  "format": "tofu.release-signing-public/v1",
+  "keys": [
+    {
+      "key_id": "41d14d60ae5d6828",
+      "public_hex": "86843f2dc355e87f0f36158eeac0aa7647c44c935e2784fb54553080fec7a6e5",
+      "status": "active",
+      "label": "Tofu official release signing key"
+    }
+  ]
+}

@@ -29,9 +29,19 @@ Verify `test_worker_exit_recovery`, the continuity suites and the public native
 Goal process-loss qualification, including one unchanged file publication and
 exact original-price fees across registered actors.
 
+The resident Rust worker also checks for durable cancellation when it
+takes over an entered Attempt after process death. When the takeover
+claim already sees Stop, the worker settles the Turn as `user_abort` and
+preserves the committed partial response. Automatic continuation requires
+the source job's acknowledged completion receipt with no cancellation
+request. Reading that receipt covers Stop committed while source retirement
+was in progress. Relying on the claim snapshot alone would miss that race.
+The resident integration suite exercises this with a killed worker,
+an owner Stop, and a reopened TofuDB authority.
+
 ## Restart-paused conversations resume by themselves
 
-*(running contract; owner `lib/conversations/restart_resume.py`)*
+*(running contract; owner `packages/tofu-turn-lifecycle/`)*
 
 **Problem:** after the 2026-11-08 16:55 restart only dispatched Workers
 continued in place. Both Coordinators got a new "Continue the original project
@@ -130,7 +140,7 @@ checkpoint, exactly as the owner's Continue would, once.
   manual retry policy and waited for its Coordinator's `checkpoint_resume`.
   Decision: durable worker recovery
   (`worker_recovery.classify_cut_calls`) classifies every call still
-  `entered`/`unknown` with no result through `lib/tools/restart_effect_class.py`:
+  `entered`/`unknown` with no result through `packages/tofu-core-rs/src/tools_catalog/`:
   `read_only` and `idempotent` by the tool's own declaration; for
   `run_command`, `read_only` when every segment provably only reads (the Git
   guard's read-only verdict, the read-only utility set), and `verifiable` when
@@ -159,8 +169,8 @@ checkpoint, exactly as the owner's Continue would, once.
   knob, principle 5); probing the target after boot to prove the effect (a new
   recovery-time process and network path; the Worker already re-checks its
   own state when it resumes). Specifications:
-  `tests/tools/test_restart_effect_class.py` and the effect-class cases of
-  `tests/conversation/test_worker_exit_recovery.py`.
+  the owning crate's test suite and the effect-class cases of
+  the owning crate's test suite.
 - *Coordinators in place.* A restart-paused Coordinator wake continues in its
   own Turn through the restart continuation of project dispatch
   (`project-dispatch-resume:`), like a Worker. A restart-paused human request
@@ -229,18 +239,18 @@ new Coordinator wake after a restart (a fresh brief re-reads every Worker and
 the interrupted round is lost); a synthetic Continue for a conversation whose
 turn had already ended (it was not interrupted; the restart notice wakes it).
 
-Verification: `tests/conversation/test_restart_resume.py` (SQLite and native
-authorities), `tests/project_mod/test_coordinator_continuation.py`
-`::test_a_restart_paused_*`, `tests/router/test_restart_notice.py`, and the
-real two-process `tests/server/test_restart_resume_application.py` (a resident
+Verification: the owning crate's test suite (SQLite and native
+authorities), the owning crate's test suite
+`::test_a_restart_paused_*`, the owning crate's test suite, and the
+real two-process the owning crate's test suite (a resident
 storage service and a real headless execution host booting as the next
 generation in a private project).
 
 ### A restart-cut batch the model simply issues again
 
-*(running contract; owners `lib/tools/restart_effect_class.py`
-`repeatable_restart_cut_batch`, `lib/conversation_sync/command_service.py`
-`_without_repeatable_restart_cut`, `lib/tasks_pkg/compaction/_resume_projection.py`)*
+*(running contract; owners `packages/tofu-core-rs/src/tools_catalog/`
+`repeatable_restart_cut_batch`, `packages/tofu-conversation-sync/`
+`_without_repeatable_restart_cut`, `packages/tofu-compaction/`)*
 
 **Problem (owner review 2026-11-17):** a restart should be invisible to the
 work it pauses, and its resume should reuse the provider prompt cache. Every
@@ -298,13 +308,12 @@ tool path, and a long `poll` would block the resume); keeping the restart
 wording for every cut (the owner's requirement is that a restart is
 invisible when nothing needs checking).
 
-Verification: `tests/compaction/test_restart_cut_resume.py`,
-`tests/tools/test_restart_effect_class.py`.
+Verification: the owning crate's test suite.
 
 ### A call the restart stopped before it ran is repeatable
 
-*(running contract; owners `lib/project_dispatch/admission.py`,
-`lib/tasks_pkg/executor/_effects.py`)*
+*(running contract; owners `packages/tofu-project/`,
+`packages/tofu-tasks/`)*
 
 **Problem (2026-11-13 04:28):** the restart's quiesce stamped `server_shutdown`
 on 15 running tasks. Four Worker calls (`edit_file`, `run_command`) were inside
@@ -361,15 +370,15 @@ prose; keeping the restart a cancellation with softer wording (a resumed model
 reads a non-retryable cancellation as "stop", which is the observed failure);
 repeating an entered idempotent call (its effect is unknown, not absent).
 
-Verification: `tests/project_mod/test_project_dispatch_restart_admission.py`
+Verification: the owning crate's test suite
 (the real shutdown quiesce lands inside a Worker call's admission at either
 live validation; the continuation runs the call exactly once; an owner Stop in
 the same window stays a cancellation; a lost `not_entered` settlement leaves
 the call non-repeatable and the continuation names the open intent; a
 restart that also stops storage during the first live read leaves the call
 repeatable and it runs once; each identity fact's typed refusal),
-`tests/project_mod/test_project_dispatch_restart_interruption.py` and
-`tests/tasks_pkg/test_tool_exception_recovery.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 **Problem (2026-11-13 12:31, after the R3 restart):** two resumed attempts read
 the restart's cut as an order to stop and ended with zero tool calls. An owner
@@ -402,17 +411,17 @@ surface that reads a stop's cause shares one text). Residual: a call cut in
 its intent window after another call's lost reservation write in the same
 batch still reads the account as incomplete and keeps the restart-worded
 cancellation. Verification:
-`test_project_dispatch_restart_admission.py` (window R and its owner-Stop
+`test_project_dispatch_restart_admission` (window R and its owner-Stop
 twin; the `d8e7021b` pin, which fails with the pre-R3 `_validated_binding`),
-`test_poll_kill.py` (a restart-ended command and swarm wait),
-`tests/scheduler/test_poll_task_results.py` (a task-handle wait),
-`test_coordinator_workers.py` (the Worker wait), `test_system_abort_cause.py`
-and `tests/conversation/test_worker_attempt_real_start.py` (real quiesce, boot
+`test_poll_kill` (a restart-ended command and swarm wait),
+the owning crate's test suite (a task-handle wait),
+`test_coordinator_workers` (the Worker wait), `test_system_abort_cause`
+and the owning crate's test suite (real quiesce, boot
 recovery, and a resumed Worker that makes tool calls and completes).
 
 ## A resumed Turn returns to the accepted model
 
-*(running contract; owner `lib/tasks_pkg/orchestrator/_model_continuation.py`)*
+*(running contract; owner `packages/tofu-tasks/`)*
 
 **Problem:** an in-Attempt refusal (`content_filter`) or availability fallback
 lives only in process memory (`task['_fallback_model']`). A
@@ -439,7 +448,7 @@ The paid ledger still records every round that ran on the fallback;
 `fallback_rounds` / `model_fallback_receipt` derive the review-visible receipt
 from it (or from the in-process ledger for a live attempt), so a draft written
 partly on the fallback is never relabelled as primary-only work
-(`project_dispatch/service.py` `execution.result.modelFallback`).
+(`project_dispatch/service` `execution.result.modelFallback`).
 `last_authoring_model` is retained only because that receipt needs the last
 row's model; it no longer decides the resume's model.
 
@@ -451,7 +460,7 @@ accepted Attempt config would falsify the owner's recorded choice and leak
 into every later resume; (c) a resume-time switch-back marker separate from
 `_resumeModelSwitchFrom` would add a second authority for the same decision.
 
-Verification: `tests/tasks_pkg/test_resume_model_continuation.py` (resume
+Verification: the owning crate's test suite (resume
 returns to the accepted model after a fallback, an unadmitted/different
 fallback does not demote, refused/discarded rows never elect a model, an
 explicit switch wins, done reports the accepted model, and `run_task`
@@ -499,7 +508,7 @@ authority; using global counters as local usage duplicates parallel charges.
 Actor restore and file reconciliation require the explicitly composed aggregate
 Goal claim/whole-set handoff described in EXECUTION_ACCOUNT_CONTINUITY. Personal
 launches retain cost evidence without wallet authority; defaults remain opt-in. Verify
-`test_native_flow_actor_checkpoint.py`, `test_native_actor_checkpoint_policy.py`
+`test_native_flow_actor_checkpoint`, `test_native_actor_checkpoint_policy`
 and native journal/handoff tests. Two ordinal maps follow active participants
 and delete child entries at close. At 1/32/256 actors their table storage was
 368/1,664/13,152 bytes, excluding referenced objects; one local snapshot was 370
@@ -529,7 +538,7 @@ compares header versions before and after the exact-version snapshot read.
 Missing state, live/unknown writers, inflight requests, changed versions and
 oversized content cannot produce a usable observation.
 
-`invocation_frontier.py` binds this observation to the unchanged registered
+`invocation_frontier` binds this observation to the unchanged registered
 direct child birth and original account root, and rechecks registration after
 reading. Completed children use their immutable completion receipts. No lease,
 capability, account restoration, wallet settlement or replay permission is
@@ -538,7 +547,7 @@ lineage; this port alone does not resume an interrupted child. Alternative
 rejected: acquiring individual leases during discovery partially mutates a set
 that may ultimately be refused. Verification covers actual SIGKILL, original
 prices, live-writer fencing, foreign ownership, read races and capability counts
-in `test_native_checkpoint_frontier.py`, `test_invocation_frontier.py` and native
+in `test_native_checkpoint_frontier`, `test_invocation_frontier` and native
 checkpoint journal/control tests. Storage remains with the selected journal;
 each successful observation performs three bounded header reads and one bounded
 snapshot read, without writes, additional workers or retained per-actor state.
@@ -552,7 +561,7 @@ A durable run's continuity policy is fixed at creation by its launching
 domain and persisted with the run row. Phase 1 carries the policy on the
 launch-stamped `created_by` provenance field: the composition root passes the
 continuity pass one explicit registry of `auto` domains —
-`chat_goal_mode` (`lib/goal_runs/contract.py` is its single source of truth)
+`chat_goal_mode` (`packages/tofu-business-domains/` is its single source of truth)
 — and every other run is `manual`. The recovery path never infers policy
 from run names, orchestration ids, definition content, or event names. Owner
 identity for any successor comes from the durable run row, exactly as the
@@ -713,10 +722,10 @@ using the original complete seed. Human input, Stop and unproved lane changes
 remain admission fences. Preparation chains beyond the structural proof bound refuse.
 Branching conversations retain the existing snapshot topology fallback.
 Automatic continuity is not a proof of research quality or benchmark dominance.
-Tests: `tests/goals/test_goal_handoff_recovery.py` covers pre-bind, pre-Goal,
+Tests: the owning crate's test suite covers pre-bind, pre-Goal,
 partial header, inherited copy, pre-ready and ready-before-ack crashes, repeated
 preparation, private config ownership and public forgery.
-`tests/goals/test_goal_conversation_recovery.py` uses real SQLite/native
+the owning crate's test suite uses real SQLite/native
 stores and a source-matched native engine; PostgreSQL shares the same fixture
 and runs when its isolated test binaries are available.
 
@@ -724,7 +733,7 @@ and runs when its isolated test binaries are available.
 
 Problem: chat Goals previously persisted lifecycle events without execution
 journals. A worker result alone cannot restore the model's tool history,
-compacted working set or checklist. Decision: `lib/goal_runs/execution_journal.py`
+compacted working set or checklist. Decision: `packages/tofu-business-domains/`
 claims a launch on the existing owner-bound orchestration event stream before
 model dispatch. The shared journal header carries the immutable launch plus
 its digest: original objective, model messages, resolved launch policy/tool
@@ -732,19 +741,19 @@ declarations, initial checklist and conversation/Turn/attempt/owner bindings.
 Launch format v2 also freezes the ordinary child's inherited model configuration,
 owner-authorized model reference/provider preference, execution-tool discovery
 policy, contract documents and script permissions. The public projections in
-`lib/tasks_pkg/child_invocation.py` own both normal launch and archival; after
+`packages/tofu-tasks/` own both normal launch and archival; after
 the durable claim succeeds, every Goal leaf consumes the frozen policy instead
 of the mutable parent config. A conflicting model/project/thinking selection
 refuses before child allocation. Credentials, tool environment, principal
 handles and native slot groups are not copied: recovery must rebind resources
 through their existing owners. Version 1 archives lack this input policy and
 cannot reconstruct a Goal; the generic resume guard still recognizes them.
-`goal_execution_launch_contract()` in `lib/goal_runs/contract.py` owns its
+`goal_execution_launch_contract()` in `packages/tofu-business-domains/` owns its
 machine-readable schema. Competing starters use distinct launch witnesses at
 the same sequence, so only one may admit effects; terminal/superseded runs
 reject subsequent effect admissions through ordinary atomic event projection.
 
-The cross-process lifecycle vocabulary lives in `run_status.py`; the event
+The cross-process lifecycle vocabulary lives in `run_status`; the event
 registry and storage election consume that same dependency-light contract.
 Production leaves now publish `execution_effect_prepared` before child setup.
 The child invocation owner awaits `execution_effect_started` only after setup
@@ -777,7 +786,7 @@ checklist state; storing all parent config leaks runtime handles and duplicates
 child policy; re-deriving configuration after restart can silently change tool
 permissions or provider selection; a separate recovery store introduces another lifecycle and
 deletion owner. Archives live with the durable run and are reclaimed by its
-existing delete operation. `lib/goal_runs/journal_codec.py` splits large logical
+existing delete operation. `packages/tofu-business-domains/` splits large logical
 events into digest-bound 512 KiB fragments, encoded below the native 1 MiB
 document limit. Only the final reference commits the logical event; partial
 completion writes leave the preceding effect unresolved. The Goal publisher
@@ -790,7 +799,7 @@ evidence to settle; shutdown leaves unresolved recovery debt. Shared backoff/liv
 queue, store or timer. Alternatives: longer retry ceilings still fail outages; effect replay duplicates work.
 Cancellation, receipt preparation and replay/context restoration failures revoke sibling admission while
 preserving original errors and already-admitted completions. Durable human suspension remains valid.
-`test_goal_journal_backpressure.py` injects 600 lost ACKs across 100 effects; with `test_journal_failure_fence.py`
+`test_goal_journal_backpressure` injects 600 lost ACKs across 100 effects; with `test_journal_failure_fence`
 it covers exact retries, Stop/shutdown and concurrently settling siblings. Native and SQL event pages
 stop before their 8 MiB byte boundary and continue from the last physical
 sequence, retaining every packet without clipping context. PostgreSQL/SQLite
@@ -806,8 +815,8 @@ packet 699,198 bytes, and peak traced allocation 45,691,734 bytes across all fiv
 starts. Each start plus one receipt used eleven physical events. Traced Python
 allocation is not process RSS; this measures archive overhead, not model
 quality or native-storage throughput.
-Tests: `tests/goals/test_goal_execution_journal.py` and the real child-invocation
-replay case in `tests/goals/test_goal_worker_context.py`.
+Tests: the owning crate's test suite and the real child-invocation
+replay case in the owning crate's test suite.
 
 Goal's derived lane-context publication also detaches the settled worker's
 messages/checklist before a reviewer or next invocation can mutate them.
@@ -822,7 +831,7 @@ new authority; a separate recovery log duplicates the existing journal/store.
 This remains a replace-in-place derived cache, never effect replay authority
 or a condition for committing visible history. There are no new durable rows;
 pending state references one detached working set and retires with that task.
-Fault specifications: `tests/goals/test_worker_context_publication.py`.
+Fault specifications: the owning crate's test suite.
 
 ### Outstanding work accompanies the model prefix
 
@@ -1141,7 +1150,7 @@ and retries; treating missing usage as zero refunds unknown provider work.
 A recovered Goal must retain spent authorization. Problem: replaying a completed
 child projected its cost but left a fresh account at zero, and child-policy
 projection omitted root limits. Decision: registered Flow receipts freeze the
-existing `ExecutionBudget` through `budget_snapshot.py`; `recovery_account.py`
+existing `ExecutionBudget` through `budget_snapshot`; `recovery_account`
 selects one complete settled frontier dominating all model/tool counters. Goal
 recovery restores it once after accepted source/target lineage and ready-journal
 acknowledgement, before dispatch. The accepted source Attempt supplies identical
@@ -1150,13 +1159,13 @@ unsettled spending, missing bounded evidence or changed policy refuse. Identical
 restore retries never rewind new spending; inherited generations retain totals.
 Alternatives rejected: adding cumulative samples double-charges parallel leaves;
 fresh caps refund spent authorization. No wallet settlement or invoice is minted
-by this port. Verify `test_budget_snapshot.py` and `test_goal_recovery_account.py`
+by this port. Verify `test_budget_snapshot` and `test_goal_recovery_account`
 across semantic authorities; snapshot growth/capture measurements live in
 `docs/contracts/TOOL_EFFECT_RECOVERY.md`. The run-tree agent-start budget counts only
 genuine dispatches — a replayed receipt reaches the claim site before the
 journal returns its record, so the engine wires
 `OrchestrationAgentBudget.release` as the journal's replay hook and the
-phantom reservation is refunded (`engine.py` →
+phantom reservation is refunded (`engine` →
 `ExecutionJournal.runner(on_replay=...)`). Reservation stays live-only:
 crash-persistent budget reservation remains rejected, and in-flight
 over-admission at crash is absorbed by the recorded-usage lower bound, not
@@ -1175,7 +1184,7 @@ on; they are restated here so the continuity target names one place:
 - Terminal result delivery requires acknowledgement; failed handoffs retry
   behind the maintenance fence; reconciliation sweeps re-drive lost
   transitions idempotently.
-- One liveness judge (`lib/tasks_pkg/liveness.py`) bounds wedged execution for
+- One liveness judge (`packages/tofu-tasks/`) bounds wedged execution for
   root and child agents alike: the stuck-task reaper applies it, the Swarm
   beacon reports and backstops with it, and explained waits (including a stale
   filesystem mount) and silence before their end never count.
@@ -1210,7 +1219,7 @@ on; they are restated here so the continuity target names one place:
 
 | Phase | Scope | Focused verification |
 |---|---|---|
-| 1 *(landed)* | D1 launch-stamped policy, D2 boot pass, D6 replay refund, continuity events | `tests/orchestration/test_orchestration_continuity.py` (election, owner-bound successor, refusal audit, idempotency, safe deep lineage, complete handoff, kill switch, replay refund); `test_continuity_durable_election`, `test_orchestration_startup_recovery`, `test_server_startup_recovery`, `test_orchestration_continuation`, `test_orchestration_run_service`, `test_storage_application_contract` |
+| 1 *(landed)* | D1 launch-stamped policy, D2 boot pass, D6 replay refund, continuity events | the owning crate's test suite (election, owner-bound successor, refusal audit, idempotency, safe deep lineage, complete handoff, kill switch, replay refund); `test_continuity_durable_election`, `test_orchestration_startup_recovery`, `test_server_startup_recovery`, `test_orchestration_continuation`, `test_orchestration_run_service`, `test_storage_application_contract` |
 | 2 | D3 GoalRun continuation | Goal run survives restart with working set restored from the lane checkpoint; terminal truth preserved on spawn failure/refusal; `test_goal_worker_context`, goal invocation integration |
 | 4 | D5 attempt resolution | Committed-attempt conversion, void-receipt retry, ambiguous operator flow, journal additive compatibility; journal/recovery suites |
 
@@ -1285,13 +1294,13 @@ finite model admission. Alternative rejected: initialize recovery at zero or
 reuse old attempt keys. The caller must prove old-writer quiescence, validate
 receipts and bind the journal observer before restoration. The port grants no
 ownership, settlement or replay and is not yet activated by discovery recovery.
-Verify `tests/agent_core/test_model_account_restore.py` and model budget suites.
+Verify the owning crate's test suite and model budget suites.
 Its sibling `restore_tool_account` continues the last tool-occurrence and
 tool-reservation ordinals of a pristine, observed, uncapped account once, before
 tool admission. It restores no spent slot, so a finite tool cap refuses; the
 restart-paused Worker decision is in
 [PROJECT_COORDINATION.md](PROJECT_COORDINATION.md#restart-paused-worker-continuation).
-Verify `tests/agent_core/test_tool_account_restore.py`.
+Verify the owning crate's test suite.
 
 Per-boot recovery demand — Problem: a completed boot pass stopped at a private
 resource-derived resume count and stranded remaining durable candidates until
@@ -1322,7 +1331,7 @@ The legacy summary field remains zero for this retired policy.
 swarm row retained useful progress, but Continue only admitted restart provenance
 and skipped the old live registry entry.
 
-**Decision:** `lib/swarm/restart_recovery.py` admits the exact authority-written
+**Decision:** `packages/tofu-front-rs/host/src/routes/swarm/` admits the exact authority-written
 accepted Continue predecessor with cause `user_abort` (interrupted/cancelled),
 including a terminated swarm row. Owner, conversation, Turn, source task/attempt,
 current attempt and successor checks remain mandatory. Cold startup never gains
@@ -1352,8 +1361,8 @@ progress, repeats completed effects and resurrects individually cancelled or
 already-settled retained assignments. No frontend or parent verdict change is
 part of this owner change.
 
-Executable specifications: `tests/swarm/test_swarm_restart_continue.py` and
-`tests/swarm/test_swarm_invocation.py::test_parent_stop_checkpoint_continue_does_not_repeat_committed_tool`. <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
+Executable specifications: the owning crate's test suite and
+`tests/::test_parent_stop_checkpoint_continue_does_not_repeat_committed_tool`. <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
 
 ## Interrupted tool rounds resume their own agent
 
@@ -1365,7 +1374,7 @@ after a timeout, where the agent continues and reconciles it. The failure only
 discarded progress, and the coordinator then started fresh workers that knew
 nothing about the interrupted call.
 
-**Decision:** `lib/swarm/restart_recovery.py` treats an open tool round as
+**Decision:** `packages/tofu-front-rs/host/src/routes/swarm/` treats an open tool round as
 resumable evidence. `checkpoint_recovery_error` refuses only transcripts that
 cannot show what was in flight: malformed call/result pairs, or a
 `tools_in_flight` phase without tool calls. `settle_interrupted_tool_round`
@@ -1383,7 +1392,7 @@ An open round in a terminal transcript no longer fences dependents, which
 matches behavior without a restart. Rows already failed with
 `restart_tool_outcome_unknown` keep fencing their unfinished descendants.
 
-`lib/project_mod/foreground_command_records.py` writes one record per
+`packages/tofu-project/` writes one record per
 foreground `run_command` spawn under `data/foreground_commands/`. It holds the
 owner's host, OS boot, PID namespace, PID and start time plus the per-exec
 `BOOT_ID`, the leader PID and start time, and the conversation and tool-call
@@ -1415,20 +1424,19 @@ sweep revisits. Measured on the DolphinFS data root: record plus release cost
   for long commands, but it replaces `run_command`'s pipe-based I/O and
   belongs in a separate change.
 
-**Verification:** `tests/swarm/test_swarm_restart_continue.py`,
-`tests/swarm/test_swarm_restart_dependencies.py`,
-`tests/swarm/test_swarm_invocation.py::test_shutdown_during_tool_resumes_with_notice_and_never_reruns_the_tool`
+**Verification:** the owning crate's test suite,
+`tests/::test_shutdown_during_tool_resumes_with_notice_and_never_reruns_the_tool`
 (the real pipeline from a shutdown mid-tool to the persisted checkpoint and the
 resumed model request; the tool is not executed again) and
-`tests/project_mod/test_foreground_command_records.py` (real Linux process
+the owning crate's test suite (real Linux process
 groups: `execv` incarnation, crashed owner, exited leader with a surviving
 member, live and foreign owners, previous boot, PID reuse, runner record
 lifecycle and failed retirement).
 
 ## A restart keeps a Worker's sub-agents, an owner's Stop and an honest summary
 
-*(running contract; owners `lib/swarm/integration/_rehydrate.py`,
-`lib/conversation_sync/worker_recovery.py`, `lib/conversations/restart_resume.py`)*
+*(running contract; owners `packages/tofu-front-rs/host/src/routes/swarm/`,
+`packages/tofu-conversation-sync/`, `packages/tofu-turn-lifecycle/`)*
 
 **Problem:** each of the 2026-11-17 23:48 and 2026-11-18 02:16 restarts cancelled
 the four swarm sub-agents of the dispatched Worker it interrupted ("Project
@@ -1472,20 +1480,20 @@ reached a dead process (it hides that nothing was cut off and offers Regenerate
 alone).
 
 **Verification:**
-`tests/project_mod/test_project_dispatch_executor_admission.py::test_restart_continued_worker_swarm_child_borrows_the_resumed_workers_live_grant`,
-`tests/conversation/test_worker_exit_recovery.py` (Stop after a host handoff,
+`tests/::test_restart_continued_worker_swarm_child_borrows_the_resumed_workers_live_grant`,
+the owning crate's test suite (Stop after a host handoff,
 Stop reaching a dead execution with a cut call),
-`tests/project_mod/test_coordinator_restart_recovery.py::test_a_lead_turn_failed_with_an_unknown_outcome_and_no_cut_call_is_continued_automatically`,
-`tests/conversation/test_restart_resume.py` (summary dispositions) and the
-real-process restarts in `tests/chaos/test_restart_continuity.py` (a dispatched
+`tests/::test_a_lead_turn_failed_with_an_unknown_outcome_and_no_cut_call_is_continued_automatically`,
+the owning crate's test suite (summary dispositions) and the
+real-process restarts in the owning crate's test suite (a dispatched
 Worker's sub-agent resumes after a restart without repeating its effect, and
 fails with the incident's refusal without the fix; a Turn its execution host
 entered before being killed starts again after boot and completes).
 
 ## A background handle outlives its process only through its durable receipt
 
-*(running contract; owners `lib/tasks_pkg/handlers/poll.py`,
-`lib/tasks_pkg/background_commands.py`, `lib/message_queue.py`)*
+*(running contract; owners `packages/tofu-tasks/`,
+`packages/tofu-tasks/`, packages/tofu-server/src/execution_host)*
 
 **Problem (2026-11-12):** Worker `worker-00faef47` launched `bg_384ba49b4ce8`
 at 06:10:29 in attempt `2bb7cd70`; it finished at 06:13 with exit 0. Storage
@@ -1500,25 +1508,25 @@ command in the foreground; the receipt stayed queued a day later. Three
 mechanisms combined:
 
 1. `poll` consulted only the process-local registry
-   (`background_commands.py:55`; `poll.py` `_route`). A queued delivery settles
-   the command (`_SETTLED_DELIVERY`, `background_commands.py:61`) and removes
+   (`background_commands:55`; `poll` `_route`). A queued delivery settles
+   the command (`_SETTLED_DELIVERY`, `background_commands:61`) and removes
    its record directory (`:376-377`), so after a restart the conversation's
    receipt is the only evidence, and `poll` never read it.
 2. A closed-Worker settlement fences the receipt out of a later attempt.
-   `dispatch_completed_background_batch` (`message_queue.py:887`, call at `:947`)
+   `dispatch_completed_background_batch` (`message_queue:887`, call at `:947`)
    hands receipts to `settle_closed_dispatch_completion`
-   (`background_command_delivery.py:168`). For an execution whose settled Turn
+   (`background_command_delivery:168`). For an execution whose settled Turn
    offers no `continue` option (`_settled_without_continue`, `:156`; cause
    `execution_not_continuable`, `:233`), it attaches the receipt as round-0 late
    evidence (`:281`; the Turn holds one such block for `2bb7cd70` and one for
    `55c82f63`). It then fences the conversation inbox with
    `agent_inbox.consume_peer` (`:298`) and deliberately leaves the durable row
    unacknowledged (`:301`). Yet that Turn could still be continued
-   (`checkpoint_resume`, `restart_resume.py:77`). The continuation's prelude
-   rebuilds inbox twins from the durable receipts (`_turn_prelude.py:88-90`,
-   `pending_background_command_injections` at `message_queue.py:851`), and
+   (`checkpoint_resume`, `restart_resume:77`). The continuation's prelude
+   rebuilds inbox twins from the durable receipts (`_turn_prelude:88-90`,
+   `pending_background_command_injections` at `message_queue:851`), and
    `agent_inbox.enqueue` silently drops any `queueId` in the process-local
-   consumed fence (`agent_inbox/_queue.py:95`; the fence lives until process
+   consumed fence (`agent_inbox/_queue:95`; the fence lives until process
    exit, `:270`). `55c82f63` logged no prelude failure, but its Turn holds no
    injection block for the receipt, so the drop must have happened. The INFO
    lines that would show which process recorded `2bb7cd70`'s evidence have
@@ -1526,7 +1534,7 @@ mechanisms combined:
    inferred, not observed.
 3. Nothing acknowledges the row afterwards. The only acknowledgement is
    provider consumption (`acknowledge_background_command_receipt`,
-   `storage_authority_sql/operations_pkg/_queue.py:425`). A closed execution
+   `storage_authority_sql/operations_pkg/_queue:425`). A closed execution
    never consumes it, and every later drain re-classifies the execution as
    closed. The row therefore stays queued and is listed again for every later
    Turn of the conversation: in a fresh process a follow-up Turn receives a
@@ -1546,7 +1554,7 @@ again. Reading claims no consumption, wait, reattachment or kill authority; a
 leaf worker's scope keeps its foreign-handle refusal.
 
 **Decision (mechanisms 2-3):** (a) `settle_closed_dispatch_completion`
-(`lib/background_command_delivery.py`) treats a settled execution as closed
+(packages/tofu-core-rs/src/engine/tools/command_background_wake.rs) treats a settled execution as closed
 only when its Turn offers no operation in `restart_resume.RESUME_OPERATIONS`.
 A Turn offering only `checkpoint_resume` keeps its receipts pending, and the
 batch issues no Continue; restart or stall recovery, or its owner, resumes it,
@@ -1572,16 +1580,16 @@ answering "Unknown handle" with a hint to search the transcript (the model
 reran the command, the failure observed); scanning every conversation's receipts
 or other owners' records for the handle (it crosses the owner boundary).
 
-**Verification:** `tests/tasks_pkg/test_poll_kill.py::TestPollAfterRestart`.
+**Verification:** `tests/::TestPollAfterRestart`.
 The specs cover: a receipt returned; another conversation's receipt and another
 owner's or conversation's record never shown; an unsettled record reported; no
 evidence typed lost; a malformed id never reaching the record store.
-`tests/project_mod/test_coordinator_workers.py`
+the owning crate's test suite
 (`test_a_checkpoint_resumable_worker_turn_keeps_its_late_receipt_for_its_resume`:
 delivered exactly once when the Turn resumes;
 `test_worker_execution_without_continue_settles_its_background_batch_once` and
 `test_a_receipt_attached_before_retirement_is_retired_with_the_unchanged_turn`:
 a closed Turn's receipt is retired, never listed again, and an older authority
 is never rewritten in a loop),
-`tests/background/test_background_command_injection_lane.py::test_a_turn_prelude_never_drops_a_standing_durable_receipt_that_is_fenced`
-and `tests/background/test_background_receipt_retirement.py` (every authority).
+`tests/::test_a_turn_prelude_never_drops_a_standing_durable_receipt_that_is_fenced`
+and the owning crate's test suite (every authority).

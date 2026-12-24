@@ -13,6 +13,7 @@ import { escapeHtmlText } from '../../html-safety';
 import type { I18nArgs, I18nKey, Translator } from '../../i18n';
 import {
   record, field, nonNegativeInteger as safeNonNegativeInteger,
+  safeCoercedText as safeText, boundedEllipsisText,
   type UnknownRecord, type BoundedText,
 } from './tool-payload-values';
 
@@ -71,27 +72,8 @@ export type ToolApprovalPresentationDependencies = Readonly<{
   translate: Translator;
 }>;
 
-function safeText(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'string') return value;
-  if (
-    typeof value === 'number'
-    || typeof value === 'boolean'
-    || typeof value === 'bigint'
-  ) return String(value);
-  try {
-    return String(value);
-  } catch {
-    return '';
-  }
-}
-
 function boundedText(value: unknown, limit: number): BoundedText {
-  const text = safeText(value);
-  return {
-    value: text.length > limit ? `${text.slice(0, limit)}…` : text,
-    truncated: text.length > limit,
-  };
+  return boundedEllipsisText(value, limit, { coerce: true });
 }
 
 function trustedHtml(value: unknown): string {

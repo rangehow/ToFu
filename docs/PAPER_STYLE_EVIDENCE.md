@@ -1,11 +1,11 @@
 # Paper style evidence
 
 Authority record for the evidence behind the paper-writing pipeline's style
-rules: `evaluations/paper_style_corpus/` (corpus, extraction, annotation,
+rules: evaluations/paper_style_corpus/ (retired to git history) (corpus, extraction, annotation,
 analysis, distillation, validation), the generated
-`lib/longform/documents/style_rules.json` (loaded by
-`lib/longform/documents/rules.py::rules_for`) and the shared measurements in
-`lib/longform/documents/style_metrics.py`. The pipeline itself is owned by
+`packages/tofu-research/src/research/` (loaded by
+`packages/tofu-research/::rules_for`) and the shared measurements in
+`packages/tofu-research/`. The pipeline itself is owned by
 [DOCUMENT_PIPELINE.md](DOCUMENT_PIPELINE.md); this document only justifies the
 `paper.style.*` rules and the per-type skeletons.
 
@@ -56,7 +56,7 @@ better papers or make a revised draft better:
   kept by an ablation on these units, so this p is optimistic.
   The judge saw no task line in this harness (units have no brief).
 - *Pre-registered held-out A/B (2026-11-18).* The registration is
-  `evaluations/paper_style_corpus/PREREG_HELDOUT_AB.md` at commit
+  evaluations/paper_style_corpus/PREREG_HELDOUT_AB.md (retired to git history) at commit
   `579282395f`, made before any revision or judgment. It covers 50 frozen
   units outside the 16 + 26 unit-level A/B selection units: 8 own drafts
   and 42 accepted papers. They are not untouched development data: aggregate
@@ -94,7 +94,7 @@ reviewer prompts only, **not proven** writing requirements, because
 the pre-registered held-out A/B failed its registered criterion. It ships no
 outlines: the
 registry → outline/draft/revise wiring for per-type outlines exists
-(`rules.py::outline_guidance`, tested), but its data is empty because the
+(`rules::outline_guidance`, tested), but its data is empty because the
 ablation did not support it. The draft-level verdict on the two pilots (both
 lose under the style-blind judge, n = 2) is the strongest reason not to add
 more style rules without a new A/B.
@@ -102,7 +102,7 @@ more style rules without a new A/B.
 ## Held-out A/B (pre-registered)
 
 Registered in `PREREG_HELDOUT_AB.md` (commit `579282395f`). The unit list
-and hashes are in `prereg_heldout_ab.json`, and the run is `validate.py
+and hashes are in `prereg_heldout_ab.json`, and the run is `validate
 heldout`. Results are in `validation_heldout_ab.json`.
 
 **Setup**
@@ -230,7 +230,7 @@ by a blind reader.
 
 **Matched corpus, paired contrasts, held-out confirmation, then per-rule A/B.**
 
-1. **Corpus** (`build_corpus.py`, manifest `manifest.csv`): award papers
+1. **Corpus** (`build_corpus`, manifest `manifest.csv`): award papers
    (best / outstanding / honorable mention / test of time) from official award
    pages of NeurIPS, ICML, ICLR, ACL, EMNLP, CVPR, ICCV, ECCV and COLM
    2020–2026 (`awards_sources.json`, source URL per row), plus the 100 most
@@ -240,25 +240,25 @@ by a blind reader.
    from the same venue-year (OpenReview poster/plain accepts, ACL Anthology
    main volumes, CVF/PMLR proceedings) and, where an OpenReview pool exists, a
    rejected control (the HF parquet mirror of OpenReview that
-   `evaluations/paper_review_calibration/` already downloads). Full text only
+   evaluations/ (retired to git history) already downloads). Full text only
    from arXiv or the ACL Anthology; licence per row (arXiv licence from
    DataCite). PDFs, extracted text and annotations stay under the gitignored
    `data/paper-style-corpus/`; only the manifest, statistics, candidates and
    rules are committed. Positives and their controls share a pair id, and the
    70/30 train/test split is by pair.
 2. **Measurements**: deterministic features from the PDF text
-   (`extract.py` + `style_metrics.py`: sentence length, hedges, boosters,
+   (`extract` + `style_metrics`: sentence length, hedges, boosters,
    first person, passives, nominalisations, numbers, section roles and
    shares, captions, page-1 figure) and a blind model annotation
-   (`annotate.py`, `gpt-5.6-terra`; the annotator never sees title, venue,
+   (`annotate`, `gpt-5.6-terra`; the annotator never sees title, venue,
    authors or group) of abstract moves, introduction paragraph roles,
    one-sentence insight, contribution form, claim strength and scoping,
    related-work style, limitations framing, problem framing and paper type.
-3. **Statistics** (`analyze.py`): paired differences within matched pairs,
+3. **Statistics** (`analyze`): paired differences within matched pairs,
    seeded bootstrap 95% CIs, sign-flip permutation p, Benjamini–Hochberg q
    per contrast. A finding is *supported* when the train CI excludes 0,
    q < 0.10 and the held-out difference has the same sign.
-4. **Distillation** (`distill.py`): only supported `top_vs_accepted`
+4. **Distillation** (`distill`): only supported `top_vs_accepted`
    findings that also point the same way among award papers alone (the
    venue-year-matched contrast) become candidates. Metric lints use one
    bound convention: the top-group quartile on the unfavourable side, so a
@@ -266,7 +266,7 @@ by a blind reader.
    binary property that a quarter of top papers lack becomes a checklist
    item, not a lint. Exemplars are short quotes from training-split top
    papers, with the source paper id.
-5. **Per-rule blind A/B** (`validate.py rules`): each candidate visible in an
+5. **Per-rule blind A/B** (`validate rules`): each candidate visible in an
    abstract + introduction is applied alone to 16 held-out ordinary papers
    (baseline = the pipeline's own paper rules); a different-model judge
    compares both revisions in both orders. A candidate ships only if its
@@ -274,7 +274,7 @@ by a blind reader.
    Structural candidates (captions, limitations section, related-work
    placement, teaser figure) cannot be shown in that unit and ship on corpus
    evidence alone, as reviewer checklist items.
-6. **Separation** (`validate.py separation --split test|train --repeats
+6. **Separation** (`validate separation --split test|train --repeats
    N`): a judge with the checklist vs the same judge without it scores
    "exceptional vs ordinary" from an anonymised excerpt. Repeat 0 is the
    temperature-0 judgment, further repeats sample at temperature 1 and the
@@ -282,10 +282,10 @@ by a blind reader.
    (resampling whole venue-years keeps each positive with its matched
    controls), the within-venue-year AUC, and a paired permutation test.
    The training split is reported as in-sample (the rules were derived on it).
-7. **Draft A/B and ablation** (`validate.py drafts [--ablate]`): each unit's
+7. **Draft A/B and ablation** (`validate drafts [--ablate]`): each unit's
    abstract + introduction is revised by the writer model with the
    registry's base paper rules (A) and with base + `paper.style.*` +
-   outlines (B), prompts built from `rules.py` exactly as the writer reads
+   outlines (B), prompts built from `rules` exactly as the writer reads
    them. B vs A is judged by the pipeline's blind-A/B judge
    (`pipeline._judge_pair` + `lib.production.critic.blind_pairwise`: both
    orders, rubric totals decide each order), which reads no registry rule
@@ -302,22 +302,22 @@ no rule encodes them: (a) "never hedge": award/high-citation papers hedge
 slightly *more* than matched controls, which supports the owner's
 2026-11-18 correction (claim less, phrase carefully, no fence sentences;
 `paper.no-fences`, `paper.no-overclaim`, `paper.calibrated-claims` in
-`rules.py`); (b) "always add a bulleted contribution list": top papers use
+`rules`); (b) "always add a bulleted contribution list": top papers use
 contribution lists markedly *less* often and list fewer items; (c) title
 formulas (colon, "Name: description", claims, questions) show no reliable
 difference. Accepted-vs-rejected differences do not survive FDR correction
 on any measured feature: surface style does not separate accepted from
 rejected papers in this corpus.
 
-**Regenerating.** `build_corpus.py --download` → `analyze.py --extract` →
-`annotate.py` → `analyze.py` → `distill.py` → `validate.py rules --write`
-→ `validate.py drafts --ablate --draft NAME=main.tex ...` (writes
+**Regenerating.** `build_corpus --download` → `analyze --extract` →
+`annotate` → `analyze` → `distill` → `validate rules --write`
+→ `validate drafts --ablate --draft NAME=main.tex ...` (writes
 `validation_drafts_selection.json`; remove its `harmful` items from
-`style_rules.json` with `write_style_file`) → `validate.py drafts` (the
-shipped configuration, `validation_drafts.json`) and `validate.py
-separation --split test --repeats 3` → `report.py` (rewrites the block
-below). The pre-registered held-out A/B runs `validate.py heldout-freeze`
-(units and hashes, before registration), then `validate.py heldout`. `tests/longform/test_style_rules_evidence.py` refuses a rule that
+`style_rules.json` with `write_style_file`) → `validate drafts` (the
+shipped configuration, `validation_drafts.json`) and `validate
+separation --split test --repeats 3` → `report` (rewrites the block
+below). The pre-registered held-out A/B runs `validate heldout-freeze`
+(units and hashes, before registration), then `validate heldout`. the owning crate's test suite refuses a rule that
 does not cite a supported finding, a testable rule that lost its A/B, a rule
 or outline set whose ablation showed harm, or a ban on calibrated hedging.
 
@@ -350,7 +350,7 @@ or outline set whose ablation showed harm, or a ban on calibrated hedging.
 - **Remove an item only when its harm is significant.** Considered: with 26
   units no single ablation reaches significance either way, so that rule
   would keep everything, including items the pilots argue against. The
-  point-estimate criterion is the same one that admitted rules (`validate.py
+  point-estimate criterion is the same one that admitted rules (`validate
   rules`), so admission and removal are symmetric.
 - **Ship the per-type outlines on corpus evidence alone.** Rejected: they
   were A/B-testable in the draft unit and their ablation went against them
@@ -381,7 +381,7 @@ or outline set whose ablation showed harm, or a ban on calibrated hedging.
 ## Evidence
 
 <!-- evidence:begin -->
-Generated 2026-11-18 from `evaluations/paper_style_corpus/` (annotation model `gpt-5.6-terra`). Papers analysed per group: {'award': 390, 'highcite': 85, 'control_accepted': 478, 'control_rejected': 214}.
+Generated 2026-11-18 from evaluations/paper_style_corpus/ (retired to git history) (annotation model `gpt-5.6-terra`). Papers analysed per group: {'award': 390, 'highcite': 85, 'control_accepted': 478, 'control_rejected': 214}.
 
 Cells: mean of first group vs second group; paired mean difference Δ with seeded bootstrap 95% CI; standardized paired effect dz; Benjamini–Hochberg q; n training pairs; held-out Δ. **✓** = supported (train CI excludes 0, q < 0.10, same sign on held-out). Columns: award+high-citation vs accepted-ordinary (same venue-year), award only vs accepted-ordinary, accepted-ordinary vs rejected.
 
@@ -560,7 +560,7 @@ Shipped as writer outlines: no (draft ablation: removal preferred).
 
 ### Validation
 
-Separation (`validate.py separation`): AUC of the judge score for award/high-citation papers vs controls, checklist-free vs with checklist. CIs: 2000-draw bootstrap that resamples whole venue-years (keeps the matching); "within venue-year" counts only positive/control pairs from the same venue-year; permutation p swaps the two arms within papers.
+Separation (`validate separation`): AUC of the judge score for award/high-citation papers vs controls, checklist-free vs with checklist. CIs: 2000-draw bootstrap that resamples whole venue-years (keeps the matching); "within venue-year" counts only positive/control pairs from the same venue-year; permutation p swaps the two arms within papers.
 
 | split / judge / checklist | repeats | n pos / ctrl | AUC free | AUC checklist | Δ [95% CI] | perm. p | within venue-year free → checklist, Δ CI |
 |---|---|---|---|---|---|---|---|
@@ -573,7 +573,7 @@ Separation (`validate.py separation`): AUC of the judge score for award/high-cit
 | test/deepseek-v4-pro/checklist-5 (vs all controls) | 1 | 136 / 215 | 0.702 [0.6182, 0.8037] | 0.690 [0.6197, 0.7584] | -0.011 [-0.0889, 0.0598] | 0.7666 | 0.659 → 0.616, [-0.2066, 0.0853] |
 | test/deepseek-v4-pro/checklist-5 (vs accepted controls) | 1 | 136 / 145 | 0.678 [0.601, 0.7712] | 0.646 [0.58, 0.7158] | -0.033 [-0.1001, 0.0341] | 0.4453 | 0.614 → 0.578, [-0.2205, 0.1141] |
 
-Draft A/B and per-rule ablation (all 9 rules + outlines) (`validate.py drafts`; writer `gpt-5.6-terra`, judge `gpt-5.5` via lib.longform.documents.pipeline._judge_pair + lib.production.critic.blind_pairwise (both presentation orders, rubric totals decide each order); 26 units: bf16_mechanism, parallel_paper3 + 24 held-out accepted-ordinary papers not used for rule selection). Each unit: candidate preferred in both orders / split / baseline preferred in both orders. Units whose revision added a number not in the draft, per arm: {'A': 0, 'B': 2, 'B-paper.style.abstract-number': 1, 'B-paper.style.abstract-verbs': 0, 'B-paper.style.contributions-prose': 0, 'B-paper.style.intro-quantified': 1, 'B-paper.style.caption-takeaway': 0, 'B-paper.style.limitations-section': 0, 'B-paper.style.intro-findings-first-person': 0, 'B-paper.style.teaser-figure': 0, 'B-paper.style.related-work-late': 1, 'B-outlines': 0}.
+Draft A/B and per-rule ablation (all 9 rules + outlines) (`validate drafts`; writer `gpt-5.6-terra`, judge `gpt-5.5` via lib.longform.documents.pipeline._judge_pair + lib.production.critic.blind_pairwise (both presentation orders, rubric totals decide each order); 26 units: bf16_mechanism, parallel_paper3 + 24 held-out accepted-ordinary papers not used for rule selection). Each unit: candidate preferred in both orders / split / baseline preferred in both orders. Units whose revision added a number not in the draft, per arm: {'A': 0, 'B': 2, 'B-paper.style.abstract-number': 1, 'B-paper.style.abstract-verbs': 0, 'B-paper.style.contributions-prose': 0, 'B-paper.style.intro-quantified': 1, 'B-paper.style.caption-takeaway': 0, 'B-paper.style.limitations-section': 0, 'B-paper.style.intro-findings-first-person': 0, 'B-paper.style.teaser-figure': 0, 'B-paper.style.related-work-late': 1, 'B-outlines': 0}.
 
 | comparison / judge | candidate | split | baseline | sign-test p | mean score [95% CI] | rubric margin [95% CI] |
 |---|---|---|---|---|---|---|
@@ -604,7 +604,7 @@ Draft A/B and per-rule ablation (all 9 rules + outlines) (`validate.py drafts`; 
 
 Harm criterion: a style rule (or the outlines) is harmful when B without it is preferred in both orders on more units than full B (style-blind judge). Removed: outlines, paper.style.abstract-verbs, paper.style.contributions-prose, paper.style.related-work-late, paper.style.teaser-figure.
 
-Draft A/B of the shipped configuration (`validate.py drafts`; writer `gpt-5.6-terra`, judge `gpt-5.5` via lib.longform.documents.pipeline._judge_pair + lib.production.critic.blind_pairwise (both presentation orders, rubric totals decide each order); 26 units: bf16_mechanism, parallel_paper3 + 24 held-out accepted-ordinary papers not used for rule selection). Each unit: candidate preferred in both orders / split / baseline preferred in both orders. Units whose revision added a number not in the draft, per arm: {'A': 0, 'B': 1}.
+Draft A/B of the shipped configuration (`validate drafts`; writer `gpt-5.6-terra`, judge `gpt-5.5` via lib.longform.documents.pipeline._judge_pair + lib.production.critic.blind_pairwise (both presentation orders, rubric totals decide each order); 26 units: bf16_mechanism, parallel_paper3 + 24 held-out accepted-ordinary papers not used for rule selection). Each unit: candidate preferred in both orders / split / baseline preferred in both orders. Units whose revision added a number not in the draft, per arm: {'A': 0, 'B': 1}.
 
 | comparison / judge | candidate | split | baseline | sign-test p | mean score [95% CI] | rubric margin [95% CI] |
 |---|---|---|---|---|---|---|

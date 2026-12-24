@@ -215,21 +215,25 @@ fun AddEditScreen(
         dismissButton = { TextButton(onClick = { keepForm() }) { Text(stringResource(R.string.prefill_keep_form)) } },
     )
     val scanQr = rememberQrScanner { payload ->
-        val connect = DeepLink.parse(payload)
-        if (connect != null) {
-            offerConnect(connect)
-        } else {
-            Toast.makeText(
+        when (val outcome = DeepLink.inspect(payload)) {
+            is DeepLink.Outcome.Valid -> offerConnect(outcome.connect)
+            DeepLink.Outcome.DesktopPairLink -> Toast.makeText(
+                context, context.getString(R.string.toast_desktop_pair_link), Toast.LENGTH_LONG,
+            ).show()
+            DeepLink.Outcome.Invalid -> Toast.makeText(
                 context, context.getString(R.string.toast_invalid_connection), Toast.LENGTH_LONG,
             ).show()
         }
     }
     fun pasteLink() {
-        val connect = DeepLink.parse(clipboardText(context))
-        if (connect != null) {
-            offerConnect(connect)
-        } else {
-            Toast.makeText(context, context.getString(R.string.toast_invalid_connection), Toast.LENGTH_LONG).show()
+        when (val outcome = DeepLink.inspect(clipboardText(context))) {
+            is DeepLink.Outcome.Valid -> offerConnect(outcome.connect)
+            DeepLink.Outcome.DesktopPairLink -> Toast.makeText(
+                context, context.getString(R.string.toast_desktop_pair_link), Toast.LENGTH_LONG,
+            ).show()
+            DeepLink.Outcome.Invalid -> Toast.makeText(
+                context, context.getString(R.string.toast_invalid_connection), Toast.LENGTH_LONG,
+            ).show()
         }
     }
 
@@ -532,7 +536,7 @@ internal fun TofuField(
 
 /**
  * Paste-time reachability check — the one-price-upfront version of the desktop
- * agent's lesson (lib/desktop_agent/_probe.py): a bad URL must be caught HERE,
+ * node's reachability probe lesson: a bad URL must be caught HERE,
  * not after hours of silent retrying. The probe asks {url}/api/health WITH the
  * session cookie — behind a VS Code port-forwarding proxy the edge 401s every
  * cookie-less request, so an uncookied probe would measure the GATE, not the

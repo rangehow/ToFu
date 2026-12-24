@@ -101,6 +101,355 @@ fn occurrences(counts: &[(Operation, usize)], operation: Operation) -> usize {
         .map_or(0, |(_, count)| *count)
 }
 
+fn shared_inputs(staged: &[(BlockId, Vec<u8>)]) -> Vec<PreparedBlockPayload> {
+    staged
+        .iter()
+        .map(|(id, bytes)| {
+            let input = PreparedBlockSource::new(bytes).unwrap().capture();
+            assert_eq!(input.id(), *id);
+            input
+        })
+        .collect()
+}
+
+#[test]
+fn put_loose_retries_a_renamed_file_after_reopen_without_power_loss() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let payload = b"history manifest waiting for its directory barrier".to_vec();
+    let id = BlockId::for_payload(&payload);
+    store.ensure_shard(id).unwrap();
+    vfs.arm_operation_fault(
+        Operation::SyncDirectory,
+        1,
+        FaultAction::ErrorBefore(io::ErrorKind::Other),
+    )
+    .unwrap();
+    assert_eq!(
+        store.put_loose(&payload).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert!(vfs.operation_fault_fired().unwrap());
+    assert!(store.loose_metadata(id).unwrap().is_some());
+    drop(store);
+
+    vfs.arm_fault(None).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new(DATA), Arc::new(vfs.clone())).unwrap();
+    vfs.arm_fault(None).unwrap();
+    assert_eq!(reopened.put_loose(&payload).unwrap(), id);
+    assert!(!vfs.trace().unwrap().contains(&Operation::Write));
+    drop(reopened);
+    assert_durable_after_power_loss(&vfs, &[(id, payload)]);
+}
+
+#[test]
+fn put_loose_retries_a_shard_whose_root_barrier_failed_before_reopen() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let payload = b"publication in a newly created hash shard".to_vec();
+    let id = BlockId::for_payload(&payload);
+    vfs.arm_operation_fault(
+        Operation::SyncDirectory,
+        1,
+        FaultAction::ErrorBefore(io::ErrorKind::Other),
+    )
+    .unwrap();
+    assert_eq!(
+        store.put_loose(&payload).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert!(vfs.operation_fault_fired().unwrap());
+    assert!(store.loose_metadata(id).unwrap().is_none());
+    drop(store);
+
+    vfs.arm_fault(None).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new(DATA), Arc::new(vfs.clone())).unwrap();
+    assert_eq!(reopened.put_loose(&payload).unwrap(), id);
+    drop(reopened);
+    assert_durable_after_power_loss(&vfs, &[(id, payload)]);
+}
+
+#[test]
+fn a_batch_publishes_all_new_shard_names_with_one_root_barrier() {
+    for concurrent in [false, true] {
+        let vfs = DeterministicVfs::new(None);
+        if concurrent {
+            vfs.allow_concurrent_file_publication().unwrap();
+        }
+        let store = simulated_store(&vfs);
+        let staged = staged_batch(&store, 12);
+        let shards = staged.iter().map(|(id, _)| id.0[0]).collect::<HashSet<_>>();
+        vfs.arm_fault(None).unwrap();
+        store.put_loose_batch(&shared_inputs(&staged)).unwrap();
+        let trace = vfs.trace().unwrap();
+        let first_rename = trace
+            .iter()
+            .position(|op| *op == Operation::Rename)
+            .unwrap();
+        let syncs = |ops: &[Operation]| {
+            ops.iter()
+                .filter(|op| **op == Operation::SyncDirectory)
+                .count()
+        };
+        assert_eq!(syncs(&trace[..first_rename]), 2);
+        assert_eq!(syncs(&trace), 2 * (shards.len() + 1));
+        assert_retired(&store, &staged);
+        drop(store);
+        assert_durable_after_power_loss(&vfs, &staged);
+    }
+}
+
+#[test]
+fn failed_group_root_sync_keeps_all_pending_and_no_final_names_until_a_retry_after_reopen() {
+    let (vfs, store) = concurrent_store();
+    let staged = staged_batch(&store, 12);
+    vfs.arm_operation_fault(
+        Operation::SyncDirectory,
+        1,
+        FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .put_loose_batch(&shared_inputs(&staged))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert!(vfs.operation_fault_fired().unwrap());
+    assert!(!vfs.trace().unwrap().contains(&Operation::Rename));
+    assert_staged(&store, &staged);
+    drop(store);
+
+    vfs.arm_fault(None).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new(DATA), Arc::new(vfs.clone())).unwrap();
+    reopened.put_loose_batch(&shared_inputs(&staged)).unwrap();
+    drop(reopened);
+    assert_durable_after_power_loss(&vfs, &staged);
+}
+
+#[test]
+fn newly_synced_files_already_satisfy_their_recovery_marks() {
+    let (vfs, store) = concurrent_store();
+    let staged = staged_batch(&store, 8);
+    for (id, _) in &staged {
+        store.stage_pending_sync(*id).unwrap();
+    }
+    vfs.arm_fault(None).unwrap();
+    store.flush_pending_subset(&ids(&staged)).unwrap();
+    let syncs = vfs
+        .trace()
+        .unwrap()
+        .into_iter()
+        .filter(|op| *op == Operation::SyncAll)
+        .count();
+    assert_eq!(syncs, 2 * staged.len());
+    assert!(store.pending.lock().unwrap().sync_only.is_empty());
+    assert_retired(&store, &staged);
+    drop(store);
+    assert_durable_after_power_loss(&vfs, &staged);
+}
+
+#[test]
+fn reopening_defers_the_inherited_root_barrier_until_writers_share_it() {
+    let (vfs, store) = concurrent_store();
+    let staged = staged_batch(&store, 8);
+    let shards = staged.iter().map(|(id, _)| id.0[0]).collect::<HashSet<_>>();
+    for (id, _) in &staged {
+        store.ensure_shard(*id).unwrap();
+    }
+    drop(store);
+    vfs.arm_fault(None).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new(DATA), Arc::new(vfs.clone())).unwrap();
+    let directory_syncs = || {
+        vfs.trace()
+            .unwrap()
+            .into_iter()
+            .filter(|op| *op == Operation::SyncDirectory)
+            .count()
+    };
+    assert_eq!(directory_syncs(), 0);
+    reopened.put_loose_batch(&shared_inputs(&staged)).unwrap();
+    assert_eq!(directory_syncs(), 2 * (shards.len() + 1));
+    vfs.arm_fault(None).unwrap();
+    for (id, _) in &staged {
+        reopened.ensure_shard(*id).unwrap();
+    }
+    assert_eq!(directory_syncs(), 0);
+    drop(reopened);
+    assert_durable_after_power_loss(&vfs, &staged);
+}
+
+#[test]
+fn put_loose_retries_existing_file_sync_marks_before_retiring_pending_bytes() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let payload = b"legacy loose file requiring a file sync".to_vec();
+    let id = store.put_loose(&payload).unwrap();
+    store.put_deferred_fresh(&payload).unwrap();
+    store.stage_pending_sync(id).unwrap();
+    let staged = [(id, payload)];
+    for operation in [Operation::SyncAll, Operation::SyncDirectory] {
+        vfs.arm_operation_fault(operation, 1, FaultAction::ErrorBefore(io::ErrorKind::Other))
+            .unwrap();
+        assert_eq!(
+            store.put_loose(&staged[0].1).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert!(vfs.operation_fault_fired().unwrap());
+        assert_staged(&store, &staged);
+        assert!(store.pending.lock().unwrap().sync_only.contains(&id));
+    }
+    vfs.arm_fault(None).unwrap();
+    assert_eq!(store.put_loose(&staged[0].1).unwrap(), id);
+    assert_retired(&store, &staged);
+    assert!(!store.pending.lock().unwrap().sync_only.contains(&id));
+    drop(store);
+    assert_durable_after_power_loss(&vfs, &staged);
+}
+
+#[test]
+fn put_loose_batch_keeps_every_pending_copy_on_partial_failure_and_resyncs_on_retry() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let staged = staged_batch(&store, 4);
+    let inputs = shared_inputs(&staged);
+    let window = store.open_publication_window([]);
+    vfs.arm_operation_fault(Operation::Write, 2, FaultAction::ShortWrite(1))
+        .unwrap();
+    assert_eq!(
+        store.put_loose_batch(&inputs).unwrap_err().kind(),
+        io::ErrorKind::WriteZero
+    );
+    assert!(vfs.operation_fault_fired().unwrap());
+    assert_staged(&store, &staged);
+    assert_eq!(
+        store.publication_window_block_ids(),
+        ids(&staged).into_iter().collect::<Vec<_>>()
+    );
+    vfs.arm_fault(None).unwrap();
+    store.put_loose_batch(&inputs).unwrap();
+    assert_retired(&store, &staged);
+    store.close_publication_window(window);
+    drop(store);
+    assert_durable_after_power_loss(&vfs, &staged);
+}
+
+#[test]
+fn put_loose_batch_checks_input_identity_and_existing_loose_bytes_even_when_packed() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let payload = Arc::new(b"physical history source".to_vec());
+    let id = BlockId::for_payload(&payload);
+    let inputs = [PreparedBlockSource::capture_shared(Arc::clone(&payload)).unwrap()];
+    let mut copy = inputs[0].shared();
+    Arc::make_mut(&mut copy).clear();
+    assert_eq!(inputs[0].shared(), payload);
+    let segment = store
+        .payload_segment_store()
+        .unwrap()
+        .create(Uuid::new_v4(), vec![id], |_| Ok((*payload).clone()))
+        .unwrap();
+    let reference = PayloadSegmentReference::new(
+        segment.metadata(),
+        segment.first_block_id(),
+        segment.last_block_id(),
+    )
+    .unwrap();
+    store
+        .install_recovery_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
+        .unwrap();
+    assert_eq!(store.get(id).unwrap(), *payload);
+    // Only the private test module can forge a collision.
+    let invalid = [
+        inputs[0].clone(),
+        PreparedBlockPayload {
+            id,
+            bytes: Arc::new(b"other".to_vec()),
+        },
+    ];
+    assert_eq!(
+        store.put_loose_batch(&invalid).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(store.loose_metadata(id).unwrap().is_none());
+    store.put_loose_batch(&inputs).unwrap();
+    let (path, _) = store.loose_metadata(id).unwrap().unwrap();
+    let mut file = vfs
+        .open(
+            &path,
+            OpenRequest {
+                write: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    file.write_all_at(0, b"X").unwrap();
+    assert_eq!(
+        store.put_loose_batch(&inputs).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn put_loose_batch_shares_the_directory_barrier_and_retries_a_failed_rename_publication() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let staged = (0u64..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .map(|payload| (BlockId::for_payload(&payload), payload))
+        .filter(|(id, _)| id.0[0] == 0)
+        .take(3)
+        .collect::<Vec<_>>();
+    for (_, bytes) in &staged {
+        store.put_deferred_fresh(bytes).unwrap();
+    }
+    store.rotate_pending_for_rotation().unwrap();
+    let (unrelated, _) = store.put_deferred_fresh(b"next generation").unwrap();
+    let mut inputs = shared_inputs(&staged);
+    inputs.push(inputs[0].clone());
+    store.ensure_shard(inputs[0].id()).unwrap();
+    vfs.arm_operation_fault(
+        Operation::SyncDirectory,
+        1,
+        FaultAction::ErrorBefore(io::ErrorKind::Other),
+    )
+    .unwrap();
+    assert!(store.put_loose_batch(&inputs).is_err());
+    assert!(vfs.operation_fault_fired().unwrap());
+    assert_staged(&store, &staged);
+    let count = |operation| {
+        vfs.trace()
+            .unwrap()
+            .into_iter()
+            .filter(|op| *op == operation)
+            .count()
+    };
+    assert_eq!(count(Operation::Write), staged.len());
+    vfs.arm_fault(None).unwrap();
+    store.begin_relink_observation();
+    store.stage_pending_sync(inputs[0].id()).unwrap();
+    store.stage_pending_sync(unrelated).unwrap();
+    store.put_loose_batch(&inputs).unwrap();
+    assert_eq!(count(Operation::Write), 0);
+    assert_eq!(count(Operation::SyncDirectory), 2);
+    assert_eq!(count(Operation::SyncAll), 2);
+    assert!(store.any_relinked([inputs[0].id()]).unwrap());
+    store.end_relink_observation();
+    assert_retired(&store, &staged);
+    assert!(store.pending_payload(unrelated).unwrap().is_some());
+    assert_eq!(
+        store.pending.lock().unwrap().sync_only,
+        BTreeSet::from([unrelated])
+    );
+    assert_eq!(
+        store.pending_staged_bytes().unwrap(),
+        b"next generation".len() as u64
+    );
+    drop(store);
+    assert_durable_after_power_loss(&vfs, &staged);
+}
+
 #[test]
 fn a_concurrent_multi_shard_batch_is_durable_and_retires_its_staged_copies() {
     let (vfs, store) = concurrent_store();
@@ -229,6 +578,8 @@ struct RendezvousVfs {
     creates: Mutex<Vec<(ThreadId, usize)>>,
     arrived: Mutex<usize>,
     second_creator: Condvar,
+    root_synced: AtomicBool,
+    fail_after_rename: AtomicBool,
 }
 
 impl Vfs for RendezvousVfs {
@@ -263,7 +614,19 @@ impl Vfs for RendezvousVfs {
         self.inner.create_dir(path)
     }
     fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        self.inner.rename(source, destination)
+        if destination.starts_with("/data/blocks") {
+            assert!(self.root_synced.load(Ordering::Acquire));
+        }
+        self.inner.rename(source, destination)?;
+        if destination.starts_with("/data/blocks")
+            && self.fail_after_rename.swap(false, Ordering::AcqRel)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "rename outcome unknown",
+            ));
+        }
+        Ok(())
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.inner.remove_file(path)
@@ -292,12 +655,40 @@ impl Vfs for RendezvousVfs {
             .match_directory_prefix_bounded(path, prefix, maximum, matches)
     }
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        if path == Path::new("/data/blocks") {
+            // The root barrier must overlap independent temporary creates.
+            // Final names still have to wait for its successful return.
+            let (arrived, waited) = self
+                .second_creator
+                .wait_timeout_while(
+                    self.arrived.lock().unwrap(),
+                    Duration::from_secs(30),
+                    |arrived| *arrived == 0,
+                )
+                .unwrap();
+            drop(arrived);
+            assert!(!waited.timed_out(), "root sync serialized before all files");
+            self.inner.sync_directory(path)?;
+            assert!(!self.root_synced.swap(true, Ordering::AcqRel));
+            return Ok(());
+        }
         self.inner.sync_directory(path)
     }
 }
 
 #[test]
 fn shard_workers_run_concurrently_under_the_callers_stage_component() {
+    assert_parallel_shard_publication(|store, staged| store.flush_pending_subset(&ids(staged)));
+}
+
+#[test]
+fn put_loose_batch_runs_shards_concurrently_under_the_callers_stage_component() {
+    assert_parallel_shard_publication(|store, staged| {
+        store.put_loose_batch(&shared_inputs(staged))
+    });
+}
+
+fn rendezvous_store() -> (Arc<RendezvousVfs>, BlockStore) {
     let inner = DeterministicVfs::new(None);
     inner.create_dir(Path::new(DATA)).unwrap();
     inner.sync_directory(Path::new("/")).unwrap();
@@ -306,11 +697,40 @@ fn shard_workers_run_concurrently_under_the_callers_stage_component() {
         creates: Mutex::new(Vec::new()),
         arrived: Mutex::new(0),
         second_creator: Condvar::new(),
+        root_synced: AtomicBool::new(false),
+        fail_after_rename: AtomicBool::new(false),
     });
     let store = BlockStore::initialize_with_vfs(Path::new(DATA), vfs.clone()).unwrap();
+    (vfs, store)
+}
+
+#[test]
+fn ambiguous_batch_rename_is_verified_and_published_on_retry_without_rewriting() {
+    let (vfs, store) = rendezvous_store();
+    let staged = staged_batch(&store, 2);
+    let inputs = shared_inputs(&staged);
+    vfs.fail_after_rename.store(true, Ordering::Release);
+    assert_eq!(
+        store.put_loose_batch(&inputs).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_staged(&store, &staged);
+    drop(store);
+    let reopened = BlockStore::open_with_vfs(Path::new(DATA), Arc::new(vfs.inner.clone())).unwrap();
+    vfs.inner.arm_fault(None).unwrap();
+    reopened.put_loose_batch(&inputs).unwrap();
+    assert!(!vfs.inner.trace().unwrap().contains(&Operation::Write));
+    drop(reopened);
+    assert_durable_after_power_loss(&vfs.inner, &staged);
+}
+
+fn assert_parallel_shard_publication(
+    publish: impl FnOnce(&BlockStore, &[(BlockId, Vec<u8>)]) -> io::Result<()>,
+) {
+    let (vfs, store) = rendezvous_store();
     let staged = staged_batch(&store, 32);
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_MAINTENANCE);
-    let flushed = store.flush_pending_subset(&ids(&staged));
+    let flushed = publish(&store, &staged);
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_FOREGROUND);
     flushed.unwrap();
     let creates = vfs.creates.lock().unwrap();

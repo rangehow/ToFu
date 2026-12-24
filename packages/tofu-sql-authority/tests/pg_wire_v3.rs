@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use tofu_sql_authority::control::WorkerLeaseClock;
-use tofu_sql_authority::maintenance_sqlite_cutover;
 use tofu_sql_authority::pg_backend::{
     migrate_external_postgres, pg_quiescence, translate_sql_for_postgres, PgBackend, PgBackendConfig,
 };
@@ -224,6 +223,7 @@ impl MockPgServer {
                 match listener.accept() {
                     Ok((tcp, _)) => {
                         let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_nodelay(true);
                         let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
                         s_conns.fetch_add(1, Ordering::SeqCst);
@@ -803,7 +803,7 @@ fn pg_wire_tls_upgrade_and_sslmode_verification() {
 fn pg_wire_parameterized_types_sqlstate_mapping_and_tx_recovery() {
     let handler: QueryHandler = Arc::new(|sql, params, tx| {
         let upper = sql.trim().to_ascii_uppercase();
-        if upper == "BEGIN" {
+        if upper == "BEGIN" || upper.starts_with("BEGIN ") || upper.starts_with("BEGIN;") {
             *tx = b'T';
             return MockReply::ok_tag("BEGIN");
         }
@@ -903,7 +903,7 @@ fn pg_wire_parameterized_types_sqlstate_mapping_and_tx_recovery() {
     assert_eq!(conn.tx_status, TxStatus::Idle);
     assert_eq!(conn.execute("UPDATE t SET x = $1", &[SqlValue::Integer(2)]).unwrap(), 3);
 
-    // Verify full SQLSTATE -> StorageError taxonomy parity with adapters/postgres.py.
+    // Verify full SQLSTATE -> StorageError taxonomy parity with adapters/postgres.
     for (state, code, retryable) in [
         ("40001", "database_busy", true),
         ("40P01", "database_busy", true),
@@ -1001,6 +1001,29 @@ fn sql_dialect_translator_and_schema_postgres_rendering() {
         translate_sql_for_postgres("SELECT datetime('now'), strftime('%s', 'now')"),
         "SELECT CURRENT_TIMESTAMP, EXTRACT(EPOCH FROM NOW())::BIGINT"
     );
+    assert_eq!(
+        translate_sql_for_postgres("SELECT CAST(raw AS BLOB), json_extract(arr, '$[2]'), json_valid(doc), json_type(doc) FROM t WHERE path GLOB ?"),
+        "SELECT convert_to(CAST(raw AS TEXT), 'UTF8'), ((arr)::jsonb -> 2), ((doc) IS NOT NULL), jsonb_typeof((doc)::jsonb) FROM t WHERE path ~ ('^' || replace(replace(regexp_replace($1, '([.^$+(){}|\\[\\]\\\\])', '\\\\\\1', 'g'), '*', '.*'), '?', '.') || '$')"
+    );
+    assert_eq!(
+        translate_sql_for_postgres("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"),
+        "SELECT name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1"
+    );
+    assert_eq!(
+        translate_sql_for_postgres("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?"),
+        "SELECT name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1"
+    );
+    // Clean Postgres SQL with no rewrites and no `?` borrows without allocating.
+    assert!(matches!(
+        translate_sql_for_postgres("SELECT id, name FROM storage_conversations WHERE id = $1"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    // String literals, double-quoted identifiers, dollar-quoted strings, and comments
+    // containing `?` or SQLite keywords must NEVER be rewritten.
+    let protected = "SELECT 'COLLATE BINARY ? datetime(''now'') CAST(x AS BLOB)' AS \"json_extract(a,'$.b')?\", $tag$GLOB ? INSERT OR IGNORE INTO$tag$ /* ? sqlite_master */ -- ? datetime('now')\nFROM t";
+    let translated = translate_sql_for_postgres(protected);
+    assert!(matches!(translated, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(translated, protected);
 
     // Schema rendering converts JSONDOC -> JSONB, BLOB -> BYTEA, and strips WITHOUT ROWID.
     let ddl = "CREATE TABLE t(k TEXT PRIMARY KEY, doc JSONDOC NOT NULL, raw BLOB) WITHOUT ROWID";
@@ -1085,6 +1108,14 @@ fn worker_lease_clock_shared_and_injected_match_postgres_contract() {
 /// pg_tables/pg_indexes, and pg_quiescence so we can test PgBackend, migrate_external_postgres,
 /// and the full `tofu-sql-authority serve --backend postgres` wire RPC binary end-to-end!
 fn start_stateful_mock_pg(fsync: &'static str, initial_schema_version: Option<i64>) -> MockPgServer {
+    start_stateful_mock_pg_with_health(fsync, initial_schema_version, Arc::new(AtomicBool::new(true)))
+}
+
+fn start_stateful_mock_pg_with_health(
+    fsync: &'static str,
+    initial_schema_version: Option<i64>,
+    healthy: Arc<AtomicBool>,
+) -> MockPgServer {
     type ReceiptRow = (String, Vec<u8>, Vec<u8>, i64);
 
     #[derive(Default)]
@@ -1102,7 +1133,13 @@ fn start_stateful_mock_pg(fsync: &'static str, initial_schema_version: Option<i6
     let handler: QueryHandler = Arc::new(move |sql, params, tx| {
         let trimmed = sql.trim();
         let upper = trimmed.to_ascii_uppercase();
-        if upper == "BEGIN" {
+        if upper == "SELECT 1 AS READY" {
+            if !healthy.load(Ordering::SeqCst) {
+                return MockReply::err("57P01", "PostgreSQL is stopping");
+            }
+            return MockReply::single_row(vec![("ready", OID_INT8, 0)], vec![Some(b"1".to_vec())]);
+        }
+        if upper == "BEGIN" || upper.starts_with("BEGIN ") || upper.starts_with("BEGIN;") {
             *tx = b'T';
             return MockReply::ok_tag("BEGIN");
         }
@@ -1476,6 +1513,8 @@ fn binary_serves_postgres_ready_envelope_and_wire_rpc() {
             dsn_file.to_str().unwrap(),
         ])
         .env("TOFU_STORAGE_TOKEN", &token)
+        .env("TOFU_STORAGE_PARENT_PID", std::process::id().to_string())
+        .env_remove("TOFU_STORAGE_CONNECTION_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1496,68 +1535,651 @@ fn binary_serves_postgres_ready_envelope_and_wire_rpc() {
     assert_eq!(health["result"]["backend"], "postgres");
     assert_eq!(health["result"]["authority_implementation"], "rust");
 
-    // Terminate cleanly.
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child.stdin.take().unwrap());
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
-fn sqlite_cutover_validate_activate_marker_and_pg_history() {
+fn binary_publishes_private_postgres_handoff_without_a_supervisor() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let healthy = Arc::new(AtomicBool::new(true));
+    let mock_pg = start_stateful_mock_pg_with_health("on", Some(schema::contract().version), Arc::clone(&healthy));
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let candidate = data.join("tofu.db.pg-migration-test");
-    {
-        let conn = rusqlite::Connection::open(&candidate).unwrap();
-        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)", []).unwrap();
-        conn.execute("INSERT INTO items VALUES (1, 'kept')", []).unwrap();
+    let dsn_file = dir.path().join("pg-dsn");
+    std::fs::write(&dsn_file, format!("postgres://u@127.0.0.1:{}/db?sslmode=disable", mock_pg.port)).unwrap();
+    let handoff = dir.path().join("connection.json");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-sql-authority"))
+        .args(["serve", "--backend", "postgres", "--root"])
+        .arg(dir.path())
+        .env("TOFU_POSTGRES_DSN_FILE", dsn_file)
+        .env("TOFU_DEPLOYMENT_MODE", "distributed")
+        .env("TOFU_DISTRIBUTED_PREVIEW_MODE", "read-only")
+        .env("TOFU_STORAGE_CONNECTION_FILE", &handoff)
+        .env("TOFUDB_OWNER_ID", "7")
+        .env_remove("TOFU_STORAGE_PARENT_PID")
+        .env_remove("TOFU_STORAGE_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn independent SQL authority");
+    let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let ready: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(ready["type"], "storage.ready", "{ready}");
+        assert_eq!(ready["backend"], "postgres");
+        let metadata = std::fs::symlink_metadata(&handoff).unwrap();
+        assert!(metadata.is_file());
+        #[cfg(unix)]
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let document: Value = serde_json::from_slice(&std::fs::read(&handoff).unwrap()).unwrap();
+        assert_eq!(document["format"], "tofu.storage-connection/v1");
+        assert_eq!(document["host"], "127.0.0.1");
+        assert_eq!(document["protocol"], "storage.v1");
+        assert_eq!(document["backend"], "postgres");
+        assert_eq!(document["ownerId"], 7);
+        assert_eq!(document["port"], ready["port"]);
+        let port = document["port"].as_u64().unwrap() as u16;
+        let token = document["token"].as_str().unwrap();
+        assert!(token.len() >= 32);
+        assert!(!line.contains(token));
+        let health =
+            rpc_call(port, token, json!({"request_id": "health", "kind": "health", "operation": "system.health"}));
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["result"]["backend"], "postgres");
+        assert_eq!(health["result"]["ready"], true);
+        assert!(mock_pg.executed.lock().unwrap().iter().any(|sql| sql == "SELECT 1 AS ready"));
+        let write = rpc_call(
+            port,
+            token,
+            json!({
+                "request_id": "blocked", "kind": "command", "operation": "record.put",
+                "command_id": "preview-write", "payload": {"namespace": "test", "key": "k", "value": "off"},
+            }),
+        );
+        assert_eq!(write["ok"], false);
+        assert_eq!(write["error"]["code"], "database_unavailable");
+        assert_eq!(write["error"]["message"], "Distributed preview storage is read-only");
+        healthy.store(false, Ordering::SeqCst);
+        let health =
+            rpc_call(port, token, json!({"request_id": "offline", "kind": "health", "operation": "system.health"}));
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["result"]["ready"], false);
+        assert!(handoff.is_file());
+    }));
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let meta = std::fs::metadata(&candidate).unwrap();
-    use std::os::unix::fs::MetadataExt;
-    let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
-    let sig = json!({
-        "rows": 1,
-        "xor_sha256": "a".repeat(64),
-        "sum_sha256": "a".repeat(64),
-        "canonical_bytes": 4,
+    #[cfg(not(unix))]
+    let _ = child.kill();
+    let status = child.wait().unwrap();
+    if let Err(error) = checks {
+        std::panic::resume_unwind(error);
+    }
+    #[cfg(unix)]
+    {
+        assert!(status.success());
+        assert!(!handoff.exists(), "the stopped authority's handoff must be withdrawn");
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+}
+
+// ── PostgreSQL v3 LISTEN / NOTIFY (`b'A'` NotificationResponse) tests ───────
+
+fn send_notification(stream: &mut impl Write, pid: i32, channel: &str, payload: &str) -> std::io::Result<()> {
+    let mut body = Vec::with_capacity(4 + channel.len() + 1 + payload.len() + 1);
+    body.extend_from_slice(&pid.to_be_bytes());
+    body.extend_from_slice(channel.as_bytes());
+    body.push(0);
+    body.extend_from_slice(payload.as_bytes());
+    body.push(0);
+    send_pg(stream, b'A', &body)
+}
+
+#[test]
+fn pg_wire_decodes_async_and_mid_query_interleaved_notifications() {
+    use tofu_sql_authority::pg_wire::PgNotification;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (push_tx, push_rx) = std::sync::mpsc::channel::<(i32, String, String)>();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).unwrap();
+        // Startup packet (sslmode=disable)
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).unwrap();
+
+        send_pg(&mut stream, b'R', &0i32.to_be_bytes()).unwrap();
+        send_ready(&mut stream, b'I').unwrap();
+
+        // 1. Simple query with two interleaved `b'A'` frames before CommandComplete + ReadyForQuery.
+        let (tag, _qbody) = read_frontend_msg(&mut stream).unwrap().unwrap();
+        assert_eq!(tag, b'Q');
+        send_row_desc(&mut stream, &[("v", OID_INT8, 0)]).unwrap();
+        send_notification(&mut stream, 7001, "chan_a", "mid-simple-1").unwrap();
+        send_data_row(&mut stream, &[Some(b"42")]).unwrap();
+        send_notification(&mut stream, 7002, "chan_b", "mid-simple-2").unwrap();
+        send_command_complete(&mut stream, "SELECT 1").unwrap();
+        send_ready(&mut stream, b'I').unwrap();
+
+        // 2. Extended query (Parse/Bind/Describe/Execute/Sync) with interleaved `b'A'` frame.
+        loop {
+            let (t, _) = read_frontend_msg(&mut stream).unwrap().unwrap();
+            match t {
+                b'P' => send_pg(&mut stream, b'1', &[]).unwrap(),
+                b'B' => send_pg(&mut stream, b'2', &[]).unwrap(),
+                b'D' => {}
+                b'E' => {
+                    send_notification(&mut stream, 7003, "chan_ext", "mid-extended").unwrap();
+                    send_row_desc(&mut stream, &[("msg", OID_TEXT, 0)]).unwrap();
+                    send_data_row(&mut stream, &[Some(b"ok")]).unwrap();
+                    send_command_complete(&mut stream, "SELECT 1").unwrap();
+                }
+                b'S' => {
+                    send_ready(&mut stream, b'I').unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Push async `b'A'` frames on demand while client is idle in `wait_notification`.
+        while let Ok((pid, chan, payload)) = push_rx.recv() {
+            send_notification(&mut stream, pid, &chan, &payload).unwrap();
+        }
     });
-    let report = data.join("migration.report.json");
-    std::fs::write(
-        &report,
-        serde_json::to_string(&json!({
-            "version": 1,
-            "status": "verified",
-            "cutover_ready": true,
-            "selected_tables": "all",
-            "target": std::fs::canonicalize(&candidate).unwrap().to_string_lossy(),
-            "target_size_bytes": meta.len(),
-            "target_mtime_ns": mtime_ns as i64,
-            "source_snapshot": "1:1:",
-            "integrity_check": "ok",
-            "foreign_key_check": "ok",
-            "cross_reopen_check": "ok",
-            "tables": {"items": {"status": "verified", "source": sig, "target": sig}},
-        }))
-        .unwrap(),
-    )
-    .unwrap();
 
-    let canonical = data.join("tofu.db");
-    std::fs::write(&canonical, b"old stale fallback").unwrap();
+    let mut conn = PgConnection::connect_dsn(&format!("postgres://u@127.0.0.1:{port}/db?sslmode=disable")).unwrap();
 
-    let ev = maintenance_sqlite_cutover::validate_candidate(&candidate, &report, data).unwrap();
-    assert_eq!(ev["ok"], true);
-    assert_eq!(ev["rows"], 1);
+    // 1. Simple query preserves interleaved `b'A'` notifications without corrupting query output.
+    let simple = conn.simple_query("SELECT 42 AS v").unwrap();
+    assert_eq!(simple[0].rows[0].int("v").unwrap(), 42);
+    assert_eq!(
+        conn.drain_notifications(),
+        vec![
+            PgNotification { pid: 7001, channel: "chan_a".into(), payload: "mid-simple-1".into() },
+            PgNotification { pid: 7002, channel: "chan_b".into(), payload: "mid-simple-2".into() },
+        ]
+    );
 
-    let marker =
-        maintenance_sqlite_cutover::activate_candidate(&candidate, &report, &canonical, data, true, true).unwrap();
-    assert_eq!(marker["status"], "active");
-    assert!(!candidate.exists());
-    let verified = maintenance_sqlite_cutover::validate_authority_marker(&canonical, data).unwrap();
-    assert_eq!(verified["status"], "active");
+    // 2. Extended query preserves interleaved `b'A'` notification and surfaces via wait_notification immediately.
+    let ext = conn.extended_query("SELECT $1 AS msg", &[SqlValue::Text("ok".into())]).unwrap();
+    assert_eq!(ext.rows[0].text("msg"), "ok");
+    let buffered = conn.wait_notification(Duration::ZERO).unwrap().expect("buffered mid-query notification");
+    assert_eq!(buffered, PgNotification { pid: 7003, channel: "chan_ext".into(), payload: "mid-extended".into() });
 
-    let pgdata = data.join("pgdata");
-    std::fs::create_dir(&pgdata).unwrap();
-    assert!(!maintenance_sqlite_cutover::pg_history_exists(&pgdata, data));
-    std::fs::write(pgdata.join("PG_VERSION"), b"18").unwrap();
-    assert!(maintenance_sqlite_cutover::pg_history_exists(&pgdata, data));
+    // 3. Idle timeout returns Ok(None) cleanly without corrupting framing.
+    assert_eq!(conn.wait_notification(Duration::from_millis(20)).unwrap(), None);
+
+    // 4. Async push wakes blocked `wait_notification` instantaneously.
+    let sent_at = Arc::new(Mutex::new(Instant::now()));
+    let sent_at_tx = Arc::clone(&sent_at);
+    let pusher = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        *sent_at_tx.lock().unwrap() = Instant::now();
+        push_tx.send((8080, "tofu_authority_wake_v1".into(), r#"{"o":"peer","q":true}"#.into())).unwrap();
+    });
+    let async_notif = conn.wait_notification(Duration::from_secs(2)).unwrap().expect("async notification");
+    let wakeup_latency = sent_at.lock().unwrap().elapsed();
+    assert_eq!(
+        async_notif,
+        PgNotification {
+            pid: 8080,
+            channel: "tofu_authority_wake_v1".into(),
+            payload: r#"{"o":"peer","q":true}"#.into()
+        }
+    );
+    assert!(wakeup_latency < Duration::from_millis(250), "expected instantaneous wakeup, took {wakeup_latency:?}");
+    pusher.join().unwrap();
+    drop(conn);
+    server.join().unwrap();
+}
+
+/// Mock PostgreSQL v3 pub/sub hub supporting real `LISTEN <chan>` and
+/// transactional `SELECT pg_notify($1, $2)` broadcasting real `b'A'` frames
+/// across all listening connections (plus optional listener drop injection).
+struct MockPgPubSubHub {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    listeners: Arc<Mutex<Vec<(String, TcpStream)>>>,
+    notify_calls: Arc<Mutex<Vec<(String, String)>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockPgPubSubHub {
+    fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let listeners: Arc<Mutex<Vec<(String, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
+        let notify_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let schema_version = schema::contract().version;
+
+        let s_stop = Arc::clone(&stop);
+        let s_listeners = Arc::clone(&listeners);
+        let s_notifies = Arc::clone(&notify_calls);
+        let handle = thread::spawn(move || {
+            let mut next_pid = 9000i32;
+            while !s_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        next_pid += 1;
+                        let pid = next_pid;
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+                        let listeners = Arc::clone(&s_listeners);
+                        let notifies = Arc::clone(&s_notifies);
+                        thread::spawn(move || {
+                            let _ = serve_pubsub_conn(tcp, pid, schema_version, listeners, notifies);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { port, stop, listeners, notify_calls, handle: Some(handle) }
+    }
+
+    fn drop_all_listeners(&self) {
+        let mut guard = self.listeners.lock().unwrap();
+        for (_, sock) in guard.drain(..) {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn listener_count(&self) -> usize {
+        self.listeners.lock().unwrap().len()
+    }
+}
+
+impl Drop for MockPgPubSubHub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.drop_all_listeners();
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn serve_pubsub_conn(
+    mut tcp: TcpStream,
+    pid: i32,
+    schema_version: i64,
+    listeners: Arc<Mutex<Vec<(String, TcpStream)>>>,
+    notify_calls: Arc<Mutex<Vec<(String, String)>>>,
+) -> std::io::Result<()> {
+    let mut len_buf = [0u8; 4];
+    tcp.read_exact(&mut len_buf)?;
+    let first_len = i32::from_be_bytes(len_buf) as usize;
+    let mut first_body = vec![0u8; first_len.saturating_sub(4)];
+    tcp.read_exact(&mut first_body)?;
+    if first_body.len() >= 4
+        && i32::from_be_bytes([first_body[0], first_body[1], first_body[2], first_body[3]]) == 80_877_103
+    {
+        tcp.write_all(b"N")?;
+        tcp.flush()?;
+        let mut l2 = [0u8; 4];
+        tcp.read_exact(&mut l2)?;
+        let n2 = i32::from_be_bytes(l2) as usize;
+        let mut b2 = vec![0u8; n2.saturating_sub(4)];
+        tcp.read_exact(&mut b2)?;
+    }
+
+    send_pg(&mut tcp, b'R', &0i32.to_be_bytes())?;
+    let mut bkd = Vec::new();
+    bkd.extend_from_slice(&pid.to_be_bytes());
+    bkd.extend_from_slice(&1234i32.to_be_bytes());
+    send_pg(&mut tcp, b'K', &bkd)?;
+    let mut tx_status = b'I';
+    send_ready(&mut tcp, tx_status)?;
+
+    let mut parsed_sql = String::new();
+    let mut bound_params: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut pending_tx_notifies: Vec<(String, String)> = Vec::new();
+
+    while let Some((tag, body)) = read_frontend_msg(&mut tcp)? {
+        match tag {
+            b'X' => break,
+            b'Q' => {
+                let sql = String::from_utf8_lossy(&body).trim_end_matches('\0').trim().to_owned();
+                let upper = sql.to_ascii_uppercase();
+                if let Some(chan) = sql.strip_prefix("LISTEN ").or_else(|| sql.strip_prefix("listen ")) {
+                    let chan = chan.trim().trim_end_matches(';').to_owned();
+                    let push_clone = tcp.try_clone()?;
+                    listeners.lock().unwrap().push((chan, push_clone));
+                    send_command_complete(&mut tcp, "LISTEN")?;
+                } else if upper == "BEGIN" || upper.starts_with("BEGIN ") || upper.starts_with("BEGIN;") {
+                    tx_status = b'T';
+                    pending_tx_notifies.clear();
+                    send_command_complete(&mut tcp, "BEGIN")?;
+                } else if upper == "COMMIT" {
+                    tx_status = b'I';
+                    send_command_complete(&mut tcp, "COMMIT")?;
+                    // Deliver queued transactional pg_notify frames on COMMIT, exactly like PostgreSQL!
+                    let to_deliver = std::mem::take(&mut pending_tx_notifies);
+                    if !to_deliver.is_empty() {
+                        let mut active = listeners.lock().unwrap();
+                        for (chan, payload) in to_deliver {
+                            notify_calls.lock().unwrap().push((chan.clone(), payload.clone()));
+                            active.retain_mut(|(sub_chan, sub_sock)| {
+                                if sub_chan == &chan {
+                                    send_notification(sub_sock, pid, &chan, &payload).is_ok()
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                    }
+                } else if upper == "ROLLBACK" {
+                    tx_status = b'I';
+                    pending_tx_notifies.clear();
+                    send_command_complete(&mut tcp, "ROLLBACK")?;
+                } else {
+                    send_command_complete(&mut tcp, "OK")?;
+                }
+                send_ready(&mut tcp, tx_status)?;
+            }
+            b'P' => {
+                let nul1 = body.iter().position(|&b| b == 0).unwrap();
+                let rest = &body[nul1 + 1..];
+                let nul2 = rest.iter().position(|&b| b == 0).unwrap();
+                parsed_sql = String::from_utf8_lossy(&rest[..nul2]).into_owned();
+                send_pg(&mut tcp, b'1', &[])?;
+            }
+            b'B' => {
+                let mut idx = 0;
+                while body[idx] != 0 {
+                    idx += 1;
+                }
+                idx += 1;
+                while body[idx] != 0 {
+                    idx += 1;
+                }
+                idx += 1;
+                let n_fmt = i16::from_be_bytes([body[idx], body[idx + 1]]) as usize;
+                idx += 2 + n_fmt * 2;
+                let n_params = i16::from_be_bytes([body[idx], body[idx + 1]]) as usize;
+                idx += 2;
+                bound_params.clear();
+                for _ in 0..n_params {
+                    let plen = i32::from_be_bytes([body[idx], body[idx + 1], body[idx + 2], body[idx + 3]]);
+                    idx += 4;
+                    if plen == -1 {
+                        bound_params.push(None);
+                    } else {
+                        let ulen = plen as usize;
+                        bound_params.push(Some(body[idx..idx + ulen].to_vec()));
+                        idx += ulen;
+                    }
+                }
+                send_pg(&mut tcp, b'2', &[])?;
+            }
+            b'D' => {}
+            b'E' => {
+                if parsed_sql.contains("pg_notify(") {
+                    let chan = String::from_utf8_lossy(bound_params[0].as_deref().unwrap_or(b"")).into_owned();
+                    let payload = String::from_utf8_lossy(bound_params[1].as_deref().unwrap_or(b"")).into_owned();
+                    if tx_status == b'T' {
+                        pending_tx_notifies.push((chan, payload));
+                    } else {
+                        notify_calls.lock().unwrap().push((chan.clone(), payload.clone()));
+                        let mut active = listeners.lock().unwrap();
+                        active.retain_mut(|(sub_chan, sub_sock)| {
+                            if sub_chan == &chan {
+                                send_notification(sub_sock, pid, &chan, &payload).is_ok()
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    send_row_desc(&mut tcp, &[("pg_notify", OID_TEXT, 0)])?;
+                    send_data_row(&mut tcp, &[Some(b"")])?;
+                    send_command_complete(&mut tcp, "SELECT 1")?;
+                } else if parsed_sql.contains("current_setting('fsync')") {
+                    send_row_desc(
+                        &mut tcp,
+                        &[
+                            ("fsync", OID_TEXT, 0),
+                            ("synchronous_commit", OID_TEXT, 0),
+                            ("full_page_writes", OID_TEXT, 0),
+                            ("data_checksums", OID_TEXT, 0),
+                            ("max_connections", OID_INT8, 0),
+                            ("in_recovery", OID_BOOL, 0),
+                        ],
+                    )?;
+                    send_data_row(
+                        &mut tcp,
+                        &[Some(b"on"), Some(b"on"), Some(b"on"), Some(b"on"), Some(b"100"), Some(b"f")],
+                    )?;
+                    send_command_complete(&mut tcp, "SELECT 1")?;
+                } else if parsed_sql.contains("FROM storage_meta") {
+                    send_row_desc(&mut tcp, &[("meta_value", OID_TEXT, 0)])?;
+                    let ver = schema_version.to_string();
+                    send_data_row(&mut tcp, &[Some(ver.as_bytes())])?;
+                    send_command_complete(&mut tcp, "SELECT 1")?;
+                } else if parsed_sql.contains("information_schema.") {
+                    send_row_desc(&mut tcp, &[("present", OID_INT8, 0)])?;
+                    send_data_row(&mut tcp, &[Some(b"1")])?;
+                    send_command_complete(&mut tcp, "SELECT 1")?;
+                } else if parsed_sql.contains("SELECT 1 AS ready") {
+                    send_row_desc(&mut tcp, &[("ready", OID_INT8, 0)])?;
+                    send_data_row(&mut tcp, &[Some(b"1")])?;
+                    send_command_complete(&mut tcp, "SELECT 1")?;
+                } else {
+                    send_pg(&mut tcp, b'n', &[])?;
+                    send_command_complete(&mut tcp, "SELECT 0")?;
+                }
+            }
+            b'S' => {
+                send_ready(&mut tcp, tx_status)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pg_backend_cross_replica_listen_notify_wakes_peer_immediately_and_recovers_on_drop() {
+    use tofu_contracts::swarm_result_watch;
+    use tofu_sql_authority::control::{Hint, PG_NOTIFY_CHANNEL};
+
+    let hub = MockPgPubSubHub::start();
+    let dir = tempfile::tempdir().unwrap();
+    let make_cfg = |name: &str| PgBackendConfig {
+        data_dir: dir.path().join(name),
+        dsn: format!("postgres://u@127.0.0.1:{}/db?sslmode=disable", hub.port),
+        allow_schema_migration: false,
+        read_pool_size: 2,
+        write_pool_size: 2,
+        rpc_capacity: 8,
+        transaction_timeout_s: 5.0,
+        turn_projection_cache_mib: 16,
+        max_lifetime_s: 900.0,
+        idle_lifetime_s: 60.0,
+    };
+
+    let replica_a = Arc::new(PgBackend::start(make_cfg("replica-a")).unwrap());
+    let replica_b = Arc::new(PgBackend::start(make_cfg("replica-b")).unwrap());
+
+    // Wait for both dedicated LISTEN connections to subscribe.
+    let sub_deadline = Instant::now() + Duration::from_secs(3);
+    while !(replica_a.notify_listener_connected() && replica_b.notify_listener_connected()) {
+        assert!(Instant::now() < sub_deadline, "LISTEN connections did not come online");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Snapshot initial watch cursors on both replicas.
+    let worker_cursor_a =
+        replica_a.worker_control.workers.watch(&json!({"cursor": null}), Instant::now()).unwrap()["cursor"].clone();
+    let worker_cursor_b =
+        replica_b.worker_control.workers.watch(&json!({"cursor": null}), Instant::now()).unwrap()["cursor"].clone();
+    let conv_cursor_b = replica_b.worker_control.conversations.watch(&json!({"cursor": null}), Instant::now()).unwrap()
+        ["cursor"]
+        .clone();
+    let swarm_cursor_b =
+        replica_b.worker_control.swarms.watch(&json!({"cursor": null}), Instant::now()).unwrap()["cursor"].clone();
+
+    let run = format!("swarm-run:{}", "d".repeat(64));
+    let scope = swarm_result_watch::Scope::new(11, "conv-cross-replica", &run).unwrap();
+
+    // Park 3 watchers on Replica B across workers, conversations, and swarms.
+    let b_workers = Arc::clone(&replica_b);
+    let b_convs = Arc::clone(&replica_b);
+    let b_swarms = Arc::clone(&replica_b);
+    let scope_for_watch = scope.clone();
+
+    let t_workers = thread::spawn(move || {
+        let res = b_workers
+            .worker_control
+            .workers
+            .watch_filtered(
+                &json!({"cursor": worker_cursor_b}),
+                Instant::now() + Duration::from_secs(5),
+                None,
+                Some(11),
+            )
+            .unwrap();
+        (res, Instant::now())
+    });
+    let t_convs = thread::spawn(move || {
+        let res = b_convs
+            .worker_control
+            .conversations
+            .watch(&json!({"cursor": conv_cursor_b}), Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        (res, Instant::now())
+    });
+    let t_swarms = thread::spawn(move || {
+        let res = b_swarms
+            .worker_control
+            .swarms
+            .watch_filtered(
+                &json!({"cursor": swarm_cursor_b}),
+                Instant::now() + Duration::from_secs(5),
+                Some(Hint::Swarm(scope_for_watch)),
+                None,
+            )
+            .unwrap();
+        (res, Instant::now())
+    });
+
+    // Brief yield so all three watchers are parked on their Condvars before commit.
+    thread::sleep(Duration::from_millis(15));
+
+    // Commit a wakeable mutation on Replica A (hints queue + cancel + conversation + swarm).
+    let scope_for_tx = scope.clone();
+    let commit_start = Instant::now();
+    replica_a
+        .command(
+            "test.wake.commit",
+            "digest-wake-1",
+            None,
+            &|session| {
+                session.hint_queue_changed();
+                session.hint_cancelled_task(11, "task-x-replica");
+                session.hint_conversation_change(11, "conv-cross-replica");
+                session.hint_swarm_result(scope_for_tx.clone());
+                Ok(json!({"ok": true}))
+            },
+            Instant::now() + Duration::from_secs(5),
+            false,
+            None,
+        )
+        .unwrap();
+
+    let (w_res, w_at) = t_workers.join().unwrap();
+    let (c_res, c_at) = t_convs.join().unwrap();
+    let (s_res, s_at) = t_swarms.join().unwrap();
+    let max_latency = w_at.max(c_at).max(s_at).saturating_duration_since(commit_start);
+
+    eprintln!(
+        "[BENCH] Postgres LISTEN/NOTIFY cross-replica wakeup latency (Replica A commit -> Replica B workers+conversations+swarms): {:.3} ms",
+        max_latency.as_secs_f64() * 1000.0
+    );
+
+    assert_eq!(w_res["cancelTasks"], json!(["task-x-replica"]));
+    assert_eq!(w_res["cursor"]["queue"], 1);
+    assert_eq!(w_res["cursor"]["cancel"], 1);
+    assert_eq!(c_res["conversations"], json!([{"userId": 11, "conversationId": "conv-cross-replica"}]));
+    assert_eq!(s_res["results"], json!([scope]));
+    assert!(
+        max_latency < Duration::from_millis(250),
+        "cross-replica wakeup should be near-instantaneous, took {max_latency:?}"
+    );
+
+    // Verify pg_notify was emitted on PG_NOTIFY_CHANNEL.
+    let emitted = hub.notify_calls.lock().unwrap().clone();
+    assert!(emitted.iter().any(|(ch, _)| ch == PG_NOTIFY_CHANNEL));
+
+    // Verify self-echo suppression: Replica A advanced queue generation exactly ONCE (0 -> 1), not twice!
+    thread::sleep(Duration::from_millis(20));
+    let worker_cursor_a_after =
+        replica_a.worker_control.workers.watch(&json!({"cursor": null}), Instant::now()).unwrap()["cursor"].clone();
+    assert_eq!(worker_cursor_a["queue"], 0);
+    assert_eq!(worker_cursor_a_after["queue"], 1, "Replica A must suppress its own NOTIFY self-echo");
+    assert_eq!(replica_a.metrics()["notify_listener"]["published"], 1);
+    assert_eq!(replica_b.metrics()["notify_listener"]["received"], 1);
+
+    // Verify clean reconnect on dropped LISTEN connection!
+    let next_cursor_b = w_res["cursor"].clone();
+    hub.drop_all_listeners();
+    let reconn_deadline = Instant::now() + Duration::from_secs(3);
+    while replica_b.metrics()["notify_listener"]["reconnects"].as_u64().unwrap_or(0) == 0
+        || !replica_b.notify_listener_connected()
+        || hub.listener_count() == 0
+    {
+        assert!(Instant::now() < reconn_deadline, "Replica B LISTEN did not reconnect after drop");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let b_reconn = Arc::clone(&replica_b);
+    let t_after_drop = thread::spawn(move || {
+        b_reconn
+            .worker_control
+            .workers
+            .watch(&json!({"cursor": next_cursor_b}), Instant::now() + Duration::from_secs(5))
+            .unwrap()
+    });
+    thread::sleep(Duration::from_millis(15));
+    replica_a
+        .command(
+            "test.wake.after_drop",
+            "digest-wake-2",
+            None,
+            &|session| {
+                session.hint_queue_changed();
+                Ok(json!({"ok": true}))
+            },
+            Instant::now() + Duration::from_secs(5),
+            false,
+            None,
+        )
+        .unwrap();
+    let res_after_drop = t_after_drop.join().unwrap();
+    assert_eq!(res_after_drop["cursor"]["queue"], 2);
+
+    // Clean shutdown closes & joins listener threads promptly without hanging.
+    let close_start = Instant::now();
+    replica_a.close();
+    replica_b.close();
+    assert!(close_start.elapsed() < Duration::from_secs(1), "PgBackend::close() stalled waiting on LISTEN thread");
 }

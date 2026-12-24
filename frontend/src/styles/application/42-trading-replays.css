@@ -1,0 +1,142 @@
+.trading-replay-page {
+  margin: var(--space-0);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+.trading-replay-shell {
+  box-sizing: border-box;
+  width: min(100%, var(--conversation-reading-measure));
+  margin: auto;
+  padding: var(--space-8) var(--space-4) var(--space-16);
+}
+
+.trading-replay-shell h1 {
+  margin: var(--space-4) var(--space-0) var(--space-6);
+}
+
+.trading-replay-back {
+  color: var(--accent);
+}
+
+.trading-replay-query, .trading-replay-result {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-5);
+  background: var(--bg-secondary);
+}
+
+.trading-replay-query {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-4);
+}
+
+.trading-replay-query label {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.trading-replay-query label:first-child {
+  flex: 1 1 16rem;
+}
+
+.trading-replay-query :is(input, button),
+.trading-portfolio-cash :is(input, button),
+.trading-holding-form :is(input, button) {
+  min-height: var(--control-h-lg);
+  border-radius: var(--radius-xs);
+  font: inherit;
+  padding-inline: var(--space-3);
+}
+
+.trading-replay-query input, .trading-portfolio-cash input, .trading-holding-form input {
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+.trading-replay-query button, .trading-portfolio-cash button, .trading-holding-form button {
+  border: 1px solid var(--chat-primary-border);
+  background: var(--chat-primary-background);
+  color: var(--chat-primary-ink);
+  cursor: pointer;
+}
+
+.trading-replay-query button:disabled, .trading-portfolio-cash button:disabled,
+.trading-holding-form button:disabled {
+  color: var(--text-secondary);
+  cursor: wait;
+}
+
+.trading-replay-result dl {
+  display: flex;
+  gap: var(--space-3);
+}
+
+.trading-replay-result dd {
+  margin: var(--space-0);
+  font-variant-numeric: tabular-nums;
+}
+
+.trading-replay-result pre {
+  max-width: 100%;
+  overflow: auto;
+  padding: var(--space-4);
+  background: var(--bg-primary);
+  border-radius: var(--radius-sm);
+}
+
+.trading-panel {
+  margin-block-end: var(--space-4);
+  padding: var(--space-5);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.trading-portfolio-cash {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-block-end: var(--space-4);
+}
+
+.trading-portfolio-cash input {
+  font-variant-numeric: tabular-nums;
+}
+
+.trading-table {
+  overflow-x: auto;
+}
+
+.trading-table table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.trading-table :is(th, td) {
+  padding: var(--space-2);
+  text-align: start;
+  border-block-end: 1px solid var(--border);
+}
+
+.trading-holding-editor {
+  margin-block-start: var(--space-4);
+}
+
+.trading-holding-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-3);
+  margin-block-start: var(--space-3);
+}
+
+.trading-holding-form label {
+  display: grid;
+  gap: var(--space-2);
+}

@@ -3,6 +3,32 @@
  * Durable rosters scope session status rows; transient cards enrich, never hide,
  * model/clock/tool receipts. No transport, routing, timers or durable writes.
  */
+import {
+  SWARM_ACTIVE_PHASES,
+  SWARM_QUEUED_PHASES,
+  isSwarmAdmissionWait,
+  swarmAgentBrief,
+  swarmAgentPhaseLabel,
+  swarmAgentStatus,
+  swarmAgentWaitLabel,
+  swarmLaunchFailure,
+  swarmLaunchReceipt,
+  swarmRoundIsActive,
+  swarmRoundStatusIsActive,
+  type SwarmLabelText,
+} from './swarm-launch-summary';
+
+export {
+  swarmAgentBrief,
+  swarmAgentPhaseLabel,
+  swarmAgentWaitLabel,
+  swarmLaunchFailure,
+  swarmLaunchReceipt,
+  swarmRoundIsActive,
+  swarmRoundStatusIsActive,
+  type SwarmLabelText,
+};
+
 type Row = Record<string, any>;
 const row = (value: unknown): Row => value && typeof value === 'object'
   && !Array.isArray(value) ? value as Row : {};
@@ -11,134 +37,22 @@ const rows = (value: unknown): Row[] => Array.isArray(value)
 const terminal = (status: unknown): boolean => [
   'done', 'completed', 'failed', 'error', 'aborted', 'cancelled', 'canceled', 'interrupted',
 ].includes(String(status ?? ''));
-
-/* A worker's own chat loop forwards its PHASE values (lib/agent_core/events.py,
- * chat domain) beside the swarm's words; each is evidence of a running worker. */
-const forwardedChatPhases = [
-  'llm_thinking', 'tool_exec', 'waiting_model', 'stream_stalled', 'executor_queued',
-  'working', 'compacting', 'todo_continuation', 'intent_stall_nudge',
-  'tool_history_restored', 'tool_authority',
-];
-const activePhases = new Set([
-  'running', 'starting', 'thinking', 'tool_use', 'writing', 'searching',
-  'coding', 'analyzing', 'retrying', ...forwardedChatPhases,
-]);
-const queuedPhases = new Set(['pending', 'queued', 'waiting']);
-
-const admissionWait = (agent: Row): boolean => queuedPhases.has(String(agent.status || ''))
-  && ['capacity', 'dependencies'].includes(agent.waitReason);
-
-/** Phase-only start frames are worker evidence, never still-queued stubs. */
-function agentStatus(agent: Row): string {
-  const status = String(agent.status || '');
-  if (terminal(status)) return status === 'completed' ? 'done' : status;
-  if (status === 'stalled') return status;
-  if (admissionWait(agent)) return 'pending';
-  if (activePhases.has(status) || activePhases.has(String(agent.phase || ''))) return 'running';
-  if (queuedPhases.has(status) || (!status && queuedPhases.has(agent.phase))) return 'pending';
-  return status || 'unknown';
-}
-
-/** A non-admitted worker is not idle by choice; show the evidenced blocker. */
-export function swarmAgentWaitLabel(agent: Row,
-  tt: (key: string, fallback: string) => string): string {
-  if (agentStatus(agent) !== 'pending') return '';
-  if (agent.waitReason === 'dependencies') return tt('swarm.wait.dependencies', 'Waiting for prerequisites');
-  if (agent.waitReason === 'capacity') return tt('swarm.wait.capacity', 'Waiting for capacity');
-  return tt('swarm.wait.pending', 'Waiting to start');
-}
-
-export type SwarmLabelText = (key: string, fallback: string,
-  args?: Readonly<Record<string, string | number>>) => string;
-
-const phaseWords: Readonly<Record<string, readonly [string, string]>> = {
-  thinking: ['swarm.phase.thinking', 'Thinking…'],
-  llm_thinking: ['swarm.phase.thinking', 'Thinking…'],
-  writing: ['swarm.phase.writing', 'Writing…'],
-  tool_use: ['swarm.phase.tool_use', 'Using tools'],
-  tool_exec: ['swarm.phase.tool_use', 'Using tools'],
-  searching: ['swarm.phase.searching', 'Searching…'],
-  coding: ['swarm.phase.coding', 'Coding…'],
-  analyzing: ['swarm.phase.analyzing', 'Analyzing…'],
-  retrying: ['swarm.phase.retrying', 'Retrying…'],
-  waiting_model: ['swarm.phase.waitingModel', 'Waiting for model…'],
-  stream_stalled: ['swarm.phase.streamStalled', 'Model output stalled'],
-  compacting: ['swarm.phase.compacting', 'Compacting context…'],
-  executor_queued: ['swarm.wait.capacity', 'Waiting for capacity'],
-};
-
-/** One status word per agent state for every surface that names it. The same
- * state arrives in two vocabularies (the swarm's `tool_use`, the forwarded
- * `tool_exec`), so both read as one word, and an unknown live phase reads as
- * plain work: a raw phase value never reaches the reader. Terminal status
- * outranks a phase stranded at a live value. */
-export function swarmAgentPhaseLabel(agent: Row, tt: SwarmLabelText): string {
-  const status = agentStatus(agent);
-  if (status === 'done') return tt('swarm.phase.complete', 'Complete');
-  if (status === 'failed' || status === 'error') return tt('swarm.phase.failed', 'Failed');
-  if (status === 'interrupted') return tt('swarm.phase.interrupted', 'Interrupted by restart');
-  if (['aborted', 'cancelled', 'canceled'].includes(status)) return tt('swarm.phase.aborted', 'Cancelled');
-  if (status === 'stalled') {
-    // The backend judged this agent silent; its measured silence says why.
-    const silent = Math.round(Number(agent.stallSilentSeconds));
-    return silent > 0
-      ? tt('swarm.phase.stalledSilent', 'Stalled · silent {seconds}s', { seconds: silent })
-      : tt('swarm.phase.stalled', 'Stalled');
-  }
-  if (status === 'pending') return swarmAgentWaitLabel(agent, tt);
-  if (status !== 'running') return tt('swarm.phase.noResult', 'No result');
-  const [key, fallback] = phaseWords[String(agent.phase || '')] ?? ['swarm.phase.running', 'Working…'];
-  return tt(key, fallback);
-}
-
-/** What an agent does, as readers see it before opening its full instructions:
- * the instruction's opening line. Cards and the dock share this one brief. */
-export function swarmAgentBrief(objective: unknown): string {
-  return String(objective ?? '').trim().split('\n', 1)[0].trim();
-}
+const activePhases = SWARM_ACTIVE_PHASES;
+const queuedPhases = SWARM_QUEUED_PHASES;
+const admissionWait = isSwarmAdmissionWait;
+const agentStatus = swarmAgentStatus;
 
 /** Log identity is display-only; routing continues to use the canonical spec ID. */
 export function swarmAgentLogId(agent: Row): string {
-  const id = String(agent.id || agent.agentId || '');
+  const id = String(agent.id || agent.agentId || agent.agent_id || '');
   return id ? `agent-${agent.role || 'general'}-${id}` : '';
-}
-
-export function swarmLaunchReceipt(round: Row): Row {
-  try {
-    const payload = row(typeof round.toolContent === 'string'
-      ? JSON.parse(round.toolContent) : round.toolContent);
-    if (Array.isArray(payload.agents)) return payload;
-    if (payload.contractVersion !== 'tofu.tool-result/v2'
-        && !(payload.contractVersion === undefined && typeof payload.summary === 'string')) return {};
-    return rows(payload.items).find(item => Array.isArray(item.agents)) ?? {};
-  } catch { return {}; }
-}
-
-/** Launch errors are persisted tool evidence, not an empty running swarm.
- * Do not invent a roster from requested agents: launch may fail before admission.
- */
-export function swarmLaunchFailure(round: Row): string {
-
-  if (round.toolName !== 'spawn_agents' && !round._swarm) return '';
-  if (swarmLaunchReceipt(round).agents?.length || row(round._swarmSnapshot).agents?.length) return '';
-  const raw = typeof round.toolContent === 'string' ? round.toolContent.trim() : '';
-  if (/^Swarm tool error:/i.test(raw)) return raw;
-  try {
-    const payload = row(typeof round.toolContent === 'string' ? JSON.parse(raw) : round.toolContent);
-    if (payload.status === 'error' || payload.isError === true) {
-      const detail = payload.summary || payload.error;
-      if (typeof detail === 'string') return detail;
-    }
-  } catch { /* Plain error text remains the legacy authority. */ }
-  if (round.status === 'error' || round.status === 'failed') return raw || String(round.error || '');
-  const failure = rows(round.results).find(result => result.isError === true);
-  return failure ? String(failure.error || failure.text || failure.snippet || '') : '';
 }
 
 /** Missing run evidence is unbound; an execution id is only a legacy lookup alias. */
 export function swarmRoundExplicitRunId(round: Row): string {
   const receipt = swarmLaunchReceipt(round);
-  return String(row(round._swarmSnapshot).swarm_id || receipt.swarm_run_id
+  const snapshot = row(round._swarmSnapshot);
+  return String(snapshot.swarm_id || snapshot.swarm_run_id || receipt.swarm_run_id
     || receipt.swarm_id || round._swarmRunId || '');
 }
 
@@ -152,7 +66,7 @@ export function swarmRoundAgentIds(round: Row): string[] {
   const snapshot = row(round._swarmSnapshot);
   const agents = Array.isArray(receipt.agents) ? rows(receipt.agents)
     : Array.isArray(snapshot.agents) ? rows(snapshot.agents) : rows(round._swarmAgents);
-  return agents.map(agent => String(agent.id || agent.agentId || '')).filter(Boolean);
+  return agents.map(agent => String(agent.id || agent.agentId || agent.agent_id || '')).filter(Boolean);
 }
 
 /** A transport subscription key is never producer scope. Older mirrors may
@@ -199,13 +113,6 @@ export function swarmLaunchSelection(rounds: readonly Row[], frame: Row): SwarmL
   return { kind: 'absent' };
 }
 
-/** Launch-tool completion is not child completion; UI-only flags may be absent. */
-export function swarmRoundIsActive(round: Row, agents: Row[]): boolean {
-  if (swarmLaunchFailure(round) || row(round._swarmSnapshot).settled || round._swarmEndTime) return false;
-  return Boolean(round._swarmActive || round._asyncRunning || round.status === 'searching'
-    || agents.some(agent => ['running', 'pending'].includes(agentStatus(agent))));
-}
-
 export function swarmRoundNeedsRecovery(round: Row): boolean {
   return Boolean((round._swarm || round.toolName === 'spawn_agents')
     && !swarmLaunchFailure(round) && !row(round._swarmSnapshot).settled && !round._swarmEndTime);
@@ -247,7 +154,7 @@ function evidenceMerge(base: Row, next: Row): Row {
 }
 
 export function normalizeSwarmAgent(agent: Row): Row {
-  const normalized: Row = { ...agent, id: String(agent.id || agent.agentId || '') };
+  const normalized: Row = { ...agent, id: String(agent.id || agent.agentId || agent.agent_id || '') };
   normalized.status = agentStatus(agent);
 
   if (terminal(normalized.status) && (!normalized.phase
@@ -280,55 +187,68 @@ export function normalizeSwarmAgent(agent: Row): Row {
 
 function mergeTimeline(base: Row[], next: Row[], baseOmitted = 0, nextOmitted = 0,
   nextIsWindow = false): { calls: Row[]; omitted: number } {
-  const calls = base.map(call => ({ ...call }));
-  const baseIds = new Set(base.map(call => call.callId).filter(Boolean));
+  // Keep positions stable when a later update replaces the same call's contents.
+  const slots = base.map(call => ({ call }));
+  const byId = new Map<string, { call: Row }>();
+  for (const slot of slots) {
+    const id = slot.call.callId;
+    if (id && !byId.has(id)) byId.set(id, slot);
+  }
   // Without a shared occurrence, joining two windows would create a hidden
   // gap and make omitted + length cease to describe the newest position.
   // Keep the newer complete window; repeated/older windows (including legacy
   // id-less rows) cannot append stale calls or invent occurrence identities.
   if (nextIsWindow && base.length && next.length
-      && !next.some(call => call.callId && baseIds.has(call.callId))) {
+      && !next.some(call => call.callId && byId.has(call.callId))) {
     if (nextOmitted + next.length <= baseOmitted + base.length) next = [];
     else {
-      calls.length = 0;
+      slots.length = 0;
+      byId.clear();
       base = [];
       baseOmitted = 0;
     }
   }
-  let beforeBase = 0, firstNext: Row | undefined;
-  for (let n = 0; n < next.length; n += 1) {
-    const call = next[n];
-    const index = call.callId ? calls.findIndex(old => old.callId === call.callId) : -1;
-    if (index >= 0) {
-      calls[index] = evidenceMerge(calls[index], call);
-      if (!firstNext) firstNext = calls[index];
+  let beforeBase = 0, firstNext: { call: Row } | undefined;
+  for (const [n, call] of next.entries()) {
+    let slot = call.callId && byId.get(call.callId);
+    if (slot) {
+      slot.call = evidenceMerge(slot.call, call);
     } else {
-      // Insert an older prefix before its next shared occurrence, not after
-      // the latest live call. Unanchored new delta events still append.
-      const anchor = next.slice(n + 1).find(candidate => candidate.callId
-        && calls.some(old => old.callId === candidate.callId));
-      const at = anchor ? calls.findIndex(old => old.callId === anchor.callId) : calls.length;
-      const copy = { ...call };
-      calls.splice(at, 0, copy);
+      // Insert an older prefix before its next shared occurrence. Unanchored
+      // delta events still append. An ID-less call is its own occurrence.
+      let anchor;
+      for (let i = n + 1; i < next.length && !anchor; i += 1) anchor = byId.get(next[i].callId);
+      const at = anchor ? slots.indexOf(anchor) : slots.length;
+      slot = { call };
+      slots.splice(at, 0, slot);
+      if (call.callId) byId.set(call.callId, slot);
       if (at <= beforeBase && base.length) beforeBase += 1;
-      if (!firstNext) firstNext = copy;
     }
+    firstNext ??= slot;
   }
-  const beforeNext = firstNext ? calls.indexOf(firstNext) : 0;
+  const beforeNext = firstNext ? slots.indexOf(firstNext) : 0;
   const knownOmitted = Math.max(0, baseOmitted - beforeBase,
     next.length ? nextOmitted - beforeNext : 0);
-  // Match the backend panel budget (JSON is conservatively ASCII-escaped).
-  for (const call of calls) for (const key of ['preview', 'error']) {
-    if (typeof call[key] !== 'string' || call[key].length <= 2000) continue;
-    call[`${key}FullChars`] = Math.max(Number(call[`${key}FullChars`] || 0), call[key].length);
-    call[`${key}Truncated`] = true;
-    call[key] = call[key].slice(0, 2000);
+
+  // The panel keeps the newest contiguous suffix. Count brackets, commas
+  // and escaped UTF-16 units exactly once per candidate, from newest to oldest.
+  const calls: Row[] = [];
+  let bytes = 2;
+  for (let i = slots.length - 1; i >= 0 && calls.length < 30; i -= 1) {
+    const call = { ...slots[i].call };
+    for (const key of ['preview', 'error']) {
+      if (typeof call[key] !== 'string' || call[key].length <= 2000) continue;
+      call[key + 'FullChars'] = Math.max(Number(call[key + 'FullChars'] || 0), call[key].length);
+      call[key + 'Truncated'] = true;
+      call[key] = call[key].slice(0, 2000);
+    }
+    const json = JSON.stringify(call);
+    bytes += json.length + (calls.length ? 1 : 0);
+    for (let j = 0; j < json.length; j += 1) if (json.charCodeAt(j) > 127) bytes += 5;
+    if (bytes > 32768) break;
+    calls.push(call);
   }
-  let omitted = Math.max(0, calls.length - 30);
-  if (omitted) calls.splice(0, omitted);
-  const bytes = () => JSON.stringify(calls).replace(/[^\x00-\x7f]/g, '\\u0000').length;
-  while (calls.length && bytes() > 32768) { calls.shift(); omitted += 1; }
-  return { calls, omitted: knownOmitted + omitted };
+  return { calls: calls.reverse(), omitted: knownOmitted + slots.length - calls.length };
 }
 
 export function mergeSwarmAgent(base: Row, next: Row): Row {

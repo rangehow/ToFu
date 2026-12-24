@@ -87,6 +87,17 @@ impl ResourceKind {
             Self::Terminal => "terminal",
         }
     }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Workspace => 0,
+            Self::ModelService => 1,
+            Self::Compute => 2,
+            Self::Service => 3,
+            Self::Browser => 4,
+            Self::Terminal => 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,9 +111,11 @@ pub struct WorkspaceRoot {
     pub read_only: bool,
 }
 
+pub(crate) const MAX_FILESYSTEM_ID_BYTES: usize = 128;
+
 impl WorkspaceRoot {
     pub fn validate(&self) -> Result<()> {
-        if self.filesystem_id.is_empty() || self.filesystem_id.len() > 128 {
+        if self.filesystem_id.is_empty() || self.filesystem_id.len() > MAX_FILESYSTEM_ID_BYTES {
             return Err(FabricError::new(
                 codes::INVALID,
                 "filesystem_id must be 1..=128 bytes",
@@ -867,6 +880,13 @@ impl Inventory {
         out
     }
 
+    /// Build deterministic `BTreeMap` indices over nodes, resources, grants,
+    /// and workspaces so capability checks and placement queries avoid O(N+G)
+    /// linear scans per candidate.
+    pub fn index(&self) -> InventoryIndex<'_> {
+        InventoryIndex::new(self)
+    }
+
     /// All resources reachable through a registered access path.
     pub fn reachable_resources(&self) -> Vec<(&Node, &Resource)> {
         let mut out = Vec::new();
@@ -879,6 +899,171 @@ impl Inventory {
             }
         }
         out
+    }
+}
+
+/// Deterministic borrowed index over an [`Inventory`] giving O(log N) node,
+/// resource, workspace, and per-resource grant lookups.
+pub struct InventoryIndex<'a> {
+    inventory: &'a Inventory,
+    nodes_by_id: BTreeMap<&'a NodeId, usize>,
+    resources_by_id: BTreeMap<&'a ResourceId, (usize, usize)>,
+    resources_by_kind: [Vec<(usize, usize)>; 6],
+    grants_by_resource: BTreeMap<&'a ResourceId, Vec<usize>>,
+    workspaces_by_id: BTreeMap<&'a crate::ids::WorkspaceId, usize>,
+}
+
+impl<'a> InventoryIndex<'a> {
+    pub fn new(inventory: &'a Inventory) -> Self {
+        let mut nodes_by_id = BTreeMap::new();
+        let mut resources_by_id = BTreeMap::new();
+        let mut resources_by_kind: [Vec<(usize, usize)>; 6] = Default::default();
+        for (node_idx, node) in inventory.nodes.iter().enumerate() {
+            nodes_by_id.entry(&node.id).or_insert(node_idx);
+            for (res_idx, resource) in node.resources.iter().enumerate() {
+                resources_by_id
+                    .entry(&resource.id)
+                    .or_insert((node_idx, res_idx));
+                resources_by_kind[resource.kind.index()].push((node_idx, res_idx));
+            }
+        }
+        let mut grants_by_resource: BTreeMap<&'a ResourceId, Vec<usize>> = BTreeMap::new();
+        for (grant_idx, grant) in inventory.grants.iter().enumerate() {
+            grants_by_resource
+                .entry(&grant.resource_id)
+                .or_default()
+                .push(grant_idx);
+        }
+        let mut workspaces_by_id = BTreeMap::new();
+        for (ws_idx, ws) in inventory.workspaces.iter().enumerate() {
+            workspaces_by_id.entry(&ws.id).or_insert(ws_idx);
+        }
+        Self {
+            inventory,
+            nodes_by_id,
+            resources_by_id,
+            resources_by_kind,
+            grants_by_resource,
+            workspaces_by_id,
+        }
+    }
+
+    pub fn inventory(&self) -> &'a Inventory {
+        self.inventory
+    }
+
+    pub fn node(&self, id: &NodeId) -> Option<&'a Node> {
+        self.nodes_by_id
+            .get(id)
+            .map(|&idx| &self.inventory.nodes[idx])
+    }
+
+    pub fn resource(&self, id: &ResourceId) -> Option<(&'a Node, &'a Resource)> {
+        self.resources_by_id.get(id).map(|&(node_idx, res_idx)| {
+            let node = &self.inventory.nodes[node_idx];
+            (node, &node.resources[res_idx])
+        })
+    }
+
+    pub fn workspace(&self, id: &crate::ids::WorkspaceId) -> Option<&'a DistributedWorkspace> {
+        self.workspaces_by_id
+            .get(id)
+            .map(|&idx| &self.inventory.workspaces[idx])
+    }
+
+    pub(crate) fn resources_of_kind(
+        &self,
+        kind: ResourceKind,
+    ) -> impl Iterator<Item = (&'a Node, &'a Resource)> + '_ {
+        self.resources_by_kind[kind.index()]
+            .iter()
+            .map(|&(node_idx, res_idx)| {
+                let node = &self.inventory.nodes[node_idx];
+                (node, &node.resources[res_idx])
+            })
+    }
+
+    pub fn granted_capabilities(&self, resource_id: &ResourceId, now: f64) -> BTreeSet<Capability> {
+        let mut out = BTreeSet::new();
+        if let Some(indices) = self.grants_by_resource.get(resource_id) {
+            for &idx in indices {
+                let grant = &self.inventory.grants[idx];
+                if grant.active(now) && grant.path_prefix.is_empty() {
+                    out.extend(grant.capabilities.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn granted_capabilities_for_path(
+        &self,
+        resource: &Resource,
+        relative: &str,
+        now: f64,
+    ) -> Result<BTreeSet<Capability>> {
+        let mut out = BTreeSet::new();
+        if let Some(indices) = self.grants_by_resource.get(&resource.id) {
+            for &idx in indices {
+                let grant = &self.inventory.grants[idx];
+                if grant.active(now) && grant.covers(relative)? {
+                    out.extend(grant.capabilities.iter().cloned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn usable_capabilities_on_node(
+        &self,
+        node: &Node,
+        resource: &Resource,
+        now: f64,
+    ) -> BTreeSet<Capability> {
+        let granted = self.granted_capabilities(&resource.id, now);
+        let mut out = BTreeSet::new();
+        for capability in resource.declared.intersection(&granted) {
+            if resource.available.contains(capability)
+                && node
+                    .access
+                    .iter()
+                    .filter(|path| path.is_usable())
+                    .any(|path| support(path.kind, capability).is_possible())
+            {
+                out.insert(capability.clone());
+            }
+        }
+        out
+    }
+
+    pub fn usable_capabilities(&self, resource: &Resource, now: f64) -> BTreeSet<Capability> {
+        let Some(node) = self.node(&resource.node_id) else {
+            return BTreeSet::new();
+        };
+        self.usable_capabilities_on_node(node, resource, now)
+    }
+
+    pub fn usable_capabilities_for_path_on_node(
+        &self,
+        node: &Node,
+        resource: &Resource,
+        relative: &str,
+        now: f64,
+    ) -> Result<BTreeSet<Capability>> {
+        let granted = self.granted_capabilities_for_path(resource, relative, now)?;
+        let mut out = BTreeSet::new();
+        for capability in resource.declared.intersection(&granted) {
+            if resource.available.contains(capability)
+                && node
+                    .access
+                    .iter()
+                    .filter(|path| path.is_usable())
+                    .any(|path| support(path.kind, capability).is_possible())
+            {
+                out.insert(capability.clone());
+            }
+        }
+        Ok(out)
     }
 }
 

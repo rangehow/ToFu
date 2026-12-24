@@ -1,159 +1,151 @@
-name: Build Android APK
+name: Android APK
 
-# Debug/test builds are independent of private release credentials. Only an
-# explicitly pushed android-v* tag can publish to the dedicated APK stream.
-# Private keystore and certificate pin are repository/environment secrets;
-# legacy public-debug-key APKs require the documented one-time migration.
 on:
+  workflow_dispatch:
   push:
-    branches: [main, master]
+    branches: [main]
     paths:
       - 'android/**'
+      - 'scripts/verify_android_apk.mjs'
       - '.github/workflows/build-android-apk.yml'
-    tags: ['android-v*']
+    tags:
+      - "v*"
   pull_request:
     paths:
       - 'android/**'
+      - 'scripts/verify_android_apk.mjs'
       - '.github/workflows/build-android-apk.yml'
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  test-apk:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: android
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+          persist-credentials: false
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-      - name: Cache Gradle
-        uses: actions/cache@v4
+      - uses: android-actions/setup-android@v3
+      - uses: actions/setup-node@v4
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
-      - name: Assemble debug APK
-        run: ./gradlew assembleDebug --stacktrace
-      - name: Upload debug APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: tofu-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-
-      - name: Stage private release signing key
-        id: private_signing
-        if: startsWith(github.ref, 'refs/tags/android-v')
-        env:
-          TOFU_ANDROID_KEYSTORE_BASE64: ${{ secrets.TOFU_ANDROID_KEYSTORE_BASE64 }}
-          TOFU_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.TOFU_ANDROID_KEYSTORE_PASSWORD }}
-          TOFU_ANDROID_KEY_ALIAS: ${{ secrets.TOFU_ANDROID_KEY_ALIAS }}
-          TOFU_ANDROID_KEY_PASSWORD: ${{ secrets.TOFU_ANDROID_KEY_PASSWORD }}
-          TOFU_ANDROID_SIGNER_SHA256: ${{ secrets.TOFU_ANDROID_SIGNER_SHA256 }}
-          RELEASE_PAT: ${{ secrets.TOFU_ANDROID_RELEASE_PAT }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import base64, os, pathlib, sys
-          required = ('TOFU_ANDROID_KEYSTORE_BASE64', 'TOFU_ANDROID_KEYSTORE_PASSWORD',
-                      'TOFU_ANDROID_KEY_ALIAS', 'TOFU_ANDROID_KEY_PASSWORD',
-                      'TOFU_ANDROID_SIGNER_SHA256', 'RELEASE_PAT')
-          missing = [name for name in required if not os.environ.get(name)]
-          if missing:
-              sys.exit('Private release configuration missing: ' + ', '.join(missing))
-          key = pathlib.Path(os.environ['RUNNER_TEMP']) / 'tofu-android-release.jks'
-          try:
-              decoded = base64.b64decode(os.environ['TOFU_ANDROID_KEYSTORE_BASE64'], validate=True)
-              fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-              with os.fdopen(fd, 'wb') as stream:
-                  stream.write(decoded)
-          except (ValueError, OSError):
-              sys.exit('Could not stage the private signing key')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('keystore_path=' + str(key) + '\n')
-          PY
-      - name: Guard release source version and monotonic build
-        if: startsWith(github.ref, 'refs/tags/android-v')
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, re, subprocess
-          from pathlib import Path
-          from validate_release import validate_tag, validate_version_code
-          source = Path('app/build.gradle.kts').read_text()
-          version = re.search(r'versionName\s*=\s*"([^"]+)"', source).group(1)
-          code = int(re.search(r'versionCode\s*=\s*(\d+)', source).group(1))
-          validate_tag(os.environ['GITHUB_REF_NAME'], version)
-          tags = subprocess.check_output(['git', 'tag', '--list', 'android-v*', '--sort=-v:refname'], text=True).splitlines()
-          previous = next((tag for tag in tags if tag != os.environ['GITHUB_REF_NAME']), None)
-          published_code = json.loads(Path('published-release.json').read_text())['versionCode']
-          previous_code = published_code
-          if previous:
-              old = subprocess.check_output(['git', 'show', previous + ':android/app/build.gradle.kts'], text=True)
-              previous_code = int(re.search(r'versionCode\s*=\s*(\d+)', old).group(1))
-              previous_code = max(previous_code, published_code)
-          validate_version_code(code, previous_code)
-          PY
-      - name: Assemble release APK
-        if: startsWith(github.ref, 'refs/tags/android-v')
-        env:
-          TOFU_ANDROID_KEYSTORE_PATH: ${{ steps.private_signing.outputs.keystore_path }}
-          TOFU_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.TOFU_ANDROID_KEYSTORE_PASSWORD }}
-          TOFU_ANDROID_KEY_ALIAS: ${{ secrets.TOFU_ANDROID_KEY_ALIAS }}
-          TOFU_ANDROID_KEY_PASSWORD: ${{ secrets.TOFU_ANDROID_KEY_PASSWORD }}
-          TOFU_ANDROID_SIGNER_SHA256: ${{ secrets.TOFU_ANDROID_SIGNER_SHA256 }}
-        run: ./gradlew assembleRelease --stacktrace
-      - name: Rename release APK to canonical asset name
-        if: startsWith(github.ref, 'refs/tags/android-v')
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          apks=(app/build/outputs/apk/release/*.apk)
-          if [ "${#apks[@]}" -ne 1 ]; then
-            echo 'Expected exactly one release APK' >&2
-            exit 1
-          fi
-          cp "${apks[0]}" app/build/outputs/apk/release/tofu-android.apk
-      - name: Verify release identity and artifact
-        if: startsWith(github.ref, 'refs/tags/android-v')
-        env:
-          TOFU_ANDROID_KEYSTORE_PATH: ${{ steps.private_signing.outputs.keystore_path }}
-          TOFU_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.TOFU_ANDROID_KEYSTORE_PASSWORD }}
-          TOFU_ANDROID_KEY_ALIAS: ${{ secrets.TOFU_ANDROID_KEY_ALIAS }}
-          TOFU_ANDROID_KEY_PASSWORD: ${{ secrets.TOFU_ANDROID_KEY_PASSWORD }}
-          TOFU_ANDROID_SIGNER_SHA256: ${{ secrets.TOFU_ANDROID_SIGNER_SHA256 }}
+          node-version: '22.12.0'
+      - name: Test and build the isolated debug application
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+      - name: Verify debug APK signature, identity and version
         run: |
           set -euo pipefail
           tools="$(printf '%s\n' "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          python3 validate_release.py \
-            --apk app/build/outputs/apk/release/tofu-android.apk \
-            --apksigner "$tools/apksigner" --aapt "$tools/aapt" \
-            --tag "$GITHUB_REF_NAME" \
-            --receipt app/build/outputs/apk/release/published-release.json
-      - name: Remove staged signing key
-        if: always() && startsWith(github.ref, 'refs/tags/android-v')
-        run: rm -f -- "$RUNNER_TEMP/tofu-android-release.jks"
-      - name: Publish APK to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/android-v')
-        uses: softprops/action-gh-release@v2
+          verifier="$PWD/../scripts/verify_android_apk.mjs"
+          cd app/build/outputs/apk/debug
+          PATH="$tools:$PATH" node "$verifier" debug app-debug.apk > app-debug.apk.verification.json
+          node -p 'require("./app-debug.apk.verification.json").sha256 + "  app-debug.apk"' > app-debug.apk.sha256
+          sha256sum --check app-debug.apk.sha256
+      - uses: actions/upload-artifact@v4
         with:
-          repository: rangehow/tofu-android
-          token: ${{ secrets.TOFU_ANDROID_RELEASE_PAT }}
-          tag_name: ${{ github.ref_name }}
-          files: |
+          name: tofu-debug-apk
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/debug/app-debug.apk.sha256
+            android/app/build/outputs/apk/debug/app-debug.apk.verification.json
+          if-no-files-found: error
+
+  release-apk:
+    needs: test-apk
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check private release signing secrets
+        id: check-signing
+        env:
+          KEYSTORE_B64: ${{ secrets.TOFU_ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.TOFU_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.TOFU_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.TOFU_ANDROID_KEY_PASSWORD }}
+          SIGNER_SHA256: ${{ secrets.TOFU_ANDROID_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PASSWORD" && -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" && -n "$SIGNER_SHA256" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Android release signing secrets are not configured; skipping signed release APK build."
+          fi
+      - uses: actions/checkout@v4
+        if: steps.check-signing.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        if: steps.check-signing.outputs.configured == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        if: steps.check-signing.outputs.configured == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.check-signing.outputs.configured == 'true'
+        with:
+          node-version: '22.12.0'
+      - name: Build and verify signed release APK
+        if: steps.check-signing.outputs.configured == 'true'
+        working-directory: android
+        env:
+          TOFU_ANDROID_KEYSTORE_B64: ${{ secrets.TOFU_ANDROID_KEYSTORE_B64 }}
+          TOFU_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.TOFU_ANDROID_KEYSTORE_PASSWORD }}
+          TOFU_ANDROID_KEY_ALIAS: ${{ secrets.TOFU_ANDROID_KEY_ALIAS }}
+          TOFU_ANDROID_KEY_PASSWORD: ${{ secrets.TOFU_ANDROID_KEY_PASSWORD }}
+          TOFU_ANDROID_SIGNER_SHA256: ${{ secrets.TOFU_ANDROID_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          keystore="$(mktemp)"
+          chmod 0600 "$keystore"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$TOFU_ANDROID_KEYSTORE_B64" | base64 --decode > "$keystore"
+          export TOFU_ANDROID_KEYSTORE_PATH="$keystore"
+          ./gradlew :app:assembleRelease --stacktrace
+          tools="$(printf '%s\n' "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          verifier="$PWD/../scripts/verify_android_apk.mjs"
+          out_dir="$PWD/app/build/outputs/apk/release"
+          cp "$out_dir/app-release.apk" "$out_dir/tofu-android.apk"
+          cd "$out_dir"
+          PATH="$tools:$PATH" node "$verifier" release tofu-android.apk "$TOFU_ANDROID_SIGNER_SHA256" > tofu-android.apk.verification.json
+          node -p 'require("./tofu-android.apk.verification.json").sha256 + "  tofu-android.apk"' > tofu-android.apk.sha256
+          sha256sum --check tofu-android.apk.sha256
+      - uses: actions/upload-artifact@v4
+        if: steps.check-signing.outputs.configured == 'true'
+        with:
+          name: tofu-release-apk
+          path: |
             android/app/build/outputs/apk/release/tofu-android.apk
-            android/app/build/outputs/apk/release/published-release.json
-          fail_on_unmatched_files: true
+            android/app/build/outputs/apk/release/tofu-android.apk.sha256
+            android/app/build/outputs/apk/release/tofu-android.apk.verification.json
+          if-no-files-found: error
+      - name: Upload signed APK to GitHub Release
+        if: steps.check-signing.outputs.configured == 'true' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            gh release create "${tag}" --title "Tofu ${version}" \
+              --notes "Tofu ${version} release assets." || true
+          fi
+          gh release upload "${tag}" \
+            android/app/build/outputs/apk/release/tofu-android.apk \
+            android/app/build/outputs/apk/release/tofu-android.apk.sha256 \
+            --clobber

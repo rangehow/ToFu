@@ -1,4 +1,4 @@
-//! `operations_pkg/_project.py`: owner-scoped recent projects and the
+//! `operations_pkg/_project`: owner-scoped recent projects and the
 //! cross-plane `project.relink` re-key.
 
 use std::collections::BTreeSet;
@@ -15,9 +15,9 @@ use crate::payload::{integer, required_text, Payload};
 use crate::session::{Session, SqlValue};
 
 const RECENT_PROJECT_NAMESPACE: &str = "recent_projects";
-/// `lib/project_recent_contract.py::RECENT_PROJECT_PATH_MAX_CHARS`.
+/// `packages/tofu-core-utils/src`.
 const RECENT_PROJECT_PATH_MAX_CHARS: usize = 4096;
-/// `lib/project_recent_contract.py::PROJECT_RELINK_STORAGE_DEADLINE_SECONDS`.
+/// `packages/tofu-core-utils/src`.
 pub const PROJECT_RELINK_STORAGE_DEADLINE_SECONDS: f64 = 120.0;
 
 fn recent_project_prefix(payload: &Payload) -> OpResult<String> {
@@ -262,7 +262,7 @@ pub fn project_relink(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     }))
 }
 
-// ── private port of operations_pkg/_project_brain.py relink; shared owner: project_brain ──
+// ── private port of operations_pkg/_project_brain relink; shared owner: project_brain ──
 
 const PROJECT_BRAIN_VERSION: i64 = 1;
 const PROJECT_BRAIN_STREAM_KIND: &str = "project_brain";
@@ -290,7 +290,7 @@ fn is_terminal(status: &Value) -> bool {
     WORK_TERMINAL.iter().any(|candidate| matches!(status, Value::String(text) if text == candidate))
 }
 
-/// private port of `_project_brain.py::_save_projection`; shared owner: project_brain
+/// private port of `_project_brain::_save_projection`; shared owner: project_brain
 fn save_projection(
     session: &Session<'_>,
     owner_user_id: i64,
@@ -314,7 +314,7 @@ fn save_projection(
     Ok(())
 }
 
-/// private port of `_project_brain.py::_write_projection_checkpoint`; shared owner: project_brain
+/// private port of `_project_brain::_write_projection_checkpoint`; shared owner: project_brain
 fn write_projection_checkpoint(
     session: &Session<'_>,
     owner_user_id: i64,
@@ -362,7 +362,7 @@ fn write_projection_checkpoint(
     Ok(())
 }
 
-/// private port of `_project_brain.py::_ordered_work_items`; shared owner: project_brain
+/// private port of `_project_brain::_ordered_work_items`; shared owner: project_brain
 fn ordered_work_items(items: Vec<Map<String, Value>>) -> OpResult<Vec<Value>> {
     let mut active = Vec::new();
     let mut terminal = Vec::new();
@@ -420,7 +420,7 @@ fn merge_immutable_rows(
     Ok(rows.into_iter().map(|(_, item)| Value::Object(item)).collect())
 }
 
-/// private port of `_project_brain.py::_merge_relinked_projections`; shared owner: project_brain
+/// private port of `_project_brain::_merge_relinked_projections`; shared owner: project_brain
 fn merge_relinked_projections(
     owner_user_id: i64,
     project_key: &str,
@@ -596,7 +596,7 @@ fn merge_relinked_projections(
     Ok(merged)
 }
 
-/// private port of `_project_brain.py::_project_brain_relink_scope`; shared owner: project_brain
+/// private port of `_project_brain::_project_brain_relink_scope`; shared owner: project_brain
 fn project_brain_relink_scope(
     session: &Session<'_>,
     owner_user_id: i64,

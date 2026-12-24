@@ -1,12 +1,78 @@
-//! Token estimation, image dimension probing, overflow parsing & context limits (`_tokens.py`).
+//! Token estimation, image dimension probing, overflow parsing & context limits (`_tokens`).
 
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use base64::Engine as _;
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::common::{estimate_msg_tokens, image_block_tokens};
+use crate::common::{estimate_audio_tokens, estimate_msg_tokens, image_block_tokens, sha256_hex};
+
+pub const AUDIO_TOKEN_CACHE_SIZE: usize = 32;
+pub const AUDIO_TOKENS_PER_SECOND: f64 = 10.0;
+
+/// Bounded 32-entry LRU cache for audio token estimates (matches `_tokens._audio_token_cache`).
+#[derive(Default)]
+pub struct AudioTokenCache {
+    entries: VecDeque<(String, usize)>,
+}
+
+fn extract_audio_payload(block: &Value) -> &str {
+    let Some(obj) = block.as_object() else {
+        return "";
+    };
+    if let Some(inner) = obj.get("input_audio").and_then(Value::as_object) {
+        return inner.get("data").and_then(Value::as_str).unwrap_or("");
+    }
+    if let Some(url) = obj.get("audio_url").and_then(Value::as_str) {
+        if url
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+        {
+            if let Some((_, data)) = url.split_once(',') {
+                return data;
+            }
+        }
+    }
+    ""
+}
+
+impl AudioTokenCache {
+    pub fn estimate(&mut self, block: &Value) -> usize {
+        let payload = extract_audio_payload(block);
+        if payload.is_empty() {
+            return 0;
+        }
+        let key = sha256_hex(payload.as_bytes());
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            if let Some(entry) = self.entries.remove(pos) {
+                let val = entry.1;
+                self.entries.push_back(entry);
+                return val;
+            }
+        }
+        let val = estimate_audio_tokens(block);
+        self.entries.push_back((key, val));
+        while self.entries.len() > AUDIO_TOKEN_CACHE_SIZE {
+            self.entries.pop_front();
+        }
+        val
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 pub const DEFAULT_CONTEXT_LIMIT: i64 = 1_000_000;
 pub const OUTPUT_RESERVE: i64 = 128_000;
@@ -236,9 +302,11 @@ pub fn parse_context_overflow(error_text: &str) -> (Option<i64>, Option<i64>) {
 }
 
 pub fn usable_context(context_limit: i64, output_reserve: i64, compaction_reserve: i64) -> i64 {
-    let raw = context_limit - output_reserve - compaction_reserve;
+    let raw = context_limit
+        .saturating_sub(output_reserve)
+        .saturating_sub(compaction_reserve);
     let floor = ((context_limit as f64) * MIN_USABLE_RATIO) as i64;
-    raw.max(floor)
+    raw.max(floor).max(0)
 }
 
 pub fn build_context_policy(

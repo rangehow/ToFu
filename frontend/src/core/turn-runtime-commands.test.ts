@@ -33,6 +33,17 @@ function snapshot(): ConversationSyncSnapshot {
     heartbeatIntervalMs: 15000, settings: {}, turns: [turn()], attempts: [], queueItems: [] };
 }
 
+it('accepts the engine settlement finish reason and usage', () => {
+  const record = turn();
+  record.settlement = assertConversationSyncSchema('TurnSettlement', {
+    outcome: 'failed', cause: 'ingested', finishReason: 'error',
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+  });
+  const decoded = assertConversationSyncSchema<TurnRecord>('TurnRecord', record);
+  expect(decoded.settlement.finishReason).toBe('error');
+  expect(decoded.settlement.usage).toEqual({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+});
+
 function acknowledgement(withAttempt = false) {
   const acceptedTurn = turn(2);
   if (withAttempt) {
@@ -381,4 +392,68 @@ it('does not allocate a new runtime for late failure cleanup or an ownerless abo
   await expect(f.runtime.abortConversation(f.conversation)).resolves.toBeNull();
   expect(f.runtime.readRuntimeState('conv')).toBeNull();
   expect(f.api.abortAttempt).not.toHaveBeenCalled();
+});
+
+it('sends the confirmed suffix and revision without changing the conversation config', async () => {
+  const f = fixture();
+  await f.runtime.hydrateConversation(f.conversation);
+  f.api.createAttempt.mockResolvedValue(acknowledgement(true));
+  const config = { model: 'fixture' };
+
+  await f.runtime.operateConversation(f.conversation, 'turn', 'regenerate', config, {
+    discardLaterTurnIds: ['later'],
+    discardLaterTurnsReviewRevision: 2,
+  });
+
+  expect(f.api.createAttempt).toHaveBeenCalledWith('conv', 'turn', expect.objectContaining({
+    discardLaterTurnIds: ['later'],
+    config: { model: 'fixture', discardLaterTurnsReviewRevision: 2 },
+  }));
+  expect(config).toEqual({ model: 'fixture' });
+});
+
+it('echoes the advertised resume anchor when operating a settled continue', async () => {
+  const f = fixture();
+  const interrupted = turn(3);
+  interrupted.status = 'interrupted';
+  interrupted.settlement = { resumeOptions: [
+    { operation: 'continue', anchor: { type: 'replay_only', contentChars: 0 } },
+  ] };
+  f.api.snapshot.mockResolvedValueOnce({ ...snapshot(), turns: [interrupted] });
+  await f.runtime.hydrateConversation(f.conversation);
+  f.api.createAttempt.mockResolvedValue(acknowledgement(true));
+
+  await f.runtime.operateConversation(f.conversation, 'turn', 'continue', {}, {
+    commandId: 'continue:turn:3',
+  });
+
+  expect(f.api.createAttempt).toHaveBeenCalledWith('conv', 'turn', expect.objectContaining({
+    operation: 'continue',
+    resumeAnchor: { type: 'replay_only', contentChars: 0 },
+  }));
+});
+
+it.each([
+  ['undo', 'undoing', 'undoFileChanges'],
+  ['redo', 'redoing', 'redoFileChanges'],
+] as const)('resumes only the exact saved %s quote', async (operation, state, api) => {
+  const f = fixture();
+  const pending = turn(8);
+  const request = { commandId: 'original-file-command', expectedProjectionRevision: 7 };
+  pending.projection.fileChanges = {
+    blockId: 'files', count: 1, taskId: 'conversation-attempt:attempt', state,
+    commandId: request.commandId, undoAvailable: false, effect: { resumeRequest: request },
+    files: [{ path: 'test.txt' }],
+  };
+  f.api.snapshot.mockResolvedValueOnce({ ...snapshot(), turns: [pending] });
+  await f.runtime.hydrateConversation(f.conversation);
+  await expect(f.runtime.mutateConversationFileChanges(
+    f.conversation, 'turn', operation, { ...request, commandId: 'prior-command' },
+  )).rejects.toThrow();
+  expect(f.api[api]).not.toHaveBeenCalled();
+
+  f.api[api].mockResolvedValueOnce(acknowledgement());
+  await f.runtime.mutateConversationFileChanges(f.conversation, 'turn', operation, request);
+  expect(f.api[api]).toHaveBeenCalledOnce();
+  expect(f.api[api]).toHaveBeenCalledWith('conv', 'turn', request);
 });

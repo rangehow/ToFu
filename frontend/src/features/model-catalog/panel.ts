@@ -9,6 +9,7 @@
  */
 
 import './model-catalog.css';
+import { errorMessage as coreErrorMessage } from '../../api/errors';
 import { brandIconHtml } from '../../core/model-brand-icons';
 import {
   createModelCapabilityTaxonomy,
@@ -17,7 +18,14 @@ import {
 import { featureRegistry } from '../../feature-registry';
 import { _i18nLang, t } from '../../i18n';
 import { modelPricePresentation } from '../settings/model-price-localization';
-import { fetchAaScores, refreshAaScores, saveAaKey } from './api';
+import {
+  fetchAaScores,
+  fetchCatalogSyncStatus,
+  refreshAaScores,
+  saveAaKey,
+  syncCloudCatalog,
+} from './api';
+import type { CatalogSyncStatus } from '../../api/model-catalog-bundle.generated';
 import {
   capabilityLabel,
   formatMediaRate,
@@ -61,6 +69,35 @@ let aaBusy = false;
 let aaGuideOpen = false;
 let aaError = '';
 let aaRequestGeneration = 0;
+type ExtendedCatalogSyncStatus = CatalogSyncStatus & {
+  feed_status?: string | null;
+  feed_configured?: boolean;
+};
+
+type ExtendedCatalogSyncOutcome =
+  | 'updated'
+  | 'not_modified'
+  | 'offline_fallback'
+  | 'builtin_with_live_registries'
+  | 'discovered'
+  | 'settings_updated';
+
+type ExtendedCatalogSyncResult = {
+  sync_outcome: ExtendedCatalogSyncOutcome;
+  changed: boolean;
+  discovered_models?: number;
+  upgraded_models: number;
+  confirmed_offerings: number;
+  revision?: number | null;
+  status: ExtendedCatalogSyncStatus;
+};
+
+let catalogStatus: ExtendedCatalogSyncStatus | null = null;
+let catalogLoaded = false;
+let catalogSyncing = false;
+let catalogNotice = '';
+let catalogError = '';
+let catalogRequestGeneration = 0;
 /** Selected kind chip; null shows every kind. */
 let kindFilter: string | null = null;
 
@@ -143,7 +180,7 @@ function renderParetoEntry(groups: VendorGroup[]): HTMLElement {
     + '<span class="stg-mc-pareto-entry-text">'
     + `<strong>成本 × AA Index${aaIndexVersionSuffix(activeAa?.index_version)}</strong>`
     + `<span>${points.length >= 2
-      ? `${points.length} 个模型 · 官方价格 · Pareto 前沿`
+      ? `${points.length} 个模型 / 思考档位 · 官方价格 · Pareto 前沿`
       : t('modelCatalog.aa.chartWaiting')}</span></span>`
     + '<svg class="stg-mc-pareto-entry-chevron" viewBox="0 0 24 24" aria-hidden="true">'
     + '<path d="M9 5l7 7-7 7"/></svg>';
@@ -207,8 +244,164 @@ function aaKeySourceLabel(): string | null {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  return String(error || t('modelCatalog.aa.unknownError'));
+  return coreErrorMessage(error, t('modelCatalog.aa.unknownError'));
+}
+
+function formatSyncTimestamp(epochSeconds: number | null | undefined): string {
+  if (!epochSeconds || !Number.isFinite(epochSeconds)) return '—';
+  try {
+    return new Date(epochSeconds * 1000).toLocaleString(_i18nLang || undefined, {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return new Date(epochSeconds * 1000).toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+async function loadCloudCatalogStatus(): Promise<void> {
+  const generation = ++catalogRequestGeneration;
+  try {
+    const status = await fetchCatalogSyncStatus();
+    if (generation !== catalogRequestGeneration) return;
+    catalogStatus = status;
+    catalogLoaded = true;
+    render();
+  } catch {
+    if (generation !== catalogRequestGeneration) return;
+    catalogLoaded = true;
+  }
+}
+
+async function triggerCloudCatalogSync(): Promise<void> {
+  if (catalogSyncing) return;
+  const generation = ++catalogRequestGeneration;
+  catalogSyncing = true;
+  catalogError = '';
+  catalogNotice = '';
+  render();
+  try {
+    const result = (await syncCloudCatalog()) as unknown as ExtendedCatalogSyncResult;
+    if (generation !== catalogRequestGeneration) return;
+    catalogStatus = result.status;
+    catalogLoaded = true;
+    if (result.sync_outcome === 'updated') {
+      catalogNotice = t('modelCatalog.cloud.updatedNotice', {
+        version: result.status.catalog_version || '—',
+        models: result.upgraded_models,
+        offerings: result.confirmed_offerings,
+      });
+      const bridge = featureRegistry as unknown as {
+        _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+        _invalidateModelCatalogAaScores?: () => void;
+        _renderModelRoutingTabs?: () => void;
+      };
+      if (typeof bridge._loadModelRoutingAuthority === 'function') {
+        await bridge._loadModelRoutingAuthority(false);
+        bridge._invalidateModelCatalogAaScores?.();
+        bridge._renderModelRoutingTabs?.();
+      }
+    } else if (result.sync_outcome === 'discovered') {
+      catalogNotice = t('modelCatalog.cloud.builtinLiveDiscoveredNotice', {
+        discovered: Number(result.discovered_models ?? 0),
+        upgraded: result.upgraded_models,
+        offerings: result.confirmed_offerings,
+      });
+      const bridge = featureRegistry as unknown as {
+        _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+        _invalidateModelCatalogAaScores?: () => void;
+        _renderModelRoutingTabs?: () => void;
+      };
+      if (typeof bridge._loadModelRoutingAuthority === 'function') {
+        await bridge._loadModelRoutingAuthority(false);
+        bridge._invalidateModelCatalogAaScores?.();
+        bridge._renderModelRoutingTabs?.();
+      }
+    } else if (result.sync_outcome === 'builtin_with_live_registries') {
+      catalogNotice = t('modelCatalog.cloud.builtinLiveNotice');
+    } else if (result.sync_outcome === 'not_modified') {
+      catalogNotice = t('modelCatalog.cloud.upToDateNotice', {
+        version: result.status.catalog_version || t('modelCatalog.cloud.sourceBuiltin'),
+      });
+    } else {
+      catalogNotice = t('modelCatalog.cloud.offlineFallbackNotice');
+    }
+  } catch (error) {
+    if (generation !== catalogRequestGeneration) return;
+    catalogError = errorMessage(error);
+  } finally {
+    if (generation === catalogRequestGeneration) {
+      catalogSyncing = false;
+      render();
+    }
+  }
+}
+
+function renderCloudCatalogBar(): HTMLElement {
+  const bar = element('section', 'stg-mc-cloud-bar');
+  const isCloud = catalogStatus?.source === 'cloud_overlay';
+  const main = element('div', 'stg-mc-cloud-main');
+  const titleRow = element('div', 'stg-mc-cloud-title-row');
+  titleRow.appendChild(element('strong', 'stg-mc-cloud-title', t('modelCatalog.cloud.title')));
+  const isBuiltinLive = !isCloud && catalogStatus?.feed_status === 'builtin_with_live_registries';
+  const sourcePill = element(
+    'span',
+    `stg-mc-cloud-pill ${isCloud ? 'is-cloud' : 'is-builtin'}`,
+    isCloud
+      ? t('modelCatalog.cloud.sourceCloud', { version: catalogStatus?.catalog_version || '—' })
+      : isBuiltinLive
+        ? t('modelCatalog.cloud.sourceBuiltinLive')
+        : t('modelCatalog.cloud.sourceBuiltin'),
+  );
+  titleRow.appendChild(sourcePill);
+  if (isCloud && catalogStatus?.signature_verified) {
+    const verified = element('span', 'stg-mc-cloud-pill is-verified', t('modelCatalog.cloud.verifiedBadge'));
+    if (catalogStatus.verified_key_id) verified.title = catalogStatus.verified_key_id;
+    titleRow.appendChild(verified);
+  }
+  const metaParts: string[] = [];
+  if (catalogStatus) {
+    metaParts.push(t('modelCatalog.cloud.countsDetail', {
+      models: catalogStatus.model_count,
+      pricing: catalogStatus.pricing_count,
+    }));
+    if (typeof catalogStatus.provider_template_count === 'number'
+        && catalogStatus.provider_template_count > 0) {
+      metaParts.push(t('modelCatalog.cloud.templatesCount', {
+        count: catalogStatus.provider_template_count,
+      }));
+    }
+    if (catalogStatus.synced_at) {
+      metaParts.push(t('modelCatalog.cloud.syncedAt', {
+        time: formatSyncTimestamp(catalogStatus.synced_at),
+      }));
+    }
+  } else {
+    metaParts.push(t('modelCatalog.cloud.subtitle'));
+  }
+  main.append(titleRow, element('span', 'stg-mc-cloud-meta', metaParts.join(' · ')));
+  if (catalogNotice) {
+    main.appendChild(element('span', 'stg-mc-cloud-notice', catalogNotice));
+  } else if (catalogError) {
+    main.appendChild(element('span', 'stg-mc-cloud-error', catalogError));
+  } else if (catalogStatus?.last_error) {
+    main.appendChild(element('span', 'stg-mc-cloud-error', catalogStatus.last_error));
+  }
+  const button = element(
+    'button',
+    'stg-mc-cloud-sync-btn',
+    catalogSyncing ? t('modelCatalog.cloud.syncing') : t('modelCatalog.cloud.syncNow'),
+  );
+  button.type = 'button';
+  button.disabled = catalogSyncing;
+  button.addEventListener('click', () => {
+    void triggerCloudCatalogSync();
+  });
+  bar.append(main, button);
+  return bar;
 }
 
 async function loadAa(): Promise<void> {
@@ -406,9 +599,19 @@ function renderModel(row: ModelCatalogRow, editors: Map<string, HTMLElement>): H
   title.appendChild(element('strong', 'stg-mc-model-name', row.displayName));
   if (row.kind !== 'chat') title.appendChild(renderKindBadge(row.kind));
   const brief = element('div', 'stg-mc-model-brief');
-  if (row.registrationState && row.registrationState !== 'ready') {
-    const state = element('span', 'stg-mc-meta', t(row.registrationState === 'disabled'
-      ? 'modelCatalog.registrationDisabled' : 'modelCatalog.registrationPending'));
+  if (row.registrationState === 'disabled') {
+    const state = element('span', 'stg-mc-prov-pill stg-mc-prov-pill--pending', t('modelCatalog.registrationDisabled'));
+    state.title = (row.registrationIssues ?? []).join('; ');
+    brief.appendChild(state);
+  } else if (row.registrationState && row.registrationState !== 'ready') {
+    const isUpstream = row.metadataProvenance === 'upstream_reported';
+    const state = element(
+      'span',
+      isUpstream
+        ? 'stg-mc-prov-pill stg-mc-prov-pill--upstream'
+        : 'stg-mc-prov-pill stg-mc-prov-pill--pending',
+      t(isUpstream ? 'modelCatalog.provenanceUpstream' : 'modelCatalog.provenancePending'),
+    );
     state.title = (row.registrationIssues ?? []).join('; ');
     brief.appendChild(state);
   }
@@ -446,10 +649,19 @@ function renderModel(row: ModelCatalogRow, editors: Map<string, HTMLElement>): H
 
   const detail = element('div', 'stg-mc-model-detail');
   const facts = element('div', 'stg-mc-model-facts');
+  const provenanceLabel = row.registrationState === 'ready' || row.metadataProvenance === 'official_catalog'
+    ? t('modelCatalog.provenanceOfficial')
+    : row.metadataProvenance === 'upstream_reported'
+      ? t('modelCatalog.provenanceUpstream')
+      : t('modelCatalog.provenancePending');
   facts.append(
     renderMetric('模型 ID', identity, 'id'),
     renderMetric('生命周期', row.lifecycle || 'stable'),
+    renderMetric(t('modelCatalog.provenanceLabel'), provenanceLabel),
   );
+  if (row.maxOutputTokens && row.maxOutputTokens > 0 && !media) {
+    facts.append(renderMetric(t('modelCatalog.maxOutputLabel'), formatContextWindow(row.maxOutputTokens)));
+  }
   detail.appendChild(facts);
   if (row.aa && row.kind === 'chat') {
     detail.appendChild(element(
@@ -461,6 +673,36 @@ function renderModel(row: ModelCatalogRow, editors: Map<string, HTMLElement>): H
         agentic: row.aa.agentic == null ? '—' : Number(row.aa.agentic.toFixed(1)),
       }),
     ));
+    const variants = (row.aa.variants ?? [])
+      .filter((variant) => variant.intelligence !== null && variant.intelligence !== undefined);
+    if (variants.length > 1) {
+      const effortName = (effort: string | null, aaName: string): string => {
+        if (!effort) return aaName;
+        if (effort === 'non_reasoning') return 'Non-reasoning';
+        if (effort === 'xhigh') return 'Xhigh';
+        return effort.charAt(0).toUpperCase() + effort.slice(1);
+      };
+      const ladder = variants
+        .map((variant) => (
+          `${effortName(variant.effort, variant.aa_name)} ${Number(Number(variant.intelligence).toFixed(1))}`
+        ))
+        .join(' · ');
+      const ladderLine = element('p', 'stg-mc-score-source stg-mc-score-ladder', ladder);
+      ladderLine.title = t('modelCatalog.aa.sourceTitle');
+      detail.appendChild(ladderLine);
+    }
+    if (row.aa.cost_per_task != null || row.aa.total_cost != null) {
+      const parts: string[] = [];
+      if (row.aa.cost_per_task != null) {
+        parts.push(`AA 单任务成本 $${Number(row.aa.cost_per_task.toFixed(2))}`);
+      }
+      if (row.aa.total_cost != null) {
+        parts.push(`Intelligence Index 总成本 $${Math.round(row.aa.total_cost)}`);
+      }
+      const costLine = element('p', 'stg-mc-score-source stg-mc-score-cost', parts.join(' · '));
+      costLine.title = t('modelCatalog.aa.sourceTitle');
+      detail.appendChild(costLine);
+    }
   }
   if (row.capabilities.length) {
     const capabilities = element('div', 'stg-mc-capabilities');
@@ -649,6 +891,12 @@ function render(): void {
   const groups = filteredGroups(filterGroupsByKind(allGroups, kindFilter));
   const input = document.getElementById('stgModelCatalogSearch') as HTMLInputElement | null;
   if (input && input.value !== searchQuery) input.value = searchQuery;
+  // When the Settings Models tab mounts its unified Auto-Discovery + Cloud
+  // Catalog bar (#stgModelAutoDiscoveryBar) above #stgModelCatalog, avoid
+  // rendering a duplicate cloud-catalog strip inside the panel.
+  if (!document.getElementById('stgModelAutoDiscoveryBar')) {
+    root.appendChild(renderCloudCatalogBar());
+  }
   // AA scores and the cost frontier describe conversation models.
   if (!searchQuery && (!kindFilter || kindFilter === 'chat')) {
     const topStrip = element('div', 'stg-mc-top-strip');
@@ -692,6 +940,9 @@ export function renderModelCatalogPanel(documentValue: ModelCatalogDocument,
   stageReasoning = onStageReasoning;
   activeDocument = documentValue;
   render();
+  if (!catalogLoaded && !catalogSyncing && !document.getElementById('stgModelAutoDiscoveryBar')) {
+    void loadCloudCatalogStatus();
+  }
   if (!aaLoaded && !aaBusy) void loadAa();
 }
 
@@ -725,5 +976,11 @@ export function destroyModelCatalogPanel(): void {
   aaBusy = false;
   aaGuideOpen = false;
   aaError = '';
+  catalogRequestGeneration += 1;
+  catalogStatus = null;
+  catalogLoaded = false;
+  catalogSyncing = false;
+  catalogNotice = '';
+  catalogError = '';
   container()?.replaceChildren();
 }

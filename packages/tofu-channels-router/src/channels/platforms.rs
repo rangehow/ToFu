@@ -6,13 +6,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::net::{ip_is_public, is_loopback_or_mapped};
 use url::Url;
 
 use crate::channels::contracts::channels_contract;
 use crate::channels::github::parse_time_ms;
 use crate::channels::model::{bot_channels, session_owns_status};
 use crate::channels::runtime::safe_media_name;
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str, py_str_or_empty};
 
 fn wechat_cfg() -> &'static Value {
@@ -860,15 +861,7 @@ pub fn wecom_normalize(body: &Value) -> Value {
     };
     if obj
         .get("compat_info")
-        .map(|v| match v {
-            Value::Null => false,
-            Value::Bool(b) => *b,
-            Value::String(s) => !s.is_empty(),
-            Value::Array(a) => !a.is_empty(),
-            Value::Object(m) => !m.is_empty(),
-            Value::Number(n) => n.as_i64() != Some(0),
-        })
-        .unwrap_or(false)
+        .is_some_and(tofu_contracts::py_compat::py_truthy)
     {
         return Value::Null;
     }
@@ -922,6 +915,10 @@ pub fn wecom_normalize(body: &Value) -> Value {
     })
 }
 
+pub fn wecom_is_auth_errcode(errcode: i64) -> bool {
+    matches!(errcode, 40001 | 40014 | 42001 | 93000)
+}
+
 pub fn wecom_classify_send_frame(frame: Option<&Value>) -> Value {
     let Some(fobj) = frame.and_then(Value::as_object) else {
         return json!({
@@ -939,6 +936,8 @@ pub fn wecom_classify_send_frame(frame: Option<&Value>) -> Value {
         .unwrap_or_default();
     let err_kind = if code.map(|c| rate_codes.contains(&c)).unwrap_or(false) {
         "rate_limited"
+    } else if code.map(wecom_is_auth_errcode).unwrap_or(false) {
+        "auth_failed"
     } else {
         "invalid_input"
     };
@@ -952,6 +951,446 @@ pub fn wecom_classify_send_frame(frame: Option<&Value>) -> Value {
         "ok": false,
         "error": { "code": err_kind, "message": msg },
     })
+}
+
+// ── Feishu / Lark normalization & error classification ─────────────────────
+
+pub fn feishu_is_token_expired_code(code: i64) -> bool {
+    let configured = channels_contract()["x-feishu"]["tokenExpiredCodes"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_i64).any(|c| c == code))
+        .unwrap_or(false);
+    configured || matches!(code, 99991663 | 99991661 | 99991668)
+}
+
+pub fn feishu_classify_api_error(status: u16, code: i64, msg: &str) -> (&'static str, String) {
+    let detail = if msg.trim().is_empty() {
+        format!("Feishu API error (HTTP {status}, code {code})")
+    } else {
+        format!("{code} {}", msg.trim())
+    };
+    if matches!(status, 401 | 403) || feishu_is_token_expired_code(code) {
+        return ("auth_failed", detail);
+    }
+    if status == 429 || matches!(code, 99991400 | 11232) {
+        return ("rate_limited", detail);
+    }
+    if matches!(status, 400 | 404 | 422) || matches!(code, 230001 | 230002 | 230006 | 230027) {
+        return ("invalid_input", detail);
+    }
+    ("unknown", detail)
+}
+
+/// Normalize a Feishu `im.message.receive_v1` webhook or WS event payload.
+pub fn feishu_normalize_event(payload: &Value) -> Value {
+    let event = payload.get("event").unwrap_or(payload);
+    let Some(msg) = event.get("message").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let sender_obj = event.get("sender").and_then(Value::as_object);
+    let sender_type = sender_obj
+        .and_then(|s| s.get("sender_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("user");
+    if sender_type == "app" || sender_type == "bot" {
+        return Value::Null;
+    }
+    let sender_id_obj = sender_obj
+        .and_then(|s| s.get("sender_id"))
+        .and_then(Value::as_object);
+    let sender = [
+        py_str_or_empty(sender_id_obj.and_then(|i| i.get("open_id"))),
+        py_str_or_empty(sender_id_obj.and_then(|i| i.get("user_id"))),
+        py_str_or_empty(sender_id_obj.and_then(|i| i.get("union_id"))),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let message_id = py_str_or_empty(msg.get("message_id"));
+    if sender.is_empty() || message_id.is_empty() {
+        return Value::Null;
+    }
+    let chat_type = msg
+        .get("chat_type")
+        .and_then(Value::as_str)
+        .unwrap_or("p2p");
+    let is_group = chat_type != "p2p";
+    let chat_id = py_str_or_empty(msg.get("chat_id"));
+    let peer = if is_group {
+        if chat_id.is_empty() {
+            return Value::Null;
+        }
+        chat_id.clone()
+    } else {
+        sender.clone()
+    };
+    let msg_type = msg
+        .get("message_type")
+        .and_then(Value::as_str)
+        .unwrap_or("text");
+    let raw_content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+    let parsed_content: Value = serde_json::from_str(raw_content).unwrap_or(Value::Null);
+    let text = match msg_type {
+        "text" => {
+            if parsed_content.is_object() {
+                parsed_content
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            } else {
+                raw_content.trim().to_string()
+            }
+        }
+        "post" => {
+            let mut parts = Vec::new();
+            if let Some(title) = parsed_content
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(title.trim().to_string());
+            }
+            if let Some(rows) = parsed_content.get("content").and_then(Value::as_array) {
+                for row in rows {
+                    let line: String = row
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|elem| elem.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("");
+                    if !line.trim().is_empty() {
+                        parts.push(line.trim().to_string());
+                    }
+                }
+            }
+            parts.join("\n")
+        }
+        other => format!("[{other}]"),
+    };
+    let created_ms = msg.get("create_time").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
+    let sent_at_s = created_ms.map(|ms| {
+        if ms > 10_000_000_000 {
+            ms.div_euclid(1000)
+        } else {
+            ms
+        }
+    });
+    let parent_id = py_str_or_empty(msg.get("parent_id"));
+    let mut mentioned_ids: Vec<String> = Vec::new();
+    let mut mentions_all = false;
+    if let Some(mentions) = msg.get("mentions").and_then(Value::as_array) {
+        for m in mentions {
+            let key = py_str_or_empty(m.get("key"));
+            if key == "@_all" {
+                mentions_all = true;
+            }
+            if let Some(id_obj) = m.get("id").and_then(Value::as_object) {
+                let mid = py_str_or_empty(id_obj.get("open_id"));
+                if !mid.is_empty() {
+                    mentioned_ids.push(mid);
+                }
+            }
+        }
+    }
+    json!({
+        "kind": if is_group { "gid" } else { "uid" },
+        "peer": peer,
+        "sender": sender,
+        "sender_name": sender,
+        "message_id": message_id,
+        "text": text,
+        "title": if !chat_id.is_empty() && is_group { chat_id.as_str() } else { "飞书" },
+        "sent_at_s": sent_at_s,
+        "mentioned_ids": mentioned_ids,
+        "mentions_all": mentions_all,
+        "quote_message_id": parent_id,
+        "reply": {
+            "receiveIdType": if is_group { "chat_id" } else { "open_id" },
+            "chatId": chat_id,
+            "messageId": message_id,
+        },
+    })
+}
+
+// ── Telegram Bot API normalization & error classification ──────────────────
+
+pub fn telegram_classify_api_error(status: u16, description: &str) -> (&'static str, String) {
+    let desc = description.trim();
+    let detail = if desc.is_empty() {
+        format!("Telegram API HTTP {status}")
+    } else {
+        format!("HTTP {status}: {desc}")
+    };
+    if status == 401 {
+        return ("auth_failed", detail);
+    }
+    if status == 429 {
+        return ("rate_limited", detail);
+    }
+    if status == 403 {
+        return ("forbidden", detail);
+    }
+    if status == 400 {
+        return ("invalid_input", detail);
+    }
+    ("unknown", detail)
+}
+
+/// Normalize one Telegram `Update` object from `getUpdates`.
+pub fn telegram_normalize_update(update: &Value) -> Value {
+    let Some(msg) = update
+        .get("message")
+        .or_else(|| update.get("edited_message"))
+        .or_else(|| update.get("channel_post"))
+        .or_else(|| update.get("edited_channel_post"))
+        .and_then(Value::as_object)
+    else {
+        return Value::Null;
+    };
+    let from = msg.get("from").and_then(Value::as_object);
+    if from
+        .and_then(|f| f.get("is_bot"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Value::Null;
+    }
+    let sender_chat = msg.get("sender_chat").and_then(Value::as_object);
+    let chat = msg.get("chat").and_then(Value::as_object);
+    let chat_id = py_str_or_empty(chat.and_then(|c| c.get("id")));
+    let sender = [
+        py_str_or_empty(from.and_then(|f| f.get("id"))),
+        py_str_or_empty(sender_chat.and_then(|c| c.get("id"))),
+        chat_id.clone(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let message_id = py_str_or_empty(msg.get("message_id"));
+    if sender.is_empty() || chat_id.is_empty() || message_id.is_empty() {
+        return Value::Null;
+    }
+    let chat_type = chat
+        .and_then(|c| c.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("private");
+    let is_group = chat_type != "private";
+    let text = msg
+        .get("text")
+        .or_else(|| msg.get("caption"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let sender_name = {
+        let first = py_str_or_empty(from.and_then(|f| f.get("first_name")));
+        let last = py_str_or_empty(from.and_then(|f| f.get("last_name")));
+        let uname = py_str_or_empty(from.and_then(|f| f.get("username")));
+        let sc_title = py_str_or_empty(sender_chat.and_then(|c| c.get("title")));
+        let full = format!("{first} {last}").trim().to_string();
+        if !full.is_empty() {
+            full
+        } else if !uname.is_empty() {
+            format!("@{uname}")
+        } else if !sc_title.is_empty() {
+            sc_title
+        } else {
+            sender.clone()
+        }
+    };
+    let title = py_str_or_empty(chat.and_then(|c| c.get("title")));
+    let sent_at_s = msg.get("date").and_then(Value::as_i64);
+    let quote_id = py_str_or_empty(
+        msg.get("reply_to_message")
+            .and_then(|r| r.get("message_id")),
+    );
+    json!({
+        "kind": if is_group { "gid" } else { "uid" },
+        "peer": chat_id,
+        "sender": sender,
+        "sender_name": sender_name,
+        "message_id": message_id,
+        "text": text,
+        "title": if !title.is_empty() { title } else { sender_name.clone() },
+        "sent_at_s": sent_at_s,
+        "quote_message_id": quote_id,
+        "reply": { "chatId": chat_id, "messageId": message_id },
+    })
+}
+
+// ── Generic Webhook normalization & URL validation ─────────────────────────
+
+pub fn webhook_validate_target_url(raw: &str, allow_loopback: bool) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        RpcError::channel(
+            "invalid_update",
+            "Webhook target URL must be a valid https:// URL",
+        )
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Webhook target URL must not contain credentials",
+        ));
+    }
+    let host_raw = parsed.host_str().unwrap_or("");
+    let host = host_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Webhook target URL must include a host",
+        ));
+    }
+    let parsed_ip = host.parse::<std::net::IpAddr>().ok();
+    let is_loopback = host == "localhost"
+        || host.ends_with(".localhost")
+        || parsed_ip.is_some_and(is_loopback_or_mapped);
+    let scheme_ok =
+        parsed.scheme() == "https" || (allow_loopback && parsed.scheme() == "http" && is_loopback);
+    if !scheme_ok {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Webhook target URL must use https://",
+        ));
+    }
+    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".home.arpa") {
+        return Err(RpcError::channel(
+            "invalid_update",
+            format!("Webhook target host {host} is blocked by SSRF policy"),
+        ));
+    }
+    if is_loopback {
+        if !allow_loopback {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Webhook target loopback host {host} is blocked by SSRF policy"),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Some(ip) = parsed_ip {
+        if !ip_is_public(ip) {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Webhook target IP {ip} is blocked by SSRF policy"),
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Normalize an inbound JSON payload posted to `/api/v4/channels/webhook/inbound`.
+pub fn webhook_normalize_inbound(payload: &Value) -> Value {
+    let Some(obj) = payload.as_object() else {
+        return Value::Null;
+    };
+    let sender = [
+        py_str_or_empty(obj.get("senderId")),
+        py_str_or_empty(obj.get("sender_id")),
+        py_str_or_empty(obj.get("sender")),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let peer = [
+        py_str_or_empty(obj.get("peer")),
+        py_str_or_empty(obj.get("threadId")),
+        py_str_or_empty(obj.get("chatId")),
+        sender.clone(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let message_id = [
+        py_str_or_empty(obj.get("messageId")),
+        py_str_or_empty(obj.get("message_id")),
+        py_str_or_empty(obj.get("id")),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let text = py_str_or_empty(obj.get("text")).trim().to_string();
+    if sender.is_empty() || peer.is_empty() || message_id.is_empty() {
+        return Value::Null;
+    }
+    let kind = match obj.get("kind").and_then(Value::as_str) {
+        Some("gid" | "group") => "gid",
+        _ => "uid",
+    };
+    let sender_name = [
+        py_str_or_empty(obj.get("senderName")),
+        py_str_or_empty(obj.get("sender_name")),
+        sender.clone(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let title = [py_str_or_empty(obj.get("title")), sender_name.clone()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let sent_at_s = obj
+        .get("sentAtS")
+        .or_else(|| obj.get("sent_at_s"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            obj.get("sentAtMs")
+                .or_else(|| obj.get("sent_at_ms"))
+                .and_then(Value::as_i64)
+                .map(|ms| ms.div_euclid(1000))
+        });
+    json!({
+        "kind": kind,
+        "peer": peer,
+        "sender": sender,
+        "sender_name": sender_name,
+        "message_id": message_id,
+        "text": text,
+        "title": title,
+        "sent_at_s": sent_at_s,
+        "reply": obj.get("reply").cloned().unwrap_or_else(|| json!({})),
+    })
+}
+
+/// Strongly-typed bot session binding tuple (replaces `channels.bots.session_binding`).
+pub fn bots_session_binding(account: &Value) -> Value {
+    json!([
+        account.get("appId").cloned().unwrap_or(Value::Null),
+        account
+            .pointer("/credential/name")
+            .cloned()
+            .unwrap_or(Value::Null),
+        account.get("apiBaseUrl").cloned().unwrap_or(Value::Null),
+        account
+            .pointer("/login/qrcode")
+            .cloned()
+            .unwrap_or(Value::Null),
+    ])
+}
+
+/// Strongly-typed case/whitespace-insensitive pairing code comparison
+/// (replaces `channels.bots.code_matches`).
+pub fn bots_code_matches(text: &str, code: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_uppercase()
+    };
+    let clean_code = norm(code);
+    !clean_code.is_empty() && norm(text) == clean_code
 }
 
 // ── Bot account update validation & transition ──────────────────────────────
@@ -1018,12 +1457,9 @@ pub fn bots_validate_update(
             }
         }
     }
-    let label = match channel {
-        "wecom" => "企业微信",
-        "qq" => "QQ",
-        "wechat" => "微信",
-        _ => channel,
-    };
+    let label = crate::channels::registry::lookup(channel)
+        .map(|spec| spec.label)
+        .unwrap_or_else(|| channel.to_string());
     if channel == "wechat"
         && (uobj.contains_key("appId") || uobj.contains_key("secret") || uobj.contains_key("pair"))
     {
@@ -1066,7 +1502,8 @@ pub fn bots_validate_update(
                 format!("Disable the {label} account before changing its app ID"),
             ));
         }
-        let cleaned = validate_text_field(raw_app, "appId", 128)?;
+        let max_len = if channel == "webhook" { 512 } else { 128 };
+        let cleaned = validate_text_field(raw_app, "appId", max_len)?;
         app_id = Some(cleaned);
     }
     let mut secret: Option<String> = None;
@@ -1137,7 +1574,13 @@ pub fn bots_apply_update(payload: &Value) -> Result<Value, RpcError> {
         })
     };
 
-    if update.contains_key("appId") {
+    if update.contains_key("appId")
+        || (app_id.as_str().is_some_and(|s| !s.is_empty())
+            && value
+                .get("appId")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty))
+    {
         value.insert("appId".into(), app_id);
     }
     if has_cred {
@@ -1295,27 +1738,80 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         "channels.bots.apply_update" => bots_apply_update(payload),
         "channels.bots.session_binding" => {
             let acc = payload.get("account").unwrap_or(&Value::Null);
-            Ok(json!({
-                "binding": [
-                    acc.get("appId").cloned().unwrap_or(Value::Null),
-                    acc.pointer("/credential/name").cloned().unwrap_or(Value::Null),
-                    acc.get("apiBaseUrl").cloned().unwrap_or(Value::Null),
-                    acc.pointer("/login/qrcode").cloned().unwrap_or(Value::Null),
-                ]
-            }))
+            Ok(json!({ "binding": bots_session_binding(acc) }))
         }
         "channels.bots.code_matches" => {
-            let norm = |v: Option<&Value>| -> String {
-                py_str_or_empty(v)
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect::<String>()
-                    .to_uppercase()
-            };
-            let text = norm(payload.get("text"));
-            let code = norm(payload.get("code"));
-            Ok(json!({ "matches": !code.is_empty() && text == code }))
+            let text = py_str_or_empty(payload.get("text"));
+            let code = py_str_or_empty(payload.get("code"));
+            Ok(json!({ "matches": bots_code_matches(&text, &code) }))
         }
         _ => Err(RpcError::unknown_op(op)),
+    }
+}
+
+#[cfg(test)]
+mod webhook_url_security_tests {
+    use super::*;
+
+    #[test]
+    fn webhook_validate_target_url_blocks_private_metadata_loopback_and_credentials() {
+        for blocked in [
+            "http://127.0.0.1:15000/hook",
+            "https://127.0.0.1/hook",
+            "https://localhost/hook",
+            "https://localhost./hook",
+            "https://[::1]/hook",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.5/hook",
+            "https://192.168.1.10/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[fe80::1]/hook",
+            "https://[fc00::1]/hook",
+            "https://100.64.0.1/hook",
+            "https://0.0.0.0/hook",
+            "https://0.1.2.3/hook",
+            "https://192.0.0.1/hook",
+            "https://198.18.0.1/hook",
+            "https://240.0.0.1/hook",
+            "https://[2001::1]/hook",
+            "https://[2002:7f00:0001::1]/hook",
+            "https://[64:ff9b::127.0.0.1]/hook",
+            "https://[64:ff9b:1::1]/hook",
+            "https://[fec0::1]/hook",
+            "https://[100::1]/hook",
+            "https://[2001:2::1]/hook",
+            "https://[2001:10::1]/hook",
+            "https://[2001:20::1]/hook",
+            "https://[2001:db8::1]/hook",
+            "https://[::ffff:0:8.8.8.8]/hook",
+            "https://[4000::1]/hook",
+            "https://service.local/hook",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@hooks.example.com/hook",
+            "http://hooks.example.com/hook",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                webhook_validate_target_url(blocked, false).is_err(),
+                "must reject unsafe webhook target URL (allow_loopback=false): {blocked}"
+            );
+        }
+
+        // Even when a test opts into allow_loopback=true, RFC1918 and cloud metadata MUST stay blocked.
+        for still_blocked in [
+            "https://10.0.0.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.0.1/hook",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                webhook_validate_target_url(still_blocked, true).is_err(),
+                "must reject non-loopback private/metadata URL even with allow_loopback=true: {still_blocked}"
+            );
+        }
+
+        assert!(webhook_validate_target_url("https://hooks.example.com/tofu", false).is_ok());
+        assert!(webhook_validate_target_url("http://127.0.0.1:18080/hook", true).is_ok());
     }
 }

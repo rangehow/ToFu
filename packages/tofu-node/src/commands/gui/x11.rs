@@ -38,7 +38,12 @@ pub fn open() -> Result<X11Desktop, String> {
     let display = session()?;
     let (conn, screen) = x11rb::connect(Some(&display))
         .map_err(|e| format!("gui_unavailable: cannot connect to X display {display}: {e}"))?;
-    let root = conn.setup().roots[screen].root;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen)
+        .ok_or("gui_unavailable: invalid X11 screen index")?
+        .root;
     Ok(X11Desktop {
         conn,
         screen,
@@ -56,19 +61,31 @@ struct Keymap {
 
 impl Keymap {
     fn row(&self, keycode: u8) -> &[u32] {
-        let start = usize::from(keycode - self.min_keycode) * self.per_keycode;
-        &self.keysyms[start..start + self.per_keycode]
+        let Some(offset) = keycode.checked_sub(self.min_keycode) else {
+            return &[];
+        };
+        let Some(start) = usize::from(offset).checked_mul(self.per_keycode) else {
+            return &[];
+        };
+        let Some(end) = start.checked_add(self.per_keycode) else {
+            return &[];
+        };
+        self.keysyms.get(start..end).unwrap_or(&[])
     }
 
     fn keycodes(&self) -> impl Iterator<Item = u8> + '_ {
-        (0..self.keysyms.len() / self.per_keycode).map(|i| self.min_keycode + i as u8)
+        (0..self.keysyms.len() / self.per_keycode).filter_map(|i| {
+            u8::try_from(i)
+                .ok()
+                .and_then(|d| self.min_keycode.checked_add(d))
+        })
     }
 
     /// The keycode producing `keysym`, preferring the unshifted level.
     fn find(&self, keysym: u32) -> Option<(u8, bool)> {
         (0..2.min(self.per_keycode)).find_map(|level| {
             self.keycodes()
-                .find(|&code| self.row(code)[level] == keysym)
+                .find(|&code| self.row(code).get(level).copied() == Some(keysym))
                 .map(|code| (code, level == 1))
         })
     }
@@ -116,19 +133,24 @@ impl X11Desktop {
         if self.keymap.is_none() {
             let setup = self.conn.setup();
             let (min, max) = (setup.min_keycode, setup.max_keycode);
+            let span = u16::from(max.saturating_sub(min)).saturating_add(1);
+            let count = u8::try_from(span).unwrap_or(u8::MAX);
             let reply = self
                 .conn
-                .get_keyboard_mapping(min, max - min + 1)
+                .get_keyboard_mapping(min, count)
                 .map_err(x11_error)?
                 .reply()
                 .map_err(x11_error)?;
-            self.keymap = Some(Keymap {
+            return Ok(self.keymap.insert(Keymap {
                 min_keycode: min,
                 per_keycode: usize::from(reply.keysyms_per_keycode).max(1),
                 keysyms: reply.keysyms,
-            });
+            }));
         }
-        Ok(self.keymap.as_mut().expect("loaded above"))
+        match self.keymap.as_mut() {
+            Some(km) => Ok(km),
+            None => Err("X11: keyboard map unavailable".into()),
+        }
     }
 
     /// The keycode for `keysym` and whether Shift is needed; a keysym the map
@@ -154,10 +176,21 @@ impl X11Desktop {
     fn bind(&mut self, keycode: u8, keysym: u32) -> Result<(), String> {
         let keymap = self.keymap()?;
         let per = keymap.per_keycode;
-        let start = usize::from(keycode - keymap.min_keycode) * per;
-        keymap.keysyms[start..start + per].fill(keysym);
+        let per_u8 = u8::try_from(per).map_err(|_| "X11: invalid keysyms_per_keycode")?;
+        let offset = keycode
+            .checked_sub(keymap.min_keycode)
+            .ok_or("X11: keycode below min_keycode")?;
+        let start = usize::from(offset)
+            .checked_mul(per)
+            .ok_or("X11: keymap index overflow")?;
+        let end = start.checked_add(per).ok_or("X11: keymap index overflow")?;
+        let row = keymap
+            .keysyms
+            .get_mut(start..end)
+            .ok_or("X11: keymap row out of bounds")?;
+        row.fill(keysym);
         self.conn
-            .change_keyboard_mapping(1, keycode, per as u8, &vec![keysym; per])
+            .change_keyboard_mapping(1, keycode, per_u8, &vec![keysym; per])
             .map_err(x11_error)?;
         self.sync()
     }
@@ -266,7 +299,12 @@ fn channel(pixel: u32, mask: u32) -> u8 {
 
 impl Desktop for X11Desktop {
     fn size(&mut self) -> Result<(i32, i32), String> {
-        let screen = &self.conn.setup().roots[self.screen];
+        let screen = self
+            .conn
+            .setup()
+            .roots
+            .get(self.screen)
+            .ok_or("X11: invalid screen index")?;
         Ok((
             i32::from(screen.width_in_pixels),
             i32::from(screen.height_in_pixels),
@@ -275,7 +313,10 @@ impl Desktop for X11Desktop {
 
     fn capture(&mut self) -> Result<RgbImage, String> {
         let setup = self.conn.setup();
-        let screen = &setup.roots[self.screen];
+        let screen = setup
+            .roots
+            .get(self.screen)
+            .ok_or("X11: invalid screen index")?;
         let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
         let reply = self
             .conn
@@ -302,15 +343,27 @@ impl Desktop for X11Desktop {
             ));
         }
         let pad = usize::from(format.scanline_pad);
-        let stride = (usize::from(w) * usize::from(format.bits_per_pixel)).div_ceil(pad) * pad / 8;
+        if pad == 0 || pad % 8 != 0 {
+            return Err(format!("X11: invalid scanline_pad ({pad})"));
+        }
+        let row_bits = usize::from(w)
+            .checked_mul(usize::from(format.bits_per_pixel))
+            .ok_or("X11: scanline bit width overflow")?;
+        let stride = row_bits
+            .div_ceil(pad)
+            .checked_mul(pad / 8)
+            .ok_or("X11: scanline stride overflow")?;
+        let expected_bytes = stride
+            .checked_mul(usize::from(h))
+            .ok_or("X11: image size overflow")?;
         let msb_first = setup.image_byte_order == ImageOrder::MSB_FIRST;
         let data = &reply.data;
-        if data.len() < stride * usize::from(h) {
+        if data.len() < expected_bytes {
             return Err("X11: short GetImage reply".into());
         }
         Ok(RgbImage::from_fn(u32::from(w), u32::from(h), |x, y| {
             let at = y as usize * stride + x as usize * bytes_per_pixel;
-            let bytes = &data[at..at + bytes_per_pixel];
+            let bytes = data.get(at..at + bytes_per_pixel).unwrap_or(&[]);
             let pixel = if msb_first {
                 bytes.iter().fold(0u32, |acc, b| (acc << 8) | u32::from(*b))
             } else {
@@ -362,7 +415,8 @@ impl Desktop for X11Desktop {
         } else {
             BUTTON_SCROLL_DOWN
         };
-        for _ in 0..clicks.unsigned_abs() {
+        let steps = clicks.unsigned_abs().min(u64::from(i16::MAX as u16));
+        for _ in 0..steps {
             self.click_button(detail)?;
         }
         Ok(())
@@ -390,6 +444,24 @@ impl Desktop for X11Desktop {
             self.bind(keycode, NO_SYMBOL)?;
         }
         Ok(())
+    }
+
+    fn esc_pressed(&mut self) -> bool {
+        let Ok((code, _)) = self.keycode(0xff1b) else {
+            return false;
+        };
+        let Ok(cookie) = self.conn.query_keymap() else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        let idx = usize::from(code / 8);
+        let bit = code % 8;
+        reply
+            .keys
+            .get(idx)
+            .is_some_and(|&byte| (byte & (1 << bit)) != 0)
     }
 }
 

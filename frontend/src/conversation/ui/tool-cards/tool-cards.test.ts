@@ -16,6 +16,7 @@ import coordinationSource from './coordination.ts?raw';
 import enrichmentSource from './enrichment.ts?raw';
 import genericSource from './generic.ts?raw';
 import indexSource from './index.ts?raw';
+import paperSource from './paper.ts?raw';
 import markupSource from './markup.ts?raw';
 import valuesSource from './values.ts?raw';
 import transcriptFixture from './fixtures/coordinator-transcript.json';
@@ -34,7 +35,7 @@ const locales = { zh: zh as Record<string, string>, en: en as Record<string, str
 /** Every renderer module of this owner; a new module joins the copy scan here. */
 const RENDERER_SOURCES: Readonly<Record<string, string>> = {
   'contracts.ts': contractsSource, 'coordination.ts': coordinationSource, 'enrichment.ts': enrichmentSource,
-  'generic.ts': genericSource,
+  'generic.ts': genericSource, 'paper.ts': paperSource,
   'index.ts': indexSource, 'markup.ts': markupSource, 'values.ts': valuesSource,
 };
 
@@ -92,6 +93,150 @@ function primaryText(host: HTMLElement): string {
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
 
+describe('research_document', () => {
+  const round = first('research_document');
+  const result = JSON.parse(round.toolContent);
+  it('separates evidence, blocked delivery and untested hypotheses on a successful lookup', () => {
+    const host = render(round, 'en');
+    expect(host.querySelector('summary')?.textContent).toContain('Needs correction');
+    expect(host.querySelector('.ptool-coord-summary')?.textContent).toBe('Findings 1 · Untested 1');
+    const copy = primaryText(host);
+    for (const value of ['Findings with evidence · 1', 'Untested hypotheses · 1', 'The second claim lacks a baseline.',
+      '3/71 clusters qualified.', 'Parallel vs serial under equal budgets', 'Task accuracy', 'No improvement on held-out tasks']) {
+      expect(copy).toContain(value);
+    }
+    expect(host.querySelector('em')).toBeNull();
+    expect(copy).not.toContain('research-doc-example');
+    expect(copy).not.toContain('measured-9');
+    expect(copy).not.toContain('Delivered');
+  });
+  it('binds each author rating and its literal result text to the same finding, counting links rather than lines', () => {
+    const evidence = 'Trial A\n3/71 clusters qualified.\nTrial B\n<img src=x> No gain.';
+    const claims = [result.claims[0], {
+      claim: 'No improvement in either trial.', strength: 'moderate', fact_ids: ['trial-a', 'trial-b'], evidence,
+    }];
+    const card = { ...round, toolContent: JSON.stringify({ ...result, claims }) };
+    const host = render(card, 'en');
+    const sources = host.querySelectorAll('details.ptool-coord-more');
+    expect(sources).toHaveLength(2);
+    expect(sources[0].querySelector('summary')?.textContent).toBe('View 1 result · Strong evidence (author rating)');
+    expect(sources[1].querySelector('summary')?.textContent).toBe('View 2 results · Moderate evidence (author rating)');
+    expect(sources[1].parentElement?.textContent).toContain(claims[1].claim);
+    expect(sources[1].querySelectorAll('.ptool-coord-quotes li')).toHaveLength(1);
+    expect(sources[1].querySelector('.ptool-coord-quotes')?.textContent).toBe(evidence);
+    expect(sources[1].querySelectorAll('.ptool-coord-quotes br')).toHaveLength(3);
+    expect(sources[1].querySelector('img')).toBeNull();
+    expect(primaryText(host)).not.toContain('trial-a');
+    expect([...host.querySelectorAll('.ptool-coord-debug-row code')].map(node => node.textContent))
+      .toEqual(['measured-9', 'trial-a, trial-b']);
+    const zh = presentation('zh', {}, { debugEnabled: () => false }).renderCardHtml(card, chrome);
+    expect(zh).toContain('2 项结论 · 1 个待验证假设');
+    expect(zh).toContain('查看 2 条结果原文 · 证据中等（作者标注）');
+    expect(zh).not.toContain('trial-a');
+  });
+  it('keeps older quoted findings readable without inferring a rating or result count', () => {
+    const claims = [{ claim: 'No gain.', evidence: 'A tie.\nNo gain.' }];
+    const older = { ...result, claims, experiment_requests: null };
+    const card = { ...round, toolContent: JSON.stringify(older) };
+    const host = render(card, 'en');
+    expect(host.querySelector('.ptool-coord-summary')?.textContent).toBe('Findings with evidence · 1');
+    expect(host.querySelector('.ptool-coord-more summary')?.textContent).toBe('Quoted result');
+    expect(host.querySelectorAll('.ptool-coord-quotes li')).toHaveLength(1);
+    expect(host.querySelector('.ptool-coord-debug-row')).toBeNull();
+  });
+  it('names identical evidence toggles with their own original finding without interpreting markup', () => {
+    const claims = [
+      { ...result.claims[0], claim: 'Trial A: "<b>no gain</b>" & no loss.' },
+      { ...result.claims[0], claim: 'Trial B" onclick="alert(1)"><img src=x> failed.', fact_ids: ['trial-b'] },
+    ];
+    const host = render({ ...round, toolContent: JSON.stringify({ ...result, claims }) }, 'en');
+    const toggles = [...host.querySelectorAll('details.ptool-coord-more > summary')];
+    const label = 'View 1 result · Strong evidence (author rating)';
+    expect(toggles.map(toggle => toggle.textContent)).toEqual([label, label]);
+    expect(toggles.map(toggle => toggle.getAttribute('aria-label')))
+      .toEqual(claims.map(row => `${label} · ${row.claim}`));
+    expect(host.querySelector('img, b, [onclick]')).toBeNull();
+  });
+  it('refuses to infer delivery from an incomplete, mismatched or spilled snapshot', () => {
+    const delivered = { ...result, stage: 'done', status: 'delivered', errors: null, delivery: '/delivered' };
+    const card = (value: unknown) => ({ ...round, toolContent: JSON.stringify(value) });
+    expect(primaryText(render(card(delivered)))).toContain('已交付');
+    for (const bad of [{ ...delivered, stage: 'review' }, { ...delivered, delivery: null },
+      { ...delivered, task_id: 'other' }, { ...delivered, ok: false }]) {
+      expect(primaryText(render(card(bad)))).not.toContain('已交付');
+    }
+    expect(presentation().renderCardHtml({ ...round, toolContent:
+      '{"status":"partial","artifactRef":"spill"}\n' + JSON.stringify(delivered) }, chrome)).toBe('');
+  });
+  it('keeps proposed titles, their limits and self-review separate from reported results', () => {
+    const outline = {
+      ...result, stage: 'draft', status: 'running', errors: null, self_review: true,
+      opening_rationale: 'Lead with the negative result.',
+      title_options: [
+        { title: 'Verification always succeeds <img src=x>', support: '3 of 71 clusters.',
+          difference: 'Same budget as the control.', boundary: 'No support outside this task set.' },
+        { title: 'When does verification help?', boundary: 'Exploratory.' },
+      ],
+    };
+    const host = render({ ...round, toolContent: JSON.stringify(outline) }, 'en');
+    expect(host.querySelector('.ptool-coord-summary')?.textContent).toBe('Findings 1 · Untested 1');
+    const choices = [...host.querySelectorAll<HTMLDetailsElement>('details.ptool-coord-more')]
+      .find(item => item.querySelector('summary')?.textContent === 'Draft titles and opening');
+    expect(choices).toBeDefined();
+    expect(choices!.open).toBe(false);
+    choices!.querySelector('summary')!.click();
+    expect(choices!.open).toBe(true);
+    expect(choices!.textContent).toContain(outline.opening_rationale);
+    const options = choices!.querySelectorAll('li');
+    expect(options).toHaveLength(2);
+    for (const value of Object.values(outline.title_options[0])) expect(options[0].textContent).toContain(value);
+    expect(options[1].textContent).toContain('Exploratory.');
+    expect(options[1].textContent).not.toContain('3 of 71');
+    expect(options[1].textContent).toContain('Not provided');
+    expect(host.querySelector('img')).toBeNull();
+    expect(host.querySelector('.ptool-coord-quotes')?.textContent).not.toContain('always succeeds');
+    expect(primaryText(host)).toContain('Same model as the writer');
+  });
+  it('does not promote incomplete title data or a missing review setting to a finding or review', () => {
+    const info = { ...result, status: 'running', stage: 'draft', errors: null, claims: null,
+      experiment_requests: [], title_options: [null, { title: '  ' }, { support: 'No title' }],
+      opening_rationale: 'Explain the scope before comparing methods.' };
+    const card = (value: unknown) => render({ ...round, toolContent: JSON.stringify(value) }, 'en');
+    const copy = primaryText(card(info));
+    expect(copy).toContain(info.opening_rationale);
+    expect(copy).not.toMatch(/No title|Findings|Untested|Review setup/);
+    const other = primaryText(card({ ...info, opening_rationale: null, self_review: false }));
+    expect(other).not.toContain('Draft titles and opening');
+    expect(other).toContain('A different model');
+    expect(other).not.toContain('independent');
+  });
+  it('shows actionable provider and stage failures without duplicating errors or leaking markup', () => {
+    const failure = { ...result, stage: 'outline', errors: null, error: 'research_document_provider_region_unavailable',
+      provider_hint: 'Check model availability in the current region. <img src=x>' };
+    const card = (value: unknown) => render({ ...round, toolContent: JSON.stringify(value) }, 'en');
+    const host = card(failure);
+    expect(host.querySelector('.ptool-coord-chip--err')?.textContent).toBe('Model unavailable in this region');
+    expect(host.querySelector('.ptool-coord-check [role="img"]')?.getAttribute('aria-label'))
+      .toBe('Model unavailable in this region');
+    expect(primaryText(host)).toContain(failure.provider_hint);
+    expect(primaryText(host)).not.toContain(failure.error);
+    expect(host.querySelector('img')).toBeNull();
+    const repeated = card({ ...failure, errors: [failure.provider_hint, failure.provider_hint] });
+    expect(repeated.querySelectorAll('.ptool-coord-check')).toHaveLength(1);
+    const onlyCode = { ...result, errors: [], error: 'research_document_novelty_no_neighbors' };
+    expect(primaryText(card(onlyCode))).toContain(onlyCode.error);
+    expect(primaryText(card({ ...failure, status: 'running' }))).not.toContain(failure.provider_hint);
+  });
+  it('keeps claims without quotes out of findings and hypotheses even with a strong rating', () => {
+    const claims = [...result.claims, { claim: 'Not measured', strength: 'strong', evidence: '   ' }];
+    const host = render({ ...round, toolContent: JSON.stringify({ ...result, claims }) }, 'en');
+    expect(host.querySelector('.ptool-coord-summary')?.textContent).toBe('Findings 1 · Untested 1');
+    const section = [...host.querySelectorAll('section')].find(node => node.textContent?.includes('Not measured'));
+    expect(section?.querySelector('h4')?.textContent).toBe('Claims without quoted results');
+    expect(section?.querySelector('summary')).toBeNull();
+  });
+});
+
 describe('delegate_project_work', () => {
   const round = first('delegate_project_work');
 
@@ -134,6 +279,62 @@ describe('delegate_project_work', () => {
     expect(event.defaultPrevented).toBe(true);
     host.remove();
   });
+});
+
+it('identifies the exact tool round when opening a conversation resource review', () => {
+  const turn = document.createElement('article');
+  turn.dataset.turnId = 'assistant-turn';
+  const details = document.createElement('details');
+  details.dataset.rn = '4';
+  const button = document.createElement('button');
+  const request = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
+  button.dataset.toolResourceReview = JSON.stringify(request);
+  turn.append(details);
+  details.append(button);
+  const event = new MouseEvent('click', { cancelable: true });
+  Object.defineProperty(event, 'target', { value: button });
+  const openReview = vi.fn().mockResolvedValue(undefined);
+  handleToolCardClick(event, vi.fn(), openReview, 'reports');
+  expect(openReview).toHaveBeenCalledExactlyOnceWith(request, expect.any(Function), {
+    conversation_id: 'reports', turn_id: 'assistant-turn', round: 4,
+  });
+});
+
+it('opens one execution review and tracks the conversation that requested it', async () => {
+  const workspace = 'tofu://workspace/reports/files/';
+  const request = { operation: 'enable_workspace_execution', workspace };
+  const button = document.createElement('button');
+  button.dataset.toolResourceReview = JSON.stringify(request);
+  const openConversation = vi.fn();
+  let finishReview!: () => void;
+  const pending = new Promise<void>((resolve) => { finishReview = resolve; });
+  const openReview = vi.fn((_request: { operation: string }, _isCurrent: () => boolean) => pending);
+  const location = document.defaultView!.location;
+  const originalRoute = location.hash;
+  const click = () => {
+    const event = new MouseEvent('click', { cancelable: true });
+    Object.defineProperty(event, 'target', { value: button });
+    handleToolCardClick(event, openConversation, openReview);
+    return event;
+  };
+  try {
+    location.hash = '#/c/reports';
+    expect(click().defaultPrevented).toBe(true);
+    expect(button.disabled).toBe(true);
+    click();
+    expect(openReview).toHaveBeenCalledTimes(1);
+    const [reviewRequest, isCurrent] = openReview.mock.calls[0];
+    expect(reviewRequest).toEqual(request);
+    expect(isCurrent()).toBe(true);
+    location.hash = '#/c/other';
+    expect(isCurrent()).toBe(false);
+    finishReview();
+    await pending;
+    expect(button.disabled).toBe(false);
+    expect(openConversation).not.toHaveBeenCalled();
+  } finally {
+    location.hash = originalRoute;
+  }
 });
 
 describe('update_task_progress', () => {
@@ -363,6 +564,140 @@ describe('task titles of assignments this page never delegated', () => {
     host.innerHTML = cards.renderCardHtml(unseen({}), chrome);
     expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe(title);
     expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+/* Live Worker rows carry `title` and `worker_conversation_id`; the page never delegated them. */
+describe('Worker rows from the live assignment payload', () => {
+  const rows = [
+    { assignment_id: 'asgn-live-1', worker_conversation_id: 'worker-live-1', title: 'Audit the progress panel', status: 'running' },
+    { assignment_id: 'asgn-live-2', worker_conversation_id: 'worker-live-2', title: 'Fix the MSRV lock', status: 'completed' },
+    { assignment_id: 'asgn-live-3', worker_conversation_id: 'worker-live-3', status: 'completed' },
+  ];
+
+  it('names each get_project_workers row by its title without a catalog lookup', () => {
+    const titled = rows.slice(0, 2);
+    const live = { ...first('get_project_workers'), toolContent: JSON.stringify({ count: titled.length, workers: titled }) };
+    const lookup = vi.fn(async () => '');
+    const cards = presentation('zh', {}, { assignmentConversation: lookup });
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.querySelector('.ptool-coord-title')!.textContent).toBe('查看项目工作者');
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe('2 个工作者');
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('Fix the MSRV lock');
+    expect(host.textContent).not.toContain('未命名任务');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('names polled Worker rows by their title and learns their conversations', () => {
+    const live = { ...first('poll'), toolContent: JSON.stringify({ wait: 'pending_input', workers: rows }) };
+    const cards = presentation('zh', { 'worker-live-3': 'Catalog title for the third worker' });
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('Fix the MSRV lock');
+    expect(host.textContent).not.toContain('未命名任务');
+    // A row without its own title still learns its conversation for later receipts.
+    expect(cards.headerText({
+      toolName: 'review_project_work', status: 'done', roundNum: 2, results: [],
+      toolArgs: JSON.stringify({ assignment_id: 'asgn-live-3', decision: 'accept' }),
+      toolContent: JSON.stringify({ assignment_id: 'asgn-live-3', conversation_id: 'worker-live-3',
+        decision: 'accept', delivery: { status: 'delivered' }, canonical_delivery: true }),
+    })).toContain('Catalog title for the third worker');
+  });
+
+  it('learns the title of a flat get_project_assignment result', () => {
+    const live = { ...first('get_project_assignment'), toolArgs: JSON.stringify({ assignment_id: 'asgn-live-1' }),
+      toolContent: JSON.stringify({ assignment_id: 'asgn-live-1', worker_conversation_id: 'worker-live-1',
+        title: 'Audit the progress panel', status: 'completed' }) };
+    const cards = presentation('zh');
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml(live, chrome);
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe('Audit the progress panel');
+    expect(host.textContent).not.toContain('未命名任务');
+  });
+});
+
+/* The current tool schemas use `objective`/`acceptance_criteria` and flat assignment records. */
+describe('live Coordinator tool argument and result shapes', () => {
+  const liveDelegate = (): Round => ({
+    toolName: 'delegate_project_work', status: 'done', roundNum: 5,
+    toolArgs: JSON.stringify({
+      title: 'Audit the progress panel',
+      objective: 'Read the progress panel and report its data sources.',
+      acceptance_criteria: '1) List every data source with file:line 2) Name the owner of each label',
+      idempotency_key: 'opt-live-1',
+    }),
+    toolContent: JSON.stringify({
+      status: 'running', assignment_id: 'asgn-live-delegate', worker_conversation_id: 'worker-live-delegate',
+    }),
+  });
+
+  const liveAssignment = (): Round => ({
+    toolName: 'get_project_assignment', status: 'done', roundNum: 21,
+    toolArgs: JSON.stringify({ assignment_id: 'asgn-live-read' }),
+    toolContent: JSON.stringify({
+      assignment_id: 'asgn-live-read',
+      worker_conversation_id: 'worker-live-read',
+      title: 'Audit the progress panel',
+      status: 'completed',
+      objective: 'Read the progress panel and report its data sources.',
+      acceptance_criteria: '1) List every data source with file:line 2) Name the owner of each label',
+      review_status: 'accepted',
+      review_feedback: 'Both checks have evidence.',
+      final_answer: 'The panel reads from two endpoints.',
+    }),
+  });
+
+  it('renders the delegate objective, numbered acceptance criteria and Worker conversation', () => {
+    const host = render(liveDelegate(), 'zh');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).toContain('List every data source with file:line');
+    expect(host.textContent).toContain('Name the owner of each label');
+    expect(host.querySelector('[data-tool-open-conversation]')!.getAttribute('data-tool-open-conversation'))
+      .toBe('worker-live-delegate');
+  });
+
+  it('renders the flat assignment record: status, verdict, checks, brief, review note and final answer', () => {
+    const host = render(liveAssignment(), 'zh');
+    expect(host.textContent).toContain('Audit the progress panel');
+    expect(host.textContent).toContain('已完成');
+    expect(host.textContent).toContain('采纳');
+    expect(host.textContent).toContain('List every data source with file:line');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).toContain('Both checks have evidence.');
+    expect(host.textContent).toContain('The panel reads from two endpoints.');
+  });
+
+  it('renders review_project_work(action="inspect") as an assignment read, not a pending review', () => {
+    const host = render({
+      ...liveAssignment(),
+      toolName: 'review_project_work',
+      toolArgs: JSON.stringify({ assignment_id: 'asgn-live-read', action: 'inspect' }),
+    }, 'zh');
+    expect(host.textContent).toContain('查看任务详情');
+    expect(host.textContent).toContain('Read the progress panel and report its data sources.');
+    expect(host.textContent).not.toContain('负责人正在逐项对照验收标准检查工作者的结果');
+  });
+
+  it('shows the delegated acceptance criterion in a later review check', () => {
+    const cards = presentation('zh');
+    cards.headerText(liveDelegate());
+    const host = document.createElement('div');
+    host.innerHTML = cards.renderCardHtml({
+      toolName: 'review_project_work', status: 'done', roundNum: 6,
+      toolArgs: JSON.stringify({
+        assignment_id: 'asgn-live-delegate', decision: 'accept',
+        acceptance_results: [{ check: 2, verdict: 'met', evidence: 'The label owner is named.' }],
+      }),
+      toolContent: JSON.stringify({
+        assignment_id: 'asgn-live-delegate', decision: 'accept',
+        acceptance_counts: { met: 1, unmet: 0, unknown: 0 },
+        delivery: { status: 'delivered' }, canonical_delivery: true,
+      }),
+    }, chrome);
+    expect(host.textContent).toContain('Name the owner of each label');
   });
 });
 
@@ -848,4 +1183,36 @@ describe('i18n of tool cards', () => {
       }
     }
   });
+});
+
+it('links a resource draft to the owner review using its validated ID', () => {
+  const id = 'rch-89de0c582e98346842ce7cc0e69f9d66';
+  const round: Round = { toolName: 'resource_change', toolArgs: '{}', status: 'completed', roundNum: 2,
+    toolContent: JSON.stringify({ id, state: 'awaiting_confirmation', review_url: 'https://unexpected.example.test/' }) };
+  const card = render(round, 'en');
+  expect(card.querySelector('a')?.getAttribute('href')).toBe('#/devices/changes/' + id);
+  expect(card.querySelector('a')?.textContent).toBe(en['devicesPage.change.review']);
+  const invalid = { ...round, toolContent: JSON.stringify({ id: 'external", onclick="' }) };
+  expect(presentation('en').renderCardHtml(invalid, chrome)).toBe('');
+});
+
+it('leaves a placement approval to the result renderer that owns the review button', () => {
+  const evidence = 'authorized_resource_placement';
+  const round: Round = { toolName: 'resource_query', toolArgs: '{}', status: 'done', roundNum: 2,
+    toolContent: JSON.stringify({ evidence, execution: {
+      state: 'approval_required', code: 'workspace_execution_approval_required',
+      review_request: { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' },
+    } }) };
+  const cards = presentation('en');
+  const header = { ...chrome, titleHtml: 'Place command' };
+  expect(cards.renderGenericCardHtml(round, header)).toBe('');
+  expect(cards.renderGenericCardHtml({ ...round, toolContent: JSON.stringify({
+    evidence, execution: { node: 'home' },
+  }) }, header)).toContain('home');
+  const endpoint = 'https://example.com/guide';
+  expect(cards.renderGenericCardHtml({ ...round, toolName: 'web_fetch', toolContent: JSON.stringify({
+    code: 'public_web_approval_required', state: 'approval_required', output: 'A fetched passage.',
+    service_reviews: [{ state: 'approval_required', target: endpoint, reason: 'share_missing', consumer: 'home',
+      review_request: { operation: 'share_public_page', endpoint, follow_delegated_providers: true } }],
+  }) }, header)).toBe('');
 });

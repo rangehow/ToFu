@@ -73,8 +73,8 @@ data class SupervisorUrl(
          *
          * The most common failure is a 5xx from the code-server proxy: that
          * means nothing is listening on the `…/proxy/$SUPERVISOR_PORT` port,
-         * i.e. the always-on `supervisor.py` daemon is NOT running on the host.
-         * supervisor.py itself never emits 5xx (only 200/403/404), so a 5xx is
+         * i.e. the always-on `tofu-manager` daemon is NOT running on the host.
+         * tofu-manager itself never emits 5xx (only 200/403/404), so a 5xx is
          * definitionally "the daemon isn't up", not a supervisor bug — and the
          * fix lives on the host, so we tell the user exactly what to run.
          *
@@ -83,7 +83,7 @@ data class SupervisorUrl(
         fun explainFailure(code: Int, rawMessage: String): String = when {
             code in 500..599 ->
                 "The start/stop daemon isn't responding (HTTP $code). This almost " +
-                "always means supervisor.py (proxied on port $SUPERVISOR_PORT) is " +
+                "always means tofu-manager (proxied on port $SUPERVISOR_PORT) is " +
                 "not running on the host — a 5xx comes from the proxy when nothing " +
                 "is listening there, not from the supervisor itself. On the host, " +
                 "start it once with:  ./supervisor.sh install  (systemd, keeps it " +
@@ -91,7 +91,7 @@ data class SupervisorUrl(
             code == 404 ->
                 "Supervisor endpoint not found (HTTP 404). The daemon may be an " +
                 "older version, or nothing is serving the /proxy/$SUPERVISOR_PORT " +
-                "path. Check that supervisor.py is running on the host."
+                "path. Check that tofu-manager is running on the host."
             code == 403 ->
                 "This project path isn't allow-listed on the host. Add its absolute " +
                 "path to TOFU_SUPERVISOR_PROJECTS and restart the supervisor " +

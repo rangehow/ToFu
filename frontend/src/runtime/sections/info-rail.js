@@ -58,13 +58,11 @@
 (function () {
   'use strict';
 
-  /* NOTE on global access: the toolbar state (searchMode, browserEnabled,
-   * …) and `config`/`serverModel` are declared with `let` in core.js. Such
-   * top-level `let`/`const` bindings live in the shared SCRIPT lexical scope
-   * — readable as bare identifiers by every classic script (bundled or dev)
-   * — but they are NOT properties of `window`. So we reference them directly,
-   * each guarded by `typeof` against load-order races. Do NOT switch to
-   * `window[name]`: it would always be undefined. */
+  /* Live toolbar/config state read through the frozen shell getter port so this
+   * lazy ESM bundle always observes current toggles without stale captures. */
+  function _shell() {
+    return runtimeScope.InfoRailShellState || {};
+  }
 
   function _short(p) {
     const parts = String(p).split('/').filter(Boolean);
@@ -75,7 +73,7 @@
   /* ── Collect workspace roots from projectState ───────────────────
    * Returns [{path, short, readOnly}], primary first. */
   function _collectRoots() {
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
+    const ps = _shell().projectState || null;
     if (!ps || !ps.active || !ps.path) return [];
     const out = [];
     out.push({ path: ps.path, short: _short(ps.path), readOnly: !!ps.readOnly });
@@ -129,20 +127,21 @@
    * connected MCP server). */
   function _collectTools() {
     const out = [];
-    const sm = (typeof searchMode !== 'undefined') ? searchMode : 'off';
+    const sh = _shell();
+    const sm = sh.searchMode || 'off';
     if (sm && sm !== 'off') {
       out.push({ label: sm === 'single' ? 'Search' : 'Search ×N', tone: 'search' });
     }
-    if (typeof fetchEnabled !== 'undefined' && fetchEnabled) out.push({ label: 'Fetch', tone: 'net' });
-    if (typeof codeExecEnabled !== 'undefined' && codeExecEnabled) out.push({ label: 'Code Exec', tone: 'code' });
-    if (typeof memoryEnabled !== 'undefined' && memoryEnabled) out.push({ label: 'Memory', tone: 'ai' });
+    if (sh.fetchEnabled) out.push({ label: 'Fetch', tone: 'net' });
+    if (sh.codeExecEnabled) out.push({ label: 'Code Exec', tone: 'code' });
+    if (sh.memoryEnabled) out.push({ label: 'Memory', tone: 'ai' });
     // Scheduler and Browser are default tools (always on, no toggle) — like
     // read_files / todo they are intentionally NOT shown as per-turn chips
     // (would be constant noise). The reconcile rule below still maps the
     // scheduler fn names defensively.
-    if (typeof imageGenEnabled !== 'undefined' && imageGenEnabled) out.push({ label: 'Image Gen', tone: 'ai' });
-    if (typeof humanGuidanceEnabled !== 'undefined' && humanGuidanceEnabled) out.push({ label: 'Ask User', tone: 'ai' });
-    if (typeof autoTranslate !== 'undefined' && autoTranslate) out.push({ label: 'Translate', tone: 'ai' });
+    if (sh.imageGenEnabled) out.push({ label: 'Image Gen', tone: 'ai' });
+    if (sh.humanGuidanceEnabled) out.push({ label: 'Ask User', tone: 'ai' });
+    if (sh.autoTranslate) out.push({ label: 'Translate', tone: 'ai' });
     // MCP: one chip per connected server, labeled "MCP: <server> ×N".
     // MCP is on by default (no composer toggle); a server being connected
     // means its tools are live for the turn.
@@ -161,12 +160,16 @@
    * [{label, tone:'mode'}]. */
   function _collectModes() {
     const out = [];
-    const flow = (typeof activeFlow !== 'undefined') ? activeFlow : '';
+    const sh = _shell();
+    const flow = sh.activeFlow || '';
     if (flow) {
       const name = (typeof _flowDisplayName === 'function') ? _flowDisplayName(flow) : 'Flow';
       out.push({ label: name, tone: 'mode' });
     } else {
-      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) out.push({ label: 'Autopilot', tone: 'mode' });
+      if (sh.autopilotEnabled) {
+        const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+        out.push({ label: autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous', tone: 'mode' });
+      }
     }
     return out;
   }
@@ -178,7 +181,7 @@
    * every workspace line of the rail reads `root:branch`.
    * Returns { branch, branches: [{path, branch}] } or null. */
   function _collectGit() {
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
+    const ps = _shell().projectState || null;
     if (!ps) return null;
     const branches = [];
     const seen = new Set();
@@ -198,8 +201,9 @@
   }
 
   function _resolveModel() {
-    if (typeof config !== 'undefined' && config && config.model) return config.model;
-    if (typeof serverModel !== 'undefined' && serverModel) return serverModel;
+    const sh = _shell();
+    if (sh.config && sh.config.model) return sh.config.model;
+    if (sh.serverModel) return sh.serverModel;
     return '';
   }
   /**
@@ -207,8 +211,9 @@
    * Returns null when there's nothing worth recording.
    */
   function buildTurnCtxSnapshot() {
+    const sh = _shell();
     const modelId = _resolveModel();
-    const savedDepth = (typeof config !== 'undefined' && config && config.thinkingDepth) || '';
+    const savedDepth = (sh.config && sh.config.thinkingDepth) || '';
     /* The note is a FACT card: it names the depth this turn submits — the
      * rung the slider paints (_routeThinkingDepth) — never a catalog guess. */
     const depthRaw = (typeof _routeThinkingDepth === 'function'
@@ -266,8 +271,24 @@
    * grant the track. Keep them separate: spliced as one string, the fold
    * auto-placed into the zero-width rail track and painted nothing.
    */
+  function _humanizeSnapshotModes(snap) {
+    if (!snap || typeof snap !== 'object' || !Array.isArray(snap.modes) || !snap.modes.length) {
+      return snap;
+    }
+    const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+    const localizedAuto = autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous';
+    let changed = false;
+    const nextModes = snap.modes.map((m) => {
+      const raw = typeof m === 'string' ? m.trim() : (m && typeof m.label === 'string' ? m.label.trim() : '');
+      if (!/^(?:autopilot|builtin:autopilot)$/i.test(raw)) return m;
+      changed = true;
+      return typeof m === 'string' ? localizedAuto : { ...m, label: localizedAuto };
+    });
+    return changed ? { ...snap, modes: nextModes } : snap;
+  }
+
   function renderTurnCtxNote(snap) {
-    return renderTurnContextRailHtml(snap, _railHost) || '';
+    return renderTurnContextRailHtml(_humanizeSnapshotModes(snap), _railHost) || '';
   }
 
   /* "+N" toggle + rail click guard. Delegated at document level so it
@@ -338,18 +359,113 @@
    * rail appearing). The pane height changes with the window and composer.
    * Resizes are measured before the frame paints; structure changes take a
    * pass coalesced to the next frame; nothing runs on scroll. */
+  /* Matches `@container chatpane (min-width: 1056px)` in 23-reading-context-rail.css. */
+  const _RAIL_VISIBLE_MIN_WIDTH_PX = 1056;
   let _railTracksScheduled = false;
   let _railTracksObserved = [];
   let _railTracksRO = null;
-  let _railTracksMO = null;
+  let _railTracksHadVisible = false;
+  /* Per-container IntersectionObserver tracking which turns intersect the
+   * viewport so only the 1-3 visible rounds (plus the single covering host
+   * above the viewport top) receive `data-tctx-in-view="true"` (lifting
+   * content-visibility: auto). Every other off-screen turn keeps
+   * content-visibility: auto untouched. */
+  const _railContainerIO = new WeakMap();
+  const _railVisibleTurns = new WeakMap();
+  const _railObservedTurns = new WeakSet();
+  const _railActiveInViewHosts = new WeakMap();
   /* The length last written per track: a fractional px value does not
    * round-trip through the CSSOM serializer, so compare with the write. */
   const _railTrackLength = new WeakMap();
+  /* Last `.chat-container` dimensions delivered by `_onRailTrackResize`,
+   * reused when zero `.turn-ctx` rails exist so unchanged containers avoid
+   * forcing clientHeight/clientWidth layout reads. */
+  const _railContainerSize = new WeakMap();
 
   function _setRailTrack(rail, length) {
     if (_railTrackLength.get(rail) === length) return;
     _railTrackLength.set(rail, length);
     rail.style.height = length === null ? '' : length + 'px';
+  }
+
+  function _syncVisibleRailHosts(cont) {
+    const visible = _railVisibleTurns.get(cont);
+    const desired = new Set();
+    if (visible && visible.size > 0) {
+      let firstVisible = null;
+      for (const turn of visible) {
+        if (!turn.isConnected) {
+          visible.delete(turn);
+          continue;
+        }
+        if (turn.dataset?.hasContextRail === 'true') desired.add(turn);
+        if (!firstVisible || (firstVisible.compareDocumentPosition(turn) & Node.DOCUMENT_POSITION_PRECEDING)) {
+          firstVisible = turn;
+        }
+      }
+      if (firstVisible && firstVisible.dataset?.hasContextRail !== 'true') {
+        for (let prev = firstVisible.previousElementSibling; prev; prev = prev.previousElementSibling) {
+          if (prev.dataset?.hasContextRail === 'true') {
+            desired.add(prev);
+            break;
+          }
+        }
+      }
+    }
+    if (desired.size === 0) {
+      // First paint before IntersectionObserver delivers initial entries:
+      // keep only the latest railed turn active so the tail rail paints cleanly.
+      const railed = cont.querySelectorAll('.message[data-has-context-rail="true"]');
+      if (railed.length > 0) desired.add(railed[railed.length - 1]);
+    }
+    let prevActive = _railActiveInViewHosts.get(cont);
+    if (!prevActive) {
+      prevActive = new Set();
+      _railActiveInViewHosts.set(cont, prevActive);
+    }
+    let changed = false;
+    for (const host of prevActive) {
+      if (!desired.has(host)) {
+        if (host.isConnected && 'tctxInView' in host.dataset) delete host.dataset.tctxInView;
+        prevActive.delete(host);
+        changed = true;
+      }
+    }
+    for (const host of desired) {
+      if (!prevActive.has(host)) {
+        if (host.dataset.tctxInView !== 'true') host.dataset.tctxInView = 'true';
+        prevActive.add(host);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function _ensureContainerIntersectionObserver(cont) {
+    if (typeof IntersectionObserver !== 'function') return null;
+    let io = _railContainerIO.get(cont);
+    if (!io) {
+      const visibleSet = new Set();
+      _railVisibleTurns.set(cont, visibleSet);
+      io = new IntersectionObserver((entries) => {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (entry.isIntersecting) visibleSet.add(entry.target);
+          else visibleSet.delete(entry.target);
+        }
+        if (_syncVisibleRailHosts(cont)) _scheduleRailTracks();
+      }, { root: cont, rootMargin: '120px 0px' });
+      _railContainerIO.set(cont, io);
+    }
+    const turns = cont.querySelectorAll('.conversation-turn');
+    for (let i = 0; i < turns.length; i += 1) {
+      const turn = turns[i];
+      if (!_railObservedTurns.has(turn)) {
+        _railObservedTurns.add(turn);
+        io.observe(turn);
+      }
+    }
+    return io;
   }
 
   /* Writes only track lengths, the pane height and paint state, none of
@@ -359,18 +475,59 @@
    * style recalc + layout on every container and rail. */
   function _measureRailTracks() {
     const containers = document.querySelectorAll('.chat-container');
-    if (!containers.length) return;
+    if (!containers.length) {
+      _railTracksHadVisible = false;
+      return;
+    }
+    const hasIO = typeof IntersectionObserver === 'function';
+    let anyLive = false;
     const plan = [];
     for (const cont of containers) {
-      const paneClientH = cont.clientHeight;
+      const rails = cont.querySelectorAll('.turn-ctx');
+      const cachedSize = _railContainerSize.get(cont);
+      let paneClientH;
+      let paneClientW;
+      if (cachedSize && rails.length === 0) {
+        paneClientH = cachedSize.height;
+        paneClientW = cachedSize.width;
+      } else {
+        paneClientH = cont.clientHeight;
+        if (paneClientH <= 0) {
+          if (cachedSize) _railContainerSize.set(cont, { width: 0, height: 0 });
+          continue;
+        }
+        paneClientW = cont.clientWidth;
+        if (cachedSize) _railContainerSize.set(cont, { width: paneClientW, height: paneClientH });
+      }
+      if (paneClientH <= 0) continue;
+      const railVisible = paneClientW >= _RAIL_VISIBLE_MIN_WIDTH_PX;
+      const nextRailVisible = railVisible ? 'true' : 'false';
+      const writeRailVisible = cont.dataset.railVisible !== nextRailVisible;
       const paneHeight = paneClientH + 'px';
       const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
       const hidden = [];
       const live = [];
-      for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
-        else live.push(rail);
+      if (!railVisible) {
+        for (const rail of rails) hidden.push(rail);
+      } else if (rails.length > 0) {
+        if (hasIO) {
+          _ensureContainerIntersectionObserver(cont);
+          _syncVisibleRailHosts(cont);
+        }
+        for (const rail of rails) {
+          if (rail.hidden) {
+            hidden.push(rail);
+            continue;
+          }
+          const host = rail.parentElement;
+          if (hasIO && host && host.dataset?.tctxInView !== 'true') continue;
+          if (rail.offsetParent === null) hidden.push(rail);
+          else live.push(rail);
+        }
+      } else if (hasIO && _railActiveInViewHosts.get(cont)?.size) {
+        _syncVisibleRailHosts(cont);
       }
+      if (live.length) anyLive = true;
       const transcript = live.length ? cont.querySelector('.chat-inner') : null;
       let tracks = null;
       if (live.length && transcript) {
@@ -380,7 +537,21 @@
          * the scroll height, which a track's own extent could feed. */
         const end = Math.max(transcript.getBoundingClientRect().bottom,
           contR.top + cont.clientTop + paneClientH - cont.scrollTop);
-        const railedHosts = new Set(live.map((rail) => rail.parentElement));
+        /* Pre-index the next visible railed sibling per host in one linear pass
+         * across all railed hosts in this container so in-view tracks end cleanly
+         * at the next railed round even when that next round is still off-screen. */
+        const nextHostByHost = new Map();
+        const lastHostByLane = new Map();
+        for (const rail of rails) {
+          if (rail.hidden) continue;
+          const host = rail.parentElement;
+          const lane = host?.parentElement;
+          if (!host || !lane) continue;
+          const prev = lastHostByLane.get(lane);
+          if (prev && prev !== host) nextHostByHost.set(prev, host);
+          lastHostByLane.set(lane, host);
+        }
+        const hostTopCache = new Map();
         /* Every .tctx-card inside one container shares the same padding/border
          * tokens, so read computed insets once per container instead of per rail. */
         let sharedInsets = null;
@@ -391,11 +562,14 @@
            * ends this one. Sibling hosts keep independent lanes from
            * constraining each other. Hidden/empty rails never reserve a
            * boundary. */
-          for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
-            if (railedHosts.has(el)) {
-              nextTop = el.getBoundingClientRect().top;
-              break;
+          const nextHost = nextHostByHost.get(host);
+          if (nextHost) {
+            let cachedTop = hostTopCache.get(nextHost);
+            if (cachedTop === undefined) {
+              cachedTop = nextHost.getBoundingClientRect().top;
+              hostTopCache.set(nextHost, cachedTop);
             }
+            nextTop = cachedTop;
           }
           const card = rail.querySelector(':scope > .tctx-card');
           let insets = 0;
@@ -414,9 +588,11 @@
             length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
         });
       }
-      plan.push({ cont, paneHeight, writePaneH, hidden, tracks });
+      plan.push({ cont, paneHeight, writePaneH, nextRailVisible, writeRailVisible, hidden, tracks });
     }
+    _railTracksHadVisible = anyLive;
     for (const item of plan) {
+      if (item.writeRailVisible) item.cont.dataset.railVisible = item.nextRailVisible;
       if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
       for (const rail of item.hidden) {
         /* Fold mode / empty rail: drop its track so a re-granted rail
@@ -444,8 +620,13 @@
      * always exists). */
     if (typeof document === 'undefined'
         || typeof document.querySelectorAll !== 'function') return;
-    runtimeScope.mountBackgroundAgents?.();
     _measureRailTracks();
+    /* Mount the background-agents dock in the write phase after `_measureRailTracks()`
+     * completes all layout reads and publishes the fresh `dataset.railVisible` latch
+     * (`backgroundAgentContextHost` reads it). `.turn-ctx` is `position: absolute`,
+     * so track lengths never depend on the dock's height; mounting beforehand forced
+     * a synchronous style/layout flush. */
+    runtimeScope.mountBackgroundAgents?.();
     _observeRailTrackLayout();
   }
 
@@ -455,16 +636,38 @@
    * resize can also move the agent section between card and fold, which
    * mounts in-flow content and so stays on the coalesced pass. */
   function _onRailTrackResize(entries) {
-    _measureRailTracks();
-    if (entries.some((entry) => entry.target.classList.contains('chat-container'))) {
-      _scheduleRailTracks();
+    let containerResized = false;
+    let containerSizeChanged = false;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry.target.classList.contains('chat-container')) continue;
+      containerResized = true;
+      const rect = entry.contentRect;
+      if (rect && typeof rect.width === 'number' && Number.isFinite(rect.width)
+          && typeof rect.height === 'number' && Number.isFinite(rect.height)) {
+        const width = Math.round(rect.width);
+        const height = Math.round(rect.height);
+        const prev = _railContainerSize.get(entry.target);
+        if (!prev || prev.width !== width || prev.height !== height) {
+          _railContainerSize.set(entry.target, { width, height });
+          containerSizeChanged = true;
+        }
+      } else {
+        containerSizeChanged = true;
+      }
     }
+    // Short-circuit immediately during streaming growth (.chat-inner resize) or
+    // unchanged container deliveries when zero visible .turn-ctx rails exist.
+    if ((!containerResized || !containerSizeChanged) && !_railTracksHadVisible) return;
+    _scheduleRailTracks();
   }
 
   /* chat-inner's box changes with streaming growth and every content resize;
    * the chat container's with the window, sidebar, drawer and composer (the
    * pane height). Track writes never change these observed boxes, so the
-   * observer cannot self-feed. */
+   * observer cannot self-feed. Explicit commit notifications
+   * (`runtimeScope.scheduleRailTracks`) replace the old subtree MutationObserver
+   * on `.chat-container` so streaming tokens never wake a DOM mutation scan. */
   function _observeRailTrackLayout() {
     if (typeof ResizeObserver === 'undefined') return;
     const nodes = [];
@@ -472,26 +675,19 @@
       nodes.push(c);
       const inner = c.querySelector('.chat-inner');
       if (inner) nodes.push(inner);
+      _ensureContainerIntersectionObserver(c);
     });
     const same = nodes.length === _railTracksObserved.length
       && nodes.every((n, i) => n === _railTracksObserved[i]);
     if (same) return;
+    for (let i = 0; i < _railTracksObserved.length; i += 1) {
+      const old = _railTracksObserved[i];
+      if (!nodes.includes(old)) _railContainerSize.delete(old);
+    }
     if (_railTracksRO) _railTracksRO.disconnect();
     else _railTracksRO = new ResizeObserver(_onRailTrackResize);
     _railTracksObserved = nodes;
     nodes.forEach((n) => _railTracksRO.observe(n));
-    /* A new absolute rail (or a hidden rail becoming populated) need not
-     * resize chat-inner. Watch structure/visibility, never our own style or
-     * class writes, so reconciliation also gets one coalesced pass. The
-     * observer shares the resize observer's rebinding lifecycle. */
-    if (typeof MutationObserver !== 'undefined') {
-      if (_railTracksMO) _railTracksMO.disconnect();
-      else _railTracksMO = new MutationObserver(_scheduleRailTracks);
-      nodes.filter((n) => n.classList.contains('chat-container')).forEach((n) => {
-        _railTracksMO.observe(n, { childList: true, subtree: true,
-          attributes: true, attributeFilter: ['hidden', 'open'] });
-      });
-    }
   }
 
   function _scheduleRailTracks() {
@@ -549,10 +745,17 @@
     if (Array.isArray(fact.actualModes)) {
       // Full replacement so a mode that was live at send-time but not
       // actually on the run (or vice versa) reflects truth. Preserve the
-      // {label, tone:'mode'} shape the renderer expects.
+      // {label, tone:'mode'} shape the renderer expects, and humanize any
+      // legacy raw "Autopilot" label into the active localized product term.
+      const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+      const localizedAuto = autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous';
       const _newModes = fact.actualModes
         .filter((m) => m && typeof m.label === 'string' && m.label)
-        .map((m) => ({ label: m.label, tone: 'mode' }));
+        .map((m) => {
+          const raw = m.label.trim();
+          const label = /^(?:autopilot|builtin:autopilot)$/i.test(raw) ? localizedAuto : raw;
+          return { label, tone: 'mode' };
+        });
       const _sameLen = _newModes.length === modes.length;
       const _sameLabels = _sameLen && _newModes.every(
         (m, i) => modes[i] && modes[i].label === m.label);
@@ -602,6 +805,7 @@
     _liveGit = null;
     _liveTodos = [];
     _scheduleCtxPatch();
+    runtimeScope.syncConversationDock?.();
   }
 
   /* Ingest a project status payload's git fields into the live branch
@@ -610,7 +814,7 @@
    * when the primary branch changed. */
   function applyProjectGitState(data) {
     if (!data || typeof data !== 'object') return false;
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
+    const ps = _shell().projectState || null;
     if (ps) {
       if (typeof data.gitBranch === 'string') ps.gitBranch = data.gitBranch;
       else if (Array.isArray(data.gitBranches) && data.gitBranches.length) {
@@ -801,6 +1005,7 @@
         }
       }
     } catch (_e) { /* best-effort reconcile; settled rails already correct */ }
+    runtimeScope.syncConversationDock?.();
   }
 
   function _scheduleCtxPatch() {
@@ -820,6 +1025,8 @@
   runtimeScope.applyProjectGitState = applyProjectGitState;
   runtimeScope.updateTurnCtxTodos = updateTurnCtxTodos;
   runtimeScope.activateTurnCtxConversation = activateTurnCtxConversation;
+  runtimeScope.readLiveTurnCtxTodos = () => _liveTodos.slice();
+  runtimeScope.scheduleRailTracks = _scheduleRailTracks;
 
   /* Browser lifecycle: clicks (delegated), one boot pass, and the resize /
    * mutation observers (re)bound by every pass for layout changes. Scrolling

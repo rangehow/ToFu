@@ -1,7 +1,6 @@
-import { featureRegistry } from '../../feature-registry';
+import { featureGlobals, translateFeatureOr as translate } from '../feature-context';
 import { createDropdown, type DropdownHandle } from '../../ui';
 import { escapeHtmlText as escapeHtml } from '../../html-safety';
-import type { I18nKey } from '../../i18n';
 import { createModelDisplayNames } from '../../core/model-display-names';
 type LooseObject = Record<string, any>;
 
@@ -16,7 +15,7 @@ type MediaPanel = 'podcast' | 'video';
 type MediaGlobals = Window & Record<string, any>;
 
 function globals(): MediaGlobals {
-  return featureRegistry as unknown as MediaGlobals;
+  return featureGlobals<MediaGlobals>();
 }
 
 function panelPrefix(panel: MediaPanel): string {
@@ -29,11 +28,6 @@ function panelState(panel: MediaPanel): LooseObject | null {
 
 function storageKey(panel: MediaPanel): string {
   return panel === 'podcast' ? 'paperPodcastModel' : 'paperVideoModel';
-}
-
-function translate(key: I18nKey, fallback: string): string {
-  const fn = globals().t;
-  return typeof fn === 'function' ? String(fn(key)) : fallback;
 }
 
 const mediaModelDisplayNames = createModelDisplayNames({
@@ -192,8 +186,33 @@ export function selectMediaModel(panel: MediaPanel, modelId: string): void {
     .forEach((item) => item.classList.toggle('active', item.title === modelId));
 }
 
+let mediaModelDismissAbort: AbortController | null = null;
+
+function ensureMediaModelDismiss(): void {
+  if (mediaModelDismissAbort && !mediaModelDismissAbort.signal.aborted) return;
+  if (typeof document === 'undefined') return;
+  const AbortCtor = document.defaultView?.AbortController ?? AbortController;
+  mediaModelDismissAbort = new AbortCtor();
+  document.addEventListener('click', () => {
+    for (const id of ['podcastModelDropdown', 'videoModelDropdown']) {
+      document.getElementById(id)?.classList.remove('open');
+    }
+  }, { signal: mediaModelDismissAbort.signal });
+}
+
+export function destroyMediaModelUi(): void {
+  mediaModelDismissAbort?.abort();
+  mediaModelDismissAbort = null;
+  if (typeof document !== 'undefined') {
+    for (const id of ['podcastModelDropdown', 'videoModelDropdown']) {
+      document.getElementById(id)?.classList.remove('open');
+    }
+  }
+}
+
 export function toggleModelDropdown(event: Event | null, panel: MediaPanel): void {
   event?.stopPropagation();
+  ensureMediaModelDismiss();
   const dropdown = document.getElementById(`${panelPrefix(panel)}ModelDropdown`);
   if (!dropdown) return;
   if (!dropdown.classList.contains('open')) populateModelDropdown(panel);
@@ -272,11 +291,5 @@ function installMediaModelGlobals(): void {
   target._pmModelFieldHtml = modelFieldHtml;
   target._pmModelInlineHtml = modelInlineHtml;
 }
-
-document.addEventListener('click', () => {
-  for (const id of ['podcastModelDropdown', 'videoModelDropdown']) {
-    document.getElementById(id)?.classList.remove('open');
-  }
-});
 
 installMediaModelGlobals();

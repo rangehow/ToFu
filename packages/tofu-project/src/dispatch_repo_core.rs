@@ -1,22 +1,22 @@
-//! Pure-Rust core logic for `lib/project_dispatch/` service, admission, and repository.
+//! Pure-Rust core logic for project dispatch service, admission, and repository.
 //!
 //! Covers:
-//! - `service.py`: rework verification, bound execution checks, view & result projections
-//! - `admission.py`: task/carrier/config/workspace validation, model/tool occurrence state
+//! - `service`: rework verification, bound execution checks, view & result projections
+//! - `admission`: task/carrier/config/workspace validation, model/tool occurrence state
 //!   machines, interrupted-tool settlement, acknowledgement, watermarks, unconfirmed messages
-//! - `repository.py`: continuation gap diagnosis, batch request derivation, deterministic
+//! - `repository`: continuation gap diagnosis, batch request derivation, deterministic
 //!   identities, stop keys, record/batch semantic verification, update immutability, wake
 //!   predecessor verification, publication & review mutation rules.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::dispatch_changes_budget::uuidv5_ns;
 use crate::dispatch_core::{
     acct_fold_settled_models, acct_fold_settled_tools, acct_folded_model_event,
-    acct_folded_tool_event, acct_record_model_event, acct_tool_operation_id, dep_check_graph,
+    acct_folded_tool_event, acct_holder_consumption, acct_record_model_event,
+    acct_tool_operation_id, dep_check_graph, scope_coordinator_grant_scope,
     scope_validate_profile_rules,
 };
 use crate::error::{ProjectError, ProjectResult};
@@ -80,11 +80,7 @@ const REQUEST_ROUTE_FIELDS: &[&str] = &[
     "providerId",
 ];
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 fn check_positive_revision(value: &Value) -> ProjectResult<i64> {
     if value.is_boolean() {
@@ -120,8 +116,7 @@ fn is_json_int(v: &Value) -> bool {
 }
 
 fn py_repr_str(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
-    format!("'{escaped}'")
+    tofu_bytes_util::py_str_repr(s)
 }
 
 fn py_repr_value(v: &Value) -> String {
@@ -136,7 +131,7 @@ fn py_repr_value(v: &Value) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Service (`service.py`)
+//  Service (`service`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn svc_validate_bound_exec(
@@ -193,7 +188,6 @@ pub fn svc_project_result(
     Value::Object(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn svc_build_view(
     assignment: &Value,
     execution: &Value,
@@ -301,7 +295,7 @@ pub fn svc_check_rework(rework_of: &Value, predecessor: &Value) -> ProjectResult
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Admission (`admission.py`)
+//  Admission (`admission`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn adm_asks_human(profile: &Value) -> bool {
@@ -534,7 +528,6 @@ pub fn adm_validate_restored_config(
     json!({"ok": true, "needOwnedWorkspace": need_owned_workspace})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn adm_validate_task_binding(
     task_fields: &Value,
     principal_payload: &Value,
@@ -543,6 +536,9 @@ pub fn adm_validate_task_binding(
     assignment: &Value,
     attempt_opt: Option<&Value>,
     check_attempt: bool,
+    check_account: bool,
+    has_account: bool,
+    account_bound: bool,
 ) -> Value {
     let execution = assignment.get("execution").and_then(Value::as_object);
     let Some(exec) = execution else {
@@ -632,7 +628,47 @@ pub fn adm_validate_task_binding(
             });
         }
     }
+    if check_account && (!has_account || !account_bound) {
+        return json!({
+            "ok": false,
+            "errorKind": "aborted",
+            "message": "Project dispatch requires its bound conserved execution account",
+        });
+    }
     json!({"ok": true})
+}
+
+/// The pre-storage model-admission gate of a bound task.
+///
+/// `allow` is the grant's own model; `deny` a model no grant of this kind may
+/// run; `defer` means the caller must check the owner's current session choice
+/// and the accepted attempt's durable config, in that order.
+pub fn adm_model_admitted_gate(model: &Value, request_model: &Value, mode: &str) -> &'static str {
+    if model == request_model {
+        return "allow";
+    }
+    let valid = model.as_str().is_some_and(|m| !m.is_empty());
+    if !valid || !matches!(mode, "project" | "coordinator") {
+        return "deny";
+    }
+    "defer"
+}
+
+/// Whether the association a presentation located belongs to this exact Turn.
+pub fn adm_turn_dispatch_matches(
+    assignment: &Value,
+    conversation_id: &str,
+    turn_id: &Value,
+) -> bool {
+    let Some(row) = assignment.as_object() else {
+        return false;
+    };
+    let recipient = row
+        .get("request")
+        .and_then(|r| r.get("recipientId"))
+        .and_then(Value::as_str);
+    let execution_turn = row.get("execution").and_then(|e| e.get("turnId"));
+    recipient == Some(conversation_id) && execution_turn == Some(turn_id)
 }
 
 pub fn adm_check_continued_predecessor(
@@ -771,7 +807,6 @@ pub fn adm_record_model_occurrence(
     json!({"ok": true, "assignment": row})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn adm_record_tool_occurrence(
     row: &Value,
     selected: &Value,
@@ -1076,11 +1111,94 @@ pub fn adm_continuation_watermarks(assigned: &Value) -> Value {
     json!({"ordinal": ordinal, "tool_ordinal": tool_ordinal})
 }
 
+fn value_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(object) => !object.is_empty(),
+    }
+}
+
+/// The immutable role and continuation-account plan of one bound dispatch task.
+///
+/// `bind_account` applies this plan and performs the storage effects; every
+/// scalar decision (the frozen role, the follow-up/resume source, whether this
+/// attempt continues a predecessor, the request-budget identity and the
+/// predecessor's watermarks) is computed here from the accepted row.
+pub fn adm_bind_account_plan(
+    assigned: &Value,
+    binding: &Value,
+    config: &Value,
+    follow_up_key: &str,
+) -> ProjectResult<Value> {
+    let Some(cfg) = config.as_object() else {
+        return Err(ProjectError::value(
+            "Malformed project dispatch authorization",
+        ));
+    };
+    let resume_source = cfg.get("_resumeSource");
+    let has_resume_source = resume_source.is_some_and(value_truthy);
+    let follow_up = if has_resume_source {
+        Value::Null
+    } else {
+        cfg.get(follow_up_key).cloned().unwrap_or(Value::Null)
+    };
+    let is_follow_up = !has_resume_source && value_truthy(&follow_up);
+    let resume = if has_resume_source {
+        resume_source.cloned().unwrap_or(Value::Null)
+    } else if value_truthy(&follow_up) {
+        follow_up
+    } else {
+        json!({})
+    };
+    let execution = assigned
+        .get("execution")
+        .filter(|value| !value.is_null())
+        .unwrap_or(&Value::Null);
+    let continued = resume.get("attemptId").is_some_and(value_truthy)
+        && resume.get("attemptId") != execution.get("attemptId");
+    let shared_id = assigned
+        .pointer("/request/delegation/policy/requestBudgetId")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let limited = !adm_unbounded_dispatch(assigned);
+    let profile = profile_for(assigned);
+    let role = json!({
+        "binding": binding,
+        "coordinatorScope": scope_coordinator_grant_scope(assigned),
+        "mode": profile.get("mode").cloned().unwrap_or(Value::Null),
+    });
+    let restore = if continued {
+        let (tokens, _requests, complete) = acct_holder_consumption(assigned);
+        let watermarks = adm_continuation_watermarks(assigned);
+        json!({
+            "tokens": tokens,
+            "ordinal": watermarks.get("ordinal").cloned().unwrap_or(json!(0)),
+            "tool_ordinal": watermarks.get("tool_ordinal").cloned().unwrap_or(json!(0)),
+            "complete": complete,
+        })
+    } else {
+        Value::Null
+    };
+    Ok(json!({
+        "role": role,
+        "resume": resume,
+        "is_resume": value_truthy(&resume),
+        "is_follow_up": is_follow_up,
+        "continued": continued,
+        "shared_id": shared_id,
+        "limited": limited,
+        "restore": restore,
+    }))
+}
+
 // ═══════════════════════════════════════════════════════════════════
-//  Repository (`repository.py`)
+//  Repository (`repository`)
 // ═══════════════════════════════════════════════════════════════════
 
-#[allow(clippy::too_many_arguments)]
 pub fn repo_continuation_gap(
     previous: &Value,
     predecessor: &Value,
@@ -1343,7 +1461,6 @@ pub fn repo_admission_dict(owner: i64, project: &str, assignment: &Value) -> Val
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn repo_check_record_semantics(
     value: &Value,
     project: &str,
@@ -1904,7 +2021,6 @@ pub fn repo_check_wake_predecessor(
     Ok(prior.get("id").and_then(Value::as_str).map(str::to_owned))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn repo_validate_publication_checks(
     row: &Value,
     binding_revision: i64,
@@ -1926,8 +2042,7 @@ pub fn repo_validate_publication_checks(
     let decision = review
         .and_then(|r| r.get("decision"))
         .and_then(Value::as_str);
-    if matches!(decision, Some("reject" | "rework")) {
-        let d = decision.unwrap();
+    if let Some(d @ ("reject" | "rework")) = decision {
         return json!({
             "ok": false,
             "errorKind": "publication_closed",
@@ -1936,16 +2051,17 @@ pub fn repo_validate_publication_checks(
         });
     }
     let publication = row.get("publication").and_then(Value::as_object);
+    let (Some(pub_obj), Some(rev_obj)) = (publication, review) else {
+        return json!({
+            "ok": false,
+            "errorKind": "awaits_review",
+            "message": "Project publication requires explicit human authorization",
+        });
+    };
     let awaits_human = !matches!(mode, "files" | "project")
-        || publication.is_none()
-        || publication
-            .and_then(|p| p.get("grantRevision"))
-            .and_then(Value::as_i64)
-            != Some(binding_revision)
-        || review.is_none()
+        || pub_obj.get("grantRevision").and_then(Value::as_i64) != Some(binding_revision)
         || decision != Some("accept")
-        || review.and_then(|r| r.get("resultRevision"))
-            != publication.and_then(|p| p.get("resultRevision"));
+        || rev_obj.get("resultRevision") != pub_obj.get("resultRevision");
     if awaits_human {
         return json!({
             "ok": false,
@@ -1953,8 +2069,6 @@ pub fn repo_validate_publication_checks(
             "message": "Project publication requires explicit human authorization",
         });
     }
-    let pub_obj = publication.expect("checked");
-    let rev_obj = review.expect("checked");
     if mode == "project" {
         let del_tid = req
             .get("delegation")
@@ -2130,67 +2244,191 @@ pub fn repo_request_publication_apply(
     subject_id: &str,
     now: f64,
 ) -> ProjectResult<Value> {
-    let mode = assignment
-        .get("request")
-        .and_then(|r| r.get("profile"))
-        .and_then(|p| p.get("mode"))
-        .and_then(Value::as_str);
-    let revoked = assignment
-        .get("grant")
-        .and_then(|g| g.get("revoked"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let grant_rev = assignment
-        .get("grant")
-        .and_then(|g| g.get("revision"))
-        .and_then(Value::as_i64);
-    let exec_present = assignment.get("execution").is_some_and(|e| !e.is_null());
-    let rev_note = assignment
-        .get("review")
-        .and_then(|r| r.get("note"))
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let expected_review = json!({
-        "decision": "accept",
-        "note": rev_note,
-        "resultRevision": result_revision,
-    });
-    if mode != Some("files")
-        || revoked
-        || grant_rev != Some(expected_revision)
-        || !exec_present
-        || assignment.get("review") != Some(&expected_review)
+    tofu_contracts::assignment_publication::authorize_file_publication(
+        assignment,
+        expected_revision,
+        result_revision,
+        expected_checkpoint_sha,
+        subject_id,
+        now,
+    )
+    .map_err(ProjectError::project_dispatch)
+}
+
+pub fn pd_sf_check_candidate_workspace(
+    row: &Value,
+    owner: i64,
+    project: &str,
+    task_id: &str,
+    stored_root: &str,
+) -> ProjectResult<()> {
+    let Some(r) = row.as_object() else {
+        return Err(ProjectError::permission(
+            "Candidate workspace ownership changed",
+        ));
+    };
+    if r.get("user_id").and_then(Value::as_i64) != Some(owner)
+        || r.get("project_root").and_then(Value::as_str) != Some(project)
+        || r.get("task_id").and_then(Value::as_str) != Some(task_id)
+        || r.get("workspace_path").and_then(Value::as_str) != Some(stored_root)
+        || r.get("state").and_then(Value::as_str) == Some("discarded")
     {
-        return Err(ProjectError::ProjectDispatch(
-            "Publication requires an accepted exact completed file-task result".into(),
+        return Err(ProjectError::permission(
+            "Candidate workspace ownership changed",
         ));
     }
-    let mut updated = assignment.clone();
-    if let Some(old) = updated.get("publication").filter(|p| !p.is_null()) {
-        if old.get("resultRevision").and_then(Value::as_i64) != Some(result_revision)
-            || old.get("grantRevision").and_then(Value::as_i64) != Some(expected_revision)
-            || old.get("checkpointSha").and_then(Value::as_str) != Some(expected_checkpoint_sha)
-            || old.get("subject").and_then(Value::as_str) != Some(subject_id)
-        {
-            return Err(ProjectError::ProjectDispatch(
-                "Publication authorization is immutable".into(),
-            ));
+    Ok(())
+}
+
+pub fn pd_repo_check_conversation(
+    metadata: &Value,
+    normalized_project_path: &str,
+    expected_project: &str,
+    owner_matches: bool,
+) -> ProjectResult<()> {
+    let mobj = metadata.as_object();
+    let settings = mobj
+        .and_then(|m| m.get("settings"))
+        .and_then(Value::as_object);
+    let flag = |m: Option<&Map<String, Value>>, k: &str| {
+        m.and_then(|o| o.get(k))
+            .map(|v| match v {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_i64() != Some(0),
+                Value::String(s) => !s.is_empty(),
+                _ => true,
+            })
+            .unwrap_or(false)
+    };
+    if settings.is_none()
+        || normalized_project_path != expected_project
+        || flag(settings, "archived")
+        || flag(settings, "readOnly")
+        || flag(mobj, "archived")
+        || flag(mobj, "readOnly")
+    {
+        return Err(ProjectError::project_dispatch(
+            "Conversation unavailable in owned project",
+        ));
+    }
+    if !owner_matches {
+        return Err(ProjectError::project_dispatch("Conversation owner changed"));
+    }
+    Ok(())
+}
+
+pub fn pd_repo_check_binding(
+    binding: &Value,
+    project: &str,
+    coordinator_id: &str,
+    expected_revision: Option<&Value>,
+) -> ProjectResult<i64> {
+    let Some(b) = binding.as_object() else {
+        return Err(ProjectError::project_dispatch(
+            "Current coordination binding epoch does not authorize dispatch",
+        ));
+    };
+    let Some(rev) = b.get("revision").and_then(|v| {
+        if v.is_i64() || v.is_u64() {
+            v.as_i64()
+        } else {
+            None
         }
-        return Ok(updated);
+    }) else {
+        return Err(ProjectError::project_dispatch(
+            "Current coordination binding epoch does not authorize dispatch",
+        ));
+    };
+    let exp_bad = match expected_revision {
+        None | Some(Value::Null) => false,
+        Some(ev) => !(ev.is_i64() || ev.is_u64()) || ev.as_i64() != Some(rev),
+    };
+    if b.get("projectPath").and_then(Value::as_str) != Some(project)
+        || b.get("conversationId").and_then(Value::as_str) != Some(coordinator_id)
+        || b.get("availability").and_then(Value::as_str) != Some("available")
+        || rev < 1
+        || exp_bad
+    {
+        return Err(ProjectError::project_dispatch(
+            "Current coordination binding epoch does not authorize dispatch",
+        ));
     }
-    if let Some(obj) = updated.as_object_mut() {
-        obj.insert(
-            "publication".into(),
-            json!({
-                "resultRevision": result_revision,
-                "grantRevision": expected_revision,
-                "checkpointSha": expected_checkpoint_sha,
-                "subject": subject_id,
-                "requestedAt": now,
-            }),
-        );
+    Ok(rev)
+}
+
+pub fn pd_repo_check_live_request(
+    request: &Value,
+    project: &str,
+    check_deadline: bool,
+    now: f64,
+) -> ProjectResult<()> {
+    if request.get("projectPath").and_then(Value::as_str) != Some(project) {
+        return Err(ProjectError::project_dispatch(
+            "Dispatch project must match canonical project exactly",
+        ));
     }
-    Ok(updated)
+    let mode = request
+        .get("profile")
+        .and_then(|p| p.get("mode"))
+        .and_then(Value::as_str);
+    if request.get("coordinatorId") == request.get("recipientId") && mode != Some("coordinator") {
+        return Err(ProjectError::project_dispatch(
+            "Coordinator and recipient must be distinct",
+        ));
+    }
+    if check_deadline {
+        if let Some(deadline) = request
+            .get("budget")
+            .and_then(|b| b.get("deadline"))
+            .and_then(Value::as_f64)
+        {
+            if deadline <= now {
+                return Err(ProjectError::project_dispatch("Dispatch grant expired"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn pd_repo_check_source_turn(
+    source: &Value,
+    turn: &Value,
+    owner_matches: bool,
+    kind: &str,
+) -> Value {
+    let Some(tobj) = turn.as_object() else {
+        return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source changed or is not human"});
+    };
+    if kind == "steered" {
+        if tobj.get("conversationId") != source.get("conversationId")
+            || tobj.get("turnId") != source.get("turnId")
+            || tobj.get("actor").and_then(Value::as_str) != Some("assistant")
+        {
+            return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source changed or is not human"});
+        }
+        if !owner_matches {
+            return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source owner changed"});
+        }
+        return json!({"ok": true});
+    }
+    let proj_rev_ok = tobj
+        .get("projectionRevision")
+        .map(|v| (v.is_i64() || v.is_u64()) && Some(v) == source.get("projectionRevision"))
+        .unwrap_or(false);
+    if tobj.get("conversationId") != source.get("conversationId")
+        || tobj.get("turnId") != source.get("turnId")
+        || !proj_rev_ok
+    {
+        return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source changed or is not human"});
+    }
+    if tobj.get("actor").and_then(Value::as_str) != Some("human") {
+        return json!({"ok": false, "err_kind": "synthetic", "message": "Authorization source changed or is not human"});
+    }
+    if !owner_matches {
+        return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source owner changed"});
+    }
+    json!({"ok": true})
 }
 
 #[cfg(test)]
@@ -2228,5 +2466,127 @@ mod tests {
         assert!(msg.contains("write_file #2 tc_1 phase=intent"));
         assert!(msg.contains("turn_id=turn-9"));
         assert!(msg.contains("Read-only and idempotent calls are not fenced"));
+    }
+
+    #[test]
+    fn test_bind_account_plan_resume_and_follow_up() {
+        let assigned = json!({
+            "request": {
+                "profile": {"mode": "project"},
+                "delegation": {"policy": {"requestBudgetId": "budget-1"}},
+            },
+            "execution": {"turnId": "t2", "attemptId": "a2"},
+            "modelAttempts": [{"attempt_ordinal": 3}],
+            "toolAttempts": [{"tool_ordinal": 4}],
+        });
+        let binding = json!({"assignmentId": "x"});
+        let plan = adm_bind_account_plan(
+            &assigned,
+            &binding,
+            &json!({"_resumeSource": {"turnId": "t1", "attemptId": "a1"}}),
+            "_followUp",
+        )
+        .unwrap();
+        assert_eq!(plan["is_resume"], true);
+        assert_eq!(plan["continued"], true);
+        assert_eq!(plan["is_follow_up"], false);
+        assert_eq!(plan["shared_id"], "budget-1");
+        assert_eq!(plan["limited"], false);
+        assert_eq!(plan["role"]["mode"], "project");
+        assert_eq!(plan["role"]["binding"], binding);
+        assert_eq!(plan["restore"]["ordinal"], 3);
+        assert_eq!(plan["restore"]["tool_ordinal"], 4);
+
+        let follow = adm_bind_account_plan(
+            &assigned,
+            &binding,
+            &json!({"_followUp": {"turnId": "t1", "attemptId": "a1"}}),
+            "_followUp",
+        )
+        .unwrap();
+        assert_eq!(follow["is_resume"], true);
+        assert_eq!(follow["is_follow_up"], true);
+        assert_eq!(follow["continued"], true);
+
+        let plain = adm_bind_account_plan(&assigned, &binding, &json!({}), "_followUp").unwrap();
+        assert_eq!(plain["is_resume"], false);
+        assert_eq!(plain["continued"], false);
+        assert_eq!(plain["restore"], Value::Null);
+    }
+
+    #[test]
+    fn test_admission_model_and_turn_gates() {
+        assert_eq!(
+            adm_model_admitted_gate(&json!("m"), &json!("m"), "project"),
+            "allow"
+        );
+        assert_eq!(
+            adm_model_admitted_gate(&json!("other"), &json!("m"), "files"),
+            "deny"
+        );
+        assert_eq!(
+            adm_model_admitted_gate(&json!(""), &json!("m"), "project"),
+            "deny"
+        );
+        assert_eq!(
+            adm_model_admitted_gate(&json!("other"), &json!("m"), "project"),
+            "defer"
+        );
+        let assignment = json!({
+            "id": "x",
+            "request": {"recipientId": "c1"},
+            "execution": {"turnId": "t1", "attemptId": "a1"},
+        });
+        assert!(adm_turn_dispatch_matches(&assignment, "c1", &json!("t1")));
+        assert!(!adm_turn_dispatch_matches(&assignment, "c2", &json!("t1")));
+        assert!(!adm_turn_dispatch_matches(&assignment, "c1", &json!("t2")));
+        assert!(!adm_turn_dispatch_matches(&Value::Null, "c1", &json!("t1")));
+    }
+
+    #[test]
+    fn test_task_binding_account_fence() {
+        let principal = json!({"kind": "system", "subject_id": "s"});
+        let task_fields = json!({
+            "id": "task-1",
+            "_turnId": "t1",
+            "_attemptId": "a1",
+            "_principalContext": principal,
+            "_attended": true,
+            "convId": "c1",
+            "_parentTaskId": null,
+        });
+        let binding = json!({"recipientId": "c1"});
+        let assignment = json!({"execution": {"turnId": "t1", "attemptId": "a1"}});
+        let denied = adm_validate_task_binding(
+            &task_fields,
+            &principal,
+            true,
+            &binding,
+            &assignment,
+            None,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["errorKind"], "aborted");
+        assert!(denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("conserved execution account"));
+        let allowed = adm_validate_task_binding(
+            &task_fields,
+            &principal,
+            true,
+            &binding,
+            &assignment,
+            None,
+            false,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(allowed["ok"], true);
     }
 }

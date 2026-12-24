@@ -18,13 +18,11 @@ tokens in `00-design-tokens.css`.
   Keep behavior on native elements (`<dialog>`, `<details>`, `<select>`)
   wherever the platform already provides focus, keyboard and dismissal
   semantics; add TS only for what the platform lacks.
-- New controls land in three places together: factory here, styles in
-  `30-ui-kit.css`, and an entry in `designs/ui-gallery/index.html`. A
-  control without a gallery entry does not ship.
+- New controls land together with their factory here, styles in
+  `30-ui-kit.css`, and Vitest coverage.
 - Factories stay theme-agnostic; all theme adaptation flows through tokens.
 
 ## Verification
 
-`npm run typecheck`, then regenerate the gallery previews
-(`python3 designs/ui-gallery/capture.py`) and inspect the three-theme
-screenshots for any new/changed control.
+`npm run typecheck`, `npm run check:styles`, `npm run test:unit`, and
+`npm run check:frontend` for any new or changed control.

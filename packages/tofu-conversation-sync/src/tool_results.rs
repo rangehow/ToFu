@@ -1,6 +1,6 @@
 //! Snapshot-only lazy read-tool output and exact owner/revision detail decoding,
 //! plus tool-effect row lookup planning. Ported from
-//! `lib/conversation_sync/tool_results.py` and `lib/conversation_sync/tool_effects.py`.
+//! `packages/tofu-conversation-sync/src` and `packages/tofu-conversation-sync/src`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,24 +37,7 @@ const UNSAFE_FLAGS: &[&str] = &[
 const UNSAFE_STATUSES: &[&str] = &["error", "failed", "rejected", "interrupted", "running"];
 
 fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else if let Some(f) = n.as_f64() {
-                f != 0.0
-            } else {
-                true
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy(v)
 }
 
 fn zero_exit_code(value: Option<&Value>) -> bool {
@@ -78,14 +61,10 @@ fn safe_command(round_record: &Map<String, Value>) -> bool {
         }
     }
     if let Some(content) = round_record.get("toolContent").and_then(Value::as_str) {
-        // Last 2048 Python characters (Unicode scalar values).
-        let tail: String = {
-            let total = content.chars().count();
-            if total > 2048 {
-                content.chars().skip(total - 2048).collect()
-            } else {
-                content.to_owned()
-            }
+        // Last 2048 Python characters (Unicode scalar values), zero-alloc slice.
+        let tail = match content.char_indices().rev().nth(2047) {
+            Some((idx, _)) => &content[idx..],
+            None => content,
         };
         if tail.contains("[Command timed out]") || tail.contains("[Command interrupted by") {
             return false;
@@ -271,18 +250,21 @@ pub fn turns_with_lazy_tool_results(
             };
             let content_chars = content.map(|s| s.chars().count()).unwrap_or(0);
             let max_chars = content_chars.max(output_chars);
-            if round_record.get("status").and_then(Value::as_str) != Some("done")
-                || !supported_tool(&round_record)
-                || content.is_none()
-                || max_chars <= MIN_LAZY_CHARS
-                || call_id.is_empty()
-                || counts.get(&call_id).copied().unwrap_or(0) != 1
-                || nonreferenced_ids.contains(&call_id)
+            let content_str = if round_record.get("status").and_then(Value::as_str) == Some("done")
+                && supported_tool(&round_record)
+                && max_chars > MIN_LAZY_CHARS
+                && !call_id.is_empty()
+                && counts.get(&call_id).copied().unwrap_or(0) == 1
+                && !nonreferenced_ids.contains(&call_id)
             {
+                content.map(str::to_owned)
+            } else {
+                None
+            };
+            let Some(content_str) = content_str else {
                 next_rounds.push(Value::Object(round_record));
                 continue;
-            }
-            let content_str = content.unwrap().to_owned();
+            };
             let mut lazy = round_record;
             lazy.remove("toolContent");
             if command {
@@ -350,6 +332,175 @@ pub fn turns_with_lazy_tool_results(
     Value::Array(replaced)
 }
 
+/// Zero-clone in-place counterpart of [`turns_with_lazy_tool_results`].
+/// Checks cheap predicates (tool name, status, size) before mutating or allocating.
+pub fn turns_with_lazy_tool_results_in_place(
+    turns: &mut [Value],
+    conversation_id: &str,
+    owner_scope: &str,
+) {
+    if owner_scope.is_empty() {
+        return;
+    }
+    for turn in turns.iter_mut() {
+        let Some(turn_obj) = turn.as_object_mut() else {
+            continue;
+        };
+        if turn_obj.get("status").and_then(Value::as_str) != Some("completed") {
+            continue;
+        }
+        let revision = match turn_obj.get("projectionRevision") {
+            Some(Value::Number(n)) if !n.is_f64() => n.as_i64().unwrap_or(0),
+            _ => 0,
+        };
+        if revision < 1 {
+            continue;
+        }
+        let turn_id_val = turn_obj.get("turnId").cloned().unwrap_or(Value::Null);
+        let Some(projection) = turn_obj
+            .get_mut("projection")
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        if !projection.get("toolRounds").is_some_and(Value::is_array) {
+            continue;
+        }
+
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        if let Some(rounds) = projection.get("toolRounds").and_then(Value::as_array) {
+            for r in rounds {
+                if let Some(ro) = r.as_object() {
+                    let cid = value_as_nonempty_str(ro.get("toolCallId"));
+                    *counts.entry(cid).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut nonreferenced_ids: HashSet<String> = HashSet::new();
+        if let Some(segments) = projection.get("segments").and_then(Value::as_array) {
+            for seg in segments {
+                if let Some(so) = seg.as_object() {
+                    if so.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && so.get("roundRef") != so.get("id")
+                    {
+                        nonreferenced_ids.insert(value_as_nonempty_str(so.get("id")));
+                    }
+                }
+            }
+        }
+
+        let Some(rounds) = projection
+            .get_mut("toolRounds")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for (index, round_value) in rounds.iter_mut().enumerate() {
+            let Some(round_record) = round_value.as_object_mut() else {
+                continue;
+            };
+            round_record.remove(REFERENCE_FIELD);
+
+            if round_record.get("status").and_then(Value::as_str) != Some("done") {
+                continue;
+            }
+            let tool_name = round_record
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_read = LAZY_READ_TOOLS.contains(&tool_name);
+            let command = !is_read && COMMAND_TOOLS.contains(&tool_name);
+            if !is_read && !command {
+                continue;
+            }
+            let Some(content_str) = round_record.get("toolContent").and_then(Value::as_str) else {
+                continue;
+            };
+            // Fast byte-length lower bound: chars().count() <= len().
+            let content_len_may_exceed = content_str.len() > MIN_LAZY_CHARS;
+            if !command && !content_len_may_exceed {
+                continue;
+            }
+            let call_id = value_as_nonempty_str(round_record.get("toolCallId"));
+            if call_id.is_empty()
+                || counts.get(&call_id).copied().unwrap_or(0) != 1
+                || nonreferenced_ids.contains(&call_id)
+            {
+                continue;
+            }
+            let output_chars: usize = if command {
+                round_record
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                item.as_object()
+                                    .and_then(|o| o.get("output"))
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.chars().count())
+                            })
+                            .sum()
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let content_chars = content_str.chars().count();
+            let max_chars = content_chars.max(output_chars);
+            if max_chars <= MIN_LAZY_CHARS {
+                continue;
+            }
+            if command && !safe_command(round_record) {
+                continue;
+            }
+
+            let removed_content = round_record.remove("toolContent");
+            let content_owned = removed_content
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if command {
+                if let Some(Value::Array(res_arr)) = round_record.get_mut("results") {
+                    for item in res_arr.iter_mut() {
+                        if let Value::Object(m) = item {
+                            m.remove("output");
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Object(res_map)) = round_record.get_mut("result") {
+                if res_map.get("content").and_then(Value::as_str) == Some(content_owned) {
+                    res_map.remove("content");
+                }
+            }
+            let preview = utf16_preview(content_owned);
+            drop(removed_content);
+
+            let mut reference = Map::new();
+            reference.insert(
+                "conversationId".to_owned(),
+                Value::String(conversation_id.to_owned()),
+            );
+            reference.insert("turnId".to_owned(), turn_id_val.clone());
+            reference.insert("toolCallId".to_owned(), Value::String(call_id));
+            reference.insert("roundIndex".to_owned(), Value::from(index as i64));
+            reference.insert("projectionRevision".to_owned(), Value::from(revision));
+            reference.insert(
+                "ownerScope".to_owned(),
+                Value::String(owner_scope.to_owned()),
+            );
+            reference.insert("preview".to_owned(), Value::String(preview));
+            reference.insert("chars".to_owned(), Value::from(max_chars as i64));
+            if command {
+                reference.insert("fields".to_owned(), json!(["toolContent", "results"]));
+            }
+            round_record.insert(REFERENCE_FIELD.to_owned(), Value::Object(reference));
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ToolResultError {
     Stale(i64),
@@ -397,14 +548,17 @@ pub fn tool_result_from_turn(
         .get("toolCallId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let content = round_record.get("toolContent").and_then(Value::as_str);
-    if round_record.get("status").and_then(Value::as_str) != Some("done")
-        || !supported_tool(round_record)
-        || content.is_none()
-        || call_id.is_empty()
-    {
+    let Some(content) = round_record
+        .get("toolContent")
+        .and_then(Value::as_str)
+        .filter(|_| {
+            round_record.get("status").and_then(Value::as_str) == Some("done")
+                && supported_tool(round_record)
+                && !call_id.is_empty()
+        })
+    else {
         return Err(ToolResultError::NotFound);
-    }
+    };
     let mut out = Map::new();
     out.insert("ok".to_owned(), Value::Bool(true));
     out.insert(
@@ -422,10 +576,7 @@ pub fn tool_result_from_turn(
         "projectionRevision".to_owned(),
         Value::from(current_revision),
     );
-    out.insert(
-        "toolContent".to_owned(),
-        Value::String(content.unwrap().to_owned()),
-    );
+    out.insert("toolContent".to_owned(), Value::String(content.to_owned()));
     let tool_name = round_record
         .get("toolName")
         .and_then(Value::as_str)
@@ -438,6 +589,33 @@ pub fn tool_result_from_turn(
     Ok(Value::Object(out))
 }
 
+/// Extract one exact historical tool result from an owner-scoped Turn,
+/// handling non-integer/boolean `round_index` values with exact staleness precedence.
+pub fn tool_result_from_turn_value(
+    turn: &Value,
+    conversation_id: &str,
+    turn_id: &str,
+    round_index: &Value,
+    projection_revision: i64,
+) -> Result<Value, ToolResultError> {
+    let current_revision = turn
+        .as_object()
+        .and_then(|t| t.get("projectionRevision"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let idx = match round_index {
+        Value::Number(n) if !n.is_f64() => n.as_i64(),
+        _ => None,
+    };
+    let Some(idx) = idx else {
+        if current_revision != projection_revision {
+            return Err(ToolResultError::Stale(current_revision));
+        }
+        return Err(ToolResultError::NotFound);
+    };
+    tool_result_from_turn(turn, conversation_id, turn_id, idx, projection_revision)
+}
+
 /// Inspect effect rows matching `operation_id` and return the deterministic
 /// pre-reconciliation verdict (`not_found`, `verdict`, or `inspect`).
 pub fn plan_effect_row_inspection(
@@ -445,18 +623,17 @@ pub fn plan_effect_row_inspection(
     operation_id: &str,
     expected_scope: &str,
     expected_task_id: Option<&str>,
+    schema_set: Option<&crate::schema_validation::CompiledSchemaSet>,
 ) -> Value {
     let empty = Vec::new();
     let arr = rows.as_array().unwrap_or(&empty);
-    let matches: Vec<&Map<String, Value>> = arr
+    let matches: Vec<(&Map<String, Value>, &Map<String, Value>)> = arr
         .iter()
         .filter_map(Value::as_object)
-        .filter(|row| {
-            row.get("executionEffect")
-                .and_then(Value::as_object)
-                .and_then(|e| e.get("operationId"))
-                .and_then(Value::as_str)
-                == Some(operation_id)
+        .filter_map(|row| {
+            let effect = row.get("executionEffect").and_then(Value::as_object)?;
+            (effect.get("operationId").and_then(Value::as_str) == Some(operation_id))
+                .then_some((row, effect))
         })
         .collect();
     if matches.is_empty() {
@@ -465,74 +642,40 @@ pub fn plan_effect_row_inspection(
     if matches.len() != 1 {
         return json!({"status": "verdict", "outcome": "unknown", "reason": "evidence_conflict"});
     }
-    let row = matches[0];
-    let effect = row
-        .get("executionEffect")
+    let (row, effect) = matches[0];
+    let Some(ref_obj) = effect
+        .get("reconciliation")
         .and_then(Value::as_object)
-        .unwrap();
-    let reference = effect.get("reconciliation").and_then(Value::as_object);
-    if effect.get("scope").and_then(Value::as_str) != Some(expected_scope)
-        || row.get("toolName").and_then(Value::as_str) != Some("write_file")
-        || reference.is_none()
-    {
+        .filter(|_| {
+            effect.get("scope").and_then(Value::as_str) == Some(expected_scope)
+                && row.get("toolName").and_then(Value::as_str) == Some("write_file")
+        })
+    else {
         return json!({"status": "verdict", "outcome": "unknown", "reason": "unsupported"});
+    };
+    let ref_val = Value::Object(ref_obj.clone());
+    if let Some(set) = schema_set {
+        if set
+            .decode("ProjectFileWriteReconciliation", &ref_val)
+            .is_err()
+        {
+            return json!({"status": "verdict", "outcome": "unknown", "reason": "evidence_conflict"});
+        }
     }
-    let ref_obj = reference.unwrap();
     let row_task_id = row.get("taskId");
     let ref_task_id = ref_obj.get("taskId");
     let task_id_mismatch = row_task_id != ref_task_id
         || expected_task_id.is_some_and(|tid| row_task_id.and_then(Value::as_str) != Some(tid));
+    if schema_set.is_some() && task_id_mismatch {
+        return json!({"status": "verdict", "outcome": "unknown", "reason": "evidence_conflict"});
+    }
     json!({
         "status": "inspect",
-        "reference": Value::Object(ref_obj.clone()),
+        "reference": ref_val,
         "taskIdMismatch": task_id_mismatch,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lazy_tool_results_defers_large_read_and_command_rounds() {
-        let big = "a".repeat(5000);
-        let turns = json!([{
-            "turnId": "t1",
-            "conversationId": "c1",
-            "status": "completed",
-            "projectionRevision": 2,
-            "projection": {
-                "segments": [{"type": "tool_use", "id": "call-1", "roundRef": "call-1"}],
-                "toolRounds": [{
-                    "toolName": "read_files",
-                    "toolCallId": "call-1",
-                    "status": "done",
-                    "toolContent": big,
-                    "result": {"content": big, "ok": true}
-                }]
-            }
-        }]);
-        let out = turns_with_lazy_tool_results(&turns, "c1", "scope-abc");
-        let round = &out[0]["projection"]["toolRounds"][0];
-        assert!(round.get("toolContent").is_none());
-        assert!(round["result"].get("content").is_none());
-        assert_eq!(round["_snapshotToolResult"]["chars"], 5000);
-        assert_eq!(round["_snapshotToolResult"]["ownerScope"], "scope-abc");
-
-        let detail = tool_result_from_turn(&turns[0], "c1", "t1", 0, 2).unwrap();
-        assert_eq!(detail["ok"], true);
-        assert_eq!(detail["toolContent"], big);
-        assert_eq!(
-            tool_result_from_turn(&turns[0], "c1", "t1", 0, 1),
-            Err(ToolResultError::Stale(2))
-        );
-    }
-
-    #[test]
-    fn utf16_preview_handles_surrogate_boundary() {
-        let s = "😀".repeat(200);
-        let p = utf16_preview(&s);
-        // Each emoji is 2 UTF-16 code units, so 240 units = 120 emojis.
-        assert_eq!(p.chars().count(), 120);
-    }
-}
+#[path = "tool_results_tests.rs"]
+mod tests;

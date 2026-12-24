@@ -1,4 +1,4 @@
-//! Pure-Rust port of `lib/project_mod/download_intent.py`:
+//! Pure-Rust port of `packages/tofu-project/src`:
 //! cookie-authenticated shell file-download intent recognizer.
 
 use regex::Regex;
@@ -340,7 +340,6 @@ fn malformed_download_intent(
     })
 }
 
-#[allow(clippy::type_complexity)]
 fn execution_source_view(
     raw_source: &str,
     heredoc_expansion: bool,

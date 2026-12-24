@@ -93,24 +93,51 @@ fn full_catalog_adoption_crash_at_publication_boundaries_preserves_acknowledged_
             .then_some((trace[..=i].iter().filter(|item| *item == op).count(), *op))
     }).collect();
     drop(engine);
-    for (number, operation) in points {
-        let (vfs, mut engine) = full_catalog_engine();
-        let old = BlockId::for_payload(b"historical packed content");
-        let mut prepared = prepare_full(&mut engine);
-        vfs.arm_operation_fault(operation, number,
-            if operation == Operation::Write { FaultAction::ShortWrite(1) }
-            else { FaultAction::ErrorBefore(io::ErrorKind::Other) }).unwrap();
-        let result = publish_prepared_pack_adoption(&mut prepared);
-        assert!(vfs.operation_fault_fired().unwrap());
-        let _ = engine.finish_pack_adoption(prepared, result);
-        drop(engine);
-        vfs.crash().unwrap();
-        vfs.arm_fault(None).unwrap();
-        let recovered = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
-        assert_eq!(recovered.state.durable_sequence, 1, "fault {number}");
-        assert_eq!(recovered.read_block(old).unwrap(), b"historical packed content");
-        assert_eq!(recovered.read_block(BlockId::for_payload(b"new packed content")).unwrap(), b"new packed content");
-    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = points
+            .into_iter()
+            .map(|(number, operation)| {
+                scope.spawn(move || {
+                    let (vfs, mut engine) = full_catalog_engine();
+                    let old = BlockId::for_payload(b"historical packed content");
+                    let mut prepared = prepare_full(&mut engine);
+                    vfs.arm_operation_fault(
+                        operation,
+                        number,
+                        if operation == Operation::Write {
+                            FaultAction::ShortWrite(1)
+                        } else {
+                            FaultAction::ErrorBefore(io::ErrorKind::Other)
+                        },
+                    )
+                    .unwrap();
+                    let result = publish_prepared_pack_adoption(&mut prepared);
+                    assert!(vfs.operation_fault_fired().unwrap());
+                    let _ = engine.finish_pack_adoption(prepared, result);
+                    drop(engine);
+                    vfs.crash().unwrap();
+                    vfs.arm_fault(None).unwrap();
+                    let recovered = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
+                    assert_eq!(recovered.state.durable_sequence, 1, "fault {number}");
+                    assert_eq!(
+                        recovered.read_block(old).unwrap(),
+                        b"historical packed content"
+                    );
+                    assert_eq!(
+                        recovered
+                            .read_block(BlockId::for_payload(b"new packed content"))
+                            .unwrap(),
+                        b"new packed content"
+                    );
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
 }
 
 struct PausedOpen {
@@ -434,6 +461,9 @@ fn every_full_catalog_history_compaction_fault_keeps_slot_named_segments() {
     let (seed, old, recent) = HISTORY_SEED.get_or_init(|| {
         let (vfs, mut engine) = full_catalog_engine();
         let (old, recent) = full_catalog_history(&mut engine);
+        // Each replay chooses a fresh segment UUID. Its manifest hash must
+        // encounter the same shard prerequisites as the fault-free trace.
+        prepare_fault_shards(&vfs);
         std::mem::forget(engine);
         vfs.crash().unwrap();
         (vfs, old, recent)
@@ -455,7 +485,7 @@ fn every_full_catalog_history_compaction_fault_keeps_slot_named_segments() {
                 Some(Operation::Open | Operation::Write))
             && trace.get(index + 1) == Some(&Operation::SyncAll)
     }).expect("compaction publishes CONTROL");
-    let mut cases = 0;
+    let mut fault_specs: Vec<(Operation, usize, FaultAction)> = Vec::new();
     for (index, operation) in trace.iter().enumerate().skip(first_control_write) {
         if !matches!(operation, Operation::Write | Operation::SyncData | Operation::SyncAll
             | Operation::SyncDirectory | Operation::Rename | Operation::RemoveFile)
@@ -463,31 +493,49 @@ fn every_full_catalog_history_compaction_fault_keeps_slot_named_segments() {
             continue;
         }
         let occurrence = trace[..=index].iter().filter(|candidate| *candidate == operation).count();
-        let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Other)];
-        if *operation == Operation::Write { actions.push(FaultAction::ShortWrite(3)); }
-        if matches!(operation, Operation::SyncData | Operation::SyncAll | Operation::SyncDirectory) {
-            actions.push(FaultAction::DropSync);
+        fault_specs.push((*operation, occurrence, FaultAction::ErrorBefore(io::ErrorKind::Other)));
+        if *operation == Operation::Write {
+            fault_specs.push((*operation, occurrence, FaultAction::ShortWrite(3)));
         }
-        for action in actions {
-            let (vfs, mut engine) = fork(&seed);
-            vfs.arm_operation_fault(*operation, occurrence, action).unwrap();
-            let _ = engine.compact_history(1);
-            assert!(vfs.operation_fault_fired().unwrap(), "unexercised {operation:?}#{occurrence} {action:?}");
-            let _ = engine.blocks.sweep_deferred_segment_retirements(Duration::ZERO);
-            // The durable image is the crash; the faulted engine and its
-            // volume are released without touching it.
-            let crashed = Arc::new(vfs.fork_durable().unwrap());
-            drop(engine);
-            drop(vfs);
-            let reopened = Engine::open_with_vfs(Path::new("/data"), crashed.clone())
-                .unwrap_or_else(|error| panic!("{operation:?}#{occurrence} {action:?}: {error}"));
-            let context = format!("{operation:?}#{occurrence} {action:?}");
-            assert_durable_slots_resolve(&crashed, &reopened, &context);
-            assert_eq!(reopened.read_block(old).unwrap(), b"promoted at the ceiling", "{context}");
-            assert_eq!(reopened.read_block(recent).unwrap(), b"retained indexed bytes", "{context}");
-            cases += 1;
+        if matches!(operation, Operation::SyncData | Operation::SyncAll | Operation::SyncDirectory) {
+            fault_specs.push((*operation, occurrence, FaultAction::DropSync));
         }
     }
+    let cases = fault_specs.len();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = fault_specs
+            .into_iter()
+            .map(|(operation, occurrence, action)| {
+                let seed = &seed;
+                scope.spawn(move || {
+                    let (vfs, mut engine) = fork(seed);
+                    vfs.arm_operation_fault(operation, occurrence, action).unwrap();
+                    let _ = engine.compact_history(1);
+                    assert!(
+                        vfs.operation_fault_fired().unwrap(),
+                        "unexercised {operation:?}#{occurrence} {action:?}"
+                    );
+                    let _ = engine.blocks.sweep_deferred_segment_retirements(Duration::ZERO);
+                    // The durable image is the crash; the faulted engine and its
+                    // volume are released without touching it.
+                    let crashed = Arc::new(vfs.fork_durable().unwrap());
+                    drop(engine);
+                    drop(vfs);
+                    let reopened = Engine::open_with_vfs(Path::new("/data"), crashed.clone())
+                        .unwrap_or_else(|error| panic!("{operation:?}#{occurrence} {action:?}: {error}"));
+                    let context = format!("{operation:?}#{occurrence} {action:?}");
+                    assert_durable_slots_resolve(&crashed, &reopened, &context);
+                    assert_eq!(reopened.read_block(old).unwrap(), b"promoted at the ceiling", "{context}");
+                    assert_eq!(reopened.read_block(recent).unwrap(), b"retained indexed bytes", "{context}");
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
     assert!(cases >= 12, "both CONTROL publications must be faulted, got {cases}");
 }
 

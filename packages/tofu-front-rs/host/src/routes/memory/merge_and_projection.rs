@@ -1,0 +1,1594 @@
+//! Frontmatter parsing, flat memory projection, secret scanning, serialization, and disk lookup helpers.
+
+use super::*;
+
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_memory::frontmatter::{json_object_line, parse_fields};
+
+pub(crate) struct Frontmatter<'a> {
+    meta: Map<String, Value>,
+    body: &'a str,
+    nested: bool,
+}
+
+impl<'a> Frontmatter<'a> {
+    pub(crate) fn into_parts(self) -> (Map<String, Value>, &'a str) {
+        (self.meta, self.body)
+    }
+}
+
+pub(crate) fn parse_frontmatter(text: &str) -> Frontmatter<'_> {
+    // Flat documents preserve empty headers and all whitespace after the fence.
+    let plain = Frontmatter {
+        meta: Map::new(),
+        body: text,
+        nested: false,
+    };
+    let Some((open, rest)) = text.split_once('\n') else {
+        return plain;
+    };
+    if open.trim_end() != "---" {
+        return plain;
+    }
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.ends_with('\n') && line.trim_end() == "---" {
+            let (mut meta, nested) = parse_fields(&rest[..offset]);
+            if !nested {
+                // Flat lists omit even explicitly quoted empty items.
+                for value in meta.values_mut().filter_map(Value::as_array_mut) {
+                    value.retain(|item| item.as_str() != Some(""));
+                }
+            }
+            return Frontmatter {
+                meta,
+                nested,
+                body: &rest[offset + line.len()..],
+            };
+        }
+        offset += line.len();
+    }
+    plain
+}
+
+pub(crate) fn coerce_str_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) if s.is_empty() => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::Null => None,
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                Value::String(_) => None,
+                Value::Bool(true) => Some("True".to_owned()),
+                Value::Bool(false) => None,
+                Value::Number(n) if n.as_f64() != Some(0.0) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Some(Value::Bool(true)) => vec!["True".to_owned()],
+        Some(Value::Bool(false)) => Vec::new(),
+        Some(Value::Number(n)) => vec![n.to_string()],
+        Some(other) => vec![other.to_string()],
+    }
+}
+
+pub(crate) fn value_as_py_str(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(true)) => "True".to_owned(),
+        Some(Value::Bool(false)) => "False".to_owned(),
+        Some(other) => other.to_string(),
+    }
+}
+
+pub(crate) fn py_title_case(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_cased = false;
+    for ch in raw.chars() {
+        if ch.is_alphabetic() {
+            if prev_cased {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            } else {
+                for uc in ch.to_uppercase() {
+                    out.push(uc);
+                }
+            }
+            prev_cased = true;
+        } else {
+            out.push(ch);
+            prev_cased = false;
+        }
+    }
+    out
+}
+
+fn which_binary(binary: &str) -> bool {
+    if binary.is_empty() {
+        return false;
+    }
+    let path = Path::new(binary);
+    if path.components().count() > 1 {
+        return is_executable_file(path);
+    }
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    tofu_bytes_util::is_executable_file(path)
+}
+
+pub(super) enum FlatFileOutcome {
+    Ok {
+        record: Value,
+        retained_frontmatter: BTreeMap<String, Value>,
+        unrecognized_nested_frontmatter: bool,
+    },
+    Skip,
+}
+
+pub(super) fn read_flat_memory_file(
+    filepath: &Path,
+    scope: &str,
+    include_body: bool,
+    include_filepath: bool,
+) -> FlatFileOutcome {
+    let Ok(text) = read_regular_nofollow_to_string_bounded(filepath, MAX_FRAME_BODY_BYTES) else {
+        return FlatFileOutcome::Skip;
+    };
+    project_flat_memory_file(&text, filepath, scope, include_body, include_filepath)
+}
+
+pub(super) fn memory_source_revision_matches(expected: &Metadata, current: &Metadata) -> bool {
+    let (Ok(expected_modified), Ok(current_modified)) = (expected.modified(), current.modified())
+    else {
+        return false;
+    };
+    if !current.is_file()
+        || expected.len() != current.len()
+        || expected_modified != current_modified
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        expected.dev() == current.dev()
+            && expected.ino() == current.ino()
+            && expected.ctime() == current.ctime()
+            && expected.ctime_nsec() == current.ctime_nsec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return expected.creation_time() == current.creation_time();
+    }
+    #[cfg(not(any(unix, windows)))]
+    true
+}
+
+pub(super) fn flat_memory_revision_is_current(path: &Path, revision: &Metadata) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|current| memory_source_revision_matches(revision, &current))
+}
+
+#[derive(Debug)]
+pub(super) enum VersionedMemoryReadError {
+    Unavailable,
+    Changed,
+}
+
+pub(super) fn read_versioned_flat_memory_file(
+    filepath: &Path,
+    scope: &str,
+) -> Result<(FlatFileOutcome, Metadata), VersionedMemoryReadError> {
+    use VersionedMemoryReadError::{Changed, Unavailable};
+    let entry = std::fs::symlink_metadata(filepath).map_err(|_| Unavailable)?;
+    if !entry.is_file() {
+        return Err(Unavailable);
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        File::from(
+            open(
+                filepath,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| Unavailable)?,
+        )
+    };
+    #[cfg(not(unix))]
+    let file = File::open(filepath).map_err(|_| Unavailable)?;
+    let revision = file.metadata().map_err(|_| Unavailable)?;
+    if !memory_source_revision_matches(&entry, &revision) {
+        return Err(Changed);
+    }
+    let limit = MAX_FRAME_BODY_BYTES;
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    if revision.len() > limit_u64 {
+        return Err(Unavailable);
+    }
+    let mut buf = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| Unavailable)?;
+    if buf.len() > limit {
+        return Err(Unavailable);
+    }
+    let text = String::from_utf8(buf).map_err(|_| Unavailable)?;
+    if text.len() as u64 != revision.len() || !flat_memory_revision_is_current(filepath, &revision)
+    {
+        return Err(Changed);
+    }
+    Ok((
+        project_flat_memory_file(&text, filepath, scope, true, false),
+        revision,
+    ))
+}
+
+pub(super) fn project_flat_memory_file(
+    text: &str,
+    filepath: &Path,
+    scope: &str,
+    include_body: bool,
+    include_filepath: bool,
+) -> FlatFileOutcome {
+    if !include_body && text.starts_with("---") {
+        if let Some((end, _)) = text.char_indices().nth(MEMORY_FRONTMATTER_READ_MAX_CHARS) {
+            if !text[3..end].contains("\n---") {
+                return FlatFileOutcome::Skip;
+            }
+        }
+    }
+    let Frontmatter {
+        mut meta,
+        body,
+        nested: nested_frontmatter,
+    } = parse_frontmatter(text);
+
+    let memory_id = filepath.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut record = project_memory_fields(memory_id, scope, &meta, |_| false);
+
+    // Lifecycle fields (`_lifecycle_from_meta`).
+    let status_raw = value_as_py_str(meta.get("status"));
+    let status = if status_raw.trim().is_empty() {
+        "active".to_owned()
+    } else {
+        status_raw.trim().to_owned()
+    };
+    let status_reason = value_as_py_str(meta.get("status_reason"));
+    let scalar_map = |val: Option<&Value>| -> Map<String, Value> {
+        let Some(obj) = val.and_then(Value::as_object) else {
+            return Map::new();
+        };
+        let mut out = Map::new();
+        for (k, v) in obj {
+            if matches!(
+                v,
+                Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_)
+            ) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    };
+    let superseded_by = scalar_map(meta.get("superseded_by"));
+    let provenance = scalar_map(meta.get("provenance"));
+    let sensitive = meta.get("sensitive") == Some(&Value::Bool(true));
+    let recurrences: Map<String, Value> = meta
+        .get("recurrences")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.clone(), Value::String(value_as_py_str(Some(v)))))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if include_filepath {
+        record.insert(
+            "filepath".to_owned(),
+            Value::String(filepath.to_string_lossy().into_owned()),
+        );
+    }
+    if include_body {
+        record.insert("body".to_owned(), Value::String(body.trim().to_owned()));
+    }
+    record.insert("is_package".to_owned(), Value::Bool(false));
+    record.insert("package_dir".to_owned(), Value::String(String::new()));
+    record.insert("catalog_id".to_owned(), Value::String(String::new()));
+    record.insert("source_revision".to_owned(), Value::String(String::new()));
+    record.insert("source_registry".to_owned(), Value::String(String::new()));
+    record.insert("source_url".to_owned(), Value::String(String::new()));
+    record.insert("content_sha256".to_owned(), Value::String(String::new()));
+    record.insert("status".to_owned(), Value::String(status));
+    record.insert("status_reason".to_owned(), Value::String(status_reason));
+    record.insert("superseded_by".to_owned(), Value::Object(superseded_by));
+    record.insert("provenance".to_owned(), Value::Object(provenance));
+    record.insert("sensitive".to_owned(), Value::Bool(sensitive));
+    record.insert("recurrences".to_owned(), Value::Object(recurrences));
+    let unrecognized_nested_frontmatter = nested_frontmatter
+        && (meta.is_empty()
+            || meta.get("metadata").is_some_and(|value| !value.is_object())
+            || meta.keys().any(|key| {
+                !UPDATABLE_KEYS.contains(&key.as_str())
+                    && !matches!(
+                        key.as_str(),
+                        "metadata"
+                            | "allow_implicit_invocation"
+                            | "requires_tools"
+                            | "homepage"
+                            | "created"
+                            | "updated"
+                            | "provenance"
+                            | "recurrences"
+                    )
+            }));
+    FlatFileOutcome::Ok {
+        record: sort_json_value(&Value::Object(record)),
+        retained_frontmatter: [
+            "metadata",
+            "allow_implicit_invocation",
+            "requires_tools",
+            "homepage",
+        ]
+        .into_iter()
+        .filter_map(|key| meta.remove(key).map(|value| (key.to_owned(), value)))
+        .collect(),
+        unrecognized_nested_frontmatter,
+    }
+}
+
+/// Only the skill caller can supply a lookup bound to the owner and package.
+pub(crate) fn project_memory_fields(
+    id: &str,
+    scope: &str,
+    meta: &Map<String, Value>,
+    has_secret: impl Fn(&str) -> bool,
+) -> Map<String, Value> {
+    let name = value_as_py_str(meta.get("name"));
+    let name = if name.is_empty() {
+        py_title_case(&id.replace(['_', '-'], " "))
+    } else {
+        name
+    };
+    let md_block = meta
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|md| {
+            md.get("openclaw")
+                .or_else(|| md.get("clawdbot"))
+                .and_then(Value::as_object)
+        });
+    let requires = md_block
+        .and_then(|b| b.get("requires"))
+        .and_then(Value::as_object);
+    let requirement = |legacy: &str, key: &str| {
+        let list = coerce_str_list(meta.get(legacy));
+        if list.is_empty() {
+            coerce_str_list(requires.and_then(|r| r.get(key)))
+        } else {
+            list
+        }
+    };
+    let requires_bins = requirement("requires_bins", "bins");
+    let requires_env = requirement("requires_env", "env");
+    let requires_tools = requirement("requires_tools", "tools");
+    let pkg_any_bins = coerce_str_list(requires.and_then(|r| r.get("anyBins")));
+    let pkg_os = coerce_str_list(md_block.and_then(|b| b.get("os")));
+    let pkg_homepage = md_block
+        .and_then(|b| b.get("homepage"))
+        .or_else(|| meta.get("homepage"))
+        .map(|v| value_as_py_str(Some(v)))
+        .unwrap_or_default();
+    let pkg_always = md_block
+        .and_then(|b| b.get("always"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pkg_primary_env = md_block
+        .and_then(|b| b.get("primaryEnv"))
+        .map(|v| value_as_py_str(Some(v)))
+        .unwrap_or_default();
+    let pkg_install_specs = md_block
+        .and_then(|b| b.get("install"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let allow_implicit = meta
+        .get("allow_implicit_invocation")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enabled = meta.get("enabled").cloned().unwrap_or(Value::Bool(true));
+
+    // Eligibility check (`_check_memory_eligible`).
+    let mut reasons: Vec<String> = Vec::new();
+    if !pkg_always {
+        for bin in &requires_bins {
+            if !which_binary(bin) {
+                reasons.push(format!("binary `{bin}` not found on PATH"));
+            }
+        }
+        if !pkg_any_bins.is_empty() && !pkg_any_bins.iter().any(|bin| which_binary(bin)) {
+            reasons.push(format!(
+                "none of `{}` found on PATH",
+                pkg_any_bins.join("`/`")
+            ));
+        }
+        for var in &requires_env {
+            let present = std::env::var(var).is_ok_and(|v| !v.is_empty()) || has_secret(var);
+            if !present {
+                reasons.push(format!("env var `{var}` not set"));
+            }
+        }
+        if !pkg_os.is_empty() {
+            let cur_os = std::env::consts::OS;
+            let py_os = if cur_os == "macos" {
+                "darwin"
+            } else if cur_os == "windows" {
+                "win32"
+            } else {
+                cur_os
+            };
+            if !pkg_os.iter().any(|o| o == py_os) {
+                reasons.push(format!(
+                    "requires OS {} (current: {py_os})",
+                    pkg_os.join("/")
+                ));
+            }
+        }
+    }
+
+    let mut record = Map::new();
+    record.insert("id".to_owned(), Value::String(id.to_owned()));
+    record.insert("name".to_owned(), Value::String(name));
+    record.insert(
+        "description".to_owned(),
+        Value::String(value_as_py_str(meta.get("description"))),
+    );
+    record.insert(
+        "trigger".to_owned(),
+        Value::String(value_as_py_str(meta.get("trigger"))),
+    );
+    record.insert("enabled".to_owned(), enabled);
+    for (key, values) in [
+        ("tags", coerce_str_list(meta.get("tags"))),
+        ("requires_bins", requires_bins),
+        ("requires_any_bins", pkg_any_bins),
+        ("requires_env", requires_env),
+        ("requires_tools", requires_tools),
+        ("requires_os", pkg_os),
+    ] {
+        record.insert(
+            key.to_owned(),
+            Value::Array(values.into_iter().map(Value::String).collect()),
+        );
+    }
+    record.insert(
+        "allow_implicit_invocation".to_owned(),
+        Value::Bool(allow_implicit),
+    );
+    record.insert("always".to_owned(), Value::Bool(pkg_always));
+    record.insert("homepage".to_owned(), Value::String(pkg_homepage));
+    record.insert("primary_env".to_owned(), Value::String(pkg_primary_env));
+    record.insert("install_specs".to_owned(), Value::Array(pkg_install_specs));
+    for key in ["created", "updated"] {
+        record.insert(
+            key.to_owned(),
+            meta.get(key)
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+        );
+    }
+    record.insert("scope".to_owned(), Value::String(scope.to_owned()));
+    record.insert("eligible".to_owned(), Value::Bool(reasons.is_empty()));
+    record.insert(
+        "ineligible_reasons".to_owned(),
+        Value::Array(reasons.into_iter().map(Value::String).collect()),
+    );
+    record
+}
+
+fn collect_package_ids(dir: &Path, seen_ids: &mut HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    for name in names {
+        let p = dir.join(&name);
+        if p.is_dir() && p.join("SKILL.md").is_file() {
+            seen_ids.insert(name);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlatFileStamp {
+    exists: bool,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+impl FlatFileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    Self {
+                        exists: true,
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                        len: meta.len(),
+                        mtime_sec: meta.mtime(),
+                        mtime_nsec: meta.mtime_nsec(),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let (mtime_sec, mtime_nsec) = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+                        .unwrap_or((0, 0));
+                    Self {
+                        exists: true,
+                        dev: 0,
+                        ino: 0,
+                        len: meta.len(),
+                        mtime_sec,
+                        mtime_nsec,
+                    }
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                dev: 0,
+                ino: 0,
+                len: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FlatMemoryScanCacheKey {
+    data_dir: PathBuf,
+    project_path: PathBuf,
+    scope_filter: String,
+    summary: bool,
+    include_filepath: bool,
+}
+
+#[derive(Clone)]
+struct FlatMemoryScanCacheEntry {
+    watched: Vec<(PathBuf, FlatFileStamp)>,
+    memories: Vec<Value>,
+}
+
+fn flat_memory_scan_cache(
+) -> &'static Mutex<HashMap<FlatMemoryScanCacheKey, FlatMemoryScanCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<FlatMemoryScanCacheKey, FlatMemoryScanCacheEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn scan_flat_memories(
+    data_dir: &Path,
+    project_path: &Path,
+    scope_filter: &str,
+    summary: bool,
+    include_filepath: bool,
+) -> Option<Vec<Value>> {
+    let cache_key = FlatMemoryScanCacheKey {
+        data_dir: data_dir.to_path_buf(),
+        project_path: project_path.to_path_buf(),
+        scope_filter: scope_filter.to_owned(),
+        summary,
+        include_filepath,
+    };
+    if let Some(cached) = {
+        let guard = flat_memory_scan_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(&cache_key).cloned()
+    } {
+        if cached
+            .watched
+            .iter()
+            .all(|(path, expected)| FlatFileStamp::of(path) == *expected)
+        {
+            return Some(cached.memories);
+        }
+    }
+
+    run_storage_migrations(data_dir, project_path);
+    let mut watched: Vec<(PathBuf, FlatFileStamp)> = Vec::new();
+    let global_skills_dir = data_dir.join("skills").join("global");
+    watched.push((
+        global_skills_dir.clone(),
+        FlatFileStamp::of(&global_skills_dir),
+    ));
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    // Precedence 1: server global skills packages claim their IDs first.
+    collect_package_ids(&global_skills_dir, &mut seen_ids);
+
+    let mut memories: Vec<Value> = Vec::new();
+    let dirs: [(PathBuf, &str); 2] = [
+        (data_dir.join("memories").join("global"), "global"),
+        (project_path.join(".tofu").join("memories"), "project"),
+    ];
+    for (dir, store_scope) in dirs {
+        watched.push((dir.clone(), FlatFileStamp::of(&dir)));
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        for name in names {
+            if !name.ends_with(".md") {
+                continue;
+            }
+            let filepath = dir.join(&name);
+            watched.push((filepath.clone(), FlatFileStamp::of(&filepath)));
+            let id = name.trim_end_matches(".md");
+            if seen_ids.contains(id) {
+                continue;
+            }
+            match read_flat_memory_file(&filepath, store_scope, !summary, include_filepath) {
+                FlatFileOutcome::Ok { record: mem, .. } => {
+                    seen_ids.insert(id.to_owned());
+                    let keep = match scope_filter {
+                        "global" => store_scope == "global",
+                        "project" => store_scope == "project",
+                        _ => true,
+                    };
+                    if keep {
+                        memories.push(mem);
+                    }
+                }
+                FlatFileOutcome::Skip => {}
+            }
+        }
+    }
+    flat_memory_scan_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            cache_key,
+            FlatMemoryScanCacheEntry {
+                watched,
+                memories: memories.clone(),
+            },
+        );
+    Some(memories)
+}
+
+/// Load active, enabled flat memories (with bodies) for BM25 search routes
+/// (`routes/agents.rs` and `GET /api/v4/owner-memory`). Returns `None` to fall
+/// through when legacy migration is pending.
+pub(crate) fn load_eligible_flat_memories(
+    routes: &NativeRoutes,
+    project_override: Option<&Path>,
+) -> Option<Vec<Map<String, Value>>> {
+    let data_dir = routes.data_dir();
+    let project_path = project_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| routes.project_root());
+    let rows = scan_flat_memories(&data_dir, &project_path, "all", false, true)?;
+    let eligible = rows
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .filter(|m| {
+            m.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                && m.get("status").and_then(Value::as_str).unwrap_or("active") == "active"
+        })
+        .collect();
+    Some(eligible)
+}
+
+pub(crate) fn utc_iso_secs_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let dt = civil_from_unix_secs(dur.as_secs() as i64, 0);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+pub(crate) fn utc_iso_micros_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let dt = civil_from_unix_secs(dur.as_secs() as i64, dur.subsec_micros());
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond
+    )
+}
+
+pub(crate) fn write_text_file_atomic(
+    path: &Path,
+    content: &str,
+    mode_0600: bool,
+) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    stage_memory_write(parent, content, mode_0600)?
+        .persist(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub(super) fn stage_memory_write(
+    dirpath: &Path,
+    content: &str,
+    mode_0600: bool,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".memory-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if mode_0600 { 0o600 } else { 0o666 };
+        builder.permissions(std::fs::Permissions::from_mode(mode));
+    }
+    let mut file = builder.tempfile_in(dirpath)?;
+    #[cfg(unix)]
+    if mode_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content.as_bytes())?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+pub(super) fn replace_flat_memory_if_current(
+    path: &Path,
+    revision: &Metadata,
+    content: &str,
+) -> std::io::Result<bool> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staged = stage_memory_write(parent, content, false)?;
+    persist_flat_memory_if_current(path, revision, staged)
+}
+
+pub(super) fn persist_flat_memory_if_current(
+    path: &Path,
+    revision: &Metadata,
+    staged: tempfile::NamedTempFile,
+) -> std::io::Result<bool> {
+    if !flat_memory_revision_is_current(path, revision) {
+        return Ok(false);
+    }
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(true)
+}
+
+pub(super) fn memory_revision_conflict(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    crate::routes::v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "memory_revision_conflict",
+        "Memory changed while the request was processing. Reload it and retry.",
+        path,
+        request_id,
+    )
+}
+
+pub(in crate::routes) fn memory_fs_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(super) fn invalidate_memory_listing_snapshot(data_dir: &Path, directory: &Path, scope: &str) {
+    flat_memory_scan_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    let canonical = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let material = format!("{}\0{}", canonical.to_string_lossy(), scope);
+    let stem = &sha256_hex(material.as_bytes())[..32];
+    let snap = data_dir
+        .join("cache")
+        .join("memory-listing")
+        .join(format!("{stem}.json"));
+    let _ = std::fs::remove_file(snap);
+}
+
+pub(super) use tofu_bytes_util::format_commas_usize as format_commas;
+pub(super) use tofu_bytes_util::py_str_repr as py_repr_str;
+
+pub(super) fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    tofu_bytes_util::truncate_utf8_prefix_str(value, max_bytes)
+}
+
+pub(super) fn json_is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn is_bearer_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn is_secret_key_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "access_token"
+            | "access-token"
+            | "accesstoken"
+            | "refresh_token"
+            | "refresh-token"
+            | "refreshtoken"
+            | "authorization"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "cookie"
+            | "credential"
+            | "session_id"
+            | "session-id"
+            | "sessionid"
+            | "sso_id"
+            | "sso-id"
+            | "ssoid"
+            | "ticket"
+            | "api_key"
+            | "api-key"
+            | "apikey"
+    ) || (lower.ends_with("token") && lower.len() <= 69)
+}
+
+fn scan_text_secret_shapes(text: &str) -> Vec<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut raw: Vec<(String, usize)> = Vec::new();
+
+    // Pattern 1: `(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`
+    let mut i = 0usize;
+    while i + 6 < bytes.len() {
+        if bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") {
+            let word_start_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if word_start_ok {
+                let mut j = i + 6;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j > i + 6 {
+                    let tok_start = j;
+                    while j < bytes.len() && is_bearer_token_byte(bytes[j]) {
+                        j += 1;
+                    }
+                    if j - tok_start >= 8 {
+                        raw.push(("bearer".to_owned(), i));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Pattern 2: `(?ix)(["']?<secret-key>["']?\s*[:=]\s*["']?)([^"'\s,;}]+)`
+    let mut k = 0usize;
+    while k < bytes.len() {
+        if bytes[k] == b':' || bytes[k] == b'=' {
+            // Check RHS has at least one non-delimiter value char.
+            let mut r = k + 1;
+            while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                r += 1;
+            }
+            if r < bytes.len() && (bytes[r] == b'"' || bytes[r] == b'\'') {
+                r += 1;
+            }
+            let rhs_ok = r < bytes.len()
+                && !bytes[r].is_ascii_whitespace()
+                && !matches!(bytes[r], b'"' | b'\'' | b',' | b';' | b'}');
+            if rhs_ok {
+                // Walk left across optional whitespace and closing quote.
+                let mut l = k;
+                while l > 0 && bytes[l - 1].is_ascii_whitespace() {
+                    l -= 1;
+                }
+                if l > 0 && (bytes[l - 1] == b'"' || bytes[l - 1] == b'\'') {
+                    l -= 1;
+                }
+                let key_end = l;
+                while l > 0
+                    && (bytes[l - 1].is_ascii_alphanumeric()
+                        || bytes[l - 1] == b'_'
+                        || bytes[l - 1] == b'-')
+                {
+                    l -= 1;
+                }
+                if l < key_end {
+                    let candidate = text[l..key_end].to_ascii_lowercase();
+                    // Check exact key or suffix match (up to 64 prefix chars + "token").
+                    let mut matched_key: Option<(String, usize)> = None;
+                    if is_secret_key_name(&candidate) {
+                        let start = if l > 0 && (bytes[l - 1] == b'"' || bytes[l - 1] == b'\'') {
+                            l - 1
+                        } else {
+                            l
+                        };
+                        matched_key = Some((candidate, start));
+                    } else if candidate.ends_with("token") {
+                        let keep = candidate.len().min(69);
+                        let sub_start = key_end - keep;
+                        let sub = &candidate[candidate.len() - keep..];
+                        if is_secret_key_name(sub) {
+                            matched_key = Some((sub.to_owned(), sub_start));
+                        }
+                    } else {
+                        for exact in [
+                            "access_token",
+                            "access-token",
+                            "accesstoken",
+                            "refresh_token",
+                            "refresh-token",
+                            "refreshtoken",
+                            "authorization",
+                            "password",
+                            "passwd",
+                            "secret",
+                            "cookie",
+                            "credential",
+                            "session_id",
+                            "session-id",
+                            "sessionid",
+                            "sso_id",
+                            "sso-id",
+                            "ssoid",
+                            "ticket",
+                            "api_key",
+                            "api-key",
+                            "apikey",
+                        ] {
+                            if candidate.ends_with(exact) {
+                                matched_key = Some((exact.to_owned(), key_end - exact.len()));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((key_name, match_start)) = matched_key {
+                        raw.push((key_name, match_start));
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+
+    raw.sort_by_key(|(_, byte_offset)| *byte_offset);
+    raw
+}
+
+/// Mirror `packages/tofu-memory/src/redact.rs:secret_findings`.
+pub(crate) fn secret_findings(fields: &Map<String, Value>) -> Vec<String> {
+    let mut findings: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for (field, value) in fields {
+        let texts: Vec<&str> = match value {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for text in texts {
+            for (key, byte_offset) in scan_text_secret_shapes(text) {
+                let line = text[..byte_offset].bytes().filter(|&b| b == b'\n').count() + 1;
+                let label = format!("{field}: {key} (line {line})");
+                if seen.insert(label.clone()) {
+                    findings.push(label);
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// Delegate to canonical `tofu_memory::redact::refusal_message`.
+pub(crate) use tofu_memory::redact::refusal_message as secret_refusal_message;
+
+fn is_active_lesson_map(mem: &Map<String, Value>) -> bool {
+    match mem.get("status") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty() || s == "active",
+        _ => false,
+    }
+}
+
+pub(super) fn serialize_memory_markdown(
+    mem: &Map<String, Value>,
+    retained_frontmatter: Option<&BTreeMap<String, Value>>,
+) -> (String, String) {
+    let stamp = utc_iso_secs_now();
+    let mut lines: Vec<String> = Vec::with_capacity(16);
+    lines.push("---".to_owned());
+
+    let push_entry = |lines: &mut Vec<String>, key: &str, val: &Value| match val {
+        Value::Bool(b) => lines.push(format!("{key}: {}", if *b { "true" } else { "false" })),
+        Value::Object(obj) => lines.push(format!("{key}: {}", json_object_line(obj))),
+        Value::Array(arr) => {
+            let inner: Vec<String> = arr.iter().map(|v| value_as_py_str(Some(v))).collect();
+            lines.push(format!("{key}: [{}]", inner.join(", ")));
+        }
+        other => lines.push(format!("{key}: {}", value_as_py_str(Some(other)))),
+    };
+
+    push_entry(
+        &mut lines,
+        "name",
+        mem.get("name")
+            .unwrap_or(&Value::String("Untitled Memory".to_owned())),
+    );
+    push_entry(
+        &mut lines,
+        "description",
+        mem.get("description")
+            .unwrap_or(&Value::String(String::new())),
+    );
+    push_entry(
+        &mut lines,
+        "enabled",
+        mem.get("enabled").unwrap_or(&Value::Bool(true)),
+    );
+    push_entry(
+        &mut lines,
+        "tags",
+        mem.get("tags").unwrap_or(&Value::Array(Vec::new())),
+    );
+    push_entry(
+        &mut lines,
+        "created",
+        mem.get("created").unwrap_or(&Value::String(stamp.clone())),
+    );
+    push_entry(&mut lines, "updated", &Value::String(stamp.clone()));
+
+    for key in ["trigger", "requires_bins", "requires_env"] {
+        if let Some(val) = mem.get(key).filter(|v| json_is_truthy(Some(v))) {
+            push_entry(&mut lines, key, val);
+        }
+    }
+    if json_is_truthy(mem.get("sensitive")) {
+        push_entry(&mut lines, "sensitive", &Value::Bool(true));
+    }
+    if !is_active_lesson_map(mem) {
+        if let Some(status) = mem.get("status") {
+            push_entry(&mut lines, "status", status);
+        }
+        for key in ["status_reason", "superseded_by"] {
+            if let Some(val) = mem.get(key).filter(|v| json_is_truthy(Some(v))) {
+                push_entry(&mut lines, key, val);
+            }
+        }
+    }
+    for key in ["provenance", "recurrences"] {
+        if let Some(val) = mem.get(key).filter(|v| json_is_truthy(Some(v))) {
+            push_entry(&mut lines, key, val);
+        }
+    }
+    if let Some(retained_frontmatter) = retained_frontmatter {
+        for (key, value) in retained_frontmatter {
+            match (key.as_str(), value) {
+                ("allow_implicit_invocation", Value::Bool(_)) => {
+                    push_entry(&mut lines, key, value);
+                }
+                ("homepage" | "requires_tools", Value::String(text))
+                    if !text.contains(['\r', '\n', '"']) =>
+                {
+                    lines.push(format!(r#"{key}: "{text}""#));
+                }
+                ("requires_tools", Value::Array(tools))
+                    if tools.iter().all(|tool| {
+                        tool.as_str().is_some_and(|name| {
+                            !name.is_empty()
+                                && name.trim() == name
+                                && !name.contains([',', '\r', '\n', '\'', '"'])
+                        })
+                    }) =>
+                {
+                    push_entry(&mut lines, key, value);
+                }
+                _ => {
+                    // An indented JSON value is valid YAML and preserves the parsed type.
+                    lines.push(format!("{key}:"));
+                    lines.push(format!("  {value}"));
+                }
+            }
+        }
+    }
+    lines.push("---".to_owned());
+    let body = mem.get("body").and_then(Value::as_str).unwrap_or("");
+    let content = format!("{}\n\n{}\n", lines.join("\n"), body);
+    (content, stamp)
+}
+
+pub(super) fn build_write_provenance(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    ctx: &AuthContext,
+    owner_id: i64,
+) -> Map<String, Value> {
+    let human =
+        crate::routes::config_surface::is_human_ui_request(headers, query, peer_ip, ctx, owner_id);
+    let mut prov = Map::new();
+    prov.insert(
+        "source_class".to_owned(),
+        Value::String(
+            if human {
+                "owner_stated"
+            } else {
+                "agent_report"
+            }
+            .to_owned(),
+        ),
+    );
+    prov.insert("via".to_owned(), Value::String("api".to_owned()));
+    prov.insert("at".to_owned(), Value::String(utc_iso_secs_now()));
+    prov
+}
+
+pub(super) fn edited_provenance(
+    target: &Map<String, Value>,
+    edit: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(Value::Object(prov)) = target.get("provenance") {
+        for (k, v) in prov {
+            if !k.starts_with("edited_") {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in edit {
+        out.insert(format!("edited_{k}"), v.clone());
+    }
+    out
+}
+
+pub(super) fn package_guard_message(memory_id: &str, op: &str) -> String {
+    format!(
+        "Cannot {op} '{memory_id}': it is an installed skill package, not a memory. \
+         Skill packages are managed by the user in the Settings → Skills tab; \
+         use load_skill to load one."
+    )
+}
+
+fn auto_derive_description(description: String, body: &str) -> String {
+    if !description.trim().is_empty() {
+        return description;
+    }
+    for raw_line in body.split('\n') {
+        let line = raw_line.trim().trim_start_matches('#').trim();
+        if !line.is_empty() && line.chars().count() >= 10 {
+            return line.chars().take(120).collect();
+        }
+    }
+    description
+}
+
+pub(super) fn prepare_new_memory_record(
+    name: String,
+    description: String,
+    body: String,
+    tags: Vec<String>,
+    scope: String,
+    provenance: Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let mut scan_fields = Map::new();
+    scan_fields.insert("name".to_owned(), Value::String(name.clone()));
+    scan_fields.insert("description".to_owned(), Value::String(description.clone()));
+    scan_fields.insert("trigger".to_owned(), Value::String(String::new()));
+    scan_fields.insert("body".to_owned(), Value::String(body.clone()));
+    scan_fields.insert(
+        "tags".to_owned(),
+        Value::Array(tags.iter().cloned().map(Value::String).collect()),
+    );
+    let findings = secret_findings(&scan_fields);
+    if !findings.is_empty() {
+        return Err(secret_refusal_message(&findings));
+    }
+
+    let final_desc = auto_derive_description(description, &body);
+    let now = utc_iso_secs_now();
+    let mut mem = Map::new();
+    mem.insert("id".to_owned(), Value::String(make_memory_id(&name)));
+    mem.insert("name".to_owned(), Value::String(name));
+    mem.insert("description".to_owned(), Value::String(final_desc));
+    mem.insert("trigger".to_owned(), Value::String(String::new()));
+    mem.insert("enabled".to_owned(), Value::Bool(true));
+    mem.insert(
+        "tags".to_owned(),
+        Value::Array(tags.into_iter().map(Value::String).collect()),
+    );
+    mem.insert("requires_bins".to_owned(), Value::Array(Vec::new()));
+    mem.insert("requires_env".to_owned(), Value::Array(Vec::new()));
+    mem.insert("created".to_owned(), Value::String(now.clone()));
+    mem.insert("updated".to_owned(), Value::String(now));
+    mem.insert("body".to_owned(), Value::String(body));
+    mem.insert("scope".to_owned(), Value::String(scope));
+    mem.insert("status".to_owned(), Value::String("active".to_owned()));
+    mem.insert("status_reason".to_owned(), Value::String(String::new()));
+    mem.insert("superseded_by".to_owned(), Value::Object(Map::new()));
+    mem.insert("provenance".to_owned(), Value::Object(provenance));
+    mem.insert("sensitive".to_owned(), Value::Bool(false));
+    mem.insert("recurrences".to_owned(), Value::Object(Map::new()));
+    mem.insert("is_package".to_owned(), Value::Bool(false));
+    mem.insert("package_dir".to_owned(), Value::String(String::new()));
+    Ok(mem)
+}
+
+pub(super) fn target_memory_dir(data_dir: &Path, project_path: &Path, scope: &str) -> PathBuf {
+    if scope == "global" {
+        data_dir.join("memories").join("global")
+    } else {
+        project_path.join(".tofu").join("memories")
+    }
+}
+
+pub(super) struct LocatedFlatMemory {
+    pub(super) filepath: PathBuf,
+    pub(super) scope: &'static str,
+    pub(super) record: Map<String, Value>,
+    pub(super) retained_frontmatter: BTreeMap<String, Value>,
+    pub(super) revision: Metadata,
+}
+
+pub(super) enum LocatedMemory {
+    Flat(Box<LocatedFlatMemory>),
+    Package {
+        directory: PathBuf,
+        scope: &'static str,
+    },
+    NotFound,
+    Fallback,
+    RevisionConflict,
+}
+
+pub(super) struct FlatMemoryMergeSource {
+    pub(super) id: String,
+    pub(super) path: PathBuf,
+    pub(super) scope: &'static str,
+    pub(super) record: Map<String, Value>,
+    pub(super) revision: Metadata,
+}
+
+impl FlatMemoryMergeSource {
+    pub(super) fn remove_if_current(&self) -> bool {
+        flat_memory_revision_is_current(&self.path, &self.revision)
+            && std::fs::remove_file(&self.path).is_ok()
+    }
+}
+
+pub(super) fn locate_flat_memory(
+    data_dir: &Path,
+    project_path: &Path,
+    memory_id: &str,
+) -> LocatedMemory {
+    run_storage_migrations(data_dir, project_path);
+    locate_flat_memory_on_disk(
+        data_dir,
+        project_path,
+        memory_id,
+        FlatMemoryLookup::Ordinary,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FlatMemoryLookup {
+    Ordinary,
+    MergeSource,
+}
+
+pub(super) fn locate_flat_memory_on_disk(
+    data_dir: &Path,
+    project_path: &Path,
+    memory_id: &str,
+    lookup: FlatMemoryLookup,
+) -> LocatedMemory {
+    let global_pkg = data_dir.join("skills").join("global").join(memory_id);
+    if global_pkg.is_dir() && global_pkg.join("SKILL.md").is_file() {
+        return LocatedMemory::Package {
+            directory: global_pkg,
+            scope: "global",
+        };
+    }
+    let candidates = [
+        (
+            data_dir
+                .join("memories")
+                .join("global")
+                .join(format!("{memory_id}.md")),
+            "global",
+        ),
+        (
+            project_path
+                .join(".tofu")
+                .join("memories")
+                .join(format!("{memory_id}.md")),
+            "project",
+        ),
+    ];
+    for (filepath, scope) in candidates {
+        let exists = match lookup {
+            FlatMemoryLookup::Ordinary => filepath.exists(),
+            FlatMemoryLookup::MergeSource => match std::fs::symlink_metadata(&filepath) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return LocatedMemory::Fallback,
+            },
+        };
+        if !exists {
+            continue;
+        }
+        let (record, revision) = match read_versioned_flat_memory_file(&filepath, scope) {
+            Ok(snapshot) => snapshot,
+            Err(VersionedMemoryReadError::Changed) => return LocatedMemory::RevisionConflict,
+            Err(VersionedMemoryReadError::Unavailable) => {
+                return match lookup {
+                    FlatMemoryLookup::Ordinary => LocatedMemory::NotFound,
+                    FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
+                };
+            }
+        };
+        return match record {
+            // The merge replaces its sources and cannot discard unrecognized fields.
+            FlatFileOutcome::Ok {
+                unrecognized_nested_frontmatter: true,
+                ..
+            } if lookup == FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
+            FlatFileOutcome::Ok {
+                record: Value::Object(record),
+                retained_frontmatter,
+                ..
+            } => LocatedMemory::Flat(Box::new(LocatedFlatMemory {
+                filepath,
+                scope,
+                record,
+                retained_frontmatter,
+                revision,
+            })),
+            FlatFileOutcome::Ok { .. } | FlatFileOutcome::Skip
+                if lookup == FlatMemoryLookup::MergeSource =>
+            {
+                LocatedMemory::Fallback
+            }
+            FlatFileOutcome::Ok { .. } | FlatFileOutcome::Skip => LocatedMemory::NotFound,
+        };
+    }
+    let proj_pkg = project_path.join(".tofu").join("skills").join(memory_id);
+    if proj_pkg.is_dir() && proj_pkg.join("SKILL.md").is_file() {
+        return LocatedMemory::Package {
+            directory: proj_pkg,
+            scope: "project",
+        };
+    }
+    LocatedMemory::NotFound
+}
+
+/// Load all enabled, eligible flat lessons (including inactive/disproved/superseded
+/// and sensitive lessons) for `GET /api/v4/owner-memory`. Returns `None` when
+/// a legacy store migration is pending.
+pub(crate) fn load_all_lesson_records(
+    data_dir: &Path,
+    project_path: &Path,
+    body_char_limit: usize,
+) -> Option<Vec<Map<String, Value>>> {
+    let rows = scan_flat_memories(data_dir, project_path, "all", false, false)?;
+    let mut lessons = Vec::new();
+    for val in rows {
+        let Value::Object(mut m) = val else {
+            continue;
+        };
+        let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let eligible = m.get("eligible").and_then(Value::as_bool).unwrap_or(true);
+        let is_pkg = m
+            .get("is_package")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !enabled || !eligible || is_pkg {
+            continue;
+        }
+        let sensitive = m.get("sensitive").and_then(Value::as_bool).unwrap_or(false);
+        if sensitive {
+            m.insert("body".to_owned(), Value::String(String::new()));
+        } else if let Some(body) = m.get("body").and_then(Value::as_str) {
+            if body.chars().count() > body_char_limit {
+                let truncated: String = body.chars().take(body_char_limit).collect();
+                m.insert("body".to_owned(), Value::String(truncated));
+            }
+        }
+        lessons.push(m);
+    }
+    Some(lessons)
+}
+
+/// Find one flat lesson by id for `GET /api/v4/owner-memory/{item_id}`.
+/// Returns `Ok(Some(map))` if found, `Ok(None)` if absent or package, or `Err(())`
+/// when a legacy store migration is pending.
+pub(crate) fn find_lesson_by_id(
+    data_dir: &Path,
+    project_path: &Path,
+    memory_id: &str,
+) -> Result<Option<Map<String, Value>>, ()> {
+    if !validate_memory_id(memory_id) {
+        return Ok(None);
+    }
+    match locate_flat_memory(data_dir, project_path, memory_id) {
+        LocatedMemory::Flat(flat) => Ok(Some(flat.record)),
+        LocatedMemory::Package { .. }
+        | LocatedMemory::NotFound
+        | LocatedMemory::RevisionConflict => Ok(None),
+        LocatedMemory::Fallback => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_and_versioned_memory_reads_reject_oversized_non_utf8_symlink_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = tmp.path().join("ok.md");
+        std::fs::write(&valid, "---\nname: OK\n---\nHello memory.\n").unwrap();
+
+        match read_flat_memory_file(&valid, "global", true, false) {
+            FlatFileOutcome::Ok { record, .. } => {
+                assert_eq!(record["name"], json!("OK"));
+                assert_eq!(record["body"], json!("Hello memory."));
+            }
+            FlatFileOutcome::Skip => panic!("valid flat memory file should load"),
+        }
+        assert!(matches!(
+            read_versioned_flat_memory_file(&valid, "global"),
+            Ok((FlatFileOutcome::Ok { .. }, _))
+        ));
+
+        let missing = tmp.path().join("missing.md");
+        assert!(matches!(
+            read_flat_memory_file(&missing, "global", true, false),
+            FlatFileOutcome::Skip
+        ));
+        assert!(matches!(
+            read_versioned_flat_memory_file(&missing, "global"),
+            Err(VersionedMemoryReadError::Unavailable)
+        ));
+
+        let bad_utf8 = tmp.path().join("bad.md");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(matches!(
+            read_flat_memory_file(&bad_utf8, "global", true, false),
+            FlatFileOutcome::Skip
+        ));
+        assert!(matches!(
+            read_versioned_flat_memory_file(&bad_utf8, "global"),
+            Err(VersionedMemoryReadError::Unavailable)
+        ));
+
+        let oversized = tmp.path().join("oversized.md");
+        let oversize_file = File::create(&oversized).unwrap();
+        oversize_file
+            .set_len((MAX_FRAME_BODY_BYTES + 1) as u64)
+            .unwrap();
+        assert!(
+            matches!(
+                read_flat_memory_file(&oversized, "global", true, false),
+                FlatFileOutcome::Skip
+            ),
+            "read_flat_memory_file must reject files larger than MAX_FRAME_BODY_BYTES"
+        );
+        assert!(
+            matches!(
+                read_versioned_flat_memory_file(&oversized, "global"),
+                Err(VersionedMemoryReadError::Unavailable)
+            ),
+            "read_versioned_flat_memory_file must reject files larger than MAX_FRAME_BODY_BYTES"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.md");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert!(matches!(
+                read_flat_memory_file(&link, "global", true, false),
+                FlatFileOutcome::Skip
+            ));
+            assert!(matches!(
+                read_versioned_flat_memory_file(&link, "global"),
+                Err(VersionedMemoryReadError::Unavailable)
+            ));
+
+            let fifo = tmp.path().join("pipe.md");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let fifo_flat = fifo.clone();
+            let flat_res = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "read_flat_memory_file FIFO",
+                move || {
+                    matches!(
+                        read_flat_memory_file(&fifo_flat, "global", true, false),
+                        FlatFileOutcome::Skip
+                    )
+                },
+            );
+            assert!(flat_res);
+
+            let fifo_ver = fifo.clone();
+            let ver_res = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "read_versioned_flat_memory_file FIFO",
+                move || {
+                    matches!(
+                        read_versioned_flat_memory_file(&fifo_ver, "global"),
+                        Err(VersionedMemoryReadError::Unavailable)
+                    )
+                },
+            );
+            assert!(ver_res);
+        }
+    }
+}

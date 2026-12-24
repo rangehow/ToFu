@@ -86,6 +86,10 @@
       "en": "Open Tofu",
       "zh": "打开 Tofu"
     },
+    "desktop.tray.openInBrowser": {
+      "en": "Open in Browser",
+      "zh": "在默认浏览器中打开"
+    },
     "desktop.tray.downloadUpdate": {
       "en": "Download update ({tag})",
       "zh": "下载更新（{tag}）"
@@ -165,6 +169,58 @@
     "desktop.tray.autostart": {
       "en": "Start at login",
       "zh": "开机自启"
+    },
+    "desktop.tray.quickAsk": {
+      "en": "Quick Ask… ({hotkey})",
+      "zh": "快速提问…（{hotkey}）"
+    },
+    "desktop.tray.clipboardToChat": {
+      "en": "Send Clipboard to Chat",
+      "zh": "将剪贴板发送到对话"
+    },
+    "desktop.tray.screenToChat": {
+      "en": "Capture Screen to Chat",
+      "zh": "截屏发送到对话"
+    },
+    "desktop.tray.localServer": {
+      "en": "Local Server",
+      "zh": "本机服务器"
+    },
+    "desktop.tray.serverHealth": {
+      "en": "Status: {status}",
+      "zh": "状态：{status}"
+    },
+    "desktop.tray.addressInfo": {
+      "en": "Address: {url}",
+      "zh": "地址：{url}"
+    },
+    "desktop.tray.copyUrl": {
+      "en": "Copy Local Address",
+      "zh": "复制本机地址"
+    },
+    "desktop.tray.restartServer": {
+      "en": "Restart Local Server",
+      "zh": "重启本机服务器"
+    },
+    "desktop.tray.openLogs": {
+      "en": "Open Logs",
+      "zh": "打开日志"
+    },
+    "desktop.tray.checkUpdates": {
+      "en": "Check for Updates…",
+      "zh": "检查更新…"
+    },
+    "desktop.tray.applyUpdate": {
+      "en": "Install Verified Update ({tag})",
+      "zh": "安装已验证更新（{tag}）"
+    },
+    "desktop.tray.quickAskTitle": {
+      "en": "Tofu Quick Ask",
+      "zh": "Tofu 快速提问"
+    },
+    "desktop.tray.quickAskPrompt": {
+      "en": "Ask Tofu anything (starts a new chat on your active server):",
+      "zh": "输入问题直接向 Tofu 提问（将在当前服务器创建新对话）："
     },
     "desktop.tray.quit": {
       "en": "Quit",

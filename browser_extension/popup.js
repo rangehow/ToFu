@@ -8,16 +8,62 @@ document.addEventListener('DOMContentLoaded', () => {
   const statusDot = document.getElementById('statusDot');
   const statusText = document.getElementById('statusText');
   const statusReason = document.getElementById('statusReason');
+  const transportBadge = document.getElementById('transportBadge');
+  const savedServersRow = document.getElementById('savedServersRow');
+  const savedServersSelect = document.getElementById('savedServersSelect');
   const serverInput = document.getElementById('serverUrl');
   const saveBtn = document.getElementById('saveBtn');
   const secretInput = document.getElementById('bridgeSecret');
   const saveSecretBtn = document.getElementById('saveSecretBtn');
+  const secretNote = document.getElementById('secretNote');
   const toggleBtn = document.getElementById('toggleBtn');
   const statsDiv = document.getElementById('stats');
   const repairRow = document.getElementById('repairRow');
   const repairBtn = document.getElementById('repairBtn');
   const clientIdChip = document.getElementById('clientIdText');
   const serverNote = document.getElementById('serverNote');
+
+  const SECRET_PLACEHOLDER_DEFAULT = 'paste an agents:bridge key (tofu_live_…)';
+  const SECRET_PLACEHOLDER_SET = '••••••••  (configured — save empty to clear)';
+  let lastSavedServersKey = '';
+
+  function updateSecretPlaceholder(hasSecret) {
+    if (!secretInput) return;
+    secretInput.placeholder = hasSecret ? SECRET_PLACEHOLDER_SET : SECRET_PLACEHOLDER_DEFAULT;
+  }
+
+  function renderSavedServers(servers, activeUrl) {
+    if (!savedServersRow || !savedServersSelect) return;
+    const list = Array.isArray(servers) ? servers.filter(Boolean) : [];
+    const current = activeUrl || '';
+    const show = list.length > 1 || (list.length === 1 && current && list[0] !== current);
+    if (!show) {
+      savedServersRow.style.display = 'none';
+      lastSavedServersKey = '';
+      return;
+    }
+    savedServersRow.style.display = '';
+    const renderKey = JSON.stringify({ list, current });
+    if (renderKey === lastSavedServersKey || document.activeElement === savedServersSelect) {
+      return;
+    }
+    lastSavedServersKey = renderKey;
+    const options = [];
+    if (current && !list.includes(current)) {
+      const opt = document.createElement('option');
+      opt.value = current;
+      opt.textContent = current;
+      options.push(opt);
+    }
+    for (const url of list) {
+      const opt = document.createElement('option');
+      opt.value = url;
+      opt.textContent = url;
+      options.push(opt);
+    }
+    savedServersSelect.replaceChildren(...options);
+    if (current) savedServersSelect.value = current;
+  }
 
   // A poll refresh must never fight the user's keyboard: an auto-refreshed
   // field is written ONLY when it is neither focused nor dirty. The dirty
@@ -41,9 +87,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Load current secret state (we never echo the actual value into the
   // popup — only show whether one is set, like a password reset flow).
   chrome.storage.local.get(['bridgeSecret'], (data) => {
-    if (data.bridgeSecret) {
-      secretInput.placeholder = '••••••••  (configured — leave blank to keep)';
-    }
+    updateSecretPlaceholder(!!(data && data.bridgeSecret));
   });
 
   function setStatus(word, reason, dotState) {
@@ -65,8 +109,8 @@ document.addEventListener('DOMContentLoaded', () => {
     return div;
   }
 
-  function flashSaved(btn) {
-    btn.textContent = 'Saved';
+  function flashSaved(btn, label = 'Saved') {
+    btn.textContent = label;
     setTimeout(() => { btn.textContent = 'Save'; }, 1500);
   }
 
@@ -74,6 +118,7 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.runtime.sendMessage({ type: 'getStatus' }, (resp) => {
       if (chrome.runtime.lastError || !resp) {
         setStatus('Offline', 'Service worker inactive — reopen the popup or reload the extension.', 'disconnected');
+        if (transportBadge) transportBadge.style.display = 'none';
         return;
       }
 
@@ -83,6 +128,17 @@ document.addEventListener('DOMContentLoaded', () => {
         setStatus('Paused', 'Polling is off — the bridge accepts no commands.', 'paused');
       } else {
         setStatus('Disconnected', resp.lastError || 'Reaching for the server…', 'disconnected');
+      }
+
+      if (transportBadge) {
+        if (resp.connected) {
+          const isWs = resp.transport === 'ws';
+          transportBadge.textContent = isWs ? 'WebSocket' : 'HTTP Poll';
+          transportBadge.className = 'transport-badge ' + (isWs ? 'transport-ws' : 'transport-poll');
+          transportBadge.style.display = '';
+        } else {
+          transportBadge.style.display = 'none';
+        }
       }
 
       // The repair row appears exactly when the background has declared the
@@ -102,6 +158,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
       if (resp.serverUrl && serverInput) {
         serverField.refresh(resp.serverUrl);
+      }
+      if (typeof resp.hasBridgeSecret === 'boolean') {
+        updateSecretPlaceholder(resp.hasBridgeSecret);
+      }
+      if (Array.isArray(resp.savedServers)) {
+        renderSavedServers(resp.savedServers, resp.serverUrl);
       }
 
       toggleBtn.textContent = resp.pollActive ? 'Pause' : 'Resume';
@@ -130,14 +192,19 @@ document.addEventListener('DOMContentLoaded', () => {
     serverNote.className = 'server-note' + (isBad ? ' server-note-bad' : '');
   }
 
-  // The background's resolver is the one authority: the popup only shows
-  // its verdict and writes the normalized address back into the field.
-  saveBtn.addEventListener('click', () => {
-    const submittedRevision = serverField.revision;
+  function showSecretNote(text, isBad) {
+    if (!secretNote) return;
+    secretNote.textContent = text;
+    secretNote.className = 'server-note' + (isBad ? ' server-note-bad' : '');
+  }
+
+  function submitServer(url, submittedRevision) {
     saveBtn.disabled = true;
+    if (savedServersSelect) savedServersSelect.disabled = true;
     showServerNote('Checking…', false);
-    chrome.runtime.sendMessage({ type: 'setServer', url: serverInput.value }, (resp) => {
+    chrome.runtime.sendMessage({ type: 'setServer', url }, (resp) => {
       saveBtn.disabled = false;
+      if (savedServersSelect) savedServersSelect.disabled = false;
       if (chrome.runtime.lastError || !resp) {
         showServerNote('Service worker inactive — reopen the popup and save again.', true);
         return;
@@ -146,23 +213,62 @@ document.addEventListener('DOMContentLoaded', () => {
         showServerNote(resp.error, true);
         return;
       }
-      if (serverField.revision === submittedRevision) {
+      if (submittedRevision === null || serverField.revision === submittedRevision) {
         serverField.commit();
         serverField.refresh(resp.url);
       }
+      if (typeof resp.hasBridgeSecret === 'boolean') {
+        updateSecretPlaceholder(resp.hasBridgeSecret);
+      }
+      if (Array.isArray(resp.savedServers)) {
+        lastSavedServersKey = '';
+        renderSavedServers(resp.savedServers, resp.url);
+      }
+      showSecretNote('', false);
       showServerNote(resp.verified
         ? (resp.changed ? 'Using ' + resp.url + ' (Tofu server confirmed).' : 'Tofu server confirmed.')
         : resp.warning, !resp.verified);
       flashSaved(saveBtn);
       setTimeout(updateStatus, 500);
     });
+  }
+
+  // The background's resolver is the one authority: the popup only shows
+  // its verdict and writes the normalized address back into the field.
+  saveBtn.addEventListener('click', () => {
+    submitServer(serverInput.value, serverField.revision);
   });
+
+  if (savedServersSelect) {
+    savedServersSelect.addEventListener('change', () => {
+      const target = savedServersSelect.value;
+      if (!target) return;
+      submitServer(target, null);
+    });
+  }
 
   saveSecretBtn.addEventListener('click', () => {
     const secret = secretInput.value;
-    chrome.runtime.sendMessage({ type: 'setBridgeSecret', secret }, () => {
-      flashSaved(saveSecretBtn);
+    saveSecretBtn.disabled = true;
+    chrome.runtime.sendMessage({ type: 'setBridgeSecret', secret }, (resp) => {
+      saveSecretBtn.disabled = false;
+      if (chrome.runtime.lastError || !resp) {
+        showSecretNote('Service worker inactive — reopen the popup and try again.', true);
+        return;
+      }
+      if (!resp.ok) {
+        showSecretNote(resp.error || 'Could not update bridge key.', true);
+        return;
+      }
       secretInput.value = '';
+      updateSecretPlaceholder(!!resp.hasBridgeSecret);
+      showSecretNote(
+        resp.hasBridgeSecret
+          ? 'Bridge key saved for this server.'
+          : 'Bridge key cleared for this server.',
+        false,
+      );
+      flashSaved(saveSecretBtn, resp.hasBridgeSecret ? 'Saved' : 'Cleared');
       setTimeout(updateStatus, 500);
     });
   });

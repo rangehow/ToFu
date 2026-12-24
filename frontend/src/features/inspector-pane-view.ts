@@ -3,6 +3,8 @@
  * publication rights. Copyable evidence always follows the currently shown pane.
  */
 import {createButton} from '../ui';
+import {renderInspectorMetadata} from './inspector-metadata';
+import type {InspectorPayload} from './inspector-payloads';
 
 export type InspectorTranslate = (key: string, values?: Record<string, number>) => string;
 export interface InspectorContent extends HTMLElement {
@@ -43,4 +45,15 @@ export function renderInspectorBack(content: HTMLElement | null, t: InspectorTra
   const bar = inspectorNotice('ri-feed-back', '');
   bar.append(createButton({label: t('ri.backToFeed'), variant: 'ghost', size: 'sm', onClick: back}));
   content.prepend(bar);
+}
+
+export function renderInspectorMetadataPane(content: InspectorContent | null, title: HTMLElement | null,
+  payload: InspectorPayload, t: InspectorTranslate, absoluteTime?: (time?: number) => string): void {
+  const label = payload.label || (payload.roundNum != null ? 'R' + payload.roundNum : '');
+  if (title) title.textContent = label ? label + (payload.model ? ' · ' + payload.model : '') : t('ri.title');
+  if (!content) return;
+  content.replaceChildren();
+  content._rawMessages = [];
+  content._rawTools = null;
+  renderInspectorMetadata(content, payload, t, absoluteTime);
 }

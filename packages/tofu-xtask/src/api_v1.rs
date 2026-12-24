@@ -1,4 +1,4 @@
-//! `contracts/api_v1.yaml` -> `packages/tofu-contracts/src/generated_api_v1.rs`
+//! `contracts/api_v1.yaml` -> `packages/tofu-api-contracts/src/generated_api_v1.rs`
 //! and `contracts/api_endpoint_index_v1.json`.
 //!
 //! Mapping from the JSON Schema subset the contract uses (shape only; value
@@ -23,9 +23,10 @@
 //!     untagged guess could silently drop fields.
 //!
 //! Named items: one per `components.schemas` entry, one per local `$defs`
-//! target reached through a `#/paths/...` reference, and per operation
-//! `<Op>Params` (path and query parameters), `<Op>Request` (JSON request body)
-//! and `<Op>Response<status>` (JSON response bodies). A struct field whose type
+//! target reached through a `#/paths/...` reference, and — for operations
+//! listed in `EMITTED_INLINE_OPERATIONS` — `<Op>Params` (path and query
+//! parameters), `<Op>Request` (JSON request body), and non-`$ref`
+//! `<Op>Response<status>` (JSON response bodies). A struct field whose type
 //! reaches its own struct again is boxed.
 
 use std::borrow::Cow;
@@ -33,28 +34,39 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::json::{array, boolean, field, integer, object, string, truthy, Object};
+use crate::json::{array, field, integer, object, string, truthy, Object};
 use crate::names::{doc_text, rust_field_name, rust_string, rust_type_name};
+use tofu_api_contracts::route_registry::RouteRegistration;
 
 pub const CONTRACT: &str = "contracts/api_v1.yaml";
+pub const PATHS_CONTRACT: &str = "contracts/api_v1.paths.yaml";
 pub const CONTRACT_ID: &str = "tofu.api-contract/v1";
-pub const RUST_OUTPUT: &str = "packages/tofu-contracts/src/generated_api_v1.rs";
+pub const RUST_OUTPUT: &str = "packages/tofu-api-contracts/src/generated_api_v1.rs";
 pub const INDEX_OUTPUT: &str = "contracts/api_endpoint_index_v1.json";
-/// The index's `$comment`; `scripts/gen_api_endpoint_index.py` (the Python
-/// route check) compares its projection, comment included, with the file.
+/// The index's `$comment`.
 pub const INDEX_COMMENT: &str =
-    "AUTO-GENERATED from contracts/api_v1.yaml (x-tofu-route records) by \
-tofu-xtask contracts (packages/tofu-xtask); checked against production route assembly and handler \
-metadata by scripts/gen_api_endpoint_index.py. DO NOT EDIT.";
+    "AUTO-GENERATED from packages/tofu-api-contracts/src/route_registry.rs \
+by tofu-xtask contracts (packages/tofu-xtask). DO NOT EDIT.";
+
+/// Operations whose inline per-operation DTOs (`<Op>Params`, `<Op>Request`,
+/// non-`$ref` `<Op>Response<status>`) are actively imported by Rust crates.
+///
+/// All other published operations rely on `OPERATIONS` plus the reusable
+/// `components.schemas` types (`Problem`, `ErrorEnvelope`, `Trading*`,
+/// `ConversationSyncV3*`, etc.), avoiding ~50k LOC of unused per-operation
+/// DTOs and thousands of redundant `ResponseN{4xx,5xx} = Problem` aliases.
+const EMITTED_INLINE_OPERATIONS: &[&str] = &[
+    "getTradingProviderMarketHistory",
+    "getTradingReplayPerformance",
+];
 
 const METHODS: &[&str] = &[
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 const VALUE: &str = "serde_json::Value";
 const JSON_MEDIA: &[&str] = &["application/json", "application/problem+json"];
-const ROUTE_KEY: &str = "x-tofu-route";
-const UNPUBLISHED_KEY: &str = "x-tofu-unpublished-routes";
 
+#[cfg(test)]
 pub fn load(text: &str) -> Result<Value, String> {
     let contract: Value =
         serde_yaml::from_str(text).map_err(|error| format!("{CONTRACT}: {error}"))?;
@@ -64,11 +76,68 @@ pub fn load(text: &str) -> Result<Value, String> {
     Ok(contract)
 }
 
+/// Build the OpenAPI `components` object from the Rust schema registry.
+pub fn components_value() -> Result<Value, String> {
+    use tofu_api_contracts::openapi_components::COMPONENTS;
+    let mut components = Object::new();
+    for component in COMPONENTS {
+        let category = components
+            .entry(component.category.key().to_owned())
+            .or_insert_with(|| Value::Object(Object::new()));
+        let Some(category) = category.as_object_mut() else {
+            return Err("OpenAPI component category is not an object".into());
+        };
+        let value: Value = serde_json::from_str(component.json).map_err(|error| {
+            format!(
+                "OpenAPI component {} {} is invalid JSON: {error}",
+                component.category.key(),
+                component.name
+            )
+        })?;
+        category.insert(component.name.to_owned(), value);
+    }
+    Ok(Value::Object(components))
+}
+
+/// Load the hand-authored paths document with components injected from the
+/// Rust schema registry. Code generation never reads the generated YAML.
+pub fn load_with_components(text: &str) -> Result<Value, String> {
+    let mut contract: Value =
+        serde_yaml::from_str(text).map_err(|error| format!("{PATHS_CONTRACT}: {error}"))?;
+    if contract.get("x-tofu-contract").and_then(Value::as_str) != Some(CONTRACT_ID) {
+        return Err(format!("{PATHS_CONTRACT} is not {CONTRACT_ID}"));
+    }
+    contract
+        .as_object_mut()
+        .ok_or_else(|| format!("{PATHS_CONTRACT} root is not an object"))?
+        .insert("components".into(), components_value()?);
+    Ok(contract)
+}
+
+/// Render the full generated OpenAPI document by replacing the component
+/// marker in the hand-authored paths document.
+pub fn render_yaml(paths_text: &str) -> Result<String, String> {
+    const MARKER: &str = "# TOFU_OPENAPI_COMPONENTS";
+    if paths_text.matches(MARKER).count() != 1 {
+        return Err(format!(
+            "{PATHS_CONTRACT} must contain exactly one {MARKER:?} marker"
+        ));
+    }
+    let mut document = Object::new();
+    document.insert("components".into(), components_value()?);
+    let components = serde_yaml::to_string(&Value::Object(document))
+        .map_err(|error| format!("{CONTRACT} components: {error}"))?
+        .trim_start_matches("---\n")
+        .trim_end()
+        .to_owned();
+    Ok(paths_text.replace(MARKER, &components))
+}
+
 fn unescape(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }
 
-/// `kind in (None, 'string')` of the Python mapping: absent, null or "string".
+/// Absent, null, or `"string"` JSON Schema `type`.
 fn none_or_string(kind: Option<&Value>) -> bool {
     matches!(kind, None | Some(Value::Null)) || kind.and_then(Value::as_str) == Some("string")
 }
@@ -551,13 +620,11 @@ fn component_schemas(contract: &Value) -> Option<&Object> {
     contract.get("components")?.get("schemas")?.as_object()
 }
 
-/// (OpenAPI path or None, lower-case method, operation, route record) for every
-/// registered operation: published paths first, then unpublished routes.
+/// OpenAPI path, lower-case method and operation for every published path.
 struct OperationRow<'c> {
-    path: Option<&'c str>,
+    path: &'c str,
     method: String,
-    operation: Option<&'c Object>,
-    record: &'c Object,
+    operation: &'c Object,
 }
 
 fn operation_rows(contract: &Value) -> Result<Vec<OperationRow<'_>>, String> {
@@ -570,39 +637,58 @@ fn operation_rows(contract: &Value) -> Result<Vec<OperationRow<'_>>, String> {
             if !METHODS.contains(&method.as_str()) {
                 continue;
             }
-            let operation = object(operation, path)?;
-            let what = format!("{} {path}", method.to_uppercase());
             rows.push(OperationRow {
-                path: Some(path),
+                path,
                 method: method.clone(),
-                operation: Some(operation),
-                record: object(field(operation, ROUTE_KEY, &what)?, &what)?,
-            });
-        }
-    }
-    if let Some(unpublished) = contract.get(UNPUBLISHED_KEY) {
-        for record in array(unpublished, UNPUBLISHED_KEY)? {
-            let record = object(record, UNPUBLISHED_KEY)?;
-            let method = string(field(record, "method", UNPUBLISHED_KEY)?, UNPUBLISHED_KEY)?;
-            rows.push(OperationRow {
-                path: None,
-                method: method.to_lowercase(),
-                operation: None,
-                record,
+                operation: object(operation, path)?,
             });
         }
     }
     Ok(rows)
 }
 
-fn optional_string(value: Option<&Value>, what: &str) -> Result<String, String> {
-    match value {
-        None | Some(Value::Null) => Ok("None".into()),
-        Some(value) => Ok(format!("Some({})", rust_string(string(value, what)?))),
+/// Registered rules use native `<parameter>` captures, never OpenAPI `{...}`.
+pub fn validate_route_rules(routes: &[RouteRegistration]) -> Result<(), String> {
+    for route in routes {
+        if route.rule.contains(['{', '}']) {
+            return Err(format!(
+                "{} {}: rule must use <parameter> for native path captures (found {:?})",
+                route.method, route.rule, route.rule
+            ));
+        }
     }
+    Ok(())
 }
 
-pub fn render_rust(contract: &Value) -> Result<String, String> {
+fn is_bare_ref(schema: &Value) -> bool {
+    schema
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.contains_key("$ref"))
+}
+
+fn optional_rust_string(value: Option<&str>) -> String {
+    value
+        .map(|value| format!("Some({})", rust_string(value)))
+        .unwrap_or_else(|| "None".to_owned())
+}
+
+fn optional_rust_bool(value: Option<bool>) -> String {
+    value
+        .map(|value| format!("Some({value})"))
+        .unwrap_or_else(|| "None".to_owned())
+}
+
+fn rust_scopes(value: Option<&[&str]>) -> String {
+    value
+        .map(|values| {
+            let literals: Vec<String> = values.iter().map(|value| rust_string(value)).collect();
+            format!("Some(&[{}])", literals.join(", "))
+        })
+        .unwrap_or_else(|| "None".to_owned())
+}
+
+pub fn render_rust(contract: &Value, routes: &[RouteRegistration]) -> Result<String, String> {
+    validate_route_rules(routes)?;
     let mut renderer = Renderer::new(contract);
     if let Some(schemas) = component_schemas(contract) {
         for (name, schema) in schemas {
@@ -613,11 +699,13 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
     }
     let rows = operation_rows(contract)?;
     for row in &rows {
-        let (Some(path), Some(operation)) = (row.path, row.operation) else {
-            continue;
-        };
+        let path = row.path;
+        let operation = row.operation;
         let method = row.method.to_uppercase();
         let operation_id = string(field(operation, "operationId", path)?, path)?;
+        if !EMITTED_INLINE_OPERATIONS.contains(&operation_id) {
+            continue;
+        }
         let op_name = renderer.claim(&rust_type_name(operation_id));
         let mut properties = Object::new();
         let mut required = Vec::new();
@@ -692,6 +780,9 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
                         .and_then(|media| media.get("schema"))
                         .filter(|schema| !schema.is_null());
                     if let Some(schema) = schema {
+                        if is_bare_ref(schema) {
+                            break;
+                        }
                         let name =
                             renderer.claim(&format!("{op_name}Response{}", rust_type_name(status)));
                         renderer.named_item(
@@ -709,11 +800,12 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
 
     let contract_map = object(contract, CONTRACT)?;
     let mut lines: Vec<String> = [
-        "//! @generated by tofu-xtask contracts (packages/tofu-xtask) from contracts/api_v1.yaml; do not edit.",
+        "//! @generated by tofu-xtask contracts (packages/tofu-xtask) from",
+        "//! packages/tofu-api-contracts/src/route_registry.rs and contracts/api_v1.yaml; do not edit.",
         "//!",
-        "//! Operation metadata for every registered HTTP/WebSocket route and serde",
-        "//! types for the published request, response and error bodies. Mapping",
-        "//! rules: packages/tofu-xtask/src/api_v1.rs.",
+        "//! Operation metadata comes from the route registry; serde types come from",
+        "//! the published component schemas and explicitly exported operation bodies.",
+        "//! Mapping rules: packages/tofu-xtask/src/api_v1.rs.",
         "",
         "#![allow(clippy::large_enum_variant, clippy::enum_variant_names)]",
         "",
@@ -754,7 +846,7 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
             "    pub method: &'static str,",
             "    /// OpenAPI path; `None` for registered routes outside the published surface.",
             "    pub path: Option<&'static str>,",
-            "    /// Framework rule of the serving Python handler (`<int:id>` converters).",
+            "    /// Route rule of the serving handler (`<parameter>` path captures).",
             "    pub rule: &'static str,",
             "    pub operation_id: Option<&'static str>,",
             "    pub transport: Transport,",
@@ -775,80 +867,49 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
         ]
         .map(String::from),
     );
-    let mut sorted = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let rule = string(field(row.record, "rule", ROUTE_KEY)?, ROUTE_KEY)?;
-        let transport = string(field(row.record, "transport", ROUTE_KEY)?, ROUTE_KEY)?;
-        sorted.push(((rule, row.method.to_uppercase(), transport), row));
-    }
-    sorted.sort_by(|left, right| left.0.cmp(&right.0));
-    for ((rule, method, transport), row) in sorted {
-        let record = row.record;
-        let public = match record.get("public") {
-            None | Some(Value::Null) => "None".to_string(),
-            Some(value) => format!("Some({})", boolean(value, "public")?),
-        };
-        let scopes = match record.get("requiredScopes") {
-            None | Some(Value::Null) => "None".to_string(),
-            Some(values) => {
-                let mut literals = Vec::new();
-                for value in array(values, "requiredScopes")? {
-                    literals.push(rust_string(string(value, "requiredScopes")?));
-                }
-                format!("Some(&[{}])", literals.join(", "))
-            }
-        };
-        let operation_id = row
-            .operation
-            .and_then(|operation| operation.get("operationId"));
-        let path = row.path.map(|path| Value::String(path.to_string()));
+    let mut ordered_routes: Vec<&RouteRegistration> = routes.iter().collect();
+    ordered_routes.sort_by_key(|route| {
+        (
+            route.rule,
+            route.method,
+            match route.transport {
+                tofu_api_contracts::generated_api_v1::Transport::Http => "http",
+                tofu_api_contracts::generated_api_v1::Transport::Websocket => "websocket",
+            },
+        )
+    });
+    for route in ordered_routes {
         lines.extend([
             "    Operation {".to_string(),
-            format!("        method: {},", rust_string(&method)),
-            format!("        path: {},", optional_string(path.as_ref(), "path")?),
-            format!("        rule: {},", rust_string(rule)),
+            format!("        method: {},", rust_string(route.method)),
+            format!("        path: {},", optional_rust_string(route.path)),
+            format!("        rule: {},", rust_string(route.rule)),
             format!(
                 "        operation_id: {},",
-                optional_string(operation_id, "operationId")?
+                optional_rust_string(route.operation_id)
             ),
             format!(
                 "        transport: Transport::{},",
-                if transport == "websocket" {
-                    "Websocket"
-                } else {
-                    "Http"
+                match route.transport {
+                    tofu_api_contracts::generated_api_v1::Transport::Http => "Http",
+                    tofu_api_contracts::generated_api_v1::Transport::Websocket => "Websocket",
                 }
             ),
             format!(
                 "        response_contract: {},",
-                optional_string(record.get("responseContract"), "responseContract")?
+                optional_rust_string(route.response_contract)
             ),
+            format!("        raw_success: {},", route.raw_success),
+            format!("        scope: {},", optional_rust_string(route.scope)),
+            format!("        public: {},", optional_rust_bool(route.public)),
             format!(
-                "        raw_success: {},",
-                record.get("rawSuccess").is_some_and(truthy)
+                "        required_scopes: {},",
+                rust_scopes(route.required_scopes)
             ),
-            format!(
-                "        scope: {},",
-                optional_string(record.get("scope"), "scope")?
-            ),
-            format!("        public: {public},"),
-            format!("        required_scopes: {scopes},"),
-            format!(
-                "        bridge: {},",
-                record.get("bridge").is_some_and(truthy)
-            ),
-            format!(
-                "        documented: {},",
-                boolean(field(record, "documented", ROUTE_KEY)?, "documented")?
-            ),
-            format!(
-                "        owner: {},",
-                rust_string(string(field(record, "owner", ROUTE_KEY)?, "owner")?)
-            ),
-            format!(
-                "        handler: {},",
-                rust_string(string(field(record, "handler", ROUTE_KEY)?, "handler")?)
-            ),
+            format!("        bridge: {},", route.bridge),
+            format!("        documented: {},", route.documented),
+            format!("        owner: {},", rust_string(route.owner)),
+            format!("        handler: {},", rust_string(route.handler)),
             "    },".to_string(),
         ]);
     }
@@ -873,31 +934,91 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
 }
 
 /// The endpoint index: every route record as `{method, path: rule, ...}`,
-/// sorted by (path, method, transport).
-pub fn render_index(contract: &Value) -> Result<String, String> {
+/// sorted by (path, method, transport). `owner` is the primary native Rust
+/// module and `nativeOwner` lists every relevant Rust module.
+pub fn render_index(contract: &Value, routes: &[RouteRegistration]) -> Result<String, String> {
     let mut endpoints = Vec::new();
-    for row in operation_rows(contract)? {
+    let mut ordered: Vec<&RouteRegistration> = routes.iter().collect();
+    ordered.sort_by_key(|route| {
+        (
+            route.rule,
+            route.method,
+            match route.transport {
+                tofu_api_contracts::generated_api_v1::Transport::Http => "http",
+                tofu_api_contracts::generated_api_v1::Transport::Websocket => "websocket",
+            },
+        )
+    });
+    for route in ordered {
+        let transport = match route.transport {
+            tofu_api_contracts::generated_api_v1::Transport::Http => "http",
+            tofu_api_contracts::generated_api_v1::Transport::Websocket => "websocket",
+        };
         let mut entry = Object::new();
-        entry.insert("method".into(), Value::String(row.method.to_uppercase()));
-        entry.insert("path".into(), field(row.record, "rule", ROUTE_KEY)?.clone());
-        for (key, value) in row.record {
-            if key != "rule" && key != "method" {
-                entry.insert(key.clone(), value.clone());
-            }
+        entry.insert("method".into(), Value::String(route.method.to_owned()));
+        entry.insert("path".into(), Value::String(route.rule.to_owned()));
+        entry.insert("transport".into(), Value::String(transport.to_owned()));
+        entry.insert(
+            "responseContract".into(),
+            route
+                .response_contract
+                .map(|value| Value::String(value.to_owned()))
+                .unwrap_or(Value::Null),
+        );
+        if route.raw_success {
+            entry.insert("rawSuccess".into(), Value::Bool(true));
         }
+        entry.insert("summary".into(), Value::String(route.summary.to_owned()));
+        entry.insert(
+            "tags".into(),
+            Value::Array(
+                route
+                    .tags
+                    .iter()
+                    .map(|tag| Value::String((*tag).to_owned()))
+                    .collect(),
+            ),
+        );
+        entry.insert(
+            "scope".into(),
+            route
+                .scope
+                .map(|value| Value::String(value.to_owned()))
+                .unwrap_or(Value::Null),
+        );
+        entry.insert(
+            "public".into(),
+            route.public.map(Value::Bool).unwrap_or(Value::Null),
+        );
+        entry.insert(
+            "requiredScopes".into(),
+            route
+                .required_scopes
+                .map(|scopes| {
+                    Value::Array(
+                        scopes
+                            .iter()
+                            .map(|scope| Value::String((*scope).to_owned()))
+                            .collect(),
+                    )
+                })
+                .unwrap_or(Value::Null),
+        );
+        entry.insert("documented".into(), Value::Bool(route.documented));
+        entry.insert("owner".into(), Value::String(route.owner.to_owned()));
+        entry.insert("handler".into(), Value::String(route.handler.to_owned()));
+        entry.insert(
+            "nativeOwner".into(),
+            Value::Array(
+                route
+                    .native_owner
+                    .iter()
+                    .map(|owner| Value::String((*owner).to_owned()))
+                    .collect(),
+            ),
+        );
         endpoints.push(entry);
     }
-    let key = |entry: &Object| -> (String, String, String) {
-        let text = |name: &str| {
-            entry
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
-        (text("path"), text("method"), text("transport"))
-    };
-    endpoints.sort_by_key(key);
     let contract_map = object(contract, CONTRACT)?;
     let mut document = Object::new();
     document.insert("$comment".into(), Value::String(INDEX_COMMENT.into()));
@@ -934,6 +1055,54 @@ mod tests {
         })
     }
 
+    fn test_routes() -> Vec<RouteRegistration> {
+        vec![
+            RouteRegistration {
+                method: "GET",
+                path: Some("/api/v4/example/{id}"),
+                rule: "/api/v4/example/<id>",
+                operation_id: Some("getExample"),
+                transport: tofu_api_contracts::generated_api_v1::Transport::Http,
+                response_contract: None,
+                raw_success: false,
+                summary: "",
+                tags: &[],
+                scope: None,
+                public: None,
+                required_scopes: None,
+                bridge: false,
+                documented: true,
+                owner: "packages/tofu-front-rs/host/src/routes/example.rs",
+                handler: "example::get",
+                native_owner: &["packages/tofu-front-rs/host/src/routes/example.rs"],
+            },
+            RouteRegistration {
+                method: "GET",
+                path: Some("/api/v4/trading/market/history"),
+                rule: "/api/v4/trading/market/history",
+                operation_id: Some("getTradingProviderMarketHistory"),
+                transport: tofu_api_contracts::generated_api_v1::Transport::Http,
+                response_contract: None,
+                raw_success: false,
+                summary: "",
+                tags: &[],
+                scope: None,
+                public: None,
+                required_scopes: None,
+                bridge: false,
+                documented: true,
+                owner: "packages/tofu-front-rs/host/src/routes/trading.rs",
+                handler: "trading::history",
+                native_owner: &["packages/tofu-front-rs/host/src/routes/trading.rs"],
+            },
+        ]
+    }
+
+    fn render_rust(contract: &Value) -> Result<String, String> {
+        let routes = test_routes();
+        super::render_rust(contract, &routes)
+    }
+
     fn field_line(rendered: &str, name: &str) -> String {
         rendered
             .lines()
@@ -941,6 +1110,90 @@ mod tests {
             .unwrap_or_else(|| panic!("no field {name}"))
             .trim()
             .to_string()
+    }
+
+    #[test]
+    fn native_route_rules_reject_openapi_parameter_spelling() {
+        let route = test_routes()[0];
+        let problem = validate_route_rules(&[RouteRegistration {
+            rule: "/api/v4/example/{id}",
+            ..route
+        }])
+        .unwrap_err();
+        assert!(problem.contains("GET /api/v4/example/{id}"), "{problem}");
+        assert!(problem.contains("<parameter>"), "{problem}");
+        let index = render_index(&contract(json!({})), &test_routes()).unwrap();
+        assert!(index.contains("/api/v4/example/<id>"));
+        assert!(index.contains("packages/tofu-front-rs/host/src/routes/example.rs"));
+        assert!(!index.contains("legacyOwner"));
+    }
+
+    #[test]
+    fn committed_api_yaml_is_rendered_from_paths_and_components() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let paths = std::fs::read_to_string(root.join(PATHS_CONTRACT)).expect("api paths source");
+        let generated = render_yaml(&paths).expect("render api yaml");
+        let committed = std::fs::read_to_string(root.join(CONTRACT)).expect("generated api yaml");
+        assert_eq!(committed, generated);
+    }
+
+    #[test]
+    fn committed_yaml_matches_the_route_registry() {
+        use std::collections::BTreeSet;
+        use tofu_api_contracts::route_registry::ROUTES;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join("contracts/api_v1.yaml")).unwrap();
+        let contract = load(&text).unwrap();
+        let rows = operation_rows(&contract).unwrap();
+        let published: Vec<_> = ROUTES.iter().filter(|route| route.path.is_some()).collect();
+        assert_eq!(rows.len(), published.len(), "published route count");
+        let mut seen = BTreeSet::new();
+        for row in &rows {
+            let method = row.method.to_uppercase();
+            let route = published
+                .iter()
+                .find(|route| {
+                    route.method.eq_ignore_ascii_case(&method) && route.path == Some(row.path)
+                })
+                .unwrap_or_else(|| {
+                    panic!("{method} {} is missing from route_registry.rs", row.path)
+                });
+            assert!(
+                seen.insert((method.clone(), row.path)),
+                "duplicate YAML operation {method} {}",
+                row.path
+            );
+            assert_eq!(
+                route.operation_id,
+                row.operation.get("operationId").and_then(Value::as_str),
+                "{method} {} operationId",
+                row.path
+            );
+            assert_eq!(
+                route.summary,
+                row.operation
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                "{method} {} summary",
+                row.path
+            );
+            let tags: Vec<&str> = row
+                .operation
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|values| values.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(route.tags.to_vec(), tags, "{method} {} tags", row.path);
+        }
+        for route in published {
+            let method = route.method.to_uppercase();
+            assert!(
+                seen.contains(&(method.clone(), route.path.unwrap())),
+                "{method} {:?} is missing from api_v1.yaml",
+                route.path
+            );
+        }
     }
 
     #[test]
@@ -985,5 +1238,69 @@ mod tests {
         );
         assert_eq!(field_line(&rendered, "id"), "pub id: i64,");
         assert!(rendered.contains("pub extra: serde_json::Map<String, serde_json::Value>,"));
+    }
+
+    #[test]
+    fn inline_operation_dtos_are_emitted_only_for_allowlisted_operations() {
+        let mut document = contract(json!({
+            "Problem": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"status": {"type": "integer"}},
+                "required": ["status"],
+            }
+        }));
+        document["paths"] = json!({
+            "/api/v4/example/{id}": {
+                "get": {
+                    "operationId": "getExample",
+                    "parameters": [
+                        {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+                    ],
+                    "responses": {
+                        "200": {"content": {"application/json": {"schema": {
+                            "type": "object",
+                            "properties": {"ok": {"type": "boolean"}},
+                            "required": ["ok"],
+                        }}}},
+                        "400": {"content": {"application/problem+json": {"schema": {
+                            "$ref": "#/components/schemas/Problem"
+                        }}}}
+                    }
+                }
+            },
+            "/api/v4/trading/market/history": {
+                "get": {
+                    "operationId": "getTradingProviderMarketHistory",
+                    "parameters": [
+                        {"name": "code", "in": "query", "required": true, "schema": {"type": "string"}}
+                    ],
+                    "responses": {
+                        "200": {"content": {"application/json": {"schema": {
+                            "type": "object",
+                            "properties": {"ok": {"type": "boolean"}},
+                            "required": ["ok"],
+                        }}}},
+                        "400": {"content": {"application/problem+json": {"schema": {
+                            "$ref": "#/components/schemas/Problem"
+                        }}}}
+                    }
+                }
+            }
+        });
+        let rendered = render_rust(&document).unwrap();
+        // Both operations appear in OPERATIONS and Problem is emitted from components.schemas.
+        assert!(rendered.contains("operation_id: Some(\"getExample\")"));
+        assert!(rendered.contains("operation_id: Some(\"getTradingProviderMarketHistory\")"));
+        assert!(rendered.contains("pub struct Problem {"));
+        // Unlisted operations do not generate inline DTOs or Problem aliases.
+        assert!(!rendered.contains("GetExampleParams"));
+        assert!(!rendered.contains("GetExampleResponseN200"));
+        assert!(!rendered.contains("GetExampleResponseN400"));
+        // Allowlisted operations keep their inline Params and non-$ref 200 DTO,
+        // while omitting redundant bare-$ref Problem error aliases.
+        assert!(rendered.contains("pub struct GetTradingProviderMarketHistoryParams {"));
+        assert!(rendered.contains("pub struct GetTradingProviderMarketHistoryResponseN200 {"));
+        assert!(!rendered.contains("GetTradingProviderMarketHistoryResponseN400"));
     }
 }

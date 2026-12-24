@@ -1,5 +1,5 @@
 //! The retired progressive MCP wrappers' search and call helpers
-//! (`lib/mcp/progressive.py`, the Python oracle): `search_mcp_tools` ranks
+//! (`packages/tofu-mcp/src`, the Python oracle): `search_mcp_tools` ranks
 //! enabled definitions and returns bounded schema-rich JSON;
 //! `call_mcp_read_tool` / `call_mcp_write_tool` check the tool's read-only
 //! class before calling it. MCP tools are search-only now; these remain for
@@ -84,7 +84,14 @@ fn query_terms(query: &str) -> Vec<String> {
 
 /// `_compact_mcp_schema`.
 pub fn compact_mcp_schema(schema: &Value, depth: usize) -> Value {
-    let Some(map) = schema.as_object().filter(|_| depth <= 8) else {
+    let owned_inlined;
+    let effective = if depth == 0 {
+        owned_inlined = crate::bridge::inline_mcp_schema_defs(schema);
+        &owned_inlined
+    } else {
+        schema
+    };
+    let Some(map) = effective.as_object().filter(|_| depth <= 8) else {
         return if depth == 0 {
             json!({"type": "object", "properties": {}})
         } else {
@@ -163,7 +170,13 @@ pub fn search_mcp_catalog(
             canonical: None,
         };
     }
-    let server_filter = py_lower(py_strip(server));
+    let raw_server_filter = py_lower(py_strip(server));
+    let server_filter = raw_server_filter
+        .strip_prefix("mcp__")
+        .map(|s| s.trim_end_matches("__"))
+        .or_else(|| raw_server_filter.strip_prefix("mcp:"))
+        .unwrap_or(raw_server_filter.as_str())
+        .to_owned();
     let result_limit = py_int(limit).map_or(5, |n| n.clamp(1, MAX_SEARCH_RESULTS)) as usize;
     let full_query = &terms[0];
     let mut ranked: Vec<(i64, String, Map<String, Value>, String)> = Vec::new();
@@ -422,5 +435,52 @@ mod tests {
         assert_eq!(out["description"].as_str().unwrap().chars().count(), 181);
         assert!(out.get("title").is_none());
         assert_eq!(out["properties"], json!({"a": {"type": "string"}}));
+    }
+
+    #[test]
+    fn search_mcp_catalog_resolves_server_aliases_and_inlines_defs() {
+        let def_with_refs = json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__automationbench__xero_create_bill",
+                "description": "[MCP:automationbench] Create a Xero bill",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "Status": {"type": "string", "enum": ["DRAFT", "AUTHORISED"]}
+                    },
+                    "properties": {
+                        "status": {"$ref": "#/$defs/Status"},
+                        "contact_name": {"type": "string"}
+                    },
+                    "required": ["contact_name"]
+                }
+            }
+        });
+        for server_alias in [
+            "automationbench",
+            "mcp__automationbench",
+            "mcp:automationbench",
+        ] {
+            let page = search_mcp_catalog(
+                std::slice::from_ref(&def_with_refs),
+                &Map::new(),
+                "xero bill",
+                server_alias,
+                &json!(5),
+            );
+            let parsed: Value = serde_json::from_str(&page.text).unwrap();
+            assert_eq!(
+                parsed["matches"].as_array().unwrap().len(),
+                1,
+                "server alias {server_alias:?} must match: {parsed}"
+            );
+            let schema_str = serde_json::to_string(&parsed["matches"][0]["input_schema"]).unwrap();
+            assert!(
+                !schema_str.contains("$defs") && !schema_str.contains("$ref"),
+                "compact_mcp_schema must inline $defs/$ref: {schema_str}"
+            );
+            assert!(schema_str.contains("AUTHORISED"), "{schema_str}");
+        }
     }
 }

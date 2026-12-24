@@ -20,7 +20,7 @@ so it introduces no cross-event cache, retention policy or tuning parameter.
 The executable work guard applies 16 sibling-field operations to a 128-round
 history: array copies fall from 16 to 1. Frozen inputs and payloads verify
 rollback after a later invalid operation and independent edits through aliased
-source arrays. `tests/turn_lifecycle/test_projection_patch_browser_parity.py`
+source arrays. the owning crate's test suite
 also generates patches with the real Python producer and requires the compiled
 browser consumer to equal the Python result without modifying either input.
 
@@ -39,7 +39,7 @@ The respective before/after ranges were 136.97–153.64 / 74.98–83.22 ms and
 overlapping ranges, so they establish no small-input speed claim. These clocks
 cover synchronous reducer work, not transport, rendering, paint or whole-page
 latency. Real Chromium stream-to-DOM, reader/focus preservation and terminal
-behavior remain covered by `test_visual_turn_pipeline_performance.py`.
+behavior remain covered by `test_visual_turn_pipeline_performance`.
 The same frozen bundles and producer fixtures in Chromium 148.0.7778.96 gave
 181.55 / 26.55 ms for 1,000 wide-batch reductions, with ranges 172.50–237.80 /
 24.90–52.60 ms across eight alternating pairs. Smaller browser cohorts had
@@ -130,11 +130,11 @@ and restyles the node (2026-10-28 owner report of continuous change in an idle
 conversation). Rejected: skipping the re-patch of an unchanged block, because
 its outline state (process edge, action state) follows its siblings. Specs:
 `composer-send-controls.test.ts`, `turn-projection.test.ts`,
-`tests/agent_core/test_agent_mode_selector.py` and
+the owning crate's test suite and
 `test_unchanged_rerender_rewrites_no_block_attribute` in
-`tests/frontend/test_frontend_conversation_surface_vite.py`.
+the owning crate's test suite.
 
-The browser fixture in `tests/support/turn_pipeline_browser.ts` sends valid wire
+The retired browser fixture (`turn_pipeline_browser.ts`, archived in Git history) sent valid wire
 events through the actual sync coordinator, TurnRuntime, scheduled controller,
 selector, rich Markdown renderers and Surface. The real Chromium MutationObserver
 records when the expected content reaches DOM. The shipped stylesheet and the
@@ -145,7 +145,7 @@ Network input alone is synthetic; production owner sources are not rewritten.
 The UI shell's catalog/navigation callbacks, backend, network, startup and
 physical pixels are outside this fixture. DOM timing is not paint timing.
 
-Run `pytest -q tests/visual/test_visual_turn_pipeline_performance.py` with a
+Run `the test suite -q tests/` with a
 working Playwright Chromium. `TOFU_TURN_PIPELINE_OUTPUT=/absolute/directory`
 retains raw timings and bundle/style hashes. For paired runs,
 `TOFU_TURN_PIPELINE_BUNDLE=/absolute/fixture.js` loads a compatible fixture built
@@ -292,9 +292,9 @@ twice and keep it; dropped focus returns, moved focus stays).
 
 Problem: after the frame-coalesced sidebar, Tofu script per streamed event
 still grew with the transcript in the isolated stress
-(`tests/visual/test_browser_crash_repro_stress.py`: 200 sidebar rows, a
+(the owning crate's test suite: 200 sidebar rows, a
 180-Turn by 12-round Coordinator transcript, 100 deltas/s, measured by
-`scripts/browser_crash_repro/soak.py` at 6x CPU throttle). Each event of the
+`scripts/` at 6x CPU throttle). Each event of the
 active conversation ran full-transcript work it could not change:
 `updateSendButton` (a busy scan reflecting over the Turn Proxy, Agent-mode lock
 queries), the review, Paper preview, background-evidence, compaction-archive
@@ -459,13 +459,13 @@ These memory diagnostics do not measure browser-wide or peak allocation.
 The isolated owning-module graphs add 300 gzip bytes together; the complete
 frontend entry remains within its existing budget. Specs:
 `agent-sidebar-dock-projection.test.ts`, `agent-sidebar-dock.test.ts`, the retained
-`test_background_activity_chip.py`, and real Chromium
-`test_visual_agent_sidebar_dock.py` preserve disclosures, focus, exact Stop
+`test_background_activity_chip`, and real Chromium
+`test_visual_agent_sidebar_dock` preserve disclosures, focus, exact Stop
 authority, switching and disposal in three themes, two languages and two widths.
 
 ## Sidebar conversation switch
 
-`tests/visual/test_visual_conversation_switch_paint.py` drives the shipped app
+the owning crate's test suite drives the shipped app
 and Chromium against isolated storage. It seeds 2 MB, 0.7 MB and 24-Turn
 synthetic histories, clicks each sidebar row cold, changes another conversation
 and revalidates the catalog (as busy agents, tab return and reconnect do), then
@@ -533,11 +533,11 @@ focus/selection. Work-count regressions bound transcript copying and parsing
 independently of mirrored receipt count, without host-sensitive timing gates.
 Specs: `application/swarm-receipt-pressure.test.ts`, the existing message receipt
 and swarm authority tests, and
-`tests/visual/test_visual_swarm_receipt_responsiveness.py`.
+the owning crate's test suite.
 
 ## Complete application delivery
 
-`tests/visual/test_visual_live_pipeline.py` now drives the shipped application,
+the owning crate's test suite now drives the shipped application,
 selected disposable storage, ordinary root FIFO, production text coalescer and
 v4 SSE. Only provider text is synthetic: 40 paced chunks followed by a 20-chunk
 burst, with zero or 256 stored historical Turns. It verifies exact durable and
@@ -546,8 +546,8 @@ refetch. Passive observers record post-ACK notifications, real SSE frames, DOM
 arrival, input-handler-to-animation-frame intervals and supported long tasks.
 Nine round-trip clock bounds before and after the run qualify clock alignment.
 
-Run `TOFU_LIVE_PIPELINE_OUTPUT=/absolute/directory pytest -q
-tests/visual/test_visual_live_pipeline.py` with a verified engine for the configured
+Run `TOFU_LIVE_PIPELINE_OUTPUT=/absolute/directory the test suite -q
+frontend/src` with a verified engine for the configured
 backend. `python -m benchmarks.live_pipeline receipt.json` recomputes summaries;
 its guard refuses incomplete producer/commit/SSE/DOM evidence or clock drift.
 Set `TOFU_TURN_DELTA_RECORD_MS=300` for the retained fixed-window policy control;
@@ -680,8 +680,8 @@ UTF-8 content, sequence and completion are the invariants.
 Alternatives rejected: relabeling direct Python callbacks as native execution,
 using final text alone to prove streaming, or copying Python batching settings
 before measuring native ACK/lifecycle costs. This evidence changes no native
-batching, admission or cancellation policy. Tests: `test_live_pipeline_measure.py`,
-native text/task execution contracts and `test_visual_live_pipeline.py`.
+batching, admission or cancellation policy. Tests: `test_live_pipeline_measure`,
+native text/task execution contracts and `test_visual_live_pipeline`.
 
 Two fresh native diagnostic processes each ran eight concurrent producers with
 0 and 256 stored historical Turns. All four cases observed partial text before
@@ -727,8 +727,8 @@ viewport or change application pagination. Use fresh processes and frozen assets
 report storage and producer cohorts separately, and retain failed exploratory
 runs. These diagnostics exclude physical display latency, field INP, real model
 quality, long-task recovery and production-capacity admission. Guard coverage is
-`tests/meta/test_live_pipeline_measure.py`; the actual browser producer remains
-`tests/visual/test_visual_live_pipeline.py`.
+the owning crate's test suite; the actual browser producer remains
+the owning crate's test suite.
 
 Two fresh native-storage application processes passed the default 0/256-history
 cases with eight concurrent Python producers. Each recorded 38 trusted keys;
@@ -855,9 +855,7 @@ Specs: `conversation-viewport.test.ts`, `round-directory-navigation.test.ts`,
 `task-time-presentations.test.ts`, `project-coordination-surface.test.ts`,
 `project-coordination-entry.test.ts`, `world/app.test.ts`,
 `tests/application_interactions.test.cjs`, `tests/markdown-rendering.test.cjs`,
-`tests/frontend/test_settings_load_lifecycle.py`,
-`tests/frontend/test_settings_mcp_reads.py`,
-`tests/model_routing/test_model_catalog_tab.py`, and provider/visual browser
+the owning crate's test suite, and provider/visual browser
 regression suites.
 
 ## Settings sub-page, OAuth accounting and progress validation latency
@@ -900,31 +898,31 @@ coordinator progress board):
 
 Decision: structural concurrency, exact invalidation witnesses, and
 zero-spinner projection (no TTLs, debounce timers, or arbitrary caps):
-- **Stat-witness template/feed caches** (`lib/provider/provider_template_recipes.py`,
-  `lib/provider/provider_template_feed.py`): cache parsed templates/feeds keyed
+- **Stat-witness template/feed caches** (packages/tofu-model-routing/src,
+  packages/tofu-model-routing/src): cache parsed templates/feeds keyed
   by exact filesystem `(name, st_mtime_ns, st_size, st_ino)` witnesses and
   return fresh clones (`orjson.loads` with `copy.deepcopy` fallback).
 - **Single-pass indexed OAuth directory & request authority snapshot**
-  (`lib/oauth/accounts.py`, `routes/api_v1/oauth_accounts.py`): pre-index
+  (`packages/tofu-oauth/`, `packages/tofu-front-rs/host/src/routes/`): pre-index
   accounts/accesses/credentials/connections/offerings in one O(N) pass inside
   `token_snapshot()`, derive account namespace directly from the subscription
   spec, and share one `ModelRoutingRepository().get(boundary)` read per
   request via a ContextVar when using the concrete `SubscriptionAccounts`.
 - **Per-conversation compiled usage cache & fast date key**
-  (`lib/oauth/account_usage.py`): hoist `observed_usage_totals`, memoize
+  (`packages/tofu-oauth/`): hoist `observed_usage_totals`, memoize
   UTC day index `(at // 86_400_000)`, compile per-conversation summaries keyed
   by exact conversation metadata witness, and reuse an exact-witness merged
   result (`cache_identity is` check) with a receipt-disjointness fast path and
   exact tuple-level fallback on cross-conversation receipt collisions.
-- **Parallel upstream OAuth/plan probes** (`lib/provider/plan_quota.py`,
-  `lib/provider/opencode_go_usage.py`, `lib/provider/command_code_usage.py`,
-  `lib/provider/subscription_catalog.py`, `lib/oauth/plan_accounts.py`,
-  `routes/api_v1/oauth.py`): wrap `oauth_status()` in `token_snapshot()` and
+- **Parallel upstream OAuth/plan probes** (packages/tofu-model-routing/src,
+  packages/tofu-model-routing/src, packages/tofu-model-routing/src,
+  packages/tofu-model-routing/src, `packages/tofu-oauth/`,
+  `packages/tofu-front-rs/host/src/routes/`): wrap `oauth_status()` in `token_snapshot()` and
   fan out independent provider/account upstream probes via `ThreadPoolExecutor`
   while keeping authority CAS reconciliation sequential and deterministic.
 - **Canonical-digest progress validation fixed point**
-  (`lib/conversations/coordinator_progress.py`,
-  `lib/project_dispatch/repository.py`): memoize valid progress documents by
+  (`packages/tofu-turn-lifecycle/`,
+  `packages/tofu-project/`): memoize valid progress documents by
   canonical `orjson.dumps(..., OPT_SORT_KEYS)` `blake2b` digest (guarded by
   `_is_plain_json_value` when `decoded=False`, `decoded=True` for JSON-decoded
   reads).
@@ -968,16 +966,175 @@ Chromium against live `127.0.0.1:15000` via `readonly_proxy.mjs`):
 | Knowledge chunk download on hover before click | 0 (on click) | 1 (on hover) | preloaded |
 
 Specs: Vitest `frontend/src/features/{settings,skills,memory,voice,world}/`
-(44 files, 314 tests); `tests/frontend/test_settings_load_lifecycle.py`,
-`test_settings_tab_activation.py`, `test_settings_mcp_reads.py`,
-`test_settings_import_oauth_lifecycle.py`,
-`test_settings_plan_accounts_browser.py`, `test_frontend_skills_panel_design.py`,
-`test_frontend_tools_panel.py`; `tests/providers/test_provider_template_recipes.py`,
-`test_provider_template_feed.py`, `test_plan_quota.py`,
-`test_opencode_go_usage.py`, `test_command_code_usage.py`,
-`test_subscription_catalog_baseline.py`, `test_speech_routing_lifecycle.py`;
-`tests/api/test_oauth_accounts_api.py`, `test_oauth_usage_api.py`;
-`tests/oauth/test_account_usage_records.py`,
-`tests/project_mod/test_coordinator_progress.py`.
+(44 files, 314 tests); the owning crate's test suite,
+`test_settings_tab_activation`, `test_settings_mcp_reads`,
+`test_settings_import_oauth_lifecycle`,
+`test_settings_plan_accounts_browser`, `test_frontend_skills_panel_design`,
+`test_frontend_tools_panel`; the owning crate's test suite,
+`test_provider_template_feed`, `test_plan_quota`,
+`test_opencode_go_usage`, `test_command_code_usage`,
+`test_subscription_catalog_baseline`, `test_speech_routing_lifecycle`;
+the owning crate's test suite, `test_oauth_usage_api`;
+the owning crate's test suite.
+
+## Wave P1: Compiled Sync Validators, Streaming DOM/Markdown, Layout & Canvas Hot Paths (2026-12-14)
+
+**Problem:** High-frequency streaming, rich card updates, canvas pan/zoom, and
+Slide Studio editing still paid avoidable CPU and layout overhead:
+1. Every SSE `attempt.event` ran an interpreted JSON-Schema walker over a 135 KiB
+   `CONVERSATION_SYNC_SCHEMAS` table and validated `AttemptEvent` twice per frame.
+2. `reconcileRichCardHtml` (`frontend/src/conversation/ui/rich-card-reconciliation.ts`)
+   scanned all descendants via `querySelectorAll('*')` for `scrollTop`/`scrollLeft`,
+   allocated `Array`/`Map`/`JSON.stringify` keys on every unchanged steady-state
+   update, re-read `document.getSelection()` even inside enclosing
+   `preserveReaderState`, and ran top-down `isEqualNode` across outer wrappers.
+3. Streaming Markdown (`frontend/src/markdown/index.ts`,
+   `frontend/src/markdown/streaming-prefix.ts`,
+   `frontend/src/conversation/ui/renderers/stable-dom.ts`) projected settled
+   blocks twice on boundary transitions, re-parsed entire growing tight lists
+   from item 0 on every token ($O(L^2)$), and scanned `.outerHTML` across all
+   settled `<li>` items on every list update.
+4. `commitLatest()` in `frontend/src/conversation/ui/surface-engine.ts` read
+   `options.scrollViewport?.scrollTop` immediately after DOM writes on the tail-follow
+   hot path (forcing synchronous layout) and scheduled redundant residency frames
+   when turn counts had not changed while following the tail; `info-rail.js`
+   scanned `nextElementSibling` in $O(N^2)$; `text-blocks.ts` rewrote unchanged
+   `className`/`dataset`/`aria-*`/`textContent` attributes unconditionally.
+5. `frontend/src/features/office-game/engine/stage.ts` rewrote per-button
+   `left`/`top`/`width`/`height` on every camera pan/zoom/inset frame;
+   `frontend/src/features/world/diorama.ts` recomputed `roomFurniture(zone)` on
+   every draw/light pass; `frontend/src/features/world/life.ts` called
+   `ctx.measureText` on every badge frame; `conversation_list.js` scanned
+   `conversations` three times in `_renderFolderTabsInner` with `JSON.stringify`
+   and leaked `_appendLoadMoreAffordance`'s `IntersectionObserver`; Slide Studio
+   (`slide-studio.ts`, `slide-studio-rail.ts`) wiped `railEl.innerHTML` and
+   reloaded all $N$ 1280×720 iframes after editing a single slide.
+
+**Decision:** Pure algorithmic and exact-invalidation optimizations with zero
+tuning hyperparameters (no debounce/throttle windows, magic caps, or blind TTLs):
+- Compile `CONVERSATION_SYNC_SCHEMAS` in `packages/tofu-xtask/src/conversation_sync.rs`
+  to direct TypeScript validator combinators with hoisted `RegExp` constants and
+  null-prototype property/discriminator dispatch, and validate `AttemptEvent`
+  once per SSE event.
+- Track user-scrolled elements via a passive capturing `scroll` listener per
+  `Document` (plus intrinsic `pre, textarea` checks) in
+  `frontend/src/conversation/ui/rich-card-reconciliation.ts`, skip redundant
+  `getSelection()` inside enclosing `preserveReaderState`, add a zero-allocation
+  in-order `tryReconcileChildrenInOrder` fast path, and short-circuit `isEqualNode`
+  on leaves and explicitly keyed items (`depth > 0`) instead of outer wrappers.
+- Compute `findStreamingPrefixEnd` before projecting in `frontend/src/markdown/index.ts`,
+  add exact tight-unordered-list incremental prefix reuse
+  (`findStreamingTightListSplit` in `frontend/src/markdown/streaming-prefix.ts`,
+  invalidating immediately on any blank line/nested block for exact loose-list
+  parity), and track `_tofuTailOffset` / `_tofuListLiEnds` with cached `<li>`
+  serialization in `frontend/src/conversation/ui/renderers/stable-dom.ts`.
+- Capture `preWriteViewportTop` before DOM writes and skip no-op tail-follow
+  residency frames in `frontend/src/conversation/ui/surface-engine.ts`; pre-index
+  per-lane `nextHostByHost` linearly in `frontend/src/runtime/sections/info-rail.js`;
+  guard DOM attribute/class/text writes in `frontend/src/conversation/ui/renderers/text-blocks.ts`.
+- Keep `.evo-target` buttons in world coordinates and apply a single
+  GPU-composited `transform: translate3d(ox, oy, 0) scale(s)` on
+  `.evo-stage-targets` in `frontend/src/features/office-game/engine/stage.ts`;
+  memoize `roomFurniture(zone)` by exact geometry signature (`WeakMap`) in
+  `frontend/src/features/world/diorama.ts` and cache badge text widths in
+  `frontend/src/features/world/life.ts`.
+- Fuse the 3 folder-tab conversation scans into one linear pass without
+  `JSON.stringify` and disconnect `loadMoreObserver` in `_teardownConvVirtual`
+  (`frontend/src/runtime/sections/ui/conversation_list.js`).
+- Track monotonic per-page revisions (`pageRevs`) in
+  `frontend/src/conversation/ui/cinema-director/slide-studio.ts` and update
+  buttons/selection/text and only modified slide iframes in-place via
+  `syncSlideRailInPlace` in `frontend/src/conversation/ui/cinema-director/slide-studio-rail.ts`.
+
+**Alternatives rejected:** Throttling SSE/markdown/canvas updates or adding
+debounce timers (violates zero-hyperparameter rule and adds input/stream latency);
+dropping `isEqualNode` on keyed card items (profiled as a 2× regression on
+40-card live updates where 39 cards are unchanged); skipping loose-list
+invalidation during streaming list reuse (would diverge from CommonMark `<p>`
+wrapping).
+
+Deterministic Node v22.6.0 + Vite SSR + JSDOM microbenchmarks and Vite production
+bundle measurements (2026-12-14, same host, apples-to-apples):
+
+| Metric / Benchmark | Baseline | Wave P1 | Delta / Speedup |
+|---|---:|---:|---:|
+| `frontend/src/main.ts` startup JS (gzip) | 627.9 KiB | 482.1 KiB | -145.8 KiB (-23.2%) |
+| `application-*.js` startup JS (raw) | 1,851.1 kB | 1,413.0 kB | -438.1 kB (-23.7%) |
+| `static/styles.css` critical CSS (gzip) | 224.2 KiB | 211.1 KiB | -13.1 KiB (-5.8%) |
+| SSE decode + `AttemptEvent` validate (5,000 events) | 70.58 ms | 11.63 ms | 6.1× faster (-83.5%) |
+| SSE decode single-pass production path (5,000 events) | 70.58 ms | 3.67 ms | 19.2× faster (-94.8%) |
+| `reconcileRichCardHtml` (100 updates × 40 cards, total incl. 707 ms HTML parse) | 1,221.42 ms | 983–1,044 ms | -14.5% to -19.5% (-35% to -46% JS overhead) |
+| Streaming Markdown (50 blocks × 4 tokens) | 248.34 ms | 245.97 ms | linear O(N), zero double-project |
+| Streaming Markdown list (100 items × 2 tokens, exact tight & loose parity) | 1,150.48 ms | 220.56 ms | 5.2× faster (-80.8%) |
+
+Specs: `frontend/src/core/conversation-sync.test.ts`,
+`frontend/src/conversation/ui/rich-card-reconciliation.test.ts`,
+`frontend/src/conversation/ui/renderers/stable-dom.test.ts`,
+`frontend/src/conversation/ui/conversation-surface.test.ts`,
+`frontend/src/conversation/ui/cinema-director/controller.test.ts`,
+`frontend/src/features/office-game/testing/engine.test.cjs`,
+`frontend/src/features/world/diorama.test.ts`,
+`frontend/src/features/world/life.test.ts`,
+`frontend/src/ui/disclosure.test.ts`, and `cargo test -p tofu-xtask`.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
+
+## Wave P2: Sidebar Status/Formatter Memoization, `turn-blocks` Streaming Prefix Reuse, Linear Sidecar Merge & `WeakMap` Dock Signatures (2026-12-24)
+
+**Problem:** Structural audit of sidebar rendering and active-Turn view-model
+selection (`frontend/src/`) identified five remaining quadratic or repeated
+hot-path allocations during live streaming and large-sidebar updates:
+1. `frontend/src/features/coordinator-conversation-group.ts` constructed a fresh
+   `new Intl.RelativeTimeFormat(...)` for every non-running member on every
+   render pass and called `ports.status(c)` twice per member (`rankedMembers()`
+   and `updateRow()`).
+2. `frontend/src/runtime/sections/ui/conversation_list.js` recomputed
+   `_convStatusFlags(c)` repeatedly for the same conversation across coordinator
+   groups, mission filters, status hashes, and virtualized row reconciliation
+   within a single `renderConversationList()` frame.
+3. `frontend/src/conversation/presentation/view-model/turn-blocks.ts` rebuilt
+   every settled `ConversationBlockViewModel` object from scratch on every
+   streaming `content`/`thinking` delta, breaking `Object.is` identity for prior
+   settled blocks and forcing downstream diffing work proportional to total
+   Turn block count.
+4. `frontend/src/conversation/presentation/view-model/projection-sidecars.ts`
+   injected inline sidecar blocks using `blocks.findIndex(...)` + `blocks.splice(...)`
+   in a loop ($O(I \times B)$).
+5. `frontend/src/agent-sidebar-dock-projection.ts` built per-round revision
+   keys via `JSON.stringify([source, agent])`, which triple-serialized `agent`
+   and full `round.toolContent` payloads on every dock update.
+
+**Decision (zero tuning hyperparameters; exact identity invalidation):**
+- Memoize `Intl.RelativeTimeFormat` by normalized `document.documentElement.lang`
+  and pass `precomputedStatus` from `rankedMembers()` into `updateRow()` in
+  `coordinator-conversation-group.ts`.
+- Add a synchronous frame-scoped `_renderPassStatusFlags` `Map` bounded strictly
+  by `try/finally` inside `renderConversationList()` in `conversation_list.js`
+  (regenerating `frontend/src/runtime/app-runtime.js`): unlike a cross-frame
+  cache spanning multiple owners (previously rejected above), this map lives
+  only for one synchronous render pass so it cannot go stale across frames.
+- Add `streamingPrefixMemo` (`WeakMap` keyed on the immutable
+  `turn.projection.segments` array reference) in `turn-blocks.ts`, reusing all
+  prior settled `ConversationBlockViewModel` objects by exact `Object.is`
+  identity across streaming text/thinking tail deltas (guarded cleanly when
+  translations, `proposedPlan`, coalescing boundaries, or tail-block presence
+  change, preserving exact `resumable: false` output parity).
+- Replace `findIndex` + `splice` in `projection-sidecars.ts` with a single
+  $O(B + I)$ bucketed merge pass preserving exact tie-break order.
+- Replace `JSON.stringify([source, agent])` in `agent-sidebar-dock-projection.ts`
+  with `WeakMap`-cached `cachedAgentSignature(agent)` + lightweight
+  `assignmentRevisionSignature(round, agent)` without serializing `toolContent`.
+
+**Alternatives rejected:** Cross-frame TTL caches for sidebar status flags
+(risks stale status across owners and violates Principle 5); skipping
+`turn-blocks` validation on translation/plan toggles (would render stale
+translated or proposed-plan blocks).
+
+**Specs:** `frontend/src/conversation/presentation/view-model/turn-blocks.test.ts`
+(proves exact `Object.is` preservation on settled prefix blocks across live
+streaming text/thinking deltas and clean invalidation on translation/plan
+changes), `frontend/src/features/coordinator-conversation-group.test.ts` (proves
+single `ports.status` invocation per member per render),
+`frontend/src/agent-sidebar-dock-projection.test.ts` (proves stable revision
+keys without `toolContent` serialization and exact change detection), plus
+`npm run check:runtime`, `npm run typecheck`, and `make test-frontend`.

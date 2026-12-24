@@ -12,6 +12,8 @@ use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+#[cfg(windows)]
+use tray_icon::{MouseButton, TrayIconEvent};
 
 type Actions = Arc<Mutex<HashMap<String, Action>>>;
 
@@ -87,13 +89,14 @@ fn build(tray: &Tray) -> (Menu, HashMap<String, Action>) {
     (root, actions)
 }
 
-/// Rebuild the menu; runs on the main thread.
+/// Rebuild the menu and refresh the dynamic status tooltip; runs on the main thread.
 fn rebuild() {
     ICON.with(|slot| {
         if let Some((icon, tray, actions)) = slot.borrow().as_ref() {
             let (root, map) = build(tray);
             *actions.lock().unwrap_or_else(|e| e.into_inner()) = map;
             icon.set_menu(Some(Box::new(root)));
+            let _ = icon.set_tooltip(Some(tray.tooltip_text()));
         }
     });
 }
@@ -101,11 +104,11 @@ fn rebuild() {
 fn create(tray: &Arc<Tray>) -> Result<(), String> {
     let (root, map) = build(tray);
     let actions: Actions = Arc::new(Mutex::new(map));
-    let gold = [255u8, 215, 0, 255].repeat(32 * 32);
+    let (rgba, width, height) = super::icon::rgba_icon(32);
     let icon = TrayIconBuilder::new()
         .with_menu(Box::new(root))
-        .with_tooltip("Tofu")
-        .with_icon(Icon::from_rgba(gold, 32, 32).map_err(|e| e.to_string())?)
+        .with_tooltip(tray.tooltip_text())
+        .with_icon(Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())?)
         .build()
         .map_err(|error| format!("system tray unavailable: {error}"))?;
     let handler_tray = tray.clone();
@@ -120,6 +123,21 @@ fn create(tray: &Arc<Tray>) -> Result<(), String> {
             handler_tray.activate(action);
         }
     }));
+    #[cfg(windows)]
+    {
+        let click_tray = tray.clone();
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if matches!(
+                event,
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                click_tray.open_primary();
+            }
+        }));
+    }
     ICON.with(|slot| *slot.borrow_mut() = Some((icon, tray.clone(), actions)));
     Ok(())
 }
@@ -128,13 +146,16 @@ fn create(tray: &Arc<Tray>) -> Result<(), String> {
 pub fn run(tray: Arc<Tray>) -> Result<(), String> {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP,
+        DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP, WM_QUIT,
     };
     create(&tray)?;
     // SAFETY: plain Win32 calls on this thread's own message queue.
     let thread = unsafe { GetCurrentThreadId() };
     tray.set_refresh(Box::new(move || unsafe {
         PostThreadMessageW(thread, WM_APP, 0, 0);
+    }));
+    tray.set_quit(Box::new(move || unsafe {
+        PostThreadMessageW(thread, WM_QUIT, 0, 0);
     }));
     log::info("Tray running (notification area)");
     let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -148,6 +169,11 @@ pub fn run(tray: Arc<Tray>) -> Result<(), String> {
             DispatchMessageW(&message);
         }
     }
+    // Drop the Win32 notification icon cleanly before returning so Windows does
+    // not leave a stale ghost icon in the taskbar overflow tray.
+    ICON.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
     Ok(())
 }
 
@@ -162,7 +188,22 @@ pub fn run(tray: Arc<Tray>) -> Result<(), String> {
     tray.set_refresh(Box::new(|| {
         dispatch2::DispatchQueue::main().exec_async(rebuild);
     }));
+    tray.set_quit(Box::new(|| {
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            ICON.with(|slot| {
+                let _ = slot.borrow_mut().take();
+            });
+            if let Some(main) = MainThreadMarker::new() {
+                let app = NSApplication::sharedApplication(main);
+                app.stop(None);
+                app.terminate(None);
+            }
+        });
+    }));
     log::info("Tray running (status bar)");
     app.run();
+    ICON.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
     Ok(())
 }

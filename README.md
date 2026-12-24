@@ -1,518 +1,179 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-welcome.svg" width="140" height="160" alt="Tofu logo" /><br/>
-  <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-brand-title.svg" width="280" height="78" alt="Tofu" /><br/>
-  <sub>Your 24/7 Local AI Office &amp; Zero-Hallucination Research Studio — plus one production agent kernel you can embed anywhere.</sub>
+  <img src="static/icons/tofu-welcome.svg" width="140" height="160" alt="Tofu logo" /><br/>
+  <img src="static/icons/tofu-brand-title.svg" width="280" height="78" alt="Tofu" /><br/>
+  <sub><strong>Tofu v0.20.0</strong> — Local-First 24/7 Private AI Workforce, Multi-Device Resource Fabric &amp; Verified Deliverable Platform.<br/>100% Pure-Rust Single-Binary Runtime (42 Crates · Zero Python Dependencies).</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/rangehow/ToFu/blob/main/README_CN.md">中文</a> ·
-  <a href="https://github.com/rangehow/ToFu/blob/main/site/index.html">Landing Page</a> ·
-  <a href="https://github.com/rangehow/ToFu/blob/main/docs/COMMERCIALIZATION.md">Editions &amp; Licensing</a> ·
-  <a href="https://github.com/rangehow/ToFu/blob/main/docs/DEVELOPER_RUNTIME.md">Developer runtime</a> ·
-  <a href="https://github.com/rangehow/ToFu/blob/main/docs/README.md">Documentation</a> ·
-  <a href="https://github.com/rangehow/ToFu/blob/main/CONTRIBUTING.md">Development</a>
+  <a href="README_CN.md">简体中文</a> ·
+  <a href="#multi-end-clients--resource-fabric">Multi-End Clients</a> ·
+  <a href="#capability--authorization-management">Capability Authorization</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="site/index.html">Landing Page</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-# Tofu Studio
+# Tofu
 
-**Turn your computer and every AI subscription you already pay for into a live 24/7 AI Office and a hard-gated deliverable studio — 100% local-first.**
+**Run a sovereign AI workspace on your own machines — orchestrate desktop, server, browser, and mobile clients under explicit capability authorization, and ship source-traced papers, decks, and code.**
 
-Most AI tools stop at a chat box that invents citations, hallucinates numbers, and leaves you copy-pasting across vendor subscriptions. **Tofu** combines an always-on **2D AI Virtual Office** you command from WeChat, Feishu, QQ, or desktop with **deterministic, machine-gated production pipelines** for papers, bilingual PDFs, Morph slides, and explainer videos.
+> **Privacy note:** Cloud models, external search services, and messaging channels send payloads to their configured providers. Review your provider, network, and capability authorization settings before processing sensitive material.
 
-## Flagship capabilities
+## What's New in v0.20.0
 
-| Engine | What it does | Why it matters |
-|---|---|---|
-| **Live 2D AI Virtual Office (`#/world`)** | Global Router (Chief of Staff) → Project Leads → isolated Git-worktree Workers + Watchdog, visualized on a live 2D studio floor | Assign work from WeChat / Feishu / QQ / GitHub and review decisions & deliverables instead of babysitting chat logs |
-| **Zero-Hallucination Paper & Research Studio** | 11-stage checkpointed pipeline for ACL / EMNLP / ICLR / NeurIPS / ICML (`docs/DOCUMENT_PIPELINE.md`) | Machine gates enforce **zero invented numbers** (traced to source files), **PID-verified OpenAlex/Crossref citations**, official annual LaTeX templates, and **blind A/B** revision adoption |
-| **Verified Deliverable Recipes** | Column-preserving bilingual PDF translation, editable Morph PPTX, Paper Podcasts, and narrated Motion explainer videos | Drop one PDF or brief and ship publication-ready deliverables across every format |
-| **Multi-Subscription Overflow Routing** | Unifies ChatGPT Codex, Claude, Gemini/Antigravity, Kimi, and Coding Plans with companion API credits ("API 增金") | Deterministic tier routing (`primary → companion API credits → BYO`) squeezes full value out of subscriptions you already own |
-| **Logged-in Browser Bridge & Multi-Device Fabric** | Chrome/Edge extension operates inside your real logged-in tabs; Resource Fabric pairs laptops, workstations, and lab GPU servers | Reach intranet/paywalled pages and route heavy runs across machines with zero-trust `tofu://` workspaces |
-| **TofuDB & Standalone `tofu-harness-db` (Pure-Rust Agent Harness Database)** | Personal default Rust authority (`packages/tofu-db`, 392/392 ops) plus standalone 3-layer pure-Rust stack (`tofu-engine` + `tofu-harness-index` + `tofu-harness-db`, Python/TS SDKs) | O(1) COW writable branches, BLAKE3-certified O(delta) context continuations, zero-rework crash frontier recovery, and branch-isolated BM25+HNSW memory — zero C-SQLite |
-
-## Editions (Open Core + Commercial)
-
-| Edition | Best for | Highlights |
-|---|---|---|
-| **Community (MIT Open Core)** | Personal exploration & developers | Full local workspace, `tofu-agent` runtime & SDKs, `tofu-search`, standard 2D Office view, full paper audit summaries & preview exports |
-| **Studio Pro** | Researchers, PhDs, indie builders & solo founders | Watermark-free LaTeX/PDF/PPTX/HD video exports, multi-subscription overflow routing, zero-config WeChat/Feishu/Telegram cloud relay, up to 5 Resource Fabric devices (BYOK — no token markup; offline Ed25519 license) |
-| **Research Lab & Team** | University labs & R&D teams (10–50 seats) | Air-gapped / intranet deployment on lab GPU clusters, multi-user PostgreSQL authority, unlimited nodes, shared venue templates & private overlays |
-
-See [Commercialization & Licensing](docs/COMMERCIALIZATION.md) and the bilingual product landing page at [`site/index.html`](site/index.html). Offline license minting & verification live in the Rust crate [`packages/tofu-licensing/`](packages/tofu-licensing/).
+- **100% Pure-Rust Runtime (42-Crate Workspace):** Complete cutover off Python — single unified Cargo workspace (`tofu-server`, `tofu-manager`, `tofu`, `tofu-node`, `tofu-db`, `tofu-fabric`) with Ed25519-signed atomic slot updates (`tofu update` / `rollback`) and zero-restart **Hot-Data Catalog Sync** (models, pricing, templates, MCPs, skills).
+- **Multi-End Client Ecosystem & Resource Fabric:** Unified **Multi-Client Center** (`Settings → Connections → Clients`) spanning native **Windows / macOS / Linux** desktop apps (`tofu://pair` one-click pairing, system tray, shared folders), **Web / PWA** with 1-click Magic Login QR (Cloudflare Tunnel / Tailscale / FRP / LAN), **Chrome / Edge Browser Extension** (Skydive v2 WebSocket + CDP + per-origin secret isolation), **Android & iOS** clients, **Headless CLI** (`tofu run` / `tofu node`), and **TypeScript SDK** (`@rangehow/tofu-sdk`).
+- **Centralized Capability & Authorization Management:** Unified **Capability & Authorization** cockpit (`Settings → Capabilities → Capability & Authorization`) governing two-ended device permissions (`Home Ceiling ∩ Device Switch`), Autonomous Worker & Resource Charter (`desktop_nodes` / `personal_browser_domains` allowlists), browser read/write domain boundaries, OS Landlock/Seatbelt sandbox posture, and scoped API/mobile tokens.
+- **2D AI Office, Academic Paper Studio & Autonomous Figure Workshop:** Redesigned Company Map & Project Studio Rooms (`#/world`), parallel Git-worktree swarms, 11-stage CCF-A paper pipeline (numeric provenance + OpenAlex/Crossref PID verification + annual ACL/EMNLP/ICLR/NeurIPS/ICML kits), and 4-stage Autonomous Figure Workshop with dual-channel visual jury and editable vector PPTX export.
 
 ---
 
-## Choose your integration boundary (Workspace or Developer Runtime)
+## Multi-End Clients & Resource Fabric
 
-Tofu is also a complete, embeddable agent runtime with model routing, streaming,
-web search and fetch, MCP, code/project tools, document and media tooling,
-retries, compaction, cancellation, and typed events. You do not need to clone
-this repository to use that runtime in another product.
+Every conversation has one **Home** server (durable state, credentials, approvals, agent loop). All other computers, lab GPU servers, and browsers join as equal outbound-only **Nodes** — zero inbound ports, working behind NAT, corporate proxies, and SSO gateways.
 
-Choose the boundary that matches your product:
+| Client | Platform & Form | Capabilities & Onboarding |
+|---|---|---|
+| **Desktop App** (`Tofu` / `Tofu.exe`) | Windows (`.exe` installer & portable `.zip`), macOS (`.dmg` Apple Silicon / Intel), Linux (`.tar.gz` / `.deb`) | Bundled local server (`tofu-server` + `tofu-db`), standalone native window, system tray, `tofu://pair` one-click Resource Fabric join, shared folder manager, Skydive v2 desktop control |
+| **Web & PWA** | Any modern desktop / mobile browser | Full workspace + **Multi-Client Center** (`Settings → Connections → Clients`) with LAN/Public QR, 1-click passwordless Magic Login Links (Cloudflare Quick/Named Tunnel, Tailscale, FRP), and Add-to-Home-Screen PWA |
+| **Browser Extension** (`Tofu Browser Bridge` v5.10) | Chrome / Edge (MV3, minimal 12 permissions) | Works inside your real logged-in tabs (intranets, paywalls, cookie-gated downloads), DevTools Bridge, console/network capture, multi-server switcher with per-origin isolated bridge secrets |
+| **Android Client** (`android/`, v0.20.0) | Native Kotlin + Jetpack Compose + WebView | Multi-Home profile switcher, `tofu://connect` QR scan, encrypted credential vault, remote `tofu-manager` start/stop, optional on-device **Local Kernel** (proot + TofuDB) |
+| **iOS Client** (`ios/`, v0.20.0) | Native SwiftUI + WKWebView (`TofuClientCore`) | Multi-Home profiles, Keychain secret store, `tofu://connect` onboarding, interactive SSO & reauth coordinator (build from source via `ios/project.yml`) |
+| **Headless Node & CLI** (`tofu` / `tofu node`) | Linux (`musl` / `gnu`, `x86_64` / `aarch64`), macOS, Windows | `tofu run` autonomous CLI with OS Landlock/Seatbelt sandbox, `tofu node --join '<link>'` for GPU servers/containers, `tofu conv` supervision primitives |
+| **TypeScript SDK** (`@rangehow/tofu-sdk`) | Node.js 18+ / ESM | Typed v4 API client for agents, streaming replay cursors, conversation supervision, knowledge, research, office, MCP, `/v1/responses`, and webhooks |
 
-| Use Tofu as… | Install | Your application supplies | State |
-|---|---|---|---|
-| An embedded Python runtime | `pip install tofu-agent` | Provider once, then messages | Process memory |
-| A language-neutral sidecar | `tofu-agent serve` or the OCI image | Tofu URL/token only | Runs in memory; encrypted Provider file |
-| A remote Python/TypeScript service | `tofu-sdk` / `@rangehow/tofu-sdk` | Tofu URL/token only | Chosen by the server |
-| The full AI workspace | Installer or source checkout | Provider in Settings or env | TofuDB (default) / SQLite / PostgreSQL + UI |
+See [Desktop Clients](docs/DESKTOP_CLIENTS.md), [Multi-Device Topology](docs/MULTI_DEVICE_NETWORK_DESIGN.md), [Resource Fabric](docs/modules/resource_fabric.md), [Android](android/README.md), and [iOS](ios/README.md).
 
-The first three options do not start the full Tofu application frontend and
-require no database. They execute the same `lib.tasks_pkg` orchestrator as the
-full application—not a smaller second agent loop. The sidecar adds only a tiny
-static `/setup` control plane for no-code default-model configuration.
+---
 
-**Other computers:** install the Tofu desktop app from [Releases](https://github.com/rangehow/ToFu/releases/latest) on each computer, then join your server with its pairing link; the `tofu-agent` package below is the AI runtime SDK. You can also use the full workspace in a browser connected to your Tofu server.
+## Capability & Authorization Management
 
-## Install with a coding agent
+Tofu treats **observation as never being authorization** — every execution boundary is fail-closed, auditable, and manageable from **Settings → Capabilities → Capability & Authorization** (and locally on each node):
 
-Paste this line into Codex, Claude Code, OpenCode, or any other coding agent
-that can run shell commands:
+| Authorization Layer | Enforcement Model | Where Managed |
+|---|---|---|
+| **Device & Node Tiers** | Two-ended intersection: `Effective = Home Ceiling ∩ Device Switch` across `read`, `write`, `exec`, `gui`, `egress`, `codex_login` | Fleet Capability Matrix in Settings, per-device Drawer, Desktop Tray, `tofu://pair` consent dialog, `tofu node config set-permissions` |
+| **Shared Folders (`share_roots`)** | Device-enforced canonical path confinement on every tier (no `~`, `..`, or symlink escape) | Desktop Tray → Shared Folders, `tofu://pair` dialog, `tofu node config {list-roots, add-root, remove-root}` |
+| **Autonomous Worker & Resource Charter** | Explicit supply strategy (`free_first` / `balanced` / `quality_first` / `local_private`), worker grants (`compute`, `storage`, `network`, `isolated_browser`), and allowlists for `desktop_nodes` & `personal_browser_domains` | Capability & Authorization → Worker Charter & `#/resources` Supply Atlas (CAS-protected) |
+| **Cross-Node Network & Services** | Four-way bidirectional authorization (`P_home ∩ P_node ∩ P_resource ∩ P_task`), single-hop (`max_hops = 1`), zero transitive forwarding | Resource Fabric approvals (`tofu://service/<id>`, `tofu node forward`), Capability & Authorization → Web & Network Boundaries |
+| **Browser & Web Access** | Per-domain read denials, durable per-profile write grants, operator URL/glob blocklists (`search.skip_domains`), minimal 12-permission MV3 extension | Capability & Authorization → Browser Boundaries & `Settings → Capabilities → Search` |
+| **OS Sandbox & Attended Control** | Linux Landlock / macOS Seatbelt workspace confinement (`os_sandbox.rs`, excluding `$HOME/.ssh`, `.aws`, `.gnupg`, etc.) + per-conversation attended Computer Control consent with hardware `Esc-Esc` human takeover abort | Live OS Sandbox Posture in Capability & Authorization, per-chat composer consent, CLI `--sandbox auto\|workspace\|none` |
+| **Access Tokens & Commercial Licensing** | Owner-scoped PATs & expiring mobile login tokens (`DELETE /api/v4/keys/:id`); pure-Rust offline Ed25519 licensing (`SelfHosted` MIT builds run unrestricted by default) | Capability & Authorization → Access Tokens, `Settings → System → Edition`, `/admin` (private mode) |
 
-```text
-Install Tofu on this machine: fetch https://raw.githubusercontent.com/rangehow/ToFu/main/docs/AGENT_INSTALL.md with curl and follow it.
-```
+---
 
-The agent installs and starts the full workspace on Linux or macOS with the
-same `install.sh` as [Run the full workspace](#run-the-full-workspace), waits
-for its verification, and tells you the URL to open. No API key is involved:
-add a model provider afterwards in **Settings → Providers**. Pasting the line
-again later updates the installation. The agent follows
-[docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md).
+## Core Platform & Flagship Studios
 
-## Start Tofu Agent in 60 seconds
+| Layer | Capability | Highlights |
+|---|---|---|
+| **Private Execution** | **24/7 Virtual AI Team & IM Command (`#/world`)** | Global Router → Project Leads → isolated Git-worktree Workers in a 2D Company Map & Project Studio Rooms; dispatch from WeChat / WeCom / Feishu / QQ / GitHub Repo Watch and review only decisions & deliverables |
+| **Private Execution** | **CLI-Grade Agent Loop & Multi-Subscription Overflow** | Post-edit LSP 3.17 self-correction, Time-Machine checkpoint diff/rewind, smart quota/429 failover across OAuth (Codex/Claude/Gemini/Colab), domestic Coding Plans, and BYO API keys, plus signed Hot-Data Catalog Sync |
+| **Verified Deliverables** | **Academic Paper Studio & Autonomous Figure Workshop** ([`docs/DOCUMENT_PIPELINE.md`](docs/DOCUMENT_PIPELINE.md)) | 11-stage checkpointed pipeline enforcing **numeric provenance checks**, **OpenAlex/Crossref PID citations**, official annual ACL/EMNLP/ICLR/NeurIPS/ICML templates, and 4-stage visual-jury Figure Workshop exporting SVG + editable PPTX |
+| **Verified Deliverables** | **Multi-Format Deliverable Studio** | Turn one PDF or research brief into column-preserving bilingual translated PDFs, editable Morph PPTX decks, paper podcasts, and narrated Cinema AV explainer videos |
+| **Native Rust Storage** | **TofuDB + Hybrid BM25/HNSW Index** | Default `storage.v2` engine ([`packages/tofu-db`](packages/tofu-db/AGENTS.md)) with checksummed `CONTROL` slots, WAL barrier, COW B+Tree, native gram-posting full-text search, `#![forbid(unsafe_code)]` BM25+HNSW ([`packages/tofu-harness-index`](packages/tofu-harness-index/README.md)), and drop-in SQLite/PostgreSQL ([`packages/tofu-sql-authority`](packages/tofu-sql-authority/AGENTS.md)) |
 
-Install and start the runtime. A fresh installation does not require Provider
-environment variables:
+---
 
-```bash
-pip install tofu-agent
-tofu-agent serve
-```
+## Quick Start
 
-Open <http://127.0.0.1:15001/setup>. Choose an OpenAI, OpenRouter, DeepSeek,
-local-model, or custom template; enter the endpoint and key; discover and
-select a model; then send one minimal real test and save. The Provider is
-applied to new runs immediately and restored after a restart.
+| Platform | Install & Run |
+|---|---|
+| **Linux / macOS (one-liner)** | `curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \| bash` *(Ed25519-signed atomic slots; upgrade anytime with `tofu update`, rollback with `tofu update rollback`)* |
+| **Windows (PowerShell one-liner)** | `irm https://raw.githubusercontent.com/rangehow/ToFu/main/install.ps1 \| iex` or download `Tofu-<ver>-windows-x86_64.exe` from [GitHub Releases](https://github.com/rangehow/ToFu/releases/latest) |
+| **macOS Desktop** | Download `Tofu-<ver>-macos-arm64.dmg` (Apple Silicon) or `Tofu-<ver>-macos-x86_64.dmg` (Intel) from [GitHub Releases](https://github.com/rangehow/ToFu/releases/latest) |
+| **Linux Desktop** | Download `Tofu-<ver>-linux-x86_64.tar.gz` or `aarch64.tar.gz` from [GitHub Releases](https://github.com/rangehow/ToFu/releases/latest), extract, and run `./install.sh --autostart` |
+| **Docker** | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && docker compose up -d` |
+| **From Source** | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && bash install.sh --no-update` (see [Source Install Guide](docs/INSTALL.md)) |
 
-After that, applications send messages only:
+Open <http://localhost:15000> and configure a model under **Settings → Models → Providers** (or pass `LLM_BASE_URL`, `LLM_API_KEYS`, and `LLM_MODEL` in `.env`). Then visit **Settings → Connections → Clients** to pair your desktop, mobile phone, or browser extension, and **Settings → Capabilities → Capability & Authorization** to inspect and tune permissions.
 
-```bash
-curl http://127.0.0.1:15001/api/v1/agent/run \
-  -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Hello"}]}'
-```
+### Companion Browser Extension
 
-On a fresh installation, `tofu-agent doctor` reporting `ready: false` is the
-normal configurable state, not an installation failure. Readiness changes to
-HTTP 200 after the Provider is saved.
+Install **Tofu Browser Bridge** (`browser_extension/`) from the welcome card or **Settings → Connections → Clients** so Tofu can research logged-in pages, capture DevTools console/network evidence, and transfer cookie-gated files. For manual unpacked installation, enable Developer Mode on `chrome://extensions` (Chrome) or `edge://extensions` (Edge) and load `browser_extension/` — or use **Download extension ZIP** for remote browsers.
 
-## Embed in a Python process
+---
 
-Embedded callers configure a complete `tofu.model-routing/v2` access envelope,
-including model selection and separately supplied credential secrets. See the
-[model-routing contract](docs/DEVELOPER_RUNTIME.md#model-routing-ownership).
-Set that JSON object as `TOFU_AGENT_MODEL_ROUTING`, then:
+## Native API & TypeScript SDK
 
-```python
-from tofu_agent import AgentRuntime, ModelRoutingConfig
-
-access = ModelRoutingConfig.from_env(required=True)
-with AgentRuntime.local(model_routing=access) as agent:
-    result = agent.run(
-        [{"role": "user", "content": "Research this issue and propose a fix"}],
-        config={"tools": ["search", "fetch"], "thinking": "high"},
-    )
-
-print(result.content)
-print(result.usage)
-```
-
-Access is configured once; subsequent calls can omit model configuration.
-`run_async`, `stream`, `stream_async`, `start`, task replay, abort, custom tools,
-and request-level `model_routing` overrides are available. Local compatible
-engines use the same v2 connection and model contract. Use the sidecar and a
-remote SDK when the operator should manage model access outside application code.
-
-## Deploy the sidecar
-
-The CLI loads `.env`, validates a redacted configuration, and serves the
-database-free HTTP/SSE boundary:
-
-```bash
-tofu-agent doctor
-tofu-agent serve                         # loopback-only development default
-```
-
-Remote binds are default-deny. Set a bearer token before exposing the process:
-
-```bash
-TOFU_AGENT_HOST=0.0.0.0 \
-TOFU_AGENT_TOKEN='replace-with-a-secret' \
-tofu-agent serve
-```
-
-Or run the release image without cloning the repository:
-
-```bash
-docker run --rm --name tofu-agent \
-  -p 127.0.0.1:15001:15001 \
-  -e TOFU_AGENT_TOKEN='replace-with-a-secret' \
-  -v tofu-agent-config:/home/tofu/.config/tofu-agent \
-  ghcr.io/rangehow/tofu-agent:0.17.0
-```
-
-Open `/setup` and enter the sidecar token to configure the model. The named
-volume retains both the encrypted configuration and its key across container
-replacement. The image contains the installed wheel, agent dependencies, and
-small setup page only: no source checkout, full Tofu application bundle,
-application data, SQLAlchemy, or database driver.
-
-## Let the server own the model
-
-This is the recommended product integration. The operator configures endpoint,
-API key, and model once in `/setup`. Every downstream application then needs
-only:
-
-```text
-TOFU_BASE_URL=https://tofu-agent.internal
-TOFU_API_KEY=<sidecar bearer token>
-```
-
-Unattended deployments can still use environment variables:
-
-```text
-TOFU_AGENT_MODEL_ROUTING       # Complete v2 access envelope as JSON
-TOFU_AGENT_MODEL_ROUTING_FILE  # CLI path to a complete v2 envelope file
-```
-
-Command-line arguments take precedence over environment variables, which take
-precedence over the saved `/setup` configuration. When env or CLI owns the
-Provider, the panel is explicitly read-only so it cannot pretend to save a
-value that startup configuration would override. No model name is required in
-application code, so an operator can replace or upgrade the model without
-redeploying each consumer.
-
-The default path is `~/.config/tofu-agent/provider.json`; override it with
-`TOFU_AGENT_CONFIG_PATH`. API keys and custom-header values are Fernet-encrypted
-and never returned to the page or API. By default the encryption key is the
-adjacent `.provider.json.key`; `TOFU_AGENT_CONFIG_KEY` can inject it instead.
-Move the configuration and key together when migrating a server, or save the
-Provider again on the new host.
-
-If a caller must bring its own endpoint, pass exactly one request-level block;
-`endpoint` is an alias for `base_url`:
-
-```json
-{
-  "messages": [{"role": "user", "content": "Hello"}],
-  "provider": {
-    "endpoint": "https://models.example/v1",
-    "api_key": "sk-...",
-    "model": "model-name"
-  }
-}
-```
-
-Provider secrets use redacting value types, are never returned in results or
-capabilities, and one-shot provider slots are disposed at terminal settlement.
-
-## Use the remote SDKs
-
-Python, sync or async:
-
-```bash
-pip install tofu-sdk
-```
-
-```python
-from tofu_sdk import AsyncTofu
-
-async with AsyncTofu(
-    base_url="https://tofu-agent.internal",
-    api_key="sidecar-token",
-) as tofu:
-    result = await tofu.agents.run(
-        messages=[{"role": "user", "content": "Summarize this repository"}],
-        config={"tools": ["search", "fetch"]},
-    )
-    print(result["content"])
-```
-
-TypeScript/JavaScript (Node 18+, browsers, workers, Deno, and Bun):
-
-```bash
-npm install @rangehow/tofu-sdk
-```
+The [TypeScript SDK](clients/typescript/README.md) (`@rangehow/tofu-sdk` v0.20.0) talks directly to the v4 API (same server and storage authority as the web UI):
 
 ```ts
 import { Tofu } from '@rangehow/tofu-sdk';
 
 const tofu = new Tofu({
-  baseUrl: 'https://tofu-agent.internal',
-  apiKey: 'sidecar-token',
+  baseUrl: 'http://127.0.0.1:15000',
+  apiKey: process.env.TOFU_API_KEY,
 });
 
 const result = await tofu.agents.run({
-  messages: [{ role: 'user', content: 'Summarize this repository' }],
-  config: { tools: ['search', 'fetch'] },
+  messages: [{ role: 'user', content: 'Summarize this repository architecture' }],
+  trajectory: 'summary',
 });
 console.log(result.content);
 ```
 
-Both SDKs generate a stable idempotency key for retried runs. `agents.start`
-returns HTTP 202 immediately; `agents.stream` submits once and resumes the task
-stream from the last absolute event sequence after a transport drop.
+`agents.start` returns a task ID and location; `agents.stream` resumes cleanly from absolute event cursors without replaying tool side effects. See the [Headless API Reference](docs/contracts/HEADLESS_API.md) and check `GET /api/v4/meta` for API major compatibility.
 
-## Single-shot runs (harness integration)
+---
 
-Eval harnesses and CI jobs that cannot manage a long-lived sidecar use the
-single-shot contract: one process, one task, one JSON result.
+## Self-Hosted MIT Guarantee & Commercial Editions
 
-```bash
-tofu-agent run --model-routing-file model-routing.json \
-  --task-file /tmp/task.txt --cwd /work/repo \
-  --timeout-s 7200 --trajectory tofu-native --output result.json
-```
+> **Open-source guarantee:** Building and self-hosting from this MIT repository runs in **`SelfHosted` (unrestricted)** mode by default — all local capabilities unlocked, unlimited devices, zero paywalls. Commercial builds pin verification keys at compile time via `TOFU_DISTRIBUTION_PUBLIC_KEYS`. See [Commercialization & Licensing](docs/COMMERCIALIZATION.md).
 
-- `--task` / `--task-file`: the instruction (file wins). `--cwd` exposes a
-  project root to the agent tools; `run_command` and the file tools resolve
-  against it.
-- `--tools`: comma-separated tool tags or `'*'`; the default keeps the
-  storage-free policy, under which project-file and shell tools are already
-  enabled and durable memory/scheduler stay off.
-- `--trajectory`: embed a flattened trajectory (`sharegpt`, `openai-finetune`,
-  `anthropic`, `tofu-native`, `atif`) in the result. `atif` is ATIF v1.3
-  (Agent Trajectory Interchange Format), the shape harbor/terminal-bench
-  trajectory viewers consume.
-- Exit codes: `0` done, `2` configuration error, `3` timeout, `4` permanent
-  agent error, `5` aborted, `6` retriable upstream error (rate-limit /
-  gateway outage / network after the in-run retry budgets — a harness may
-  rerun the trial). The result JSON carries `ok`, `status`,
-  `finish_reason`, `content`, `usage`, `n_tool_rounds`, and `error`; the
-  `error` envelope carries `kind` and `retryable` for attribution.
+| Edition | Best for | Pricing (Global / China) | Highlights |
+|---|---|---|---|
+| **Self-Hosted (MIT Source)** | Developers, researchers & contributors building from source | **$0 / ¥0 forever** | Unrestricted local workspace, unlimited devices, pure-Rust runtime & TypeScript SDK |
+| **Studio Pro** | Individuals delivering presentations, proposals & research briefs | Early bird $99 / ¥199/yr · Standard $149 / ¥299/yr · 30 days $19 / ¥39 · Verified students ¥99/yr | Commercial build with setup assistance, offline Ed25519 activation, up to 5 devices, clean exports (bring your own models) |
+| **Research Lab** | Labs and university departments | $2,900 / ¥19,800/yr (25 seats) · $7,200 / ¥49,800/yr (100 seats) | 14-day pilot for 25 seats and a [printable budget brief](site/lab-brief.html) |
+| **Private Team Deployment** | R&D and consulting teams | From $8,900 / ¥58,000/yr | Scoped model gateways, SSO sign-in, and messaging integrations per deployment |
 
-Unattended semantics: write tools (file edits, `run_command`) execute
-without human approval because no client is attending; tools in the
-always-confirm partition (scheduling, durable memory, ...) fail closed
-instead of blocking.
+[Ask about plans or a pilot](mailto:rangehow@foxmail.com) · [Merchant setup](deploy/DEPLOY_GUIDE.md) · [Bilingual Landing Page](site/index.html). Prices are estimates; confirm invoicing and service scope before purchasing.
 
-The default `pip install tofu-agent` is the slim headless runtime: the LLM
-loop, tools, network, and MCP — sized for eval containers. Document/media
-parsing (PDF, Office formats, web extraction) is lazy-imported by the
-features that need it and lives in `pip install tofu-agent[full]`; the full
-workspace installer pulls that extra automatically.
-## Headless state contract
+---
 
-The lightweight runtime deliberately has one simple guarantee:
+## Develop, Verify & Project Structure
 
-- Runs, idempotency records, and replay events live in bounded process memory.
-- They can be resumed after a network disconnect while that process is alive.
-- They do not survive a process restart and never silently create a database.
-- The managed Provider saved by `/setup` is the only intentionally durable
-  sidecar configuration. Its standalone encrypted file does not persist tasks,
-  messages, or conversations.
-- Durable memory, knowledge bases, cross-conversation state, and long-lived
-  scheduling therefore stay on the full application; network, project-file,
-  MCP, custom, media, and in-process orchestration tools remain available.
-- Use the full application when durable conversations, cross-process workers,
-  billing, accounts, or long-lived scheduling are required.
-
-Inspect the exact installed contract at `GET /api/v1/capabilities`. See the
-[developer runtime guide](https://github.com/rangehow/ToFu/blob/main/docs/DEVELOPER_RUNTIME.md)
-and [headless API reference](https://github.com/rangehow/ToFu/blob/main/docs/contracts/HEADLESS_API.md)
-for request/event details.
-
-## Standalone Agent Harness Database (`tofu-harness-db`)
-
-Need durable, branchable, crash-safe agent execution state outside the full Tofu workspace (for LangGraph, Claude Agent SDK, Vercel AI SDK, or custom harnesses)? Tofu ships a standalone, dual-licensed (`MIT OR Apache-2.0`), **100% pure-Rust** three-layer Agent Harness Database stack with zero C-SQLite or sidecar vector-DB dependencies:
-
-| Layer / SDK | Package | Responsibility |
-|---|---|---|
-| Storage kernel | [`packages/tofu-engine`](packages/tofu-engine/README.md) | `#![forbid(unsafe_code)]` COW B+Tree, `TWB1` single-`fdatasync` WAL, Leader-Follower Group Commit, per-block/frame random-nonce AES-256-GCM, `ReadOnlyShadowVfs`, and 12-seed / 72-crash DST |
-| Hybrid memory index | [`packages/tofu-harness-index`](packages/tofu-harness-index/README.md) | Transactional COW-KV Unicode/CJK Okapi BM25 + pure-Rust HNSW vector ANN + RRF — forks and merges in O(1) with branches |
-| Agent Harness DB | [`packages/tofu-harness-db`](packages/tofu-harness-db/README.md) | Execution DAG, O(1) writable COW branches, structural diff & 3-way semantic merge, certified O(delta) context cursors, idempotent tool ledgers, `recover_frontier()`, time-travel checkpoints, HTTP/JSON/SSE server, CLI, and C-ABI |
-| Python SDK | [`packages/tofu-harness-py`](packages/tofu-harness-py/README.md) | GIL-releasing PyO3 (`abi3-py310`) native extension, `AsyncHarnessDB`, LangGraph `TofuHarnessSaver`, and Agent SDK `TofuAgentSession` |
-| TypeScript / Node SDK | [`packages/tofu-harness-ts`](packages/tofu-harness-ts/README.md) | Zero-dependency `@tofu/harness-db` client (Node 20+/22+), managed Rust server launcher, and scoped SSE streaming |
-
-Matched-durability (`Durability::Strict`) `--release` benchmarks on `ext4` HDD against tuned SQLite `3.46.0` (`WAL + synchronous=FULL + 64 MiB cache + FTS5`) and `sync_data` JSONL — including explicit negative controls (1-worker HDD commit `0.81×`, cold open P99, 2k small-corpus hybrid query P50, and raw unhashed 50k bulk load) — are published in [`benchmarks/harness_db_bench/RESULTS.md`](benchmarks/harness_db_bench/RESULTS.md) (50k-step certified continuation `0.020 ms` / **3,559×** vs SQLite & **7,440×** vs JSONL; 256 branches `1.17 MB` / **470×–617×** smaller & `0.121 ms` structural diff; 8-worker Strict writes **5.02×** throughput / **56.3×** lower P99; real `SIGKILL` zero-loss recovery in `2.92 ms` with 100% tool-receipt reuse). See [`docs/TOFUDB_HARNESS_DATABASE.md`](docs/TOFUDB_HARNESS_DATABASE.md) for the full architecture and evidence ledger.
-
-## Run the full workspace
-
-The full product adds conversations, browser UI, durable storage, accounts,
-papers and media libraries, scheduling, and operational controls.
-
-| Platform | Start |
-|---|---|
-| Windows | Download `Tofu-Setup-*-win64.exe` from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
-| macOS | Download `Tofu-<ver>-macos-arm64.dmg` or `Tofu-<ver>-macos-x86_64.dmg` from the [latest release](https://github.com/rangehow/ToFu/releases/latest), or use `install.sh`. |
-| Linux | `curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \| bash` |
-| Coding agent | Paste the [one-line prompt](#install-with-a-coding-agent) into Codex, Claude Code, OpenCode, or another agent (Linux/macOS). |
-| Android | Install [tofu-android.apk](https://github.com/rangehow/tofu-android/releases/latest/download/tofu-android.apk). |
-| Source / full Docker | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && docker compose up -d` |
-
-**History reset (v0.19.2).** `main` was republished as a fresh history with a
-new root commit; the old `master` branch and the old version tags were removed.
-A checkout made before v0.19.2 cannot fast-forward (`git pull --ff-only` and
-the in-app updater report diverged history). Re-clone once, keeping your
-`data/` directory (and `.env` if you use one):
+Requirements: **Rust 1.85+** (unified **42-crate** root Cargo workspace in [`Cargo.toml`](Cargo.toml) + single [`Cargo.lock`](Cargo.lock)) and **Node.js 22** (pinned in [`.node-version`](.node-version)).
 
 ```bash
-mv ToFu ToFu.old && git clone https://github.com/rangehow/ToFu.git && cd ToFu
-mv ../ToFu.old/data ./data   # keeps conversations and settings
-```
+# Build all native Rust production binaries into target/release/
+make build-native
 
-After that, updates are the usual `git pull --ff-only` (or the in-app updater);
-fetch release tags with `git fetch --tags`.
+# Fast core Rust workspace tests
+make test
 
-For an existing checkout, run `bash install.sh --no-update`. Agents can use
-`bash install.sh --non-interactive --no-update --result-json /tmp/tofu-install-result.json`
-(use a new receipt path each run); add `--no-launch` for setup only. No provider
-key is needed to start. See [installation and automatic recovery](docs/INSTALL.md)
-for safe reruns, secret-file input, mirrors, and machine-readable outcomes.
-
-Open <http://localhost:15000> and configure a provider under **Settings →
-Providers**, or use the existing `LLM_BASE_URL`, `LLM_API_KEYS`, and `LLM_MODEL`
-deployment variables. TofuDB is the personal default for new and existing
-installations; an existing SQLite authority keeps serving until the certified
-import moves it, `TOFU_PERSONAL_STORAGE_BACKEND=sqlite` remains an explicit
-override, and PostgreSQL is an explicit distributed alternative behind the same
-storage contract. After the first
-login, install the browser extension below — every browser-facing feature
-depends on it. The Kubernetes
-package remains a single-replica preview; its enforced activation and scaling
-boundary is documented in the
-[distributed rollout runbook](docs/runbooks/EPIC_D_SCALE_ROLLOUT_RUNBOOK.md#preview-safety-boundary).
-
-## Browser Extension
-
-Install the companion extension once after your first login. It is the bridge
-that lets the agent work inside your real browser instead of a blank, logged-out
-fetch, and it unlocks capabilities the server alone cannot provide:
-
-- **Browser control**: navigate, read, scroll, click, and fill pages in a real
-  tab the agent leases from your browser.
-- **Pages behind login and verification**: tasks run in your logged-in session,
-  so pages that block server-side fetchers — sign-in walls, CAPTCHA or anti-bot
-  checks, paywalled or intranet-only pages — remain reachable.
-- **Web debugging evidence**: DevTools Bridge, console reads, network capture,
-  and screenshots give the agent direct evidence from the page under test.
-- **Cookie-gated file transfer**: a URL that needs your browser cookies streams
-  through the extension into bounded server staging.
-
-The same unpacked build supports Chrome and Edge. The welcome screen shows a
-one-click **Install browser extension** card until a browser client connects;
-it opens the canonical install/upgrade dialog, which detects which supported
-browser is available and opens that browser's own extensions page when Tofu
-and the browser run on the same machine. The same dialog is also reachable
-from **Settings → Search & Web Access → Install or upgrade extension**.
-
-For a manual local install, enable Developer mode on `chrome://extensions` in
-Chrome or `edge://extensions` in Edge, then load the repository's
-`browser_extension/` directory as an unpacked extension. If the browser runs on
-a different machine from Tofu, use **Download extension ZIP** in the same
-install dialog instead; a remote browser cannot read the server's filesystem.
-
-## Develop and release
-
-Requirements are Python 3.12 and a compatible Node.js runtime. Use the version
-line in [`.node-version`](.node-version) for repository builds; supported
-versions are declared in [`package.json`](package.json). `npm ci` rejects
-incompatible project or dependency engine requirements.
-
-```bash
-uv sync --frozen --extra dev
+# Frontend checks (i18n, style tokens, UI nav, typecheck, Vite build) & unit tests
 npm ci
 npm run check:frontend
-uv run make test-unit
+npm run test:unit
+
+# Isolated live server & SIGTERM restart smoke verification
+make verify-live
+
+# Full CI gate: fmt, lock check, package-map, docs-paths, contracts (173 files), full tests
+make ci
 ```
 
-`vX.Y.Z` tags build and verify `tofu-agent`, `tofu-sdk`,
-`@rangehow/tofu-sdk`, and the multi-platform `tofu-agent` OCI target before
-publishing them. Package versions are kept equal to
-[`VERSION`](https://github.com/rangehow/ToFu/blob/main/VERSION).
-
-The [documentation map](https://github.com/rangehow/ToFu/blob/main/docs/README.md)
-identifies the current contract and owner for every subsystem. Repository
-development rules live in
-[AGENTS.md](https://github.com/rangehow/ToFu/blob/main/AGENTS.md).
-
-## Project Structure
-
-This is the maintained first-hop map for the distributable Agent runtime and
-its integration boundaries. The full subsystem catalogue lives in
-`docs/README.md`.
-
-```text
-├── tofu_agent/
-│   ├── __init__.py
-│   ├── cli.py
-│   ├── models.py
-│   ├── runtime.py
-│   ├── server.py
-│   ├── provider_setup.py
-│   ├── provider_store.py
-│   └── setup_ui/
-│       ├── index.html
-│       ├── setup.css
-│       └── setup.js
-├── clients/
-│   ├── python/
-│   │   └── tofu_sdk/
-│   └── typescript/
-│       └── src/
-├── lib/
-│   ├── llm/
-│   ├── llm_dispatch/
-│   ├── tasks_pkg/
-│   │   ├── compaction/
-│   │   ├── handlers/
-│   │   └── orchestrator/
-│   ├── byo/
-│   └── provider/
-├── packages/
-│   └── tofu-search/       # standalone search/fetch distribution
-├── plugins/
-│   └── tofu-trading/      # optional entry-point application plugin
-├── docs/
-│   ├── README.md            # first-hop documentation map
-│   ├── contracts/           # machine-readable behavior contracts (API, events, tools)
-│   ├── proposals/           # design records (problem/decision/alternatives)
-│   ├── runbooks/            # operational procedures
-│   └── DEVELOPER_RUNTIME.md
-├── tests/             # domain-grouped suites mirroring lib/ (tests/<domain>/test_*.py)
-│   ├── agent_core/
-│   ├── server/
-│   ├── tasks_pkg/
-│   └── ...            # see tests/README.md for the full domain map
-├── scripts/
-│   └── check_developer_runtime_artifacts.py
-├── frontend/
-├── routes/
-├── server.py
-├── serverctl.py
-├── Dockerfile
-├── pyproject.toml
-└── MANIFEST.in
-```
+| Area | Primary Source |
+|---|---|
+| Native lifecycle, CLI & Desktop launcher | [`packages/tofu-manager`](packages/tofu-manager/) · [`packages/tofu-cli`](packages/tofu-cli/) |
+| HTTP/SSE/WebSocket front door & Licensing | [`packages/tofu-server`](packages/tofu-server/) · [`packages/tofu-front-rs/host`](packages/tofu-front-rs/host/) |
+| Agent execution loop & domain tools | [`packages/tofu-server/src/execution_host`](packages/tofu-server/src/execution_host/) · [`packages/tofu-core-rs`](packages/tofu-core-rs/) |
+| Multi-device nodes, Browser bridge & Resource Fabric | [`packages/tofu-node`](packages/tofu-node/) · [`packages/tofu-browser`](packages/tofu-browser/) · [`packages/tofu-resource-fabric`](packages/tofu-resource-fabric/) |
+| Durable storage & hybrid search | [`packages/tofu-db`](packages/tofu-db/) · [`packages/tofu-sql-authority`](packages/tofu-sql-authority/) · [`packages/tofu-harness-index`](packages/tofu-harness-index/) |
+| Paper, Research & Media studios | [`packages/tofu-paper`](packages/tofu-paper/) · [`packages/tofu-research`](packages/tofu-research/) · [`packages/tofu-media-studio`](packages/tofu-media-studio/) |
+| Web UI, Extension, Mobile & SDK | [`frontend/src`](frontend/src/) · [`browser_extension`](browser_extension/) · [`android`](android/) · [`ios`](ios/) · [`clients/typescript`](clients/typescript/) |
+| Contracts, verification & guides | [`contracts`](contracts/) · [`packages/tofu-xtask`](packages/tofu-xtask/) · [`docs/README.md`](docs/README.md) · [`docs/PACKAGE_MAP.md`](docs/PACKAGE_MAP.md) |
 
 ## Security
 
-- Tokenless headless mode is loopback-only; a non-loopback CLI bind is refused.
-- `/setup` assets may load publicly, but the APIs that read, test, or mutate the
-  Provider use the same bearer token as Agent APIs; cross-site setup requests
-  are rejected.
-- The full application centralizes authentication and authorization at its
-  middleware boundary and passes explicit owner identity into repositories.
-- Provider endpoints are validated against the outbound egress policy.
-- Do not put API keys in command-line arguments or committed environment files;
-  treat the encrypted Provider file and its key as one secret when backing up.
+- Authentication and authorization are centralized at a default-deny middleware boundary with explicit owner/tenant identity passed through every repository and storage operation.
+- Provider endpoints and outbound HTTP traffic are validated through the shared egress authority ([`docs/NETWORK.md`](docs/NETWORK.md)); sensitive host credential paths are excluded from shell sandboxes.
+- Never place API keys in CLI arguments or committed `.env` files; back up encrypted provider vaults and their keys together.
 
-See [API contract](https://github.com/rangehow/ToFu/blob/main/docs/contracts/API_CONTRACT.md),
-[identity](https://github.com/rangehow/ToFu/blob/main/docs/IDENTITY.md), and
-[reliability](https://github.com/rangehow/ToFu/blob/main/docs/runbooks/RELIABILITY_RUNBOOK.md).
+See [API Contract](docs/contracts/API_CONTRACT.md), [Identity](docs/IDENTITY.md), and [Reliability Runbook](docs/runbooks/RELIABILITY_RUNBOOK.md).
 
 ## License
 
-MIT. See [LICENSE](https://github.com/rangehow/ToFu/blob/main/LICENSE).
+MIT — see [LICENSE](LICENSE).

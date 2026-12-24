@@ -81,7 +81,10 @@ impl Request {
     fn request_digest(&self) -> io::Result<String> {
         let mut value =
             serde_json::to_value(self).map_err(|_| invalid("project request encoding"))?;
-        value.as_object_mut().unwrap().remove("now_ms");
+        value
+            .as_object_mut()
+            .ok_or_else(|| invalid("project request encoding"))?
+            .remove("now_ms");
         Ok(digest(&encode(&value)?))
     }
 }
@@ -101,10 +104,12 @@ pub(crate) fn execute(
             || old["ownerId"].as_u64() != Some(req.user_id)
             || !tenant_matches(&old["tenantId"], &req.tenant_id)
             || old["root"] != req.root
-            || old["createdAt"].as_u64().is_none()
         {
             return Err(integrity("stored project identity differs"));
         }
+        let created_at = old["createdAt"]
+            .as_u64()
+            .ok_or_else(|| integrity("stored project identity differs"))?;
         let command = &old["command"];
         if command["id"] == req.request_id && command["digest"] != digest {
             return Err(conflict("project registration request changed"));
@@ -115,7 +120,7 @@ pub(crate) fn execute(
         {
             return encode(row);
         }
-        old["createdAt"].as_u64().unwrap()
+        created_at
     } else {
         req.now_ms
     };
@@ -139,7 +144,10 @@ pub(crate) fn execute(
     )?;
     // Record writes carry an internal key; public registration and its replay
     // share the read envelope, as does the selected SQL authority.
-    saved.as_object_mut().unwrap().remove("key");
+    saved
+        .as_object_mut()
+        .ok_or_else(|| integrity("project result is not an object"))?
+        .remove("key");
     encode(&saved)
 }
 

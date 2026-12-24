@@ -6,13 +6,40 @@
 use crate::error::{StudioError, StudioResult};
 use crate::skills::to_sorted_compact_json;
 use crate::util::{opt_str, sha256_hex};
-use fancy_regex::Regex as FancyRegex;
-use regex::Regex;
+use fancy_regex::RegexBuilder as FancyRegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 const DEFAULT_SAFE_INT_MAX: i64 = 9_007_199_254_740_991;
+/// `regex::RegexBuilder` documented defaults (10 MiB NFA size limit, matching
+/// `tofu-core-rs/src/engine/tools/search.rs`, and 2 MiB hybrid DFA cache) and
+/// `regex_automata::meta::Config::get_dfa_size_limit` default (40 KiB) for
+/// `fancy_regex::RegexBuilder::delegate_dfa_size_limit`.
+const REGEX_SIZE_LIMIT_BYTES: usize = 10 * (1 << 20);
+const REGEX_DFA_SIZE_LIMIT_BYTES: usize = 2 * (1 << 20);
+const REGEX_AUTOMATA_DFA_SIZE_LIMIT_BYTES: usize = 40 * (1 << 10);
+
+fn match_anchored_pattern(pat: &str, text: &str) -> StudioResult<bool> {
+    let anchored = format!(r"\A(?:{pat})\z");
+    let unsupported = || StudioError::value_error("Source setting schema has an unsupported field");
+    match RegexBuilder::new(&anchored)
+        .size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT_BYTES)
+        .build()
+    {
+        Ok(re) => return Ok(re.is_match(text)),
+        Err(regex::Error::CompiledTooBig(_)) => return Err(unsupported()),
+        Err(_) => {}
+    }
+    let re = FancyRegexBuilder::new(&anchored)
+        .delegate_size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .delegate_dfa_size_limit(REGEX_AUTOMATA_DFA_SIZE_LIMIT_BYTES)
+        .build()
+        .map_err(|_| unsupported())?;
+    Ok(re.is_match(text).unwrap_or(false))
+}
 
 static HEX_64_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[0-9a-f]{64}\z").expect("valid HEX_64_RE"));
@@ -74,11 +101,7 @@ fn validate_field(schema: &Value, value: &Value, safe_int_max: i64) -> StudioRes
                 return Ok(false);
             }
             if let Some(pat) = obj.get("pattern").and_then(Value::as_str) {
-                let anchored = format!(r"\A(?:{pat})\z");
-                let re = FancyRegex::new(&anchored).map_err(|_| {
-                    StudioError::value_error("Source setting schema has an unsupported field")
-                })?;
-                return Ok(re.is_match(s).unwrap_or(false));
+                return match_anchored_pattern(pat, s);
             }
             Ok(true)
         }
@@ -109,6 +132,16 @@ fn validate_source_record_inner(
     let Some(obj) = value.as_object() else {
         return Err(StudioError::value_error("Invalid stored source settings"));
     };
+    validate_source_record_object(obj, properties, source_meta, environments, safe_int_max)
+}
+
+fn validate_source_record_object(
+    obj: &Map<String, Value>,
+    properties: &Map<String, Value>,
+    source_meta: &Map<String, Value>,
+    environments: &HashSet<&str>,
+    safe_int_max: i64,
+) -> StudioResult<()> {
     const EXPECTED_KEYS: &[&str] = &[
         "contract",
         "id",
@@ -231,6 +264,42 @@ fn validate_source_record_inner(
         ));
     }
     Ok(())
+}
+
+/// Validate the contract and bind a stored record to the authenticated caller.
+pub fn validate_owned_source_record(
+    value: &Map<String, Value>,
+    owner: i64,
+    tenant: &str,
+    storage_schema: &Value,
+) -> StudioResult<()> {
+    let tenant_matches = if tenant.is_empty() {
+        value.get("tenantId") == Some(&Value::Null)
+    } else {
+        value.get("tenantId").and_then(Value::as_str) == Some(tenant)
+    };
+    if value.get("ownerId").and_then(Value::as_i64) != Some(owner) || !tenant_matches {
+        return Err(StudioError::value_error("Stored source ownership differs"));
+    }
+    let properties = &storage_schema["$defs"]["skillSourceUpdate"]["properties"];
+    let source = &storage_schema["x-skillSource"];
+    let (Some(properties), Some(source)) = (properties.as_object(), source.as_object()) else {
+        return Err(StudioError::value_error("Invalid stored source contract"));
+    };
+    let environments = properties
+        .get("environment")
+        .and_then(|environment| environment["enum"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    validate_source_record_object(
+        value,
+        properties,
+        source,
+        &environments,
+        DEFAULT_SAFE_INT_MAX,
+    )
 }
 
 // ── RPC operations ──────────────────────────────────────────────────────────
@@ -597,6 +666,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owned_source_records_keep_the_registered_credential_scope() {
+        let storage_schema: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/automation_storage_v1.schema.json"
+        ))
+        .unwrap();
+        let owner = 19;
+        let tenant = "design";
+        let scope = credential_scope("tofu.mtskills-credential-scope/v1", owner, tenant);
+        let mut record = json!({
+            "contract":"tofu.automation-skill-source/v1","id":"mtskills",
+            "ownerId":owner,"tenantId":tenant,"environment":"test","active":true,
+            "credentialRef":format!("{scope}_{}", "c".repeat(32)),"credentialSeal":"d".repeat(64),
+            "createdAt":10,"updatedAt":11,
+            "command":{"id":"select-source","actorSubjectId":"owner","digest":"e".repeat(64)},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        validate_owned_source_record(&record, owner, tenant, &storage_schema)
+            .expect("valid owned source record must pass");
+
+        let wrong_owner =
+            validate_owned_source_record(&record, owner + 1, tenant, &storage_schema).unwrap_err();
+        assert_eq!(wrong_owner.error_type, "ValueError");
+        assert_eq!(wrong_owner.message, "Stored source ownership differs");
+
+        let wrong_tenant =
+            validate_owned_source_record(&record, owner, "other", &storage_schema).unwrap_err();
+        assert_eq!(wrong_tenant.error_type, "ValueError");
+        assert_eq!(wrong_tenant.message, "Stored source ownership differs");
+
+        record["credentialRef"] = format!("{}_{}", "f".repeat(24), "c".repeat(32)).into();
+        let wrong_scope =
+            validate_owned_source_record(&record, owner, tenant, &storage_schema).unwrap_err();
+        assert_eq!(wrong_scope.error_type, "ValueError");
+        assert_eq!(
+            wrong_scope.message,
+            "Stored source credential ownership differs"
+        );
+    }
+
+    #[test]
+    fn test_classify_storage_error_and_source_digest_determinism() {
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_conflict"})).unwrap(),
+            "reclaim_conflict"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_invalid_payload"})).unwrap(),
+            "reclaim_reraise"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_forbidden"})).unwrap(),
+            "reclaim_reraise"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_unavailable"})).unwrap(),
+            "readback"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "database_timeout"})).unwrap(),
+            "readback"
+        );
+        assert_eq!(
+            op_classify_storage_error(&json!({"code": "unknown_code"})).unwrap(),
+            "reraise"
+        );
+    }
+
+    #[test]
     fn test_bool_as_int_rejected_and_pattern_lookahead() {
         let int_schema = json!({"type": "integer", "minimum": 0, "maximum": 9007199254740991i64});
         assert!(!validate_field(&int_schema, &Value::Bool(true), DEFAULT_SAFE_INT_MAX).unwrap());
@@ -617,5 +756,18 @@ mod tests {
             DEFAULT_SAFE_INT_MAX
         )
         .unwrap());
+
+        let simple_schema = json!({"type": "string", "pattern": r"[a-z]+-[0-9]+"});
+        assert!(validate_field(&simple_schema, &json!("ok-1"), DEFAULT_SAFE_INT_MAX).unwrap());
+        assert!(!validate_field(&simple_schema, &json!("ok-1\n"), DEFAULT_SAFE_INT_MAX).unwrap());
+        assert!(!validate_field(&simple_schema, &json!("x-ok-1"), DEFAULT_SAFE_INT_MAX).unwrap());
+
+        for bad in ["[unterminated", r"\p{L}{1000}", r"(?=a)\p{L}{1000}"] {
+            let bad_schema = json!({"type": "string", "pattern": bad});
+            assert!(
+                validate_field(&bad_schema, &json!("a"), DEFAULT_SAFE_INT_MAX).is_err(),
+                "expected invalid/oversized pattern to error: {bad}"
+            );
+        }
     }
 }

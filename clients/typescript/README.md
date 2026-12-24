@@ -1,7 +1,7 @@
 # @rangehow/tofu-sdk
 
-Dependency-free TypeScript/JavaScript client for the Tofu agent runtime and
-full headless API. It uses the standard Fetch API and runs on Node 18+, modern
+Dependency-free TypeScript/JavaScript client for the native Tofu v4 API.
+It uses the standard Fetch API and runs on Node 18+, modern
 browsers, Cloudflare Workers, Vercel Edge, Deno, and Bun.
 
 ## Install
@@ -19,14 +19,13 @@ the official model independently from its provider:
 import { Tofu } from '@rangehow/tofu-sdk';
 
 const tofu = new Tofu({
-  baseUrl: 'https://tofu-agent.internal',
-  apiKey: 'sidecar-token',
+  baseUrl: 'https://tofu.internal',
+  apiKey: 'workspace-token',
 });
 
 const result = await tofu.agents.run({
-  messages: [{ role: 'user', content: 'Research this issue' }],
-  model: { creator_id: 'anthropic', model_id: 'claude-opus-4-7' },
-  config: { thinking: 'high', tools: ['search', 'fetch'] },
+  messages: [{ role: 'user', content: 'Summarize this issue' }],
+  trajectory: 'summary',
 });
 console.log(result.content);
 ```
@@ -36,31 +35,30 @@ Provider preference is orthogonal to model identity:
 ```ts
 const result = await tofu.agents.run({
   messages: [{ role: 'user', content: 'Evaluate this model' }],
-  model: { creator_id: 'anthropic', model_id: 'claude-opus-4-7' },
+  model: { creator_id: 'example-creator', model_id: 'configured-model' },
   routing: { preferred_provider_id: 'provider-cluster-a' },
 });
 ```
 
-Native calls reject plain model strings, `model@provider`, and inline
-secret-bearing provider blocks. A standalone `tofu-agent` that advertises a
-configured default in `/api/v1/capabilities` may omit `model`; full ChatUI
-native endpoints require the structured identity.
+Use the exact identities of a configured model and provider. The Agent
+endpoint can use the owner's configured default when `model` is omitted.
+Read the available capabilities from `/api/v4/capabilities`.
 
 ## Resumable streaming
 
 ```ts
 for await (const event of tofu.agents.stream({
-  messages: [{ role: 'user', content: 'Inspect this project' }],
-  model: { creator_id: 'anthropic', model_id: 'claude-opus-4-7' },
-  config: { tools: ['search', 'fetch'] },
+  messages: [{ role: 'user', content: 'Summarize the supplied text' }],
 })) {
   console.log(event);
 }
 ```
 
-`agents.run` retries with one stable idempotency key. `agents.start` returns an
-HTTP 202 task handle. `agents.stream` submits once and resumes the existing SSE
-task stream from `last_seq + 1` after a transport drop.
+`agents.run` and `agents.start` send a stable idempotency key. Their default is
+one submission because only certain execution modes durably bind that key.
+`agents.start` returns an HTTP 202 task handle. `agents.stream` submits once
+and resumes the existing SSE task stream from `last_seq + 1` after a transport
+drop.
 
 ## Lightweight versus full server
 

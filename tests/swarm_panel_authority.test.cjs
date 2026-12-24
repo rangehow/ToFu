@@ -5,11 +5,18 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const ts = require('typescript');
 const root = require('node:path').resolve(__dirname, '..');
+function launchSummaryModule() {
+  const exports = {};
+  const source = fs.readFileSync(`${root}/frontend/src/conversation/presentation/swarm-launch-summary.ts`, 'utf8');
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
+    { exports, Date, Map, Set });
+  return exports;
+}
 function presentationModule() {
   const exports = {};
   const source = fs.readFileSync(`${root}/frontend/src/conversation/presentation/swarm-agent-presentation.ts`, 'utf8');
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
-    { exports, Date, Map, Set });
+    { exports, Date, Map, Set, require: (spec) => spec === './swarm-launch-summary' ? launchSummaryModule() : {} });
   return exports;
 }
 function failureModule() {
@@ -26,13 +33,40 @@ function receiptModule() {
     { exports, require: () => ({ escapeHtmlText: value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }) });
   return exports;
 }
+let cachedToolRoundDisplay = null;
+function toolRoundPresentationModule() {
+  if (cachedToolRoundDisplay) return cachedToolRoundDisplay;
+  const loaded = new Map();
+  const baseDir = `${root}/frontend/src/conversation/presentation`;
+  function loadTs(file) {
+    if (loaded.has(file)) return loaded.get(file);
+    const exports = {};
+    loaded.set(file, exports);
+    const source = fs.readFileSync(file, 'utf8');
+    vm.runInNewContext(
+      ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
+      {
+        exports, Object, String, RegExp, Set, Map, Date, Array, Number, Boolean, JSON, Math,
+        require: spec => {
+          const resolved = `${require('node:path').resolve(require('node:path').dirname(file), spec)}.ts`;
+          return loadTs(resolved);
+        },
+      },
+    );
+    return exports;
+  }
+  cachedToolRoundDisplay = loadTs(`${baseDir}/tool-round-presentation.ts`);
+  return cachedToolRoundDisplay;
+}
 function runtime() {
   const locale = JSON.parse(fs.readFileSync(`${root}/frontend/src/i18n/locales/en.json`, 'utf8'));
+  const toolRoundDisplay = toolRoundPresentationModule();
   const context = vm.createContext({ console, Date, Set, Map,
     escapeHtml: String, t: (key, params = {}) => (/^(bgActivity\.summary|swarm\.summary|swarm\.failure|swarm\.phase\.failed)/.test(key)
       ? locale[key] || key : key).replace(/\{(\w+)\}/g, (match, name) => params[name] ?? match), renderMarkdown: String,
     _toolIcon: () => '', _toolDisplayName: String,
-    _TOOL_DISPLAY: {}, toolRoundSvg: () => '<svg></svg>',
+    _TOOL_DISPLAY: {}, explicitToolRoundDisplay: toolRoundDisplay.explicitToolRoundDisplay,
+    toolRoundSvg: () => '<svg></svg>',
     _swEnsureTicker: () => {}, _swDemandReconciliation: () => {},
     SWARM_RECONCILIATION_POLICY: { intervalMs: 20000, fastMs: 1000 },
 
@@ -1331,4 +1365,69 @@ test('dock uses actual recovery and rendering to retain distinct settled workers
   } finally {
     dom.window.close();
   }
+});
+
+test('native spawned receipt restores roster and explicit swarm key for probes', () => {
+  const c = runtime();
+  const round = {
+    toolName: 'spawn_agents', _swarm: true, taskId: 'conversation-attempt:producer',
+    roundNum: 1, toolCallId: 'launch-native',
+    toolContent: JSON.stringify({
+      ok: true, swarm_key: 'swarm:1:conv-a', swarm_run_id: 'run-native',
+      spawned: [{ agent_id: 'coder-1', role: 'coder', status: 'pending', model: 'model-a' }],
+    }),
+  };
+  assert.equal(
+    c._swarmRoundTaskId({ _taskId: 'conversation-attempt:producer' }, { id: 'conv-a' }, round),
+    'swarm:1:conv-a',
+    'the persisted session key outranks conv id and the producing attempt id',
+  );
+  const agents = c._recoverSwarmAgents(round, [round]);
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0].id, 'coder-1');
+  assert.equal(agents[0].role, 'coder');
+  assert.equal(agents[0].model, 'model-a');
+
+  const summary = launchSummaryModule();
+  const receipt = summary.swarmLaunchReceipt(round);
+  assert.equal(receipt.swarm_key, 'swarm:1:conv-a');
+  assert.equal(receipt.swarm_run_id, 'run-native');
+  assert.equal(receipt.agents.length, 1);
+  assert.equal(receipt.agents[0].id, 'coder-1');
+});
+
+test('reconciler probes an unresolved zero-roster spawn round by its persisted swarm key', async () => {
+  const c = runtime();
+  const round = {
+    toolName: 'spawn_agents', _swarm: true, taskId: 'conversation-attempt:producer',
+    roundNum: 1, toolCallId: 'launch-empty',
+    toolContent: JSON.stringify({
+      ok: true, swarm_key: 'swarm:1:conv-a', swarm_run_id: 'run-1',
+    }),
+  };
+  const projection = { toolRounds: [round] };
+  c.conversations = [{ id: 'conv-a' }];
+  c.runtimeScope = { ConversationSwarmPresentation: {
+    candidates: () => [{ ...turn([round]), projection }],
+    update: (_conv, _id, update) => update(projection),
+  } };
+  const requests = [];
+  c.Api = { swarm: { status: async (taskId, opts) => {
+    requests.push([taskId, opts && opts.run]);
+    return {
+      active: false, known: true, terminated: true,
+      swarm_key: 'swarm:1:conv-a', swarm_run_id: 'run-1',
+      agents: [{ id: 'coder-1', role: 'coder', status: 'failed', error: 'insufficient_quota' }],
+    };
+  } } };
+  await c._reconcileStuckSwarmPanelsOnce();
+  assert.deepEqual(requests, [['swarm:1:conv-a', 'run-1']]);
+  const settled = projection.toolRounds[0];
+  assert.ok(settled._swarmEndTime > 0, 'probe settled the unresolved round');
+  assert.equal(settled._swarmAgents.length, 1);
+  assert.equal(settled._swarmAgents[0].status, 'failed');
+  assert.match(settled._swarmAgents[0].error, /insufficient_quota/);
+  const html = c._buildSwarmPanelHTML(settled, projection.toolRounds);
+  assert.match(html, /sw-pill-error/);
+  assert.match(html, /insufficient_quota/);
 });

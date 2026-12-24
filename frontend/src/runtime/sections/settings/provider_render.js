@@ -198,6 +198,10 @@ function _providerSourceInfo(providerId) {
     return runtimeScope._classifyProviderSource(providerId);
   }
   var pid = String(providerId || '').trim();
+  if (pid.indexOf('local_cli:') === 0 && pid.length > 10) {
+    var lsub = pid.slice(10);
+    return { role: 'subscription_primary', subscriptionId: lsub === 'opencode' ? 'opencode_go' : lsub, isLocalCli: true };
+  }
   if (pid.indexOf('sub_credit_') === 0 && pid.length > 11) {
     var sub = pid.slice(11);
     return { role: 'subscription_api_credit', subscriptionId: sub === 'kimi_code' ? 'kimi' : sub };
@@ -207,6 +211,38 @@ function _providerSourceInfo(providerId) {
     return { role: 'subscription_primary', subscriptionId: osub === 'kimi_code' ? 'kimi' : osub };
   }
   return { role: 'standalone', subscriptionId: null };
+}
+
+function _isLocalCliProvider(context, source) {
+  if (source && source.isLocalCli) return true;
+  if (context && context.provider && String(context.provider.provider_id || '').indexOf('local_cli:') === 0) return true;
+  return !!(context && Array.isArray(context.connections) && context.connections.some(function(item) {
+    return item.row && item.row.protocol === 'local_cli';
+  }));
+}
+
+async function _refreshLocalCliProvider(providerId) {
+  var pid = String(providerId || '').trim();
+  var sub = pid.indexOf('local_cli:') === 0 ? pid.slice(10) : pid;
+  try {
+    if (sub === 'opencode' && typeof Api !== 'undefined' && Api.oauth && Api.oauth.opencodeStatus) {
+      await Api.oauth.opencodeStatus({ query: { refresh: '1' } });
+    } else if (sub === 'antigravity' && typeof Api !== 'undefined' && Api.oauth && Api.oauth.antigravityStatus) {
+      await Api.oauth.antigravityStatus({ query: { refresh: '1' } });
+    }
+    if (typeof runtimeScope !== 'undefined' && typeof runtimeScope._loadModelRoutingAuthority === 'function') {
+      await runtimeScope._loadModelRoutingAuthority(true);
+    }
+    if (typeof _renderModelRoutingTabs === 'function') _renderModelRoutingTabs();
+    if (typeof runtimeScope !== 'undefined' && typeof runtimeScope._refreshSubscriptionModelCatalog === 'function') {
+      await runtimeScope._refreshSubscriptionModelCatalog();
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('tofu:ext-models', { detail: { subscription: sub } }));
+    }
+  } catch (error) {
+    showAlert('刷新本机 CLI 模型列表失败：' + String(error && error.message || error));
+  }
 }
 
 // Retained event handlers need a fresh view of the live draft after each edit.
@@ -242,13 +278,21 @@ function _modelRoutingPrimaryConnection(context) {
 
 function _renderModelRoutingProviderBodyHtml(provider, context, source, primaryConnection) {
   var access = context.access;
-  var subJumpBar = source.subscriptionId
+  var isLocalCli = _isLocalCliProvider(context, source);
+  var subJumpBar = (source.subscriptionId || isLocalCli)
     ? '<div class="stg-provider-sub-bar">' +
-        '<button type="button" class="stg-provider-sub-link" data-subscription-id="' +
-        escapeHtml(source.subscriptionId) + '" data-tofu-action="_jumpToSubscription(this.dataset.subscriptionId)">' +
-        escapeHtml(source.role === 'subscription_api_credit'
-          ? t('settings.providerManageApiCredit')
-          : t('settings.providerManageSubscription')) + ' →</button>' +
+        (source.subscriptionId
+          ? '<button type="button" class="stg-provider-sub-link" data-subscription-id="' +
+            escapeHtml(source.subscriptionId) + '" data-tofu-action="_jumpToSubscription(this.dataset.subscriptionId)">' +
+            escapeHtml(source.role === 'subscription_api_credit'
+              ? t('settings.providerManageApiCredit')
+              : t('settings.providerManageSubscription')) + ' →</button>'
+          : '') +
+        (isLocalCli
+          ? '<button type="button" class="stg-btn-secondary btn-xs" data-provider-id="' +
+            escapeHtml(provider.provider_id) + '" data-tofu-action="_refreshLocalCliProvider(this.dataset.providerId)">' +
+            escapeHtml(t('settings.providerRefreshCliModels')) + '</button>'
+          : '') +
       '</div>'
     : '';
   return subJumpBar +
@@ -257,15 +301,15 @@ function _renderModelRoutingProviderBodyHtml(provider, context, source, primaryC
         '<input type="text" value="' + escapeHtml(access.display_name || provider.name || '') + '" ' +
         'data-tofu-action-change="_setModelRoutingCollectionField(\'provider_accesses\',' +
         context.accessIndex + ',\'display_name\',this.value,\'string\')"></div>' +
-      (primaryConnection ? '<div class="stg-field"><label>API 地址 (Base URL)</label>' +
+      (!isLocalCli && primaryConnection ? '<div class="stg-field"><label>API 地址 (Base URL)</label>' +
         '<input type="text" value="' + escapeHtml(primaryConnection.row.base_url) + '" ' +
         'data-tofu-action-change="_setModelRoutingCollectionField(\'connections\',' +
         primaryConnection.index + ',\'base_url\',this.value,\'string\')"></div>' : '') +
     '</div>' +
-    _renderV2KeysSection(provider, context) +
-    (primaryConnection ? _renderV2HeadersSection(primaryConnection) : '') +
+    (isLocalCli ? '' : _renderV2KeysSection(provider, context)) +
+    (!isLocalCli && primaryConnection ? _renderV2HeadersSection(primaryConnection) : '') +
     '<div class="stg-provider-foot">' +
-    (primaryConnection ? _renderV2ThinkingFormatField(primaryConnection) : '') +
+    (!isLocalCli && primaryConnection ? _renderV2ThinkingFormatField(primaryConnection) : '') +
     '<div class="stg-provider-foot-actions">' +
       '<div class="stg-toggle-row"><span>启用</span>' +
         '<label class="stg-toggle"><input type="checkbox"' + (access.enabled ? ' checked' : '') +
@@ -415,20 +459,26 @@ function _renderModelRoutingProvidersTab(list) {
     if (_stgProviderSourceFilter !== 'all' && source.role !== _stgProviderSourceFilter) return;
     var access = context.access;
     var isExpanded = expandedIds.has(String(provider.provider_id));
-    var modelCount = new Set(context.offerings.filter(function(item) {
-      return item.row.identity_state === 'confirmed' && !!item.row.model;
-    }).map(function(item) {
+    var isLocalCli = _isLocalCliProvider(context, source);
+    var modelCount = new Set(context.offerings.map(function(item) {
       var row = item.row;
-      return row.model.creator_id + '::' + row.model.model_id;
+      if (row.identity_state === 'confirmed' && row.model) {
+        return row.model.creator_id + '::' + row.model.model_id;
+      }
+      return 'pending::' + (row.pending_model_id || row.offering_id);
     })).size;
     var providerBrand = _modelRoutingProviderBrand(context);
     var primaryConnection = _modelRoutingPrimaryConnection(context);
-    var headSubtitle = primaryConnection ? primaryConnection.row.base_url : provider.provider_id;
-    var sourceBadge = source.role === 'subscription_api_credit'
-      ? '<span class="stg-badge stg-badge-credit">' + escapeHtml(t('settings.providerBadgeApiCredit')) + '</span>'
-      : source.role === 'subscription_primary'
-        ? '<span class="stg-badge stg-badge-sub">' + escapeHtml(t('settings.providerBadgeSubscription')) + '</span>'
-        : '';
+    var headSubtitle = isLocalCli
+      ? (t('settings.providerBadgeLocalCli') + ' · ' + ((primaryConnection && primaryConnection.row.external_runtime && primaryConnection.row.external_runtime.runtime) || provider.provider_id))
+      : (primaryConnection ? primaryConnection.row.base_url : provider.provider_id);
+    var sourceBadge = isLocalCli
+      ? '<span class="stg-badge stg-badge-cli">' + escapeHtml(t('settings.providerBadgeLocalCli')) + '</span>'
+      : source.role === 'subscription_api_credit'
+        ? '<span class="stg-badge stg-badge-credit">' + escapeHtml(t('settings.providerBadgeApiCredit')) + '</span>'
+        : source.role === 'subscription_primary'
+          ? '<span class="stg-badge stg-badge-sub">' + escapeHtml(t('settings.providerBadgeSubscription')) + '</span>'
+          : '';
     var renderBodyNow = !lazyBodies || isExpanded;
     html += '<details class="stg-provider-card stg-provider-card-v2" data-provider-id="' +
       escapeHtml(provider.provider_id) + '" data-provider-role="' + escapeHtml(source.role) + '"' +
@@ -440,7 +490,7 @@ function _renderModelRoutingProvidersTab(list) {
           '<div class="stg-provider-url">' + escapeHtml(headSubtitle) + '</div></div>' +
         '<div class="stg-provider-badges">' +
           sourceBadge +
-          '<span class="stg-badge">' + context.credentials.length + ' 个凭证</span>' +
+          (isLocalCli ? '' : '<span class="stg-badge">' + context.credentials.length + ' 个凭证</span>') +
           '<span class="stg-badge stg-badge-models">' + modelCount + ' 个模型</span>' +
           (access.enabled ? '' : '<span class="stg-badge off">已停用</span>') + '</div>' +
       '</summary>' +
@@ -757,8 +807,11 @@ function _onV2KeyToggle(providerId, credentialId, enabled) {
   var item = context ? context.credentials.find(function(candidate) {
     return String(candidate.row.credential_id || '') === String(credentialId);
   }) : null;
-  var saved = typeof _stgModelRoutingSavedJson === 'string' && _stgModelRoutingSavedJson
-    ? JSON.parse(_stgModelRoutingSavedJson) : null;
+  var saved = null;
+  if (typeof _stgModelRoutingSavedJson === 'string' && _stgModelRoutingSavedJson) {
+    try { saved = JSON.parse(_stgModelRoutingSavedJson); }
+    catch (_) { saved = null; }
+  }
   var savedCredential = saved && (saved.credentials || []).find(function(row) {
     return row.credential_id === credentialId;
   });
@@ -1407,4 +1460,9 @@ async function _saveNewProviderCredential(context, apiKey, render) {
 function _renderProvidersTab() {
   var list = document.getElementById('stgProviderList');
   if (list) _renderModelRoutingProvidersTab(list);
+}
+if (typeof runtimeScope !== 'undefined') {
+  runtimeScope._setProviderSourceFilter = _setProviderSourceFilter;
+  runtimeScope._hydrateModelRoutingProviderCard = _hydrateModelRoutingProviderCard;
+  runtimeScope._refreshLocalCliProvider = _refreshLocalCliProvider;
 }

@@ -2,6 +2,7 @@
 import type { TurnReviewCommand, TurnReviewView } from '../artifact-review.generated';
 import type { EndpointPorts, EndpointOptions, JsonObject } from './contracts';
 import type { WorkingFactsView, WorkingFactOwnerDecision, WorkingFactConsumersView } from '../working-facts.generated';
+import { consumeBootstrapConversations, consumeBootstrapSection } from '../../core/bootstrap-hydration';
 export function createConversationsEndpoints(ports: EndpointPorts) {
   const { request, get, post, patch, newIdempotencyKey, _idempotentResponseWrite, _resolveAcrossWorkerRecovery, readLanguage } = ports;
   const conversations = {
@@ -29,6 +30,9 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
     messageActivity: (convId: string, msgId: string) =>
       get(`/api/v4/conversations/${encodeURIComponent(convId)}/messages/by-id/${encodeURIComponent(msgId)}/activity`,
           { convId }),
+    createEmptyChat: () => post<{ conv_id: string; dispatched: boolean }>(
+      '/api/v4/conversations', { presentationSurface: 'interactive_web', title: 'New Chat' },
+      { headers: { 'Idempotency-Key': newIdempotencyKey() } }),
     patchSettings: (convId: string, patch: JsonObject) =>
       _idempotentResponseWrite(
         `/api/v4/conversations/${encodeURIComponent(convId)}/settings`,
@@ -109,7 +113,7 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
     costBatch: (items: unknown[]) =>
       post('/api/v4/messages/cost/batch', { items }, { onError: 'null' }),
     // Server-authoritative config/settings resolution. JS ships only the
-    // inputs; the server merges (lib/conv_config.py) and returns the canonical
+    // inputs; the server merges (packages/tofu-front-rs/host/src/routes/conversations.rs) and returns the canonical
     // dict. Both throw ApiError on non-OK so the caller keeps its error text.
     /* Bounded: the composer send pipeline awaits config/settings resolution
      * before submitting a turn; the transport only enforces a declared
@@ -124,7 +128,11 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
     // Boot-scoped hint: conversations interrupted by the last server stop.
     // Consumed once by the PendingResume prompter at page load; a null result
     // (offline / 503) simply shows no prompt.
-    pendingResume: () => get('/api/v4/conversations/pending-resume', { onError: 'null' }),
+    pendingResume: async () => {
+      const seeded = await consumeBootstrapSection('pendingResume');
+      if (seeded !== undefined) return seeded;
+      return get('/api/v4/conversations/pending-resume', { onError: 'null' });
+    },
     dismissPendingResume: (conversationIds: unknown[]) => post(
       '/api/v4/conversations/pending-resume/dismiss',
       conversationIds && conversationIds.length ? { conversationIds } : {},
@@ -133,8 +141,26 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
     // Sidebar metadata list (no message bodies). Returns the raw Response so
     // the caller can inspect 304 / 503 + Retry-After and pass If-None-Match /
     // an AbortSignal. opts: { prefetch, window, headers, signal }.
-    listMeta: (opts?: EndpointOptions) => {
+    listMeta: async (opts?: EndpointOptions) => {
       opts = opts || {};
+      const hdrs = (opts.headers || {}) as Record<string, string>;
+      const hasConditionalHeader = Object.keys(hdrs).some(
+        (key) => key.toLowerCase() === 'if-none-match',
+      );
+      if (!hasConditionalHeader && !opts.prefetch && !opts.window) {
+        const seeded = await consumeBootstrapConversations(opts.signal);
+        if (seeded) {
+          const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
+          if (seeded.headers?.etag) responseHeaders.set('ETag', seeded.headers.etag);
+          if (seeded.headers?.totalCount) {
+            responseHeaders.set('X-Total-Count', seeded.headers.totalCount);
+          }
+          return new Response(JSON.stringify(seeded.data), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        }
+      }
       const q: JsonObject = { meta: 1 };
       if (opts.prefetch) q.prefetch = opts.prefetch;
       if (opts.window) q.window = opts.window;

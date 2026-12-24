@@ -1,34 +1,57 @@
 import { showWorkspace, releaseWorkspace } from '../../application-shell/page-host';
-import { featureRegistry } from '../../feature-registry';
-import { escapeHtml as escape } from '../../html-safety';
-import type { I18nKey } from '../../i18n';
-import { mountPaperWorkbench, syncPaperWorkbench, openPaperWorkbench, leavePaperWorkbench } from './workbench';
+import { ensureTemplateMounted } from '../../application-shell/template-mount';
+import { featureGlobals, translateFeatureStrict as translate } from '../feature-context';
+import { clearLitContainer, html, safeLitRender } from './lit-render';
+import { mountPaperWorkbench, syncPaperWorkbench, openPaperWorkbench, leavePaperWorkbench, renderPaperWorkbench } from './workbench';
+import {
+  clearActiveProjectPaper,
+  consumePendingProjectHandoff,
+  setActiveProjectPaper,
+  type ProjectPaperHandoff,
+} from './project-bridge';
+import {
+  fetchProjectPaperOverview,
+  type PaperManuscriptOverview,
+} from './project-overview-client';
+import {
+  classifyProjectManuscripts,
+  formatManuscriptDisplay,
+  isInspectableSourceFile,
+} from './project-paper-presenter';
+import { bindProjectManuscript, loadPaperProjects } from './library';
+import { loadSubmissionHub } from './submission-hub-client';
+import { destroyPaperPdfViewer, loadPaperPdf, syncPageNavUI } from './pdf-viewer';
 
 import { scheduleAnimationFrame } from '../../conversation/ui/animation-frame-scheduler';
 type LooseObject = Record<string, any>;
 type PaperSessionWindow = Window & Record<string, any>;
 
 function globals(): PaperSessionWindow {
-  return featureRegistry as unknown as PaperSessionWindow;
+  return featureGlobals<PaperSessionWindow>();
 }
 
 let enterGeneration = 0;
 let tabGeneration = 0;
+let handoffGeneration = 0;
+let handoffController: AbortController | null = null;
 
-const BACK_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>';
-const PAPER_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="14" y2="11"/></svg>';
-
-function translate(key: I18nKey, fallback: string): string {
-  const value = globals().t?.(key);
-  return typeof value === 'string' && value && value !== key ? value : fallback;
+function cancelActiveProjectHandoff(): void {
+  handoffGeneration += 1;
+  handoffController?.abort();
+  handoffController = null;
 }
 
 function setModeChrome(active: boolean): void {
-  if (active) showWorkspace('paper'); else releaseWorkspace('paper');
+  if (active) {
+    ensureTemplateMounted('paperModeContainer');
+    showWorkspace('paper');
+  } else {
+    releaseWorkspace('paper');
+  }
   const state = globals();
   const sidebar = document.getElementById('sidebar');
   if (active) {
-    const closePreview = featureRegistry._paperPreviewActivate;
+    const closePreview = state._paperPreviewActivate;
     if (typeof closePreview === 'function') closePreview(null);
     sidebar?.classList.add('paper-active');
     if (sidebar?.classList.contains('collapsed')) state.toggleSidebar?.();
@@ -48,10 +71,15 @@ function setModeChrome(active: boolean): void {
   const button = document.getElementById('paperModeBtn');
   if (button) {
     button.classList.toggle('active', active);
-    button.innerHTML = active
-      ? `${BACK_ICON}<span class="topbar-tool-label">${translate('topbar.backToChat', 'Back')}</span>`
-      : `${PAPER_ICON}<span class="topbar-tool-label">${translate('topbar.paper', 'Paper')}</span>`;
-    button.title = active ? 'Back to Chat' : translate('paper.title', 'Paper Reader');
+    safeLitRender(
+      active
+        ? html`<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg><span class="topbar-tool-label">${translate('topbar.backToChat', 'Back')}</span>`
+        : html`<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path><line x1="8" y1="7" x2="16" y2="7"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg><span class="topbar-tool-label">${translate('topbar.paper', 'Paper')}</span>`,
+      button,
+    );
+    button.title = active
+      ? translate('topbar.backToChat', 'Back to Chat')
+      : translate('paper.title', 'Paper Reader');
   }
 }
 
@@ -96,6 +124,71 @@ export function reusePaperLanding(viewer: HTMLElement): boolean {
   landingLocales.set(viewer, locale); return reusable;
 }
 
+export function showProjectSourceOnlyLanding(ms: PaperManuscriptOverview): void {
+  destroyPaperPdfViewer();
+  const state = globals();
+  state._paperTotalPages = 0;
+  state._paperCurrentPage = 0;
+  const viewer = document.getElementById('paperPdfViewer');
+  if (!viewer) return;
+  const display = formatManuscriptDisplay(ms);
+  safeLitRender(
+    html`<div class="paper-error" data-project-source-only="true">
+      <h3>${display.title}</h3>
+      <p>${translate('paper.fastRead.sourceOnlyBanner', 'No compiled PDF yet — inspect the manuscript via the Fast-Read Guide and source viewer.')}</p>
+    </div>`,
+    viewer,
+  );
+  syncPageNavUI();
+}
+
+export async function applyProjectPaperHandoff(handoff: ProjectPaperHandoff): Promise<void> {
+  const state = globals();
+  const target = (handoff.projectPath || handoff.projectId || '').trim();
+  if (!target) return;
+
+  cancelActiveProjectHandoff();
+  const generation = handoffGeneration;
+  const controller = new AbortController();
+  handoffController = controller;
+
+  const overview = handoff.overview?.is_paper_project
+    ? handoff.overview
+    : await fetchProjectPaperOverview(target, { signal: controller.signal });
+  if (controller.signal.aborted || generation !== handoffGeneration || !state.paperMode) return;
+  handoffController = null;
+  if (!overview || !overview.is_paper_project || !overview.manuscripts.length) return;
+
+  const classified = classifyProjectManuscripts(overview);
+  const preferredId = handoff.manuscriptId && overview.manuscripts.some(m => m.id === handoff.manuscriptId)
+    ? handoff.manuscriptId
+    : classified.defaultManuscript?.id;
+  const validSource = isInspectableSourceFile(handoff.sourceFile) ? handoff.sourceFile : undefined;
+
+  const bound = setActiveProjectPaper(overview, {
+    manuscriptId: preferredId,
+    guideView: handoff.guideView ?? 'roadmap',
+    stepId: handoff.stepId,
+    sourceFile: validSource,
+    line: validSource ? (handoff.line ?? null) : null,
+  });
+  const ms = overview.manuscripts.find(m => m.id === bound.manuscriptId)
+    ?? classified.defaultManuscript
+    ?? overview.manuscripts[0];
+  if (!ms) return;
+
+  bindProjectManuscript(ms);
+
+  if (ms.pdf_url) {
+    void loadPaperPdf(ms.pdf_url, { initialPage: handoff.page ?? null });
+  } else {
+    showProjectSourceOnlyLanding(ms);
+  }
+  switchPaperTab(handoff.tab ?? 'overview');
+  renderPaperWorkbench();
+  setPaperMobileView(ms.pdf_url && handoff.page && !handoff.stepId && !validSource ? 'pdf' : 'reader');
+}
+
 export async function enterPaperMode(
   pdfUrl = '',
   fileName = '',
@@ -105,6 +198,7 @@ export async function enterPaperMode(
   const state = globals();
   const generation = ++enterGeneration;
   const selectionRevision = state._getPaperSelectionRevision?.() || 0;
+  const handoff = consumePendingProjectHandoff();
   if (state.imageGenMode) state.exitImageGenMode?.();
   state.paperMode = true;
 
@@ -112,10 +206,17 @@ export async function enterPaperMode(
   // make the Paper button appear unresponsive.
   setModeChrome(true);
   mountPaperWorkbench();
+  syncPageNavUI();
   const library = Array.isArray(state._paperLibrary) ? state._paperLibrary : [];
   state._paperLibraryLoading = library.length === 0;
   state._renderPaperLibrary?.();
-  state._showPaperLanding?.();
+  if (!handoff) state._showPaperLanding?.();
+  void loadPaperProjects(true);
+  void loadSubmissionHub(true);
+
+  if (handoff) {
+    await applyProjectPaperHandoff(handoff);
+  }
 
   try {
     await state._loadPaperLibrary?.();
@@ -126,15 +227,18 @@ export async function enterPaperMode(
   }
   if (!state.paperMode || generation !== enterGeneration) return;
 
-  const sourceUnchanged = (state._getPaperSelectionRevision?.() || 0) === selectionRevision;
+  const sourceUnchanged = !handoff && (state._getPaperSelectionRevision?.() || 0) === selectionRevision;
   if (sourceUnchanged && pdfUrl && !state._activePaperId) {
+    clearActiveProjectPaper();
     state._createPaperEntry?.(fileName, pdfUrl, parsedText, arxivId);
   } else if (sourceUnchanged && pdfUrl) {
+    clearActiveProjectPaper();
     state._paperPdfUrl = pdfUrl;
     state._paperFileName = fileName;
     state._paperParsedText = parsedText;
     state._paperArxivId = arxivId;
   } else if (sourceUnchanged) {
+    clearActiveProjectPaper();
     const active = state._getActivePaperEntry?.() as LooseObject | null | undefined;
     if (active) restorePaperState(active);
     else clearPaperState();
@@ -188,6 +292,7 @@ export function exitPaperMode(): void {
   const state = globals();
   enterGeneration += 1;
   tabGeneration += 1;
+  cancelActiveProjectHandoff();
   leavePaperWorkbench();
   void state._saveActivePaperState?.();
   state._teardownReadingTracker?.(true);
@@ -208,7 +313,7 @@ export function exitPaperMode(): void {
     if (stream) stream.pollTimer = null;
   }
   const viewer = document.getElementById('paperPdfViewer');
-  if (viewer) viewer.innerHTML = '';
+  if (viewer) clearLitContainer(viewer);
   state.debugLog?.('Paper Mode: EXIT', 'info');
 }
 
@@ -221,9 +326,12 @@ function paintNoText(view: LooseObject | null | undefined): void {
     ? document.getElementById(String(view.containerId))
     : null;
   if (container) {
-    container.innerHTML = '<div class="paper-report-empty"><p>'
-      + escape(translate('paper.reportNoText', 'No paper text available. Load a PDF first.'))
-      + '</p></div>';
+    safeLitRender(
+      html`<div class="paper-report-empty">
+        <p>${translate('paper.reportNoText', 'No paper text available. Load a PDF first.')}</p>
+      </div>`,
+      container,
+    );
   }
 }
 
@@ -312,6 +420,9 @@ export function setPaperMobileView(view: string): void {
 export function installPaperSessionOwner(): void {
   const target = globals();
   target.enterPaperMode = enterPaperMode;
+  target._applyProjectPaperHandoff = applyProjectPaperHandoff;
+  target._cancelProjectPaperHandoff = cancelActiveProjectHandoff;
+  target._showProjectSourceOnlyLanding = showProjectSourceOnlyLanding;
   target._reusePaperLanding = reusePaperLanding;
   target.exitPaperMode = exitPaperMode;
   target.togglePaperMode = togglePaperMode;

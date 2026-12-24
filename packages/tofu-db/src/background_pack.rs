@@ -10,6 +10,7 @@
 //! failure leaves payloads staged, so the synchronous checkpoint drain
 //! remains the complete deterministic fallback.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -338,6 +339,17 @@ struct PackerState {
     stopping: bool,
     metrics: BackgroundPackerMetrics,
     terminal_error: Option<ErrorSnapshot>,
+    // The fixtures distinguish a completed round from a completed pack: the
+    // worker still has to record metrics after publishing the handoff.
+    #[cfg(test)]
+    first_round: Option<Result<FirstPackRound, ErrorSnapshot>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstPackRound {
+    Packed,
+    Idle,
 }
 
 struct Shared {
@@ -352,6 +364,20 @@ struct Shared {
     /// The owning engine's per-step materialization budget at packer start;
     /// the batch-size ceiling never packs below it.
     materialize_batch_bytes: u64,
+}
+
+#[cfg(test)]
+impl PackerState {
+    fn record_first_round(
+        &mut self,
+        wake: &Condvar,
+        result: Result<FirstPackRound, ErrorSnapshot>,
+    ) {
+        if self.first_round.is_none() {
+            self.first_round = Some(result);
+            wake.notify_all();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -522,7 +548,18 @@ impl BackgroundPacker {
                             }
                         }
                     }
+                    #[cfg(test)]
+                    if state.first_round.is_none() {
+                        let error = state.terminal_error.clone().unwrap_or_else(|| {
+                            ErrorSnapshot::capture(&io::Error::other(
+                                "background pack worker exited before reporting a round",
+                            ))
+                        });
+                        state.record_first_round(&worker_shared.wake, Err(error));
+                    }
                 }
+                #[cfg(test)]
+                worker_shared.wake.notify_all(); // A poisoned state also releases the test waiter.
             })?;
         Ok(Self {
             shared,
@@ -615,6 +652,7 @@ fn run_worker(shared: &Arc<Shared>) {
     if let Some(controller) = controller.as_ref() {
         configure_pacer(shared, controller.current_rate());
     }
+    let mut packed_since_idle = false;
     loop {
         if let Some(controller) = controller.as_mut() {
             if controller.tick() {
@@ -664,14 +702,25 @@ fn run_worker(shared: &Arc<Shared>) {
         };
         match outcome {
             PackOutcome::Packed => {
+                packed_since_idle = true;
                 if let Some(controller) = controller.as_mut() {
                     controller.note_packed();
                 }
                 if let Ok(mut state) = shared.state.lock() {
                     state.metrics.packed_segments += 1;
+                    #[cfg(test)]
+                    state.record_first_round(&shared.wake, Ok(FirstPackRound::Packed));
                 }
             }
             PackOutcome::Idle => {
+                if packed_since_idle {
+                    packed_since_idle = false;
+                    crate::reclaim_thread_allocator_on_park();
+                }
+                #[cfg(test)]
+                if let Ok(mut state) = shared.state.lock() {
+                    state.record_first_round(&shared.wake, Ok(FirstPackRound::Idle));
+                }
                 let _ = shared
                     .blocks
                     .wait_for_background_pack_change(observed, IDLE_INTERVAL);
@@ -679,6 +728,8 @@ fn run_worker(shared: &Arc<Shared>) {
             PackOutcome::Failed(error) => {
                 if let Ok(mut state) = shared.state.lock() {
                     state.metrics.failed_rounds += 1;
+                    #[cfg(test)]
+                    state.record_first_round(&shared.wake, Err(ErrorSnapshot::capture(&error)));
                 }
                 crate::engine_log::error(
                     "background_pack",
@@ -805,55 +856,68 @@ fn wait_after_pack(shared: &Arc<Shared>, payload_bytes: u64) -> io::Result<()> {
 }
 
 fn pack_once(shared: &Arc<Shared>) -> PackOutcome {
-    if catalog_nearly_full(shared) && !shared.blocks.background_drain_requested() {
+    let drain_requested = shared.blocks.background_drain_requested();
+    if catalog_nearly_full(shared) && !drain_requested {
         return PackOutcome::Idle;
     }
-    let Some((segment_id, ids)) = (match shared.blocks.begin_background_pack(
-        if shared.blocks.background_drain_requested() {
-            1
-        } else {
-            MINIMUM_WORKER_BATCH_BYTES
-        },
-        pain_bounded_batch_bytes(shared),
-    ) {
+    let target_bytes = pain_bounded_batch_bytes(shared);
+    let Some((segment_id, ids)) = (match shared
+        .blocks
+        .begin_background_pack(if drain_requested { 1 } else { target_bytes }, target_bytes)
+    {
         Ok(batch) => batch,
         Err(error) => return PackOutcome::Failed(error),
     }) else {
         return PackOutcome::Idle;
     };
-    let built =
-        catch_unwind(AssertUnwindSafe(|| {
-            let segment = shared.blocks.payload_segment_store()?.create(
-                segment_id,
-                ids.clone(),
-                |block_id| shared.blocks.get(block_id),
-            )?;
-            let reference = PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )?;
-            shared.blocks.verify_payload_segment(&reference)?;
-            // The packed filter must know these IDs before any publication can
-            // retire their staged copies; otherwise a post-retirement read would
-            // skip the segment scan and report NotFound.
-            shared.blocks.note_packed(&ids)?;
-            Ok::<PayloadSegmentReference, io::Error>(reference)
-        }));
-    match built {
-        Ok(Ok(reference)) => {
-            let payload_bytes = reference.payload_bytes;
-            match shared
+    let built = catch_unwind(AssertUnwindSafe(|| {
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut deduplicated = BTreeMap::new();
+        for block_id in ids {
+            if let Some(existing_segment) = shared
                 .blocks
-                .complete_background_pack(segment_id, reference)
+                .catalogued_payload_segment_if_indexed(block_id)?
             {
+                deduplicated.insert(block_id, existing_segment);
+            } else {
+                unique_ids.push(block_id);
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok::<(Option<PayloadSegmentReference>, BTreeMap<_, _>), io::Error>((
+                None,
+                deduplicated,
+            ));
+        }
+        let (reference, segment) = shared.blocks.payload_segment_store()?.create_verified(
+            segment_id,
+            unique_ids,
+            |block_id| shared.blocks.get_shared(block_id),
+        )?;
+        shared
+            .blocks
+            .install_verified_payload_segment(&reference, segment)?;
+        Ok((Some(reference), deduplicated))
+    }));
+    match built {
+        Ok(Ok((reference, deduplicated))) => {
+            let payload_bytes = reference.map_or(0, |reference| reference.payload_bytes);
+            let wrote_segment = reference.is_some();
+            match shared.blocks.complete_background_pack_with_dedup(
+                segment_id,
+                reference,
+                deduplicated,
+            ) {
                 Ok(crate::block::BackgroundPackCompletion::Published) => {
+                    if !wrote_segment {
+                        return PackOutcome::Idle;
+                    }
                     if let Ok(mut state) = shared.state.lock() {
                         state.metrics.packed_bytes += payload_bytes;
                     }
                     // Rate-limit the next round: an unpaced worker would
-                    // immediately start another 8 MiB segment and keep the
-                    // shared mount saturated.
+                    // immediately start another segment and keep the shared
+                    // mount saturated.
                     if let Err(error) = wait_after_pack(shared, payload_bytes) {
                         return PackOutcome::Failed(error);
                     }
@@ -865,14 +929,16 @@ fn pack_once(shared: &Arc<Shared>) -> PackOutcome {
                     // segment is redundant. Reclaim its file and count a
                     // discard — never a failure round. Backing the worker
                     // off here would leave WAL retirement further behind.
-                    let reclaimed = shared
-                        .blocks
-                        .payload_segment_store()
-                        .and_then(|store| store.remove_segment(segment_id))
-                        .unwrap_or(0);
-                    if let Ok(mut state) = shared.state.lock() {
-                        state.metrics.discarded_segments += 1;
-                        state.metrics.discarded_bytes += reclaimed;
+                    if wrote_segment {
+                        let reclaimed = shared
+                            .blocks
+                            .payload_segment_store()
+                            .and_then(|store| store.remove_segment(segment_id))
+                            .unwrap_or(0);
+                        if let Ok(mut state) = shared.state.lock() {
+                            state.metrics.discarded_segments += 1;
+                            state.metrics.discarded_bytes += reclaimed;
+                        }
                     }
                     PackOutcome::Idle
                 }
@@ -893,6 +959,19 @@ fn pack_once(shared: &Arc<Shared>) -> PackOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn first_round(packer: &BackgroundPacker) -> FirstPackRound {
+        let state = packer.shared.state.lock().unwrap();
+        let state = packer
+            .shared
+            .wake
+            .wait_while(state, |state| state.first_round.is_none())
+            .unwrap();
+        match state.first_round.as_ref().unwrap() {
+            Ok(round) => *round,
+            Err(error) => panic!("background packer's first round failed: {}", error.message),
+        }
+    }
 
     #[test]
     fn pacer_accounts_for_bursts_without_accumulating_idle_credit() {
@@ -999,13 +1078,9 @@ mod tests {
             .finalize_xof()
             .fill(&mut payload);
         let id = store.put_deferred(&payload).unwrap().0;
+        store.request_background_drain();
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
-        for _ in 0..200 {
-            if packer.metrics().packed_segments == 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(first_round(&packer), FirstPackRound::Packed);
         assert_eq!(packer.metrics().packed_segments, 1);
         packer.stop_and_join().unwrap();
         assert_eq!(packer.metrics().discarded_segments, 1);
@@ -1115,13 +1190,9 @@ mod tests {
             Arc::new(BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap());
         let payload = vec![0x58; 2 * 1024 * 1024];
         let id = store.put_deferred(&payload).unwrap().0;
+        store.request_background_drain();
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
-        for _ in 0..200 {
-            if packer.metrics().packed_segments == 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(first_round(&packer), FirstPackRound::Packed);
         assert_eq!(packer.metrics().packed_segments, 1);
         vfs.arm_fault(Some(FaultRule {
             operation_number: 1,
@@ -1173,7 +1244,12 @@ mod tests {
             let _registration = registration;
             panic!("injected worker exit");
         }));
-        assert!(result.is_err());
+        let panic_payload = result.expect_err("expected injected panic");
+        let message = panic_payload
+            .downcast_ref::<&str>()
+            .copied()
+            .expect("expected static str panic payload");
+        assert_eq!(message, "injected worker exit");
         assert!(!store.background_packer_running());
     }
 
@@ -1189,22 +1265,13 @@ mod tests {
             staged.push((store.put_deferred(&payload).unwrap().0, payload));
         }
 
+        store.request_background_drain();
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
-        let mut published = None;
-        for _ in 0..200 {
-            if let Some(publication) = store.take_completed_background_pack().unwrap() {
-                published = Some(publication);
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let metrics = packer.metrics();
-        let (reference, packed, _publication) = published.unwrap_or_else(|| {
-            panic!(
-                "worker publishes the staged batch: metrics={metrics:?} creating={:?}",
-                store.background_pack_creating()
-            )
-        });
+        assert_eq!(first_round(&packer), FirstPackRound::Packed);
+        let (reference, packed, _publication) = store
+            .take_completed_background_pack()
+            .unwrap()
+            .expect("worker publishes the staged batch");
         // The 32 MiB steady-state batch target admits all nine 1 MiB
         // blocks (larger segments keep catalog production ~4x slower than
         // the 8 MiB materialization batch would).
@@ -1234,11 +1301,162 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(BlockStore::initialize(directory.path()).unwrap());
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        assert_eq!(first_round(&packer), FirstPackRound::Idle);
         let metrics = packer.metrics();
         assert_eq!(metrics.packed_segments, 0);
         assert_eq!(metrics.failed_rounds, 0);
         packer.observer().require_healthy().unwrap();
         packer.stop_and_join().unwrap();
+    }
+
+    fn unpaced_test_shared(store: Arc<BlockStore>) -> Arc<Shared> {
+        Arc::new(Shared {
+            blocks: store,
+            wal_retirement: None,
+            state: Mutex::new(PackerState::default()),
+            wake: Condvar::new(),
+            pacer: Mutex::new(None),
+            adaptive: false,
+            adaptive_start_rate: None,
+            pacing: Mutex::new(BackgroundPackerPacing {
+                adaptive: false,
+                pace_bytes_per_second: None,
+            }),
+            materialize_batch_bytes: 8 * 1024 * 1024,
+        })
+    }
+
+    #[test]
+    fn pack_once_coalesces_below_target_until_drain_or_block_cap() {
+        use crate::vfs::{DeterministicVfs, Vfs};
+        use std::path::Path;
+
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let store =
+            Arc::new(BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap());
+        let shared = unpaced_test_shared(Arc::clone(&store));
+        let target = pain_bounded_batch_bytes(&shared);
+        assert_eq!(target, 32 * 1024 * 1024);
+
+        // Stage 2 MiB (well below the 32 MiB target): without drain, pack_once
+        // stays idle so blocks coalesce instead of sealing tiny segments.
+        let payload = vec![0x2a; 2 * 1024 * 1024];
+        let id = store.put_deferred(&payload).unwrap().0;
+        assert!(matches!(pack_once(&shared), PackOutcome::Idle));
+        assert!(store.take_completed_background_pack().unwrap().is_none());
+
+        // Requesting drain flushes the sub-target batch immediately.
+        store.request_background_drain();
+        assert!(matches!(pack_once(&shared), PackOutcome::Packed));
+        let (_reference, packed, _publication) = store
+            .take_completed_background_pack()
+            .unwrap()
+            .expect("drain request must seal sub-target batch");
+        assert!(packed.contains(&id));
+        store.finish_background_drain();
+
+        // A batch of `MAX_SEGMENT_BLOCKS` tiny blocks (512 KiB < 32 MiB) still
+        // qualifies without drain because it reached the segment block cap.
+        let tiny_vfs = Arc::new(DeterministicVfs::new(None));
+        tiny_vfs.create_dir(Path::new("/tiny")).unwrap();
+        tiny_vfs.sync_directory(Path::new("/")).unwrap();
+        let tiny_store = BlockStore::initialize_with_vfs(Path::new("/tiny"), tiny_vfs).unwrap();
+        for index in 0..crate::payload_segment::MAX_SEGMENT_BLOCKS {
+            let bytes = (index as u64).to_le_bytes();
+            let _ = tiny_store.put_deferred_fresh(&bytes).unwrap();
+        }
+        let (_segment_id, ids) = tiny_store
+            .begin_background_pack(target, target)
+            .unwrap()
+            .expect("MAX_SEGMENT_BLOCKS tiny batch must qualify below byte minimum");
+        assert_eq!(ids.len(), crate::payload_segment::MAX_SEGMENT_BLOCKS);
+    }
+
+    #[test]
+    fn pack_once_skips_catalogued_duplicates_and_protects_unique_and_stale_blocks() {
+        use crate::authority::AuthorityDatabase;
+        use crate::engine::{publish_prepared_pack_adoption, PackAdoptionPreparation};
+        use crate::vfs::{DeterministicVfs, Vfs};
+        use std::path::Path;
+
+        let adopt = |db: &mut AuthorityDatabase| match db.try_prepare_pack_adoption().unwrap() {
+            PackAdoptionPreparation::Ready(mut prepared) => {
+                publish_prepared_pack_adoption(&mut prepared).unwrap();
+                assert!(db.finish_pack_adoption(prepared, Ok(())).unwrap());
+            }
+            PackAdoptionPreparation::Empty => {}
+            PackAdoptionPreparation::Busy => panic!("unexpected busy adoption lane"),
+        };
+
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let mut db = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs).unwrap();
+        let dup_payload = vec![0x44; 4096];
+        let dup_id = db.commit_block_payload_for_test(&dup_payload).unwrap();
+        db.compact_payload_blocks_for_test(&[dup_id]).unwrap();
+        assert_eq!(db.payload_segment_count_for_test(), 1);
+
+        let blocks = db.block_store_shared();
+        let _ = blocks.advance_catalog_locations().unwrap();
+        let shared = unpaced_test_shared(Arc::clone(&blocks));
+
+        // 1. Mixed batch (1 already-catalogued duplicate + 1 unique block):
+        //    the new segment must contain ONLY the unique block, and adoption
+        //    must retire both staged entries while keeping both readable.
+        let unique_payload = vec![0x77; 4096];
+        let (re_staged_dup, _) = blocks.put_deferred_fresh(&dup_payload).unwrap();
+        assert_eq!(re_staged_dup, dup_id);
+        let (unique_id, _) = blocks.put_deferred(&unique_payload).unwrap();
+        blocks.request_background_drain();
+        assert!(matches!(pack_once(&shared), PackOutcome::Packed));
+        adopt(&mut db);
+        blocks.finish_background_drain();
+
+        assert_eq!(db.payload_segment_count_for_test(), 2);
+        let manifest = blocks.installed_payload_manifest().unwrap().unwrap();
+        let new_ref = manifest.segments[1];
+        assert_eq!(new_ref.block_count, 1);
+        let new_seg = blocks
+            .payload_segment_store()
+            .unwrap()
+            .open_segment(new_ref.segment_id)
+            .unwrap();
+        assert!(new_seg.contains(unique_id));
+        assert!(!new_seg.contains(dup_id));
+        assert!(blocks.pending_payload(dup_id).unwrap().is_none());
+        assert!(blocks.pending_payload(unique_id).unwrap().is_none());
+        assert_eq!(db.read_block_for_test(dup_id).unwrap(), dup_payload);
+        assert_eq!(db.read_block_for_test(unique_id).unwrap(), unique_payload);
+
+        // 2. Duplicate-only batch: no new segment is created, yet adoption
+        //    still retires the staged duplicate once catalog presence is confirmed.
+        let _ = blocks.put_deferred_fresh(&dup_payload).unwrap();
+        blocks.request_background_drain();
+        assert!(matches!(pack_once(&shared), PackOutcome::Idle));
+        adopt(&mut db);
+        blocks.finish_background_drain();
+        assert_eq!(db.payload_segment_count_for_test(), 2);
+        assert!(blocks.pending_payload(dup_id).unwrap().is_none());
+        assert_eq!(db.read_block_for_test(dup_id).unwrap(), dup_payload);
+
+        // 3. Stale backing segment: if the segment recorded at pack time is no
+        //    longer in `payload_manifest`, adoption must NOT retire the staged block.
+        let _ = blocks.put_deferred_fresh(&dup_payload).unwrap();
+        let (seg_id, ids) = blocks
+            .begin_background_pack(1, pain_bounded_batch_bytes(&shared))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ids, vec![dup_id]);
+        let missing_segment = uuid::Uuid::from_u128(0xdead_beef);
+        let mut stale_dedup = BTreeMap::new();
+        stale_dedup.insert(dup_id, missing_segment);
+        let _ = blocks
+            .complete_background_pack_with_dedup(seg_id, None, stale_dedup)
+            .unwrap();
+        adopt(&mut db);
+        assert!(blocks.pending_payload(dup_id).unwrap().is_some());
     }
 }

@@ -1,12 +1,12 @@
 /** Settled/live panel count, attention and complete grouped projection; no DOM or transport work. */
 import { escapeHtml } from '../../../html-safety';
-import { presentToolExecutionPanel } from '../../presentation/tool-execution-groups';
+import { isActiveToolStatus, presentToolExecutionPanel } from '../../presentation/tool-execution-groups';
 import { isBatchExecutionGateway } from '../../presentation/execution-gateway';
 import { narrationByRound } from './narration';
 import type { ToolGroupRound, ToolNarrationSegment, ToolGroupPorts, ToolGroupSession } from './contracts';
 export function renderToolPanel(allRounds: readonly ToolGroupRound[], segments: readonly ToolNarrationSegment[] | undefined, ports: ToolGroupPorts, session: ToolGroupSession): string {
   const visibleRounds = allRounds.filter(round => !isBatchExecutionGateway(round));
-  const anyActive = visibleRounds.some((r) => r.status === "searching" || r.status === "queued" || r._swarmActive);
+  const anyActive = visibleRounds.some((r) => isActiveToolStatus(r.status) || r._swarmActive);
   /* The header counts REAL tool rounds only — never the display-only
    *   inject chips (swarm-inbox / peer / steer / stall-nudge) that ride the
    *   panel for chronological context. They are not calls the model made, and

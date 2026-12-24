@@ -8,18 +8,17 @@ use serde_json::{json, Map, Value};
 
 use crate::io_plane::coerce_list;
 
-pub const SCHEMA_ID: &str = "tofu.orchestration/v1";
+pub use tofu_contracts::orchestration_subflow::{MAX_SUBFLOW_DEPTH, SCHEMA_ID};
 pub const NODE_TYPE_ORDER: &[&str] = &["role", "subflow", "control"];
 pub const MAX_NAME_LEN: usize = 120;
 pub const MAX_NODES: usize = 200;
-pub const MAX_SUBFLOW_DEPTH: usize = 5;
 
 pub const MAX_OBJECTIVE_LEN: usize = 4000;
 pub const MAX_LIST_ITEMS: usize = 20;
 pub const MAX_LIST_ITEM_LEN: usize = 500;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 512;
 
-pub const DEFAULT_MAX_ITERATIONS: i64 = 10;
+pub use tofu_contracts::orchestration_passive_loop::DEFAULT_MAX_ITERATIONS;
 pub const DEFAULT_EXECUTOR_MAX_ITERATIONS: i64 = 12;
 pub const MAX_EXECUTOR_MAX_ITERATIONS: i64 = 64;
 pub const DEFAULT_GOAL_MAX_ITERATIONS: i64 = 40;
@@ -105,28 +104,7 @@ verified, not the largest subset that fits the moment.";
 // ── Python-compatible repr and RFC 6901 JSON Pointer helpers ────────────
 
 pub fn py_str_repr(s: &str) -> String {
-    let use_double = s.contains('\'') && !s.contains('"');
-    let quote = if use_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    tofu_contracts::py_compat::py_str_repr(s)
 }
 
 pub fn py_repr(value: &Value) -> String {
@@ -290,15 +268,7 @@ pub fn resolve_isolation(node: &Value) -> String {
 }
 
 pub fn resolve_scope(node: &Value) -> String {
-    if let Some(scope) = node_params(node)
-        .and_then(|p| p.get("scope"))
-        .and_then(Value::as_str)
-    {
-        if VALID_SCOPES.contains(&scope) {
-            return scope.to_string();
-        }
-    }
-    "inline".to_string()
+    tofu_contracts::orchestration_subflow::subflow_scope(node).to_owned()
 }
 
 // ── FieldSpec builders & schemas ────────────────────────────────────────
@@ -778,37 +748,103 @@ pub fn control_kinds_map() -> Map<String, Value> {
     map
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlKind {
+    Start,
+    Stop,
+    Loop,
+    Parallel,
+    Fanout,
+    Barrier,
+    Branch,
+    Artifact,
+    Human,
+}
+
+impl ControlKind {
+    const ALL: [Self; 9] = [
+        Self::Start,
+        Self::Stop,
+        Self::Loop,
+        Self::Parallel,
+        Self::Fanout,
+        Self::Barrier,
+        Self::Branch,
+        Self::Artifact,
+        Self::Human,
+    ];
+
+    fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "start" => Some(Self::Start),
+            "stop" => Some(Self::Stop),
+            "loop" => Some(Self::Loop),
+            "parallel" => Some(Self::Parallel),
+            "fanout" => Some(Self::Fanout),
+            "barrier" => Some(Self::Barrier),
+            "branch" => Some(Self::Branch),
+            "artifact" => Some(Self::Artifact),
+            "human" => Some(Self::Human),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Loop => "loop",
+            Self::Parallel => "parallel",
+            Self::Fanout => "fanout",
+            Self::Barrier => "barrier",
+            Self::Branch => "branch",
+            Self::Artifact => "artifact",
+            Self::Human => "human",
+        }
+    }
+
+    fn default_params_map(self) -> Map<String, Value> {
+        let mut m = Map::new();
+        match self {
+            Self::Start => {
+                m.insert("seed".into(), json!(""));
+            }
+            Self::Stop | Self::Parallel | Self::Barrier => {}
+            Self::Loop => {
+                m.insert("max_iterations".into(), json!(DEFAULT_MAX_ITERATIONS));
+                m.insert("stop_condition".into(), json!("verdict:STOP"));
+                m.insert("verifier".into(), json!("critic"));
+            }
+            Self::Fanout => {
+                m.insert("objective".into(), json!(""));
+                m.insert("specs_json".into(), json!(""));
+            }
+            Self::Branch => {
+                m.insert("classifier".into(), json!("router"));
+            }
+            Self::Artifact => {
+                m.insert("path".into(), json!(""));
+                m.insert("description".into(), json!(""));
+                m.insert("format".into(), json!("file"));
+            }
+            Self::Human => {
+                m.insert("mode".into(), json!("approve"));
+                m.insert("prompt".into(), json!(""));
+                m.insert("timeout_sec".into(), json!(DEFAULT_HUMAN_APPROVAL_TIMEOUT));
+            }
+        }
+        m
+    }
+}
+
 pub fn control_node_defaults_map() -> Map<String, Value> {
     let mut map = Map::new();
-    map.insert("start".into(), json!({ "seed": "" }));
-    map.insert("stop".into(), json!({}));
-    map.insert(
-        "loop".into(),
-        json!({
-            "max_iterations": DEFAULT_MAX_ITERATIONS,
-            "stop_condition": "verdict:STOP",
-            "verifier": "critic",
-        }),
-    );
-    map.insert("parallel".into(), json!({}));
-    map.insert(
-        "fanout".into(),
-        json!({ "objective": "", "specs_json": "" }),
-    );
-    map.insert("barrier".into(), json!({}));
-    map.insert("branch".into(), json!({ "classifier": "router" }));
-    map.insert(
-        "artifact".into(),
-        json!({ "path": "", "description": "", "format": "file" }),
-    );
-    map.insert(
-        "human".into(),
-        json!({
-            "mode": "approve",
-            "prompt": "",
-            "timeout_sec": DEFAULT_HUMAN_APPROVAL_TIMEOUT,
-        }),
-    );
+    for kind in ControlKind::ALL {
+        map.insert(
+            kind.as_str().into(),
+            Value::Object(kind.default_params_map()),
+        );
+    }
     map
 }
 
@@ -1025,13 +1061,12 @@ fn control_param_owner(key: &str) -> Option<String> {
 pub fn resolve_node_runtime_param(node: &Value, key: &str) -> Value {
     let empty_obj = json!({});
     let node_ref = if node.is_object() { node } else { &empty_obj };
-    let obj = node_ref.as_object().unwrap();
-    let node_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
-    let has_role = obj
+    let node_type = node_ref.get("type").and_then(Value::as_str).unwrap_or("");
+    let has_role = node_ref
         .get("role")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty());
-    let has_kind = obj
+    let has_kind = node_ref
         .get("kind")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty());
@@ -1053,7 +1088,8 @@ pub fn resolve_node_runtime_param(node: &Value, key: &str) -> Value {
         }
     }
     let control_kind = if has_kind {
-        obj.get("kind")
+        node_ref
+            .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string()
@@ -1100,64 +1136,70 @@ pub fn node_runtime_defaults() -> Value {
     })
 }
 
-// ── Node authoring params (_defaults.py) ────────────────────────────────
+// ── Node authoring params (_defaults) ────────────────────────────────
+
+pub(crate) fn role_authoring_params(overrides: &Map<String, Value>) -> Value {
+    let mut ov = overrides.clone();
+    let tier_val = ov.shift_remove("tier");
+    let tier = match tier_val {
+        Some(Value::String(s)) if !s.is_empty() => s,
+        Some(Value::Null) | None => DEFAULT_ROLE_TIER.to_string(),
+        Some(Value::String(_)) => DEFAULT_ROLE_TIER.to_string(),
+        Some(other) => {
+            let mut m = Map::new();
+            m.insert("objective".into(), json!(""));
+            m.insert("tier".into(), other);
+            m.insert("isolation".into(), json!(DEFAULT_ROLE_ISOLATION));
+            for (k, v) in ov {
+                m.insert(k, v);
+            }
+            return Value::Object(m);
+        }
+    };
+    let mut m = Map::new();
+    m.insert("objective".into(), json!(""));
+    m.insert("tier".into(), json!(tier));
+    m.insert("isolation".into(), json!(DEFAULT_ROLE_ISOLATION));
+    for (k, v) in ov {
+        m.insert(k, v);
+    }
+    Value::Object(m)
+}
+
+pub(crate) fn control_authoring_params(kind: ControlKind, overrides: &Map<String, Value>) -> Value {
+    let mut m = kind.default_params_map();
+    for (k, v) in overrides {
+        m.insert(k.clone(), v.clone());
+    }
+    Value::Object(m)
+}
+
+pub(crate) fn subflow_authoring_params(overrides: &Map<String, Value>) -> Value {
+    let mut m = Map::new();
+    m.insert("scope".into(), json!("isolated"));
+    for (k, v) in overrides {
+        m.insert(k.clone(), v.clone());
+    }
+    Value::Object(m)
+}
 
 pub fn node_authoring_params(
     node_type: &str,
     kind: &str,
     overrides: &Map<String, Value>,
 ) -> Result<Value, String> {
-    let normalized = node_type.trim();
-    match normalized {
-        "role" => {
-            let mut ov = overrides.clone();
-            let tier_val = ov.shift_remove("tier");
-            let tier = match tier_val {
-                Some(Value::String(s)) if !s.is_empty() => s,
-                Some(Value::Null) | None => DEFAULT_ROLE_TIER.to_string(),
-                Some(Value::String(_)) => DEFAULT_ROLE_TIER.to_string(),
-                Some(other) => {
-                    let mut m = Map::new();
-                    m.insert("objective".into(), json!(""));
-                    m.insert("tier".into(), other);
-                    m.insert("isolation".into(), json!(DEFAULT_ROLE_ISOLATION));
-                    for (k, v) in ov {
-                        m.insert(k, v);
-                    }
-                    return Ok(Value::Object(m));
-                }
-            };
-            let mut m = Map::new();
-            m.insert("objective".into(), json!(""));
-            m.insert("tier".into(), json!(tier));
-            m.insert("isolation".into(), json!(DEFAULT_ROLE_ISOLATION));
-            for (k, v) in ov {
-                m.insert(k, v);
-            }
-            Ok(Value::Object(m))
-        }
+    match node_type.trim() {
+        "role" => Ok(role_authoring_params(overrides)),
         "control" => {
-            let defaults = control_node_defaults_map();
-            let Some(base) = defaults.get(kind).and_then(Value::as_object) else {
+            let Some(control_kind) = ControlKind::parse(kind) else {
                 return Err(format!(
                     "unknown orchestration control kind: {}",
                     py_str_repr(kind)
                 ));
             };
-            let mut m = base.clone();
-            for (k, v) in overrides {
-                m.insert(k.clone(), v.clone());
-            }
-            Ok(Value::Object(m))
+            Ok(control_authoring_params(control_kind, overrides))
         }
-        "subflow" => {
-            let mut m = Map::new();
-            m.insert("scope".into(), json!("isolated"));
-            for (k, v) in overrides {
-                m.insert(k.clone(), v.clone());
-            }
-            Ok(Value::Object(m))
-        }
+        "subflow" => Ok(subflow_authoring_params(overrides)),
         _ => Err(format!(
             "unknown orchestration node type: {}",
             py_str_repr(node_type)
@@ -1166,13 +1208,10 @@ pub fn node_authoring_params(
 }
 
 pub fn all_control_node_params() -> Value {
-    let defaults = control_node_defaults_map();
     let empty = Map::new();
     let mut out = Map::new();
-    for kind in defaults.keys() {
-        if let Ok(val) = node_authoring_params("control", kind, &empty) {
-            out.insert(kind.clone(), val);
-        }
+    for kind in ControlKind::ALL {
+        out.insert(kind.as_str().into(), control_authoring_params(kind, &empty));
     }
     Value::Object(out)
 }
@@ -1256,9 +1295,8 @@ pub fn field_spec_registry_schema(registry_names: &[String]) -> Value {
     })
 }
 
-// ── FieldSpec validation (field_spec_validation.py) ─────────────────────
+// ── FieldSpec validation (field_spec_validation) ─────────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub fn validate_field_specs(
     schema: &[Value],
     where_label: &str,
@@ -1576,7 +1614,7 @@ pub fn validate_control_params(
     );
 }
 
-// ── Field value canonicalization (field_values.py) ──────────────────────
+// ── Field value canonicalization (field_values) ──────────────────────
 
 pub fn field_value_contract() -> Value {
     json!({
@@ -1691,7 +1729,7 @@ pub fn canonicalize_definition_field_values(definition: &Value) -> Value {
     Value::Object(snapshot)
 }
 
-// ── Builtin definitions (_builtin_definitions.py) ───────────────────────
+// ── Builtin definitions (_builtin_definitions) ───────────────────────
 
 pub fn build_blank_definition(name: &str) -> Value {
     json!({
@@ -1710,7 +1748,7 @@ fn role_params_with_tier(tier: &str, overrides: Map<String, Value>) -> Value {
         tier
     };
     ov.insert("tier".into(), json!(resolved_tier));
-    node_authoring_params("role", "", &ov).unwrap_or_else(|_| json!({}))
+    role_authoring_params(&ov)
 }
 
 pub fn build_autopilot_definition(
@@ -1723,7 +1761,7 @@ pub fn build_autopilot_definition(
     let mut loop_ov = Map::new();
     loop_ov.insert("max_iterations".into(), json!(max_iterations));
     loop_ov.insert("verifier".into(), json!("virtual_user"));
-    let loop_params = node_authoring_params("control", "loop", &loop_ov).unwrap();
+    let loop_params = control_authoring_params(ControlKind::Loop, &loop_ov);
 
     let mut worker_ov = Map::new();
     worker_ov.insert("isolation".into(), json!("shared-context"));
@@ -1794,10 +1832,10 @@ met. {GOAL_POLICY_DIRECTIVE}"
 
 pub fn build_fanout_definition(name: &str, researcher_tier: &str, synth_tier: &str) -> Value {
     let empty = Map::new();
-    let start_p = node_authoring_params("control", "start", &empty).unwrap();
-    let parallel_p = node_authoring_params("control", "parallel", &empty).unwrap();
-    let barrier_p = node_authoring_params("control", "barrier", &empty).unwrap();
-    let stop_p = node_authoring_params("control", "stop", &empty).unwrap();
+    let start_p = control_authoring_params(ControlKind::Start, &empty);
+    let parallel_p = control_authoring_params(ControlKind::Parallel, &empty);
+    let barrier_p = control_authoring_params(ControlKind::Barrier, &empty);
+    let stop_p = control_authoring_params(ControlKind::Stop, &empty);
 
     let mut synth_ov = Map::new();
     synth_ov.insert(
@@ -1853,8 +1891,8 @@ pub fn build_adversarial_definition(
     synth_tier: &str,
 ) -> Value {
     let empty = Map::new();
-    let start_p = node_authoring_params("control", "start", &empty).unwrap();
-    let stop_p = node_authoring_params("control", "stop", &empty).unwrap();
+    let start_p = control_authoring_params(ControlKind::Start, &empty);
+    let stop_p = control_authoring_params(ControlKind::Stop, &empty);
 
     let mut prod_ov = Map::new();
     prod_ov.insert("objective".into(), json!("Produce the change or finding."));
@@ -1890,7 +1928,7 @@ pub fn build_adversarial_definition(
     defn
 }
 
-// ── Composer prompt & catalogue (composer_prompt.py) ────────────────────
+// ── Composer prompt & catalogue (composer_prompt) ────────────────────
 
 fn role_help(role: &str) -> &'static str {
     match role {
@@ -2110,7 +2148,7 @@ Return JSON with EXACTLY this shape:
     let mut messages = vec![json!({"role": "system", "content": system})];
     messages.extend(normalize_compose_history(history));
 
-    let has_current = current.and_then(Value::as_object).is_some_and(|obj| {
+    let current_obj = current.and_then(Value::as_object).filter(|obj| {
         let has_nodes = obj
             .get("nodes")
             .and_then(Value::as_array)
@@ -2121,8 +2159,7 @@ Return JSON with EXACTLY this shape:
             .is_some_and(|a| !a.is_empty());
         has_nodes || has_edges
     });
-    let user = if has_current {
-        let obj = current.unwrap().as_object().unwrap();
+    let user = if let Some(obj) = current_obj {
         let slim = json!({
             "name": obj.get("name").cloned().unwrap_or(Value::Null),
             "nodes": obj.get("nodes").cloned().unwrap_or(Value::Null),

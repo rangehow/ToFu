@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
 import type { DevicesSnapshot } from './devices/live';
-import { welcomeInstallVisible } from './devices-pill';
+import { pillStatus, syncRemoteAccessTopbar, welcomeInstallVisible } from './devices-pill';
 
 const connected = vi.hoisted(() => ({
   fleet: { rows: [], groups: [], livenessWindowS: null, defaults: null },
@@ -51,5 +51,82 @@ describe('mountDevicesPill', () => {
     document.getElementById('chatInner')!.innerHTML =
       '<div class="welcome" id="welcome"><div id="welcomeBrowserInstall"></div></div>';
     await vi.waitFor(() => expect(cta().hidden).toBe(true));
+  });
+
+  it('degrades cleanly when a stubbed server returns an empty {} resource hub payload', () => {
+    const malformed = {
+      ...connected,
+      sources: { ...connected.sources, hub: { state: 'ok', value: {} } },
+    } as unknown as DevicesSnapshot;
+    const status = pillStatus(malformed);
+    expect(status.tone).toBe('idle');
+    expect(typeof status.text).toBe('string');
+  });
+
+  it('stores a pending resource-hub intent when Quick-Peek triggers navigation before the surface mounts', async () => {
+    vi.resetModules();
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: () => ({ matches: false }),
+    });
+    const { mountDevicesPill } = await import('./devices-pill');
+    const { consumePendingResourceHubIntent } = await import('./devices/navigation');
+    consumePendingResourceHubIntent();
+    document.body.innerHTML =
+      '<div id="sidebarResourceDock">' +
+      '<a id="sidebarDevicesPill" href="#/resources"><span data-devices-pill-status></span></a>' +
+      '<button id="resourceDockPeekBtn" type="button"></button>' +
+      '<div id="resourceDockPeek" hidden></div>' +
+      '</div>';
+    mountDevicesPill();
+    document.getElementById('resourceDockPeekBtn')!.click();
+    const addBtn = document.querySelector<HTMLButtonElement>('.resource-dock__peek-action--primary')!;
+    expect(addBtn).not.toBeNull();
+    addBtn.click();
+    expect(consumePendingResourceHubIntent()).toEqual({ category: 'all', openAdd: true });
+
+    document.getElementById('resourceDockPeekBtn')!.click();
+    const firstRow = document.querySelector<HTMLButtonElement>('.resource-dock__peek-row')!;
+    firstRow.click();
+    expect(consumePendingResourceHubIntent()).toEqual({ category: 'nodes', openAdd: false });
+  });
+
+  it('syncs the topbar remote access button state and URL tooltip from hub highlights', () => {
+    document.body.innerHTML =
+      '<button id="remoteAccessTopbarBtn" data-active="false">' +
+      '<span data-remote-topbar-label>Phone Connect</span></button>';
+    const live = {
+      ...connected,
+      sources: {
+        ...connected.sources,
+        hub: {
+          state: 'ok',
+          value: {
+            summary: {
+              total: 1,
+              online: 1,
+              attention: 0,
+              by_category: {},
+              highlights: {
+                remote_access_active: true,
+                remote_access_url: 'https://campus-demo.trycloudflare.com',
+                cloud_drives: 0,
+                gpu_count: 0,
+              },
+            },
+            items: [],
+          },
+        },
+      },
+    } as unknown as DevicesSnapshot;
+
+    syncRemoteAccessTopbar(live);
+    const btn = document.getElementById('remoteAccessTopbarBtn')!;
+    expect(btn.dataset.active).toBe('true');
+    expect(btn.title).toContain('https://campus-demo.trycloudflare.com');
+
+    syncRemoteAccessTopbar(connected);
+    expect(btn.dataset.active).toBe('false');
+    expect(btn.title).not.toContain('trycloudflare.com');
   });
 });

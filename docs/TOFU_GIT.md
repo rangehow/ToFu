@@ -1,6 +1,6 @@
 # `tofu-git`: native Git command surface and exchange
 
-`packages/tofu-workspace/src/bin/tofu_git.rs` provides a native executable
+The retired `tofu-git` prototype binary (formerly in `tofu-workspace`; active Git guards and landing now live in `packages/tofu-project/`) provided a native executable
 backed by **libgit2**, not by spawning a system `git` binary. It uses ordinary
 Git repositories and real Git object IDs; native workspace revision IDs remain
 a separate exchange concern.
@@ -43,5 +43,5 @@ boundary, not a claim that all Tofu Git calls have been migrated.
 Verify with:
 
 ```sh
-cargo test --locked --manifest-path packages/tofu-workspace/Cargo.toml
+cargo test --locked --offline -p tofu-project
 ```

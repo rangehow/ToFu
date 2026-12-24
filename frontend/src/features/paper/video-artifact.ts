@@ -92,6 +92,19 @@ export function renderVideoArtifact(host: HTMLElement, state: VideoState, cacheB
     });
     controls.append(speed.el, createButton({ label: t('paper.videoDownload'), onClick: () => {
       if (current()) downloadMediaArtifact(film.src, `paper-video-${hash.slice(0, 8)}.mp4`);
+    } }), createButton({ label: t('paper.handoffToCinema'), variant: 'secondary', onClick: () => {
+      if (!current()) return;
+      void import('../../conversation/ui/cinema-director/video-theater').then(({ openMediaLightbox }) => {
+        if (!current()) return;
+        openMediaLightbox({
+          doc: host.ownerDocument,
+          src: film.src || filmUrl,
+          caption: title,
+          kind: 'video',
+        });
+      }).catch((error: unknown) => {
+        console.warn('[Paper:VideoArtifact] failed to open Cinema Director:', error);
+      });
     } }));
     if (state.result?.narrated) controls.append(createButton({ label: t('paper.videoDownloadSrt'), onClick: () => {
       if (current() && api) downloadMediaArtifact(mediaArtifactUrl(api.fileUrl(taskId, 'srt')), `paper-video-${hash.slice(0, 8)}.srt`);

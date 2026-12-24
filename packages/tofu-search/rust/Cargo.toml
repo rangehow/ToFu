@@ -7,45 +7,29 @@ license = "MIT"
 description = "Async Rust search, HTTP fetch, readability extraction, safety guard, and stdio MCP runtime for tofu-search"
 publish = false
 
-# Standalone like packages/tofu-db: the search distribution builds from its own
-# directory and never joins a monorepo Cargo workspace.
-[workspace]
-
 [lib]
 name = "tofu_search_native"
-crate-type = ["cdylib", "rlib"]
-
-# Standalone pure-Rust CLI / JSON-lines / MCP pipeline binary (zero CPython link).
-[[bin]]
-name = "tofu-search-cli"
-path = "src/bin/tofu_search_cli.rs"
-
-# Dedicated standalone stdio MCP server binary (zero CPython link).
-[[bin]]
-name = "tofu-search-mcp"
-path = "src/bin/tofu_search_mcp.rs"
+crate-type = ["rlib"]
 
 [features]
-# Pure-Rust library & CLI build by default (`--no-default-features` links zero
-# CPython symbols so `tofu-core-rs` / `tofu-front-host` can embed the rlib
-# directly). Enable `python` to build the `tofu_search._native` PyO3 cdylib.
-default = []
-python = ["dep:pyo3"]
+default = ["http-runtime"]
+http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util", "dep:rustls"]
 
 [dependencies]
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
+tofu-bytes-util = { path = "../../tofu-bytes-util" }
 unicode-normalization = "0.1"
 rustc-hash = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "gzip", "deflate", "brotli", "json", "query", "stream"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }
+reqwest = { workspace = true, optional = true, default-features = false, features = ["rustls-no-provider", "http2", "gzip", "deflate", "brotli", "json", "query", "stream", "socks"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 idna = "1"
 encoding_rs = "0.8"
-futures-util = "0.3"
+futures-util = { version = "0.3", optional = true }
 percent-encoding = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha2.workspace = true
 
-[profile.release]
-codegen-units = 1
-lto = "fat"
+[lints]
+workspace = true

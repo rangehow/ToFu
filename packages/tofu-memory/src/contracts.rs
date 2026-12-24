@@ -1,6 +1,6 @@
 //! Bounded contracts shared by memory tools, APIs, storage, and search.
 //!
-//! Pure-Rust authority replacing `lib/memory/contracts.py` logic.
+//! Pure-Rust authority replacing `packages/tofu-memory/src` logic.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -79,28 +79,7 @@ pub fn format_commas(n: usize) -> String {
 }
 
 pub fn py_repr_str(value: &str) -> String {
-    let use_double = value.contains('\'') && !value.contains('"');
-    let quote = if use_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push(quote);
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    tofu_contracts::py_compat::py_str_repr(value)
 }
 
 pub fn memory_trust_class(
@@ -631,79 +610,9 @@ pub fn normalize_memory_search(
 }
 
 pub fn truncate_utf8(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
+    tofu_bytes_util::truncate_utf8_prefix(value, max_bytes)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn trust_class_derivation() {
-        assert_eq!(
-            memory_trust_class(None, Some("owner_stated"), None, None),
-            "owner-stated"
-        );
-        assert_eq!(
-            memory_trust_class(
-                Some("active"),
-                Some("agent_report"),
-                Some("owner_stated"),
-                None
-            ),
-            "verified"
-        );
-        assert_eq!(
-            memory_trust_class(
-                Some("active"),
-                Some("agent_report"),
-                None,
-                Some("accepted_result")
-            ),
-            "verified"
-        );
-        assert_eq!(
-            memory_trust_class(Some("active"), Some("agent_report"), None, None),
-            "inferred"
-        );
-        assert_eq!(
-            memory_trust_class(Some("disproved"), Some("owner_stated"), None, None),
-            "disproved"
-        );
-        assert_eq!(
-            memory_trust_class(Some("superseded"), Some("owner_stated"), None, None),
-            "disproved"
-        );
-    }
-
-    #[test]
-    fn payload_and_tag_validation() {
-        let err = normalize_memory_tags(&json!(["a,b"]), false, "tags").unwrap_err();
-        assert!(err.message.contains("comma"));
-        let err2 = normalize_memory_tags(&json!(["dup", "dup"]), false, "tags").unwrap_err();
-        assert_eq!(err2.message, "tags contains duplicate value 'dup'");
-        assert_eq!(truncate_utf8("记记记", 4), "记");
-        assert_eq!(format_commas(32_768), "32,768");
-    }
-
-    #[test]
-    fn search_clamping() {
-        assert_eq!(
-            normalize_memory_search(&json!("hi"), &json!(0)).unwrap(),
-            ("hi".into(), 1)
-        );
-        assert_eq!(
-            normalize_memory_search(&json!("hi"), &json!(999)).unwrap(),
-            ("hi".into(), 50)
-        );
-        assert!(normalize_memory_search(&json!("hi"), &json!(true)).is_err());
-    }
-}
+#[path = "contracts_tests.rs"]
+mod tests;

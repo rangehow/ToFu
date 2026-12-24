@@ -1,5 +1,5 @@
 //! Public conversation-settings filtering policy, ported from
-//! `lib/conversation_sync/settings_policy.py`.
+//! `packages/tofu-conversation-sync/src`.
 
 use std::collections::BTreeSet;
 
@@ -61,5 +61,62 @@ mod tests {
         let malformed = json!({"settings": "not-a-mapping"});
         let out2 = public_conversation_defaults(Some(malformed.as_object().unwrap()), &private);
         assert_eq!(Value::Object(out2), malformed);
+    }
+
+    #[test]
+    fn defaults_handle_none_empty_private_set_and_preserve_nested_keys() {
+        let private: BTreeSet<String> = ["_mcpWireDeclarations", "_portableImport"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // None defaults produce an empty map without injecting a settings object.
+        assert_eq!(
+            Value::Object(public_conversation_defaults(None, &private)),
+            json!({})
+        );
+
+        // Empty private key set preserves all keys untouched.
+        let raw = json!({"theme": "light", "_portableImport": true});
+        assert_eq!(
+            Value::Object(public_conversation_settings(
+                raw.as_object().unwrap(),
+                &BTreeSet::new()
+            )),
+            raw
+        );
+
+        // Only top-level keys inside settings are stripped; nested structures stay intact.
+        let nested = json!({
+            "settings": {
+                "_portableImport": true,
+                "custom": {"_portableImport": "keep-nested", "enabled": true}
+            },
+            "_portableImport": "top-level-non-settings-preserved"
+        });
+        assert_eq!(
+            Value::Object(public_conversation_defaults(
+                Some(nested.as_object().unwrap()),
+                &private
+            )),
+            json!({
+                "settings": {
+                    "custom": {"_portableImport": "keep-nested", "enabled": true}
+                },
+                "_portableImport": "top-level-non-settings-preserved"
+            })
+        );
+
+        // Non-object settings values (null, array, integer, bool) pass through for downstream admission.
+        for bad_settings in [json!(null), json!([]), json!(42), json!(false)] {
+            let input = json!({"settings": bad_settings, "title": "t"});
+            assert_eq!(
+                Value::Object(public_conversation_defaults(
+                    Some(input.as_object().unwrap()),
+                    &private
+                )),
+                input
+            );
+        }
     }
 }

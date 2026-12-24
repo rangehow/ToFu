@@ -1,5 +1,5 @@
 //! Read-only port of the model-routing owner's decrypting read
-//! (`lib/model_routing/known_secrets.owner_credential_keys`) for write-time
+//! (`packages/tofu-model-routing/src/known_secrets.owner_credential_keys`) for write-time
 //! redaction.
 //!
 //! It yields `(credential_id, usable key)` for every credential of one owner,
@@ -31,7 +31,10 @@ use serde_json::{json, Map, Value};
 use crate::redaction::{fernet_decrypt, python_space, python_str, python_truthy};
 use crate::{CredentialFiles, CredentialRedactor, OwnerCredentialSource, StorageV2Client};
 
-/// `lib/model_routing/repository._SECRET_PURPOSE`.
+/// Receipt identity prefix for staging a companion-credit rotation generation.
+pub const CREDIT_ROTATION_STAGE_PREFIX: &str = "oauth.credit.stage:";
+
+/// `packages/tofu-model-routing/src/repository._SECRET_PURPOSE`.
 const SECRET_PURPOSE: &str = "model-routing-credential";
 /// `lib/secret_envelope._ENVELOPE_VERSION`.
 const SECRET_ENVELOPE_VERSION: i64 = 1;
@@ -39,7 +42,7 @@ const SECRET_ENVELOPE_VERSION: i64 = 1;
 const SECRET_KEY_ENVIRONMENT: &str = "TOFU_SECRET_ENCRYPTION_KEY";
 /// `lib/secret_envelope._KEY_PATH`, relative to the configuration directory.
 const SECRET_KEY_FILE: &str = ".secret_encryption.key";
-/// `lib/model_routing/credential_envelope.ENVELOPE_FORMAT`.
+/// `packages/tofu-model-routing/src/credential_envelope.ENVELOPE_FORMAT`.
 const CREDENTIAL_ENVELOPE_FORMAT: &str = "tofu.credential-secret/v1";
 /// `lib/secret_envelope._binding`: record IDs hold 1..=256 characters.
 const MAX_RECORD_ID_CHARS: usize = 256;

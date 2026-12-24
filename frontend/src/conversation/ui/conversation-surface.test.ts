@@ -2,6 +2,7 @@
 /** Semantic latest navigation and commit membership, independent of DOM paging. */
 import { expect, it } from 'vitest';
 import { createTurnState } from '../domain/turn-store';
+import { createClassicConversationRenderers } from './classic-conversation-renderers';
 import { selectConversationViewModel } from '../presentation/conversation-view-model';
 import {
   createConversationSurface,
@@ -103,7 +104,7 @@ function stackedTail(count: number) {
     HTMLElement.prototype.getBoundingClientRect = rect;
     view.requestAnimationFrame = request; view.cancelAnimationFrame = cancel;
   };
-  return { state, geometry, commits, mount, flushFrames, close };
+  return { state, geometry, commits, mount, flushFrames, close, viewport, container };
 }
 
 it('keeps a tail window that residency retired, refilling it only when too little remains', () => {
@@ -117,15 +118,59 @@ it('keeps a tail window that residency retired, refilling it only when too littl
     // Turns more than three viewports above the reader retire.
     const retired = [...surface.mountedTurnIds];
     expect(retired).toEqual(['turn-5', 'turn-6', 'turn-7']);
-    // A later graph with the same tail neither remounts nor retires again.
+    // A later graph with the same tail neither remounts nor retires again,
+    // and never triggers a synchronous post-commit getBoundingClientRect flush.
     const before = commits.length;
-    surface.render(selectConversationViewModel({ ...state, conversationRevision: 2 }));
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    let syncRectReads = 0;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      syncRectReads += 1;
+      return origRect.call(this);
+    };
+    try {
+      surface.render(selectConversationViewModel({ ...state, conversationRevision: 2 }));
+      expect(syncRectReads).toBe(0);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+    }
     fixture.flushFrames();
     expect(commits.slice(before)).toEqual([retired]);
-    // Content that shrank below the prefetch distance refills the budget.
+    // Content that shrank below the prefetch distance refills the budget on the next rAF read pass.
     fixture.geometry.turnHeight = 100;
     surface.render(selectConversationViewModel({ ...state, conversationRevision: 3 }));
+    fixture.flushFrames();
     expect(surface.mountedTurnIds).toHaveLength(8);
+  } finally { fixture.close(); }
+});
+
+it('keeps a complete rail-less transcript centered when residency trims and restores its mounted window', () => {
+  const fixture = stackedTail(8);
+  const { state, viewport, container } = fixture;
+  viewport.className = 'chat-container';
+  container.className = 'chat-inner';
+  state.historyByLane.main = { nextBeforeOrdinal: 0, hasMore: false, totalTurns: 8 };
+  try {
+    const surface = fixture.mount();
+    surface.render(selectConversationViewModel(state));
+    expect(surface.root.dataset.turnContextRail).toBe('absent');
+    expect(container.dataset.turnContextRailActive).toBeUndefined();
+    expect(viewport.dataset.turnContextRailActive).toBeUndefined();
+
+    fixture.flushFrames();
+    // Residency retired the far prefix; the loaded transcript is unchanged,
+    // so the rail demand must not flip to pending/left-aligned.
+    expect(surface.mountedTurnIds.length).toBeLessThan(8);
+    expect(surface.root.dataset.turnContextRail).toBe('absent');
+    expect(container.dataset.turnContextRailActive).toBeUndefined();
+    expect(viewport.dataset.turnContextRailActive).toBeUndefined();
+
+    // Refilling the mounted window through the same loaded lane stays centered.
+    fixture.geometry.turnHeight = 50;
+    surface.render(selectConversationViewModel({ ...state, conversationRevision: 2 }));
+    fixture.flushFrames();
+    expect(surface.mountedTurnIds).toHaveLength(8);
+    expect(surface.root.dataset.turnContextRail).toBe('absent');
+    expect(container.dataset.turnContextRailActive).toBeUndefined();
   } finally { fixture.close(); }
 });
 
@@ -744,4 +789,132 @@ it('re-renders an unchanged graph without a DOM write and keeps a streamed delta
       .map(record => `${(record.target as Element).nodeName}@${record.attributeName}`)).toEqual([]);
     expect(answer.textContent).toContain('the streamed rest');
   } finally { observer.disconnect(); surface.dispose(); container.remove(); }
+});
+
+it.each([
+  ['undo', 'undoing'],
+  ['redo', 'redoing'],
+] as const)('emits only the persisted %s request after refreshing a pending Turn', (operation, stateName) => {
+  const container = document.createElement('main');
+  document.body.append(container);
+  const state = createTurnState('conv');
+  const request = { commandId: `previous-${operation}`, expectedProjectionRevision: 7 };
+  state.turnsById.turn = {
+    turnId: 'turn', presentationId: 'turn', conversationId: 'conv', laneId: 'main', runId: '',
+    actor: 'assistant', kind: 'reply', ordinal: 1, status: 'completed', currentAttemptId: 'attempt',
+    projectionRevision: 8, createdAt: 1, updatedAt: 2, settlement: {}, projection: {
+      fileChanges: {
+        blockId: 'files', count: 1, taskId: 'conversation-attempt:attempt',
+        state: stateName, commandId: request.commandId, undoAvailable: false,
+        effect: { resumeRequest: request }, files: [{ path: 'test.txt' }],
+      },
+    },
+  };
+  state.laneOrder.main = ['turn'];
+  const intents: unknown[] = [];
+  const surface = createConversationSurface(container, {
+    ...createClassicConversationRenderers({ renderSafeMarkdownHtml: () => '' }),
+    onIntent: intent => { intents.push(intent); },
+  });
+  const findResume = () => container.querySelector<HTMLButtonElement>(
+    `button[data-conversation-action="resume-file-${operation}"]`,
+  );
+  try {
+    surface.render(selectConversationViewModel(state));
+    expect(intents).toHaveLength(0);
+    const button = findResume();
+    expect(button?.disabled).toBe(false);
+    button!.click();
+    expect(intents).toEqual([expect.objectContaining({
+      type: `resume-file-${operation}`, conversationId: 'conv', turnId: 'turn', fileChangesRequest: request,
+    })]);
+    const turn = state.turnsById.turn!;
+    const invalid = { ...turn, projection: {
+      fileChanges: { ...turn.projection.fileChanges!, effect: {} },
+    } };
+    surface.render(selectConversationViewModel({ ...state, turnsById: { turn: invalid } }));
+    expect(findResume()).toBeNull();
+    expect(intents).toHaveLength(1);
+  } finally { surface.dispose(); container.remove(); }
+});
+
+it('filters tool rows by category and error from the panel header and keeps action-summary attributes across rich repaints', () => {
+  const container = document.createElement('main');
+  document.body.append(container);
+  const scope = { attemptId: 'attempt-1', taskId: 'task-1' };
+  const state = createTurnState('conv');
+  state.turnsById.reply = {
+    turnId: 'reply', presentationId: 'reply', runId: '', conversationId: 'conv', laneId: 'main', ordinal: 1,
+    actor: 'assistant', kind: 'reply', status: 'completed', currentAttemptId: null,
+    projectionRevision: 1, createdAt: 1, updatedAt: 2, settlement: { outcome: 'completed' },
+    projection: {
+      content: 'Done.',
+      segments: [
+        {
+          type: 'tool_use', blockId: 'call-read', id: 'call-read', name: 'read_file', llmRound: 0, ...scope,
+          input: { reads: [{ path: 'frontend/src/main.ts', start_line: 1, end_line: 25 }] },
+          result: { content: 'line 1', status: 'done' },
+          _round: {
+            toolName: 'read_file', toolCallId: 'call-read', status: 'done', llmRound: 0, ...scope,
+            query: 'Read frontend/src/main.ts L1-25',
+            toolArgs: { reads: [{ path: 'frontend/src/main.ts', start_line: 1, end_line: 25 }] },
+          },
+        },
+        {
+          type: 'tool_use', blockId: 'call-cmd', id: 'call-cmd', name: 'run_command', llmRound: 1, ...scope,
+          input: { command: 'cargo test' },
+          result: { content: 'failed', status: 'error' },
+          _round: {
+            toolName: 'run_command', toolCallId: 'call-cmd', status: 'error', llmRound: 1, ...scope,
+            query: '$ cargo test', toolArgs: { command: 'cargo test' },
+          },
+        },
+        { type: 'text', blockId: 'answer', llmRound: 2, ...scope, text: 'Done.', terminal: true, deliverable: true },
+      ],
+    },
+  } as never;
+  state.laneOrder.main = ['reply'];
+  const surface = createConversationSurface(container, {
+    ...createClassicConversationRenderers({
+      renderSafeMarkdownHtml: (v) => `<p>${v}</p>`,
+      renderToolBlockHtml: (block) => {
+        const q = block.round?.query ?? (block.kind === 'tool' ? block.name : '');
+        return `<div data-prn="1"><details class="ptool-result-block"><summary class="ptool-line ptool-result-header"><span class="ptool-icon"></span><span class="ptool-text">${q}</span></summary><div class="ptool-result-body">ok</div></details></div>`;
+      },
+    }),
+  });
+  try {
+    surface.render(selectConversationViewModel(state));
+    const panel = () => container.querySelector<HTMLElement>('.conversation-tool-panel')!;
+    const errChip = () => container.querySelector<HTMLButtonElement>('[data-conversation-tool-filter="error"]')!;
+    const readChip = () => container.querySelector<HTMLButtonElement>('[data-conversation-tool-filter="read"]')!;
+    expect(panel().dataset.toolPanelState).toBe('closed');
+    expect(errChip().hidden).toBe(false);
+    expect(readChip().hidden).toBe(false);
+
+    // Clicking a filter pill opens a closed panel directly into that filter.
+    errChip().click();
+    expect(panel().dataset.toolPanelState).toBe('open');
+    expect(panel().dataset.toolPanelFilter).toBe('error');
+    expect(errChip().getAttribute('aria-pressed')).toBe('true');
+
+    // Structured row markup + data-action-summary + semantic category/bucket are stamped.
+    const readNode = container.querySelector<HTMLElement>('[data-block-id="call-read"]')!;
+    expect(readNode.dataset.toolCategory).toBe('read');
+    expect(readNode.dataset.toolBucket).toBe('read');
+    expect(readNode.querySelector<HTMLElement>('.ptool-result-header')?.dataset.actionSummary).toBe('true');
+    expect(readNode.querySelector('.ptool-row-verb')?.textContent).toBe('Read');
+    expect(readNode.querySelector('.ptool-row-dir')?.textContent).toBe('frontend/src/');
+    expect(readNode.querySelector('.ptool-row-file')?.textContent).toBe('main.ts');
+    expect(readNode.querySelector('.ptool-row-range')?.textContent).toBe('L1-25');
+
+    // Switching filters updates pressed state; clicking active pill clears back to all.
+    readChip().click();
+    expect(panel().dataset.toolPanelFilter).toBe('read');
+    expect(readChip().getAttribute('aria-pressed')).toBe('true');
+    expect(errChip().getAttribute('aria-pressed')).toBe('false');
+    readChip().click();
+    expect(panel().dataset.toolPanelFilter).toBeUndefined();
+    expect(readChip().getAttribute('aria-pressed')).toBe('false');
+  } finally { surface.dispose(); container.remove(); }
 });

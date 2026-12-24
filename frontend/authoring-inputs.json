@@ -14,9 +14,10 @@
     "scripts/vite_asset_publication.mjs",
     "scripts/gen_system_note_presentation.mjs",
     "scripts/check_note_presentation_parity.mjs",
-    "lib/tasks_pkg/context_composer/registry.py",
+    "contracts/context_registry_v1.json",
+    "contracts/commercial_offers_v1.json",
     "scripts/check_frontend_tdz.mjs",
-    "scripts/frontend_bundle_canary.py",
+    "scripts/frontend_bundle_canary.mjs",
     "scripts/compose_frontend_runtime.mjs",
     "scripts/compose_frontend_styles.mjs",
     "scripts/compose_settings_panels.mjs",
@@ -38,6 +39,7 @@
   "entries": {
     "main": "frontend/src/main.ts",
     "admin": "frontend/src/admin.ts",
-    "plugin": "frontend/src/plugin.ts"
+    "plugin": "frontend/src/plugin.ts",
+    "tradingReplay": "frontend/src/trading-replays.ts"
   }
 }

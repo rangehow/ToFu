@@ -10,12 +10,12 @@ export class TasksAPI {
 
   // Public for introspection — what kinds the SDK knows how to start.
   static readonly KIND_ROUTES: Record<string, string> = {
-    'paper-report': '/api/v1/agents/paper/report',
-    'paper-translate': '/api/v1/agents/paper/translate',
-    'translate': '/api/v1/agents/translate',
-    'image-gen': '/api/v1/agents/image-gen',
-    'memory-search': '/api/v1/agents/memory/search',
-    'search': '/api/v1/agents/search/async',
+    'paper-report': '/api/v4/agents/paper/report',
+    'paper-translate': '/api/v4/agents/paper/translate',
+    'translate': '/api/v4/agents/translate',
+    'image-gen': '/api/v4/agents/image-gen',
+    'memory-search': '/api/v4/agents/memory/search',
+    'search': '/api/v4/agents/search/async',
   };
 
   start(kind: string, params: Record<string, unknown> = {}): Promise<{ task_id?: string; taskId?: string } & Record<string, unknown>> {
@@ -53,7 +53,7 @@ export class TasksAPI {
 
   get(taskId: string): Promise<TaskState> {
     return this.c._jsonWithRetry('GET',
-      `/api/v1/tasks/${encodeURIComponent(taskId)}`);
+      `/api/v4/tasks/${encodeURIComponent(taskId)}`);
   }
 
   list(opts: { kind?: string; status?: string; limit?: number } = {}): Promise<{ tasks: TaskState[]; total: number }> {
@@ -61,12 +61,12 @@ export class TasksAPI {
     if (opts.kind) qs.set('kind', opts.kind);
     if (opts.status) qs.set('status', opts.status);
     qs.set('limit', String(opts.limit ?? 50));
-    return this.c._json('GET', `/api/v1/tasks?${qs}`);
+    return this.c._json('GET', `/api/v4/tasks?${qs}`);
   }
 
   events(taskId: string, cursor = 0): Promise<{ events: unknown[]; status: string }> {
     return this.c._jsonWithRetry('GET',
-      `/api/v1/tasks/${encodeURIComponent(taskId)}/events?cursor=${cursor}`);
+      `/api/v4/tasks/${encodeURIComponent(taskId)}/events?cursor=${cursor}`);
   }
 
   async *stream(
@@ -81,7 +81,7 @@ export class TasksAPI {
     for (;;) {
       try {
         const response = await this.c._requestWithRetry('GET',
-          `/api/v1/tasks/${encodeURIComponent(taskId)}/stream?cursor=${nextCursor}`,
+          `/api/v4/tasks/${encodeURIComponent(taskId)}/stream?cursor=${nextCursor}`,
           { headers: { Accept: 'text/event-stream' } }, maxReconnects);
         if (!response.ok) {
           const body = await responseBody(response);
@@ -116,7 +116,7 @@ export class TasksAPI {
 
   abort(taskId: string): Promise<{ taskId: string; status: string }> {
     return this.c._jsonWithRetry('POST',
-      `/api/v1/tasks/${encodeURIComponent(taskId)}/abort`);
+      `/api/v4/tasks/${encodeURIComponent(taskId)}/abort`);
   }
 
   async wait(taskId: string, opts: { pollIntervalMs?: number; timeoutMs?: number } = {}): Promise<TaskState> {

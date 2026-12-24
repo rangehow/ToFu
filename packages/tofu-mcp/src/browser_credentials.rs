@@ -1,5 +1,5 @@
 //! MCP credentials that copy the owner's browser session
-//! (`lib/mcp/browser_credentials.py`, the Python oracle).
+//! (`packages/tofu-mcp/src`, the Python oracle).
 //!
 //! A *binding* records which browser cookies an env value copies: one
 //! cookie's value (`{kind: cookie, name, url}`) or a Cookie header composed in
@@ -14,7 +14,7 @@
 //! The pure rules (session-likeness, header parsing, matching, the sending
 //! URL, renewal values, the model-facing notice) live here. State Python owns
 //! is reached through host-to-binding calls (`callback.rs`), answered by the
-//! thin handlers in `lib/mcp/rust_host.py`: `mcp.registry_catalog`
+//! thin handlers in `packages/tofu-mcp/src`: `mcp.registry_catalog`
 //! (via `registry::get_catalog_entry`), `mcp.config_rows` / `mcp.update_row`
 //! (`lib.mcp.config` row read and locked compare-and-set), `vault.get_entry`,
 //! `browser.connected_clients`, `browser.select_client`, `browser.command`,
@@ -31,13 +31,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-/// `_COOKIE_COMMAND_TIMEOUT_S` (lib/browser/cookie_capture.py's bound).
+/// `_COOKIE_COMMAND_TIMEOUT_S` (packages/tofu-browser/src's bound).
 pub const COOKIE_COMMAND_TIMEOUT_S: u64 = 10;
 /// RFC 6265 §6.1 (`_MAX_COOKIE_BYTES`).
 pub const MAX_COOKIE_BYTES: usize = 4096;
 /// OWASP session identifier entropy (`_MIN_SESSION_ENTROPY_BITS`).
 pub const MIN_SESSION_ENTROPY_BITS: f64 = 64.0;
-/// `BrowserCapability.COOKIE_MATCH` (lib/browser/protocol.py).
+/// `BrowserCapability.COOKIE_MATCH` (packages/tofu-browser/src).
 pub const COOKIE_MATCH_CAPABILITY: &str = "cookie_match";
 
 fn cookie_name_re() -> &'static Regex {
@@ -56,10 +56,7 @@ fn cookie_octet(ch: char) -> bool {
 
 /// `_fingerprint`.
 pub fn fingerprint(value: &str) -> String {
-    Sha256::digest(value.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(value.as_bytes()))
 }
 
 /// `_entropy_bits`.
@@ -391,11 +388,7 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     let mut outer = Sha256::new();
     outer.update(block.map(|b| b ^ 0x5c));
     outer.update(inner.finalize());
-    outer
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(outer.finalize())
 }
 
 /// RFC 4648 base64 with padding.

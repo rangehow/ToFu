@@ -26,6 +26,7 @@ import {
 } from './translation-blocks';
 
 import { contextNoteDisplayKind } from '../context-note-grouping';
+import { effectiveGatewayToolArgs } from '../execution-gateway';
 
 export function richToolRoundsBySegment(
   turn: TurnRecord,
@@ -161,7 +162,7 @@ export function blockFromSegment(
     source: segment,
     toolCallId: segment.id,
     name: segment.name,
-    input: segment.input,
+    input: effectiveGatewayToolArgs(segment.input, richRound?.toolArgs),
     result: segment.result,
     ...(richRound ? { round: richRound } : {}),
   };

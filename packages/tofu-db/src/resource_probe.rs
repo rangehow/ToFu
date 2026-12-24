@@ -13,6 +13,7 @@ use crate::generated_storage_v2::{FRAME_MEMORY_HEADROOM_DIVISOR, MAX_CONNECTION_
 use crate::generated_tofudb_ir::SEARCH_PROJECTION_VOLUME_FREE_PERCENT;
 use crate::generated_tofudb_ir::{
     MAX_CHECKPOINT_MATERIALIZE_BATCH_BYTES, PAYLOAD_SEGMENT_CACHE_BYTES,
+    RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES, RESOURCE_GATE_REFERENCE_RETAINED_BYTES,
 };
 pub use crate::generated_tofudb_ir::{MAX_SEARCH_PROJECTION_BYTES, MIN_SEARCH_PROJECTION_BYTES};
 
@@ -20,20 +21,21 @@ const MIB: u64 = 1024 * 1024;
 const MAX_SYSTEM_FILE_BYTES: u64 = 16 * 1024;
 const LEAN_CONNECTIONS: usize = 4;
 
-// Hot-data residency budgets. The historical fixed defaults (32 MiB block
-// payloads, 16 MiB decoded entity pages) were sized for a low-end host: on a
-// large host the authority thrashed the tiny caches and every miss became a
-// network-volume round trip (2026-09-22 cgroup memory-pressure incident:
-// 30s+ cold reads against a 210 GiB cgroup). Both budgets now scale with the
-// probed memory headroom — up as well as down — between the legacy defaults
-// as floors and machine-derived ceilings, so the live working set stays resident in
-// the engine's own (unreclaimable on swapless hosts) heap instead of relying
-// on the kernel page cache the pressure reclaim keeps evicting. Explicit
-// TOFU_DB_BLOCK_CACHE_MIB / TOFU_DB_PAGE_CACHE_MIB overrides win.
+// Hot-data residency budgets (evict-only `retention` caches; never limit or
+// refuse user work). The probed budgets scale linearly with memory headroom
+// between the legacy personal floors and explicit hardware-independent upper
+// bounds (32× the floor, matching `overlay_budget_bytes` and
+// `resident_projections_max_bytes`, and aligning with the existing
+// `RESOURCE_GATE_REFERENCE_RETAINED_BYTES` / `RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES`
+// contract bounds) so a 1 TiB host does not duplicate tens of GiB of file data
+// into anonymous heap instead of letting the OS page cache hold multi-GB
+// working sets. Explicit `TOFU_DB_BLOCK_CACHE_MIB` / `TOFU_DB_PAGE_CACHE_MIB`
+// overrides remain honored up to a quarter of observed headroom.
 const MIN_BLOCK_CACHE_BYTES: usize = 32 * MIB as usize;
+const MAX_BLOCK_CACHE_BYTES: usize = RESOURCE_GATE_REFERENCE_RETAINED_BYTES as usize;
 const MIN_PAGE_CACHE_BYTES: usize = 16 * MIB as usize;
-// Each explicit override may use at most a quarter of observed headroom;
-// defaults together use 3/32, leaving room for application work and other caches.
+const MAX_PAGE_CACHE_BYTES: usize = RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES as usize;
+// Each explicit override may use at most a quarter of observed headroom.
 const HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR: u64 = 4;
 
 // Write-path and segment-index budgets. Same derivation contract as the
@@ -51,9 +53,14 @@ const HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR: u64 = 4;
 //   the 8 MiB floor; other volumes scale to 32 MiB (the packer's own
 //   steady-state segment target) with headroom.
 // * payload segment index cache: parsed verified indexes, floored at the
-//   legacy 64 MiB, scaling with headroom inside the consumer's 16 GiB clamp.
+//   legacy 64 MiB and probed up to `RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES`
+//   (512 MiB, matching the 32 GiB reference headroom of `overlay_budget_bytes`
+//   and `resident_projections_max_bytes`); the explicit override retains the
+//   consumer's 16 GiB clamp (including 0 = disabled).
 const MIN_OVERLAY_BUDGET_PROBED_BYTES: usize = 8 * MIB as usize;
 const MAX_MATERIALIZE_BATCH_PROBED_BYTES: u64 = 32 * MIB;
+const MAX_PAYLOAD_SEGMENT_CACHE_PROBED_BYTES: usize =
+    RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES as usize;
 const BYTES_PER_CONNECTION: u64 = 16 * MIB;
 pub const CONNECTION_STACK_BYTES: usize = 1024 * 1024;
 pub use crate::generated_storage_v2::MIN_WRITABLE_VOLUME_FREE_BYTES;
@@ -79,6 +86,7 @@ pub struct DaemonResourceBudget {
     pub overlay_wal_watermark_bytes: u64,
     pub checkpoint_materialize_batch_bytes: u64,
     pub payload_segment_cache_bytes: usize,
+    pub resident_projections_max_bytes: usize,
     pub snapshot: LaunchResourceSnapshot,
     pub used_lean_fallback: bool,
 }
@@ -161,12 +169,14 @@ impl DaemonResourceBudget {
             block_cache_bytes: cache_capacity_bytes(
                 memory_headroom_bytes / 16,
                 MIN_BLOCK_CACHE_BYTES,
+                MAX_BLOCK_CACHE_BYTES,
                 memory_headroom_bytes,
                 overrides.block_cache_mib.as_deref(),
             ),
             entity_page_cache_bytes: cache_capacity_bytes(
                 memory_headroom_bytes / 32,
                 MIN_PAGE_CACHE_BYTES,
+                MAX_PAGE_CACHE_BYTES,
                 memory_headroom_bytes,
                 overrides.page_cache_mib.as_deref(),
             ),
@@ -186,6 +196,7 @@ impl DaemonResourceBudget {
                 memory_headroom_bytes,
                 overrides.payload_segment_cache_bytes.as_deref(),
             ),
+            resident_projections_max_bytes: resident_projections_max_bytes(memory_headroom_bytes),
             snapshot,
             used_lean_fallback: false,
         }
@@ -212,6 +223,7 @@ impl DaemonResourceBudget {
             ),
             checkpoint_materialize_batch_bytes: MAX_CHECKPOINT_MATERIALIZE_BATCH_BYTES,
             payload_segment_cache_bytes: PAYLOAD_SEGMENT_CACHE_BYTES,
+            resident_projections_max_bytes: MIN_RESIDENT_PROJECTIONS_BYTES,
             snapshot,
             used_lean_fallback: true,
         }
@@ -245,24 +257,27 @@ impl ResourceOverrides {
 }
 
 /// Resolve one hot-data cache budget: the probed share clamped between the
-/// legacy floor and a headroom-derived ceiling, with an explicit MiB override
-/// winning over the probe (matching the timer-cap override convention).
+/// legacy floor and the explicit hardware-independent retention ceiling, with
+/// an explicit MiB override winning over the probe up to `headroom / 4`.
 fn cache_capacity_bytes(
     probed_share: u64,
     floor: usize,
+    probed_ceiling: usize,
     memory_headroom_bytes: u64,
     override_mib: Option<&str>,
 ) -> usize {
-    let ceiling = usize::try_from(memory_headroom_bytes / HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR)
-        .unwrap_or(usize::MAX)
-        .max(floor);
+    let override_ceiling =
+        usize::try_from(memory_headroom_bytes / HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR)
+            .unwrap_or(usize::MAX)
+            .max(floor);
+    let effective_probed_ceiling = probed_ceiling.min(override_ceiling).max(floor);
     let probed = usize::try_from(probed_share)
-        .unwrap_or(usize::MAX)
-        .clamp(floor, ceiling);
+        .unwrap_or(effective_probed_ceiling)
+        .clamp(floor, effective_probed_ceiling);
     override_mib
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value > 0)
-        .map(|mib| mib.saturating_mul(MIB as usize).min(ceiling))
+        .map(|mib| mib.saturating_mul(MIB as usize).min(override_ceiling))
         .unwrap_or(probed)
 }
 
@@ -330,16 +345,30 @@ fn checkpoint_materialize_batch_bytes(
 }
 
 /// Verified open-segment index cache: headroom/64 between the legacy 64 MiB
-/// floor and the consumer's 16 GiB clamp; the explicit override keeps the
-/// consumer's exact semantics (including 0 = disabled).
+/// floor and the 512 MiB hardware-independent retention ceiling; the explicit
+/// override keeps the consumer's exact semantics (0 = disabled, up to 16 GiB).
 fn payload_segment_cache_bytes(memory_headroom_bytes: u64, override_bytes: Option<&str>) -> usize {
+    let probed_ceiling = MAX_PAYLOAD_SEGMENT_CACHE_PROBED_BYTES
+        .min(crate::payload_segment::MAX_SEGMENT_CACHE_BUDGET_BYTES);
     let probed = usize::try_from(memory_headroom_bytes / 64)
-        .unwrap_or(usize::MAX)
-        .clamp(
-            PAYLOAD_SEGMENT_CACHE_BYTES,
-            crate::payload_segment::MAX_SEGMENT_CACHE_BUDGET_BYTES,
-        );
+        .unwrap_or(probed_ceiling)
+        .clamp(PAYLOAD_SEGMENT_CACHE_BYTES, probed_ceiling);
     crate::payload_segment::segment_cache_budget_override(override_bytes).unwrap_or(probed)
+}
+
+const MIN_RESIDENT_PROJECTIONS_BYTES: usize = 8 * MIB as usize;
+const MAX_RESIDENT_PROJECTIONS_BYTES: usize = 256 * MIB as usize;
+
+/// Byte-bounded evict-only ceiling for `ResidentProjections`: headroom/128
+/// clamped strictly to 8..=256 MiB (64 MiB on 8 GiB headroom) so resident
+/// turn projections never scale unboundedly on large hosts.
+fn resident_projections_max_bytes(memory_headroom_bytes: u64) -> usize {
+    usize::try_from(memory_headroom_bytes / 128)
+        .unwrap_or(MAX_RESIDENT_PROJECTIONS_BYTES)
+        .clamp(
+            MIN_RESIDENT_PROJECTIONS_BYTES,
+            MAX_RESIDENT_PROJECTIONS_BYTES,
+        )
 }
 
 fn timer_live_capacity(_logical_cpus: usize) -> usize {
@@ -554,22 +583,48 @@ fn host_memory_observation() -> Option<(u64, u64)> {
     Some((capacity, headroom))
 }
 
+/// Spawns `command` with null stdin/stderr and reads at most `max_bytes` from
+/// stdout before waiting on exit status. Kills and reaps the child immediately
+/// on read error or overflow so stdout is never buffered unboundedly.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn read_bounded_child_output(
+    command: &mut std::process::Command,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let mut bytes = Vec::new();
+    let read_result = stdout
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes);
+    if read_result.is_err() || bytes.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Runs `sysctl -n <name>` and parses a single bounded unsigned scalar.
 #[cfg(target_os = "macos")]
 fn sysctl_scalar(name: &str) -> Option<u64> {
-    let output = std::process::Command::new("/usr/sbin/sysctl")
-        .arg("-n")
-        .arg(name)
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.len() as u64 > MAX_SYSTEM_FILE_BYTES {
-        return None;
-    }
-    std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    let mut command = std::process::Command::new("/usr/sbin/sysctl");
+    command.arg("-n").arg(name);
+    let stdout = read_bounded_child_output(&mut command, MAX_SYSTEM_FILE_BYTES)?;
+    std::str::from_utf8(&stdout).ok()?.trim().parse().ok()
 }
 
 /// Windows host memory via `GlobalMemoryStatusEx`. The struct is
@@ -779,334 +834,56 @@ fn read_bounded(path: &Path) -> io::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+#[path = "resource_probe_tests.rs"]
+mod tests;
+
+#[cfg(all(test, unix))]
+mod bounded_child_output_tests {
     use super::*;
-    use crate::generated_storage_v2::DEFAULT_FRAME_MEMORY_BYTES;
+    use std::process::Command;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn mounts_classification_picks_longest_prefix_and_network_fstypes() {
-        let document = "\
-/dev/sda1 / ext4 rw,relatime 0 0
-/dev/sdb1 /data xfs rw,relatime 0 0
-nas/share /data/nested nfs4 rw,relatime 0 0
-";
+    fn bounded_child_output_accepts_exact_limit_and_rejects_overflow() {
+        let exact_len = MAX_SYSTEM_FILE_BYTES.to_string();
+        let mut exact_cmd = Command::new("head");
+        exact_cmd.args(["-c", &exact_len, "/dev/zero"]);
+        let exact = read_bounded_child_output(&mut exact_cmd, MAX_SYSTEM_FILE_BYTES);
         assert_eq!(
-            classify_mounts(document, Path::new("/data/app")),
-            VolumeClass::Local
+            exact.as_ref().map(Vec::len),
+            Some(MAX_SYSTEM_FILE_BYTES as usize)
         );
+
+        let over_len = (MAX_SYSTEM_FILE_BYTES + 1).to_string();
+        let mut over_cmd = Command::new("head");
+        over_cmd.args(["-c", &over_len, "/dev/zero"]);
         assert_eq!(
-            classify_mounts(document, Path::new("/data/nested/authority")),
-            VolumeClass::Network
+            read_bounded_child_output(&mut over_cmd, MAX_SYSTEM_FILE_BYTES),
+            None
         );
+
+        // Unbounded producer terminates promptly via kill + wait without OOM.
+        let mut infinite_cmd = Command::new("cat");
+        infinite_cmd.arg("/dev/zero");
         assert_eq!(
-            classify_mounts(document, Path::new("/elsewhere")),
-            VolumeClass::Local,
-            "only the root mount matches"
-        );
-        assert_eq!(
-            classify_mounts("", Path::new("/data")),
-            VolumeClass::Unknown
-        );
-        for line in [
-            "fuse.sshfs",
-            "fuse",
-            "nfs",
-            "cifs",
-            "smb3",
-            "ceph",
-            "glusterfs",
-            "9p",
-        ] {
-            let document = format!("remote /mnt {line} rw 0 0\n");
-            assert_eq!(
-                classify_mounts(&document, Path::new("/mnt/db")),
-                VolumeClass::Network,
-                "{line} must tier as a network volume"
-            );
-        }
-        // A malformed line never aborts the classification.
-        let document = "garbage\n/dev/sda1 / ext4 rw 0 0\n";
-        assert_eq!(
-            classify_mounts(document, Path::new("/x")),
-            VolumeClass::Local
+            read_bounded_child_output(&mut infinite_cmd, MAX_SYSTEM_FILE_BYTES),
+            None
         );
     }
 
     #[test]
-    fn automatic_durability_tiers_network_to_normal_and_everything_else_strict() {
+    fn bounded_child_output_discards_stderr_and_rejects_nonzero_exit() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf 42; printf noise >&2"]);
         assert_eq!(
-            crate::wal::WalDurability::Normal,
-            match VolumeClass::Network {
-                VolumeClass::Network => crate::wal::WalDurability::Normal,
-                _ => crate::wal::WalDurability::Strict,
-            }
+            read_bounded_child_output(&mut ok_cmd, MAX_SYSTEM_FILE_BYTES),
+            Some(b"42".to_vec())
         );
-        // Unknown and Local stay on the always-safe strict barrier.
-        assert!(matches!(
-            automatic_wal_durability(Path::new("/definitely-not-a-real-path-9f3a")),
-            crate::wal::WalDurability::Strict
-        ));
-    }
 
-    #[test]
-    fn frame_memory_threshold_and_embedded_parser_budget_scale_with_headroom() {
-        let budget = |headroom| {
-            DaemonResourceBudget::from_snapshot(LaunchResourceSnapshot {
-                logical_cpus: Some(64),
-                memory_capacity_bytes: Some(256 * 1024 * MIB),
-                memory_headroom_bytes: Some(headroom),
-                volume_free_bytes: Some(1024 * MIB),
-            })
-        };
-        let small = budget(1024 * MIB);
-        let large = budget(128 * 1024 * MIB);
-        assert_eq!(small.embedded_request_memory_bytes(), 32 * MIB as usize);
-        assert_eq!(large.embedded_request_memory_bytes(), 4096 * MIB as usize);
-        assert_eq!(large.maximum_frame_bytes, 4096 * MIB as usize);
-        let lean = DaemonResourceBudget::from_snapshot(LaunchResourceSnapshot::default());
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "printf 42; exit 1"]);
         assert_eq!(
-            lean.embedded_request_memory_bytes(),
-            lean.maximum_frame_bytes
+            read_bounded_child_output(&mut fail_cmd, MAX_SYSTEM_FILE_BYTES),
+            None
         );
-        assert_eq!(budget(1).embedded_request_memory_bytes(), 0);
-        assert!(budget(u64::MAX).embedded_request_memory_bytes() >= DEFAULT_FRAME_MEMORY_BYTES);
-    }
-
-    #[test]
-    fn budgets_fall_back_lean_and_clamp_observed_extremes() {
-        let missing = LaunchResourceSnapshot::default();
-        let lean = DaemonResourceBudget::from_snapshot(missing);
-        assert!(lean.used_lean_fallback);
-        assert_eq!(lean.maximum_connections, LEAN_CONNECTIONS);
-        assert_eq!(lean.maximum_frame_bytes, 16 * MIB as usize);
-        assert_eq!(
-            lean.search_projection_maximum_bytes_per_owner,
-            MIN_SEARCH_PROJECTION_BYTES
-        );
-
-        let pressured = DaemonResourceBudget::from_snapshot(LaunchResourceSnapshot {
-            logical_cpus: Some(64),
-            memory_capacity_bytes: Some(1024 * MIB),
-            memory_headroom_bytes: Some(1),
-            volume_free_bytes: Some(MIN_WRITABLE_VOLUME_FREE_BYTES),
-        });
-        assert!(!pressured.used_lean_fallback);
-        assert_eq!(pressured.maximum_connections, 1);
-        assert_eq!(pressured.maximum_frame_bytes, 0);
-
-        let huge = DaemonResourceBudget::from_snapshot(LaunchResourceSnapshot {
-            logical_cpus: Some(usize::MAX),
-            memory_capacity_bytes: Some(u64::MAX),
-            memory_headroom_bytes: Some(u64::MAX),
-            volume_free_bytes: Some(u64::MAX),
-        });
-        assert_eq!(huge.maximum_connections, MAX_CONNECTION_REUSE_TARGET);
-        assert_eq!(
-            huge.maximum_frame_bytes,
-            usize::try_from(u64::MAX / FRAME_MEMORY_HEADROOM_DIVISOR as u64).unwrap_or(usize::MAX)
-        );
-        assert_eq!(
-            huge.search_projection_maximum_bytes_per_owner,
-            MAX_SEARCH_PROJECTION_BYTES
-        );
-
-        let disk_pressure = DaemonResourceBudget::from_snapshot(LaunchResourceSnapshot {
-            logical_cpus: Some(1),
-            memory_capacity_bytes: Some(1024 * MIB),
-            memory_headroom_bytes: Some(512 * MIB),
-            volume_free_bytes: Some(MIN_WRITABLE_VOLUME_FREE_BYTES - 1),
-        });
-        assert!(disk_pressure.has_volume_pressure());
-    }
-
-    /// Probe specifications pin the explicit-override input empty, so an
-    /// operator's launch environment cannot change their expectations.
-    fn probed(
-        snapshot: LaunchResourceSnapshot,
-        volume_class: Option<VolumeClass>,
-    ) -> DaemonResourceBudget {
-        DaemonResourceBudget::derive(snapshot, volume_class, &ResourceOverrides::default())
-    }
-
-    #[test]
-    fn hot_data_cache_budgets_scale_with_headroom_and_floor_at_lean() {
-        // Probe failure keeps the legacy laptop-sized defaults.
-        let lean = probed(LaunchResourceSnapshot::default(), None);
-        assert!(lean.used_lean_fallback);
-        assert_eq!(lean.block_cache_bytes, 32 * MIB as usize);
-        assert_eq!(lean.entity_page_cache_bytes, 16 * MIB as usize);
-
-        // A pressured host still floors at the legacy defaults, never below.
-        let pressured = probed(
-            LaunchResourceSnapshot {
-                logical_cpus: Some(8),
-                memory_capacity_bytes: Some(1024 * MIB),
-                memory_headroom_bytes: Some(1),
-                volume_free_bytes: Some(MIN_WRITABLE_VOLUME_FREE_BYTES),
-            },
-            None,
-        );
-        assert_eq!(pressured.block_cache_bytes, 32 * MIB as usize);
-        assert_eq!(pressured.entity_page_cache_bytes, 16 * MIB as usize);
-
-        // 8 GiB headroom: /16 = 512 MiB payloads, /32 = 256 MiB pages.
-        let moderate = probed(
-            LaunchResourceSnapshot {
-                logical_cpus: Some(16),
-                memory_capacity_bytes: Some(64 * 1024 * MIB),
-                memory_headroom_bytes: Some(8 * 1024 * MIB),
-                volume_free_bytes: Some(1024 * 1024 * MIB),
-            },
-            None,
-        );
-        assert_eq!(moderate.block_cache_bytes, 512 * MIB as usize);
-        assert_eq!(moderate.entity_page_cache_bytes, 256 * MIB as usize);
-
-        // Larger hosts keep scaling instead of plateauing at 2/1 GiB.
-        let roomy = probed(
-            LaunchResourceSnapshot {
-                logical_cpus: Some(64),
-                memory_capacity_bytes: Some(256 * 1024 * MIB),
-                memory_headroom_bytes: Some(64 * 1024 * MIB),
-                volume_free_bytes: Some(1024 * 1024 * MIB),
-            },
-            None,
-        );
-        assert_eq!(roomy.block_cache_bytes, 4096 * MIB as usize);
-        assert_eq!(roomy.entity_page_cache_bytes, 2048 * MIB as usize);
-        let larger = probed(
-            LaunchResourceSnapshot {
-                memory_headroom_bytes: Some(128 * 1024 * MIB),
-                ..roomy.snapshot
-            },
-            None,
-        );
-        assert_eq!(larger.block_cache_bytes, roomy.block_cache_bytes * 2);
-        assert_eq!(
-            larger.entity_page_cache_bytes,
-            roomy.entity_page_cache_bytes * 2
-        );
-    }
-
-    #[test]
-    fn write_path_budgets_derive_from_probe_volume_class_and_floors() {
-        fn snapshot(headroom: u64) -> LaunchResourceSnapshot {
-            LaunchResourceSnapshot {
-                logical_cpus: Some(16),
-                memory_capacity_bytes: Some(64 * 1024 * MIB),
-                memory_headroom_bytes: Some(headroom),
-                volume_free_bytes: Some(1024 * 1024 * MIB),
-            }
-        }
-
-        // Probe failure keeps the measured personal defaults.
-        let lean = probed(LaunchResourceSnapshot::default(), None);
-        assert!(lean.used_lean_fallback);
-        assert_eq!(lean.overlay_budget_bytes, 8 * MIB as usize);
-        assert_eq!(lean.overlay_wal_watermark_bytes, 48 * MIB);
-        assert_eq!(lean.checkpoint_materialize_batch_bytes, 8 * MIB);
-        assert_eq!(lean.payload_segment_cache_bytes, 64 * MIB as usize);
-
-        // A pressured host still floors, never below the defaults.
-        let pressured = probed(snapshot(1), None);
-        assert_eq!(pressured.overlay_budget_bytes, 8 * MIB as usize);
-        assert_eq!(pressured.checkpoint_materialize_batch_bytes, 8 * MIB);
-        assert_eq!(pressured.payload_segment_cache_bytes, 64 * MIB as usize);
-
-        // 8 GiB headroom on a local volume: /128 = 64 MiB overlay, /256 =
-        // 32 MiB materialize batch (the packer's steady-state target),
-        // /64 = 128 MiB segment index cache.
-        let local = probed(snapshot(8 * 1024 * MIB), Some(VolumeClass::Local));
-        assert_eq!(local.overlay_budget_bytes, 64 * MIB as usize);
-        assert_eq!(local.checkpoint_materialize_batch_bytes, 32 * MIB);
-        assert_eq!(local.payload_segment_cache_bytes, 128 * MIB as usize);
-        assert_eq!(local.overlay_wal_watermark_bytes, 48 * MIB);
-
-        // Same headroom on a network volume keeps the 8 MiB materialize
-        // floor: one fenced step already costs ~300 ms there.
-        let network = probed(snapshot(8 * 1024 * MIB), Some(VolumeClass::Network));
-        assert_eq!(network.checkpoint_materialize_batch_bytes, 8 * MIB);
-        assert_eq!(network.overlay_budget_bytes, 64 * MIB as usize);
-
-        // An unobserved volume class derives like a local one.
-        let unobserved = probed(snapshot(8 * 1024 * MIB), None);
-        assert_eq!(unobserved.checkpoint_materialize_batch_bytes, 32 * MIB);
-
-        // 64 GiB headroom hits the bounded ceilings, never above.
-        let roomy = probed(snapshot(64 * 1024 * MIB), Some(VolumeClass::Local));
-        assert_eq!(
-            roomy.overlay_budget_bytes,
-            crate::entity::OVERLAY_BUDGET_BYTES_MAX
-        );
-        assert_eq!(roomy.checkpoint_materialize_batch_bytes, 32 * MIB);
-        assert_eq!(roomy.payload_segment_cache_bytes, 1024 * MIB as usize);
-
-        // The watermark derives from the WAL rotation geometry by
-        // construction, clamped to keep ≥4 MiB under the hard ceiling.
-        assert_eq!(
-            48 * MIB,
-            crate::ACTIVE_LOG_ROTATE_BYTES * 4 / 5,
-            "watermark derivation must equal the historical 48 MiB default"
-        );
-        const _: () = assert!(
-            crate::entity::OVERLAY_WAL_WATERMARK_BYTES_MAX
-                <= crate::ACTIVE_LOG_CHECKPOINT_BYTES - 4 * MIB
-        );
-    }
-
-    #[test]
-    fn explicit_overrides_win_with_their_historical_clamps() {
-        let overrides = ResourceOverrides {
-            block_cache_mib: Some("64".to_owned()),
-            page_cache_mib: Some("32".to_owned()),
-            overlay_budget_bytes: Some("1".to_owned()),
-            overlay_wal_watermark_bytes: Some("1".to_owned()),
-            checkpoint_materialize_batch_bytes: Some((32 * MIB).to_string()),
-            payload_segment_cache_bytes: Some("0".to_owned()),
-        };
-        let snapshot = LaunchResourceSnapshot {
-            logical_cpus: Some(16),
-            memory_capacity_bytes: Some(64 * 1024 * MIB),
-            memory_headroom_bytes: Some(8 * 1024 * MIB),
-            volume_free_bytes: Some(1024 * 1024 * MIB),
-        };
-        let network =
-            DaemonResourceBudget::derive(snapshot, Some(VolumeClass::Network), &overrides);
-        assert_eq!(network.block_cache_bytes, 64 * MIB as usize);
-        assert_eq!(network.entity_page_cache_bytes, 32 * MIB as usize);
-        assert_eq!(
-            network.overlay_budget_bytes,
-            crate::entity::OVERLAY_BUDGET_BYTES_MIN
-        );
-        assert_eq!(
-            network.overlay_wal_watermark_bytes,
-            crate::entity::OVERLAY_WAL_WATERMARK_BYTES_MIN
-        );
-        assert_eq!(network.checkpoint_materialize_batch_bytes, 32 * MIB);
-        assert_eq!(network.payload_segment_cache_bytes, 0);
-        let lean =
-            DaemonResourceBudget::derive(LaunchResourceSnapshot::default(), None, &overrides);
-        assert_eq!(
-            lean.overlay_wal_watermark_bytes,
-            crate::entity::OVERLAY_WAL_WATERMARK_BYTES_MIN
-        );
-    }
-
-    #[test]
-    fn parsing_rejects_overflow_and_path_traversal() {
-        assert_eq!(
-            meminfo_bytes("MemTotal: 8192 kB\n", "MemTotal:"),
-            Some(8 * MIB)
-        );
-        assert!(meminfo_bytes("MemTotal: 18446744073709551615 kB", "MemTotal:").is_none());
-        assert_eq!(
-            sanitize_cgroup_path("/user.slice/tofu"),
-            Some(PathBuf::from("user.slice/tofu"))
-        );
-        assert!(sanitize_cgroup_path("/../../authority").is_none());
-        assert_eq!(parse_cpu_quota("150000 100000"), Some(2));
-        assert_eq!(parse_cpu_quota("max 100000"), None);
-        assert_eq!(parse_cpu_quota("1 0"), None);
     }
 }
